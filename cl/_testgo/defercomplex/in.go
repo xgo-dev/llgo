@@ -13,7 +13,7 @@ package main
 // CHECK: @[[POST_LOOP:[0-9]+]] = private unnamed_addr constant [9 x i8] c"post-loop"
 // CHECK-LABEL: define %"{{.*}}Slice" @main.complexOrder(){{.*}} {
 // CHECK: [[POST_NODE:%[0-9]+]] = alloca { ptr, i64, { ptr, ptr }, %"{{.*}}String" }
-// CHECK: [[RESULT_SLOT:%[0-9]+]] = call ptr @"{{.*}}AllocZ"(i64 24)
+// CHECK: [[RESULT_SLOT:%[0-9]+]] = call noalias dereferenceable(24) ptr @"{{.*}}AllocZ"(i64 24)
 // CHECK-NEXT: [[RECORD_FN:%[0-9]+]] = insertvalue { ptr, ptr } { ptr @"main.complexOrder$1", ptr undef }, ptr [[RESULT_SLOT]], 1
 // CHECK-NEXT: [[FINAL_LABEL:%[0-9]+]] = call %"{{.*}}String" @main.label1(%"{{.*}}String" { ptr @[[CLEANUP_FINAL]], i64 13 }, i64 0)
 // CHECK-NEXT: [[DEFER_SLOT:%[0-9]+]] = call ptr @"{{.*}}ThreadDeferSlot"()
