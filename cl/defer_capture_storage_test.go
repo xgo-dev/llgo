@@ -5,7 +5,7 @@ import (
 	"testing"
 
 	llabi "github.com/xgo-dev/llgo/internal/abi"
-	llssa "github.com/xgo-dev/llgo/ssa"
+	llssa "github.com/xgo-dev/llgo/internal/llvmgen"
 	"golang.org/x/tools/go/ssa"
 )
 
