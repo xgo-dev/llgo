@@ -5,7 +5,7 @@ import (
 	"testing"
 
 	llabi "github.com/xgo-dev/llgo/internal/abi"
-	llssa "github.com/xgo-dev/llgo/internal/llvmgen"
+	"github.com/xgo-dev/llgo/internal/llvmgen"
 	"golang.org/x/tools/go/ssa"
 )
 
@@ -91,7 +91,7 @@ func largeAggregate(callback func()) {
  values[0] = 5
 }
 `
-	for _, target := range []llssa.Target{
+	for _, target := range []llvmgen.Target{
 		{GOOS: "linux", GOARCH: "amd64"},
 		{GOOS: "darwin", GOARCH: "arm64"},
 		{GOOS: "windows", GOARCH: "386"},

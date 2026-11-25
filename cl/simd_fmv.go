@@ -5,7 +5,7 @@ import (
 
 	"github.com/xgo-dev/llgo/internal/llvmfmv"
 	"github.com/xgo-dev/llgo/internal/midway"
-	llssa "github.com/xgo-dev/llgo/internal/llvmgen"
+	"github.com/xgo-dev/llgo/internal/llvmgen"
 	"golang.org/x/tools/go/ssa"
 )
 
@@ -27,7 +27,7 @@ func simdCPUQuery(fn *ssa.Function) string {
 	return llvmfmv.X86Query(obj.Name())
 }
 
-func (p *context) markSIMDFMV(fn llssa.Function, source *ssa.Function) {
+func (p *context) markSIMDFMV(fn llvmgen.Function, source *ssa.Function) {
 	if fn == nil || p.prog.Target().GOARCH != "amd64" {
 		return
 	}
