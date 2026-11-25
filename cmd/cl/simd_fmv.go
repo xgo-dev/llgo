@@ -1,12 +1,12 @@
 package cl
 
 import (
-	"go/types"
+	"github.com/xgo-dev/llgo/types"
 
 	"github.com/xgo-dev/llgo/cmd/compiler/llvmfmv"
 	"github.com/xgo-dev/llgo/cmd/compiler/midway"
 	"github.com/xgo-dev/llgo/cmd/compiler/llvmgen"
-	"golang.org/x/tools/go/ssa"
+	"github.com/xgo-dev/llgo/ssa"
 )
 
 func simdCPUQuery(fn *ssa.Function) string {
