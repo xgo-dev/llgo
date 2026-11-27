@@ -268,15 +268,15 @@ func TestDeferReusesThreadDeferSlot(t *testing.T) {
 	prog := ssatest.NewProgram(t, nil)
 	pkg := prog.NewPackage("foo", "foo")
 
-	callee := pkg.NewFunc("callee", ssa.NoArgsNoRet, ssa.GoDecl)
+	callee := pkg.NewFunc("callee", llvmgen.NoArgsNoRet, llvmgen.GoDecl)
 	cb := callee.MakeBody(1)
 	cb.Return()
 	cb.EndBuild()
 
-	fn := pkg.NewFunc("main", ssa.NoArgsNoRet, ssa.GoDecl)
+	fn := pkg.NewFunc("main", llvmgen.NoArgsNoRet, llvmgen.GoDecl)
 	b := fn.MakeBody(1)
 	fn.SetRecover(fn.MakeBlock())
-	b.Defer(ssa.DeferAlways, callee.Expr, ssa.Builder.Call)
+	b.Defer(llvmgen.DeferAlways, callee.Expr, llvmgen.Builder.Call)
 	b.RunDefers()
 	b.Return()
 	b.EndBuild()

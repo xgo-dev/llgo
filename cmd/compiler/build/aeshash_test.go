@@ -14,7 +14,7 @@ import (
 	"time"
 
 	"github.com/xgo-dev/llgo/cmd/compiler/env"
-	llssa "github.com/xgo-dev/llgo/ssa"
+	llssa "github.com/xgo-dev/llgo/cmd/compiler/llvmgen"
 )
 
 func TestRuntimeAESHashDispatch(t *testing.T) {

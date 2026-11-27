@@ -10,11 +10,11 @@ import (
 	"strings"
 	"testing"
 
-	llssa "github.com/xgo-dev/llgo/ssa"
+	"github.com/xgo-dev/llgo/cmd/compiler/llvmgen"
 )
 
 func TestNewItabSlowReleasesMethodIndex(t *testing.T) {
-	root, err := filepath.Abs("../..")
+	root, err := filepath.Abs("../../..")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -27,7 +27,7 @@ func TestNewItabSlowReleasesMethodIndex(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			conf := NewDefaultConf(ModeGen)
 			conf.Tags = tags
-			pkgs, err := Build(Invocation{Args: []string{llssa.PkgRuntime}, Config: conf})
+			pkgs, err := Build(Invocation{Args: []string{llvmgen.PkgRuntime}, Config: conf})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -36,11 +36,11 @@ func TestNewItabSlowReleasesMethodIndex(t *testing.T) {
 			}
 			defer pkgs[0].LPkg.Prog.Dispose()
 			mod := pkgs[0].LPkg.Module()
-			idxFn := mod.NamedFunction(llssa.PkgRuntime + ".buildItabMethodIndex")
+			idxFn := mod.NamedFunction(llvmgen.PkgRuntime + ".buildItabMethodIndex")
 			if idxFn.IsNil() || !strings.Contains(idxFn.String(), "runtime.AllocRoot") {
 				t.Fatalf("buildItabMethodIndex missing AllocRoot:\n%s", idxFn.String())
 			}
-			slowFn := mod.NamedFunction(llssa.PkgRuntime + ".newItabSlow")
+			slowFn := mod.NamedFunction(llvmgen.PkgRuntime + ".newItabSlow")
 			if slowFn.IsNil() || !strings.Contains(slowFn.String(), "runtime.FreeRoot") {
 				t.Fatalf("newItabSlow missing FreeRoot release for scratch index:\n%s", slowFn.String())
 			}
@@ -52,7 +52,7 @@ func TestItabEmbeddedUnexportedMethodInMain(t *testing.T) {
 	if testing.Short() {
 		t.Skip("builds and runs an embedded unexported method itab fixture")
 	}
-	root, err := filepath.Abs("../..")
+	root, err := filepath.Abs("../../..")
 	if err != nil {
 		t.Fatal(err)
 	}

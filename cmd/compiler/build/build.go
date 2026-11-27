@@ -41,7 +41,7 @@ import (
 	"github.com/xgo-dev/llgo/ssa"
 	"github.com/xgo-dev/llgo/ssa/ssautil"
 
-	"github.com/xgo-dev/llgo/cmd/cl"
+	"github.com/xgo-dev/llgo/cmd/compiler/cl"
 	llabi "github.com/xgo-dev/llgo/cmd/compiler/abi"
 	"github.com/xgo-dev/llgo/cmd/compiler/buildenv"
 	"github.com/xgo-dev/llgo/cmd/compiler/cabi"
@@ -3754,7 +3754,7 @@ func optimizeHeapAllocations(ctx *context, pkgPath string, mod gllvm.Module) err
 // calls as optnone (relying on parameter attributes already inferred by O2),
 // and CleanupPromoted cleans up only the functions where promotions occurred.
 func optimizePostInlineHeapAllocations(ctx *context, pkgPath string, mod gllvm.Module) error {
-	if !ctx.passOpt || ctx.buildConf.OptLevel == optlevel.O0 || pkgPath == llssa.PkgRuntime {
+	if !ctx.passOpt || ctx.buildConf.OptLevel == optlevel.O0 || pkgPath == llvmgen.PkgRuntime {
 		return nil
 	}
 	promoted, err := runPostInlineHeapToStack(mod, ctx.prog.TargetMachine())

@@ -236,7 +236,8 @@ func (p Program) useScalarStructAlgorithm(t types.Type) bool {
 		p.abi.IsRegularMemory(t) || p.hasLegacyNativeTypeLayout(t) || p.hasNativeTypeDirective(t) {
 		return false
 	}
-	for field := range strct.Fields() {
+	for i := 0; i < strct.NumFields(); i++ {
+		field := strct.Field(i)
 		if field.Name() == "_" {
 			continue
 		}

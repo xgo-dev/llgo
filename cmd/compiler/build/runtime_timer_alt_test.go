@@ -22,7 +22,7 @@ func TestNativeTimerSchedulerParkedDeadline(t *testing.T) {
 	if testing.Short() {
 		t.Skip("builds and runs a native timer probe")
 	}
-	root, err := filepath.Abs("../..")
+	root, err := filepath.Abs("../../..")
 	if err != nil {
 		t.Fatal(err)
 	}

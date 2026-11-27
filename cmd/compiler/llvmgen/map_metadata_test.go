@@ -1,13 +1,13 @@
 package llvmgen
 
 import (
-	llpkgs "github.com/xgo-dev/llgo/cmd/compiler/packages"
-	"github.com/xgo-dev/llgo/types"
 	"go/token"
 	"slices"
 	"strings"
 	"testing"
 
+	llpkgs "github.com/xgo-dev/llgo/cmd/compiler/packages"
+	"github.com/xgo-dev/llgo/types"
 	"github.com/xgo-dev/llvm"
 )
 

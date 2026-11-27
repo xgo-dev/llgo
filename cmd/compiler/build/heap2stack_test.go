@@ -105,8 +105,8 @@ func TestPostInlineHeapToStackGuardsAndErrors(t *testing.T) {
 	llvm.InitializeAllTargets()
 	llvm.InitializeAllTargetMCs()
 	llvm.InitializeAllTargetInfos()
-	target := &llssa.Target{GOOS: "linux", GOARCH: "amd64"}
-	prog := llssa.NewProgram(target)
+	target := &llvmgen.Target{GOOS: "linux", GOARCH: "amd64"}
+	prog := llvmgen.NewProgram(target)
 	defer prog.Dispose()
 	const pkgPath = "example.com/postinline"
 	lpkg := prog.NewPackage("postinline", pkgPath)
@@ -150,7 +150,7 @@ func TestPostInlineHeapToStackGuardsAndErrors(t *testing.T) {
 		t.Fatal(err)
 	}
 	conf.OptLevel = optlevel.O2
-	if err := optimizePostInlineHeapAllocations(ctx, llssa.PkgRuntime, mod); err != nil {
+	if err := optimizePostInlineHeapAllocations(ctx, llvmgen.PkgRuntime, mod); err != nil {
 		t.Fatal(err)
 	}
 	if calls != 0 {
