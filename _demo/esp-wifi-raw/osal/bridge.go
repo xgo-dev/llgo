@@ -154,3 +154,8 @@ func wifiSetStorage(storage uint32) int32
 // esp_wifi_scan_start's blocking parameter when the caller wants the
 // synchronous flavor.
 const scanBlock = true
+
+// ProbeGic1f4 writes the IDF-observed g_ic+0x1f4 word (arbitration probe).
+//
+//go:linkname probeGic1f4 C.llgo_probe_gic_1f4
+func probeGic1f4(v uint32)

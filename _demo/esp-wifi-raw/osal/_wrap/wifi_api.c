@@ -306,3 +306,14 @@ int llgo_wifi_scan_records(uint32_t max, llgo_wifi_ap_view_t *out) {
 int llgo_wifi_scan_get_ap_num(uint16_t *n) {
     return esp_wifi_scan_get_ap_num(n);
 }
+
+/* Arbitration probe (temporary): the IDF-controlled run shows
+ * g_ic+0x1f4 = 0x00010200 after wifi_start while ours stays 0; the blob's
+ * scan path dereferences that word +0x1f4 as if it were a pointer, so 0
+ * faults at 0x54 whereas the IDF value lands in mapped XIP space and
+ * survives. Writing the IDF-observed value is a controlled experiment to
+ * confirm the field is the crash discriminator - the real fix is finding
+ * the init path that should have written it. */
+void llgo_probe_gic_1f4(uint32_t v) {
+    *(volatile uint32_t *)(uintptr_t)(0x2f0033ac + 0x1f4) = v;
+}

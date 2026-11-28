@@ -143,7 +143,13 @@ typedef struct {
 static osal_isr_ring_t *s_isr_rings[OSAL_ISR_RING_MAX];
 
 /* Task-side helpers shared with queue_recv (called from Go via linkname). */
+/* Diagnostic: total ISR-staged posts since boot (timing-window forensics;
+ * a bare increment, no locks/logs, negligible perturbation). */
+volatile uint32_t llgo_osal_isr_put_count;
+volatile uint32_t llgo_osal_isr_put_last_line;
+
 int32_t llgo_osal_isr_ring_put(uint32_t handle, void *item, uint32_t item_size) {
+    llgo_osal_isr_put_count++;
     if (handle == 0 || handle > OSAL_ISR_RING_MAX) {
         return 0;
     }
