@@ -30,8 +30,15 @@ open(os.path.join(d, 'flash.bin'), 'wb').write(flash)
 print('flash.bin:', len(flash), 'bytes')
 EOF
 
+EMU_EXTRA=()
+if [ -n "${EMU_WIFI_OPEN:-}" ]; then
+    # Open soft AP: gate 4 can associate without the supplicant the S31
+    # blob does not carry (WPA stops at the 4-way exchange).
+    EMU_EXTRA+=(--wifi-auth open)
+fi
 "$EMU" --chip esp32s31 --firmware "$DIR/flash.bin" \
-    --console usb-jtag --timeout ${EMU_TIMEOUT:-60s} >"$LOG" 2>&1
+    --console usb-jtag --timeout ${EMU_TIMEOUT:-60s} \
+    "${EMU_EXTRA[@]}" >"$LOG" 2>&1
 RC=$?
 echo "emu exit=$RC (log: $LOG)"
 tr -d '\r' <"$LOG" | grep -vE "^\[INFO|^\[WARN|^\s*$" | tail -30

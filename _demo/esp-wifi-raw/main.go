@@ -118,7 +118,8 @@ func main() {
 		return
 	}
 	if _, ok := waitEvent(osal.EvStaConnected, 20*time.Second); !ok {
-		println("wifi-raw: GATE4 FAIL no STA_CONNECTED (no supplicant: expected for WPA)")
+		println("wifi-raw: GATE4 FAIL no STA_CONNECTED")
+		osal.EventHistogram()
 		return
 	}
 	println("wifi-raw: GATE4 OK (association)")
