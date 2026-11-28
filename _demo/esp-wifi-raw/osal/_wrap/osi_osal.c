@@ -598,7 +598,16 @@ void *llgo_osal_malloc(size_t size) {
     return p;
 }
 void llgo_osal_free(void *p) { free(p); }
-void *llgo_osal_malloc_internal(size_t size) { return malloc(size); }
+volatile uint32_t llgo_osal_minternal_n;
+volatile uint32_t llgo_osal_minternal_fail;
+volatile uint32_t llgo_osal_minternal_last;
+void *llgo_osal_malloc_internal(size_t size) {
+    void *p = malloc(size);
+    llgo_osal_minternal_n++;
+    llgo_osal_minternal_last = (uint32_t)size;
+    if (!p) llgo_osal_minternal_fail++;
+    return p;
+}
 void *llgo_osal_realloc_internal(void *p, size_t size) { return realloc(p, size); }
 void *llgo_osal_calloc_internal(size_t n, size_t size) { return calloc(n, size); }
 void *llgo_osal_zalloc_internal(size_t size) {

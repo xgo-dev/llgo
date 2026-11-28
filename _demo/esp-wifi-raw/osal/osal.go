@@ -743,6 +743,18 @@ var (
 //go:linkname cSchmDump C.llgo_osal_schm_trace_dump
 func cSchmDump()
 
+//
+//go:linkname cMinternN C.llgo_osal_minternal_n
+var cMinternN uint32
+
+//
+//go:linkname cMinternFail C.llgo_osal_minternal_fail
+var cMinternFail uint32
+
+//
+//go:linkname cMinternLast C.llgo_osal_minternal_last
+var cMinternLast uint32
+
 var cAllocCount uint32
 
 //
@@ -758,6 +770,8 @@ var cAllocMax uint32
 var cAllocBytes uint32
 
 func BlkStats() {
+	println("wifi-raw: malloc_internal n=", int(cMinternN), "fail=", int(cMinternFail),
+		"last=", int(cMinternLast))
 	println("wifi-raw: alloc n=", int(cAllocCount), "fail=", int(cAllocFail),
 		"bytes=", int(cAllocBytes), "max=", int(cAllocMax))
 	cSchmDump()
