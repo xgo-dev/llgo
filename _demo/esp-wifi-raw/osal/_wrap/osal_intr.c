@@ -176,6 +176,12 @@ __attribute__((used)) void llgo_osal_exc_report(uintptr_t sp) {
     }
     b[i++] = '\n';
     llgo_early_write(b, (uint32_t)i);
+    /* llgo_early_write fills the USB-Serial/JTAG ep1 FIFO but never sets
+     * wr_done (the flush lives in the runtime console path, which trap
+     * context cannot take). A sub-64-byte report therefore sits in the
+     * FIFO forever and never reaches the host - every fault looked
+     * silent. Flush explicitly. */
+    *(volatile uint32_t *)0x20391004u = 1u;
     /* Breakpoint (cause 3) is the semihosting exit chain - let it through.
      * Every other fault hangs here: chaining produced a second fault inside
      * the chained handler, which reset the chip and destroyed the evidence. */
@@ -196,6 +202,23 @@ __attribute__((used)) void llgo_osal_nullcall_report(uintptr_t sp) {
             n = snprintf(b, sizeof b, "wifi-raw:  sp[%d]=%x\n", i, (unsigned)v);
             write(1, b, (size_t)n);
         }
+    }
+    /* The blob dispatches through RAM pointer slots (coexist_funcs at
+     * 0x2f07ff9c, coex_env_ptr at 0x2f07ffa8); print them at fault time -
+     * their values late in a reboot cycle are not what the faulting boot
+     * saw. */
+    {
+        uintptr_t *cf = (uintptr_t *)0x2f07ff9cu;
+        uintptr_t *ce = (uintptr_t *)0x2f07ffa8u;
+        uintptr_t *schm = (uintptr_t *)0x2f07ffa0u;
+        uintptr_t *f_b0 = (uintptr_t *)0x2f07ffb0u;
+        n = snprintf(b, sizeof b,
+                     "wifi-raw: cf[0]=%x schm=%x env=%x ffb0=%x,%x,%x "
+                     "isp=%x\n",
+                     (unsigned)cf[0], (unsigned)*schm, (unsigned)*ce,
+                     (unsigned)f_b0[0], (unsigned)f_b0[1], (unsigned)f_b0[2],
+                     (unsigned)(sp + 0x40));
+        write(1, b, (size_t)n);
     }
 }
 
