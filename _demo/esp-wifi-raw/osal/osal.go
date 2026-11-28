@@ -815,6 +815,22 @@ var cCritIn uint32
 //go:linkname cCritOut C.llgo_osal_crit_out
 var cCritOut uint32
 
+//
+//go:linkname cTrapCount C.llgo_osal_trap_count
+var cTrapCount uint32
+
+//
+//go:linkname cTrapLast C.llgo_osal_trap_last_cause
+var cTrapLast uint32
+
+//
+//go:linkname cTrapRing C.llgo_osal_trap_ring
+var cTrapRing [8]uint32
+
+//
+//go:linkname cTrapRingN C.llgo_osal_trap_ring_idx
+var cTrapRingN uint32
+
 var cAllocCount uint32
 
 //
@@ -833,6 +849,15 @@ func BlkStats() {
 	WdevProbe()
 	cMtvecPin()
 	CoexistFuncsDump()
+	hexp := func(v uint32) string {
+		const d = "0123456789abcdef"
+		s := make([]byte, 8)
+		for i := 7; i >= 0; i-- {
+			s[i] = d[v&0xf]
+			v >>= 4
+		}
+		return string(s)
+	}
 	println("wifi-raw: arms ms=", armMsCount, "us=", armUsCount, "last_n=", timerArmN)
 	for i := uint32(0); i < 8 && i < timerArmN; i++ {
 		e := timerArmRing[(timerArmN-1-i)%8]
@@ -840,6 +865,11 @@ func BlkStats() {
 			"fn=", int(e.fn))
 	}
 	println("wifi-raw: sp_min=", int(cSpMin), "isr_n=", int(cIsrPcN))
+	println("wifi-raw: traps total=", int(cTrapCount), " last_cause=0x", hexp(cTrapLast),
+		" ring_n=", int(cTrapRingN))
+	for i := uint32(0); i < 8 && i < cTrapRingN; i++ {
+		println("wifi-raw:  trap[", cTrapRingN-i, "]=0x", hexp(cTrapRing[(cTrapRingN-1-i)&7]))
+	}
 	for i := 0; i < 8; i++ {
 		println("wifi-raw:  isr_pc[", i, "]=", int(cIsrPc[i]))
 	}

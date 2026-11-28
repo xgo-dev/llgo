@@ -134,6 +134,14 @@ static bool s_osal_intr_ready;
  */
 volatile uint32_t llgo_osal_isr_nest;
 
+/* Trap counters for the stall forensics: total interrupt-trap entries, the
+ * most recent mcause, and a small ring of the last 8 causes. Pure counters,
+ * no printing (trap-safe). */
+volatile uint32_t llgo_osal_trap_count;
+volatile uint32_t llgo_osal_trap_last_cause;
+volatile uint32_t llgo_osal_trap_ring[8];
+volatile uint32_t llgo_osal_trap_ring_idx;
+
 /* Critical-section accounting (plain increments: readable from any context). */
 volatile uint32_t llgo_osal_crit_in;
 volatile uint32_t llgo_osal_crit_out;
@@ -388,6 +396,10 @@ __attribute__((used)) void llgo_osal_trap_dispatch(uint32_t mcause) {
         return;
     }
     uint32_t line = mcause & 0x7fffffffu;
+    llgo_osal_trap_count++;
+    llgo_osal_trap_last_cause = mcause;
+    llgo_osal_trap_ring[llgo_osal_trap_ring_idx & 7u] = mcause;
+    llgo_osal_trap_ring_idx++;
     if (line >= OSAL_INT_OFFSET && line - OSAL_INT_OFFSET < OSAL_INT_COUNT) {
         osal_isr_entry_t e = s_osal_handlers[line - OSAL_INT_OFFSET];
         if (e.fn != 0) {
@@ -729,6 +741,7 @@ static osal_isr_slot_t s_rom_slots[OSAL_INT_COUNT];
 
 static void osal_rom_isr_thunk(void *p) {
     osal_isr_slot_t *slot = (osal_isr_slot_t *)p;
+    llgo_osal_trap_count++;
     llgo_osal_isr_nest++;
     slot->fn(slot->arg);
     llgo_osal_isr_nest--;
