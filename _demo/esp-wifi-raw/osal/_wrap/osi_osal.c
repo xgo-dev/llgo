@@ -979,7 +979,13 @@ int llgo_osal_coex_init(void) { return 0; }
 void llgo_osal_coex_deinit(void) { coex_disable(); }
 int llgo_osal_coex_enable(void) { return 0; }
 void llgo_osal_coex_disable(void) { coex_disable(); }
-uint32_t llgo_osal_coex_status_get(void) { return coex_status_get(1); } /* bitmap=1: wifi */
+/* With coex un-armed (IDF parity: the golden firmware never calls
+ * coex_init) the schm state must report idle, or scan_op_end restarts the
+ * schm cycle (pm_on_coex_schm_process_restart) and the phase rotation
+ * dispatches into the static-zero BT/I154 callbacks. The libcoexist
+ * forward would answer from half-initialized state here, so answer the
+ * idle bitmap directly. */
+uint32_t llgo_osal_coex_status_get(void) { return 0; }
 void llgo_osal_coex_condition_set(uint32_t type, bool dissatisfy) { coex_condition_set(type, dissatisfy); }
 int llgo_osal_coex_wifi_request(uint32_t event, uint32_t latency, uint32_t duration) { return coex_wifi_request(event, latency, duration); }
 int llgo_osal_coex_wifi_release(uint32_t event) { return coex_wifi_release(event); }
