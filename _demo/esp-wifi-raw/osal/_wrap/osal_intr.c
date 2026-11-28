@@ -624,7 +624,14 @@ static void osal_mtvec_table_init(void) {
 }
 
 static void osal_mtvec_pin(void) {
-    __asm__ volatile ("csrw mtvec, %0" :: "r"(&s_mtvec_slots[0]));
+    /* The runtime's early-vector table is the only layout this core's CLIC
+     * vectored fetch demonstrably serves (the device boot installs it and
+     * its fault reports executed correctly). Our own slot table latched as
+     * expected (mtvec=base|3) but the core fetched exceptions from an
+     * unrelated address (slot base with bit 20 cleared), so install the
+     * runtime table instead. */
+    extern void llgo_early_trap_install(void);
+    llgo_early_trap_install();
 }
 
 void llgo_osal_ints_on(uint32_t mask) {
