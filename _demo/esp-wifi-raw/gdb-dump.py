@@ -81,7 +81,8 @@ def fmt(name, base, data):
     return '\n'.join(lines) + '\n'
 
 with open(outpath, 'w') as f:
-    f.write(fmt('chan_idf', 0x2f01bab0, read_mem(s, 0x2f01bab0, 0x28)))
+    f.write(fmt('gscan_slot', 0x2f07ff8c, read_mem(s, 0x2f07ff8c, 8)))
+    f.write(fmt('scanctx_ours', 0x2f006ae8, read_mem(s, 0x2f006ae8, 0x28)))
 
     
 print('dumped to', outpath)

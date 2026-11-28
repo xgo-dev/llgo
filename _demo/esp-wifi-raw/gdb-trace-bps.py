@@ -43,7 +43,7 @@ while time.time() - t0 < dur:
     w = [regs[i:i+8] for i in range(0, len(regs), 8)]
     if len(w) > 32:
         pc = int.from_bytes(bytes.fromhex(w[32]), 'little')
-        a0 = int.from_bytes(bytes.fromhex(w[10]), 'little')
+        a0 = int.from_bytes(bytes.fromhex(w[14]), 'little')
         ra = int.from_bytes(bytes.fromhex(w[1]), 'little')
         hits.append((pc, a0))
         # re-arm: emu swbreak may need re-insert; harmless if idempotent
