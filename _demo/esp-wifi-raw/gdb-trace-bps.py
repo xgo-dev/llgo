@@ -45,13 +45,13 @@ while time.time() - t0 < dur:
         pc = int.from_bytes(bytes.fromhex(w[32]), 'little')
         a0 = int.from_bytes(bytes.fromhex(w[10]), 'little')
         ra = int.from_bytes(bytes.fromhex(w[1]), 'little')
-        hits.append((pc, ra))
+        hits.append((pc, a0))
         # re-arm: emu swbreak may need re-insert; harmless if idempotent
         frame(s, f'Z0,{pc:x},4')
 s.close()
 with open(out, 'w') as f:
     f.write('addrs: ' + ' '.join(addrs) + '\n')
-    f.write('hits: ' + ' '.join('%s/ra=%s' % (hex(h[0]), hex(h[1])) for h in hits if isinstance(h, tuple)) + '\n')
+    f.write('hits: ' + ' '.join('%s/a0=%s' % (hex(h[0]), hex(h[1])) for h in hits if isinstance(h, tuple)) + '\n')
     from collections import Counter
     cnt = Counter(h[0] for h in hits if isinstance(h, tuple))
     for a, c in cnt.most_common():
