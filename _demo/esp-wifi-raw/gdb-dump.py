@@ -81,7 +81,7 @@ def fmt(name, base, data):
     return '\n'.join(lines) + '\n'
 
 with open(outpath, 'w') as f:
-    f.write(fmt('ctx_win', 0x2f006a00, read_mem(s, 0x2f006a00, 0x100)))
+    f.write(fmt('chan_field_idf', 0x2f01bbf0, read_mem(s, 0x2f01bbf0, 0x10)))
 
     
 print('dumped to', outpath)
