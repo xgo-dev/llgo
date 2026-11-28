@@ -58,6 +58,11 @@ func main() {
 	tp0 := time.Now()
 	time.Sleep(100 * time.Millisecond)
 	println("wifi-raw: clock dt_us=", int64(time.Since(tp0)/time.Microsecond))
+	{
+		e0 := osal.EspTimerUsForProbe()
+		time.Sleep(100 * time.Millisecond)
+		println("wifi-raw: osal esp_timer dt_us=", int64(osal.EspTimerUsForProbe()-e0))
+	}
 	// Arbitration probe: IDF's g_ic carries the default scan timing
 	// (120/360/30 at +0x42c/+0x430/+0x434); ours is zero. Pure numeric
 	// fields, safe to mirror.

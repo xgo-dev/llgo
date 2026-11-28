@@ -51,6 +51,13 @@ func WifiInit() int32 {
 //go:linkname cSleepDefaults C.llgo_wifi_sleep_defaults
 func cSleepDefaults() int32
 
+// EspTimerUsForProbe exposes the OSAL _esp_timer_get_time for rate checks.
+func EspTimerUsForProbe() int64 { return cEspTimerUs() }
+
+//
+//go:linkname cEspTimerUs C.llgo_osal_esp_timer_get_time
+func cEspTimerUs() int64
+
 //
 //go:linkname cSupplicantInit C.llgo_wifi_supplicant_init
 func cSupplicantInit() int32

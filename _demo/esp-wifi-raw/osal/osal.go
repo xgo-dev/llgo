@@ -855,6 +855,8 @@ func timerService() {
 		if now.Sub(timerLastDump) > 5*time.Second {
 			timerLastDump = now
 			BlkStats()
+			println("wifi-raw: arms ms=", int(armMsCount), "us=", int(armUsCount),
+				"fires=", int(timerFireCount))
 			println("wifi-raw: periodic fires=", timerFireCount,
 				"max_late_us=", int64(timerMaxLate/time.Microsecond),
 				"evposts=", int(evPostCount))
@@ -894,7 +896,10 @@ func timerService() {
 	}
 }
 
+var armMsCount, armUsCount uint32
+
 func timerArm(h uintptr, ms uint32, repeat bool) {
+	armMsCount++
 	t := timerRecord(h)
 	timerMu.Lock()
 	t.dead = false
@@ -907,6 +912,7 @@ func timerArm(h uintptr, ms uint32, repeat bool) {
 }
 
 func timerArmUs(h uintptr, us uint32, repeat bool) {
+	armUsCount++
 	t := timerRecord(h)
 	timerMu.Lock()
 	t.dead = false

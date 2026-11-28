@@ -634,15 +634,21 @@ uint32_t llgo_osal_get_free_heap_size(void) {
  * poll granularity, far above that. (A call exactly between the wrap and the
  * next observation would be off by one wrap; accepted for P1.) */
 int64_t llgo_osal_esp_timer_get_time(void) {
+    /* The cycle CSR advances at the HP core frequency, 240 MHz on this
+     * target (runtime's baremetalCpuMHz). Converting with *100/24 produced
+     * microseconds a thousand times too small an interval - i.e. a clock
+     * running 1000x fast, which made every blob timer deadline expire
+     * instantly and drove the timer task into dispatching half-initialized
+     * entries (the jump-to-zero at the scan boundary). */
     static uint32_t s_last_lo;
     static int64_t s_base_us;
     uint32_t lo;
     __asm__ volatile ("csrr %0, cycle" : "=r"(lo));
     if (lo < s_last_lo) {
-        s_base_us += (int64_t)4294967296u * 100 / 24;
+        s_base_us += (int64_t)4294967296u / 240;
     }
     s_last_lo = lo;
-    return s_base_us + (int64_t)lo * 100 / 24; /* 240 MHz -> us */
+    return s_base_us + (int64_t)lo / 240; /* 240 MHz -> us */
 }
 
 /* _get_time: wall-clock seconds; no RTC on the baremetal target, so 0. The
