@@ -684,6 +684,7 @@ type timerState struct {
 var (
 	timerMaxLate   time.Duration
 	timerFireCount int
+	timerLastDump  time.Time
 )
 
 // TimerStats prints the timer callback count and worst-case lateness.
@@ -756,6 +757,12 @@ func timerService() {
 			}
 		}
 		timerMu.Unlock()
+		if now.Sub(timerLastDump) > 5*time.Second {
+			timerLastDump = now
+			println("wifi-raw: periodic fires=", timerFireCount,
+				"max_late_us=", int64(timerMaxLate/time.Microsecond),
+				"evposts=", int(evPostCount))
+		}
 		for i := range fire {
 			// Latency accounting (unattended): how late the callback runs
 			// relative to its deadline.

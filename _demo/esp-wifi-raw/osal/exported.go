@@ -278,7 +278,11 @@ var (
 	evHisto   = map[int32]int32{}
 )
 
+// evPostCount is the total number of posts (periodic stats hook).
+var evPostCount int32
+
 func EventHistogram() {
+	println("wifi-raw: evposts total=", int(evPostCount))
 	evHistoMu.Lock()
 	defer evHistoMu.Unlock()
 	for id, n := range evHisto {
@@ -290,6 +294,7 @@ func EventHistogram() {
 func osalEventPost(base uintptr, id int32, data uintptr, size uintptr, tickMs uint32) int32 {
 	evHistoMu.Lock()
 	evHisto[id]++
+	evPostCount++
 	evHistoMu.Unlock()
 	if isFromISR() != 0 {
 		cfatal("event_post from ISR context")

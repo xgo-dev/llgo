@@ -8,8 +8,8 @@
 package main
 
 import (
-	"runtime"
 	"espwifiraw/osal"
+	"runtime"
 	"time"
 )
 
@@ -68,7 +68,7 @@ func main() {
 	// the pp task outranks the caller and preempts immediately, while the
 	// cooperative fiber runtime only switches at yield points.
 	runtime.Gosched()
-	if rc := osal.WifiScanStart(0, false, true); rc != 0 {
+	if rc := osal.WifiScanStart(0, false, false); rc != 0 {
 		println("wifi-raw: GATE3 FAIL scan_start rc=", rc)
 		return
 	}
