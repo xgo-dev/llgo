@@ -665,6 +665,17 @@ extern void phy_wakeup_init(void);
 
 static bool s_phy_calibrated;
 
+/* IDF's esp_phy_enable_wrapper (pinned esp32s31/esp_adapter.c) is
+ *   esp_phy_enable(PHY_MODEM_WIFI);
+ *   phy_wifi_enable_set(1);
+ *   set_bb_wdg(true, false, 0x18, 0xaa, false, false, false);
+ * The last two are part of the contract: phy_wifi_enable_set gates the PHY
+ * front-end, and the BB watchdog config is what IDF uses to keep the BB from
+ * panicking on RXTXPANIC while coex runs. Both symbols resolve (ROM
+ * phy_wifi_enable_set, blob set_bb_wdg). */
+extern void set_bb_wdg(bool busy_chk, bool srch_chk, uint16_t max_busy,
+                       uint16_t max_srch, bool rst_en, bool int_en, bool clr);
+
 void llgo_osal_phy_enable(void) {
     phy_init_param_set(1);
     if (!s_phy_calibrated) {
@@ -680,9 +691,12 @@ void llgo_osal_phy_enable(void) {
     } else {
         phy_wakeup_init();
     }
+    phy_wifi_enable_set(1);
+    set_bb_wdg(true, false, 0x18, 0xaa, false, false, false);
 }
 
 void llgo_osal_phy_disable(void) {
+    phy_wifi_enable_set(0);
     llgo_osal_note_stub("phy_disable");
 }
 
