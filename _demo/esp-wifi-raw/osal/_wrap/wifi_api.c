@@ -605,6 +605,62 @@ void llgo_wifi_gic_dump(void) {
     }
 }
 
+/* Targeted dump of the connect state machine fields the ROM scan-done
+ * continuation reads (s0 = g_ic+0x1190 continuation base, ic = *(0x2f000804),
+ * rc = ic-style record whose pointer sits in the s0+0x10 list head). */
+void llgo_wifi_cnx_state_dump(void) {
+    extern uint8_t g_ic[];
+    uint8_t *base = g_ic; /* linked g_ic == 0x2f00457c == continuation s0 */
+    uint8_t **icp = (uint8_t **)0x2f000804;
+    uint8_t *ic = *icp;
+    char b[160];
+    int n = snprintf(b, sizeof b, "wifi-raw: CNXDUMP base=%p ic=%p\n", (void *)base, (void *)ic);
+    write(1, b, (size_t)n);
+    n = snprintf(b, sizeof b, "wifi-raw: CNXDUMP s0+10=%08x s0+14=%08x s0+144?\n",
+                 *(uint32_t *)(void *)(base + 0x10), *(uint32_t *)(void *)(base + 0x14));
+    write(1, b, (size_t)n);
+    uint32_t rc = *(uint32_t *)(void *)(base + 0x10);
+    if (rc >= 0x2f000000 && rc < 0x2f010000) {
+        n = snprintf(b, sizeof b, "wifi-raw: CNXDUMP rc=%08x rc+140:", rc);
+        for (int i = 0; i < 6; i++) {
+            uint32_t v = *(uint32_t *)(void *)(rc + 0x140 + i * 4);
+            n += snprintf(b + n, sizeof b - (size_t)n, " %08x", (unsigned)v);
+        }
+        n += snprintf(b + n, sizeof b - (size_t)n, "\n");
+        write(1, b, (size_t)n);
+    }
+    n = snprintf(b, sizeof b, "wifi-raw: CNXDUMP s0+2b0:");
+    for (int i = 0; i < 8; i++) {
+        n += snprintf(b + n, sizeof b - (size_t)n, " %02x", (unsigned)base[0x2b0 + i]);
+    }
+    n += snprintf(b + n, sizeof b - (size_t)n, " s0+2b8:");
+    for (int i = 0; i < 8; i++) {
+        n += snprintf(b + n, sizeof b - (size_t)n, " %02x", (unsigned)base[0x2b8 + i]);
+    }
+    n += snprintf(b + n, sizeof b - (size_t)n, "\n");
+    write(1, b, (size_t)n);
+    n = snprintf(b, sizeof b, "wifi-raw: CNXDUMP scanflags=%08x sub140=%02x suba4=%08x",
+                 *(uint32_t *)(void *)0x2f005138,
+                 *(uint8_t *)(void *)(0x2f0261dc + 0x140),
+                 *(uint32_t *)(void *)(0x2f0261dc + 0xa4));
+    n += snprintf(b + n, sizeof b - (size_t)n, " act684=%02x pas67c=%02x s0+74=%08x\n",
+                  *(uint8_t *)(void *)0x2f001684, *(uint8_t *)(void *)0x2f00167c,
+                  *(uint32_t *)(void *)(base + 0x74));
+    write(1, b, (size_t)n);
+    if (ic != 0 && (uintptr_t)ic >= 0x2f000000 && (uintptr_t)ic < 0x2f010000) {
+        n = snprintf(b, sizeof b, "wifi-raw: CNXDUMP ic+9c:");
+        for (int i = 0; i < 4; i++) {
+            n += snprintf(b + n, sizeof b - (size_t)n, " %02x", (unsigned)ic[0x9c + i]);
+        }
+        n += snprintf(b + n, sizeof b - (size_t)n, " ic+49c:");
+        for (int i = 0; i < 20; i++) {
+            n += snprintf(b + n, sizeof b - (size_t)n, " %02x", (unsigned)ic[0x49c + i]);
+        }
+        n += snprintf(b + n, sizeof b - (size_t)n, "\n");
+        write(1, b, (size_t)n);
+    }
+}
+
 static int gic_ops_stub(void) { return 0; }
 
 /* Experiment: the six mask-ROM ops pointers at g_ic+0x330..0x344 are zero

@@ -108,6 +108,7 @@ func main() {
 		println("wifi-raw: ap[", i, "] ssid=", ssid, " ch=", int(ap.Channel), " rssi=", int(ap.RSSI))
 	}
 	println("wifi-raw: GATE3 OK")
+	osal.CnxStateDump()
 
 	println("wifi-raw: gate4 connect (best effort)")
 	osal.TimerTraceSet(true)
@@ -120,6 +121,7 @@ func main() {
 	}
 	if _, ok := waitEvent(osal.EvStaConnected, 20*time.Second); !ok {
 		println("wifi-raw: GATE4 FAIL no STA_CONNECTED")
+		osal.CnxStateDump()
 		osal.EventHistogram()
 		return
 	}

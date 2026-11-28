@@ -82,9 +82,16 @@ func cGicOpsProbe()
 // GicDump prints the blob's g_ic window for IDF comparison.
 func GicDump() { cGicDump() }
 
+// CnxStateDump prints the connect state-machine fields the ROM scan-done
+// continuation consults (s0 state bytes, ic flags, rc record).
+func CnxStateDump() { cCnxStateDump() }
+
 //
 //go:linkname cGicDump C.llgo_wifi_gic_dump
 func cGicDump()
+
+//go:linkname cCnxStateDump C.llgo_wifi_cnx_state_dump
+func cCnxStateDump()
 
 // EspTimerUsForProbe exposes the OSAL _esp_timer_get_time for rate checks.
 func EspTimerUsForProbe() int64 { return cEspTimerUs() }
