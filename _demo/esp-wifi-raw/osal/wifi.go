@@ -58,6 +58,13 @@ func ExcSelfTest() { cExcSelfTest() }
 //go:linkname cExcSelfTest C.llgo_wifi_exc_selftest
 func cExcSelfTest()
 
+// WdevWinDump prints pp_wdev_funcs 0x400..0x500.
+func WdevWinDump() { cWdevWinDump() }
+
+//
+//go:linkname cWdevWinDump C.llgo_wifi_wdev_win_dump
+func cWdevWinDump()
+
 // WdevProbe prints pp_wdev_funcs + the six g_ic ops slots.
 func WdevProbe() { cWdevProbe() }
 

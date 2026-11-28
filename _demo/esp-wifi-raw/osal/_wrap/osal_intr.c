@@ -253,6 +253,28 @@ __attribute__((used)) void llgo_osal_exc_report_full(uintptr_t sp) {
         b[i++] = '\n';
         write(1, b, (size_t)i);
         }
+    /* Interrupted-context stack window: the return-address chain lives at
+     * sp0; the registers alone can carry a corrupted ra. */
+    {
+        uintptr_t sp0 = f[0];
+        uintptr_t *st = (uintptr_t *)sp0;
+        for (int k = 0; k < 32; k += 4) {
+            i = 0;
+            b[i++] = 'S';
+            b[i++] = 'T';
+            b[i++] = ' ';
+            b[i++] = hex[(k >> 4) & 0xf];
+            b[i++] = hex[k & 0xf];
+            b[i++] = ':';
+            for (int j = 0; j < 4; j++) {
+                uint32_t v = (uint32_t)st[k + j];
+                b[i++] = ' ';
+                for (int d = 7; d >= 0; d--) b[i++] = hex[(v >> (4 * d)) & 0xf];
+            }
+            b[i++] = '\n';
+            write(1, b, (size_t)i);
+        }
+    }
     for (;;) {
     }
 }

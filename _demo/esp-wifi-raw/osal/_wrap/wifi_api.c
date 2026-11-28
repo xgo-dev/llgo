@@ -443,12 +443,49 @@ void llgo_wifi_coex_slot_dump(const char *tag) {
     write(1, b, (size_t)n);
 }
 
+void llgo_wifi_wdev_win_dump(void) {
+    volatile unsigned *pp = (volatile unsigned *)0x2f07ff48u;
+    unsigned wf = *pp;
+    if (wf < 0x2f000000 || wf >= 0x2f080000) {
+        return;
+    }
+    volatile unsigned *w = (volatile unsigned *)wf;
+    char b[160];
+    for (int off = 0x400; off < 0x500; off += 32) {
+        int n = snprintf(b, sizeof b, "wifi-raw: WDEV +%03x:", off);
+        for (int i = 0; i < 8; i++) {
+            n += snprintf(b + n, sizeof b - (size_t)n, " %08x",
+                          (unsigned)w[(off + i * 4) / 4]);
+        }
+        n += snprintf(b + n, sizeof b - (size_t)n, "\n");
+        write(1, b, (size_t)n);
+    }
+}
+
 void llgo_wifi_wdev_probe(void) {
     extern uint8_t g_ic[];
     char b[160];
     volatile unsigned *pp = (volatile unsigned *)0x2f07ff48u;
     unsigned wf = *pp;
-    int n = snprintf(b, sizeof b,
+    {
+        volatile unsigned *osp = (volatile unsigned *)0x2f07ff44u;
+        unsigned t = *osp;
+        char b2[128];
+        int n2 = snprintf(b2, sizeof b2, "wifi-raw: osi_tbl=%x [0..5]=%x %x %x %x %x %x\n",
+                          (unsigned)t,
+                          (t >= 0x2f000000 && t < 0x2f080000) ? ((volatile unsigned *)t)[0] : 0,
+                          (t >= 0x2f000000 && t < 0x2f080000) ? ((volatile unsigned *)t)[1] : 0,
+                          (t >= 0x2f000000 && t < 0x2f080000) ? ((volatile unsigned *)t)[2] : 0,
+                          (t >= 0x2f000000 && t < 0x2f080000) ? ((volatile unsigned *)t)[3] : 0,
+                          (t >= 0x2f000000 && t < 0x2f080000) ? ((volatile unsigned *)t)[4] : 0,
+                          (t >= 0x2f000000 && t < 0x2f080000) ? ((volatile unsigned *)t)[5] : 0);
+        write(1, b2, (size_t)n2);
+    }
+    unsigned f4d0 = (wf >= 0x2f000000 && wf < 0x2f080000)
+                        ? ((volatile unsigned *)wf)[0x4d0 / 4] : 0xdeadbeefu;
+    int n = snprintf(b, sizeof b, "wifi-raw: wdev4d0=%x\n", (unsigned)f4d0);
+    write(1, b, (size_t)n);
+    n = snprintf(b, sizeof b,
                      "wifi-raw: wdev pp=%x ic330=%x %x %x %x %x %x %x\n",
                      (unsigned)wf,
                      *(unsigned *)(void *)(g_ic + 0x330),

@@ -54,6 +54,7 @@ func main() {
 	}
 	println("wifi-raw: GATE2 OK")
 
+	osal.WdevWinDump()
 	osal.GicDump()
 	osal.GicOpsProbe()
 	println("wifi-raw: gate3 scan")
