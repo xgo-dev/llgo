@@ -740,6 +740,9 @@ var (
 
 //
 //go:linkname cAllocCount C.llgo_osal_alloc_count
+//go:linkname cSchmDump C.llgo_osal_schm_trace_dump
+func cSchmDump()
+
 var cAllocCount uint32
 
 //
@@ -757,6 +760,7 @@ var cAllocBytes uint32
 func BlkStats() {
 	println("wifi-raw: alloc n=", int(cAllocCount), "fail=", int(cAllocFail),
 		"bytes=", int(cAllocBytes), "max=", int(cAllocMax))
+	cSchmDump()
 	blkMu.Lock()
 	defer blkMu.Unlock()
 	println("wifi-raw: sem parked handles:")

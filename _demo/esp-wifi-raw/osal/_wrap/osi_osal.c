@@ -975,6 +975,46 @@ int coex_configure_preemption_end_cb(bool is_register, int (*cb)(uint32_t)) { (v
  * (calling coex_init()) made the schm periodic dispatch walk into the
  * BT/I154 NULL callbacks and crash the timer task. The blob skips coex
  * when these entries answer as un-armed, so mirror that. */
+/* Firmware-internal schm trace: a small ring of (tag, a0, a1, ret) for
+ * every schm and status entry, printed by the periodic stats
+ * hook (llgo_osal_schm_trace_dump). This makes the phase rotation and the
+ * callback selection visible without gdb. */
+#define SCHMTRACE_N 32
+static uint8_t s_schm_tag[SCHMTRACE_N];
+static uint32_t s_schm_a0[SCHMTRACE_N];
+static uint32_t s_schm_a1[SCHMTRACE_N];
+static int32_t s_schm_ret[SCHMTRACE_N];
+static volatile uint32_t s_schm_n;
+static void schm_rec(uint8_t tag, uint32_t a0, uint32_t a1, int32_t ret) {
+    uint32_t i = s_schm_n % SCHMTRACE_N;
+    s_schm_tag[i] = tag;
+    s_schm_a0[i] = a0;
+    s_schm_a1[i] = a1;
+    s_schm_ret[i] = ret;
+    s_schm_n++;
+}
+void llgo_osal_schm_trace_dump(void) {
+    char b[112];
+    uint32_t total = s_schm_n;
+    uint32_t start = total > SCHMTRACE_N ? total - SCHMTRACE_N : 0;
+    int n = snprintf(b, sizeof b, "wifi-raw: schm ops total=%u\n", (unsigned)total);
+    write(1, b, (size_t)n);
+    for (; start < total; start++) {
+        uint32_t i = start % SCHMTRACE_N;
+        n = snprintf(b, sizeof b, "wifi-raw:  schm[%u] t%u a0=%x a1=%x ret=%x\n",
+                     (unsigned)start, s_schm_tag[i], (unsigned)s_schm_a0[i],
+                     (unsigned)s_schm_a1[i], (unsigned)s_schm_ret[i]);
+        write(1, b, (size_t)n);
+    }
+    /* live schm env: [0]=wifi cb, [1]/[2]=bt/i154, +0x10=guard/scheme */
+    volatile unsigned *env = (volatile unsigned *)0x2f0006a4u;
+    n = snprintf(b, sizeof b,
+                 "wifi-raw:  schm_env cb0=%x cb1=%x cb2=%x f10=%x f14=%x\n",
+                 (unsigned)env[0], (unsigned)env[1], (unsigned)env[2],
+                 (unsigned)env[4], (unsigned)env[5]);
+    write(1, b, (size_t)n);
+}
+
 int llgo_osal_coex_init(void) { return 0; }
 void llgo_osal_coex_deinit(void) {}
 int llgo_osal_coex_enable(void) { return 0; }
@@ -985,7 +1025,10 @@ void llgo_osal_coex_disable(void) {}
  * dispatches into the static-zero BT/I154 callbacks. The libcoexist
  * forward would answer from half-initialized state here, so answer the
  * idle bitmap directly. */
-uint32_t llgo_osal_coex_status_get(void) { return 0; }
+uint32_t llgo_osal_coex_status_get(void) {
+    schm_rec(3, 1, 0, 0);
+    return 0;
+}
 void llgo_osal_coex_condition_set(uint32_t type, bool dissatisfy) { (void)type; (void)dissatisfy; }
 int llgo_osal_coex_wifi_request(uint32_t event, uint32_t latency, uint32_t duration) { (void)event; (void)latency; (void)duration; return 0; }
 int llgo_osal_coex_wifi_release(uint32_t event) { (void)event; return 0; }
@@ -998,8 +1041,19 @@ int llgo_osal_coex_schm_interval_set(uint32_t interval) { return 0; }
 uint32_t llgo_osal_coex_schm_interval_get(void) { return 0; }
 uint8_t llgo_osal_coex_schm_curr_period_get(void) { return 0; }
 void *llgo_osal_coex_schm_curr_phase_get(void) { return 0; }
-int llgo_osal_coex_schm_process_restart(void) { return coex_schm_process_restart(); }
-int llgo_osal_coex_schm_register_cb(int kind, int (*cb)(int)) { return coex_schm_register_callback((coex_schm_callback_type_t)kind, (void *)cb); }
+/* coex-off adapter parity: the golden firmware's wrappers compile to
+ * no-ops. Registering the phase callback re-arms the schm period timer
+ * (interval 1000 ms from coex_schm_env), whose dispatch walks cb[scheme]
+ * with scheme=2 (the static BT slot) and faults on the NULL callback.
+ * Recording only - no libcoexist calls. */
+int llgo_osal_coex_schm_process_restart(void) {
+    schm_rec(1, 0, 0, 0);
+    return 0;
+}
+int llgo_osal_coex_schm_register_cb(int kind, int (*cb)(int)) {
+    schm_rec(2, (uint32_t)kind, (uint32_t)(uintptr_t)cb, 0);
+    return 0;
+}
 int llgo_osal_coex_register_start_cb(int (*cb)(void)) { return coex_register_start_cb(cb); }
 int llgo_osal_coex_schm_flexible_period_set(uint8_t period) { return coex_schm_flexible_period_set(period); }
 uint8_t llgo_osal_coex_schm_flexible_period_get(void) { return coex_schm_flexible_period_get(); }
