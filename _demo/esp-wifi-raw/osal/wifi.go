@@ -101,6 +101,15 @@ func cSupplicantInit() int32
 //go:linkname cCoexSlotDump C.llgo_wifi_coex_slot_dump
 func cCoexSlotDump(tag *byte)
 
+// CoexistFuncsDump prints the ROM coexist_funcs dispatch table window and
+// the live schm env (the +0x28/+0x30 slots are the indirect-call sites on
+// the scan channel-switch path).
+func CoexistFuncsDump() { cCoexistFuncsDump() }
+
+//
+//go:linkname cCoexistFuncsDump C.llgo_wifi_coexist_funcs_dump
+func cCoexistFuncsDump()
+
 func cWifiInit() int32
 
 func WifiDeinit() int32 { return apiCall(cWifiDeinit) }

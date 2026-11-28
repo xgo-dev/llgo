@@ -31,7 +31,7 @@ print('flash.bin:', len(flash), 'bytes')
 EOF
 
 "$EMU" --chip esp32s31 --firmware "$DIR/flash.bin" \
-    --console usb-jtag --timeout 30s >"$LOG" 2>&1
+    --console usb-jtag --timeout ${EMU_TIMEOUT:-60s} >"$LOG" 2>&1
 RC=$?
 echo "emu exit=$RC (log: $LOG)"
 tr -d '\r' <"$LOG" | grep -vE "^\[INFO|^\[WARN|^\s*$" | tail -30

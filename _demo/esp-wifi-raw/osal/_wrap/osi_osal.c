@@ -611,7 +611,56 @@ void *llgo_osal_malloc(size_t size) {
     if (p == 0) llgo_osal_alloc_fail++;
     return p;
 }
-void llgo_osal_free(void *p) { free(p); }
+/* Free-path forensics: the coexist dispatch table (0x38 bytes, allocated
+ * by coex_rom_osi_funcs_init via _malloc_internal and published at ROM slot
+ * 0x2f07ff9c) must stay valid for the whole radio session - the blob's
+ * grant-protect path dispatches through it on every channel switch. Record
+ * the return address of any free() that targets it, plus ring-buffer the
+ * table's dispatch slots so a recycle between the 1 Hz stats dumps shows up
+ * with its exact ordering. */
+volatile uint32_t llgo_osal_coextbl_free_n;
+volatile uint32_t llgo_osal_coextbl_free_ra;
+volatile uint32_t llgo_osal_coextbl_snap_n;
+#define COEXTBL_SNAP 64
+static volatile uint32_t s_coextbl_snap[COEXTBL_SNAP];
+static volatile uint32_t s_coextbl_val[COEXTBL_SNAP];
+void llgo_osal_coextbl_note(void) {
+    uint32_t slot = *(volatile uint32_t *)0x2f07ff9cu;
+    uint32_t v = (slot >= 0x2f000000u && slot < 0x2f080000u)
+                     ? *(volatile uint32_t *)(slot + 0x30) : 0;
+    uint32_t n = llgo_osal_coextbl_snap_n;
+    if (n < 0x80000000u && (n == 0 || s_coextbl_val[(n - 1) % COEXTBL_SNAP] != v)) {
+        s_coextbl_snap[n % COEXTBL_SNAP] = slot;
+        s_coextbl_val[n % COEXTBL_SNAP] = v;
+        llgo_osal_coextbl_snap_n = n + 1;
+    }
+}
+void llgo_osal_coextbl_dump(void) {
+    char b[96];
+    uint32_t total = llgo_osal_coextbl_snap_n;
+    uint32_t start = total > COEXTBL_SNAP ? total - COEXTBL_SNAP : 0;
+    int n = snprintf(b, sizeof b, "wifi-raw: coextbl snaps=%u free_n=%u free_ra=%x\n",
+                     (unsigned)total, (unsigned)llgo_osal_coextbl_free_n,
+                     (unsigned)llgo_osal_coextbl_free_ra);
+    write(1, b, (size_t)n);
+    for (; start < total; start++) {
+        uint32_t i = start % COEXTBL_SNAP;
+        n = snprintf(b, sizeof b, "wifi-raw:  coextbl[%u] tbl=%x s30=%x\n",
+                     (unsigned)start, (unsigned)s_coextbl_snap[i],
+                     (unsigned)s_coextbl_val[i]);
+        write(1, b, (size_t)n);
+    }
+}
+void llgo_osal_free(void *p) {
+    if (p != 0 && (uintptr_t)p >= 0x2f000000u && (uintptr_t)p < 0x2f080000u) {
+        uint32_t slot = *(volatile uint32_t *)0x2f07ff9cu;
+        if ((uint32_t)(uintptr_t)p == slot) {
+            llgo_osal_coextbl_free_ra = (uint32_t)__builtin_return_address(0);
+            llgo_osal_coextbl_free_n++;
+        }
+    }
+    free(p);
+}
 volatile uint32_t llgo_osal_minternal_n;
 volatile uint32_t llgo_osal_minternal_fail;
 volatile uint32_t llgo_osal_minternal_last;
@@ -1042,6 +1091,7 @@ static volatile uint32_t s_wdev_n;
 static uint32_t s_wdev_last_wf;
 static uint32_t s_wdev_last_f4d0 = 0xdeadbeefu;
 void llgo_osal_wdev_ring_note(void) {
+    llgo_osal_coextbl_note();
     volatile unsigned *pp = (volatile unsigned *)0x2f07ff48u;
     unsigned wf = *pp;
     unsigned f = 0xdeadbeefu;
@@ -1075,7 +1125,8 @@ void llgo_osal_wdev_ring_dump(void) {
 void llgo_osal_schm_trace_dump(void) {
     char b[112];
     uint32_t total = s_schm_n;
-    uint32_t start = total > SCHMTRACE_N ? total - SCHMTRACE_N : 0;
+    uint32_t show = SCHMTRACE_N > 8 ? 8 : SCHMTRACE_N;
+    uint32_t start = total > show ? total - show : 0;
     int n = snprintf(b, sizeof b, "wifi-raw: schm ops total=%u\n", (unsigned)total);
     write(1, b, (size_t)n);
     for (; start < total; start++) {

@@ -69,12 +69,12 @@ extern int esp_wifi_set_storage(uint32_t storage);
  * parameter tables. */
 void phy_init_param_set(uint8_t param);
 
-/* libcoexist.a: the host side of esp_wifi_init calls coex_init() before the
- * blob init (IDF wifi_init.c line ~463, CONFIG_SW_COEXIST_ENABLE branch),
- * which brings the scheduler env up before any blob coex_schm_lock call. */
-int coex_init(void);
+/* libcoexist.a: the IDF wifi_init coex branch (CONFIG_ESP_COEX_SW_COEXIST
+ * builds) arms the coexist environment with exactly this sequence before
+ * esp_wifi_init_internal. */
 esp_err_t esp_coex_adapter_register(coex_adapter_funcs_t *funcs);
 esp_err_t coex_pre_init(void);
+int coex_init(void);
 
 /* Regulatory tables from the pinned IDF (kept verbatim; see header). */
 extern const wifi_regdomain_t regdomain_table[];
@@ -186,6 +186,15 @@ int esp_wifi_init(const wifi_init_config_t *config) {
      * paths dereference - left NULL it faults on the first store, seen as a
      * crash inside phy_tsens_temp_read_local during wifi_sta_start). */
     phy_init_param_set(1);
+    /* Arm coexist exactly like the IDF wifi_init coex branch: register the
+     * adapter table, bring the scheduler env up, then coex_init. The blob
+     * calls phy_acquire_grant_protect unconditionally around every RF
+     * re-tune (start and scan channel switch), and that request dispatches
+     * through the ROM coexist_funcs table that coex_init fills - un-armed
+     * slots fault on the first tx-gain calibration. The OSI layer's _coex_*
+     * entries stay no-op stubs: libcoexist's own core init is a no-op
+     * (returns 0 immediately), so re-arming through them would be dead
+     * code; only this direct sequence produces a valid dispatch table. */
     esp_coex_adapter_register(&g_coex_adapter_funcs);
     coex_pre_init();
     coex_init();
@@ -332,8 +341,6 @@ uint32_t llgo_osal_mtvec_now(void) {
     return v;
 }
 
-static int osal_schm_stub_cb(int reason) { (void)reason; return 0; }
-
 /* Probe: the jump-table function at 0x40064fe4 writes coex_schm_env+0x10
  * (the schm scheme) when called with category in 3..10 and arg1 == 0.
  * Setting it to 0 selects the WIFI callback the blob registered, instead
@@ -385,18 +392,6 @@ int llgo_wifi_supplicant_init(void) {
     write(1, b2, (size_t)n2);
     extern void llgo_osal_mtvec_reinstall(void);
     llgo_osal_mtvec_reinstall(); /* the ROM intc helpers re-point it */
-    /* The schm env's scheme field (coex_schm_env+0x10) comes up as 2 from
-     * static data, so the schm period dispatch selects cb[2] (the I154
-     * slot) which is static-zero, and the timer task faults jumping
-     * through NULL (fault report: mepc=0, sp on the schm stack,
-     * s0=coex_schm base). Register stub callbacks for the BT and I154
-     * slots through the proper API so every scheme dispatches somewhere
-     * valid; wifi remains registered by the blob itself. */
-    {
-        extern int coex_schm_register_callback(int type, void *cb);
-        coex_schm_register_callback(1, (void *)osal_schm_stub_cb);
-        coex_schm_register_callback(2, (void *)osal_schm_stub_cb);
-    }
     int r = esp_wifi_register_wpa_cb_internal(&s_wpa_cb);
     {
         char b3[96];
@@ -441,6 +436,45 @@ void llgo_wifi_coex_slot_dump(const char *tag) {
     int n = snprintf(b, sizeof b, "wifi-raw: coex[%s] funcs0=%x schm=%x env=%x\n",
                      tag, f0, f1, f2);
     write(1, b, (size_t)n);
+}
+
+/* The coexist_funcs dispatch table (ROM slot 0x2f07ff9c) backs every
+ * indirect call on the scan channel-switch path: ROM coex_schm_interval_set
+ * jumps through +0x28 and ROM coex_hw_timer_set through +0x30 (both fault as
+ * fetch@0 when the slot is NULL). libcoexist's init fills it via
+ * coex_rom_osi_funcs_init; dumping the window per stats tick shows which
+ * slot is still NULL when scan walks the path. */
+void llgo_wifi_coexist_funcs_dump(void) {
+    volatile unsigned *slot = (volatile unsigned *)0x2f07ff9cu;
+    unsigned t = *slot;
+    char b[176];
+    int n = snprintf(b, sizeof b, "wifi-raw: COEXT %x\n", (unsigned)t);
+    write(1, b, (size_t)n);
+    if (t < 0x2f000000u || t >= 0x2f080000u) {
+        return;
+    }
+    volatile unsigned *w = (volatile unsigned *)t;
+    for (int off = 0; off < 0x38; off += 32) {
+        n = snprintf(b, sizeof b, "wifi-raw: COEXF +%02x:", off);
+        for (int i = 0; i < 8; i++) {
+            n += snprintf(b + n, sizeof b - (size_t)n, " %08x",
+                          (unsigned)w[(off + i * 4) / 4]);
+        }
+        n += snprintf(b + n, sizeof b - (size_t)n, "\n");
+        write(1, b, (size_t)n);
+    }
+    /* live schm env (ROM slot coex_schm_env_ptr target; +0x10 is the lock
+     * sem coex_schm_lock dereferences before every dispatch). */
+    volatile unsigned *env = (volatile unsigned *)0x2f0006acu;
+    for (int off = 0; off < 0x30; off += 32) {
+        n = snprintf(b, sizeof b, "wifi-raw: SCHME +%02x:", off);
+        for (int i = 0; i < 8; i++) {
+            n += snprintf(b + n, sizeof b - (size_t)n, " %08x",
+                          (unsigned)env[(off + i * 4) / 4]);
+        }
+        n += snprintf(b + n, sizeof b - (size_t)n, "\n");
+        write(1, b, (size_t)n);
+    }
 }
 
 void llgo_wifi_wdev_win_dump(void) {

@@ -753,6 +753,10 @@ func cWdevRingNote()
 func cWdevRingDump()
 
 //
+//go:linkname cCoexTblDump C.llgo_osal_coextbl_dump
+func cCoexTblDump()
+
+//
 //go:linkname cMinternN C.llgo_osal_minternal_n
 var cMinternN uint32
 
@@ -808,6 +812,7 @@ var cAllocBytes uint32
 func BlkStats() {
 	WdevProbe()
 	cMtvecPin()
+	CoexistFuncsDump()
 	println("wifi-raw: sp_min=", int(cSpMin), "isr_n=", int(cIsrPcN))
 	for i := 0; i < 8; i++ {
 		println("wifi-raw:  isr_pc[", i, "]=", int(cIsrPc[i]))
@@ -818,6 +823,7 @@ func BlkStats() {
 		"bytes=", int(cAllocBytes), "max=", int(cAllocMax))
 	cWdevRingNote()
 	cWdevRingDump()
+	cCoexTblDump()
 	cSchmDump()
 	blkMu.Lock()
 	defer blkMu.Unlock()

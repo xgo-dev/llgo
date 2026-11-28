@@ -275,6 +275,43 @@ __attribute__((used)) void llgo_osal_exc_report_full(uintptr_t sp) {
             write(1, b, (size_t)i);
         }
     }
+    /* Fault-time coexist dispatch state: ROM coex_hw_timer_set jumps through
+     * coexist_funcs[+0x30] and ROM coex_schm_interval_set through +0x28 (the
+     * two indirect-call sites on the scan channel-switch path). The 1 Hz
+     * stats dump misses transient NULLs, so read the table here where the
+     * machine is frozen. */
+    {
+        uintptr_t cf = *(volatile uintptr_t *)0x2f07ff9cu;
+        uintptr_t schm = *(volatile uintptr_t *)0x2f07ffa0u;
+        uintptr_t adapter = *(volatile uintptr_t *)0x2f07ff98u;
+        i = 0;
+        const char *t2 = "COEXF f=";
+        while (*t2) b[i++] = *t2++;
+        for (int d = 7; d >= 0; d--) b[i++] = hex[(cf >> (4 * d)) & 0xf];
+        t2 = " schm=";
+        while (*t2) b[i++] = *t2++;
+        for (int d = 7; d >= 0; d--) b[i++] = hex[(schm >> (4 * d)) & 0xf];
+        t2 = " adp=";
+        while (*t2) b[i++] = *t2++;
+        for (int d = 7; d >= 0; d--) b[i++] = hex[(adapter >> (4 * d)) & 0xf];
+        b[i++] = '\n';
+        write(1, b, (size_t)i);
+        if (cf >= 0x2f000000u && cf < 0x2f080000u) {
+            volatile uint32_t *w = (volatile uint32_t *)cf;
+            for (int k = 0; k < 16; k += 4) {
+                i = 0;
+                b[i++] = 'C'; b[i++] = 'F'; b[i++] = ' ';
+                b[i++] = hex[(k >> 4) & 0xf]; b[i++] = hex[k & 0xf]; b[i++] = ':';
+                for (int j = 0; j < 4; j++) {
+                    uint32_t v = w[k + j];
+                    b[i++] = ' ';
+                    for (int d = 7; d >= 0; d--) b[i++] = hex[(v >> (4 * d)) & 0xf];
+                }
+                b[i++] = '\n';
+                write(1, b, (size_t)i);
+            }
+        }
+    }
     for (;;) {
     }
 }
