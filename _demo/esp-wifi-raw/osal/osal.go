@@ -745,6 +745,14 @@ var (
 func cSchmDump()
 
 //
+//go:linkname cWdevRingNote C.llgo_osal_wdev_ring_note
+func cWdevRingNote()
+
+//
+//go:linkname cWdevRingDump C.llgo_osal_wdev_ring_dump
+func cWdevRingDump()
+
+//
 //go:linkname cMinternN C.llgo_osal_minternal_n
 var cMinternN uint32
 
@@ -808,6 +816,8 @@ func BlkStats() {
 		"last=", int(cMinternLast))
 	println("wifi-raw: alloc n=", int(cAllocCount), "fail=", int(cAllocFail),
 		"bytes=", int(cAllocBytes), "max=", int(cAllocMax))
+	cWdevRingNote()
+	cWdevRingDump()
 	cSchmDump()
 	blkMu.Lock()
 	defer blkMu.Unlock()

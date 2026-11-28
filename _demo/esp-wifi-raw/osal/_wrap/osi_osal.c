@@ -1031,6 +1031,47 @@ void llgo_osal_schm_rec_pub(uint8_t tag, uint32_t a0, uint32_t a1, int32_t ret) 
     schm_rec(tag, a0, a1, ret);
 }
 
+/* 1 ms-granularity wdev sampler: called from the Go 1 ms tick. Records
+ * (pp_wdev_funcs, its 0x4d0 field) whenever either changes, into a ring,
+ * so the transient NULL window around the deinit/init rebuild is visible
+ * after the fact. */
+#define WDEVRING_N 64
+static uint32_t s_wdev_wf[WDEVRING_N];
+static uint32_t s_wdev_f4d0[WDEVRING_N];
+static volatile uint32_t s_wdev_n;
+static uint32_t s_wdev_last_wf;
+static uint32_t s_wdev_last_f4d0 = 0xdeadbeefu;
+void llgo_osal_wdev_ring_note(void) {
+    volatile unsigned *pp = (volatile unsigned *)0x2f07ff48u;
+    unsigned wf = *pp;
+    unsigned f = 0xdeadbeefu;
+    if (wf >= 0x2f000000u && wf < 0x2f080000u) {
+        f = ((volatile unsigned *)wf)[0x4d0 / 4];
+    }
+    if (wf != s_wdev_last_wf || f != s_wdev_last_f4d0) {
+        uint32_t i = s_wdev_n % WDEVRING_N;
+        s_wdev_wf[i] = wf;
+        s_wdev_f4d0[i] = f;
+        s_wdev_n++;
+        s_wdev_last_wf = wf;
+        s_wdev_last_f4d0 = f;
+    }
+}
+void llgo_osal_wdev_ring_dump(void) {
+    char b[96];
+    uint32_t total = s_wdev_n;
+    uint32_t start = total > WDEVRING_N ? total - WDEVRING_N : 0;
+    int n = snprintf(b, sizeof b, "wifi-raw: wdevring total=%u\n", (unsigned)total);
+    write(1, b, (size_t)n);
+    for (; start < total; start++) {
+        uint32_t i = start % WDEVRING_N;
+        n = snprintf(b, sizeof b, "wifi-raw:  wdevring[%u] wf=%x f4d0=%x\n",
+                     (unsigned)start, (unsigned)s_wdev_wf[i],
+                     (unsigned)s_wdev_f4d0[i]);
+        write(1, b, (size_t)n);
+    }
+}
+
 void llgo_osal_schm_trace_dump(void) {
     char b[112];
     uint32_t total = s_schm_n;
