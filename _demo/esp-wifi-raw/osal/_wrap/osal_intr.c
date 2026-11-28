@@ -151,6 +151,40 @@ bool llgo_osal_is_from_isr_context(void) {
 /* Stack dump for the NULL-call exception path: ra lives at 0(sp) at trap
  * time, caller frames above it. Print every word in the IROM window so the
  * console shows plausible return addresses. */
+/* Primary-exception report: printed before chaining to the boot trap so a
+ * nested fault inside the chained handler cannot eat the evidence. */
+__attribute__((used)) void llgo_osal_exc_report(uintptr_t sp) {
+    static const char hex[] = "0123456789abcdef";
+    uint32_t mcause, mepc, mtval;
+    __asm__ volatile("csrr %0, mcause" : "=r"(mcause));
+    __asm__ volatile("csrr %0, mepc" : "=r"(mepc));
+    __asm__ volatile("csrr %0, mtval" : "=r"(mtval));
+    /* The runtime's early writer is the only trap-safe console path (no
+     * newlib FILE, no locks): printf-family in trap context would take the
+     * stdio retarget lock the interrupted task may already hold. */
+    extern void llgo_early_write(const char *s, uint32_t n);
+    char b[80];
+    int i = 0;
+    const char *pfx = "wifi-raw: exc mcause=";
+    while (pfx[i]) { b[i] = pfx[i]; i++; }
+    for (int f = 0; f < 3; f++) {
+        uint32_t v = (f == 0) ? mcause : (f == 1) ? mepc : mtval;
+        b[i++] = ' ';
+        for (int d = 7; d >= 0; d--) {
+            b[i++] = hex[(v >> (4 * d)) & 0xf];
+        }
+    }
+    b[i++] = '\n';
+    llgo_early_write(b, (uint32_t)i);
+    /* Breakpoint (cause 3) is the semihosting exit chain - let it through.
+     * Every other fault hangs here: chaining produced a second fault inside
+     * the chained handler, which reset the chip and destroyed the evidence. */
+    if ((mcause & 0x7fffffffu) != 3u) {
+        for (;;) {
+        }
+    }
+}
+
 __attribute__((used)) void llgo_osal_nullcall_report(uintptr_t sp) {
     char b[80];
     int n = snprintf(b, sizeof b, "wifi-raw: NULL-call trap; stack=%x\n",
@@ -254,7 +288,9 @@ __attribute__((naked, aligned(64))) void llgo_osal_trap_entry(void) {
         "   mv a0, sp\n"
         "   call llgo_osal_nullcall_report\n"
         "1: j 1b\n"
-        "2: la t0, llgo_osal_prev_mtvec\n"
+        "2: mv a0, sp\n"
+        "   call llgo_osal_exc_report\n"
+        "   la t0, llgo_osal_prev_mtvec\n"
         "lw t0, 0(t0)\n"
         "lw ra, 0(sp)\n"
         "lw a0, 4(sp)\n"
@@ -418,10 +454,33 @@ void llgo_osal_intr_init(void) {
         s_osal_mtvt_table[i] = (uint32_t)(uintptr_t)llgo_osal_isr_port_entry;
     }
     __asm__ volatile ("csrw 0x307, %0" :: "r"(&s_osal_mtvt_table[0]));
+    /* Install the OSAL mtvec entry for synchronous exceptions. Nothing else
+     * ever pointed mtvec at the OSAL entry (the device boot constructor only
+     * provides the early boot vectors), so every exception chained straight
+     * into llgo_early_trap_common, whose report path itself faulted and
+     * swallowed the primary fault. Save the old base for the EBREAK chain,
+     * keep direct mode (bit0 = 0). */
+    uint32_t prev_mtvec;
+    __asm__ volatile ("csrr %0, mtvec" : "=r"(prev_mtvec));
+    llgo_osal_prev_mtvec = prev_mtvec & ~1u;
+    __asm__ volatile ("csrw mtvec, %0" :: "r"((uintptr_t)&llgo_osal_trap_entry));
     osal_wr_mintthresh(osal_thresh_byte(0)); /* admit all levels */
     uint32_t mstatus;
     __asm__ volatile ("csrr %0, mstatus" : "=r"(mstatus));
     __asm__ volatile ("csrs mstatus, %0" :: "r"(1u << 3)); /* MIE */
+}
+
+/* Re-assert the OSAL exception vector. The blob's init path calls
+ * esp_disable_hp_wdt, a ROM helper that re-points mtvec at the ROM's
+ * vectored table (observed: mtvec=0x40023c03 after esp_wifi_init); that
+ * handler has no working exception protocol on this firmware, so faults
+ * after the blob init must come back through llgo_osal_trap_entry. Call
+ * this once the blob init is done. */
+void llgo_osal_mtvec_reinstall(void) {
+    uint32_t prev_mtvec;
+    __asm__ volatile ("csrr %0, mtvec" : "=r"(prev_mtvec));
+    llgo_osal_prev_mtvec = prev_mtvec & ~1u;
+    __asm__ volatile ("csrw mtvec, %0" :: "r"((uintptr_t)&llgo_osal_trap_entry));
 }
 
 /* ---- the OSI interrupt entries ---- */

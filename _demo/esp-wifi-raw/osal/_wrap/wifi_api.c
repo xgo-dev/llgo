@@ -326,6 +326,12 @@ static wpa_funcs_osal_t s_wpa_cb;
 
 extern int esp_wifi_register_wpa_cb_internal(void *cb);
 
+uint32_t llgo_osal_mtvec_now(void) {
+    uint32_t v;
+    __asm__ volatile("csrr %0, mtvec" : "=r"(v));
+    return v;
+}
+
 int llgo_wifi_supplicant_init(void) {
     s_wpa_cb.wpa_sta_init = (int (*)(void))osal_wpa_stub_ok;
     s_wpa_cb.wpa_sta_deinit = (int (*)(void))osal_wpa_stub_ok;
@@ -355,6 +361,12 @@ int llgo_wifi_supplicant_init(void) {
     s_wpa_cb.wpa_sta_clear_curr_pmksa = (void (*)(void))osal_wpa_stub_void;
     s_wpa_cb.wpa_config_reload = (void (*)(void))osal_wpa_stub_void;
     s_wpa_cb.wpa_parse_wpa_ie_scan_only = (int (*)(const unsigned char *, unsigned, void *))osal_wpa_ie_unsupported;
+    char b2[80];
+    int n2 = snprintf(b2, sizeof b2, "wifi-raw: mtvec=%x\n",
+                      (unsigned)llgo_osal_mtvec_now());
+    write(1, b2, (size_t)n2);
+    extern void llgo_osal_mtvec_reinstall(void);
+    llgo_osal_mtvec_reinstall(); /* the blob init re-pointed it (esp_disable_hp_wdt) */
     int r = esp_wifi_register_wpa_cb_internal(&s_wpa_cb);
     char b[96];
     int n = snprintf(b, sizeof b,
