@@ -618,20 +618,33 @@ void *llgo_osal_malloc(size_t size) {
  * the return address of any free() that targets it, plus ring-buffer the
  * table's dispatch slots so a recycle between the 1 Hz stats dumps shows up
  * with its exact ordering. */
-volatile uint32_t llgo_osal_coextbl_free_n;
-volatile uint32_t llgo_osal_coextbl_free_ra;
 volatile uint32_t llgo_osal_coextbl_snap_n;
+volatile uint32_t llgo_osal_slot_free_n[3];
+volatile uint32_t llgo_osal_slot_free_ra[3];
 #define COEXTBL_SNAP 64
 static volatile uint32_t s_coextbl_snap[COEXTBL_SNAP];
 static volatile uint32_t s_coextbl_val[COEXTBL_SNAP];
+static volatile uint32_t s_coextbl_nf[COEXTBL_SNAP];
+static volatile uint32_t s_coextbl_nfv[COEXTBL_SNAP];
+static volatile uint32_t s_coextbl_wf[COEXTBL_SNAP];
+static volatile uint32_t s_coextbl_sig[COEXTBL_SNAP];
 void llgo_osal_coextbl_note(void) {
     uint32_t slot = *(volatile uint32_t *)0x2f07ff9cu;
     uint32_t v = (slot >= 0x2f000000u && slot < 0x2f080000u)
                      ? *(volatile uint32_t *)(slot + 0x30) : 0;
+    uint32_t nf = *(volatile uint32_t *)0x2f07ff90u;
+    uint32_t nfv = (nf >= 0x2f000000u && nf < 0x2f080000u)
+                       ? *(volatile uint32_t *)(nf + 0x134) : 0;
+    uint32_t wf = *(volatile uint32_t *)0x2f07ff48u;
+    uint32_t sig = slot ^ (v << 1) ^ (nf << 3) ^ (nfv << 5) ^ (wf << 7);
     uint32_t n = llgo_osal_coextbl_snap_n;
-    if (n < 0x80000000u && (n == 0 || s_coextbl_val[(n - 1) % COEXTBL_SNAP] != v)) {
+    if (n < 0x80000000u && (n == 0 || s_coextbl_sig[(n - 1) % COEXTBL_SNAP] != sig)) {
         s_coextbl_snap[n % COEXTBL_SNAP] = slot;
         s_coextbl_val[n % COEXTBL_SNAP] = v;
+        s_coextbl_nf[n % COEXTBL_SNAP] = nf;
+        s_coextbl_nfv[n % COEXTBL_SNAP] = nfv;
+        s_coextbl_wf[n % COEXTBL_SNAP] = wf;
+        s_coextbl_sig[n % COEXTBL_SNAP] = sig;
         llgo_osal_coextbl_snap_n = n + 1;
     }
 }
@@ -639,24 +652,41 @@ void llgo_osal_coextbl_dump(void) {
     char b[96];
     uint32_t total = llgo_osal_coextbl_snap_n;
     uint32_t start = total > COEXTBL_SNAP ? total - COEXTBL_SNAP : 0;
-    int n = snprintf(b, sizeof b, "wifi-raw: coextbl snaps=%u free_n=%u free_ra=%x\n",
-                     (unsigned)total, (unsigned)llgo_osal_coextbl_free_n,
-                     (unsigned)llgo_osal_coextbl_free_ra);
+    int n = snprintf(b, sizeof b,
+                     "wifi-raw: coextbl snaps=%u free=[%u/%x %u/%x %u/%x]\n",
+                     (unsigned)total,
+                     (unsigned)llgo_osal_slot_free_n[0],
+                     (unsigned)llgo_osal_slot_free_ra[0],
+                     (unsigned)llgo_osal_slot_free_n[1],
+                     (unsigned)llgo_osal_slot_free_ra[1],
+                     (unsigned)llgo_osal_slot_free_n[2],
+                     (unsigned)llgo_osal_slot_free_ra[2]);
     write(1, b, (size_t)n);
     for (; start < total; start++) {
         uint32_t i = start % COEXTBL_SNAP;
-        n = snprintf(b, sizeof b, "wifi-raw:  coextbl[%u] tbl=%x s30=%x\n",
+        n = snprintf(b, sizeof b,
+                     "wifi-raw:  coextbl[%u] tbl=%x s30=%x nf=%x n134=%x wf=%x\n",
                      (unsigned)start, (unsigned)s_coextbl_snap[i],
-                     (unsigned)s_coextbl_val[i]);
+                     (unsigned)s_coextbl_val[i], (unsigned)s_coextbl_nf[i],
+                     (unsigned)s_coextbl_nfv[i], (unsigned)s_coextbl_wf[i]);
         write(1, b, (size_t)n);
     }
 }
+/* ROM slot pointers whose targets must live for the whole radio session;
+ * a free() hitting any of them invalidates a dispatch table the blob keeps
+ * calling through (coexist_funcs / net80211_funcs / pp_wdev_funcs). */
+static const volatile uint32_t *const s_live_slots[3] = {
+    (const volatile uint32_t *)0x2f07ff9cu,
+    (const volatile uint32_t *)0x2f07ff90u,
+    (const volatile uint32_t *)0x2f07ff48u,
+};
 void llgo_osal_free(void *p) {
     if (p != 0 && (uintptr_t)p >= 0x2f000000u && (uintptr_t)p < 0x2f080000u) {
-        uint32_t slot = *(volatile uint32_t *)0x2f07ff9cu;
-        if ((uint32_t)(uintptr_t)p == slot) {
-            llgo_osal_coextbl_free_ra = (uint32_t)__builtin_return_address(0);
-            llgo_osal_coextbl_free_n++;
+        for (int i = 0; i < 3; i++) {
+            if ((uint32_t)(uintptr_t)p == *s_live_slots[i]) {
+                llgo_osal_slot_free_ra[i] = (uint32_t)__builtin_return_address(0);
+                llgo_osal_slot_free_n[i]++;
+            }
         }
     }
     free(p);

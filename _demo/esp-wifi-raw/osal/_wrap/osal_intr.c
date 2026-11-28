@@ -284,6 +284,8 @@ __attribute__((used)) void llgo_osal_exc_report_full(uintptr_t sp) {
         uintptr_t cf = *(volatile uintptr_t *)0x2f07ff9cu;
         uintptr_t schm = *(volatile uintptr_t *)0x2f07ffa0u;
         uintptr_t adapter = *(volatile uintptr_t *)0x2f07ff98u;
+        uintptr_t osp = *(volatile uintptr_t *)0x2f07ff44u;
+        uintptr_t nf = *(volatile uintptr_t *)0x2f07ff90u;
         i = 0;
         const char *t2 = "COEXF f=";
         while (*t2) b[i++] = *t2++;
@@ -294,8 +296,39 @@ __attribute__((used)) void llgo_osal_exc_report_full(uintptr_t sp) {
         t2 = " adp=";
         while (*t2) b[i++] = *t2++;
         for (int d = 7; d >= 0; d--) b[i++] = hex[(adapter >> (4 * d)) & 0xf];
+        t2 = " osi=";
+        while (*t2) b[i++] = *t2++;
+        for (int d = 7; d >= 0; d--) b[i++] = hex[(osp >> (4 * d)) & 0xf];
+        if (osp >= 0x2f000000u && osp < 0x2f080000u) {
+            t2 = " [4]=";
+            while (*t2) b[i++] = *t2++;
+            uint32_t v4 = *(volatile uint32_t *)(osp + 0x4);
+            for (int d = 7; d >= 0; d--) b[i++] = hex[(v4 >> (4 * d)) & 0xf];
+            t2 = " [134]=";
+            while (*t2) b[i++] = *t2++;
+            uint32_t v13 = *(volatile uint32_t *)(osp + 0x134);
+            for (int d = 7; d >= 0; d--) b[i++] = hex[(v13 >> (4 * d)) & 0xf];
+        }
+        t2 = " n802=";
+        while (*t2) b[i++] = *t2++;
+        for (int d = 7; d >= 0; d--) b[i++] = hex[(nf >> (4 * d)) & 0xf];
         b[i++] = '\n';
         write(1, b, (size_t)i);
+        if (nf >= 0x2f000000u && nf < 0x2f080000u) {
+            volatile uint32_t *nw = (volatile uint32_t *)nf;
+            for (int k = 0x80; k < 0x150; k += 16) {
+                i = 0;
+                b[i++] = 'N'; b[i++] = 'F'; b[i++] = ' ';
+                b[i++] = hex[(k >> 8) & 0xf]; b[i++] = hex[(k >> 4) & 0xf]; b[i++] = hex[k & 0xf]; b[i++] = ':';
+                for (int j = 0; j < 4; j++) {
+                    uint32_t v = nw[(k + j * 4) / 4];
+                    b[i++] = ' ';
+                    for (int d = 7; d >= 0; d--) b[i++] = hex[(v >> (4 * d)) & 0xf];
+                }
+                b[i++] = '\n';
+                write(1, b, (size_t)i);
+            }
+        }
         if (cf >= 0x2f000000u && cf < 0x2f080000u) {
             volatile uint32_t *w = (volatile uint32_t *)cf;
             for (int k = 0; k < 16; k += 4) {
