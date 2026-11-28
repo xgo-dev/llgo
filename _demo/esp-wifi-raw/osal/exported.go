@@ -272,6 +272,7 @@ func osalTimerDone(h uintptr) { timerDrop(h) }
 //
 //export llgo_osal_event_post
 func osalEventPost(base uintptr, id int32, data uintptr, size uintptr, tickMs uint32) int32 {
+	println("wifi-raw: evpost id=", int(id), "size=", int(size), "base=", int(base))
 	if isFromISR() != 0 {
 		cfatal("event_post from ISR context")
 		return 0

@@ -146,16 +146,22 @@ func apiCall(f func() int32) int32 {
 
 // ---- event subscription (demo-facing) ----
 
-// Event IDs (esp_wifi_types_generic.h wifi_event_t).
+// Event IDs as actually delivered by the S31 blob (measured on emu via the
+// OSI _event_post trace): WIFI_READY = 2 and STA_START = 43. The S31 blob
+// offsets the public enum by 41 (esp_wifi_types_generic.h base values are
+// WIFI_READY=0 / SCAN_DONE=1 / STA_START=2), so:
+//   blob id = base id + 41   for id >= 1  (WIFI_READY stays 2 -> maps base 0?)
+// Measured pairs: id=43 (size 16, STA_START data) and id=2 (size 0). Treat
+// these as authoritative; SCAN_DONE has not been observed yet.
 const (
-	EvWiFiReady       = 0
-	EvScanDone        = 1
-	EvStaStart        = 2
-	EvStaStop         = 3
-	EvStaConnected    = 4
-	EvStaDisconnected = 5
-	EvApStart         = 6
-	EvApStop          = 7
+	EvWiFiReady       = 2
+	EvScanDone        = 42 // base 1 + 41 (unverified: never delivered yet)
+	EvStaStart        = 43 // measured
+	EvStaStop         = 44
+	EvStaConnected    = 45
+	EvStaDisconnected = 46
+	EvApStart         = 47
+	EvApStop          = 48
 )
 
 var eventCh = make(chan Event, 32)
