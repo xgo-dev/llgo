@@ -255,6 +255,11 @@ int llgo_wifi_set_sta_config(const char *ssid, const char *pass) {
 /* llgo_wifi_scan_start: build a wifi_scan_config_t. channel==0 scans all
  * channels (the demo's gate-3 flow); active scan with default times. */
 int llgo_wifi_scan_start(uint32_t channel, int32_t show_hidden, int32_t block) {
+    {
+        char dbg[48];
+        int n = snprintf(dbg, sizeof(dbg), "wifi-raw: scan_start ch=%u blk=%d\n", (unsigned)channel, (int)block);
+        write(1, dbg, (size_t)n);
+    }
     /* The vendor IDF scan example passes config=NULL for an all-channel
      * active scan, and that path is the one proven to work on emu. The
      * struct branch additionally dereferences wifi_scan_config_t fields
