@@ -81,7 +81,7 @@ def fmt(name, base, data):
     return '\n'.join(lines) + '\n'
 
 with open(outpath, 'w') as f:
-    f.write(fmt('gic_state', 0x2f0033ec+0x590, read_mem(s, 0x2f0033ec+0x590, 0x30)))
+    f.write(fmt('pm_idf', 0x2f01c13c, read_mem(s, 0x2f01c13c, 0x24)))
 
     
 print('dumped to', outpath)
