@@ -81,15 +81,8 @@ def fmt(name, base, data):
     return '\n'.join(lines) + '\n'
 
 with open(outpath, 'w') as f:
-    f.write(fmt('gic_key', 0x2f0033ec+0x1a0, read_mem(s, 0x2f0033ec+0x1a0, 0x40)))
-    f.write(fmt('gic_scan_time', 0x2f0033ec+0x460, read_mem(s, 0x2f0033ec+0x460, 0x20)))
+    f.write(fmt('gic_state', 0x2f0033ec+0x590, read_mem(s, 0x2f0033ec+0x590, 0x30)))
 
-    base = 0x2f0033ac
-    for off in range(0, 0x800, 32):
-        raw = read_mem(s, base + off, 32)
-        vals = [int.from_bytes(raw[i:i+4], 'little') for i in range(0, 32, 4)]
-        words.extend(vals)
-    f.write('gicfull ' + ' '.join('%08x' % w for w in words) + '\n')
     
 print('dumped to', outpath)
 s.close()
