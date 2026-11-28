@@ -680,6 +680,17 @@ type timerState struct {
 	repeat   bool
 }
 
+// Timer latency accounting (read by TimerStats).
+var (
+	timerMaxLate   time.Duration
+	timerFireCount int
+)
+
+// TimerStats prints the timer callback count and worst-case lateness.
+func TimerStats() {
+	println("wifi-raw: timer fires=", timerFireCount, "max_late_us=", int64(timerMaxLate/time.Microsecond))
+}
+
 var (
 	timerMu  sync.Mutex
 	timers   = map[uintptr]*timerState{}
@@ -746,6 +757,13 @@ func timerService() {
 		}
 		timerMu.Unlock()
 		for i := range fire {
+			// Latency accounting (unattended): how late the callback runs
+			// relative to its deadline.
+			late := now.Sub(fire[i].deadline)
+			if late > timerMaxLate {
+				timerMaxLate = late
+			}
+			timerFireCount++
 			callVoidPtr(fire[i].fn, fire[i].arg)
 		}
 

@@ -16,6 +16,7 @@ func Boot() {
 	egDead = map[uintptr]bool{}
 	timers = map[uintptr]*timerState{}
 	timerSrv = make(chan struct{}, 1)
+	evHisto = map[int32]int32{}
 	eventHandlers = map[uintptr]map[int32][]*EventHandler{}
 	eventCh = make(chan Event, 32)
 	bootInstall()

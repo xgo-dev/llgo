@@ -1,6 +1,7 @@
 package osal
 
 import (
+	"sync"
 	"time"
 	_ "unsafe"
 )
@@ -270,9 +271,26 @@ func osalTimerDone(h uintptr) { timerDrop(h) }
 // returns success. The library posts from task context only (net80211/pp
 // paths); an ISR post would be a bug - report it loudly.
 //
+// Event histogram for unattended observation (no breakpoints): counts every
+// (id, size) pair the blob posts. Dumped once at the end by EventHistogram.
+var (
+	evHistoMu sync.Mutex
+	evHisto   = map[int32]int32{}
+)
+
+func EventHistogram() {
+	evHistoMu.Lock()
+	defer evHistoMu.Unlock()
+	for id, n := range evHisto {
+		println("wifi-raw: evhisto id=", int(id), "n=", int(n))
+	}
+}
+
 //export llgo_osal_event_post
 func osalEventPost(base uintptr, id int32, data uintptr, size uintptr, tickMs uint32) int32 {
-	println("wifi-raw: evpost id=", int(id), "size=", int(size), "base=", int(base))
+	evHistoMu.Lock()
+	evHisto[id]++
+	evHistoMu.Unlock()
 	if isFromISR() != 0 {
 		cfatal("event_post from ISR context")
 		return 0

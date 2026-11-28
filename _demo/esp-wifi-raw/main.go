@@ -73,6 +73,8 @@ func main() {
 		return
 	}
 	if _, ok := waitEvent(osal.EvScanDone, 30*time.Second); !ok {
+		osal.EventHistogram()
+		osal.TimerStats()
 		println("wifi-raw: GATE3 FAIL no SCAN_DONE event")
 		return
 	}
