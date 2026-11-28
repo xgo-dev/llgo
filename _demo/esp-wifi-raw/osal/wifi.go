@@ -241,15 +241,17 @@ func apiCall(f func() int32) int32 {
 //
 //	blob id = base id + 41   for id >= 1  (WIFI_READY stays 2 -> maps base 0?)
 //
-// Measured pairs: id=43 (size 16, STA_START data) and id=2 (size 0). Treat
-// these as authoritative; SCAN_DONE has not been observed yet.
+// Measured wifi_event_post ids (the blob posts IDF-style ids directly):
+// boot sta_start posts both 43 (api-wrapper path) and 2 (pp path);
+// scan_done=1; sta_connected=4 ("Send sta connected event" -> event=4);
+// sta_disconnected=5 ("Send disconnect event reason=201" -> event=5).
 const (
 	EvWiFiReady       = 2
 	EvScanDone        = 1  // measured: scan_done posts wifi_event_post(id=1, size=8)
 	EvStaStart        = 43 // measured
 	EvStaStop         = 44
-	EvStaConnected    = 45
-	EvStaDisconnected = 46
+	EvStaConnected    = 4  // measured: connect posts wifi_event_post(id=4)
+	EvStaDisconnected = 5  // measured: disconnect posts wifi_event_post(id=5)
 	EvApStart         = 47
 	EvApStop          = 48
 )

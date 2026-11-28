@@ -85,11 +85,19 @@ type taskTCB struct {
 }
 
 // backingStack allocates the C stack the TCB points at.
+//
+// The library requests RTOS-thread-sized stacks (the wifi task: 3584) but
+// those budgets assume a thread that never calls into fat libc paths. The
+// task bodies here do - esp_log's level-5 formatting alone (vsnprintf plus
+// the 256-byte line buffer in llgo_osal_log_write) blew the 3584-byte wifi
+// stack mid-connect, seen as control flow derailing through the USB-serial
+// FIFO address (a7=0x2f003000, the console push register) into rodata.
+// C stacks cannot grow on demand, so double the request with a floor.
 func backingStack(depth uint32) (stack []byte, top uintptr) {
-	if depth < 2048 {
-		depth = 2048
+	if depth < 4096 {
+		depth = 4096
 	}
-	stack = make([]byte, int(depth))
+	stack = make([]byte, int(depth)*2)
 	top = uintptr(unsafe.Pointer(&stack[len(stack)-32]))
 	return stack, top
 }

@@ -258,11 +258,12 @@ __attribute__((used)) void llgo_osal_exc_report_full(uintptr_t sp) {
     {
         uintptr_t sp0 = f[0];
         uintptr_t *st = (uintptr_t *)sp0;
-        for (int k = 0; k < 32; k += 4) {
+        for (int k = 0; k < 96; k += 4) {
             i = 0;
             b[i++] = 'S';
             b[i++] = 'T';
             b[i++] = ' ';
+            b[i++] = hex[(k >> 8) & 0xf];
             b[i++] = hex[(k >> 4) & 0xf];
             b[i++] = hex[k & 0xf];
             b[i++] = ':';

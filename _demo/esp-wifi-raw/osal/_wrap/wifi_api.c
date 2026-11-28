@@ -207,6 +207,12 @@ int esp_wifi_init(const wifi_init_config_t *config) {
         return r;
     }
     s_wifi_inited = true;
+    /* The blob's wifi_log drops messages when *(0x2f0045d8) (g_ic+0x5c, the
+     * internal log level) is below the message level. Its connect state
+     * machine (cnx_sta_connect_cmd, cnx_start_handoff_cb, the auth rounds)
+     * logs at level 4, which was silently filtered. Raise it to 5 so the
+     * join chain narrates itself on the console. */
+    *(volatile uint8_t *)0x2f0045d8u = 5;
     return 0;
 }
 
@@ -332,6 +338,37 @@ static int osal_wpa_rx_mgmt(unsigned char type, unsigned char *frame, unsigned l
     return 0; /* the blob keeps its own bss table; nothing to hand off */
 }
 
+/* The blob's handoff machine calls wpa_funcs.wpa_sta_connect(bssid) as the
+ * gate between "AP chosen" and the MLME auth round; the real supplicant
+ * finishes it with a call back into libnet80211 that runs
+ * cnx_connect_to_bss -> cnx_connect_op -> ieee80211_mlme_connect_bss ->
+ * ieee80211_sta_new_state (open-system auth). Returning 0 from a stub makes
+ * the machine wait for an auth frame nobody sends - connect parked in
+ * wdev[0x140]=1 forever. Call the blob's own connect-to-bss entry with the
+ * record the bssid pointer sits in (handoff passes rc+4).
+ *
+ * cnx_connect_to_bss is a local symbol in the pinned libnet80211, but the
+ * whole blob is PC-relative code: its placement in the final image moves
+ * whenever our wrapper code size changes, so hardcoding its address is
+ * build-fragile (the last hardcoded value landed mid-function and faulted).
+ * Its intra-library offset to the exported cnx_assoc_timeout is fixed by
+ * the pinned archive, so resolve it relative to the linked symbol. */
+extern int cnx_assoc_timeout(void);
+#define CNX_CONNECT_TO_BSS() \
+    ((int (*)(void *))((uintptr_t)&cnx_assoc_timeout + 0x2acu))
+static int osal_wpa_sta_connect(unsigned char *bssid) {
+    if ((uintptr_t)bssid < 4) {
+        return -1;
+    }
+    /* cnx_connect_to_bss returns 2 when the MLME round is kicked off (its
+     * own "initiated" status, async) - the handoff machine reads any
+     * nonzero from wpa_sta_connect as "this AP failed" and blacklists it
+     * with reason 201. The real supplicant also reports plain success
+     * here; the auth outcome arrives through the MLME callbacks. */
+    CNX_CONNECT_TO_BSS()(bssid - 4);
+    return 0;
+}
+
 static wpa_funcs_osal_t s_wpa_cb;
 
 extern int esp_wifi_register_wpa_cb_internal(void *cb);
@@ -361,7 +398,7 @@ void llgo_osal_coex_schm_scheme_probe(void) {
 int llgo_wifi_supplicant_init(void) {
     s_wpa_cb.wpa_sta_init = (int (*)(void))osal_wpa_stub_ok;
     s_wpa_cb.wpa_sta_deinit = (int (*)(void))osal_wpa_stub_ok;
-    s_wpa_cb.wpa_sta_connect = (int (*)(void *))osal_wpa_stub_ok;
+    s_wpa_cb.wpa_sta_connect = (int (*)(void *))osal_wpa_sta_connect;
     s_wpa_cb.wpa_sta_connected_cb = (void (*)(void *))osal_wpa_stub_void;
     s_wpa_cb.wpa_sta_disconnected_cb = (void (*)(unsigned))osal_wpa_stub_void;
     s_wpa_cb.wpa_sta_rx_eapol = (int (*)(unsigned char *, unsigned char *, unsigned))osal_wpa_stub_ok;
@@ -704,6 +741,32 @@ void llgo_wifi_cnx_state_dump(void) {
                      *(uint32_t *)(void *)0x2f0045f0u,
                      *(uint8_t *)(void *)0x2f004711u,
                      *(uint8_t *)(void *)0x2f0047e5u);
+        write(1, b, (size_t)n);
+    }
+    {
+        /* The connect-scan retry machine: the wdev connecting-state byte
+         * (sta_connect sets 1, the handoff machine 3), the cached-AP
+         * chooser inputs (bss table at g_ic+0x2ec, per-entry flags at
+         * +0x30a), and the connect command struct's stored-AP table at
+         * ic+0xa0 (each entry: len byte then SSID bytes). */
+        uint32_t wdev = *(uint32_t *)(void *)(base + 0x10);
+        n = snprintf(b, sizeof b, "wifi-raw: CNXDUMP wdev=%08x w140=%02x b679=%02x bss:",
+                     wdev,
+                     (wdev >= 0x2f000000 && wdev < 0x2f080000)
+                         ? *(uint8_t *)(void *)(wdev + 0x140) : 0xEE,
+                     *(uint8_t *)(void *)0x2f004679u);
+        for (int i = 0; i < 36; i++) {
+            n += snprintf(b + n, sizeof b - (size_t)n, " %02x",
+                          (unsigned)base[0x2ec + i]);
+        }
+        n += snprintf(b + n, sizeof b - (size_t)n, " ap:");
+        if (ic) {
+            for (int i = 0; i < 16; i++) {
+                n += snprintf(b + n, sizeof b - (size_t)n, " %02x",
+                              (unsigned)ic[0xa0 + i]);
+            }
+        }
+        n += snprintf(b + n, sizeof b - (size_t)n, "\n");
         write(1, b, (size_t)n);
     }
     if (ic != 0 && (uintptr_t)ic >= 0x2f000000 && (uintptr_t)ic < 0x2f010000) {
