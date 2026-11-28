@@ -926,6 +926,7 @@ func timerDisarm(h uintptr) {
 }
 
 func timerSetFn(h uintptr, fn, arg uintptr) {
+	println("wifi-raw: setfn h=", int(h), "fn=", int(fn), "arg=", int(arg))
 	t := timerRecord(h)
 	timerMu.Lock()
 	t.fn, t.arg = fn, arg

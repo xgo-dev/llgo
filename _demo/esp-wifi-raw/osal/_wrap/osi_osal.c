@@ -378,8 +378,12 @@ void llgo_osal_run_task(void (*fn)(void *), void *arg) {
     fn(arg);
 }
 
-/* ets_timer callback entry: void (*)(void *). */
+/* ets_timer callback entry: void (*)(void *). Records which timer
+ * callback the OSAL fires, so the periodic dump shows whether the schm
+ * period timer walks through our timerService. */
 void llgo_osal_call_void_ptrptr(void (*fn)(void *), void *arg) {
+    extern void llgo_osal_schm_rec_pub(uint8_t tag, uint32_t a0, uint32_t a1, int32_t ret);
+    llgo_osal_schm_rec_pub(4, (uint32_t)(uintptr_t)fn, (uint32_t)(uintptr_t)arg, 0);
     fn(arg);
 }
 
@@ -985,6 +989,7 @@ static uint32_t s_schm_a0[SCHMTRACE_N];
 static uint32_t s_schm_a1[SCHMTRACE_N];
 static int32_t s_schm_ret[SCHMTRACE_N];
 static volatile uint32_t s_schm_n;
+void llgo_osal_schm_rec_pub(uint8_t tag, uint32_t a0, uint32_t a1, int32_t ret);
 static void schm_rec(uint8_t tag, uint32_t a0, uint32_t a1, int32_t ret) {
     uint32_t i = s_schm_n % SCHMTRACE_N;
     s_schm_tag[i] = tag;
@@ -993,6 +998,10 @@ static void schm_rec(uint8_t tag, uint32_t a0, uint32_t a1, int32_t ret) {
     s_schm_ret[i] = ret;
     s_schm_n++;
 }
+void llgo_osal_schm_rec_pub(uint8_t tag, uint32_t a0, uint32_t a1, int32_t ret) {
+    schm_rec(tag, a0, a1, ret);
+}
+
 void llgo_osal_schm_trace_dump(void) {
     char b[112];
     uint32_t total = s_schm_n;

@@ -334,6 +334,22 @@ uint32_t llgo_osal_mtvec_now(void) {
 
 static int osal_schm_stub_cb(int reason) { (void)reason; return 0; }
 
+/* Probe: the jump-table function at 0x40064fe4 writes coex_schm_env+0x10
+ * (the schm scheme) when called with category in 3..10 and arg1 == 0.
+ * Setting it to 0 selects the WIFI callback the blob registered, instead
+ * of the static value 2 (I154) whose slot has no writer at all. */
+void llgo_osal_coex_schm_scheme_probe(void) {
+    volatile unsigned *env = (volatile unsigned *)0x2f0006a4u;
+    char b[96];
+    int n = snprintf(b, sizeof b, "wifi-raw: scheme probe before=%x\n",
+                     (unsigned)env[4]);
+    write(1, b, (size_t)n);
+    ((void (*)(int, int, int))0x40064fe4)(3, 0, 0);
+    n = snprintf(b, sizeof b, "wifi-raw: scheme probe after=%x\n",
+                 (unsigned)env[4]);
+    write(1, b, (size_t)n);
+}
+
 int llgo_wifi_supplicant_init(void) {
     s_wpa_cb.wpa_sta_init = (int (*)(void))osal_wpa_stub_ok;
     s_wpa_cb.wpa_sta_deinit = (int (*)(void))osal_wpa_stub_ok;
