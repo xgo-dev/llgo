@@ -54,7 +54,7 @@ func main() {
 	println("wifi-raw: GATE2 OK")
 
 	println("wifi-raw: gate3 scan")
-	if rc := osal.WifiScanStart(0, false, false); rc != 0 {
+	if rc := osal.WifiScanStart(0, false, true); rc != 0 {
 		println("wifi-raw: GATE3 FAIL scan_start rc=", rc)
 		return
 	}
