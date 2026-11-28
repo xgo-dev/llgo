@@ -493,6 +493,7 @@ func queueSendInner(h uintptr, item uintptr, tickMs uint32, front bool) bool {
 			} else {
 				q.items = append(q.items, buf)
 			}
+			qsAppends++
 			close(q.wake)
 			q.wake = make(chan struct{})
 			q.mu.Unlock()
@@ -939,8 +940,17 @@ func BlkStats() {
 	}
 	println("wifi-raw: qsend n=", int(qN), "fail=", int(qFail))
 	qmu.Unlock()
+	queueMu.Lock()
+	for i, qq := range queues {
+		if !queueDead[uintptr(i+1)] {
+			println("wifi-raw: queue h=", i+1, "backlog=", len(qq.items), "cap=", qq.cap)
+		}
+	}
+	queueMu.Unlock()
 	println("wifi-raw: qrecv calls=", int(qrCount), "ok=", int(qrOK),
-		"lastq=", int(qrLastQ), "lastsig=0x", hexp(uint32(qrSig)))
+		"lastq=", int(qrLastQ), "lastsig=0x", hexp(uint32(qrSig)),
+		"appends=", int(qsAppends))
+	cRxMailboxDump()
 	for k, v := range blkIn {
 		println("wifi-raw: blk", k, "in=", v, "out=", blkOut[k])
 	}
@@ -957,6 +967,10 @@ var (
 	qN    uint32
 	qFail uint32
 )
+
+
+//go:linkname cRxMailboxDump C.llgo_wifi_rx_mailbox_dump
+func cRxMailboxDump()
 
 var peekBuf [4]byte
 
@@ -988,6 +1002,13 @@ var (
 	qrOK    uint32
 	qrSig   uintptr
 	qrLastQ uintptr
+	// queueRecv phase probe: what the last in-flight call is doing, and how
+	// many park/wake cycles it has completed. Plain variables: the reader
+	// only needs an approximate snapshot at gate-fail time.
+	qrPhase uint32 // 1=isr ring, 2=mu held, 3=parking, 4=parked, 0=idle/done
+	qrPolls uint32
+	qrParks uint32
+	qsAppends uint32
 )
 
 func firstWord(item uintptr) uintptr {

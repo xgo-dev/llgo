@@ -1036,6 +1036,18 @@ int32_t llgo_osal_wifi_rx_cb(void *buf, uint32_t len, void *eb) {
     return 0;
 }
 
+void llgo_wifi_rx_mailbox_dump(void) {
+    volatile int i;
+    printf("wifi-raw: rx mailbox seq=%d len=%d first64:\n", (int)s_rx_seq, (int)s_rx_len);
+    if (s_rx_len > 0) {
+        int n = s_rx_len < 64 ? s_rx_len : 64;
+        for (i = 0; i < n; i++) {
+            printf("%02x%s", s_rx_frame[i], (i % 16 == 15) ? "\n" : " ");
+        }
+        printf("\n");
+    }
+}
+
 int32_t llgo_wifi_rx_register(void) {
     s_rx_len = 0;
     s_rx_seq = 0;
@@ -1072,18 +1084,12 @@ int32_t llgo_wifi_rx_seq(void) { return (int32_t)s_rx_seq; }
  * asynchronously (the tx cache FIFO holds 48-byte headers only), so both
  * the header and a copy of the frame stay alive until the STA tx callback
  * reports completion for that buffer. */
-typedef struct {
-    void *next;        /* +0: single-buffer chain */
-    void *payload;     /* +4: frame bytes */
-    uint16_t tot_len;  /* +8 */
-    uint16_t len;      /* +10: what the blob transmits */
-    uint8_t type;      /* +12: sniffed for the EAPOL ether type */
-    uint8_t flags;     /* +13 */
-    uint16_t ref;      /* +14: netstack ref/free lifecycle */
-} osal_tx_pbuf_t;
-
+/* The blob consumes the frame bytes directly: the golden firmware passes
+ * esp_wifi_internal_tx the raw Ethernet frame pointer (a1 = frame start,
+ * len = frame length; verified under gdb - there is no pbuf header). The
+ * only lifetime requirement is that the bytes stay put until the STA tx
+ * callback reports the buffer back, hence the fixed pool of copies. */
 #define OSAL_TX_PBUF_MAX 4
-static osal_tx_pbuf_t s_tx_pbufs[OSAL_TX_PBUF_MAX];
 static uint8_t s_tx_payloads[OSAL_TX_PBUF_MAX][1600];
 static volatile uint32_t s_tx_pbuf_inflight;
 static volatile uint32_t s_tx_pbuf_txseen;
@@ -1100,7 +1106,7 @@ int32_t llgo_osal_wifi_tx_cb(void *buf, uint32_t len, void *ctx, int32_t status)
     s_txcb_stack[2] = (uint32_t)(uintptr_t)ctx;
     s_txcb_stack[3] = (uint32_t)status;
     for (int i = 0; i < OSAL_TX_PBUF_MAX; i++) {
-        if (&s_tx_pbufs[i] == (osal_tx_pbuf_t *)buf) {
+        if ((void *)s_tx_payloads[i] == buf) {
             s_tx_pbuf_txseen++;
             s_tx_pbuf_inflight &= ~(1u << i);
             break;
@@ -1124,17 +1130,9 @@ int32_t llgo_wifi_data_tx(void *frame, int32_t len) {
     if (slot < 0) {
         return -2; /* all pbufs still awaiting their tx callback */
     }
-    osal_tx_pbuf_t *pb = &s_tx_pbufs[slot];
     memcpy(s_tx_payloads[slot], frame, (size_t)len);
-    pb->next = NULL;
-    pb->payload = s_tx_payloads[slot];
-    pb->tot_len = (uint16_t)len;
-    pb->len = (uint16_t)len;
-    pb->type = 0;
-    pb->flags = 0;
-    pb->ref = 1;
     s_tx_pbuf_inflight |= 1u << slot;
-    return tx(0 /* WIFI_IF_STA */, pb, (uint16_t)len);
+    return tx(0 /* WIFI_IF_STA */, s_tx_payloads[slot], (uint16_t)len);
 }
 
 /* One-shot ROM word probe: verify the export slots look like code (the

@@ -1,5 +1,7 @@
 package osal
 
+import "runtime"
+
 // Minimal DHCP client over the blob's data plane. The S31 blob ships no
 // TCP/IP stack, so the packets are built by hand: Ethernet II + IPv4 +
 // UDP + BOOTP, per RFC 2131. The emu user-net gateway (192.168.4.1)
@@ -205,6 +207,10 @@ func dhcpWait(xid uint32, want byte) (byte, [4]byte, [4]byte, bool) {
 		}
 		next := cEspTimerUs() + 1000
 		for cEspTimerUs() < next {
+			// Yield: this wait runs on the cooperative fiber runtime, and a
+			// bare spin here would starve the pp task - the task that drains
+			// the TX queue the DISCOVER itself is sitting in.
+			runtime.Gosched()
 		}
 	}
 	return 0, [4]byte{}, [4]byte{}, false
