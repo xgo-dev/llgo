@@ -332,6 +332,8 @@ uint32_t llgo_osal_mtvec_now(void) {
     return v;
 }
 
+static int osal_schm_stub_cb(int reason) { (void)reason; return 0; }
+
 int llgo_wifi_supplicant_init(void) {
     s_wpa_cb.wpa_sta_init = (int (*)(void))osal_wpa_stub_ok;
     s_wpa_cb.wpa_sta_deinit = (int (*)(void))osal_wpa_stub_ok;
@@ -367,6 +369,18 @@ int llgo_wifi_supplicant_init(void) {
     write(1, b2, (size_t)n2);
     extern void llgo_osal_mtvec_reinstall(void);
     llgo_osal_mtvec_reinstall(); /* the ROM intc helpers re-point it */
+    /* The schm env's scheme field (coex_schm_env+0x10) comes up as 2 from
+     * static data, so the schm period dispatch selects cb[2] (the I154
+     * slot) which is static-zero, and the timer task faults jumping
+     * through NULL (fault report: mepc=0, sp on the schm stack,
+     * s0=coex_schm base). Register stub callbacks for the BT and I154
+     * slots through the proper API so every scheme dispatches somewhere
+     * valid; wifi remains registered by the blob itself. */
+    {
+        extern int coex_schm_register_callback(int type, void *cb);
+        coex_schm_register_callback(1, (void *)osal_schm_stub_cb);
+        coex_schm_register_callback(2, (void *)osal_schm_stub_cb);
+    }
     int r = esp_wifi_register_wpa_cb_internal(&s_wpa_cb);
     {
         char b3[96];
