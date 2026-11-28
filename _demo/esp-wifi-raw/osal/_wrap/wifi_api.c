@@ -457,6 +457,26 @@ void llgo_wifi_gic_dump(void) {
     }
 }
 
+static int gic_ops_stub(void) { return 0; }
+
+/* Experiment: the six mask-ROM ops pointers at g_ic+0x330..0x344 are zero
+ * here while IDF has them filled. Install a benign stub so a NULL call
+ * through that table cannot fault; if the scan-boundary crash disappears,
+ * the table is the missing initializer's output. */
+void llgo_wifi_gic_ops_probe(void) {
+    extern uint8_t g_ic[];
+    char b[128];
+    int n = snprintf(b, sizeof b, "wifi-raw: gic ops before: %08x %08x\n",
+                     *(unsigned *)(void *)(g_ic + 0x330),
+                     *(unsigned *)(void *)(g_ic + 0x344));
+    write(1, b, (size_t)n);
+    for (int i = 0; i < 6; i++) {
+        *(unsigned *)(void *)(g_ic + 0x330 + i * 4) = (unsigned)(uintptr_t)gic_ops_stub;
+    }
+    n = snprintf(b, sizeof b, "wifi-raw: gic ops installed\n");
+    write(1, b, (size_t)n);
+}
+
 int llgo_wifi_scan_start(uint32_t channel, int32_t show_hidden, int32_t block) {
     {
         char dbg[48];

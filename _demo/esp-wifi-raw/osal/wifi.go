@@ -51,6 +51,13 @@ func WifiInit() int32 {
 //go:linkname cSleepDefaults C.llgo_wifi_sleep_defaults
 func cSleepDefaults() int32
 
+// GicOpsProbe fills the six ops slots (experiment).
+func GicOpsProbe() { cGicOpsProbe() }
+
+//
+//go:linkname cGicOpsProbe C.llgo_wifi_gic_ops_probe
+func cGicOpsProbe()
+
 // GicDump prints the blob's g_ic window for IDF comparison.
 func GicDump() { cGicDump() }
 
