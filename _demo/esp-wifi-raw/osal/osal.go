@@ -816,7 +816,8 @@ func BlkStats() {
 	println("wifi-raw: arms ms=", armMsCount, "us=", armUsCount, "last_n=", timerArmN)
 	for i := uint32(0); i < 8 && i < timerArmN; i++ {
 		e := timerArmRing[(timerArmN-1-i)%8]
-		println("wifi-raw:  arm[-", i, "] h=", int(e.h), "ms=", e.ms, "rep=", e.rep)
+		println("wifi-raw:  arm[-", i, "] h=", int(e.h), "ms=", e.ms, "rep=", e.rep,
+			"fn=", int(e.fn))
 	}
 	println("wifi-raw: sp_min=", int(cSpMin), "isr_n=", int(cIsrPcN))
 	for i := 0; i < 8; i++ {
@@ -953,6 +954,10 @@ func timerService() {
 						println("wifi-raw: STALLED arm h=", int(h),
 							"late_ms=", int64(now.Sub(t.deadline)/time.Millisecond),
 							"fn=", int(t.fn), "arg=", int(t.arg))
+					} else {
+						println("wifi-raw: armed h=", int(h), "in_ms=",
+							int64(t.deadline.Sub(now)/time.Millisecond),
+							"rep=", t.repeat, "fn=", int(t.fn), "arg=", int(t.arg))
 					}
 				}
 			}
@@ -1002,6 +1007,7 @@ var timerArmRing [8]struct {
 	h    uintptr
 	ms   uint32
 	rep  uint32
+	fn   uintptr
 }
 var timerArmN uint32
 
@@ -1014,14 +1020,17 @@ func TimerTraceSet(on bool) { timerTrace = on }
 func timerArm(h uintptr, ms uint32, repeat bool) {
 	armMsCount++
 	i := timerArmN % 8
-	timerArmRing[i].h, timerArmRing[i].ms = h, ms
+	t := timerRecord(h)
+	timerMu.Lock()
+	fn := t.fn
+	timerMu.Unlock()
+	timerArmRing[i].h, timerArmRing[i].ms, timerArmRing[i].fn = h, ms, fn
 	if repeat {
 		timerArmRing[i].rep = 1
 	} else {
 		timerArmRing[i].rep = 0
 	}
 	timerArmN++
-	t := timerRecord(h)
 	timerMu.Lock()
 	t.dead = false
 	t.armed = true

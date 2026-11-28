@@ -650,6 +650,15 @@ void llgo_osal_coextbl_note(void) {
 }
 void llgo_osal_coextbl_dump(void) {
     char b[96];
+    {
+        extern uint32_t coex_schm_status_bitmap_get(void);
+        extern void *coex_schm_curr_phase_get(void);
+        int n2 = snprintf(b, sizeof b,
+                          "wifi-raw: coex live bitmap=%x phase=%p\n",
+                          (unsigned)coex_schm_status_bitmap_get(),
+                          coex_schm_curr_phase_get());
+        write(1, b, (size_t)n2);
+    }
     uint32_t total = llgo_osal_coextbl_snap_n;
     uint32_t start = total > COEXTBL_SNAP ? total - COEXTBL_SNAP : 0;
     int n = snprintf(b, sizeof b,
@@ -1055,6 +1064,9 @@ coex_adapter_funcs_t g_coex_adapter_funcs = {
 extern int coex_init(void);
 extern void coex_disable(void);
 extern int coex_enable(void);
+extern void coex_deinit(void);
+extern uint32_t coex_status_get(uint8_t bitmap);
+extern int coex_schm_register_callback(coex_schm_callback_type_t type, void *callback);
 
 extern void coex_condition_set(uint32_t type, bool dissatisfy);
 extern int coex_wifi_request(uint32_t event, uint32_t latency, uint32_t duration);
@@ -1178,7 +1190,7 @@ void llgo_osal_schm_trace_dump(void) {
 int llgo_osal_coex_init(void) { return 0; }
 void llgo_osal_coex_deinit(void) {}
 int llgo_osal_coex_enable(void) { return 0; }
-void llgo_osal_coex_disable(void) {}
+void llgo_osal_coex_disable(void) { coex_disable(); }
 /* With coex un-armed (IDF parity: the golden firmware never calls
  * coex_init) the schm state must report idle, or scan_op_end restarts the
  * schm cycle (pm_on_coex_schm_process_restart) and the phase rotation
@@ -1186,33 +1198,44 @@ void llgo_osal_coex_disable(void) {}
  * forward would answer from half-initialized state here, so answer the
  * idle bitmap directly. */
 uint32_t llgo_osal_coex_status_get(void) {
-    schm_rec(3, 1, 0, 0);
-    return 0;
+    uint32_t ret = coex_status_get(COEX_STATUS_GET_WIFI_BITMAP);
+    schm_rec(3, COEX_STATUS_GET_WIFI_BITMAP, 0, (int32_t)ret);
+    return ret;
 }
 void llgo_osal_coex_condition_set(uint32_t type, bool dissatisfy) { (void)type; (void)dissatisfy; }
-int llgo_osal_coex_wifi_request(uint32_t event, uint32_t latency, uint32_t duration) { (void)event; (void)latency; (void)duration; return 0; }
-int llgo_osal_coex_wifi_release(uint32_t event) { (void)event; return 0; }
-int llgo_osal_coex_wifi_channel_set(uint8_t primary, uint8_t secondary) { (void)primary; (void)secondary; return 0; }
-int llgo_osal_coex_event_duration_get(uint32_t event, uint32_t *duration) { return 0; }
-int llgo_osal_coex_pti_get(uint32_t event, uint8_t *pti) { return 0; }
-void llgo_osal_coex_schm_status_bit_clear(uint32_t type, uint32_t status) {}
-void llgo_osal_coex_schm_status_bit_set(uint32_t type, uint32_t status) {}
-int llgo_osal_coex_schm_interval_set(uint32_t interval) { return 0; }
-uint32_t llgo_osal_coex_schm_interval_get(void) { return 0; }
-uint8_t llgo_osal_coex_schm_curr_period_get(void) { return 0; }
-void *llgo_osal_coex_schm_curr_phase_get(void) { return 0; }
-/* coex-off adapter parity: the golden firmware's wrappers compile to
- * no-ops. Registering the phase callback re-arms the schm period timer
- * (interval 1000 ms from coex_schm_env), whose dispatch walks cb[scheme]
- * with scheme=2 (the static BT slot) and faults on the NULL callback.
- * Recording only - no libcoexist calls. */
+int llgo_osal_coex_wifi_request(uint32_t event, uint32_t latency, uint32_t duration) {
+    int ret = coex_wifi_request(event, latency, duration);
+    schm_rec(5, event, duration, (int32_t)ret);
+    return ret;
+}
+int llgo_osal_coex_wifi_release(uint32_t event) {
+    int ret = coex_wifi_release(event);
+    schm_rec(6, event, 0, (int32_t)ret);
+    return ret;
+}
+int llgo_osal_coex_wifi_channel_set(uint8_t primary, uint8_t secondary) { return coex_wifi_channel_set(primary, secondary); }
+int llgo_osal_coex_event_duration_get(uint32_t event, uint32_t *duration) { return coex_event_duration_get(event, duration); }
+int llgo_osal_coex_pti_get(uint32_t event, uint8_t *pti) { return coex_pti_get(event, pti); }
+void llgo_osal_coex_schm_status_bit_clear(uint32_t type, uint32_t status) { coex_schm_status_bit_clear(type, status); }
+void llgo_osal_coex_schm_status_bit_set(uint32_t type, uint32_t status) { coex_schm_status_bit_set(type, status); }
+int llgo_osal_coex_schm_interval_set(uint32_t interval) { return coex_schm_interval_set(interval); }
+uint32_t llgo_osal_coex_schm_interval_get(void) { return coex_schm_interval_get(); }
+uint8_t llgo_osal_coex_schm_curr_period_get(void) { return coex_schm_curr_period_get(); }
+void *llgo_osal_coex_schm_curr_phase_get(void) { return coex_schm_curr_phase_get(); }
+/* Forwarded to libcoexist now that coex_init arms it (wifi_api.c): the
+ * schm callback table is populated by coex_schm_init, so the phase
+ * callback registered here actually dispatches. The record-only stubs
+ * this replaces left the connect scan's chm ops without a grant - each
+ * op ran out to chm_end_op_timeout and the scan machine bailed. */
 int llgo_osal_coex_schm_process_restart(void) {
-    schm_rec(1, 0, 0, 0);
-    return 0;
+    int ret = coex_schm_process_restart();
+    schm_rec(1, 0, 0, (int32_t)ret);
+    return ret;
 }
 int llgo_osal_coex_schm_register_cb(int kind, int (*cb)(int)) {
-    schm_rec(2, (uint32_t)kind, (uint32_t)(uintptr_t)cb, 0);
-    return 0;
+    int ret = coex_schm_register_callback(kind, (void *)(uintptr_t)cb);
+    schm_rec(2, (uint32_t)kind, (uint32_t)(uintptr_t)cb, (int32_t)ret);
+    return ret;
 }
 int llgo_osal_coex_register_start_cb(int (*cb)(void)) { return coex_register_start_cb(cb); }
 int llgo_osal_coex_schm_flexible_period_set(uint8_t period) { return coex_schm_flexible_period_set(period); }
