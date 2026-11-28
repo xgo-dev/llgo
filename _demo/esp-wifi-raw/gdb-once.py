@@ -40,7 +40,7 @@ with open(out, 'w') as f:
         ptr = vals[regidx]
         f.write('reg[%d]=0x%x dump:\n' % (regidx, ptr))
         if 0x1000 < ptr < 0x40000000:
-            d = frame(s, f'm{ptr:x},40')
+            d = frame(s, f"m{ptr:x},50")
             f.write(d + '\n')
             raw = bytes.fromhex(d)
             f.write('ascii: %r\n' % raw)
