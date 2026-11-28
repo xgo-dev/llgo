@@ -852,7 +852,7 @@ func timerService() {
 			}
 		}
 		timerMu.Unlock()
-		if now.Sub(timerLastDump) > 5*time.Second {
+		if now.Sub(timerLastDump) > 1*time.Second {
 			timerLastDump = now
 			BlkStats()
 			println("wifi-raw: arms ms=", int(armMsCount), "us=", int(armUsCount),

@@ -51,6 +51,13 @@ func WifiInit() int32 {
 //go:linkname cSleepDefaults C.llgo_wifi_sleep_defaults
 func cSleepDefaults() int32
 
+// GicDump prints the blob's g_ic window for IDF comparison.
+func GicDump() { cGicDump() }
+
+//
+//go:linkname cGicDump C.llgo_wifi_gic_dump
+func cGicDump()
+
 // EspTimerUsForProbe exposes the OSAL _esp_timer_get_time for rate checks.
 func EspTimerUsForProbe() int64 { return cEspTimerUs() }
 

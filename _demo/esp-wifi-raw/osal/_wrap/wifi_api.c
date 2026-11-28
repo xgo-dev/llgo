@@ -443,6 +443,20 @@ void llgo_wifi_coex_slot_dump(const char *tag) {
     write(1, b, (size_t)n);
 }
 
+void llgo_wifi_gic_dump(void) {
+    extern uint8_t g_ic[];
+    char b[160];
+    for (int off = 0; off < 0x800; off += 32) {
+        int n = snprintf(b, sizeof b, "wifi-raw: GIC +%03x:", off);
+        for (int i = 0; i < 8; i++) {
+            uint32_t v = *(uint32_t *)(void *)(g_ic + off + i * 4);
+            n += snprintf(b + n, sizeof b - (size_t)n, " %08x", (unsigned)v);
+        }
+        n += snprintf(b + n, sizeof b - (size_t)n, "\n");
+        write(1, b, (size_t)n);
+    }
+}
+
 int llgo_wifi_scan_start(uint32_t channel, int32_t show_hidden, int32_t block) {
     {
         char dbg[48];

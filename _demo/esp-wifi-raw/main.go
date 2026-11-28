@@ -54,6 +54,7 @@ func main() {
 	}
 	println("wifi-raw: GATE2 OK")
 
+	osal.GicDump()
 	println("wifi-raw: gate3 scan")
 	tp0 := time.Now()
 	time.Sleep(100 * time.Millisecond)
