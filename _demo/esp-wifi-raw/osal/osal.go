@@ -770,6 +770,7 @@ var cAllocMax uint32
 var cAllocBytes uint32
 
 func BlkStats() {
+	WdevProbe()
 	println("wifi-raw: malloc_internal n=", int(cMinternN), "fail=", int(cMinternFail),
 		"last=", int(cMinternLast))
 	println("wifi-raw: alloc n=", int(cAllocCount), "fail=", int(cAllocFail),

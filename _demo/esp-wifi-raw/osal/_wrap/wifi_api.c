@@ -443,6 +443,33 @@ void llgo_wifi_coex_slot_dump(const char *tag) {
     write(1, b, (size_t)n);
 }
 
+void llgo_wifi_wdev_probe(void) {
+    extern uint8_t g_ic[];
+    char b[160];
+    volatile unsigned *pp = (volatile unsigned *)0x2f07ff48u;
+    unsigned wf = *pp;
+    int n = snprintf(b, sizeof b,
+                     "wifi-raw: wdev pp=%x ic330=%x %x %x %x %x %x %x\n",
+                     (unsigned)wf,
+                     *(unsigned *)(void *)(g_ic + 0x330),
+                     *(unsigned *)(void *)(g_ic + 0x334),
+                     *(unsigned *)(void *)(g_ic + 0x338),
+                     *(unsigned *)(void *)(g_ic + 0x33c),
+                     *(unsigned *)(void *)(g_ic + 0x340),
+                     *(unsigned *)(void *)(g_ic + 0x344),
+                     (unsigned)0);
+    write(1, b, (size_t)n);
+    if (wf >= 0x2f000000 && wf < 0x2f080000) {
+        volatile unsigned *w = (volatile unsigned *)wf;
+        n = snprintf(b, sizeof b,
+                     "wifi-raw: wdev[0..7]=%x %x %x %x %x %x %x %x\n",
+                     (unsigned)w[0], (unsigned)w[1], (unsigned)w[2],
+                     (unsigned)w[3], (unsigned)w[4], (unsigned)w[5],
+                     (unsigned)w[6], (unsigned)w[7]);
+        write(1, b, (size_t)n);
+    }
+}
+
 void llgo_wifi_gic_dump(void) {
     extern uint8_t g_ic[];
     char b[160];
@@ -470,8 +497,19 @@ void llgo_wifi_gic_ops_probe(void) {
                      *(unsigned *)(void *)(g_ic + 0x330),
                      *(unsigned *)(void *)(g_ic + 0x344));
     write(1, b, (size_t)n);
-    for (int i = 0; i < 6; i++) {
-        *(unsigned *)(void *)(g_ic + 0x330 + i * 4) = (unsigned)(uintptr_t)gic_ops_stub;
+    /* Copy the six wdev ops the blob itself installed into
+     * pp_wdev_funcs, instead of a constant stub. */
+    {
+        volatile unsigned *pp = (volatile unsigned *)0x2f07ff48u;
+        unsigned wf = *pp;
+        if (wf >= 0x2f000000 && wf < 0x2f080000) {
+            volatile unsigned *w = (volatile unsigned *)wf;
+            for (int i = 0; i < 6; i++) {
+                if (w[i] != 0) {
+                    *(unsigned *)(void *)(g_ic + 0x330 + i * 4) = (unsigned)w[i];
+                }
+            }
+        }
     }
     n = snprintf(b, sizeof b, "wifi-raw: gic ops installed\n");
     write(1, b, (size_t)n);

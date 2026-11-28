@@ -51,6 +51,13 @@ func WifiInit() int32 {
 //go:linkname cSleepDefaults C.llgo_wifi_sleep_defaults
 func cSleepDefaults() int32
 
+// WdevProbe prints pp_wdev_funcs + the six g_ic ops slots.
+func WdevProbe() { cWdevProbe() }
+
+//
+//go:linkname cWdevProbe C.llgo_wifi_wdev_probe
+func cWdevProbe()
+
 // GicOpsProbe fills the six ops slots (experiment).
 func GicOpsProbe() { cGicOpsProbe() }
 
