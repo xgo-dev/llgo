@@ -484,6 +484,9 @@ func queueSend(h uintptr, item uintptr, tickMs uint32, front bool) bool {
 // the package comment).
 const queuePollSlice = time.Millisecond
 
+// timerPollSlice bounds one park of the timer service goroutine.
+const timerPollSlice = time.Millisecond
+
 func queueRecv(h uintptr, item uintptr, tickMs uint32) bool {
 	q := queueByHandle(h)
 	if q == nil || item == 0 {
@@ -746,19 +749,27 @@ func timerService() {
 			callVoidPtr(fire[i].fn, fire[i].arg)
 		}
 
-		var wait <-chan time.Time
-		var timer *time.Timer
+		// Park at most timerPollSlice so a deadline is always consumed even
+		// if a kick is lost or arrives between the scan above and this park
+		// (the same bounded-park discipline queueRecv uses for ISR posts).
+		// A missed wake-up would otherwise park the service goroutine past
+		// its own deadline forever - observed as blob timers armed 26 times
+		// with zero callbacks fired.
+		d := timerPollSlice
 		if haveNext {
-			timer = time.NewTimer(time.Until(next))
-			wait = timer.C
+			if r := time.Until(next); r < d {
+				d = r
+			}
 		}
+		if d < time.Millisecond {
+			d = time.Millisecond
+		}
+		timer := time.NewTimer(d)
 		select {
 		case <-timerSrv:
-		case <-wait:
+		case <-timer.C:
 		}
-		if timer != nil {
-			timer.Stop()
-		}
+		timer.Stop()
 	}
 }
 

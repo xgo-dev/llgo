@@ -43,15 +43,16 @@ while time.time() - t0 < dur:
     w = [regs[i:i+8] for i in range(0, len(regs), 8)]
     if len(w) > 32:
         pc = int.from_bytes(bytes.fromhex(w[32]), 'little')
-        hits.append(pc)
+        a0 = int.from_bytes(bytes.fromhex(w[10]), 'little')
+        hits.append((pc, a0))
         # re-arm: emu swbreak may need re-insert; harmless if idempotent
         frame(s, f'Z0,{pc:x},4')
 s.close()
 with open(out, 'w') as f:
     f.write('addrs: ' + ' '.join(addrs) + '\n')
-    f.write('hits: ' + ' '.join(hex(h) if isinstance(h, int) else str(h) for h in hits) + '\n')
+    f.write('hits: ' + ' '.join('%s/a0=%s' % (hex(h[0]), hex(h[1])) for h in hits if isinstance(h, tuple)) + '\n')
     from collections import Counter
-    cnt = Counter(h for h in hits if isinstance(h, int))
+    cnt = Counter(h[0] for h in hits if isinstance(h, tuple))
     for a, c in cnt.most_common():
         f.write('0x%x: %d\n' % (a, c))
 print('done', len(hits), file=sys.stderr)
