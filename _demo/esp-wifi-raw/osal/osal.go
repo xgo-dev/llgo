@@ -537,6 +537,7 @@ const timerPollSlice = time.Millisecond
 func queueRecv(h uintptr, item uintptr, tickMs uint32) bool {
 	blkEnter("qrecv")
 	defer blkLeave("qrecv")
+	qrCount++
 	q := queueByHandle(h)
 	if q == nil || item == 0 {
 		return false
@@ -549,6 +550,9 @@ func queueRecv(h uintptr, item uintptr, tickMs uint32) bool {
 		// (it must not touch Go state), so the bounded park below re-checks
 		// it on every wake.
 		if isrRingGet(h, item) != 0 {
+			qrOK++
+			qrSig = firstWord(item)
+			qrLastQ = h
 			return true
 		}
 		q.mu.Lock()
@@ -562,6 +566,9 @@ func queueRecv(h uintptr, item uintptr, tickMs uint32) bool {
 			q.wake = make(chan struct{})
 			q.mu.Unlock()
 			queueCopy(item, uintptr(unsafe0(buf)), uintptr(q.itemSize))
+			qrOK++
+			qrSig = firstWord(item)
+			qrLastQ = h
 			return true
 		}
 		wake := q.wake
@@ -932,6 +939,8 @@ func BlkStats() {
 	}
 	println("wifi-raw: qsend n=", int(qN), "fail=", int(qFail))
 	qmu.Unlock()
+	println("wifi-raw: qrecv calls=", int(qrCount), "ok=", int(qrOK),
+		"lastq=", int(qrLastQ), "lastsig=0x", hexp(uint32(qrSig)))
 	for k, v := range blkIn {
 		println("wifi-raw: blk", k, "in=", v, "out=", blkOut[k])
 	}
@@ -968,6 +977,23 @@ func qRecord(qh, item uintptr, ret int32) {
 	if ret == 0 {
 		qFail++
 	}
+}
+
+// queue_recv observation: totals plus the last completed receive's queue
+// handle and item first word (the pp event code). The cooperative scheduler
+// makes plain variables race-free here; the counters show whether the pp
+// task consumes events at all.
+var (
+	qrCount uint32
+	qrOK    uint32
+	qrSig   uintptr
+	qrLastQ uintptr
+)
+
+func firstWord(item uintptr) uintptr {
+	queueCopy(uintptr(unsafe0(peekBuf[:])), item, 4)
+	return uintptr(uint32(peekBuf[0]) | uint32(peekBuf[1])<<8 |
+		uint32(peekBuf[2])<<16 | uint32(peekBuf[3])<<24)
 }
 
 // Timer latency accounting (read by TimerStats).

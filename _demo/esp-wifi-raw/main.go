@@ -163,8 +163,7 @@ func main() {
 	println("wifi-raw: rom probe tx-slot=", hex32(rom[0]), " recycle-slot=", hex32(rom[1]),
 		" rx-core=", hex32(rom[2]), " ppReg=", hex32(rom[3]))
 	println("wifi-raw: wdev 24=0x", hex32(osal.ProbeWdevRead(0x24)), " 38=0x", hex32(osal.ProbeWdevRead(0x38)),
-		" poke:", int(osal.ProbeWdevWrite(0x24, 1)), int(osal.ProbeWdevWrite(0x38, 1)),
-		" now 24=0x", hex32(osal.ProbeWdevRead(0x24)), " 38=0x", hex32(osal.ProbeWdevRead(0x38)))
+		" w8=0x", hex32(osal.ProbeWdevRead(0x8)))
 	println("wifi-raw: gate4b dhcp discover")
 	ip, ok := osal.DhcpRequest(mac, 6)
 	if !ok {
@@ -177,6 +176,7 @@ func main() {
 		g := osal.TxguardProbe()
 		println("wifi-raw: txguard p90=", hex32(g[0]), " p90+0f8=", hex32(g[1]),
 			" f68=", hex32(g[2]), " f5c=", hex32(g[3]))
+		osal.BlkStats()
 		osal.CnxStateDump()
 		return
 	}
