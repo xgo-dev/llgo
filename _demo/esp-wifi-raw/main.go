@@ -55,6 +55,9 @@ func main() {
 	println("wifi-raw: GATE2 OK")
 
 	println("wifi-raw: gate3 scan")
+	tp0 := time.Now()
+	time.Sleep(100 * time.Millisecond)
+	println("wifi-raw: clock dt_us=", int64(time.Since(tp0)/time.Microsecond))
 	// Arbitration probe: IDF's g_ic carries the default scan timing
 	// (120/360/30 at +0x42c/+0x430/+0x434); ours is zero. Pure numeric
 	// fields, safe to mirror.
