@@ -43,6 +43,13 @@
 #include <unistd.h>
 
 #include "esp_private/wifi_os_adapter.h"
+
+/* Allocation accounting (forward decls; defined near the memory section). */
+extern volatile uint32_t llgo_osal_alloc_count;
+extern volatile uint32_t llgo_osal_alloc_fail;
+extern volatile uint32_t llgo_osal_alloc_max;
+extern volatile uint32_t llgo_osal_alloc_bytes;
+void *osal_counted_malloc_r(void *reent, size_t size);
 #include "esp_phy_init.h"   /* esp_phy_init_data_t, esp_phy_calibration_data_t */
 #include "phy_init_data.h"  /* phy_init_data default table (phy_init_data.c) */
 
@@ -287,6 +294,15 @@ extern void __sinit(struct _reent *);
  * bodies are sufficient for P1. */
 static void osal_lock_noop(void) {}
 
+/* Single reent for every caller: the ROM stdio path resolves per-thread
+ * reentrancy through this slot, and blob-task contexts (the wifi/pp task
+ * goroutines) have no newlib thread registration - the default
+ * __getreent then hands back a struct whose _stdout was never sinit-ed and
+ * fwrite faults. All cooperative fibers share one console, so handing the
+ * global impure reent to everyone is exactly right here. */
+extern struct _reent *_impure_ptr;
+static struct _reent *osal_global_getreent(void) { return _impure_ptr; }
+
 static void *s_rom_syscall_table[42]; /* covers slot 0x98 and a little more */
 
 /* Slot-catch-all: called when a ROM stub jumps through a slot we did not
@@ -327,8 +343,8 @@ void llgo_osal_boot_install(void) {
      * instead of faulting. Unrouted slots (assert helper, _printf_float,
      * _cleanup_r) stay on the logging catch-all so their callers show up as
      * text. */
-    s_rom_syscall_table[0] = (void *)__getreent;   /* __getreent      0x00 */
-    s_rom_syscall_table[1] = (void *)_malloc_r;    /* malloc          0x04 */
+    s_rom_syscall_table[0] = (void *)osal_global_getreent; /* 0x00 */
+    s_rom_syscall_table[1] = (void *)osal_counted_malloc_r; /* malloc  0x04 */
     s_rom_syscall_table[2] = (void *)_free_r;      /* _free_r         0x08 */
     s_rom_syscall_table[3] = (void *)_realloc_r;   /* _realloc_r      0x0c */
     s_rom_syscall_table[5] = (void *)abort;        /* abort           0x14 */
@@ -547,16 +563,56 @@ uint32_t llgo_osal_log_timestamp(void) {
 
 /* ---- memory: newlib passthroughs ---- */
 
-void *llgo_osal_malloc(size_t size) { return malloc(size); }
+/* Allocation accounting: the blob stores allocation results into g_ic
+ * fields during init, so a NULL from the allocator later faults in scan.
+ * Two plain counters plus the largest request make that visible without a
+ * breakpoint: alloc_fail should stay 0. */
+volatile uint32_t llgo_osal_alloc_count;
+volatile uint32_t llgo_osal_alloc_bytes;
+
+/* Counts every ROM-side allocation (slot 0x04) - the blob's only malloc
+ * path, since it has no direct newlib calls. A NULL result here ends up
+ * stored into g_ic fields and faults later in scan. */
+void *osal_counted_malloc_r(void *reent, size_t size) {
+    (void)reent;
+    void *p = malloc(size);
+    llgo_osal_alloc_count++;
+    llgo_osal_alloc_bytes += (uint32_t)size;
+    if ((uint32_t)size > llgo_osal_alloc_max) llgo_osal_alloc_max = (uint32_t)size;
+    if (p == 0) llgo_osal_alloc_fail++;
+    return p;
+}
+
+volatile uint32_t llgo_osal_alloc_fail;
+volatile uint32_t llgo_osal_alloc_max;
+
+void *llgo_osal_malloc(size_t size) {
+    void *p = malloc(size);
+    llgo_osal_alloc_count++;
+    if ((uint32_t)size > llgo_osal_alloc_max) llgo_osal_alloc_max = (uint32_t)size;
+    if (p == 0) llgo_osal_alloc_fail++;
+    return p;
+}
 void llgo_osal_free(void *p) { free(p); }
 void *llgo_osal_malloc_internal(size_t size) { return malloc(size); }
 void *llgo_osal_realloc_internal(void *p, size_t size) { return realloc(p, size); }
 void *llgo_osal_calloc_internal(size_t n, size_t size) { return calloc(n, size); }
-void *llgo_osal_zalloc_internal(size_t size) { return calloc(1, size); }
+void *llgo_osal_zalloc_internal(size_t size) {
+    void *p = calloc(1, size);
+    llgo_osal_alloc_count++;
+    if ((uint32_t)size > llgo_osal_alloc_max) llgo_osal_alloc_max = (uint32_t)size;
+    if (p == 0) llgo_osal_alloc_fail++;
+    return p;
+}
 void *llgo_osal_wifi_malloc(size_t size) { return malloc(size); }
 void *llgo_osal_wifi_realloc(void *p, size_t size) { return realloc(p, size); }
 void *llgo_osal_wifi_calloc(size_t n, size_t size) { return calloc(n, size); }
-void *llgo_osal_wifi_zalloc(size_t size) { return calloc(1, size); }
+void *llgo_osal_wifi_zalloc(size_t size) {
+    void *p = calloc(1, size);
+    llgo_osal_alloc_count++;
+    if (p == 0) llgo_osal_alloc_fail++;
+    return p;
+}
 
 /* _get_free_heap_size: newlib heap view (blob uses it for flow control). */
 uint32_t llgo_osal_get_free_heap_size(void) {

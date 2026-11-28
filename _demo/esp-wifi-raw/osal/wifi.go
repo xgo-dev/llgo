@@ -34,10 +34,27 @@ const (
 // WifiInit calls esp_wifi_init with the adapter's default config
 // (wifi_api.c's g_wifi_default_config, WIFI_INIT_CONFIG_DEFAULT shape).
 func WifiInit() int32 {
-	return apiCall(func() int32 { return cWifiInit() })
+	rc := apiCall(func() int32 { return cWifiInit() })
+	if rc == 0 {
+		// IDF's esp_wifi_init wrapper seeds the sleep-timing ic fields
+		// before any scan happens; mirror that here (wifi_api.c).
+		apiCall(func() int32 { return cSleepDefaults() })
+		// And it ends with esp_supplicant_init(): the wpa callback table
+		// registration the blob needs before scanning (wifi_api.c).
+		apiCall(func() int32 { return cSupplicantInit() })
+	}
+	return rc
 }
 
+//
 //go:linkname cWifiInit C.llgo_wifi_init
+//go:linkname cSleepDefaults C.llgo_wifi_sleep_defaults
+func cSleepDefaults() int32
+
+//
+//go:linkname cSupplicantInit C.llgo_wifi_supplicant_init
+func cSupplicantInit() int32
+
 func cWifiInit() int32
 
 func WifiDeinit() int32 { return apiCall(cWifiDeinit) }
@@ -150,7 +167,9 @@ func apiCall(f func() int32) int32 {
 // OSI _event_post trace): WIFI_READY = 2 and STA_START = 43. The S31 blob
 // offsets the public enum by 41 (esp_wifi_types_generic.h base values are
 // WIFI_READY=0 / SCAN_DONE=1 / STA_START=2), so:
-//   blob id = base id + 41   for id >= 1  (WIFI_READY stays 2 -> maps base 0?)
+//
+//	blob id = base id + 41   for id >= 1  (WIFI_READY stays 2 -> maps base 0?)
+//
 // Measured pairs: id=43 (size 16, STA_START data) and id=2 (size 0). Treat
 // these as authoritative; SCAN_DONE has not been observed yet.
 const (

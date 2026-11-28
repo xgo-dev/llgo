@@ -242,7 +242,11 @@ func freeSem(h uintptr) {
 // identity discipline from the package comment: another goroutine runs while
 // we park and may overwrite the package variable, so the parked frame owns
 // the restore.
-func semTake(h uintptr, tickMs uint32) bool {
+func semTake(h uintptr, tickMs uint32) (ok bool) {
+	if h > 3 {
+		println("wifi-raw: take h=", int(h), "tick=", int(tickMs))
+		defer func() { println("wifi-raw: take h=", int(h), "ret=", ok) }()
+	}
 	blkEnter("sem")
 	defer blkLeave("sem")
 	if tickMs == timeBlocking {
@@ -284,6 +288,9 @@ func semTake(h uintptr, tickMs uint32) bool {
 }
 
 func semGive(h uintptr) bool {
+	if h > 3 {
+		println("wifi-raw: give h=", int(h))
+	}
 	s := semByHandle(h)
 	if s == nil {
 		return false
@@ -730,7 +737,25 @@ var (
 	semOwner  = map[uintptr]uintptr{}
 )
 
+//
+//go:linkname cAllocCount C.llgo_osal_alloc_count
+var cAllocCount uint32
+
+//
+//go:linkname cAllocFail C.llgo_osal_alloc_fail
+var cAllocFail uint32
+
+//
+//go:linkname cAllocMax C.llgo_osal_alloc_max
+var cAllocMax uint32
+
+//
+//go:linkname cAllocBytes C.llgo_osal_alloc_bytes
+var cAllocBytes uint32
+
 func BlkStats() {
+	println("wifi-raw: alloc n=", int(cAllocCount), "fail=", int(cAllocFail),
+		"bytes=", int(cAllocBytes), "max=", int(cAllocMax))
 	blkMu.Lock()
 	defer blkMu.Unlock()
 	println("wifi-raw: sem parked handles:")

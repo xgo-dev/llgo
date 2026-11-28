@@ -148,6 +148,23 @@ bool llgo_osal_is_from_isr_context(void) {
  * integer registers saved on the trap stack. Returns the trap disposition.
  * Never returns into Go code; the handler table holds C functions only.
  */
+/* Stack dump for the NULL-call exception path: ra lives at 0(sp) at trap
+ * time, caller frames above it. Print every word in the IROM window so the
+ * console shows plausible return addresses. */
+__attribute__((used)) void llgo_osal_nullcall_report(uintptr_t sp) {
+    char b[80];
+    int n = snprintf(b, sizeof b, "wifi-raw: NULL-call trap; stack=%x\n",
+                     (unsigned)sp);
+    write(1, b, (size_t)n);
+    for (int i = 0; i < 64; i++) {
+        uintptr_t v = ((uintptr_t *)sp)[i];
+        if (v >= 0x40000000u && v < 0x40100000u && (v & 1) == 0) {
+            n = snprintf(b, sizeof b, "wifi-raw:  sp[%d]=%x\n", i, (unsigned)v);
+            write(1, b, (size_t)n);
+        }
+    }
+}
+
 __attribute__((used)) void llgo_osal_trap_dispatch(uint32_t mcause) {
     if ((int32_t)mcause >= 0) {
         /* Exception: chain to the boot trap handler (preserves the EBREAK
@@ -201,7 +218,7 @@ __attribute__((naked, aligned(64))) void llgo_osal_trap_entry(void) {
         /* mcause bit31 set (negative) = interrupt: falls through to the
          * dispatch; bit31 clear (>= 0) = exception: chains to the boot trap
          * at label 2. */
-        "bgez a0, 2f\n"
+        "bgez a0, 3f\n"
         "call llgo_osal_trap_dispatch\n"
         /* interrupt path: full restore, mret */
         "lw ra, 0(sp)\n"
@@ -226,6 +243,17 @@ __attribute__((naked, aligned(64))) void llgo_osal_trap_entry(void) {
          * The chain target rides in t0, loaded after every other restore
          * (the boot trap never resumes the interrupted frame, so the
          * original t0 does not need to survive). */
+        /* NULL-call: jump to address 0 (unregistered callback). Print the
+         * return-address candidates off the current stack and hang instead
+         * of chaining: the boot trap would double-fault into the ROM lockup
+         * loop and the caller chain would be lost. a5 still holds mcause
+         * here (bit31 clear = exception), mepc being 0 means the faulting
+         * PC itself is the NULL target. */
+        "3: csrr a5, mepc\n"
+        "   bnez a5, 2f\n"
+        "   mv a0, sp\n"
+        "   call llgo_osal_nullcall_report\n"
+        "1: j 1b\n"
         "2: la t0, llgo_osal_prev_mtvec\n"
         "lw t0, 0(t0)\n"
         "lw ra, 0(sp)\n"

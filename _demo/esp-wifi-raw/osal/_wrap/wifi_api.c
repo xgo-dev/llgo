@@ -254,6 +254,134 @@ int llgo_wifi_set_sta_config(const char *ssid, const char *pass) {
 
 /* llgo_wifi_scan_start: build a wifi_scan_config_t. channel==0 scans all
  * channels (the demo's gate-3 flow); active scan with default times. */
+/* IDF's esp_wifi_init wrapper (components/esp_wifi/src/wifi_init.c) calls
+ * the three sleep-timing setters between init and start; the S31 blob keeps
+ * them in libnet80211 (esp_wifi_set_* veneers -> ic_set_* in libpp). Our
+ * bare-metal path skipped them, leaving part of the ic context - including
+ * the pointer at g_ic+0x1bc that scan dereferences - NULL. Defaults mirror
+ * the CONFIG_ESP_WIFI_SLP_DEFAULT_* values IDF builds with. */
+extern int esp_wifi_set_sleep_min_active_time(uint32_t time_us);
+extern int esp_wifi_set_keep_alive_time(uint64_t time_us);
+extern int esp_wifi_set_sleep_wait_broadcast_data_time(uint32_t time_us);
+extern uint8_t g_ic[];
+
+/* Supplicant callback table.  IDF's esp_wifi_init() ends with
+ * esp_supplicant_init(), which builds struct wpa_funcs (esp_wifi_driver.h)
+ * and registers it through esp_wifi_register_wpa_cb_internal().  The blob
+ * stores that pointer at g_ic+0x1bc and dereferences it all over the scan
+ * and connection paths (wpa_sta_rx_mgmt sits at +0x54); without the
+ * registration g_ic+0x1bc stays NULL and scan_add_ssid_do faults loading
+ * NULL+0x54.  Field order is copied verbatim from esp_wifi_driver.h; every
+ * entry is a stub: open-network scanning never needs the supplicant beyond
+ * the IE-parse hooks, which report "unsupported". */
+typedef struct wpa_funcs_osal {
+    int (*wpa_sta_init)(void);
+    int (*wpa_sta_deinit)(void);
+    int (*wpa_sta_connect)(void *bssid);
+    void (*wpa_sta_connected_cb)(void *bssid);
+    void (*wpa_sta_disconnected_cb)(unsigned reason_code);
+    int (*wpa_sta_rx_eapol)(unsigned char *src, unsigned char *buf, unsigned len);
+    int (*wpa_sta_in_4way_handshake)(void);
+    void *(*wpa_ap_init)(void);
+    int (*wpa_ap_deinit)(void *data);
+    int (*wpa_ap_join)(void *join);
+    int (*wpa_ap_remove)(void *bssid);
+    unsigned char *(*wpa_ap_get_wpa_ie)(void *len);
+    int (*wpa_ap_rx_eapol)(void *hapd, void *sm, unsigned char *data, unsigned len);
+    void (*wpa_ap_get_peer_spp_msg)(void *sm, int *spp_cap, int *spp_req);
+    char *(*wpa_config_parse_string)(const char *value, void *len);
+    int (*wpa_parse_wpa_ie)(const unsigned char *ie, unsigned ie_len, void *data);
+    int (*wpa_config_bss)(void *bssid);
+    int (*wpa_michael_mic_failure)(unsigned is_unicast);
+    unsigned char *(*wpa3_build_sae_msg)(void *bssid, unsigned type, void *len);
+    int (*wpa3_parse_sae_msg)(void *buf, unsigned len, unsigned type, unsigned short status);
+    int (*wpa3_hostap_handle_auth)(void *buf, unsigned len, unsigned type, unsigned short status, void *bssid);
+    int (*wpa_sta_rx_mgmt)(unsigned char type, unsigned char *frame, unsigned len,
+                           unsigned char *sender, signed char rssi,
+                           unsigned char channel, unsigned long long current_tsf);
+    void (*wpa_config_done)(void);
+    unsigned char *(*owe_build_dhie)(unsigned short group);
+    int (*owe_process_assoc_resp)(const unsigned char *rsn_ie, unsigned rsn_len,
+                                  const unsigned char *dh_ie, unsigned dh_len);
+    void (*wpa_sta_clear_curr_pmksa)(void);
+    void (*wpa_config_reload)(void);
+    int (*wpa_parse_wpa_ie_scan_only)(const unsigned char *ie, unsigned ie_len, void *data);
+} wpa_funcs_osal_t;
+
+static int osal_wpa_stub_ok(void) { return 0; }
+static int osal_wpa_stub_false(void) { return 0; }
+static void osal_wpa_stub_void(void) {}
+static int osal_wpa_ie_unsupported(const unsigned char *ie, unsigned len, void *data) {
+    (void)ie; (void)len; (void)data;
+    return -1; /* no WPA information available from the supplicant */
+}
+static int osal_wpa_rx_mgmt(unsigned char type, unsigned char *frame, unsigned len,
+                            unsigned char *sender, signed char rssi,
+                            unsigned char channel, unsigned long long tsf) {
+    (void)type; (void)frame; (void)len; (void)sender; (void)rssi; (void)channel; (void)tsf;
+    return 0; /* the blob keeps its own bss table; nothing to hand off */
+}
+
+static wpa_funcs_osal_t s_wpa_cb;
+
+extern int esp_wifi_register_wpa_cb_internal(void *cb);
+
+int llgo_wifi_supplicant_init(void) {
+    s_wpa_cb.wpa_sta_init = (int (*)(void))osal_wpa_stub_ok;
+    s_wpa_cb.wpa_sta_deinit = (int (*)(void))osal_wpa_stub_ok;
+    s_wpa_cb.wpa_sta_connect = (int (*)(void *))osal_wpa_stub_ok;
+    s_wpa_cb.wpa_sta_connected_cb = (void (*)(void *))osal_wpa_stub_void;
+    s_wpa_cb.wpa_sta_disconnected_cb = (void (*)(unsigned))osal_wpa_stub_void;
+    s_wpa_cb.wpa_sta_rx_eapol = (int (*)(unsigned char *, unsigned char *, unsigned))osal_wpa_stub_ok;
+    s_wpa_cb.wpa_sta_in_4way_handshake = (int (*)(void))osal_wpa_stub_false;
+    s_wpa_cb.wpa_ap_init = (void *(*)(void))osal_wpa_stub_void;
+    s_wpa_cb.wpa_ap_deinit = (int (*)(void *))osal_wpa_stub_false;
+    s_wpa_cb.wpa_ap_join = (int (*)(void *))osal_wpa_stub_false;
+    s_wpa_cb.wpa_ap_remove = (int (*)(void *))osal_wpa_stub_false;
+    s_wpa_cb.wpa_ap_get_wpa_ie = (unsigned char *(*)(void *))osal_wpa_stub_void;
+    s_wpa_cb.wpa_ap_rx_eapol = (int (*)(void *, void *, unsigned char *, unsigned))osal_wpa_stub_false;
+    s_wpa_cb.wpa_ap_get_peer_spp_msg = (void (*)(void *, int *, int *))osal_wpa_stub_void;
+    s_wpa_cb.wpa_config_parse_string = (char *(*)(const char *, void *))osal_wpa_stub_void;
+    s_wpa_cb.wpa_parse_wpa_ie = (int (*)(const unsigned char *, unsigned, void *))osal_wpa_ie_unsupported;
+    s_wpa_cb.wpa_config_bss = (int (*)(void *))osal_wpa_stub_ok;
+    s_wpa_cb.wpa_michael_mic_failure = (int (*)(unsigned))osal_wpa_stub_ok;
+    s_wpa_cb.wpa3_build_sae_msg = (unsigned char *(*)(void *, unsigned, void *))osal_wpa_stub_void;
+    s_wpa_cb.wpa3_parse_sae_msg = (int (*)(void *, unsigned, unsigned, unsigned short))osal_wpa_stub_ok;
+    s_wpa_cb.wpa3_hostap_handle_auth = (int (*)(void *, unsigned, unsigned, unsigned short, void *))osal_wpa_stub_ok;
+    s_wpa_cb.wpa_sta_rx_mgmt = (int (*)(unsigned char, unsigned char *, unsigned, unsigned char *, signed char, unsigned char, unsigned long long))osal_wpa_rx_mgmt;
+    s_wpa_cb.wpa_config_done = (void (*)(void))osal_wpa_stub_void;
+    s_wpa_cb.owe_build_dhie = (unsigned char *(*)(unsigned short))osal_wpa_stub_void;
+    s_wpa_cb.owe_process_assoc_resp = (int (*)(const unsigned char *, unsigned, const unsigned char *, unsigned))osal_wpa_stub_ok;
+    s_wpa_cb.wpa_sta_clear_curr_pmksa = (void (*)(void))osal_wpa_stub_void;
+    s_wpa_cb.wpa_config_reload = (void (*)(void))osal_wpa_stub_void;
+    s_wpa_cb.wpa_parse_wpa_ie_scan_only = (int (*)(const unsigned char *, unsigned, void *))osal_wpa_ie_unsupported;
+    int r = esp_wifi_register_wpa_cb_internal(&s_wpa_cb);
+    char b[96];
+    int n = snprintf(b, sizeof b,
+                     "wifi-raw: wpa-cb registered rc=%x ic+1bc=%x ic+1b0=%x ic+1ac=%x\n",
+                     (unsigned)r, (unsigned)(uintptr_t)*(void **)(void *)(g_ic + 0x1bc),
+                     (unsigned)(uintptr_t)*(void **)(void *)(g_ic + 0x1b0),
+                     (unsigned)(uintptr_t)*(void **)(void *)(g_ic + 0x1ac));
+    write(1, b, (size_t)n);
+    return r;
+}
+
+int llgo_wifi_sleep_defaults(void) {
+    char b[96];
+    int n;
+    n = snprintf(b, sizeof b, "wifi-raw: pre-setters ic+1bc=%x\n",
+                 (unsigned)(uintptr_t)*(void **)(void *)(g_ic + 0x1bc));
+    write(1, b, (size_t)n);
+    int r = 0;
+    r |= esp_wifi_set_sleep_min_active_time(15000);      /* 15 * 1000 */
+    r |= esp_wifi_set_keep_alive_time(10000000ull);      /* 10 * 1000 * 1000 */
+    r |= esp_wifi_set_sleep_wait_broadcast_data_time(10000); /* 10 * 1000 */
+    n = snprintf(b, sizeof b, "wifi-raw: post-setters ic+1bc=%x rc=%x\n",
+                 (unsigned)(uintptr_t)*(void **)(void *)(g_ic + 0x1bc), (unsigned)r);
+    write(1, b, (size_t)n);
+    return r;
+}
+
 int llgo_wifi_scan_start(uint32_t channel, int32_t show_hidden, int32_t block) {
     {
         char dbg[48];
