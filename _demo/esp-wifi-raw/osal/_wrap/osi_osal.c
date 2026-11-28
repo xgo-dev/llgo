@@ -706,8 +706,10 @@ int llgo_osal_phy_update_country_info(const char *country) {
     return 1; /* IDF: true unless the power table update failed */
 }
 
+void llgo_osal_wifi_reset_mac_impl(void);  /* clocks_ll::reset_wifi_mac */
+
 void llgo_osal_wifi_reset_mac(void) {
-    llgo_osal_note_stub("wifi_reset_mac");
+    llgo_osal_wifi_reset_mac_impl();
 }
 
 /* wifi_clock_enable = periph_ctrl wifi_module_enable reduced to the modem
@@ -725,17 +727,50 @@ void llgo_osal_wifi_reset_mac(void) {
  * asserts its interrupt (the first scan attempt hung exactly there). */
 #define OSAL_MODEMSYS_BASE 0x20109C00u /* MODEM_BASE(0x20100000)+0x9c00 */
 
+/* Clock bring-up, transcribed from esp-hal esp-radio's esp32s31
+ * radio_clocks (the reference that works on this chip):
+ *   clocks_ll::init_clocks():
+ *     HP_SYS_CLKRST.modem_conf: apb|clk|pll on, xtal off  - written TWICE,
+ *       the second time also selecting modem_clk_source_sel (PLL).
+ *       Bit map (soc/hp_sys_clkrst_struct.h:3580-3605):
+ *         0 apb, 1 rst_en, 2 clk, 3 clk_source_sel, 4 pll, 5 xtal
+ *     MODEM_SYSCON.clk_conf1: clk_wifibb_80x1_en (bit7 of 0..10 block).
+ *   clocks_ll::enable_wifi(): clk_conf1 modem_syscon_clk_conf(+0x04)?
+ *     -> esp-radio writes the ten clk_wifi / wifibb bits of clk_conf1(+0x14).
+ *   enable_coex(): MODEM_LPCON.clk_conf(+0x18) clk_coex_en (bit1).
+ * esp-radio's comment: every radio and the PHY need the modem on the PLL
+ * clock and clk_wifibb_80x1_en *before their first register access*.
+ */
+#define OSAL_MODEM_LPCON_BASE 0x2010F000u /* MODEM_PWR_BASE(0x2010D000)+0x2000 */
+
 void llgo_osal_wifi_clock_enable(void) {
     uint32_t conf = OSAL_REG32(0x20587000u + 0x1e0u);
-    conf |= (1u << 0) | (1u << 2); /* modem_apb_clk_en | modem_clk_en */
-    conf &= ~(1u << 1);            /* modem_rst_en = not-in-reset */
+    conf |= (1u << 0) | (1u << 2) | (1u << 4); /* apb | clk | pll */
+    conf &= ~((1u << 1) | (1u << 5));          /* rst_en=0, xtal_clk=0 */
+    OSAL_REG32(0x20587000u + 0x1e0u) = conf;
+    conf |= (1u << 3);                          /* modem_clk_source_sel = PLL */
     OSAL_REG32(0x20587000u + 0x1e0u) = conf;
     OSAL_REG32(OSAL_MODEMSYS_BASE + 0x0cu) |= 0x64646400u;
+    /* clk_conf1: wifi apb/mac + all bb clock gates incl clk_wifibb_80x1(bit7) */
     OSAL_REG32(OSAL_MODEMSYS_BASE + 0x14u) |= 0x0038e7ffu;
+    /* coex clock (shared by the radios, as IDF's COEXIST_CLOCK_DEPS) */
+    OSAL_REG32(OSAL_MODEM_LPCON_BASE + 0x18u) |= (1u << 1);
+}
+
+/* wifi_reset_mac, same reference: pulse MODEM_SYSCON.modem_rst_conf
+ * .rst_wifimac (bit 9, reg +0x10). */
+void llgo_osal_wifi_reset_mac_impl(void) {
+    OSAL_REG32(OSAL_MODEMSYS_BASE + 0x10u) |= (1u << 9);
+    for (volatile int i = 0; i < 100; i++) {
+    }
+    OSAL_REG32(OSAL_MODEMSYS_BASE + 0x10u) &= ~(1u << 9);
 }
 
 void llgo_osal_wifi_clock_disable(void) {
-    llgo_osal_note_stub("wifi_clock_disable");
+    /* Mirror of enable (esp-radio enable_wifi(false)); no refcount yet - the
+     * blob's enable/disable pairing is balanced in the paths we exercise. */
+    OSAL_REG32(OSAL_MODEMSYS_BASE + 0x14u) &= ~0x000007ffu;
+    OSAL_REG32(OSAL_MODEM_LPCON_BASE + 0x18u) &= ~(1u << 1);
 }
 
 void llgo_osal_wifi_rtc_enable_iso(void) {
