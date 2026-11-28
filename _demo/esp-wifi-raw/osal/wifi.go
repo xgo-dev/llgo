@@ -155,7 +155,7 @@ func apiCall(f func() int32) int32 {
 // these as authoritative; SCAN_DONE has not been observed yet.
 const (
 	EvWiFiReady       = 2
-	EvScanDone        = 42 // base 1 + 41 (unverified: never delivered yet)
+	EvScanDone        = 1  // measured: scan_done posts wifi_event_post(id=1, size=8)
 	EvStaStart        = 43 // measured
 	EvStaStop         = 44
 	EvStaConnected    = 45
