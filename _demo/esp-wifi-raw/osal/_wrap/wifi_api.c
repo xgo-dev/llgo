@@ -62,6 +62,7 @@ extern int esp_wifi_scan_start(const wifi_scan_config_t *config, bool block);
 extern int esp_wifi_scan_get_ap_num(uint16_t *number);
 extern int esp_wifi_scan_get_ap_records(uint16_t *number, wifi_ap_record_t *records);
 extern int esp_wifi_set_config(uint32_t ifx, wifi_config_t *conf);
+extern int esp_wifi_get_config(uint32_t ifx, wifi_config_t *conf);
 extern int esp_wifi_get_mac(uint32_t ifx, uint8_t mac[6]);
 extern int esp_wifi_set_storage(uint32_t storage);
 
@@ -639,6 +640,23 @@ void llgo_wifi_cnx_state_dump(void) {
     }
     n += snprintf(b + n, sizeof b - (size_t)n, "\n");
     write(1, b, (size_t)n);
+    {
+        /* set/get roundtrip: verify the STA config the blob actually holds */
+        uint8_t buf[256];
+        memset(buf, 0, sizeof buf);
+        int grc = esp_wifi_get_config(0, (wifi_config_t *)buf);
+        n = snprintf(b, sizeof b, "wifi-raw: CNXDUMP getcfg rc=%d ssid=", grc);
+        for (int i = 0; i < 8; i++) {
+            n += snprintf(b + n, sizeof b - (size_t)n, "%c",
+                          (buf[i] >= 0x20 && buf[i] < 0x7f) ? buf[i] : '.');
+        }
+        n += snprintf(b + n, sizeof b - (size_t)n, " b32=");
+        for (int i = 32; i < 44; i++) {
+            n += snprintf(b + n, sizeof b - (size_t)n, " %02x", (unsigned)buf[i]);
+        }
+        n += snprintf(b + n, sizeof b - (size_t)n, "\n");
+        write(1, b, (size_t)n);
+    }
     n = snprintf(b, sizeof b, "wifi-raw: CNXDUMP scanflags=%08x sub140=%02x suba4=%08x",
                  *(uint32_t *)(void *)0x2f005138,
                  *(uint8_t *)(void *)(0x2f0261dc + 0x140),
