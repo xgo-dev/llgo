@@ -741,8 +741,22 @@ void llgo_osal_free(void *p) {
 volatile uint32_t llgo_osal_minternal_n;
 volatile uint32_t llgo_osal_minternal_fail;
 volatile uint32_t llgo_osal_minternal_last;
+/* Allocation ring: every C-heap malloc/calloc/zalloc through the osi shims
+ * records (return-address, size, result) so a corrupted allocation (e.g. the
+ * RX descriptor ring overlapping its buffer pool) can be traced to the exact
+ * call site and size. */
+#define ALLOC_RING_N 64
+volatile uint32_t llgo_osal_alloc_ring_n;
+volatile uint32_t llgo_osal_alloc_ring[ALLOC_RING_N][3];
+static void alloc_ring_note(uint32_t ra, uint32_t size, void *p) {
+    uint32_t i = llgo_osal_alloc_ring_n++ % ALLOC_RING_N;
+    llgo_osal_alloc_ring[i][0] = ra;
+    llgo_osal_alloc_ring[i][1] = size;
+    llgo_osal_alloc_ring[i][2] = (uint32_t)(uintptr_t)p;
+}
 void *llgo_osal_malloc_internal(size_t size) {
     void *p = malloc(size);
+    alloc_ring_note((uint32_t)(uintptr_t)__builtin_return_address(0), (uint32_t)size, p);
     llgo_osal_minternal_n++;
     llgo_osal_minternal_last = (uint32_t)size;
     if (!p) llgo_osal_minternal_fail++;
@@ -752,12 +766,17 @@ void *llgo_osal_realloc_internal(void *p, size_t size) { return realloc(p, size)
 void *llgo_osal_calloc_internal(size_t n, size_t size) { return calloc(n, size); }
 void *llgo_osal_zalloc_internal(size_t size) {
     void *p = calloc(1, size);
+    alloc_ring_note((uint32_t)(uintptr_t)__builtin_return_address(0), (uint32_t)size, p);
     llgo_osal_alloc_count++;
     if ((uint32_t)size > llgo_osal_alloc_max) llgo_osal_alloc_max = (uint32_t)size;
     if (p == 0) llgo_osal_alloc_fail++;
     return p;
 }
-void *llgo_osal_wifi_malloc(size_t size) { return malloc(size); }
+void *llgo_osal_wifi_malloc(size_t size) {
+    void *p = malloc(size);
+    alloc_ring_note((uint32_t)(uintptr_t)__builtin_return_address(0), (uint32_t)size, p);
+    return p;
+}
 void *llgo_osal_wifi_realloc(void *p, size_t size) { return realloc(p, size); }
 void *llgo_osal_wifi_calloc(size_t n, size_t size) { return calloc(n, size); }
 void *llgo_osal_wifi_zalloc(size_t size) {

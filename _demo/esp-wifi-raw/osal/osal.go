@@ -780,6 +780,15 @@ func cCoexTblDump()
 //go:linkname cMinternN C.llgo_osal_minternal_n
 var cMinternN uint32
 
+// Allocation ring (last 64 C-heap allocations through the osi shims):
+// (return address, size, result) triples for overlap forensics.
+//
+//go:linkname cAllocRingN C.llgo_osal_alloc_ring_n
+var cAllocRingN uint32
+
+//go:linkname cAllocRing C.llgo_osal_alloc_ring
+var cAllocRing [64][3]uint32
+
 //
 //go:linkname cMinternFail C.llgo_osal_minternal_fail
 var cMinternFail uint32
@@ -875,6 +884,16 @@ func BlkStats() {
 	}
 	println("wifi-raw: malloc_internal n=", int(cMinternN), "fail=", int(cMinternFail),
 		"last=", int(cMinternLast))
+	n := int(cAllocRingN)
+	if n > 64 {
+		n = 64
+	}
+	start := int(cAllocRingN) - n
+	for i := 0; i < n; i++ {
+		e := cAllocRing[(start+i)%64]
+		println("wifi-raw:  alloc[", start+i, "] ra=0x", hexp(e[0]),
+			" size=", int(e[1]), " ret=0x", hexp(e[2]))
+	}
 	println("wifi-raw: alloc n=", int(cAllocCount), "fail=", int(cAllocFail),
 		"bytes=", int(cAllocBytes), "max=", int(cAllocMax))
 	cWdevRingNote()
