@@ -744,14 +744,20 @@ void llgo_osal_wifi_pm_sleep_lock_release(void) {}
  * blob treats nvs failures as "no stored data" and uses defaults). Wired to
  * the llgo NVS port only when a demo needs persisted calibration.
  */
-#define OSAL_NVS_ERR 1 /* ESP_ERR_NVS_NOT_FOUND-ish: blob only checks success */
+/* The IDF adapter (esp32s31/esp_adapter.c) forwards the blob's NVS entries
+ * straight to nvs_flash, so the blob sees real nvs_flash return codes:
+ * ESP_OK (0) for opens/sets/commits, ESP_ERR_NVS_NOT_FOUND (0x1102) for a
+ * missing key. The blob distinguishes them (config readers branch on
+ * NOT_FOUND and use defaults), so the values must be exact. */
+#define OSAL_NVS_OK 0
+#define OSAL_NVS_NOT_FOUND 0x1102 /* ESP_ERR_NVS_NOT_FOUND */
 
-int llgo_osal_nvs_set_i8(uint32_t h, const char *k, int8_t v) { (void)h; (void)k; (void)v; return OSAL_NVS_ERR; }
-int llgo_osal_nvs_get_i8(uint32_t h, const char *k, int8_t *v) { (void)h; (void)k; (void)v; return OSAL_NVS_ERR; }
-int llgo_osal_nvs_set_u8(uint32_t h, const char *k, uint8_t v) { (void)h; (void)k; (void)v; return OSAL_NVS_ERR; }
-int llgo_osal_nvs_get_u8(uint32_t h, const char *k, uint8_t *v) { (void)h; (void)k; (void)v; return OSAL_NVS_ERR; }
-int llgo_osal_nvs_set_u16(uint32_t h, const char *k, uint16_t v) { (void)h; (void)k; (void)v; return OSAL_NVS_ERR; }
-int llgo_osal_nvs_get_u16(uint32_t h, const char *k, uint16_t *v) { (void)h; (void)k; (void)v; return OSAL_NVS_ERR; }
+int llgo_osal_nvs_set_i8(uint32_t h, const char *k, int8_t v) { (void)h; (void)k; (void)v; return OSAL_NVS_OK; }
+int llgo_osal_nvs_get_i8(uint32_t h, const char *k, int8_t *v) { (void)h; (void)k; (void)v; return OSAL_NVS_NOT_FOUND; }
+int llgo_osal_nvs_set_u8(uint32_t h, const char *k, uint8_t v) { (void)h; (void)k; (void)v; return OSAL_NVS_OK; }
+int llgo_osal_nvs_get_u8(uint32_t h, const char *k, uint8_t *v) { (void)h; (void)k; (void)v; return OSAL_NVS_NOT_FOUND; }
+int llgo_osal_nvs_set_u16(uint32_t h, const char *k, uint16_t v) { (void)h; (void)k; (void)v; return OSAL_NVS_OK; }
+int llgo_osal_nvs_get_u16(uint32_t h, const char *k, uint16_t *v) { (void)h; (void)k; (void)v; return OSAL_NVS_NOT_FOUND; }
 /* nvs_open must SUCCEED even with no storage behind it: wifi_init_process
  * aborts its attach chain (wifi_lmac_init and the scan-object setup the
  * beacon path dereferences) when wifi_nvs_init reports failure, and the
@@ -765,10 +771,10 @@ int llgo_osal_nvs_open(const char *name, unsigned int mode, uint32_t *out) {
     return 0;
 }
 void llgo_osal_nvs_close(uint32_t h) { (void)h; }
-int llgo_osal_nvs_commit(uint32_t h) { (void)h; return OSAL_NVS_ERR; }
-int llgo_osal_nvs_set_blob(uint32_t h, const char *k, const void *v, size_t l) { (void)h; (void)k; (void)v; (void)l; return OSAL_NVS_ERR; }
-int llgo_osal_nvs_get_blob(uint32_t h, const char *k, void *v, size_t *l) { (void)h; (void)k; (void)v; (void)l; return OSAL_NVS_ERR; }
-int llgo_osal_nvs_erase_key(uint32_t h, const char *k) { (void)h; (void)k; return OSAL_NVS_ERR; }
+int llgo_osal_nvs_commit(uint32_t h) { (void)h; return OSAL_NVS_OK; }
+int llgo_osal_nvs_set_blob(uint32_t h, const char *k, const void *v, size_t l) { (void)h; (void)k; (void)v; (void)l; return OSAL_NVS_OK; }
+int llgo_osal_nvs_get_blob(uint32_t h, const char *k, void *v, size_t *l) { (void)h; (void)k; (void)v; (void)l; return OSAL_NVS_NOT_FOUND; }
+int llgo_osal_nvs_erase_key(uint32_t h, const char *k) { (void)h; (void)k; return OSAL_NVS_NOT_FOUND; }
 
 /* ---- COEX: the blob was built with CONFIG_ESP_COEX_SW_COEXIST_ENABLE=y
  * (pinned sdkconfig.h line 603), so these forward to the real libcoexist

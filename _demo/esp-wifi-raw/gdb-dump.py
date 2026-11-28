@@ -81,8 +81,8 @@ def fmt(name, base, data):
     return '\n'.join(lines) + '\n'
 
 with open(outpath, 'w') as f:
-    f.write(fmt('scan_obj', 0x2f02b254, read_mem(s, 0x2f02b254, 0x60)))
-    f.write(fmt('gic_1b0', 0x2f01bb60+0x1a8, read_mem(s, 0x2f01bb60+0x1a8, 0x20)))
+    f.write(fmt('gic_key', 0x2f0033ec+0x1a0, read_mem(s, 0x2f0033ec+0x1a0, 0x40)))
+    f.write(fmt('gic_scan_time', 0x2f0033ec+0x460, read_mem(s, 0x2f0033ec+0x460, 0x20)))
 
     base = 0x2f0033ac
     for off in range(0, 0x800, 32):
