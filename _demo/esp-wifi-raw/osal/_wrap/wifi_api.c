@@ -397,7 +397,11 @@ int llgo_wifi_sleep_defaults(void) {
 int llgo_wifi_scan_start(uint32_t channel, int32_t show_hidden, int32_t block) {
     {
         char dbg[48];
-        int n = snprintf(dbg, sizeof(dbg), "wifi-raw: scan_start ch=%u blk=%d\n", (unsigned)channel, (int)block);
+        extern void llgo_osal_mtvec_reinstall(void);
+        llgo_osal_mtvec_reinstall(); /* the ROM intc helpers re-point it */
+        extern uint32_t llgo_osal_mtvec_now(void);
+        int n = snprintf(dbg, sizeof(dbg), "wifi-raw: scan_start ch=%u blk=%d mtvec=%x\n",
+                         (unsigned)channel, (int)block, (unsigned)llgo_osal_mtvec_now());
         write(1, dbg, (size_t)n);
     }
     /* The vendor IDF scan example passes config=NULL for an all-channel
