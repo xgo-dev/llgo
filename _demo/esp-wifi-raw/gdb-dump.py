@@ -81,7 +81,7 @@ def fmt(name, base, data):
     return '\n'.join(lines) + '\n'
 
 with open(outpath, 'w') as f:
-    f.write(fmt('gscan_obj', 0x2f006aa8, read_mem(s, 0x2f006aa8, 0x60)))
+    f.write(fmt('mtvt_table', 0x2f002800, read_mem(s, 0x2f002800, 0x40)))
     
 print('dumped to', outpath)
 s.close()

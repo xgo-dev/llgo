@@ -258,17 +258,136 @@ __attribute__((naked, aligned(64))) void llgo_osal_trap_entry(void) {
 static uint32_t s_osal_mtvt_table[OSAL_INT_COUNT + OSAL_INT_OFFSET]
     __attribute__((aligned(64)));
 
+/* Vectored-entry port wrapper (the FreeRTOS CLIC-port equivalent).
+ *
+ * The ROM's _interrupt_handler/_interrupt_exit pair assumes the mtvt entry
+ * is a FreeRTOS-shaped wrapper that (a) has saved the full register file in
+ * a 0x90-byte frame on the interrupted stack, (b) stored the interrupted sp
+ * at frame+0x8 (the ROM exit does `lw sp, 0x8(sp)`), and (c) hands back
+ * control by having the registered ISR's plain `ret` land in a known exit
+ * path (the ROM table dispatch does `jr fn` without setting ra). Filling
+ * mtvt[] with the ROM handler directly - the previous shape - left frame
+ * +0x8 holding task-stack garbage, and the exit swapped sp to that garbage;
+ * the interrupted code then resumed on a corrupted stack, which is exactly
+ * the intermittent s3=0x28 crash inside scan_parse_beacon's frame chain.
+ *
+ * This wrapper is self-contained: it saves x1-x31 plus mepc/mstatus,
+ * dispatches through the ROM's intr_handler_set table (same shape the blob
+ * registered against), and restores everything before mret. It runs on the
+ * interrupted goroutine's stack (Go fiber stacks are 16 KiB or larger; the
+ * FreeRTOS separate ISR stack is a memory-footprint optimization we skip).
+ */
+__attribute__((naked, aligned(64))) void llgo_osal_isr_port_entry(void) {
+    __asm__ volatile(
+        ".option push\n"
+        ".option norvc\n"
+        "addi sp, sp, -0x90\n"
+        "sw ra, 0x4(sp)\n"
+        "sw t0, 0x14(sp)\n"
+        "sw t1, 0x18(sp)\n"
+        "sw t2, 0x1c(sp)\n"
+        "sw s0, 0x20(sp)\n"
+        "sw s1, 0x24(sp)\n"
+        "sw a0, 0x28(sp)\n"
+        "sw a1, 0x2c(sp)\n"
+        "sw a2, 0x30(sp)\n"
+        "sw a3, 0x34(sp)\n"
+        "sw a4, 0x38(sp)\n"
+        "sw a5, 0x3c(sp)\n"
+        "sw a6, 0x40(sp)\n"
+        "sw a7, 0x44(sp)\n"
+        "sw s2, 0x48(sp)\n"
+        "sw s3, 0x4c(sp)\n"
+        "sw s4, 0x50(sp)\n"
+        "sw s5, 0x54(sp)\n"
+        "sw s6, 0x58(sp)\n"
+        "sw s7, 0x5c(sp)\n"
+        "sw s8, 0x60(sp)\n"
+        "sw s9, 0x64(sp)\n"
+        "sw s10, 0x68(sp)\n"
+        "sw s11, 0x6c(sp)\n"
+        "sw t3, 0x70(sp)\n"
+        "sw t4, 0x74(sp)\n"
+        "sw t5, 0x78(sp)\n"
+        "sw t6, 0x7c(sp)\n"
+        "sw gp, 0xc(sp)\n"
+        "sw tp, 0x10(sp)\n"
+        /* interrupted sp = frame base + 0x90 (kept in the ROM layout slot). */
+        "addi t0, sp, 0x90\n"
+        "sw t0, 0x8(sp)\n"
+        /* mepc/mstatus ride the free slots 0x80/0x84. */
+        "csrr t0, mepc\n"
+        "sw t0, 0x80(sp)\n"
+        "csrr t0, mstatus\n"
+        "sw t0, 0x84(sp)\n"
+        /* Dispatch with a0 = the raw CLIC line number. The ROM dispatch body
+         * subtracts its own 16-line offset; we only strip the mcause
+         * interrupt bit and any extended cause bits. */
+        "csrr a0, mcause\n"
+        "li t0, 0x7ff\n"
+        "and a0, a0, t0\n"
+        /* Call the ROM _global_interrupt_handler (0x2f80193e) - not exported
+         * by the rom ld fragments, so hand-encode the call. */
+        "lui t2, 0x2f802\n"
+        "addi t2, t2, -0x6c2\n"
+        "jalr ra, 0(t2)\n"
+        /* Restore in reverse. mstatus/mepc first while sp is still ours. */
+        "lw t0, 0x84(sp)\n"
+        "csrw mstatus, t0\n"
+        "lw t0, 0x80(sp)\n"
+        "csrw mepc, t0\n"
+        "lw ra, 0x4(sp)\n"
+        "lw t0, 0x14(sp)\n"
+        "lw t1, 0x18(sp)\n"
+        "lw t2, 0x1c(sp)\n"
+        "lw s0, 0x20(sp)\n"
+        "lw s1, 0x24(sp)\n"
+        "lw a0, 0x28(sp)\n"
+        "lw a1, 0x2c(sp)\n"
+        "lw a2, 0x30(sp)\n"
+        "lw a3, 0x34(sp)\n"
+        "lw a4, 0x38(sp)\n"
+        "lw a5, 0x3c(sp)\n"
+        "lw a6, 0x40(sp)\n"
+        "lw a7, 0x44(sp)\n"
+        "lw s2, 0x48(sp)\n"
+        "lw s3, 0x4c(sp)\n"
+        "lw s4, 0x50(sp)\n"
+        "lw s5, 0x54(sp)\n"
+        "lw s6, 0x58(sp)\n"
+        "lw s7, 0x5c(sp)\n"
+        "lw s8, 0x60(sp)\n"
+        "lw s9, 0x64(sp)\n"
+        "lw s10, 0x68(sp)\n"
+        "lw s11, 0x6c(sp)\n"
+        "lw t3, 0x70(sp)\n"
+        "lw t4, 0x74(sp)\n"
+        "lw t5, 0x78(sp)\n"
+        "lw t6, 0x7c(sp)\n"
+        "lw gp, 0xc(sp)\n"
+        "lw tp, 0x10(sp)\n"
+        "lw sp, 0x8(sp)\n"
+        "mret\n"
+        ".option pop\n");
+}
+
+/* The ROM's dispatch body is not exported through the rom ld fragments;
+ * pin it like LLGO_ROM_INTERRUPT_HANDLER. */
+#define LLGO_ROM_GLOBAL_HANDLER 0x2f80193eu
+
 void llgo_osal_intr_init(void) {
     /* The wifi lines run through the ROM's vectored interrupt framework,
      * mirrored from the working IDF firmware: the lines carry SHV=1, so the
-     * CPU vectors through mtvt[line] into the ROM _interrupt_handler, which
-     * dispatches the intr_handler_set table with the registered arg in a0.
+     * CPU vectors through mtvt[line] into our port wrapper
+     * (llgo_osal_isr_port_entry), which saves the full register file and
+     * dispatches through the ROM intr_handler_set table with the registered
+     * arg in a0.
      * The OSAL's own mtvec trap stays for the synchronous exception chain
      * (EBREAK exit) only - it is installed by the device boot constructor
      * and is not touched here. */
     s_osal_intr_ready = true;
     for (uint32_t i = 0; i < OSAL_INT_COUNT + OSAL_INT_OFFSET; i++) {
-        s_osal_mtvt_table[i] = LLGO_ROM_INTERRUPT_HANDLER;
+        s_osal_mtvt_table[i] = (uint32_t)(uintptr_t)llgo_osal_isr_port_entry;
     }
     __asm__ volatile ("csrw 0x307, %0" :: "r"(&s_osal_mtvt_table[0]));
     osal_wr_mintthresh(osal_thresh_byte(0)); /* admit all levels */
