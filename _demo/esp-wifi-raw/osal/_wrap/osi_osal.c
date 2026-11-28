@@ -395,9 +395,12 @@ void llgo_osal_sp_note(void) {
     }
 }
 
+extern int32_t llgo_osal_cur_task_id(void);
 void llgo_osal_call_void_ptrptr(void (*fn)(void *), void *arg) {
     extern void llgo_osal_schm_rec_pub(uint8_t tag, uint32_t a0, uint32_t a1, int32_t ret);
-    llgo_osal_schm_rec_pub(4, (uint32_t)(uintptr_t)fn, (uint32_t)(uintptr_t)arg, 0);
+    llgo_osal_schm_rec_pub(4, (uint32_t)(uintptr_t)fn,
+                           (uint32_t)(uintptr_t)arg,
+                           llgo_osal_cur_task_id());
     fn(arg);
 }
 
@@ -657,6 +660,26 @@ void llgo_osal_coextbl_dump(void) {
                           "wifi-raw: coex live bitmap=%x phase=%p\n",
                           (unsigned)coex_schm_status_bitmap_get(),
                           coex_schm_curr_phase_get());
+        write(1, b, (size_t)n2);
+    }
+    {
+        /* ieee80211_timer_process dispatch table: sig -> cb for non-NULL
+         * entries. The GROUP base pointer for sig=8 stays raw: the table
+         * is only partially populated, so no field walks. */
+        static char tb[240];
+        int n2 = 0;
+        n2 += snprintf(tb, sizeof tb, "wifi-raw: tdisp");
+        for (int i = 0; i < 0x2e; i++) {
+            void *cb = *(void **)(0x2f00109c + (uintptr_t)i * 8 + 4);
+            if (cb) {
+                n2 += snprintf(tb + n2, sizeof tb - n2, " %d:%p", i, cb);
+            }
+        }
+        n2 += snprintf(tb + n2, sizeof tb - n2, "\n");
+        write(1, tb, (size_t)n2);
+        void **grp8 = (void **)(0x2f00109c + 8 * 8);
+        n2 = snprintf(b, sizeof b, "wifi-raw: tdisp grp8 base=%p cb=%p\n",
+                      grp8[0], grp8[1]);
         write(1, b, (size_t)n2);
     }
     uint32_t total = llgo_osal_coextbl_snap_n;

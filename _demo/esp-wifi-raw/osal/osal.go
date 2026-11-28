@@ -455,6 +455,12 @@ func freeQueue(h uintptr) {
 
 // queueSend copies one item to the back (front=false) or front and wakes a
 // receiver. Returns false when the queue is full and the timeout expires.
+// llgo_osal_cur_task_id reports the current fiber's task id to C probes.
+//export llgo_osal_cur_task_id
+func llgoOsalCurTaskID() int32 {
+	return int32(curTaskValue())
+}
+
 func queueSend(h uintptr, item uintptr, tickMs uint32, front bool) bool {
 	blkEnter("qsend")
 	defer blkLeave("qsend")
@@ -462,6 +468,17 @@ func queueSend(h uintptr, item uintptr, tickMs uint32, front bool) bool {
 	if q == nil || item == 0 {
 		return false
 	}
+	ret := queueSendInner(h, item, tickMs, front)
+	r := int32(0)
+	if ret {
+		r = 1
+	}
+	qRecord(h, item, r)
+	return ret
+}
+
+func queueSendInner(h uintptr, item uintptr, tickMs uint32, front bool) bool {
+	q := queueByHandle(h)
 	prev := curTaskValue()
 	defer func() { slotSet(prev) }()
 	buf := make([]byte, q.itemSize)
@@ -840,8 +857,64 @@ func BlkStats() {
 				"owner_identity=", int(semOwner[h]), "cur=", int(curTaskValue()))
 		}
 	}
+	println("wifi-raw: mutexes:")
+	mutexMu.Lock()
+	for i, m := range mutexes {
+		if !mutexDead[uintptr(i+1)] {
+			println("wifi-raw:  mutex h=", i+1, "owner=", int(m.owner),
+				"count=", int(m.count), "cur=", int(curTaskValue()))
+		}
+	}
+	mutexMu.Unlock()
+	println("wifi-raw: tasks:")
+	for _, tk := range tasks {
+		println("wifi-raw:  task h=", int(tk.id), "name=", tk.name)
+	}
+	println("wifi-raw: qsends:")
+	qmu.Lock()
+	for i, e := range qRing {
+		if e.sig != 0 || e.qh != 0 {
+			println("wifi-raw:  qsend[", i, "] q=", int(e.qh), "sig=", int(e.sig),
+				"ret=", e.ret)
+		}
+	}
+	println("wifi-raw: qsend n=", int(qN), "fail=", int(qFail))
+	qmu.Unlock()
 	for k, v := range blkIn {
 		println("wifi-raw: blk", k, "in=", v, "out=", blkOut[k])
+	}
+}
+
+// queue_send observation ring: (queue handle, first word of item, ret).
+var (
+	qmu   sync.Mutex
+	qRing [64]struct {
+		qh  uintptr
+		sig uintptr
+		ret int32
+	}
+	qN    uint32
+	qFail uint32
+)
+
+var peekBuf [4]byte
+
+func qRecord(qh, item uintptr, ret int32) {
+	qmu.Lock()
+	defer qmu.Unlock()
+	sig := uintptr(0)
+	if item != 0 {
+		queueCopy(uintptr(unsafe0(peekBuf[:])), item, 4)
+		sig = uintptr(uint32(peekBuf[0]) | uint32(peekBuf[1])<<8 |
+			uint32(peekBuf[2])<<16 | uint32(peekBuf[3])<<24)
+	}
+	i := int(qN % 64)
+	qRing[i].qh = qh
+	qRing[i].sig = sig
+	qRing[i].ret = ret
+	qN++
+	if ret == 0 {
+		qFail++
 	}
 }
 
