@@ -517,6 +517,20 @@ void llgo_wifi_wdev_probe(void) {
             }
         }
     }
+    /* Full wdev funcs dump (0x618 bytes) */
+    if (wf >= 0x2f000000 && wf < 0x2f080000) {
+        volatile unsigned *w = (volatile unsigned *)wf;
+        char b6[160];
+        for (int off = 0; off < 0x618; off += 32) {
+            int n6 = snprintf(b6, sizeof b6, "wifi-raw: WDEVF +%03x:", off);
+            for (int j = 0; j < 8; j++) {
+                n6 += snprintf(b6 + n6, sizeof b6 - (size_t)n6, " %08x",
+                               (unsigned)w[(off + j * 4) / 4]);
+            }
+            n6 += snprintf(b6 + n6, sizeof b6 - (size_t)n6, "\n");
+            write(1, b6, (size_t)n6);
+        }
+    }
     unsigned f4d0 = (wf >= 0x2f000000 && wf < 0x2f080000)
                         ? ((volatile unsigned *)wf)[0x4d0 / 4] : 0xdeadbeefu;
     int n = snprintf(b, sizeof b, "wifi-raw: wdev4d0=%x\n", (unsigned)f4d0);
