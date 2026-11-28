@@ -55,9 +55,6 @@ func main() {
 	println("wifi-raw: GATE2 OK")
 
 	println("wifi-raw: gate3 scan")
-	// Arbitration probe: the IDF run shows g_ic+0x1f4 = 0x10200 after
-	// wifi_start, ours is 0 and the blob dereferences it as a pointer.
-	osal.ProbeGic1f4(0x00010200)
 	// Give the pp task a chance to run before the scan parse window: on IDF
 	// the pp task outranks the caller and preempts immediately, while the
 	// cooperative fiber runtime only switches at yield points.
