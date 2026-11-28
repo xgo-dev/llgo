@@ -968,9 +968,16 @@ extern void *coex_schm_get_phase_by_idx(int idx);
 void coex_condition_set(uint32_t type, bool dissatisfy) { (void)type; (void)dissatisfy; }
 int coex_configure_preemption_end_cb(bool is_register, int (*cb)(uint32_t)) { (void)is_register; (void)cb; return 0; }
 
-int llgo_osal_coex_init(void) { return coex_init(); }
+/* IDF-parity note: the golden control firmware runs scan with the coex
+ * environment completely un-armed - its ROM slots (coexist_funcs,
+ * coex_schm_env_ptr, coex_env_ptr) read zero through the scan window and
+ * its log never prints the coex_init version banner. Arming coex here
+ * (calling coex_init()) made the schm periodic dispatch walk into the
+ * BT/I154 NULL callbacks and crash the timer task. The blob skips coex
+ * when these entries answer as un-armed, so mirror that. */
+int llgo_osal_coex_init(void) { return 0; }
 void llgo_osal_coex_deinit(void) { coex_disable(); }
-int llgo_osal_coex_enable(void) { return coex_enable(); }
+int llgo_osal_coex_enable(void) { return 0; }
 void llgo_osal_coex_disable(void) { coex_disable(); }
 uint32_t llgo_osal_coex_status_get(void) { return coex_status_get(1); } /* bitmap=1: wifi */
 void llgo_osal_coex_condition_set(uint32_t type, bool dissatisfy) { coex_condition_set(type, dissatisfy); }

@@ -367,23 +367,6 @@ int llgo_wifi_supplicant_init(void) {
     write(1, b2, (size_t)n2);
     extern void llgo_osal_mtvec_reinstall(void);
     llgo_osal_mtvec_reinstall(); /* the ROM intc helpers re-point it */
-    /* coex_schm_env's callback slots ([1]/[2]) are static-zero .data; the
-     * scan path dispatches through them (chm_dwell -> scan_op_end -> coex
-     * schm call with the schedule env) and faults jumping through NULL
-     * unless coex_schm_init registered the callbacks. The IDF path runs it
-     * inside coex_init. */
-    {
-        volatile unsigned *env = (volatile unsigned *)0x2f0006a4u;
-        unsigned pre0 = env[0], pre4 = env[4], pre5 = env[5];
-        extern void coex_schm_init(void);
-        coex_schm_init();
-        char b3[112];
-        int n3 = snprintf(b3, sizeof b3,
-                          "wifi-raw: schm_env pre={%x,%x..,%x,%x} "
-                          "post[4]=%x post[5]=%x\n",
-                          pre0, env[1], env[3], pre4, env[4], env[5]);
-        write(1, b3, (size_t)n3);
-    }
     int r = esp_wifi_register_wpa_cb_internal(&s_wpa_cb);
     {
         char b3[96];
