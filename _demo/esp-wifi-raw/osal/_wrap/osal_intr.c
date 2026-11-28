@@ -212,6 +212,52 @@ __attribute__((used)) void llgo_osal_exc_report(uintptr_t sp) {
     }
 }
 
+__attribute__((used)) void llgo_osal_exc_report_full(uintptr_t sp) {
+    static const char hex[] = "0123456789abcdef";
+    extern void llgo_early_write(const char *s, uint32_t n);
+    uint32_t mcause, mepc, mtval, mtvec;
+    __asm__ volatile("csrr %0, mcause" : "=r"(mcause));
+    __asm__ volatile("csrr %0, mepc" : "=r"(mepc));
+    __asm__ volatile("csrr %0, mtval" : "=r"(mtval));
+    __asm__ volatile("csrr %0, mtvec" : "=r"(mtvec));
+    uintptr_t *f = (uintptr_t *)sp;
+    static const char *names[32] = {
+        "sp0", "ra", "gp", "tp", "a0", "a1", "a2", "a3",
+        "a4", "a5", "a6", "a7", "t1", "t2", "s0", "s1",
+        "s2", "s3", "s4", "s5", "s6", "s7", "s8", "s9",
+        "s10", "s11", "t3", "t4", "t5", "t6", "x30", "x31",
+    };
+    char b[64];
+    int i = 0;
+    const char *p = "EXC mc=";
+    while (*p) b[i++] = *p++;
+    for (int k = 0; k < 4; k++) {
+        uint32_t v = k == 0 ? mcause : k == 1 ? mepc : k == 2 ? mtval : mtvec;
+        b[i++] = ' ';
+        for (int d = 7; d >= 0; d--) b[i++] = hex[(v >> (4 * d)) & 0xf];
+    }
+    b[i++] = '\n';
+    llgo_early_write(b, (uint32_t)i);
+    *(volatile uint32_t *)0x20391004u = 1u;
+    for (int k = 0; k < 32; k += 4) {
+        i = 0;
+        for (int j = 0; j < 4; j++) {
+            int idx = k + j;
+            const char *nm = names[idx];
+            while (*nm) b[i++] = *nm++;
+            b[i++] = '=';
+            uint32_t v = (uint32_t)f[idx];
+            for (int d = 7; d >= 0; d--) b[i++] = hex[(v >> (4 * d)) & 0xf];
+            b[i++] = ' ';
+        }
+        b[i++] = '\n';
+        llgo_early_write(b, (uint32_t)i);
+        *(volatile uint32_t *)0x20391004u = 1u;
+    }
+    for (;;) {
+    }
+}
+
 __attribute__((used)) void llgo_osal_nullcall_report(uintptr_t sp) {
     char b[80];
     int n = snprintf(b, sizeof b, "wifi-raw: NULL-call trap; stack=%x\n",
@@ -641,15 +687,16 @@ static void osal_mtvec_table_init(void) {
     }
 }
 
+void llgo_osal_mtvec_pin_pub(void);
+void llgo_osal_mtvec_pin_pub(void) { osal_mtvec_pin(); }
+
 static void osal_mtvec_pin(void) {
-    /* The runtime's early-vector table is the only layout this core's CLIC
-     * vectored fetch demonstrably serves (the device boot installs it and
-     * its fault reports executed correctly). Our own slot table latched as
-     * expected (mtvec=base|3) but the core fetched exceptions from an
-     * unrelated address (slot base with bit 20 cleared), so install the
-     * runtime table instead. */
-    extern void llgo_early_trap_install(void);
-    llgo_early_trap_install();
+    /* Assembly-defined, .balign 64 exception entry: the base survives the
+     * core's WARL truncation exactly, and the entry switches to a private
+     * stack before saving anything (a corrupt interrupted sp cannot fault
+     * the reporter). Interrupts stay on the mtvt table. */
+    extern void llgo_osal_exc_entry(void);
+    __asm__ volatile ("csrw mtvec, %0" :: "r"((uintptr_t)&llgo_osal_exc_entry));
 }
 
 void llgo_osal_ints_on(uint32_t mask) {
@@ -712,3 +759,58 @@ void llgo_osal_spin_lock_delete(void *lock) {
 void llgo_osal_task_yield_from_isr(void) {
     llgo_osal_yield_from_isr_count++;
 }
+
+/* ---- exception-only entry (full register report) ---------------------
+ * The emu WARL-truncates mtvec's base to 64 bytes and forces the mode
+ * bits; a C-declared naked function was not actually 64-aligned, so the
+ * truncated base landed mid-instruction and exceptions never reached our
+ * reporter. This entry is defined in assembly with .balign 64 so the
+ * latched base is exact, and it switches to a dedicated stack before
+ * storing anything (the interrupted sp can itself be the corrupted value
+ * that caused the fault). It reports every register and hangs; interrupts
+ * keep using the mtvt table and are unaffected.
+ */
+uint8_t s_exc_stack[1024] __attribute__((aligned(16)));
+
+__asm__(
+".section .text.osal_exc_entry,\"ax\",@progbits\n"
+".balign 64\n"
+".global llgo_osal_exc_entry\n"
+"llgo_osal_exc_entry:\n"
+"    mv   t0, sp\n"
+"    la   sp, s_exc_stack+1024\n"
+"    sw   t0, 0(sp)\n"          /* original sp */
+"    sw   ra, 4(sp)\n"
+"    sw   gp, 8(sp)\n"
+"    sw   tp, 12(sp)\n"
+"    sw   a0, 16(sp)\n"
+"    sw   a1, 20(sp)\n"
+"    sw   a2, 24(sp)\n"
+"    sw   a3, 28(sp)\n"
+"    sw   a4, 32(sp)\n"
+"    sw   a5, 36(sp)\n"
+"    sw   a6, 40(sp)\n"
+"    sw   a7, 44(sp)\n"
+"    sw   t1, 48(sp)\n"
+"    sw   t2, 52(sp)\n"
+"    sw   s0, 56(sp)\n"
+"    sw   s1, 60(sp)\n"
+"    sw   s2, 64(sp)\n"
+"    sw   s3, 68(sp)\n"
+"    sw   s4, 72(sp)\n"
+"    sw   s5, 76(sp)\n"
+"    sw   s6, 80(sp)\n"
+"    sw   s7, 84(sp)\n"
+"    sw   s8, 88(sp)\n"
+"    sw   s9, 92(sp)\n"
+"    sw   s10, 96(sp)\n"
+"    sw   s11, 100(sp)\n"
+"    sw   t3, 104(sp)\n"
+"    sw   t4, 108(sp)\n"
+"    sw   t5, 112(sp)\n"
+"    sw   t6, 116(sp)\n"
+"    mv   a0, sp\n"
+"    call llgo_osal_exc_report_full\n"
+"1:  j 1b\n"
+".balign 64\n"
+);
