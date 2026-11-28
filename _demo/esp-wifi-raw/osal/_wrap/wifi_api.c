@@ -491,6 +491,32 @@ void llgo_wifi_wdev_probe(void) {
                           (t >= 0x2f000000 && t < 0x2f080000) ? ((volatile unsigned *)t)[5] : 0);
         write(1, b2, (size_t)n2);
     }
+    {
+        static unsigned prev[16];
+        static unsigned prev_wf;
+        volatile unsigned *w = (volatile unsigned *)(wf >= 0x2f000000 && wf < 0x2f080000 ? wf : 0);
+        if (w) {
+            if (prev_wf != wf) {
+                char bb[64];
+                int nn = snprintf(bb, sizeof bb, "wifi-raw: wf changed %x -> %x\n",
+                                  (unsigned)prev_wf, (unsigned)wf);
+                write(1, bb, (size_t)nn);
+                prev_wf = wf;
+                for (int i = 0; i < 16; i++) prev[i] = 0xdeadbeef;
+            }
+            for (int i = 0; i < 16; i++) {
+                unsigned v = w[(0x4c0 + i * 4) / 4];
+                if (prev[i] != 0xdeadbeef && prev[i] != v) {
+                    char bb[80];
+                    int nn = snprintf(bb, sizeof bb,
+                                      "wifi-raw: wdev+%03x: %x -> %x\n",
+                                      0x4c0 + i * 4, (unsigned)prev[i], (unsigned)v);
+                    write(1, bb, (size_t)nn);
+                }
+                prev[i] = v;
+            }
+        }
+    }
     unsigned f4d0 = (wf >= 0x2f000000 && wf < 0x2f080000)
                         ? ((volatile unsigned *)wf)[0x4d0 / 4] : 0xdeadbeefu;
     int n = snprintf(b, sizeof b, "wifi-raw: wdev4d0=%x\n", (unsigned)f4d0);
@@ -583,6 +609,15 @@ int llgo_wifi_scan_start(uint32_t channel, int32_t show_hidden, int32_t block) {
         llgo_osal_mtvec_reinstall(); /* the ROM intc helpers re-point it */
         extern uint32_t llgo_osal_mtvec_now(void);
         unsigned cf0 = *(volatile unsigned *)0x2f07ff9cu;
+        unsigned wfp = *(volatile unsigned *)0x2f07ff48u;
+        unsigned w4d0 = (wfp >= 0x2f000000 && wfp < 0x2f080000)
+                            ? ((volatile unsigned *)wfp)[0x4d0 / 4] : 0;
+        {
+            char bb[96];
+            int nn = snprintf(bb, sizeof bb, "wifi-raw: scan_entry wf=%x w4d0=%x\n",
+                              (unsigned)wfp, (unsigned)w4d0);
+            write(1, bb, (size_t)nn);
+        }
         int n = snprintf(dbg, sizeof(dbg), "wifi-raw: scan_start ch=%u blk=%d mtvec=%x cf0=%x\n",
                          (unsigned)channel, (int)block, (unsigned)llgo_osal_mtvec_now(), cf0);
         write(1, dbg, (size_t)n);
