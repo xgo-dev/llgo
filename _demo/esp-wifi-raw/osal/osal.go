@@ -118,6 +118,7 @@ type taskRecord struct {
 	threadSem uintptr // _wifi_thread_semphr_get, allocated on first use
 	fn        uintptr
 	arg       uintptr
+	tcb       *taskTCB // the handle the blob sees (pxTopOfStack at +0)
 }
 
 var (

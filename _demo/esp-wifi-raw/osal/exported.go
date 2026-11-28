@@ -3,6 +3,7 @@ package osal
 import (
 	"sync"
 	"time"
+	"unsafe"
 	_ "unsafe"
 )
 
@@ -44,7 +45,11 @@ func osalCritExit() { critExit() }
 //
 //export llgo_osal_task_get_current_task
 func osalTaskGetCurrent() uintptr {
-	return currentTask().id
+	t := currentTask()
+	if t.tcb != nil {
+		return uintptr(unsafe.Pointer(t.tcb))
+	}
+	return t.id
 }
 
 //export llgo_osal_task_get_max_priority
@@ -60,20 +65,43 @@ func osalTaskGetMaxPriority() int32 { return 25 } // FreeRTOS-compatible ceiling
 //
 //export llgo_osal_task_create_pinned_to_core
 func osalTaskCreatePinned(fn, name uintptr, stack uint32, param uintptr, prio uint32, handleOut uintptr, core uintptr) int32 {
-	return osalTaskCreateCommon(fn, name, param, handleOut)
+	return osalTaskCreateCommon(fn, name, param, handleOut, stack)
 }
 
 //export llgo_osal_task_create
 func osalTaskCreate(fn, name uintptr, stack uint32, param uintptr, prio uint32, handleOut uintptr) int32 {
-	return osalTaskCreateCommon(fn, name, param, handleOut)
+	return osalTaskCreateCommon(fn, name, param, handleOut, stack)
 }
 
-func osalTaskCreateCommon(fn, name, param, handleOut uintptr) int32 {
+// taskTCB mirrors the first FreeRTOS TCB field the blob dereferences: the
+// saved stack top lives at offset 0 (pxTopOfStack). Our handle used to be a
+// small integer index; the blob read handle+0 as a stack pointer, loaded
+// garbage, and any blob-side stack switch (coex schm callbacks) faulted with
+// sp≈0x46c. The goroutine still runs the task body on the fiber stack; the
+// TCB only has to hand back legal memory when the blob switches or probes.
+type taskTCB struct {
+	topOfStack uintptr
+	shadow     [128]uintptr // room for further blob TCB reads/writes
+}
+
+// backingStack allocates the C stack the TCB points at.
+func backingStack(depth uint32) (stack []byte, top uintptr) {
+	if depth < 2048 {
+		depth = 2048
+	}
+	stack = make([]byte, int(depth))
+	top = uintptr(unsafe.Pointer(&stack[len(stack)-32]))
+	return stack, top
+}
+
+func osalTaskCreateCommon(fn, name, param, handleOut uintptr, depth uint32) int32 {
 	if fn == 0 || handleOut == 0 {
 		return 0 // ESP_FAIL shape: the library only checks non-OSI_OK-ish values
 	}
 	t := allocTask(cstring(name), false)
 	t.fn, t.arg = fn, param
+	_, top := backingStack(depth)
+	t.tcb = &taskTCB{topOfStack: top}
 	go func() {
 		prev := setCurTask(t.id)
 		close(t.started) // creator may proceed once identity is installed
@@ -88,7 +116,7 @@ func osalTaskCreateCommon(fn, name, param, handleOut uintptr) int32 {
 		select {}
 	}()
 	<-t.started
-	storeHandle(handleOut, t.id)
+	storeHandle(handleOut, uintptr(unsafe.Pointer(t.tcb)))
 	return 1 // true, matching IDF's adapter return convention
 }
 
