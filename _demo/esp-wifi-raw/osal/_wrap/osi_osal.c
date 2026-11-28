@@ -727,6 +727,10 @@ static const volatile uint32_t *const s_live_slots[3] = {
     (const volatile uint32_t *)0x2f07ff90u,
     (const volatile uint32_t *)0x2f07ff48u,
 };
+/* Defined with the _malloc_internal prefix allocator below. */
+#define LLGO_OSAL_MINTERNAL_PREFIX 0x300u
+extern volatile uint32_t llgo_osal_mi_ring[64][3];
+static int mi_ring_find(uint32_t q);
 void llgo_osal_free(void *p) {
     if (p != 0 && (uintptr_t)p >= 0x2f000000u && (uintptr_t)p < 0x2f080000u) {
         for (int i = 0; i < 3; i++) {
@@ -734,6 +738,16 @@ void llgo_osal_free(void *p) {
                 llgo_osal_slot_free_ra[i] = (uint32_t)__builtin_return_address(0);
                 llgo_osal_slot_free_n[i]++;
             }
+        }
+        uint32_t mbase = 0;
+        int mi = mi_ring_find((uint32_t)(uintptr_t)p);
+        if (mi >= 0) {
+            mbase = llgo_osal_mi_ring[mi][2] - LLGO_OSAL_MINTERNAL_PREFIX;
+            llgo_osal_mi_ring[mi][2] = 0; /* freed: stale entries must not map again */
+        }
+        if (mbase != 0) {
+            free((void *)(uintptr_t)mbase);
+            return;
         }
     }
     free(p);
@@ -754,15 +768,61 @@ static void alloc_ring_note(uint32_t ra, uint32_t size, void *p) {
     llgo_osal_alloc_ring[i][1] = size;
     llgo_osal_alloc_ring[i][2] = (uint32_t)(uintptr_t)p;
 }
+/* The S31 ROM treats _malloc_internal results as chunk_start+0x300: the RX
+ * descriptor ring's buf field is derived as (ret - 0x300) and the RX DMA
+ * writes received frames there. With a plain heap that address lands before
+ * the chunk start, corrupting whatever was allocated immediately before it
+ * (with our heap layout that is the descriptor array itself; the same ROM
+ * build works on the IDF heap only because its layout keeps them apart).
+ * Reserve the 0x300 prefix so ret - 0x300 is the real chunk start; callers
+ * that use ret raw still land inside the chunk, so both conventions work. */
+#define LLGO_OSAL_MINTERNAL_PREFIX 0x300u
+#define MI_RING_N 64
+volatile uint32_t llgo_osal_mi_ring_n;
+volatile uint32_t llgo_osal_mi_ring[MI_RING_N][3];
+static void mi_ring_note(uint32_t ra, uint32_t size, void *ret) {
+    uint32_t i = llgo_osal_mi_ring_n++ % MI_RING_N;
+    llgo_osal_mi_ring[i][0] = ra;
+    llgo_osal_mi_ring[i][1] = size;
+    llgo_osal_mi_ring[i][2] = (uint32_t)(uintptr_t)ret;
+}
+/* Find the mi_ring entry the ROM is handing back: the pointer may be either
+ * the returned ret or the ret-0x300 base. Returns the entry index, or -1 when
+ * the pointer did not come from _malloc_internal/_realloc_internal. */
+static int mi_ring_find(uint32_t q) {
+    for (unsigned i = 0; i < MI_RING_N; i++) {
+        uint32_t r = llgo_osal_mi_ring[i][2];
+        if (r != 0 && (r == q || r - LLGO_OSAL_MINTERNAL_PREFIX == q)) {
+            return (int)i;
+        }
+    }
+    return -1;
+}
 void *llgo_osal_malloc_internal(size_t size) {
-    void *p = malloc(size);
-    alloc_ring_note((uint32_t)(uintptr_t)__builtin_return_address(0), (uint32_t)size, p);
+    void *base = malloc(size + LLGO_OSAL_MINTERNAL_PREFIX);
+    void *ret = base ? (void *)((uintptr_t)base + LLGO_OSAL_MINTERNAL_PREFIX) : NULL;
+    alloc_ring_note((uint32_t)(uintptr_t)__builtin_return_address(0), (uint32_t)size, ret);
+    mi_ring_note((uint32_t)(uintptr_t)__builtin_return_address(0), (uint32_t)size, ret);
     llgo_osal_minternal_n++;
     llgo_osal_minternal_last = (uint32_t)size;
-    if (!p) llgo_osal_minternal_fail++;
-    return p;
+    if (!base) llgo_osal_minternal_fail++;
+    return ret;
 }
-void *llgo_osal_realloc_internal(void *p, size_t size) { return realloc(p, size); }
+void *llgo_osal_realloc_internal(void *p, size_t size) {
+    if (p != 0) {
+        int i = mi_ring_find((uint32_t)(uintptr_t)p);
+        if (i >= 0) {
+            void *base = (void *)(uintptr_t)(llgo_osal_mi_ring[i][2] - LLGO_OSAL_MINTERNAL_PREFIX);
+            void *nb = realloc(base, size + LLGO_OSAL_MINTERNAL_PREFIX);
+            if (nb != NULL) {
+                llgo_osal_mi_ring[i][2] = (uint32_t)(uintptr_t)nb + LLGO_OSAL_MINTERNAL_PREFIX;
+                return (void *)((uintptr_t)nb + LLGO_OSAL_MINTERNAL_PREFIX);
+            }
+            return NULL;
+        }
+    }
+    return realloc(p, size);
+}
 void *llgo_osal_calloc_internal(size_t n, size_t size) { return calloc(n, size); }
 void *llgo_osal_zalloc_internal(size_t size) {
     void *p = calloc(1, size);

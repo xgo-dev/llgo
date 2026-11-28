@@ -1060,12 +1060,81 @@ int32_t llgo_wifi_rx_poll(void *out, int32_t cap) {
 
 int32_t llgo_wifi_rx_seq(void) { return (int32_t)s_rx_seq; }
 
+/* The S31 ROM's esp_wifi_internal_tx consumes the buffer as a lwIP pbuf:
+ * the thunk tail-jumps into ieee80211_output with only (ifx, buf), the
+ * helper reads the payload pointer at +4, sniffs +12/+13 for the EAPOL
+ * ether type, and derives the frame length from the header itself - the
+ * len register argument is only used for the coarse 1560-byte sanity
+ * check in output_do. Passing a raw frame pointer therefore hands the
+ * blob a garbage length/payload and the frame silently never reaches the
+ * tx cache FIFO (the golden passes real lwIP pbufs and works). Wrap the
+ * raw frame in a minimal pbuf-shaped header; the blob copies the payload
+ * asynchronously (the tx cache FIFO holds 48-byte headers only), so both
+ * the header and a copy of the frame stay alive until the STA tx callback
+ * reports completion for that buffer. */
+typedef struct {
+    void *next;        /* +0: single-buffer chain */
+    void *payload;     /* +4: frame bytes */
+    uint16_t tot_len;  /* +8 */
+    uint16_t len;      /* +10: what the blob transmits */
+    uint8_t type;      /* +12: sniffed for the EAPOL ether type */
+    uint8_t flags;     /* +13 */
+    uint16_t ref;      /* +14: netstack ref/free lifecycle */
+} osal_tx_pbuf_t;
+
+#define OSAL_TX_PBUF_MAX 4
+static osal_tx_pbuf_t s_tx_pbufs[OSAL_TX_PBUF_MAX];
+static uint8_t s_tx_payloads[OSAL_TX_PBUF_MAX][1600];
+static volatile uint32_t s_tx_pbuf_inflight;
+static volatile uint32_t s_tx_pbuf_txseen;
+
+/* TX-side counters: whether the pp reports our pbufs back through the
+ * registered STA tx callback (a frame that reaches the DMA gets one). */
+static volatile uint32_t s_txcb_hits;
+static uint32_t s_txcb_stack[4];
+
+int32_t llgo_osal_wifi_tx_cb(void *buf, uint32_t len, void *ctx, int32_t status) {
+    s_txcb_hits++;
+    s_txcb_stack[0] = (uint32_t)(uintptr_t)buf;
+    s_txcb_stack[1] = len;
+    s_txcb_stack[2] = (uint32_t)(uintptr_t)ctx;
+    s_txcb_stack[3] = (uint32_t)status;
+    for (int i = 0; i < OSAL_TX_PBUF_MAX; i++) {
+        if (&s_tx_pbufs[i] == (osal_tx_pbuf_t *)buf) {
+            s_tx_pbuf_txseen++;
+            s_tx_pbuf_inflight &= ~(1u << i);
+            break;
+        }
+    }
+    return 0;
+}
+
 int32_t llgo_wifi_data_tx(void *frame, int32_t len) {
     wifi_internal_tx_t tx = (wifi_internal_tx_t)(uintptr_t)ROM_ESP_WIFI_INTERNAL_TX;
     if (frame == NULL || len <= 0 || len > 1600) {
         return -1;
     }
-    return tx(0 /* WIFI_IF_STA */, frame, (uint16_t)len);
+    int slot = -1;
+    for (int i = 0; i < OSAL_TX_PBUF_MAX; i++) {
+        if (!(s_tx_pbuf_inflight & (1u << i))) {
+            slot = i;
+            break;
+        }
+    }
+    if (slot < 0) {
+        return -2; /* all pbufs still awaiting their tx callback */
+    }
+    osal_tx_pbuf_t *pb = &s_tx_pbufs[slot];
+    memcpy(s_tx_payloads[slot], frame, (size_t)len);
+    pb->next = NULL;
+    pb->payload = s_tx_payloads[slot];
+    pb->tot_len = (uint16_t)len;
+    pb->len = (uint16_t)len;
+    pb->type = 0;
+    pb->flags = 0;
+    pb->ref = 1;
+    s_tx_pbuf_inflight |= 1u << slot;
+    return tx(0 /* WIFI_IF_STA */, pb, (uint16_t)len);
 }
 
 /* One-shot ROM word probe: verify the export slots look like code (the
@@ -1076,22 +1145,6 @@ void llgo_wifi_rom_probe(uint32_t *out4) {
     out4[1] = *(volatile uint32_t *)(uintptr_t)0x2f800d24u;
     out4[2] = *(volatile uint32_t *)(uintptr_t)0x2f800cfcu;
     out4[3] = (uint32_t)(uintptr_t)&ppRegisterRxCallback;
-}
-
-/* TX-side probe: the pp data path may gate on a registered per-iface tx
- * callback (IDF's lwip glue registers one on STA_CONNECTED via
- * esp_wifi_internal_reg_txcb -> ppRegisterTxCallback(fn, ifx, true)).
- * Count invocations to learn whether the pp actually enqueues our frames. */
-static volatile uint32_t s_txcb_hits;
-static uint32_t s_txcb_stack[4];
-
-int32_t llgo_osal_wifi_tx_cb(void *buf, uint32_t len, void *ctx, int32_t status) {
-    s_txcb_hits++;
-    s_txcb_stack[0] = (uint32_t)(uintptr_t)buf;
-    s_txcb_stack[1] = len;
-    s_txcb_stack[2] = (uint32_t)(uintptr_t)ctx;
-    s_txcb_stack[3] = (uint32_t)status;
-    return 0;
 }
 
 extern int ppRegisterTxCallback(void *fn, int type, int flag);
