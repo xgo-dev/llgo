@@ -19,6 +19,8 @@ func Boot() {
 	evHisto = map[int32]int32{}
 	blkIn = map[string]int{}
 	blkOut = map[string]int{}
+	semParked = map[uintptr]int{}
+	semOwner = map[uintptr]uintptr{}
 	eventHandlers = map[uintptr]map[int32][]*EventHandler{}
 	eventCh = make(chan Event, 32)
 	bootInstall()

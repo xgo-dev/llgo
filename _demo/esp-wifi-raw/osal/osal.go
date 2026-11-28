@@ -205,6 +205,7 @@ var (
 )
 
 func allocSem(max, init uint32) uintptr {
+	owner := curTaskValue()
 	semMu.Lock()
 	defer semMu.Unlock()
 	if max == 0 {
@@ -215,7 +216,11 @@ func allocSem(max, init uint32) uintptr {
 		s.ch <- struct{}{}
 	}
 	sems = append(sems, s)
-	return uintptr(len(sems))
+	h := uintptr(len(sems))
+	blkMu.Lock()
+	semOwner[h] = owner
+	blkMu.Unlock()
+	return h
 }
 
 func semByHandle(h uintptr) *semaphore {
@@ -242,8 +247,13 @@ func semTake(h uintptr, tickMs uint32) bool {
 	defer blkLeave("sem")
 	if tickMs == timeBlocking {
 		blkMu.Lock()
-		semBlockingIn = append(semBlockingIn, h)
+		semParked[h]++
 		blkMu.Unlock()
+		defer func() {
+			blkMu.Lock()
+			semParked[h]--
+			blkMu.Unlock()
+		}()
 	}
 	s := semByHandle(h)
 	if s == nil {
@@ -713,15 +723,22 @@ func blkLeave(name string) {
 }
 
 // BlkStats prints in/out counts for every blocking primitive.
-// semBlockingIn records handles taken with OSI_FUNCS_TIME_BLOCKING.
-var semBlockingIn []uintptr
+// semParked counts in-flight timeBlocking takes per semaphore handle;
+// semOwner records the task identity that created each semaphore.
+var (
+	semParked = map[uintptr]int{}
+	semOwner  = map[uintptr]uintptr{}
+)
 
 func BlkStats() {
 	blkMu.Lock()
 	defer blkMu.Unlock()
-	println("wifi-raw: sem blocking handles=", len(semBlockingIn))
-	for _, h := range semBlockingIn {
-		println("wifi-raw: sem blocking handle=", int(h))
+	println("wifi-raw: sem parked handles:")
+	for h, n := range semParked {
+		if n > 0 {
+			println("wifi-raw:  parked h=", int(h), "n=", n,
+				"owner_identity=", int(semOwner[h]), "cur=", int(curTaskValue()))
+		}
 	}
 	for k, v := range blkIn {
 		println("wifi-raw: blk", k, "in=", v, "out=", blkOut[k])
