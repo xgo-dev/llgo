@@ -563,6 +563,29 @@ static int gic_ops_stub(void) { return 0; }
  * here while IDF has them filled. Install a benign stub so a NULL call
  * through that table cannot fault; if the scan-boundary crash disappears,
  * the table is the missing initializer's output. */
+/* Saved pp_wdev_funcs: the slot at 0x2f07ff48 gets cleared during scan
+ * operation (the blob's internal deinit clears it without restoring), so
+ * scan_start must re-arm it before the blob walks the wdev ops table. */
+static unsigned s_saved_wdev_funcs;
+
+void llgo_wifi_wdev_funcs_save(unsigned wf) {
+    /* called from gic_ops_probe after validating wf */
+    extern unsigned llgo_osal_wdev_funcs_saved;
+    llgo_osal_wdev_funcs_saved = wf;
+}
+unsigned llgo_osal_wdev_funcs_saved;
+
+void llgo_wifi_wdev_funcs_guard(void) {
+    volatile unsigned *pp = (volatile unsigned *)0x2f07ff48u;
+    if (llgo_osal_wdev_funcs_saved != 0 && *pp != llgo_osal_wdev_funcs_saved) {
+        char b[96];
+        int n = snprintf(b, sizeof b, "wifi-raw: wdev_funcs guard: %x -> %x\n",
+                         (unsigned)*pp, (unsigned)llgo_osal_wdev_funcs_saved);
+        write(1, b, (size_t)n);
+        *pp = llgo_osal_wdev_funcs_saved;
+    }
+}
+
 void llgo_wifi_gic_ops_probe(void) {
     extern uint8_t g_ic[];
     char b[128];
@@ -581,6 +604,11 @@ void llgo_wifi_gic_ops_probe(void) {
                 if (w[i] != 0) {
                     *(unsigned *)(void *)(g_ic + 0x330 + i * 4) = (unsigned)w[i];
                 }
+            }
+            /* save for the guard */
+            {
+                extern void llgo_wifi_wdev_funcs_save(unsigned wf);
+                llgo_wifi_wdev_funcs_save(wf);
             }
         }
     }
@@ -618,6 +646,8 @@ int llgo_wifi_scan_start(uint32_t channel, int32_t show_hidden, int32_t block) {
                               (unsigned)wfp, (unsigned)w4d0);
             write(1, bb, (size_t)nn);
         }
+        extern void llgo_wifi_wdev_funcs_guard(void);
+        llgo_wifi_wdev_funcs_guard();
         int n = snprintf(dbg, sizeof(dbg), "wifi-raw: scan_start ch=%u blk=%d mtvec=%x cf0=%x\n",
                          (unsigned)channel, (int)block, (unsigned)llgo_osal_mtvec_now(), cf0);
         write(1, dbg, (size_t)n);
