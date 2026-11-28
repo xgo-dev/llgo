@@ -81,7 +81,8 @@ def fmt(name, base, data):
     return '\n'.join(lines) + '\n'
 
 with open(outpath, 'w') as f:
-    f.write(fmt('mtvt_table', 0x2f002800, read_mem(s, 0x2f002800, 0x40)))
+    f.write(fmt('gic_1f0_200', 0x2f0033ac+0x1f0, read_mem(s, 0x2f0033ac+0x1f0, 0x10)))
+    f.write(fmt('gic_560_580', 0x2f0033ac+0x560, read_mem(s, 0x2f0033ac+0x560, 0x20)))
     
 print('dumped to', outpath)
 s.close()
