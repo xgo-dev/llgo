@@ -3,7 +3,6 @@ package build
 import (
 	"encoding/json"
 	"fmt"
-	"go/version"
 	"os/exec"
 	"path/filepath"
 	"runtime"
@@ -59,7 +58,7 @@ func resolveSourceGoConfig(commands commandEnv, experiment string, buildFlags ..
 	if cfg.GOROOT == "" || cfg.GOVERSION == "" {
 		return cfg, fmt.Errorf("Go source configuration is missing GOROOT or GOVERSION")
 	}
-	cfg.nonStandardLauncher = !version.IsValid(cfg.GOVERSION)
+	cfg.nonStandardLauncher = !standardToolchainVersion(cfg.GOVERSION)
 	cfg.GOVERSION, err = llplan9asm.AssemblySDKVersion(cfg.GOROOT)
 	if err != nil {
 		return cfg, fmt.Errorf("read selected SDK version: %w", err)

@@ -890,6 +890,9 @@ func TestWithResolvedGoToolchain(t *testing.T) {
 	}{
 		{"replace existing", []string{"PATH=/bin", "GOTOOLCHAIN=auto"}, "go1.25.0", []string{"PATH=/bin", "GOTOOLCHAIN=go1.25.0"}},
 		{"append missing", []string{"PATH=/bin"}, "go1.25.0", []string{"PATH=/bin", "GOTOOLCHAIN=go1.25.0"}},
+		{"preserve local language version", []string{"GOTOOLCHAIN=local"}, "go1.27", []string{"GOTOOLCHAIN=local"}},
+		{"initial pre-1.21 release", nil, "go1.20", []string{"GOTOOLCHAIN=go1.20"}},
+		{"release candidate", nil, "go1.27rc1", []string{"GOTOOLCHAIN=go1.27rc1"}},
 		{"preserve development version", []string{"PATH=/bin"}, "devel go1.26-deadbeef", []string{"PATH=/bin"}},
 		{"preserve empty version", []string{"PATH=/bin"}, "", []string{"PATH=/bin"}},
 	}
