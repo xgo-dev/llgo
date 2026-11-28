@@ -287,3 +287,160 @@ func cstr(s string) uintptr {
 	queueCopy(p, uintptr(unsafe.Pointer(unsafe.SliceData(b))), uintptr(len(b)))
 	return p
 }
+
+// ---- DHCP data path (wifi_api.c round 9) ----
+
+//
+//go:linkname cWifiRxRegister C.llgo_wifi_rx_register
+func cWifiRxRegister() int32
+
+//
+//go:linkname cWifiRxPoll C.llgo_wifi_rx_poll
+func cWifiRxPoll(buf uintptr, cap int32) int32
+
+//
+//go:linkname cWifiDataTx C.llgo_wifi_data_tx
+func cWifiDataTx(frame uintptr, len int32) int32
+
+//
+//go:linkname cWifiRxSeq C.llgo_wifi_rx_seq
+func cWifiRxSeq() int32
+
+//
+//go:linkname cWifiRomProbe C.llgo_wifi_rom_probe
+func cWifiRomProbe(out uintptr)
+
+// RxSeq reports how many frames the pp RX callback captured so far.
+func RxSeq() int32 { return cWifiRxSeq() }
+
+// RomProbe returns the ROM export-slot words (see wifi_api.c).
+func RomProbe() [4]uint32 {
+	var w [4]uint32
+	cWifiRomProbe(uintptr(unsafe.Pointer(&w[0])))
+	return w
+}
+
+//
+//go:linkname cWifiTxRegister C.llgo_wifi_tx_register
+func cWifiTxRegister() int32
+
+//
+//go:linkname cWifiTxHits C.llgo_wifi_tx_hits
+func cWifiTxHits(out uintptr) uint32
+
+//
+//go:linkname cWifiCbtableProbe C.llgo_wifi_cbtable_probe
+func cWifiCbtableProbe(out uintptr)
+
+// TxRegister installs the pp STA tx-callback probe (see wifi_api.c).
+func TxRegister() int32 { return apiCall(cWifiTxRegister) }
+
+//
+//go:linkname cWifiNetstackRegister C.llgo_wifi_netstack_register
+func cWifiNetstackRegister() int32
+
+// NetstackRegister fills the ROM's s_netstack_ref gate (IDF's STA_START
+// default handler does this before any data TX; see wifi_api.c).
+func NetstackRegister() int32 { return apiCall(cWifiNetstackRegister) }
+
+//
+//go:linkname cWifiSetPs C.llgo_wifi_set_ps
+func cWifiSetPs(ps int32) int32
+
+// WifiSetPs sets the STA power-save mode (0 = none, esp-radio default).
+func WifiSetPs(ps int32) int32 { return apiCall(func() int32 { return cWifiSetPs(ps) }) }
+
+//
+//go:linkname cProbeChmWrite C.llgo_probe_chm_write
+func cProbeChmWrite(off uint32, v uint32) int32
+
+//
+//go:linkname cProbeChmRead C.llgo_probe_chm_read
+func cProbeChmRead(off uint32) uint32
+
+// ProbeChmWrite/ProbeChmRead experiment with the chm state bytes (REPORT).
+func ProbeChmWrite(off uint32, v uint32) int32 { return cProbeChmWrite(off, v) }
+func ProbeChmRead(off uint32) uint32          { return cProbeChmRead(off) }
+
+//
+//go:linkname cProbeWdevWrite C.llgo_probe_wdev_write
+func cProbeWdevWrite(off uint32, v uint32) int32
+
+//
+//go:linkname cProbeWdevRead C.llgo_probe_wdev_read
+func cProbeWdevRead(off uint32) uint32
+
+// ProbeWdevWrite/ProbeWdevRead experiment with the wdev header bytes (REPORT).
+func ProbeWdevWrite(off uint32, v uint32) int32 { return cProbeWdevWrite(off, v) }
+func ProbeWdevRead(off uint32) uint32           { return cProbeWdevRead(off) }
+
+// TxHits reports the tx-callback invocation count (args snapshot via out).
+func TxHits() (uint32, [4]uint32) {
+	var a [4]uint32
+	n := cWifiTxHits(uintptr(unsafe.Pointer(&a[0])))
+	return n, a
+}
+
+// CbtableProbe reads the pp rx/tx callback table slots for STA.
+func CbtableProbe() [3]uint32 {
+	var w [3]uint32
+	cWifiCbtableProbe(uintptr(unsafe.Pointer(&w[0])))
+	return w
+}
+
+//
+//go:linkname cWifiTxguardProbe C.llgo_wifi_txguard_probe
+func cWifiTxguardProbe(out uintptr)
+
+// TxguardProbe reads the ROM tx guard-chain slots (wifi_api.c).
+func TxguardProbe() [4]uint32 {
+	var w [4]uint32
+	cWifiTxguardProbe(uintptr(unsafe.Pointer(&w[0])))
+	return w
+}
+
+// RxRegister hooks the pp data-plane RX callback (type 0 = STA queue).
+func RxRegister() int32 { return apiCall(cWifiRxRegister) }
+
+// RxPollFast polls the RX mailbox directly: the C poll fn never enters
+// closed-source code, so the task-identity wrapper (and its per-call task
+// allocation) is unnecessary. The DHCP wait loop polls thousands of times
+// per second - both the buffer and the call path are allocation-free until
+// a frame actually arrives.
+func RxPollFast() []byte {
+	n := cWifiRxPoll(uintptr(unsafe.Pointer(&rxPollBuf[0])), int32(len(rxPollBuf)))
+	if n <= 0 {
+		return nil
+	}
+	out := make([]byte, n)
+	copy(out, rxPollBuf[:n])
+	return out
+}
+
+// DataTx ships one Ethernet frame through the blob's STA data plane
+// (ROM esp_wifi_internal_tx; the pp adds the 802.11 data framing itself).
+func DataTx(frame []byte) int32 {
+	if len(frame) == 0 || len(frame) > 1600 {
+		return -1
+	}
+	return apiCall(func() int32 {
+		return cWifiDataTx(uintptr(unsafe.Pointer(&frame[0])), int32(len(frame)))
+	})
+}
+
+// RxPoll pops one captured data frame, or nil between frames. The C side
+// mailbox copy lands in a package-level buffer so polling allocates only
+// when a frame actually arrives (the DHCP wait loop polls in a tight spin).
+var rxPollBuf [1600]byte
+
+func RxPoll() []byte {
+	n := apiCall(func() int32 {
+		return cWifiRxPoll(uintptr(unsafe.Pointer(&rxPollBuf[0])), int32(len(rxPollBuf)))
+	})
+	if n <= 0 {
+		return nil
+	}
+	out := make([]byte, n)
+	copy(out, rxPollBuf[:n])
+	return out
+}

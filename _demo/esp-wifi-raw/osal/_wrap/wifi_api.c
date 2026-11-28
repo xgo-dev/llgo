@@ -940,3 +940,223 @@ int llgo_wifi_scan_get_ap_num(uint16_t *n) {
 void llgo_probe_gic_write(uint32_t off, uint32_t v) {
     *(volatile uint32_t *)(uintptr_t)(0x2f0033ec + off) = v;
 }
+
+/* Controlled experiment: the chm state machine's first word pair reads
+ * (ic_ptr, 0xff) after association while the AP sits on channel 1; if the
+ * pending-TXQ drain is gated on the chm home-channel state, forcing the
+ * channel byte should let the queued DHCP frames reach the MAC. Temporary
+ * probe - the real fix must restore the legit chm completion path. */
+int32_t llgo_probe_chm_write(uint32_t off, uint32_t v) {
+    uintptr_t chm = *(volatile uintptr_t *)(uintptr_t)0x2f07ff88u;
+    if (chm == 0) {
+        return -1;
+    }
+    *(volatile uint32_t *)(chm + off) = v;
+    return 0;
+}
+
+uint32_t llgo_probe_chm_read(uint32_t off) {
+    uintptr_t chm = *(volatile uintptr_t *)(uintptr_t)0x2f07ff88u;
+    if (chm == 0) {
+        return 0xffffffffu;
+    }
+    return *(volatile uint32_t *)(chm + off);
+}
+
+/* Experiment 2: the wdev header (ic+0x10 deref) is all-zero after
+ * association, including the current-channel bytes at +0x24/+0x38 that
+ * chm_is_at_home_channel consults (decoded: s8=*(ic+0x10), bytes 56/57).
+ * chm_set_current_channel would fill them via the blob's +0xe4 op fn.
+ * Poke them to the AP's channel to test whether the pending-TXQ drain
+ * is gated on exactly these bytes. */
+int32_t llgo_probe_wdev_write(uint32_t off, uint32_t v) {
+    uintptr_t ic = *(volatile uintptr_t *)(uintptr_t)0x2f07ff84u;
+    if (ic == 0) {
+        return -1;
+    }
+    uintptr_t wdev = *(volatile uintptr_t *)(ic + 0x10);
+    if (wdev == 0) {
+        return -2;
+    }
+    *(volatile uint32_t *)(wdev + off) = v;
+    return 0;
+}
+
+uint32_t llgo_probe_wdev_read(uint32_t off) {
+    uintptr_t ic = *(volatile uintptr_t *)(uintptr_t)0x2f07ff84u;
+    if (ic == 0) {
+        return 0xffffffffu;
+    }
+    uintptr_t wdev = *(volatile uintptr_t *)(ic + 0x10);
+    if (wdev == 0) {
+        return 0xfffffffeu;
+    }
+    return *(volatile uint32_t *)(wdev + off);
+}
+
+/* ---- DHCP data path (REPORT round 9) ----
+ *
+ * The blob carries no TCP/IP; the DHCP client lives in Go and ships plain
+ * Ethernet frames through the pp data plane:
+ *
+ *   TX: ROM esp_wifi_internal_tx(ifx, frame, len) - the ROM 'A' export at
+ *       0x2f800c44 is a constant jump thunk (the blob stores the same
+ *       0x2f8xxxxx class of addresses into its dispatch tables), so the
+ *       address can be hardcoded, unlike the PC-relative RAM locals.
+ *   RX: ppRegisterRxCallback(fn, 0) - the same registration table IDF's
+ *       esp_wifi_internal_reg_rxcb feeds (ic_register_rx_cb tail-jumps
+ *       there), callback shape (buf, len u16, eb) -> esp_err_t per the
+ *       esp-radio recv_cb_sta binding.
+ *
+ * The RX capture is a single-slot mailbox the pp task fills and Go polls:
+ * no Go allocation runs on the pp task's C stack. esp_wifi_internal_free_rx_buffer
+ * is not exported by this blob; frames are NOT freed for now (DHCP exchanges
+ * are a handful of buffers; revisit if the pp rx pool ever exhausts).
+ */
+#define ROM_ESP_WIFI_INTERNAL_TX 0x2f800c44u
+
+typedef int (*wifi_internal_tx_t)(int ifx, void *buf, uint16_t len);
+
+typedef int32_t (*wifi_rx_cb_t)(void *buf, uint32_t len, void *eb);
+extern int32_t llgo_osal_wifi_rx_cb(void *buf, uint32_t len, void *eb);
+extern int esp_wifi_internal_reg_rxcb(int ifx, wifi_rx_cb_t fn);
+extern int ppRegisterRxCallback(void *fn, int type);
+
+static uint8_t s_rx_frame[1600];
+static volatile int32_t s_rx_len;
+static volatile uint32_t s_rx_seq;
+
+int32_t llgo_osal_wifi_rx_cb(void *buf, uint32_t len, void *eb) {
+    (void)eb;
+    if (buf != NULL && len > 0 && len <= sizeof s_rx_frame && s_rx_len == 0) {
+        memcpy(s_rx_frame, buf, len);
+        s_rx_len = (int32_t)len;
+        s_rx_seq++;
+    }
+    return 0;
+}
+
+int32_t llgo_wifi_rx_register(void) {
+    s_rx_len = 0;
+    s_rx_seq = 0;
+    /* IDF's netif glue registers the STA data RX through
+     * esp_wifi_internal_reg_rxcb (libnet80211) - it fills both the pp
+     * callback table and the ROM sta_rxcb slot; the raw
+     * ppRegisterRxCallback only fills the table. */
+    return esp_wifi_internal_reg_rxcb(0 /* WIFI_IF_STA */,
+                                      (wifi_rx_cb_t)llgo_osal_wifi_rx_cb);
+}
+
+int32_t llgo_wifi_rx_poll(void *out, int32_t cap) {
+    int32_t n = s_rx_len;
+    if (n <= 0 || n > cap) {
+        s_rx_len = 0;
+        return -1;
+    }
+    memcpy(out, s_rx_frame, n);
+    s_rx_len = 0;
+    return n;
+}
+
+int32_t llgo_wifi_rx_seq(void) { return (int32_t)s_rx_seq; }
+
+int32_t llgo_wifi_data_tx(void *frame, int32_t len) {
+    wifi_internal_tx_t tx = (wifi_internal_tx_t)(uintptr_t)ROM_ESP_WIFI_INTERNAL_TX;
+    if (frame == NULL || len <= 0 || len > 1600) {
+        return -1;
+    }
+    return tx(0 /* WIFI_IF_STA */, frame, (uint16_t)len);
+}
+
+/* One-shot ROM word probe: verify the export slots look like code (the
+ * first halfword of an rv32c thunk is a jump encoding, low bits != 0 in
+ * the high halfword pattern) before the first TX goes out. */
+void llgo_wifi_rom_probe(uint32_t *out4) {
+    out4[0] = *(volatile uint32_t *)(uintptr_t)0x2f800c44u;
+    out4[1] = *(volatile uint32_t *)(uintptr_t)0x2f800d24u;
+    out4[2] = *(volatile uint32_t *)(uintptr_t)0x2f800cfcu;
+    out4[3] = (uint32_t)(uintptr_t)&ppRegisterRxCallback;
+}
+
+/* TX-side probe: the pp data path may gate on a registered per-iface tx
+ * callback (IDF's lwip glue registers one on STA_CONNECTED via
+ * esp_wifi_internal_reg_txcb -> ppRegisterTxCallback(fn, ifx, true)).
+ * Count invocations to learn whether the pp actually enqueues our frames. */
+static volatile uint32_t s_txcb_hits;
+static uint32_t s_txcb_stack[4];
+
+int32_t llgo_osal_wifi_tx_cb(void *buf, uint32_t len, void *ctx, int32_t status) {
+    s_txcb_hits++;
+    s_txcb_stack[0] = (uint32_t)(uintptr_t)buf;
+    s_txcb_stack[1] = len;
+    s_txcb_stack[2] = (uint32_t)(uintptr_t)ctx;
+    s_txcb_stack[3] = (uint32_t)status;
+    return 0;
+}
+
+extern int ppRegisterTxCallback(void *fn, int type, int flag);
+
+int32_t llgo_wifi_tx_register(void) {
+    s_txcb_hits = 0;
+    return ppRegisterTxCallback((void *)llgo_osal_wifi_tx_cb, 0, 1);
+}
+
+/* ---- netstack registration (the esp_wifi_internal_tx gate) ----
+ *
+ * The ROM esp_wifi_internal_tx early-exits (rc=2, traced under gdb) while
+ * s_netstack_ref (0x2f07ff68, esp32s31.rom.net80211.ld) is NULL. IDF fills
+ * it in the STA_START default handler (wifi_default.c wifi_start) via
+ * esp_wifi_internal_reg_netstack_buf_cb(ref, free) - the buffer lifecycle
+ * shims lwip provides. Our data plane copies frames out of the pp RX
+ * callback into a mailbox, so both shims are no-ops; the pp buffer handed
+ * to the RX callback is released by the net80211 RX path itself
+ * (sta_input), matching esp-radio's free-on-receive flow.
+ */
+extern int esp_wifi_internal_reg_netstack_buf_cb(void (*ref)(void *),
+                                                 void (*free)(void *));
+static void osal_netstack_ref(void *p) { (void)p; }
+static void osal_netstack_free(void *p) { (void)p; }
+
+int32_t llgo_wifi_netstack_register(void) {
+    return esp_wifi_internal_reg_netstack_buf_cb(osal_netstack_ref,
+                                                 osal_netstack_free);
+}
+
+/* Power save off, esp-radio style (PowerSaveMode::None is their default).
+ * esp_wifi_set_ps ships in the linked libnet80211.a but has no public
+ * caller in this OSAL yet; the pp parks queued data frames waiting for
+ * DTIM wakeups while PS is active, which starves the DHCP exchange on the
+ * emulator. */
+int32_t llgo_wifi_set_ps(int32_t ps) {
+    return esp_wifi_set_ps((wifi_ps_type_t)ps);
+}
+
+uint32_t llgo_wifi_tx_hits(uint32_t *out4) {
+    if (out4 != NULL) {
+        out4[0] = s_txcb_stack[0];
+        out4[1] = s_txcb_stack[1];
+        out4[2] = s_txcb_stack[2];
+        out4[3] = s_txcb_stack[3];
+    }
+    return s_txcb_hits;
+}
+
+/* Read back what the pp callback tables hold for the STA (type 0) slots:
+ * table base *(0x2f07ff58), rx slot base+0x3f0+8, tx slot base+0x3a4+4. */
+void llgo_wifi_cbtable_probe(uint32_t *out3) {
+    uintptr_t base = *(volatile uintptr_t *)(uintptr_t)0x2f07ff58u;
+    out3[0] = (uint32_t)base;
+    out3[1] = *(volatile uint32_t *)(base + 0x3f0 + 8);
+    out3[2] = *(volatile uint32_t *)(base + 0xe8 * 4 + 4);
+}
+
+/* Slots the ROM esp_wifi_internal_tx guard chain reads (static decode of
+ * the 41-instruction early exit): ptr=*(0x2f07ff90) then *(ptr+0xf8), and
+ * *(0x2f07ff68). Probe them live so we can see which one is zero. */
+void llgo_wifi_txguard_probe(uint32_t *out4) {
+    uintptr_t p90 = *(volatile uintptr_t *)(uintptr_t)0x2f07ff90u;
+    out4[0] = (uint32_t)p90;
+    out4[1] = (p90 != 0) ? *(volatile uint32_t *)(p90 + 0xf8) : 0xffffffffu;
+    out4[2] = *(volatile uint32_t *)(uintptr_t)0x2f07ff68u;
+    out4[3] = *(volatile uint32_t *)(uintptr_t)0x2f07ff5cu;
+}

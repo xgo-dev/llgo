@@ -28,6 +28,16 @@ func waitEvent(id int32, timeout time.Duration) (osal.Event, bool) {
 	}
 }
 
+func hex32(v uint32) string {
+	const digits = "0123456789abcdef"
+	s := make([]byte, 10)
+	s[0], s[1] = '0', 'x'
+	for i := 0; i < 8; i++ {
+		s[9-i] = digits[int(v>>uint(4*i)&0xf)]
+	}
+	return string(s)
+}
+
 func main() {
 	osal.Boot()
 	println("wifi-raw: boot")
@@ -53,6 +63,11 @@ func main() {
 		return
 	}
 	println("wifi-raw: GATE2 OK")
+	// IDF's STA_START default handler (wifi_default.c wifi_start) registers
+	// the netstack buffer callbacks here; the ROM's esp_wifi_internal_tx
+	// refuses to send until s_netstack_ref is filled.
+	println("wifi-raw: netstack reg rc=", int(osal.NetstackRegister()))
+	println("wifi-raw: set ps none rc=", int(osal.WifiSetPs(0)))
 
 	osal.WdevWinDump()
 	osal.GicDump()
@@ -135,6 +150,37 @@ func main() {
 		return
 	}
 	println("wifi-raw: GATE4 OK (association)")
+
+	// Gate 4's second half: DHCP over the pp data plane. The blob has no
+	// TCP/IP; the client in osal/dhcp.go ships Ethernet frames through
+	// ROM esp_wifi_internal_tx and polls the ppRegisterRxCallback mailbox.
+	osal.RxRegister()
+	osal.TxRegister()
+	tbl := osal.CbtableProbe()
+	println("wifi-raw: cbtbl base=", hex32(tbl[0]), " rx-slot=", hex32(tbl[1]), " tx-slot=", hex32(tbl[2]))
+	mac, _ := osal.WifiGetMac(osal.IF_STA)
+	rom := osal.RomProbe()
+	println("wifi-raw: rom probe tx-slot=", hex32(rom[0]), " recycle-slot=", hex32(rom[1]),
+		" rx-core=", hex32(rom[2]), " ppReg=", hex32(rom[3]))
+	println("wifi-raw: wdev 24=0x", hex32(osal.ProbeWdevRead(0x24)), " 38=0x", hex32(osal.ProbeWdevRead(0x38)),
+		" poke:", int(osal.ProbeWdevWrite(0x24, 1)), int(osal.ProbeWdevWrite(0x38, 1)),
+		" now 24=0x", hex32(osal.ProbeWdevRead(0x24)), " 38=0x", hex32(osal.ProbeWdevRead(0x38)))
+	println("wifi-raw: gate4b dhcp discover")
+	ip, ok := osal.DhcpRequest(mac, 6)
+	if !ok {
+		println("wifi-raw: GATE4 FAIL no dhcp lease")
+		osal.TimerStats()
+		hits, args := osal.TxHits()
+		println("wifi-raw: txcb hits=", int(hits), " args=", hex32(args[0]), " ", hex32(args[1]), " ", hex32(args[2]), " ", hex32(args[3]))
+		tbl = osal.CbtableProbe()
+		println("wifi-raw: cbtbl base=", hex32(tbl[0]), " rx-slot=", hex32(tbl[1]), " tx-slot=", hex32(tbl[2]))
+		g := osal.TxguardProbe()
+		println("wifi-raw: txguard p90=", hex32(g[0]), " p90+0f8=", hex32(g[1]),
+			" f68=", hex32(g[2]), " f5c=", hex32(g[3]))
+		osal.CnxStateDump()
+		return
+	}
+	println("wifi-raw: GATE4 OK (dhcp ip=", int(ip[0]), ".", int(ip[1]), ".", int(ip[2]), ".", int(ip[3]), ")")
 
 	println("wifi-raw: done")
 }

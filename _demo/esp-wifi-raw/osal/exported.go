@@ -345,12 +345,14 @@ func osalEventPost(base uintptr, id int32, data uintptr, size uintptr, tickMs ui
 	if size > 0 && data != 0 {
 		copyBuf = cMalloc(size)
 		if copyBuf == 0 {
-			return 0
+			return 0x101 // ESP_ERR_NO_MEM
 		}
 		queueCopy(copyBuf, data, size)
 	}
 	go dispatchEvent(base, id, copyBuf, size)
-	return 1 // ESP_OK
+	return 0 // ESP_OK - the blob treats nonzero as post failure and its
+	// pp task stops processing (STA_CONNECTED post "failed" with ret=1 and
+	// the whole data path froze; caught via the DHCP TXQ stall).
 }
 
 // ---- misc (implemented Go-side for the identity/timer machinery they need)
