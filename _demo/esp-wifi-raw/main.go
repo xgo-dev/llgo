@@ -55,6 +55,12 @@ func main() {
 	println("wifi-raw: GATE2 OK")
 
 	println("wifi-raw: gate3 scan")
+	// Arbitration probe: IDF's g_ic carries the default scan timing
+	// (120/360/30 at +0x42c/+0x430/+0x434); ours is zero. Pure numeric
+	// fields, safe to mirror.
+	osal.ProbeGicWrite(0x42c, 120)
+	osal.ProbeGicWrite(0x430, 360)
+	osal.ProbeGicWrite(0x434, 30)
 	// Give the pp task a chance to run before the scan parse window: on IDF
 	// the pp task outranks the caller and preempts immediately, while the
 	// cooperative fiber runtime only switches at yield points.

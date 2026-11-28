@@ -314,6 +314,6 @@ int llgo_wifi_scan_get_ap_num(uint16_t *n) {
  * survives. Writing the IDF-observed value is a controlled experiment to
  * confirm the field is the crash discriminator - the real fix is finding
  * the init path that should have written it. */
-void llgo_probe_gic_1f4(uint32_t v) {
-    *(volatile uint32_t *)(uintptr_t)(0x2f0033ac + 0x1f4) = v;
+void llgo_probe_gic_write(uint32_t off, uint32_t v) {
+    *(volatile uint32_t *)(uintptr_t)(0x2f0033ec + off) = v;
 }

@@ -155,7 +155,7 @@ func wifiSetStorage(storage uint32) int32
 // synchronous flavor.
 const scanBlock = true
 
-// ProbeGic1f4 writes the IDF-observed g_ic+0x1f4 word (arbitration probe).
+// probeGicWrite writes a word into the blob's g_ic (arbitration probe).
 //
-//go:linkname probeGic1f4 C.llgo_probe_gic_1f4
-func probeGic1f4(v uint32)
+//go:linkname probeGicWrite C.llgo_probe_gic_write
+func probeGicWrite(off, v uint32)

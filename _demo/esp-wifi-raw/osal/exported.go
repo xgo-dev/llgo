@@ -300,5 +300,5 @@ func boolToInt32(b bool) int32 {
 	return 0
 }
 
-// ProbeGic1f4 is the arbitration probe for the g_ic+0x1f4 discriminator.
-func ProbeGic1f4(v uint32) { probeGic1f4(v) }
+// ProbeGicWrite is the arbitration probe for g_ic field discriminators.
+func ProbeGicWrite(off, v uint32) { probeGicWrite(off, v) }
