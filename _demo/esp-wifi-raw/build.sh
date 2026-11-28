@@ -56,5 +56,5 @@ fi
 } > osal/link_args.go
 
 cd "$DIR"
-"$LLGO_BIN" build -target esp32s31-flash -obin -o wifi.bin .
+"$LLGO_BIN" build -target esp32s31-flash -goroutine-stack-size 8192 -obin -o wifi.bin .
 ls -la wifi.bin* wifi.elf 2>/dev/null || true

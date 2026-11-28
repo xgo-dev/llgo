@@ -98,6 +98,7 @@ func osalTaskCreateCommon(fn, name, param, handleOut uintptr, depth uint32) int3
 	if fn == 0 || handleOut == 0 {
 		return 0 // ESP_FAIL shape: the library only checks non-OSI_OK-ish values
 	}
+	println("wifi-raw: task_create name=", cstring(name), "depth=", int(depth))
 	t := allocTask(cstring(name), false)
 	t.fn, t.arg = fn, param
 	_, top := backingStack(depth)

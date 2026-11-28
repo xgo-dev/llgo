@@ -244,6 +244,7 @@ func freeSem(h uintptr) {
 // we park and may overwrite the package variable, so the parked frame owns
 // the restore.
 func semTake(h uintptr, tickMs uint32) (ok bool) {
+	cSpNote()
 	if h > 3 {
 		println("wifi-raw: take h=", int(h), "tick=", int(tickMs))
 		defer func() { println("wifi-raw: take h=", int(h), "ret=", ok) }()
@@ -757,6 +758,13 @@ var cMinternLast uint32
 
 //
 //go:linkname cCritIn C.llgo_osal_crit_in
+//go:linkname cSpNote C.llgo_osal_sp_note
+func cSpNote()
+
+//
+//go:linkname cSpMin C.llgo_osal_sp_min
+var cSpMin uint32
+
 var cCritIn uint32
 
 //
@@ -779,6 +787,7 @@ var cAllocBytes uint32
 
 func BlkStats() {
 	WdevProbe()
+	println("wifi-raw: sp_min=", int(cSpMin))
 	println("wifi-raw: malloc_internal n=", int(cMinternN), "fail=", int(cMinternFail),
 		"last=", int(cMinternLast))
 	println("wifi-raw: alloc n=", int(cAllocCount), "fail=", int(cAllocFail),

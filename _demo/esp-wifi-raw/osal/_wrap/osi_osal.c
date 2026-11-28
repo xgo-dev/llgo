@@ -381,6 +381,20 @@ void llgo_osal_run_task(void (*fn)(void *), void *arg) {
 /* ets_timer callback entry: void (*)(void *). Records which timer
  * callback the OSAL fires, so the periodic dump shows whether the schm
  * period timer walks through our timerService. */
+volatile uint32_t llgo_osal_sp_min = 0xffffffffu;
+volatile uint32_t llgo_osal_sp_base;
+uint32_t llgo_osal_sp_now(void) {
+    uint32_t v;
+    __asm__ volatile("mv %0, sp" : "=r"(v));
+    return v;
+}
+void llgo_osal_sp_note(void) {
+    uint32_t v = llgo_osal_sp_now();
+    if (v < llgo_osal_sp_min) {
+        llgo_osal_sp_min = v;
+    }
+}
+
 void llgo_osal_call_void_ptrptr(void (*fn)(void *), void *arg) {
     extern void llgo_osal_schm_rec_pub(uint8_t tag, uint32_t a0, uint32_t a1, int32_t ret);
     llgo_osal_schm_rec_pub(4, (uint32_t)(uintptr_t)fn, (uint32_t)(uintptr_t)arg, 0);
