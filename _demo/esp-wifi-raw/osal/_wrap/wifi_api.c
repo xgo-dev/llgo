@@ -366,8 +366,26 @@ int llgo_wifi_supplicant_init(void) {
                       (unsigned)llgo_osal_mtvec_now());
     write(1, b2, (size_t)n2);
     extern void llgo_osal_mtvec_reinstall(void);
-    llgo_osal_mtvec_reinstall(); /* the blob init re-pointed it (esp_disable_hp_wdt) */
+    llgo_osal_mtvec_reinstall(); /* the ROM intc helpers re-point it */
+    /* coex_schm_env's callback slots ([1]/[2]) are static-zero .data; the
+     * scan path dispatches through them (chm_dwell -> scan_op_end -> coex
+     * schm call with the schedule env) and faults jumping through NULL
+     * unless coex_schm_init registered the callbacks. The IDF path runs it
+     * inside coex_init. */
+    {
+        extern void coex_schm_init(void);
+        coex_schm_init();
+    }
     int r = esp_wifi_register_wpa_cb_internal(&s_wpa_cb);
+    {
+        char b3[96];
+        unsigned e1 = *(volatile unsigned *)0x2f0006a8u;
+        unsigned e2 = *(volatile unsigned *)0x2f0006acu;
+        int n3 = snprintf(b3, sizeof b3,
+                          "wifi-raw: schm_env[1]=%x [2]=%x after schm_init\n",
+                          e1, e2);
+        write(1, b3, (size_t)n3);
+    }
     char b[96];
     int n = snprintf(b, sizeof b,
                      "wifi-raw: wpa-cb registered rc=%x ic+1bc=%x ic+1b0=%x ic+1ac=%x\n",
@@ -394,14 +412,25 @@ int llgo_wifi_sleep_defaults(void) {
     return r;
 }
 
+void llgo_wifi_coex_slot_dump(const char *tag) {
+    char b[96];
+    unsigned f0 = *(volatile unsigned *)0x2f07ff9cu;
+    unsigned f1 = *(volatile unsigned *)0x2f07ffa0u;
+    unsigned f2 = *(volatile unsigned *)0x2f07ffa8u;
+    int n = snprintf(b, sizeof b, "wifi-raw: coex[%s] funcs0=%x schm=%x env=%x\n",
+                     tag, f0, f1, f2);
+    write(1, b, (size_t)n);
+}
+
 int llgo_wifi_scan_start(uint32_t channel, int32_t show_hidden, int32_t block) {
     {
         char dbg[48];
         extern void llgo_osal_mtvec_reinstall(void);
         llgo_osal_mtvec_reinstall(); /* the ROM intc helpers re-point it */
         extern uint32_t llgo_osal_mtvec_now(void);
-        int n = snprintf(dbg, sizeof(dbg), "wifi-raw: scan_start ch=%u blk=%d mtvec=%x\n",
-                         (unsigned)channel, (int)block, (unsigned)llgo_osal_mtvec_now());
+        unsigned cf0 = *(volatile unsigned *)0x2f07ff9cu;
+        int n = snprintf(dbg, sizeof(dbg), "wifi-raw: scan_start ch=%u blk=%d mtvec=%x cf0=%x\n",
+                         (unsigned)channel, (int)block, (unsigned)llgo_osal_mtvec_now(), cf0);
         write(1, dbg, (size_t)n);
     }
     /* The vendor IDF scan example passes config=NULL for an all-channel

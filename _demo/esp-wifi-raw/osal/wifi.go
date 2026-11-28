@@ -55,6 +55,10 @@ func cSleepDefaults() int32
 //go:linkname cSupplicantInit C.llgo_wifi_supplicant_init
 func cSupplicantInit() int32
 
+//
+//go:linkname cCoexSlotDump C.llgo_wifi_coex_slot_dump
+func cCoexSlotDump(tag *byte)
+
 func cWifiInit() int32
 
 func WifiDeinit() int32 { return apiCall(cWifiDeinit) }
@@ -66,8 +70,17 @@ func WifiSetMode(mode uint32) int32 {
 	return apiCall(func() int32 { return wifiSetMode(mode) })
 }
 
-func WifiStart() int32 { return apiCall(wifiStart) }
-func WifiStop() int32  { return apiCall(wifiStop) }
+func WifiStart() int32 {
+	cCoexSlotDump(&preStartTag[0])
+	rc := apiCall(wifiStart)
+	cCoexSlotDump(&postStartTag[0])
+	return rc
+}
+
+var preStartTag = [9]byte{'p', 'r', 'e', '-', 's', 't', 'a', 'r', 't'}
+var postStartTag = [11]byte{'p', 'o', 's', 't', '-', 's', 't', 'a', 'r', 't', 0}
+
+func WifiStop() int32 { return apiCall(wifiStop) }
 
 func WifiConnect() int32 {
 	return apiCall(func() int32 { return cWifiConnect() })
