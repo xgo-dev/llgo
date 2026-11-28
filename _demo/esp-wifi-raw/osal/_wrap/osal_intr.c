@@ -148,6 +148,18 @@ static void osal_mtvec_pin(void);
  */
 volatile uint32_t llgo_osal_yield_from_isr_count;
 
+/* Last-interrupt PCs: which code the wifi ISR interrupts. The fiber swap
+ * window (llgoFiberSwap) is the prime suspect for the resume-to-zero
+ * corruption, so the ring makes it visible whether interrupts land inside
+ * it right before the fault. */
+#define ISR_PC_N 8
+volatile uint32_t llgo_osal_isr_pc[ISR_PC_N];
+volatile uint32_t llgo_osal_isr_pc_n;
+void llgo_osal_isr_note(uint32_t pc) {
+    llgo_osal_isr_pc[llgo_osal_isr_pc_n % ISR_PC_N] = pc;
+    llgo_osal_isr_pc_n++;
+}
+
 bool llgo_osal_is_from_isr_context(void) {
     return llgo_osal_isr_nest != 0;
 }
@@ -419,6 +431,8 @@ __attribute__((naked, aligned(64))) void llgo_osal_isr_port_entry(void) {
         /* Dispatch with a0 = the raw CLIC line number. The ROM dispatch body
          * subtracts its own 16-line offset; we only strip the mcause
          * interrupt bit and any extended cause bits. */
+        "csrr a0, mepc\n"
+        "call llgo_osal_isr_note\n"
         "csrr a0, mcause\n"
         /* Synchronous exception reaching the vectored entry: the emu's CLIC
          * mode-3 model vectors exceptions through mtvt[0] as well, so the

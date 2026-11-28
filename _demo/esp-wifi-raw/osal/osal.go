@@ -765,6 +765,14 @@ func cSpNote()
 //go:linkname cSpMin C.llgo_osal_sp_min
 var cSpMin uint32
 
+//
+//go:linkname cIsrPc C.llgo_osal_isr_pc
+var cIsrPc [8]uint32
+
+//
+//go:linkname cIsrPcN C.llgo_osal_isr_pc_n
+var cIsrPcN uint32
+
 var cCritIn uint32
 
 //
@@ -787,7 +795,10 @@ var cAllocBytes uint32
 
 func BlkStats() {
 	WdevProbe()
-	println("wifi-raw: sp_min=", int(cSpMin))
+	println("wifi-raw: sp_min=", int(cSpMin), "isr_n=", int(cIsrPcN))
+	for i := 0; i < 8; i++ {
+		println("wifi-raw:  isr_pc[", i, "]=", int(cIsrPc[i]))
+	}
 	println("wifi-raw: malloc_internal n=", int(cMinternN), "fail=", int(cMinternFail),
 		"last=", int(cMinternLast))
 	println("wifi-raw: alloc n=", int(cAllocCount), "fail=", int(cAllocFail),
