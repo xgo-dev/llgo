@@ -240,6 +240,11 @@ func freeSem(h uintptr) {
 func semTake(h uintptr, tickMs uint32) bool {
 	blkEnter("sem")
 	defer blkLeave("sem")
+	if tickMs == timeBlocking {
+		blkMu.Lock()
+		semBlockingIn = append(semBlockingIn, h)
+		blkMu.Unlock()
+	}
 	s := semByHandle(h)
 	if s == nil {
 		return false
@@ -708,9 +713,16 @@ func blkLeave(name string) {
 }
 
 // BlkStats prints in/out counts for every blocking primitive.
+// semBlockingIn records handles taken with OSI_FUNCS_TIME_BLOCKING.
+var semBlockingIn []uintptr
+
 func BlkStats() {
 	blkMu.Lock()
 	defer blkMu.Unlock()
+	println("wifi-raw: sem blocking handles=", len(semBlockingIn))
+	for _, h := range semBlockingIn {
+		println("wifi-raw: sem blocking handle=", int(h))
+	}
 	for k, v := range blkIn {
 		println("wifi-raw: blk", k, "in=", v, "out=", blkOut[k])
 	}
