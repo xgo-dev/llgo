@@ -468,6 +468,16 @@ void llgo_wifi_wdev_probe(void) {
     volatile unsigned *pp = (volatile unsigned *)0x2f07ff48u;
     unsigned wf = *pp;
     {
+        volatile unsigned *sl = (volatile unsigned *)0x2f07ff70u;
+        char b4[160];
+        int n4 = snprintf(b4, sizeof b4,
+                          "wifi-raw: romslots 70..8c: %x %x %x %x %x %x %x %x\n",
+                          (unsigned)sl[0], (unsigned)sl[1], (unsigned)sl[2],
+                          (unsigned)sl[3], (unsigned)sl[4], (unsigned)sl[5],
+                          (unsigned)sl[6], (unsigned)sl[7]);
+        write(1, b4, (size_t)n4);
+    }
+    {
         volatile unsigned *osp = (volatile unsigned *)0x2f07ff44u;
         unsigned t = *osp;
         char b2[128];
