@@ -81,7 +81,7 @@ def fmt(name, base, data):
     return '\n'.join(lines) + '\n'
 
 with open(outpath, 'w') as f:
-    f.write(fmt('pm_idf', 0x2f01c13c, read_mem(s, 0x2f01c13c, 0x24)))
+    f.write(fmt('pm_idf', 0x2f01c188, read_mem(s, 0x2f01c188, 0x24)))
 
     
 print('dumped to', outpath)
