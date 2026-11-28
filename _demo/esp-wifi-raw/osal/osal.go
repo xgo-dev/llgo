@@ -238,6 +238,8 @@ func freeSem(h uintptr) {
 // we park and may overwrite the package variable, so the parked frame owns
 // the restore.
 func semTake(h uintptr, tickMs uint32) bool {
+	blkEnter("sem")
+	defer blkLeave("sem")
 	s := semByHandle(h)
 	if s == nil {
 		return false
@@ -322,6 +324,8 @@ func freeMutex(h uintptr) {
 // the non-blocking try-lock; every other value waits indefinitely, matching
 // the library's actual usage (IDF adapters see portMAX_DELAY here).
 func mutexLock(h uintptr, tickMs uint32) bool {
+	blkEnter("mutex")
+	defer blkLeave("mutex")
 	m := mutexByHandle(h)
 	if m == nil {
 		return false
@@ -428,6 +432,8 @@ func freeQueue(h uintptr) {
 // queueSend copies one item to the back (front=false) or front and wakes a
 // receiver. Returns false when the queue is full and the timeout expires.
 func queueSend(h uintptr, item uintptr, tickMs uint32, front bool) bool {
+	blkEnter("qsend")
+	defer blkLeave("qsend")
 	q := queueByHandle(h)
 	if q == nil || item == 0 {
 		return false
@@ -488,6 +494,8 @@ const queuePollSlice = time.Millisecond
 const timerPollSlice = time.Millisecond
 
 func queueRecv(h uintptr, item uintptr, tickMs uint32) bool {
+	blkEnter("qrecv")
+	defer blkLeave("qrecv")
 	q := queueByHandle(h)
 	if q == nil || item == 0 {
 		return false
@@ -680,6 +688,34 @@ type timerState struct {
 	repeat   bool
 }
 
+// Blocking-primitive accounting: which OSI calls go in but never come out.
+var (
+	blkMu  sync.Mutex
+	blkIn  = map[string]int{}
+	blkOut = map[string]int{}
+)
+
+func blkEnter(name string) {
+	blkMu.Lock()
+	blkIn[name]++
+	blkMu.Unlock()
+}
+
+func blkLeave(name string) {
+	blkMu.Lock()
+	blkOut[name]++
+	blkMu.Unlock()
+}
+
+// BlkStats prints in/out counts for every blocking primitive.
+func BlkStats() {
+	blkMu.Lock()
+	defer blkMu.Unlock()
+	for k, v := range blkIn {
+		println("wifi-raw: blk", k, "in=", v, "out=", blkOut[k])
+	}
+}
+
 // Timer latency accounting (read by TimerStats).
 var (
 	timerMaxLate   time.Duration
@@ -759,6 +795,7 @@ func timerService() {
 		timerMu.Unlock()
 		if now.Sub(timerLastDump) > 5*time.Second {
 			timerLastDump = now
+			BlkStats()
 			println("wifi-raw: periodic fires=", timerFireCount,
 				"max_late_us=", int64(timerMaxLate/time.Microsecond),
 				"evposts=", int(evPostCount))
