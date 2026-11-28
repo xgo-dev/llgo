@@ -133,6 +133,10 @@ static bool s_osal_intr_ready;
  */
 volatile uint32_t llgo_osal_isr_nest;
 
+/* Critical-section accounting (plain increments: readable from any context). */
+volatile uint32_t llgo_osal_crit_in;
+volatile uint32_t llgo_osal_crit_out;
+
 /* mtvec slot table (defined near the intc wrappers, used from intr_init). */
 static void osal_mtvec_table_init(void);
 static void osal_mtvec_pin(void);
@@ -653,6 +657,7 @@ void llgo_osal_ints_off(uint32_t mask) {
  */
 uint32_t llgo_osal_wifi_int_disable(void *wifi_int_mux) {
     (void)wifi_int_mux;
+    llgo_osal_crit_in++;
     uint32_t prev = osal_rd_mintthresh();
     osal_wr_mintthresh(OSAL_CRIT_THRESH);
     if (llgo_osal_isr_nest == 0) {
@@ -664,6 +669,7 @@ uint32_t llgo_osal_wifi_int_disable(void *wifi_int_mux) {
 
 void llgo_osal_wifi_int_restore(void *wifi_int_mux, uint32_t prev) {
     (void)wifi_int_mux;
+    llgo_osal_crit_out++;
     if (llgo_osal_isr_nest == 0) {
         extern void llgo_osal_crit_exit(void);
         llgo_osal_crit_exit();

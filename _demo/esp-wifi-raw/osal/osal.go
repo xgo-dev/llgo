@@ -755,6 +755,14 @@ var cMinternFail uint32
 //go:linkname cMinternLast C.llgo_osal_minternal_last
 var cMinternLast uint32
 
+//
+//go:linkname cCritIn C.llgo_osal_crit_in
+var cCritIn uint32
+
+//
+//go:linkname cCritOut C.llgo_osal_crit_out
+var cCritOut uint32
+
 var cAllocCount uint32
 
 //

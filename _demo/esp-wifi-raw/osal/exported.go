@@ -153,6 +153,10 @@ func osalTaskDelay(tickMs uint32) {
 	if tickMs == 0 {
 		return
 	}
+	if d := int(cCritIn) - int(cCritOut); d != 0 {
+		println("wifi-raw: WARN task_delay inside critical section depth=", d,
+			"ms=", int(tickMs))
+	}
 	time.Sleep(time.Duration(tickMs) * time.Millisecond)
 }
 
