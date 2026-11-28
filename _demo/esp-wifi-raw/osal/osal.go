@@ -813,6 +813,11 @@ func BlkStats() {
 	WdevProbe()
 	cMtvecPin()
 	CoexistFuncsDump()
+	println("wifi-raw: arms ms=", armMsCount, "us=", armUsCount, "last_n=", timerArmN)
+	for i := uint32(0); i < 8 && i < timerArmN; i++ {
+		e := timerArmRing[(timerArmN-1-i)%8]
+		println("wifi-raw:  arm[-", i, "] h=", int(e.h), "ms=", e.ms, "rep=", e.rep)
+	}
 	println("wifi-raw: sp_min=", int(cSpMin), "isr_n=", int(cIsrPcN))
 	for i := 0; i < 8; i++ {
 		println("wifi-raw:  isr_pc[", i, "]=", int(cIsrPc[i]))
@@ -871,8 +876,21 @@ func timerRecord(h uintptr) *timerState {
 
 func timerDrop(h uintptr) {
 	timerMu.Lock()
-	defer timerMu.Unlock()
+	if timerTrace {
+		println("wifi-raw: timer drop h=", int(h), "armed=", tArmed(timers[h]))
+	}
 	delete(timers, h)
+	timerMu.Unlock()
+}
+
+func tArmed(t *timerState) int {
+	if t == nil {
+		return -1
+	}
+	if t.armed {
+		return 1
+	}
+	return 0
 }
 
 // timerKick pokes the timer service goroutine (coalesced send) and starts
@@ -919,11 +937,27 @@ func timerService() {
 		if now.Sub(timerLastDump) > 1*time.Second {
 			timerLastDump = now
 			BlkStats()
-			println("wifi-raw: arms ms=", int(armMsCount), "us=", int(armUsCount),
-				"fires=", int(timerFireCount))
 			println("wifi-raw: periodic fires=", timerFireCount,
 				"max_late_us=", int64(timerMaxLate/time.Microsecond),
 				"evposts=", int(evPostCount))
+			// Stalled-arm alarm: an armed timer whose deadline is >50 ms past
+			// means the state machine that armed it is waiting for a callback
+			// this service never delivered - the connect scan's ms=0 arm
+			// showed exactly that shape.
+			timerMu.Lock()
+			nArmed := 0
+			for h, t := range timers {
+				if !t.dead && t.armed {
+					nArmed++
+					if now.Sub(t.deadline) > 50*time.Millisecond {
+						println("wifi-raw: STALLED arm h=", int(h),
+							"late_ms=", int64(now.Sub(t.deadline)/time.Millisecond),
+							"fn=", int(t.fn), "arg=", int(t.arg))
+					}
+				}
+			}
+			println("wifi-raw: timers map n=", len(timers), "armed=", nArmed)
+			timerMu.Unlock()
 		}
 		for i := range fire {
 			// Latency accounting (unattended): how late the callback runs
@@ -962,8 +996,31 @@ func timerService() {
 
 var armMsCount, armUsCount uint32
 
+// timerArmRing keeps the last 8 arm calls so a stall (state machine armed a
+// dwell timer that never fired, or never armed at all) shows up in BlkStats.
+var timerArmRing [8]struct {
+	h    uintptr
+	ms   uint32
+	rep  uint32
+}
+var timerArmN uint32
+
+// timerTrace enables per-call disarm logging (set by the demo's gate-4
+// window; off during scan so the console stays readable).
+var timerTrace bool
+
+func TimerTraceSet(on bool) { timerTrace = on }
+
 func timerArm(h uintptr, ms uint32, repeat bool) {
 	armMsCount++
+	i := timerArmN % 8
+	timerArmRing[i].h, timerArmRing[i].ms = h, ms
+	if repeat {
+		timerArmRing[i].rep = 1
+	} else {
+		timerArmRing[i].rep = 0
+	}
+	timerArmN++
 	t := timerRecord(h)
 	timerMu.Lock()
 	t.dead = false
@@ -991,6 +1048,9 @@ func timerArmUs(h uintptr, us uint32, repeat bool) {
 func timerDisarm(h uintptr) {
 	t := timerRecord(h)
 	timerMu.Lock()
+	if timerTrace && t.armed {
+		println("wifi-raw: disarm h=", int(h))
+	}
 	t.armed = false
 	timerMu.Unlock()
 }

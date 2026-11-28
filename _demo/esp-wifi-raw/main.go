@@ -110,6 +110,7 @@ func main() {
 	println("wifi-raw: GATE3 OK")
 
 	println("wifi-raw: gate4 connect (best effort)")
+	osal.TimerTraceSet(true)
 	// The emu user-net gateway AP: open/WPA2 by emu default; the S31 blob
 	// ships no supplicant, so WPA handshakes stop at the 4-way exchange.
 	osal.WifiSetSTAConfig("myssid", "")
