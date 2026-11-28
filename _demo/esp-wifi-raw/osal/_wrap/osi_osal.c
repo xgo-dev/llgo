@@ -976,9 +976,9 @@ int coex_configure_preemption_end_cb(bool is_register, int (*cb)(uint32_t)) { (v
  * BT/I154 NULL callbacks and crash the timer task. The blob skips coex
  * when these entries answer as un-armed, so mirror that. */
 int llgo_osal_coex_init(void) { return 0; }
-void llgo_osal_coex_deinit(void) { coex_disable(); }
+void llgo_osal_coex_deinit(void) {}
 int llgo_osal_coex_enable(void) { return 0; }
-void llgo_osal_coex_disable(void) { coex_disable(); }
+void llgo_osal_coex_disable(void) {}
 /* With coex un-armed (IDF parity: the golden firmware never calls
  * coex_init) the schm state must report idle, or scan_op_end restarts the
  * schm cycle (pm_on_coex_schm_process_restart) and the phase rotation
@@ -986,18 +986,18 @@ void llgo_osal_coex_disable(void) { coex_disable(); }
  * forward would answer from half-initialized state here, so answer the
  * idle bitmap directly. */
 uint32_t llgo_osal_coex_status_get(void) { return 0; }
-void llgo_osal_coex_condition_set(uint32_t type, bool dissatisfy) { coex_condition_set(type, dissatisfy); }
-int llgo_osal_coex_wifi_request(uint32_t event, uint32_t latency, uint32_t duration) { return coex_wifi_request(event, latency, duration); }
-int llgo_osal_coex_wifi_release(uint32_t event) { return coex_wifi_release(event); }
-int llgo_osal_coex_wifi_channel_set(uint8_t primary, uint8_t secondary) { return coex_wifi_channel_set(primary, secondary); }
-int llgo_osal_coex_event_duration_get(uint32_t event, uint32_t *duration) { return coex_event_duration_get(event, duration); }
-int llgo_osal_coex_pti_get(uint32_t event, uint8_t *pti) { return coex_pti_get(event, pti); }
-void llgo_osal_coex_schm_status_bit_clear(uint32_t type, uint32_t status) { coex_schm_status_bit_clear(type, status); }
-void llgo_osal_coex_schm_status_bit_set(uint32_t type, uint32_t status) { coex_schm_status_bit_set(type, status); }
-int llgo_osal_coex_schm_interval_set(uint32_t interval) { return coex_schm_interval_set(interval); }
-uint32_t llgo_osal_coex_schm_interval_get(void) { return coex_schm_interval_get(); }
-uint8_t llgo_osal_coex_schm_curr_period_get(void) { return coex_schm_curr_period_get(); }
-void *llgo_osal_coex_schm_curr_phase_get(void) { return coex_schm_curr_phase_get(); }
+void llgo_osal_coex_condition_set(uint32_t type, bool dissatisfy) { (void)type; (void)dissatisfy; }
+int llgo_osal_coex_wifi_request(uint32_t event, uint32_t latency, uint32_t duration) { (void)event; (void)latency; (void)duration; return 0; }
+int llgo_osal_coex_wifi_release(uint32_t event) { (void)event; return 0; }
+int llgo_osal_coex_wifi_channel_set(uint8_t primary, uint8_t secondary) { (void)primary; (void)secondary; return 0; }
+int llgo_osal_coex_event_duration_get(uint32_t event, uint32_t *duration) { return 0; }
+int llgo_osal_coex_pti_get(uint32_t event, uint8_t *pti) { return 0; }
+void llgo_osal_coex_schm_status_bit_clear(uint32_t type, uint32_t status) {}
+void llgo_osal_coex_schm_status_bit_set(uint32_t type, uint32_t status) {}
+int llgo_osal_coex_schm_interval_set(uint32_t interval) { return 0; }
+uint32_t llgo_osal_coex_schm_interval_get(void) { return 0; }
+uint8_t llgo_osal_coex_schm_curr_period_get(void) { return 0; }
+void *llgo_osal_coex_schm_curr_phase_get(void) { return 0; }
 int llgo_osal_coex_schm_process_restart(void) { return coex_schm_process_restart(); }
 int llgo_osal_coex_schm_register_cb(int kind, int (*cb)(int)) { return coex_schm_register_callback((coex_schm_callback_type_t)kind, (void *)cb); }
 int llgo_osal_coex_register_start_cb(int (*cb)(void)) { return coex_register_start_cb(cb); }
