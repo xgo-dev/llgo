@@ -665,6 +665,47 @@ void llgo_wifi_cnx_state_dump(void) {
                   *(uint8_t *)(void *)0x2f001684, *(uint8_t *)(void *)0x2f00167c,
                   *(uint32_t *)(void *)(base + 0x74));
     write(1, b, (size_t)n);
+    {
+        /* wifi_connect_process branch inputs: the connect command struct
+         * (wifi_nvs_get) state byte and SSID, the g_ic+0xd5 feature flag
+         * that picks the scan-table walk vs the direct sta_connect path,
+         * and the g_ic+0x5e4 pending flag the process clears. */
+        n = snprintf(b, sizeof b,
+                     "wifi-raw: CNXDUMP cproc b0=%02x b1=%02x len=%08x ssid=",
+                     ic ? ic[0] : 0xEE, ic ? ic[1] : 0xEE,
+                     ic ? *(uint32_t *)(void *)(ic + 4) : 0);
+        for (int i = 0; i < 8 && ic; i++) {
+            n += snprintf(b + n, sizeof b - (size_t)n, "%c",
+                          (ic[8 + i] >= 0x20 && ic[8 + i] < 0x7f) ? ic[8 + i] : '.');
+        }
+        n += snprintf(b + n, sizeof b - (size_t)n, " flagD5=%02x p5e4=%08x",
+                      *(uint8_t *)(void *)(base + 0xd5),
+                      *(uint32_t *)(void *)(base + 0x5e4));
+        if (ic) {
+            n += snprintf(b + n, sizeof b - (size_t)n, " tbl+9c:");
+            for (int i = 0; i < 12; i++) {
+                n += snprintf(b + n, sizeof b - (size_t)n, " %02x",
+                              (unsigned)ic[0x9c + i]);
+            }
+        }
+        n += snprintf(b + n, sizeof b - (size_t)n, "\n");
+        write(1, b, (size_t)n);
+    }
+    {
+        /* ieee80211_sta_connect gates: the started/connecting state bytes
+         * (0x2f004871/72), its scan-timer preconditions (0x2f004ccd byte,
+         * 0x2f0046f0 word), and the lmac-init inputs (0x2f0045f0 word). */
+        n = snprintf(b, sizeof b,
+                     "wifi-raw: CNXDUMP gate st1=%02x st2=%02x ccd=%02x f0=%08x lmac=%08x rmac=%02x s7e5=%02x\n",
+                     *(uint8_t *)(void *)0x2f004871u,
+                     *(uint8_t *)(void *)0x2f004872u,
+                     *(uint8_t *)(void *)0x2f004ccdu,
+                     *(uint32_t *)(void *)0x2f0046f0u,
+                     *(uint32_t *)(void *)0x2f0045f0u,
+                     *(uint8_t *)(void *)0x2f004711u,
+                     *(uint8_t *)(void *)0x2f0047e5u);
+        write(1, b, (size_t)n);
+    }
     if (ic != 0 && (uintptr_t)ic >= 0x2f000000 && (uintptr_t)ic < 0x2f010000) {
         n = snprintf(b, sizeof b, "wifi-raw: CNXDUMP ic+9c:");
         for (int i = 0; i < 4; i++) {

@@ -115,10 +115,19 @@ func main() {
 	// The emu user-net gateway AP: open/WPA2 by emu default; the S31 blob
 	// ships no supplicant, so WPA handshakes stop at the 4-way exchange.
 	osal.WifiSetSTAConfig("myssid", "")
-	if rc := osal.WifiConnect(); rc != 0 {
-		println("wifi-raw: GATE4 FAIL connect rc=", rc)
+	rc2 := osal.WifiConnect()
+	println("wifi-raw: gate4 connect rc=", int(rc2))
+	if rc2 != 0 {
+		println("wifi-raw: GATE4 FAIL connect rc=", rc2)
 		return
 	}
+	println("wifi-raw: gate4 waiting for STA_CONNECTED")
+	// One-shot state probe 5 s in: the connect command struct (wifi_nvs_get)
+	// and the scan table the connect process matches against.
+	go func() {
+		time.Sleep(5 * time.Second)
+		osal.CnxStateDump()
+	}()
 	if _, ok := waitEvent(osal.EvStaConnected, 20*time.Second); !ok {
 		println("wifi-raw: GATE4 FAIL no STA_CONNECTED")
 		osal.CnxStateDump()

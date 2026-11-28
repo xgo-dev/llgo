@@ -761,6 +761,9 @@ var (
 //go:linkname cSchmDump C.llgo_osal_schm_trace_dump
 func cSchmDump()
 
+//go:linkname cSchmRec C.llgo_osal_schm_rec_pub
+func cSchmRec(tag uint8, a0, a1 uint32, ret int32)
+
 //
 //go:linkname cWdevRingNote C.llgo_osal_wdev_ring_note
 func cWdevRingNote()
@@ -1097,6 +1100,11 @@ func timerArm(h uintptr, ms uint32, repeat bool) {
 	timerMu.Lock()
 	fn := t.fn
 	timerMu.Unlock()
+	rep := int32(0)
+	if repeat {
+		rep = 1
+	}
+	cSchmRec(7, uint32(fn), ms, rep)
 	timerArmRing[i].h, timerArmRing[i].ms, timerArmRing[i].fn = h, ms, fn
 	if repeat {
 		timerArmRing[i].rep = 1
@@ -1130,11 +1138,16 @@ func timerArmUs(h uintptr, us uint32, repeat bool) {
 func timerDisarm(h uintptr) {
 	t := timerRecord(h)
 	timerMu.Lock()
-	if timerTrace && t.armed {
-		println("wifi-raw: disarm h=", int(h))
+	armed := int32(0)
+	if t.armed {
+		armed = 1
 	}
 	t.armed = false
 	timerMu.Unlock()
+	cSchmRec(9, uint32(h), uint32(armed), 0)
+	if timerTrace && armed == 1 {
+		println("wifi-raw: disarm h=", int(h))
+	}
 }
 
 func timerSetFn(h uintptr, fn, arg uintptr) {
