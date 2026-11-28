@@ -46,6 +46,7 @@
  */
 
 #include <stdint.h>
+#include <string.h>
 #include <stdio.h>
 #include <unistd.h>
 #include <stddef.h>
@@ -237,8 +238,7 @@ __attribute__((used)) void llgo_osal_exc_report_full(uintptr_t sp) {
         for (int d = 7; d >= 0; d--) b[i++] = hex[(v >> (4 * d)) & 0xf];
     }
     b[i++] = '\n';
-    llgo_early_write(b, (uint32_t)i);
-    *(volatile uint32_t *)0x20391004u = 1u;
+    write(1, b, (size_t)i);
     for (int k = 0; k < 32; k += 4) {
         i = 0;
         for (int j = 0; j < 4; j++) {
@@ -251,9 +251,8 @@ __attribute__((used)) void llgo_osal_exc_report_full(uintptr_t sp) {
             b[i++] = ' ';
         }
         b[i++] = '\n';
-        llgo_early_write(b, (uint32_t)i);
-        *(volatile uint32_t *)0x20391004u = 1u;
-    }
+        write(1, b, (size_t)i);
+        }
     for (;;) {
     }
 }
@@ -691,12 +690,21 @@ void llgo_osal_mtvec_pin_pub(void);
 void llgo_osal_mtvec_pin_pub(void) { osal_mtvec_pin(); }
 
 static void osal_mtvec_pin(void) {
-    /* Assembly-defined, .balign 64 exception entry: the base survives the
-     * core's WARL truncation exactly, and the entry switches to a private
-     * stack before saving anything (a corrupt interrupted sp cannot fault
-     * the reporter). Interrupts stay on the mtvt table. */
+    /* The runtime's early-vector table is the only exception vector that
+     * this core serves (64-byte-aligned VMA in the XIP window). Our own
+     * entries latch a truncated base because the linker cannot give their
+     * section a 64-aligned VMA under the image's VMA==file-offset rule, so
+     * the runtime table - whose fault report prints mcause/mepc/s0/sp and
+     * a stack-frame scan - is what we rely on for diagnosis. */
     extern void llgo_osal_exc_entry(void);
-    __asm__ volatile ("csrw mtvec, %0" :: "r"((uintptr_t)&llgo_osal_exc_entry));
+    extern void s_exc_entry_end(void);
+    static uint8_t s_vec[256] __attribute__((aligned(64)));
+    size_t n = (uintptr_t)&s_exc_entry_end - (uintptr_t)&llgo_osal_exc_entry;
+    if (n > sizeof(s_vec)) {
+        n = sizeof(s_vec);
+    }
+    memcpy(s_vec, (const void *)&llgo_osal_exc_entry, n);
+    __asm__ volatile ("csrw mtvec, %0" :: "r"((uintptr_t)&s_vec[0]));
 }
 
 void llgo_osal_ints_on(uint32_t mask) {
@@ -772,14 +780,22 @@ void llgo_osal_task_yield_from_isr(void) {
  */
 uint8_t s_exc_stack[1024] __attribute__((aligned(16)));
 
+/* Position-independent-copy-safe exception entry: absolute addressing
+ * only, so init can memcpy these bytes into a 64-byte-aligned RAM buffer
+ * (the core truncates mtvec's base to 64 and the linker cannot give the
+ * flash section such a VMA under the image's VMA==file-offset rule). */
 __asm__(
 ".section .text.osal_exc_entry,\"ax\",@progbits\n"
-".balign 64\n"
+".balign 4\n"
 ".global llgo_osal_exc_entry\n"
+".global s_exc_entry_end\n"
 "llgo_osal_exc_entry:\n"
 "    mv   t0, sp\n"
-"    la   sp, s_exc_stack+1024\n"
-"    sw   t0, 0(sp)\n"          /* original sp */
+"    lui  t1, %hi(s_exc_stack)\n"
+"    addi t1, t1, %lo(s_exc_stack)\n"
+"    li   t2, 960\n"
+"    add  sp, t1, t2\n"
+"    sw   t0, 0(sp)\n"
 "    sw   ra, 4(sp)\n"
 "    sw   gp, 8(sp)\n"
 "    sw   tp, 12(sp)\n"
@@ -810,7 +826,10 @@ __asm__(
 "    sw   t5, 112(sp)\n"
 "    sw   t6, 116(sp)\n"
 "    mv   a0, sp\n"
-"    call llgo_osal_exc_report_full\n"
+"    lui  t1, %hi(llgo_osal_exc_report_full)\n"
+"    addi t1, t1, %lo(llgo_osal_exc_report_full)\n"
+"    jalr ra, 0(t1)\n"
 "1:  j 1b\n"
-".balign 64\n"
+"s_exc_entry_end:\n"
 );
+

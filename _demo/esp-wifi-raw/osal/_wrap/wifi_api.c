@@ -515,6 +515,20 @@ void llgo_wifi_gic_ops_probe(void) {
     write(1, b, (size_t)n);
 }
 
+/* Self-check: prove the assembly exception entry actually reports. Pin the
+ * vector, then fault on purpose; the reporter must print "EXC mc=...". */
+void llgo_wifi_exc_selftest(void) {
+    {
+        char b[64];
+        int n = snprintf(b, sizeof b, "wifi-raw: exc selftest begin\n");
+        write(1, b, (size_t)n);
+    }
+    extern void llgo_osal_mtvec_pin_pub(void);
+    llgo_osal_mtvec_pin_pub();
+    volatile int *p = (volatile int *)0;
+    *p = 1; /* fault on purpose */
+}
+
 int llgo_wifi_scan_start(uint32_t channel, int32_t show_hidden, int32_t block) {
     {
         char dbg[48];

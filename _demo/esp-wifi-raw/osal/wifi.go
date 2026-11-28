@@ -51,6 +51,13 @@ func WifiInit() int32 {
 //go:linkname cSleepDefaults C.llgo_wifi_sleep_defaults
 func cSleepDefaults() int32
 
+// ExcSelfTest pins the vector and faults on purpose.
+func ExcSelfTest() { cExcSelfTest() }
+
+//
+//go:linkname cExcSelfTest C.llgo_wifi_exc_selftest
+func cExcSelfTest()
+
 // WdevProbe prints pp_wdev_funcs + the six g_ic ops slots.
 func WdevProbe() { cWdevProbe() }
 

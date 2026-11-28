@@ -758,6 +758,10 @@ var cMinternLast uint32
 
 //
 //go:linkname cCritIn C.llgo_osal_crit_in
+//go:linkname cMtvecPin C.llgo_osal_mtvec_pin_pub
+func cMtvecPin()
+
+//
 //go:linkname cSpNote C.llgo_osal_sp_note
 func cSpNote()
 
@@ -795,6 +799,7 @@ var cAllocBytes uint32
 
 func BlkStats() {
 	WdevProbe()
+	cMtvecPin()
 	println("wifi-raw: sp_min=", int(cSpMin), "isr_n=", int(cIsrPcN))
 	for i := 0; i < 8; i++ {
 		println("wifi-raw:  isr_pc[", i, "]=", int(cIsrPc[i]))
