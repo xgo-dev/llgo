@@ -1466,6 +1466,12 @@ func mapclone(m any) any {
 	return m
 }
 
+func cloneMapObject(t *_type, src unsafe.Pointer) unsafe.Pointer {
+	dst := newobject(t)
+	typedmemmove(t, dst, src)
+	return dst
+}
+
 // moveToBmap moves a bucket from src to dst. It returns the destination bucket or new destination bucket if it overflows
 // and the pos that the next key/value will be written, if pos == bucketCnt means needs to written in overflow bucket.
 func moveToBmap(t *maptype, h *hmap, dst *bmap, pos int, src *bmap) (*bmap, int) {
@@ -1492,19 +1498,22 @@ func moveToBmap(t *maptype, h *hmap, dst *bmap, pos int, src *bmap) (*bmap, int)
 
 		dst.tophash[pos] = src.tophash[i]
 		if t.IndirectKey() {
-			*(*unsafe.Pointer)(dstK) = *(*unsafe.Pointer)(srcK)
+			key := *(*unsafe.Pointer)(srcK)
+			// Equal keys can have different representations, such as +0 and -0.
+			if t.NeedKeyUpdate() {
+				key = cloneMapObject(t.Key, key)
+			}
+			*(*unsafe.Pointer)(dstK) = key
 		} else {
 			typedmemmove(t.Key, dstK, srcK)
 		}
 		if t.IndirectElem() {
 			// Each map owns its element storage. Assigning to an existing
 			// key writes into that storage without replacing the pointer.
-			elem := newobject(t.Elem)
-			*(*unsafe.Pointer)(dstEle) = elem
-			dstEle = elem
-			srcEle = *(*unsafe.Pointer)(srcEle)
+			*(*unsafe.Pointer)(dstEle) = cloneMapObject(t.Elem, *(*unsafe.Pointer)(srcEle))
+		} else {
+			typedmemmove(t.Elem, dstEle, srcEle)
 		}
-		typedmemmove(t.Elem, dstEle, srcEle)
 		pos++
 		h.count++
 	}
@@ -1525,7 +1534,7 @@ func mapclone2(t *maptype, src *hmap) *hmap {
 		fatal("concurrent map clone and map write")
 	}
 
-	if src.B == 0 && !t.IndirectElem() {
+	if src.B == 0 && !t.IndirectElem() && !(t.IndirectKey() && t.NeedKeyUpdate()) {
 		dst.buckets = newobject(t.Bucket)
 		dst.count = src.count
 		// Bucket descriptors can omit struct fields. Clone the existing key
