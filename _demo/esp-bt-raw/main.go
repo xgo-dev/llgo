@@ -46,8 +46,23 @@ func main() {
 	// The host task is a goroutine like every blob task; give it its first
 	// slice so the sync handshake (its waitSem) can complete.
 	runtime.Gosched()
-	if _, ok := osal.WaitKind(osal.EvSync, 20*time.Second); !ok {
-		println("bt-raw: GATE1 FAIL no host sync (synced=", osal.BleSynced(), ")")
+	// host sync arrives via ble_hs_cfg.sync_cb once the HCI reset handshake
+	// with the controller completes; poll it with a trace so a stall shows
+	// its shape (event missing vs sync flag never set).
+	for i := 0; i < 40; i++ {
+		if ev, ok := osal.WaitKind(osal.EvSync, 500*time.Millisecond); ok {
+			println("bt-raw: sync event a=", int(ev.A))
+			break
+		}
+		if i%4 == 3 {
+			println("bt-raw: waiting sync, synced=", osal.BleSynced())
+		}
+		if osal.BleSynced() {
+			break
+		}
+	}
+	if !osal.BleSynced() {
+		println("bt-raw: GATE1 FAIL no host sync (synced=0)")
 		osal.BlkStats()
 		return
 	}

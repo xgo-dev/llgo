@@ -29,6 +29,7 @@
 #include "esp_bt.h"
 #include "esp_misc_shims.h"
 #include "esp_private/esp_modem_clock.h"
+#include "private/esp_coexist_internal.h"
 #include "hal/modem_clock_types.h"
 #include "FreeRTOS.h"
 
@@ -264,6 +265,10 @@ int esp_unregister_shutdown_handler(shutdown_handler_t fn) {
     return 0;
 }
 
+void llgo_btdm_broker_step(const char *name) {
+    llgo_bt_ets_printf("btdm: broker selfcheck %s\n", name);
+}
+
 /* ble_store_config_init: no NVS in this build; the host's RAM store only
  * (ble_store_ram.c) persists nothing, which the central demo does not need
  * (no bonding). */
@@ -379,6 +384,17 @@ extern esp_err_t esp_bt_controller_enable(esp_bt_mode_t mode);
 extern int esp_nimble_init(void);
 
 int llgo_bt_nimble_port_init(void) {
+    /* Arm coexist exactly like the wifi OSAL proved necessary: the BT
+     * controller's coex_core_request dispatches through the ROM coexist hw
+     * timer table, which only coex_pre_init/coex_init (libcoexist, fed by
+     * the adapter table the library itself exports) fill in. */
+    {
+        extern coex_adapter_funcs_t g_coex_adapter_funcs;
+        int rc_adp = esp_coex_adapter_register(&g_coex_adapter_funcs);
+        int rc_pre = coex_pre_init();
+        int rc_cx = coex_init();
+        llgo_bt_ets_printf("bt-raw: coex arm adp=%d pre=%d init=%d\n", rc_adp, rc_pre, rc_cx);
+    }
     esp_bt_controller_config_t cfg = BT_CONTROLLER_INIT_CONFIG_DEFAULT();
     int ret = esp_bt_controller_init(&cfg);
     if (ret != 0) {

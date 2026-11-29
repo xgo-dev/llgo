@@ -70,6 +70,8 @@ ble_transport_to_ll_cmd_impl(void *buf)
     hci_driver_packet_t *pkt;
     uint16_t len;
 
+    extern int printf(const char *, ...);
+    printf("hci: to_ll_cmd impl buf=%p\n", buf);
     pkt = HCI_DRIVER_D2P(buf);
     /* buf layout is [Opcode L][Opcode H][Len][Params] (no type prefix);
      * buf+2 IS the parameter length byte and len+3 correctly covers opcode(2)+len(1)+params. */

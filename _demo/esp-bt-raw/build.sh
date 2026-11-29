@@ -79,18 +79,20 @@ mapfile -t WRAP_FILES < <(
     ls -1 \
         vendor/components/bt/porting_btdm/controller/btdm_common/src/btdm_coex.c \
         vendor/components/bt/porting_btdm/controller/btdm_common/src/btdm_external.c \
-        vendor/components/bt/porting_btdm/controller/btdm_common/src/btdm_log.c \
+        btparts/svc/btdm_log.c \
         vendor/components/bt/porting_btdm/controller/btdm_common/src/btdm_lp.c \
         vendor/components/bt/porting_btdm/controller/btdm_common/src/btdm_mempool.c \
         vendor/components/bt/porting_btdm/controller/ble/src/ble.c \
         vendor/components/bt/porting_btdm/controller/ble/src/ble_msys.c \
-        vendor/components/bt/porting_btdm/transport/src/hci_transport.c \
-        vendor/components/bt/porting_btdm/transport/driver/vhci/hci_driver_nimble.c \
+        btparts/svc/hci_transport.c \
+        btparts/svc/hci_driver_nimble.c \
         vendor/components/bt/controller/esp32s31/bt.c \
-        vendor/components/bt/controller/esp32s31/btdm_broker.c \
+        btparts/svc/btdm_broker.c \
         vendor/components/bt/host/nimble/nimble/porting/nimble/src/nimble_port.c \
         vendor/components/bt/host/nimble/port/src/esp_nimble_mem.c \
         vendor/components/bt/host/nimble/nimble/nimble/transport/src/transport.c \
+        vendor/components/bt/host/nimble/nimble/nimble/transport/src/monitor.c \
+        vendor/components/bt/host/nimble/nimble/nimble/transport/src/rx_task.c \
         $(ls vendor/components/bt/host/nimble/nimble/nimble/host/src/*.c | grep -v ble_dtm.c) \
         vendor/components/bt/host/nimble/nimble/nimble/host/services/gap/src/ble_svc_gap.c \
         vendor/components/bt/host/nimble/nimble/nimble/host/services/gatt/src/ble_svc_gatt.c \

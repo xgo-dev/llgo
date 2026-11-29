@@ -114,7 +114,9 @@ func osalTaskCreateCommon(fn, name, param, handleOut uintptr, depth uint32) int3
 	go func() {
 		prev := setCurTask(t.id)
 		close(t.started) // creator may proceed once identity is installed
+		btTrace("task body enter id=", t.id)
 		runTask(t.fn, t.arg)
+		btTrace("task body returned id=", t.id)
 		setCurTask(prev)
 		// Library task bodies never return (they loop on a queue or
 		// self-delete through _task_delete); reaching here means the task
@@ -125,6 +127,7 @@ func osalTaskCreateCommon(fn, name, param, handleOut uintptr, depth uint32) int3
 		select {}
 	}()
 	<-t.started
+	btTrace("task create handed off id=", t.id)
 	storeHandle(handleOut, uintptr(unsafe.Pointer(t.tcb)))
 	return 1 // true, matching IDF's adapter return convention
 }

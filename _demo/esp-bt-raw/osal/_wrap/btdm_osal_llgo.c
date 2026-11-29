@@ -78,6 +78,8 @@ extern void llgo_bt_ets_printf(const char *fmt, ...);
 #define TIME_FOREVER 0xffffffffu /* portMAX_DELAY shape */
 #define IS_ISR() (llgo_osal_is_from_isr_context() != 0)
 
+static int evq_get_trace;
+
 static inline void *osal_calloc(size_t n, size_t s) { return calloc(n, s); }
 static inline void osal_free(void *p) { free(p); }
 
@@ -90,6 +92,7 @@ uint32_t btdm_stat_sem_pend_isr_fail;
 uint32_t btdm_stat_task_creates;
 uint32_t btdm_stat_callout_fires;
 uint32_t btdm_stat_malloc_total;
+uint32_t btdm_stat_malloc_fail;
 uint32_t btdm_stat_free_total;
 uint32_t btdm_stat_isr_puts;
 
@@ -180,6 +183,10 @@ struct btdm_osal_event *wr_btdm_osal_eventq_get(struct btdm_osal_eventq *evq, bt
     }
     if (!ok) {
         ev = NULL;
+    }
+    if (evq_get_trace < 8) {
+        evq_get_trace++;
+        llgo_bt_ets_printf("btdm: eq_get q=%p tmo=%u -> ev=%p\n", q->q, tmo, ev);
     }
     if (ev && ev_impl(ev)) {
         ev_impl(ev)->queued = false;
@@ -477,8 +484,13 @@ int wr_btdm_osal_task_create(btdm_osal_task_fn *fn, const char *name, uint32_t s
                              uint32_t priority, btdm_osal_task_handle_t *task_handle, uint32_t core_id) {
     (void)core_id;
     btdm_stat_task_creates++;
+    llgo_bt_ets_printf("btdm: task_create name=%s fn=%p arg=%p stack=%u prio=%u\n",
+                       name ? name : "?", (void *)fn, arg, stack_size, priority);
     int rc = llgo_osal_task_create((uintptr_t)fn, (uintptr_t)name, stack_size,
                                    (uintptr_t)arg, priority, (uintptr_t)task_handle);
+    if (rc != 1) {
+        llgo_bt_ets_printf("btdm: task_create FAIL name=%s stack=%u\n", name ? name : "?", stack_size);
+    }
     return rc == 1 ? BTDM_OSAL_OK : BTDM_OSAL_ERROR;
 }
 
@@ -513,7 +525,12 @@ int wr_btdm_osal_intr_free(btdm_osal_intr_handle_t intr_handle) {
 void *wr_btdm_osal_malloc(uint32_t size, btdm_osal_malloc_flag_t flags) {
     (void)flags; /* no SPIRAM in this build; every cap maps to the SRAM heap */
     btdm_stat_malloc_total++;
-    return malloc(size);
+    void *p = malloc(size);
+    if (!p && size > 0) {
+        btdm_stat_malloc_fail++;
+        llgo_bt_ets_printf("btdm: malloc FAIL size=%u total=%u\n", size, btdm_stat_malloc_total);
+    }
+    return p;
 }
 
 void wr_btdm_osal_free(void *ptr) {

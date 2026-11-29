@@ -95,6 +95,10 @@ const timeBlocking = uint32(0xffffffff)
 // the message on the console (the emu/serial capture shows it). A hang, not
 // a silent continue: every current caller is a "this would deadlock or
 // corrupt state" condition.
+// btTrace is the bring-up trace hook (plain println: it goes straight to
+// the USB-serial console without touching the OSAL primitives).
+func btTrace(a string, id uintptr) { println("bt-raw:", a, int(id)) }
+
 func cfatal(msg string) {
 	println("osal fatal: " + msg)
 	for {
