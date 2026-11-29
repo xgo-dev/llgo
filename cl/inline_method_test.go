@@ -88,15 +88,8 @@ func Address(b *dep.Box) *uint64 { return b.Address() }
 				if level == optlevel.O0 {
 					return
 				}
-				if level == optlevel.Os || level == optlevel.Oz {
-					for fn := mod.FirstFunction(); !fn.IsNil(); fn = llvm.NextFunction(fn) {
-						if !fn.IsDeclaration() {
-							fn.AddFunctionAttr(mod.Context().CreateEnumAttribute(llvm.AttributeKindID("optsize"), 0))
-							if level == optlevel.Oz {
-								fn.AddFunctionAttr(mod.Context().CreateEnumAttribute(llvm.AttributeKindID("minsize"), 0))
-							}
-						}
-					}
+				if level == optlevel.Os {
+					addTestOptSizeAttr(mod)
 				}
 				runModulePasses(t, prog, mod, "default<"+level.PipelineName()+">")
 				for _, name := range []string{"Add", "Value", "Read"} {
@@ -110,6 +103,15 @@ func Address(b *dep.Box) *uint64 { return b.Address() }
 				}
 				buf.Dispose()
 			})
+		}
+	}
+}
+
+func addTestOptSizeAttr(mod llvm.Module) {
+	optSize := mod.Context().CreateEnumAttribute(llvm.AttributeKindID("optsize"), 0)
+	for fn := mod.FirstFunction(); !fn.IsNil(); fn = llvm.NextFunction(fn) {
+		if !fn.IsDeclaration() {
+			fn.AddFunctionAttr(optSize)
 		}
 	}
 }

@@ -9,8 +9,6 @@ import (
 	"testing"
 
 	llabi "github.com/xgo-dev/llgo/internal/abi"
-	"github.com/xgo-dev/llgo/internal/crosscompile"
-	"github.com/xgo-dev/llgo/internal/optlevel"
 	"github.com/xgo-dev/llvm"
 )
 
@@ -24,7 +22,7 @@ func TestWasmStackAddressesCodegen(t *testing.T) {
 declare i32 @setjmp(ptr) returns_twice
 declare void @consume(ptr)
 declare i1 @again()
-define i32 @roots(ptr %data, ptr %jmp, i1 %register) null_pointer_is_valid optsize {
+define i32 @roots(ptr %data, ptr %jmp, i1 %register) null_pointer_is_valid optsize "target-features"="+exception-handling" {
 entry:
   call void @consume(ptr %data)
   br i1 %register, label %setup, label %body
@@ -55,7 +53,6 @@ end:
 				llabi.PopGCRootFrame(mod, fn, frame)
 				options := llvm.NewPassBuilderOptions()
 				defer options.Dispose()
-				applySizeOptimizationAttributes(mod, optlevel.Os)
 				if err := mod.RunPasses("default<O2>", llvm.TargetMachine{}, options); err != nil {
 					t.Fatal(err)
 				}
@@ -64,8 +61,6 @@ end:
 						t.Fatalf("localized %d stores, want %d", moved, rootCount)
 					}
 				}
-				// Native SjLj requires explicit function capabilities in LLVM 23.
-				applyWASIFeatures(&context{crossCompile: crosscompile.Export{WasmProfile: crosscompile.WasmProfileW32}}, mod)
 				if err := llvm.VerifyModule(mod, llvm.ReturnStatusAction); err != nil {
 					t.Fatal(err)
 				}
