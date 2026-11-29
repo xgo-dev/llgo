@@ -1,4 +1,4 @@
-//go:build !nogc && !baremetal && !wasm
+//go:build !nogc && !baremetal && !wasm && (!hybridgc || !(darwin || linux) || !(amd64 || arm64))
 
 /*
  * Copyright (c) 2024 The XGo Authors (xgo.dev). All rights reserved.
@@ -196,6 +196,7 @@ func runCleanups(started chan struct{}) {
 			// delays subsequent callbacks, as with a serial finalizer worker.
 			runCleanup(e)
 		}
+		mPoolScrubStack()
 	}
 }
 
@@ -289,9 +290,11 @@ func registerCleanupPtr(ptr unsafe.Pointer, e *entry) {
 	var oldCb unsafe.Pointer
 	bdwgc.RegisterFinalizer(ptr, finalizer, unsafe.Pointer(e), &oldFn, &oldCb)
 	if oldCb != nil {
-		n := uintptr(ptr) ^ 0xffff // hides the pointer from escape analysis
+		// Invert all bits so conservative BDWGC never mistakes the hidden
+		// address for an interior pointer in the same 64 KiB heap block.
+		n := ^uintptr(ptr)
 		fn := func() {
-			oldFn((unsafe.Pointer)(n^0xffff), oldCb)
+			oldFn((unsafe.Pointer)(^n), oldCb)
 		}
 		atomic.Store(&e.prev, unsafe.Pointer(&fn))
 	}
