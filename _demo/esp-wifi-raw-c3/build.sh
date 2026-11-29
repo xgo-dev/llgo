@@ -57,8 +57,16 @@ fi
   # vendor firmware does - the calls then dereference NULL slots. Our
   # newlib-esp32 satisfies every libc reference with real code instead.
   # hexstr2bin (not on the C3 ROM at all) comes from the device file.
+  # Chip-revision guard, mirroring IDF's esp_rom/CMakeLists.txt: eco3.ld
+  # (REV_MIN_FULL >= 3) matches this target's rev v0.3 ROM, eco7.ld is only
+  # valid on rev >= 101 (v1.1) silicon and MUST NOT be linked here - its
+  # rom2_*/esf_buf_alloc definitions resolve blob references to ROM addresses
+  # that on rev3 silicon hold other code (0x40001e14 lands in the panic
+  # handler), which crashed esp_wifi_start inside get_rf_freq_init. The blob
+  # archives carry their own implementations for all of these (the IDF
+  # control build resolves them from libpp.a/libphy.a the same way).
   for f in esp32c3.rom.ld esp32c3.rom.api.ld esp32c3.rom.libgcc.ld \
-           esp32c3.rom.version.ld esp32c3.rom.eco3.ld esp32c3.rom.eco7.ld; do
+           esp32c3.rom.version.ld esp32c3.rom.eco3.ld; do
     printf ' -T %s/%s' "$PARTS/rom" "$f"
   done
 
