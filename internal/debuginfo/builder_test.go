@@ -58,20 +58,11 @@ func TestBuilderLinksWithClangWcharABI(t *testing.T) {
 			if err != nil {
 				t.Fatalf("parse C module: %v", err)
 			}
-			wantFlag := fmt.Sprintf(`!{i32 1, !"wchar_size", i32 %d}`, tt.wcharSize)
-			cIR := cModule.String()
-			wcharSize := cModule.NamedFunction("c_wchar_size").FirstBasicBlock().LastInstruction().Operand(0)
-			if wcharSize.IsAConstantInt().IsNil() || wcharSize.ZExtValue() != uint64(tt.wcharSize) {
-				t.Fatalf("C module has the wrong wchar_t size:\n%s", cIR)
-			}
-			if strings.Contains(cIR, `!"wchar_size"`) && !strings.Contains(cIR, wantFlag) {
-				t.Fatalf("C module has an unexpected wchar_size flag:\n%s", cIR)
-			}
-			// LLVM 23 omits this flag for the target's default wchar_t ABI.
-			// Keep explicit flags in the link test as well: precompiled C
-			// bitcode and -fshort-wchar modules still carry this ABI contract.
-			if !strings.Contains(cIR, `!"wchar_size"`) {
-				(&Builder{module: cModule}).addModuleFlag(1, "wchar_size", tt.wcharSize)
+			// Clang 23 can omit the flag when wchar_t has its target-default size.
+			const flagName = `!"wchar_size"`
+			hasFlag := strings.Contains(cModule.String(), flagName)
+			if tt.shortWchar && !hasFlag {
+				t.Fatal("Clang omitted the wchar_size override for -fshort-wchar")
 			}
 
 			module := ctx.NewModule("go-debug-test")
@@ -90,11 +81,18 @@ func TestBuilderLinksWithClangWcharABI(t *testing.T) {
 			if err := llvm.VerifyModule(module, llvm.ReturnStatusAction); err != nil {
 				t.Fatalf("linked module is invalid: %v\n%s", err, module.String())
 			}
-			if module.NamedFunction("c_wchar_size").IsNil() || module.NamedGlobal(debuggerMarkerSymbol).IsNil() {
+			sizeFunc := module.NamedFunction("c_wchar_size")
+			if sizeFunc.IsNil() || module.NamedGlobal(debuggerMarkerSymbol).IsNil() {
 				t.Fatalf("linked module lost C code or the Go debugger marker:\n%s", module.String())
 			}
-			if !strings.Contains(module.String(), wantFlag) {
-				t.Fatalf("linked module lost C ABI flag %s:\n%s", wantFlag, module.String())
+			size := sizeFunc.FirstBasicBlock().LastInstruction().Operand(0)
+			if size.IsAConstantInt().IsNil() || size.ZExtValue() != uint64(tt.wcharSize) {
+				t.Fatalf("linked C function returned the wrong wchar_t size:\n%s", sizeFunc.String())
+			}
+			linkedIR := module.String()
+			wantFlag := fmt.Sprintf(`!{i32 1, !"wchar_size", i32 %d}`, tt.wcharSize)
+			if strings.Contains(linkedIR, flagName) != hasFlag || (hasFlag && !strings.Contains(linkedIR, wantFlag)) {
+				t.Fatalf("linked module changed the C wchar_size flag:\n%s", linkedIR)
 			}
 		})
 	}

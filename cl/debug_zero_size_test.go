@@ -70,21 +70,10 @@ func check() int {
 					t.Fatal(err)
 				}
 				mod := pkg.Module()
-				mod.SetDataLayout(prog.DataLayout())
-				mod.SetTarget(target.triple)
 				if level == optlevel.Os {
-					for fn := mod.FirstFunction(); !fn.IsNil(); fn = llvm.NextFunction(fn) {
-						if !fn.IsDeclaration() {
-							fn.AddFunctionAttr(mod.Context().CreateEnumAttribute(llvm.AttributeKindID("optsize"), 0))
-						}
-					}
+					addTestOptSizeAttr(mod)
 				}
-				options := llvm.NewPassBuilderOptions()
-				defer options.Dispose()
-				options.SetVerifyEach(true)
-				if err := mod.RunPasses("default<"+level.PipelineName()+">", prog.TargetMachine(), options); err != nil {
-					t.Fatal(err)
-				}
+				runModulePasses(t, prog, mod, "default<"+level.PipelineName()+">")
 				object, err := prog.TargetMachine().EmitToMemoryBuffer(mod, llvm.ObjectFile)
 				if err != nil {
 					t.Fatal(err)
