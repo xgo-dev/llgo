@@ -93,7 +93,8 @@ extern int __pthread_kill(mach_port_t thread_port, int sig);
 #define MAX_SMALL_SIZE   32768u
 
 #define WB_BUF_CAP   256u
-#define WORK_BUF_CAP 256u
+#define WORK_BUF_CAP 1024u
+#define OBLET_BYTES  (256u << 10)
 #define MAX_PAUSES   4096u
 
 #define SIG_HGC_SUSPEND SIGURG
@@ -391,10 +392,12 @@ struct HGCThread {
     /* Thread-local grey workbuf */
     WorkBuf *gcw;
 
-    /* Thread-local allocation & write-barrier accounting */
+    /* Thread-local allocation, assist-debt & write-barrier accounting */
     uint64_t local_alloc_bytes;
     uint64_t local_mallocs;
     uint64_t local_wb_shaded;
+    uint64_t assist_debt_bytes;
+    uint64_t assist_epoch;
 };
 
 typedef enum {
@@ -470,8 +473,10 @@ static struct {
     pthread_cond_t work_cond;
     pthread_cond_t work_done_cond;
     WorkBuf *work_full;
+    WorkBuf *work_large;
     WorkBuf *work_empty;
     WorkBufSlab *workbuf_slabs;
+    _Atomic uint32_t work_full_count;
     uint32_t work_empty_count;
     uint32_t active_markers;
     uint32_t mark_workers_n;
@@ -525,10 +530,35 @@ static struct {
     _Atomic uint64_t live_bytes;
     _Atomic uint64_t marked_bytes;
     _Atomic uint64_t next_gc_bytes;
+    _Atomic uint64_t trigger_gc_bytes;
+    _Atomic uint64_t mark_runway_bytes;
+    _Atomic uint64_t est_scan_bytes;
+    _Atomic uint64_t alloc_during_mark;
+    _Atomic int64_t bg_scan_credit;
+    _Atomic uint64_t bg_marked_bytes;
+    _Atomic uint64_t assist_marked_bytes;
+    _Atomic uint64_t assist_cpu_ns;
+    _Atomic uint64_t assist_max_ns;
     _Atomic uint64_t wb_shaded_ptrs;
     _Atomic uint64_t assist_mark_steps;
     _Atomic uint32_t num_gc;
     _Atomic uint64_t conc_mark_total_ns;
+    _Atomic uint64_t scavenged_bytes;
+
+    /* Per-phase STW & cycle-pacing telemetry */
+    uint64_t live_at_mark_start_sum;
+    uint64_t alloc_during_mark_sum;
+    uint64_t alloc_during_mark_max;
+    uint64_t pre_stw_sweep_total_ns;
+    uint64_t pre_stw_sweep_max_ns;
+    uint64_t bg_sweep_total_ns;
+    uint64_t stw1_stop_max_ns;
+    uint64_t stw1_scan_max_ns;
+    uint64_t stw2_stop_max_ns;
+    uint64_t stw2_wait_markers_max_ns;
+    uint64_t stw2_drain_max_ns;
+    uint64_t stw2_specials_max_ns;
+    uint64_t stw2_flush_max_ns;
 
     pthread_mutex_t pause_mu;
     /* Allocated on demand (4 * MAX_PAUSES entries) only when record_pauses != 0;
@@ -1262,6 +1292,7 @@ static void put_full_workbuf(WorkBuf *wb) {
     pthread_mutex_lock(&g_gc.work_mu);
     wb->next = g_gc.work_full;
     g_gc.work_full = wb;
+    atomic_fetch_add_explicit(&g_gc.work_full_count, 1u, memory_order_relaxed);
     if (!atomic_load_explicit(&g_gc.in_stw, memory_order_relaxed)) {
         pthread_cond_signal(&g_gc.work_cond);
     }
@@ -1310,6 +1341,35 @@ static void gcw_flush(WorkBuf **gcw) {
  * Object Shading, Per-Object Bitmap Scanning & Unbounded Stack Scanning
  * -------------------------------------------------------------------------- */
 
+static void put_large_work_obj(void *obj) {
+    pthread_mutex_lock(&g_gc.work_mu);
+    WorkBuf *wb = g_gc.work_large;
+    if (!wb || wb->n == WORK_BUF_CAP) {
+        WorkBuf *nb = g_gc.work_empty;
+        if (nb) {
+            g_gc.work_empty = nb->next;
+            g_gc.work_empty_count--;
+        } else {
+            pthread_mutex_unlock(&g_gc.work_mu);
+            nb = alloc_workbuf_slab(true);
+            if (!nb) {
+                abort();
+            }
+            pthread_mutex_lock(&g_gc.work_mu);
+        }
+        nb->n = 0;
+        nb->objs[nb->n++] = obj;
+        nb->next = g_gc.work_large;
+        g_gc.work_large = nb;
+    } else {
+        wb->objs[wb->n++] = obj;
+    }
+    if (!atomic_load_explicit(&g_gc.in_stw, memory_order_relaxed)) {
+        pthread_cond_signal(&g_gc.work_cond);
+    }
+    pthread_mutex_unlock(&g_gc.work_mu);
+}
+
 static inline void shade_addr_cnt(WorkBuf **gcw, uintptr_t addr, uint64_t *local_marked) {
     Span *s;
     uint32_t idx;
@@ -1322,6 +1382,10 @@ static inline void shade_addr_cnt(WorkBuf **gcw, uintptr_t addr, uint64_t *local
     }
     *local_marked += s->elem_size;
     if ((s->span_class & 1u) != 0) {
+        return;
+    }
+    if (__builtin_expect(s->nelems == 1 && s->elem_size > OBLET_BYTES, 0)) {
+        put_large_work_obj((void *)base);
         return;
     }
     gcw_push(gcw, (void *)base);
@@ -1369,21 +1433,25 @@ static void scan_memory_range(WorkBuf **gcw, uintptr_t start, uintptr_t end) {
     }
 }
 
-static void scan_object_cnt(WorkBuf **gcw, void *obj, uint64_t *local_marked) {
+static void scan_object_cnt(WorkBuf **gcw, void *obj, uint64_t *local_marked, uint64_t *local_scanned) {
     Span *s = span_of_addr((uintptr_t)obj);
     if (!s || (s->span_class & 1u) != 0) {
         return;
     }
     uintptr_t start = (uintptr_t)obj;
+    uintptr_t end = start + s->elem_size;
+    if (local_scanned) {
+        *local_scanned += (uint64_t)s->elem_size;
+    }
     const uint64_t *pb = s->ptr_bits;
     if (!g_gc.use_heap_bits || !pb) {
-        scan_memory_range_cnt(gcw, start, start + s->elem_size, local_marked);
+        scan_memory_range_cnt(gcw, start, end, local_marked);
         return;
     }
 
     /* Precise per-object heapBits scan: visit ONLY words with ptr_bits == 1! */
     size_t w0 = ((start - s->start) >> 3);
-    size_t nw = s->elem_size >> 3;
+    size_t nw = (end - start) >> 3;
     size_t pos = 0;
     while (pos < nw) {
         size_t gword = (w0 + pos) >> 6;
@@ -1412,7 +1480,7 @@ static void scan_object_cnt(WorkBuf **gcw, void *obj, uint64_t *local_marked) {
 
 static void scan_object(WorkBuf **gcw, void *obj) {
     uint64_t lm = 0;
-    scan_object_cnt(gcw, obj, &lm);
+    scan_object_cnt(gcw, obj, &lm, NULL);
     if (lm > 0) {
         atomic_fetch_add_explicit(&g_gc.marked_bytes, lm, memory_order_relaxed);
     }
@@ -1929,7 +1997,7 @@ static void free_span_to_heap_locked(Span *s) {
     span_list_push_front(&g_gc.free_spans[free_bucket(s->npages)], s);
 }
 
-static bool sweep_small_span(Span *s, uint32_t sg) {
+static bool sweep_small_span_nofree(Span *s, uint32_t sg, uint64_t *out_freed, uint64_t *out_reclaimed) {
     uint32_t prev_sg = atomic_load_explicit(&s->sweep_gen, memory_order_acquire);
     if (prev_sg == sg) {
         return false;
@@ -1945,9 +2013,8 @@ static bool sweep_small_span(Span *s, uint32_t sg) {
         live += (uint32_t)__builtin_popcountll(mb);
     }
     if (freed > 0) {
-        atomic_fetch_add_explicit(&g_gc.total_frees, freed, memory_order_relaxed);
-        atomic_fetch_add_explicit(&g_gc.sweep_reclaimed_bytes, (uint64_t)freed * s->elem_size,
-                                  memory_order_relaxed);
+        *out_freed += freed;
+        *out_reclaimed += (uint64_t)freed * s->elem_size;
     }
 
     uint64_t *old_alloc = s->alloc_bits;
@@ -1956,11 +2023,31 @@ static bool sweep_small_span(Span *s, uint32_t sg) {
     memset(old_alloc, 0, sizeof(uint64_t) * words);
 
     s->alloc_count = live;
-    s->free_index = 0;
-    span_refill_alloc_cache(s);
+    if (live == s->nelems) {
+        s->free_index = s->nelems;
+        s->alloc_cache = 0;
+    } else if (live == 0 && !atomic_load_explicit(&s->has_specials, memory_order_acquire)) {
+        s->free_index = 0;
+        s->alloc_cache = 0;
+        atomic_store_explicit(&s->sweep_gen, sg, memory_order_release);
+        return true;
+    } else {
+        s->free_index = 0;
+        span_refill_alloc_cache(s);
+    }
     atomic_store_explicit(&s->sweep_gen, sg, memory_order_release);
+    return false;
+}
 
-    if (live == 0 && !atomic_load_explicit(&s->has_specials, memory_order_acquire)) {
+static bool sweep_small_span(Span *s, uint32_t sg) {
+    uint64_t freed = 0;
+    uint64_t reclaimed = 0;
+    bool empty = sweep_small_span_nofree(s, sg, &freed, &reclaimed);
+    if (freed > 0) {
+        atomic_fetch_add_explicit(&g_gc.total_frees, freed, memory_order_relaxed);
+        atomic_fetch_add_explicit(&g_gc.sweep_reclaimed_bytes, reclaimed, memory_order_relaxed);
+    }
+    if (empty) {
         pthread_mutex_lock(&g_gc.heap_mu);
         free_span_to_heap_locked(s);
         pthread_mutex_unlock(&g_gc.heap_mu);
@@ -1976,33 +2063,62 @@ static void sweep_all_remaining(void) {
 
     for (uint32_t sc = 2; sc < NUM_SPAN_CLASSES; sc++) {
         MCentral *mc = &g_gc.centrals[sc];
-        pthread_mutex_lock(&mc->mu);
-        Span *s;
-        while ((s = span_list_pop(&mc->partial[unswept_idx])) != NULL) {
-            pthread_mutex_unlock(&mc->mu);
-            bool freed = sweep_small_span(s, sg);
+        for (;;) {
+            Span *batch[64];
+            uint32_t nb = 0;
             pthread_mutex_lock(&mc->mu);
-            if (!freed) {
-                if (s->alloc_count < s->nelems) {
-                    span_list_push_front(&mc->partial[swept_idx], s);
+            while (nb < 64u) {
+                Span *s = span_list_pop(&mc->partial[unswept_idx]);
+                if (!s) {
+                    s = span_list_pop(&mc->full[unswept_idx]);
+                }
+                if (!s) {
+                    break;
+                }
+                batch[nb++] = s;
+            }
+            pthread_mutex_unlock(&mc->mu);
+            if (nb == 0) {
+                break;
+            }
+
+            Span *to_free[64];
+            Span *to_partial[64];
+            Span *to_full[64];
+            uint32_t nf = 0, np = 0, nfull = 0;
+            uint64_t batch_freed = 0, batch_reclaimed = 0;
+            for (uint32_t i = 0; i < nb; i++) {
+                Span *s = batch[i];
+                if (sweep_small_span_nofree(s, sg, &batch_freed, &batch_reclaimed)) {
+                    to_free[nf++] = s;
+                } else if (s->alloc_count < s->nelems) {
+                    to_partial[np++] = s;
                 } else {
-                    span_list_push_front(&mc->full[swept_idx], s);
+                    to_full[nfull++] = s;
                 }
             }
-        }
-        while ((s = span_list_pop(&mc->full[unswept_idx])) != NULL) {
-            pthread_mutex_unlock(&mc->mu);
-            bool freed = sweep_small_span(s, sg);
-            pthread_mutex_lock(&mc->mu);
-            if (!freed) {
-                if (s->alloc_count < s->nelems) {
-                    span_list_push_front(&mc->partial[swept_idx], s);
-                } else {
-                    span_list_push_front(&mc->full[swept_idx], s);
+            if (batch_freed > 0) {
+                atomic_fetch_add_explicit(&g_gc.total_frees, batch_freed, memory_order_relaxed);
+                atomic_fetch_add_explicit(&g_gc.sweep_reclaimed_bytes, batch_reclaimed, memory_order_relaxed);
+            }
+            if (np > 0 || nfull > 0) {
+                pthread_mutex_lock(&mc->mu);
+                for (uint32_t i = 0; i < np; i++) {
+                    span_list_push_front(&mc->partial[swept_idx], to_partial[i]);
                 }
+                for (uint32_t i = 0; i < nfull; i++) {
+                    span_list_push_front(&mc->full[swept_idx], to_full[i]);
+                }
+                pthread_mutex_unlock(&mc->mu);
+            }
+            if (nf > 0) {
+                pthread_mutex_lock(&g_gc.heap_mu);
+                for (uint32_t i = 0; i < nf; i++) {
+                    free_span_to_heap_locked(to_free[i]);
+                }
+                pthread_mutex_unlock(&g_gc.heap_mu);
             }
         }
-        pthread_mutex_unlock(&mc->mu);
     }
 
     pthread_mutex_lock(&g_gc.heap_mu);
@@ -2103,6 +2219,34 @@ static Span *refill_mcache(HGCThread *th, uint8_t span_class) {
  * Mutator Mark Assist & GC Triggering
  * -------------------------------------------------------------------------- */
 
+static void update_gc_pacing_targets(uint64_t budget) {
+    atomic_store_explicit(&g_gc.next_gc_bytes, budget, memory_order_release);
+    if (budget == UINT64_MAX) {
+        atomic_store_explicit(&g_gc.trigger_gc_bytes, UINT64_MAX, memory_order_release);
+        atomic_store_explicit(&g_gc.mark_runway_bytes, UINT64_MAX, memory_order_release);
+        return;
+    }
+    if (budget <= 1u) {
+        atomic_store_explicit(&g_gc.trigger_gc_bytes, 1u, memory_order_release);
+        atomic_store_explicit(&g_gc.mark_runway_bytes, 1u, memory_order_release);
+        return;
+    }
+    uint64_t floor_bytes = g_gc.cfg.min_heap_bytes;
+    /* Trigger concurrent mark at 75% of the GOGC budget when above the small-heap
+     * floor, reserving 25% as concurrent-mark runway (75% + 25% = 100% GOGC goal)
+     * without increasing collection frequency on tiny heaps. */
+    uint64_t trigger = (budget / 100u) * 75u + ((budget % 100u) * 75u) / 100u;
+    if (trigger < floor_bytes) {
+        trigger = (floor_bytes < budget) ? floor_bytes : budget;
+    }
+    uint64_t runway = (budget > trigger) ? (budget - trigger) : (floor_bytes / 2u);
+    if (runway == 0) {
+        runway = 1u;
+    }
+    atomic_store_explicit(&g_gc.trigger_gc_bytes, trigger, memory_order_release);
+    atomic_store_explicit(&g_gc.mark_runway_bytes, runway, memory_order_release);
+}
+
 static void trigger_gc_async(void) {
     if (__atomic_load_n(&g_gc.cfg.gogc, __ATOMIC_RELAXED) < 0) {
         return;
@@ -2119,49 +2263,182 @@ static void trigger_gc_async(void) {
     }
 }
 
+/* Bounded, byte-debt mutator mark assist.
+ * Called OUTSIDE crit_enter. Enters crit_enter only while holding active_markers,
+ * scans depth-first using local wb<->gcw swap to minimize global work_mu traffic,
+ * and ALWAYS returns remaining WorkBufs and decrements active_markers in a single
+ * work_mu acquisition BEFORE crit_exit so STW #2 (stop_the_world -> wait_active_markers_zero)
+ * can never wait on a stopped mutator. */
 static void mutator_assist_mark(HGCThread *th, size_t alloc_bytes) {
-    if (atomic_load_explicit(&g_gc.gc_phase, memory_order_acquire) != GC_MARK) {
+    if (!th || atomic_load_explicit(&g_gc.gc_phase, memory_order_acquire) != GC_MARK) {
         return;
     }
-    /* Pacing: assist once allocation crosses the GC runway budget so RSS stays
-     * bounded under high 4-worker allocation churn, without throttling 1w when
-     * background mark workers keep up. */
-    uint64_t since = atomic_load_explicit(&g_gc.bytes_since_gc, memory_order_relaxed);
-    uint64_t target = atomic_load_explicit(&g_gc.next_gc_bytes, memory_order_relaxed);
-    if (since < target) {
+    uint64_t cur_epoch = atomic_load_explicit(&g_gc.mark_epoch, memory_order_relaxed);
+    if (th->assist_epoch != cur_epoch) {
+        th->assist_epoch = cur_epoch;
+        th->assist_debt_bytes = 0;
+    }
+
+    uint64_t alloc_mark = atomic_fetch_add_explicit(&g_gc.alloc_during_mark,
+                                                    (uint64_t)alloc_bytes,
+                                                    memory_order_relaxed) + (uint64_t)alloc_bytes;
+    uint64_t est_scan = atomic_load_explicit(&g_gc.est_scan_bytes, memory_order_relaxed);
+    uint64_t marked = atomic_load_explicit(&g_gc.marked_bytes, memory_order_relaxed);
+    uint64_t runway = atomic_load_explicit(&g_gc.mark_runway_bytes, memory_order_relaxed);
+    uint64_t rem_scan = (est_scan > marked) ? (est_scan - marked) : (est_scan / 8u);
+    uint64_t rem_runway = (runway > alloc_mark) ? (runway - alloc_mark) : (runway / 16u + 65536u);
+    if (rem_runway == 0) {
+        rem_runway = 1u;
+    }
+    /* Fixed-point Q8 assist ratio in [0.25x, 6.0x]. */
+    uint64_t ratio_q8 = (rem_scan >= (UINT64_MAX >> 8)) ? 1536u : ((rem_scan << 8) / rem_runway);
+    if (ratio_q8 < 64u) {
+        ratio_q8 = 64u;
+    } else if (ratio_q8 > 1536u) {
+        ratio_q8 = 1536u;
+    }
+    uint64_t debt = ((uint64_t)alloc_bytes * ratio_q8) >> 8;
+
+    /* Claim background mark-worker credit first so lightly loaded mutators pay 0 assist. */
+    int64_t credit = atomic_load_explicit(&g_gc.bg_scan_credit, memory_order_relaxed);
+    if (credit > 0 && debt > 0) {
+        int64_t take = ((uint64_t)credit >= debt) ? (int64_t)debt : credit;
+        if (atomic_compare_exchange_weak_explicit(&g_gc.bg_scan_credit, &credit, credit - take,
+                                                  memory_order_relaxed, memory_order_relaxed)) {
+            debt -= (uint64_t)take;
+        }
+    }
+
+    th->assist_debt_bytes += debt;
+    if (th->assist_debt_bytes > 2097152u) {
+        th->assist_debt_bytes = 2097152u;
+    }
+    if (th->assist_debt_bytes < 262144u) {
+        return;
+    }
+
+    if (atomic_load_explicit(&g_gc.gc_phase, memory_order_acquire) != GC_MARK ||
+        atomic_load_explicit(&g_gc.stw_requested, memory_order_acquire) != 0) {
+        return;
+    }
+
+    uint64_t step_budget = th->assist_debt_bytes;
+    if (step_budget > 524288u) {
+        step_budget = 524288u;
+    }
+    uint64_t q_marked = 0;
+    uint64_t q_scanned = 0;
+    uint32_t q_objs = 0;
+    uint64_t t_assist = now_ns();
+
+    crit_enter(th);
+    if (atomic_load_explicit(&g_gc.gc_phase, memory_order_acquire) != GC_MARK ||
+        atomic_load_explicit(&g_gc.in_stw, memory_order_acquire) != 0 ||
+        atomic_load_explicit(&g_gc.stw_requested, memory_order_acquire) != 0) {
+        crit_exit(th);
         return;
     }
     WorkBuf *wb = NULL;
     pthread_mutex_lock(&g_gc.work_mu);
-    if (g_gc.work_full) {
+    if (g_gc.work_full && !atomic_load_explicit(&g_gc.in_stw, memory_order_acquire)) {
         wb = g_gc.work_full;
         g_gc.work_full = wb->next;
         wb->next = NULL;
+        atomic_fetch_sub_explicit(&g_gc.work_full_count, 1u, memory_order_relaxed);
         g_gc.active_markers++;
     }
     pthread_mutex_unlock(&g_gc.work_mu);
     if (!wb) {
+        crit_exit(th);
         return;
     }
-    (void)alloc_bytes;
-    uint64_t local_marked = 0;
-    while (wb->n > 0) {
-        void *obj = wb->objs[--wb->n];
-        scan_object_cnt(&th->gcw, obj, &local_marked);
-        atomic_fetch_add_explicit(&g_gc.assist_mark_steps, 1, memory_order_relaxed);
-    }
-    if (local_marked > 0) {
-        atomic_fetch_add_explicit(&g_gc.marked_bytes, local_marked, memory_order_relaxed);
-    }
-    put_empty_workbuf(wb);
-    gcw_flush(&th->gcw);
 
+    for (;;) {
+        while (wb->n > 0 && ((q_marked > q_scanned) ? q_marked : q_scanned) < step_budget) {
+            if ((q_objs & 31u) == 0 &&
+                __builtin_expect(atomic_load_explicit(&g_gc.stw_requested, memory_order_relaxed) != 0, 0)) {
+                goto assist_done;
+            }
+            void *obj = wb->objs[--wb->n];
+            scan_object_cnt(&th->gcw, obj, &q_marked, &q_scanned);
+            q_objs++;
+        }
+        if (((q_marked > q_scanned) ? q_marked : q_scanned) >= step_budget ||
+            atomic_load_explicit(&g_gc.stw_requested, memory_order_relaxed) != 0) {
+            break;
+        }
+        /* wb is empty: swap locally with th->gcw (DFS, zero work_mu locks!). */
+        if (th->gcw && th->gcw->n > 0) {
+            WorkBuf *tmp = wb;
+            wb = th->gcw;
+            th->gcw = tmp;
+            continue;
+        }
+        break;
+    }
+
+assist_done:;
+    /* Publish remaining wb + th->gcw and release active_markers in ONE work_mu lock
+     * BEFORE crit_exit so STW #2 can never block on a stopped mutator. */
+    WorkBuf *out_gcw = th->gcw;
+    th->gcw = NULL;
     pthread_mutex_lock(&g_gc.work_mu);
+    bool pushed_full = false;
+    if (wb->n > 0) {
+        wb->next = g_gc.work_full;
+        g_gc.work_full = wb;
+        atomic_fetch_add_explicit(&g_gc.work_full_count, 1u, memory_order_relaxed);
+        pushed_full = true;
+    } else {
+        wb->next = g_gc.work_empty;
+        g_gc.work_empty = wb;
+        g_gc.work_empty_count++;
+    }
+    if (out_gcw) {
+        if (out_gcw->n > 0) {
+            out_gcw->next = g_gc.work_full;
+            g_gc.work_full = out_gcw;
+            atomic_fetch_add_explicit(&g_gc.work_full_count, 1u, memory_order_relaxed);
+            pushed_full = true;
+        } else {
+            out_gcw->next = g_gc.work_empty;
+            g_gc.work_empty = out_gcw;
+            g_gc.work_empty_count++;
+        }
+    }
+    if (pushed_full && !atomic_load_explicit(&g_gc.in_stw, memory_order_acquire)) {
+        pthread_cond_signal(&g_gc.work_cond);
+    }
     g_gc.active_markers--;
-    if (g_gc.active_markers == 0 && !g_gc.work_full) {
+    if (g_gc.active_markers == 0 &&
+        ((!g_gc.work_full && !g_gc.work_large) ||
+         atomic_load_explicit(&g_gc.in_stw, memory_order_acquire) ||
+         atomic_load_explicit(&g_gc.stw_requested, memory_order_acquire))) {
         pthread_cond_broadcast(&g_gc.work_done_cond);
     }
     pthread_mutex_unlock(&g_gc.work_mu);
+    crit_exit(th);
+
+    if (q_marked > 0) {
+        atomic_fetch_add_explicit(&g_gc.marked_bytes, q_marked, memory_order_relaxed);
+        atomic_fetch_add_explicit(&g_gc.assist_marked_bytes, q_marked, memory_order_relaxed);
+    }
+    if (q_objs > 0) {
+        uint64_t dt = now_ns() - t_assist;
+        atomic_fetch_add_explicit(&g_gc.assist_mark_steps, q_objs, memory_order_relaxed);
+        atomic_fetch_add_explicit(&g_gc.assist_cpu_ns, dt, memory_order_relaxed);
+        uint64_t prev_max = atomic_load_explicit(&g_gc.assist_max_ns, memory_order_relaxed);
+        while (dt > prev_max &&
+               !atomic_compare_exchange_weak_explicit(&g_gc.assist_max_ns, &prev_max, dt,
+                                                      memory_order_relaxed, memory_order_relaxed)) {
+        }
+    }
+    uint64_t q_work = (q_marked > q_scanned) ? q_marked : q_scanned;
+    if (q_work >= th->assist_debt_bytes) {
+        th->assist_debt_bytes = 0;
+    } else {
+        th->assist_debt_bytes -= q_work;
+    }
 }
 
 /* --------------------------------------------------------------------------
@@ -2644,10 +2921,8 @@ static void *alloc_internal(HGCThread *th, size_t size, const uint8_t *gcdata, s
         atomic_fetch_add_explicit(&g_gc.total_mallocs, m, memory_order_relaxed);
         uint64_t since = atomic_fetch_add_explicit(&g_gc.bytes_since_gc, b, memory_order_relaxed) + b;
         if (atomic_load_explicit(&g_gc.gc_phase, memory_order_relaxed) == GC_MARK) {
-            crit_enter(th);
-            mutator_assist_mark(th, b);
-            crit_exit(th);
-        } else if (since >= atomic_load_explicit(&g_gc.next_gc_bytes, memory_order_relaxed)) {
+            mutator_assist_mark(th, (size_t)b);
+        } else if (since >= atomic_load_explicit(&g_gc.trigger_gc_bytes, memory_order_relaxed)) {
             crit_enter(th);
             trigger_gc_async();
             crit_exit(th);
@@ -2714,7 +2989,7 @@ void *hgc_alloc_atomic(HGCThread *th, size_t size) {
                     atomic_fetch_add_explicit(&g_gc.total_alloc_bytes, b, memory_order_relaxed);
                     atomic_fetch_add_explicit(&g_gc.total_mallocs, m, memory_order_relaxed);
                     uint64_t since = atomic_fetch_add_explicit(&g_gc.bytes_since_gc, b, memory_order_relaxed) + b;
-                    if (since >= atomic_load_explicit(&g_gc.next_gc_bytes, memory_order_relaxed)) {
+                    if (since >= atomic_load_explicit(&g_gc.trigger_gc_bytes, memory_order_relaxed)) {
                         crit_enter(th);
                         trigger_gc_async();
                         crit_exit(th);
@@ -3695,45 +3970,160 @@ static void *mark_worker_main(void *unused) {
 
     for (;;) {
         pthread_mutex_lock(&g_gc.work_mu);
-        while ((!g_gc.work_full || atomic_load_explicit(&g_gc.in_stw, memory_order_acquire)) &&
+        while (((!g_gc.work_full && !g_gc.work_large) ||
+                atomic_load_explicit(&g_gc.in_stw, memory_order_acquire) ||
+                atomic_load_explicit(&g_gc.stw_requested, memory_order_acquire)) &&
                !atomic_load_explicit(&g_gc.gc_shutdown, memory_order_acquire)) {
             pthread_cond_wait(&g_gc.work_cond, &g_gc.work_mu);
         }
-        if (!g_gc.work_full && atomic_load_explicit(&g_gc.gc_shutdown, memory_order_acquire)) {
+        if (atomic_load_explicit(&g_gc.gc_shutdown, memory_order_acquire) &&
+            ((!g_gc.work_full && !g_gc.work_large) ||
+             atomic_load_explicit(&g_gc.in_stw, memory_order_acquire) ||
+             atomic_load_explicit(&g_gc.stw_requested, memory_order_acquire))) {
             pthread_mutex_unlock(&g_gc.work_mu);
             break;
         }
-        WorkBuf *wb = g_gc.work_full;
-        g_gc.work_full = wb->next;
-        wb->next = NULL;
+        WorkBuf *wb = NULL;
+        bool from_large = false;
+        if (g_gc.work_large) {
+            wb = g_gc.work_large;
+            g_gc.work_large = wb->next;
+            wb->next = NULL;
+            from_large = true;
+        } else {
+            wb = g_gc.work_full;
+            g_gc.work_full = wb->next;
+            wb->next = NULL;
+            atomic_fetch_sub_explicit(&g_gc.work_full_count, 1u, memory_order_relaxed);
+        }
         g_gc.active_markers++;
         pthread_mutex_unlock(&g_gc.work_mu);
 
-        uint64_t local_marked = 0;
-        while (wb->n > 0) {
-            void *obj = wb->objs[--wb->n];
-            scan_object_cnt(&local_gcw, obj, &local_marked);
-        }
-        if (local_marked > 0) {
-            atomic_fetch_add_explicit(&g_gc.marked_bytes, local_marked, memory_order_relaxed);
-        }
-        put_empty_workbuf(wb);
-        gcw_flush(&local_gcw);
+        for (;;) {
+            uint64_t local_marked = 0;
+            uint32_t scanned = 0;
+            bool stop_early = false;
+            for (;;) {
+                while (wb->n > 0) {
+                    if ((scanned & 63u) == 0 &&
+                        __builtin_expect(atomic_load_explicit(&g_gc.stw_requested, memory_order_relaxed) != 0, 0)) {
+                        stop_early = true;
+                        break;
+                    }
+                    void *obj = wb->objs[--wb->n];
+                    scan_object_cnt(&local_gcw, obj, &local_marked, NULL);
+                    scanned++;
+                }
+                if (stop_early ||
+                    atomic_load_explicit(&g_gc.stw_requested, memory_order_relaxed) != 0 ||
+                    atomic_load_explicit(&g_gc.in_stw, memory_order_relaxed) != 0) {
+                    break;
+                }
+                from_large = false;
+                if (local_gcw && local_gcw->n > 0) {
+                    if (local_marked > 0) {
+                        atomic_fetch_add_explicit(&g_gc.marked_bytes, local_marked, memory_order_relaxed);
+                        atomic_fetch_add_explicit(&g_gc.bg_marked_bytes, local_marked, memory_order_relaxed);
+                        atomic_fetch_add_explicit(&g_gc.bg_scan_credit, (int64_t)local_marked, memory_order_relaxed);
+                        local_marked = 0;
+                    }
+                    /* If global queue is empty and peers may be sleeping, share half of local_gcw. */
+                    if (g_gc.mark_workers_n > 1 && local_gcw->n >= 32u &&
+                        atomic_load_explicit(&g_gc.work_full_count, memory_order_relaxed) == 0) {
+                        uint32_t keep = local_gcw->n >> 1;
+                        uint32_t share = local_gcw->n - keep;
+                        memcpy(wb->objs, local_gcw->objs + share, (size_t)keep * sizeof(void *));
+                        wb->n = keep;
+                        local_gcw->n = share;
+                        WorkBuf *pub = local_gcw;
+                        local_gcw = NULL;
+                        put_full_workbuf(pub);
+                        continue;
+                    }
+                    /* Otherwise swap locally with ZERO work_mu locks! */
+                    WorkBuf *tmp = wb;
+                    wb = local_gcw;
+                    local_gcw = tmp;
+                    continue;
+                }
+                break;
+            }
+            if (local_marked > 0) {
+                atomic_fetch_add_explicit(&g_gc.marked_bytes, local_marked, memory_order_relaxed);
+                atomic_fetch_add_explicit(&g_gc.bg_marked_bytes, local_marked, memory_order_relaxed);
+                atomic_fetch_add_explicit(&g_gc.bg_scan_credit, (int64_t)local_marked, memory_order_relaxed);
+            }
 
-        pthread_mutex_lock(&g_gc.work_mu);
-        g_gc.active_markers--;
-        if (g_gc.active_markers == 0 &&
-            (!g_gc.work_full || atomic_load_explicit(&g_gc.in_stw, memory_order_acquire))) {
-            pthread_cond_broadcast(&g_gc.work_done_cond);
+            pthread_mutex_lock(&g_gc.work_mu);
+            bool pushed_full = false;
+            if (wb->n > 0) {
+                if (from_large) {
+                    wb->next = g_gc.work_large;
+                    g_gc.work_large = wb;
+                } else {
+                    wb->next = g_gc.work_full;
+                    g_gc.work_full = wb;
+                    atomic_fetch_add_explicit(&g_gc.work_full_count, 1u, memory_order_relaxed);
+                }
+                pushed_full = true;
+            } else {
+                wb->next = g_gc.work_empty;
+                g_gc.work_empty = wb;
+                g_gc.work_empty_count++;
+            }
+            if (local_gcw) {
+                if (local_gcw->n > 0) {
+                    local_gcw->next = g_gc.work_full;
+                    g_gc.work_full = local_gcw;
+                    atomic_fetch_add_explicit(&g_gc.work_full_count, 1u, memory_order_relaxed);
+                    pushed_full = true;
+                } else {
+                    local_gcw->next = g_gc.work_empty;
+                    g_gc.work_empty = local_gcw;
+                    g_gc.work_empty_count++;
+                }
+                local_gcw = NULL;
+            }
+            if (pushed_full && !atomic_load_explicit(&g_gc.in_stw, memory_order_acquire) &&
+                !atomic_load_explicit(&g_gc.stw_requested, memory_order_acquire)) {
+                pthread_cond_signal(&g_gc.work_cond);
+            }
+            if (!atomic_load_explicit(&g_gc.in_stw, memory_order_acquire) &&
+                !atomic_load_explicit(&g_gc.stw_requested, memory_order_acquire) &&
+                (g_gc.work_large != NULL || g_gc.work_full != NULL)) {
+                /* Stay active and grab the next WorkBuf in the same lock acquisition! */
+                if (g_gc.work_large) {
+                    wb = g_gc.work_large;
+                    g_gc.work_large = wb->next;
+                    wb->next = NULL;
+                    from_large = true;
+                } else {
+                    wb = g_gc.work_full;
+                    g_gc.work_full = wb->next;
+                    wb->next = NULL;
+                    atomic_fetch_sub_explicit(&g_gc.work_full_count, 1u, memory_order_relaxed);
+                    from_large = false;
+                }
+                pthread_mutex_unlock(&g_gc.work_mu);
+                continue;
+            }
+            g_gc.active_markers--;
+            if (g_gc.active_markers == 0 &&
+                ((!g_gc.work_full && !g_gc.work_large) ||
+                 atomic_load_explicit(&g_gc.in_stw, memory_order_acquire) ||
+                 atomic_load_explicit(&g_gc.stw_requested, memory_order_acquire))) {
+                pthread_cond_broadcast(&g_gc.work_done_cond);
+            }
+            pthread_mutex_unlock(&g_gc.work_mu);
+            break;
         }
-        pthread_mutex_unlock(&g_gc.work_mu);
     }
     return NULL;
 }
 
 static void wait_mark_workers_idle(void) {
     pthread_mutex_lock(&g_gc.work_mu);
-    while (g_gc.work_full || g_gc.active_markers > 0) {
+    while (g_gc.work_full || g_gc.work_large || g_gc.active_markers > 0) {
         pthread_cond_wait(&g_gc.work_done_cond, &g_gc.work_mu);
     }
     pthread_mutex_unlock(&g_gc.work_mu);
@@ -3754,10 +4144,17 @@ static void drain_work_serial(WorkBuf **gcw) {
             scan_object(gcw, obj);
         }
         pthread_mutex_lock(&g_gc.work_mu);
-        WorkBuf *wb = g_gc.work_full;
+        WorkBuf *wb = g_gc.work_large;
         if (wb) {
-            g_gc.work_full = wb->next;
+            g_gc.work_large = wb->next;
             wb->next = NULL;
+        } else {
+            wb = g_gc.work_full;
+            if (wb) {
+                g_gc.work_full = wb->next;
+                wb->next = NULL;
+                atomic_fetch_sub_explicit(&g_gc.work_full_count, 1u, memory_order_relaxed);
+            }
         }
         pthread_mutex_unlock(&g_gc.work_mu);
         if (!wb) {
@@ -4002,18 +4399,31 @@ static void scan_c_and_runtime_roots(WorkBuf **gcw, bool in_stw) {
  * -------------------------------------------------------------------------- */
 
 static void run_gc_cycle(void) {
-    /* 0. Ensure previous cycle's lazy sweep is complete and WorkBuf pool is warm */
+    /* 0. Ensure previous cycle's background sweep is complete and WorkBuf pool is warm */
+    uint64_t t_pre_sweep = now_ns();
     sweep_all_remaining();
-    prewarm_workbufs(64);
+    uint64_t pre_sweep_ns = now_ns() - t_pre_sweep;
+    g_gc.pre_stw_sweep_total_ns += pre_sweep_ns;
+    if (pre_sweep_ns > g_gc.pre_stw_sweep_max_ns) {
+        g_gc.pre_stw_sweep_max_ns = pre_sweep_ns;
+    }
+    prewarm_workbufs(32);
 
     WorkBuf *gcw = NULL;
     uint64_t epoch = atomic_fetch_add_explicit(&g_gc.mark_epoch, 1, memory_order_acq_rel) + 1;
+    uint64_t prev_live = atomic_load_explicit(&g_gc.live_bytes, memory_order_relaxed);
+    uint64_t est_scan = prev_live > g_gc.cfg.min_heap_bytes ? prev_live : g_gc.cfg.min_heap_bytes;
+    atomic_store_explicit(&g_gc.est_scan_bytes, est_scan, memory_order_relaxed);
     atomic_store_explicit(&g_gc.marked_bytes, 0, memory_order_relaxed);
     atomic_store_explicit(&g_gc.bytes_since_gc, 0, memory_order_relaxed);
+    atomic_store_explicit(&g_gc.alloc_during_mark, 0, memory_order_relaxed);
+    atomic_store_explicit(&g_gc.bg_scan_credit, 0, memory_order_relaxed);
+    g_gc.live_at_mark_start_sum += prev_live;
 
     /* ===== STW #1: Mark Setup + Active Stack Root Shading (ZERO libc malloc/free!) ===== */
     uint64_t t_stw1 = now_ns();
     stop_the_world();
+    uint64_t t_stw1_stopped = now_ns();
 
     atomic_store_explicit(&g_gc.gc_phase, GC_MARK, memory_order_release);
     atomic_store_explicit(&g_gc.alloc_black, 1, memory_order_release);
@@ -4034,15 +4444,20 @@ static void run_gc_cycle(void) {
         }
     }
     pthread_mutex_unlock(&g_gc.thread_mu);
+    uint64_t t_stw1_scanned = now_ns();
 
     start_the_world();
     uint64_t stw1_ns = now_ns() - t_stw1;
+    uint64_t stw1_stop_ns = t_stw1_stopped - t_stw1;
+    uint64_t stw1_scan_ns = t_stw1_scanned - t_stw1_stopped;
+    if (stw1_stop_ns > g_gc.stw1_stop_max_ns) g_gc.stw1_stop_max_ns = stw1_stop_ns;
+    if (stw1_scan_ns > g_gc.stw1_scan_max_ns) g_gc.stw1_scan_max_ns = stw1_scan_ns;
 
     /* ===== CONCURRENT MARK PHASE ===== */
     uint64_t t_conc = now_ns();
     gcw_flush(&gcw);
     pthread_mutex_lock(&g_gc.work_mu);
-    if (g_gc.work_full) {
+    if (g_gc.work_full || g_gc.work_large) {
         pthread_cond_broadcast(&g_gc.work_cond);
     }
     pthread_mutex_unlock(&g_gc.work_mu);
@@ -4113,9 +4528,11 @@ static void run_gc_cycle(void) {
     /* ===== STW #2: Mark Termination (ZERO libc malloc/free!) ===== */
     uint64_t t_stw2 = now_ns();
     stop_the_world();
+    uint64_t t_stw2_stopped = now_ns();
     /* Ensure no background mark worker is still running from concurrent mark;
      * because in_stw == 1, workers won't start new WorkBufs during STW #2. */
     wait_active_markers_zero();
+    uint64_t t_stw2_markers = now_ns();
 
     pthread_mutex_lock(&g_gc.thread_mu);
     for (HGCThread *th = g_gc.threads; th; th = th->next) {
@@ -4146,6 +4563,7 @@ static void run_gc_cycle(void) {
     /* Rescan C-writable static roots, AllocRoots, and Pinners */
     scan_c_and_runtime_roots(&gcw, true);
     drain_work_serial(&gcw);
+    uint64_t t_stw2_drained = now_ns();
 
     /* 3-Pass Specials Processing (ZERO malloc/free inside STW #2!) */
     bool woke_fin = false;
@@ -4263,6 +4681,7 @@ static void run_gc_cycle(void) {
         pthread_cond_signal(&g_gc.fin_cond);
     }
     pthread_mutex_unlock(&g_gc.fin_mu);
+    uint64_t t_stw2_specials = now_ns();
 
     /* Flush all mcache & page_cache spans so post-GC allocs sweep cleanly */
     pthread_mutex_lock(&g_gc.thread_mu);
@@ -4292,6 +4711,7 @@ static void run_gc_cycle(void) {
         }
     }
     pthread_mutex_unlock(&g_gc.thread_mu);
+    uint64_t t_stw2_flushed = now_ns();
 
     __atomic_store_n(&hgc_wb_enabled, 0, __ATOMIC_RELEASE);
     atomic_store_explicit(&g_gc.alloc_black, 0, memory_order_release);
@@ -4299,6 +4719,14 @@ static void run_gc_cycle(void) {
     atomic_store_explicit(&g_gc.gc_phase, GC_SWEEP, memory_order_release);
 
     uint64_t live = atomic_load_explicit(&g_gc.marked_bytes, memory_order_relaxed);
+    uint64_t alloc_mark = atomic_load_explicit(&g_gc.alloc_during_mark, memory_order_relaxed);
+    g_gc.alloc_during_mark_sum += alloc_mark;
+    if (alloc_mark > g_gc.alloc_during_mark_max) {
+        g_gc.alloc_during_mark_max = alloc_mark;
+    }
+    /* Reset bytes_since_gc at STW #2; the 75%/25% trigger/runway split already
+     * accounts for mark-phase allocations inside the 100% GOGC budget. */
+    atomic_store_explicit(&g_gc.bytes_since_gc, 0, memory_order_relaxed);
     atomic_store_explicit(&g_gc.live_bytes, live, memory_order_relaxed);
     uint64_t floor_bytes = g_gc.cfg.min_heap_bytes;
     uint64_t base_live = live > floor_bytes ? live : floor_bytes;
@@ -4314,11 +4742,21 @@ static void run_gc_cycle(void) {
             budget = floor_bytes;
         }
     }
-    atomic_store_explicit(&g_gc.next_gc_bytes, budget, memory_order_release);
+    update_gc_pacing_targets(budget);
     atomic_fetch_add_explicit(&g_gc.num_gc, 1, memory_order_release);
 
     start_the_world();
     uint64_t stw2_ns = now_ns() - t_stw2;
+    uint64_t stw2_stop_ns = t_stw2_stopped - t_stw2;
+    uint64_t stw2_wait_ns = t_stw2_markers - t_stw2_stopped;
+    uint64_t stw2_drain_ns = t_stw2_drained - t_stw2_markers;
+    uint64_t stw2_spec_ns = t_stw2_specials - t_stw2_drained;
+    uint64_t stw2_flush_ns = t_stw2_flushed - t_stw2_specials;
+    if (stw2_stop_ns > g_gc.stw2_stop_max_ns) g_gc.stw2_stop_max_ns = stw2_stop_ns;
+    if (stw2_wait_ns > g_gc.stw2_wait_markers_max_ns) g_gc.stw2_wait_markers_max_ns = stw2_wait_ns;
+    if (stw2_drain_ns > g_gc.stw2_drain_max_ns) g_gc.stw2_drain_max_ns = stw2_drain_ns;
+    if (stw2_spec_ns > g_gc.stw2_specials_max_ns) g_gc.stw2_specials_max_ns = stw2_spec_ns;
+    if (stw2_flush_ns > g_gc.stw2_flush_max_ns) g_gc.stw2_flush_max_ns = stw2_flush_ns;
     record_cycle_pauses(stw1_ns, stw2_ns);
 
     /* Free unlinked specials safely OUTSIDE STW! */
@@ -4328,30 +4766,13 @@ static void run_gc_cycle(void) {
         deferred_free_specials = next;
     }
 
-    /* Sweep large spans in background right after STW #2 */
-    uint32_t sg = atomic_load_explicit(&g_gc.sweep_gen, memory_order_acquire);
-    pthread_mutex_lock(&g_gc.heap_mu);
-    Span *cur = g_gc.large_inuse;
-    while (cur) {
-        Span *next = cur->next;
-        if (atomic_load_explicit(&cur->sweep_gen, memory_order_acquire) != sg) {
-            bool marked = span_is_marked(cur, 0);
-            atomic_store_explicit(&cur->mark_bits[0], 0, memory_order_relaxed);
-            atomic_store_explicit(&cur->sweep_gen, sg, memory_order_release);
-            if (!marked && !atomic_load_explicit(&cur->has_specials, memory_order_acquire)) {
-                if (cur->prev) cur->prev->next = cur->next;
-                else g_gc.large_inuse = cur->next;
-                if (cur->next) cur->next->prev = cur->prev;
-                cur->prev = cur->next = NULL;
-                atomic_fetch_add_explicit(&g_gc.total_frees, 1, memory_order_relaxed);
-                atomic_fetch_add_explicit(&g_gc.sweep_reclaimed_bytes, cur->elem_size,
-                                          memory_order_relaxed);
-                free_span_to_heap_locked(cur);
-            }
-        }
-        cur = next;
-    }
-    pthread_mutex_unlock(&g_gc.heap_mu);
+    /* Sweep all unswept small & large spans right after STW #2 in the background
+     * (outside STW, batched per MCentral shard) so:
+     * 1. Empty small spans are returned to free_spans immediately for scavenging.
+     * 2. The next GC cycle enters STW #1 immediately with ~0 ms pre-STW sweep lag. */
+    uint64_t t_bg_sweep = now_ns();
+    sweep_all_remaining();
+    g_gc.bg_sweep_total_ns += now_ns() - t_bg_sweep;
 
     /* Advise excess idle free spans (unused for >= 2 GC cycles) back to the OS
      * outside STW & heap_mu so hot steady-state spans never suffer madvise/fault
@@ -4406,6 +4827,8 @@ static void run_gc_cycle(void) {
 #elif defined(__linux__)
                         (void)madvise((void *)lo, hi - lo, MADV_DONTNEED);
 #endif
+                        atomic_fetch_add_explicit(&g_gc.scavenged_bytes, (uint64_t)(hi - lo),
+                                                  memory_order_relaxed);
                     }
                 }
                 pthread_mutex_lock(&g_gc.heap_mu);
@@ -4518,11 +4941,11 @@ void hgc_init(const HGCConfig *cfg) {
 
     atomic_store(&g_gc.sweep_gen, 2);
     if (g_gc.cfg.gogc < 0) {
-        atomic_store(&g_gc.next_gc_bytes, UINT64_MAX);
+        update_gc_pacing_targets(UINT64_MAX);
     } else if (g_gc.cfg.gogc == 0) {
-        atomic_store(&g_gc.next_gc_bytes, 1u);
+        update_gc_pacing_targets(1u);
     } else {
-        atomic_store(&g_gc.next_gc_bytes, g_gc.cfg.min_heap_bytes);
+        update_gc_pacing_targets(g_gc.cfg.min_heap_bytes);
     }
 
     g_gc.mark_workers_n = (uint32_t)g_gc.cfg.mark_workers;
@@ -4592,6 +5015,8 @@ void hgc_shutdown(void) {
     g_gc.workbuf_slabs = NULL;
     g_gc.work_empty = NULL;
     g_gc.work_full = NULL;
+    g_gc.work_large = NULL;
+    atomic_store_explicit(&g_gc.work_full_count, 0u, memory_order_relaxed);
     g_gc.work_empty_count = 0;
     pthread_mutex_unlock(&g_gc.work_mu);
     while (ws) {
@@ -4944,6 +5369,33 @@ static void llgo_hgc_print_stats_atexit(void) {
             (unsigned long long)st.sig_preemptions,
             (unsigned long long)st.wb_shaded_ptrs,
             (unsigned long long)st.assist_mark_steps);
+    double live_start_avg = st.num_gc ? ((double)g_gc.live_at_mark_start_sum / (double)st.num_gc / (1024.0 * 1024.0)) : 0.0;
+    double alloc_mark_avg = st.num_gc ? ((double)g_gc.alloc_during_mark_sum / (double)st.num_gc / (1024.0 * 1024.0)) : 0.0;
+    fprintf(stderr,
+            "HGC_PHASE live_start_avg_mb=%.1f alloc_mark_avg_mb=%.1f alloc_mark_max_mb=%.1f "
+            "bg_mark_mb=%.1f assist_mb=%.1f assist_cpu_ms=%.2f assist_max_ms=%.3f scav_mb=%.1f "
+            "pre_sweep_ms=%.2f pre_sweep_max_ms=%.3f bg_sweep_ms=%.2f "
+            "stw1_stop_max_ms=%.3f stw1_scan_max_ms=%.3f "
+            "stw2_stop_max_ms=%.3f stw2_wait_max_ms=%.3f stw2_drain_max_ms=%.3f "
+            "stw2_spec_max_ms=%.3f stw2_flush_max_ms=%.3f\n",
+            live_start_avg,
+            alloc_mark_avg,
+            (double)g_gc.alloc_during_mark_max / (1024.0 * 1024.0),
+            (double)atomic_load_explicit(&g_gc.bg_marked_bytes, memory_order_relaxed) / (1024.0 * 1024.0),
+            (double)atomic_load_explicit(&g_gc.assist_marked_bytes, memory_order_relaxed) / (1024.0 * 1024.0),
+            (double)atomic_load_explicit(&g_gc.assist_cpu_ns, memory_order_relaxed) / 1e6,
+            (double)atomic_load_explicit(&g_gc.assist_max_ns, memory_order_relaxed) / 1e6,
+            (double)atomic_load_explicit(&g_gc.scavenged_bytes, memory_order_relaxed) / (1024.0 * 1024.0),
+            (double)g_gc.pre_stw_sweep_total_ns / 1e6,
+            (double)g_gc.pre_stw_sweep_max_ns / 1e6,
+            (double)g_gc.bg_sweep_total_ns / 1e6,
+            (double)g_gc.stw1_stop_max_ns / 1e6,
+            (double)g_gc.stw1_scan_max_ns / 1e6,
+            (double)g_gc.stw2_stop_max_ns / 1e6,
+            (double)g_gc.stw2_wait_markers_max_ns / 1e6,
+            (double)g_gc.stw2_drain_max_ns / 1e6,
+            (double)g_gc.stw2_specials_max_ns / 1e6,
+            (double)g_gc.stw2_flush_max_ns / 1e6);
 }
 
 static void llgo_hgc_tls_destructor(void *val) {
@@ -5094,12 +5546,13 @@ int32_t llgo_hgc_set_gc_percent(int32_t percent) {
             budget = floor_bytes;
         }
     }
-    atomic_store_explicit(&g_gc.next_gc_bytes, budget, memory_order_release);
+    update_gc_pacing_targets(budget);
     if (percent < 0) {
         /* Wait for any already-running automatic cycle to complete before
          * returning so callers observe stable NumGC once GOGC=-1 takes effect. */
         hgc_do_blocking(th, wait_gc_idle_blocking_cb, NULL);
-    } else if (atomic_load_explicit(&g_gc.bytes_since_gc, memory_order_relaxed) >= budget) {
+    } else if (atomic_load_explicit(&g_gc.bytes_since_gc, memory_order_relaxed) >=
+               atomic_load_explicit(&g_gc.trigger_gc_bytes, memory_order_relaxed)) {
         trigger_gc_async();
     }
     return (int32_t)prev;

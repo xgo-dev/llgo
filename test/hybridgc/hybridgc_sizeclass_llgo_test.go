@@ -177,22 +177,26 @@ func TestExactSmallNoScanAdjacentSlotsAndCrossSpanIdentity(t *testing.T) {
 	var weak8A weak.Pointer[box8k]
 
 	func() {
-		arr := make([]*box8k, 48) // 8 full 48 KiB spans
-		for i := range arr {
-			arr[i] = new(box8k)
-			arr[i][0] = byte(i + 1)
-		}
+		byAddr := make(map[uintptr]*box8k, 256)
 		var pairA, pairB *box8k
-		for i := 0; i < len(arr) && pairA == nil; i++ {
-			pi := uintptr(unsafe.Pointer(arr[i]))
-			si := hgcSpanStart(unsafe.Pointer(arr[i]))
-			for j := 0; j < len(arr); j++ {
-				if uintptr(unsafe.Pointer(arr[j])) == pi+8192 {
-					sj := hgcSpanStart(unsafe.Pointer(arr[j]))
-					if si != nil && sj != nil && si != sj {
-						pairA, pairB = arr[i], arr[j]
-						break
-					}
+		for i := 0; i < 4096 && pairA == nil; i++ {
+			b := new(box8k)
+			b[0] = byte(i + 1)
+			p := uintptr(unsafe.Pointer(b))
+			byAddr[p] = b
+			sb := hgcSpanStart(unsafe.Pointer(b))
+			if prev, ok := byAddr[p-8192]; ok {
+				sp := hgcSpanStart(unsafe.Pointer(prev))
+				if sp != nil && sb != nil && sp != sb {
+					pairA, pairB = prev, b
+					break
+				}
+			}
+			if next, ok := byAddr[p+8192]; ok {
+				sn := hgcSpanStart(unsafe.Pointer(next))
+				if sb != nil && sn != nil && sb != sn {
+					pairA, pairB = b, next
+					break
 				}
 			}
 		}
