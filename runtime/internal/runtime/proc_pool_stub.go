@@ -38,4 +38,6 @@ func mPoolPark(ctx *runtimeContext) bool { return false }
 
 func mPoolScrubStack() {}
 
+func ScrubStack() {}
+
 func mPoolDestroySlot(slot *mPoolSlot) {}

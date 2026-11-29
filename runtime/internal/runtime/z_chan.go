@@ -286,13 +286,13 @@ func panicSendOnClosedChan() {
 
 func zeroChanRecv(v unsafe.Pointer, eltSize int) {
 	if v != nil && eltSize > 0 {
-		c.Memset(v, 0, uintptr(eltSize))
+		memclrWithBarrier(v, uintptr(eltSize))
 	}
 }
 
 func copyChanElem(dst, src unsafe.Pointer, eltSize int) {
 	if dst != nil && src != nil && eltSize > 0 {
-		c.Memcpy(dst, src, uintptr(eltSize))
+		memmoveWithBarrier(dst, src, uintptr(eltSize))
 	}
 }
 

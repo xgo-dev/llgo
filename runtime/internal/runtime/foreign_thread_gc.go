@@ -1,4 +1,4 @@
-//go:build llgo && !nogc && !baremetal && (!wasm || (wasip1 && llgo.wasi_threads && !llgo.wasm.gc.linear))
+//go:build llgo && !nogc && !baremetal && (!hybridgc || !(darwin || linux) || !(amd64 || arm64)) && (!wasm || (wasip1 && llgo.wasi_threads && !llgo.wasm.gc.linear))
 
 package runtime
 
