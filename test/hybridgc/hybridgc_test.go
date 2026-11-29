@@ -1170,3 +1170,62 @@ func TestOverlappingPointerCopyAcrossChunks(t *testing.T) {
 		}
 	}
 }
+
+// TestFreeSpanScavengeBurstAndReuse verifies that scavenging a burst of idle
+// small, medium-large, and oversized (>16-page) spans runs in linear time and
+// cleanly reuses scavenged spans on subsequent allocations.
+func TestFreeSpanScavengeBurstAndReuse(t *testing.T) {
+	func() {
+		// ~32 MiB of small spans (bucket 1), ~4 MiB of 4-page spans (bucket 4),
+		// and ~8 MiB of 20-page oversized spans (bucket 0).
+		small := make([]*gcNode, 400_000)
+		for i := range small {
+			small[i] = newNode(uint64(i + 1))
+		}
+		med := make([][]byte, 128)
+		for i := range med {
+			med[i] = make([]byte, 32*1024)
+			med[i][0] = byte(i)
+		}
+		huge := make([][]byte, 48)
+		for i := range huge {
+			huge[i] = make([]byte, 160*1024)
+			huge[i][0] = byte(i)
+		}
+		runtime.KeepAlive(small)
+		runtime.KeepAlive(med)
+		runtime.KeepAlive(huge)
+	}()
+
+	// Age freed spans past >= 2 GC cycles so the scavenger advises and moves
+	// them to scavenged_spans across buckets 0, 1, and 4.
+	start := time.Now()
+	for i := 0; i < 4; i++ {
+		runtime.GC()
+	}
+	if elapsed := time.Since(start); elapsed > 10*time.Second {
+		t.Fatalf("burst free-span scavenge took too long: %v", elapsed)
+	}
+
+	// Re-allocate across all three bucket kinds to exercise scavenged_spans reuse.
+	reSmall := make([]*gcNode, 64_000)
+	for i := range reSmall {
+		reSmall[i] = newNode(uint64(700_000 + i))
+	}
+	reMed := make([][]byte, 64)
+	for i := range reMed {
+		reMed[i] = make([]byte, 32*1024)
+		reMed[i][len(reMed[i])-1] = byte(i)
+	}
+	reHuge := make([][]byte, 16)
+	for i := range reHuge {
+		reHuge[i] = make([]byte, 160*1024)
+		reHuge[i][len(reHuge[i])-1] = byte(i)
+	}
+	runtime.GC()
+	checkNode(t, reSmall[0], 700_000, "scavengeReuse/small0")
+	checkNode(t, reSmall[len(reSmall)-1], 763_999, "scavengeReuse/smallLast")
+	if reMed[63][len(reMed[63])-1] != 63 || reHuge[15][len(reHuge[15])-1] != 15 {
+		t.Fatal("scavenged large span contents corrupted")
+	}
+}
