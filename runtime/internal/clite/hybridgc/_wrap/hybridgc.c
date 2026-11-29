@@ -1555,6 +1555,58 @@ static void init_span_ptr_bits(Span *s, bool noscan) {
     }
 }
 
+static Span *alloc_large_span_unlinked(uint32_t npages, uint8_t span_class, uint32_t elem_size) {
+    Span *s = NULL;
+    pthread_mutex_lock(&g_gc.heap_mu);
+    uint32_t b = free_bucket(npages);
+    if (b != 0) {
+        s = span_list_pop(&g_gc.free_spans[b]);
+    } else {
+        for (Span *cur = g_gc.free_spans[0].head; cur; cur = cur->next) {
+            if (cur->npages == npages) {
+                span_list_remove(&g_gc.free_spans[0], cur);
+                s = cur;
+                break;
+            }
+        }
+    }
+    if (!s) {
+        pthread_mutex_unlock(&g_gc.heap_mu);
+        uintptr_t base = alloc_pages_from_arena(npages);
+        if (!base) {
+            return NULL;
+        }
+        s = (Span *)calloc(1, sizeof(Span));
+        if (!s) {
+            return NULL;
+        }
+        pthread_mutex_init(&s->special_mu, NULL);
+        s->start = base;
+        s->npages = npages;
+        s->alloc_bits = s->bitmap_a;
+        s->mark_bits = (_Atomic uint64_t *)s->bitmap_b;
+        pthread_mutex_lock(&g_gc.heap_mu);
+        s->all_next = g_gc.all_spans;
+        g_gc.all_spans = s;
+        register_span_in_arena(s);
+    }
+
+    s->span_class = span_class;
+    s->elem_size = elem_size;
+    s->nelems = 1u;
+    s->div_magic = 0u;
+    s->alloc_count = 0;
+    s->free_index = 0;
+    memset(s->bitmap_a, 0, sizeof(s->bitmap_a));
+    memset(s->bitmap_b, 0, sizeof(s->bitmap_b));
+    s->alloc_bits = s->bitmap_a;
+    s->mark_bits = (_Atomic uint64_t *)s->bitmap_b;
+    init_span_ptr_bits(s, (span_class & 1u) != 0);
+    __atomic_store_n(&s->state, SPAN_FREE, __ATOMIC_RELEASE);
+    pthread_mutex_unlock(&g_gc.heap_mu);
+    return s;
+}
+
 static Span *alloc_span_from_heap(uint32_t npages, uint8_t span_class, uint32_t elem_size) {
     Span *s = NULL;
     pthread_mutex_lock(&g_gc.heap_mu);
@@ -2220,7 +2272,13 @@ static void *alloc_internal(HGCThread *th, size_t size, const uint8_t *gcdata, s
             }
         }
 
-        /* Write per-object heapBits BEFORE publishing alloc_bits */
+        /* Zero the full slot and write per-object heapBits BEFORE publishing
+         * alloc_bits so concurrent markers and slice expansion never observe
+         * stale recycled pointers. */
+        ptr = (void *)(s->start + (uintptr_t)idx * s->elem_size);
+        if (!noscan && zero) {
+            memset(ptr, 0, s->elem_size);
+        }
         bool in_mark = (fflags & FAST_FLAG_ALLOC_BLACK) != 0;
         if (!noscan && g_gc.use_heap_bits) {
             span_set_object_ptr_bits(s, idx, gcdata, ptr_bytes);
@@ -2232,44 +2290,91 @@ static void *alloc_internal(HGCThread *th, size_t size, const uint8_t *gcdata, s
             span_try_mark(s, idx);
         }
 
-        ptr = (void *)(s->start + (uintptr_t)idx * s->elem_size);
         billed = s->elem_size;
     } else {
         /* Large object (> 32 KiB) */
         crit_exit(th);
         hgc_safepoint(th);
-        for (;;) {
-            crit_enter(th);
-            fflags = atomic_load_explicit(&g_gc.fast_flags, memory_order_acquire);
-            if (__builtin_expect((fflags & FAST_FLAG_STW) == 0, 1)) {
-                break;
-            }
-            crit_exit(th);
-            enter_stw_park(th);
-        }
-        bool in_mark = (fflags & FAST_FLAG_ALLOC_BLACK) != 0;
         uint32_t npages = (uint32_t)((req + PAGE_SIZE - 1u) >> PAGE_SHIFT);
+        uint32_t elem_size = npages * PAGE_SIZE;
         uint8_t span_class = noscan ? 1u : 0u;
-        Span *s = alloc_large_span_cached(th, npages, span_class);
-        if (!s) {
-            crit_exit(th);
-            return NULL;
+        if (!noscan && zero && size > (64u << 10)) {
+            /* Zero large scanned objects (> 64 KiB) while private/unlinked
+             * outside crit_enter so STW preemption is never delayed and
+             * concurrent markers never see unzeroed recycled memory. */
+            Span *s = alloc_large_span_unlinked(npages, span_class, elem_size);
+            if (!s) {
+                return NULL;
+            }
+            memset((void *)s->start, 0, elem_size);
+            for (;;) {
+                crit_enter(th);
+                fflags = atomic_load_explicit(&g_gc.fast_flags, memory_order_acquire);
+                if (__builtin_expect((fflags & FAST_FLAG_STW) == 0, 1)) {
+                    break;
+                }
+                crit_exit(th);
+                enter_stw_park(th);
+            }
+            bool in_mark = (fflags & FAST_FLAG_ALLOC_BLACK) != 0;
+            if (g_gc.use_heap_bits) {
+                span_set_object_ptr_bits(s, 0, gcdata, ptr_bytes);
+            }
+            span_set_allocated(s, 0, in_mark);
+            s->alloc_count = 1;
+            if (__builtin_expect(in_mark, 0)) {
+                span_try_mark(s, 0);
+            }
+            pthread_mutex_lock(&g_gc.heap_mu);
+            atomic_store_explicit(&s->sweep_gen,
+                                  atomic_load_explicit(&g_gc.sweep_gen, memory_order_acquire),
+                                  memory_order_release);
+            __atomic_store_n(&s->state, SPAN_INUSE, __ATOMIC_RELEASE);
+            g_gc.heap_inuse_bytes += (uint64_t)s->npages * PAGE_SIZE;
+            s->prev = NULL;
+            s->next = g_gc.large_inuse;
+            if (g_gc.large_inuse) {
+                g_gc.large_inuse->prev = s;
+            }
+            g_gc.large_inuse = s;
+            pthread_mutex_unlock(&g_gc.heap_mu);
+            ptr = (void *)s->start;
+            billed = (size_t)elem_size;
+        } else {
+            for (;;) {
+                crit_enter(th);
+                fflags = atomic_load_explicit(&g_gc.fast_flags, memory_order_acquire);
+                if (__builtin_expect((fflags & FAST_FLAG_STW) == 0, 1)) {
+                    break;
+                }
+                crit_exit(th);
+                enter_stw_park(th);
+            }
+            bool in_mark = (fflags & FAST_FLAG_ALLOC_BLACK) != 0;
+            Span *s = alloc_large_span_cached(th, npages, span_class);
+            if (!s) {
+                crit_exit(th);
+                return NULL;
+            }
+            ptr = (void *)s->start;
+            if (!noscan && zero) {
+                memset(ptr, 0, s->elem_size);
+            }
+            if (!noscan && g_gc.use_heap_bits) {
+                span_set_object_ptr_bits(s, 0, gcdata, ptr_bytes);
+            }
+            span_set_allocated(s, 0, in_mark);
+            s->alloc_count = 1;
+            if (__builtin_expect(in_mark, 0)) {
+                span_try_mark(s, 0);
+            }
+            billed = (size_t)npages * PAGE_SIZE;
         }
-        if (!noscan && g_gc.use_heap_bits) {
-            span_set_object_ptr_bits(s, 0, gcdata, ptr_bytes);
-        }
-        span_set_allocated(s, 0, in_mark);
-        s->alloc_count = 1;
-        if (__builtin_expect(in_mark, 0)) {
-            span_try_mark(s, 0);
-        }
-        ptr = (void *)s->start;
-        billed = (size_t)npages * PAGE_SIZE;
     }
 
     crit_exit(th);
 
-    if (zero) {
+    if (noscan && zero) {
         memset(ptr, 0, size);
     }
 
@@ -3152,28 +3257,29 @@ void *hgc_weak_value(HGCThread *th, HGCWeakHandle *h) {
     if (!h) {
         return NULL;
     }
-    if (__builtin_expect(__atomic_load_n(&hgc_wb_enabled, __ATOMIC_RELAXED), 0)) {
+    if (!th) {
+        th = tls_thread;
         if (!th) {
-            th = tls_thread;
+            if (!atomic_load_explicit(&h->live, memory_order_acquire)) {
+                return NULL;
+            }
+            return (void *)(~h->encoded_ptr);
         }
-        /* Enter non-preemptible section so STW #2 cannot clear h->live between
-         * our liveness check and shading ptr onto the write-barrier buffer. */
-        crit_enter(th);
-        if (!atomic_load_explicit(&h->live, memory_order_acquire)) {
-            crit_exit(th);
-            return NULL;
-        }
-        void *ptr = (void *)(~h->encoded_ptr);
-        if (th && __atomic_load_n(&hgc_wb_enabled, __ATOMIC_ACQUIRE)) {
-            wb_buffer_ptr(th, ptr);
-        }
-        crit_exit(th);
-        return ptr;
     }
+    /* Enter non-preemptible section BEFORE checking h->live and hgc_wb_enabled
+     * so neither STW #1 (0->1 WB activation after stack scan) nor STW #2
+     * (clearing h->live) can race with resurrecting the strong pointer. */
+    crit_enter(th);
     if (!atomic_load_explicit(&h->live, memory_order_acquire)) {
+        crit_exit(th);
         return NULL;
     }
-    return (void *)(~h->encoded_ptr);
+    void *ptr = (void *)(~h->encoded_ptr);
+    if (__builtin_expect(__atomic_load_n(&hgc_wb_enabled, __ATOMIC_ACQUIRE) != 0, 0)) {
+        wb_buffer_ptr(th, ptr);
+    }
+    crit_exit(th);
+    return ptr;
 }
 
 /* --------------------------------------------------------------------------
@@ -4222,8 +4328,12 @@ void hgc_unregister_thread(HGCThread *th) {
         pthread_mutex_unlock(&g_gc.heap_mu);
     }
 
+    volatile uintptr_t marker = 0;
     pthread_mutex_lock(&g_gc.stw_mu);
     while (atomic_load_explicit(&g_gc.stw_requested, memory_order_acquire) != 0) {
+        th->saved_sp = (uintptr_t)&marker;
+        (void)_setjmp(th->saved_regs);
+        th->saved_mcontext_len = 0;
         atomic_store_explicit(&th->state, TH_STOPPED, memory_order_release);
         pthread_cond_signal(&g_gc.stw_ack_cond);
         pthread_cond_wait(&g_gc.stw_cond, &g_gc.stw_mu);
@@ -4993,11 +5103,7 @@ void *llgo_hgc_register_weak(void *ptr) {
 }
 
 void *llgo_hgc_weak_value(void *handle) {
-    HGCThread *th = tls_thread;
-    if (!th && __atomic_load_n(&hgc_wb_enabled, __ATOMIC_RELAXED)) {
-        th = ensure_thread_slow();
-    }
-    return hgc_weak_value(th, (HGCWeakHandle *)handle);
+    return hgc_weak_value(ensure_thread(), (HGCWeakHandle *)handle);
 }
 
 void llgo_hgc_collect(void) {
