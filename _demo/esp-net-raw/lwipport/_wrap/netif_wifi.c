@@ -191,16 +191,6 @@ sta_linkoutput(struct netif *netif, struct pbuf *p)
     total = (u16_t)(total + q->len);
   }
   s_tx_frames++;
-  /* OOM/stall hunt: hexdump data segments 1 and 4 (TCP payloads carrying
-   * the ping-pong pattern) to compare framing byte-for-byte. */
-  if (s_tx_frames <= 24 && total > 100) {
-    int i;
-    printf("net-raw: txseg %d len=%d:", (int)s_tx_frames, (int)total);
-    for (i = 0; i < 48; i++) {
-      printf(" %02x", slot[i]);
-    }
-    printf("\n");
-  }
   if (tx(0 /* WIFI_IF_STA */, slot, total) != 0) {
     s_tx_errors++;
     return ERR_IF;

@@ -1,0 +1,68 @@
+# Golden for the esp-net-raw gate run (main.go), captured from an
+# acceptance run (esp-emu v1.2.0, esp32s31, host peer host/peersrv for the
+# G2 echo and G4 UDP echo; EMU_EXIT_ON="net-raw: ALL PASS").
+#
+# Scope: every "net-raw:" line that states gate semantics - the gate
+# banners, verdicts and per-gate evidence. The run also prints OS-level
+# diagnostics that are NOT part of the golden: the wifi-raw OSAL's
+# registration/trace prints (take/give h=, task_create, setfn, BlkStats
+# dumps), the boot log, and the emu controller's [INFO/[WARN lines.
+#
+# Floater rule. Everything a `*` replaces is timing or an emu artifact, not
+# firmware behavior:
+#
+#   now_ms=, dt=, ms=          wall-clock deltas of bounded waits (emu CPU
+#                              speed, host load); the gate asserts the
+#                              window, the golden pins only the shape
+#   task=0x*, frames=, tries=  the pp-task handle the RX-context probe
+#                              records (a GC-heap address), the frame count
+#                              each dump happened to see, and the ARP
+#                              probe round - all timing
+#   mac=                       the emu softAP's MAC (emu build artifact)
+#   ring=                      the tx ring's write cursor at the stats
+#                              dump (depends on final-gate traffic)
+#   event id= lines            dropped entirely: waitEvent prints the
+#                              events that arrive ahead of the one it
+#                              waits for - a pure scheduling artifact
+#
+# The ip= / dhcp ip= values are NOT floaters: the emu's user-net subnet is
+# pinned by run-emu.sh (192.168.4.0/24) and the Go DHCP client must lease
+# .2 through it - a drift there is a real regression. mac= is pinned to a
+# floater only because the emu owns it, same for gw=0x104a8c0's neighbor
+# values below (the gateway IP itself is pinned in the G1 PASS text).
+net-raw: boot
+net-raw: P1 start now_ms=21
+net-raw: P1 now+sem-timeout dt=21 ms
+net-raw: P1 now+sem-timeout ok
+net-raw: P1 sem-signal dt=6 ms
+net-raw: P1 sem-signal ok
+net-raw: P1 mbox ok
+net-raw: P1 thread+post ok
+net-raw: P1 mutex ok
+net-raw: P1 protect ok
+net-raw: P1 thread-fan ok
+net-raw: P1 done rc=0x0
+net-raw: P1 PASS
+net-raw: W1 PASS
+net-raw: W2 PASS
+net-raw: W3 PASS (association)
+net-raw: rx_register rc= 0 tx_register rc= 1
+net-raw: W4 PASS (dhcp ip=192.168.4.2)
+net-raw: netif up ip=192.168.4.2 gw=192.168.4.1
+net-raw: G1 gw=0x104a8c0 mac=26:0a:c4:00:00:01 tries=1
+net-raw: G0 rx ctx seen=1 isr=0 nest=0 task=0x2f031a24 frames=3 drops pool=0 take=0 mbox=0
+net-raw: G0 PASS (rx callback on the pp goroutine)
+net-raw: G1 PASS (arp gw=192.168.4.1)
+net-raw: G2 dial ms= 2
+net-raw: G2 PASS (8192 bytes echoed)
+net-raw: G3 loopback peer accepted after ms= 1
+net-raw: G3 loopback client done (4096 bytes)
+net-raw:  G3  conn echoed 4096 bytes ok
+net-raw: G3 deadline accept ErrTimeout after ms= 2016
+net-raw: G3 PASS (accept + deadline)
+net-raw: G4 PASS (udp 512 bytes round trip)
+net-raw: G4 resolve localhost=127.0.0.1
+net-raw: G4 PASS (resolve)
+net-raw: G0 rx ctx seen=1 isr=0 nest=0 task=0x2f031a24 frames=18 drops pool=0 take=0 mbox=0
+net-raw: stats tx=24 ring=8 err=0 rx=18 drop=0/0/0
+net-raw: ALL PASS

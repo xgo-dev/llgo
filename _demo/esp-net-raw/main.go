@@ -16,7 +16,6 @@ package main
 
 import (
 	"time"
-	_ "unsafe"
 
 	"espnetraw/lwipport"
 	"espnetraw/osal"
@@ -25,12 +24,6 @@ import (
 	"espnetraw/netapi"
 )
 
-//gcFree runs a full collection and returns the free byte count - the
-//temporary heap-pressure probe (removed once the budget question is
-//settled).
-//
-//go:linkname gcFree github.com/xgo-dev/llgo/runtime/internal/runtime/tinygogc.GC
-func gcFree() uintptr
 
 func waitEvent(id int32, timeout time.Duration) (osal.Event, bool) {
 	deadline := time.After(timeout)
@@ -98,7 +91,6 @@ func main() {
 	osal.Boot()
 	println("net-raw: boot")
 	osal.IntrInit()
-	println("net-raw: heap free at boot =", int(gcFree()))
 
 	// ---- P1: sys_arch primitives, before lwIP exists ----
 	if rc := lwipport.ProbeRun(); rc != 0 {
@@ -113,7 +105,6 @@ func main() {
 		return
 	}
 	println("net-raw: W1 PASS")
-	println("net-raw: heap free after init =", int(gcFree()))
 
 	// ---- W2: STA mode + start + STA_START event ----
 	if rc := osal.WifiSetMode(osal.ModeSTA); rc != 0 {
@@ -183,7 +174,6 @@ func main() {
 		return
 	}
 	println("net-raw: netif up ip=" + ipStr + " gw=192.168.4.1")
-	println("net-raw: heap free after netif =", int(gcFree()))
 
 	// ---- G0: the RX context proof lands with the first data frame ----
 	// The ARP probe (G1) elicits it. Poll in bounded windows (park, don't
@@ -197,8 +187,7 @@ func main() {
 			break
 		}
 		if i%5 == 4 {
-			lwipport.SysStats()
-		}
+				}
 	}
 	lwipport.RxCtxDump()
 	if !lwipport.RxOk() {
@@ -211,8 +200,6 @@ func main() {
 		return
 	}
 	println("net-raw: G1 PASS (arp gw=192.168.4.1)")
-	println("net-raw: heap free before G2 =", int(gcFree()))
-	lwipport.SysStats()
 
 	// ---- G2: TCP Dial -> host echo, 8 KiB through the NAT ----
 	g2()
@@ -251,7 +238,7 @@ func u8str(ip [4]byte) string {
 
 func g2() {
 	const n = 8192
-	const chunk = 512 // stall-bisection: MSS-size vs round-count
+	const chunk = 1460
 	var buf [chunk]byte
 	t0 := time.Now()
 	c, err := netapi.Dial(netapi.IPv4(192, 168, 4, 1), 9000, 10000)
@@ -296,8 +283,6 @@ func g2() {
 				continue
 			}
 			println("net-raw: G2 FAIL read at ", total, "err=", errText(rerr))
-			println("net-raw: G2 stats " + lwipport.StatsLine())
-			lwipport.RxCtxDump()
 			c.Close()
 			return
 		}
@@ -458,7 +443,6 @@ func g4() {
 	c.SetDeadline(5000)
 	if w, werr := c.WriteTo(msg, *raddr); werr != nil || w != n {
 		println("net-raw: G4 FAIL write_to ", errText(werr))
-		println("net-raw: G4 stats " + lwipport.StatsLine())
 		c.Close()
 		return
 	}

@@ -38,6 +38,9 @@ EMU_EXTRA=(--wifi-auth open)
 if [ -n "${HOSTPEER:-}" ]; then
     EMU_EXTRA+=(--net "user,net=192.168.4.0/24,hostfwd=tcp:127.0.0.1:9713-:9713")
 fi
+if [ -n "${EMU_EXIT_ON:-}" ]; then
+    EMU_EXTRA+=(--exit-on "$EMU_EXIT_ON")
+fi
 if [ -n "${GDBPORT:-}" ]; then
     EMU_EXTRA+=(--gdb "$GDBPORT")
     if [ -n "${GDBHALT:-}" ]; then

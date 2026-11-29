@@ -110,11 +110,7 @@
 // component needs REQUIRES lwip esp_timer.
 package netapi
 
-import (
-	_ "unsafe"
-
-	"github.com/xgo-dev/llgo/pkg/esp/esperr"
-)
+import "github.com/xgo-dev/llgo/pkg/esp/esperr"
 
 // The transport error sentinels, re-exported from the shared pkg/esp/esperr
 // base so callers can stay inside this package's namespace. See the
@@ -272,24 +268,15 @@ func IPv4(b0, b1, b2, b3 uint8) uint32 {
 // anything else (ECONNREFUSED, ETIMEDOUT, ...) is the real connect error.
 // On every failure path the socket is closed before Dial returns, so a
 // failed Dial leaks nothing.
-//gcProbe is the temporary heap-pressure print for the OOM hunt (removed
-//once settled).
-//
-//go:linkname gcProbe github.com/xgo-dev/llgo/runtime/internal/runtime/tinygogc.GC
-func gcProbe() uintptr
-
 func Dial(ip uint32, port uint16, timeoutMs int32) (*TCPConn, error) {
 	if timeoutMs <= 0 {
 		return nil, errOf(einval)
 	}
-	println("[probe] dial enter free=", int(gcProbe()))
 	var fd int32
 	if e := netSocket(&fd); e != 0 {
 		return nil, errOf(e)
 	}
-	println("[probe] socket ok free=", int(gcProbe()))
 	e := netConnect(fd, ip, int32(port))
-	println("[probe] connect rc=", int(e), "free=", int(gcProbe()))
 	if e == 0 {
 		return &TCPConn{fd: fd}, nil
 	}
@@ -298,10 +285,7 @@ func Dial(ip uint32, port uint16, timeoutMs int32) (*TCPConn, error) {
 		return nil, errOf(e)
 	}
 	deadline := nowMs() + uint32(timeoutMs)
-	for i := 0; ; i++ {
-		if i%5 == 0 {
-			println("[probe] poll iter=", i, "free=", int(gcProbe()))
-		}
+	for {
 		var ready int32
 		if pe := netPoll(fd, 1, quantumMs, &ready); pe != 0 {
 			netClose(fd)

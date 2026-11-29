@@ -63,13 +63,6 @@ func cRxCtxDump()
 
 func RxCtxDump() { cRxCtxDump() }
 
-// SysStats prints the sys_arch call counters (bring-up observation).
-//
-//go:linkname cSysStats C.llgo_lwip_sysstats
-func cSysStats()
-
-func SysStats() { cSysStats() }
-
 // RxOk reports the G0 verdict: a frame was seen, in goroutine context
 // (isr=0 nest=0) - the precondition that makes the int-disable
 // sys_arch_protect sound.

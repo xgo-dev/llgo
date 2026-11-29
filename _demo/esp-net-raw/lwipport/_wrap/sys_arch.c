@@ -58,17 +58,6 @@ extern uint32_t llgo_osal_wifi_int_disable(void *mux);
 extern void llgo_osal_wifi_int_restore(void *mux, uint32_t prev);
 
 /* The OSAL's "wait forever" tick count (OSAL_TIME_BLOCKING). */
-/* ---- bring-up counters (removed once the OOM hunt settles) ---- */
-static volatile uint32_t s_fetch_n, s_sem_n, s_post_n, s_prot_n;
-
-int32_t
-llgo_lwip_sysstats(void)
-{
-  printf("net-raw: sys fetch=%d sem=%d post=%d prot=%d\n",
-         (int)s_fetch_n, (int)s_sem_n, (int)s_post_n, (int)s_prot_n);
-  return (int32_t)(s_fetch_n + s_sem_n + s_post_n + s_prot_n);
-}
-
 #define OSAL_TIME_BLOCKING 0xffffffffu
 
 void
@@ -124,7 +113,6 @@ u32_t
 sys_arch_sem_wait(sys_sem_t *sem, u32_t timeout)
 {
   u32_t start;
-  s_sem_n++;
   if (!sys_sem_valid(sem)) {
     return SYS_ARCH_TIMEOUT;
   }
@@ -207,7 +195,6 @@ sys_mbox_post(sys_mbox_t *mbox, void *msg)
 err_t
 sys_mbox_trypost(sys_mbox_t *mbox, void *msg)
 {
-  s_post_n++;
   if (!sys_mbox_valid(mbox)) {
     return ERR_MEM;
   }
@@ -228,7 +215,6 @@ sys_arch_mbox_fetch(sys_mbox_t *mbox, void **msg, u32_t timeout)
 {
   void *out = 0;
   u32_t start;
-  s_fetch_n++;
   if (!sys_mbox_valid(mbox)) {
     return SYS_ARCH_TIMEOUT;
   }
@@ -283,7 +269,6 @@ sys_thread_new(const char *name, lwip_thread_fn thread, void *arg,
 sys_prot_t
 sys_arch_protect(void)
 {
-  s_prot_n++;
   return (sys_prot_t)llgo_osal_wifi_int_disable(0);
 }
 
