@@ -425,6 +425,67 @@ def emscripten_startup_probe(llgo, directory, env, target, runner, browser):
     command([runner[0], "--input-type=module", "-e", browser_nul_script, str(nul_artifact)], env, timeout=90)
     print(f"{target} Full LTO fmtprintf-nul preserved raw NUL bytes in Node and browser fallback", flush=True)
 
+    err_dir = startup_dir / "fmtprintf-host-err"
+    err_dir.mkdir(exist_ok=True)
+    (err_dir / "go.mod").write_text("module emscripten.probe.hosterr\n\ngo 1.24\n", encoding="utf-8")
+    (err_dir / "main.go").write_text(
+        'package main\n'
+        'import (\n'
+        '\t"fmt"\n'
+        '\t"os"\n'
+        '\t"syscall"\n'
+        ')\n'
+        'func check(want syscall.Errno, wantText string) {\n'
+        '\tn, err := fmt.Printf("payload\\n")\n'
+        '\tpe, ok := err.(*os.PathError)\n'
+        '\tif n != 0 || !ok || pe.Op != "write" || pe.Path != "/dev/stdout" || pe.Err != want || pe.Err.Error() != wantText {\n'
+        '\t\tpanic("unexpected stdout error: " + err.Error())\n'
+        '\t}\n'
+        '}\n'
+        'func main() {\n'
+        '\tcheck(syscall.ENOSPC, "No space left on device")\n'
+        '\tcheck(syscall.EPIPE, "Broken pipe")\n'
+        '\tn, err := fmt.Printf("after-eintr\\n")\n'
+        '\tif n != 12 || err != nil {\n'
+        '\t\tpanic("EINTR retry failed")\n'
+        '\t}\n'
+        '}\n',
+        encoding="utf-8",
+    )
+    err_artifact = startup_dir / "fmtprintf-host-err.mjs"
+    err_log = command([str(llgo), "build", f"-target={target}", "-Oz", "-lto=full", "-deadcodedrop",
+                       "-globaldce=false", "-debug-artifact=none", "-compiler-verbose",
+                       "-o", str(err_artifact), "."], env, cwd=err_dir)
+    for required in (
+        "llgo: specialize closed literal stdout",
+        "llgo: use the stdout descriptor writer",
+        "llgo: omit Emscripten scheduler after link reachability check",
+    ):
+        if required not in err_log:
+            raise RuntimeError(f"{target} fmtprintf-host-err: missing {required!r}\n{err_log}")
+    host_err_script = (
+        'import { pathToFileURL } from "node:url";\n'
+        'const steps = [\n'
+        '  () => { const e = new Error("ENOSPC"); e.code = "ENOSPC"; throw e; },\n'
+        '  () => { const e = new Error("EPIPE"); e.code = "EPIPE"; throw e; },\n'
+        '  () => { const e = new Error("EINTR"); e.code = "EINTR"; throw e; },\n'
+        '  (buf) => { written.push(Buffer.from(buf).toString("utf8")); return buf.length; },\n'
+        '];\n'
+        'const written = [];\n'
+        'let idx = 0;\n'
+        'globalThis.fs = { writeSync(fd, buf) {\n'
+        '  if (fd !== 1) throw new Error("unexpected fd " + fd);\n'
+        '  return steps[idx++](buf);\n'
+        '} };\n'
+        'const mod = (await import(pathToFileURL(process.argv[1]).href)).default;\n'
+        'await mod({ printErr: s => { throw new Error(s); } });\n'
+        'if (idx !== 4 || written.length !== 1 || written[0] !== "after-eintr\\n") {\n'
+        '  throw new Error("unexpected host write sequence: idx=" + idx + " written=" + JSON.stringify(written));\n'
+        '}\n'
+    )
+    command([runner[0], "--input-type=module", "-e", host_err_script, str(err_artifact)], env, timeout=90)
+    print(f"{target} Full LTO fmtprintf-host-err preserved ENOSPC, EPIPE, and EINTR retry", flush=True)
+
     # Both variants use the same standard-library archives. The channel
     # variant needs the scheduler even though it prints the same result.
     for concurrent in (False, True):

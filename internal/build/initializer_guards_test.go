@@ -668,3 +668,138 @@ func Touch() {}
 		})
 	}
 }
+
+func TestEmscriptenSyscallFSEdgeCases(t *testing.T) {
+	noRoot := func(string) bool { return false }
+	if emscriptenStdoutUnobserved(nil, nil, nil, false, noRoot) {
+		t.Fatal("nil program should not prove unobserved stdout")
+	}
+
+	buildProg := func(syscallSrc string, extraPkgs map[string]string) (*ssa.Program, *ssa.Package, []*ssa.Function) {
+		t.Helper()
+		prog := ssa.NewProgram(token.NewFileSet(), ssa.SanityCheckFunctions|ssa.GlobalDebug)
+		imports := make(codecInitTestImporter)
+		add := func(path, src string) *ssa.Package {
+			pkg := checkFormatTestPackage(t, prog.Fset, path, src, types.Config{
+				Importer: imports, DisableUnusedImportCheck: true,
+			})
+			imports[path] = pkg.Types
+			return prog.CreatePackage(pkg.Types, pkg.Syntax, pkg.TypesInfo, true)
+		}
+		var sysPkg *ssa.Package
+		if syscallSrc != "" {
+			sysPkg = add("syscall", syscallSrc)
+		}
+		for path, src := range extraPkgs {
+			add(path, src)
+		}
+		mainPkg := add("main", `package main
+func main() {}
+`)
+		prog.Build()
+		return prog, sysPkg, []*ssa.Function{mainPkg.Func("init"), mainPkg.Func("main")}
+	}
+
+	// Missing syscall package and missing files global.
+	progNoSys, _, rootsNoSys := buildProg("", nil)
+	if emscriptenStdoutUnobserved(progNoSys, rootsNoSys, nil, false, noRoot) {
+		t.Fatal("missing syscall package should fail")
+	}
+	progNoFiles, sysNoGuard, rootsNoFiles := buildProg(`package syscall
+var other int
+`, nil)
+	if emscriptenStdoutUnobserved(progNoFiles, rootsNoFiles, nil, false, noRoot) {
+		t.Fatal("missing syscall.files should fail")
+	}
+	if emscriptenStdoutUnobserved(progNoFiles, rootsNoFiles, nil, false, func(s string) bool { return s == "syscall.files" }) {
+		t.Fatal("symbol-rooted syscall.files should fail")
+	}
+
+	backend := llssa.NewProgram(&llssa.Target{GOOS: "js", GOARCH: "wasm"})
+	defer backend.Dispose()
+	ctx := &context{prog: backend, progSSA: progNoFiles, buildConf: &Config{}}
+	if configureEmscriptenSyscallFS(ctx, sysNoGuard, rootsNoFiles, nil, nil, nil, noRoot) {
+		t.Fatal("missing llgoWasmFSNeeded should not omit FS")
+	}
+
+	// Guard exists but no watched globals exist.
+	progNoWatched, sysNoWatched, rootsNoWatched := buildProg(`package syscall
+var llgoWasmFSNeeded bool
+`, nil)
+	ctx.progSSA = progNoWatched
+	if configureEmscriptenSyscallFS(ctx, sysNoWatched, rootsNoWatched, nil, nil, nil, noRoot) {
+		t.Fatal("missing watched globals should not omit FS")
+	}
+
+	// Full syscall fixture with DebugRef (GlobalDebug) and directory init edge cases.
+	const fullSyscall = `package syscall
+var llgoWasmFSNeeded bool
+type llgoFSConstants struct{}
+func (llgoFSConstants) intFlag(flag uint32) int { return int(flag) }
+func (llgoFSConstants) otherFlag(flag uint32) int { return int(flag) }
+var constants = llgoFSConstants{}
+var jsFS int
+var nodeDIRECTORY = -1
+var files = map[int]bool{1: true}
+func init() { nodeDIRECTORY = constants.intFlag(6) }
+`
+	progFull, sysFull, rootsFull := buildProg(fullSyscall, map[string]string{
+		"os": `package os
+func net_newUnixFile(fd int, name string) int { return fd }
+`,
+	})
+	ctx.progSSA = progFull
+	if !emscriptenStdoutUnobserved(progFull, rootsFull, nil, false, noRoot) {
+		t.Fatal("unobserved syscall.files under GlobalDebug should succeed")
+	}
+	for _, rooted := range []string{wasmFSNeededGuard, "syscall.jsFS", "syscall.init#1"} {
+		if configureEmscriptenSyscallFS(ctx, sysFull, rootsFull, nil, nil, nil, func(s string) bool { return s == rooted }) {
+			t.Fatalf("symbol root %q should retain FS snapshot", rooted)
+		}
+	}
+	if configureEmscriptenSyscallFS(ctx, sysFull, rootsFull, nil, nil, map[string]bool{"syscall": true}, noRoot) {
+		t.Fatal("blank import of syscall should retain FS snapshot")
+	}
+
+	// filterUnreferencedNetNewUnixFile edge cases.
+	osNewUnix := progFull.ImportedPackage("os").Func("net_newUnixFile")
+	withUnixRoot := append(slices.Clone(rootsFull), osNewUnix)
+	if got := filterUnreferencedNetNewUnixFile(ctx, withUnixRoot, nil); len(got) != len(withUnixRoot) {
+		t.Fatal("missing linkname for os.net_newUnixFile should keep root")
+	}
+	backend.SetLinkname("os.net_newUnixFile", "net.newUnixFile")
+	if got := filterUnreferencedNetNewUnixFile(ctx, withUnixRoot, []string{"os.net_newUnixFile"}); len(got) != len(withUnixRoot) {
+		t.Fatal("assembly reference to os.net_newUnixFile should keep root")
+	}
+	backend.SetLinkname("main.alias", "os.net_newUnixFile")
+	if got := filterUnreferencedNetNewUnixFile(ctx, withUnixRoot, nil); len(got) != len(withUnixRoot) {
+		t.Fatal("external linkname targeting os.net_newUnixFile should keep root")
+	}
+
+	// emscriptenFSDirectoryInit / isEmscriptenFSDirectoryInit rejection branches.
+	if emscriptenFSDirectoryInit(sysFull, nil, nil) != nil {
+		t.Fatal("nil globals should return nil directory init")
+	}
+	const multiInitSyscall = `package syscall
+type llgoFSConstants struct{}
+func (llgoFSConstants) intFlag(flag uint32) int { return int(flag) }
+func (llgoFSConstants) otherFlag(flag uint32) int { return int(flag) }
+var constants = llgoFSConstants{}
+var otherConst = llgoFSConstants{}
+var nodeDIRECTORY = -1
+var otherDir = -1
+func init() { if nodeDIRECTORY < 0 { nodeDIRECTORY = 1 } }
+func init() { nodeDIRECTORY = otherConst.intFlag(1) }
+func init() { nodeDIRECTORY = constants.otherFlag(1) }
+func init() { otherDir = constants.intFlag(1) }
+func init() { nodeDIRECTORY = constants.intFlag(1) + 1 }
+func init() { nodeDIRECTORY = constants.intFlag(6) }
+func init() { nodeDIRECTORY = constants.intFlag(7) }
+`
+	_, sysMulti, _ := buildProg(multiInitSyscall, nil)
+	cg := sysMulti.Members["constants"].(*ssa.Global)
+	ng := sysMulti.Members["nodeDIRECTORY"].(*ssa.Global)
+	if got := emscriptenFSDirectoryInit(sysMulti, cg, ng); got != nil {
+		t.Fatalf("ambiguous directory init should return nil, got %v", got)
+	}
+}

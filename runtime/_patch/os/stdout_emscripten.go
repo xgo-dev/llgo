@@ -31,7 +31,7 @@ func llgoWriteStdoutDescriptorBytes(data []byte) (int, error) {
 			ptr = unsafe.Pointer(&p[0])
 		}
 		n, errno := llgoWriteStdoutEmscripten(ptr, uintptr(len(p)))
-		if errno == 27 { // __WASI_ERRNO_INTR
+		if errno == uint32(syscall.EINTR) {
 			continue
 		}
 		if errno == 0 {
@@ -47,26 +47,7 @@ func llgoWriteStdoutDescriptorBytes(data []byte) (int, error) {
 			}
 			continue
 		}
-		return written, &PathError{Op: "write", Path: "/dev/stdout", Err: llgoEmscriptenWASIErrno(errno)}
-	}
-}
-
-func llgoEmscriptenWASIErrno(errno uint32) syscall.Errno {
-	switch errno {
-	case 6: // __WASI_ERRNO_AGAIN
-		return syscall.EAGAIN
-	case 8: // __WASI_ERRNO_BADF
-		return syscall.EBADF
-	case 28: // __WASI_ERRNO_INVAL
-		return syscall.EINVAL
-	case 29: // __WASI_ERRNO_IO
-		return syscall.EIO
-	case 52: // __WASI_ERRNO_NOSYS
-		return syscall.ENOSYS
-	case 64: // __WASI_ERRNO_PIPE
-		return syscall.EPIPE
-	default:
-		return syscall.Errno(errno)
+		return written, &PathError{Op: "write", Path: "/dev/stdout", Err: syscall.Errno(errno)}
 	}
 }
 

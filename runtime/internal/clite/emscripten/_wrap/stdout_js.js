@@ -4,10 +4,29 @@
 // NUL (0x00) as a line terminator; writing directly to globalThis.fs.writeSync
 // (Node / host FS) or a streaming TextDecoder that splits only on '\n' (browser)
 // preserves exact byte semantics without pulling in wasm_fs.js or embind.
+// Error codes map directly to Go's js/wasm syscall.Errno constants
+// (syscall/tables_js.go) so host write errors such as ENOSPC/EPIPE/EFBIG are
+// preserved verbatim.
 addToLibrary({
-  $llgoStdoutState__internal: true,
   $llgoStdoutState: null,
-  $llgoStdoutFlush__internal: true,
+  $llgoStdoutErrno: {
+    'EPERM': 1, 'ENOENT': 2, 'ESRCH': 3, 'EINTR': 4, 'EIO': 5, 'ENXIO': 6,
+    'E2BIG': 7, 'ENOEXEC': 8, 'EBADF': 9, 'ECHILD': 10, 'EAGAIN': 11,
+    'EWOULDBLOCK': 11, 'ENOMEM': 12, 'EACCES': 13, 'EFAULT': 14, 'EBUSY': 16,
+    'EEXIST': 17, 'EXDEV': 18, 'ENODEV': 19, 'ENOTDIR': 20, 'EISDIR': 21,
+    'EINVAL': 22, 'ENFILE': 23, 'EMFILE': 24, 'ENOTTY': 25, 'EFBIG': 27,
+    'ENOSPC': 28, 'ESPIPE': 29, 'EROFS': 30, 'EMLINK': 31, 'EPIPE': 32,
+    'EDOM': 33, 'ERANGE': 34, 'EDEADLK': 35, 'EDEADLOCK': 35,
+    'ENAMETOOLONG': 36, 'ENOLCK': 37, 'ENOSYS': 38, 'ENOTEMPTY': 39,
+    'ELOOP': 40, 'ENOMSG': 42, 'EIDRM': 43, 'EPROTO': 71, 'EBADMSG': 74,
+    'EOVERFLOW': 75, 'EBADFD': 77, 'EILSEQ': 84, 'ENOTSOCK': 88,
+    'EDESTADDRREQ': 89, 'EMSGSIZE': 90, 'EOPNOTSUPP': 95, 'ENOTSUP': 95,
+    'ENETDOWN': 100, 'ENETUNREACH': 101, 'ENETRESET': 102, 'ECONNABORTED': 103,
+    'ECONNRESET': 104, 'ENOBUFS': 105, 'EISCONN': 106, 'ENOTCONN': 107,
+    'ESHUTDOWN': 108, 'ETIMEDOUT': 110, 'ECONNREFUSED': 111, 'EHOSTDOWN': 112,
+    'EHOSTUNREACH': 113, 'EALREADY': 114, 'EINPROGRESS': 115, 'ESTALE': 116,
+    'EDQUOT': 122, 'ENOMEDIUM': 123, 'ECANCELED': 125,
+  },
   $llgoStdoutFlush__deps: ['$llgoStdoutState'],
   $llgoStdoutFlush: () => {
     var st = llgoStdoutState;
@@ -23,7 +42,7 @@ addToLibrary({
     }
   },
 
-  llgo_emscripten_stdout_write__deps: ['$llgoStdoutState', '$llgoStdoutFlush'],
+  llgo_emscripten_stdout_write__deps: ['$llgoStdoutState', '$llgoStdoutFlush', '$llgoStdoutErrno'],
   llgo_emscripten_stdout_write__postset: () => addAtExit('llgoStdoutFlush()'),
   llgo_emscripten_stdout_write: (data, size, written) => {
     var start = Number(data);
@@ -42,14 +61,7 @@ addToLibrary({
       } catch (e) {
         {{{ makeSetValue('outPtr', 0, '0', 'i32') }}};
         var code = e && e['code'];
-        if (code == 'EAGAIN') return 6;
-        if (code == 'EBADF') return 8;
-        if (code == 'EINTR') return 27;
-        if (code == 'EINVAL') return 28;
-        if (code == 'EIO') return 29;
-        if (code == 'ENOSYS') return 52;
-        if (code == 'EPIPE') return 64;
-        return 29;
+        return (code && llgoStdoutErrno[code]) || 5;
       }
     }
     var st = llgoStdoutState;

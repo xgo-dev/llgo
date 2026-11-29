@@ -138,8 +138,8 @@ func fixedStdoutDescriptor(group cl.OptionalInitializer, reachable *rta.Result, 
 
 // emscriptenStdoutUnobserved proves that syscall.files is never accessed
 // outside syscall.init after omitted standard-file initializers are removed,
-// so descriptor 1 in syscall's table cannot be closed or replaced and direct
-// fd_write(1, ...) preserves stdout semantics.
+// so descriptor 1 in syscall's table cannot be closed or replaced and the
+// direct Emscripten stdout writer preserves stdout semantics.
 func emscriptenStdoutUnobserved(prog *ssa.Program, roots []*ssa.Function, omitted []cl.OptionalInitializer, mayReflect bool, isSymbolRoot func(string) bool) bool {
 	if prog == nil || isSymbolRoot("syscall.files") {
 		return false

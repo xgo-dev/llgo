@@ -18,7 +18,7 @@ func WriteStderr(data c.Pointer, size uintptr) {
 // WriteStdout writes raw bytes directly to stdout through a demand-driven JS
 // host bridge (globalThis.fs.writeSync when present, or a streaming UTF-8 line
 // buffer that splits only on '\n' so NUL bytes are preserved), returning bytes
-// written and WASI errno.
+// written and a js/wasm syscall.Errno value (0 on success).
 func WriteStdout(data c.Pointer, size uintptr) (uintptr, uint32) {
 	if uintptr(uint32(size)) != size {
 		panic("emscripten: stdout write exceeds uint32 length")
