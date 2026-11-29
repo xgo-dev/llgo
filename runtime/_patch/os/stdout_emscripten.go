@@ -11,8 +11,8 @@ import (
 const llgoStdoutMaxWrite = 1 << 30
 
 // Single-worker Emscripten builds run without concurrent OS threads and write
-// directly through the synchronous WASI fd_write(1) host import when os.Stdout
-// and syscall's descriptor table are unobserved.
+// raw bytes directly through the demand-driven JS stdout host bridge when
+// os.Stdout and syscall's descriptor table are unobserved.
 func llgoWriteStdoutEmscripten(data unsafe.Pointer, size uintptr) (uintptr, uint32)
 
 func llgoWriteStdoutDescriptor(s string) (int, error) {
@@ -53,6 +53,8 @@ func llgoWriteStdoutDescriptorBytes(data []byte) (int, error) {
 
 func llgoEmscriptenWASIErrno(errno uint32) syscall.Errno {
 	switch errno {
+	case 6: // __WASI_ERRNO_AGAIN
+		return syscall.EAGAIN
 	case 8: // __WASI_ERRNO_BADF
 		return syscall.EBADF
 	case 28: // __WASI_ERRNO_INVAL
@@ -61,6 +63,8 @@ func llgoEmscriptenWASIErrno(errno uint32) syscall.Errno {
 		return syscall.EIO
 	case 52: // __WASI_ERRNO_NOSYS
 		return syscall.ENOSYS
+	case 64: // __WASI_ERRNO_PIPE
+		return syscall.EPIPE
 	default:
 		return syscall.Errno(errno)
 	}

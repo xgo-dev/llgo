@@ -381,6 +381,50 @@ def emscripten_startup_probe(llgo, directory, env, target, runner, browser):
                     env, timeout=90)
         print(f"{target} Full LTO {fixture} omitted scheduler and browser FS host", flush=True)
 
+    nul_dir = startup_dir / "fmtprintf-nul"
+    nul_dir.mkdir(exist_ok=True)
+    (nul_dir / "go.mod").write_text("module emscripten.probe.nul\n\ngo 1.24\n", encoding="utf-8")
+    (nul_dir / "main.go").write_text(
+        'package main\n'
+        'import "fmt"\n'
+        'func main() {\n'
+        '\tn, err := fmt.Printf("before\\x00after\\n")\n'
+        '\tif n != 13 || err != nil {\n'
+        '\t\tpanic("unexpected stdout write count or error")\n'
+        '\t}\n'
+        '}\n',
+        encoding="utf-8",
+    )
+    nul_artifact = startup_dir / "fmtprintf-nul.mjs"
+    nul_log = command([str(llgo), "build", f"-target={target}", "-Oz", "-lto=full", "-deadcodedrop",
+                       "-globaldce=false", "-debug-artifact=none", "-compiler-verbose",
+                       "-o", str(nul_artifact), "."], env, cwd=nul_dir)
+    for required in (
+        "llgo: specialize closed literal stdout",
+        "llgo: use the stdout descriptor writer",
+        "llgo: omit Emscripten scheduler after link reachability check",
+    ):
+        if required not in nul_log:
+            raise RuntimeError(f"{target} fmtprintf-nul: missing {required!r}\n{nul_log}")
+    nul_raw = subprocess.run([*runner, str(nul_artifact)], cwd=ROOT, env=env, timeout=90, capture_output=True)
+    if nul_raw.returncode != 0 or nul_raw.stdout != b"before\x00after\n":
+        raise RuntimeError(
+            f"{target} fmtprintf-nul: expected raw bytes b'before\\x00after\\n', "
+            f"got rc={nul_raw.returncode} stdout={nul_raw.stdout!r} stderr={nul_raw.stderr!r}"
+        )
+    browser_nul_script = (
+        'import { pathToFileURL } from "node:url";\n'
+        'globalThis.fs = undefined;\n'
+        'const mod = (await import(pathToFileURL(process.argv[1]).href)).default;\n'
+        'const lines = [];\n'
+        'await mod({ print: s => lines.push(s), printErr: s => { throw new Error(s); } });\n'
+        'if (lines.length !== 1 || lines[0] !== "before\\u0000after") {\n'
+        '  throw new Error("unexpected browser stdout lines: " + JSON.stringify(lines));\n'
+        '}\n'
+    )
+    command([runner[0], "--input-type=module", "-e", browser_nul_script, str(nul_artifact)], env, timeout=90)
+    print(f"{target} Full LTO fmtprintf-nul preserved raw NUL bytes in Node and browser fallback", flush=True)
+
     # Both variants use the same standard-library archives. The channel
     # variant needs the scheduler even though it prints the same result.
     for concurrent in (False, True):
