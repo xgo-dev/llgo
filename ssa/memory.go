@@ -250,7 +250,7 @@ func (b Builder) allocTyped(elem Type, size Expr, zero bool) Expr {
 	} else if b.Prog.WriteBarrierEnabled() && hasPointers {
 		elemSize := b.Prog.SizeOf(elem)
 		if !size.impl.IsAConstantInt().IsNil() && size.impl.ZExtValue() == elemSize {
-			if ptrBytes := b.Prog.gcPtrBytes(elem.raw.Type); ptrBytes > 0 && ptrBytes < elemSize {
+			if ptrBytes := b.Prog.llvmTypePtrBytes(b.Prog.storageType(elem)); ptrBytes > 0 && ptrBytes < elemSize {
 				ret = b.InlineCall(b.Pkg.rtFunc("AllocTypedZ"), size, b.Prog.IntVal(ptrBytes, b.Prog.Uintptr()))
 			}
 		}

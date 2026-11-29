@@ -786,3 +786,125 @@ drained:
 		t.Fatal("all-goroutine runtime.Stack loop did not execute")
 	}
 }
+
+type tenPtrSlot struct {
+	P [10]*gcNode
+}
+
+// TestRecycledScannedSlotTailZeroing verifies that allocating a smaller
+// scanned object into a recycled larger size-class slot zeroes the full slot
+// before publication so stale tail pointers cannot pin dead objects or race
+// with concurrent marking.
+func TestRecycledScannedSlotTailZeroing(t *testing.T) {
+	const batch = 128
+	var weakDead []weak.Pointer[gcNode]
+
+	// Step 1: Populate 80-byte size-class slots with trailing pointers at words 8 & 9,
+	// then drop all strong references and collect so those slots are freed.
+	func() {
+		slots := make([]*tenPtrSlot, batch)
+		for i := range slots {
+			tail := newNode(uint64(10000 + i))
+			weakDead = append(weakDead, weak.Make(tail))
+			slots[i] = &tenPtrSlot{}
+			slots[i].P[8] = tail
+			slots[i].P[9] = tail
+		}
+		runtime.KeepAlive(slots)
+	}()
+	for i := 0; i < 4; i++ {
+		runtime.GC()
+	}
+
+	// Step 2: Allocate 64-byte untyped []*gcNode slices into the recycled 80-byte
+	// size class (64 + 1 -> 80-byte class) and verify the dead tail objects do not
+	// get resurrected or retained, and verify large scanned slices (> 64 KiB)
+	// are completely zeroed on allocation.
+	reused := make([][]*gcNode, batch*4)
+	for i := range reused {
+		reused[i] = make([]*gcNode, 8) // 64 B -> 80 B size class
+		for j, v := range reused[i] {
+			if v != nil {
+				t.Fatalf("non-nil element reused[%d][%d] = %v", i, j, v)
+			}
+		}
+	}
+	big := make([]*gcNode, 16384) // 128 KiB > 64 KiB large scanned object
+	for i, v := range big {
+		if v != nil {
+			t.Fatalf("non-nil element in large scanned slice at %d: %v", i, v)
+		}
+	}
+	big[0] = newNode(1)
+	big[len(big)-1] = newNode(2)
+	runtime.GC()
+	if big[0].ID != 1 || big[len(big)-1].ID != 2 {
+		t.Fatalf("large scanned slice roots corrupted: %d / %d", big[0].ID, big[len(big)-1].ID)
+	}
+
+	cleared := 0
+	for _, w := range weakDead {
+		if w.Value() == nil {
+			cleared++
+		}
+	}
+	if cleared < batch/2 {
+		t.Fatalf("expected recycled tail targets to be collected, only %d/%d cleared", cleared, batch)
+	}
+	runtime.KeepAlive(reused)
+	runtime.KeepAlive(big)
+}
+
+// TestConcurrentWeakValueAcrossGC stresses weak.Pointer.Value() across rapid
+// concurrent GC cycles to verify that resurrecting a strong pointer across
+// STW #1 / write-barrier activation never returns a pointer that is collected
+// while still held by the caller.
+func TestConcurrentWeakValueAcrossGC(t *testing.T) {
+	const workers = 4
+	const iters = 200
+	var stop atomic.Bool
+	var gcWG sync.WaitGroup
+	gcWG.Add(1)
+	go func() {
+		defer gcWG.Done()
+		for !stop.Load() {
+			runtime.GC()
+		}
+	}()
+
+	var wg sync.WaitGroup
+	errCh := make(chan error, workers)
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func(wid int) {
+			defer wg.Done()
+			for i := 0; i < iters; i++ {
+				id := uint64(wid*100000 + i + 1)
+				obj := newNode(id)
+				wp := weak.Make(obj)
+				// Drop the original strong reference after retrieving via wp.Value(),
+				// then trigger churn so any unshaded strong pointer would be freed.
+				strong := wp.Value()
+				obj = nil
+				if strong == nil {
+					errCh <- fmt.Errorf("worker %d iter %d: weak.Value returned nil while obj was live", wid, i)
+					return
+				}
+				_ = make([]*gcNode, 32)
+				if strong.ID != id {
+					errCh <- fmt.Errorf("worker %d iter %d: strong.ID = %d, want %d", wid, i, strong.ID, id)
+					return
+				}
+				runtime.KeepAlive(strong)
+				runtime.KeepAlive(obj)
+			}
+		}(w)
+	}
+	wg.Wait()
+	stop.Store(true)
+	gcWG.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatal(err)
+	}
+}
