@@ -1325,15 +1325,13 @@ func reflect_makemap(t *maptype, cap int) *hmap {
 		t.Key.Size_ <= maxKeySize && (t.IndirectKey() || t.KeySize != uint8(t.Key.Size_)) {
 		throw("key size wrong")
 	}
-	if t.Elem.Size_ > maxElemSize && (!t.IndirectElem() || t.ValueSize != uint8(goarch.PtrSize)) ||
-		t.Elem.Size_ <= maxElemSize && (t.IndirectElem() || t.ValueSize != uint8(t.Elem.Size_)) {
+	indirectElem := abi.MapIndirectElem(uint64(t.Elem.Size_), uint64(t.Elem.Align_))
+	if indirectElem && (!t.IndirectElem() || t.ValueSize != uint8(goarch.PtrSize)) ||
+		!indirectElem && (t.IndirectElem() || t.ValueSize != uint8(t.Elem.Size_)) {
 		throw("elem size wrong")
 	}
 	if t.Key.Align_ > bucketCnt {
 		throw("key align too big")
-	}
-	if t.Elem.Align_ > bucketCnt {
-		throw("elem align too big")
 	}
 	if t.Key.Size_%uintptr(t.Key.Align_) != 0 {
 		throw("key size not a multiple of key align")
@@ -1347,7 +1345,7 @@ func reflect_makemap(t *maptype, cap int) *hmap {
 	if dataOffset%uintptr(t.Key.Align_) != 0 {
 		throw("need padding in bucket (key)")
 	}
-	if dataOffset%uintptr(t.Elem.Align_) != 0 {
+	if !indirectElem && dataOffset%uintptr(t.Elem.Align_) != 0 {
 		throw("need padding in bucket (elem)")
 	}
 
