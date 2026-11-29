@@ -847,9 +847,11 @@ API is byte-identical across them:
 | anything else (host, Wasm, other baremetal chips) | `gpio_stub.go`: every call reports `errUnsupported` | `i2c_stub.go`: every call reports `errUnsupported` |
 
 Packages that are **still IDF-only** (no baremetal backend, `errUnsupported`
-under a baremetal target): `wifi`, `net`, `tls`, `ws` (needs a conn), `ble`,
+under a baremetal target): `wifi`, `tls`, `ws` (needs a conn), `ble`,
 `bt`, `espnow`, `nvs`, `i2s`, `spi`, `adc`, `lcd`, `touch`, `temp`, `uart`,
-`opus`, `wakenet`, `lpcore`.
+`opus`, `wakenet`, `lpcore`. `net` has its own bare-metal backend
+(`net_baremetal.go`, same shape as the two packages above; `_demo/esp-net-raw`
+is the runnable probe).
 
 ### Where the register facts come from
 
