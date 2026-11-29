@@ -20,6 +20,9 @@ static inline void *heap_caps_calloc(size_t n, size_t size, int caps) { (void)ca
 static inline void *heap_caps_realloc(void *p, size_t size, int caps) { (void)caps; return realloc(p, size); }
 static inline void heap_caps_free(void *p) { free(p); }
 static inline size_t heap_caps_get_allocated_size(void *p) { (void)p; return 0; }
+/* trace-only queries (btc/osi allocator debug paths) */
+static inline size_t heap_caps_get_free_size(int caps) { (void)caps; return 128 * 1024; }
+static inline size_t heap_caps_get_largest_free_block(int caps) { (void)caps; return 64 * 1024; }
 #define heap_caps_malloc_prefer(size, ...) heap_caps_malloc((size), __VA_ARGS__)
 #define heap_caps_calloc_prefer(n, size, ...) heap_caps_calloc((n), (size), __VA_ARGS__)
 #define heap_caps_realloc_prefer(p, size, ...) heap_caps_realloc((p), (size), __VA_ARGS__)

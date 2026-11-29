@@ -56,6 +56,18 @@ static int llgo_wifi_phy_is_enabled(void) { return llgo_wifi_phy_is_enabled_var;
  * console
  * ========================================================================== */
 
+/* the BT stack's routed log entry (esp_log_write from bt_common.h's
+ * BT_PRINTx): the format already carries IDF's level prefix. */
+void llgo_bt_esp_log_write(unsigned int level, const char *tag, const char *fmt, ...) {
+    (void)level;
+    (void)tag;
+    va_list ap;
+    va_start(ap, fmt);
+    vprintf(fmt, ap);
+    va_end(ap);
+    printf("\n");
+}
+
 void llgo_bt_ets_printf(const char *fmt, ...) {
     va_list ap;
     va_start(ap, fmt);

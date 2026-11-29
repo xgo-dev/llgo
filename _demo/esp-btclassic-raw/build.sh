@@ -95,6 +95,8 @@ mapfile -t WRAP_FILES < <(
                 f="../btparts/svc/btdm_log.c" ;;
             controller/esp32s31/btdm_broker)
                 f="../btparts/svc/btdm_broker.c" ;;
+            host/bluedroid/btc/profile/std/spp/btc_spp)
+                f="../btparts/svc/btc_spp.c" ;;
             *)
                 f="../vendor/components/bt/$f.c" ;;
         esac
