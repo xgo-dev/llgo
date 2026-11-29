@@ -117,9 +117,9 @@ static const uint16_t kSizeClassPages[NUM_SIZE_CLASSES] = {
     1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
     1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
     1, 1, 1, 1, 1, 2, 1, 2, 1, 2,
-    1, 3, 2, 3, 1, 3, 2, 3, 4, 5,
-    6, 1, 7, 6, 5, 4, 3, 5, 7, 2,
-    9, 7, 5, 8, 3, 10, 7, 4
+    1, 3, 2, 3, 4, 3, 2, 3, 4, 5,
+    6, 6, 7, 6, 5, 4, 3, 5, 7, 8,
+    9, 7, 5, 8, 9, 10, 7, 8
 };
 
 static uint8_t kSmallSizeToClass[1025];
@@ -2424,12 +2424,16 @@ static void *alloc_internal(HGCThread *th, size_t size, const uint8_t *gcdata, s
         assert(th != NULL && "thread must be registered with hgc_register_thread");
     }
 
-    /* Reserve +1 byte for interior/one-past-the-end slice pointers */
-    /* Include the trailing byte and keep the page count representable. */
+    /* Large objects (> MAX_SMALL_SIZE) and scanned small objects still reserve
+     * +1 trailing byte. Small pointer-free (noscan) objects select their exact
+     * size class (minimum 1 byte for size == 0) so power-of-two / class-boundary
+     * buffers (4/8/16/24/32 KiB) do not bump into the next size class. */
     if (size / PAGE_SIZE >= UINT32_MAX || size > SIZE_MAX - PAGE_SIZE) {
         return NULL;
     }
-    size_t req = size + 1u;
+    size_t req = (noscan && size <= MAX_SMALL_SIZE)
+                     ? (size == 0 ? 1u : size)
+                     : (size + 1u);
     void *ptr = NULL;
     size_t billed = 0;
     uint32_t fflags;
@@ -2672,12 +2676,12 @@ void *hgc_alloc_atomic(HGCThread *th, size_t size) {
      * when allocCache is enabled and GC is not in STW/mark: ~12 instructions,
      * 0 STLR, 0 memset, 0 ptr_bits. Enter gc_crit_depth BEFORE reading
      * fast_flags and mcache so STW #1/#2 cannot race! */
-    if (__builtin_expect(th != NULL && g_gc.use_alloc_cache && size < MAX_SMALL_SIZE, 1)) {
+    if (__builtin_expect(th != NULL && g_gc.use_alloc_cache && size <= MAX_SMALL_SIZE, 1)) {
         th->gc_crit_depth++;
         atomic_signal_fence(memory_order_seq_cst);
         uint32_t fflags = atomic_load_explicit(&g_gc.fast_flags, memory_order_acquire);
         if (__builtin_expect(fflags == 0, 1)) {
-            uint32_t sc = size_to_class(size + 1u);
+            uint32_t sc = size_to_class(size == 0 ? 1u : size);
             Span *s = th->mcache[(sc << 1) | 1u];
             if (__builtin_expect(s != NULL && s->alloc_cache != 0, 1)) {
                 uint64_t cache = s->alloc_cache;
@@ -2755,6 +2759,9 @@ size_t hgc_usable_size(const void *ptr) {
             /* Virtual trailing guard page already covers one-past-the-end. */
             return s->elem_size;
         }
+    } else if ((s->span_class & 1u) != 0) {
+        /* Small noscan objects use exact size-class sizing without a +1 bump. */
+        return s->elem_size;
     }
     return s->elem_size > 1u ? s->elem_size - 1u : 0u;
 }
@@ -5154,6 +5161,16 @@ void llgo_hgc_free_root(void *ptr) {
 
 void *llgo_hgc_base(const void *ptr) {
     return hgc_base(ptr);
+}
+
+void *llgo_hgc_span_start(const void *ptr) {
+    Span *s;
+    uint32_t idx;
+    uintptr_t base;
+    if (!resolve_interior((uintptr_t)ptr, &s, &idx, &base)) {
+        return NULL;
+    }
+    return (void *)s->start;
 }
 
 size_t llgo_hgc_usable_size(const void *ptr) {

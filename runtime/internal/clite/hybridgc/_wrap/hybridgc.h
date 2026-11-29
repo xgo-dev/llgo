@@ -159,6 +159,7 @@ void *llgo_hgc_memalign(size_t alignment, size_t size);
 void *llgo_hgc_malloc_uncollectable(size_t size);
 void llgo_hgc_free_root(void *ptr);
 void *llgo_hgc_base(const void *ptr);
+void *llgo_hgc_span_start(const void *ptr);
 size_t llgo_hgc_usable_size(const void *ptr);
 void llgo_hgc_zero_atomic_large(void *ptr, size_t size);
 
