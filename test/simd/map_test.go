@@ -4,6 +4,7 @@ package simd_test
 
 import (
 	"maps"
+	"math"
 	"reflect"
 	"runtime"
 	"simd/archsimd"
@@ -51,6 +52,32 @@ func TestSIMDMapValues(t *testing.T) {
 			t.Fatal("deleted key found")
 		}
 		checkMapVector(t, v, [4]int32{})
+	}
+}
+
+func TestSIMDMapCloneIndirectKeys(t *testing.T) {
+	type key [17]float64 // Exceeds the inline key size.
+	for _, size := range []int{1, 100} {
+		m := make(map[key]archsimd.Int32x4)
+		for i := range size {
+			m[key{float64(i)}] = archsimd.Int32x4{}
+		}
+		clone := maps.Clone(m)
+		for k, v := range m {
+			// Equal keys with different bits replace the stored key in the clone.
+			k[1] = math.Copysign(0, -1)
+			clone[k] = v
+		}
+		for k := range m {
+			if math.Signbit(k[1]) {
+				t.Fatalf("updating clone changed original key %g (size %d)", k[0], size)
+			}
+		}
+		for k := range clone {
+			if !math.Signbit(k[1]) {
+				t.Fatalf("clone retained original key %g (size %d)", k[0], size)
+			}
+		}
 	}
 }
 
