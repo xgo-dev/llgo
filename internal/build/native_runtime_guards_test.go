@@ -212,141 +212,16 @@ func main() { ` + tc.body + ` }
 	}
 }
 
-func TestConfigureNativeCPUInit(t *testing.T) {
-	const rtInternalPath = llssa.PkgRuntime
-	baseSources := map[string]string{
-		"internal/cpu": `package cpu
-var llgoCPUInitNeeded bool
-var ARM64 struct { HasAES, HasDIT bool }
-func Initialize(env string) {
-	if env != "" {
-		ARM64.HasAES = true
-	}
-}
-func init() {
-	if llgoCPUInitNeeded {
-		Initialize("")
-	}
-}
-`,
-		"internal/runtime/sys": `package sys
-import "internal/cpu"
-var DITSupported = cpu.ARM64.HasDIT
-`,
-		rtInternalPath: `package runtime
-var CPUFeatures uint64
-func SIMDHasAVX() bool { return CPUFeatures != 0 }
-`,
-	}
-
-	for _, tc := range []struct {
-		name         string
-		body         string
-		blankImports map[string]bool
-		withArchSIMD bool
-		linknames    map[string]string
-		symbolRoot   string
-		wantOmit     bool
-	}{
-		{
-			name:     "unobserved with dead DITSupported init copy",
-			body:     `println("ok")`,
-			wantOmit: true,
-		},
-		{
-			name: "stdlib darwin probe linknames ignored",
-			body: `println("ok")`,
-			linknames: map[string]string{
-				"runtime.internal_cpu_sysctlbynameInt32": "internal/cpu.sysctlbynameInt32",
-				"runtime.internal_cpu_sysctlbynameBytes": "internal/cpu.sysctlbynameBytes",
-			},
-			wantOmit: true,
-		},
-		{
-			name:     "reads ARM64 flag",
-			body:     `println(cpu.ARM64.HasAES)`,
-			wantOmit: false,
-		},
-		{
-			name:     "reads DITSupported",
-			body:     `println(sys.DITSupported)`,
-			wantOmit: false,
-		},
-		{
-			name:       "external symbol root on DITSupported",
-			body:       `println("ok")`,
-			symbolRoot: "internal/runtime/sys.DITSupported",
-			wantOmit:   false,
-		},
-		{
-			name:     "calls Initialize",
-			body:     `cpu.Initialize("cpu.all=off")`,
-			wantOmit: false,
-		},
-		{
-			name:     "reads runtime CPUFeatures",
-			body:     `println(llrt.CPUFeatures)`,
-			wantOmit: false,
-		},
-		{
-			name:     "calls SIMDHasAVX",
-			body:     `println(llrt.SIMDHasAVX())`,
-			wantOmit: false,
-		},
-		{
-			name:         "blank import internal/cpu",
-			body:         `println("ok")`,
-			blankImports: map[string]bool{"internal/cpu": true},
-			wantOmit:     false,
-		},
-		{
-			name:         "imports simd/archsimd",
-			body:         `println("ok")`,
-			withArchSIMD: true,
-			wantOmit:     false,
-		},
-		{
-			name:      "user linkname into internal/cpu",
-			body:      `println("ok")`,
-			linknames: map[string]string{"main.flags": "internal/cpu.ARM64"},
-			wantOmit:  false,
-		},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			sources := make(map[string]string, len(baseSources)+2)
-			for k, v := range baseSources {
-				sources[k] = v
-			}
-			order := []string{"internal/cpu", "internal/runtime/sys", rtInternalPath}
-			extraImport := ""
-			if tc.withArchSIMD {
-				sources["simd/archsimd"] = `package archsimd`
-				order = append(order, "simd/archsimd")
-				extraImport = "\n\t\"simd/archsimd\""
-			}
-			sources["main"] = `package main
-import (
-	"internal/cpu"
-	"internal/runtime/sys"
-	llrt "` + rtInternalPath + `"` + extraImport + `
-)
-func main() { ` + tc.body + ` }
-`
-			order = append(order, "main")
-			prog, pkgs := buildNativeGuardFixture(t, sources, order)
-			ctx, cleanup := makeNativeGuardContext(t, prog, pkgs, pkgs["main"], BuildModeExe, tc.linknames)
-			defer cleanup()
-			_, _, ok := configureNativeCPUInit(ctx, "", nil, tc.blankImports, func(name string) bool {
-				return name == tc.symbolRoot
-			}, nil)
-			if ok != tc.wantOmit || slices.Contains(ctx.initializerGuardsOff, cpuInitNeededGuard) != tc.wantOmit {
-				t.Fatalf("omit internal/cpu init = %v (guards=%v), want %v", ok, ctx.initializerGuardsOff, tc.wantOmit)
-			}
-		})
-	}
-}
-
 func TestNativeUnobservedEnvironmentSnapshotWithLinknames(t *testing.T) {
+	const cpuSrc = `package cpu
+var doDerived func()
+func Initialize(env string) {
+	if doDerived != nil {
+		doDerived()
+	}
+}
+func init() { Initialize("") }
+`
 	const syscallSrc = `package syscall
 var llgoMutableEnvironment, llgoEnvironmentNeeded bool
 var envs = llgoLoadIndexedEnvironment()
@@ -362,7 +237,8 @@ func Getenv(key string) string { return envs[0] }
 	const timeSrc = `package time
 import "syscall"
 func initLocal() { _ = syscall.Getenv("TZ") }
-func legacyTimeTimeAbs() { initLocal() }
+var localOnce = initLocal
+func legacyTimeTimeAbs() { localOnce() }
 `
 	for _, tc := range []struct {
 		name      string
@@ -371,9 +247,12 @@ func legacyTimeTimeAbs() { initLocal() }
 		wantOmit  bool
 	}{
 		{
-			name: "dead compatibility push-linkname does not retain native snapshot",
+			name: "dead compatibility push-linkname and internal/cpu.doDerived do not retain native snapshot",
 			mainSrc: `package main
-import _ "time"
+import (
+	_ "internal/cpu"
+	_ "time"
+)
 func main() { println("ok") }
 `,
 			linknames: map[string]string{"time.legacyTimeTimeAbs": "time.Time.abs"},
@@ -382,7 +261,10 @@ func main() { println("ok") }
 		{
 			name: "reached user pull-linkname stub retains native snapshot",
 			mainSrc: `package main
-import _ "time"
+import (
+	_ "internal/cpu"
+	_ "time"
+)
 func myAbs()
 func main() { myAbs() }
 `,
@@ -395,7 +277,10 @@ func main() { myAbs() }
 		{
 			name: "direct Getenv retains native snapshot",
 			mainSrc: `package main
-import "syscall"
+import (
+	_ "internal/cpu"
+	"syscall"
+)
 func main() { println(syscall.Getenv("HOME")) }
 `,
 			linknames: map[string]string{"time.legacyTimeTimeAbs": "time.Time.abs"},
@@ -404,14 +289,15 @@ func main() { println(syscall.Getenv("HOME")) }
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			sources := map[string]string{
-				"syscall": syscallSrc,
-				"time":    timeSrc,
-				"main":    tc.mainSrc,
+				"internal/cpu": cpuSrc,
+				"syscall":      syscallSrc,
+				"time":         timeSrc,
+				"main":         tc.mainSrc,
 			}
-			prog, pkgs := buildNativeGuardFixture(t, sources, []string{"syscall", "time", "main"})
+			prog, pkgs := buildNativeGuardFixture(t, sources, []string{"internal/cpu", "syscall", "time", "main"})
 			ctx, cleanup := makeNativeGuardContext(t, prog, pkgs, pkgs["main"], BuildModeExe, tc.linknames)
 			defer cleanup()
-			configureNativeRuntimeGuards(ctx, "", nil, nil, nil, func(string) bool { return false })
+			configureNativeRuntimeGuards(ctx, "", nil, nil, func(string) bool { return false })
 			if got := slices.Contains(ctx.initializerGuardsOff, wasiEnvironmentNeededGuard); got != tc.wantOmit {
 				t.Fatalf("omit native env snapshot = %v, want %v", got, tc.wantOmit)
 			}

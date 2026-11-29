@@ -290,9 +290,11 @@ def full_lto_codec_probe(llgo, directory, env, target, runner, suffix, browser=F
                 raise RuntimeError(f"{target} {fixture}: single-goroutine specialization missing\n{log}")
             if "llgo: omit unobserved native environment snapshot" not in log:
                 raise RuntimeError(f"{target} {fixture}: unobserved native environment snapshot retained\n{log}")
-            if mac_arm64 and "llgo: omit unobserved internal/cpu initialization" not in log:
-                raise RuntimeError(f"{target} {fixture}: unobserved internal/cpu initialization retained\n{log}")
             native_stdout_pipe_probe(artifact, env)
+            cpu_diag = subprocess.run([str(artifact)], cwd=ROOT, env=dict(env, GODEBUG="cpu.llgo_unknown=on"),
+                                      capture_output=True, text=True, timeout=60)
+            if cpu_diag.returncode != 0 or 'GODEBUG: unknown cpu feature "llgo_unknown"' not in cpu_diag.stderr:
+                raise RuntimeError(f"{target} {fixture}: GODEBUG=cpu.* startup diagnostic missing: {cpu_diag}")
         if (linux_amd64 or mac_arm64) and fixture in ("wasm-environment-readonly", "wasm-environment-mutable"):
             if "llgo: omit unobserved native environment snapshot" in log:
                 raise RuntimeError(f"{target} {fixture}: observed native environment snapshot omitted\n{log}")
@@ -481,12 +483,12 @@ def native_runtime_guards_probe(llgo, directory, env):
         raise RuntimeError(f"native single-goroutine probe missed specialization\n{single_log}")
     if "llgo: omit unobserved native environment snapshot" not in single_log:
         raise RuntimeError(f"native single-goroutine probe kept unobserved environment snapshot\n{single_log}")
-    if mac_arm64 and "llgo: omit unobserved internal/cpu initialization" not in single_log:
-        raise RuntimeError(f"native single-goroutine probe kept unobserved internal/cpu init\n{single_log}")
-    single_res = subprocess.run([str(single_bin)], cwd=single_dir, env=dict(env, GOTRACEBACK="all"),
+    single_res = subprocess.run([str(single_bin)], cwd=single_dir, env=dict(env, GOTRACEBACK="all", GODEBUG="cpu.llgo_unknown=on"),
                                 capture_output=True, text=True, timeout=60)
     if single_res.returncode == 0 or "single-ok" not in single_res.stdout:
         raise RuntimeError(f"native single-goroutine probe output mismatch: {single_res}")
+    if 'GODEBUG: unknown cpu feature "llgo_unknown"' not in single_res.stderr:
+        raise RuntimeError(f"native single-goroutine probe lost GODEBUG=cpu.* diagnostic:\n{single_res.stderr}")
     if "panic: single-boom" not in single_res.stderr or "main.inner(" not in single_res.stderr or "main.go:" not in single_res.stderr:
         raise RuntimeError(f"native single-goroutine panic traceback missing frames:\n{single_res.stderr}")
 

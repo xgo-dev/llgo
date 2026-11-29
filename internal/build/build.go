@@ -3901,12 +3901,6 @@ func preparePackageModule(ctx *context, aPkg *aPackage, verbose bool) ([]string,
 		}
 	}
 
-	if pkgPath == "internal/cpu" {
-		if !ret.Module().NamedGlobal(cpuInitNeededGuard).IsNil() {
-			cl.DefineInitializerGuard(ret, cpuInitNeededGuard, true)
-		}
-	}
-
 	aPkg.LPkg = ret
 	if !aPkg.CacheHit {
 		aPkg.Meta = ret.Meta

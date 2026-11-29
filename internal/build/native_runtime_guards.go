@@ -2,7 +2,6 @@ package build
 
 import (
 	"fmt"
-	"go/token"
 	"os"
 	"slices"
 	"strings"
@@ -12,7 +11,6 @@ import (
 	"github.com/xgo-dev/llgo/internal/packages"
 	llruntime "github.com/xgo-dev/llgo/runtime"
 	llssa "github.com/xgo-dev/llgo/ssa"
-	gllvm "github.com/xgo-dev/llvm"
 	"golang.org/x/tools/go/callgraph/rta"
 	"golang.org/x/tools/go/ssa"
 	"golang.org/x/tools/go/ssa/ssautil"
@@ -25,16 +23,14 @@ const (
 	runtimeMultiThreadGuard    = llssa.PkgRuntime + "." + runtimeMultiThreadMember
 	stdoutMultiThreadMember    = "llgoStdoutMultiThread"
 	stdoutMultiThreadGuard     = "os." + stdoutMultiThreadMember
-	cpuInitNeededMember        = "llgoCPUInitNeeded"
-	cpuInitNeededGuard         = "internal/cpu." + cpuInitNeededMember
-	runtimeCPUFeaturesSymbol   = llssa.PkgRuntime + ".CPUFeatures"
 )
 
 // configureNativeRuntimeGuards specializes link-time guards for closed native
 // executables while keeping shared package archives (runtime.a, os.a,
-// internal/cpu.a) identical and cache-reusable across all programs.
+// syscall.a, and runtime/internal/runtime.a) identical and cache-reusable
+// across all programs.
 func configureNativeRuntimeGuards(ctx *context, goroot string, omitted []cl.OptionalInitializer,
-	assembly []string, blankImports map[string]bool, isSymbolRoot func(string) bool) {
+	assembly []string, isSymbolRoot func(string) bool) {
 	if ctx == nil || !ctx.nativeClosedProgram || len(ctx.initial) != 1 || ctx.initial[0].Name != "main" {
 		return
 	}
@@ -49,6 +45,13 @@ func configureNativeRuntimeGuards(ctx *context, goroot string, omitted []cl.Opti
 			}
 		}
 	}
+	// internal/cpu.Initialize always runs at startup so GODEBUG=cpu.*
+	// diagnostics remain intact, but its package-local doDerived() indirect
+	// call cannot target functions outside internal/cpu; omit its body during
+	// RTA so unrelated address-taken func() callbacks (e.g. time.initLocal)
+	// are not spuriously rooted.
+	restoreCPU := omitInternalCPUDoDerivedRTA(ctx, goroot, isSymbolRoot)
+	defer restoreCPU()
 	// Packages with a non-additive AltPkg (e.g. runtime replaced by
 	// runtime/internal/lib/runtime via //llgo:skipall) never compile their
 	// stdlib function bodies; LLGo compiles AltPkg instead. Hide the replaced
@@ -93,8 +96,7 @@ func configureNativeRuntimeGuards(ctx *context, goroot string, omitted []cl.Opti
 	}
 	if configureNativeSingleGoroutine(ctx, analysisRoots, result, assembly, isSymbolRoot) {
 		// Recompute reachability without the newly-omitted stdout mutex and
-		// multi-goroutine traceback edges so downstream guards (such as
-		// internal/cpu) do not see dead internal/sync -> atomic paths.
+		// multi-goroutine traceback edges before checking downstream guards.
 		restoreSingle := omitDisabledNativeRuntimeBodies(ctx)
 		defer restoreSingle()
 		analysisRoots, result = nativeReachabilityFixpoint(ctx, goroot, assembly, replacedPkgs)
@@ -102,13 +104,54 @@ func configureNativeRuntimeGuards(ctx *context, goroot string, omitted []cl.Opti
 			return
 		}
 	}
-	if cpuRoots, cpuResult, ok := configureNativeCPUInit(ctx, goroot, assembly, blankImports, isSymbolRoot, replacedPkgs); ok {
-		analysisRoots, result = cpuRoots, cpuResult
-	}
 	if envPkg := environmentSyscallPackage(ctx.progSSA); envPkg != nil &&
 		!slices.Contains(ctx.initializerGuardsOff, wasiEnvironmentNeededGuard) {
 		configureWASIEnvironmentSnapshot(ctx, envPkg, analysisRoots, result, nil, isSymbolRoot)
 	}
+}
+
+func omitInternalCPUDoDerivedRTA(ctx *context, goroot string, isSymbolRoot func(string) bool) func() {
+	if ctx == nil || ctx.progSSA == nil {
+		return func() {}
+	}
+	if isSymbolRoot != nil && isSymbolRoot("internal/cpu.doDerived") {
+		return func() {}
+	}
+	cpuPkg := ctx.progSSA.ImportedPackage("internal/cpu")
+	if cpuPkg == nil || cpuPkg.Pkg == nil {
+		return func() {}
+	}
+	if goroot != "" {
+		var loaded *packages.Package
+		for _, pkg := range ctx.pkgByID {
+			if pkg.Package != nil && pkg.PkgPath == "internal/cpu" {
+				loaded = pkg.Package
+				break
+			}
+		}
+		if loaded == nil || !isStandardLibraryPackage(loaded, goroot) {
+			return func() {}
+		}
+	}
+	for _, imp := range cpuPkg.Pkg.Imports() {
+		if imp.Path() != "unsafe" {
+			return func() {}
+		}
+	}
+	initFn := cpuPkg.Func("Initialize")
+	if initFn == nil || len(initFn.Blocks) == 0 {
+		return func() {}
+	}
+	for _, block := range initFn.Blocks {
+		for _, inst := range block.Instrs {
+			if _, ok := inst.(*ssa.Go); ok {
+				return func() {}
+			}
+		}
+	}
+	blocks := initFn.Blocks
+	initFn.Blocks = nil
+	return func() { initFn.Blocks = blocks }
 }
 
 func omitDisabledNativeRuntimeBodies(ctx *context) func() {
@@ -258,210 +301,6 @@ func isNativeConcurrentFunction(fn *ssa.Function) bool {
 		}
 	}
 	return false
-}
-
-func configureNativeCPUInit(ctx *context, goroot string,
-	assembly []string, blankImports map[string]bool, isSymbolRoot func(string) bool,
-	replacedPkgs map[*ssa.Package]*ssa.Package) ([]*ssa.Function, *rta.Result, bool) {
-	if blankImports["internal/cpu"] || ctx.progSSA.ImportedPackage("simd/archsimd") != nil {
-		return nil, nil, false
-	}
-	cpuPkg := ctx.progSSA.ImportedPackage("internal/cpu")
-	if cpuPkg == nil || cpuPkg.Members[cpuInitNeededMember] == nil {
-		return nil, nil, false
-	}
-	if ctx.prog != nil {
-		for source, target := range ctx.prog.Linknames() {
-			clean := strings.TrimPrefix(strings.TrimPrefix(target, "go:"), "C.")
-			if strings.HasPrefix(source, "internal/cpu.") {
-				if source == cpuInitNeededGuard {
-					return nil, nil, false
-				}
-				continue
-			}
-			// Go stdlib runtime/os_*.go declares push linknames supplying OS
-			// probe helpers to internal/cpu; LLGo replaces stdlib runtime with
-			// runtime/internal/lib/runtime and provides these in _patch/internal/cpu.
-			if source == "runtime.internal_cpu_sysctlbynameInt32" ||
-				source == "runtime.internal_cpu_sysctlbynameBytes" ||
-				source == "runtime.cpu_isProcessorFeaturePresent" {
-				continue
-			}
-			if strings.HasPrefix(clean, "internal/cpu.") || clean == runtimeCPUFeaturesSymbol {
-				return nil, nil, false
-			}
-		}
-	}
-	// Hide internal/cpu's own init functions while proving that nothing
-	// outside internal/cpu observes CPU flags, so internal/cpu.Initialize's
-	// indirect doDerived callback cannot self-root dead functions.
-	type savedInit struct {
-		fn     *ssa.Function
-		blocks []*ssa.BasicBlock
-	}
-	var hiddenInits []savedInit
-	for _, member := range cpuPkg.Members {
-		fn, ok := member.(*ssa.Function)
-		if ok && (fn.Name() == "init" || strings.HasPrefix(fn.Name(), "init#")) && len(fn.Blocks) != 0 {
-			hiddenInits = append(hiddenInits, savedInit{fn, fn.Blocks})
-			fn.Blocks = nil
-		}
-	}
-	defer func() {
-		for _, item := range hiddenInits {
-			item.fn.Blocks = item.blocks
-		}
-	}()
-	roots, result := nativeReachabilityFixpoint(ctx, goroot, assembly, replacedPkgs)
-	if result == nil {
-		return nil, nil, false
-	}
-	hasAsmCPU := false
-	for _, sym := range assembly {
-		if strings.HasPrefix(sym, "internal/cpu.") || sym == runtimeCPUFeaturesSymbol {
-			hasAsmCPU = true
-			break
-		}
-	}
-	if hasAsmCPU && nativeAsmReferencesCPU(ctx, roots, result) {
-		return nil, nil, false
-	}
-	cpuInit := cpuPkg.Func("init")
-	rtInternalPkg := ctx.progSSA.ImportedPackage(llssa.PkgRuntime)
-	var cpuFeaturesGlobal *ssa.Global
-	var simdHasAVX, requireSIMD *ssa.Function
-	if rtInternalPkg != nil {
-		cpuFeaturesGlobal, _ = rtInternalPkg.Members["CPUFeatures"].(*ssa.Global)
-		simdHasAVX = rtInternalPkg.Func("SIMDHasAVX")
-		requireSIMD = rtInternalPkg.Func("RequireSIMD")
-	}
-
-	// Collect package globals that are actually read by any reachable function
-	// (or externally referenced via linkname/assembly), so dead package-init
-	// copies such as internal/runtime/sys.DITSupported = cpu.ARM64.HasDIT do
-	// not keep internal/cpu probing alive when nothing reads the destination.
-	readGlobals := make(map[*ssa.Global]bool)
-	var operands [8]*ssa.Value
-	for fn := range result.Reachable {
-		if fn.Pkg == cpuPkg || !hasCallPath(result.CallGraph, roots, fn, nil) {
-			continue
-		}
-		for _, block := range fn.Blocks {
-			for _, inst := range block.Instrs {
-				if _, debug := inst.(*ssa.DebugRef); debug {
-					continue
-				}
-				store, isStore := inst.(*ssa.Store)
-				for _, operand := range inst.Operands(operands[:0]) {
-					if operand == nil || *operand == nil {
-						continue
-					}
-					if g, ok := (*operand).(*ssa.Global); ok {
-						if isStore && store.Addr == g {
-							continue
-						}
-						readGlobals[g] = true
-					}
-				}
-			}
-		}
-	}
-	isExternalGlobal := func(g *ssa.Global) bool {
-		if g == nil || g.Pkg == nil || g.Pkg.Pkg == nil {
-			return true
-		}
-		return isSymbolRoot != nil && isSymbolRoot(llssa.FullName(g.Pkg.Pkg, g.Name()))
-	}
-
-	for fn := range result.Reachable {
-		if fn.Pkg == cpuPkg || !hasCallPath(result.CallGraph, roots, fn, nil) {
-			continue
-		}
-		for _, block := range fn.Blocks {
-			for _, inst := range block.Instrs {
-				if _, debug := inst.(*ssa.DebugRef); debug {
-					continue
-				}
-				for _, operand := range inst.Operands(operands[:0]) {
-					if operand == nil || *operand == nil {
-						continue
-					}
-					switch v := (*operand).(type) {
-					case *ssa.Global:
-						if v.Pkg == cpuPkg || (cpuFeaturesGlobal != nil && v == cpuFeaturesGlobal) {
-							if isDeadCPUInitGlobalStore(fn, inst, readGlobals, isExternalGlobal) {
-								continue
-							}
-							return nil, nil, false
-						}
-					case *ssa.Function:
-						if (v.Pkg == cpuPkg && v != cpuInit) ||
-							(simdHasAVX != nil && v == simdHasAVX) ||
-							(requireSIMD != nil && v == requireSIMD) {
-							return nil, nil, false
-						}
-					}
-				}
-			}
-		}
-	}
-	ctx.initializerGuardsOff = append(ctx.initializerGuardsOff, cpuInitNeededGuard)
-	if ctx.buildConf.Verbose || ctx.buildConf.PrintCommands {
-		fmt.Fprintln(os.Stderr, "llgo: omit unobserved internal/cpu initialization")
-	}
-	return roots, result, true
-}
-
-func isDeadCPUInitGlobalStore(fn *ssa.Function, inst ssa.Instruction, readGlobals map[*ssa.Global]bool, isExternalGlobal func(*ssa.Global) bool) bool {
-	if fn == nil || (fn.Name() != "init" && !strings.HasPrefix(fn.Name(), "init#")) {
-		return false
-	}
-	var walk func(ssa.Instruction, int) bool
-	walk = func(cur ssa.Instruction, depth int) bool {
-		if depth > 8 {
-			return false
-		}
-		switch cur := cur.(type) {
-		case *ssa.Store:
-			dst, ok := cur.Addr.(*ssa.Global)
-			return ok && dst.Pkg == fn.Pkg && !readGlobals[dst] && !isExternalGlobal(dst)
-		case *ssa.FieldAddr, *ssa.IndexAddr, *ssa.Convert, *ssa.ChangeType:
-			val := cur.(ssa.Value)
-			refs := val.Referrers()
-			if refs == nil || len(*refs) == 0 {
-				return false
-			}
-			for _, ref := range *refs {
-				if _, debug := ref.(*ssa.DebugRef); debug {
-					continue
-				}
-				if !walk(ref, depth+1) {
-					return false
-				}
-			}
-			return true
-		case *ssa.UnOp:
-			if cur.Op != token.MUL {
-				return false
-			}
-			refs := cur.Referrers()
-			if refs == nil || len(*refs) == 0 {
-				return false
-			}
-			for _, ref := range *refs {
-				if _, debug := ref.(*ssa.DebugRef); debug {
-					continue
-				}
-				if !walk(ref, depth+1) {
-					return false
-				}
-			}
-			return true
-		default:
-			return false
-		}
-	}
-	return walk(inst, 0)
 }
 
 // nativeReachabilityFixpoint computes reachability for a closed native
@@ -670,112 +509,4 @@ func linknamePackagePath(symbol string) string {
 		return ""
 	}
 	return symbol[:slash+1+dot]
-}
-
-// nativeAsmReferencesCPU checks whether any reachable (or non-Go-stub) Plan 9
-// assembly function in the closed program references internal/cpu globals or
-// runtime.CPUFeatures. Unreachable stdlib assembly helpers such as
-// internal/runtime/sys.EnableDIT do not observe CPU flags at runtime.
-func nativeAsmReferencesCPU(ctx *context, roots []*ssa.Function, result *rta.Result) bool {
-	for _, entry := range ctx.pkgByID {
-		var checkPkgs []*packages.Package
-		if entry.AltPkg == nil || llruntime.HasAdditiveAltPkg(entry.PkgPath) {
-			checkPkgs = append(checkPkgs, entry.Package)
-		}
-		if entry.AltPkg != nil && entry.AltPkg.Package != nil {
-			checkPkgs = append(checkPkgs, entry.AltPkg.Package)
-		}
-		for _, pkg := range checkPkgs {
-			if pkg == nil || pkg.PkgPath == "internal/cpu" {
-				continue
-			}
-			files, err := compiledPkgSFiles(ctx, pkg)
-			if err != nil {
-				return true
-			}
-			if len(files) == 0 {
-				continue
-			}
-			ssaPkg := ctx.progSSA.Package(pkg.Types)
-			for _, path := range files {
-				mod, err := translatePruningAssembly(ctx, pkg, path)
-				if err != nil {
-					return true
-				}
-				if mod.IsNil() {
-					continue
-				}
-				refs := asmModuleReferencesReachableCPU(mod, pkg, ssaPkg, roots, result)
-				mod.Dispose()
-				if refs {
-					return true
-				}
-			}
-		}
-	}
-	return false
-}
-
-func asmModuleReferencesReachableCPU(mod gllvm.Module, pkg *packages.Package, ssaPkg *ssa.Package, roots []*ssa.Function, result *rta.Result) bool {
-	var cpuGlobals []gllvm.Value
-	for global := mod.FirstGlobal(); !global.IsNil(); global = gllvm.NextGlobal(global) {
-		name := global.Name()
-		if strings.HasPrefix(name, "internal/cpu.") || name == runtimeCPUFeaturesSymbol {
-			cpuGlobals = append(cpuGlobals, global)
-		}
-	}
-	if len(cpuGlobals) == 0 {
-		return false
-	}
-	for fn := mod.FirstFunction(); !fn.IsNil(); fn = gllvm.NextFunction(fn) {
-		if fn.IsDeclaration() || !llvmFuncUsesAnyValue(fn, cpuGlobals) {
-			continue
-		}
-		// Match the assembly function back to its Go SSA declaration. If no
-		// Go stub exists (assembly-only entry) or the stub is reachable, keep
-		// internal/cpu initialization conservatively.
-		if ssaPkg == nil || pkg.Types == nil {
-			return true
-		}
-		prefix := llssa.FullName(pkg.Types, "")
-		goName, ok := strings.CutPrefix(fn.Name(), prefix)
-		if !ok {
-			return true
-		}
-		ssaFn := ssaPkg.Func(goName)
-		if ssaFn == nil {
-			return true
-		}
-		if _, reached := result.Reachable[ssaFn]; reached && hasCallPath(result.CallGraph, roots, ssaFn, nil) {
-			return true
-		}
-	}
-	return false
-}
-
-func llvmFuncUsesAnyValue(fn gllvm.Value, targets []gllvm.Value) bool {
-	for bb := fn.FirstBasicBlock(); !bb.IsNil(); bb = gllvm.NextBasicBlock(bb) {
-		for inst := bb.FirstInstruction(); !inst.IsNil(); inst = gllvm.NextInstruction(inst) {
-			if llvmValueUsesAny(inst, targets) {
-				return true
-			}
-		}
-	}
-	return false
-}
-
-func llvmValueUsesAny(val gllvm.Value, targets []gllvm.Value) bool {
-	n := val.OperandsCount()
-	for i := 0; i < n; i++ {
-		op := val.Operand(i)
-		for _, target := range targets {
-			if op == target {
-				return true
-			}
-		}
-		if !op.IsAConstantExpr().IsNil() && llvmValueUsesAny(op, targets) {
-			return true
-		}
-	}
-	return false
 }

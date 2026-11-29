@@ -237,7 +237,7 @@ func configureOptionalInitializers(ctx *context, goroot string, inputs *linkPrun
 		}
 	}
 	if native && ctx.nativeClosedProgram {
-		configureNativeRuntimeGuards(ctx, goroot, slices.Collect(maps.Values(unused)), assembly, blankImports, isSymbolRoot)
+		configureNativeRuntimeGuards(ctx, goroot, slices.Collect(maps.Values(unused)), assembly, isSymbolRoot)
 	}
 	var dataCount, errorCount, interfaceCount, callbackCount, mapCount, filesCount int
 	for global, group := range unused {
