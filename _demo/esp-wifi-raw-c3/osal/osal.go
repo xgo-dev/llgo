@@ -1109,7 +1109,6 @@ func timerService() {
 		timerMu.Unlock()
 		if now.Sub(timerLastDump) > 1*time.Second {
 			timerLastDump = now
-			BlkStats()
 			println("wifi-raw: periodic fires=", timerFireCount,
 				"max_late_us=", int64(timerMaxLate/time.Microsecond),
 				"evposts=", int(evPostCount))

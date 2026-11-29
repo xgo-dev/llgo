@@ -303,36 +303,64 @@ __attribute__((used)) void llgo_osal_nullcall_report(uintptr_t sp) {
     }
 }
 
-/* mtvec slot table: one "j llgo_osal_trap_entry" per slot. The emu's core
- * forces mtvec into vectored mode (reads come back base|1), so line N
- * enters at table+4*N - every slot holds the same jump into the shared
- * naked entry, so any base truncation still lands on a valid slot. The
- * table must live in the FLASH text window (a .bss copy would fault: the
- * jal cannot span from the data-window SRAM to the flash window, and the
- * data bus side of the SRAM is not fetchable at all - measured mcause=1
- * loop). The linker script routes .mtvec_slots at the head of .text. */
-__attribute__((used, section(".mtvec_slots"))) static uint32_t s_mtvec_slots[256];
+/* mtvec slot table: one "j llgo_osal_trap_entry" per slot, in .bss. The
+ * emu's core forces mtvec into vectored mode (reads come back base|1), so
+ * line N enters at table+4*N - every slot holds the same jump into the
+ * shared naked entry, so any base truncation still lands on a valid slot.
+ * The table is written at runtime (pure RAM, no flash-store fault) and
+ * INSTALLED AT ITS INSTRUCTION-BUS ALIAS: the C3 maps the SRAM data window
+ * at 0x3fc80000 and the same physical blocks at 0x40380000 (+0x00700000);
+ * mtvec fetches through the instruction bus, and the data-window address
+ * faults as an instruction access (mcause=1 loop, measured). The jal from
+ * the aliased slot into the flash text window reaches (the whole image is
+ * well within the +/-1 MiB jal span of the slot table's alias). */
+__attribute__((aligned(256))) static uint32_t s_mtvec_slots[64];
 
+/* A 12-byte trampoline in the SRAM the slots can reach: the slots' jal is
+ * PC-relative and the table executes at its instruction-bus alias, so a
+ * direct jal into the flash window is off by the alias delta and out of
+ * the +-1 MiB jal span (measured: the CPU spun on slot 0, trap_count 0).
+ * The trampoline loads the absolute entry address and jalr's - valid from
+ * either bus view. Encoded at init into a .bss buffer:
+ *   lui  t1, %hi(entry); addi t1, t1, %lo(entry); jalr x0, 0(t1)
+ */
+static uint32_t s_isr_tramp[4];
+
+/* Standard J-type immediate split: inst[31]=imm[20], inst[30:21]=imm[10:1],
+ * inst[20]=imm[11], inst[19:12]=imm[19:12]. */
 static uint32_t osal_j_encoding(intptr_t off) {
     uint32_t imm = (uint32_t)off;
-    return (uint32_t)0x0000006fu          /* jal x0 */
-         | ((imm & 0x1000u) << 19)        /* imm[20] -> bit31 */
-         | ((imm & 0x07e0u) << 20)        /* imm[10:5] -> bits30:25 */
-         | ((imm & 0x001eu) << 7)         /* imm[4:1] -> bits11:8 */
-         | ((imm & 0x0800u) >> 4);        /* imm[11] -> bit7 */
+    return (uint32_t)0x0000006fu          /* jal x0, rd=0 */
+         | ((imm >> 20) & 0x1u) << 31
+         | ((imm >> 1) & 0x3ffu) << 21
+         | ((imm >> 11) & 0x1u) << 20
+         | ((imm >> 12) & 0xffu) << 12;
 }
+
+/* Data window -> instruction window alias for the C3 SRAM. */
+#define OSAL_RAM_IRAM_DELTA 0x00700000u
 
 static void osal_mtvec_table_init(void) {
     extern void llgo_osal_trap_entry(void);
+    uintptr_t entry = (uintptr_t)&llgo_osal_trap_entry;
+    /* lui t1, hi20(entry) - the addi below carries the low 12 bits with
+       its sign, so round %hi up when %lo >= 0x800. */
+    uint32_t lo = entry & 0xFFFu;
+    uint32_t hi = (entry >> 12) + ((lo >= 0x800u) ? 1u : 0u);
+    s_isr_tramp[0] = ((hi & 0xFFFFFu) << 12) | (6u << 7) | 0x37u;      /* lui  t1 */
+    s_isr_tramp[1] = (lo & 0x800u ? (lo | 0xFFFFF000u) : lo) << 20
+                     | (6u << 15) | (6u << 7) | 0x13u;                  /* addi t1, t1, lo */
+    s_isr_tramp[2] = (6u << 15) | 0x67u;                                /* jalr x0, 0(t1) */
+    s_isr_tramp[3] = 0;
     for (int i = 0; i < 64; i++) {
-        s_mtvec_slots[i] = osal_j_encoding((intptr_t)&llgo_osal_trap_entry -
+        s_mtvec_slots[i] = osal_j_encoding((intptr_t)&s_isr_tramp[0] -
                                            (intptr_t)&s_mtvec_slots[i]);
     }
 }
 
 void llgo_osal_mtvec_reinstall(void) {
     osal_mtvec_table_init(); /* slot contents are build-stable; re-arm cheap */
-    __asm__ volatile ("csrw mtvec, %0" :: "r"((uintptr_t)&s_mtvec_slots[0]));
+    __asm__ volatile ("csrw mtvec, %0" :: "r"((uintptr_t)&s_mtvec_slots[0] + OSAL_RAM_IRAM_DELTA));
 }
 
 /* Debug hooks kept for the wifi_api probes (exc selftest, scan-start pin). */
@@ -348,10 +376,12 @@ void llgo_osal_mtvec_pin_pub(void) {
  * handler table drive the blob's interrupt setup. */
 void llgo_osal_intr_init(void) {
     s_osal_intr_ready = true;
-    llgo_osal_mtvec_reinstall();
+    /* Save the device boot trap BEFORE replacing mtvec: every exception the
+     * OSAL entry sees chains to it (the EBREAK exit path lives there). */
     uint32_t prev_mtvec;
     __asm__ volatile ("csrr %0, mtvec" : "=r"(prev_mtvec));
     llgo_osal_prev_mtvec = prev_mtvec & ~3u;
+    llgo_osal_mtvec_reinstall();
     osal_wr_mintthresh(osal_thresh_byte(0)); /* admit all levels */
     uint32_t mstatus;
     __asm__ volatile ("csrr %0, mstatus" : "=r"(mstatus));

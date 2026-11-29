@@ -35,6 +35,15 @@
 
 #include <stdarg.h>
 #include <stdbool.h>
+/* ROM slot variables the debug/trace paths peek at. The C3 ROM ld defines
+ * them as data symbols in the ROM data region (esp32c3.rom.ld); the S31
+ * literals (0x2f07ffxx) are unmapped here. Reading the symbol reads the
+ * slot the way the blob does. */
+extern void *coexist_funcs;
+extern void *net80211_funcs;
+extern void *pp_wdev_funcs;
+extern char g_chm[];
+extern char g_ic[];
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -387,12 +396,12 @@ void llgo_osal_call_void_ptrptr(void (*fn)(void *), void *arg) {
     /* The chm op watchdog is the timer that keeps refiring while the
      * connect scan stalls. Dump the whole chm op block plus scanflags
      * on every fire so the op lifecycle is visible. */
-    uint32_t g_chmp = *(uint32_t *)0x2f07ff88;
+    uint32_t g_chmp = *(uint32_t *)(void *)g_chm;
     if (g_chmp) {
         uint8_t *p = (uint8_t *)g_chmp;
         static char hb[130];
         int n = snprintf(hb, sizeof hb, "wifi-raw: chmdump fn=%p sf=%08x",
-                         fn, *(uint32_t *)0x2f005138);
+                         fn, 0u /* S31 g_ic debug word, dropped on C3 */);
         for (int i = 0; i < 0x30; i++) {
             n += snprintf(hb + n, sizeof hb - n, " %02x", p[i]);
         }
@@ -630,13 +639,13 @@ static volatile uint32_t s_coextbl_nfv[COEXTBL_SNAP];
 static volatile uint32_t s_coextbl_wf[COEXTBL_SNAP];
 static volatile uint32_t s_coextbl_sig[COEXTBL_SNAP];
 void llgo_osal_coextbl_note(void) {
-    uint32_t slot = *(volatile uint32_t *)0x2f07ff9cu;
-    uint32_t v = (slot >= 0x2f000000u && slot < 0x2f080000u)
+    uint32_t slot = *(volatile uint32_t *)(void *)&coexist_funcs;
+    uint32_t v = (slot >= 0x3fc80000u && slot < 0x3fd00000u)
                      ? *(volatile uint32_t *)(slot + 0x30) : 0;
-    uint32_t nf = *(volatile uint32_t *)0x2f07ff90u;
-    uint32_t nfv = (nf >= 0x2f000000u && nf < 0x2f080000u)
+    uint32_t nf = *(volatile uint32_t *)(void *)&net80211_funcs;
+    uint32_t nfv = (nf >= 0x3fc80000u && nf < 0x3fd00000u)
                        ? *(volatile uint32_t *)(nf + 0x134) : 0;
-    uint32_t wf = *(volatile uint32_t *)0x2f07ff48u;
+    uint32_t wf = *(volatile uint32_t *)(void *)&pp_wdev_funcs;
     uint32_t sig = slot ^ (v << 1) ^ (nf << 3) ^ (nfv << 5) ^ (wf << 7);
     uint32_t n = llgo_osal_coextbl_snap_n;
     if (n < 0x80000000u && (n == 0 || s_coextbl_sig[(n - 1) % COEXTBL_SNAP] != sig)) {
@@ -668,14 +677,14 @@ void llgo_osal_coextbl_dump(void) {
         int n2 = 0;
         n2 += snprintf(tb, sizeof tb, "wifi-raw: tdisp");
         for (int i = 0; i < 0x2e; i++) {
-            void *cb = *(void **)(0x2f00109c + (uintptr_t)i * 8 + 4);
+            void *cb = 0; /* S31 coex-table debug walk, dropped on C3 */
             if (cb) {
                 n2 += snprintf(tb + n2, sizeof tb - n2, " %d:%p", i, cb);
             }
         }
         n2 += snprintf(tb + n2, sizeof tb - n2, "\n");
         write(1, tb, (size_t)n2);
-        void **grp8 = (void **)(0x2f00109c + 8 * 8);
+        void **grp8 = 0; /* S31 coex-table debug walk, dropped on C3 */ (void)grp8;
         n2 = snprintf(b, sizeof b, "wifi-raw: tdisp grp8 base=%p cb=%p\n",
                       grp8[0], grp8[1]);
         write(1, b, (size_t)n2);
@@ -706,16 +715,16 @@ void llgo_osal_coextbl_dump(void) {
  * a free() hitting any of them invalidates a dispatch table the blob keeps
  * calling through (coexist_funcs / net80211_funcs / pp_wdev_funcs). */
 static const volatile uint32_t *const s_live_slots[3] = {
-    (const volatile uint32_t *)0x2f07ff9cu,
-    (const volatile uint32_t *)0x2f07ff90u,
-    (const volatile uint32_t *)0x2f07ff48u,
+    (const volatile uint32_t *)(void *)&coexist_funcs,
+    (const volatile uint32_t *)(void *)&net80211_funcs,
+    (const volatile uint32_t *)(void *)&pp_wdev_funcs,
 };
 /* Defined with the _malloc_internal prefix allocator below. */
 #define LLGO_OSAL_MINTERNAL_PREFIX 0x300u
 extern volatile uint32_t llgo_osal_mi_ring[64][3];
 static int mi_ring_find(uint32_t q);
 void llgo_osal_free(void *p) {
-    if (p != 0 && (uintptr_t)p >= 0x2f000000u && (uintptr_t)p < 0x2f080000u) {
+    if (p != 0 && (uintptr_t)p >= 0x3fc80000u && (uintptr_t)p < 0x3fd00000u) {
         for (int i = 0; i < 3; i++) {
             if ((uint32_t)(uintptr_t)p == *s_live_slots[i]) {
                 llgo_osal_slot_free_ra[i] = (uint32_t)__builtin_return_address(0);
@@ -884,6 +893,8 @@ uint32_t llgo_osal_slowclk_cal_get(void) {
  * (see the phy_enable stub note). The emu synthesizes TRNG data.
  */
 #define OSAL_REG32(addr) (*(volatile uint32_t *)(uintptr_t)(addr))
+
+
 
 uint32_t llgo_osal_rand(void) {
     return OSAL_REG32(0x600260B0u); /* SYSCON_RND_DATA */
@@ -1224,7 +1235,7 @@ void llgo_osal_wdev_ring_note(void) {
     volatile unsigned *pp = (volatile unsigned *)0x2f07ff48u;
     unsigned wf = *pp;
     unsigned f = 0xdeadbeefu;
-    if (wf >= 0x2f000000u && wf < 0x2f080000u) {
+    if (wf >= 0x3fc80000u && wf < 0x3fd00000u) {
         f = ((volatile unsigned *)wf)[0x4d0 / 4];
     }
     if (wf != s_wdev_last_wf || f != s_wdev_last_f4d0) {

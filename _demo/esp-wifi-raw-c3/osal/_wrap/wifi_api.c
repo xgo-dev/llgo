@@ -389,7 +389,7 @@ uint32_t llgo_osal_mtvec_now(void) {
  * Setting it to 0 selects the WIFI callback the blob registered, instead
  * of the static value 2 (I154) whose slot has no writer at all. */
 void llgo_osal_coex_schm_scheme_probe(void) {
-    volatile unsigned *env = (volatile unsigned *)0x2f0006a4u;
+    volatile unsigned *env = 0; /* S31 coex-env debug read, dropped on C3 */ (void)env;
     char b[96];
     int n = snprintf(b, sizeof b, "wifi-raw: scheme probe before=%x\n",
                      (unsigned)env[4]);
@@ -438,8 +438,8 @@ int llgo_wifi_supplicant_init(void) {
     int r = esp_wifi_register_wpa_cb_internal(&s_wpa_cb);
     {
         char b3[96];
-        unsigned e1 = *(volatile unsigned *)0x2f0006a8u;
-        unsigned e2 = *(volatile unsigned *)0x2f0006acu;
+        unsigned e1 = 0; /* S31 g_ic debug reads: not portable, dropped on C3 */
+        unsigned e2 = 0;
         int n3 = snprintf(b3, sizeof b3,
                           "wifi-raw: schm_env[1]=%x [2]=%x after schm_init\n",
                           e1, e2);
@@ -521,7 +521,8 @@ void llgo_wifi_coexist_funcs_dump(void) {
 }
 
 void llgo_wifi_wdev_win_dump(void) {
-    volatile unsigned *pp = (volatile unsigned *)0x2f07ff48u;
+    extern void *pp_wdev_funcs;
+    volatile unsigned *pp = (volatile unsigned *)(void *)&pp_wdev_funcs;
     unsigned wf = *pp;
     if (wf < 0x2f000000 || wf >= 0x2f080000) {
         return;
@@ -542,10 +543,11 @@ void llgo_wifi_wdev_win_dump(void) {
 void llgo_wifi_wdev_probe(void) {
     extern uint8_t g_ic[];
     char b[160];
-    volatile unsigned *pp = (volatile unsigned *)0x2f07ff48u;
+    extern void *pp_wdev_funcs;
+    volatile unsigned *pp = (volatile unsigned *)(void *)&pp_wdev_funcs;
     unsigned wf = *pp;
     {
-        volatile unsigned *sl = (volatile unsigned *)0x2f07ff70u;
+        volatile unsigned *sl = (volatile unsigned *)((uintptr_t)&pp_wdev_funcs + 0x28u);
         char b4[160];
         int n4 = snprintf(b4, sizeof b4,
                           "wifi-raw: romslots 70..8c: %x %x %x %x %x %x %x %x\n",
@@ -807,7 +809,8 @@ void llgo_wifi_wdev_funcs_save(unsigned wf) {
 unsigned llgo_osal_wdev_funcs_saved;
 
 void llgo_wifi_wdev_funcs_guard(void) {
-    volatile unsigned *pp = (volatile unsigned *)0x2f07ff48u;
+    extern void *pp_wdev_funcs;
+    volatile unsigned *pp = (volatile unsigned *)(void *)&pp_wdev_funcs;
     if (llgo_osal_wdev_funcs_saved != 0 && *pp != llgo_osal_wdev_funcs_saved) {
         char b[96];
         int n = snprintf(b, sizeof b, "wifi-raw: wdev_funcs guard: %x -> %x\n",
@@ -827,7 +830,8 @@ void llgo_wifi_gic_ops_probe(void) {
     /* Copy the six wdev ops the blob itself installed into
      * pp_wdev_funcs, instead of a constant stub. */
     {
-        volatile unsigned *pp = (volatile unsigned *)0x2f07ff48u;
+        extern void *pp_wdev_funcs;
+    volatile unsigned *pp = (volatile unsigned *)(void *)&pp_wdev_funcs;
         unsigned wf = *pp;
         if (wf >= 0x2f000000 && wf < 0x2f080000) {
             volatile unsigned *w = (volatile unsigned *)wf;
@@ -867,8 +871,10 @@ int llgo_wifi_scan_start(uint32_t channel, int32_t show_hidden, int32_t block) {
         extern void llgo_osal_mtvec_reinstall(void);
         llgo_osal_mtvec_reinstall(); /* the ROM intc helpers re-point it */
         extern uint32_t llgo_osal_mtvec_now(void);
-        unsigned cf0 = *(volatile unsigned *)0x2f07ff9cu;
-        unsigned wfp = *(volatile unsigned *)0x2f07ff48u;
+        extern void *coexist_funcs;
+        extern void *pp_wdev_funcs;
+        unsigned cf0 = *(volatile unsigned *)(void *)&coexist_funcs;
+        unsigned wfp = *(volatile unsigned *)(void *)&pp_wdev_funcs;
         unsigned w4d0 = (wfp >= 0x2f000000 && wfp < 0x2f080000)
                             ? ((volatile unsigned *)wfp)[0x4d0 / 4] : 0;
         {
