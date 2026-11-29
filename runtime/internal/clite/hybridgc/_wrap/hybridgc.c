@@ -1,4 +1,20 @@
 /*
+ * Copyright (c) 2026 The XGo Authors (xgo.dev). All rights reserved.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/*
  * LLGo Stage 2 Prototype: Non-Moving Concurrent Hybrid Garbage Collector
  *
  * Implements:
@@ -197,7 +213,7 @@ typedef enum {
 typedef struct Span {
     uintptr_t start;
     uint32_t npages;
-    uint32_t elem_size;
+    size_t elem_size;
     uint32_t nelems;
     uint32_t alloc_count;
     uint32_t free_index;
@@ -225,7 +241,7 @@ typedef struct Span {
     uint64_t ptr_bits_inline[16];
     uint64_t *ptr_bits_ext;
     uint64_t *ptr_bits;
-    uint32_t ptr_bits_words; /* capacity of ptr_bits_ext in uint64_t words */
+    size_t ptr_bits_words; /* capacity of ptr_bits_ext in uint64_t words */
 
     /* Intrusive links */
     struct Span *next;
@@ -995,20 +1011,20 @@ static inline void span_set_object_ptr_bits(Span *s, uint32_t idx, const uint8_t
     if (!pb) {
         return;
     }
-    uint32_t w0 = (idx * s->elem_size) >> 3;
-    uint32_t nw = s->elem_size >> 3;
-    uint32_t ptr_words = (ptr_bytes == 0 && gcdata == NULL)
+    size_t w0 = (idx * s->elem_size) >> 3;
+    size_t nw = s->elem_size >> 3;
+    size_t ptr_words = (ptr_bytes == 0 && gcdata == NULL)
                              ? nw
-                             : (uint32_t)((ptr_bytes + 7u) >> 3);
+                             : (ptr_bytes / 8u + (ptr_bytes % 8u != 0));
     if (ptr_words > nw) {
         ptr_words = nw;
     }
 
     if (gcdata == NULL) {
         /* Prefix mode: [0, ptr_words) = 1, [ptr_words, nw) = 0 */
-        uint32_t pos = 0;
+        size_t pos = 0;
         while (pos < nw) {
-            uint32_t gword = (w0 + pos) >> 6;
+            size_t gword = (w0 + pos) >> 6;
             uint32_t gbit = (w0 + pos) & 63u;
             uint32_t take = 64u - gbit;
             if (take > nw - pos) {
@@ -1017,7 +1033,7 @@ static inline void span_set_object_ptr_bits(Span *s, uint32_t idx, const uint8_t
             uint64_t clear_mask = (take == 64u) ? ~0ULL : (((1ULL << take) - 1ULL) << gbit);
             uint64_t set_mask = 0ULL;
             if (pos < ptr_words) {
-                uint32_t ones = ptr_words - pos;
+                size_t ones = ptr_words - pos;
                 if (ones > take) {
                     ones = take;
                 }
@@ -1034,9 +1050,9 @@ static inline void span_set_object_ptr_bits(Span *s, uint32_t idx, const uint8_t
     }
 
     /* Exact Go abi.Type.GCData 1-bit-per-word bitmap */
-    uint32_t pos = 0;
+    size_t pos = 0;
     while (pos < nw) {
-        uint32_t gword = (w0 + pos) >> 6;
+        size_t gword = (w0 + pos) >> 6;
         uint32_t gbit = (w0 + pos) & 63u;
         uint32_t take = 64u - gbit;
         if (take > nw - pos) {
@@ -1045,7 +1061,7 @@ static inline void span_set_object_ptr_bits(Span *s, uint32_t idx, const uint8_t
         uint64_t clear_mask = (take == 64u) ? ~0ULL : (((1ULL << take) - 1ULL) << gbit);
         uint64_t set_mask = 0ULL;
         for (uint32_t k = 0; k < take; k++) {
-            uint32_t p = pos + k;
+            size_t p = pos + k;
             if (p < ptr_words && ((gcdata[p >> 3] >> (p & 7u)) & 1u)) {
                 set_mask |= (1ULL << (gbit + k));
             }
@@ -1302,11 +1318,11 @@ static void scan_object_cnt(WorkBuf **gcw, void *obj, uint64_t *local_marked) {
     }
 
     /* Precise per-object heapBits scan: visit ONLY words with ptr_bits == 1! */
-    uint32_t w0 = (uint32_t)((start - s->start) >> 3);
-    uint32_t nw = s->elem_size >> 3;
-    uint32_t pos = 0;
+    size_t w0 = ((start - s->start) >> 3);
+    size_t nw = s->elem_size >> 3;
+    size_t pos = 0;
     while (pos < nw) {
-        uint32_t gword = (w0 + pos) >> 6;
+        size_t gword = (w0 + pos) >> 6;
         uint32_t gbit = (w0 + pos) & 63u;
         uint32_t take = 64u - gbit;
         if (take > nw - pos) {
@@ -1509,50 +1525,71 @@ void hgc_wb_crit_exit(void) {
     }
 }
 
-void hgc_memmove_ptr(HGCThread *th, void *dst, const void *src, size_t size) {
-    if (!dst || !src || size == 0 || dst == src) {
-        return;
-    }
-    hgc_tls_state.crit_depth++;
-    atomic_signal_fence(memory_order_seq_cst);
-    if (__builtin_expect(__atomic_load_n(&hgc_wb_enabled, __ATOMIC_ACQUIRE) != 0, 0)) {
-        if (!th) {
-            th = tls_thread;
+static inline HGCThread *ensure_thread(void);
+
+/* Finish both shading and writing a chunk before honoring a pending stop.
+ * Walk backward for overlapping right shifts, exactly as memmove does. */
+typedef struct {
+    size_t elem_size;
+    size_t ptr_bytes;
+    const uint8_t *bitmap;
+} BulkLayout;
+
+static void shade_typed_chunk(HGCThread *th, const BulkLayout *layout, size_t offset,
+                              void *dst, const void *src, size_t n) {
+    size_t field = offset % layout->elem_size;
+    for (size_t i = 0; i + sizeof(void *) <= n; i += sizeof(void *)) {
+        size_t word = field / sizeof(void *);
+        if (field < layout->ptr_bytes &&
+            (!layout->bitmap || (layout->bitmap[word / 8] & (1u << (word % 8))))) {
+            void *old = __atomic_load_n((void **)((char *)dst + i), __ATOMIC_RELAXED);
+            if ((uintptr_t)old >= 0x10000u) wb_buffer_ptr(th, old);
+            if (src) {
+                void *value = __atomic_load_n((void *const *)((const char *)src + i), __ATOMIC_RELAXED);
+                if ((uintptr_t)value >= 0x10000u && value != old) wb_buffer_ptr(th, value);
+            }
         }
-        if (th && size >= sizeof(void *)) {
-            hgc_bulk_barrier_locked(th, dst, src, size);
-        }
-    }
-    memmove(dst, src, size);
-    atomic_signal_fence(memory_order_seq_cst);
-    uint32_t d = --hgc_tls_state.crit_depth;
-    atomic_signal_fence(memory_order_seq_cst);
-    if (d == 0 && __builtin_expect(hgc_tls_state.sig_pending, 0)) {
-        hgc_wb_park();
+        field += sizeof(void *);
+        if (field == layout->elem_size) field = 0;
     }
 }
 
+static void bulk_pointer_write(HGCThread *th, void *dst, const void *src, size_t size,
+                               bool register_thread, bool fresh, const BulkLayout *layout) {
+    const size_t chunk_size = 16u << 10;
+    uintptr_t d = (uintptr_t)dst, s = (uintptr_t)src;
+    if (!dst || dst == src) return;
+    bool backward = src && d > s && d - s < size;
+    size_t remaining = size;
+    while (remaining) {
+        size_t offset = backward ? (remaining - 1) & ~(chunk_size - 1) : size - remaining;
+        size_t n = backward ? remaining - offset : (remaining < chunk_size ? remaining : chunk_size);
+        void *to = (char *)dst + offset;
+        const void *from = src ? (const char *)src + offset : NULL;
+        hgc_wb_crit_enter();
+        if (__builtin_expect(__atomic_load_n(&hgc_wb_enabled, __ATOMIC_ACQUIRE) != 0, 0)
+                && n >= sizeof(void *)) {
+            if (!th) th = register_thread ? ensure_thread() : tls_thread;
+            if (th) {
+                if (layout) shade_typed_chunk(th, layout, offset, to, from, n);
+                else if (fresh) hgc_bulk_barrier_clear_locked(th, (void *)from, n);
+                else if (from) hgc_bulk_barrier_locked(th, to, from, n);
+                else hgc_bulk_barrier_clear_locked(th, to, n);
+            }
+        }
+        if (from) memmove(to, from, n);
+        else memset(to, 0, n);
+        hgc_wb_crit_exit();
+        remaining -= n;
+    }
+}
+
+void hgc_memmove_ptr(HGCThread *th, void *dst, const void *src, size_t size) {
+    if (src) bulk_pointer_write(th, dst, src, size, false, false, NULL);
+}
+
 void hgc_memclr_ptr(HGCThread *th, void *dst, size_t size) {
-    if (!dst || size == 0) {
-        return;
-    }
-    hgc_tls_state.crit_depth++;
-    atomic_signal_fence(memory_order_seq_cst);
-    if (__builtin_expect(__atomic_load_n(&hgc_wb_enabled, __ATOMIC_ACQUIRE) != 0, 0)) {
-        if (!th) {
-            th = tls_thread;
-        }
-        if (th && size >= sizeof(void *)) {
-            hgc_bulk_barrier_clear_locked(th, dst, size);
-        }
-    }
-    memset(dst, 0, size);
-    atomic_signal_fence(memory_order_seq_cst);
-    uint32_t d = --hgc_tls_state.crit_depth;
-    atomic_signal_fence(memory_order_seq_cst);
-    if (d == 0 && __builtin_expect(hgc_tls_state.sig_pending, 0)) {
-        hgc_wb_park();
-    }
+    bulk_pointer_write(th, dst, NULL, size, false, false, NULL);
 }
 
 int hgc_atomic_cas_ptr(HGCThread *th, void **slot, void *old_val, void *new_val) {
@@ -1586,7 +1623,7 @@ static void init_span_ptr_bits(Span *s, bool noscan) {
         s->ptr_bits = NULL;
         return;
     }
-    uint32_t need_words = s->npages * 16u; /* 1024 words/page / 64 = 16 u64s/page */
+    size_t need_words = (size_t)s->npages * 16u; /* 1024 words/page / 64 = 16 u64s/page */
     if (need_words <= 16u) {
         s->ptr_bits = s->ptr_bits_inline;
         memset(s->ptr_bits_inline, 0, sizeof(s->ptr_bits_inline));
@@ -1602,7 +1639,7 @@ static void init_span_ptr_bits(Span *s, bool noscan) {
     }
 }
 
-static Span *alloc_large_span_unlinked(uint32_t npages, uint8_t span_class, uint32_t elem_size) {
+static Span *alloc_large_span_unlinked(uint32_t npages, uint8_t span_class, size_t elem_size) {
     Span *s = NULL;
     pthread_mutex_lock(&g_gc.heap_mu);
     uint32_t b = free_bucket(npages);
@@ -1654,7 +1691,7 @@ static Span *alloc_large_span_unlinked(uint32_t npages, uint8_t span_class, uint
     return s;
 }
 
-static Span *alloc_span_from_heap(uint32_t npages, uint8_t span_class, uint32_t elem_size) {
+static Span *alloc_span_from_heap(uint32_t npages, uint8_t span_class, size_t elem_size) {
     Span *s = NULL;
     pthread_mutex_lock(&g_gc.heap_mu);
     uint32_t b = free_bucket(npages);
@@ -2134,7 +2171,7 @@ static Span *alloc_large_span_cached(HGCThread *th, uint32_t npages, uint8_t spa
         if (cand->npages == npages) {
             th->page_cache.large_cache[i] = th->page_cache.large_cache[--th->page_cache.large_count];
             cand->span_class = span_class;
-            cand->elem_size = npages * PAGE_SIZE;
+            cand->elem_size = (size_t)npages * PAGE_SIZE;
             cand->nelems = 1;
             cand->alloc_count = 0;
             cand->free_index = 0;
@@ -2167,7 +2204,7 @@ static Span *alloc_large_span_cached(HGCThread *th, uint32_t npages, uint8_t spa
             for (uint32_t k = 0; k < bn; k++) {
                 Span *s = batch[k];
                 s->span_class = span_class;
-                s->elem_size = npages * PAGE_SIZE;
+                s->elem_size = (size_t)npages * PAGE_SIZE;
                 s->nelems = 1;
                 s->alloc_count = 0;
                 s->free_index = 0;
@@ -2198,7 +2235,7 @@ static Span *alloc_large_span_cached(HGCThread *th, uint32_t npages, uint8_t spa
         pthread_mutex_unlock(&g_gc.heap_mu);
     }
 
-    return alloc_span_from_heap(npages, span_class, npages * PAGE_SIZE);
+    return alloc_span_from_heap(npages, span_class, (size_t)npages * PAGE_SIZE);
 }
 
 static inline uint32_t span_next_free_baseline(Span *s, bool *ok) {
@@ -2230,6 +2267,10 @@ static void *alloc_internal(HGCThread *th, size_t size, const uint8_t *gcdata, s
     }
 
     /* Reserve +1 byte for interior/one-past-the-end slice pointers */
+    /* Include the trailing byte and keep the page count representable. */
+    if (size / PAGE_SIZE >= UINT32_MAX || size > SIZE_MAX - PAGE_SIZE) {
+        return NULL;
+    }
     size_t req = size + 1u;
     void *ptr = NULL;
     size_t billed = 0;
@@ -2343,13 +2384,15 @@ static void *alloc_internal(HGCThread *th, size_t size, const uint8_t *gcdata, s
         crit_exit(th);
         hgc_safepoint(th);
         uint32_t npages = (uint32_t)((req + PAGE_SIZE - 1u) >> PAGE_SHIFT);
-        uint32_t elem_size = npages * PAGE_SIZE;
+        size_t elem_size = (size_t)npages * PAGE_SIZE;
         uint8_t span_class = noscan ? 1u : 0u;
         if (!noscan && zero && size > (64u << 10)) {
             /* Zero large scanned objects (> 64 KiB) while private/unlinked
              * outside crit_enter so STW preemption is never delayed and
              * concurrent markers never see unzeroed recycled memory. */
+            crit_enter(th);
             Span *s = alloc_large_span_unlinked(npages, span_class, elem_size);
+            crit_exit(th);
             if (!s) {
                 return NULL;
             }
@@ -2555,8 +2598,9 @@ size_t hgc_usable_size(const void *ptr) {
 
 void *hgc_alloc_root(size_t size) {
     HGCThread *th = tls_thread;
-    crit_enter(th);
     size_t hdr = (sizeof(AllocRootNode) + 15u) & ~(size_t)15u;
+    if (size > SIZE_MAX - hdr) return NULL;
+    crit_enter(th);
     AllocRootNode *n = (AllocRootNode *)calloc(1, hdr + size);
     if (!n) {
         crit_exit(th);
@@ -2579,8 +2623,8 @@ void hgc_free_root(void *ptr) {
         return;
     }
     HGCThread *th = tls_thread;
-    crit_enter(th);
     size_t hdr = (sizeof(AllocRootNode) + 15u) & ~(size_t)15u;
+    crit_enter(th);
     AllocRootNode *n = (AllocRootNode *)((uintptr_t)ptr - hdr);
     pthread_mutex_lock(&g_gc.root_mu);
     if (n->prev) n->prev->next = n->next;
@@ -2591,6 +2635,14 @@ void hgc_free_root(void *ptr) {
     crit_exit(th);
 }
 
+static void require_gc_metadata(const void *p) {
+    if (!p) {
+        static const char message[] = "HybridGC: out of memory allocating collector metadata\n";
+        (void)write(STDERR_FILENO, message, sizeof(message) - 1);
+        abort();
+    }
+}
+
 void hgc_add_static_root(void *start, void *end) {
     if (!start || !end || (uintptr_t)end <= (uintptr_t)start) {
         return;
@@ -2598,6 +2650,7 @@ void hgc_add_static_root(void *start, void *end) {
     HGCThread *th = tls_thread;
     crit_enter(th);
     StaticRoot *r = (StaticRoot *)malloc(sizeof(StaticRoot));
+    require_gc_metadata(r);
     r->start = (uintptr_t)start;
     r->end = (uintptr_t)end;
     pthread_mutex_lock(&g_gc.root_mu);
@@ -3030,6 +3083,7 @@ uint64_t hgc_pin(void *ptr) {
     HGCThread *th = tls_thread;
     crit_enter(th);
     PinEntry *pe = (PinEntry *)malloc(sizeof(PinEntry));
+    require_gc_metadata(pe);
     pthread_mutex_lock(&g_gc.root_mu);
     uint64_t id = ++g_gc.next_pin_id;
     pe->id = id;
@@ -3106,6 +3160,7 @@ void hgc_set_finalizer(void *ptr, HGCFinalizerFn fn, void *arg) {
     }
     if (fn != NULL) {
         Special *sp = (Special *)calloc(1, sizeof(Special));
+        require_gc_metadata(sp);
         sp->offset = off;
         sp->kind = SPECIAL_FINALIZER;
         sp->u.fin.fn = fn;
@@ -3138,6 +3193,7 @@ uint64_t hgc_add_cleanup(void *ptr, HGCCleanupFn fn, void *arg) {
     pthread_mutex_unlock(&g_gc.root_mu);
 
     Special *sp = (Special *)calloc(1, sizeof(Special));
+    require_gc_metadata(sp);
     sp->offset = off;
     sp->kind = SPECIAL_CLEANUP;
     sp->u.cln.fn = fn;
@@ -3236,6 +3292,7 @@ HGCWeakHandle *hgc_register_weak(void *ptr) {
             }
         }
         ImmortalWeak *iw = (ImmortalWeak *)calloc(1, sizeof(ImmortalWeak));
+        require_gc_metadata(iw);
         iw->encoded_ptr = encoded;
         iw->handle = fresh;
         iw->next = g_gc.immortal_weaks;
@@ -3286,6 +3343,7 @@ HGCWeakHandle *hgc_register_weak(void *ptr) {
         }
     }
     Special *sp = (Special *)calloc(1, sizeof(Special));
+    require_gc_metadata(sp);
     sp->offset = off;
     sp->kind = SPECIAL_WEAK;
     sp->u.weak.handle = fresh;
@@ -4146,6 +4204,14 @@ static void *gc_coordinator_main(void *unused) {
  * Public Lifecycle, Thread Registration (Exact OS Stack Bounds), GC & Stats
  * -------------------------------------------------------------------------- */
 
+static long env_in_range(const char *name, long min, long max, long fallback) {
+    const char *value = getenv(name);
+    if (!value || !*value) return fallback;
+    char *end;
+    long n = strtol(value, &end, 10);
+    return *end == '\0' && n >= min && n <= max ? n : fallback;
+}
+
 void hgc_init(const HGCConfig *cfg) {
     if (atomic_exchange(&g_gc.initialized, 1) != 0) {
         return;
@@ -4164,7 +4230,7 @@ void hgc_init(const HGCConfig *cfg) {
     g_gc.cfg.disable_heap_bits = cfg ? cfg->disable_heap_bits : 0;
     g_gc.use_alloc_cache = (g_gc.cfg.disable_alloc_cache == 0);
     g_gc.use_heap_bits = (g_gc.cfg.disable_heap_bits == 0);
-    g_gc.preempt_grace_ns = 100000ULL; /* 100 us cooperative window before async SIGURG */
+    g_gc.preempt_grace_ns = (uint64_t)env_in_range("HGC_PREEMPT_US", 10, 100000, 100) * 1000u;
 
     pthread_mutex_init(&g_gc.arena_mu, NULL);
     pthread_mutex_init(&g_gc.heap_mu, NULL);
@@ -4325,6 +4391,7 @@ HGCThread *hgc_register_thread(void *stack_top_hint) {
         return tls_thread;
     }
     HGCThread *th = (HGCThread *)calloc(1, sizeof(HGCThread));
+    require_gc_metadata(th);
     volatile uintptr_t local_sp = 0;
     th->pthread_id = pthread_self();
 #if defined(__APPLE__)
@@ -4649,27 +4716,12 @@ static void llgo_hgc_init_once(void) {
         }
     }
 
-    const char *workers_env = getenv("HGC_WORKERS");
-    if (workers_env && workers_env[0] != '\0') {
-        int w = atoi(workers_env);
-        if (w >= 1 && w <= 8) {
-            cfg.mark_workers = w;
-        }
-    }
-
+    cfg.mark_workers = (int)env_in_range("HGC_WORKERS", 1, 8, default_workers);
     if (pthread_key_create(&g_llgo_tls_dtor_key, llgo_hgc_tls_destructor) == 0) {
         g_llgo_tls_dtor_ready = 1;
     }
 
     hgc_init(&cfg);
-
-    const char *preempt_env = getenv("HGC_PREEMPT_US");
-    if (preempt_env && preempt_env[0] != '\0') {
-        long us = strtol(preempt_env, NULL, 10);
-        if (us >= 10 && us <= 100000) {
-            g_gc.preempt_grace_ns = (uint64_t)us * 1000ULL;
-        }
-    }
 
     hgc_register_process_static_roots();
 
@@ -4773,7 +4825,7 @@ void *llgo_hgc_memalign(size_t alignment, size_t size) {
     if ((alignment & (alignment - 1u)) != 0) {
         return NULL;
     }
-    if (alignment == 16u && size + 1u <= MAX_SMALL_SIZE) {
+    if (alignment == 16u && size < MAX_SMALL_SIZE) {
         uint32_t sc = size_to_class(size + 1u);
         if ((kSizeClassBytes[sc] & 15u) == 0) {
             return hgc_alloc(th, size);
@@ -5086,43 +5138,21 @@ void llgo_hgc_recover_fault_crit(void) {
 }
 
 void llgo_hgc_memmove_ptr(void *dst, const void *src, size_t size) {
-    if (!dst || !src || size == 0 || dst == src) {
-        return;
-    }
-    hgc_tls_state.crit_depth++;
-    atomic_signal_fence(memory_order_seq_cst);
-    if (__builtin_expect(__atomic_load_n(&hgc_wb_enabled, __ATOMIC_ACQUIRE) != 0, 0)) {
-        if (size >= sizeof(void *)) {
-            hgc_bulk_barrier_locked(ensure_thread(), dst, src, size);
-        }
-    }
-    memmove(dst, src, size);
-    atomic_signal_fence(memory_order_seq_cst);
-    uint32_t d = --hgc_tls_state.crit_depth;
-    atomic_signal_fence(memory_order_seq_cst);
-    if (d == 0 && __builtin_expect(hgc_tls_state.sig_pending, 0)) {
-        hgc_wb_park();
-    }
+    if (src) bulk_pointer_write(NULL, dst, src, size, true, false, NULL);
 }
 
 void llgo_hgc_memclr_ptr(void *dst, size_t size) {
-    if (!dst || size == 0) {
-        return;
-    }
-    hgc_tls_state.crit_depth++;
-    atomic_signal_fence(memory_order_seq_cst);
-    if (__builtin_expect(__atomic_load_n(&hgc_wb_enabled, __ATOMIC_ACQUIRE) != 0, 0)) {
-        if (size >= sizeof(void *)) {
-            hgc_bulk_barrier_clear_locked(ensure_thread(), dst, size);
-        }
-    }
-    memset(dst, 0, size);
-    atomic_signal_fence(memory_order_seq_cst);
-    uint32_t d = --hgc_tls_state.crit_depth;
-    atomic_signal_fence(memory_order_seq_cst);
-    if (d == 0 && __builtin_expect(hgc_tls_state.sig_pending, 0)) {
-        hgc_wb_park();
-    }
+    bulk_pointer_write(NULL, dst, NULL, size, true, false, NULL);
+}
+
+void llgo_hgc_copy_to_fresh(void *dst, const void *src, size_t size) {
+    if (src) bulk_pointer_write(NULL, dst, src, size, true, true, NULL);
+}
+
+void llgo_hgc_write_typed(void *dst, const void *src, size_t size, size_t elem_size,
+                          size_t ptr_bytes, const uint8_t *bitmap) {
+    BulkLayout layout = {elem_size, ptr_bytes, bitmap};
+    bulk_pointer_write(NULL, dst, src, size, true, false, &layout);
 }
 
 void llgo_hgc_atomic_store_ptr(void **slot, void *new_val) {

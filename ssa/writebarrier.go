@@ -177,6 +177,18 @@ func (b Builder) emitCompilerBarrier() {
 	b.impl.CreateCall(fnTy, asm, nil, "")
 }
 
+// wbTLSStateAddr materializes the current thread's @hgc_tls_state address once
+// via @llvm.threadlocal.address so enter/exit blocks reuse a single SSA pointer
+// and LLVM GVN/CSE can share it across dominating write barriers in a function.
+func (b Builder) wbTLSStateAddr() (llvm.Value, llvm.Type) {
+	tlsGlobal, tlsTy := b.Pkg.wbTLSStateGlobal()
+	if id := llvm.LookupIntrinsicID("llvm.threadlocal.address"); id != 0 {
+		addr := b.impl.CreateIntrinsic(b.Prog.tyVoidPtr(), id, []llvm.Value{tlsGlobal}, "")
+		return addr, tlsTy
+	}
+	return tlsGlobal, tlsTy
+}
+
 // emitWriteBarrierProtected wraps the entire [check hgc_wb_enabled -> optional
 // barrier -> actual write] sequence inside a per-thread non-preemptible
 // critical region (hgc_tls_state.crit_depth) bounded by zero-instruction
@@ -186,7 +198,7 @@ func (b Builder) emitCompilerBarrier() {
 func (b Builder) emitWriteBarrierProtected(slowBody func(Builder), doWrite func(Builder)) {
 	prog := b.Prog
 	i32 := prog.tyInt32()
-	tlsGlobal, tlsTy := b.Pkg.wbTLSStateGlobal()
+	tlsGlobal, tlsTy := b.wbTLSStateAddr()
 
 	oldDepth := llvm.CreateLoad(b.impl, i32, tlsGlobal)
 	oldDepth.SetVolatile(true)

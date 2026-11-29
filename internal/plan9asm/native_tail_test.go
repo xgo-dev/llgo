@@ -138,7 +138,7 @@ func TestNativeTailTransferBDWGCArgumentAttributes(t *testing.T) {
 	native := tr.Module.NamedFunction("example.com/tail.Enter")
 	kind := llvm.AttributeKindID("nonnull")
 	native.AddAttributeAtIndex(1, tr.Module.Context().CreateEnumAttribute(kind, 0))
-	wrapNativeTailBDWGC(tr.Module, native)
+	wrapNativeTailBlocking(tr.Module, native, "GC_do_blocking")
 	entry := tr.Module.NamedFunction("example.com/tail.Enter")
 	if entry.GetEnumAttributeAtIndex(1, kind).IsNil() {
 		t.Fatal("public collector wrapper dropped its argument guarantee")

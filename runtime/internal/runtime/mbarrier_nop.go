@@ -19,10 +19,13 @@
 package runtime
 
 import (
+	"github.com/xgo-dev/llgo/runtime/abi"
 	"unsafe"
 
 	c "github.com/xgo-dev/llgo/runtime/internal/clite"
 )
+
+const channelHybridBarrier = false
 
 func memmoveWithBarrier(dst, src unsafe.Pointer, size uintptr) {
 	c.Memmove(dst, src, size)
@@ -35,3 +38,15 @@ func memclrWithBarrier(dst unsafe.Pointer, size uintptr) {
 func memclrHasPointersImpl(ptr unsafe.Pointer, n uintptr) {}
 
 func recoverWriteBarrierCrit() {}
+
+func copyToFresh(dst, src unsafe.Pointer, size uintptr) {
+	c.Memmove(dst, src, size)
+}
+
+func writeTyped(_ *abi.Type, dst, src unsafe.Pointer, size uintptr) {
+	if src != nil {
+		c.Memmove(dst, src, size)
+	} else {
+		c.Memset(dst, 0, size)
+	}
+}
