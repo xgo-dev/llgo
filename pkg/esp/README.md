@@ -784,12 +784,13 @@ received.
 ships in the esp_wifi component; the wifi glue brings NVS/netif/event-loop
 up before espnow.Init). `_demo/esp-idf-espnow` is the worked example.
 
-## Non-IDF baremetal backend (gpio + i2c)
+## Non-IDF baremetal backend (gpio + i2c + spi + uart + adc)
 
-`pkg/esp/gpio` and `pkg/esp/i2c` have a second implementation with **no
-ESP-IDF and no FreeRTOS in the link**: the same public API, driven by register
-writes straight into the chip. A plain llgo binary gets them by dropping the
-`esp32s31-idf` target:
+`pkg/esp/gpio`, `pkg/esp/i2c`, `pkg/esp/spi`, `pkg/esp/uart` and `pkg/esp/adc`
+have a second implementation with **no ESP-IDF and no FreeRTOS in the link**:
+the same public API, driven by register writes straight into the chip. A plain
+llgo binary gets them by dropping the `esp32s31-idf` target (the spi/uart/adc
+tables are S31-only; gpio and i2c cover the C3 too):
 
 ```
 llgo build -target esp32s31 -obin -o app.bin .     # S31, SRAM image at 0x2000
@@ -803,8 +804,11 @@ no build tag of your own to set:
 package main
 
 import (
+	"github.com/xgo-dev/llgo/pkg/esp/adc"
 	"github.com/xgo-dev/llgo/pkg/esp/gpio"
 	"github.com/xgo-dev/llgo/pkg/esp/i2c"
+	"github.com/xgo-dev/llgo/pkg/esp/spi"
+	"github.com/xgo-dev/llgo/pkg/esp/uart"
 )
 
 func main() {
@@ -834,21 +838,73 @@ func main() {
 		return
 	}
 	_ = buf[0]
+
+	if err := spi.Init(11, 12, 13, 10, spi.Freq10MHz); err != nil {
+		return
+	}
+	var rx [8]byte
+	_, _ = spi.Transfer([]byte{0x9F, 0, 0, 0, 0, 0, 0, 0}, rx[:])
+	_ = spi.Deinit()
+
+	if err := uart.Init(uart.UART1, 17, 18, 115200); err != nil {
+		return
+	}
+	_, _ = uart.Write(uart.UART1, []byte("hello\n"))
+	_ = uart.FlushOutput(uart.UART1, 200)
+	_ = uart.Deinit(uart.UART1)
+
+	if err := adc.Init(adc.Unit1, adc.DefaultOpts()); err != nil {
+		return
+	}
+	_ = adc.Config(42, adc.Atten0dB)
+	raw, _ := adc.Read(42)
+	_ = raw
+	_ = adc.Deinit(adc.Unit1)
 }
 ```
 
 Which of the three backends is compiled in is decided by build tags, and the
 API is byte-identical across them:
 
-| build | gpio backend | i2c backend |
-|-------|--------------|-------------|
-| `llgo.idf` (an ESP-IDF project) | `gpio_idf.go` → `glue/gpio_glue.c` → IDF gpio driver | `i2c_idf.go` → `glue/i2c_glue.c` → IDF new I2C master driver |
-| `llgo build -target esp32c3\|esp32s31` (baremetal) | `gpio_baremetal.go` + `gpio_regs_<chip>.go`, registers directly | `i2c_baremetal.go` + `i2c_regs_<chip>.go`, controller command list directly |
-| anything else (host, Wasm, other baremetal chips) | `gpio_stub.go`: every call reports `errUnsupported` | `i2c_stub.go`: every call reports `errUnsupported` |
+| build | gpio backend | i2c backend | spi / uart / adc backends (S31 only) |
+|-------|--------------|-------------|--------------------------------------|
+| `llgo.idf` (an ESP-IDF project) | `gpio_idf.go` → `glue/gpio_glue.c` → IDF gpio driver | `i2c_idf.go` → `glue/i2c_glue.c` → IDF new I2C master driver | `*_idf.go` → `glue/*_glue.c` → the IDF drivers the package table lists |
+| `llgo build -target esp32c3\|esp32s31` (baremetal) | `gpio_baremetal.go` + `gpio_regs_<chip>.go`, registers directly | `i2c_baremetal.go` + `i2c_regs_<chip>.go`, controller command list directly | `*_baremetal.go` + `*_regs_esp32s31.go`, GPSPI2 / UART / SAR-ADC registers directly |
+| anything else (host, Wasm, other baremetal chips) | `gpio_stub.go`: every call reports `errUnsupported` | `i2c_stub.go`: every call reports `errUnsupported` | `*_stub.go`: every call reports `errUnsupported` |
+
+Backend notes specific to the spi/uart/adc round:
+
+- **spi** runs the CPU-FIFO path: 64 bytes per hardware transaction (the
+  whole W0..W15 buffer, one volatile store per word), larger transfers split
+  into back-to-back chunks under one CS select via `MISC.cs_keep_active` -
+  the IDF `SPI_TRANS_CS_KEEP_ACTIVE` bit, so `AcquireBus` sequences keep the
+  IDF CS semantics. DMA stays off (a descriptor-driven path through the AXI
+  GDMA is the recorded next step), and the clock tree is the IDF driver's
+  ported math, so the four accepted rates program the same divider values on
+  both backends.
+- **uart** drives the four HP ports (UART1..UART3 by this backend; UART4 is
+  the LP-domain LP_UART controller, refused with `ESP_ERR_INVALID_ARG`), with
+  no interrupt handler - the baremetal runtime owns `mtvec` and chains every
+  interrupt to the boot handler, so there is no user-ISR surface. The 128-byte
+  hardware FIFO is the ring: writes push in space-sized batches under a
+  payload-scaled deadline, reads drain the FIFO in one batch and wait for the
+  first byte within the millisecond budget. UART0 stays console-reserved.
+- **adc** replicates the driver's oneshot sequence: unified digital controller
+  clock (XTAL /5), one-entry pattern table, software trigger, bounded done
+  poll, 17-bit vector out of `SARx_DATA_STATUS`. The analog calibration
+  registers go through the modem-domain analog-I2C bridge (`I2C_ANA_MST`, the
+  REGI2C mechanism). Calibration reads the chip's eFuse: burnt-block chips get
+  the eFuse weights and k/b characteristics; unburnt chips get the ideal
+  weights and the nominal slope, with one documented gap - the driver's
+  in-chip histogram refinement (a 2048-sample flow the driver runs exactly on
+  those unburnt chips) is not replicated. `CaliEfuseVersion` reports the
+  burnt-block version either way.
+- `pkg/esp/bmperf` is the cycle-counter bench harness the demo's `bm-bench`
+  lines use (baremetal builds only; hosted builds refuse to invent numbers).
 
 Packages that are **still IDF-only** (no baremetal backend, `errUnsupported`
 under a baremetal target): `wifi`, `tls`, `ws` (needs a conn), `ble`,
-`bt`, `espnow`, `nvs`, `i2s`, `spi`, `adc`, `lcd`, `touch`, `temp`, `uart`,
+`bt`, `espnow`, `nvs`, `i2s`, `lcd`, `touch`, `temp`,
 `opus`, `wakenet`, `lpcore`. `net` has its own bare-metal backend
 (`net_baremetal.go`, same shape as the two packages above; `_demo/esp-net-raw`
 is the runnable probe).

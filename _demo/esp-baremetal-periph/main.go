@@ -1,55 +1,72 @@
-// Baremetal peripheral smoke test: GPIO and hardware I2C through pkg/esp on a
-// plain `llgo build -target ...` binary, with no ESP-IDF and no FreeRTOS in
-// the link.
+// Baremetal peripheral smoke test and bench: GPIO, hardware I2C, SPI master,
+// UART and ADC through pkg/esp on a plain `llgo build -target ...` binary,
+// with no ESP-IDF and no FreeRTOS in the link.
 //
-// It is the runnable artefact behind the non-IDF backend: the ESP-IDF path is
-// covered by the _demo/esp-idf-* projects, which need idf.py and a whole
-// component tree, while this one is the same two API calls a baremetal program
+// It is the runnable artefact behind the non-IDF backends: the ESP-IDF path
+// is covered by the _demo/esp-idf-* projects, which need idf.py and a whole
+// component tree, while this one runs the same API calls a baremetal program
 // makes and nothing else.
 //
-// Three checks, each printing one fixed line so the output can be compared
-// against golden/:
+// Two output groups:
 //
-//	gpio loopback ok|mismatch   drive the pin high and low, read it back
-//	i2c scan found=N addr=0x..  probe every reserved-free 7-bit address
-//	i2c register read ...       only when the scan found a device
-//	i2c bulk write/read/verify  a payload wider than the FIFO, both directions
+//   - smoke checks, one fixed line each, compared against golden/ (the
+//     gpio/i2c/spi/uart/adc verdicts and the deterministic emulator model
+//     answers);
+//   - bm-bench lines, cycle-counter measurements of the driver paths (the
+//     numbers move with every code change and are deliberately excluded
+//     from the golden comparison; the report tabulates them).
 //
-// What the emulator can and cannot prove is in README.md; the short version is
-// that esp-emu executes the register sequences, mirrors GPIO_OUT into GPIO_IN
-// unconditionally (regardless of the direction register), and models the I2C
-// ACK bit and a register file at 0x50 - so a
-// "mismatch", a "found=0" or a different register value here is the model's
-// answer, not a driver bug, and the answer on hardware is a separate question.
+// What the emulator can and cannot prove is in README.md; the short
+// version is that esp-emu executes the register sequences, models the I2C
+// ACK bit and a register file at 0x50, models SPI master transaction
+// completion (an unconnected MISO line reads 0xff), models UART ports at
+// their configured baud, and models the SAR ADC oneshot path - so a
+// mismatch here is the model's answer, not a driver bug, and the answer on
+// hardware is a separate question.
 package main
 
 import (
+	"github.com/xgo-dev/llgo/pkg/esp/adc"
+	"github.com/xgo-dev/llgo/pkg/esp/bmperf"
 	"github.com/xgo-dev/llgo/pkg/esp/gpio"
 	"github.com/xgo-dev/llgo/pkg/esp/i2c"
+	"github.com/xgo-dev/llgo/pkg/esp/spi"
+	"github.com/xgo-dev/llgo/pkg/esp/uart"
 )
 
 const (
-	// loopbackPin carries the GPIO check. GPIO3 is a plain pad on both
-	// supported SoCs: inside the valid-GPIO mask of each chip and not one of
-	// the S31's two pad holes, so no peripheral function claims it and the
-	// check only touches the GPIO block.
+	// loopbackPin carries the GPIO check (a plain pad on both supported
+	// SoCs; see the original gpio/i2c demo notes).
 	loopbackPin = 3
 	// sdaPin / sclPin are the ESP32-C3 devkit defaults and the pair the
-	// ESP-IDF examples use, so a board wired for those works here too.
+	// ESP-IDF examples use.
 	sdaPin = 8
 	sclPin = 9
+	// The SPI quad and the UART pair: the pins the IDF examples route, so
+	// a board wired for those works here too. MOSI 11 / MISO 12 / SCLK 13 /
+	// CS 10; UART1 TX 17 / RX 18.
+	spiMOSI = 11
+	spiMISO = 12
+	spiSCLK = 13
+	spiCS   = 10
+	uartTX  = 17
+	uartRX  = 18
+	// adcPin is ADC1 channel 0 (GPIO42), the first analog pad.
+	adcPin = 42
 )
 
 func main() {
-	println("esp-baremetal-periph: gpio + hardware i2c, no esp-idf")
+	println("esp-baremetal-periph: gpio + i2c + spi + uart + adc, no esp-idf")
 	checkGPIO()
 	checkI2C()
+	checkSPI()
+	checkUART()
+	checkADC()
 	println("esp-baremetal-periph: done")
 }
 
-// checkGPIO drives a pin high and low and reads it back. The pin's input
-// buffer stays on (that is what Output means in pkg/esp), so a chip whose pad
-// loopback works reports its own driven level.
+// ---- GPIO (unchanged from the gpio/i2c round) ----
+
 func checkGPIO() {
 	p := gpio.Pin(loopbackPin)
 	if err := p.SetDirection(gpio.Output, gpio.PullNone); err != nil {
@@ -73,8 +90,8 @@ func checkGPIO() {
 	println("gpio loopback mismatch high=", high, "low=", low)
 }
 
-// checkI2C installs a master bus, scans the usable address range, and reads one
-// register from the first device it finds.
+// ---- I2C (unchanged from the gpio/i2c round) ----
+
 func checkI2C() {
 	bus, err := i2c.NewBus(sdaPin, sclPin)
 	if err != nil {
@@ -99,10 +116,6 @@ func checkI2C() {
 	_ = bus.Close()
 }
 
-// readRegister reads one register from the first device found. A device that
-// does not answer at register level is reported, not retried: the point of the
-// check is that the transfer path runs, and an unlabelled I2C part has no
-// register map to assume.
 func readRegister(bus *i2c.Bus, addr uint8) {
 	dev, err := bus.Device(addr, i2c.SpeedStandard)
 	if err != nil {
@@ -118,17 +131,6 @@ func readRegister(bus *i2c.Bus, addr uint8) {
 	println("i2c register read reg=0x00 val=0x" + hex2(buf[0]))
 }
 
-// bulkTransfer pushes one payload wider than the controller's FIFO through the
-// write path and pulls one wider than the FIFO back through the read path, so
-// the command-list chunking is exercised on both directions. The bytes written
-// at registers 0x00..0x27 are read back and compared, which is what pins the
-// chunk boundaries down: a lost or duplicated chunk shows up as a mismatch, a
-// hang, or an error - not as a silent success.
-//
-// The check writes device memory. On the emulator's register file at 0x50 that
-// is harmless; on real hardware the first scanned device may be an EEPROM or
-// anything else, so a "bulk verify mismatch" line here is the device's page
-// semantics showing through, not a driver bug (see README.md).
 func bulkTransfer(bus *i2c.Bus, addr uint8) {
 	dev, err := bus.Device(addr, i2c.SpeedStandard)
 	if err != nil {
@@ -136,12 +138,8 @@ func bulkTransfer(bus *i2c.Bus, addr uint8) {
 		return
 	}
 	defer dev.Close()
-
-	// 41 bytes on the wire: register pointer + 40 data bytes, three past the
-	// 32-byte FIFO. The pattern steps by 7 so a shifted chunk cannot look
-	// like the original data.
 	var wr [41]byte
-	wr[0] = 0x00 // register pointer
+	wr[0] = 0x00
 	for i := 1; i < len(wr); i++ {
 		wr[i] = uint8(0x10 + i*7)
 	}
@@ -150,14 +148,12 @@ func bulkTransfer(bus *i2c.Bus, addr uint8) {
 		return
 	}
 	println("i2c bulk write len=41 ok")
-
 	var rd [40]byte
 	if err := dev.ReadReg(0x00, rd[:]); err != nil {
 		println("i2c bulk read failed:", err.Error())
 		return
 	}
 	println("i2c bulk read len=40 ok")
-
 	bad := 0
 	for i := 0; i < len(rd); i++ {
 		if rd[i] != wr[i+1] {
@@ -171,26 +167,266 @@ func bulkTransfer(bus *i2c.Bus, addr uint8) {
 	println("i2c bulk verify mismatch=" + dec(bad))
 }
 
-// hex2 formats one byte as two lowercase hex digits (println cannot print a
-// hex number, and fmt would pull the whole formatting machinery into the
-// image).
+// ---- SPI ----
+
+func checkSPI() {
+	if err := spi.Init(spiMOSI, spiMISO, spiSCLK, spiCS, spi.Freq10MHz); err != nil {
+		println("spi init error:", err.Error())
+		return
+	}
+	khz, err := spi.ActualFreqKHz()
+	if err != nil || khz != 10000 {
+		println("spi init freq error:", errText(err), " khz=", khz)
+		return
+	}
+	println("spi init ok khz=" + dec(int(khz)))
+
+	// Full-duplex transfer: the transaction completes, the RX half drains
+	// from the W registers (an unconnected MISO line reads 0xff on the
+	// emulator - the model's answer, recorded in golden).
+	cmd := []byte{0x9F, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00}
+	var rx [8]byte
+	if n, err := spi.Transfer(cmd, rx[:]); err != nil || n != 8 {
+		println("spi transfer error:", errText(err), " n=", n)
+		return
+	}
+	println("spi transfer n=8 ok rx0=0x" + hex2(rx[0]))
+
+	// The register-read shape: two transactions, MOSI idle in the read half.
+	var id [4]byte
+	if err := spi.WriteRead(cmd[:4], id[:]); err != nil {
+		println("spi write-read error:", errText(err))
+		return
+	}
+	println("spi write-read ok")
+
+	// A transfer wider than one FIFO: 128 bytes split into two 64-byte
+	// chunks under one CS select.
+	big := make([]byte, 128)
+	var bigrx [128]byte
+	for i := range big {
+		big[i] = uint8(i)
+	}
+	if n, err := spi.Transfer(big, bigrx[:]); err != nil || n != 128 {
+		println("spi bulk error:", errText(err), " n=", n)
+		return
+	}
+	println("spi bulk n=128 ok")
+
+	if err := spi.Deinit(); err != nil {
+		println("spi deinit error:", errText(err))
+		return
+	}
+	println("spi deinit ok")
+
+	benchSPI()
+}
+
+// benchSPI measures the full-duplex driver path: 64-byte transactions (one
+// FIFO chunk, the hot shape) and one 2048-byte transfer (32 chunks under
+// one CS select). cycles/byte is a retired-instruction metric on the
+// emulator; on hardware it is wall time at the configured clock.
+func benchSPI() {
+	if err := spi.Init(spiMOSI, spiMISO, spiSCLK, spiCS, spi.Freq10MHz); err != nil {
+		println("bm-bench spi init error:", errText(err))
+		return
+	}
+	defer spi.Deinit()
+
+	// 64-byte full duplex x 64 reps.
+	var tx [64]byte
+	var rx [64]byte
+	for i := range tx {
+		tx[i] = uint8(i * 3)
+	}
+	start := bmperf.Cycles()
+	reps := 64
+	for i := 0; i < reps; i++ {
+		if _, err := spi.Transfer(tx[:], rx[:]); err != nil {
+			println("bm-bench spi fd64 error:", errText(err))
+			return
+		}
+	}
+	perByte := (bmperf.Elapsed(start)) / (uint32(reps) * 64)
+	println("bm-bench spi fd64 cyc/byte=" + dec(int(perByte)))
+
+	// One 2048-byte transfer: 32 CS-held chunks.
+	big := make([]byte, 2048)
+	rxbig := make([]byte, 2048)
+	start = bmperf.Cycles()
+	if _, err := spi.Transfer(big, rxbig); err != nil {
+		println("bm-bench spi fd2048 error:", errText(err))
+		return
+	}
+	perByte = bmperf.Elapsed(start) / 2048
+	println("bm-bench spi fd2048 cyc/byte=" + dec(int(perByte)))
+}
+
+// ---- UART ----
+
+func checkUART() {
+	if err := uart.Init(uart.UART1, uartTX, uartRX, 115200); err != nil {
+		println("uart init error:", errText(err))
+		return
+	}
+	println("uart init ok")
+
+	// The write-and-drain path: 128 bytes through the FIFO, bounded flush.
+	var msg [128]byte
+	for i := range msg {
+		msg[i] = uint8(i)
+	}
+	n, err := uart.Write(uart.UART1, msg[:])
+	if err != nil || n != len(msg) {
+		println("uart write error:", errText(err), " n=", n)
+		return
+	}
+	if err := uart.FlushOutput(uart.UART1, 200); err != nil {
+		println("uart flush error:", errText(err))
+		return
+	}
+	println("uart write-drain n=128 ok")
+
+	// RX: nothing drives UART1 on a bare smoke board, so the honest answer
+	// is the read timeout - which is itself a check of the bounded wait.
+	var rb [16]byte
+	rn, _ := uart.Read(uart.UART1, rb[:], 20)
+	if rn == 0 {
+		println("uart rx timeout ok")
+	} else {
+		println("uart rx n=" + dec(int(rn)) + " b0=0x" + hex2(rb[0]))
+	}
+
+	benchUART()
+	if err := uart.Deinit(uart.UART1); err != nil {
+		println("uart deinit error:", errText(err))
+		return
+	}
+	println("uart deinit ok")
+}
+
+// benchUART times the 128-byte write-and-drain. On the emulator the FIFO
+// drain happens in virtual time, so the cycle count measures the driver's
+// own store loop; at a real 115200 baud line the drain dominates (128 bytes
+// = ~11 ms of wire = ~1.8M cycles at 160 MHz).
+func benchUART() {
+	var msg [128]byte
+	start := bmperf.Cycles()
+	n, err := uart.Write(uart.UART1, msg[:])
+	if err != nil || n != 128 {
+		println("bm-bench uart write error:", errText(err))
+		return
+	}
+	if err := uart.FlushOutput(uart.UART1, 500); err != nil {
+		println("bm-bench uart flush error:", errText(err))
+		return
+	}
+	perByte := bmperf.Elapsed(start) / uint32(128)
+	println("bm-bench uart tx128 cyc/byte=" + dec(int(perByte)))
+
+	// The RX poll cost: one empty-fifo poll round trip.
+	start = bmperf.Cycles()
+	reps := 1000
+	for i := 0; i < reps; i++ {
+		if _, err := uart.Available(uart.UART1); err != nil {
+			println("bm-bench uart avail error:", errText(err))
+			return
+		}
+	}
+	perPoll := bmperf.Elapsed(start) / uint32(reps)
+	println("bm-bench uart poll cyc=" + dec(int(perPoll)))
+}
+
+// ---- ADC ----
+
+func checkADC() {
+	ver, err := adc.CaliEfuseVersion()
+	if err != nil {
+		println("adc efuse version error:", errText(err))
+		return
+	}
+	println("adc efuse version=" + dec(int(ver)))
+	if err := adc.Init(adc.Unit1, adc.DefaultOpts()); err != nil {
+		println("adc init error:", errText(err))
+		return
+	}
+	if err := adc.Config(adcPin, adc.Atten0dB); err != nil {
+		println("adc config error:", errText(err))
+		return
+	}
+	println("adc init config ok")
+	raw, err := adc.Read(adcPin)
+	if err != nil {
+		println("adc read error:", errText(err))
+		return
+	}
+	mv, err := adc.ReadMillivolts(adcPin)
+	if err != nil {
+		println("adc mv error:", errText(err))
+		return
+	}
+	println("adc read raw=" + dec(int(raw)) + " mv=" + dec(int(mv)))
+	benchADC()
+	if err := adc.Deinit(adc.Unit1); err != nil {
+		println("adc deinit error:", errText(err))
+		return
+	}
+	println("adc deinit ok")
+}
+
+// benchADC times single conversions: the whole software path per sample -
+// pattern program, trigger, bounded done poll, result fetch - on an
+// emulator whose conversion completes immediately in virtual time, so the
+// number is the driver's instruction cost per conversion.
+func benchADC() {
+	reps := 100
+	start := bmperf.Cycles()
+	for i := 0; i < reps; i++ {
+		if _, err := adc.Read(adcPin); err != nil {
+			println("bm-bench adc read error:", errText(err))
+			return
+		}
+	}
+	perConv := bmperf.Elapsed(start) / uint32(reps)
+	println("bm-bench adc conv cyc=" + dec(int(perConv)))
+}
+
+// ---- formatting helpers (println cannot print hex; fmt would pull the
+// whole formatting machinery into the image) ----
+
 func hex2(v uint8) string {
 	const digits = "0123456789abcdef"
 	return string([]byte{digits[v>>4], digits[v&0x0F]})
 }
 
-// dec formats a small non-negative number in decimal, for the same reason as
-// hex2: the golden output must not depend on how println spaces its operands.
 func dec(v int) string {
 	if v == 0 {
 		return "0"
 	}
-	var buf [10]byte
+	neg := v < 0
+	var buf [12]byte
 	i := len(buf)
-	for v > 0 {
+	u := uint64(v)
+	if neg {
+		u = uint64(-int64(v))
+	}
+	for u > 0 {
 		i--
-		buf[i] = byte('0' + v%10)
-		v /= 10
+		buf[i] = byte('0' + u%10)
+		u /= 10
+	}
+	if neg {
+		i--
+		buf[i] = '-'
 	}
 	return string(buf[i:])
+}
+
+// errText renders an error for the log: "nil" for success, the Error() text
+// otherwise.
+func errText(err error) string {
+	if err == nil {
+		return "nil"
+	}
+	return err.Error()
 }

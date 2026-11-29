@@ -12,3 +12,9 @@ import _ "unsafe" // pull //go:linkname declarations live here; see file comment
 //
 //go:linkname vTaskDelay C.vTaskDelay
 func vTaskDelay(ticks uint32)
+
+// benchCycles reads the RISC-V cycle CSR through the demo glue - the
+// [bench] timebase, one unit with the baremetal backends' tick source.
+//
+//go:linkname benchCycles C.llgo_bench_cycles
+func benchCycles() uint32

@@ -1,4 +1,4 @@
-esp-baremetal-periph: gpio + hardware i2c, no esp-idf
+esp-baremetal-periph: gpio + i2c + spi + uart + adc, no esp-idf
 gpio loopback ok
 i2c scan found=1
 i2c scan addr=0x50
@@ -6,4 +6,17 @@ i2c register read reg=0x00 val=0xff
 i2c bulk write len=41 ok
 i2c bulk read len=40 ok
 i2c bulk verify ok
+spi init ok khz=10000
+spi transfer n=8 ok rx0=0xff
+spi write-read ok
+spi bulk n=128 ok
+spi deinit ok
+uart init ok
+uart write-drain n=128 ok
+uart rx timeout ok
+uart deinit ok
+adc efuse version=0
+adc init config ok
+adc read raw=67729 mv=0
+adc deinit ok
 esp-baremetal-periph: done

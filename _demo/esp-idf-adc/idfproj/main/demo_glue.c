@@ -1,3 +1,4 @@
+#include <stdint.h>
 /* Demo-local glue for the ADC probe.
  *
  * The ADC surface needs no C helpers beyond its package glue (adc_glue.c,
@@ -7,3 +8,13 @@
  * translation unit.
  */
 typedef int llgo_adc_demo_no_extra_glue;
+
+/* The bench-timebase helper the [bench] lines read: the RISC-V cycle CSR,
+ * the same tick source the baremetal backends bound their waits with, so
+ * the IDF-path and baremetal-path bench numbers are one unit. */
+uint32_t llgo_bench_cycles(void)
+{
+    uint32_t c;
+    __asm__ volatile ("csrr %0, cycle" : "=r"(c));
+    return c;
+}
