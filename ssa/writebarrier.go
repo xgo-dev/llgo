@@ -17,8 +17,6 @@
 package ssa
 
 import (
-	"go/types"
-
 	"github.com/xgo-dev/llvm"
 )
 
@@ -421,60 +419,56 @@ func (b Builder) emitAggregateInitWithWriteBarrier(ptr llvm.Value, t Type, wrapp
 	}, doWrite)
 }
 
-// gcPtrBytes computes a conservative upper bound on the pointer prefix of t
-// in LLGo's physical representation (notably accounting for 2-word closures
-// {funcPtr, envPtr}, unlike abi.Builder.PtrBytes which returns 1 word for
-// *types.Signature).
-func (p Program) gcPtrBytes(t types.Type) uint64 {
-	ptrSize := uint64(p.GoWordSize())
-	sizes := p.sizes
-	if sizes == nil {
-		sizes = &types.StdSizes{WordSize: int64(ptrSize), MaxAlign: int64(ptrSize)}
-	}
-	switch t := types.Unalias(t).(type) {
-	case *types.Basic:
-		if t.Kind() == types.String || t.Kind() == types.UnsafePointer {
-			return ptrSize
-		}
+// llvmTypePtrBytes computes the exact pointer prefix byte length of a physical
+// LLVM storage type using target DataLayout offsets (matching LLGo's 2-word
+// closures, HostLayout/packed records, and exact field alignment). If any
+// pointer field is not word-aligned, it falls back conservatively to totalSize.
+func (p Program) llvmTypePtrBytes(t llvm.Type) uint64 {
+	if t.IsNil() || !llvmTypeHasPointers(t) {
 		return 0
-	case *types.Pointer, *types.Slice, *types.Map, *types.Chan:
-		return ptrSize
-	case *types.Signature:
-		// LLGo represents Go function values as 2-word closures {fn, env}.
-		return 2 * ptrSize
-	case *types.Interface:
-		return 2 * ptrSize
-	case *types.Struct:
-		n := t.NumFields()
-		fields := make([]*types.Var, n)
-		for i := 0; i < n; i++ {
-			fields[i] = t.Field(i)
-		}
-		offsets := sizes.Offsetsof(fields)
-		var maxEnd uint64
-		for i := 0; i < n; i++ {
-			if pb := p.gcPtrBytes(fields[i].Type()); pb > 0 {
-				if end := uint64(offsets[i]) + pb; end > maxEnd {
-					maxEnd = end
+	}
+	ptrSize := uint64(p.GoWordSize())
+	totalSize := p.td.TypeAllocSize(t)
+	var maxEnd uint64
+	var walk func(cur llvm.Type, baseOff uint64) bool
+	walk = func(cur llvm.Type, baseOff uint64) bool {
+		switch cur.TypeKind() {
+		case llvm.PointerTypeKind:
+			if baseOff%ptrSize != 0 {
+				return false
+			}
+			if end := baseOff + ptrSize; end > maxEnd {
+				maxEnd = end
+			}
+			return true
+		case llvm.StructTypeKind:
+			elems := cur.StructElementTypes()
+			for i, et := range elems {
+				if !llvmTypeHasPointers(et) {
+					continue
+				}
+				if !walk(et, baseOff+p.td.ElementOffset(cur, i)) {
+					return false
 				}
 			}
+			return true
+		case llvm.ArrayTypeKind:
+			n := cur.ArrayLength()
+			et := cur.ElementType()
+			if n == 0 || !llvmTypeHasPointers(et) {
+				return true
+			}
+			stride := p.td.TypeAllocSize(et)
+			if !walk(et, baseOff+uint64(n-1)*stride) {
+				return false
+			}
+			return true
+		default:
+			return true
 		}
-		return maxEnd
-	case *types.Array:
-		if t.Len() == 0 {
-			return 0
-		}
-		elem := t.Elem()
-		pb := p.gcPtrBytes(elem)
-		if pb == 0 {
-			return 0
-		}
-		total := uint64(sizes.Sizeof(t))
-		elemSize := uint64(sizes.Sizeof(elem))
-		return total - elemSize + pb
-	case *types.Named:
-		return p.gcPtrBytes(t.Underlying())
-	default:
-		return uint64(sizes.Sizeof(t))
 	}
+	if !walk(t, 0) {
+		return totalSize
+	}
+	return maxEnd
 }
