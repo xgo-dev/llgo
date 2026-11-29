@@ -105,7 +105,7 @@ func (c *context) createPackageArchiveFile(archivePath string, pkg *aPackage, ve
 		os.Remove(tmpName)
 		return fmt.Errorf("create archive %s: %w", archivePath, err)
 	}
-	if err := os.Rename(tmpName, archivePath); err != nil {
+	if err := replaceFile(tmpName, archivePath); err != nil {
 		os.Remove(tmpName)
 		return fmt.Errorf("publish archive %s: %w", archivePath, err)
 	}

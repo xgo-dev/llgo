@@ -725,7 +725,7 @@ func (c *context) saveToCache(pkg *aPackage) error {
 
 	// If ArchiveFile is already set (from normalizeToArchive), copy it to cache
 	if pkg.ArchiveFile != "" {
-		if err := copyFileAtomic(pkg.ArchiveFile, paths.Archive); err != nil {
+		if err := copyFileImmutable(pkg.ArchiveFile, paths.Archive); err != nil {
 			return err
 		}
 	} else if len(pkg.ObjFiles) > 0 {
@@ -771,7 +771,7 @@ func (c *context) saveToCache(pkg *aPackage) error {
 	}
 
 	// Write manifest with metadata
-	if err := writeManifest(paths.Manifest, manifestWithMeta); err != nil {
+	if err := writeManifestImmutable(paths.Manifest, manifestWithMeta); err != nil {
 		return err
 	}
 
@@ -801,6 +801,16 @@ func (c *context) saveToCache(pkg *aPackage) error {
 
 // copyFileAtomic copies src to dst using a temp file for atomicity.
 func copyFileAtomic(src, dst string) error {
+	return copyFileWithPublish(src, dst, replaceFile)
+}
+
+// copyFileImmutable publishes a content-addressed cache artifact without
+// removing an already-published destination file on Windows sharing conflicts.
+func copyFileImmutable(src, dst string) error {
+	return copyFileWithPublish(src, dst, publishImmutableFile)
+}
+
+func copyFileWithPublish(src, dst string, publish func(src, dst string) error) error {
 	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
 		return err
 	}
@@ -845,7 +855,7 @@ func copyFileAtomic(src, dst string) error {
 		return err
 	}
 
-	if err := replaceFile(tmpName, dst); err != nil {
+	if err := publish(tmpName, dst); err != nil {
 		return err
 	}
 
@@ -880,6 +890,21 @@ func sameFilePath(a, b string) (bool, error) {
 		return false, err
 	}
 	return os.SameFile(fa, fb), nil
+}
+
+func publishImmutableFile(src, dst string) error {
+	err := os.Rename(src, dst)
+	if err == nil {
+		return nil
+	}
+	// Content-addressed cache artifacts are immutable once published. If a
+	// concurrent process already published dst (and may hold it open for
+	// reading/linking on Windows), keep dst intact and discard our duplicate.
+	if info, statErr := os.Lstat(dst); statErr == nil && !info.IsDir() && info.Size() > 0 {
+		_ = os.Remove(src)
+		return nil
+	}
+	return replaceFile(src, dst)
 }
 
 func replaceFile(src, dst string) error {

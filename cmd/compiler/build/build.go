@@ -3614,7 +3614,7 @@ func (c *context) createMergedArchiveFile(archivePath string, inputs []string, v
 		os.Remove(tmpName)
 		return fmt.Errorf("merge archive %s: %w\n%s", archivePath, err, output)
 	}
-	if err := os.Rename(tmpName, archivePath); err != nil {
+	if err := replaceFile(tmpName, archivePath); err != nil {
 		os.Remove(tmpName)
 		return fmt.Errorf("publish archive %s: %w", archivePath, err)
 	}
@@ -3662,7 +3662,7 @@ func (c *context) createArchiveFile(archivePath string, objFiles []string, verbo
 		return fmt.Errorf("create archive %s: %w\n%s", archivePath, err, output)
 	}
 
-	if err := os.Rename(tmpName, archivePath); err != nil {
+	if err := replaceFile(tmpName, archivePath); err != nil {
 		os.Remove(tmpName)
 		return fmt.Errorf("publish archive %s: %w", archivePath, err)
 	}
@@ -4423,27 +4423,29 @@ func registerAltSSAPkgs(prog *ssa.Program, patches cl.Patches, alts []*packages.
 	var entries []ssaBuildEntry
 	packages.Visit(alts, nil, func(p *packages.Package) {
 		if typs := p.Types; typs != nil && !p.IllTyped {
+			if !strings.HasPrefix(p.ID, altPkgPathPrefix) {
+				// Non-alt dependencies are registered by registerSSAPkgs via
+				// createSSAPkg so applyPatches and exported-type handling run.
+				return
+			}
 			if debugBuild || verbose {
 				log.Println("==> BuildSSA", p.ID)
 			}
 			// Large static [N]byte initializers are folded natively onto
 			// ssa.Global.StaticBytes during llgo/ssa Package.Build without
 			// mutating AST or TypesInfo.InitOrder.
-			isAlt := strings.HasPrefix(p.ID, altPkgPathPrefix)
 			pkgSSA := prog.CreatePackage(typs, p.Syntax, p.TypesInfo, true)
 			entries = append(entries, ssaBuildEntry{id: p.ID, pkg: pkgSSA, syntax: p.Syntax})
-			if isAlt {
-				path := p.ID[len(altPkgPathPrefix):]
-				// Even if an alt package exists and is pulled in as a dependency of other
-				// patches (e.g. runtime/reflect), we should only apply it when it is
-				// enabled for the target (and not overridden by Plan9 asm translation).
-				if !hasAltPkgForTarget(conf, path) {
-					return
-				}
-				patches[path] = cl.Patch{Alt: pkgSSA, Types: typepatch.Clone(typs)}
-				if debugBuild || verbose {
-					log.Println("==> Patching", path)
-				}
+			path := p.ID[len(altPkgPathPrefix):]
+			// Even if an alt package exists and is pulled in as a dependency of other
+			// patches (e.g. runtime/reflect), we should only apply it when it is
+			// enabled for the target (and not overridden by Plan9 asm translation).
+			if !hasAltPkgForTarget(conf, path) {
+				return
+			}
+			patches[path] = cl.Patch{Alt: pkgSSA, Types: typepatch.Clone(typs)}
+			if debugBuild || verbose {
+				log.Println("==> Patching", path)
 			}
 		}
 	})

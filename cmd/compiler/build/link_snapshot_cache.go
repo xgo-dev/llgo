@@ -134,7 +134,7 @@ func (c *context) writeLinkSnapshotSidecar(path string, pkg *aPackage) error {
 		writeBinStr(&buf, name)
 	}
 	writeBinBytes(&buf, typeGraphBlob)
-	return writeFileAtomicBytes(path, buf.Bytes())
+	return writeFileImmutableBytes(path, buf.Bytes())
 }
 
 func (c *context) readLinkSnapshotSidecar(path string) (*packageLinkSnapshot, error) {
@@ -266,6 +266,14 @@ func (c *context) readLinkSnapshotSidecar(path string) (*packageLinkSnapshot, er
 }
 
 func writeFileAtomicBytes(dst string, data []byte) error {
+	return writeFileBytesWithPublish(dst, data, replaceFile)
+}
+
+func writeFileImmutableBytes(dst string, data []byte) error {
+	return writeFileBytesWithPublish(dst, data, publishImmutableFile)
+}
+
+func writeFileBytesWithPublish(dst string, data []byte, publish func(src, dst string) error) error {
 	dir := filepath.Dir(dst)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
@@ -284,7 +292,7 @@ func writeFileAtomicBytes(dst string, data []byte) error {
 		_ = os.Remove(tmpName)
 		return err
 	}
-	if err := replaceFile(tmpName, dst); err != nil {
+	if err := publish(tmpName, dst); err != nil {
 		_ = os.Remove(tmpName)
 		return err
 	}

@@ -485,3 +485,83 @@ func TestSourceGoToolTagsUseResolvedCompiler(t *testing.T) {
 		t.Fatalf("selected JSON packages unavailable: %v\n%s", err, output)
 	}
 }
+
+func TestGoExperimentHelpersAndCachePaths(t *testing.T) {
+	root := t.TempDir()
+	nested := filepath.Join(root, "a", "b")
+	if err := os.MkdirAll(nested, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	marker := filepath.Join(root, "llgo-test-marker.txt")
+	if err := os.WriteFile(marker, []byte("ok"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if got := findUpwardFileStat(nested, "llgo-test-marker.txt"); !strings.HasPrefix(got, marker+":2:") {
+		t.Fatalf("findUpwardFileStat(found) = %q, want prefix %q", got, marker+":2:")
+	}
+	if got := findUpwardFileStat(nested, "definitely-absent-llgo-marker-987654.txt"); got != "" {
+		t.Fatalf("findUpwardFileStat(missing) = %q, want empty", got)
+	}
+	// Empty dir falls back to os.Getwd().
+	_ = findUpwardFileStat("", "definitely-absent-llgo-marker-987654.txt")
+
+	// lookPathInCommandEnv: direct path (exists / missing), empty PATH, empty entry (".") and missing binary.
+	exePath := filepath.Join(root, "fakego")
+	if err := os.WriteFile(exePath, []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if got, ok := lookPathInCommandEnv(commandEnv{}, exePath); !ok || got != exePath {
+		t.Fatalf("lookPathInCommandEnv(direct) = %q, %v", got, ok)
+	}
+	if _, ok := lookPathInCommandEnv(commandEnv{}, filepath.Join(root, "nope")); ok {
+		t.Fatal("lookPathInCommandEnv(missing direct) unexpectedly succeeded")
+	}
+	if _, ok := lookPathInCommandEnv(commandEnv{environ: []string{"PATH="}}, "fakego"); ok {
+		t.Fatal("lookPathInCommandEnv(empty PATH) unexpectedly succeeded")
+	}
+	if _, ok := lookPathInCommandEnv(commandEnv{environ: []string{"PATH=" + string(os.PathListSeparator) + root}}, "definitely-missing-bin-xyz"); ok {
+		t.Fatal("lookPathInCommandEnv(missing bin) unexpectedly succeeded")
+	}
+
+	// commandEnvLookup falls back to os.Getenv when environ is empty.
+	t.Setenv("LLGO_TEST_LOOKUP_VAR", "from-os")
+	if got := commandEnvLookup(commandEnv{}, "LLGO_TEST_LOOKUP_VAR"); got != "from-os" {
+		t.Fatalf("commandEnvLookup(os fallback) = %q, want from-os", got)
+	}
+	if got := commandEnvLookup(commandEnv{environ: []string{"LLGO_TEST_LOOKUP_VAR=from-cmd"}}, "LLGO_TEST_LOOKUP_VAR"); got != "from-cmd" {
+		t.Fatalf("commandEnvLookup(cmd env) = %q, want from-cmd", got)
+	}
+
+	// sourceGoConfigCachePath returns empty when cache is disabled or go is absent from PATH.
+	if got := sourceGoConfigCachePath(commandEnv{environ: []string{"PATH="}}, "", nil); got != "" {
+		t.Fatalf("sourceGoConfigCachePath(no go in PATH) = %q, want empty", got)
+	}
+	t.Setenv("LLGO_BUILD_CACHE", "off")
+	if got := sourceGoConfigCachePath(commandEnv{}, "", nil); got != "" {
+		t.Fatalf("sourceGoConfigCachePath(cache off) = %q, want empty", got)
+	}
+
+	// sourceGoConfigError plain error formatting.
+	if got := sourceGoConfigError("probe", errors.New("boom")).Error(); got != "probe: boom" {
+		t.Fatalf("sourceGoConfigError = %q, want probe: boom", got)
+	}
+
+	// Cache hit path of resolveSourceGoConfig with explicit experiment and buildFlags.
+	t.Setenv("LLGO_BUILD_CACHE", "on")
+	origCacheRoot := cacheRootFunc
+	cacheRoot := t.TempDir()
+	cacheRootFunc = func() string { return cacheRoot }
+	t.Cleanup(func() { cacheRootFunc = origCacheRoot })
+	cmds := experimentCommands(t, "")
+	cfg1, err := resolveSourceGoConfig(cmds, "none", "-tags=llgo_test_probe")
+	if err != nil {
+		t.Fatalf("resolveSourceGoConfig(cold): %v", err)
+	}
+	cfg2, err := resolveSourceGoConfig(cmds, "none", "-tags=llgo_test_probe")
+	if err != nil {
+		t.Fatalf("resolveSourceGoConfig(warm): %v", err)
+	}
+	if cfg1.GOROOT != cfg2.GOROOT || cfg1.GOVERSION != cfg2.GOVERSION || cfg1.GOEXPERIMENT != cfg2.GOEXPERIMENT {
+		t.Fatalf("cached sourceGoConfig mismatch: cold=%+v warm=%+v", cfg1, cfg2)
+	}
+}

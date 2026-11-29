@@ -94,7 +94,7 @@ func (c *context) writeExportMetaSidecar(path string, pkg *aPackage) error {
 	if err != nil {
 		return err
 	}
-	return writeFileAtomicBytes(path, raw)
+	return writeFileImmutableBytes(path, raw)
 }
 
 func (c *context) readExportMetaSidecar(path string) (*pkgmeta.PackageMeta, error) {
@@ -120,7 +120,7 @@ func (c *context) writePackageTypesSidecar(path string, pkg *aPackage) error {
 	if err := exportdata.Write(&buf, fset, pkg.Types); err != nil {
 		return err
 	}
-	return writeFileAtomicBytes(path, buf.Bytes())
+	return writeFileImmutableBytes(path, buf.Bytes())
 }
 
 func (c *context) readPackageTypesSidecar(path, pkgPath string, imports map[string]*types.Package) (*types.Package, error) {

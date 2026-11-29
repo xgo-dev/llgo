@@ -151,8 +151,18 @@ func (cm *cacheManager) EnsureDir(paths cachePaths) error {
 	return os.MkdirAll(paths.Dir, 0o755)
 }
 
-// writeManifest writes manifest content to a file atomically
+// writeManifest writes manifest content to a file atomically.
 func writeManifest(path string, content string) error {
+	return writeManifestWithPublish(path, content, replaceFile)
+}
+
+// writeManifestImmutable publishes a fingerprint-addressed manifest without
+// removing an existing published file on Windows sharing conflicts.
+func writeManifestImmutable(path string, content string) error {
+	return writeManifestWithPublish(path, content, publishImmutableFile)
+}
+
+func writeManifestWithPublish(path string, content string, publish func(src, dst string) error) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return fmt.Errorf("create manifest dir: %w", err)
 	}
@@ -174,8 +184,8 @@ func writeManifest(path string, content string) error {
 		return fmt.Errorf("close manifest: %w", err)
 	}
 
-	// Atomic rename
-	if err := os.Rename(tmp.Name(), path); err != nil {
+	// Atomic publish
+	if err := publish(tmp.Name(), path); err != nil {
 		os.Remove(tmp.Name())
 		return fmt.Errorf("publish manifest: %w", err)
 	}
@@ -216,7 +226,7 @@ func writeMeta(path string, pm *meta.PackageMeta) error {
 	if err := tmp.Close(); err != nil {
 		return fmt.Errorf("close meta: %w", err)
 	}
-	if err := os.Rename(tmpName, path); err != nil {
+	if err := publishImmutableFile(tmpName, path); err != nil {
 		return fmt.Errorf("publish meta: %w", err)
 	}
 

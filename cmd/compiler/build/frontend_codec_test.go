@@ -279,6 +279,154 @@ func TestFrontendCodecCorruptionAndErrors(t *testing.T) {
 	}
 }
 
+func wrapFrontendExportBody(body []byte) []byte {
+	out := make([]byte, frontendExportHeaderSize+len(body))
+	copy(out, frontendExportMagic)
+	sum := sha256.Sum256(body)
+	copy(out[len(frontendExportMagic):frontendExportHeaderSize], sum[:])
+	copy(out[frontendExportHeaderSize:], body)
+	return out
+}
+
+func TestFrontendCodecExhaustiveTruncationAndCorruptCounts(t *testing.T) {
+	taggedObj := frontcache.Object{
+		Name:     "F",
+		Package:  "example.com/p",
+		Position: "p.go:1:1",
+		Type:     1,
+		Embedded: true,
+		Tag:      []byte(`json:"f"`),
+	}
+	fullNode := frontcache.TypeNode{
+		Kind:         "full",
+		Key:          "k",
+		Object:       taggedObj,
+		Elem:         2,
+		Base:         3,
+		Basic:        4,
+		Direction:    1,
+		CallConv:     2,
+		PtrKind:      1,
+		Length:       16,
+		Variadic:     true,
+		Implicit:     true,
+		NativeLayout: true,
+		IsMask:       true,
+		Universe:     true,
+		Types:        []int{1, 2},
+		Params:       []int{3},
+		Results:      []int{4},
+		TypeParams:   []int{5},
+		RecvParams:   []int{6},
+		Receiver:     &taggedObj,
+		Parameters:   []frontcache.Object{taggedObj},
+		Returns:      []frontcache.Object{taggedObj},
+		Elements:     []frontcache.Object{taggedObj},
+		Fields:       []frontcache.Object{taggedObj},
+		Methods:      []frontcache.Object{taggedObj},
+		Tilde:        []bool{true, false},
+	}
+	export := &frontendExport{
+		Version: frontendExportVersion,
+		Input:   "input-key",
+		Archive: "archive-fp",
+		Functions: []frontendFunction{
+			{
+				ID:       "example.com/p.Fn",
+				CacheKey: "ck",
+				Facts: cl.FrontendFacts{
+					CallerBase:       true,
+					CallerFrame:      true,
+					RecoverPanicSite: true,
+					UsesRecover:      true,
+					RecoverScope:     true,
+					InlineCost:       12,
+				},
+				Escape: &goescape.Summary{
+					Parameters: []goescape.Parameter{
+						{Heap: 1, Mutator: 2, Callee: 3, Results: []goescape.Effect{4, 5}},
+					},
+				},
+			},
+		},
+		Types:        frontcache.TypeGraph{Nodes: []frontcache.TypeNode{fullNode}},
+		RuntimeTypes: []int{0, 1},
+		Link: &frontendLinkExport{
+			NeedABI:       3,
+			LocalExports:  true,
+			MethodIndexes: []int{1, 2},
+			MethodNames:   []string{"M1", "M2"},
+			ABISymbols:    []string{"sym1"},
+			Types:         frontcache.TypeGraph{Nodes: []frontcache.TypeNode{fullNode}},
+			ABI:           []frontendABIType{{Name: "T", Type: 0}},
+			CExports:      []frontendCExport{{GoName: "G", CName: "C", Signature: 0}},
+		},
+	}
+
+	raw, err := marshalFrontendExport(export)
+	if err != nil {
+		t.Fatalf("marshalFrontendExport: %v", err)
+	}
+	decoded, err := unmarshalFrontendExport(raw)
+	if err != nil {
+		t.Fatalf("unmarshalFrontendExport: %v", err)
+	}
+	if !reflect.DeepEqual(decoded, export) {
+		t.Fatalf("round-trip mismatch:\ngot  %+v\nwant %+v", decoded, export)
+	}
+
+	// Every truncated prefix with a recomputed valid SHA-256 digest must fail cleanly.
+	body := raw[frontendExportHeaderSize:]
+	for n := 0; n < len(body); n++ {
+		if _, err := unmarshalFrontendExport(wrapFrontendExportBody(body[:n])); err == nil {
+			t.Fatalf("expected error for truncated body length %d/%d", n, len(body))
+		}
+	}
+
+	// Trailing bytes after a complete valid body must be rejected.
+	withTrailing := append(append([]byte(nil), body...), 0x00)
+	if _, err := unmarshalFrontendExport(wrapFrontendExportBody(withTrailing)); err == nil {
+		t.Fatal("expected error for trailing bytes")
+	}
+
+	// Corrupt count guards on slice/graph helpers.
+	hugeCount := appendUvarint(nil, 1<<20)
+	if _, err := readBinInts(&binReader{data: hugeCount}); err == nil {
+		t.Fatal("expected error for oversized int slice count")
+	}
+	if _, err := readBinStrs(&binReader{data: hugeCount}); err == nil {
+		t.Fatal("expected error for oversized string slice count")
+	}
+	if _, err := readBinObjects(&binReader{data: hugeCount}); err == nil {
+		t.Fatal("expected error for oversized object slice count")
+	}
+	var tg frontcache.TypeGraph
+	if err := readBinTypeGraph(&binReader{data: hugeCount}, &tg); err == nil {
+		t.Fatal("expected error for oversized type graph node count")
+	}
+	if _, err := (&binReader{}).readByte(); err == nil {
+		t.Fatal("expected EOF error from readByte")
+	}
+	// Empty slice / empty type graph branches.
+	emptyZero := appendUvarint(nil, 0)
+	if vals, err := readBinInts(&binReader{data: emptyZero}); err != nil || vals != nil {
+		t.Fatalf("readBinInts(0) = %v, %v", vals, err)
+	}
+	if vals, err := readBinStrs(&binReader{data: emptyZero}); err != nil || vals != nil {
+		t.Fatalf("readBinStrs(0) = %v, %v", vals, err)
+	}
+	if vals, err := readBinObjects(&binReader{data: emptyZero}); err != nil || vals != nil {
+		t.Fatalf("readBinObjects(0) = %v, %v", vals, err)
+	}
+	if err := readBinTypeGraph(&binReader{data: emptyZero}, &tg); err != nil || tg.Nodes != nil {
+		t.Fatalf("readBinTypeGraph(0) = %v, %v", tg.Nodes, err)
+	}
+	// Truncated varint inside readBinInts (count=1, unterminated varint 0x80).
+	if _, err := readBinInts(&binReader{data: []byte{1, 0x80}}); err == nil {
+		t.Fatal("expected error for truncated varint in readBinInts")
+	}
+}
+
 func appendVarint(buf []byte, v int64) []byte {
 	var tmp [10]byte
 	n := binaryPutVarint(tmp[:], v)

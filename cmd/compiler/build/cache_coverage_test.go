@@ -17,6 +17,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/xgo-dev/llgo/cmd/compiler/cl"
 	"github.com/xgo-dev/llgo/cmd/compiler/frontcache"
 	"github.com/xgo-dev/llgo/cmd/compiler/llvmgen"
 	"github.com/xgo-dev/llgo/cmd/compiler/optlevel"
@@ -1055,5 +1056,197 @@ func TestRuntimeABIBlockersAndBoundaryErrors(t *testing.T) {
 	}
 	if _, err := runtimeMetadataType(nonStruct, "Alias"); err == nil {
 		t.Fatal("expected runtimeMetadataType non-struct error")
+	}
+}
+
+func TestRegisterAltSSAPkgsSkipsNonAltDependencies(t *testing.T) {
+	fset := token.NewFileSet()
+	// Non-alt dependency simulating a .llgotypes-exported package (Syntax == nil, non-nil empty TypesInfo).
+	depTypes := types.NewPackage("internal/goexperiment", "goexperiment")
+	depTypes.MarkComplete()
+	depPkg := &packages.Package{
+		ID:        "internal/goexperiment",
+		PkgPath:   "internal/goexperiment",
+		Name:      "goexperiment",
+		Types:     depTypes,
+		TypesInfo: &types.Info{},
+	}
+
+	// Alt package importing the non-alt dependency.
+	altPath := altPkgPathPrefix + "runtime"
+	altFile, err := parser.ParseFile(fset, "alt.go", "package runtime\n", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	altTypes := types.NewPackage(altPath, "runtime")
+	altTypes.SetImports([]*types.Package{depTypes})
+	altTypes.MarkComplete()
+	altPkg := &packages.Package{
+		ID:        altPath,
+		PkgPath:   altPath,
+		Name:      "runtime",
+		Types:     altTypes,
+		Syntax:    []*ast.File{altFile},
+		TypesInfo: &types.Info{Defs: map[*ast.Ident]types.Object{}, Uses: map[*ast.Ident]types.Object{}},
+		Imports:   map[string]*packages.Package{"internal/goexperiment": depPkg},
+	}
+
+	prog := ssa.NewProgram(fset, ssaBuildMode)
+	patches := make(cl.Patches)
+	entries := registerAltSSAPkgs(prog, patches, []*packages.Package{altPkg}, &Config{Goos: runtime.GOOS, Goarch: runtime.GOARCH}, false)
+
+	if len(entries) != 1 || entries[0].id != altPath {
+		t.Fatalf("registerAltSSAPkgs entries = %v, want only %s", entries, altPath)
+	}
+	if prog.Package(depTypes) != nil {
+		t.Fatal("registerAltSSAPkgs must not create SSA package for non-alt dependency")
+	}
+	if prog.Package(altTypes) == nil {
+		t.Fatal("registerAltSSAPkgs should create SSA package for alt package")
+	}
+}
+
+func TestPublishImmutableCacheFiles(t *testing.T) {
+	dir := t.TempDir()
+
+	// Normal immutable copy, manifest, and sidecar bytes publication.
+	src := filepath.Join(dir, "src.a")
+	if err := os.WriteFile(src, []byte("archive-bytes"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	dstArchive := filepath.Join(dir, "cache", "fp.a")
+	if err := copyFileImmutable(src, dstArchive); err != nil {
+		t.Fatalf("copyFileImmutable: %v", err)
+	}
+	got, err := os.ReadFile(dstArchive)
+	if err != nil || string(got) != "archive-bytes" {
+		t.Fatalf("immutable archive = %q, err=%v", got, err)
+	}
+
+	dstManifest := filepath.Join(dir, "cache", "fp.manifest")
+	if err := writeManifestImmutable(dstManifest, "version: 1\n"); err != nil {
+		t.Fatalf("writeManifestImmutable: %v", err)
+	}
+	dstSidecar := filepath.Join(dir, "cache", "fp.linksnap")
+	if err := writeFileImmutableBytes(dstSidecar, []byte("snap")); err != nil {
+		t.Fatalf("writeFileImmutableBytes: %v", err)
+	}
+
+	// Simulate rename failure when immutable dst already exists (e.g., Windows sharing violation):
+	// publishImmutableFile must preserve dst and succeed without removing dst.
+	missingSrc := filepath.Join(dir, "already-gone.tmp")
+	if err := publishImmutableFile(missingSrc, dstArchive); err != nil {
+		t.Fatalf("publishImmutableFile with existing non-empty dst failed: %v", err)
+	}
+	if got, err := os.ReadFile(dstArchive); err != nil || string(got) != "archive-bytes" {
+		t.Fatalf("existing immutable dst was altered: %q, err=%v", got, err)
+	}
+
+	// Directory destination must still fail and must not be removed.
+	subDir := filepath.Join(dir, "existing-dir")
+	if err := os.MkdirAll(subDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	tmpSrc := filepath.Join(dir, "tmp.a")
+	if err := os.WriteFile(tmpSrc, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := publishImmutableFile(tmpSrc, subDir); err == nil {
+		t.Fatal("expected publishImmutableFile error on directory destination")
+	}
+	if info, err := os.Stat(subDir); err != nil || !info.IsDir() {
+		t.Fatalf("directory destination should remain intact: %v", err)
+	}
+}
+
+func TestFrontendPrepareUncoveredBranches(t *testing.T) {
+	fset := token.NewFileSet()
+	src := "package p\nfunc Foo() int { return 1 }\n"
+	file, err := parser.ParseFile(fset, "p.go", src, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	info := &types.Info{
+		Types:      make(map[ast.Expr]types.TypeAndValue),
+		Defs:       make(map[*ast.Ident]types.Object),
+		Uses:       make(map[*ast.Ident]types.Object),
+		Selections: make(map[*ast.SelectorExpr]*types.Selection),
+		Scopes:     make(map[ast.Node]*types.Scope),
+	}
+	conf := types.Config{}
+	checked, err := conf.Check("example.com/p", fset, []*ast.File{file}, info)
+	if err != nil {
+		t.Fatal(err)
+	}
+	prog := ssa.NewProgram(fset, ssaBuildMode)
+	ssaPkg := prog.CreatePackage(checked, []*ast.File{file}, info, true)
+
+	p := &packages.Package{
+		ID:      "example.com/p",
+		PkgPath: "example.com/p",
+		Name:    "p",
+		Types:   checked,
+		Syntax:  []*ast.File{file},
+	}
+	apkg := &aPackage{Package: p, SSA: ssaPkg}
+
+	lprog := llvmgen.NewProgram(nil)
+	defer lprog.Dispose()
+	dedup := packages.NewDeduper()
+	ctx := &context{
+		prog:           lprog,
+		progSSA:        prog,
+		dedup:          dedup,
+		callerTracking: cl.NewCallerTracking(),
+		pkgByID:        map[string]Package{p.ID: apkg},
+		pkgs:           map[*packages.Package]Package{p: apkg},
+		buildConf:      &Config{Goos: runtime.GOOS, Goarch: runtime.GOARCH, BuildMode: BuildModeExe, Verbose: true},
+		cacheManager:   &cacheManager{root: t.TempDir()},
+	}
+
+	// newFrontendCache returns nil when ForceRebuild is set.
+	ctx.buildConf.ForceRebuild = true
+	if got := ctx.newFrontendCache(nil, ssaBuildMode); got != nil {
+		t.Fatal("expected nil frontendCache when ForceRebuild is true")
+	}
+	ctx.buildConf.ForceRebuild = false
+
+	// Exercise certify() uncacheable branch and capture() skipping uncacheable package.
+	fc := ctx.newFrontendCache([]ssaBuildEntry{{id: p.ID, pkg: ssaPkg, syntax: p.Syntax}}, ssaBuildMode)
+	fc.records[p.ID] = &frontendExport{Version: frontendExportVersion, Input: "k", Archive: "fp"}
+	fc.markUncacheable(apkg)
+	fc.markUncacheable(nil) // nil no-op branch
+	if err := fc.certify(); err != nil {
+		t.Fatalf("certify(uncacheable): %v", err)
+	}
+	if !fc.built[ssaPkg] {
+		t.Fatal("uncacheable package should have been built from source")
+	}
+	fc.capture(nil)
+	if fc.records[p.ID] != nil {
+		t.Fatal("capture should remove record for uncacheable package")
+	}
+
+	// Exercise certify() archive-mismatch branch when record.Archive does not match.
+	prog2 := ssa.NewProgram(fset, ssaBuildMode)
+	ssaPkg2 := prog2.CreatePackage(checked, []*ast.File{file}, info, true)
+	apkg2 := &aPackage{Package: p, SSA: ssaPkg2, Fingerprint: "actual-fp"}
+	ctx2 := &context{
+		prog:           lprog,
+		progSSA:        prog2,
+		dedup:          dedup,
+		callerTracking: cl.NewCallerTracking(),
+		pkgByID:        map[string]Package{p.ID: apkg2},
+		pkgs:           map[*packages.Package]Package{p: apkg2},
+		buildConf:      &Config{Goos: runtime.GOOS, Goarch: runtime.GOARCH, BuildMode: BuildModeExe, Verbose: true},
+		cacheManager:   &cacheManager{root: t.TempDir()},
+	}
+	fc2 := ctx2.newFrontendCache([]ssaBuildEntry{{id: p.ID, pkg: ssaPkg2, syntax: p.Syntax}}, ssaBuildMode)
+	fc2.records[p.ID] = &frontendExport{Version: frontendExportVersion, Input: "k2", Archive: "stale-fp"}
+	if err := fc2.certify(); err != nil {
+		t.Fatalf("certify(archive-mismatch): %v", err)
+	}
+	if !fc2.built[ssaPkg2] {
+		t.Fatal("archive-mismatch package should have been built from source")
 	}
 }
