@@ -9,7 +9,7 @@
 ### 1. Segregated-Span Allocator & Per-Object `heapBits`
 - **67 small size classes** (`8 B .. 32 KiB`) × 2 (`scan` / `noscan`) = **134 independent `MCentral` shards**, paired with lock-free per-thread `mcache` (`64`-bit `allocCache` shift fast path) and lazy sweep-on-allocate.
 - **Large objects (`> 32 KiB`)** use whole `8 KiB` pages with a per-thread `PageCache`. Large scanned objects are explicitly zeroed. Pointer-free zeroed allocations become eligible for OS page zeroing at 128 KiB. Darwin uses `MADV_ZERO` where available and can probe residency with `mincore` before remapping anonymous pages. Linux uses `MADV_DONTNEED` for page-aligned ranges of at least 256 KiB. Other ranges use ordinary zeroing.
-- **48-bit 2-level sparse radix arena map** (`L1[4096] -> L2[1024] -> Arena.spans[8192]`) provides O(1), lock-free interior-pointer resolution with precomputed reciprocal object-base lookup and `+1` trailing byte support for one-past-the-end pointers.
+- **48-bit 2-level sparse radix arena map** (`L1[4096] -> L2[1024] -> Arena.spans[8192]`) provides O(1), lock-free interior-pointer resolution with precomputed reciprocal object-base lookup. Small pointer-free allocations use the full size class. A pointer to the first byte of an adjacent allocated slot resolves to that slot. Small scanned objects and large allocations reserve trailing space.
 - **Per-object `heapBits` (`Span.ptr_bits`)**: 1 bit per 8-byte word (inline for 1-page spans, reusable extension buffer for multi-page scan spans; `NULL` for `noscan`), eliminating cross-thread metadata races and allowing mixed types in the same span.
 - **Non-moving invariant**: object addresses remain stable for C FFI, `runtime.Pinner`, `runtime/cgo.Handle`, and conservative native stack/register scanning.
 
@@ -27,6 +27,12 @@
 - **Dynamic shared-library root tracking (`dlopen`/`dlclose`)**: on Darwin, `_dyld_register_func_for_add_image`/`_dyld_register_func_for_remove_image` keep non-shared-cache image roots synchronized under a dedicated mutex before `dlclose()` unmaps segments; on Linux, live loaded ELF images are scanned dynamically inside `dl_iterate_phdr()` outside STW via a dedicated scanner thread paired with a cooperative waiter-help protocol (so synchronous `runtime.GC()` from inside a `dl_iterate_phdr` callback or `.so` constructor re-enters glibc's recursive loader lock on the caller thread without deadlocking, while `dlclose()` cannot unmap libraries mid-scan), with only permanent main-executable/self-image segments cached for `STW #2`.
 - **Target enforcement (`internal/build/hybridgc.go`)**: compiler build entry validation and all runtime `//go:build` constraints share the exact `(darwin || linux) && (amd64 || arm64)` predicate and explicitly reject `-tags hybridgc` on unsupported targets or when combined with `nogc`/`baremetal`.
 - **Go-spec 3-pass `STW #2` specials**: pre-finalizer `weak.Pointer` clearing (with concurrent resurrection barrier), topological `SetFinalizer` execution and resurrection, and non-resurrecting cancelable `runtime.AddCleanup`.
+
+### Concurrent marking and sweeping
+
+When the heap is above its minimum trigger, concurrent marking starts at 75% of the allocation budget. Allocating threads accrue debt based on the estimated heap range left to scan and the remaining allocation budget. Background workers publish credit as they scan. Mutators start assisting at 16 KiB of debt and target up to 32 KiB per assist, finishing the current object before yielding. The counters distinguish the byte range covered by the scanner from the size of objects marked live. Assist duration is elapsed wall time.
+
+Background workers divide scanned objects larger than 256 KiB into 256 KiB ranges. Mutators return unfinished work and publish their counts before releasing their active-marker slot and parking. After the final pause the coordinator sweeps small spans in batches of 64.
 
 ## Runtime tuning
 
