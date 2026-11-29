@@ -36,7 +36,7 @@ jobs:
       fail-fast: false
       matrix:
         os:
-          - macos-latest
+          - xcode-27
           - ubuntu-latest
         llvm: [23]
     runs-on: ${{ startsWith(matrix.os, 'ubuntu') && fromJSON(needs.prepare.outputs.linux_large_runner) || matrix.os }}
@@ -74,6 +74,13 @@ jobs:
           "$stage2_dir/llgo" version
           file "$stage2_dir/llgo"
           echo "$stage2_dir" >> "$GITHUB_PATH"
+
+      - name: Verify the macOS SDK used to link stage 2
+        if: matrix.os == 'xcode-27'
+        run: |
+          sdk=$(xcrun vtool -show-build "$(command -v llgo)" | awk '$1 == "sdk" {print $2}')
+          echo "Stage 2 linked with macOS SDK $sdk"
+          [[ "$sdk" == 27.* ]]
 
       - name: Test with stage 2
         run: |
