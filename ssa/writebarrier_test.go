@@ -17,10 +17,12 @@
 package ssa
 
 import (
+	"go/token"
 	"go/types"
 	"strings"
 	"testing"
 
+	"github.com/goplus/gogen/packages"
 	"github.com/xgo-dev/llvm"
 )
 
@@ -280,6 +282,175 @@ func TestWriteBarrierLowering(t *testing.T) {
 			ptrGlobal.InitNil()
 			if got := ptrGlobal.impl.Section(); got != "" {
 				t.Fatalf("%s pointer-bearing global section = %q, want default empty", tc.goos, got)
+			}
+
+			customGlobal := pkg.NewVar("noptrtest.custom", types.NewPointer(types.Typ[types.Int64]), GoDecl)
+			customGlobal.impl.SetSection("__DATA,__custom")
+			customGlobal.Init(prog.IntVal(1, prog.Int64()))
+			if got := customGlobal.impl.Section(); got != "__DATA,__custom" {
+				t.Fatalf("%s custom section overwritten: %q", tc.goos, got)
+			}
+		}
+	})
+
+	t.Run("typed_alloc_slice_copy_append_and_edge_paths", func(t *testing.T) {
+		prog := NewProgram(&Target{GOOS: "darwin", GOARCH: "arm64"})
+		defer prog.Dispose()
+		imp := packages.NewImporter(token.NewFileSet())
+		rtPkg, err := imp.Import(PkgRuntime)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if rtPkg.Scope().Lookup("AllocTypedZ") == nil {
+			sig := types.NewSignatureType(nil, nil, nil,
+				types.NewTuple(
+					types.NewVar(token.NoPos, nil, "size", types.Typ[types.Uintptr]),
+					types.NewVar(token.NoPos, nil, "ptrBytes", types.Typ[types.Uintptr]),
+				),
+				types.NewTuple(types.NewVar(token.NoPos, nil, "", types.Typ[types.UnsafePointer])), false)
+			rtPkg.Scope().Insert(types.NewFunc(token.NoPos, rtPkg, "AllocTypedZ", sig))
+		}
+		prog.SetRuntime(rtPkg)
+		prog.TypeSizes(types.SizesFor("gc", "arm64"))
+		prog.EnableWriteBarrier(true)
+		pkg := prog.NewPackage("edgewb", "edgewb")
+
+		ptrInt := types.NewPointer(types.Typ[types.Int])
+		mixed := types.NewStruct([]*types.Var{
+			types.NewField(0, nil, "n", types.Typ[types.Int64], false),
+			types.NewField(0, nil, "p", ptrInt, false),
+		}, nil)
+		prefixStruct := types.NewStruct([]*types.Var{
+			types.NewField(0, nil, "p", ptrInt, false),
+			types.NewField(0, nil, "a", types.Typ[types.Int64], false),
+			types.NewField(0, nil, "b", types.Typ[types.Int64], false),
+		}, nil)
+		noPtrStruct := types.NewStruct([]*types.Var{
+			types.NewField(0, nil, "a", types.Typ[types.Int64], false),
+			types.NewField(0, nil, "b", types.Typ[types.Int64], false),
+		}, nil)
+		nested := types.NewStruct([]*types.Var{
+			types.NewField(0, nil, "a", types.NewStruct([]*types.Var{
+				types.NewField(0, nil, "p", ptrInt, false),
+			}, nil), false),
+			types.NewField(0, nil, "b", types.Typ[types.Int64], false),
+		}, nil)
+		slicePtr := types.NewSlice(ptrInt)
+
+		sig := types.NewSignatureType(nil, nil, nil,
+			types.NewTuple(
+				types.NewVar(0, nil, "dstMixed", types.NewPointer(mixed)),
+				types.NewVar(0, nil, "valMixed", mixed),
+				types.NewVar(0, nil, "dstNoPtr", types.NewPointer(noPtrStruct)),
+				types.NewVar(0, nil, "valNoPtr", noPtrStruct),
+				types.NewVar(0, nil, "dstSlice", slicePtr),
+				types.NewVar(0, nil, "srcSlice", slicePtr),
+				types.NewVar(0, nil, "intPtr", types.NewPointer(types.Typ[types.Int64])),
+				types.NewVar(0, nil, "dstNested", types.NewPointer(nested)),
+				types.NewVar(0, nil, "valNested", nested),
+				types.NewVar(0, nil, "rawInt", types.Typ[types.Uintptr]),
+			), nil, false)
+		fn := pkg.NewFunc("edgeCases", sig, GoDecl)
+		b := fn.MakeBody(1)
+
+		// AllocTypedZ (pointer prefix < total size) and AllocZ (all-pointer).
+		_ = b.Alloc(prog.rawType(prefixStruct), true)
+		_ = b.Alloc(prog.rawType(ptrInt), true)
+		// SliceCopyPtr + AppendSlice pointer-slice fast-path bulk barrier.
+		_ = b.copySlice(fn.Param(4), fn.Param(5))
+		_ = b.AppendSlice(fn.Param(4), fn.Param(5), nil)
+		// Non-Xchg atomic RMW (OpAdd) skips pointer WB.
+		_ = b.Atomic(OpAdd, fn.Param(6), prog.IntVal(1, prog.Int64()))
+		// Flat struct with pointer at field index > 0 -> CreateStructGEP path.
+		b.Store(fn.Param(0), fn.Param(1))
+		// GEP from non-alloca parameter -> isLocalAllocaAddr returns false through GEP+default.
+		fieldGEP := b.FieldAddr(fn.Param(0), 1)
+		b.Store(fieldGEP, Expr{b.impl.CreateExtractValue(fn.Param(1).impl, 1, ""), prog.rawType(ptrInt)})
+		// Aggregate init with pointer-free fields and with mixed fields (split path).
+		b.aggregateInit(fn.Param(2).impl, prog.rawType(noPtrStruct),
+			b.impl.CreateExtractValue(fn.Param(3).impl, 0, ""),
+			b.impl.CreateExtractValue(fn.Param(3).impl, 1, ""))
+		b.aggregateInit(fn.Param(0).impl, prog.rawType(mixed),
+			b.impl.CreateExtractValue(fn.Param(1).impl, 0, ""),
+			b.impl.CreateExtractValue(fn.Param(1).impl, 1, ""))
+		// Atomic WB when newVal is integer-typed while storageType has pointers.
+		b.emitAtomicPtrWithWriteBarrier(fieldGEP.impl, prog.rawType(ptrInt), fn.Param(9).impl, func(wb Builder) {})
+		// emitWBValue with sizeBytes == 0 on nested struct and zero-size aggregate.
+		b.emitWBValue(fn.Param(7).impl, fn.Param(8).impl, 0, false)
+		emptyArrTy := llvm.ArrayType(prog.tyVoidPtr(), 0)
+		b.emitWBValue(fn.Param(7).impl, llvm.ConstNull(emptyArrTy), 0, false)
+		b.Return()
+
+		// No-split aggregateInit with mixed fields (exercises non-pointer field skip in no-split loop).
+		b.SetBlockEx(fn.Block(0), BeforeLast, false)
+		b.aggregateInit(fn.Param(0).impl, prog.rawType(mixed),
+			b.impl.CreateExtractValue(fn.Param(1).impl, 0, ""),
+			b.impl.CreateExtractValue(fn.Param(1).impl, 1, ""))
+		b.EndBuild()
+
+		// Helper unit checks: nil type, nil func/mismatched block, disabled bulk/aggregate paths, llvmTypePtrBytes arrays.
+		if llvmTypeHasPointers(llvm.Type{}) {
+			t.Fatal("llvmTypeHasPointers(nil) = true, want false")
+		}
+		if (&aBuilder{}).canSplitForWriteBarrier() {
+			t.Fatal("zero Builder.canSplitForWriteBarrier() = true, want false")
+		}
+		b2 := fn.NewBuilder()
+		b2.SetBlockEx(fn.Block(0), AtStart, false)
+		// Force b2.blk.last mismatch against current insert block.
+		extraBlk := fn.MakeBlock()
+		b2.impl.SetInsertPointAtEnd(extraBlk.first)
+		if b2.canSplitForWriteBarrier() {
+			t.Fatal("mismatched insert block should not split")
+		}
+		b2.impl.SetInsertPointBefore(fn.Block(0).last.LastInstruction())
+		b2.SetBlockEx(extraBlk, AtEnd, false)
+		b2.Return()
+		b2.EndBuild()
+
+		// Disabled-WB fallback paths for emitBulkWithWriteBarrier and emitAggregateInitWithWriteBarrier.
+		progOff := NewProgram(&Target{GOOS: "darwin", GOARCH: "arm64"})
+		pkgOff := progOff.NewPackage("edgewboff", "edgewboff")
+		fnOff := pkgOff.NewFunc("off", types.NewSignatureType(nil, nil, nil,
+			types.NewTuple(types.NewVar(0, nil, "p", types.NewPointer(mixed))), nil, false), GoDecl)
+		bo := fnOff.MakeBody(1)
+		calledBulk := false
+		bo.emitBulkWithWriteBarrier(fnOff.Param(0).impl, fnOff.Param(0).impl, progOff.IntVal(8, progOff.Uintptr()).impl, func(wb Builder) {
+			calledBulk = true
+		})
+		calledAgg := false
+		bo.emitAggregateInitWithWriteBarrier(fnOff.Param(0).impl, progOff.rawType(mixed), nil, func(wb Builder) {
+			calledAgg = true
+		})
+		bo.Return()
+		bo.EndBuild()
+		if !calledBulk || !calledAgg {
+			t.Fatalf("disabled-WB callbacks not invoked: bulk=%v agg=%v", calledBulk, calledAgg)
+		}
+
+		// llvmTypePtrBytes array paths: [2]*int, struct{ *int; [0]*int }, and packed unaligned [2]<{i8, *int}>.
+		arr2Ptr := llvm.ArrayType(prog.tyVoidPtr(), 2)
+		if got := prog.llvmTypePtrBytes(arr2Ptr); got != 16 {
+			t.Fatalf("llvmTypePtrBytes([2]ptr) = %d, want 16", got)
+		}
+		withEmptyArr := prog.ctx.StructType([]llvm.Type{prog.tyVoidPtr(), llvm.ArrayType(prog.tyVoidPtr(), 0)}, false)
+		if got := prog.llvmTypePtrBytes(withEmptyArr); got != 8 {
+			t.Fatalf("llvmTypePtrBytes({ptr, [0]ptr}) = %d, want 8", got)
+		}
+		unalignedElem := prog.ctx.StructType([]llvm.Type{prog.Byte().ll, prog.tyVoidPtr()}, true)
+		unalignedArr := llvm.ArrayType(unalignedElem, 2)
+		if got, want := prog.llvmTypePtrBytes(unalignedArr), prog.td.TypeAllocSize(unalignedArr); got != want {
+			t.Fatalf("llvmTypePtrBytes(unaligned [2]<{i8, ptr}>) = %d, want %d", got, want)
+		}
+
+		ir := pkg.Module().String()
+		for _, want := range []string{
+			"AllocTypedZ",
+			"SliceCopyPtr",
+			"inttoptr",
+		} {
+			if !strings.Contains(ir, want) {
+				t.Fatalf("expected %q in IR:\n%s", want, ir)
 			}
 		}
 	})

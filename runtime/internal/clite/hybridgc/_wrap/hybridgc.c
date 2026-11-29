@@ -271,6 +271,11 @@ typedef struct WorkBuf {
     void *objs[WORK_BUF_CAP];
 } WorkBuf;
 
+typedef struct WorkBufSlab {
+    struct WorkBufSlab *next;
+    size_t len;
+} WorkBufSlab;
+
 typedef struct StaticRoot {
     uintptr_t start;
     uintptr_t end;
@@ -447,6 +452,7 @@ static struct {
     pthread_cond_t work_done_cond;
     WorkBuf *work_full;
     WorkBuf *work_empty;
+    WorkBufSlab *workbuf_slabs;
     uint32_t work_empty_count;
     uint32_t active_markers;
     uint32_t mark_workers_n;
@@ -1084,8 +1090,54 @@ static inline bool resolve_interior(uintptr_t addr, Span **out_span, uint32_t *o
 }
 
 /* --------------------------------------------------------------------------
- * WorkBuf Management (Pre-warmed Pool -> Zero Malloc in STW!)
+ * WorkBuf Management (OS mmap Slabs -> Zero libc malloc, Never Exhausts in STW!)
  * -------------------------------------------------------------------------- */
+
+static WorkBuf *alloc_workbuf_slab(bool take_first) {
+    const size_t slab_bytes = 256u * 1024u;
+    const size_t hdr_bytes = (sizeof(WorkBufSlab) + 63u) & ~(size_t)63u;
+    const size_t slot_stride = (sizeof(WorkBuf) + 63u) & ~(size_t)63u;
+    void *mem = mmap(NULL, slab_bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    if (mem == MAP_FAILED) {
+        return NULL;
+    }
+    WorkBufSlab *slab = (WorkBufSlab *)mem;
+    slab->len = slab_bytes;
+
+    size_t count = (slab_bytes - hdr_bytes) / slot_stride;
+    if (count == 0) {
+        munmap(mem, slab_bytes);
+        return NULL;
+    }
+    WorkBuf *first = (WorkBuf *)((uintptr_t)mem + hdr_bytes);
+    size_t start_idx = take_first ? 1u : 0u;
+    WorkBuf *head = NULL;
+    WorkBuf *tail = NULL;
+    for (size_t i = start_idx; i < count; i++) {
+        WorkBuf *wb = (WorkBuf *)((uintptr_t)mem + hdr_bytes + i * slot_stride);
+        wb->n = 0;
+        wb->next = head;
+        if (!tail) {
+            tail = wb;
+        }
+        head = wb;
+    }
+    if (take_first) {
+        first->n = 0;
+        first->next = NULL;
+    }
+
+    pthread_mutex_lock(&g_gc.work_mu);
+    slab->next = g_gc.workbuf_slabs;
+    g_gc.workbuf_slabs = slab;
+    if (head) {
+        tail->next = g_gc.work_empty;
+        g_gc.work_empty = head;
+        g_gc.work_empty_count += (uint32_t)(count - start_idx);
+    }
+    pthread_mutex_unlock(&g_gc.work_mu);
+    return take_first ? first : head;
+}
 
 static void prewarm_workbufs(uint32_t min_empty) {
     for (;;) {
@@ -1095,16 +1147,9 @@ static void prewarm_workbufs(uint32_t min_empty) {
         if (cnt >= min_empty) {
             return;
         }
-        WorkBuf *wb = (WorkBuf *)malloc(sizeof(WorkBuf));
-        if (!wb) {
+        if (!alloc_workbuf_slab(false)) {
             return;
         }
-        wb->n = 0;
-        pthread_mutex_lock(&g_gc.work_mu);
-        wb->next = g_gc.work_empty;
-        g_gc.work_empty = wb;
-        g_gc.work_empty_count++;
-        pthread_mutex_unlock(&g_gc.work_mu);
     }
 }
 
@@ -1117,11 +1162,13 @@ static WorkBuf *get_empty_workbuf(void) {
     }
     pthread_mutex_unlock(&g_gc.work_mu);
     if (!wb) {
-        /* Outside STW we may allocate a fresh WorkBuf; during STW prewarm_workbufs
-         * guarantees the pool is non-empty so libc malloc is never touched! */
-        assert(!atomic_load_explicit(&g_gc.in_stw, memory_order_relaxed) &&
-               "WorkBuf pool exhausted inside STW");
-        wb = (WorkBuf *)malloc(sizeof(WorkBuf));
+        /* Grow directly via lock-free OS mmap slab: never touches libc malloc,
+         * so even massive pointer graphs or finalizer resurrections inside STW
+         * cannot deadlock or exhaust the WorkBuf pool. */
+        wb = alloc_workbuf_slab(true);
+        if (!wb) {
+            abort();
+        }
     }
     wb->next = NULL;
     wb->n = 0;
@@ -3724,7 +3771,7 @@ static void run_gc_cycle(void) {
     atomic_store_explicit(&g_gc.marked_bytes, 0, memory_order_relaxed);
     atomic_store_explicit(&g_gc.bytes_since_gc, 0, memory_order_relaxed);
 
-    /* ===== STW #1: Mark Setup (ZERO malloc/free!) ===== */
+    /* ===== STW #1: Mark Setup + Active Stack Root Shading (ZERO libc malloc/free!) ===== */
     uint64_t t_stw1 = now_ns();
     stop_the_world();
 
@@ -3733,11 +3780,32 @@ static void run_gc_cycle(void) {
     __atomic_store_n(&hgc_wb_enabled, 1, __ATOMIC_RELEASE);
     atomic_store_explicit(&g_gc.stack_scan_epoch, epoch, memory_order_release);
 
+    /* Shade stack roots of active threads already halted in STW #1 (pushing
+     * root objects into WorkBufs without tracing) so large pointer graphs held
+     * by non-allocating loops are traced concurrently in parallel rather than
+     * serially inside STW #2. TH_BLOCKING threads stay deferred to concurrent
+     * mark below. */
+    pthread_mutex_lock(&g_gc.thread_mu);
+    for (HGCThread *th = g_gc.threads; th; th = th->next) {
+        int st = atomic_load_explicit(&th->state, memory_order_acquire);
+        if (st == TH_STOPPED || st == TH_SIG_STOPPED) {
+            scan_thread_stack(&gcw, th);
+            atomic_store_explicit(&th->stack_scanned_epoch, epoch, memory_order_release);
+        }
+    }
+    pthread_mutex_unlock(&g_gc.thread_mu);
+
     start_the_world();
     uint64_t stw1_ns = now_ns() - t_stw1;
 
     /* ===== CONCURRENT MARK PHASE ===== */
     uint64_t t_conc = now_ns();
+    gcw_flush(&gcw);
+    pthread_mutex_lock(&g_gc.work_mu);
+    if (g_gc.work_full) {
+        pthread_cond_broadcast(&g_gc.work_cond);
+    }
+    pthread_mutex_unlock(&g_gc.work_mu);
 
     scan_c_and_runtime_roots(&gcw, false);
     /* Scan TH_BLOCKING threads without holding thread_mu across stack scan or
@@ -4192,6 +4260,19 @@ void hgc_shutdown(void) {
         StaticRoot *next = mr->next;
         free(mr);
         mr = next;
+    }
+
+    pthread_mutex_lock(&g_gc.work_mu);
+    WorkBufSlab *ws = g_gc.workbuf_slabs;
+    g_gc.workbuf_slabs = NULL;
+    g_gc.work_empty = NULL;
+    g_gc.work_full = NULL;
+    g_gc.work_empty_count = 0;
+    pthread_mutex_unlock(&g_gc.work_mu);
+    while (ws) {
+        WorkBufSlab *next = ws->next;
+        munmap(ws, ws->len);
+        ws = next;
     }
 
     atomic_store(&g_gc.initialized, 0);
