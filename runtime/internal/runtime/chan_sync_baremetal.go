@@ -20,6 +20,19 @@ func (s *chanSignal) init() {
 	s.waiter = CurrentSchedulerWaiter()
 }
 
+// The lockfree fast path relies on preemption to resume a parked G between
+// the signal and the scheduler run loop; cooperative single-hart scheduling
+// has no such preemption, so the fiber backend keeps the plain park/ready
+// pair and reports the fast path as unavailable.
+func (*chanSignal) initFast()              {}
+func (*chanSignal) useFast() bool          { return false }
+func (*chanSignal) ensureMutexInit()       {}
+func (*chanSignal) resetFast()             {}
+func (*chanSignal) parkFast(*uint32, bool) {}
+func (*chanSignal) readyFast()             {}
+func (*chanSignal) parkIdleFast()          {}
+func (s *chanSignal) parkIdle()            { s.waiter.Park() }
+
 func (*chanSignal) lock()   {}
 func (*chanSignal) unlock() {}
 
