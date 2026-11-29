@@ -35,6 +35,8 @@ ble_transport_dummy_host_recv_cb(hci_driver_data_type_t type, uint8_t *data, uin
 static int
 ble_transport_host_recv_cb(hci_driver_data_type_t type, uint8_t *data, uint16_t len)
 {
+    extern int printf(const char *, ...);
+    printf("hci: host_recv type=%d len=%u\n", (int)type, (unsigned)len);
     int rc = 0;
     if (type == HCI_DRIVER_TYPE_ACL) {
 #if CONFIG_BT_NIMBLE_ROLE_CENTRAL || CONFIG_BT_NIMBLE_ROLE_PERIPHERAL
@@ -77,7 +79,13 @@ ble_transport_to_ll_cmd_impl(void *buf)
      * buf+2 IS the parameter length byte and len+3 correctly covers opcode(2)+len(1)+params. */
     len = *(uint8_t *)(buf + 2);
     pkt->length = len + 3;
-    return hci_driver_host_cmd_tx((uint8_t *)pkt);
+    printf("hci: pkt=%p type=%d len=%u dptr=%p d0=%02x %02x %02x\n", (void*)pkt,
+           (int)pkt->type, (unsigned)pkt->length, (void*)pkt->data,
+           pkt->data ? pkt->data[0] : 0, pkt->data ? pkt->data[1] : 0,
+           pkt->data ? pkt->data[2] : 0);
+    int _rc = hci_driver_host_cmd_tx((uint8_t *)pkt);
+    printf("hci: cmd_tx rc=%d\n", _rc);
+    return _rc;
 }
 
 int
