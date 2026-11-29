@@ -1497,10 +1497,14 @@ func moveToBmap(t *maptype, h *hmap, dst *bmap, pos int, src *bmap) (*bmap, int)
 			typedmemmove(t.Key, dstK, srcK)
 		}
 		if t.IndirectElem() {
-			*(*unsafe.Pointer)(dstEle) = *(*unsafe.Pointer)(srcEle)
-		} else {
-			typedmemmove(t.Elem, dstEle, srcEle)
+			// Each map owns its element storage. Assigning to an existing
+			// key writes into that storage without replacing the pointer.
+			elem := newobject(t.Elem)
+			*(*unsafe.Pointer)(dstEle) = elem
+			dstEle = elem
+			srcEle = *(*unsafe.Pointer)(srcEle)
 		}
+		typedmemmove(t.Elem, dstEle, srcEle)
 		pos++
 		h.count++
 	}
@@ -1521,7 +1525,7 @@ func mapclone2(t *maptype, src *hmap) *hmap {
 		fatal("concurrent map clone and map write")
 	}
 
-	if src.B == 0 {
+	if src.B == 0 && !t.IndirectElem() {
 		dst.buckets = newobject(t.Bucket)
 		dst.count = src.count
 		// Bucket descriptors can omit struct fields. Clone the existing key
@@ -1530,7 +1534,6 @@ func mapclone2(t *maptype, src *hmap) *hmap {
 		return dst
 	}
 
-	//src.B != 0
 	if dst.B == 0 {
 		dst.buckets = newobject(t.Bucket)
 	}

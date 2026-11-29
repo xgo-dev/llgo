@@ -520,7 +520,7 @@ func (b diBuilder) createMapType(name string, ty Type, mapType *types.Map) DITyp
 
 func (b diBuilder) createMapBucketType(mapType *types.Map, key, elem Type,
 	pos token.Position) DIType {
-	bucketStorage := b.prog.rawType(ssaabi.MapBucketType(mapType, b.prog.sizes))
+	bucketStorage := b.prog.rawType(b.prog.abi.MapBucket(mapType))
 	bucketStruct := bucketStorage.RawType().Underlying().(*types.Struct)
 	name := fmt.Sprintf("bucket<%s,%s>", diTypeName(key.RawType()), diTypeName(elem.RawType()))
 	bucket := b.createSyntheticStructPlaceholder(name, bucketStorage, pos)
@@ -535,12 +535,12 @@ func (b diBuilder) createMapBucketType(mapType *types.Map, key, elem Type,
 		case "topbits":
 			fieldName = "tophash"
 		case "keys":
-			if b.prog.SizeOf(key) > ssaabi.MAXKEYSIZE {
+			if !types.Identical(field.Type().(*types.Array).Elem(), mapType.Key()) {
 				fieldName = "indirectkeys"
 			}
 		case "elems":
 			fieldName = "values"
-			if b.prog.SizeOf(elem) > ssaabi.MAXELEMSIZE {
+			if !types.Identical(field.Type().(*types.Array).Elem(), mapType.Elem()) {
 				fieldName = "indirectvalues"
 			}
 		case "overflow":
