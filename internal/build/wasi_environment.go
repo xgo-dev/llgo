@@ -129,7 +129,11 @@ func configureWASIEnvironmentSnapshot(ctx *context, p *ssa.Package, roots []*ssa
 	}
 	ctx.initializerGuardsOff = append(ctx.initializerGuardsOff, wasiEnvironmentNeededGuard)
 	if ctx.buildConf.Verbose || ctx.buildConf.PrintCommands {
-		fmt.Fprintln(os.Stderr, "llgo: omit unobserved WASI environment snapshot")
+		if ctx.buildConf.Goos == "wasip1" {
+			fmt.Fprintln(os.Stderr, "llgo: omit unobserved WASI environment snapshot")
+		} else {
+			fmt.Fprintln(os.Stderr, "llgo: omit unobserved native environment snapshot")
+		}
 	}
 }
 

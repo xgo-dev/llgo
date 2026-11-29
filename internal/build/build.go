@@ -3882,10 +3882,28 @@ func preparePackageModule(ctx *context, aPkg *aPackage, verbose bool) ([]string,
 	}
 
 	if pkgPath == "os" {
-		for _, guard := range []string{darwinExecutableCwdGuard, stdoutPollInitGuard} {
+		for _, guard := range []string{darwinExecutableCwdGuard, stdoutPollInitGuard, stdoutMultiThreadGuard} {
 			if !ret.Module().NamedGlobal(guard).IsNil() {
 				cl.DefineInitializerGuard(ret, guard, true)
 			}
+		}
+	}
+
+	if pkgPath == "runtime" {
+		if !ret.Module().NamedGlobal(nativeMultiGoroutineGuard).IsNil() {
+			cl.DefineInitializerGuard(ret, nativeMultiGoroutineGuard, true)
+		}
+	}
+
+	if pkgPath == llssa.PkgRuntime {
+		if !ret.Module().NamedGlobal(runtimeMultiThreadGuard).IsNil() {
+			cl.DefineInitializerGuard(ret, runtimeMultiThreadGuard, true)
+		}
+	}
+
+	if pkgPath == "internal/cpu" {
+		if !ret.Module().NamedGlobal(cpuInitNeededGuard).IsNil() {
+			cl.DefineInitializerGuard(ret, cpuInitNeededGuard, true)
 		}
 	}
 

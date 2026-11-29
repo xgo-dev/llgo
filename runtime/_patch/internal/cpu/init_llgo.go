@@ -9,7 +9,15 @@ import _ "unsafe"
 // any consumer can read its feature flags, including archsimd and user inits.
 // Go's Wasm detector has no options and its early runtime setup does not read
 // GODEBUG from the host. Wasm needs no initialization hook here.
+// llgoCPUInitNeeded defaults to true in package archives. Closed native
+// executables that never observe internal/cpu or runtime.CPUFeatures override
+// it to false at the final link so Full LTO drops unused CPU probing.
+var llgoCPUInitNeeded bool
+
 func init() {
+	if !llgoCPUInitNeeded {
+		return
+	}
 	llgoPrepareCPU()
 	Initialize(llgoCPUEnvironment())
 	// Publish once, after the official detector has applied GODEBUG. Bit zero

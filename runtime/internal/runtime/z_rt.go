@@ -248,6 +248,11 @@ var islibrary bool
 //llgo:link isarchive C.runtime.isarchive
 var isarchive bool
 
+// llgoRuntimeMultiThread stays true in shared runtime archives. A closed
+// single-goroutine native executable overrides it to false at the final link
+// so LTO can omit unused thread-lifecycle teardown and itab mutex locking.
+var llgoRuntimeMultiThread bool
+
 func init() {
 	gp := getg()
 	gp.isMain = true

@@ -273,8 +273,16 @@ func rewriteEmbeddedPCLNIR(path string, data pclnmap.Data) error {
 	defer mod.Dispose()
 	layout := mod.NamedGlobal(funcInfoLayoutSymbol)
 	recordData, offsetType, layoutFlags := encodeEmbeddedFuncInfo(lc, data.Table, !layout.IsNil())
+	prebuiltOnly := false
 	if !layout.IsNil() {
+		if init := layout.Initializer(); !init.IsNil() && !init.IsAConstantInt().IsNil() {
+			prebuiltOnly = uint8(init.ZExtValue())&funcInfoPrebuiltOnly != 0
+			layoutFlags |= uint8(init.ZExtValue()) & funcInfoPrebuiltOnly
+		}
 		layout.SetInitializer(llvm.ConstInt(layout.GlobalValueType(), uint64(layoutFlags), false))
+	}
+	if prebuiltOnly {
+		data.Table.Hash = nil
 	}
 	setData := func(name string, initializer func(llvm.Type) llvm.Value) error {
 		old := mod.NamedGlobal(name)
@@ -338,6 +346,9 @@ func rewriteEmbeddedPCLNIR(path string, data pclnmap.Data) error {
 	}
 	for _, array := range arrays {
 		if array.name == pcLineDataSymbol && len(data.Table.PCLines) == 0 && mod.NamedGlobal(array.name).IsNil() {
+			continue
+		}
+		if array.name == funcInfoHashDataSymbol && len(data.Table.Hash) == 0 && mod.NamedGlobal(array.name).IsNil() {
 			continue
 		}
 		if err := setData(array.name, func(old llvm.Type) llvm.Value {

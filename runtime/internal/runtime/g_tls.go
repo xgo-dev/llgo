@@ -122,6 +122,11 @@ func setg(gp *g) {
 }
 
 func setAutoG(gp *g) c.Int {
+	if !llgoRuntimeMultiThread {
+		currentG = uintptr(unsafe.Pointer(gp))
+		attachTraceback(gp)
+		return 0
+	}
 	ensureGLifecycleKey()
 	if ret := gLifecycleKey.Set(c.Pointer(unsafe.Pointer(gp))); ret != 0 {
 		return ret

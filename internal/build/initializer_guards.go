@@ -94,7 +94,7 @@ func configureOptionalInitializers(ctx *context, goroot string, inputs *linkPrun
 	if wasi || native || embedded {
 		environment = environmentSyscallPackage(ctx.progSSA)
 	}
-	if len(candidates) == 0 && environment == nil && darwinOS == nil && !wasi {
+	if len(candidates) == 0 && environment == nil && darwinOS == nil && !wasi && !native {
 		return
 	}
 	assembly := ctx.sizePruningRoots
@@ -235,6 +235,9 @@ func configureOptionalInitializers(ctx *context, goroot string, inputs *linkPrun
 		if ctx.wasiOmitArgs && (conf.Verbose || conf.PrintCommands) {
 			fmt.Fprintln(os.Stderr, "llgo: omit unobserved WASI arguments")
 		}
+	}
+	if native && ctx.nativeClosedProgram {
+		configureNativeRuntimeGuards(ctx, goroot, slices.Collect(maps.Values(unused)), assembly, blankImports, isSymbolRoot)
 	}
 	var dataCount, errorCount, interfaceCount, callbackCount, mapCount, filesCount int
 	for global, group := range unused {

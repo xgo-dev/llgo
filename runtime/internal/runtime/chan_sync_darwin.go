@@ -49,19 +49,33 @@ func chanSignalSpinHint(instruction string)
 var chanAddressWaitEnabled uint32
 var chanMaxSpinners uint32
 var chanActiveSpinners uint32
+var chanSyncInitState uint32
 
-func init() {
-	if bindChanAddressWait() != 0 {
-		atomic.Store(&chanAddressWaitEnabled, 1)
+// Initialize Darwin channel address-wait lazily on first channel synchronization
+// so channel-free executables avoid dlsym lookups and dead-strip this backend.
+func ensureChanSyncInit() {
+	if atomic.Load(&chanSyncInitState) == 2 {
+		return
 	}
-	maxSpin := CPUCount() / 2
-	if maxSpin < 1 {
-		maxSpin = 1
+	if _, won := atomic.CompareAndExchange(&chanSyncInitState, 0, 1); won {
+		if bindChanAddressWait() != 0 {
+			atomic.Store(&chanAddressWaitEnabled, 1)
+		}
+		maxSpin := CPUCount() / 2
+		if maxSpin < 1 {
+			maxSpin = 1
+		}
+		atomic.Store(&chanMaxSpinners, uint32(maxSpin))
+		atomic.Store(&chanSyncInitState, 2)
+		return
 	}
-	atomic.Store(&chanMaxSpinners, uint32(maxSpin))
+	for atomic.Load(&chanSyncInitState) != 2 {
+		c.Usleep(1)
+	}
 }
 
 func (s *chanSignal) init() {
+	ensureChanSyncInit()
 	s.mutex.Init(nil)
 	// Retain the backend chosen at initialization. Early signals use the
 	// condition variable while the address-wait symbols are being resolved.
