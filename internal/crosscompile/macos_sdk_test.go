@@ -35,6 +35,8 @@ func TestSelectMacOSSDK(t *testing.T) {
 	latest := writeMacOSSDK(t, filepath.Join(root, "MacOSX26.10.sdk"), "26.10")
 	unsupported := writeMacOSSDK(t, filepath.Join(root, "Invalid.sdk"), "invalid")
 	current := writeMacOSSDK(t, filepath.Join(root, "MacOSX27.sdk"), "27.0")
+	patch := writeMacOSSDK(t, filepath.Join(root, "MacOSX27.2.sdk"), "27.2")
+	equal := writeMacOSSDK(t, filepath.Join(root, "another.sdk"), "27.2.0")
 	future := writeMacOSSDK(t, filepath.Join(root, "MacOSX28.sdk"), "28.0")
 	unknown := writeMacOSSDK(t, filepath.Join(root, "MacOSX.sdk"), "")
 	alias := filepath.Join(root, "alias.sdk")
@@ -46,14 +48,19 @@ func TestSelectMacOSSDK(t *testing.T) {
 		paths                     []string
 		want, wantErr             string
 	}{
-		{name: "keep active older SDK", preferred: old, paths: []string{latest}, want: old},
+		{name: "prefer installed 27 over active 26", preferred: old, paths: []string{future, patch, latest}, want: patch},
+		{name: "active 28 falls back to 27", preferred: future, paths: []string{current, old}, want: current},
+		{name: "no 27 falls back to newest 26", preferred: old, paths: []string{future, latest}, want: latest},
+		{name: "newer 27 minor beats active 27", preferred: current, paths: []string{patch}, want: patch},
+		{name: "active wins version tie", preferred: equal, paths: []string{patch, current}, want: equal},
 		{name: "skip invalid SDK and sort numerically", preferred: unsupported, paths: []string{old, unsupported, alias, latest}, want: latest},
 		{name: "missing active SDK", preferred: filepath.Join(root, "missing.sdk"), paths: []string{old}, want: old},
 		{name: "xcrun unavailable", paths: []string{old}, want: old},
-		{name: "explicit older SDK", explicit: old, preferred: unsupported, want: old},
+		{name: "explicit older SDK", explicit: old, preferred: current, paths: []string{patch}, want: old},
 		{name: "explicit SDK 27", explicit: current, paths: []string{latest}, want: current},
 		{name: "active SDK 27", preferred: current, paths: []string{latest}, want: current},
-		{name: "newer numeric SDK", paths: []string{current, future}, want: future},
+		{name: "explicit SDK 28 fails", explicit: future, paths: []string{patch}, wantErr: "SDKROOT"},
+		{name: "only SDK 28", preferred: future, paths: []string{future}, wantErr: "27.x or earlier"},
 		{name: "explicit invalid SDK fails", explicit: unsupported, paths: []string{latest}, wantErr: "SDKROOT"},
 		{name: "explicit missing SDK fails", explicit: filepath.Join(root, "missing.sdk"), paths: []string{latest}, wantErr: "SDKROOT"},
 		{name: "only unsupported SDKs", preferred: unsupported, paths: []string{unsupported, unknown}, wantErr: "install a macOS SDK"},
@@ -75,7 +82,7 @@ func TestSelectMacOSSDK(t *testing.T) {
 					t.Fatalf("SDK = %q, want %q", sdk.path, want)
 				}
 			}
-			if (tc.explicit != "" || tc.preferred == old) && discovered {
+			if tc.explicit != "" && discovered {
 				t.Fatal("unexpected alternative SDK search")
 			}
 		})
@@ -92,6 +99,7 @@ func TestReadMacOSSDKVersion(t *testing.T) {
 		{"MacOSX26.5.sdk", "", true},
 		{"MacOSX26.5.sdk", "27.0", true}, // Metadata is authoritative.
 		{"MacOSX27.sdk", "", true},
+		{"MacOSX27.sdk", "28.0", false},
 		{"MacOSX.sdk", "", false},
 		{"MacOSX.sdk", "garbage", false},
 		{"MacOSX.sdk", "26.bad", false},
@@ -236,11 +244,11 @@ func TestGetMacOSSDKEnvironment(t *testing.T) {
 	old := writeMacOSSDK(t, filepath.Join(root, "active-old", "MacOSX26.sdk"), "26.0")
 	unsupported := writeMacOSSDK(t, filepath.Join(root, "active-invalid", "Invalid.sdk"), "invalid")
 	developer := filepath.Join(root, "Developer with spaces")
-	// A high numeric version makes this fixture win over any SDKs on the
-	// test machine while exercising the real discovery and selection path.
-	fallback := writeMacOSSDK(t, filepath.Join(developer, "SDKs", "MacOSX999.sdk"), "999")
+	// Use a synthetic minor version within the supported major so this fixture
+	// sorts ahead of real SDKs on the test machine.
+	fallback := writeMacOSSDK(t, filepath.Join(developer, "SDKs", "MacOSX27.999999.sdk"), "27.999999")
 	for _, tc := range []struct{ name, explicit, active, developer, want string }{
-		{"active older SDK", "", old, "", old},
+		{"active older SDK", "", old, "", fallback},
 		{"invalid SDK with DEVELOPER_DIR", "", unsupported, developer, fallback},
 		{"invalid SDK with xcode-select", "", unsupported, "", fallback},
 		{"xcrun fails", "", "", developer, fallback},
