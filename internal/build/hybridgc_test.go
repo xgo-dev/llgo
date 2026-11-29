@@ -171,19 +171,19 @@ func TestResolveBuildConfigRejectsUnsupportedHybridGC(t *testing.T) {
 }
 
 func TestPlan9AsmHybridGCMatchesTargetSupport(t *testing.T) {
-	if opt := plan9asmTranslateOptions(&Config{Goos: "darwin", Goarch: "arm64", Tags: "hybridgc"}, nil); !opt.NativeHybridGC || opt.NativeBDWGC {
+	if opt := plan9asmTestOptions(&Config{Goos: "darwin", Goarch: "arm64", Tags: "hybridgc"}, nil); !opt.NativeHybridGC || opt.NativeBDWGC {
 		t.Fatalf("darwin/arm64 hybridgc: got %+v, want NativeHybridGC=true NativeBDWGC=false", opt)
 	}
-	if opt := plan9asmTranslateOptions(&Config{Goos: "linux", Goarch: "arm64", Tags: "hybridgc"}, nil); !opt.NativeHybridGC || opt.NativeBDWGC {
+	if opt := plan9asmTestOptions(&Config{Goos: "linux", Goarch: "arm64", Tags: "hybridgc"}, nil); !opt.NativeHybridGC || opt.NativeBDWGC {
 		t.Fatalf("linux/arm64 hybridgc: got %+v, want NativeHybridGC=true NativeBDWGC=false", opt)
 	}
-	if opt := plan9asmTranslateOptions(&Config{Goos: "linux", Goarch: "arm64"}, nil); opt.NativeHybridGC || !opt.NativeBDWGC {
+	if opt := plan9asmTestOptions(&Config{Goos: "linux", Goarch: "arm64"}, nil); opt.NativeHybridGC || !opt.NativeBDWGC {
 		t.Fatalf("linux/arm64 default: got %+v, want NativeHybridGC=false NativeBDWGC=true", opt)
 	}
-	if opt := plan9asmTranslateOptions(&Config{Goos: "linux", Goarch: "386", Tags: "hybridgc"}, nil); opt.NativeHybridGC || opt.NativeBDWGC {
+	if opt := plan9asmTestOptions(&Config{Goos: "linux", Goarch: "386", Tags: "hybridgc"}, nil); opt.NativeHybridGC || opt.NativeBDWGC {
 		t.Fatalf("linux/386 hybridgc: got %+v, want both false", opt)
 	}
-	if opt := plan9asmTranslateOptions(&Config{Goos: "windows", Goarch: "amd64", Tags: "hybridgc"}, nil); opt.NativeHybridGC || opt.NativeBDWGC {
+	if opt := plan9asmTestOptions(&Config{Goos: "windows", Goarch: "amd64", Tags: "hybridgc"}, nil); opt.NativeHybridGC || opt.NativeBDWGC {
 		t.Fatalf("windows/amd64 hybridgc: got %+v, want both false", opt)
 	}
 }

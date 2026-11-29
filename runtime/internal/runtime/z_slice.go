@@ -178,7 +178,7 @@ func GrowSliceAligned(src Slice, num, etSize, etAlign int, hasPointers bool) Sli
 		}
 		if oldLen != 0 {
 			if hasPointers {
-				memmoveWithBarrier(p, src.data, uintptr(oldLen*etSize))
+				copyToFresh(p, src.data, uintptr(oldLen*etSize))
 			} else {
 				c.Memcpy(p, src.data, uintptr(oldLen*etSize))
 			}
@@ -342,7 +342,7 @@ func panicgrowslicelen() {
 func SliceClear(t *abi.SliceType, s Slice) {
 	size := uintptr(s.len) * t.Elem.Size()
 	if t.Elem.Pointers() {
-		memclrWithBarrier(s.data, size)
+		writeTyped(t.Elem, s.data, nil, size)
 	} else {
 		c.Memset(s.data, 0, size)
 	}

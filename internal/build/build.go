@@ -705,8 +705,7 @@ func buildInvocation(inv Invocation, plan *initialBuildPlan) (result []Package, 
 	if err != nil {
 		return nil, err
 	}
-	hybridGC, err := configureHybridGC(conf, export.BuildTags)
-	if err != nil {
+	if _, err := configureHybridGC(conf, export.BuildTags); err != nil {
 		return nil, err
 	}
 	applyWasmGCLinkFlags(conf, &export)
@@ -753,9 +752,6 @@ func buildInvocation(inv Invocation, plan *initialBuildPlan) (result []Package, 
 		// sidecar probing code.
 		tags += ",llgo_pclntab_external"
 		tags += conf.PCLNLoad.buildTags()
-	}
-	if conf.Tags != "" {
-		tags += "," + conf.Tags
 	}
 	if len(export.BuildTags) > 0 {
 		tags += "," + strings.Join(export.BuildTags, ",")
@@ -826,7 +822,6 @@ func buildInvocation(inv Invocation, plan *initialBuildPlan) (result []Package, 
 	prog.EnableLogicalGoroutineLocality(usesSingleWorkerWasmScheduler(conf))
 	prog.EnableThreadLocalGCRoots(useThreadLocalGCRoots(conf, wasmGC, wasmWorkers))
 	prog.EnableCooperativeSafepoints(wasmGC || wasmWorkers.Enabled())
-	prog.EnableWriteBarrier(hybridGC)
 	if conf.PthreadStackSize > 0 {
 		prog.SetPthreadStackSize(uint64(conf.PthreadStackSize))
 	}
@@ -897,7 +892,8 @@ func buildInvocation(inv Invocation, plan *initialBuildPlan) (result []Package, 
 	if err := applyPackageLoadFlags(cfg, sourceGo.GOFLAGS); err != nil {
 		return nil, fmt.Errorf("parse Go package flags: %w", err)
 	}
-	hybridGC, err = configureHybridGC(conf, export.BuildTags, parseSourcePatchBuildTags(cfg.BuildFlags))
+	cfg.BuildFlags = canonicalPackageTags(cfg.BuildFlags, len(cfg.BuildFlags)-len(goBuildFlags), tags, conf.Tags)
+	hybridGC, err := validateHybridGCTags(conf, parseSourcePatchBuildTags(cfg.BuildFlags))
 	if err != nil {
 		return nil, err
 	}

@@ -54,10 +54,6 @@ func lowerNativeTailTransfers(mod llvm.Module, src []byte, sigs map[string]asm.F
 	return nil
 }
 
-func wrapNativeTailBDWGC(mod llvm.Module, native llvm.Value) {
-	wrapNativeTailBlocking(mod, native, "GC_do_blocking")
-}
-
 // wrapNativeTailBlocking snapshots the native stack before foreign code can
 // switch SP so the active collector scans that saved stack instead of a guest
 // heap stack. All arguments stay rooted in the active caller frame.

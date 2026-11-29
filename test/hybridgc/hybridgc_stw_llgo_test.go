@@ -27,7 +27,7 @@ import (
 	"syscall"
 	"testing"
 	"time"
-	_ "unsafe"
+	"unsafe"
 )
 
 //go:linkname usingSharedSIGURG C.llgo_hgc_using_shared_sigurg
@@ -102,9 +102,14 @@ func TestControlledInSTWSIGURGDelivery(t *testing.T) {
 			close(gcDone)
 		}()
 
+		deadline := time.Now().Add(3 * time.Second)
 		wbCritEnter()
 		startGC.Store(true)
 		for wbSigPending() == 0 {
+			if time.Now().After(deadline) {
+				wbCritExit()
+				t.Fatalf("round %d: no pending GC suspension within 3 seconds", round)
+			}
 		}
 		// STW #1 is now deterministically active (stw_requested == 1) and
 		// stop_the_world() has sent async SIGURG to running mutators.
@@ -143,4 +148,25 @@ func TestControlledInSTWSIGURGDelivery(t *testing.T) {
 		t.Fatalf("unexpected spurious SIGUSR2 delivered during GC: %v", sig)
 	default:
 	}
+}
+
+//go:linkname registerCancelable github.com/xgo-dev/llgo/runtime/internal/runtime.AddCancelableCleanupPtr
+func registerCancelable(unsafe.Pointer, func()) uint64
+
+//go:linkname stopCancelable github.com/xgo-dev/llgo/runtime/internal/runtime.StopCleanupPtr
+func stopCancelable(uint64)
+
+func TestStoppedCleanupSlotReuse(t *testing.T) {
+	target := new([32]byte)
+	var previous uint64
+	for i := 0; i < 256; i++ {
+		id := registerCancelable(unsafe.Pointer(target), func() { t.Error("stopped cleanup ran") })
+		if i > 0 && (uint32(id) != uint32(previous) || id == previous) {
+			t.Fatalf("stopped cleanup slot was not reused with a new generation: %x -> %x", previous, id)
+		}
+		stopCancelable(previous)
+		stopCancelable(id)
+		previous = id
+	}
+	runtime.KeepAlive(target)
 }

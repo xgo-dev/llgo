@@ -95,6 +95,12 @@ func BulkBarrier(dst, src unsafe.Pointer, size uintptr)
 //go:linkname BulkBarrierClear C.llgo_hgc_wb_clear
 func BulkBarrierClear(dst unsafe.Pointer, size uintptr)
 
+//go:linkname CopyToFresh C.llgo_hgc_copy_to_fresh
+func CopyToFresh(dst, src unsafe.Pointer, size uintptr)
+
+//go:linkname WriteTyped C.llgo_hgc_write_typed
+func WriteTyped(dst, src unsafe.Pointer, size, elemSize, ptrBytes uintptr, bitmap *byte)
+
 //go:linkname MemmovePtr C.llgo_hgc_memmove_ptr
 func MemmovePtr(dst, src unsafe.Pointer, size uintptr)
 

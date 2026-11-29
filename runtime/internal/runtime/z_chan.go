@@ -35,6 +35,7 @@ type Chan struct {
 	buf      unsafe.Pointer
 	elemsize int
 	closed   bool
+	noscan   bool
 
 	// When enabled, published under mutex: nonzero when closed, buffered, or a
 	// sender is queued. Nonblocking receivers can skip the lock when it is zero.
@@ -232,6 +233,14 @@ func NewChan(eltSize, cap int) *Chan {
 }
 
 func NewChanAligned(eltSize, cap, eltAlign int) *Chan {
+	return newChanAligned(eltSize, cap, eltAlign, false)
+}
+
+func NewChanNoScanAligned(eltSize, cap, eltAlign int) *Chan {
+	return newChanAligned(eltSize, cap, eltAlign, true)
+}
+
+func newChanAligned(eltSize, cap, eltAlign int, noscan bool) *Chan {
 	if cap < 0 {
 		panicMakeChanSize()
 	}
@@ -242,9 +251,14 @@ func NewChanAligned(eltSize, cap, eltAlign int) *Chan {
 	ret := new(Chan)
 	ret.bubble = CurrentSynctestBubble()
 	ret.elemsize = eltSize
+	ret.noscan = noscan
 	ret.dataqsiz = cap
 	if cap > 0 {
-		ret.buf = AllocUAligned(mem, uintptr(eltAlign))
+		if noscan {
+			ret.buf = AllocAtomicUAligned(mem, uintptr(eltAlign))
+		} else {
+			ret.buf = AllocUAligned(mem, uintptr(eltAlign))
+		}
 	}
 	ret.mutex.init()
 	return ret
@@ -284,14 +298,22 @@ func panicSendOnClosedChan() {
 	panic("send on closed channel")
 }
 
-func zeroChanRecv(v unsafe.Pointer, eltSize int) {
+func (p *Chan) zeroChanRecv(v unsafe.Pointer, eltSize int) {
 	if v != nil && eltSize > 0 {
+		if channelHybridBarrier && p.noscan {
+			c.Memset(v, 0, uintptr(eltSize))
+			return
+		}
 		memclrWithBarrier(v, uintptr(eltSize))
 	}
 }
 
-func copyChanElem(dst, src unsafe.Pointer, eltSize int) {
+func (p *Chan) copyChanElem(dst, src unsafe.Pointer, eltSize int) {
 	if dst != nil && src != nil && eltSize > 0 {
+		if channelHybridBarrier && p.noscan {
+			c.Memmove(dst, src, uintptr(eltSize))
+			return
+		}
 		memmoveWithBarrier(dst, src, uintptr(eltSize))
 	}
 }
@@ -465,9 +487,9 @@ func completeRecvWaiter(w *chanWaiter, src unsafe.Pointer, eltSize int, status w
 		return false, nil
 	}
 	if status.recvOK() {
-		copyChanElem(w.elem, src, eltSize)
+		w.ch.copyChanElem(w.elem, src, eltSize)
 	} else {
-		zeroChanRecv(w.elem, eltSize)
+		w.ch.zeroChanRecv(w.elem, eltSize)
 	}
 	if w.wakeUnderLock() {
 		w.finish(status)
@@ -491,7 +513,7 @@ func recvFromSendWaiter(dst unsafe.Pointer, w *chanWaiter, eltSize int) (bool, *
 	if !claimWaiter(w) {
 		return false, nil
 	}
-	copyChanElem(dst, w.elem, eltSize)
+	w.ch.copyChanElem(dst, w.elem, eltSize)
 	if w.wakeUnderLock() {
 		w.finish(waitSendOK)
 		return true, nil
@@ -532,7 +554,7 @@ func chanTrySendLocked(p *Chan, v unsafe.Pointer, eltSize int) (tryOK bool, clos
 		return true, false, wake
 	}
 	if p.qcount < p.dataqsiz {
-		copyChanElem(chanBuf(p, p.sendx), v, elemSize)
+		p.copyChanElem(chanBuf(p, p.sendx), v, elemSize)
 		p.sendx++
 		if p.sendx == p.dataqsiz {
 			p.sendx = 0
@@ -596,8 +618,8 @@ func chanTryRecvLocked(p *Chan, v unsafe.Pointer, eltSize int) (recvOK bool, try
 			return true, true, wake
 		}
 	} else if p.qcount > 0 {
-		copyChanElem(v, chanBuf(p, p.recvx), elemSize)
-		zeroChanRecv(chanBuf(p, p.recvx), elemSize)
+		p.copyChanElem(v, chanBuf(p, p.recvx), elemSize)
+		p.zeroChanRecv(chanBuf(p, p.recvx), elemSize)
 		p.recvx++
 		if p.recvx == p.dataqsiz {
 			p.recvx = 0
@@ -611,7 +633,7 @@ func chanTryRecvLocked(p *Chan, v unsafe.Pointer, eltSize int) (recvOK bool, try
 			if !claimWaiter(w) {
 				continue
 			}
-			copyChanElem(chanBuf(p, p.sendx), w.elem, elemSize)
+			p.copyChanElem(chanBuf(p, p.sendx), w.elem, elemSize)
 			p.sendx++
 			if p.sendx == p.dataqsiz {
 				p.sendx = 0
@@ -627,7 +649,7 @@ func chanTryRecvLocked(p *Chan, v unsafe.Pointer, eltSize int) (recvOK bool, try
 		return true, true, wake
 	}
 	if p.closed {
-		zeroChanRecv(v, elemSize)
+		p.zeroChanRecv(v, elemSize)
 		return false, true, nil
 	}
 	return false, false, nil
