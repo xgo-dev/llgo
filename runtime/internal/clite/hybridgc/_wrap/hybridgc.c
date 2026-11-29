@@ -260,9 +260,8 @@ typedef struct Span {
 } Span;
 
 typedef struct Arena {
-    uintptr_t base;
-    Span *spans[PAGES_PER_ARENA];
     struct Arena *next;
+    Span *spans[PAGES_PER_ARENA];
 } Arena;
 
 typedef struct L2Table {
@@ -904,7 +903,8 @@ static inline Span *span_of_addr(uintptr_t addr) {
     if (!a) {
         return NULL;
     }
-    uintptr_t page_idx = (addr - a->base) >> PAGE_SHIFT;
+    /* Arenas are aligned to ARENA_SIZE by grow_arena_locked. */
+    uintptr_t page_idx = (addr & (ARENA_SIZE - 1u)) >> PAGE_SHIFT;
     return __atomic_load_n(&a->spans[page_idx], __ATOMIC_ACQUIRE);
 }
 
@@ -917,7 +917,7 @@ static void register_span_in_arena(Span *s) {
         assert(l2 != NULL);
         Arena *a = __atomic_load_n(&l2->arenas[arena_idx & (L2_SIZE - 1u)], __ATOMIC_RELAXED);
         assert(a != NULL);
-        uintptr_t page_idx = (addr - a->base) >> PAGE_SHIFT;
+        uintptr_t page_idx = (addr & (ARENA_SIZE - 1u)) >> PAGE_SHIFT;
         __atomic_store_n(&a->spans[page_idx], s, __ATOMIC_RELEASE);
     }
 }
@@ -949,7 +949,6 @@ static bool grow_arena_locked(size_t min_bytes) {
         if (!a) {
             return false;
         }
-        a->base = abase;
         a->next = g_gc.arenas;
         g_gc.arenas = a;
 
