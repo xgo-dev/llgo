@@ -158,7 +158,7 @@ func Typedmemmove(typ *Type, dst, src unsafe.Pointer) {
 	// barrier, so at worst we've unnecessarily greyed the old
 	// pointer that was in src.
 	if typ.Pointers() {
-		memmoveWithBarrier(dst, src, typ.Size_)
+		writeTyped(typ, dst, src, typ.Size_)
 	} else {
 		c.Memmove(dst, src, typ.Size_)
 	}
@@ -178,7 +178,7 @@ func typedSliceCopy(typ *_type, dstPtr unsafe.Pointer, dstLen int, srcPtr unsafe
 	}
 	size := uintptr(n) * typ.Size_
 	if typ.Pointers() {
-		memmoveWithBarrier(dstPtr, srcPtr, size)
+		writeTyped(typ, dstPtr, srcPtr, size)
 	} else {
 		c.Memmove(dstPtr, srcPtr, size)
 	}
@@ -335,7 +335,7 @@ func reflect_typedslicecopy(elemType *_type, dst, src slice) int {
 // TODO: A "go:nosplitrec" annotation would be perfect for this.
 func Typedmemclr(typ *Type, ptr unsafe.Pointer) {
 	if typ.Pointers() {
-		memclrWithBarrier(ptr, typ.Size_)
+		writeTyped(typ, ptr, nil, typ.Size_)
 	} else {
 		c.Memset(ptr, 0, typ.Size_)
 	}

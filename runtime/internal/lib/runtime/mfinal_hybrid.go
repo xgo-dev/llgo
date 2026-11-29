@@ -18,16 +18,6 @@ import (
 	"github.com/xgo-dev/llgo/runtime/internal/sync/atomic"
 )
 
-type finalizerInterfaceArg struct {
-	typeOrItab unsafe.Pointer
-	data       unsafe.Pointer
-}
-
-const (
-	finalizerStopped        int32 = 1
-	finalizerInterfaceState       = 2
-)
-
 type finalizerEntry struct {
 	fn          any
 	sig         *ffi.Signature
@@ -127,69 +117,6 @@ func SetFinalizer(obj any, finalizer any) {
 	finalizerState.registryMu.Unlock()
 }
 
-func prepareFinalizerArgument(objType, argType *abi.Type) (*ffi.Type, unsafe.Pointer, bool) {
-	if argType == objType {
-		return ffi.TypePointer, nil, true
-	}
-	switch argType.Kind() {
-	case abi.Pointer:
-		if (argType.Uncommon() == nil || objType.Uncommon() == nil) && argType.Elem() == objType.Elem() {
-			return ffi.TypePointer, nil, true
-		}
-	case abi.Interface:
-		if llruntime.Implements(argType, objType) {
-			interfaceType := argType.InterfaceType()
-			typeOrItab := unsafe.Pointer(objType)
-			if len(interfaceType.Methods) != 0 {
-				typeOrItab = unsafe.Pointer(llruntime.NewItab(interfaceType, objType))
-			}
-			return ffi.TypeInterface, typeOrItab, true
-		}
-	}
-	return nil, nil, false
-}
-
-func ifacePointerData(e *eface) unsafe.Pointer {
-	if e._type.IsDirectIface() {
-		return e.data
-	}
-	return *(*unsafe.Pointer)(e.data)
-}
-
-func finalizerFuncType(t *abi.Type) *abi.FuncType {
-	return callbackFuncType(t)
-}
-
-//go:noinline
-func callFinalizer(entry *finalizerEntry, hasInterfaceArg bool) {
-	face := (*eface)(unsafe.Pointer(&entry.fn))
-	cb := decodeCallback(face)
-	var ret unsafe.Pointer
-	if entry.retSize != 0 {
-		ret = llruntime.AllocU(entry.retSize)
-	}
-	var ptr unsafe.Pointer
-	arg := entry.arg
-	if !hasInterfaceArg {
-		ptr = entry.arg
-		arg = unsafe.Pointer(&ptr)
-	}
-	if face._type.HasNativeLayout() {
-		ffi.Call(entry.sig, cb.code, ret, arg)
-	} else if entry.explicitEnv {
-		ffi.CallWithEnv(entry.sig, cb.code, cb.env, ret, unsafe.Pointer(&cb.env), arg)
-	} else {
-		ffi.CallWithEnv(entry.sig, cb.code, cb.env, ret, arg)
-	}
-	// Scrub the address-taken argument slot so -O3/-lto inlining into
-	// runFinalizers cannot leave the finalized object pinned on the idle
-	// worker's conservatively scanned stack frame.
-	atomic.Store(&ptr, nil)
-	KeepAlive(entry.fn)
-	KeepAlive(entry.sig)
-	KeepAlive(entry.argTypes)
-}
-
 //llgo:cdecl
 func setFinalizerCallbackHybrid(ptr c.Pointer, cb c.Pointer) {
 	entry := (*finalizerEntry)(cb)
@@ -217,45 +144,4 @@ func setFinalizerCallbackHybrid(ptr c.Pointer, cb c.Pointer) {
 	}
 	finalizerState.ready.Signal()
 	finalizerState.queueMu.Unlock()
-}
-
-func runFinalizers(started chan struct{}) {
-	llruntime.MarkSystemGoroutine()
-	close(started)
-	for {
-		finalizerState.queueMu.Lock()
-		for finalizerState.head == nil {
-			finalizerState.ready.Wait(&finalizerState.queueMu)
-		}
-		entry := finalizerState.head
-		finalizerState.head = entry.next
-		if finalizerState.head == nil {
-			finalizerState.tail = nil
-		}
-		entry.next = nil
-		finalizerState.queueMu.Unlock()
-
-		finalizerState.registryMu.Lock()
-		if finalizerState.m[entry.key] == entry {
-			delete(finalizerState.m, entry.key)
-		}
-		finalizerState.registryMu.Unlock()
-
-		state := atomic.Load(&entry.state)
-		if state != finalizerStopped {
-			llruntime.MarkUserGoroutine()
-			callFinalizer(entry, state == finalizerInterfaceState)
-			llruntime.MarkSystemGoroutine()
-		}
-		if state == finalizerInterfaceState && entry.arg != nil {
-			atomic.Store(&(*finalizerInterfaceArg)(entry.arg).data, nil)
-		}
-		atomic.Store(&entry.arg, nil)
-		entry = nil
-		llruntime.ScrubStack()
-	}
-}
-
-func hideFinalizerPtr(ptr unsafe.Pointer) uintptr {
-	return ^uintptr(ptr)
 }

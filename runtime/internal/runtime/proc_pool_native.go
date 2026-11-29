@@ -203,10 +203,6 @@ func mPoolPark(ctx *runtimeContext) bool {
 //go:linkname llgoScrubStack C.llgo_scrub_stack
 func llgoScrubStack()
 
-func mPoolScrubStack() {
-	llgoScrubStack()
-}
-
 // ScrubStack zeroes dead stack memory below the caller and volatile registers
 // so long-lived idle worker goroutines (such as finalizer/cleanup workers) do
 // not conservatively pin just-processed heap objects while parked.

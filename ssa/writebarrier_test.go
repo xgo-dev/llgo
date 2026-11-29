@@ -260,7 +260,7 @@ func TestWriteBarrierLowering(t *testing.T) {
 			wantData string
 		}{
 			{"darwin", darwinHGCNoPtrBSSSection, darwinHGCNoPtrDataSection},
-			{"linux", elfHGCNoPtrBSSSection, elfHGCNoPtrDataSection},
+			{"linux", "", ""},
 		} {
 			prog := NewProgram(&Target{GOOS: tc.goos, GOARCH: "arm64"})
 			prog.EnableWriteBarrier(true)

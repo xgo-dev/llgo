@@ -1167,6 +1167,11 @@ func (b Builder) MakeChan(t Type, size Expr) (ret Expr) {
 	}
 	ret.Type = t
 	args := []Expr{eltSize, size}
+	if fn == "NewChan" && prog.WriteBarrierEnabled() && !prog.abi.HasPointers(prog.Elem(t).raw.Type) {
+		align := prog.IntVal(prog.AlignOf(prog.Elem(t)), prog.Int())
+		ret.impl = b.InlineCall(b.Pkg.rtFunc("NewChanNoScanAligned"), eltSize, size, align).impl
+		return
+	}
 	if alignment := prog.AlignOf(prog.Elem(t)); alignment > uint64(prog.GoWordSize()) {
 		fn += "Aligned"
 		args = append(args, prog.IntVal(alignment, prog.Int()))

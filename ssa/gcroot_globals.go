@@ -11,8 +11,6 @@ const WasmGCNoScanSection = "llgo_gc_noscan"
 const (
 	darwinHGCNoPtrDataSection = "__DATA,__hgc_noptr"
 	darwinHGCNoPtrBSSSection  = "__DATA,__hgc_noptrbss,zerofill"
-	elfHGCNoPtrDataSection    = ".data.hgc_noptr"
-	elfHGCNoPtrBSSSection     = ".bss.hgc_noptr"
 )
 
 func (g Global) excludePointerFreeGlobal() {
@@ -42,8 +40,7 @@ func (g Global) excludePointerFreeGlobal() {
 		return
 	}
 	sec := g.impl.Section()
-	if sec != "" && sec != darwinHGCNoPtrDataSection && sec != darwinHGCNoPtrBSSSection &&
-		sec != elfHGCNoPtrDataSection && sec != elfHGCNoPtrBSSSection {
+	if sec != "" && sec != darwinHGCNoPtrDataSection && sec != darwinHGCNoPtrBSSSection {
 		return
 	}
 	if prog.abi.HasPointers(typ) {
@@ -56,12 +53,6 @@ func (g Global) excludePointerFreeGlobal() {
 			g.impl.SetSection(darwinHGCNoPtrBSSSection)
 		} else {
 			g.impl.SetSection(darwinHGCNoPtrDataSection)
-		}
-	case "linux":
-		if isZero {
-			g.impl.SetSection(elfHGCNoPtrBSSSection)
-		} else {
-			g.impl.SetSection(elfHGCNoPtrDataSection)
 		}
 	}
 }
