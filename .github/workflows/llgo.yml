@@ -369,6 +369,18 @@ jobs:
           disable_search: true
           fail_ci_if_error: true
 
+      - name: Run opt-in hybridgc regressions
+        if: (runner.os == 'Linux' || runner.os == 'macOS') && (runner.arch == 'X64' || runner.arch == 'ARM64')
+        env:
+          LLGO_BUILD_CACHE: "1"
+        shell: bash
+        run: |
+          set -euo pipefail
+          LLGO="$RUNNER_TEMP/llgo-bin/llgo"
+          "$LLGO" test -v -count=1 -timeout=5m -tags=hybridgc ./test/hybridgc
+          HGC_PREEMPT_US=10 "$LLGO" test -v -count=1 -timeout=5m -tags=hybridgc -run '^TestControlledInSTWSIGURGDelivery$' ./test/hybridgc
+          "$LLGO" test -count=1 -timeout=10m -tags=hybridgc ./test/std/runtime ./test/std/sync
+
       - name: Test Hello World with Go 1.20
         if: matrix.os == 'ubuntu-latest'
         uses: ./.github/actions/test-helloworld
