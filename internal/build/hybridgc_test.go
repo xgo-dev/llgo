@@ -118,6 +118,9 @@ func TestConfigureHybridGC(t *testing.T) {
 		},
 	}
 
+	if got, err := configureHybridGC(nil); got || err != nil {
+		t.Fatalf("configureHybridGC(nil) = (%v, %v), want (false, nil)", got, err)
+	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			got, err := configureHybridGC(&tc.conf, tc.extraTags)
@@ -289,6 +292,7 @@ func TestHybridGCRuntimeBuildTagSelection(t *testing.T) {
 		{pkg: "internal/lib/runtime", hybrid: "runtime_gc_hybrid.go", counter: "runtime_gc.go"},
 		{pkg: "internal/lib/runtime", hybrid: "time_wait_unix_hybrid_llgo.go", counter: "time_wait_unix_llgo.go"},
 		{pkg: "internal/lib/runtime", hybrid: "weak_hybrid_llgo.go", counter: "weak_llgo.go"},
+		{pkg: "internal/runtime", hybrid: "alloc_cache_stub.go", counter: "alloc_cache_bdwgc.go"},
 		{pkg: "internal/runtime", hybrid: "chan_sync_darwin_hybrid.go", counter: "chan_sync_darwin_default.go", onlyOS: "darwin"},
 		{pkg: "internal/runtime", hybrid: "foreign_thread_hybrid.go", counter: "foreign_thread_gc.go"},
 		{pkg: "internal/runtime", hybrid: "gc_init_hybrid.go", counter: "gc_init_bdwgc.go"},

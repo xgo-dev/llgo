@@ -908,3 +908,69 @@ func TestConcurrentWeakValueAcrossGC(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// TestLargePointerSliceAcrossGC verifies that marking a pointer slice exceeding
+// the pre-warmed WorkBuf capacity (>32,768 pointers) both during normal marking
+// and during STW #2 finalizer resurrection dynamically grows WorkBuf slabs
+// without exhausting the pool or corrupting retained objects.
+func TestLargePointerSliceAcrossGC(t *testing.T) {
+	// 1. Retained pointer slice larger than 64 * 512 = 32,768 WorkBuf entries.
+	const liveN = 70000
+	live := make([]*gcNode, liveN)
+	for i := 0; i < liveN; i++ {
+		live[i] = newNode(uint64(i + 1))
+	}
+	for i := 0; i < 3; i++ {
+		runtime.GC()
+	}
+	for i := 0; i < liveN; i += 997 {
+		if live[i] == nil || live[i].ID != uint64(i+1) {
+			t.Fatalf("live[%d] corrupted: %+v", i, live[i])
+		}
+	}
+	if live[liveN-1] == nil || live[liveN-1].ID != liveN {
+		t.Fatalf("live[%d] corrupted: %+v", liveN-1, live[liveN-1])
+	}
+
+	// 2. Finalizer resurrection of a 40,000-pointer slice forces STW #2 serial
+	// tracing to push >32,768 grey objects and grow mmap WorkBuf slabs in STW.
+	type bigHolder struct {
+		refs []*gcNode
+	}
+	const finN = 40000
+	done := make(chan uint64, 1)
+	func() {
+		h := &bigHolder{refs: make([]*gcNode, finN)}
+		for i := 0; i < finN; i++ {
+			h.refs[i] = newNode(uint64(1000000 + i))
+		}
+		runtime.SetFinalizer(h, func(x *bigHolder) {
+			var sum uint64
+			for i := 0; i < len(x.refs); i += 1000 {
+				if x.refs[i] != nil {
+					sum += x.refs[i].ID
+				}
+			}
+			done <- sum
+		})
+	}()
+	for i := 0; i < 6; i++ {
+		runtime.GC()
+		select {
+		case sum := <-done:
+			var want uint64
+			for j := 0; j < finN; j += 1000 {
+				want += uint64(1000000 + j)
+			}
+			if sum != want {
+				t.Fatalf("finalizer checksum = %d, want %d", sum, want)
+			}
+			runtime.KeepAlive(live)
+			return
+		default:
+			time.Sleep(10 * time.Millisecond)
+		}
+	}
+	runtime.KeepAlive(live)
+	t.Fatal("finalizer on large pointer slice did not fire")
+}
