@@ -355,7 +355,6 @@ func deinit() int32 {
 // split at the FIFO into CS-holding chunks. A zero-length transaction (the
 // ReleaseBus drop-CS shape) runs exactly one zero-phase chunk.
 func spiSequence(tx *byte, txLen int32, rx *byte, rxLen int32) int32 {
-	keep := s_bmHeld // while held, CS stays low from the first chunk on
 	s_bmHeldTrans = s_bmHeldTrans || s_bmHeld
 	tpos, rpos := int32(0), int32(0)
 	for {
@@ -367,6 +366,10 @@ func spiSequence(tx *byte, txLen int32, rx *byte, rxLen int32) int32 {
 		if rchunk > spiFifoBytes {
 			rchunk = spiFifoBytes
 		}
+		more := tpos+tchunk < txLen || rpos+rchunk < rxLen
+		// CS stays low from the first chunk on while the bus is held, or
+		// while another chunk follows; the final chunk releases it.
+		keep := s_bmHeld || more
 		var txp, rxp *byte
 		if tchunk > 0 && tx != nil {
 			txp = ptrAt(tx, tpos)
@@ -379,10 +382,9 @@ func spiSequence(tx *byte, txLen int32, rx *byte, rxLen int32) int32 {
 		}
 		tpos += tchunk
 		rpos += rchunk
-		if tpos >= txLen && rpos >= rxLen {
+		if !more {
 			return 0
 		}
-		keep = true // middle chunks hold CS; the last one releases it
 	}
 }
 
