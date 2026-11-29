@@ -60,6 +60,16 @@ func ThreadIsRegistered() c.Int
 //go:linkname UnregisterMyThread C.GC_unregister_my_thread
 func UnregisterMyThread() c.Int
 
+//llgo:cdecl
+type BlockingFunc func(c.Pointer) c.Pointer
+
+// DoBlocking runs fn with the current thread marked inactive to the collector
+// so stop-the-world collections neither suspend the thread nor scan stack
+// frames below this call.
+//
+//go:linkname DoBlocking C.GC_do_blocking
+func DoBlocking(fn BlockingFunc, clientData c.Pointer) c.Pointer
+
 //go:linkname Malloc C.GC_malloc
 func Malloc(size uintptr) c.Pointer
 
@@ -67,6 +77,12 @@ func Malloc(size uintptr) c.Pointer
 //
 //go:linkname MallocAtomic C.GC_malloc_atomic
 func MallocAtomic(size uintptr) c.Pointer
+
+// MallocMany returns a freelist of zeroed normal (pointer-bearing) objects
+// linked through their first word, amortizing the global allocation lock.
+//
+//go:linkname MallocMany C.GC_malloc_many
+func MallocMany(size uintptr) c.Pointer
 
 // Memalign allocates scanned storage; the result may be an interior pointer.
 //
@@ -85,6 +101,11 @@ func Realloc(ptr c.Pointer, size uintptr) c.Pointer
 //
 //go:linkname Base C.GC_base
 func Base(ptr c.Pointer) c.Pointer
+
+// Size returns the actual allocated size in bytes of the collector block at ptr.
+//
+//go:linkname Size C.GC_size
+func Size(ptr c.Pointer) uintptr
 
 //go:linkname Free C.GC_free
 func Free(ptr c.Pointer)

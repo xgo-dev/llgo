@@ -37,6 +37,9 @@ func main() {
 // run resolves Reset once, stores its code+receiver pair as the defer payload,
 // then invokes exactly that payload from cleanup under a recover frame.
 // CHECK-LABEL: define void @main.run(%"{{.*}}iface" %0){{.*}} {
+// The Defer frame is hoisted to the entry block: the branchy method nil
+// check splits the flow before initDeferState runs, so hoistSlot is true.
+// CHECK: [[FRAME:%.*]] = alloca %"{{.*}}Defer", align 8
 // CHECK: [[RESET_ITAB:%.*]] = extractvalue %"{{.*}}/runtime/internal/runtime.iface" %0, 0
 // CHECK: [[RESET_ITAB_NIL:%.*]] = icmp eq ptr [[RESET_ITAB]], null
 // CHECK: br i1 [[RESET_ITAB_NIL]], label %{{[^,]+}}, label %{{[^ ]+}}
@@ -48,7 +51,6 @@ func main() {
 // CHECK-NEXT: [[RESET_CALL:%.*]] = insertvalue { ptr, ptr } [[RESET_CALL0]], ptr [[RESET_RECEIVER]], 1
 // CHECK: [[DEFER_SLOT:%.*]] = call ptr @"{{.*}}ThreadDeferSlot"()
 // CHECK-NEXT: [[PREV_DEFER:%.*]] = load ptr, ptr [[DEFER_SLOT]]
-// CHECK: [[FRAME:%.*]] = alloca %"{{.*}}Defer", align 8
 // CHECK: store ptr [[PREV_DEFER]], ptr {{%.*}}
 // CHECK: store ptr [[FRAME]], ptr [[DEFER_SLOT]]
 // CHECK: [[HEAD:%.*]] = getelementptr inbounds nuw %"{{.*}}Defer", ptr [[FRAME]], i32 0, i32 5

@@ -21,6 +21,7 @@ import (
 
 	c "github.com/xgo-dev/llgo/runtime/internal/clite"
 	"github.com/xgo-dev/llgo/runtime/internal/runtime/math"
+	"github.com/xgo-dev/llgo/runtime/internal/sync/atomic"
 )
 
 // -----------------------------------------------------------------------------
@@ -44,6 +45,11 @@ type Chan struct {
 
 	sendq chanWaitq
 	recvq chanWaitq
+
+	// Lock-free exponential-backoff spin cooldown word (address-wait fast-path
+	// parkFast). Placed after the mutex-protected queue headers to keep
+	// sleeping-waiter backoff writes away from recvReady/mutex hot fields.
+	spinCooldown uint32
 }
 
 type chanWaitq struct {
@@ -62,21 +68,100 @@ type chanWaiter struct {
 	size int
 	send bool
 
-	queued bool
-	status waitStatus
+	queued   bool
+	fastWait bool
+	isHead   bool
+	status   waitStatus
 
-	signal chanSignal
+	// Non-nil for ordinary single-channel waiters; select waiters share
+	// sel.signal so they do not carry unused per-case chanSignal storage.
+	signal *chanSignal
 
 	sel       *selectState
 	caseIndex int
+}
+
+type singleChanWaiter struct {
+	waiter      chanWaiter
+	signal      chanSignal
+	signalReady bool
 }
 
 type selectState struct {
 	synctest *SynctestWaiter
 	signal   chanSignal
 
-	status waitStatus
-	chosen int
+	status   uint32
+	chosen   int
+	fastWait bool
+}
+
+type selectCache struct {
+	state        selectState
+	spinCooldown uint32
+	waiters      [selectInlineChanCount]chanWaiter
+}
+
+func resetSelectState(state *selectState) {
+	state.synctest = nil
+	atomic.Store(&state.status, uint32(waitPending))
+	state.chosen = -1
+	state.fastWait = false
+}
+
+func acquireSelectCache() *selectCache {
+	if gp := getg(); gp != nil && gp.selectCache != nil {
+		sc := gp.selectCache
+		gp.selectCache = nil
+		resetSelectState(&sc.state)
+		return sc
+	}
+	sc := (*selectCache)(c.Malloc(unsafe.Sizeof(selectCache{})))
+	if sc == nil {
+		panic("out of memory")
+	}
+	c.Memset(unsafe.Pointer(sc), 0, unsafe.Sizeof(selectCache{}))
+	sc.state.signal.initFast()
+	resetSelectState(&sc.state)
+	return sc
+}
+
+func releaseSelectCache(sc *selectCache, used int) {
+	sc.state.synctest = nil
+	for i := 0; i < used; i++ {
+		sc.waiters[i] = chanWaiter{}
+	}
+	if gp := getg(); gp != nil && gp.selectCache == nil {
+		gp.selectCache = sc
+		return
+	}
+	sc.state.signal.destroy()
+	c.Free(unsafe.Pointer(sc))
+}
+
+func freeSelectCache(gp *g) {
+	if gp != nil && gp.selectCache != nil {
+		gp.selectCache.state.signal.destroy()
+		c.Free(unsafe.Pointer(gp.selectCache))
+		gp.selectCache = nil
+	}
+}
+
+func prepareSelectCacheForTesting() bool {
+	if getg().selectCache != nil {
+		return true
+	}
+	releaseSelectCache(acquireSelectCache(), 0)
+	return false
+}
+
+func freeChanWaiter(gp *g) {
+	if gp != nil && gp.chanWaiter != nil {
+		if gp.chanWaiter.signalReady {
+			gp.chanWaiter.signal.destroy()
+		}
+		gp.chanWaiter = nil
+	}
 }
 
 type waitStatus uint8
@@ -106,6 +191,7 @@ func (q *chanWaitq) enqueue(w *chanWaiter) {
 	w.prev = q.last
 	w.next = nil
 	w.queued = true
+	w.isHead = q.last == nil
 	if q.last == nil {
 		q.first = w
 	} else {
@@ -217,14 +303,28 @@ func chanBuf(p *Chan, i int) unsafe.Pointer {
 }
 
 func newChanWaiter(ch *Chan, elem unsafe.Pointer, eltSize int, send bool) *chanWaiter {
-	var w *chanWaiter
+	var sw *singleChanWaiter
 	if gp := getg(); gp != nil {
-		w = gp.chanWaiter
+		sw = gp.chanWaiter
 		gp.chanWaiter = nil
 	}
-	if w == nil {
-		w = new(chanWaiter)
+	if sw == nil {
+		sw = new(singleChanWaiter)
 	}
+	if !sw.signalReady {
+		sw.signal.initFast()
+		sw.signalReady = true
+	}
+	w := &sw.waiter
+	w.synctest = nil
+	w.prev = nil
+	w.next = nil
+	w.all = nil
+	w.queued = false
+	w.isHead = false
+	w.status = waitPending
+	w.sel = nil
+	w.caseIndex = 0
 	if ch.bubble != nil {
 		w.synctest = NewSynctestWaiter()
 	}
@@ -232,25 +332,16 @@ func newChanWaiter(ch *Chan, elem unsafe.Pointer, eltSize int, send bool) *chanW
 	w.elem = elem
 	w.size = eltSize
 	w.send = send
-	w.signal.init()
-	w.signal.lock()
-	return w
-}
-
-func newSelectState() *selectState {
-	state := (*selectState)(c.Malloc(unsafe.Sizeof(selectState{})))
-	if state == nil {
-		panic("out of memory")
+	w.signal = &sw.signal
+	if w.synctest == nil && sw.signal.useFast() {
+		w.fastWait = true
+		sw.signal.resetFast()
+		return w
 	}
-	c.Memset(unsafe.Pointer(state), 0, unsafe.Sizeof(selectState{}))
-	state.chosen = -1
-	state.signal.init()
-	return state
-}
-
-func freeSelectState(state *selectState) {
-	state.signal.destroy()
-	c.Free(unsafe.Pointer(state))
+	w.fastWait = false
+	sw.signal.ensureMutexInit()
+	sw.signal.lock()
+	return w
 }
 
 func newSelectWaiter(ch *Chan, elem unsafe.Pointer, eltSize int, send bool, state *selectState, caseIndex int) *chanWaiter {
@@ -268,46 +359,71 @@ func newSelectWaiter(ch *Chan, elem unsafe.Pointer, eltSize int, send bool, stat
 	return w
 }
 
-func freeSelectWaiters(w *chanWaiter) {
-	for w != nil {
-		next := w.all
-		c.Free(unsafe.Pointer(w))
-		w = next
-	}
-}
-
 func (w *chanWaiter) wait() waitStatus {
+	sig := w.signal
+	var status waitStatus
+	if w.fastWait {
+		sig.parkFast(&w.ch.spinCooldown, w.isHead)
+		status = w.status
+		// Clear channel/element pointers before caching, including on panic wakes,
+		// while keeping the lock-free signal initialized for reuse.
+		w.synctest = nil
+		w.prev = nil
+		w.next = nil
+		w.all = nil
+		w.ch = nil
+		w.elem = nil
+		w.sel = nil
+		w.queued = false
+		w.fastWait = false
+		w.isHead = false
+		w.status = waitPending
+		sw := (*singleChanWaiter)(unsafe.Pointer(w))
+		if gp := getg(); gp != nil && gp.chanWaiter == nil {
+			gp.chanWaiter = sw
+		} else {
+			sig.destroy()
+		}
+		return status
+	}
 	for !w.status.done() {
 		w.synctest.Block()
-		w.signal.park()
+		sig.park()
 	}
-	w.signal.unlock()
-	w.signal.destroy()
-	status := w.status
-	// finish holds the signal lock through notification. After reacquiring it,
-	// no further users remain: mutex destruction/reuse is permitted after
-	// release even if the previous unlock call has not returned yet.
-	// Clear channel/element pointers before caching, including on panic wakes.
-	*w = chanWaiter{}
-	// A nested operation may already have filled this one-entry cache.
+	sig.unlock()
+	sig.destroy()
+	status = w.status
+	sw := (*singleChanWaiter)(unsafe.Pointer(w))
+	*sw = singleChanWaiter{}
 	if gp := getg(); gp != nil && gp.chanWaiter == nil {
-		gp.chanWaiter = w
+		gp.chanWaiter = sw
 	}
 	return status
 }
 
-// finish keeps the signal locked through ready. An ordinary waiter can otherwise
-// wake spuriously, observe completion, and destroy its signal before ready runs.
-// Select cleanup also acquires the channel lock held by finish's caller, which
-// protects its signal's lifetime. Use the same ordering so notification completes
-// under the signal lock in both branches.
+// finish keeps the signal locked through ready on the mutex/cond backend. On
+// the lock-free fast path (non-synctest Darwin/Linux/Windows address-wait),
+// readyFast uses a 4-state atomic handshake (sigPending/sigSleeping ->
+// sigWaking -> sigDone) so the waiter never reuses or destroys its signal until
+// readyFast completes.
 func (w *chanWaiter) finish(status waitStatus) {
 	if w.sel != nil {
+		if w.sel.fastWait {
+			w.sel.chosen = w.caseIndex
+			atomic.Store(&w.sel.status, uint32(status))
+			w.sel.signal.readyFast()
+			return
+		}
 		w.sel.signal.lock()
-		w.sel.status = status
+		atomic.Store(&w.sel.status, uint32(status))
 		w.sel.synctest.Wake()
 		w.sel.signal.ready()
 		w.sel.signal.unlock()
+		return
+	}
+	if w.fastWait {
+		w.status = status
+		w.signal.readyFast()
 		return
 	}
 	w.signal.lock()
@@ -319,12 +435,16 @@ func (w *chanWaiter) finish(status waitStatus) {
 
 func claimWaiter(w *chanWaiter) bool {
 	if w.sel != nil {
+		if w.sel.fastWait {
+			_, won := atomic.CompareAndExchange(&w.sel.status, uint32(waitPending), uint32(waitClaimed))
+			return won
+		}
 		w.sel.signal.lock()
-		if w.sel.status != waitPending {
+		if waitStatus(atomic.Load(&w.sel.status)) != waitPending {
 			w.sel.signal.unlock()
 			return false
 		}
-		w.sel.status = waitClaimed
+		atomic.Store(&w.sel.status, uint32(waitClaimed))
 		w.sel.chosen = w.caseIndex
 		w.sel.signal.unlock()
 		return true
@@ -332,67 +452,86 @@ func claimWaiter(w *chanWaiter) bool {
 	return true
 }
 
-func completeRecvWaiter(w *chanWaiter, src unsafe.Pointer, eltSize int, status waitStatus) bool {
+// wakeUnderLock reports whether w must be woken before releasing Chan.mutex.
+// Durable synctest waiters keep in-lock completion so bubble wake/idle accounting
+// stays serialized with the channel state transition. Non-durable waiters
+// (including a bubbled goroutine operating on an unbubbled channel, where
+// synctest is nil) defer finish() until after Chan.mutex is released so OS wake
+// syscalls do not extend the channel critical section.
+func (w *chanWaiter) wakeUnderLock() bool {
+	return w.synctest != nil || (w.sel != nil && w.sel.synctest != nil)
+}
+
+func completeRecvWaiter(w *chanWaiter, src unsafe.Pointer, eltSize int, status waitStatus) (bool, *chanWaiter) {
 	if !claimWaiter(w) {
-		return false
+		return false, nil
 	}
 	if status.recvOK() {
 		copyChanElem(w.elem, src, eltSize)
 	} else {
 		zeroChanRecv(w.elem, eltSize)
 	}
-	w.finish(status)
-	return true
-}
-
-func completeSendWaiter(w *chanWaiter, status waitStatus) bool {
-	if !claimWaiter(w) {
-		return false
+	if w.wakeUnderLock() {
+		w.finish(status)
+		return true, nil
 	}
-	w.finish(status)
-	return true
+	return true, w
 }
 
-func recvFromSendWaiter(dst unsafe.Pointer, w *chanWaiter, eltSize int) bool {
+func completeSendWaiter(w *chanWaiter, status waitStatus) (bool, *chanWaiter) {
 	if !claimWaiter(w) {
-		return false
+		return false, nil
+	}
+	if w.wakeUnderLock() {
+		w.finish(status)
+		return true, nil
+	}
+	return true, w
+}
+
+func recvFromSendWaiter(dst unsafe.Pointer, w *chanWaiter, eltSize int) (bool, *chanWaiter) {
+	if !claimWaiter(w) {
+		return false, nil
 	}
 	copyChanElem(dst, w.elem, eltSize)
-	w.finish(waitSendOK)
-	return true
+	if w.wakeUnderLock() {
+		w.finish(waitSendOK)
+		return true, nil
+	}
+	return true, w
 }
 
-func dequeueRecvAndComplete(p *Chan, src unsafe.Pointer, eltSize int, status waitStatus) bool {
+func dequeueRecvAndComplete(p *Chan, src unsafe.Pointer, eltSize int, status waitStatus) (bool, *chanWaiter) {
 	for {
 		w := p.recvq.dequeue()
 		if w == nil {
-			return false
+			return false, nil
 		}
-		if completeRecvWaiter(w, src, eltSize, status) {
-			return true
+		if ok, wake := completeRecvWaiter(w, src, eltSize, status); ok {
+			return true, wake
 		}
 	}
 }
 
-func dequeueSendAndRecv(p *Chan, dst unsafe.Pointer, eltSize int) bool {
+func dequeueSendAndRecv(p *Chan, dst unsafe.Pointer, eltSize int) (bool, *chanWaiter) {
 	for {
 		w := p.sendq.dequeue()
 		if w == nil {
-			return false
+			return false, nil
 		}
-		if recvFromSendWaiter(dst, w, eltSize) {
-			return true
+		if ok, wake := recvFromSendWaiter(dst, w, eltSize); ok {
+			return true, wake
 		}
 	}
 }
 
-func chanTrySendLocked(p *Chan, v unsafe.Pointer, eltSize int) (tryOK bool, closed bool) {
+func chanTrySendLocked(p *Chan, v unsafe.Pointer, eltSize int) (tryOK bool, closed bool, wake *chanWaiter) {
 	elemSize := p.elemsize
 	if p.closed {
-		return false, true
+		return false, true, nil
 	}
-	if dequeueRecvAndComplete(p, v, elemSize, waitRecvOK) {
-		return true, false
+	if ok, wake := dequeueRecvAndComplete(p, v, elemSize, waitRecvOK); ok {
+		return true, false, wake
 	}
 	if p.qcount < p.dataqsiz {
 		copyChanElem(chanBuf(p, p.sendx), v, elemSize)
@@ -401,9 +540,9 @@ func chanTrySendLocked(p *Chan, v unsafe.Pointer, eltSize int) (tryOK bool, clos
 			p.sendx = 0
 		}
 		p.qcount++
-		return true, false
+		return true, false, nil
 	}
-	return false, false
+	return false, false, nil
 }
 
 func ChanTrySend(p *Chan, v unsafe.Pointer, eltSize int) bool {
@@ -412,8 +551,11 @@ func ChanTrySend(p *Chan, v unsafe.Pointer, eltSize int) bool {
 		return false
 	}
 	p.mutex.Lock()
-	ok, closed := chanTrySendLocked(p, v, eltSize)
+	ok, closed, wake := chanTrySendLocked(p, v, eltSize)
 	p.unlock()
+	if wake != nil {
+		wake.finish(waitRecvOK)
+	}
 	if closed {
 		panicSendOnClosedChan()
 	}
@@ -427,13 +569,16 @@ func ChanSend(p *Chan, v unsafe.Pointer, eltSize int) bool {
 		return false
 	}
 	p.mutex.Lock()
-	ok, closed := chanTrySendLocked(p, v, eltSize)
+	ok, closed, wake := chanTrySendLocked(p, v, eltSize)
 	if closed {
 		p.unlock()
 		panicSendOnClosedChan()
 	}
 	if ok {
 		p.unlock()
+		if wake != nil {
+			wake.finish(waitRecvOK)
+		}
 		return true
 	}
 	w := newChanWaiter(p, v, eltSize, true)
@@ -446,11 +591,11 @@ func ChanSend(p *Chan, v unsafe.Pointer, eltSize int) bool {
 	return true
 }
 
-func chanTryRecvLocked(p *Chan, v unsafe.Pointer, eltSize int) (recvOK bool, tryOK bool) {
+func chanTryRecvLocked(p *Chan, v unsafe.Pointer, eltSize int) (recvOK bool, tryOK bool, wake *chanWaiter) {
 	elemSize := p.elemsize
 	if p.dataqsiz == 0 {
-		if dequeueSendAndRecv(p, v, elemSize) {
-			return true, true
+		if ok, wake := dequeueSendAndRecv(p, v, elemSize); ok {
+			return true, true, wake
 		}
 	} else if p.qcount > 0 {
 		copyChanElem(v, chanBuf(p, p.recvx), elemSize)
@@ -474,16 +619,20 @@ func chanTryRecvLocked(p *Chan, v unsafe.Pointer, eltSize int) (recvOK bool, try
 				p.sendx = 0
 			}
 			p.qcount++
-			w.finish(waitSendOK)
+			if w.wakeUnderLock() {
+				w.finish(waitSendOK)
+			} else {
+				wake = w
+			}
 			break
 		}
-		return true, true
+		return true, true, wake
 	}
 	if p.closed {
 		zeroChanRecv(v, elemSize)
-		return false, true
+		return false, true, nil
 	}
-	return false, false
+	return false, false, nil
 }
 
 func ChanTryRecv(p *Chan, v unsafe.Pointer, eltSize int) (recvOK bool, tryOK bool) {
@@ -492,8 +641,12 @@ func ChanTryRecv(p *Chan, v unsafe.Pointer, eltSize int) (recvOK bool, tryOK boo
 		return false, false
 	}
 	p.mutex.Lock()
-	recvOK, tryOK = chanTryRecvLocked(p, v, eltSize)
+	var wake *chanWaiter
+	recvOK, tryOK, wake = chanTryRecvLocked(p, v, eltSize)
 	p.unlock()
+	if wake != nil {
+		wake.finish(waitSendOK)
+	}
 	return
 }
 
@@ -504,8 +657,11 @@ func ChanRecv(p *Chan, v unsafe.Pointer, eltSize int) (recvOK bool) {
 		return false
 	}
 	p.mutex.Lock()
-	if recvOK, tryOK := chanTryRecvLocked(p, v, eltSize); tryOK {
+	if recvOK, tryOK, wake := chanTryRecvLocked(p, v, eltSize); tryOK {
 		p.unlock()
+		if wake != nil {
+			wake.finish(waitSendOK)
+		}
 		return recvOK
 	}
 	w := newChanWaiter(p, v, eltSize, false)
@@ -526,28 +682,55 @@ func ChanClose(p *Chan) {
 		panic("close of closed channel")
 	}
 	p.closed = true
-	// A woken receiver can observe close before this goroutine unlocks.
-	// Publish first so its subsequent nonblocking receive cannot miss close.
+	// Publish the closed bit before waking any synctest waiter in-lock and before
+	// releasing p.mutex so subsequent lock-free close checks observe close.
 	p.publishRecvClosed()
+	// Reusing w.next for the deferred wake lists is safe because dequeue cleared
+	// next/queued, at most one waiter per select can win claimWaiter, and each
+	// claimed waiter cannot return or be cleaned up until w.finish runs below.
+	var wakeRecvs, wakeRecvsTail *chanWaiter
 	for {
 		w := p.recvq.dequeue()
 		if w == nil {
 			break
 		}
-		if completeRecvWaiter(w, nil, p.elemsize, waitRecvClosed) {
-			continue
+		if ok, wake := completeRecvWaiter(w, nil, p.elemsize, waitRecvClosed); ok && wake != nil {
+			if wakeRecvsTail == nil {
+				wakeRecvs = wake
+			} else {
+				wakeRecvsTail.next = wake
+			}
+			wakeRecvsTail = wake
 		}
 	}
+	var wakeSends, wakeSendsTail *chanWaiter
 	for {
 		w := p.sendq.dequeue()
 		if w == nil {
 			break
 		}
-		if completeSendWaiter(w, waitSendClosed) {
-			continue
+		if ok, wake := completeSendWaiter(w, waitSendClosed); ok && wake != nil {
+			if wakeSendsTail == nil {
+				wakeSends = wake
+			} else {
+				wakeSendsTail.next = wake
+			}
+			wakeSendsTail = wake
 		}
 	}
 	p.unlock()
+	for w := wakeRecvs; w != nil; {
+		next := w.next
+		w.next = nil
+		w.finish(waitRecvClosed)
+		w = next
+	}
+	for w := wakeSends; w != nil; {
+		next := w.next
+		w.next = nil
+		w.finish(waitSendClosed)
+		w = next
+	}
 }
 
 func blockForever() {
@@ -646,17 +829,24 @@ func TrySelect(ops ...ChanOp) (isel int, recvOK, tryOK bool) {
 			continue
 		}
 		op.C.mutex.Lock()
+		var wake *chanWaiter
 		if op.Send {
 			var closed bool
-			tryOK, closed = chanTrySendLocked(op.C, op.Val, int(op.Size))
+			tryOK, closed, wake = chanTrySendLocked(op.C, op.Val, int(op.Size))
 			recvOK = true
 			op.C.unlock()
+			if wake != nil {
+				wake.finish(waitRecvOK)
+			}
 			if closed {
 				panicSendOnClosedChan()
 			}
 		} else {
-			recvOK, tryOK = chanTryRecvLocked(op.C, op.Val, int(op.Size))
+			recvOK, tryOK, wake = chanTryRecvLocked(op.C, op.Val, int(op.Size))
 			op.C.unlock()
+			if wake != nil {
+				wake.finish(waitSendOK)
+			}
 		}
 		if tryOK {
 			return
@@ -693,27 +883,35 @@ func Select(ops ...ChanOp) (isel int, recvOK bool) {
 		}
 		ch := op.C
 		var ready bool
+		var wake *chanWaiter
 		if op.Send {
 			var closed bool
-			ready, closed = chanTrySendLocked(ch, op.Val, int(op.Size))
+			ready, closed, wake = chanTrySendLocked(ch, op.Val, int(op.Size))
 			if closed {
 				unlockSelectChannels(&chans)
 				panicSendOnClosedChan()
 			}
 			if ready {
 				unlockSelectChannels(&chans)
+				if wake != nil {
+					wake.finish(waitRecvOK)
+				}
 				return i, true
 			}
 		} else {
-			recvOK, ready = chanTryRecvLocked(ch, op.Val, int(op.Size))
+			recvOK, ready, wake = chanTryRecvLocked(ch, op.Val, int(op.Size))
 			if ready {
 				unlockSelectChannels(&chans)
+				if wake != nil {
+					wake.finish(waitSendOK)
+				}
 				return i, recvOK
 			}
 		}
 	}
 
-	state := newSelectState()
+	sc := acquireSelectCache()
+	state := &sc.state
 	durable := CurrentSynctestBubble() != nil
 	for _, op := range ops {
 		if op.C != nil && op.C.bubble == nil {
@@ -723,7 +921,17 @@ func Select(ops ...ChanOp) (isel int, recvOK bool) {
 	if durable {
 		state.synctest = NewSynctestWaiter()
 	}
+	if state.synctest == nil && state.signal.useFast() {
+		state.fastWait = true
+		state.signal.resetFast()
+	} else {
+		state.fastWait = false
+		state.signal.ensureMutexInit()
+	}
 
+	inlineUsed := 0
+	hasHeapWaiters := false
+	anyHead := false
 	var waiters *chanWaiter
 	var lastWaiter *chanWaiter
 	for n := 0; n < len(ops); n++ {
@@ -732,11 +940,27 @@ func Select(ops ...ChanOp) (isel int, recvOK bool) {
 		if op.C == nil {
 			continue
 		}
-		w := newSelectWaiter(op.C, op.Val, int(op.Size), op.Send, state, i)
+		var w *chanWaiter
+		if inlineUsed < len(sc.waiters) {
+			w = &sc.waiters[inlineUsed]
+			inlineUsed++
+			w.ch = op.C
+			w.elem = op.Val
+			w.size = int(op.Size)
+			w.send = op.Send
+			w.sel = state
+			w.caseIndex = i
+		} else {
+			w = newSelectWaiter(op.C, op.Val, int(op.Size), op.Send, state, i)
+			hasHeapWaiters = true
+		}
 		if op.Send {
 			op.C.sendq.enqueue(w)
 		} else {
 			op.C.recvq.enqueue(w)
+		}
+		if w.isHead {
+			anyHead = true
 		}
 		if lastWaiter == nil {
 			waiters = w
@@ -747,25 +971,54 @@ func Select(ops ...ChanOp) (isel int, recvOK bool) {
 	}
 	unlockSelectChannels(&chans)
 
-	state.signal.lock()
-	for !state.status.done() {
-		state.synctest.Block()
-		state.signal.park()
+	var status waitStatus
+	if state.fastWait {
+		state.signal.parkFast(&sc.spinCooldown, anyHead)
+		isel = state.chosen
+		status = waitStatus(atomic.Load(&state.status))
+		recvOK = status.recvOK()
+	} else {
+		state.signal.lock()
+		for !waitStatus(atomic.Load(&state.status)).done() {
+			state.synctest.Block()
+			state.signal.park()
+		}
+		isel = state.chosen
+		status = waitStatus(atomic.Load(&state.status))
+		recvOK = status.recvOK()
+		state.signal.unlock()
 	}
-	isel = state.chosen
-	status := state.status
-	recvOK = status.recvOK()
-	state.signal.unlock()
 
 	for w := waiters; w != nil; w = w.all {
+		if w.caseIndex == isel {
+			// Safe to skip cleanupSelectWaiter for the winner: every claimWaiter
+			// call runs immediately after dequeue under ch.mutex, so the winner
+			// is already unlinked and publishRecvReady ran when ch unlocked.
+			continue
+		}
 		cleanupSelectWaiter(w)
 	}
-	freeSelectState(state)
-	freeSelectWaiters(waiters)
+	if hasHeapWaiters {
+		for w := waiters; w != nil; {
+			next := w.all
+			if !isInlineSelectWaiter(w, &sc.waiters) {
+				c.Free(unsafe.Pointer(w))
+			}
+			w = next
+		}
+	}
+	releaseSelectCache(sc, inlineUsed)
 	if status.panicOnWake() {
 		panicSendOnClosedChan()
 	}
 	return
+}
+
+func isInlineSelectWaiter(w *chanWaiter, buf *[selectInlineChanCount]chanWaiter) bool {
+	p := uintptr(unsafe.Pointer(w))
+	lo := uintptr(unsafe.Pointer(&buf[0]))
+	hi := lo + unsafe.Sizeof(*buf)
+	return p >= lo && p < hi
 }
 
 func lockSelectChannels(chans *selectChanList) {

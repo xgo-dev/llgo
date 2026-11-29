@@ -1,4 +1,4 @@
-//go:build (darwin && !(llgo && baremetal && tinygo.riscv32 && !nogc)) || (linux && baremetal && (!llgo || !tinygo.riscv32 || nogc) && !llgo.singlecontext)
+//go:build linux && baremetal && (!llgo || !tinygo.riscv32 || nogc) && !llgo.singlecontext
 
 // The llgo baremetal RV32 fiber targets (llgo && baremetal && tinygo.riscv32
 // && !nogc) compile sema_baremetal_llgo.go instead: pthread_once and the
