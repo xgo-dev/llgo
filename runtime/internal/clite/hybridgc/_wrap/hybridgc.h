@@ -136,6 +136,7 @@ int32_t llgo_hgc_set_gc_percent(int32_t percent);
 
 void *llgo_hgc_malloc(size_t size);
 void *llgo_hgc_malloc_typed(size_t size, size_t ptr_bytes);
+void *llgo_hgc_malloc_bitmap(size_t size, size_t ptr_bytes, const uint8_t *gcdata);
 void *llgo_hgc_malloc_atomic(size_t size);
 void *llgo_hgc_malloc_atomic_z(size_t size);
 void *llgo_hgc_memalign(size_t alignment, size_t size);
@@ -155,11 +156,15 @@ int llgo_hgc_thread_is_registered(void);
 
 void llgo_hgc_wb_ptr(void **slot, void *new_val);
 void llgo_hgc_wb_ptr_checked(void **slot, void *new_val);
+void llgo_hgc_wb_clear_ptr(void **slot);
+void llgo_hgc_wb_clear_ptr_checked(void **slot);
 void llgo_hgc_wb_struct(void *dst, const void *src, size_t size);
+void llgo_hgc_wb_struct_bitmap(void *dst, const void *src, const uint8_t *gcdata, size_t ptr_bytes);
 void llgo_hgc_bulk_barrier(void *dst, const void *src, size_t size);
 void llgo_hgc_write_barrier_ptr(void **slot, void *new_val);
 void llgo_hgc_wb_clear(void *dst, size_t size);
 void llgo_hgc_wb_shade(void *ptr);
+void llgo_hgc_wb_shade_ptr(void *ptr);
 void llgo_hgc_wb_park(void);
 void llgo_hgc_wb_crit_enter(void);
 void llgo_hgc_wb_crit_exit(void);

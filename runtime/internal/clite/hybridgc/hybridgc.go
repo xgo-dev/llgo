@@ -50,6 +50,9 @@ func Malloc(size uintptr) c.Pointer
 //go:linkname MallocTyped C.llgo_hgc_malloc_typed
 func MallocTyped(size, ptrBytes uintptr) c.Pointer
 
+//go:linkname MallocBitmap C.llgo_hgc_malloc_bitmap
+func MallocBitmap(size, ptrBytes uintptr, gcdata *byte) c.Pointer
+
 //go:linkname MallocAtomic C.llgo_hgc_malloc_atomic
 func MallocAtomic(size uintptr) c.Pointer
 
