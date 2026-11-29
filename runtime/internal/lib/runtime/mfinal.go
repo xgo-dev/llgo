@@ -1,4 +1,4 @@
-//go:build !nogc && !wasm && !(baremetal && llgo.baremetal.stdio)
+//go:build !nogc && !wasm && !(baremetal && llgo.baremetal.stdio) && (!hybridgc || !(darwin || linux) || !(amd64 || arm64) || baremetal)
 
 // Copyright 2009 The Go Authors. All rights reserved.
 // Use of this source code is governed by a BSD-style license.
@@ -170,6 +170,7 @@ func finalizerFuncType(t *abi.Type) *abi.FuncType {
 	return callbackFuncType(t)
 }
 
+//go:noinline
 func callFinalizer(entry *finalizerEntry, hasInterfaceArg bool) {
 	face := (*eface)(unsafe.Pointer(&entry.fn))
 	c := decodeCallback(face)
@@ -177,9 +178,10 @@ func callFinalizer(entry *finalizerEntry, hasInterfaceArg bool) {
 	if entry.retSize != 0 {
 		ret = llruntime.AllocU(entry.retSize)
 	}
+	var ptr unsafe.Pointer
 	arg := entry.arg
 	if !hasInterfaceArg {
-		ptr := entry.arg
+		ptr = entry.arg
 		arg = unsafe.Pointer(&ptr)
 	}
 	if face._type.HasNativeLayout() {
@@ -189,6 +191,9 @@ func callFinalizer(entry *finalizerEntry, hasInterfaceArg bool) {
 	} else {
 		ffi.CallWithEnv(entry.sig, c.code, c.env, ret, arg)
 	}
+	// Clear the address-taken argument box so conservative scanning cannot keep
+	// the finalized object (or anything reachable from it) alive while idle.
+	atomic.Store(&ptr, nil)
 	KeepAlive(entry.fn)
 	KeepAlive(entry.sig)
 	KeepAlive(entry.argTypes)
@@ -274,7 +279,15 @@ func runFinalizers(started chan struct{}) {
 		}
 		// A finalizerEntry is registered and dequeued at most once, so no
 		// callback can race this release of its retained argument.
-		entry.arg = nil
+		if state == finalizerInterfaceState && entry.arg != nil {
+			atomic.Store(&(*finalizerInterfaceArg)(entry.arg).data, nil)
+		}
+		atomic.Store(&entry.arg, nil)
+		entry = nil
+		// Scrub callFinalizer's dead stack frame and volatile registers before
+		// parking in ready.Wait so GC_do_blocking cannot conservatively pin the
+		// just-finalized object (and any objects reachable from it).
+		llruntime.ScrubStack()
 	}
 }
 

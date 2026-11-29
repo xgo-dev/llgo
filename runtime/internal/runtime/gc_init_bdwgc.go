@@ -1,4 +1,4 @@
-//go:build !nogc && !baremetal && !wasm
+//go:build !nogc && !baremetal && !wasm && (!hybridgc || !(darwin || linux) || !(amd64 || arm64))
 
 package runtime
 
