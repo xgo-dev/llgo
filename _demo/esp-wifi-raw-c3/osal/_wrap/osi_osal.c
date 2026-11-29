@@ -846,29 +846,27 @@ uint32_t llgo_osal_get_free_heap_size(void) {
 
 /* ---- time ---- */
 
-/* _esp_timer_get_time: 64-bit microseconds from the cycle CSR (240 MHz, the
- * same nominal frequency the llgo esp32s31 clock gate assumes). The 32-bit
- * cycle counter wraps every ~17.9 s; the wrap folds into a base accumulator
- * whenever this function observes the counter go backwards, so callers must
- * hit it at least once per wrap period - the blob calls it at timer and
- * poll granularity, far above that. (A call exactly between the wrap and the
- * next observation would be off by one wrap; accepted for P1.) */
+/* _esp_timer_get_time: 64-bit microseconds. See the comment inside for the
+ * clock source and the wrap discipline. */
 int64_t llgo_osal_esp_timer_get_time(void) {
-    /* The cycle CSR advances at the HP core frequency, 240 MHz on this
-     * target (runtime's baremetalCpuMHz). Converting with *100/24 produced
-     * microseconds a thousand times too small an interval - i.e. a clock
-     * running 1000x fast, which made every blob timer deadline expire
-     * instantly and drove the timer task into dispatching half-initialized
-     * entries (the jump-to-zero at the scan boundary). */
+    /* The cycle read goes through llgoRiscv32Cycle, which the esp32c3-flash
+     * device file overrides with a SYSTIMER unit 0 read at 16 MHz: the emu's
+     * C3 core implements no cycle CSR (csrr cycle traps as an illegal
+     * instruction - exactly how the first scan-path timer call died before
+     * this went through the device hook). The 32-bit counter wraps every
+     * 268 s at 16 MHz; the wrap folds into a base accumulator whenever this
+     * function observes the counter go backwards, so callers must hit it at
+     * least once per wrap period - the blob calls it at timer and poll
+     * granularity, far above that. */
+    extern unsigned int llgoRiscv32Cycle(void);
     static uint32_t s_last_lo;
     static int64_t s_base_us;
-    uint32_t lo;
-    __asm__ volatile ("csrr %0, cycle" : "=r"(lo));
+    uint32_t lo = llgoRiscv32Cycle();
     if (lo < s_last_lo) {
-        s_base_us += (int64_t)4294967296u / 240;
+        s_base_us += (int64_t)4294967296u / 16;
     }
     s_last_lo = lo;
-    return s_base_us + (int64_t)lo / 240; /* 240 MHz -> us */
+    return s_base_us + (int64_t)lo / 16; /* 16 MHz -> us */
 }
 
 /* _get_time: wall-clock seconds; no RTC on the baremetal target, so 0. The
