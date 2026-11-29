@@ -786,23 +786,23 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v7
-      # Homebrew has no Intel macOS LLVM 23 bottle. The locked development
-      # environment includes the native SDK and activates its cgo flags.
+      # Homebrew has no Intel macOS LLVM 23 bottle.
       - name: Install the Intel macOS LLVM SDK
         uses: prefix-dev/setup-pixi@9936258fee697aff89b3fed6ca1f80a382ef694e # v0.11.3
         with:
           pixi-version: v0.85.0
           manifest-path: dev/pixi.toml
           locked: true
-          activate-environment: true
-      - name: Verify the Intel LLVM SDK
+      - name: Select the Intel LLVM SDK
         shell: bash
         run: |
-          llvm-config --version --host-target
-          [[ "$(llvm-config --version)" == 23.* ]]
-          ld64.lld --version
-          # setup-go prepends its bin directory but inherits GOROOT.
-          echo 'GOROOT=' >> "$GITHUB_ENV"
+          # Full Pixi activation also exports GOROOT and compiler-build flags
+          # that would link the cgo test programs against LLVM.
+          llvm_bin="$(pixi run --locked --manifest-path dev/pixi.toml llvm-config --bindir)"
+          "$llvm_bin/llvm-config" --version --host-target
+          [[ "$("$llvm_bin/llvm-config" --version)" == 23.* ]]
+          "$llvm_bin/ld64.lld" --version
+          echo "$llvm_bin" >> "$GITHUB_PATH"
       - name: Set up Go
         uses: ./.github/actions/setup-go
       - name: Build LLGo
