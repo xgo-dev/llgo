@@ -142,7 +142,9 @@ func destroyG(ptr c.Pointer) {
 		gp.panic_ = node.prev
 		FreeRoot(unsafe.Pointer(node))
 	}
+	clearMediumAllocCache(gp.m)
 	freeSelectCache(gp)
+	freeChanWaiter(gp)
 	ctx := gp.context
 	unregisterTraceback(gp)
 	if ctx != nil && ctx.root != nil {
