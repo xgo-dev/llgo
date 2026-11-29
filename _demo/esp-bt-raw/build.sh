@@ -116,7 +116,7 @@ rm -f osal/llgofiles.go
     printf '%s; ' \
         _wrap/osi_osal.c _wrap/osal_intr.c _wrap/phy_init_data.c \
         _wrap/btdm_osal_llgo.c _wrap/bt_stack.c _wrap/bt_api.c \
-        _wrap/bt_clock.c
+        _wrap/bt_clock.c _wrap/cpu1.c
     for i in "${!WRAP_FILES[@]}"; do
         printf '%s; ' "${WRAP_FILES[$i]}"
     done

@@ -100,13 +100,16 @@
 #define CONFIG_BT_NIMBLE_50_FEATURE_SUPPORT 1
 #define CONFIG_BT_NIMBLE_LL_CFG_FEAT_LE_2M_PHY 1
 #define CONFIG_BT_NIMBLE_LL_CFG_FEAT_LE_CODED_PHY 1
-#define CONFIG_BT_NIMBLE_EXT_ADV 1
+/* Legacy advertising/scanning: the controller model this build is verified
+ * against speaks the legacy HCI commands; the extended scan path is not
+ * exercised here. */
+// #define CONFIG_BT_NIMBLE_EXT_ADV (not set)
 // #undef CONFIG_BT_NIMBLE_EXT_ADV_V2 (not set)
 #define CONFIG_BT_NIMBLE_MAX_EXT_ADV_INSTANCES 1
 #define CONFIG_BT_NIMBLE_EXT_ADV_MAX_SIZE 1650
-#define CONFIG_BT_NIMBLE_ENABLE_PERIODIC_ADV 1
+// #define CONFIG_BT_NIMBLE_ENABLE_PERIODIC_ADV (not set)
 // #undef CONFIG_BT_NIMBLE_PERIODIC_ADV_ENH (not set)
-#define CONFIG_BT_NIMBLE_PERIODIC_ADV_SYNC_TRANSFER 1
+// #define CONFIG_BT_NIMBLE_PERIODIC_ADV_SYNC_TRANSFER (not set)
 // #undef CONFIG_BT_NIMBLE_PERIODIC_ADV_WITH_RESPONSES (not set)
 #define CONFIG_BT_NIMBLE_EXT_SCAN 1
 #define CONFIG_BT_NIMBLE_ENABLE_PERIODIC_SYNC 1

@@ -99,6 +99,12 @@ const timeBlocking = uint32(0xffffffff)
 // the USB-serial console without touching the OSAL primitives).
 func btTrace(a string, id uintptr) { println("bt-raw:", a, int(id)) }
 
+// parkIdle idles the core for one interrupt interval. Every blocking OSAL
+// primitive calls it before parking: the controller half of the stack is
+// driven from idle context, so a wait that spins instead of idling starves
+// the very events it is waiting for.
+func parkIdle() { cIdle() }
+
 func cfatal(msg string) {
 	println("osal fatal: " + msg)
 	for {
@@ -272,8 +278,20 @@ func semTake(h uintptr, tickMs uint32) (ok bool) {
 	prev := curTaskValue()
 	defer func() { slotSet(prev) }()
 	if tickMs == timeBlocking {
-		<-s.ch
-		return true
+		// Sliced so the core can idle between checks: the controller's
+		// HCI replies are handed over from idle context, and a caller that
+		// blocks here (a synchronous GAP call) is exactly the caller that
+		// must idle.
+		for {
+			parkIdle()
+			timer := time.NewTimer(queuePollSlice)
+			select {
+			case <-s.ch:
+				timer.Stop()
+				return true
+			case <-timer.C:
+			}
+		}
 	}
 	if tickMs == 0 {
 		select {
@@ -283,6 +301,7 @@ func semTake(h uintptr, tickMs uint32) (ok bool) {
 			return false
 		}
 	}
+	parkIdle()
 	timer := time.NewTimer(time.Duration(tickMs) * time.Millisecond)
 	defer timer.Stop()
 	select {
@@ -513,6 +532,7 @@ func queueSendInner(h uintptr, item uintptr, tickMs uint32, front bool) bool {
 		if tickMs != timeBlocking && !time.Now().Before(deadline) {
 			return false
 		}
+		parkIdle()
 		var wait <-chan time.Time
 		var timer *time.Timer
 		if tickMs != timeBlocking {
@@ -592,6 +612,7 @@ func queueRecv(h uintptr, item uintptr, tickMs uint32) bool {
 				d = r
 			}
 		}
+		parkIdle()
 		timer := time.NewTimer(d)
 		select {
 		case <-wake:
@@ -704,6 +725,7 @@ func egWaitBits(h uintptr, bitsToWait uint32, clear bool, all bool, tickMs uint3
 		if tickMs != timeBlocking && !time.Now().Before(deadline) {
 			return 0
 		}
+		parkIdle()
 		var wait <-chan time.Time
 		var timer *time.Timer
 		if tickMs != timeBlocking {
@@ -1159,6 +1181,7 @@ func timerService() {
 		if d < time.Millisecond {
 			d = time.Millisecond
 		}
+		parkIdle()
 		timer := time.NewTimer(d)
 		select {
 		case <-timerSrv:

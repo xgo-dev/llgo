@@ -107,6 +107,8 @@ hci_driver_host_iso_tx(uint8_t *data, uint32_t length)
 int
 hci_driver_host_callback_register(hci_driver_host_recv_fn *callback)
 {
+    extern int printf(const char *, ...);
+    printf("hci: register host_recv_cb=%p\n", (void *)callback);
     s_hci_driver_vhci_env.host_recv_cb = callback;
     return 0;
 }

@@ -68,6 +68,9 @@ func NextBtEvent(d time.Duration) (BtEvent, bool) {
 			return ev, true
 		}
 		btMu.Unlock()
+		// Park the core in wfi: the controller half of the stack delivers
+		// its events from idle context.
+		cIdle()
 		select {
 		case <-btWake:
 		case <-deadline.C:
@@ -96,6 +99,12 @@ func copyFromC(dst []byte, src uintptr) {
 }
 
 // ---- C entry points (bt_api.c) ----
+
+//go:linkname cIdle C.llgo_bt_idle
+func cIdle()
+
+//go:linkname cStartCpu1 C.llgo_bt_start_cpu1
+func cStartCpu1()
 
 //go:linkname cBleHostStart C.llgo_ble_host_start
 func cBleHostStart() int32
@@ -152,6 +161,7 @@ func osalBtOnEvent(kind, a, b int32, data uintptr, length int32) {
 // BtInit runs the full bring-up: OSAL interrupt framework, controller
 // init+enable, NimBLE host init. Returns the first failing rc.
 func BtInit() int32 {
+	cStartCpu1()
 	IntrInit()
 	return cNimblePortInit()
 }

@@ -79,6 +79,8 @@ ble_transport_to_ll_cmd_impl(void *buf)
      * buf+2 IS the parameter length byte and len+3 correctly covers opcode(2)+len(1)+params. */
     len = *(uint8_t *)(buf + 2);
     pkt->length = len + 3;
+    { unsigned c; __asm__ volatile("rdcycle %0" : "=r"(c));
+      printf("hci: cyc=%u\n", (unsigned)(c / 1000u)); }
     printf("hci: pkt=%p type=%d len=%u dptr=%p d0=%02x %02x %02x\n", (void*)pkt,
            (int)pkt->type, (unsigned)pkt->length, (void*)pkt->data,
            pkt->data ? pkt->data[0] : 0, pkt->data ? pkt->data[1] : 0,
@@ -101,6 +103,8 @@ ble_transport_to_ll_acl_impl(struct os_mbuf *om)
 void
 ble_transport_ll_init(void)
 {
+    extern int printf(const char *, ...);
+    printf("hci: ll_init cb=%p\n", (void *)ble_transport_host_recv_cb);
     hci_driver_host_callback_register(ble_transport_host_recv_cb);
 }
 

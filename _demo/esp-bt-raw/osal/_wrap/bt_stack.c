@@ -192,6 +192,11 @@ int llgo_bt_rand(void) { return (int)esp_random(); }
  * esp system stubs
  * ========================================================================== */
 
+/* Idle the core until the next interrupt. The emulator's radio model hands
+ * over HCI events from this core's idle context, so every wait loop that
+ * expects controller traffic must reach a wfi. */
+void llgo_bt_idle(void) { __asm__ volatile ("wfi"); }
+
 void esp_restart(void) {
     llgo_bt_ets_printf("btdm: esp_restart called - halting\n");
     for (;;) {
