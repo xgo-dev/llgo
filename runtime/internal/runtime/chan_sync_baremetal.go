@@ -16,9 +16,11 @@ type chanSignal struct {
 	waiter SchedulerWaiter
 }
 
-func (s *chanSignal) init() {
-	s.waiter = CurrentSchedulerWaiter()
-}
+// The waiter is captured at park time, not at init time: upstream's chan
+// paths may use the zero value without calling init, and park is always
+// invoked by the G that is about to suspend itself, so the captured handle
+// is the parked G that a later ready() wakes.
+func (*chanSignal) init() {}
 
 // The lockfree fast path relies on preemption to resume a parked G between
 // the signal and the scheduler run loop; cooperative single-hart scheduling
@@ -31,12 +33,13 @@ func (*chanSignal) resetFast()             {}
 func (*chanSignal) parkFast(*uint32, bool) {}
 func (*chanSignal) readyFast()             {}
 func (*chanSignal) parkIdleFast()          {}
-func (s *chanSignal) parkIdle()            { s.waiter.Park() }
+func (s *chanSignal) parkIdle()            { s.waiter = CurrentSchedulerWaiter(); s.waiter.Park() }
 
 func (*chanSignal) lock()   {}
 func (*chanSignal) unlock() {}
 
 func (s *chanSignal) park() {
+	s.waiter = CurrentSchedulerWaiter()
 	s.waiter.Park()
 }
 
