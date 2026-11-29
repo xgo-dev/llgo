@@ -205,6 +205,13 @@ func devirtualizeInternalCPUDoDerivedRTA(ctx *context, goroot string, isSymbolRo
 			}
 		}
 	}
+	// A bodyless target (e.g. a //go:linkname declaration) cannot be rooted
+	// directly; keep the original indirect call so RTA follows its stub edge.
+	for _, target := range targets {
+		if len(target.Blocks) == 0 {
+			return nil, noop
+		}
+	}
 	// Temporarily remove only the verified indirect (*doDerived)() call(s) from
 	// internal/cpu.Initialize while preserving doinit(), processOptions(), and
 	// every other call in Initialize.
@@ -433,12 +440,13 @@ func nativeReachabilityFixpoint(ctx *context, goroot string, assembly []string,
 	}
 	var roots []*ssa.Function
 	seenRoot := make(map[*ssa.Function]bool)
-	addRoot := func(fn *ssa.Function) {
+	addRoot := func(fn *ssa.Function) bool {
 		if fn == nil || len(fn.Blocks) == 0 || seenRoot[fn] {
-			return
+			return false
 		}
 		seenRoot[fn] = true
 		roots = append(roots, fn)
+		return true
 	}
 	if entry := ctx.progSSA.Package(ctx.initial[0].Types); entry != nil {
 		addRoot(entry.Func("main"))
@@ -601,8 +609,9 @@ func nativeReachabilityFixpoint(ctx *context, goroot string, assembly []string,
 				continue
 			}
 			for _, fn := range providers {
-				if !seenRoot[fn] {
-					addRoot(fn)
+				// Only count providers that actually became roots; bodyless
+				// providers are skipped and must not force another round.
+				if addRoot(fn) {
 					added = true
 				}
 			}

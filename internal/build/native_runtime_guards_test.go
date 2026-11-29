@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/xgo-dev/llgo/internal/env"
 	"github.com/xgo-dev/llgo/internal/lto"
@@ -293,6 +294,18 @@ func Initialize(env string) {
 }
 func init() { Initialize("") }
 `
+	const bodylessDerivedCPUSrc = `package cpu
+var doDerived func()
+func readHostEnv()
+func doinit() { doDerived = readHostEnv }
+func Initialize(env string) {
+	doinit()
+	if doDerived != nil {
+		doDerived()
+	}
+}
+func init() { Initialize("") }
+`
 	const syscallSrc = `package syscall
 var llgoMutableEnvironment, llgoEnvironmentNeeded bool
 var envs = llgoLoadIndexedEnvironment()
@@ -311,6 +324,7 @@ func initLocal() { _ = syscall.Getenv("TZ") }
 var localOnce = initLocal
 func legacyTimeTimeAbs() { localOnce() }
 func envHelper() string { return syscall.Getenv("TZ") }
+func envProbe() { _ = syscall.Getenv("TZ") }
 `
 	for _, tc := range []struct {
 		name       string
@@ -361,6 +375,22 @@ func main() { println("ok") }
 `,
 			linknames: map[string]string{
 				"internal/cpu.readHostEnv": "time.envHelper",
+				"time.legacyTimeTimeAbs":   "time.Time.abs",
+			},
+			wantOmit: false,
+		},
+		{
+			name:   "bodyless linkname doDerived target terminates and retains native snapshot",
+			cpuSrc: bodylessDerivedCPUSrc,
+			mainSrc: `package main
+import (
+	_ "internal/cpu"
+	_ "time"
+)
+func main() { println("ok") }
+`,
+			linknames: map[string]string{
+				"internal/cpu.readHostEnv": "time.envProbe",
 				"time.legacyTimeTimeAbs":   "time.Time.abs",
 			},
 			wantOmit: false,
@@ -672,4 +702,31 @@ func TestDarwinPrebuiltOnlyFuncInfoLayout(t *testing.T) {
 			t.Fatal("expected __llgo_funcinfo_hash$data to be retained when LLGO_PCLNPOST=0")
 		}
 	})
+}
+
+func TestNativeReachabilityFixpointIgnoresBodylessProviders(t *testing.T) {
+	prog, pkgs := buildNativeGuardFixture(t, map[string]string{
+		"main": `package main
+func stub()
+func main() { println("ok") }
+`,
+	}, []string{"main"})
+	ctx, cleanup := makeNativeGuardContext(t, prog, pkgs, pkgs["main"], BuildModeExe, nil)
+	defer cleanup()
+	mainPkg := prog.Package(pkgs["main"].Types)
+	mainFn, stub := mainPkg.Func("main"), mainPkg.Func("stub")
+	done := make(chan []*ssa.Function, 1)
+	go func() {
+		roots, _ := nativeReachabilityFixpoint(ctx, "", nil, nil,
+			map[*ssa.Function][]*ssa.Function{mainFn: {stub}})
+		done <- roots
+	}()
+	select {
+	case roots := <-done:
+		if slices.Contains(roots, stub) {
+			t.Fatal("bodyless provider must not become a root")
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("nativeReachabilityFixpoint did not terminate with a bodyless provider")
+	}
 }
