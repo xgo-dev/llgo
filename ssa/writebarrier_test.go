@@ -454,4 +454,332 @@ func TestWriteBarrierLowering(t *testing.T) {
 			}
 		}
 	})
+
+	t.Run("tls_address_intrinsic_and_nested_recursive_wb", func(t *testing.T) {
+		prog := NewProgram(nil)
+		prog.EnableWriteBarrier(true)
+		pkg := prog.NewPackage("nestedwb", "nestedwb")
+		ptrInt := types.NewPointer(types.Typ[types.Int])
+		ptrByte := types.NewPointer(types.Typ[types.Byte])
+		strLike := types.NewStruct([]*types.Var{
+			types.NewField(0, nil, "data", ptrByte, false),
+			types.NewField(0, nil, "len", types.Typ[types.Int], false),
+		}, nil)
+		sliceLike := types.NewStruct([]*types.Var{
+			types.NewField(0, nil, "data", ptrByte, false),
+			types.NewField(0, nil, "len", types.Typ[types.Int], false),
+			types.NewField(0, nil, "cap", types.Typ[types.Int], false),
+		}, nil)
+		inner := types.NewStruct([]*types.Var{
+			types.NewField(0, nil, "p", ptrInt, false),
+			types.NewField(0, nil, "tag", types.Typ[types.Uint64], false),
+		}, nil)
+		outer := types.NewStruct([]*types.Var{
+			types.NewField(0, nil, "name", strLike, false),
+			types.NewField(0, nil, "data", sliceLike, false),
+			types.NewField(0, nil, "count", types.Typ[types.Uint64], false),
+			types.NewField(0, nil, "in", inner, false),
+		}, nil)
+		big := types.NewStruct([]*types.Var{
+			types.NewField(0, nil, "ptrs", types.NewArray(ptrInt, 10), false),
+			types.NewField(0, nil, "pad", types.NewArray(types.Typ[types.Uint64], 4), false),
+			types.NewField(0, nil, "tail", ptrInt, false),
+		}, nil)
+		sig := types.NewSignatureType(nil, nil, nil,
+			types.NewTuple(
+				types.NewVar(0, nil, "dstOuter", types.NewPointer(outer)),
+				types.NewVar(0, nil, "valOuter", outer),
+				types.NewVar(0, nil, "dstBig", types.NewPointer(big)),
+				types.NewVar(0, nil, "valBig", big),
+				types.NewVar(0, nil, "dstPtr", types.NewPointer(ptrInt)),
+			), nil, false)
+		fn := pkg.NewFunc("storeNested", sig, GoDecl)
+		b := fn.MakeBody(1)
+		// 1. Nested struct with 3 pointer leaves (string, []byte, inner.p) -> 3 scalar wb_ptr, 0 wb_struct.
+		b.Store(fn.Param(0), fn.Param(1))
+		// 2. Large struct with 11 pointer leaves -> sparse wb_struct_bitmap, 0 untyped wb_struct.
+		b.Store(fn.Param(2), fn.Param(3))
+		// 3. Storing nil into existing heap slot -> Yuasa-only wb_clear_ptr.
+		b.Store(fn.Param(4), prog.Nil(prog.Pointer(prog.Int())))
+		b.Return()
+		b.EndBuild()
+
+		if err := llvm.VerifyModule(pkg.Module(), llvm.ReturnStatusAction); err != nil {
+			t.Fatalf("invalid LLVM IR: %v", err)
+		}
+		ir := pkg.Module().String()
+		if !strings.Contains(ir, "llvm.threadlocal.address") {
+			t.Fatalf("expected @llvm.threadlocal.address intrinsic in IR:\n%s", ir)
+		}
+		if got := strings.Count(ir, "call void @llgo_hgc_wb_ptr("); got != 3 {
+			t.Fatalf("expected 3 recursive scalar @llgo_hgc_wb_ptr calls, got %d:\n%s", got, ir)
+		}
+		if got := strings.Count(ir, "call void @llgo_hgc_wb_struct_bitmap("); got != 1 {
+			t.Fatalf("expected 1 @llgo_hgc_wb_struct_bitmap call for >8-ptr struct, got %d:\n%s", got, ir)
+		}
+		if strings.Contains(ir, "call void @llgo_hgc_wb_struct(") {
+			t.Fatalf("unexpected untyped @llgo_hgc_wb_struct call:\n%s", ir)
+		}
+		if got := strings.Count(ir, "call void @llgo_hgc_wb_clear_ptr("); got != 1 {
+			t.Fatalf("expected 1 @llgo_hgc_wb_clear_ptr call for nil store, got %d:\n%s", got, ir)
+		}
+	})
+
+	t.Run("fresh_alloc_wb_elision_and_dijkstra_only", func(t *testing.T) {
+		prog := NewProgram(nil)
+		prog.EnableWriteBarrier(true)
+		rtPkg := types.NewPackage(PkgRuntime, "runtime")
+		uintptrT := types.Typ[types.Uintptr]
+		unsafePtr := types.Typ[types.UnsafePointer]
+		bytePtr := types.NewPointer(types.Typ[types.Byte])
+		rtPkg.Scope().Insert(types.NewFunc(token.NoPos, rtPkg, "AllocZ", types.NewSignatureType(nil, nil, nil,
+			types.NewTuple(types.NewVar(0, rtPkg, "size", uintptrT)),
+			types.NewTuple(types.NewVar(0, rtPkg, "", unsafePtr)), false)))
+		rtPkg.Scope().Insert(types.NewFunc(token.NoPos, rtPkg, "AllocU", types.NewSignatureType(nil, nil, nil,
+			types.NewTuple(types.NewVar(0, rtPkg, "size", uintptrT)),
+			types.NewTuple(types.NewVar(0, rtPkg, "", unsafePtr)), false)))
+		rtPkg.Scope().Insert(types.NewFunc(token.NoPos, rtPkg, "AllocTypedZ", types.NewSignatureType(nil, nil, nil,
+			types.NewTuple(types.NewVar(0, rtPkg, "size", uintptrT), types.NewVar(0, rtPkg, "ptrBytes", uintptrT)),
+			types.NewTuple(types.NewVar(0, rtPkg, "", unsafePtr)), false)))
+		rtPkg.Scope().Insert(types.NewFunc(token.NoPos, rtPkg, "AllocBitmapZ", types.NewSignatureType(nil, nil, nil,
+			types.NewTuple(types.NewVar(0, rtPkg, "size", uintptrT), types.NewVar(0, rtPkg, "ptrBytes", uintptrT), types.NewVar(0, rtPkg, "gcdata", bytePtr)),
+			types.NewTuple(types.NewVar(0, rtPkg, "", unsafePtr)), false)))
+		prog.SetRuntime(func() *types.Package { return rtPkg })
+
+		pkg := prog.NewPackage("freshwb", "freshwb")
+		ptrInt := types.NewPointer(types.Typ[types.Int])
+		sparseStruct := types.NewStruct([]*types.Var{
+			types.NewField(0, nil, "a", ptrInt, false),
+			types.NewField(0, nil, "pad", types.NewArray(types.Typ[types.Uint64], 4), false),
+			types.NewField(0, nil, "b", ptrInt, false),
+		}, nil)
+		stType := prog.Type(sparseStruct, GoDecl)
+		staticInt := pkg.NewVar("freshwb.staticInt", ptrInt, GoDecl)
+		staticInt.InitNil()
+
+		// 1. Fresh sparse alloc initialized only with nil + global ptr + scalar -> 0 write barriers, uses AllocBitmapZ!
+		fn1 := pkg.NewFunc("freshConstOnly", types.NewSignatureType(nil, nil, nil,
+			types.NewTuple(types.NewVar(0, nil, "n", types.Typ[types.Uint64])),
+			types.NewTuple(types.NewVar(0, nil, "", types.NewPointer(sparseStruct))), false), GoDecl)
+		b1 := fn1.MakeBody(1)
+		p1 := b1.AllocU(stType)
+		b1.Store(b1.FieldAddr(p1, 0), prog.Nil(prog.Pointer(prog.Int())))
+		b1.Store(b1.FieldAddr(p1, 2), staticInt.Expr)
+		b1.Return(p1)
+		b1.EndBuild()
+
+		// 2. Fresh alloc initialized with runtime heap ptr -> Dijkstra-only @llgo_hgc_wb_shade_ptr!
+		fn2 := pkg.NewFunc("freshRuntimePtr", types.NewSignatureType(nil, nil, nil,
+			types.NewTuple(types.NewVar(0, nil, "x", ptrInt)),
+			types.NewTuple(types.NewVar(0, nil, "", types.NewPointer(sparseStruct))), false), GoDecl)
+		b2 := fn2.MakeBody(1)
+		p2 := b2.AllocU(stType)
+		b2.Store(b2.FieldAddr(p2, 0), fn2.Param(0))
+		b2.Return(p2)
+		b2.EndBuild()
+
+		if err := llvm.VerifyModule(pkg.Module(), llvm.ReturnStatusAction); err != nil {
+			t.Fatalf("invalid LLVM IR: %v", err)
+		}
+		ir1 := fn1.impl.String()
+		if !strings.Contains(ir1, "runtime.AllocBitmapZ") {
+			t.Fatalf("expected AllocBitmapZ for sparse struct:\n%s", ir1)
+		}
+		if strings.Contains(ir1, "hgc_wb") || strings.Contains(ir1, "hgc_tls_state") {
+			t.Fatalf("expected 0 write barriers when initializing fresh alloc with nil/global:\n%s", ir1)
+		}
+		ir2 := fn2.impl.String()
+		if !strings.Contains(ir2, "call void @llgo_hgc_wb_shade_ptr(") {
+			t.Fatalf("expected Dijkstra-only @llgo_hgc_wb_shade_ptr for fresh alloc runtime store:\n%s", ir2)
+		}
+		if strings.Contains(ir2, "call void @llgo_hgc_wb_ptr(") {
+			t.Fatalf("unexpected full Yuasa+Dijkstra @llgo_hgc_wb_ptr on fresh alloc:\n%s", ir2)
+		}
+	})
+
+	t.Run("llvmTypeAllocBitmap_sparse_and_dense", func(t *testing.T) {
+		prog := NewProgram(nil)
+		word := uint64(prog.GoWordSize())
+		ptrInt := types.NewPointer(types.Typ[types.Int])
+		// Sparse: word 0 = ptr, words 1..2 = uint64, word 3 = ptr -> mask 0b1001 = 0x09, dense = false.
+		sparse := types.NewStruct([]*types.Var{
+			types.NewField(0, nil, "p0", ptrInt, false),
+			types.NewField(0, nil, "u1", types.Typ[types.Uint64], false),
+			types.NewField(0, nil, "u2", types.Typ[types.Uint64], false),
+			types.NewField(0, nil, "p3", ptrInt, false),
+		}, nil)
+		sparseLL := prog.storageType(prog.rawType(sparse))
+		pb, mask, dense := prog.llvmTypeAllocBitmap(sparseLL, 1)
+		if pb != 4*word || dense || len(mask) != 1 || mask[0] != 0x09 {
+			t.Fatalf("sparse bitmap = (pb=%d, mask=%x, dense=%v), want (pb=%d, mask=09, dense=false)",
+				pb, mask, dense, 4*word)
+		}
+		// Repeated count=2: words 0,3,4,7 -> 0b10011001 = 0x99.
+		pb2, mask2, dense2 := prog.llvmTypeAllocBitmap(sparseLL, 2)
+		if pb2 != 8*word || dense2 || len(mask2) != 1 || mask2[0] != 0x99 {
+			t.Fatalf("sparse count=2 bitmap = (pb=%d, mask=%x, dense=%v), want (pb=%d, mask=99, dense=false)",
+				pb2, mask2, dense2, 8*word)
+		}
+		// Dense prefix: word 0 = ptr, word 1 = uint64 -> pb=word, mask=0x01, dense=true.
+		prefix := types.NewStruct([]*types.Var{
+			types.NewField(0, nil, "p0", ptrInt, false),
+			types.NewField(0, nil, "u1", types.Typ[types.Uint64], false),
+		}, nil)
+		prefixLL := prog.storageType(prog.rawType(prefix))
+		pb3, mask3, dense3 := prog.llvmTypeAllocBitmap(prefixLL, 1)
+		if pb3 != word || !dense3 || len(mask3) != 1 || mask3[0] != 0x01 {
+			t.Fatalf("prefix bitmap = (pb=%d, mask=%x, dense=%v), want (pb=%d, mask=01, dense=true)",
+				pb3, mask3, dense3, word)
+		}
+		// Closure-like {ptr, ptr} followed by uint64 and *int must preserve physical offsets.
+		closureLike := types.NewStruct([]*types.Var{
+			types.NewField(0, nil, "fn", types.Typ[types.UnsafePointer], false),
+			types.NewField(0, nil, "env", types.Typ[types.UnsafePointer], false),
+		}, nil)
+		mixed := types.NewStruct([]*types.Var{
+			types.NewField(0, nil, "pad0", types.Typ[types.Uint64], false),
+			types.NewField(0, nil, "cb", closureLike, false),
+			types.NewField(0, nil, "pad3", types.Typ[types.Uint64], false),
+			types.NewField(0, nil, "arr", types.NewArray(ptrInt, 2), false),
+		}, nil)
+		// Words: 0=pad, 1=fn, 2=env, 3=pad, 4=arr[0], 5=arr[1] -> 0b110110 = 0x36.
+		pbM, maskM, denseM := prog.llvmTypeAllocBitmap(prog.storageType(prog.rawType(mixed)), 1)
+		if pbM != 6*word || denseM || len(maskM) != 1 || maskM[0] != 0x36 {
+			t.Fatalf("mixed bitmap = (pb=%d, mask=%x, dense=%v), want (pb=%d, mask=36, dense=false)",
+				pbM, maskM, denseM, 6*word)
+		}
+		if pb0, _, d0 := prog.llvmTypeAllocBitmap(prog.tyInt64(), 0); pb0 != 0 || !d0 {
+			t.Fatalf("count=0 bitmap = (%d, %v), want (0, true)", pb0, d0)
+		}
+		if pb0, _, d0 := prog.llvmTypeAllocBitmap(prog.tyInt64(), 1); pb0 != 0 || !d0 {
+			t.Fatalf("noptr bitmap = (%d, %v), want (0, true)", pb0, d0)
+		}
+		if pb0, _, d0 := prog.llvmTypeAllocBitmap(prog.storageType(prog.rawType(types.NewStruct(nil, nil))), 1); pb0 != 0 || !d0 {
+			t.Fatalf("zero-size struct bitmap = (%d, %v), want (0, true)", pb0, d0)
+		}
+	})
+
+	t.Run("nosplit_aggregate_bulk_and_fresh_escape_guards", func(t *testing.T) {
+		prog := NewProgram(nil)
+		prog.EnableWriteBarrier(true)
+		rtPkg := types.NewPackage(PkgRuntime, "runtime")
+		uintptrT := types.Typ[types.Uintptr]
+		unsafePtr := types.Typ[types.UnsafePointer]
+		bytePtr := types.NewPointer(types.Typ[types.Byte])
+		rtPkg.Scope().Insert(types.NewFunc(token.NoPos, rtPkg, "AllocZ", types.NewSignatureType(nil, nil, nil,
+			types.NewTuple(types.NewVar(0, rtPkg, "size", uintptrT)),
+			types.NewTuple(types.NewVar(0, rtPkg, "", unsafePtr)), false)))
+		rtPkg.Scope().Insert(types.NewFunc(token.NoPos, rtPkg, "AllocU", types.NewSignatureType(nil, nil, nil,
+			types.NewTuple(types.NewVar(0, rtPkg, "size", uintptrT)),
+			types.NewTuple(types.NewVar(0, rtPkg, "", unsafePtr)), false)))
+		rtPkg.Scope().Insert(types.NewFunc(token.NoPos, rtPkg, "AllocTypedZ", types.NewSignatureType(nil, nil, nil,
+			types.NewTuple(types.NewVar(0, rtPkg, "size", uintptrT), types.NewVar(0, rtPkg, "ptrBytes", uintptrT)),
+			types.NewTuple(types.NewVar(0, rtPkg, "", unsafePtr)), false)))
+		rtPkg.Scope().Insert(types.NewFunc(token.NoPos, rtPkg, "AllocBitmapZ", types.NewSignatureType(nil, nil, nil,
+			types.NewTuple(types.NewVar(0, rtPkg, "size", uintptrT), types.NewVar(0, rtPkg, "ptrBytes", uintptrT), types.NewVar(0, rtPkg, "gcdata", bytePtr)),
+			types.NewTuple(types.NewVar(0, rtPkg, "", unsafePtr)), false)))
+		prog.SetRuntime(func() *types.Package { return rtPkg })
+
+		pkg := prog.NewPackage("nosplitwb", "nosplitwb")
+		ptrInt := types.NewPointer(types.Typ[types.Int])
+		pairType := types.NewStruct([]*types.Var{
+			types.NewField(0, nil, "p", ptrInt, false),
+			types.NewField(0, nil, "q", ptrInt, false),
+		}, nil)
+		pairT := prog.Type(pairType, GoDecl)
+		staticInt := pkg.NewVar("nosplitwb.staticInt", ptrInt, GoDecl)
+		staticInt.InitNil()
+		escapeSink := pkg.NewVar("nosplitwb.escapeSink", types.NewPointer(types.NewPointer(pairType)), GoDecl)
+		escapeSink.InitNil()
+		extHelper := pkg.NewFunc("extHelper", types.NewSignatureType(nil, nil, nil, nil, nil, false), CDecl)
+
+		// 1. aggregateInit on fresh alloc (const-only elided, mixed Dijkstra-only)
+		//    and on non-fresh param (full Yuasa+Dijkstra), plus bulk barrier.
+		sig := types.NewSignatureType(nil, nil, nil,
+			types.NewTuple(
+				types.NewVar(0, nil, "dst", types.NewPointer(pairType)),
+				types.NewVar(0, nil, "src", types.NewPointer(pairType)),
+				types.NewVar(0, nil, "p", ptrInt),
+				types.NewVar(0, nil, "slot", types.NewPointer(ptrInt)),
+			), nil, false)
+		fn := pkg.NewFunc("aggAndBulk", sig, GoDecl)
+		b := fn.MakeBody(1)
+		// Fresh aggregateInit with non-heap constants only -> elided.
+		freshConst := b.AllocU(pairT)
+		b.aggregateInit(freshConst.impl, pairT, llvm.ConstNull(prog.tyVoidPtr()), staticInt.impl)
+		// Fresh aggregateInit with runtime ptr -> Dijkstra-only wb_shade_ptr.
+		freshRT := b.AllocU(pairT)
+		b.aggregateInit(freshRT.impl, pairT, llvm.ConstNull(prog.tyVoidPtr()), fn.Param(2).impl)
+		// Fresh aggregateInit with >8 pointer-leaf field -> must pass non-nil fieldDst to wb_struct_bitmap.
+		bigArrType := types.NewArray(ptrInt, 10)
+		bigWrapType := types.NewStruct([]*types.Var{
+			types.NewField(0, nil, "tag", types.Typ[types.Uint64], false),
+			types.NewField(0, nil, "ptrs", bigArrType, false),
+		}, nil)
+		bigWrapT := prog.Type(bigWrapType, GoDecl)
+		freshBig := b.AllocU(bigWrapT)
+		bigVal := llvm.Undef(prog.storageType(prog.Type(bigArrType, GoDecl)))
+		for i := 0; i < 10; i++ {
+			bigVal = b.impl.CreateInsertValue(bigVal, fn.Param(2).impl, i, "")
+		}
+		b.aggregateInit(freshBig.impl, bigWrapT, llvm.ConstInt(prog.tyInt64(), 1, false), bigVal)
+		// Existing param aggregateInit -> Yuasa clear_ptr + full wb_ptr.
+		b.aggregateInit(fn.Param(0).impl, pairT, llvm.ConstNull(prog.tyVoidPtr()), fn.Param(2).impl)
+		// Fresh alloc followed by escaping store to global -> invalidates freshness (must use wb_ptr).
+		escaped := b.AllocU(pairT)
+		b.impl.CreateStore(escaped.impl, escapeSink.impl)
+		b.Store(b.FieldAddr(escaped, 0), fn.Param(2))
+		// Fresh alloc followed by external call -> invalidates freshness (must use wb_ptr).
+		afterCall := b.AllocU(pairT)
+		b.Call(extHelper.Expr)
+		b.Store(b.FieldAddr(afterCall, 0), fn.Param(2))
+		// Fresh alloc followed by benign zero llvm.memset -> stays fresh (uses wb_shade_ptr).
+		afterZero := b.AllocU(pairT)
+		b.impl.CreateIntrinsic(prog.Void().ll, llvm.LookupIntrinsicID("llvm.memset"), []llvm.Value{
+			afterZero.impl, llvm.ConstInt(prog.tyInt8(), 0, false), prog.IntVal(16, prog.Uintptr()).impl, prog.BoolVal(false).impl,
+		}, "")
+		b.Store(b.FieldAddr(afterZero, 0), fn.Param(2))
+		// Bulk write barrier (normal split path).
+		b.emitBulkWithWriteBarrier(fn.Param(0).impl, fn.Param(1).impl, prog.IntVal(16, prog.Uintptr()).impl, func(wb Builder) {})
+		b.Return()
+
+		// 2. No-split insertions before existing terminator (BeforeLast).
+		b.SetBlockEx(fn.Block(0), BeforeLast, false)
+		b.Store(fn.Param(3), fn.Param(2))
+		b.Store(fn.Param(3), prog.Nil(prog.Pointer(prog.Int())))
+		freshNoSplit := b.AllocU(pairT)
+		b.Store(b.FieldAddr(freshNoSplit, 0), fn.Param(2))
+		b.aggregateInit(fn.Param(0).impl, pairT, llvm.ConstNull(prog.tyVoidPtr()), fn.Param(2).impl)
+		b.emitBulkWithWriteBarrier(fn.Param(0).impl, fn.Param(1).impl, prog.IntVal(16, prog.Uintptr()).impl, func(wb Builder) {})
+		_ = b.Atomic(OpXchg, fn.Param(3), fn.Param(2))
+		b.EndBuild()
+
+		// 3. Exercise isNonHeapConst on constant struct, array, GEP expr, and non-const.
+		constArr := llvm.ConstArray(prog.tyVoidPtr(), []llvm.Value{llvm.ConstNull(prog.tyVoidPtr()), staticInt.impl})
+		constSt := llvm.ConstStruct([]llvm.Value{constArr, llvm.ConstInt(prog.tyInt64(), 7, false)}, false)
+		constGEP := llvm.ConstInBoundsGEP(prog.tyInt8(), staticInt.impl, []llvm.Value{llvm.ConstInt(prog.tyInt32(), 0, false)})
+		if !isNonHeapConst(constSt) || !isNonHeapConst(constGEP) {
+			t.Fatal("expected constant struct/array/GEP of globals/nulls to satisfy isNonHeapConst")
+		}
+		if isNonHeapConst(fn.Param(2).impl) {
+			t.Fatal("runtime parameter must not satisfy isNonHeapConst")
+		}
+
+		if err := llvm.VerifyModule(pkg.Module(), llvm.ReturnStatusAction); err != nil {
+			t.Fatalf("invalid LLVM IR: %v", err)
+		}
+		ir := pkg.Module().String()
+		for _, want := range []string{
+			"call void @llgo_hgc_wb_crit_enter()",
+			"call void @llgo_hgc_wb_crit_exit()",
+			"call void @llgo_hgc_wb_ptr_checked(",
+			"call void @llgo_hgc_wb_clear_ptr_checked(",
+			"call void @llgo_hgc_wb_shade_ptr(",
+			"call void @llgo_hgc_wb_struct(",
+		} {
+			if !strings.Contains(ir, want) {
+				t.Fatalf("expected %q in IR:\n%s", want, ir)
+			}
+		}
+	})
 }

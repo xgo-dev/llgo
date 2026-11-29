@@ -200,7 +200,9 @@ func isKnownNonNilArrayBase(v llvm.Value) bool {
 			case "github.com/xgo-dev/llgo/runtime/internal/runtime.AllocU",
 				"github.com/xgo-dev/llgo/runtime/internal/runtime.AllocAtomicU",
 				"github.com/xgo-dev/llgo/runtime/internal/runtime.AllocAtomicZ",
-				"github.com/xgo-dev/llgo/runtime/internal/runtime.AllocZ":
+				"github.com/xgo-dev/llgo/runtime/internal/runtime.AllocZ",
+				"github.com/xgo-dev/llgo/runtime/internal/runtime.AllocTypedZ",
+				"github.com/xgo-dev/llgo/runtime/internal/runtime.AllocBitmapZ":
 				return true
 			}
 		}

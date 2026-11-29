@@ -249,9 +249,21 @@ func (b Builder) allocTyped(elem Type, size Expr, zero bool) Expr {
 		ret = b.InlineCall(b.Pkg.rtFunc(RuntimeSymbol(helper+"Aligned", "AllocUAligned", "AllocZAligned", "AllocAtomicUAligned")), size, b.Prog.IntVal(alignment, b.Prog.Uintptr()))
 	} else if b.Prog.WriteBarrierEnabled() && hasPointers {
 		elemSize := b.Prog.SizeOf(elem)
-		if !size.impl.IsAConstantInt().IsNil() && size.impl.ZExtValue() == elemSize {
-			if ptrBytes := b.Prog.llvmTypePtrBytes(b.Prog.storageType(elem)); ptrBytes > 0 && ptrBytes < elemSize {
-				ret = b.InlineCall(b.Pkg.rtFunc("AllocTypedZ"), size, b.Prog.IntVal(ptrBytes, b.Prog.Uintptr()))
+		if elemSize > 0 && !size.impl.IsAConstantInt().IsNil() {
+			totalSize := size.impl.ZExtValue()
+			if totalSize >= elemSize && totalSize%elemSize == 0 {
+				count := totalSize / elemSize
+				if count == 1 || totalSize <= 8192 {
+					ptrBytes, mask, dense := b.Prog.llvmTypeAllocBitmap(b.Prog.storageType(elem), count)
+					if ptrBytes > 0 {
+						if !dense && len(mask) > 0 {
+							gcdata := Expr{b.Pkg.gcBitmapGlobal(mask), b.Prog.Pointer(b.Prog.Byte())}
+							ret = b.InlineCall(b.Pkg.rtFunc("AllocBitmapZ"), size, b.Prog.IntVal(ptrBytes, b.Prog.Uintptr()), gcdata)
+						} else if ptrBytes < totalSize {
+							ret = b.InlineCall(b.Pkg.rtFunc("AllocTypedZ"), size, b.Prog.IntVal(ptrBytes, b.Prog.Uintptr()))
+						}
+					}
+				}
 			}
 		}
 		if ret.IsNil() {
