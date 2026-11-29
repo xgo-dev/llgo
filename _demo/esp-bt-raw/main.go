@@ -202,10 +202,21 @@ func main() {
 			}
 		}
 	}
-	println("bt-raw: notify len=", int(ev.A), " val=", hexb(ev.Data), " match=", match)
+	println("bt-raw: notify len=", len(ev.Data), " val=", hexb(ev.Data), " match=", match)
 	if !match {
 		println("bt-raw: GATE4 FAIL notify payload mismatch")
 		return
+	}
+	if rc := osal.BleDisconnect(); rc != 0 {
+		println("bt-raw: GATE4 FAIL disconnect rc=", int(rc))
+		return
+	}
+	if ev, ok := osal.WaitKind(osal.EvDisconnect, 8*time.Second); !ok {
+		println("bt-raw: GATE4 FAIL no disconnect event")
+		osal.BlkStats()
+		return
+	} else {
+		println("bt-raw: disconnected reason=", int(ev.A))
 	}
 	println("bt-raw: GATE4 OK (gatt round-trip)")
 	println("bt-raw: done")

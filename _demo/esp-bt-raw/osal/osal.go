@@ -378,8 +378,10 @@ func mutexLock(h uintptr, tickMs uint32) bool {
 		return false
 	}
 	self := curTaskValue()
-	if m.owner == self && self != 0 {
-		// Recursive re-entry by the owner never blocks.
+	if m.count > 0 && m.owner == self {
+		// Recursive re-entry by the owner never blocks. Identity 0 (a
+		// goroutine outside the task registry, e.g. Go main calling a GAP
+		// API) recurses like any other: ble_hs_lock nests inside itself.
 		m.count++
 		return true
 	}
@@ -395,7 +397,10 @@ func mutexLock(h uintptr, tickMs uint32) bool {
 			return false
 		}
 	} else {
-		m.mu.Lock()
+		if !m.mu.TryLock() {
+			println("bt-raw: mutex block h=", int(h), "owner=", int(m.owner), "self=", int(self))
+			m.mu.Lock()
+		}
 	}
 	m.owner = self
 	m.count = 1

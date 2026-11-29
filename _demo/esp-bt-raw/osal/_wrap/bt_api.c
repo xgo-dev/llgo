@@ -160,23 +160,70 @@ static int gap_event(struct ble_gap_event *event, void *arg) {
 static const ble_uuid_t *uuid_chr_echo = BLE_UUID16_DECLARE(0xFFF1);
 static const ble_uuid_t *uuid_chr_notify = BLE_UUID16_DECLARE(0xFFF2);
 
+/* Discovery is a strictly serial state machine: NimBLE keeps one GATT
+ * procedure per pool slot (CONFIG_BT_NIMBLE_GATT_MAX_PROCS) and a procedure
+ * started from another one's callback keeps that slot busy, so a
+ * characteristic walk started per discovered service exhausts the pool
+ * (ENOMEM on the descriptor walk). Services are collected first, then walked
+ * one at a time. */
+#define MAX_SVCS 12
+static struct {
+    uint16_t start;
+    uint16_t end;
+} svcs[MAX_SVCS];
+static int svc_n;
+static int svc_i;
+static uint16_t dsc_pending_val;
+static uint16_t dsc_pending_end;
+
+static void next_svc_disc(uint16_t conn);
+
 static int svc_cb(uint16_t conn, const struct ble_gatt_error *error,
                   const struct ble_gatt_svc *svc, void *arg) {
     (void)arg;
+    if (error->status == BLE_HS_EDONE) {
+        svc_i = 0;
+        next_svc_disc(conn);
+        return 0;
+    }
     if (error->status != 0) {
-        return 0; /* enumeration done; the read gate drives the next step */
+        return 0;
+    }
+    if (svc_n < MAX_SVCS) {
+        svcs[svc_n].start = svc->start_handle;
+        svcs[svc_n].end = svc->end_handle;
+        svc_n++;
     }
     llgo_bt_on_event(EV_SVC, svc->start_handle, svc->end_handle, NULL, 0);
-    /* pass this service's end handle down so the CCCD discovery on the
-     * notify characteristic has its upper bound */
-    ble_gattc_disc_all_chrs(conn, svc->start_handle, svc->end_handle, chr_cb,
-                            (void *)(uintptr_t)svc->end_handle);
     return 0;
+}
+
+static void next_svc_disc(uint16_t conn) {
+    while (svc_i < svc_n) {
+        int i = svc_i++;
+        int rc = ble_gattc_disc_all_chrs(conn, svcs[i].start, svcs[i].end,
+                                         chr_cb, (void *)(uintptr_t)svcs[i].end);
+        if (rc == 0) {
+            return;
+        }
+    }
 }
 
 static int chr_cb(uint16_t conn, const struct ble_gatt_error *error,
                   const struct ble_gatt_chr *chr, void *arg) {
-    (void)arg;
+    uint16_t svc_end = (uint16_t)(uintptr_t)arg;
+    if (error->status == BLE_HS_EDONE) {
+        if (dsc_pending_val != 0) {
+            uint16_t val = dsc_pending_val;
+            uint16_t end = dsc_pending_end;
+            dsc_pending_val = 0;
+            if (ble_gattc_disc_all_dscs(conn, val, end, dsc_cb, NULL) == 0) {
+                return 0;
+            }
+        }
+        next_svc_disc(conn);
+        return 0;
+    }
     if (error->status != 0) {
         return 0;
     }
@@ -186,9 +233,8 @@ static int chr_cb(uint16_t conn, const struct ble_gatt_error *error,
     } else if (ble_uuid_cmp(&chr->uuid.u, uuid_chr_notify) == 0) {
         chr_notify_handle = chr->val_handle;
         llgo_bt_on_event(EV_CHR, chr->val_handle, 2, NULL, 0);
-        /* CCCD lives between the characteristic's val_handle and the
-         * service end handle (passed down from svc_cb through arg). */
-        ble_gattc_disc_all_dscs(conn, chr->val_handle, (uint16_t)(uintptr_t)arg, dsc_cb, NULL);
+        dsc_pending_val = chr->val_handle;
+        dsc_pending_end = svc_end;
     }
     return 0;
 }
@@ -301,6 +347,11 @@ int llgo_ble_subscribe(int onoff) {
     uint16_t cccd = onoff ? 0x0001 : 0x0000;
     return ble_gattc_write_flat(conn_handle, cccd_handle,
                                 (const uint8_t *)&cccd, 2, write_cb, NULL);
+}
+
+int llgo_ble_disconnect(void) {
+    if (!conn_up) return -1;
+    return ble_gap_terminate(conn_handle, BLE_ERR_REM_USER_CONN_TERM);
 }
 
 /* host sync query for gate B1 (0=unsynced) */

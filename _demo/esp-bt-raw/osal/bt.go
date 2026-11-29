@@ -80,15 +80,28 @@ func NextBtEvent(d time.Duration) (BtEvent, bool) {
 }
 
 // WaitKind blocks until an event of the wanted kind arrives (or d elapses).
+// Events of other kinds are not dropped: the host may interleave them (the
+// peer's notification can outrun the write response that triggered it), so
+// they are put back at the head of the queue in arrival order.
 func WaitKind(kind int32, d time.Duration) (BtEvent, bool) {
 	deadline := time.Now().Add(d)
+	var keep []BtEvent
 	for {
 		if time.Now().After(deadline) {
+			btMu.Lock()
+			btEvents = append(keep, btEvents...)
+			btMu.Unlock()
 			return BtEvent{}, false
 		}
 		ev, ok := NextBtEvent(200 * time.Millisecond)
-		if ok && ev.Kind == kind {
-			return ev, true
+		if ok {
+			if ev.Kind == kind {
+				btMu.Lock()
+				btEvents = append(keep, btEvents...)
+				btMu.Unlock()
+				return ev, true
+			}
+			keep = append(keep, ev)
 		}
 	}
 }
@@ -138,6 +151,9 @@ func cBleReadEcho() int32
 
 //go:linkname cBleWriteEcho C.llgo_ble_write_echo
 func cBleWriteEcho(data uintptr, length int32) int32
+
+//go:linkname cBleDisconnect C.llgo_ble_disconnect
+func cBleDisconnect() int32
 
 //go:linkname cBleSubscribe C.llgo_ble_subscribe
 func cBleSubscribe(on int32) int32
@@ -207,6 +223,9 @@ func BleWriteEcho(val []byte) int32 {
 }
 
 // BleSubscribe enables/disables notifications via the discovered CCCD.
+// BleDisconnect terminates the connection (gate B4 teardown).
+func BleDisconnect() int32 { return cBleDisconnect() }
+
 func BleSubscribe(on bool) int32 {
 	if on {
 		return cBleSubscribe(1)
