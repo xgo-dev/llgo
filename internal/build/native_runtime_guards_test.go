@@ -95,12 +95,15 @@ func WriteStdout() { _ = llgoStdoutMultiThread }
 func init() {}
 func Notify() {}
 `,
+		"runtime/pprof": `package pprof
+func StartCPUProfile() {}
+`,
 		"time": `package time
 func newTimer()
 func NewTimer() { newTimer() }
 `,
 	}
-	order := []string{rtInternalPath, threadPath, "runtime", "os", "os/signal", "time", "main"}
+	order := []string{rtInternalPath, threadPath, "runtime", "os", "os/signal", "runtime/pprof", "time", "main"}
 
 	for _, tc := range []struct {
 		name           string
@@ -148,6 +151,16 @@ func NewTimer() { newTimer() }
 			buildMode: BuildModeExe,
 		},
 		{
+			name:      "runtime internal Go",
+			body:      `llrt.Go()`,
+			buildMode: BuildModeExe,
+		},
+		{
+			name:      "pprof StartCPUProfile",
+			body:      `pprof.StartCPUProfile()`,
+			buildMode: BuildModeExe,
+		},
+		{
 			name:      "reached linkname timer provider",
 			body:      `time.NewTimer()`,
 			buildMode: BuildModeExe,
@@ -184,7 +197,9 @@ import (
 	"os"
 	"os/signal"
 	"runtime"
+	"runtime/pprof"
 	"time"
+	llrt "` + rtInternalPath + `"
 	"` + threadPath + `"
 )
 func main() { ` + tc.body + ` }
@@ -192,7 +207,7 @@ func main() { ` + tc.body + ` }
 			prog, pkgs := buildNativeGuardFixture(t, sources, order)
 			ctx, cleanup := makeNativeGuardContext(t, prog, pkgs, pkgs["main"], tc.buildMode, tc.linknames)
 			defer cleanup()
-			roots, res := nativeReachabilityFixpoint(ctx, "", tc.assembly, nil)
+			roots, res := nativeReachabilityFixpoint(ctx, "", tc.assembly, nil, nil)
 			if res == nil {
 				t.Fatal("reachability returned nil")
 			}
@@ -213,9 +228,65 @@ func main() { ` + tc.body + ` }
 }
 
 func TestNativeUnobservedEnvironmentSnapshotWithLinknames(t *testing.T) {
-	const cpuSrc = `package cpu
+	const baseCPUSrc = `package cpu
 var doDerived func()
+var derivedFlag bool
+func doinit() {
+	v := true
+	doDerived = nil
+	doDerived = func() { derivedFlag = v }
+}
+func processOptions(env string) { _ = env }
 func Initialize(env string) {
+	doinit()
+	processOptions(env)
+	if doDerived != nil {
+		doDerived()
+	}
+}
+func init() { Initialize("") }
+`
+	const linknameEnvCPUSrc = `package cpu
+var doDerived func()
+func readHostEnv() string
+func doinit() { _ = readHostEnv() }
+func Initialize(env string) {
+	doinit()
+	if doDerived != nil {
+		doDerived()
+	}
+}
+func init() { Initialize("") }
+`
+	const derivedEnvCPUSrc = `package cpu
+var doDerived func()
+func readHostEnv() string
+func doinit() {
+	doDerived = func() { _ = readHostEnv() }
+}
+func Initialize(env string) {
+	doinit()
+	if doDerived != nil {
+		doDerived()
+	}
+}
+func init() { Initialize("") }
+`
+	const dynamicDerivedCPUSrc = `package cpu
+var doDerived func()
+func setDerived(fn func()) { doDerived = fn }
+func Initialize(env string) {
+	if doDerived != nil {
+		doDerived()
+	}
+}
+func init() { Initialize("") }
+`
+	const addrTakenDerivedCPUSrc = `package cpu
+var doDerived func()
+func addr() *func() { return &doDerived }
+func Initialize(env string) {
+	_ = addr()
 	if doDerived != nil {
 		doDerived()
 	}
@@ -239,15 +310,19 @@ import "syscall"
 func initLocal() { _ = syscall.Getenv("TZ") }
 var localOnce = initLocal
 func legacyTimeTimeAbs() { localOnce() }
+func envHelper() string { return syscall.Getenv("TZ") }
 `
 	for _, tc := range []struct {
-		name      string
-		mainSrc   string
-		linknames map[string]string
-		wantOmit  bool
+		name       string
+		cpuSrc     string
+		mainSrc    string
+		linknames  map[string]string
+		symbolRoot string
+		wantOmit   bool
 	}{
 		{
-			name: "dead compatibility push-linkname and internal/cpu.doDerived do not retain native snapshot",
+			name:   "dead compatibility push-linkname and pure internal/cpu.doDerived do not retain native snapshot",
+			cpuSrc: baseCPUSrc,
 			mainSrc: `package main
 import (
 	_ "internal/cpu"
@@ -259,7 +334,80 @@ func main() { println("ok") }
 			wantOmit:  true,
 		},
 		{
-			name: "reached user pull-linkname stub retains native snapshot",
+			name:   "static linkname call inside internal/cpu.Initialize retains native snapshot",
+			cpuSrc: linknameEnvCPUSrc,
+			mainSrc: `package main
+import (
+	_ "internal/cpu"
+	_ "time"
+)
+func main() { println("ok") }
+`,
+			linknames: map[string]string{
+				"internal/cpu.readHostEnv": "time.envHelper",
+				"time.legacyTimeTimeAbs":   "time.Time.abs",
+			},
+			wantOmit: false,
+		},
+		{
+			name:   "doDerived closure reading env retains native snapshot",
+			cpuSrc: derivedEnvCPUSrc,
+			mainSrc: `package main
+import (
+	_ "internal/cpu"
+	_ "time"
+)
+func main() { println("ok") }
+`,
+			linknames: map[string]string{
+				"internal/cpu.readHostEnv": "time.envHelper",
+				"time.legacyTimeTimeAbs":   "time.Time.abs",
+			},
+			wantOmit: false,
+		},
+		{
+			name:   "dynamic store to doDerived falls back conservatively",
+			cpuSrc: dynamicDerivedCPUSrc,
+			mainSrc: `package main
+import (
+	_ "internal/cpu"
+	_ "time"
+)
+func main() { println("ok") }
+`,
+			linknames: map[string]string{"time.legacyTimeTimeAbs": "time.Time.abs"},
+			wantOmit:  false,
+		},
+		{
+			name:   "address-taken doDerived falls back conservatively",
+			cpuSrc: addrTakenDerivedCPUSrc,
+			mainSrc: `package main
+import (
+	_ "internal/cpu"
+	_ "time"
+)
+func main() { println("ok") }
+`,
+			linknames: map[string]string{"time.legacyTimeTimeAbs": "time.Time.abs"},
+			wantOmit:  false,
+		},
+		{
+			name:   "symbol root on doDerived falls back conservatively",
+			cpuSrc: baseCPUSrc,
+			mainSrc: `package main
+import (
+	_ "internal/cpu"
+	_ "time"
+)
+func main() { println("ok") }
+`,
+			linknames:  map[string]string{"time.legacyTimeTimeAbs": "time.Time.abs"},
+			symbolRoot: "internal/cpu.doDerived",
+			wantOmit:   false,
+		},
+		{
+			name:   "reached user pull-linkname stub retains native snapshot",
+			cpuSrc: baseCPUSrc,
 			mainSrc: `package main
 import (
 	_ "internal/cpu"
@@ -275,7 +423,8 @@ func main() { myAbs() }
 			wantOmit: false,
 		},
 		{
-			name: "direct Getenv retains native snapshot",
+			name:   "direct Getenv retains native snapshot",
+			cpuSrc: baseCPUSrc,
 			mainSrc: `package main
 import (
 	_ "internal/cpu"
@@ -289,7 +438,7 @@ func main() { println(syscall.Getenv("HOME")) }
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			sources := map[string]string{
-				"internal/cpu": cpuSrc,
+				"internal/cpu": tc.cpuSrc,
 				"syscall":      syscallSrc,
 				"time":         timeSrc,
 				"main":         tc.mainSrc,
@@ -297,11 +446,114 @@ func main() { println(syscall.Getenv("HOME")) }
 			prog, pkgs := buildNativeGuardFixture(t, sources, []string{"internal/cpu", "syscall", "time", "main"})
 			ctx, cleanup := makeNativeGuardContext(t, prog, pkgs, pkgs["main"], BuildModeExe, tc.linknames)
 			defer cleanup()
-			configureNativeRuntimeGuards(ctx, "", nil, nil, func(string) bool { return false })
+			initFn := prog.ImportedPackage("internal/cpu").Func("Initialize")
+			origCounts := make([]int, len(initFn.Blocks))
+			for i, b := range initFn.Blocks {
+				origCounts[i] = len(b.Instrs)
+			}
+			configureNativeRuntimeGuards(ctx, "", nil, nil, func(name string) bool { return name == tc.symbolRoot })
+			for i, b := range initFn.Blocks {
+				if len(b.Instrs) != origCounts[i] {
+					t.Fatalf("internal/cpu.Initialize block %d instr count mutated: got %d, want %d", i, len(b.Instrs), origCounts[i])
+				}
+			}
 			if got := slices.Contains(ctx.initializerGuardsOff, wasiEnvironmentNeededGuard); got != tc.wantOmit {
 				t.Fatalf("omit native env snapshot = %v, want %v", got, tc.wantOmit)
 			}
 		})
+	}
+}
+
+func TestConfigureNativeRuntimeGuardsFullFlow(t *testing.T) {
+	const (
+		rtLibPath      = env.LLGoRuntimePkg + "/internal/lib/runtime"
+		rtInternalPath = llssa.PkgRuntime
+	)
+	sources := map[string]string{
+		rtInternalPath: `package runtime
+var llgoRuntimeMultiThread bool
+`,
+		rtLibPath: `package runtime
+var llgoNativeMultiGoroutine bool
+func tracebackCreator() {}
+func appendCurrentCreatedBy() {}
+func appendOtherTracebacks() {}
+func Helper() {}
+func init() {
+	if llgoNativeMultiGoroutine {
+		tracebackCreator()
+		appendCurrentCreatedBy()
+		appendOtherTracebacks()
+	}
+}
+`,
+		"runtime": `package runtime
+// Replaced by AltPkg; stdlib body spawns a goroutine that LLGo never compiles.
+func init() { go func() {}() }
+func Helper() { go func() {}() }
+`,
+		"syscall": `package syscall
+var llgoMutableEnvironment, llgoEnvironmentNeeded bool
+var envs = llgoLoadIndexedEnvironment()
+var llgoEnvironmentSlots []uint32
+func llgoLoadEnvironment() []string { return nil }
+func llgoLoadIndexedEnvironment() []string {
+	entries := llgoLoadEnvironment()
+	llgoEnvironmentSlots = []uint32{1}
+	return entries
+}
+func Getenv(key string) string { return envs[0] }
+`,
+		"os": `package os
+import (
+	"runtime"
+	"syscall"
+)
+var llgoStdoutMultiThread bool
+func llgoInitExecutableCwd() { _ = syscall.Getenv("PWD") }
+func llgoStdoutLock() { _ = llgoStdoutMultiThread }
+func llgoStdoutUnlock() {}
+func WriteStdout() {
+	llgoStdoutLock()
+	llgoStdoutUnlock()
+	runtime.Helper()
+}
+func init() { llgoInitExecutableCwd() }
+`,
+		"main": `package main
+import "os"
+func cHelper() {}
+func asmEntry() {}
+func main() { os.WriteStdout() }
+`,
+	}
+	order := []string{rtInternalPath, rtLibPath, "runtime", "syscall", "os", "main"}
+	prog, pkgs := buildNativeGuardFixture(t, sources, order)
+	ctx, cleanup := makeNativeGuardContext(t, prog, pkgs, pkgs["main"], BuildModeExe, map[string]string{
+		"main.cHelper": "C.my_c_helper",
+	})
+	defer cleanup()
+	ctx.pkgByID["runtime"].AltPkg = &packages.Cached{Package: pkgs[rtLibPath]}
+	delete(ctx.pkgByID, rtLibPath)
+	ctx.initializerGuardsOff = append(ctx.initializerGuardsOff, darwinExecutableCwdGuard)
+
+	configureNativeRuntimeGuards(ctx, "", nil, []string{"main.asmEntry"}, func(string) bool { return false })
+	for _, want := range []string{
+		nativeMultiGoroutineGuard,
+		runtimeMultiThreadGuard,
+		stdoutMultiThreadGuard,
+		wasiEnvironmentNeededGuard,
+	} {
+		if !slices.Contains(ctx.initializerGuardsOff, want) {
+			t.Fatalf("missing guard %s in %v", want, ctx.initializerGuardsOff)
+		}
+	}
+	// Verify linknamePackagePath edge cases.
+	if got := linknamePackagePath("nodot"); got != "" {
+		t.Fatalf("linknamePackagePath(nodot) = %q, want empty", got)
+	}
+	if got := linknamePackagePath("example.com/pkg.Fn"); got != "example.com/pkg" {
+		t.Fatalf("linknamePackagePath = %q, want example.com/pkg", got)
 	}
 }
 

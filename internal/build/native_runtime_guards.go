@@ -2,6 +2,7 @@ package build
 
 import (
 	"fmt"
+	"go/token"
 	"os"
 	"slices"
 	"strings"
@@ -46,11 +47,12 @@ func configureNativeRuntimeGuards(ctx *context, goroot string, omitted []cl.Opti
 		}
 	}
 	// internal/cpu.Initialize always runs at startup so GODEBUG=cpu.*
-	// diagnostics remain intact, but its package-local doDerived() indirect
-	// call cannot target functions outside internal/cpu; omit its body during
-	// RTA so unrelated address-taken func() callbacks (e.g. time.initLocal)
-	// are not spuriously rooted.
-	restoreCPU := omitInternalCPUDoDerivedRTA(ctx, goroot, isSymbolRoot)
+	// diagnostics remain intact. Devirtualize only its verified package-local
+	// doDerived() indirect call to its exact stored target set during RTA,
+	// keeping doinit(), processOptions(), and any other calls inside
+	// Initialize fully visible while preventing unrelated address-taken func()
+	// callbacks (e.g. time.initLocal) from being spuriously rooted.
+	cpuDerivedProviders, restoreCPU := devirtualizeInternalCPUDoDerivedRTA(ctx, goroot, isSymbolRoot)
 	defer restoreCPU()
 	// Packages with a non-additive AltPkg (e.g. runtime replaced by
 	// runtime/internal/lib/runtime via //llgo:skipall) never compile their
@@ -90,7 +92,7 @@ func configureNativeRuntimeGuards(ctx *context, goroot string, omitted []cl.Opti
 			}
 		}()
 	}
-	analysisRoots, result := nativeReachabilityFixpoint(ctx, goroot, assembly, replacedPkgs)
+	analysisRoots, result := nativeReachabilityFixpoint(ctx, goroot, assembly, replacedPkgs, cpuDerivedProviders)
 	if result == nil {
 		return
 	}
@@ -99,7 +101,7 @@ func configureNativeRuntimeGuards(ctx *context, goroot string, omitted []cl.Opti
 		// multi-goroutine traceback edges before checking downstream guards.
 		restoreSingle := omitDisabledNativeRuntimeBodies(ctx)
 		defer restoreSingle()
-		analysisRoots, result = nativeReachabilityFixpoint(ctx, goroot, assembly, replacedPkgs)
+		analysisRoots, result = nativeReachabilityFixpoint(ctx, goroot, assembly, replacedPkgs, cpuDerivedProviders)
 		if result == nil {
 			return
 		}
@@ -110,16 +112,17 @@ func configureNativeRuntimeGuards(ctx *context, goroot string, omitted []cl.Opti
 	}
 }
 
-func omitInternalCPUDoDerivedRTA(ctx *context, goroot string, isSymbolRoot func(string) bool) func() {
+func devirtualizeInternalCPUDoDerivedRTA(ctx *context, goroot string, isSymbolRoot func(string) bool) (map[*ssa.Function][]*ssa.Function, func()) {
+	noop := func() {}
 	if ctx == nil || ctx.progSSA == nil {
-		return func() {}
+		return nil, noop
 	}
 	if isSymbolRoot != nil && isSymbolRoot("internal/cpu.doDerived") {
-		return func() {}
+		return nil, noop
 	}
 	cpuPkg := ctx.progSSA.ImportedPackage("internal/cpu")
 	if cpuPkg == nil || cpuPkg.Pkg == nil {
-		return func() {}
+		return nil, noop
 	}
 	if goroot != "" {
 		var loaded *packages.Package
@@ -130,28 +133,133 @@ func omitInternalCPUDoDerivedRTA(ctx *context, goroot string, isSymbolRoot func(
 			}
 		}
 		if loaded == nil || !isStandardLibraryPackage(loaded, goroot) {
-			return func() {}
+			return nil, noop
 		}
 	}
-	for _, imp := range cpuPkg.Pkg.Imports() {
-		if imp.Path() != "unsafe" {
-			return func() {}
-		}
+	doDerived, ok := cpuPkg.Members["doDerived"].(*ssa.Global)
+	if !ok {
+		return nil, noop
 	}
 	initFn := cpuPkg.Func("Initialize")
 	if initFn == nil || len(initFn.Blocks) == 0 {
-		return func() {}
+		return nil, noop
 	}
-	for _, block := range initFn.Blocks {
-		for _, inst := range block.Instrs {
-			if _, ok := inst.(*ssa.Go); ok {
-				return func() {}
+	// Verify every reference to internal/cpu.doDerived stays inside internal/cpu
+	// and every write stores either nil or a concrete function/closure.
+	var targets []*ssa.Function
+	var operands [8]*ssa.Value
+	for fn := range ssautil.AllFunctions(ctx.progSSA) {
+		if fn == nil {
+			continue
+		}
+		for _, block := range fn.Blocks {
+			for _, inst := range block.Instrs {
+				if _, debug := inst.(*ssa.DebugRef); debug {
+					continue
+				}
+				usesDerived := false
+				for _, op := range inst.Operands(operands[:0]) {
+					if op != nil && *op == doDerived {
+						usesDerived = true
+						break
+					}
+				}
+				if !usesDerived {
+					continue
+				}
+				if fn.Pkg != cpuPkg {
+					return nil, noop
+				}
+				switch inst := inst.(type) {
+				case *ssa.UnOp:
+					if inst.Op != token.MUL || inst.X != doDerived {
+						return nil, noop
+					}
+				case *ssa.Store:
+					if inst.Addr != doDerived {
+						return nil, noop
+					}
+					switch val := inst.Val.(type) {
+					case *ssa.Function:
+						if !slices.Contains(targets, val) {
+							targets = append(targets, val)
+						}
+					case *ssa.MakeClosure:
+						target, ok := val.Fn.(*ssa.Function)
+						if !ok {
+							return nil, noop
+						}
+						if !slices.Contains(targets, target) {
+							targets = append(targets, target)
+						}
+					case *ssa.Const:
+						if !val.IsNil() {
+							return nil, noop
+						}
+					default:
+						return nil, noop
+					}
+				default:
+					return nil, noop
+				}
 			}
 		}
 	}
-	blocks := initFn.Blocks
-	initFn.Blocks = nil
-	return func() { initFn.Blocks = blocks }
+	// Temporarily remove only the verified indirect (*doDerived)() call(s) from
+	// internal/cpu.Initialize while preserving doinit(), processOptions(), and
+	// every other call in Initialize.
+	type blockPatch struct {
+		block      *ssa.BasicBlock
+		orig, next []ssa.Instruction
+	}
+	var patches []blockPatch
+	for _, block := range initFn.Blocks {
+		var filtered []ssa.Instruction
+		for i, inst := range block.Instrs {
+			call, ok := inst.(*ssa.Call)
+			if !ok || call.Call.IsInvoke() || call.Call.StaticCallee() != nil {
+				if filtered != nil {
+					filtered = append(filtered, inst)
+				}
+				continue
+			}
+			load, ok := call.Call.Value.(*ssa.UnOp)
+			if !ok || load.Op != token.MUL || load.X != doDerived {
+				if filtered != nil {
+					filtered = append(filtered, inst)
+				}
+				continue
+			}
+			if refs := call.Referrers(); refs != nil {
+				for _, ref := range *refs {
+					if _, debug := ref.(*ssa.DebugRef); !debug {
+						return nil, noop
+					}
+				}
+			}
+			if filtered == nil {
+				filtered = append(make([]ssa.Instruction, 0, len(block.Instrs)-1), block.Instrs[:i]...)
+			}
+		}
+		if filtered != nil {
+			patches = append(patches, blockPatch{block: block, orig: block.Instrs, next: filtered})
+		}
+	}
+	if len(patches) == 0 {
+		return nil, noop
+	}
+	for _, p := range patches {
+		p.block.Instrs = p.next
+	}
+	var extra map[*ssa.Function][]*ssa.Function
+	if len(targets) != 0 {
+		extra = map[*ssa.Function][]*ssa.Function{initFn: targets}
+	}
+	return extra, func() {
+		for _, p := range patches {
+			p.block.Instrs = p.orig
+		}
+	}
 }
 
 func omitDisabledNativeRuntimeBodies(ctx *context) func() {
@@ -309,7 +417,7 @@ func isNativeConcurrentFunction(fn *ssa.Function) bool {
 // on demand when their linked stub is actually reached, instead of rooting
 // every stdlib/runtime linkname provider unconditionally.
 func nativeReachabilityFixpoint(ctx *context, goroot string, assembly []string,
-	replacedPkgs map[*ssa.Package]*ssa.Package) ([]*ssa.Function, *rta.Result) {
+	replacedPkgs map[*ssa.Package]*ssa.Package, extraProviders map[*ssa.Function][]*ssa.Function) ([]*ssa.Function, *rta.Result) {
 	if ctx == nil || ctx.progSSA == nil {
 		return nil, nil
 	}
@@ -383,6 +491,9 @@ func nativeReachabilityFixpoint(ctx *context, goroot string, assembly []string,
 	// replaced non-additive AltPkg overlays. Any C/assembly linkname or
 	// unmatched linkname into a loaded package stays conservatively rooted.
 	linkProviders := make(map[*ssa.Function][]*ssa.Function)
+	for trigger, providers := range extraProviders {
+		linkProviders[trigger] = append(linkProviders[trigger], providers...)
+	}
 	if len(replacedPkgs) != 0 {
 		altByRel := make(map[*ssa.Package]map[string]*ssa.Function, len(replacedPkgs))
 		for fn := range ssautil.AllFunctions(ctx.progSSA) {
