@@ -134,3 +134,44 @@ func TestHybridGCAssistAndLargeWorkQueue(t *testing.T) {
 		t.Fatalf("expected NumGC to advance: before=%d after=%d", before.NumGC, after.NumGC)
 	}
 }
+
+type sparseLeaf struct {
+	data [32]byte
+}
+
+//go:noinline
+func runSparseLargeSlicePhase(t *testing.T) weak.Pointer[sparseLeaf] {
+	// 8 MiB pointer slice (1,048,576 pointers) with only the very last slot populated;
+	// exercises chunked work_large scanning across 32 x 256 KiB oblets.
+	const slots = (8 << 20) / 8
+	arr := make([]*sparseLeaf, slots)
+	leaf := &sparseLeaf{}
+	leaf.data[0] = 0x5a
+	leaf.data[31] = 0xa5
+	arr[slots-1] = leaf
+	w := weak.Make(leaf)
+	leaf = nil
+
+	for i := 0; i < 4; i++ {
+		churnHeap(4)
+		runtime.GC()
+		got := w.Value()
+		if got == nil || got.data[0] != 0x5a || got.data[31] != 0xa5 {
+			t.Fatalf("round %d: tail slot in 8 MiB sparse pointer slice was lost or corrupted", i)
+		}
+	}
+	runtime.KeepAlive(arr)
+	return w
+}
+
+func TestHybridGCSparseLargePointerSliceScanAndReclaim(t *testing.T) {
+	w := runSparseLargeSlicePhase(t)
+	for i := 0; i < 12 && w.Value() != nil; i++ {
+		churnHeap(4)
+		runtime.GC()
+		time.Sleep(5 * time.Millisecond)
+	}
+	if w.Value() != nil {
+		t.Fatal("tail leaf remained live after dropping 8 MiB sparse pointer slice")
+	}
+}
