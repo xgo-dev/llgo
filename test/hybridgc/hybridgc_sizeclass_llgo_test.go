@@ -82,8 +82,7 @@ func TestExactSmallNoScanSizeClassBoundaries(t *testing.T) {
 }
 
 func TestExactSmallNoScanAdjacentSlotsAndCrossSpanIdentity(t *testing.T) {
-	// 1. Intra-span adjacent slots: 4096 B (2 slots per 8 KiB span)
-	//    and cross-span adjacent objects: 8192 B, 16384 B, 24576 B, 32768 B (1 slot per span).
+	// Check object identity at adjacent slot boundaries for each enlarged span class.
 	for _, sz := range []int{4096, 8192, 16384, 24576, 32768} {
 		const n = 32
 		bufs := make([][]byte, n)
@@ -103,10 +102,10 @@ func TestExactSmallNoScanAdjacentSlotsAndCrossSpanIdentity(t *testing.T) {
 				pj := uintptr(unsafe.Pointer(&bufs[j][0]))
 				if pj-pi == uintptr(sz) {
 					foundAdjacent = true
-					if got := uintptr(hgcBase(unsafe.Pointer(pi + uintptr(sz) - 1))); got != pi {
+					if got := uintptr(hgcBase(unsafe.Pointer(&bufs[i][sz-1]))); got != pi {
 						t.Fatalf("sz=%d: Base(pi+sz-1)=%x, want %x", sz, got, pi)
 					}
-					if got := uintptr(hgcBase(unsafe.Pointer(pi + uintptr(sz)))); got != pj {
+					if got := uintptr(hgcBase(unsafe.Pointer(&bufs[j][0]))); got != pj {
 						t.Fatalf("sz=%d: Base(pi+sz)=%x, want adjacent object %x", sz, got, pj)
 					}
 				}
@@ -181,7 +180,6 @@ func TestExactSmallNoScanAdjacentSlotsAndCrossSpanIdentity(t *testing.T) {
 		var pairA, pairB *box8k
 		for i := 0; i < 4096 && pairA == nil; i++ {
 			b := new(box8k)
-			b[0] = byte(i + 1)
 			p := uintptr(unsafe.Pointer(b))
 			byAddr[p] = b
 			sb := hgcSpanStart(unsafe.Pointer(b))
@@ -206,9 +204,10 @@ func TestExactSmallNoScanAdjacentSlotsAndCrossSpanIdentity(t *testing.T) {
 		if hgcSpanStart(unsafe.Pointer(pairA)) == hgcSpanStart(unsafe.Pointer(pairB)) {
 			t.Fatal("pairA and pairB unexpectedly share the same span")
 		}
-		if got := hgcBase(unsafe.Pointer(uintptr(unsafe.Pointer(pairA)) + 8192)); got != unsafe.Pointer(pairB) {
+		if got := hgcBase(unsafe.Pointer(pairB)); got != unsafe.Pointer(pairB) {
 			t.Fatalf("cross-span Base(pairA+8192)=%p, want pairB %p", got, pairB)
 		}
+		pairB[0] = 0x5a
 		weak8A = weak.Make(pairA)
 		runtime.SetFinalizer(pairA, func(*box8k) {
 			fin8k.Add(1)
@@ -227,7 +226,7 @@ func TestExactSmallNoScanAdjacentSlotsAndCrossSpanIdentity(t *testing.T) {
 	if fin8k.Load() != 1 {
 		t.Fatalf("dead 8 KiB span A finalizer count = %d, want 1", fin8k.Load())
 	}
-	if live8B == nil || live8B[0] == 0 {
+	if live8B == nil || live8B[0] != 0x5a {
 		t.Fatal("live adjacent 8 KiB span B corrupted")
 	}
 	runtime.KeepAlive(live8B)
