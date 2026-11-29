@@ -85,19 +85,12 @@ static void spp_cb(esp_spp_cb_event_t event, esp_spp_cb_param_t *param) {
         llgo_bt_on_event(EV_SPP_CONG, (int32_t)param->cong.handle,
                          param->cong.cong ? 1 : 0, NULL, 0);
         break;
-    case ESP_SPP_DATA_IND_EVT: {
-        static uint32_t s_rx_events;
-        if (s_rx_events < 3 || s_rx_events % 10 == 0) {
-            printf("btc: DATA_IND n=%u len=%u\n", s_rx_events,
-                   (unsigned)param->data_ind.len);
-        }
-        s_rx_events++;
+    case ESP_SPP_DATA_IND_EVT:
         s_rx_total += param->data_ind.len;
         llgo_bt_on_event(EV_SPP_RX, (int32_t)param->data_ind.handle,
                          (int32_t)param->data_ind.len,
                          param->data_ind.data, (int32_t)param->data_ind.len);
         break;
-    }
     case ESP_SPP_WRITE_EVT:
         /* TX drain report; esp_spp_write's return code is the flow answer */
         break;

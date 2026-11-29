@@ -21,18 +21,6 @@ import (
 	"time"
 )
 
-// heapLog prints the Go heap occupancy (Alloc/TotalAlloc/Frees) - the bring-up
-// phase's memory curve: a monotonic Alloc with a flat Frees is a leak, a
-// sawtooth is churn.
-func heapLog(tag string) {
-	var s runtime.MemStats
-	runtime.ReadMemStats(&s)
-	println(tag, " heap alloc=", int(s.Alloc), " total=", int(s.TotalAlloc),
-		" stack=", int(s.StackInuse), " gcount=", runtime.NumGoroutine(),
-		" cheaphw=", int(osal.CHeapHighWater()),
-		" frees=", int(s.Frees), " ngc=", int(s.NumGC))
-}
-
 func hexb(b []byte) string {
 	const digits = "0123456789abcdef"
 	s := make([]byte, len(b)*3)
@@ -61,13 +49,11 @@ func main() {
 		}
 	}()
 
-	heapLog("btc-raw: post-boot")
 	println("btc-raw: gate C1 controller init + bluedroid enable")
 	if rc := osal.BtInit(); rc != 0 {
 		println("btc-raw: GATE1 FAIL init rc=", int(rc))
 		return
 	}
-	heapLog("btc-raw: post-init")
 	if !osal.StackUp() {
 		println("btc-raw: GATE1 FAIL no stack up")
 		return
@@ -124,8 +110,6 @@ func main() {
 	println("btc-raw: GATE3 OK (spp channel open)")
 
 	println("btc-raw: gate C4 spp round-trip")
-	heapLog("btc-raw: pre-C4")
-	heapTick := time.Now()
 
 	// Inbound: the peer streams 25 x 512 B records (byte i carries
 	// 0x30 + (i/512)%10). RFCOMM reassembles the stream into frames of the
@@ -158,10 +142,6 @@ func main() {
 		}
 		switch ev.Kind {
 		case osal.EvSppRx:
-			if time.Since(heapTick) > 2*time.Second {
-				heapTick = time.Now()
-				heapLog("btc-raw: c4")
-			}
 			for i := 0; i < len(ev.Data); i++ {
 				want := byte(0x30 + ((rxBytes + i) / 512 % 10))
 				if ev.Data[i] != want {

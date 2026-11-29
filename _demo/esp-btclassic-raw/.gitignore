@@ -12,3 +12,4 @@ bt.bin.bin
 bt.bin.elf
 bt.elf
 flash.bin
+emu-*.log
