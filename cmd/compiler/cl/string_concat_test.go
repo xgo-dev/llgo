@@ -403,6 +403,35 @@ func empty(s string) string { return ""+s+"!" }
 	}
 }
 
+func TestStringConcatInterveningCallRetainsRoot(t *testing.T) {
+	ir := compileInterfaceBoxIR(t, `package concatroots
+//go:noinline
+func poll() {}
+func separated(a, b, c string) string {
+	first := a + b
+	poll()
+	return first + c
+}
+`, ssa.InstantiateGenerics, &llvmgen.Target{GOOS: "wasip1", GOARCH: "wasm", WasmProfile: "w32"}, true)
+	// Because poll() intervenes, first := a + b cannot be fused.
+	// It must retain a GC root slot across poll().
+	checks := `CHECK: @"concatroots.separated$gcmap" = {{.*}}{ i32 4, i32 0 }
+CHECK-LABEL: @concatroots.separated(
+CHECK: %4 = alloca { { ptr, i32 }, { ptr, i32 }, [4 x { ptr, i32 }] }
+CHECK: call [[STR:%".*String"]] @"github.com/xgo-dev/llgo/runtime/internal/runtime.StringCatBuffer"
+CHECK: store i64 {{%.*}}, ptr %10
+CHECK: call void @concatroots.poll()
+`
+	path := filepath.Join(t.TempDir(), "separated.check")
+	if err := os.WriteFile(path, []byte(checks), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := filecheck.Match(path, ir); err != nil {
+		t.Logf("generated IR:\n%s", ir)
+		t.Fatal(err)
+	}
+}
+
 func lastStringAdd(fn *ssa.Function) *ssa.BinOp {
 	for i := len(fn.Blocks) - 1; i >= 0; i-- {
 		instrs := fn.Blocks[i].Instrs

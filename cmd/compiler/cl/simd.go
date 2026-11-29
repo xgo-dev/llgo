@@ -321,8 +321,29 @@ func lookupSIMD(fn *ssa.Function, arch string) (simdOperation, bool) {
 		return simdOperation{}, false
 	}
 	sig := fn.Signature
-	if !types.Identical(sig, obj.Type()) {
+	objSig, isSig := obj.Type().(*types.Signature)
+	if !isSig {
 		return simdOperation{}, false
+	}
+	isMethodExprThunk := false
+	if !types.Identical(sig, objSig) {
+		if sig.Recv() == nil && objSig.Recv() != nil && sig.Params().Len() == objSig.Params().Len()+1 &&
+			types.Identical(sig.Params().At(0).Type(), objSig.Recv().Type()) &&
+			types.Identical(sig.Results(), objSig.Results()) {
+			paramsMatch := true
+			for i := 0; i < objSig.Params().Len(); i++ {
+				if !types.Identical(sig.Params().At(i+1).Type(), objSig.Params().At(i).Type()) {
+					paramsMatch = false
+					break
+				}
+			}
+			if paramsMatch {
+				isMethodExprThunk = true
+			}
+		}
+		if !isMethodExprThunk {
+			return simdOperation{}, false
+		}
 	}
 	decl, isDecl := fn.Syntax().(*ast.FuncDecl)
 	fallback := func() (simdOperation, bool) {
@@ -344,7 +365,11 @@ func lookupSIMD(fn *ssa.Function, arch string) (simdOperation, bool) {
 	}
 	key := simdKey{name: obj.Name()}
 	var vector types.Type
-	if recv := sig.Recv(); recv != nil {
+	recv := sig.Recv()
+	if recv == nil && isMethodExprThunk {
+		recv = objSig.Recv()
+	}
+	if recv != nil {
 		vector = recv.Type()
 		if _, ok := llvmgen.SIMDNumericShape(vector); ok {
 			key.receiver = "numeric"
@@ -880,4 +905,29 @@ func (p *context) simdResultType(sig *types.Signature) llvmgen.Type {
 		return p.prog.Void()
 	}
 	return p.prog.Type(sig.Results().At(0).Type(), llvmgen.GoDecl)
+}
+
+func simdPackageOf(fn *ssa.Function) *types.Package {
+	if fn == nil {
+		return nil
+	}
+	if fn.Pkg != nil && fn.Pkg.Pkg != nil {
+		return fn.Pkg.Pkg
+	}
+	if obj := fn.Object(); obj != nil && obj.Pkg() != nil {
+		return obj.Pkg()
+	}
+	if sig := fn.Signature; sig != nil {
+		if recv := sig.Recv(); recv != nil {
+			if named := recvNamedOk(recv.Type()); named != nil && named.Obj() != nil {
+				return named.Obj().Pkg()
+			}
+		}
+		if sig.Params().Len() > 0 {
+			if named := recvNamedOk(sig.Params().At(0).Type()); named != nil && named.Obj() != nil {
+				return named.Obj().Pkg()
+			}
+		}
+	}
+	return nil
 }

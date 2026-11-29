@@ -84,7 +84,8 @@ func (GCRootPass) Run(fn *ssa.Function, cfg Config, plan *FunctionPlan) error {
 	}
 
 	planned := gcrootplan.Plan(fn, func(value ssa.Value) bool {
-		if _, isFreeVar := value.(*ssa.FreeVar); isFreeVar {
+		switch value.(type) {
+		case *ssa.FreeVar:
 			return false
 		}
 		if call, ok := value.(*ssa.Call); ok {

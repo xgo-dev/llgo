@@ -779,7 +779,13 @@ func (p *context) compileFuncDecl(pkg llvmgen.Package, f *ssa.Function) (llvmgen
 		return nil, nil, llvmIntrinsic
 	}
 	simd, simdDecl := lookupSIMD(f, p.prog.Target().GOARCH)
-	simdDecl = simdDecl && f.Pkg == p.goPkg
+	isMethodThunk := false
+	if obj, ok := f.Object().(*types.Func); ok {
+		if objSig, ok := obj.Type().(*types.Signature); ok && objSig.Recv() != nil && f.Signature.Recv() == nil {
+			isMethodThunk = true
+		}
+	}
+	simdDecl = simdDecl && !isMethodThunk && p.goPkg != nil && p.goPkg.Pkg != nil && simdPackageOf(f) == p.goPkg.Pkg
 	if simdDecl {
 		// Intrinsics also need real symbols for indirect calls and linker aliases.
 		// Ordinary direct calls still use the same table to inline their lowering.

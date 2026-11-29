@@ -59,14 +59,20 @@ func (p *context) prepareGCRoots(fn *ssa.Function, hasClosureContext bool) {
 	}
 
 	counts := plan.GCRoots
+	rootCount := func(value ssa.Value) int {
+		if add, ok := value.(*ssa.BinOp); ok && p.concatPlans.omits(add) {
+			return 0
+		}
+		return counts[value]
+	}
 	total := 0
 	for _, param := range fn.Params {
-		total += counts[param]
+		total += rootCount(param)
 	}
 	for _, block := range fn.Blocks {
 		for _, instr := range block.Instrs {
 			if value, ok := instr.(ssa.Value); ok {
-				total += counts[value]
+				total += rootCount(value)
 			}
 		}
 	}
@@ -78,7 +84,7 @@ func (p *context) prepareGCRoots(fn *ssa.Function, hasClosureContext bool) {
 	next := 0
 	roots := make(map[ssa.Value][]llvmgen.Expr, len(counts))
 	assign := func(value ssa.Value) {
-		if n := counts[value]; n != 0 {
+		if n := rootCount(value); n != 0 {
 			roots[value] = allSlots[next : next+n]
 			next += n
 		}
