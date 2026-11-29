@@ -61,7 +61,12 @@ addToLibrary({
       } catch (e) {
         {{{ makeSetValue('outPtr', 0, '0', 'i32') }}};
         var code = e && e['code'];
-        return (code && llgoStdoutErrno[code]) || 5;
+        // Accept only own table entries so inherited names such as
+        // 'constructor' or 'toString' fall back to EIO.
+        if (typeof code == 'string' && Object.prototype.hasOwnProperty.call(llgoStdoutErrno, code)) {
+          return llgoStdoutErrno[code];
+        }
+        return 5;
       }
     }
     var st = llgoStdoutState;

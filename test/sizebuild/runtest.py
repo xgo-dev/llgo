@@ -445,6 +445,10 @@ def emscripten_startup_probe(llgo, directory, env, target, runner, browser):
         'func main() {\n'
         '\tcheck(syscall.ENOSPC, "No space left on device")\n'
         '\tcheck(syscall.EPIPE, "Broken pipe")\n'
+        '\tcheck(syscall.EIO, "I/O error")\n'
+        '\tcheck(syscall.EIO, "I/O error")\n'
+        '\tcheck(syscall.EIO, "I/O error")\n'
+        '\tcheck(syscall.EIO, "I/O error")\n'
         '\tn, err := fmt.Printf("after-eintr\\n")\n'
         '\tif n != 12 || err != nil {\n'
         '\t\tpanic("EINTR retry failed")\n'
@@ -468,6 +472,10 @@ def emscripten_startup_probe(llgo, directory, env, target, runner, browser):
         'const steps = [\n'
         '  () => { const e = new Error("ENOSPC"); e.code = "ENOSPC"; throw e; },\n'
         '  () => { const e = new Error("EPIPE"); e.code = "EPIPE"; throw e; },\n'
+        '  () => { const e = new Error("inherited"); e.code = "constructor"; throw e; },\n'
+        '  () => { const e = new Error("inherited"); e.code = "__proto__"; throw e; },\n'
+        '  () => { const e = new Error("unknown"); e.code = "ELLGOUNKNOWN"; throw e; },\n'
+        '  () => { throw "host failure without code"; },\n'
         '  () => { const e = new Error("EINTR"); e.code = "EINTR"; throw e; },\n'
         '  (buf) => { written.push(Buffer.from(buf).toString("utf8")); return buf.length; },\n'
         '];\n'
@@ -479,12 +487,12 @@ def emscripten_startup_probe(llgo, directory, env, target, runner, browser):
         '} };\n'
         'const mod = (await import(pathToFileURL(process.argv[1]).href)).default;\n'
         'await mod({ printErr: s => { throw new Error(s); } });\n'
-        'if (idx !== 4 || written.length !== 1 || written[0] !== "after-eintr\\n") {\n'
+        'if (idx !== 8 || written.length !== 1 || written[0] !== "after-eintr\\n") {\n'
         '  throw new Error("unexpected host write sequence: idx=" + idx + " written=" + JSON.stringify(written));\n'
         '}\n'
     )
     command([runner[0], "--input-type=module", "-e", host_err_script, str(err_artifact)], env, timeout=90)
-    print(f"{target} Full LTO fmtprintf-host-err preserved ENOSPC, EPIPE, and EINTR retry", flush=True)
+    print(f"{target} Full LTO fmtprintf-host-err preserved ENOSPC, EPIPE, EIO fallback, and EINTR retry", flush=True)
 
     # Both variants use the same standard-library archives. The channel
     # variant needs the scheduler even though it prints the same result.
