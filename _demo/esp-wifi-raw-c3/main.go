@@ -9,6 +9,7 @@ package main
 
 import (
 	"espwifirawc3/osal"
+	"runtime"
 	"time"
 )
 
@@ -37,6 +38,55 @@ func main() {
 		return
 	}
 	println("wifi-raw-c3: GATE W1 OK")
-	time.Sleep(200 * time.Millisecond)
-	println("wifi-raw-c3: done (W1 probe)")
+
+	println("wifi-raw-c3: gate W2 start sta")
+	if rc := osal.WifiSetMode(osal.ModeSTA); rc != 0 {
+		println("wifi-raw-c3: GATE W2 FAIL set_mode rc=", rc)
+		return
+	}
+	if rc := osal.WifiStart(); rc != 0 {
+		println("wifi-raw-c3: GATE W2 FAIL start rc=", rc)
+		return
+	}
+	if _, ok := waitEvent(osal.EvStaStart, 30*time.Second); !ok {
+		println("wifi-raw-c3: GATE W2 FAIL no STA_START event")
+		return
+	}
+	println("wifi-raw-c3: GATE W2 OK")
+
+	println("wifi-raw-c3: gate W3 scan")
+	runtime.Gosched()
+	if rc := osal.WifiScanStart(0, false, false); rc != 0 {
+		println("wifi-raw-c3: GATE W3 FAIL scan_start rc=", rc)
+		return
+	}
+	if _, ok := waitEvent(osal.EvScanDone, 45*time.Second); !ok {
+		osal.EventHistogram()
+		println("wifi-raw-c3: GATE W3 FAIL no SCAN_DONE event")
+		return
+	}
+	n, rc := osal.WifiScanGetApNum()
+	if rc != 0 {
+		println("wifi-raw-c3: GATE W3 FAIL get_ap_num rc=", rc)
+		return
+	}
+	println("wifi-raw-c3: scan ap num=", int(n))
+	aps, rc := osal.WifiScanGetApRecords(n)
+	if rc != 0 || len(aps) == 0 {
+		println("wifi-raw-c3: GATE W3 FAIL records rc=", rc>>16)
+		return
+	}
+	for i, ap := range aps {
+		ssid := ""
+		for _, c := range ap.SSID {
+			if c == 0 {
+				break
+			}
+			ssid += string(rune(c))
+		}
+		println("wifi-raw-c3: ap[", i, "] ssid=", ssid, " ch=", int(ap.Channel), " rssi=", int(ap.RSSI))
+	}
+	println("wifi-raw-c3: GATE W3 OK")
+
+	println("wifi-raw-c3: done (W1-W3 probe)")
 }
