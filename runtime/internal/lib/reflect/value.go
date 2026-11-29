@@ -1589,7 +1589,7 @@ func (v Value) SetMapIndex(key, elem Value) {
 	if key.flag&flagIndir != 0 {
 		k = key.ptr
 	} else {
-		k = unsafe.Pointer(&key.ptr)
+		k = directValuePtr(key.ptr)
 	}
 	if elem.typ() == nil {
 		mapdelete(v.typ(), v.pointer(), k)
@@ -1601,7 +1601,7 @@ func (v Value) SetMapIndex(key, elem Value) {
 	if elem.flag&flagIndir != 0 {
 		e = elem.ptr
 	} else {
-		e = unsafe.Pointer(&elem.ptr)
+		e = directValuePtr(elem.ptr)
 	}
 	mapassign(v.typ(), v.pointer(), k, e)
 }
@@ -3122,7 +3122,7 @@ func (v Value) MapIndex(key Value) Value {
 	if key.flag&flagIndir != 0 {
 		k = key.ptr
 	} else {
-		k = unsafe.Pointer(&key.ptr)
+		k = directValuePtr(key.ptr)
 	}
 	var ok bool
 	e, ok = mapaccess(v.typ(), v.pointer(), k)
@@ -3133,6 +3133,15 @@ func (v Value) MapIndex(key Value) Value {
 	fl := (v.flag | key.flag).ro()
 	fl |= flag(typ.Kind())
 	return copyVal(typ, fl, e)
+}
+
+// directValuePtr boxes a direct-interface pointer value on the cold !flagIndir
+// path so MapIndex and SetMapIndex do not take &key.ptr / &elem.ptr on entry
+// and heap-allocate indirect Value parameters.
+//
+//go:noinline
+func directValuePtr(p unsafe.Pointer) unsafe.Pointer {
+	return unsafe.Pointer(&p)
 }
 
 // MapKeys returns a slice containing all the keys present in the map,
