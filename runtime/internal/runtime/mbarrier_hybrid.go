@@ -19,10 +19,13 @@
 package runtime
 
 import (
+	"github.com/xgo-dev/llgo/runtime/abi"
 	"unsafe"
 
 	"github.com/xgo-dev/llgo/runtime/internal/clite/hybridgc"
 )
+
+const channelHybridBarrier = true
 
 func memmoveWithBarrier(dst, src unsafe.Pointer, size uintptr) {
 	hybridgc.MemmovePtr(dst, src, size)
@@ -41,4 +44,16 @@ func memclrHasPointersImpl(ptr unsafe.Pointer, n uintptr) {
 
 func recoverWriteBarrierCrit() {
 	hybridgc.RecoverFaultCrit()
+}
+
+func copyToFresh(dst, src unsafe.Pointer, size uintptr) {
+	hybridgc.CopyToFresh(dst, src, size)
+}
+
+func writeTyped(typ *abi.Type, dst, src unsafe.Pointer, size uintptr) {
+	mask := typ.GCData
+	if typ.Kind_&abi.KindGCProg != 0 || typ.TFlag&abi.TFlagGCMaskOnDemand != 0 {
+		mask = nil // Scan the pointer prefix when the bitmap is not materialized.
+	}
+	hybridgc.WriteTyped(dst, src, size, typ.Size_, typ.PtrBytes, mask)
 }

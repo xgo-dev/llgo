@@ -1138,3 +1138,35 @@ func TestStage22SparseAllocNestedWBAndLargeGuardPage(t *testing.T) {
 	checkNode(t, holder.Ptrs[0], 40000, "wideWB/final/Ptrs[0]")
 	checkNode(t, holder.Tail, 40099, "wideWB/final/Tail")
 }
+
+func TestOverlappingPointerCopyAcrossChunks(t *testing.T) {
+	const n = 8199
+	for _, right := range []bool{false, true} {
+		v := make([]*int, n)
+		for i := range v {
+			v[i] = new(int)
+			*v[i] = i
+		}
+		if right {
+			copy(v[3:], v[:n-3])
+		} else {
+			copy(v[:n-3], v[3:])
+		}
+		runtime.GC()
+		for i := 0; i < n-3; i++ {
+			src, dst := i+3, i
+			if right {
+				src, dst = i, i+3
+			}
+			if v[dst] == nil || *v[dst] != src {
+				t.Fatalf("right=%t, bad copy at %d", right, dst)
+			}
+		}
+		clear(v)
+		for _, p := range v {
+			if p != nil {
+				t.Fatal("incomplete clear")
+			}
+		}
+	}
+}

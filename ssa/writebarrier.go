@@ -399,6 +399,8 @@ func isBenignFreshAllocCall(call llvm.Value, base llvm.Value) bool {
 // stored into it prior to the current insertion point. Under this invariant,
 // every pointer slot inside dst is guaranteed to hold nil (so Yuasa deletion
 // barriers are mathematically a no-op).
+const freshAllocScanLimit = 64
+
 func isFreshZeroedAlloc(dst llvm.Value, curBlock llvm.BasicBlock) bool {
 	if dst.IsNil() || curBlock.IsNil() {
 		return false
@@ -410,7 +412,13 @@ func isFreshZeroedAlloc(dst llvm.Value, curBlock llvm.BasicBlock) bool {
 	if base.InstructionParent() != curBlock {
 		return false
 	}
+	// Fall back to a full barrier for long initialization sequences.
+	remaining := freshAllocScanLimit
 	for inst := llvm.NextInstruction(base); !inst.IsNil(); inst = llvm.NextInstruction(inst) {
+		if remaining == 0 {
+			return false
+		}
+		remaining--
 		switch inst.InstructionOpcode() {
 		case llvm.Store:
 			// Every intervening store must target base itself (so base cannot

@@ -193,6 +193,9 @@ HGC_PRESERVE_MOST void llgo_hgc_store_struct(void *dst, const void *src, size_t 
 HGC_PRESERVE_MOST void llgo_hgc_store_memmove(void *dst, const void *src, size_t size);
 int llgo_hgc_wb_sig_pending(void);
 void llgo_hgc_recover_fault_crit(void);
+void llgo_hgc_copy_to_fresh(void *dst, const void *src, size_t size);
+void llgo_hgc_write_typed(void *dst, const void *src, size_t size, size_t elem_size,
+                          size_t ptr_bytes, const uint8_t *bitmap);
 void llgo_hgc_memmove_ptr(void *dst, const void *src, size_t size);
 void llgo_hgc_memclr_ptr(void *dst, size_t size);
 void llgo_hgc_atomic_store_ptr(void **slot, void *new_val);

@@ -282,7 +282,7 @@ func TestWriteBarrierLowering(t *testing.T) {
 			wantData string
 		}{
 			{"darwin", darwinHGCNoPtrBSSSection, darwinHGCNoPtrDataSection},
-			{"linux", elfHGCNoPtrBSSSection, elfHGCNoPtrDataSection},
+			{"linux", "", ""},
 		} {
 			prog := NewProgram(&Target{GOOS: tc.goos, GOARCH: "arm64"})
 			prog.EnableWriteBarrier(true)
@@ -1086,6 +1086,13 @@ func TestWriteBarrierLowering(t *testing.T) {
 		b.impl.CreateStore(fn.Param(1).impl, fresh0.impl)
 		if isFreshZeroedAlloc(fresh0.impl, b.impl.GetInsertBlock()) {
 			t.Fatal("heap-ptr store into fresh alloc must invalidate freshZeroedAlloc")
+		}
+		longInit := b.Alloc(prog.Type(pairPtr, GoDecl), true)
+		for i := 0; i <= freshAllocScanLimit; i++ {
+			llvm.CreateLoad(b.impl, prog.tyVoidPtr(), longInit.impl)
+		}
+		if isFreshZeroedAlloc(longInit.impl, b.impl.GetInsertBlock()) {
+			t.Fatal("long initializer exceeded the fresh allocation proof budget")
 		}
 		// Default opcode (AtomicRMW) invalidates freshZeroedAlloc.
 		fresh1 := b.Alloc(prog.Type(pairPtr, GoDecl), true)

@@ -308,6 +308,7 @@ func StopCleanupPtr(id uint64) {
 		if e := (*cleanupEntry)(atomic.Load(&slot.entry)); e != nil && e.id == id {
 			if _, ok := atomic.CompareAndExchange(&e.state, cleanupActive, cleanupStopped); ok {
 				hgcID = e.hgcID
+				freeCleanupSlot(e)
 			}
 		}
 	}

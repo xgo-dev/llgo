@@ -33,9 +33,14 @@ func isHybridGCSupportedTarget(goos, goarch string) bool {
 func collectHybridGCBuildTags(conf *Config, extraTags ...[]string) []string {
 	var tags []string
 	if conf != nil {
-		tags = append(tags, splitSourcePatchBuildTags(conf.Tags)...)
-		tags = append(tags, parseSourcePatchBuildTags(conf.GoBuildFlags)...)
-		tags = append(tags, parseSourcePatchBuildTags(conf.LoaderBuildFlags)...)
+		flags := conf.LoaderBuildFlags
+		if flags == nil {
+			flags = conf.GoBuildFlags
+		}
+		tags = splitSourcePatchBuildTags(conf.Tags)
+		if raw, ok := lastPackageTags(flags); ok {
+			tags = splitSourcePatchBuildTags(raw)
+		}
 	}
 	for _, extra := range extraTags {
 		tags = append(tags, extra...)
@@ -49,7 +54,10 @@ func configureHybridGC(conf *Config, extraTags ...[]string) (bool, error) {
 	if conf == nil {
 		return false, nil
 	}
-	tags := collectHybridGCBuildTags(conf, extraTags...)
+	return validateHybridGCTags(conf, collectHybridGCBuildTags(conf, extraTags...))
+}
+
+func validateHybridGCTags(conf *Config, tags []string) (bool, error) {
 	if !slices.Contains(tags, hybridGCTag) {
 		return false, nil
 	}

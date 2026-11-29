@@ -196,7 +196,7 @@ func runCleanups(started chan struct{}) {
 			// delays subsequent callbacks, as with a serial finalizer worker.
 			runCleanup(e)
 		}
-		mPoolScrubStack()
+		ScrubStack()
 	}
 }
 
