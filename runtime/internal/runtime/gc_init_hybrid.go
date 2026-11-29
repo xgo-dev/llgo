@@ -18,9 +18,8 @@
 
 package runtime
 
-import "github.com/xgo-dev/llgo/runtime/internal/clite/hybridgc"
-
-// InitGC initializes the concurrent hybrid collector before package init runs.
-func InitGC() {
-	hybridgc.Init()
-}
+// InitGC is a no-op under hybridgc; the collector initializes lazily on the
+// first heap allocation, goroutine/thread creation, or runtime GC API call so
+// allocation-free binaries can dead-strip the collector runtime and avoid
+// spawning background threads.
+func InitGC() {}

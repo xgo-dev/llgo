@@ -86,3 +86,58 @@ func TestAllocatorContracts(t *testing.T) {
 		}
 	}
 }
+
+func TestTypedAndBitmapAllocatorContracts(t *testing.T) {
+	ctx := llvm.NewContext()
+	defer ctx.Dispose()
+	mod := ctx.NewModule("typed_allocators")
+	defer mod.Dispose()
+	b := ctx.NewBuilder()
+	defer b.Dispose()
+
+	i64 := ctx.Int64Type()
+	ptrType := llvm.PointerType(ctx.Int8Type(), 0)
+	cases := []struct {
+		name  string
+		param []llvm.Type
+		args  []llvm.Value
+	}{
+		{
+			name:  "AllocTypedZ",
+			param: []llvm.Type{i64, i64},
+			args:  []llvm.Value{llvm.ConstInt(i64, 64, false), llvm.ConstInt(i64, 16, false)},
+		},
+		{
+			name:  "AllocBitmapZ",
+			param: []llvm.Type{i64, i64, ptrType},
+			args:  []llvm.Value{llvm.ConstInt(i64, 64, false), llvm.ConstInt(i64, 48, false), llvm.ConstNull(ptrType)},
+		},
+	}
+
+	for _, tc := range cases {
+		fnType := llvm.FunctionType(ptrType, tc.param, false)
+		fn := llvm.AddFunction(mod, runtimePrefix+tc.name, fnType)
+		ApplyAllocatorFunction(ctx, fn)
+		if fn.GetEnumAttributeAtIndex(0, llvm.AttributeKindID("nonnull")).IsNil() {
+			t.Fatalf("%s missing nonnull return attr", tc.name)
+		}
+		if !strings.Contains(fn.String(), "allocsize(0)") {
+			t.Fatalf("%s missing allocsize(0): %s", tc.name, fn.String())
+		}
+
+		caller := llvm.AddFunction(mod, "call_"+tc.name, llvm.FunctionType(ptrType, nil, false))
+		b.SetInsertPointAtEnd(ctx.AddBasicBlock(caller, "entry"))
+		call := b.CreateCall(fnType, fn, tc.args, "")
+		ApplyAllocatorCall(ctx, call, fn, tc.args, false)
+		if call.GetCallSiteEnumAttribute(-1, llvm.AttributeKindID("allockind")).IsNil() {
+			t.Fatalf("%s call missing allockind attr", tc.name)
+		}
+		b.CreateRet(call)
+	}
+	if !strings.Contains(mod.String(), `allockind("alloc,zeroed")`) {
+		t.Fatalf("expected alloc,zeroed contract:\n%s", mod.String())
+	}
+	if err := llvm.VerifyModule(mod, llvm.ReturnStatusAction); err != nil {
+		t.Fatal(err)
+	}
+}
