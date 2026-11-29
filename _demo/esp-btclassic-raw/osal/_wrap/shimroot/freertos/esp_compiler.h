@@ -12,3 +12,6 @@
 #define ESP_COMPILER_DIAGNOSTIC_POP(warning)
 #define ESP_COMPILER_DIAGNOSTIC_IGNORE(warning)
 #endif
+#ifndef ESP_UNUSED
+#define ESP_UNUSED(x) ((void)(x))
+#endif

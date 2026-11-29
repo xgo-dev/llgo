@@ -38,6 +38,8 @@
 
 /* ---- Go bridge (osal/bt.go //export) ---- */
 extern void llgo_bt_on_event(int32_t kind, int32_t a, int32_t b, uint8_t *data, int32_t len);
+extern void llgo_osal_crit_enter(void);
+extern void llgo_osal_crit_exit(void);
 
 /* bt_stack.c glue */
 int llgo_bt_classic_init(void);
@@ -78,14 +80,21 @@ static void data_push(uint32_t handle, uint16_t len, const uint8_t *data) {
     s_rx_total += len;
     for (uint32_t i = 0; i < SPP_DATA_SLOTS; i++) {
         spp_data_slot_t *s = &s_data[(s_data_alloc + i) % SPP_DATA_SLOTS];
-        if (__atomic_load_n(&s->used, __ATOMIC_ACQUIRE)) {
+        /* rv32 has no lock-free 4-byte atomics in this target: the used-flag
+         * transitions run under the OSAL critical section (single hart,
+         * interrupts suppressed) - same exclusion the Go poll side gets by
+         * being non-preemptive between its own checks. */
+        llgo_osal_crit_enter();
+        if (s->used) {
+            llgo_osal_crit_exit();
             continue;
         }
         s->handle = handle;
         s->len = (uint32_t)len;
         memcpy(s->data, data, (size_t)len);
-        __atomic_store_n(&s->used, 1, __ATOMIC_RELEASE);
+        s->used = 1;
         s_data_alloc = (s_data_alloc + i + 1) % SPP_DATA_SLOTS;
+        llgo_osal_crit_exit();
         return;
     }
     s_data_drop++; /* producer-owned; overflow edges report the count */
@@ -255,14 +264,17 @@ int llgo_btc_spp_disconnect(uint32_t handle) {
 int llgo_btc_spp_read(uint8_t *out, int cap, uint32_t *handle_out, uint32_t *drop_out) {
     for (uint32_t i = 0; i < SPP_DATA_SLOTS; i++) {
         spp_data_slot_t *s = &s_data[i];
-        if (!__atomic_load_n(&s->used, __ATOMIC_ACQUIRE)) {
+        llgo_osal_crit_enter();
+        if (!s->used) {
+            llgo_osal_crit_exit();
             continue;
         }
         uint32_t n = s->len < (uint32_t)cap ? s->len : (uint32_t)cap;
         memcpy(out, s->data, n);
         if (handle_out) *handle_out = s->handle;
-        __atomic_store_n(&s->used, 0, __ATOMIC_RELEASE);
+        s->used = 0;
         if (drop_out) *drop_out = s_data_drop;
+        llgo_osal_crit_exit();
         return (int)n;
     }
     if (drop_out) *drop_out = s_data_drop;

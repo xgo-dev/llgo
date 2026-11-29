@@ -197,9 +197,11 @@ func SppWrite(handle uint32, val []byte) int32 {
 // SppRead drains one received record (0 = empty); dropOut carries the
 // producer's overflow count.
 func SppRead(buf []byte) (int, uint32, uint32) {
-	var handle, drop uint32
+	var meta [8]byte // handle (4) + drop (4), little endian out params
 	n := cSppRead(uintptr(unsafe0(buf)), int32(len(buf)),
-		uintptr(unsafe0(&handle)), uintptr(unsafe0(&drop)))
+		uintptr(unsafe0(meta[:4])), uintptr(unsafe0(meta[4:])))
+	handle := uint32(meta[0]) | uint32(meta[1])<<8 | uint32(meta[2])<<16 | uint32(meta[3])<<24
+	drop := uint32(meta[4]) | uint32(meta[5])<<8 | uint32(meta[6])<<16 | uint32(meta[7])<<24
 	return int(n), handle, drop
 }
 

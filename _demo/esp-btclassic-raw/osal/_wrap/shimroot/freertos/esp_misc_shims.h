@@ -94,3 +94,20 @@ int esp_nimble_hci_deinit(void);
  * through the OSAL callout overrides). */
 static inline int64_t esp_timer_get_time(void) { extern int64_t llgo_osal_esp_timer_us(void); return llgo_osal_esp_timer_us(); }
 #endif
+
+/* newlib lock type (phy.h and the OSI layer name it) */
+typedef int _lock_t;
+
+/* MIN/MAX (bredr.c and the OSI layer use them; the IDF header that used to
+ * carry them is gone from the pinned image) */
+#ifndef MIN
+#define MIN(a, b) ((a) < (b) ? (a) : (b))
+#endif
+#ifndef MAX
+#define MAX(a, b) ((a) > (b) ? (a) : (b))
+#endif
+
+/* the FreeRTOS shim API surface (this header is force-included in every TU;
+ * the vendored sources call FreeRTOS objects from files whose IDF include
+ * chain used to carry them transitively) */
+#include "FreeRTOS.h"

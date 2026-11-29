@@ -363,6 +363,33 @@ int nvs_set_blob(nvs_handle_t handle, const char *key, const void *value, size_t
     (void)handle; (void)key; (void)value; (void)length; return ESP_ERR_NVS_NOT_INITIALIZED;
 }
 
+/* VFS stubs: the SPP profile runs in callback mode (ESP_SPP_MODE_CB), so the
+ * VFS registration paths are dead; the stubs keep them linkable. */
+typedef int esp_vfs_id_t;
+typedef struct esp_vfs_fs_ops_t esp_vfs_fs_ops_t;
+int esp_vfs_register_fd(esp_vfs_id_t id, int *fd) {
+    (void)id; (void)fd; return ESP_ERR_NOT_SUPPORTED;
+}
+int esp_vfs_unregister_fd(esp_vfs_id_t id, int fd) {
+    (void)id; (void)fd; return ESP_ERR_NOT_SUPPORTED;
+}
+int esp_vfs_register_fs_with_id(const esp_vfs_fs_ops_t *fs, int flags, void *ctx,
+                                esp_vfs_id_t *id) {
+    (void)fs; (void)flags; (void)ctx; (void)id; return ESP_ERR_NOT_SUPPORTED;
+}
+int esp_vfs_unregister_with_id(esp_vfs_id_t id) {
+    (void)id; return ESP_ERR_NOT_SUPPORTED;
+}
+
+/* osi_thread.c's stop-join loop polls the task state; on this runtime every
+ * task the OSAL created tombstones into "suspended" semantics at exit (the
+ * goroutine parked forever in vTaskSuspend), so the join loop's first poll
+ * sees eSuspended and returns - the same observable state as the FreeRTOS
+ * self-suspended task this code was written against. */
+eTaskState eTaskGetState(TaskHandle_t h) {
+    return h ? eSuspended : eInvalid;
+}
+
 /* ==========================================================================
  * Go-side entry points the demo calls (declared in bridge imports on the Go
  * side, implemented over the C glue here).

@@ -116,7 +116,7 @@ extern void llgo_osal_crit_exit(void);
 
 /* ---- interrupt machinery (osal_intr.c) ---- */
 
-extern bool llgo_osal_is_from_isr_context(void);
+extern int32_t llgo_osal_is_from_isr_context(void); /* the Go export's C ABI */
 extern void llgo_osal_set_intr(int32_t cpu, uint32_t source, uint32_t num, int32_t prio);
 extern void llgo_osal_clear_intr(uint32_t source, uint32_t num);
 extern void llgo_osal_set_isr(int32_t n, void *f, void *arg);

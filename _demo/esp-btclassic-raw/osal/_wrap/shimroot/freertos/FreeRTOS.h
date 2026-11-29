@@ -35,6 +35,7 @@ typedef void (*TaskFunction_t)(void *);
  * OSAL exports understand (llgo_osal_queue_recv et al). */
 #define portMAX_DELAY 0xffffffffu
 #define pdTICKS_TO_MS(t) ((uint32_t)(t))
+#define portTICK_PERIOD_MS ((TickType_t)1) /* the OSAL tick is a millisecond */
 
 #define configMAX_PRIORITIES 25
 #define configTICK_RATE_HZ   1000
@@ -63,5 +64,15 @@ extern int32_t llgo_osal_is_from_isr_context(void);
 #define portEXIT_CRITICAL(mux)       portEXIT_CRITICAL_SAFE(mux)
 static inline int xPortInIsrContext(void) { return llgo_osal_is_from_isr_context(); }
 #define portYIELD_FROM_ISR() ((void)0)
+
+/* the shim's API headers: the vendored sources call FreeRTOS objects without
+ * including their headers (the IDF include chain used to carry them), so
+ * FreeRTOS.h aggregates the whole shim API surface. */
+#include "task.h"
+#include "queue.h"
+#include "semphr.h"
+#include "event_groups.h"
+#include "timers.h"
+#include "ringbuf.h"
 
 #endif /* FREERTOS_SHIM_H */

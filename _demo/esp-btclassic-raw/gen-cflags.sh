@@ -18,7 +18,7 @@ inc "$BTV/include"                      # ../common/*.h relatives for esp_bt.h
 inc "$DIR/btparts/include/bt/esp32s31/include"  # esp_bt.h / esp_bt_vs.h
 inc "$DIR/btparts/include/bt"                  # ../common/*.h relatives
 inc "$BTV/common/include"
-inc "$BTV/common/api"                   # blufi api header lives directly here
+inc "$BTV/common/api/include/api"       # esp_blufi_api.h
 inc "$BTV/common/osi/include"
 inc "$BTV/common/osal/include"
 inc "$BTV/common/btc/include"
@@ -36,6 +36,11 @@ inc "$BTV/porting_btdm/controller/bredr/include"
 inc "$BTV/porting_btdm/transport/include"
 inc "$BTV/porting_btdm/transport/driver/vhci"
 inc "$BTV/porting/include"
+
+# ---- the BLE-profiles header the classic set still includes (bt_prf_task.h,
+# config-off user but the include is unconditional in esp_bt_main.c)
+inc "$BTV/ble_profiles/common/include"
+inc "$DIR/vendor/components/tlsf/include"   # the bredr mempool tlsf allocator
 
 # ---- Bluedroid host (api + private include closure, the reference build's
 # list: artifacts btclassic/bt-includes.txt)
@@ -109,4 +114,35 @@ inc "$SHR/freertos" # flat includes that live beside FreeRTOS.h
 inc "$WIFI/include-all"
 inc "$WIFI/include"
 
-echo "cflags.rsp: $(grep -c '^-I' "$RSP") include dirs"
+# force-include the shim set in every translation unit: the vendored sources
+# pull FreeRTOS/esp headers in every order, and the shim's types (_lock_t,
+# MIN/MAX) must be visible before any of them. clang -include takes the
+# search path into account, so the bare name resolves.
+# vendored sources also call libc (memcpy/strlen/...) from files that never
+# include <string.h> (the IDF compile flags carried it implicitly? no - GCC
+# silently accepts implicit library calls at this warning tier; clang does
+# not, so declare the string.h family force-included too)
+printf -- '-include string.h\n' >> "$RSP"
+printf -- '-include stdlib.h\n' >> "$RSP"
+printf -- '-include esp_misc_shims.h\n' >> "$RSP"
+printf -- '-include esp_compiler.h\n' >> "$RSP"
+
+# the gold reference compiles the Bluedroid tree with riscv32-esp-elf-gcc,
+# where enum-to-enum implicit casts are a plain C extension; clang 22 makes
+# them errors under -Werror. Align with the reference compiler behavior
+# (no code change - the casts are in the vendored sources).
+printf -- '-Wno-implicit-enum-enum-cast\n' >> "$RSP"
+printf -- '-Wno-c23-extensions\n' >> "$RSP"
+# Bluedroid nests its flexible-array BT_HDR mid-struct throughout (a GNU
+# extension the reference GCC accepts silently)
+printf -- '-Wno-gnu-variable-sized-type-not-at-end\n' >> "$RSP"
+# the bluedroid CMakeLists itself waives this for the same files
+# (set_bluedroid_host_compile_flags)
+printf -- '-Wno-address-of-packed-member\n' >> "$RSP"
+# vendored-idiom warnings the GCC reference accepts silently
+printf -- '-Wno-constant-logical-operand\n' >> "$RSP"
+printf -- '-Wno-unused-but-set-variable\n' >> "$RSP"
+printf -- '-Wno-unused-function\n' >> "$RSP"
+printf -- '-Wno-unused-variable\n' >> "$RSP"
+
+echo "cflags.rsp: $(grep -c '^-I' "$RSP") include dirs + forced shims"

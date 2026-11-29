@@ -253,9 +253,10 @@ void *pvPortZalloc(size_t size) { return calloc(1, size); }
 void vPortFree(void *p) { free(p); }
 size_t xPortGetFreeHeapSize(void) { return 0; /* no fixed heap; newlib sbrk owns SRAM */ }
 
-/* ---- esp_timer over the OSAL timer registry ---- */
-
-int64_t esp_timer_get_time(void) { return llgo_osal_esp_timer_us(); }
+/* ---- esp_timer over the OSAL timer registry ----
+ * esp_timer_get_time itself comes from esp_misc_shims.h (force-included):
+ * it already maps onto llgo_osal_esp_timer_us, and defining it here too
+ * would collide with that static inline in every TU. */
 
 int esp_timer_create(const esp_timer_create_args_t *args, esp_timer_handle_t *out) {
     if (!args || !out) return -1;
@@ -291,4 +292,117 @@ int esp_timer_delete(esp_timer_handle_t h) {
 
 int esp_timer_is_active(esp_timer_handle_t h) {
     return llgo_osal_timer_is_active((uintptr_t)h);
+}
+
+/* ---- FreeRTOS byte ring buffer (btc_spp.c's TX path) ----
+ *
+ * Every compiled call site is non-blocking (timeout 0): xRingbufferSend
+ * enqueues up to the free space, xRingbufferReceiveUpTo checks out up to
+ * `up_to` bytes, and the item comes back through vRingbufferReturnItem.
+ * One OSAL critical section guards the head/tail updates; producers and
+ * consumers run on goroutines, never in ISR context on this path.
+ */
+
+#define RINGBUF_TYPE_BYTEBUF 1
+
+struct ringbuf_def_t {
+    uint8_t *buf;
+    uint32_t size;   /* capacity */
+    uint32_t head;   /* producer cursor (bytes queued) */
+    uint32_t tail;   /* consumer cursor (bytes checked out AND released) */
+    uint32_t held;   /* bytes checked out but not yet returned */
+};
+
+typedef struct ringbuf_def_t RingbufferHandle_t;
+
+RingbufHandle_t xRingbufferCreate(size_t size, int type) {
+    (void)type; /* only BYTEBUF compiles in */
+    RingbufHandle_t rb = (RingbufHandle_t)malloc(sizeof(*rb));
+    if (!rb) return NULL;
+    rb->buf = (uint8_t *)malloc(size);
+    if (!rb->buf) {
+        free(rb);
+        return NULL;
+    }
+    rb->size = (uint32_t)size;
+    rb->head = rb->tail = rb->held = 0;
+    return rb;
+}
+
+void vRingbufferDelete(RingbufHandle_t rb) {
+    if (!rb) return;
+    free(rb->buf);
+    free(rb);
+}
+
+BaseType_t xRingbufferSend(RingbufHandle_t rb, const void *data, size_t len, TickType_t ticks) {
+    (void)ticks; /* compiled sites pass 0 */
+    if (!rb || (!data && len)) return pdFALSE;
+    llgo_osal_crit_enter();
+    uint32_t used = rb->head - rb->tail; /* modulo arithmetic; held <= used */
+    if (used + len > rb->size) {
+        llgo_osal_crit_exit();
+        return pdFALSE;
+    }
+    uint32_t pos = rb->head % rb->size;
+    uint32_t first = rb->size - pos;
+    if (first > len) first = (uint32_t)len;
+    memcpy(rb->buf + pos, data, first);
+    if (len > first) {
+        memcpy(rb->buf, (const uint8_t *)data + first, len - first);
+    }
+    rb->head += (uint32_t)len;
+    llgo_osal_crit_exit();
+    return pdTRUE;
+}
+
+void *xRingbufferReceiveUpTo(RingbufHandle_t rb, size_t *item_size, TickType_t ticks,
+                            size_t up_to) {
+    (void)ticks; /* compiled sites pass 0 */
+    if (!rb) return NULL;
+    llgo_osal_crit_enter();
+    uint32_t avail = rb->head - rb->tail - rb->held;
+    if (avail == 0) {
+        llgo_osal_crit_exit();
+        return NULL;
+    }
+    if (up_to > avail) up_to = avail;
+    /* contiguous span from the checkout cursor */
+    uint32_t pos = (rb->tail + rb->held) % rb->size;
+    uint32_t contig = rb->size - pos;
+    if (contig > up_to) contig = (uint32_t)up_to;
+    rb->held += contig;
+    llgo_osal_crit_exit();
+    if (item_size) *item_size = contig;
+    return rb->buf + pos;
+}
+
+void vRingbufferReturnItem(RingbufHandle_t rb, void *item) {
+    if (!rb || !item) return;
+    llgo_osal_crit_enter();
+    /* the returned item is always the oldest checkout (receive/return is
+     * FIFO in btc_spp.c), and receiveUpTo never crosses the wrap, so the
+     * checkout's length is the forward distance to the next checkout
+     * cursor. */
+    uint32_t item_pos = (uint32_t)((uintptr_t)item - (uintptr_t)rb->buf);
+    uint32_t next_pos = (rb->tail + rb->held) % rb->size;
+    uint32_t len = (next_pos > item_pos) ? next_pos - item_pos
+                                         : rb->size - item_pos;
+    rb->tail += len;
+    rb->held -= len;
+    llgo_osal_crit_exit();
+}
+
+void vRingbufferGetInfo(RingbufHandle_t rb, UBaseType_t *free_size, UBaseType_t *read_size,
+                        UBaseType_t *write_size, UBaseType_t *acquire_size,
+                        UBaseType_t *waiting_size) {
+    if (!rb) return;
+    llgo_osal_crit_enter();
+    uint32_t queued = rb->head - rb->tail - rb->held;
+    if (waiting_size) *waiting_size = queued;
+    if (acquire_size) *acquire_size = rb->held;
+    if (write_size) *write_size = rb->size - (rb->head - rb->tail);
+    if (read_size) *read_size = queued;
+    if (free_size) *free_size = rb->size - (rb->head - rb->tail);
+    llgo_osal_crit_exit();
 }

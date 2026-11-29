@@ -87,13 +87,16 @@ mapfile -t WRAP_FILES < <(
     cd "$DIR" || exit 1
     while IFS= read -r f; do
         case "$f" in
+            ''|\#*) continue ;; # blanks + the provenance header
+        esac
+        case "$f" in
             # the two traced staged copies (definitions untouched)
             porting_btdm/controller/btdm_common/src/btdm_log)
-                f="btparts/svc/btdm_log.c" ;;
+                f="../btparts/svc/btdm_log.c" ;;
             controller/esp32s31/btdm_broker)
-                f="btparts/svc/btdm_broker.c" ;;
+                f="../btparts/svc/btdm_broker.c" ;;
             *)
-                f="vendor/components/bt/$f.c" ;;
+                f="../vendor/components/bt/$f.c" ;;
         esac
         printf '%s\n' "$f"
     done < btparts/classic-srcs.txt
@@ -110,7 +113,9 @@ rm -f osal/llgofiles.go
     printf '%s; ' \
         _wrap/osi_osal.c _wrap/osal_intr.c _wrap/phy_init_data.c \
         _wrap/btdm_osal_llgo.c _wrap/freertos_shim.c _wrap/bt_stack.c \
-        _wrap/bt_api.c _wrap/bt_clock.c _wrap/cpu1.c
+        _wrap/bt_api.c _wrap/bt_clock.c _wrap/cpu1.c \
+        ../vendor/chip/ecc_hal.c \
+        ../vendor/components/tlsf/tlsf.c
     for i in "${!WRAP_FILES[@]}"; do
         printf '%s; ' "${WRAP_FILES[$i]}"
     done

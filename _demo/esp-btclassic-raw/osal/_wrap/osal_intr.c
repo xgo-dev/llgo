@@ -169,7 +169,7 @@ void llgo_osal_isr_note(uint32_t pc) {
     llgo_osal_isr_pc_n++;
 }
 
-bool llgo_osal_is_from_isr_context(void) {
+int32_t llgo_osal_is_from_isr_context(void) {
     return llgo_osal_isr_nest != 0;
 }
 
