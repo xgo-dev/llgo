@@ -472,12 +472,11 @@ int llgo_wifi_sleep_defaults(void) {
 }
 
 void llgo_wifi_coex_slot_dump(const char *tag) {
+    extern void *coexist_funcs;
     char b[96];
-    unsigned f0 = *(volatile unsigned *)0x2f07ff9cu;
-    unsigned f1 = *(volatile unsigned *)0x2f07ffa0u;
-    unsigned f2 = *(volatile unsigned *)0x2f07ffa8u;
-    int n = snprintf(b, sizeof b, "wifi-raw: coex[%s] funcs0=%x schm=%x env=%x\n",
-                     tag, f0, f1, f2);
+    unsigned f0 = *(volatile unsigned *)(void *)&coexist_funcs;
+    int n = snprintf(b, sizeof b, "wifi-raw-c3: coex[%s] funcs0=%x\n",
+                     tag, f0);
     write(1, b, (size_t)n);
 }
 
@@ -488,12 +487,13 @@ void llgo_wifi_coex_slot_dump(const char *tag) {
  * coex_rom_osi_funcs_init; dumping the window per stats tick shows which
  * slot is still NULL when scan walks the path. */
 void llgo_wifi_coexist_funcs_dump(void) {
-    volatile unsigned *slot = (volatile unsigned *)0x2f07ff9cu;
+    extern void *coexist_funcs;
+    volatile unsigned *slot = (volatile unsigned *)(void *)&coexist_funcs;
     unsigned t = *slot;
     char b[176];
-    int n = snprintf(b, sizeof b, "wifi-raw: COEXT %x\n", (unsigned)t);
+    int n = snprintf(b, sizeof b, "wifi-raw-c3: COEXT %x\n", (unsigned)t);
     write(1, b, (size_t)n);
-    if (t < 0x2f000000u || t >= 0x2f080000u) {
+    if (t < 0x3fc80000u || t >= 0x3fd00000u) {
         return;
     }
     volatile unsigned *w = (volatile unsigned *)t;
@@ -557,7 +557,8 @@ void llgo_wifi_wdev_probe(void) {
         write(1, b4, (size_t)n4);
     }
     {
-        volatile unsigned *osp = (volatile unsigned *)0x2f07ff44u;
+        extern void *g_osi_funcs_p;
+    volatile unsigned *osp = (volatile unsigned *)(void *)&g_osi_funcs_p;
         unsigned t = *osp;
         char b2[128];
         int n2 = snprintf(b2, sizeof b2, "wifi-raw: osi_tbl=%x [0..5]=%x %x %x %x %x %x\n",
@@ -958,7 +959,8 @@ void llgo_probe_gic_write(uint32_t off, uint32_t v) {
  * channel byte should let the queued DHCP frames reach the MAC. Temporary
  * probe - the real fix must restore the legit chm completion path. */
 int32_t llgo_probe_chm_write(uint32_t off, uint32_t v) {
-    uintptr_t chm = *(volatile uintptr_t *)(uintptr_t)0x2f07ff88u;
+    extern char g_chm[];
+    uintptr_t chm = *(volatile uintptr_t *)(void *)g_chm;
     if (chm == 0) {
         return -1;
     }
@@ -967,7 +969,8 @@ int32_t llgo_probe_chm_write(uint32_t off, uint32_t v) {
 }
 
 uint32_t llgo_probe_chm_read(uint32_t off) {
-    uintptr_t chm = *(volatile uintptr_t *)(uintptr_t)0x2f07ff88u;
+    extern char g_chm[];
+    uintptr_t chm = *(volatile uintptr_t *)(void *)g_chm;
     if (chm == 0) {
         return 0xffffffffu;
     }
@@ -981,7 +984,8 @@ uint32_t llgo_probe_chm_read(uint32_t off) {
  * Poke them to the AP's channel to test whether the pending-TXQ drain
  * is gated on exactly these bytes. */
 int32_t llgo_probe_wdev_write(uint32_t off, uint32_t v) {
-    uintptr_t ic = *(volatile uintptr_t *)(uintptr_t)0x2f07ff84u;
+    extern uint8_t g_ic[];
+    uintptr_t ic = *(volatile uintptr_t *)(void *)g_ic;
     if (ic == 0) {
         return -1;
     }
@@ -994,7 +998,8 @@ int32_t llgo_probe_wdev_write(uint32_t off, uint32_t v) {
 }
 
 uint32_t llgo_probe_wdev_read(uint32_t off) {
-    uintptr_t ic = *(volatile uintptr_t *)(uintptr_t)0x2f07ff84u;
+    extern uint8_t g_ic[];
+    uintptr_t ic = *(volatile uintptr_t *)(void *)g_ic;
     if (ic == 0) {
         return 0xffffffffu;
     }
@@ -1206,7 +1211,7 @@ uint32_t llgo_wifi_tx_hits(uint32_t *out4) {
 /* Read back what the pp callback tables hold for the STA (type 0) slots:
  * table base *(0x2f07ff58), rx slot base+0x3f0+8, tx slot base+0x3a4+4. */
 void llgo_wifi_cbtable_probe(uint32_t *out3) {
-    uintptr_t base = *(volatile uintptr_t *)(uintptr_t)0x2f07ff58u;
+    uintptr_t base = 0; /* S31 tx-guard slot, dropped on C3 */
     out3[0] = (uint32_t)base;
     out3[1] = *(volatile uint32_t *)(base + 0x3f0 + 8);
     out3[2] = *(volatile uint32_t *)(base + 0xe8 * 4 + 4);
@@ -1216,9 +1221,10 @@ void llgo_wifi_cbtable_probe(uint32_t *out3) {
  * the 41-instruction early exit): ptr=*(0x2f07ff90) then *(ptr+0xf8), and
  * *(0x2f07ff68). Probe them live so we can see which one is zero. */
 void llgo_wifi_txguard_probe(uint32_t *out4) {
-    uintptr_t p90 = *(volatile uintptr_t *)(uintptr_t)0x2f07ff90u;
+    extern void *net80211_funcs;
+    uintptr_t p90 = *(volatile uintptr_t *)(void *)&net80211_funcs;
     out4[0] = (uint32_t)p90;
     out4[1] = (p90 != 0) ? *(volatile uint32_t *)(p90 + 0xf8) : 0xffffffffu;
-    out4[2] = *(volatile uint32_t *)(uintptr_t)0x2f07ff68u;
-    out4[3] = *(volatile uint32_t *)(uintptr_t)0x2f07ff5cu;
+    out4[2] = 0; /* S31 netstack-ref slot, dropped on C3 */
+    out4[3] = 0; /* S31 netstack-free slot, dropped on C3 */
 }
