@@ -170,3 +170,68 @@ func TestEmscriptenSchedulerEntryPackageFingerprint(t *testing.T) {
 		t.Fatal("allocation-free entry must participate in the archive fingerprint")
 	}
 }
+
+func TestEmscriptenSchedulerEmbindAndBrowserHostFallback(t *testing.T) {
+	browserHost := []string{
+		"--pre-js", wasmFSScriptName,
+		"--extern-pre-js", "wasm_fs_import.mjs",
+		"--js-library", "browser_fs.js",
+		"--js-library", "browser_fs_snapshot.js",
+		emscriptenBrowserFSRoot,
+	}
+	for _, tc := range []struct {
+		name         string
+		mode         string
+		wantDirect   bool
+		wantEmbind   bool
+		wantOmitHost bool
+		wantAsyncify bool
+	}{
+		{name: "trim embind and host", mode: "write-wasm", wantDirect: true, wantEmbind: false, wantOmitHost: true, wantAsyncify: false},
+		{name: "retry keeping embind", mode: "require-embind", wantDirect: true, wantEmbind: true, wantOmitHost: false, wantAsyncify: false},
+		{name: "scheduler marker skips retry", mode: "reject-direct-wasm", wantDirect: false, wantEmbind: true, wantOmitHost: false, wantAsyncify: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("LLGO_TEST_FINAL_WASM", "1")
+			t.Setenv("LLGO_TEST_LINKER_HELPER", tc.mode)
+			dir := t.TempDir()
+			ctx := &context{
+				buildConf: &Config{Mode: ModeBuild, BuildMode: BuildModeExe, Goos: "js", Goarch: "wasm",
+					Target: "emscripten", WasmStrip: WasmStripAll, DebugArtifactMode: DebugArtifactNone, PCLNMode: PCLNNone},
+				crossCompile: crosscompile.Export{
+					WasmProvider: crosscompile.WasmProviderEmscripten, CC: os.Args[0],
+					LDFLAGS: slices.Concat([]string{"-sASYNCIFY=1"}, browserHost),
+				},
+			}
+			plan := &mainLinkPlan{
+				linkInputs:                []string{"normal.o", "embind.a"},
+				directWasmInputs:          []string{"direct.o", "embind.a"},
+				linkArgs:                  []string{"-lembind", "-sDEFAULT_TO_CXX"},
+				directWasmEmbindArchive:   "embind.a",
+				directWasmOmitBrowserHost: true,
+			}
+			result, stage, err := linkStagedWasm(ctx, plan, "app", dir, true)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if (result != ctx) != tc.wantDirect || (stage != dir) != tc.wantDirect {
+				t.Fatalf("direct = %v, want %v", result != ctx, tc.wantDirect)
+			}
+			if got := slices.Contains(result.effectiveLinkArgs, "-lembind"); got != tc.wantEmbind {
+				t.Fatalf("-lembind present = %v, want %v (args=%q)", got, tc.wantEmbind, result.effectiveLinkArgs)
+			}
+			if got := slices.Contains(result.effectiveLinkArgs, "embind.a"); got != tc.wantEmbind {
+				t.Fatalf("embind.a present = %v, want %v (args=%q)", got, tc.wantEmbind, result.effectiveLinkArgs)
+			}
+			if got := slices.Contains(result.effectiveLinkArgs, emscriptenBrowserFSRoot); got == tc.wantOmitHost {
+				t.Fatalf("browser host root present = %v, want omit=%v (args=%q)", got, tc.wantOmitHost, result.effectiveLinkArgs)
+			}
+			if result.omitEmscriptenBrowserHost != tc.wantOmitHost {
+				t.Fatalf("omitEmscriptenBrowserHost = %v, want %v", result.omitEmscriptenBrowserHost, tc.wantOmitHost)
+			}
+			if got := slices.Contains(result.effectiveLinkArgs, "-sASYNCIFY=1"); got != tc.wantAsyncify {
+				t.Fatalf("-sASYNCIFY=1 present = %v, want %v (args=%q)", got, tc.wantAsyncify, result.effectiveLinkArgs)
+			}
+		})
+	}
+}

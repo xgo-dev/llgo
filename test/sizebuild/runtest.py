@@ -348,6 +348,39 @@ def emscripten_startup_probe(llgo, directory, env, target, runner, browser):
                     env, timeout=90)
         print(f"{target} Full LTO {fixture} used direct entry", flush=True)
 
+    for fixture, expected in (
+        ("fmtprintf", "Hello, world"),
+        ("fmtprintf-struct", "{17 [true false] lab}"),
+    ):
+        artifact = startup_dir / f"{fixture}.mjs"
+        log = command([str(llgo), "build", f"-target={target}", "-Oz", "-lto=full", "-deadcodedrop",
+                       "-globaldce=false", "-debug-artifact=none", "-compiler-verbose",
+                       "-o", str(artifact), f"./benchmark/binary_size/{fixture}"], env)
+        for required in (
+            "llgo: specialize closed literal stdout",
+            "llgo: use the stdout descriptor writer",
+            "llgo: omit unobserved Emscripten filesystem snapshot",
+            "llgo: omit Emscripten scheduler after link reachability check",
+        ):
+            if required not in log:
+                raise RuntimeError(f"{target} {fixture}: missing {required!r}\n{log}")
+        manifest = json.loads(artifact.with_suffix(".wasm-manifest.json").read_text(encoding="utf-8"))
+        if "-sASYNCIFY=1" in manifest["link_flags"] or "-lembind" in manifest["link_flags"]:
+            raise RuntimeError(f"{target} {fixture}: retained Asyncify or embind in link flags")
+        if ("wasm_fs.js" in artifact.read_text(encoding="utf-8")
+                or artifact.with_name("wasm_fs.js").exists()
+                or any(entry["path"] == "wasm_fs.js" for entry in manifest["artifacts"])):
+            raise RuntimeError(f"{target} {fixture}: closed fmt entry retained the Go filesystem host")
+        command([runner[0], str(ROOT / "test/sizebuild/wasm-filesystem-host-api.mjs"),
+                 str(artifact)], env, timeout=90)
+        actual = command([*runner, str(artifact)], env, timeout=90)
+        if actual.strip() != expected:
+            raise RuntimeError(f"{target} {fixture}: expected {expected!r}, got {actual!r}")
+        if browser:
+            command([runner[0], str(ROOT / "dev/test_wasm_browser.mjs"), str(artifact), expected],
+                    env, timeout=90)
+        print(f"{target} Full LTO {fixture} omitted scheduler and browser FS host", flush=True)
+
     # Both variants use the same standard-library archives. The channel
     # variant needs the scheduler even though it prints the same result.
     for concurrent in (False, True):

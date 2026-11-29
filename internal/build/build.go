@@ -942,6 +942,9 @@ func buildInvocation(inv Invocation, plan *initialBuildPlan) (result []Package, 
 	if wasiGuardedStaticData(conf, export, frontendOptions) {
 		sourceTargetTags = append(sourceTargetTags, "llgo.size.wasi")
 	}
+	if emscriptenSizeStdout(conf, export, frontendOptions) {
+		sourceTargetTags = append(sourceTargetTags, "llgo.size.emscripten")
+	}
 	if linuxSizeCodecBuild(conf, export, frontendOptions) ||
 		conf.Goos == "darwin" && hostedValueFormatSupport(conf, export, frontendOptions) {
 		sourceTargetTags = append(sourceTargetTags, "llgo.size.native")
@@ -1852,6 +1855,11 @@ func configureWasmWorkers(conf *Config, export *crosscompile.Export) (wasmworker
 	if err := config.ValidateTarget(conf.Goos, conf.Goarch, export.WasmProfile, export.WasmProvider); err != nil {
 		return config, err
 	}
+	if conf.Goos == "js" && conf.Goarch == "wasm" {
+		export.LDFLAGS = append(export.LDFLAGS,
+			"--js-library", filepath.Join(env.LLGoROOT(), "runtime", "internal", "embind", "_wrap", "emval_js.js"),
+		)
+	}
 	// GoJS and Emscripten providers both currently use emcc+Asyncify. Bind
 	// this compatibility shim to the actual link contract, so a future JSPI
 	// or non-Emscripten provider does not require Asyncify control exports.
@@ -2083,6 +2091,7 @@ type context struct {
 	sizePruningRoots     []string
 
 	omitEmscriptenBrowserHost bool // runtime-free link excludes the Go filesystem bridge
+	emscriptenOmitBrowserFS   bool // proven-unobserved syscall/fs_js snapshot on Emscripten
 
 	embeddedClosedProgram bool
 	nativeClosedProgram   bool
@@ -2780,6 +2789,8 @@ type mainLinkPlan struct {
 
 	emscriptenUseLibcAllocator bool
 	directWasmAllocator        bool
+	directWasmEmbindArchive    string
+	directWasmOmitBrowserHost  bool
 	wasiMutatorSelection       string
 }
 
@@ -2801,6 +2812,7 @@ type mainLinkPreparation struct {
 
 	emscriptenUseLibcAllocator bool
 	emscriptenCollectorArchive string
+	emscriptenEmbindArchive    string
 }
 
 func linkMainPkg(ctx *context, pkg *packages.Package, pkgs []*aPackage, outputPath string, verbose bool) error {
@@ -2835,6 +2847,7 @@ func planMainLink(ctx *context, pkg *packages.Package, pkgs []*aPackage) (*mainL
 	var rtLinkInputs []string
 	var rtLinkArgs []string
 	var collectorArchive string
+	var embindArchive string
 	linkedOrder := mainLinkPackages(ctx, pkg, pkgs)
 
 	// packages.Visit with a post callback yields dependencies before importers.
@@ -2849,6 +2862,9 @@ func planMainLink(ctx *context, pkg *packages.Package, pkgs []*aPackage) (*mainL
 				rtLinkInputs = append(rtLinkInputs, aPkg.ArchiveFile)
 				if ctx.emscriptenDirectMain && p.PkgPath == llssa.PkgRuntime+"/tinygogc" {
 					collectorArchive = aPkg.ArchiveFile
+				}
+				if ctx.probeEmscriptenScheduler && p.PkgPath == env.LLGoRuntimePkg+"/internal/embind" {
+					embindArchive = aPkg.ArchiveFile
 				}
 			}
 			continue
@@ -2956,6 +2972,7 @@ func planMainLink(ctx *context, pkg *packages.Package, pkgs []*aPackage) (*mainL
 
 		emscriptenUseLibcAllocator: ctx.emscriptenDirectMain && !linkRuntime,
 		emscriptenCollectorArchive: collectorArchive,
+		emscriptenEmbindArchive:    embindArchive,
 	}, nil
 }
 
@@ -3053,6 +3070,8 @@ func buildMainLink(ctx *context, pkg *packages.Package, preparation *mainLinkPre
 
 		emscriptenUseLibcAllocator: preparation.emscriptenUseLibcAllocator,
 		directWasmAllocator:        directWasmAllocator,
+		directWasmEmbindArchive:    preparation.emscriptenEmbindArchive,
+		directWasmOmitBrowserHost:  ctx.probeEmscriptenScheduler && ctx.emscriptenOmitBrowserFS,
 		wasiMutatorSelection:       wasiMutatorSelection,
 	}, nil
 }
@@ -3874,7 +3893,7 @@ func preparePackageModule(ctx *context, aPkg *aPackage, verbose bool) ([]string,
 		aPkg.SSA, syntax, embedMap, needMeta, options)
 	check(err)
 	if pkgPath == "syscall" {
-		for _, guard := range []string{mutableEnvironmentGuard, wasiEnvironmentNeededGuard, wasiPathStateGuard} {
+		for _, guard := range []string{mutableEnvironmentGuard, wasiEnvironmentNeededGuard, wasiPathStateGuard, wasmFSNeededGuard} {
 			if !ret.Module().NamedGlobal(guard).IsNil() {
 				cl.DefineInitializerGuard(ret, guard, true)
 			}

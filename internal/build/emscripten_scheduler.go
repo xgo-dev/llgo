@@ -149,39 +149,92 @@ func linkStagedWasm(ctx *context, plan *mainLinkPlan, output, dir string, verbos
 	}
 
 	if len(plan.directWasmInputs) != 0 {
-		probeDir, err := os.MkdirTemp(dir, "direct-*")
-		if err != nil {
-			return ctx, dir, err
-		}
-		probe := newLinkExecutionContext(ctx, plan)
-		configureEmscriptenDirectLink(&probe.crossCompile)
 		feature := "scheduler"
 		if plan.directWasmAllocator {
-			configureEmscriptenLibcLink(probe)
 			feature = "Go allocator"
 		}
-		probe.crossCompile.LDFLAGS = append(probe.crossCompile.LDFLAGS, "-sERROR_ON_UNDEFINED_SYMBOLS=1")
-		var diagnostics bytes.Buffer
-		probe.linkDiagnostics = &diagnostics
-		attempt := local
-		attempt.outputPath = filepath.Join(probeDir, filepath.Base(output))
-		attempt.linkInputs = plan.directWasmInputs
-		err = executeMainLink(probe, &attempt, verbose)
-		// The ordinary fallback uses the same driver and Closure installation.
-		ctx.skipEmscriptenMinifier = probe.skipEmscriptenMinifier
-		if err == nil {
-			_, _ = diagnostics.WriteTo(os.Stderr)
-			if ctx.shouldPrintCommands(verbose) {
-				fmt.Fprintf(os.Stderr, "llgo: omit Emscripten %s after link reachability check\n", feature)
+		if !plan.directWasmAllocator && (plan.directWasmEmbindArchive != "" || plan.directWasmOmitBrowserHost) {
+			probe, probeDir, diag, err := tryDirectEmscriptenLink(ctx, plan, &local, output, dir, verbose, true)
+			if err != nil {
+				return ctx, dir, err
 			}
-			return probe, probeDir, nil
-		}
-		if err := os.RemoveAll(probeDir); err != nil {
-			return ctx, dir, err
+			if probe != nil {
+				if ctx.shouldPrintCommands(verbose) {
+					fmt.Fprintf(os.Stderr, "llgo: omit Emscripten %s after link reachability check\n", feature)
+				}
+				return probe, probeDir, nil
+			}
+			// A missing scheduler marker means the direct variant itself requires
+			// the scheduler; retrying with embind/browser host would still fail.
+			if !strings.Contains(diag, emscriptenSchedulerMarker) {
+				probe, probeDir, _, err := tryDirectEmscriptenLink(ctx, plan, &local, output, dir, verbose, false)
+				if err != nil {
+					return ctx, dir, err
+				}
+				if probe != nil {
+					if ctx.shouldPrintCommands(verbose) {
+						fmt.Fprintf(os.Stderr, "llgo: omit Emscripten %s after link reachability check\n", feature)
+					}
+					return probe, probeDir, nil
+				}
+			}
+		} else {
+			probe, probeDir, _, err := tryDirectEmscriptenLink(ctx, plan, &local, output, dir, verbose, false)
+			if err != nil {
+				return ctx, dir, err
+			}
+			if probe != nil {
+				if ctx.shouldPrintCommands(verbose) {
+					fmt.Fprintf(os.Stderr, "llgo: omit Emscripten %s after link reachability check\n", feature)
+				}
+				return probe, probeDir, nil
+			}
 		}
 		if ctx.shouldPrintCommands(verbose) {
 			fmt.Fprintf(os.Stderr, "llgo: retain Emscripten %s after link reachability check\n", feature)
 		}
 	}
 	return ctx, dir, executeMainLink(ctx, &local, verbose)
+}
+
+func tryDirectEmscriptenLink(ctx *context, plan, local *mainLinkPlan, output, dir string, verbose, trimHost bool) (*context, string, string, error) {
+	probeDir, err := os.MkdirTemp(dir, "direct-*")
+	if err != nil {
+		return nil, dir, "", err
+	}
+	probe := newLinkExecutionContext(ctx, plan)
+	configureEmscriptenDirectLink(&probe.crossCompile)
+	if plan.directWasmAllocator {
+		configureEmscriptenLibcLink(probe)
+	}
+	attempt := *local
+	attempt.outputPath = filepath.Join(probeDir, filepath.Base(output))
+	attempt.linkInputs = plan.directWasmInputs
+	if trimHost {
+		if plan.directWasmEmbindArchive != "" {
+			attempt.linkInputs = slices.DeleteFunc(slices.Clone(attempt.linkInputs), func(input string) bool {
+				return input == plan.directWasmEmbindArchive
+			})
+			attempt.linkArgs = slices.DeleteFunc(slices.Clone(attempt.linkArgs), func(arg string) bool {
+				return arg == "-lembind" || arg == "-sDEFAULT_TO_CXX"
+			})
+		}
+		if plan.directWasmOmitBrowserHost {
+			configureEmscriptenNoBrowserHostLink(probe)
+		}
+	}
+	probe.crossCompile.LDFLAGS = append(probe.crossCompile.LDFLAGS, "-sERROR_ON_UNDEFINED_SYMBOLS=1")
+	var diagnostics bytes.Buffer
+	probe.linkDiagnostics = &diagnostics
+	err = executeMainLink(probe, &attempt, verbose)
+	// The ordinary fallback uses the same driver and Closure installation.
+	ctx.skipEmscriptenMinifier = probe.skipEmscriptenMinifier
+	if err == nil {
+		_, _ = diagnostics.WriteTo(os.Stderr)
+		return probe, probeDir, diagnostics.String(), nil
+	}
+	if rmErr := os.RemoveAll(probeDir); rmErr != nil {
+		return nil, dir, diagnostics.String(), rmErr
+	}
+	return nil, dir, diagnostics.String(), nil
 }

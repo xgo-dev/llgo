@@ -39,6 +39,7 @@ func newStdoutPlan(ctx *context) *stdoutPlan {
 	if ctx.frontend != nil || len(ctx.initial) != 1 || ctx.initial[0].Name != "main" ||
 		!(wasiGuardedStaticData(ctx.buildConf, ctx.crossCompile, ctx.frontendOptions) ||
 			embeddedSizePruningConfig(ctx.buildConf, ctx.crossCompile, ctx.frontendOptions) ||
+			emscriptenSizeStdout(ctx.buildConf, ctx.crossCompile, ctx.frontendOptions) ||
 			ctx.buildConf.Goarch != "wasm" && hostedValueFormatSupport(ctx.buildConf, ctx.crossCompile, ctx.frontendOptions)) {
 		return nil
 	}

@@ -29,24 +29,33 @@ func llgoFSValueFromEmval(handle uintptr) js.Value
 type llgoFSValue uint32
 type llgoFSConstants struct{}
 
+var llgoWasmFSNeeded bool
+
 var llgoFSSlots [4]struct {
 	once  sync.Once
 	value js.Value
 }
 
 func llgoCaptureFSValue(slot uint32) llgoFSValue {
-	llgoFSSnapshotCapture(slot)
+	if llgoWasmFSNeeded {
+		llgoFSSnapshotCapture(slot)
+	}
 	return llgoFSValue(slot)
 }
 
 func llgoCaptureFSConstants(fs llgoFSValue) llgoFSConstants {
-	if code := llgoFSSnapshotConstants(uint32(fs)); code != 0 {
-		llgoFSSnapshotPanic(code)
+	if llgoWasmFSNeeded {
+		if code := llgoFSSnapshotConstants(uint32(fs)); code != 0 {
+			llgoFSSnapshotPanic(code)
+		}
 	}
 	return llgoFSConstants{}
 }
 
 func (llgoFSConstants) intFlag(flag uint32) int {
+	if !llgoWasmFSNeeded {
+		return 0
+	}
 	value := llgoFSSnapshotFlag(flag)
 	if value != value {
 		if code := llgoFSSnapshotError(); code != 0 {

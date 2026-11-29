@@ -15,6 +15,12 @@ func WriteStderr(data c.Pointer, size uintptr) {
 	writeStderr(data, size)
 }
 
+// WriteStdout writes directly to file descriptor 1 through Emscripten's
+// synchronous WASI fd_write import, returning bytes written and WASI errno.
+func WriteStdout(data c.Pointer, size uintptr) (uintptr, uint32) {
+	return writeFD(1, data, size)
+}
+
 // WriteStderr32 writes a buffer whose length fits both memory widths.
 //
 //go:linkname WriteStderr32 C.llgo_console_write

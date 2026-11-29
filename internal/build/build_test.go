@@ -163,6 +163,13 @@ func TestMain(m *testing.M) {
 			fmt.Fprintln(os.Stderr, "missing -o")
 			os.Exit(9)
 		}
+		if mode == "require-embind" && slices.Contains(os.Args, "-sERROR_ON_UNDEFINED_SYMBOLS=1") && !slices.Contains(os.Args, "-lembind") {
+			fmt.Fprintln(os.Stderr, "undefined symbol: llgo_emval_get_global")
+			os.Exit(8)
+		}
+		if mode == "require-embind" {
+			mode = "write-wasm"
+		}
 		if mode == "reject-direct-wasm" && slices.Contains(os.Args, "-sERROR_ON_UNDEFINED_SYMBOLS=1") {
 			if err := os.WriteFile(filepath.Join(filepath.Dir(output), "failed-probe.js"), nil, 0o666); err != nil {
 				fmt.Fprintln(os.Stderr, err)

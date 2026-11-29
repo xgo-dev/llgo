@@ -2,16 +2,24 @@ package build
 
 import (
 	"bytes"
+	"fmt"
 	"go/ast"
 	"go/parser"
 	"go/printer"
 	"go/token"
+	"os"
 	"slices"
 	"strings"
+
+	"github.com/xgo-dev/llgo/cl"
+	"golang.org/x/tools/go/callgraph/rta"
+	"golang.org/x/tools/go/ssa"
 )
 
 const wasmFSSnapshotTag = "llgo.wasm.fs_snapshot"
 const wasmFSSnapshotPatch = "fs_js_snapshot.go"
+const wasmFSNeededMember = "llgoWasmFSNeeded"
+const wasmFSNeededGuard = "syscall." + wasmFSNeededMember
 
 // Add the compiler's tag to the effective Go tag flag without changing the
 // precedence of caller-supplied and GOFLAGS tag flags.
@@ -187,4 +195,181 @@ func wasmFSUsesKnownOperations(decls []ast.Decl) bool {
 		})
 	}
 	return known
+}
+
+var emscriptenSyscallFSGlobals = []string{
+	"jsProcess",
+	"jsPath",
+	"jsFS",
+	"constants",
+	"uint8Array",
+	"nodeWRONLY",
+	"nodeRDWR",
+	"nodeCREATE",
+	"nodeTRUNC",
+	"nodeAPPEND",
+	"nodeEXCL",
+	"nodeDIRECTORY",
+	"files",
+	"filesMu",
+	"llgoFSSlots",
+}
+
+func configureEmscriptenSyscallFS(ctx *context, p *ssa.Package, roots []*ssa.Function, omitted []cl.OptionalInitializer, assembly []string, blankImports map[string]bool, isSymbolRoot func(string) bool) bool {
+	if p == nil || blankImports["syscall"] {
+		return false
+	}
+	guard, _ := p.Members[wasmFSNeededMember].(*ssa.Global)
+	if guard == nil {
+		return false
+	}
+	for _, name := range []string{
+		wasmFSNeededGuard,
+		"syscall.init",
+		"syscall.llgoCaptureFSValue",
+		"syscall.llgoCaptureFSConstants",
+	} {
+		if isSymbolRoot(name) {
+			return false
+		}
+	}
+	watched := make(map[ssa.Value]bool, len(emscriptenSyscallFSGlobals))
+	for _, name := range emscriptenSyscallFSGlobals {
+		if isSymbolRoot("syscall." + name) {
+			return false
+		}
+		if g, ok := p.Members[name].(*ssa.Global); ok {
+			watched[g] = true
+		}
+	}
+	if len(watched) == 0 {
+		return false
+	}
+	constantsGlobal, _ := p.Members["constants"].(*ssa.Global)
+	nodeDirectoryGlobal, _ := p.Members["nodeDIRECTORY"].(*ssa.Global)
+	pkgInit := p.Func("init")
+	dirInit := emscriptenFSDirectoryInit(p, constantsGlobal, nodeDirectoryGlobal)
+	if dirInit != nil && isSymbolRoot("syscall."+dirInit.Name()) {
+		return false
+	}
+
+	restore := omitInitializerEdges(omitted)
+	defer restore()
+	mayReflect := ctx.prog.Target().WasmReflectBridges
+	analysisRoots := filterUnreferencedNetNewUnixFile(ctx, roots, assembly)
+	result := rta.Analyze(analysisRoots, !mayReflect)
+
+	var operands [8]*ssa.Value
+	for fn := range result.Reachable {
+		if fn == pkgInit || (dirInit != nil && fn == dirInit) {
+			continue
+		}
+		for _, block := range fn.Blocks {
+			for _, inst := range block.Instrs {
+				if _, debug := inst.(*ssa.DebugRef); debug {
+					continue
+				}
+				for _, operand := range inst.Operands(operands[:0]) {
+					if operand != nil && watched[*operand] &&
+						(mayReflect || hasCallPath(result.CallGraph, analysisRoots, fn, nil)) {
+						return false
+					}
+				}
+			}
+		}
+	}
+	ctx.initializerGuardsOff = append(ctx.initializerGuardsOff, wasmFSNeededGuard)
+	ctx.emscriptenOmitBrowserFS = true
+	if ctx.buildConf.Verbose || ctx.buildConf.PrintCommands {
+		fmt.Fprintln(os.Stderr, "llgo: omit unobserved Emscripten filesystem snapshot")
+	}
+	return true
+}
+
+// os.net_newUnixFile is a push linkname for package net. When net is not
+// imported and no other linkname or native input references either symbol, it
+// cannot be reached at runtime and must not retain syscall's filesystem bridge.
+func filterUnreferencedNetNewUnixFile(ctx *context, roots []*ssa.Function, assembly []string) []*ssa.Function {
+	const (
+		provider = "os.net_newUnixFile"
+		consumer = "net.newUnixFile"
+	)
+	if ctx == nil || ctx.progSSA == nil || ctx.prog == nil || ctx.progSSA.ImportedPackage("net") != nil {
+		return roots
+	}
+	for _, sym := range assembly {
+		if sym == provider || sym == consumer {
+			return roots
+		}
+	}
+	if link, _ := ctx.prog.Linkname(provider); link != consumer {
+		return roots
+	}
+	for source, target := range ctx.prog.Linknames() {
+		clean := strings.TrimPrefix(strings.TrimPrefix(target, "go:"), "C.")
+		if clean == consumer && source != provider {
+			return roots
+		}
+		if clean == provider || source == consumer {
+			return roots
+		}
+	}
+	filtered := make([]*ssa.Function, 0, len(roots))
+	for _, fn := range roots {
+		if fn != nil && fn.Pkg != nil && fn.Pkg.Pkg.Path() == "os" && fn.Name() == "net_newUnixFile" {
+			continue
+		}
+		filtered = append(filtered, fn)
+	}
+	return filtered
+}
+
+func emscriptenFSDirectoryInit(p *ssa.Package, constantsGlobal, nodeDirectoryGlobal *ssa.Global) *ssa.Function {
+	if constantsGlobal == nil || nodeDirectoryGlobal == nil {
+		return nil
+	}
+	var found *ssa.Function
+	for _, member := range p.Members {
+		fn, ok := member.(*ssa.Function)
+		if !ok || !strings.HasPrefix(fn.Name(), "init#") {
+			continue
+		}
+		if !isEmscriptenFSDirectoryInit(fn, constantsGlobal, nodeDirectoryGlobal) {
+			continue
+		}
+		if found != nil {
+			return nil
+		}
+		found = fn
+	}
+	return found
+}
+
+func isEmscriptenFSDirectoryInit(fn *ssa.Function, constantsGlobal, nodeDirectoryGlobal *ssa.Global) bool {
+	if len(fn.Blocks) != 1 {
+		return false
+	}
+	sawStore := false
+	for _, inst := range fn.Blocks[0].Instrs {
+		switch inst := inst.(type) {
+		case *ssa.DebugRef, *ssa.Return:
+		case *ssa.UnOp:
+			if inst.Op != token.MUL || inst.X != constantsGlobal {
+				return false
+			}
+		case *ssa.Call:
+			callee := inst.Common().StaticCallee()
+			if callee == nil || callee.Name() != "intFlag" {
+				return false
+			}
+		case *ssa.Store:
+			if inst.Addr != nodeDirectoryGlobal || sawStore {
+				return false
+			}
+			sawStore = true
+		default:
+			return false
+		}
+	}
+	return sawStore
 }

@@ -284,13 +284,15 @@ var Stderr = NewFile(2, "/dev/stderr")
 		inputs  *linkPruningInputs
 		closed  bool
 		wasi    bool
+		workers bool
 		wantOff []string
 	}{
 		{name: "closed", inputs: &linkPruningInputs{}, closed: true, wantOff: all},
 		{name: "open", inputs: &linkPruningInputs{}},
 		{name: "unknown inputs", closed: true},
 		{name: "opaque assembly", inputs: &linkPruningInputs{opaqueAsmPkg: "unknown"}, closed: true},
-		{name: "assembly reads stdout", inputs: &linkPruningInputs{roots: []string{"os.Stdout"}}, closed: true, wantOff: all[:2]},
+		{name: "assembly reads stdout", inputs: &linkPruningInputs{roots: []string{"os.Stdout"}}, closed: true},
+		{name: "workers assembly reads stdout", inputs: &linkPruningInputs{roots: []string{"os.Stdout"}}, closed: true, workers: true, wantOff: all[:2]},
 		{name: "wasi closed", inputs: &linkPruningInputs{}, closed: true, wasi: true, wantOff: all},
 		{name: "wasi open", inputs: &linkPruningInputs{}, wasi: true},
 		{name: "wasi assembly reads stdout", inputs: &linkPruningInputs{roots: []string{"os.Stdout"}}, closed: true, wasi: true},
@@ -299,6 +301,9 @@ var Stderr = NewFile(2, "/dev/stderr")
 			archive := &aPackage{Package: osPkg}
 			goos := "js"
 			profile := crosscompile.Export{WasmProvider: crosscompile.WasmProviderEmscripten, WasmProfile: crosscompile.WasmProfileJ32}
+			if tc.workers {
+				profile.BuildTags = []string{"llgo.wasm.workers"}
+			}
 			if tc.wasi {
 				goos = "wasip1"
 				profile = crosscompile.Export{WasmProvider: crosscompile.WasmProviderWASI, WasmProfile: crosscompile.WasmProfileW32}
@@ -503,6 +508,162 @@ func main() {`+tc.body+"}"+rawAlias)
 				if got := call.call.Common().StaticCallee(); got != callee {
 					t.Fatalf("callee = %v, want %v", got, callee)
 				}
+			}
+		})
+	}
+}
+
+func TestOptionalInitializersEmscriptenStdoutAndSyscallFS(t *testing.T) {
+	if !(&Config{DeadcodeDrop: true}).deadcodeDropEnabled() {
+		t.Skip("development DCE is unavailable")
+	}
+	for _, tc := range []struct {
+		name           string
+		body           string
+		importNet      bool
+		extraLinkname  string
+		wantDescriptor bool
+		wantOmitFS     bool
+	}{
+		{
+			name:           "closed literal stdout omits standard files and fs snapshot",
+			body:           `fmt.Printf("ok\n")`,
+			wantDescriptor: true,
+			wantOmitFS:     true,
+		},
+		{
+			name:           "syscall.Close observes syscall.files and rejects descriptor writer",
+			body:           `fmt.Printf("ok\n"); syscall.Close(1)`,
+			wantDescriptor: false,
+			wantOmitFS:     false,
+		},
+		{
+			name:           "redirected os.Stdout rejects descriptor writer and retains fs snapshot",
+			body:           `fmt.Printf("ok\n"); _ = os.Stdout`,
+			wantDescriptor: false,
+			wantOmitFS:     false,
+		},
+		{
+			name:           "other file write rejects descriptor writer and retains fs snapshot",
+			body:           `fmt.Printf("ok\n"); os.WriteFile()`,
+			wantDescriptor: false,
+			wantOmitFS:     false,
+		},
+		{
+			name:           "syscall.Getpid keeps fs snapshot while allowing stdout descriptor",
+			body:           `fmt.Printf("ok\n"); _ = syscall.Getpid()`,
+			wantDescriptor: true,
+			wantOmitFS:     false,
+		},
+		{
+			name:           "imported net retains os.net_newUnixFile and fs snapshot",
+			body:           `fmt.Printf("ok\n"); net.Touch()`,
+			importNet:      true,
+			wantDescriptor: true,
+			wantOmitFS:     false,
+		},
+		{
+			name:           "external linkname to net.newUnixFile retains fs snapshot",
+			body:           `fmt.Printf("ok\n")`,
+			extraLinkname:  "net.newUnixFile",
+			wantDescriptor: true,
+			wantOmitFS:     false,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			goroot := t.TempDir()
+			prog := ssa.NewProgram(token.NewFileSet(), ssa.SanityCheckFunctions)
+			imports := make(codecInitTestImporter)
+			pkgs := make(map[string]*aPackage)
+			add := func(path, source string) *packages.Package {
+				pkg := checkFormatTestPackage(t, prog.Fset, path, source, types.Config{
+					Importer: imports, DisableUnusedImportCheck: true,
+				})
+				pkg.Dir = filepath.Join(goroot, "src", path)
+				imports[path] = pkg.Types
+				pkgs[path] = &aPackage{Package: pkg}
+				prog.CreatePackage(pkg.Types, pkg.Syntax, pkg.TypesInfo, true)
+				return pkg
+			}
+			add("internal/poll", `package poll
+type FD struct{}
+func (*FD) Write(s string) (int, error) { println(s); return len(s), nil }
+`)
+			add("syscall", `package syscall
+var llgoWasmFSNeeded bool
+type llgoFSValue uint32
+type llgoFSConstants struct{}
+func llgoCaptureFSValue(slot uint32) llgoFSValue { if llgoWasmFSNeeded { println(slot) }; return llgoFSValue(slot) }
+func llgoCaptureFSConstants(fs llgoFSValue) llgoFSConstants { if llgoWasmFSNeeded { println(fs) }; return llgoFSConstants{} }
+func (llgoFSConstants) intFlag(flag uint32) int { if !llgoWasmFSNeeded { return 0 }; return int(flag) }
+var jsProcess = llgoCaptureFSValue(0)
+var jsFS = llgoCaptureFSValue(2)
+var constants = llgoCaptureFSConstants(jsFS)
+var nodeDIRECTORY = -1
+func init() { nodeDIRECTORY = constants.intFlag(6) }
+var files = map[int]bool{0: true, 1: true, 2: true}
+func Close(fd int) { delete(files, fd) }
+func Getpid() int { return int(jsProcess) }
+func Fstat() { println(jsFS) }
+`)
+			add("os", `package os
+import ("internal/poll"; "syscall")
+type File struct{}
+func NewFile(uintptr, string) *File { syscall.Fstat(); return new(File) }
+func net_newUnixFile(fd int, name string) *File { return NewFile(uintptr(fd), name) }
+func WriteFile() { new(poll.FD).Write("file") }
+func llgoWriteStdoutDescriptor(s string) (int, error) { println(s); return len(s), nil }
+var Stdin = NewFile(0, "/dev/stdin")
+var Stdout = NewFile(1, "/dev/stdout")
+var Stderr = NewFile(2, "/dev/stderr")
+`)
+			add("fmt", `package fmt
+import "os"
+func Printf(s string, a ...any) (int, error) { return llgoPrintfLiteral(s) }
+func llgoPrintfLiteral(s string) (int, error) { println(os.Stdout, s); return len(s), nil }
+`)
+			mainImport := `import ("fmt"; "os"; "syscall")`
+			if tc.importNet {
+				add("net", `package net
+func Touch() {}
+`)
+				mainImport = `import ("fmt"; "net"; "os"; "syscall")`
+			}
+			entry := add("main", "package main\n"+mainImport+"\nfunc main() {"+tc.body+"}")
+			entry.Dir = filepath.Join(goroot, "app")
+			prog.Build()
+			backend := llssa.NewProgram(&llssa.Target{GOOS: "js", GOARCH: "wasm"})
+			defer backend.Dispose()
+			backend.SetLinkname("os.net_newUnixFile", "net.newUnixFile")
+			if tc.extraLinkname != "" {
+				backend.SetLinkname("main.customNewUnixFile", tc.extraLinkname)
+			}
+			ctx := &context{
+				prog: backend, progSSA: prog, initial: []*packages.Package{entry}, pkgByID: pkgs,
+				wasmClosedProgram: true,
+				crossCompile: crosscompile.Export{
+					WasmProvider: crosscompile.WasmProviderEmscripten,
+					WasmProfile:  crosscompile.WasmProfileJ32,
+				},
+				buildConf: &Config{
+					Mode: ModeBuild, BuildMode: BuildModeExe, Goos: "js", Goarch: "wasm", WasmOpt: WasmOptSize,
+					LTO: lto.Full, OptLevel: optlevel.Oz, DeadcodeDrop: true, DisableGoGlobalDCE: true, Verbose: true,
+				},
+			}
+			if err := recordPackageSSAInstructions(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if ctx.stdout == nil {
+				t.Fatal("missing Emscripten stdout plan")
+			}
+			configureOptionalInitializers(ctx, goroot, &linkPruningInputs{})
+			wantSelected := tc.wantDescriptor
+			if (ctx.stdout.selected == ctx.stdout.descriptor) != wantSelected {
+				t.Fatalf("selected descriptor = %v, want %v", ctx.stdout.selected == ctx.stdout.descriptor, wantSelected)
+			}
+			gotOmitFS := slices.Contains(ctx.initializerGuardsOff, wasmFSNeededGuard)
+			if gotOmitFS != tc.wantOmitFS || ctx.emscriptenOmitBrowserFS != tc.wantOmitFS {
+				t.Fatalf("omit FS guard=%v ctx=%v, want %v (guards=%v)", gotOmitFS, ctx.emscriptenOmitBrowserFS, tc.wantOmitFS, ctx.initializerGuardsOff)
 			}
 		})
 	}

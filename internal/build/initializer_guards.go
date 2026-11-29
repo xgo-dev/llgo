@@ -25,6 +25,13 @@ func wasiGuardedStaticData(conf *Config, target crosscompile.Export, frontend cl
 	return !conf.disableSizeSpecialization && sizeCodecBuild(conf, frontend) && wasiSizePruningConfig(conf, target, frontend)
 }
 
+func emscriptenSizeStdout(conf *Config, target crosscompile.Export, frontend cl.Options) bool {
+	return conf.Goos == "js" && conf.Goarch == "wasm" &&
+		target.WasmProvider == crosscompile.WasmProviderEmscripten &&
+		!slices.Contains(target.BuildTags, "llgo.wasm.workers") &&
+		hostedValueFormatSupport(conf, target, frontend)
+}
+
 // Select unused initializers at the final link. Each package archive defines
 // the same guards for every executable in the selected size profile.
 func configureOptionalInitializers(ctx *context, goroot string, inputs *linkPruningInputs) {
@@ -32,6 +39,7 @@ func configureOptionalInitializers(ctx *context, goroot string, inputs *linkPrun
 	hosted := hostedValueFormatSupport(conf, ctx.crossCompile, ctx.frontendOptions)
 	embedded := embeddedSizePruningConfig(conf, ctx.crossCompile, ctx.frontendOptions)
 	wasi := wasiGuardedStaticData(conf, ctx.crossCompile, ctx.frontendOptions)
+	emscriptenStdout := emscriptenSizeStdout(conf, ctx.crossCompile, ctx.frontendOptions)
 	if (!hosted && !embedded && !wasi) ||
 		ctx.progSSA == nil || ctx.frontend != nil || len(conf.SourceOverlay) != 0 {
 		return
@@ -60,13 +68,13 @@ func configureOptionalInitializers(ctx *context, goroot string, inputs *linkPrun
 		switch {
 		case (hosted || wasi || embedded) && pkg.PkgPath == "os":
 			groups = optionalStandardFileInitializers(init)
-			if wasi || embedded || native {
+			if wasi || embedded || native || emscriptenStdout {
 				if len(groups) != 3 {
 					groups = nil
 				}
 				standardFiles = groups
 			}
-			if embedded || native {
+			if embedded || native || emscriptenStdout {
 				groups = orderedOptionalInitializers(init, groups, optionalLiteralInitializers(init, constructors))
 			}
 		case hasStaticDataValues(pkg.Package):
@@ -174,7 +182,14 @@ func configureOptionalInitializers(ctx *context, goroot string, inputs *linkPrun
 		}
 		// Reflection may keep file methods without an edge in the call graph.
 		keepFileWriter := ctx.prog.Target().WasmReflectBridges || isSymbolRoot(pollWriteSymbol)
-		unused = plan.specialize(unused, candidates, standardFiles, roots, keepFileWriter, analyze)
+		updated := plan.specialize(unused, candidates, standardFiles, roots, keepFileWriter, analyze)
+		if plan.selected == plan.descriptor && emscriptenStdout &&
+			!emscriptenStdoutUnobserved(ctx.progSSA, roots, standardFiles, ctx.prog.Target().WasmReflectBridges, isSymbolRoot) {
+			plan.rewrite(nil)
+			plan.selected = nil
+		} else {
+			unused = updated
+		}
 		if plan.selected != nil {
 			usesDescriptor := plan.selected == plan.descriptor
 			if native && usesDescriptor {
@@ -235,6 +250,9 @@ func configureOptionalInitializers(ctx *context, goroot string, inputs *linkPrun
 		if ctx.wasiOmitArgs && (conf.Verbose || conf.PrintCommands) {
 			fmt.Fprintln(os.Stderr, "llgo: omit unobserved WASI arguments")
 		}
+	}
+	if emscriptenStdout {
+		configureEmscriptenSyscallFS(ctx, ctx.progSSA.ImportedPackage("syscall"), roots, slices.Collect(maps.Values(unused)), assembly, blankImports, isSymbolRoot)
 	}
 	var dataCount, errorCount, interfaceCount, callbackCount, mapCount, filesCount int
 	for global, group := range unused {
