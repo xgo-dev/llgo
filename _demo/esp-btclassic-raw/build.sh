@@ -137,6 +137,7 @@ WIFILIB="$WIFI_RAW/idfparts/lib-soft"
     for lib in btdm_common btbb bredr_app; do
         printf ' %s/lib%s.a' "$LIBDIR" "$lib"
     done
+    printf ' --wrap=_sbrk'
     printf ' --end-group'
     for f in "$WIFI_RAW"/idfparts/rom/*.ld; do
         printf ' -T %s' "$f"

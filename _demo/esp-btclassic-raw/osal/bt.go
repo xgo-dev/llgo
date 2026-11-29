@@ -31,10 +31,10 @@ type BtEvent struct {
 }
 
 var (
-	btMu      sync.Mutex
-	btEvents  []BtEvent
-	btWake    = make(chan struct{}, 4)
-	btWaiters int
+	btMu     sync.Mutex
+	btEvents []BtEvent
+	btHead   int // consumed prefix; slots are zeroed so the GC reclaims Data
+	btWake   = make(chan struct{}, 4)
 )
 
 // btEventsCh returns a receive-only view: main.go drains via NextBtEvent.
@@ -59,9 +59,17 @@ func NextBtEvent(d time.Duration) (BtEvent, bool) {
 	defer deadline.Stop()
 	for {
 		btMu.Lock()
-		if len(btEvents) > 0 {
-			ev := btEvents[0]
-			btEvents = btEvents[1:]
+		if btHead < len(btEvents) {
+			ev := btEvents[btHead]
+			// zero the slot: the backing array otherwise keeps every
+			// consumed event's Data reachable for the GC, and the mailbox
+			// (the SPP records ride it) would pin the whole stream
+			btEvents[btHead] = BtEvent{}
+			btHead++
+			if btHead == len(btEvents) {
+				btEvents = btEvents[:0]
+				btHead = 0
+			}
 			btMu.Unlock()
 			return ev, true
 		}
@@ -87,7 +95,7 @@ func WaitKind(kind int32, d time.Duration) (BtEvent, bool) {
 	for {
 		if time.Now().After(deadline) {
 			btMu.Lock()
-			btEvents = append(keep, btEvents...)
+			btRequeueHead(keep)
 			btMu.Unlock()
 			return BtEvent{}, false
 		}
@@ -95,13 +103,24 @@ func WaitKind(kind int32, d time.Duration) (BtEvent, bool) {
 		if ok {
 			if ev.Kind == kind {
 				btMu.Lock()
-				btEvents = append(keep, btEvents...)
+				btRequeueHead(keep)
 				btMu.Unlock()
 				return ev, true
 			}
 			keep = append(keep, ev)
 		}
 	}
+}
+
+// btRequeueHead puts unmatched events back at the head of the mailbox, in
+// arrival order (the WaitKind side-channel; the slots it re-occupies are the
+// zeroed ones left by the consumer).
+func btRequeueHead(keep []BtEvent) {
+	if len(keep) == 0 {
+		return
+	}
+	btEvents = append(keep, btEvents[btHead:]...)
+	btHead = 0
 }
 
 // copyFromC copies length bytes from a C pointer (bridge.go's raw copier).
@@ -146,6 +165,9 @@ func cRxTotal() uint32
 
 //go:linkname cAclLinks C.llgo_btc_acl_links
 func cAclLinks() int32
+
+//go:linkname cCHighWater C.llgo_bt_c_heap_used
+func cCHighWater() uintptr
 
 // llgo_bt_on_event: the single host-callback entry bt_api.c calls
 // (kind, a, b, data, len flattened).
@@ -213,3 +235,6 @@ func RxTotal() uint32 { return cRxTotal() }
 
 // AclLinks reports the ACL link count (0 after a clean teardown).
 func AclLinks() int32 { return cAclLinks() }
+
+// CHeapHighWater reports the C heap pool's high-water usage in bytes.
+func CHeapHighWater() int32 { return int32(cCHighWater()) }

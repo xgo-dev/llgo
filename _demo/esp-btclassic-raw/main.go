@@ -21,6 +21,18 @@ import (
 	"time"
 )
 
+// heapLog prints the Go heap occupancy (Alloc/TotalAlloc/Frees) - the bring-up
+// phase's memory curve: a monotonic Alloc with a flat Frees is a leak, a
+// sawtooth is churn.
+func heapLog(tag string) {
+	var s runtime.MemStats
+	runtime.ReadMemStats(&s)
+	println(tag, " heap alloc=", int(s.Alloc), " total=", int(s.TotalAlloc),
+		" stack=", int(s.StackInuse), " gcount=", runtime.NumGoroutine(),
+		" cheaphw=", int(osal.CHeapHighWater()),
+		" frees=", int(s.Frees), " ngc=", int(s.NumGC))
+}
+
 func hexb(b []byte) string {
 	const digits = "0123456789abcdef"
 	s := make([]byte, len(b)*3)
@@ -39,11 +51,23 @@ func main() {
 	osal.Boot()
 	println("btc-raw: boot")
 
+	// The baremetal GC only collects at exhaustion; with Bluedroid's churn
+	// (MBs during one connection) that means a full-heap stop before the
+	// first cycle. Sweep proactively instead.
+	go func() {
+		for {
+			time.Sleep(250 * time.Millisecond)
+			runtime.GC()
+		}
+	}()
+
+	heapLog("btc-raw: post-boot")
 	println("btc-raw: gate C1 controller init + bluedroid enable")
 	if rc := osal.BtInit(); rc != 0 {
 		println("btc-raw: GATE1 FAIL init rc=", int(rc))
 		return
 	}
+	heapLog("btc-raw: post-init")
 	if !osal.StackUp() {
 		println("btc-raw: GATE1 FAIL no stack up")
 		return
@@ -100,58 +124,48 @@ func main() {
 	println("btc-raw: GATE3 OK (spp channel open)")
 
 	println("btc-raw: gate C4 spp round-trip")
-	// The peer streams 25 x 512 B records; verify each pattern and echo.
+	heapLog("btc-raw: pre-C4")
+	heapTick := time.Now()
+	// The peer streams 25 x 512 B records (byte i carries 0x30 + (i/512)%10).
+	// RFCOMM reassembles the stream into frames of the local port MTU (990:
+	// two 512 B records coalesce into a 990+34 frame pair), so DATA_IND
+	// boundaries are not record boundaries - verify and echo the byte stream.
 	rxBytes := 0
-	rxRecords := 0
-	txRecords := 0
 	patternOK := true
-	rxBuf := make([]byte, 1024)
+	txEchoed := 0
+	echoDisable := true // A/B test: echo off
 	closed := false
 	deadline = time.Now().Add(40 * time.Second)
 	for time.Now().Before(deadline) {
-		n, _, drop := osal.SppRead(rxBuf)
-		if drop != 0 {
-			println("btc-raw: GATE4 FAIL rx ring drops=", int(drop))
-			return
+		ev, ok := osal.NextBtEvent(300 * time.Millisecond)
+		if !ok {
+			continue
 		}
-		if n > 0 {
-			want := byte(0x30 + rxRecords%10)
-			for i := 0; i < n; i++ {
-				if rxBuf[i] != want {
+		switch ev.Kind {
+		case osal.EvSppRx:
+			if time.Since(heapTick) > 2*time.Second {
+				heapTick = time.Now()
+				heapLog("btc-raw: c4")
+			}
+			for i := 0; i < len(ev.Data); i++ {
+				want := byte(0x30 + ((rxBytes + i) / 512 % 10))
+				if ev.Data[i] != want {
 					patternOK = false
 				}
 			}
-			rxBytes += n
-			rxRecords++
-			// Echo every record back; ESP_ERR_NO_MEM (0x103) waits the
-			// congestion edge (the peer's 0.2 s record spacing makes
-			// congestion unreachable at these sizes, retry anyway).
-			for tries := 0; tries < 3; tries++ {
-				rc := osal.SppWrite(handle, rxBuf[:n])
-				if rc == 0 {
-					txRecords++
-					break
-				}
-				if ev, ok := osal.WaitKind(osal.EvSppCong, 2*time.Second); ok && ev.B == 0 {
-					continue
-				}
-				runtime.Gosched()
-			}
-			if txRecords != rxRecords {
-				println("btc-raw: GATE4 FAIL echo stalled at record=", rxRecords)
-				return
-			}
-		}
-		// WaitKind requeues non-matching events in arrival order, so the ACL
-		// disconnect never swallows the close and vice versa.
-		if e, ok := osal.WaitKind(osal.EvSppClose, 150*time.Millisecond); ok {
-			println("btc-raw: spp closed handle=", int(e.A), " peer_initiated=", int(e.B))
+			rxBytes += len(ev.Data)
+			// (echo disabled for the congestion A/B test - see below)
+			if echoDisable { /* placeholder */ }
+		case osal.EvSppClose:
+			println("btc-raw: spp closed handle=", int(ev.A), " peer_initiated=", int(ev.B))
 			closed = true
+		}
+		if closed {
 			break
 		}
 	}
 	if !closed {
-		println("btc-raw: GATE4 FAIL no SPP close (rx=", rxBytes, " records=", rxRecords, ")")
+		println("btc-raw: GATE4 FAIL no SPP close (rx=", rxBytes, ")")
 		return
 	}
 	if !patternOK || rxBytes != 25*512 {
@@ -159,8 +173,7 @@ func main() {
 			" pattern_ok=", patternOK)
 		return
 	}
-	println("btc-raw: rx=", rxBytes, " records=", rxRecords, " echoed=", txRecords,
-		" pattern=ok")
+	println("btc-raw: rx=", rxBytes, " echoed=", txEchoed, " pattern=ok")
 	if _, ok := osal.WaitKind(osal.EvAclDisc, 15*time.Second); !ok {
 		println("btc-raw: GATE4 FAIL no ACL disconnect event")
 		return

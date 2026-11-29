@@ -1,0 +1,115 @@
+
+    ╻ ╻ ╻ ╻
+   ┏┻━┻━┻━┻┓    ┏━╸┏━┓┏━┓   ┏━╸┏┳┓╻ ╻
+  ━┫       ┣━   ┣╸ ┗━┓┣━┛╺━╸┣╸ ┃┃┃┃ ┃
+  ━┫ ESP32 ┣━   ┗━╸┗━┛╹     ┗━╸╹ ╹┗━┛
+  ━┫       ┣━
+   ┗┳━┳━┳━┳┛    ESP32 series emulator · v1.2.0
+    ╹ ╹ ╹ ╹     https://github.com/espressif/esp-emulator
+
+[INFO  cli::run] Loaded firmware: 4194304 bytes
+[INFO  machine] WiFi SoftAP: WPA2/WPA3 transition enabled (PWE Both) for SSID 'myssid'
+[INFO  host::net_user] user-net: DNS forwarder upstream [100.100.100.100:53, [fd7a:115c:a1e0::53]:53], restrict=false
+[INFO  host::net_user] user-net: backend ready (192.168.4.0/24 (gateway 192.168.4.1, firmware 192.168.4.2), 0 hostfwd rules)
+[INFO  cli::run] Network backend: user-mode (smoltcp NAT, 192.168.4.0/24 (gateway 192.168.4.1, firmware 192.168.4.2); the gateway is host loopback)
+[WARN  cli::run] the emulator's network defaults to 192.168.4.0/24, the subnet ESP-IDF gives a firmware's own soft AP; a future release changes the default to 10.0.2.0/24. Add net=192.168.4.0/24 to --net to keep it, or net=10.0.2.0/24 to switch now
+[INFO  cli::run] Loaded ROM ELF: <embedded esp32s31> (521752 bytes)
+[INFO  cli::run] Booting from real ROM reset vector (use --skip-rom to bypass)
+[INFO  machine] ROM ELF: 4045 symbols loaded
+[INFO  machine] ROM ELF loaded, 22 functions patched for interception
+[INFO  cli::run] Console forced to UsbJtag
+[INFO  machine] CPU reset at ROM entry: PC=0x2F800000, SP=0x2F07C600
+[INFO  host::net] HCI TCP transport connected to 127.0.0.1:9544
+[INFO  cli::run] Loaded application ELF /Users/ma6174/gopath/src/github.com/goplus/llgo/_demo/esp-btclassic-raw/bt.bin.elf: 1666900 bytes
+[INFO  cli::run] Starting emulation (chip=esp32s31, batch_size=50000)
+ESP-ROM:esp32s31-20251218
+Build:Dec 18 2025
+rst:0x1 (POWERON),boot:0x12 (SPI_FAST_FLASH_BOOT)
+SPI mode:DIO, clock div:1
+load:0x2f0740c0,len:0x15f8
+load:0x2f06a2b0,len:0xcac
+load:0x2f06cfb0,len:0x3130
+entry 0x2f06a2ba
+I (3) boot: ESP-IDF v6.3-dev-132-gad20ded62a2 2nd stage bootloader
+I (3) boot: compile time Nov 29 2026 01:01:37
+I (3) boot: chip revision: v0.0
+I (3) boot.esp32s31: SPI Speed      : 80MHz
+I (3) boot.esp32s31: SPI Mode       : DIO
+I (3) boot.esp32s31: SPI Flash Size : 2MB
+I (3) boot: Partition Table:
+I (3) boot: ## Label            Usage          Type ST Offset   Length
+I (3) boot:  0              nvs        WiFi data 01 02 00009000 00006000
+I (3) boot:  1         phy_init          RF data 01 01 0000f000 00001000
+I (3) boot:  2          factory      factory app 00 00 00010000 00100000
+I (3) esp_image: segment 0: paddr=00010020 vaddr=2f000000 size=07cf0h ( 31984) load
+I (7) esp_image: segment 1: paddr=00017d18 vaddr=40007d18 size=1a72ch (108332) map
+I (16) esp_image: segment 2: paddr=0003244c vaddr=4002244c size=aba44h (703044) map
+I (70) boot: Loaded app from partition at offset 0x10000
+[INFO  machine] App llgo 1.0.0 from flash offset 0x10000 records no ELF SHA-256; using application ELF #1 unverified
+[INFO  periph::radio::ble_hci] BLE: intercepting 'btdm_coex_enable' at 0x4009EC74
+[INFO  periph::radio::ble_hci] BLE: intercepting 'btdm_coex_disable' at 0x4009EC7C
+[INFO  periph::radio::ble_hci] BLE: intercepting 'r_btdm_task_enable' at 0x40041084
+[INFO  periph::radio::ble_hci] BLE: intercepting 'r_btdm_task_disable' at 0x40040E9C
+[INFO  periph::radio::ble_hci] BLE: intercepting 'esp_btbb_enable' at 0x40030C54
+[INFO  periph::radio::ble_hci] BLE: intercepting 'esp_btbb_disable' at 0x40030C90
+[INFO  periph::radio::ble_hci] BLE: intercepting 'esp_vhci_host_send_packet' at 0x4003F99C
+[INFO  periph::radio::ble_hci] BLE: intercepting 'esp_vhci_host_register_callback' at 0x4003F970
+[INFO  periph::radio::ble_hci] BLE: intercepting 'esp_vhci_host_check_send_available' at 0x4003F9DC
+[WARN  periph::radio::ble_hci] BLE: S31 firmware enables the BR/EDR controller; Classic links need a BR/EDR peer (--ble-hci, e.g. tools/bumble_classic_peer.py)
+[INFO  periph::radio::ble_hci] BLE: 9 functions intercepted (S31)
+[INFO  periph::radio::thread_radio] Thread: no IEEE 802.15.4 symbols found (firmware may not use Thread)
+[INFO  machine] Panic intercept: 'abort' at 0x40024840
+osal: constructor
+osal: syscall table installed
+osal: syscall table installed
+btc-raw: boot
+btc-raw: gate C1 controller init + bluedroid enable
+bt-raw: cpu1 up entry=0x2f006290 ctrl0=0x00000003
+I BTDM_INIT: BTDM version [29721b2]
+btdm: broker selfcheck _btdm_coex_linear_broker_flash
+btdm: broker selfcheck _btdm_hal_linear_broker_ram
+btdm: broker selfcheck _btdm_hci_linear_broker_flash
+btdm: broker selfcheck _btdm_sched_linear_broker_flash
+btdm: broker selfcheck _btdm_sched_linear_broker_ram
+btdm: broker selfcheck _btdm_sleep_linear_broker_flash
+btdm: broker selfcheck _btdm_sleep_linear_broker_ram
+btdm: broker selfcheck _btdm_task_linear_broker_flash
+I BTDM_SLEEP: Using main XTAL as clock source
+btdm: intr src=127 -> line 2
+I BREDR_INIT: BT controller compile version [ae32b34]
+I BTDM_INIT: BTDM controller init OK
+EXC mc= 38000005 2f83e644 00000030 2f00b643
+sp0=2f01b160 ra=4003836e gp=2f0084e4 tp=00000000 
+a0=00000005 a1=2f01b16c a2=0f000000 a3=f0ffffff 
+a4=00000000 a5=00000000 a6=2f01b188 a7=2f01b1ac 
+t1=2f00adb0 t2=000003c0 s0=2010f450 s1=00000002 
+s2=00000000 s3=00000000 s4=2f080000 s5=00000000 
+s6=00000002 s7=00000000 s8=00000000 s9=00000000 
+s10=00000000 s11=00000000 t3=fffffff3 t4=fffffff0 
+t5=00000050 t6=00000036 x30=00000000 x31=00000000 
+ST 000: 000d000d 000b000c 00040005 00020003
+ST 004: 00010001 00000000 20101000 00000000
+ST 008: 00000030 00000002 00000005 4003836e
+ST 00c: 00800080 00000080 00000080 00000000
+ST 010: 000c001a 00000005 fff3fffb 40011b6f
+ST 014: 2f02313c 00000000 2f00023c 4003812a
+ST 018: 00000000 00000000 2f00023c 40035264
+ST 01c: 00000000 00000000 c4c4c4c4 cbc4c4c4
+ST 020: cccfcbcf cdcdccce 01ff01ff 01000100
+ST 024: 01ff01ff 01000100 01ff01ff 01000100
+ST 028: 00000000 00000000 00000000 00000000
+ST 02c: 00010000 00020001 00050003 000c000b
+ST 030: 00000000 00000000 00000000 00000000
+ST 034: 00000080 00800080 00800080 00800080
+ST 038: 2f02313c 00000000 2f00023c 400332c4
+ST 03c: 2f02313c 00000001 2f00023c 400335ec
+ST 040: 54540001 484c5050 444c5050 38383840
+ST 044: 44484c4c 00000000 00000000 00000000
+ST 048: 00000000 00000000 00000000 00000000
+ST 04c: 00000000 00000000 00000000 00000000
+ST 050: 00000000 00000000 00000000 00000000
+ST 054: 00000000 00000000 00000000 00000000
+ST 058: 00000000 00000000 00000000 00000000
+ST 05c: 00000000 00000000 00000000 00000000
+COEXF f=00000000 schm=00000000 adp=00000000 osi=00000000 n802=00000000
+[INFO  cli::run] Timeout reached after 60.000314417s

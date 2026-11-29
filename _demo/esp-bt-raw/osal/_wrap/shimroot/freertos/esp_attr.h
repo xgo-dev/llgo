@@ -5,8 +5,8 @@
  * provides the macros the vendored BT sources use, all expanding to the
  * plain declaration - the same shape the wifi demo's normalized blobs use
  * (their *.iram1 sections were renamed into .text for the same reason). */
-#ifndef SHIM_ESP_ATTR_H
-#define SHIM_ESP_ATTR_H
+#ifndef __ESP_ATTR_H__
+#define __ESP_ATTR_H__
 
 #include <stdint.h>
 

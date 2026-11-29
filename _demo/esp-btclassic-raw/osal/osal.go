@@ -281,13 +281,25 @@ func semTake(h uintptr, tickMs uint32) (ok bool) {
 		// Sliced so the core can idle between checks: the controller's
 		// HCI replies are handed over from idle context, and a caller that
 		// blocks here (a synchronous GAP call) is exactly the caller that
-		// must idle.
+		// must idle. One timer is allocated for the whole wait and reset
+		// per slice - the hot classic paths (osi work_sem cycles between
+		// BTC/BTU/hciT) call this at message rate, and a fresh timer per
+		// slice exhausts the GC heap before the demo finishes.
+		timer := time.NewTimer(queuePollSlice)
+		defer timer.Stop()
 		for {
 			parkIdle()
-			timer := time.NewTimer(queuePollSlice)
+			timer.Reset(queuePollSlice)
 			select {
 			case <-s.ch:
 				timer.Stop()
+				// drain a stale fire: Reset does not clear an already-
+				// fired value, and a leftover would shortcut the next
+				// slice's select (harmless but burns a park cycle).
+				select {
+				case <-timer.C:
+				default:
+				}
 				return true
 			case <-timer.C:
 			}
@@ -509,7 +521,7 @@ func queueSendInner(h uintptr, item uintptr, tickMs uint32, front bool) bool {
 	q := queueByHandle(h)
 	prev := curTaskValue()
 	defer func() { slotSet(prev) }()
-	buf := make([]byte, q.itemSize)
+	buf := queueBufGet(q.itemSize)
 	queueCopy(uintptr(unsafe0(buf)), item, uintptr(q.itemSize))
 	deadline := time.Now().Add(time.Duration(tickMs) * time.Millisecond)
 	for {
@@ -561,6 +573,48 @@ func queueSendInner(h uintptr, item uintptr, tickMs uint32, front bool) bool {
 // the package comment).
 const queuePollSlice = time.Millisecond
 
+// Queue item buffer free-list: bluedroid posts a message per stack event and
+// the baremetal GC is non-moving - an alloc-per-send churns the heap into
+// fragmented free runs until no contiguous run fits the next allocation. The
+// buffers recycle per queue shape instead (itemSize is a small bounded set:
+// 4/8/16/... bytes per bluedroid's work queues).
+// queueBufPools is rebuilt by Boot (see boot.go: the dead-global-init pass
+// prunes writers only reachable through C //export trampolines).
+var (
+	queueBufMu    sync.Mutex
+	queueBufPools map[int]*sync.Pool
+	queueBufAlloc int64
+)
+
+func queueBufGet(itemSize int) []byte {
+	queueBufMu.Lock()
+	p := queueBufPools[itemSize]
+	if p == nil {
+		p = &sync.Pool{}
+		queueBufPools[itemSize] = p
+	}
+	queueBufMu.Unlock()
+	if b, ok := p.Get().([]byte); ok && cap(b) >= itemSize {
+		return b[:itemSize]
+	}
+	queueBufAlloc++
+	return make([]byte, itemSize)
+}
+
+func queueBufPut(b []byte) {
+	if cap(b) == 0 {
+		return
+	}
+	queueBufMu.Lock()
+	p := queueBufPools[len(b)]
+	if p == nil {
+		p = &sync.Pool{}
+		queueBufPools[len(b)] = p
+	}
+	queueBufMu.Unlock()
+	p.Put(b[:len(b)])
+}
+
 // timerPollSlice bounds one park of the timer service goroutine.
 const timerPollSlice = time.Millisecond
 
@@ -575,6 +629,12 @@ func queueRecv(h uintptr, item uintptr, tickMs uint32) bool {
 	prev := curTaskValue()
 	defer func() { slotSet(prev) }()
 	deadline := time.Now().Add(time.Duration(tickMs) * time.Millisecond)
+	var qtimer *time.Timer
+	defer func() {
+		if qtimer != nil {
+			qtimer.Stop()
+		}
+	}()
 	for {
 		// ISR-staged items first: the MAC ISR posts into the C staging ring
 		// (it must not touch Go state), so the bounded park below re-checks
@@ -596,6 +656,7 @@ func queueRecv(h uintptr, item uintptr, tickMs uint32) bool {
 			q.wake = make(chan struct{})
 			q.mu.Unlock()
 			queueCopy(item, uintptr(unsafe0(buf)), uintptr(q.itemSize))
+			queueBufPut(buf)
 			qrOK++
 			qrSig = firstWord(item)
 			qrLastQ = h
@@ -617,12 +678,25 @@ func queueRecv(h uintptr, item uintptr, tickMs uint32) bool {
 			}
 		}
 		parkIdle()
-		timer := time.NewTimer(d)
+		if qtimer == nil {
+			// one timer per wait (multiple goroutines poll queues
+			// concurrently, so the timer cannot be shared); reset per slice
+			// - the classic stack polls at message rate and a fresh timer
+			// per slice would churn the GC heap away
+			qtimer = time.NewTimer(d)
+		} else {
+			if !qtimer.Stop() {
+				select {
+				case <-qtimer.C:
+				default:
+				}
+			}
+			qtimer.Reset(d)
+		}
 		select {
 		case <-wake:
-		case <-timer.C:
+		case <-qtimer.C:
 		}
-		timer.Stop()
 	}
 }
 
@@ -706,6 +780,11 @@ func egWaitBits(h uintptr, bitsToWait uint32, clear bool, all bool, tickMs uint3
 	prev := curTaskValue()
 	defer func() { slotSet(prev) }()
 	deadline := time.Now().Add(time.Duration(tickMs) * time.Millisecond)
+	// one timer per wait (BTC task and Go main both arbitrate SPP TX slots
+	// through event groups; the timer cannot be shared), reset per park so a
+	// long wait does not churn timers
+	egTimer := time.NewTimer(time.Second)
+	defer egTimer.Stop()
 	for {
 		eg.mu.Lock()
 		satisfied := eg.bits&bitsToWait != 0
@@ -730,22 +809,24 @@ func egWaitBits(h uintptr, bitsToWait uint32, clear bool, all bool, tickMs uint3
 			return 0
 		}
 		parkIdle()
+		if !egTimer.Stop() {
+			select {
+			case <-egTimer.C:
+			default:
+			}
+		}
 		var wait <-chan time.Time
-		var timer *time.Timer
 		if tickMs != timeBlocking {
 			d := time.Until(deadline)
 			if d <= 0 {
 				return 0
 			}
-			timer = time.NewTimer(d)
-			wait = timer.C
+			egTimer.Reset(d)
+			wait = egTimer.C
 		}
 		select {
 		case <-wake:
 		case <-wait:
-		}
-		if timer != nil {
-			timer.Stop()
 		}
 	}
 }
@@ -1186,14 +1267,30 @@ func timerService() {
 			d = time.Millisecond
 		}
 		parkIdle()
-		timer := time.NewTimer(d)
+		// one timer for the life of the service goroutine, reset per park:
+		// this loop runs every millisecond and a fresh timer per pass
+		// churns the GC heap away
+		if srvTimer == nil {
+			srvTimer = time.NewTimer(d)
+		} else {
+			if !srvTimer.Stop() {
+				select {
+				case <-srvTimer.C:
+				default:
+				}
+			}
+			srvTimer.Reset(d)
+		}
 		select {
 		case <-timerSrv:
-		case <-timer.C:
+		case <-srvTimer.C:
 		}
-		timer.Stop()
 	}
 }
+
+// srvTimer is the timer service goroutine's private park timer (single
+// goroutine owns it; reset per park instead of reallocated).
+var srvTimer *time.Timer
 
 var armMsCount, armUsCount uint32
 

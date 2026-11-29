@@ -1,5 +1,7 @@
 package osal
 
+import "sync"
+
 // Boot initializes the package state the llgo dead-global-init pass prunes:
 // every Go-side writer of the package maps is reached only through C
 // //export trampolines (the blob's callbacks), which the Go liveness
@@ -24,5 +26,6 @@ func Boot() {
 	blkOut = map[string]int{}
 	semParked = map[uintptr]int{}
 	semOwner = map[uintptr]uintptr{}
+	queueBufPools = map[int]*sync.Pool{}
 	bootInstall()
 }

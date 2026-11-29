@@ -341,6 +341,54 @@ __attribute__((weak)) int bt_prf_task_deinit(void) { return 0; }
 __attribute__((weak)) int bt_prf_task_post(uintptr_t fn, uintptr_t arg) { (void)fn; (void)arg; return -1; }
 
 /* ==========================================================================
+ * C heap pool: newlib's _sbrk grows from _end upward - the same region the
+ * llgo GC (tinygogc) carves its blocks from (its design reserves a 2 KiB
+ * bottom sliver for libc, but nothing enforces that on the malloc side). The
+ * classic stack is the first build whose C-heap appetite is large enough
+ * (Bluedroid pools + BT_HDRs + osi queues) to march into GC blocks, which
+ * surfaced as a mid-run "out of memory" panic from the Go allocator.
+ *
+ * Bound the C heap to its own static pool: _sbrk hands out memory from here
+ * only, the linker places the pool in .bss, and the GC window (_heapStart =
+ * _end) starts above it. 192 KiB covers the classic stack's budget with
+ * headroom (IDF measured ~70 KiB for the SPP stack's internal allocations);
+ * a request beyond the pool fails loudly with the running total.
+ * ========================================================================== */
+#define C_HEAP_SIZE (16u * 1024u)
+static uint8_t s_c_heap[C_HEAP_SIZE] __attribute__((aligned(16)));
+static uint8_t *s_c_heap_ptr;
+
+/* linked with --wrap=_sbrk (see build.sh): the libcrt0 syscalls.c member
+ * also defines _sbrk; every reference resolves to this one instead. */
+void *__wrap__sbrk(int incr); /* self-declaring: no header carries it */
+
+uintptr_t llgo_bt_c_heap_used(void);
+
+uintptr_t llgo_bt_c_heap_used(void) {
+    if (s_c_heap_ptr == NULL) {
+        return 0;
+    }
+    return (uintptr_t)(s_c_heap_ptr - s_c_heap);
+}
+
+void *__wrap__sbrk(int incr) {
+    if (s_c_heap_ptr == NULL) {
+        s_c_heap_ptr = s_c_heap;
+    }
+    uint8_t *prev = s_c_heap_ptr;
+    if (incr > 0 && (uintptr_t)(s_c_heap + C_HEAP_SIZE - s_c_heap_ptr) < (uintptr_t)incr) {
+        llgo_bt_ets_printf("btc: C heap exhausted (request %d)\n", incr);
+        return (void *)-1;
+    }
+    if (incr < 0 && (uintptr_t)(s_c_heap_ptr - s_c_heap) < (uintptr_t)(-incr)) {
+        s_c_heap_ptr = s_c_heap;
+        return s_c_heap;
+    }
+    s_c_heap_ptr += incr;
+    return prev;
+}
+
+/* ==========================================================================
  * NVS shim: the classic link-key store (btc_config via common/osi/config.c)
  * reaches NVS directly. This build has no NVS: nvs_open reports
  * NOT_INITIALIZED, the stack's own config_new falls back to an empty

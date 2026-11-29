@@ -3,8 +3,8 @@
  * The demo's Go code drives the SPP server flow through the flat entry
  * points at the bottom (llgo_btc_*); every host callback funnels into the
  * single llgo_bt_on_event Go export with (kind, a, b, data, len), and SPP
- * received records land in a small slot ring (the pkg/esp/bt glue's proven
- * shape) that llgo_btc_spp_read drains from Go.
+ * received records travel in the mailbox as EV_SPP_RX events (btPost copies
+ * the bytes), so delivery is exactly-once and ordered.
  *
  * Flow (matches bumble_classic_peer.py's spp profile):
  *   C1  controller init (CLASSIC_BT) + enable + esp_bluedroid_init/enable
@@ -15,7 +15,7 @@
  *   C3  the peer pages in: ACL connect, SDP discovery, RFCOMM setup ->
  *       SRV_OPEN event with the peer address
  *   C4  esp_spp_write records (the peer verifies the byte pattern), the
- *       peer's records land in the data ring, the peer closes -> CLOSE
+ *       peer's records arrive as RX events, the peer closes -> CLOSE
  *       event; ACL teardown lands in the GAP callback.
  *
  * Everything in here runs on the calling task (goroutine) or on the BTC
@@ -35,11 +35,10 @@
 #include "esp_bt_device.h"
 #include "esp_gap_bt_api.h"
 #include "esp_spp_api.h"
+#include "private/esp_coexist_internal.h" /* coex arm (see init) */
 
 /* ---- Go bridge (osal/bt.go //export) ---- */
 extern void llgo_bt_on_event(int32_t kind, int32_t a, int32_t b, uint8_t *data, int32_t len);
-extern void llgo_osal_crit_enter(void);
-extern void llgo_osal_crit_exit(void);
 
 /* bt_stack.c glue */
 int llgo_bt_classic_init(void);
@@ -54,51 +53,11 @@ int llgo_bt_classic_init(void);
 #define EV_ACL_DISC  18
 #define EV_SPP_CONG  19
 
-/* ---- SPP received-record ring (8 x 1KiB, producer BTC task, consumer Go)
- * The producer scans from its own cursor (no lock on the hot path); a slot
- * in use is skipped and counted, and the count reaches Go with the read. */
-
-#define SPP_DATA_SLOTS 8
-#define SPP_DATA_CAP   1024
-
-typedef struct {
-    volatile uint32_t used;
-    uint32_t handle;
-    uint32_t len;
-    uint8_t data[SPP_DATA_CAP];
-} spp_data_slot_t;
-
-static spp_data_slot_t s_data[SPP_DATA_SLOTS];
-static volatile uint32_t s_data_alloc; /* producer cursor */
-static volatile uint32_t s_data_drop;  /* producer-owned overflow count */
-static volatile uint32_t s_rx_total;   /* bytes the peer sent */
-
-static void data_push(uint32_t handle, uint16_t len, const uint8_t *data) {
-    if (len > SPP_DATA_CAP) {
-        len = SPP_DATA_CAP;
-    }
-    s_rx_total += len;
-    for (uint32_t i = 0; i < SPP_DATA_SLOTS; i++) {
-        spp_data_slot_t *s = &s_data[(s_data_alloc + i) % SPP_DATA_SLOTS];
-        /* rv32 has no lock-free 4-byte atomics in this target: the used-flag
-         * transitions run under the OSAL critical section (single hart,
-         * interrupts suppressed) - same exclusion the Go poll side gets by
-         * being non-preemptive between its own checks. */
-        llgo_osal_crit_enter();
-        if (s->used) {
-            llgo_osal_crit_exit();
-            continue;
-        }
-        s->handle = handle;
-        s->len = (uint32_t)len;
-        memcpy(s->data, data, (size_t)len);
-        s->used = 1;
-        s_data_alloc = (s_data_alloc + i + 1) % SPP_DATA_SLOTS;
-        llgo_osal_crit_exit();
-        return;
-    }
-    s_data_drop++; /* producer-owned; overflow edges report the count */
-}
+/* ---- received-record telemetry: the records themselves travel through the
+ * Go event mailbox (EV_SPP_RX, btPost copies them), so delivery is
+ * exactly-once and ordered without a polling race against the BTC task.
+ * Only the byte count stays here, produced where the record arrives. */
+static volatile uint32_t s_rx_total; /* bytes the peer sent */
 
 /* ---- Bluedroid callbacks (all BTC task context) ---- */
 
@@ -126,10 +85,19 @@ static void spp_cb(esp_spp_cb_event_t event, esp_spp_cb_param_t *param) {
         llgo_bt_on_event(EV_SPP_CONG, (int32_t)param->cong.handle,
                          param->cong.cong ? 1 : 0, NULL, 0);
         break;
-    case ESP_SPP_DATA_IND_EVT:
-        data_push(param->data_ind.handle, param->data_ind.len,
-                  param->data_ind.data);
+    case ESP_SPP_DATA_IND_EVT: {
+        static uint32_t s_rx_events;
+        if (s_rx_events < 3 || s_rx_events % 10 == 0) {
+            printf("btc: DATA_IND n=%u len=%u\n", s_rx_events,
+                   (unsigned)param->data_ind.len);
+        }
+        s_rx_events++;
+        s_rx_total += param->data_ind.len;
+        llgo_bt_on_event(EV_SPP_RX, (int32_t)param->data_ind.handle,
+                         (int32_t)param->data_ind.len,
+                         param->data_ind.data, (int32_t)param->data_ind.len);
         break;
+    }
     case ESP_SPP_WRITE_EVT:
         /* TX drain report; esp_spp_write's return code is the flow answer */
         break;
@@ -169,6 +137,18 @@ int32_t llgo_btc_acl_links(void) { return s_acl_links; }
  * btc_config keeps an empty in-memory config). */
 int llgo_bt_classic_init(void) {
     esp_err_t err;
+    /* Arm coexist first - the same pitfall the BLE round hit (its REPORT
+     * §3-6): the controller's coex_core_request dispatches through the ROM
+     * coexist hw-timer table, which only coex_pre_init/coex_init (libcoexist,
+     * fed by the adapter table the library itself exports) fill in. Without
+     * this the enable path load-faults in coex_core_request. */
+    {
+        extern coex_adapter_funcs_t g_coex_adapter_funcs;
+        int rc_adp = esp_coex_adapter_register(&g_coex_adapter_funcs);
+        int rc_pre = coex_pre_init();
+        int rc_cx = coex_init();
+        printf("btc: coex arm adp=%d pre=%d init=%d\n", rc_adp, rc_pre, rc_cx);
+    }
     esp_bt_controller_config_t cfg = BT_CONTROLLER_INIT_CONFIG_DEFAULT();
     err = esp_bt_controller_init(&cfg);
     if (err != ESP_OK) {
@@ -259,25 +239,11 @@ int llgo_btc_spp_disconnect(uint32_t handle) {
     return esp_spp_disconnect(handle);
 }
 
-/* Drain one record out of the data ring. Returns the record length, 0 when
- * empty; *drop_out carries the producer's drop count (overflow telemetry). */
+/* retired with the slot ring: records travel through the mailbox as RX
+ * events; the Go side no longer polls this. Zero-return keeps the ABI. */
 int llgo_btc_spp_read(uint8_t *out, int cap, uint32_t *handle_out, uint32_t *drop_out) {
-    for (uint32_t i = 0; i < SPP_DATA_SLOTS; i++) {
-        spp_data_slot_t *s = &s_data[i];
-        llgo_osal_crit_enter();
-        if (!s->used) {
-            llgo_osal_crit_exit();
-            continue;
-        }
-        uint32_t n = s->len < (uint32_t)cap ? s->len : (uint32_t)cap;
-        memcpy(out, s->data, n);
-        if (handle_out) *handle_out = s->handle;
-        s->used = 0;
-        if (drop_out) *drop_out = s_data_drop;
-        llgo_osal_crit_exit();
-        return (int)n;
-    }
-    if (drop_out) *drop_out = s_data_drop;
+    (void)out; (void)cap; (void)handle_out;
+    if (drop_out) *drop_out = 0;
     return 0;
 }
 
