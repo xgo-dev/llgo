@@ -398,9 +398,9 @@ func TestWriteBarrierLowering(t *testing.T) {
 		// Atomic WB when newVal is integer-typed while storageType has pointers.
 		b.emitAtomicPtrWithWriteBarrier(fieldGEP.impl, prog.rawType(ptrInt), fn.Param(9).impl, func(wb Builder) {})
 		// emitWBValue with sizeBytes == 0 on nested struct and zero-size aggregate.
-		b.emitWBValue(fn.Param(7).impl, fn.Param(8).impl, 0, false)
+		b.emitWBValue(fn.Param(7).impl, fn.Param(8).impl, 0, false, false)
 		emptyArrTy := llvm.ArrayType(prog.tyVoidPtr(), 0)
-		b.emitWBValue(fn.Param(7).impl, llvm.ConstNull(emptyArrTy), 0, false)
+		b.emitWBValue(fn.Param(7).impl, llvm.ConstNull(emptyArrTy), 0, false, false)
 		b.Return()
 
 		// No-split aggregateInit with mixed fields (exercises non-pointer field skip in no-split loop).
@@ -976,6 +976,199 @@ func TestWriteBarrierLowering(t *testing.T) {
 			if gotPM != tc.wantPM {
 				t.Fatalf("%s/%s: IR preserve_mostcc = %v, want %v:\n%s", tc.goos, tc.goarch, gotPM, tc.wantPM, ir)
 			}
+		}
+	})
+
+	t.Run("stage22_and_track1_edge_paths", func(t *testing.T) {
+		// Nil-target wbUsesPreserveMost and empty-pkgPath isPackageInitFunc.
+		if (&aProgram{}).wbUsesPreserveMost() {
+			t.Fatal("nil-target wbUsesPreserveMost() = true, want false")
+		}
+		if !isPackageInitFunc("", "pkg.init") || !isPackageInitFunc("", "init#2") || isPackageInitFunc("p", "other.init") {
+			t.Fatal("isPackageInitFunc edge cases failed")
+		}
+
+		prog := NewProgram(&Target{GOOS: "darwin", GOARCH: "arm64", OptLevel: optlevel.O2})
+		defer prog.Dispose()
+		prog.EnableWriteBarrier(true)
+		rtPkg := types.NewPackage(PkgRuntime, "runtime")
+		uintptrT := types.Typ[types.Uintptr]
+		unsafePtr := types.Typ[types.UnsafePointer]
+		rtPkg.Scope().Insert(types.NewFunc(token.NoPos, rtPkg, "AllocZ", types.NewSignatureType(nil, nil, nil,
+			types.NewTuple(types.NewVar(0, rtPkg, "size", uintptrT)),
+			types.NewTuple(types.NewVar(0, rtPkg, "", unsafePtr)), false)))
+		prog.SetRuntime(func() *types.Package { return rtPkg })
+
+		pkg := prog.NewPackage("edge22", "edge22")
+		ptrInt := types.NewPointer(types.Typ[types.Int])
+		pairPtr := types.NewStruct([]*types.Var{
+			types.NewField(0, nil, "a", ptrInt, false),
+			types.NewField(0, nil, "b", ptrInt, false),
+		}, nil)
+		sig := types.NewSignatureType(nil, nil, nil,
+			types.NewTuple(
+				types.NewVar(0, nil, "dst", types.NewPointer(ptrInt)),
+				types.NewVar(0, nil, "val", ptrInt),
+				types.NewVar(0, nil, "fnPtr", unsafePtr),
+				types.NewVar(0, nil, "raw", unsafePtr),
+			), nil, false)
+		fn := pkg.NewFunc("edge22.fn", sig, GoDecl)
+		b := fn.MakeBody(2)
+
+		// isZeroedHybridAllocCall edge cases: nil, indirect call, 0-arg AllocZ, non-alloc call.
+		if isZeroedHybridAllocCall(llvm.Value{}) {
+			t.Fatal("isZeroedHybridAllocCall(nil) = true")
+		}
+		voidFnTy := llvm.FunctionType(prog.tyVoidPtr(), nil, false)
+		indCall := b.impl.CreateCall(voidFnTy, fn.Param(2).impl, nil, "")
+		if isZeroedHybridAllocCall(indCall) || isBenignFreshAllocCall(indCall, fn.Param(0).impl) {
+			t.Fatal("indirect call should not match alloc or benign helper")
+		}
+		if _, ok := isOutOfLineWBStoreCall(indCall); ok {
+			t.Fatal("indirect call should not match OOL WB store")
+		}
+		otherFn := llvm.AddFunction(pkg.Module(), "custom_helper", voidFnTy)
+		otherCall := b.impl.CreateCall(voidFnTy, otherFn, nil, "")
+		if isZeroedHybridAllocCall(otherCall) {
+			t.Fatal("ordinary call should not match alloc")
+		}
+		if _, ok := isOutOfLineWBStoreCall(otherCall); ok {
+			t.Fatal("ordinary call should not match OOL WB store")
+		}
+		zeroArgAllocFn := llvm.AddFunction(pkg.Module(), "github.com/xgo-dev/llgo/runtime/internal/runtime.AllocU", voidFnTy)
+		zeroArgCall := b.impl.CreateCall(voidFnTy, zeroArgAllocFn, nil, "")
+		if isZeroedHybridAllocCall(zeroArgCall) {
+			t.Fatal("0-arg AllocU should not match")
+		}
+
+		// isNonHeapConst edge cases: ConstGEP of global, >64-elem ConstArray, ConstStruct with bad ConstExpr, ConstantDataArray.
+		gVar := llvm.AddGlobal(pkg.Module(), llvm.ArrayType(prog.tyInt8(), 4), "edge22.staticbuf")
+		gVar.SetInitializer(llvm.ConstNull(llvm.ArrayType(prog.tyInt8(), 4)))
+		cgep := llvm.ConstGEP(llvm.ArrayType(prog.tyInt8(), 4), gVar, []llvm.Value{
+			llvm.ConstInt(prog.tyInt32(), 0, false),
+			llvm.ConstInt(prog.tyInt32(), 1, false),
+		})
+		if !isNonHeapConst(cgep) {
+			t.Fatal("ConstGEP of global should be non-heap const")
+		}
+		badExpr := llvm.ConstIntToPtr(llvm.ConstInt(prog.tyInt64(), 0x1000, false), prog.tyVoidPtr())
+		if isNonHeapConst(badExpr) {
+			t.Fatal("ConstIntToPtr should not be non-heap const")
+		}
+		badStruct := llvm.ConstStruct([]llvm.Value{badExpr}, false)
+		if isNonHeapConst(badStruct) {
+			t.Fatal("ConstStruct with ConstIntToPtr should not be non-heap const")
+		}
+		bigElems := make([]llvm.Value, 65)
+		bigElems[0] = gVar
+		for i := 1; i < len(bigElems); i++ {
+			bigElems[i] = llvm.ConstNull(prog.tyVoidPtr())
+		}
+		if isNonHeapConst(llvm.ConstArray(prog.tyVoidPtr(), bigElems)) {
+			t.Fatal(">64-element ConstArray should return false")
+		}
+		if !isNonHeapConst(prog.ctx.ConstString("abc", false)) {
+			t.Fatal("ConstantDataArray string should be non-heap const")
+		}
+
+		// isFreshZeroedAlloc edge cases: nil, cross-block alloc, benign llvm.expect, intervening heap-ptr store, default opcode (Fence).
+		if isFreshZeroedAlloc(llvm.Value{}, fn.Block(0).first) {
+			t.Fatal("nil dst should not be fresh zeroed alloc")
+		}
+		fresh0 := b.Alloc(prog.Type(pairPtr, GoDecl), true)
+		_ = b.impl.CreateIntrinsic(prog.Bool().ll, llvm.LookupIntrinsicID("llvm.expect"), []llvm.Value{
+			prog.BoolVal(true).impl, prog.BoolVal(true).impl,
+		}, "")
+		if !isFreshZeroedAlloc(fresh0.impl, b.impl.GetInsertBlock()) {
+			t.Fatal("fresh alloc with benign llvm.expect should remain fresh")
+		}
+		// Heap pointer store into fresh0 invalidates freshZeroedAlloc.
+		b.impl.CreateStore(fn.Param(1).impl, fresh0.impl)
+		if isFreshZeroedAlloc(fresh0.impl, b.impl.GetInsertBlock()) {
+			t.Fatal("heap-ptr store into fresh alloc must invalidate freshZeroedAlloc")
+		}
+		// Default opcode (AtomicRMW) invalidates freshZeroedAlloc.
+		fresh1 := b.Alloc(prog.Type(pairPtr, GoDecl), true)
+		b.impl.CreateAtomicRMW(llvm.AtomicRMWBinOpAdd, fn.Param(3).impl, llvm.ConstInt(prog.tyInt64(), 1, false), llvm.AtomicOrderingSequentiallyConsistent, false)
+		if isFreshZeroedAlloc(fresh1.impl, b.impl.GetInsertBlock()) {
+			t.Fatal("atomicrmw after fresh alloc must invalidate freshZeroedAlloc")
+		}
+		b.Jump(fn.Block(1))
+		b.SetBlock(fn.Block(1))
+		// Cross-block fresh alloc must return false.
+		if isFreshZeroedAlloc(fresh0.impl, b.impl.GetInsertBlock()) {
+			t.Fatal("cross-block alloc must not be considered fresh")
+		}
+
+		// collectPointerFieldPaths, gepForPath, collectOutOfLineFieldLeaves, llvmTypePointerBitmap/AllocBitmap edges.
+		var paths []wbPtrFieldPath
+		if !collectPointerFieldPaths(llvm.Type{}, nil, 8, &paths) || !collectPointerFieldPaths(prog.tyInt64(), nil, 8, &paths) {
+			t.Fatal("collectPointerFieldPaths nil/scalar failed")
+		}
+		arr2Ptr := llvm.ArrayType(prog.tyVoidPtr(), 2)
+		if !collectPointerFieldPaths(arr2Ptr, nil, 8, &paths) || len(paths) != 2 {
+			t.Fatalf("collectPointerFieldPaths([2]ptr) len=%d, want 2", len(paths))
+		}
+		if b.gepForPath(prog.tyVoidPtr(), fn.Param(0).impl, nil) != fn.Param(0).impl {
+			t.Fatal("gepForPath empty indices should return dst")
+		}
+		var oolPtrs, oolNonPtrs []wbPtrFieldPath
+		if !collectOutOfLineFieldLeaves(llvm.Type{}, nil, 4, 4, &oolPtrs, &oolNonPtrs) {
+			t.Fatal("collectOutOfLineFieldLeaves(nil) failed")
+		}
+		if !collectOutOfLineFieldLeaves(arr2Ptr, nil, 4, 4, &oolPtrs, &oolNonPtrs) || len(oolPtrs) != 2 {
+			t.Fatalf("collectOutOfLineFieldLeaves([2]ptr) ptrs=%d, want 2", len(oolPtrs))
+		}
+		manyNonPtrs := prog.ctx.StructType([]llvm.Type{
+			prog.tyInt64(), prog.tyInt64(), prog.tyInt64(), prog.tyInt64(),
+			prog.tyInt64(), prog.tyInt64(), prog.tyInt64(), prog.tyInt64(),
+			prog.tyInt64(), prog.tyVoidPtr(),
+		}, false)
+		oolPtrs, oolNonPtrs = nil, nil
+		if collectOutOfLineFieldLeaves(manyNonPtrs, nil, 4, 4, &oolPtrs, &oolNonPtrs) {
+			t.Fatal("too many non-pointer fields should exceed limit")
+		}
+		if _, _, ok := prog.llvmTypePointerBitmap(prog.ctx.StructType(nil, false)); ok {
+			t.Fatal("zero-size struct should not return pointer bitmap")
+		}
+		withEmptyArr := prog.ctx.StructType([]llvm.Type{prog.tyVoidPtr(), llvm.ArrayType(prog.tyVoidPtr(), 0)}, false)
+		if pb, _, ok := prog.llvmTypePointerBitmap(withEmptyArr); !ok || pb != 8 {
+			t.Fatalf("llvmTypePointerBitmap({ptr,[0]ptr}) = (%d,%v), want (8,true)", pb, ok)
+		}
+		unalignedElem := prog.ctx.StructType([]llvm.Type{prog.tyInt8(), prog.tyVoidPtr()}, true)
+		unalignedArr := llvm.ArrayType(unalignedElem, 2)
+		if _, _, ok := prog.llvmTypePointerBitmap(unalignedArr); ok {
+			t.Fatal("unaligned pointer array should not return pointer bitmap")
+		}
+		if pb, mask, dense := prog.llvmTypeAllocBitmap(unalignedArr, 1); pb != prog.td.TypeAllocSize(unalignedArr) || mask != nil || !dense {
+			t.Fatalf("llvmTypeAllocBitmap(unaligned) = (%d,%v,%v), want fallback dense", pb, mask, dense)
+		}
+
+		// emitWBPtrSlot(freshZero=true, nil), emitStorePtrOutOfLine(freshZero=true, nil),
+		// emitStoreOutOfLine(zero-size), emitWBValue(freshZero=true, {ptr, nil}),
+		// and emitWBValue(>8 ptr unaligned packed struct -> llgo_hgc_wb_struct fallback).
+		b.emitWBPtrSlot(fn.Param(0).impl, llvm.ConstNull(prog.tyVoidPtr()), false, true)
+		b.emitStorePtrOutOfLine(fn.Param(0).impl, llvm.ConstNull(prog.tyVoidPtr()), true)
+		b.emitStoreOutOfLine(fn.Param(3).impl, llvm.ConstNull(llvm.ArrayType(prog.tyVoidPtr(), 0)), 0, false)
+		halfNilPair := llvm.ConstNull(prog.rawType(pairPtr).ll)
+		halfNilPair = b.impl.CreateInsertValue(halfNilPair, fn.Param(1).impl, 0, "")
+		b.emitWBValue(fn.Param(3).impl, halfNilPair, 0, false, true)
+		wideUnalignedElems := []llvm.Type{prog.tyInt8()}
+		for i := 0; i < 9; i++ {
+			wideUnalignedElems = append(wideUnalignedElems, prog.tyVoidPtr())
+		}
+		wideUnalignedTy := prog.ctx.StructType(wideUnalignedElems, true)
+		wideUnalignedVal := b.impl.CreateInsertValue(llvm.Undef(wideUnalignedTy), fn.Param(1).impl, 1, "")
+		b.emitWBValue(fn.Param(3).impl, wideUnalignedVal, 0, false, false)
+
+		b.Return()
+		b.EndBuild()
+
+		if err := llvm.VerifyModule(pkg.Module(), llvm.ReturnStatusAction); err != nil {
+			t.Fatalf("invalid edge22 IR: %v", err)
+		}
+		if ir := pkg.Module().String(); !strings.Contains(ir, "@llgo_hgc_wb_struct(") {
+			t.Fatalf("expected fallback @llgo_hgc_wb_struct in IR:\n%s", ir)
 		}
 	})
 }
