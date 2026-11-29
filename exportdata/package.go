@@ -1296,6 +1296,17 @@ func (r *pkgReader) decodeBody() error {
 			return err
 		}
 	}
+	// A vector's first field may reference a marker whose body was decoded
+	// later. Reclassify newly filled archsimd structs with the completed
+	// markers before publishing them, including those reached via an importer.
+	for i, n := range r.nameds {
+		if r.namedReused[i] || n.Obj().Pkg() == nil || n.Obj().Pkg().Path() != "simd/archsimd" || n.SIMDVec() != nil {
+			continue
+		}
+		if st, ok := n.Underlying().(*types.Struct); ok {
+			n.SetUnderlying(st)
+		}
+	}
 
 	// Read package scope objects.
 	objCount, err := r.dec.readUvarint()

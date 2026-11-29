@@ -242,7 +242,10 @@ func llSIMDVectorShape(n *Named) (*Array, bool) {
 	if !ok || tag.obj == nil || tag.obj.pkg == nil || tag.obj.pkg.path != "simd/archsimd" || tag.obj.name != fmt.Sprintf("v%d", width) {
 		return nil, false
 	}
-	if (&StdSizes{WordSize: 8, MaxAlign: 8}).Sizeof(tag) != 0 {
+	// An unfilled Named shell returns itself as its underlying type. Its
+	// provisional size cannot be used to classify the vector during import.
+	body := tag.Underlying()
+	if body == tag || (&StdSizes{WordSize: 8, MaxAlign: 8}).Sizeof(body) != 0 {
 		return nil, false
 	}
 	return lanes, true

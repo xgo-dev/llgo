@@ -18,9 +18,11 @@ package exportdata_test
 
 import (
 	"bytes"
+	"fmt"
 	"go/ast"
 	"go/parser"
 	"go/token"
+	"strings"
 	"testing"
 
 	"github.com/xgo-dev/llgo/directive"
@@ -215,6 +217,89 @@ func TestExportDataV3RoundTripSIMDAndNativeTypes(t *testing.T) {
 	}
 	if sig, ok := gotAlias.Rhs().(*types.Signature); !ok || sig.CallConv() != types.CDecl {
 		t.Fatalf("CCallback.Rhs() = %T (%v), want CDecl signature", gotAlias.Rhs(), gotAlias.Rhs())
+	}
+}
+
+// Each package contains just one vector so its marker is first encountered
+// through that vector, regardless of the lane type or mask naming convention.
+func TestNamedSIMDExportOrder(t *testing.T) {
+	for _, width := range []int{128, 256, 512} {
+		for _, elem := range []types.BasicKind{
+			types.Float32, types.Float64, types.Int8, types.Int16, types.Int32, types.Int64,
+			types.Uint8, types.Uint16, types.Uint32, types.Uint64,
+		} {
+			basic := types.Typ[elem]
+			bits := int(types.SizesFor("llgo", "amd64").Sizeof(basic)) * 8
+			lanes := width / bits
+			prefix := strings.ToUpper(basic.Name()[:1]) + basic.Name()[1:]
+			names := []string{fmt.Sprintf("%sx%d", prefix, lanes)}
+			if basic.Info()&types.IsInteger != 0 && basic.Info()&types.IsUnsigned == 0 {
+				names = append(names, fmt.Sprintf("Mask%dx%d", bits, lanes))
+			}
+			for _, name := range names {
+				t.Run(name, func(t *testing.T) {
+					fset := token.NewFileSet()
+					src := fmt.Sprintf("package archsimd\ntype %s struct { tag v%d; vals [%d]%s }\ntype v%d struct { _ [0]func() }", name, width, lanes, basic.Name(), width)
+					file, err := parser.ParseFile(fset, "simd.go", src, 0)
+					if err != nil {
+						t.Fatal(err)
+					}
+					pkg, err := new(types.Config).Check("simd/archsimd", fset, []*ast.File{file}, nil)
+					if err != nil {
+						t.Fatal(err)
+					}
+					var buf bytes.Buffer
+					if err := exportdata.Write(&buf, fset, pkg); err != nil {
+						t.Fatal(err)
+					}
+					got, err := exportdata.Read(&buf, token.NewFileSet(), nil, pkg.Path())
+					if err != nil {
+						t.Fatal(err)
+					}
+					vec := got.Scope().Lookup(name).Type().SIMDVec()
+					if vec == nil || vec.Elem().Kind() != elem || vec.Len() != lanes || vec.IsMask() != strings.HasPrefix(name, "Mask") {
+						t.Fatalf("%s decoded as %v", name, vec)
+					}
+				})
+			}
+		}
+	}
+}
+
+func TestImportedSIMDMarkerCompletion(t *testing.T) {
+	fset := token.NewFileSet()
+	file, err := parser.ParseFile(fset, "archsimd.go", `package archsimd
+type Float32x4 struct { tag v128; vals [4]float32 }
+type Float32x8 struct { tag v256; vals [8]float32 }
+type v128 struct { _ [0]func() }
+type v256 struct { x int64 }
+`, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dep, err := new(types.Config).Check("simd/archsimd", fset, []*ast.File{file}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pkg := types.NewPackage("app", "app")
+	pkg.SetImports([]*types.Package{dep})
+	for _, name := range []string{"Float32x4", "Float32x8"} {
+		pkg.Scope().Insert(types.NewVar(token.NoPos, pkg, name, dep.Scope().Lookup(name).Type()))
+	}
+	pkg.MarkComplete()
+	var buf bytes.Buffer
+	if err := exportdata.Write(&buf, fset, pkg); err != nil {
+		t.Fatal(err)
+	}
+	got, err := exportdata.Read(&buf, token.NewFileSet(), nil, pkg.Path())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if vec := got.Scope().Lookup("Float32x4").Type().SIMDVec(); vec == nil || vec.BitWidth() != 128 {
+		t.Fatalf("imported Float32x4 decoded as %v", vec)
+	}
+	if vec := got.Scope().Lookup("Float32x8").Type().SIMDVec(); vec != nil {
+		t.Fatalf("nonzero v256 marker accepted as %v", vec)
 	}
 }
 
