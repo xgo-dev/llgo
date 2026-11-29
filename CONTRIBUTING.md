@@ -138,7 +138,8 @@ brew link --force --overwrite llvm@23 lld@23 libffi
 ./install.sh
 ```
 
-Use a macOS SDK older than 27; set `SDKROOT` to select one explicitly.
+LLVM 23 supports the macOS 27 SDK. LLGo uses the active macOS SDK by default.
+Set `SDKROOT` to the path of an installed SDK to select it explicitly.
 Use Xcode's LLDB or select another with `LLGO_LLDB`.
 
 ### Debian/Ubuntu
