@@ -264,5 +264,33 @@ func main() {
 	println("[go] spi after deinit refused err=" +
 		dec32(uint32(esperr.Code(spi.ErrNotInit))) + " (ErrNotInit)")
 
+
+	// ---- bench: the same shape the baremetal demo's bm-bench lines run ----
+	// Full-duplex 64-byte transactions (one FIFO chunk) and one 2048-byte
+	// transfer; the cycle CSR is the baremetal bench's timebase. The
+	// [bench] prefix keeps these lines out of the golden comparison.
+	if err := spi.Init(11, 12, 13, 10, spi.Freq10MHz); err == nil {
+		var tx [64]byte
+		var rx [64]byte
+		start := benchCycles()
+		reps := 64
+		for i := 0; i < reps; i++ {
+			if _, berr := spi.Transfer(tx[:], rx[:]); berr != nil {
+				break
+			}
+		}
+		per := (benchCycles() - start) / (uint32(reps) * 64)
+		println("[bench] spi fd64 cyc/byte=" + dec32(per))
+
+		big := make([]byte, 2048)
+		rxbig := make([]byte, 2048)
+		start = benchCycles()
+		if _, berr := spi.Transfer(big, rxbig); berr == nil {
+			per = (benchCycles() - start) / 2048
+			println("[bench] spi fd2048 cyc/byte=" + dec32(per))
+		}
+		_ = spi.Deinit()
+	}
+
 	println("[go] spi PASS")
 }

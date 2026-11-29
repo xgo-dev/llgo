@@ -1,14 +1,18 @@
 # ESP baremetal peripherals (no ESP-IDF)
 
-The runnable artefact behind `pkg/esp`'s non-IDF backend: a plain
-`llgo build -target ...` binary that drives GPIO and hardware I2C by writing
-registers, with **no ESP-IDF and no FreeRTOS in the link**. The `_demo/esp-idf-*`
-projects cover the other half (the IDF driver through the C glue); this one is
-the same two API calls a baremetal program makes and nothing else.
+The runnable artefact behind `pkg/esp`'s non-IDF backends: a plain
+`llgo build -target ...` binary that drives GPIO, hardware I2C, the SPI
+master, a UART port and the ADC by writing registers, with **no ESP-IDF and
+no FreeRTOS in the link**. The `_demo/esp-idf-*` projects cover the other
+half (the IDF drivers through the C glue); this one runs the same API calls
+a baremetal program makes and nothing else.
 
 ## What it does
 
-Each check prints one fixed line:
+Two output groups: smoke checks with one fixed line each (golden-compared),
+and `bm-bench` lines - cycle-counter measurements of the driver paths,
+excluded from the golden comparison because the numbers move with every
+code change (the report tabulates them; `pkg/esp/bmperf` is the harness).
 
 | line | meaning |
 | --- | --- |
@@ -17,11 +21,27 @@ Each check prints one fixed line:
 | `i2c scan addr=0x..` | one line per address that acknowledged |
 | `i2c register read reg=0x00 val=0x..` | only when the scan found something: read register 0x00 of the first device |
 | `i2c bulk write len=41 ok` / `i2c bulk read len=40 ok` / `i2c bulk verify ok` | one payload wider than the 32-byte FIFO each way, written to registers 0x00..0x27 and compared byte for byte |
+| `spi init ok khz=10000` | `spi.Init` on MOSI 11 / MISO 12 / SCLK 13 / CS 10 at `Freq10MHz`; the echo is `ActualFreqKHz`, the divider math's own answer |
+| `spi transfer n=8 ok rx0=0x..` | one full-duplex transaction; the RX half drains from the W registers (the emulator's unconnected MISO line reads 0xff) |
+| `spi write-read ok` | the register-read shape: two transactions, MOSI idle in the read half |
+| `spi bulk n=128 ok` | a 128-byte transfer: two 64-byte FIFO chunks under one CS select (`cs_keep_active`) |
+| `spi deinit ok` | peripheral reset pulse + the four pins unrouted |
+| `bm-bench spi fd64/fd2048 cyc/byte=..` | 64 reps of one-FIFO full duplex; one 2048-byte (32-chunk) transfer |
+| `uart init ok` | `uart.Init(UART1, 17, 18, 115200)` - REF_F80M source, the driver's divider math, 8N1 |
+| `uart write-drain n=128 ok` | 128 bytes through the TX FIFO + a bounded `FlushOutput` |
+| `uart rx timeout ok` | a 20 ms `Read` with no source on the line expires into the (0, timeout) shape |
+| `bm-bench uart tx128 cyc/byte / poll cyc=..` | the write-and-drain cost per byte; one empty-FIFO `Available` round trip |
+| `adc efuse version=N` | `CaliEfuseVersion` - the burnt calibration block version (0 = nominal regime) |
+| `adc init config ok` | `adc.Init(Unit1, DefaultOpts())` + `Config(42, Atten0dB)` |
+| `adc read raw=.. mv=..` | one oneshot conversion: the 17-bit vector and its line-fitting millivolts |
+| `bm-bench adc conv cyc=..` | 100 single conversions |
+| `uart deinit ok` / `adc deinit ok` | the port/unit back at the pre-Init state |
 
 The GPIO check is the pad's own read-back (the input buffer stays on for an
 `Output` pin, which is what `pkg/esp/gpio` documents), so it needs no extra
 wiring. The I2C check uses the ESP32-C3 devkit pin pair, SDA = GPIO8 and
-SCL = GPIO9.
+SCL = GPIO9. The SPI quad and UART1 pair are the IDF-example pins; the ADC
+pad is GPIO42, ADC1 channel 0.
 
 ## Build
 
@@ -57,9 +77,13 @@ so strip the CR; the emulator's own `[INFO ...]` log lines and the ROM banner ar
 not part of the comparison):
 
 ```
-esp-emu ... | grep -E '^(esp-baremetal-periph|gpio loopback|i2c scan|i2c register|i2c bulk)' \
-    | tr -d '\r' | diff -u golden/esp32s31.txt -
+esp-emu ... | sed -n '/^esp-baremetal-periph:/,/^esp-baremetal-periph: done/p' \
+    | grep -v '^bm-bench' | tr -d '\r' | diff -u golden/esp32s31.txt -
 ```
+
+The `bm-bench` lines carry the cycle-per-byte bench numbers; they are
+deliberately not golden-pinned (any code change moves the instruction
+counts). The report tabulates a reference run.
 
 ## What the emulator proves, and what it does not
 
@@ -87,6 +111,25 @@ change):
   followed by a `WriteRead([]byte{0x00}, buf)` returns 0x11, so the emulator
   implements a byte-addressed register file at 0x50 and 0xFF is its erased
   value - a model reading, not a real part's.
+- `spi ...` - the S31 model models GPSPI2 master transaction completion: the
+  `CMD.update` handshake self-clears, `DMA_INT_RAW.trans_done` fires after a
+  USER transaction, and the RX buffer drains. An unconnected MISO line reads
+  0xff, so `rx0=0xff` is the model's idle line, not a part answer. Transaction
+  *timing* (SCLK rate, CS setup/hold) is not observable - the divider values
+  are pinned by the host tests (`spi_timing_test.go`) instead.
+- `uart ...` - the model implements the HP UART ports at their configured
+  baud: the clock tree, `REG_UPDATE` handshake, FIFO counts and the TX drain
+  all run (`write-drain n=128 ok`). Nothing drives UART1's RX on this run, so
+  `uart rx timeout ok` is the honest bounded-wait answer, not a wire check
+  (`--uart1-tcp` can attach a source for an RX-data run).
+- `adc ...` - the model implements the SAR ADC oneshot path end to end: the
+  efuse version read (`0` - the model's chip has no burnt calibration block),
+  the conversion (`raw=67729`, a plausible 17-bit vector), and the nominal
+  line-fitting conversion (`mv=0`). The analog-I2C bridge writes execute; the
+  *voltage* the vector corresponds to is model-generated, not a pad reading.
+- `bm-bench ...` - the cycle CSR ticks, so the bench numbers are real
+  retired-instruction measurements of the driver paths on the emulator; on
+  hardware the same counters are wall time at 160 MHz.
 
 **Not** verified, because the emulator cannot:
 

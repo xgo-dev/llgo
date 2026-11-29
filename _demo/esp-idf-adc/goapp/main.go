@@ -204,5 +204,25 @@ func main() {
 	println("[go] adc read after deinit refused err=" +
 		dec32(uint32(esperr.Code(adc.ErrNotInit))) + " (ErrNotInit)")
 
+
+	// ---- bench: the same shape the baremetal demo's bm-bench lines run ----
+	// 100 single conversions on the probe's configured channel; the cycle
+	// CSR is the baremetal bench's timebase. The [bench] prefix keeps
+	// these lines out of the golden comparison.
+	if ierr := adc.Init(adc.Unit1, adc.DefaultOpts()); ierr == nil {
+		if cerr := adc.Config(42, adc.Atten0dB); cerr == nil {
+			start := benchCycles()
+			reps := 100
+			for i := 0; i < reps; i++ {
+				if _, rerr := adc.Read(42); rerr != nil {
+					break
+				}
+			}
+			per := (benchCycles() - start) / uint32(reps)
+			println("[bench] adc conv cyc=" + dec32(per))
+		}
+		_ = adc.Deinit(adc.Unit1)
+	}
+
 	println("[go] adc PASS")
 }

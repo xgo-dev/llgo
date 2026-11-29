@@ -12,3 +12,6 @@ import _ "unsafe" // for go:linkname
 
 //go:linkname stubVTaskDelay C.vTaskDelay
 func stubVTaskDelay(ticks uint32) { _ = ticks }
+
+//go:linkname benchCyclesDef C.llgo_bench_cycles
+func benchCyclesDef() uint32 { return 0 }
