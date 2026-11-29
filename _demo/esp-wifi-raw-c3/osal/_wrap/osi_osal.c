@@ -500,12 +500,12 @@ int coexist_printf(const char *format, ...) {
     return n;
 }
 
-/* rtc_clk_xtal_freq_get: the hal clock query register_chipv7_phy needs.
- * Routes to the ROM's ets_clk_get_xtal_freq, which reads the real clock
- * config (the emu models those registers). */
-extern unsigned int ets_clk_get_xtal_freq(void);
+/* rtc_clk_xtal_freq_get: the hal clock query register_chipv7_phy and the
+ * coex adapter need. The C3 ROM carries no ets_clk_get_xtal_freq (the S31
+ * ROM does); the C3 crystal is a fixed 40 MHz, the value the vendor
+ * firmware's clock tree also assumes. */
 unsigned int rtc_clk_xtal_freq_get(void) {
-    return ets_clk_get_xtal_freq();
+    return 40u;
 }
 
 /* ---- log ---- */
@@ -879,14 +879,14 @@ uint32_t llgo_osal_slowclk_cal_get(void) {
 /* ---- random ---- */
 
 /* TRNG data register (DR_REG_TRNG_BASE + 0x0, pinned IDF reg_base.h
- * 0x20814000). Each read yields entropy once the TRNG clock is on; the WiFi
+ * SYSCON_RND_DATA at 0x600260B0). Each read yields entropy once the TRNG
  * stack calls these around PHY enable, whose clock gates ride the PHY port
  * (see the phy_enable stub note). The emu synthesizes TRNG data.
  */
 #define OSAL_REG32(addr) (*(volatile uint32_t *)(uintptr_t)(addr))
 
 uint32_t llgo_osal_rand(void) {
-    return OSAL_REG32(0x20814000u);
+    return OSAL_REG32(0x600260B0u); /* SYSCON_RND_DATA */
 }
 
 unsigned long llgo_osal_random(void) {
@@ -992,66 +992,52 @@ void llgo_osal_wifi_reset_mac(void) {
  *   - MODEM_SYSCON.clk_conf_force_on (+0x0c): the wifi/bt/fe keep-clock
  *     bytes IDF leaves at 0x64 each;
  *   - MODEM_SYSCON.clk_conf_power_st maps (+0x14): raw value 0x0038e7ff;
- *     nibble sequence from LSB is f/f/7/e/8/3/0/0. The per-field name split
- *     (which nibble is zb/fe/bt/wifi icg vs modem_peri) is not verified
- *     against the IDF S31 header - only the whole-word idle value is
- *     evidence-backed. Do not re-derive field names from this comment.
- * Without the MODEM_SYSCON gates the wifi MAC block gets no clock and never
- * asserts its interrupt (the first scan attempt hung exactly there). */
-#define OSAL_MODEMSYS_BASE 0x20109C00u /* MODEM_BASE(0x20100000)+0x9c00 */
-
-/* Clock bring-up, transcribed from esp-hal esp-radio's esp32s31
- * radio_clocks (the reference that works on this chip):
- *   clocks_ll::init_clocks():
- *     HP_SYS_CLKRST.modem_conf: apb|clk|pll on, xtal off  - written TWICE,
- *       the second time also selecting modem_clk_source_sel (PLL).
- *       Bit map (soc/hp_sys_clkrst_struct.h:3580-3605):
- *         0 apb, 1 rst_en, 2 clk, 3 clk_source_sel, 4 pll, 5 xtal
- *     MODEM_SYSCON.clk_conf1: clk_wifibb_80x1_en (bit7 of 0..10 block).
- *   clocks_ll::enable_wifi(): clk_conf1 modem_syscon_clk_conf(+0x04)?
- *     -> esp-radio writes the ten clk_wifi / wifibb bits of clk_conf1(+0x14).
- *   enable_coex(): MODEM_LPCON.clk_conf(+0x18) clk_coex_en (bit1).
- * esp-radio's comment: every radio and the PHY need the modem on the PLL
- * clock and clk_wifibb_80x1_en *before their first register access*.
+ * The C3 has no modem_syscon/modem_lpcon blocks at all: the WiFi MAC/BB
+ * clocks hang off SYSCON (the "APB_CTRL" legacy name) and stay powered by
+ * default - esp-hal's esp32c3 radio_clocks implements enable_wifi() as a
+ * no-op precisely because SYSTEM_WIFI_CLK_WIFI_EN_M is 0 on this chip.
+ * What the vendor firmware does do once is esp_perip_clk_init's modem
+ * bring-up: un-isolate/un-power the WiFi domain (RTC_CNTL dig_iso/dig_pwc)
+ * and set SYSCON_WIFI_CLK_EN bits (0x00FB9FCF, keeping the I2C bit clear).
  */
-#define OSAL_MODEM_LPCON_BASE 0x2010F000u /* MODEM_PWR_BASE(0x2010D000)+0x2000 */
+#define OSAL_SYSCON_BASE      0x60026000u /* DR_REG_APB_CTRL_BASE */
+#define OSAL_WIFI_CLK_EN_REG  (OSAL_SYSCON_BASE + 0x014u)
+#define OSAL_WIFI_RST_EN_REG  (OSAL_SYSCON_BASE + 0x018u)
+#define OSAL_RND_DATA_REG     (OSAL_SYSCON_BASE + 0x0B0u)
+#define OSAL_RTC_CNTL_BASE    0x60008000u
+#define OSAL_RTC_DIG_ISO_REG  (OSAL_RTC_CNTL_BASE + 0xD8u)  /* RTC_CNTL_DIG_ISO_REG */
+#define OSAL_RTC_DIG_PWC_REG  (OSAL_RTC_CNTL_BASE + 0xDCu)  /* RTC_CNTL_DIG_PWC_REG */
 
 void llgo_osal_wifi_clock_enable(void) {
-    uint32_t conf = OSAL_REG32(0x20587000u + 0x1e0u);
-    conf |= (1u << 0) | (1u << 2) | (1u << 4); /* apb | clk | pll */
-    conf &= ~((1u << 1) | (1u << 5));          /* rst_en=0, xtal_clk=0 */
-    OSAL_REG32(0x20587000u + 0x1e0u) = conf;
-    conf |= (1u << 3);                          /* modem_clk_source_sel = PLL */
-    OSAL_REG32(0x20587000u + 0x1e0u) = conf;
-    OSAL_REG32(OSAL_MODEMSYS_BASE + 0x0cu) |= 0x64646400u;
-    /* clk_conf1: wifi apb/mac + all bb clock gates incl clk_wifibb_80x1(bit7) */
-    OSAL_REG32(OSAL_MODEMSYS_BASE + 0x14u) |= 0x0038e7ffu;
-    /* coex clock (shared by the radios, as IDF's COEXIST_CLOCK_DEPS) */
-    OSAL_REG32(OSAL_MODEM_LPCON_BASE + 0x18u) |= (1u << 1);
+    /* Idempotent modem bring-up, transcribed from esp-hal esp-radio's
+     * esp32c3 radio_clocks::init_clocks (the reference that works on this
+     * chip): clear the WiFi force-iso and force-pd bits, then raise the
+     * modem clock-enable mask without the I2C bit. */
+    OSAL_REG32(OSAL_RTC_DIG_ISO_REG) &= ~((1u << 26) | (1u << 27)); /* wifi_force_iso | bt_force_iso */
+    OSAL_REG32(OSAL_RTC_DIG_PWC_REG) &= ~((1u << 26) | (1u << 27)); /* wifi_force_pd  | bt_force_pd */
+    OSAL_REG32(OSAL_WIFI_CLK_EN_REG) |= 0x00FB9FCFu;
 }
 
-/* wifi_reset_mac, same reference: pulse MODEM_SYSCON.modem_rst_conf
- * .rst_wifimac (bit 9, reg +0x10). */
+/* wifi_reset_mac, same reference (reset_wifi_mac): pulse
+ * SYSCON_WIFI_RST_EN bit 2 (SYSTEM_WIFIMAC_RST). */
 void llgo_osal_wifi_reset_mac_impl(void) {
-    OSAL_REG32(OSAL_MODEMSYS_BASE + 0x10u) |= (1u << 9);
+    OSAL_REG32(OSAL_WIFI_RST_EN_REG) |= (1u << 2);
     for (volatile int i = 0; i < 100; i++) {
     }
-    OSAL_REG32(OSAL_MODEMSYS_BASE + 0x10u) &= ~(1u << 9);
+    OSAL_REG32(OSAL_WIFI_RST_EN_REG) &= ~(1u << 2);
 }
 
 void llgo_osal_wifi_clock_disable(void) {
-    /* Mirror of enable (esp-radio enable_wifi(false)); no refcount yet - the
-     * blob's enable/disable pairing is balanced in the paths we exercise. */
-    OSAL_REG32(OSAL_MODEMSYS_BASE + 0x14u) &= ~0x000007ffu;
-    OSAL_REG32(OSAL_MODEM_LPCON_BASE + 0x18u) &= ~(1u << 1);
+    /* esp-hal esp32c3 deinit_clocks leaves the WiFi clock mask alone (its
+     * deinit comment: the IDF disable mask is 0 on this chip). */
 }
 
 void llgo_osal_wifi_rtc_enable_iso(void) {
-    /* S31 IDF glue: empty function */
+    /* C3 IDF glue: CONFIG_MAC_BB_PD off by default; empty function */
 }
 
 void llgo_osal_wifi_rtc_disable_iso(void) {
-    /* S31 IDF glue: empty function */
+    /* C3 IDF glue: CONFIG_MAC_BB_PD off by default; empty function */
 }
 
 /* _wifi_pm_sleep_lock_acquire/release: CONFIG_PM only; stubs (IDF returns
@@ -1134,13 +1120,21 @@ static void osal_coex_timer_arm_us(void *t, uint32_t us, bool repeat) { llgo_osa
 static int osal_coex_debug_matrix_init(int event, int signal, bool rev) { (void)event; (void)signal; (void)rev; return 0; }
 static int osal_coex_xtal_freq_get(void) { return (int)rtc_clk_xtal_freq_get(); }
 
+/* Every field the C3 adapter struct declares is filled: unlike the S31
+ * blob, whose wifi init leaves coex un-armed unless the demo arms it, the
+ * C3 blob arms coex itself during esp_wifi_init and dereferences this
+ * table - any NULL slot (the S31 initializer omitted _semphr_take_from_isr
+ * and friends) is called through and dies. */
 coex_adapter_funcs_t g_coex_adapter_funcs = {
     ._version = COEX_ADAPTER_VERSION,
     ._task_yield_from_isr = osal_coex_task_yield_from_isr,
     ._semphr_create = osal_coex_semphr_create,
     ._semphr_delete = osal_coex_semphr_delete,
+    ._semphr_take_from_isr = osal_coex_semphr_take_from_isr,
+    ._semphr_give_from_isr = osal_coex_semphr_give_from_isr,
     ._semphr_take = osal_coex_semphr_take,
     ._semphr_give = osal_coex_semphr_give,
+    ._is_in_isr = osal_coex_is_in_isr,
     ._malloc_internal = osal_coex_malloc_internal,
     ._free = osal_coex_free,
     ._esp_timer_get_time = osal_coex_esp_timer_get_time,
@@ -1149,6 +1143,8 @@ coex_adapter_funcs_t g_coex_adapter_funcs = {
     ._timer_done = osal_coex_timer_done,
     ._timer_setfn = osal_coex_timer_setfn,
     ._timer_arm_us = osal_coex_timer_arm_us,
+    ._debug_matrix_init = osal_coex_debug_matrix_init,
+    ._xtal_freq_get = osal_coex_xtal_freq_get,
     ._magic = COEX_ADAPTER_MAGIC,
 };
 

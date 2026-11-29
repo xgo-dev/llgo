@@ -1,48 +1,54 @@
-/* Minimal RISC-V CLIC interrupt framework for the S31 WiFi OSAL.
+/* Minimal RISC-V interrupt framework for the C3 WiFi OSAL.
  *
- * The closed-source WiFi stack installs its own interrupts:
+ * The closed-source WiFi stack installs its own interrupts through the OSI
+ * table:
  *
- *   ic_set_interrupt_handler()   _set_intr(cpu, 120/122, num=1, prio=1)
- *                                _set_isr(1, wDev_ProcessFiq, NULL)
- *                                _ints_on(0b10)
+ *   ic_set_interrupt_handler()   _set_intr(cpu, source, num, prio)
+ *                                _set_isr(num, handler, arg)
+ *                                _ints_on(mask)
  *   ic_bb_check_noise_init()     _set_isr(9, bb_intr_handl, NULL)
  *                                _ints_on(0x200)
  *
- * (offsets/source ids verified in the P0 survey, SYMBOLS.md section 5.1).
- * This file provides just enough interrupt machinery for that to work on the
- * llgo baremetal runtime:
+ * This file provides just enough interrupt machinery for that to work on
+ * the llgo baremetal runtime:
  *
- *   - an mtvec (direct mode) trap entry that saves the caller-saved integer
- *     registers, dispatches pending CLIC interrupts to the registered
- *     handler, and chains every exception to the trap handler that was
- *     installed at boot (targets/device/esp/esp32s31.c's chained exit trap,
- *     so Go's EBREAK exits keep working);
- *   - source -> CPU-int routing through the interrupt matrix;
- *   - per-interrupt CLIC enable/priority/trigger programming;
- *   - mintthresh-based interrupt masking for the OSAL critical sections.
+ *   - an mtvec entry that saves the caller-saved integer registers,
+ *     dispatches pending interrupts to the registered handler, and chains
+ *     every exception to the trap handler installed at boot
+ *     (targets/device/esp/esp32c3.c's chained exit trap, so Go's EBREAK
+ *     exits keep working);
+ *   - source -> CPU-int routing through the interrupt matrix (via the ROM's
+ *     intr_matrix_set, which this ROM exports);
+ *   - per-interrupt priority/level programming (ROM esprv_intc_* helpers,
+ *     exported by esp32c3.rom.ld);
+ *   - critical-section masking through the memory-mapped
+ *     INTERRUPT_CORE0_CPU_INT_THRESH register - the C3 has no mintthresh
+ *     CSR (the S31 does; csrw 0x347 traps here as an illegal instruction,
+ *     measured).
+ *
+ * Unlike the S31 ROM, the C3 ROM exports no _interrupt_handler/_global_
+ * interrupt dispatch pair, so the dispatch is entirely ours: the OSI
+ * _set_isr entries land in a local table that the trap entry walks.
  *
  * ISR safety rules for everything reachable from the trap entry:
  *   - integer registers only. Our OSAL C is compiled -march=rv32imc_zicsr,
- *     so it never touches the FPU; the blob's own MAC/BB ISR bodies were
- *     verified FP-free (P0 survey, SYMBOLS.md 6.2), and the ABI keeps
- *     callee-saved registers live across our dispatch. So no FP state needs
- *     saving even though the blob is an ilp32f build.
+ *     so it never touches the FPU; the blob's MAC/BB ISR bodies are
+ *     FP-free integer code, and the ABI keeps callee-saved registers live
+ *     across our dispatch.
  *   - no scheduler access, no allocation, no blocking. The only bridge into
  *     the Go world is the ISR staging rings (see osi_osal.c): queue items
- *     staged from ISR context are drained by the task-side queue_recv, which
- *     parks in bounded slices so a pure ISR post still wakes the consumer
- *     within ~1 ms.
+ *     staged from ISR context are drained by the task-side queue_recv,
+ *     which parks in bounded slices.
  *
  * Register constants below are transcribed from the pinned IDF (ad20ded62a2):
- *   - CLIC per-interrupt control word: soc/clic_reg.h (NLBITS=3, ctrl base
- *     0x10801000, CTL[31:24] / IE[8] / IP[0] / SHV[16] / TRIG[18:17]),
- *   - CLIC global: DR_REG_CLIC_BASE=0x10800000,
- *   - interrupt matrix: DR_REG_INTR0_BASE=0x20585000, route entry
- *     *(base + 4*source) holds the target CPU interrupt in bits [5:0],
- *   - external interrupts sit at CLIC lines 16..47 (CLIC_EXT_INTR_NUM_OFFSET
- *     = 16; the blob's _set_intr numbers are 0-based CPU interrupts),
- *   - CSRs: mtvt=0x307, mintthresh=0x347, mintstatus=0xFB1 (standard CLIC
- *     layout per csr_clic.h INTTHRESH_STANDARD).
+ *   - interrupt matrix / core regs: components/soc/esp32c3/register/soc/
+ *     interrupt_core0_reg.h - DR_REG_INTERRUPT_BASE=0x600c2000,
+ *     CPU_INT_THRESH at +0x194, a 4-bit level field at bit 0 (NLBITS=4);
+ *   - the CPU interrupt lines are 1..31 (mcause carries the number the
+ *     matrix routed to, no offset);
+ *   - the trap entry also works if the core runs mtvec in vectored mode
+ *     (base|1): the entry lives behind a 64-slot jump table, so any line's
+ *     slot lands in the same dispatcher.
  */
 
 #include <stdint.h>
@@ -52,61 +58,41 @@
 #include <stddef.h>
 #include <stdbool.h>
 
-#define OSAL_CLIC_CTRL_BASE   0x10801000u
+/* C3 interrupt-core registers (pinned IDF interrupt_core0_reg.h). */
+#define OSAL_INTC_BASE        0x600C2000u
+#define OSAL_THRESH_REG       (OSAL_INTC_BASE + 0x194u)
 
-/* S31 interrupt routing goes through the ROM's intr_matrix_set (the chip's
- * matrix layout is ROM-private); no local register base is needed. */
+#define OSAL_REG32(addr) (*(volatile uint32_t *)(uintptr_t)(addr))
+
+/* Routing/attrs go through the ROM intc functions (this ROM exports the
+ * same family the S31 one does; esp32c3.rom.ld pins the addresses). */
 extern void intr_matrix_set(int cpu_no, uint32_t model_num, uint32_t intr_num);
 extern void esprv_intc_int_set_priority(uint32_t intr_num, uint32_t prio);
 extern void esprv_intc_int_set_type(uint32_t intr_num, uint32_t type);
 extern void esprv_intc_int_enable(uint32_t mask);
 extern void esprv_intc_int_disable(uint32_t mask);
-extern void intr_handler_set(uint32_t int_num, void *fn, void *arg);
-/* The ROM's common interrupt entry (dispatches the intr_handler_set table).
- * The ROM keeps it at a fixed address; its linker script exports no name,
- * so pin the address (esp32s31.rom ELF symbol _interrupt_handler). */
-#define LLGO_ROM_INTERRUPT_HANDLER 0x2f80185cu
-/* S31 CLIC mapping (verified against the ROM's intr_matrix_set and
- * esprv_intc_int_enable disassembly): peripheral source src routed to CPU
- * int num lands on CLIC line num+0x10 (matrix word 0x20585000+4*src holds
- * num+0x10), esprv_intc_int_enable(mask) toggles the IE byte of CLIC line
- * n+0x10 for each mask bit n, and the trap's mcause carries the CLIC line
- * number. Handlers are indexed by line-OSAL_INT_OFFSET (the blob's num). */
-#define OSAL_INT_OFFSET       16u
-#define OSAL_INT_COUNT        32u /* routable CPU interrupt lines */
 
-#define OSAL_REG32(addr) (*(volatile uint32_t *)(uintptr_t)(addr))
+/* CPU interrupt lines 1..31; the OSI numbers are the line numbers. */
+#define OSAL_INT_OFFSET       1u
+#define OSAL_INT_COUNT        31u
 
-/* mintthresh/mintstatus access (standard CLIC CSRs). */
+/* The C3 threshold register holds the plain 4-bit interrupt level: an
+ * interrupt whose level >= threshold is taken. */
 static inline uint32_t osal_rd_mintthresh(void) {
-    uint32_t v;
-    __asm__ volatile ("csrr %0, 0x347" : "=r"(v));
-    return v;
+    return OSAL_REG32(OSAL_THRESH_REG) & 0xFu;
 }
 static inline void osal_wr_mintthresh(uint32_t v) {
-    __asm__ volatile ("csrw 0x347, %0" :: "r"(v));
+    OSAL_REG32(OSAL_THRESH_REG) = v & 0xFu;
 }
-static inline uint32_t osal_rd_mintstatus(void) {
-    uint32_t v;
-    __asm__ volatile ("csrr %0, 0xfb1" : "=r"(v));
-    return v;
-}
-
-/* Interrupt level to CLIC threshold value (NLBITS=3: level in bits [7:5],
- * the low 5 bits are constant-1). Matches the ROM's
- * esprv_intc_int_set_threshold exactly (level<<5 | 0x1f); writing anything
- * else in the low bits leaves the line-level comparison inconsistent with
- * the vendor setup (observed as IP-pending lines never trapping). */
 static inline uint32_t osal_thresh_byte(uint32_t level) {
-    return (level << 5) | 0x1fu;
+    return level & 0xFu;
 }
 
 /* Level used by the OSAL critical section (RVHAL_EXCM_LEVEL-1 = 3): blocks
- * everything the WiFi stack can raise (both of its ints sit at priority 1).
- */
+ * everything the WiFi stack can raise (its ints sit at level 1). */
 #define OSAL_CRIT_THRESH osal_thresh_byte(3)
 /* Blocks everything (used inside the trap entry). */
-#define OSAL_ALL_THRESH 0xffu
+#define OSAL_ALL_THRESH 0xFu
 
 /* ---- handler table ---- */
 
@@ -117,50 +103,34 @@ typedef struct {
     void *arg;
 } osal_isr_entry_t;
 
-static osal_isr_entry_t s_osal_handlers[OSAL_INT_COUNT];
+static osal_isr_entry_t s_osal_handlers[OSAL_INT_COUNT + OSAL_INT_OFFSET];
 
 /* The trap handler that was in mtvec when the OSAL initialized (the device
- * C boot trap, which chains further to the ROM). Exceptions re-enter it with
- * the original register state.
- */
-/* Non-static: the naked entry's `la` targets it, and the integrated
- * assembler resolves global symbols more predictably than file-static ones
- * across the LTO boundary. */
+ * C boot trap, which chains further to the ROM). Exceptions re-enter it
+ * with the original register state. */
 uint32_t llgo_osal_prev_mtvec;
 static bool s_osal_intr_ready;
 
 /* Interrupt nesting depth: nonzero from trap entry until mret. The OSI
- * _is_from_isr reads this through llgo_osal_is_from_isr_context.
- */
+ * _is_from_isr reads this through llgo_osal_is_from_isr_context. */
 volatile uint32_t llgo_osal_isr_nest;
 
-/* Trap counters for the stall forensics: total interrupt-trap entries, the
- * most recent mcause, and a small ring of the last 8 causes. Pure counters,
- * no printing (trap-safe). */
+/* Trap counters: total entries, the most recent mcause, and a small ring
+ * of the last 8 causes. Pure counters, no printing (trap-safe). */
 volatile uint32_t llgo_osal_trap_count;
 volatile uint32_t llgo_osal_trap_last_cause;
 volatile uint32_t llgo_osal_trap_ring[8];
 volatile uint32_t llgo_osal_trap_ring_idx;
 
-/* Critical-section accounting (plain increments: readable from any context). */
+/* Critical-section accounting. */
 volatile uint32_t llgo_osal_crit_in;
 volatile uint32_t llgo_osal_crit_out;
 
-/* mtvec slot table (defined near the intc wrappers, used from intr_init). */
-static void osal_mtvec_table_init(void);
-static void osal_mtvec_pin(void);
-
-/* Yield requests made from ISR context (_task_yield_from_isr). The
- * cooperative runtime has no preemption to act on - the woken task wakes via
- * its bounded park - so this is a counter for observability, mirroring
- * espradio's yield-traffic accounting.
- */
+/* Yield requests made from ISR context (_task_yield_from_isr). Counted for
+ * observability on the cooperative runtime. */
 volatile uint32_t llgo_osal_yield_from_isr_count;
 
-/* Last-interrupt PCs: which code the wifi ISR interrupts. The fiber swap
- * window (llgoFiberSwap) is the prime suspect for the resume-to-zero
- * corruption, so the ring makes it visible whether interrupts land inside
- * it right before the fault. */
+/* Last-interrupt PCs: which code the wifi ISR interrupts. */
 #define ISR_PC_N 8
 volatile uint32_t llgo_osal_isr_pc[ISR_PC_N];
 volatile uint32_t llgo_osal_isr_pc_n;
@@ -173,15 +143,8 @@ bool llgo_osal_is_from_isr_context(void) {
     return llgo_osal_isr_nest != 0;
 }
 
-/* The C dispatcher: called from the naked entry with all caller-saved
- * integer registers saved on the trap stack. Returns the trap disposition.
- * Never returns into Go code; the handler table holds C functions only.
- */
-/* Stack dump for the NULL-call exception path: ra lives at 0(sp) at trap
- * time, caller frames above it. Print every word in the IROM window so the
- * console shows plausible return addresses. */
-/* Primary-exception report: printed before chaining to the boot trap so a
- * nested fault inside the chained handler cannot eat the evidence. */
+/* Stack dump for fault diagnosis: prints mcause/mepc/mtval/mtvec then a
+ * stack window, through the trap-safe early writer. */
 __attribute__((used)) void llgo_osal_exc_report(uintptr_t sp) {
     static const char hex[] = "0123456789abcdef";
     uint32_t mcause, mepc, mtval, mtvec;
@@ -189,13 +152,10 @@ __attribute__((used)) void llgo_osal_exc_report(uintptr_t sp) {
     __asm__ volatile("csrr %0, mepc" : "=r"(mepc));
     __asm__ volatile("csrr %0, mtval" : "=r"(mtval));
     __asm__ volatile("csrr %0, mtvec" : "=r"(mtvec));
-    /* The runtime's early writer is the only trap-safe console path (no
-     * newlib FILE, no locks): printf-family in trap context would take the
-     * stdio retarget lock the interrupted task may already hold. */
     extern void llgo_early_write(const char *s, uint32_t n);
     char b[80];
     int i = 0;
-    const char *pfx = "wifi-raw: exc mcause=";
+    const char *pfx = "wifi-raw-c3: exc mcause=";
     while (pfx[i]) { b[i] = pfx[i]; i++; }
     for (int f = 0; f < 4; f++) {
         uint32_t v = (f == 0) ? mcause : (f == 1) ? mepc : (f == 2) ? mtval : mtvec;
@@ -208,12 +168,11 @@ __attribute__((used)) void llgo_osal_exc_report(uintptr_t sp) {
     llgo_early_write(b, (uint32_t)i);
     /* llgo_early_write fills the USB-Serial/JTAG ep1 FIFO but never sets
      * wr_done (the flush lives in the runtime console path, which trap
-     * context cannot take). A sub-64-byte report therefore sits in the
-     * FIFO forever and never reaches the host - every fault looked
-     * silent. Flush explicitly. */
-    *(volatile uint32_t *)0x20391004u = 1u;
+     * context cannot take). Flush explicitly: C3 USJ ep1_conf at +0x4,
+     * wr_done = bit 0. */
+    *(volatile uint32_t *)0x60043004u = 1u;
     /* Breakpoint (cause 3) is the semihosting exit chain - let it through.
-     * Every other fault hangs here: chaining produced a second fault inside
+     * Every other fault parks here: chaining produced a second fault inside
      * the chained handler, which reset the chip and destroyed the evidence. */
     if ((mcause & 0x7fffffffu) != 3u) {
         for (;;) {
@@ -221,178 +180,9 @@ __attribute__((used)) void llgo_osal_exc_report(uintptr_t sp) {
     }
 }
 
-__attribute__((used)) void llgo_osal_exc_report_full(uintptr_t sp) {
-    static const char hex[] = "0123456789abcdef";
-    extern void llgo_early_write(const char *s, uint32_t n);
-    uint32_t mcause, mepc, mtval, mtvec;
-    __asm__ volatile("csrr %0, mcause" : "=r"(mcause));
-    __asm__ volatile("csrr %0, mepc" : "=r"(mepc));
-    __asm__ volatile("csrr %0, mtval" : "=r"(mtval));
-    __asm__ volatile("csrr %0, mtvec" : "=r"(mtvec));
-    uintptr_t *f = (uintptr_t *)sp;
-    static const char *names[32] = {
-        "sp0", "ra", "gp", "tp", "a0", "a1", "a2", "a3",
-        "a4", "a5", "a6", "a7", "t1", "t2", "s0", "s1",
-        "s2", "s3", "s4", "s5", "s6", "s7", "s8", "s9",
-        "s10", "s11", "t3", "t4", "t5", "t6", "x30", "x31",
-    };
-    char b[64];
-    int i = 0;
-    const char *p = "EXC mc=";
-    while (*p) b[i++] = *p++;
-    for (int k = 0; k < 4; k++) {
-        uint32_t v = k == 0 ? mcause : k == 1 ? mepc : k == 2 ? mtval : mtvec;
-        b[i++] = ' ';
-        for (int d = 7; d >= 0; d--) b[i++] = hex[(v >> (4 * d)) & 0xf];
-    }
-    b[i++] = '\n';
-    write(1, b, (size_t)i);
-    for (int k = 0; k < 32; k += 4) {
-        i = 0;
-        for (int j = 0; j < 4; j++) {
-            int idx = k + j;
-            const char *nm = names[idx];
-            while (*nm) b[i++] = *nm++;
-            b[i++] = '=';
-            uint32_t v = (uint32_t)f[idx];
-            for (int d = 7; d >= 0; d--) b[i++] = hex[(v >> (4 * d)) & 0xf];
-            b[i++] = ' ';
-        }
-        b[i++] = '\n';
-        write(1, b, (size_t)i);
-        }
-    /* Interrupted-context stack window: the return-address chain lives at
-     * sp0; the registers alone can carry a corrupted ra. */
-    {
-        uintptr_t sp0 = f[0];
-        uintptr_t *st = (uintptr_t *)sp0;
-        for (int k = 0; k < 96; k += 4) {
-            i = 0;
-            b[i++] = 'S';
-            b[i++] = 'T';
-            b[i++] = ' ';
-            b[i++] = hex[(k >> 8) & 0xf];
-            b[i++] = hex[(k >> 4) & 0xf];
-            b[i++] = hex[k & 0xf];
-            b[i++] = ':';
-            for (int j = 0; j < 4; j++) {
-                uint32_t v = (uint32_t)st[k + j];
-                b[i++] = ' ';
-                for (int d = 7; d >= 0; d--) b[i++] = hex[(v >> (4 * d)) & 0xf];
-            }
-            b[i++] = '\n';
-            write(1, b, (size_t)i);
-        }
-    }
-    /* Fault-time coexist dispatch state: ROM coex_hw_timer_set jumps through
-     * coexist_funcs[+0x30] and ROM coex_schm_interval_set through +0x28 (the
-     * two indirect-call sites on the scan channel-switch path). The 1 Hz
-     * stats dump misses transient NULLs, so read the table here where the
-     * machine is frozen. */
-    {
-        uintptr_t cf = *(volatile uintptr_t *)0x2f07ff9cu;
-        uintptr_t schm = *(volatile uintptr_t *)0x2f07ffa0u;
-        uintptr_t adapter = *(volatile uintptr_t *)0x2f07ff98u;
-        uintptr_t osp = *(volatile uintptr_t *)0x2f07ff44u;
-        uintptr_t nf = *(volatile uintptr_t *)0x2f07ff90u;
-        i = 0;
-        const char *t2 = "COEXF f=";
-        while (*t2) b[i++] = *t2++;
-        for (int d = 7; d >= 0; d--) b[i++] = hex[(cf >> (4 * d)) & 0xf];
-        t2 = " schm=";
-        while (*t2) b[i++] = *t2++;
-        for (int d = 7; d >= 0; d--) b[i++] = hex[(schm >> (4 * d)) & 0xf];
-        t2 = " adp=";
-        while (*t2) b[i++] = *t2++;
-        for (int d = 7; d >= 0; d--) b[i++] = hex[(adapter >> (4 * d)) & 0xf];
-        t2 = " osi=";
-        while (*t2) b[i++] = *t2++;
-        for (int d = 7; d >= 0; d--) b[i++] = hex[(osp >> (4 * d)) & 0xf];
-        if (osp >= 0x2f000000u && osp < 0x2f080000u) {
-            t2 = " [4]=";
-            while (*t2) b[i++] = *t2++;
-            uint32_t v4 = *(volatile uint32_t *)(osp + 0x4);
-            for (int d = 7; d >= 0; d--) b[i++] = hex[(v4 >> (4 * d)) & 0xf];
-            t2 = " [134]=";
-            while (*t2) b[i++] = *t2++;
-            uint32_t v13 = *(volatile uint32_t *)(osp + 0x134);
-            for (int d = 7; d >= 0; d--) b[i++] = hex[(v13 >> (4 * d)) & 0xf];
-        }
-        t2 = " n802=";
-        while (*t2) b[i++] = *t2++;
-        for (int d = 7; d >= 0; d--) b[i++] = hex[(nf >> (4 * d)) & 0xf];
-        b[i++] = '\n';
-        write(1, b, (size_t)i);
-        if (nf >= 0x2f000000u && nf < 0x2f080000u) {
-            volatile uint32_t *nw = (volatile uint32_t *)nf;
-            for (int k = 0x80; k < 0x150; k += 16) {
-                i = 0;
-                b[i++] = 'N'; b[i++] = 'F'; b[i++] = ' ';
-                b[i++] = hex[(k >> 8) & 0xf]; b[i++] = hex[(k >> 4) & 0xf]; b[i++] = hex[k & 0xf]; b[i++] = ':';
-                for (int j = 0; j < 4; j++) {
-                    uint32_t v = nw[(k + j * 4) / 4];
-                    b[i++] = ' ';
-                    for (int d = 7; d >= 0; d--) b[i++] = hex[(v >> (4 * d)) & 0xf];
-                }
-                b[i++] = '\n';
-                write(1, b, (size_t)i);
-            }
-        }
-        if (cf >= 0x2f000000u && cf < 0x2f080000u) {
-            volatile uint32_t *w = (volatile uint32_t *)cf;
-            for (int k = 0; k < 16; k += 4) {
-                i = 0;
-                b[i++] = 'C'; b[i++] = 'F'; b[i++] = ' ';
-                b[i++] = hex[(k >> 4) & 0xf]; b[i++] = hex[k & 0xf]; b[i++] = ':';
-                for (int j = 0; j < 4; j++) {
-                    uint32_t v = w[k + j];
-                    b[i++] = ' ';
-                    for (int d = 7; d >= 0; d--) b[i++] = hex[(v >> (4 * d)) & 0xf];
-                }
-                b[i++] = '\n';
-                write(1, b, (size_t)i);
-            }
-        }
-    }
-    for (;;) {
-    }
-}
-
-__attribute__((used)) void llgo_osal_nullcall_report(uintptr_t sp) {
-    char b[80];
-    int n = snprintf(b, sizeof b, "wifi-raw: NULL-call trap; stack=%x\n",
-                     (unsigned)sp);
-    write(1, b, (size_t)n);
-    for (int i = 0; i < 64; i++) {
-        uintptr_t v = ((uintptr_t *)sp)[i];
-        if (v >= 0x40000000u && v < 0x40100000u && (v & 1) == 0) {
-            n = snprintf(b, sizeof b, "wifi-raw:  sp[%d]=%x\n", i, (unsigned)v);
-            write(1, b, (size_t)n);
-        }
-    }
-    /* The blob dispatches through RAM pointer slots (coexist_funcs at
-     * 0x2f07ff9c, coex_env_ptr at 0x2f07ffa8); print them at fault time -
-     * their values late in a reboot cycle are not what the faulting boot
-     * saw. */
-    {
-        uintptr_t *cf = (uintptr_t *)0x2f07ff9cu;
-        uintptr_t *ce = (uintptr_t *)0x2f07ffa8u;
-        uintptr_t *schm = (uintptr_t *)0x2f07ffa0u;
-        uintptr_t *f_b0 = (uintptr_t *)0x2f07ffb0u;
-        n = snprintf(b, sizeof b,
-                     "wifi-raw: cf[0]=%x schm=%x env=%x ffb0=%x,%x,%x "
-                     "isp=%x\n",
-                     (unsigned)cf[0], (unsigned)*schm, (unsigned)*ce,
-                     (unsigned)f_b0[0], (unsigned)f_b0[1], (unsigned)f_b0[2],
-                     (unsigned)(sp + 0x40));
-        write(1, b, (size_t)n);
-    }
-}
-
 __attribute__((used)) void llgo_osal_trap_dispatch(uint32_t mcause) {
     if ((int32_t)mcause >= 0) {
-        /* Exception: chain to the boot trap handler (preserves the EBREAK
-         * exit path). The naked entry jumps there instead of returning. */
+        /* Exception: the naked entry chains to the boot trap instead. */
         return;
     }
     uint32_t line = mcause & 0x7fffffffu;
@@ -407,19 +197,19 @@ __attribute__((used)) void llgo_osal_trap_dispatch(uint32_t mcause) {
             e.fn(e.arg);
             llgo_osal_isr_nest--;
         } else {
-            /* Spurious or unhandled: leave the handler unset state visible
-             * in a register-visible way instead of hanging silently. */
+            /* Spurious or unhandled: make the state register-visible. */
             llgo_osal_yield_from_isr_count += 0x10000;
         }
     }
 }
 
-/* Naked trap entry: mtvec (direct mode) lands here.
+/* Naked trap entry: mtvec lands here (direct mode, or any vectored slot -
+ * see the jump table below).
  *
  * Frame: ra + a0-a7 + t0-t6 (16 words, 64 bytes) above the interrupted sp;
  * everything else is callee-saved by contract. Exceptions jump through to
- * llgo_osal_prev_mtvec with registers restored; interrupts dispatch in C and
- * mret back.
+ * llgo_osal_prev_mtvec with registers restored; interrupts dispatch in C
+ * and mret back.
  */
 __attribute__((naked, aligned(64))) void llgo_osal_trap_entry(void) {
     __asm__ volatile(
@@ -443,9 +233,6 @@ __attribute__((naked, aligned(64))) void llgo_osal_trap_entry(void) {
         "sw t5, 56(sp)\n"
         "sw t6, 60(sp)\n"
         "csrr a0, mcause\n"
-        /* mcause bit31 set (negative) = interrupt: falls through to the
-         * dispatch; bit31 clear (>= 0) = exception: chains to the boot trap
-         * at label 2. */
         "bgez a0, 3f\n"
         "call llgo_osal_trap_dispatch\n"
         /* interrupt path: full restore, mret */
@@ -468,15 +255,7 @@ __attribute__((naked, aligned(64))) void llgo_osal_trap_entry(void) {
         "addi sp, sp, 64\n"
         "mret\n"
         /* exception path: chain to the boot trap with registers restored.
-         * The chain target rides in t0, loaded after every other restore
-         * (the boot trap never resumes the interrupted frame, so the
-         * original t0 does not need to survive). */
-        /* NULL-call: jump to address 0 (unregistered callback). Print the
-         * return-address candidates off the current stack and hang instead
-         * of chaining: the boot trap would double-fault into the ROM lockup
-         * loop and the caller chain would be lost. a5 still holds mcause
-         * here (bit31 clear = exception), mepc being 0 means the faulting
-         * PC itself is the NULL target. */
+         * The chain target rides in t0, loaded after every other restore. */
         "3: csrr a5, mepc\n"
         "   bnez a5, 2f\n"
         "   mv a0, sp\n"
@@ -507,273 +286,32 @@ __attribute__((naked, aligned(64))) void llgo_osal_trap_entry(void) {
     );
 }
 
-/* OSAL initialization: install our trap and enable global interrupts.
- * Called once before any WiFi init (Go side), after which the CLIC, matrix
- * and handler table drive the blob's interrupt setup.
- */
-/* 64B-aligned: the CLIC mtvt base is WARL-truncated on real hardware
- * (emu tolerates any value), matching the IDF freertos port mtvt table. */
-static uint32_t s_osal_mtvt_table[OSAL_INT_COUNT + OSAL_INT_OFFSET]
-    __attribute__((aligned(64)));
-
-/* Vectored-entry port wrapper (the FreeRTOS CLIC-port equivalent).
- *
- * The ROM's _interrupt_handler/_interrupt_exit pair assumes the mtvt entry
- * is a FreeRTOS-shaped wrapper that (a) has saved the full register file in
- * a 0x90-byte frame on the interrupted stack, (b) stored the interrupted sp
- * at frame+0x8 (the ROM exit does `lw sp, 0x8(sp)`), and (c) hands back
- * control by having the registered ISR's plain `ret` land in a known exit
- * path (the ROM table dispatch does `jr fn` without setting ra). Filling
- * mtvt[] with the ROM handler directly - the previous shape - left frame
- * +0x8 holding task-stack garbage, and the exit swapped sp to that garbage;
- * the interrupted code then resumed on a corrupted stack, which is exactly
- * the intermittent s3=0x28 crash inside scan_parse_beacon's frame chain.
- *
- * This wrapper is self-contained: it saves x1-x31 plus mepc/mstatus,
- * dispatches through the ROM's intr_handler_set table (same shape the blob
- * registered against), and restores everything before mret. It runs on the
- * interrupted goroutine's stack (Go fiber stacks are 16 KiB or larger; the
- * FreeRTOS separate ISR stack is a memory-footprint optimization we skip).
- */
-__attribute__((naked, aligned(64))) void llgo_osal_isr_port_entry(void) {
-    __asm__ volatile(
-        ".option push\n"
-        ".option norvc\n"
-        "addi sp, sp, -0x90\n"
-        "sw ra, 0x4(sp)\n"
-        "sw t0, 0x14(sp)\n"
-        "sw t1, 0x18(sp)\n"
-        "sw t2, 0x1c(sp)\n"
-        "sw s0, 0x20(sp)\n"
-        "sw s1, 0x24(sp)\n"
-        "sw a0, 0x28(sp)\n"
-        "sw a1, 0x2c(sp)\n"
-        "sw a2, 0x30(sp)\n"
-        "sw a3, 0x34(sp)\n"
-        "sw a4, 0x38(sp)\n"
-        "sw a5, 0x3c(sp)\n"
-        "sw a6, 0x40(sp)\n"
-        "sw a7, 0x44(sp)\n"
-        "sw s2, 0x48(sp)\n"
-        "sw s3, 0x4c(sp)\n"
-        "sw s4, 0x50(sp)\n"
-        "sw s5, 0x54(sp)\n"
-        "sw s6, 0x58(sp)\n"
-        "sw s7, 0x5c(sp)\n"
-        "sw s8, 0x60(sp)\n"
-        "sw s9, 0x64(sp)\n"
-        "sw s10, 0x68(sp)\n"
-        "sw s11, 0x6c(sp)\n"
-        "sw t3, 0x70(sp)\n"
-        "sw t4, 0x74(sp)\n"
-        "sw t5, 0x78(sp)\n"
-        "sw t6, 0x7c(sp)\n"
-        "sw gp, 0xc(sp)\n"
-        "sw tp, 0x10(sp)\n"
-        /* interrupted sp = frame base + 0x90 (kept in the ROM layout slot). */
-        "addi t0, sp, 0x90\n"
-        "sw t0, 0x8(sp)\n"
-        /* mepc/mstatus ride the free slots 0x80/0x84. */
-        "csrr t0, mepc\n"
-        "sw t0, 0x80(sp)\n"
-        "csrr t0, mstatus\n"
-        "sw t0, 0x84(sp)\n"
-        /* Dispatch with a0 = the raw CLIC line number. The ROM dispatch body
-         * subtracts its own 16-line offset; we only strip the mcause
-         * interrupt bit and any extended cause bits. */
-        "csrr a0, mepc\n"
-        "call llgo_osal_isr_note\n"
-        "csrr a0, mcause\n"
-        /* Synchronous exception reaching the vectored entry: the emu's CLIC
-         * mode-3 model vectors exceptions through mtvt[0] as well, so the
-         * ISR entry receives them with mcause bit31 clear. Route them to
-         * the exception reporter instead of treating the cause as a line
-         * number (an exception dispatched as line 1 with the ROM handler
-         * table produced exactly the mid-instruction jumps we chased). */
-        "bltz a0, 5f\n"
-        "   addi sp, sp, -0x40\n"
-        "   sw a0, 0x0(sp)\n"
-        "   sw ra, 0x4(sp)\n"
-        "   call llgo_osal_exc_report\n"
-        "5:\n"
-        "li t0, 0x7ff\n"
-        "and a0, a0, t0\n"
-        /* Call the ROM _global_interrupt_handler (0x2f80193e) - not exported
-         * by the rom ld fragments, so hand-encode the call. */
-        "lui t2, 0x2f802\n"
-        "addi t2, t2, -0x6c2\n"
-        "jalr ra, 0(t2)\n"
-        /* Restore in reverse. mstatus/mepc first while sp is still ours. */
-        "lw t0, 0x84(sp)\n"
-        "csrw mstatus, t0\n"
-        "lw t0, 0x80(sp)\n"
-        "csrw mepc, t0\n"
-        "lw ra, 0x4(sp)\n"
-        "lw t0, 0x14(sp)\n"
-        "lw t1, 0x18(sp)\n"
-        "lw t2, 0x1c(sp)\n"
-        "lw s0, 0x20(sp)\n"
-        "lw s1, 0x24(sp)\n"
-        "lw a0, 0x28(sp)\n"
-        "lw a1, 0x2c(sp)\n"
-        "lw a2, 0x30(sp)\n"
-        "lw a3, 0x34(sp)\n"
-        "lw a4, 0x38(sp)\n"
-        "lw a5, 0x3c(sp)\n"
-        "lw a6, 0x40(sp)\n"
-        "lw a7, 0x44(sp)\n"
-        "lw s2, 0x48(sp)\n"
-        "lw s3, 0x4c(sp)\n"
-        "lw s4, 0x50(sp)\n"
-        "lw s5, 0x54(sp)\n"
-        "lw s6, 0x58(sp)\n"
-        "lw s7, 0x5c(sp)\n"
-        "lw s8, 0x60(sp)\n"
-        "lw s9, 0x64(sp)\n"
-        "lw s10, 0x68(sp)\n"
-        "lw s11, 0x6c(sp)\n"
-        "lw t3, 0x70(sp)\n"
-        "lw t4, 0x74(sp)\n"
-        "lw t5, 0x78(sp)\n"
-        "lw t6, 0x7c(sp)\n"
-        "lw gp, 0xc(sp)\n"
-        "lw tp, 0x10(sp)\n"
-        "lw sp, 0x8(sp)\n"
-        "mret\n"
-        ".option pop\n");
-}
-
-/* The ROM's dispatch body is not exported through the rom ld fragments;
- * pin it like LLGO_ROM_INTERRUPT_HANDLER. */
-#define LLGO_ROM_GLOBAL_HANDLER 0x2f80193eu
-
-void llgo_osal_intr_init(void) {
-    /* The wifi lines run through the ROM's vectored interrupt framework,
-     * mirrored from the working IDF firmware: the lines carry SHV=1, so the
-     * CPU vectors through mtvt[line] into our port wrapper
-     * (llgo_osal_isr_port_entry), which saves the full register file and
-     * dispatches through the ROM intr_handler_set table with the registered
-     * arg in a0.
-     * The OSAL's own mtvec trap stays for the synchronous exception chain
-     * (EBREAK exit) only - it is installed by the device boot constructor
-     * and is not touched here. */
-    s_osal_intr_ready = true;
-    for (uint32_t i = 0; i < OSAL_INT_COUNT + OSAL_INT_OFFSET; i++) {
-        s_osal_mtvt_table[i] = (uint32_t)(uintptr_t)llgo_osal_isr_port_entry;
+/* NULL-call diagnosis: the blob dispatched through an unregistered pointer
+ * slot. Print the return-address candidates off the current stack, then the
+ * ROM-slot values that late-boot dumps cannot show. */
+__attribute__((used)) void llgo_osal_nullcall_report(uintptr_t sp) {
+    char b[80];
+    int n = snprintf(b, sizeof b, "wifi-raw-c3: NULL-call trap; stack=%x\n",
+                     (unsigned)sp);
+    write(1, b, (size_t)n);
+    for (int i = 0; i < 64; i++) {
+        uintptr_t v = ((uintptr_t *)sp)[i];
+        if (v >= 0x42000000u && v < 0x42090000u && (v & 1) == 0) {
+            n = snprintf(b, sizeof b, "wifi-raw-c3:  sp[%d]=%x\n", i, (unsigned)v);
+            write(1, b, (size_t)n);
+        }
     }
-    __asm__ volatile ("csrw 0x307, %0" :: "r"(&s_osal_mtvt_table[0]));
-    osal_mtvec_table_init();
-    osal_mtvec_pin();
-    /* Install the OSAL mtvec entry for synchronous exceptions. Nothing else
-     * ever pointed mtvec at the OSAL entry (the device boot constructor only
-     * provides the early boot vectors), so every exception chained straight
-     * into llgo_early_trap_common, whose report path itself faulted and
-     * swallowed the primary fault. Save the old base for the EBREAK chain,
-     * keep direct mode (bit0 = 0). */
-    uint32_t prev_mtvec;
-    __asm__ volatile ("csrr %0, mtvec" : "=r"(prev_mtvec));
-    llgo_osal_prev_mtvec = prev_mtvec & ~1u;
-    __asm__ volatile ("csrw mtvec, %0" :: "r"((uintptr_t)&llgo_osal_trap_entry));
-    osal_wr_mintthresh(osal_thresh_byte(0)); /* admit all levels */
-    uint32_t mstatus;
-    __asm__ volatile ("csrr %0, mstatus" : "=r"(mstatus));
-    __asm__ volatile ("csrs mstatus, %0" :: "r"(1u << 3)); /* MIE */
 }
 
-/* Re-assert the OSAL exception vector. The blob's init path calls
- * esp_disable_hp_wdt, a ROM helper that re-points mtvec at the ROM's
- * vectored table (observed: mtvec=0x40023c03 after esp_wifi_init); that
- * handler has no working exception protocol on this firmware, so faults
- * after the blob init must come back through llgo_osal_trap_entry. Call
- * this once the blob init is done. */
-void llgo_osal_mtvec_reinstall(void) {
-    osal_mtvec_table_init(); /* slot contents are build-stable; re-arm cheap */
-    osal_mtvec_pin();
-}
-
-/* ---- the OSI interrupt entries ---- */
-
-/* _set_intr(cpu_no, intr_source, intr_num, intr_prio): route a peripheral
- * source to a CPU interrupt line and program its CLIC attributes.
- * Level-triggered (the blob's ints are level), priority 1 for both WiFi
- * lines (IDF adapter uses LEVEL type + the passed prio).
- */
-void llgo_osal_set_intr(int32_t cpu_no, uint32_t intr_source, uint32_t intr_num, int32_t intr_prio) {
-    (void)cpu_no; /* single-hart scheduler; the matrix write targets core 0 */
-    if (intr_num >= OSAL_INT_COUNT) {
-        return;
-    }
-    /* route + attrs through the ROM intc functions (the vendor semantics:
-     * matrix word = num+0x10, CLIC line = num+0x10, priority in the top
-     * byte as level<<5|0x1f, type LEVEL as the vendor's set_type variant
-     * leaves it). */
-    intr_matrix_set(0, intr_source, intr_num);
-    esprv_intc_int_set_priority(intr_num, intr_prio & 7u);
-    esprv_intc_int_set_type(intr_num, 1u /* INTR_TYPE_LEVEL */);
-    /* the vendor firmware runs its lines vectored (CLICINTCTL bit16 = SHV,
-     * verified in its idle-state dump); mirror it, else the pending line
-     * waits on a direct-mode mtvec that never services interrupts. */
-    uint32_t ctrl = OSAL_REG32(OSAL_CLIC_CTRL_BASE + 4u * (intr_num + OSAL_INT_OFFSET));
-    ctrl |= (1u << 16);
-    OSAL_REG32(OSAL_CLIC_CTRL_BASE + 4u * (intr_num + OSAL_INT_OFFSET)) = ctrl;
-    s_osal_handlers[intr_num].fn = 0;
-    s_osal_handlers[intr_num].arg = 0;
-}
-
-/* _clear_intr: the S31 IDF adapter is an empty function (the matrix keeps
- * its routing; the source deasserts when the peripheral is quiet). Kept as
- * a real (no-op) entry so a stray call stays harmless.
- */
-void llgo_osal_clear_intr(uint32_t intr_source, uint32_t intr_num) {
-    (void)intr_source;
-    (void)intr_num;
-}
-
-/* _set_isr(n, f, arg): register the handler for CPU interrupt n. */
-/* ROM-frame dispatch: _global_interrupt_handler calls fn(arg) straight from
- * the intr_handler_set table, outside any OSAL bookkeeping. The thunk keeps
- * the OSAL is-from-isr contract (the blob's ISR bodies branch on it). */
-typedef struct {
-    osal_isr_fn fn;
-    void *arg;
-} osal_isr_slot_t;
-static osal_isr_slot_t s_rom_slots[OSAL_INT_COUNT];
-
-static void osal_rom_isr_thunk(void *p) {
-    osal_isr_slot_t *slot = (osal_isr_slot_t *)p;
-    llgo_osal_trap_count++;
-    llgo_osal_isr_nest++;
-    slot->fn(slot->arg);
-    llgo_osal_isr_nest--;
-}
-
-void llgo_osal_set_isr(int32_t n, void *f, void *arg) {
-    if (n < 0 || (uint32_t)n >= OSAL_INT_COUNT) {
-        return;
-    }
-    s_rom_slots[n].fn = (osal_isr_fn)f;
-    s_rom_slots[n].arg = arg;
-    intr_handler_set((uint32_t)n, (void *)osal_rom_isr_thunk, &s_rom_slots[n]);
-    s_osal_handlers[n].fn = 0;
-    s_osal_handlers[n].arg = 0;
-}
-
-/* _ints_on/_ints_off(mask): CLIC per-line IE bits, mask indexed by CPU int
- * number (the blob passes 0b10 for int#1 and 0x200 for int#9).
- */
-/* The ROM intc helpers (esprv_intc_*) re-point mtvec at their own vectored
- * base on the side (observed: mtvec=...|3 after start-time ints_on). The
- * OSAL exception entry must stay installed, so re-assert it after every
- * ROM intc call. No prev save: llgo_osal_prev_mtvec keeps the boot trap
- * for the semihosting exit chain. */
-/* mtvec lands here in vectored mode: the core WARL-truncates the base to
- * 64-byte alignment and forces the mode bits (reads come back as base|3),
- * so a naked entry address cannot be installed directly - the truncated
- * base pointed into the middle of an instruction and every exception
- * became an illegal-instruction loop. Instead install a slot table: one
- * 4-byte "j llgo_osal_trap_entry" per slot, every slot identical, so any
- * base/line the core picks lands in the shared entry. */
-__attribute__((aligned(256))) static uint32_t s_mtvec_slots[64];
+/* mtvec slot table: one "j llgo_osal_trap_entry" per slot. The emu's core
+ * forces mtvec into vectored mode (reads come back base|1), so line N
+ * enters at table+4*N - every slot holds the same jump into the shared
+ * naked entry, so any base truncation still lands on a valid slot. The
+ * table must live in the FLASH text window (a .bss copy would fault: the
+ * jal cannot span from the data-window SRAM to the flash window, and the
+ * data bus side of the SRAM is not fetchable at all - measured mcause=1
+ * loop). The linker script routes .mtvec_slots at the head of .text. */
+__attribute__((used, section(".mtvec_slots"))) static uint32_t s_mtvec_slots[256];
 
 static uint32_t osal_j_encoding(intptr_t off) {
     uint32_t imm = (uint32_t)off;
@@ -792,44 +330,87 @@ static void osal_mtvec_table_init(void) {
     }
 }
 
-void llgo_osal_mtvec_pin_pub(void);
-void llgo_osal_mtvec_pin_pub(void) { osal_mtvec_pin(); }
+void llgo_osal_mtvec_reinstall(void) {
+    osal_mtvec_table_init(); /* slot contents are build-stable; re-arm cheap */
+    __asm__ volatile ("csrw mtvec, %0" :: "r"((uintptr_t)&s_mtvec_slots[0]));
+}
 
-static void osal_mtvec_pin(void) {
-    /* The runtime's early-vector table is the only exception vector that
-     * this core serves (64-byte-aligned VMA in the XIP window). Our own
-     * entries latch a truncated base because the linker cannot give their
-     * section a 64-aligned VMA under the image's VMA==file-offset rule, so
-     * the runtime table - whose fault report prints mcause/mepc/s0/sp and
-     * a stack-frame scan - is what we rely on for diagnosis. */
-    extern void llgo_osal_exc_entry(void);
-    extern void s_exc_entry_end(void);
-    static uint8_t s_vec[256] __attribute__((aligned(64)));
-    size_t n = (uintptr_t)&s_exc_entry_end - (uintptr_t)&llgo_osal_exc_entry;
-    if (n > sizeof(s_vec)) {
-        n = sizeof(s_vec);
+/* Debug hooks kept for the wifi_api probes (exc selftest, scan-start pin). */
+void llgo_osal_mtvec_pin_pub(void);
+void llgo_osal_mtvec_pin_pub(void) {
+    llgo_osal_mtvec_reinstall();
+}
+
+
+
+/* OSAL initialization: install our trap and enable global interrupts.
+ * Called once before any WiFi init (Go side), after which the matrix and
+ * handler table drive the blob's interrupt setup. */
+void llgo_osal_intr_init(void) {
+    s_osal_intr_ready = true;
+    llgo_osal_mtvec_reinstall();
+    uint32_t prev_mtvec;
+    __asm__ volatile ("csrr %0, mtvec" : "=r"(prev_mtvec));
+    llgo_osal_prev_mtvec = prev_mtvec & ~3u;
+    osal_wr_mintthresh(osal_thresh_byte(0)); /* admit all levels */
+    uint32_t mstatus;
+    __asm__ volatile ("csrr %0, mstatus" : "=r"(mstatus));
+    __asm__ volatile ("csrs mstatus, %0" :: "r"(1u << 3)); /* MIE */
+}
+
+/* ---- the OSI interrupt entries ---- */
+
+/* _set_intr(cpu_no, intr_source, intr_num, intr_prio): route a peripheral
+ * source to a CPU interrupt line and program its attributes. Level
+ * triggered (the blob's ints are level), priority 1 for both WiFi lines
+ * (IDF adapter uses LEVEL type + the passed prio). The C3's CPU lines are
+ * 1..31 and mcause carries the line number directly - no S31-style +0x10
+ * matrix offset. */
+void llgo_osal_set_intr(int32_t cpu_no, uint32_t intr_source, uint32_t intr_num, int32_t intr_prio) {
+    (void)cpu_no; /* single-hart scheduler; the matrix write targets core 0 */
+    if (intr_num < OSAL_INT_OFFSET || intr_num >= OSAL_INT_OFFSET + OSAL_INT_COUNT) {
+        return;
     }
-    memcpy(s_vec, (const void *)&llgo_osal_exc_entry, n);
-    __asm__ volatile ("csrw mtvec, %0" :: "r"((uintptr_t)&s_vec[0]));
+    intr_matrix_set(0, intr_source, intr_num);
+    esprv_intc_int_set_priority(intr_num, intr_prio & 7u);
+    esprv_intc_int_set_type(intr_num, 1u /* INTR_TYPE_LEVEL */);
+    s_osal_handlers[intr_num - OSAL_INT_OFFSET].fn = 0;
+    s_osal_handlers[intr_num - OSAL_INT_OFFSET].arg = 0;
+}
+
+/* _set_isr(n, f, arg): register the handler for CPU interrupt n. Dispatch
+ * is ours (the C3 ROM exports no handler table), so the naked entry's
+ * dispatcher calls fn(arg) with the OSAL is-from-isr contract held. */
+void llgo_osal_set_isr(int32_t n, void *f, void *arg) {
+    if (n < OSAL_INT_OFFSET || n >= OSAL_INT_OFFSET + OSAL_INT_COUNT) {
+        return;
+    }
+    s_osal_handlers[n - OSAL_INT_OFFSET].fn = (osal_isr_fn)f;
+    s_osal_handlers[n - OSAL_INT_OFFSET].arg = arg;
+}
+
+/* _clear_intr: the C3 IDF adapter is an empty function (the matrix keeps
+ * its routing; the source deasserts when the peripheral is quiet). Kept as
+ * a real (no-op) entry so a stray call stays harmless. */
+void llgo_osal_clear_intr(uint32_t intr_source, uint32_t intr_num) {
+    (void)intr_source;
+    (void)intr_num;
 }
 
 void llgo_osal_ints_on(uint32_t mask) {
     esprv_intc_int_enable(mask);
-    osal_mtvec_pin();
 }
 
 void llgo_osal_ints_off(uint32_t mask) {
     esprv_intc_int_disable(mask);
-    osal_mtvec_pin();
 }
 
 /* _wifi_int_disable/_wifi_int_restore: the critical section pair. Single
- * hart: mask via mintthresh instead of a spinlock (RIOT's freertos layer
- * does the same). Returns the previous threshold as the restore token.
- * Task-context entries also bump the Go-side yield-suppression counter so a
+ * hart: mask via the memory-mapped CPU_INT_THRESH register instead of a
+ * spinlock. Returns the previous threshold as the restore token. Task-
+ * context entries also bump the Go-side yield-suppression counter so a
  * blocking call inside the region fails loudly instead of deadlocking
- * (espradio's yieldSuppressed rule).
- */
+ * (espradio's yieldSuppressed rule). */
 uint32_t llgo_osal_wifi_int_disable(void *wifi_int_mux) {
     (void)wifi_int_mux;
     llgo_osal_crit_in++;
@@ -853,12 +434,10 @@ void llgo_osal_wifi_int_restore(void *wifi_int_mux, uint32_t prev) {
 }
 
 /* _spin_lock_create/delete: single hart - the lock is implicit in the
- * mintthresh masking above. The blob stores the handle in its ROM slot
+ * threshold masking above. The blob stores the handle in its ROM slot
  * (g_intr_lock_mux) and pairs disable/restore with it; a non-null cookie is
- * all it needs.
- */
+ * all it needs. */
 void *llgo_osal_spin_lock_create(void) {
-    /* non-null cookie; the blob only stores and pairs it */
     return (void *)(uintptr_t)0x51a1;
 }
 
@@ -867,75 +446,8 @@ void llgo_osal_spin_lock_delete(void *lock) {
 }
 
 /* _task_yield_from_isr: request a context switch from ISR context. Nothing
- * to switch on a cooperative runtime (the consumer wakes through its bounded
- * park); counted for observability.
- */
+ * to switch on a cooperative runtime (the consumer wakes through its
+ * bounded park); counted for observability. */
 void llgo_osal_task_yield_from_isr(void) {
     llgo_osal_yield_from_isr_count++;
 }
-
-/* ---- exception-only entry (full register report) ---------------------
- * The emu WARL-truncates mtvec's base to 64 bytes and forces the mode
- * bits; a C-declared naked function was not actually 64-aligned, so the
- * truncated base landed mid-instruction and exceptions never reached our
- * reporter. This entry is defined in assembly with .balign 64 so the
- * latched base is exact, and it switches to a dedicated stack before
- * storing anything (the interrupted sp can itself be the corrupted value
- * that caused the fault). It reports every register and hangs; interrupts
- * keep using the mtvt table and are unaffected.
- */
-uint8_t s_exc_stack[1024] __attribute__((aligned(16)));
-
-/* Position-independent-copy-safe exception entry: absolute addressing
- * only, so init can memcpy these bytes into a 64-byte-aligned RAM buffer
- * (the core truncates mtvec's base to 64 and the linker cannot give the
- * flash section such a VMA under the image's VMA==file-offset rule). */
-__asm__(
-".section .text.osal_exc_entry,\"ax\",@progbits\n"
-".balign 4\n"
-".global llgo_osal_exc_entry\n"
-".global s_exc_entry_end\n"
-"llgo_osal_exc_entry:\n"
-"    mv   t0, sp\n"
-"    lui  t1, %hi(s_exc_stack)\n"
-"    addi t1, t1, %lo(s_exc_stack)\n"
-"    li   t2, 960\n"
-"    add  sp, t1, t2\n"
-"    sw   t0, 0(sp)\n"
-"    sw   ra, 4(sp)\n"
-"    sw   gp, 8(sp)\n"
-"    sw   tp, 12(sp)\n"
-"    sw   a0, 16(sp)\n"
-"    sw   a1, 20(sp)\n"
-"    sw   a2, 24(sp)\n"
-"    sw   a3, 28(sp)\n"
-"    sw   a4, 32(sp)\n"
-"    sw   a5, 36(sp)\n"
-"    sw   a6, 40(sp)\n"
-"    sw   a7, 44(sp)\n"
-"    sw   t1, 48(sp)\n"
-"    sw   t2, 52(sp)\n"
-"    sw   s0, 56(sp)\n"
-"    sw   s1, 60(sp)\n"
-"    sw   s2, 64(sp)\n"
-"    sw   s3, 68(sp)\n"
-"    sw   s4, 72(sp)\n"
-"    sw   s5, 76(sp)\n"
-"    sw   s6, 80(sp)\n"
-"    sw   s7, 84(sp)\n"
-"    sw   s8, 88(sp)\n"
-"    sw   s9, 92(sp)\n"
-"    sw   s10, 96(sp)\n"
-"    sw   s11, 100(sp)\n"
-"    sw   t3, 104(sp)\n"
-"    sw   t4, 108(sp)\n"
-"    sw   t5, 112(sp)\n"
-"    sw   t6, 116(sp)\n"
-"    mv   a0, sp\n"
-"    lui  t1, %hi(llgo_osal_exc_report_full)\n"
-"    addi t1, t1, %lo(llgo_osal_exc_report_full)\n"
-"    jalr ra, 0(t1)\n"
-"1:  j 1b\n"
-"s_exc_entry_end:\n"
-);
-

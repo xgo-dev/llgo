@@ -90,6 +90,11 @@ SECTIONS
      16-byte requirement. */
   .text 0x42000000 + _text_off : SUBALIGN(4)
   {
+    /* The mtvec slot table rides the head of .text: the emu forces mtvec
+       into vectored mode, so every line enters through this table, and the
+       slots' jal targets are only reachable from the flash window (see
+       osal_intr.c). */
+    KEEP(*(.mtvec_slots))
     KEEP(*(.text._start))
     KEEP (*(SORT_NONE(.init)))
     *(.text .stub .text.* .gnu.linkonce.t.*)
