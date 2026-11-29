@@ -23,12 +23,20 @@ import (
 	"testing"
 
 	"github.com/goplus/gogen/packages"
+	"github.com/xgo-dev/llgo/internal/optlevel"
 	"github.com/xgo-dev/llvm"
 )
 
+func wbCallPrefix(prog Program, preserveMost bool) string {
+	if preserveMost && prog.wbUsesPreserveMost() {
+		return "call preserve_mostcc void @"
+	}
+	return "call void @"
+}
+
 func TestWriteBarrierLowering(t *testing.T) {
 	t.Run("enabled_heap_and_global_stores", func(t *testing.T) {
-		prog := NewProgram(nil)
+		prog := NewProgram(&Target{OptLevel: optlevel.O2})
 		prog.EnableWriteBarrier(true)
 		if !prog.WriteBarrierEnabled() {
 			t.Fatal("expected WriteBarrierEnabled() == true")
@@ -66,17 +74,21 @@ func TestWriteBarrierLowering(t *testing.T) {
 		b.Return()
 		b.EndBuild()
 
+		if err := llvm.VerifyModule(pkg.Module(), llvm.ReturnStatusAction); err != nil {
+			t.Fatalf("invalid LLVM IR: %v", err)
+		}
 		ir := pkg.Module().String()
+		pmCall := wbCallPrefix(prog, true)
 		if !strings.Contains(ir, "@hgc_tls_state = external thread_local global { i32, i32 }, align 4") {
 			t.Fatalf("expected thread_local @hgc_tls_state in IR:\n%s", ir)
 		}
 		if !strings.Contains(ir, "@hgc_wb_enabled") {
 			t.Fatalf("expected @hgc_wb_enabled in IR:\n%s", ir)
 		}
-		if got := strings.Count(ir, "call void @llgo_hgc_wb_ptr("); got != 2 {
+		if got := strings.Count(ir, pmCall+"llgo_hgc_wb_ptr("); got != 2 {
 			t.Fatalf("expected 2 @llgo_hgc_wb_ptr calls (ptr + pair, skipping scalar & alloca), got %d:\n%s", got, ir)
 		}
-		if got := strings.Count(ir, "call void @llgo_hgc_wb_park()"); got != 2 {
+		if got := strings.Count(ir, pmCall+"llgo_hgc_wb_park()"); got != 2 {
 			t.Fatalf("expected 2 @llgo_hgc_wb_park calls (one per protected write), got %d:\n%s", got, ir)
 		}
 		if got := strings.Count(ir, `call void asm sideeffect "", "~{memory}"()`); got != 6 {
@@ -91,7 +103,7 @@ func TestWriteBarrierLowering(t *testing.T) {
 		idxEnter := strings.Index(ir, "store volatile i32 %")
 		idxWB := strings.Index(ir, "load atomic i32, ptr @hgc_wb_enabled")
 		idxStore := strings.Index(ir, "store ptr %1, ptr %0")
-		idxPark := strings.Index(ir, "call void @llgo_hgc_wb_park()")
+		idxPark := strings.Index(ir, pmCall+"llgo_hgc_wb_park()")
 		if !(idxEnter > 0 && idxEnter < idxWB && idxWB < idxStore && idxStore < idxPark) {
 			t.Fatalf("write-barrier critical bracket out of order (enter=%d wb=%d store=%d park=%d):\n%s",
 				idxEnter, idxWB, idxStore, idxPark, ir)
@@ -99,7 +111,7 @@ func TestWriteBarrierLowering(t *testing.T) {
 	})
 
 	t.Run("atomic_xchg_and_cmpxchg_protected", func(t *testing.T) {
-		prog := NewProgram(nil)
+		prog := NewProgram(&Target{OptLevel: optlevel.O2})
 		prog.EnableWriteBarrier(true)
 		pkg := prog.NewPackage("wbatomic", "wbatomic")
 		ptrInt := types.NewPointer(types.Typ[types.Int])
@@ -116,18 +128,22 @@ func TestWriteBarrierLowering(t *testing.T) {
 		b.Return()
 		b.EndBuild()
 
+		if err := llvm.VerifyModule(pkg.Module(), llvm.ReturnStatusAction); err != nil {
+			t.Fatalf("invalid LLVM IR: %v", err)
+		}
 		ir := pkg.Module().String()
-		if got := strings.Count(ir, "call void @llgo_hgc_wb_ptr("); got != 2 {
+		pmCall := wbCallPrefix(prog, true)
+		if got := strings.Count(ir, pmCall+"llgo_hgc_wb_ptr("); got != 2 {
 			t.Fatalf("expected 2 atomic @llgo_hgc_wb_ptr calls, got %d:\n%s", got, ir)
 		}
-		if got := strings.Count(ir, "call void @llgo_hgc_wb_park()"); got != 2 {
+		if got := strings.Count(ir, pmCall+"llgo_hgc_wb_park()"); got != 2 {
 			t.Fatalf("expected 2 @llgo_hgc_wb_park calls for xchg+cmpxchg, got %d:\n%s", got, ir)
 		}
 		idxWB := strings.Index(ir, "load atomic i32, ptr @hgc_wb_enabled")
 		idxXchg := strings.Index(ir, "atomicrmw xchg")
-		idxPark1 := strings.Index(ir, "call void @llgo_hgc_wb_park()")
+		idxPark1 := strings.Index(ir, pmCall+"llgo_hgc_wb_park()")
 		idxCas := strings.Index(ir, "cmpxchg ptr")
-		idxPark2 := strings.LastIndex(ir, "call void @llgo_hgc_wb_park()")
+		idxPark2 := strings.LastIndex(ir, pmCall+"llgo_hgc_wb_park()")
 		if !(idxWB > 0 && idxWB < idxXchg && idxXchg < idxPark1 && idxPark1 < idxCas && idxCas < idxPark2) {
 			t.Fatalf("atomic write-barrier bracket out of order:\n%s", ir)
 		}
@@ -196,7 +212,7 @@ func TestWriteBarrierLowering(t *testing.T) {
 	})
 
 	t.Run("nosplit_bulk_and_aggregate_init_barriers", func(t *testing.T) {
-		prog := NewProgram(nil)
+		prog := NewProgram(&Target{OptLevel: optlevel.O2})
 		prog.EnableWriteBarrier(true)
 		pkg := prog.NewPackage("wbnosplit", "wbnosplit")
 		ptrInt := types.NewPointer(types.Typ[types.Int])
@@ -217,18 +233,18 @@ func TestWriteBarrierLowering(t *testing.T) {
 			), nil, false)
 		fn := pkg.NewFunc("extraPaths", sig, GoDecl)
 		b := fn.MakeBody(1)
-		// Nested struct store -> spills to temp + llgo_hgc_wb_struct.
+		// Nested struct store -> recursive scalar wb_ptr at -O2.
 		b.Store(fn.Param(2), fn.Param(3))
 		// Aggregate init path -> emitAggregateInitWithWriteBarrier.
 		b.aggregateInit(fn.Param(2).impl, prog.rawType(nested),
 			b.impl.CreateExtractValue(fn.Param(3).impl, 0, ""),
 			b.impl.CreateExtractValue(fn.Param(3).impl, 1, ""))
-		// Bulk barrier path -> emitBulkWithWriteBarrier.
+		// Small constant bulk barrier path at -O2 -> inline wb_struct + memmove.
 		b.emitBulkWithWriteBarrier(fn.Param(0).impl, fn.Param(4).impl, prog.IntVal(16, prog.Uintptr()).impl, func(wb Builder) {
 			wb.memmove(fn.Param(0), fn.Param(4), prog.IntVal(16, prog.Uintptr()), prog.BoolVal(false))
 		})
 		b.Return()
-		// Insert before existing terminator -> exercises !canSplit (emitWriteBarrierNoSplit).
+		// Insert before existing terminator -> exercises !canSplit (out-of-line store/bulk, nosplit atomic).
 		b.SetBlockEx(fn.Block(0), BeforeLast, false)
 		b.Store(fn.Param(0), fn.Param(1))
 		_ = b.Atomic(OpXchg, fn.Param(0), fn.Param(1))
@@ -240,12 +256,18 @@ func TestWriteBarrierLowering(t *testing.T) {
 			b.impl.CreateExtractValue(fn.Param(3).impl, 1, ""))
 		b.EndBuild()
 
+		if err := llvm.VerifyModule(pkg.Module(), llvm.ReturnStatusAction); err != nil {
+			t.Fatalf("invalid LLVM IR: %v", err)
+		}
 		ir := pkg.Module().String()
+		pmCall := wbCallPrefix(prog, true)
 		for _, want := range []string{
 			"call void @llgo_hgc_wb_crit_enter()",
 			"call void @llgo_hgc_wb_crit_exit()",
 			"call void @llgo_hgc_wb_ptr_checked(",
 			"call void @llgo_hgc_wb_struct(",
+			pmCall + "llgo_hgc_store_memmove(",
+			pmCall + "llgo_hgc_store_ptr(",
 		} {
 			if !strings.Contains(ir, want) {
 				t.Fatalf("expected %q in IR:\n%s", want, ir)
@@ -456,7 +478,7 @@ func TestWriteBarrierLowering(t *testing.T) {
 	})
 
 	t.Run("tls_address_intrinsic_and_nested_recursive_wb", func(t *testing.T) {
-		prog := NewProgram(nil)
+		prog := NewProgram(&Target{OptLevel: optlevel.O2})
 		prog.EnableWriteBarrier(true)
 		pkg := prog.NewPackage("nestedwb", "nestedwb")
 		ptrInt := types.NewPointer(types.Typ[types.Int])
@@ -508,25 +530,26 @@ func TestWriteBarrierLowering(t *testing.T) {
 			t.Fatalf("invalid LLVM IR: %v", err)
 		}
 		ir := pkg.Module().String()
+		pmCall := wbCallPrefix(prog, true)
 		if !strings.Contains(ir, "llvm.threadlocal.address") {
 			t.Fatalf("expected @llvm.threadlocal.address intrinsic in IR:\n%s", ir)
 		}
-		if got := strings.Count(ir, "call void @llgo_hgc_wb_ptr("); got != 3 {
+		if got := strings.Count(ir, pmCall+"llgo_hgc_wb_ptr("); got != 3 {
 			t.Fatalf("expected 3 recursive scalar @llgo_hgc_wb_ptr calls, got %d:\n%s", got, ir)
 		}
-		if got := strings.Count(ir, "call void @llgo_hgc_wb_struct_bitmap("); got != 1 {
+		if got := strings.Count(ir, pmCall+"llgo_hgc_wb_struct_bitmap("); got != 1 {
 			t.Fatalf("expected 1 @llgo_hgc_wb_struct_bitmap call for >8-ptr struct, got %d:\n%s", got, ir)
 		}
 		if strings.Contains(ir, "call void @llgo_hgc_wb_struct(") {
 			t.Fatalf("unexpected untyped @llgo_hgc_wb_struct call:\n%s", ir)
 		}
-		if got := strings.Count(ir, "call void @llgo_hgc_wb_clear_ptr("); got != 1 {
+		if got := strings.Count(ir, pmCall+"llgo_hgc_wb_clear_ptr("); got != 1 {
 			t.Fatalf("expected 1 @llgo_hgc_wb_clear_ptr call for nil store, got %d:\n%s", got, ir)
 		}
 	})
 
 	t.Run("fresh_alloc_wb_elision_and_dijkstra_only", func(t *testing.T) {
-		prog := NewProgram(nil)
+		prog := NewProgram(&Target{OptLevel: optlevel.O2})
 		prog.EnableWriteBarrier(true)
 		rtPkg := types.NewPackage(PkgRuntime, "runtime")
 		uintptrT := types.Typ[types.Uintptr]
@@ -581,6 +604,7 @@ func TestWriteBarrierLowering(t *testing.T) {
 		if err := llvm.VerifyModule(pkg.Module(), llvm.ReturnStatusAction); err != nil {
 			t.Fatalf("invalid LLVM IR: %v", err)
 		}
+		pmCall := wbCallPrefix(prog, true)
 		ir1 := fn1.impl.String()
 		if !strings.Contains(ir1, "runtime.AllocBitmapZ") {
 			t.Fatalf("expected AllocBitmapZ for sparse struct:\n%s", ir1)
@@ -589,10 +613,10 @@ func TestWriteBarrierLowering(t *testing.T) {
 			t.Fatalf("expected 0 write barriers when initializing fresh alloc with nil/global:\n%s", ir1)
 		}
 		ir2 := fn2.impl.String()
-		if !strings.Contains(ir2, "call void @llgo_hgc_wb_shade_ptr(") {
+		if !strings.Contains(ir2, pmCall+"llgo_hgc_wb_shade_ptr(") {
 			t.Fatalf("expected Dijkstra-only @llgo_hgc_wb_shade_ptr for fresh alloc runtime store:\n%s", ir2)
 		}
-		if strings.Contains(ir2, "call void @llgo_hgc_wb_ptr(") {
+		if strings.Contains(ir2, pmCall+"llgo_hgc_wb_ptr(") {
 			t.Fatalf("unexpected full Yuasa+Dijkstra @llgo_hgc_wb_ptr on fresh alloc:\n%s", ir2)
 		}
 	})
@@ -660,7 +684,7 @@ func TestWriteBarrierLowering(t *testing.T) {
 	})
 
 	t.Run("nosplit_aggregate_bulk_and_fresh_escape_guards", func(t *testing.T) {
-		prog := NewProgram(nil)
+		prog := NewProgram(&Target{OptLevel: optlevel.O2})
 		prog.EnableWriteBarrier(true)
 		rtPkg := types.NewPackage(PkgRuntime, "runtime")
 		uintptrT := types.Typ[types.Uintptr]
@@ -752,6 +776,7 @@ func TestWriteBarrierLowering(t *testing.T) {
 		b.aggregateInit(fn.Param(0).impl, pairT, llvm.ConstNull(prog.tyVoidPtr()), fn.Param(2).impl)
 		b.emitBulkWithWriteBarrier(fn.Param(0).impl, fn.Param(1).impl, prog.IntVal(16, prog.Uintptr()).impl, func(wb Builder) {})
 		_ = b.Atomic(OpXchg, fn.Param(3), fn.Param(2))
+		_ = b.Atomic(OpXchg, fn.Param(3), prog.Nil(prog.Pointer(prog.Int())))
 		b.EndBuild()
 
 		// 3. Exercise isNonHeapConst on constant struct, array, GEP expr, and non-const.
@@ -769,16 +794,187 @@ func TestWriteBarrierLowering(t *testing.T) {
 			t.Fatalf("invalid LLVM IR: %v", err)
 		}
 		ir := pkg.Module().String()
+		pmCall := wbCallPrefix(prog, true)
 		for _, want := range []string{
 			"call void @llgo_hgc_wb_crit_enter()",
 			"call void @llgo_hgc_wb_crit_exit()",
 			"call void @llgo_hgc_wb_ptr_checked(",
-			"call void @llgo_hgc_wb_clear_ptr_checked(",
-			"call void @llgo_hgc_wb_shade_ptr(",
 			"call void @llgo_hgc_wb_struct(",
+			pmCall + "llgo_hgc_store_memmove(",
+			pmCall + "llgo_hgc_wb_shade_ptr(",
+			pmCall + "llgo_hgc_store_ptr(",
+			pmCall + "llgo_hgc_store_ptr_const(",
 		} {
 			if !strings.Contains(ir, want) {
 				t.Fatalf("expected %q in IR:\n%s", want, ir)
+			}
+		}
+	})
+
+	t.Run("out_of_line_os_oz_pkg_init_and_atomic_upgrade", func(t *testing.T) {
+		// 1. -Os regular function uses out-of-line helpers with zero inline TLS crit code.
+		progOs := NewProgram(&Target{GOOS: "darwin", GOARCH: "arm64", OptLevel: optlevel.Os})
+		progOs.EnableWriteBarrier(true)
+		rtPkg := types.NewPackage(PkgRuntime, "runtime")
+		uintptrT := types.Typ[types.Uintptr]
+		unsafePtr := types.Typ[types.UnsafePointer]
+		bytePtr := types.NewPointer(types.Typ[types.Byte])
+		rtPkg.Scope().Insert(types.NewFunc(token.NoPos, rtPkg, "AllocZ", types.NewSignatureType(nil, nil, nil,
+			types.NewTuple(types.NewVar(0, rtPkg, "size", uintptrT)),
+			types.NewTuple(types.NewVar(0, rtPkg, "", unsafePtr)), false)))
+		rtPkg.Scope().Insert(types.NewFunc(token.NoPos, rtPkg, "AllocU", types.NewSignatureType(nil, nil, nil,
+			types.NewTuple(types.NewVar(0, rtPkg, "size", uintptrT)),
+			types.NewTuple(types.NewVar(0, rtPkg, "", unsafePtr)), false)))
+		rtPkg.Scope().Insert(types.NewFunc(token.NoPos, rtPkg, "AllocTypedZ", types.NewSignatureType(nil, nil, nil,
+			types.NewTuple(types.NewVar(0, rtPkg, "size", uintptrT), types.NewVar(0, rtPkg, "ptrBytes", uintptrT)),
+			types.NewTuple(types.NewVar(0, rtPkg, "", unsafePtr)), false)))
+		rtPkg.Scope().Insert(types.NewFunc(token.NoPos, rtPkg, "AllocBitmapZ", types.NewSignatureType(nil, nil, nil,
+			types.NewTuple(types.NewVar(0, rtPkg, "size", uintptrT), types.NewVar(0, rtPkg, "ptrBytes", uintptrT), types.NewVar(0, rtPkg, "gcdata", bytePtr)),
+			types.NewTuple(types.NewVar(0, rtPkg, "", unsafePtr)), false)))
+		progOs.SetRuntime(func() *types.Package { return rtPkg })
+
+		pkgOs := progOs.NewPackage("oswb", "oswb")
+		ptrInt := types.NewPointer(types.Typ[types.Int])
+		pairType := types.NewStruct([]*types.Var{
+			types.NewField(0, nil, "p", ptrInt, false),
+			types.NewField(0, nil, "n", types.Typ[types.Int], false),
+		}, nil)
+		bigType := types.NewStruct([]*types.Var{
+			types.NewField(0, nil, "ptrs", types.NewArray(ptrInt, 6), false),
+			types.NewField(0, nil, "pad", types.Typ[types.Uint64], false),
+		}, nil)
+		sig := types.NewSignatureType(nil, nil, nil,
+			types.NewTuple(
+				types.NewVar(0, nil, "dstPtr", types.NewPointer(ptrInt)),
+				types.NewVar(0, nil, "valPtr", ptrInt),
+				types.NewVar(0, nil, "dstPair", types.NewPointer(pairType)),
+				types.NewVar(0, nil, "valPair", pairType),
+				types.NewVar(0, nil, "dstBig", types.NewPointer(bigType)),
+				types.NewVar(0, nil, "valBig", bigType),
+				types.NewVar(0, nil, "srcRaw", unsafePtr),
+			), nil, false)
+		fnOs := pkgOs.NewFunc("oswb.storeAll", sig, GoDecl)
+		b := fnOs.MakeBody(1)
+		b.Store(fnOs.Param(0), fnOs.Param(1))                                    // -> store_ptr
+		b.Store(fnOs.Param(0), progOs.Nil(progOs.Pointer(progOs.Int())))         // -> store_ptr_const
+		b.Store(fnOs.Param(0), fnOs.Param(1)).SetOrdering(OrderingSeqConsistent) // -> store_ptr_atomic
+		b.Store(fnOs.Param(0), progOs.Nil(progOs.Pointer(progOs.Int()))).SetOrdering(OrderingUnordered)
+		b.Store(fnOs.Param(0), fnOs.Param(1)).SetOrdering(OrderingNotAtomic).SetVolatile(true)
+		fresh := b.AllocU(progOs.Type(pairType, GoDecl))
+		b.Store(b.FieldAddr(fresh, 0), fnOs.Param(1)) // -> store_ptr_fresh
+		freshAtom := b.AllocU(progOs.Type(pairType, GoDecl))
+		b.Store(b.FieldAddr(freshAtom, 0), fnOs.Param(1)).SetOrdering(OrderingSeqConsistent) // -> store_ptr_atomic
+		b.Store(fnOs.Param(2), fnOs.Param(3))                                                // small struct -> scalar + store_ptr
+		b.Store(fnOs.Param(4), fnOs.Param(5))                                                // >4 ptr struct -> store_struct_bitmap
+		b.aggregateInit(fnOs.Param(2).impl, progOs.rawType(pairType),
+			b.impl.CreateExtractValue(fnOs.Param(3).impl, 0, ""),
+			b.impl.CreateExtractValue(fnOs.Param(3).impl, 1, ""))
+		b.emitBulkWithWriteBarrier(fnOs.Param(0).impl, fnOs.Param(6).impl, progOs.IntVal(16, progOs.Uintptr()).impl, func(wb Builder) {})
+		// Unaligned packed struct -> fallback llgo_hgc_store_struct.
+		packedTy := progOs.ctx.StructType([]llvm.Type{progOs.tyInt8(), progOs.tyVoidPtr(), progOs.tyVoidPtr(), progOs.tyVoidPtr(), progOs.tyVoidPtr(), progOs.tyVoidPtr()}, true)
+		packedVal := llvm.Undef(packedTy)
+		packedVal = b.impl.CreateInsertValue(packedVal, fnOs.Param(1).impl, 1, "")
+		b.emitStoreOutOfLine(fnOs.Param(6).impl, packedVal, 0, false)
+		b.Return()
+		b.EndBuild()
+
+		if err := llvm.VerifyModule(pkgOs.Module(), llvm.ReturnStatusAction); err != nil {
+			t.Fatalf("invalid -Os LLVM IR: %v", err)
+		}
+		irOs := pkgOs.Module().String()
+		if strings.Contains(irOs, "@hgc_tls_state") || strings.Contains(irOs, "@hgc_wb_enabled") {
+			t.Fatalf("expected zero inline TLS/wb_enabled code under -Os:\n%s", irOs)
+		}
+		for _, want := range []string{
+			"call preserve_mostcc void @llgo_hgc_store_ptr(",
+			"call preserve_mostcc void @llgo_hgc_store_ptr_const(",
+			"call preserve_mostcc void @llgo_hgc_store_ptr_fresh(",
+			"call preserve_mostcc void @llgo_hgc_store_ptr_atomic(",
+			"call preserve_mostcc void @llgo_hgc_store_struct_bitmap(",
+			"call preserve_mostcc void @llgo_hgc_store_struct(",
+			"call preserve_mostcc void @llgo_hgc_store_memmove(",
+		} {
+			if !strings.Contains(irOs, want) {
+				t.Fatalf("expected %q in -Os IR:\n%s", want, irOs)
+			}
+		}
+		if got := strings.Count(irOs, "call preserve_mostcc void @llgo_hgc_store_ptr_atomic("); got != 3 {
+			t.Fatalf("expected 3 upgraded @llgo_hgc_store_ptr_atomic calls, got %d:\n%s", got, irOs)
+		}
+
+		// 2. Under -O2, package init and init#1 use out-of-line helpers while
+		//    methods (*.init) and init closures (init#1$1) stay inline.
+		progO2 := NewProgram(&Target{GOOS: "linux", GOARCH: "amd64", OptLevel: optlevel.O2})
+		progO2.EnableWriteBarrier(true)
+		pkgO2 := progO2.NewPackage("example.com/p", "example.com/p")
+		ptrSig := types.NewSignatureType(nil, nil, nil,
+			types.NewTuple(
+				types.NewVar(0, nil, "dst", types.NewPointer(ptrInt)),
+				types.NewVar(0, nil, "val", ptrInt),
+			), nil, false)
+		for _, tc := range []struct {
+			name    string
+			wantOOL bool
+		}{
+			{"example.com/p.init", true},
+			{"example.com/p.init#1", true},
+			{"example.com/p.(*T).init", false},
+			{"example.com/p.init#1$1", false},
+		} {
+			fn := pkgO2.NewFunc(tc.name, ptrSig, GoDecl)
+			fb := fn.MakeBody(1)
+			fb.Store(fn.Param(0), fn.Param(1))
+			fb.Return()
+			fb.EndBuild()
+			fnIR := fn.impl.String()
+			gotOOL := strings.Contains(fnIR, "@llgo_hgc_store_ptr(")
+			if gotOOL != tc.wantOOL {
+				t.Fatalf("%s under -O2: out-of-line=%v, want %v:\n%s", tc.name, gotOOL, tc.wantOOL, fnIR)
+			}
+		}
+		if err := llvm.VerifyModule(pkgO2.Module(), llvm.ReturnStatusAction); err != nil {
+			t.Fatalf("invalid -O2 init LLVM IR: %v", err)
+		}
+	})
+
+	t.Run("preserve_most_target_gating", func(t *testing.T) {
+		ptrInt := types.NewPointer(types.Typ[types.Int])
+		sig := types.NewSignatureType(nil, nil, nil,
+			types.NewTuple(
+				types.NewVar(0, nil, "dst", types.NewPointer(ptrInt)),
+				types.NewVar(0, nil, "val", ptrInt),
+			), nil, false)
+		for _, tc := range []struct {
+			goos   string
+			goarch string
+			wantPM bool
+		}{
+			{"darwin", "arm64", true},
+			{"linux", "amd64", true},
+			{"linux", "arm64", true},
+			{"darwin", "amd64", false},
+			{"linux", "386", false},
+			{"linux", "arm", false},
+			{"windows", "amd64", false},
+		} {
+			prog := NewProgram(&Target{GOOS: tc.goos, GOARCH: tc.goarch, OptLevel: optlevel.Os})
+			prog.EnableWriteBarrier(true)
+			if got := prog.wbUsesPreserveMost(); got != tc.wantPM {
+				t.Fatalf("%s/%s: wbUsesPreserveMost() = %v, want %v", tc.goos, tc.goarch, got, tc.wantPM)
+			}
+			pkg := prog.NewPackage("pm_"+tc.goos+"_"+tc.goarch, "pm")
+			fn := pkg.NewFunc("store", sig, GoDecl)
+			b := fn.MakeBody(1)
+			b.Store(fn.Param(0), fn.Param(1))
+			b.Return()
+			b.EndBuild()
+			if err := llvm.VerifyModule(pkg.Module(), llvm.ReturnStatusAction); err != nil {
+				t.Fatalf("%s/%s invalid IR: %v", tc.goos, tc.goarch, err)
+			}
+			ir := pkg.Module().String()
+			gotPM := strings.Contains(ir, "preserve_mostcc")
+			if gotPM != tc.wantPM {
+				t.Fatalf("%s/%s: IR preserve_mostcc = %v, want %v:\n%s", tc.goos, tc.goarch, gotPM, tc.wantPM, ir)
 			}
 		}
 	})

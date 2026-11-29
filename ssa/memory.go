@@ -636,10 +636,10 @@ func (b Builder) Store(ptr, val Expr) Expr {
 		return Expr{b.impl.CreateStore(b.toAtomicStorageValue(storageType, val.impl), ptr.impl), b.Prog.Void()}
 	}
 	storedVal := b.toStorageValue(storageType, val.impl)
-	var stored llvm.Value
-	b.emitStoreWithWriteBarrier(ptr.impl, storageType, storedVal, func(wb Builder) {
-		stored = wb.impl.CreateStore(storedVal, ptr.impl)
-		wb.setGoAccessAlignment(stored, storageType)
+	stored := b.emitStoreWithWriteBarrier(ptr.impl, storageType, storedVal, func(wb Builder) llvm.Value {
+		st := wb.impl.CreateStore(storedVal, ptr.impl)
+		wb.setGoAccessAlignment(st, storageType)
+		return st
 	})
 	return Expr{stored, b.Prog.Void()}
 }

@@ -20,25 +20,36 @@ import (
 	"encoding/hex"
 	"strings"
 
+	"github.com/xgo-dev/llgo/internal/optlevel"
 	"github.com/xgo-dev/llvm"
 )
 
 const (
-	hgcWBEnabledGlobal        = "hgc_wb_enabled"
-	hgcTLSStateGlobal         = "hgc_tls_state"
-	hgcWBPtrFunc              = "llgo_hgc_wb_ptr"
-	hgcWBPtrCheckedFunc       = "llgo_hgc_wb_ptr_checked"
-	hgcWBClearPtrFunc         = "llgo_hgc_wb_clear_ptr"
-	hgcWBClearPtrCheckedFunc  = "llgo_hgc_wb_clear_ptr_checked"
-	hgcWBShadePtrFunc         = "llgo_hgc_wb_shade_ptr"
-	hgcWBStructFunc           = "llgo_hgc_wb_struct"
-	hgcWBStructBitmapFunc     = "llgo_hgc_wb_struct_bitmap"
-	hgcWBClearFunc            = "llgo_hgc_wb_clear"
-	hgcWBParkFunc             = "llgo_hgc_wb_park"
-	hgcWBCritEnterFunc        = "llgo_hgc_wb_crit_enter"
-	hgcWBCritExitFunc         = "llgo_hgc_wb_crit_exit"
-	hgcMaxScalarWBFields      = 8
-	hgcMaxInlineGCBitmapBytes = 65536
+	hgcWBEnabledGlobal           = "hgc_wb_enabled"
+	hgcTLSStateGlobal            = "hgc_tls_state"
+	hgcWBPtrFunc                 = "llgo_hgc_wb_ptr"
+	hgcWBPtrCheckedFunc          = "llgo_hgc_wb_ptr_checked"
+	hgcWBClearPtrFunc            = "llgo_hgc_wb_clear_ptr"
+	hgcWBClearPtrCheckedFunc     = "llgo_hgc_wb_clear_ptr_checked"
+	hgcWBShadePtrFunc            = "llgo_hgc_wb_shade_ptr"
+	hgcWBStructFunc              = "llgo_hgc_wb_struct"
+	hgcWBStructBitmapFunc        = "llgo_hgc_wb_struct_bitmap"
+	hgcWBClearFunc               = "llgo_hgc_wb_clear"
+	hgcWBParkFunc                = "llgo_hgc_wb_park"
+	hgcWBCritEnterFunc           = "llgo_hgc_wb_crit_enter"
+	hgcWBCritExitFunc            = "llgo_hgc_wb_crit_exit"
+	hgcStorePtrFunc              = "llgo_hgc_store_ptr"
+	hgcStorePtrConstFunc         = "llgo_hgc_store_ptr_const"
+	hgcStorePtrFreshFunc         = "llgo_hgc_store_ptr_fresh"
+	hgcStorePtrAtomicFunc        = "llgo_hgc_store_ptr_atomic"
+	hgcStoreStructBitmapFunc     = "llgo_hgc_store_struct_bitmap"
+	hgcStoreStructFunc           = "llgo_hgc_store_struct"
+	hgcStoreMemmoveFunc          = "llgo_hgc_store_memmove"
+	hgcMaxScalarWBFields         = 8
+	hgcMaxOutOfLineScalarPtrs    = 4
+	hgcMaxOutOfLineScalarNonPtrs = 4
+	hgcMaxInlineGCBitmapBytes    = 65536
+	llvmPreserveMostCallConv     = llvm.CallConv(14) // LLVMPreserveMostCallConv
 )
 
 // EnableWriteBarrier controls compiler-inserted hybrid write barriers for
@@ -50,6 +61,79 @@ func (p Program) EnableWriteBarrier(enable bool) {
 // WriteBarrierEnabled reports whether concurrent GC write barriers are enabled.
 func (p Program) WriteBarrierEnabled() bool {
 	return p.enableWriteBarrier
+}
+
+// wbUsesPreserveMost reports whether Clang + LLVM on this target are verified
+// to compile, link, and execute preserve_most write-barrier helpers. Must stay
+// in lockstep with HGC_PRESERVE_MOST in hybridgc.h.
+func (p Program) wbUsesPreserveMost() bool {
+	if p.target == nil {
+		return false
+	}
+	goos := p.target.effectiveGOOS()
+	goarch := p.target.effectiveGOARCH()
+	return (goos == "darwin" && goarch == "arm64") ||
+		(goos == "linux" && (goarch == "amd64" || goarch == "arm64"))
+}
+
+// isPackageInitFunc reports whether fnName is a once-executed package
+// initializer (<pkg>.init or <pkg>.init#<digits>), excluding methods such as
+// <pkg>.(*T).init and closures defined inside init such as <pkg>.init#1$1.
+func isPackageInitFunc(pkgPath, fnName string) bool {
+	local := fnName
+	if pkgPath != "" {
+		if !strings.HasPrefix(fnName, pkgPath+".") {
+			return false
+		}
+		local = fnName[len(pkgPath)+1:]
+	} else if dot := strings.LastIndexByte(fnName, '.'); dot >= 0 {
+		local = fnName[dot+1:]
+	}
+	if local == "init" {
+		return true
+	}
+	if !strings.HasPrefix(local, "init#") || len(local) == len("init#") {
+		return false
+	}
+	for i := len("init#"); i < len(local); i++ {
+		if local[i] < '0' || local[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func (b Builder) wbPreferOutOfLine() bool {
+	if b.Prog != nil && b.Prog.target != nil {
+		switch b.Prog.target.effectiveOptLevel() {
+		case optlevel.Os, optlevel.Oz:
+			return true
+		}
+	}
+	if b.Func != nil && isPackageInitFunc(b.Pkg.Path(), b.Func.impl.Name()) {
+		return true
+	}
+	return false
+}
+
+func (p Package) wbApplyPreserveMost(fn llvm.Value) {
+	if p.Prog.wbUsesPreserveMost() {
+		fn.SetFunctionCallConv(llvmPreserveMostCallConv)
+	}
+}
+
+func (p Package) wbApplyCold(fn llvm.Value) {
+	if kind := llvm.AttributeKindID("cold"); kind != 0 {
+		fn.AddFunctionAttr(p.Prog.ctx.CreateEnumAttribute(kind, 0))
+	}
+}
+
+func (b Builder) wbCall(fn llvm.Value, fnTy llvm.Type, args []llvm.Value) llvm.Value {
+	call := b.impl.CreateCall(fnTy, fn, args, "")
+	if cc := fn.FunctionCallConv(); cc != llvm.CCallConv {
+		call.SetInstructionCallConv(cc)
+	}
+	return call
 }
 
 func (p Package) wbEnabledGlobal() llvm.Value {
@@ -75,95 +159,99 @@ func (p Package) wbTLSStateGlobal() (llvm.Value, llvm.Type) {
 	return g, ty
 }
 
-func (p Package) wbVoidFunc(name string) (llvm.Value, llvm.Type) {
-	fnTy := llvm.FunctionType(p.Prog.Void().ll, nil, false)
+func (p Package) wbDeclareFunc(name string, paramTypes []llvm.Type, preserveMost, cold bool) (llvm.Value, llvm.Type) {
+	fnTy := llvm.FunctionType(p.Prog.Void().ll, paramTypes, false)
 	fn := p.mod.NamedFunction(name)
 	if fn.IsNil() {
 		fn = llvm.AddFunction(p.mod, name, fnTy)
 		fn.SetLinkage(llvm.ExternalLinkage)
-	}
-	return fn, fnTy
-}
-
-func (p Package) wbOnePtrFunc(name string) (llvm.Value, llvm.Type) {
-	ptrTy := p.Prog.tyVoidPtr()
-	fnTy := llvm.FunctionType(p.Prog.Void().ll, []llvm.Type{ptrTy}, false)
-	fn := p.mod.NamedFunction(name)
-	if fn.IsNil() {
-		fn = llvm.AddFunction(p.mod, name, fnTy)
-		fn.SetLinkage(llvm.ExternalLinkage)
+		if preserveMost {
+			p.wbApplyPreserveMost(fn)
+		}
+		if cold {
+			p.wbApplyCold(fn)
+		}
 	}
 	return fn, fnTy
 }
 
 func (p Package) wbParkFunc() (llvm.Value, llvm.Type) {
-	return p.wbVoidFunc(hgcWBParkFunc)
+	return p.wbDeclareFunc(hgcWBParkFunc, nil, true, true)
 }
 
 func (p Package) wbCritEnterFunc() (llvm.Value, llvm.Type) {
-	return p.wbVoidFunc(hgcWBCritEnterFunc)
+	return p.wbDeclareFunc(hgcWBCritEnterFunc, nil, false, false)
 }
 
 func (p Package) wbCritExitFunc() (llvm.Value, llvm.Type) {
-	return p.wbVoidFunc(hgcWBCritExitFunc)
+	return p.wbDeclareFunc(hgcWBCritExitFunc, nil, false, false)
 }
 
 func (p Package) wbPtrFunc() (llvm.Value, llvm.Type) {
 	ptrTy := p.Prog.tyVoidPtr()
-	fnTy := llvm.FunctionType(p.Prog.Void().ll, []llvm.Type{ptrTy, ptrTy}, false)
-	fn := p.mod.NamedFunction(hgcWBPtrFunc)
-	if fn.IsNil() {
-		fn = llvm.AddFunction(p.mod, hgcWBPtrFunc, fnTy)
-		fn.SetLinkage(llvm.ExternalLinkage)
-	}
-	return fn, fnTy
+	return p.wbDeclareFunc(hgcWBPtrFunc, []llvm.Type{ptrTy, ptrTy}, true, true)
 }
 
 func (p Package) wbPtrCheckedFunc() (llvm.Value, llvm.Type) {
 	ptrTy := p.Prog.tyVoidPtr()
-	fnTy := llvm.FunctionType(p.Prog.Void().ll, []llvm.Type{ptrTy, ptrTy}, false)
-	fn := p.mod.NamedFunction(hgcWBPtrCheckedFunc)
-	if fn.IsNil() {
-		fn = llvm.AddFunction(p.mod, hgcWBPtrCheckedFunc, fnTy)
-		fn.SetLinkage(llvm.ExternalLinkage)
-	}
-	return fn, fnTy
+	return p.wbDeclareFunc(hgcWBPtrCheckedFunc, []llvm.Type{ptrTy, ptrTy}, false, false)
 }
 
 func (p Package) wbClearPtrFunc() (llvm.Value, llvm.Type) {
-	return p.wbOnePtrFunc(hgcWBClearPtrFunc)
+	return p.wbDeclareFunc(hgcWBClearPtrFunc, []llvm.Type{p.Prog.tyVoidPtr()}, true, true)
 }
 
 func (p Package) wbClearPtrCheckedFunc() (llvm.Value, llvm.Type) {
-	return p.wbOnePtrFunc(hgcWBClearPtrCheckedFunc)
+	return p.wbDeclareFunc(hgcWBClearPtrCheckedFunc, []llvm.Type{p.Prog.tyVoidPtr()}, false, false)
 }
 
 func (p Package) wbShadePtrFunc() (llvm.Value, llvm.Type) {
-	return p.wbOnePtrFunc(hgcWBShadePtrFunc)
+	return p.wbDeclareFunc(hgcWBShadePtrFunc, []llvm.Type{p.Prog.tyVoidPtr()}, true, true)
 }
 
 func (p Package) wbStructFunc() (llvm.Value, llvm.Type) {
 	ptrTy := p.Prog.tyVoidPtr()
 	sizeTy := p.Prog.Uintptr().ll
-	fnTy := llvm.FunctionType(p.Prog.Void().ll, []llvm.Type{ptrTy, ptrTy, sizeTy}, false)
-	fn := p.mod.NamedFunction(hgcWBStructFunc)
-	if fn.IsNil() {
-		fn = llvm.AddFunction(p.mod, hgcWBStructFunc, fnTy)
-		fn.SetLinkage(llvm.ExternalLinkage)
-	}
-	return fn, fnTy
+	return p.wbDeclareFunc(hgcWBStructFunc, []llvm.Type{ptrTy, ptrTy, sizeTy}, false, false)
 }
 
 func (p Package) wbStructBitmapFunc() (llvm.Value, llvm.Type) {
 	ptrTy := p.Prog.tyVoidPtr()
 	sizeTy := p.Prog.Uintptr().ll
-	fnTy := llvm.FunctionType(p.Prog.Void().ll, []llvm.Type{ptrTy, ptrTy, ptrTy, sizeTy}, false)
-	fn := p.mod.NamedFunction(hgcWBStructBitmapFunc)
-	if fn.IsNil() {
-		fn = llvm.AddFunction(p.mod, hgcWBStructBitmapFunc, fnTy)
-		fn.SetLinkage(llvm.ExternalLinkage)
-	}
-	return fn, fnTy
+	return p.wbDeclareFunc(hgcWBStructBitmapFunc, []llvm.Type{ptrTy, ptrTy, ptrTy, sizeTy}, true, true)
+}
+
+func (p Package) wbStorePtrFunc() (llvm.Value, llvm.Type) {
+	ptrTy := p.Prog.tyVoidPtr()
+	return p.wbDeclareFunc(hgcStorePtrFunc, []llvm.Type{ptrTy, ptrTy}, true, false)
+}
+
+func (p Package) wbStorePtrConstFunc() (llvm.Value, llvm.Type) {
+	ptrTy := p.Prog.tyVoidPtr()
+	return p.wbDeclareFunc(hgcStorePtrConstFunc, []llvm.Type{ptrTy, ptrTy}, true, false)
+}
+
+func (p Package) wbStorePtrFreshFunc() (llvm.Value, llvm.Type) {
+	ptrTy := p.Prog.tyVoidPtr()
+	return p.wbDeclareFunc(hgcStorePtrFreshFunc, []llvm.Type{ptrTy, ptrTy}, true, false)
+}
+
+func (p Package) wbStoreStructBitmapFunc() (llvm.Value, llvm.Type) {
+	ptrTy := p.Prog.tyVoidPtr()
+	sizeTy := p.Prog.Uintptr().ll
+	return p.wbDeclareFunc(hgcStoreStructBitmapFunc, []llvm.Type{ptrTy, ptrTy, ptrTy, sizeTy, sizeTy}, true, false)
+}
+
+func (p Package) wbStoreStructFunc() (llvm.Value, llvm.Type) {
+	ptrTy := p.Prog.tyVoidPtr()
+	sizeTy := p.Prog.Uintptr().ll
+	return p.wbDeclareFunc(hgcStoreStructFunc, []llvm.Type{ptrTy, ptrTy, sizeTy}, true, false)
+}
+
+func (p Package) wbStoreMemmoveFunc() (llvm.Value, llvm.Type) {
+	ptrTy := p.Prog.tyVoidPtr()
+	sizeTy := p.Prog.Uintptr().ll
+	return p.wbDeclareFunc(hgcStoreMemmoveFunc, []llvm.Type{ptrTy, ptrTy, sizeTy}, true, false)
 }
 
 // gcBitmapGlobal returns a deduplicated module-private constant byte-array
@@ -469,7 +557,7 @@ func (b Builder) emitWriteBarrierProtected(slowBody func(Builder), doWrite func(
 
 	b.SetBlockEx(blks[2], AtEnd, false)
 	parkFn, parkTy := b.Pkg.wbParkFunc()
-	b.impl.CreateCall(parkTy, parkFn, nil, "")
+	b.wbCall(parkFn, parkTy, nil)
 	b.Jump(blks[3])
 
 	b.SetBlockEx(blks[3], AtEnd, false)
@@ -481,11 +569,11 @@ func (b Builder) emitWriteBarrierProtected(slowBody func(Builder), doWrite func(
 // terminator).
 func (b Builder) emitWriteBarrierNoSplit(checkedSlowBody func(Builder), doWrite func(Builder)) {
 	enterFn, enterTy := b.Pkg.wbCritEnterFunc()
-	b.impl.CreateCall(enterTy, enterFn, nil, "")
+	b.wbCall(enterFn, enterTy, nil)
 	checkedSlowBody(b)
 	doWrite(b)
 	exitFn, exitTy := b.Pkg.wbCritExitFunc()
-	b.impl.CreateCall(exitTy, exitFn, nil, "")
+	b.wbCall(exitFn, exitTy, nil)
 }
 
 type wbPtrFieldPath struct {
@@ -619,6 +707,55 @@ func (p Program) llvmTypePointerBitmap(t llvm.Type) (ptrBytes uint64, mask []byt
 	return ptrWords * ptrSize, buf[:maskLen], true
 }
 
+// collectOutOfLineFieldLeaves splits a small pointer-bearing aggregate into
+// pointer leaf paths and pointer-free field paths so common values (string,
+// slice, interface, closure, small structs) avoid stack spill + memcpy in
+// out-of-line write-barrier mode.
+func collectOutOfLineFieldLeaves(t llvm.Type, prefix []int, maxPtrs, maxNonPtrs int, ptrs, nonPtrs *[]wbPtrFieldPath) bool {
+	if t.IsNil() {
+		return true
+	}
+	if t.TypeKind() == llvm.PointerTypeKind {
+		if len(*ptrs) >= maxPtrs {
+			return false
+		}
+		path := make([]int, len(prefix))
+		copy(path, prefix)
+		*ptrs = append(*ptrs, wbPtrFieldPath{indices: path})
+		return true
+	}
+	if !llvmTypeHasPointers(t) {
+		if len(*nonPtrs) >= maxNonPtrs {
+			return false
+		}
+		path := make([]int, len(prefix))
+		copy(path, prefix)
+		*nonPtrs = append(*nonPtrs, wbPtrFieldPath{indices: path})
+		return true
+	}
+	switch t.TypeKind() {
+	case llvm.StructTypeKind:
+		elems := t.StructElementTypes()
+		for i, et := range elems {
+			if !collectOutOfLineFieldLeaves(et, append(prefix, i), maxPtrs, maxNonPtrs, ptrs, nonPtrs) {
+				return false
+			}
+		}
+		return true
+	case llvm.ArrayTypeKind:
+		n := t.ArrayLength()
+		et := t.ElementType()
+		for i := 0; i < n; i++ {
+			if !collectOutOfLineFieldLeaves(et, append(prefix, i), maxPtrs, maxNonPtrs, ptrs, nonPtrs) {
+				return false
+			}
+		}
+		return true
+	default:
+		return false
+	}
+}
+
 func (b Builder) emitWBPtrSlot(dst, val llvm.Value, checked, freshZero bool) {
 	nonHeap := isNonHeapConst(val)
 	if freshZero {
@@ -626,7 +763,7 @@ func (b Builder) emitWBPtrSlot(dst, val llvm.Value, checked, freshZero bool) {
 			return
 		}
 		fn, fnTy := b.Pkg.wbShadePtrFunc()
-		b.impl.CreateCall(fnTy, fn, []llvm.Value{val}, "")
+		b.wbCall(fn, fnTy, []llvm.Value{val})
 		return
 	}
 	if nonHeap {
@@ -637,7 +774,7 @@ func (b Builder) emitWBPtrSlot(dst, val llvm.Value, checked, freshZero bool) {
 		} else {
 			fn, fnTy = b.Pkg.wbClearPtrFunc()
 		}
-		b.impl.CreateCall(fnTy, fn, []llvm.Value{dst}, "")
+		b.wbCall(fn, fnTy, []llvm.Value{dst})
 		return
 	}
 	var fn llvm.Value
@@ -647,7 +784,66 @@ func (b Builder) emitWBPtrSlot(dst, val llvm.Value, checked, freshZero bool) {
 	} else {
 		fn, fnTy = b.Pkg.wbPtrFunc()
 	}
-	b.impl.CreateCall(fnTy, fn, []llvm.Value{dst, val}, "")
+	b.wbCall(fn, fnTy, []llvm.Value{dst, val})
+}
+
+func (b Builder) emitStorePtrOutOfLine(dst, val llvm.Value, freshZero bool) llvm.Value {
+	nonHeap := isNonHeapConst(val)
+	if freshZero {
+		if nonHeap {
+			return b.impl.CreateStore(val, dst)
+		}
+		fn, fnTy := b.Pkg.wbStorePtrFreshFunc()
+		return b.wbCall(fn, fnTy, []llvm.Value{dst, val})
+	}
+	if nonHeap {
+		fn, fnTy := b.Pkg.wbStorePtrConstFunc()
+		return b.wbCall(fn, fnTy, []llvm.Value{dst, val})
+	}
+	fn, fnTy := b.Pkg.wbStorePtrFunc()
+	return b.wbCall(fn, fnTy, []llvm.Value{dst, val})
+}
+
+// emitStoreOutOfLine emits straight-line out-of-line write-barrier store
+// helper calls (preserving [check -> barrier -> store] inside the runtime
+// helper's non-preemptible critical region without splitting the caller block).
+func (b Builder) emitStoreOutOfLine(dst, val llvm.Value, sizeBytes uint64, freshZero bool) llvm.Value {
+	vt := val.Type()
+	if vt.TypeKind() == llvm.PointerTypeKind {
+		return b.emitStorePtrOutOfLine(dst, val, freshZero)
+	}
+	var ptrs, nonPtrs []wbPtrFieldPath
+	if collectOutOfLineFieldLeaves(vt, nil, hgcMaxOutOfLineScalarPtrs, hgcMaxOutOfLineScalarNonPtrs, &ptrs, &nonPtrs) {
+		var last llvm.Value
+		for _, p := range nonPtrs {
+			fieldVal := b.extractForPath(val, p.indices)
+			fieldDst := b.gepForPath(vt, dst, p.indices)
+			last = b.impl.CreateStore(fieldVal, fieldDst)
+		}
+		for _, p := range ptrs {
+			fieldVal := b.extractForPath(val, p.indices)
+			fieldDst := b.gepForPath(vt, dst, p.indices)
+			last = b.emitStorePtrOutOfLine(fieldDst, fieldVal, freshZero)
+		}
+		return last
+	}
+	if sizeBytes == 0 {
+		sizeBytes = b.Prog.td.TypeAllocSize(vt)
+	}
+	if sizeBytes == 0 {
+		return b.impl.CreateStore(val, dst)
+	}
+	tmp := llvm.CreateAlloca(b.Func.entryAllocaBuilder(), vt)
+	b.impl.CreateStore(val, tmp)
+	totalVal := b.Prog.IntVal(sizeBytes, b.Prog.Uintptr()).impl
+	if ptrBytes, mask, ok := b.Prog.llvmTypePointerBitmap(vt); ok && len(mask) > 0 {
+		gcdata := b.Pkg.gcBitmapGlobal(mask)
+		fn, fnTy := b.Pkg.wbStoreStructBitmapFunc()
+		ptrBytesVal := b.Prog.IntVal(ptrBytes, b.Prog.Uintptr()).impl
+		return b.wbCall(fn, fnTy, []llvm.Value{dst, tmp, gcdata, ptrBytesVal, totalVal})
+	}
+	fn, fnTy := b.Pkg.wbStoreStructFunc()
+	return b.wbCall(fn, fnTy, []llvm.Value{dst, tmp, totalVal})
 }
 
 // emitWBValue emits write-barrier calls for storing val into dst.
@@ -697,19 +893,18 @@ func (b Builder) emitWBValue(dst, val llvm.Value, sizeBytes uint64, checked, fre
 		gcdata := b.Pkg.gcBitmapGlobal(mask)
 		fn, fnTy := b.Pkg.wbStructBitmapFunc()
 		ptrBytesVal := b.Prog.IntVal(ptrBytes, b.Prog.Uintptr()).impl
-		b.impl.CreateCall(fnTy, fn, []llvm.Value{dst, tmp, gcdata, ptrBytesVal}, "")
+		b.wbCall(fn, fnTy, []llvm.Value{dst, tmp, gcdata, ptrBytesVal})
 		return
 	}
 	fn, fnTy := b.Pkg.wbStructFunc()
 	sizeVal := b.Prog.IntVal(sizeBytes, b.Prog.Uintptr()).impl
-	b.impl.CreateCall(fnTy, fn, []llvm.Value{dst, tmp, sizeVal}, "")
+	b.wbCall(fn, fnTy, []llvm.Value{dst, tmp, sizeVal})
 }
 
-func (b Builder) emitStoreWithWriteBarrier(dst llvm.Value, storageType Type, storedVal llvm.Value, doWrite func(Builder)) {
+func (b Builder) emitStoreWithWriteBarrier(dst llvm.Value, storageType Type, storedVal llvm.Value, doWrite func(Builder) llvm.Value) llvm.Value {
 	if !b.Prog.WriteBarrierEnabled() || b.Func == nil || b.blk == nil ||
 		dst.IsNull() || isLocalAllocaAddr(dst) || !llvmTypeHasPointers(storedVal.Type()) {
-		doWrite(b)
-		return
+		return doWrite(b)
 	}
 	cur := b.impl.GetInsertBlock()
 	canSplit := b.canSplitForWriteBarrier()
@@ -717,19 +912,19 @@ func (b Builder) emitStoreWithWriteBarrier(dst llvm.Value, storageType Type, sto
 	if freshZero && isNonHeapConst(storedVal) {
 		// Storing nil / static globals / function pointers into a freshly
 		// zeroed object is a proven no-op for both Yuasa and Dijkstra barriers.
-		doWrite(b)
-		return
+		return doWrite(b)
 	}
 	sizeBytes := b.Prog.SizeOf(storageType)
-	if !canSplit {
-		b.emitWriteBarrierNoSplit(func(sb Builder) {
-			sb.emitWBValue(dst, storedVal, sizeBytes, true, freshZero)
-		}, doWrite)
-		return
+	if b.wbPreferOutOfLine() || !canSplit {
+		return b.emitStoreOutOfLine(dst, storedVal, sizeBytes, freshZero)
 	}
+	var stored llvm.Value
 	b.emitWriteBarrierProtected(func(sb Builder) {
 		sb.emitWBValue(dst, storedVal, sizeBytes, false, freshZero)
-	}, doWrite)
+	}, func(wb Builder) {
+		stored = doWrite(wb)
+	})
+	return stored
 }
 
 func (b Builder) emitAtomicPtrWithWriteBarrier(dst llvm.Value, storageType Type, newVal llvm.Value, doWrite func(Builder)) {
@@ -759,16 +954,18 @@ func (b Builder) emitBulkWithWriteBarrier(dst, src, byteLen llvm.Value, doWrite 
 		doWrite(b)
 		return
 	}
-	if !b.canSplitForWriteBarrier() {
-		b.emitWriteBarrierNoSplit(func(sb Builder) {
-			fn, fnTy := sb.Pkg.wbStructFunc()
-			sb.impl.CreateCall(fnTy, fn, []llvm.Value{dst, src, byteLen}, "")
-		}, doWrite)
+	smallConst := false
+	if c := byteLen.IsAConstantInt(); !c.IsNil() && c.ZExtValue() <= 64 {
+		smallConst = true
+	}
+	if b.wbPreferOutOfLine() || !b.canSplitForWriteBarrier() || !smallConst {
+		fn, fnTy := b.Pkg.wbStoreMemmoveFunc()
+		b.wbCall(fn, fnTy, []llvm.Value{dst, src, byteLen})
 		return
 	}
 	b.emitWriteBarrierProtected(func(sb Builder) {
 		fn, fnTy := sb.Pkg.wbStructFunc()
-		sb.impl.CreateCall(fnTy, fn, []llvm.Value{dst, src, byteLen}, "")
+		sb.wbCall(fn, fnTy, []llvm.Value{dst, src, byteLen})
 	}, doWrite)
 }
 
@@ -796,16 +993,15 @@ func (b Builder) emitAggregateInitWithWriteBarrier(ptr llvm.Value, t Type, wrapp
 		doWrite(b)
 		return
 	}
-	if !canSplit {
-		b.emitWriteBarrierNoSplit(func(sb Builder) {
-			for i, fld := range wrappedFlds {
-				if !llvmTypeHasPointers(fld.Type()) || (freshZero && isNonHeapConst(fld)) {
-					continue
-				}
-				fieldDst := llvm.CreateStructGEP(sb.impl, t.ll, ptr, i)
-				sb.emitWBValue(fieldDst, fld, 0, true, freshZero)
+	if b.wbPreferOutOfLine() || !canSplit {
+		for i, fld := range wrappedFlds {
+			fieldDst := llvm.CreateStructGEP(b.impl, t.ll, ptr, i)
+			if !llvmTypeHasPointers(fld.Type()) || (freshZero && isNonHeapConst(fld)) {
+				b.impl.CreateStore(fld, fieldDst)
+				continue
 			}
-		}, doWrite)
+			b.emitStoreOutOfLine(fieldDst, fld, 0, freshZero)
+		}
 		return
 	}
 	b.emitWriteBarrierProtected(func(sb Builder) {
@@ -817,6 +1013,58 @@ func (b Builder) emitAggregateInitWithWriteBarrier(ptr llvm.Value, t Type, wrapp
 			sb.emitWBValue(fieldDst, fld, 0, false, freshZero)
 		}
 	}, doWrite)
+}
+
+func isOutOfLineWBStoreCall(inst llvm.Value) (string, bool) {
+	if inst.IsNil() || inst.IsACallInst().IsNil() {
+		return "", false
+	}
+	fn := inst.CalledValue().IsAFunction()
+	if fn.IsNil() {
+		return "", false
+	}
+	switch name := fn.Name(); name {
+	case hgcStorePtrFunc, hgcStorePtrConstFunc, hgcStorePtrFreshFunc, hgcStorePtrAtomicFunc,
+		hgcStoreStructBitmapFunc, hgcStoreStructFunc:
+		return name, true
+	default:
+		return "", false
+	}
+}
+
+func upgradeOutOfLineStoreOrdering(inst llvm.Value, ordering AtomicOrdering) (llvm.Value, bool) {
+	name, ok := isOutOfLineWBStoreCall(inst)
+	if !ok {
+		return llvm.Value{}, false
+	}
+	if ordering == OrderingNotAtomic || name == hgcStorePtrAtomicFunc {
+		return inst, true
+	}
+	switch name {
+	case hgcStorePtrFunc, hgcStorePtrConstFunc, hgcStorePtrFreshFunc:
+		oldFn := inst.CalledValue().IsAFunction()
+		mod := oldFn.GlobalParent()
+		fnTy := inst.CalledFunctionType()
+		cc := inst.InstructionCallConv()
+		atomicFn := mod.NamedFunction(hgcStorePtrAtomicFunc)
+		if atomicFn.IsNil() {
+			atomicFn = llvm.AddFunction(mod, hgcStorePtrAtomicFunc, fnTy)
+			atomicFn.SetLinkage(llvm.ExternalLinkage)
+			atomicFn.SetFunctionCallConv(cc)
+		}
+		args := []llvm.Value{inst.Operand(0), inst.Operand(1)}
+		ib := mod.Context().NewBuilder()
+		defer ib.Dispose()
+		ib.SetInsertPointBefore(inst)
+		newCall := ib.CreateCall(fnTy, atomicFn, args, "")
+		if acc := atomicFn.FunctionCallConv(); acc != llvm.CCallConv {
+			newCall.SetInstructionCallConv(acc)
+		}
+		inst.EraseFromParentAsInstruction()
+		return newCall, true
+	default:
+		panic("ssa: SetOrdering on non-scalar write-barrier store " + name)
+	}
 }
 
 // llvmTypePtrBytes computes the exact pointer prefix byte length of a physical

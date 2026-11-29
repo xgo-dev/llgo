@@ -33,12 +33,28 @@ typedef void (*HGCFinalizerFn)(void *obj, void *arg);
 typedef void (*HGCCleanupFn)(void *arg);
 typedef void *(*HGCBlockingFn)(void *arg);
 
+#if defined(__GNUC__) || defined(__clang__)
+#define HGC_NOINLINE __attribute__((noinline))
+#else
+#define HGC_NOINLINE
+#endif
+
+#if defined(__clang__) && ( \
+    (defined(__APPLE__) && defined(__aarch64__)) || \
+    (defined(__linux__) && (defined(__aarch64__) || defined(__x86_64__))) \
+)
+#define HGC_PRESERVE_MOST __attribute__((preserve_most))
+#else
+#define HGC_PRESERVE_MOST
+#endif
+
 typedef struct HGCConfig {
     int gogc;
     int mark_workers;
     size_t min_heap_bytes;
     int disable_alloc_cache;
     int disable_heap_bits;
+    int record_pauses;
 } HGCConfig;
 
 typedef struct HGCStats {
@@ -154,20 +170,27 @@ int llgo_hgc_register_foreign_thread(void);
 void llgo_hgc_unregister_foreign_thread(void);
 int llgo_hgc_thread_is_registered(void);
 
-void llgo_hgc_wb_ptr(void **slot, void *new_val);
+HGC_PRESERVE_MOST void llgo_hgc_wb_ptr(void **slot, void *new_val);
 void llgo_hgc_wb_ptr_checked(void **slot, void *new_val);
-void llgo_hgc_wb_clear_ptr(void **slot);
+HGC_PRESERVE_MOST void llgo_hgc_wb_clear_ptr(void **slot);
 void llgo_hgc_wb_clear_ptr_checked(void **slot);
 void llgo_hgc_wb_struct(void *dst, const void *src, size_t size);
-void llgo_hgc_wb_struct_bitmap(void *dst, const void *src, const uint8_t *gcdata, size_t ptr_bytes);
+HGC_PRESERVE_MOST void llgo_hgc_wb_struct_bitmap(void *dst, const void *src, const uint8_t *gcdata, size_t ptr_bytes);
 void llgo_hgc_bulk_barrier(void *dst, const void *src, size_t size);
 void llgo_hgc_write_barrier_ptr(void **slot, void *new_val);
 void llgo_hgc_wb_clear(void *dst, size_t size);
 void llgo_hgc_wb_shade(void *ptr);
-void llgo_hgc_wb_shade_ptr(void *ptr);
-void llgo_hgc_wb_park(void);
+HGC_PRESERVE_MOST void llgo_hgc_wb_shade_ptr(void *ptr);
+HGC_PRESERVE_MOST void llgo_hgc_wb_park(void);
 void llgo_hgc_wb_crit_enter(void);
 void llgo_hgc_wb_crit_exit(void);
+HGC_PRESERVE_MOST void llgo_hgc_store_ptr(void **slot, void *new_val);
+HGC_PRESERVE_MOST void llgo_hgc_store_ptr_const(void **slot, void *new_val);
+HGC_PRESERVE_MOST void llgo_hgc_store_ptr_fresh(void **slot, void *new_val);
+HGC_PRESERVE_MOST void llgo_hgc_store_ptr_atomic(void **slot, void *new_val);
+HGC_PRESERVE_MOST void llgo_hgc_store_struct_bitmap(void *dst, const void *src, const uint8_t *gcdata, size_t ptr_bytes, size_t total_bytes);
+HGC_PRESERVE_MOST void llgo_hgc_store_struct(void *dst, const void *src, size_t size);
+HGC_PRESERVE_MOST void llgo_hgc_store_memmove(void *dst, const void *src, size_t size);
 int llgo_hgc_wb_sig_pending(void);
 void llgo_hgc_recover_fault_crit(void);
 void llgo_hgc_memmove_ptr(void *dst, const void *src, size_t size);

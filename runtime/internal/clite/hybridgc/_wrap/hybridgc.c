@@ -514,10 +514,9 @@ static struct {
     _Atomic uint64_t conc_mark_total_ns;
 
     pthread_mutex_t pause_mu;
-    uint64_t pauses[MAX_PAUSES];
-    uint64_t stw1_pauses[MAX_PAUSES];
-    uint64_t stw2_pauses[MAX_PAUSES];
-    uint64_t cycle_pauses[MAX_PAUSES];
+    /* Allocated on demand (4 * MAX_PAUSES entries) only when record_pauses != 0;
+     * cumulative counts, totals, and maxima are always tracked below. */
+    uint64_t *pause_hist;
     uint64_t pause_count;
     uint64_t stw1_count;
     uint64_t stw2_count;
@@ -3832,7 +3831,9 @@ static void start_the_world(void) {
 
 static void record_pause_slot(uint64_t *arr, uint64_t *cnt, uint64_t *max_ns, uint64_t ns) {
     uint64_t c = *cnt;
-    arr[c < MAX_PAUSES ? c : (c % MAX_PAUSES)] = ns;
+    if (arr) {
+        arr[c < MAX_PAUSES ? c : (c % MAX_PAUSES)] = ns;
+    }
     *cnt = c + 1;
     if (ns > *max_ns) {
         *max_ns = ns;
@@ -3841,13 +3842,18 @@ static void record_pause_slot(uint64_t *arr, uint64_t *cnt, uint64_t *max_ns, ui
 
 static void record_cycle_pauses(uint64_t stw1_ns, uint64_t stw2_ns) {
     pthread_mutex_lock(&g_gc.pause_mu);
-    record_pause_slot(g_gc.pauses, &g_gc.pause_count, &g_gc.pause_max_ns, stw1_ns);
-    record_pause_slot(g_gc.pauses, &g_gc.pause_count, &g_gc.pause_max_ns, stw2_ns);
+    uint64_t *hist = g_gc.pause_hist;
+    uint64_t *pauses = hist ? hist : NULL;
+    uint64_t *stw1_pauses = hist ? (hist + MAX_PAUSES) : NULL;
+    uint64_t *stw2_pauses = hist ? (hist + 2u * MAX_PAUSES) : NULL;
+    uint64_t *cycle_pauses = hist ? (hist + 3u * MAX_PAUSES) : NULL;
+    record_pause_slot(pauses, &g_gc.pause_count, &g_gc.pause_max_ns, stw1_ns);
+    record_pause_slot(pauses, &g_gc.pause_count, &g_gc.pause_max_ns, stw2_ns);
     g_gc.pause_total_ns += stw1_ns + stw2_ns;
 
-    record_pause_slot(g_gc.stw1_pauses, &g_gc.stw1_count, &g_gc.stw1_max_ns, stw1_ns);
-    record_pause_slot(g_gc.stw2_pauses, &g_gc.stw2_count, &g_gc.stw2_max_ns, stw2_ns);
-    record_pause_slot(g_gc.cycle_pauses, &g_gc.cycle_count, &g_gc.cycle_max_ns, stw1_ns + stw2_ns);
+    record_pause_slot(stw1_pauses, &g_gc.stw1_count, &g_gc.stw1_max_ns, stw1_ns);
+    record_pause_slot(stw2_pauses, &g_gc.stw2_count, &g_gc.stw2_max_ns, stw2_ns);
+    record_pause_slot(cycle_pauses, &g_gc.cycle_count, &g_gc.cycle_max_ns, stw1_ns + stw2_ns);
     pthread_mutex_unlock(&g_gc.pause_mu);
 }
 
@@ -4389,8 +4395,12 @@ void hgc_init(const HGCConfig *cfg) {
     g_gc.cfg.min_heap_bytes = (cfg && cfg->min_heap_bytes > 0) ? cfg->min_heap_bytes : (4u << 20);
     g_gc.cfg.disable_alloc_cache = cfg ? cfg->disable_alloc_cache : 0;
     g_gc.cfg.disable_heap_bits = cfg ? cfg->disable_heap_bits : 0;
+    g_gc.cfg.record_pauses = cfg ? cfg->record_pauses : 0;
     g_gc.use_alloc_cache = (g_gc.cfg.disable_alloc_cache == 0);
     g_gc.use_heap_bits = (g_gc.cfg.disable_heap_bits == 0);
+    if (g_gc.cfg.record_pauses) {
+        g_gc.pause_hist = (uint64_t *)calloc(4u * MAX_PAUSES, sizeof(uint64_t));
+    }
     g_gc.preempt_grace_ns = 100000ULL; /* 100 us cooperative window before async SIGURG */
 
     pthread_mutex_init(&g_gc.arena_mu, NULL);
@@ -4488,6 +4498,11 @@ void hgc_shutdown(void) {
         free(mr);
         mr = next;
     }
+
+    pthread_mutex_lock(&g_gc.pause_mu);
+    free(g_gc.pause_hist);
+    g_gc.pause_hist = NULL;
+    pthread_mutex_unlock(&g_gc.pause_mu);
 
     pthread_mutex_lock(&g_gc.work_mu);
     WorkBufSlab *ws = g_gc.workbuf_slabs;
@@ -4758,16 +4773,22 @@ static int cmp_u64(const void *a, const void *b) {
 
 static void calc_percentiles(const uint64_t *src, uint64_t count, uint64_t *p50, uint64_t *p99) {
     size_t n = count < MAX_PAUSES ? (size_t)count : MAX_PAUSES;
-    if (n == 0) {
+    if (!src || n == 0) {
         if (p50) *p50 = 0;
         if (p99) *p99 = 0;
         return;
     }
-    uint64_t sorted[MAX_PAUSES];
+    uint64_t *sorted = (uint64_t *)malloc(n * sizeof(uint64_t));
+    if (!sorted) {
+        if (p50) *p50 = 0;
+        if (p99) *p99 = 0;
+        return;
+    }
     memcpy(sorted, src, n * sizeof(uint64_t));
     qsort(sorted, n, sizeof(uint64_t), cmp_u64);
     if (p50) *p50 = sorted[n / 2];
     if (p99) *p99 = sorted[(n * 99) / 100];
+    free(sorted);
 }
 
 void hgc_get_stats(HGCStats *out) {
@@ -4795,10 +4816,13 @@ void hgc_get_stats(HGCStats *out) {
     out->stw1_max_ns = g_gc.stw1_max_ns;
     out->stw2_max_ns = g_gc.stw2_max_ns;
     out->cycle_stw_max_ns = g_gc.cycle_max_ns;
-    calc_percentiles(g_gc.pauses, g_gc.pause_count, &out->stw_pause_p50_ns, &out->stw_pause_p99_ns);
-    calc_percentiles(g_gc.stw1_pauses, g_gc.stw1_count, &out->stw1_p50_ns, NULL);
-    calc_percentiles(g_gc.stw2_pauses, g_gc.stw2_count, &out->stw2_p50_ns, NULL);
-    calc_percentiles(g_gc.cycle_pauses, g_gc.cycle_count, &out->cycle_stw_p50_ns, &out->cycle_stw_p99_ns);
+    const uint64_t *hist = g_gc.pause_hist;
+    if (hist) {
+        calc_percentiles(hist, g_gc.pause_count, &out->stw_pause_p50_ns, &out->stw_pause_p99_ns);
+        calc_percentiles(hist + MAX_PAUSES, g_gc.stw1_count, &out->stw1_p50_ns, NULL);
+        calc_percentiles(hist + 2u * MAX_PAUSES, g_gc.stw2_count, &out->stw2_p50_ns, NULL);
+        calc_percentiles(hist + 3u * MAX_PAUSES, g_gc.cycle_count, &out->cycle_stw_p50_ns, &out->cycle_stw_p99_ns);
+    }
     pthread_mutex_unlock(&g_gc.pause_mu);
 }
 
@@ -4886,6 +4910,13 @@ static void llgo_hgc_init_once(void) {
         }
     }
 
+    const char *stats_env = getenv("HGC_PRINT_STATS");
+    int print_stats = (stats_env && stats_env[0] != '\0' && strcmp(stats_env, "0") != 0);
+    const char *record_pauses_env = getenv("HGC_RECORD_PAUSES");
+    if (print_stats || (record_pauses_env && record_pauses_env[0] != '\0' && strcmp(record_pauses_env, "0") != 0)) {
+        cfg.record_pauses = 1;
+    }
+
     if (pthread_key_create(&g_llgo_tls_dtor_key, llgo_hgc_tls_destructor) == 0) {
         g_llgo_tls_dtor_ready = 1;
     }
@@ -4902,8 +4933,7 @@ static void llgo_hgc_init_once(void) {
 
     hgc_register_process_static_roots();
 
-    const char *stats_env = getenv("HGC_PRINT_STATS");
-    if (stats_env && stats_env[0] != '\0' && strcmp(stats_env, "0") != 0) {
+    if (print_stats) {
         atexit(llgo_hgc_print_stats_atexit);
     }
 }
@@ -4927,6 +4957,33 @@ static inline HGCThread *ensure_thread(void) {
         return th;
     }
     return ensure_thread_slow();
+}
+
+/* Write-barrier slow paths can only execute while hgc_wb_enabled != 0, which
+ * implies hgc_init() has already run. Avoiding a reference to llgo_hgc_init_once
+ * lets allocation-free binaries dead-strip the collector startup and mark engine
+ * even if package init writes a global pointer. */
+static HGCThread *ensure_thread_wb_slow(void) {
+    if (atomic_load_explicit(&g_gc.initialized, memory_order_acquire) == 0) {
+        return NULL;
+    }
+    HGCThread *th = tls_thread;
+    if (!th) {
+        int anchor = 0;
+        th = hgc_register_thread(&anchor);
+        if (g_llgo_tls_dtor_ready) {
+            pthread_setspecific(g_llgo_tls_dtor_key, th);
+        }
+    }
+    return th;
+}
+
+static inline HGCThread *ensure_thread_wb(void) {
+    HGCThread *th = tls_thread;
+    if (__builtin_expect(th != NULL, 1)) {
+        return th;
+    }
+    return ensure_thread_wb_slow();
 }
 
 void llgo_hgc_init(void) {
@@ -5241,43 +5298,63 @@ int llgo_hgc_thread_is_registered(void) {
     return tls_thread != NULL ? 1 : 0;
 }
 
-void llgo_hgc_wb_ptr(void **slot, void *new_val) {
-    hgc_wb_slow(ensure_thread(), slot, new_val);
+static void hgc_wb_shade_ptr_slow(HGCThread *th, void *ptr) {
+    if ((uintptr_t)ptr < 0x10000ULL) {
+        return;
+    }
+    if (!th) {
+        th = tls_thread;
+        if (!th) {
+            return;
+        }
+    }
+    crit_enter(th);
+    if (__builtin_expect(__atomic_load_n(&hgc_wb_enabled, __ATOMIC_ACQUIRE) != 0, 1)) {
+        wb_buffer_ptr(th, ptr);
+    }
+    crit_exit(th);
+}
+
+HGC_NOINLINE HGC_PRESERVE_MOST void llgo_hgc_wb_ptr(void **slot, void *new_val) {
+    hgc_wb_slow(ensure_thread_wb(), slot, new_val);
 }
 
 void llgo_hgc_wb_ptr_checked(void **slot, void *new_val) {
     if (__builtin_expect(__atomic_load_n(&hgc_wb_enabled, __ATOMIC_RELAXED) == 0, 1)) {
         return;
     }
-    hgc_wb_slow(ensure_thread(), slot, new_val);
+    hgc_wb_slow(ensure_thread_wb(), slot, new_val);
 }
 
-void llgo_hgc_wb_clear_ptr(void **slot) {
-    hgc_wb_clear_ptr_slow(ensure_thread(), slot);
+HGC_NOINLINE HGC_PRESERVE_MOST void llgo_hgc_wb_clear_ptr(void **slot) {
+    hgc_wb_clear_ptr_slow(ensure_thread_wb(), slot);
 }
 
 void llgo_hgc_wb_clear_ptr_checked(void **slot) {
     if (__builtin_expect(__atomic_load_n(&hgc_wb_enabled, __ATOMIC_RELAXED) == 0, 1)) {
         return;
     }
-    hgc_wb_clear_ptr_slow(ensure_thread(), slot);
+    hgc_wb_clear_ptr_slow(ensure_thread_wb(), slot);
 }
 
 void llgo_hgc_wb_struct(void *dst, const void *src, size_t size) {
     if (__builtin_expect(__atomic_load_n(&hgc_wb_enabled, __ATOMIC_RELAXED) == 0, 1)) {
         return;
     }
-    hgc_bulk_barrier(ensure_thread(), dst, src, size);
+    hgc_bulk_barrier(ensure_thread_wb(), dst, src, size);
 }
 
-void llgo_hgc_wb_struct_bitmap(void *dst, const void *src, const uint8_t *gcdata, size_t ptr_bytes) {
+HGC_NOINLINE HGC_PRESERVE_MOST void llgo_hgc_wb_struct_bitmap(void *dst, const void *src, const uint8_t *gcdata, size_t ptr_bytes) {
     if (__builtin_expect(__atomic_load_n(&hgc_wb_enabled, __ATOMIC_RELAXED) == 0, 1)) {
         return;
     }
     if (!dst || !gcdata || ptr_bytes == 0) {
         return;
     }
-    HGCThread *th = ensure_thread();
+    HGCThread *th = ensure_thread_wb();
+    if (!th) {
+        return;
+    }
     crit_enter(th);
     if (__builtin_expect(__atomic_load_n(&hgc_wb_enabled, __ATOMIC_ACQUIRE) != 0, 1)) {
         hgc_bulk_barrier_bitmap_locked(th, dst, src, gcdata, ptr_bytes);
@@ -5297,7 +5374,7 @@ void llgo_hgc_wb_clear(void *dst, size_t size) {
     if (__builtin_expect(__atomic_load_n(&hgc_wb_enabled, __ATOMIC_RELAXED) == 0, 1)) {
         return;
     }
-    hgc_bulk_barrier_clear(ensure_thread(), dst, size);
+    hgc_bulk_barrier_clear(ensure_thread_wb(), dst, size);
 }
 
 void llgo_hgc_wb_shade(void *ptr) {
@@ -5305,7 +5382,10 @@ void llgo_hgc_wb_shade(void *ptr) {
         return;
     }
     if (__builtin_expect(__atomic_load_n(&hgc_wb_enabled, __ATOMIC_RELAXED), 0)) {
-        HGCThread *th = ensure_thread();
+        HGCThread *th = ensure_thread_wb();
+        if (!th) {
+            return;
+        }
         crit_enter(th);
         if (__atomic_load_n(&hgc_wb_enabled, __ATOMIC_ACQUIRE)) {
             wb_buffer_ptr(th, ptr);
@@ -5314,19 +5394,11 @@ void llgo_hgc_wb_shade(void *ptr) {
     }
 }
 
-void llgo_hgc_wb_shade_ptr(void *ptr) {
-    if ((uintptr_t)ptr < 0x10000ULL) {
-        return;
-    }
-    HGCThread *th = ensure_thread();
-    crit_enter(th);
-    if (__builtin_expect(__atomic_load_n(&hgc_wb_enabled, __ATOMIC_ACQUIRE) != 0, 1)) {
-        wb_buffer_ptr(th, ptr);
-    }
-    crit_exit(th);
+HGC_NOINLINE HGC_PRESERVE_MOST void llgo_hgc_wb_shade_ptr(void *ptr) {
+    hgc_wb_shade_ptr_slow(ensure_thread_wb(), ptr);
 }
 
-void llgo_hgc_wb_park(void) {
+HGC_NOINLINE HGC_PRESERVE_MOST void llgo_hgc_wb_park(void) {
     hgc_wb_park();
 }
 
@@ -5336,6 +5408,125 @@ void llgo_hgc_wb_crit_enter(void) {
 
 void llgo_hgc_wb_crit_exit(void) {
     hgc_wb_crit_exit();
+}
+
+/* Out-of-line write-barrier store helpers for -Os/-Oz and package init
+ * functions. Each preserves the exact [check -> barrier -> store] critical
+ * region bounded by hgc_tls_state.crit_depth so async SIGURG never splits a
+ * barrier check from its store before STW #2 termination. */
+HGC_NOINLINE HGC_PRESERVE_MOST void llgo_hgc_store_ptr(void **slot, void *new_val) {
+    hgc_tls_state.crit_depth++;
+    atomic_signal_fence(memory_order_seq_cst);
+    if (__builtin_expect(__atomic_load_n(&hgc_wb_enabled, __ATOMIC_RELAXED) != 0, 0)) {
+        hgc_wb_slow(ensure_thread_wb(), slot, new_val);
+    }
+    __atomic_store_n(slot, new_val, __ATOMIC_RELAXED);
+    atomic_signal_fence(memory_order_seq_cst);
+    uint32_t d = --hgc_tls_state.crit_depth;
+    atomic_signal_fence(memory_order_seq_cst);
+    if (d == 0 && __builtin_expect(hgc_tls_state.sig_pending, 0)) {
+        hgc_wb_park();
+    }
+}
+
+HGC_NOINLINE HGC_PRESERVE_MOST void llgo_hgc_store_ptr_const(void **slot, void *new_val) {
+    hgc_tls_state.crit_depth++;
+    atomic_signal_fence(memory_order_seq_cst);
+    if (__builtin_expect(__atomic_load_n(&hgc_wb_enabled, __ATOMIC_RELAXED) != 0, 0)) {
+        hgc_wb_clear_ptr_slow(ensure_thread_wb(), slot);
+    }
+    __atomic_store_n(slot, new_val, __ATOMIC_RELAXED);
+    atomic_signal_fence(memory_order_seq_cst);
+    uint32_t d = --hgc_tls_state.crit_depth;
+    atomic_signal_fence(memory_order_seq_cst);
+    if (d == 0 && __builtin_expect(hgc_tls_state.sig_pending, 0)) {
+        hgc_wb_park();
+    }
+}
+
+HGC_NOINLINE HGC_PRESERVE_MOST void llgo_hgc_store_ptr_fresh(void **slot, void *new_val) {
+    hgc_tls_state.crit_depth++;
+    atomic_signal_fence(memory_order_seq_cst);
+    if (__builtin_expect(__atomic_load_n(&hgc_wb_enabled, __ATOMIC_RELAXED) != 0, 0)) {
+        hgc_wb_shade_ptr_slow(ensure_thread_wb(), new_val);
+    }
+    __atomic_store_n(slot, new_val, __ATOMIC_RELAXED);
+    atomic_signal_fence(memory_order_seq_cst);
+    uint32_t d = --hgc_tls_state.crit_depth;
+    atomic_signal_fence(memory_order_seq_cst);
+    if (d == 0 && __builtin_expect(hgc_tls_state.sig_pending, 0)) {
+        hgc_wb_park();
+    }
+}
+
+HGC_NOINLINE HGC_PRESERVE_MOST void llgo_hgc_store_ptr_atomic(void **slot, void *new_val) {
+    hgc_tls_state.crit_depth++;
+    atomic_signal_fence(memory_order_seq_cst);
+    if (__builtin_expect(__atomic_load_n(&hgc_wb_enabled, __ATOMIC_RELAXED) != 0, 0)) {
+        hgc_wb_slow(ensure_thread_wb(), slot, new_val);
+    }
+    __atomic_store_n(slot, new_val, __ATOMIC_SEQ_CST);
+    atomic_signal_fence(memory_order_seq_cst);
+    uint32_t d = --hgc_tls_state.crit_depth;
+    atomic_signal_fence(memory_order_seq_cst);
+    if (d == 0 && __builtin_expect(hgc_tls_state.sig_pending, 0)) {
+        hgc_wb_park();
+    }
+}
+
+HGC_NOINLINE HGC_PRESERVE_MOST void llgo_hgc_store_struct_bitmap(void *dst, const void *src,
+                                                    const uint8_t *gcdata,
+                                                    size_t ptr_bytes,
+                                                    size_t total_bytes) {
+    hgc_tls_state.crit_depth++;
+    atomic_signal_fence(memory_order_seq_cst);
+    if (__builtin_expect(__atomic_load_n(&hgc_wb_enabled, __ATOMIC_RELAXED) != 0, 0)) {
+        if (gcdata && ptr_bytes != 0) {
+            HGCThread *th = ensure_thread_wb();
+            if (th) {
+                crit_enter(th);
+                if (__builtin_expect(__atomic_load_n(&hgc_wb_enabled, __ATOMIC_ACQUIRE) != 0, 1)) {
+                    hgc_bulk_barrier_bitmap_locked(th, dst, src, gcdata, ptr_bytes);
+                }
+                crit_exit(th);
+            }
+        }
+    }
+    if (total_bytes != 0) {
+        memcpy(dst, src, total_bytes);
+    }
+    atomic_signal_fence(memory_order_seq_cst);
+    uint32_t d = --hgc_tls_state.crit_depth;
+    atomic_signal_fence(memory_order_seq_cst);
+    if (d == 0 && __builtin_expect(hgc_tls_state.sig_pending, 0)) {
+        hgc_wb_park();
+    }
+}
+
+HGC_NOINLINE HGC_PRESERVE_MOST void llgo_hgc_store_struct(void *dst, const void *src, size_t size) {
+    hgc_tls_state.crit_depth++;
+    atomic_signal_fence(memory_order_seq_cst);
+    if (__builtin_expect(__atomic_load_n(&hgc_wb_enabled, __ATOMIC_RELAXED) != 0, 0)) {
+        if (size >= sizeof(void *)) {
+            HGCThread *th = ensure_thread_wb();
+            if (th) {
+                crit_enter(th);
+                if (__builtin_expect(__atomic_load_n(&hgc_wb_enabled, __ATOMIC_ACQUIRE) != 0, 1)) {
+                    hgc_bulk_barrier_locked(th, dst, src, size);
+                }
+                crit_exit(th);
+            }
+        }
+    }
+    if (size != 0) {
+        memmove(dst, src, size);
+    }
+    atomic_signal_fence(memory_order_seq_cst);
+    uint32_t d = --hgc_tls_state.crit_depth;
+    atomic_signal_fence(memory_order_seq_cst);
+    if (d == 0 && __builtin_expect(hgc_tls_state.sig_pending, 0)) {
+        hgc_wb_park();
+    }
 }
 
 int llgo_hgc_wb_sig_pending(void) {
@@ -5364,7 +5555,10 @@ void llgo_hgc_memmove_ptr(void *dst, const void *src, size_t size) {
     atomic_signal_fence(memory_order_seq_cst);
     if (__builtin_expect(__atomic_load_n(&hgc_wb_enabled, __ATOMIC_ACQUIRE) != 0, 0)) {
         if (size >= sizeof(void *)) {
-            hgc_bulk_barrier_locked(ensure_thread(), dst, src, size);
+            HGCThread *th = ensure_thread_wb();
+            if (th) {
+                hgc_bulk_barrier_locked(th, dst, src, size);
+            }
         }
     }
     memmove(dst, src, size);
@@ -5376,6 +5570,10 @@ void llgo_hgc_memmove_ptr(void *dst, const void *src, size_t size) {
     }
 }
 
+HGC_NOINLINE HGC_PRESERVE_MOST void llgo_hgc_store_memmove(void *dst, const void *src, size_t size) {
+    llgo_hgc_memmove_ptr(dst, src, size);
+}
+
 void llgo_hgc_memclr_ptr(void *dst, size_t size) {
     if (!dst || size == 0) {
         return;
@@ -5384,7 +5582,10 @@ void llgo_hgc_memclr_ptr(void *dst, size_t size) {
     atomic_signal_fence(memory_order_seq_cst);
     if (__builtin_expect(__atomic_load_n(&hgc_wb_enabled, __ATOMIC_ACQUIRE) != 0, 0)) {
         if (size >= sizeof(void *)) {
-            hgc_bulk_barrier_clear_locked(ensure_thread(), dst, size);
+            HGCThread *th = ensure_thread_wb();
+            if (th) {
+                hgc_bulk_barrier_clear_locked(th, dst, size);
+            }
         }
     }
     memset(dst, 0, size);
@@ -5400,7 +5601,7 @@ void llgo_hgc_atomic_store_ptr(void **slot, void *new_val) {
     hgc_tls_state.crit_depth++;
     atomic_signal_fence(memory_order_seq_cst);
     if (__builtin_expect(__atomic_load_n(&hgc_wb_enabled, __ATOMIC_ACQUIRE) != 0, 0)) {
-        hgc_wb_slow(ensure_thread(), slot, new_val);
+        hgc_wb_slow(ensure_thread_wb(), slot, new_val);
     }
     __atomic_store_n(slot, new_val, __ATOMIC_SEQ_CST);
     atomic_signal_fence(memory_order_seq_cst);
@@ -5415,7 +5616,7 @@ int llgo_hgc_atomic_cas_ptr(void **slot, void *old_val, void *new_val) {
     hgc_tls_state.crit_depth++;
     atomic_signal_fence(memory_order_seq_cst);
     if (__builtin_expect(__atomic_load_n(&hgc_wb_enabled, __ATOMIC_ACQUIRE) != 0, 0)) {
-        hgc_wb_slow(ensure_thread(), slot, new_val);
+        hgc_wb_slow(ensure_thread_wb(), slot, new_val);
     }
     void *expected = old_val;
     int ok = __atomic_compare_exchange_n(slot, &expected, new_val, false,
