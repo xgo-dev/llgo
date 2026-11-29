@@ -53,6 +53,20 @@ func AllocTypedZ(size, ptrBytes uintptr) unsafe.Pointer {
 	return ret
 }
 
+// AllocBitmapZ allocates zeroed GC-scanned memory with a compiler-emitted sparse
+// 1-bit-per-word pointer bitmap covering [0, ptrBytes).
+func AllocBitmapZ(size, ptrBytes uintptr, gcdata *byte) unsafe.Pointer {
+	if size == 0 {
+		return unsafe.Pointer(&zerobase)
+	}
+	ret := hybridgc.MallocBitmap(size, ptrBytes, gcdata)
+	if ret == nil {
+		panic("out of memory")
+	}
+	recordMemProfileAlloc(size)
+	return ret
+}
+
 // AllocAtomicU allocates uninitialized pointer-free memory.
 func AllocAtomicU(size uintptr) unsafe.Pointer {
 	if size == 0 {

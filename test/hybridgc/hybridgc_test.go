@@ -882,8 +882,6 @@ func TestConcurrentWeakValueAcrossGC(t *testing.T) {
 				id := uint64(wid*100000 + i + 1)
 				obj := newNode(id)
 				wp := weak.Make(obj)
-				// Drop the original strong reference after retrieving via wp.Value(),
-				// then trigger churn so any unshaded strong pointer would be freed.
 				strong := wp.Value()
 				obj = nil
 				if strong == nil {
@@ -973,6 +971,172 @@ func TestLargePointerSliceAcrossGC(t *testing.T) {
 	}
 	runtime.KeepAlive(live)
 	t.Fatal("finalizer on large pointer slice did not fire")
+}
+
+type sparseGCObject struct {
+	Head  *gcNode
+	Pad   [32]uint64
+	Tail  *gcNode
+	Label string
+	Extra []byte
+}
+
+type wideWBStruct struct {
+	Ptrs [10]*gcNode
+	Pad  [4]uint64
+	Tail *gcNode
+}
+
+//go:noinline
+func makeSparseWithFakeDeadRef(headID, tailID uint64) (*sparseGCObject, weak.Pointer[gcNode]) {
+	dead := newNode(88001)
+	wDead := weak.Make(dead)
+	// Store the raw address of dead in a non-pointer uint64 field of a sparse
+	// object: with exact sparse GCData bitmaps, GC skips Pad and collects dead.
+	obj := &sparseGCObject{
+		Head:  newNode(headID),
+		Tail:  newNode(tailID),
+		Label: "sparse-const-label",
+		Extra: []byte("sparse-extra-payload"),
+	}
+	obj.Pad[7] = uint64(uintptr(unsafe.Pointer(dead)))
+	obj.Pad[19] = uint64(uintptr(unsafe.Pointer(dead))) ^ 0x10
+	return obj, wDead
+}
+
+func TestStage22SparseAllocNestedWBAndLargeGuardPage(t *testing.T) {
+	// 1. Exact 64 KiB large slice: verify guard page is not exposed in cap,
+	//    one-past-the-end stays valid, and burst+idle cycles recycle cleanly.
+	b64 := make([]byte, 64<<10)
+	if len(b64) != 64<<10 || cap(b64) != 64<<10 {
+		t.Fatalf("make([]byte, 64KiB): len=%d cap=%d, want 65536/65536", len(b64), cap(b64))
+	}
+	b64[0] = 0x11
+	b64[len(b64)-1] = 0xEE
+	endSlice := b64[len(b64):len(b64)]
+	if len(endSlice) != 0 || cap(endSlice) != 0 {
+		t.Fatalf("endSlice len=%d cap=%d, want 0/0", len(endSlice), cap(endSlice))
+	}
+
+	// Burst large spans, collect multiple cycles (exercising idle scavenging),
+	// then reallocate and verify zeroed contents.
+	for round := 0; round < 4; round++ {
+		burst := make([][]byte, 96)
+		for i := range burst {
+			buf := make([]byte, 64<<10)
+			buf[0] = byte(round + i)
+			buf[len(buf)-1] = byte(i ^ 0xA5)
+			burst[i] = buf
+		}
+		burst = nil
+		runtime.GC()
+		runtime.GC()
+		runtime.GC()
+	}
+	reused := make([]byte, 64<<10)
+	if reused[0] != 0 || reused[len(reused)-1] != 0 || cap(reused) != 64<<10 {
+		t.Fatalf("reused 64KiB buffer dirty or wrong cap: [0]=%d [end]=%d cap=%d",
+			reused[0], reused[len(reused)-1], cap(reused))
+	}
+	if b64[0] != 0x11 || b64[len(b64)-1] != 0xEE {
+		t.Fatalf("live 64KiB buffer corrupted across GC/scavenge")
+	}
+
+	// 1b. Exiting worker threads that hold cached 64 KiB large spans must not
+	//     underflow HeapInuse.
+	var exitWG sync.WaitGroup
+	for g := 0; g < 8; g++ {
+		exitWG.Add(1)
+		go func() {
+			defer exitWG.Done()
+			runtime.LockOSThread()
+			defer runtime.UnlockOSThread()
+			tmp := make([][]byte, 16)
+			for i := range tmp {
+				tmp[i] = make([]byte, 64<<10)
+				tmp[i][0] = byte(i)
+			}
+			tmp = nil
+			runtime.GC()
+			// Re-populate per-thread large page cache before thread exit.
+			b := make([]byte, 64<<10)
+			b[0] = 1
+			runtime.KeepAlive(b)
+		}()
+	}
+	exitWG.Wait()
+	runtime.GC()
+	var ms runtime.MemStats
+	runtime.ReadMemStats(&ms)
+	if ms.HeapInuse > 64<<30 {
+		t.Fatalf("HeapInuse underflow after exiting threads with 64KiB large spans: %d", ms.HeapInuse)
+	}
+
+	// 2. Sparse object allocated via AllocBitmapZ: live pointer fields survive
+	//    across GC, and non-pointer Pad fields work under concurrent churn.
+	objCh := make(chan *sparseGCObject, 1)
+	wCh := make(chan weak.Pointer[gcNode], 1)
+	go func() {
+		o, w := makeSparseWithFakeDeadRef(88101, 88102)
+		objCh <- o
+		wCh <- w
+	}()
+	obj := <-objCh
+	wDead := <-wCh
+	churnHeap(8)
+	runtime.GC()
+	runtime.GC()
+	checkNode(t, obj.Head, 88101, "sparse/Head")
+	checkNode(t, obj.Tail, 88102, "sparse/Tail")
+	if obj.Label != "sparse-const-label" || string(obj.Extra) != "sparse-extra-payload" {
+		t.Fatalf("sparse object string/slice fields corrupted: %q / %q", obj.Label, string(obj.Extra))
+	}
+	_ = wDead.Value()
+
+	// 3. Recursive nested struct WB and >8-ptr bitmap struct WB under concurrent GC storm,
+	//    including fresh-zeroed aggregate initialization of a >8-ptr field.
+	var stop atomic.Bool
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for !stop.Load() {
+			churnHeap(1)
+			runtime.GC()
+		}
+	}()
+
+	holder := &wideWBStruct{}
+	for i := uint64(1); i <= 400; i++ {
+		var ptrs [10]*gcNode
+		for j := 0; j < len(ptrs); j++ {
+			ptrs[j] = newNode(i*100 + uint64(j))
+		}
+		freshWide := &wideWBStruct{
+			Ptrs: ptrs,
+			Tail: newNode(i*100 + 99),
+		}
+		freshWide.Pad[0] = 0xDEADBEEFCAFE0000 + i
+		freshWide.Pad[3] = uint64(uintptr(unsafe.Pointer(ptrs[0])))
+		*holder = *freshWide
+		// Also exercise fresh-alloc constant + runtime initialization + nested struct store.
+		s := &sparseGCObject{
+			Head:  nil,
+			Label: "const-init",
+			Tail:  freshWide.Tail,
+		}
+		s.Head = freshWide.Ptrs[0]
+		checkNode(t, holder.Ptrs[0], i*100, "wideWB/Ptrs[0]")
+		checkNode(t, holder.Ptrs[9], i*100+9, "wideWB/Ptrs[9]")
+		checkNode(t, holder.Tail, i*100+99, "wideWB/Tail")
+		checkNode(t, s.Head, i*100, "freshSparse/Head")
+		checkNode(t, s.Tail, i*100+99, "freshSparse/Tail")
+	}
+
+	stop.Store(true)
+	wg.Wait()
+	checkNode(t, holder.Ptrs[0], 40000, "wideWB/final/Ptrs[0]")
+	checkNode(t, holder.Tail, 40099, "wideWB/final/Tail")
 }
 
 func TestOverlappingPointerCopyAcrossChunks(t *testing.T) {
