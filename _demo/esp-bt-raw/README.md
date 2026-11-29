@@ -23,8 +23,8 @@ against it, gated in four steps.
                          float-ABI metadata cleared (normalize-bt-blobs.sh;
                          integer ABI identical, same method as the WiFi demo)
       chips/             esp32s31 chip headers - gitignored, rebuilt by
-                         extract-chips.sh, trimmed to the set the build
-                         actually includes (chips/MANIFEST.sha256)
+                         extract-chips.sh, pruned to the #include closure the
+                         build reaches (trim-chips.sh, MANIFEST.sha256)
       include/           BT-specific headers (btdm_*.h etc., committed)
       svc/               C shim sources: HCI transport glue, controller
                          init, coex, os_msys/mempool seeds (committed)
@@ -54,7 +54,8 @@ v1.2.0, and a Python venv with bumble for the peer (the one
 `../esp-idf-ble/idfproj/host/bumble_peer.py` expects).
 
     ./extract-vendor.sh      # NimBLE sources from the pinned image
-    ./extract-chips.sh && btparts/chips/trim-chips.sh   # chip headers
+    ./extract-chips.sh       # chip headers (superset)
+    ./build.sh && ./trim-chips.sh && ./build.sh   # prune to the used set
     ./normalize-bt-blobs.sh  # lib-soft/ from lib/
     ./gen-cflags.sh          # btparts/cflags.rsp
     ./build.sh               # bt.bin.elf + bt.bin.bin (app image)

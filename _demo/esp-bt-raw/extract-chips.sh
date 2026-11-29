@@ -29,4 +29,4 @@ cp $C/esp_security/include/esp_crypto_lock.h $C/esp_security/include/esp_crypto_
 rm -rf /out/hal/axi_icm_ll.h /out/hal/cpu_utility_ll.h /out/hal/crosscore_int_ll.h /out/hal/lp_*.h 2>/dev/null || true
 '
 echo "chips extracted: $(find "$OUT" -name '*.h' | wc -l | tr -d ' ') headers"
-echo "trim with: build, then run trim-chips.sh against the used set"
+echo "trim with: build, then run trim-chips.sh (include closure)"
