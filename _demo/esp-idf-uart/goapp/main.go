@@ -199,23 +199,26 @@ func main() {
 	// The 128-byte write-and-drain and the empty-RX poll cost; the cycle
 	// CSR is the baremetal bench's timebase. The [bench] prefix keeps
 	// these lines out of the golden comparison.
-	start := benchCycles()
-	var msg [128]byte
-	n, werr := uart.Write(uart.UART1, msg[:])
-	if werr == nil && n == 128 {
-		if ferr := uart.FlushOutput(uart.UART1, 500); ferr == nil {
-			per := (benchCycles() - start) / 128
-			println("[bench] uart tx128 cyc/byte=" + dec32(per))
+	if ierr := uart.Init(uart.UART1, 17, 18, 115200); ierr == nil {
+		start := benchCycles()
+		var msg [128]byte
+		n, werr := uart.Write(uart.UART1, msg[:])
+		if werr == nil && n == 128 {
+			if ferr := uart.FlushOutput(uart.UART1, 500); ferr == nil {
+				per := (benchCycles() - start) / 128
+				println("[bench] uart tx128 cyc/byte=" + dec32(per))
+			}
 		}
-	}
-	start = benchCycles()
-	for i := 0; i < 1000; i++ {
-		if _, aerr := uart.Available(uart.UART1); aerr != nil {
-			break
+		start = benchCycles()
+		for i := 0; i < 1000; i++ {
+			if _, aerr := uart.Available(uart.UART1); aerr != nil {
+				break
+			}
 		}
+		per := (benchCycles() - start) / 1000
+		println("[bench] uart poll cyc=" + dec32(per))
+		_ = uart.Deinit(uart.UART1)
 	}
-	per := (benchCycles() - start) / 1000
-	println("[bench] uart poll cyc=" + dec32(per))
 
 	println("[go] uart PASS")
 }
