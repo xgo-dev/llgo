@@ -398,7 +398,6 @@ func mutexLock(h uintptr, tickMs uint32) bool {
 		}
 	} else {
 		if !m.mu.TryLock() {
-			println("bt-raw: mutex block h=", int(h), "owner=", int(m.owner), "self=", int(self))
 			m.mu.Lock()
 		}
 	}

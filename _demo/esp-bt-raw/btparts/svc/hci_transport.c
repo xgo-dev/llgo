@@ -27,9 +27,6 @@ hci_transport_controller_rx(hci_driver_data_type_t data_type, uint8_t *data, uin
 {
     int rc;
     hci_driver_packet_t *pkt;
-    extern int printf(const char *, ...);
-    printf("hcit: controller_rx type=%d len=%u status=%d\n", (int)data_type, (unsigned)length,
-           (int)esp_bt_controller_get_status());
 
     if (esp_bt_controller_get_status() != ESP_BT_CONTROLLER_STATUS_ENABLED) {
         return -1;
@@ -79,8 +76,6 @@ hci_transport_controller_le_evt_tx(uint8_t *hci_ev, void *arg)
 {
     /* TODO: In order to support dual-host mode, use legacy interfaces for ble when nimble host is enabled */
     uint32_t len;
-    extern int printf(const char *, ...);
-    printf("hcit: le_evt_tx ev0=%02x\n", hci_ev ? hci_ev[0] : 0xff);
 
     if (esp_bt_controller_get_status() != ESP_BT_CONTROLLER_STATUS_ENABLED) {
         r_ble_hci_trans_buf_free(hci_ev);

@@ -35,23 +35,10 @@ ble_transport_dummy_host_recv_cb(hci_driver_data_type_t type, uint8_t *data, uin
 static int
 ble_transport_host_recv_cb(hci_driver_data_type_t type, uint8_t *data, uint16_t len)
 {
-    extern int printf(const char *, ...);
-    printf("hci: host_recv type=%d len=%u\n", (int)type, (unsigned)len);
     int rc = 0;
     if (type == HCI_DRIVER_TYPE_ACL) {
-        { struct os_mbuf *om = (struct os_mbuf *)data;
-          extern int printf(const char *, ...);
-          printf("hci: acl rx om=%p dlen=%u pb=0x%02x first=%02x:%02x:%02x:%02x\n",
-                 (void *)om, (unsigned)(om ? om->om_len : 0),
-                 (unsigned)(om ? (om->om_data[-1] & 0x30) : 0),
-                 om && om->om_len > 0 ? om->om_data[0] : 0,
-                 om && om->om_len > 1 ? om->om_data[1] : 0,
-                 om && om->om_len > 2 ? om->om_data[2] : 0,
-                 om && om->om_len > 3 ? om->om_data[3] : 0); }
 #if CONFIG_BT_NIMBLE_ROLE_CENTRAL || CONFIG_BT_NIMBLE_ROLE_PERIPHERAL
         rc = ble_transport_to_hs_acl((struct os_mbuf *)data);
-        { extern int printf(const char *, ...);
-          printf("hci: acl dispatch rc=%d\n", rc); }
 #else
         os_mbuf_free_chain((struct os_mbuf *)data);
 #endif
@@ -83,27 +70,12 @@ ble_transport_to_ll_cmd_impl(void *buf)
     hci_driver_packet_t *pkt;
     uint16_t len;
 
-    extern int printf(const char *, ...);
-    printf("hci: to_ll_cmd impl buf=%p\n", buf);
     pkt = HCI_DRIVER_D2P(buf);
     /* buf layout is [Opcode L][Opcode H][Len][Params] (no type prefix);
      * buf+2 IS the parameter length byte and len+3 correctly covers opcode(2)+len(1)+params. */
     len = *(uint8_t *)(buf + 2);
     pkt->length = len + 3;
-    { unsigned c; __asm__ volatile("rdcycle %0" : "=r"(c));
-      printf("hci: cyc=%u\n", (unsigned)(c / 1000u)); }
-    printf("hci: pkt=%p type=%d len=%u dptr=%p d0=%02x %02x %02x\n", (void*)pkt,
-           (int)pkt->type, (unsigned)pkt->length, (void*)pkt->data,
-           pkt->data ? pkt->data[0] : 0, pkt->data ? pkt->data[1] : 0,
-           pkt->data ? pkt->data[2] : 0);
-    printf("hci: raw %02x %02x %02x %02x %02x %02x %02x %02x\n",
-           pkt->data ? pkt->data[0] : 0, pkt->data ? pkt->data[1] : 0,
-           pkt->data ? pkt->data[2] : 0, pkt->data ? pkt->data[3] : 0,
-           pkt->data ? pkt->data[4] : 0, pkt->data ? pkt->data[5] : 0,
-           pkt->data ? pkt->data[6] : 0, pkt->data ? pkt->data[7] : 0);
-    int _rc = hci_driver_host_cmd_tx((uint8_t *)pkt);
-    printf("hci: cmd_tx rc=%d\n", _rc);
-    return _rc;
+    return hci_driver_host_cmd_tx((uint8_t *)pkt);
 }
 
 int

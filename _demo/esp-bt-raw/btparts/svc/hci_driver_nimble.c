@@ -33,8 +33,6 @@ static int
 hci_driver_vhci_tx(hci_driver_data_type_t data_type, uint8_t *data, uint32_t length,
                    hci_driver_direction_t dir)
 {
-    extern int printf(const char *, ...);
-    printf("vhd: tx type=%d len=%u dir=%d\n", (int)data_type, (unsigned)length, (int)dir);
 #if 1
     hci_driver_packet_t *pkt;
 
