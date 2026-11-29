@@ -10,6 +10,7 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"unsafe"
 )
 
 // Each hybrid test starts with an independent process-wide slot counter.
@@ -133,8 +134,8 @@ func TestPoolHybridSparseLateSlot(t *testing.T) {
 	if !runPoolHybridInFreshProcess(t) {
 		return
 	}
-	// Reserve the early slots on the test thread, then have fresh threads
-	// touch only a distant slot.
+	// Reserve the early slots on the test thread. Each worker starts on the
+	// first page, then touches a distant slot for the first time.
 	early := make([]sync.Pool, 900)
 	for i := range early {
 		early[i].Put(&early[i])
@@ -143,11 +144,19 @@ func TestPoolHybridSparseLateSlot(t *testing.T) {
 	late.Put(&late)
 	const workers = 32
 	ready := make(chan struct{}, workers)
+	warm := make(chan struct{})
 	start := make(chan struct{})
 	done := make(chan struct{}, workers)
+	release := make(chan struct{})
+	defer close(release)
 	for range workers {
 		go func() {
 			runtime.LockOSThread()
+			ready <- struct{}{}
+			<-warm
+			// Measure first-use initialization separately from distant-slot growth.
+			early[0].Put(&late)
+			early[0].Get()
 			ready <- struct{}{}
 			<-start
 			late.Put(&late)
@@ -155,18 +164,30 @@ func TestPoolHybridSparseLateSlot(t *testing.T) {
 				t.Errorf("late pool returned %v, want %p", got, &late)
 			}
 			done <- struct{}{}
+			<-release // Keep thread teardown outside the allocation window.
 		}()
 	}
 	for range workers {
 		<-ready
 	}
-	var before, after runtime.MemStats
+	var cold, before, after runtime.MemStats
+	runtime.ReadMemStats(&cold)
+	close(warm)
+	for range workers {
+		<-ready
+	}
 	runtime.ReadMemStats(&before)
 	close(start)
 	for range workers {
 		<-done
 	}
 	runtime.ReadMemStats(&after)
+	// Catch an eager dense table even when it was allocated by the first Put.
+	// Each populated slot would require both a victim and a local pointer.
+	denseBytes := uint64(workers * len(early) * int(unsafe.Sizeof([2]uintptr{})))
+	if delta := before.TotalAlloc - cold.TotalAlloc; delta >= denseBytes {
+		t.Fatalf("initializing %d pool threads allocated %d bytes, dense slots would cost %d", workers, delta, denseBytes)
+	}
 	if delta := after.TotalAlloc - before.TotalAlloc; delta > 128<<10 {
 		t.Fatalf("touching one late slot on %d threads allocated %d bytes", workers, delta)
 	}
