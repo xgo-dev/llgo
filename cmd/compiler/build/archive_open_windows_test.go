@@ -146,3 +146,26 @@ func TestOpenPCLNArchiveMissing(t *testing.T) {
 		t.Fatalf("missing archive: %v", err)
 	}
 }
+
+func TestReplaceFilePreservesArchiveHeldByWindowsReader(t *testing.T) {
+	dst, release := lockPCLNTestArchive(t)
+	src := filepath.Join(filepath.Dir(dst), "rebuilt.a")
+	if err := os.WriteFile(src, []byte("rebuilt archive"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := replaceFile(src, dst); err == nil {
+		t.Fatal("replaced an archive held without delete sharing")
+	}
+	if err := release(); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := os.ReadFile(dst); err != nil || string(got) != "archive contents" {
+		t.Fatalf("existing archive = %q, err = %v", got, err)
+	}
+	if err := replaceFile(src, dst); err != nil {
+		t.Fatalf("replace after reader closed: %v", err)
+	}
+	if got, err := os.ReadFile(dst); err != nil || string(got) != "rebuilt archive" {
+		t.Fatalf("rebuilt archive = %q, err = %v", got, err)
+	}
+}

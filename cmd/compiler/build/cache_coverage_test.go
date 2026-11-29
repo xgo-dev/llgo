@@ -1132,11 +1132,10 @@ func TestPublishImmutableCacheFiles(t *testing.T) {
 		t.Fatalf("writeFileImmutableBytes: %v", err)
 	}
 
-	// Simulate rename failure when immutable dst already exists (e.g., Windows sharing violation):
-	// publishImmutableFile must preserve dst and succeed without removing dst.
+	// A missing staged artifact cannot validate an existing cache entry.
 	missingSrc := filepath.Join(dir, "already-gone.tmp")
-	if err := publishImmutableFile(missingSrc, dstArchive); err != nil {
-		t.Fatalf("publishImmutableFile with existing non-empty dst failed: %v", err)
+	if err := publishImmutableFile(missingSrc, dstArchive); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("publish missing artifact: got %v, want ErrNotExist", err)
 	}
 	if got, err := os.ReadFile(dstArchive); err != nil || string(got) != "archive-bytes" {
 		t.Fatalf("existing immutable dst was altered: %q, err=%v", got, err)
@@ -1156,6 +1155,52 @@ func TestPublishImmutableCacheFiles(t *testing.T) {
 	}
 	if info, err := os.Stat(subDir); err != nil || !info.IsDir() {
 		t.Fatalf("directory destination should remain intact: %v", err)
+	}
+}
+
+func TestPublishImmutableFileWithProtectedDestination(t *testing.T) {
+	dir := t.TempDir()
+	dstDir := filepath.Join(dir, "cache")
+	if err := os.Mkdir(dstDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	dst := filepath.Join(dstDir, "entry")
+	if err := os.WriteFile(dst, []byte("good"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if runtime.GOOS == "windows" {
+		if err := os.Chmod(dst, 0o444); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(dst, 0o644) })
+	} else {
+		skipUnreadableDir(t)
+		if err := os.Chmod(dstDir, 0o555); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(dstDir, 0o755) })
+	}
+	for _, contents := range []string{"good", "junk", "truncated"} {
+		t.Run(contents, func(t *testing.T) {
+			src := filepath.Join(dir, contents)
+			if err := os.WriteFile(src, []byte(contents), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			err := publishImmutableFile(src, dst)
+			if contents == "good" {
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, err := os.Stat(src); !errors.Is(err, os.ErrNotExist) {
+					t.Fatalf("duplicate staged file still present: %v", err)
+				}
+			} else if err == nil {
+				t.Fatal("accepted different published contents")
+			}
+			if got, err := os.ReadFile(dst); err != nil || string(got) != "good" {
+				t.Fatalf("existing cache entry = %q, err = %v", got, err)
+			}
+		})
 	}
 }
 

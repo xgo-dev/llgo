@@ -893,44 +893,31 @@ func sameFilePath(a, b string) (bool, error) {
 }
 
 func publishImmutableFile(src, dst string) error {
-	err := os.Rename(src, dst)
+	err := replaceFile(src, dst)
 	if err == nil {
 		return nil
 	}
-	// Content-addressed cache artifacts are immutable once published. If a
-	// concurrent process already published dst (and may hold it open for
-	// reading/linking on Windows), keep dst intact and discard our duplicate.
-	if info, statErr := os.Lstat(dst); statErr == nil && !info.IsDir() && info.Size() > 0 {
-		_ = os.Remove(src)
-		return nil
+	// A reader can prevent replacement on Windows. Reuse the published bytes
+	// only when they match the staged artifact, including for forced rebuilds.
+	if !sameArtifactContents(src, dst) {
+		return err
 	}
-	return replaceFile(src, dst)
+	return os.Remove(src)
 }
 
-func replaceFile(src, dst string) error {
-	err := os.Rename(src, dst)
-	if err == nil {
-		return nil
+func sameArtifactContents(src, dst string) bool {
+	staged, err := os.Lstat(src)
+	if err != nil || !staged.Mode().IsRegular() {
+		return false
 	}
-	info, statErr := os.Lstat(dst)
-	if statErr != nil {
-		if os.IsNotExist(statErr) {
-			return os.Rename(src, dst)
-		}
-		return err
+	published, err := os.Lstat(dst)
+	if err != nil || !published.Mode().IsRegular() || staged.Size() != published.Size() {
+		return false
 	}
-	// os.Remove deletes an empty directory. Keep the original rename error so
-	// callers cannot replace a directory with a regular file.
-	if info.IsDir() {
-		return err
+	want, err := digestFile(src)
+	if err != nil {
+		return false
 	}
-	// Windows cannot replace a destination that still has an open handle, and
-	// some antivirus scanners keep one briefly after Close. Remove then retry.
-	if rmErr := os.Remove(dst); rmErr != nil && !os.IsNotExist(rmErr) {
-		return err
-	}
-	if err2 := os.Rename(src, dst); err2 != nil {
-		return err
-	}
-	return nil
+	got, err := digestFile(dst)
+	return err == nil && got == want
 }

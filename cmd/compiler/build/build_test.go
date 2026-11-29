@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"debug/macho"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"github.com/xgo-dev/llgo/target"
 	"github.com/xgo-dev/llgo/types"
@@ -130,8 +131,11 @@ func TestMain(m *testing.M) {
 		}
 		os.Exit(0)
 	}
-	if os.Getenv("LLGO_TEST_FAILING_ARCHIVER") == "1" {
+	if mode := os.Getenv("LLGO_TEST_FAILING_ARCHIVER"); mode != "" {
 		_, _ = io.Copy(io.Discard, os.Stdin)
+		if mode == "missing-output" {
+			os.Exit(0)
+		}
 		fmt.Fprintln(os.Stderr, "merge failed")
 		os.Exit(7)
 	}
@@ -3108,6 +3112,32 @@ func TestCreateMergedArchiveFileErrors(t *testing.T) {
 	}
 	if err := ctx.createMergedArchiveFile(filepath.Join(td, "failed.a"), []string{input}); err == nil || !strings.Contains(err.Error(), "merge failed") {
 		t.Fatalf("createMergedArchiveFile error = %v, want archiver output", err)
+	}
+}
+
+func TestCArchivePreservesOutputOnPublishError(t *testing.T) {
+	dir := t.TempDir()
+	dst := filepath.Join(dir, "previous.a")
+	const previous = "!<arch>\n" // A valid empty archive.
+	if err := os.WriteFile(dst, []byte(previous), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	input := filepath.Join(dir, "input.o")
+	if err := os.WriteFile(input, []byte("object"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	ar, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("LLGO_AR", ar)
+	t.Setenv("LLGO_TEST_FAILING_ARCHIVER", "missing-output")
+	ctx := &context{buildConf: &Config{BuildMode: BuildModeCArchive}}
+	if err := linkObjFiles(ctx, dst, []string{input}, nil, false); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("missing archiver output: got %v, want ErrNotExist", err)
+	}
+	if got, err := os.ReadFile(dst); err != nil || string(got) != previous {
+		t.Fatalf("previous output = %q, err = %v", got, err)
 	}
 }
 
