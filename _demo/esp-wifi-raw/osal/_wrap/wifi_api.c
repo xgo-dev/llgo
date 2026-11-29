@@ -207,12 +207,17 @@ int esp_wifi_init(const wifi_init_config_t *config) {
         return r;
     }
     s_wifi_inited = true;
-    /* The blob's wifi_log drops messages when *(0x2f0045d8) (g_ic+0x5c, the
-     * internal log level) is below the message level. Its connect state
-     * machine (cnx_sta_connect_cmd, cnx_start_handoff_cb, the auth rounds)
-     * logs at level 4, which was silently filtered. Raise it to 5 so the
-     * join chain narrates itself on the console. */
-    *(volatile uint8_t *)0x2f0045d8u = 5;
+    /* The blob's wifi_log drops messages when *(g_ic+0x5c) (the internal log
+     * level) is below the message level. Its connect state machine
+     * (cnx_sta_connect_cmd, cnx_start_handoff_cb, the auth rounds) logs at
+     * level 4, which is silently filtered. Raise it to 5 so the join chain
+     * narrates itself on the console. The anchor must be the linked g_ic
+     * symbol, not a frozen address: every blob address moves with the
+     * build, and a stale constant writes 5 into whatever now lives there. */
+    {
+        extern uint8_t g_ic[];
+        *(volatile uint8_t *)(void *)(g_ic + 0x5c) = 5;
+    }
     return 0;
 }
 
