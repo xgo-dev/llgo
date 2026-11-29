@@ -2638,7 +2638,8 @@ void hgc_free_root(void *ptr) {
 static void require_gc_metadata(const void *p) {
     if (!p) {
         static const char message[] = "HybridGC: out of memory allocating collector metadata\n";
-        (void)write(STDERR_FILENO, message, sizeof(message) - 1);
+        ssize_t written = write(STDERR_FILENO, message, sizeof(message) - 1);
+        (void)written;
         abort();
     }
 }
@@ -4437,7 +4438,7 @@ HGCThread *hgc_register_thread(void *stack_top_hint) {
     return th;
 }
 
-void hgc_unregister_thread(HGCThread *th) {
+void hgc_unregister_thread(HGCThread *volatile th) {
     if (!th) {
         th = tls_thread;
         if (!th) {
