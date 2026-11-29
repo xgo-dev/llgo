@@ -1,4 +1,4 @@
-//go:build !llgo.idf
+//go:build !llgo.idf && !(llgo && baremetal && esp32s31)
 
 // Host build (go build / go vet / gopls): the C glue only exists in the
 // ESP-IDF link environment, so every binding reports errUnsupported. It lies
