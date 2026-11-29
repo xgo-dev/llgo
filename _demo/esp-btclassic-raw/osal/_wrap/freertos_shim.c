@@ -1,0 +1,294 @@
+/* FreeRTOS API over the OSAL exports - the classic link's OS surface.
+ *
+ * Bluedroid and its osi layer call the FreeRTOS API directly (osi/thread.c
+ * creates the BTC/BTU/HCI-host tasks, osi/fixed_queue.c carries every
+ * inter-task message, btc_main.c synchronizes bring-up on a binary
+ * semaphore, btc_spp.c arbitrates its TX slots on an event group). All of
+ * it lands here, on the same OSAL primitives the closed-source controller
+ * blob reaches through btdm_osal_llgo.c.
+ *
+ * Semantics notes:
+ *   - ticks are milliseconds (the OSAL's time base; configTICK_RATE_HZ is
+ *     1000 in the shim header), so TickType_t arguments pass through 1:1.
+ *   - semaphores vs mutexes: FreeRTOS types both as SemaphoreHandle_t, but
+ *     this build has distinct OSAL objects and distinct deletes for them.
+ *     Every shim handle is a tagged box {kind, osal handle} so
+ *     vSemaphoreDelete dispatches correctly.
+ *   - xSemaphoreTakeRecursive/GiveRecursive go to the OSAL recursive mutex;
+ *     the plain mutex variants go to the OSAL (non-recursive) mutex.
+ *   - vTaskSuspend(NULL) is osi_thread_run's exit path: FreeRTOS tasks
+ *     cannot return from their body, our goroutines can - the shim parks
+ *     the calling goroutine forever, which is the same observable state.
+ *   - scheduler-suspend (vTaskSuspendAll/xTaskResumeAll) only appears in
+ *     OSI_THREAD_DEBUG dump code; no-ops keep that dead code linkable.
+ */
+#include <stdint.h>
+#include <stddef.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "FreeRTOS.h"
+#include "task.h"
+#include "queue.h"
+#include "semphr.h"
+#include "event_groups.h"
+#include "esp_timer.h"
+
+/* ---- OSAL exports (osal/exported.go + bt_exports.go, llgo //export) ---- */
+extern int32_t llgo_osal_task_create(uintptr_t fn, uintptr_t name, uint32_t stack,
+                                     uintptr_t param, uint32_t prio, uintptr_t handleOut);
+extern void llgo_osal_task_delete(uintptr_t h);
+extern uint32_t llgo_osal_task_get_current_task(void);
+extern void llgo_osal_task_delay(uint32_t ms);
+extern uintptr_t llgo_osal_queue_create(uint32_t len, uint32_t itemSize);
+extern void llgo_osal_queue_delete(uintptr_t h);
+extern int32_t llgo_osal_queue_send(uintptr_t h, uintptr_t item, uint32_t tickMs);
+extern int32_t llgo_osal_queue_send_to_front(uintptr_t h, uintptr_t item, uint32_t tickMs);
+extern int32_t llgo_osal_queue_recv(uintptr_t h, uintptr_t item, uint32_t tickMs);
+extern uint32_t llgo_osal_queue_msg_waiting(uintptr_t h);
+extern uintptr_t llgo_osal_semphr_create(uint32_t max, uint32_t init);
+extern void llgo_osal_semphr_delete(uintptr_t h);
+extern int32_t llgo_osal_semphr_take(uintptr_t h, uint32_t tickMs);
+extern int32_t llgo_osal_semphr_give(uintptr_t h);
+extern uintptr_t llgo_osal_mutex_create(void);
+extern void llgo_osal_mutex_delete(uintptr_t h);
+extern int32_t llgo_osal_mutex_lock(uintptr_t h, uint32_t tickMs);
+extern int32_t llgo_osal_mutex_unlock(uintptr_t h);
+extern uintptr_t llgo_osal_recursive_mutex_create(void);
+extern uintptr_t llgo_osal_event_group_create(void);
+extern void llgo_osal_event_group_delete(uintptr_t h);
+extern uint32_t llgo_osal_event_group_set_bits(uintptr_t h, uint32_t bits);
+extern uint32_t llgo_osal_event_group_clear_bits(uintptr_t h, uint32_t bits);
+extern uint32_t llgo_osal_event_group_wait_bits(uintptr_t h, uintptr_t bits, int32_t clearOnExit,
+                                                int32_t waitForAllBits, uint32_t tickMs);
+extern uint32_t llgo_osal_esp_timer_ms(void);
+extern int64_t llgo_osal_esp_timer_us(void);
+extern uintptr_t llgo_osal_timer_alloc(uintptr_t owner);
+extern void llgo_osal_timer_free(uintptr_t h);
+extern void llgo_osal_timer_arm_us(uintptr_t h, uint32_t us, int32_t repeat);
+extern void llgo_osal_timer_disarm(uintptr_t h);
+extern void llgo_osal_timer_setfn(uintptr_t h, uintptr_t fn, uintptr_t arg);
+extern int32_t llgo_osal_timer_is_active(uintptr_t h);
+
+/* ---- tasks ---- */
+
+BaseType_t xTaskCreate(TaskFunction_t fn, const char *name, uint32_t stack,
+                       void *arg, UBaseType_t prio, TaskHandle_t *handle) {
+    return llgo_osal_task_create((uintptr_t)fn, (uintptr_t)name, stack, (uintptr_t)arg,
+                                 (uint32_t)prio, (uintptr_t)handle);
+}
+
+BaseType_t xTaskCreatePinnedToCore(TaskFunction_t fn, const char *name, uint32_t stack,
+                                   void *arg, UBaseType_t prio, TaskHandle_t *handle,
+                                   BaseType_t core) {
+    (void)core; /* single hart */
+    return xTaskCreate(fn, name, stack, arg, prio, handle);
+}
+
+void vTaskDelete(TaskHandle_t h) { llgo_osal_task_delete((uintptr_t)h); }
+void vTaskDelay(uint32_t ms) { llgo_osal_task_delay(ms); }
+TickType_t xTaskGetTickCount(void) { return llgo_osal_esp_timer_ms(); }
+TickType_t xTaskGetTickCountFromISR(void) { return llgo_osal_esp_timer_ms(); }
+TaskHandle_t xTaskGetCurrentTaskHandle(void) {
+    return (void *)(uintptr_t)llgo_osal_task_get_current_task();
+}
+
+/* osi_thread_run's exit path: FreeRTOS self-suspends the task; park here. */
+void vTaskSuspend(TaskHandle_t h) {
+    if (h != NULL && h != xTaskGetCurrentTaskHandle()) {
+        /* cross-task suspend never happens on the compiled paths; refuse
+         * loudly instead of silently killing another goroutine. */
+        llgo_osal_task_delay(0xffffffffu);
+    }
+    for (;;) {
+        __asm__ volatile ("wfi");
+    }
+}
+
+void vTaskSuspendAll(void) {}
+BaseType_t xTaskResumeAll(void) { return pdTRUE; }
+void vTaskPrioritySet(TaskHandle_t h, UBaseType_t prio) { (void)h; (void)prio; }
+UBaseType_t uxTaskPriorityGet(TaskHandle_t h) { (void)h; return 1; }
+void xTaskNotifyGive(TaskHandle_t h) { (void)h; }
+void vTaskNotifyGiveFromISR(TaskHandle_t h, BaseType_t *woken) { (void)h; (void)woken; }
+const char *pcTaskGetName(TaskHandle_t h) { (void)h; return "task"; }
+
+/* ble_log_spi_out.c only (SPI log path, config-off in this build): the TLS
+ * slot storage does not exist here; the setter is a no-op. */
+void vTaskSetThreadLocalStoragePointerAndDelCallback(TaskHandle_t h, int idx, void *v,
+                                                     void (*del)(int, void *)) {
+    (void)h; (void)idx; (void)v; (void)del;
+}
+
+/* ---- queues ---- */
+
+QueueHandle_t xQueueCreate(UBaseType_t len, UBaseType_t itemSize) {
+    return (void *)llgo_osal_queue_create((uint32_t)len, (uint32_t)itemSize);
+}
+void vQueueDelete(QueueHandle_t q) { llgo_osal_queue_delete((uintptr_t)q); }
+BaseType_t xQueueSend(QueueHandle_t q, const void *item, TickType_t ticks) {
+    return llgo_osal_queue_send((uintptr_t)q, (uintptr_t)item, (uint32_t)ticks);
+}
+BaseType_t xQueueSendToFront(QueueHandle_t q, const void *item, TickType_t ticks) {
+    return llgo_osal_queue_send_to_front((uintptr_t)q, (uintptr_t)item, (uint32_t)ticks);
+}
+BaseType_t xQueueSendToBack(QueueHandle_t q, const void *item, TickType_t ticks) {
+    return llgo_osal_queue_send((uintptr_t)q, (uintptr_t)item, (uint32_t)ticks);
+}
+BaseType_t xQueueReceive(QueueHandle_t q, void *out, TickType_t ticks) {
+    return llgo_osal_queue_recv((uintptr_t)q, (uintptr_t)out, (uint32_t)ticks);
+}
+BaseType_t xQueuePeek(QueueHandle_t q, void *out, TickType_t ticks) {
+    /* no OSAL peek: emulate as receive-then-put-to-front (the only caller is
+     * debug code; keep the shape honest). */
+    if (!llgo_osal_queue_recv((uintptr_t)q, (uintptr_t)out, (uint32_t)ticks)) return pdFALSE;
+    llgo_osal_queue_send_to_front((uintptr_t)q, (uintptr_t)out, 0);
+    return pdTRUE;
+}
+UBaseType_t uxQueueMessagesWaiting(QueueHandle_t q) {
+    return (UBaseType_t)llgo_osal_queue_msg_waiting((uintptr_t)q);
+}
+BaseType_t xQueueIsQueueEmptyFromISR(QueueHandle_t q) {
+    return llgo_osal_queue_msg_waiting((uintptr_t)q) == 0;
+}
+
+/* ---- semaphores / mutexes (tagged handles) ---- */
+
+enum { FRT_KIND_SEM = 1, FRT_KIND_MUTEX = 2, FRT_KIND_RMUTEX = 3 };
+
+typedef struct {
+    uint8_t kind;
+    uintptr_t h;
+} frt_sem_t;
+
+static SemaphoreHandle_t frt_sem_new(uint8_t kind, uintptr_t h) {
+    frt_sem_t *s = (frt_sem_t *)malloc(sizeof(*s));
+    if (!s) return NULL;
+    s->kind = kind;
+    s->h = h;
+    return (SemaphoreHandle_t)s;
+}
+
+SemaphoreHandle_t xSemaphoreCreateBinary(void) {
+    return frt_sem_new(FRT_KIND_SEM, llgo_osal_semphr_create(1, 0));
+}
+SemaphoreHandle_t xSemaphoreCreateCounting(UBaseType_t max, UBaseType_t init) {
+    return frt_sem_new(FRT_KIND_SEM, llgo_osal_semphr_create((uint32_t)max, (uint32_t)init));
+}
+SemaphoreHandle_t xSemaphoreCreateMutex(void) {
+    return frt_sem_new(FRT_KIND_MUTEX, llgo_osal_mutex_create());
+}
+SemaphoreHandle_t xSemaphoreCreateRecursiveMutex(void) {
+    return frt_sem_new(FRT_KIND_RMUTEX, llgo_osal_recursive_mutex_create());
+}
+SemaphoreHandle_t xSemaphoreCreateRecursiveMutexStatic(void *store) {
+    (void)store;
+    return xSemaphoreCreateRecursiveMutex();
+}
+
+void vSemaphoreDelete(SemaphoreHandle_t sh) {
+    frt_sem_t *s = (frt_sem_t *)sh;
+    if (!s) return;
+    switch (s->kind) {
+    case FRT_KIND_SEM:    llgo_osal_semphr_delete(s->h); break;
+    case FRT_KIND_MUTEX:  llgo_osal_mutex_delete(s->h); break;
+    case FRT_KIND_RMUTEX: llgo_osal_mutex_delete(s->h); break;
+    }
+    free(s);
+}
+
+/* FreeRTOS xSemaphoreTake/Give are generic: they work on both counting and
+ * binary semaphores AND on (recursive) mutexes. Dispatch on the tag. */
+BaseType_t xSemaphoreTake(SemaphoreHandle_t sh, TickType_t ticks) {
+    frt_sem_t *s = (frt_sem_t *)sh;
+    if (!s) return pdFALSE;
+    if (s->kind == FRT_KIND_SEM) {
+        return llgo_osal_semphr_take(s->h, (uint32_t)ticks);
+    }
+    return llgo_osal_mutex_lock(s->h, (uint32_t)ticks);
+}
+BaseType_t xSemaphoreGive(SemaphoreHandle_t sh) {
+    frt_sem_t *s = (frt_sem_t *)sh;
+    if (!s) return pdFALSE;
+    if (s->kind == FRT_KIND_SEM) {
+        return llgo_osal_semphr_give(s->h);
+    }
+    return llgo_osal_mutex_unlock(s->h);
+}
+BaseType_t xSemaphoreTakeRecursive(SemaphoreHandle_t sh, TickType_t ticks) {
+    frt_sem_t *s = (frt_sem_t *)sh;
+    if (!s || s->kind != FRT_KIND_RMUTEX) return pdFALSE;
+    return llgo_osal_mutex_lock(s->h, (uint32_t)ticks);
+}
+BaseType_t xSemaphoreGiveRecursive(SemaphoreHandle_t sh) {
+    frt_sem_t *s = (frt_sem_t *)sh;
+    if (!s || s->kind != FRT_KIND_RMUTEX) return pdFALSE;
+    return llgo_osal_mutex_unlock(s->h);
+}
+
+/* ---- event groups ---- */
+
+EventGroupHandle_t xEventGroupCreate(void) { return (void *)llgo_osal_event_group_create(); }
+void vEventGroupDelete(EventGroupHandle_t g) { llgo_osal_event_group_delete((uintptr_t)g); }
+EventBits_t xEventGroupSetBits(EventGroupHandle_t g, EventBits_t bits) {
+    return llgo_osal_event_group_set_bits((uintptr_t)g, bits);
+}
+EventBits_t xEventGroupClearBits(EventGroupHandle_t g, EventBits_t bits) {
+    return llgo_osal_event_group_clear_bits((uintptr_t)g, bits);
+}
+EventBits_t xEventGroupWaitBits(EventGroupHandle_t g, EventBits_t bits, BaseType_t clearOnExit,
+                                BaseType_t waitForAllBits, TickType_t ticks) {
+    TickType_t t = ticks;
+    if (t == portMAX_DELAY) t = portMAX_DELAY; /* the OSAL forever sentinel */
+    else if (t != 0 && t < 1) t = 1;
+    return llgo_osal_event_group_wait_bits((uintptr_t)g, (uintptr_t)bits,
+                                           (int32_t)clearOnExit, (int32_t)waitForAllBits,
+                                           (uint32_t)t);
+}
+
+/* ---- heap (allocator.c's direct pvPort* callers) ---- */
+
+void *pvPortMalloc(size_t size) { return malloc(size); }
+void *pvPortZalloc(size_t size) { return calloc(1, size); }
+void vPortFree(void *p) { free(p); }
+size_t xPortGetFreeHeapSize(void) { return 0; /* no fixed heap; newlib sbrk owns SRAM */ }
+
+/* ---- esp_timer over the OSAL timer registry ---- */
+
+int64_t esp_timer_get_time(void) { return llgo_osal_esp_timer_us(); }
+
+int esp_timer_create(const esp_timer_create_args_t *args, esp_timer_handle_t *out) {
+    if (!args || !out) return -1;
+    uintptr_t h = llgo_osal_timer_alloc(0);
+    if (!h) return -1;
+    llgo_osal_timer_setfn(h, (uintptr_t)args->callback, (uintptr_t)args->arg);
+    *out = (esp_timer_handle_t)h;
+    return 0;
+}
+
+int esp_timer_start_once(esp_timer_handle_t h, uint64_t timeout_us) {
+    llgo_osal_timer_disarm((uintptr_t)h);
+    llgo_osal_timer_arm_us((uintptr_t)h, (uint32_t)timeout_us, 0);
+    return 0;
+}
+
+int esp_timer_start_periodic(esp_timer_handle_t h, uint64_t period_us) {
+    llgo_osal_timer_disarm((uintptr_t)h);
+    llgo_osal_timer_arm_us((uintptr_t)h, (uint32_t)period_us, 1);
+    return 0;
+}
+
+int esp_timer_stop(esp_timer_handle_t h) {
+    llgo_osal_timer_disarm((uintptr_t)h);
+    return 0;
+}
+
+int esp_timer_delete(esp_timer_handle_t h) {
+    llgo_osal_timer_disarm((uintptr_t)h);
+    llgo_osal_timer_free((uintptr_t)h);
+    return 0;
+}
+
+int esp_timer_is_active(esp_timer_handle_t h) {
+    return llgo_osal_timer_is_active((uintptr_t)h);
+}
