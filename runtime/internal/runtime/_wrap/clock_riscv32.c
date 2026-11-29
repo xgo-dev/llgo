@@ -8,9 +8,11 @@
  * (clock_fiber_baremetal.go). The cycle CSR is a base RISC-V register that
  * every real RV32 core implements, but esp-emu's esp32c3 model implements no
  * clock at all — that is why the C3 emulation suite runs no time fixtures
- * while the esp32s31 model (and real hardware) does.
+ * while the esp32s31 model (and real hardware) does. The symbol is weak:
+ * a target that owns a modeled counter overrides it (see the C3 flash
+ * target, which reads the SYSTIMER unit 0 counter).
  */
-unsigned int llgoRiscv32Cycle(void)
+__attribute__((weak)) unsigned int llgoRiscv32Cycle(void)
 {
     unsigned int cycles;
     __asm__ volatile ("csrr %0, cycle" : "=r"(cycles));

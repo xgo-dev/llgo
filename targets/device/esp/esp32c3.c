@@ -620,11 +620,16 @@ __attribute__((naked, aligned(4))) static void esp_trap_handler(void) {
 // frozen counter therefore needs a different time base, not a CSR poke; this
 // probe only says so out loud instead of letting time.Sleep spin forever.
 static void esp_probe_cycle_count(void) {
+  // Through the runtime clock symbol, not the CSR directly: a target with a
+  // different counter overrides the weak definition (the esp32c3-flash
+  // target reads the SYSTIMER), and an unimplemented CSR would trap here
+  // before the override could help.
+  extern unsigned int llgoRiscv32Cycle(void);
   uint32_t t0, t1;
-  __asm__ volatile("csrr %0, cycle" : "=r"(t0));
+  t0 = llgoRiscv32Cycle();
   for (volatile int i = 0; i < 64; i++) {
   }
-  __asm__ volatile("csrr %0, cycle" : "=r"(t1));
+  t1 = llgoRiscv32Cycle();
   if (t1 == t0) {
     static const char msg[] =
         "[c] warning: cycle counter is frozen; time.Sleep cannot advance\n";
