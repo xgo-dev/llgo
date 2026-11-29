@@ -37,8 +37,11 @@ type TranslateOptions struct {
 	// NativeBDWGC keeps foreign stack switches outside BDWGC's active stack
 	// scan. Foreign code must return before calling managed Go code.
 	NativeBDWGC bool
-	GOARM       string
-	GOAMD64     string
+	// NativeHybridGC keeps foreign stack switches outside HybridGC's active
+	// stack scan via llgo_hgc_do_blocking.
+	NativeHybridGC bool
+	GOARM          string
+	GOAMD64        string
 	// X87Mode controls explicit 386 x87 assembly lowering. The zero value uses
 	// the Go-compatible hardware lowering.
 	X87Mode extplan9asm.X87Mode
@@ -141,7 +144,13 @@ func TranslateSourceModuleForPkgWithOptions(pkg *packages.Package, sfile string,
 		return nil, err
 	}
 
-	if err := lowerNativeTailTransfers(tr.Module, src, tr.Signatures, resolve, goos, goarch, opt.NativeBDWGC); err != nil {
+	blockingSym := ""
+	if opt.NativeHybridGC {
+		blockingSym = "llgo_hgc_do_blocking"
+	} else if opt.NativeBDWGC {
+		blockingSym = "GC_do_blocking"
+	}
+	if err := lowerNativeTailTransfers(tr.Module, src, tr.Signatures, resolve, goos, goarch, blockingSym); err != nil {
 		tr.Module.Dispose()
 		return nil, err
 	}

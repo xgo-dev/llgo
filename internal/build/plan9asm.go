@@ -17,11 +17,16 @@ import (
 
 func plan9asmTranslateOptions(conf *Config, targetTags []string) llplan9asm.TranslateOptions {
 	opt := llplan9asm.TranslateOptions{GOARM: conf.GOARM, GOAMD64: conf.GOAMD64}
-	tags := splitSourcePatchBuildTags(conf.Tags)
-	opt.NativeBDWGC = conf.Goarch == "arm64" &&
+	tags := collectHybridGCBuildTags(conf, targetTags)
+	hasGC := conf.Goarch == "arm64" &&
 		(conf.Goos == "darwin" || conf.Goos == "linux") &&
-		!slices.Contains(tags, "nogc") && !slices.Contains(tags, "baremetal") &&
-		!slices.Contains(targetTags, "nogc") && !slices.Contains(targetTags, "baremetal")
+		!slices.Contains(tags, "nogc") && !slices.Contains(tags, "baremetal")
+	hybridGC, err := configureHybridGC(conf, targetTags)
+	if err != nil {
+		hybridGC = false
+	}
+	opt.NativeHybridGC = hasGC && hybridGC
+	opt.NativeBDWGC = hasGC && !opt.NativeHybridGC
 	if conf.Goarch == "386" && conf.GO386 == "softfloat" {
 		opt.X87Mode = extplan9asm.X87Software
 	}

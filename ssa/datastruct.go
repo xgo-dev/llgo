@@ -1381,7 +1381,11 @@ func (b Builder) copySlice(dst, src Expr) Expr {
 		return b.InlineCall(b.Pkg.rtFunc("SliceCopy"), dst, b.StringData(src), b.StringLen(src), size)
 	}
 	data := b.SliceData(src)
-	copied := b.InlineCall(b.Pkg.rtFunc("SliceCopy"), dst, data, b.SliceLen(src), size)
+	copyFn := "SliceCopy"
+	if b.Prog.WriteBarrierEnabled() && b.Prog.abi.HasPointers(elem.raw.Type) {
+		copyFn = "SliceCopyPtr"
+	}
+	copied := b.InlineCall(b.Pkg.rtFunc(RuntimeSymbol(copyFn, "SliceCopy", "SliceCopyPtr")), dst, data, b.SliceLen(src), size)
 	if b.Prog.hasWasmABIPadding(elem.ll) {
 		b.clearWasmCopiedHeaders(elem.ll, b.SliceData(dst).impl, data.impl, copied.impl)
 	}
@@ -1472,7 +1476,15 @@ func (b Builder) appendSlice(src, data, count Expr, size uint64, onGrow func(Bui
 				if size != 1 {
 					byteCount = b.BinOp(token.MUL, count, prog.IntVal(size, prog.Int()))
 				}
-				b.memmove(b.Advance(base, length), data, b.physicalPointerIndex(byteCount), prog.BoolVal(false))
+				dstAddr := b.Advance(base, length)
+				byteLen := b.physicalPointerIndex(byteCount)
+				if prog.WriteBarrierEnabled() && prog.abi.HasPointers(elem.raw.Type) {
+					b.emitBulkWithWriteBarrier(dstAddr.impl, data.impl, byteLen.impl, func(wb Builder) {
+						wb.memmove(dstAddr, data, byteLen, prog.BoolVal(false))
+					})
+				} else {
+					b.memmove(dstAddr, data, byteLen, prog.BoolVal(false))
+				}
 			}
 			next := b.BinOp(token.ADD, length, count)
 			out := Expr{b.impl.CreateInsertValue(src.impl, next.impl, 1, ""), src.Type}

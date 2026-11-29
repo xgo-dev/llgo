@@ -152,6 +152,7 @@ type commonSection struct {
 	DisableBoundsChecks  bool         `yaml:"DISABLE_BOUNDS_CHECKS,omitempty"`
 	SaturatingFloatToInt bool         `yaml:"SATURATING_FLOAT_TO_INT,omitempty"`
 	LocalContext         bool         `yaml:"LOCAL_CONTEXT,omitempty"`
+	WriteBarrier         bool         `yaml:"WRITE_BARRIER,omitempty"`
 	CC                   string       `yaml:"CC,omitempty"`
 	CCArgs               []string     `yaml:"CC_ARGS,omitempty"`
 	CCIdentity           string       `yaml:"CC_IDENTITY,omitempty"`
@@ -173,7 +174,7 @@ func (s *commonSection) empty() bool {
 		s.TargetTriple == "" && s.CRTFlavor == "" && s.CXXRuntime == "" &&
 		s.SDKVersion == "" && s.CRTVersion == "" && s.ToolsetVersion == "" &&
 		!s.GoGlobalDCE && !s.DeadcodeDrop && !s.EnableLTOPlugin && !s.EmitDWARF && !s.EmitCodeView && !s.DarwinSymbolEntries && s.PCLNMode == "" &&
-		!s.DisableBoundsChecks && !s.SaturatingFloatToInt && !s.LocalContext &&
+		!s.DisableBoundsChecks && !s.SaturatingFloatToInt && !s.LocalContext && !s.WriteBarrier &&
 		s.CC == "" && len(s.CCArgs) == 0 && s.CCIdentity == "" && s.CXX == "" &&
 		len(s.CXXArgs) == 0 && s.CXXIdentity == "" && len(s.CCFlags) == 0 &&
 		len(s.CFlags) == 0 && len(s.LDFlags) == 0 && s.Linker == "" &&
