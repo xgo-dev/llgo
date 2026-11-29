@@ -19,7 +19,7 @@ var nativeTailPseudoSP = regexp.MustCompile(`\bSP\b`)
 // Keep a normal LLVM entry/epilogue around one indivisible native asm region:
 // LLVM saves its callee-saved registers, and the region supplies the ABI0 frame.
 // Guest code must restore the entry FP/SP before returning through the saved LR.
-func lowerNativeTailTransfers(mod llvm.Module, src []byte, sigs map[string]asm.FuncSig, resolve func(string) string, goos, goarch string, bdwgc bool) error {
+func lowerNativeTailTransfers(mod llvm.Module, src []byte, sigs map[string]asm.FuncSig, resolve func(string) string, goos, goarch string, blockingSym string) error {
 	if goarch != "arm64" || !asm.SupportsNativeTarget(goos, goarch) {
 		return nil
 	}
@@ -47,18 +47,21 @@ func lowerNativeTailTransfers(mod llvm.Module, src []byte, sigs map[string]asm.F
 		if err := lowerNativeTailTransfer(mod, fn, sig, goos); err != nil {
 			return fmt.Errorf("native tail transfer %s: %w", name, err)
 		}
-		if bdwgc {
-			wrapNativeTailBDWGC(mod, mod.NamedFunction(sig.Name))
+		if blockingSym != "" {
+			wrapNativeTailBlocking(mod, mod.NamedFunction(sig.Name), blockingSym)
 		}
 	}
 	return nil
 }
 
-// wrapNativeTailBDWGC snapshots the native stack before foreign code can switch
-// SP. BDWGC must scan that saved stack, rather than the interval from a guest
-// heap stack to the pthread stack top. All arguments stay rooted in the active
-// caller frame; the foreign region performs no managed Go calls/allocations.
 func wrapNativeTailBDWGC(mod llvm.Module, native llvm.Value) {
+	wrapNativeTailBlocking(mod, native, "GC_do_blocking")
+}
+
+// wrapNativeTailBlocking snapshots the native stack before foreign code can
+// switch SP so the active collector scans that saved stack instead of a guest
+// heap stack. All arguments stay rooted in the active caller frame.
+func wrapNativeTailBlocking(mod llvm.Module, native llvm.Value, blockingSym string) {
 	ctx := mod.Context()
 	ptr := llvm.PointerType(ctx.Int8Type(), 0)
 	name := native.Name()
@@ -106,9 +109,9 @@ func wrapNativeTailBDWGC(mod llvm.Module, native llvm.Value) {
 		b.CreateStore(entry.Param(i), field)
 	}
 	blockingType := llvm.FunctionType(ptr, []llvm.Type{ptr, ptr}, false)
-	blocking := mod.NamedFunction("GC_do_blocking")
+	blocking := mod.NamedFunction(blockingSym)
 	if blocking.IsNil() {
-		blocking = llvm.AddFunction(mod, "GC_do_blocking", blockingType)
+		blocking = llvm.AddFunction(mod, blockingSym, blockingType)
 	}
 	b.CreateCall(blockingType, blocking, []llvm.Value{callback, data}, "")
 	b.CreateRetVoid()
