@@ -3135,9 +3135,9 @@ func (v Value) MapIndex(key Value) Value {
 	return copyVal(typ, fl, e)
 }
 
-// directValuePtr boxes a direct-interface pointer value on the cold !flagIndir
-// path so MapIndex and SetMapIndex do not take &key.ptr / &elem.ptr on entry
-// and heap-allocate indirect Value parameters.
+// directValuePtr boxes a direct-interface value for a map operation.
+// Keeping the address-taking here lets indirect keys and elements use their
+// existing storage without boxing the Value parameters on entry.
 //
 //go:noinline
 func directValuePtr(p unsafe.Pointer) unsafe.Pointer {
