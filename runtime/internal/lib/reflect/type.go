@@ -1541,10 +1541,8 @@ func funcStr(ft *funcType) string {
 // If the key type is not a valid map key type (that is, if it does
 // not implement Go's == operator), MapOf panics.
 func MapOf(key, elem Type) Type {
-	// Map buckets support at most 8-byte alignment, independently of pointer
-	// width. SIMD storage needs more; pointers to it remain valid map entries.
-	if key.Align() > 8 || elem.Align() > 8 {
-		panic("reflect.MapOf: vector storage is not supported in map key/value; use an array of scalars or a pointer")
+	if key.Align() > abi.MapMaxInlineAlign {
+		panic("reflect.MapOf: vector storage is not supported in map key; use an array of scalars or a pointer")
 	}
 	ktyp := key.common()
 	publicElem := elem.common()
@@ -1588,7 +1586,7 @@ func MapOf(key, elem Type) Type {
 	} else {
 		mt.KeySize = uint8(ktyp.Size_)
 	}
-	if etyp.Size_ > maxValSize {
+	if abi.MapIndirectElem(uint64(etyp.Size_), uint64(etyp.Align_)) {
 		mt.ValueSize = uint8(goarch.PtrSize)
 		mt.Flags |= 2 // indirect value
 	} else {
@@ -1690,19 +1688,18 @@ func hashMightPanic(t *abi.Type) bool {
 const (
 	bucketSize uintptr = abi.MapBucketCount
 	maxKeySize uintptr = abi.MapMaxKeyBytes
-	maxValSize uintptr = abi.MapMaxElemBytes
 )
 
 func bucketOf(ktyp, etyp *abi.Type) *abi.Type {
 	if ktyp.Size_ > maxKeySize {
 		ktyp = ptrTo(ktyp)
 	}
-	if etyp.Size_ > maxValSize {
+	if abi.MapIndirectElem(uint64(etyp.Size_), uint64(etyp.Align_)) {
 		etyp = ptrTo(etyp)
 	}
 
 	// Prepare GC data if any.
-	// A bucket is at most bucketSize*(1+maxKeySize+maxValSize)+ptrSize bytes,
+	// A bucket is at most bucketSize*(1+abi.MapMaxKeyBytes+abi.MapMaxElemBytes)+ptrSize bytes,
 	// or 2064 bytes, or 258 pointer-size words, or 33 bytes of pointer bitmap.
 	// Note that since the key and value are known to be <= 128 bytes,
 	// they're guaranteed to have bitmaps instead of GC programs.

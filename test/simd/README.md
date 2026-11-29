@@ -80,16 +80,18 @@ offset 16 and total size 32. Source `unsafe.Sizeof`/`Alignof`/`Offsetof`, LLVM
 storage and reflection agree. Stack/global storage, heap allocation, slice
 growth, channel buffers and reflection allocations honor this alignment.
 Zero-sized SIMD arrays retain their alignment; a final zero-sized field still
-receives Go's in-object-address padding.
+receives Go's in-object-address padding. Layout is recognized directly from type
+identity, without import-order prerequisites.
 
 Array Load/Store APIs retain the scalar array's alignment requirements; an
 aligned vector result does not require aligned input. This storage rule does
 not change the Go/C calling convention or add support for new native aggregate
 signatures.
 
-Vector storage cannot appear by value in map keys or values, including inside
-arrays or structs. Use an array of scalars or a pointer instead. Layout is
-recognized directly from type identity, without import-order prerequisites.
+Map values can hold vectors directly or inside arrays and structs. When a value
+needs more than 8-byte alignment, the bucket stores a pointer to an aligned
+copy. The same rule applies to maps created with `reflect.MapOf`. Go 1.27 SIMD
+vectors are not comparable and cannot be map keys.
 
 On native targets, `reflect.Call`, `CallSlice`, and `MakeFunc` reject signatures
 that pass or return vector storage by value through libffi. This includes arrays,
