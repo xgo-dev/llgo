@@ -432,6 +432,7 @@ static struct {
     /* Page heap */
     pthread_mutex_t heap_mu;
     SpanList free_spans[16];
+    SpanList scavenged_spans[16];
     Span *all_spans;
     Span *large_inuse;
     Span *special_spans;
@@ -1781,21 +1782,34 @@ static void init_span_ptr_bits(Span *s, bool noscan) {
     }
 }
 
+static Span *pop_free_span_locked(uint32_t npages) {
+    uint32_t b = free_bucket(npages);
+    if (b != 0) {
+        Span *s = span_list_pop(&g_gc.free_spans[b]);
+        if (!s) {
+            s = span_list_pop(&g_gc.scavenged_spans[b]);
+        }
+        return s;
+    }
+    for (Span *cur = g_gc.free_spans[0].head; cur; cur = cur->next) {
+        if (cur->npages == npages) {
+            span_list_remove(&g_gc.free_spans[0], cur);
+            return cur;
+        }
+    }
+    for (Span *cur = g_gc.scavenged_spans[0].head; cur; cur = cur->next) {
+        if (cur->npages == npages) {
+            span_list_remove(&g_gc.scavenged_spans[0], cur);
+            return cur;
+        }
+    }
+    return NULL;
+}
+
 static Span *alloc_large_span_unlinked(uint32_t npages, uint8_t span_class, size_t elem_size) {
     Span *s = NULL;
     pthread_mutex_lock(&g_gc.heap_mu);
-    uint32_t b = free_bucket(npages);
-    if (b != 0) {
-        s = span_list_pop(&g_gc.free_spans[b]);
-    } else {
-        for (Span *cur = g_gc.free_spans[0].head; cur; cur = cur->next) {
-            if (cur->npages == npages) {
-                span_list_remove(&g_gc.free_spans[0], cur);
-                s = cur;
-                break;
-            }
-        }
-    }
+    s = pop_free_span_locked(npages);
     if (!s) {
         pthread_mutex_unlock(&g_gc.heap_mu);
         uintptr_t base = alloc_pages_from_arena(npages);
@@ -1838,18 +1852,7 @@ static Span *alloc_span_from_heap(uint32_t npages, uint8_t span_class, size_t el
     Span *s = NULL;
     bool newly_created = false;
     pthread_mutex_lock(&g_gc.heap_mu);
-    uint32_t b = free_bucket(npages);
-    if (b != 0) {
-        s = span_list_pop(&g_gc.free_spans[b]);
-    } else {
-        for (Span *cur = g_gc.free_spans[0].head; cur; cur = cur->next) {
-            if (cur->npages == npages) {
-                span_list_remove(&g_gc.free_spans[0], cur);
-                s = cur;
-                break;
-            }
-        }
-    }
+    s = pop_free_span_locked(npages);
     if (!s) {
         pthread_mutex_unlock(&g_gc.heap_mu);
         uintptr_t base = alloc_pages_from_arena(npages);
@@ -2346,13 +2349,13 @@ static Span *alloc_large_span_cached(HGCThread *th, uint32_t npages, size_t elem
     if (npages < 16u) {
         uint32_t sg = atomic_load_explicit(&g_gc.sweep_gen, memory_order_acquire);
         pthread_mutex_lock(&g_gc.heap_mu);
-        Span *got = span_list_pop(&g_gc.free_spans[npages]);
+        Span *got = pop_free_span_locked(npages);
         if (got) {
             Span *batch[4];
             uint32_t bn = 0;
             batch[bn++] = got;
             while (bn < 4 && th->page_cache.large_count + bn - 1 < PAGE_CACHE_SLOTS) {
-                Span *ex = span_list_pop(&g_gc.free_spans[npages]);
+                Span *ex = pop_free_span_locked(npages);
                 if (!ex) break;
                 batch[bn++] = ex;
             }
@@ -4355,10 +4358,11 @@ static void run_gc_cycle(void) {
     pthread_mutex_lock(&g_gc.heap_mu);
     uint64_t total_eligible = 0;
     for (uint32_t b = 0; b < 16u; b++) {
-        for (Span *fs = g_gc.free_spans[b].head; fs; fs = fs->next) {
-            if (!fs->scavenged && (uint32_t)(cur_gc - fs->free_gen) >= 2u) {
-                total_eligible += (uint64_t)fs->npages * PAGE_SIZE;
+        for (Span *fs = g_gc.free_spans[b].tail; fs; fs = fs->prev) {
+            if ((uint32_t)(cur_gc - fs->free_gen) < 2u) {
+                break;
             }
+            total_eligible += (uint64_t)fs->npages * PAGE_SIZE;
         }
     }
     pthread_mutex_unlock(&g_gc.heap_mu);
@@ -4368,36 +4372,41 @@ static void run_gc_cycle(void) {
         for (int oi = 0; oi < 16 && to_release > 0; oi++) {
             uint32_t b = order[oi];
             while (to_release > 0) {
+                Span *batch[64];
+                int nbatch = 0;
                 pthread_mutex_lock(&g_gc.heap_mu);
-                Span *cand = NULL;
-                for (Span *fs = g_gc.free_spans[b].tail; fs; fs = fs->prev) {
-                    if (!fs->scavenged && (uint32_t)(cur_gc - fs->free_gen) >= 2u) {
-                        cand = fs;
+                while (nbatch < 64 && to_release > 0) {
+                    Span *fs = g_gc.free_spans[b].tail;
+                    if (!fs || (uint32_t)(cur_gc - fs->free_gen) < 2u) {
                         break;
                     }
+                    span_list_remove(&g_gc.free_spans[b], fs);
+                    batch[nbatch++] = fs;
+                    uint64_t sz = (uint64_t)fs->npages * PAGE_SIZE;
+                    to_release = (sz >= to_release) ? 0 : (to_release - sz);
                 }
-                if (!cand) {
-                    pthread_mutex_unlock(&g_gc.heap_mu);
+                pthread_mutex_unlock(&g_gc.heap_mu);
+                if (nbatch == 0) {
                     break;
                 }
-                span_list_remove(&g_gc.free_spans[b], cand);
-                pthread_mutex_unlock(&g_gc.heap_mu);
-
-                uintptr_t lo = (cand->start + os_ps - 1u) & ~(os_ps - 1u);
-                uintptr_t hi = (cand->start + (uintptr_t)cand->npages * PAGE_SIZE) & ~(os_ps - 1u);
-                if (hi > lo) {
+                for (int bi = 0; bi < nbatch; bi++) {
+                    Span *cand = batch[bi];
+                    uintptr_t lo = (cand->start + os_ps - 1u) & ~(os_ps - 1u);
+                    uintptr_t hi = (cand->start + (uintptr_t)cand->npages * PAGE_SIZE) & ~(os_ps - 1u);
+                    if (hi > lo) {
 #if defined(__APPLE__)
-                    (void)madvise((void *)lo, hi - lo, MADV_FREE);
+                        (void)madvise((void *)lo, hi - lo, MADV_FREE);
 #elif defined(__linux__)
-                    (void)madvise((void *)lo, hi - lo, MADV_DONTNEED);
+                        (void)madvise((void *)lo, hi - lo, MADV_DONTNEED);
 #endif
+                    }
                 }
-                uint64_t sz = (uint64_t)cand->npages * PAGE_SIZE;
-                to_release = (sz >= to_release) ? 0 : (to_release - sz);
-
                 pthread_mutex_lock(&g_gc.heap_mu);
-                cand->scavenged = 1;
-                span_list_push_back(&g_gc.free_spans[b], cand);
+                for (int bi = 0; bi < nbatch; bi++) {
+                    Span *cand = batch[bi];
+                    cand->scavenged = 1;
+                    span_list_push_back(&g_gc.scavenged_spans[b], cand);
+                }
                 pthread_mutex_unlock(&g_gc.heap_mu);
             }
         }
