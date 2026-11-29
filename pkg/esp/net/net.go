@@ -9,7 +9,12 @@
 //
 //	net.go          public API, no build tag
 //	net_idf.go      //go:build llgo.idf - bodyless //go:linkname externs
-//	net_stub.go     //go:build !llgo.idf - host-build stubs (go vet/gopls)
+//	net_baremetal.go //go:build llgo && baremetal && !llgo.idf - the same
+//	                ABI for bare-metal links (e.g. the esp32s31-flash
+//	                lwIP demo; the llgo.idf tag is an IDF-integration
+//	                switch those targets cannot pass)
+//	net_stub.go     //go:build !llgo.idf && (!llgo || !baremetal) -
+//	                host-build stubs (go vet/gopls)
 //	glue/net_glue.c ESP-IDF C glue template, compiled only under ESP_PLATFORM
 //
 // # Usage

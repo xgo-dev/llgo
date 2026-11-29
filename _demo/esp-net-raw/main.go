@@ -21,7 +21,7 @@ import (
 	"espnetraw/osal"
 
 	"github.com/xgo-dev/llgo/pkg/esp/esperr"
-	"espnetraw/netapi"
+	"github.com/xgo-dev/llgo/pkg/esp/net"
 )
 
 
@@ -166,7 +166,7 @@ func main() {
 	// ---- lwIP core + netif bring-up ----
 	osal.PeriodicDump(false)
 	lwipport.TcpipInit()
-	ipBe := netapi.IPv4(ip[0], ip[1], ip[2], ip[3])
+	ipBe := net.IPv4(ip[0], ip[1], ip[2], ip[3])
 	const gwBe = uint32(192) | uint32(168)<<8 | uint32(4)<<16 | uint32(1)<<24
 	const maskBe = uint32(255) | uint32(255)<<8 | uint32(255)<<16 | uint32(0)<<24
 	if rc := lwipport.NetifUp(ipBe, maskBe, gwBe, &mac); rc != 0 {
@@ -241,7 +241,7 @@ func g2() {
 	const chunk = 1460
 	var buf [chunk]byte
 	t0 := time.Now()
-	c, err := netapi.Dial(netapi.IPv4(192, 168, 4, 1), 9000, 10000)
+	c, err := net.Dial(net.IPv4(192, 168, 4, 1), 9000, 10000)
 	if err != nil {
 		println("net-raw: G2 FAIL dial " + errText(err))
 		return
@@ -296,7 +296,7 @@ func g2() {
 }
 
 func g3() {
-	l, err := netapi.Listen(9713)
+	l, err := net.Listen(9713)
 	if err != nil {
 		println("net-raw: G3 FAIL listen " + errText(err))
 		return
@@ -336,7 +336,7 @@ func g3() {
 	t1 := time.Now()
 	_, terr := l.Accept()
 	dt1 := int(time.Since(t1) / time.Millisecond)
-	if terr != netapi.ErrTimeout {
+	if terr != net.ErrTimeout {
 		println("net-raw: G3 FAIL deadline accept err=", errText(terr), "ms=", dt1)
 		l.Close()
 		return
@@ -346,7 +346,7 @@ func g3() {
 	l.Close()
 }
 
-func echo4k(c *netapi.TCPConn, tag string) {
+func echo4k(c *net.TCPConn, tag string) {
 	const n = 4096
 	const chunk = 1460
 	var buf [chunk]byte
@@ -392,7 +392,7 @@ func echo4k(c *netapi.TCPConn, tag string) {
 // loopbackDial is the G3 client: dial the firmware's own listener over
 // 127.0.0.1 and drain the echo (see g3 for why the peer is loopback).
 func loopbackDial() {
-	c, err := netapi.Dial(netapi.IPv4(127, 0, 0, 1), 9713, 5000)
+	c, err := net.Dial(net.IPv4(127, 0, 0, 1), 9713, 5000)
 	if err != nil {
 		println("net-raw: G3 loopback dial err=", errText(err))
 		return
@@ -432,8 +432,8 @@ func loopbackDial() {
 func g4() {
 	// UDP round trip in the PacketConn shape (DialUDP + WriteTo/ReadFrom)
 	// to the host's UDP echo peer through the NAT.
-	raddr := &netapi.Addr{IP: netapi.IPv4(192, 168, 4, 1), Port: 9201}
-	c, err := netapi.ListenUDP(nil) // unbound datagram socket, ephemeral port
+	raddr := &net.Addr{IP: net.IPv4(192, 168, 4, 1), Port: 9201}
+	c, err := net.ListenUDP(nil) // unbound datagram socket, ephemeral port
 	if err != nil {
 		println("net-raw: G4 FAIL dial_udp " + errText(err))
 		return
@@ -471,7 +471,7 @@ func g4() {
 
 	// Resolve through the emu DNS forwarder. The emulator answers
 	// "localhost" with 127.0.0.1 (the golden pins the name and the address).
-	ipr, rerr := netapi.Resolve("localhost")
+	ipr, rerr := net.Resolve("localhost")
 	if rerr != nil {
 		println("net-raw: G4 FAIL resolve " + errText(rerr))
 		return

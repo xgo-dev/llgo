@@ -1,14 +1,20 @@
-// Bodyless linkname externs for the bare-metal link - the same llgo_net_* C
-// ABI pkg/esp/net's net_idf.go binds under the llgo.idf tag. The tag is an
-// IDF-integration switch that also flips runtime/time to their IDF variants
-// (finalizer -> libffi, vTaskDelay, heap_caps), so a bare-metal esp32s31
-// build cannot pass it globally; this demo's copy of the two API files
-// (byte-identical to pkg/esp/net) binds the ABI here instead. The lwipport
-// package's net_glue.c provides the definitions; the Go API files carry no
-// change beyond the package name.
-package netapi
+//go:build llgo && baremetal && !llgo.idf
+
+// Bare-metal build: the same bodyless llgo_net_* externs the llgo.idf
+// build binds (net_idf.go), resolved by whatever C glue the bare-metal
+// link carries - for the esp32s31-flash demos that is the lwIP-backed
+// glue in _demo/esp-net-raw/lwipport. The llgo.idf tag itself cannot be
+// used here: it is the IDF-integration switch (it also selects the IDF
+// variants of runtime/time - finalizer -> libffi, vTaskDelay, heap_caps),
+// so a bare-metal target declares this file instead of passing the tag.
+//
+// Signatures follow the pkg/esp/README.md boundary rule: integer and
+// pointer only, every value producer takes an out-pointer so errors
+// travel as returned lwip errno values.
+package net
 
 import _ "unsafe" // for go:linkname
+
 //go:linkname netSocket C.llgo_net_socket
 func netSocket(fd *int32) int32
 
