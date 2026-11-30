@@ -246,6 +246,7 @@ func (p *context) collectStaticGlobalCopies(init *ssa.Function, globals map[*ssa
 	seen := make(map[*ssa.Global]bool)
 	available := make(map[*ssa.Global]llssa.Expr)
 	loads := make(map[*ssa.UnOp]llssa.Expr)
+	allocs := initializerAllocPositions(body)
 	var operands []*ssa.Value
 	for i, instr := range body.Instrs {
 		if _, ok := instr.(ssa.CallInstruction); ok {
@@ -271,7 +272,7 @@ func (p *context) collectStaticGlobalCopies(init *ssa.Function, globals map[*ssa
 			ptr := dest.Type().(*types.Pointer)
 			if _, ok := ptr.Elem().Underlying().(*types.Pointer); !ok {
 				if _, slice := ptr.Elem().Underlying().(*types.Slice); slice {
-					p.foldStaticPointerSlice(dest, store, i, loads)
+					p.foldStaticPointerSlice(dest, store, i, loads, allocs)
 				}
 				break
 			}
@@ -306,12 +307,12 @@ func (p *context) collectStaticGlobalCopies(init *ssa.Function, globals map[*ssa
 	}
 }
 
-func (p *context) foldStaticPointerSlice(dest *ssa.Global, store *ssa.Store, i int, loads map[*ssa.UnOp]llssa.Expr) {
+func (p *context) foldStaticPointerSlice(dest *ssa.Global, store *ssa.Store, i int, loads map[*ssa.UnOp]llssa.Expr, allocs map[*ssa.Alloc]int) {
 	if _, folded := p.staticGlobalInits[dest]; folded {
 		return
 	}
 	block := store.Block()
-	start := optionalSliceInitializerStart(block, i, store)
+	start := optionalSliceInitializerStart(block, i, store, allocs)
 	if start < 0 {
 		return
 	}

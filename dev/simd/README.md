@@ -19,8 +19,9 @@ profile on Linux/amd64 with Intel SDE:
 LLGO=/path/to/llgo SDE=/path/to/sde64 bash dev/test_simd_amd64_sde.sh
 ```
 
-The Sapphire Rapids profile exercises all 184 cases and the portable 512-bit
-tests. The ARM64 list contains 87 cases. The compiler declaration tests
+The Sapphire Rapids profile exercises all 184 cases, the portable 512-bit
+tests and the x86 instruction leaf tests. The ARM64 list contains 87 cases.
+The compiler declaration tests
 independently check the bodyless intrinsics for AMD64, ARM64 and Wasm.
 
 The SDE runner preserves caller-supplied CPU overrides in `GODEBUG` and
@@ -28,3 +29,11 @@ requests `simd=512`. Its full-profile checks require all 184 cases to pass
 and portable SIMD to select 512 bits. Overrides that remove a required
 feature can therefore fail qualification. Set `SDE_TIMEOUT` to change the
 per-binary test timeout (default `60m`).
+
+The WASI gate runs the 73 upstream `archsimd` instruction tests with official Go
+under Wasmtime and LLGo O2 under the pinned threaded Wasmer. It checks each
+runner's list of passing tests against `dev/simd/upstream-archsimd-wasm.txt`.
+
+To run locally, use Go 1.27.0 and put `wasmtime` on `PATH`. Install Wasmer with
+`bash dev/install_wasmer.sh` and add the directory it prints to `PATH`. From the
+repository root, run `LLGO=/path/to/llgo bash dev/test_upstream_simd_wasi.sh`.

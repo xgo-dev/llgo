@@ -27,10 +27,12 @@ import (
 	"strings"
 
 	"github.com/xgo-dev/llgo/cl"
+	"github.com/xgo-dev/llgo/internal/clang"
 	"github.com/xgo-dev/llgo/internal/env"
 	"github.com/xgo-dev/llgo/internal/optlevel"
 	"github.com/xgo-dev/llgo/internal/packages"
 	llplan9asm "github.com/xgo-dev/llgo/internal/plan9asm"
+	"github.com/xgo-dev/llgo/internal/quoted"
 	llssa "github.com/xgo-dev/llgo/ssa"
 	"github.com/xgo-dev/llgo/xtool/safesplit"
 	gllvm "github.com/xgo-dev/llvm"
@@ -76,8 +78,26 @@ func configureUnusedGlobalInits(ctx *context, asmRoots *linkPruningInputs) {
 		ctx.sizePruningRoots = slices.Compact(asmRoots.roots)
 	}
 	configureValueFormats(ctx, asmRoots)
-	// A one-name go:linkname is an export annotation, with no alias entry in
-	// Program. Preserve those declarations as well as two-name link aliases.
+	addLinknameRoots(ctx.prog, exported)
+	ctx.frontendOptions.UnusedGlobalInits = cl.FindUnusedGlobalInits(ctx.progSSA, globalInitVisibility(ctx, exported))
+	if ctx.buildConf.Verbose || ctx.buildConf.PrintCommands {
+		var count int
+		for _, pkg := range ctx.progSSA.AllPackages() {
+			count += len(ctx.frontendOptions.UnusedGlobalInits.Names(pkg))
+		}
+		fmt.Fprintf(os.Stderr, "llgo: prune %d unused global initializers\n", count)
+	}
+}
+
+func addLinknameRoots(prog llssa.Program, roots map[string]bool) {
+	for name, target := range prog.Linknames() {
+		roots[name], roots[target] = true, true
+	}
+}
+
+func globalInitVisibility(ctx *context, exported map[string]bool) func(*ssa.Global) bool {
+	// exported already contains native symbol roots and two-name link aliases.
+	// A one-name go:linkname has no alias entry in Program.
 	inspect := func(pkg *types.Package, files []*ast.File) {
 		for _, file := range files {
 			for _, group := range file.Comments {
@@ -100,26 +120,27 @@ func configureUnusedGlobalInits(ctx *context, asmRoots *linkPruningInputs) {
 		}
 	}
 
-	ctx.frontendOptions.UnusedGlobalInits = cl.FindUnusedGlobalInits(ctx.progSSA, func(global *ssa.Global) bool {
+	return func(global *ssa.Global) bool {
 		name := llssa.FullName(global.Pkg.Pkg, global.Name())
 		if exported[name] || global.Pkg.Pkg.Name() == "C" {
-			return true
-		}
-		if _, alias := ctx.prog.Linkname(name); alias || ctx.prog.HasLinknameTarget(name) {
 			return true
 		}
 		if _, locality, ok, err := ctx.prog.ResolveLocalityFor(global.Pkg.Pkg, name); err != nil || ok && locality.Locality != llssa.LocalityNone {
 			return true
 		}
 		return false
-	})
-	if ctx.buildConf.Verbose || ctx.buildConf.PrintCommands {
-		var count int
-		for _, pkg := range ctx.progSSA.AllPackages() {
-			count += len(ctx.frontendOptions.UnusedGlobalInits.Names(pkg))
-		}
-		fmt.Fprintf(os.Stderr, "llgo: prune %d unused global initializers\n", count)
 	}
+}
+
+func (ctx *context) userLinkerFlags() ([]string, error) {
+	external, err := quoted.Split(ctx.buildConf.LinkOptions.ExternalLinkerFlags)
+	if err != nil {
+		return nil, err
+	}
+	return slices.Concat(clang.LinkEnvironmentFlags(),
+		safesplit.SplitPkgConfigFlags(ctx.commands.lookup("CCFLAGS")),
+		safesplit.SplitPkgConfigFlags(ctx.commands.lookup("LDFLAGS")),
+		ctx.crossCompile.CCArgs, ctx.crossCompile.CXXArgs, ctx.crossCompile.LinkerArgs, external), nil
 }
 
 // Native objects can reference Go globals without a Go SSA operand. Runtime
@@ -128,15 +149,17 @@ func configureUnusedGlobalInits(ctx *context, asmRoots *linkPruningInputs) {
 func opaqueGlobalInitPackage(ctx *context, exported map[string]bool, asmRoots *linkPruningInputs) string {
 	// Arbitrary linker arguments can add objects or force exported symbols.
 	// Permit output-only diagnostics and backend caches used by LTO/size jobs.
-	for _, flags := range []string{os.Getenv("LDFLAGS"), ctx.commands.lookup("LDFLAGS"), ctx.buildConf.LinkOptions.ExternalLinkerFlags} {
-		for _, flag := range safesplit.SplitPkgConfigFlags(flags) {
-			// Clang splits -Wl on every comma; a diagnostic option can be
-			// followed by an export, forced root or native object.
-			if strings.Count(flag, ",") != 1 || flag != "-Wl,--save-temps" && flag != "-Wl,--print-map" &&
-				!strings.HasPrefix(flag, "-Wl,--lto-obj-path=") && !strings.HasPrefix(flag, "-Wl,--thinlto-cache-dir=") &&
-				!strings.HasPrefix(flag, "-Wl,-Map=") {
-				return "linker flags"
-			}
+	flags, err := ctx.userLinkerFlags()
+	if err != nil || ctx.buildConf.LinkOptions.ExternalLinker != "" {
+		return "external linker"
+	}
+	for _, flag := range flags {
+		// Clang splits -Wl on every comma; a diagnostic option can be
+		// followed by an export, forced root or native object.
+		if strings.Count(flag, ",") != 1 || flag != "-Wl,--save-temps" && flag != "-Wl,--print-map" &&
+			!strings.HasPrefix(flag, "-Wl,--lto-obj-path=") && !strings.HasPrefix(flag, "-Wl,--thinlto-cache-dir=") &&
+			!strings.HasPrefix(flag, "-Wl,-Map=") {
+			return "linker flags"
 		}
 	}
 	root := env.LLGoROOT()
