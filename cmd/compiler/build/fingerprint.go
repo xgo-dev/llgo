@@ -299,6 +299,8 @@ func decodeManifest(content string) (manifestData, error) {
 	return data, nil
 }
 
+var fileHashBuffers = sync.Pool{New: func() any { return new([32 * 1024]byte) }}
+
 // digestFile calculates the sha256 hash of a file.
 func digestFile(path string) (string, error) {
 	f, err := os.Open(path)
@@ -308,8 +310,11 @@ func digestFile(path string) (string, error) {
 	defer f.Close()
 
 	h := sha256.New()
-	buf := make([]byte, 32*1024)
-	if _, err := io.CopyBuffer(h, f, buf); err != nil {
+	buf := fileHashBuffers.Get().(*[32 * 1024]byte)
+	defer fileHashBuffers.Put(buf)
+	// Expose only Read so io.CopyBuffer uses our buffer. os.File.WriteTo
+	// would allocate a separate buffer for every input copied into a hash.
+	if _, err := io.CopyBuffer(h, struct{ io.Reader }{f}, buf[:]); err != nil {
 		return "", err
 	}
 
