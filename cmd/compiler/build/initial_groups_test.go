@@ -356,7 +356,7 @@ func TestInitialGroupRetryPreservesSingleBuildSpanAndTracesRetry(t *testing.T) {
 	localFile := "cmd/local/main.go"
 
 	root := writeMultiBuildModule(t, map[string]string{
-		depFile:   "package dep\nvar X = 1\nfunc F() int { return 42 }\n",
+		depFile:   "package dep\nvar X = 1\nfunc F() int { return X + 41 }\n",
 		plainFile: "package main\nimport \"example.com/multibuild/dep\"\nfunc main() { println(dep.X) }\n",
 		localFile: "package main\nimport \"fmt\"\nfunc main() { fmt.Println(\"local\") }\n",
 	})
