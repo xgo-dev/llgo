@@ -844,6 +844,16 @@ uint32_t llgo_osal_get_free_heap_size(void) {
     return (uint32_t)mi.fordblks;
 }
 
+/* Console line write for the Go side: the runtime println path drops bytes
+ * when the USB-Serial/JTAG ep1 FIFO saturates under concurrent output (gate
+ * markers vanished mid-run); the device write() drains properly, so the Go
+ * prints go through here. */
+void llgo_osal_con_puts(const char *s, uint32_t n) {
+    if (s != 0 && n != 0) {
+        write(1, s, (size_t)n);
+    }
+}
+
 /* ---- time ---- */
 
 /* _esp_timer_get_time: 64-bit microseconds. See the comment inside for the
@@ -1230,7 +1240,8 @@ static uint32_t s_wdev_last_wf;
 static uint32_t s_wdev_last_f4d0 = 0xdeadbeefu;
 void llgo_osal_wdev_ring_note(void) {
     llgo_osal_coextbl_note();
-    volatile unsigned *pp = (volatile unsigned *)0x2f07ff48u;
+    extern void *pp_wdev_funcs;
+    volatile unsigned *pp = (volatile unsigned *)(void *)&pp_wdev_funcs;
     unsigned wf = *pp;
     unsigned f = 0xdeadbeefu;
     if (wf >= 0x3fc80000u && wf < 0x3fd00000u) {
@@ -1274,8 +1285,11 @@ void llgo_osal_schm_trace_dump(void) {
                      (unsigned)s_schm_a1[i], (unsigned)s_schm_ret[i]);
         write(1, b, (size_t)n);
     }
-    /* live schm env: [0]=wifi cb, [1]/[2]=bt/i154, +0x10=guard/scheme */
-    volatile unsigned *env = (volatile unsigned *)0x2f0006a4u;
+    /* live schm env: [0]=wifi cb, [1]/[2]=bt/i154, +0x10=guard/scheme.
+     * The linked coex_schm_env symbol is the coexist blob's env struct
+     * (S31 read it off the S31 heap). */
+    extern unsigned char coex_schm_env[];
+    volatile unsigned *env = (volatile unsigned *)(void *)coex_schm_env;
     n = snprintf(b, sizeof b,
                  "wifi-raw:  schm_env cb0=%x cb1=%x cb2=%x f10=%x f14=%x\n",
                  (unsigned)env[0], (unsigned)env[1], (unsigned)env[2],

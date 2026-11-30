@@ -1,4 +1,4 @@
-//go:build llgo && baremetal && tinygo.riscv32 && !nogc && esp32c3
+//go:build llgo && baremetal && tinygo.riscv32 && !nogc && esp32c3 && !esp32c3flash
 
 /*
  * Copyright (c) 2026 The XGo Authors (xgo.dev). All rights reserved.

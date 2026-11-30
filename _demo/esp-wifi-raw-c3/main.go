@@ -21,59 +21,115 @@ func waitEvent(id int32, timeout time.Duration) (osal.Event, bool) {
 			if ev.ID == id {
 				return ev, true
 			}
-			println("wifi-raw-c3: event id=", int(ev.ID))
+			osal.Pl("wifi-raw-c3: event id=" + i32s(int32(ev.ID)) + "\n")
 		case <-deadline:
 			return osal.Event{}, false
 		}
 	}
 }
 
+
+// i32s renders a decimal int32 (println replacements below use it: the
+// runtime println path drops bytes, osal.Pl does not).
+func i32s(v int32) string {
+	neg := v < 0
+	u := uint32(v)
+	if neg {
+		u = uint32(-v)
+	}
+	var d [11]byte
+	i := len(d)
+	for {
+		i--
+		d[i] = byte('0' + u%10)
+		u /= 10
+		if u == 0 {
+			break
+		}
+	}
+	if neg {
+		i--
+		d[i] = '-'
+	}
+	return string(d[i:])
+}
+
 func main() {
 	osal.Boot()
-	println("wifi-raw-c3: boot")
+	osal.Pl("wifi-raw-c3: boot\n")
 	osal.IntrInit()
-	println("wifi-raw-c3: gate W1 init")
+	osal.Pl("wifi-raw-c3: gate W1 init\n")
 	if rc := osal.WifiInit(); rc != 0 {
-		println("wifi-raw-c3: GATE W1 FAIL rc=", rc)
+		osal.Pl("wifi-raw-c3: GATE W1 FAIL rc=" + i32s(rc) + "\n")
 		return
 	}
-	println("wifi-raw-c3: GATE W1 OK")
+	osal.Pl("wifi-raw-c3: GATE W1 OK\n")
 
-	println("wifi-raw-c3: gate W2 start sta")
+	osal.Pl("wifi-raw-c3: gate W2 start sta\n")
 	if rc := osal.WifiSetMode(osal.ModeSTA); rc != 0 {
-		println("wifi-raw-c3: GATE W2 FAIL set_mode rc=", rc)
+		osal.Pl("wifi-raw-c3: GATE W2 FAIL set_mode rc=" + i32s(rc) + "\n")
 		return
 	}
 	if rc := osal.WifiStart(); rc != 0 {
-		println("wifi-raw-c3: GATE W2 FAIL start rc=", rc)
+		osal.Pl("wifi-raw-c3: GATE W2 FAIL start rc=" + i32s(rc) + "\n")
 		return
 	}
 	if _, ok := waitEvent(osal.EvStaStart, 30*time.Second); !ok {
-		println("wifi-raw-c3: GATE W2 FAIL no STA_START event")
+		osal.Pl("wifi-raw-c3: GATE W2 FAIL no STA_START event\n")
 		return
 	}
-	println("wifi-raw-c3: GATE W2 OK")
+	osal.Pl("wifi-raw-c3: GATE W2 OK\n")
 
-	println("wifi-raw-c3: gate W3 scan")
+	// Mirror the S31 gate sequence between STA_START and the scan command:
+	// the netstack buffer callbacks (esp_wifi_internal_tx refuses to send
+	// until s_netstack_ref is filled), power-save off, the six g_ic ops
+	// slots copied from pp_wdev_funcs (the scan path dereferences this
+	// family; our probe reads pp_wdev_funcs+0x4d0 as 0), and the default
+	// scan timing 120/360/30 at g_ic+0x42c/0x430/0x434 (IDF carries these
+	// from wifi_default; a zero scan-timing arbitration never advances the
+	// channel schedule). All four steps are chip-generic blob behavior the
+	// S31 demo proved necessary for gate3.
+	osal.Pl("wifi-raw-c3: netstack reg rc=" + i32s(osal.NetstackRegister()) + "\n")
+	osal.Pl("wifi-raw-c3: set ps none rc=" + i32s(osal.WifiSetPs(0)) + "\n")
+	osal.GicOpsProbe()
+	osal.ProbeGicWrite(0x42c, 120)
+	osal.ProbeGicWrite(0x430, 360)
+	osal.ProbeGicWrite(0x434, 30)
+	// Table-state dumps before the scan command (S31 shape): the wdev funcs
+	// window, the coexist dispatch table and the g_ic ops slots. The C3
+	// probe reads pp_wdev_funcs+0x4d0 as 0 where the S31 run had a code
+	// pointer - these dumps say which slots the C3 blob left unfilled.
+	osal.WdevWinDump()
+	osal.CoexistFuncsDump()
+	osal.GicDump()
+
+	osal.Pl("wifi-raw-c3: gate W3 scan\n")
+	// Go-timer health probe (the S31 gate flow carries the same probe):
+	// if the runtime tick (SYSTIMER via the device override) is dead, this
+	// sleep never completes and every waitEvent deadline silently never
+	// fires - exactly the shape of a scan that starts and then says nothing.
+	tp0 := time.Now()
+	time.Sleep(200 * time.Millisecond)
+	osal.Pl("wifi-raw-c3: sleep dt_ms=" + i32s(int32(int64(time.Since(tp0)/time.Millisecond))) + "\n")
 	runtime.Gosched()
 	if rc := osal.WifiScanStart(0, false, false); rc != 0 {
-		println("wifi-raw-c3: GATE W3 FAIL scan_start rc=", rc)
+		osal.Pl("wifi-raw-c3: GATE W3 FAIL scan_start rc=" + i32s(rc) + "\n")
 		return
 	}
 	if _, ok := waitEvent(osal.EvScanDone, 45*time.Second); !ok {
 		osal.EventHistogram()
-		println("wifi-raw-c3: GATE W3 FAIL no SCAN_DONE event")
+		osal.Pl("wifi-raw-c3: GATE W3 FAIL no SCAN_DONE event\n")
 		return
 	}
 	n, rc := osal.WifiScanGetApNum()
 	if rc != 0 {
-		println("wifi-raw-c3: GATE W3 FAIL get_ap_num rc=", rc)
+		osal.Pl("wifi-raw-c3: GATE W3 FAIL get_ap_num rc=" + i32s(rc) + "\n")
 		return
 	}
-	println("wifi-raw-c3: scan ap num=", int(n))
+	osal.Pl("wifi-raw-c3: scan ap num=" + i32s(int32(n)) + "\n")
 	aps, rc := osal.WifiScanGetApRecords(n)
 	if rc != 0 || len(aps) == 0 {
-		println("wifi-raw-c3: GATE W3 FAIL records rc=", rc>>16)
+		osal.Pl("wifi-raw-c3: GATE W3 FAIL records rc=" + i32s(rc>>16) + "\n")
 		return
 	}
 	for i, ap := range aps {
@@ -84,9 +140,10 @@ func main() {
 			}
 			ssid += string(rune(c))
 		}
-		println("wifi-raw-c3: ap[", i, "] ssid=", ssid, " ch=", int(ap.Channel), " rssi=", int(ap.RSSI))
+		osal.Pl("wifi-raw-c3: ap[" + i32s(int32(i)) + "] ssid=" + ssid +
+			" ch=" + i32s(int32(ap.Channel)) + " rssi=" + i32s(int32(ap.RSSI)) + "\n")
 	}
-	println("wifi-raw-c3: GATE W3 OK")
+	osal.Pl("wifi-raw-c3: GATE W3 OK\n")
 
-	println("wifi-raw-c3: done (W1-W3 probe)")
+	osal.Pl("wifi-raw-c3: done (W1-W3 probe)\n")
 }

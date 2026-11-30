@@ -480,6 +480,12 @@ void llgo_wifi_coex_slot_dump(const char *tag) {
     write(1, b, (size_t)n);
 }
 
+/* The S31 probe code range-checked blob pointers against the S31 heap
+ * (0x2f000000..0x2f080000). On C3 the blob's dispatch tables live in the
+ * SRAM data window. */
+#define OSAL_BLOB_DRAM(v) \
+    ((uintptr_t)(v) >= 0x3fc80000u && (uintptr_t)(v) < 0x3fd00000u)
+
 /* The coexist_funcs dispatch table (ROM slot 0x2f07ff9c) backs every
  * indirect call on the scan channel-switch path: ROM coex_schm_interval_set
  * jumps through +0x28 and ROM coex_hw_timer_set through +0x30 (both fault as
@@ -507,8 +513,15 @@ void llgo_wifi_coexist_funcs_dump(void) {
         write(1, b, (size_t)n);
     }
     /* live schm env (ROM slot coex_schm_env_ptr target; +0x10 is the lock
-     * sem coex_schm_lock dereferences before every dispatch). */
-    volatile unsigned *env = (volatile unsigned *)0x2f0006acu;
+     * sem coex_schm_lock dereferences before every dispatch). S31 read the
+     * env address straight off the S31 heap; the C3 slot is the
+     * coex_schm_env_ptr data symbol. */
+    extern void *coex_schm_env_ptr;
+    volatile unsigned *env =
+        (volatile unsigned *)(void *)(uintptr_t)*(uint32_t *)&coex_schm_env_ptr;
+    if (!OSAL_BLOB_DRAM(env)) {
+        return; /* scheme env not live yet */
+    }
     for (int off = 0; off < 0x30; off += 32) {
         n = snprintf(b, sizeof b, "wifi-raw: SCHME +%02x:", off);
         for (int i = 0; i < 8; i++) {
@@ -524,7 +537,7 @@ void llgo_wifi_wdev_win_dump(void) {
     extern void *pp_wdev_funcs;
     volatile unsigned *pp = (volatile unsigned *)(void *)&pp_wdev_funcs;
     unsigned wf = *pp;
-    if (wf < 0x2f000000 || wf >= 0x2f080000) {
+    if (!OSAL_BLOB_DRAM(wf)) {
         return;
     }
     volatile unsigned *w = (volatile unsigned *)wf;
@@ -563,18 +576,18 @@ void llgo_wifi_wdev_probe(void) {
         char b2[128];
         int n2 = snprintf(b2, sizeof b2, "wifi-raw: osi_tbl=%x [0..5]=%x %x %x %x %x %x\n",
                           (unsigned)t,
-                          (t >= 0x2f000000 && t < 0x2f080000) ? ((volatile unsigned *)t)[0] : 0,
-                          (t >= 0x2f000000 && t < 0x2f080000) ? ((volatile unsigned *)t)[1] : 0,
-                          (t >= 0x2f000000 && t < 0x2f080000) ? ((volatile unsigned *)t)[2] : 0,
-                          (t >= 0x2f000000 && t < 0x2f080000) ? ((volatile unsigned *)t)[3] : 0,
-                          (t >= 0x2f000000 && t < 0x2f080000) ? ((volatile unsigned *)t)[4] : 0,
-                          (t >= 0x2f000000 && t < 0x2f080000) ? ((volatile unsigned *)t)[5] : 0);
+                          OSAL_BLOB_DRAM(t) ? ((volatile unsigned *)t)[0] : 0,
+                          OSAL_BLOB_DRAM(t) ? ((volatile unsigned *)t)[1] : 0,
+                          OSAL_BLOB_DRAM(t) ? ((volatile unsigned *)t)[2] : 0,
+                          OSAL_BLOB_DRAM(t) ? ((volatile unsigned *)t)[3] : 0,
+                          OSAL_BLOB_DRAM(t) ? ((volatile unsigned *)t)[4] : 0,
+                          OSAL_BLOB_DRAM(t) ? ((volatile unsigned *)t)[5] : 0);
         write(1, b2, (size_t)n2);
     }
     {
         static unsigned prev[16];
         static unsigned prev_wf;
-        volatile unsigned *w = (volatile unsigned *)(wf >= 0x2f000000 && wf < 0x2f080000 ? wf : 0);
+        volatile unsigned *w = (volatile unsigned *)(OSAL_BLOB_DRAM(wf) ? wf : 0);
         if (w) {
             if (prev_wf != wf) {
                 char bb[64];
@@ -598,7 +611,7 @@ void llgo_wifi_wdev_probe(void) {
         }
     }
     /* Full wdev funcs dump (0x618 bytes) */
-    if (wf >= 0x2f000000 && wf < 0x2f080000) {
+    if (OSAL_BLOB_DRAM(wf)) {
         volatile unsigned *w = (volatile unsigned *)wf;
         char b6[160];
         for (int off = 0; off < 0x618; off += 32) {
@@ -611,7 +624,7 @@ void llgo_wifi_wdev_probe(void) {
             write(1, b6, (size_t)n6);
         }
     }
-    unsigned f4d0 = (wf >= 0x2f000000 && wf < 0x2f080000)
+    unsigned f4d0 = (OSAL_BLOB_DRAM(wf))
                         ? ((volatile unsigned *)wf)[0x4d0 / 4] : 0xdeadbeefu;
     int n = snprintf(b, sizeof b, "wifi-raw: wdev4d0=%x\n", (unsigned)f4d0);
     write(1, b, (size_t)n);
@@ -626,7 +639,7 @@ void llgo_wifi_wdev_probe(void) {
                      *(unsigned *)(void *)(g_ic + 0x344),
                      (unsigned)0);
     write(1, b, (size_t)n);
-    if (wf >= 0x2f000000 && wf < 0x2f080000) {
+    if (OSAL_BLOB_DRAM(wf)) {
         volatile unsigned *w = (volatile unsigned *)wf;
         n = snprintf(b, sizeof b,
                      "wifi-raw: wdev[0..7]=%x %x %x %x %x %x %x %x\n",
@@ -657,7 +670,8 @@ void llgo_wifi_gic_dump(void) {
 void llgo_wifi_cnx_state_dump(void) {
     extern uint8_t g_ic[];
     uint8_t *base = g_ic; /* linked g_ic == 0x2f00457c == continuation s0 */
-    uint8_t **icp = (uint8_t **)0x2f000804;
+    extern void *g_ic_ptr;
+    uint8_t **icp = (uint8_t **)(void *)&g_ic_ptr;
     uint8_t *ic = *icp;
     char b[160];
     int n = snprintf(b, sizeof b, "wifi-raw: CNXDUMP base=%p ic=%p\n", (void *)base, (void *)ic);
@@ -666,7 +680,7 @@ void llgo_wifi_cnx_state_dump(void) {
                  *(uint32_t *)(void *)(base + 0x10), *(uint32_t *)(void *)(base + 0x14));
     write(1, b, (size_t)n);
     uint32_t rc = *(uint32_t *)(void *)(base + 0x10);
-    if (rc >= 0x2f000000 && rc < 0x2f010000) {
+    if (OSAL_BLOB_DRAM(rc)) {
         n = snprintf(b, sizeof b, "wifi-raw: CNXDUMP rc=%08x rc+140:", rc);
         for (int i = 0; i < 6; i++) {
             uint32_t v = *(uint32_t *)(void *)(rc + 0x140 + i * 4);
@@ -742,13 +756,13 @@ void llgo_wifi_cnx_state_dump(void) {
          * 0x2f0046f0 word), and the lmac-init inputs (0x2f0045f0 word). */
         n = snprintf(b, sizeof b,
                      "wifi-raw: CNXDUMP gate st1=%02x st2=%02x ccd=%02x f0=%08x lmac=%08x rmac=%02x s7e5=%02x\n",
-                     *(uint8_t *)(void *)0x2f004871u,
-                     *(uint8_t *)(void *)0x2f004872u,
-                     *(uint8_t *)(void *)0x2f004ccdu,
-                     *(uint32_t *)(void *)0x2f0046f0u,
-                     *(uint32_t *)(void *)0x2f0045f0u,
-                     *(uint8_t *)(void *)0x2f004711u,
-                     *(uint8_t *)(void *)0x2f0047e5u);
+                     *(uint8_t *)(void *)(base + 0x2f5),
+                     *(uint8_t *)(void *)(base + 0x2f6),
+                     *(uint8_t *)(void *)(base + 0x751),
+                     *(uint32_t *)(void *)(base + 0x174),
+                     *(uint32_t *)(void *)(base + 0x74),
+                     *(uint8_t *)(void *)(base + 0x195),
+                     *(uint8_t *)(void *)(base + 0x269));
         write(1, b, (size_t)n);
     }
     {
@@ -760,9 +774,9 @@ void llgo_wifi_cnx_state_dump(void) {
         uint32_t wdev = *(uint32_t *)(void *)(base + 0x10);
         n = snprintf(b, sizeof b, "wifi-raw: CNXDUMP wdev=%08x w140=%02x b679=%02x bss:",
                      wdev,
-                     (wdev >= 0x2f000000 && wdev < 0x2f080000)
+                     OSAL_BLOB_DRAM(wdev)
                          ? *(uint8_t *)(void *)(wdev + 0x140) : 0xEE,
-                     *(uint8_t *)(void *)0x2f004679u);
+                     *(uint8_t *)(void *)(base + 0xfd));
         for (int i = 0; i < 36; i++) {
             n += snprintf(b + n, sizeof b - (size_t)n, " %02x",
                           (unsigned)base[0x2ec + i]);
@@ -777,7 +791,7 @@ void llgo_wifi_cnx_state_dump(void) {
         n += snprintf(b + n, sizeof b - (size_t)n, "\n");
         write(1, b, (size_t)n);
     }
-    if (ic != 0 && (uintptr_t)ic >= 0x2f000000 && (uintptr_t)ic < 0x2f010000) {
+    if (ic != 0 && OSAL_BLOB_DRAM(ic)) {
         n = snprintf(b, sizeof b, "wifi-raw: CNXDUMP ic+9c:");
         for (int i = 0; i < 4; i++) {
             n += snprintf(b + n, sizeof b - (size_t)n, " %02x", (unsigned)ic[0x9c + i]);
@@ -834,7 +848,7 @@ void llgo_wifi_gic_ops_probe(void) {
         extern void *pp_wdev_funcs;
     volatile unsigned *pp = (volatile unsigned *)(void *)&pp_wdev_funcs;
         unsigned wf = *pp;
-        if (wf >= 0x2f000000 && wf < 0x2f080000) {
+        if (OSAL_BLOB_DRAM(wf)) {
             volatile unsigned *w = (volatile unsigned *)wf;
             for (int i = 0; i < 6; i++) {
                 if (w[i] != 0) {
@@ -868,6 +882,10 @@ void llgo_wifi_exc_selftest(void) {
 
 int llgo_wifi_scan_start(uint32_t channel, int32_t show_hidden, int32_t block) {
     {
+        extern void llgo_osal_intc_vendor_sync(void);
+        llgo_osal_intc_vendor_sync();
+    }
+    {
         char dbg[48];
         extern void llgo_osal_mtvec_reinstall(void);
         llgo_osal_mtvec_reinstall(); /* the ROM intc helpers re-point it */
@@ -876,7 +894,7 @@ int llgo_wifi_scan_start(uint32_t channel, int32_t show_hidden, int32_t block) {
         extern void *pp_wdev_funcs;
         unsigned cf0 = *(volatile unsigned *)(void *)&coexist_funcs;
         unsigned wfp = *(volatile unsigned *)(void *)&pp_wdev_funcs;
-        unsigned w4d0 = (wfp >= 0x2f000000 && wfp < 0x2f080000)
+        unsigned w4d0 = (OSAL_BLOB_DRAM(wfp))
                             ? ((volatile unsigned *)wfp)[0x4d0 / 4] : 0;
         {
             char bb[96];
@@ -942,15 +960,14 @@ int llgo_wifi_scan_get_ap_num(uint16_t *n) {
     return esp_wifi_scan_get_ap_num(n);
 }
 
-/* Arbitration probe (temporary): the IDF-controlled run shows
- * g_ic+0x1f4 = 0x00010200 after wifi_start while ours stays 0; the blob's
- * scan path dereferences that word +0x1f4 as if it were a pointer, so 0
- * faults at 0x54 whereas the IDF value lands in mapped XIP space and
- * survives. Writing the IDF-observed value is a controlled experiment to
- * confirm the field is the crash discriminator - the real fix is finding
- * the init path that should have written it. */
+/* Arbitration probe: writes one g_ic word (the scan-timing defaults
+ * 120/360/30 at +0x42c/+0x430/+0x434 in the S31 gate flow). The base is
+ * the C3 g_ic data symbol - the S31 literal (0x2f0033ec, the S31 heap
+ * address the probe had hard-coded) is unmapped here and stored its way
+ * into an unmapped-address fault on the first write. */
 void llgo_probe_gic_write(uint32_t off, uint32_t v) {
-    *(volatile uint32_t *)(uintptr_t)(0x2f0033ec + off) = v;
+    extern uint8_t g_ic[];
+    *(volatile uint32_t *)(void *)(g_ic + off) = v;
 }
 
 /* Controlled experiment: the chm state machine's first word pair reads
@@ -1029,9 +1046,13 @@ uint32_t llgo_probe_wdev_read(uint32_t off) {
  * is not exported by this blob; frames are NOT freed for now (DHCP exchanges
  * are a handful of buffers; revisit if the pp rx pool ever exhausts).
  */
-#define ROM_ESP_WIFI_INTERNAL_TX 0x2f800c44u
-
-typedef int (*wifi_internal_tx_t)(int ifx, void *buf, uint16_t len);
+/* TX: the C3 blob exports esp_wifi_internal_tx as a normal symbol
+ * (libnet80211.a ieee80211_output.o); the S31 demo had to jump through a
+ * heap veneer address. Same raw-frame contract the S31 gate-4 rounds
+ * pinned down: it takes the frame pointer, not a pbuf structure.
+ */
+extern int esp_wifi_internal_tx(int ifx, void *buf, uint16_t len);
+extern int esp_wifi_internal_free_rx_buffer(void *buffer);
 
 typedef int32_t (*wifi_rx_cb_t)(void *buf, uint32_t len, void *eb);
 extern int32_t llgo_osal_wifi_rx_cb(void *buf, uint32_t len, void *eb);
@@ -1132,7 +1153,6 @@ int32_t llgo_osal_wifi_tx_cb(void *buf, uint32_t len, void *ctx, int32_t status)
 }
 
 int32_t llgo_wifi_data_tx(void *frame, int32_t len) {
-    wifi_internal_tx_t tx = (wifi_internal_tx_t)(uintptr_t)ROM_ESP_WIFI_INTERNAL_TX;
     if (frame == NULL || len <= 0 || len > 1600) {
         return -1;
     }
@@ -1148,17 +1168,19 @@ int32_t llgo_wifi_data_tx(void *frame, int32_t len) {
     }
     memcpy(s_tx_payloads[slot], frame, (size_t)len);
     s_tx_pbuf_inflight |= 1u << slot;
-    return tx(0 /* WIFI_IF_STA */, s_tx_payloads[slot], (uint16_t)len);
+    return esp_wifi_internal_tx(0 /* WIFI_IF_STA */, s_tx_payloads[slot],
+                                (uint16_t)len);
 }
 
 /* One-shot ROM word probe: verify the export slots look like code (the
  * first halfword of an rv32c thunk is a jump encoding, low bits != 0 in
  * the high halfword pattern) before the first TX goes out. */
 void llgo_wifi_rom_probe(uint32_t *out4) {
-    out4[0] = *(volatile uint32_t *)(uintptr_t)0x2f800c44u;
-    out4[1] = *(volatile uint32_t *)(uintptr_t)0x2f800d24u;
-    out4[2] = *(volatile uint32_t *)(uintptr_t)0x2f800cfcu;
-    out4[3] = (uint32_t)(uintptr_t)&ppRegisterRxCallback;
+    extern int ppRegisterTxCallback(void *fn, int type, int flag);
+    out4[0] = (uint32_t)(uintptr_t)&esp_wifi_internal_tx;
+    out4[1] = (uint32_t)(uintptr_t)&esp_wifi_internal_free_rx_buffer;
+    out4[2] = (uint32_t)(uintptr_t)&ppRegisterRxCallback;
+    out4[3] = (uint32_t)(uintptr_t)&ppRegisterTxCallback;
 }
 
 extern int ppRegisterTxCallback(void *fn, int type, int flag);
@@ -1213,8 +1235,8 @@ uint32_t llgo_wifi_tx_hits(uint32_t *out4) {
 void llgo_wifi_cbtable_probe(uint32_t *out3) {
     uintptr_t base = 0; /* S31 tx-guard slot, dropped on C3 */
     out3[0] = (uint32_t)base;
-    out3[1] = *(volatile uint32_t *)(base + 0x3f0 + 8);
-    out3[2] = *(volatile uint32_t *)(base + 0xe8 * 4 + 4);
+    out3[1] = base ? *(volatile uint32_t *)(base + 0x3f0 + 8) : 0;
+    out3[2] = base ? *(volatile uint32_t *)(base + 0xe8 * 4 + 4) : 0;
 }
 
 /* Slots the ROM esp_wifi_internal_tx guard chain reads (static decode of

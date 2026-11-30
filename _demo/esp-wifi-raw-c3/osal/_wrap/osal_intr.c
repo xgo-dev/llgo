@@ -401,6 +401,12 @@ void llgo_osal_set_intr(int32_t cpu_no, uint32_t intr_source, uint32_t intr_num,
     if (intr_num < OSAL_INT_OFFSET || intr_num >= OSAL_INT_OFFSET + OSAL_INT_COUNT) {
         return;
     }
+    {
+        char b[64];
+        int n = snprintf(b, sizeof b, "wifi-raw: set_intr src=%u line=%u prio=%d\n",
+                         (unsigned)intr_source, (unsigned)intr_num, (int)intr_prio);
+        write(1, b, (size_t)n);
+    }
     intr_matrix_set(0, intr_source, intr_num);
     esprv_intc_int_set_priority(intr_num, intr_prio & 7u);
     esprv_intc_int_set_type(intr_num, 1u /* INTR_TYPE_LEVEL */);
@@ -417,6 +423,28 @@ void llgo_osal_set_isr(int32_t n, void *f, void *arg) {
     }
     s_osal_handlers[n - OSAL_INT_OFFSET].fn = (osal_isr_fn)f;
     s_osal_handlers[n - OSAL_INT_OFFSET].arg = arg;
+}
+
+/* Vendor INTC ground truth, measured on the pinned-IDF control build at the
+ * same point of the gate flow (gdb): the interrupt matrix maps sources
+ * WIFI_PWR(2), WIFI_BB(3), BT_MAC(4), BT_BB(5), BT_BB_NMI(6) and RWBLE(8)
+ * to CPU line 1, leaves WIFI_MAC (source 0) UNMAPPED - the MAC work arrives
+ * through the bundled line-1 sources, not through its own source - and runs
+ * CPU_INT_THRESH at 1. Our baremetal boot ends up with a stray src0->line2
+ * write (done somewhere between start and scan) plus a zero threshold, and
+ * then line 1 storms ~2.4M traps: no handler clears what actually asserts.
+ * Sync the whole matrix to the vendor shape before the first command that
+ * depends on it. */
+void llgo_osal_intc_vendor_sync(void) {
+    static const uint8_t vendor_lines[9] = {
+        0 /* WIFI_MAC: unmapped */, 0, 1, 1, 1, 1, 1, 0, 1,
+    };
+    for (uint32_t src = 0; src < 9; src++) {
+        intr_matrix_set(0, src, vendor_lines[src]);
+    }
+    esprv_intc_int_set_priority(1, 1);
+    esprv_intc_int_set_type(1, 1u /* INTR_TYPE_LEVEL */);
+    OSAL_REG32(OSAL_THRESH_REG) = 1u; /* CPU_INT_THRESH, vendor value */
 }
 
 /* _clear_intr: the C3 IDF adapter is an empty function (the matrix keeps

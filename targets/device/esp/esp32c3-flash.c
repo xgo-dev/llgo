@@ -18,19 +18,33 @@
  * runtime's forward-distance extension owns the carry. Integer-only
  * register pokes: safe from trap context.
  */
+/* Handshake observability (gdb): calls, fallback hits, last fresh value. */
+volatile unsigned int llgo_sys_calls;
+volatile unsigned int llgo_sys_fails;
+volatile unsigned int llgo_sys_last;
+
 unsigned int llgoRiscv32Cycle(void) {
     static unsigned int last;
     volatile unsigned int *conf = (volatile unsigned int *)0x60023000u;
     volatile unsigned int *op = (volatile unsigned int *)0x60023004u;
     volatile unsigned int *lo = (volatile unsigned int *)0x60023044u;
+    llgo_sys_calls++;
     *conf |= 1u << 31; /* clk_en */
     *op = 1u << 30;    /* timer_unit_update */
-    for (unsigned int guard = 0; guard < 64u; guard++) {
+    /* The emulator advances the visible counter lazily (~10 000 ticks per
+     * update, measured with the sysprobe firmware), so the valid handshake
+     * can outlast a tight poll; the vendor's systimer_hal waits unbounded
+     * for it. Guard at 1<<16 polls (~ tens of ms worst case) - the bounded
+     * fallback still returns the last latched value so the clock can never
+     * regress. */
+    for (unsigned int guard = 0; guard < (1u << 16); guard++) {
         if ((*op >> 29) & 1u) { /* timer_unit_value_valid */
             last = *lo;
+            llgo_sys_last = last;
             return last;
         }
     }
+    llgo_sys_fails++;
     return last;
 }
 

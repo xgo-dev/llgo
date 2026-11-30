@@ -83,7 +83,7 @@ import (
 	"runtime"
 	"sync"
 	"time"
-	_ "unsafe"
+	"unsafe"
 )
 
 // OSI_FUNCS_TIME_BLOCKING: the library's "wait forever" tick count
@@ -101,6 +101,19 @@ func cfatal(msg string) {
 		runtime.Gosched()
 	}
 }
+
+// Pl writes one line through the device console path. The runtime println
+// path drops bytes when the USB-Serial/JTAG ep1 FIFO saturates under
+// concurrent output - gate markers vanished mid-run - while the device
+// write() drains properly, so user-visible prints go through here.
+func Pl(s string) {
+	b := []byte(s)
+	cConPuts(uintptr(unsafe.Pointer(&b[0])), uint32(len(b)))
+}
+
+//
+//go:linkname cConPuts C.llgo_osal_con_puts
+func cConPuts(s uintptr, n uint32)
 
 // ---------------------------------------------------------------------------
 // task identity
@@ -468,7 +481,12 @@ func queueSend(h uintptr, item uintptr, tickMs uint32, front bool) bool {
 	if q == nil || item == 0 {
 		return false
 	}
-	ret := queueSendInner(h, item, tickMs, front)
+	var ret bool
+	if h > 3 {
+		println("wifi-raw: qsend h=", int(h), "tick=", int(tickMs))
+		defer func() { println("wifi-raw: qsend h=", int(h), "ret=", ret) }()
+	}
+	ret = queueSendInner(h, item, tickMs, front)
 	r := int32(0)
 	if ret {
 		r = 1

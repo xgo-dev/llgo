@@ -6,5 +6,8 @@
 		"targets/device/esp/esp32c3-flash-appdesc.c"
 	],
 	"linkerscript": "targets/esp32c3-flash.memory.ld",
-	"binary-format": "esp32c3"
+	"binary-format": "esp32c3",
+	"build-tags": [
+		"esp32c3flash"
+	]
 }
