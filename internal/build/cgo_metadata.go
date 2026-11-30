@@ -25,6 +25,9 @@ func cgoMetadataEnvironment(environ []string, goversion, triple string) []string
 }
 
 // cmd/go selects the cgo and cgobindings build tags independently.
-func cgoBindingsTag(mode string, toolTags []string) bool {
-	return mode == "bindings" || (mode == "1" && slices.Contains(toolTags, "goexperiment.cgobindings"))
+func (cfg sourceGoConfig) patchTargetTags(targetTags []string) []string {
+	if cfg.CGO_ENABLED == "bindings" || (cfg.CGO_ENABLED == "1" && slices.Contains(cfg.toolTags, "goexperiment.cgobindings")) {
+		return append(slices.Clip(targetTags), "cgobindings")
+	}
+	return targetTags
 }

@@ -78,8 +78,15 @@ func TestCgoBindingTagModes(t *testing.T) {
 		tags []string
 		want bool
 	}{{"0", tags, false}, {"1", nil, false}, {"1", tags, true}, {"bindings", tags, true}} {
-		if got := cgoBindingsTag(tc.mode, tc.tags); got != tc.want {
-			t.Errorf("mode %s tags %v: got %t", tc.mode, tc.tags, got)
+		base := []string{"arch", "reserved"}
+		cfg := sourceGoConfig{CGO_ENABLED: tc.mode, toolTags: tc.tags}
+		got := cfg.patchTargetTags(base[:1])
+		want := []string{"arch"}
+		if tc.want {
+			want = append(want, "cgobindings")
+		}
+		if !reflect.DeepEqual(got, want) || base[1] != "reserved" {
+			t.Errorf("mode %s tags %v: got %v, original %v, want %v", tc.mode, tc.tags, got, base, want)
 		}
 	}
 }

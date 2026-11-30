@@ -53,6 +53,20 @@ func TestNativeThinLTOCacheArgs(t *testing.T) {
 		t.Errorf("-a produced %q", got)
 	}
 	ctx.buildConf.ForceRebuild = false
+	ctx.crossCompile.Toolchain.Linker = "unknown"
+	if got := nativeThinLTOCacheArgs(ctx, []string{"-fuse-ld=lld"}); len(got) != 0 {
+		t.Fatalf("unknown linker received %q", got)
+	}
+	ctx.crossCompile.Toolchain.Linker = crosscompile.LinkerFlavorELFLLD
+	file := filepath.Join(t.TempDir(), "ordinary-file")
+	if err := os.WriteFile(file, nil, 0644); err != nil {
+		t.Fatal(err)
+	}
+	ctx.cacheManager.root = file
+	if got := nativeThinLTOCacheArgs(ctx, []string{"-fuse-ld=lld"}); len(got) != 0 {
+		t.Fatalf("unavailable cache directory produced %q", got)
+	}
+	ctx.cacheManager.root = root
 	t.Setenv(llgoBuildCache, "off")
 	if got := nativeThinLTOCacheArgs(ctx, []string{"-fuse-ld=lld"}); len(got) > 0 {
 		t.Errorf("cache off produced %q", got)
