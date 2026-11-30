@@ -171,6 +171,7 @@ func (t *rtype) CanSeq() bool {
 }
 
 func canRangeFunc(t *abi.Type) bool {
+	t = funcTypeDescriptor(t)
 	if t.Kind() != abi.Func {
 		return false
 	}
@@ -178,7 +179,7 @@ func canRangeFunc(t *abi.Type) bool {
 	if f.InCount != 1 || f.OutCount != 0 {
 		return false
 	}
-	y := f.In()[0]
+	y := funcTypeDescriptor(f.In()[0])
 	if y.Kind() != abi.Func {
 		return false
 	}
@@ -199,6 +200,7 @@ func (t *rtype) CanSeq2() bool {
 }
 
 func canRangeFunc2(t *abi.Type) bool {
+	t = funcTypeDescriptor(t)
 	if t.Kind() != abi.Func {
 		return false
 	}
@@ -206,7 +208,7 @@ func canRangeFunc2(t *abi.Type) bool {
 	if f.InCount != 1 || f.OutCount != 0 {
 		return false
 	}
-	y := f.In()[0]
+	y := funcTypeDescriptor(f.In()[0])
 	if y.Kind() != abi.Func {
 		return false
 	}
