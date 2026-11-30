@@ -1333,51 +1333,40 @@ func (c *CallerTracking) Precompute(pkgs []*ssa.Package) {
 		c.precomputed = true
 		return
 	}
-	c.recoverAnalysis().precompute(pkgs)
-
-	// RuntimeTypes and MethodValue are Program-wide and may lazily populate
-	// shared SSA state. Snapshot and materialize them once in stable package
-	// order before computing package sets. The remaining analysis is kept
-	// serial: interface target resolution may still consult MethodValue, and
-	// scheduling those calls concurrently makes later module layout depend on
-	// worker completion order.
-	runtimeTypes := callerTrackingRuntimeTypes(pkgs, c.exportedRuntimeTypes...)
-	methods := callerTrackingMethods(pkgs, runtimeTypes)
-	analyses := make([]callerTrackingPackageAnalysis, len(pkgs))
-	base := make([]map[*ssa.Function]bool, len(pkgs))
-	extended := make([]callerTrackingFuncSets, len(pkgs))
-	index := make(map[*ssa.Package]int, len(pkgs))
-	for i, pkg := range pkgs {
-		index[pkg] = i
-	}
-
-	for i := range pkgs {
-		if c.imported[pkgs[i]] {
-			base[i] = c.base[pkgs[i]]
-			extended[i] = c.extended[pkgs[i]]
-			continue
+	// Archive-owned packages already have complete caller and recover facts.
+	// Keep their base sets available to source callers, but only enumerate
+	// methods and inspect bodies for packages that still need analysis.
+	base := make(map[*ssa.Package]map[*ssa.Function]bool, len(pkgs))
+	source := pkgs[:0] // uniqueCallerTrackingPackages returned a private slice.
+	for _, pkg := range pkgs {
+		if c.imported[pkg] {
+			base[pkg] = c.base[pkg]
+		} else {
+			source = append(source, pkg)
 		}
-		analyses[i] = analyzeCallerTrackingPackage(pkgs[i], methods[pkgs[i]])
-		base[i] = analyses[i].base
 	}
-	for i := range pkgs {
-		if c.imported[pkgs[i]] {
-			continue
-		}
-		extended[i] = computeRuntimeCallerFuncSets(c.recoverAnalysis(), pkgs[i], analyses[i].funcs, base[i], analyses[i].trackable, func(dep *ssa.Package) map[*ssa.Function]bool {
-			j, ok := index[dep]
+	recover := c.recoverAnalysis()
+	recover.precompute(source)
+
+	// MethodValue can create wrappers. Keep materialization in stable order
+	// before publishing the caller sets for concurrent backend workers.
+	runtimeTypes := callerTrackingRuntimeTypes(source, c.exportedRuntimeTypes...)
+	methods := callerTrackingMethods(source, runtimeTypes)
+	analyses := make([]callerTrackingPackageAnalysis, len(source))
+	for i, pkg := range source {
+		analyses[i] = analyzeCallerTrackingPackage(pkg, methods[pkg])
+		base[pkg] = analyses[i].base
+	}
+	for i, pkg := range source {
+		analysis := &analyses[i]
+		c.base[pkg] = analysis.base
+		c.extended[pkg] = computeRuntimeCallerFuncSets(recover, pkg, analysis.funcs, analysis.base, analysis.trackable, func(dep *ssa.Package) map[*ssa.Function]bool {
+			set, ok := base[dep]
 			if !ok {
 				panic("caller-tracking dependency was not precomputed")
 			}
-			return base[j]
+			return set
 		})
-	}
-
-	for i, pkg := range pkgs {
-		c.base[pkg] = base[i]
-	}
-	for i, pkg := range pkgs {
-		c.extended[pkg] = extended[i]
 	}
 	c.precomputed = true
 }
