@@ -273,3 +273,25 @@ func TestValueSetIter(t *testing.T) {
 		}
 	}
 }
+
+func TestMapIndexAndSetMapIndexPointerValues(t *testing.T) {
+	k1, k2 := new(int), new(int)
+	v1, v2 := new(int), new(int)
+	*k1, *k2, *v1, *v2 = 11, 22, 101, 202
+	pm := map[*int]*int{k1: v1}
+	pmv := reflect.ValueOf(pm)
+	if got := pmv.MapIndex(reflect.ValueOf(k1)); !got.IsValid() || got.Interface().(*int) != v1 {
+		t.Fatalf("direct MapIndex(k1) = %v, want %p", got, v1)
+	}
+	if got := pmv.MapIndex(reflect.ValueOf(k2)); got.IsValid() {
+		t.Fatalf("direct MapIndex(k2) = %v, want invalid", got)
+	}
+	pmv.SetMapIndex(reflect.ValueOf(k2), reflect.ValueOf(v2))
+	if pm[k2] != v2 {
+		t.Fatalf("direct SetMapIndex(k2, v2): got %p, want %p", pm[k2], v2)
+	}
+	pmv.SetMapIndex(reflect.ValueOf(k1), reflect.Value{})
+	if _, ok := pm[k1]; ok {
+		t.Fatal("direct SetMapIndex delete(k1) did not delete entry")
+	}
+}

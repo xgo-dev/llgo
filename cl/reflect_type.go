@@ -18,6 +18,18 @@ func (p *context) directReflectTypeFactory(v *ssa.Call) *ssa.Function {
 	if fn == nil || fn.Pkg == nil || fn.Name() != "TypeOf" || !isReflectType(v.Type()) {
 		return nil
 	}
+	if factory, ok := p.reflectTypeFactories[v]; ok {
+		return factory
+	}
+	factory := p.findDirectReflectTypeFactory(v, fn)
+	if p.reflectTypeFactories == nil {
+		p.reflectTypeFactories = make(map[*ssa.Call]*ssa.Function)
+	}
+	p.reflectTypeFactories[v] = factory
+	return factory
+}
+
+func (p *context) findDirectReflectTypeFactory(v *ssa.Call, fn *ssa.Function) *ssa.Function {
 	patch := p.patches["reflect"]
 	if patch.Alt == nil || fn.Pkg.Pkg != patch.Alt.Pkg && fn.Pkg.Pkg.Path() != "reflect" {
 		return nil

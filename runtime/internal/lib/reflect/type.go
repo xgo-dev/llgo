@@ -2383,8 +2383,8 @@ func closureOf(ftyp *abi.FuncType) *abi.Type {
 
 func closureFields(ftyp *abi.FuncType) []abi.StructField {
 	return []abi.StructField{
-		abi.NewStructField("$f", &ftyp.Type, 0, "", false),
-		abi.NewStructField("$data", unsafePointerType, pointerSize, "", false),
+		abi.NewStructField("$f", &ftyp.Type, 0, "", false, false),
+		abi.NewStructField("$data", unsafePointerType, pointerSize, "", false, false),
 	}
 }
 
@@ -2521,7 +2521,7 @@ func runtimeStructField(field StructField) (structField, string) {
 	}
 
 	//	resolveReflectType(field.Type.common()) // install in runtime
-	f := abi.NewStructField(field.Name, physicalType(field.Type.common()), 0, string(field.Tag), field.Anonymous)
+	f := abi.NewStructField(field.Name, physicalType(field.Type.common()), 0, string(field.Tag), field.IsExported(), field.Anonymous)
 	return f, field.PkgPath
 }
 

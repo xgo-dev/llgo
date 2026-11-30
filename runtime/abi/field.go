@@ -16,14 +16,14 @@ const (
 // A longer name has a varint length after that byte. If a tag is present, its
 // varint length and bytes follow the name. Both the compiler and StructOf
 // produce the same layout.
-func EncodeStructFieldName(name, tag string, embedded bool) string {
+func EncodeStructFieldName(name, tag string, exported, embedded bool) string {
 	var header [1 + 10]byte
 	size := len(name)
 	if size > fieldLongName {
 		size = fieldLongName
 	}
 	header[0] = byte(size << fieldNameShift)
-	if IsExported(name) {
+	if exported {
 		header[0] |= fieldExported
 	}
 	if embedded {
@@ -68,9 +68,9 @@ func readFieldLength(p *byte) (int, *byte) {
 }
 
 // NewStructField constructs a field descriptor for a runtime-created type.
-func NewStructField(name string, typ *Type, offset uintptr, tag string, embedded bool) StructField {
+func NewStructField(name string, typ *Type, offset uintptr, tag string, exported, embedded bool) StructField {
 	return StructField{
-		Name_:  unsafe.StringData(EncodeStructFieldName(name, tag, embedded)),
+		Name_:  unsafe.StringData(EncodeStructFieldName(name, tag, exported, embedded)),
 		Typ:    typ,
 		Offset: offset,
 	}
