@@ -144,13 +144,14 @@ func TestLinkedPackageClosureSelectsEachRootsTestVariants(t *testing.T) {
 	}{
 		{pTest, []string{extra.ID, augmented.ID, pTest.ID, runtimePkg.ID}},
 		{qTest, []string{ordinary.ID, qTest.ID, runtimePkg.ID}},
+		{nil, []string{ordinary.ID, runtimePkg.ID}},
 	} {
 		var got []string
 		for _, pkg := range linkedPackageClosure(ctx, tc.root, []Package{ctx.pkgs[runtimePkg]}) {
 			got = append(got, pkg.ID)
 		}
 		if !reflect.DeepEqual(got, tc.want) {
-			t.Errorf("linkedPackageClosure(%s) = %v, want %v", tc.root.ID, got, tc.want)
+			t.Errorf("linkedPackageClosure(%v) = %v, want %v", tc.root, got, tc.want)
 		}
 	}
 }
