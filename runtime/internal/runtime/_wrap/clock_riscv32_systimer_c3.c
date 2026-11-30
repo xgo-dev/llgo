@@ -14,7 +14,7 @@
  * the SRAM boot path now does the same.
  *
  * Read protocol per the pinned IDF systimer_ll.h / systimer_hal.c:
- * clk_en once (idempotent OR), latch a snapshot by writing
+ * CLK_FO + UNIT0_WORK_EN once (idempotent OR), latch a snapshot by writing
  * UNIT0_OP.timer_unit_update (bit 30), spin on UNIT0_OP.value_valid
  * (bit 29 - asserts within a few emu ticks, measured), then read
  * UNIT0_VALUE_LO. The bounded spin falls back to the last returned value
@@ -30,7 +30,13 @@ __attribute__((weak)) unsigned int llgoRiscv32Cycle(void)
     volatile unsigned int *conf = (volatile unsigned int *)0x60023000u;
     volatile unsigned int *op = (volatile unsigned int *)0x60023004u;
     volatile unsigned int *lo = (volatile unsigned int *)0x60023044u;
-    *conf |= 1u << 31; /* clk_en */
+    /* CONF bits per the C3 TRM (systimer_reg.h): bit0 = SYSTIMER_CLK_FO
+     * forces the peripheral clock on - without it the counter is clock
+     * gated and ticks at an irregular ~16 MHz instead of 40 MHz (measured
+     * on a real board: 40,000,083 ticks/s with the bit set, Sleep exact);
+     * bit30 = TIMER_UNIT0_WORK_EN enables the unit (set it explicitly
+     * instead of relying on the reset default). */
+    *conf |= (1u << 0) | (1u << 30);
     *op = 1u << 30;    /* timer_unit_update */
     for (unsigned int guard = 0; guard < 64u; guard++) {
         if ((*op >> 29) & 1u) { /* timer_unit_value_valid */
