@@ -32,6 +32,14 @@ var Table = map[string]*struct{ N int }{"key":value}
 var Second = []*struct{ N int }{value}
 func Lookup() int { return value.N }
 `
+	const retained = `package data
+type Cell struct{ N int }
+func makeCell() *Cell { return &Cell{N: 17} }
+var value = makeCell()
+var Table = map[int]*Cell{0: value}
+func init() { value = nil }
+func Touch() {}
+`
 	for _, tc := range []struct {
 		name, source, entry     string
 		asmRoot                 string
@@ -49,6 +57,8 @@ func Lookup() int { return value.N }
 		{name: "assembly caller", entry: `import "data"; func main() {}`, asmRoot: "data.Lookup", wantGuard: true},
 		{name: "linkname caller", entry: `import "data"; func main() {}`, linkname: true, wantGuard: true},
 		{name: "independent initialization", source: data + `func init() { println("effect") }`, entry: `import "data"; func main() {}`, wantGuard: true, wantDrop: true},
+		{name: "map retains dynamic pointer after source is cleared", source: retained, entry: `import "data"; func main() { data.Touch() }`, wantGuard: true},
+		{name: "map retains externally observed source", asmRoot: "data.value", entry: `import "data"; func main() {}`, wantGuard: true},
 		{name: "native lookup during init", source: data + `func init() { println(Lookup()) }`, entry: `import "data"; func main() {}`, wantGuard: true},
 		{name: "interface key", source: `package data; var Table = map[any]int{"key":17}`, entry: `import "data"; func main() {}`},
 		{name: "computed value", source: `package data; func n() int { return 17 }; var Table = map[string]int{"key":n()}`, entry: `import "data"; func main() {}`},

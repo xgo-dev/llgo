@@ -110,6 +110,7 @@ func configureOptionalInitializers(ctx *context, goroot string, inputs *linkPrun
 		symbolRoots[name] = true
 	}
 	isSymbolRoot := func(name string) bool { return symbolRoots[name] }
+	cl.RetainMapInitializerRoots(ctx.progSSA, candidates, globalInitVisibility(ctx, maps.Clone(symbolRoots)))
 	roots := wasmReflectRoots(ctx)
 	blankImports := make(map[string]bool)
 	for _, pkg := range ctx.pkgByID {

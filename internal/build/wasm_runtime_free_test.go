@@ -104,6 +104,7 @@ func TestConfigureWasmRuntimeFree(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Setenv("LLGO_ROOT", root)
+	t.Setenv("CCFLAGS", "")
 	t.Setenv("LDFLAGS", "")
 	for _, test := range []struct {
 		name   string
@@ -130,6 +131,7 @@ func TestConfigureWasmRuntimeFree(t *testing.T) {
 		{"diagnostic linker flags", func(t *testing.T, _ *context, _ *aPackage) { t.Setenv("LDFLAGS", "-Wl,-Map=diagnostic.map") }, false},
 		{"response linker flags", func(_ *testing.T, c *context, _ *aPackage) { c.commands.environ = []string{"LDFLAGS=@local.rsp"} }, false},
 		{"process linker flags", func(t *testing.T, _ *context, _ *aPackage) { t.Setenv("LDFLAGS", "-lforeign") }, false},
+		{"process compiler flags", func(t *testing.T, _ *context, _ *aPackage) { t.Setenv("CCFLAGS", "-Wl,probe.o") }, false},
 		{"missing source directory", func(_ *testing.T, _ *context, p *aPackage) { p.Dir = filepath.Join(p.Dir, "missing") }, false},
 		{"native source", func(_ *testing.T, _ *context, p *aPackage) { p.OtherFiles = []string{"entry.c"} }, false},
 		{"embedded data", func(_ *testing.T, _ *context, p *aPackage) { p.EmbedFiles = []string{"data.txt"} }, false},

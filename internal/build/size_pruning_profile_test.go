@@ -5,7 +5,9 @@ import (
 	"go/token"
 	"go/types"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -178,14 +180,25 @@ func TestClosedLinkPruningBoundaries(t *testing.T) {
 	if !buildenv.Dev {
 		t.Skip("closed-link pruning requires DCE")
 	}
+	t.Setenv("CCFLAGS", "")
 	t.Setenv("LDFLAGS", "")
 	for _, tc := range []struct {
 		name, target                         string
 		foreignObject, altExport, opaqueAsm  bool
+		change                               func(*context)
 		wantInputs, wantNative, wantEmbedded bool
 	}{
 		{name: "closed native", wantInputs: true, wantNative: true},
 		{name: "foreign object", foreignObject: true},
+		{name: "command CCFLAGS response file", change: func(c *context) {
+			c.commands.environ = []string{"CCFLAGS=-Wl,@imports.rsp"}
+		}},
+		{name: "driver prefix with object", change: func(c *context) {
+			c.crossCompile.CXXArgs = []string{"foreign.o"}
+		}},
+		{name: "explicit linker flag", change: func(c *context) {
+			c.buildConf.LinkOptions.ExternalLinkerFlags = "-Wl,-u,main.value"
+		}},
 		{name: "alternate source exports an entry", altExport: true, wantInputs: true},
 		{name: "closed firmware", target: "esp32c3-basic", wantInputs: true, wantEmbedded: true},
 		{name: "unmodeled firmware assembly", target: "esp32c3-basic", opaqueAsm: true},
@@ -215,6 +228,9 @@ func TestClosedLinkPruningBoundaries(t *testing.T) {
 			backend := llssa.NewProgram(&llssa.Target{GOOS: conf.Goos, GOARCH: conf.Goarch})
 			defer backend.Dispose()
 			ctx := &context{progSSA: prog, prog: backend, buildConf: conf, initial: []*packages.Package{pkg}, pkgByID: map[string]*aPackage{"main": entry}}
+			if tc.change != nil {
+				tc.change(ctx)
+			}
 			inputs := ctx.sizePruningInputs(goroot, false)
 			if tc.opaqueAsm {
 				inputs.opaqueAsmPkg = "main"
@@ -222,6 +238,58 @@ func TestClosedLinkPruningBoundaries(t *testing.T) {
 			got := configureClosedLinkPruning(ctx, goroot, inputs)
 			if (got != nil) != tc.wantInputs || ctx.nativeClosedProgram != tc.wantNative || ctx.embeddedClosedProgram != tc.wantEmbedded {
 				t.Fatalf("inputs=%v native=%t embedded=%t", got, ctx.nativeClosedProgram, ctx.embeddedClosedProgram)
+			}
+		})
+	}
+}
+
+func TestClosedLinkNativeObjectInputs(t *testing.T) {
+	if !buildenv.Dev || (runtime.GOOS != "linux" || runtime.GOARCH != "amd64" && runtime.GOARCH != "arm64") &&
+		(runtime.GOOS != "darwin" || runtime.GOARCH != "arm64") {
+		t.Skip("requires a hosted native size build")
+	}
+	dir := t.TempDir()
+	probe := filepath.Join(dir, "probe.c")
+	object := filepath.Join(dir, "probe.o")
+	source := filepath.Join(dir, "main.go")
+	if err := os.WriteFile(probe, []byte(`#include <stdio.h>
+#include <stdlib.h>
+#ifdef __APPLE__
+extern void *go_stdout __asm__("_os.Stdout");
+#else
+extern void *go_stdout __asm__("os.Stdout");
+#endif
+__attribute__((destructor)) static void check_stdout(void) {
+    if (go_stdout == NULL) _Exit(77);
+    puts("native stdout initialized");
+}
+`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := exec.Command("clang", "-c", probe, "-o", object).CombinedOutput(); err != nil {
+		t.Fatalf("compile native observer: %v\n%s", err, out)
+	}
+	if err := os.WriteFile(source, []byte(`package main
+import "os"
+func main() { if len(os.Args) == 0 { panic("argv missing") } }
+`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("CCFLAGS", "")
+	t.Setenv("LDFLAGS", "")
+	for _, name := range []string{"CCFLAGS", "LDFLAGS"} {
+		t.Run(name, func(t *testing.T) {
+			t.Setenv(name, "-Wl,"+object)
+			conf := NewDefaultConf(ModeBuild)
+			conf.OutFile = filepath.Join(dir, "app-"+name)
+			conf.OptLevel, conf.LTO = optlevel.Oz, lto.Full
+			conf.DeadcodeDrop, conf.DisableGoGlobalDCE = true, true
+			conf.DebugArtifactMode, conf.LinkOptions.DWARF = DebugArtifactNone, DWARFOmit
+			if _, err := Do([]string{source}, conf); err != nil {
+				t.Fatal(err)
+			}
+			if out := runPCLNIntegrationBinary(t, conf.OutFile); out != "native stdout initialized\n" {
+				t.Fatalf("native observer output: %q", out)
 			}
 		})
 	}

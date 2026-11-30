@@ -27,6 +27,28 @@ func OptionalMapInitializers(fn *ssa.Function) (groups []OptionalInitializer) {
 	return groups
 }
 
+// RetainMapInitializerRoots removes link-time omission candidates whose
+// contents can keep a dynamically initialized object alive.
+func RetainMapInitializerRoots(prog *ssa.Program, candidates map[*ssa.Global]OptionalInitializer, preserve func(*ssa.Global) bool) {
+	var proof globalInitRootProof
+	for global, group := range candidates {
+		value, ok := group.Store.Val.(*ssa.MakeMap)
+		if !ok {
+			continue
+		}
+		typ := value.Type().Underlying().(*types.Map)
+		if !mayContainGCRoot(typ.Key()) && !mayContainGCRoot(typ.Elem()) {
+			continue
+		}
+		if proof.uses == nil {
+			proof = newGlobalInitRootProof(prog, preserve)
+		}
+		if !proof.value(value, group.Store) {
+			delete(candidates, global)
+		}
+	}
+}
+
 // OptionalSliceInitializers recognizes literal slices whose backing arrays are
 // populated with constants or copies of other package variables.
 func OptionalSliceInitializers(fn *ssa.Function) (groups []OptionalInitializer) {
