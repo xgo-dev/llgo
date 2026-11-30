@@ -24,10 +24,12 @@ import (
 	"go/token"
 	"go/version"
 	"log"
+	"maps"
 	"os"
 	pathpkg "path"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -85,6 +87,7 @@ type Cached struct {
 }
 
 type aDeduper struct {
+	parallelism  int
 	cache        sync.Map
 	checked      sync.Map
 	setpath      func(path string, name string) string
@@ -103,6 +106,10 @@ type Deduper = *aDeduper
 func NewDeduper() Deduper {
 	return &aDeduper{typeCtx: types.NewContext()}
 }
+
+// SetParallelism bounds concurrent package parsing and type checking for a build.
+// Zero uses GOMAXPROCS. Configure it before starting a load.
+func (p Deduper) SetParallelism(n int) { p.parallelism = n }
 
 // SetTypeContext installs a shared target-configured *types.Context so package
 // type checking, layout calculation, and downstream lowering share one context.
@@ -262,7 +269,7 @@ func LoadExWithPreloadedMetadata(dedup Deduper, sizes func(sizes types.Sizes, co
 	}
 
 	if dedup != nil && len(dedup.llgoFiles) != 0 {
-		if err := loadLLGoFileImports(initial, &driverCfg, dedup.llgoFiles, sourceOverlay); err != nil {
+		if err := loadLLGoFileImports(initial, &driverCfg, dedup.llgoFiles, sourceOverlay, LoadMetadata); err != nil {
 			return nil, err
 		}
 	}
@@ -308,6 +315,9 @@ func (tc *typecheckContext) typecheckDAG(initial []*Package) {
 		order = append(order, pkg)
 	})
 	workers := runtime.GOMAXPROCS(0)
+	if tc.dedup != nil && tc.dedup.parallelism > 0 {
+		workers = tc.dedup.parallelism
+	}
 	if len(order) <= 1 || workers <= 1 {
 		for _, pkg := range order {
 			tc.typecheckPackage(pkg)
@@ -411,85 +421,134 @@ func hasExplicitGCFlags(flags []string) bool {
 // The metadata driver sees the original files, while LLGo also typechecks
 // selected source patches. Add their imports before the post-order visit so
 // new dependencies are loaded and initialized like ordinary Go imports.
-func loadLLGoFileImports(initial []*Package, cfg *Config, files map[string][]string, overlay map[string][]byte) error {
+func loadLLGoFileImports(initial []*Package, cfg *Config, files map[string][]string, overlay map[string][]byte, load func(*Config, ...string) ([]*Package, error)) error {
 	dependencyConfig := *cfg
 	dependencyConfig.Tests = false // imports refer to ordinary packages, not test roots
 	byID := make(map[string]*Package)
 	byPath := make(map[string]*Package)
-	Visit(initial, nil, func(p *Package) {
+	var pending []*Package
+	index := func(p *Package) {
 		byID[p.ID] = p
 		if p.ID == p.PkgPath {
 			byPath[p.PkgPath] = p
 		}
-	})
+		if len(files[p.PkgPath]) > 0 {
+			pending = append(pending, p)
+		}
+	}
+	Visit(initial, nil, index)
 	var intern func(*Package) *Package
 	intern = func(p *Package) *Package {
 		if old := byID[p.ID]; old != nil {
 			return old
 		}
-		byID[p.ID] = p
-		if p.ID == p.PkgPath {
-			byPath[p.PkgPath] = p
-		}
+		index(p)
 		for path, dep := range p.Imports {
 			p.Imports[path] = intern(dep)
 		}
 		return p
 	}
-	checked := make(map[string]bool)
-	for {
-		var pending []*Package
-		for id, p := range byID {
-			if !checked[id] {
-				checked[id] = true
-				pending = append(pending, p)
-			}
-		}
-		if len(pending) == 0 {
-			return nil
-		}
+
+	parsed := make(map[string][]string)
+	for len(pending) > 0 {
+		missing := make(map[string][]*Package)
 		for _, p := range pending {
 			for _, filename := range files[p.PkgPath] {
-				src, ok := overlay[filename]
+				paths, ok := parsed[filename]
 				if !ok {
 					var err error
-					src, err = os.ReadFile(filename)
+					paths, err = patchImportPaths(filename, overlay)
 					if err != nil {
 						return err
 					}
+					parsed[filename] = paths
 				}
-				f, err := parser.ParseFile(token.NewFileSet(), filename, src, parser.ImportsOnly)
-				if err != nil {
-					return err
-				}
-				for _, spec := range f.Imports {
-					path, err := strconv.Unquote(spec.Path.Value)
-					if err != nil {
-						return err
-					}
-					// C is a cgo pseudo-package, not a Go metadata dependency.
-					if path == "C" || p.Imports[path] != nil {
+				for _, path := range paths {
+					if p.Imports[path] != nil {
 						continue
-					}
-					dep := byPath[path]
-					if dep == nil {
-						loaded, err := LoadMetadata(&dependencyConfig, path)
-						if err != nil {
-							return fmt.Errorf("load source patch import %s: %w", path, err)
-						}
-						if len(loaded) != 1 {
-							return fmt.Errorf("source patch import %s resolved to %d packages", path, len(loaded))
-						}
-						dep = intern(loaded[0])
 					}
 					if p.Imports == nil {
 						p.Imports = make(map[string]*Package)
 					}
-					p.Imports[path] = dep
+					if dep := byPath[path]; dep != nil {
+						p.Imports[path] = dep
+					} else {
+						missing[path] = append(missing[path], p)
+					}
 				}
 			}
 		}
+		pending = nil
+		if len(missing) == 0 {
+			break
+		}
+		paths := slices.Sorted(maps.Keys(missing))
+		loaded, err := load(&dependencyConfig, paths...)
+		if err != nil && (len(paths) == 1 || cfg.Context != nil && cfg.Context.Err() != nil) {
+			return fmt.Errorf("load source patch imports %v: %w", paths, err)
+		}
+		if len(paths) == 1 && err == nil && len(loaded) != 1 {
+			return fmt.Errorf("source patch import %s resolved to %d packages", paths[0], len(loaded))
+		}
+		roots := make(map[string]*Package)
+		for _, root := range loaded {
+			if _, seen := roots[root.PkgPath]; seen {
+				roots[root.PkgPath] = nil
+			} else {
+				roots[root.PkgPath] = intern(root)
+			}
+		}
+		for _, path := range paths {
+			dep := roots[path]
+			// An external driver may give a root a different canonical path.
+			// A single-pattern request preserves its mapping without depending
+			// on the ordering of multi-pattern results.
+			if dep == nil {
+				one := loaded
+				if len(paths) > 1 {
+					one, err = load(&dependencyConfig, path)
+					if err != nil {
+						return fmt.Errorf("load source patch import %s: %w", path, err)
+					}
+				}
+				if len(one) != 1 {
+					return fmt.Errorf("source patch import %s resolved to %d packages", path, len(one))
+				}
+				dep = intern(one[0])
+			}
+			byPath[path] = dep
+			for _, p := range missing[path] {
+				p.Imports[path] = dep
+			}
+		}
 	}
+	return nil
+}
+
+func patchImportPaths(filename string, overlay map[string][]byte) ([]string, error) {
+	src, ok := overlay[filename]
+	if !ok {
+		var err error
+		src, err = os.ReadFile(filename)
+		if err != nil {
+			return nil, err
+		}
+	}
+	file, err := parser.ParseFile(token.NewFileSet(), filename, src, parser.ImportsOnly)
+	if err != nil {
+		return nil, err
+	}
+	var paths []string
+	for _, spec := range file.Imports {
+		path, err := strconv.Unquote(spec.Path.Value)
+		if err != nil {
+			return nil, err
+		}
+		if path != "C" { // cgo pseudo-package
+			paths = append(paths, path)
+		}
+	}
+	return paths, nil
 }
 
 type typecheckContext struct {

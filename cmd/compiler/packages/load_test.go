@@ -8,9 +8,11 @@ import (
 	"go/token"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strconv"
 	"strings"
 	"testing"
+	"testing/synctest"
 )
 
 func TestTypedRewriteBeforeImporters(t *testing.T) {
@@ -532,11 +534,71 @@ func TestLLGoFilesIgnoreCImport(t *testing.T) {
 	patch := filepath.Join(dir, "patch.go")
 	if err := loadLLGoFileImports([]*Package{pkg}, loadTestConfig(dir),
 		map[string][]string{pkg.PkgPath: {patch}},
-		map[string][]byte{patch: []byte("package patchcgo\nimport \"C\"\n")}); err != nil {
+		map[string][]byte{patch: []byte("package patchcgo\nimport \"C\"\n")}, LoadMetadata); err != nil {
 		t.Fatalf("attempted to load metadata for cgo's pseudo-package: %v", err)
 	}
 	if pkg.Imports["C"] != nil {
 		t.Fatal("C was added as a Go metadata dependency")
+	}
+}
+
+func TestPatchImportsBatchMissingRoots(t *testing.T) {
+	pkg := func(id string) *Package { return &Package{ID: id, PkgPath: id} }
+	root, variant, a, b, c := pkg("root"), pkg("root [root.test]"), pkg("a"), pkg("b"), pkg("c")
+	variant.PkgPath = root.PkgPath
+	a.Imports = map[string]*Package{"b": pkg("b")}
+	files := map[string][]string{"root": {"root.go"}, "a": {"a.go"}}
+	overlay := map[string][]byte{
+		"root.go": []byte("package root\nimport (_ \"a\"; _ \"b\")"),
+		"a.go":    []byte("package a\nimport _ \"c\""),
+	}
+	var calls [][]string
+	load := func(cfg *Config, paths ...string) ([]*Package, error) {
+		calls = append(calls, paths)
+		if cfg.Tests {
+			t.Fatal("requested test variants for imports")
+		}
+		switch len(calls) {
+		case 1:
+			return []*Package{b, a}, nil
+		case 2:
+			return []*Package{c}, nil
+		default:
+			t.Fatalf("extra metadata load: %v", paths)
+			return nil, nil
+		}
+	}
+	if err := loadLLGoFileImports([]*Package{root, variant}, &Config{Tests: true}, files, overlay, load); err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(calls, [][]string{{"a", "b"}, {"c"}}) {
+		t.Fatalf("metadata queries: %v", calls)
+	}
+	for _, p := range []*Package{root, variant} {
+		if p.Imports["a"] != a || p.Imports["b"] != b || a.Imports["b"] != b || a.Imports["c"] != c {
+			t.Fatalf("import identities in %s: %v", p.ID, p.Imports)
+		}
+	}
+}
+
+func TestPatchImportsExternalDriverPaths(t *testing.T) {
+	root := &Package{ID: "root", PkgPath: "root"}
+	files := map[string][]string{"root": {"patch.go"}}
+	overlay := map[string][]byte{"patch.go": []byte("package root\nimport (_ \"a\"; _ \"b\")")}
+	var calls [][]string
+	load := func(_ *Config, paths ...string) ([]*Package, error) {
+		calls = append(calls, paths)
+		if len(paths) > 1 {
+			return nil, errors.New("driver accepts one root at a time")
+		}
+		name := paths[0]
+		return []*Package{{ID: "//driver:" + name, PkgPath: "canonical/" + name}}, nil
+	}
+	if err := loadLLGoFileImports([]*Package{root}, &Config{}, files, overlay, load); err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(calls, [][]string{{"a", "b"}, {"a"}, {"b"}}) || root.Imports["a"].ID != "//driver:a" || root.Imports["b"].ID != "//driver:b" {
+		t.Fatalf("driver calls %v, imports %v", calls, root.Imports)
 	}
 }
 
@@ -578,6 +640,40 @@ func TestLLGoFilesAddImportGraph(t *testing.T) {
 	}
 	if extra.Imports[module+"/leaf"] != pkgs[0].Imports[module+"/leaf"] {
 		t.Fatal("patch import duplicated an existing package identity")
+	}
+}
+
+func TestTypecheckDAGRespectsParallelism(t *testing.T) {
+	for _, limit := range []int{1, 2} {
+		t.Run(strconv.Itoa(limit), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				dedup := NewDeduper()
+				dedup.SetParallelism(limit)
+				entered := make(chan struct{}, 5)
+				release := make(chan struct{})
+				dedup.SetImportTypes(func(p *Package, _ *token.FileSet) bool {
+					entered <- struct{}{}
+					<-release
+					p.Types = types.NewPackage(p.PkgPath, p.Name)
+					p.Types.MarkComplete()
+					return true
+				})
+				var roots []*Package
+				for i := range cap(entered) {
+					name := "pkg" + strconv.Itoa(i)
+					roots = append(roots, &Package{ID: name, PkgPath: name, Name: name})
+				}
+				tc := typecheckContext{dedup: dedup, fset: token.NewFileSet(), origMode: NeedTypes}
+				go tc.typecheckDAG(roots)
+				synctest.Wait()
+				concurrent := len(entered)
+				close(release)
+				synctest.Wait()
+				if concurrent != limit || dedup.SkippedParseCount() != len(roots) {
+					t.Fatalf("limit %d: %d concurrent loads, %d completed", limit, concurrent, dedup.SkippedParseCount())
+				}
+			})
+		})
 	}
 }
 
