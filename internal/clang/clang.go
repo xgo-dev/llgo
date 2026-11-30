@@ -253,24 +253,14 @@ func (c *Cmd) mergeCompilerFlags() []string {
 	return flags
 }
 
-// mergeLinkerFlags merges environment CCFLAGS/LDFLAGS with config flags.
+// LinkEnvironmentFlags returns the environment arguments passed to the linker driver.
+func LinkEnvironmentFlags() []string {
+	return append(safesplit.SplitPkgConfigFlags(os.Getenv("CCFLAGS")),
+		safesplit.SplitPkgConfigFlags(os.Getenv("LDFLAGS"))...)
+}
+
 func (c *Cmd) mergeLinkerFlags() []string {
-	var flags []string
-
-	// Add environment CCFLAGS (for linker)
-	if envCCFlags := os.Getenv("CCFLAGS"); envCCFlags != "" {
-		flags = append(flags, safesplit.SplitPkgConfigFlags(envCCFlags)...)
-	}
-
-	// Add environment LDFLAGS
-	if envLDFlags := os.Getenv("LDFLAGS"); envLDFlags != "" {
-		flags = append(flags, safesplit.SplitPkgConfigFlags(envLDFlags)...)
-	}
-
-	// Add config LDFLAGS
-	flags = append(flags, c.config.LDFLAGS...)
-
-	return flags
+	return append(LinkEnvironmentFlags(), c.config.LDFLAGS...)
 }
 
 // exec executes the clang command with given arguments.
