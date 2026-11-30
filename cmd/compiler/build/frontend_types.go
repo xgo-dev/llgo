@@ -44,7 +44,8 @@ type frontendTypeExport struct {
 }
 
 type frontendInlineHint struct {
-	PatchImports []string `json:",omitempty"`
+	LocalInputs  map[string]string `json:",omitempty"`
+	PatchImports []string          `json:",omitempty"`
 	Version      int
 	Packages     []string
 	// SourceInputs identifies packages whose source types certified an existing
@@ -70,6 +71,9 @@ type frontendTypeLoader struct {
 	ctx            *context
 	cache          *cacheManager
 	namespace      string
+	localInputs    map[string]string
+	editHintPath   string
+	predicted      []string
 	inlineHintKey  string
 	patchImports   []string
 	forceSource    map[string]bool
@@ -121,6 +125,7 @@ func newFrontendTypeLoader(ctx *context, patterns []string) *frontendTypeLoader 
 	hintInput := ns + "|dir=" + dir + "|patterns=" + strings.Join(sortedPatterns, ",")
 	l.inlineHintKey = frontendDigest([]byte(hintInput))
 	hint := l.loadInlineHint()
+	l.localInputs = hint.LocalInputs
 	l.sourceInputs = hint.SourceInputs
 	l.patchImports = hint.PatchImports
 	for _, id := range hint.Packages {
@@ -203,6 +208,52 @@ func (l *frontendTypeLoader) loadInlineHint() frontendInlineHint {
 	return hint
 }
 
+// prepareEditHint runs after package discovery and before parallel type checking.
+// Two edits in the same local library tend to require the same dependency
+// bodies. A hint can only select more source; archive certification still
+// checks every input, and a previously unseen requirement still triggers retry.
+func (l *frontendTypeLoader) prepareEditHint(roots []*packages.Package) {
+	previous := l.localInputs
+	l.localInputs = make(map[string]string)
+	var changed []string
+	packages.Visit(roots, nil, func(pkg *packages.Package) {
+		if pkg.Name == "main" || pkg.ForTest != "" || pkg.Module == nil || moduleVersion(pkg.Module) != "" || slices.Contains(roots, pkg) {
+			return
+		}
+		var inputs []fileDigest
+		for _, file := range pkg.CompiledGoFiles {
+			hash, err := l.ctx.sourceDigests.hash(file, l.ctx.buildConf.Overlay)
+			if err != nil {
+				return
+			}
+			inputs = append(inputs, fileDigest{Path: file, ContentHash: hash})
+		}
+		raw, _ := json.Marshal(inputs)
+		key := frontendDigest(raw)
+		l.localInputs[pkg.ID] = key
+		if old := previous[pkg.ID]; old != "" && old != key {
+			changed = append(changed, pkg.ID)
+		}
+	})
+	if len(changed) == 0 {
+		return
+	}
+	sort.Strings(changed)
+	raw, _ := json.Marshal(changed)
+	l.editHintPath = filepath.Join(l.cacheManager().root, "frontend", "edit-"+frontendDigest(append(raw, l.inlineHintKey...))+".json")
+	data, err := os.ReadFile(l.editHintPath)
+	if err != nil || json.Unmarshal(data, &l.predicted) != nil {
+		l.predicted = nil
+		return
+	}
+	if l.forceSource == nil {
+		l.forceSource = make(map[string]bool)
+	}
+	for _, id := range l.predicted {
+		l.forceSource[id] = true
+	}
+}
+
 func (l *frontendTypeLoader) storeInlineHint(pkgIDs []string, sourceInputs map[string]string) {
 	if l.inlineHintKey == "" {
 		return
@@ -210,6 +261,7 @@ func (l *frontendTypeLoader) storeInlineHint(pkgIDs []string, sourceInputs map[s
 	sorted := append([]string(nil), pkgIDs...)
 	sort.Strings(sorted)
 	data, err := json.Marshal(frontendInlineHint{
+		LocalInputs:  l.localInputs,
 		Version:      frontendExportVersion,
 		Packages:     sorted,
 		SourceInputs: sourceInputs,
@@ -219,6 +271,15 @@ func (l *frontendTypeLoader) storeInlineHint(pkgIDs []string, sourceInputs map[s
 		return
 	}
 	_ = writeManifest(l.inlineHintPath(), string(data))
+	if l.editHintPath != "" && len(l.ctx.buildConf.frontendSourcePkgs) > 0 {
+		requested := slices.Clone(l.predicted)
+		for id := range l.ctx.buildConf.frontendSourcePkgs {
+			requested = append(requested, id)
+		}
+		sort.Strings(requested)
+		data, _ := json.Marshal(slices.Compact(requested))
+		_ = writeFileAtomicBytes(l.editHintPath, data)
+	}
 }
 
 func (l *frontendTypeLoader) eligible(pkg *packages.Package) bool {

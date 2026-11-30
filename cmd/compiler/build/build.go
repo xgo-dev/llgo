@@ -978,7 +978,7 @@ func buildInvocation(inv Invocation, plan *initialBuildPlan) (result []Package, 
 	inputDigests := new(sourceDigests)
 	discovery := &context{sourceDigests: inputDigests, conf: cfg, buildConf: conf, prog: prog, crossCompile: export, commands: commands, goVersion: sourcePatchGoVersion, mode: conf.Mode, frontendOptions: frontendOptions}
 	typeLoader := newFrontendTypeLoader(discovery, patterns)
-	claimColdDependencies := typeLoader != nil
+	prepareInitialTypeLoad := typeLoader != nil
 	if typeLoader != nil {
 		defer func() { typeLoader.coldLease.release() }()
 	}
@@ -989,8 +989,9 @@ func buildInvocation(inv Invocation, plan *initialBuildPlan) (result []Package, 
 				return err
 			}
 		}
-		if claimColdDependencies {
-			claimColdDependencies = false
+		if prepareInitialTypeLoad {
+			prepareInitialTypeLoad = false
+			typeLoader.prepareEditHint(pkgs)
 			typeLoader.coldLease = typeLoader.coldDependencyLease(pkgs)
 		}
 		if prepareCoverage {

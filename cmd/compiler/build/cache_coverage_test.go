@@ -1350,3 +1350,41 @@ func TestFrontendPrepareUncoveredBranches(t *testing.T) {
 		t.Fatal("archive-mismatch package should have been built from source")
 	}
 }
+func TestFrontendPredictsSourcesForMatchingLocalEdits(t *testing.T) {
+	dir := t.TempDir()
+	dep := &packages.Package{ID: "app/dep", Name: "dep", Module: &packages.Module{Main: true}, CompiledGoFiles: []string{"dep.go"}}
+	app := &packages.Package{ID: "app", Name: "main", Imports: map[string]*packages.Package{"app/dep": dep}}
+	ctx := &context{buildConf: &Config{Overlay: map[string][]byte{}}, cacheManager: &cacheManager{root: dir}}
+	load := func(contents string) *frontendTypeLoader {
+		t.Helper()
+		ctx.buildConf.Overlay["dep.go"] = []byte(contents)
+		l := &frontendTypeLoader{ctx: ctx, cache: ctx.cacheManager, inlineHintKey: "app"}
+		l.localInputs = l.loadInlineHint().LocalInputs
+		l.prepareEditHint([]*packages.Package{app})
+		return l
+	}
+	cold := load("original")
+	cold.storeInlineHint(nil, nil)
+	first := load("first edit")
+	if first.editHintPath == "" || len(first.forceSource) != 0 {
+		t.Fatalf("unexpected first edit hint: %+v", first)
+	}
+	ctx.buildConf.frontendSourcePkgs = map[string]bool{"lib/format": true}
+	first.storeInlineHint(nil, nil)
+	ctx.buildConf.frontendSourcePkgs = nil
+
+	unchanged := load("first edit")
+	if unchanged.editHintPath != "" || len(unchanged.forceSource) != 0 {
+		t.Fatal("unchanged dependency forced an unrelated source import")
+	}
+	second := load("second edit")
+	if !second.forceSource["lib/format"] {
+		t.Fatal("repeated edit did not preload the learned dependency")
+	}
+	ctx.buildConf.frontendSourcePkgs = map[string]bool{"lib/parse": true}
+	second.storeInlineHint(nil, nil)
+	third := load("third edit")
+	if !third.forceSource["lib/format"] || !third.forceSource["lib/parse"] {
+		t.Fatal("later retry lost a previously discovered source requirement")
+	}
+}
