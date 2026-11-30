@@ -276,7 +276,7 @@ func TestBuildSSAPkgsEmptyAndNilEntries(t *testing.T) {
 	buildSSAPkgs(ctx, []ssaBuildEntry{{pkg: pkg}, {pkg: pkg}})
 }
 
-func TestSyntaxNodeCount(t *testing.T) {
+func TestSyntaxBytes(t *testing.T) {
 	fset := token.NewFileSet()
 	small, err := parser.ParseFile(fset, "small.go", "package p\nvar x int\n", 0)
 	if err != nil {
@@ -286,8 +286,8 @@ func TestSyntaxNodeCount(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got, wantMin := syntaxNodeCount([]*ast.File{large}), syntaxNodeCount([]*ast.File{small}); got <= wantMin {
-		t.Fatalf("large syntax nodes = %d, want more than %d", got, wantMin)
+	if got, wantMin := syntaxBytes([]*ast.File{large}), syntaxBytes([]*ast.File{small}); got <= wantMin {
+		t.Fatalf("large syntax bytes = %d, want more than %d", got, wantMin)
 	}
 }
 

@@ -978,12 +978,20 @@ func buildInvocation(inv Invocation, plan *initialBuildPlan) (result []Package, 
 	inputDigests := new(sourceDigests)
 	discovery := &context{sourceDigests: inputDigests, conf: cfg, buildConf: conf, prog: prog, crossCompile: export, commands: commands, goVersion: sourcePatchGoVersion, mode: conf.Mode, frontendOptions: frontendOptions}
 	typeLoader := newFrontendTypeLoader(discovery, patterns)
+	claimColdDependencies := typeLoader != nil
+	if typeLoader != nil {
+		defer func() { typeLoader.coldLease.release() }()
+	}
 	prepareCoverage := conf.coverage != nil
 	dedup.SetPrepare(func(pkgs []*packages.Package, driver *packages.Config) error {
 		if (commandEnv{environ: driver.Env}).lookup("CGO_ENABLED") == "1" {
 			if err := discovery.refreshCgoMetadata(pkgs, driver); err != nil {
 				return err
 			}
+		}
+		if claimColdDependencies {
+			claimColdDependencies = false
+			typeLoader.coldLease = typeLoader.coldDependencyLease(pkgs)
 		}
 		if prepareCoverage {
 			prepareCoverage = false
@@ -1266,6 +1274,9 @@ func buildInvocation(inv Invocation, plan *initialBuildPlan) (result []Package, 
 	ssaOptSpan.done()
 	if ctx.frontend != nil {
 		ctx.frontend.capture(ctx.frontendOptions.EscapeAnalysis)
+		if typeLoader != nil && typeLoader.coldLease != nil && typeLoader.exports[typeLoader.coldLease.pkgID] == nil {
+			typeLoader.coldLease.release()
+		}
 	}
 	if conf.EscapeDiagnostics > 0 || conf.DependencyEscapeDiagnostics > 0 {
 		selected := make(map[string]bool, len(initial))
@@ -1328,6 +1339,9 @@ func buildInvocation(inv Invocation, plan *initialBuildPlan) (result []Package, 
 		return allPkgs, errors.Join(errs...)
 	}
 	allPkgs, err = buildAllPkgs(ctx, allPkgs, verbose)
+	if typeLoader != nil {
+		typeLoader.coldLease.release()
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -2010,6 +2024,8 @@ const (
 )
 
 type context struct {
+	fingerprintPrefix string // finalized env and common YAML for this target program
+
 	sourceDigests  *sourceDigests
 	conf           *packages.Config
 	progSSA        *ssa.Program
@@ -2052,16 +2068,17 @@ type context struct {
 	defaultGODEBUG map[string]string // generated entry package ID -> effective defaults
 
 	// go list derived file lists (SFiles, etc.)
-	sfilesCache       map[string][]string // pkg.ID -> absolute .s/.S file paths
-	sfilesFrozen      bool
-	llgoFilesCache    map[*packages.Package][]llgoFileInput
-	llgoFilesFrozen   bool
-	llgoFileHashMu    sync.RWMutex
-	llgoFileHashCache map[llgoFileHashKey]string
-	llgoFileErrCache  map[llgoFileHashKey]error
-	depfileChecksOnce sync.Once
-	depfileChecks     *depfileCheckCache
-	pkgInputsMu       sync.RWMutex
+	sfilesCache         map[string][]string // pkg.ID -> absolute .s/.S file paths
+	sfilesFrozen        bool
+	llgoFilesCache      map[*packages.Package][]llgoFileInput
+	llgoFilesFrozen     bool
+	llgoFileHashMu      sync.RWMutex
+	llgoFileHashCache   map[llgoFileHashKey]string
+	nativeObjectSources map[llgoFileHashKey]string
+	llgoFileErrCache    map[llgoFileHashKey]error
+	depfileChecksOnce   sync.Once
+	depfileChecks       *depfileCheckCache
+	pkgInputsMu         sync.RWMutex
 
 	// plan9asm package policy parsed from env.
 	plan9asmOnce  sync.Once
@@ -2355,7 +2372,18 @@ func normalizeToArchive(ctx *context, aPkg *aPackage, verbose bool) error {
 	}
 	defer aPkg.disposeArchiveBuffers()
 
-	archiveFile, err := os.CreateTemp("", "pkg-*.a")
+	dir := ""
+	if aPkg.Name == "main" && ctx.cacheNativeLinkInputs() {
+		candidate := filepath.Join(ctx.ensureCacheManager().root, "link-inputs")
+		if err := os.MkdirAll(candidate, 0755); err == nil {
+			dir = candidate
+		}
+	}
+	archiveFile, err := os.CreateTemp(dir, "pkg-*.a")
+	if err != nil && dir != "" {
+		dir = ""
+		archiveFile, err = os.CreateTemp("", "pkg-*.a")
+	}
 	if err != nil {
 		return fmt.Errorf("create temp archive: %w", err)
 	}
@@ -2370,6 +2398,16 @@ func normalizeToArchive(ctx *context, aPkg *aPackage, verbose bool) error {
 	aPkg.cleanupTemporaryObjFiles()
 	aPkg.ObjFiles = nil
 	aPkg.ArchiveFile = archivePath
+	if dir != "" {
+		stable, err := stableMainArchive(ctx, archivePath)
+		if err != nil {
+			return err
+		}
+		if stable != archivePath {
+			_ = os.Remove(archivePath)
+			aPkg.ArchiveFile = stable
+		}
+	}
 	return nil
 }
 
@@ -2823,15 +2861,7 @@ func planMainLink(ctx *context, pkg *packages.Package, pkgs []*aPackage) (*mainL
 
 		linkArgs = append(linkArgs, aPkg.LinkArgs...)
 		if aPkg.ArchiveFile != "" {
-			archive := aPkg.ArchiveFile
-			if p.Name == "main" && ctx.cacheNativeLinkInputs() {
-				var err error
-				archive, err = stableMainArchive(ctx, archive)
-				if err != nil {
-					return nil, err
-				}
-			}
-			archiveInputs = append(archiveInputs, archive)
+			archiveInputs = append(archiveInputs, aPkg.ArchiveFile)
 		}
 	}
 
@@ -4638,7 +4668,7 @@ func buildSSAPkgs(ctx *context, entries []ssaBuildEntry) {
 			continue
 		}
 		index[entry.pkg] = len(unique)
-		entry.complexity = syntaxNodeCount(entry.syntax)
+		entry.complexity = syntaxBytes(entry.syntax)
 		unique = append(unique, entry)
 	}
 	slices.SortStableFunc(unique, func(left, right ssaBuildEntry) int {
@@ -4663,7 +4693,7 @@ func buildSSAPkgs(ctx *context, entries []ssaBuildEntry) {
 				pkgPath := entry.pkg.Pkg.Path()
 				traceSpan := ctx.buildTrace.startWorker("ssa", pkgPath)
 				traceSpan.setArg("package_id", entry.id)
-				traceSpan.setArg("syntax_nodes", entry.complexity)
+				traceSpan.setArg("syntax_bytes", entry.complexity)
 				func() {
 					defer traceSpan.done()
 					entry.pkg.Build()
@@ -4679,16 +4709,15 @@ func buildSSAPkgs(ctx *context, entries []ssaBuildEntry) {
 	wg.Wait()
 }
 
-func syntaxNodeCount(files []*ast.File) (nodes int64) {
+// Estimate SSA work from source extents without walking every syntax node
+// immediately before the SSA builder walks the same functions.
+func syntaxBytes(files []*ast.File) (size int64) {
 	for _, file := range files {
-		ast.Inspect(file, func(node ast.Node) bool {
-			if node != nil {
-				nodes++
-			}
-			return true
-		})
+		if file != nil && file.Pos().IsValid() && file.End() > file.Pos() {
+			size += int64(file.End() - file.Pos())
+		}
 	}
-	return
+	return size
 }
 
 // recordPackageSSAInstructions makes backend ordering a single linear pass
@@ -5172,6 +5201,7 @@ func parseLLGoFileInputs(ctx *context, files string, pkg *packages.Package) []ll
 }
 
 func clFile(ctx *context, args []string, cFile, expFile, pkgPath string, verbose bool) (string, error) {
+	input := llgoFileInput{path: cFile, compilerArgs: args}
 	baseName := expFile + filepath.Base(cFile)
 	args = llgoFileCompilerArgs(ctx, args, cFile)
 
@@ -5206,13 +5236,17 @@ func clFile(ctx *context, args []string, cFile, expFile, pkgPath string, verbose
 	if err != nil {
 		return "", fmt.Errorf("create temporary object output for %s: %w", cFile, err)
 	}
-	objArgs := append(args, "-o", objFile, "-c", cFile)
-	if printCmds {
-		fmt.Fprintf(os.Stderr, "# compiling %s for pkg: %s\n", objFile, pkgPath)
-		fmt.Fprintln(os.Stderr, "clang", objArgs)
-	}
 	cmd := ctx.compilerForSource(cFile)
-	if err := cmd.Compile(objArgs...); err != nil {
+	cached := nativeObjectPath(ctx, input, cmd, cmd.CompileArguments(args...))
+	objArgs := append(args, "-o", objFile, "-c", cFile)
+	compile := func() error {
+		if printCmds {
+			fmt.Fprintf(os.Stderr, "# compiling %s for pkg: %s\n", objFile, pkgPath)
+			fmt.Fprintln(os.Stderr, "clang", objArgs)
+		}
+		return cmd.Compile(objArgs...)
+	}
+	if err := compileNativeObject(cached, objFile, compile); err != nil {
 		_ = os.Remove(objFile)
 		return "", fmt.Errorf("compile %s: %w", cFile, err)
 	}

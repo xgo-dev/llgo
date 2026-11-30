@@ -168,6 +168,8 @@ func Value() string { return fmt.Sprint("-ok") }
 	if t.Failed() {
 		return
 	}
+	builtSSA := make(map[string]int)
+	parsedFromCache := 0
 	codegen, lowered := make(map[string]int), make(map[string]int)
 	for _, root := range roots {
 		data, err := os.ReadFile(filepath.Join(dir, root+".json"))
@@ -180,6 +182,14 @@ func Value() string { return fmt.Sprint("-ok") }
 		}
 		for _, event := range events {
 			id, _ := event.Args["package_id"].(string)
+			if event.Args["stage"] == "ssa" {
+				builtSSA[id]++
+			}
+			if event.Name == "load packages" {
+				if count, ok := event.Args["skipped_parse"].(float64); ok {
+					parsedFromCache += int(count)
+				}
+			}
 			if event.Args["llvm_module_prepared"] == true {
 				lowered[id]++
 			}
@@ -187,6 +197,9 @@ func Value() string { return fmt.Sprint("-ok") }
 				codegen[id]++
 			}
 		}
+	}
+	if parsedFromCache == 0 || builtSSA[dep] != 1 {
+		t.Errorf("shared frontend: %d parse skips, %d SSA builds of %s", parsedFromCache, builtSSA[dep], dep)
 	}
 	for _, id := range []string{dep, "fmt", "runtime", "example.com/multibuild/first", "example.com/multibuild/second"} {
 		if lowered[id] != 1 || codegen[id] != 1 {

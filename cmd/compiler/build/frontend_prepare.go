@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"github.com/xgo-dev/llgo/types"
 	"os"
+	"slices"
 	"sort"
 	"strings"
 
@@ -138,6 +139,11 @@ func (f *frontendCache) materialize() error {
 		if record == nil || f.built[pkg.SSA] {
 			continue
 		}
+		if cached, ok := f.runtimeTypes[record]; ok {
+			runtimeTypes = append(runtimeTypes, cached...)
+			continue
+		}
+		start := len(runtimeTypes)
 		importer := &frontcache.TypeImporter{Graph: &record.Types, Packages: f.packages, Existing: f.types, Position: f.position}
 		valid := true
 		for _, ref := range record.RuntimeTypes {
@@ -148,7 +154,13 @@ func (f *frontendCache) materialize() error {
 			}
 			runtimeTypes = append(runtimeTypes, typ)
 		}
-		if !valid {
+		if valid {
+			if f.runtimeTypes == nil {
+				f.runtimeTypes = make(map[*frontendExport][]types.Type)
+			}
+			f.runtimeTypes[record] = slices.Clone(runtimeTypes[start:])
+		} else {
+			runtimeTypes = runtimeTypes[:start]
 			selected := make(map[*ssa.Package]bool)
 			f.source(pkg, selected, "materialize-runtime-type")
 			f.build(selected)
@@ -327,6 +339,18 @@ func (f *frontendCache) markUncacheable(pkg Package) {
 func (f *frontendCache) certify() error {
 	span := f.ctx.buildTrace.startCoordinator("certify frontend exports", nil)
 	defer span.done()
+	// Whole-program feature and layout decisions are final. All package
+	// manifests now share exactly the same environment and common sections.
+	base := newManifestBuilder()
+	f.ctx.collectEnvInputs(base)
+	f.ctx.collectCommonInputs(base)
+	common := base.data()
+	common.Package = nil
+	prefix, err := buildManifestYAML(common)
+	if err != nil {
+		return err
+	}
+	f.ctx.fingerprintPrefix = prefix
 	selected := make(map[*ssa.Package]bool)
 	for _, pkg := range f.orderedPackages() {
 		record := f.records[pkg.ID]

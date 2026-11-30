@@ -227,8 +227,10 @@ func TestParseMakeDepfileAndLinkSnapshotSidecar(t *testing.T) {
 		t.Fatal("freshly marshaled depfile failed validation")
 	}
 	// Truncated depfile blobs and older depfile versions must fail cleanly.
-	if _, err := unmarshalDepfile(append([]byte("LLGODEP4"), raw[len(depfileMagic):]...)); err == nil {
-		t.Fatal("unmarshalDepfile accepted legacy LLGODEP4 payload")
+	for _, legacy := range []string{"LLGODEP4", "LLGODEP5"} {
+		if _, err := unmarshalDepfile(append([]byte(legacy), raw[len(depfileMagic):]...)); err == nil {
+			t.Errorf("accepted old depfile version %s", legacy)
+		}
 	}
 	for cut := 0; cut < len(raw); cut++ {
 		if _, err := unmarshalDepfile(raw[:cut]); err == nil {

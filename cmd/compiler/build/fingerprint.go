@@ -20,6 +20,7 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"io"
 	"os"
@@ -43,9 +44,9 @@ type depEntry struct {
 
 // manifestMetadata stores metadata produced during build but not part of the fingerprint.
 type manifestMetadata struct {
-	LinkArgs   []string `yaml:"link_args,omitempty"`
-	NeedRt     bool     `yaml:"need_rt,omitempty"`
-	NeedPyInit bool     `yaml:"need_py_init,omitempty"`
+	LinkArgs   []string `yaml:"link_args,omitempty" json:"link_args,omitempty"`
+	NeedRt     bool     `yaml:"need_rt,omitempty" json:"need_rt,omitempty"`
+	NeedPyInit bool     `yaml:"need_py_init,omitempty" json:"need_py_init,omitempty"`
 }
 
 // manifestData is the structured representation of manifest content.
@@ -221,8 +222,7 @@ func newManifestBuilder() *manifestBuilder {
 	return &manifestBuilder{}
 }
 
-// Build generates the sorted manifest text in INI format.
-func (m *manifestBuilder) Build() string {
+func (m *manifestBuilder) data() manifestData {
 	env := m.env
 	common := m.common
 	pkg := m.pkg
@@ -232,22 +232,30 @@ func (m *manifestBuilder) Build() string {
 		sort.Strings(common.BuildTags)
 	}
 
-	data := manifestData{
+	return manifestData{
 		Env:      &env,
 		Common:   &common,
 		Package:  &pkg,
 		Deps:     sortDeps(m.deps),
 		Metadata: m.meta,
 	}
-	content, _ := buildManifestYAML(data)
+}
+
+// Build formats the human-readable manifest for archive publication.
+func (m *manifestBuilder) Build() string {
+	content, _ := buildManifestYAML(m.data())
 	return content
 }
 
-// Fingerprint returns the sha256 hash of the manifest content.
+// Fingerprint serializes the sorted inputs independently of the diagnostic YAML.
 func (m *manifestBuilder) Fingerprint() string {
-	content := m.Build()
-	hash := sha256.Sum256([]byte(content))
-	return hex.EncodeToString(hash[:])
+	data, err := json.Marshal(m.data())
+	// Unix paths and flags can contain invalid UTF-8. JSON replaces such bytes;
+	// YAML preserves them in binary scalars, so keep that exceptional hash distinct.
+	if err != nil || bytes.Contains(data, []byte(`\ufffd`)) {
+		return digestBytes([]byte(m.Build()))
+	}
+	return digestBytes(data)
 }
 
 func sortDeps(deps []depEntry) []depEntry {
@@ -753,12 +761,8 @@ func digestNativeInputs(ctx *context, inputs []llgoFileInput, overlay map[string
 			workDir, _ = os.Getwd()
 		}
 		effectiveArgs := cmd.CompileArguments(compilerArgs...)
-		envID := depfileEnvIdentity(ctx, workDir, cmd.Env, effectiveArgs)
-		cacheKey := llgoFileHashKey{
-			path:         input.path,
-			compilerArgs: strings.Join(effectiveArgs, "\x00"),
-			envIdentity:  envID,
-		}
+		cacheKey := nativeInputKey(ctx, input.path, cmd, effectiveArgs)
+		var objectSource string
 		ctx.llgoFileHashMu.RLock()
 		preprocessedHash, ok := ctx.llgoFileHashCache[cacheKey]
 		cachedErr, failed := ctx.llgoFileErrCache[cacheKey]
@@ -774,6 +778,7 @@ func digestNativeInputs(ctx *context, inputs []llgoFileInput, overlay map[string
 				depPath = ctx.ensureCacheManager().DepfilePath(depKey)
 				if raw, err := os.ReadFile(depPath); err == nil {
 					if df, err := unmarshalDepfile(raw); err == nil && df.Key == depKey && validateDepfileCached(df, ctx.depfileCheckCache()) {
+						objectSource = df.ObjectSource
 						preprocessedHash = df.PreprocessedHash
 						ok = true
 					}
@@ -843,7 +848,9 @@ func digestNativeInputs(ctx *context, inputs []llgoFileInput, overlay map[string
 							watchedDirs := collectWatchedDepDirs(searchDirs, deps)
 							if dirStats, err := statDepfileDirs(watchedDirs); err == nil {
 								missing := collectShadowingMissingPaths(searchDirs, deps, contents)
+								objectSource = nativeSourceDigest(stats, contents)
 								if raw, err := marshalDepfile(&depfileRecord{
+									ObjectSource:     objectSource,
 									Key:              depKey,
 									PreprocessedHash: preprocessedHash,
 									Files:            stats,
@@ -861,6 +868,12 @@ func digestNativeInputs(ctx *context, inputs []llgoFileInput, overlay map[string
 			ctx.llgoFileHashMu.Lock()
 			if ctx.llgoFileHashCache == nil {
 				ctx.llgoFileHashCache = make(map[llgoFileHashKey]string)
+			}
+			if objectSource != "" {
+				if ctx.nativeObjectSources == nil {
+					ctx.nativeObjectSources = make(map[llgoFileHashKey]string)
+				}
+				ctx.nativeObjectSources[cacheKey] = objectSource
 			}
 			ctx.llgoFileHashCache[cacheKey] = preprocessedHash
 			ctx.llgoFileHashMu.Unlock()

@@ -17,6 +17,7 @@
 package build
 
 import (
+	"encoding/json"
 	"fmt"
 	"io"
 	"os"
@@ -56,10 +57,10 @@ func (c *context) collectFingerprint(pkg *aPackage) error {
 	m := newManifestBuilder()
 
 	// Env section
-	c.collectEnvInputs(m)
-
-	// Common section
-	c.collectCommonInputs(m)
+	if c.fingerprintPrefix == "" {
+		c.collectEnvInputs(m)
+		c.collectCommonInputs(m)
+	}
 
 	// Package section
 	if err := c.collectPackageInputs(m, pkg); err != nil {
@@ -71,7 +72,15 @@ func (c *context) collectFingerprint(pkg *aPackage) error {
 		return err
 	}
 
-	pkg.Manifest = m.Build()
+	if c.fingerprintPrefix != "" {
+		tail, err := buildManifestYAML(manifestData{Package: &m.pkg, Deps: sortDeps(m.deps)})
+		if err != nil {
+			return err
+		}
+		pkg.Manifest = c.fingerprintPrefix + tail
+	} else {
+		pkg.Manifest = m.Build()
+	}
 	pkg.Fingerprint = digestBytes([]byte(pkg.Manifest))
 	return nil
 }
@@ -622,16 +631,21 @@ func (c *context) tryLoadFromCacheEx(pkg *aPackage, loadLinkSnap bool) bool {
 	}
 
 	// Parse metadata from manifest [Package] section (INI format)
-	meta, err := parseManifestMetadata(content)
+	var archiveMeta *cacheArchiveMetadata
+	if pkg.Manifest != "" && content == pkg.Manifest {
+		archiveMeta = &cacheArchiveMetadata{}
+	} else {
+		archiveMeta, err = parseManifestMetadata(content)
+	}
 	if err != nil {
 		return false
 	}
 
 	// Use the .a archive directly for linking (no extraction needed)
 	pkg.ArchiveFile = paths.Archive
-	pkg.LinkArgs = meta.LinkArgs
-	pkg.NeedRt = meta.NeedRt
-	pkg.NeedPyInit = meta.NeedPyInit
+	pkg.LinkArgs = archiveMeta.LinkArgs
+	pkg.NeedRt = archiveMeta.NeedRt
+	pkg.NeedPyInit = archiveMeta.NeedPyInit
 	pkg.Meta = pkgMeta
 	if loadLinkSnap && pkg.linkSnapshot == nil {
 		c.loadLinkSnapshotSidecar(pkg)
@@ -659,6 +673,15 @@ func (c *context) loadLinkSnapshotSidecar(pkg *aPackage) error {
 // It supports the new YAML format and falls back to the legacy INI layout for
 // backward compatibility with existing cache entries.
 func parseManifestMetadata(content string) (*cacheArchiveMetadata, error) {
+	// New manifests keep link metadata in a YAML flow mapping on the first
+	// line. The potentially large source and dependency inventories are only
+	// needed when inspecting the cache, not when linking a validated archive.
+	if line, _, ok := strings.Cut(content, "\n"); ok && len(content) <= maxManifestSize && strings.HasPrefix(line, "metadata: {") {
+		var meta manifestMetadata
+		if err := json.Unmarshal([]byte(strings.TrimPrefix(line, "metadata: ")), &meta); err == nil {
+			return &meta, nil
+		}
+	}
 	meta := &cacheArchiveMetadata{}
 	if data, err := decodeManifest(content); err == nil {
 		if data.Metadata != nil {
@@ -714,11 +737,7 @@ func parseManifestMetadataLegacy(content string, meta *cacheArchiveMetadata) (*c
 }
 
 // cacheArchiveMetadata holds metadata about a cached archive.
-type cacheArchiveMetadata struct {
-	LinkArgs   []string
-	NeedRt     bool
-	NeedPyInit bool
-}
+type cacheArchiveMetadata = manifestMetadata
 
 // saveToCache saves a built package to cache.
 func (c *context) saveToCache(pkg *aPackage) error {
@@ -766,31 +785,22 @@ func (c *context) saveToCache(pkg *aPackage) error {
 		}
 	}
 
-	// Append metadata to existing manifest (pkg.Manifest was built in collectFingerprint).
-	manifestContent := pkg.Manifest
-	if manifestContent == "" {
-		return fmt.Errorf("package %s missing manifest for fingerprint %s", pkg.PkgPath, pkg.Fingerprint)
-	}
-
-	data, err := decodeManifest(manifestContent)
-	if err != nil {
-		return fmt.Errorf("decode manifest: %w", err)
-	}
-
-	meta := &manifestMetadata{
-		LinkArgs:   append([]string(nil), pkg.LinkArgs...),
-		NeedRt:     pkg.NeedRt,
-		NeedPyInit: pkg.NeedPyInit,
-	}
-	if len(meta.LinkArgs) == 0 && !meta.NeedRt && !meta.NeedPyInit {
-		data.Metadata = nil
-	} else {
-		data.Metadata = meta
-	}
-
-	manifestWithMeta, err := buildManifestYAML(data)
+	// The first-line mapping is also valid YAML for existing manifest readers.
+	meta := &manifestMetadata{LinkArgs: pkg.LinkArgs, NeedRt: pkg.NeedRt, NeedPyInit: pkg.NeedPyInit}
+	metaLine, err := json.Marshal(meta)
 	if err != nil {
 		return err
+	}
+	manifestWithMeta := pkg.Manifest
+	if strings.Contains(string(metaLine), `\ufffd`) {
+		// Use YAML binary scalars for non-UTF-8 linker arguments.
+		header, err := buildManifestYAML(manifestData{Metadata: meta})
+		if err != nil {
+			return err
+		}
+		manifestWithMeta = header + manifestWithMeta
+	} else if string(metaLine) != "{}" {
+		manifestWithMeta = "metadata: " + string(metaLine) + "\n" + manifestWithMeta
 	}
 
 	// Persist binary LinkSnapshot sidecar so warm cache hits skip cl.NewPackageEx

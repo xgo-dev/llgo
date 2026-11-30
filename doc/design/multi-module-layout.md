@@ -223,10 +223,10 @@ have separate cache and ABI contracts. See [cgo and LLGoFiles](cgo-and-llgofiles
 
 - **Source SSA and compiler policy.** Receiver dereference proofs, fresh append
   storage, intrinsic escape contracts and safepoint package eligibility are
-  shared by planning and lowering. The public SSA builder still folds large
-  byte initializers. String concatenation fusion in `cl` also affects which
-  intermediate values need GC roots. Moving either decision requires matching
-  initializer ordering, debug uses and root publication across intervening calls.
+  shared by planning and lowering. The SSA builder has a per-program cutoff
+  for byte initializer folding and honors `Package.RetainInit`. The string
+  concatenation planner lives in `ssaopt`. Lowering and GC root assignment
+  consult the same plan, including the target stack budget and debug uses.
 - **Package discovery and parallelism.** User and runtime modules can have
   different workspaces, replacements, flags and overlays. Within one graph
   load, the driver batches missing patch imports per discovery round, interns
@@ -238,7 +238,11 @@ have separate cache and ABI contracts. See [cgo and LLGoFiles](cgo-and-llgofiles
   once, treating a cycle through alternate implementations as one component.
   The record loader reserves one worker for type indexing
   when possible. These bounds apply per build; external Go commands have their
-  own scheduling. Cross-build discovery caching also needs invalidation for new
+  own scheduling. Cold builds which select the same missing dependency as
+  their coordination key share one producer through frontend publication.
+  Each reader still validates its graph. Different keys can have overlapping
+  dependencies, and source-required packages still need frontend work.
+  Cross-build discovery caching also needs invalidation for new
   files in previously scanned directories, embeds and workspace selection.
 - **Frontend exports.** A certified archive can need source types while reusing
   all its compiled bodies. The root-scoped hint records the dependency input key

@@ -256,11 +256,13 @@ func TestParseCgoDeclWithCommandEnvUsesPkgConfigSetting(t *testing.T) {
 }
 
 func TestParseCgoPreambleDelegatesToCommandEnvParser(t *testing.T) {
-	preamble, decls, err := parseCgoPreamble(token.Position{Filename: "request.go", Line: 7}, "#cgo CFLAGS: -I/request/include")
+	src := filepath.Join(t.TempDir(), "request.go")
+	preamble, decls, err := parseCgoPreamble(token.Position{Filename: src, Line: 7}, "#cgo CFLAGS: -Irequest/include")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if preamble.goFile != "request.go" || preamble.src == "" || !reflect.DeepEqual(decls, []cgoDecl{{cflags: []string{"-I/request/include"}}}) {
+	wantFlag := "-I" + filepath.Join(filepath.Dir(src), "request", "include")
+	if preamble.goFile != src || preamble.src == "" || !reflect.DeepEqual(decls, []cgoDecl{{cflags: []string{wantFlag}}}) {
 		t.Fatalf("parseCgoPreamble() = %#v, %#v", preamble, decls)
 	}
 }

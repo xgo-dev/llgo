@@ -124,6 +124,9 @@ func NewLinker(config Config) *Cmd {
 	return NewCompiler(config)
 }
 
+// Executable returns the driver name passed to os/exec.
+func (c *Cmd) Executable() string { return c.app }
+
 // Compile executes a compilation command with merged flags.
 func (c *Cmd) Compile(args ...string) error {
 	flags := c.mergeCompilerFlags()

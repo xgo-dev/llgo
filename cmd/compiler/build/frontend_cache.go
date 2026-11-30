@@ -53,6 +53,7 @@ type frontendCache struct {
 	keys           map[string]string
 	locals         map[string]string
 	records        map[string]*frontendExport
+	runtimeTypes   map[*frontendExport][]types.Type
 	owners         map[*ssa.Package]Package
 	packages       map[string]*types.Package
 	ids            map[*types.Package]string

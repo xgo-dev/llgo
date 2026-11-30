@@ -12,12 +12,14 @@ import (
 	"go/token"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
 
 	"github.com/xgo-dev/llgo/cmd/compiler/frontcache"
 	"github.com/xgo-dev/llgo/cmd/compiler/goescape"
+	"github.com/xgo-dev/llgo/cmd/compiler/internal/cachelock"
 	"github.com/xgo-dev/llgo/cmd/compiler/packages"
 	"github.com/xgo-dev/llgo/directive"
 )
@@ -50,7 +52,20 @@ type frontendInlineHint struct {
 	SourceInputs map[string]string `json:",omitempty"`
 }
 
+type coldFrontendLease struct {
+	pkgID string
+	file  *os.File
+	once  sync.Once
+}
+
+func (l *coldFrontendLease) release() {
+	if l != nil {
+		l.once.Do(func() { _ = cachelock.Release(l.file) })
+	}
+}
+
 type frontendTypeLoader struct {
+	coldLease      *coldFrontendLease
 	mu             sync.RWMutex
 	ctx            *context
 	cache          *cacheManager
@@ -115,6 +130,58 @@ func newFrontendTypeLoader(ctx *context, patterns []string) *frontendTypeLoader 
 		l.forceSource[id] = true
 	}
 	return l
+}
+
+// A cold invocation may compete with another root for the same dependency
+// graph. Elect one producer before type checking, using the most deeply
+// nested eligible dependency. Only one lease is acquired per invocation, so
+// differently ordered import graphs cannot deadlock. A warm root or a ready
+// dependency never waits. Every consumer still certifies its own inputs.
+func (l *frontendTypeLoader) coldDependencyLease(roots []*packages.Package) *coldFrontendLease {
+	if l == nil || len(roots) == 0 || l.ctx.mode != ModeBuild || len(l.forceSource) > 0 {
+		return nil
+	}
+	if _, err := os.Stat(l.inlineHintPath()); err == nil {
+		return nil
+	}
+	depths := make(map[*packages.Package]int)
+	var anchor *packages.Package
+	packages.Visit(roots, nil, func(pkg *packages.Package) {
+		depth := 1
+		for _, dep := range pkg.Imports {
+			depth = max(depth, 1+depths[dep])
+		}
+		depths[pkg] = depth
+		if !l.eligible(pkg) || slices.Contains(roots, pkg) {
+			return
+		}
+		if anchor == nil || depth > depths[anchor] || depth == depths[anchor] && pkg.ID < anchor.ID {
+			anchor = pkg
+		}
+	})
+	if anchor == nil {
+		return nil
+	}
+	// Package preparation can still change the graph used for certification.
+	// Keep the election key separate from the consumer's memoized input keys.
+	election := &frontendTypeLoader{namespace: l.namespace, ctx: l.ctx, keys: make(map[string]string)}
+	key := election.key(anchor, make(map[string]bool))
+	if key == "" {
+		return nil
+	}
+	path := l.path(key)
+	if _, err := os.Stat(path); err == nil {
+		return nil
+	}
+	lock, err := cachelock.Acquire(path + ".lock")
+	if err != nil {
+		return nil
+	}
+	if _, err := os.Stat(path); err == nil {
+		cachelock.Release(lock)
+		return nil
+	}
+	return &coldFrontendLease{pkgID: anchor.ID, file: lock}
 }
 
 func (l *frontendTypeLoader) inlineHintPath() string {
@@ -416,5 +483,11 @@ func (l *frontendTypeLoader) store(pkg Package) error {
 	if len(wrapped) > goescape.MaxCacheBytes {
 		return fmt.Errorf("type export exceeds cache limit")
 	}
-	return writeManifest(l.path(copy.Input), string(wrapped))
+	err = writeManifest(l.path(copy.Input), string(wrapped))
+	if l.coldLease != nil && pkg.ID == l.coldLease.pkgID {
+		// This package's frontend records and archive have been published.
+		// Other roots can resume before the first root finishes code generation.
+		l.coldLease.release()
+	}
+	return err
 }

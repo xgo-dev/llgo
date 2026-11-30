@@ -28,10 +28,13 @@ The native plan includes C and C++ inputs selected by the Go driver,
 preambles and explicit files. A file present in both lists produces one
 LLGo translation unit with the package flags followed by its explicit flags.
 Depfiles track transitive headers and earlier search-path candidates.
-The archive is the unit of reuse. A changed Go file can therefore cause
-unchanged native sources in the same package to compile again. Independent
-native-object caching would need the language, driver, target, flags, source,
-debug paths and resolved include contents in each object's key.
+A package archive hit skips native compilation. After a package miss, eligible
+single-output Clang invocations reuse one object per C, C++, or Objective-C
+translation unit. The key includes the driver content, effective arguments,
+target and working directory, preprocessed input, and raw source and header
+digests. Concurrent producers coordinate on the object key. A changed header
+invalidates its consumers. Forced builds, debug IR emission and options with
+additional inputs or outputs use the ordinary compiler path.
 
 The executable regression changes three external headers independently,
 preserving size and mtime for each edit. Its observed sums are 6 (cold), 6

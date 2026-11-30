@@ -66,6 +66,16 @@ func stableMainArchive(ctx *context, archive string) (string, error) {
 	if st, err := os.Stat(path); err == nil && st.Mode().IsRegular() && st.Size() > 0 {
 		return path, nil
 	}
+	// normalizeToArchive staged the archive on the cache volume. A hard link
+	// publishes it without recopying the object bytes or changing the timestamp
+	// of an already-published debug-map input.
+	if err := os.Link(archive, path); err == nil {
+		return path, nil
+	} else if os.IsExist(err) {
+		if st, err := os.Stat(path); err == nil && st.Mode().IsRegular() && st.Size() > 0 {
+			return path, nil
+		}
+	}
 	if err := copyFileImmutable(archive, path); err != nil {
 		return archive, nil
 	}

@@ -28,7 +28,7 @@ import (
 	"sync"
 )
 
-const depfileMagic = "LLGODEP5"
+const depfileMagic = "LLGODEP6"
 
 type depfileStat struct {
 	Path    string
@@ -46,6 +46,7 @@ type depfileDirStat struct {
 type depfileRecord struct {
 	Key              string
 	PreprocessedHash string
+	ObjectSource     string
 	Files            []depfileStat
 	Dirs             []depfileDirStat
 	Missing          []string
@@ -299,6 +300,7 @@ func marshalDepfile(df *depfileRecord) ([]byte, error) {
 	for _, m := range missing {
 		writeBinStr(&buf, m)
 	}
+	writeBinStr(&buf, df.ObjectSource)
 	return buf.Bytes(), nil
 }
 
@@ -369,6 +371,12 @@ func unmarshalDepfile(raw []byte) (*depfileRecord, error) {
 				return nil, err
 			}
 		}
+	}
+	if df.ObjectSource, err = r.readStr(); err != nil {
+		return nil, err
+	}
+	if r.pos != len(raw) {
+		return nil, errors.New("trailing depfile data")
 	}
 	return df, nil
 }
