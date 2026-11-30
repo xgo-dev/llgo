@@ -129,7 +129,11 @@ func (f *frontendCache) prepare() error {
 	if f.err != nil {
 		return f.err
 	}
-	return f.materialize()
+	if err := f.materialize(); err != nil {
+		return err
+	}
+	f.captureConsumerCallees()
+	return nil
 }
 
 func (f *frontendCache) materialize() error {
@@ -392,6 +396,11 @@ func (f *frontendCache) certify() error {
 	}
 	f.ctx.fingerprintPrefix = prefix
 	selected := make(map[*ssa.Package]bool)
+	type certifyCandidate struct {
+		pkg    Package
+		record *frontendExport
+	}
+	var candidates []certifyCandidate
 	for _, pkg := range f.orderedPackages() {
 		record := f.records[pkg.ID]
 		if record == nil || f.built[pkg.SSA] {
@@ -410,17 +419,32 @@ func (f *frontendCache) certify() error {
 			f.source(pkg, selected, "fingerprint-error")
 			continue
 		}
-		if record.Archive != pkg.Fingerprint || !f.ctx.tryLoadFromCacheEx(pkg, false) {
+		if record.Archive != pkg.Fingerprint {
 			f.source(pkg, selected, "archive-mismatch")
 			continue
 		}
-		snapshot, err := f.importLink(record.Link)
-		if err != nil {
-			f.ctx.loadLinkSnapshotSidecar(pkg)
-			f.source(pkg, selected, "import-link:"+err.Error())
-			continue
+		candidates = append(candidates, certifyCandidate{pkg: pkg, record: record})
+	}
+	if len(candidates) > 0 {
+		_ = f.ctx.ensureCacheManager()
+		_ = f.ctx.targetTriple()
+		cacheLoaded := make([]bool, len(candidates))
+		forEachFrontendPackage(len(candidates), f.ctx.buildConf.parallelism(), func(i int) {
+			cacheLoaded[i] = f.ctx.tryLoadFromCacheEx(candidates[i].pkg, false)
+		})
+		for i, cand := range candidates {
+			if !cacheLoaded[i] {
+				f.source(cand.pkg, selected, "archive-mismatch")
+				continue
+			}
+			snapshot, err := f.importLink(cand.record.Link)
+			if err != nil {
+				f.ctx.loadLinkSnapshotSidecar(cand.pkg)
+				f.source(cand.pkg, selected, "import-link:"+err.Error())
+				continue
+			}
+			cand.pkg.frontendOpaque, cand.pkg.linkSnapshot = cand.record, snapshot
 		}
-		pkg.frontendOpaque, pkg.linkSnapshot = record, snapshot
 	}
 	if len(selected) > 0 {
 		f.build(selected)

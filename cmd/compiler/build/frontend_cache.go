@@ -11,6 +11,7 @@ import (
 	"go/token"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"sync"
 
@@ -21,7 +22,7 @@ import (
 	"github.com/xgo-dev/llgo/types"
 )
 
-const frontendExportVersion = 10
+const frontendExportVersion = 12
 
 type frontendFunction struct {
 	ID       string
@@ -53,8 +54,14 @@ type frontendEnvelope struct {
 type frontendCache struct {
 	ctx            *context
 	keys           map[string]string
+	baseKeys       map[string]string
 	locals         map[string]string
 	consumerKeys   map[string]string
+	inlineBodies   map[string]string
+	pkgInlineIDs   map[string]map[string]bool
+	depInlineAll   map[string]map[string]bool
+	hasLocalDep    map[string]bool
+	calleeCertHit  map[string]bool
 	records        map[string]*frontendExport
 	runtimeTypes   map[*frontendExport][]types.Type
 	owners         map[*ssa.Package]Package
@@ -133,6 +140,24 @@ func (f *frontendCache) inputKey(pkg Package) (string, error) {
 	if f.consumerKeys == nil {
 		f.consumerKeys = make(map[string]string)
 	}
+	if f.baseKeys == nil {
+		f.baseKeys = make(map[string]string)
+	}
+	if f.inlineBodies == nil {
+		f.inlineBodies = make(map[string]string)
+	}
+	if f.pkgInlineIDs == nil {
+		f.pkgInlineIDs = make(map[string]map[string]bool)
+	}
+	if f.depInlineAll == nil {
+		f.depInlineAll = make(map[string]map[string]bool)
+	}
+	if f.hasLocalDep == nil {
+		f.hasLocalDep = make(map[string]bool)
+	}
+	if f.calleeCertHit == nil {
+		f.calleeCertHit = make(map[string]bool)
+	}
 	nodes := make(map[string]*node)
 	var stack []*node
 	var visit func(Package) error
@@ -150,6 +175,8 @@ func (f *frontendCache) inputKey(pkg Package) (string, error) {
 			f.locals[current.ID] = local
 		}
 
+		var depInline map[string]bool
+		localDep := false
 		for _, dep := range effectiveDependencies(current) {
 			if f.keys[dep.ID] == "" {
 				other := nodes[dep.ID]
@@ -167,6 +194,20 @@ func (f *frontendCache) inputKey(pkg Package) (string, error) {
 				}
 			}
 			n.inputs = append(n.inputs, current.ID+"\x00"+dep.ID+"\x00"+moduleVersion(dep.Module)+"\x00"+f.consumerKey(dep.ID))
+			if dep.Module != nil && moduleVersion(dep.Module) == "" {
+				localDep = true
+			}
+			if f.hasLocalDep[dep.ID] {
+				localDep = true
+			}
+			if ids := f.pkgInlineIDs[dep.ID]; len(ids) > 0 {
+				if depInline == nil {
+					depInline = make(map[string]bool, len(ids))
+				}
+				for cid := range ids {
+					depInline[cid] = true
+				}
+			}
 		}
 		if n.low != n.order {
 			return nil
@@ -187,14 +228,54 @@ func (f *frontendCache) inputKey(pkg Package) (string, error) {
 		component := frontendComponent(inputs)
 		for _, m := range members {
 			id := m.pkg.ID
-			key := frontendGraphKey(id, component)
-			f.keys[id] = key
+			baseKey := frontendGraphKey(id, component)
+			f.baseKeys[id] = baseKey
+			key := baseKey
 			if len(members) == 1 {
+				if localDep {
+					f.hasLocalDep[id] = true
+				}
+				if len(depInline) > 0 {
+					f.depInlineAll[id] = depInline
+				}
+				if localDep || len(depInline) > 0 {
+					if callees, ok := f.loadCalleeSet(baseKey); ok {
+						f.calleeCertHit[id] = true
+						if overlay := f.inlineOverlayDigest(baseKey, callees); overlay != "" {
+							key = frontendDigest([]byte(baseKey + "\x00inline:" + overlay))
+						}
+					} else if len(depInline) > 0 {
+						all := make([]string, 0, len(depInline))
+						for cid := range depInline {
+							all = append(all, cid)
+						}
+						sort.Strings(all)
+						if overlay := f.inlineOverlayDigest(baseKey, all); overlay != "" {
+							key = frontendDigest([]byte(baseKey + "\x00inline:" + overlay))
+						}
+					}
+				}
 				local := f.locals[id]
-				if projected := f.consumerLocal(m.pkg, key, local); projected != local {
-					f.consumerKeys[id] = frontendGraphKey(id, frontendComponent(append(m.inputs, id+"\x00"+projected)))
+				contract := f.consumerContract(m.pkg, baseKey, local)
+				var ownAndDep map[string]bool
+				if len(depInline) > 0 || len(contract.InlineBodies) > 0 {
+					ownAndDep = make(map[string]bool, len(depInline)+len(contract.InlineBodies))
+					for cid := range depInline {
+						ownAndDep[cid] = true
+					}
+					for cid, digest := range contract.InlineBodies {
+						f.inlineBodies[cid] = digest
+						ownAndDep[cid] = true
+					}
+					f.pkgInlineIDs[id] = ownAndDep
+				}
+				if contract.SurfaceLocal != local {
+					f.consumerKeys[id] = frontendGraphKey(id, frontendComponent(append(slices.Clone(m.inputs), id+"\x00"+contract.SurfaceLocal)))
+				} else if key != baseKey {
+					f.consumerKeys[id] = baseKey
 				}
 			}
+			f.keys[id] = key
 		}
 		return nil
 	}

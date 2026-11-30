@@ -96,12 +96,12 @@ func instantiatedMethodID(fn *ssa.Function, typs *Types) string {
 	recv := fn.Signature.Recv().Type()
 	named := namedReceiver(recv)
 	method, _ := fn.Object().(*types.Func)
-	if method == nil || named == nil || named.TypeArgs().Len() == 0 || hasTypeParam(recv) {
+	if method == nil || named == nil || named.TypeArgs().Len() == 0 || typs.hasTypeParam(recv) {
 		return ""
 	}
 	var args []string
 	for _, t := range fn.TypeArgs() {
-		if hasTypeParam(t) {
+		if typs.hasTypeParam(t) {
 			return ""
 		}
 		args = append(args, typs.Key(t))

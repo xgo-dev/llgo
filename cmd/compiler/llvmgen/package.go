@@ -1095,6 +1095,15 @@ func (p Package) Module() llvm.Module {
 	return p.mod
 }
 
+func (p Package) HasAliases() bool {
+	for _, g := range p.vars {
+		if g != nil && g.isZeroSizedAlias {
+			return true
+		}
+	}
+	return false
+}
+
 func (p Package) FinishMetaCollection() error {
 	extractOrdinaryEdges(p.metaBuilder, p.mod, p.abiTypeWithUncommon)
 	pm, err := p.metaBuilder.Build()

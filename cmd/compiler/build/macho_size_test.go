@@ -130,12 +130,12 @@ func TestDarwinDWARFGlobalVisibilityPlan(t *testing.T) {
 
 func TestDarwinHiddenGlobalListLifecycle(t *testing.T) {
 	output := filepath.Join(t.TempDir(), "app")
-	args, cleanup, err := darwinHiddenGlobalArgs(output, []string{"main.panicSite", "main.generic[*T]", "runtime.main"})
+	args, cleanup, err := darwinHiddenGlobalArgs(output, []string{"__llgo_type", "main.panicSite", "main.generic[*T]", "runtime.main"})
 	if err != nil {
 		t.Fatal(err)
 	}
 	path := args[3]
-	if data, err := os.ReadFile(path); err != nil || string(data) != "___llgo_*\n[_]main.panicSite\n[_]main.generic\\[\\*T\\]\n[_]runtime.main\n" {
+	if data, err := os.ReadFile(path); err != nil || string(data) != "___llgo_*\n_main.panicSite\n[_]main.generic\\[\\*T\\]\n_runtime.main\n" {
 		t.Fatalf("export list = %q, %v", data, err)
 	}
 	cleanup()

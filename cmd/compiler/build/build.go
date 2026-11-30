@@ -3853,10 +3853,7 @@ func buildPkg(ctx *context, task *packageBuildTask, verbose bool) error {
 	if err := compilePackageModule(ctx, aPkg, externs, verbose); err != nil {
 		return err
 	}
-	if action != "" && len(aPkg.ObjFiles) == 0 && len(aPkg.ObjBuffers) >= 1 && len(aPkg.ObjBuffers) <= 2 &&
-		aPkg.ObjBuffers[0].name == filepath.Base(aPkg.ExportFile)+".o" &&
-		(len(aPkg.ObjBuffers) == 1 || aPkg.ObjBuffers[1].name == packagePCLNMember) {
-		aPkg.ObjBuffers[0].name = "_llgo_.o"
+	if action != "" && len(aPkg.ObjFiles) == 0 && normalizeNativeActionBuffers(aPkg, filepath.Base(aPkg.ExportFile)) {
 		task.nativeAction = action
 	}
 	return nil
@@ -4145,14 +4142,14 @@ func compilePackageModule(ctx *context, aPkg *aPackage, externs []string, verbos
 		aPkg.LinkArgs = append(aPkg.LinkArgs, pragmaLdflags...)
 	}
 	if pkg.ExportFile != "" {
-		exportFile, exportBuffer, err := exportPackageObject(ctx, pkg.PkgPath, pkg.ExportFile, ret)
+		exportFile, exportBuffers, err := exportPackageObjects(ctx, pkg.PkgPath, pkg.ExportFile, ret)
 		if err != nil {
 			return fmt.Errorf("export object of %v failed: %v", pkgPath, err)
 		}
 		if exportFile != "" {
 			aPkg.ObjFiles = append(aPkg.ObjFiles, exportFile)
 		} else {
-			aPkg.ObjBuffers = append(aPkg.ObjBuffers, exportBuffer)
+			aPkg.ObjBuffers = append(aPkg.ObjBuffers, exportBuffers...)
 		}
 		if debugBuild || verbose {
 			fmt.Fprintf(os.Stderr, "==> Export %s: %s\n", aPkg.PkgPath, pkg.ExportFile)

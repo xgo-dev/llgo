@@ -12,10 +12,13 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"syscall"
 
 	"github.com/xgo-dev/llgo/directive"
@@ -232,16 +235,51 @@ func validateSourcePatchCache(rec *sourcePatchCacheRecord) bool {
 			return false
 		}
 	}
-	for _, f := range rec.Files {
-		fi, err := os.Stat(f.Path)
-		if err != nil || fi.Size() != f.Size || fi.ModTime().UnixNano() != f.ModTime {
-			return false
-		}
-		if f.Hash != "" {
-			data, err := os.ReadFile(f.Path)
-			if err != nil || digestBytes(data) != f.Hash {
+	if len(rec.Files) == 0 {
+		return true
+	}
+	workers := min(max(1, runtime.GOMAXPROCS(0)), len(rec.Files))
+	if workers == 1 || len(rec.Files) <= 4 {
+		for _, f := range rec.Files {
+			if !validateSourcePatchFileStat(f) {
 				return false
 			}
+		}
+		return true
+	}
+	var valid atomic.Bool
+	valid.Store(true)
+	var next atomic.Int64
+	var wg sync.WaitGroup
+	for range workers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for valid.Load() {
+				i := int(next.Add(1) - 1)
+				if i >= len(rec.Files) {
+					return
+				}
+				if !validateSourcePatchFileStat(rec.Files[i]) {
+					valid.Store(false)
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	return valid.Load()
+}
+
+func validateSourcePatchFileStat(f sourcePatchFileStat) bool {
+	fi, err := os.Stat(f.Path)
+	if err != nil || fi.Size() != f.Size || fi.ModTime().UnixNano() != f.ModTime {
+		return false
+	}
+	if f.Hash != "" {
+		data, err := os.ReadFile(f.Path)
+		if err != nil || digestBytes(data) != f.Hash {
+			return false
 		}
 	}
 	return true

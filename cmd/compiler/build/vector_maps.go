@@ -12,6 +12,29 @@ import (
 )
 
 func validateVectorMaps(prog llvmgen.Program, groups ...[]*packages.Package) error {
+	// Only packages that transitively import simd/archsimd can construct a
+	// SIMDVec type. Skip walking TypesInfo across all packages when archsimd is
+	// absent from the build graph.
+	hasArchSIMD := false
+	for _, roots := range groups {
+		packages.Visit(roots, func(pkg *packages.Package) bool {
+			if hasArchSIMD {
+				return false
+			}
+			if pkg.PkgPath == "simd/archsimd" {
+				hasArchSIMD = true
+				return false
+			}
+			return true
+		}, nil)
+		if hasArchSIMD {
+			break
+		}
+	}
+	if !hasArchSIMD {
+		return nil
+	}
+
 	seen := make(map[*packages.Package]bool)
 	validate := prog.VectorMapValidator()
 	var firstErr error

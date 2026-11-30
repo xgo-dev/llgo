@@ -217,3 +217,120 @@ func Closure(a int) int { f := func() int { return a }; return f() }
 		}
 	}
 }
+
+func TestPerSymbolInlineConsumerContract(t *testing.T) {
+	t.Setenv("GOWORK", "off")
+	t.Setenv(llgoBuildCache, "1")
+	t.Setenv(llgoEscapeCache, "1")
+	dir := writeMultiBuildModule(t, map[string]string{
+		"leaf/leaf.go": "",
+		"bystander/bystander.go": `package bystander
+import "example.com/multibuild/leaf"
+//go:noinline
+func Keep(x int) int { return leaf.Token(x).Other() }`,
+		"caller/caller.go": `package caller
+import "example.com/multibuild/leaf"
+//go:noinline
+func BigCall(x int) int { return leaf.Token(x).Precedence() }
+func SmallCall(x int) int { return leaf.Token(x).Precedence() + 1 }`,
+		"transnoinline/transnoinline.go": `package transnoinline
+import "example.com/multibuild/caller"
+//go:noinline
+func Run(x int) int { return caller.BigCall(x) }`,
+		"transinline/transinline.go": `package transinline
+import "example.com/multibuild/caller"
+//go:noinline
+func Run(x int) int { return caller.SmallCall(x) }`,
+		"devirt/devirt.go": `package devirt
+import "example.com/multibuild/leaf"
+type prec interface { Precedence() int }
+//go:noinline
+func Run(x int) int {
+	var p prec = leaf.Token(x)
+	return p.Precedence()
+}`,
+		"main.go": `package main
+import (
+	"example.com/multibuild/bystander"
+	"example.com/multibuild/devirt"
+	"example.com/multibuild/transinline"
+	"example.com/multibuild/transnoinline"
+)
+func main() {
+	println(bystander.Keep(2), transnoinline.Run(2), transinline.Run(2), devirt.Run(2))
+}`,
+	})
+
+	run := func(leafSrc, wantOut string, wantSSA map[string]bool) {
+		t.Helper()
+		writeFile(t, filepath.Join(dir, "leaf", "leaf.go"), leafSrc)
+		cfg := NewDefaultConf(ModeBuild)
+		cfg.OptLevel = optlevel.Os
+		cfg.OutFile = filepath.Join(dir, "probe"+defaultAppExt(cfg))
+		cfg.BuildTrace = filepath.Join(t.TempDir(), "trace.json")
+		if _, err := Build(Invocation{Args: []string{"."}, Dir: dir, Config: cfg}); err != nil {
+			t.Fatal(err)
+		}
+		assertBuiltProgram(t, cfg.OutFile, wantOut)
+		raw, err := os.ReadFile(cfg.BuildTrace)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var events []buildTraceEvent
+		if err := json.Unmarshal(raw, &events); err != nil {
+			t.Fatal(err)
+		}
+		built := make(map[string]bool)
+		for _, e := range events {
+			if strings.HasPrefix(e.Name, "ssa example.com/multibuild/") {
+				built[strings.TrimPrefix(e.Name, "ssa example.com/multibuild/")] = true
+			}
+		}
+		for pkg, want := range wantSSA {
+			if built[pkg] != want {
+				t.Errorf("pkg %s SSA built=%v, want %v (built=%v)", pkg, built[pkg], want, built)
+			}
+		}
+	}
+
+	leafPure := func(prec int) string {
+		return fmt.Sprintf(`package leaf
+type Token int
+func (t Token) Precedence() int {
+	switch t {
+	case 1, 2:
+		return %d
+	}
+	return 0
+}
+func (t Token) Other() int { return int(t) + 10 }
+`, prec)
+	}
+
+	// Cold build: all packages build SSA.
+	run(leafPure(4), "12 4 5 4", map[string]bool{
+		"leaf": true, "bystander": true, "caller": true,
+		"transnoinline": true, "transinline": true, "devirt": true,
+	})
+	// Edit inlineable pure scalar Precedence(): bystander and transnoinline MUST skip SSA;
+	// caller, transinline (via SmallCall), and devirt MUST rebuild and reflect new value 7.
+	run(leafPure(7), "12 7 8 7", map[string]bool{
+		"leaf": true, "bystander": false, "caller": true,
+		"transnoinline": false, "transinline": true, "devirt": true,
+	})
+	// Second consecutive edit: same selectivity.
+	run(leafPure(9), "12 9 10 9", map[string]bool{
+		"leaf": true, "bystander": false, "caller": true,
+		"transnoinline": false, "transinline": true, "devirt": true,
+	})
+	// Make Precedence() non-scalar (calls helper / reads global): bystander MUST rebuild.
+	run(`package leaf
+var base = 11
+type Token int
+func (t Token) Precedence() int { return base + int(t) }
+func (t Token) Other() int { return int(t) + 10 }
+`, "12 13 14 13", map[string]bool{
+		"leaf": true, "bystander": true, "caller": true,
+		"transnoinline": true, "transinline": true, "devirt": true,
+	})
+}

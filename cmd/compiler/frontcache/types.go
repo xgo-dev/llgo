@@ -20,6 +20,7 @@ type Types struct {
 	keys     map[types.Type]string
 	values   map[string]types.Type
 	added    map[types.Type]bool
+	hasParam map[types.Type]bool
 	fset     *token.FileSet
 }
 
@@ -29,6 +30,7 @@ func NewTypes(packages map[*types.Package]string, sets ...*token.FileSet) *Types
 		keys:     make(map[types.Type]string),
 		values:   make(map[string]types.Type),
 		added:    make(map[types.Type]bool),
+		hasParam: make(map[types.Type]bool),
 	}
 	if len(sets) != 0 {
 		t.fset = sets[0]
@@ -58,66 +60,72 @@ func (t *Types) Key(typ types.Type) string {
 		return key
 	}
 	var b strings.Builder
-	writeQuote := func(s string) {
-		b.WriteString(strconv.Quote(s))
+	var numBuf [20]byte
+	writeInt := func(n int64) {
+		b.Write(strconv.AppendInt(numBuf[:0], n, 10))
+	}
+	writePart := func(s string) {
+		writeInt(int64(len(s)))
+		b.WriteByte(':')
+		b.WriteString(s)
 	}
 	list := func(tuple *types.Tuple) {
 		for i := 0; i < tuple.Len(); i++ {
-			writeQuote(t.Key(tuple.At(i).Type()))
+			writePart(t.Key(tuple.At(i).Type()))
 			b.WriteByte(';')
 		}
 	}
 	switch v := typ.(type) {
 	case *types.Basic:
 		b.WriteString("basic:")
-		b.WriteString(strconv.Itoa(int(v.Kind())))
+		writeInt(int64(v.Kind()))
 	case *types.Named:
 		b.WriteString("named:")
-		writeQuote(t.qualifier(v.Obj().Pkg()))
+		writePart(t.qualifier(v.Obj().Pkg()))
 		b.WriteByte(':')
-		writeQuote(v.Obj().Name())
+		writePart(v.Obj().Name())
 		b.WriteByte('[')
 		for i := 0; i < v.TypeArgs().Len(); i++ {
-			writeQuote(t.Key(v.TypeArgs().At(i)))
+			writePart(t.Key(v.TypeArgs().At(i)))
 			b.WriteByte(';')
 		}
 		b.WriteByte(']')
 		if obj := v.Obj(); obj.Pkg() != nil && obj.Parent() != nil && obj.Parent() != obj.Pkg().Scope() {
 			b.WriteString("local:")
-			writeQuote(Position(t.fset, obj.Pos()))
+			writePart(Position(t.fset, obj.Pos()))
 		}
 	case *types.Pointer:
 		if v.Kind() != types.GoPtr {
 			b.WriteString("pointer:")
-			b.WriteString(strconv.Itoa(int(v.Kind())))
+			writeInt(int64(v.Kind()))
 			b.WriteByte(':')
-			writeQuote(t.Key(v.Elem()))
+			writePart(t.Key(v.Elem()))
 		} else {
 			b.WriteString("pointer:")
-			writeQuote(t.Key(v.Elem()))
+			writePart(t.Key(v.Elem()))
 		}
 	case *types.Slice:
 		b.WriteString("slice:")
-		writeQuote(t.Key(v.Elem()))
+		writePart(t.Key(v.Elem()))
 	case *types.Array:
 		b.WriteString("array:")
-		b.WriteString(strconv.FormatInt(v.Len(), 10))
+		writeInt(v.Len())
 		b.WriteByte(':')
-		writeQuote(t.Key(v.Elem()))
+		writePart(t.Key(v.Elem()))
 	case *types.Map:
 		b.WriteString("map:")
-		writeQuote(t.Key(v.Key()))
+		writePart(t.Key(v.Key()))
 		b.WriteByte(':')
-		writeQuote(t.Key(v.Elem()))
+		writePart(t.Key(v.Elem()))
 	case *types.Chan:
 		b.WriteString("chan:")
-		b.WriteString(strconv.Itoa(int(v.Dir())))
+		writeInt(int64(v.Dir()))
 		b.WriteByte(':')
-		writeQuote(t.Key(v.Elem()))
+		writePart(t.Key(v.Elem()))
 	case *types.Signature:
 		if v.CallConv() != types.Go {
 			b.WriteString("func:")
-			b.WriteString(strconv.Itoa(int(v.CallConv())))
+			writeInt(int64(v.CallConv()))
 			b.WriteByte(':')
 			b.WriteString(strconv.FormatBool(v.Variadic()))
 			b.WriteByte('[')
@@ -127,7 +135,7 @@ func (t *Types) Key(typ types.Type) string {
 			b.WriteByte('[')
 		}
 		for i := 0; i < v.TypeParams().Len(); i++ {
-			writeQuote(t.Key(v.TypeParams().At(i)))
+			writePart(t.Key(v.TypeParams().At(i)))
 			b.WriteByte(';')
 		}
 		b.WriteString("](")
@@ -150,22 +158,22 @@ func (t *Types) Key(typ types.Type) string {
 			if !f.Exported() {
 				owner = t.qualifier(f.Pkg())
 			}
-			writeQuote(owner)
+			writePart(owner)
 			b.WriteByte(':')
-			writeQuote(f.Name())
+			writePart(f.Name())
 			b.WriteByte(':')
 			b.WriteString(strconv.FormatBool(f.Embedded()))
 			b.WriteByte(':')
-			writeQuote(v.Tag(i))
+			writePart(v.Tag(i))
 			b.WriteByte(':')
-			writeQuote(t.Key(f.Type()))
+			writePart(t.Key(f.Type()))
 			b.WriteByte(';')
 		}
 	case *types.SIMDVec:
 		b.WriteString("simd:")
-		b.WriteString(strconv.Itoa(int(v.Elem().Kind())))
+		writeInt(int64(v.Elem().Kind()))
 		b.WriteByte(':')
-		b.WriteString(strconv.Itoa(v.Len()))
+		writeInt(int64(v.Len()))
 		b.WriteByte(':')
 		b.WriteString(strconv.FormatBool(v.IsMask()))
 	case *types.Interface:
@@ -177,11 +185,11 @@ func (t *Types) Key(typ types.Type) string {
 			if !m.Exported() {
 				owner = t.qualifier(m.Pkg())
 			}
-			writeQuote(owner)
+			writePart(owner)
 			b.WriteByte(':')
-			writeQuote(m.Name())
+			writePart(m.Name())
 			b.WriteByte(':')
-			writeQuote(t.Key(m.Type()))
+			writePart(t.Key(m.Type()))
 			b.WriteByte(';')
 		}
 		// Non-basic interfaces cannot be runtime values. Retaining their
@@ -193,7 +201,7 @@ func (t *Types) Key(typ types.Type) string {
 			}
 			for i := 0; i < v.NumEmbeddeds(); i++ {
 				b.WriteString("embed:")
-				writeQuote(t.Key(v.EmbeddedType(i)))
+				writePart(t.Key(v.EmbeddedType(i)))
 				b.WriteByte(';')
 			}
 		}
@@ -202,7 +210,7 @@ func (t *Types) Key(typ types.Type) string {
 		for i := 0; i < v.Len(); i++ {
 			b.WriteString(strconv.FormatBool(v.Term(i).Tilde()))
 			b.WriteByte(':')
-			writeQuote(t.Key(v.Term(i).Type()))
+			writePart(t.Key(v.Term(i).Type()))
 			b.WriteByte(';')
 		}
 	case *types.TypeParam:
@@ -211,11 +219,11 @@ func (t *Types) Key(typ types.Type) string {
 		// source-parsed and .llgotypes-loaded generic declarations produce
 		// identical function and signature identities.
 		b.WriteString("parameter:")
-		writeQuote(t.qualifier(v.Obj().Pkg()))
+		writePart(t.qualifier(v.Obj().Pkg()))
 		b.WriteByte(':')
-		writeQuote(v.Obj().Name())
+		writePart(v.Obj().Name())
 		b.WriteByte(':')
-		b.WriteString(strconv.Itoa(v.Index()))
+		writeInt(int64(v.Index()))
 	default:
 		return ""
 	}
@@ -230,70 +238,95 @@ func (t *Types) Add(typ types.Type) {
 	if t.added == nil {
 		t.added = make(map[types.Type]bool)
 	}
-	t.add(typ, t.added)
+	t.add(typ, t.added, false)
 }
 
-func (t *Types) add(typ types.Type, seen map[types.Type]bool) {
-	if typ == nil {
+func (t *Types) add(typ types.Type, seen map[types.Type]bool, skipUnindexed bool) {
+	if typ == nil || seen[typ] {
 		return
 	}
-	typ = types.Unalias(typ)
-	if seen[typ] {
-		return
+	unaliased := types.Unalias(typ)
+	if unaliased != typ {
+		seen[typ] = true
+		typ = unaliased
+		if seen[typ] {
+			return
+		}
 	}
 	seen[typ] = true
-	if !hasTypeParam(typ) {
+	var namedKey string
+	// TypeImporter never queries Existing.Lookup for Signature or Tuple nodes;
+	// bulk package indexing still walks their constituent types without paying
+	// to build and index unreachable signature/tuple keys.
+	indexSelf := true
+	if skipUnindexed {
+		switch typ.(type) {
+		case *types.Signature, *types.Tuple, *types.Basic:
+			indexSelf = false
+		}
+	}
+	if indexSelf && !t.hasTypeParam(typ) {
 		key := t.Key(typ)
+		namedKey = key
 		if previous, ok := t.values[key]; !ok {
 			t.values[key] = typ
 		} else if previous != nil && !types.Identical(previous, typ) {
 			t.values[key] = nil
 		}
 	}
-	add := func(v types.Type) { t.add(v, seen) }
 	switch v := typ.(type) {
 	case *types.Named:
-		add(v.Underlying())
-		pointer := types.NewPointer(v)
-		ptrKey := t.Key(pointer)
-		if _, ok := t.values[ptrKey]; !ok {
-			t.values[ptrKey] = pointer
+		t.add(v.Underlying(), seen, skipUnindexed)
+		if namedKey != "" {
+			var numBuf [20]byte
+			ptrKey := "pointer:" + string(strconv.AppendInt(numBuf[:0], int64(len(namedKey)), 10)) + ":" + namedKey
+			if _, ok := t.values[ptrKey]; !ok {
+				pointer := types.NewPointer(v)
+				t.keys[pointer] = ptrKey
+				t.values[ptrKey] = pointer
+			}
+		} else if !skipUnindexed {
+			pointer := types.NewPointer(v)
+			ptrKey := t.Key(pointer)
+			if _, ok := t.values[ptrKey]; !ok {
+				t.values[ptrKey] = pointer
+			}
 		}
 		for i := 0; i < v.NumMethods(); i++ {
-			add(v.Method(i).Type())
+			t.add(v.Method(i).Type(), seen, skipUnindexed)
 		}
 		for i := 0; i < v.TypeArgs().Len(); i++ {
-			add(v.TypeArgs().At(i))
+			t.add(v.TypeArgs().At(i), seen, skipUnindexed)
 		}
 	case *types.Signature:
 		if v.Recv() != nil {
-			add(v.Recv().Type())
+			t.add(v.Recv().Type(), seen, skipUnindexed)
 		}
-		add(v.Params())
-		add(v.Results())
+		t.add(v.Params(), seen, skipUnindexed)
+		t.add(v.Results(), seen, skipUnindexed)
 	case *types.Tuple:
 		for i := 0; i < v.Len(); i++ {
-			add(v.At(i).Type())
+			t.add(v.At(i).Type(), seen, skipUnindexed)
 		}
 	case *types.Struct:
 		for i := 0; i < v.NumFields(); i++ {
-			add(v.Field(i).Type())
+			t.add(v.Field(i).Type(), seen, skipUnindexed)
 		}
 	case *types.Interface:
 		for i := 0; i < v.NumMethods(); i++ {
-			add(v.Method(i).Type())
+			t.add(v.Method(i).Type(), seen, skipUnindexed)
 		}
 	case *types.Pointer:
-		add(v.Elem())
+		t.add(v.Elem(), seen, skipUnindexed)
 	case *types.Slice:
-		add(v.Elem())
+		t.add(v.Elem(), seen, skipUnindexed)
 	case *types.Array:
-		add(v.Elem())
+		t.add(v.Elem(), seen, skipUnindexed)
 	case *types.Chan:
-		add(v.Elem())
+		t.add(v.Elem(), seen, skipUnindexed)
 	case *types.Map:
-		add(v.Key())
-		add(v.Elem())
+		t.add(v.Key(), seen, skipUnindexed)
+		t.add(v.Elem(), seen, skipUnindexed)
 	}
 }
 
@@ -304,22 +337,22 @@ func (t *Types) AddPackage(pkg *types.Package, info *types.Info) {
 	seen := t.added
 	if pkg != nil {
 		for _, name := range pkg.Scope().Names() {
-			t.add(pkg.Scope().Lookup(name).Type(), seen)
+			t.add(pkg.Scope().Lookup(name).Type(), seen, true)
 		}
 	}
 	if info == nil {
 		return
 	}
 	for _, tv := range info.Types {
-		t.add(tv.Type, seen)
+		t.add(tv.Type, seen, true)
 	}
 	for _, obj := range info.Defs {
 		if obj != nil {
-			t.add(obj.Type(), seen)
+			t.add(obj.Type(), seen, true)
 		}
 	}
 	for _, instance := range info.Instances {
-		t.add(instance.Type, seen)
+		t.add(instance.Type, seen, true)
 	}
 }
 
@@ -352,104 +385,215 @@ func Position(fset *token.FileSet, pos token.Pos) string {
 	return f.Name() + ":" + strconv.Itoa(f.Offset(pos))
 }
 
-func hasTypeParam(typ types.Type) bool {
-	visited := make(map[types.Type]bool)
-	var visit func(types.Type) bool
-	visit = func(tt types.Type) bool {
+func (t *Types) hasTypeParam(typ types.Type) bool {
+	if typ == nil {
+		return false
+	}
+	if res, ok := t.hasParam[typ]; ok {
+		return res
+	}
+	if t.hasParam == nil {
+		t.hasParam = make(map[types.Type]bool)
+	}
+	var visiting map[types.Type]bool
+	var visit func(types.Type) (has bool, hitCycle bool)
+	visit = func(tt types.Type) (bool, bool) {
 		if tt == nil {
-			return false
+			return false, false
 		}
 		tt = types.Unalias(tt)
-		if visited[tt] {
-			return false
+		if res, ok := t.hasParam[tt]; ok {
+			return res, false
 		}
-		visited[tt] = true
-		switch t := tt.(type) {
+		if visiting != nil && visiting[tt] {
+			return false, true
+		}
+		var res, cycle bool
+		switch v := tt.(type) {
+		case *types.Basic:
+			return false, false
 		case *types.TypeParam:
-			return true
+			t.hasParam[tt] = true
+			return true, false
 		case *types.Named:
-			if t.Origin() == t && t.TypeParams() != nil && t.TypeParams().Len() > 0 && (t.TypeArgs() == nil || t.TypeArgs().Len() == 0) {
-				return false
+			if v.Origin() == v && v.TypeParams() != nil && v.TypeParams().Len() > 0 && (v.TypeArgs() == nil || v.TypeArgs().Len() == 0) {
+				t.hasParam[tt] = false
+				return false, false
 			}
-			if ta := t.TypeArgs(); ta != nil {
+			if ta := v.TypeArgs(); ta != nil {
+				if visiting == nil {
+					visiting = make(map[types.Type]bool)
+				}
+				visiting[tt] = true
 				for i := 0; i < ta.Len(); i++ {
-					if visit(ta.At(i)) {
-						return true
+					h, c := visit(ta.At(i))
+					cycle = cycle || c
+					if h {
+						res = true
+						break
 					}
 				}
+				delete(visiting, tt)
 			}
-			return false
 		case *types.Pointer:
-			return visit(t.Elem())
+			if visiting == nil {
+				visiting = make(map[types.Type]bool)
+			}
+			visiting[tt] = true
+			res, cycle = visit(v.Elem())
+			delete(visiting, tt)
 		case *types.Slice:
-			return visit(t.Elem())
+			if visiting == nil {
+				visiting = make(map[types.Type]bool)
+			}
+			visiting[tt] = true
+			res, cycle = visit(v.Elem())
+			delete(visiting, tt)
 		case *types.Array:
-			return visit(t.Elem())
+			if visiting == nil {
+				visiting = make(map[types.Type]bool)
+			}
+			visiting[tt] = true
+			res, cycle = visit(v.Elem())
+			delete(visiting, tt)
 		case *types.Chan:
-			return visit(t.Elem())
+			if visiting == nil {
+				visiting = make(map[types.Type]bool)
+			}
+			visiting[tt] = true
+			res, cycle = visit(v.Elem())
+			delete(visiting, tt)
 		case *types.Map:
-			return visit(t.Key()) || visit(t.Elem())
+			if visiting == nil {
+				visiting = make(map[types.Type]bool)
+			}
+			visiting[tt] = true
+			h1, c1 := visit(v.Key())
+			if h1 {
+				res = true
+			} else {
+				h2, c2 := visit(v.Elem())
+				res = h2
+				cycle = c1 || c2
+			}
+			delete(visiting, tt)
 		case *types.Signature:
-			if tp := t.TypeParams(); tp != nil && tp.Len() > 0 {
-				return true
+			if tp := v.TypeParams(); tp != nil && tp.Len() > 0 {
+				t.hasParam[tt] = true
+				return true, false
 			}
-			if rtp := t.RecvTypeParams(); rtp != nil && rtp.Len() > 0 {
-				return true
+			if rtp := v.RecvTypeParams(); rtp != nil && rtp.Len() > 0 {
+				t.hasParam[tt] = true
+				return true, false
 			}
-			if t.Recv() != nil && visit(t.Recv().Type()) {
-				return true
+			if visiting == nil {
+				visiting = make(map[types.Type]bool)
 			}
-			if params := t.Params(); params != nil {
-				for i := 0; i < params.Len(); i++ {
-					if visit(params.At(i).Type()) {
-						return true
+			visiting[tt] = true
+			if v.Recv() != nil {
+				h, c := visit(v.Recv().Type())
+				cycle = cycle || c
+				if h {
+					res = true
+				}
+			}
+			if !res {
+				if params := v.Params(); params != nil {
+					for i := 0; i < params.Len(); i++ {
+						h, c := visit(params.At(i).Type())
+						cycle = cycle || c
+						if h {
+							res = true
+							break
+						}
 					}
 				}
 			}
-			if results := t.Results(); results != nil {
-				for i := 0; i < results.Len(); i++ {
-					if visit(results.At(i).Type()) {
-						return true
+			if !res {
+				if results := v.Results(); results != nil {
+					for i := 0; i < results.Len(); i++ {
+						h, c := visit(results.At(i).Type())
+						cycle = cycle || c
+						if h {
+							res = true
+							break
+						}
 					}
 				}
 			}
-			return false
+			delete(visiting, tt)
 		case *types.Tuple:
-			for i := 0; i < t.Len(); i++ {
-				if visit(t.At(i).Type()) {
-					return true
+			if visiting == nil {
+				visiting = make(map[types.Type]bool)
+			}
+			visiting[tt] = true
+			for i := 0; i < v.Len(); i++ {
+				h, c := visit(v.At(i).Type())
+				cycle = cycle || c
+				if h {
+					res = true
+					break
 				}
 			}
-			return false
+			delete(visiting, tt)
 		case *types.Struct:
-			for i := 0; i < t.NumFields(); i++ {
-				if visit(t.Field(i).Type()) {
-					return true
+			if visiting == nil {
+				visiting = make(map[types.Type]bool)
+			}
+			visiting[tt] = true
+			for i := 0; i < v.NumFields(); i++ {
+				h, c := visit(v.Field(i).Type())
+				cycle = cycle || c
+				if h {
+					res = true
+					break
 				}
 			}
-			return false
+			delete(visiting, tt)
 		case *types.Interface:
-			for i := 0; i < t.NumMethods(); i++ {
-				if visit(t.Method(i).Type()) {
-					return true
+			if visiting == nil {
+				visiting = make(map[types.Type]bool)
+			}
+			visiting[tt] = true
+			for i := 0; i < v.NumMethods(); i++ {
+				h, c := visit(v.Method(i).Type())
+				cycle = cycle || c
+				if h {
+					res = true
+					break
 				}
 			}
-			for i := 0; i < t.NumEmbeddeds(); i++ {
-				if visit(t.EmbeddedType(i)) {
-					return true
+			if !res {
+				for i := 0; i < v.NumEmbeddeds(); i++ {
+					h, c := visit(v.EmbeddedType(i))
+					cycle = cycle || c
+					if h {
+						res = true
+						break
+					}
 				}
 			}
-			return false
+			delete(visiting, tt)
 		case *types.Union:
-			for i := 0; i < t.Len(); i++ {
-				if visit(t.Term(i).Type()) {
-					return true
+			if visiting == nil {
+				visiting = make(map[types.Type]bool)
+			}
+			visiting[tt] = true
+			for i := 0; i < v.Len(); i++ {
+				h, c := visit(v.Term(i).Type())
+				cycle = cycle || c
+				if h {
+					res = true
+					break
 				}
 			}
-			return false
-		default:
-			return false
+			delete(visiting, tt)
 		}
+		if res || !cycle {
+			t.hasParam[tt] = res
+		}
+		return res, cycle
 	}
-	return visit(typ)
+	res, _ := visit(typ)
+	return res
 }

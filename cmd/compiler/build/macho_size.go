@@ -195,14 +195,25 @@ func darwinHiddenGlobalArgsWith(output string, globals []string, mkdir func(stri
 	}
 	cleanup = func() { _ = os.RemoveAll(dir) }
 	path := filepath.Join(dir, "symbols")
-	// Escape type syntax so the exact glob cannot hide an unrelated symbol.
-	// Synthetic main-module globals are not in the package snapshots.
+	// Escape type syntax so wildcard patterns cannot hide an unrelated symbol.
+	// Emit exact literal lines for non-wildcard symbols so ld64.lld uses its
+	// O(1) literal hash set instead of scanning every symbol against thousands
+	// of glob patterns. Synthetic main-module globals are covered by ___llgo_*.
+	const globMeta = "\\*?[]{}"
 	escape := strings.NewReplacer("\\", "\\\\", "*", "\\*", "?", "\\?", "[", "\\[", "]", "\\]", "{", "\\{", "}", "\\}")
 	var list strings.Builder
 	list.WriteString("___llgo_*\n")
 	for _, symbol := range globals {
-		list.WriteString("[_]")
-		list.WriteString(escape.Replace(symbol))
+		if strings.HasPrefix(symbol, "__llgo_") {
+			continue
+		}
+		if strings.ContainsAny(symbol, globMeta) {
+			list.WriteString("[_]")
+			list.WriteString(escape.Replace(symbol))
+		} else {
+			list.WriteByte('_')
+			list.WriteString(symbol)
+		}
 		list.WriteByte('\n')
 	}
 	if err := write(path, []byte(list.String()), 0o600); err != nil {
