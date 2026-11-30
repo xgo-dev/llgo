@@ -63,6 +63,9 @@ var (
 
 // Options contains frontend behavior for one package compilation.
 type Options struct {
+	// GuardedInitializers emits weak defaults for selected package variables.
+	// The final link can override a default after proving the variable unused.
+	GuardedInitializers map[*ssa.BasicBlock][]OptionalInitializer
 	// EscapeAnalysis contains immutable storage decisions prepared before
 	// backend workers. Direct API callers may omit it to analyze their input.
 	EscapeAnalysis *goescape.Result
@@ -1492,7 +1495,16 @@ func (p *context) compileBlock(b llvmgen.Builder, block *ssa.BasicBlock, n int, 
 	isCgoCfunc := isCgoCfunc(fnName)
 	isCgoC2 := isCgoC2func(fnName)
 	isCgoCmacro := isCgoCmacro(fnName)
+	initializers := p.options.GuardedInitializers[block]
+	var initEnd llvmgen.BasicBlock
 	for i, instr := range instrs {
+		if len(initializers) != 0 && instr == initializers[0].First {
+			body := fn.MakeBlock()
+			initEnd = fn.MakeBlock()
+			guard := DefineInitializerGuard(pkg, InitializerGuardName(initializers[0].Global), true)
+			b.If(b.Load(guard.Expr), body, initEnd)
+			b.SetBlockEx(body, llvmgen.AtEnd, false)
+		}
 		if p.isCooperativeSafepoint(instr) {
 			p.emitCooperativeSafepoint(b)
 		}
@@ -1542,6 +1554,11 @@ func (p *context) compileBlock(b llvmgen.Builder, block *ssa.BasicBlock, n int, 
 			}
 		} else {
 			p.compileInstr(b, instr)
+			if len(initializers) != 0 && instr == initializers[0].Store {
+				b.Jump(initEnd)
+				b.ContinueAt(initEnd)
+				initializers = initializers[1:]
+			}
 			// llgo.unreachable is an LLVM terminator. Go SSA still appends a
 			// synthetic Return for a direct tail call, so do not lower that
 			// Return into the already-terminated LLVM block. Restrict this to

@@ -60,13 +60,19 @@ func (f *frontendCache) programKey(mode ssa.BuilderMode) string {
 		roots = append(roots, root.ID)
 	}
 	sort.Strings(roots)
+	linkFlags, err := f.ctx.userLinkerFlags()
+	if err != nil {
+		return ""
+	}
 	data, err := json.Marshal(struct {
 		Version                               int
 		Mode                                  ssa.BuilderMode
 		Inputs, Roots                         []string
-		Link, EnvironmentLink, CommandLink    string
+		ExternalLinker                        string
+		LinkFlags                             []string
 		Asyncify, DebuggerFrames, ShadowStack bool
-	}{frontendExportVersion, mode, inputs, roots, f.ctx.buildConf.LinkOptions.ExternalLinkerFlags, os.Getenv("LDFLAGS"), f.ctx.commands.lookup("LDFLAGS"), f.ctx.crossCompile.WasmPostLink.Asyncify, f.ctx.frontendOptions.DebuggerFrames, f.ctx.frontendOptions.ShadowStack})
+	}{frontendExportVersion, mode, inputs, roots, f.ctx.buildConf.LinkOptions.ExternalLinker, linkFlags,
+		f.ctx.crossCompile.WasmPostLink.Asyncify, f.ctx.frontendOptions.DebuggerFrames, f.ctx.frontendOptions.ShadowStack})
 	if err != nil {
 		return ""
 	}

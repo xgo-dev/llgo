@@ -110,6 +110,13 @@ func (b Builder) SetBlock(blk BasicBlock) Builder {
 	return b
 }
 
+// ContinueAt resumes the current logical block at a synthetic join.
+// Successor PHIs use this join as the logical block's outgoing edge.
+func (b Builder) ContinueAt(join BasicBlock) {
+	b.SetBlockEx(join, AtEnd, false)
+	b.blk.last = join.last
+}
+
 func (b Builder) setBlockMoveLast(blk BasicBlock) (next BasicBlock) {
 	blkLast := blk.last
 	last := blkLast.LastInstruction()
@@ -278,8 +285,7 @@ func (b Builder) IfThen(cond Expr, then func()) {
 	if lastInst.IsNil() || lastInst.IsAUnreachableInst().IsNil() {
 		b.Jump(blks[1])
 	}
-	b.SetBlockEx(blks[1], AtEnd, false)
-	b.blk.last = blks[1].last
+	b.ContinueAt(blks[1])
 }
 
 /* TODO(xsw):

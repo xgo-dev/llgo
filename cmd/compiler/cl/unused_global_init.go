@@ -22,7 +22,6 @@ import (
 	"github.com/xgo-dev/llgo/types"
 	"go/constant"
 	"go/token"
-	"maps"
 	"slices"
 
 	"github.com/xgo-dev/llgo/ssa"
@@ -137,27 +136,8 @@ func (p *UnusedGlobalInits) Names(pkg *ssa.Package) []string {
 // GC roots unless their initializer graph is provably private and constant.
 func FindUnusedGlobalInits(prog *ssa.Program, preserve func(*ssa.Global) bool) *UnusedGlobalInits {
 	plan := &UnusedGlobalInits{names: make(map[*ssa.Package][]string), instrs: make(map[*ssa.Package][]ssa.Instruction), keys: make(map[*ssa.Package][]string)}
-	uses := make(map[*ssa.Global][]ssa.Instruction)
-	for fn := range ssautil.AllFunctions(prog) {
-		for _, block := range fn.Blocks {
-			for _, instr := range block.Instrs {
-				if _, debug := instr.(*ssa.DebugRef); debug {
-					continue
-				}
-				for _, operand := range instr.Operands(nil) {
-					if global, ok := (*operand).(*ssa.Global); ok {
-						uses[global] = append(uses[global], instr)
-					}
-				}
-			}
-		}
-	}
-	// Export/native visibility is immutable across the fixed point.
-	preserved := make(map[*ssa.Global]bool, len(uses))
-	for global := range uses {
-		preserved[global] = preserve(global)
-	}
-	proof := globalInitRootProof{uses: uses, preserved: maps.Clone(preserved), checked: make(map[*ssa.Global]bool), safe: make(map[*ssa.Global]bool)}
+	proof := newGlobalInitRootProof(prog, preserve)
+	uses, preserved := proof.uses, proof.preserved
 	keepRoots := make(map[*ssa.Global]bool)
 	for global := range uses {
 		// A global is a GC root even if no SSA instruction reads it. Calls
@@ -301,6 +281,30 @@ type globalInitRootProof struct {
 	preserved map[*ssa.Global]bool
 	checked   map[*ssa.Global]bool
 	safe      map[*ssa.Global]bool
+}
+
+func newGlobalInitRootProof(prog *ssa.Program, preserve func(*ssa.Global) bool) globalInitRootProof {
+	uses := make(map[*ssa.Global][]ssa.Instruction)
+	for fn := range ssautil.AllFunctions(prog) {
+		for _, block := range fn.Blocks {
+			for _, instr := range block.Instrs {
+				if _, debug := instr.(*ssa.DebugRef); debug {
+					continue
+				}
+				for _, operand := range instr.Operands(nil) {
+					if global, ok := (*operand).(*ssa.Global); ok {
+						uses[global] = append(uses[global], instr)
+					}
+				}
+			}
+		}
+	}
+	// Export/native visibility is immutable across the fixed point.
+	preserved := make(map[*ssa.Global]bool, len(uses))
+	for global := range uses {
+		preserved[global] = preserve(global)
+	}
+	return globalInitRootProof{uses: uses, preserved: preserved, checked: make(map[*ssa.Global]bool), safe: make(map[*ssa.Global]bool)}
 }
 
 func (p *globalInitRootProof) global(global *ssa.Global) bool {

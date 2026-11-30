@@ -363,6 +363,18 @@ func buildSourcePatchOverlayForGOROOT(base map[string][]byte, runtimeDir, goroot
 		}
 	}
 	var out map[string][]byte
+	if ctx.goos == "darwin" && slices.Contains(ctx.targetTags, "llgo.size.native") {
+		path := filepath.Join(goroot, "src", "os", "executable_darwin.go")
+		if source, err := os.ReadFile(path); err == nil && base[path] == nil {
+			if updated := rewriteDarwinExecutableCwd(source); updated != nil {
+				out = cloneOverlay(base)
+				if out == nil {
+					out = make(map[string][]byte)
+				}
+				out[path] = updated
+			}
+		}
+	}
 	pkgFiles := make(map[string][]string)
 	for _, pkgPath := range llruntime.SourcePatchPkgPaths() {
 		changed, next, files, err := applySourcePatchForPkg(base, out, runtimeDir, goroot, pkgPath, ctx)
