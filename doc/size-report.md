@@ -51,7 +51,7 @@ move work across package boundaries. LLVM instruction counts and archive sizes
 are not substituted for final bytes; this reader also works with cached build
 inputs and after LLVM modules have been released.
 
-The parsers, aggregation and output live in `internal/sizereport`, with only
+The parsers, aggregation and output live in `cmd/compiler/sizereport`, with only
 standard-library dependencies. The build layer selects the final module, converts
 package/artifact metadata and invokes the Mach-O tool fallback.
 

@@ -29,7 +29,7 @@ github.com/xgo-dev/llgo/cmd          (cmd/go.mod — latest Go toolchain, go 1.2
 ├── internal/                        `llgo` CLI subcommands & flag handling (aligned with Go's cmd/go/internal/*)
 └── compiler/                        Compiler implementation packages
     ├── build/                       Compilation driver, cache orchestration, linking & packaging
-    ├── frontcache/                  Frontend `.llgotypes` & private compiler summary/body cache
+    ├── frontcache/                  Type graph and function identity for frontend cache summaries
     ├── pkgmeta/                     Compact binary per-package summaries (`.llgoex`: escape, inline, call edges)
     ├── goescape/                    Pure-Go escape analysis (decoupled from LLVM)
     ├── ssaopt/                      Pure-Go, zero-LLVM Go-semantic middle-end (`FunctionPlan`, passes & plan verifier)
@@ -78,9 +78,10 @@ recomputing target sizes or cloning/patching semantic type graphs:
    - `RecvNilCheck` (implicit pointer dereference on receiver) and type pointer
      presence (`types.Context.Layout` / `HasPointers`) are source/type facts.
    - Allocation scan policy (`AllocAtomicU` / `NoScan`), stack vs. heap vs.
-     interface-box placement, large static byte array folding (`StaticBytes` /
-     init statement elision), and check elimination are compiler decisions owned
-     by `cmd/compiler/ssaopt`.
+     interface-box placement and check elimination are compiler decisions in
+     `cmd/compiler/ssaopt`. Static byte-array initializer folding still runs in
+     the SSA builder and consumes `Package.RetainInit` for patched globals.
+     Moving it must preserve source API behavior and initializer evaluation.
 
 ## Compiler Middle-End Layering (`llgo/ssa` + `cmd/compiler/ssaopt`)
 
@@ -105,7 +106,7 @@ half of Go's `cmd/compile/internal/ir` + generic SSA operations):
      consuming pure-Go layout facts (`*types.Context`) and escape analysis
      (`goescape`, decoupled from LLVM backend programs) and emitting explicit
      decisions (nil-check requirements/elisions, allocation & box placement,
-     `NoScan`, static byte array init folding, bounds check elisions, devirt
+     `NoScan`, bounds check elisions, devirt
      targets) consumed by `cmd/compiler/cl`.
    - **Verification**: CFG/Phi invariants continue to be verified by
      `ssa.VerifyFunction`; `ssaopt.VerifyPlan` adds plan-specific invariants
@@ -163,23 +164,40 @@ reference implementation.
 
 ## Incremental Cache Contract (M1)
 
-Decouple **Dev Incremental Mode** (separate per-package compilation) from
-**Release Whole-Program Mode** (`-Os`/whole-program escape/RTA/`-deadcodedrop`/`-lto=full`)
-using two cleanly separated cache layers alongside each cached package `.a`:
+### Frontend work on an incremental build
 
-1. **Public type export layer (`llgo/exportdata` v4 `.llgotypes`)**:
-   - Persists binary `llgo/types.Package` scopes including all LLGo directives
-     and metadata (explicitly covering `pkg.Module == nil` stdlib and
-     runtime-patched effective scopes) so unchanged dependencies skip Go source
-     parsing, `types.Checker`, and `llgo/ssa` construction in production builds.
-2. **Private, independently versionable compiler sidecars (`cmd/compiler/{frontcache,pkgmeta,build}`)**:
-   - **`LLGODEP5` depfiles**: pure-Go `os.Stat` validation of transitive C header
-     dependencies without spawning `clang++ -E`.
-   - **`.linksnap`**: binary `packageLinkSnapshot` + PCLN metadata so cache hits
-     never allocate an LLVM context or invoke `cl.NewPackageEx`.
-   - **`.llgoex` (`pkgmeta.PackageMeta`) & on-demand bodies**: compact binary
-     escape/inline/call summaries plus on-demand decoding of generic templates
-     and inline-candidate bodies only when required by a dirty importer.
+| Stage | Implementation | Work on a one-line edit |
+|---|---|---|
+| Discover packages | `cmd/compiler/packages.LoadMetadata`, upstream `go/packages` and the selected Go command | Resolve effective files, imports, modules and embeds. The build driver supplies target sizes. It normally requests metadata with `-export=false`. Explicit gc flags can request host export data for diagnostics. |
+| Load types | `packages.LoadExWithPreloadedMetadata`, `build/frontend_types.go` | In dependency order, try the .llgotypes record before parsing. Its early key covers selected inputs, overlays, target namespace and recursive import keys. A miss goes through parsing, patching as applicable, and the LLGo type checker. |
+| Register SSA | `registerAltSSAPkgs`, `registerSSAPkgs`, `ssa.Program.CreatePackage` | Register declarations in the current program so references resolve to the same package, type and function objects. Registration can succeed without SSA instructions for a dependency. |
+| Select bodies and certify hits | `build/frontend_prepare.go`, `build/fingerprint.go` | Build the selected packages. Check archive fingerprints and imported link/type identities before using cached contracts. A required inline body or generic instance can select more source packages. An export-only package that needs source triggers a retry before backend publication. |
+| Plan, lower and link | `ssaopt.ProgramPlan`, `cl`, `llvmgen`, `build` | Compute function plans on demand for lowering. Reuse verified archives and link snapshots; changing main still requires generating its code and linking the executable. |
+
+A normal native build loads the application's module and LLGo's runtime module
+in their respective working directories. The driver prefetches runtime metadata
+while loading the application. Both graphs use the same per-build type context.
+Upstream x/tools supplies package discovery. The production SSA builder is
+`github.com/xgo-dev/llgo/ssa`, derived from x/tools. The compiler calls this
+builder once for each selected package in the attempt.
+
+The Go tool's `Stale` field describes its own build configuration. LLGo must
+also validate patches, C source and header inputs, compiler and target flags,
+and the dependency artifacts it will link. A dependency can keep its source
+files and still need new work when an importer starts using a generic body.
+Runtime and alternate implementations, main, and test variants currently keep
+source available. The exact eligibility rules live in `frontend_types.go`.
+
+The public **.llgotypes** file carries declarations and LLGo type metadata.
+Private frontend records, **.llgoex** summaries and **.linksnap** describe
+functions, escape effects, dependencies and link inputs. The current compiler
+returns to source for required bodies. Serialized inline bodies and generic
+templates remain a separate milestone. `-debug-trace` reports
+`skipped_parse` and `skipped_ssa` at certification. `packages` counts logical
+packages. `registered_ssa_packages` and `built_ssa_packages` count actual SSA
+package objects, including distinct alternate implementations. SSA worker events
+identify which packages ran the builder. Compare with a separate untraced
+wall-clock run and verify the edited executable.
 
 ## Staged Delivery & Acceptance Gates (M0 → M3)
 

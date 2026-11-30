@@ -3,7 +3,7 @@
 ### Build with debug info
 
 ```shell
-llgo build -O0 -ldflags=-w=false -o cl/_testdata/debug/out ./cl/_testdata/debug
+llgo build -O0 -ldflags=-w=false -o cmd/compiler/cl/_testdata/debug/out ./cl/_testdata/debug
 ```
 
 LLGo temporarily omits DWARF when `-w` is absent because the current debug

@@ -14,20 +14,17 @@
 //
 // The level of abstraction of the SSA form is intentionally close to
 // the source language to facilitate construction of source analysis
-// tools.  It is not intended for machine code generation.
+// tools. LLGo's compiler also lowers this representation to LLVM IR.
 //
 // All looping, branching and switching constructs are replaced with
 // unstructured control flow.  Higher-level control flow constructs
 // such as multi-way branch can be reconstructed as needed; see
-// [golang.org/x/tools/go/ssa/ssautil.Switches] for an example.
+// [github.com/xgo-dev/llgo/ssa/ssautil.Switches] for an example.
 //
-// The simplest way to create the SSA representation of a package is
-// to load typed syntax trees using [golang.org/x/tools/go/packages], then
-// invoke the [golang.org/x/tools/go/ssa/ssautil.Packages] helper function.
-// (See the package-level Examples named LoadPackages and LoadWholeProgram.)
-// The resulting [ssa.Program] contains all the packages and their
-// members, but SSA code is not created for function bodies until a
-// subsequent call to [Package.Build] or [Program.Build].
+// [github.com/xgo-dev/llgo/ssa/ssautil.BuildPackage] checks parsed files using
+// llgo/types and builds SSA for one package. To control when bodies are built,
+// use [NewProgram], then [Program.CreatePackage] in dependency order. This
+// registers members. [Package.Build] or [Program.Build] constructs their bodies.
 //
 // The builder initially builds a naive SSA form in which all local
 // variables are addresses of stack locations with explicit loads and
@@ -111,7 +108,7 @@
 // either accurate or unambiguous.  The public API exposes a number of
 // name-based maps for client convenience.
 //
-// The [golang.org/x/tools/go/ssa/ssautil] package provides various
+// The [github.com/xgo-dev/llgo/ssa/ssautil] package provides various
 // helper functions, for example to simplify loading a Go program into
 // SSA form.
 //

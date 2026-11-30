@@ -18,7 +18,7 @@ locations. Neither source tree is modified.
 | Other standard-runtime replacement declarations | LLGo | Unchanged until individually reviewed |
 | `newproc`, stack switching, TLS, GC metadata, write barriers | LLGo low-level runtime/backend | Full Go runtime and scheduler assembly remain gated |
 
-`internal/build/runtime_source.go` selects the source view. UTF-8 and
+`cmd/compiler/build/runtime_source.go` selects the source view. UTF-8 and
 floating-point imports, compiler/build directives, new declarations, and
 changed helper signatures fail explicitly. The floating-point selection
 permits the reviewed `unsafe` bit conversions; Go 1.25+ also supplies
