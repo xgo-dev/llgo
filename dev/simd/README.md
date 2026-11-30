@@ -19,8 +19,14 @@ profile on Linux/amd64 with Intel SDE:
 LLGO=/path/to/llgo SDE=/path/to/sde64 bash dev/test_simd_amd64_sde.sh
 ```
 
-The Sapphire Rapids profile exercises all 184 cases, the portable 512-bit
-tests and the x86 instruction leaf tests. The ARM64 list contains 87 cases.
+The native AMD64 gate also runs the seven tests in the top-level `simd/archsimd`
+package. They exercise constant selection, grouped shuffles and ternary logic
+through the package's test-only methods. Six must pass on AVX hosts.
+`TestTern` must match the official Go result and skips when AVX512 is unavailable.
+
+The Sapphire Rapids profile requires all 184 instruction tests and all seven
+package tests to pass. It also exercises the portable 512-bit tests and the x86
+instruction leaf tests. The ARM64 list contains 87 cases.
 The compiler declaration tests
 independently check the bodyless intrinsics for AMD64, ARM64 and Wasm.
 
