@@ -87,9 +87,19 @@ func gcGrowMemory(oldHeapEnd uintptr) uintptr {
 // through the mark callback.
 var StackRootsHook func(mark func(start, end uintptr))
 
+// ExtraRootsHook reports additional conservative root ranges: memory outside
+// the globals window that holds live pointers to the heap. Targets whose
+// linker scripts pin dispatch tables through absolute symbols need this -
+// the table pointer never sits inside [globalsStart, globalsEnd), so without
+// the hook the collector treats the table as garbage and reuses it.
+var ExtraRootsHook func(mark func(start, end uintptr))
+
 func gcMarkReachable() {
 	if globalsStart < globalsEnd {
 		markRoots(globalsStart, globalsEnd)
+	}
+	if ExtraRootsHook != nil {
+		ExtraRootsHook(markRoots)
 	}
 	if StackRootsHook != nil {
 		StackRootsHook(markRoots)

@@ -40,6 +40,17 @@ UART0_TX_ADDR = 0x60043000;
 
 PROVIDE ( USB_SERIAL_JTAG = 0x60043000 );
 
+/* ROM-shared data band. The C3 ROM and the app exchange pointers through a
+ * fixed SRAM slot table above the vendor DRAM boundary (the esp32c3.rom.ld
+ * absolute assignments, e.g. coexist_funcs, net80211_funcs, pp_wdev_funcs,
+ * g_ic all live here). Those slots hold the only reference to several
+ * heap-allocated dispatch tables, so the collector has to scan the band as
+ * roots - see runtime/internal/runtime/z_gcroots_esp32c3flash.go. The band
+ * starts just above this target's stack top (.stack at 0x3fcca710) and
+ * covers the ROM's slot area. */
+PROVIDE ( _rom_slot_band_start = 0x3fcce720 );
+PROVIDE ( _rom_slot_band_end = 0x3fce0000 );
+
 MEMORY
 {
   sram_seg  (RW)  : org = SRAM_START_ADDRESS, len = SRAM_LEN
