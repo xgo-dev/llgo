@@ -230,6 +230,11 @@ func main() {
 	var skippedParse, typeExports, typesExportData, skippedSSA int
 	for _, e := range events {
 		if e.Name == "certify frontend exports" {
+			registered, _ := e.Args["registered_ssa_packages"].(float64)
+			built, _ := e.Args["built_ssa_packages"].(float64)
+			if built <= 0 || registered <= built {
+				t.Fatalf("warm build registered %v SSA packages and built bodies for %v", registered, built)
+			}
 			if n, ok := e.Args["skipped_parse"].(float64); ok {
 				skippedParse = int(n)
 			}

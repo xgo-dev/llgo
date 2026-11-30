@@ -810,7 +810,9 @@ func buildInvocation(inv Invocation, plan *initialBuildPlan) (result []Package, 
 		goBuildFlags = append(goBuildFlags, "-overlay="+overlayFile)
 	}
 	cfg := &packages.Config{
-		Mode:       loadSyntax | packages.NeedDeps | packages.NeedModule,
+		// The LLGo target supplies types.Sizes for both source and runtime packages.
+		// Requesting host sizes would run an extra go list probe for each graph.
+		Mode:       loadSyntax&^packages.NeedTypesSizes | packages.NeedDeps | packages.NeedModule,
 		BuildFlags: goBuildFlags,
 		Dir:        dir,
 		Fset:       token.NewFileSet(),

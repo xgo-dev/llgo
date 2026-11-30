@@ -486,7 +486,13 @@ func (f *frontendCache) certify() error {
 	if f.ctx.buildConf.Verbose {
 		fmt.Fprintf(os.Stderr, "FRONTEND CACHE packages=%d skipped_ssa=%d\n", len(f.ctx.pkgByID), hits)
 	}
+	span.setArg("packages", len(f.ctx.pkgByID))
 	span.setArg("skipped_ssa", hits)
+	if span != nil {
+		// Alternate implementations can have their own SSA package for one logical package.
+		span.setArg("registered_ssa_packages", len(f.ctx.progSSA.AllPackages()))
+		span.setArg("built_ssa_packages", len(f.built))
+	}
 	if target := f.ctx.prog.Target(); target != nil && target.GOARCH == "wasm" {
 		span.setArg("wasm_reflect_bridges", target.WasmReflectBridges)
 		span.setArg("wasm_func_info_entries", target.WasmFuncInfoEntries)
