@@ -169,13 +169,19 @@ func executableLinkArgs(args []string) bool {
 				return false
 			}
 		case filepath.IsAbs(arg), strings.HasPrefix(arg, "-L/"), strings.HasPrefix(arg, "-F/"), strings.HasPrefix(arg, "--sysroot=/"),
-			strings.HasPrefix(arg, "-l") && len(arg) > 2 && !strings.ContainsAny(arg, "/,"), strings.HasPrefix(arg, "-Wl,-u,_") && strings.Count(arg, ",") == 2:
-		case arg == "-fuse-ld=lld", arg == "-Qunused-arguments", arg == "-Wno-unused-command-line-argument", arg == "-Wl,--error-limit=0", arg == "-Wl,--icf=none", arg == "-gdwarf-4":
+			machOLibraryFlag(arg), strings.HasPrefix(arg, "-Wl,-u,_") && strings.Count(arg, ",") == 2:
+		case arg == "-fuse-ld=lld", arg == "-Qunused-arguments", arg == "-Wno-unused-command-line-argument", arg == "-Wl,--error-limit=0", arg == "-Wl,--icf=none", arg == "-gdwarf-4", arg == "-g", arg == "-O2":
 		default:
 			return false
 		}
 	}
 	return true
+}
+
+// ld64 has long options beginning with -l that are distinct from -l<name>.
+func machOLibraryFlag(arg string) bool {
+	return strings.HasPrefix(arg, "-l") && len(arg) > 2 && !strings.ContainsAny(arg, "/,") &&
+		!strings.HasPrefix(arg, "-lazy") && !strings.HasPrefix(arg, "-load_") && !strings.HasPrefix(arg, "-lto_")
 }
 
 // A clang configuration file may add arguments absent from LinkArguments.
@@ -195,7 +201,7 @@ func ordinaryMachOLink(job []string) bool {
 				return false
 			}
 		case arg == "-demangle", arg == "-dynamic", arg == "-dead_strip", arg == "--error-limit=0", arg == "--icf=none":
-		case filepath.IsAbs(arg), strings.HasPrefix(arg, "-L/"), strings.HasPrefix(arg, "-F/"), strings.HasPrefix(arg, "-l") && len(arg) > 2 && !strings.ContainsAny(arg, "/,"):
+		case filepath.IsAbs(arg), strings.HasPrefix(arg, "-L/"), strings.HasPrefix(arg, "-F/"), machOLibraryFlag(arg):
 		default:
 			return false
 		}
