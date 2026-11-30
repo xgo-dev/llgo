@@ -249,7 +249,10 @@ func (p *context) importInlineBody(original *ssa.Function) {
 	if depth > inlineImportDepth {
 		return
 	}
-	fn := ResolveInlineTarget(original, p.patches)
+	fn := p.options.ImportedBodies[original]
+	if fn == nil {
+		fn = ResolveInlineTarget(original, p.patches)
+	}
 	if fn == nil {
 		return
 	}

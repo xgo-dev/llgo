@@ -26,7 +26,7 @@ import (
 	"github.com/xgo-dev/llgo/cmd/compiler/goescape"
 )
 
-const frontendExportMagic = "LLGOFE01"
+const frontendExportMagic = "LLGOFE02"
 
 const frontendExportHeaderSize = len(frontendExportMagic) + sha256.Size
 
@@ -63,8 +63,14 @@ func marshalFrontendExport(rec *frontendExport) ([]byte, error) {
 		if fn.Escape != nil {
 			factBits |= 1 << 5
 		}
+		if fn.Body != "" {
+			factBits |= 1 << 6
+		}
 		payload.WriteByte(factBits)
 		writeBinVarint(&payload, int64(fn.Facts.InlineCost))
+		if fn.Body != "" {
+			writeBinStr(&payload, fn.Body)
+		}
 		if fn.Escape != nil {
 			writeBinUvarint(&payload, uint64(len(fn.Escape.Parameters)))
 			for j := range fn.Escape.Parameters {
@@ -151,6 +157,11 @@ func unmarshalFrontendExport(raw []byte) (*frontendExport, error) {
 			cost, err := r.readVarint()
 			if err != nil {
 				return nil, err
+			}
+			if bits&(1<<6) != 0 {
+				if fn.Body, err = r.readStr(); err != nil {
+					return nil, err
+				}
 			}
 			fn.Facts = cl.FrontendFacts{
 				CallerBase:       bits&(1<<0) != 0,

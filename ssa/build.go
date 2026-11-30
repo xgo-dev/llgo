@@ -267,3 +267,20 @@ func (f *Function) Finish() {
 	buildReferrers(f)
 	buildDomTree(f)
 }
+
+// NewBody creates a detached body for a non-generic package-level function
+// declaration. It retains its declaration identity and LLGo attributes. A
+// receiver, closure or generic instance requires a different binding context.
+func (f *Function) NewBody(pos token.Pos) *Function {
+	if f.Pkg == nil || f.object == nil || f.parent != nil || f.Signature == nil ||
+		f.Signature.Recv() != nil || f.Signature.TypeParams().Len() != 0 || f.Origin() != nil {
+		return nil
+	}
+	return &Function{
+		name: f.name, object: f.object, Signature: f.Signature, pos: pos,
+		Pkg: f.Pkg, Prog: f.Prog, goversion: f.goversion,
+		LinkName: f.LinkName, ExportName: f.ExportName, NoInline: f.NoInline,
+		NoInterface: f.NoInterface, NoEscape: f.NoEscape, HasClosureEnv: f.HasClosureEnv,
+		WasmImport: f.WasmImport, WasmExport: f.WasmExport,
+	}
+}

@@ -92,6 +92,8 @@ type Options struct {
 	DebuggerFrames bool
 	// DisableInlineBodyImports leaves cross-package inlining to the linker.
 	DisableInlineBodyImports bool
+	// ImportedBodies are certified, detached definitions for optimization-only imports.
+	ImportedBodies map[*ssa.Function]*ssa.Function
 	// PreloadedSyntax means all Program-side source metadata was collected
 	// before lowering and is now shared read-only by backend Programs.
 	PreloadedSyntax bool

@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"go/token"
 	"os"
 	"path/filepath"
 	"sort"
@@ -20,10 +21,11 @@ import (
 	"github.com/xgo-dev/llgo/types"
 )
 
-const frontendExportVersion = 8
+const frontendExportVersion = 9
 
 type frontendFunction struct {
 	ID       string
+	Body     string `json:"-"` // Optional SSA bytes are carried by the binary format.
 	Facts    cl.FrontendFacts
 	Escape   *goescape.Summary `json:",omitempty"`
 	CacheKey string            `json:",omitempty"`
@@ -74,6 +76,8 @@ type frontendCache struct {
 	sourceReason   map[string]string
 	loader         *frontendTypeLoader
 	err            error
+	bodyFiles      map[string]*token.File
+	decodedBodies  map[*ssa.Function]*ssa.Function
 	programInput   string
 	program        *frontendProgramExport
 }

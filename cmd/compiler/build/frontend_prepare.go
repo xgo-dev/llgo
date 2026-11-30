@@ -260,9 +260,13 @@ func (f *frontendCache) importBodies() error {
 	// Keep these results across rounds without caching depth-dependent visits.
 	targets := make(map[*ssa.Function]*ssa.Function)
 	costs := make(map[string]int)
+	bodies := make(map[string]string)
 	for _, record := range f.records {
 		for _, fn := range record.Functions {
 			costs[fn.ID] = fn.Facts.InlineCost
+			if fn.Body != "" {
+				bodies[fn.ID] = fn.Body
+			}
 		}
 	}
 	active := make(map[*ssa.Function]bool)
@@ -280,6 +284,9 @@ func (f *frontendCache) importBodies() error {
 					continue
 				}
 				callee := call.Common().StaticCallee()
+				if callee != nil && f.importLeafBody(callee, bodies) {
+					continue
+				}
 				target, resolved := targets[callee]
 				if !resolved {
 					target = cl.ResolveInlineTarget(callee, f.ctx.patches)
@@ -528,6 +535,7 @@ func (f *frontendCache) certify() error {
 	}
 	span.setArg("packages", len(f.ctx.pkgByID))
 	span.setArg("skipped_ssa", hits)
+	span.setArg("imported_inline_bodies", len(f.ctx.frontendOptions.ImportedBodies))
 	if span != nil {
 		// Alternate implementations can have their own SSA package for one logical package.
 		span.setArg("registered_ssa_packages", len(f.ctx.progSSA.AllPackages()))
@@ -556,6 +564,7 @@ func (f *frontendCache) certify() error {
 // capture freezes package contracts before LLVM lowering mutates patch scopes.
 func (f *frontendCache) capture(result *goescape.Result) {
 	f.captureProgram()
+	bodyBudget, _, _ := cl.FrontendInlinePolicy()
 	// RuntimeTypes computes reflection reachability for the entire Program.
 	// Partition it and the function inventory once before emitting each archive.
 	functions := make(map[Package][]*ssa.Function)
@@ -621,6 +630,9 @@ func (f *frontendCache) capture(result *goescape.Result) {
 			}
 			seenIDs[id] = true
 			item := frontendFunction{ID: id, Facts: f.ctx.callerTracking.ExportFrontendFacts(f.functionPackage(fn), fn), CacheKey: result.ComponentKey(fn)}
+			if item.Facts.InlineCost <= bodyBudget && !item.Facts.CallerFrame && !item.Facts.UsesRecover {
+				item.Body = exportLeafBody(fn)
+			}
 			if summary, ok := result.Summary(fn); ok && goescape.ValidSummary(fn, summary) {
 				item.Escape = &summary
 			}
@@ -742,10 +754,12 @@ func (f *frontendCache) rootInlineSourcePackages() []string {
 		(f.ctx.buildConf == nil || f.ctx.buildConf.OptLevel != optlevel.O0)
 	if inlineActive {
 		bodyBudget, _, depth := cl.FrontendInlinePolicy()
+		storedBodies := make(map[string]bool)
 		costs := make(map[string]int)
 		for _, record := range f.records {
 			for _, fn := range record.Functions {
 				costs[fn.ID] = fn.Facts.InlineCost
+				storedBodies[fn.ID] = fn.Body != ""
 			}
 		}
 		targets := make(map[*ssa.Function]*ssa.Function)
@@ -769,7 +783,7 @@ func (f *frontendCache) rootInlineSourcePackages() []string {
 						target = cl.ResolveInlineTarget(callee, f.ctx.patches)
 						targets[callee] = target
 					}
-					if target == nil {
+					if target == nil || storedBodies[f.functionID(target)] {
 						continue
 					}
 					if cost, ok := costs[f.functionID(target)]; ok && cost <= bodyBudget {
