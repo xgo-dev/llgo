@@ -544,7 +544,7 @@ func IntrinsicEscapeContract(kind ssa.Intrinsic, sig *types.Signature) (goescape
 	case ssa.IntrinsicSkip:
 		return s, true
 	case ssa.IntrinsicNoEscape:
-		if noEscapeSignature(sig) {
+		if NoEscapeSignature(sig) {
 			s.Parameters[0].Mutator = 1
 			s.Parameters[0].Callee = 1
 			return s, true
@@ -601,7 +601,8 @@ func isAnyType(t types.Type) bool {
 	return ok && iface.Empty()
 }
 
-func noEscapeSignature(sig *types.Signature) bool {
+// NoEscapeSignature recognizes the unsafe.Pointer identity signature required by llgo.noescape.
+func NoEscapeSignature(sig *types.Signature) bool {
 	return sig.Recv() == nil && sig.Params().Len() == 1 && sig.Results().Len() == 1 &&
 		types.Identical(sig.Params().At(0).Type(), types.Typ[types.UnsafePointer]) &&
 		types.Identical(sig.Results().At(0).Type(), types.Typ[types.UnsafePointer])
@@ -780,9 +781,11 @@ func FreshNilAppendSource(call *ssa.Call) ssa.Value {
 	}
 	switch src := current.(type) {
 	case *ssa.MakeSlice:
+		// A single use in another block can run repeatedly for one allocation.
 		if src.Block() != call.Block() {
 			return nil
 		}
+		// Forwarding must preserve the capacity a copying append would expose.
 		if src.Len == src.Cap {
 			return source
 		}

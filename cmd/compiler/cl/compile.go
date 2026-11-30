@@ -1918,7 +1918,7 @@ func (p *context) compileInstrOrValue(b llvmgen.Builder, iv instrOrValue, asValu
 	}
 	switch v := iv.(type) {
 	case *ssa.Call:
-		if src := freshNilAppendSource(v); src != nil {
+		if src := ssaopt.FreshNilAppendSource(v); src != nil {
 			ret = b.AppendFreshSliceToNil(p.type_(v.Type(), llvmgen.GoDecl), p.compileValue(b, src))
 			break
 		}
@@ -2302,7 +2302,7 @@ func (p *context) compileInstrOrValue(b llvmgen.Builder, iv instrOrValue, asValu
 		nLen := p.compileValue(b, v.Len)
 		// Only dynamic-length *ssa.MakeSlice uses MakeSliceRounded; constant-length
 		// make([]T, k) lowers to an array Alloc whose capacity equals k.
-		if freshNilAppendAllocation(v) {
+		if ssaopt.FreshNilAppendAllocation(v) {
 			ret = b.MakeSliceRounded(t, nLen)
 			break
 		}
@@ -2735,7 +2735,7 @@ func (p *context) needsRecoverableNilGuard(addr ssa.Value) bool {
 	// Runtime support packages maintain their own pointer invariants; routing an
 	// internal failure through the recoverable user-panic path makes almost the
 	// entire runtime reachable from every checked load and store.
-	if llvmgen.IsRuntimeSupportPackage(p.pkg.Path()) || isKnownNonNilAddr(addr) || isWrapNilCheckCall(addr) {
+	if llvmgen.IsRuntimeSupportPackage(p.pkg.Path()) || ssaopt.IsKnownNonNilAddr(addr) || ssaopt.IsWrapNilCheckCall(addr) {
 		return false
 	}
 	if p.prog.Target().GOARCH == "wasm" {
@@ -2794,12 +2794,12 @@ func (p *context) fieldOutsideNilGuardPage(field *ssa.FieldAddr) bool {
 func (p *context) assertNilDerefBase(b llvmgen.Builder, addr ssa.Value) {
 	switch addr := addr.(type) {
 	case *ssa.UnOp:
-		if addr.Op != token.MUL || isKnownNonNilAddr(addr.X) || isWrapNilCheckCall(addr.X) {
+		if addr.Op != token.MUL || ssaopt.IsKnownNonNilAddr(addr.X) || ssaopt.IsWrapNilCheckCall(addr.X) {
 			return
 		}
 		p.compileCheckedDeref(b, addr)
 	case *ssa.FieldAddr:
-		if isKnownNonNilAddr(addr.X) || isWrapNilCheckCall(addr.X) {
+		if ssaopt.IsKnownNonNilAddr(addr.X) || ssaopt.IsWrapNilCheckCall(addr.X) {
 			return
 		}
 		p.assertNilDerefBase(b, addr.X)
@@ -2883,7 +2883,7 @@ func (p *context) compileInstr(b llvmgen.Builder, instr ssa.Instruction) {
 		nilGuard := p.needsRecoverableNilGuard(va)
 		// Preserve the store's source site for both explicit checks and
 		// hardware faults, whose PC points at the store instruction itself.
-		if nilGuard || !isKnownNonNilAddr(va) && !isWrapNilCheckCall(va) {
+		if nilGuard || !ssaopt.IsKnownNonNilAddr(va) && !ssaopt.IsWrapNilCheckCall(va) {
 			p.recordPanicSite(b, v.Pos())
 		}
 		if nilGuard {

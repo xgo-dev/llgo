@@ -141,7 +141,7 @@ func (NilCheckPass) Run(fn *ssa.Function, cfg Config, plan *FunctionPlan) error 
 				scanCallReceiverLoads(fn, &ins.Call, markMethodDeref, markReceiverLoads)
 			case *ssa.MakeClosure:
 				if bound, ok := ins.Fn.(*ssa.Function); ok {
-					markMethodDeref(boundValueReceiverNilDerefArg(bound, ins.Bindings))
+					markMethodDeref(BoundValueReceiverNilDerefArg(bound, ins.Bindings))
 				}
 				if len(ins.Bindings) > 0 && ins.RecvNilCheck != nil {
 					markReceiverLoads(ins.Bindings[0], ins.RecvNilCheck.Pos)
@@ -181,7 +181,7 @@ func scanCallReceiverLoads(
 	markReceiverLoads func(ssa.Value, token.Pos),
 ) {
 	if callee, ok := call.Value.(*ssa.Function); ok {
-		markMethodDeref(valueReceiverNilDerefArg(callee, call.Args))
+		markMethodDeref(ValueReceiverNilDerefArg(callee, call.Args))
 	}
 	if len(call.Args) == 0 {
 		return
@@ -295,7 +295,8 @@ func MethodReceiverHasUncheckedBase(receiver ssa.Value) bool {
 	return false
 }
 
-func valueReceiverNilDerefArg(fn *ssa.Function, args []ssa.Value) (*ssa.UnOp, bool) {
+// ValueReceiverNilDerefArg finds the receiver load that must panic before a value-method call.
+func ValueReceiverNilDerefArg(fn *ssa.Function, args []ssa.Value) (*ssa.UnOp, bool) {
 	if fn == nil || len(args) == 0 {
 		return nil, false
 	}
@@ -310,7 +311,8 @@ func valueReceiverNilDerefArg(fn *ssa.Function, args []ssa.Value) (*ssa.UnOp, bo
 	return arg, true
 }
 
-func boundValueReceiverNilDerefArg(fn *ssa.Function, bindings []ssa.Value) (*ssa.UnOp, bool) {
+// BoundValueReceiverNilDerefArg finds the receiver load performed when a method value is bound.
+func BoundValueReceiverNilDerefArg(fn *ssa.Function, bindings []ssa.Value) (*ssa.UnOp, bool) {
 	if fn == nil || len(fn.FreeVars) == 0 || len(bindings) == 0 {
 		return nil, false
 	}

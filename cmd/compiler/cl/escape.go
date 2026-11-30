@@ -95,7 +95,7 @@ func (p *context) analyzeEscapeCached(cache *goescape.Cache) *goescape.Result {
 }
 
 func (p *context) stackStorage(site ssa.Instruction) bool {
-	if value, ok := site.(ssa.Value); ok && freshNilAppendAllocation(value) {
+	if value, ok := site.(ssa.Value); ok && ssaopt.FreshNilAppendAllocation(value) {
 		return false
 	}
 	if decision, ok := p.options.EscapeAnalysis.LookupDecision(site); ok {

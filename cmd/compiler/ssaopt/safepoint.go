@@ -40,8 +40,8 @@ func (SafepointPass) Run(fn *ssa.Function, cfg Config, plan *FunctionPlan) error
 	if fn.CallKind() != ssa.CallGo || HasNoSplitDirective(fn) {
 		return nil
 	}
-	path := safepointPackagePath(fn)
-	if path == "" || excludeSafepointPackage(path) {
+	path := SafepointPackagePath(fn)
+	if path == "" || ExcludeSafepointPackage(path) {
 		return nil
 	}
 	plan.SafepointEntry = true
@@ -64,7 +64,8 @@ func HasNoSplitDirective(fn *ssa.Function) bool {
 	return false
 }
 
-func safepointPackagePath(fn *ssa.Function) string {
+// SafepointPackagePath resolves the owning package of a closure or generic instance.
+func SafepointPackagePath(fn *ssa.Function) string {
 	for current := fn; current != nil; current = current.Parent() {
 		if pkg := current.Package(); pkg != nil {
 			return pkg.Pkg.Path()
@@ -78,7 +79,8 @@ func safepointPackagePath(fn *ssa.Function) string {
 	return ""
 }
 
-func excludeSafepointPackage(path string) bool {
+// ExcludeSafepointPackage identifies runtime code that cannot poll cooperatively.
+func ExcludeSafepointPackage(path string) bool {
 	if path == "runtime" || path == "sync/atomic" || strings.HasPrefix(path, "internal/runtime/") {
 		return true
 	}

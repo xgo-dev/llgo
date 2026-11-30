@@ -1,6 +1,8 @@
 package cl
 
 import (
+	"github.com/xgo-dev/llgo/cmd/compiler/ssaopt"
+	"github.com/xgo-dev/llgo/ssa"
 	"github.com/xgo-dev/llgo/types"
 	"go/token"
 	"testing"
@@ -30,7 +32,7 @@ func TestNoEscapeInstructionSignature(t *testing.T) {
 				return types.NewTuple(vars...)
 			}
 			sig := types.NewSignatureType(nil, nil, nil, tuple(test.params), tuple(test.result), false)
-			if _, ok := instructionEscapeContract(llgoNoEscape, sig); ok != test.want {
+			if _, ok := ssaopt.IntrinsicEscapeContract(ssa.IntrinsicNoEscape, sig); ok != test.want {
 				t.Fatalf("contract accepted=%v, want %v", ok, test.want)
 			}
 		})

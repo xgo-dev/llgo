@@ -17,8 +17,6 @@
 package cl
 
 import (
-	"strings"
-
 	"github.com/xgo-dev/llgo/cmd/compiler/llvmgen"
 	"github.com/xgo-dev/llgo/cmd/compiler/safepointplan"
 	"github.com/xgo-dev/llgo/cmd/compiler/ssaopt"
@@ -39,33 +37,11 @@ func (p *context) prepareCooperativeSafepoints(fn *ssa.Function, isCgo bool) {
 	if ssaopt.HasNoSplitDirective(fn) || hasFuncDirective(fn, "go:nosplit") {
 		return
 	}
-	if path := safepointPackagePath(fn); path == "" || excludeSafepointPackage(path) {
+	if path := ssaopt.SafepointPackagePath(fn); path == "" || ssaopt.ExcludeSafepointPackage(path) {
 		return
 	}
 	p.safepointEntry = true
 	p.safepoints = safepointplan.Backedges(fn)
-}
-
-func safepointPackagePath(fn *ssa.Function) string {
-	for current := fn; current != nil; current = current.Parent() {
-		if pkg := current.Package(); pkg != nil {
-			return pkg.Pkg.Path()
-		}
-		if origin := current.Origin(); origin != nil {
-			if pkg := origin.Package(); pkg != nil {
-				return pkg.Pkg.Path()
-			}
-		}
-	}
-	return ""
-}
-
-func excludeSafepointPackage(path string) bool {
-	if path == "runtime" || path == "sync/atomic" || strings.HasPrefix(path, "internal/runtime/") {
-		return true
-	}
-	runtimeModule := strings.TrimSuffix(llvmgen.PkgRuntime, "/internal/runtime")
-	return path == runtimeModule || strings.HasPrefix(path, runtimeModule+"/")
 }
 
 func (p *context) isCooperativeSafepoint(instr ssa.Instruction) bool {

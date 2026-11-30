@@ -1,6 +1,7 @@
 package cl
 
 import (
+	"github.com/xgo-dev/llgo/cmd/compiler/ssaopt"
 	"github.com/xgo-dev/llgo/types"
 	"go/constant"
 	"strings"
@@ -94,7 +95,7 @@ func scalar() *int { return new(int) }
 					}
 				}
 			}
-			if call == nil || freshNilAppendSource(call) == nil {
+			if call == nil || ssaopt.FreshNilAppendSource(call) == nil {
 				t.Fatal("constant make is no longer a forwarding candidate")
 			}
 			slice, ok := call.Call.Args[1].(*ssa.Slice)
@@ -106,7 +107,7 @@ func scalar() *int { return new(int) }
 				// Canonical SSA normally folds this nil conversion. The matcher
 				// also accepts a frontend retaining the value-preserving node.
 				call.Call.Args[0] = &ssa.ChangeType{X: call.Call.Args[0]}
-				if freshNilAppendSource(call) != slice {
+				if ssaopt.FreshNilAppendSource(call) != slice {
 					t.Fatal("nil destination conversion hid the fresh source")
 				}
 				return
@@ -130,10 +131,10 @@ func scalar() *int { return new(int) }
 			case "partial extent":
 				slice.High = ssa.NewConst(constant.MakeInt64(2), types.Typ[types.Int])
 			}
-			if freshNilAppendSource(call) != nil {
+			if ssaopt.FreshNilAppendSource(call) != nil {
 				t.Fatal("unsupported storage was forwarded")
 			}
-			if freshNilAppendAllocation(fn.Params[0]) {
+			if ssaopt.FreshNilAppendAllocation(fn.Params[0]) {
 				t.Fatal("ordinary parameter was treated as append storage")
 			}
 		})

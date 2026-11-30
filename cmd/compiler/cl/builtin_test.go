@@ -375,7 +375,7 @@ func TestMethodNilDerefHelperBranches(t *testing.T) {
 	ctx.assertNilDerefBase(nil, field)
 	ctx.assertNilDerefBase(nil, &ssa.UnOp{Op: token.ADD})
 
-	if arg, ok := valueReceiverNilDerefArg(nil, nil); ok || arg != nil {
+	if arg, ok := ssaopt.ValueReceiverNilDerefArg(nil, nil); ok || arg != nil {
 		t.Fatal("nil function should not request value receiver nil check")
 	}
 
@@ -384,7 +384,7 @@ func TestMethodNilDerefHelperBranches(t *testing.T) {
 		Signature: types.NewSignatureType(recv, nil, nil, nil, nil, false),
 	}
 	unop := &ssa.UnOp{Op: token.MUL, X: alloc}
-	if arg, ok := valueReceiverNilDerefArg(valueMethod, []ssa.Value{unop}); ok || arg != nil {
+	if arg, ok := ssaopt.ValueReceiverNilDerefArg(valueMethod, []ssa.Value{unop}); ok || arg != nil {
 		t.Fatal("known non-nil receiver address should not request nil check")
 	}
 
@@ -392,11 +392,11 @@ func TestMethodNilDerefHelperBranches(t *testing.T) {
 		Synthetic: "bound method wrapper for value",
 		FreeVars:  []*ssa.FreeVar{nil},
 	}
-	if arg, ok := boundValueReceiverNilDerefArg(bound, nil); ok || arg != nil {
+	if arg, ok := ssaopt.BoundValueReceiverNilDerefArg(bound, nil); ok || arg != nil {
 		t.Fatal("missing bound method binding should not request nil check")
 	}
 
-	if arg, ok := boundValueReceiverNilDerefArg(
+	if arg, ok := ssaopt.BoundValueReceiverNilDerefArg(
 		&ssa.Function{Synthetic: "plain closure", FreeVars: []*ssa.FreeVar{nil}},
 		[]ssa.Value{unop},
 	); ok || arg != nil {
@@ -446,7 +446,7 @@ func boundValueReceiverNilDerefArgFromFunc(t *testing.T, fn *ssa.Function) (*ssa
 			if !ok {
 				t.Fatalf("closure function has type %T, want *ssa.Function", closure.Fn)
 			}
-			return boundValueReceiverNilDerefArg(bound, closure.Bindings)
+			return ssaopt.BoundValueReceiverNilDerefArg(bound, closure.Bindings)
 		}
 	}
 	t.Fatalf("bound method closure not found in %s", fn.Name())

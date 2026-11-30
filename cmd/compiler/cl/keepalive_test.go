@@ -2,6 +2,8 @@ package cl
 
 import (
 	"fmt"
+	"github.com/xgo-dev/llgo/cmd/compiler/ssaopt"
+	"github.com/xgo-dev/llgo/ssa"
 	"github.com/xgo-dev/llgo/types"
 	"go/token"
 	"strings"
@@ -55,7 +57,7 @@ func TestKeepAliveEscapeContract(t *testing.T) {
 				return types.NewTuple(vars...)
 			}
 			sig := types.NewSignatureType(nil, nil, nil, tuple(tc.params), tuple(tc.result), false)
-			summary, ok := instructionEscapeContract(llgoKeepAlive, sig)
+			summary, ok := ssaopt.IntrinsicEscapeContract(ssa.IntrinsicKeepAlive, sig)
 			if ok != tc.valid {
 				t.Fatalf("contract accepted=%v, want %v", ok, tc.valid)
 			}

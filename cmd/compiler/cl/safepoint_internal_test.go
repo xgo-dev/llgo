@@ -1,6 +1,7 @@
 package cl
 
 import (
+	"github.com/xgo-dev/llgo/cmd/compiler/ssaopt"
 	"github.com/xgo-dev/llgo/types"
 	"testing"
 )
@@ -21,8 +22,8 @@ func TestExcludeSafepointPackage(t *testing.T) {
 		{path: "example.com/sync/atomic"},
 	}
 	for _, test := range tests {
-		if got := excludeSafepointPackage(test.path); got != test.want {
-			t.Errorf("excludeSafepointPackage(%q) = %v, want %v", test.path, got, test.want)
+		if got := ssaopt.ExcludeSafepointPackage(test.path); got != test.want {
+			t.Errorf("ssaopt.ExcludeSafepointPackage(%q) = %v, want %v", test.path, got, test.want)
 		}
 	}
 }
@@ -41,8 +42,8 @@ func (Box[T]) M() {}
 	if fn.Package() != nil || fn.Origin() == nil {
 		t.Fatalf("expected a package-less generic instance, got package=%v origin=%v", fn.Package(), fn.Origin())
 	}
-	if got := safepointPackagePath(fn); got != "p" {
-		t.Fatalf("safepointPackagePath(%s) = %q, want p", fn, got)
+	if got := ssaopt.SafepointPackagePath(fn); got != "p" {
+		t.Fatalf("ssaopt.SafepointPackagePath(%s) = %q, want p", fn, got)
 	}
 }
 
@@ -57,7 +58,7 @@ type Outer struct{ Inner }
 	if fn.Package() != nil || fn.Origin() != nil {
 		t.Fatalf("expected an unowned synthetic wrapper, got package=%v origin=%v", fn.Package(), fn.Origin())
 	}
-	if got := safepointPackagePath(fn); got != "" {
-		t.Fatalf("safepointPackagePath(%s) = %q, want empty", fn, got)
+	if got := ssaopt.SafepointPackagePath(fn); got != "" {
+		t.Fatalf("ssaopt.SafepointPackagePath(%s) = %q, want empty", fn, got)
 	}
 }

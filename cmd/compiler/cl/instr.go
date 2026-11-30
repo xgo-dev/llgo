@@ -18,6 +18,7 @@ package cl
 
 import (
 	"fmt"
+	"github.com/xgo-dev/llgo/cmd/compiler/ssaopt"
 	"github.com/xgo-dev/llgo/types"
 	"go/ast"
 	"go/constant"
@@ -2539,39 +2540,18 @@ func isPointerGoType(t types.Type) bool {
 	return ok
 }
 
-func isKnownNonNilAddr(v ssa.Value) bool {
-	switch v := v.(type) {
-	case *ssa.Alloc, *ssa.Global:
-		return true
-	case *ssa.FieldAddr:
-		return isKnownNonNilAddr(v.X)
-	case *ssa.IndexAddr:
-		return isKnownNonNilAddr(v.X)
-	}
-	return false
-}
-
-func isWrapNilCheckCall(v ssa.Value) bool {
-	call, ok := v.(*ssa.Call)
-	if !ok {
-		return false
-	}
-	builtin, ok := call.Call.Value.(*ssa.Builtin)
-	return ok && builtin.Name() == "ssa:wrapnilchk"
-}
-
 // emitNilDerefBaseCheck emits cold failure branches without replacing cached
 // addresses. Keep its traversal in sync with assertNilDerefBase, whose checks
 // instead return safe addresses and rewrite p.bvals for ordinary compilation.
 func (p *context) emitNilDerefBaseCheck(b llvmgen.Builder, addr ssa.Value) {
 	switch addr := addr.(type) {
 	case *ssa.UnOp:
-		if addr.Op != token.MUL || isKnownNonNilAddr(addr.X) || isWrapNilCheckCall(addr.X) {
+		if addr.Op != token.MUL || ssaopt.IsKnownNonNilAddr(addr.X) || ssaopt.IsWrapNilCheckCall(addr.X) {
 			return
 		}
 		p.emitCheckedDerefCheck(b, addr)
 	case *ssa.FieldAddr:
-		if isKnownNonNilAddr(addr.X) || isWrapNilCheckCall(addr.X) {
+		if ssaopt.IsKnownNonNilAddr(addr.X) || ssaopt.IsWrapNilCheckCall(addr.X) {
 			return
 		}
 		p.emitNilDerefBaseCheck(b, addr.X)
@@ -2609,38 +2589,6 @@ func (p *context) compileCheckedDeref(b llvmgen.Builder, arg *ssa.UnOp) llvmgen.
 	ret := b.UnOp(token.MUL, ptr)
 	p.bvals[arg] = ret
 	return ret
-}
-
-func valueReceiverNilDerefArg(fn *ssa.Function, args []ssa.Value) (*ssa.UnOp, bool) {
-	if fn == nil || len(args) == 0 {
-		return nil, false
-	}
-	recv := fn.Signature.Recv()
-	if recv == nil || isPointerGoType(recv.Type()) {
-		return nil, false
-	}
-	arg, ok := args[0].(*ssa.UnOp)
-	if !ok || arg.Op != token.MUL || isKnownNonNilAddr(arg.X) || isWrapNilCheckCall(arg.X) {
-		return nil, false
-	}
-	return arg, true
-}
-
-func boundValueReceiverNilDerefArg(fn *ssa.Function, bindings []ssa.Value) (*ssa.UnOp, bool) {
-	if fn == nil || len(fn.FreeVars) == 0 || len(bindings) == 0 {
-		return nil, false
-	}
-	if !strings.HasPrefix(fn.Synthetic, "bound method wrapper for ") {
-		return nil, false
-	}
-	if isPointerGoType(fn.FreeVars[0].Type()) {
-		return nil, false
-	}
-	arg, ok := bindings[0].(*ssa.UnOp)
-	if !ok || arg.Op != token.MUL || isKnownNonNilAddr(arg.X) || isWrapNilCheckCall(arg.X) {
-		return nil, false
-	}
-	return arg, true
 }
 
 func (p *context) canReuseCompiledValue(v ssa.Value) bool {
@@ -2925,7 +2873,7 @@ func (p *context) callExInstr(b llvmgen.Builder, act llvmgen.DoAction, callInstr
 				ret = p.zeroResult(results)
 			}
 		case llgoNoEscape:
-			if !noEscapeSignature(call.Signature()) {
+			if !ssaopt.NoEscapeSignature(call.Signature()) {
 				panic("noescape(p unsafe.Pointer) unsafe.Pointer: invalid signature")
 			}
 			args := p.compileValues(b, args, kind)
