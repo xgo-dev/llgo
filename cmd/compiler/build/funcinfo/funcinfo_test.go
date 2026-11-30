@@ -17,6 +17,7 @@
 package funcinfo
 
 import (
+	"bytes"
 	"fmt"
 	"reflect"
 	"strconv"
@@ -321,6 +322,34 @@ func TestBuildStringTableSharing(t *testing.T) {
 	}
 	if string(embData) != "\x00x\x00a\x00b\x00" || embOffsets[1] != 1 || embOffsets[2] != 3 {
 		t.Fatalf("embedded NUL suffix reuse: data=%q offsets=%v", embData, embOffsets)
+	}
+}
+
+func TestStringTableMatchesFirstByteOffset(t *testing.T) {
+	// Include matches spanning entries, shared tails of different lengths,
+	// and tails starting in the middle of a UTF-8 encoding.
+	values := []string{"a", "日本語.go", "\x00a", "abc.go", "c.go", "go", ".go", "語.go", "\x9e.go", "b\x00cd", "cd", "d", "b", "a\x00日本語.go", "\x00", "", ".go"}
+	for first := range values {
+		names := append(append([]string(nil), values[first:]...), values[:first]...)
+		ids, offsets, data, err := buildStringTable(names)
+		if err != nil {
+			t.Fatal(err)
+		}
+		pool := []byte{0}
+		for _, s := range names {
+			terminated := []byte(s + "\x00")
+			want := bytes.Index(pool, terminated)
+			if want == -1 {
+				want = len(pool)
+				pool = append(pool, terminated...)
+			}
+			if off := offsets[ids[s]]; int(off) != want {
+				t.Fatalf("order %d, %q: offset %d, want %d", first, s, off, want)
+			}
+		}
+		if !bytes.Equal(data, pool) {
+			t.Fatalf("order %d: pool %q, want %q", first, data, pool)
+		}
 	}
 }
 

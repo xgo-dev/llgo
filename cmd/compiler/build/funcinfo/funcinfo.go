@@ -20,6 +20,7 @@ import (
 	"bytes"
 	"fmt"
 	"math"
+	"slices"
 	"sort"
 	"strings"
 )
@@ -186,24 +187,74 @@ func splitRecordStrings(rec Record) []string {
 	return []string{symPkg, symName, namePkg, nameName, fileRoot, fileName}
 }
 
-func buildStringTable(strings []string) (map[string]uint32, []uint32, []byte, error) {
-	ids, values, err := assignStringIDs(strings)
+func buildStringTable(names []string) (map[string]uint32, []uint32, []byte, error) {
+	ids, values, err := assignStringIDs(names)
 	if err != nil {
 		return nil, nil, nil, err
 	}
-	pool := stringPool{
-		offsets: map[string]uint32{"": 0},
-		data:    []byte{0},
-	}
-	offsets := make([]uint32, len(values))
-	for id, s := range values {
-		off, err := pool.offset(s)
-		if err != nil {
-			return nil, nil, nil, err
+
+	// Only suffixes requested by a record need offsets. Group their lengths
+	// by last byte so that even long generic names require few map probes.
+	var lengths [256][]int
+	for _, s := range values[1:] {
+		if strings.IndexByte(s, 0) < 0 {
+			last := s[len(s)-1]
+			lengths[last] = append(lengths[last], len(s))
 		}
-		offsets[id] = off
 	}
-	return ids, offsets, pool.data, nil
+	for i, group := range lengths {
+		slices.Sort(group)
+		lengths[i] = slices.Compact(group)
+	}
+
+	data := []byte{0}
+	offsets := make([]uint32, len(values))
+	var scratch []byte
+	for i, s := range values[1:] {
+		id := i + 1
+		if offsets[id] != 0 {
+			continue
+		}
+		if strings.IndexByte(s, 0) >= 0 {
+			// These matches can span two previously emitted entries.
+			scratch = append(append(scratch[:0], s...), 0)
+			if off := bytes.Index(data, scratch); off >= 0 {
+				offsets[id] = uint32(off)
+				continue
+			}
+		}
+		if uint64(len(data))+uint64(len(s))+1 > math.MaxUint32 {
+			return nil, nil, nil, fmt.Errorf("funcinfo string table exceeds 4 GiB")
+		}
+		start := uint32(len(data))
+		off := start
+		data = append(data, s...)
+		data = append(data, 0)
+		for part := range strings.SplitSeq(s, "\x00") {
+			if part != "" {
+				indexStringSuffixes(part, off, lengths[part[len(part)-1]], ids, offsets)
+			}
+			off += uint32(len(part)) + 1
+		}
+		offsets[id] = start
+	}
+	return ids, offsets, data, nil
+}
+
+// Index longest first. Once a requested suffix has an offset, its shorter
+// tails already point at their first occurrence in the pool.
+func indexStringSuffixes(part string, off uint32, lengths []int, ids map[string]uint32, offsets []uint32) {
+	for j := sort.SearchInts(lengths, len(part)+1) - 1; j >= 0; j-- {
+		pos := len(part) - lengths[j]
+		id, ok := ids[part[pos:]]
+		if !ok {
+			continue
+		}
+		if offsets[id] != 0 {
+			break
+		}
+		offsets[id] = off + uint32(pos)
+	}
 }
 
 func assignStringIDs(strings []string) (map[string]uint32, []string, error) {
@@ -247,66 +298,6 @@ func splitFileName(file string) (root, name string) {
 		return file[:slash+1], file[slash+1:]
 	}
 	return "", file
-}
-
-type stringPool struct {
-	offsets map[string]uint32
-	data    []byte
-	scratch []byte
-}
-
-func (p *stringPool) offset(s string) (uint32, error) {
-	if off, ok := p.offsets[s]; ok {
-		return off, nil
-	}
-	if strings.IndexByte(s, 0) >= 0 {
-		p.scratch = append(p.scratch[:0], s...)
-		p.scratch = append(p.scratch, 0)
-		if off := bytes.Index(p.data, p.scratch); off >= 0 {
-			uoff := uint32(off)
-			p.offsets[s] = uoff
-			return uoff, nil
-		}
-	}
-	if uint64(len(p.data))+uint64(len(s))+1 > math.MaxUint32 {
-		return 0, fmt.Errorf("funcinfo string table exceeds 4 GiB")
-	}
-	off := uint32(len(p.data))
-	p.data = append(p.data, s...)
-	p.data = append(p.data, 0)
-	p.offsets[s] = off
-	p.indexSuffixes(s, off)
-	return off, nil
-}
-
-// indexSuffixes records the earliest byte offset of every NUL-terminated suffix
-// introduced by appending s+"\x00" at off. Because an already-indexed suffix
-// implies all of its own tails were indexed earlier, each segment stops at the
-// first existing entry, preserving exact bytes.Index first-match semantics.
-func (p *stringPool) indexSuffixes(s string, off uint32) {
-	segStart := 0
-	for {
-		nul := strings.IndexByte(s[segStart:], 0)
-		segEnd := len(s)
-		if nul >= 0 {
-			segEnd = segStart + nul
-		}
-		seg := s[segStart:segEnd]
-		base := off + uint32(segStart)
-		for i := 0; i < len(seg); i++ {
-			sub := seg[i:]
-			if i > 0 || segStart > 0 || nul >= 0 {
-				if _, exists := p.offsets[sub]; exists {
-					break
-				}
-				p.offsets[sub] = base + uint32(i)
-			}
-		}
-		if nul < 0 {
-			return
-		}
-		segStart = segEnd + 1
-	}
 }
 
 func buildHash(records []Record) ([]uint16, error) {
