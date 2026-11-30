@@ -197,6 +197,34 @@ func TestSIMDOperationIdentity(t *testing.T) {
 	}
 }
 
+func TestSIMDARM64InlineOperations(t *testing.T) {
+	pkg, _ := buildCallerFrameSSAPackage(t, "simd/archsimd", `package archsimd
+type v128 struct { _ [0]func() }
+type Uint64x2 struct { tag v128; vals [2]uint64 }
+func (x Uint64x2) carrylessMultiplyWidenLo(y Uint64x2) Uint64x2
+func (x Uint64x2) Add(y Uint64x2) Uint64x2
+`)
+	prog := newLLSSAProgForTarget(t, &llssa.Target{GOOS: "linux", GOARCH: "arm64"})
+	defer prog.Dispose()
+	ctx := &context{prog: prog}
+	for _, tc := range []struct {
+		name   string
+		op     llssa.SIMDOp
+		inline bool
+	}{
+		{"carrylessMultiplyWidenLo", llssa.SIMDCarrylessMultiplyLo, false},
+		{"Add", llssa.SIMDAdd, true},
+	} {
+		fn := pkg.Prog.LookupMethod(pkg.Type("Uint64x2").Type(), pkg.Pkg, tc.name)
+		if desc, ok := lookupSIMD(fn, "arm64"); !ok || desc.op != tc.op {
+			t.Errorf("%s: lookup = %v (%v), want %v", tc.name, desc.op, ok, tc.op)
+		}
+		if _, ok := ctx.inlineSIMDOperation(fn); ok != tc.inline {
+			t.Errorf("%s: inline = %v, want %v", tc.name, ok, tc.inline)
+		}
+	}
+}
+
 func TestSIMDPartialLoadSignature(t *testing.T) {
 	const source = `package archsimd
 type v128 struct { _ [0]func() }
