@@ -60,6 +60,9 @@ func (v Expr) IsNil() bool {
 // provide eight-byte alignment for 64-bit atomic loads and stores.
 func (v Expr) SetOrdering(ordering AtomicOrdering) Expr {
 	inst := v.memoryInstruction()
+	if upgraded, ok := upgradeOutOfLineStoreOrdering(inst, ordering); ok {
+		return Expr{upgraded, v.Type}
+	}
 	inst.SetOrdering(ordering)
 	if ordering != OrderingNotAtomic {
 		// Load and Store start with the ordinary Go pointer guarantee, which
@@ -80,7 +83,11 @@ func (v Expr) SetOrdering(ordering AtomicOrdering) Expr {
 
 // SetVolatile marks a load or store as volatile.
 func (v Expr) SetVolatile(volatile bool) Expr {
-	v.memoryInstruction().SetVolatile(volatile)
+	inst := v.memoryInstruction()
+	if _, ok := isOutOfLineWBStoreCall(inst); ok {
+		return v
+	}
+	inst.SetVolatile(volatile)
 	return v
 }
 

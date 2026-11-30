@@ -1,4 +1,4 @@
-//go:build !nogc && !wasm && !(baremetal && llgo.baremetal.stdio)
+//go:build !nogc && !wasm && !(baremetal && llgo.baremetal.stdio) && (!hybridgc || !(darwin || linux) || !(amd64 || arm64) || baremetal)
 
 // Copyright 2009 The Go Authors. All rights reserved.
 // Use of this source code is governed by a BSD-style license.
@@ -17,16 +17,6 @@ import (
 	llruntime "github.com/xgo-dev/llgo/runtime/internal/runtime"
 	psync "github.com/xgo-dev/llgo/runtime/internal/sync"
 	"github.com/xgo-dev/llgo/runtime/internal/sync/atomic"
-)
-
-type finalizerInterfaceArg struct {
-	typeOrItab unsafe.Pointer
-	data       unsafe.Pointer
-}
-
-const (
-	finalizerStopped        int32 = 1
-	finalizerInterfaceState       = 2
 )
 
 type finalizerEntry struct {
@@ -137,63 +127,6 @@ func SetFinalizer(obj any, finalizer any) {
 	finalizerState.registryMu.Unlock()
 }
 
-func prepareFinalizerArgument(objType, argType *abi.Type) (*ffi.Type, unsafe.Pointer, bool) {
-	if argType == objType {
-		return ffi.TypePointer, nil, true
-	}
-	switch argType.Kind() {
-	case abi.Pointer:
-		if (argType.Uncommon() == nil || objType.Uncommon() == nil) && argType.Elem() == objType.Elem() {
-			return ffi.TypePointer, nil, true
-		}
-	case abi.Interface:
-		if llruntime.Implements(argType, objType) {
-			interfaceType := argType.InterfaceType()
-			typeOrItab := unsafe.Pointer(objType)
-			if len(interfaceType.Methods) != 0 {
-				typeOrItab = unsafe.Pointer(llruntime.NewItab(interfaceType, objType))
-			}
-			return ffi.TypeInterface, typeOrItab, true
-		}
-	}
-	return nil, nil, false
-}
-
-func ifacePointerData(e *eface) unsafe.Pointer {
-	if e._type.IsDirectIface() {
-		return e.data
-	}
-	return *(*unsafe.Pointer)(e.data)
-}
-
-func finalizerFuncType(t *abi.Type) *abi.FuncType {
-	return callbackFuncType(t)
-}
-
-func callFinalizer(entry *finalizerEntry, hasInterfaceArg bool) {
-	face := (*eface)(unsafe.Pointer(&entry.fn))
-	c := decodeCallback(face)
-	var ret unsafe.Pointer
-	if entry.retSize != 0 {
-		ret = llruntime.AllocU(entry.retSize)
-	}
-	arg := entry.arg
-	if !hasInterfaceArg {
-		ptr := entry.arg
-		arg = unsafe.Pointer(&ptr)
-	}
-	if face._type.HasNativeLayout() {
-		ffi.Call(entry.sig, c.code, ret, arg)
-	} else if entry.explicitEnv {
-		ffi.CallWithEnv(entry.sig, c.code, c.env, ret, unsafe.Pointer(&c.env), arg)
-	} else {
-		ffi.CallWithEnv(entry.sig, c.code, c.env, ret, arg)
-	}
-	KeepAlive(entry.fn)
-	KeepAlive(entry.sig)
-	KeepAlive(entry.argTypes)
-}
-
 func setFinalizerCallback(ptr unsafe.Pointer, cb unsafe.Pointer) {
 	entry := (*finalizerEntry)(cb)
 	if entry.prevFn != nil {
@@ -240,44 +173,4 @@ func restoreFinalizer(ptr unsafe.Pointer, entry *finalizerEntry) {
 		return
 	}
 	bdwgc.RegisterFinalizer(ptr, nil, nil, &oldFn, &oldCb)
-}
-
-func runFinalizers(started chan struct{}) {
-	llruntime.MarkSystemGoroutine()
-	close(started)
-	for {
-		finalizerState.queueMu.Lock()
-		for finalizerState.head == nil {
-			finalizerState.ready.Wait(&finalizerState.queueMu)
-		}
-		entry := finalizerState.head
-		finalizerState.head = entry.next
-		if finalizerState.head == nil {
-			finalizerState.tail = nil
-		}
-		entry.next = nil
-		finalizerState.queueMu.Unlock()
-
-		// A later SetFinalizer may already have installed a replacement entry
-		// for the same object key; do not delete that newer entry.
-		finalizerState.registryMu.Lock()
-		if finalizerState.m[entry.key] == entry {
-			delete(finalizerState.m, entry.key)
-		}
-		finalizerState.registryMu.Unlock()
-
-		state := atomic.Load(&entry.state)
-		if state != finalizerStopped {
-			llruntime.MarkUserGoroutine()
-			callFinalizer(entry, state == finalizerInterfaceState)
-			llruntime.MarkSystemGoroutine()
-		}
-		// A finalizerEntry is registered and dequeued at most once, so no
-		// callback can race this release of its retained argument.
-		entry.arg = nil
-	}
-}
-
-func hideFinalizerPtr(ptr unsafe.Pointer) uintptr {
-	return ^uintptr(ptr)
 }

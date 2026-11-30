@@ -33,14 +33,8 @@ jobs:
     permissions:
       contents: read
       id-token: write
-    name: test (${{ matrix.os }}${{ matrix.windows_abi && format(', {0}', matrix.windows_abi) || '' }}, LLVM ${{ matrix.llvm }}, Go current)
-    # macOS coverage alone can take 52 minutes; Windows has taken 56 minutes.
-    # Allow setup, emulator tests, and coverage upload to finish as well.
-    # Individual Go test packages retain their existing timeout limits.
-    # Native PCLN integration can relink each fixture; retain room for the
-    # serial coverage suites and their upload on a cold Linux cache.
-    # Both Windows lanes have approached or hit the 90-minute limit after
-    # successful tests and coverage upload. Allow for cold caches and cleanup.
+    name: ${{ matrix.build_only && 'build coverage' || 'test' }} (${{ matrix.os }}${{ matrix.windows_abi && format(', {0}', matrix.windows_abi) || '' }}, LLVM ${{ matrix.llvm }}, Go current)
+    # Keep headroom for cold Windows toolchains and coverage upload.
     timeout-minutes: ${{ matrix.windows_abi != '' && 120 || 90 }}
     strategy:
       fail-fast: false
@@ -50,6 +44,11 @@ jobs:
         include:
           - os: macos-latest
             llvm: 22
+          # Run the long internal/build suite separately on hosted macOS and
+          # Windows. The larger Linux runner overlaps both suites in one job.
+          - os: macos-latest
+            llvm: 22
+            build_only: true
           - os: ubuntu-latest
             llvm: 22
           - os: windows-2022
@@ -57,8 +56,18 @@ jobs:
             windows_abi: msvc
           - os: windows-2022
             llvm: 22
+            windows_abi: msvc
+            build_only: true
+          - os: windows-2022
+            llvm: 22
             windows_abi: mingw
+          - os: windows-2022
+            llvm: 22
+            windows_abi: mingw
+            build_only: true
     runs-on: ${{ startsWith(matrix.os, 'ubuntu') && fromJSON(needs.prepare.outputs.linux_large_runner) || matrix.os }}
+    env:
+      LLGO_GO_BUILD_ONLY: ${{ matrix.build_only && '1' || '0' }}
     steps:
       - uses: actions/checkout@v7
       - name: Install dependencies
@@ -98,6 +107,7 @@ jobs:
           # PR caches are isolated from main by GitHub's cache scope. Let the
           # first run populate its merge-commit snapshot so retries can reuse it.
           build-cache-mode: readwrite
+          build-cache-scope: ${{ matrix.build_only && 'go-build-coverage' || '' }}
           crosscompile-cache-mode: readwrite
 
       - name: Install further optional dependencies for demos
@@ -110,13 +120,14 @@ jobs:
         run: echo "LLGO_ROOT=$GITHUB_WORKSPACE" >> "$GITHUB_ENV"
 
       - name: Build
+        if: ${{ !matrix.build_only }}
         shell: bash
         run: |
           set -euo pipefail
           go build -v ./...
 
       - name: Validate Windows host-only integration
-        if: runner.os == 'Windows'
+        if: runner.os == 'Windows' && !matrix.build_only
         shell: bash
         run: |
           set -euo pipefail
@@ -243,11 +254,12 @@ jobs:
             python .github/scripts/run_go_tests.py build "${build_tests[@]}"
           }
 
-          # Overlap improved Qiniu Linux timings, but regressed on hosted macOS.
-          # Keep the original serial order on other hosts until measured there.
+          if [[ "$LLGO_GO_BUILD_ONLY" == 1 ]]; then
+            run_build_suite
+            exit 0
+          fi
           if [[ "$RUNNER_OS" != Linux ]]; then
             run_main_suite
-            run_build_suite
             run_compiler_suites
             exit 0
           fi
@@ -295,20 +307,24 @@ jobs:
           bash dev/test_aes_llvm.sh "$RUNNER_TEMP/llgo-aes-conformance"
 
       - name: Test runtime ABI and helpers with coverage
+        if: ${{ !matrix.build_only }}
         shell: bash
         working-directory: runtime
         run: python ../.github/scripts/run_go_tests.py --output-dir ../go-test-timings runtime-helpers go test -json -coverprofile=../coverage-runtime-helpers.txt -covermode=set ./abi ./internal/traceback ./internal/wordmap
 
       - name: Test with embedded emulator env
+        if: ${{ !matrix.build_only }}
         env:
           LLGO_EMBED_TESTS: "1"
         run: python .github/scripts/run_go_tests.py embedded go test -json -timeout 60m ./cl -run '^TestRunEmbedEmulator$'
 
       - name: Check std symbol coverage
+        if: ${{ !matrix.build_only }}
         shell: bash
         run: bash doc/_readme/scripts/check_std_cover.sh
 
       - name: Exclude host Go coverage of test fixtures
+        id: host_coverage
         if: steps.test_coverage.outputs.windows_runtime_corruption != 'true'
         shell: bash
         run: |
@@ -316,16 +332,27 @@ jobs:
           python .github/scripts/test_filter_host_coverage.py
           # Keep all host tests, but only LLGo may contribute coverage for
           # test/. Filter records, not test packages, before Codecov merges them.
-          for profile in coverage-main coverage-build coverage-compiler; do
+          profiles=(coverage-build)
+          files=()
+          if [[ "$LLGO_GO_BUILD_ONLY" != 1 ]]; then
+            profiles=(coverage-main coverage-compiler)
+            if [[ "$RUNNER_OS" == Linux ]]; then
+              profiles+=(coverage-build)
+            fi
+            files=(coverage-runtime-helpers.txt)
+          fi
+          for profile in "${profiles[@]}"; do
             awk -f .github/scripts/filter_host_coverage.awk \
               "$profile.txt" > "$profile-host.txt"
+            files+=("$profile-host.txt")
           done
+          (IFS=,; echo "files=${files[*]}") >> "$GITHUB_OUTPUT"
 
       - name: Upload Go test timings
         if: ${{ !cancelled() && hashFiles('go-test-timings/*.jsonl') != '' }}
         uses: actions/upload-artifact@v7
         with:
-          name: go-test-timings-${{ matrix.os }}-${{ matrix.windows_abi || 'native' }}
+          name: go-test-timings-${{ matrix.os }}-${{ matrix.windows_abi || 'native' }}${{ matrix.build_only && '-build' || '' }}
           path: go-test-timings/
           retention-days: 7
 
@@ -359,7 +386,7 @@ jobs:
           version: "11.3.1"
           token: ${{secrets.CODECOV_TOKEN}}
           use_oidc: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
-          files: coverage-main-host.txt,coverage-build-host.txt,coverage-compiler-host.txt,coverage-runtime-helpers.txt
+          files: ${{ steps.host_coverage.outputs.files }}
           flags: go-tests
           disable_search: true
 

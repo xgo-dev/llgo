@@ -50,20 +50,38 @@ runs:
 
     - name: Cache llvm-mingw
       if: runner.os == 'Windows'
-      id: llvm_mingw_cache
       uses: actions/cache@v6
       with:
         path: ${{ runner.tool_cache }}\llvm-mingw\20260616\ucrt-x86_64
-        key: llvm-mingw-20260616-ucrt-x86_64-b9b68a4d276e16fa25802aaba458e4638f64b3884c290aaccdc2d87083b6ca35
+        key: llvm-mingw-20260616-ucrt-x86_64-b9b68a4d276e16fa25802aaba458e4638f64b3884c290aaccdc2d87083b6ca35-layout-v2
 
-    - name: Install llvm-mingw
-      if: runner.os == 'Windows' && steps.llvm_mingw_cache.outputs.cache-hit != 'true'
+    - name: Verify or install llvm-mingw
+      if: runner.os == 'Windows'
       shell: pwsh
       env:
         LLVM_MINGW_VERSION: "20260616"
         LLVM_MINGW_SHA256: b9b68a4d276e16fa25802aaba458e4638f64b3884c290aaccdc2d87083b6ca35
       run: |
         $ErrorActionPreference = "Stop"
+        $cacheParent = Join-Path $env:RUNNER_TOOL_CACHE "llvm-mingw\$env:LLVM_MINGW_VERSION"
+        $installRoot = Join-Path $cacheParent "ucrt-x86_64"
+        $required = @(
+          foreach ($arch in @("i686", "x86_64", "aarch64")) {
+            "bin\$arch-w64-mingw32-clang.exe"
+            "bin\$arch-w64-mingw32-clang++.exe"
+          }
+          # vcpkg discovers the GNU aliases of the pinned i686 compiler.
+          "bin\i686-w64-mingw32-gcc.exe"
+          "bin\i686-w64-mingw32-g++.exe"
+          "bin\i686-w64-mingw32-windres.exe"
+          "i686-w64-mingw32\lib\libkernel32.a"
+        )
+        $missing = @($required | Where-Object {
+          -not (Test-Path -LiteralPath (Join-Path $installRoot $_) -PathType Leaf)
+        })
+        if ($missing.Count -eq 0) { return }
+        Write-Host "Installing llvm-mingw; missing files: $($missing -join ', ')"
+
         $asset = "llvm-mingw-$env:LLVM_MINGW_VERSION-ucrt-x86_64.zip"
         $archive = Join-Path $env:RUNNER_TEMP $asset
         $url = "https://github.com/mstorsjo/llvm-mingw/releases/download/$env:LLVM_MINGW_VERSION/$asset"
@@ -76,17 +94,24 @@ runs:
           throw "llvm-mingw SHA-256 is $actual, want $env:LLVM_MINGW_SHA256"
         }
 
-        $extractRoot = Join-Path $env:RUNNER_TEMP "llgo-llvm-mingw-extract"
-        $installRoot = Join-Path $env:RUNNER_TOOL_CACHE "llvm-mingw\$env:LLVM_MINGW_VERSION\ucrt-x86_64"
-        New-Item -ItemType Directory -Force $extractRoot, (Split-Path $installRoot) | Out-Null
-        Expand-Archive -LiteralPath $archive -DestinationPath $extractRoot
-        $source = Get-ChildItem -LiteralPath $extractRoot -Directory |
-          Where-Object { Test-Path (Join-Path $_.FullName "bin\i686-w64-mingw32-clang.exe") } |
-          Select-Object -First 1
-        if (-not $source) {
-          throw "The llvm-mingw archive does not contain the i686 target compiler"
+        # Stage on the tool-cache volume before replacing an incomplete tree.
+        $extractRoot = Join-Path $cacheParent ("extract-" + [guid]::NewGuid())
+        New-Item -ItemType Directory -Force $extractRoot | Out-Null
+        try {
+          Expand-Archive -LiteralPath $archive -DestinationPath $extractRoot
+          $source = Join-Path $extractRoot ([IO.Path]::GetFileNameWithoutExtension($asset))
+          foreach ($path in $required) {
+            if (-not (Test-Path -LiteralPath (Join-Path $source $path) -PathType Leaf)) {
+              throw "The llvm-mingw archive is missing $path"
+            }
+          }
+          if (Test-Path -LiteralPath $installRoot) {
+            Remove-Item -LiteralPath $installRoot -Recurse -Force
+          }
+          Move-Item -LiteralPath $source -Destination $installRoot
+        } finally {
+          Remove-Item -LiteralPath $extractRoot -Recurse -Force
         }
-        Move-Item -LiteralPath $source.FullName -Destination $installRoot
 
     - name: Export Go reference compilers
       if: runner.os == 'Windows' && inputs.compiler-only == 'true'

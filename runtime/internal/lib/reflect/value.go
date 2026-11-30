@@ -3897,7 +3897,13 @@ func MakeChan(typ Type, buffer int) Value {
 		panic("reflect.MakeChan: unidirectional channel type")
 	}
 	t := typ.common()
-	ch := unsafe.Pointer(runtime.NewChanAligned(int(t.Elem().Size()), buffer, int(t.Elem().Align_)))
+	elem := t.Elem()
+	var ch unsafe.Pointer
+	if elem.Pointers() {
+		ch = unsafe.Pointer(runtime.NewChanAligned(int(elem.Size()), buffer, int(elem.Align_)))
+	} else {
+		ch = unsafe.Pointer(runtime.NewChanNoScanAligned(int(elem.Size()), buffer, int(elem.Align_)))
+	}
 	return Value{t, ch, flag(Chan)}
 }
 

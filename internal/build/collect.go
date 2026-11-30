@@ -182,6 +182,7 @@ func (c *context) collectCommonInputs(m *manifestBuilder) {
 	m.common.DisableBoundsChecks = c.buildConf.DisableBoundsChecks
 	m.common.SaturatingFloatToInt = c.buildConf.SaturatingFloatToInt
 	m.common.LocalContext = c.prog != nil && c.prog.NeedsLocalContext()
+	m.common.WriteBarrier = c.prog != nil && c.prog.WriteBarrierEnabled()
 
 	// Compiler configuration
 	if c.crossCompile.CC != "" {

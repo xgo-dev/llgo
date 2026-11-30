@@ -391,6 +391,11 @@ func resolveBuildConfig(input *Config) (*Config, error) {
 			return nil, err
 		}
 	}
+	if conf.Target == "" {
+		if _, err := configureHybridGC(conf); err != nil {
+			return nil, err
+		}
+	}
 	if err := ensureSizeReporting(conf); err != nil {
 		return nil, err
 	}
@@ -700,6 +705,9 @@ func buildInvocation(inv Invocation, plan *initialBuildPlan) (result []Package, 
 	if err != nil {
 		return nil, err
 	}
+	if _, err := configureHybridGC(conf, export.BuildTags); err != nil {
+		return nil, err
+	}
 	applyWasmGCLinkFlags(conf, &export)
 	if conf.AppExt == "" {
 		conf.AppExt = defaultAppExt(conf)
@@ -744,9 +752,6 @@ func buildInvocation(inv Invocation, plan *initialBuildPlan) (result []Package, 
 		// sidecar probing code.
 		tags += ",llgo_pclntab_external"
 		tags += conf.PCLNLoad.buildTags()
-	}
-	if conf.Tags != "" {
-		tags += "," + conf.Tags
 	}
 	if len(export.BuildTags) > 0 {
 		tags += "," + strings.Join(export.BuildTags, ",")
@@ -887,6 +892,12 @@ func buildInvocation(inv Invocation, plan *initialBuildPlan) (result []Package, 
 	if err := applyPackageLoadFlags(cfg, sourceGo.GOFLAGS); err != nil {
 		return nil, fmt.Errorf("parse Go package flags: %w", err)
 	}
+	cfg.BuildFlags = canonicalPackageTags(cfg.BuildFlags, len(cfg.BuildFlags)-len(goBuildFlags), tags, conf.Tags)
+	hybridGC, err := validateHybridGCTags(conf, parseSourcePatchBuildTags(cfg.BuildFlags))
+	if err != nil {
+		return nil, err
+	}
+	prog.EnableWriteBarrier(hybridGC)
 	commands.environ = sourceGo.apply(commands.environ)
 	var llgoFiles map[string][]string
 	sourceCgoEnabled := sourceGo.CGO_ENABLED == "1"
