@@ -3,7 +3,6 @@ package cl
 import (
 	"go/token"
 	"go/types"
-	"slices"
 
 	llssa "github.com/xgo-dev/llgo/ssa"
 	"github.com/xgo-dev/llvm"
@@ -27,6 +26,28 @@ func OptionalMapInitializers(fn *ssa.Function) (groups []OptionalInitializer) {
 	return groups
 }
 
+// RetainMapInitializerRoots removes link-time omission candidates whose
+// contents can keep a dynamically initialized object alive.
+func RetainMapInitializerRoots(prog *ssa.Program, candidates map[*ssa.Global]OptionalInitializer, preserve func(*ssa.Global) bool) {
+	var proof globalInitRootProof
+	for global, group := range candidates {
+		value, ok := group.Store.Val.(*ssa.MakeMap)
+		if !ok {
+			continue
+		}
+		typ := value.Type().Underlying().(*types.Map)
+		if !mayContainGCRoot(typ.Key()) && !mayContainGCRoot(typ.Elem()) {
+			continue
+		}
+		if proof.uses == nil {
+			proof = newGlobalInitRootProof(prog, preserve)
+		}
+		if !proof.value(value, group.Store) {
+			delete(candidates, global)
+		}
+	}
+}
+
 // OptionalSliceInitializers recognizes literal slices whose backing arrays are
 // populated with constants or copies of other package variables.
 func OptionalSliceInitializers(fn *ssa.Function) (groups []OptionalInitializer) {
@@ -34,10 +55,10 @@ func OptionalSliceInitializers(fn *ssa.Function) (groups []OptionalInitializer) 
 		return nil
 	}
 	for _, block := range fn.Blocks {
+		allocs := initializerAllocPositions(block)
 		for i, instr := range block.Instrs {
-			store, ok := instr.(*ssa.Store)
-			if ok {
-				if start := optionalSliceInitializerStart(block, i, store); start >= 0 {
+			if store, ok := instr.(*ssa.Store); ok {
+				if start := optionalSliceInitializerStart(block, i, store, allocs); start >= 0 {
 					groups = append(groups, OptionalInitializer{First: block.Instrs[start], Store: store, Global: store.Addr.(*ssa.Global)})
 				}
 			}
@@ -46,7 +67,20 @@ func OptionalSliceInitializers(fn *ssa.Function) (groups []OptionalInitializer) 
 	return groups
 }
 
-func optionalSliceInitializerStart(block *ssa.BasicBlock, i int, store *ssa.Store) int {
+func initializerAllocPositions(block *ssa.BasicBlock) map[*ssa.Alloc]int {
+	var positions map[*ssa.Alloc]int
+	for i, instr := range block.Instrs {
+		if alloc, ok := instr.(*ssa.Alloc); ok {
+			if positions == nil {
+				positions = make(map[*ssa.Alloc]int)
+			}
+			positions[alloc] = i
+		}
+	}
+	return positions
+}
+
+func optionalSliceInitializerStart(block *ssa.BasicBlock, i int, store *ssa.Store, allocs map[*ssa.Alloc]int) int {
 	global, _ := store.Addr.(*ssa.Global)
 	value, _ := store.Val.(*ssa.Slice)
 	if global == nil || global.Pkg != block.Parent().Pkg || value == nil ||
@@ -54,12 +88,12 @@ func optionalSliceInitializerStart(block *ssa.BasicBlock, i int, store *ssa.Stor
 		return -1
 	}
 	alloc, _ := value.X.(*ssa.Alloc)
-	if alloc == nil || alloc.Block() != block {
+	start, found := allocs[alloc]
+	if !found || start >= i {
 		return -1
 	}
 	array, ok := alloc.Type().Underlying().(*types.Pointer).Elem().Underlying().(*types.Array)
-	start := slices.Index(block.Instrs[:i], ssa.Instruction(alloc))
-	if ok && start >= 0 && literalSliceStores(block.Instrs[start+1:i], alloc, array, value) &&
+	if ok && literalSliceStores(block.Instrs[start+1:i], alloc, array, value) &&
 		InitializerHasLocalUses(block.Instrs[start:i+1]) {
 		return start
 	}

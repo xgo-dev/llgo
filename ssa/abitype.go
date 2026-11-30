@@ -397,7 +397,7 @@ func (b Builder) abiStructFields(t *types.Struct, name string) llvm.Value {
 		for i := 0; i < n; i++ {
 			f := t.Field(i)
 			var values []llvm.Value
-			encoded := rabi.EncodeStructFieldName(f.Name(), t.Tag(i), f.Embedded())
+			encoded := rabi.EncodeStructFieldName(f.Name(), t.Tag(i), f.Exported(), f.Embedded())
 			values = append(values, b.Pkg.createGlobalStr(encoded))
 			// Keep the storage descriptor for Go closures. Reflect exposes the
 			// signature when the field's public type is requested.

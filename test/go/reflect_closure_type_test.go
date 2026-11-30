@@ -1,6 +1,7 @@
 package gotest
 
 import (
+	"encoding/json"
 	"reflect"
 	"testing"
 )
@@ -547,6 +548,31 @@ func TestReflectCallCapturedClosure(t *testing.T) {
 		result := reflect.ValueOf(fn).Call(args)
 		if got := result[0].Int(); got != want || int64(*captured) != want {
 			t.Fatalf("captured closure returned %d, captured %d; want %d", got, *captured, want)
+		}
+	}
+}
+
+func TestReflectUnicodeStructFieldExport(t *testing.T) {
+	type fields struct {
+		Étage int
+		écart int
+	}
+	static := reflect.TypeOf(fields{})
+	dynamic := reflect.StructOf([]reflect.StructField{
+		{Name: "Étage", Type: reflect.TypeOf(0)},
+		{Name: "écart", PkgPath: static.PkgPath(), Type: reflect.TypeOf(0)},
+	})
+	for _, typ := range []reflect.Type{static, dynamic} {
+		val := reflect.New(typ).Elem()
+		if field := typ.Field(0); !field.IsExported() || !val.Field(0).CanSet() {
+			t.Fatalf("%v: Unicode uppercase field is not exported", typ)
+		}
+		if field := typ.Field(1); field.IsExported() || val.Field(1).CanSet() {
+			t.Fatalf("%v: Unicode lowercase field is exported", typ)
+		}
+		data, err := json.Marshal(val.Interface())
+		if err != nil || string(data) != `{"Étage":0}` {
+			t.Fatalf("%v: json.Marshal = %s, %v", typ, data, err)
 		}
 	}
 }
