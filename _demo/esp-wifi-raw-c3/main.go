@@ -147,6 +147,13 @@ func main() {
 	// and an empty password associates; DHCP then ships Ethernet frames
 	// through esp_wifi_internal_tx (the blob has no TCP/IP of its own).
 	osal.Pl("wifi-raw-c3: gate W4 connect\n")
+	// Table state at connect time: the vendor's connect matches instantly
+	// against a table that already holds the AP (a beacon lands between
+	// start and connect); if our table reads zero here the FAST-scan match
+	// has nothing to hit and degrades into the full walk.
+	if n2, rc2 := osal.WifiScanGetApNum(); rc2 == 0 {
+		osal.Pl("wifi-raw-c3: table at connect=" + i32s(int32(n2)) + "\n")
+	}
 	osal.AllocRing()
 	osal.WifiSetSTAConfig("myssid", "")
 	if rc := osal.WifiConnect(); rc != 0 {
