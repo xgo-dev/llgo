@@ -11,11 +11,11 @@ import _ "unsafe"
 // GODEBUG from the host. Wasm needs no initialization hook here.
 func init() {
 	llgoPrepareCPU()
-	Initialize(llgoCPUEnvironment())
+	widths := llgoInitializeCPU(llgoCPUEnvironment())
 	// Publish once, after the official detector has applied GODEBUG. Bit zero
 	// distinguishes initialization from an initialized CPU with AVX2 disabled.
 	// Keep this layout in sync with internal/llvmfmv's feature bits.
-	features := uint64(1)
+	features := widths | 1
 	if X86.HasAVX2 {
 		features |= 2
 	}

@@ -43,6 +43,7 @@ func configureOptionalInitializers(ctx *context, goroot string, inputs *linkPrun
 	sliceOwners := make(map[*ssa.Package]bool)
 	var standardFiles []cl.OptionalInitializer
 	var darwinOS *ssa.Package
+	guardErrorType := sizeCodecBuild(conf, ctx.frontendOptions)
 	for _, pkg := range ctx.pkgByID {
 		if pkg.AltPkg != nil || !isStandardLibraryPackage(pkg.Package, goroot) {
 			continue
@@ -58,6 +59,8 @@ func configureOptionalInitializers(ctx *context, goroot string, inputs *linkPrun
 		init := source.Func("init")
 		var groups []cl.OptionalInitializer
 		switch {
+		case guardErrorType && pkg.PkgPath == "errors":
+			groups = orderedOptionalInitializers(init, optionalErrorTypeInitializer(init), optionalLiteralInitializers(init, constructors))
 		case (hosted || wasi || embedded) && pkg.PkgPath == "os":
 			groups = optionalStandardFileInitializers(init)
 			if wasi || embedded || native {
@@ -110,13 +113,12 @@ func configureOptionalInitializers(ctx *context, goroot string, inputs *linkPrun
 	}
 
 	symbolRoots := make(map[string]bool)
-	for name, target := range ctx.prog.Linknames() {
-		symbolRoots[name], symbolRoots[target] = true, true
-	}
+	addLinknameRoots(ctx.prog, symbolRoots)
 	for _, name := range assembly {
 		symbolRoots[name] = true
 	}
 	isSymbolRoot := func(name string) bool { return symbolRoots[name] }
+	cl.RetainMapInitializerRoots(ctx.progSSA, candidates, globalInitVisibility(ctx, maps.Clone(symbolRoots)))
 	roots := wasmReflectRoots(ctx)
 	blankImports := make(map[string]bool)
 	for _, pkg := range ctx.pkgByID {
@@ -146,7 +148,7 @@ func configureOptionalInitializers(ctx *context, goroot string, inputs *linkPrun
 			delete(candidates, global)
 			continue
 		}
-		if call, ok := group.Store.Val.(*ssa.Call); ok {
+		if call, ok := group.Store.Val.(*ssa.Call); ok && call.Common().StaticCallee() != nil {
 			// A symbol reference can reach or replace the selected constructor.
 			callee := call.Common().StaticCallee()
 			origin := initializerFunctionOrigin(callee)
@@ -160,6 +162,9 @@ func configureOptionalInitializers(ctx *context, goroot string, inputs *linkPrun
 		return
 	}
 	unused, reachable := unobservedInitializers(roots, candidates, sliceOwners, observedData, nil, false)
+	if reachable == nil {
+		return
+	}
 	if environment != nil {
 		configureReadOnlyEnvironment(ctx, environment, reachable, isSymbolRoot)
 	}
@@ -170,6 +175,9 @@ func configureOptionalInitializers(ctx *context, goroot string, inputs *linkPrun
 		}) {
 		analyze := func(wantGraph bool, alternate ...*ssa.Function) (map[*ssa.Global]cl.OptionalInitializer, *callgraph.Graph) {
 			initializers, result := unobservedInitializers(append(roots, alternate...), candidates, sliceOwners, observedData, nil, wantGraph)
+			if result == nil {
+				return nil, nil
+			}
 			return initializers, result.CallGraph
 		}
 		// Reflection may keep file methods without an edge in the call graph.
@@ -190,31 +198,27 @@ func configureOptionalInitializers(ctx *context, goroot string, inputs *linkPrun
 		}
 	}
 
-	var callbackInitializers []cl.OptionalInitializer
+	var unusedCallInitializers []cl.OptionalInitializer
 	for _, group := range unused {
-		if initializerStoresCallback(group.Store.Val) {
-			callbackInitializers = append(callbackInitializers, group)
+		if initializerStoresCallback(group.Store.Val) || isErrorTypeGlobal(group.Global) {
+			unusedCallInitializers = append(unusedCallInitializers, group)
 		}
 	}
-	cwdExecutableObserved := false
-	if darwinOS != nil && (ctx.stdout == nil || ctx.stdout.selected == nil) {
-		_, cwdExecutableObserved = reachable.Reachable[darwinOS.Func("executable")]
-	}
-	// Address-taken callbacks can keep unrelated package data reachable through
-	// indirect calls. Recheck after removing the already proven-unused edges.
-	if darwinOS != nil && !blankImports["os"] && (len(callbackInitializers) > 0 || !cwdExecutableObserved) {
+	// Callback factories and descriptor lookups can retain unrelated package
+	// data through indirect calls. Recheck without the proven-unused edges.
+	if darwinOS != nil && !blankImports["os"] {
 		init := darwinOS.Func(darwinExecutableCwdInitializer)
 		blocks := init.Blocks
 		init.Blocks = nil
-		withoutStartup, reachable := unobservedInitializers(roots, candidates, sliceOwners, observedData, callbackInitializers, false)
+		withoutStartup, reachable := unobservedInitializers(roots, candidates, sliceOwners, observedData, unusedCallInitializers, false)
 		init.Blocks = blocks
 		// The additional drops are sound only when the omitted cwd edge
 		// really disappears in the linked executable.
-		if configureDarwinExecutableCwd(ctx, darwinOS, reachable, isSymbolRoot) {
+		if reachable != nil && configureDarwinExecutableCwd(ctx, darwinOS, reachable, isSymbolRoot) {
 			maps.Copy(unused, withoutStartup)
 		}
-	} else if len(callbackInitializers) != 0 {
-		withoutCallbacks, _ := unobservedInitializers(roots, candidates, sliceOwners, observedData, callbackInitializers, false)
+	} else if len(unusedCallInitializers) != 0 {
+		withoutCallbacks, _ := unobservedInitializers(roots, candidates, sliceOwners, observedData, unusedCallInitializers, false)
 		maps.Copy(unused, withoutCallbacks)
 	}
 	// Drop the standard file startup group together. Keeping a single standard file
@@ -237,6 +241,7 @@ func configureOptionalInitializers(ctx *context, goroot string, inputs *linkPrun
 		}
 	}
 	var dataCount, errorCount, interfaceCount, callbackCount, mapCount, filesCount int
+	var errorTypeOmitted bool
 	for global, group := range unused {
 		store := group.Store
 		call, _ := store.Val.(*ssa.Call)
@@ -246,6 +251,8 @@ func configureOptionalInitializers(ctx *context, goroot string, inputs *linkPrun
 		_, mapValue := store.Val.(*ssa.MakeMap)
 		ctx.initializerGuardsOff = append(ctx.initializerGuardsOff, cl.InitializerGuardName(global))
 		switch {
+		case isErrorTypeGlobal(global):
+			errorTypeOmitted = true
 		case sliceValue:
 			dataCount++
 		case errorValue:
@@ -262,6 +269,9 @@ func configureOptionalInitializers(ctx *context, goroot string, inputs *linkPrun
 	}
 	slices.Sort(ctx.initializerGuardsOff)
 	if conf.Verbose || conf.PrintCommands {
+		if errorTypeOmitted {
+			fmt.Fprintln(os.Stderr, "llgo: omit unused errors.errorType initializer")
+		}
 		if dataCount != 0 {
 			fmt.Fprintf(os.Stderr, "llgo: omit unused static slice initializers (%d)\n", dataCount)
 		}
@@ -302,7 +312,10 @@ func unobservedInitializers(roots []*ssa.Function, candidates map[*ssa.Global]cl
 	}
 	unused := maps.Clone(candidates)
 	observedData := maps.Clone(knownData)
-	reachable := rta.Analyze(roots, wantGraph)
+	reachable := initializerReachabilityWithGraph(roots, wantGraph)
+	if reachable == nil {
+		return nil, nil
+	}
 	var operands [8]*ssa.Value
 	for fn := range reachable.Reachable {
 		var initOwner *ssa.Package

@@ -205,6 +205,7 @@ type context struct {
 	loaded               map[*types.Package]*pkgInfo // loaded packages
 	bvals                map[ssa.Value]llssa.Expr    // block values
 	concatPlans          stringConcatPlans
+	reflectTypeFactories map[*ssa.Call]*ssa.Function
 	methodNilDerefChecks map[*ssa.UnOp]none
 	recvNilDerefChecks   map[*ssa.UnOp]token.Pos
 	nilCheckBlock        *ssa.BasicBlock
@@ -1450,7 +1451,7 @@ func (p *context) compileBlock(b llssa.Builder, block *ssa.BasicBlock, n int, do
 			initEnd = fn.MakeBlock()
 			guard := DefineInitializerGuard(pkg, InitializerGuardName(initializers[0].Global), true)
 			b.If(b.Load(guard.Expr), body, initEnd)
-			b.SetBlock(body)
+			b.SetBlockEx(body, llssa.AtEnd, false)
 		}
 		if p.isCooperativeSafepoint(instr) {
 			p.emitCooperativeSafepoint(b)
@@ -1503,7 +1504,7 @@ func (p *context) compileBlock(b llssa.Builder, block *ssa.BasicBlock, n int, do
 			p.compileInstr(b, instr)
 			if len(initializers) != 0 && instr == initializers[0].Store {
 				b.Jump(initEnd)
-				b.SetBlock(initEnd)
+				b.ContinueAt(initEnd)
 				initializers = initializers[1:]
 			}
 			// llgo.unreachable is an LLVM terminator. Go SSA still appends a

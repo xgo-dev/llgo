@@ -1,87 +1,87 @@
 package build
 
 import (
-	"bytes"
-	"os"
+	"go/token"
+	"go/types"
 	"path/filepath"
-	"strings"
+	"slices"
 	"testing"
+
+	"github.com/xgo-dev/llgo/internal/buildenv"
+	"github.com/xgo-dev/llgo/internal/crosscompile"
+	"github.com/xgo-dev/llgo/internal/lto"
+	"github.com/xgo-dev/llgo/internal/optlevel"
+	"github.com/xgo-dev/llgo/internal/packages"
+	llssa "github.com/xgo-dev/llgo/ssa"
+	"golang.org/x/tools/go/ssa"
 )
 
-const testErrorTypeSource = `package errors
-import "internal/reflectlite"
-var errorType = reflectlite.TypeOf((*error)(nil)).Elem()
-func As(t reflectlite.Type) bool {
-	return t.Kind() == reflectlite.Interface || t.Implements(errorType)
-}
-`
-
-func TestDeferredErrorTypeSource(t *testing.T) {
-	root := t.TempDir()
-	dir := filepath.Join(root, "src", "errors")
-	if _, got := deferredErrorTypeSource(root, nil); got != nil {
-		t.Fatal("source patch accepted an absent package")
+func TestOptionalErrorTypeInitializer(t *testing.T) {
+	if !buildenv.Dev {
+		t.Skip("Wasm size profile requires DCE")
 	}
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if _, got := deferredErrorTypeSource(root, nil); got != nil {
-		t.Fatal("source patch accepted a missing wrap.go")
-	}
-	path := filepath.Join(dir, "wrap.go")
-	source := []byte(testErrorTypeSource)
-	if err := os.WriteFile(path, source, 0o644); err != nil {
-		t.Fatal(err)
-	}
-	gotPath, got := deferredErrorTypeSource(root, nil)
-	if gotPath != path || !bytes.Contains(got, []byte("t.Implements(llgoErrorType())")) || bytes.Contains(got, []byte("var errorType")) {
-		t.Fatalf("unexpected source patch %q:\n%s", gotPath, got)
-	}
-	if bytes.Count(got, []byte{'\n'}) != bytes.Count(source, []byte{'\n'}) {
-		t.Fatal("source patch shifted source lines")
-	}
-	if _, got := deferredErrorTypeSource(root, map[string][]byte{path: source}); got != nil {
-		t.Fatal("source patch replaced an explicit overlay")
-	}
-	overlay, files, err := buildSourcePatchOverlayForGOROOT(nil, t.TempDir(), root, sourcePatchBuildContext{deferErrorType: true})
-	if err != nil {
-		t.Fatal(err)
-	}
-	cacheFile := filepath.Join(dir, errorTypeCacheFile)
-	if injected := files["errors"]; len(injected) != 1 || injected[0] != cacheFile ||
-		!bytes.Equal(overlay[path], got) || string(overlay[cacheFile]) != errorTypeCacheSource {
-		t.Fatalf("unexpected errors overlay files %v", injected)
-	}
-	if err := os.WriteFile(cacheFile, []byte("package errors"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if _, got := deferredErrorTypeSource(root, nil); got != nil {
-		t.Fatal("source patch shadowed an existing source file")
-	}
-	if err := os.Remove(cacheFile); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(dir, "other.go"), []byte("package errors; var copyType = errorType"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if _, got := deferredErrorTypeSource(root, nil); got != nil {
-		t.Fatal("source patch removed a descriptor used by another file")
-	}
-}
-
-func TestDeferredErrorTypeRequiresOneValidationUse(t *testing.T) {
-	for _, source := range []string{
-		"package errors\nfunc (",
-		"package errors\nimport \"reflect\"\n",
-		"package errors\nimport \"internal/reflectlite\"\n",
-		strings.ReplaceAll(testErrorTypeSource, "reflectlite.TypeOf((*error)(nil)).Elem()", "descriptor()"),
-		testErrorTypeSource + "func usedElsewhere() { _ = errorType }\n",
-		strings.ReplaceAll(testErrorTypeSource, "func As(", "func lookup("),
-		testErrorTypeSource + "//go:linkname alias errors.errorType\n",
-		testErrorTypeSource + "func llgoErrorType() {}\n",
+	for _, tc := range []struct {
+		name, use, descriptor, alias string
+		drop, guard                  bool
+	}{
+		{name: "unused", guard: true, drop: true},
+		{name: "read via As", use: "errors.As()", guard: true},
+		{name: "incoming linkname", alias: "errors.errorType", guard: true},
+		{name: "different descriptor", descriptor: "reflectlite.TypeOf((*int)(nil)).Elem()"},
 	} {
-		if got := deferErrorTypeInit([]byte(source)); got != nil {
-			t.Fatalf("rewrote unmatched package shape:\n%s", source)
-		}
+		t.Run(tc.name, func(t *testing.T) {
+			prog := ssa.NewProgram(token.NewFileSet(), ssa.SanityCheckFunctions|ssa.GlobalDebug)
+			goroot := t.TempDir()
+			pkgs := make(map[string]*aPackage)
+			imports := make(codecInitTestImporter)
+			add := func(path, source string) *packages.Package {
+				pkg := checkFormatTestPackage(t, prog.Fset, path, source, types.Config{
+					Importer: imports, DisableUnusedImportCheck: true,
+				})
+				pkg.Dir = filepath.Join(goroot, "src", path)
+				pkgs[path] = &aPackage{Package: pkg}
+				imports[path] = pkg.Types
+				prog.CreatePackage(pkg.Types, pkg.Syntax, pkg.TypesInfo, true)
+				return pkg
+			}
+			add("internal/reflectlite", `package reflectlite
+type Type interface { Elem() Type }
+type descriptor struct{}
+func (descriptor) Elem() Type { return nil }
+func TypeOf(any) Type { return descriptor{} }
+`)
+			descriptor := tc.descriptor
+			if descriptor == "" {
+				descriptor = "reflectlite.TypeOf((*error)(nil)).Elem()"
+			}
+			add("errors", `package errors
+import "internal/reflectlite"
+var errorType = `+descriptor+`
+func As() bool { return errorType != nil }
+`)
+			entry := add("main", "package main; import \"errors\"; func main() { "+tc.use+" }")
+			prog.Build()
+			backend := llssa.NewProgram(&llssa.Target{GOOS: "wasip1", GOARCH: "wasm"})
+			defer backend.Dispose()
+			if tc.alias != "" {
+				backend.SetLinkname("main.descriptor", tc.alias)
+			}
+			ctx := &context{
+				prog: backend, progSSA: prog, initial: []*packages.Package{entry},
+				pkgByID: pkgs, wasmClosedProgram: true,
+				crossCompile: crosscompile.Export{WasmProvider: crosscompile.WasmProviderWASI, WasmProfile: crosscompile.WasmProfileW32},
+				buildConf: &Config{
+					Mode: ModeBuild, BuildMode: BuildModeExe, Goos: "wasip1", Goarch: "wasm", WasmOpt: WasmOptSize,
+					LTO: lto.Full, OptLevel: optlevel.Oz, DeadcodeDrop: true, DisableGoGlobalDCE: true,
+				},
+			}
+			configureOptionalInitializers(ctx, goroot, &linkPruningInputs{goroot: goroot})
+			if got := len(pkgs["errors"].guardedInitializers) != 0; got != tc.guard {
+				t.Fatalf("archive guard = %v, want %v", got, tc.guard)
+			}
+			if got := slices.Contains(ctx.initializerGuardsOff, "_llgo_init_var.errors.errorType"); got != tc.drop {
+				t.Fatalf("initializer omitted = %v, want %v", got, tc.drop)
+			}
+		})
 	}
 }
