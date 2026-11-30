@@ -130,6 +130,13 @@ change):
   the conversion (`raw=67729`, a plausible 17-bit vector), and the nominal
   line-fitting conversion (`mv=0`). The analog-I2C bridge writes execute; the
   *voltage* the vector corresponds to is model-generated, not a pad reading.
+- `temp ...` - the model answers the tsens block's 8-bit out register and
+  accepts the analog-I2C bridge writes, so the full baremetal chain runs:
+  the range DAC through the PERIF slave, the hal conversion, the recorded-
+  range tracking and the eFuse trim (the model's chip has no calibration
+  burnt) land on `temp read milli=32000` - the same constant the IDF-path
+  emulator runs print (32.0 degrees), an exact cross-check between the two
+  backends' answers on the model.
 - `touch ...` - the model executes the v3 sensor's register sequence end
   to end: the AON configuration writes (scan group, sample config, filter
   shape, threshold) and the SENS-side start/stop all run without a fault,
@@ -157,6 +164,12 @@ change):
   400 kHz, setup/hold times and the 9-pulse bus clear are unobservable. The
   timing numbers are transcribed from the ESP-IDF HAL and unit-tested on the
   host (`pkg/esp/i2c/i2c_timing_test.go`); the waveform itself is unverified.
+- the die under the tsens block: `milli=32000` is the model's zero-state
+  answer (out register 120 on the middle row, no eFuse trim), not a die
+  reading - on silicon the same chain reports the real temperature within
+  the row's error bound, and the analog range switch (the 300 us settle
+  and re-read) exercises only when the die actually crosses the recorded
+  range.
 - the touch measurement itself: charge-discharge counts, the benchmark
   IIR tracking and the active judgment need the analog front end the model
   does not implement, so `Read`/`Baseline`/`Delta` verdicts and threshold

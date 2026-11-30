@@ -32,6 +32,7 @@ import (
 	"github.com/xgo-dev/llgo/pkg/esp/i2c"
 	"github.com/xgo-dev/llgo/pkg/esp/i2s"
 	"github.com/xgo-dev/llgo/pkg/esp/spi"
+	"github.com/xgo-dev/llgo/pkg/esp/temp"
 	"github.com/xgo-dev/llgo/pkg/esp/touch"
 	"github.com/xgo-dev/llgo/pkg/esp/uart"
 )
@@ -65,7 +66,7 @@ const (
 )
 
 func main() {
-	println("esp-baremetal-periph: gpio + i2c + spi + uart + adc + i2s + touch, no esp-idf")
+	println("esp-baremetal-periph: gpio + i2c + spi + uart + adc + i2s + touch + temp, no esp-idf")
 	checkGPIO()
 	checkI2C()
 	checkSPI()
@@ -73,6 +74,7 @@ func main() {
 	checkADC()
 	checkI2S()
 	checkTouch()
+	checkTemp()
 	println("esp-baremetal-periph: done")
 }
 
@@ -649,4 +651,58 @@ func benchTouch(ch touch.ChannelID) {
 		touch.PollEvent()
 	}
 	println("bm-bench touch poll cyc=" + dec(int(bmperf.Elapsed(start)/uint32(reps))))
+}
+
+// ---- temp (the S31's tsens block) ----
+
+// checkTemp runs the sensor's smoke: the default -10..80 window (the
+// middle range row by accuracy - the rows are narrow, the driver rejects
+// a span no row covers), start, one milli-degree read, the read-path
+// bench, and the teardown. The emu executes the register sequence and the
+// analog-I2C bridge writes but models no die, so the reading answers the
+// model's constant (see README).
+func checkTemp() {
+	if err := temp.Install(temp.DefaultOpts()); err != nil {
+		println("temp install error:", errText(err))
+		return
+	}
+	println("temp install ok")
+	if err := temp.Start(); err != nil {
+		println("temp start error:", errText(err))
+		return
+	}
+	println("temp start ok")
+	milli, err := temp.ReadMilliC()
+	if err != nil {
+		println("temp read error:", errText(err))
+		return
+	}
+	println("temp read milli=" + dec(int(milli)))
+	benchTemp()
+	if err := temp.Stop(); err != nil {
+		println("temp stop error:", errText(err))
+		return
+	}
+	println("temp stop ok")
+	if err := temp.Uninstall(); err != nil {
+		println("temp uninstall error:", errText(err))
+		return
+	}
+	println("temp uninstall ok")
+}
+
+// benchTemp times the read path: the hal conversion, the range check and
+// the milli rounding per call.
+func benchTemp() {
+	reps := 1000
+	var total uint32
+	for i := 0; i < reps; i++ {
+		start := bmperf.Cycles()
+		if _, err := temp.ReadMilliC(); err != nil {
+			println("temp bench read error:", errText(err))
+			return
+		}
+		total += bmperf.Elapsed(start)
+	}
+	println("bm-bench temp read cyc=" + dec(int(total/uint32(reps))))
 }

@@ -784,10 +784,11 @@ received.
 ships in the esp_wifi component; the wifi glue brings NVS/netif/event-loop
 up before espnow.Init). `_demo/esp-idf-espnow` is the worked example.
 
-## Non-IDF baremetal backend (gpio + i2c + spi + uart + adc + i2s)
+## Non-IDF baremetal backend (gpio + i2c + spi + uart + adc + i2s + touch + temp)
 
-`pkg/esp/gpio`, `pkg/esp/i2c`, `pkg/esp/spi`, `pkg/esp/uart`, `pkg/esp/adc`
-and `pkg/esp/i2s` have a second implementation with **no ESP-IDF and no
+`pkg/esp/gpio`, `pkg/esp/i2c`, `pkg/esp/spi`, `pkg/esp/uart`, `pkg/esp/adc`,
+`pkg/esp/i2s`, `pkg/esp/touch` and `pkg/esp/temp` have a second
+implementation with **no ESP-IDF and no
 FreeRTOS in the link**: the same public API, driven by register writes
 straight into the chip. A plain llgo binary gets them by dropping the
 `esp32s31-idf` target (the spi/uart/adc/i2s tables are S31-only; gpio and i2c
@@ -870,7 +871,7 @@ API is byte-identical across them:
 | build | gpio backend | i2c backend | spi / uart / adc / i2s backends (S31 only) |
 |-------|--------------|-------------|--------------------------------------------|
 | `llgo.idf` (an ESP-IDF project) | `gpio_idf.go` → `glue/gpio_glue.c` → IDF gpio driver | `i2c_idf.go` → `glue/i2c_glue.c` → IDF new I2C master driver | `*_idf.go` → `glue/*_glue.c` → the IDF drivers the package table lists |
-| `llgo build -target esp32c3\|esp32s31` (baremetal) | `gpio_baremetal.go` + `gpio_regs_<chip>.go`, registers directly | `i2c_baremetal.go` + `i2c_regs_<chip>.go`, controller command list directly | `*_baremetal.go` + `*_regs_esp32s31.go`, GPSPI2 / UART / SAR-ADC / I2S+AHB-GDMA registers directly |
+| `llgo build -target esp32c3\|esp32s31` (baremetal) | `gpio_baremetal.go` + `gpio_regs_<chip>.go`, registers directly | `i2c_baremetal.go` + `i2c_regs_<chip>.go`, controller command list directly | `*_baremetal.go` + `*_regs_esp32s31.go`, GPSPI2 / UART / SAR-ADC / I2S+AHB-GDMA / touch-v3 / tsens+REGI2C registers directly |
 | anything else (host, Wasm, other baremetal chips) | `gpio_stub.go`: every call reports `errUnsupported` | `i2c_stub.go`: every call reports `errUnsupported` | `*_stub.go`: every call reports `errUnsupported` |
 
 Backend notes specific to the spi/uart/adc round:
@@ -900,6 +901,21 @@ Backend notes specific to the spi/uart/adc round:
   in-chip histogram refinement (a 2048-sample flow the driver runs exactly on
   those unburnt chips) is not replicated. `CaliEfuseVersion` reports the
   burnt-block version either way.
+- **touch** drives the v3 sensor across its two windows - the AON domain
+  carries the configuration (scan group, sample config, filter shape,
+  16-bit thresholds, the FSM mux) and the SENS window the measurement
+  state (active mask, per-channel STATUS words). No interrupt machinery
+  exists in a baremetal link, so PollEvent diffs `CHN_STATUS.pad_active`
+  against the previous poll - a poll sees only the state at poll time,
+  which the API doc already frames. Tick conversions take the nominal
+  clocks (RTC_FAST = the 40 MHz XTAL default, RTC_SLOW = the ~136 kHz RC).
+- **temp** replicates the analog-I2C bridge slice it needs (the PERIF
+  slave 0x69's TSENS_DAC range register) rather than importing the adc
+  package - the pkg/esp packages stay dependency-free - and transcribes
+  the hal's integer conversion `(4386*out - 278800*offset - 205200)/10000`
+  with the recorded-range tracking, the 300 us range-switch settle and the
+  eFuse 10-bit signed-magnitude trim; the table walk and the truncation
+  arithmetic are host-tested (`temp_regs_test.go`).
 - **i2s** streams standard-Philips audio through the AHB GDMA
   (`pkg/esp/internal/gdma`, the engine the S31's I2S0/I2S1 hang off): one
   statically allocated descriptor ring of four 1920-byte buffers per channel

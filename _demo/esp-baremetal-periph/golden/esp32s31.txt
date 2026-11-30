@@ -1,4 +1,4 @@
-esp-baremetal-periph: gpio + i2c + spi + uart + adc + i2s + touch, no esp-idf
+esp-baremetal-periph: gpio + i2c + spi + uart + adc + i2s + touch + temp, no esp-idf
 gpio loopback ok
 i2c scan found=1
 i2c scan addr=0x50
@@ -33,4 +33,9 @@ touch read ch2 smooth=0 bench=0
 touch poll none
 touch stop ok
 touch deinit ok
+temp install ok
+temp start ok
+temp read milli=32000
+temp stop ok
+temp uninstall ok
 esp-baremetal-periph: done
