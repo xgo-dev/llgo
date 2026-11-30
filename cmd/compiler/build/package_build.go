@@ -450,6 +450,8 @@ func (ctx *context) newBackendTask(session backendSession) *context {
 	// miss returns an error instead of mutating coordinator state concurrently.
 	return &context{
 		conf:              ctx.conf,
+		sourceDigests:     ctx.sourceDigests,
+		cacheManager:      ctx.cacheManager,
 		progSSA:           ctx.progSSA,
 		prog:              session.prog,
 		dedup:             ctx.dedup,

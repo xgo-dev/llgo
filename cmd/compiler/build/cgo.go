@@ -20,27 +20,32 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
-	"github.com/xgo-dev/llgo/types"
 	"go/ast"
 	"go/build"
 	"go/token"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
 	"slices"
 	"strings"
+	"unicode"
 
 	"github.com/xgo-dev/llgo/cmd/compiler/buildtags"
 	llclang "github.com/xgo-dev/llgo/cmd/compiler/clang"
 	"github.com/xgo-dev/llgo/cmd/compiler/llvmgen"
+	"github.com/xgo-dev/llgo/cmd/compiler/packages"
+	"github.com/xgo-dev/llgo/cmd/compiler/quoted"
 	xenv "github.com/xgo-dev/llgo/cmd/xtool/env"
 	"github.com/xgo-dev/llgo/cmd/xtool/safesplit"
+	"github.com/xgo-dev/llgo/types"
 )
 
 type cgoDecl struct {
 	tag      string
 	cflags   []string
+	cppflags []string
 	cxxflags []string
 	ldflags  []string
 }
@@ -66,13 +71,54 @@ static void* _Cmalloc(size_t size) {
 
 var cgoExternRE = regexp.MustCompile(`^(_cgo_[^_]+_(C2func|Cfunc|Cmacro)_)(.*)$`)
 
-func buildCgo(ctx *context, pkg *aPackage, files []*ast.File, externs []string, verbose bool) (llfiles, cgoLdflags []string, err error) {
-	defer func() {
-		if err != nil {
-			removeFiles(llfiles)
-			llfiles = nil
+type cgoPlan struct {
+	files, declared []llgoFileInput
+	preambles       []cgoPreamble
+	cflags, ldflags []string
+}
+
+func (pkg *aPackage) planCgo(ctx *context, source *packages.Package) (*cgoPlan, error) {
+	pkg.cgoMu.Lock()
+	defer pkg.cgoMu.Unlock()
+	if plan := pkg.cgoPlans[source]; plan != nil {
+		return plan, nil
+	}
+	srcFiles, preambles, cdecls, err := parseCgoWithCommandEnv(ctx.commands, ctx.cgoBuildContext(), &aPackage{Package: source}, source.Syntax)
+	if err != nil {
+		return nil, err
+	}
+	plan, err := ctx.nativeCgoInputs(srcFiles, preambles, cdecls)
+	if err != nil {
+		return nil, err
+	}
+	declared, err := llgoPkgFileInputs(ctx, source)
+	if err != nil {
+		if source != pkg.Package {
+			return nil, fmt.Errorf("list alternate LLGoFiles: %w", err)
 		}
-	}()
+		return nil, fmt.Errorf("list LLGoFiles: %w", err)
+	}
+	plan.declared = slices.Clone(declared)
+	// A source explicitly listed in LLGoFiles and selected by cgo is one
+	// translation unit. Preserve both sets of flags, with explicit flags last.
+	if len(declared) > 0 {
+		plan.files = slices.DeleteFunc(plan.files, func(file llgoFileInput) bool {
+			i := slices.IndexFunc(plan.declared, func(explicit llgoFileInput) bool { return explicit.path == file.path })
+			if i < 0 {
+				return false
+			}
+			plan.declared[i].compilerArgs = slices.Concat(file.compilerArgs, plan.declared[i].compilerArgs)
+			return true
+		})
+	}
+	if pkg.cgoPlans == nil {
+		pkg.cgoPlans = make(map[*packages.Package]*cgoPlan)
+	}
+	pkg.cgoPlans[source] = plan
+	return plan, nil
+}
+
+func (ctx *context) cgoBuildContext() *build.Context {
 	buildCtx := build.Default
 	if ctx.buildConf.Goos != "" {
 		buildCtx.GOOS = ctx.buildConf.Goos
@@ -80,61 +126,152 @@ func buildCgo(ctx *context, pkg *aPackage, files []*ast.File, externs []string, 
 	if ctx.buildConf.Goarch != "" {
 		buildCtx.GOARCH = ctx.buildConf.Goarch
 	}
-	buildCtx.BuildTags = parseSourcePatchBuildTags(ctx.conf.BuildFlags)
+	if ctx.conf != nil {
+		buildCtx.BuildTags = parseSourcePatchBuildTags(ctx.conf.BuildFlags)
+	}
+	if ctx.buildConf.toolTags != nil {
+		buildCtx.ToolTags = ctx.buildConf.toolTags
+	}
+	if mode := ctx.commands.lookup("CGO_ENABLED"); mode != "" {
+		buildCtx.CgoEnabled = mode == "1"
+		if cgoBindingsTag(mode, buildCtx.ToolTags) {
+			buildCtx.BuildTags = append(buildCtx.BuildTags, "cgobindings")
+		}
+	}
 
-	srcFiles, preambles, cdecls, err := parseCgoWithCommandEnv(ctx.commands, &buildCtx, pkg, files)
-	if err != nil {
-		return
+	return &buildCtx
+}
+
+func (ctx *context) nativeCgoInputs(srcFiles []cgoSrcFile, preambles []cgoPreamble, cdecls []cgoDecl) (*cgoPlan, error) {
+	if len(srcFiles)+len(preambles) > 0 {
+		envFlags := func(name string) ([]string, error) {
+			args, err := quoted.Split(commandEnvLookup(ctx.commands, name))
+			if err != nil {
+				return nil, fmt.Errorf("%s: %w", name, err)
+			}
+			return args, nil
+		}
+		cpp, err := envFlags("CGO_CPPFLAGS")
+		if err != nil {
+			return nil, err
+		}
+		c, err := envFlags("CGO_CFLAGS")
+		if err != nil {
+			return nil, err
+		}
+		xx, err := envFlags("CGO_CXXFLAGS")
+		if err != nil {
+			return nil, err
+		}
+		cdecls = append([]cgoDecl{{cppflags: cpp, cflags: c, cxxflags: xx}}, cdecls...)
 	}
 	cflags, cxxflags, ldflags := collectCgoFlags(cdecls)
+	var localIncludes []string
 	incDirs := make(map[string]none)
 	for _, preamble := range preambles {
 		dir, _ := filepath.Split(preamble.goFile)
 		if _, ok := incDirs[dir]; !ok {
 			incDirs[dir] = none{}
-			cflags = append(cflags, "-I"+dir)
+			localIncludes = append(localIncludes, "-I"+dir)
 		}
 	}
+	cflags = slices.Concat(localIncludes, cflags)
+	cxxflags = slices.Concat(localIncludes, cxxflags)
+	plan := &cgoPlan{preambles: preambles, cflags: cflags, ldflags: ldflags}
 	for _, src := range srcFiles {
-		args := slices.Clone(cflags)
+		args := cflags
 		if src.isCXX {
-			args = append(args, cxxflags...)
+			args = cxxflags
 		}
-		linkFile, compileErr := clFile(ctx, args, src.path, pkg.ExportFile, pkg.PkgPath, verbose)
-		if compileErr != nil {
-			return nil, nil, compileErr
-		}
-		llfiles = append(llfiles, linkFile)
+		plan.files = append(plan.files, llgoFileInput{path: src.path, compilerArgs: args})
 	}
-	cgoSymbols := collectCgoSymbols(externs)
-	for _, preamble := range preambles {
-		tmpFile, err := os.CreateTemp("", "-cgo-*.c")
+	return plan, nil
+}
+
+// Clang must preprocess the same C preamble for certification as for emission.
+// A stable name lets unchanged transitive headers hit the normal depfile cache.
+func (ctx *context) cgoSourceInput(code string, flags []string) (llgoFileInput, func(), error) {
+	data := []byte(code)
+	cleanup := func() {}
+	var path string
+	if cacheEnabled() {
+		sum := digestBytes(data)
+		path = filepath.Join(ctx.ensureCacheManager().root, "cgo-inputs", sum, "preamble-"+sum[:12]+".c")
+		if _, err := os.Stat(path); err != nil {
+			if err := writeFileImmutableBytes(path, data); err != nil {
+				return llgoFileInput{}, cleanup, err
+			}
+		}
+	} else {
+		dir, err := os.MkdirTemp("", "llgo-cgo-input-")
 		if err != nil {
-			return nil, nil, fmt.Errorf("failed to create temp file: %v", err)
+			return llgoFileInput{}, cleanup, err
 		}
-		tmpName := tmpFile.Name()
-		defer os.Remove(tmpName)
-		code := cgoHeader + "\n\n" + preamble.src
-		externDecls, err := genExternDeclsByClang(ctx.compiler(), pkg, code, cflags, cgoSymbols, verbose)
-		if err != nil {
-			return nil, nil, fmt.Errorf("failed to generate extern decls: %v", err)
+		cleanup = func() { os.RemoveAll(dir) }
+		path = filepath.Join(dir, "preamble.c")
+		if err := os.WriteFile(path, data, 0600); err != nil {
+			cleanup()
+			return llgoFileInput{}, func() {}, err
 		}
-		if err = os.WriteFile(tmpName, []byte(code+"\n\n"+externDecls), 0644); err != nil {
-			return nil, nil, fmt.Errorf("failed to write temp file: %v", err)
-		}
-		linkFile, compileErr := clFile(ctx, cflags, tmpName, pkg.ExportFile, pkg.PkgPath, verbose)
-		if compileErr != nil {
-			return nil, nil, compileErr
-		}
-		llfiles = append(llfiles, linkFile)
 	}
-	// Flags were already split when parsing the directives/pkg-config output.
-	// Re-splitting individual arguments corrupts standalone framework names.
-	cgoLdflags = ldflags
-	return
+	return llgoFileInput{path: path, compilerArgs: flags}, cleanup, nil
+}
+
+func buildCgo(ctx *context, pkg *aPackage, source *packages.Package, externs []string, verbose bool) (llfiles, cgoLdflags []string, err error) {
+	var objects []string
+	defer func() {
+		if err != nil {
+			removeFiles(objects)
+		}
+	}()
+	plan, err := pkg.planCgo(ctx, source)
+	if err != nil {
+		return nil, nil, err
+	}
+	for _, src := range plan.files {
+		obj, err := clFile(ctx, src.compilerArgs, src.path, pkg.ExportFile, pkg.PkgPath, verbose)
+		if err != nil {
+			return nil, nil, err
+		}
+		objects = append(objects, obj)
+	}
+	symbols := collectCgoSymbols(externs)
+	for _, pre := range plan.preambles {
+		obj, err := compileCgoPreamble(ctx, pkg, pre, plan.cflags, symbols, verbose)
+		if err != nil {
+			return nil, nil, err
+		}
+		objects = append(objects, obj)
+	}
+	return objects, plan.ldflags, nil
+}
+
+func compileCgoPreamble(ctx *context, pkg *aPackage, pre cgoPreamble, flags []string, symbols map[string]string, verbose bool) (string, error) {
+	code := cgoHeader + "\n\n" + pre.src
+	input, cleanup, err := ctx.cgoSourceInput(code, flags)
+	if err != nil {
+		return "", err
+	}
+	defer cleanup()
+	externs, err := genExternDeclsByClang(ctx.compiler(), pkg, input.path, flags, symbols, verbose)
+	if err != nil {
+		return "", fmt.Errorf("failed to generate extern decls: %w", err)
+	}
+	if externs != "" {
+		input, cleanup, err = ctx.cgoSourceInput(code+"\n\n"+externs, flags)
+		if err != nil {
+			return "", err
+		}
+		defer cleanup()
+	}
+	return clFile(ctx, flags, input.path, pkg.ExportFile, pkg.PkgPath, verbose)
 }
 
 func collectCgoFlags(decls []cgoDecl) (cflags, cxxflags, ldflags []string) {
+	for _, decl := range decls {
+		cflags = append(cflags, decl.cppflags...)
+		cxxflags = append(cxxflags, decl.cppflags...)
+	}
 	for _, decl := range decls {
 		cflags = append(cflags, decl.cflags...)
 		cxxflags = append(cxxflags, decl.cxxflags...)
@@ -178,28 +315,33 @@ type clangASTNode struct {
 	Inner []clangASTNode `json:"inner,omitempty"`
 }
 
-func genExternDeclsByClang(compiler *llclang.Cmd, pkg *aPackage, src string, cflags []string, cgoSymbols map[string]string, verbose bool) (string, error) {
-	tmpSrc, err := os.CreateTemp("", "cgo-src-*.c")
-	if err != nil {
-		return "", fmt.Errorf("failed to create temp file: %v", err)
-	}
-	defer os.Remove(tmpSrc.Name())
-	if err := os.WriteFile(tmpSrc.Name(), []byte(src), 0644); err != nil {
-		return "", fmt.Errorf("failed to write temp file: %v", err)
-	}
+func genExternDeclsByClang(compiler *llclang.Cmd, pkg *aPackage, sourcePath string, cflags []string, cgoSymbols map[string]string, verbose bool) (string, error) {
 	symbolNames := make(map[string]bool)
-	compiler.Verbose = compiler.Verbose || verbose
-	if err := getFuncNames(compiler, tmpSrc.Name(), cflags, symbolNames); err != nil {
-		return "", fmt.Errorf("failed to get func names: %v", err)
-	}
 	macroNames := make(map[string]bool)
-	if err := getMacroNames(compiler, tmpSrc.Name(), cflags, macroNames); err != nil {
-		return "", fmt.Errorf("failed to get macro names: %v", err)
+	compiler.Verbose = compiler.Verbose || verbose
+	needsName := func(known map[string]bool) bool {
+		for _, name := range cgoSymbols {
+			if !strings.HasPrefix(name, "__cgo_") && !known[name] {
+				return true
+			}
+		}
+		return false
+	}
+	if needsName(nil) {
+		if err := getFuncNames(compiler, sourcePath, cflags, symbolNames); err != nil {
+			return "", fmt.Errorf("failed to get func names: %w", err)
+		}
+		if needsName(symbolNames) {
+			if err := getMacroNames(compiler, sourcePath, cflags, macroNames); err != nil {
+				return "", fmt.Errorf("failed to get macro names: %w", err)
+			}
+		}
 	}
 
 	b := strings.Builder{}
 	var toRemove []string
-	for cgoName, symbolName := range cgoSymbols {
+	for _, cgoName := range slices.Sorted(maps.Keys(cgoSymbols)) {
+		symbolName := cgoSymbols[cgoName]
 		if strings.HasPrefix(symbolName, "__cgo_") {
 			// These globals are generated address placeholders, not C storage.
 			// Delete them after replacement so DWARF cannot retain a relocation
@@ -333,10 +475,11 @@ func parseCgo_(buildCtx *build.Context, pkg *aPackage, files []*ast.File) (srcFi
 
 func parseCgoWithCommandEnv(commands commandEnv, buildCtx *build.Context, pkg *aPackage, files []*ast.File) (srcFiles []cgoSrcFile, preambles []cgoPreamble, cdecls []cgoDecl, err error) {
 	dirs := make(map[string]none)
-	for _, file := range files {
-		pos := pkg.Fset.Position(file.Name.NamePos)
-		dir, _ := filepath.Split(pos.Filename)
-		dirs[dir] = none{}
+	if pkg.GoFiles == nil && pkg.Fset != nil {
+		for _, file := range files {
+			pos := pkg.Fset.Position(file.Name.NamePos)
+			dirs[filepath.Dir(pos.Filename)] = none{}
+		}
 	}
 	addFile := func(dir, match string, isCXX bool) error {
 		fi, statErr := os.Stat(match)
@@ -370,7 +513,21 @@ func parseCgoWithCommandEnv(commands commandEnv, buildCtx *build.Context, pkg *a
 		srcFiles = append(srcFiles, cgoSrcFile{path: match, isCXX: isCXX})
 		return nil
 	}
-	for dir := range dirs {
+	// go/packages already applied build constraints to these inputs.
+	for _, path := range pkg.OtherFiles {
+		ext := filepath.Ext(path)
+		base := strings.TrimSuffix(filepath.Base(path), ext)
+		if strings.HasSuffix(base, "_test") {
+			continue
+		}
+		switch ext {
+		case ".c", ".m":
+			srcFiles = append(srcFiles, cgoSrcFile{path: path})
+		case ".C", ".cc", ".cpp", ".cxx", ".mm":
+			srcFiles = append(srcFiles, cgoSrcFile{path: path, isCXX: true})
+		}
+	}
+	for _, dir := range slices.Sorted(maps.Keys(dirs)) {
 		for _, pattern := range []struct {
 			glob  string
 			isCXX bool
@@ -394,23 +551,34 @@ func parseCgoWithCommandEnv(commands commandEnv, buildCtx *build.Context, pkg *a
 	}
 
 	for _, file := range files {
+		// Ordinary source may document its unsafe import. Only cmd/cgo output
+		// contains translated C imports. Synthetic AST callers have no file list.
+		if pkg.GoFiles != nil && !ast.IsGenerated(file) {
+			continue
+		}
 		for _, decl := range file.Decls {
-			switch decl := decl.(type) {
-			case *ast.GenDecl:
-				if decl.Tok == token.IMPORT {
-					if doc := decl.Doc; doc != nil && len(decl.Specs) == 1 {
-						spec := decl.Specs[0].(*ast.ImportSpec)
-						if spec.Path.Value == "\"unsafe\"" {
-							pos := pkg.Fset.Position(doc.Pos())
-							preamble, flags, err := parseCgoPreambleWithCommandEnv(commands, buildCtx, pos, doc.Text())
-							if err != nil {
-								panic(err)
-							}
-							preambles = append(preambles, preamble)
-							cdecls = append(cdecls, flags...)
-						}
-					}
+			gen, ok := decl.(*ast.GenDecl)
+			if !ok || gen.Tok != token.IMPORT {
+				break
+			}
+			for _, item := range gen.Specs {
+				spec := item.(*ast.ImportSpec)
+				if spec.Path.Value != `"unsafe"` {
+					continue
 				}
+				doc := spec.Doc
+				if doc == nil && len(gen.Specs) == 1 {
+					doc = gen.Doc
+				}
+				if doc == nil {
+					continue
+				}
+				pre, opts, err := parseCgoPreambleWithCommandEnv(commands, buildCtx, pkg.Fset.Position(doc.Pos()), doc.Text())
+				if err != nil {
+					return nil, nil, nil, err
+				}
+				preambles = append(preambles, pre)
+				cdecls = append(cdecls, opts...)
 			}
 		}
 	}
@@ -430,11 +598,16 @@ func parseCgoPreambleWithCommandEnv(commands commandEnv, buildCtx *build.Context
 	for _, line := range strings.Split(text, "\n") {
 		fline++
 		line = strings.TrimSpace(line)
-		if strings.HasPrefix(line, "#cgo ") {
+		if strings.HasPrefix(line, "#cgo ") || strings.HasPrefix(line, "#cgo\t") {
 			var cgoDecls []cgoDecl
 			cgoDecls, err = parseCgoDeclWithCommandEnv(commands, buildCtx, line)
 			if err != nil {
 				return
+			}
+			for _, decl := range cgoDecls {
+				for _, args := range [][]string{decl.cflags, decl.cppflags, decl.cxxflags, decl.ldflags} {
+					resolveCgoFlagPaths(args, filepath.Dir(fname))
+				}
 			}
 			decls = append(decls, cgoDecls...)
 			b.WriteString(fmt.Sprintf("#line %d %q\n", fline, fname))
@@ -448,6 +621,27 @@ func parseCgoPreambleWithCommandEnv(commands commandEnv, buildCtx *build.Context
 		src:    b.String(),
 	}
 	return
+}
+
+// cmd/go resolves package -I and -L paths before invoking a compiler in
+// another directory. Apply the same rule to preamble probes and lowering.
+func resolveCgoFlagPaths(args []string, dir string) {
+	pending := false
+	for i, arg := range args {
+		arg = strings.ReplaceAll(arg, "${SRCDIR}", filepath.ToSlash(dir))
+		if pending {
+			if !filepath.IsAbs(arg) {
+				arg = filepath.Join(dir, arg)
+			}
+			pending = false
+		} else if strings.HasPrefix(arg, "-I") || strings.HasPrefix(arg, "-L") {
+			pending = len(arg) == 2
+			if !pending && !filepath.IsAbs(arg[2:]) {
+				arg = arg[:2] + filepath.Join(dir, arg[2:])
+			}
+		}
+		args[i] = arg
+	}
 }
 
 // Parse cgo directive like:
@@ -465,48 +659,41 @@ func parseCgoDecl(line string) (cgoDecls []cgoDecl, err error) {
 func parseCgoDeclWithCommandEnv(commands commandEnv, buildCtx *build.Context, line string) (cgoDecls []cgoDecl, err error) {
 	idx := strings.Index(line, ":")
 	if idx == -1 {
+		fields := strings.Fields(line)
+		if len(fields) == 3 && fields[0] == "#cgo" && (fields[1] == "nocallback" || fields[1] == "noescape") {
+			return nil, nil
+		}
 		err = fmt.Errorf("invalid cgo format: %v", line)
 		return
 	}
 
-	decl := strings.TrimSpace(line[:idx])
-	arg := strings.TrimSpace(line[idx+1:])
-
-	// Split on first space to remove #cgo
-	parts := strings.SplitN(decl, " ", 2)
-	if len(parts) < 2 {
-		err = fmt.Errorf("invalid cgo directive: %v", line)
-		return
+	head := strings.Fields(line[:idx])
+	if len(head) < 2 || head[0] != "#cgo" {
+		return nil, fmt.Errorf("invalid cgo directive: %v", line)
 	}
-
-	// Process remaining part
-	remaining := strings.TrimSpace(parts[1])
-	var tag, flag string
-
-	// Split on last space to get flag
-	if lastSpace := strings.LastIndex(remaining, " "); lastSpace != -1 {
-		tag = strings.TrimSpace(remaining[:lastSpace])
-		flag = strings.TrimSpace(remaining[lastSpace+1:])
-	} else {
-		flag = remaining
-	}
+	tag, flag := strings.Join(head[1:len(head)-1], " "), head[len(head)-1]
 	// Resolve only directives that apply to the requested target. In
 	// particular, do not start pkg-config for an inactive directive.
 	if tag != "" && buildCtx != nil && !buildtags.Match(buildCtx, tag) {
 		return nil, nil
 	}
 
+	args, err := splitCgoDirectiveFlags(line[idx+1:])
+	if err != nil {
+		return nil, err
+	}
+
 	switch flag {
 	case "pkg-config":
 		pkgConfig := xenv.PkgConfigCommand(commands.dir, commands.environ)
-		libsCmd := exec.Command(pkgConfig, "--libs", arg)
+		libsCmd := exec.Command(pkgConfig, append([]string{"--libs"}, args...)...)
 		commands.configure(libsCmd)
 		ldflags, e := libsCmd.Output()
 		if e != nil {
 			err = fmt.Errorf("pkg-config: %v", e)
 			return
 		}
-		flagsCmd := exec.Command(pkgConfig, "--cflags", arg)
+		flagsCmd := exec.Command(pkgConfig, append([]string{"--cflags"}, args...)...)
 		commands.configure(flagsCmd)
 		cflags, e := flagsCmd.Output()
 		if e != nil {
@@ -514,27 +701,72 @@ func parseCgoDeclWithCommandEnv(commands commandEnv, buildCtx *build.Context, li
 			return
 		}
 		cgoDecls = append(cgoDecls, cgoDecl{
-			tag:     tag,
-			cflags:  safesplit.SplitPkgConfigFlags(string(cflags)),
-			ldflags: safesplit.SplitPkgConfigFlags(string(ldflags)),
+			tag:      tag,
+			cppflags: safesplit.SplitPkgConfigFlags(string(cflags)),
+			ldflags:  safesplit.SplitPkgConfigFlags(string(ldflags)),
 		})
-	case "CPPFLAGS", "CFLAGS":
+	case "CPPFLAGS":
+		cgoDecls = append(cgoDecls, cgoDecl{tag: tag, cppflags: args})
+	case "CFLAGS":
 		cgoDecls = append(cgoDecls, cgoDecl{
 			tag:    tag,
-			cflags: safesplit.SplitPkgConfigFlags(arg),
+			cflags: args,
 		})
 	case "CXXFLAGS":
 		cgoDecls = append(cgoDecls, cgoDecl{
 			tag:      tag,
-			cxxflags: safesplit.SplitPkgConfigFlags(arg),
+			cxxflags: args,
 		})
 	case "LDFLAGS":
 		cgoDecls = append(cgoDecls, cgoDecl{
 			tag:     tag,
-			ldflags: safesplit.SplitPkgConfigFlags(arg),
+			ldflags: args,
 		})
 	default:
 		err = fmt.Errorf("unsupported cgo flag type: %s", flag)
 	}
 	return
+}
+
+// #cgo directive words may contain both quoted and unquoted fragments. The Go
+// command also treats a backslash as quoting the following rune.
+func splitCgoDirectiveFlags(text string) ([]string, error) {
+	var args []string
+	var word strings.Builder
+	var quote rune
+	escaped, started := false, false
+	for _, r := range text {
+		switch {
+		case escaped:
+			word.WriteRune(r)
+			escaped = false
+		case r == '\\':
+			escaped = true
+		case quote != 0:
+			if r == quote {
+				quote = 0
+			} else {
+				word.WriteRune(r)
+			}
+		case r == '"' || r == '\'':
+			quote = r
+		case unicode.IsSpace(r):
+			if started {
+				args = append(args, word.String())
+				word.Reset()
+				started = false
+			}
+			continue
+		default:
+			word.WriteRune(r)
+		}
+		started = true
+	}
+	if quote != 0 || escaped {
+		return nil, fmt.Errorf("invalid quoting in #cgo flags %q", text)
+	}
+	if started {
+		args = append(args, word.String())
+	}
+	return args, nil
 }

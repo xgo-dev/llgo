@@ -32,8 +32,8 @@ func TestParseCgoDeclFlags(t *testing.T) {
 			line: "#cgo linux CPPFLAGS: -I/usr/lib/llvm-22/include -D_GNU_SOURCE",
 			want: []cgoDecl{
 				{
-					tag:    "linux",
-					cflags: []string{"-I/usr/lib/llvm-22/include", "-D_GNU_SOURCE"},
+					tag:      "linux",
+					cppflags: []string{"-I/usr/lib/llvm-22/include", "-D_GNU_SOURCE"},
 				},
 			},
 		},
@@ -159,9 +159,9 @@ printf '%s\n' '-I/request/include -DREQUEST="request value"'
 		t.Fatal(err)
 	}
 	want := []cgoDecl{{
-		tag:     "linux",
-		cflags:  []string{"-I/request/include", `-DREQUEST="request value"`},
-		ldflags: []string{"-L/request/lib", "-lrequest"},
+		tag:      "linux",
+		cppflags: []string{"-I/request/include", `-DREQUEST="request value"`},
+		ldflags:  []string{"-L/request/lib", "-lrequest"},
 	}}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("parseCgoDeclWithCommandEnv(pkg-config) = %#v, want %#v", got, want)
@@ -246,9 +246,9 @@ func TestParseCgoDeclWithCommandEnvUsesPkgConfigSetting(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := []cgoDecl{{
-		tag:     "windows",
-		cflags:  []string{"-I/request/include", `-DREQUEST="request value"`},
-		ldflags: []string{"-L/request/lib", "-lrequest"},
+		tag:      "windows",
+		cppflags: []string{"-I/request/include", `-DREQUEST="request value"`},
+		ldflags:  []string{"-L/request/lib", "-lrequest"},
 	}}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("parseCgoDeclWithCommandEnv(PKG_CONFIG) = %#v, want %#v", got, want)
@@ -365,7 +365,7 @@ printf '%s\n' '{"kind":"TranslationUnitDecl"}'
 				t.Fatal(err)
 			}
 			compiler := llclang.NewCompiler(llclang.Config{CC: clangPath})
-			if _, err := genExternDeclsByClang(compiler, nil, "", nil, nil, false); err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+			if _, err := genExternDeclsByClang(compiler, nil, "", nil, map[string]string{"probe": "probe"}, false); err == nil || !strings.Contains(err.Error(), tt.wantErr) {
 				t.Fatalf("genExternDeclsByClang() error = %v, want %q", err, tt.wantErr)
 			}
 		})
@@ -392,7 +392,7 @@ func TestGenExternDeclsSkipsMissingAddressPlaceholders(t *testing.T) {
 			existing:                      "__cgo_callback",
 			"example.com/p.__cgo_missing": "__cgo_missing",
 		}
-		if _, err := genExternDeclsByClang(compiler, pkg, "void callback(void);", nil, symbols, false); err != nil {
+		if _, err := genExternDeclsByClang(compiler, pkg, "", nil, symbols, false); err != nil {
 			t.Fatal(err)
 		}
 		if len(symbols) != 0 {
@@ -440,7 +440,7 @@ func TestGenExternDeclsUsesPublicExportAddress(t *testing.T) {
 			keep := lpkg.NewVar("example.com/p.keep", types.NewPointer(types.NewPointer(types.Typ[types.UnsafePointer])), llvmgen.GoDecl)
 			keep.Init(placeholder.Expr)
 			compiler := llclang.NewCompiler(llclang.Config{})
-			if _, err := genExternDeclsByClang(compiler, &aPackage{LPkg: lpkg}, "void callback(void);", nil,
+			if _, err := genExternDeclsByClang(compiler, &aPackage{LPkg: lpkg}, "", nil,
 				map[string]string{name: "__cgo_callback"}, false); err != nil {
 				t.Fatal(err)
 			}
@@ -483,8 +483,8 @@ import "unsafe"
 		conf:      &packages.Config{},
 		buildConf: &Config{},
 	}
-	pkg := &aPackage{Package: &packages.Package{Fset: fset}}
-	if _, _, err := buildCgo(ctx, pkg, []*ast.File{file}, nil, false); err == nil || !strings.Contains(err.Error(), "failed to generate extern decls") {
+	pkg := &aPackage{Package: &packages.Package{Fset: fset, Syntax: []*ast.File{file}}}
+	if _, _, err := buildCgo(ctx, pkg, pkg.Package, []string{"_cgo_001_Cfunc_request_value"}, false); err == nil || !strings.Contains(err.Error(), "failed to generate extern decls") {
 		t.Fatalf("buildCgo() error = %v, want clang probe failure", err)
 	}
 }
@@ -504,6 +504,7 @@ func buildCgoTestFile(t *testing.T, dir, preamble string) (*ast.File, *aPackage,
 	pkg := &aPackage{Package: &packages.Package{
 		Fset:       fset,
 		PkgPath:    "example.com/demo",
+		Syntax:     []*ast.File{file},
 		ExportFile: filepath.Join(dir, "demo.a"),
 	}}
 	ctx := &context{
@@ -522,8 +523,8 @@ func TestBuildCgoCompilesSourcesAndPreambles(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, "extra.c"), []byte("int extra_value = 1;\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	file, pkg, ctx := buildCgoTestFile(t, dir, "int preamble_value = 2;")
-	objects, _, err := buildCgo(ctx, pkg, []*ast.File{file}, nil, false)
+	_, pkg, ctx := buildCgoTestFile(t, dir, "int preamble_value = 2;")
+	objects, _, err := buildCgo(ctx, pkg, pkg.Package, nil, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -544,8 +545,8 @@ func TestBuildCgoReportsSourceAndPreambleCompileErrors(t *testing.T) {
 		if err := os.WriteFile(filepath.Join(dir, "broken.c"), []byte("this is not C;\n"), 0o644); err != nil {
 			t.Fatal(err)
 		}
-		file, pkg, ctx := buildCgoTestFile(t, dir, "")
-		if _, _, err := buildCgo(ctx, pkg, []*ast.File{file}, nil, false); err == nil {
+		_, pkg, ctx := buildCgoTestFile(t, dir, "")
+		if _, _, err := buildCgo(ctx, pkg, pkg.Package, nil, false); err == nil {
 			t.Fatal("buildCgo unexpectedly compiled an invalid C source")
 		}
 	})
@@ -555,8 +556,8 @@ func TestBuildCgoReportsSourceAndPreambleCompileErrors(t *testing.T) {
 		// Clang accepts this during the syntax and preprocessor probes used to
 		// discover cgo symbols, but its assembler rejects the directive when
 		// clFile performs the real object compilation.
-		file, pkg, ctx := buildCgoTestFile(t, dir, `__asm__(".llgo_invalid_directive");`)
-		if _, _, err := buildCgo(ctx, pkg, []*ast.File{file}, nil, false); err == nil {
+		_, pkg, ctx := buildCgoTestFile(t, dir, `__asm__(".llgo_invalid_directive");`)
+		if _, _, err := buildCgo(ctx, pkg, pkg.Package, nil, false); err == nil {
 			t.Fatal("buildCgo unexpectedly compiled an invalid preamble directive")
 		}
 	})
@@ -567,8 +568,8 @@ func TestParseCgoCollectsNativeFiles(t *testing.T) {
 	src := `package demo
 
 /*
-#cgo CFLAGS: -I/c
-#cgo CXXFLAGS: -I/cxx
+#cgo CFLAGS: -Iinc-c
+#cgo CXXFLAGS: -Iinc-cxx
 */
 import "unsafe"
 `
@@ -609,8 +610,8 @@ import "unsafe"
 		t.Fatalf("parseCgo_ files = %#v, want %#v", gotFiles, wantFiles)
 	}
 	if !reflect.DeepEqual(decls, []cgoDecl{
-		{cflags: []string{"-I/c"}},
-		{cxxflags: []string{"-I/cxx"}},
+		{cflags: []string{"-I" + filepath.Join(dir, "inc-c")}},
+		{cxxflags: []string{"-I" + filepath.Join(dir, "inc-cxx")}},
 	}) {
 		t.Fatalf("parseCgo_ decls = %#v", decls)
 	}
@@ -1070,5 +1071,107 @@ func TestShouldSkipDarwinDynimportTrampolineAsm(t *testing.T) {
 	enabled := shouldCheckDarwinDynimportTrampolineAsm(ctx, pkg)
 	if !shouldSkipDarwinDynimportTrampolineAsm(enabled, "zsyscall_darwin_arm64.s", src) {
 		t.Fatal("expected generated dynimport trampoline asm to be skipped")
+	}
+}
+
+func TestCgoAndLLGoFilesShareNativeInputs(t *testing.T) {
+	root, err := filepath.Abs("../../..")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("LLGO_ROOT", root)
+	t.Setenv("GOWORK", "off")
+	t.Setenv("CGO_ENABLED", "1")
+	t.Setenv(llgoBuildCache, "1")
+	cache := t.TempDir()
+	old := cacheRootFunc
+	cacheRootFunc = func() string { return cache }
+	t.Cleanup(func() { cacheRootFunc = old })
+	dir := t.TempDir()
+	headers := t.TempDir()
+	t.Setenv("CPATH", headers)
+	if err := os.Mkdir(filepath.Join(dir, "dep"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	for name, src := range map[string]string{
+		"go.mod":  "module example.org/nativeinputs\n\ngo 1.20\n",
+		"main.go": "package main\nimport \"example.org/nativeinputs/dep\"\nfunc main(){println(dep.Sum())}\n",
+		"dep/value.go": `package dep
+/*
+#cgo CFLAGS: -DNATIVE_INPUTS=1
+#include <constant.h>
+#include <preamble.h>
+static int pre(void){return PRE;}
+int native(void);
+*/
+import "C"
+const LLGoFiles = "native.c"
+func Sum() int {return int(C.CONSTANT)+int(C.pre())+int(C.native())}
+`,
+		"dep/native.c": "#include <native.h>\n#ifndef NATIVE_INPUTS\n#error missing cgo compile flags\n#endif\nint native(void){return NATIVE;}\n",
+	} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(src), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	header := func(name, macro, value string) {
+		t.Helper()
+		p := filepath.Join(headers, name+".h")
+		st, _ := os.Stat(p)
+		if err := os.WriteFile(p, []byte("#define "+macro+" "+value+"\n"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		if st != nil {
+			if err := os.Chtimes(p, st.ModTime(), st.ModTime()); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	header("constant", "CONSTANT", "1")
+	header("preamble", "PRE", "2")
+	header("native", "NATIVE", "3")
+	check := func(n string) []Package {
+		t.Helper()
+		got, pkgs := buildAndRunLLGoFilesFixture(t, dir, "program")
+		if got != n {
+			t.Fatalf("output %s, want %s", got, n)
+		}
+		return pkgs
+	}
+	check("6")
+	assertPkgCacheHit(t, check("6"), "example.org/nativeinputs/dep")
+	header("constant", "CONSTANT", "4")
+	check("9")
+	header("preamble", "PRE", "5")
+	check("12")
+	header("native", "NATIVE", "6")
+	check("15")
+}
+
+func TestCgoDirectiveCompilerArguments(t *testing.T) {
+	dir := t.TempDir()
+	pre, decls, err := parseCgoPreamble(token.Position{Filename: filepath.Join(dir, "src.go"), Line: 1}, `#cgo CPPFLAGS: -I"headers here" -I ./other -isystem /usr/local/include -include shared.h
+#cgo CFLAGS: -DNAME=a\ b
+#cgo LDFLAGS: -L${SRCDIR}/lib`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	flags, _, ld := collectCgoFlags(decls)
+	want := []string{"-I" + filepath.Join(dir, "headers here"), "-I", filepath.Join(dir, "other"), "-isystem", "/usr/local/include", "-include", "shared.h", "-DNAME=a b"}
+	if !reflect.DeepEqual(flags, want) || !reflect.DeepEqual(ld, []string{"-L" + filepath.ToSlash(filepath.Join(dir, "lib"))}) {
+		t.Fatalf("%s: compiler %q linker %q", pre.goFile, flags, ld)
+	}
+	if _, err := parseCgoDecl(`#cgo CFLAGS: -I"unfinished`); err == nil {
+		t.Fatal("accepted unclosed quote")
+	}
+	for text, want := range map[string]bool{
+		"package p\n//cgo:other irrelevant":              false,
+		"package p\n//cgo:func Abs abs libc\nfunc Abs()": true,
+		"package p\nconst x = \"//cgo:func nope\"":       false,
+		"package p\n/* //cgo:func nope */":               false,
+	} {
+		if hasCgoBindingPragma([]byte(text)) != want {
+			t.Error(text)
+		}
 	}
 }

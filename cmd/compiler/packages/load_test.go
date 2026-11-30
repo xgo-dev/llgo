@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strconv"
 	"strings"
 	"testing"
@@ -714,5 +715,47 @@ func TestLoadExWithPreloadedMetadata(t *testing.T) {
 	}
 	if len(pkgs) != 1 || pkgs[0].Name != "main" {
 		t.Fatalf("unexpected loaded packages: %v", pkgs)
+	}
+}
+
+func TestLoadWithPatchHintsKeepsRequestedRoots(t *testing.T) {
+	dir := t.TempDir()
+	const path = "example.com/hints"
+	writeLoadTestFile(t, filepath.Join(dir, "go.mod"), "module "+path+"\ngo 1.24\n")
+	writeLoadTestFile(t, filepath.Join(dir, "main.go"), "package main\nfunc main() {}\n")
+	if err := os.Mkdir(filepath.Join(dir, "child"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	writeLoadTestFile(t, filepath.Join(dir, "child", "child.go"), "package child\n")
+	patch := filepath.Join(t.TempDir(), "patch.go")
+	writeLoadTestFile(t, patch, "package main\nimport _ \"math/bits\"\n")
+	cfg := loadTestConfig(dir)
+	cfg.Env = append(os.Environ(), "GOROOT="+runtime.GOROOT(), "GOPACKAGESDRIVER=off")
+	for _, query := range []string{".", "./..."} {
+		dedup := NewDeduper()
+		dedup.SetLLGoFiles(map[string][]string{path: {patch}})
+		roots, used, err := LoadWithPatchHints(dedup, nil, cfg, "", nil, []string{"math/bits", "hash", "no/such/pkg", "../bad"}, query)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := 1
+		if query == "./..." {
+			want = 2
+		}
+		if len(roots) != want {
+			t.Fatalf("%s roots: %v", query, roots)
+		}
+		found := false
+		for _, p := range roots {
+			if p.PkgPath == path {
+				found = true
+				if p.IllTyped || p.Imports["math/bits"] == nil || p.Imports["hash"] != nil {
+					t.Fatalf("imports=%v errors=%v", p.Imports, p.Errors)
+				}
+			}
+		}
+		if !found || query == "." && !reflect.DeepEqual(used, []string{"math/bits"}) {
+			t.Fatalf("%s hints %v roots %v", query, used, roots)
+		}
 	}
 }

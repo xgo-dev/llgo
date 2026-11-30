@@ -572,7 +572,7 @@ func TestFrontendInlineHintTargetedRetryAndHelpers(t *testing.T) {
 	}
 
 	// frontendCache helper edge cases: manifestTemplate sorting, empty/single-pkg precomputeLocals,
-	// missing-local computeInputKeyReadOnly, single-pkg loadAll, frontendCallerSynthetic, markUncacheable(nil).
+	// single-pkg loadAll, frontendCallerSynthetic, markUncacheable(nil).
 	fcCtx := &context{
 		buildConf:    &Config{Tags: "ztag,atag", Goos: runtime.GOOS, Goarch: runtime.GOARCH},
 		cacheManager: &cacheManager{root: cacheDir},
@@ -597,13 +597,8 @@ func TestFrontendInlineHintTargetedRetryAndHelpers(t *testing.T) {
 	// Empty precomputeLocals (already cached local) and missing-local read-only key.
 	fc.locals[topPkg.ID] = "local-top"
 	fc.precomputeLocals(nil, 1)
-	if key, ok := fc.computeInputKeyReadOnly(topPkg); ok || key != "" {
-		t.Fatalf("computeInputKeyReadOnly with missing dep local = (%q, %v), want empty/false", key, ok)
-	}
 	delete(fc.locals, topPkg.ID)
-	if key, ok := fc.computeInputKeyReadOnly(topPkg); ok || key != "" {
-		t.Fatalf("computeInputKeyReadOnly with missing self local = (%q, %v), want empty/false", key, ok)
-	}
+
 	// Single-package precomputeLocals / loadAll (workers <= 1 path).
 	single := &aPackage{Package: &packages.Package{
 		ID:      "example.com/single",

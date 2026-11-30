@@ -939,13 +939,17 @@ func buildInvocation(inv Invocation, plan *initialBuildPlan) (result []Package, 
 	commands.environ = sourceGo.apply(commands.environ)
 	var llgoFiles map[string][]string
 	sourceCgoEnabled := sourceGo.CGO_ENABLED == "1"
+	patchTags := slices.Clone(export.BuildTags)
+	if cgoBindingsTag(sourceGo.CGO_ENABLED, sourceGo.toolTags) {
+		patchTags = append(patchTags, "cgobindings")
+	}
 	conf.Overlay, llgoFiles, err = buildSourcePatchOverlayForGOROOT(conf.Overlay, env.LLGoRuntimeDir(), sourcePatchGOROOT, sourcePatchBuildContext{
 		goos:       conf.Goos,
 		goarch:     conf.Goarch,
 		goversion:  sourcePatchGoVersion,
 		toolTags:   sourceGo.toolTags,
 		buildFlags: cfg.BuildFlags,
-		targetTags: export.BuildTags,
+		targetTags: patchTags,
 		cgoEnabled: &sourceCgoEnabled,
 	})
 	if err != nil {
@@ -964,12 +968,6 @@ func buildInvocation(inv Invocation, plan *initialBuildPlan) (result []Package, 
 		const mode = parser.AllErrors | parser.ParseComments
 		return parser.ParseFile(fset, filename, src, mode)
 	}
-	if conf.coverage != nil {
-		dedup.SetPrepare(func(pkgs []*packages.Package, driver *packages.Config) error {
-			dedup.SetPrepare(nil)
-			return conf.coverage.prepare(pkgs, driver, conf, sourcePatchGOROOT)
-		})
-	}
 
 	// Default runtime globals must be registered before frontend cache keys are
 	// computed and before packages are built. The generated program must report
@@ -977,7 +975,23 @@ func buildInvocation(inv Invocation, plan *initialBuildPlan) (result []Package, 
 	// the toolchain used to build llgo.
 	addDefaultRuntimeGlobals(conf, sourcePatchGOROOT, sourcePatchGoVersion)
 
-	typeLoader := newFrontendTypeLoader(&context{conf: cfg, buildConf: conf, prog: prog, crossCompile: export, commands: commands, goVersion: sourcePatchGoVersion, mode: conf.Mode, frontendOptions: frontendOptions}, patterns)
+	inputDigests := new(sourceDigests)
+	discovery := &context{sourceDigests: inputDigests, conf: cfg, buildConf: conf, prog: prog, crossCompile: export, commands: commands, goVersion: sourcePatchGoVersion, mode: conf.Mode, frontendOptions: frontendOptions}
+	typeLoader := newFrontendTypeLoader(discovery, patterns)
+	prepareCoverage := conf.coverage != nil
+	dedup.SetPrepare(func(pkgs []*packages.Package, driver *packages.Config) error {
+		if (commandEnv{environ: driver.Env}).lookup("CGO_ENABLED") == "1" {
+			if err := discovery.refreshCgoMetadata(pkgs, driver); err != nil {
+				return err
+			}
+		}
+		if prepareCoverage {
+			prepareCoverage = false
+			return conf.coverage.prepare(pkgs, driver, conf, sourcePatchGOROOT)
+		}
+		return nil
+	})
+
 	if typeLoader != nil {
 		dedup.SetImportTypes(typeLoader.load)
 	}
@@ -1000,7 +1014,12 @@ func buildInvocation(inv Invocation, plan *initialBuildPlan) (result []Package, 
 	loadSpan := buildTrace.startCoordinator("load packages", map[string]any{
 		"patterns": slices.Clone(patterns),
 	})
-	initial, err := packages.LoadExWithSourceOverlay(dedup, sizes, cfg, conf.GoVersion, conf.Overlay, patterns...)
+	var initial []*packages.Package
+	if typeLoader != nil {
+		initial, typeLoader.patchImports, err = packages.LoadWithPatchHints(dedup, sizes, cfg, conf.GoVersion, conf.Overlay, typeLoader.patchImports, patterns...)
+	} else {
+		initial, err = packages.LoadExWithSourceOverlay(dedup, sizes, cfg, conf.GoVersion, conf.Overlay, patterns...)
+	}
 	loadSpan.setArg("skipped_parse", dedup.SkippedParseCount())
 	loadSpan.done()
 	if err != nil {
@@ -1122,13 +1141,14 @@ func buildInvocation(inv Invocation, plan *initialBuildPlan) (result []Package, 
 	frontendOptions.PreloadedSyntax = true
 
 	output := conf.OutFile != ""
-	ctx := &context{conf: cfg, progSSA: progSSA, prog: prog, dedup: dedup,
+	ctx := &context{sourceDigests: inputDigests, conf: cfg, progSSA: progSSA, prog: prog, dedup: dedup,
 		patches: patches, callerTracking: cl.NewCallerTracking(),
 		initial: initial, mode: mode,
 		fingerprinting:  make(map[string]bool),
 		pkgs:            map[*packages.Package]Package{},
 		pkgByID:         map[string]Package{},
-		cacheManager:    newCacheManager(),
+		cacheManager:    discovery.ensureCacheManager(),
+		llvmVersion:     discovery.llvmVersion,
 		patchFiles:      llgoFiles,
 		output:          output,
 		passOpt:         passOpt,
@@ -1990,6 +2010,7 @@ const (
 )
 
 type context struct {
+	sourceDigests  *sourceDigests
 	conf           *packages.Config
 	progSSA        *ssa.Program
 	prog           llvmgen.Program
@@ -2802,7 +2823,15 @@ func planMainLink(ctx *context, pkg *packages.Package, pkgs []*aPackage) (*mainL
 
 		linkArgs = append(linkArgs, aPkg.LinkArgs...)
 		if aPkg.ArchiveFile != "" {
-			archiveInputs = append(archiveInputs, aPkg.ArchiveFile)
+			archive := aPkg.ArchiveFile
+			if p.Name == "main" && ctx.cacheNativeLinkInputs() {
+				var err error
+				archive, err = stableMainArchive(ctx, archive)
+				if err != nil {
+					return nil, err
+				}
+			}
+			archiveInputs = append(archiveInputs, archive)
 		}
 	}
 
@@ -3950,12 +3979,12 @@ func compilePackageModule(ctx *context, aPkg *aPackage, externs []string, verbos
 		return nil
 	}
 
-	cgoLLFiles, cgoLdflags, err := buildCgo(ctx, aPkg, aPkg.Package.Syntax, externs, printCmds)
+	cgoLLFiles, cgoLdflags, err := buildCgo(ctx, aPkg, aPkg.Package, externs, printCmds)
 	if err != nil {
 		return fmt.Errorf("build cgo of %v failed: %v", pkgPath, err)
 	}
 	aPkg.appendTemporaryObjFiles(cgoLLFiles...)
-	llgoFiles, err := concatPkgLinkFiles(ctx, pkg, printCmds)
+	llgoFiles, err := concatPkgLinkFiles(ctx, aPkg, pkg, printCmds)
 	if err != nil {
 		return fmt.Errorf("build LLGoFiles of %v failed: %w", pkgPath, err)
 	}
@@ -3972,12 +4001,12 @@ func compilePackageModule(ctx *context, aPkg *aPackage, externs []string, verbos
 	}
 	aPkg.LinkArgs = append(aPkg.LinkArgs, pragmaLdflags...)
 	if aPkg.AltPkg != nil {
-		altLLFiles, altLdflags, e := buildCgo(ctx, aPkg, aPkg.AltPkg.Syntax, externs, printCmds)
+		altLLFiles, altLdflags, e := buildCgo(ctx, aPkg, aPkg.AltPkg.Package, externs, printCmds)
 		if e != nil {
 			return fmt.Errorf("build cgo of %v failed: %v", pkgPath, e)
 		}
 		aPkg.appendTemporaryObjFiles(altLLFiles...)
-		altLLGoFiles, err := concatPkgLinkFiles(ctx, aPkg.AltPkg.Package, printCmds)
+		altLLGoFiles, err := concatPkgLinkFiles(ctx, aPkg, aPkg.AltPkg.Package, printCmds)
 		if err != nil {
 			return fmt.Errorf("build alternate LLGoFiles of %v failed: %w", pkgPath, err)
 		}
@@ -4053,6 +4082,9 @@ func exportObject(ctx *context, pkgPath string, exportFile string, pkg llvmgen.P
 	applySizeOptimizationAttributes(pkg.Module(), ctx.buildConf.OptLevel)
 	applyWASILTOFeatures(ctx, pkg.Module())
 	applyEmscriptenEHFeature(ctx, pkg.Module())
+	if pkgPath == "entry_main" && ctx.cacheNativeLinkInputs() {
+		return cachedEntryObject(ctx, exportFile, pkg)
+	}
 	if useInMemoryNativeCodegen(ctx) {
 		return exportObjectInMemory(ctx, pkgPath, exportFile, pkg)
 	}
@@ -4485,6 +4517,8 @@ type aPackage struct {
 	rewriteVars     map[string]string
 	tempObjFiles    []string // process-private C/C++/assembly objects consumed by ArchiveFile
 	cachedPkgInputs *packageSection
+	cgoMu           sync.Mutex
+	cgoPlans        map[*packages.Package]*cgoPlan
 
 	pcln *packagePCLN // source mappings read from ArchiveFile before linking
 
@@ -5043,8 +5077,8 @@ func WasmRuntime() string {
 	return defaultEnv(llgoWasmRuntime, defaultWasmRuntime)
 }
 
-func concatPkgLinkFiles(ctx *context, pkg *packages.Package, verbose bool) (parts []string, err error) {
-	inputs, err := llgoPkgFileInputs(ctx, pkg)
+func concatPkgLinkFiles(ctx *context, owner *aPackage, pkg *packages.Package, verbose bool) (parts []string, err error) {
+	plan, err := owner.planCgo(ctx, pkg)
 	if err != nil {
 		return nil, err
 	}
@@ -5053,7 +5087,7 @@ func concatPkgLinkFiles(ctx *context, pkg *packages.Package, verbose bool) (part
 			removeFiles(parts)
 		}
 	}()
-	for _, input := range inputs {
+	for _, input := range plan.declared {
 		linkFile, compileErr := clFile(ctx, input.compilerArgs, input.path, pkg.ExportFile, pkg.PkgPath, verbose)
 		if compileErr != nil {
 			return parts, compileErr
@@ -5118,13 +5152,19 @@ func parseLLGoFileInputs(ctx *context, files string, pkg *packages.Package) []ll
 		}
 	}
 	var inputs []llgoFileInput
+	seen := make(map[string]bool)
 	for _, file := range strings.Split(files, ";") {
 		file = strings.TrimSpace(file)
 		if file == "" {
 			continue
 		}
+		path := filepath.Join(dir, file)
+		if seen[path] {
+			continue
+		}
+		seen[path] = true
 		inputs = append(inputs, llgoFileInput{
-			path:         filepath.Join(dir, file),
+			path:         path,
 			compilerArgs: slices.Clone(args),
 		})
 	}
@@ -5209,8 +5249,12 @@ func genLLGoFileOutput(source, ext string) (string, error) {
 }
 
 func (c *context) compilerForSource(path string) *clang.Cmd {
-	switch strings.ToLower(filepath.Ext(path)) {
-	case ".cc", ".cpp", ".cxx":
+	ext := filepath.Ext(path)
+	if ext == ".C" {
+		return c.cxxCompiler()
+	}
+	switch strings.ToLower(ext) {
+	case ".mm", ".cc", ".cpp", ".cxx":
 		return c.cxxCompiler()
 	default:
 		return c.compiler()

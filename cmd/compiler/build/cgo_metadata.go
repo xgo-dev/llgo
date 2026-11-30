@@ -2,6 +2,7 @@ package build
 
 import (
 	"go/version"
+	"slices"
 	"strings"
 )
 
@@ -21,4 +22,9 @@ func cgoMetadataEnvironment(environ []string, goversion, triple string) []string
 		overrides = "#"
 	}
 	return withEnv(environ, "CCC_OVERRIDE_OPTIONS="+overrides+" x-mthreads")
+}
+
+// cmd/go selects the cgo and cgobindings build tags independently.
+func cgoBindingsTag(mode string, toolTags []string) bool {
+	return mode == "bindings" || (mode == "1" && slices.Contains(toolTags, "goexperiment.cgobindings"))
 }

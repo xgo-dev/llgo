@@ -132,9 +132,13 @@ func AuditRuntimeSources(conf RuntimeAuditConfig) (*RuntimeOwnership, error) {
 	slices.Sort(tags)
 	flags = []string{"-tags=" + strings.Join(slices.Compact(tags), ",")}
 	cgoEnabled := source.CGO_ENABLED == "1"
+	var patchTags []string
+	if cgoBindingsTag(source.CGO_ENABLED, source.toolTags) {
+		patchTags = []string{"cgobindings"}
+	}
 	report, err := auditRuntimeSources(conf.RuntimeDir, source.GOROOT, sourcePatchBuildContext{
 		goos: conf.GOOS, goarch: conf.GOARCH, goversion: source.GOVERSION,
-		buildFlags: flags, toolTags: source.toolTags, cgoEnabled: &cgoEnabled})
+		buildFlags: flags, targetTags: patchTags, toolTags: source.toolTags, cgoEnabled: &cgoEnabled})
 	if err != nil {
 		return nil, err
 	}

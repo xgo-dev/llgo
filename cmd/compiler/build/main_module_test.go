@@ -4,10 +4,13 @@ import (
 	"github.com/xgo-dev/llgo/types"
 	"go/constant"
 	"go/token"
+	"os"
+	"path/filepath"
 	"runtime"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/xgo-dev/llgo/cmd/compiler/crosscompile"
 	"github.com/xgo-dev/llvm"
@@ -436,11 +439,12 @@ func TestLinkMainPkgRejectsPackageInitCycle(t *testing.T) {
 }
 
 func TestPrepareMainLinkBuildsEntryPlan(t *testing.T) {
+	t.Setenv(llgoBuildCache, "1")
 	llvm.InitializeAllTargets()
 	prog := llvmgen.NewProgram(nil)
 	defer prog.Dispose()
 	ctx := &context{
-		prog: prog,
+		prog: prog, cacheManager: &cacheManager{root: t.TempDir()},
 		buildConf: &Config{
 			BuildMode: BuildModeExe,
 			Goos:      runtime.GOOS,
@@ -454,7 +458,27 @@ func TestPrepareMainLinkBuildsEntryPlan(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer removeFiles(plan.linkInputs)
+	entry := plan.linkInputs[0]
+	old := time.Unix(123400, 0)
+	if err := os.Chtimes(entry, old, old); err != nil {
+		t.Fatal(err)
+	}
+	second, err := prepareMainLink(ctx, pkg, nil, "other.out", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if second.linkInputs[0] != entry || filepath.Dir(entry) != filepath.Join(ctx.cacheManager.root, "link-inputs") {
+		t.Fatalf("entry object changed: %s %s", entry, second.linkInputs[0])
+	}
+	if st, err := os.Stat(entry); err != nil || !st.ModTime().Equal(old) {
+		t.Fatalf("entry object was regenerated: %v %v", st, err)
+	}
+	ctx.buildConf.CompilerHash = "another compiler"
+	other, err := prepareMainLink(ctx, pkg, nil, "main.out", false)
+	if err != nil || other.linkInputs[0] == entry {
+		t.Fatalf("compiler change reused entry object: %v %v", other, err)
+	}
+
 	if plan.outputPath != "main.out" || len(plan.linkInputs) == 0 {
 		t.Fatalf("link plan = %+v", plan)
 	}

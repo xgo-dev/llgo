@@ -8,7 +8,6 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
-	"github.com/xgo-dev/llgo/types"
 	"os"
 	"path/filepath"
 	"sort"
@@ -18,6 +17,7 @@ import (
 	"github.com/xgo-dev/llgo/cmd/compiler/frontcache"
 	"github.com/xgo-dev/llgo/cmd/compiler/goescape"
 	"github.com/xgo-dev/llgo/ssa"
+	"github.com/xgo-dev/llgo/types"
 )
 
 const frontendExportVersion = 7
@@ -111,52 +111,77 @@ func (f *frontendCache) inputKey(pkg Package) (string, error) {
 	if key, ok := f.keys[pkg.ID]; ok {
 		return key, nil
 	}
-	// Hash a sorted dependency closure. Runtime source replacements can close
-	// package cycles even though the original Go import graph is acyclic.
-	// A closure identity is stable for cycles and also covers source overlays in
-	// versioned modules, without treating an unresolved back-edge as a cache hit.
-	visited := make(map[string]bool)
-	var inputs []string
+	// Source replacements can form cycles. Commit a component once all of its
+	// outgoing dependency keys are known. Shared dependencies then contribute one
+	// fixed-size key per import, including on a diamond-shaped import graph.
+	type node struct {
+		pkg        Package
+		order, low int
+		active     bool
+		inputs     []string
+	}
+	nodes := make(map[string]*node)
+	var stack []*node
 	var visit func(Package) error
 	visit = func(current Package) error {
-		if visited[current.ID] {
-			return nil
-		}
-		visited[current.ID] = true
+		n := &node{pkg: current, order: len(nodes), low: len(nodes), active: true}
+		nodes[current.ID] = n
+		stack = append(stack, n)
 		local := f.locals[current.ID]
 		if local == "" {
-			m := newManifestBuilder()
-			f.ctx.collectEnvInputs(m)
-			f.ctx.collectCommonInputs(m)
-			m.common.WasmReflectBridges, m.common.WasmFuncInfoEntries, m.common.WasmRuntimeFree = false, false, false
-			if err := f.ctx.collectPackageInputs(m, current); err != nil {
+			var err error
+			local, err = f.computeLocalFingerprint(f.manifestTemplate(), current)
+			if err != nil {
 				return err
 			}
-			m.pkg.DeadInits, m.pkg.FrontendInputs = nil, ""
-			local = m.Fingerprint()
 			f.locals[current.ID] = local
 		}
-		inputs = append(inputs, current.ID+":"+local)
+		n.inputs = append(n.inputs, current.ID+"\x00"+local)
 		for _, dep := range effectiveDependencies(current) {
-			inputs = append(inputs, current.ID+" -> "+dep.ID+"@"+moduleVersion(dep.Module))
-			loaded := f.ctx.pkgByID[dep.ID]
-			if loaded == nil {
-				loaded = &aPackage{Package: dep}
+			if f.keys[dep.ID] == "" {
+				other := nodes[dep.ID]
+				if other == nil {
+					loaded := f.ctx.pkgByID[dep.ID]
+					if loaded == nil {
+						loaded = &aPackage{Package: dep}
+					}
+					if err := visit(loaded); err != nil {
+						return err
+					}
+					n.low = min(n.low, nodes[dep.ID].low)
+				} else if other.active {
+					n.low = min(n.low, other.order)
+				}
 			}
-			if err := visit(loaded); err != nil {
-				return err
+			n.inputs = append(n.inputs, current.ID+"\x00"+dep.ID+"\x00"+moduleVersion(dep.Module)+"\x00"+f.keys[dep.ID])
+		}
+		if n.low != n.order {
+			return nil
+		}
+		var members []*node
+		var inputs []string
+		for {
+			last := stack[len(stack)-1]
+			stack = stack[:len(stack)-1]
+			last.active = false
+			members = append(members, last)
+			inputs = append(inputs, last.inputs...)
+			if last == n {
+				break
 			}
+		}
+		sort.Strings(inputs)
+		data, _ := json.Marshal(inputs)
+		component := frontendDigest(data)
+		for _, m := range members {
+			f.keys[m.pkg.ID] = frontendDigest([]byte(fmt.Sprintf("frontend-graph:%d:%s\x00%s", frontendExportVersion, m.pkg.ID, component)))
 		}
 		return nil
 	}
 	if err := visit(pkg); err != nil {
 		return "", err
 	}
-	sort.Strings(inputs)
-	data, _ := json.Marshal(inputs)
-	key := frontendDigest(append([]byte(fmt.Sprintf("frontend:%d:%s\n", frontendExportVersion, pkg.ID)), data...))
-	f.keys[pkg.ID] = key
-	return key, nil
+	return f.keys[pkg.ID], nil
 }
 
 func frontendDigest(data []byte) string {
@@ -247,40 +272,6 @@ func (f *frontendCache) precomputeLocals(pkgs []Package, limit int) {
 	}
 }
 
-func (f *frontendCache) computeInputKeyReadOnly(pkg Package) (string, bool) {
-	visited := make(map[string]bool)
-	var inputs []string
-	var visit func(Package) bool
-	visit = func(current Package) bool {
-		if visited[current.ID] {
-			return true
-		}
-		visited[current.ID] = true
-		local := f.locals[current.ID]
-		if local == "" {
-			return false
-		}
-		inputs = append(inputs, current.ID+":"+local)
-		for _, dep := range effectiveDependencies(current) {
-			inputs = append(inputs, current.ID+" -> "+dep.ID+"@"+moduleVersion(dep.Module))
-			loaded := f.ctx.pkgByID[dep.ID]
-			if loaded == nil {
-				loaded = &aPackage{Package: dep}
-			}
-			if !visit(loaded) {
-				return false
-			}
-		}
-		return true
-	}
-	if !visit(pkg) {
-		return "", false
-	}
-	sort.Strings(inputs)
-	data, _ := json.Marshal(inputs)
-	return frontendDigest(append([]byte(fmt.Sprintf("frontend:%d:%s\n", frontendExportVersion, pkg.ID)), data...)), true
-}
-
 func (f *frontendCache) loadByKey(cacheRoot, key string) *frontendExport {
 	if key == "" {
 		return nil
@@ -339,22 +330,15 @@ func (f *frontendCache) loadAll(pkgs []Package, limit int) []frontendLoadResult 
 	f.precomputeLocals(pkgs, limit)
 	cacheRoot := f.ctx.ensureCacheManager().root
 	results := make([]frontendLoadResult, len(pkgs))
+	for i, pkg := range pkgs {
+		results[i].key, _ = f.inputKey(pkg)
+	}
 	forEachFrontendPackage(len(pkgs), limit, func(i int) {
 		pkg := pkgs[i]
-		key, ok := f.computeInputKeyReadOnly(pkg)
-		if !ok || key == "" {
-			return
-		}
-		results[i].key = key
-		if pkg.Name != "main" && !f.ctx.packageCacheDisabled(pkg.ID) {
-			results[i].record = f.loadByKey(cacheRoot, key)
+		if results[i].key != "" && pkg.Name != "main" && !f.ctx.packageCacheDisabled(pkg.ID) {
+			results[i].record = f.loadByKey(cacheRoot, results[i].key)
 		}
 	})
-	for i, pkg := range pkgs {
-		if results[i].key != "" {
-			f.keys[pkg.ID] = results[i].key
-		}
-	}
 	return results
 }
 

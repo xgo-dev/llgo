@@ -51,7 +51,7 @@ func llgoFilesTestPackage(t *testing.T, dir, value string) *packages.Package {
 
 func TestLLGoFileInputsResolvePathsAndFlags(t *testing.T) {
 	dir := t.TempDir()
-	pkg := llgoFilesTestPackage(t, dir, "$LLGO_TEST_CFLAGS: wrap.c; ; wrap.S")
+	pkg := llgoFilesTestPackage(t, dir, "$LLGO_TEST_CFLAGS: wrap.c; ; wrap.S; ./wrap.c")
 	ctx := &context{commands: commandEnv{environ: []string{"LLGO_TEST_CFLAGS=-DVALUE=1"}}}
 	inputs, err := llgoPkgFileInputs(ctx, pkg)
 	if err != nil {
@@ -328,7 +328,7 @@ func TestConcatPkgLinkFilesCleansPartialOutputs(t *testing.T) {
 			{path: filepath.Join(dir, "missing.c")},
 		},
 	}
-	parts, err := concatPkgLinkFiles(ctx, pkg, false)
+	parts, err := concatPkgLinkFiles(ctx, &aPackage{Package: pkg}, pkg, false)
 	if err == nil {
 		t.Fatal("concatPkgLinkFiles unexpectedly succeeded")
 	}
@@ -339,8 +339,8 @@ func TestConcatPkgLinkFilesCleansPartialOutputs(t *testing.T) {
 		t.Fatalf("partial object was not removed: %v", statErr)
 	}
 
-	frozen := &context{llgoFilesFrozen: true}
-	if _, err := concatPkgLinkFiles(frozen, pkg, false); err == nil {
+	frozen := &context{llgoFilesFrozen: true, buildConf: &Config{}}
+	if _, err := concatPkgLinkFiles(frozen, &aPackage{Package: pkg}, pkg, false); err == nil {
 		t.Fatal("concatPkgLinkFiles accepted an unprepared frozen cache")
 	}
 }

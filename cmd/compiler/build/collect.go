@@ -116,13 +116,17 @@ func (c *context) collectEnvInputs(m *manifestBuilder) {
 		llgoWasmWorkers,
 		llgoStdioNobuf,
 		llgoFullRpath,
-		"CCFLAGS",
-		"CFLAGS",
 	}
+	nativeVars := []string{"CCFLAGS", "CFLAGS"}
 	if c.buildConf.Goos == "js" && c.buildConf.Goarch == "wasm" {
 		// emcc consumes this for both LLVM IR codegen and linking. In
 		// particular, native Wasm SjLj objects cannot reuse JS SjLj objects.
-		envVars = append(envVars, "EMCC_CFLAGS")
+		nativeVars = append(nativeVars, "EMCC_CFLAGS")
+	}
+	for _, name := range nativeVars {
+		if v := commandEnvLookup(c.commands, name); v != "" {
+			m.env.Vars = m.env.Vars.Add(name, v)
+		}
 	}
 	for _, envVar := range envVars {
 		if v := os.Getenv(envVar); v != "" {
@@ -229,10 +233,17 @@ func (c *context) collectCommonInputs(m *manifestBuilder) {
 // Appended source-patch files are selected after go list and therefore are not
 // present in GoFiles. Their source bodies must participate in cache keys too.
 func packageGoSourceInputs(p *packages.Package, sourcePatches []string) []string {
-	files := slices.Clone(p.GoFiles)
-	for _, file := range sourcePatches {
-		if !slices.Contains(files, file) {
-			files = append(files, file)
+	if slices.Equal(p.GoFiles, p.CompiledGoFiles) && len(sourcePatches) == 0 {
+		return p.GoFiles
+	}
+	seen := make(map[string]bool, len(p.GoFiles))
+	var files []string
+	for _, group := range [][]string{p.GoFiles, p.CompiledGoFiles, sourcePatches} {
+		for _, file := range group {
+			if !seen[file] {
+				seen[file] = true
+				files = append(files, file)
+			}
 		}
 	}
 	return files
@@ -265,13 +276,13 @@ func (c *context) collectPackageInputs(m *manifestBuilder, pkg *aPackage) error 
 		}
 
 		// Go source files
-		goFilesList, err := digestFilesWithOverlay(packageGoSourceInputs(p, c.patchFiles[p.PkgPath]), c.buildConf.Overlay)
+		goFilesList, err := c.sourceDigests.files(packageGoSourceInputs(p, c.patchFiles[p.PkgPath]), c.buildConf.Overlay)
 		if err != nil {
 			return fmt.Errorf("digest go files: %w", err)
 		}
 		sec.GoFiles = goFilesList
 
-		embedFiles, err := digestEmbedFiles(p.EmbedFiles)
+		embedFiles, err := c.sourceDigests.files(p.EmbedFiles, nil)
 		if err != nil {
 			return fmt.Errorf("digest embed files: %w", err)
 		}
@@ -280,12 +291,12 @@ func (c *context) collectPackageInputs(m *manifestBuilder, pkg *aPackage) error 
 		// Alt package files (if any)
 		if pkg.AltPkg != nil {
 			altPath := pkg.AltPkg.Package.PkgPath
-			altList, err := digestFilesWithOverlay(packageGoSourceInputs(pkg.AltPkg.Package, c.patchFiles[altPath]), c.buildConf.Overlay)
+			altList, err := c.sourceDigests.files(packageGoSourceInputs(pkg.AltPkg.Package, c.patchFiles[altPath]), c.buildConf.Overlay)
 			if err != nil {
 				return fmt.Errorf("digest alt go files: %w", err)
 			}
 			sec.AltGoFiles = altList
-			altEmbedFiles, err := digestEmbedFiles(pkg.AltPkg.Package.EmbedFiles)
+			altEmbedFiles, err := c.sourceDigests.files(pkg.AltPkg.Package.EmbedFiles, nil)
 			if err != nil {
 				return fmt.Errorf("digest alt embed files: %w", err)
 			}
@@ -300,7 +311,7 @@ func (c *context) collectPackageInputs(m *manifestBuilder, pkg *aPackage) error 
 		}
 		otherFiles = append(otherFiles, sfiles...)
 		if len(otherFiles) > 0 {
-			otherList, err := digestFilesWithOverlay(otherFiles, c.buildConf.Overlay)
+			otherList, err := c.sourceDigests.files(otherFiles, c.buildConf.Overlay)
 			if err != nil {
 				return fmt.Errorf("digest other files: %w", err)
 			}
@@ -311,17 +322,27 @@ func (c *context) collectPackageInputs(m *manifestBuilder, pkg *aPackage) error 
 		// LLGoFiles are compiled or archived, so it must not require the target
 		// native compiler merely to fingerprint unused link inputs.
 		if c.mode != ModeGen {
-			llgoInputs, err := llgoPkgFileInputs(c, p)
-			if err != nil {
-				return fmt.Errorf("list LLGoFiles: %w", err)
-			}
-			llgoInputs = append([]llgoFileInput(nil), llgoInputs...)
+			var llgoInputs []llgoFileInput
+			sources := []*packages.Package{p}
 			if pkg.AltPkg != nil {
-				altInputs, err := llgoPkgFileInputs(c, pkg.AltPkg.Package)
+				sources = append(sources, pkg.AltPkg.Package)
+			}
+			for _, source := range sources {
+				plan, err := pkg.planCgo(c, source)
 				if err != nil {
-					return fmt.Errorf("list alternate LLGoFiles: %w", err)
+					return fmt.Errorf("prepare cgo inputs: %w", err)
 				}
-				llgoInputs = append(llgoInputs, altInputs...)
+				sec.CgoLDFlags = append(sec.CgoLDFlags, plan.ldflags...)
+				llgoInputs = append(llgoInputs, plan.declared...)
+				llgoInputs = append(llgoInputs, plan.files...)
+				for _, pre := range plan.preambles {
+					input, cleanup, err := c.cgoSourceInput(cgoHeader+"\n\n"+pre.src, plan.cflags)
+					if err != nil {
+						return err
+					}
+					defer cleanup()
+					llgoInputs = append(llgoInputs, input)
+				}
 			}
 			llgoFiles, err := digestLLGoFileInputs(c, llgoInputs, c.buildConf.Overlay)
 			if err != nil {

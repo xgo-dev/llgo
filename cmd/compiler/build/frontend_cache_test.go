@@ -153,3 +153,44 @@ func TestFrontendPosCacheRefreshAndDuplicates(t *testing.T) {
 		t.Fatalf("b.go:25 after refresh = %v, want %v", got, f2.Pos(25))
 	}
 }
+
+func TestSourceContentInvalidatesTypeAndArchiveKeys(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "dep.go")
+	write := func(s string) {
+		t.Helper()
+		if err := os.WriteFile(path, []byte(s), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("package p; const X=1")
+	stamp, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	keys := func() (string, string) {
+		pkg := &packages.Package{ID: "dep", PkgPath: "dep", Name: "p", GoFiles: []string{path}, CompiledGoFiles: []string{path}}
+		ctx := &context{conf: &packages.Config{}, buildConf: &Config{}, mode: ModeGen, llvmVersion: "test", sourceDigests: new(sourceDigests)}
+		l := &frontendTypeLoader{ctx: ctx, keys: make(map[string]string)}
+		f := &frontendCache{ctx: ctx, keys: make(map[string]string), locals: make(map[string]string)}
+		provisional := l.key(pkg, make(map[string]bool))
+		archive, err := f.inputKey(&aPackage{Package: pkg})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return provisional, archive
+	}
+	a, b := keys()
+	write("package p; const X=2")
+	if err := os.Chtimes(path, stamp.ModTime(), stamp.ModTime()); err != nil {
+		t.Fatal(err)
+	}
+	c, d := keys()
+	if c == a || d == b {
+		t.Fatal("same-size source edit retained a reusable certificate")
+	}
+	write("package p; const X=2")
+	e, f := keys()
+	if e != c || f != d {
+		t.Fatal("touching unchanged source invalidated its contents")
+	}
+}

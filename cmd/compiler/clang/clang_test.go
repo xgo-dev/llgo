@@ -834,3 +834,21 @@ func BenchmarkMergeLinkerFlags(b *testing.B) {
 		_ = cmd.mergeLinkerFlags()
 	}
 }
+
+func TestInvocationFlagEnvironment(t *testing.T) {
+	t.Setenv("CCFLAGS", "-DPROCESS")
+	t.Setenv("CFLAGS", "-DHOST")
+	t.Setenv("LDFLAGS", "-lhost")
+	cmd := NewCompiler(Config{})
+	cmd.Env = []string{"CCFLAGS=-DOLD", "CCFLAGS=-DCHILD", "LDFLAGS=-lchild"}
+	if got := strings.Join(cmd.CompileArguments(), " "); got != "-DCHILD" {
+		t.Fatal(got)
+	}
+	if got := strings.Join(cmd.LinkArguments(), " "); got != "-DCHILD -lchild" {
+		t.Fatal(got)
+	}
+	cmd.Env = []string{}
+	if got := cmd.CompileArguments(); len(got) != 0 {
+		t.Fatal(got)
+	}
+}

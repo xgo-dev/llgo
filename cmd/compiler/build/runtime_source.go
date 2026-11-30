@@ -47,7 +47,7 @@ func runtimeSourceOverlay(base map[string][]byte, runtimeDir, goroot, goVersion 
 		return nil, err
 	}
 	indexType := "int"
-	if version.Compare(goVersion, "go1.27") >= 0 {
+	if version.Compare(sourceLanguageVersion(goVersion), "go1.27") >= 0 {
 		indexType = "uint"
 	}
 	want := map[string]string{
@@ -124,7 +124,7 @@ func runtimeSourceOverlay(base map[string][]byte, runtimeDir, goroot, goVersion 
 		out[filepath.Join(runtimeDir, "internal", "runtime", name+"_goroot.go")] = data
 	}
 
-	if version.Compare(goVersion, "go1.23") < 0 {
+	if version.Compare(sourceLanguageVersion(goVersion), "go1.23") < 0 {
 		return out, nil // SetCrashOutput was introduced in Go 1.23.
 	}
 	src, fset, file, err = load("runtime.go")

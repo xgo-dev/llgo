@@ -22,20 +22,19 @@ type sourceGoConfig struct {
 	GOEXPERIMENT string
 	GOFLAGS      string
 	CGO_ENABLED  string
+	CGO_CFLAGS   string
+	CGO_CPPFLAGS string
+	CGO_CXXFLAGS string
 	toolTags     []string
 }
 
 type cachedSourceGoConfig struct {
-	Version      int
-	GOROOT       string
-	GOVERSION    string
-	GOEXPERIMENT string
-	GOFLAGS      string
-	CGO_ENABLED  string
-	ToolTags     []string
+	sourceGoConfig
+	Version  int
+	ToolTags []string
 }
 
-const sourceGoConfigCacheVersion = 1
+const sourceGoConfigCacheVersion = 2
 
 func findUpwardFileStat(dir, filename string) string {
 	if dir == "" {
@@ -90,7 +89,7 @@ func lookPathInCommandEnv(commands commandEnv, exe string) (string, bool) {
 }
 
 func commandEnvLookup(commands commandEnv, name string) string {
-	if len(commands.environ) > 0 {
+	if commands.environ != nil {
 		return commands.lookup(name)
 	}
 	return os.Getenv(name)
@@ -114,7 +113,7 @@ func sourceGoConfigCachePath(commands commandEnv, experiment string, buildFlags 
 		fmt.Fprintf(h, "flag=%s\x00", f)
 	}
 	for _, name := range []string{
-		"GOROOT", "GOEXPERIMENT", "GOFLAGS", "CGO_ENABLED", "GOOS", "GOARCH",
+		"GOROOT", "GOEXPERIMENT", "GOFLAGS", "CGO_ENABLED", "CGO_CFLAGS", "CGO_CPPFLAGS", "CGO_CXXFLAGS", "GOOS", "GOARCH",
 		"GOTOOLCHAIN", "GOWORK", "GOENV", "GOMODCACHE", "GOPATH", "GO111MODULE",
 		"GO386", "GOAMD64", "GOARM", "GOARM64", "GOMIPS", "GOMIPS64", "GOPPC64", "GORISCV64", "GOWASM", "GOFIPS140",
 	} {
@@ -141,20 +140,15 @@ func resolveSourceGoConfig(commands commandEnv, experiment string, buildFlags ..
 					goExe += ".exe"
 				}
 				if _, err := os.Stat(filepath.Join(cached.GOROOT, "bin", goExe)); err == nil {
-					return sourceGoConfig{
-						GOROOT:       cached.GOROOT,
-						GOVERSION:    cached.GOVERSION,
-						GOEXPERIMENT: cached.GOEXPERIMENT,
-						GOFLAGS:      cached.GOFLAGS,
-						CGO_ENABLED:  cached.CGO_ENABLED,
-						toolTags:     cached.ToolTags,
-					}, nil
+					cfg := cached.sourceGoConfig
+					cfg.toolTags = cached.ToolTags
+					return cfg, nil
 				}
 			}
 		}
 	}
 	var cfg sourceGoConfig
-	cmd := commands.configure(exec.Command("go", "env", "-json", "GOROOT", "GOVERSION", "GOEXPERIMENT", "GOFLAGS", "CGO_ENABLED"))
+	cmd := commands.configure(exec.Command("go", "env", "-json", "GOROOT", "GOVERSION", "GOEXPERIMENT", "GOFLAGS", "CGO_ENABLED", "CGO_CFLAGS", "CGO_CPPFLAGS", "CGO_CXXFLAGS"))
 	output, err := cmd.Output()
 	if err != nil {
 		return cfg, sourceGoConfigError("resolve Go source configuration", err)
@@ -205,13 +199,9 @@ func resolveSourceGoConfig(commands commandEnv, experiment string, buildFlags ..
 	cfg.GOEXPERIMENT = strings.Join(experiments, ",")
 	if cachePath != "" {
 		if raw, err := json.Marshal(cachedSourceGoConfig{
-			Version:      sourceGoConfigCacheVersion,
-			GOROOT:       cfg.GOROOT,
-			GOVERSION:    cfg.GOVERSION,
-			GOEXPERIMENT: cfg.GOEXPERIMENT,
-			GOFLAGS:      cfg.GOFLAGS,
-			CGO_ENABLED:  cfg.CGO_ENABLED,
-			ToolTags:     cfg.toolTags,
+			Version:        sourceGoConfigCacheVersion,
+			sourceGoConfig: cfg,
+			ToolTags:       cfg.toolTags,
 		}); err == nil {
 			_ = writeFileAtomicBytes(cachePath, raw)
 		}
@@ -227,6 +217,9 @@ func sourceGoConfigError(action string, err error) error {
 }
 
 func (cfg sourceGoConfig) apply(environ []string) []string {
+	if cfg.CGO_ENABLED == "1" {
+		environ = withEnv(environ, "CGO_CPPFLAGS="+cfg.CGO_CPPFLAGS, "CGO_CFLAGS="+cfg.CGO_CFLAGS, "CGO_CXXFLAGS="+cfg.CGO_CXXFLAGS)
+	}
 	return withEnv(withResolvedGoToolchain(environ, cfg.GOVERSION),
 		"GOROOT="+cfg.GOROOT, "GOEXPERIMENT="+cfg.GOEXPERIMENT, "CGO_ENABLED="+cfg.CGO_ENABLED)
 }

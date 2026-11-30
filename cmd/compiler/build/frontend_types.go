@@ -42,8 +42,9 @@ type frontendTypeExport struct {
 }
 
 type frontendInlineHint struct {
-	Version  int
-	Packages []string
+	PatchImports []string `json:",omitempty"`
+	Version      int
+	Packages     []string
 	// SourceInputs identifies packages whose source types certified an existing
 	// archive after an export-only load requested a retry. Keys include dependencies.
 	SourceInputs map[string]string `json:",omitempty"`
@@ -55,6 +56,7 @@ type frontendTypeLoader struct {
 	cache          *cacheManager
 	namespace      string
 	inlineHintKey  string
+	patchImports   []string
 	forceSource    map[string]bool
 	sourceInputs   map[string]string
 	keys           map[string]string
@@ -105,6 +107,7 @@ func newFrontendTypeLoader(ctx *context, patterns []string) *frontendTypeLoader 
 	l.inlineHintKey = frontendDigest([]byte(hintInput))
 	hint := l.loadInlineHint()
 	l.sourceInputs = hint.SourceInputs
+	l.patchImports = hint.PatchImports
 	for _, id := range hint.Packages {
 		if l.forceSource == nil {
 			l.forceSource = make(map[string]bool)
@@ -143,6 +146,7 @@ func (l *frontendTypeLoader) storeInlineHint(pkgIDs []string, sourceInputs map[s
 		Version:      frontendExportVersion,
 		Packages:     sorted,
 		SourceInputs: sourceInputs,
+		PatchImports: l.patchImports,
 	})
 	if err != nil {
 		return
@@ -171,9 +175,6 @@ func (l *frontendTypeLoader) eligible(pkg *packages.Package) bool {
 }
 
 // Source keys are available before type checking, source transforms or SSA.
-// Non-overlaid files use fast stat (size + mtime) keys here because certify()
-// subsequently verifies full SHA-256 archive fingerprints before accepting any
-// opaque package.
 func (l *frontendTypeLoader) key(pkg *packages.Package, active map[string]bool) string {
 	l.mu.RLock()
 	key, ok := l.keys[pkg.ID]
@@ -193,15 +194,11 @@ func (l *frontendTypeLoader) key(pkg *packages.Package, active map[string]bool) 
 	}
 	files := append(append(append([]string{}, pkg.CompiledGoFiles...), pkg.OtherFiles...), pkg.EmbedFiles...)
 	for _, filename := range files {
-		if data, ok := l.ctx.buildConf.Overlay[filename]; ok {
-			inputs = append(inputs, filename+":ov:"+frontendDigest(data))
-			continue
-		}
-		info, err := os.Stat(filename)
+		digest, err := l.ctx.sourceDigests.hash(filename, l.ctx.buildConf.Overlay)
 		if err != nil {
 			return ""
 		}
-		inputs = append(inputs, fmt.Sprintf("%s:st:%d:%d", filename, info.Size(), info.ModTime().UnixNano()))
+		inputs = append(inputs, filename+":"+digest)
 	}
 	for name, dep := range pkg.Imports {
 		depKey := l.key(dep, active)
@@ -360,6 +357,11 @@ func (l *frontendTypeLoader) capture(pkg Package, record *frontendExport, index 
 	// full type parameters and constraints). Only the small set actually
 	// instantiated or inlined by the current root's callers is parsed from
 	// source via persisted source hints / targeted retry.
+	// Reconstruct native compilation flags and preamble includes from source
+	// before validating an archive. These facts are absent from type exports.
+	if plan := pkg.cgoPlans[pkg.Package]; plan != nil && len(plan.preambles) > 0 {
+		return
+	}
 	for _, name := range pkg.Types.Scope().Names() {
 		obj := pkg.Types.Scope().Lookup(name)
 		if v, ok := obj.(*types.Var); ok && v.Locality() != directive.LocalityNone {

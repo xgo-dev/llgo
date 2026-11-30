@@ -26,6 +26,7 @@ func TestRuntimeSourceVersionSelection(t *testing.T) {
 		{"go1.22", "int", "utf8_index.go", false},
 		{"go1.26", "int", "utf8_index.go", true},
 		{"go1.27", "uint", "utf8_index_go127.go", true},
+		{"devel go1.28-3fabb12 2026-11-30", "uint", "utf8_index_go127.go", true},
 	} {
 		t.Run(test.version, func(t *testing.T) {
 			root, goroot := runtimeSourceTestRoot(t), t.TempDir()

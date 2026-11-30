@@ -231,6 +231,11 @@ func (c *coverageBuild) instrument(
 			}
 		}
 		if needsCgo {
+			// The generated Go inputs have already been certified against external C headers.
+			// Carry that identity through cmd/go's separate coverage regeneration.
+			if i == 0 {
+				body = append(body, []byte("\n// llgo cgo inputs "+digestBytes([]byte(strings.Join(oldFiles, "\x00")))+"\n")...)
+			}
 			conf.Overlay[file] = body
 		} else {
 			addCoverageSource(p, conf, fmt.Sprint(i), body)

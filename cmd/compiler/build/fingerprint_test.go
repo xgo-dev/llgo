@@ -232,19 +232,8 @@ func TestDigestFiles(t *testing.T) {
 	if len(list) != 2 || list[0].Path != file1 || list[1].Path != file2 {
 		t.Errorf("structured list not sorted: %+v", list)
 	}
-	info1, err := os.Stat(file1)
-	if err != nil {
-		t.Fatal(err)
-	}
-	info2, err := os.Stat(file2)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if list[0].Size != info1.Size() || list[0].ModTime != info1.ModTime().UnixNano() {
-		t.Errorf("metadata mismatch for %s: %+v vs %v", file1, list[0], info1)
-	}
-	if list[1].Size != info2.Size() || list[1].ModTime != info2.ModTime().UnixNano() {
-		t.Errorf("metadata mismatch for %s: %+v vs %v", file2, list[1], info2)
+	if list[0].ContentHash != digestBytes(content1) || list[1].ContentHash != digestBytes(content2) {
+		t.Fatalf("wrong file contents: %+v", list)
 	}
 }
 
@@ -308,15 +297,11 @@ func TestDigestFilesWithOverlay(t *testing.T) {
 		t.Fatalf("expected 2 digests, got %d", len(list))
 	}
 
-	if list[0].Path != overlayFile || list[0].OverlayHash != hashOverlay || list[0].Size != int64(len(overlayContent)) || list[0].ModTime != 0 {
+	if list[0].Path != overlayFile || list[0].ContentHash != hashOverlay {
 		t.Errorf("overlay digest mismatch: %+v", list[0])
 	}
-	infoReal, err := os.Stat(realFile)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if list[1].Path != realFile || list[1].Size != infoReal.Size() || list[1].ModTime != infoReal.ModTime().UnixNano() {
-		t.Errorf("real file digest mismatch: %+v vs %v", list[1], infoReal)
+	if list[1].Path != realFile || list[1].ContentHash != digestBytes(realContent) {
+		t.Fatalf("wrong disk digest: %+v", list[1])
 	}
 }
 

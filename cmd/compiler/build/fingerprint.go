@@ -28,7 +28,9 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"sync"
 
+	"github.com/xgo-dev/llgo/cmd/compiler/clang"
 	"go.yaml.in/yaml/v3"
 )
 
@@ -194,6 +196,7 @@ type packageSection struct {
 	EmbedFiles       []embedFileDigest `yaml:"embed_files,omitempty"`
 	AltEmbedFiles    []embedFileDigest `yaml:"alt_embed_files,omitempty"`
 	OtherFiles       []fileDigest      `yaml:"other_files,omitempty"`
+	CgoLDFlags       []string          `yaml:"cgo_ldflags,omitempty"`
 	LLGoFiles        []llgoFileDigest  `yaml:"llgo_files,omitempty"`
 	RewriteVars      orderedStringMap  `yaml:"rewrite_vars,omitempty"`
 }
@@ -201,7 +204,7 @@ type packageSection struct {
 func (s *packageSection) empty() bool {
 	return s.GoVersion == "" && s.FrontendInputs == "" && len(s.DeadInits) == 0 && s.PkgPath == "" && s.PkgID == "" && len(s.GoFiles) == 0 && len(s.AltGoFiles) == 0 &&
 		len(s.EmbedFiles) == 0 && len(s.AltEmbedFiles) == 0 &&
-		len(s.OtherFiles) == 0 && len(s.LLGoFiles) == 0 && len(s.RewriteVars) == 0 && s.PthreadStackSize == 0
+		len(s.OtherFiles) == 0 && len(s.LLGoFiles) == 0 && len(s.CgoLDFlags) == 0 && len(s.RewriteVars) == 0 && s.PthreadStackSize == 0
 }
 
 // manifestBuilder builds manifest text with sorted sections.
@@ -319,37 +322,36 @@ func digestBytes(data []byte) string {
 	return hex.EncodeToString(hash[:])
 }
 
-// fileDigest represents a file with its path and metadata.
-type fileDigest struct {
-	Path        string `yaml:"path"`
-	Size        int64  `yaml:"size"`
-	ModTime     int64  `yaml:"mtime"`
-	OverlayHash string `yaml:"overlay_hash,omitempty"`
+// sourceDigests shares on-disk content hashes between type discovery and archive
+// certification for one build. Overlays belong to their caller and never enter
+// the disk map. Only digests, not file contents, are retained.
+type sourceDigests struct {
+	disk sync.Map
 }
 
-// embedFileDigest records the path and SHA-256 hash of an embedded resource.
-// Content hashes detect edits preserving the size and timestamp used by fileDigest.
-type embedFileDigest struct {
+type fileDigest struct {
 	Path        string `yaml:"path"`
 	ContentHash string `yaml:"content_hash"`
 }
 
-// digestEmbedFiles hashes embedded file contents so edits preserving size and
-// timestamps still invalidate the package cache.
+type embedFileDigest = fileDigest
+
+func (m *sourceDigests) hash(path string, overlay map[string][]byte) (string, error) {
+	if data, ok := overlay[path]; ok {
+		return digestBytes(data), nil
+	}
+	if m == nil {
+		return digestFile(path)
+	}
+	if load, ok := m.disk.Load(path); ok {
+		return load.(func() (string, error))()
+	}
+	load, _ := m.disk.LoadOrStore(path, sync.OnceValues(func() (string, error) { return digestFile(path) }))
+	return load.(func() (string, error))()
+}
+
 func digestEmbedFiles(paths []string) ([]embedFileDigest, error) {
-	if len(paths) == 0 {
-		return nil, nil
-	}
-	digests := make([]embedFileDigest, 0, len(paths))
-	for _, path := range paths {
-		hash, err := digestFile(path)
-		if err != nil {
-			return nil, fmt.Errorf("read embedded file %q: %w", path, err)
-		}
-		digests = append(digests, embedFileDigest{Path: path, ContentHash: hash})
-	}
-	sort.Slice(digests, func(i, j int) bool { return digests[i].Path < digests[j].Path })
-	return digests, nil
+	return digestFilesWithOverlay(paths, nil)
 }
 
 // llgoFileDigest records the preprocessed content and per-file flags of an
@@ -397,10 +399,7 @@ var depfileIncludeSearchEnvVars = []string{
 }
 
 func lookupPreprocessEnv(environ []string, name string) string {
-	if len(environ) == 0 {
-		return os.Getenv(name)
-	}
-	return (commandEnv{environ: environ}).lookup(name)
+	return commandEnvLookup(commandEnv{environ: environ}, name)
 }
 
 func depfileEnvIdentity(ctx *context, workDir string, environ []string, effectiveArgs []string) string {
@@ -732,13 +731,18 @@ func collectShadowingMissingPaths(searchDirs, deps []string, depContents map[str
 }
 
 func digestLLGoFileInputs(ctx *context, inputs []llgoFileInput, overlay map[string][]byte) ([]llgoFileDigest, error) {
+	return digestNativeInputs(ctx, inputs, overlay, func(input llgoFileInput) (*clang.Cmd, []string) {
+		return ctx.compilerForSource(input.path), llgoFileCompilerArgs(ctx, input.compilerArgs, input.path)
+	})
+}
+
+func digestNativeInputs(ctx *context, inputs []llgoFileInput, overlay map[string][]byte, compiler func(llgoFileInput) (*clang.Cmd, []string)) ([]llgoFileDigest, error) {
 	if len(inputs) == 0 {
 		return nil, nil
 	}
 	digests := make([]llgoFileDigest, 0, len(inputs))
 	for _, input := range inputs {
-		compilerArgs := llgoFileCompilerArgs(ctx, input.compilerArgs, input.path)
-		cmd := ctx.compilerForSource(input.path)
+		cmd, compilerArgs := compiler(input)
 		workDir := cmd.Dir
 		if workDir == "" {
 			workDir, _ = os.Getwd()
@@ -806,7 +810,7 @@ func digestLLGoFileInputs(ctx *context, inputs []llgoFileInput, overlay map[stri
 						tmpDep = ""
 						hash.Reset()
 						stderr.Reset()
-						cmd = ctx.compilerForSource(input.path)
+						cmd, _ = compiler(input)
 						cmd.Stdout = hash
 						cmd.Stderr = &stderr
 						if err := cmd.Compile(append(slices.Clone(compilerArgs), "-E", input.path)...); err != nil {
@@ -883,35 +887,19 @@ func digestFiles(paths []string) ([]fileDigest, error) {
 
 // digestFilesWithOverlay calculates digests for files, using overlay content when available.
 func digestFilesWithOverlay(paths []string, overlay map[string][]byte) ([]fileDigest, error) {
-	if len(paths) == 0 {
-		return nil, nil
-	}
+	return (*sourceDigests)(nil).files(paths, overlay)
+}
 
-	digests := make([]fileDigest, 0, len(paths))
+func (m *sourceDigests) files(paths []string, overlay map[string][]byte) ([]fileDigest, error) {
+	var digests []fileDigest
 	for _, path := range paths {
-		if content, ok := overlay[path]; ok {
-			fd := fileDigest{
-				Path:    path,
-				Size:    int64(len(content)),
-				ModTime: 0,
-			}
-			fd.OverlayHash = digestBytes(content)
-			digests = append(digests, fd)
-			continue
-		}
-		info, err := os.Stat(path)
+		hash, err := m.hash(path, overlay)
 		if err != nil {
-			return nil, fmt.Errorf("stat file %q: %w", path, err)
+			return nil, fmt.Errorf("digest %q: %w", path, err)
 		}
-		digests = append(digests, fileDigest{
-			Path:    path,
-			Size:    info.Size(),
-			ModTime: info.ModTime().UnixNano(),
-		})
+		digests = append(digests, fileDigest{Path: path, ContentHash: hash})
 	}
-
 	sort.Slice(digests, func(i, j int) bool { return digests[i].Path < digests[j].Path })
-
 	return digests, nil
 }
 

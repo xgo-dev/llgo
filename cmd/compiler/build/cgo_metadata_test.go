@@ -70,3 +70,16 @@ func TestGo126MSVCCgoMetadataCompiler(t *testing.T) {
 		})
 	}
 }
+
+func TestCgoBindingTagModes(t *testing.T) {
+	tags := []string{"goexperiment.cgobindings"}
+	for _, tc := range []struct {
+		mode string
+		tags []string
+		want bool
+	}{{"0", tags, false}, {"1", nil, false}, {"1", tags, true}, {"bindings", tags, true}} {
+		if got := cgoBindingsTag(tc.mode, tc.tags); got != tc.want {
+			t.Errorf("mode %s tags %v: got %t", tc.mode, tc.tags, got)
+		}
+	}
+}

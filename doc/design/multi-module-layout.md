@@ -184,11 +184,13 @@ builder once for each selected package in the attempt. Cached generic methods
 are matched by owner, receiver and instantiated signature. A different spelling
 of a type alias in a consumer must not cause a second frontend attempt.
 
-In an etcdctl v3.6.14 warm build, the six host `go list` invocations were
-three metadata queries and three `ReleaseTags` probes. The queries loaded
-the application, one import introduced by an LLGo patch, and the LLGo runtime
-module. Upstream go/packages v0.52.0 memoizes the probe within each Load.
-Combining compatible requests saves a probe as well as a package query.
+On warm builds of etcdctl v3.6.14 and XGo, batching known standard-library
+patch imports with the application query reduced the number of host `go list`
+invocations from six to four. These comprise two metadata queries (application
+and runtime) and their two `ReleaseTags` probes. Only imports selected by the
+current patch source enter the graph. Tests, wildcards and external package
+drivers use the ordinary discovery path. An 85-package executable without
+an extra patch query used four calls both before and after the change.
 Persisting a discovery result across builds would require tracking directory
 membership, overlays, embed matches, workspace selection and the toolchain.
 
@@ -214,6 +216,9 @@ Count these by package ID within a logical build, keeping test variants
 distinct and including any retries. Verify the executable from each edit.
 Record separate untraced runs for end-to-end timing.
 
+Native preprocessing, generated Go metadata, and experimental Go 1.28 bindings
+have separate cache and ABI contracts. See [cgo and LLGoFiles](cgo-and-llgofiles.md).
+
 ### Remaining migration and performance work
 
 - **Source SSA and compiler policy.** Receiver dereference proofs, fresh append
@@ -228,7 +233,10 @@ Record separate untraced runs for end-to-end timing.
   the returned packages by ID and reuses already parsed patch import lists.
   LLGo uses the configured package parallelism for type checking ready packages,
   reading frontend records, hashing local inputs, building selected SSA bodies
-  and isolated lowering. The record loader reserves one worker for type indexing
+  and isolated lowering. Source content digests are shared across the type
+  and archive keys for the invocation. Frontend record keys process the graph
+  once, treating a cycle through alternate implementations as one component.
+  The record loader reserves one worker for type indexing
   when possible. These bounds apply per build; external Go commands have their
   own scheduling. Cross-build discovery caching also needs invalidation for new
   files in previously scanned directories, embeds and workspace selection.
@@ -269,8 +277,12 @@ and construct SSA before the archive is published.
 
 The entry object is generated separately from package archives. Its inputs
 include initialization order, ABI and export wrappers, runtime and PCLN
-records, target and debugger options. A future entry cache must validate those
-inputs and account for the auxiliary IR needed for embedded PCLN finalization.
+records, target and debugger options. Native in-memory emission keys the
+entry object by the emitted module bitcode, target machine settings, LTO mode
+and toolchain identity. Hits reuse its object while PCLN finalization still
+has access to the module. The native main archive uses a content-addressed
+link input path. Forced rebuilds, IR dumps/checks and module hooks preserve
+the original emission path.
 Caching an unchanged final executable also requires validating ordered linker
 inputs, external libraries and SDK resolution, flags and linker identity, and
 restoring the selected debug/PCLN artifacts together.
@@ -310,9 +322,10 @@ A separate native non-LTO trial captured all 126 LLD inputs using
 the entry object byte-identical. A subsequent no-op build produced identical
 input bytes but a different Mach-O binary. Its debug map contained the random
 temporary path of the main archive. Replaying the same LLD inputs with stable
-entry and archive paths produced identical binaries twice. This gives a test
-case for an entry cache and for preserving debugger inputs when caching a
-final image. Runtime output was checked in each replay.
+entry and archive paths produced identical binaries twice. After implementing
+stable archive paths and entry-object reuse, two ordinary no-op LLGo builds
+of the same executable produced identical Mach-O hashes and left the cached
+link inputs' mtimes unchanged. Each resulting executable ran successfully.
 
 - [LLVM ThinLTO caching](https://clang.llvm.org/docs/ThinLTO.html#incremental)
 - [LLVM 22 COFF linker options](https://github.com/llvm/llvm-project/blob/llvmorg-22.1.8/lld/COFF/Options.td#L215-L217)

@@ -257,19 +257,23 @@ func LoadExWithSourceOverlay(dedup Deduper, sizes func(sizes types.Sizes, compil
 // LoadExWithPreloadedMetadata finishes loading packages whose metadata was
 // already fetched with LoadMetadata using MetadataConfig(dedup, cfg).
 func LoadExWithPreloadedMetadata(dedup Deduper, sizes func(sizes types.Sizes, compiler, arch string) types.Sizes, cfg *Config, goVersion string, sourceOverlay map[string][]byte, initial []*Package) ([]*Package, error) {
+	return finishMetadataLoad(dedup, sizes, cfg, goVersion, sourceOverlay, initial, LoadMetadata)
+}
+
+func finishMetadataLoad(dedup Deduper, sizes func(types.Sizes, string, string) types.Sizes, cfg *Config, goVersion string, sourceOverlay map[string][]byte, initial []*Package, load func(*Config, ...string) ([]*Package, error)) ([]*Package, error) {
 	var origMode LoadMode
 	if cfg != nil {
 		origMode = cfg.Mode
 	}
 	driverCfg := MetadataConfig(dedup, cfg)
-	if dedup != nil && dedup.prepare != nil {
-		if err := dedup.prepare(initial, &driverCfg); err != nil {
+	if dedup != nil && len(dedup.llgoFiles) != 0 {
+		if err := loadLLGoFileImports(initial, &driverCfg, dedup.llgoFiles, sourceOverlay, load); err != nil {
 			return nil, err
 		}
 	}
 
-	if dedup != nil && len(dedup.llgoFiles) != 0 {
-		if err := loadLLGoFileImports(initial, &driverCfg, dedup.llgoFiles, sourceOverlay, LoadMetadata); err != nil {
+	if dedup != nil && dedup.prepare != nil {
+		if err := dedup.prepare(initial, &driverCfg); err != nil {
 			return nil, err
 		}
 	}
