@@ -121,8 +121,8 @@ func TestSIMDMapKeyComparability(t *testing.T) {
 		t.Skip("this toolchain supports comparable vectors")
 	}
 	defer func() {
-		if recover() == nil {
-			t.Fatal("reflect.MapOf accepted an incomparable key", key)
+		if got, want := recover(), "reflect.MapOf: invalid key type "+key.String(); got != want {
+			t.Fatalf("reflect.MapOf panic = %v, want %q", got, want)
 		}
 	}()
 	reflect.MapOf(key, reflect.TypeFor[int]())
