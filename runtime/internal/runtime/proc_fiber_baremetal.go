@@ -319,6 +319,42 @@ func swapToBaremetalG(gp *g) {
 	baremetalSched.m.curg = &baremetalSched.systemG
 }
 
+// FiberStackAllocHook / FiberStackFreeHook let a target supply fiber stacks
+// from a dedicated arena instead of the collector heap. Stacks are the
+// largest single request a baremetal program makes (one per goroutine, the
+// build's goroutine stack size); on a small or fragmented heap that request
+// can fail even with plenty of free bytes scattered around. A hook that
+// returns nil for an allocation (or false for a release) falls back to the
+// heap paths below.
+// newprocCount counts goroutine creations (diagnostics; read through
+// NewprocCount).
+var newprocCount uintptr
+
+// NewprocCount reports how many goroutines the program has created.
+func NewprocCount() uintptr { return newprocCount }
+
+var FiberStackAllocHook func(size uintptr) unsafe.Pointer
+var FiberStackFreeHook func(stack unsafe.Pointer) bool
+
+// allocFiberStack serves a fiber stack through the target hook when one is
+// installed, otherwise from the collector heap.
+func allocFiberStack(size uintptr) unsafe.Pointer {
+	if FiberStackAllocHook != nil {
+		if p := FiberStackAllocHook(size); p != nil {
+			return p
+		}
+	}
+	return AllocRoot(size)
+}
+
+// freeFiberStack releases a fiber stack to whichever allocator served it.
+func freeFiberStack(stack unsafe.Pointer) {
+	if FiberStackFreeHook != nil && FiberStackFreeHook(stack) {
+		return
+	}
+	FreeRoot(stack)
+}
+
 // initBaremetalFiber allocates gp's fiber stack and writes the initial swap
 // frame so the first fiberSwap enters entry with arg in a0.
 func initBaremetalFiber(gp *g, entry unsafe.Pointer, arg unsafe.Pointer, stackSize uintptr) bool {
@@ -332,7 +368,7 @@ func initBaremetalFiber(gp *g, entry unsafe.Pointer, arg unsafe.Pointer, stackSi
 	if stackSize < fiberMinStackSize {
 		stackSize = fiberMinStackSize
 	}
-	stack := AllocRoot(stackSize)
+	stack := allocFiberStack(stackSize)
 	if stack == nil {
 		return false
 	}
@@ -368,7 +404,7 @@ func freeBaremetalFiber(gp *g) {
 	baremetalSched.m.curg = &baremetalSched.systemG
 	stack := unsafe.Pointer(fc.stackLo)
 	fc.sp, fc.stackLo, fc.stackHi = 0, 0, 0
-	FreeRoot(stack)
+	freeFiberStack(stack)
 	freeRuntimeContext(ctx)
 }
 
@@ -403,6 +439,7 @@ func baremetalMainStart(arg unsafe.Pointer) unsafe.Pointer {
 }
 
 func newprocBackend(fn goroutineFunc, arg unsafe.Pointer, stackSize uintptr, callergp *g) {
+	newprocCount++
 	gp := newproc1(fn, arg, callergp)
 	if !initBaremetalFiber(gp, fiberGStartAddr(), unsafe.Pointer(gp), stackSize) {
 		releaseG()

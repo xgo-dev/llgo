@@ -48,6 +48,14 @@ PROVIDE ( USB_SERIAL_JTAG = 0x60043000 );
  * roots - see runtime/internal/runtime/z_gcroots_esp32c3flash.go. The band
  * starts just above this target's stack top (.stack at 0x3fcca710) and
  * covers the ROM's slot area. */
+/* Fiber stack arena: the free SRAM between this target's stack top and the
+ * ROM slot band (see the band note below). Goroutine stacks are served from
+ * here so the largest single allocation a wifi task creation makes never
+ * depends on heap contiguity. Live stacks are GC roots through the fiber
+ * scheduler's StackRootsHook; free slots stay out of every scan. */
+PROVIDE ( _fiber_stack_pool_start = 0x3fcce720 );
+PROVIDE ( _fiber_stack_pool_end = 0x3fcdf400 );
+
 PROVIDE ( _rom_slot_band_start = 0x3fcce720 );
 PROVIDE ( _rom_slot_band_end = 0x3fce0000 );
 
