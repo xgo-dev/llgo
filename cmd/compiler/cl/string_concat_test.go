@@ -408,9 +408,13 @@ func separated(a, b, c string) string {
 	// It must retain a GC root slot across poll().
 	checks := `CHECK: @"concatroots.separated$gcmap" = {{.*}}{ i32 4, i32 0 }
 CHECK-LABEL: @concatroots.separated(
-CHECK: %4 = alloca { { ptr, i32 }, { ptr, i32 }, [4 x { ptr, i32 }] }
-CHECK: call [[STR:%".*String"]] @"github.com/xgo-dev/llgo/runtime/internal/runtime.StringCatBuffer"
-CHECK: store i64 {{%.*}}, ptr %10
+CHECK: [[FRAME:%.*]] = alloca { ptr, ptr, [4 x ptr] }
+CHECK: [[ROOTS:%.*]] = getelementptr inbounds nuw { ptr, ptr, [4 x ptr] }, ptr [[FRAME]], i32 0, i32 2
+CHECK: [[SLOT:%.*]] = getelementptr inbounds [4 x ptr], ptr [[ROOTS]], i32 0, i32 3
+CHECK: [[FIRST:%.*]] = call [[STR:%".*String"]] @"github.com/xgo-dev/llgo/runtime/internal/runtime.StringCatBuffer"
+CHECK: [[DATA:%.*]] = extractvalue [[STR]] [[FIRST]], 0
+CHECK: [[PTR:%.*]] = extractvalue { ptr, i32 } [[DATA]], 0
+CHECK: store ptr [[PTR]], ptr [[SLOT]]
 CHECK: call void @concatroots.poll()
 `
 	path := filepath.Join(t.TempDir(), "separated.check")
