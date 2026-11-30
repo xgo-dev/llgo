@@ -259,7 +259,10 @@ func freeSem(h uintptr) {
 func semTake(h uintptr, tickMs uint32) (ok bool) {
 	cSpNote()
 	if h > 3 {
-		println("wifi-raw: take h=", int(h), "tick=", int(tickMs))
+		blkMu.Lock()
+		owner := semOwner[h]
+		blkMu.Unlock()
+		println("wifi-raw: take h=", int(h), "tick=", int(tickMs), "owner=", int(owner))
 		defer func() { println("wifi-raw: take h=", int(h), "ret=", ok) }()
 	}
 	blkEnter("sem")

@@ -882,10 +882,6 @@ void llgo_wifi_exc_selftest(void) {
 
 int llgo_wifi_scan_start(uint32_t channel, int32_t show_hidden, int32_t block) {
     {
-        extern void llgo_osal_intc_vendor_sync(void);
-        llgo_osal_intc_vendor_sync();
-    }
-    {
         char dbg[48];
         extern void llgo_osal_mtvec_reinstall(void);
         llgo_osal_mtvec_reinstall(); /* the ROM intc helpers re-point it */

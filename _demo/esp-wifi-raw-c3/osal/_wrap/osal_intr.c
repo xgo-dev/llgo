@@ -196,6 +196,7 @@ __attribute__((used)) void llgo_osal_trap_dispatch(uint32_t mcause) {
             llgo_osal_isr_nest++; /* _is_from_isr true for the handler body */
             e.fn(e.arg);
             llgo_osal_isr_nest--;
+
         } else {
             /* Spurious or unhandled: make the state register-visible. */
             llgo_osal_yield_from_isr_count += 0x10000;
@@ -303,6 +304,16 @@ __attribute__((used)) void llgo_osal_nullcall_report(uintptr_t sp) {
     }
 }
 
+/* CPU_INT_THRESH: the vendor firmware runs it at 1 (measured on the
+ * pinned-IDF control build mid-flow); our baremetal boot leaves it at 0,
+ * and with the threshold open the wifi line storms - sync once here, at
+ * IntrInit, before any wifi interrupt can matter. Rewriting the matrix or
+ * the threshold while the stack is live makes the emu re-evaluate the line
+ * mid-flow, which reads as a spurious FIQ with nothing to ack. */
+static void osal_intr_set_thresh(void) {
+    OSAL_REG32(OSAL_THRESH_REG) = 1u;
+}
+
 /* mtvec slot table: one "j llgo_osal_trap_entry" per slot, in .bss. The
  * emu's core forces mtvec into vectored mode (reads come back base|1), so
  * line N enters at table+4*N - every slot holds the same jump into the
@@ -375,6 +386,7 @@ void llgo_osal_mtvec_pin_pub(void) {
  * Called once before any WiFi init (Go side), after which the matrix and
  * handler table drive the blob's interrupt setup. */
 void llgo_osal_intr_init(void) {
+    osal_intr_set_thresh();
     s_osal_intr_ready = true;
     /* Save the device boot trap BEFORE replacing mtvec: every exception the
      * OSAL entry sees chains to it (the EBREAK exit path lives there). */
@@ -425,19 +437,19 @@ void llgo_osal_set_isr(int32_t n, void *f, void *arg) {
     s_osal_handlers[n - OSAL_INT_OFFSET].arg = arg;
 }
 
-/* Vendor INTC ground truth, measured on the pinned-IDF control build at the
- * same point of the gate flow (gdb): the interrupt matrix maps sources
- * WIFI_PWR(2), WIFI_BB(3), BT_MAC(4), BT_BB(5), BT_BB_NMI(6) and RWBLE(8)
- * to CPU line 1, leaves WIFI_MAC (source 0) UNMAPPED - the MAC work arrives
- * through the bundled line-1 sources, not through its own source - and runs
- * CPU_INT_THRESH at 1. Our baremetal boot ends up with a stray src0->line2
- * write (done somewhere between start and scan) plus a zero threshold, and
- * then line 1 storms ~2.4M traps: no handler clears what actually asserts.
- * Sync the whole matrix to the vendor shape before the first command that
- * depends on it. */
+/* Vendor INTC ground truth, read on the pinned-IDF control build at the
+ * same point of the gate flow (gdb, map base 0x600C2000 - the first dump
+ * pass read the +0x110 EIP_STATUS window by mistake and briefly unmapped
+ * the MAC here): WIFI_MAC(0) and WIFI_PWR(2) both route to CPU line 1,
+ * every other source stays unmapped, CPU_INT_THRESH sits at 1 and line 1
+ * runs at priority 1. The baremetal boot leaves a zero threshold behind
+ * (INTC line 1 then fires with no working priority gate and storms ~2.4M
+ * traps per run), so sync the matrix to the vendor shape before the first
+ * command that depends on it. */
 void llgo_osal_intc_vendor_sync(void) {
     static const uint8_t vendor_lines[9] = {
-        0 /* WIFI_MAC: unmapped */, 0, 1, 1, 1, 1, 1, 0, 1,
+        1 /* WIFI_MAC -> line 1 */, 0, 1 /* WIFI_PWR -> line 1 */,
+        0, 0, 0, 0, 0, 0,
     };
     for (uint32_t src = 0; src < 9; src++) {
         intr_matrix_set(0, src, vendor_lines[src]);
