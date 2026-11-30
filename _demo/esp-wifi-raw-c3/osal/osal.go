@@ -91,6 +91,9 @@ import (
 // (_task_ms_to_tick is the identity map).
 const timeBlocking = uint32(0xffffffff)
 
+//go:linkname rtNewprocCount github.com/xgo-dev/llgo/runtime/internal/runtime.NewprocCount
+func rtNewprocCount() uintptr
+
 // cfatal reports an unrecoverable OSAL invariant violation and hangs with
 // the message on the console (the emu/serial capture shows it). A hang, not
 // a silent continue: every current caller is a "this would deadlock or
@@ -888,6 +891,23 @@ var cAllocMax uint32
 //go:linkname cAllocBytes C.llgo_osal_alloc_bytes
 var cAllocBytes uint32
 
+// AllocRing prints the tail of the wifi allocator ring (RA, size, result)
+// without the table dumps BlkStats carries - used to identify the requester
+// behind a failing large allocation.
+func AllocRing() {
+	n := int(cAllocRingN)
+	if n > 16 {
+		n = 16
+	}
+	start := int(cAllocRingN) - n
+	println("wifi-raw: allocring n=", int(cAllocRingN), "fail=", int(cAllocFail))
+	for i := 0; i < n; i++ {
+		e := cAllocRing[(start+i)%64]
+		println("wifi-raw:  a[", start+i, "] ra=0x", int(e[0]),
+			" size=", int(e[1]), " ret=0x", int(e[2]))
+	}
+}
+
 func BlkStats() {
 	WdevProbe()
 	cMtvecPin()
@@ -1137,7 +1157,8 @@ func timerService() {
 			timerLastDump = now
 			println("wifi-raw: periodic fires=", timerFireCount,
 				"max_late_us=", int64(timerMaxLate/time.Microsecond),
-				"evposts=", int(evPostCount))
+				"evposts=", int(evPostCount),
+				"newprocs=", int(rtNewprocCount()))
 			CoexistFuncsDump()
 			// Stalled-arm alarm: an armed timer whose deadline is >50 ms past
 			// means the state machine that armed it is waiting for a callback

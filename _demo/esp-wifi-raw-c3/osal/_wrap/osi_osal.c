@@ -159,6 +159,8 @@ typedef struct {
 static osal_isr_ring_t *s_isr_rings[OSAL_ISR_RING_MAX];
 
 /* Task-side helpers shared with queue_recv (called from Go via linkname). */
+static void alloc_big_trace(const char *tag, size_t size, void *ra);
+
 /* Diagnostic: total ISR-staged posts since boot (timing-window forensics;
  * a bare increment, no locks/logs, negligible perturbation). */
 volatile uint32_t llgo_osal_isr_put_count;
@@ -619,6 +621,13 @@ volatile uint32_t llgo_osal_alloc_fail;
 volatile uint32_t llgo_osal_alloc_max;
 
 void *llgo_osal_malloc(size_t size) {
+    if (size >= 2048) {
+        char b[48];
+        int n = snprintf(b, sizeof b, "wifi-raw: BIG _malloc %u ra=%x\n",
+                         (unsigned)size,
+                         (unsigned)(uintptr_t)__builtin_return_address(0));
+        write(1, b, (size_t)n);
+    }
     void *p = malloc(size);
     llgo_osal_alloc_count++;
     if ((uint32_t)size > llgo_osal_alloc_max) llgo_osal_alloc_max = (uint32_t)size;
@@ -795,6 +804,13 @@ static int mi_ring_find(uint32_t q) {
     return -1;
 }
 void *llgo_osal_malloc_internal(size_t size) {
+    if (size >= 2048) {
+        char b[48];
+        int n = snprintf(b, sizeof b, "wifi-raw: BIG _malloc_internal %u ra=%x\n",
+                         (unsigned)size,
+                         (unsigned)(uintptr_t)__builtin_return_address(0));
+        write(1, b, (size_t)n);
+    }
     void *base = malloc(size + LLGO_OSAL_MINTERNAL_PREFIX);
     void *ret = base ? (void *)((uintptr_t)base + LLGO_OSAL_MINTERNAL_PREFIX) : NULL;
     alloc_ring_note((uint32_t)(uintptr_t)__builtin_return_address(0), (uint32_t)size, ret);
@@ -805,6 +821,7 @@ void *llgo_osal_malloc_internal(size_t size) {
     return ret;
 }
 void *llgo_osal_realloc_internal(void *p, size_t size) {
+    alloc_big_trace("_realloc_internal", size, __builtin_return_address(0));
     if (p != 0) {
         int i = mi_ring_find((uint32_t)(uintptr_t)p);
         if (i >= 0) {
@@ -819,8 +836,12 @@ void *llgo_osal_realloc_internal(void *p, size_t size) {
     }
     return realloc(p, size);
 }
-void *llgo_osal_calloc_internal(size_t n, size_t size) { return calloc(n, size); }
+void *llgo_osal_calloc_internal(size_t n, size_t size) {
+    alloc_big_trace("_calloc_internal", n * size, __builtin_return_address(0));
+    return calloc(n, size);
+}
 void *llgo_osal_zalloc_internal(size_t size) {
+    alloc_big_trace("_zalloc_internal", size, __builtin_return_address(0));
     void *p = calloc(1, size);
     alloc_ring_note((uint32_t)(uintptr_t)__builtin_return_address(0), (uint32_t)size, p);
     llgo_osal_alloc_count++;
@@ -828,14 +849,44 @@ void *llgo_osal_zalloc_internal(size_t size) {
     if (p == 0) llgo_osal_alloc_fail++;
     return p;
 }
+/* Bring-up trace: name the requester of any large allocation (the C3
+ * 250 KiB heap fragments under the wifi frame churn; the last line before
+ * an OOM abort identifies the caller whose request did not fit). */
+static void alloc_big_trace(const char *tag, size_t size, void *ra) {
+    if (size < 2048) {
+        return;
+    }
+    char b[64];
+    int n = snprintf(b, sizeof b, "wifi-raw: BIG %s %u ra=%x\n", tag,
+                     (unsigned)size, (unsigned)(uintptr_t)ra);
+    write(1, b, (size_t)n);
+}
+
 void *llgo_osal_wifi_malloc(size_t size) {
+    if (size >= 4096) {
+        /* Bring-up trace: the requester of a large allocation (the C3
+         * 250 KiB heap fragments under the frame churn, so an OOM names
+         * the RA right before the abort). */
+        char b[48];
+        int n = snprintf(b, sizeof b, "wifi-raw: BIG malloc %u ra=%x\n",
+                         (unsigned)size,
+                         (unsigned)(uintptr_t)__builtin_return_address(0));
+        write(1, b, (size_t)n);
+    }
     void *p = malloc(size);
     alloc_ring_note((uint32_t)(uintptr_t)__builtin_return_address(0), (uint32_t)size, p);
     return p;
 }
-void *llgo_osal_wifi_realloc(void *p, size_t size) { return realloc(p, size); }
-void *llgo_osal_wifi_calloc(size_t n, size_t size) { return calloc(n, size); }
+void *llgo_osal_wifi_realloc(void *p, size_t size) {
+    alloc_big_trace("_wifi_realloc", size, __builtin_return_address(0));
+    return realloc(p, size);
+}
+void *llgo_osal_wifi_calloc(size_t n, size_t size) {
+    alloc_big_trace("_wifi_calloc", n * size, __builtin_return_address(0));
+    return calloc(n, size);
+}
 void *llgo_osal_wifi_zalloc(size_t size) {
+    alloc_big_trace("_wifi_zalloc", size, __builtin_return_address(0));
     void *p = calloc(1, size);
     llgo_osal_alloc_count++;
     if (p == 0) llgo_osal_alloc_fail++;

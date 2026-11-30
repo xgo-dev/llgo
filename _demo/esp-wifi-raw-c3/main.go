@@ -145,5 +145,45 @@ func main() {
 	}
 	osal.Pl("wifi-raw-c3: GATE W3 OK\n")
 
-	osal.Pl("wifi-raw-c3: done (W1-W3 probe)\n")
+	// W4: connect to the emu's user-net AP and lease an address over the pp
+	// data plane. The S31 demo's gate4 shape: the blob carries no
+	// supplicant, so the emu AP runs open auth (run-emu.sh EMU_WIFI_OPEN=1)
+	// and an empty password associates; DHCP then ships Ethernet frames
+	// through esp_wifi_internal_tx (the blob has no TCP/IP of its own).
+	osal.Pl("wifi-raw-c3: gate W4 connect\n")
+	osal.AllocRing()
+	osal.WifiSetSTAConfig("myssid", "")
+	if rc := osal.WifiConnect(); rc != 0 {
+		osal.Pl("wifi-raw-c3: GATE W4 FAIL connect rc=" + i32s(rc) + "\n")
+		return
+	}
+	if _, ok := waitEvent(osal.EvStaConnected, 90*time.Second); !ok {
+		osal.CnxStateDump()
+		osal.EventHistogram()
+		hits, args := osal.TxHits()
+		osal.Pl("wifi-raw-c3: txcb hits=" + i32s(int32(hits)) + "\n")
+		tbl := osal.CbtableProbe()
+		osal.Pl("wifi-raw-c3: cbtbl base=" + i32s(int32(tbl[0])) + " rx=" + i32s(int32(tbl[1])) + " tx=" + i32s(int32(tbl[2])) + "\n")
+		rom := osal.RomProbe()
+		osal.Pl("wifi-raw-c3: romprobe tx=" + i32s(int32(rom[0])) + " recyc=" + i32s(int32(rom[1])) + " rxcore=" + i32s(int32(rom[2])) + " ppreg=" + i32s(int32(rom[3])) + "\n")
+		osal.Pl("wifi-raw-c3: GATE W4 FAIL no STA_CONNECTED\n")
+		return
+	}
+	osal.Pl("wifi-raw-c3: GATE W4 OK (association)\n")
+
+	osal.RxRegister()
+	osal.TxRegister()
+	mac, _ := osal.WifiGetMac(osal.IF_STA)
+	ip, ok := osal.DhcpRequest(mac, 6)
+	if !ok {
+		osal.CnxStateDump()
+		osal.TimerStats()
+		osal.Pl("wifi-raw-c3: GATE W4 FAIL no dhcp lease\n")
+		return
+	}
+	osal.Pl("wifi-raw-c3: GATE W4 OK (dhcp ip=" +
+		i32s(int32(ip[0])) + "." + i32s(int32(ip[1])) + "." +
+		i32s(int32(ip[2])) + "." + i32s(int32(ip[3])) + ")\n")
+
+	osal.Pl("wifi-raw-c3: done (W1-W4 probe)\n")
 }

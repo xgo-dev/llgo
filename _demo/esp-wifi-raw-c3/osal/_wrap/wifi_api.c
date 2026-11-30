@@ -735,13 +735,13 @@ void llgo_wifi_cnx_state_dump(void) {
         n += snprintf(b + n, sizeof b - (size_t)n, "\n");
         write(1, b, (size_t)n);
     }
-    n = snprintf(b, sizeof b, "wifi-raw: CNXDUMP scanflags=%08x sub140=%02x suba4=%08x",
-                 *(uint32_t *)(void *)0x2f005138,
-                 *(uint8_t *)(void *)(0x2f0261dc + 0x140),
-                 *(uint32_t *)(void *)(0x2f0261dc + 0xa4));
-    n += snprintf(b + n, sizeof b - (size_t)n, " act684=%02x pas67c=%02x s0+74=%08x\n",
-                  *(uint8_t *)(void *)0x2f001684, *(uint8_t *)(void *)0x2f00167c,
-                  *(uint32_t *)(void *)(base + 0x74));
+    /* g_ic+0xbbc is the scan-table flag word (struct-relative, so it applies
+     * on every chip); the S31 dump also read three absolute literals from the
+     * S31 heap - dropped here, they have no C3 counterpart and read as an
+     * access fault when dereferenced. */
+    n = snprintf(b, sizeof b, "wifi-raw: CNXDUMP scanflags=%08x s0+74=%08x\n",
+                 *(uint32_t *)(void *)(base + 0xbbc),
+                 *(uint32_t *)(void *)(base + 0x74));
     write(1, b, (size_t)n);
     {
         /* wifi_connect_process branch inputs: the connect command struct
