@@ -511,6 +511,10 @@ func TestXToolsPackageParityGuards(t *testing.T) {
 				"field:Package.SkipAll":          true,
 				"field:Package.Skips":            true,
 				"field:Program.Target":           true,
+				// Programs may configure the representation of constant byte initializers.
+				"const:DefaultStaticByteArrayMin":      true,
+				"method:Program.SetStaticByteArrayMin": true,
+
 				// Verified LLGo-specific semantic types, constants, and methods:
 				"type:CallKind":                       true,
 				"type:Intrinsic":                      true,
