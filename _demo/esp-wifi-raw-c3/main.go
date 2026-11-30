@@ -161,7 +161,8 @@ func main() {
 		osal.CnxStateDump()
 		osal.EventHistogram()
 		hits, args := osal.TxHits()
-		osal.Pl("wifi-raw-c3: txcb hits=" + i32s(int32(hits)) + "\n")
+		osal.Pl("wifi-raw-c3: txcb hits=" + i32s(int32(hits)) +
+			" arg0=" + i32s(int32(args[0])) + " arg1=" + i32s(int32(args[1])) + "\n")
 		tbl := osal.CbtableProbe()
 		osal.Pl("wifi-raw-c3: cbtbl base=" + i32s(int32(tbl[0])) + " rx=" + i32s(int32(tbl[1])) + " tx=" + i32s(int32(tbl[2])) + "\n")
 		rom := osal.RomProbe()
