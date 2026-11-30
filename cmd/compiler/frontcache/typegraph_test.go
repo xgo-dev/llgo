@@ -425,6 +425,44 @@ func WrapLocal(w a.Writer) a.Writer {
 	}
 }
 
+func TestGenericMethodIdentityAcrossTypeAliases(t *testing.T) {
+	ids := func(arg, method string) [2]string {
+		t.Helper()
+		prog, pkg, index := fixture(t, `package p
+type Char = int8
+type Other int8
+type Box[T any] struct{}
+func (Box[T]) M() int { return 0 }
+func (Box[T]) N() int { return 0 }
+var Selected *Box[*`+arg+`]
+`, true)
+		ptr := pkg.Pkg.Scope().Lookup("Selected").Type().(*types.Pointer)
+		var result [2]string
+		for i, recv := range []types.Type{ptr, ptr.Elem()} {
+			fn := prog.MethodValue(types.NewMethodSet(recv).Lookup(pkg.Pkg, method))
+			want := []string{"wrapper for ", "instance of "}[i]
+			if !strings.HasPrefix(fn.Synthetic, want) {
+				t.Fatalf("method on %v: got %q, want prefix %q", recv, fn.Synthetic, want)
+			}
+			result[i] = FunctionID(fn, index)
+		}
+		return result
+	}
+	want := ids("int8", "M")
+	if got := ids("Char", "M"); got != want {
+		t.Fatalf("same receiver with aliased argument has different method identities:\n%q\n%q", want, got)
+	}
+	otherArg, otherMethod := ids("Other", "M"), ids("int8", "N")
+	if want[0] == want[1] {
+		t.Fatal("wrapper and declared method collide")
+	}
+	for i := range want {
+		if otherArg[i] == want[i] || otherMethod[i] == want[i] {
+			t.Fatalf("different named argument or method collided with %q", want[i])
+		}
+	}
+}
+
 type staticImporter map[string]*types.Package
 
 func (m staticImporter) Import(path string) (*types.Package, error) {

@@ -5,9 +5,10 @@ package frontcache
 
 import (
 	"fmt"
+	"strings"
+
 	"github.com/xgo-dev/llgo/ssa"
 	"github.com/xgo-dev/llgo/types"
-	"strings"
 )
 
 func Owner(fn *ssa.Function) *types.Package {
@@ -35,17 +36,19 @@ func Owner(fn *ssa.Function) *types.Package {
 }
 
 func receiverPkg(typ types.Type) *types.Package {
-	if typ == nil {
-		return nil
+	if named := namedReceiver(typ); named != nil && named.Obj() != nil {
+		return named.Obj().Pkg()
 	}
+	return nil
+}
+
+func namedReceiver(typ types.Type) *types.Named {
 	typ = types.Unalias(typ)
 	if ptr, ok := typ.(*types.Pointer); ok {
 		typ = types.Unalias(ptr.Elem())
 	}
-	if named, ok := typ.(*types.Named); ok && named.Obj() != nil {
-		return named.Obj().Pkg()
-	}
-	return nil
+	named, _ := typ.(*types.Named)
+	return named
 }
 
 func FunctionID(fn *ssa.Function, typs *Types) string {
@@ -55,6 +58,9 @@ func FunctionID(fn *ssa.Function, typs *Types) string {
 	synthetic := fn.Synthetic
 	if synthetic == "from type information" {
 		synthetic = ""
+	}
+	if id := instantiatedMethodID(fn, typs); id != "" {
+		return id
 	}
 	pos := ""
 	if localKey := localReceiverKey(fn, synthetic, typs); localKey != "" {
@@ -68,6 +74,40 @@ func FunctionID(fn *ssa.Function, typs *Types) string {
 	}
 	return fmt.Sprintf("%q|%q|%q|%q|%q", typs.PackageID(Owner(fn)), fn.String(),
 		typs.Key(fn.Signature), synthetic, pos)
+}
+
+// Printed names can keep different alias spellings for the same receiver when
+// SSA methods are materialized from source and from exported declarations.
+func instantiatedMethodID(fn *ssa.Function, typs *Types) string {
+	if fn.Signature == nil || fn.Signature.Recv() == nil {
+		return ""
+	}
+	var kind string
+	switch {
+	case strings.HasPrefix(fn.Synthetic, "wrapper for "):
+		kind = "wrapper"
+	case strings.HasPrefix(fn.Synthetic, "instance of "):
+		kind = "instance"
+	case strings.HasPrefix(fn.Synthetic, "instantiation wrapper of "):
+		kind = "instantiation-wrapper"
+	default:
+		return ""
+	}
+	recv := fn.Signature.Recv().Type()
+	named := namedReceiver(recv)
+	method, _ := fn.Object().(*types.Func)
+	if method == nil || named == nil || named.TypeArgs().Len() == 0 || hasTypeParam(recv) {
+		return ""
+	}
+	var args []string
+	for _, t := range fn.TypeArgs() {
+		if hasTypeParam(t) {
+			return ""
+		}
+		args = append(args, typs.Key(t))
+	}
+	return fmt.Sprintf("%s|%q|%q|%q|%q|%q|%q|%q", kind, typs.PackageID(Owner(fn)), typs.Key(recv),
+		typs.PackageID(method.Pkg()), method.Name(), typs.Key(method.Signature().Recv().Type()), args, typs.Key(fn.Signature))
 }
 
 func localReceiverKey(fn *ssa.Function, synthetic string, typs *Types) string {
