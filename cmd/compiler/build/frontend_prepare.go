@@ -547,6 +547,39 @@ func (f *frontendCache) certify() error {
 // capture freezes package contracts before LLVM lowering mutates patch scopes.
 func (f *frontendCache) capture(result *goescape.Result) {
 	f.captureProgram()
+	// RuntimeTypes computes reflection reachability for the entire Program.
+	// Partition it and the function inventory once before emitting each archive.
+	functions := make(map[Package][]*ssa.Function)
+	groupFunc := func(fn *ssa.Function) {
+		owner := f.owners[f.functionPackage(fn)]
+		if owner != nil && owner.frontendOpaque == nil && !f.uncacheable[owner] {
+			functions[owner] = append(functions[owner], fn)
+		}
+	}
+	for _, fn := range f.functions {
+		if !frontendInstance(fn) {
+			groupFunc(fn)
+		}
+	}
+	for fn := range f.instances {
+		groupFunc(fn)
+	}
+	owners := make(map[*types.Package]Package, len(f.owners))
+	for ssaPkg, owner := range f.owners {
+		if ssaPkg != nil && owner.frontendOpaque == nil && !f.uncacheable[owner] {
+			owners[ssaPkg.Pkg] = owner
+		}
+	}
+	runtimeTypes := make(map[Package][]types.Type)
+	if len(owners) > 0 {
+		for _, typ := range f.ctx.progSSA.RuntimeTypes() {
+			if named, ok := derefFrontendType(typ).(*types.Named); ok {
+				if owner := owners[named.Obj().Pkg()]; owner != nil {
+					runtimeTypes[owner] = append(runtimeTypes[owner], typ)
+				}
+			}
+		}
+	}
 	var sourceInputs map[string]string
 	for _, pkg := range f.orderedPackages() {
 		if pkg.frontendOpaque != nil {
@@ -569,13 +602,13 @@ func (f *frontendCache) capture(result *goescape.Result) {
 			delete(f.records, pkg.ID)
 			continue
 		}
-		graph := frontcache.NewTypeGraph(f.types, f.ctx.progSSA.Fset)
+		graph := frontcache.NewSummaryTypeGraph(f.types, f.ctx.progSSA.Fset, f.packages)
 		record := &frontendExport{Version: frontendExportVersion, Input: f.keys[pkg.ID]}
 		seenIDs := make(map[string]bool)
-		appendFn := func(fn *ssa.Function) {
+		for _, fn := range functions[pkg] {
 			id := f.functionID(fn)
 			if id == "" || seenIDs[id] {
-				return
+				continue
 			}
 			seenIDs[id] = true
 			item := frontendFunction{ID: id, Facts: f.ctx.callerTracking.ExportFrontendFacts(f.functionPackage(fn), fn), CacheKey: result.ComponentKey(fn)}
@@ -584,31 +617,9 @@ func (f *frontendCache) capture(result *goescape.Result) {
 			}
 			record.Functions = append(record.Functions, item)
 		}
-		for _, fn := range f.functions {
-			owner := f.owners[f.functionPackage(fn)]
-			if owner != pkg || frontendInstance(fn) {
-				continue
-			}
-			appendFn(fn)
-		}
-		for fn := range f.instances {
-			owner := f.owners[f.functionPackage(fn)]
-			if owner != pkg {
-				continue
-			}
-			appendFn(fn)
-		}
 		sort.Slice(record.Functions, func(i, j int) bool { return record.Functions[i].ID < record.Functions[j].ID })
-		for ssaPkg, owner := range f.owners {
-			if owner == pkg {
-				for _, typ := range ssaPkg.Prog.RuntimeTypes() {
-					// RuntimeTypes is global. Only retain types owned by this archive;
-					// caller-created instances remain owned by the referring package.
-					if named, ok := derefFrontendType(typ).(*types.Named); ok && named.Obj().Pkg() == ssaPkg.Pkg {
-						record.RuntimeTypes = append(record.RuntimeTypes, graph.Add(typ))
-					}
-				}
-			}
+		for _, typ := range runtimeTypes[pkg] {
+			record.RuntimeTypes = append(record.RuntimeTypes, graph.Add(typ))
 		}
 		record.Types = *graph
 		f.records[pkg.ID] = record

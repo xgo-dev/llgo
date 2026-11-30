@@ -43,14 +43,24 @@ type TypeNode struct {
 // not necessarily reachable from gc's public export data. Cycles use node IDs;
 // neither Go pointers nor LLVM-owned values cross a process boundary.
 type TypeGraph struct {
-	Nodes []TypeNode
-	ids   map[types.Type]int
-	types *Types
-	fset  *token.FileSet
+	Nodes           []TypeNode
+	ids             map[types.Type]int
+	types           *Types
+	fset            *token.FileSet
+	checkedPackages map[string]*types.Package
 }
 
 func NewTypeGraph(typs *Types, fset *token.FileSet) *TypeGraph {
 	return &TypeGraph{ids: make(map[types.Type]int), types: typs, fset: fset}
+}
+
+// NewSummaryTypeGraph records references to named declarations in the checked
+// packages available to both the producer and consumer of a frontend summary.
+// Standalone exports use NewTypeGraph and retain the full definitions.
+func NewSummaryTypeGraph(index *Types, fset *token.FileSet, packages map[string]*types.Package) *TypeGraph {
+	g := NewTypeGraph(index, fset)
+	g.checkedPackages = packages
+	return g
 }
 
 func (g *TypeGraph) object(obj types.Object) Object {
@@ -99,6 +109,13 @@ func (g *TypeGraph) Add(typ types.Type) int {
 		n.Kind, n.CallConv = "named", uint8(v.CallConv())
 		n.Universe = types.Universe.Lookup(v.Obj().Name()) == v.Obj()
 		n.Object = Object{Name: v.Obj().Name(), Package: g.types.PackageID(v.Obj().Pkg()), Position: Position(g.fset, v.Obj().Pos())}
+		owner := v.Obj().Pkg()
+		if owner != nil && g.checkedPackages[n.Object.Package] == owner && v.Origin() == v &&
+			owner.Scope().Lookup(n.Object.Name) == v.Obj() && v.Obj().Type() == v {
+			n.Kind = "namedref"
+			n.Object.Position = ""
+			break
+		}
 		if v.Origin() != v {
 			n.Base = g.Add(v.Origin())
 			for i := 0; i < v.TypeArgs().Len(); i++ {
@@ -311,6 +328,18 @@ func (p *TypeImporter) importType(id, depth int) (types.Type, error) {
 		return nil, fmt.Errorf("invalid anonymous frontend type cycle")
 	}
 	n := &p.Graph.Nodes[id]
+	if n.Kind == "namedref" {
+		pkg := p.Packages[n.Object.Package]
+		if pkg != nil {
+			if obj, ok := pkg.Scope().Lookup(n.Object.Name).(*types.TypeName); ok && obj.Pkg() == pkg {
+				if named, ok := obj.Type().(*types.Named); ok && named.Obj() == obj && named.Origin() == named && uint8(named.CallConv()) == n.CallConv {
+					p.values[id] = named
+					return named, nil
+				}
+			}
+		}
+		return nil, fmt.Errorf("missing frontend named declaration %s.%s", n.Object.Package, n.Object.Name)
+	}
 	if n.Universe {
 		obj, ok := types.Universe.Lookup(n.Object.Name).(*types.TypeName)
 		if !ok {

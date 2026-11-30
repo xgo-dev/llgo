@@ -203,7 +203,12 @@ source available. The exact eligibility rules live in `frontend_types.go`.
 
 The public **.llgotypes** file carries declarations and LLGo type metadata.
 Private frontend records, **.llgoex** summaries and **.linksnap** describe
-functions, escape effects, dependencies and link inputs. The current compiler
+functions, escape effects, dependencies and link inputs. The private frontend
+record references checked package-level named types by package ID and declaration
+name. Local types keep their definitions, and generic instances keep their type
+arguments. On import the compiler resolves each reference in the corresponding
+package scope and checks its calling convention. Standalone link snapshots
+carry full definitions. The current compiler
 returns to source for required bodies. Serialized inline bodies and generic
 templates remain a separate milestone. `-debug-trace` reports
 `skipped_parse` and `skipped_ssa` at certification. `packages` counts logical

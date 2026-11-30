@@ -41,7 +41,7 @@ type frontendLinkExport struct {
 
 func (f *frontendCache) exportLink(snapshot *packageLinkSnapshot) (*frontendLinkExport, error) {
 	index := frontcache.NewTypes(f.ids, f.ctx.progSSA.Fset)
-	graph := frontcache.NewTypeGraph(index, f.ctx.progSSA.Fset)
+	graph := frontcache.NewSummaryTypeGraph(index, f.ctx.progSSA.Fset, f.packages)
 	result := &frontendLinkExport{NeedABI: snapshot.needAbiInit, LocalExports: snapshot.hasLocalExports}
 	for key := range snapshot.methodByIndex {
 		result.MethodIndexes = append(result.MethodIndexes, key)

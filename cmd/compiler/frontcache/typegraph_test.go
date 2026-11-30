@@ -648,3 +648,53 @@ type Box[T any] struct {
 		t.Fatalf("imported Box[int] (%p) not identical to original Box[int] (%p)", imported, boxInt)
 	}
 }
+
+func TestSummaryTypeGraphUsesCheckedPackageDeclarations(t *testing.T) {
+	const source = `package p
+	type hidden struct{ Next *hidden }
+	type Box[T any] struct{ Value T }
+	var Value Box[int]
+	`
+	prog, src, index := fixture(t, source, true)
+	_, dst, destIndex := fixture(t, source, true)
+	const id = "example/p [variant]"
+	index.packages[src.Pkg] = id
+	scopes := map[string]*types.Package{id: src.Pkg}
+	g := NewSummaryTypeGraph(index, prog.Fset, scopes)
+	hidden := src.Pkg.Scope().Lookup("hidden").Type()
+	ref := g.Add(hidden)
+	if len(g.Nodes) != 1 || g.Nodes[ref].Kind != "namedref" || g.Nodes[ref].Object.Package != id {
+		t.Fatalf("package declaration embedded its body: %+v", g.Nodes)
+	}
+	instance := g.Add(src.Pkg.Scope().Lookup("Value").Type())
+	importer := TypeImporter{Graph: g, Packages: map[string]*types.Package{id: dst.Pkg}}
+	got, err := importer.Import(ref)
+	if err != nil || got != dst.Pkg.Scope().Lookup("hidden").Type() {
+		t.Fatalf("did not reuse the consuming package's declaration: %v, %v", got, err)
+	}
+	got, err = importer.Import(instance)
+	if err != nil || !types.Identical(got, dst.Pkg.Scope().Lookup("Value").Type()) || got.(*types.Named).Origin() != dst.Pkg.Scope().Lookup("Box").Type() {
+		t.Fatalf("generic instance did not reuse the consuming origin: %v, %v", got, err)
+	}
+	// A local declaration can have exactly the same spelling as a package type.
+	local := types.NewNamed(types.NewTypeName(token.NoPos, src.Pkg, "hidden", nil), types.Typ[types.Int], nil)
+	localID := g.Add(local)
+	if n := g.Nodes[localID]; n.Kind != "named" || n.Elem < 0 {
+		t.Fatalf("lost the local declaration body: %+v", n)
+	}
+	other := NewSummaryTypeGraph(index, prog.Fset, map[string]*types.Package{id: dst.Pkg})
+	otherID := other.Add(hidden)
+	if n := other.Nodes[otherID]; n.Kind != "named" {
+		t.Fatalf("referenced a different package instance: %+v", n)
+	}
+	wrong := types.NewPackage(src.Pkg.Path(), "p")
+	wrong.Scope().Insert(types.NewVar(token.NoPos, wrong, "hidden", types.Typ[types.Int]))
+	foreign := types.NewPackage(src.Pkg.Path(), "p")
+	foreign.Scope().Insert(dst.Pkg.Scope().Lookup("hidden"))
+	for _, p := range []*types.Package{nil, wrong, foreign, types.NewPackage(src.Pkg.Path(), "p")} {
+		bad := TypeImporter{Graph: g, Existing: destIndex, Packages: map[string]*types.Package{id: p}}
+		if _, err := bad.Import(ref); err == nil {
+			t.Fatal("accepted a missing declaration from the unrelated type index")
+		}
+	}
+}

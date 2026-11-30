@@ -20,7 +20,7 @@ import (
 	"github.com/xgo-dev/llgo/types"
 )
 
-const frontendExportVersion = 7
+const frontendExportVersion = 8
 
 type frontendFunction struct {
 	ID       string
