@@ -184,6 +184,14 @@ builder once for each selected package in the attempt. Cached generic methods
 are matched by owner, receiver and instantiated signature. A different spelling
 of a type alias in a consumer must not cause a second frontend attempt.
 
+In an etcdctl v3.6.14 warm build, the six host `go list` invocations were
+three metadata queries and three `ReleaseTags` probes. The queries loaded
+the application, one import introduced by an LLGo patch, and the LLGo runtime
+module. Upstream go/packages v0.52.0 memoizes the probe within each Load.
+Combining compatible requests saves a probe as well as a package query.
+Persisting a discovery result across builds would require tracking directory
+membership, overlays, embed matches, workspace selection and the toolchain.
+
 The Go tool's `Stale` field describes its own build configuration. LLGo must
 also validate patches, C source and header inputs, compiler and target flags,
 and the dependency artifacts it will link. A dependency can keep its source
@@ -287,6 +295,24 @@ entry reuse and final link work separately from ThinLTO. LLD 22's COFF
 `/incremental` preserves an unchanged import library. Microsoft's link.exe
 supports a different incremental PE workflow using an .ilk database and stable
 outputs, which needs a separate Windows toolchain test.
+
+On macOS arm64 with LLVM 22.1.8, three interleaved single-line edits of an
+85-package LLGo executable at `-Os -lto=thin` reduced the sum of external
+driver times from a median 8.58 s to 2.61 s with a persistent ThinLTO cache.
+Both modes invoked the driver twice for embedded PCLN finalization. Each
+result was executed. Timing excluded the host compiler stages above. Two-unit
+ELF, COFF and Wasm link tests grew the cache from two to three backend objects
+after editing one unit and added none on an unchanged relink. With full LTO,
+the same cache options on Mach-O, ELF, COFF and Wasm produced no cached objects.
+
+A separate native non-LTO trial captured all 126 LLD inputs using
+`--reproduce`. Editing a printed constant changed the main archive and left
+the entry object byte-identical. A subsequent no-op build produced identical
+input bytes but a different Mach-O binary. Its debug map contained the random
+temporary path of the main archive. Replaying the same LLD inputs with stable
+entry and archive paths produced identical binaries twice. This gives a test
+case for an entry cache and for preserving debugger inputs when caching a
+final image. Runtime output was checked in each replay.
 
 - [LLVM ThinLTO caching](https://clang.llvm.org/docs/ThinLTO.html#incremental)
 - [LLVM 22 COFF linker options](https://github.com/llvm/llvm-project/blob/llvmorg-22.1.8/lld/COFF/Options.td#L215-L217)
