@@ -35,6 +35,8 @@ type Program struct {
 	canon *canonizer     // type canonicalization map
 	ctxt  *types.Context // cache for type checking instantiations
 
+	staticByteArrayMin int
+
 	methodsMu  sync.Mutex
 	methodSets typeutil.Map // maps type to its concrete *methodSet
 

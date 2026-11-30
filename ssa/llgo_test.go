@@ -34,7 +34,7 @@ type testImporter func(string) (*types.Package, error)
 
 func (f testImporter) Import(path string) (*types.Package, error) { return f(path) }
 
-func buildSSAPkg(t *testing.T, path, src string, retainInit map[string]bool) (*ssa.Package, *ast.File) {
+func buildSSAPkg(t *testing.T, path, src string, retainInit map[string]bool, staticMin ...int) (*ssa.Package, *ast.File) {
 	t.Helper()
 	fset := token.NewFileSet()
 	file, err := parser.ParseFile(fset, "p.go", src, parser.ParseComments)
@@ -63,6 +63,9 @@ func buildSSAPkg(t *testing.T, path, src string, retainInit map[string]bool) (*s
 		t.Fatalf("check: %v", err)
 	}
 	prog := ssa.NewProgram(fset, ssa.SanityCheckFunctions|ssa.InstantiateGenerics)
+	if len(staticMin) != 0 {
+		prog.SetStaticByteArrayMin(staticMin[0])
+	}
 	prog.CreatePackage(types.Unsafe, nil, nil, true)
 	ssaPkg := prog.CreatePackage(pkg, []*ast.File{file}, info, true)
 	ssaPkg.RetainInit = retainInit
@@ -308,6 +311,16 @@ var LinkBig = [%d]byte{%s}
 	}
 	if len(retainedPkg.Var("Ellipsis").StaticBytes) != n {
 		t.Fatalf("non-retained Ellipsis lost StaticBytes: len=%d", len(retainedPkg.Var("Ellipsis").StaticBytes))
+	}
+}
+
+func TestStaticByteArrayThresholdPerProgram(t *testing.T) {
+	const src = "package demo; var Data = [3]byte{1, 2, 3}"
+	for _, min := range []int{2, 4, 0} {
+		pkg, _ := buildSSAPkg(t, "demo", src, nil, min)
+		if folded := len(pkg.Var("Data").StaticBytes) == 3; folded != (min == 2) {
+			t.Errorf("minimum %d: folded = %v", min, folded)
+		}
 	}
 }
 

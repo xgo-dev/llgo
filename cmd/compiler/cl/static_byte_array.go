@@ -32,7 +32,7 @@ import (
 // a package-level [N]byte / [...]byte initializer is taken out of go/ssa init
 // (IndexAddr+Store per element) and restored as an LLVM constant. cmd/compile
 // places these in writable static data via staticinit; go/ssa does not.
-const minStripStaticByteArray = 4096
+const minStripStaticByteArray = ssa.DefaultStaticByteArrayMin
 
 // StaticByteArrayKey is the lookup key for a stripped package-level byte array.
 // pkgPath must be types.Package.Path(), not llssa.PathOf: PathOf maps every

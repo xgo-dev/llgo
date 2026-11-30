@@ -33,13 +33,14 @@ import (
 // See the Example tests for simple examples.
 func NewProgram(fset *token.FileSet, mode BuilderMode) *Program {
 	return &Program{
-		Fset:     fset,
-		Target:   target.ResolveSpec(target.Spec{}),
-		imported: make(map[string]*Package),
-		packages: make(map[*types.Package]*Package),
-		mode:     mode,
-		canon:    newCanonizer(),
-		ctxt:     types.NewContext(),
+		Fset:               fset,
+		Target:             target.ResolveSpec(target.Spec{}),
+		imported:           make(map[string]*Package),
+		packages:           make(map[*types.Package]*Package),
+		mode:               mode,
+		canon:              newCanonizer(),
+		ctxt:               types.NewContext(),
+		staticByteArrayMin: DefaultStaticByteArrayMin,
 	}
 }
 

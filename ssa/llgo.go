@@ -538,10 +538,17 @@ func selectionNeedsAddressCheck(sel *selection) bool {
 	return !isPtr
 }
 
-// minStaticByteArrayLen is the element threshold at which a package-level
+// DefaultStaticByteArrayMin is the element threshold at which a package-level
 // constant [N]byte / [...]byte initializer is stored directly on Global.StaticBytes
 // instead of emitting element-by-element IndexAddr+Store instructions in init.
-const minStaticByteArrayLen = 4096
+const DefaultStaticByteArrayMin = 4096
+
+// SetStaticByteArrayMin selects the minimum number of literal elements needed
+// to represent an array initializer as Global.StaticBytes. A nonpositive value
+// keeps ordinary init stores. Configure the program before building packages.
+func (prog *Program) SetStaticByteArrayMin(n int) {
+	prog.staticByteArrayMin = n
+}
 
 func staticByteArrayInit(g *Global, rhs ast.Expr, retainInit map[string]bool) ([]byte, bool) {
 	if g == nil || rhs == nil {
@@ -554,7 +561,7 @@ func staticByteArrayInit(g *Global, rhs ast.Expr, retainInit map[string]bool) ([
 		return nil, false
 	}
 	cl, ok := rhs.(*ast.CompositeLit)
-	if !ok || len(cl.Elts) < minStaticByteArrayLen {
+	if !ok || g.Pkg.Prog.staticByteArrayMin <= 0 || len(cl.Elts) < g.Pkg.Prog.staticByteArrayMin {
 		return nil, false
 	}
 	ptr, ok := g.typ.(*types.Pointer)
@@ -562,7 +569,7 @@ func staticByteArrayInit(g *Global, rhs ast.Expr, retainInit map[string]bool) ([
 		return nil, false
 	}
 	arr, ok := ptr.Elem().Underlying().(*types.Array)
-	if !ok || arr.Len() < minStaticByteArrayLen {
+	if !ok || arr.Len() < int64(g.Pkg.Prog.staticByteArrayMin) {
 		return nil, false
 	}
 	basic, ok := arr.Elem().Underlying().(*types.Basic)

@@ -199,7 +199,7 @@ type context struct {
 	loaded               map[*types.Package]*pkgInfo // loaded packages
 	bvals                map[ssa.Value]llvmgen.Expr  // block values
 	optPlan              *ssaopt.FunctionPlan
-	concatPlans          stringConcatPlans
+	concatPlans          ssaopt.StringConcatPlans
 	methodNilDerefChecks map[*ssa.UnOp]none
 	recvNilDerefChecks   map[*ssa.UnOp]token.Pos
 	nilCheckBlock        *ssa.BasicBlock

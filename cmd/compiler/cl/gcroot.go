@@ -60,7 +60,7 @@ func (p *context) prepareGCRoots(fn *ssa.Function, hasClosureContext bool) {
 
 	counts := plan.GCRoots
 	rootCount := func(value ssa.Value) int {
-		if add, ok := value.(*ssa.BinOp); ok && p.concatPlans.omits(add) {
+		if add, ok := value.(*ssa.BinOp); ok && p.concatPlans.Omits(add) {
 			return 0
 		}
 		return counts[value]

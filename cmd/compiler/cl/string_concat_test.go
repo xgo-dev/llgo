@@ -17,6 +17,7 @@ import (
 	"github.com/xgo-dev/llgo/cmd/compiler/filecheck"
 	"github.com/xgo-dev/llgo/cmd/compiler/llvmgen"
 	"github.com/xgo-dev/llgo/cmd/compiler/optlevel"
+	"github.com/xgo-dev/llgo/cmd/compiler/ssaopt"
 	"github.com/xgo-dev/llgo/ssa"
 	"github.com/xgo-dev/llgo/ssa/ssautil"
 	"github.com/xgo-dev/llvm"
@@ -214,11 +215,11 @@ func interleaved(a, b, c string) string { x := a + b; y := id(c); return x + y }
 func oversized(a string) string {
 	return a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a
 }
-func limit(a string) string { return `+strings.Repeat("a+", maxStringConcatParts-1)+`a }
+func limit(a string) string { return `+strings.Repeat("a+", ssaopt.MaxStringConcatParts-1)+`a }
 func crossBlock(a, b, c string, branch bool) string { x := a+b; if branch { return x+c }; return x }
 func repeated(a, b string) string { x := a+b; return x+x }
 func reverse(a, b, c, d string) string { right := c+d; left := a+b; return left+right }
-func many(a, b string) string { return `+strings.Repeat("a+", maxStringConcatParts-1)+`a + (`+strings.Repeat("b+", maxStringConcatParts-1)+`b) }
+func many(a, b string) string { return `+strings.Repeat("a+", ssaopt.MaxStringConcatParts-1)+`a + (`+strings.Repeat("b+", ssaopt.MaxStringConcatParts-1)+`b) }
 func halves(a,b string) string { return (`+strings.Repeat("a+", 8)+`a) + (`+strings.Repeat("b+", 8)+`b) }
 func interleavedMutation(buf []byte, b, c string) string { x := string(buf)+b; buf[0]='x'; return x+c }
 func dominant(a, b, c string, branch bool) string { x := id(a); if branch { sink(b) }; return x+b+c }
@@ -268,7 +269,7 @@ func crossBlockLeaf(a, b, c, d string, branch bool) string { x := a+b; if branch
 	root := lastStringAdd(fn)
 	child := root.X.(*ssa.BinOp)
 	for _, skipped := range []*ssa.BinOp{child, root} {
-		if parts := collectStringConcatParts([]*ssa.BinOp{child, root}, map[ssa.Instruction]none{skipped: {}}); parts != nil {
+		if parts := ssaopt.PlanStringConcats(fn, map[ssa.Instruction]none{skipped: {}}, func(ssa.Value) bool { return false }, func(int) bool { return true }); len(parts) != 0 {
 			t.Errorf("fused an addition handled by static initialization: %v", skipped)
 		}
 	}
@@ -354,7 +355,7 @@ func TestStringConcatPlanBudget(t *testing.T) {
 	const parts = 4
 	pkg, _, _ := buildGoSSAPkg(t, `package concatbudget
 func join(a, b, c, d string) string { return a+b+c+d }
-func twoGroups(s string) string { return `+strings.Repeat("s+", maxStringConcatParts+1)+`s }
+func twoGroups(s string) string { return `+strings.Repeat("s+", ssaopt.MaxStringConcatParts+1)+`s }
 func empty(s string) string { return ""+s+"!" }
 `)
 	for _, roots := range []bool{false, true} {
@@ -436,7 +437,7 @@ func lastStringAdd(fn *ssa.Function) *ssa.BinOp {
 	for i := len(fn.Blocks) - 1; i >= 0; i-- {
 		instrs := fn.Blocks[i].Instrs
 		for j := len(instrs) - 1; j >= 0; j-- {
-			if add, ok := instrs[j].(*ssa.BinOp); ok && isStringAdd(add) {
+			if add, ok := instrs[j].(*ssa.BinOp); ok && add.Op == token.ADD && isStringType(add.Type()) {
 				return add
 			}
 		}
