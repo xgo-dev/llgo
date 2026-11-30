@@ -36,6 +36,18 @@ func (c *context) nativeArchiveAction(task *packageBuildTask) string {
 	if flags, imports := collectGoCgoPragmas(p.Syntax); len(flags)+len(imports) != 0 {
 		return ""
 	}
+	// Populate a second cache only after a prior archive exists for this
+	// package. A first build cannot reuse any object and ordinary archive
+	// publication already covers subsequent builds with no invalidations.
+	cm := c.ensureCacheManager()
+	target := c.targetTriple()
+	dir := filepath.Join(cm.packageDir(target, p.PkgPath), ".native-actions")
+	if _, err := os.Stat(dir); err != nil {
+		prior, err := cm.listCachedPackages(target, p.PkgPath)
+		if err != nil || len(prior) == 0 {
+			return ""
+		}
+	}
 	prog := p.LPkg.Prog
 	config, err := json.Marshal([]any{"native-archive-v1", local, llvm.Version, prog.Target(), prog.Target().Spec(),
 		prog.DataLayout(), c.passOpt, c.buildConf.ltoMode(), c.buildConf.PCLNMode, c.crossCompile.TargetABI,
@@ -47,8 +59,7 @@ func (c *context) nativeArchiveAction(task *packageBuildTask) string {
 	bc := llvm.WriteBitcodeToMemoryBuffer(p.LPkg.Module())
 	defer bc.Dispose()
 	key := digestBytes(append(config, digestBytes(bc.Bytes())...))
-	dir := c.ensureCacheManager().packageDir(c.targetTriple(), p.PkgPath)
-	return filepath.Join(dir, ".native-actions", key)
+	return filepath.Join(dir, key)
 }
 
 // Each descriptor names exactly the members that normal archive publication

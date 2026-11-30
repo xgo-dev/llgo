@@ -71,6 +71,15 @@ type S [%d]byte
 		return
 	}
 	run(10, 20, 30, 4)
+	err = filepath.WalkDir(cache, func(path string, d os.DirEntry, err error) error {
+		if err == nil && d.Name() == ".native-actions" {
+			t.Fatalf("cold build populated a second object cache at %s", path)
+		}
+		return err
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
 	run(11, 20, 30, 4) // allow the source predictor to train
 	run(12, 20, 30, 4)
 	if hit, compiled := run(13, 20, 30, 4); !hit || compiled {
