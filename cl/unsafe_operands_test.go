@@ -670,9 +670,13 @@ func alignment[T any](p *Native[T]) uintptr { return unsafe.Alignof(p.Value) }
 func element[T any](p *Native[T], i int) uintptr { return unsafe.Sizeof(p.Items[i]) }
 func value[T any](p Native[T], i int) uintptr { return unsafe.Sizeof(p.Items[i]) }
 func deref[T any](p *Native[T]) uintptr { return unsafe.Sizeof(*(&p.Value)) }
+func convertedField[T any](p *Native[T]) uintptr { return unsafe.Sizeof(T(p.Value)) }
+func convertedAlignment[T any](p *Native[T]) uintptr { return unsafe.Alignof(T(p.Value)) }
+func convertedElement[T any](p *Native[T], i int) uintptr { return unsafe.Sizeof((T)(p.Items[i])) }
+func convertedDeref[T any](p *Native[T]) uintptr { return unsafe.Sizeof(*(*T)(&p.Value)) }
 func Result() uintptr {
  var f Native[func()];var u Native[uintptr]
- return field(&f)+alignment(&f)+element(&f,1)+value(f,0)+deref(&f)+field(&u)+alignment(&u)+element(&u,1)+deref(&u)
+ return field(&f)+alignment(&f)+element(&f,1)+value(f,0)+deref(&f)+field(&u)+alignment(&u)+element(&u,1)+deref(&u)+convertedField(&f)+convertedAlignment(&f)+convertedElement(&f,1)+convertedDeref(&f)+convertedField(&u)+convertedAlignment(&u)+convertedElement(&u,1)+convertedDeref(&u)
 }
 `
 	for _, target := range []llssa.Target{
@@ -690,7 +694,7 @@ func Result() uintptr {
 					t.Fatal(err)
 				}
 				results[i] = make(map[string]uint64)
-				for _, name := range []string{"field[func()]", "alignment[func()]", "element[func()]", "value[func()]", "deref[func()]", "field[uintptr]", "alignment[uintptr]", "element[uintptr]", "deref[uintptr]"} {
+				for _, name := range []string{"field[func()]", "alignment[func()]", "element[func()]", "value[func()]", "deref[func()]", "field[uintptr]", "alignment[uintptr]", "element[uintptr]", "deref[uintptr]", "convertedField[func()]", "convertedAlignment[func()]", "convertedElement[func()]", "convertedDeref[func()]", "convertedField[uintptr]", "convertedAlignment[uintptr]", "convertedElement[uintptr]", "convertedDeref[uintptr]"} {
 					fn := module.NamedFunction("foo." + name)
 					if fn.IsNil() {
 						t.Fatalf("missing %s", name)

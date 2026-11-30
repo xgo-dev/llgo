@@ -184,10 +184,14 @@ func containsTypeParamSeen(typ types.Type, seen map[types.Type]bool) bool {
 }
 
 // unsafeOperandPath describes only representation-preserving operations. Calls,
-// conversions, and other expressions start a new root at their result type.
+// nonidentity conversions, and other expressions start a new root at their result type.
 func unsafeOperandPath(expr ast.Expr, info *types.Info) (types.Type, []int) {
 	expr = ast.Unparen(expr)
 	switch expr := expr.(type) {
+	case *ast.CallExpr:
+		if len(expr.Args) == 1 && info.Types[expr.Fun].IsType() && types.Identical(info.TypeOf(expr), info.TypeOf(expr.Args[0])) {
+			return unsafeOperandPath(expr.Args[0], info)
+		}
 	case *ast.SelectorExpr:
 		if selection := info.Selections[expr]; selection != nil && selection.Kind() == types.FieldVal {
 			root, path := unsafeOperandPath(expr.X, info)
