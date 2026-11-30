@@ -199,6 +199,36 @@ package objects, including distinct alternate implementations. SSA worker events
 identify which packages ran the builder. Compare with a separate untraced
 wall-clock run and verify the edited executable.
 
+### Remaining migration and performance work
+
+- **Source SSA and compiler policy.** Receiver dereference proofs, fresh append
+  storage, intrinsic escape contracts and safepoint package eligibility are
+  shared by planning and lowering. The public SSA builder still folds large
+  byte initializers. String concatenation fusion in `cl` also affects which
+  intermediate values need GC roots. Moving either decision requires matching
+  initializer ordering, debug uses and root publication across intervening calls.
+- **Package discovery.** The user and runtime module can have different
+  workspaces, replacements, flags and overlays. Measure each metadata load
+  separately. Patch-introduced imports missing from a graph currently issue
+  individual metadata queries in `loadLLGoFileImports`. Collect missing imports
+  for one compatible load configuration per round, retaining test variant IDs
+  and the identity of dependencies already in the graph. Reuse across builds
+  would also require invalidating newly eligible files in scanned directories.
+- **Frontend exports.** A certified archive can need source types while reusing
+  all its compiled bodies. The root-scoped hint records the dependency input key
+  after observing this on a retry. A changed input expires the hint. Measure
+  export decoding, function binding and certification before widening eligibility
+  to runtime patches. On-demand serialized bodies would also need target and
+  type identity checks and a versioned body format.
+- **Whole-program optimization.** The production lazy planner supplies local
+  escape and devirtualization facts. Tier-2 devirtualization needs a closed-world
+  root set and an RTA result. Enabling it for a warm edit adds graph work. Compare
+  runtime and code size against compile time on release builds.
+- **Linking.** Separate entry-object generation, PCLN work and the final linker
+  in timings. Once most dependency SSA builds are skipped, another frontend hit
+  cannot remove these costs. Key any reusable link inputs by the selected
+  archive set, target, link flags and metadata mode.
+
 ## Staged Delivery & Acceptance Gates (M0 → M3)
 
 | Milestone | Scope | Independent Acceptance Gate |

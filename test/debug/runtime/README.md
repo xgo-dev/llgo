@@ -3,7 +3,7 @@
 ### Build with debug info
 
 ```shell
-llgo build -O0 -ldflags=-w=false -o cmd/compiler/cl/_testdata/debug/out ./cl/_testdata/debug
+llgo build -O0 -ldflags=-w=false -o cmd/compiler/cl/_testdata/debug/out ./cmd/compiler/cl/_testdata/debug
 ```
 
 LLGo temporarily omits DWARF when `-w` is absent because the current debug
@@ -26,7 +26,7 @@ recorded in [issue #2154](https://github.com/xgo-dev/llgo/issues/2154).
 ### Debug with lldb
 
 ```shell
-llgo lldb ./cl/_testdata/debug/out
+llgo lldb ./cmd/compiler/cl/_testdata/debug/out
 ```
 
 Use `-lldb` or `LLGO_LLDB` to select a particular LLDB 18+ executable. Arguments
@@ -34,7 +34,7 @@ after the LLGo flags are passed through to LLDB; use `--` when the first LLDB
 argument begins with `-`:
 
 ```shell
-llgo lldb -lldb /opt/homebrew/bin/lldb -- --batch ./cl/_testdata/debug/out
+llgo lldb -lldb /opt/homebrew/bin/lldb -- --batch ./cmd/compiler/cl/_testdata/debug/out
 ```
 
 On Windows, `LLGO_WINDOWS_LLDB_PYTHON_HOME` and the optional
@@ -80,7 +80,7 @@ reason and source frames.
 # github.com/xgo-dev/llgo/cl/_testdata/debug
 Breakpoint 1: no locations (pending).
 Breakpoint set in dummy target, will get copied into future targets.
-(lldb) target create "./cl/_testdata/debug/out"
+(lldb) target create "./cmd/compiler/cl/_testdata/debug/out"
 Current executable set to '/Users/lijie/source/goplus/llgo/cl/_testdata/debug/out' (arm64).
 (lldb) r
 Process 21992 launched: '/Users/lijie/source/goplus/llgo/cl/_testdata/debug/out' (arm64)

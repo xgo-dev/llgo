@@ -99,7 +99,7 @@ compatible with the previous report.
 1. Unit tests:
    ```sh
    CGO_ENABLED=0 go test ./internal/sizereport -count=1
-   go test ./internal/build -run 'Test(SizeReport|FinalSize|ReportBuildOutputs)' -count=1
+   go test ./cmd/compiler/build -run 'Test(SizeReport|FinalSize|ReportBuildOutputs)' -count=1
    ```
 2. Real binary test:
    ```sh

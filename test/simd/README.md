@@ -493,7 +493,7 @@ using the official `GODEBUG=cpu.*` policy. The compiler tests compare startup
 queries with official Go and check the platform hooks:
 
 ```sh
-go test ./cl ./ssa ./internal/build -run '^(TestSIMD|TestCPUInitialization|TestEmscriptenSIMDCallBridge)' -count=1
+go test ./cmd/compiler/cl ./cmd/compiler/llvmgen ./cmd/compiler/build -run '^(TestSIMD|TestCPUInitialization|TestEmscriptenSIMDCallBridge)' -count=1
 ```
 
 Generic LLVM legalization handles baseline operations. CPU-guarded leaves
