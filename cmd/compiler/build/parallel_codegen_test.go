@@ -75,6 +75,7 @@ func TestPrepareCGUShardModuleVerifiesAllShards(t *testing.T) {
 
 	// Assign functions across 3 shards: priv_helper(0)->0, avail_ext(1)->-1, pub_0..pub_5 -> 0,1,2,0,1,2
 	assign := []int{0, -1, 0, 1, 2, 0, 1, 2}
+	plan := planCGUShardsWithAssign(srcMod, 3, assign)
 	definedPerShard := make([]int, 3)
 	for shard := range 3 {
 		lctx := gllvm.NewContext()
@@ -83,7 +84,11 @@ func TestPrepareCGUShardModuleVerifiesAllShards(t *testing.T) {
 			lctx.Dispose()
 			t.Fatalf("shard %d parse bitcode: %v", shard, err)
 		}
-		prepareCGUShardModule(mod, "__llgo_cgu_test_", shard, assign)
+		if err := prepareCGUShardModule(mod, "__llgo_cgu_test_", shard, plan); err != nil {
+			mod.Dispose()
+			lctx.Dispose()
+			t.Fatalf("shard %d prepare failed: %v", shard, err)
+		}
 		if err := gllvm.VerifyModule(mod, gllvm.ReturnStatusAction); err != nil {
 			mod.Dispose()
 			lctx.Dispose()
@@ -92,6 +97,18 @@ func TestPrepareCGUShardModuleVerifiesAllShards(t *testing.T) {
 		for fn := mod.FirstFunction(); !fn.IsNil(); fn = gllvm.NextFunction(fn) {
 			if !fn.IsDeclaration() {
 				definedPerShard[shard]++
+			}
+		}
+		// priv_var is used ONLY by priv_helper (shard 0), so it must remain
+		// unpromoted internal in shard 0 and be erased in shards 1 and 2.
+		pv := mod.NamedGlobal("priv_var")
+		if shard == 0 {
+			if pv.IsNil() || pv.Linkage() != gllvm.InternalLinkage {
+				t.Errorf("shard 0 expected local internal priv_var, got nil=%v linkage=%v", pv.IsNil(), pv.Linkage())
+			}
+		} else {
+			if !pv.IsNil() {
+				t.Errorf("shard %d unexpectedly retained single-shard global priv_var", shard)
 			}
 		}
 		if shard > 0 {
@@ -106,6 +123,243 @@ func TestPrepareCGUShardModuleVerifiesAllShards(t *testing.T) {
 	}
 	if definedPerShard[0] != 3 || definedPerShard[1] != 2 || definedPerShard[2] != 2 {
 		t.Fatalf("unexpected defined function distribution across shards: %v", definedPerShard)
+	}
+}
+
+func TestPrepareCGUShardModuleKeepsSingleShardPrivatesLocal(t *testing.T) {
+	srcCtx := gllvm.NewContext()
+	defer srcCtx.Dispose()
+	srcMod := srcCtx.NewModule("cgu_locality")
+	defer srcMod.Dispose()
+
+	i32 := srcCtx.Int32Type()
+	ptrTy := gllvm.PointerType(i32, 0)
+
+	// Chained private globals used ONLY by shard 2: leaf_data -> hdr_data -> fn_s2.
+	leafData := gllvm.AddGlobal(srcMod, i32, "shard2_leaf")
+	leafData.SetInitializer(gllvm.ConstInt(i32, 7, false))
+	leafData.SetLinkage(gllvm.PrivateLinkage)
+
+	hdrData := gllvm.AddGlobal(srcMod, ptrTy, "shard2_hdr")
+	hdrData.SetInitializer(leafData)
+	hdrData.SetLinkage(gllvm.PrivateLinkage)
+
+	// Cross-shard private global used by shard 1 and shard 2.
+	sharedPriv := gllvm.AddGlobal(srcMod, i32, "shared_priv")
+	sharedPriv.SetInitializer(gllvm.ConstInt(i32, 99, false))
+	sharedPriv.SetLinkage(gllvm.PrivateLinkage)
+
+	fnTy := gllvm.FunctionType(i32, nil, false)
+	builder := srcCtx.NewBuilder()
+	defer builder.Dispose()
+
+	// Private function used ONLY inside shard 1.
+	localFn := gllvm.AddFunction(srcMod, "shard1_local_fn", fnTy)
+	localFn.SetLinkage(gllvm.InternalLinkage)
+	bb := srcCtx.AddBasicBlock(localFn, "entry")
+	builder.SetInsertPointAtEnd(bb)
+	builder.CreateRet(gllvm.ConstInt(i32, 5, false))
+
+	// fn0 -> shard 0 (unused private refs)
+	fn0 := gllvm.AddFunction(srcMod, "fn0", fnTy)
+	bb = srcCtx.AddBasicBlock(fn0, "entry")
+	builder.SetInsertPointAtEnd(bb)
+	builder.CreateRet(gllvm.ConstInt(i32, 1, false))
+
+	// fn1 -> shard 1 (uses localFn and sharedPriv)
+	fn1 := gllvm.AddFunction(srcMod, "fn1", fnTy)
+	bb = srcCtx.AddBasicBlock(fn1, "entry")
+	builder.SetInsertPointAtEnd(bb)
+	v1 := builder.CreateCall(fnTy, localFn, nil, "c")
+	v2 := builder.CreateLoad(i32, sharedPriv, "s")
+	builder.CreateRet(builder.CreateAdd(v1, v2, "r"))
+
+	// fn2 -> shard 2 (uses hdrData -> leafData and sharedPriv)
+	fn2 := gllvm.AddFunction(srcMod, "fn2", fnTy)
+	bb = srcCtx.AddBasicBlock(fn2, "entry")
+	builder.SetInsertPointAtEnd(bb)
+	p := builder.CreateLoad(ptrTy, hdrData, "p")
+	v3 := builder.CreateLoad(i32, p, "v")
+	v4 := builder.CreateLoad(i32, sharedPriv, "s")
+	builder.CreateRet(builder.CreateAdd(v3, v4, "r"))
+
+	if err := gllvm.VerifyModule(srcMod, gllvm.ReturnStatusAction); err != nil {
+		t.Fatalf("source module invalid: %v", err)
+	}
+
+	bcPath := filepath.Join(t.TempDir(), "locality.bc")
+	f, err := os.Create(bcPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := gllvm.WriteBitcodeToFile(srcMod, f); err != nil {
+		f.Close()
+		t.Fatal(err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// localFn(0)->1, fn0(1)->0, fn1(2)->1, fn2(3)->2
+	assign := []int{1, 0, 1, 2}
+	plan := planCGUShardsWithAssign(srcMod, 3, assign)
+	for shard := range 3 {
+		lctx := gllvm.NewContext()
+		mod, err := lctx.ParseBitcodeFile(bcPath)
+		if err != nil {
+			lctx.Dispose()
+			t.Fatal(err)
+		}
+		if err := prepareCGUShardModule(mod, "__llgo_cgu_loc_", shard, plan); err != nil {
+			mod.Dispose()
+			lctx.Dispose()
+			t.Fatalf("shard %d prepare failed: %v", shard, err)
+		}
+		if err := gllvm.VerifyModule(mod, gllvm.ReturnStatusAction); err != nil {
+			mod.Dispose()
+			lctx.Dispose()
+			t.Fatalf("shard %d verify failed: %v", shard, err)
+		}
+		// Chained shard-2 private globals must stay private ONLY in shard 2.
+		for _, name := range []string{"shard2_leaf", "shard2_hdr"} {
+			g := mod.NamedGlobal(name)
+			if shard == 2 {
+				if g.IsNil() || g.Linkage() != gllvm.PrivateLinkage || g.Initializer().IsNil() {
+					t.Errorf("shard 2 expected private defined %s", name)
+				}
+			} else if !g.IsNil() {
+				t.Errorf("shard %d unexpectedly kept %s", shard, name)
+			}
+		}
+		// Single-shard private function must stay internal ONLY in shard 1.
+		lf := mod.NamedFunction("shard1_local_fn")
+		if shard == 1 {
+			if lf.IsNil() || lf.Linkage() != gllvm.InternalLinkage || lf.IsDeclaration() {
+				t.Errorf("shard 1 expected internal defined shard1_local_fn")
+			}
+		} else if !lf.IsNil() {
+			t.Errorf("shard %d unexpectedly kept shard1_local_fn", shard)
+		}
+		// Cross-shard shared_priv must be promoted to __llgo_cgu_loc_g0.
+		promoted := mod.NamedGlobal("__llgo_cgu_loc_g0")
+		if promoted.IsNil() || promoted.Linkage() != gllvm.ExternalLinkage {
+			t.Errorf("shard %d expected promoted __llgo_cgu_loc_g0", shard)
+		}
+		if shard == 0 && promoted.Initializer().IsNil() {
+			t.Errorf("shard 0 expected initializer on promoted __llgo_cgu_loc_g0")
+		}
+		if shard > 0 && !promoted.Initializer().IsNil() {
+			t.Errorf("shard %d expected extern decl on promoted __llgo_cgu_loc_g0", shard)
+		}
+		mod.Dispose()
+		lctx.Dispose()
+	}
+}
+
+func TestModuleHasGlobalAliasDetectsDirectAndConstExprAliases(t *testing.T) {
+	ctx := gllvm.NewContext()
+	defer ctx.Dispose()
+	mod := ctx.NewModule("alias_check")
+	defer mod.Dispose()
+
+	i32 := ctx.Int32Type()
+	fnTy := gllvm.FunctionType(i32, nil, false)
+	fn := gllvm.AddFunction(mod, "target_fn", fnTy)
+	builder := ctx.NewBuilder()
+	defer builder.Dispose()
+	bb := ctx.AddBasicBlock(fn, "entry")
+	builder.SetInsertPointAtEnd(bb)
+	builder.CreateRet(gllvm.ConstInt(i32, 42, false))
+
+	if moduleHasGlobalAlias(mod) {
+		t.Fatal("expected module without aliases to return false")
+	}
+
+	gllvm.AddAlias(mod, fnTy, 0, fn, "alt_review_test")
+	if !moduleHasGlobalAlias(mod) {
+		t.Fatal("expected module with function GlobalAlias to return true")
+	}
+}
+
+func TestParallelCodegenSkipsModuleWithFunctionAlias(t *testing.T) {
+	t.Setenv("GOWORK", "off")
+	var src strings.Builder
+	src.WriteString("package main\n")
+	for i := range 140 {
+		fmt.Fprintf(&src, "//go:noinline\nfunc fn%d(x int) int { if x < 0 { return -x }; return x + %d }\n", i, i)
+	}
+	src.WriteString("func main() {\n\tsum := 0\n")
+	for i := range 140 {
+		fmt.Fprintf(&src, "\tsum += fn%d(1)\n", i)
+	}
+	src.WriteString("\tprintln(sum)\n}\n")
+
+	dir := writeMultiBuildModule(t, map[string]string{"main.go": src.String()})
+	for _, p := range []int{1, 4} {
+		t.Run(fmt.Sprintf("p=%d", p), func(t *testing.T) {
+			cfg := NewDefaultConf(ModeBuild)
+			cfg.OptLevel = optlevel.Os
+			cfg.BuildParallelism = p
+			cfg.ForceRebuild = true
+			cfg.OutFile = filepath.Join(dir, fmt.Sprintf("probe_p%d%s", p, defaultAppExt(cfg)))
+			aliasAdded := false
+			cfg.ModuleHook = func(pkg Package) {
+				if pkg.Name != "main" || pkg.LPkg == nil {
+					return
+				}
+				mod := pkg.LPkg.Module()
+				for fn := mod.FirstFunction(); !fn.IsNil(); fn = gllvm.NextFunction(fn) {
+					if !fn.IsDeclaration() && strings.HasSuffix(fn.Name(), ".fn0") {
+						gllvm.AddAlias(mod, fn.GlobalValueType(), 0, fn, "alt_review_test")
+						aliasAdded = true
+						return
+					}
+				}
+			}
+			if _, err := Build(Invocation{Args: []string{"."}, Dir: dir, Config: cfg}); err != nil {
+				t.Fatalf("build with -p=%d and function alias failed: %v", p, err)
+			}
+			if !aliasAdded {
+				t.Fatal("expected ModuleHook to inject function alias alt_review_test")
+			}
+			assertBuiltProgram(t, cfg.OutFile, "9870")
+		})
+	}
+}
+
+func TestParallelCodegenRespectsSchedulerBudget(t *testing.T) {
+	budget := make(chan struct{}, 4)
+
+	// Simulate 4 active package workers holding all 4 tokens of -p=4.
+	for range 4 {
+		budget <- struct{}{}
+	}
+	if got := acquireCGUExtraSlots(budget, parallelCodegenMaxCGUs-1); got != 0 {
+		t.Fatalf("expected 0 extra CGU slots when all 4 package workers are busy, got %d", got)
+	}
+
+	// Release 2 package workers -> at most 2 extra CGU slots may be borrowed.
+	<-budget
+	<-budget
+	got := acquireCGUExtraSlots(budget, parallelCodegenMaxCGUs-1)
+	if got != 2 {
+		t.Fatalf("expected 2 extra CGU slots when 2/4 workers are busy, got %d", got)
+	}
+	if len(budget) != 4 {
+		t.Fatalf("expected budget completely saturated at 4, got %d", len(budget))
+	}
+	// Another concurrent package trying to borrow gets 0.
+	if second := acquireCGUExtraSlots(budget, parallelCodegenMaxCGUs-1); second != 0 {
+		t.Fatalf("expected 0 extra slots for concurrent package when budget is full, got %d", second)
+	}
+	releaseCGUExtraSlots(budget, got)
+	if len(budget) != 2 {
+		t.Fatalf("expected 2 busy slots remaining after CGU release, got %d", len(budget))
+	}
+	<-budget
+	<-budget
+	if len(budget) != 0 {
+		t.Fatalf("expected empty budget after all workers finish, got %d", len(budget))
 	}
 }
 

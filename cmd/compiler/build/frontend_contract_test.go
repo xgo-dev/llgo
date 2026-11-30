@@ -4,12 +4,14 @@
 package build
 
 import (
+	"archive/zip"
 	"encoding/json"
 	"fmt"
 	"go/ast"
 	"go/parser"
 	"go/token"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -225,9 +227,12 @@ func TestPerSymbolInlineConsumerContract(t *testing.T) {
 	dir := writeMultiBuildModule(t, map[string]string{
 		"leaf/leaf.go": "",
 		"bystander/bystander.go": `package bystander
-import "example.com/multibuild/leaf"
+import (
+	"example.com/multibuild/leaf"
+	"reflect"
+)
 //go:noinline
-func Keep(x int) int { return leaf.Token(x).Other() }`,
+func Keep(x int) int { _ = reflect.TypeOf(x); return leaf.Token(x).Other() }`,
 		"caller/caller.go": `package caller
 import "example.com/multibuild/leaf"
 //go:noinline
@@ -333,4 +338,167 @@ func (t Token) Other() int { return int(t) + 10 }
 		"leaf": true, "bystander": true, "caller": true,
 		"transnoinline": true, "transinline": true, "devirt": true,
 	})
+}
+
+func TestTransitiveIntraPackageInlineConsumerContract(t *testing.T) {
+	t.Setenv("GOWORK", "off")
+	t.Setenv(llgoBuildCache, "1")
+	t.Setenv(llgoEscapeCache, "1")
+	dir := writeMultiBuildModule(t, map[string]string{
+		"leaf/leaf.go": "",
+		"client/client.go": `package client
+import "example.com/multibuild/leaf"
+//go:noinline
+func Run(x int) int { return leaf.Exported(x) }`,
+		"main.go": `package main
+import "example.com/multibuild/client"
+func main() { println(client.Run(10)) }`,
+	})
+
+	leafSrc := func(delta int) string {
+		return fmt.Sprintf(`package leaf
+func helper(x int) int { return x + %d }
+func Exported(x int) int { return helper(x) + 3 }
+`, delta)
+	}
+
+	buildAndCheck := func(forceRebuild bool, want string) {
+		t.Helper()
+		cfg := NewDefaultConf(ModeBuild)
+		cfg.OptLevel = optlevel.Os
+		cfg.ForceRebuild = forceRebuild
+		cfg.OutFile = filepath.Join(dir, "probe"+defaultAppExt(cfg))
+		if _, err := Build(Invocation{Args: []string{"."}, Dir: dir, Config: cfg}); err != nil {
+			t.Fatal(err)
+		}
+		assertBuiltProgram(t, cfg.OutFile, want)
+	}
+
+	// Cold build: 10 + 1 + 3 = 14.
+	writeFile(t, filepath.Join(dir, "leaf", "leaf.go"), leafSrc(1))
+	buildAndCheck(false, "14")
+
+	// Edit ONLY leaf.helper (pure scalar inside a leaf package with no local deps):
+	// warm build must invalidate client and match -a rebuild (10 + 7 + 3 = 20).
+	writeFile(t, filepath.Join(dir, "leaf", "leaf.go"), leafSrc(7))
+	buildAndCheck(false, "20")
+	buildAndCheck(true, "20")
+}
+
+func TestVersionedBridgeToLocalInlineConsumerContract(t *testing.T) {
+	t.Setenv("GOWORK", "off")
+	t.Setenv(llgoBuildCache, "1")
+	t.Setenv(llgoEscapeCache, "1")
+
+	// Publish a real versioned module example.com/bridge@v1.0.0 via a local
+	// file:// GOPROXY so go list reports Module.Version == "v1.0.0" (Replace == nil),
+	// while example.com/leaf is replaced locally.
+	proxyDir := t.TempDir()
+	modDir := filepath.Join(proxyDir, "example.com", "bridge", "@v")
+	if err := os.MkdirAll(modDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	bridgeMod := "module example.com/bridge\n\ngo 1.20\n\nrequire example.com/leaf v0.0.0\n"
+	bridgeGo := `package bridge
+import "example.com/leaf"
+func Forward(x int) int { return leaf.Calc(x) + 3 }
+`
+	writeFile(t, filepath.Join(modDir, "list"), "v1.0.0\n")
+	writeFile(t, filepath.Join(modDir, "v1.0.0.info"), `{"Version":"v1.0.0","Time":"2026-01-01T00:00:00Z"}`)
+	writeFile(t, filepath.Join(modDir, "v1.0.0.mod"), bridgeMod)
+	zipFile, err := os.Create(filepath.Join(modDir, "v1.0.0.zip"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	zw := zip.NewWriter(zipFile)
+	for name, body := range map[string]string{
+		"example.com/bridge@v1.0.0/go.mod":    bridgeMod,
+		"example.com/bridge@v1.0.0/bridge.go": bridgeGo,
+	} {
+		w, err := zw.Create(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := w.Write([]byte(body)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := zipFile.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	modCacheDir := t.TempDir()
+	t.Cleanup(func() {
+		_ = filepath.WalkDir(modCacheDir, func(path string, d os.DirEntry, err error) error {
+			if err == nil {
+				_ = os.Chmod(path, 0o700)
+			}
+			return nil
+		})
+	})
+	t.Setenv("GOPROXY", "file://"+filepath.ToSlash(proxyDir))
+	t.Setenv("GOSUMDB", "off")
+	t.Setenv("GOMODCACHE", modCacheDir)
+
+	root := t.TempDir()
+	writeFile(t, filepath.Join(root, "go.mod"), `module example.com/app
+
+go 1.20
+
+require (
+	example.com/bridge v1.0.0
+	example.com/leaf v0.0.0
+)
+
+replace example.com/leaf v0.0.0 => ./leaf
+`)
+	for _, sub := range []string{"leaf", "client"} {
+		if err := os.MkdirAll(filepath.Join(root, sub), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeFile(t, filepath.Join(root, "leaf", "go.mod"), "module example.com/leaf\n\ngo 1.20\n")
+	writeFile(t, filepath.Join(root, "client", "client.go"), `package client
+import "example.com/bridge"
+//go:noinline
+func Run(x int) int { return bridge.Forward(x) }
+`)
+	writeFile(t, filepath.Join(root, "main.go"), `package main
+import "example.com/app/client"
+func main() { println(client.Run(10)) }
+`)
+
+	leafSrc := func(delta int) string {
+		return fmt.Sprintf("package leaf\nfunc Calc(x int) int { return x + %d }\n", delta)
+	}
+
+	buildAndCheck := func(forceRebuild bool, want string) {
+		t.Helper()
+		cfg := NewDefaultConf(ModeBuild)
+		cfg.OptLevel = optlevel.Os
+		cfg.ForceRebuild = forceRebuild
+		cfg.OutFile = filepath.Join(root, "probe"+defaultAppExt(cfg))
+		if _, err := Build(Invocation{Args: []string{"."}, Dir: root, Config: cfg}); err != nil {
+			t.Fatal(err)
+		}
+		assertBuiltProgram(t, cfg.OutFile, want)
+	}
+
+	// Cold build: 10 + 1 + 3 = 14.
+	writeFile(t, filepath.Join(root, "leaf", "leaf.go"), leafSrc(1))
+	tidy := exec.Command("go", "mod", "tidy")
+	tidy.Dir = root
+	if out, err := tidy.CombinedOutput(); err != nil {
+		t.Fatalf("go mod tidy failed: %v\n%s", err, out)
+	}
+	buildAndCheck(false, "14")
+
+	// Edit local leaf.Calc (behind versioned bridge@v1.0.0):
+	// warm build must invalidate client and match -a rebuild (10 + 7 + 3 = 20).
+	writeFile(t, filepath.Join(root, "leaf", "leaf.go"), leafSrc(7))
+	buildAndCheck(false, "20")
+	buildAndCheck(true, "20")
 }

@@ -22,7 +22,7 @@ import (
 	"github.com/xgo-dev/llgo/types"
 )
 
-const frontendExportVersion = 12
+const frontendExportVersion = 13
 
 type frontendFunction struct {
 	ID       string
@@ -237,14 +237,12 @@ func (f *frontendCache) inputKey(pkg Package) (string, error) {
 				}
 				if len(depInline) > 0 {
 					f.depInlineAll[id] = depInline
-				}
-				if localDep || len(depInline) > 0 {
 					if callees, ok := f.loadCalleeSet(baseKey); ok {
 						f.calleeCertHit[id] = true
 						if overlay := f.inlineOverlayDigest(baseKey, callees); overlay != "" {
 							key = frontendDigest([]byte(baseKey + "\x00inline:" + overlay))
 						}
-					} else if len(depInline) > 0 {
+					} else {
 						all := make([]string, 0, len(depInline))
 						for cid := range depInline {
 							all = append(all, cid)

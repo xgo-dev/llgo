@@ -428,7 +428,7 @@ func (c *context) dependencyFingerprint(dep *packages.Package) (depEntry, error)
 		if loaded.AltPkg != nil {
 			plans = append(plans, c.frontendOptions.UnusedGlobalInits.CacheKeys(c.progSSA.Package(loaded.AltPkg.Types))...)
 		}
-		if v := moduleVersion(dep.Module); v != "" && loaded.AltPkg == nil && len(plans) == 0 && !packageHasOverlay(dep, c.buildConf) {
+		if v := moduleVersion(dep.Module); v != "" && loaded.AltPkg == nil && len(plans) == 0 && !packageHasOverlay(dep, c.buildConf) && !c.frontend.hasLocalDep[dep.ID] {
 			entry.Version = v
 			return entry, nil
 		}

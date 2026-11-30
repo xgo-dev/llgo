@@ -249,6 +249,10 @@ func lockPackageBuild(ctx *context, task *packageBuildTask, verbose bool) *os.Fi
 }
 
 func buildPackage(ctx *context, task *packageBuildTask, verbose, isolated bool) error {
+	if ctx.codegenBudget != nil {
+		ctx.codegenBudget <- struct{}{}
+		defer func() { <-ctx.codegenBudget }()
+	}
 	defer task.pkg.cleanupTemporaryObjFiles()
 	if lock := lockPackageBuild(ctx, task, verbose); lock != nil {
 		defer cachelock.Release(lock)
@@ -475,6 +479,7 @@ func (ctx *context) newBackendTask(session backendSession) *context {
 		sizePruningRoots:      ctx.sizePruningRoots,
 		cTransformer:          session.transformer,
 		buildTrace:            ctx.buildTrace,
+		codegenBudget:         ctx.codegenBudget,
 		sfilesCache:           ctx.sfilesCache,
 		sfilesFrozen:          true,
 		llgoFilesCache:        ctx.llgoFilesCache,

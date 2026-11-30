@@ -49,7 +49,7 @@ func (f *frontendCache) consumerContract(p Package, input, local string) consume
 	fallback := consumerContractResult{SurfaceLocal: local}
 	c := f.ctx
 	if p.Module == nil || moduleVersion(p.Module) != "" || p.Name == "main" || p.ForTest != "" ||
-		p.AltPkg != nil || p.SSA == nil || p.cachedPkgInputs == nil || c.mode != ModeBuild ||
+		p.AltPkg != nil || isRuntimePkg(p.PkgPath) || p.SSA == nil || p.cachedPkgInputs == nil || c.mode != ModeBuild ||
 		c.buildConf.Coverage != nil || c.buildConf.Goarch == "wasm" || len(c.patchFiles[p.PkgPath]) != 0 {
 		return fallback
 	}
@@ -265,6 +265,59 @@ func (f *frontendCache) collectPackageInlineCallees(pkg Package) ([]string, bool
 	callees := make(map[string]bool)
 	visited := make(map[*ssa.Function]int) // fn -> shallowest visited depth
 	var walk func(fn *ssa.Function, level int) bool
+	visitCallee := func(callee *ssa.Function, level int) bool {
+		if callee == nil {
+			return true
+		}
+		target := cl.ResolveInlineTarget(callee, f.ctx.patches)
+		if target == nil || target.Pkg == nil {
+			return true
+		}
+		owner := f.owners[target.Pkg]
+		if owner == nil || owner == pkg {
+			return true
+		}
+		// Only packages that own or transitively reach omitted pure-scalar
+		// inline bodies (f.pkgInlineIDs) can hide body changes from pkg's
+		// baseKey; all other packages already contribute full source digests.
+		if len(f.pkgInlineIDs[owner.ID]) == 0 {
+			return true
+		}
+		if owner.AltPkg != nil {
+			// Patched package reaching an omitted inline body: fail closed.
+			return false
+		}
+		if owner.Module != nil && moduleVersion(owner.Module) == "" {
+			if cid := contractFuncID(owner.ID, target); cid != "" {
+				callees[cid] = true
+			}
+		}
+		if level >= maxDepth {
+			return true
+		}
+		// Bodyless Go declarations (e.g. assembly stubs) can never be inlined.
+		if decl, ok := target.Syntax().(*ast.FuncDecl); ok && decl.Body == nil {
+			return true
+		}
+		canInline := false
+		if len(target.Blocks) > 0 {
+			canInline = !target.NoInline && cl.FrontendBodyFitsInlineBudget(target)
+		} else if cost, ok := costs[f.functionID(target)]; ok {
+			canInline = cost <= bodyBudget
+		} else if target.Pkg.BuildFunction(target) {
+			canInline = !target.NoInline && cl.FrontendBodyFitsInlineBudget(target)
+		} else {
+			// Cannot prove whether target can inline or reach local scalar bodies.
+			return false
+		}
+		if !canInline {
+			return true
+		}
+		if len(target.Blocks) == 0 && !target.Pkg.BuildFunction(target) {
+			return false
+		}
+		return walk(target, level+1)
+	}
 	walk = func(fn *ssa.Function, level int) bool {
 		if fn == nil || level > maxDepth {
 			return true
@@ -293,93 +346,35 @@ func (f *frontendCache) collectPackageInlineCallees(pkg Package) ([]string, bool
 					invokedNames = append(invokedNames, common.Method.Name())
 					continue
 				}
-				callee := common.StaticCallee()
-				if callee == nil {
-					continue
-				}
-				target := cl.ResolveInlineTarget(callee, f.ctx.patches)
-				if target == nil || target.Pkg == nil {
-					continue
-				}
-				owner := f.owners[target.Pkg]
-				if owner == nil || owner == pkg {
-					continue
-				}
-				// Only local workspace packages can carry consumerContract entries.
-				if owner.Module == nil || moduleVersion(owner.Module) != "" || owner.AltPkg != nil {
-					continue
-				}
-				if cid := contractFuncID(owner.ID, target); cid != "" {
-					callees[cid] = true
-				}
-				if level >= maxDepth {
-					continue
-				}
-				// Recurse into local callees that may transitively reach inlineable
-				// pure scalar bodies in owner's dependencies.
-				if !f.hasLocalDep[owner.ID] && len(f.depInlineAll[owner.ID]) == 0 {
-					continue
-				}
-				canInline := false
-				if len(target.Blocks) > 0 {
-					canInline = !target.NoInline && cl.FrontendBodyFitsInlineBudget(target)
-				} else if cost, ok := costs[f.functionID(target)]; ok {
-					canInline = cost <= bodyBudget
-				} else {
-					// Unknown cost for an unbuilt local callee: try building it.
-					if target.Pkg.BuildFunction(target) {
-						canInline = !target.NoInline && cl.FrontendBodyFitsInlineBudget(target)
-					} else {
-						return false
-					}
-				}
-				if canInline {
-					if len(target.Blocks) == 0 && !target.Pkg.BuildFunction(target) {
-						return false
-					}
-					if !walk(target, level+1) {
-						return false
-					}
+				if !visitCallee(common.StaticCallee(), level) {
+					return false
 				}
 			}
 		}
 		if len(boxed) > 0 && len(invokedNames) > 0 {
+			lookupPkg := pkg.Types
+			if fn.Pkg != nil && fn.Pkg.Pkg != nil {
+				lookupPkg = fn.Pkg.Pkg
+			}
 			for _, concrete := range boxed {
 				mset := f.ctx.progSSA.MethodSets.MethodSet(concrete)
 				for _, name := range invokedNames {
-					sel := mset.Lookup(pkg.Types, name)
+					sel := mset.Lookup(lookupPkg, name)
 					if sel == nil {
 						sel = mset.Lookup(nil, name)
 					}
 					if sel == nil {
 						continue
 					}
-					mfn := f.ctx.progSSA.MethodValue(sel)
-					if mfn == nil || mfn.Pkg == nil {
-						continue
-					}
-					target := cl.ResolveInlineTarget(mfn, f.ctx.patches)
-					if target == nil || target.Pkg == nil {
-						continue
-					}
-					owner := f.owners[target.Pkg]
-					if owner == nil || owner == pkg || owner.Module == nil || moduleVersion(owner.Module) != "" || owner.AltPkg != nil {
-						continue
-					}
-					if cid := contractFuncID(owner.ID, target); cid != "" {
-						callees[cid] = true
-					}
-					if level < maxDepth && (f.hasLocalDep[owner.ID] || len(f.depInlineAll[owner.ID]) > 0) {
-						if len(target.Blocks) == 0 && !target.Pkg.BuildFunction(target) {
-							return false
-						}
-						if !target.NoInline && cl.FrontendBodyFitsInlineBudget(target) {
-							if !walk(target, level+1) {
-								return false
-							}
-						}
+					if !visitCallee(f.ctx.progSSA.MethodValue(sel), level) {
+						return false
 					}
 				}
+			}
+		}
+		for _, anon := range fn.AnonFuncs {
+			if !walk(anon, level) {
+				return false
 			}
 		}
 		return true
@@ -411,7 +406,7 @@ func (f *frontendCache) collectPackageInlineCallees(pkg Package) ([]string, bool
 // packages that depend on local packages (which may carry inlineable pure scalar
 // contracts), and projects their frontend keys to match the exact warm-build lookup key.
 func (f *frontendCache) captureConsumerCallees() {
-	if len(f.hasLocalDep) == 0 && len(f.depInlineAll) == 0 {
+	if len(f.depInlineAll) == 0 {
 		return
 	}
 	for _, pkg := range f.orderedPackages() {
@@ -419,7 +414,7 @@ func (f *frontendCache) captureConsumerCallees() {
 			continue
 		}
 		baseKey := f.baseKeys[pkg.ID]
-		if baseKey == "" || f.calleeCertHit[pkg.ID] || (!f.hasLocalDep[pkg.ID] && len(f.depInlineAll[pkg.ID]) == 0) {
+		if baseKey == "" || f.calleeCertHit[pkg.ID] || len(f.depInlineAll[pkg.ID]) == 0 {
 			continue
 		}
 		callees, ok := f.collectPackageInlineCallees(pkg)

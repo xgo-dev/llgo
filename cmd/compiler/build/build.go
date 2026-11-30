@@ -1180,6 +1180,7 @@ func buildInvocation(inv Invocation, plan *initialBuildPlan) (result []Package, 
 		frontendOptions: frontendOptions,
 		cTransformer:    cabi.NewTransformer(prog, export.LLVMTarget, export.TargetABI, true),
 		buildTrace:      buildTrace,
+		codegenBudget:   make(chan struct{}, max(1, conf.parallelism())),
 		goVersion:       sourcePatchGoVersion,
 		defaultGODEBUG:  defaultGODEBUG,
 	}
@@ -2103,9 +2104,10 @@ type context struct {
 	testFail bool
 
 	// Cache related fields
-	cacheManager *cacheManager
-	posCache     frontendPosCache
-	llvmVersion  string
+	cacheManager  *cacheManager
+	posCache      frontendPosCache
+	codegenBudget chan struct{}
+	llvmVersion   string
 	// goVersion is the GOVERSION of the GOROOT whose standard library is being
 	// compiled. collectEnvInputs records it through sourceGoVersion; compiled
 	// programs report it through addDefaultRuntimeGlobals as runtime.Version().
