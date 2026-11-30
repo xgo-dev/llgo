@@ -21,6 +21,7 @@ type Invocation struct {
 	// compileOnly and disableMultiFallback are used by the multi-package
 	// failure recovery path. They are intentionally not part of Config: a
 	// caller-visible ModeBuild still has normal cmd/go output semantics.
+	artifactOnly         bool // CLI build only needs the published executable, not Package handles.
 	compileOnly          bool
 	disableMultiFallback bool
 	// Feature groups preserve the original multi-build output contract while

@@ -560,6 +560,12 @@ func Do(args []string, conf *Config) ([]Package, error) {
 	return Build(Invocation{Args: args, Config: conf})
 }
 
+// BuildArtifact runs the build command without requesting in-memory package handles.
+func BuildArtifact(args []string, conf *Config) error {
+	_, err := Build(Invocation{Args: args, Config: conf, artifactOnly: true})
+	return err
+}
+
 // Build executes one build invocation.
 func Build(inv Invocation) ([]Package, error) {
 	dir := inv.Dir
@@ -1203,6 +1209,17 @@ func buildInvocation(inv Invocation, plan *initialBuildPlan) (result []Package, 
 		ctx.frontend.loader = typeLoader
 		typeLoader.ctx = ctx
 	}
+	if inv.artifactOnly && !inv.multipleInitials && ctx.frontend != nil {
+		ctx.executableAction = ctx.newExecutableAction(buildMode)
+		if action := ctx.executableAction; action != nil {
+			defer action.close()
+			if action.hit(ctx) {
+				span := buildTrace.startCoordinator("reuse executable", map[string]any{"output": action.output})
+				span.done()
+				return nil, nil
+			}
+		}
+	}
 	if ctx.frontend != nil {
 		if err := ctx.frontend.prepare(); err != nil {
 			return nil, err
@@ -1399,6 +1416,9 @@ func buildInvocation(inv Invocation, plan *initialBuildPlan) (result []Package, 
 		mockable.Exit(1)
 	}
 
+	if len(linkErrs) == 0 && ctx.executableAction != nil {
+		ctx.executableAction.publish()
+	}
 	return allPkgs, errors.Join(linkErrs...)
 }
 
@@ -1685,6 +1705,7 @@ func goCompatibleWasmRunner(conf *Config) string {
 
 func newLinkExecutionContext(ctx *context, plan *mainLinkPlan) *context {
 	return &context{
+		executableAction:     ctx.executableAction,
 		prog:                 ctx.prog,
 		mode:                 ctx.mode,
 		buildConf:            ctx.buildConf,
@@ -2025,6 +2046,8 @@ const (
 )
 
 type context struct {
+	executableAction *executableAction
+
 	fingerprintPrefix string // finalized env and common YAML for this target program
 
 	sourceDigests  *sourceDigests
@@ -2552,6 +2575,21 @@ func publishPackageArchive(ctx *context, task *packageBuildTask, verbose bool) e
 }
 
 func appendExternalLinkArgs(ctx *context, aPkg *aPackage, spec string) {
+	pkgLinkArgs, expdArgs, libDirs := externalLinkArgs(ctx.commands, spec)
+	if len(pkgLinkArgs) == 0 {
+		panic(fmt.Sprintf("'%s' cannot locate the external library", spec))
+	}
+	atomic.AddInt32(&ctx.nLibdir, libDirs)
+	if ctx.buildConf.CheckLinkArgs {
+		if err := ctx.compiler().CheckLinkArgs(pkgLinkArgs, isWasmTarget(ctx.buildConf.Goos)); err != nil {
+			panic(fmt.Sprintf("test link args '%s' failed\n\texpanded to: %v\n\tresolved to: %v\n\terror: %v", spec, expdArgs, pkgLinkArgs, err))
+		}
+	}
+	aPkg.LinkArgs = append(aPkg.LinkArgs, pkgLinkArgs...)
+}
+
+func externalLinkArgs(commands commandEnv, spec string) ([]string, []string, int32) {
+	var libDirs int32
 	// need to be linked with external library
 	// format: ';' separated alternative link methods. e.g.
 	//   link: $LLGO_LIB_PYTHON; $(pkg-config --libs python3-embed); -lpython3
@@ -2560,8 +2598,8 @@ func appendExternalLinkArgs(ctx *context, aPkg *aPackage, spec string) {
 	for _, alt := range altParts {
 		alt = strings.TrimSpace(alt)
 		if strings.ContainsRune(alt, '$') {
-			expdArgs = append(expdArgs, xenv.ExpandEnvToArgsWith(alt, ctx.commands.dir, ctx.commands.environ)...)
-			atomic.AddInt32(&ctx.nLibdir, 1)
+			expdArgs = append(expdArgs, xenv.ExpandEnvToArgsWith(alt, commands.dir, commands.environ)...)
+			libDirs++
 		} else {
 			fields := strings.Fields(alt)
 			expdArgs = append(expdArgs, fields...)
@@ -2571,7 +2609,7 @@ func appendExternalLinkArgs(ctx *context, aPkg *aPackage, spec string) {
 		}
 	}
 	if len(expdArgs) == 0 {
-		panic(fmt.Sprintf("'%s' cannot locate the external library", spec))
+		return nil, nil, libDirs
 	}
 
 	pkgLinkArgs := make([]string, 0, 3)
@@ -2583,15 +2621,10 @@ func appendExternalLinkArgs(ctx *context, aPkg *aPackage, spec string) {
 		pkgLinkArgs = append(pkgLinkArgs, "-l"+lib)
 		if dir != "" {
 			pkgLinkArgs = append(pkgLinkArgs, "-L"+dir)
-			atomic.AddInt32(&ctx.nLibdir, 1)
+			libDirs++
 		}
 	}
-	if ctx.buildConf.CheckLinkArgs {
-		if err := ctx.compiler().CheckLinkArgs(pkgLinkArgs, isWasmTarget(ctx.buildConf.Goos)); err != nil {
-			panic(fmt.Sprintf("test link args '%s' failed\n\texpanded to: %v\n\tresolved to: %v\n\terror: %v", spec, expdArgs, pkgLinkArgs, err))
-		}
-	}
-	aPkg.LinkArgs = append(aPkg.LinkArgs, pkgLinkArgs...)
+	return pkgLinkArgs, expdArgs, libDirs
 }
 
 var (
@@ -3359,6 +3392,12 @@ func linkObjFiles(ctx *context, app string, objFiles, linkArgs []string, verbose
 	cmd.Verbose = printCmds
 	if needsWasmFinalization(ctx.buildConf) {
 		ctx.effectiveLinkArgs = cmd.LinkArguments(buildArgs...)
+	}
+	if action := ctx.executableAction; action != nil && action.output == linkOutput {
+		if flags, finish := action.track(ctx, cmd, buildArgs, hiddenGlobalArgs); finish != nil {
+			buildArgs = append(buildArgs, flags...)
+			defer finish()
+		}
 	}
 	driverSpan := ctx.linkSpan.startLinkerDriver(linkOutput)
 	linkErr := cmd.Link(buildArgs...)

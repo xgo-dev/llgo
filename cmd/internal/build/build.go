@@ -80,7 +80,7 @@ func runCmd(cmd *base.Command, args []string) {
 
 	args = cmd.Flag.Args()
 
-	_, err := build.Do(args, conf)
+	err := build.BuildArtifact(args, conf)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		mockable.Exit(1)

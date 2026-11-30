@@ -181,59 +181,70 @@ func loadPackagePCLN(pkg Package) error {
 // members (including GNU name/symbol tables) can be skipped without loading
 // machine code. BSD archives put even short filenames in the member payload.
 func readPCLNArchiveMember(path string) ([]byte, error) {
-	f, err := openPCLNArchive(path)
+	var result []byte
+	err := visitArchiveMembers(path, func(name string, data *io.SectionReader) error {
+		if name != packagePCLNMember {
+			return nil
+		}
+		if result != nil {
+			return fmt.Errorf("duplicate %s", packagePCLNMember)
+		}
+		var err error
+		result, err = io.ReadAll(data)
+		return err
+	})
 	if err != nil {
 		return nil, err
+	}
+	if result == nil {
+		return nil, fmt.Errorf("missing %s in %s", packagePCLNMember, path)
+	}
+	return result, nil
+}
+
+func visitArchiveMembers(path string, visit func(string, *io.SectionReader) error) error {
+	f, err := openPCLNArchive(path)
+	if err != nil {
+		return err
 	}
 	defer f.Close()
 	stat, err := f.Stat()
 	if err != nil {
-		return nil, err
+		return err
 	}
 	var magic [8]byte
 	if _, err := io.ReadFull(f, magic[:]); err != nil || string(magic[:]) != "!<arch>\n" {
-		return nil, fmt.Errorf("invalid package archive %s", path)
+		return fmt.Errorf("invalid package archive %s", path)
 	}
-	var result []byte
 	for off := int64(8); off < stat.Size(); {
 		var header [60]byte
 		if _, err := f.ReadAt(header[:], off); err != nil {
-			return nil, err
+			return err
 		}
 		size, err := strconv.ParseInt(strings.TrimSpace(string(header[48:58])), 10, 64)
 		start := off + 60
 		if err != nil || size < 0 || size > stat.Size()-start || string(header[58:]) != "`\n" {
-			return nil, fmt.Errorf("invalid archive member at %d", off)
+			return fmt.Errorf("invalid archive member at %d", off)
 		}
 		off = start + size + size%2
 		name := strings.TrimSuffix(strings.TrimSpace(string(header[:16])), "/")
 		if strings.HasPrefix(name, "#1/") {
 			n, err := strconv.ParseInt(name[3:], 10, 64)
 			if err != nil || n < 0 || n > size || n > 4096 {
-				return nil, fmt.Errorf("invalid BSD archive member name")
+				return fmt.Errorf("invalid BSD archive member name")
 			}
 			buf := make([]byte, n)
 			if _, err := f.ReadAt(buf, start); err != nil {
-				return nil, err
+				return err
 			}
 			name = strings.TrimRight(string(buf), "\x00")
 			start, size = start+n, size-n
 		}
-		if name != packagePCLNMember {
-			continue
-		}
-		if result != nil {
-			return nil, fmt.Errorf("duplicate %s", packagePCLNMember)
-		}
-		result, err = io.ReadAll(io.NewSectionReader(f, start, size))
-		if err != nil {
-			return nil, err
+		if err := visit(name, io.NewSectionReader(f, start, size)); err != nil {
+			return err
 		}
 	}
-	if result == nil {
-		return nil, fmt.Errorf("missing %s in %s", packagePCLNMember, path)
-	}
-	return result, nil
+	return nil
 }
 
 func readPCLNObject(raw []byte) ([]byte, error) {
