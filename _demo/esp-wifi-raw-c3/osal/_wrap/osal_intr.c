@@ -154,7 +154,16 @@ void llgo_osal_storm_reopen(void) {
     if (llgo_osal_storm_masks == 0) {
         return;
     }
-    *(volatile uint32_t *)OSAL_MAC_INT_CLR = 0xFFFFFFFFu;
+    /* W4: do NOT blanket-clear the MAC event register before reopening.
+     * The reopen window is the only time the wifi ISR gets to run (the
+     * emulator latches line 1 at the CPU while masked), and the ISR is the
+     * sole consumer of the MAC interrupt causes. A full W1C here erased
+     * single-shot causes that the ISR had not seen yet - the TX-done bit
+     * (0x80) after the first frame, which left the LMAC tx queue busy
+     * forever and blocked every later TX (auth frames never left the chip,
+     * W4 stalled). The ISR clears whatever it processes itself, so it must
+     * see the pending causes first. The PWR W1C stays: that stale latch
+     * has no ISR-side consumer. */
     *(volatile uint32_t *)OSAL_PWR_INT_CLR = 0xFFFFFFFFu;
     OSAL_REG32(OSAL_INT_EN_REG) |= 0x2u;
 }
