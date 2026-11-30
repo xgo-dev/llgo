@@ -772,3 +772,223 @@ func Result() bool { return scalar[int64]() && wrapped[int64]() && nilOperand[in
 		t.Fatal("operand emitted into Windows/386 module")
 	}
 }
+
+func TestRewriteUnsafeOperandsSkipsUnsupportedForms(t *testing.T) {
+	RewriteUnsafeOperands(nil, nil)
+
+	fset := token.NewFileSet()
+	file, err := parser.ParseFile(fset, "foo.go", `package foo
+import "unsafe"
+type S struct { Value int }
+func (s S) Method() int { return 0 }
+func f(s S) {
+	_ = unsafe.Offsetof(s.Method)
+	_ = unsafe.Sizeof(s.Value)
+	_ = unsafe.Offsetof(s.Value)
+}
+`, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	info := &types.Info{
+		Types:      make(map[ast.Expr]types.TypeAndValue),
+		Defs:       make(map[*ast.Ident]types.Object),
+		Uses:       make(map[*ast.Ident]types.Object),
+		Instances:  make(map[*ast.Ident]types.Instance),
+		Selections: make(map[*ast.SelectorExpr]*types.Selection),
+		Scopes:     make(map[ast.Node]*types.Scope),
+		Implicits:  make(map[ast.Node]types.Object),
+	}
+	conf := types.Config{Importer: packages.NewImporter(fset)}
+	_, _ = conf.Check("foo", fset, []*ast.File{file}, info)
+	ast.Inspect(file, func(node ast.Node) bool {
+		if selector, ok := node.(*ast.SelectorExpr); ok && selector.Sel.Name == "Value" {
+			delete(info.Selections, selector)
+		}
+		return true
+	})
+	RewriteUnsafeOperands([]*ast.File{file}, info)
+
+	file, err = parser.ParseFile(fset, "pointer.go", `package foo
+import "unsafe"
+type S[T any] struct { Value T }
+func pointer[T any](p *S[T]) uintptr { return unsafe.Offsetof(p.Value) }
+`, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	info = &types.Info{
+		Types: make(map[ast.Expr]types.TypeAndValue), Defs: make(map[*ast.Ident]types.Object),
+		Uses: make(map[*ast.Ident]types.Object), Instances: make(map[*ast.Ident]types.Instance),
+		Selections: make(map[*ast.SelectorExpr]*types.Selection), Scopes: make(map[ast.Node]*types.Scope),
+		Implicits: make(map[ast.Node]types.Object),
+	}
+	_, _ = conf.Check("foo", fset, []*ast.File{file}, info)
+	ast.Inspect(file, func(node ast.Node) bool {
+		if selector, ok := node.(*ast.SelectorExpr); ok {
+			if selection := info.Selections[selector]; selection != nil && selection.Kind() == types.FieldVal {
+				info.Selections[selector] = nil
+			}
+		}
+		return true
+	})
+	RewriteUnsafeOperands([]*ast.File{file}, info)
+}
+
+func TestRewriteUnsafeOperandsSkipsFilesWithoutUnsafe(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		src  string
+	}{
+		{"no import", "package foo\nfunc f() {}"},
+		{"blank unsafe", "package foo\nimport _ \"unsafe\"\nfunc f() {}"},
+		{"blank unsafe raw string", "package foo\nimport _ `unsafe`\nfunc f() {}"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fset := token.NewFileSet()
+			file, err := parser.ParseFile(fset, "foo.go", tc.src, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			// An incomplete declaration makes an accidental AST walk fail.
+			file.Decls = append(file.Decls, (*ast.FuncDecl)(nil))
+			RewriteUnsafeOperands([]*ast.File{file}, &types.Info{})
+		})
+	}
+}
+
+func TestContainsTypeParamRecursiveAndAlias(t *testing.T) {
+	const src = `package p
+	type Node struct { Next *Node }
+	type Generic[T any] struct { Next *Generic[T]; Value T }
+	type Alias[T any] = Generic[T]
+	type Phantom[T any] = int
+	func f[T any](a Node, b Generic[T], c Generic[int], d Alias[T], e Alias[int], f Phantom[T], g Phantom[int]) {}
+	`
+	fset := token.NewFileSet()
+	file, err := parser.ParseFile(fset, "types.go", src, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pkg, err := new(types.Config).Check("p", fset, []*ast.File{file}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	params := pkg.Scope().Lookup("f").Type().(*types.Signature).Params()
+	want := []bool{false, true, false, true, false, true, false}
+	for i, expected := range want {
+		param := params.At(i)
+		if got := containsTypeParam(param.Type()); got != expected {
+			t.Errorf("%s (%s): got %v, want %v", param.Name(), param.Type(), got, expected)
+		}
+	}
+}
+
+func TestRewriteUnsafeArrayConstraintRepresentation(t *testing.T) {
+	const src = `package foo
+import "unsafe"
+//llgo:cdecl
+type Native[T any, A ~[2]T] struct { Items A }
+type Arrays[T any] interface { ~[2]T }
+type Embedded[T any] interface { Arrays[T] }
+type Union[T any] interface { ~[2]T | ~[3]T }
+type Mixed[T any] interface { ~[2]T | ~[3]T | ~*[2]T | ~*[3]T | ~[]T }
+//llgo:cdecl
+type MixedNative[T any, A Mixed[T]] struct { Items A }
+func mixedSize[T any, A Mixed[T]](p *MixedNative[T,A], i int) uintptr { return unsafe.Sizeof(p.Items[i]) }
+func mixedAlign[T any, A Mixed[T]](p *MixedNative[T,A], i int) uintptr { return unsafe.Alignof(p.Items[i]) }
+func mixedUnevaluated[T any, A Mixed[T]](p *MixedNative[T,A]) uintptr { return unsafe.Sizeof(p.Items[panicIndex()]) }
+type ArrayPointers[T any] interface { ~*[2]T | ~*[3]T }
+//llgo:cdecl
+type PointerNative[T any, A ArrayPointers[T]] struct { Items A }
+func pointerSize[T any, A ArrayPointers[T]](p *PointerNative[T,A], i int) uintptr { return unsafe.Sizeof(p.Items[i]) }
+func pointerAlign[T any, A ArrayPointers[T]](p PointerNative[T,A], i int) uintptr { return unsafe.Alignof(p.Items[i]) }
+func panicIndex() int { panic("index evaluated") }
+func pointerUnevaluated[T any, A ArrayPointers[T]](p *PointerNative[T,A]) uintptr { return unsafe.Sizeof(p.Items[panicIndex()]) }
+//llgo:cdecl
+type UnionNative[T any, A Union[T]] struct { Items A }
+func named[T any, A Arrays[T]](p *Native[T,A], i int) uintptr { return unsafe.Sizeof(p.Items[i]) }
+func embedded[T any, A Embedded[T]](p *Native[T,A], i int) uintptr { return unsafe.Sizeof(p.Items[i]) }
+func union[T any, A Union[T]](p *UnionNative[T,A], i int) uintptr { return unsafe.Sizeof(p.Items[i]) }
+func unionAlign[T any, A Union[T]](p *UnionNative[T,A], i int) uintptr { return unsafe.Alignof(p.Items[i]) }
+func element[T any, A ~[2]T](p *Native[T,A], i int) uintptr { return unsafe.Sizeof(p.Items[i]) }
+func alignment[T any, A ~[2]T](p Native[T,A], i int) uintptr { return unsafe.Alignof(p.Items[i]) }
+func Result() uintptr { var p Native[func(),[2]func()]; var u UnionNative[func(),[2]func()]; var q PointerNative[func(),*[2]func()]; var m2 MixedNative[func(),[2]func()]; var m3 MixedNative[func(),[3]func()]; var mp MixedNative[func(),*[3]func()]; var ms MixedNative[func(),[]func()]; return mixedSize(&m2,1)+mixedSize(&m3,2)+mixedSize(&mp,2)+mixedSize(&ms,1)+mixedAlign(&m2,1)+mixedAlign(&m3,2)+mixedAlign(&mp,2)+mixedAlign(&ms,1)+mixedUnevaluated(&mp)+pointerSize(&q,1)+pointerAlign(q,1)+pointerUnevaluated(&q)+ element(&p, 1)+alignment(p,0)+named(&p,1)+embedded(&p,1)+union(&u,1)+unionAlign(&u,1) }
+`
+	for _, target := range []llssa.Target{{GOOS: "darwin", GOARCH: "arm64"}, {GOOS: "windows", GOARCH: "386"}, {GOOS: "wasip1", GOARCH: "wasm", WasmProfile: "w32", WasmProvider: "wasi"}} {
+		t.Run(target.GOOS+"/"+target.GOARCH, func(t *testing.T) {
+			var results [2]map[string]uint64
+			for i, raw := range []bool{true, false} {
+				_, mod := compileRewrittenUnsafeForTarget(t, src, &target, raw)
+				opts := llvm.NewPassBuilderOptions()
+				t.Cleanup(opts.Dispose)
+				if err := mod.RunPasses("default<O2>", llvm.TargetMachine{}, opts); err != nil {
+					t.Fatal(err)
+				}
+				results[i] = make(map[string]uint64)
+				if !raw {
+					for _, name := range []string{"foo.pointerUnevaluated[func(),*[2]func()]", "foo.mixedUnevaluated[func(),*[3]func()]"} {
+						fn := mod.NamedFunction(name)
+						if fn.IsNil() {
+							t.Fatalf("missing %s", name)
+						}
+						if strings.Contains(fn.String(), "panicIndex") || strings.Contains(fn.String(), "PanicIndex") || strings.Contains(fn.String(), "AssertNilDeref") {
+							t.Fatalf("operand evaluated: %s", fn.String())
+						}
+					}
+				}
+				for _, name := range []string{"element[func(),[2]func()]", "alignment[func(),[2]func()]", "named[func(),[2]func()]", "embedded[func(),[2]func()]", "union[func(),[2]func()]", "unionAlign[func(),[2]func()]", "pointerSize[func(),*[2]func()]", "pointerAlign[func(),*[2]func()]", "mixedSize[func(),[2]func()]", "mixedSize[func(),[3]func()]", "mixedSize[func(),*[3]func()]", "mixedSize[func(),[]func()]", "mixedAlign[func(),[2]func()]", "mixedAlign[func(),[3]func()]", "mixedAlign[func(),*[3]func()]", "mixedAlign[func(),[]func()]"} {
+					fn := mod.NamedFunction("foo." + name)
+					if fn.IsNil() {
+						t.Fatalf("missing %s: %s", name, mod.String())
+					}
+					found := false
+					for _, block := range fn.BasicBlocks() {
+						ret := block.LastInstruction()
+						if ret.IsAReturnInst().IsNil() {
+							continue
+						}
+						v := ret.Operand(0).IsAConstantInt()
+						if v.IsNil() {
+							t.Fatalf("%s: %s", name, fn.String())
+						}
+						results[i][name] = v.ZExtValue()
+						found = true
+					}
+					if !found {
+						t.Fatalf("missing return: %s", name)
+					}
+				}
+			}
+			for name, want := range results[0] {
+				if got := results[1][name]; got != want {
+					t.Errorf("%s: rewritten %d, raw %d", name, got, want)
+				}
+			}
+		})
+	}
+}
+
+func TestRewriteUnsafeRecursiveAndGenericAlias(t *testing.T) {
+	const src = `package foo
+import "unsafe"
+type Link struct { Next *Link }
+type Alias[T any] = struct { Value T; Tail byte }
+func trap[T any](v Alias[T]) Alias[T] { panic("operand evaluated") }
+func size[T any](v Alias[T]) uintptr { return unsafe.Sizeof(trap(v)) }
+func align[T any](v Alias[T]) uintptr { return unsafe.Alignof(trap(v)) }
+func offset[T any](v Alias[T]) uintptr { return unsafe.Offsetof(trap(v).Tail) }
+func recursive[T any](v struct { Link Link; Value T }) uintptr { return unsafe.Sizeof(v) }
+func Result() uintptr { var v Alias[uint64]; return size(v)+align(v)+offset(v)+recursive(struct { Link Link; Value uint64 }{}) }
+`
+	_, module := compileRewrittenUnsafe(t, src)
+	for _, name := range []string{"size[uint64]", "align[uint64]", "offset[uint64]", "recursive[uint64]"} {
+		fn := module.NamedFunction("foo." + name)
+		if fn.IsNil() {
+			t.Fatalf("missing %s", name)
+		}
+		if strings.Contains(fn.String(), "foo.trap") {
+			t.Errorf("%s evaluates operand: %s", name, fn.String())
+		}
+	}
+}
