@@ -1,8 +1,8 @@
 package build
 
 import (
-	"github.com/xgo-dev/llgo/cmd/compiler/env"
 	"github.com/xgo-dev/llgo/callgraph/rta"
+	"github.com/xgo-dev/llgo/cmd/compiler/env"
 	"github.com/xgo-dev/llgo/ssa"
 )
 

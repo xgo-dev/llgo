@@ -1,12 +1,12 @@
 package cl
 
 import (
-	"go/token"
 	"github.com/xgo-dev/llgo/types"
+	"go/token"
 
 	llssa "github.com/xgo-dev/llgo/cmd/compiler/llvmgen"
-	"github.com/xgo-dev/llvm"
 	"github.com/xgo-dev/llgo/ssa"
+	"github.com/xgo-dev/llvm"
 )
 
 // OptionalInitializer is an instruction range ending with a package variable store.

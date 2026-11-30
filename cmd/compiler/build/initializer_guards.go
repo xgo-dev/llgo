@@ -2,19 +2,19 @@ package build
 
 import (
 	"fmt"
+	"github.com/xgo-dev/llgo/types"
 	"go/ast"
 	"go/token"
-	"github.com/xgo-dev/llgo/types"
 	"maps"
 	"os"
 	"slices"
 	"strconv"
 
+	"github.com/xgo-dev/llgo/callgraph/rta"
 	"github.com/xgo-dev/llgo/cmd/compiler/cl"
 	"github.com/xgo-dev/llgo/cmd/compiler/crosscompile"
-	"github.com/xgo-dev/llgo/cmd/compiler/packages"
 	llssa "github.com/xgo-dev/llgo/cmd/compiler/llvmgen"
-	"github.com/xgo-dev/llgo/callgraph/rta"
+	"github.com/xgo-dev/llgo/cmd/compiler/packages"
 	"github.com/xgo-dev/llgo/ssa"
 )
 

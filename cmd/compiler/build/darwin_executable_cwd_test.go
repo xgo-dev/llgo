@@ -1,17 +1,17 @@
 package build
 
 import (
-	"go/token"
 	"github.com/xgo-dev/llgo/types"
+	"go/token"
 	"path/filepath"
 	"slices"
 	"testing"
 
 	"github.com/xgo-dev/llgo/cmd/compiler/buildenv"
+	llssa "github.com/xgo-dev/llgo/cmd/compiler/llvmgen"
 	"github.com/xgo-dev/llgo/cmd/compiler/lto"
 	"github.com/xgo-dev/llgo/cmd/compiler/optlevel"
 	"github.com/xgo-dev/llgo/cmd/compiler/packages"
-	llssa "github.com/xgo-dev/llgo/cmd/compiler/llvmgen"
 
 	"github.com/xgo-dev/llgo/callgraph/rta"
 	"github.com/xgo-dev/llgo/ssa"

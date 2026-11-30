@@ -424,7 +424,7 @@ echo '"%s" "-platform_version" "macos" "14.0" "14.0" "-arch" "arm64" "-o" "/tmp/
 		t.Fatal(err)
 	}
 	baseCtx := &context{
-		commands: commandEnv{dir: workDir, environ: os.Environ()},
+		commands:  commandEnv{dir: workDir, environ: os.Environ()},
 		buildConf: &Config{Goos: "darwin", Goarch: "arm64", BuildMode: BuildModeExe},
 	}
 

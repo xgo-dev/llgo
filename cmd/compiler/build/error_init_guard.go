@@ -1,9 +1,9 @@
 package build
 
 import (
+	"github.com/xgo-dev/llgo/types"
 	"go/constant"
 	"go/token"
-	"github.com/xgo-dev/llgo/types"
 
 	"github.com/xgo-dev/llgo/cmd/compiler/cl"
 	"github.com/xgo-dev/llgo/ssa"

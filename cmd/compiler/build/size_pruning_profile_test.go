@@ -2,8 +2,8 @@ package build
 
 import (
 	"bytes"
-	"go/token"
 	"github.com/xgo-dev/llgo/types"
+	"go/token"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -11,13 +11,13 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/xgo-dev/llgo/cmd/compiler/cl"
 	buildenv "github.com/xgo-dev/llgo/cmd/compiler/buildenv"
+	"github.com/xgo-dev/llgo/cmd/compiler/cl"
 	"github.com/xgo-dev/llgo/cmd/compiler/crosscompile"
+	llssa "github.com/xgo-dev/llgo/cmd/compiler/llvmgen"
 	"github.com/xgo-dev/llgo/cmd/compiler/lto"
 	"github.com/xgo-dev/llgo/cmd/compiler/optlevel"
 	"github.com/xgo-dev/llgo/cmd/compiler/packages"
-	llssa "github.com/xgo-dev/llgo/cmd/compiler/llvmgen"
 	"github.com/xgo-dev/llgo/ssa"
 )
 
