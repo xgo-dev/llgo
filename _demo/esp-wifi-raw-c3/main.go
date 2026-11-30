@@ -92,7 +92,11 @@ func main() {
 	osal.Pl("wifi-raw-c3: netstack reg rc=" + i32s(osal.NetstackRegister()) + "\n")
 	osal.Pl("wifi-raw-c3: set ps none rc=" + i32s(osal.WifiSetPs(0)) + "\n")
 	osal.GicOpsProbe()
-	osal.ProbeGicWrite(0x42c, 120)
+	// Channel-walk budget: the connect op's total budget is 1080 ms and its
+	// per-channel dwell follows g_ic+0x42c, so 14 channels need <= 77 ms each
+	// to finish inside the budget - at 120 ms the walk times out mid-list and
+	// the completion path (scan_done -> connect match) never runs.
+	osal.ProbeGicWrite(0x42c, 60)
 	osal.ProbeGicWrite(0x430, 360)
 	osal.ProbeGicWrite(0x434, 30)
 	// Table-state dumps before the scan command (S31 shape): the wdev funcs
