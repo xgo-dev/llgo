@@ -106,9 +106,7 @@ func configureOptionalInitializers(ctx *context, goroot string, inputs *linkPrun
 	}
 
 	symbolRoots := make(map[string]bool)
-	for name, target := range ctx.prog.Linknames() {
-		symbolRoots[name], symbolRoots[target] = true, true
-	}
+	addLinknameRoots(ctx.prog, symbolRoots)
 	for _, name := range assembly {
 		symbolRoots[name] = true
 	}

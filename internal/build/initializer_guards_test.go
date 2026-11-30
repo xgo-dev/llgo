@@ -42,8 +42,8 @@ func Touch() {}
 `
 	for _, tc := range []struct {
 		name, source, entry     string
-		asmRoot                 string
-		open, linkname          bool
+		asmRoot, aliasTarget    string
+		open                    bool
 		embedded, wasi, browser bool
 		wantGuard, wantDrop     bool
 		wantOrder               []string
@@ -55,10 +55,11 @@ func Touch() {}
 		{name: "unknown foreign input", entry: `import "data"; func main() {}`, open: true, wantGuard: true},
 		{name: "assembly global", entry: `import "data"; func main() {}`, asmRoot: "data.Table", wantGuard: true},
 		{name: "assembly caller", entry: `import "data"; func main() {}`, asmRoot: "data.Lookup", wantGuard: true},
-		{name: "linkname caller", entry: `import "data"; func main() {}`, linkname: true, wantGuard: true},
+		{name: "linkname caller", entry: `import "data"; func main() {}`, aliasTarget: "data.Lookup", wantGuard: true},
 		{name: "independent initialization", source: data + `func init() { println("effect") }`, entry: `import "data"; func main() {}`, wantGuard: true, wantDrop: true},
 		{name: "map retains dynamic pointer after source is cleared", source: retained, entry: `import "data"; func main() { data.Touch() }`, wantGuard: true},
 		{name: "map retains externally observed source", asmRoot: "data.value", entry: `import "data"; func main() {}`, wantGuard: true},
+		{name: "map retains linkname-observed source", aliasTarget: "data.value", entry: `import "data"; func main() {}`, wantGuard: true},
 		{name: "native lookup during init", source: data + `func init() { println(Lookup()) }`, entry: `import "data"; func main() {}`, wantGuard: true},
 		{name: "interface key", source: `package data; var Table = map[any]int{"key":17}`, entry: `import "data"; func main() {}`},
 		{name: "computed value", source: `package data; func n() int { return 17 }; var Table = map[string]int{"key":n()}`, entry: `import "data"; func main() {}`},
@@ -111,8 +112,8 @@ func Touch() {}
 			if tc.asmRoot != "" {
 				ctx.sizePruningRoots = []string{tc.asmRoot}
 			}
-			if tc.linkname {
-				backend.SetLinkname("other.lookup", "data.Lookup")
+			if tc.aliasTarget != "" {
+				backend.SetLinkname("other.alias", tc.aliasTarget)
 			}
 			var inputs *linkPruningInputs
 			if tc.embedded {

@@ -77,6 +77,7 @@ func configureUnusedGlobalInits(ctx *context, asmRoots *linkPruningInputs) {
 		slices.Sort(asmRoots.roots)
 		ctx.sizePruningRoots = slices.Compact(asmRoots.roots)
 	}
+	addLinknameRoots(ctx.prog, exported)
 	ctx.frontendOptions.UnusedGlobalInits = cl.FindUnusedGlobalInits(ctx.progSSA, globalInitVisibility(ctx, exported))
 	if ctx.buildConf.Verbose || ctx.buildConf.PrintCommands {
 		var count int
@@ -87,9 +88,15 @@ func configureUnusedGlobalInits(ctx *context, asmRoots *linkPruningInputs) {
 	}
 }
 
+func addLinknameRoots(prog llssa.Program, roots map[string]bool) {
+	for name, target := range prog.Linknames() {
+		roots[name], roots[target] = true, true
+	}
+}
+
 func globalInitVisibility(ctx *context, exported map[string]bool) func(*ssa.Global) bool {
-	// A one-name go:linkname is an export annotation, with no alias entry in
-	// Program. Preserve those declarations as well as two-name link aliases.
+	// exported already contains native symbol roots and two-name link aliases.
+	// A one-name go:linkname has no alias entry in Program.
 	inspect := func(pkg *types.Package, files []*ast.File) {
 		for _, file := range files {
 			for _, group := range file.Comments {
@@ -115,9 +122,6 @@ func globalInitVisibility(ctx *context, exported map[string]bool) func(*ssa.Glob
 	return func(global *ssa.Global) bool {
 		name := llssa.FullName(global.Pkg.Pkg, global.Name())
 		if exported[name] || global.Pkg.Pkg.Name() == "C" {
-			return true
-		}
-		if _, alias := ctx.prog.Linkname(name); alias || ctx.prog.HasLinknameTarget(name) {
 			return true
 		}
 		if _, locality, ok, err := ctx.prog.ResolveLocalityFor(global.Pkg.Pkg, name); err != nil || ok && locality.Locality != llssa.LocalityNone {

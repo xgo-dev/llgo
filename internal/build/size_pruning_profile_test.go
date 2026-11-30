@@ -303,6 +303,10 @@ func TestClosedLinkNativeInitializerObservers(t *testing.T) {
 	for _, tc := range []struct {
 		name, program, output string
 	}{
+		{name: "TLS init PHI", output: "TLS 1.3\n", program: `package main
+import "crypto/tls"
+func main() { println(tls.VersionName(tls.VersionTLS13)) }
+`},
 		{name: "finalizer", output: "finalizer sees stdout true\n", program: `package main
 import ("os"; "runtime"; "time")
 type marker struct { pad [257]byte }
