@@ -42,7 +42,7 @@ func (c *context) newExecutableAction(mode ssa.BuilderMode) *executableAction {
 	if runtime.GOOS != "darwin" || cfg.Goos != "darwin" || cfg.Target != "" || cfg.Goarch != runtime.GOARCH ||
 		c.mode != ModeBuild || cfg.BuildMode != BuildModeExe || len(c.initial) != 1 || c.initial[0].Name != "main" ||
 		!c.cacheNativeLinkInputs() || cfg.ModuleHook != nil || cfg.TestPythonPackage != nil ||
-		cfg.Coverage != nil || cfg.CollectPackageMeta || cfg.SizeReport || cfg.PrintPackages || cfg.GenLL || cfg.CheckLinkArgs ||
+		cfg.Coverage != nil || cfg.CollectPackageMeta || cfg.DebugArtifactModeSet || cfg.SizeReport || cfg.PrintPackages || cfg.GenLL || cfg.CheckLinkArgs ||
 		cfg.EscapeDiagnostics != 0 || cfg.DependencyEscapeDiagnostics != 0 || cfg.ltoEnabled() ||
 		cfg.PCLNMode == PCLNExternal || cfg.DebugArtifactMode == DebugArtifactExternal || cfg.LinkOptions != (LinkOptions{}) {
 		return nil
@@ -109,10 +109,8 @@ func (a *executableAction) hit(c *context) bool {
 		return false
 	}
 	// Rebuilt outputs also clean up stale optional sidecars.
-	for _, path := range []string{dwarfSidecarPath(a.output), pclnSidecarPath(a.output)} {
-		if _, err := os.Lstat(path); !os.IsNotExist(err) {
-			return false
-		}
+	if a.hasSidecars() {
+		return false
 	}
 	cmd := c.linker()
 	job, _, ok := executableDriverJob(c, cmd, r.Args)
@@ -130,6 +128,16 @@ func (a *executableAction) hit(c *context) bool {
 		}
 	}
 	return true
+}
+
+// Normal finalization handles stale generated DWARF and PCLN beside the real output.
+func (a *executableAction) hasSidecars() bool {
+	for _, path := range []string{dwarfSidecarPath(a.output), pclnSidecarPath(a.output), nativeDSYMPath(a.output)} {
+		if _, err := os.Lstat(path); !os.IsNotExist(err) {
+			return true
+		}
+	}
+	return false
 }
 
 func executableMatches(path, hash string, mode os.FileMode) bool {
@@ -382,10 +390,8 @@ func (a *executableAction) stage() bool {
 	if info, err := os.Lstat(a.output); err != nil && !os.IsNotExist(err) || err == nil && !info.Mode().IsRegular() {
 		return false
 	}
-	for _, p := range []string{pclnSidecarPath(a.output), dwarfSidecarPath(a.output)} {
-		if _, err := os.Lstat(p); !os.IsNotExist(err) {
-			return false // Let ordinary finalization clean up stale sidecars.
-		}
+	if a.hasSidecars() {
+		return false
 	}
 	dir, err := os.MkdirTemp(filepath.Dir(a.output), ".llgo-output-*")
 	if err != nil {

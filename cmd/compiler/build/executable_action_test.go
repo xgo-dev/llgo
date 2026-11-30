@@ -54,6 +54,17 @@ func TestBuildArtifactValidatesOutputAndSources(t *testing.T) {
 	}
 	run("tamper", "two", false)
 	run("recovered", "two", true)
+	bundle := nativeDSYMPath(out)
+	marker := dsymMarkerPath(bundle)
+	if err := os.MkdirAll(filepath.Dir(marker), 0755); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, marker, generatedDSYMMarker)
+	run("stale-dsym", "two", false)
+	if _, err := os.Stat(bundle); !os.IsNotExist(err) {
+		t.Fatalf("generated dSYM still present: %v", err)
+	}
+
 }
 
 func checkMachOAction(t *testing.T, dir, explicitOutput, output, stage, want string, hit bool) {
