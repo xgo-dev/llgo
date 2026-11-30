@@ -8,6 +8,9 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
+
+	"github.com/xgo-dev/llgo/cmd/compiler/optlevel"
 	"testing"
 )
 
@@ -77,4 +80,61 @@ func Escape(x *int) *int { return %s }
 	run(source("*", 2, 4, 5, 4, "x"), 57, true)
 	run(source("*", 2, 4, 5, 8, "x"), 61, true)
 	run(source("*", 2, 4, 5, 8, "&Global"), 153, true)
+}
+
+func TestUnannotatedMethodConsumerInputs(t *testing.T) {
+	t.Setenv("GOWORK", "off")
+	t.Setenv(llgoBuildCache, "1")
+	t.Setenv(llgoEscapeCache, "1")
+	dir := writeMultiBuildModule(t, map[string]string{
+		"leaf/leaf.go": "",
+		"user/user.go": `package user
+import "example.com/multibuild/leaf"
+//go:noinline
+func Value(x int) int { return leaf.Number(x).Decode() }`,
+		"main.go": `package main
+import "example.com/multibuild/user"
+func main(){ println(user.Value(7)) }`,
+	})
+	run := func(level optlevel.Level, cases, delta int, wantSSA bool) {
+		t.Helper()
+		var body strings.Builder
+		fmt.Fprint(&body, "package leaf\ntype Number int\nfunc (n Number) Decode() int {\n switch n {\n")
+		for i := 0; i < cases; i++ {
+			fmt.Fprintf(&body, " case %d: return %d\n", i, 100+i+delta)
+		}
+		body.WriteString(" }; return 0\n}\n")
+		writeFile(t, filepath.Join(dir, "leaf", "leaf.go"), body.String())
+		cfg := NewDefaultConf(ModeBuild)
+		cfg.OptLevel = level
+		cfg.OutFile = filepath.Join(dir, "probe"+cfg.AppExt)
+		cfg.BuildTrace = filepath.Join(t.TempDir(), "trace.json")
+		if _, err := Build(Invocation{Args: []string{"."}, Dir: dir, Config: cfg}); err != nil {
+			t.Fatal(err)
+		}
+		assertBuiltProgram(t, cfg.OutFile, fmt.Sprint(107+delta))
+		raw, err := os.ReadFile(cfg.BuildTrace)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var events []buildTraceEvent
+		if err := json.Unmarshal(raw, &events); err != nil {
+			t.Fatal(err)
+		}
+		got := false
+		for _, e := range events {
+			if e.Name == "ssa example.com/multibuild/user" {
+				got = true
+			}
+		}
+		if got != wantSSA {
+			t.Fatalf("opt=%d cases=%d delta=%d, consumer SSA=%v, want %v", level, cases, delta, got, wantSSA)
+		}
+	}
+	run(optlevel.Os, 64, 0, true)
+	run(optlevel.Os, 64, 1, false)
+	run(optlevel.Os, 8, 1, true)
+	run(optlevel.Os, 8, 2, true)
+	run(optlevel.O0, 8, 2, true)
+	run(optlevel.O0, 8, 3, false)
 }

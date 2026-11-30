@@ -3239,7 +3239,7 @@ func (p *Package) Build() { p.buildOnce.Do(p.build) }
 func (p *Package) BuildFunction(fn *Function) bool {
 	p.buildMu.Lock()
 	defer p.buildMu.Unlock()
-	if fn == nil || fn.Pkg != p || fn.object == nil || p.objects[fn.object] != fn ||
+	if fn == nil || fn.Pkg != p || fn.parent != nil || fn.object == nil || p.objects[fn.object] != fn ||
 		fn.name == "init" || fn.object.Name() == "init" || fn.isGenericOrigin() || fn.Origin() != nil {
 		return false
 	}

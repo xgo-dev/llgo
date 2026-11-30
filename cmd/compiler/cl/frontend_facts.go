@@ -24,6 +24,12 @@ func FrontendInlinePolicy() (bodyBudget, moduleBudget, depth int) {
 	return inlineBodyBudget, inlineModuleBudget, inlineImportDepth
 }
 
+// FrontendBodyFitsInlineBudget evaluates the import policy on a materialized
+// function. Its result is stable for a call-free body before other packages build.
+func FrontendBodyFitsInlineBudget(fn *ssa.Function) bool {
+	return analyzeInlineCost(fn, make(map[*ssa.Function]inlineCost), make(map[*ssa.Function]bool)).cost <= inlineBodyBudget
+}
+
 // MaterializeFrontendMethods restores runtime method requirements before
 // workers start. It includes private/local types absent from the public API.
 func (c *CallerTracking) MaterializeFrontendMethods(pkgs []*ssa.Package, extra []types.Type) map[*ssa.Package][]*ssa.Function {

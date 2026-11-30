@@ -13,6 +13,7 @@ import (
 	"sort"
 
 	"github.com/xgo-dev/llgo/cmd/compiler/cl"
+	"github.com/xgo-dev/llgo/cmd/compiler/optlevel"
 	"github.com/xgo-dev/llgo/ssa"
 	"github.com/xgo-dev/llgo/types"
 )
@@ -64,11 +65,18 @@ func (f *frontendCache) consumerLocal(p Package, input, local string) string {
 		var data []byte
 		for _, decl := range file.Decls {
 			fd, ok := decl.(*ast.FuncDecl)
-			if !ok || fd.Recv != nil || fd.Body == nil || fd.Type.TypeParams != nil {
+			if !ok || fd.Body == nil || fd.Type.TypeParams != nil {
 				continue
 			}
-			fn := p.SSA.Func(fd.Name.Name)
-			if fn == nil || !fn.NoInline || fn.Syntax() != fd || !consumerScalarSignature(fn.Signature) ||
+			if p.TypesInfo == nil {
+				continue
+			}
+			obj, _ := p.TypesInfo.Defs[fd.Name].(*types.Func)
+			if obj == nil {
+				continue
+			}
+			fn := p.SSA.Prog.FuncValue(obj)
+			if fn == nil || fn.LinkName != "" || fn.ExportName != "" || fn.CallKind() != ssa.CallGo || fn.Syntax() != fd || !consumerScalarSignature(fn.Signature) ||
 				!scalarSourceCandidate(fd.Body, p.TypesInfo) {
 				continue
 			}
@@ -76,6 +84,12 @@ func (f *frontendCache) consumerLocal(p Package, input, local string) string {
 				checked = append(checked, fn.String())
 			}
 			if !p.SSA.BuildFunction(fn) || !consumerScalarBody(fn) {
+				continue
+			}
+			// Under optimization an unannotated scalar body may still be
+			// imported, including through a nested inline call. Use the same
+			// cost calculation as lowering, with the complete call-free body.
+			if c.buildConf.OptLevel != optlevel.O0 && !fn.NoInline && cl.FrontendBodyFitsInlineBudget(fn) {
 				continue
 			}
 			if data == nil {
@@ -114,13 +128,13 @@ func (f *frontendCache) consumerLocal(p Package, input, local string) string {
 		sort.Strings(checked)
 		c.buildTrace.startCoordinator("check consumer bodies", map[string]any{"package": p.ID, "functions": checked}).done()
 	}
-	if !changed {
-		return local
+	key := local
+	if changed {
+		m := f.manifestTemplate()
+		m.pkg = sec
+		m.pkg.DeadInits, m.pkg.FrontendInputs = nil, ""
+		key = m.Fingerprint()
 	}
-	m := f.manifestTemplate()
-	m.pkg = sec
-	m.pkg.DeadInits, m.pkg.FrontendInputs = nil, ""
-	key := m.Fingerprint()
 	_ = writeFileAtomicBytes(path, []byte(key+frontendDigest([]byte(input+key))))
 	return key
 }
@@ -137,7 +151,7 @@ func scalarSourceCandidate(body *ast.BlockStmt, info *types.Info) bool {
 			return false
 		}
 		switch v := n.(type) {
-		case nil, *ast.BlockStmt, *ast.ReturnStmt, *ast.IfStmt, *ast.AssignStmt, *ast.IncDecStmt, *ast.EmptyStmt,
+		case nil, *ast.BlockStmt, *ast.ReturnStmt, *ast.IfStmt, *ast.SwitchStmt, *ast.CaseClause, *ast.AssignStmt, *ast.IncDecStmt, *ast.EmptyStmt,
 			*ast.Ident, *ast.BasicLit, *ast.ParenExpr, *ast.BinaryExpr, *ast.UnaryExpr:
 		case *ast.CallExpr:
 			tv := info.Types[v.Fun]
@@ -156,7 +170,7 @@ func consumerScalar(t types.Type) bool {
 }
 
 func consumerScalarSignature(s *types.Signature) bool {
-	if s.Recv() != nil || s.Variadic() || s.TypeParams().Len() != 0 || s.CallConv() != types.Go {
+	if (s.Recv() != nil && !consumerScalar(s.Recv().Type())) || s.Variadic() || s.TypeParams().Len() != 0 || s.RecvTypeParams().Len() != 0 || s.CallConv() != types.Go {
 		return false
 	}
 	for _, tuple := range []*types.Tuple{s.Params(), s.Results()} {
