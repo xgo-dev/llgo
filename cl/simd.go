@@ -367,7 +367,7 @@ func lookupSIMD(fn *ssa.Function, arch string) (simdOperation, bool) {
 		return fallback()
 	}
 	switch desc.op {
-	case llssa.SIMDShiftSaturated, llssa.SIMDReduceSum, llssa.SIMDReduceMin, llssa.SIMDReduceMax:
+	case llssa.SIMDCarrylessMultiplyLo, llssa.SIMDShiftSaturated, llssa.SIMDReduceSum, llssa.SIMDReduceMin, llssa.SIMDReduceMax:
 		if arch != "arm64" {
 			return fallback()
 		}
@@ -865,13 +865,15 @@ func (d simdOperation) supportsWide() bool {
 	return false
 }
 
-func (p *context) simdOperation(fn *ssa.Function) (simdOperation, bool) {
+func (p *context) inlineSIMDOperation(fn *ssa.Function) (simdOperation, bool) {
 	desc, ok := lookupSIMD(fn, p.prog.Target().GOARCH)
-	return desc, ok && desc.op != llssa.SIMDUnimplemented
+	// The ARM64 polynomial multiply declaration owns its optional target features.
+	// Leave calls to its Go symbol intact so LLVM never needs them on the caller.
+	return desc, ok && desc.op != llssa.SIMDUnimplemented && desc.op != llssa.SIMDCarrylessMultiplyLo
 }
 
 func (p *context) simdCall(b llssa.Builder, fn *ssa.Function, args []ssa.Value) llssa.Expr {
-	desc, ok := p.simdOperation(fn)
+	desc, ok := p.inlineSIMDOperation(fn)
 	if !ok {
 		panic("invalid SIMD intrinsic")
 	}

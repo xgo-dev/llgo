@@ -297,7 +297,11 @@ GOEXPERIMENT=simd llgo run -target wasi -emulator ./test/simd/testdata/upstream-
 ```
 
 The shared suite checks even-lane carryless multiplication on all three
-architectures; native tests also check odd-lane and AMD64 mixed-lane selection.
+architectures. Native tests also check odd- and mixed-lane selection. On ARM64,
+the four Go wrappers call the same low-lane primitive. The primitive emits
+PMULL and carries LLVM's AES feature. Direct archsimd callers can guard it
+with `archsimd.ARM64.PMULL()`. Portable SIMD uses its existing width selection
+to choose emulation when the CPU lacks PMULL.
 The closure check establishes implementation coverage, not correctness of every
 upstream Go helper.
 

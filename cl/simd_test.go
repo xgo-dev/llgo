@@ -258,7 +258,7 @@ type Mask64x2 struct { tag v128; vals [2]int64 }
 		{"carryless selection", "Uint64x2", "carrylessMultiply(uint8, Uint64x2) Uint64x2", llssa.SIMDCarrylessMultiply},
 		{"wrong selection type", "Uint64x2", "carrylessMultiply(uint64, Uint64x2) Uint64x2", llssa.SIMDUnimplemented},
 		{"wrong polynomial width", "Uint32x4", "carrylessMultiply(uint8, Uint32x4) Uint32x4", llssa.SIMDUnimplemented},
-		{"carryless low", "Uint64x2", "carrylessMultiplyWidenLo(Uint64x2) Uint64x2", llssa.SIMDCarrylessMultiplyLo},
+		{"ARM64 polynomial multiply on amd64", "Uint64x2", "carrylessMultiplyWidenLo(Uint64x2) Uint64x2", llssa.SIMDUnimplemented},
 		{"integer FMA", "Uint32x4", "MulAdd(Uint32x4, Uint32x4) Uint32x4", llssa.SIMDUnimplemented},
 		{"floating average", "Float32x4", "Average(Float32x4) Float32x4", llssa.SIMDUnimplemented},
 		{"rotate count", "Uint32x4", "RotateAllLeft(uint64) Uint32x4", llssa.SIMDRotateAllLeft},

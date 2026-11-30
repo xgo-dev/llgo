@@ -32,6 +32,13 @@ func masked(x archsimd.Uint32x4, p *[4]uint32, mask archsimd.Mask32x4, n int) in
  for i:=0; i<n; i++ { x.StoreArrayMasked(p,mask) }; return n+1
 }
 `,
+				"multiply_arm64.go": `package main
+import "simd/archsimd"
+func guarded(x, y archsimd.Uint64x2) archsimd.Uint64x2 {
+ if archsimd.ARM64.PMULL() { return x.CarrylessMultiplyEven(y) }
+ return y
+}
+`,
 				"widen_wasm.go": `package main
 import "simd/archsimd"
 func widen(x,y archsimd.Uint32x4) archsimd.Uint64x2 { return x.MulWidenLo(y) }
@@ -45,6 +52,8 @@ func widen(x,y archsimd.Uint32x4) archsimd.Uint64x2 { return x.MulWidenLo(y) }
 			conf.Goos, conf.Goarch, conf.GOEXPERIMENT = target.os, target.arch, "simd"
 			if target.arch == "amd64" {
 				conf.GOAMD64 = "v1"
+			} else if target.arch == "arm64" {
+				conf.GOARM64 = "v8.0"
 			}
 			pkgs, err := Build(Invocation{Args: []string{"."}, Config: conf, Dir: dir})
 			if err != nil {
@@ -66,12 +75,14 @@ func widen(x,y archsimd.Uint32x4) archsimd.Uint64x2 { return x.MulWidenLo(y) }
 				}
 				if pkg.PkgPath == "simd/archsimd" && target.arch != "wasm" {
 					name := "simd/archsimd.Uint64x2.carrylessMultiply"
+					op := "@llvm.clmul.i128"
 					if target.arch == "arm64" {
 						name += "WidenLo"
+						op = "@llvm.aarch64.neon.pmull64"
 					}
 					body := pkg.LPkg.Module().NamedFunction(name).String()
-					if !strings.Contains(body, "@llvm.clmul.i128") {
-						t.Fatalf("carryless multiplication lost its full-width portable operation:\n%s", body)
+					if !strings.Contains(body, op) {
+						t.Fatalf("carryless multiplication missing %s:\n%s", op, body)
 					}
 				}
 			}
@@ -80,6 +91,16 @@ func widen(x,y archsimd.Uint32x4) archsimd.Uint64x2 { return x.MulWidenLo(y) }
 			}
 			pkg := pkgs[mainIndex].LPkg
 			mod := pkg.Module()
+			if target.arch == "arm64" {
+				fn := mod.NamedFunction("main.guarded")
+				features := fn.GetStringAttributeAtIndex(-1, "target-features")
+				if !features.IsNil() && strings.Contains(features.GetStringValue(), "+aes") {
+					t.Fatalf("guarded caller acquired optional target features: %s", features.GetStringValue())
+				}
+				if !strings.Contains(fn.String(), "br i1") {
+					t.Fatalf("missing PMULL guard:\n%s", fn)
+				}
+			}
 			fma := "@llvm.fma.v4f32"
 			if target.os == "windows" {
 				fma = "SIMDFMA32"
@@ -129,6 +150,12 @@ func widen(x,y archsimd.Uint32x4) archsimd.Uint64x2 { return x.MulWidenLo(y) }
 					asm, err := pkg.Prog.TargetMachine().EmitToMemoryBuffer(mod, llvm.AssemblyFile)
 					if err != nil {
 						t.Fatal(err)
+					}
+					if target.arch == "arm64" {
+						hasPMULL := strings.Contains(string(asm.Bytes()), "\tpmull")
+						if want := compiled.PkgPath == "simd/archsimd"; hasPMULL != want {
+							t.Fatalf("%s %s assembly contains PMULL = %v, want %v", compiled.PkgPath, level, hasPMULL, want)
+						}
 					}
 					if target.os == "linux" {
 						assertSIMDBaselineAssembly(t, mod, string(asm.Bytes()))

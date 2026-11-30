@@ -47,9 +47,19 @@ func (b Builder) simdMulWiden(op SIMDOp, result Type, x, y Expr) Expr {
 	return Expr{b.impl.CreateMul(widen(x.impl), widen(y.impl), ""), result}
 }
 
+// Only the ARM64 archsimd primitive is compiled with this feature. LLVM
+// groups the 64-bit PMULL instruction under its AES target feature.
+func (b Builder) simdARM64PMULL(x, y Expr) Expr {
+	b.requireAESFeatures()
+	zero := llvm.ConstNull(b.Prog.tyInt32())
+	a := b.impl.CreateExtractElement(x.impl, zero, "")
+	c := b.impl.CreateExtractElement(y.impl, zero, "")
+	v := b.impl.CreateIntrinsic(b.aesBytes(), llvm.LookupIntrinsicID("llvm.aarch64.neon.pmull64"), []llvm.Value{a, c}, "")
+	return Expr{b.impl.CreateBitCast(v, x.ll, ""), x.Type}
+}
+
 func (b Builder) simdCarrylessMultiply(x, y Expr, selector llvm.Value) Expr {
-	// AMD64 chooses x's lane with bit 0 and y's lane with bit 4. ARM64's
-	// low-half primitive uses the same operation with a constant zero selector.
+	// AMD64 chooses x's lane with bit 0 and y's lane with bit 4.
 	one := llvm.ConstInt(selector.Type(), 1, false)
 	xIndex := b.impl.CreateAnd(selector, one, "")
 	yIndex := b.impl.CreateAnd(b.impl.CreateLShr(selector, llvm.ConstInt(selector.Type(), 4, false), ""), one, "")
