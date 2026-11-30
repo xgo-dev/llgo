@@ -80,6 +80,7 @@ type Package struct {
 
 	// The following fields are set transiently, then cleared
 	// after building.
+	buildMu     sync.Mutex          // serializes package builds and individual source body builds
 	buildOnce   sync.Once           // ensures package building occurs once
 	ninit       int32               // number of init functions
 	info        *types.Info         // package type information

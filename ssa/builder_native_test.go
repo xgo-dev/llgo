@@ -202,3 +202,44 @@ func f() (value, bool) {
 		})
 	}
 }
+
+func TestBuildIndividualSourceBody(t *testing.T) {
+	fset := token.NewFileSet()
+	file, err := parser.ParseFile(fset, "p.go", `package p
+	func Pick(x int) int { if x > 0 { return other(x) }; return 0 }
+	func other(x int) int { return x + 1 }
+	func Generic[T any](x T) T { return x }
+	func external()
+	`, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	info := &types.Info{
+		Types: map[ast.Expr]types.TypeAndValue{}, Defs: map[*ast.Ident]types.Object{},
+		Uses: map[*ast.Ident]types.Object{}, Implicits: map[ast.Node]types.Object{},
+		Selections: map[*ast.SelectorExpr]*types.Selection{}, Scopes: map[ast.Node]*types.Scope{},
+		Instances: map[*ast.Ident]types.Instance{},
+	}
+	pkg, err := new(types.Config).Check("example.com/p", fset, []*ast.File{file}, info)
+	if err != nil {
+		t.Fatal(err)
+	}
+	prog := ssa.NewProgram(fset, ssa.SanityCheckFunctions)
+	p := prog.CreatePackage(pkg, []*ast.File{file}, info, true)
+	for _, name := range []string{"init", "Generic", "external", "missing"} {
+		if p.BuildFunction(p.Func(name)) {
+			t.Fatalf("built %s", name)
+		}
+	}
+	fn := p.Func("Pick")
+	if !p.BuildFunction(fn) || len(fn.Blocks) < 2 || len(p.Func("other").Blocks) != 0 || len(p.Func("init").Blocks) != 0 {
+		t.Fatal("individual build did not preserve package boundaries")
+	}
+	entry := fn.Blocks[0]
+	done := make(chan bool)
+	go func() { done <- p.BuildFunction(fn) }()
+	p.Build()
+	if !<-done || fn.Blocks[0] != entry || len(p.Func("other").Blocks) == 0 {
+		t.Fatal("full build lost or replaced a declaration")
+	}
+}

@@ -619,6 +619,7 @@ func TestXToolsPackageParityGuards(t *testing.T) {
 				"method:Function.Finish":        true,
 				"method:Function.NewBasicBlock": true,
 				"method:Function.NewBody":       true, // Detached definition for a cached inline body.
+				"method:Package.BuildFunction":  true, // On-demand source body for cross-package inlining.
 				"method:Package.AddConst":       true,
 				"method:Package.AddFunction":    true,
 				"method:Package.AddGlobal":      true,

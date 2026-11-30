@@ -102,11 +102,18 @@ func TestFrontendExportsMethodsCallerRecoverAndGenericBodies(t *testing.T) {
 			t.Fatal(err)
 		}
 		imports := 0
-		inlineBuilt := false
+		inlineBody := false
 		for _, e := range events {
 			if e.Name == "certify frontend exports" {
 				if n, ok := e.Args["type_exports"].(float64); ok {
 					imports = int(n)
+				}
+			}
+			if e.Name == "inline source bodies" {
+				for _, name := range e.Args["functions"].([]any) {
+					if name == "example.com/frontprobe/inline.Sum" {
+						inlineBody = true
+					}
 				}
 			}
 			if e.Args["stage"] == "ssa" {
@@ -114,12 +121,12 @@ func TestFrontendExportsMethodsCallerRecoverAndGenericBodies(t *testing.T) {
 				case "example.com/frontprobe/dep":
 					t.Fatal("warm build reconstructed opaque dependency SSA")
 				case "example.com/frontprobe/inline":
-					inlineBuilt = true
+					t.Fatal("warm inline rebuilt the whole source package")
 				}
 			}
 		}
-		if imports == 0 || !inlineBuilt {
-			t.Fatalf("type imports=%d inline source built=%v", imports, inlineBuilt)
+		if imports == 0 || !inlineBody {
+			t.Fatalf("type imports=%d inline body built=%v", imports, inlineBody)
 		}
 	}
 }

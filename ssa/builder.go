@@ -3231,7 +3231,30 @@ var cpuLimit = make(chan unit, runtime.GOMAXPROCS(0))
 // Build is idempotent and thread-safe.
 func (p *Package) Build() { p.buildOnce.Do(p.build) }
 
+// BuildFunction builds one ordinary source declaration and the synthetic functions
+// created by its body. Other package members, including init, remain unbuilt until
+// Build is called. It returns false for declarations without source and for
+// generic or synthetic functions. Calls to Build and BuildFunction are serialized
+// within a package. Read the resulting bodies after the build has returned.
+func (p *Package) BuildFunction(fn *Function) bool {
+	p.buildMu.Lock()
+	defer p.buildMu.Unlock()
+	if fn == nil || fn.Pkg != p || fn.object == nil || p.objects[fn.object] != fn ||
+		fn.name == "init" || fn.object.Name() == "init" || fn.isGenericOrigin() || fn.Origin() != nil {
+		return false
+	}
+	decl, ok := fn.syntax.(*ast.FuncDecl)
+	if !ok || decl.Body == nil {
+		return false
+	}
+	b := builder{fns: []*Function{fn}}
+	b.iterate()
+	return len(fn.Blocks) != 0
+}
+
 func (p *Package) build() {
+	p.buildMu.Lock()
+	defer p.buildMu.Unlock()
 	if p.info == nil {
 		return // synthetic package, e.g. "testmain"
 	}

@@ -270,6 +270,7 @@ func (f *frontendCache) importBodies() error {
 		}
 	}
 	active := make(map[*ssa.Function]bool)
+	partial := make(map[*ssa.Function]bool)
 	var visit func(*ssa.Function, int, map[*ssa.Package]bool)
 	visit = func(fn *ssa.Function, level int, needed map[*ssa.Package]bool) {
 		if fn == nil || active[fn] || level > depth {
@@ -299,7 +300,14 @@ func (f *frontendCache) importBodies() error {
 					owner := f.owners[target.Pkg]
 					f.loader.observeBody(owner)
 					if owner != nil && !f.built[target.Pkg] {
-						f.source(owner, needed, "inline-body")
+						// A certified archive already supplies the package-wide facts.
+						// Build only the referenced declaration when typed source is available.
+						if owner.frontendOpaque != nil && owner.AltPkg == nil && target.Pkg == owner.SSA &&
+							!f.uncacheable[owner] && (partial[target] || target.Pkg.BuildFunction(target)) {
+							partial[target] = true
+						} else {
+							f.source(owner, needed, "inline-body")
+						}
 					}
 					visit(target, level+1, needed)
 				}
@@ -324,6 +332,17 @@ func (f *frontendCache) importBodies() error {
 			}
 		}
 		if len(selected) == 0 {
+			if len(partial) > 0 {
+				if f.ctx.buildTrace != nil {
+					names := make([]string, 0, len(partial))
+					for fn := range partial {
+						names = append(names, fn.String())
+					}
+					sort.Strings(names)
+					f.ctx.buildTrace.startCoordinator("inline source bodies", map[string]any{"functions": names}).done()
+				}
+				return f.materialize()
+			}
 			return nil
 		}
 		// Before abandoning this type universe for an opaque inline body,
