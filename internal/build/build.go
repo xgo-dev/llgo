@@ -896,7 +896,7 @@ func buildInvocation(inv Invocation, plan *initialBuildPlan) (result []Package, 
 		goversion:  sourcePatchGoVersion,
 		toolTags:   sourceGo.toolTags,
 		buildFlags: cfg.BuildFlags,
-		targetTags: export.BuildTags,
+		targetTags: sourceGo.patchTargetTags(export.BuildTags),
 		cgoEnabled: &sourceCgoEnabled,
 	})
 	if err != nil {
@@ -3202,6 +3202,9 @@ func linkObjFiles(ctx *context, app string, objFiles, linkArgs []string, verbose
 	}
 
 	cmd := ctx.linker()
+	if ctx.buildConf.ltoMode() == lto.Thin {
+		buildArgs = append(buildArgs, nativeThinLTOCacheArgs(ctx, cmd.LinkArguments(buildArgs...))...)
+	}
 	ltoObjectArgs, err := darwinLTOObjectArgs(ctx, app, cmd, buildArgs)
 	if err != nil {
 		return fmt.Errorf("retain Darwin LTO debug object: %w", err)
