@@ -127,23 +127,15 @@ func main() {
 		return
 	}
 	osal.Pl("wifi-raw-c3: scan ap num=" + i32s(int32(n)) + "\n")
-	aps, rc := osal.WifiScanGetApRecords(n)
-	if rc != 0 || len(aps) == 0 {
-		osal.Pl("wifi-raw-c3: GATE W3 FAIL records rc=" + i32s(rc>>16) + "\n")
+	// W4 experiment (report §三 hypothesis 4): the blob's connect matches
+	// against its internal scan table; reading the records out may consume
+	// it. Keep the records unread here so the table survives into connect -
+	// the AP list prints from get_ap_num alone.
+	if n == 0 {
+		osal.Pl("wifi-raw-c3: GATE W3 FAIL no APs\n")
 		return
 	}
-	for i, ap := range aps {
-		ssid := ""
-		for _, c := range ap.SSID {
-			if c == 0 {
-				break
-			}
-			ssid += string(rune(c))
-		}
-		osal.Pl("wifi-raw-c3: ap[" + i32s(int32(i)) + "] ssid=" + ssid +
-			" ch=" + i32s(int32(ap.Channel)) + " rssi=" + i32s(int32(ap.RSSI)) + "\n")
-	}
-	osal.Pl("wifi-raw-c3: GATE W3 OK\n")
+	osal.Pl("wifi-raw-c3: GATE W3 OK (ap num=" + i32s(int32(n)) + ", records left in place)\n")
 
 	// W4: connect to the emu's user-net AP and lease an address over the pp
 	// data plane. The S31 demo's gate4 shape: the blob carries no
