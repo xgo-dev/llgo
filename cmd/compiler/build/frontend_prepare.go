@@ -289,7 +289,9 @@ func (f *frontendCache) importBodies() error {
 					continue
 				}
 				if cost, ok := costs[f.functionID(target)]; ok && cost <= bodyBudget {
-					if owner := f.owners[target.Pkg]; owner != nil && !f.built[target.Pkg] {
+					owner := f.owners[target.Pkg]
+					f.loader.observeBody(owner)
+					if owner != nil && !f.built[target.Pkg] {
 						f.source(owner, needed, "inline-body")
 					}
 					visit(target, level+1, needed)
@@ -316,6 +318,18 @@ func (f *frontendCache) importBodies() error {
 		}
 		if len(selected) == 0 {
 			return nil
+		}
+		// Before abandoning this type universe for an opaque inline body,
+		// include generic requirements already visible in the same callers.
+		for pkg := range selected {
+			if owner := f.owners[pkg]; owner != nil && f.ctx.dedup.IsExported(owner.ID) {
+				for fn := range f.liveGenericInstances(f.loweredPackages()) {
+					if def := f.owners[f.functionPackage(fn)]; def != nil && f.ctx.dedup.IsExported(def.ID) {
+						f.source(def, selected, "generic-instance:"+fn.String())
+					}
+				}
+				break
+			}
 		}
 		f.build(selected)
 		if err := f.materialize(); err != nil {
@@ -442,19 +456,14 @@ func (f *frontendCache) certify() error {
 				f.source(owner, selected, "missing-inventory:"+id)
 			}
 		}
-		nonCached := make(map[Package]bool)
-		for _, pkg := range f.orderedPackages() {
-			if !pkg.CacheHit || pkg.Name == "main" {
-				nonCached[pkg] = true
-			}
-		}
-		liveInstances := f.liveGenericInstances(nonCached)
+		liveInstances := f.liveGenericInstances(f.loweredPackages())
 		for fn := range f.instances {
 			owner := f.owners[f.functionPackage(fn)]
 			if owner == nil {
 				continue
 			}
 			if liveInstances[fn] {
+				f.loader.observeBody(owner)
 				if owner.frontendOpaque != nil || f.ctx.dedup.IsExported(owner.ID) || len(fn.Blocks) == 0 {
 					f.source(owner, selected, "generic-instance:"+fn.String())
 				}
@@ -630,6 +639,16 @@ func (f *frontendCache) capture(result *goescape.Result) {
 	if f.loader != nil && f.loader.inlineHintKey != "" {
 		f.loader.storeInlineHint(f.rootInlineSourcePackages(), sourceInputs)
 	}
+}
+
+func (f *frontendCache) loweredPackages() map[Package]bool {
+	nonCached := make(map[Package]bool)
+	for _, pkg := range f.ctx.pkgByID {
+		if !pkg.CacheHit || pkg.Name == "main" {
+			nonCached[pkg] = true
+		}
+	}
+	return nonCached
 }
 
 // liveGenericInstances returns the subset of generic instantiations that are

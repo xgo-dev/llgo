@@ -1369,6 +1369,11 @@ func TestFrontendPredictsSourcesForMatchingLocalEdits(t *testing.T) {
 	if first.editHintPath == "" || len(first.forceSource) != 0 {
 		t.Fatalf("unexpected first edit hint: %+v", first)
 	}
+	first.observeBody(&aPackage{Package: &packages.Package{ID: "lib/inline", PkgPath: "lib/inline", Name: "inline"}})
+	first.storeInlineHint(nil, nil)
+	if preflight := load("another edit"); !preflight.forceSource["lib/inline"] {
+		t.Fatal("an inline body consumed without a retry should be preloaded on the next edit")
+	}
 	ctx.buildConf.frontendSourcePkgs = map[string]bool{"lib/format": true}
 	first.storeInlineHint(nil, nil)
 	ctx.buildConf.frontendSourcePkgs = nil

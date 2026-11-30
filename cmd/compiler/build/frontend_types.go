@@ -74,6 +74,7 @@ type frontendTypeLoader struct {
 	localInputs    map[string]string
 	editHintPath   string
 	predicted      []string
+	observedBodies map[string]bool
 	inlineHintKey  string
 	patchImports   []string
 	forceSource    map[string]bool
@@ -254,6 +255,18 @@ func (l *frontendTypeLoader) prepareEditHint(roots []*packages.Package) {
 	}
 }
 
+// A warm build can satisfy a body request from source already loaded for
+// another reason. Remember it even when the build never needed a retry.
+func (l *frontendTypeLoader) observeBody(pkg Package) {
+	if l == nil || l.editHintPath == "" || pkg == nil || !l.eligible(pkg.Package) {
+		return
+	}
+	if l.observedBodies == nil {
+		l.observedBodies = make(map[string]bool)
+	}
+	l.observedBodies[pkg.ID] = true
+}
+
 func (l *frontendTypeLoader) storeInlineHint(pkgIDs []string, sourceInputs map[string]string) {
 	if l.inlineHintKey == "" {
 		return
@@ -271,8 +284,11 @@ func (l *frontendTypeLoader) storeInlineHint(pkgIDs []string, sourceInputs map[s
 		return
 	}
 	_ = writeManifest(l.inlineHintPath(), string(data))
-	if l.editHintPath != "" && len(l.ctx.buildConf.frontendSourcePkgs) > 0 {
+	if l.editHintPath != "" && (len(l.ctx.buildConf.frontendSourcePkgs) > 0 || len(l.observedBodies) > 0) {
 		requested := slices.Clone(l.predicted)
+		for id := range l.observedBodies {
+			requested = append(requested, id)
+		}
 		for id := range l.ctx.buildConf.frontendSourcePkgs {
 			requested = append(requested, id)
 		}
