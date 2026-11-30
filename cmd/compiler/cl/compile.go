@@ -202,6 +202,7 @@ type context struct {
 	bvals                map[ssa.Value]llvmgen.Expr  // block values
 	optPlan              *ssaopt.FunctionPlan
 	concatPlans          ssaopt.StringConcatPlans
+	reflectTypeFactories map[*ssa.Call]*ssa.Function
 	methodNilDerefChecks map[*ssa.UnOp]none
 	recvNilDerefChecks   map[*ssa.UnOp]token.Pos
 	nilCheckBlock        *ssa.BasicBlock
@@ -1920,6 +1921,10 @@ func (p *context) compileInstrOrValue(b llvmgen.Builder, iv instrOrValue, asValu
 	}
 	switch v := iv.(type) {
 	case *ssa.Call:
+		if concrete := p.directReflectTypeFactory(v); concrete != nil {
+			ret = p.emitDirectReflectTypeFactory(b, v, concrete)
+			break
+		}
 		if src := ssaopt.FreshNilAppendSource(v); src != nil {
 			ret = b.AppendFreshSliceToNil(p.type_(v.Type(), llvmgen.GoDecl), p.compileValue(b, src))
 			break

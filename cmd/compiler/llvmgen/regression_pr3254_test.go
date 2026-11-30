@@ -343,12 +343,12 @@ type expanded = func(func(uintptr) string) func(uintptr) string
 	if pubBridge.call.impl != wantBridge.call.impl || pubBridge.make.impl != wantBridge.make.impl {
 		t.Fatalf("projected higher-order public signature selected different Wasm reflect bridges from expanded Go signature")
 	}
-	// Fields 3 and 4 of expandedDesc's FuncType initializer are the Wasm call/make bridges.
+	// Fields 4 and 5 of expandedDesc's FuncType initializer are the Wasm call/make bridges.
 	expandedInit := expandedDesc.Initializer()
-	if gotCall := expandedInit.Operand(3).Operand(0); gotCall != wantBridge.call.impl {
+	if gotCall := expandedInit.Operand(4).Operand(0); gotCall != wantBridge.call.impl {
 		t.Fatalf("expanded descriptor call bridge = %s, want %s", gotCall, wantBridge.call.impl)
 	}
-	if gotMake := expandedInit.Operand(4).Operand(0); gotMake != wantBridge.make.impl {
+	if gotMake := expandedInit.Operand(5).Operand(0); gotMake != wantBridge.make.impl {
 		t.Fatalf("expanded descriptor make bridge = %s, want %s", gotMake, wantBridge.make.impl)
 	}
 }

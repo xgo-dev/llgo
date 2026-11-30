@@ -18,6 +18,7 @@ package build
 
 import (
 	"encoding/binary"
+	"math"
 	"os"
 	"sort"
 	"strings"
@@ -26,6 +27,8 @@ import (
 
 	buildfuncinfo "github.com/xgo-dev/llgo/cmd/compiler/build/funcinfo"
 	"github.com/xgo-dev/llgo/cmd/compiler/llvmgen"
+	"github.com/xgo-dev/llgo/cmd/compiler/lto"
+	"github.com/xgo-dev/llgo/cmd/compiler/optlevel"
 	"github.com/xgo-dev/llgo/cmd/compiler/pclnmap"
 	"github.com/xgo-dev/llgo/cmd/compiler/pclnpost"
 	"github.com/xgo-dev/llgo/cmd/compiler/wasmdebug"
@@ -34,6 +37,7 @@ import (
 const (
 	funcInfoTableSymbol             = "__llgo_funcinfo_table"
 	funcInfoCountSymbol             = "__llgo_funcinfo_count"
+	funcInfoLayoutSymbol            = "__llgo_funcinfo_layout"
 	funcInfoStringsSymbol           = "__llgo_funcinfo_strings"
 	funcInfoStringOffsetsSymbol     = "__llgo_funcinfo_string_offsets"
 	funcInfoStringCountSymbol       = "__llgo_funcinfo_string_count"
@@ -76,11 +80,6 @@ type pcLineRecord struct {
 	file   string
 	line   uint32
 	column uint32
-}
-
-type funcInfoSymbolIndexRecord struct {
-	symbolID  uint64
-	funcIndex uint32
 }
 
 func collectFuncInfo(pkgs []Package) []funcInfoRecord {
@@ -141,7 +140,7 @@ func collectPCLineInfo(pkgs []Package) []pcLineRecord {
 	return out
 }
 
-func collectFuncInfoSymbolIndexRecords(records []funcInfoRecord) []funcInfoSymbolIndexRecord {
+func collectFuncInfoSymbolIndexRecords(records []funcInfoRecord) []pclnmap.SymbolIndexEntry {
 	if len(records) == 0 {
 		return nil
 	}
@@ -161,15 +160,15 @@ func collectFuncInfoSymbolIndexRecords(records []funcInfoRecord) []funcInfoSymbo
 	if len(seen) == 0 {
 		return nil
 	}
-	out := make([]funcInfoSymbolIndexRecord, 0, len(seen))
+	out := make([]pclnmap.SymbolIndexEntry, 0, len(seen))
 	for id, idx := range seen {
 		if id == 0 || idx == 0 {
 			continue
 		}
-		out = append(out, funcInfoSymbolIndexRecord{symbolID: id, funcIndex: idx})
+		out = append(out, pclnmap.SymbolIndexEntry{SymbolID: id, FuncIndex: idx})
 	}
 	sort.Slice(out, func(i, j int) bool {
-		return out[i].symbolID < out[j].symbolID
+		return out[i].SymbolID < out[j].SymbolID
 	})
 	return out
 }
@@ -256,6 +255,128 @@ func readPCLineInfo(mod llvm.Module) []pcLineRecord {
 	return out
 }
 
+const hostedCompactPCLNTag = "llgo.pclntab.compact"
+
+const (
+	funcInfoShortIDs = 1 << iota
+	funcInfoShortOffsets
+	funcInfoPackedRecords
+)
+
+func hostedCompactPCLNProfile(conf *Config) bool {
+	if conf.PCLNMode != PCLNEmbedded || conf.BuildMode != BuildModeExe ||
+		conf.OptLevel != optlevel.Oz || conf.ltoMode() != lto.Full {
+		return false
+	}
+	return conf.Goarch == "wasm" || conf.Target == "" &&
+		(conf.Goos == "linux" || conf.Goos == "darwin") && (conf.Goarch == "amd64" || conf.Goarch == "arm64")
+}
+
+// Use the same layouts on the initial link and after pruning. The sidecar
+// format continues to use the full-width records in buildfuncinfo.Table.
+func embeddedFuncInfoTypes(lc llvm.Context, table buildfuncinfo.Table, compact bool) (record, offset llvm.Type, layout uint8) {
+	id := lc.Int32Type()
+	offset = id
+	if compact {
+		if len(table.StringOffsets) <= math.MaxUint16+1 {
+			id = lc.Int16Type()
+			layout |= funcInfoShortIDs
+		}
+		if len(table.Strings) <= math.MaxUint16+1 {
+			offset = lc.Int16Type()
+			layout |= funcInfoShortOffsets
+		}
+	}
+	record = lc.StructType([]llvm.Type{id, id, id, id, id, id, lc.Int32Type()}, false)
+	return
+}
+
+func embeddedRecordsForTarget(lc llvm.Context, order binary.ByteOrder, table buildfuncinfo.Table, compact bool) (llvm.Value, llvm.Type, uint8) {
+	if !compact {
+		return lc.ConstString(string(encodeFuncInfoRecordsBytes(order, table.Records)), false), lc.Int32Type(), 0
+	}
+	return encodeEmbeddedFuncInfo(lc, table, compact)
+}
+func encodeEmbeddedFuncInfo(lc llvm.Context, table buildfuncinfo.Table, compact bool) (data llvm.Value, offset llvm.Type, layout uint8) {
+	recordType, offset, layout := embeddedFuncInfoTypes(lc, table, compact)
+	if layout&funcInfoShortIDs != 0 {
+		if records := encodePackedFuncInfo(lc, table.Records); !records.IsNil() {
+			return records, offset, layout | funcInfoPackedRecords
+		}
+	}
+	idType := recordType.StructElementTypes()[0]
+	values := make([]llvm.Value, len(table.Records))
+	for i, rec := range table.Records {
+		values[i] = llvm.ConstNamedStruct(recordType, []llvm.Value{
+			llvm.ConstInt(idType, uint64(rec.SymbolPkg), false),
+			llvm.ConstInt(idType, uint64(rec.SymbolName), false),
+			llvm.ConstInt(idType, uint64(rec.NamePkg), false),
+			llvm.ConstInt(idType, uint64(rec.NameName), false),
+			llvm.ConstInt(idType, uint64(rec.FileRoot), false),
+			llvm.ConstInt(idType, uint64(rec.FileName), false),
+			llvm.ConstInt(lc.Int32Type(), uint64(rec.Line), false),
+		})
+	}
+	return llvm.ConstArray(recordType, values), offset, layout
+}
+
+// Packed records store the symbol directly and index a small dictionary of
+// file paths and display-name overrides. The aligned dictionary trails the
+// records in the same global. Layouts that cannot use it keep all fields inline.
+func encodePackedFuncInfo(lc llvm.Context, records []buildfuncinfo.EncodedRecord) llvm.Value {
+	type stringPair struct{ first, second uint32 }
+	pairs := []stringPair{{}} // zero means the display name is the symbol
+	pairIDs := make(map[stringPair]int)
+	intern := func(pair stringPair) int {
+		if id, ok := pairIDs[pair]; ok {
+			return id
+		}
+		id := len(pairs)
+		pairIDs[pair] = id
+		pairs = append(pairs, pair)
+		return id
+	}
+	i8, i16 := lc.Int8Type(), lc.Int16Type()
+	rowType := lc.StructType([]llvm.Type{i16, i16, i8, i8, i16}, false)
+	values := make([]llvm.Value, len(records))
+	for i, rec := range records {
+		line := rec.Line & buildfuncinfo.EncodedLineMask
+		if line > math.MaxInt16 {
+			return llvm.Value{}
+		}
+		if rec.Line&buildfuncinfo.EncodedLineWrapper != 0 {
+			line |= 1 << 15
+		}
+		file := intern(stringPair{rec.FileRoot, rec.FileName})
+		name := 0
+		if rec.NamePkg != rec.SymbolPkg || rec.NameName != rec.SymbolName {
+			name = intern(stringPair{rec.NamePkg, rec.NameName})
+		}
+		if len(pairs) > math.MaxUint8+1 {
+			return llvm.Value{}
+		}
+		values[i] = llvm.ConstNamedStruct(rowType, []llvm.Value{
+			llvm.ConstInt(i16, uint64(rec.SymbolPkg), false),
+			llvm.ConstInt(i16, uint64(rec.SymbolName), false),
+			llvm.ConstInt(i8, uint64(name), false),
+			llvm.ConstInt(i8, uint64(file), false),
+			llvm.ConstInt(i16, uint64(line), false),
+		})
+	}
+	if len(pairs)*4 >= len(records)*8 {
+		return llvm.Value{}
+	}
+	pairType := lc.StructType([]llvm.Type{i16, i16}, false)
+	dict := make([]llvm.Value, len(pairs))
+	for i, pair := range pairs {
+		dict[i] = llvm.ConstNamedStruct(pairType, []llvm.Value{
+			llvm.ConstInt(i16, uint64(pair.first), false),
+			llvm.ConstInt(i16, uint64(pair.second), false),
+		})
+	}
+	return lc.ConstStruct([]llvm.Value{llvm.ConstArray(rowType, values), llvm.ConstArray(pairType, dict)}, false)
+}
+
 func emitFuncInfoTable(ctx *context, pkg llvmgen.Package, records []funcInfoRecord, pcLines []pcLineRecord) {
 	mod := pkg.Module()
 	llvmCtx := mod.Context()
@@ -264,24 +385,11 @@ func emitFuncInfoTable(ctx *context, pkg llvmgen.Package, records []funcInfoReco
 	i32Type := llvmCtx.Int32Type()
 	i64Type := llvmCtx.Int64Type()
 	countType := llvmCtx.IntType(ctx.prog.PointerSize() * 8)
-	recordType := llvmCtx.StructType([]llvm.Type{
-		i32Type,
-		i32Type,
-		i32Type,
-		i32Type,
-		i32Type,
-		i32Type,
-		i32Type,
-	}, false)
 	pcLineRecordType := llvmCtx.StructType([]llvm.Type{
 		i64Type,
 		i32Type,
 		i32Type,
 		i32Type,
-		i32Type,
-	}, false)
-	symbolIndexRecordType := llvmCtx.StructType([]llvm.Type{
-		i64Type,
 		i32Type,
 	}, false)
 	funcEntryRecordType := llvmCtx.StructType([]llvm.Type{
@@ -293,7 +401,14 @@ func emitFuncInfoTable(ctx *context, pkg llvmgen.Package, records []funcInfoReco
 		i64Type,
 	}, false)
 
-	tablePtr := llvm.AddGlobal(mod, llvm.PointerType(recordType, 0), funcInfoTableSymbol)
+	tablePtr := llvm.AddGlobal(mod, llvm.PointerType(i8Type, 0), funcInfoTableSymbol)
+	var layout llvm.Value
+	if hostedCompactPCLNProfile(ctx.buildConf) {
+		layout = llvm.AddGlobal(mod, i8Type, funcInfoLayoutSymbol)
+		layout.SetVisibility(llvm.HiddenVisibility)
+		layout.SetGlobalConstant(true)
+		layout.SetInitializer(llvm.ConstInt(i8Type, 0, false))
+	}
 	pcLinePtr := llvm.AddGlobal(mod, llvm.PointerType(pcLineRecordType, 0), pcLineTableSymbol)
 	pcSiteStartPtr := llvm.AddGlobal(mod, llvm.PointerType(pcSiteRecordType, 0), pcSiteStartPtrSymbol)
 	pcSiteEndPtr := llvm.AddGlobal(mod, llvm.PointerType(pcSiteRecordType, 0), pcSiteEndPtrSymbol)
@@ -303,7 +418,7 @@ func emitFuncInfoTable(ctx *context, pkg llvmgen.Package, records []funcInfoReco
 	stringOffsetsPtr := llvm.AddGlobal(mod, llvm.PointerType(i32Type, 0), funcInfoStringOffsetsSymbol)
 	stringCount := llvm.AddGlobal(mod, countType, funcInfoStringCountSymbol)
 	hashPtr := llvm.AddGlobal(mod, llvm.PointerType(i16Type, 0), funcInfoHashSymbol)
-	symbolIndexPtr := llvm.AddGlobal(mod, llvm.PointerType(symbolIndexRecordType, 0), funcInfoSymbolIndexSymbol)
+	symbolIndexPtr := llvm.AddGlobal(mod, llvm.PointerType(i8Type, 0), funcInfoSymbolIndexSymbol)
 	count := llvm.AddGlobal(mod, countType, funcInfoCountSymbol)
 	symbolIndexCount := llvm.AddGlobal(mod, countType, funcInfoSymbolIndexCountSymbol)
 	// ELF metadata records contain absolute addresses for these two globals.
@@ -389,11 +504,17 @@ func emitFuncInfoTable(ctx *context, pkg llvmgen.Package, records []funcInfoReco
 		return
 	}
 
-	td := ctx.prog.TargetData()
-	order := targetByteOrder(td)
-
-	recordBytes := encodeFuncInfoRecordsBytes(order, encoded.Records)
-	arrayType, data := emitPackedBinaryGlobal(mod, funcInfoDataSymbol, recordBytes, 4)
+	order := targetByteOrder(ctx.prog.TargetData())
+	recordData, offsetType, layoutFlags := embeddedRecordsForTarget(llvmCtx, order, encoded, !layout.IsNil())
+	if !layout.IsNil() {
+		layout.SetInitializer(llvm.ConstInt(i8Type, uint64(layoutFlags), false))
+	}
+	data := llvm.AddGlobal(mod, recordData.Type(), funcInfoDataSymbol)
+	data.SetInitializer(recordData)
+	data.SetLinkage(llvm.PrivateLinkage)
+	data.SetGlobalConstant(true)
+	data.SetUnnamedAddr(true)
+	data.SetAlignment(4)
 
 	siteFormat := runtimeSiteObjectFormat(ctx)
 	if len(encoded.PCLines) == 0 {
@@ -442,13 +563,16 @@ func emitFuncInfoTable(ctx *context, pkg llvmgen.Package, records []funcInfoReco
 
 	stringArrayType, stringData := emitPackedBinaryGlobal(mod, funcInfoStringsDataSymbol, encoded.Strings, 1)
 
-	stringOffsetsBytes := encodeUint32SliceBytes(order, encoded.StringOffsets)
-	stringOffsetsArrayType, stringOffsetsData := emitPackedBinaryGlobal(mod, funcInfoStringOffsetsDataSymbol, stringOffsetsBytes, 4)
+	offData := encodeStringOffsets(llvmCtx, order, offsetType, encoded.StringOffsets)
+	stringOffsetsArrayType := offData.Type()
+	stringOffsetsData := llvm.AddGlobal(mod, stringOffsetsArrayType, funcInfoStringOffsetsDataSymbol)
+	stringOffsetsData.SetInitializer(offData)
+	stringOffsetsData.SetLinkage(llvm.PrivateLinkage)
+	stringOffsetsData.SetGlobalConstant(true)
+	stringOffsetsData.SetUnnamedAddr(true)
+	stringOffsetsData.SetAlignment(4)
 
-	tablePtr.SetInitializer(llvm.ConstInBoundsGEP(arrayType, data, []llvm.Value{
-		llvm.ConstInt(countType, 0, false),
-		llvm.ConstInt(countType, 0, false),
-	}))
+	tablePtr.SetInitializer(data)
 	stringsPtr.SetInitializer(llvm.ConstInBoundsGEP(stringArrayType, stringData, []llvm.Value{
 		llvm.ConstInt(countType, 0, false),
 		llvm.ConstInt(countType, 0, false),
@@ -472,27 +596,48 @@ func emitFuncInfoTable(ctx *context, pkg llvmgen.Package, records []funcInfoReco
 	}
 	count.SetInitializer(llvm.ConstInt(countType, uint64(len(encoded.Records)), false))
 	symbolIndexRecords := collectFuncInfoSymbolIndexRecords(records)
-	validSymbolIndex := make([]funcInfoSymbolIndexRecord, 0, len(symbolIndexRecords))
-	for _, rec := range symbolIndexRecords {
-		if rec.funcIndex == 0 || int(rec.funcIndex) > len(encoded.Records) {
-			continue
-		}
-		validSymbolIndex = append(validSymbolIndex, rec)
-	}
-	if len(validSymbolIndex) == 0 {
+	if len(symbolIndexRecords) == 0 {
 		symbolIndexPtr.SetInitializer(llvm.ConstPointerNull(symbolIndexPtr.GlobalValueType()))
 		symbolIndexCount.SetInitializer(llvm.ConstInt(countType, 0, false))
-	} else {
-		symStride := int(td.TypeAllocSize(symbolIndexRecordType))
-		symIdxOff := int(td.ElementOffset(symbolIndexRecordType, 1))
-		symBytes := encodeSymbolIndexRecordsBytes(order, symStride, symIdxOff, validSymbolIndex)
-		symbolIndexArrayType, symbolIndexData := emitPackedBinaryGlobal(mod, funcInfoSymbolIndexDataSymbol, symBytes, 8)
-		symbolIndexPtr.SetInitializer(llvm.ConstInBoundsGEP(symbolIndexArrayType, symbolIndexData, []llvm.Value{
-			llvm.ConstInt(countType, 0, false),
-			llvm.ConstInt(countType, 0, false),
-		}))
-		symbolIndexCount.SetInitializer(llvm.ConstInt(countType, uint64(len(validSymbolIndex)), false))
+		return
 	}
+	indexData, encodedCount := encodeFuncInfoSymbolIndex(llvmCtx, ctx.prog.TargetData(), symbolIndexRecords, len(encoded.Records), !layout.IsNil())
+	symbolIndexData := llvm.AddGlobal(mod, indexData.Type(), funcInfoSymbolIndexDataSymbol)
+	symbolIndexData.SetInitializer(indexData)
+	symbolIndexData.SetLinkage(llvm.PrivateLinkage)
+	symbolIndexData.SetGlobalConstant(true)
+	symbolIndexData.SetUnnamedAddr(true)
+	symbolIndexData.SetAlignment(8)
+	symbolIndexPtr.SetInitializer(symbolIndexData)
+	symbolIndexCount.SetInitializer(llvm.ConstInt(countType, encodedCount, false))
+}
+
+func encodeStringOffsets(lc llvm.Context, order binary.ByteOrder, typ llvm.Type, offsets []uint32) llvm.Value {
+	if typ.IntTypeWidth() == 32 {
+		return lc.ConstString(string(encodeUint32SliceBytes(order, offsets)), false)
+	}
+	raw := make([]byte, len(offsets)*2)
+	for i, off := range offsets {
+		order.PutUint16(raw[i*2:], uint16(off))
+	}
+	return lc.ConstString(string(raw), false)
+}
+func encodeFuncInfoSymbolIndex(ctx llvm.Context, td llvm.TargetData, records []pclnmap.SymbolIndexEntry, funcCount int, compact bool) (llvm.Value, uint64) {
+	i64 := ctx.Int64Type()
+	count := uint64(len(records))
+	if compact && count != 0 && funcCount <= math.MaxUint16 {
+		i16 := ctx.Int16Type()
+		ids := make([]llvm.Value, len(records))
+		indexes := make([]llvm.Value, len(records))
+		for i, rec := range records {
+			ids[i] = llvm.ConstInt(i64, rec.SymbolID, false)
+			indexes[i] = llvm.ConstInt(i16, uint64(rec.FuncIndex), false)
+		}
+		return ctx.ConstStruct([]llvm.Value{llvm.ConstArray(i64, ids), llvm.ConstArray(i16, indexes)}, false), count | pclnpost.ShortSymbolIndexFlag
+	}
+	recordType := ctx.StructType([]llvm.Type{i64, ctx.Int32Type()}, false)
+	raw := encodeSymbolIndexRecordsBytes(targetByteOrder(td), int(td.TypeAllocSize(recordType)), int(td.ElementOffset(recordType, 1)), records)
+	return ctx.ConstString(string(raw), false), count
 }
 
 func targetByteOrder(td llvm.TargetData) binary.ByteOrder {
@@ -558,7 +703,7 @@ func encodeUint16SliceBytes(order binary.ByteOrder, vals []uint16) []byte {
 	return raw
 }
 
-func encodeSymbolIndexRecordsBytes(order binary.ByteOrder, stride, idxOff int, records []funcInfoSymbolIndexRecord) []byte {
+func encodeSymbolIndexRecordsBytes(order binary.ByteOrder, stride, idxOff int, records []pclnmap.SymbolIndexEntry) []byte {
 	if stride < 12 {
 		stride = 16
 	}
@@ -568,8 +713,8 @@ func encodeSymbolIndexRecordsBytes(order binary.ByteOrder, stride, idxOff int, r
 	raw := make([]byte, len(records)*stride)
 	for i, rec := range records {
 		base := i * stride
-		order.PutUint64(raw[base:base+8], rec.symbolID)
-		order.PutUint32(raw[base+idxOff:base+idxOff+4], rec.funcIndex)
+		order.PutUint64(raw[base:base+8], rec.SymbolID)
+		order.PutUint32(raw[base+idxOff:base+idxOff+4], rec.FuncIndex)
 	}
 	return raw
 }
@@ -606,16 +751,9 @@ func initExternalFuncInfoGlobals(g externalFuncInfoGlobals, countType llvm.Type)
 }
 
 func funcInfoPCLNData(ctx *context, records []funcInfoRecord, encoded buildfuncinfo.Table) *pclnmap.Data {
-	symbolRecords := collectFuncInfoSymbolIndexRecords(records)
-	symbolIndex := make([]pclnmap.SymbolIndexEntry, 0, len(symbolRecords))
-	for _, rec := range symbolRecords {
-		if rec.funcIndex != 0 && int(rec.funcIndex) <= len(encoded.Records) {
-			symbolIndex = append(symbolIndex, pclnmap.SymbolIndexEntry{SymbolID: rec.symbolID, FuncIndex: rec.funcIndex})
-		}
-	}
 	return &pclnmap.Data{
 		GOOS: ctx.buildConf.Goos, GOARCH: ctx.buildConf.Goarch,
-		PointerSize: ctx.prog.PointerSize(), Table: encoded, SymbolIndex: symbolIndex,
+		PointerSize: ctx.prog.PointerSize(), Table: encoded, SymbolIndex: collectFuncInfoSymbolIndexRecords(records),
 	}
 }
 
@@ -779,7 +917,8 @@ func darwinSymbolEntries(ctx *context) bool {
 		ctx.buildConf.Goos == "darwin" && ctx.buildConf.BuildMode == BuildModeExe &&
 		ctx.buildConf.PCLNMode == PCLNEmbedded && ctx.buildConf.ltoEnabled() &&
 		(ctx.buildConf.Goarch == "amd64" || ctx.buildConf.Goarch == "arm64") &&
-		shouldEmitDebugInfo(ctx.buildConf, &ctx.crossCompile) && os.Getenv("LLGO_PCLNPOST") != "0"
+		(shouldEmitDebugInfo(ctx.buildConf, &ctx.crossCompile) || hostedCompactPCLNProfile(ctx.buildConf)) &&
+		os.Getenv("LLGO_PCLNPOST") != "0"
 }
 
 func emitSymbolEntryReserve(mod llvm.Module, info siteSectionInfo, count int) {
@@ -817,10 +956,13 @@ var (
 // runtimeEntrySiteSectionInfo isolates the disposable Mach-O carrier only when
 // the linked image will actually pass through the embedded-executable rewrite.
 // Cross-package LTO inlining can then produce a page-scale duplicate tail worth
-// removing. External PCLN and library build modes do not run that rewrite, so
-// they keep the carrier in __DATA instead of paying for an unused __LLGO page.
+// removing. The compact symbol-only reservation is sized during the relink,
+// so it can share an existing __DATA page.
 func runtimeEntrySiteSectionInfo(ctx *context) siteSectionInfo {
 	if shouldCompactRuntimeMachOSites(ctx) {
+		if darwinSymbolEntries(ctx) && hostedCompactPCLNProfile(ctx.buildConf) {
+			return entrySiteSectionInfo
+		}
 		return compactEntrySiteSectionInfo
 	}
 	return entrySiteSectionInfo
