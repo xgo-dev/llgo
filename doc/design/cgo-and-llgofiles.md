@@ -17,7 +17,8 @@ in the typed Go program.
 LLGo fingerprints the preambles with the C driver selected by the Go tool,
 including macro definitions, transitive headers and effective preprocessing
 arguments. It verifies the content of the recorded generated files. A miss
-issues a package-specific Go query with a content-keyed source overlay. If
+keys a package-specific Go query on the digest via `CGO_CPPFLAGS`. This
+also works on read-only module-cache dependencies. If
 the compiler wrapper cannot certify the inputs, the package is regenerated.
 Coverage regeneration also incorporates the identity of these generated inputs.
 

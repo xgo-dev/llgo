@@ -1090,13 +1090,17 @@ func TestCgoAndLLGoFilesShareNativeInputs(t *testing.T) {
 	dir := t.TempDir()
 	headers := t.TempDir()
 	t.Setenv("CPATH", headers)
-	if err := os.Mkdir(filepath.Join(dir, "dep"), 0755); err != nil {
+	modCache := filepath.Join(dir, "modules")
+	t.Setenv("GOMODCACHE", modCache)
+	dep := "modules/example.org/nativeinputs/dep@v0.0.1"
+	if err := os.MkdirAll(filepath.Join(dir, dep), 0755); err != nil {
 		t.Fatal(err)
 	}
 	for name, src := range map[string]string{
-		"go.mod":  "module example.org/nativeinputs\n\ngo 1.20\n",
-		"main.go": "package main\nimport \"example.org/nativeinputs/dep\"\nfunc main(){println(dep.Sum())}\n",
-		"dep/value.go": `package dep
+		"go.mod":        "module example.org/nativeinputs\n\ngo 1.20\nrequire example.org/nativeinputs/dep v0.0.1\nreplace example.org/nativeinputs/dep => ./" + dep + "\n",
+		dep + "/go.mod": "module example.org/nativeinputs/dep\n\ngo 1.20\n",
+		"main.go":       "package main\nimport \"example.org/nativeinputs/dep\"\nfunc main(){println(dep.Sum())}\n",
+		dep + "/value.go": `package dep
 /*
 #cgo CFLAGS: -DNATIVE_INPUTS=1
 #include <constant.h>
@@ -1108,7 +1112,7 @@ import "C"
 const LLGoFiles = "native.c"
 func Sum() int {return int(C.CONSTANT)+int(C.pre())+int(C.native())}
 `,
-		"dep/native.c": "#include <native.h>\n#ifndef NATIVE_INPUTS\n#error missing cgo compile flags\n#endif\nint native(void){return NATIVE;}\n",
+		dep + "/native.c": "#include <native.h>\n#ifndef NATIVE_INPUTS\n#error missing cgo compile flags\n#endif\nint native(void){return NATIVE;}\n",
 	} {
 		if err := os.WriteFile(filepath.Join(dir, name), []byte(src), 0644); err != nil {
 			t.Fatal(err)

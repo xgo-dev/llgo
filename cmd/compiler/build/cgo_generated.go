@@ -65,7 +65,6 @@ func (c *context) refreshCgoPackage(cfg *packages.Config, p *packages.Package, o
 	var decls []cgoDecl
 	buildCtx := c.cgoBuildContext()
 	var firstPath string
-	var firstContents []byte
 	for _, path := range p.GoFiles {
 		if slices.Contains(p.CompiledGoFiles, path) {
 			continue
@@ -97,7 +96,7 @@ func (c *context) refreshCgoPackage(cfg *packages.Config, p *packages.Package, o
 					continue
 				}
 				if firstPath == "" {
-					firstPath, firstContents = path, data
+					firstPath = path
 				}
 				// Binding pragmas use Go declarations and assembly production.
 				if slices.Contains(buildCtx.ToolTags, "goexperiment.cgobindings") && hasCgoBindingPragma(data) {
@@ -140,7 +139,7 @@ func (c *context) refreshCgoPackage(cfg *packages.Config, p *packages.Package, o
 			return nil
 		}
 	}
-	if err := reloadCgoGeneratedFiles(cfg, p, overlays, firstPath, firstContents, key); err != nil {
+	if err := reloadCgoGeneratedFiles(cfg, p, key); err != nil {
 		return err
 	}
 	if reusable {
@@ -218,46 +217,15 @@ func (c *context) cgoTypeInputKey(cfg *packages.Config, p *packages.Package, fir
 	return digestBytes(raw), nil
 }
 
-func reloadCgoGeneratedFiles(cfg *packages.Config, p *packages.Package, overlays map[string]string, firstPath string, firstContents []byte, key string) error {
+func reloadCgoGeneratedFiles(cfg *packages.Config, p *packages.Package, key string) error {
 	loader := *cfg
 	loader.Tests = p.ForTest != ""
 	loader.Mode = packages.NeedName | packages.NeedFiles | packages.NeedCompiledGoFiles
-	// Give the selected Go command a package-local action input. The trailing
-	// comment leaves all original positions intact. Preserve explicit overlay
-	// deletions and backing filenames while overriding this one file.
-	dir, err := os.MkdirTemp("", "llgo-cgo-metadata-")
-	if err != nil {
-		return err
-	}
-	defer os.RemoveAll(dir)
-	mapped := filepath.Join(dir, filepath.Base(firstPath))
-	if err = os.WriteFile(mapped, append(bytes.Clone(firstContents), []byte("\n// llgo cgo inputs "+key+"\n")...), 0600); err != nil {
-		return err
-	}
-	replace := make(map[string]string, len(overlays)+len(cfg.Overlay)+1)
-	for name, backing := range overlays {
-		replace[name] = backing
-	}
-	serial := 0
-	for name, content := range cfg.Overlay {
-		f := filepath.Join(dir, fmt.Sprintf("%d-%s", serial, filepath.Base(name)))
-		if err := os.WriteFile(f, content, 0600); err != nil {
-			return err
-		}
-		replace[name] = f
-		serial++
-	}
-	replace[firstPath] = mapped
-	b, err := json.Marshal(struct{ Replace map[string]string }{replace})
-	if err != nil {
-		return err
-	}
-	overlay := filepath.Join(dir, "overlay.json")
-	if err := os.WriteFile(overlay, b, 0600); err != nil {
-		return err
-	}
-	loader.Overlay = nil
-	loader.BuildFlags = append(slices.Clone(cfg.BuildFlags), "-overlay="+overlay)
+	// cmd/go includes CGO_CPPFLAGS in its cgo action ID. Undefining a
+	// reserved, digest-specific macro leaves declarations and positions
+	// untouched and also works for dependencies in the read-only module cache.
+	flags := commandEnvLookup(commandEnv{environ: cfg.Env}, "CGO_CPPFLAGS")
+	loader.Env = withEnv(cfg.Env, "CGO_CPPFLAGS="+flags+" -U__LLGO_CGO_INPUT_"+key)
 	patterns := []string{p.PkgPath}
 	if p.ForTest != "" {
 		patterns = []string{p.ForTest}
