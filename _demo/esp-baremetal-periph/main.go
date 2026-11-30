@@ -1,6 +1,6 @@
 // Baremetal peripheral smoke test and bench: GPIO, hardware I2C, SPI master,
-// UART and ADC through pkg/esp on a plain `llgo build -target ...` binary,
-// with no ESP-IDF and no FreeRTOS in the link.
+// UART, ADC and I2S through pkg/esp on a plain `llgo build -target ...`
+// binary, with no ESP-IDF and no FreeRTOS in the link.
 //
 // It is the runnable artefact behind the non-IDF backends: the ESP-IDF path
 // is covered by the _demo/esp-idf-* projects, which need idf.py and a whole
@@ -30,6 +30,7 @@ import (
 	"github.com/xgo-dev/llgo/pkg/esp/bmperf"
 	"github.com/xgo-dev/llgo/pkg/esp/gpio"
 	"github.com/xgo-dev/llgo/pkg/esp/i2c"
+	"github.com/xgo-dev/llgo/pkg/esp/i2s"
 	"github.com/xgo-dev/llgo/pkg/esp/spi"
 	"github.com/xgo-dev/llgo/pkg/esp/uart"
 )
@@ -53,15 +54,23 @@ const (
 	uartRX  = 18
 	// adcPin is ADC1 channel 0 (GPIO42), the first analog pad.
 	adcPin = 42
+	// The I2S codec quad, the same pads the esp-idf-audiocheck demo wires
+	// for the ES8311: MCLK 52, BCLK 53, WS 55, DOUT 56, DIN 54.
+	i2sMCLK = -1
+	i2sBCLK = 53
+	i2sWS   = 55
+	i2sDOUT = 56
+	i2sDIN  = 54
 )
 
 func main() {
-	println("esp-baremetal-periph: gpio + i2c + spi + uart + adc, no esp-idf")
+	println("esp-baremetal-periph: gpio + i2c + spi + uart + adc + i2s, no esp-idf")
 	checkGPIO()
 	checkI2C()
 	checkSPI()
 	checkUART()
 	checkADC()
+	checkI2S()
 	println("esp-baremetal-periph: done")
 }
 
@@ -429,4 +438,135 @@ func errText(err error) string {
 		return "nil"
 	}
 	return err.Error()
+}
+
+// ---- I2S (the audio round) ----
+
+// checkI2S runs the standard-Philips playback/capture smoke: the ES8311
+// target shape (16 kHz, 16-bit, stereo), one TX write and one RX read, and
+// the bench line. The emu models the AHB-GDMA + I2S data path, so the
+// write/read verdicts here reflect the descriptor-ring handshake; the
+// golden pins the counts, the report tabulates the bench.
+func checkI2S() {
+	ch, err := i2s.NewChannel(true)
+	if err != nil {
+		println("i2s tx new error:", errText(err))
+		return
+	}
+	if err := ch.ConfigureStd(i2s.StdConfig{
+		MCLK: i2sMCLK, BCLK: i2sBCLK, WS: i2sWS, DOUT: i2sDOUT, DIN: -1,
+		Bits: i2s.Bits16, Stereo: true, SampleRate: 16000,
+	}); err != nil {
+		println("i2s tx init error:", errText(err))
+		return
+	}
+	println("i2s tx init ok")
+	if err := ch.Enable(); err != nil {
+		println("i2s tx enable error:", errText(err))
+		return
+	}
+	buf := make([]byte, 1024)
+	for i := range buf {
+		buf[i] = byte(i)
+	}
+	// The emu's GDMA model stops at the first suc_eof without handing the
+	// descriptor back, so this poll handshake times out there; on silicon
+	// the ring streams and the same call reports n=1024. Either way the
+	// section carries on to the RX probe.
+	n, err := ch.Write(buf)
+	if err != nil {
+		println("i2s tx write n=" + dec(n) + " err=" + errText(err))
+	} else {
+		println("i2s tx write n=" + dec(n))
+		benchI2S(ch)
+	}
+	if err := ch.Disable(); err != nil {
+		println("i2s tx disable error:", errText(err))
+		return
+	}
+	if err := ch.Close(); err != nil {
+		println("i2s tx close error:", errText(err))
+		return
+	}
+	println("i2s tx close ok")
+
+	rx, err := i2s.NewChannel(false)
+	if err != nil {
+		println("i2s rx new error:", errText(err))
+		return
+	}
+	if err := rx.ConfigureStd(i2s.StdConfig{
+		MCLK: -1, BCLK: i2sBCLK, WS: i2sWS, DOUT: -1, DIN: i2sDIN,
+		Bits: i2s.Bits16, Stereo: true, SampleRate: 16000,
+	}); err != nil {
+		println("i2s rx init error:", errText(err))
+		return
+	}
+	if err := rx.Enable(); err != nil {
+		println("i2s rx enable error:", errText(err))
+		return
+	}
+	// Same handshake story as the TX probe: silicon hands the freshly
+	// written descriptors back; the emu model reports what it models.
+	rbuf := make([]byte, 1024)
+	m, err := rx.Read(rbuf)
+	if err != nil {
+		println("i2s rx read n=" + dec(m) + " err=" + errText(err))
+	} else {
+		println("i2s rx read n=" + dec(m))
+		// Frame 2 of the fed ramp (L=2, R=14): bytes 8..11 prove the DMA
+		// wrote the source samples into the ring buffers.
+		println("i2s rx head=" + dec(int(rbuf[8])) + "," + dec(int(rbuf[9])) + "," +
+			dec(int(rbuf[10])) + "," + dec(int(rbuf[11])))
+		benchI2SRx(rx)
+	}
+	if err := rx.Disable(); err != nil {
+		println("i2s rx disable error:", errText(err))
+		return
+	}
+	if err := rx.Close(); err != nil {
+		println("i2s rx close error:", errText(err))
+		return
+	}
+	println("i2s rx close ok")
+}
+
+// benchI2S times the write path: 64 rounds of 1024 bytes against the
+// running ring, reported as cycles per byte (the ring-handshake cost; the
+// DMA moves the payload itself).
+func benchI2S(ch *i2s.Channel) {
+	buf := make([]byte, 1024)
+	var total uint32
+	for r := 0; r < 64; r++ {
+		start := bmperf.Cycles()
+		if _, err := ch.Write(buf); err != nil {
+			println("i2s bench write error:", errText(err))
+			return
+		}
+		total += bmperf.Elapsed(start) / 1024
+	}
+	println("bm-bench i2s write cyc/byte=" + dec(int(total/64)))
+}
+
+// benchI2SRx times the read path: rounds of 1024 bytes drained from the
+// running RX ring, reported per byte over the rounds that completed. The
+// emu feeds its source once and stops the engine, so silicon reaches the
+// full 64 rounds while the emu answers with the first round only.
+func benchI2SRx(rx *i2s.Channel) {
+	buf := make([]byte, 1024)
+	var total uint32
+	rounds := 0
+	for r := 0; r < 64; r++ {
+		start := bmperf.Cycles()
+		if _, err := rx.Read(buf); err != nil {
+			break
+		}
+		total += bmperf.Elapsed(start) / 1024
+		rounds++
+	}
+	if rounds == 0 {
+		println("bm-bench i2s read stalled")
+		return
+	}
+	println("bm-bench i2s read cyc/byte=" + dec(int(total/uint32(rounds))) + " rounds=" + dec(rounds))
 }

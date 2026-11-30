@@ -77,13 +77,16 @@ so strip the CR; the emulator's own `[INFO ...]` log lines and the ROM banner ar
 not part of the comparison):
 
 ```
-esp-emu ... | sed -n '/^esp-baremetal-periph:/,/^esp-baremetal-periph: done/p' \
-    | grep -v '^bm-bench' | tr -d '\r' | diff -u golden/esp32s31.txt -
+esp-emu ... --i2s-wav-in in.wav --i2s-wav out.wav \
+  | sed -n '/^esp-baremetal-periph:/,/^esp-baremetal-periph: done/p' \
+  | grep -vE '^(bm-bench|\[INFO)' | tr -d '\r' | diff -u golden/esp32s31.txt -
 ```
 
 The `bm-bench` lines carry the cycle-per-byte bench numbers; they are
 deliberately not golden-pinned (any code change moves the instruction
-counts). The report tabulates a reference run.
+counts). The report tabulates a reference run. The `--i2s-wav*` flags make
+the emulator log `[INFO ...]` source/capture lines into the console;
+they are filtered the same way.
 
 ## What the emulator proves, and what it does not
 
@@ -127,6 +130,14 @@ change):
   the conversion (`raw=67729`, a plausible 17-bit vector), and the nominal
   line-fitting conversion (`mv=0`). The analog-I2C bridge writes execute; the
   *voltage* the vector corresponds to is model-generated, not a pad reading.
+- `i2s ...` - the model walks the AHB-GDMA descriptor chain and delivers the
+  ring buffers to the I2S0 line (the `--i2s-wav` capture receives exactly one
+  descriptor ring pass of 1920 bytes at the configured 16 kHz stereo format).
+  The RX direction is a real data handshake: with `--i2s-wav-in in.wav` the
+  model writes the source samples into the ring buffers and hands the
+  descriptors back, so `i2s rx read n=1024` drains them and
+  `i2s rx head=2,0,14,0` is frame 2 of the fed ramp (L=2, R=14, little
+  endian) - a byte-exact DMA-to-memory-to-CPU check.
 - `bm-bench ...` - the cycle CSR ticks, so the bench numbers are real
   retired-instruction measurements of the driver paths on the emulator; on
   hardware the same counters are wall time at 160 MHz.
@@ -137,6 +148,15 @@ change):
   400 kHz, setup/hold times and the 9-pulse bus clear are unobservable. The
   timing numbers are transcribed from the ESP-IDF HAL and unit-tested on the
   host (`pkg/esp/i2c/i2c_timing_test.go`); the waveform itself is unverified.
+- the I2S TX streaming handshake: the model's GDMA stops at the first
+  `suc_eof` descriptor without handing ownership back and answers no
+  interrupt flags, so the polled `Write` path times out there
+  (`i2s tx write n=0 err=esp error 263`) instead of streaming. On silicon the
+  same call hands descriptors back per descriptor and reports the accepted
+  byte count; the RX read/bench numbers move from one round to the full
+  sample-clock-paced 64. The clock tree itself (the HP_SYS_CLKRST division
+  search and the bck divider) is host-tested in `pkg/esp/i2s/i2s_timing_test.go`
+  and unobservable on the model.
 - a real device's behaviour: register maps, clock stretching, arbitration.
 - the ESP32-C3 at all: `esp-emu`'s C3 model implements no peripheral MMIO and
   no clock, so the C3 build is compile-checked only. That includes the

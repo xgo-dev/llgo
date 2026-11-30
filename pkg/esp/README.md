@@ -784,13 +784,14 @@ received.
 ships in the esp_wifi component; the wifi glue brings NVS/netif/event-loop
 up before espnow.Init). `_demo/esp-idf-espnow` is the worked example.
 
-## Non-IDF baremetal backend (gpio + i2c + spi + uart + adc)
+## Non-IDF baremetal backend (gpio + i2c + spi + uart + adc + i2s)
 
-`pkg/esp/gpio`, `pkg/esp/i2c`, `pkg/esp/spi`, `pkg/esp/uart` and `pkg/esp/adc`
-have a second implementation with **no ESP-IDF and no FreeRTOS in the link**:
-the same public API, driven by register writes straight into the chip. A plain
-llgo binary gets them by dropping the `esp32s31-idf` target (the spi/uart/adc
-tables are S31-only; gpio and i2c cover the C3 too):
+`pkg/esp/gpio`, `pkg/esp/i2c`, `pkg/esp/spi`, `pkg/esp/uart`, `pkg/esp/adc`
+and `pkg/esp/i2s` have a second implementation with **no ESP-IDF and no
+FreeRTOS in the link**: the same public API, driven by register writes
+straight into the chip. A plain llgo binary gets them by dropping the
+`esp32s31-idf` target (the spi/uart/adc/i2s tables are S31-only; gpio and i2c
+cover the C3 too):
 
 ```
 llgo build -target esp32s31 -obin -o app.bin .     # S31, SRAM image at 0x2000
@@ -866,10 +867,10 @@ func main() {
 Which of the three backends is compiled in is decided by build tags, and the
 API is byte-identical across them:
 
-| build | gpio backend | i2c backend | spi / uart / adc backends (S31 only) |
-|-------|--------------|-------------|--------------------------------------|
+| build | gpio backend | i2c backend | spi / uart / adc / i2s backends (S31 only) |
+|-------|--------------|-------------|--------------------------------------------|
 | `llgo.idf` (an ESP-IDF project) | `gpio_idf.go` → `glue/gpio_glue.c` → IDF gpio driver | `i2c_idf.go` → `glue/i2c_glue.c` → IDF new I2C master driver | `*_idf.go` → `glue/*_glue.c` → the IDF drivers the package table lists |
-| `llgo build -target esp32c3\|esp32s31` (baremetal) | `gpio_baremetal.go` + `gpio_regs_<chip>.go`, registers directly | `i2c_baremetal.go` + `i2c_regs_<chip>.go`, controller command list directly | `*_baremetal.go` + `*_regs_esp32s31.go`, GPSPI2 / UART / SAR-ADC registers directly |
+| `llgo build -target esp32c3\|esp32s31` (baremetal) | `gpio_baremetal.go` + `gpio_regs_<chip>.go`, registers directly | `i2c_baremetal.go` + `i2c_regs_<chip>.go`, controller command list directly | `*_baremetal.go` + `*_regs_esp32s31.go`, GPSPI2 / UART / SAR-ADC / I2S+AHB-GDMA registers directly |
 | anything else (host, Wasm, other baremetal chips) | `gpio_stub.go`: every call reports `errUnsupported` | `i2c_stub.go`: every call reports `errUnsupported` | `*_stub.go`: every call reports `errUnsupported` |
 
 Backend notes specific to the spi/uart/adc round:
@@ -899,6 +900,20 @@ Backend notes specific to the spi/uart/adc round:
   in-chip histogram refinement (a 2048-sample flow the driver runs exactly on
   those unburnt chips) is not replicated. `CaliEfuseVersion` reports the
   burnt-block version either way.
+- **i2s** streams standard-Philips audio through the AHB GDMA
+  (`pkg/esp/internal/gdma`, the engine the S31's I2S0/I2S1 hang off): one
+  statically allocated descriptor ring of four 1920-byte buffers per channel
+  slot, all `suc_eof`-marked and linked into a loop, the IDF mount shape. The
+  clock tree lives in HP_SYS_CLKRST, not the I2S block - XTAL 40 MHz divided
+  by the exact integer search `hal_utils_calc_clk_div_frac_accurate` runs,
+  with the fractional remainder packed into div_x/y/z/yn1 and the driver's
+  small-division-first sequence kept; the search is pure integer math and
+  host-tested (`i2s_timing_test.go` pins 16 kHz/44.1 kHz/8 kHz divisions and
+  the field packing). Write/Read handshake descriptor ownership bits: the
+  CPU fills a descriptor whose owner bit says CPU and hands it back - on
+  silicon the engine flips ownership per descriptor; the emulator's model
+  stops at the first suc_eof without handback, where Write honestly reports
+  its timeout (see the demo README's boundary section).
 - `pkg/esp/bmperf` is the cycle-counter bench harness the demo's `bm-bench`
   lines use (baremetal builds only; hosted builds refuse to invent numbers).
 

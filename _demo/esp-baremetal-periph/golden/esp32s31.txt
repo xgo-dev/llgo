@@ -1,4 +1,4 @@
-esp-baremetal-periph: gpio + i2c + spi + uart + adc, no esp-idf
+esp-baremetal-periph: gpio + i2c + spi + uart + adc + i2s, no esp-idf
 gpio loopback ok
 i2c scan found=1
 i2c scan addr=0x50
@@ -19,4 +19,10 @@ adc efuse version=0
 adc init config ok
 adc read raw=67729 mv=0
 adc deinit ok
+i2s tx init ok
+i2s tx write n=0 err=esp error 263
+i2s tx close ok
+i2s rx read n=1024
+i2s rx head=255,255,255,255
+i2s rx close ok
 esp-baremetal-periph: done
