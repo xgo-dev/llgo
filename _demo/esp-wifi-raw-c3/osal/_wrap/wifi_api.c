@@ -497,8 +497,27 @@ void llgo_wifi_coexist_funcs_dump(void) {
     volatile unsigned *slot = (volatile unsigned *)(void *)&coexist_funcs;
     unsigned t = *slot;
     char b[176];
-    int n = snprintf(b, sizeof b, "wifi-raw-c3: COEXT %x\n", (unsigned)t);
-    write(1, b, (size_t)n);
+    /* One-line snapshot: pointer plus a nonzero-slot count and the two slots
+     * the ROM coex_schm_interval_set / coex_hw_timer_set paths call, so the
+     * periodic stats line shows the table being armed (init) and any later
+     * point where it reads back zeroed. */
+    {
+        unsigned nz = 0, s28 = 0, s2c = 0;
+        if (t >= 0x3fc80000u && t < 0x3fd00000u) {
+            volatile unsigned *w = (volatile unsigned *)t;
+            for (int i = 0; i < 12; i++) {
+                if (w[i] != 0) {
+                    nz++;
+                }
+            }
+            s28 = w[0x28 / 4];
+            s2c = w[0x2c / 4];
+        }
+        int m = snprintf(b, sizeof b, "wifi-raw-c3: COEXT %x nz=%u s28=%x s2c=%x\n",
+                         (unsigned)t, nz, s28, s2c);
+        write(1, b, (size_t)m);
+    }
+    int n;
     if (t < 0x3fc80000u || t >= 0x3fd00000u) {
         return;
     }

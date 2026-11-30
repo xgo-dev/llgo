@@ -60,6 +60,8 @@
 
 /* C3 interrupt-core registers (pinned IDF interrupt_core0_reg.h). */
 #define OSAL_INTC_BASE        0x600C2000u
+#define OSAL_PRIO_BASE 0x600C2114u
+#define OSAL_PRIO_REG(line) (OSAL_PRIO_BASE + 4u * (line))
 #define OSAL_THRESH_REG       (OSAL_INTC_BASE + 0x194u)
 
 #define OSAL_REG32(addr) (*(volatile uint32_t *)(uintptr_t)(addr))
@@ -118,6 +120,47 @@ volatile uint32_t llgo_osal_isr_nest;
 /* Trap counters: total entries, the most recent mcause, and a small ring
  * of the last 8 causes. Pure counters, no printing (trap-safe). */
 volatile uint32_t llgo_osal_trap_count;
+/* FIQ line-1 dispatches that reached a registered handler fn. */
+volatile uint32_t llgo_osal_isr_fn_count;
+/* ---- level-storm guard (emu-specific) ----
+ *
+ * The emulator's C3 wifi model keeps the line-1 request latched at the CPU
+ * without honoring the peripheral event-clear writes, and guest time
+ * stands still while the level line re-enters - which parks every
+ * timer-based wait, so nothing can ever drain the state that would
+ * deassert the line. Mask the line at the INTC once no real event is being
+ * delivered (the handler staged nothing for OSAL_STORM_K consecutive
+ * FIQs); guest time resumes while masked. The OSAL poll loops call
+ * llgo_osal_storm_reopen() to re-open the line (after a W1C of both wifi
+ * clear registers, so a stale latch starts clean) and pending events get
+ * delivered in those windows. On real hardware the blob's handler clears
+ * real events and the line deasserts by itself, so the guard never trips;
+ * it exists for the emulator's model quirk. */
+volatile uint32_t llgo_osal_storm_masks;
+static uint32_t s_storm_skip;
+static uint32_t s_storm_last_put;
+#define OSAL_STORM_K 5000u
+
+#define OSAL_INT_EN_REG 0x600C2104u /* CPU_INT_EN, bit n = line n */
+#define OSAL_MAC_INT_CLR 0x60033C40u
+#define OSAL_PWR_INT_CLR 0x60035120u
+
+static void osal_storm_mask(void) {
+    OSAL_REG32(OSAL_INT_EN_REG) &= ~0x2u; /* line 1 */
+    llgo_osal_storm_masks++;
+}
+
+void llgo_osal_storm_reopen(void) {
+    if (llgo_osal_storm_masks == 0) {
+        return;
+    }
+    *(volatile uint32_t *)OSAL_MAC_INT_CLR = 0xFFFFFFFFu;
+    *(volatile uint32_t *)OSAL_PWR_INT_CLR = 0xFFFFFFFFu;
+    OSAL_REG32(OSAL_INT_EN_REG) |= 0x2u;
+}
+/* CSR window sampled once per 1024 traps: distinguishes a standard
+ * software/timer interrupt injection (mip bits set) from a custom INTC
+ * line request (mip clear while the CPU keeps taking line 1). */
 volatile uint32_t llgo_osal_trap_last_cause;
 volatile uint32_t llgo_osal_trap_ring[8];
 volatile uint32_t llgo_osal_trap_ring_idx;
@@ -187,16 +230,44 @@ __attribute__((used)) void llgo_osal_trap_dispatch(uint32_t mcause) {
     }
     uint32_t line = mcause & 0x7fffffffu;
     llgo_osal_trap_count++;
+    if (line == OSAL_INT_OFFSET) {
+        /* FIQ line-1 dispatch counter (storm forensics: traps vs real
+         * handler work vs staged posts). */
+        extern volatile uint32_t llgo_osal_isr_put_count;
+        llgo_osal_isr_fn_count++;
+        s_storm_skip++;
+        if (llgo_osal_isr_put_count != s_storm_last_put) {
+            s_storm_last_put = llgo_osal_isr_put_count;
+            s_storm_skip = 0;
+        }
+        if (s_storm_skip > OSAL_STORM_K) {
+            osal_storm_mask();
+            s_storm_skip = 0;
+        }
+    }
     llgo_osal_trap_last_cause = mcause;
     llgo_osal_trap_ring[llgo_osal_trap_ring_idx & 7u] = mcause;
     llgo_osal_trap_ring_idx++;
     if (line >= OSAL_INT_OFFSET && line - OSAL_INT_OFFSET < OSAL_INT_COUNT) {
         osal_isr_entry_t e = s_osal_handlers[line - OSAL_INT_OFFSET];
         if (e.fn != 0) {
+            /* Vendor-parity priority ladder (measured on the pinned-IDF
+             * control build's _tee_interrupt_handler): raise CPU_INT_THRESH
+             * above this line's priority, re-enable global interrupts, run
+             * the handler, then restore. The wifi blob is written for that
+             * regime - its critical sections expect interrupts to come back
+             * on inside the FIQ frame - and the emulator latches a level
+             * line at the CPU (mip bit stays set) until the threshold is
+             * raised past it, which is what stops the storm. */
+            uint32_t old_thresh = OSAL_REG32(OSAL_THRESH_REG);
+            uint32_t prio = OSAL_REG32(OSAL_PRIO_REG(line));
+            OSAL_REG32(OSAL_THRESH_REG) = prio + 1u;
+            __asm__ volatile ("csrrs zero, mstatus, %0" :: "r"(0x8u));
             llgo_osal_isr_nest++; /* _is_from_isr true for the handler body */
             e.fn(e.arg);
             llgo_osal_isr_nest--;
-
+            __asm__ volatile ("csrrc zero, mstatus, %0" :: "r"(0x8u));
+            OSAL_REG32(OSAL_THRESH_REG) = old_thresh;
         } else {
             /* Spurious or unhandled: make the state register-visible. */
             llgo_osal_yield_from_isr_count += 0x10000;

@@ -102,6 +102,9 @@ func bootInstall()
 // the only ISR->task bridge; see _wrap/osi_osal.c).
 //
 //go:linkname isrRingGet C.llgo_osal_isr_ring_get
+
+//go:linkname stormReopen C.llgo_osal_storm_reopen
+func stormReopen()
 func isrRingGet(handle, dst uintptr) int32
 
 // ---- exported Go entry points used by wifi.go (public API wrappers) ----

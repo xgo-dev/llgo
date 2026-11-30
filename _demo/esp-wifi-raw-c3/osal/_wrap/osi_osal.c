@@ -163,6 +163,9 @@ static osal_isr_ring_t *s_isr_rings[OSAL_ISR_RING_MAX];
  * a bare increment, no locks/logs, negligible perturbation). */
 volatile uint32_t llgo_osal_isr_put_count;
 volatile uint32_t llgo_osal_isr_put_last_line;
+/* Ring-full drops across all rings: the RX-backpressure detector (if the pp
+ * task starves, the MAC ISR posts until the ring fills and this climbs). */
+volatile uint32_t llgo_osal_isr_drop_count;
 
 int32_t llgo_osal_isr_ring_put(uint32_t handle, void *item, uint32_t item_size) {
     llgo_osal_isr_put_count++;
@@ -179,6 +182,7 @@ int32_t llgo_osal_isr_ring_put(uint32_t handle, void *item, uint32_t item_size) 
     uint32_t next = (head + 1u) % OSAL_ISR_RING_SLOTS;
     if (next == r->tail) {
         r->drops++;
+        llgo_osal_isr_drop_count++;
         return 0;
     }
     memcpy(r->slots[head], item, r->item_size);

@@ -567,6 +567,7 @@ func queueRecv(h uintptr, item uintptr, tickMs uint32) bool {
 	prev := curTaskValue()
 	defer func() { slotSet(prev) }()
 	deadline := time.Now().Add(time.Duration(tickMs) * time.Millisecond)
+	spins := 0
 	for {
 		// ISR-staged items first: the MAC ISR posts into the C staging ring
 		// (it must not touch Go state), so the bounded park below re-checks
@@ -602,18 +603,22 @@ func queueRecv(h uintptr, item uintptr, tickMs uint32) bool {
 		if tickMs != timeBlocking && !time.Now().Before(deadline) {
 			return false
 		}
-		d := queuePollSlice
-		if tickMs != timeBlocking {
-			if r := time.Until(deadline); r < d {
-				d = r
-			}
+		// Busy-yield poll instead of a timer park: the emulator's guest
+		// clock stands still while a level interrupt re-enters, so a timer
+		// park here never wakes and the ISR-staged item is never picked up
+		// (the ISR cannot close Go channels - it stages into the C ring
+		// only). Gosched keeps this fiber re-queued on the FIFO run queue,
+		// so every runnable fiber still progresses and ISR items are
+		// drained without a working timer.
+		spins++
+		if spins&511 == 0 {
+			stormReopen()
 		}
-		timer := time.NewTimer(d)
 		select {
 		case <-wake:
-		case <-timer.C:
+		default:
 		}
-		timer.Stop()
+		runtime.Gosched()
 	}
 }
 
@@ -720,25 +725,25 @@ func egWaitBits(h uintptr, bitsToWait uint32, clear bool, all bool, tickMs uint3
 		if tickMs != timeBlocking && !time.Now().Before(deadline) {
 			return 0
 		}
-		var wait <-chan time.Time
-		var timer *time.Timer
-		if tickMs != timeBlocking {
-			d := time.Until(deadline)
-			if d <= 0 {
-				return 0
-			}
-			timer = time.NewTimer(d)
-			wait = timer.C
+		// Same clock-free poll as queueRecv (see there): guest time can
+		// stand still behind a storming level line, and the waiter must
+		// keep yielding so ISR-staged state and the storm-reopen path
+		// stay live. egSpins is package-global on purpose: any waiter
+		// drives the reopen cadence, no matter which fiber it is.
+		egSpins++
+		if egSpins&511 == 0 {
+			stormReopen()
 		}
 		select {
 		case <-wake:
-		case <-wait:
+		default:
 		}
-		if timer != nil {
-			timer.Stop()
-		}
+		runtime.Gosched()
 	}
 }
+
+// egSpins drives the storm-reopen cadence in egWaitBits.
+var egSpins int
 
 // ---------------------------------------------------------------------------
 // ets timers (the library's software timers, not FreeRTOS sw timers)
@@ -1133,6 +1138,7 @@ func timerService() {
 			println("wifi-raw: periodic fires=", timerFireCount,
 				"max_late_us=", int64(timerMaxLate/time.Microsecond),
 				"evposts=", int(evPostCount))
+			CoexistFuncsDump()
 			// Stalled-arm alarm: an armed timer whose deadline is >50 ms past
 			// means the state machine that armed it is waiting for a callback
 			// this service never delivered - the connect scan's ms=0 arm
