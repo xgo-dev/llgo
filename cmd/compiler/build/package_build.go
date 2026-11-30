@@ -44,6 +44,7 @@ type packageLinkSnapshot struct {
 }
 
 type packageBuildTask struct {
+	nativeAction    string
 	trace           *buildTraceSpan
 	pkg             *aPackage
 	kind            int

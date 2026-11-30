@@ -72,7 +72,7 @@ type S [%d]byte
 	}
 	run(10, 20, 30, 4)
 	err = filepath.WalkDir(cache, func(path string, d os.DirEntry, err error) error {
-		if err == nil && d.Name() == ".native-actions" {
+		if err == nil && filepath.Base(filepath.Dir(path)) == ".native-actions" && filepath.Ext(path) == ".o" {
 			t.Fatalf("cold build populated a second object cache at %s", path)
 		}
 		return err
@@ -80,23 +80,32 @@ type S [%d]byte
 	if err != nil {
 		t.Fatal(err)
 	}
-	run(11, 20, 30, 4) // allow the source predictor to train
+	if hit, compiled := run(11, 20, 30, 4); !hit || compiled {
+		t.Fatalf("first private edit: hit=%v compiled=%v", hit, compiled)
+	}
 	run(12, 20, 30, 4)
 	if hit, compiled := run(13, 20, 30, 4); !hit || compiled {
 		t.Fatalf("private edit: hit=%v compiled=%v", hit, compiled)
 	}
-	// Damage cached objects while keeping their result records. A miss must
-	// discard partial buffers and regenerate both the object and its PCLN.
-	objects := 0
+	// A valid action descriptor still requires the actual producer archive.
+	count := 0
 	err = filepath.WalkDir(cache, func(path string, d os.DirEntry, err error) error {
-		if err == nil && filepath.Base(filepath.Dir(path)) == ".native-actions" && filepath.Ext(path) == ".o" {
-			objects++
-			return os.WriteFile(path, []byte("damaged"), 0644)
+		if err != nil || filepath.Ext(path) != ".result" || filepath.Base(filepath.Dir(filepath.Dir(path))) != "consumer" {
+			return err
 		}
-		return err
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			return err
+		}
+		var result nativeArchiveResult
+		if err := json.Unmarshal(raw[64:], &result); err != nil {
+			return err
+		}
+		count++
+		return os.WriteFile(filepath.Join(filepath.Dir(filepath.Dir(path)), result.Producer+cacheArchiveExt), []byte("damaged"), 0644)
 	})
-	if err != nil || objects == 0 {
-		t.Fatalf("locating cached objects: count=%d, err=%v", objects, err)
+	if err != nil || count == 0 {
+		t.Fatalf("locating producer archive: count=%d, err=%v", count, err)
 	}
 	if hit, compiled := run(14, 20, 30, 4); hit || !compiled {
 		t.Fatalf("corrupted objects: hit=%v compiled=%v", hit, compiled)

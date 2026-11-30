@@ -36,20 +36,9 @@ func (c *context) nativeArchiveAction(task *packageBuildTask) string {
 	if flags, imports := collectGoCgoPragmas(p.Syntax); len(flags)+len(imports) != 0 {
 		return ""
 	}
-	// Populate a second cache only after a prior archive exists for this
-	// package. A first build cannot reuse any object and ordinary archive
-	// publication already covers subsequent builds with no invalidations.
-	cm := c.ensureCacheManager()
-	target := c.targetTriple()
-	dir := filepath.Join(cm.packageDir(target, p.PkgPath), ".native-actions")
-	if _, err := os.Stat(dir); err != nil {
-		prior, err := cm.listCachedPackages(target, p.PkgPath)
-		if err != nil || len(prior) == 0 {
-			return ""
-		}
-	}
+	dir := filepath.Join(c.ensureCacheManager().packageDir(c.targetTriple(), p.PkgPath), ".native-actions")
 	prog := p.LPkg.Prog
-	config, err := json.Marshal([]any{"native-archive-v1", local, llvm.Version, prog.Target(), prog.Target().Spec(),
+	config, err := json.Marshal([]any{"native-archive-v2", local, llvm.Version, prog.Target(), prog.Target().Spec(),
 		prog.DataLayout(), c.passOpt, c.buildConf.ltoMode(), c.buildConf.PCLNMode, c.crossCompile.TargetABI,
 		prog.DebugInfoOptimized(), prog.GCRootsEnabled(), prog.FuncInfoMetadataEnabled(),
 		shouldEmitRuntimeEntrySites(c), darwinSymbolEntries(c), c.dispatchInlineBudgetEnabled()})
@@ -62,44 +51,28 @@ func (c *context) nativeArchiveAction(task *packageBuildTask) string {
 	return filepath.Join(dir, key)
 }
 
-// Each descriptor names exactly the members that normal archive publication
-// would write. Store the bytes independently of their archive member names:
-// the latter incorporate the current package fingerprint.
+// The canonical member name makes a package archive content-addressable even
+// when a dependency edit changes its input fingerprint. Reuse the published
+// archive, including its PCLN, without retaining a second copy of its objects.
 type nativeArchiveResult struct {
-	Object   string
-	PCLN     string
-	Globals  []string // defined symbols after optimization, used by the linker
-	LinkArgs []string
+	Producer, ArchiveHash string
+	Globals, LinkArgs     []string
 }
 
 func storeNativeArchiveAction(p *aPackage, action string) {
-	if len(p.ObjFiles) != 0 || len(p.ObjBuffers) == 0 || len(p.ObjBuffers) > 2 {
+	if p.ArchiveFile != filepath.Join(filepath.Dir(filepath.Dir(action)), p.Fingerprint+cacheArchiveExt) {
 		return
 	}
-	var result nativeArchiveResult
-	for i, member := range p.ObjBuffers {
-		if (i == 0 && member.name != filepath.Base(p.ExportFile)+".o") || (i == 1 && member.name != packagePCLNMember) {
-			return
-		}
-		raw := member.buffer.Bytes()
-		digest := digestBytes(raw)
-		if err := writeFileAtomicBytes(filepath.Join(filepath.Dir(action), digest+".o"), raw); err != nil {
-			return
-		}
-		if i == 0 {
-			result.Object = digest
-		} else {
-			result.PCLN = digest
-		}
+	digest, err := digestFile(p.ArchiveFile)
+	if err != nil {
+		return
 	}
+	result := nativeArchiveResult{Producer: p.Fingerprint, ArchiveHash: digest, LinkArgs: p.LinkArgs}
 	for name := range linkedModuleGlobals([]Package{p}) {
 		result.Globals = append(result.Globals, name)
 	}
 	slices.Sort(result.Globals)
-	result.LinkArgs = p.LinkArgs
 	payload, _ := json.Marshal(result)
-	// Bind the small result manifest to its input key and verify both the
-	// manifest and the immutable object bytes before attaching any buffers.
 	raw := append([]byte(digestBytes(append([]byte(filepath.Base(action)), payload...))), payload...)
 	_ = writeFileAtomicBytes(action+".result", raw)
 }
@@ -110,38 +83,21 @@ func restoreNativeArchiveAction(c *context, p *aPackage, action string) bool {
 		return false
 	}
 	var r nativeArchiveResult
-	if json.Unmarshal(raw[64:], &r) != nil || (r.PCLN == "") != (c.buildConf.PCLNMode == PCLNNone) {
+	if json.Unmarshal(raw[64:], &r) != nil || len(r.Producer) != 64 {
 		return false
 	}
-	load := func(digest, name string) bool {
-		if len(digest) != 64 {
-			return false
-		}
-		if _, err := hex.DecodeString(digest); err != nil {
-			return false
-		}
-		buf, err := llvm.NewMemoryBufferFromFile(filepath.Join(filepath.Dir(action), digest+".o"))
-		if err != nil {
-			return false
-		}
-		if digestBytes(buf.Bytes()) != digest {
-			buf.Dispose()
-			return false
-		}
-		p.ObjBuffers = append(p.ObjBuffers, packageArchiveBuffer{name, buf})
-		return true
-	}
-	if !load(r.Object, filepath.Base(p.ExportFile)+".o") || (r.PCLN != "" && !load(r.PCLN, packagePCLNMember)) {
-		p.disposeArchiveBuffers()
+	if _, err := hex.DecodeString(r.Producer); err != nil {
 		return false
 	}
-	// Go type and method identities belong to this invocation. Only the set
-	// of globals surviving LLVM optimization comes from the cached result.
+	path := filepath.Join(filepath.Dir(filepath.Dir(action)), r.Producer+cacheArchiveExt)
+	if digest, err := digestFile(path); err != nil || digest != r.ArchiveHash {
+		return false
+	}
 	c.snapshotBackendPackage(p)
 	p.linkSnapshot.abiSymbols = make(map[string]none, len(r.Globals))
 	for _, name := range r.Globals {
 		p.linkSnapshot.abiSymbols[name] = none{}
 	}
-	p.LinkArgs = r.LinkArgs
+	p.LinkArgs, p.ArchiveFile = r.LinkArgs, path
 	return true
 }

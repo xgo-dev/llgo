@@ -2576,6 +2576,9 @@ func publishPackageArchive(ctx *context, task *packageBuildTask, verbose bool) e
 	if err := ctx.saveToCache(aPkg); err != nil && verbose {
 		fmt.Fprintf(os.Stderr, "warning: failed to save cache for %s: %v\n", aPkg.PkgPath, err)
 	}
+	if task.nativeAction != "" {
+		storeNativeArchiveAction(aPkg, task.nativeAction)
+	}
 	printCompletedPackage(ctx.buildConf, aPkg)
 	return nil
 }
@@ -3829,8 +3832,11 @@ func buildPkg(ctx *context, task *packageBuildTask, verbose bool) error {
 	if err := compilePackageModule(ctx, aPkg, externs, verbose); err != nil {
 		return err
 	}
-	if action != "" {
-		storeNativeArchiveAction(aPkg, action)
+	if action != "" && len(aPkg.ObjFiles) == 0 && len(aPkg.ObjBuffers) >= 1 && len(aPkg.ObjBuffers) <= 2 &&
+		aPkg.ObjBuffers[0].name == filepath.Base(aPkg.ExportFile)+".o" &&
+		(len(aPkg.ObjBuffers) == 1 || aPkg.ObjBuffers[1].name == packagePCLNMember) {
+		aPkg.ObjBuffers[0].name = "_llgo_.o"
+		task.nativeAction = action
 	}
 	return nil
 }
