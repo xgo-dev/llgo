@@ -126,7 +126,8 @@ func (s *envSection) empty() bool {
 }
 
 type commonSection struct {
-	DispatchInlineBudget bool `yaml:"DISPATCH_INLINE_BUDGET,omitempty"`
+	OptLevel             string `yaml:"OPT_LEVEL,omitempty"`
+	DispatchInlineBudget bool   `yaml:"DISPATCH_INLINE_BUDGET,omitempty"`
 
 	EscapeAnalysisVersion int `yaml:"GO_ESCAPE_VERSION,omitempty"`
 
@@ -174,7 +175,7 @@ type commonSection struct {
 }
 
 func (s *commonSection) empty() bool {
-	return !s.DispatchInlineBudget && s.EscapeAnalysisVersion == 0 && len(s.BuildTags) == 0 && s.Target == "" && s.TargetABI == "" && s.WasmProfile == "" && s.WasmProvider == "" &&
+	return s.OptLevel == "" && !s.DispatchInlineBudget && s.EscapeAnalysisVersion == 0 && len(s.BuildTags) == 0 && s.Target == "" && s.TargetABI == "" && s.WasmProfile == "" && s.WasmProvider == "" &&
 		!s.WasmReflectBridges && !s.WasmFuncInfoEntries && !s.WasmRuntimeFree && s.PlatformABI == "" && s.ObjectFormat == "" && s.DriverFlavor == "" && s.LinkerFlavor == "" &&
 		s.TargetTriple == "" && s.CRTFlavor == "" && s.CXXRuntime == "" &&
 		s.SDKVersion == "" && s.CRTVersion == "" && s.ToolsetVersion == "" &&

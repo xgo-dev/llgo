@@ -160,6 +160,9 @@ func (c *context) sourceGoVersion() string {
 
 // collectCommonInputs collects common build configuration inputs.
 func (c *context) collectCommonInputs(m *manifestBuilder) {
+	// Both frontend body import and native lowering depend on the effective
+	// optimization level, including library callers sharing a cache root.
+	m.common.OptLevel = effectiveOptLevel(c.buildConf).Name()
 	// This decision changes cached LLVM call-site attributes, including when
 	// driven by environment or external-linker flags used only at final link.
 	m.common.DispatchInlineBudget = c.dispatchInlineBudgetEnabled()

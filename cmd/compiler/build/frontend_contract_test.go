@@ -137,4 +137,28 @@ func main(){ println(user.Value(7)) }`,
 	run(optlevel.Os, 8, 2, true)
 	run(optlevel.O0, 8, 2, true)
 	run(optlevel.O0, 8, 3, false)
+	// Re-enter optimized mode with the same source and cache directory.
+	// Its caller can embed the small method body and must see subsequent edits.
+	run(optlevel.Os, 8, 3, true)
+	run(optlevel.Os, 8, 4, true)
+}
+
+func TestConsumerInputsIncludeEffectiveOptLevel(t *testing.T) {
+	seen := make(map[string]optlevel.Level)
+	key := func(level optlevel.Level) string {
+		ctx := &context{buildConf: &Config{OptLevel: level}}
+		m := newManifestBuilder()
+		ctx.collectCommonInputs(m)
+		return m.Fingerprint()
+	}
+	for _, level := range []optlevel.Level{optlevel.O0, optlevel.O1, optlevel.O2, optlevel.O3, optlevel.Os, optlevel.Oz} {
+		k := key(level)
+		if other, ok := seen[k]; ok {
+			t.Fatalf("%s and %s share package input %s", other, level, k)
+		}
+		seen[k] = level
+	}
+	if key(optlevel.Unset) != key(optlevel.Os) {
+		t.Fatal("default optimization must share the explicit Os input")
+	}
 }
