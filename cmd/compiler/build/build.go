@@ -3775,8 +3775,19 @@ func buildPkg(ctx *context, task *packageBuildTask, verbose bool) error {
 	if err != nil || aPkg.CacheHit || aPkg.LPkg == nil {
 		return err
 	}
+	action := ctx.nativeArchiveAction(task)
+	if action != "" && restoreNativeArchiveAction(ctx, aPkg, action) {
+		task.trace.setArg("native_archive_action_hit", true)
+		return nil
+	}
 	task.trace.setArg("llvm_codegen_started", true)
-	return compilePackageModule(ctx, aPkg, externs, verbose)
+	if err := compilePackageModule(ctx, aPkg, externs, verbose); err != nil {
+		return err
+	}
+	if action != "" {
+		storeNativeArchiveAction(aPkg, action)
+	}
+	return nil
 }
 
 // preparePackageModule runs the frontend and creates the package LLVM module.
