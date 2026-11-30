@@ -38,7 +38,10 @@ func main() { println(consumer.Result()) }`,
 		t.Helper()
 		src := fmt.Sprintf(`package leaf
 //go:noinline
-func Private() int { return %d }
+// Body includes a call so reuse is decided by the LLVM action.
+func Private() int { return identity(%d) }
+//go:noinline
+func identity(n int) int { return n }
 const C = %d
 func Small() int { return %d }
 type S [%d]byte

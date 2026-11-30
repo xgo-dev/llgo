@@ -429,12 +429,12 @@ func (c *context) dependencyFingerprint(dep *packages.Package) (depEntry, error)
 			entry.Version = v
 			return entry, nil
 		}
-		key, err := c.frontend.inputKey(loaded)
+		_, err := c.frontend.inputKey(loaded)
 		if err != nil {
 			return entry, err
 		}
 		slices.Sort(plans)
-		entry.Fingerprint = frontendDigest([]byte(key + fmt.Sprint(plans)))
+		entry.Fingerprint = frontendDigest([]byte(c.frontend.consumerKey(loaded.ID) + fmt.Sprint(plans)))
 		return entry, nil
 	}
 	if v := moduleVersion(dep.Module); v != "" {

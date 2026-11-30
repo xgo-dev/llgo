@@ -21,7 +21,7 @@ import (
 	"github.com/xgo-dev/llgo/types"
 )
 
-const frontendExportVersion = 9
+const frontendExportVersion = 10
 
 type frontendFunction struct {
 	ID       string
@@ -54,6 +54,7 @@ type frontendCache struct {
 	ctx            *context
 	keys           map[string]string
 	locals         map[string]string
+	consumerKeys   map[string]string
 	records        map[string]*frontendExport
 	runtimeTypes   map[*frontendExport][]types.Type
 	owners         map[*ssa.Package]Package
@@ -125,6 +126,9 @@ func (f *frontendCache) inputKey(pkg Package) (string, error) {
 		active     bool
 		inputs     []string
 	}
+	if f.consumerKeys == nil {
+		f.consumerKeys = make(map[string]string)
+	}
 	nodes := make(map[string]*node)
 	var stack []*node
 	var visit func(Package) error
@@ -141,7 +145,7 @@ func (f *frontendCache) inputKey(pkg Package) (string, error) {
 			}
 			f.locals[current.ID] = local
 		}
-		n.inputs = append(n.inputs, current.ID+"\x00"+local)
+
 		for _, dep := range effectiveDependencies(current) {
 			if f.keys[dep.ID] == "" {
 				other := nodes[dep.ID]
@@ -158,7 +162,7 @@ func (f *frontendCache) inputKey(pkg Package) (string, error) {
 					n.low = min(n.low, other.order)
 				}
 			}
-			n.inputs = append(n.inputs, current.ID+"\x00"+dep.ID+"\x00"+moduleVersion(dep.Module)+"\x00"+f.keys[dep.ID])
+			n.inputs = append(n.inputs, current.ID+"\x00"+dep.ID+"\x00"+moduleVersion(dep.Module)+"\x00"+f.consumerKey(dep.ID))
 		}
 		if n.low != n.order {
 			return nil
@@ -171,15 +175,22 @@ func (f *frontendCache) inputKey(pkg Package) (string, error) {
 			last.active = false
 			members = append(members, last)
 			inputs = append(inputs, last.inputs...)
+			inputs = append(inputs, last.pkg.ID+"\x00"+f.locals[last.pkg.ID])
 			if last == n {
 				break
 			}
 		}
-		sort.Strings(inputs)
-		data, _ := json.Marshal(inputs)
-		component := frontendDigest(data)
+		component := frontendComponent(inputs)
 		for _, m := range members {
-			f.keys[m.pkg.ID] = frontendDigest([]byte(fmt.Sprintf("frontend-graph:%d:%s\x00%s", frontendExportVersion, m.pkg.ID, component)))
+			id := m.pkg.ID
+			key := frontendGraphKey(id, component)
+			f.keys[id] = key
+			if len(members) == 1 {
+				local := f.locals[id]
+				if projected := f.consumerLocal(m.pkg, key, local); projected != local {
+					f.consumerKeys[id] = frontendGraphKey(id, frontendComponent(append(m.inputs, id+"\x00"+projected)))
+				}
+			}
 		}
 		return nil
 	}
@@ -187,6 +198,25 @@ func (f *frontendCache) inputKey(pkg Package) (string, error) {
 		return "", err
 	}
 	return f.keys[pkg.ID], nil
+}
+
+// Replacement cycles retain their full component identity. A package's own
+// artifacts always use keys; only dependency edges may use a narrower key.
+func (f *frontendCache) consumerKey(id string) string {
+	if key := f.consumerKeys[id]; key != "" {
+		return key
+	}
+	return f.keys[id]
+}
+
+func frontendComponent(inputs []string) string {
+	sort.Strings(inputs)
+	data, _ := json.Marshal(inputs)
+	return frontendDigest(data)
+}
+
+func frontendGraphKey(id, component string) string {
+	return frontendDigest([]byte(fmt.Sprintf("frontend-graph:%d:%s\x00%s", frontendExportVersion, id, component)))
 }
 
 func frontendDigest(data []byte) string {
