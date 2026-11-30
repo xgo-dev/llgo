@@ -32,6 +32,7 @@ import (
 	"github.com/xgo-dev/llgo/pkg/esp/i2c"
 	"github.com/xgo-dev/llgo/pkg/esp/i2s"
 	"github.com/xgo-dev/llgo/pkg/esp/spi"
+	"github.com/xgo-dev/llgo/pkg/esp/touch"
 	"github.com/xgo-dev/llgo/pkg/esp/uart"
 )
 
@@ -64,13 +65,14 @@ const (
 )
 
 func main() {
-	println("esp-baremetal-periph: gpio + i2c + spi + uart + adc + i2s, no esp-idf")
+	println("esp-baremetal-periph: gpio + i2c + spi + uart + adc + i2s + touch, no esp-idf")
 	checkGPIO()
 	checkI2C()
 	checkSPI()
 	checkUART()
 	checkADC()
 	checkI2S()
+	checkTouch()
 	println("esp-baremetal-periph: done")
 }
 
@@ -569,4 +571,82 @@ func benchI2SRx(rx *i2s.Channel) {
 		return
 	}
 	println("bm-bench i2s read cyc/byte=" + dec(int(total/uint32(rounds))) + " rounds=" + dec(rounds))
+}
+
+// ---- touch (the S31's v3 touch sensor) ----
+
+// checkTouch runs the sensor's smoke: the default sample config, the
+// default filter, one configured channel with a starter threshold, a
+// start/scan/read round and the teardown. The emu executes the register
+// sequence but does not model the charge-discharge measurement, so the
+// data words answer the model's constant (see README); the poll line is
+// the diffing poll's honest no-change answer.
+func checkTouch() {
+	if err := touch.Init(touch.DefaultOpts()); err != nil {
+		println("touch init error:", errText(err))
+		return
+	}
+	println("touch init ok")
+	if err := touch.ConfigFilter(touch.DefaultFilter()); err != nil {
+		println("touch filter error:", errText(err))
+		return
+	}
+	println("touch filter ok")
+	if err := touch.Config(touch.Chan2, touch.ChanOpts{ActiveThreshold: 100}); err != nil {
+		println("touch config error:", errText(err))
+		return
+	}
+	println("touch config ch2 ok")
+	if err := touch.Start(); err != nil {
+		println("touch start error:", errText(err))
+		return
+	}
+	println("touch start ok")
+	smooth, err := touch.Read(touch.Chan2)
+	if err != nil {
+		println("touch read error:", errText(err))
+		return
+	}
+	base, err := touch.Baseline(touch.Chan2)
+	if err != nil {
+		println("touch baseline error:", errText(err))
+		return
+	}
+	println("touch read ch2 smooth=" + dec(int(smooth)) + " bench=" + dec(int(base)))
+	benchTouch(touch.Chan2)
+	if _, ok := touch.PollEvent(); ok {
+		println("touch poll event=yes")
+	} else {
+		println("touch poll none")
+	}
+	if err := touch.Stop(); err != nil {
+		println("touch stop error:", errText(err))
+		return
+	}
+	println("touch stop ok")
+	if err := touch.Deinit(); err != nil {
+		println("touch deinit error:", errText(err))
+		return
+	}
+	println("touch deinit ok")
+}
+
+// benchTouch times the read path (mux write + STATUS fetch) and the poll
+// path (CHN_STATUS fetch + diff) - the call-path cycles the performance
+// gate tracks when the emulator cannot model the measurement itself.
+func benchTouch(ch touch.ChannelID) {
+	reps := 1000
+	start := bmperf.Cycles()
+	for i := 0; i < reps; i++ {
+		if _, err := touch.Read(ch); err != nil {
+			println("touch bench read error:", errText(err))
+			return
+		}
+	}
+	println("bm-bench touch read cyc=" + dec(int(bmperf.Elapsed(start)/uint32(reps))))
+	start = bmperf.Cycles()
+	for i := 0; i < reps; i++ {
+		touch.PollEvent()
+	}
+	println("bm-bench touch poll cyc=" + dec(int(bmperf.Elapsed(start)/uint32(reps))))
 }

@@ -130,6 +130,15 @@ change):
   the conversion (`raw=67729`, a plausible 17-bit vector), and the nominal
   line-fitting conversion (`mv=0`). The analog-I2C bridge writes execute; the
   *voltage* the vector corresponds to is model-generated, not a pad reading.
+- `touch ...` - the model executes the v3 sensor's register sequence end
+  to end: the AON configuration writes (scan group, sample config, filter
+  shape, threshold) and the SENS-side start/stop all run without a fault,
+  and the data words answer the model's constant (`smooth=0 bench=0` -
+  the charge-discharge measurement itself is not modeled, so these are the
+  model's answer, not pad readings). The `poll none` line is the
+  no-interrupt backend's diffing poll seeing no change in the active mask,
+  and the `bm-bench touch` lines are real call-path cycle counts (the
+  performance gate tracks those where the measurement is unmodelable).
 - `i2s ...` - the model walks the AHB-GDMA descriptor chain and delivers the
   ring buffers to the I2S0 line (the `--i2s-wav` capture receives exactly one
   descriptor ring pass of 1920 bytes at the configured 16 kHz stereo format).
@@ -148,6 +157,13 @@ change):
   400 kHz, setup/hold times and the 9-pulse bus clear are unobservable. The
   timing numbers are transcribed from the ESP-IDF HAL and unit-tested on the
   host (`pkg/esp/i2c/i2c_timing_test.go`); the waveform itself is unverified.
+- the touch measurement itself: charge-discharge counts, the benchmark
+  IIR tracking and the active judgment need the analog front end the model
+  does not implement, so `Read`/`Baseline`/`Delta` verdicts and threshold
+  tuning are silicon questions. The register sequence, the state machine
+  (second Start refusing, Stop without Start refusing, Deinit before Init
+  reporting `ErrNotInit`) and the call-path cycle counts are the verified
+  part.
 - the I2S TX streaming handshake: the model's GDMA stops at the first
   `suc_eof` descriptor without handing ownership back and answers no
   interrupt flags, so the polled `Write` path times out there

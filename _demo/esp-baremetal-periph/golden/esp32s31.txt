@@ -1,4 +1,4 @@
-esp-baremetal-periph: gpio + i2c + spi + uart + adc + i2s, no esp-idf
+esp-baremetal-periph: gpio + i2c + spi + uart + adc + i2s + touch, no esp-idf
 gpio loopback ok
 i2c scan found=1
 i2c scan addr=0x50
@@ -25,4 +25,12 @@ i2s tx close ok
 i2s rx read n=1024
 i2s rx head=255,255,255,255
 i2s rx close ok
+touch init ok
+touch filter ok
+touch config ch2 ok
+touch start ok
+touch read ch2 smooth=0 bench=0
+touch poll none
+touch stop ok
+touch deinit ok
 esp-baremetal-periph: done
