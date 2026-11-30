@@ -3,7 +3,6 @@ package cl
 import (
 	"go/token"
 	"go/types"
-	"slices"
 
 	llssa "github.com/xgo-dev/llgo/ssa"
 	"github.com/xgo-dev/llvm"
@@ -56,10 +55,10 @@ func OptionalSliceInitializers(fn *ssa.Function) (groups []OptionalInitializer) 
 		return nil
 	}
 	for _, block := range fn.Blocks {
+		allocs := initializerAllocPositions(block)
 		for i, instr := range block.Instrs {
-			store, ok := instr.(*ssa.Store)
-			if ok {
-				if start := optionalSliceInitializerStart(block, i, store); start >= 0 {
+			if store, ok := instr.(*ssa.Store); ok {
+				if start := optionalSliceInitializerStart(block, i, store, allocs); start >= 0 {
 					groups = append(groups, OptionalInitializer{First: block.Instrs[start], Store: store, Global: store.Addr.(*ssa.Global)})
 				}
 			}
@@ -68,7 +67,20 @@ func OptionalSliceInitializers(fn *ssa.Function) (groups []OptionalInitializer) 
 	return groups
 }
 
-func optionalSliceInitializerStart(block *ssa.BasicBlock, i int, store *ssa.Store) int {
+func initializerAllocPositions(block *ssa.BasicBlock) map[*ssa.Alloc]int {
+	var positions map[*ssa.Alloc]int
+	for i, instr := range block.Instrs {
+		if alloc, ok := instr.(*ssa.Alloc); ok {
+			if positions == nil {
+				positions = make(map[*ssa.Alloc]int)
+			}
+			positions[alloc] = i
+		}
+	}
+	return positions
+}
+
+func optionalSliceInitializerStart(block *ssa.BasicBlock, i int, store *ssa.Store, allocs map[*ssa.Alloc]int) int {
 	global, _ := store.Addr.(*ssa.Global)
 	value, _ := store.Val.(*ssa.Slice)
 	if global == nil || global.Pkg != block.Parent().Pkg || value == nil ||
@@ -76,12 +88,12 @@ func optionalSliceInitializerStart(block *ssa.BasicBlock, i int, store *ssa.Stor
 		return -1
 	}
 	alloc, _ := value.X.(*ssa.Alloc)
-	if alloc == nil || alloc.Block() != block {
+	start, found := allocs[alloc]
+	if !found || start >= i {
 		return -1
 	}
 	array, ok := alloc.Type().Underlying().(*types.Pointer).Elem().Underlying().(*types.Array)
-	start := slices.Index(block.Instrs[:i], ssa.Instruction(alloc))
-	if ok && start >= 0 && literalSliceStores(block.Instrs[start+1:i], alloc, array, value) &&
+	if ok && literalSliceStores(block.Instrs[start+1:i], alloc, array, value) &&
 		InitializerHasLocalUses(block.Instrs[start:i+1]) {
 		return start
 	}

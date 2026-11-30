@@ -32,14 +32,13 @@ func cloneOverlay(src map[string][]byte) map[string][]byte {
 }
 
 type sourcePatchBuildContext struct {
-	goos           string
-	goarch         string
-	goversion      string
-	toolTags       []string
-	buildFlags     []string
-	targetTags     []string
-	deferErrorType bool
-	cgoEnabled     *bool
+	goos       string
+	goarch     string
+	goversion  string
+	toolTags   []string
+	buildFlags []string
+	targetTags []string
+	cgoEnabled *bool
 }
 
 func buildSourcePatchOverlayForGOROOT(base map[string][]byte, runtimeDir, goroot string, ctx sourcePatchBuildContext) (map[string][]byte, map[string][]string, error) {
@@ -67,20 +66,6 @@ func buildSourcePatchOverlayForGOROOT(base map[string][]byte, runtimeDir, goroot
 		}
 		out = next
 		pkgFiles[pkgPath] = files
-	}
-	if ctx.deferErrorType {
-		if path, source := deferredErrorTypeSource(goroot, base); source != nil {
-			if out == nil {
-				out = cloneOverlay(base)
-				if out == nil {
-					out = make(map[string][]byte)
-				}
-			}
-			out[path] = source
-			cacheFile := filepath.Join(filepath.Dir(path), errorTypeCacheFile)
-			out[cacheFile] = []byte(errorTypeCacheSource)
-			pkgFiles["errors"] = append(pkgFiles["errors"], cacheFile)
-		}
 	}
 	if out == nil {
 		return base, nil, nil

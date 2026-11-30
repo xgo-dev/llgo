@@ -896,14 +896,13 @@ func buildInvocation(inv Invocation, plan *initialBuildPlan) (result []Package, 
 		sourceTargetTags = append(sourceTargetTags, "llgo.size.native")
 	}
 	conf.Overlay, llgoFiles, err = buildSourcePatchOverlayForGOROOT(conf.Overlay, env.LLGoRuntimeDir(), sourcePatchGOROOT, sourcePatchBuildContext{
-		goos:           conf.Goos,
-		goarch:         conf.Goarch,
-		goversion:      sourcePatchGoVersion,
-		toolTags:       sourceGo.toolTags,
-		buildFlags:     cfg.BuildFlags,
-		targetTags:     sourceTargetTags,
-		deferErrorType: sizeCodecBuild(conf, frontendOptions),
-		cgoEnabled:     &sourceCgoEnabled,
+		goos:       conf.Goos,
+		goarch:     conf.Goarch,
+		goversion:  sourcePatchGoVersion,
+		toolTags:   sourceGo.toolTags,
+		buildFlags: cfg.BuildFlags,
+		targetTags: sourceTargetTags,
+		cgoEnabled: &sourceCgoEnabled,
 	})
 	if err != nil {
 		return nil, err

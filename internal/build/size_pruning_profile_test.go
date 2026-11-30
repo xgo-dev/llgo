@@ -294,3 +294,74 @@ func main() { if len(os.Args) == 0 { panic("argv missing") } }
 		})
 	}
 }
+
+func TestClosedLinkNativeInitializerObservers(t *testing.T) {
+	if !buildenv.Dev || (runtime.GOOS != "linux" || runtime.GOARCH != "amd64" && runtime.GOARCH != "arm64") &&
+		(runtime.GOOS != "darwin" || runtime.GOARCH != "arm64") {
+		t.Skip("requires a hosted native size build")
+	}
+	for _, tc := range []struct {
+		name, program, output string
+	}{
+		{name: "finalizer", output: "finalizer sees stdout true\n", program: `package main
+import ("os"; "runtime"; "time")
+type marker struct { pad [257]byte }
+var finished = make(chan bool, 16)
+func observe(p *marker) {
+	if p.pad[0] != 19 { panic("corrupt finalizer payload") }
+	finished <- os.Stdout != nil
+}
+//go:noinline
+func install() {
+	p := new(marker)
+	p.pad[0] = 19
+	runtime.SetFinalizer(p, observe)
+}
+func main() {
+	for i := 0; i < 8; i++ { install() }
+	deadline := time.Now().Add(3*time.Second)
+	for time.Now().Before(deadline) {
+		runtime.GC()
+		runtime.Gosched()
+		select {
+		case ok := <-finished:
+			println("finalizer sees stdout", ok)
+			return
+		default:
+		}
+	}
+	panic("finalizer did not run")
+}
+`},
+		{name: "errors linkname", output: "error descriptor initialized\n", program: `package main
+import ("errors"; "unsafe")
+//go:linkname descriptor errors.errorType
+var descriptor [2]unsafe.Pointer
+func main() {
+	if errors.New("live") == nil || descriptor[0] == nil || descriptor[1] == nil {
+		panic("error descriptor is uninitialized")
+	}
+	println("error descriptor initialized")
+}
+`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			source := filepath.Join(dir, "main.go")
+			if err := os.WriteFile(source, []byte(tc.program), 0600); err != nil {
+				t.Fatal(err)
+			}
+			conf := NewDefaultConf(ModeBuild)
+			conf.OutFile = filepath.Join(dir, "app")
+			conf.OptLevel, conf.LTO = optlevel.Oz, lto.Full
+			conf.DeadcodeDrop, conf.DisableGoGlobalDCE = true, true
+			conf.DebugArtifactMode, conf.LinkOptions.DWARF = DebugArtifactNone, DWARFOmit
+			if _, err := Do([]string{source}, conf); err != nil {
+				t.Fatal(err)
+			}
+			if out := runPCLNIntegrationBinary(t, conf.OutFile); out != tc.output {
+				t.Fatalf("observer output = %q, want %q", out, tc.output)
+			}
+		})
+	}
+}
