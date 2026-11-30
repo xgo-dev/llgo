@@ -18,6 +18,7 @@ import (
 	"strings"
 
 	"github.com/xgo-dev/llgo/cmd/compiler/env"
+	"github.com/xgo-dev/llgo/cmd/compiler/internal/cachelock"
 )
 
 const espClangLicenseFile = "XGo-LLVM-Apache-2.0-WITH-LLVM-exception.txt"
@@ -33,11 +34,11 @@ func checkDownloadAndExtractWasiSDK(dir string) (wasiSdkRoot string, err error) 
 
 	// Create lock file path for the parent directory (dir) since that's what we're operating on
 	lockPath := dir + ".lock"
-	lockFile, err := acquireLock(lockPath)
+	lockFile, err := cachelock.Acquire(lockPath)
 	if err != nil {
 		return "", fmt.Errorf("failed to acquire lock: %w", err)
 	}
-	defer releaseLock(lockFile)
+	defer cachelock.Release(lockFile)
 
 	// Double-check after acquiring lock
 	if _, err := os.Stat(wasiSdkRoot); err == nil {
@@ -86,11 +87,11 @@ func installESPClang(dir string, extract func(string) error) error {
 
 	// Create lock file path for the final destination
 	lockPath := dir + ".lock"
-	lockFile, err := acquireLock(lockPath)
+	lockFile, err := cachelock.Acquire(lockPath)
 	if err != nil {
 		return fmt.Errorf("failed to acquire lock: %w", err)
 	}
-	defer releaseLock(lockFile)
+	defer cachelock.Release(lockFile)
 
 	// Double-check after acquiring lock
 	if _, err := os.Stat(dir); err == nil {
@@ -142,11 +143,11 @@ func checkDownloadAndExtractLib(url, dstDir, internalArchiveSrcDir string) error
 
 	// Create lock file path for the final destination
 	lockPath := dstDir + ".lock"
-	lockFile, err := acquireLock(lockPath)
+	lockFile, err := cachelock.Acquire(lockPath)
 	if err != nil {
 		return fmt.Errorf("failed to acquire lock: %w", err)
 	}
-	defer releaseLock(lockFile)
+	defer cachelock.Release(lockFile)
 
 	// Double-check after acquiring lock
 	if _, err := os.Stat(dstDir); err == nil {
@@ -173,50 +174,6 @@ func checkDownloadAndExtractLib(url, dstDir, internalArchiveSrcDir string) error
 		return fmt.Errorf("failed to rename lib directory: %w", err)
 	}
 
-	return nil
-}
-
-// acquireLock creates and locks a file to prevent concurrent operations
-func acquireLock(lockPath string) (*os.File, error) {
-	return acquireLockWith(lockPath, lockFileHandle)
-}
-
-func acquireLockWith(lockPath string, lock func(*os.File) error) (*os.File, error) {
-	// Ensure the parent directory exists
-	if err := os.MkdirAll(filepath.Dir(lockPath), 0755); err != nil {
-		return nil, fmt.Errorf("failed to create lock directory: %w", err)
-	}
-
-	lockFile, err := os.OpenFile(lockPath, os.O_CREATE|os.O_WRONLY, 0644)
-	if err != nil {
-		return nil, fmt.Errorf("failed to create lock file: %w", err)
-	}
-	if err := lock(lockFile); err != nil {
-		_ = lockFile.Close()
-		return nil, fmt.Errorf("failed to acquire lock: %w", err)
-	}
-	return lockFile, nil
-}
-
-// releaseLock unlocks and closes the lock file. The file must remain in place:
-// removing it could let a new caller lock a different file while another caller
-// still holds the original one.
-func releaseLock(lockFile *os.File) error {
-	if lockFile == nil {
-		return nil
-	}
-	unlockErr := unlockFileHandle(lockFile)
-	closeErr := lockFile.Close()
-	return lockReleaseError(unlockErr, closeErr)
-}
-
-func lockReleaseError(unlockErr, closeErr error) error {
-	if unlockErr != nil {
-		return fmt.Errorf("failed to release lock: %w", unlockErr)
-	}
-	if closeErr != nil {
-		return fmt.Errorf("failed to close lock file: %w", closeErr)
-	}
 	return nil
 }
 

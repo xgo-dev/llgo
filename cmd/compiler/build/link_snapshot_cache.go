@@ -21,13 +21,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/xgo-dev/llgo/types"
 	"os"
 	"path/filepath"
 	"sort"
 
 	"github.com/xgo-dev/llgo/cmd/compiler/frontcache"
 	"github.com/xgo-dev/llgo/cmd/compiler/llvmgen"
+	"github.com/xgo-dev/llgo/types"
 )
 
 const linkSnapMagic = "LLGOLSN1"
@@ -36,6 +36,28 @@ type linkSnapTypePayload struct {
 	Types    frontcache.TypeGraph `json:"types"`
 	ABI      []frontendABIType    `json:"abi,omitempty"`
 	CExports []frontendCExport    `json:"cexports,omitempty"`
+}
+
+// Link snapshots can refer to a type owned by an alternative implementation
+// even when the archive belongs to a different package (for example fmt).
+func (c *context) linkSnapshotPackages() (map[string]*types.Package, map[*types.Package]string) {
+	if f := c.frontend; f != nil && len(f.packages) != 0 {
+		return f.packages, f.ids
+	}
+	pkgs := make(map[string]*types.Package, len(c.pkgByID))
+	ids := make(map[*types.Package]string, len(c.pkgByID))
+	for id, p := range c.pkgByID {
+		if p == nil || p.Package == nil {
+			continue
+		}
+		if p.Types != nil {
+			pkgs[id], ids[p.Types] = p.Types, id
+		}
+		if alt := p.AltPkg; alt != nil && alt.Package != nil && alt.Types != nil {
+			pkgs[alt.ID], ids[alt.Types] = alt.Types, alt.ID
+		}
+	}
+	return pkgs, ids
 }
 
 func (c *context) writeLinkSnapshotSidecar(path string, pkg *aPackage) error {
@@ -78,12 +100,7 @@ func (c *context) writeLinkSnapshotSidecar(path string, pkg *aPackage) error {
 
 	var typeGraphBlob []byte
 	if (len(ownedABI) > 0 || len(snap.cExports) > 0) && c.progSSA != nil {
-		ids := make(map[*types.Package]string, len(c.pkgByID))
-		for id, p := range c.pkgByID {
-			if p != nil && p.Package != nil && p.Types != nil {
-				ids[p.Types] = id
-			}
-		}
+		_, ids := c.linkSnapshotPackages()
 		index := frontcache.NewTypes(ids, c.progSSA.Fset)
 		graph := frontcache.NewTypeGraph(index, c.progSSA.Fset)
 		payload := linkSnapTypePayload{}
@@ -225,14 +242,7 @@ func (c *context) readLinkSnapshotSidecar(path string) (*packageLinkSnapshot, er
 		if err := json.Unmarshal(typeGraphBlob, &payload); err != nil {
 			return nil, err
 		}
-		pkgs := make(map[string]*types.Package, len(c.pkgByID))
-		ids := make(map[*types.Package]string, len(c.pkgByID))
-		for id, p := range c.pkgByID {
-			if p != nil && p.Package != nil && p.Types != nil {
-				pkgs[id] = p.Types
-				ids[p.Types] = id
-			}
-		}
+		pkgs, ids := c.linkSnapshotPackages()
 		existing := frontcache.NewTypes(ids, c.progSSA.Fset)
 		importer := &frontcache.TypeImporter{
 			Graph:    &payload.Types,

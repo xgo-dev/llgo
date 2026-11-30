@@ -10,6 +10,8 @@ import (
 	"runtime"
 	"strings"
 	"time"
+
+	"github.com/xgo-dev/llgo/cmd/compiler/internal/cachelock"
 )
 
 // Keep this release and its checksums in sync with
@@ -131,11 +133,11 @@ func installESPQEMU(dir, command, url, checksum string) (string, error) {
 	if ready, err := espQEMUReady(dir, command); ready || err != nil {
 		return executable, err
 	}
-	lock, err := acquireLock(dir + ".lock")
+	lock, err := cachelock.Acquire(dir + ".lock")
 	if err != nil {
 		return "", err
 	}
-	defer releaseLock(lock)
+	defer cachelock.Release(lock)
 	if ready, err := espQEMUReady(dir, command); ready || err != nil {
 		return executable, err
 	}

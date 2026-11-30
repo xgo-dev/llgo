@@ -613,23 +613,25 @@ func (c *context) tryLoadFromCacheEx(pkg *aPackage, loadLinkSnap bool) bool {
 	pkg.NeedPyInit = meta.NeedPyInit
 	pkg.Meta = pkgMeta
 	if loadLinkSnap && pkg.linkSnapshot == nil {
-		if snap, err := c.readLinkSnapshotSidecar(paths.LinkSnap); err == nil && snap != nil {
-			pkg.linkSnapshot = snap
-		}
+		c.loadLinkSnapshotSidecar(pkg)
 	}
+	pkg.exportMetaMu.Lock()
 	pkg.CacheHit = true
+	pkg.exportMetaMu.Unlock()
 
 	return true
 }
 
-func (c *context) loadLinkSnapshotSidecar(pkg *aPackage) {
+func (c *context) loadLinkSnapshotSidecar(pkg *aPackage) error {
 	if pkg == nil || pkg.linkSnapshot != nil || pkg.Fingerprint == "" {
-		return
+		return nil
 	}
 	paths := c.ensureCacheManager().PackagePaths(c.targetTriple(), pkg.PkgPath, pkg.Fingerprint)
-	if snap, err := c.readLinkSnapshotSidecar(paths.LinkSnap); err == nil && snap != nil {
+	snap, err := c.readLinkSnapshotSidecar(paths.LinkSnap)
+	if err == nil {
 		pkg.linkSnapshot = snap
 	}
+	return err
 }
 
 // parseManifestMetadata extracts metadata from manifest content.
@@ -770,11 +772,6 @@ func (c *context) saveToCache(pkg *aPackage) error {
 		return err
 	}
 
-	// Write manifest with metadata
-	if err := writeManifestImmutable(paths.Manifest, manifestWithMeta); err != nil {
-		return err
-	}
-
 	// Persist binary LinkSnapshot sidecar so warm cache hits skip cl.NewPackageEx
 	// and LLVM context allocation completely.
 	if pkg.linkSnapshot == nil && pkg.LPkg != nil {
@@ -791,6 +788,12 @@ func (c *context) saveToCache(pkg *aPackage) error {
 	// Persist binary llgo/types exportdata v4 sidecar for AST-free incremental hits.
 	if pkg.Types != nil {
 		_ = c.writePackageTypesSidecar(paths.Types, pkg)
+	}
+
+	// Readers treat the archive and manifest together as a hit. Publish the
+	// manifest after its sidecars so concurrent readers can import metadata.
+	if err := writeManifestImmutable(paths.Manifest, manifestWithMeta); err != nil {
+		return err
 	}
 
 	// Link a cache miss from the same stable archive path used by a cache hit.

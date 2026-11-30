@@ -30,7 +30,10 @@ import (
 func TestLinkSnapshotSidecarRoundTripAndErrors(t *testing.T) {
 	fset := token.NewFileSet()
 	goPkg := types.NewPackage("example.com/lsn", "lsn")
-	st := types.NewStruct([]*types.Var{types.NewField(0, goPkg, "X", types.Typ[types.Int], false)}, nil)
+	alt := types.NewPackage("example.com/alt", "alt")
+	altTag := types.NewNamed(types.NewTypeName(0, alt, "Tag", nil), types.Typ[types.Uint8], nil)
+	alt.Scope().Insert(altTag.Obj())
+	st := types.NewStruct([]*types.Var{types.NewField(0, goPkg, "X", altTag, false)}, nil)
 	named := types.NewNamed(types.NewTypeName(0, goPkg, "Pair", nil), st, nil)
 	goPkg.Scope().Insert(named.Obj())
 	cbSig := types.NewSignatureType(nil, nil, nil,
@@ -40,6 +43,7 @@ func TestLinkSnapshotSidecarRoundTripAndErrors(t *testing.T) {
 	progSSA := ssa.NewProgram(fset, 0)
 	ap := &aPackage{
 		Package: &packages.Package{ID: goPkg.Path(), PkgPath: goPkg.Path(), Name: goPkg.Name(), Types: goPkg},
+		AltPkg:  &packages.Cached{Package: &packages.Package{ID: "example.com/alt [variant]"}, Types: alt},
 		linkSnapshot: &packageLinkSnapshot{
 			needAbiInit:     2,
 			hasLocalExports: true,
@@ -81,6 +85,10 @@ func TestLinkSnapshotSidecarRoundTripAndErrors(t *testing.T) {
 	if got.needAbiInit != 2 || !got.hasLocalExports || len(got.methodByIndex) != 2 ||
 		len(got.methodByName) != 2 || len(got.abiSymbols) != 1 || len(got.abiTypes) != 1 || len(got.cExports) != 2 {
 		t.Fatalf("round-trip mismatch: %+v", got)
+	}
+	field := got.abiTypes[0].Raw.Underlying().(*types.Struct).Field(0)
+	if owner := field.Type().(*types.Named).Obj().Pkg(); owner != alt {
+		t.Fatalf("cached field's alternative implementation package = %v, want %v", owner, alt)
 	}
 	if got.cExports[1].sig != nil || got.cExports[0].sig == nil {
 		t.Fatalf("unexpected cExports signatures: %+v", got.cExports)

@@ -4497,10 +4497,15 @@ type aPackage struct {
 	exportMeta     *pkgmeta.PackageMeta // binary compiler summary sidecar
 }
 
-func (p *aPackage) getExportMeta() *pkgmeta.PackageMeta {
+func (p *aPackage) cachedExportMeta() (*pkgmeta.PackageMeta, bool) {
 	p.exportMetaMu.RLock()
 	defer p.exportMetaMu.RUnlock()
-	return p.exportMeta
+	return p.exportMeta, p.CacheHit
+}
+
+func (p *aPackage) getExportMeta() *pkgmeta.PackageMeta {
+	meta, _ := p.cachedExportMeta()
+	return meta
 }
 
 func (p *aPackage) setExportMeta(meta *pkgmeta.PackageMeta) {

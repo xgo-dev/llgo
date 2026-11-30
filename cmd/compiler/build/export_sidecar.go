@@ -72,8 +72,8 @@ func (c *context) writeExportMetaSidecar(path string, pkg *aPackage) error {
 			if depPkg == nil {
 				continue
 			}
-			em := depPkg.getExportMeta()
-			if em == nil && depPkg.CacheHit && depPkg.Fingerprint != "" {
+			em, cached := depPkg.cachedExportMeta()
+			if em == nil && cached && depPkg.Fingerprint != "" {
 				depPaths := c.ensureCacheManager().PackagePaths(c.targetTriple(), depPkg.PkgPath, depPkg.Fingerprint)
 				if loaded, err := c.readExportMetaSidecar(depPaths.Export); err == nil {
 					em = loaded

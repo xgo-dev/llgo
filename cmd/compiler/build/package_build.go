@@ -24,6 +24,7 @@ import (
 	"sync"
 
 	"github.com/xgo-dev/llgo/cmd/compiler/cl"
+	"github.com/xgo-dev/llgo/cmd/compiler/internal/cachelock"
 	"github.com/xgo-dev/llgo/cmd/compiler/llvmgen"
 	"github.com/xgo-dev/llgo/cmd/compiler/packages"
 )
@@ -218,8 +219,39 @@ func tracePackageBuild(ctx *context, task *packageBuildTask, verbose, isolated, 
 	return buildPackage(ctx, task, verbose, isolated)
 }
 
+// A cold miss can be shared by concurrent builds. Hold only this package's
+// lock, inside its job, from the second lookup through archive publication.
+func lockPackageBuild(ctx *context, task *packageBuildTask, verbose bool) *os.File {
+	pkg := task.pkg
+	if pkg.CacheHit || pkg.Name == "main" || pkg.Fingerprint == "" || pkg.Manifest == "" ||
+		!cacheEnabled() || ctx.buildConf.ForceRebuild || ctx.packageCacheDisabled(pkg.ID) ||
+		!ctx.canUseIsolatedBackend() || ctx.buildConf.deadcodeDropEnabled() ||
+		(ctx.mode != ModeBuild && !(ctx.mode == ModeTest && len(ctx.initial) == 1)) {
+		return nil
+	}
+	paths := ctx.ensureCacheManager().PackagePaths(ctx.targetTriple(), pkg.PkgPath, pkg.Fingerprint)
+	lock, err := cachelock.Acquire(paths.Archive + ".lock")
+	if err != nil {
+		if verbose {
+			fmt.Fprintf(os.Stderr, "warning: package cache lock for %s: %v\n", pkg.ID, err)
+		}
+		return nil // caches on read-only filesystems can still compile normally
+	}
+	if ctx.tryLoadFromCacheEx(pkg, false) {
+		if err := ctx.loadLinkSnapshotSidecar(pkg); err != nil {
+			task.trace.setArg("link_snapshot_error", err.Error())
+		}
+		task.trace.setArg("cache_hit_after_lock", true)
+		task.trace.setArg("archive_publication", false)
+	}
+	return lock
+}
+
 func buildPackage(ctx *context, task *packageBuildTask, verbose, isolated bool) error {
 	defer task.pkg.cleanupTemporaryObjFiles()
+	if lock := lockPackageBuild(ctx, task, verbose); lock != nil {
+		defer cachelock.Release(lock)
+	}
 	var err error
 	if isolated {
 		err = ctx.executeIsolatedPackage(task, verbose)

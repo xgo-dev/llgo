@@ -1,6 +1,6 @@
 //go:build windows
 
-package crosscompile
+package cachelock
 
 import (
 	"os"

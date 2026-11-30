@@ -118,6 +118,83 @@ func Unused() int { return 42 }
 	}
 }
 
+// Start two compiler processes with distinct roots sharing one empty package cache.
+func TestConcurrentColdBuildsSharePackageCodegen(t *testing.T) {
+	const dep = "example.com/multibuild/dep"
+	const workerEnv = "LLGO_TEST_SHARED_CODEGEN_ROOT"
+	if root := os.Getenv(workerEnv); root != "" {
+		dir := os.Getenv("LLGO_TEST_SHARED_CODEGEN_DIR")
+		cacheRootFunc = func() string { return filepath.Join(dir, "cache") }
+		conf := NewDefaultConf(ModeBuild)
+		conf.OptLevel = optlevel.O0
+		conf.BuildParallelism = 2
+		conf.OutFile = filepath.Join(dir, root+"-out")
+		if runtime.GOOS == "windows" {
+			conf.OutFile += ".exe"
+		}
+		conf.BuildTrace = filepath.Join(dir, root+".json")
+		if _, err := Build(Invocation{Args: []string{"./" + root}, Dir: dir, Config: conf}); err != nil {
+			t.Fatal(err)
+		}
+		assertBuiltProgram(t, conf.OutFile, root+"-ok")
+		return
+	}
+	rootDir, err := filepath.Abs("../../..")
+	if err != nil {
+		t.Fatal(err)
+	}
+	files := map[string]string{"dep/dep.go": `package dep
+import "fmt"
+func Value() string { return fmt.Sprint("-ok") }
+`}
+
+	roots := []string{"first", "second"}
+	for _, root := range roots {
+		files[root+"/main.go"] = "package main\nimport \"" + dep + "\"\nfunc main() { println(\"" + root + "\" + dep.Value()) }\n"
+	}
+	dir := writeMultiBuildModule(t, files)
+	t.Run("builders", func(t *testing.T) {
+		for _, root := range roots {
+			t.Run(root, func(t *testing.T) {
+				t.Parallel()
+				cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestConcurrentColdBuildsSharePackageCodegen$")
+				cmd.Env = append(os.Environ(), workerEnv+"="+root, "LLGO_TEST_SHARED_CODEGEN_DIR="+dir, "LLGO_ROOT="+rootDir, "GOWORK=off", llgoBuildCache+"=1")
+				if out, err := cmd.CombinedOutput(); err != nil {
+					t.Fatalf("build %s: %v\n%s", root, err, out)
+				}
+			})
+		}
+	})
+	if t.Failed() {
+		return
+	}
+	codegen, lowered := make(map[string]int), make(map[string]int)
+	for _, root := range roots {
+		data, err := os.ReadFile(filepath.Join(dir, root+".json"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var events []buildTraceEvent
+		if err := json.Unmarshal(data, &events); err != nil {
+			t.Fatal(err)
+		}
+		for _, event := range events {
+			id, _ := event.Args["package_id"].(string)
+			if event.Args["llvm_module_prepared"] == true {
+				lowered[id]++
+			}
+			if event.Args["llvm_codegen_started"] == true {
+				codegen[id]++
+			}
+		}
+	}
+	for _, id := range []string{dep, "fmt", "runtime", "example.com/multibuild/first", "example.com/multibuild/second"} {
+		if lowered[id] != 1 || codegen[id] != 1 {
+			t.Errorf("%s: lowered %d times, emitted %d times, want once each", id, lowered[id], codegen[id])
+		}
+	}
+}
+
 func TestM1IncrementalCacheSkipsUnchangedDeps(t *testing.T) {
 	root, err := filepath.Abs("../../..")
 	if err != nil {

@@ -180,7 +180,9 @@ while loading the application when parallelism permits. With `-p=1` it loads
 the runtime graph on demand. Both graphs use the same per-build type context.
 Upstream x/tools supplies package discovery. The production SSA builder is
 `github.com/xgo-dev/llgo/ssa`, derived from x/tools. The compiler calls this
-builder once for each selected package in the attempt.
+builder once for each selected package in the attempt. Cached generic methods
+are matched by owner, receiver and instantiated signature. A different spelling
+of a type alias in a consumer must not cause a second frontend attempt.
 
 The Go tool's `Stale` field describes its own build configuration. LLGo must
 also validate patches, C source and header inputs, compiler and target flags,
@@ -244,10 +246,18 @@ main. Count metadata driver calls, source loads, SSA builds, LLVM package
 codegen and archive publication by package ID and effective configuration.
 A diamond import should produce one dependency archive. Changing target,
 patches, tools, C headers, inline inputs or generic instances may require new
-work. Independent compiler processes can currently compute the same missing
-artifact before either publishes it. Immutable publication protects the result;
-cross-process duplicate suppression needs coordination keyed by the action,
-a second cache check after acquiring ownership, and recovery from a dead builder.
+work. For cacheable dependency archives in executable builds and single-root
+test builds, each worker locks the target/package/fingerprint and checks the
+cache again before LLVM lowering. Another process can use the published
+archive and link snapshot. The snapshot resolves types against the program's
+registered package IDs, including alternative runtime implementations.
+A worker that finds an archive under the lock records `cache_hit_after_lock`
+in its trace. If it needs to reconstruct a missing or invalid link snapshot,
+`link_snapshot_error` gives the cause. The OS releases ownership if a builder exits.
+Workers hold one package lock at a time. A forced rebuild, a main package,
+a live-module hook, or a whole-program deadcode override can require fresh
+compilation. Independent cold processes can still discover packages, type-check
+and construct SSA before the archive is published.
 
 The entry object is generated separately from package archives. Its inputs
 include initialization order, ABI and export wrappers, runtime and PCLN
