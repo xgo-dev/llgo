@@ -133,7 +133,7 @@ func TestLinkSnapshotSidecarRoundTripAndErrors(t *testing.T) {
 
 	makeBuf := func(fn func(*bytes.Buffer)) []byte {
 		var buf bytes.Buffer
-		buf.WriteString(linkSnapMagic)
+		buf.WriteString(linkSnapMagicV1)
 		fn(&buf)
 		return buf.Bytes()
 	}
@@ -199,7 +199,7 @@ func TestLinkSnapshotSidecarRoundTripAndErrors(t *testing.T) {
 		writeBinUvarint(b, 0)
 		writeBinBytes(b, []byte("{bad json"))
 	}))
-	badABIBlob, _ := json.Marshal(linkSnapTypePayload{ABI: []frontendABIType{{Name: "x", Type: 99}}})
+	badABIBlob, _ := json.Marshal(frontendLinkExport{ABI: []frontendABIType{{Name: "x", Type: 99}}})
 	writeAndExpectErr("bad-abi-ref", makeBuf(func(b *bytes.Buffer) {
 		writeBinVarint(b, 0)
 		writeBinBool(b, false)
@@ -210,7 +210,7 @@ func TestLinkSnapshotSidecarRoundTripAndErrors(t *testing.T) {
 		writeBinUvarint(b, 0)
 		writeBinBytes(b, badABIBlob)
 	}))
-	badCExpBlob, _ := json.Marshal(linkSnapTypePayload{CExports: []frontendCExport{{GoName: "g", CName: "c", Signature: 99}}})
+	badCExpBlob, _ := json.Marshal(frontendLinkExport{CExports: []frontendCExport{{GoName: "g", CName: "c", Signature: 99}}})
 	writeAndExpectErr("bad-cexp-ref", makeBuf(func(b *bytes.Buffer) {
 		writeBinVarint(b, 0)
 		writeBinBool(b, false)
@@ -229,6 +229,55 @@ func TestLinkSnapshotSidecarRoundTripAndErrors(t *testing.T) {
 	}
 	if err := writeFileAtomicBytes(filepath.Join(blocker, "child"), []byte("y")); err == nil {
 		t.Fatal("expected writeFileAtomicBytes error when parent is a file")
+	}
+}
+
+func TestLinkSnapshotTypePayloadVersions(t *testing.T) {
+	// Version 1 used lower-case JSON keys and included the ABI and C symbol
+	// names in the outer snapshot. Keep this fixture independent of the writer.
+	legacy := []byte(`{"types":{"Nodes":[{"Kind":"basic","Basic":1}]},"abi":[{"Name":"_bool","Type":0}],"cexports":[{"GoName":"p.F","CName":"F","Signature":-1}]}`)
+	var current bytes.Buffer
+	writeBinLinkTypes(&current, &frontendLinkExport{
+		Types:    frontcache.TypeGraph{Nodes: []frontcache.TypeNode{{Kind: "basic", Basic: int(types.Bool)}}},
+		ABI:      []frontendABIType{{Name: "_bool", Type: 0}},
+		CExports: []frontendCExport{{GoName: "p.F", CName: "F", Signature: -1}},
+	})
+	ctx := &context{progSSA: ssa.NewProgram(token.NewFileSet(), 0)}
+	path := filepath.Join(t.TempDir(), "p.linksnap")
+	for _, tc := range []struct {
+		magic string
+		blob  []byte
+		valid bool
+	}{
+		{linkSnapMagicV1, legacy, true},
+		{linkSnapMagic, current.Bytes(), true},
+		{linkSnapMagic, current.Bytes()[:current.Len()-1], false},
+		{linkSnapMagic, append(bytes.Clone(current.Bytes()), 0), false},
+	} {
+		var snapshot bytes.Buffer
+		snapshot.WriteString(tc.magic)
+		writeBinVarint(&snapshot, 0)
+		writeBinBool(&snapshot, true)
+		writeBinInts(&snapshot, nil)
+		writeBinStrs(&snapshot, nil)
+		writeBinStrs(&snapshot, []string{"_bool"})
+		writeBinStrs(&snapshot, []string{"_bool"})
+		writeBinStrs(&snapshot, []string{"F"})
+		writeBinBytes(&snapshot, tc.blob)
+		if err := os.WriteFile(path, snapshot.Bytes(), 0600); err != nil {
+			t.Fatal(err)
+		}
+		got, err := ctx.readLinkSnapshotSidecar(path)
+		if !tc.valid {
+			if err == nil {
+				t.Fatal("accepted malformed binary type payload")
+			}
+			continue
+		}
+		if err != nil || len(got.abiTypes) != 1 || got.abiTypes[0].Raw != types.Typ[types.Bool] ||
+			len(got.cExports) != 1 || got.cExports[0] != (cExport{goName: "p.F", cName: "F"}) {
+			t.Fatalf("%s restored %+v, %v", tc.magic, got, err)
+		}
 	}
 }
 

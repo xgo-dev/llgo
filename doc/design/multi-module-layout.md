@@ -208,7 +208,9 @@ record references checked package-level named types by package ID and declaratio
 name. Local types keep their definitions, and generic instances keep their type
 arguments. On import the compiler resolves each reference in the corresponding
 package scope and checks its calling convention. Standalone link snapshots
-carry full definitions. The current compiler
+carry full definitions. New snapshots use the binary type graph codec, and the
+reader also accepts version 1 snapshots with their original JSON payload.
+The current compiler
 returns to source for required bodies. Serialized inline bodies and generic
 templates remain a separate milestone. `-debug-trace` reports
 `skipped_parse` and `skipped_ssa` at certification. `packages` counts logical

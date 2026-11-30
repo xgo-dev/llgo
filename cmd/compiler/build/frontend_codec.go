@@ -91,18 +91,7 @@ func marshalFrontendExport(rec *frontendExport) ([]byte, error) {
 		writeBinInts(&payload, l.MethodIndexes)
 		writeBinStrs(&payload, l.MethodNames)
 		writeBinStrs(&payload, l.ABISymbols)
-		writeBinTypeGraph(&payload, &l.Types)
-		writeBinUvarint(&payload, uint64(len(l.ABI)))
-		for i := range l.ABI {
-			writeBinStr(&payload, l.ABI[i].Name)
-			writeBinVarint(&payload, int64(l.ABI[i].Type))
-		}
-		writeBinUvarint(&payload, uint64(len(l.CExports)))
-		for i := range l.CExports {
-			writeBinStr(&payload, l.CExports[i].GoName)
-			writeBinStr(&payload, l.CExports[i].CName)
-			writeBinVarint(&payload, int64(l.CExports[i].Signature))
-		}
+		writeBinLinkTypes(&payload, l)
 	}
 
 	body := payload.Bytes()
@@ -256,45 +245,8 @@ func unmarshalFrontendExport(raw []byte) (*frontendExport, error) {
 			MethodNames:   methodNames,
 			ABISymbols:    abiSymbols,
 		}
-		if err := readBinTypeGraph(r, &l.Types); err != nil {
+		if err := readBinLinkTypes(r, l); err != nil {
 			return nil, err
-		}
-		nABI, err := r.readUvarint()
-		if err != nil || nABI > uint64(len(body)-r.pos) {
-			return nil, errors.New("corrupt link ABI types")
-		}
-		if nABI > 0 {
-			l.ABI = make([]frontendABIType, nABI)
-			for i := uint64(0); i < nABI; i++ {
-				if l.ABI[i].Name, err = r.readStr(); err != nil {
-					return nil, err
-				}
-				typ, err := r.readVarint()
-				if err != nil {
-					return nil, err
-				}
-				l.ABI[i].Type = int(typ)
-			}
-		}
-		nCExp, err := r.readUvarint()
-		if err != nil || nCExp > uint64(len(body)-r.pos) {
-			return nil, errors.New("corrupt link C exports")
-		}
-		if nCExp > 0 {
-			l.CExports = make([]frontendCExport, nCExp)
-			for i := uint64(0); i < nCExp; i++ {
-				if l.CExports[i].GoName, err = r.readStr(); err != nil {
-					return nil, err
-				}
-				if l.CExports[i].CName, err = r.readStr(); err != nil {
-					return nil, err
-				}
-				sig, err := r.readVarint()
-				if err != nil {
-					return nil, err
-				}
-				l.CExports[i].Signature = int(sig)
-			}
 		}
 		rec.Link = l
 	}
@@ -424,6 +376,65 @@ func readBinObjects(r *binReader) ([]frontcache.Object, error) {
 		}
 	}
 	return out, nil
+}
+
+func writeBinLinkTypes(buf *bytes.Buffer, l *frontendLinkExport) {
+	writeBinTypeGraph(buf, &l.Types)
+	writeBinUvarint(buf, uint64(len(l.ABI)))
+	for i := range l.ABI {
+		writeBinStr(buf, l.ABI[i].Name)
+		writeBinVarint(buf, int64(l.ABI[i].Type))
+	}
+	writeBinUvarint(buf, uint64(len(l.CExports)))
+	for i := range l.CExports {
+		writeBinStr(buf, l.CExports[i].GoName)
+		writeBinStr(buf, l.CExports[i].CName)
+		writeBinVarint(buf, int64(l.CExports[i].Signature))
+	}
+}
+
+func readBinLinkTypes(r *binReader, l *frontendLinkExport) error {
+	if err := readBinTypeGraph(r, &l.Types); err != nil {
+		return err
+	}
+	nABI, err := r.readUvarint()
+	if err != nil || nABI > uint64(len(r.data)-r.pos) {
+		return errors.New("corrupt link ABI types")
+	}
+	if nABI > 0 {
+		l.ABI = make([]frontendABIType, nABI)
+		for i := uint64(0); i < nABI; i++ {
+			if l.ABI[i].Name, err = r.readStr(); err != nil {
+				return err
+			}
+			typ, err := r.readVarint()
+			if err != nil {
+				return err
+			}
+			l.ABI[i].Type = int(typ)
+		}
+	}
+	nCExp, err := r.readUvarint()
+	if err != nil || nCExp > uint64(len(r.data)-r.pos) {
+		return errors.New("corrupt link C exports")
+	}
+	if nCExp > 0 {
+		l.CExports = make([]frontendCExport, nCExp)
+		for i := uint64(0); i < nCExp; i++ {
+			if l.CExports[i].GoName, err = r.readStr(); err != nil {
+				return err
+			}
+			if l.CExports[i].CName, err = r.readStr(); err != nil {
+				return err
+			}
+			sig, err := r.readVarint()
+			if err != nil {
+				return err
+			}
+			l.CExports[i].Signature = int(sig)
+		}
+	}
+	return nil
 }
 
 func writeBinTypeGraph(buf *bytes.Buffer, g *frontcache.TypeGraph) {

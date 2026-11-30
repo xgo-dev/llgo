@@ -30,13 +30,10 @@ import (
 	"github.com/xgo-dev/llgo/types"
 )
 
-const linkSnapMagic = "LLGOLSN1"
-
-type linkSnapTypePayload struct {
-	Types    frontcache.TypeGraph `json:"types"`
-	ABI      []frontendABIType    `json:"abi,omitempty"`
-	CExports []frontendCExport    `json:"cexports,omitempty"`
-}
+const (
+	linkSnapMagicV1 = "LLGOLSN1" // JSON type payload
+	linkSnapMagic   = "LLGOLSN2" // binary type payload
+)
 
 // Link snapshots can refer to a type owned by an alternative implementation
 // even when the archive belongs to a different package (for example fmt).
@@ -103,7 +100,7 @@ func (c *context) writeLinkSnapshotSidecar(path string, pkg *aPackage) error {
 		_, ids := c.linkSnapshotPackages()
 		index := frontcache.NewTypes(ids, c.progSSA.Fset)
 		graph := frontcache.NewTypeGraph(index, c.progSSA.Fset)
-		payload := linkSnapTypePayload{}
+		payload := frontendLinkExport{}
 		for _, info := range ownedABI {
 			payload.ABI = append(payload.ABI, frontendABIType{Name: info.Name, Type: graph.Add(info.Raw)})
 		}
@@ -119,11 +116,9 @@ func (c *context) writeLinkSnapshotSidecar(path string, pkg *aPackage) error {
 			})
 		}
 		payload.Types = *graph
-		blob, err := json.Marshal(payload)
-		if err != nil {
-			return err
-		}
-		typeGraphBlob = blob
+		var blob bytes.Buffer
+		writeBinLinkTypes(&blob, &payload)
+		typeGraphBlob = blob.Bytes()
 	}
 
 	var buf bytes.Buffer
@@ -159,7 +154,11 @@ func (c *context) readLinkSnapshotSidecar(path string) (*packageLinkSnapshot, er
 	if err != nil {
 		return nil, err
 	}
-	if len(raw) < len(linkSnapMagic) || string(raw[:len(linkSnapMagic)]) != linkSnapMagic {
+	if len(raw) < len(linkSnapMagic) {
+		return nil, errors.New("invalid link snapshot magic")
+	}
+	magic := string(raw[:len(linkSnapMagic)])
+	if magic != linkSnapMagic && magic != linkSnapMagicV1 {
 		return nil, errors.New("invalid link snapshot magic")
 	}
 	r := &binReader{data: raw, pos: len(linkSnapMagic)}
@@ -234,13 +233,27 @@ func (c *context) readLinkSnapshotSidecar(path string) (*packageLinkSnapshot, er
 		return nil, err
 	}
 
+	if r.pos != len(raw) {
+		return nil, errors.New("trailing bytes in link snapshot")
+	}
 	if len(typeGraphBlob) > 0 {
 		if c.progSSA == nil {
 			return nil, fmt.Errorf("missing SSA program for type graph import")
 		}
-		var payload linkSnapTypePayload
-		if err := json.Unmarshal(typeGraphBlob, &payload); err != nil {
-			return nil, err
+		var payload frontendLinkExport
+		if magic == linkSnapMagicV1 {
+			// Version 1 encoded the Types, ABI and CExports fields as JSON.
+			if err := json.Unmarshal(typeGraphBlob, &payload); err != nil {
+				return nil, err
+			}
+		} else {
+			body := binReader{data: typeGraphBlob}
+			if err := readBinLinkTypes(&body, &payload); err != nil {
+				return nil, err
+			}
+			if body.pos != len(typeGraphBlob) {
+				return nil, errors.New("trailing bytes in link snapshot type graph")
+			}
 		}
 		pkgs, ids := c.linkSnapshotPackages()
 		existing := frontcache.NewTypes(ids, c.progSSA.Fset)
