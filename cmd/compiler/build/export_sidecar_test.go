@@ -168,9 +168,12 @@ func main() {
 		}
 	}
 
-	buildAndRun := func(wantOut string) []buildTraceEvent {
+	buildAndRun := func(wantOut string, retryPkg ...string) []buildTraceEvent {
 		t.Helper()
 		cfg := NewDefaultConf(ModeBuild)
+		if len(retryPkg) > 0 {
+			cfg.frontendSourcePkgs = map[string]bool{retryPkg[0]: true}
+		}
 		cfg.OptLevel = optlevel.O0
 		cfg.BuildParallelism = 4
 		cfg.OutFile = filepath.Join(t.TempDir(), "app")
@@ -257,5 +260,47 @@ func main() {
 	if skippedParse == 0 || typeExports == 0 || typesExportData == 0 || skippedSSA == 0 {
 		t.Fatalf("expected M1 cache hits after editing main.go, got skipped_parse=%d type_exports=%d types_exportdata=%d skipped_ssa=%d (llgotypes_files=%d)",
 			skippedParse, typeExports, typesExportData, skippedSSA, llgotypesCount)
+	}
+
+	// Model the successful second attempt of a targeted retry. Source types
+	// certify the same dep archive; a later edit should remember this decision.
+	const depID = "example.com/m1inc/dep"
+	buildAndRun("v2:DEP-42", depID)
+	hints, err := filepath.Glob(filepath.Join(buildCacheRootDir(), "frontend", "inline-*.json"))
+	if err != nil || len(hints) != 1 {
+		t.Fatalf("source hint files: %v, %v", hints, err)
+	}
+	sourceInput := func() string {
+		t.Helper()
+		data, err := os.ReadFile(hints[0])
+		if err != nil {
+			t.Fatal(err)
+		}
+		var hint frontendInlineHint
+		if err := json.Unmarshal(data, &hint); err != nil {
+			t.Fatal(err)
+		}
+		return hint.SourceInputs[depID]
+	}
+	key := sourceInput()
+	if key == "" {
+		t.Fatal("successful source-type retry was not remembered")
+	}
+	for _, event := range buildAndRun("v2:DEP-42") {
+		if event.Name == "retry" || event.Args["stage"] == "ssa" && event.Args["package_id"] == depID {
+			t.Fatalf("unnecessary work for remembered source types: %s", event.Name)
+		}
+	}
+	if sourceInput() != key {
+		t.Fatal("unchanged dependency lost its source hint")
+	}
+	if err := os.WriteFile(filepath.Join(modDir, "dep", "dep.go"), []byte(`package dep
+func Format(string, int) string { return "changed" }
+`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	buildAndRun("v2:changed")
+	if sourceInput() != "" {
+		t.Fatal("changed dependency retained the old source hint")
 	}
 }

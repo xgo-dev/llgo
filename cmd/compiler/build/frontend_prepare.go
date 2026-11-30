@@ -516,11 +516,21 @@ func (f *frontendCache) certify() error {
 // capture freezes package contracts before LLVM lowering mutates patch scopes.
 func (f *frontendCache) capture(result *goescape.Result) {
 	f.captureProgram()
+	var sourceInputs map[string]string
 	for _, pkg := range f.orderedPackages() {
 		if pkg.frontendOpaque != nil {
 			if f.loader != nil && !f.loader.selected[pkg.ID] {
 				f.loader.capture(pkg, pkg.frontendOpaque, f.types)
 				_ = f.loader.store(pkg)
+				// The successful retry only needed source types. Remember that
+				// distinction without forcing Package.Build on the next edit.
+				key := f.loader.keys[pkg.ID]
+				if key != "" && (f.ctx.buildConf.frontendSourcePkgs[pkg.ID] || f.loader.sourceInputs[pkg.ID] == key) {
+					if sourceInputs == nil {
+						sourceInputs = make(map[string]string)
+					}
+					sourceInputs[pkg.ID] = key
+				}
 			}
 			continue
 		}
@@ -576,7 +586,7 @@ func (f *frontendCache) capture(result *goescape.Result) {
 		}
 	}
 	if f.loader != nil && f.loader.inlineHintKey != "" {
-		f.loader.storeInlineHint(f.rootInlineSourcePackages())
+		f.loader.storeInlineHint(f.rootInlineSourcePackages(), sourceInputs)
 	}
 }
 

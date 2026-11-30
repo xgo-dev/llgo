@@ -523,31 +523,34 @@ func TestFrontendInlineHintTargetedRetryAndHelpers(t *testing.T) {
 		cache:         &cacheManager{root: cacheDir},
 		inlineHintKey: "test-hint-key",
 	}
-	if got := l.loadInlineHint(); got != nil {
+	if got := l.loadInlineHint().Packages; got != nil {
 		t.Fatalf("missing hint should return nil, got %v", got)
 	}
-	l.storeInlineHint([]string{"b", "a"})
-	if got := l.loadInlineHint(); len(got) != 2 || got[0] != "a" || got[1] != "b" {
+	l.storeInlineHint([]string{"b", "a"}, map[string]string{"example.org/dep": "input-key"})
+	if got := l.loadInlineHint().SourceInputs["example.org/dep"]; got != "input-key" {
+		t.Fatalf("source input hint = %q", got)
+	}
+	if got := l.loadInlineHint().Packages; len(got) != 2 || got[0] != "a" || got[1] != "b" {
 		t.Fatalf("hint round-trip = %v, want [a b]", got)
 	}
 	// Wrong version rejected.
 	if err := os.WriteFile(l.inlineHintPath(), []byte(`{"Version":1,"Packages":["a"]}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if got := l.loadInlineHint(); got != nil {
+	if got := l.loadInlineHint().Packages; got != nil {
 		t.Fatalf("wrong version hint = %v, want nil", got)
 	}
 	// Corrupt JSON rejected.
 	if err := os.WriteFile(l.inlineHintPath(), []byte(`{bad`), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if got := l.loadInlineHint(); got != nil {
+	if got := l.loadInlineHint().Packages; got != nil {
 		t.Fatalf("corrupt hint = %v, want nil", got)
 	}
 	// Empty hint key is a no-op.
 	emptyL := &frontendTypeLoader{}
-	emptyL.storeInlineHint([]string{"a"})
-	if emptyL.loadInlineHint() != nil {
+	emptyL.storeInlineHint([]string{"a"}, nil)
+	if emptyL.loadInlineHint().Packages != nil {
 		t.Fatal("empty hint key should return nil")
 	}
 

@@ -44,6 +44,9 @@ type frontendTypeExport struct {
 type frontendInlineHint struct {
 	Version  int
 	Packages []string
+	// SourceInputs identifies packages whose source types certified an existing
+	// archive after an export-only load requested a retry. Keys include dependencies.
+	SourceInputs map[string]string `json:",omitempty"`
 }
 
 type frontendTypeLoader struct {
@@ -53,6 +56,7 @@ type frontendTypeLoader struct {
 	namespace      string
 	inlineHintKey  string
 	forceSource    map[string]bool
+	sourceInputs   map[string]string
 	keys           map[string]string
 	exports        map[string]*frontendTypeExport
 	selected       map[string]bool
@@ -99,7 +103,9 @@ func newFrontendTypeLoader(ctx *context, patterns []string) *frontendTypeLoader 
 	sort.Strings(sortedPatterns)
 	hintInput := ns + "|dir=" + dir + "|patterns=" + strings.Join(sortedPatterns, ",")
 	l.inlineHintKey = frontendDigest([]byte(hintInput))
-	for _, id := range l.loadInlineHint() {
+	hint := l.loadInlineHint()
+	l.sourceInputs = hint.SourceInputs
+	for _, id := range hint.Packages {
 		if l.forceSource == nil {
 			l.forceSource = make(map[string]bool)
 		}
@@ -112,30 +118,31 @@ func (l *frontendTypeLoader) inlineHintPath() string {
 	return filepath.Join(l.cacheManager().root, "frontend", "inline-"+l.inlineHintKey+".json")
 }
 
-func (l *frontendTypeLoader) loadInlineHint() []string {
+func (l *frontendTypeLoader) loadInlineHint() frontendInlineHint {
 	if l.inlineHintKey == "" {
-		return nil
+		return frontendInlineHint{}
 	}
 	data, err := os.ReadFile(l.inlineHintPath())
 	if err != nil {
-		return nil
+		return frontendInlineHint{}
 	}
 	var hint frontendInlineHint
 	if json.Unmarshal(data, &hint) != nil || hint.Version != frontendExportVersion {
-		return nil
+		return frontendInlineHint{}
 	}
-	return hint.Packages
+	return hint
 }
 
-func (l *frontendTypeLoader) storeInlineHint(pkgIDs []string) {
+func (l *frontendTypeLoader) storeInlineHint(pkgIDs []string, sourceInputs map[string]string) {
 	if l.inlineHintKey == "" {
 		return
 	}
 	sorted := append([]string(nil), pkgIDs...)
 	sort.Strings(sorted)
 	data, err := json.Marshal(frontendInlineHint{
-		Version:  frontendExportVersion,
-		Packages: sorted,
+		Version:      frontendExportVersion,
+		Packages:     sorted,
+		SourceInputs: sourceInputs,
 	})
 	if err != nil {
 		return
@@ -235,7 +242,7 @@ func (l *frontendTypeLoader) load(pkg *packages.Package, fset *token.FileSet) bo
 		}
 	}
 	key := l.key(pkg, make(map[string]bool))
-	if key == "" {
+	if key == "" || l.sourceInputs[pkg.ID] == key {
 		return false
 	}
 	filename := l.path(key)
