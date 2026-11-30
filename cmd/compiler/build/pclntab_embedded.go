@@ -22,6 +22,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"slices"
+	"strings"
 
 	"github.com/xgo-dev/llgo/cmd/compiler/llvmgen"
 	"github.com/xgo-dev/llgo/cmd/compiler/pclnmap"
@@ -99,6 +100,7 @@ func pruneEmbeddedPCLN(ctx *context, plan *mainLinkPlan, output string, verbose 
 		analyze = func(path string) (pclnpost.ExternalAnalysis, error) { return analyzeWasmPCLN(path, *plan.embeddedPCLN) }
 	}
 	var relinkObjects string
+	published := false
 	previousObjects := ctx.darwinLTOObjectDirectory
 	err := pruneEmbeddedPCLNWith(plan, output, verbose, embeddedPCLNLinker{
 		analyze: analyze,
@@ -116,9 +118,13 @@ func pruneEmbeddedPCLN(ctx *context, plan *mainLinkPlan, output string, verbose 
 			}
 			return linkObjFiles(ctx, candidate, inputs, plan.linkArgs, verbose)
 		},
-		publish: replaceFile,
+		publish: func(candidate, dest string) error {
+			err := replaceFile(candidate, dest)
+			published = err == nil
+			return err
+		},
 	})
-	if err != nil && relinkObjects != "" {
+	if !published && relinkObjects != "" {
 		_ = os.RemoveAll(relinkObjects)
 	} else if relinkObjects != "" {
 		if previousObjects != "" && previousObjects != relinkObjects {
@@ -151,12 +157,12 @@ func pruneEmbeddedPCLNWith(plan *mainLinkPlan, output string, verbose bool, link
 	if err != nil {
 		return fmt.Errorf("prune embedded pclntab: %w", err)
 	}
-	entryIR, grown, err := growSymbolEntryReserve(plan.entryIR, analysis)
+	entryIR, resized, err := sizeSymbolEntryReserve(plan.entryIR, analysis, true)
 	if err != nil {
 		return err
 	}
 	if len(pruned.Table.Records) == len(plan.embeddedPCLN.Table.Records) &&
-		len(pruned.Table.PCLines) == len(plan.embeddedPCLN.Table.PCLines) && !grown {
+		len(pruned.Table.PCLines) == len(plan.embeddedPCLN.Table.PCLines) && !resized {
 		return nil
 	}
 	dir, err := os.MkdirTemp(filepath.Dir(output), ".llgo-pcln-link-*")
@@ -185,9 +191,22 @@ func pruneEmbeddedPCLNWith(plan *mainLinkPlan, output string, verbose bool, link
 	if err != nil {
 		return fmt.Errorf("verify compact embedded pclntab: %w", err)
 	}
-	if _, growAgain, err := growSymbolEntryReserve(entryIR, final); err != nil {
+	// A shared Mach-O reservation is packed for size. If relinking moves
+	// code across a bucket or changes liveness, the first image still has
+	// its complete catalog. Keep it only when its reservation fits.
+	keepFirst := func() bool {
+		if !strings.Contains(plan.entryIR, `section "__DATA,__llgo_fie,`) {
+			return false
+		}
+		_, tooSmall, err := sizeSymbolEntryReserve(plan.entryIR, analysis, false)
+		return err == nil && !tooSmall
+	}
+	if _, growAgain, err := sizeSymbolEntryReserve(entryIR, final, false); err != nil {
 		return err
 	} else if growAgain {
+		if keepFirst() {
+			return nil
+		}
 		return fmt.Errorf("linked text outgrew the symbol entry reservation")
 	}
 	// Recompute from the original catalog: using only the pruned catalog here
@@ -197,6 +216,9 @@ func pruneEmbeddedPCLNWith(plan *mainLinkPlan, output string, verbose bool, link
 		return err
 	}
 	if !reflect.DeepEqual(pruned.Table, verified.Table) || !reflect.DeepEqual(pruned.SymbolIndex, verified.SymbolIndex) {
+		if keepFirst() {
+			return nil
+		}
 		return fmt.Errorf("embedded pclntab liveness changed during metadata relink")
 	}
 	if err := linker.publish(candidate, output); err != nil {
@@ -252,19 +274,20 @@ func rewriteEmbeddedPCLNIR(path string, data pclnmap.Data) error {
 	td := llvm.NewTargetData(mod.DataLayout())
 	defer td.Dispose()
 	order := targetByteOrder(td)
-	symRecType := lc.StructType([]llvm.Type{lc.Int64Type(), lc.Int32Type()}, false)
-	symStride := int(td.TypeAllocSize(symRecType))
-	symIdxOff := int(td.ElementOffset(symRecType, 1))
-
-	setBytes := func(name string, raw []byte) error {
+	layout := mod.NamedGlobal(funcInfoLayoutSymbol)
+	recordData, offsetType, layoutFlags := embeddedRecordsForTarget(lc, order, data.Table, !layout.IsNil())
+	if !layout.IsNil() {
+		layout.SetInitializer(llvm.ConstInt(layout.GlobalValueType(), uint64(layoutFlags), false))
+	}
+	setData := func(name string, initializer func(llvm.Type) llvm.Value) error {
 		old := mod.NamedGlobal(name)
 		if old.IsNil() {
 			return fmt.Errorf("embedded pclntab array %s is missing", name)
 		}
+		value := initializer(old.GlobalValueType())
 		old.SetName(name + ".unpruned")
-		arrType := llvm.ArrayType(lc.Int8Type(), len(raw))
-		array := llvm.AddGlobal(mod, arrType, name)
-		array.SetInitializer(lc.ConstString(string(raw), false))
+		array := llvm.AddGlobal(mod, value.Type(), name)
+		array.SetInitializer(value)
 		array.SetLinkage(llvm.PrivateLinkage)
 		array.SetGlobalConstant(true)
 		array.SetUnnamedAddr(true)
@@ -275,39 +298,46 @@ func rewriteEmbeddedPCLNIR(path string, data pclnmap.Data) error {
 		old.EraseFromParentAsGlobal()
 		return nil
 	}
-	symRecs := make([]funcInfoSymbolIndexRecord, len(data.SymbolIndex))
-	for i, r := range data.SymbolIndex {
-		symRecs[i] = funcInfoSymbolIndexRecord{symbolID: r.SymbolID, funcIndex: r.FuncIndex}
+	if err := setData(funcInfoDataSymbol, func(llvm.Type) llvm.Value { return recordData }); err != nil {
+		return err
+	}
+	if err := setData(funcInfoStringOffsetsDataSymbol, func(llvm.Type) llvm.Value {
+		return encodeStringOffsets(lc, order, offsetType, data.Table.StringOffsets)
+	}); err != nil {
+		return err
 	}
 	blobs := []struct {
 		name string
 		raw  []byte
 	}{
-		{funcInfoDataSymbol, encodeFuncInfoRecordsBytes(order, data.Table.Records)},
+
 		{pcLineDataSymbol, encodePCLineRecordsBytes(order, data.Table.PCLines)},
 		{funcInfoStringsDataSymbol, data.Table.Strings},
-		{funcInfoStringOffsetsDataSymbol, encodeUint32SliceBytes(order, data.Table.StringOffsets)},
+
 		{funcInfoHashDataSymbol, encodeUint16SliceBytes(order, data.Table.Hash)},
-		{funcInfoSymbolIndexDataSymbol, encodeSymbolIndexRecordsBytes(order, symStride, symIdxOff, symRecs)},
 	}
 	for _, blob := range blobs {
 		if blob.name == pcLineDataSymbol && len(data.Table.PCLines) == 0 && mod.NamedGlobal(blob.name).IsNil() {
 			continue
 		}
-		if err := setBytes(blob.name, blob.raw); err != nil {
+		if err := setData(blob.name, func(llvm.Type) llvm.Value { return lc.ConstString(string(blob.raw), false) }); err != nil {
 			return err
 		}
 	}
-	for name, count := range map[string]int{
-		funcInfoCountSymbol: len(data.Table.Records), pcLineCountSymbol: len(data.Table.PCLines),
-		funcInfoStringCountSymbol: len(data.Table.StringOffsets), funcInfoSymbolIndexCountSymbol: len(data.SymbolIndex),
-		funcInfoHashMaskSymbol: max(0, len(data.Table.Hash)-1),
+	index, indexCount := encodeFuncInfoSymbolIndex(lc, td, data.SymbolIndex, len(data.Table.Records), !layout.IsNil())
+	if err := setData(funcInfoSymbolIndexDataSymbol, func(llvm.Type) llvm.Value { return index }); err != nil {
+		return err
+	}
+	for name, count := range map[string]uint64{
+		funcInfoCountSymbol: uint64(len(data.Table.Records)), pcLineCountSymbol: uint64(len(data.Table.PCLines)),
+		funcInfoStringCountSymbol: uint64(len(data.Table.StringOffsets)), funcInfoSymbolIndexCountSymbol: indexCount,
+		funcInfoHashMaskSymbol: uint64(max(0, len(data.Table.Hash)-1)),
 	} {
 		global := mod.NamedGlobal(name)
 		if global.IsNil() {
 			return fmt.Errorf("embedded pclntab count %s is missing", name)
 		}
-		global.SetInitializer(llvm.ConstInt(global.GlobalValueType(), uint64(count), false))
+		global.SetInitializer(llvm.ConstInt(global.GlobalValueType(), count, false))
 	}
 	if err := llvm.VerifyModule(mod, llvm.ReturnStatusAction); err != nil {
 		return err

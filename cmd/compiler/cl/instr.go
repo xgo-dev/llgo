@@ -33,6 +33,7 @@ import (
 
 	"github.com/xgo-dev/llgo/cmd/compiler/genmethod"
 	"github.com/xgo-dev/llgo/cmd/compiler/llvmgen"
+	"github.com/xgo-dev/llgo/runtime/abi"
 )
 
 var asmRegisterRegex = regexp.MustCompile(`\{[a-zA-Z]+\}`)
@@ -2622,6 +2623,11 @@ func (p *context) callExInstr(b llvmgen.Builder, act llvmgen.DoAction, callInstr
 		return
 	}
 	if mthd := call.Method; mthd != nil {
+		if act == llvmgen.Call && ds == nil {
+			if direct, ok := p.tryDirectReflectTypeMethod(b, call); ok {
+				return direct
+			}
+		}
 		p.recordReflectValueMethodInvoke(call, mthd)
 		reflectCheck := p.reflectTypeMethodCheck(call, mthd)
 		if act == llvmgen.Call && callInstr != nil && p.optPlan != nil &&
@@ -2691,6 +2697,13 @@ func (p *context) callExInstr(b llvmgen.Builder, act llvmgen.DoAction, callInstr
 		fn := cv.Name()
 		if fn == "ssa:wrapnilchk" {
 			ptr := p.compileValue(b, args[0])
+			if target := p.prog.Target(); target != nil && target.GOARCH == "wasm" {
+				receiver, receiverOK := constStr(args[1])
+				method, methodOK := constStr(args[2])
+				if receiverOK && methodOK {
+					return b.WrapNilCheckText(ptr, b.Str(abi.NilReceiverPanicMessage(receiver, method)))
+				}
+			}
 			recvType := p.compileValue(b, args[1])
 			methodName := p.compileValue(b, args[2])
 			ret = b.WrapNilCheck(ptr, recvType, methodName)
@@ -2724,7 +2737,7 @@ func (p *context) callExInstr(b llvmgen.Builder, act llvmgen.DoAction, callInstr
 			return
 		}
 		aFn, pyFn, ftype := p.compileFunction(cv)
-		// TODO(xsw): check ca != llssa.Call
+		// TODO(xsw): check ca != llvmgen.Call
 		switch ftype {
 		case llvmIntrinsic:
 			ret = p.callLLVMIntrinsic(b, act, cv, call)

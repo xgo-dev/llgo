@@ -10,6 +10,7 @@ import (
 
 	"github.com/xgo-dev/llgo/cmd/compiler/goescape"
 	"github.com/xgo-dev/llgo/cmd/compiler/llvmgen"
+	"github.com/xgo-dev/llgo/cmd/compiler/llvmgen/ssatest"
 	"github.com/xgo-dev/llgo/ssa"
 	"github.com/xgo-dev/llgo/ssa/ssautil"
 )
@@ -101,7 +102,7 @@ func promoted(p *int) *int { return borrow(&p) }
 			t.Errorf("%s must retain heap storage:\n%s", name, body)
 		}
 	}
-	if body := llvmFunction(t, ir, "placement.promoted"); strings.Contains(body, "runtime.Alloc") || !strings.Contains(ir, "__llgo_gcroot_stack_pointer_") {
+	if body := llvmFunction(t, ir, "placement.promoted"); strings.Contains(body, "runtime.Alloc") || !ssatest.HasStackFieldRootMap(ir) {
 		t.Errorf("promoted stack fields lost typed roots:\n%s", body)
 	}
 	if body := llvmFunction(t, ir, "placement.local"); strings.Contains(body, "runtime.Alloc") {
