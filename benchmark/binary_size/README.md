@@ -34,10 +34,11 @@ remain unchanged.
 Embedded native executables use the same final-site liveness and ownership
 checks. When records can be removed, the build regenerates only the synthetic
 entry object's metadata and relinks, then verifies the live set against the
-original catalog. This reclaims the actual bytes without changing runtime
-table formats or adding a runtime decoder. It adds one link when pruning is
-needed. Builds without entry sites, library modes and named targets retain
-their existing policy; the Go global DCE dev gate is unchanged.
+original catalog. This reclaims the bytes reserved for dead entries and adds
+one link when pruning is needed. Size builds can also use the compact runtime
+funcinfo layout, which packs record fields, deduplicates file and name pairs,
+and uses 16-bit symbol indexes when they fit. Builds without entry sites,
+library modes and named targets retain their existing policy.
 
 This initial matrix applies to native Darwin/Linux executable builds;
 generation, archive/shared, and fixed-target policies are outside this

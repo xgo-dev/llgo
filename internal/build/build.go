@@ -727,6 +727,9 @@ func buildInvocation(inv Invocation, plan *initialBuildPlan) (result []Package, 
 	if err := validateWasmFinalOptions(conf, &export); err != nil {
 		return nil, err
 	}
+	if hostedCompactPCLNProfile(conf) {
+		export.BuildTags = append(slices.Clone(export.BuildTags), hostedCompactPCLNTag)
+	}
 	applyWindowsAMD64StackReserve(conf, &export)
 	export.LDFLAGS = append(export.LDFLAGS, wasmFinalLinkFlags(conf, &export)...)
 	export.LDFLAGS = append(export.LDFLAGS, goJSLoaderLinkFlags(conf, &export)...)
@@ -925,7 +928,6 @@ func buildInvocation(inv Invocation, plan *initialBuildPlan) (result []Package, 
 		buildFlags:     cfg.BuildFlags,
 		targetTags:     sourceTargetTags,
 		builtinFormats: !conf.disableSizeSpecialization && prepareValueFormatSupport(conf, export, frontendOptions),
-		deferErrorType: !conf.disableSizeSpecialization && sizeCodecBuild(conf, frontendOptions),
 		cgoEnabled:     &sourceCgoEnabled,
 	})
 	if err != nil {
