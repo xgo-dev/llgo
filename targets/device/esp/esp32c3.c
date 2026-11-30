@@ -378,6 +378,16 @@ static inline int usb_serial_jtag_ll_write_txfifo(const uint8_t *buf, uint32_t w
 // USB_SERIAL_JTAG base: ep1_conf.serial_in_ep_data_free lives at +0x4 bit 1.
 #define ESP_USB_SJ_BASE 0x60043000u
 
+// UART0 fallback: boards whose only host link is the UART bridge wired to
+// GPIO20/21 never see a USB-Serial/JTAG packet. The ROM has already
+// programmed UART0 (115200 8N1) for its boot banner, so a fallback byte only
+// needs the TX FIFO: STATUS bits 16..23 carry TXFIFO_CNT against the 128-byte
+// depth (components/soc/esp32c3/register/soc/uart_reg.h, uart_ll.h).
+#define ESP_UART0_BASE 0x60000000u
+#define ESP_UART0_FIFO_REG (ESP_UART0_BASE + 0x00)
+#define ESP_UART0_STATUS_REG (ESP_UART0_BASE + 0x1C)
+#define ESP_UART0_TXFIFO_FULL 0x7Cu
+
 static void esp_disable_hp_wdt(void) {
   volatile uint32_t *rwdt_config0 = (volatile uint32_t *)ESP_RWDT_CONFIG0_REG;
   volatile uint32_t *rwdt_feed = (volatile uint32_t *)ESP_RWDT_FEED_REG;
@@ -422,6 +432,20 @@ static void esp_disable_hp_wdt(void) {
 // degrades to dropped output instead of hanging the program.
 #define USB_SJ_FLUSH_SPIN 500000
 
+/* Byte-at-a-time UART0 output, used once USB-Serial/JTAG has proven hostless.
+ * The FIFO drains at the programmed baud, so the bounded wait below is what
+ * paces the caller; it never spins forever because every ROM banner has
+ * already enabled and clocked the port. */
+static void esp_uart0_push(const uint8_t *buf, size_t len) {
+    volatile uint32_t *fifo = (volatile uint32_t *)ESP_UART0_FIFO_REG;
+    volatile uint32_t *status = (volatile uint32_t *)ESP_UART0_STATUS_REG;
+    for (size_t i = 0; i < len; i++) {
+        while (((*status >> 16) & 0xFFu) >= ESP_UART0_TXFIFO_FULL) {
+        }
+        *fifo = buf[i];
+    }
+}
+
 /**
  * @brief Push buf into the TX FIFO, handing full packets to the host as needed.
  */
@@ -432,6 +456,11 @@ static void usb_serial_jtag_push(const uint8_t *buf, size_t len) {
     // chip, so the enumeration window itself produces no reader, and a
     // permanent "no host" latch would silence every line printed afterwards.
     static unsigned int lost_chunks;
+    static int on_uart0;
+    if (on_uart0) {
+        esp_uart0_push(buf, len);
+        return;
+    }
     if (lost_chunks != 0 && (lost_chunks & 63u) != 0) {
         lost_chunks++;
         return;
@@ -446,8 +475,16 @@ static void usb_serial_jtag_push(const uint8_t *buf, size_t len) {
                 // Busy wait until the host drains the packet
             }
             if (spin <= 0) {
-                lost_chunks++;
-                return; // no host is reading; drop this packet
+                // No USB host is draining the endpoint. A board whose console
+                // is the UART bridge needs the output there instead of losing
+                // every line; latch the mode and hand over the rest of this
+                // buffer. Opening the USB-Serial/JTAG port later resets the
+                // chip, so the next boot re-probes from scratch and this
+                // latch never strands a host that attaches late.
+                on_uart0 = 1;
+                esp_uart0_push(buf + off, len - off);
+                lost_chunks = 0;
+                return;
             }
             lost_chunks = 0;
         }
@@ -612,12 +649,12 @@ __attribute__((naked, aligned(4))) static void esp_trap_handler(void) {
 // ============================================================================
 // Cycle counter health probe
 // ============================================================================
-// csrr cycle feeds the runtime monotonic clock, time.Sleep deadlines and GC
-// pacing. These cores do not implement mcountinhibit: IDF reads the counter
-// directly (riscv/rv_utils.h) and only the H4 sleep code touches 0x320, so
-// *writing* that CSR traps as an illegal instruction here - measured on an
-// ESP32-C3 board (mtval carried the csrr encoding). A board that reports a
-// frozen counter therefore needs a different time base, not a CSR poke; this
+// The runtime cycle source feeds the monotonic clock, time.Sleep deadlines
+// and GC pacing. This core has no base cycle CSR - the counter is the
+// performance-counter CSR 0x7e2 (z_clock_files_fiber_c3.go) and a base
+// `csrr cycle` is an illegal instruction (measured: mtval carried the csrrs
+// encoding). Nor does it implement mcountinhibit, so *writing* 0x320 traps
+// too: a frozen counter needs a different time base, not a CSR poke. This
 // probe only says so out loud instead of letting time.Sleep spin forever.
 static void esp_probe_cycle_count(void) {
   // Through the runtime clock symbol, not the CSR directly: a target with a

@@ -1,4 +1,4 @@
-//go:build llgo && baremetal && tinygo.riscv32 && !nogc
+//go:build llgo && baremetal && tinygo.riscv32 && !nogc && !esp32c3
 
 /*
  * Copyright (c) 2026 The XGo Authors (xgo.dev). All rights reserved.
@@ -20,5 +20,7 @@ package runtime
 
 // The cycle-clock helper uses CSR instructions that Go cannot express, so it
 // lives in C next to the fiber helpers and is compiled into the runtime
-// through the LLGoFiles chain in z_rt.go.
+// through the LLGoFiles chain in z_rt.go. This file covers the cores with a
+// base cycle CSR; the ESP32-C3 family has none and selects its PCCR variant
+// in z_clock_files_fiber_c3.go.
 const clockRiscv32LLGoFiles = "; _wrap/clock_riscv32.c"

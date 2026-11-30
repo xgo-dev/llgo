@@ -1,0 +1,4 @@
+SYSTIMER advances: true
+PCCR advances: true
+runtime clock advances: true
+DONE
