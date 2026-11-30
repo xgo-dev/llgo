@@ -18,16 +18,14 @@
 
 package runtime
 
-// Nominal ESP32-C3 core frequency, used to convert PCCR cycles to
-// nanoseconds. The counter is the custom performance CSR 0x7e2
-// (_wrap/clock_riscv32_pccr.c) on the SRAM boot path and the SYSTIMER unit 0
-// counter on the flash target, whose device file overrides the clock symbol.
-//
-// A bare-metal program runs the core at whatever frequency the ROM left it
-// at; IDF's 160 MHz is the nominal value its clock init programs. esp-emu
-// advances the PCCR at its retired-instruction rate instead, so emulated
-// durations are stretched while ordering and ratios stay exact.
+// ESP32-C3 SYSTIMER rate, used to convert counter ticks to nanoseconds. The
+// clock source is the SYSTIMER unit-0 counter (_wrap/clock_riscv32_systimer_c3.c),
+// which ticks from the 40 MHz XTAL on real silicon - a real board measures
+// 40 MHz exactly, cross-checked against 200 ms sampling windows - and at
+// 16 MHz under esp-emu. Emulated durations therefore stretch ~2.5x while
+// ordering and ratios stay exact (the fixtures assert behaviour, not
+// wall-clock durations).
 const (
-	baremetalCpuMHz     = 160
+	baremetalCpuMHz     = 40
 	BaremetalCycleClock = true
 )

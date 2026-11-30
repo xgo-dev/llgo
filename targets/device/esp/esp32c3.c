@@ -456,6 +456,7 @@ static void usb_serial_jtag_push(const uint8_t *buf, size_t len) {
     // chip, so the enumeration window itself produces no reader, and a
     // permanent "no host" latch would silence every line printed afterwards.
     static unsigned int lost_chunks;
+    static int uart0_pending; /* one timeout seen; a second consecutive one latches */
     static int on_uart0;
     if (on_uart0) {
         esp_uart0_push(buf, len);
@@ -475,17 +476,25 @@ static void usb_serial_jtag_push(const uint8_t *buf, size_t len) {
                 // Busy wait until the host drains the packet
             }
             if (spin <= 0) {
-                // No USB host is draining the endpoint. A board whose console
-                // is the UART bridge needs the output there instead of losing
-                // every line; latch the mode and hand over the rest of this
-                // buffer. Opening the USB-Serial/JTAG port later resets the
-                // chip, so the next boot re-probes from scratch and this
-                // latch never strands a host that attaches late.
-                on_uart0 = 1;
-                esp_uart0_push(buf + off, len - off);
+                // No USB host is draining this packet. One timeout proves
+                // nothing yet: on a native USB-Serial/JTAG board the first
+                // writes race the host's enumeration after the port-open
+                // reset, so a lone early timeout must not abandon the port.
+                // Only a second consecutive timeout (no successful push in
+                // between) latches the console to the ROM-programmed UART0 -
+                // the shape a UART-bridge board shows from the first byte.
+                if (uart0_pending) {
+                    on_uart0 = 1;
+                    esp_uart0_push(buf + off, len - off);
+                    lost_chunks = 0;
+                    uart0_pending = 0;
+                    return;
+                }
+                uart0_pending = 1;
                 lost_chunks = 0;
                 return;
             }
+            uart0_pending = 0;
             lost_chunks = 0;
         }
     }

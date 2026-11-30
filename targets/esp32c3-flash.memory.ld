@@ -22,7 +22,7 @@ DROM_BASE_ADDRESS = 0x3C000000;
 SRAM_START_ADDRESS = 0x3FC80000;
 SRAM_LEN = 0x4E710;
 
-CPU_FREQUENCY = 16000000; /* SYSTIMER rate: the emu C3 model has no cycle CSR, the clock reads this counter */
+CPU_FREQUENCY = 40000000; /* SYSTIMER rate on real silicon (40 MHz XTAL); the emu C3 model ticks at 16 MHz, which stretches emulated durations ~2.5x */
 UART0_BAUD = 115200;
 
 /* The application console is the USB-Serial/JTAG CDC-ACM FIFO (esp-emu

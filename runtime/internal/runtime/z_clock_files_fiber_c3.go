@@ -18,7 +18,9 @@
 
 package runtime
 
-// The ESP32-C3 family implements no base cycle CSR; its cycle counter is the
-// custom performance-counter CSR 0x7e2 (see _wrap/clock_riscv32_pccr.c). The
-// alternative C file pair lives in z_clock_files_fiber.go.
-const clockRiscv32LLGoFiles = "; _wrap/clock_riscv32_pccr.c"
+// The ESP32-C3 family implements no base cycle CSR, and its performance-
+// counter CSR ticks at an uncalibrated core frequency, so the runtime clock
+// reads the SYSTIMER unit-0 counter (40 MHz XTAL on real silicon; see
+// _wrap/clock_riscv32_systimer_c3.c). The alternative C file pair lives in
+// z_clock_files_fiber.go.
+const clockRiscv32LLGoFiles = "; _wrap/clock_riscv32_systimer_c3.c"
