@@ -11,7 +11,6 @@ import (
 	"github.com/xgo-dev/llgo/types"
 	"os"
 	"path/filepath"
-	"runtime"
 	"sort"
 	"sync"
 
@@ -194,7 +193,7 @@ func (f *frontendCache) computeLocalFingerprint(base *manifestBuilder, current P
 
 // precomputeLocals populates f.locals for pkgs and all reachable effective
 // dependencies in parallel, warming non-thread-safe metadata caches once up front.
-func (f *frontendCache) precomputeLocals(pkgs []Package) {
+func (f *frontendCache) precomputeLocals(pkgs []Package, limit int) {
 	seen := make(map[string]bool, len(pkgs))
 	var todo []Package
 	var collect func(Package)
@@ -236,36 +235,11 @@ func (f *frontendCache) precomputeLocals(pkgs []Package) {
 	}
 
 	results := make([]string, len(todo))
-	workers := runtime.GOMAXPROCS(0)
-	if workers > len(todo) {
-		workers = len(todo)
-	}
-	if workers <= 1 {
-		for i, pkg := range todo {
-			if fp, err := f.computeLocalFingerprint(base, pkg); err == nil {
-				results[i] = fp
-			}
+	forEachFrontendPackage(len(todo), limit, func(i int) {
+		if fp, err := f.computeLocalFingerprint(base, todo[i]); err == nil {
+			results[i] = fp
 		}
-	} else {
-		jobs := make(chan int, len(todo))
-		for i := range todo {
-			jobs <- i
-		}
-		close(jobs)
-		var wg sync.WaitGroup
-		wg.Add(workers)
-		for w := 0; w < workers; w++ {
-			go func() {
-				defer wg.Done()
-				for i := range jobs {
-					if fp, err := f.computeLocalFingerprint(base, todo[i]); err == nil {
-						results[i] = fp
-					}
-				}
-			}()
-		}
-		wg.Wait()
-	}
+	})
 	for i, pkg := range todo {
 		if results[i] != "" {
 			f.locals[pkg.ID] = results[i]
@@ -333,15 +307,39 @@ type frontendLoadResult struct {
 	record *frontendExport
 }
 
-func (f *frontendCache) loadAll(pkgs []Package) []frontendLoadResult {
-	f.precomputeLocals(pkgs)
+// Workers write to distinct result slots; publishing into the shared maps
+// happens in package order after all workers finish.
+func forEachFrontendPackage(count, limit int, visit func(int)) {
+	workers := min(limit, count)
+	if workers <= 1 {
+		for i := range count {
+			visit(i)
+		}
+		return
+	}
+	var wg sync.WaitGroup
+	jobs := make(chan int)
+	for range workers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := range jobs {
+				visit(i)
+			}
+		}()
+	}
+	for i := range count {
+		jobs <- i
+	}
+	close(jobs)
+	wg.Wait()
+}
+
+func (f *frontendCache) loadAll(pkgs []Package, limit int) []frontendLoadResult {
+	f.precomputeLocals(pkgs, limit)
 	cacheRoot := f.ctx.ensureCacheManager().root
 	results := make([]frontendLoadResult, len(pkgs))
-	workers := runtime.GOMAXPROCS(0)
-	if workers > len(pkgs) {
-		workers = len(pkgs)
-	}
-	runOne := func(i int) {
+	forEachFrontendPackage(len(pkgs), limit, func(i int) {
 		pkg := pkgs[i]
 		key, ok := f.computeInputKeyReadOnly(pkg)
 		if !ok || key == "" {
@@ -351,29 +349,7 @@ func (f *frontendCache) loadAll(pkgs []Package) []frontendLoadResult {
 		if pkg.Name != "main" && !f.ctx.packageCacheDisabled(pkg.ID) {
 			results[i].record = f.loadByKey(cacheRoot, key)
 		}
-	}
-	if workers <= 1 {
-		for i := range pkgs {
-			runOne(i)
-		}
-	} else {
-		jobs := make(chan int, len(pkgs))
-		for i := range pkgs {
-			jobs <- i
-		}
-		close(jobs)
-		var wg sync.WaitGroup
-		wg.Add(workers)
-		for w := 0; w < workers; w++ {
-			go func() {
-				defer wg.Done()
-				for i := range jobs {
-					runOne(i)
-				}
-			}()
-		}
-		wg.Wait()
-	}
+	})
 	for i, pkg := range pkgs {
 		if results[i].key != "" {
 			f.keys[pkg.ID] = results[i].key

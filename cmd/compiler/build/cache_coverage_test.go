@@ -588,7 +588,7 @@ func TestFrontendInlineHintTargetedRetryAndHelpers(t *testing.T) {
 	}}
 	// Empty precomputeLocals (already cached local) and missing-local read-only key.
 	fc.locals[topPkg.ID] = "local-top"
-	fc.precomputeLocals(nil)
+	fc.precomputeLocals(nil, 1)
 	if key, ok := fc.computeInputKeyReadOnly(topPkg); ok || key != "" {
 		t.Fatalf("computeInputKeyReadOnly with missing dep local = (%q, %v), want empty/false", key, ok)
 	}
@@ -604,7 +604,7 @@ func TestFrontendInlineHintTargetedRetryAndHelpers(t *testing.T) {
 		GoFiles: []string{filepath.Join(cacheDir, "missing.go")},
 	}}
 	fcCtx.pkgByID[single.ID] = single
-	res := fc.loadAll([]Package{single})
+	res := fc.loadAll([]Package{single}, 1)
 	if len(res) != 1 || res[0].record != nil {
 		t.Fatalf("loadAll(single missing file) = %+v", res)
 	}

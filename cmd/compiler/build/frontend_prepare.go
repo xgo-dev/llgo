@@ -84,15 +84,22 @@ func (f *frontendCache) prepare() error {
 	defer span.done()
 	// indexTypes only reads dedup/entries into f.types while loadAll computes
 	// package input keys and decodes on-disk .llgoex records; overlap them.
-	indexDone := make(chan struct{})
-	go func() {
-		defer close(indexDone)
-		f.indexTypes()
-	}()
-	selected := make(map[*ssa.Package]bool)
+	limit := f.ctx.buildConf.parallelism()
 	ordered := f.orderedPackages()
-	loaded := f.loadAll(ordered)
-	<-indexDone
+	var loaded []frontendLoadResult
+	if limit == 1 {
+		f.indexTypes()
+		loaded = f.loadAll(ordered, 1)
+	} else {
+		indexDone := make(chan struct{})
+		go func() {
+			defer close(indexDone)
+			f.indexTypes()
+		}()
+		loaded = f.loadAll(ordered, limit-1)
+		<-indexDone
+	}
+	selected := make(map[*ssa.Package]bool)
 	for i, pkg := range ordered {
 		record := loaded[i].record
 		if record != nil && pkg.Name != "main" && !f.ctx.packageCacheDisabled(pkg.ID) {

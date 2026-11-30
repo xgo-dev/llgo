@@ -875,6 +875,7 @@ func buildInvocation(inv Invocation, plan *initialBuildPlan) (result []Package, 
 		return prog.TypeContext()
 	}
 	dedup := packages.NewDeduper()
+	dedup.SetParallelism(conf.parallelism())
 	dedup.SetTypeContext(prog.TypeContext())
 	var syntaxErr error
 	var syntaxErrMu sync.Mutex
@@ -986,7 +987,10 @@ func buildInvocation(inv Invocation, plan *initialBuildPlan) (result []Package, 
 	altCfg := runtimePackageConfig(cfg, env.LLGoRuntimeDir())
 	// The runtime submodule may otherwise select a different toolchain from its go.mod.
 	altCfg.Env = withResolvedGoToolchain(altCfg.Env, sourcePatchGoVersion)
-	altPrefetchCh := startPrefetchAltMetadata(dedup, &altCfg, prefetchAltPkgPaths(conf, llvmgen.PkgRuntime))
+	var altPrefetchCh chan altMetadataPrefetchResult
+	if conf.parallelism() > 1 {
+		altPrefetchCh = startPrefetchAltMetadata(dedup, &altCfg, prefetchAltPkgPaths(conf, llvmgen.PkgRuntime))
+	}
 	defer func() {
 		if altPrefetchCh != nil {
 			<-altPrefetchCh
@@ -1522,6 +1526,7 @@ func executeInitialPackageLink(ctx *context, link *initialPackageLink, verbose, 
 		})
 	}
 	linkCtx := newLinkExecutionContext(ctx, plan)
+	linkCtx.linkSpan = linkSpan
 	err := func() error {
 		defer linkSpan.done()
 		if needsWasmFinalization(link.conf) {
@@ -2072,6 +2077,7 @@ type context struct {
 	effectiveLinkArgs []string
 
 	buildTrace *buildTracer
+	linkSpan   *buildTraceSpan // owned by this root during final linking
 
 	wasmProgramUseOnce sync.Once
 	wasmProgramUse     *wasmProgramUse
@@ -2446,7 +2452,7 @@ func executePackageBuild(ctx *context, task *packageBuildTask, verbose bool) err
 		(ctx.mode == ModeBuild || ctx.mode == ModeTest && len(ctx.initial) == 1) {
 		return nil
 	}
-	if err := buildPkg(ctx, aPkg, verbose); err != nil {
+	if err := buildPkg(ctx, task, verbose); err != nil {
 		return err
 	}
 	if task.needsRuntimeSignals() && aPkg.LPkg != nil && aPkg.frontendOpaque == nil {
@@ -3294,11 +3300,14 @@ func linkObjFiles(ctx *context, app string, objFiles, linkArgs []string, verbose
 	if needsWasmFinalization(ctx.buildConf) {
 		ctx.effectiveLinkArgs = cmd.LinkArguments(buildArgs...)
 	}
-	if err := cmd.Link(buildArgs...); err != nil {
+	driverSpan := ctx.linkSpan.startLinkerDriver(linkOutput)
+	linkErr := cmd.Link(buildArgs...)
+	driverSpan.done()
+	if linkErr != nil {
 		if len(ltoObjectArgs) != 0 {
 			_ = os.RemoveAll(filepath.Dir(ltoObjectArgs[len(ltoObjectArgs)-1]))
 		}
-		return err
+		return linkErr
 	}
 	if !moveExactWindowsOutput {
 		return nil
@@ -3699,11 +3708,14 @@ func is32Bits(goarch string) bool {
 	return goarch == "386" || goarch == "arm" || goarch == "mips" || goarch == "wasm"
 }
 
-func buildPkg(ctx *context, aPkg *aPackage, verbose bool) error {
+func buildPkg(ctx *context, task *packageBuildTask, verbose bool) error {
+	aPkg := task.pkg
 	externs, err := preparePackageModule(ctx, aPkg, verbose)
+	task.trace.setArg("llvm_module_prepared", aPkg.LPkg != nil)
 	if err != nil || aPkg.CacheHit || aPkg.LPkg == nil {
 		return err
 	}
+	task.trace.setArg("llvm_codegen_started", true)
 	return compilePackageModule(ctx, aPkg, externs, verbose)
 }
 

@@ -186,6 +186,16 @@ func (t *buildTracer) flowFromSSA(pkgID string, to *buildTraceSpan) {
 	t.flow(from, to)
 }
 
+// A final link can invoke the driver again after pruning PCLN records.
+// Each call runs synchronously on the root link's already occupied lane.
+func (s *buildTraceSpan) startLinkerDriver(output string) *buildTraceSpan {
+	if s == nil {
+		return nil
+	}
+	return &buildTraceSpan{tracer: s.tracer, name: "linker driver", cat: "llgo.linker", lane: s.lane,
+		start: time.Now(), args: map[string]any{"output": output, "package": s.args["package"]}}
+}
+
 func (s *buildTraceSpan) setArg(name string, value any) {
 	if s == nil {
 		return

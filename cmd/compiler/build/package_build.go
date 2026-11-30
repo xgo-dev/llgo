@@ -43,6 +43,7 @@ type packageLinkSnapshot struct {
 }
 
 type packageBuildTask struct {
+	trace           *buildTraceSpan
 	pkg             *aPackage
 	kind            int
 	kindParam       string
@@ -208,6 +209,9 @@ func tracePackageBuild(ctx *context, task *packageBuildTask, verbose, isolated, 
 	traceSpan.setArg("package_id", task.pkg.ID)
 	traceSpan.setArg("class", class)
 	traceSpan.setArg("archive_publication", !task.pkg.CacheHit)
+	traceSpan.setArg("llvm_module_prepared", false)
+	traceSpan.setArg("llvm_codegen_started", false)
+	task.trace = traceSpan
 	traceSpan.setArg("ssa_instructions", task.ssaInstructions)
 	ctx.buildTrace.flowFromSSA(task.pkg.ID, traceSpan)
 	defer traceSpan.done()
@@ -347,7 +351,7 @@ func (ctx *context) executeIsolatedPackage(task *packageBuildTask, verbose bool)
 	}()
 	backendCtx := ctx.newBackendTask(session)
 
-	if err := buildPkg(backendCtx, task.pkg, verbose); err != nil {
+	if err := buildPkg(backendCtx, task, verbose); err != nil {
 		return err
 	}
 	if task.pkg.LPkg == nil {

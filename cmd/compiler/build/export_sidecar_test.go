@@ -231,7 +231,24 @@ func main() {
 	events := buildAndRun("v2:DEP-42")
 
 	var skippedParse, typeExports, typesExportData, skippedSSA int
+	compiledMain, reusedDep, driverCalls := 0, 0, 0
 	for _, e := range events {
+		if e.Name == "linker driver" && e.Args["package"] == "example.com/m1inc" && e.Duration > 0 {
+			driverCalls++
+		}
+		if e.Args["stage"] == "backend+publish" {
+			switch e.Args["package_id"] {
+			case "example.com/m1inc/dep":
+				if e.Args["llvm_module_prepared"] != false || e.Args["llvm_codegen_started"] != false {
+					t.Fatalf("unchanged dependency ran LLVM: %v", e.Args)
+				}
+				reusedDep++
+			case "example.com/m1inc":
+				if e.Args["llvm_module_prepared"] == true && e.Args["llvm_codegen_started"] == true {
+					compiledMain++
+				}
+			}
+		}
 		if e.Name == "certify frontend exports" {
 			registered, _ := e.Args["registered_ssa_packages"].(float64)
 			built, _ := e.Args["built_ssa_packages"].(float64)
@@ -256,6 +273,9 @@ func main() {
 				t.Fatalf("incremental build unexpectedly reconstructed SSA for unchanged dep %s", id)
 			}
 		}
+	}
+	if compiledMain != 1 || reusedDep != 1 || driverCalls == 0 {
+		t.Fatalf("main LLVM compilations = %d, reused dependency archives = %d, linker calls = %d", compiledMain, reusedDep, driverCalls)
 	}
 	if skippedParse == 0 || typeExports == 0 || typesExportData == 0 || skippedSSA == 0 {
 		t.Fatalf("expected M1 cache hits after editing main.go, got skipped_parse=%d type_exports=%d types_exportdata=%d skipped_ssa=%d (llgotypes_files=%d)",

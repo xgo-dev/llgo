@@ -176,7 +176,8 @@ reference implementation.
 
 A normal native build loads the application's module and LLGo's runtime module
 in their respective working directories. The driver prefetches runtime metadata
-while loading the application. Both graphs use the same per-build type context.
+while loading the application when parallelism permits. With `-p=1` it loads
+the runtime graph on demand. Both graphs use the same per-build type context.
 Upstream x/tools supplies package discovery. The production SSA builder is
 `github.com/xgo-dev/llgo/ssa`, derived from x/tools. The compiler calls this
 builder once for each selected package in the attempt.
@@ -196,8 +197,12 @@ templates remain a separate milestone. `-debug-trace` reports
 `skipped_parse` and `skipped_ssa` at certification. `packages` counts logical
 packages. `registered_ssa_packages` and `built_ssa_packages` count actual SSA
 package objects, including distinct alternate implementations. SSA worker events
-identify which packages ran the builder. Compare with a separate untraced
-wall-clock run and verify the edited executable.
+identify which packages ran the builder. A `backend+publish` event also occurs
+for a reused archive. Its `llvm_module_prepared` and `llvm_codegen_started`
+fields distinguish LLVM frontend reconstruction and actual package codegen.
+Count these by package ID within a logical build, keeping test variants
+distinct and including any retries. Verify the executable from each edit.
+Record separate untraced runs for end-to-end timing.
 
 ### Remaining migration and performance work
 
@@ -207,13 +212,16 @@ wall-clock run and verify the edited executable.
   byte initializers. String concatenation fusion in `cl` also affects which
   intermediate values need GC roots. Moving either decision requires matching
   initializer ordering, debug uses and root publication across intervening calls.
-- **Package discovery.** The user and runtime module can have different
-  workspaces, replacements, flags and overlays. Measure each metadata load
-  separately. Patch-introduced imports missing from a graph currently issue
-  individual metadata queries in `loadLLGoFileImports`. Collect missing imports
-  for one compatible load configuration per round, retaining test variant IDs
-  and the identity of dependencies already in the graph. Reuse across builds
-  would also require invalidating newly eligible files in scanned directories.
+- **Package discovery and parallelism.** User and runtime modules can have
+  different workspaces, replacements, flags and overlays. Within one graph
+  load, the driver batches missing patch imports per discovery round, interns
+  the returned packages by ID and reuses already parsed patch import lists.
+  LLGo uses the configured package parallelism for type checking ready packages,
+  reading frontend records, hashing local inputs, building selected SSA bodies
+  and isolated lowering. The record loader reserves one worker for type indexing
+  when possible. These bounds apply per build; external Go commands have their
+  own scheduling. Cross-build discovery caching also needs invalidation for new
+  files in previously scanned directories, embeds and workspace selection.
 - **Frontend exports.** A certified archive can need source types while reusing
   all its compiled bodies. The root-scoped hint records the dependency input key
   after observing this on a retry. A changed input expires the hint. Measure
@@ -228,6 +236,51 @@ wall-clock run and verify the edited executable.
   in timings. Once most dependency SSA builds are skipped, another frontend hit
   cannot remove these costs. Key any reusable link inputs by the selected
   archive set, target, link flags and metadata mode.
+
+### Measuring the remaining work before and during linking
+
+For an ordinary native executable, test both a no-op rebuild and an edit to
+main. Count metadata driver calls, source loads, SSA builds, LLVM package
+codegen and archive publication by package ID and effective configuration.
+A diamond import should produce one dependency archive. Changing target,
+patches, tools, C headers, inline inputs or generic instances may require new
+work. Independent compiler processes can currently compute the same missing
+artifact before either publishes it. Immutable publication protects the result;
+cross-process duplicate suppression needs coordination keyed by the action,
+a second cache check after acquiring ownership, and recovery from a dead builder.
+
+The entry object is generated separately from package archives. Its inputs
+include initialization order, ABI and export wrappers, runtime and PCLN
+records, target and debugger options. A future entry cache must validate those
+inputs and account for the auxiliary IR needed for embedded PCLN finalization.
+Caching an unchanged final executable also requires validating ordered linker
+inputs, external libraries and SDK resolution, flags and linker identity, and
+restoring the selected debug/PCLN artifacts together.
+
+A root's `link` span includes finalization. Within it, each `linker driver`
+event times one invocation of the external linker driver, including a second
+invocation when required by embedded PCLN pruning. Compare driver times,
+entry generation, and time left in finalization separately.
+
+LLGo defaults to LTO off. With `-lto=thin` it can pass an explicit cache
+directory to the linker. For example, on macOS with LLVM 22 LLD:
+
+```sh
+llgo build -Os -lto=thin -ldflags='-extldflags=-Wl,-cache_path_lto,/tmp/llgo-thin-cache' .
+```
+
+This reuses ThinLTO backend objects. The linker still selects symbols, lays
+out sections and writes the image. ELF LLD and wasm-ld accept
+`--thinlto-cache-dir=<dir>`; COFF lld-link accepts `/lldltocache:<dir>`.
+Full LTO requires whole-program optimization. For non-LTO edits, measure
+entry reuse and final link work separately from ThinLTO. LLD 22's COFF
+`/incremental` preserves an unchanged import library. Microsoft's link.exe
+supports a different incremental PE workflow using an .ilk database and stable
+outputs, which needs a separate Windows toolchain test.
+
+- [LLVM ThinLTO caching](https://clang.llvm.org/docs/ThinLTO.html#incremental)
+- [LLVM 22 COFF linker options](https://github.com/llvm/llvm-project/blob/llvmorg-22.1.8/lld/COFF/Options.td#L215-L217)
+- [Microsoft incremental linking](https://learn.microsoft.com/en-us/cpp/build/reference/incremental-link-incrementally?view=msvc-170)
 
 ## Staged Delivery & Acceptance Gates (M0 → M3)
 
