@@ -1,10 +1,12 @@
 # Upstream archsimd compatibility gate
 
-`bash dev/test_upstream_archsimd.sh` builds and runs selected Go 1.27.0
-`GOROOT/src/simd/archsimd/internal/simd_test` cases with both Go and LLGo O2.
-The generated upstream tests, helpers and assertions remain unchanged in GOROOT.
-`LLGO` selects the compiler and `LLGO_SIMD_ARTIFACT_DIR` retains the test binary
-and the expected/actual case lists. The native SIMD CI step invokes this gate.
+The native SIMD CI step runs `bash dev/test_upstream_archsimd.sh` with Go
+1.27.0 and LLGo O2. It reads the instruction tests and their helpers from
+`GOROOT/src/simd/archsimd/internal/simd_test`. On amd64 it also runs the
+top-level `simd/archsimd` package tests from the same GOROOT.
+`LLGO` selects the compiler. Set `LLGO_SIMD_ARTIFACT_DIR` to retain the
+binaries, expected and actual case lists, and the top-level package logs
+and per-test results used to compare the two compilers.
 A removed or renamed selected case fails the list comparison instead of silently
 reducing coverage. An amd64 host without AVX reports the upstream package's skip.
 
@@ -31,8 +33,8 @@ The compiler declaration tests
 independently check the bodyless intrinsics for AMD64, ARM64 and Wasm.
 
 The SDE runner preserves caller-supplied CPU overrides in `GODEBUG` and
-requests `simd=512`. Its full-profile checks require all 184 cases to pass
-and portable SIMD to select 512 bits. Overrides that remove a required
+requests `simd=512`. Its full-profile checks require all 184 instruction tests and
+seven package tests to pass, and portable SIMD to select 512 bits. Overrides that remove a required
 feature can therefore fail qualification. Set `SDE_TIMEOUT` to change the
 per-binary test timeout (default `60m`).
 

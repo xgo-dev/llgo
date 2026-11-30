@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 
-# Run the qualified upstream instruction tests without copying generated tests
-# or their internal helpers out of GOROOT. See dev/simd/README.md.
+# Run the upstream instruction suite and amd64 package tests from GOROOT.
+# See dev/simd/README.md for the qualified cases and CPU requirements.
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 : "${LLGO:=llgo}"
