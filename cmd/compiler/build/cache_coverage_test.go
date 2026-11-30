@@ -14,6 +14,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 
@@ -1391,5 +1392,26 @@ func TestFrontendPredictsSourcesForMatchingLocalEdits(t *testing.T) {
 	third := load("third edit")
 	if !third.forceSource["lib/format"] || !third.forceSource["lib/parse"] {
 		t.Fatal("later retry lost a previously discovered source requirement")
+	}
+}
+
+func TestFirstEditSourceHintsFollowReverseImports(t *testing.T) {
+	pkg := func(id string, deps ...*packages.Package) *packages.Package {
+		p := &packages.Package{ID: id, Imports: make(map[string]*packages.Package)}
+		for _, d := range deps {
+			p.Imports[d.ID] = d
+		}
+		return p
+	}
+	dep, body, generic, unrelated := pkg("dep"), pkg("inline"), pkg("generic"), pkg("other")
+	consumer := pkg("consumer", dep, body, generic)
+	other := pkg("otherConsumer", unrelated)
+	root := pkg("root", consumer, other)
+	l := &frontendTypeLoader{bodyHints: frontendBodyHints{
+		Consumers:     map[string][]string{"consumer": {"inline", "removed"}, "otherConsumer": {"other"}},
+		GenericOwners: []string{"generic", "removed"},
+	}}
+	if got := l.firstEditSources([]*packages.Package{root}, []string{"dep"}); !slices.Equal(got, []string{"generic", "inline"}) {
+		t.Fatal(got)
 	}
 }

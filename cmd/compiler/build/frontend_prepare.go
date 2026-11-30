@@ -764,11 +764,16 @@ func (f *frontendCache) rootInlineSourcePackages() []string {
 		}
 		targets := make(map[*ssa.Function]*ssa.Function)
 		active := make(map[*ssa.Function]bool)
+		var scanned map[*ssa.Function]int
 		var visit func(*ssa.Function, int)
 		visit = func(fn *ssa.Function, level int) {
 			if fn == nil || active[fn] || level > depth {
 				return
 			}
+			if prior, ok := scanned[fn]; ok && prior <= level {
+				return
+			}
+			scanned[fn] = level
 			active[fn] = true
 			defer delete(active, fn)
 			for _, block := range fn.Blocks {
@@ -795,22 +800,67 @@ func (f *frontendCache) rootInlineSourcePackages() []string {
 				}
 			}
 		}
-		for _, fn := range f.functions {
+		// Keep the producer list for local consumers as well as the initial
+		// packages. It is an admission hint only: every archive is still
+		// validated against the actual source and dependency graph.
+		if f.loader.bodyHints.Consumers == nil {
+			f.loader.bodyHints.Consumers = make(map[string][]string)
+		}
+		perOwner := make(map[Package]map[string]bool)
+		perOwnerScans := make(map[Package]map[*ssa.Function]int)
+		rootScan := make(map[*ssa.Function]int)
+		rootNeeds := needed
+		record := func(fn *ssa.Function) {
 			owner := f.owners[f.functionPackage(fn)]
-			if owner != nil && roots[owner] && len(fn.Blocks) > 0 {
-				visit(fn, 0)
+			if owner == nil || len(fn.Blocks) == 0 {
+				return
 			}
+			if roots[owner] {
+				needed, scanned = rootNeeds, rootScan
+			} else {
+				if _, local := f.loader.localInputs[owner.ID]; !local {
+					return
+				}
+				scanned = perOwnerScans[owner]
+				needed = perOwner[owner]
+				if needed == nil {
+					needed = make(map[string]bool)
+					perOwner[owner] = needed
+					scanned = make(map[*ssa.Function]int)
+					perOwnerScans[owner] = scanned
+				}
+			}
+			visit(fn, 0)
+		}
+		for _, fn := range f.functions {
+			record(fn)
 		}
 		for fn := range f.instances {
-			if len(fn.Blocks) == 0 {
-				continue
+			record(fn)
+		}
+		for owner, ids := range perOwner {
+			for _, old := range f.loader.bodyHints.Consumers[owner.ID] {
+				ids[old] = true
 			}
-			owner := f.owners[f.functionPackage(fn)]
-			if owner != nil && roots[owner] {
-				visit(fn, 0)
-			}
+			delete(ids, owner.ID)
+			f.loader.bodyHints.Consumers[owner.ID] = sortedBodyOwners(ids)
+		}
+		needed = rootNeeds
+	}
+	generics := make(map[string]bool)
+	for _, id := range f.loader.bodyHints.GenericOwners {
+		generics[id] = true
+	}
+	for fn := range f.instances {
+		if owner := f.owners[f.functionPackage(fn)]; owner != nil && f.loader.eligible(owner.Package) {
+			generics[owner.ID] = true
 		}
 	}
+	f.loader.bodyHints.GenericOwners = sortedBodyOwners(generics)
+	return sortedBodyOwners(needed)
+}
+
+func sortedBodyOwners(needed map[string]bool) []string {
 	out := make([]string, 0, len(needed))
 	for id := range needed {
 		out = append(out, id)

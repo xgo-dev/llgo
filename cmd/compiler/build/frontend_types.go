@@ -43,7 +43,13 @@ type frontendTypeExport struct {
 	Package                  *frontcache.PackageExport `json:",omitempty"`
 }
 
+type frontendBodyHints struct {
+	Consumers     map[string][]string `json:",omitempty"`
+	GenericOwners []string            `json:",omitempty"`
+}
+
 type frontendInlineHint struct {
+	BodyHints    frontendBodyHints `json:",omitempty"`
 	LocalInputs  map[string]string `json:",omitempty"`
 	PatchImports []string          `json:",omitempty"`
 	Version      int
@@ -66,6 +72,7 @@ func (l *coldFrontendLease) release() {
 }
 
 type frontendTypeLoader struct {
+	bodyHints      frontendBodyHints
 	coldLease      *coldFrontendLease
 	mu             sync.RWMutex
 	ctx            *context
@@ -126,6 +133,7 @@ func newFrontendTypeLoader(ctx *context, patterns []string) *frontendTypeLoader 
 	hintInput := ns + "|dir=" + dir + "|patterns=" + strings.Join(sortedPatterns, ",")
 	l.inlineHintKey = frontendDigest([]byte(hintInput))
 	hint := l.loadInlineHint()
+	l.bodyHints = hint.BodyHints
 	l.localInputs = hint.LocalInputs
 	l.sourceInputs = hint.SourceInputs
 	l.patchImports = hint.PatchImports
@@ -244,8 +252,7 @@ func (l *frontendTypeLoader) prepareEditHint(roots []*packages.Package) {
 	l.editHintPath = filepath.Join(l.cacheManager().root, "frontend", "edit-"+frontendDigest(append(raw, l.inlineHintKey...))+".json")
 	data, err := os.ReadFile(l.editHintPath)
 	if err != nil || json.Unmarshal(data, &l.predicted) != nil {
-		l.predicted = nil
-		return
+		l.predicted = l.firstEditSources(roots, changed)
 	}
 	if l.forceSource == nil {
 		l.forceSource = make(map[string]bool)
@@ -253,6 +260,41 @@ func (l *frontendTypeLoader) prepareEditHint(roots []*packages.Package) {
 	for _, id := range l.predicted {
 		l.forceSource[id] = true
 	}
+}
+
+// On the first edit to a dependency, expand the compiler inputs of local
+// reverse importers observed in the last successful build. Restrict speculative
+// loads to packages reachable now. An exact edit hint supersedes this estimate.
+func (l *frontendTypeLoader) firstEditSources(roots []*packages.Package, changed []string) []string {
+	affected := make(map[string]bool)
+	for _, id := range changed {
+		affected[id] = true
+	}
+	available := make(map[string]bool)
+	needed := make(map[string]bool)
+	packages.Visit(roots, nil, func(p *packages.Package) {
+		available[p.ID] = true
+		for _, dep := range p.Imports {
+			if affected[dep.ID] {
+				affected[p.ID] = true
+				break
+			}
+		}
+		if affected[p.ID] {
+			for _, id := range l.bodyHints.Consumers[p.ID] {
+				needed[id] = true
+			}
+		}
+	})
+	for _, id := range l.bodyHints.GenericOwners {
+		needed[id] = true
+	}
+	for id := range needed {
+		if !available[id] {
+			delete(needed, id)
+		}
+	}
+	return sortedBodyOwners(needed)
 }
 
 // A warm build can satisfy a body request from source already loaded for
@@ -274,6 +316,7 @@ func (l *frontendTypeLoader) storeInlineHint(pkgIDs []string, sourceInputs map[s
 	sorted := append([]string(nil), pkgIDs...)
 	sort.Strings(sorted)
 	data, err := json.Marshal(frontendInlineHint{
+		BodyHints:    l.bodyHints,
 		LocalInputs:  l.localInputs,
 		Version:      frontendExportVersion,
 		Packages:     sorted,
