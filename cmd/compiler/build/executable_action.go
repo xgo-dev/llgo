@@ -12,7 +12,6 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
-	"slices"
 	"strings"
 
 	"github.com/xgo-dev/llgo/cmd/compiler/cl"
@@ -33,16 +32,16 @@ type executableReceipt struct {
 }
 
 type executableAction struct {
-	key, path, output string
-	lock              *os.File
-	record            *executableReceipt
+	key, path, output, staged string
+	lock                      *os.File
+	record                    *executableReceipt
 }
 
 func (c *context) newExecutableAction(mode ssa.BuilderMode) *executableAction {
 	cfg := c.buildConf
 	if runtime.GOOS != "darwin" || cfg.Goos != "darwin" || cfg.Target != "" || cfg.Goarch != runtime.GOARCH ||
 		c.mode != ModeBuild || cfg.BuildMode != BuildModeExe || len(c.initial) != 1 || c.initial[0].Name != "main" ||
-		!c.cacheNativeLinkInputs() || cfg.OutFile == "" || cfg.ModuleHook != nil || cfg.TestPythonPackage != nil ||
+		!c.cacheNativeLinkInputs() || cfg.ModuleHook != nil || cfg.TestPythonPackage != nil ||
 		cfg.Coverage != nil || cfg.CollectPackageMeta || cfg.SizeReport || cfg.PrintPackages || cfg.GenLL || cfg.CheckLinkArgs ||
 		cfg.EscapeDiagnostics != 0 || cfg.DependencyEscapeDiagnostics != 0 || cfg.ltoEnabled() ||
 		cfg.PCLNMode == PCLNExternal || cfg.DebugArtifactMode == DebugArtifactExternal || cfg.LinkOptions != (LinkOptions{}) {
@@ -75,15 +74,14 @@ func (c *context) newExecutableAction(mode ssa.BuilderMode) *executableAction {
 	}
 	options := *cfg
 	options.BuildTrace, options.Verbose, options.PrintCommands = "", false, false
-	env := slices.Clone(c.commands.environ)
-	slices.Sort(env)
+	env := c.commands.environ
 	// Hook fields cannot be marshaled even when nil. Only the hook-free CLI
 	// path reaches this point.
 	settings := struct {
 		*Config
 		ModuleHook, TestPythonPackage bool
 	}{Config: &options}
-	buf, err := json.Marshal([]any{"darwin-exe-v1", graph, settings, libs, env, c.commands.dir, c.defaultGODEBUG, c.crossCompile.Toolchain})
+	buf, err := json.Marshal([]any{"darwin-exe-v2", graph, settings, libs, env, c.commands.dir, c.defaultGODEBUG, c.crossCompile.Toolchain})
 	if err != nil {
 		return nil
 	}
@@ -293,7 +291,7 @@ func (a *executableAction) track(c *context, cmd *clang.Cmd, args, hidden []stri
 		if len(hidden) > 0 {
 			skip = hidden[len(hidden)-1]
 		}
-		files, missing, ok := machOLinkInputs(raw, skip, a.output)
+		files, missing, ok := machOLinkInputs(raw, skip, a.staged)
 		if !ok {
 			return
 		}
@@ -371,23 +369,43 @@ func machOLinkInputs(raw []byte, hidden, output string) (files, missing []string
 	return files, missing, version && sawOutput && len(files) > 0
 }
 
-func (a *executableAction) publish() {
-	if a.record == nil {
-		return
+// Build and postprocess the binary under its normal basename in a private
+// sibling directory. Even a concurrent writer using a different cache cannot
+// cause its bytes to be certified as the result of this invocation.
+func (a *executableAction) stage() bool {
+	if info, err := os.Lstat(a.output); err != nil && !os.IsNotExist(err) || err == nil && !info.Mode().IsRegular() {
+		return false
 	}
-	hash, err := digestFile(a.output)
+	for _, p := range []string{pclnSidecarPath(a.output), dwarfSidecarPath(a.output)} {
+		if _, err := os.Lstat(p); !os.IsNotExist(err) {
+			return false // Let ordinary finalization clean up stale sidecars.
+		}
+	}
+	dir, err := os.MkdirTemp(filepath.Dir(a.output), ".llgo-output-*")
 	if err != nil {
-		return
+		return false
 	}
-	st, err := os.Lstat(a.output)
-	if err != nil || !st.Mode().IsRegular() {
-		return
+	a.staged = filepath.Join(dir, filepath.Base(a.output))
+	return true
+}
+
+func (a *executableAction) publish() error {
+	if a.record != nil {
+		hash, err := digestFile(a.staged)
+		st, statErr := os.Lstat(a.staged)
+		if err == nil && statErr == nil && st.Mode().IsRegular() {
+			a.record.OutputHash, a.record.OutputMode = hash, st.Mode().Perm()
+		}
 	}
-	a.record.OutputMode = st.Mode().Perm()
-	a.record.OutputHash = hash
-	if raw, err := json.Marshal(a.record); err == nil {
-		_ = writeManifest(a.path, string(raw))
+	if err := os.Rename(a.staged, a.output); err != nil {
+		return err
 	}
+	if a.record != nil && a.record.OutputHash != "" {
+		if raw, err := json.Marshal(a.record); err == nil {
+			_ = writeManifest(a.path, string(raw))
+		}
+	}
+	return nil
 }
 
 // LLVM's Darwin compiler-rt archive is a universal binary containing a

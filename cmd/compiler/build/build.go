@@ -1416,9 +1416,6 @@ func buildInvocation(inv Invocation, plan *initialBuildPlan) (result []Package, 
 		mockable.Exit(1)
 	}
 
-	if len(linkErrs) == 0 && ctx.executableAction != nil {
-		ctx.executableAction.publish()
-	}
 	return allPkgs, errors.Join(linkErrs...)
 }
 
@@ -1453,6 +1450,15 @@ func linkInitialPackage(ctx *context, pkg *packages.Package, allPkgs []*aPackage
 		return nil, err
 	}
 	ctx.releaseSingleExecutableBackend()
+	if a := ctx.executableAction; a != nil && a.output == link.outFmts.Out && a.stage() {
+		defer os.RemoveAll(filepath.Dir(a.staged))
+		link.plan.outputPath, link.outFmts.Out = a.staged, a.staged
+		result, err := executeInitialPackageLink(ctx, link, verbose, false)
+		if err == nil {
+			err = a.publish()
+		}
+		return result, err
+	}
 	return executeInitialPackageLink(ctx, link, verbose, false)
 }
 
@@ -3393,7 +3399,7 @@ func linkObjFiles(ctx *context, app string, objFiles, linkArgs []string, verbose
 	if needsWasmFinalization(ctx.buildConf) {
 		ctx.effectiveLinkArgs = cmd.LinkArguments(buildArgs...)
 	}
-	if action := ctx.executableAction; action != nil && action.output == linkOutput {
+	if action := ctx.executableAction; action != nil && action.staged == linkOutput {
 		if flags, finish := action.track(ctx, cmd, buildArgs, hiddenGlobalArgs); finish != nil {
 			buildArgs = append(buildArgs, flags...)
 			defer finish()
