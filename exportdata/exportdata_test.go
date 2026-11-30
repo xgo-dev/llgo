@@ -107,9 +107,17 @@ func TestWriteReadDeterministicAndImporter(t *testing.T) {
 	}
 
 	imports := map[string]*types.Package{dep.Path(): dep}
-	got, err := exportdata.Read(bytes.NewReader(buf1.Bytes()), fset, imports, pkg.Path())
+	backing := buf1.Bytes()
+	got, err := exportdata.Read(&buf1, fset, imports, pkg.Path())
 	if err != nil {
 		t.Fatalf("Read: %v", err)
+	}
+	if buf1.Len() != 0 {
+		t.Fatal("Read did not consume the buffer")
+	}
+	// The caller may overwrite the input immediately after decoding.
+	for i := range backing {
+		backing[i] = 0
 	}
 	if got.Path() != pkg.Path() || got.Name() != pkg.Name() || !got.Complete() {
 		t.Fatalf("decoded package header mismatch: %v", got)
@@ -469,5 +477,48 @@ func TestWriteReadBundleAndErrors(t *testing.T) {
 		if _, err := exportdata.ReadBundle(bytes.NewReader(bundleBytes[:cut]), fset, nil); err == nil {
 			t.Fatalf("ReadBundle succeeded on truncated bundle at offset %d/%d", cut, len(bundleBytes))
 		}
+	}
+}
+
+func TestEmbeddedInterfacesSurviveExportAndSourceImport(t *testing.T) {
+	fset := token.NewFileSet()
+	const src = `package api
+type A interface { Child() B }
+type B interface { A; Leaf() }
+type First interface { Z }
+type Z interface { Mark() }
+`
+	file, err := parser.ParseFile(fset, "api.go", src, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pkg, err := new(types.Config).Check("example.org/api", fset, []*ast.File{file}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var data bytes.Buffer
+	if err := exportdata.Write(&data, fset, pkg); err != nil {
+		t.Fatal(err)
+	}
+	imports := make(map[string]*types.Package)
+	decoded, err := exportdata.Read(&data, fset, imports, pkg.Path())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, count := range map[string]int{"B": 2, "First": 1} {
+		iface := decoded.Scope().Lookup(name).Type().Underlying().(*types.Interface)
+		if !iface.IsMethodSet() || iface.NumMethods() != count {
+			t.Errorf("%s after Read: ordinary interface=%v methods=%d, want %d", name, iface.IsMethodSet(), iface.NumMethods(), count)
+		}
+	}
+	user, err := parser.ParseFile(fset, "user.go", `package user
+import "example.org/api"
+func use(b api.B, f api.First) { b.Child().Leaf(); f.Mark() }`, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := types.Config{Importer: exportdata.NewImporter(fset, imports)}
+	if _, err := cfg.Check("user", fset, []*ast.File{user}, nil); err != nil {
+		t.Fatal(err)
 	}
 }

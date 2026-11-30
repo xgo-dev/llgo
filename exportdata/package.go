@@ -929,9 +929,10 @@ func (b *bundleState) registerAlias(owner *types.Package, name string, a *types.
 }
 
 type pkgReader struct {
-	dec     *decoder
-	imports map[string]*types.Package
-	bundle  *bundleState
+	interfaces []*types.Interface // embeddings may reference named shells still being decoded
+	dec        *decoder
+	imports    map[string]*types.Package
+	bundle     *bundleState
 
 	path      string
 	name      string
@@ -1408,6 +1409,9 @@ func (r *pkgReader) decodeBody() error {
 		}
 	}
 
+	for _, iface := range r.interfaces {
+		iface.Complete()
+	}
 	if r.complete {
 		pkg.MarkComplete()
 	}
@@ -1949,7 +1953,8 @@ func (r *pkgReader) readType() (types.Type, error) {
 			}
 			embs[i] = e
 		}
-		iface := types.NewInterfaceType(methods, embs).Complete()
+		iface := types.NewInterfaceType(methods, embs)
+		r.interfaces = append(r.interfaces, iface)
 		if implicit {
 			iface.MarkImplicit()
 		}

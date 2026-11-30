@@ -249,15 +249,19 @@ func (d *decoder) readBytes() ([]byte, error) {
 	if n == 0 {
 		return nil, nil
 	}
-	out := make([]byte, n)
-	copy(out, d.data[d.pos:d.pos+int(n)])
+	// Nested decoders finish before Read or ReadBundle returns. Restrict
+	// capacity so the next length-prefixed body cannot be overwritten.
+	start := d.pos
 	d.pos += int(n)
-	return out, nil
+	return d.data[start:d.pos:d.pos], nil
 }
 
 func readAll(r io.Reader) ([]byte, error) {
 	if r == nil {
 		return nil, errCorrupt
+	}
+	if buf, ok := r.(*bytes.Buffer); ok {
+		return buf.Next(buf.Len()), nil
 	}
 	return io.ReadAll(r)
 }

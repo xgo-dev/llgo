@@ -132,5 +132,5 @@ func (c *context) readPackageTypesSidecar(path, pkgPath string, imports map[stri
 	if c.progSSA != nil {
 		fset = c.progSSA.Fset
 	}
-	return exportdata.Read(bytes.NewReader(raw), fset, imports, pkgPath)
+	return exportdata.Read(bytes.NewBuffer(raw), fset, imports, pkgPath)
 }

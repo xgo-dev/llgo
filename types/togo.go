@@ -75,7 +75,9 @@ func (c *Context) toGoPackage(pkg *Package) *gotypes.Package {
 		return gp
 	}
 	conv := c.newToGoConverterLocked(goCtx)
-	return conv.pkg(pkg)
+	gp := conv.pkg(pkg)
+	conv.completeInterfaces()
+	return gp
 }
 
 // packageScopeNeedsSyncLocked reports whether pkg.Scope() contains any object
@@ -116,6 +118,7 @@ func (c *Context) syncPackageScopeToGoLocked(pkg *Package) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	conv := c.newToGoConverterLocked(goCtx)
+	defer conv.completeInterfaces()
 	conv.pkgs[pkg] = pkg.goPkg
 	for _, obj := range missing {
 		if _, ok := obj.(*TypeName); ok {
@@ -217,13 +220,22 @@ func (c *Context) absorbContextLocked(src *Context) {
 	}
 }
 
+// A method result can reference a second interface which embeds the first.
+// Complete type sets after every reachable Named has its underlying type.
+func (g *toGoConverter) completeInterfaces() {
+	for _, iface := range g.interfaces {
+		iface.Complete()
+	}
+}
+
 type toGoConverter struct {
-	ctx     *Context
-	goCtx   *gotypes.Context
-	pkgs    map[*Package]*gotypes.Package
-	types   map[Type]gotypes.Type
-	objs    map[Object]gotypes.Object
-	tparams map[*TypeParam]*gotypes.TypeParam
+	interfaces []*gotypes.Interface
+	ctx        *Context
+	goCtx      *gotypes.Context
+	pkgs       map[*Package]*gotypes.Package
+	types      map[Type]gotypes.Type
+	objs       map[Object]gotypes.Object
+	tparams    map[*TypeParam]*gotypes.TypeParam
 }
 
 func (g *toGoConverter) pkg(p *Package) *gotypes.Package {
@@ -599,7 +611,10 @@ func (g *toGoConverter) typ(t Type) gotypes.Type {
 			embs[i] = g.typ(e)
 		}
 		gt := gotypes.NewInterfaceType(methods, embs)
-		gt.Complete()
+		if u.implicit {
+			gt.MarkImplicit()
+		}
+		g.interfaces = append(g.interfaces, gt)
 		g.bindType(u, gt)
 		return gt
 
