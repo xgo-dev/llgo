@@ -19,7 +19,7 @@ import ci_policy
 WORKFLOWS = Path(__file__).resolve().parents[1] / "workflows"
 PREPARE = "./.github/workflows/ci-prepare.yml"
 CODE_WORKFLOWS = {
-    "llgo.yml": 24, "go.yml": 7, "targets.yml": 2, "build-cache.yml": 4,
+    "llgo.yml": 24, "go.yml": 9, "targets.yml": 2, "build-cache.yml": 4,
     "benchmark.yml": 9, "release-build.yml": 19, "doc.yml": 6, "fmt.yml": 1,
 }
 BOOTSTRAP_RUNNER_JOBS = {
@@ -235,13 +235,10 @@ class WorkflowContractTests(unittest.TestCase):
         step = next(step for step in load("go.yml")["jobs"]["test"]["steps"]
                     if step.get("id") == "test_coverage")
         script = step["run"].replace("${{ matrix.windows_abi }}", "msvc")
-        scenarios = [("Linux", "", ""), ("Windows", "", ""),
-                     ("Windows", "C:/runner temp/runtime-overlay.json", "")]
-        scenarios += [(runner, "", suite) for runner in ("Linux", "Windows")
-                      for suite in ("main", "build", "compiler", "language")]
-        scenarios = [(runner, overlay, failure, "0") for runner, overlay, failure in scenarios]
-        scenarios += [("macOS", "", failure, "0") for failure in ("", "main", "compiler", "language")]
-        scenarios += [("macOS", "", failure, "1") for failure in ("", "build")]
+        scenarios = [("Linux", "", failure, "0") for failure in ("", "main", "build", "compiler", "language")]
+        for runner, overlay in (("macOS", ""), ("Windows", "C:/runner temp/runtime-overlay.json")):
+            scenarios += [(runner, overlay, failure, "0") for failure in ("", "main", "compiler", "language")]
+            scenarios += [(runner, overlay, failure, "1") for failure in ("", "build")]
         for runner, overlay, failure, build_only in scenarios:
             with self.subTest(runner=runner, overlay=overlay, failure=failure,
                               build_only=build_only), tempfile.TemporaryDirectory() as directory:
@@ -271,8 +268,8 @@ else:
             if time.monotonic() > deadline:
                 sys.exit('independent suites did not overlap')
             time.sleep(0.01)
-    elif os.environ['RUNNER_OS'] == 'Windows':
-        order = ['main', 'build', 'compiler', 'language']
+    elif os.environ['RUNNER_OS'] != 'Linux' and suite != 'build':
+        order = ['main', 'compiler', 'language']
         index = order.index(suite)
         if index and not (root / (order[index - 1] + '.finished')).exists():
             sys.exit('host suites did not retain serial order')
@@ -323,8 +320,7 @@ sys.exit(subprocess.call(command + ['./internal/build']))
                 if build_only == "1":
                     expected_suites = {"build"}
                 elif runner != "Linux":
-                    order = ["main", "compiler", "language"] if runner == "macOS" else [
-                        "main", "build", "compiler", "language"]
+                    order = ["main", "compiler", "language"]
                     expected_suites = set(order[:order.index(failure) + 1] if failure else order)
                 self.assertEqual(len(calls), len(expected_suites))
                 report = summary.read_text()
@@ -358,16 +354,22 @@ sys.exit(subprocess.call(command + ['./internal/build']))
     def test_go_coverage_upload_matches_each_lane(self):
         job = load("go.yml")["jobs"]["test"]
         matrix = job["strategy"]["matrix"]["include"]
-        self.assertEqual([entry["os"] for entry in matrix if entry.get("build_only") == "true"],
-                         ["macos-latest"])
+        self.assertCountEqual(
+            [(entry["os"], entry.get("windows_abi")) for entry in matrix if entry.get("build_only") == "true"],
+            [("macos-latest", None), ("windows-2022", "msvc"), ("windows-2022", "mingw")])
         steps = job["steps"]
+        windows_integration = next(step for step in steps if step.get("name") == "Validate Windows host-only integration")
+        self.assertEqual(windows_integration["if"], "runner.os == 'Windows' && !matrix.build_only")
+        windows_overlay = next(step for step in steps if step.get("id") == "windows_go_runtime")
+        self.assertEqual(windows_overlay["if"], "runner.os == 'Windows'")
         filter_step = next(step for step in steps if step.get("id") == "host_coverage")
         upload = next(step for step in steps if step.get("uses", "").startswith("codecov/codecov-action@"))
         self.assertEqual(upload["with"]["files"], "${{ steps.host_coverage.outputs.files }}")
         for runner, build_only, profiles in (
                 ("macOS", "0", ("main", "compiler")),
                 ("macOS", "1", ("build",)),
-                ("Windows", "0", ("main", "compiler", "build")),
+                ("Windows", "0", ("main", "compiler")),
+                ("Windows", "1", ("build",)),
                 ("Linux", "0", ("main", "compiler", "build"))):
             with self.subTest(runner=runner, build_only=build_only), tempfile.TemporaryDirectory() as directory:
                 root = Path(directory)
