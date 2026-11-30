@@ -51,7 +51,7 @@ type S [%d]byte
 		}
 		cfg := NewDefaultConf(ModeBuild)
 		cfg.BuildParallelism = 4
-		cfg.OutFile = filepath.Join(dir, "probe"+cfg.AppExt)
+		cfg.OutFile = filepath.Join(dir, "probe"+defaultAppExt(cfg))
 		cfg.BuildTrace = filepath.Join(t.TempDir(), "trace.json")
 		if _, err := Build(Invocation{Args: []string{"."}, Dir: dir, Config: cfg}); err != nil {
 			t.Fatal(err)

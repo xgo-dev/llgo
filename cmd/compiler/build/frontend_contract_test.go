@@ -6,12 +6,17 @@ package build
 import (
 	"encoding/json"
 	"fmt"
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"os"
 	"path/filepath"
 	"strings"
+	"testing"
 
 	"github.com/xgo-dev/llgo/cmd/compiler/optlevel"
-	"testing"
+	"github.com/xgo-dev/llgo/ssa"
+	"github.com/xgo-dev/llgo/types"
 )
 
 func TestConsumerInputsBeforeSSA(t *testing.T) {
@@ -46,7 +51,7 @@ func Escape(x *int) *int { return %s }
 		t.Helper()
 		writeFile(t, filepath.Join(dir, "leaf", "leaf.go"), src)
 		cfg := NewDefaultConf(ModeBuild)
-		cfg.OutFile = filepath.Join(dir, "probe"+cfg.AppExt)
+		cfg.OutFile = filepath.Join(dir, "probe"+defaultAppExt(cfg))
 		cfg.BuildTrace = filepath.Join(t.TempDir(), "trace.json")
 		if _, err := Build(Invocation{Args: []string{"."}, Dir: dir, Config: cfg}); err != nil {
 			t.Fatal(err)
@@ -107,7 +112,7 @@ func main(){ println(user.Value(7)) }`,
 		writeFile(t, filepath.Join(dir, "leaf", "leaf.go"), body.String())
 		cfg := NewDefaultConf(ModeBuild)
 		cfg.OptLevel = level
-		cfg.OutFile = filepath.Join(dir, "probe"+cfg.AppExt)
+		cfg.OutFile = filepath.Join(dir, "probe"+defaultAppExt(cfg))
 		cfg.BuildTrace = filepath.Join(t.TempDir(), "trace.json")
 		if _, err := Build(Invocation{Args: []string{"."}, Dir: dir, Config: cfg}); err != nil {
 			t.Fatal(err)
@@ -160,5 +165,55 @@ func TestConsumerInputsIncludeEffectiveOptLevel(t *testing.T) {
 	}
 	if key(optlevel.Unset) != key(optlevel.Os) {
 		t.Fatal("default optimization must share the explicit Os input")
+	}
+}
+
+func TestConsumerScalarBodyAndCandidateEdgeCases(t *testing.T) {
+	fset := token.NewFileSet()
+	src := `package c
+func Ok(a int) int { return ^a + 1 }
+func Loop(n int) int { s := 0; for i := 0; i < n; i++ { s += i }; return s }
+func Div(a, b int) int { return a / b }
+func Deref(p *int) int { return *p }
+func CallOther(a int) int { return Ok(a) }
+func Variadic(a ...int) int { return len(a) }
+func Closure(a int) int { f := func() int { return a }; return f() }
+`
+	file, err := parser.ParseFile(fset, "c.go", src, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	info := &types.Info{
+		Types:      make(map[ast.Expr]types.TypeAndValue),
+		Defs:       make(map[*ast.Ident]types.Object),
+		Uses:       make(map[*ast.Ident]types.Object),
+		Selections: make(map[*ast.SelectorExpr]*types.Selection),
+		Scopes:     make(map[ast.Node]*types.Scope),
+	}
+	conf := types.Config{}
+	checked, err := conf.Check("example.org/c", fset, []*ast.File{file}, info)
+	if err != nil {
+		t.Fatal(err)
+	}
+	prog := ssa.NewProgram(fset, ssaBuildMode)
+	ssaPkg := prog.CreatePackage(checked, []*ast.File{file}, info, true)
+	ssaPkg.Build()
+
+	if scalarSourceCandidate(&ast.BlockStmt{}, nil) {
+		t.Fatal("nil TypesInfo should return false")
+	}
+	if !consumerScalarSignature(ssaPkg.Func("Ok").Signature) || !consumerScalarBody(ssaPkg.Func("Ok")) {
+		t.Fatal("expected Ok to pass consumerScalarSignature and consumerScalarBody")
+	}
+	if consumerScalarSignature(ssaPkg.Func("Deref").Signature) {
+		t.Fatal("pointer param should fail consumerScalarSignature")
+	}
+	if consumerScalarSignature(ssaPkg.Func("Variadic").Signature) {
+		t.Fatal("variadic func should fail consumerScalarSignature")
+	}
+	for _, reject := range []string{"Loop", "Div", "Deref", "CallOther", "Closure"} {
+		if consumerScalarBody(ssaPkg.Func(reject)) {
+			t.Errorf("expected %s to fail consumerScalarBody", reject)
+		}
 	}
 }

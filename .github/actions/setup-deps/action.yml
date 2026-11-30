@@ -42,8 +42,13 @@ runs:
           throw "Unsupported MSVC dependencies: ${{ inputs.windows-msvc-dependencies }}"
         }
         $manifest = if ("${{ inputs.windows-msvc-dependencies }}" -eq "runtime") { ".github/windows/vcpkg-runtime" } else { ".github/windows/vcpkg" }
+        $workspaceDrive = [IO.Path]::GetPathRoot($env:GITHUB_WORKSPACE).TrimEnd('\', ':').ToLowerInvariant()
+        if (-not $workspaceDrive) {
+          $workspaceDrive = "unknown"
+        }
         "manifest=$manifest" >> $env:GITHUB_OUTPUT
         "manifest-hash=$env:VCPKG_MANIFEST_HASH" >> $env:GITHUB_OUTPUT
+        "workspace-drive=$workspaceDrive" >> $env:GITHUB_OUTPUT
         Add-Content -Encoding utf8 $env:GITHUB_ENV "LLGO_WINDOWS_ABI=${{ inputs.windows-abi }}"
         Add-Content -Encoding utf8 $env:GITHUB_ENV "LLGO_WINDOWS_ARCH=${{ inputs.windows-arch }}"
 
@@ -52,9 +57,11 @@ runs:
       uses: actions/cache@v6
       with:
         # Cache the host architecture's full LLVM archive: x64 on windows-2022
-        # and native ARM64 on windows-11-arm.
+        # and native ARM64 on windows-11-arm. Include workspace-drive because
+        # actions/cache stores relative paths when workspace and tool_cache share
+        # a drive letter and absolute paths otherwise.
         path: ${{ runner.tool_cache }}\llgo-llvm-archives\${{ runner.arch == 'ARM64' && 'clang+llvm-22.1.8-aarch64-pc-windows-msvc.tar.xz' || 'clang+llvm-22.1.8-x86_64-pc-windows-msvc.tar.xz' }}
-        key: ${{ runner.arch == 'ARM64' && 'llgo-llvm-archive-22.1.8-aarch64-pc-windows-msvc-de718c58ebbc5f61d58c17b90457fcf42983bc2c4a4aba3e010d108713bfd7f1' || 'llgo-llvm-archive-22.1.8-x86_64-pc-windows-msvc-d96c2cc1736f4eb7fa43cb9bbdf56d93551a9ae0a9aadb9c99c3c3b2b712a234' }}
+        key: ${{ runner.arch == 'ARM64' && 'llgo-llvm-archive-22.1.8-aarch64-pc-windows-msvc-de718c58ebbc5f61d58c17b90457fcf42983bc2c4a4aba3e010d108713bfd7f1' || 'llgo-llvm-archive-22.1.8-x86_64-pc-windows-msvc-d96c2cc1736f4eb7fa43cb9bbdf56d93551a9ae0a9aadb9c99c3c3b2b712a234' }}-${{ steps.windows_profile.outputs.workspace-drive }}
 
     - name: Install full-target Windows LLVM
       if: runner.os == 'Windows' && inputs.install-llvm == 'true' && inputs.windows-abi == 'msvc'
@@ -129,10 +136,10 @@ runs:
       uses: actions/cache@v6
       with:
         path: ${{ runner.tool_cache }}\llgo-windows-support\22.1.8\${{ inputs.windows-arch }}
-        key: llgo-windows-support-22.1.8-${{ inputs.windows-arch }}-${{ inputs.windows-abi }}-16e5709785fef73c854646241c4a92c5cd574318d1b33c63330dd7721903e55c-76f44ef1ba6eeb5a65904e9500f042f588fade49952778ce48f0374daa934396-c68b26561883d5c7f33307aeb2b9b6c188eb705808b3f780dfce0be49f4e835d-native-lldb-v2
+        key: llgo-windows-support-22.1.8-${{ inputs.windows-arch }}-${{ inputs.windows-abi }}-${{ runner.arch }}-${{ steps.windows_profile.outputs.workspace-drive }}-16e5709785fef73c854646241c4a92c5cd574318d1b33c63330dd7721903e55c-76f44ef1ba6eeb5a65904e9500f042f588fade49952778ce48f0374daa934396-c68b26561883d5c7f33307aeb2b9b6c188eb705808b3f780dfce0be49f4e835d-native-lldb-v2
 
     - name: Install Windows LLDB and target builtins
-      if: runner.os == 'Windows' && inputs.install-llvm == 'true' && inputs.windows-arch != '386' && (inputs.windows-abi == 'msvc' || inputs.windows-arch != 'amd64') && steps.windows_target_llvm_cache.outputs.cache-hit != 'true'
+      if: runner.os == 'Windows' && inputs.install-llvm == 'true' && inputs.windows-arch != '386' && (inputs.windows-abi == 'msvc' || inputs.windows-arch != 'amd64')
       shell: pwsh
       env:
         LLVM_VERSION: "22.1.8"
@@ -141,6 +148,24 @@ runs:
         LLVM_BUILTINS_ARCH: ${{ inputs.windows-arch == 'arm64' && 'aarch64' || inputs.windows-arch == 'amd64' && 'x86_64' || 'i386' }}
       run: |
         $ErrorActionPreference = "Stop"
+
+        $cacheRoot = Join-Path $env:RUNNER_TOOL_CACHE "llgo-windows-support\$env:LLVM_VERSION\${{ inputs.windows-arch }}"
+        $lldbRoot = Join-Path $cacheRoot "lldb"
+        $required = @(
+          (Join-Path $lldbRoot "bin\lldb.exe"),
+          (Join-Path $lldbRoot "bin\liblldb.dll"),
+          (Join-Path $lldbRoot "lib\site-packages\lldb\__init__.py")
+        )
+        if ("${{ inputs.windows-arch }}" -ne "amd64" -and "${{ inputs.windows-abi }}" -eq "msvc") {
+          $required += (Join-Path $cacheRoot "clang_rt.builtins-$env:LLVM_BUILTINS_ARCH.lib")
+        }
+        if (($required | Where-Object { -not (Test-Path -LiteralPath $_) }).Count -eq 0) {
+          Write-Host "Using validated Windows ${{ inputs.windows-arch }} LLDB support at $cacheRoot"
+          return
+        }
+        if (Test-Path -LiteralPath $cacheRoot) {
+          Remove-Item -LiteralPath $cacheRoot -Recurse -Force
+        }
 
         # The upstream x64 full-target archive supplies the host LLVM tools but
         # omits LLDB and only carries x64 compiler-rt. Official LLVM installers
@@ -200,13 +225,31 @@ runs:
         }
 
     - name: Install native Win32 LLDB and target builtins
-      if: runner.os == 'Windows' && inputs.install-llvm == 'true' && inputs.windows-arch == '386' && steps.windows_target_llvm_cache.outputs.cache-hit != 'true'
+      if: runner.os == 'Windows' && inputs.install-llvm == 'true' && inputs.windows-arch == '386'
       shell: pwsh
       env:
         LLVM_MINGW_VERSION: "20260616"
         LLVM_MINGW_SHA256: c68b26561883d5c7f33307aeb2b9b6c188eb705808b3f780dfce0be49f4e835d
       run: |
         $ErrorActionPreference = "Stop"
+        $cacheRoot = Join-Path $env:RUNNER_TOOL_CACHE "llgo-windows-support\22.1.8\386"
+        $lldbRoot = Join-Path $cacheRoot "lldb"
+        $required = @(
+          (Join-Path $lldbRoot "bin\lldb.exe"),
+          (Join-Path $lldbRoot "bin\liblldb.dll"),
+          (Join-Path $lldbRoot "python\bin\python3.exe"),
+          (Join-Path $lldbRoot "python\lib\python3.14\site-packages\lldb\__init__.py")
+        )
+        if ("${{ inputs.windows-abi }}" -eq "msvc") {
+          $required += (Join-Path $cacheRoot "clang_rt.builtins-i386.lib")
+        }
+        if (($required | Where-Object { -not (Test-Path -LiteralPath $_) }).Count -eq 0) {
+          Write-Host "Using validated Win32 LLDB support at $cacheRoot"
+          return
+        }
+        if (Test-Path -LiteralPath $cacheRoot) {
+          Remove-Item -LiteralPath $cacheRoot -Recurse -Force
+        }
         $asset = "llvm-mingw-$env:LLVM_MINGW_VERSION-ucrt-i686.zip"
         $archive = Join-Path $env:RUNNER_TEMP $asset
         $url = "https://github.com/mstorsjo/llvm-mingw/releases/download/$env:LLVM_MINGW_VERSION/$asset"
@@ -244,10 +287,10 @@ runs:
       uses: actions/cache@v6
       with:
         path: ${{ runner.tool_cache }}\llgo-vcpkg\${{ steps.windows_profile.outputs.manifest-hash }}
-        key: llgo-vcpkg-${{ inputs.windows-arch }}-windows-${{ runner.arch }}-${{ steps.windows_profile.outputs.manifest-hash }}
+        key: llgo-vcpkg-${{ inputs.windows-arch }}-windows-${{ runner.arch }}-${{ steps.windows_profile.outputs.workspace-drive }}-${{ steps.windows_profile.outputs.manifest-hash }}
 
     - name: Install Windows MSVC dependencies
-      if: runner.os == 'Windows' && inputs.install-llvm == 'true' && inputs.windows-abi == 'msvc' && steps.windows_vcpkg_cache.outputs.cache-hit != 'true'
+      if: runner.os == 'Windows' && inputs.install-llvm == 'true' && inputs.windows-abi == 'msvc'
       shell: pwsh
       env:
         VCPKG_BASELINE: ddd0023b0eee70986e42ed49d9d4afb8098f212e
@@ -260,6 +303,17 @@ runs:
         $manifestRoot = Join-Path $env:GITHUB_WORKSPACE $env:VCPKG_MANIFEST_DIR
         . (Join-Path $env:GITHUB_WORKSPACE ".github\windows\msvc-target.ps1")
         $target = Get-LLGoWindowsMSVCTarget -GoArch "${{ inputs.windows-arch }}"
+        $hostVcpkgTriplet = if ($env:RUNNER_ARCH -eq "ARM64") { "arm64-windows" } else { "x64-windows" }
+        $vcpkgTripletRoot = Join-Path $installRoot $target.VcpkgTriplet
+        $hasPkgconf = (Test-Path -LiteralPath (Join-Path $installRoot "$hostVcpkgTriplet\tools\pkgconf\pkgconf.exe")) -or
+          (Test-Path -LiteralPath (Join-Path $installRoot "x64-windows\tools\pkgconf\pkgconf.exe"))
+        if ((Test-Path -LiteralPath (Join-Path $vcpkgTripletRoot "include\gc\gc.h")) -and $hasPkgconf) {
+          Write-Host "Using validated $($target.VcpkgTriplet) dependencies at $installRoot"
+          return
+        }
+        if (Test-Path -LiteralPath $installRoot) {
+          Remove-Item -LiteralPath $installRoot -Recurse -Force
+        }
 
         # Version overrides refer to historical Git tree objects. Keep the
         # complete Git object database rather than a source ZIP or partial
