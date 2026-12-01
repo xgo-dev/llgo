@@ -169,7 +169,8 @@ func parallelCodegenMaxShards(ctx *context, pkg llvmgen.Package) int {
 		return 1
 	}
 	mod := pkg.Module()
-	if mod.IsNil() || moduleHasGlobalIndirectSymbol(mod) || moduleHasMultiMemberComdat(mod) || moduleHasEscapingBlockAddress(mod) {
+	if mod.IsNil() || moduleHasGlobalIndirectSymbol(mod) || moduleHasMultiMemberComdat(mod) ||
+		moduleHasAssociatedGlobalCtorOrDtor(mod) || moduleHasEscapingBlockAddress(mod) {
 		return 1
 	}
 	definedFuncs := 0
@@ -201,41 +202,40 @@ func parallelCodegenMaxShards(ctx *context, pkg llvmgen.Package) int {
 	return shards
 }
 
-// moduleHasGlobalIndirectSymbol reports whether any global variable or function
-// in mod is referenced by a GlobalIndirectSymbol (GlobalAlias or GlobalIFunc,
-// directly or through a constant expression). Splitting such modules can leave
-// an alias or IFunc resolver as a declaration in another shard, causing LLVM
-// verification or linker failures.
-func moduleHasGlobalIndirectSymbol(mod gllvm.Module) bool {
-	for g := mod.FirstGlobal(); !g.IsNil(); g = gllvm.NextGlobal(g) {
-		if valueHasGlobalIndirectSymbolUse(g, 0) {
-			return true
-		}
-	}
-	for fn := mod.FirstFunction(); !fn.IsNil(); fn = gllvm.NextFunction(fn) {
-		if valueHasGlobalIndirectSymbolUse(fn, 0) {
-			return true
-		}
-	}
-	return false
-}
-
-func valueHasGlobalIndirectSymbolUse(v gllvm.Value, depth int) bool {
-	if depth > parallelCodegenMaxUseDepth {
-		return true
-	}
-	for u := v.FirstUse(); !u.IsNil(); u = u.NextUse() {
-		user := u.User()
-		if user.IsNil() {
+// moduleHasAssociatedGlobalCtorOrDtor reports whether llvm.global_ctors or
+// llvm.global_dtors contains an entry whose third (associated symbol) field is
+// non-null. On ELF targets, splitting such a table (shard 0) from its
+// associated COMDAT definition (another shard) can cause linkers to silently
+// discard the .init_array/.fini_array entry.
+func moduleHasAssociatedGlobalCtorOrDtor(mod gllvm.Module) bool {
+	for _, name := range [...]string{"llvm.global_ctors", "llvm.global_dtors"} {
+		g := mod.NamedGlobal(name)
+		if g.IsNil() {
 			continue
 		}
-		// Any GlobalValue that is neither a GlobalVariable nor a Function is
-		// a GlobalIndirectSymbol (GlobalAlias or GlobalIFunc).
-		if !user.IsAGlobalValue().IsNil() && user.IsAGlobalVariable().IsNil() && user.IsAFunction().IsNil() {
+		init := g.Initializer()
+		if init.IsNil() || !init.IsAConstantAggregateZero().IsNil() {
+			continue
+		}
+		if init.IsAConstantArray().IsNil() {
 			return true
 		}
-		if !user.IsAConstant().IsNil() && user.IsAGlobalValue().IsNil() {
-			if valueHasGlobalIndirectSymbolUse(user, depth+1) {
+		n := init.OperandsCount()
+		for i := range n {
+			entry := init.Operand(i)
+			if entry.IsNil() || !entry.IsAConstantAggregateZero().IsNil() {
+				continue
+			}
+			// Standard 3-field format is { i32 priority, ptr fn, ptr associated }.
+			// Legacy 2-field entries have no associated symbol.
+			if entry.OperandsCount() == 2 {
+				continue
+			}
+			if entry.OperandsCount() < 3 {
+				return true
+			}
+			assoc := entry.Operand(2)
+			if assoc.IsNil() || assoc.IsAConstantPointerNull().IsNil() {
 				return true
 			}
 		}

@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -290,6 +291,90 @@ define ptr @resolver() {
 	defer ifuncMod.Dispose()
 	if !moduleHasGlobalIndirectSymbol(ifuncMod) {
 		t.Fatal("expected module with GlobalIFunc to return true")
+	}
+
+	// Absolute-address GlobalAlias pointing to inttoptr does not appear in any
+	// global or function use-list; direct module alias enumeration must catch it.
+	absMod := ctx.NewModule("abs_alias")
+	defer absMod.Dispose()
+	absPtr := gllvm.ConstIntToPtr(gllvm.ConstInt(ctx.Int64Type(), 4096, false), gllvm.PointerType(ctx.Int8Type(), 0))
+	gllvm.AddAlias(absMod, ctx.Int8Type(), 0, absPtr, "absolute_review_test")
+	if !moduleHasGlobalIndirectSymbol(absMod) {
+		t.Fatal("expected module with absolute inttoptr GlobalAlias to return true")
+	}
+}
+
+func TestModuleHasAssociatedGlobalCtorOrDtor(t *testing.T) {
+	ctx := gllvm.NewContext()
+	defer ctx.Dispose()
+	i32 := ctx.Int32Type()
+	ptrTy := gllvm.PointerType(ctx.Int8Type(), 0)
+	voidFnTy := gllvm.FunctionType(ctx.VoidType(), nil, false)
+	entryTy := ctx.StructType([]gllvm.Type{i32, ptrTy, ptrTy}, false)
+	arrTy := gllvm.ArrayType(entryTy, 1)
+	b := ctx.NewBuilder()
+	defer b.Dispose()
+
+	// Unassociated llvm.global_ctors (null 3rd field) is allowed.
+	modUnassoc := ctx.NewModule("ctor_unassoc")
+	defer modUnassoc.Dispose()
+	ctor1 := gllvm.AddFunction(modUnassoc, "ctor1", voidFnTy)
+	b.SetInsertPointAtEnd(ctx.AddBasicBlock(ctor1, "entry"))
+	b.CreateRetVoid()
+	g1 := gllvm.AddGlobal(modUnassoc, arrTy, "llvm.global_ctors")
+	g1.SetLinkage(gllvm.AppendingLinkage)
+	g1.SetInitializer(gllvm.ConstArray(entryTy, []gllvm.Value{
+		ctx.ConstStruct([]gllvm.Value{
+			gllvm.ConstInt(i32, 65535, false),
+			ctor1,
+			gllvm.ConstPointerNull(ptrTy),
+		}, false),
+	}))
+	if moduleHasAssociatedGlobalCtorOrDtor(modUnassoc) {
+		t.Fatal("expected unassociated llvm.global_ctors (null 3rd field) to be allowed")
+	}
+
+	// Associated llvm.global_ctors (non-null 3rd field) must disable sharding.
+	modAssocCtor := ctx.NewModule("ctor_assoc")
+	defer modAssocCtor.Dispose()
+	ctor2 := gllvm.AddFunction(modAssocCtor, "ctor2", voidFnTy)
+	b.SetInsertPointAtEnd(ctx.AddBasicBlock(ctor2, "entry"))
+	b.CreateRetVoid()
+	assocFn := gllvm.AddFunction(modAssocCtor, "assoc_fn", voidFnTy)
+	b.SetInsertPointAtEnd(ctx.AddBasicBlock(assocFn, "entry"))
+	b.CreateRetVoid()
+	g2 := gllvm.AddGlobal(modAssocCtor, arrTy, "llvm.global_ctors")
+	g2.SetLinkage(gllvm.AppendingLinkage)
+	g2.SetInitializer(gllvm.ConstArray(entryTy, []gllvm.Value{
+		ctx.ConstStruct([]gllvm.Value{
+			gllvm.ConstInt(i32, 65535, false),
+			ctor2,
+			assocFn,
+		}, false),
+	}))
+	if !moduleHasAssociatedGlobalCtorOrDtor(modAssocCtor) {
+		t.Fatal("expected associated llvm.global_ctors to disable CGU sharding")
+	}
+
+	// Associated llvm.global_dtors (non-null 3rd field) must also disable sharding.
+	modAssocDtor := ctx.NewModule("dtor_assoc")
+	defer modAssocDtor.Dispose()
+	dtor := gllvm.AddFunction(modAssocDtor, "dtor", voidFnTy)
+	b.SetInsertPointAtEnd(ctx.AddBasicBlock(dtor, "entry"))
+	b.CreateRetVoid()
+	assocVar := gllvm.AddGlobal(modAssocDtor, i32, "assoc_var")
+	assocVar.SetInitializer(gllvm.ConstInt(i32, 1, false))
+	g3 := gllvm.AddGlobal(modAssocDtor, arrTy, "llvm.global_dtors")
+	g3.SetLinkage(gllvm.AppendingLinkage)
+	g3.SetInitializer(gllvm.ConstArray(entryTy, []gllvm.Value{
+		ctx.ConstStruct([]gllvm.Value{
+			gllvm.ConstInt(i32, 65535, false),
+			dtor,
+			assocVar,
+		}, false),
+	}))
+	if !moduleHasAssociatedGlobalCtorOrDtor(modAssocDtor) {
+		t.Fatal("expected associated llvm.global_dtors to disable CGU sharding")
 	}
 }
 
@@ -608,6 +693,140 @@ func TestParallelCodegenSkipsModuleWithFunctionAlias(t *testing.T) {
 				t.Fatalf("expected alias module to fall back to 1 shard at -p=%d, got %d", p, shards)
 			}
 			assertBuiltProgram(t, cfg.OutFile, "9870")
+		})
+	}
+}
+
+func TestParallelCodegenSkipsModuleWithAbsoluteAlias(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("COFF does not support absolute inttoptr global aliases")
+	}
+	t.Setenv("GOWORK", "off")
+	t.Setenv(llgoBuildCache, "1")
+	var src strings.Builder
+	src.WriteString("package main\n")
+	writeMultiBBShardableFuncs(&src)
+	src.WriteString("func main() {\n\tsum := 0\n")
+	for i := range 140 {
+		fmt.Fprintf(&src, "\tsum += fn%d(1)\n", i)
+	}
+	src.WriteString("\tprintln(sum)\n}\n")
+
+	dir := writeMultiBuildModule(t, map[string]string{"main.go": src.String()})
+	for _, p := range []int{1, 4} {
+		t.Run(fmt.Sprintf("p=%d", p), func(t *testing.T) {
+			cfg := NewDefaultConf(ModeBuild)
+			cfg.OptLevel = optlevel.Os
+			cfg.BuildParallelism = p
+			cfg.BuildTrace = filepath.Join(t.TempDir(), "trace.json")
+			cfg.OutFile = filepath.Join(dir, fmt.Sprintf("probe_abs_p%d%s", p, defaultAppExt(cfg)))
+			aliasAdded := false
+			cfg.ModuleHook = func(pkg Package) {
+				if pkg.Name != "main" || pkg.LPkg == nil {
+					return
+				}
+				mod := pkg.LPkg.Module()
+				lctx := mod.Context()
+				absPtr := gllvm.ConstIntToPtr(gllvm.ConstInt(lctx.Int64Type(), 4096, false), gllvm.PointerType(lctx.Int8Type(), 0))
+				gllvm.AddAlias(mod, lctx.Int8Type(), 0, absPtr, "absolute_review_test")
+				aliasAdded = true
+			}
+			if _, err := Build(Invocation{Args: []string{"."}, Dir: dir, Config: cfg}); err != nil {
+				t.Fatalf("build with -p=%d and absolute alias failed: %v", p, err)
+			}
+			if !aliasAdded {
+				t.Fatal("expected ModuleHook to inject absolute_review_test")
+			}
+			if shards := tracePackageCGUShards(t, cfg.BuildTrace, "example.com/multibuild"); shards != 1 {
+				t.Fatalf("expected absolute alias module to fall back to 1 shard at -p=%d, got %d", p, shards)
+			}
+			assertBuiltProgram(t, cfg.OutFile, "9870")
+		})
+	}
+}
+
+func TestParallelCodegenSkipsModuleWithAssociatedGlobalCtor(t *testing.T) {
+	t.Setenv("GOWORK", "off")
+	t.Setenv(llgoBuildCache, "1")
+	var src strings.Builder
+	src.WriteString("package main\nvar ctorInitVal = 1\n")
+	src.WriteString("//go:noinline\nfunc runCtor() { println(\"ctor-ran\"); ctorInitVal = 42 }\n")
+	writeMultiBBShardableFuncs(&src)
+	src.WriteString("func main() {\n\tsum := 0\n")
+	for i := range 140 {
+		fmt.Fprintf(&src, "\tsum += fn%d(1)\n", i)
+	}
+	src.WriteString("\tif sum < 0 { runCtor() }\n")
+	src.WriteString("\tprintln(sum, ctorInitVal)\n}\n")
+
+	dir := writeMultiBuildModule(t, map[string]string{"main.go": src.String()})
+	for _, p := range []int{1, 4} {
+		t.Run(fmt.Sprintf("p=%d", p), func(t *testing.T) {
+			cfg := NewDefaultConf(ModeBuild)
+			cfg.OptLevel = optlevel.Os
+			cfg.BuildParallelism = p
+			cfg.BuildTrace = filepath.Join(t.TempDir(), "trace.json")
+			cfg.OutFile = filepath.Join(dir, fmt.Sprintf("probe_ctor_p%d%s", p, defaultAppExt(cfg)))
+			ctorAdded := false
+			cfg.ModuleHook = func(pkg Package) {
+				if pkg.Name != "main" || pkg.LPkg == nil {
+					return
+				}
+				mod := pkg.LPkg.Module()
+				lctx := mod.Context()
+				var ctorFn, assocFn gllvm.Value
+				for fn := mod.FirstFunction(); !fn.IsNil(); fn = gllvm.NextFunction(fn) {
+					if fn.IsDeclaration() {
+						continue
+					}
+					if strings.HasSuffix(fn.Name(), ".runCtor") {
+						ctorFn = fn
+					} else if strings.HasSuffix(fn.Name(), ".fn0") {
+						assocFn = fn
+					}
+				}
+				if ctorFn.IsNil() || assocFn.IsNil() {
+					return
+				}
+				if runtime.GOOS == "linux" {
+					comdat := mod.Comdat(assocFn.Name())
+					comdat.SetSelectionKind(gllvm.AnyComdatSelectionKind)
+					assocFn.SetComdat(comdat)
+				}
+				i32 := lctx.Int32Type()
+				ptrTy := gllvm.PointerType(lctx.Int8Type(), 0)
+				entryTy := lctx.StructType([]gllvm.Type{i32, ptrTy, ptrTy}, false)
+				entry := lctx.ConstStruct([]gllvm.Value{
+					gllvm.ConstInt(i32, 65535, false),
+					ctorFn,
+					assocFn,
+				}, false)
+				existing := mod.NamedGlobal("llvm.global_ctors")
+				var elems []gllvm.Value
+				if !existing.IsNil() && !existing.Initializer().IsNil() {
+					init := existing.Initializer()
+					for i := range init.OperandsCount() {
+						elems = append(elems, init.Operand(i))
+					}
+					existing.EraseFromParentAsGlobal()
+				}
+				elems = append(elems, entry)
+				g := gllvm.AddGlobal(mod, gllvm.ArrayType(entryTy, len(elems)), "llvm.global_ctors")
+				g.SetLinkage(gllvm.AppendingLinkage)
+				g.SetInitializer(gllvm.ConstArray(entryTy, elems))
+				ctorAdded = true
+			}
+			if _, err := Build(Invocation{Args: []string{"."}, Dir: dir, Config: cfg}); err != nil {
+				t.Fatalf("build with -p=%d and associated global ctor failed: %v", p, err)
+			}
+			if !ctorAdded {
+				t.Fatal("expected ModuleHook to inject associated llvm.global_ctors entry")
+			}
+			if shards := tracePackageCGUShards(t, cfg.BuildTrace, "example.com/multibuild"); shards != 1 {
+				t.Fatalf("expected associated global ctor module to fall back to 1 shard at -p=%d, got %d", p, shards)
+			}
+			// Runtime assertion: constructor must survive -Os, execute at startup, and set ctorInitVal = 42.
+			assertBuiltProgram(t, cfg.OutFile, "ctor-ran\n9870 42")
 		})
 	}
 }
