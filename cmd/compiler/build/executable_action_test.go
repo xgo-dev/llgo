@@ -572,4 +572,30 @@ echo '"%s" "-platform_version" "macos" "14.0" "14.0" "-arch" "arm64" "-o" "/tmp/
 	if a4.record != nil {
 		t.Fatal("expected nil record when relative member collides with workDir file")
 	}
+
+	// machOLinkInputs invalid opcodes, non-abs op!=0x10 path, and mismatched output path.
+	for _, tc := range []struct {
+		name string
+		raw  string
+	}{
+		{"rel_missing", "\x00LLD\x00\x11rel/missing.a\x00\x40" + stagedOut + "\x00"},
+		{"wrong_output", "\x00LLD\x00\x10" + archivePath + "\x00\x40/other/out\x00"},
+		{"unknown_op", "\x00LLD\x00\x99" + archivePath + "\x00\x40" + stagedOut + "\x00"},
+	} {
+		if _, _, ok := machOLinkInputs([]byte(tc.raw), "", stagedOut); ok {
+			t.Fatalf("machOLinkInputs(%s) = ok, want false", tc.name)
+		}
+	}
+
+	// executableMatches rejects mismatched output file bytes and executableAction.hit() rejects mismatched output/driverJob.
+	writeFile(t, finalOut, "tampered-output-bytes")
+	_ = os.Chmod(finalOut, 0o755)
+	if act.hit(baseCtx) {
+		t.Fatal("hit() should fail when output bytes do not match receipt")
+	}
+	// track() fails cleanly when driver job is rejected (disallowed flag).
+	aBadFlag := &executableAction{key: "k", path: receiptPath, output: finalOut, staged: stagedOut}
+	if ef, fin := aBadFlag.track(baseCtx, cmd, []string{"-Wl,-T,custom.ld", "-o", finalOut}, nil); ef != nil || fin != nil {
+		t.Fatal("track() should reject disallowed linker flags")
+	}
 }

@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"go/ast"
+	"go/constant"
 	"go/parser"
 	"go/token"
 	"net/http"
@@ -18,8 +19,12 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/xgo-dev/llgo/cmd/compiler/cl"
+	"github.com/xgo-dev/llgo/cmd/compiler/frontcache"
 	"github.com/xgo-dev/llgo/cmd/compiler/optlevel"
+	"github.com/xgo-dev/llgo/cmd/compiler/packages"
 	"github.com/xgo-dev/llgo/ssa"
+	"github.com/xgo-dev/llgo/ssa/ssautil"
 	"github.com/xgo-dev/llgo/types"
 )
 
@@ -506,4 +511,567 @@ func main() { println(client.Run(10)) }
 	writeFile(t, filepath.Join(root, "leaf", "leaf.go"), leafSrc(7))
 	buildAndCheck(false, "20")
 	buildAndCheck(true, "20")
+}
+
+func buildUnitTestSSA(t *testing.T, pkgPath, pkgName, src string, importer types.Importer) (*token.FileSet, *ast.File, *types.Info, *ssa.Package) {
+	t.Helper()
+	fset := token.NewFileSet()
+	file, err := parser.ParseFile(fset, "p.go", src, parser.ParseComments)
+	if err != nil {
+		t.Fatalf("parse %s: %v", pkgPath, err)
+	}
+	info := &types.Info{
+		Types: make(map[ast.Expr]types.TypeAndValue),
+		Defs:  make(map[*ast.Ident]types.Object),
+		Uses:  make(map[*ast.Ident]types.Object),
+	}
+	pkg := types.NewPackage(pkgPath, pkgName)
+	ssapkg, _, err := ssautil.BuildPackage(&types.Config{Importer: importer}, fset, pkg, []*ast.File{file}, ssa.SanityCheckFunctions|ssa.InstantiateGenerics)
+	if err != nil {
+		t.Fatalf("build ssa %s: %v", pkgPath, err)
+	}
+	// Populate types.Info via type-checking the same AST for scalarSourceCandidate checks.
+	tpkg := types.NewPackage(pkgPath, pkgName)
+	if err := types.NewChecker(&types.Config{Importer: importer}, fset, tpkg, info).Files([]*ast.File{file}); err != nil {
+		t.Fatalf("typecheck %s: %v", pkgPath, err)
+	}
+	return fset, file, info, ssapkg
+}
+
+func TestContractFuncIDAndScalarPredicates(t *testing.T) {
+	src := `package p
+type Num int
+type Pair struct{ A int }
+func init() {}
+func _() {}
+func Plain(x int) int { return x + 1 }
+func (n Num) Val(x int) int { return int(n) + x }
+func (n *Num) Ptr(x int) int { return int(*n) + x }
+func (p Pair) NonScalarRecv(x int) int { return p.A + x }
+func Variadic(x ...int) int { return len(x) }
+func NonScalarParam(s string) int { return len(s) }
+func Loop(x int) int {
+	for i := 0; i < x; i++ { x += i }
+	return x
+}
+func DivOp(x, y int) int { return x / y }
+func DerefOp(x int) int { p := &x; return *p }
+func HasClosure(x int) int {
+	f := func(y int) int { return x + y }
+	return f(1)
+}
+func FloatOp(x float64) float64 { return x + 1.0 }
+func FloatMid(x int) int { return int(float64(x) + 1.0) }
+func WithCall(x int) int { return Plain(x) }
+`
+	_, file, info, ssapkg := buildUnitTestSSA(t, "example.com/pred", "p", src, nil)
+
+	// contractFuncID edge cases.
+	if got := contractFuncID("", ssapkg.Func("Plain")); got != "" {
+		t.Fatalf("empty pkgID = %q", got)
+	}
+	if got := contractFuncID("example.com/pred", nil); got != "" {
+		t.Fatalf("nil fn = %q", got)
+	}
+	if got := contractFuncID("example.com/pred", ssapkg.Func("init")); got != "" {
+		t.Fatalf("init fn = %q", got)
+	}
+	if got := contractFuncID("example.com/pred", ssapkg.Func("Plain")); got != "example.com/pred.Plain" {
+		t.Fatalf("Plain = %q", got)
+	}
+	numTyp := ssapkg.Pkg.Scope().Lookup("Num").Type()
+	valM := ssapkg.Prog.MethodValue(ssapkg.Prog.MethodSets.MethodSet(numTyp).Lookup(ssapkg.Pkg, "Val"))
+	if got := contractFuncID("example.com/pred", valM); got != "example.com/pred.(Num).Val" {
+		t.Fatalf("Num.Val = %q", got)
+	}
+	ptrM := ssapkg.Prog.MethodValue(ssapkg.Prog.MethodSets.MethodSet(types.NewPointer(numTyp)).Lookup(ssapkg.Pkg, "Ptr"))
+	if got := contractFuncID("example.com/pred", ptrM); got != "" {
+		t.Fatalf("(*Num).Ptr = %q, want empty", got)
+	}
+	if af := ssapkg.Func("HasClosure").AnonFuncs[0]; contractFuncID("example.com/pred", af) != "" {
+		t.Fatalf("closure should have empty contractFuncID")
+	}
+
+	// scalarSourceCandidate with nil info.
+	if scalarSourceCandidate(&ast.BlockStmt{}, nil) {
+		t.Fatal("scalarSourceCandidate(nil info) = true")
+	}
+	for _, decl := range file.Decls {
+		fd, ok := decl.(*ast.FuncDecl)
+		if !ok || fd.Body == nil {
+			continue
+		}
+		if fd.Name.Name == "WithCall" && scalarSourceCandidate(fd.Body, info) {
+			t.Fatal("WithCall should not be a scalarSourceCandidate")
+		}
+	}
+
+	// consumerScalarSignature rejections.
+	for _, name := range []string{"Variadic", "NonScalarParam", "FloatOp"} {
+		if consumerScalarSignature(ssapkg.Func(name).Signature) {
+			t.Fatalf("%s signature should not be scalar", name)
+		}
+	}
+	pairTyp := ssapkg.Pkg.Scope().Lookup("Pair").Type()
+	nsRecv := ssapkg.Prog.MethodValue(ssapkg.Prog.MethodSets.MethodSet(pairTyp).Lookup(ssapkg.Pkg, "NonScalarRecv"))
+	if consumerScalarSignature(nsRecv.Signature) {
+		t.Fatal("Pair.NonScalarRecv signature should not be scalar")
+	}
+
+	// consumerScalarBody rejections: empty blocks, closure, loop backedge, div binop, deref unop, call, float operand/value.
+	if consumerScalarBody(&ssa.Function{}) {
+		t.Fatal("empty blocks should not be scalar body")
+	}
+	for _, name := range []string{"HasClosure", "Loop", "DivOp", "DerefOp", "WithCall", "FloatOp", "FloatMid"} {
+		if consumerScalarBody(ssapkg.Func(name)) {
+			t.Fatalf("%s body should not be scalar", name)
+		}
+	}
+	if !consumerScalarBody(ssapkg.Func("Plain")) {
+		t.Fatal("Plain body should be scalar")
+	}
+}
+
+func TestCalleeSetCacheAndCorruptInvalidation(t *testing.T) {
+	cacheDir := t.TempDir()
+	oldCacheRoot := cacheRootFunc
+	cacheRootFunc = func() string { return cacheDir }
+	t.Cleanup(func() { cacheRootFunc = oldCacheRoot })
+
+	f := &frontendCache{
+		ctx: &context{cacheManager: newCacheManager()},
+	}
+	if _, ok := f.loadCalleeSet(""); ok {
+		t.Fatal("empty key should miss")
+	}
+	f.storeCalleeSet("", []string{"a.F"}) // no-op
+	if _, ok := f.loadCalleeSet("missing-key"); ok {
+		t.Fatal("missing key should miss")
+	}
+
+	// Round-trip stores sorted, deduplicated callees.
+	f.storeCalleeSet("base1", []string{"b.G", "a.F", "b.G"})
+	got, ok := f.loadCalleeSet("base1")
+	if !ok || len(got) != 2 || got[0] != "a.F" || got[1] != "b.G" {
+		t.Fatalf("loadCalleeSet(base1) = (%v, %v), want ([a.F b.G], true)", got, ok)
+	}
+
+	// Corrupt digest fails validation.
+	certPath := filepath.Join(f.ctx.ensureCacheManager().root, "frontend", "callees-base1")
+	raw, err := os.ReadFile(certPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tampered := append([]byte(nil), raw...)
+	tampered[len(tampered)-1] ^= 0x01
+	if err := os.WriteFile(certPath, tampered, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := f.loadCalleeSet("base1"); ok {
+		t.Fatal("tampered callee cert should fail digest check")
+	}
+
+	// Wrong version or mismatched base key fails validation even with valid digest.
+	badCert, _ := json.Marshal(consumerCalleeCert{Version: frontendExportVersion + 99, Base: "base1", Callees: []string{"a.F"}})
+	badRaw := append(badCert, frontendDigest(append([]byte("base1"), badCert...))...)
+	if err := os.WriteFile(certPath, badRaw, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := f.loadCalleeSet("base1"); ok {
+		t.Fatal("wrong version callee cert should miss")
+	}
+}
+
+func TestCollectPackageInlineCalleesEdgeCases(t *testing.T) {
+	// Build two linked packages in one SSA program: dep (with scalar funcs,
+	// bodyless stub, interface target, generic func) and user (calling them via
+	// static call, interface devirt, nested closure, and generic instantiation).
+	fset := token.NewFileSet()
+	depFile, err := parser.ParseFile(fset, "dep.go", `package dep
+type Op int
+func (o Op) Apply(x int) int { return int(o) + x }
+func Small(x int) int { return x + 1 }
+func D3(x int) int { return x + 1 }
+func D2(x int) int { return D3(x) + 1 }
+func D1(x int) int { return D2(x) + 1 }
+func D0(x int) int { return D1(x) + 1 }
+func Big(x int) int {
+	a := x + 1
+	b := a * 2
+	c := b + 3
+	d := c * 4
+	e := d + 5
+	return a + b + c + d + e
+}
+func Stub(x int) int
+`, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	userFile, err := parser.ParseFile(fset, "user.go", `package user
+import "example.com/dep"
+type Applier interface {
+	Apply(int) int
+}
+type Other interface {
+	Missing(int) int
+}
+func CallAll(x int, o Other) int {
+	var a Applier = dep.Op(3)
+	r := a.Apply(x) + dep.Small(x) + dep.D0(x) + dep.Big(x) + dep.Stub(x) + o.Missing(x)
+	cl := func(y int) int { return dep.Small(y) }
+	return r + cl(x)
+}
+func CallDevirtOnly(x int) int {
+	var a Applier = dep.Op(3)
+	return a.Apply(x)
+}
+func CallClosureOnly(x int) int {
+	cl := func(y int) int { return dep.Small(y) }
+	return cl(x)
+}
+func Gen[T ~int](x T) int { return dep.Small(int(x)) }
+func UseGen(x int) int { return Gen[int](x) }
+`, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	newInfo := func() *types.Info {
+		return &types.Info{
+			Types:      make(map[ast.Expr]types.TypeAndValue),
+			Instances:  make(map[*ast.Ident]types.Instance),
+			Defs:       make(map[*ast.Ident]types.Object),
+			Uses:       make(map[*ast.Ident]types.Object),
+			Implicits:  make(map[ast.Node]types.Object),
+			Selections: make(map[*ast.SelectorExpr]*types.Selection),
+			Scopes:     make(map[ast.Node]*types.Scope),
+		}
+	}
+	depInfo := newInfo()
+	depTypes := types.NewPackage("example.com/dep", "dep")
+	if err := types.NewChecker(&types.Config{}, fset, depTypes, depInfo).Files([]*ast.File{depFile}); err != nil {
+		t.Fatal(err)
+	}
+	imp := importerMap{"example.com/dep": depTypes}
+	userInfo := newInfo()
+	userTypes := types.NewPackage("example.com/user", "user")
+	if err := types.NewChecker(&types.Config{Importer: imp}, fset, userTypes, userInfo).Files([]*ast.File{userFile}); err != nil {
+		t.Fatal(err)
+	}
+
+	prog := ssa.NewProgram(fset, ssa.SanityCheckFunctions|ssa.InstantiateGenerics)
+	depSSA := prog.CreatePackage(depTypes, []*ast.File{depFile}, depInfo, true)
+	userSSA := prog.CreatePackage(userTypes, []*ast.File{userFile}, userInfo, true)
+	depSSA.Build()
+	userSSA.Build()
+
+	depPkg := &aPackage{
+		Package: &packages.Package{
+			ID:      "example.com/dep",
+			PkgPath: "example.com/dep",
+			Name:    "dep",
+			Types:   depTypes,
+			Module:  &packages.Module{Path: "example.com"},
+		},
+		SSA: depSSA,
+	}
+	userPkg := &aPackage{
+		Package: &packages.Package{
+			ID:      "example.com/user",
+			PkgPath: "example.com/user",
+			Name:    "user",
+			Types:   userTypes,
+			Module:  &packages.Module{Path: "example.com"},
+		},
+		SSA: userSSA,
+	}
+
+	smallFn := depSSA.Func("Small")
+	bigFn := depSSA.Func("Big")
+	origSmallBlocks := smallFn.Blocks
+	origBigBlocks := bigFn.Blocks
+	t.Cleanup(func() {
+		smallFn.Blocks = origSmallBlocks
+		bigFn.Blocks = origBigBlocks
+		depPkg.AltPkg = nil
+	})
+	makeFC := func(depAlt bool, stripSmallBody bool, bigOverBudget bool) *frontendCache {
+		if depAlt {
+			depPkg.AltPkg = &packages.Cached{}
+		} else {
+			depPkg.AltPkg = nil
+		}
+		if stripSmallBody {
+			smallFn.Blocks = nil
+		} else {
+			smallFn.Blocks = origSmallBlocks
+		}
+		if bigOverBudget {
+			bigFn.Blocks = nil
+		} else {
+			bigFn.Blocks = origBigBlocks
+		}
+
+		fc := &frontendCache{
+			ctx:    &context{progSSA: prog, buildConf: NewDefaultConf(ModeBuild)},
+			types:  frontcache.NewTypes(map[*types.Package]string{depTypes: "example.com/dep", userTypes: "example.com/user"}, fset),
+			built:  map[*ssa.Package]bool{userSSA: true, depSSA: true},
+			owners: map[*ssa.Package]Package{depSSA: depPkg, userSSA: userPkg},
+			pkgInlineIDs: map[string]map[string]bool{
+				"example.com/dep": {"example.com/dep.Small": true, "example.com/dep.(Op).Apply": true},
+			},
+			records: map[string]*frontendExport{},
+			functions: map[string]*ssa.Function{
+				"CallAll": userSSA.Func("CallAll"),
+				"UseGen":  userSSA.Func("UseGen"),
+			},
+			instances: map[*ssa.Function]bool{},
+		}
+		// Register the instantiated Gen[int] in f.instances to cover the instances loop.
+		for _, b := range userSSA.Func("UseGen").Blocks {
+			for _, ins := range b.Instrs {
+				if call, ok := ins.(ssa.CallInstruction); ok {
+					if sc := call.Common().StaticCallee(); sc != nil && sc.Origin() != nil {
+						fc.instances[sc] = true
+					}
+				}
+			}
+		}
+		if bigOverBudget {
+			fc.records["example.com/dep"] = &frontendExport{
+				Functions: []frontendFunction{
+					{ID: fc.functionID(bigFn), Facts: cl.FrontendFacts{InlineCost: 99999}},
+				},
+			}
+		}
+		return fc
+	}
+
+	// Unbuilt package fails closed.
+	fcUnbuilt := &frontendCache{built: map[*ssa.Package]bool{}}
+	if _, ok := fcUnbuilt.collectPackageInlineCallees(userPkg); ok {
+		t.Fatal("unbuilt package should return ok=false")
+	}
+
+	// Normal case: captures Small, Big, and devirtualized (Op).Apply, skips bodyless Stub.
+	fc := makeFC(false, false, true)
+	callees, ok := fc.collectPackageInlineCallees(userPkg)
+	if !ok {
+		t.Fatal("collectPackageInlineCallees failed unexpectedly")
+	}
+	joined := strings.Join(callees, ",")
+	for _, want := range []string{"example.com/dep.(Op).Apply", "example.com/dep.Big", "example.com/dep.Small"} {
+		if !strings.Contains(joined, want) {
+			t.Fatalf("missing callee %s in %v", want, callees)
+		}
+	}
+
+	// Patched dependency reaching omitted inline body must fail closed across
+	// static call, devirt call, closure call, and generic instance paths.
+	fcAlt := makeFC(true, false, false)
+	if _, ok := fcAlt.collectPackageInlineCallees(userPkg); ok {
+		t.Fatal("patched dependency reaching omitted inline body should fail closed")
+	}
+	fcAltDevirt := makeFC(true, false, false)
+	fcAltDevirt.functions = map[string]*ssa.Function{"CallDevirtOnly": userSSA.Func("CallDevirtOnly")}
+	fcAltDevirt.instances = nil
+	if _, ok := fcAltDevirt.collectPackageInlineCallees(userPkg); ok {
+		t.Fatal("devirt call to patched dependency should fail closed")
+	}
+	fcAltClosure := makeFC(true, false, false)
+	fcAltClosure.functions = map[string]*ssa.Function{"CallClosureOnly": userSSA.Func("CallClosureOnly")}
+	fcAltClosure.instances = nil
+	if _, ok := fcAltClosure.collectPackageInlineCallees(userPkg); ok {
+		t.Fatal("closure call to patched dependency should fail closed")
+	}
+	fcAltInst := makeFC(true, false, false)
+	fcAltInst.functions = nil
+	if _, ok := fcAltInst.collectPackageInlineCallees(userPkg); ok {
+		t.Fatal("generic instance call to patched dependency should fail closed")
+	}
+
+	// Unavailable target body (Blocks==nil, no cached cost, already-built pkg) fails closed.
+	fcRebuild := makeFC(false, true, false)
+	if _, ok := fcRebuild.collectPackageInlineCallees(userPkg); ok {
+		t.Fatal("expected unavailable target body to fail closed")
+	}
+
+	// captureConsumerCallees: empty depInlineAll no-op, valid overlay + empty-callees + fail-closed paths.
+	cacheDir := t.TempDir()
+	oldCacheRoot := cacheRootFunc
+	cacheRootFunc = func() string { return cacheDir }
+	t.Cleanup(func() { cacheRootFunc = oldCacheRoot })
+
+	fcCap := makeFC(false, false, true)
+	fcCap.ctx.cacheManager = newCacheManager()
+	fcCap.ctx.pkgByID = map[string]Package{"example.com/dep": depPkg, "example.com/user": userPkg}
+	fcCap.captureConsumerCallees() // no-op when depInlineAll is empty
+	fcCap.depInlineAll = map[string]map[string]bool{"example.com/user": {"example.com/dep.Small": true}}
+	fcCap.baseKeys = map[string]string{"example.com/user": "user-base-1"}
+	fcCap.keys = map[string]string{}
+	fcCap.consumerKeys = map[string]string{}
+	fcCap.calleeCertHit = map[string]bool{}
+	fcCap.inlineBodies = map[string]string{"example.com/dep.Small": "h1"}
+	fcCap.captureConsumerCallees()
+	if !fcCap.calleeCertHit["example.com/user"] || fcCap.consumerKeys["example.com/user"] != "user-base-1" || fcCap.keys["example.com/user"] == "user-base-1" {
+		t.Fatalf("captureConsumerCallees overlay state unexpected: hit=%v ck=%q k=%q", fcCap.calleeCertHit["example.com/user"], fcCap.consumerKeys["example.com/user"], fcCap.keys["example.com/user"])
+	}
+	// Fail-closed path inside captureConsumerCallees when dep is patched.
+	fcCapFail := makeFC(true, false, false)
+	fcCapFail.ctx.cacheManager = newCacheManager()
+	fcCapFail.ctx.pkgByID = map[string]Package{"example.com/user": userPkg}
+	fcCapFail.depInlineAll = map[string]map[string]bool{"example.com/user": {"example.com/dep.Small": true}}
+	fcCapFail.baseKeys = map[string]string{"example.com/user": "user-base-2"}
+	fcCapFail.keys = map[string]string{}
+	fcCapFail.consumerKeys = map[string]string{}
+	fcCapFail.calleeCertHit = map[string]bool{}
+	fcCapFail.captureConsumerCallees()
+	if fcCapFail.calleeCertHit["example.com/user"] {
+		t.Fatal("captureConsumerCallees should not mark hit on fail-closed")
+	}
+}
+
+type importerMap map[string]*types.Package
+
+func (m importerMap) Import(path string) (*types.Package, error) {
+	if pkg, ok := m[path]; ok {
+		return pkg, nil
+	}
+	return nil, fmt.Errorf("unexpected import %q", path)
+}
+
+func TestConsumerContractFallbacks(t *testing.T) {
+	dir := t.TempDir()
+	cacheDir := t.TempDir()
+	oldCacheRoot := cacheRootFunc
+	cacheRootFunc = func() string { return cacheDir }
+	t.Cleanup(func() { cacheRootFunc = oldCacheRoot })
+
+	srcPath := filepath.Join(dir, "c.go")
+	src := "package c\nfunc Bodyless(x int) int\nfunc WithComment(x int) int {\n\t// comment keeps full body\n\treturn x + 1\n}\n"
+	if err := os.WriteFile(srcPath, []byte(src), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	fset := token.NewFileSet()
+	file, err := parser.ParseFile(fset, srcPath, src, parser.ParseComments)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tpkg := types.NewPackage("example.com/c", "c")
+	ssapkg, info, err := ssautil.BuildPackage(&types.Config{}, fset, tpkg, []*ast.File{file}, ssa.SanityCheckFunctions)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	fc := &frontendCache{
+		ctx: &context{
+			mode:         ModeBuild,
+			buildConf:    NewDefaultConf(ModeBuild),
+			cacheManager: newCacheManager(),
+		},
+	}
+
+	// Empty Syntax falls back to local.
+	emptyPkg := &aPackage{
+		Package: &packages.Package{
+			ID:      "example.com/empty",
+			PkgPath: "example.com/empty",
+			Name:    "empty",
+			Types:   tpkg,
+			Module:  &packages.Module{Path: "example.com"},
+		},
+		SSA:             ssapkg,
+		cachedPkgInputs: &packageSection{},
+	}
+	if got := fc.consumerContract(emptyPkg, "in-empty", "local-empty"); got.SurfaceLocal != "local-empty" {
+		t.Fatalf("empty syntax fallback = %+v", got)
+	}
+
+	// Non-PkgNormal (e.g., PkgDeclOnly) falls back to local.
+	declTypes := types.NewPackage("example.com/declonly", "declonly")
+	declTypes.Scope().Insert(types.NewConst(token.NoPos, declTypes, "LLGoPackage", types.Typ[types.String], constant.MakeString("decl")))
+	declPkg := &aPackage{
+		Package: &packages.Package{
+			ID:      "example.com/declonly",
+			PkgPath: "example.com/declonly",
+			Name:    "declonly",
+			Types:   declTypes,
+			Syntax:  []*ast.File{file},
+			Module:  &packages.Module{Path: "example.com"},
+		},
+		SSA:             ssapkg,
+		cachedPkgInputs: &packageSection{},
+	}
+	if got := fc.consumerContract(declPkg, "in-decl", "local-decl"); got.SurfaceLocal != "local-decl" {
+		t.Fatalf("non-PkgNormal fallback = %+v", got)
+	}
+
+	// Nil TypesInfo skips function declarations cleanly.
+	nilInfoPkg := &aPackage{
+		Package: &packages.Package{
+			ID:      "example.com/nilinfo",
+			PkgPath: "example.com/nilinfo",
+			Name:    "c",
+			Types:   tpkg,
+			Syntax:  []*ast.File{file},
+			Module:  &packages.Module{Path: "example.com"},
+		},
+		SSA: ssapkg,
+		cachedPkgInputs: &packageSection{
+			GoFiles: []fileDigest{{Path: srcPath, ContentHash: digestBytes([]byte(src))}},
+		},
+	}
+	if got := fc.consumerContract(nilInfoPkg, "in-nilinfo", "local-nilinfo"); got.SurfaceLocal != "local-nilinfo" {
+		t.Fatalf("nil TypesInfo fallback = %+v", got)
+	}
+
+	// File digest mismatch falls back to local.
+	mismatchPkg := &aPackage{
+		Package: &packages.Package{
+			ID:        "example.com/c",
+			PkgPath:   "example.com/c",
+			Name:      "c",
+			Types:     tpkg,
+			Syntax:    []*ast.File{file},
+			TypesInfo: info,
+			Module:    &packages.Module{Path: "example.com"},
+		},
+		SSA: ssapkg,
+		cachedPkgInputs: &packageSection{
+			GoFiles: []fileDigest{{Path: srcPath, ContentHash: "wrong-hash"}},
+		},
+	}
+	if got := fc.consumerContract(mismatchPkg, "in-mismatch", "local-mismatch"); got.SurfaceLocal != "local-mismatch" {
+		t.Fatalf("digest mismatch fallback = %+v", got)
+	}
+
+	// Comment inside scalar body skips body erasure (keeps local).
+	sum := digestBytes([]byte(src))
+	commentPkg := &aPackage{
+		Package: &packages.Package{
+			ID:        "example.com/c",
+			PkgPath:   "example.com/c",
+			Name:      "c",
+			Types:     tpkg,
+			Syntax:    []*ast.File{file},
+			TypesInfo: info,
+			Module:    &packages.Module{Path: "example.com"},
+		},
+		SSA: ssapkg,
+		cachedPkgInputs: &packageSection{
+			GoFiles: []fileDigest{{Path: srcPath, ContentHash: sum}},
+		},
+	}
+	if got := fc.consumerContract(commentPkg, "in-comment", "local-comment"); got.SurfaceLocal == "" || len(got.InlineBodies) != 0 {
+		t.Fatalf("comment body = %+v, want non-empty SurfaceLocal and empty InlineBodies", got)
+	}
+
+	// Missing source file on disk (not in Overlay) falls back cleanly.
+	if err := os.Remove(srcPath); err != nil {
+		t.Fatal(err)
+	}
+	if got := fc.consumerContract(commentPkg, "in-missing-disk", "local-missing-disk"); got.SurfaceLocal != "local-missing-disk" {
+		t.Fatalf("missing source file fallback = %+v", got)
+	}
 }
