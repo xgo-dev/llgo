@@ -26,9 +26,10 @@ import (
 	"github.com/xgo-dev/llgo/cmd/compiler/env"
 	"github.com/xgo-dev/llgo/cmd/compiler/internal/cachelock"
 	"github.com/xgo-dev/llgo/cmd/compiler/packages"
+	"golang.org/x/mod/modfile"
 )
 
-const preloadExecutableReceiptVersion = 2
+const preloadExecutableReceiptVersion = 3
 
 // preloadExecutableHitHook is an optional test hook invoked when a build
 // reuses an existing executable before package loading or LLVM initialization.
@@ -335,6 +336,9 @@ func preLoadExecutableKey(c *context, cfg *packages.Config, sourceGo sourceGoCon
 		recordSiblingFileHash(h, "worksum", workClean, "go.work.sum", conf.Overlay)
 		recordSiblingDirExists(h, "workvendor", workClean, "vendor")
 		recordSiblingFileHash(h, "workvendormodules", workClean, filepath.Join("vendor", "modules.txt"), conf.Overlay)
+		if !recordGoWorkMemberModules(h, workClean, conf.Overlay) {
+			return ""
+		}
 	}
 	recordEffectiveGoEnv(h, c.commands, conf.Overlay)
 	if goBin, ok := lookPathInCommandEnv(c.commands, "go"); ok {
@@ -376,6 +380,112 @@ func recordSiblingDirExists(h io.Writer, tag, anchorFile, siblingDir string) {
 		return
 	}
 	fmt.Fprintf(h, "%s=missing:%s\x00", tag, cand)
+}
+
+// recordGoWorkMemberModules parses the active go.work file and hashes every
+// use member's go.mod (plus sibling go.sum and vendor/modules.txt), even when
+// no package from that member enters the import graph (its replace directives
+// still participate in workspace MVS).
+func recordGoWorkMemberModules(h io.Writer, workPath string, overlay map[string][]byte) bool {
+	var data []byte
+	if overlay != nil {
+		if ov, ok := overlay[workPath]; ok {
+			data = ov
+		}
+	}
+	if data == nil {
+		var err error
+		data, err = os.ReadFile(workPath)
+		if err != nil {
+			return false
+		}
+	}
+	wf, err := modfile.ParseWork(workPath, data, nil)
+	if err != nil {
+		return false
+	}
+	workDir := filepath.Dir(workPath)
+	seen := make(map[string]bool, len(wf.Use))
+	members := make([]string, 0, len(wf.Use))
+	for _, u := range wf.Use {
+		if u == nil || u.Path == "" {
+			continue
+		}
+		dir := u.Path
+		if !filepath.IsAbs(dir) {
+			dir = filepath.Join(workDir, dir)
+		}
+		dir = filepath.Clean(dir)
+		if !seen[dir] {
+			seen[dir] = true
+			members = append(members, dir)
+		}
+	}
+	sort.Strings(members)
+	for _, dir := range members {
+		goMod := filepath.Join(dir, "go.mod")
+		fmt.Fprintf(h, "workmember=%s\x00", dir)
+		recordEffectiveGoMod(h, dir, goMod, overlay)
+		recordSiblingFileHash(h, "workmodsum", goMod, "go.sum", overlay)
+		recordSiblingDirExists(h, "workmodvendor", goMod, "vendor")
+		recordSiblingFileHash(h, "workmodvendormodules", goMod, filepath.Join("vendor", "modules.txt"), overlay)
+	}
+	return true
+}
+
+func isGoBuildCandidateFile(name string) bool {
+	if name == "" || name[0] == '.' || name[0] == '_' {
+		return false
+	}
+	if strings.HasSuffix(name, "_test.go") {
+		return false
+	}
+	switch strings.ToLower(filepath.Ext(name)) {
+	case ".go", ".s", ".c", ".cc", ".cpp", ".cxx", ".h", ".hh", ".hpp", ".m", ".mm", ".sx", ".syso":
+		return true
+	default:
+		return false
+	}
+}
+
+// verifyPackageDirDiscoveredFiles proves that every Go/C/asm candidate file
+// currently in p.Dir was already classified by go list into GoFiles,
+// OtherFiles, IgnoredFiles, or appended patch files. This catches files added
+// between go list returning and receipt capture.
+func verifyPackageDirDiscoveredFiles(p *packages.Package, entries []os.DirEntry, extraFiles []string, userOverlay map[string]string) bool {
+	if p == nil || p.Dir == "" {
+		return true
+	}
+	cleanDir := filepath.Clean(p.Dir)
+	known := make(map[string]bool, len(p.GoFiles)+len(p.OtherFiles)+len(p.IgnoredFiles)+len(extraFiles))
+	addKnown := func(files []string) {
+		for _, f := range files {
+			clean := filepath.Clean(f)
+			if filepath.Dir(clean) == cleanDir {
+				known[filepath.Base(clean)] = true
+			}
+		}
+	}
+	addKnown(p.GoFiles)
+	addKnown(p.OtherFiles)
+	addKnown(p.IgnoredFiles)
+	addKnown(extraFiles)
+	for _, e := range entries {
+		if e.IsDir() {
+			continue
+		}
+		name := e.Name()
+		if !isGoBuildCandidateFile(name) || known[name] {
+			continue
+		}
+		if userOverlay != nil {
+			if repl, ok := userOverlay[filepath.Join(cleanDir, name)]; ok && repl == "" {
+				continue
+			}
+		}
+		return false
+	}
+	return true
 }
 
 func hasUserOverlayFlag(flags []string) bool {
@@ -564,7 +674,7 @@ func hashDirEntriesExcluding(entries []os.DirEntry, excludeName string) string {
 	return hex.EncodeToString(h.Sum(nil))
 }
 
-func statWatchedDirsExcluding(dirs []string, excludeDir, excludeName string) ([]depfileDirStat, error) {
+func statWatchedDirsExcludingWithPreRead(dirs []string, preRead map[string][]os.DirEntry, excludeDir, excludeName string) ([]depfileDirStat, error) {
 	if len(dirs) == 0 {
 		return nil, nil
 	}
@@ -579,7 +689,17 @@ func statWatchedDirsExcluding(dirs []string, excludeDir, excludeName string) ([]
 			continue
 		}
 		seen[d] = true
-		entries, err := os.ReadDir(d)
+		var entries []os.DirEntry
+		var err error
+		if preRead != nil {
+			if cached, ok := preRead[d]; ok {
+				entries = cached
+			} else {
+				entries, err = os.ReadDir(d)
+			}
+		} else {
+			entries, err = os.ReadDir(d)
+		}
 		if err != nil {
 			if os.IsNotExist(err) {
 				stats = append(stats, depfileDirStat{Path: d, Exists: false})
@@ -818,6 +938,7 @@ func (c *context) capturePreLoadExecutable(invKey, outputPath string, altPkgs []
 	overlay := c.buildConf.Overlay
 	watchedFiles := make(map[string]string)
 	dirSet := make(map[string]bool)
+	pkgDirEntries := make(map[string][]os.DirEntry)
 	missingSet := make(map[string]bool)
 
 	addFile := func(path string) bool {
@@ -910,7 +1031,16 @@ func (c *context) capturePreLoadExecutable(invKey, outputPath string, altPkgs []
 			return true
 		}
 		if p.Dir != "" {
-			dirSet[filepath.Clean(p.Dir)] = true
+			cleanDir := filepath.Clean(p.Dir)
+			dirSet[cleanDir] = true
+			entries, err := os.ReadDir(cleanDir)
+			if err != nil {
+				return false
+			}
+			if !verifyPackageDirDiscoveredFiles(p, entries, c.patchFiles[p.PkgPath], userOverlay) {
+				return false
+			}
+			pkgDirEntries[cleanDir] = entries
 		}
 		hasCgo := !slices.Equal(p.GoFiles, p.CompiledGoFiles)
 		for _, f := range p.GoFiles {
@@ -1052,7 +1182,7 @@ func (c *context) capturePreLoadExecutable(invKey, outputPath string, altPkgs []
 		dirs = append(dirs, d)
 	}
 	excludeDir, excludeName := preloadOutputExclusion(outputPath, watchedFiles)
-	watchedDirs, err := statWatchedDirsExcluding(dirs, excludeDir, excludeName)
+	watchedDirs, err := statWatchedDirsExcludingWithPreRead(dirs, pkgDirEntries, excludeDir, excludeName)
 	if err != nil {
 		return nil
 	}

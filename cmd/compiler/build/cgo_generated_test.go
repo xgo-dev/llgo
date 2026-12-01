@@ -328,6 +328,50 @@ func TestLoadCgoMetadataCompilerErrors(t *testing.T) {
 	if got := strings.Join(comp.archFlags, " "); got != "-arch arm64 -m64" {
 		t.Fatalf("archFlags = %q, want %q", got, "-arch arm64 -m64")
 	}
+
+	// Cache must re-resolve relative CC against PATH so a newly shadowing
+	// compiler in an earlier PATH entry invalidates the cached compiler.
+	cacheDir := t.TempDir()
+	oldCacheRoot := cacheRootFunc
+	cacheRootFunc = func() string { return cacheDir }
+	t.Cleanup(func() { cacheRootFunc = oldCacheRoot })
+	t.Setenv(llgoBuildCache, "1")
+
+	earlyDir := t.TempDir()
+	lateDir := t.TempDir()
+	lateCC := filepath.Join(lateDir, "benchcc")
+	if err := os.WriteFile(lateCC, []byte("#!/bin/sh\necho late-1.0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	fakeGoRelCC := makeFakeGo(t, `{"CC":"benchcc","GOGCCFLAGS":""}`)
+	relCfg := &packages.Config{
+		Dir: t.TempDir(),
+		Env: []string{"GOROOT=" + fakeGoRelCC, "PATH=" + earlyDir + string(os.PathListSeparator) + lateDir},
+	}
+	cLate1, err := loadCgoMetadataCompiler(relCfg)
+	if err != nil {
+		t.Fatalf("loadCgoMetadataCompiler cold late failed: %v", err)
+	}
+	if cLate1.config.CC != lateCC {
+		t.Fatalf("cold CC = %q, want %q", cLate1.config.CC, lateCC)
+	}
+	// Warm hit still returns lateCC.
+	cLate2, err := loadCgoMetadataCompiler(relCfg)
+	if err != nil || cLate2.config.CC != lateCC {
+		t.Fatalf("warm CC = (%+v, %v), want %q", cLate2, err, lateCC)
+	}
+	// Add shadowing benchcc in earlyDir with PATH unchanged.
+	earlyCC := filepath.Join(earlyDir, "benchcc")
+	if err := os.WriteFile(earlyCC, []byte("#!/bin/sh\necho early-2.0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cEarly, err := loadCgoMetadataCompiler(relCfg)
+	if err != nil {
+		t.Fatalf("loadCgoMetadataCompiler after shadow failed: %v", err)
+	}
+	if cEarly.config.CC != earlyCC {
+		t.Fatalf("shadowed CC = %q, want %q", cEarly.config.CC, earlyCC)
+	}
 }
 
 func TestReloadCgoGeneratedFilesPaths(t *testing.T) {

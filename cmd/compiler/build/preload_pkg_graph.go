@@ -23,11 +23,15 @@ import (
 	"github.com/xgo-dev/llgo/cmd/compiler/packages"
 )
 
-const preloadPkgGraphVersion = 2
+const preloadPkgGraphVersion = 3
 
 // preloadPkgGraphHitHook is an optional test hook invoked when either the app
 // or runtime metadata graph cache hits.
 var preloadPkgGraphHitHook func(kind string)
+
+// preloadPkgGraphBeforeSaveHook is an optional test hook invoked right before
+// saveCachedPkgGraph snapshots watched inputs after package loading.
+var preloadPkgGraphBeforeSaveHook func(prefix string)
 
 type cachedGoFileMeta struct {
 	Path        string `json:"path"`
@@ -191,6 +195,9 @@ func preloadPkgGraphKey(prefix string, conf *Config, cfg *packages.Config, dedup
 		recordSiblingFileHash(h, "worksum", workClean, "go.work.sum", overlay)
 		recordSiblingDirExists(h, "workvendor", workClean, "vendor")
 		recordSiblingFileHash(h, "workvendormodules", workClean, filepath.Join("vendor", "modules.txt"), overlay)
+		if !recordGoWorkMemberModules(h, workClean, overlay) {
+			return ""
+		}
 	}
 	recordEffectiveGoEnv(h, cmdEnv, overlay)
 	if goBin, ok := lookPathInCommandEnv(cmdEnv, "go"); ok {
@@ -407,6 +414,9 @@ func plannedExecutableOutputPath(dir string, conf *Config, initial []*packages.P
 }
 
 func saveCachedPkgGraph(c *context, cfg *packages.Config, sourceGo sourceGoConfig, llgoFiles map[string][]string, prefix, key string, roots []*packages.Package, patchImports []string, excludeOutputPath string, allowBodyEdits bool) {
+	if preloadPkgGraphBeforeSaveHook != nil {
+		preloadPkgGraphBeforeSaveHook(prefix)
+	}
 	if key == "" || len(roots) == 0 || c.preloadUncacheable.Load() || (c.sourceDigests != nil && c.sourceDigests.mutated()) {
 		return
 	}
@@ -451,6 +461,7 @@ func saveCachedPkgGraph(c *context, cfg *packages.Config, sourceGo sourceGoConfi
 	goFilesByPath := make(map[string]cachedGoFileMeta)
 	strictFiles := make(map[string]string)
 	dirSet := make(map[string]bool)
+	pkgDirEntries := make(map[string][]os.DirEntry)
 	missingSet := make(map[string]bool)
 
 	addStrict := func(path string) bool {
@@ -568,7 +579,18 @@ func saveCachedPkgGraph(c *context, cfg *packages.Config, sourceGo sourceGoConfi
 			return false
 		}
 		if p.Dir != "" {
-			dirSet[filepath.Clean(p.Dir)] = true
+			cleanDir := filepath.Clean(p.Dir)
+			dirSet[cleanDir] = true
+			entries, err := os.ReadDir(cleanDir)
+			if err != nil {
+				visitOK = false
+				return false
+			}
+			if !verifyPackageDirDiscoveredFiles(p, entries, llgoFiles[p.PkgPath], userOverlay) {
+				visitOK = false
+				return false
+			}
+			pkgDirEntries[cleanDir] = entries
 		}
 		compiledWithoutPatches := p.CompiledGoFiles
 		if patches := llgoFiles[p.PkgPath]; len(patches) > 0 && len(compiledWithoutPatches) > 0 {
@@ -692,7 +714,7 @@ func saveCachedPkgGraph(c *context, cfg *packages.Config, sourceGo sourceGoConfi
 		dirs = append(dirs, d)
 	}
 	excludeDir, excludeName := preloadGraphOutputExclusion(excludeOutputPath, strictFiles, goFiles)
-	watchedDirs, err := statWatchedDirsExcluding(dirs, excludeDir, excludeName)
+	watchedDirs, err := statWatchedDirsExcludingWithPreRead(dirs, pkgDirEntries, excludeDir, excludeName)
 	if err != nil {
 		return
 	}

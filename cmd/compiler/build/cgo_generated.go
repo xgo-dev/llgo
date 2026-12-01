@@ -325,6 +325,7 @@ type cgoMetadataCompiler struct {
 
 type cachedCgoMetadataCompiler struct {
 	Version   int      `json:"version"`
+	CCName    string   `json:"cc_name"`
 	CC        string   `json:"cc"`
 	CCArgs    []string `json:"cc_args,omitempty"`
 	CCSize    int64    `json:"cc_size"`
@@ -333,7 +334,7 @@ type cachedCgoMetadataCompiler struct {
 	ID        string   `json:"id"`
 }
 
-const cgoMetadataCompilerCacheVersion = 1
+const cgoMetadataCompilerCacheVersion = 2
 
 func cgoMetadataCompilerCachePath(commands commandEnv, goBin string) string {
 	if !cacheEnabled() || goBin == "" {
@@ -362,15 +363,17 @@ func loadCgoMetadataCompiler(cfg *packages.Config) (*cgoMetadataCompiler, error)
 	if cachePath != "" {
 		if raw, err := os.ReadFile(cachePath); err == nil {
 			var cached cachedCgoMetadataCompiler
-			if json.Unmarshal(raw, &cached) == nil && cached.Version == cgoMetadataCompilerCacheVersion && cached.CC != "" && cached.ID != "" {
-				if fi, err := os.Stat(cached.CC); err == nil && !fi.IsDir() && fi.Size() == cached.CCSize && fi.ModTime().UnixNano() == cached.CCModTime {
-					e := withEnv(cfg.Env, "CFLAGS=", "CCFLAGS=")
-					return &cgoMetadataCompiler{
-						config:    clang.Config{CC: cached.CC, CCArgs: cached.CCArgs},
-						archFlags: cached.ArchFlags,
-						env:       e,
-						id:        cached.ID,
-					}, nil
+			if json.Unmarshal(raw, &cached) == nil && cached.Version == cgoMetadataCompilerCacheVersion && cached.CCName != "" && cached.CC != "" && cached.ID != "" {
+				if resolved, ok := lookPathInCommandEnv(commands, cached.CCName); ok && resolved == cached.CC {
+					if fi, err := os.Stat(cached.CC); err == nil && !fi.IsDir() && fi.Size() == cached.CCSize && fi.ModTime().UnixNano() == cached.CCModTime {
+						e := withEnv(cfg.Env, "CFLAGS=", "CCFLAGS=")
+						return &cgoMetadataCompiler{
+							config:    clang.Config{CC: cached.CC, CCArgs: cached.CCArgs},
+							archFlags: cached.ArchFlags,
+							env:       e,
+							id:        cached.ID,
+						}, nil
+					}
 				}
 			}
 		}
@@ -417,6 +420,7 @@ func loadCgoMetadataCompiler(cfg *packages.Config) (*cgoMetadataCompiler, error)
 		if fi, err := os.Stat(path); err == nil && !fi.IsDir() {
 			if raw, err := json.Marshal(cachedCgoMetadataCompiler{
 				Version:   cgoMetadataCompilerCacheVersion,
+				CCName:    cc[0],
 				CC:        path,
 				CCArgs:    cc[1:],
 				CCSize:    fi.Size(),

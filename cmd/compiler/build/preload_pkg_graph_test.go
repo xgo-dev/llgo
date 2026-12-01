@@ -266,3 +266,155 @@ func TestPreLoadPkgGraphHeaderSigHelpers(t *testing.T) {
 		t.Fatal("ordinary pure-Go file should not be flagged graph-sensitive")
 	}
 }
+
+func TestPreLoadMidBuildNewGoFileAbandonsAAndB(t *testing.T) {
+	if runtime.GOOS != "darwin" {
+		t.Skip("Darwin incremental build cache test")
+	}
+	_, goCount, resetGo := setupCountingGoWrapper(t)
+	_, llvmCount, preloadExeHits := isolatePreloadTestEnv(t)
+	appHits, _ := installPkgGraphHitCounter(t)
+
+	for _, bypassA := range []bool{false, true} {
+		name := "A+B"
+		if bypassA {
+			name = "B-only"
+		}
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			out := filepath.Join(dir, "app")
+			outForce := filepath.Join(t.TempDir(), "app-force")
+			writeFile(t, filepath.Join(dir, "go.mod"), "module example.org/midnewgo\n\ngo 1.24\n")
+			writeFile(t, filepath.Join(dir, "main.go"), "package main\nvar msg = \"one\"\nfunc main(){ print(msg) }\n")
+
+			// Create extra.go AFTER go list returns and BEFORE saveCachedPkgGraph
+			// and capturePreLoadExecutable snapshot p.Dir.
+			var created atomic.Bool
+			oldHook := preloadPkgGraphBeforeSaveHook
+			preloadPkgGraphBeforeSaveHook = func(prefix string) {
+				if prefix == "pkggraph" && created.CompareAndSwap(false, true) {
+					writeFile(t, filepath.Join(dir, "extra.go"), "package main\nfunc init() { msg = \"two\" }\n")
+				}
+			}
+			t.Cleanup(func() { preloadPkgGraphBeforeSaveHook = oldHook })
+
+			buildOnce := func(outPath string, force bool) {
+				t.Helper()
+				conf := NewDefaultConf(ModeBuild)
+				conf.OutFile = outPath
+				conf.ForceRebuild = force
+				if _, err := Build(Invocation{Args: []string{"."}, Dir: dir, Config: conf, artifactOnly: true}); err != nil {
+					t.Fatalf("build failed: %v", err)
+				}
+			}
+
+			buildOnce(out, false)
+			if !created.Load() {
+				t.Fatal("before-save hook did not run")
+			}
+			runAndCheckOutput(t, out, "build1", "one")
+
+			if bypassA {
+				// Remove output so Commit A cannot hit and Commit B is tested directly.
+				_ = os.Remove(out)
+			}
+
+			resetGo()
+			llvmCount.Store(0)
+			preloadExeHits.Store(0)
+			appHits.Store(0)
+			buildOnce(out, false)
+			if preloadExeHits.Load() != 0 || appHits.Load() != 0 || goCount() == 0 {
+				t.Fatalf("build2 (%s): expected miss on both A and B, got exe=%d app=%d go=%d", name, preloadExeHits.Load(), appHits.Load(), goCount())
+			}
+			runAndCheckOutput(t, out, "build2", "two")
+
+			buildOnce(outForce, true)
+			runAndCheckOutput(t, outForce, "force", "two")
+		})
+	}
+}
+
+func TestPreLoadGoWorkUnusedMemberReplaceChangeAAndB(t *testing.T) {
+	if runtime.GOOS != "darwin" {
+		t.Skip("Darwin incremental build cache test")
+	}
+	_, goCount, resetGo := setupCountingGoWrapper(t)
+	_, _, preloadExeHits := isolatePreloadTestEnv(t)
+	appHits, _ := installPkgGraphHitCounter(t)
+
+	root := t.TempDir()
+	appDir := filepath.Join(root, "app")
+	policyDir := filepath.Join(root, "policy")
+	d1Dir := filepath.Join(root, "d1")
+	d2Dir := filepath.Join(root, "d2")
+	d3Dir := filepath.Join(root, "d3")
+	for _, d := range []string{appDir, policyDir, d1Dir, d2Dir, d3Dir} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	workPath := filepath.Join(root, "go.work")
+	writeFile(t, workPath, "go 1.24\n\nuse (\n\t./app\n\t./policy\n)\n")
+	writeFile(t, filepath.Join(d1Dir, "go.mod"), "module example.org/dep\n\ngo 1.24\n")
+	writeFile(t, filepath.Join(d1Dir, "dep.go"), "package dep\nfunc Val() string { return \"d1\" }\n")
+	writeFile(t, filepath.Join(d2Dir, "go.mod"), "module example.org/dep\n\ngo 1.24\n")
+	writeFile(t, filepath.Join(d2Dir, "dep.go"), "package dep\nfunc Val() string { return \"d2\" }\n")
+	writeFile(t, filepath.Join(d3Dir, "go.mod"), "module example.org/dep\n\ngo 1.24\n")
+	writeFile(t, filepath.Join(d3Dir, "dep.go"), "package dep\nfunc Val() string { return \"d3\" }\n")
+	writeFile(t, filepath.Join(appDir, "go.mod"), "module example.org/app\n\ngo 1.24\n\nrequire example.org/dep v0.0.0\n")
+	writeFile(t, filepath.Join(appDir, "main.go"), "package main\nimport \"example.org/dep\"\nfunc main(){ print(dep.Val()) }\n")
+	policyGoMod := filepath.Join(policyDir, "go.mod")
+	writeFile(t, filepath.Join(policyDir, "policy.go"), "package policy\n")
+	writeFile(t, policyGoMod, "module example.org/policy\n\ngo 1.24\n\nreplace example.org/dep => ../d1\n")
+
+	t.Setenv("GOWORK", workPath)
+	out := filepath.Join(appDir, "appbin")
+	outForce := filepath.Join(t.TempDir(), "appbin-force")
+
+	buildOnce := func(outPath string, force bool) {
+		t.Helper()
+		conf := NewDefaultConf(ModeBuild)
+		conf.OutFile = outPath
+		conf.ForceRebuild = force
+		if _, err := Build(Invocation{Args: []string{"."}, Dir: appDir, Config: conf, artifactOnly: true}); err != nil {
+			t.Fatalf("build failed: %v", err)
+		}
+	}
+
+	// 1. Cold build outputs d1; warm build hits Commit A.
+	buildOnce(out, false)
+	runAndCheckOutput(t, out, "cold-d1", "d1")
+	preloadExeHits.Store(0)
+	buildOnce(out, false)
+	if preloadExeHits.Load() != 1 {
+		t.Fatalf("warm-d1: expected Commit A hit, got %d", preloadExeHits.Load())
+	}
+
+	// 2. Change replace ONLY in unused workspace member policy/go.mod -> A+B MUST miss and output d2.
+	writeFile(t, policyGoMod, "module example.org/policy\n\ngo 1.24\n\nreplace example.org/dep => ../d2\n")
+	resetGo()
+	preloadExeHits.Store(0)
+	appHits.Store(0)
+	buildOnce(out, false)
+	if preloadExeHits.Load() != 0 || appHits.Load() != 0 || goCount() == 0 {
+		t.Fatalf("policy replace change (A+B): expected miss, got exe=%d app=%d go=%d", preloadExeHits.Load(), appHits.Load(), goCount())
+	}
+	runAndCheckOutput(t, out, "after-policy-d2", "d2")
+	buildOnce(outForce, true)
+	runAndCheckOutput(t, outForce, "force-d2", "d2")
+
+	// 3. Bypass Commit A (delete out) and switch policy/go.mod to fresh d3 -> Commit B alone MUST miss and output d3.
+	_ = os.Remove(out)
+	writeFile(t, policyGoMod, "module example.org/policy\n\ngo 1.24\n\nreplace example.org/dep => ../d3\n")
+	resetGo()
+	preloadExeHits.Store(0)
+	appHits.Store(0)
+	buildOnce(out, false)
+	if preloadExeHits.Load() != 0 || appHits.Load() != 0 || goCount() == 0 {
+		t.Fatalf("policy replace change (B-only): expected miss, got exe=%d app=%d go=%d", preloadExeHits.Load(), appHits.Load(), goCount())
+	}
+	runAndCheckOutput(t, out, "after-policy-d3-B-only", "d3")
+	buildOnce(outForce, true)
+	runAndCheckOutput(t, outForce, "force-d3", "d3")
+}
