@@ -4,7 +4,9 @@
 package build
 
 import (
+	"encoding/json"
 	"fmt"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -239,7 +241,7 @@ func TestPrepareCGUShardModuleKeepsSingleShardPrivatesLocal(t *testing.T) {
 	}
 }
 
-func TestModuleHasGlobalAliasDetectsDirectAndConstExprAliases(t *testing.T) {
+func TestModuleHasGlobalIndirectSymbolDetectsAliasAndIFunc(t *testing.T) {
 	ctx := gllvm.NewContext()
 	defer ctx.Dispose()
 	mod := ctx.NewModule("alias_check")
@@ -254,13 +256,90 @@ func TestModuleHasGlobalAliasDetectsDirectAndConstExprAliases(t *testing.T) {
 	builder.SetInsertPointAtEnd(bb)
 	builder.CreateRet(gllvm.ConstInt(i32, 42, false))
 
-	if moduleHasGlobalAlias(mod) {
-		t.Fatal("expected module without aliases to return false")
+	if moduleHasGlobalIndirectSymbol(mod) {
+		t.Fatal("expected module without indirect symbols to return false")
 	}
 
 	gllvm.AddAlias(mod, fnTy, 0, fn, "alt_review_test")
-	if !moduleHasGlobalAlias(mod) {
+	if !moduleHasGlobalIndirectSymbol(mod) {
 		t.Fatal("expected module with function GlobalAlias to return true")
+	}
+
+	// GlobalIFunc must also be detected via resolver use-list.
+	irPath := filepath.Join(t.TempDir(), "ifunc.ll")
+	ir := `target triple = "x86_64-unknown-linux-gnu"
+@ifunc_review_test = ifunc i32 (), ptr @resolver
+define i32 @impl() {
+  ret i32 42
+}
+define ptr @resolver() {
+  ret ptr @impl
+}
+`
+	if err := os.WriteFile(irPath, []byte(ir), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	buf, err := gllvm.NewMemoryBufferFromFile(irPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ifuncMod, err := ctx.ParseIR(buf)
+	if err != nil {
+		t.Fatalf("ParseIR failed: %v", err)
+	}
+	defer ifuncMod.Dispose()
+	if !moduleHasGlobalIndirectSymbol(ifuncMod) {
+		t.Fatal("expected module with GlobalIFunc to return true")
+	}
+}
+
+func TestModuleHasMultiMemberComdat(t *testing.T) {
+	ctx := gllvm.NewContext()
+	defer ctx.Dispose()
+	i32 := ctx.Int32Type()
+	fnTy := gllvm.FunctionType(i32, nil, false)
+	b := ctx.NewBuilder()
+	defer b.Dispose()
+
+	// Single-member COMDAT group is safe.
+	modSingle := ctx.NewModule("comdat_single")
+	defer modSingle.Dispose()
+	c1 := modSingle.Comdat("grp_single")
+	c1.SetSelectionKind(gllvm.AnyComdatSelectionKind)
+	f1 := gllvm.AddFunction(modSingle, "f1", fnTy)
+	f1.SetComdat(c1)
+	bb := ctx.AddBasicBlock(f1, "entry")
+	b.SetInsertPointAtEnd(bb)
+	b.CreateRet(gllvm.ConstInt(i32, 1, false))
+	if moduleHasMultiMemberComdat(modSingle) {
+		t.Fatal("expected single-member COMDAT group to be allowed")
+	}
+
+	// Two functions sharing a COMDAT group must disable sharding.
+	f2 := gllvm.AddFunction(modSingle, "f2", fnTy)
+	f2.SetComdat(c1)
+	bb2 := ctx.AddBasicBlock(f2, "entry")
+	b.SetInsertPointAtEnd(bb2)
+	b.CreateRet(gllvm.ConstInt(i32, 2, false))
+	if !moduleHasMultiMemberComdat(modSingle) {
+		t.Fatal("expected two-function COMDAT group to disable CGU sharding")
+	}
+
+	// A global and a function sharing a COMDAT group must also disable sharding.
+	modMixed := ctx.NewModule("comdat_mixed")
+	defer modMixed.Dispose()
+	cm := modMixed.Comdat("grp_mixed")
+	cm.SetSelectionKind(gllvm.AnyComdatSelectionKind)
+	g := gllvm.AddGlobal(modMixed, i32, "g_mixed")
+	g.SetInitializer(gllvm.ConstInt(i32, 7, false))
+	g.SetComdat(cm)
+	fm := gllvm.AddFunction(modMixed, "f_mixed", fnTy)
+	fm.SetComdat(cm)
+	bbm := ctx.AddBasicBlock(fm, "entry")
+	b.SetInsertPointAtEnd(bbm)
+	b.CreateRet(gllvm.ConstInt(i32, 3, false))
+	if !moduleHasMultiMemberComdat(modMixed) {
+		t.Fatal("expected mixed global+function COMDAT group to disable CGU sharding")
 	}
 }
 
@@ -327,16 +406,72 @@ func TestModuleHasEscapingBlockAddress(t *testing.T) {
 	if !moduleHasEscapingBlockAddress(modGlobal) {
 		t.Fatal("expected global jump table blockaddress to disable CGU sharding")
 	}
+
+	// Case 3: cross-function blockaddress must also disable sharding.
+	modCross := ctx.NewModule("ba_cross")
+	defer modCross.Dispose()
+	cfn := gllvm.AddFunction(modCross, "callee", fnTy)
+	centry := ctx.AddBasicBlock(cfn, "entry")
+	cl0 := ctx.AddBasicBlock(cfn, "l0")
+	b.SetInsertPointAtEnd(centry)
+	b.CreateBr(cl0)
+	b.SetInsertPointAtEnd(cl0)
+	b.CreateRet(gllvm.ConstInt(i32, 5, false))
+	retPtrTy := gllvm.FunctionType(ptrTy, nil, false)
+	other := gllvm.AddFunction(modCross, "other", retPtrTy)
+	oentry := ctx.AddBasicBlock(other, "entry")
+	b.SetInsertPointAtEnd(oentry)
+	b.CreateRet(gllvm.BlockAddress(cfn, cl0))
+	if err := gllvm.VerifyModule(modCross, gllvm.ReturnStatusAction); err != nil {
+		t.Fatalf("modCross invalid: %v", err)
+	}
+	if !moduleHasEscapingBlockAddress(modCross) {
+		t.Fatal("expected cross-function blockaddress to disable CGU sharding")
+	}
+}
+
+// writeMultiBBShardableFuncs appends 140 non-inlined functions that retain
+// multiple basic blocks after -Os (via non-inlined conditional calls to sink),
+// ensuring the compiled module stays well above the CGU 128-func / 256-BB floor.
+func writeMultiBBShardableFuncs(src *strings.Builder) {
+	src.WriteString("var sinkAcc = 1\n")
+	src.WriteString("//go:noinline\nfunc sink(v int) int { sinkAcc ^= v; return sinkAcc }\n")
+	for i := range 140 {
+		fmt.Fprintf(src, "//go:noinline\nfunc fn%d(x int) int { if x < 0 { return sink(-x) + %d }; if x > 100 { return sink(x+1) + %d }; return x + %d }\n", i, i, i, i)
+	}
+}
+
+func tracePackageCGUShards(t *testing.T, tracePath, pkgPath string) int {
+	t.Helper()
+	raw, err := os.ReadFile(tracePath)
+	if err != nil {
+		t.Fatalf("read trace %s: %v", tracePath, err)
+	}
+	var events []buildTraceEvent
+	if err := json.Unmarshal(raw, &events); err != nil {
+		t.Fatalf("decode trace %s: %v", tracePath, err)
+	}
+	for _, ev := range events {
+		if ev.Category != "llgo.backend+publish" {
+			continue
+		}
+		if pkg, _ := ev.Args["package"].(string); pkg == pkgPath {
+			if n, ok := ev.Args["cgu_shards"].(float64); ok {
+				return int(n)
+			}
+		}
+	}
+	t.Fatalf("trace %s missing cgu_shards for package %s", tracePath, pkgPath)
+	return 0
 }
 
 func TestParallelCodegenSkipsModuleWithBlockAddressJumpTable(t *testing.T) {
 	t.Setenv("GOWORK", "off")
+	t.Setenv(llgoBuildCache, "1")
 	var src strings.Builder
 	src.WriteString("package main\nimport \"os\"\n")
-	src.WriteString("//go:noinline\nfunc dispatchTable(i int32) int32 { return i - 99 }\n")
-	for i := range 140 {
-		fmt.Fprintf(&src, "//go:noinline\nfunc fn%d(x int) int { if x < 0 { return -x }; return x + %d }\n", i, i)
-	}
+	src.WriteString("//go:noinline\nfunc dispatchTable(i int32) int32 { return i + 20 }\n")
+	writeMultiBBShardableFuncs(&src)
 	src.WriteString("func main() {\n\tsum := 0\n")
 	for i := range 140 {
 		fmt.Fprintf(&src, "\tsum += fn%d(1)\n", i)
@@ -345,12 +480,32 @@ func TestParallelCodegenSkipsModuleWithBlockAddressJumpTable(t *testing.T) {
 	src.WriteString("\tprintln(sum, dispatchTable(n-1)+dispatchTable(n))\n}\n")
 
 	dir := writeMultiBuildModule(t, map[string]string{"main.go": src.String()})
+
+	// Control arm: the exact same fixture with a no-op ModuleHook at -p=4 MUST
+	// exceed the post--Os BB threshold and actually emit > 1 CGU shard.
+	t.Run("control-sharded-p=4", func(t *testing.T) {
+		cfg := NewDefaultConf(ModeBuild)
+		cfg.OptLevel = optlevel.Os
+		cfg.BuildParallelism = 4
+		cfg.BuildTrace = filepath.Join(t.TempDir(), "trace.json")
+		cfg.OutFile = filepath.Join(dir, "probe_ctrl"+defaultAppExt(cfg))
+		cfg.ModuleHook = func(pkg Package) {}
+		if _, err := Build(Invocation{Args: []string{"."}, Dir: dir, Config: cfg}); err != nil {
+			t.Fatalf("control build failed: %v", err)
+		}
+		if shards := tracePackageCGUShards(t, cfg.BuildTrace, "example.com/multibuild"); shards <= 1 {
+			t.Fatalf("expected control fixture to emit >1 CGU shards at -p=4, got %d", shards)
+		}
+		// dispatchTable(0)+dispatchTable(1) = 20+21 = 41
+		assertBuiltProgram(t, cfg.OutFile, "9870 41")
+	})
+
 	for _, p := range []int{1, 4} {
-		t.Run(fmt.Sprintf("p=%d", p), func(t *testing.T) {
+		t.Run(fmt.Sprintf("jump-table-p=%d", p), func(t *testing.T) {
 			cfg := NewDefaultConf(ModeBuild)
 			cfg.OptLevel = optlevel.Os
 			cfg.BuildParallelism = p
-			cfg.ForceRebuild = true
+			cfg.BuildTrace = filepath.Join(t.TempDir(), "trace.json")
 			cfg.OutFile = filepath.Join(dir, fmt.Sprintf("probe_jt_p%d%s", p, defaultAppExt(cfg)))
 			injected := false
 			cfg.ModuleHook = func(pkg Package) {
@@ -400,6 +555,9 @@ func TestParallelCodegenSkipsModuleWithBlockAddressJumpTable(t *testing.T) {
 			if !injected {
 				t.Fatal("expected ModuleHook to inject blockaddress jump table into dispatchTable")
 			}
+			if shards := tracePackageCGUShards(t, cfg.BuildTrace, "example.com/multibuild"); shards != 1 {
+				t.Fatalf("expected blockaddress jump table module to fall back to 1 shard at -p=%d, got %d", p, shards)
+			}
 			// Runtime assertion: sum=9870 and dispatchTable(0)+dispatchTable(1)=11+29=40.
 			assertBuiltProgram(t, cfg.OutFile, "9870 40")
 		})
@@ -408,11 +566,10 @@ func TestParallelCodegenSkipsModuleWithBlockAddressJumpTable(t *testing.T) {
 
 func TestParallelCodegenSkipsModuleWithFunctionAlias(t *testing.T) {
 	t.Setenv("GOWORK", "off")
+	t.Setenv(llgoBuildCache, "1")
 	var src strings.Builder
 	src.WriteString("package main\n")
-	for i := range 140 {
-		fmt.Fprintf(&src, "//go:noinline\nfunc fn%d(x int) int { if x < 0 { return -x }; return x + %d }\n", i, i)
-	}
+	writeMultiBBShardableFuncs(&src)
 	src.WriteString("func main() {\n\tsum := 0\n")
 	for i := range 140 {
 		fmt.Fprintf(&src, "\tsum += fn%d(1)\n", i)
@@ -425,7 +582,7 @@ func TestParallelCodegenSkipsModuleWithFunctionAlias(t *testing.T) {
 			cfg := NewDefaultConf(ModeBuild)
 			cfg.OptLevel = optlevel.Os
 			cfg.BuildParallelism = p
-			cfg.ForceRebuild = true
+			cfg.BuildTrace = filepath.Join(t.TempDir(), "trace.json")
 			cfg.OutFile = filepath.Join(dir, fmt.Sprintf("probe_p%d%s", p, defaultAppExt(cfg)))
 			aliasAdded := false
 			cfg.ModuleHook = func(pkg Package) {
@@ -446,6 +603,9 @@ func TestParallelCodegenSkipsModuleWithFunctionAlias(t *testing.T) {
 			}
 			if !aliasAdded {
 				t.Fatal("expected ModuleHook to inject function alias alt_review_test")
+			}
+			if shards := tracePackageCGUShards(t, cfg.BuildTrace, "example.com/multibuild"); shards != 1 {
+				t.Fatalf("expected alias module to fall back to 1 shard at -p=%d, got %d", p, shards)
 			}
 			assertBuiltProgram(t, cfg.OutFile, "9870")
 		})
@@ -505,11 +665,10 @@ func TestNormalizeNativeActionBuffers(t *testing.T) {
 
 func TestParallelCodegenEndToEndLargePackage(t *testing.T) {
 	t.Setenv("GOWORK", "off")
+	t.Setenv(llgoBuildCache, "1")
 	var src strings.Builder
-	src.WriteString("package main\nvar secret = 1\n")
-	for i := range 140 {
-		fmt.Fprintf(&src, "//go:noinline\nfunc fn%d(x int) int { if x < 0 { return -x + secret }; return x + %d }\n", i, i)
-	}
+	src.WriteString("package main\n")
+	writeMultiBBShardableFuncs(&src)
 	src.WriteString("//go:noinline\nfunc withDefer(x int) (res int) {\n\tdefer func() { res += 1 }()\n\treturn x\n}\n")
 	src.WriteString("func main() {\n\tsum := 0\n")
 	for i := range 140 {
@@ -518,12 +677,26 @@ func TestParallelCodegenEndToEndLargePackage(t *testing.T) {
 	src.WriteString("\tprintln(withDefer(sum))\n}\n")
 
 	dir := writeMultiBuildModule(t, map[string]string{"main.go": src.String()})
+	// First build warms dependency caches so the second build compiles only main
+	// with idle scheduler slots available for parallel CGU sharding.
+	warmCfg := NewDefaultConf(ModeBuild)
+	warmCfg.OptLevel = optlevel.Os
+	warmCfg.BuildParallelism = 4
+	warmCfg.OutFile = filepath.Join(dir, "probe_warm"+defaultAppExt(warmCfg))
+	if _, err := Build(Invocation{Args: []string{"."}, Dir: dir, Config: warmCfg}); err != nil {
+		t.Fatal(err)
+	}
+
 	cfg := NewDefaultConf(ModeBuild)
 	cfg.OptLevel = optlevel.Os
 	cfg.BuildParallelism = 4
+	cfg.BuildTrace = filepath.Join(t.TempDir(), "trace.json")
 	cfg.OutFile = filepath.Join(dir, "probe"+defaultAppExt(cfg))
 	if _, err := Build(Invocation{Args: []string{"."}, Dir: dir, Config: cfg}); err != nil {
 		t.Fatal(err)
+	}
+	if shards := tracePackageCGUShards(t, cfg.BuildTrace, "example.com/multibuild"); shards <= 1 {
+		t.Fatalf("expected large package with defer to emit >1 CGU shards at -p=4, got %d", shards)
 	}
 	// sum_{i=0..139} (1 + i) + 1 = 9871
 	assertBuiltProgram(t, cfg.OutFile, "9871")

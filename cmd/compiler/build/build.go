@@ -3855,6 +3855,9 @@ func buildPkg(ctx *context, task *packageBuildTask, verbose bool) error {
 	if err := compilePackageModule(ctx, aPkg, externs, verbose); err != nil {
 		return err
 	}
+	if n := countNativeObjectBuffers(aPkg.ObjBuffers); n > 0 {
+		task.trace.setArg("cgu_shards", n)
+	}
 	if action != "" && len(aPkg.ObjFiles) == 0 && normalizeNativeActionBuffers(aPkg, filepath.Base(aPkg.ExportFile)) {
 		task.nativeAction = action
 	}

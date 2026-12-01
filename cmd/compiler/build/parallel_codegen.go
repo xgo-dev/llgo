@@ -50,6 +50,16 @@ type cguPlan struct {
 	funcs   []cguFuncPlan   // indexed by module function order
 }
 
+func countNativeObjectBuffers(bufs []packageArchiveBuffer) int {
+	n := 0
+	for _, b := range bufs {
+		if b.name != packagePCLNMember {
+			n++
+		}
+	}
+	return n
+}
+
 func normalizeNativeActionBuffers(aPkg *aPackage, base string) bool {
 	if len(aPkg.ObjBuffers) == 0 {
 		return false
@@ -159,7 +169,7 @@ func parallelCodegenMaxShards(ctx *context, pkg llvmgen.Package) int {
 		return 1
 	}
 	mod := pkg.Module()
-	if mod.IsNil() || moduleHasGlobalAlias(mod) || moduleHasEscapingBlockAddress(mod) {
+	if mod.IsNil() || moduleHasGlobalIndirectSymbol(mod) || moduleHasMultiMemberComdat(mod) || moduleHasEscapingBlockAddress(mod) {
 		return 1
 	}
 	definedFuncs := 0
@@ -191,25 +201,26 @@ func parallelCodegenMaxShards(ctx *context, pkg llvmgen.Package) int {
 	return shards
 }
 
-// moduleHasGlobalAlias reports whether any global variable or function in mod
-// is referenced by an LLVM GlobalAlias (directly or through a constant
-// expression). This catches aliases injected directly into LLVM IR (for
-// example via ModuleHook) in addition to compiler-tracked zero-sized aliases.
-func moduleHasGlobalAlias(mod gllvm.Module) bool {
+// moduleHasGlobalIndirectSymbol reports whether any global variable or function
+// in mod is referenced by a GlobalIndirectSymbol (GlobalAlias or GlobalIFunc,
+// directly or through a constant expression). Splitting such modules can leave
+// an alias or IFunc resolver as a declaration in another shard, causing LLVM
+// verification or linker failures.
+func moduleHasGlobalIndirectSymbol(mod gllvm.Module) bool {
 	for g := mod.FirstGlobal(); !g.IsNil(); g = gllvm.NextGlobal(g) {
-		if valueHasGlobalAliasUse(g, 0) {
+		if valueHasGlobalIndirectSymbolUse(g, 0) {
 			return true
 		}
 	}
 	for fn := mod.FirstFunction(); !fn.IsNil(); fn = gllvm.NextFunction(fn) {
-		if valueHasGlobalAliasUse(fn, 0) {
+		if valueHasGlobalIndirectSymbolUse(fn, 0) {
 			return true
 		}
 	}
 	return false
 }
 
-func valueHasGlobalAliasUse(v gllvm.Value, depth int) bool {
+func valueHasGlobalIndirectSymbolUse(v gllvm.Value, depth int) bool {
 	if depth > parallelCodegenMaxUseDepth {
 		return true
 	}
@@ -218,11 +229,44 @@ func valueHasGlobalAliasUse(v gllvm.Value, depth int) bool {
 		if user.IsNil() {
 			continue
 		}
-		if !user.IsAGlobalAlias().IsNil() {
+		// Any GlobalValue that is neither a GlobalVariable nor a Function is
+		// a GlobalIndirectSymbol (GlobalAlias or GlobalIFunc).
+		if !user.IsAGlobalValue().IsNil() && user.IsAGlobalVariable().IsNil() && user.IsAFunction().IsNil() {
 			return true
 		}
 		if !user.IsAConstant().IsNil() && user.IsAGlobalValue().IsNil() {
-			if valueHasGlobalAliasUse(user, depth+1) {
+			if valueHasGlobalIndirectSymbolUse(user, depth+1) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// moduleHasMultiMemberComdat reports whether two or more defined globals or
+// functions in mod share the same COMDAT group. Splitting a multi-member COMDAT
+// group across shards lets ELF linkers discard one shard's group and drop
+// symbols defined only in that shard.
+func moduleHasMultiMemberComdat(mod gllvm.Module) bool {
+	comdatCounts := make(map[gllvm.Comdat]int)
+	for g := mod.FirstGlobal(); !g.IsNil(); g = gllvm.NextGlobal(g) {
+		if g.Initializer().IsNil() || isLLVMReservedGlobal(g.Name()) {
+			continue
+		}
+		if c := g.Comdat(); c.C != nil {
+			comdatCounts[c]++
+			if comdatCounts[c] > 1 {
+				return true
+			}
+		}
+	}
+	for fn := mod.FirstFunction(); !fn.IsNil(); fn = gllvm.NextFunction(fn) {
+		if fn.IsDeclaration() || fn.Linkage() == gllvm.AvailableExternallyLinkage {
+			continue
+		}
+		if c := fn.Comdat(); c.C != nil {
+			comdatCounts[c]++
+			if comdatCounts[c] > 1 {
 				return true
 			}
 		}
@@ -232,30 +276,32 @@ func valueHasGlobalAliasUse(v gllvm.Value, depth int) bool {
 
 // moduleHasEscapingBlockAddress reports whether any blockaddress(@fn, %bb)
 // constant in mod is referenced outside fn itself (for example in a global jump
-// table initializer or another function). Stripping fn's basic blocks in a CGU
-// shard that does not own fn would replace such blockaddress entries with
-// inttoptr (i32 1 to ptr), silently corrupting runtime dispatch even though
-// LLVMVerifyModule and linking still succeed. Intra-function blockaddress uses
-// (such as LLGo's defer indirectbr inside fn) remain safe because fn's body and
-// uses are kept or stripped together.
+// table initializer or another function). In LLVM 22, BlockAddress holds a
+// single BasicBlock operand and lives in the BasicBlock's use-list rather than
+// the Function's use-list. Stripping fn's basic blocks in a CGU shard that does
+// not own fn replaces such blockaddress entries with inttoptr (i32 1 to ptr),
+// silently corrupting runtime dispatch even though LLVMVerifyModule and linking
+// still succeed. Intra-function blockaddress uses (such as LLGo's defer
+// indirectbr inside fn) remain safe because fn's body and uses are kept or
+// stripped together.
 func moduleHasEscapingBlockAddress(mod gllvm.Module) bool {
 	for fn := mod.FirstFunction(); !fn.IsNil(); fn = gllvm.NextFunction(fn) {
 		if fn.IsDeclaration() {
 			continue
 		}
-		for u := fn.FirstUse(); !u.IsNil(); u = u.NextUse() {
-			user := u.User()
-			if isBlockAddressValue(user) && blockAddressEscapesFunction(user, fn, 0) {
-				return true
+		for bb := fn.FirstBasicBlock(); !bb.IsNil(); bb = gllvm.NextBasicBlock(bb) {
+			for u := bb.AsValue().FirstUse(); !u.IsNil(); u = u.NextUse() {
+				user := u.User()
+				if user.IsNil() || user.IsAConstant().IsNil() {
+					continue
+				}
+				if blockAddressEscapesFunction(user, fn, 0) {
+					return true
+				}
 			}
 		}
 	}
 	return false
-}
-
-func isBlockAddressValue(v gllvm.Value) bool {
-	return !v.IsNil() && !v.IsAConstant().IsNil() && v.IsAGlobalValue().IsNil() &&
-		v.OperandsCount() == 2 && !v.Operand(1).IsABasicBlock().IsNil()
 }
 
 func blockAddressEscapesFunction(v gllvm.Value, ownerFn gllvm.Value, depth int) bool {
