@@ -9,11 +9,13 @@ LLGo is a Go compiler based on LLVM designed to better integrate Go with the C e
 ## Project Structure
 
 - `cmd/llgo` - Main llgo compiler command (usage similar to `go` command)
-- `cl/` - Core compiler logic that converts Go packages to LLVM IR
-- `ssa/` - LLVM IR file generation using Go SSA semantics
-- `internal/build/` - Build process orchestration
+- `cmd/compiler/cl/` - Lowers Go SSA and compiler decisions to the LLVM backend
+- `ssa/` - Pure-Go source SSA over `llgo/types`
+- `cmd/compiler/ssaopt/` - Go-semantic analysis and optimization decisions
+- `cmd/compiler/llvmgen/` - Target-specific LLVM IR generation
+- `cmd/compiler/build/` - Build process orchestration
 - `runtime/` - LLGo runtime library
-- `chore/` - Development tools (llgen, llpyg, ssadump, etc.)
+- `cmd/chore/` - Development tools (llgen, litgen, ssadump, etc.)
 - `_demo/` - Example programs demonstrating C/C++ interop (`c/hello`, `c/qsort`) and Python integration (`py/callpy`, `py/numpy`)
 - `_cmptest/` - Comparison tests to verify the same program gets the same output with Go and LLGo
 
@@ -27,7 +29,7 @@ The following commands and workflows are essential when fixing bugs or implement
 
 ### Run all tests
 ```bash
-go test ./...
+go test ./... ./cmd/...
 ```
 
 **Note:** Some tests may fail if optional dependencies (like Python) are not properly configured. The test suite includes comprehensive tests for:
@@ -46,7 +48,7 @@ When adding new functionality or fixing bugs, create appropriate test cases:
 go test ./path/to/package
 
 # Or run all tests
-go test ./...
+go test ./... ./cmd/...
 ```
 
 **Important:** The `LLGO_ROOT` environment variable must be set to the repository root when running llgo commands during development.
@@ -94,8 +96,8 @@ and sysroot, so keep them on plain `// LITTEST` unless CI provides those inputs.
 Refresh and verify all opted-in snapshots with:
 
 ```bash
-go run ./chore/litgen -u cl
-go run ./chore/litgen -u --check cl
+go run ./cmd/chore/litgen -u cmd/compiler/cl
+go run ./cmd/chore/litgen -u --check cmd/compiler/cl
 ```
 
 `litgen` will not replace a handwritten test during update-only operation. When
@@ -109,17 +111,15 @@ Before submitting any code updates, you must run the following formatting and va
 
 ### Format code
 ```bash
-go fmt ./...
+go fmt ./... ./cmd/...
 ```
 
 **Important:** Always run `go fmt ./...` before committing code changes. This ensures consistent code formatting across the project.
 
 ### Run static analysis
 ```bash
-go vet ./...
+go vet ./... ./cmd/...
 ```
-
-**Note:** Currently reports some issues related to lock passing by value in `ssa/type_cvt.go` and a possible unsafe.Pointer misuse in `cl/builtin_test.go`. These are known issues.
 
 ### Documentation checks
 
@@ -152,14 +152,9 @@ llgo version
 ### Build development tools
 ```bash
 go install -v ./cmd/...
-go install -v ./chore/...
 ```
 
-## Key Modules for Understanding
-
-- `ssa` - Generates LLVM IR using Go SSA semantics
-- `cl` - Core compiler converting Go to LLVM IR
-- `internal/build` - Orchestrates the compilation process
+See the [compiler and frontend cache pipeline](doc/design/multi-module-layout.md#frontend-work-on-an-incremental-build) for the package boundaries and build order.
 
 ## Debugging
 

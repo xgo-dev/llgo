@@ -194,7 +194,7 @@ math and rounding, floating-point min/max variants, and saturating float-to-int
 conversion. Standard memory families `memcpy`, `memcpy.inline`, `memmove`,
 `memset` and `memset.inline` also accept pointer operands. The complete family
 list is `llvmSupportedIntrinsics` in
-[`ssa/llvm_intrinsic.go`](../ssa/llvm_intrinsic.go). This list controls support;
+[`cmd/compiler/llvmgen/llvm_intrinsic.go`](../cmd/compiler/llvmgen/llvm_intrinsic.go). This list controls support;
 LLVM supplies the signatures and lowering. Architecture-specific intrinsics,
 vectors, other pointer/metadata/token interfaces, methods, generics and variadic
 declarations are currently rejected. `llvm.` is reserved for function bindings

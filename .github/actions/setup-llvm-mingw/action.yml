@@ -53,7 +53,7 @@ runs:
       uses: actions/cache@v6
       with:
         path: ${{ runner.tool_cache }}\llvm-mingw\20260616\ucrt-x86_64
-        key: llvm-mingw-20260616-ucrt-x86_64-b9b68a4d276e16fa25802aaba458e4638f64b3884c290aaccdc2d87083b6ca35-v2
+        key: llvm-mingw-20260616-ucrt-x86_64-${{ runner.arch }}-b9b68a4d276e16fa25802aaba458e4638f64b3884c290aaccdc2d87083b6ca35-v2
 
     - name: Ensure llvm-mingw is installed
       if: runner.os == 'Windows'
@@ -133,7 +133,7 @@ runs:
       uses: actions/cache@v6
       with:
         path: ${{ runner.tool_cache }}\llgo-mingw-vcpkg\${{ hashFiles('.github/windows/vcpkg/vcpkg.json') }}\386
-        key: llgo-llvm-mingw-20260616-ucrt-386-${{ hashFiles('.github/windows/vcpkg/vcpkg.json') }}-${{ hashFiles('.github/windows/bdwgc-windows-fault-guard.patch', '.github/windows/prepare-bdwgc-port.py') }}
+        key: llgo-llvm-mingw-20260616-ucrt-386-${{ runner.arch }}-${{ hashFiles('.github/windows/vcpkg/vcpkg.json') }}-${{ hashFiles('.github/windows/bdwgc-windows-fault-guard.patch', '.github/windows/prepare-bdwgc-port.py') }}
 
     - name: Build llvm-mingw target dependencies
       if: runner.os == 'Windows' && inputs.compiler-only != 'true' && steps.llvm_mingw_vcpkg_cache.outputs.cache-hit != 'true'

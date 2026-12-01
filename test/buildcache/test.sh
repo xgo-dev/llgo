@@ -57,7 +57,11 @@ extract_cache_status() {
 capture_cache_build() {
     local command="$1"
     local output="$2"
+    local executable="$3"
     local log="${output%.txt}.log"
+    # Exercise package cache decisions even when the previous linked output
+    # could satisfy the entire build. Keep the package archives and manifests.
+    rm -f "$executable" || return 1
     if ! eval "$command" > "$log" 2>&1; then
         cat "$log" >&2
         return 1
@@ -148,7 +152,7 @@ run_test_suite() {
     # ===========================================================
     test_01_first_build() {
         clear_cache
-        if ! capture_cache_build "$build_cmd" "$BUILD_TEMP_DIR/cache_${mode}_01.txt"; then
+        if ! capture_cache_build "$build_cmd" "$BUILD_TEMP_DIR/cache_${mode}_01.txt" "$output_file"; then
             echo -e "${RED}Build failed${NC}"
             return 1
         fi
@@ -166,7 +170,7 @@ run_test_suite() {
     # TEST 2: Second build - dependencies CACHE HIT
     # ===========================================================
     test_02_second_build() {
-        if ! capture_cache_build "$build_cmd" "$BUILD_TEMP_DIR/cache_${mode}_02.txt"; then
+        if ! capture_cache_build "$build_cmd" "$BUILD_TEMP_DIR/cache_${mode}_02.txt" "$output_file"; then
             echo -e "${RED}Build failed${NC}"
             return 1
         fi
@@ -184,7 +188,7 @@ run_test_suite() {
     # TEST 3: Force rebuild with -a flag - all CACHE MISS
     # ===========================================================
     test_03_force_rebuild() {
-        if ! capture_cache_build "${build_cmd/build/build -a}" "$BUILD_TEMP_DIR/cache_${mode}_03.txt"; then
+        if ! capture_cache_build "${build_cmd/build/build -a}" "$BUILD_TEMP_DIR/cache_${mode}_03.txt" "$output_file"; then
             echo -e "${RED}Build failed${NC}"
             return 1
         fi
@@ -213,7 +217,7 @@ run_test_suite() {
 
         # Build and capture output
         local build_result=0
-        if ! capture_cache_build "$build_cmd" "$BUILD_TEMP_DIR/cache_${mode}_04.txt"; then
+        if ! capture_cache_build "$build_cmd" "$BUILD_TEMP_DIR/cache_${mode}_04.txt" "$output_file"; then
             build_result=1
         fi
 
@@ -251,7 +255,7 @@ run_test_suite() {
         find "$CACHE_DIR" -type d -name "*dep2*" -exec rm -rf {} + 2>/dev/null || true
 
         # Build and capture output
-        if ! capture_cache_build "$build_cmd" "$BUILD_TEMP_DIR/cache_${mode}_05.txt"; then
+        if ! capture_cache_build "$build_cmd" "$BUILD_TEMP_DIR/cache_${mode}_05.txt" "$output_file"; then
             echo -e "${RED}Build failed${NC}"
             return 1
         fi
@@ -280,7 +284,7 @@ run_test_suite() {
         find "$CACHE_DIR" -type d -name "*dep3*" -exec rm -rf {} + 2>/dev/null || true
 
         # Build and capture output
-        if ! capture_cache_build "$build_cmd" "$BUILD_TEMP_DIR/cache_${mode}_06.txt"; then
+        if ! capture_cache_build "$build_cmd" "$BUILD_TEMP_DIR/cache_${mode}_06.txt" "$output_file"; then
             echo -e "${RED}Build failed${NC}"
             return 1
         fi
@@ -308,7 +312,7 @@ echo "Build temp directory: $BUILD_TEMP_DIR"
 # Run native tests
 run_test_suite "native" \
     "llgo build -o $BUILD_TEMP_DIR/buildcache.out -compiler-verbose ." \
-    "" \
+    "$BUILD_TEMP_DIR/buildcache.out" \
     "$BUILD_TEMP_DIR/buildcache.out"
 
 # Run WASM tests - always use wasmer from the os.UserCacheDir-compatible
