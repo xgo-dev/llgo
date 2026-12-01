@@ -911,21 +911,28 @@ func buildInvocation(inv Invocation, plan *initialBuildPlan) (result []Package, 
 	// the toolchain used to build llgo.
 	addDefaultRuntimeGlobals(conf, sourcePatchGOROOT, sourcePatchGoVersion)
 
+	scanCache := newPreloadScanCache()
 	var preloadKey string
 	var cachedLLVMVersion string
 	if preloadExecutableEligible(inv, conf, commandEnv{dir: cfg.Dir, environ: cfg.Env}, patterns) {
+		preloadSpan := buildTrace.startCoordinator("preload executable check", nil)
 		preloadCtx := &context{
-			conf:            cfg,
-			buildConf:       conf,
-			crossCompile:    export,
-			commands:        commands,
-			goVersion:       sourcePatchGoVersion,
-			mode:            conf.Mode,
-			frontendOptions: frontendOptions,
+			conf:             cfg,
+			buildConf:        conf,
+			crossCompile:     export,
+			commands:         commands,
+			goVersion:        sourcePatchGoVersion,
+			mode:             conf.Mode,
+			frontendOptions:  frontendOptions,
+			buildTrace:       buildTrace,
+			preloadScanCache: scanCache,
 		}
 		preloadKey = preLoadExecutableKey(preloadCtx, cfg, sourceGo, llgoFiles, patterns)
 		cachedLLVMVersion = preloadCtx.llvmVersion
-		if outPath, hit := tryPreLoadExecutableHit(preloadCtx, preloadKey); hit {
+		outPath, hit := tryPreLoadExecutableHit(preloadCtx, preloadKey, scanCache)
+		preloadSpan.setArg("hit", hit)
+		preloadSpan.done()
+		if hit {
 			span := buildTrace.startCoordinator("reuse executable", map[string]any{"output": outPath, "preload": true})
 			span.done()
 			return nil, nil
@@ -1020,7 +1027,8 @@ func buildInvocation(inv Invocation, plan *initialBuildPlan) (result []Package, 
 	}
 
 	preloadDeps := new(preloadDepTracker)
-	discovery := &context{sourceDigests: inputDigests, conf: cfg, buildConf: conf, prog: prog, crossCompile: export, commands: commands, goVersion: sourcePatchGoVersion, mode: conf.Mode, frontendOptions: frontendOptions, llvmVersion: cachedLLVMVersion, preloadDeps: preloadDeps}
+	discovery := &context{sourceDigests: inputDigests, conf: cfg, buildConf: conf, prog: prog, crossCompile: export, commands: commands, goVersion: sourcePatchGoVersion, mode: conf.Mode, frontendOptions: frontendOptions, llvmVersion: cachedLLVMVersion, preloadDeps: preloadDeps, preloadScanCache: scanCache}
+	discovery.ensureCacheManager()
 	typeLoader := newFrontendTypeLoader(discovery, patterns)
 	prepareInitialTypeLoad := typeLoader != nil
 	if typeLoader != nil {
@@ -1055,21 +1063,34 @@ func buildInvocation(inv Invocation, plan *initialBuildPlan) (result []Package, 
 	// The runtime submodule may otherwise select a different toolchain from its go.mod.
 	altCfg.Env = withResolvedGoToolchain(altCfg.Env, sourcePatchGoVersion)
 	altPrefetchPaths := prefetchAltPkgPaths(conf, llvmgen.PkgRuntime)
-	var altPrefetchCh chan altMetadataPrefetchResult
-	var cachedAltPrefetched altMetadataPrefetchResult
-	var altGraphKey string
-	var altGraphHit bool
-	if preloadAltPkgGraphEligible(conf, &altCfg, altPrefetchPaths) {
-		var cachedAlt []*packages.Package
-		cachedAlt, _, altGraphKey, altGraphHit = tryLoadCachedPkgGraph(discovery, &altCfg, dedup, sourceGo, llgoFiles, altPrefetchPaths, "altgraph", false)
-		if altGraphHit {
-			cachedAltPrefetched = altMetadataPrefetchResult{pkgs: cachedAlt}
-		}
+	type altGraphAsyncResult struct {
+		prefetched altMetadataPrefetchResult
+		key        string
+		hit        bool
 	}
-	if !altGraphHit && conf.parallelism() > 1 {
+	var altPrefetchCh chan altMetadataPrefetchResult
+	var altAsyncCh chan altGraphAsyncResult
+	if preloadAltPkgGraphEligible(conf, &altCfg, altPrefetchPaths) {
+		altAsyncCh = make(chan altGraphAsyncResult, 1)
+		go func() {
+			cachedAlt, _, key, hit := tryLoadCachedPkgGraph(discovery, &altCfg, dedup, sourceGo, llgoFiles, altPrefetchPaths, "altgraph", false)
+			if hit {
+				altAsyncCh <- altGraphAsyncResult{prefetched: altMetadataPrefetchResult{pkgs: cachedAlt}, key: key, hit: true}
+				return
+			}
+			var pref altMetadataPrefetchResult
+			if conf.parallelism() > 1 {
+				pref = <-startPrefetchAltMetadata(dedup, &altCfg, altPrefetchPaths)
+			}
+			altAsyncCh <- altGraphAsyncResult{prefetched: pref, key: key, hit: false}
+		}()
+	} else if conf.parallelism() > 1 {
 		altPrefetchCh = startPrefetchAltMetadata(dedup, &altCfg, altPrefetchPaths)
 	}
 	defer func() {
+		if altAsyncCh != nil {
+			<-altAsyncCh
+		}
 		if altPrefetchCh != nil {
 			<-altPrefetchCh
 		}
@@ -1082,9 +1103,12 @@ func buildInvocation(inv Invocation, plan *initialBuildPlan) (result []Package, 
 	var appGraphKey string
 	var appGraphHit bool
 	if preloadAppPkgGraphEligible(conf, cfg, patterns) {
+		appCheckSpan := buildTrace.startCoordinator("preload pkggraph check", nil)
 		var cachedInitial []*packages.Package
 		var cachedPatchImports []string
 		cachedInitial, cachedPatchImports, appGraphKey, appGraphHit = tryLoadCachedPkgGraph(discovery, cfg, dedup, sourceGo, llgoFiles, patterns, "pkggraph", true)
+		appCheckSpan.setArg("hit", appGraphHit)
+		appCheckSpan.done()
 		if appGraphHit {
 			initial, err = packages.LoadExWithPreloadedMetadata(dedup, sizes, cfg, conf.GoVersion, conf.Overlay, cachedInitial)
 			if err == nil && typeLoader != nil && len(cachedPatchImports) > 0 {
@@ -1174,9 +1198,17 @@ func buildInvocation(inv Invocation, plan *initialBuildPlan) (result []Package, 
 	})
 	var altPkgs []*packages.Package
 	var prefetched altMetadataPrefetchResult
-	if altGraphHit {
-		prefetched = cachedAltPrefetched
-		loadAltSpan.setArg("pkg_graph_cache_hit", true)
+	var altGraphKey string
+	var altGraphHit bool
+	if altAsyncCh != nil {
+		res := <-altAsyncCh
+		altAsyncCh = nil
+		prefetched = res.prefetched
+		altGraphKey = res.key
+		altGraphHit = res.hit
+		if altGraphHit {
+			loadAltSpan.setArg("pkg_graph_cache_hit", true)
+		}
 	} else if altPrefetchCh != nil {
 		prefetched = <-altPrefetchCh
 		altPrefetchCh = nil
@@ -1268,9 +1300,10 @@ func buildInvocation(inv Invocation, plan *initialBuildPlan) (result []Package, 
 		cTransformer:    cabi.NewTransformer(prog, export.LLVMTarget, export.TargetABI, true),
 		buildTrace:      buildTrace,
 		codegenBudget:   make(chan struct{}, max(1, conf.parallelism())),
-		goVersion:       sourcePatchGoVersion,
-		defaultGODEBUG:  defaultGODEBUG,
-		preloadDeps:     preloadDeps,
+		goVersion:        sourcePatchGoVersion,
+		defaultGODEBUG:   defaultGODEBUG,
+		preloadDeps:      preloadDeps,
+		preloadScanCache: scanCache,
 	}
 	if discovery.preloadUncacheable.Load() {
 		ctx.preloadUncacheable.Store(true)
@@ -2218,6 +2251,7 @@ type context struct {
 	depfileChecks       *depfileCheckCache
 	pkgInputsMu         sync.RWMutex
 	preloadDeps         *preloadDepTracker
+	preloadScanCache    *preloadScanCache
 	preloadUncacheable  atomic.Bool
 
 	// plan9asm package policy parsed from env.

@@ -33,12 +33,13 @@ type executableReceipt struct {
 }
 
 type executableAction struct {
-	key, path, output, staged string
-	lock                      *os.File
-	record                    *executableReceipt
-	preload                   *preloadExecutableState
-	preloadPath               string
-	preloadWorkers            int
+	key, path, output, staged, stageDir string
+	lock                                *os.File
+	record                              *executableReceipt
+	preload                             *preloadExecutableState
+	preloadPath                         string
+	preloadWorkers                      int
+	buildTrace                          *buildTracer
 }
 
 func (c *context) newExecutableAction(mode ssa.BuilderMode, preloadKey string, altPkgs []*packages.Package) *executableAction {
@@ -97,6 +98,7 @@ func (c *context) newExecutableAction(mode ssa.BuilderMode, preloadKey string, a
 		output:         out.Out,
 		path:           executableOutputReceiptPath(cacheRoot, out.Out),
 		preloadWorkers: max(1, cfg.parallelism()),
+		buildTrace:     c.buildTrace,
 	}
 	action.lock, err = cachelock.Acquire(executableOutputLockPath(cacheRoot, out.Out))
 	if err != nil {
@@ -104,7 +106,14 @@ func (c *context) newExecutableAction(mode ssa.BuilderMode, preloadKey string, a
 	}
 	if preloadKey != "" {
 		action.preloadPath = preloadExecutableReceiptPath(cacheRoot, preloadKey)
+		capSpan := c.buildTrace.startCoordinator("capture preload executable", nil)
 		action.preload = c.capturePreLoadExecutable(preloadKey, out.Out, altPkgs, externLinks)
+		capSpan.setArg("captured", action.preload != nil)
+		if action.preload != nil {
+			capSpan.setArg("files", len(action.preload.localFiles)+len(action.preload.externalFiles))
+			capSpan.setArg("dirs", len(action.preload.localDirs)+len(action.preload.externalDirs))
+		}
+		capSpan.done()
 	}
 	return action
 }
@@ -416,6 +425,7 @@ func (a *executableAction) stage() bool {
 	if err != nil {
 		return false
 	}
+	a.stageDir = dir
 	a.staged = filepath.Join(dir, filepath.Base(a.output))
 	return true
 }
@@ -433,16 +443,16 @@ func (a *executableAction) writePreloadReceipt(r *executableReceipt) {
 		OutputMode:    r.OutputMode,
 		DriverJob:     r.DriverJob,
 		Args:          r.Args,
-		LinkFiles:     r.Files,
+		LinkFiles:     fileHashMapToSortedSlice(r.Files),
 		LinkMissing:   r.Missing,
 		ExternLinks:   a.preload.externLinks,
-		WatchedFiles:  a.preload.watchedFiles,
-		WatchedDirs:   a.preload.watchedDirs,
+		LocalFiles:    a.preload.localFiles,
+		ExternalFiles: a.preload.externalFiles,
+		LocalDirs:     a.preload.localDirs,
+		ExternalDirs:  a.preload.externalDirs,
 		WatchedMiss:   a.preload.watchedMiss,
 	}
-	if raw, err := json.Marshal(pr); err == nil {
-		_ = writeManifest(a.preload.path, string(raw))
-	}
+	_ = writeFileAtomicBytes(a.preload.path, marshalPreloadExecutableReceipt(&pr))
 }
 
 func (a *executableAction) publish() error {
@@ -458,7 +468,9 @@ func (a *executableAction) publish() error {
 	}
 	// Remove our private staging directory before re-verifying watched package
 	// directories (which commonly include filepath.Dir(a.output)).
-	_ = os.RemoveAll(filepath.Dir(a.staged))
+	if a.stageDir != "" {
+		_ = os.RemoveAll(a.stageDir)
+	}
 	if a.record != nil && a.record.OutputHash != "" {
 		if raw, err := json.Marshal(a.record); err == nil {
 			_ = writeManifest(a.path, string(raw))
@@ -467,12 +479,16 @@ func (a *executableAction) publish() error {
 	if preloadExecutableBeforePublishHook != nil {
 		preloadExecutableBeforePublishHook(a.output)
 	}
+	pubVerifySpan := a.buildTrace.startCoordinator("publish preload verify", nil)
 	if a.record != nil && a.record.OutputHash != "" && a.preload != nil && a.preload.verifyUnchangedOnDisk(a.preloadWorkers) {
 		a.writePreloadReceipt(a.record)
+		pubVerifySpan.setArg("published", true)
 	} else if a.preloadPath != "" {
 		// Sources changed mid-build or build became uncacheable: drop any stale preload receipt.
 		_ = os.Remove(a.preloadPath)
+		pubVerifySpan.setArg("published", false)
 	}
+	pubVerifySpan.done()
 	return nil
 }
 

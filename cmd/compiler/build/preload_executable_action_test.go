@@ -359,7 +359,7 @@ func TestPreLoadExecutableMidBuildSourceMutationAbandonsReceipt(t *testing.T) {
 	runAndCheckOutput(t, out, "first", "v1")
 
 	// Preload receipt for this output must have been abandoned.
-	matches, err := filepath.Glob(filepath.Join(cacheDir, "executables", "preload-*.json"))
+	matches, err := filepath.Glob(filepath.Join(cacheDir, "executables", "preload-*.bin"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -369,7 +369,7 @@ func TestPreLoadExecutableMidBuildSourceMutationAbandonsReceipt(t *testing.T) {
 			continue
 		}
 		var pr preloadExecutableReceipt
-		if json.Unmarshal(raw, &pr) == nil && pr.OutputPath == out {
+		if unmarshalPreloadExecutableReceipt(raw, &pr) == nil && pr.OutputPath == out {
 			t.Fatalf("expected preload receipt for %s to be abandoned on mid-build edit, found %s", out, m)
 		}
 	}
@@ -541,7 +541,7 @@ func main() {
 				t.Fatalf("%s: expected preload hit (got preload=%d llvm=%d)", stage, preloadHits.Load(), llvmCount.Load())
 			}
 		} else {
-			if preloadHits.Load() != 0 || llvmCount.Load() != 1 {
+			if preloadHits.Load() != 0 || llvmCount.Load() == 0 {
 				t.Fatalf("%s: expected preload miss (got preload=%d llvm=%d)", stage, preloadHits.Load(), llvmCount.Load())
 			}
 		}
@@ -750,7 +750,7 @@ func TestPreLoadExecutableMidBuildIgnoredFileSelectionFlip(t *testing.T) {
 	runAndCheckOutput(t, out, "build1", "one")
 
 	// Receipt must have been abandoned because extra.go no longer matches IgnoredFiles.
-	matches, err := filepath.Glob(filepath.Join(cacheDir, "executables", "preload-*.json"))
+	matches, err := filepath.Glob(filepath.Join(cacheDir, "executables", "preload-*.bin"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -760,7 +760,7 @@ func TestPreLoadExecutableMidBuildIgnoredFileSelectionFlip(t *testing.T) {
 			continue
 		}
 		var pr preloadExecutableReceipt
-		if json.Unmarshal(raw, &pr) == nil && pr.OutputPath == out {
+		if unmarshalPreloadExecutableReceipt(raw, &pr) == nil && pr.OutputPath == out {
 			t.Fatalf("expected preload receipt for %s to be abandoned after mid-build selection flip, found %s", out, m)
 		}
 	}

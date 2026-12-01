@@ -371,6 +371,24 @@ func (m *sourceDigests) mutated() bool {
 	return m != nil && m.mutatedDuringBuild.Load()
 }
 
+// verifyOrRecord checks sum against any digest already recorded for path, or
+// records sum without re-reading path from disk. Returns false and flags
+// mutatedDuringBuild if an existing digest differs.
+func (m *sourceDigests) verifyOrRecord(path, sum string) bool {
+	if m == nil || path == "" || sum == "" {
+		return true
+	}
+	clean := filepath.Clean(path)
+	fn := func() (string, error) { return sum, nil }
+	if prev, loaded := m.disk.LoadOrStore(clean, fn); loaded {
+		if prevSum, err := prev.(func() (string, error))(); err != nil || prevSum != sum {
+			m.mutatedDuringBuild.Store(true)
+			return false
+		}
+	}
+	return true
+}
+
 func (m *sourceDigests) hash(path string, overlay map[string][]byte) (string, error) {
 	if data, ok := overlay[path]; ok {
 		return digestBytes(data), nil

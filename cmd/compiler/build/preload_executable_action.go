@@ -29,7 +29,7 @@ import (
 	"golang.org/x/mod/modfile"
 )
 
-const preloadExecutableReceiptVersion = 3
+const preloadExecutableReceiptVersion = 4
 
 // preloadExecutableHitHook is an optional test hook invoked when a build
 // reuses an existing executable before package loading or LLVM initialization.
@@ -61,11 +61,13 @@ type preloadExecutableReceipt struct {
 	OutputMode    os.FileMode         `json:"output_mode"`
 	DriverJob     string              `json:"driver_job"`
 	Args          []string            `json:"args"`
-	LinkFiles     map[string]string   `json:"link_files"`
+	LinkFiles     []preloadFileHash   `json:"link_files"`
 	LinkMissing   []string            `json:"link_missing,omitempty"`
 	ExternLinks   []preloadExternLink `json:"extern_links,omitempty"`
-	WatchedFiles  map[string]string   `json:"watched_files"`
-	WatchedDirs   []depfileDirStat    `json:"watched_dirs,omitempty"`
+	LocalFiles    []preloadFileHash   `json:"local_files,omitempty"`
+	ExternalFiles []preloadFileHash   `json:"external_files,omitempty"`
+	LocalDirs     []depfileDirStat    `json:"local_dirs,omitempty"`
+	ExternalDirs  []depfileDirStat    `json:"external_dirs,omitempty"`
 	WatchedMiss   []string            `json:"watched_missing,omitempty"`
 }
 
@@ -73,9 +75,12 @@ type preloadExecutableState struct {
 	path          string
 	invocationKey string
 	outputPath    string
+	localRoot     string
 	externLinks   []preloadExternLink
-	watchedFiles  map[string]string
-	watchedDirs   []depfileDirStat
+	localFiles    []preloadFileHash
+	externalFiles []preloadFileHash
+	localDirs     []depfileDirStat
+	externalDirs  []depfileDirStat
 	watchedMiss   []string
 	overlay       map[string][]byte
 	sourceDigests *sourceDigests
@@ -131,7 +136,7 @@ func executableOutputLockPath(cacheRoot, outputPath string) string {
 }
 
 func preloadExecutableReceiptPath(cacheRoot, invKey string) string {
-	return filepath.Join(cacheRoot, "executables", "preload-"+invKey+".json")
+	return filepath.Join(cacheRoot, "executables", "preload-"+invKey+".bin")
 }
 
 func preloadExecutablePatternEligible(patterns []string) bool {
@@ -537,26 +542,31 @@ func recordSiblingFileHash(h io.Writer, tag, anchorFile, siblingName string, ove
 	fmt.Fprintf(h, "%s=missing:%s\x00", tag, cand)
 }
 
-func tryPreLoadExecutableHit(c *context, invKey string) (output string, ok bool) {
+func executableStatMatches(path string, mode os.FileMode) bool {
+	st, err := os.Lstat(path)
+	return err == nil && st.Mode().IsRegular() && st.Mode().Perm()&0111 != 0 && st.Mode().Perm() == mode
+}
+
+func tryPreLoadExecutableHit(c *context, invKey string, scanCache *preloadScanCache) (output string, ok bool) {
 	if invKey == "" {
 		return "", false
 	}
 	cacheRoot := c.ensureCacheManager().root
 	receiptPath := preloadExecutableReceiptPath(cacheRoot, invKey)
 
-	// Quick unlocked peek to learn OutputPath so we can acquire the exact
-	// per-output-path lock shared with executableAction.publish().
+	// Quick unlocked header peek to learn OutputPath without decoding the full
+	// receipt, so we can acquire the exact per-output-path lock shared with
+	// executableAction.publish().
 	peekRaw, err := os.ReadFile(receiptPath)
 	if err != nil {
 		return "", false
 	}
-	var peek preloadExecutableReceipt
-	if json.Unmarshal(peekRaw, &peek) != nil || peek.Version != preloadExecutableReceiptVersion ||
-		peek.InvocationKey != invKey || peek.OutputPath == "" {
+	peekVer, peekInvKey, peekOutputPath, ok := peekPreloadExecutableHeader(peekRaw)
+	if !ok || peekVer != preloadExecutableReceiptVersion || peekInvKey != invKey || peekOutputPath == "" {
 		return "", false
 	}
 
-	lockPath := executableOutputLockPath(cacheRoot, peek.OutputPath)
+	lockPath := executableOutputLockPath(cacheRoot, peekOutputPath)
 	lock, err := cachelock.Acquire(lockPath)
 	if err != nil {
 		return "", false
@@ -569,9 +579,10 @@ func tryPreLoadExecutableHit(c *context, invKey string) (output string, ok bool)
 		return "", false
 	}
 	var r preloadExecutableReceipt
-	if json.Unmarshal(raw, &r) != nil || r.Version != preloadExecutableReceiptVersion ||
-		r.InvocationKey != invKey || r.OutputPath != peek.OutputPath ||
-		r.Action == "" || r.OutputHash == "" || len(r.LinkFiles) == 0 || len(r.WatchedFiles) == 0 {
+	if unmarshalPreloadExecutableReceipt(raw, &r) != nil || r.Version != preloadExecutableReceiptVersion ||
+		r.InvocationKey != invKey || r.OutputPath != peekOutputPath ||
+		r.Action == "" || r.OutputHash == "" || len(r.LinkFiles) == 0 ||
+		(len(r.LocalFiles) == 0 && len(r.ExternalFiles) == 0) {
 		return "", false
 	}
 
@@ -587,45 +598,72 @@ func tryPreLoadExecutableHit(c *context, invKey string) (output string, ok bool)
 		return "", false
 	}
 
-	// Verify output binary and absence of stale sidecars.
-	if !executableMatches(r.OutputPath, r.OutputHash, r.OutputMode) {
+	// Fast metadata checks on the output binary and absence of stale sidecars.
+	// Defer hashing the full output binary until local watched inputs match so
+	// edit builds fail fast without hashing a multi-megabyte executable.
+	if !executableStatMatches(r.OutputPath, r.OutputMode) {
 		return "", false
 	}
 	if (&executableAction{output: r.OutputPath}).hasSidecars() {
 		return "", false
 	}
 
-	// Verify watched directories, missing paths, and all watched files (incl. IgnoredFiles).
-	workers := max(1, c.buildConf.parallelism())
-	excludeDir, excludeName := preloadOutputExclusion(r.OutputPath, r.WatchedFiles)
-	if !verifyWatchedDirs(r.WatchedDirs, excludeDir, excludeName, workers) {
+	fsWorkers := preloadFSWorkers(c.buildConf.parallelism())
+	excludeDir, excludeName := preloadOutputExclusionSlices(r.OutputPath, r.LocalFiles, r.ExternalFiles)
+
+	// Tier 1: verify workspace/local dirs and files first so any local edit
+	// aborts in a couple of milliseconds without touching GOROOT/GOMODCACHE.
+	if !verifyWatchedDirsWithCache(r.LocalDirs, excludeDir, excludeName, fsWorkers, scanCache) {
 		return "", false
 	}
-	if !verifyMissingPaths(r.WatchedMiss) {
-		return "", false
-	}
-	if !verifyWatchedFileHashes(r.WatchedFiles, workers) {
+	if !verifyWatchedFileListWithCache(r.LocalFiles, fsWorkers, scanCache) {
 		return "", false
 	}
 
-	// Re-evaluate pkg-config / extern link directives.
+	// Tier 2: verify external dirs, missing paths, and external files using
+	// bounded filesystem concurrency to avoid VFS lock contention.
+	if !verifyWatchedDirsWithCache(r.ExternalDirs, excludeDir, excludeName, fsWorkers, scanCache) {
+		return "", false
+	}
+	if !verifyMissingPathsParallel(r.WatchedMiss, fsWorkers) {
+		return "", false
+	}
+	if !verifyWatchedFileListWithCache(r.ExternalFiles, fsWorkers, scanCache) {
+		return "", false
+	}
+
+	// Re-evaluate pkg-config / extern link directives and negative link paths.
 	for _, ext := range r.ExternLinks {
 		args, _, _ := externalLinkArgs(c.commands, ext.Spec)
 		if len(args) == 0 || !slices.Equal(args, ext.Args) {
 			return "", false
 		}
 	}
+	if !verifyMissingPathsParallel(r.LinkMissing, fsWorkers) {
+		return "", false
+	}
 
-	// Verify linker driver job, missing link candidates, and all linked inputs.
+	// Verify output binary hash, linker driver job, and all linked inputs concurrently.
 	cmd := c.linker()
-	job, _, ok := executableDriverJob(c, cmd, r.Args)
-	if !ok || job != r.DriverJob {
-		return "", false
-	}
-	if !verifyMissingPaths(r.LinkMissing) {
-		return "", false
-	}
-	if !verifyWatchedFileHashes(r.LinkFiles, workers) {
+	var outHashOK, jobOK, linkFilesOK bool
+	var wg sync.WaitGroup
+	wg.Add(3)
+	go func() {
+		defer wg.Done()
+		got, err := digestFile(r.OutputPath)
+		outHashOK = err == nil && got == r.OutputHash
+	}()
+	go func() {
+		defer wg.Done()
+		job, _, ok := executableDriverJob(c, cmd, r.Args)
+		jobOK = ok && job == r.DriverJob
+	}()
+	go func() {
+		defer wg.Done()
+		linkFilesOK = verifyWatchedFileListWithCache(r.LinkFiles, fsWorkers, nil)
+	}()
+	wg.Wait()
+	if !outHashOK || !jobOK || !linkFilesOK {
 		return "", false
 	}
 
@@ -635,21 +673,30 @@ func tryPreLoadExecutableHit(c *context, invKey string) (output string, ok bool)
 	return r.OutputPath, true
 }
 
-func verifyMissingPaths(paths []string) bool {
-	for _, p := range paths {
-		if _, err := os.Stat(p); !os.IsNotExist(err) {
-			return false
-		}
-	}
-	return true
-}
-
 func preloadOutputExclusion(outputPath string, watchedFiles map[string]string) (dir, name string) {
 	if outputPath == "" {
 		return "", ""
 	}
 	cleanOut := filepath.Clean(outputPath)
 	if _, watched := watchedFiles[cleanOut]; watched {
+		return "", ""
+	}
+	return filepath.Dir(cleanOut), filepath.Base(cleanOut)
+}
+
+func preloadFileHashContains(sorted []preloadFileHash, target string) bool {
+	_, found := slices.BinarySearchFunc(sorted, target, func(e preloadFileHash, t string) int {
+		return strings.Compare(e.Path, t)
+	})
+	return found
+}
+
+func preloadOutputExclusionSlices(outputPath string, local, external []preloadFileHash) (dir, name string) {
+	if outputPath == "" {
+		return "", ""
+	}
+	cleanOut := filepath.Clean(outputPath)
+	if preloadFileHashContains(local, cleanOut) || preloadFileHashContains(external, cleanOut) {
 		return "", ""
 	}
 	return filepath.Dir(cleanOut), filepath.Base(cleanOut)
@@ -674,12 +721,12 @@ func hashDirEntriesExcluding(entries []os.DirEntry, excludeName string) string {
 	return hex.EncodeToString(h.Sum(nil))
 }
 
-func statWatchedDirsExcludingWithPreRead(dirs []string, preRead map[string][]os.DirEntry, excludeDir, excludeName string) ([]depfileDirStat, error) {
+func statWatchedDirsExcludingWithPreRead(dirs []string, preRead map[string][]os.DirEntry, preStats map[string]depfileDirStat, excludeDir, excludeName string, workers int) ([]depfileDirStat, error) {
 	if len(dirs) == 0 {
 		return nil, nil
 	}
 	seen := make(map[string]bool, len(dirs))
-	stats := make([]depfileDirStat, 0, len(dirs))
+	unique := make([]string, 0, len(dirs))
 	for _, d := range dirs {
 		if d == "" {
 			continue
@@ -689,6 +736,19 @@ func statWatchedDirsExcludingWithPreRead(dirs []string, preRead map[string][]os.
 			continue
 		}
 		seen[d] = true
+		unique = append(unique, d)
+	}
+	stats := make([]depfileDirStat, len(unique))
+	var firstErr error
+	var errOnce sync.Once
+	ok := parallelCheck(len(unique), workers, func(i int) bool {
+		d := unique[i]
+		if preStats != nil {
+			if st, ok := preStats[d]; ok {
+				stats[i] = st
+				return true
+			}
+		}
 		var entries []os.DirEntry
 		var err error
 		if preRead != nil {
@@ -702,120 +762,28 @@ func statWatchedDirsExcludingWithPreRead(dirs []string, preRead map[string][]os.
 		}
 		if err != nil {
 			if os.IsNotExist(err) {
-				stats = append(stats, depfileDirStat{Path: d, Exists: false})
-				continue
+				stats[i] = depfileDirStat{Path: d, Exists: false}
+				return true
 			}
-			return nil, err
+			errOnce.Do(func() { firstErr = err })
+			return false
 		}
 		skip := ""
 		if d == excludeDir {
 			skip = excludeName
 		}
-		stats = append(stats, depfileDirStat{
+		stats[i] = depfileDirStat{
 			Path:   d,
 			Exists: true,
 			Hash:   hashDirEntriesExcluding(entries, skip),
-		})
+		}
+		return true
+	})
+	if !ok {
+		return nil, firstErr
 	}
 	sort.Slice(stats, func(i, j int) bool { return stats[i].Path < stats[j].Path })
 	return stats, nil
-}
-
-func verifyWatchedDirs(dirs []depfileDirStat, excludeDir, excludeName string, workers int) bool {
-	if len(dirs) == 0 {
-		return true
-	}
-	checkOne := func(d depfileDirStat) bool {
-		entries, err := os.ReadDir(d.Path)
-		if err != nil {
-			return os.IsNotExist(err) && !d.Exists
-		}
-		skip := ""
-		if d.Path == excludeDir {
-			skip = excludeName
-		}
-		return d.Exists && hashDirEntriesExcluding(entries, skip) == d.Hash
-	}
-	if workers <= 1 || len(dirs) < 8 {
-		for _, d := range dirs {
-			if !checkOne(d) {
-				return false
-			}
-		}
-		return true
-	}
-	var failed atomic.Bool
-	jobs := make(chan depfileDirStat, len(dirs))
-	for _, d := range dirs {
-		jobs <- d
-	}
-	close(jobs)
-	n := min(workers, len(dirs))
-	var wg sync.WaitGroup
-	wg.Add(n)
-	for range n {
-		go func() {
-			defer wg.Done()
-			for d := range jobs {
-				if failed.Load() {
-					return
-				}
-				if !checkOne(d) {
-					failed.Store(true)
-					return
-				}
-			}
-		}()
-	}
-	wg.Wait()
-	return !failed.Load()
-}
-
-func verifyWatchedFileHashes(files map[string]string, workers int) bool {
-	if len(files) == 0 {
-		return true
-	}
-	type item struct {
-		path string
-		want string
-	}
-	list := make([]item, 0, len(files))
-	for p, want := range files {
-		list = append(list, item{path: p, want: want})
-	}
-	if workers <= 1 || len(list) < 8 {
-		for _, it := range list {
-			if got, err := digestFile(it.path); err != nil || got != it.want {
-				return false
-			}
-		}
-		return true
-	}
-	var failed atomic.Bool
-	jobs := make(chan item, len(list))
-	for _, it := range list {
-		jobs <- it
-	}
-	close(jobs)
-	n := min(workers, len(list))
-	var wg sync.WaitGroup
-	wg.Add(n)
-	for range n {
-		go func() {
-			defer wg.Done()
-			for it := range jobs {
-				if failed.Load() {
-					return
-				}
-				if got, err := digestFile(it.path); err != nil || got != it.want {
-					failed.Store(true)
-					return
-				}
-			}
-		}()
-	}
-	wg.Wait()
-	return !failed.Load()
 }
 
 func lastBuildTagsFlag(buildFlags []string) []string {
@@ -914,21 +882,21 @@ func (c *context) capturePreLoadExecutable(invKey, outputPath string, altPkgs []
 		return nil
 	}
 	var userOverlay map[string]string
+	var filteredFlags []string
 	if c.conf != nil {
 		internalFlag := ""
 		if c.buildConf != nil && c.buildConf.sourceOverlayFile != "" {
 			internalFlag = "-overlay=" + c.buildConf.sourceOverlayFile
 		}
-		var filtered []string
 		for _, f := range c.conf.BuildFlags {
 			if internalFlag != "" && f == internalFlag {
 				continue
 			}
-			filtered = append(filtered, f)
+			filteredFlags = append(filteredFlags, f)
 		}
-		if hasUserOverlayFlag(filtered) {
+		if hasUserOverlayFlag(filteredFlags) {
 			var err error
-			userOverlay, err = cgoGoOverlay(&packages.Config{Dir: c.conf.Dir, BuildFlags: filtered})
+			userOverlay, err = cgoGoOverlay(&packages.Config{Dir: c.conf.Dir, BuildFlags: filteredFlags})
 			if err != nil {
 				return nil
 			}
@@ -936,12 +904,62 @@ func (c *context) capturePreLoadExecutable(invKey, outputPath string, altPkgs []
 	}
 
 	overlay := c.buildConf.Overlay
-	watchedFiles := make(map[string]string)
-	dirSet := make(map[string]bool)
-	pkgDirEntries := make(map[string][]os.DirEntry)
-	missingSet := make(map[string]bool)
+	scanCache := c.preloadScanCache
+	workers := max(1, c.buildConf.parallelism())
 
-	addFile := func(path string) bool {
+	// Collect all unique packages reachable from initial, altPkgs, and frontend.
+	seenPkgs := make(map[*packages.Package]bool)
+	var allPkgs []*packages.Package
+	addRoot := func(roots []*packages.Package) {
+		packages.Visit(roots, func(p *packages.Package) bool {
+			if p == nil || seenPkgs[p] {
+				return false
+			}
+			seenPkgs[p] = true
+			allPkgs = append(allPkgs, p)
+			return true
+		}, nil)
+	}
+	addRoot(c.initial)
+	addRoot(altPkgs)
+	if c.frontend != nil {
+		for _, ap := range c.frontend.orderedPackages() {
+			if ap.Package != nil && !seenPkgs[ap.Package] {
+				seenPkgs[ap.Package] = true
+				allPkgs = append(allPkgs, ap.Package)
+			}
+			if ap.AltPkg != nil && ap.AltPkg.Package != nil && !seenPkgs[ap.AltPkg.Package] {
+				seenPkgs[ap.AltPkg.Package] = true
+				allPkgs = append(allPkgs, ap.AltPkg.Package)
+			}
+		}
+	}
+
+	type dirVerifyJob struct {
+		pkg      *packages.Package
+		cleanDir string
+		extras   []string
+	}
+	type selVerifyJob struct {
+		path             string
+		diskPath         string
+		expectedSelected bool
+		hasCgo           bool
+	}
+
+	watchedFiles := make(map[string]string, len(allPkgs)*10)
+	dirSet := make(map[string]bool, len(allPkgs))
+	missingSet := make(map[string]bool)
+	seenGoMod := make(map[string]bool)
+
+	var dirJobs []dirVerifyJob
+	seenDirJobs := make(map[string]bool)
+	var selJobs []selVerifyJob
+	seenSel := make(map[string]bool)
+	var hashJobs []string
+	seenHash := make(map[string]bool)
+
+	queueHash := func(path string) bool {
 		if path == "" {
 			return true
 		}
@@ -951,22 +969,24 @@ func (c *context) capturePreLoadExecutable(invKey, outputPath string, altPkgs []
 				return true
 			}
 		}
-		if _, exists := watchedFiles[path]; exists {
+		if _, exists := watchedFiles[path]; exists || seenHash[path] {
 			return true
 		}
-		sum, err := c.sourceDigests.hash(path, nil)
-		if err != nil {
-			return false
+		if scanCache != nil {
+			if sum, ok := scanCache.verifiedFile(path); ok {
+				if !c.sourceDigests.verifyOrRecord(path, sum) {
+					return false
+				}
+				watchedFiles[path] = sum
+				return true
+			}
 		}
-		watchedFiles[path] = sum
+		seenHash[path] = true
+		hashJobs = append(hashJobs, path)
 		return true
 	}
 
-	// addAndCheckSelection reads the exact file bytes, checks consistency with
-	// any digest already observed during compilation, and proves that go/build's
-	// current file-selection decision still matches go list's classification.
-	// This closes the TOCTOU window between go list returning and receipt capture.
-	addAndCheckSelection := func(path string, expectedSelected, hasCgo bool) bool {
+	queueSelection := func(path string, expectedSelected, hasCgo, pkgVerified bool) bool {
 		if path == "" {
 			return true
 		}
@@ -977,117 +997,96 @@ func (c *context) capturePreLoadExecutable(invKey, outputPath string, altPkgs []
 			}
 		}
 		diskPath := path
+		hasUserRepl := false
 		if userOverlay != nil {
 			if repl, ok := userOverlay[path]; ok {
 				if repl == "" {
 					return true
 				}
 				diskPath = filepath.Clean(repl)
+				hasUserRepl = true
 			}
 		}
-		data, err := os.ReadFile(diskPath)
-		if err != nil {
-			return false
-		}
-		sum := digestBytes(data)
-		if diskPath == path {
-			if prevSum, err := c.sourceDigests.hash(path, nil); err != nil || prevSum != sum {
-				return false
-			}
-			watchedFiles[path] = sum
-		}
-		if expectedSelected {
-			match, err := matchFileBytes(matchCtx, path, data)
-			if err != nil || !match {
-				return false
-			}
-			return true
-		}
-		if !ignoredFileUsesBuildConstraints(path, hasCgo) {
-			return true
-		}
-		match, err := matchFileBytes(matchCtx, path, data)
-		if err != nil {
-			return false
-		}
-		if !match {
-			return true
-		}
-		// MatchFile does not apply go/build.Import's package-documentation or
-		// CGO_ENABLED=0 import "C" exclusions; allow only those exact cases.
-		if strings.HasSuffix(path, ".go") {
-			if isDocumentationPackage(data) {
-				return true
-			}
-			if !matchCtx.CgoEnabled && fileImportsC(data) {
+		if pkgVerified && !hasUserRepl && scanCache != nil {
+			if sum, ok := scanCache.verifiedFile(path); ok {
+				if !c.sourceDigests.verifyOrRecord(path, sum) {
+					return false
+				}
+				watchedFiles[path] = sum
 				return true
 			}
 		}
-		return false
+		if seenSel[path] {
+			return true
+		}
+		seenSel[path] = true
+		selJobs = append(selJobs, selVerifyJob{
+			path:             path,
+			diskPath:         diskPath,
+			expectedSelected: expectedSelected,
+			hasCgo:           hasCgo,
+		})
+		return true
 	}
 
-	visitPkg := func(p *packages.Package) bool {
-		if p == nil {
-			return true
-		}
+	for _, p := range allPkgs {
+		pkgVerified := scanCache != nil && scanCache.isVerifiedPkg(p)
 		if p.Dir != "" {
 			cleanDir := filepath.Clean(p.Dir)
 			dirSet[cleanDir] = true
-			entries, err := os.ReadDir(cleanDir)
-			if err != nil {
-				return false
+			if !pkgVerified && !seenDirJobs[cleanDir] {
+				seenDirJobs[cleanDir] = true
+				dirJobs = append(dirJobs, dirVerifyJob{
+					pkg:      p,
+					cleanDir: cleanDir,
+					extras:   c.patchFiles[p.PkgPath],
+				})
 			}
-			if !verifyPackageDirDiscoveredFiles(p, entries, c.patchFiles[p.PkgPath], userOverlay) {
-				return false
-			}
-			pkgDirEntries[cleanDir] = entries
 		}
 		hasCgo := !slices.Equal(p.GoFiles, p.CompiledGoFiles)
 		for _, f := range p.GoFiles {
-			if !addAndCheckSelection(f, true, hasCgo) {
-				return false
+			if !queueSelection(f, true, hasCgo, pkgVerified) {
+				return nil
 			}
 		}
 		for _, f := range p.CompiledGoFiles {
-			if !addFile(f) {
-				return false
+			if !queueHash(f) {
+				return nil
 			}
 		}
 		for _, f := range p.OtherFiles {
-			if !addFile(f) {
-				return false
+			if !queueHash(f) {
+				return nil
 			}
 		}
 		for _, f := range p.EmbedFiles {
-			if !addFile(f) {
-				return false
+			if !queueHash(f) {
+				return nil
 			}
 		}
-		// Include IgnoredFiles by content hash and verify each still fails
-		// build constraints so mid-build or post-build tag flips invalidate.
 		for _, f := range p.IgnoredFiles {
-			if !addAndCheckSelection(f, false, hasCgo) {
-				return false
+			if !queueSelection(f, false, hasCgo, pkgVerified) {
+				return nil
 			}
 		}
 		for _, f := range c.patchFiles[p.PkgPath] {
-			if !addFile(f) {
-				return false
+			if !queueHash(f) {
+				return nil
 			}
 		}
 		sfiles, err := pkgSFiles(c, p)
 		if err != nil {
-			return false
+			return nil
 		}
 		for _, f := range sfiles {
-			if !addFile(f) {
-				return false
+			if !queueHash(f) {
+				return nil
 			}
 		}
 		if p.Dir != "" && (len(p.EmbedPatterns) > 0 || len(p.EmbedFiles) > 0) {
 			embedDirs, ok := collectEmbedWatchedDirs(p.Dir, p.EmbedPatterns, p.EmbedFiles)
 			if !ok {
-				return false
+				return nil
 			}
 			for _, d := range embedDirs {
 				dirSet[d] = true
@@ -1095,64 +1094,131 @@ func (c *context) capturePreLoadExecutable(invKey, outputPath string, altPkgs []
 		}
 		if p.Module != nil && p.Module.GoMod != "" {
 			goMod := filepath.Clean(p.Module.GoMod)
-			if !addFile(goMod) {
-				return false
-			}
-			for _, rel := range []string{"go.sum", filepath.Join("vendor", "modules.txt")} {
-				cand := filepath.Join(filepath.Dir(goMod), rel)
-				if _, err := os.Stat(cand); err == nil {
-					if !addFile(cand) {
-						return false
+			if !seenGoMod[goMod] {
+				seenGoMod[goMod] = true
+				if !queueHash(goMod) {
+					return nil
+				}
+				for _, rel := range []string{"go.sum", filepath.Join("vendor", "modules.txt")} {
+					cand := filepath.Join(filepath.Dir(goMod), rel)
+					if scanCache != nil {
+						if sum, ok := scanCache.verifiedFile(cand); ok {
+							if !c.sourceDigests.verifyOrRecord(cand, sum) {
+								return nil
+							}
+							watchedFiles[cand] = sum
+							continue
+						}
 					}
-				} else if os.IsNotExist(err) {
-					missingSet[cand] = true
-				} else {
-					return false
+					if _, err := os.Stat(cand); err == nil {
+						if !queueHash(cand) {
+							return nil
+						}
+					} else if os.IsNotExist(err) {
+						missingSet[cand] = true
+					} else {
+						return nil
+					}
 				}
 			}
 		}
-		return true
 	}
 
-	visitOK := true
-	seenPkgs := make(map[*packages.Package]bool)
-	visitAll := func(roots []*packages.Package) {
-		packages.Visit(roots, func(p *packages.Package) bool {
-			if !visitOK || p == nil || seenPkgs[p] {
+	// Execute disk dir verification, file selection verification, and file hashing in parallel.
+	pkgDirEntries := make(map[string][]os.DirEntry, len(dirJobs))
+	if len(dirJobs) > 0 {
+		dirResults := make([][]os.DirEntry, len(dirJobs))
+		if !parallelCheck(len(dirJobs), workers, func(i int) bool {
+			j := dirJobs[i]
+			entries, err := os.ReadDir(j.cleanDir)
+			if err != nil {
 				return false
 			}
-			seenPkgs[p] = true
-			if !visitPkg(p) {
-				visitOK = false
+			if !verifyPackageDirDiscoveredFiles(j.pkg, entries, j.extras, userOverlay) {
 				return false
 			}
+			dirResults[i] = entries
 			return true
-		}, nil)
+		}) {
+			return nil
+		}
+		for i, j := range dirJobs {
+			pkgDirEntries[j.cleanDir] = dirResults[i]
+		}
 	}
-	visitAll(c.initial)
-	visitAll(altPkgs)
-	if c.frontend != nil {
-		for _, ap := range c.frontend.orderedPackages() {
-			if !visitOK {
-				break
+
+	if len(selJobs) > 0 {
+		selSums := make([]string, len(selJobs))
+		if !parallelCheck(len(selJobs), workers, func(i int) bool {
+			j := selJobs[i]
+			data, err := os.ReadFile(j.diskPath)
+			if err != nil {
+				return false
 			}
-			if ap.Package != nil && !seenPkgs[ap.Package] {
-				seenPkgs[ap.Package] = true
-				if !visitPkg(ap.Package) {
-					visitOK = false
-					break
+			sum := digestBytes(data)
+			if j.diskPath == j.path {
+				if !c.sourceDigests.verifyOrRecord(j.path, sum) {
+					return false
+				}
+				selSums[i] = sum
+			}
+			if j.expectedSelected {
+				match, err := matchFileBytes(matchCtx, j.path, data)
+				return err == nil && match
+			}
+			if !ignoredFileUsesBuildConstraints(j.path, j.hasCgo) {
+				return true
+			}
+			match, err := matchFileBytes(matchCtx, j.path, data)
+			if err != nil {
+				return false
+			}
+			if !match {
+				return true
+			}
+			if strings.HasSuffix(j.path, ".go") {
+				if isDocumentationPackage(data) {
+					return true
+				}
+				if !matchCtx.CgoEnabled && fileImportsC(data) {
+					return true
 				}
 			}
-			if ap.AltPkg != nil && ap.AltPkg.Package != nil && !seenPkgs[ap.AltPkg.Package] {
-				seenPkgs[ap.AltPkg.Package] = true
-				if !visitPkg(ap.AltPkg.Package) {
-					visitOK = false
-					break
-				}
+			return false
+		}) {
+			return nil
+		}
+		for i, j := range selJobs {
+			if selSums[i] != "" {
+				watchedFiles[j.path] = selSums[i]
 			}
 		}
 	}
-	if !visitOK || len(watchedFiles) == 0 {
+
+	if len(hashJobs) > 0 {
+		hashSums := make([]string, len(hashJobs))
+		if !parallelCheck(len(hashJobs), workers, func(i int) bool {
+			p := hashJobs[i]
+			if _, exists := watchedFiles[p]; exists {
+				return true
+			}
+			sum, err := c.sourceDigests.hash(p, nil)
+			if err != nil {
+				return false
+			}
+			hashSums[i] = sum
+			return true
+		}) {
+			return nil
+		}
+		for i, p := range hashJobs {
+			if hashSums[i] != "" {
+				watchedFiles[p] = hashSums[i]
+			}
+		}
+	}
+
+	if len(watchedFiles) == 0 {
 		return nil
 	}
 
@@ -1182,7 +1248,20 @@ func (c *context) capturePreLoadExecutable(invKey, outputPath string, altPkgs []
 		dirs = append(dirs, d)
 	}
 	excludeDir, excludeName := preloadOutputExclusion(outputPath, watchedFiles)
-	watchedDirs, err := statWatchedDirsExcludingWithPreRead(dirs, pkgDirEntries, excludeDir, excludeName)
+	var preStats map[string]depfileDirStat
+	if scanCache != nil {
+		preStats = make(map[string]depfileDirStat, len(dirs))
+		for _, d := range dirs {
+			skip := ""
+			if d == excludeDir {
+				skip = excludeName
+			}
+			if st, ok := scanCache.verifiedDir(d, skip); ok {
+				preStats[d] = st
+			}
+		}
+	}
+	watchedDirs, err := statWatchedDirsExcludingWithPreRead(dirs, pkgDirEntries, preStats, excludeDir, excludeName, workers)
 	if err != nil {
 		return nil
 	}
@@ -1200,7 +1279,6 @@ func (c *context) capturePreLoadExecutable(invKey, outputPath string, altPkgs []
 	for _, d := range dirByPath {
 		mergedDirs = append(mergedDirs, d)
 	}
-	sort.Slice(mergedDirs, func(i, j int) bool { return mergedDirs[i].Path < mergedDirs[j].Path })
 
 	watchedMiss := make([]string, 0, len(missingSet))
 	for m := range missingSet {
@@ -1208,13 +1286,20 @@ func (c *context) capturePreLoadExecutable(invKey, outputPath string, altPkgs []
 	}
 	sort.Strings(watchedMiss)
 
+	localRoot := resolvePreloadLocalRoot(c.commands.dir, c.commands, filteredFlags)
+	localFiles, externalFiles := partitionFileHashMap(watchedFiles, localRoot)
+	localDirs, externalDirs := partitionWatchedDirs(mergedDirs, localRoot)
+
 	return &preloadExecutableState{
 		path:          preloadExecutableReceiptPath(c.ensureCacheManager().root, invKey),
 		invocationKey: invKey,
 		outputPath:    outputPath,
+		localRoot:     localRoot,
 		externLinks:   externLinks,
-		watchedFiles:  watchedFiles,
-		watchedDirs:   mergedDirs,
+		localFiles:    localFiles,
+		externalFiles: externalFiles,
+		localDirs:     localDirs,
+		externalDirs:  externalDirs,
 		watchedMiss:   watchedMiss,
 		overlay:       overlay,
 		sourceDigests: c.sourceDigests,
@@ -1229,25 +1314,46 @@ func (s *preloadExecutableState) mergeLateDeps() {
 	}
 	s.deps.mu.Lock()
 	defer s.deps.mu.Unlock()
-	for p, hash := range s.deps.files {
-		if s.overlay != nil {
-			if _, overlaid := s.overlay[p]; overlaid {
+	if len(s.deps.files) > 0 {
+		watchedMap := make(map[string]string, len(s.localFiles)+len(s.externalFiles)+len(s.deps.files))
+		for _, f := range s.localFiles {
+			watchedMap[f.Path] = f.Hash
+		}
+		for _, f := range s.externalFiles {
+			watchedMap[f.Path] = f.Hash
+		}
+		changed := false
+		for p, hash := range s.deps.files {
+			if s.overlay != nil {
+				if _, overlaid := s.overlay[p]; overlaid {
+					continue
+				}
+			}
+			if prev, exists := watchedMap[p]; exists {
+				if prev != hash {
+					if s.uncacheable != nil {
+						s.uncacheable.Store(true)
+					}
+					return
+				}
 				continue
 			}
+			watchedMap[p] = hash
+			changed = true
 		}
-		if prev, exists := s.watchedFiles[p]; exists && prev != hash {
-			if s.uncacheable != nil {
-				s.uncacheable.Store(true)
-			}
-			return
+		if changed {
+			s.localFiles, s.externalFiles = partitionFileHashMap(watchedMap, s.localRoot)
 		}
-		s.watchedFiles[p] = hash
 	}
 	if len(s.deps.dirs) > 0 {
-		dirByPath := make(map[string]depfileDirStat, len(s.watchedDirs)+len(s.deps.dirs))
-		for _, d := range s.watchedDirs {
+		dirByPath := make(map[string]depfileDirStat, len(s.localDirs)+len(s.externalDirs)+len(s.deps.dirs))
+		for _, d := range s.localDirs {
 			dirByPath[d.Path] = d
 		}
+		for _, d := range s.externalDirs {
+			dirByPath[d.Path] = d
+		}
+		changed := false
 		for _, d := range s.deps.dirs {
 			if prev, exists := dirByPath[d.Path]; exists {
 				if prev.Exists != d.Exists || prev.Hash != d.Hash {
@@ -1259,28 +1365,36 @@ func (s *preloadExecutableState) mergeLateDeps() {
 				continue
 			}
 			dirByPath[d.Path] = d
+			changed = true
 		}
-		merged := make([]depfileDirStat, 0, len(dirByPath))
-		for _, d := range dirByPath {
-			merged = append(merged, d)
+		if changed {
+			merged := make([]depfileDirStat, 0, len(dirByPath))
+			for _, d := range dirByPath {
+				merged = append(merged, d)
+			}
+			s.localDirs, s.externalDirs = partitionWatchedDirs(merged, s.localRoot)
 		}
-		sort.Slice(merged, func(i, j int) bool { return merged[i].Path < merged[j].Path })
-		s.watchedDirs = merged
 	}
 	if len(s.deps.missing) > 0 {
 		missSet := make(map[string]bool, len(s.watchedMiss)+len(s.deps.missing))
 		for _, m := range s.watchedMiss {
 			missSet[m] = true
 		}
+		changed := false
 		for m := range s.deps.missing {
-			missSet[m] = true
+			if !missSet[m] {
+				missSet[m] = true
+				changed = true
+			}
 		}
-		merged := make([]string, 0, len(missSet))
-		for m := range missSet {
-			merged = append(merged, m)
+		if changed {
+			merged := make([]string, 0, len(missSet))
+			for m := range missSet {
+				merged = append(merged, m)
+			}
+			sort.Strings(merged)
+			s.watchedMiss = merged
 		}
-		sort.Strings(merged)
-		s.watchedMiss = merged
 	}
 }
 
@@ -1295,14 +1409,23 @@ func (s *preloadExecutableState) verifyUnchangedOnDisk(workers int) bool {
 	if s.sourceDigests != nil && s.sourceDigests.mutated() {
 		return false
 	}
-	excludeDir, excludeName := preloadOutputExclusion(s.outputPath, s.watchedFiles)
-	if !verifyWatchedDirs(s.watchedDirs, excludeDir, excludeName, workers) {
+	fsWorkers := preloadFSWorkers(workers)
+	excludeDir, excludeName := preloadOutputExclusionSlices(s.outputPath, s.localFiles, s.externalFiles)
+	// Always verify fresh against disk (cache == nil) to detect any mid-build
+	// mutation before publishing the preload receipt.
+	if !verifyWatchedDirsWithCache(s.localDirs, excludeDir, excludeName, fsWorkers, nil) {
 		return false
 	}
-	if !verifyMissingPaths(s.watchedMiss) {
+	if !verifyWatchedFileListWithCache(s.localFiles, fsWorkers, nil) {
 		return false
 	}
-	return verifyWatchedFileHashes(s.watchedFiles, workers)
+	if !verifyWatchedDirsWithCache(s.externalDirs, excludeDir, excludeName, fsWorkers, nil) {
+		return false
+	}
+	if !verifyMissingPathsParallel(s.watchedMiss, fsWorkers) {
+		return false
+	}
+	return verifyWatchedFileListWithCache(s.externalFiles, fsWorkers, nil)
 }
 
 func collectEmbedWatchedDirs(pkgDir string, patterns, embedFiles []string) ([]string, bool) {

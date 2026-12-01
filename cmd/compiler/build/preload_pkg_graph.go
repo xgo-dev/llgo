@@ -7,7 +7,6 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
 	"fmt"
 	"go/parser"
 	"go/token"
@@ -16,14 +15,12 @@ import (
 	"slices"
 	"sort"
 	"strings"
-	"sync"
-	"sync/atomic"
 
 	"github.com/xgo-dev/llgo/cmd/compiler/crosscompile"
 	"github.com/xgo-dev/llgo/cmd/compiler/packages"
 )
 
-const preloadPkgGraphVersion = 3
+const preloadPkgGraphVersion = 4
 
 // preloadPkgGraphHitHook is an optional test hook invoked when either the app
 // or runtime metadata graph cache hits.
@@ -34,22 +31,25 @@ var preloadPkgGraphHitHook func(kind string)
 var preloadPkgGraphBeforeSaveHook func(prefix string)
 
 type cachedGoFileMeta struct {
-	Path        string `json:"path"`
-	ContentHash string `json:"content_hash"`
-	HeaderSig   string `json:"header_sig"`
-	Sensitive   bool   `json:"sensitive,omitempty"`
+	Path        string
+	ContentHash string
+	HeaderSig   string
+	Sensitive   bool
 }
 
 type cachedPkgGraph struct {
-	Version           int                `json:"version"`
-	Key               string             `json:"key"`
-	GraphJSON         json.RawMessage    `json:"graph_json"`
-	PatchImports      []string           `json:"patch_imports,omitempty"`
-	ExcludeOutputPath string             `json:"exclude_output_path,omitempty"`
-	GoFiles           []cachedGoFileMeta `json:"go_files,omitempty"`
-	StrictFiles       map[string]string  `json:"strict_files,omitempty"`
-	WatchedDirs       []depfileDirStat   `json:"watched_dirs,omitempty"`
-	WatchedMiss       []string           `json:"watched_missing,omitempty"`
+	Version             int
+	Key                 string
+	GraphJSON           []byte
+	PatchImports        []string
+	ExcludeOutputPath   string
+	LocalGoFiles        []cachedGoFileMeta
+	ExternalGoFiles     []cachedGoFileMeta
+	LocalStrictFiles    []preloadFileHash
+	ExternalStrictFiles []preloadFileHash
+	LocalDirs           []depfileDirStat
+	ExternalDirs        []depfileDirStat
+	WatchedMiss         []string
 }
 
 func preloadAppPkgGraphEligible(conf *Config, cfg *packages.Config, patterns []string) bool {
@@ -76,7 +76,7 @@ func preloadAltPkgGraphEligible(conf *Config, altCfg *packages.Config, patterns 
 }
 
 func preloadPkgGraphCachePath(cacheRoot, prefix, key string) string {
-	return filepath.Join(cacheRoot, "meta", prefix+"-"+key+".json")
+	return filepath.Join(cacheRoot, "meta", prefix+"-"+key+".bin")
 }
 
 func preloadPkgGraphKey(prefix string, conf *Config, cfg *packages.Config, dedup packages.Deduper, sourceGo sourceGoConfig, llgoFiles map[string][]string, patterns []string) string {
@@ -286,23 +286,40 @@ func tryLoadCachedPkgGraph(c *context, cfg *packages.Config, dedup packages.Dedu
 		return nil, nil, key, false
 	}
 	var rec cachedPkgGraph
-	if json.Unmarshal(raw, &rec) != nil || rec.Version != preloadPkgGraphVersion || rec.Key != key || len(rec.GraphJSON) == 0 {
+	if unmarshalCachedPkgGraph(raw, &rec) != nil || rec.Version != preloadPkgGraphVersion || rec.Key != key || len(rec.GraphJSON) == 0 {
 		return nil, nil, key, false
 	}
 
-	workers := max(1, c.buildConf.parallelism())
-	excludeDir, excludeName := preloadGraphOutputExclusion(rec.ExcludeOutputPath, rec.StrictFiles, rec.GoFiles)
-	if !verifyWatchedDirs(rec.WatchedDirs, excludeDir, excludeName, workers) {
+	fsWorkers := preloadFSWorkers(c.buildConf.parallelism())
+	scanCache := c.preloadScanCache
+	excludeDir, excludeName := preloadGraphOutputExclusionSlices(rec.ExcludeOutputPath, rec.LocalStrictFiles, rec.ExternalStrictFiles, rec.LocalGoFiles, rec.ExternalGoFiles)
+
+	// Tier 1: check local dirs, local strict files, and local Go files first
+	// so structural edits invalidate immediately without scanning GOROOT/GOMODCACHE.
+	if !verifyWatchedDirsWithCache(rec.LocalDirs, excludeDir, excludeName, fsWorkers, scanCache) {
 		return nil, nil, key, false
 	}
-	if !verifyMissingPaths(rec.WatchedMiss) {
+	if !verifyWatchedFileListWithCache(rec.LocalStrictFiles, fsWorkers, scanCache) {
 		return nil, nil, key, false
 	}
-	if !verifyWatchedFileHashes(rec.StrictFiles, workers) {
+	localGoHashes, ok := verifyCachedGoFilesWithContext(rec.LocalGoFiles, allowBodyEdits, c, cfg, sourceGo, fsWorkers, scanCache)
+	if !ok {
 		return nil, nil, key, false
 	}
 
-	if !verifyCachedGoFilesWithContext(rec.GoFiles, allowBodyEdits, c, cfg, sourceGo, workers) {
+	// Tier 2: check external dirs, missing paths, external strict files, and
+	// external Go files using bounded filesystem concurrency and the shared scan cache.
+	if !verifyWatchedDirsWithCache(rec.ExternalDirs, excludeDir, excludeName, fsWorkers, scanCache) {
+		return nil, nil, key, false
+	}
+	if !verifyMissingPathsParallel(rec.WatchedMiss, fsWorkers) {
+		return nil, nil, key, false
+	}
+	if !verifyWatchedFileListWithCache(rec.ExternalStrictFiles, fsWorkers, scanCache) {
+		return nil, nil, key, false
+	}
+	extGoHashes, ok := verifyCachedGoFilesWithContext(rec.ExternalGoFiles, allowBodyEdits, c, cfg, sourceGo, fsWorkers, scanCache)
+	if !ok {
 		return nil, nil, key, false
 	}
 
@@ -310,10 +327,69 @@ func tryLoadCachedPkgGraph(c *context, cfg *packages.Config, dedup packages.Dedu
 	if err != nil || len(decoded) == 0 {
 		return nil, nil, key, false
 	}
+
+	// Record T1-verified file digests and directory stats for downstream
+	// fingerprinting (sourceDigests) and capturePreLoadExecutable.
+	if scanCache != nil {
+		for _, f := range rec.LocalStrictFiles {
+			scanCache.recordVerifiedFile(f.Path, f.Hash)
+		}
+		for _, f := range rec.ExternalStrictFiles {
+			scanCache.recordVerifiedFile(f.Path, f.Hash)
+		}
+		for i, gf := range rec.LocalGoFiles {
+			scanCache.recordVerifiedFile(gf.Path, localGoHashes[i])
+		}
+		for i, gf := range rec.ExternalGoFiles {
+			scanCache.recordVerifiedFile(gf.Path, extGoHashes[i])
+		}
+		recordDirs := func(dirs []depfileDirStat) {
+			for _, d := range dirs {
+				skip := ""
+				if d.Path == excludeDir {
+					skip = excludeName
+				}
+				scanCache.recordVerifiedDir(d, skip)
+			}
+		}
+		recordDirs(rec.LocalDirs)
+		recordDirs(rec.ExternalDirs)
+		scanCache.markVerifiedPackages(decoded)
+	}
+	if c.sourceDigests != nil {
+		scanCache.seedSourceDigests(c.sourceDigests, rec.LocalStrictFiles)
+		scanCache.seedSourceDigests(c.sourceDigests, rec.ExternalStrictFiles)
+		for i, gf := range rec.LocalGoFiles {
+			c.sourceDigests.verifyOrRecord(gf.Path, localGoHashes[i])
+		}
+		for i, gf := range rec.ExternalGoFiles {
+			c.sourceDigests.verifyOrRecord(gf.Path, extGoHashes[i])
+		}
+	}
+
 	if preloadPkgGraphHitHook != nil {
 		preloadPkgGraphHitHook(prefix)
 	}
 	return decoded, rec.PatchImports, key, true
+}
+
+func cachedGoFileContains(sorted []cachedGoFileMeta, target string) bool {
+	_, found := slices.BinarySearchFunc(sorted, target, func(e cachedGoFileMeta, t string) int {
+		return strings.Compare(e.Path, t)
+	})
+	return found
+}
+
+func preloadGraphOutputExclusionSlices(outputPath string, localStrict, extStrict []preloadFileHash, localGo, extGo []cachedGoFileMeta) (dir, name string) {
+	if outputPath == "" {
+		return "", ""
+	}
+	cleanOut := filepath.Clean(outputPath)
+	if preloadFileHashContains(localStrict, cleanOut) || preloadFileHashContains(extStrict, cleanOut) ||
+		cachedGoFileContains(localGo, cleanOut) || cachedGoFileContains(extGo, cleanOut) {
+		return "", ""
+	}
+	return filepath.Dir(cleanOut), filepath.Base(cleanOut)
 }
 
 func preloadGraphOutputExclusion(outputPath string, strictFiles map[string]string, goFiles []cachedGoFileMeta) (dir, name string) {
@@ -332,9 +408,9 @@ func preloadGraphOutputExclusion(outputPath string, strictFiles map[string]strin
 	return filepath.Dir(cleanOut), filepath.Base(cleanOut)
 }
 
-func verifyCachedGoFilesWithContext(files []cachedGoFileMeta, allowBodyEdits bool, c *context, cfg *packages.Config, sourceGo sourceGoConfig, workers int) bool {
+func verifyCachedGoFilesWithContext(files []cachedGoFileMeta, allowBodyEdits bool, c *context, cfg *packages.Config, sourceGo sourceGoConfig, workers int, scanCache *preloadScanCache) ([]string, bool) {
 	if len(files) == 0 {
-		return true
+		return nil, true
 	}
 	probeCtx := &context{
 		conf:      cfg,
@@ -343,17 +419,24 @@ func verifyCachedGoFilesWithContext(files []cachedGoFileMeta, allowBodyEdits boo
 	}
 	matchCtx, ok := probeCtx.newPreloadMatchContext()
 	if !ok {
-		return false
+		return nil, false
 	}
-	checkOne := func(gf cachedGoFileMeta) bool {
-		data, err := os.ReadFile(gf.Path)
+	resolved := make([]string, len(files))
+	ok = parallelCheck(len(files), workers, func(i int) bool {
+		gf := files[i]
+		got, err := scanCache.digestFile(gf.Path)
 		if err != nil {
 			return false
 		}
-		if digestBytes(data) == gf.ContentHash {
+		if got == gf.ContentHash {
+			resolved[i] = got
 			return true
 		}
 		if !allowBodyEdits || gf.Sensitive {
+			return false
+		}
+		data, err := os.ReadFile(gf.Path)
+		if err != nil {
 			return false
 		}
 		if isGraphSensitiveGoSource(data) {
@@ -363,42 +446,17 @@ func verifyCachedGoFilesWithContext(files []cachedGoFileMeta, allowBodyEdits boo
 		if err != nil || !match {
 			return false
 		}
-		sig, ok := computeGoFileHeaderSig(gf.Path, data)
-		return ok && sig == gf.HeaderSig
-	}
-	if workers <= 1 || len(files) < 8 {
-		for _, gf := range files {
-			if !checkOne(gf) {
-				return false
-			}
+		sig, sigOK := computeGoFileHeaderSig(gf.Path, data)
+		if !sigOK || sig != gf.HeaderSig {
+			return false
 		}
+		resolved[i] = digestBytes(data)
 		return true
+	})
+	if !ok {
+		return nil, false
 	}
-	var failed atomic.Bool
-	jobs := make(chan cachedGoFileMeta, len(files))
-	for _, gf := range files {
-		jobs <- gf
-	}
-	close(jobs)
-	n := min(workers, len(files))
-	var wg sync.WaitGroup
-	wg.Add(n)
-	for range n {
-		go func() {
-			defer wg.Done()
-			for gf := range jobs {
-				if failed.Load() {
-					return
-				}
-				if !checkOne(gf) {
-					failed.Store(true)
-					return
-				}
-			}
-		}()
-	}
-	wg.Wait()
-	return !failed.Load()
+	return resolved, true
 }
 
 func plannedExecutableOutputPath(dir string, conf *Config, initial []*packages.Package, export *crosscompile.Export) string {
@@ -434,12 +492,12 @@ func saveCachedPkgGraph(c *context, cfg *packages.Config, sourceGo sourceGoConfi
 		return
 	}
 	var userOverlay map[string]string
+	var filtered []string
 	if cfg != nil {
 		internalFlag := ""
 		if c.buildConf != nil && c.buildConf.sourceOverlayFile != "" {
 			internalFlag = "-overlay=" + c.buildConf.sourceOverlayFile
 		}
-		var filtered []string
 		for _, f := range cfg.BuildFlags {
 			if internalFlag != "" && f == internalFlag {
 				continue
@@ -458,113 +516,79 @@ func saveCachedPkgGraph(c *context, cfg *packages.Config, sourceGo sourceGoConfi
 	if c.buildConf != nil {
 		overlay = c.buildConf.Overlay
 	}
-	goFilesByPath := make(map[string]cachedGoFileMeta)
-	strictFiles := make(map[string]string)
-	dirSet := make(map[string]bool)
-	pkgDirEntries := make(map[string][]os.DirEntry)
-	missingSet := make(map[string]bool)
+	workers := max(1, c.buildConf.parallelism())
 
-	addStrict := func(path string) bool {
-		if path == "" {
-			return true
-		}
-		path = filepath.Clean(path)
-		if overlay != nil {
-			if _, overlaid := overlay[path]; overlaid {
-				return true
-			}
-		}
-		if _, exists := strictFiles[path]; exists {
-			return true
-		}
-		sum, err := digestFile(path)
-		if err != nil {
-			return false
-		}
-		if c.sourceDigests != nil {
-			if prev, err := c.sourceDigests.hash(path, nil); err != nil || prev != sum {
-				return false
-			}
-		}
-		strictFiles[path] = sum
-		return true
+	type dirJob struct {
+		pkg      *packages.Package
+		cleanDir string
+		extras   []string
+	}
+	type selJob struct {
+		path             string
+		diskPath         string
+		expectedSelected bool
+		hasCgo           bool
+		canEditBody      bool
 	}
 
-	checkAndAddFile := func(path string, expectedSelected, hasCgo, canEditBody bool) bool {
+	var dirJobs []dirJob
+	seenDirJobs := make(map[string]bool)
+	var selJobs []selJob
+	seenSel := make(map[string]bool)
+	var strictJobs []string
+	seenStrict := make(map[string]bool)
+
+	dirSet := make(map[string]bool)
+	missingSet := make(map[string]bool)
+	seenGoMod := make(map[string]bool)
+
+	queueStrict := func(path string) {
 		if path == "" {
-			return true
+			return
 		}
 		path = filepath.Clean(path)
 		if overlay != nil {
 			if _, overlaid := overlay[path]; overlaid {
-				return true
+				return
+			}
+		}
+		if seenStrict[path] {
+			return
+		}
+		seenStrict[path] = true
+		strictJobs = append(strictJobs, path)
+	}
+
+	queueSel := func(path string, expectedSelected, hasCgo, canEditBody bool) {
+		if path == "" {
+			return
+		}
+		path = filepath.Clean(path)
+		if overlay != nil {
+			if _, overlaid := overlay[path]; overlaid {
+				return
 			}
 		}
 		diskPath := path
 		if userOverlay != nil {
 			if repl, ok := userOverlay[path]; ok {
 				if repl == "" {
-					return true
+					return
 				}
 				diskPath = filepath.Clean(repl)
 			}
 		}
-		data, err := os.ReadFile(diskPath)
-		if err != nil {
-			return false
+		if seenSel[path] {
+			return
 		}
-		sum := digestBytes(data)
-		if diskPath == path && c.sourceDigests != nil {
-			if prev, err := c.sourceDigests.hash(path, nil); err != nil || prev != sum {
-				return false
-			}
-		}
-		if expectedSelected {
-			match, err := matchFileBytes(matchCtx, path, data)
-			if err != nil || !match {
-				return false
-			}
-			if diskPath == path {
-				if canEditBody && !hasCgo {
-					sig, sigOK := computeGoFileHeaderSig(path, data)
-					sensitive := isGraphSensitiveGoSource(data) || !sigOK
-					if !sigOK && !sensitive {
-						return false
-					}
-					goFilesByPath[path] = cachedGoFileMeta{
-						Path:        path,
-						ContentHash: sum,
-						HeaderSig:   sig,
-						Sensitive:   sensitive,
-					}
-				} else {
-					strictFiles[path] = sum
-				}
-			}
-			return true
-		}
-		if diskPath == path {
-			strictFiles[path] = sum
-		}
-		if !ignoredFileUsesBuildConstraints(path, hasCgo) {
-			return true
-		}
-		match, err := matchFileBytes(matchCtx, path, data)
-		if err != nil {
-			return false
-		}
-		if !match {
-			return true
-		}
-		if strings.HasSuffix(path, ".go") {
-			if isDocumentationPackage(data) {
-				return true
-			}
-			if !matchCtx.CgoEnabled && fileImportsC(data) {
-				return true
-			}
-		}
-		return false
+		seenSel[path] = true
+		selJobs = append(selJobs, selJob{
+			path:             path,
+			diskPath:         diskPath,
+			expectedSelected: expectedSelected,
+			hasCgo:           hasCgo,
+			canEditBody:      canEditBody,
+		})
 	}
 
 	visitOK := true
@@ -581,65 +605,45 @@ func saveCachedPkgGraph(c *context, cfg *packages.Config, sourceGo sourceGoConfi
 		if p.Dir != "" {
 			cleanDir := filepath.Clean(p.Dir)
 			dirSet[cleanDir] = true
-			entries, err := os.ReadDir(cleanDir)
-			if err != nil {
-				visitOK = false
-				return false
+			if !seenDirJobs[cleanDir] {
+				seenDirJobs[cleanDir] = true
+				dirJobs = append(dirJobs, dirJob{
+					pkg:      p,
+					cleanDir: cleanDir,
+					extras:   llgoFiles[p.PkgPath],
+				})
 			}
-			if !verifyPackageDirDiscoveredFiles(p, entries, llgoFiles[p.PkgPath], userOverlay) {
-				visitOK = false
-				return false
-			}
-			pkgDirEntries[cleanDir] = entries
 		}
 		compiledWithoutPatches := p.CompiledGoFiles
 		if patches := llgoFiles[p.PkgPath]; len(patches) > 0 && len(compiledWithoutPatches) > 0 {
-			filtered := make([]string, 0, len(compiledWithoutPatches))
-			for _, f := range compiledWithoutPatches {
-				if !slices.Contains(patches, f) {
-					filtered = append(filtered, f)
+			f := make([]string, 0, len(compiledWithoutPatches))
+			for _, file := range compiledWithoutPatches {
+				if !slices.Contains(patches, file) {
+					f = append(f, file)
 				}
 			}
-			compiledWithoutPatches = filtered
+			compiledWithoutPatches = f
 		}
 		hasCgo := !slices.Equal(p.GoFiles, compiledWithoutPatches)
 		for _, f := range p.GoFiles {
-			if !checkAndAddFile(f, true, hasCgo, allowBodyEdits) {
-				visitOK = false
-				return false
-			}
+			queueSel(f, true, hasCgo, allowBodyEdits)
 		}
-		for _, f := range compiledWithoutPatches {
-			if hasCgo {
-				if !addStrict(f) {
-					visitOK = false
-					return false
-				}
+		if hasCgo {
+			for _, f := range compiledWithoutPatches {
+				queueStrict(f)
 			}
 		}
 		for _, f := range p.OtherFiles {
-			if !addStrict(f) {
-				visitOK = false
-				return false
-			}
+			queueStrict(f)
 		}
 		for _, f := range p.EmbedFiles {
-			if !addStrict(f) {
-				visitOK = false
-				return false
-			}
+			queueStrict(f)
 		}
 		for _, f := range p.IgnoredFiles {
-			if !checkAndAddFile(f, false, hasCgo, false) {
-				visitOK = false
-				return false
-			}
+			queueSel(f, false, hasCgo, false)
 		}
 		for _, f := range llgoFiles[p.PkgPath] {
-			if !addStrict(f) {
-				visitOK = false
-				return false
-			}
+			queueStrict(f)
 		}
 		if p.Dir != "" && (len(p.EmbedPatterns) > 0 || len(p.EmbedFiles) > 0) {
 			embedDirs, ok := collectEmbedWatchedDirs(p.Dir, p.EmbedPatterns, p.EmbedFiles)
@@ -653,22 +657,19 @@ func saveCachedPkgGraph(c *context, cfg *packages.Config, sourceGo sourceGoConfi
 		}
 		if p.Module != nil && p.Module.GoMod != "" {
 			goMod := filepath.Clean(p.Module.GoMod)
-			if !addStrict(goMod) {
-				visitOK = false
-				return false
-			}
-			for _, rel := range []string{"go.sum", filepath.Join("vendor", "modules.txt")} {
-				cand := filepath.Join(filepath.Dir(goMod), rel)
-				if _, err := os.Stat(cand); err == nil {
-					if !addStrict(cand) {
+			if !seenGoMod[goMod] {
+				seenGoMod[goMod] = true
+				queueStrict(goMod)
+				for _, rel := range []string{"go.sum", filepath.Join("vendor", "modules.txt")} {
+					cand := filepath.Join(filepath.Dir(goMod), rel)
+					if _, err := os.Stat(cand); err == nil {
+						queueStrict(cand)
+					} else if os.IsNotExist(err) {
+						missingSet[cand] = true
+					} else {
 						visitOK = false
 						return false
 					}
-				} else if os.IsNotExist(err) {
-					missingSet[cand] = true
-				} else {
-					visitOK = false
-					return false
 				}
 			}
 		}
@@ -676,6 +677,137 @@ func saveCachedPkgGraph(c *context, cfg *packages.Config, sourceGo sourceGoConfi
 	}, nil)
 	if !visitOK {
 		return
+	}
+
+	pkgDirEntries := make(map[string][]os.DirEntry, len(dirJobs))
+	if len(dirJobs) > 0 {
+		dirResults := make([][]os.DirEntry, len(dirJobs))
+		if !parallelCheck(len(dirJobs), workers, func(i int) bool {
+			j := dirJobs[i]
+			entries, err := os.ReadDir(j.cleanDir)
+			if err != nil {
+				return false
+			}
+			if !verifyPackageDirDiscoveredFiles(j.pkg, entries, j.extras, userOverlay) {
+				return false
+			}
+			dirResults[i] = entries
+			return true
+		}) {
+			return
+		}
+		for i, j := range dirJobs {
+			pkgDirEntries[j.cleanDir] = dirResults[i]
+		}
+	}
+
+	goFilesByPath := make(map[string]cachedGoFileMeta, len(selJobs))
+	strictFiles := make(map[string]string, len(strictJobs)+len(selJobs))
+
+	if len(selJobs) > 0 {
+		type selResult struct {
+			isGoMeta bool
+			goMeta   cachedGoFileMeta
+			strict   string
+		}
+		results := make([]selResult, len(selJobs))
+		if !parallelCheck(len(selJobs), workers, func(i int) bool {
+			j := selJobs[i]
+			data, err := os.ReadFile(j.diskPath)
+			if err != nil {
+				return false
+			}
+			sum := digestBytes(data)
+			if j.diskPath == j.path && c.sourceDigests != nil {
+				if !c.sourceDigests.verifyOrRecord(j.path, sum) {
+					return false
+				}
+			}
+			if j.expectedSelected {
+				match, err := matchFileBytes(matchCtx, j.path, data)
+				if err != nil || !match {
+					return false
+				}
+				if j.diskPath == j.path {
+					if j.canEditBody && !j.hasCgo {
+						sig, sigOK := computeGoFileHeaderSig(j.path, data)
+						sensitive := isGraphSensitiveGoSource(data) || !sigOK
+						if !sigOK && !sensitive {
+							return false
+						}
+						results[i] = selResult{
+							isGoMeta: true,
+							goMeta: cachedGoFileMeta{
+								Path:        j.path,
+								ContentHash: sum,
+								HeaderSig:   sig,
+								Sensitive:   sensitive,
+							},
+						}
+					} else {
+						results[i] = selResult{strict: sum}
+					}
+				}
+				return true
+			}
+			if j.diskPath == j.path {
+				results[i] = selResult{strict: sum}
+			}
+			if !ignoredFileUsesBuildConstraints(j.path, j.hasCgo) {
+				return true
+			}
+			match, err := matchFileBytes(matchCtx, j.path, data)
+			if err != nil {
+				return false
+			}
+			if !match {
+				return true
+			}
+			if strings.HasSuffix(j.path, ".go") {
+				if isDocumentationPackage(data) {
+					return true
+				}
+				if !matchCtx.CgoEnabled && fileImportsC(data) {
+					return true
+				}
+			}
+			return false
+		}) {
+			return
+		}
+		for i, j := range selJobs {
+			if results[i].isGoMeta {
+				goFilesByPath[j.path] = results[i].goMeta
+			} else if results[i].strict != "" {
+				strictFiles[j.path] = results[i].strict
+			}
+		}
+	}
+
+	if len(strictJobs) > 0 {
+		strictSums := make([]string, len(strictJobs))
+		if !parallelCheck(len(strictJobs), workers, func(i int) bool {
+			p := strictJobs[i]
+			if _, exists := strictFiles[p]; exists {
+				return true
+			}
+			sum, err := digestFile(p)
+			if err != nil {
+				return false
+			}
+			if c.sourceDigests != nil && !c.sourceDigests.verifyOrRecord(p, sum) {
+				return false
+			}
+			strictSums[i] = sum
+			return true
+		}) {
+			return
+		}
+		for i, p := range strictJobs {
+			if strictSums[i] != "" {
+				strictFiles[p] = strictSums[i]
+			}
+		}
 	}
 
 	// Merge depfile headers, dirs, and missing paths recorded during cgo metadata refresh.
@@ -707,14 +839,13 @@ func saveCachedPkgGraph(c *context, cfg *packages.Config, sourceGo sourceGoConfi
 		}
 		goFiles = append(goFiles, gf)
 	}
-	sort.Slice(goFiles, func(i, j int) bool { return goFiles[i].Path < goFiles[j].Path })
 
 	dirs := make([]string, 0, len(dirSet))
 	for d := range dirSet {
 		dirs = append(dirs, d)
 	}
 	excludeDir, excludeName := preloadGraphOutputExclusion(excludeOutputPath, strictFiles, goFiles)
-	watchedDirs, err := statWatchedDirsExcludingWithPreRead(dirs, pkgDirEntries, excludeDir, excludeName)
+	watchedDirs, err := statWatchedDirsExcludingWithPreRead(dirs, pkgDirEntries, nil, excludeDir, excludeName, workers)
 	if err != nil {
 		return
 	}
@@ -731,7 +862,6 @@ func saveCachedPkgGraph(c *context, cfg *packages.Config, sourceGo sourceGoConfi
 	for _, d := range dirByPath {
 		mergedDirs = append(mergedDirs, d)
 	}
-	sort.Slice(mergedDirs, func(i, j int) bool { return mergedDirs[i].Path < mergedDirs[j].Path })
 
 	watchedMiss := make([]string, 0, len(missingSet))
 	for m := range missingSet {
@@ -739,21 +869,29 @@ func saveCachedPkgGraph(c *context, cfg *packages.Config, sourceGo sourceGoConfi
 	}
 	sort.Strings(watchedMiss)
 
+	var localRoot string
+	if cfg != nil {
+		localRoot = resolvePreloadLocalRoot(cfg.Dir, commandEnv{dir: cfg.Dir, environ: cfg.Env}, filtered)
+	}
+	localGo, extGo := partitionGoFiles(goFiles, localRoot)
+	localStrict, extStrict := partitionFileHashMap(strictFiles, localRoot)
+	localDirs, extDirs := partitionWatchedDirs(mergedDirs, localRoot)
+
 	rec := cachedPkgGraph{
-		Version:           preloadPkgGraphVersion,
-		Key:               key,
-		GraphJSON:         graphJSON,
-		PatchImports:      slices.Clone(patchImports),
-		ExcludeOutputPath: excludeOutputPath,
-		GoFiles:           goFiles,
-		StrictFiles:       strictFiles,
-		WatchedDirs:       mergedDirs,
-		WatchedMiss:       watchedMiss,
+		Version:             preloadPkgGraphVersion,
+		Key:                 key,
+		GraphJSON:           graphJSON,
+		PatchImports:        slices.Clone(patchImports),
+		ExcludeOutputPath:   excludeOutputPath,
+		LocalGoFiles:        localGo,
+		ExternalGoFiles:     extGo,
+		LocalStrictFiles:    localStrict,
+		ExternalStrictFiles: extStrict,
+		LocalDirs:           localDirs,
+		ExternalDirs:        extDirs,
+		WatchedMiss:         watchedMiss,
 	}
-	raw, err := json.Marshal(rec)
-	if err != nil {
-		return
-	}
+	raw := marshalCachedPkgGraph(&rec)
 	path := preloadPkgGraphCachePath(c.ensureCacheManager().root, prefix, key)
-	_ = writeManifest(path, string(raw))
+	_ = writeFileAtomicBytes(path, raw)
 }
