@@ -213,6 +213,8 @@ def full_lto_codec_probe(llgo, directory, env, target, runner, suffix, browser=F
         fixtures.append(("wasm-literal-stdout-and-file", "console and file writes ok",
                          stdout_marker, True))
         fixtures.append(("native-map-init", "true true true", "llgo: omit unused map initializers", True))
+        fixtures.append(("wasm-environment-finalizer", "finalizer environment lookup ok",
+                         "llgo: omit unobserved WASI environment snapshot", False))
     if target == "wasi" or linux_amd64 or mac_arm64:
         fixtures.append(("typed-stdout", "% {17 [true false] lab} true\n{17 [true false] lab}\n42.125\nvalue",
                          "llgo: specialize default value formatting", True))
@@ -262,7 +264,8 @@ def full_lto_codec_probe(llgo, directory, env, target, runner, suffix, browser=F
             else:
                 run_env = dict(env, LLGO_WASI_TEST_ENV="old=value")
         if target == "wasi" and fixture.startswith("wasm-environment-"):
-            if ("llgo: index the WASI environment without a Go map" in log) != wasi_readonly_env:
+            if ("llgo: index the WASI environment without a Go map" in log) != (
+                    wasi_readonly_env or fixture == "wasm-environment-finalizer"):
                 raise RuntimeError(f"{target} {fixture}: incorrect read-only environment index policy\n{log}")
         if target == "wasi" and fixture in ("wasm-literal-stdout", "wasm-literal-stdout-and-file",
                                              "wasm-environment-readonly", "wasm-environment-mutable"):

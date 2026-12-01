@@ -330,7 +330,7 @@ func unobservedInitializers(roots []*ssa.Function, candidates map[*ssa.Global]cl
 	}
 	unused := maps.Clone(candidates)
 	observedData := maps.Clone(knownData)
-	reachable := initializerReachabilityWithGraph(roots, wantGraph)
+	reachable, _ := initializerReachability(roots, wantGraph)
 	if reachable == nil {
 		return nil, nil
 	}
