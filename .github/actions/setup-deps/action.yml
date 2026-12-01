@@ -245,6 +245,7 @@ runs:
 
     - name: Cache Windows MSVC dependencies
       if: runner.os == 'Windows' && inputs.install-llvm == 'true' && inputs.windows-abi == 'msvc'
+      id: windows_vcpkg_cache
       uses: actions/cache@v6
       with:
         path: ${{ runner.tool_cache }}\llgo-vcpkg\${{ steps.windows_profile.outputs.manifest-hash }}
