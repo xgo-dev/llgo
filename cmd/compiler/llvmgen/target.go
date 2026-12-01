@@ -96,14 +96,6 @@ func (p *Target) targetInfo() (llvm.TargetData, llvm.TargetMachine) {
 	return machine.CreateTargetData(), machine
 }
 
-// NewTargetMachine creates an independent LLVM TargetMachine configured identically
-// to the Program's primary machine, suitable for parallel code generation workers.
-func (p *Target) NewTargetMachine() llvm.TargetMachine {
-	td, machine := p.targetInfo()
-	td.Dispose()
-	return machine
-}
-
 func (p *Target) effectiveOptLevel() optlevel.Level {
 	if p != nil && p.OptLevel.IsValid() {
 		return p.OptLevel

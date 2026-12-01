@@ -90,6 +90,9 @@ func (p Program) InitPthreadStackSize(g Global) {
 
 func (p Package) routineName() string {
 	p.iRoutine++
+	if p.cguShardSuffix != "" {
+		return p.Path() + "._llgo_routine$" + p.cguShardSuffix + "$" + strconv.Itoa(p.iRoutine)
+	}
 	return p.Path() + "._llgo_routine$" + strconv.Itoa(p.iRoutine)
 }
 

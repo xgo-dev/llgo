@@ -2558,6 +2558,10 @@ func executePackageBuild(ctx *context, task *packageBuildTask, verbose bool) err
 		(ctx.mode == ModeBuild || ctx.mode == ModeTest && len(ctx.initial) == 1) {
 		return nil
 	}
+	if ctx.codegenBudget != nil {
+		ctx.codegenBudget <- struct{}{}
+		defer func() { <-ctx.codegenBudget }()
+	}
 	if err := buildPkg(ctx, task, verbose); err != nil {
 		return err
 	}
@@ -3295,7 +3299,11 @@ func linkedModuleGlobals(pkgs []Package) map[string]none {
 			if g.IsDeclaration() {
 				continue
 			}
-			seen[g.Name()] = none{}
+			name := g.Name()
+			if strings.HasPrefix(name, cl.CGUAnchorPrefix) {
+				continue
+			}
+			seen[name] = none{}
 		}
 	}
 	return seen

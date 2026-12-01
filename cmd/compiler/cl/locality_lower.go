@@ -127,7 +127,8 @@ func (p *context) leaveExportedLocalContext(b llvmgen.Builder) {
 }
 
 func (p *context) prepareLocalVariables(pkg llvmgen.Package, globals []*ssa.Global) {
-	_, err := p.localPackageFor(p.goTyps, pkg, true)
+	define := p.cguDefinesGlobals()
+	_, err := p.localPackageFor(p.goTyps, pkg, define)
 	if err != nil {
 		panic(err)
 	}
@@ -135,7 +136,7 @@ func (p *context) prepareLocalVariables(pkg llvmgen.Package, globals []*ssa.Glob
 		p.locality.variables = make(map[*ssa.Global]*localVariable)
 	}
 	for _, global := range globals {
-		variable, ok, err := p.localVariableFor(pkg, global, true)
+		variable, ok, err := p.localVariableFor(pkg, global, define)
 		if err != nil {
 			panic(err)
 		}

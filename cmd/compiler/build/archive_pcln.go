@@ -20,6 +20,7 @@ import (
 	"github.com/xgo-dev/llvm"
 
 	buildfuncinfo "github.com/xgo-dev/llgo/cmd/compiler/build/funcinfo"
+	"github.com/xgo-dev/llgo/cmd/compiler/llvmgen"
 )
 
 // This member is a native object even in LTO archives. It has no externally
@@ -51,11 +52,7 @@ type objectPCLN struct {
 	Lines     []objectPCLine
 }
 
-func emitPackagePCLN(ctx *context, pkg Package) error {
-	if ctx.buildConf.PCLNMode == PCLNNone {
-		return nil
-	}
-	mod := pkg.LPkg.Module()
+func collectModuleObjectPCLN(mod llvm.Module) objectPCLN {
 	data := objectPCLN{}
 	for _, r := range readFuncInfo(mod) {
 		data.Functions = append(data.Functions, objectFuncInfo{r.symbol, r.name, r.file, r.line, r.column, r.flags})
@@ -63,6 +60,21 @@ func emitPackagePCLN(ctx *context, pkg Package) error {
 	for _, r := range readPCLineInfo(mod) {
 		data.Lines = append(data.Lines, objectPCLine{r.id, r.symbol, r.file, r.line, r.column})
 	}
+	return data
+}
+
+func emitPackagePCLN(ctx *context, pkg Package) error {
+	if ctx.buildConf.PCLNMode == PCLNNone {
+		return nil
+	}
+	return emitPackagePCLNData(ctx, pkg.LPkg, pkg, collectModuleObjectPCLN(pkg.LPkg.Module()))
+}
+
+func emitPackagePCLNData(ctx *context, carrierPkg llvmgen.Package, pkg Package, data objectPCLN) error {
+	if ctx.buildConf.PCLNMode == PCLNNone {
+		return nil
+	}
+	mod := carrierPkg.Module()
 	// This fixed schema contains only slices, strings and integers, so JSON
 	// encoding cannot fail (there are no cycles, floats or custom marshalers).
 	raw, _ := json.Marshal(data)
@@ -104,7 +116,7 @@ func emitPackagePCLN(ctx *context, pkg Package) error {
 		used.SetLinkage(llvm.AppendingLinkage)
 		used.SetSection("llvm.metadata")
 	}
-	buf, err := emitPCLNObject(ctx, pkg, carrier)
+	buf, err := emitPCLNObjectWithProg(ctx, carrierPkg.Prog, carrier)
 	if err != nil {
 		return fmt.Errorf("emit PCLN object for %s: %w", pkg.PkgPath, err)
 	}
@@ -113,8 +125,12 @@ func emitPackagePCLN(ctx *context, pkg Package) error {
 }
 
 func emitPCLNObject(ctx *context, pkg Package, carrier llvm.Module) (llvm.MemoryBuffer, error) {
+	return emitPCLNObjectWithProg(ctx, pkg.LPkg.Prog, carrier)
+}
+
+func emitPCLNObjectWithProg(ctx *context, prog llvmgen.Program, carrier llvm.Module) (llvm.MemoryBuffer, error) {
 	if useInMemoryNativeCodegen(ctx) {
-		return pkg.LPkg.Prog.TargetMachine().EmitToMemoryBuffer(carrier, llvm.ObjectFile)
+		return prog.TargetMachine().EmitToMemoryBuffer(carrier, llvm.ObjectFile)
 	}
 	// Preserve the selected cross compiler and its object ABI flags, including
 	// embedded targets whose physical backend is absent from the host LLVM.

@@ -249,10 +249,6 @@ func lockPackageBuild(ctx *context, task *packageBuildTask, verbose bool) *os.Fi
 }
 
 func buildPackage(ctx *context, task *packageBuildTask, verbose, isolated bool) error {
-	if ctx.codegenBudget != nil {
-		ctx.codegenBudget <- struct{}{}
-		defer func() { <-ctx.codegenBudget }()
-	}
 	defer task.pkg.cleanupTemporaryObjFiles()
 	if lock := lockPackageBuild(ctx, task, verbose); lock != nil {
 		defer cachelock.Release(lock)
@@ -375,6 +371,17 @@ func (ctx *context) executeIsolatedPackage(task *packageBuildTask, verbose bool)
 	if task.pkg.CacheHit && task.pkg.linkSnapshot != nil && task.parallel &&
 		!ctx.buildConf.deadcodeDropEnabled() && ctx.buildConf.ModuleHook == nil &&
 		(ctx.mode == ModeBuild || ctx.mode == ModeTest && len(ctx.initial) == 1) {
+		return nil
+	}
+
+	if ctx.codegenBudget != nil {
+		ctx.codegenBudget <- struct{}{}
+		defer func() { <-ctx.codegenBudget }()
+	}
+
+	if sharded, err := ctx.executeIsolatedPackageSharded(task, verbose); err != nil {
+		return err
+	} else if sharded {
 		return nil
 	}
 

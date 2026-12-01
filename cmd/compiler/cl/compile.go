@@ -110,6 +110,9 @@ type Options struct {
 	// type checking and before ssa.Package.Build so go/ssa does not emit
 	// one store per element. Keys use StaticByteArrayKey(pkg.Path(), name).
 	StaticByteArrays map[string][]byte
+	// CGUShard restricts lowering to one codegen unit shard of a package
+	// when compiling large pure-Go packages in parallel before LLVM IR generation.
+	CGUShard *CGUShard
 }
 
 // SetDebug sets debug flags.
@@ -457,8 +460,21 @@ func (p *context) compileType(pkg llvmgen.Package, t *ssa.Type) {
 	typ := tn.Type()
 	name := llvmgen.FullName(tn.Pkg(), tnName)
 	dbgInstrln("==> NewType", name, typ)
-	p.compileMethods(pkg, typ)
-	p.compileMethods(pkg, types.NewPointer(typ))
+	p.compileTypeMethods(pkg, typ)
+	p.compileTypeMethods(pkg, types.NewPointer(typ))
+}
+
+func (p *context) compileTypeMethods(pkg llvmgen.Package, typ types.Type) {
+	if p.options.CGUShard == nil {
+		p.compileMethods(pkg, typ)
+		return
+	}
+	p.compileMethodsIf(pkg, typ, func(m *ssa.Function) bool {
+		if owner, ok := p.options.CGUShard.Plan.OwnerOf(m); ok {
+			return owner == p.options.CGUShard.Index
+		}
+		return p.cguDefinesGlobals()
+	})
 }
 
 func (p *context) compileMethods(pkg llvmgen.Package, typ types.Type) {
@@ -732,6 +748,9 @@ func (p *context) markLinkOnce(f *ssa.Function) {
 // needsLinkOnce reports whether f may be synthesized in multiple packages and
 // therefore needs linkonce linkage when emitted on demand.
 func (p *context) needsLinkOnce(f *ssa.Function) bool {
+	if p.isCGULocalSynthetic(f) {
+		return true
+	}
 	for ; f != nil; f = f.Parent() {
 		if _, ok := p.linkOnceFns[f]; ok {
 			return true
@@ -906,7 +925,7 @@ func (p *context) compileFuncDecl(pkg llvmgen.Package, f *ssa.Function) (llvmgen
 		fn.AllowSIMDDispatcherInlining()
 	}
 	p.funcs[f] = fn
-	if p.options.DeclarationsOnly {
+	if p.options.DeclarationsOnly || !p.cguOwnsFunc(f) {
 		return fn, nil, goFunc
 	}
 	isCgo := isCgoExternSymbol(f)
@@ -3083,7 +3102,7 @@ func (p *context) compileValue(b llvmgen.Builder, v ssa.Value) llvmgen.Expr {
 		if isCgoVar(varName) {
 			p.cgoSymbols = append(p.cgoSymbols, val.Name())
 		}
-		if p.options.DebugSymbols && p.localityAllowsGlobalDebug(v) {
+		if p.options.DebugSymbols && p.localityAllowsGlobalDebug(v) && (v.Pkg != p.goPkg || p.cguDefinesGlobals()) {
 			pos := p.fset.Position(v.Pos())
 			b.DIGlobal(val, v.Name(), pos)
 		}
@@ -3622,6 +3641,10 @@ func newPackageEx(prog llvmgen.Program, ct *CallerTracking, patches Patches, rew
 		prog.SetRuntime(pkgTypes)
 	}
 	ret = prog.NewPackageEx(pkgName, pkgPath, metaCollect)
+	if options.CGUShard != nil && options.CGUShard.Index > 0 {
+		ret.SetExternOwnGlobals(true)
+		ret.SetCGUShardSuffix(fmt.Sprintf("cgu%d", options.CGUShard.Index))
+	}
 	if options.Debug {
 		ret.InitDebug(pkgName, pkgPath, pkgProg.Fset)
 		defer ret.FinalizeDebug()
@@ -3709,6 +3732,9 @@ func newPackageEx(prog llvmgen.Program, ct *CallerTracking, patches Patches, rew
 	if err = ctx.validateCVariadicWrapperUses(); err != nil {
 		return nil, nil, err
 	}
+	if options.CGUShard != nil {
+		emitCGUArchiveAnchor(ret, options.CGUShard)
+	}
 	ret.MaterializePreserveSyms()
 	if metaCollect {
 		if err := ret.FinishMetaCollection(); err != nil {
@@ -3729,7 +3755,7 @@ func processPkg(ctx *context, ret llvmgen.Package, pkg *ssa.Package) {
 		val  ssa.Member
 	}
 
-	if !ctx.options.DeclarationsOnly {
+	if !ctx.options.DeclarationsOnly && ctx.cguDefinesGlobals() {
 		ctx.collectStaticGlobalInits(pkg)
 		ctx.collectStaticMapInits(pkg)
 		ctx.collectUnusedGlobalInits(pkg)
@@ -3772,11 +3798,14 @@ func processPkg(ctx *context, ret llvmgen.Package, pkg *ssa.Package) {
 				// Do not try to build generic (non-instantiated) functions.
 				continue
 			}
+			if ctx.options.CGUShard != nil && !ctx.cguOwnsFunc(member) {
+				continue
+			}
 			ctx.compileFuncDecl(ret, member)
 		case *ssa.Type:
 			ctx.compileType(ret, member)
 		case *ssa.Global:
-			if !isCgoFuncPtrVar(member.Name()) {
+			if ctx.cguDefinesGlobals() && !isCgoFuncPtrVar(member.Name()) {
 				ctx.compileGlobal(ret, member)
 			}
 		}

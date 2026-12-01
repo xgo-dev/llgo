@@ -4,51 +4,24 @@
 package build
 
 import (
+	"errors"
 	"fmt"
-	"math/bits"
 	"os"
 	"path/filepath"
 	"sort"
-	"strings"
 	"sync"
 
+	llabi "github.com/xgo-dev/llgo/cmd/compiler/abi"
+	"github.com/xgo-dev/llgo/cmd/compiler/cl"
+	"github.com/xgo-dev/llgo/cmd/compiler/goembed"
 	"github.com/xgo-dev/llgo/cmd/compiler/llvmgen"
+	llruntime "github.com/xgo-dev/llgo/runtime"
 	gllvm "github.com/xgo-dev/llvm"
 )
 
-const (
-	parallelCodegenMinFuncs    = 128
-	parallelCodegenMinBBs      = 256
-	parallelCodegenMaxCGUs     = 6
-	parallelCodegenMaxUseDepth = 32
-)
+const parallelCodegenMaxCGUs = 6
 
-type cguGlobalAction uint8
-
-const (
-	cguGlobalKeepShard0 cguGlobalAction = iota // non-private defined global: defined in shard 0, extern decl in 1..K-1
-	cguGlobalLocal                             // private/internal defined global used by <= 1 shard: stays private in ownerShard, erased elsewhere
-	cguGlobalPromote                           // private/internal defined global used across shards: promoted to hidden external in shard 0
-)
-
-type cguGlobalPlan struct {
-	action     cguGlobalAction
-	ownerShard int
-	promoteID  int
-}
-
-type cguFuncPlan struct {
-	ownerShard int
-	promote    bool
-	eraseOther bool
-	promoteID  int
-}
-
-type cguPlan struct {
-	shards  int
-	globals []cguGlobalPlan // indexed by defined non-llvm.* global order
-	funcs   []cguFuncPlan   // indexed by module function order
-}
+var errCGUInvariantFallback = errors.New("cgu shard invariant requires single-module fallback")
 
 func countNativeObjectBuffers(bufs []packageArchiveBuffer) int {
 	n := 0
@@ -86,10 +59,8 @@ func normalizeNativeActionBuffers(aPkg *aPackage, base string) bool {
 	return true
 }
 
-// exportPackageObjects emits one or more native object buffers for pkg. For
-// large non-LTO native modules when the build scheduler has idle parallelism
-// slots, it splits post-optimization IR into balanced codegen units and runs
-// LLVM machine codegen concurrently across isolated LLVM contexts.
+// exportPackageObjects emits the native object buffer (or clang object path)
+// for a single-module package compilation.
 func exportPackageObjects(ctx *context, pkgPath, exportFile string, pkg llvmgen.Package) (string, []packageArchiveBuffer, error) {
 	prepareWasmGCGlobals(pkg.Module(), pkg.Prog.GCRootsEnabled(), pkgPath+"/"+filepath.Base(exportFile), ctx.buildConf.goGlobalDCEEnabled())
 	applyWASILTOFeatures(ctx, pkg.Module())
@@ -103,9 +74,6 @@ func exportPackageObjects(ctx *context, pkgPath, exportFile string, pkg llvmgen.
 			return "", nil, err
 		}
 	}
-	if bufs, ok := tryExportPackageObjectsParallel(ctx, pkgPath, exportFile, pkg); ok {
-		return "", bufs, nil
-	}
 	buf, kind, err := emitObjectToMemoryBuffer(ctx.buildConf, ctx.prog, pkg.Module())
 	if err != nil {
 		return "", nil, err
@@ -116,24 +84,6 @@ func exportPackageObjects(ctx *context, pkgPath, exportFile string, pkg llvmgen.
 		fmt.Fprintf(os.Stderr, "# using %s\n", kind)
 	}
 	return "", []packageArchiveBuffer{{name: name, buffer: buf}}, nil
-}
-
-func tryExportPackageObjectsParallel(ctx *context, pkgPath, exportFile string, pkg llvmgen.Package) ([]packageArchiveBuffer, bool) {
-	maxShards := parallelCodegenMaxShards(ctx, pkg)
-	if maxShards <= 1 || ctx.codegenBudget == nil {
-		return nil, false
-	}
-	extra := acquireCGUExtraSlots(ctx.codegenBudget, maxShards-1)
-	if extra <= 0 {
-		return nil, false
-	}
-	defer releaseCGUExtraSlots(ctx.codegenBudget, extra)
-	bufs, err := emitPackageObjectsParallel(ctx, pkgPath, exportFile, pkg, 1+extra)
-	if err != nil {
-		// Fall back cleanly to single-module emission if bitcode sharding cannot run.
-		return nil, false
-	}
-	return bufs, true
 }
 
 func acquireCGUExtraSlots(budget chan struct{}, maxExtra int) int {
@@ -158,697 +108,473 @@ func releaseCGUExtraSlots(budget chan struct{}, count int) {
 	}
 }
 
-func parallelCodegenMaxShards(ctx *context, pkg llvmgen.Package) int {
-	if ctx == nil || ctx.buildConf == nil || pkg == nil {
-		return 1
+// canShardIsolatedPackage reports whether task is an eligible pure-Go isolated
+// package that can be partitioned into SSA-level codegen units before LLVM IR
+// generation, lowering, optimization, and machine codegen.
+func (ctx *context) canShardIsolatedPackage(task *packageBuildTask) bool {
+	if ctx == nil || ctx.buildConf == nil || task == nil || task.pkg == nil || task.pkg.Package == nil {
+		return false
 	}
-	p := ctx.buildConf.parallelism()
-	if p <= 1 || ctx.buildConf.ltoEnabled() || ctx.buildConf.Goarch == "wasm" ||
-		ctx.buildConf.BuildMode != BuildModeExe || ctx.buildConf.CheckLLFiles || ctx.buildConf.GenLL ||
-		pkg.HasAliases() {
-		return 1
+	conf := ctx.buildConf
+	if conf.parallelism() <= 1 || ctx.codegenBudget == nil {
+		return false
 	}
-	mod := pkg.Module()
-	if mod.IsNil() || moduleHasGlobalIndirectSymbol(mod) || moduleHasMultiMemberComdat(mod) ||
-		moduleHasAssociatedGlobalCtorOrDtor(mod) || moduleHasEscapingBlockAddress(mod) {
-		return 1
+	if ctx.mode != ModeBuild || conf.BuildMode != BuildModeExe {
+		return false
 	}
-	definedFuncs := 0
-	totalBBs := 0
-	for fn := mod.FirstFunction(); !fn.IsNil(); fn = gllvm.NextFunction(fn) {
-		if fn.IsDeclaration() {
-			continue
+	if conf.ltoEnabled() || conf.Goarch == "wasm" || !useInMemoryNativeCodegen(ctx) {
+		return false
+	}
+	if conf.CheckLLFiles || conf.GenLL || conf.deadcodeDropEnabled() || conf.packageMetaEnabled() {
+		return false
+	}
+	if conf.Coverage != nil || conf.ModuleHook != nil {
+		return false
+	}
+	if !task.isolated || task.kind != cl.PkgNormal {
+		return false
+	}
+	aPkg := task.pkg
+	if aPkg.CacheHit || aPkg.frontendOpaque != nil || aPkg.SSA == nil || aPkg.ExportFile == "" {
+		return false
+	}
+	pkgPath := aPkg.PkgPath
+	if aPkg.AltPkg != nil || isRuntimePkg(pkgPath) || pkgPath == "runtime" || pkgPath == "os" || llruntime.SkipToBuild(pkgPath) {
+		return false
+	}
+	if len(aPkg.OtherFiles) != 0 {
+		return false
+	}
+	if _, hasC := aPkg.Imports["C"]; hasC {
+		return false
+	}
+	if flags, imports := collectGoCgoPragmas(aPkg.Syntax); len(flags)+len(imports) != 0 {
+		return false
+	}
+	if aPkg.Types != nil && aPkg.Types.Scope().Lookup("LLGoFiles") != nil {
+		return false
+	}
+	if sfiles := ctx.sfilesCache[aPkg.ID]; len(sfiles) != 0 {
+		return false
+	}
+	if cgoPlan, err := aPkg.planCgo(ctx, aPkg.Package); err != nil ||
+		len(cgoPlan.files) != 0 || len(cgoPlan.preambles) != 0 || len(cgoPlan.ldflags) != 0 {
+		return false
+	}
+	if ctx.prog != nil {
+		if ctx.prog.HasPackageExportsFor(pkgPath) || len(ctx.prog.PackageLocalitiesFor(aPkg.Types)) != 0 {
+			return false
 		}
-		l := fn.Linkage()
-		if l == gllvm.AvailableExternallyLinkage {
-			continue
-		}
-		if l == gllvm.AppendingLinkage || l == gllvm.CommonLinkage {
-			return 1
-		}
-		definedFuncs++
-		totalBBs += fn.BasicBlocksCount()
 	}
-	if definedFuncs < parallelCodegenMinFuncs || totalBBs < parallelCodegenMinBBs {
-		return 1
-	}
-	shards := min(parallelCodegenMaxCGUs, p)
-	if definedFuncs/shards < 32 {
-		shards = max(1, definedFuncs/32)
-	}
-	if totalBBs/shards < 64 {
-		shards = max(1, totalBBs/64)
-	}
-	return shards
+	return true
 }
 
-// moduleHasAssociatedGlobalCtorOrDtor reports whether llvm.global_ctors or
-// llvm.global_dtors contains an entry whose third (associated symbol) field is
-// non-null. On ELF targets, splitting such a table (shard 0) from its
-// associated COMDAT definition (another shard) can cause linkers to silently
-// discard the .init_array/.fini_array entry.
-func moduleHasAssociatedGlobalCtorOrDtor(mod gllvm.Module) bool {
+type cguShardResult struct {
+	buf         packageArchiveBuffer
+	hasBuf      bool
+	snap        *packageLinkSnapshot
+	needRuntime bool
+	needPyInit  bool
+	pcln        objectPCLN
+	err         error
+
+	// Retained only for shard 0 so the coordinator can emit __llgo_pcln.o
+	// without allocating an extra LLVMContext/TargetMachine.
+	session *backendSession
+	lpkg    llvmgen.Package
+}
+
+// executeIsolatedPackageSharded attempts pre-llvmgen SSA-level CGU sharding
+// for an eligible large pure-Go package. It returns (false, nil) when the
+// package should run on the ordinary single-session isolated path.
+func (ctx *context) executeIsolatedPackageSharded(task *packageBuildTask, verbose bool) (bool, error) {
+	if !ctx.canShardIsolatedPackage(task) {
+		return false, nil
+	}
+	aPkg := task.pkg
+	maxShards := min(parallelCodegenMaxCGUs, ctx.buildConf.parallelism())
+	plan := cl.PlanCGUShards(aPkg.SSA, ctx.conf.Fset, maxShards)
+	if plan == nil || plan.ShardCount <= 1 {
+		return false, nil
+	}
+	extra := acquireCGUExtraSlots(ctx.codegenBudget, plan.ShardCount-1)
+	if extra <= 0 {
+		return false, nil
+	}
+	released := 0
+	defer func() {
+		if rem := extra - released; rem > 0 {
+			releaseCGUExtraSlots(ctx.codegenBudget, rem)
+		}
+	}()
+
+	targetShards := 1 + extra
+	if targetShards < plan.ShardCount {
+		plan = cl.PlanCGUShards(aPkg.SSA, ctx.conf.Fset, targetShards)
+		if plan == nil || plan.ShardCount <= 1 {
+			return false, nil
+		}
+	}
+	shards := plan.ShardCount
+	if unused := targetShards - shards; unused > 0 {
+		releaseCGUExtraSlots(ctx.codegenBudget, unused)
+		released += unused
+	}
+
+	pkgPath := aPkg.PkgPath
+	if debugBuild || verbose && !ctx.buildConf.PrintPackages {
+		fmt.Fprintln(os.Stderr, pkgPath)
+	}
+	if verbose && pkgExists(ctx.initial, aPkg.Package) {
+		fmt.Fprintf(os.Stderr, "==> Compile %s\n", pkgPath)
+	}
+
+	embedMap, err := goembed.LoadDirectives(ctx.conf.Fset, aPkg.Syntax)
+	if err != nil {
+		return false, fmt.Errorf("load go:embed directives for %s failed: %w", pkgPath, err)
+	}
+
+	results := make([]cguShardResult, shards)
+	var wg sync.WaitGroup
+	for s := 1; s < shards; s++ {
+		wg.Add(1)
+		go func(shardIdx int) {
+			defer wg.Done()
+			results[shardIdx] = ctx.compileCGUShard(aPkg, plan, shardIdx, goembed.VarMap{}, false)
+		}(s)
+	}
+	results[0] = ctx.compileCGUShard(aPkg, plan, 0, embedMap, true)
+	wg.Wait()
+
+	defer func() {
+		if results[0].session != nil {
+			results[0].session.prog.Dispose()
+			results[0].session = nil
+			results[0].lpkg = nil
+		}
+	}()
+
+	disposeShardBuffers := func() {
+		for i := range results {
+			if results[i].hasBuf {
+				results[i].buf.buffer.Dispose()
+				results[i].hasBuf = false
+			}
+		}
+	}
+
+	fallback := false
+	var firstErr error
+	for i := range results {
+		if results[i].err != nil {
+			if errors.Is(results[i].err, errCGUInvariantFallback) {
+				fallback = true
+			} else if firstErr == nil {
+				firstErr = results[i].err
+			}
+		}
+	}
+	if firstErr != nil {
+		disposeShardBuffers()
+		return false, firstErr
+	}
+	if fallback {
+		disposeShardBuffers()
+		return false, nil
+	}
+
+	bufs := make([]packageArchiveBuffer, 0, shards+1)
+	snaps := make([]*packageLinkSnapshot, 0, shards)
+	pclns := make([]objectPCLN, 0, shards)
+	var needRt, needPyInit bool
+	for i := range results {
+		bufs = append(bufs, results[i].buf)
+		results[i].hasBuf = false
+		if results[i].snap != nil {
+			snaps = append(snaps, results[i].snap)
+		}
+		pclns = append(pclns, results[i].pcln)
+		needRt = needRt || results[i].needRuntime
+		needPyInit = needPyInit || results[i].needPyInit
+	}
+	aPkg.ObjBuffers = append(aPkg.ObjBuffers, bufs...)
+	if ctx.buildConf.PCLNMode != PCLNNone {
+		if err := emitPackagePCLNData(ctx, results[0].lpkg, aPkg, mergeObjectPCLN(pclns)); err != nil {
+			return false, err
+		}
+	}
+	aPkg.linkSnapshot = mergePackageLinkSnapshots(snaps)
+	if task.needsRuntimeSignals() {
+		aPkg.setNeedRuntimeOrPyInit(needRt, needPyInit)
+	}
+	task.trace.setArg("llvm_module_prepared", true)
+	task.trace.setArg("llvm_codegen_started", true)
+	task.trace.setArg("cgu_shards", shards)
+	if debugBuild || verbose {
+		fmt.Fprintf(os.Stderr, "==> Export %s: %s\n", pkgPath, aPkg.ExportFile)
+	}
+	return true, nil
+}
+
+func (ctx *context) compileCGUShard(aPkg *aPackage, plan *cl.CGUPlan, shardIdx int, embedMap goembed.VarMap, keepSession bool) (res cguShardResult) {
+	session := ctx.newBackendSession()
+	defer func() {
+		if r := recover(); r != nil {
+			if res.hasBuf {
+				res.buf.buffer.Dispose()
+				res.hasBuf = false
+			}
+			if recovered, ok := r.(error); ok {
+				res.err = recovered
+			} else {
+				res.err = fmt.Errorf("cgu shard %d of %s panicked: %v", shardIdx, aPkg.PkgPath, r)
+			}
+		}
+		if !keepSession || res.err != nil {
+			session.prog.Dispose()
+			res.session = nil
+			res.lpkg = nil
+		}
+	}()
+
+	shardCtx := ctx.newBackendTask(session)
+	options := shardCtx.frontendOptions
+	options.DeclarationsOnly = false
+	options.CExportWrappers = needsCExportWrappers(shardCtx, aPkg)
+	options.StaticByteArrays = aPkg.staticByteArrays
+	options.GuardedInitializers = aPkg.guardedInitializers
+	options.CGUShard = &cl.CGUShard{
+		Plan:  plan,
+		Index: shardIdx,
+	}
+
+	ret, externs, err := cl.NewPackageExWithEmbedMetaOptions(
+		shardCtx.prog, shardCtx.callerTracking, shardCtx.patches, aPkg.rewriteVars,
+		aPkg.SSA, aPkg.Syntax, embedMap, false, options,
+	)
+	if err != nil {
+		res.err = err
+		return res
+	}
+	if len(externs) != 0 {
+		res.err = errCGUInvariantFallback
+		return res
+	}
+
+	pkgPath := aPkg.PkgPath
+	mod := ret.Module()
+	lowerLargeAggregates(shardCtx.prog, mod)
+	if err := optimizeHeapAllocations(shardCtx, pkgPath, mod); err != nil {
+		res.err = err
+		return res
+	}
+	shardCtx.cTransformer.LowerGoABI(ret.Path(), mod)
+	if err := ret.SpecializeSIMD(); err != nil {
+		res.err = fmt.Errorf("%s: %w", pkgPath, err)
+		return res
+	}
+	lowerAggregateCopies(shardCtx.prog.TargetData(), mod, llabi.AggregateLoweringConfig{
+		GoWordSize: shardCtx.prog.GoWordSize(),
+		GCRoots:    shardCtx.prog.GCRootsEnabled(),
+		Wasm:       false,
+	})
+	applySizeOptimizationAttributes(mod, shardCtx.buildConf.OptLevel)
+	if err := optimizeLLVMModule(shardCtx, pkgPath, mod); err != nil {
+		res.err = err
+		return res
+	}
+	if err := optimizePostInlineHeapAllocations(shardCtx, pkgPath, mod); err != nil {
+		res.err = err
+		return res
+	}
+	emitFuncInfoEntrySites(shardCtx, ret)
+	ret.ApplyTargetBaseline()
+
+	if err := verifyCGUShardModule(mod, shardIdx, plan.AnchorSym); err != nil {
+		res.err = err
+		return res
+	}
+
+	buf, kind, err := emitObjectToMemoryBuffer(shardCtx.buildConf, shardCtx.prog, mod)
+	if err != nil {
+		res.err = fmt.Errorf("export object shard %d of %s failed: %w", shardIdx, pkgPath, err)
+		return res
+	}
+	name := fmt.Sprintf("%s.%d.o", filepath.Base(aPkg.ExportFile), shardIdx)
+	if shardCtx.shouldPrintCommands(false) {
+		fmt.Fprintf(os.Stderr, "# compiling archive member %s for pkg: %s\n", name, pkgPath)
+		fmt.Fprintf(os.Stderr, "# using %s\n", kind)
+	}
+
+	res.buf = packageArchiveBuffer{name: name, buffer: buf}
+	res.hasBuf = true
+	res.snap = snapshotLLVMGenPackage(ret)
+	res.needRuntime = ret.NeedRuntime
+	res.needPyInit = ret.NeedPyInit
+	if shardCtx.buildConf.PCLNMode != PCLNNone {
+		res.pcln = collectModuleObjectPCLN(mod)
+	}
+	if keepSession {
+		res.session = &session
+		res.lpkg = ret
+	}
+	return res
+}
+
+// verifyCGUShardModule asserts lightweight structural invariants before object
+// emission: no unexpected global constructors/destructors, and the archive
+// anchor symbol is defined in shard 0 and declared externally in shards 1..K-1.
+func verifyCGUShardModule(mod gllvm.Module, shardIdx int, anchorSym string) error {
+	if moduleHasActiveGlobalCtorOrDtor(mod) {
+		return errCGUInvariantFallback
+	}
+	if anchorSym != "" {
+		g := mod.NamedGlobal(anchorSym)
+		if g.IsNil() {
+			return fmt.Errorf("cgu shard %d missing archive anchor %s", shardIdx, anchorSym)
+		}
+		if shardIdx == 0 && g.IsDeclaration() {
+			return fmt.Errorf("cgu shard 0 archive anchor %s must be defined", anchorSym)
+		}
+		if shardIdx > 0 && !g.IsDeclaration() {
+			return fmt.Errorf("cgu shard %d archive anchor %s must be external declaration", shardIdx, anchorSym)
+		}
+	}
+	return nil
+}
+
+func moduleHasActiveGlobalCtorOrDtor(mod gllvm.Module) bool {
 	for _, name := range [...]string{"llvm.global_ctors", "llvm.global_dtors"} {
 		g := mod.NamedGlobal(name)
-		if g.IsNil() {
+		if g.IsNil() || g.IsDeclaration() {
 			continue
 		}
 		init := g.Initializer()
 		if init.IsNil() || !init.IsAConstantAggregateZero().IsNil() {
 			continue
 		}
-		if init.IsAConstantArray().IsNil() {
+		if init.IsAConstantArray().IsNil() || init.OperandsCount() > 0 {
 			return true
 		}
-		n := init.OperandsCount()
-		for i := range n {
-			entry := init.Operand(i)
-			if entry.IsNil() || !entry.IsAConstantAggregateZero().IsNil() {
-				continue
-			}
-			// Standard 3-field format is { i32 priority, ptr fn, ptr associated }.
-			// Legacy 2-field entries have no associated symbol.
-			if entry.OperandsCount() == 2 {
-				continue
-			}
-			if entry.OperandsCount() < 3 {
-				return true
-			}
-			assoc := entry.Operand(2)
-			if assoc.IsNil() || assoc.IsAConstantPointerNull().IsNil() {
-				return true
-			}
-		}
 	}
 	return false
 }
 
-// moduleHasMultiMemberComdat reports whether two or more defined globals or
-// functions in mod share the same COMDAT group. Splitting a multi-member COMDAT
-// group across shards lets ELF linkers discard one shard's group and drop
-// symbols defined only in that shard.
-func moduleHasMultiMemberComdat(mod gllvm.Module) bool {
-	comdatCounts := make(map[gllvm.Comdat]int)
-	for g := mod.FirstGlobal(); !g.IsNil(); g = gllvm.NextGlobal(g) {
-		if g.Initializer().IsNil() || isLLVMReservedGlobal(g.Name()) {
+func snapshotLLVMGenPackage(lpkg llvmgen.Package) *packageLinkSnapshot {
+	if lpkg == nil {
+		return nil
+	}
+	abiSymbols := make(map[string]none)
+	for g := lpkg.Module().FirstGlobal(); !g.IsNil(); g = gllvm.NextGlobal(g) {
+		if g.IsDeclaration() {
 			continue
 		}
-		if c := g.Comdat(); c.C != nil {
-			comdatCounts[c]++
-			if comdatCounts[c] > 1 {
-				return true
-			}
-		}
-	}
-	for fn := mod.FirstFunction(); !fn.IsNil(); fn = gllvm.NextFunction(fn) {
-		if fn.IsDeclaration() || fn.Linkage() == gllvm.AvailableExternallyLinkage {
-			continue
-		}
-		if c := fn.Comdat(); c.C != nil {
-			comdatCounts[c]++
-			if comdatCounts[c] > 1 {
-				return true
-			}
-		}
-	}
-	return false
-}
-
-// moduleHasEscapingBlockAddress reports whether any blockaddress(@fn, %bb)
-// constant in mod is referenced outside fn itself (for example in a global jump
-// table initializer or another function). In LLVM 22, BlockAddress holds a
-// single BasicBlock operand and lives in the BasicBlock's use-list rather than
-// the Function's use-list. Stripping fn's basic blocks in a CGU shard that does
-// not own fn replaces such blockaddress entries with inttoptr (i32 1 to ptr),
-// silently corrupting runtime dispatch even though LLVMVerifyModule and linking
-// still succeed. Intra-function blockaddress uses (such as LLGo's defer
-// indirectbr inside fn) remain safe because fn's body and uses are kept or
-// stripped together.
-func moduleHasEscapingBlockAddress(mod gllvm.Module) bool {
-	for fn := mod.FirstFunction(); !fn.IsNil(); fn = gllvm.NextFunction(fn) {
-		if fn.IsDeclaration() {
-			continue
-		}
-		for bb := fn.FirstBasicBlock(); !bb.IsNil(); bb = gllvm.NextBasicBlock(bb) {
-			for u := bb.AsValue().FirstUse(); !u.IsNil(); u = u.NextUse() {
-				user := u.User()
-				if user.IsNil() || user.IsAConstant().IsNil() {
-					continue
-				}
-				if blockAddressEscapesFunction(user, fn, 0) {
-					return true
-				}
-			}
-		}
-	}
-	return false
-}
-
-func blockAddressEscapesFunction(v gllvm.Value, ownerFn gllvm.Value, depth int) bool {
-	if depth > parallelCodegenMaxUseDepth {
-		return true
-	}
-	for u := v.FirstUse(); !u.IsNil(); u = u.NextUse() {
-		user := u.User()
-		if user.IsNil() {
-			continue
-		}
-		if !user.IsAInstruction().IsNil() {
-			if user.InstructionParent().Parent() != ownerFn {
-				return true
-			}
-			continue
-		}
-		if !user.IsAConstant().IsNil() && user.IsAGlobalValue().IsNil() {
-			if blockAddressEscapesFunction(user, ownerFn, depth+1) {
-				return true
-			}
-			continue
-		}
-		// GlobalVariable (e.g. jump table), GlobalAlias, Function, or unknown user.
-		return true
-	}
-	return false
-}
-
-func writeBitcodeFile(mod gllvm.Module, path string) error {
-	buf := gllvm.WriteBitcodeToMemoryBuffer(mod)
-	defer buf.Dispose()
-	return os.WriteFile(path, buf.Bytes(), 0o600)
-}
-
-func emitPackageObjectsParallel(ctx *context, pkgPath, exportFile string, pkg llvmgen.Package, shards int) ([]packageArchiveBuffer, error) {
-	mod := pkg.Module()
-	plan := planCGUShards(mod, shards)
-
-	tmpFile, err := os.CreateTemp("", "llgo-cgu-*.bc")
-	if err != nil {
-		return nil, err
-	}
-	tmpPath := tmpFile.Name()
-	if err := tmpFile.Close(); err != nil {
-		os.Remove(tmpPath)
-		return nil, err
-	}
-	defer os.Remove(tmpPath)
-	if err := writeBitcodeFile(mod, tmpPath); err != nil {
-		return nil, err
-	}
-
-	prefix := "__llgo_cgu_" + digestBytes([]byte(pkgPath + "\x00" + exportFile))[:12] + "_"
-	target := *ctx.prog.Target()
-	baseName := filepath.Base(exportFile)
-
-	bufs := make([]gllvm.MemoryBuffer, shards)
-	errs := make([]error, shards)
-	var wg sync.WaitGroup
-	for s := range shards {
-		wg.Add(1)
-		go func(shard int) {
-			defer wg.Done()
-			bufs[shard], errs[shard] = emitCGUShard(tmpPath, target, prefix, shard, plan)
-		}(s)
-	}
-	wg.Wait()
-
-	for _, err := range errs {
-		if err != nil {
-			for _, b := range bufs {
-				if b.C != nil {
-					b.Dispose()
-				}
-			}
-			return nil, err
-		}
-	}
-	out := make([]packageArchiveBuffer, shards)
-	for s := range shards {
-		out[s] = packageArchiveBuffer{
-			name:   fmt.Sprintf("%s.%d.o", baseName, s),
-			buffer: bufs[s],
-		}
-	}
-	return out, nil
-}
-
-func planCGUShards(mod gllvm.Module, shards int) cguPlan {
-	type funcWeight struct {
-		idx int
-		bbs int
-	}
-	var weights []funcWeight
-	idx := 0
-	for fn := mod.FirstFunction(); !fn.IsNil(); fn = gllvm.NextFunction(fn) {
-		if !fn.IsDeclaration() && fn.Linkage() != gllvm.AvailableExternallyLinkage {
-			weights = append(weights, funcWeight{idx: idx, bbs: max(1, fn.BasicBlocksCount())})
-		}
-		idx++
-	}
-	sort.Slice(weights, func(i, j int) bool {
-		if weights[i].bbs != weights[j].bbs {
-			return weights[i].bbs > weights[j].bbs
-		}
-		return weights[i].idx < weights[j].idx
-	})
-	assign := make([]int, idx)
-	for i := range assign {
-		assign[i] = -1
-	}
-	loads := make([]int, shards)
-	for _, w := range weights {
-		best := 0
-		for s := 1; s < shards; s++ {
-			if loads[s] < loads[best] {
-				best = s
-			}
-		}
-		assign[w.idx] = best
-		loads[best] += w.bbs
-	}
-	return planCGUShardsWithAssign(mod, shards, assign)
-}
-
-func planCGUShardsWithAssign(mod gllvm.Module, shards int, assign []int) cguPlan {
-	allShardsMask := uint64((1 << uint(shards)) - 1)
-	fnShard := make(map[gllvm.Value]int)
-	var funcs []gllvm.Value
-	fIdx := 0
-	for fn := mod.FirstFunction(); !fn.IsNil(); fn = gllvm.NextFunction(fn) {
-		funcs = append(funcs, fn)
-		if fIdx < len(assign) && assign[fIdx] >= 0 {
-			fnShard[fn] = assign[fIdx]
-		}
-		fIdx++
-	}
-
-	var defGlobals []gllvm.Value
-	var privGlobals []gllvm.Value
-	privIdxOf := make(map[gllvm.Value]int)
-	privToDefIdx := make([]int, 0)
-	for g := mod.FirstGlobal(); !g.IsNil(); g = gllvm.NextGlobal(g) {
-		if isLLVMReservedGlobal(g.Name()) || g.Initializer().IsNil() {
-			continue
-		}
-		defIdx := len(defGlobals)
-		defGlobals = append(defGlobals, g)
-		l := g.Linkage()
-		if l == gllvm.PrivateLinkage || l == gllvm.InternalLinkage {
-			privIdxOf[g] = len(privGlobals)
-			privGlobals = append(privGlobals, g)
-			privToDefIdx = append(privToDefIdx, defIdx)
-		}
-	}
-
-	// Collect direct shard uses and private-global user edges for each private global.
-	directMask := make([]uint64, len(privGlobals))
-	privUsers := make([][]int, len(privGlobals))
-	var collectPrivateGlobalUses func(v gllvm.Value, target int, depth int)
-	collectPrivateGlobalUses = func(v gllvm.Value, target int, depth int) {
-		if depth > parallelCodegenMaxUseDepth {
-			directMask[target] |= allShardsMask
-			return
-		}
-		for u := v.FirstUse(); !u.IsNil(); u = u.NextUse() {
-			user := u.User()
-			if user.IsNil() {
-				continue
-			}
-			switch {
-			case !user.IsAInstruction().IsNil():
-				parentFn := user.InstructionParent().Parent()
-				if s, ok := fnShard[parentFn]; ok {
-					directMask[target] |= 1 << uint(s)
-				} else if parentFn.IsNil() || parentFn.Linkage() != gllvm.AvailableExternallyLinkage {
-					directMask[target] |= allShardsMask
-				}
-			case !user.IsAFunction().IsNil():
-				if s, ok := fnShard[user]; ok {
-					directMask[target] |= 1 << uint(s)
-				} else if user.Linkage() != gllvm.AvailableExternallyLinkage {
-					directMask[target] |= allShardsMask
-				}
-			case !user.IsAGlobalVariable().IsNil():
-				if j, ok := privIdxOf[user]; ok {
-					privUsers[target] = append(privUsers[target], j)
-				} else {
-					// Non-private and llvm.* globals keep their initializers in shard 0.
-					directMask[target] |= 1 << 0
-				}
-			case !user.IsAConstant().IsNil() && user.IsAGlobalValue().IsNil():
-				collectPrivateGlobalUses(user, target, depth+1)
-			default:
-				directMask[target] |= allShardsMask
-			}
-		}
-	}
-	for i, g := range privGlobals {
-		collectPrivateGlobalUses(g, i, 0)
-	}
-
-	// Monotone fixed-point propagation over private-global reference chains.
-	// A private global owned by a single shard s keeps its initializer only in s;
-	// a cross-shard promoted or dead private global keeps its initializer in shard 0.
-	mask := make([]uint64, len(privGlobals))
-	copy(mask, directMask)
-	for {
-		changed := false
-		for i := range privGlobals {
-			next := mask[i]
-			for _, j := range privUsers[i] {
-				mj := mask[j]
-				switch bits.OnesCount64(mj) {
-				case 0:
-					// Not yet reached by any active shard.
-				case 1:
-					next |= mj
-				default:
-					next |= 1 << 0
-				}
-			}
-			if next != mask[i] {
-				mask[i] = next
-				changed = true
-			}
-		}
-		if !changed {
-			break
-		}
-	}
-	// Dead private globals (mask == 0) retain their initializers in shard 0, so
-	// propagate shard 0 to any private global referenced by them.
-	for {
-		changed := false
-		for i := range privGlobals {
-			next := mask[i]
-			for _, j := range privUsers[i] {
-				mj := mask[j]
-				if bits.OnesCount64(mj) == 1 {
-					next |= mj
-				} else {
-					next |= 1 << 0
-				}
-			}
-			if next != mask[i] {
-				mask[i] = next
-				changed = true
-			}
-		}
-		if !changed {
-			break
-		}
-	}
-
-	globalPlans := make([]cguGlobalPlan, len(defGlobals))
-	for i := range globalPlans {
-		globalPlans[i] = cguGlobalPlan{action: cguGlobalKeepShard0, ownerShard: 0}
-	}
-	globalOwner := make(map[gllvm.Value]int, len(privGlobals))
-	promoteGID := 0
-	for i, g := range privGlobals {
-		defIdx := privToDefIdx[i]
-		m := mask[i]
-		switch bits.OnesCount64(m) {
-		case 0:
-			globalPlans[defIdx] = cguGlobalPlan{action: cguGlobalLocal, ownerShard: 0}
-			globalOwner[g] = 0
-		case 1:
-			owner := bits.TrailingZeros64(m)
-			globalPlans[defIdx] = cguGlobalPlan{action: cguGlobalLocal, ownerShard: owner}
-			globalOwner[g] = owner
-		default:
-			globalPlans[defIdx] = cguGlobalPlan{action: cguGlobalPromote, ownerShard: 0, promoteID: promoteGID}
-			globalOwner[g] = 0
-			promoteGID++
-		}
-	}
-
-	var collectFuncUses func(v gllvm.Value, depth int) uint64
-	collectFuncUses = func(v gllvm.Value, depth int) uint64 {
-		if depth > parallelCodegenMaxUseDepth {
-			return allShardsMask
-		}
-		var m uint64
-		for u := v.FirstUse(); !u.IsNil(); u = u.NextUse() {
-			user := u.User()
-			if user.IsNil() {
-				continue
-			}
-			switch {
-			case !user.IsAInstruction().IsNil():
-				parentFn := user.InstructionParent().Parent()
-				if s, ok := fnShard[parentFn]; ok {
-					m |= 1 << uint(s)
-				} else if parentFn.IsNil() || parentFn.Linkage() != gllvm.AvailableExternallyLinkage {
-					m |= allShardsMask
-				}
-			case !user.IsAFunction().IsNil():
-				if s, ok := fnShard[user]; ok {
-					m |= 1 << uint(s)
-				} else if user.Linkage() != gllvm.AvailableExternallyLinkage {
-					m |= allShardsMask
-				}
-			case !user.IsAGlobalVariable().IsNil():
-				if owner, ok := globalOwner[user]; ok {
-					m |= 1 << uint(owner)
-				} else {
-					m |= 1 << 0
-				}
-			case !user.IsAConstant().IsNil() && user.IsAGlobalValue().IsNil():
-				m |= collectFuncUses(user, depth+1)
-			default:
-				m |= allShardsMask
-			}
-		}
-		return m
-	}
-
-	funcPlans := make([]cguFuncPlan, len(funcs))
-	promoteFID := 0
-	for i, fn := range funcs {
-		owner := -1
-		if i < len(assign) {
-			owner = assign[i]
-		}
-		fp := cguFuncPlan{ownerShard: owner}
-		if owner >= 0 && !fn.IsDeclaration() {
-			l := fn.Linkage()
-			if (l == gllvm.PrivateLinkage || l == gllvm.InternalLinkage) && !strings.HasPrefix(fn.Name(), "llvm.") {
-				m := collectFuncUses(fn, 0)
-				if m&^(1<<uint(owner)) != 0 {
-					fp.promote = true
-					fp.promoteID = promoteFID
-					promoteFID++
-				} else {
-					fp.eraseOther = true
-				}
-			}
-		}
-		funcPlans[i] = fp
-	}
-
-	return cguPlan{
-		shards:  shards,
-		globals: globalPlans,
-		funcs:   funcPlans,
-	}
-}
-
-func emitCGUShard(bcPath string, target llvmgen.Target, prefix string, shard int, plan cguPlan) (gllvm.MemoryBuffer, error) {
-	lctx := gllvm.NewContext()
-	defer lctx.Dispose()
-	mod, err := lctx.ParseBitcodeFile(bcPath)
-	if err != nil {
-		return gllvm.MemoryBuffer{}, err
-	}
-	defer mod.Dispose()
-
-	if err := prepareCGUShardModule(mod, prefix, shard, plan); err != nil {
-		return gllvm.MemoryBuffer{}, err
-	}
-
-	tm := target.NewTargetMachine()
-	defer tm.Dispose()
-	return tm.EmitToMemoryBuffer(mod, gllvm.ObjectFile)
-}
-
-func prepareCGUShardModule(mod gllvm.Module, prefix string, shard int, plan cguPlan) error {
-	if shard > 0 {
-		mod.SetInlineAsm("")
-	}
-
-	// Strip non-owned functions first so any references from stripped bodies are
-	// dropped before erasing non-owned local globals/functions.
-	fIdx := 0
-	var eraseFuncs []gllvm.Value
-	for fn := mod.FirstFunction(); !fn.IsNil(); fn = gllvm.NextFunction(fn) {
-		var fp cguFuncPlan
-		if fIdx < len(plan.funcs) {
-			fp = plan.funcs[fIdx]
-		} else {
-			fp.ownerShard = -1
-		}
-		fIdx++
-		if fn.IsDeclaration() {
-			continue
-		}
-		l := fn.Linkage()
-		if l == gllvm.AvailableExternallyLinkage {
-			stripLLVMFunctionBody(fn)
-			continue
-		}
-		if fp.promote {
-			fn.SetName(fmt.Sprintf("%sf%d", prefix, fp.promoteID))
-			fn.SetLinkage(gllvm.ExternalLinkage)
-			fn.SetVisibility(gllvm.HiddenVisibility)
-			fn.SetUnnamedAddr(false)
-		}
-		if fp.ownerShard != shard {
-			stripLLVMFunctionBody(fn)
-			if fp.eraseOther {
-				eraseFuncs = append(eraseFuncs, fn)
-			}
-		}
-	}
-
-	gIdx := 0
-	var eraseGlobals []gllvm.Value
-	for g := mod.FirstGlobal(); !g.IsNil(); g = gllvm.NextGlobal(g) {
 		name := g.Name()
-		if isLLVMReservedGlobal(name) {
-			if shard > 0 {
-				eraseGlobals = append(eraseGlobals, g)
-			}
+		if len(name) >= len(cl.CGUAnchorPrefix) && name[:len(cl.CGUAnchorPrefix)] == cl.CGUAnchorPrefix {
 			continue
 		}
-		if g.Initializer().IsNil() {
+		abiSymbols[name] = none{}
+	}
+	snap := &packageLinkSnapshot{
+		needAbiInit:     lpkg.NeedAbiInit,
+		methodByIndex:   make(map[int]none, len(lpkg.MethodByIndex)),
+		methodByName:    make(map[string]none, len(lpkg.MethodByName)),
+		abiSymbols:      abiSymbols,
+		abiTypes:        append([]llvmgen.AbiTypeInfo(nil), lpkg.Prog.AbiTypes()...),
+		hasLocalExports: hasLocalCExports(lpkg),
+		cExports:        packageCExportDeclarations(lpkg),
+	}
+	for index := range lpkg.MethodByIndex {
+		snap.methodByIndex[index] = none{}
+	}
+	for name := range lpkg.MethodByName {
+		snap.methodByName[name] = none{}
+	}
+	return snap
+}
+
+func mergePackageLinkSnapshots(snaps []*packageLinkSnapshot) *packageLinkSnapshot {
+	merged := &packageLinkSnapshot{
+		methodByIndex: make(map[int]none),
+		methodByName:  make(map[string]none),
+		abiSymbols:    make(map[string]none),
+	}
+	seenAbiTypes := make(map[string]none)
+	seenCExports := make(map[string]none)
+	for _, snap := range snaps {
+		if snap == nil {
 			continue
 		}
-		var gp cguGlobalPlan
-		if gIdx < len(plan.globals) {
-			gp = plan.globals[gIdx]
+		merged.needAbiInit |= snap.needAbiInit
+		merged.hasLocalExports = merged.hasLocalExports || snap.hasLocalExports
+		for idx := range snap.methodByIndex {
+			merged.methodByIndex[idx] = none{}
 		}
-		gIdx++
-		switch gp.action {
-		case cguGlobalLocal:
-			if shard != gp.ownerShard {
-				eraseGlobals = append(eraseGlobals, g)
+		for name := range snap.methodByName {
+			merged.methodByName[name] = none{}
+		}
+		for sym := range snap.abiSymbols {
+			merged.abiSymbols[sym] = none{}
+		}
+		for _, info := range snap.abiTypes {
+			if _, ok := seenAbiTypes[info.Name]; ok {
+				continue
 			}
-		case cguGlobalPromote:
-			g.SetName(fmt.Sprintf("%sg%d", prefix, gp.promoteID))
-			g.SetLinkage(gllvm.ExternalLinkage)
-			g.SetVisibility(gllvm.HiddenVisibility)
-			g.SetUnnamedAddr(false)
-			if shard > 0 {
-				g.SetInitializer(gllvm.Value{})
-				g.SetComdat(gllvm.Comdat{})
-				g.SetSection("")
-				g.SetLinkage(gllvm.ExternalLinkage)
+			seenAbiTypes[info.Name] = none{}
+			merged.abiTypes = append(merged.abiTypes, info)
+		}
+		for _, exp := range snap.cExports {
+			key := exp.goName + "\x00" + exp.cName
+			if _, ok := seenCExports[key]; ok {
+				continue
 			}
-		default:
-			if shard > 0 {
-				g.SetInitializer(gllvm.Value{})
-				g.SetComdat(gllvm.Comdat{})
-				g.SetSection("")
-				g.SetLinkage(gllvm.ExternalLinkage)
-			}
+			seenCExports[key] = none{}
+			merged.cExports = append(merged.cExports, exp)
 		}
 	}
-
-	// Clear initializers on all globals slated for erasure first to break any
-	// reference chains or cycles between erased private globals.
-	for _, g := range eraseGlobals {
-		g.SetInitializer(gllvm.Value{})
-		g.SetComdat(gllvm.Comdat{})
-		g.SetSection("")
-	}
-	for _, g := range eraseGlobals {
-		if valueHasLiveModuleUse(g, 0) {
-			return fmt.Errorf("cgu shard %d: unexpected live use of erased global %q", shard, g.Name())
-		}
-		if !g.FirstUse().IsNil() {
-			g.ReplaceAllUsesWith(gllvm.Undef(g.Type()))
-		}
-		g.EraseFromParentAsGlobal()
-	}
-	for _, fn := range eraseFuncs {
-		if valueHasLiveModuleUse(fn, 0) {
-			return fmt.Errorf("cgu shard %d: unexpected live use of erased function %q", shard, fn.Name())
-		}
-		if !fn.FirstUse().IsNil() {
-			fn.ReplaceAllUsesWith(gllvm.Undef(fn.Type()))
-		}
-		fn.EraseFromParentAsFunction()
-	}
-	return nil
+	sort.Slice(merged.abiTypes, func(i, j int) bool {
+		return merged.abiTypes[i].Name < merged.abiTypes[j].Name
+	})
+	return merged
 }
 
-func valueHasLiveModuleUse(v gllvm.Value, depth int) bool {
-	if depth > parallelCodegenMaxUseDepth {
-		return true
-	}
-	for u := v.FirstUse(); !u.IsNil(); u = u.NextUse() {
-		user := u.User()
-		if user.IsNil() {
-			continue
+func mergeObjectPCLN(parts []objectPCLN) objectPCLN {
+	var merged objectPCLN
+	seenFuncs := make(map[string]none)
+	seenLines := make(map[uint64]none)
+	for _, part := range parts {
+		for _, f := range part.Functions {
+			if f.Symbol == "" {
+				continue
+			}
+			if _, ok := seenFuncs[f.Symbol]; ok {
+				continue
+			}
+			seenFuncs[f.Symbol] = none{}
+			merged.Functions = append(merged.Functions, f)
 		}
-		switch {
-		case !user.IsAInstruction().IsNil():
-			return true
-		case !user.IsAFunction().IsNil():
-			return true
-		case !user.IsAGlobalAlias().IsNil():
-			return true
-		case !user.IsAGlobalVariable().IsNil():
-			if !user.Initializer().IsNil() {
-				return true
+		for _, l := range part.Lines {
+			if l.ID == 0 || l.Symbol == "" {
+				continue
 			}
-		case !user.IsAConstant().IsNil() && user.IsAGlobalValue().IsNil():
-			if valueHasLiveModuleUse(user, depth+1) {
-				return true
+			if _, ok := seenLines[l.ID]; ok {
+				continue
 			}
-		default:
-			return true
+			seenLines[l.ID] = none{}
+			merged.Lines = append(merged.Lines, l)
 		}
 	}
-	return false
-}
-
-func isLLVMReservedGlobal(name string) bool {
-	return strings.HasPrefix(name, "llvm.")
-}
-
-func stripLLVMFunctionBody(fn gllvm.Value) {
-	if !fn.FirstBasicBlock().IsNil() {
-		// Redirect intra-function block references to a temporary empty block
-		// and erase each original BasicBlock directly (without erasing
-		// instructions one-by-one). In LLVM 22, erasing instructions
-		// individually moves attached DbgRecords into
-		// LLVMContextImpl::TrailingDbgRecords, which ~BasicBlock() does not
-		// clear; erasing populated BasicBlocks directly invokes
-		// DbgMarker::eraseFromParent() on every instruction and leaks nothing.
-		deadBB := fn.GlobalParent().Context().AddBasicBlock(fn, "")
-		var oldBBs []gllvm.BasicBlock
-		for bb := fn.FirstBasicBlock(); !bb.IsNil() && bb != deadBB; bb = gllvm.NextBasicBlock(bb) {
-			oldBBs = append(oldBBs, bb)
-			for ins := bb.FirstInstruction(); !ins.IsNil(); ins = gllvm.NextInstruction(ins) {
-				if ins.Type().TypeKind() != gllvm.VoidTypeKind {
-					ins.ReplaceAllUsesWith(gllvm.Undef(ins.Type()))
-				}
-			}
+	sort.Slice(merged.Functions, func(i, j int) bool {
+		return merged.Functions[i].Symbol < merged.Functions[j].Symbol
+	})
+	sort.Slice(merged.Lines, func(i, j int) bool {
+		if merged.Lines[i].Symbol != merged.Lines[j].Symbol {
+			return merged.Lines[i].Symbol < merged.Lines[j].Symbol
 		}
-		deadVal := deadBB.AsValue()
-		for _, bb := range oldBBs {
-			bb.AsValue().ReplaceAllUsesWith(deadVal)
+		if merged.Lines[i].Line != merged.Lines[j].Line {
+			return merged.Lines[i].Line < merged.Lines[j].Line
 		}
-		for _, bb := range oldBBs {
-			bb.EraseFromParent()
-		}
-		deadBB.EraseFromParent()
-	}
-	fn.SetPersonality(gllvm.Value{})
-	fn.SetComdat(gllvm.Comdat{})
-	fn.SetSubprogram(gllvm.Metadata{})
-	fn.SetSection("")
-	fn.SetGC("")
-	fn.SetLinkage(gllvm.ExternalLinkage)
+		return merged.Lines[i].ID < merged.Lines[j].ID
+	})
+	return merged
 }

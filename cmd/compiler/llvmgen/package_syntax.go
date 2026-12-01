@@ -18,6 +18,7 @@ package llvmgen
 
 import (
 	"github.com/xgo-dev/llgo/types"
+	"strings"
 	"sync"
 )
 
@@ -66,6 +67,20 @@ func (p Program) PackageExport(name string) (string, bool) {
 	export, ok := p.packageSyntax.exports[name]
 	p.packageSyntax.mu.RUnlock()
 	return export, ok
+}
+
+// HasPackageExportsFor reports whether any preloaded //export directive belongs
+// to pkgPath.
+func (p Program) HasPackageExportsFor(pkgPath string) bool {
+	prefix := pkgPath + "."
+	p.packageSyntax.mu.RLock()
+	defer p.packageSyntax.mu.RUnlock()
+	for name := range p.packageSyntax.exports {
+		if strings.HasPrefix(name, prefix) {
+			return true
+		}
+	}
+	return false
 }
 
 func (p Program) packageSyntaxParsed(pkg *types.Package) bool {

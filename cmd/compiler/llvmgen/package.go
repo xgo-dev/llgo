@@ -1085,6 +1085,8 @@ type aPackage struct {
 	wasmHeaderRanges    map[llvm.Type]llvm.Value
 
 	wasmReflectBridges map[string]wasmReflectBridgePair
+	externOwnGlobals   bool
+	cguShardSuffix     string
 }
 
 type none struct{}
@@ -1095,13 +1097,18 @@ func (p Package) Module() llvm.Module {
 	return p.mod
 }
 
-func (p Package) HasAliases() bool {
-	for _, g := range p.vars {
-		if g != nil && g.isZeroSizedAlias {
-			return true
-		}
-	}
-	return false
+// SetExternOwnGlobals treats package-owned globals as external declarations in
+// this module. Non-primary CGU shards use this so zero-sized package variables
+// declare external symbols instead of emitting duplicate aliases.
+func (p Package) SetExternOwnGlobals(v bool) {
+	p.externOwnGlobals = v
+}
+
+// SetCGUShardSuffix namespaces per-module synthetic symbol names (such as
+// goroutine entry trampolines) so non-primary CGU shards never collide with
+// shard 0 or each other at link time.
+func (p Package) SetCGUShardSuffix(suffix string) {
+	p.cguShardSuffix = suffix
 }
 
 func (p Package) FinishMetaCollection() error {
