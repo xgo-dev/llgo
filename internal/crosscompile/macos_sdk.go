@@ -77,8 +77,8 @@ func readMacOSSDK(path string) (macOSSDK, error) {
 	return macOSSDK{path: canonical, version: version, parts: parts}, nil
 }
 
-// Honor an explicit SDKROOT without fallback. Otherwise select the newest
-// supported SDK, preferring the active Xcode when versions are equal.
+// Honor SDKROOT first, then the active Xcode SDK. Search other installations
+// only when the active SDK is missing or unsupported.
 func selectMacOSSDK(explicit, preferred string, discover func() []string) (macOSSDK, error) {
 	if explicit != "" {
 		sdk, err := readMacOSSDK(explicit)
@@ -87,18 +87,19 @@ func selectMacOSSDK(explicit, preferred string, discover func() []string) (macOS
 		}
 		return sdk, nil
 	}
-	var best macOSSDK
 	if preferred != "" {
-		best, _ = readMacOSSDK(preferred)
+		if sdk, err := readMacOSSDK(preferred); err == nil {
+			return sdk, nil
+		}
 	}
-	active := best.path
+	var best macOSSDK
 	for _, path := range discover() {
 		sdk, err := readMacOSSDK(path)
 		if err != nil {
 			continue
 		}
 		order := slices.Compare(sdk.parts, best.parts)
-		if order > 0 || (order == 0 && best.path != active && sdk.path < best.path) {
+		if order > 0 || (order == 0 && sdk.path < best.path) {
 			best = sdk
 		}
 	}
@@ -136,6 +137,10 @@ func installedMacOSSDKs(preferred, developer, home string) []string {
 }
 
 func getMacOSSDK() (macOSSDK, error) {
+	return macOSSDKFromEnvironment(installedMacOSSDKs)
+}
+
+func macOSSDKFromEnvironment(installed func(preferred, developer, home string) []string) (macOSSDK, error) {
 	if explicit := os.Getenv("SDKROOT"); explicit != "" {
 		return selectMacOSSDK(explicit, "", nil)
 	}
@@ -147,6 +152,6 @@ func getMacOSSDK() (macOSSDK, error) {
 			out, _ := exec.Command("xcode-select", "-p").Output()
 			developer = strings.TrimSpace(string(out))
 		}
-		return installedMacOSSDKs(preferred, developer, os.Getenv("HOME"))
+		return installed(preferred, developer, os.Getenv("HOME"))
 	})
 }

@@ -138,9 +138,10 @@ brew link --force --overwrite llvm@23 lld@23 libffi
 ./install.sh
 ```
 
-LLGo with LLVM 23 selects the newest installed macOS SDK through 27.x.
-When multiple installations have the same version, LLGo prefers the active Xcode SDK.
-Set `SDKROOT` to the path of a supported SDK to select it explicitly.
+LLGo with LLVM 23 supports macOS SDKs through 27.x. By default it uses the
+active SDK reported by `xcrun --sdk macosx --show-sdk-path`. If that SDK is
+missing or unsupported, LLGo uses the newest supported SDK it can find.
+Set `SDKROOT` to the path of a supported SDK to override automatic selection.
 Use Xcode's LLDB or select another with `LLGO_LLDB`.
 
 ### Debian/Ubuntu
