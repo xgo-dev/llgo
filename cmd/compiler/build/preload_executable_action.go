@@ -4,10 +4,14 @@
 package build
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	gobuild "go/build"
+	"go/parser"
+	"go/token"
 	"io"
 	"io/fs"
 	"os"
@@ -24,11 +28,15 @@ import (
 	"github.com/xgo-dev/llgo/cmd/compiler/packages"
 )
 
-const preloadExecutableReceiptVersion = 1
+const preloadExecutableReceiptVersion = 2
 
 // preloadExecutableHitHook is an optional test hook invoked when a build
 // reuses an existing executable before package loading or LLVM initialization.
 var preloadExecutableHitHook func(output string)
+
+// preloadExecutableBeforeCaptureHook is an optional test hook invoked right
+// before capturePreLoadExecutable snapshots watched inputs after package loading.
+var preloadExecutableBeforeCaptureHook func()
 
 // preloadExecutableBeforePublishHook is an optional test hook invoked right
 // before publish() re-verifies watched inputs against disk.
@@ -125,8 +133,41 @@ func preloadExecutableReceiptPath(cacheRoot, invKey string) string {
 	return filepath.Join(cacheRoot, "executables", "preload-"+invKey+".json")
 }
 
-func preloadExecutableEligible(inv Invocation, conf *Config) bool {
+func preloadExecutablePatternEligible(patterns []string) bool {
+	if len(patterns) != 1 {
+		return false
+	}
+	pat := patterns[0]
+	if pat == "" || strings.Contains(pat, "...") || strings.Contains(pat, "=") || strings.HasSuffix(pat, ".go") {
+		return false
+	}
+	switch pat {
+	case "all", "std", "cmd", "work", "tool":
+		return false
+	}
+	return true
+}
+
+func hasExternalPackagesDriver(cmdEnv commandEnv) bool {
+	driver := commandEnvLookup(cmdEnv, "GOPACKAGESDRIVER")
+	if driver == "off" {
+		return false
+	}
+	if driver != "" {
+		return true
+	}
+	_, found := lookPathInCommandEnv(cmdEnv, "gopackagesdriver")
+	return found
+}
+
+func preloadExecutableEligible(inv Invocation, conf *Config, cmdEnv commandEnv, patterns []string) bool {
 	if !inv.artifactOnly || inv.multipleInitials {
+		return false
+	}
+	if !preloadExecutablePatternEligible(patterns) {
+		return false
+	}
+	if hasExternalPackagesDriver(cmdEnv) {
 		return false
 	}
 	if runtime.GOOS != "darwin" || conf.Goos != "darwin" || conf.Target != "" || conf.Goarch != runtime.GOARCH {
@@ -274,16 +315,26 @@ func preLoadExecutableKey(c *context, cfg *packages.Config, sourceGo sourceGoCon
 		}
 	}
 
-	// Hash effective go.mod (+ sibling go.sum), go.work (+ sibling go.work.sum),
-	// GOENV, and selected go binary stat.
-	recordEffectiveGoMod(h, c.commands.dir, "", conf.Overlay)
-	recordSiblingFileHash(h, "modsum", findUpwardFilePath(c.commands.dir, "go.mod"), "go.sum", conf.Overlay)
+	// Hash effective go.mod (+ sibling go.sum and vendor/modules.txt),
+	// go.work (+ sibling go.work.sum and vendor/modules.txt), GOENV, and go binary stat.
+	modFile := effectiveModFileFlag(c.commands.dir, filteredFlags)
+	recordEffectiveGoMod(h, c.commands.dir, modFile, conf.Overlay)
+	effectiveGoMod := modFile
+	if effectiveGoMod == "" {
+		effectiveGoMod = findUpwardFilePath(c.commands.dir, "go.mod")
+	}
+	recordSiblingFileHash(h, "modsum", effectiveGoMod, "go.sum", conf.Overlay)
+	recordSiblingDirExists(h, "modvendor", effectiveGoMod, "vendor")
+	recordSiblingFileHash(h, "vendormodules", effectiveGoMod, filepath.Join("vendor", "modules.txt"), conf.Overlay)
 	recordEffectiveGoWork(h, c.commands.dir, c.commands, cfg.BuildFlags, conf.Overlay)
 	if work := effectiveGoWork(c.commands.dir, c.commands, cfg.BuildFlags); work != "" && work != "off" {
 		if !filepath.IsAbs(work) {
 			work = filepath.Join(c.commands.dir, work)
 		}
-		recordSiblingFileHash(h, "worksum", filepath.Clean(work), "go.work.sum", conf.Overlay)
+		workClean := filepath.Clean(work)
+		recordSiblingFileHash(h, "worksum", workClean, "go.work.sum", conf.Overlay)
+		recordSiblingDirExists(h, "workvendor", workClean, "vendor")
+		recordSiblingFileHash(h, "workvendormodules", workClean, filepath.Join("vendor", "modules.txt"), conf.Overlay)
 	}
 	recordEffectiveGoEnv(h, c.commands, conf.Overlay)
 	if goBin, ok := lookPathInCommandEnv(c.commands, "go"); ok {
@@ -293,6 +344,38 @@ func preLoadExecutableKey(c *context, cfg *packages.Config, sourceGo sourceGoCon
 	}
 
 	return hex.EncodeToString(h.Sum(nil))
+}
+
+func effectiveModFileFlag(dir string, flags []string) string {
+	var modFile string
+	for i := 0; i < len(flags); i++ {
+		if flags[i] == "-modfile" && i+1 < len(flags) {
+			modFile = flags[i+1]
+			i++
+		} else if strings.HasPrefix(flags[i], "-modfile=") {
+			modFile = strings.TrimPrefix(flags[i], "-modfile=")
+		}
+	}
+	if modFile == "" {
+		return ""
+	}
+	if !filepath.IsAbs(modFile) && dir != "" {
+		modFile = filepath.Join(dir, modFile)
+	}
+	return filepath.Clean(modFile)
+}
+
+func recordSiblingDirExists(h io.Writer, tag, anchorFile, siblingDir string) {
+	if anchorFile == "" {
+		fmt.Fprintf(h, "%s=none\x00", tag)
+		return
+	}
+	cand := filepath.Join(filepath.Dir(anchorFile), siblingDir)
+	if fi, err := os.Stat(cand); err == nil {
+		fmt.Fprintf(h, "%s=%s:dir=%t\x00", tag, cand, fi.IsDir())
+		return
+	}
+	fmt.Fprintf(h, "%s=missing:%s\x00", tag, cand)
 }
 
 func hasUserOverlayFlag(flags []string) bool {
@@ -615,9 +698,121 @@ func verifyWatchedFileHashes(files map[string]string, workers int) bool {
 	return !failed.Load()
 }
 
+func lastBuildTagsFlag(buildFlags []string) []string {
+	var last string
+	found := false
+	for i := 0; i < len(buildFlags); i++ {
+		flag := buildFlags[i]
+		if flag == "-tags" && i+1 < len(buildFlags) {
+			last = buildFlags[i+1]
+			found = true
+			i++
+			continue
+		}
+		if strings.HasPrefix(flag, "-tags=") {
+			last = strings.TrimPrefix(flag, "-tags=")
+			found = true
+		}
+	}
+	if !found || last == "" {
+		return nil
+	}
+	return splitSourcePatchBuildTags(last)
+}
+
+func (c *context) newPreloadMatchContext() (gobuild.Context, bool) {
+	if c.conf == nil || c.buildConf == nil {
+		return gobuild.Context{}, false
+	}
+	cmdEnv := commandEnv{dir: c.conf.Dir, environ: c.conf.Env}
+	cgoEnabled := cmdEnv.lookup("CGO_ENABLED") == "1"
+	goroot := cmdEnv.lookup("GOROOT")
+	matchCtx, err := newSourcePatchMatchContext(goroot, sourcePatchBuildContext{
+		goos:       c.buildConf.Goos,
+		goarch:     c.buildConf.Goarch,
+		goversion:  c.goVersion,
+		toolTags:   c.buildConf.toolTags,
+		cgoEnabled: &cgoEnabled,
+	})
+	if err != nil {
+		return gobuild.Context{}, false
+	}
+	matchCtx.BuildTags = lastBuildTagsFlag(c.conf.BuildFlags)
+	return matchCtx, true
+}
+
+func matchFileBytes(base gobuild.Context, logicalPath string, data []byte) (bool, error) {
+	clean := filepath.Clean(logicalPath)
+	ctx := base
+	ctx.OpenFile = func(p string) (io.ReadCloser, error) {
+		if filepath.Clean(p) == clean {
+			return io.NopCloser(bytes.NewReader(data)), nil
+		}
+		return nil, os.ErrNotExist
+	}
+	return ctx.MatchFile(filepath.Dir(clean), filepath.Base(clean))
+}
+
+func isDocumentationPackage(data []byte) bool {
+	f, err := parser.ParseFile(token.NewFileSet(), "", data, parser.PackageClauseOnly)
+	return err == nil && f.Name != nil && f.Name.Name == "documentation"
+}
+
+func fileImportsC(data []byte) bool {
+	f, err := parser.ParseFile(token.NewFileSet(), "", data, parser.ImportsOnly)
+	if err != nil {
+		return false
+	}
+	for _, imp := range f.Imports {
+		if imp.Path != nil && imp.Path.Value == `"C"` {
+			return true
+		}
+	}
+	return false
+}
+
+func ignoredFileUsesBuildConstraints(path string, hasCgo bool) bool {
+	switch strings.ToLower(filepath.Ext(path)) {
+	case ".go", ".s":
+		return true
+	case ".c", ".cc", ".cpp", ".cxx", ".m", ".mm", ".h", ".hh", ".hpp":
+		return hasCgo
+	default:
+		return false
+	}
+}
+
 func (c *context) capturePreLoadExecutable(invKey, outputPath string, altPkgs []*packages.Package, externLinks []preloadExternLink) *preloadExecutableState {
+	if preloadExecutableBeforeCaptureHook != nil {
+		preloadExecutableBeforeCaptureHook()
+	}
 	if invKey == "" || outputPath == "" || c.sourceDigests == nil || c.preloadUncacheable.Load() || c.sourceDigests.mutated() {
 		return nil
+	}
+	matchCtx, matchOK := c.newPreloadMatchContext()
+	if !matchOK {
+		return nil
+	}
+	var userOverlay map[string]string
+	if c.conf != nil {
+		internalFlag := ""
+		if c.buildConf != nil && c.buildConf.sourceOverlayFile != "" {
+			internalFlag = "-overlay=" + c.buildConf.sourceOverlayFile
+		}
+		var filtered []string
+		for _, f := range c.conf.BuildFlags {
+			if internalFlag != "" && f == internalFlag {
+				continue
+			}
+			filtered = append(filtered, f)
+		}
+		if hasUserOverlayFlag(filtered) {
+			var err error
+			userOverlay, err = cgoGoOverlay(&packages.Config{Dir: c.conf.Dir, BuildFlags: filtered})
+			if err != nil {
+				return nil
+			}
+		}
 	}
 
 	overlay := c.buildConf.Overlay
@@ -646,6 +841,70 @@ func (c *context) capturePreLoadExecutable(invKey, outputPath string, altPkgs []
 		return true
 	}
 
+	// addAndCheckSelection reads the exact file bytes, checks consistency with
+	// any digest already observed during compilation, and proves that go/build's
+	// current file-selection decision still matches go list's classification.
+	// This closes the TOCTOU window between go list returning and receipt capture.
+	addAndCheckSelection := func(path string, expectedSelected, hasCgo bool) bool {
+		if path == "" {
+			return true
+		}
+		path = filepath.Clean(path)
+		if overlay != nil {
+			if _, overlaid := overlay[path]; overlaid {
+				return true
+			}
+		}
+		diskPath := path
+		if userOverlay != nil {
+			if repl, ok := userOverlay[path]; ok {
+				if repl == "" {
+					return true
+				}
+				diskPath = filepath.Clean(repl)
+			}
+		}
+		data, err := os.ReadFile(diskPath)
+		if err != nil {
+			return false
+		}
+		sum := digestBytes(data)
+		if diskPath == path {
+			if prevSum, err := c.sourceDigests.hash(path, nil); err != nil || prevSum != sum {
+				return false
+			}
+			watchedFiles[path] = sum
+		}
+		if expectedSelected {
+			match, err := matchFileBytes(matchCtx, path, data)
+			if err != nil || !match {
+				return false
+			}
+			return true
+		}
+		if !ignoredFileUsesBuildConstraints(path, hasCgo) {
+			return true
+		}
+		match, err := matchFileBytes(matchCtx, path, data)
+		if err != nil {
+			return false
+		}
+		if !match {
+			return true
+		}
+		// MatchFile does not apply go/build.Import's package-documentation or
+		// CGO_ENABLED=0 import "C" exclusions; allow only those exact cases.
+		if strings.HasSuffix(path, ".go") {
+			if isDocumentationPackage(data) {
+				return true
+			}
+			if !matchCtx.CgoEnabled && fileImportsC(data) {
+				return true
+			}
+		}
+		return false
+	}
+
 	visitPkg := func(p *packages.Package) bool {
 		if p == nil {
 			return true
@@ -653,8 +912,9 @@ func (c *context) capturePreLoadExecutable(invKey, outputPath string, altPkgs []
 		if p.Dir != "" {
 			dirSet[filepath.Clean(p.Dir)] = true
 		}
+		hasCgo := !slices.Equal(p.GoFiles, p.CompiledGoFiles)
 		for _, f := range p.GoFiles {
-			if !addFile(f) {
+			if !addAndCheckSelection(f, true, hasCgo) {
 				return false
 			}
 		}
@@ -673,10 +933,10 @@ func (c *context) capturePreLoadExecutable(invKey, outputPath string, altPkgs []
 				return false
 			}
 		}
-		// Include IgnoredFiles by content hash so build-tag flips that preserve
-		// directory listing, file size, and mtime still invalidate.
+		// Include IgnoredFiles by content hash and verify each still fails
+		// build constraints so mid-build or post-build tag flips invalidate.
 		for _, f := range p.IgnoredFiles {
-			if !addFile(f) {
+			if !addAndCheckSelection(f, false, hasCgo) {
 				return false
 			}
 		}
@@ -708,15 +968,17 @@ func (c *context) capturePreLoadExecutable(invKey, outputPath string, altPkgs []
 			if !addFile(goMod) {
 				return false
 			}
-			goSum := filepath.Join(filepath.Dir(goMod), "go.sum")
-			if _, err := os.Stat(goSum); err == nil {
-				if !addFile(goSum) {
+			for _, rel := range []string{"go.sum", filepath.Join("vendor", "modules.txt")} {
+				cand := filepath.Join(filepath.Dir(goMod), rel)
+				if _, err := os.Stat(cand); err == nil {
+					if !addFile(cand) {
+						return false
+					}
+				} else if os.IsNotExist(err) {
+					missingSet[cand] = true
+				} else {
 					return false
 				}
-			} else if os.IsNotExist(err) {
-				missingSet[goSum] = true
-			} else {
-				return false
 			}
 		}
 		return true
@@ -958,8 +1220,28 @@ func collectEmbedWatchedDirs(pkgDir string, patterns, embedFiles []string) ([]st
 	}
 
 	for _, pat := range patterns {
-		pat = strings.TrimPrefix(pat, "all:")
-		parts := strings.Split(pat, "/")
+		relPat := strings.TrimPrefix(pat, "all:")
+		if filepath.IsAbs(relPat) {
+			rel, err := filepath.Rel(pkgDir, relPat)
+			if err != nil {
+				return nil, false
+			}
+			relPat = filepath.ToSlash(rel)
+		}
+		// go/packages joins p.Dir with raw go:embed patterns, which can produce
+		// "<pkgDir>/all:data/*/*.txt" -> relative "all:data/*/*.txt".
+		relPat = strings.TrimPrefix(relPat, "all:")
+		relPat = strings.TrimPrefix(relPat, "./")
+		if relPat == "" || relPat == "." {
+			if !walkSubdirs(pkgDir) {
+				return nil, false
+			}
+			continue
+		}
+		if relPat == ".." || strings.HasPrefix(relPat, "../") {
+			return nil, false
+		}
+		parts := strings.Split(relPat, "/")
 		hasGlob := false
 		for _, part := range parts {
 			if strings.ContainsAny(part, "*?[") {
@@ -975,6 +1257,7 @@ func collectEmbedWatchedDirs(pkgDir string, patterns, embedFiles []string) ([]st
 			continue
 		}
 		// Watch every intermediate directory prefix matched along the glob,
+		// including existing empty candidate directories that have no match yet,
 		// without recursively walking unrelated sibling directories (e.g. .git).
 		for i := 1; i < len(parts); i++ {
 			prefixGlob := filepath.Join(append([]string{pkgDir}, parts[:i]...)...)

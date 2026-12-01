@@ -913,7 +913,7 @@ func buildInvocation(inv Invocation, plan *initialBuildPlan) (result []Package, 
 
 	var preloadKey string
 	var cachedLLVMVersion string
-	if preloadExecutableEligible(inv, conf) {
+	if preloadExecutableEligible(inv, conf, commandEnv{dir: cfg.Dir, environ: cfg.Env}, patterns) {
 		preloadCtx := &context{
 			conf:            cfg,
 			buildConf:       conf,

@@ -622,31 +622,67 @@ func TestPreLoadExecutableHelpersAndOverlay(t *testing.T) {
 		t.Fatalf("collectEmbedWatchedDirs missed nested embed dir %s in %v", subDir, dirs)
 	}
 
-	// 3. preloadExecutableEligible rejects ForceRebuild and unsupported modes.
+	// 3. preloadExecutableEligible rejects ForceRebuild, unsupported modes, wildcards, and external drivers.
 	baseConf := NewDefaultConf(ModeBuild)
 	baseConf.Goos = "darwin"
 	baseConf.Goarch = runtime.GOARCH
 	inv := Invocation{artifactOnly: true}
 	t.Setenv(llgoBuildCache, "1")
 	t.Setenv(llgoEscapeCache, "1")
+	cleanEnv := commandEnv{environ: []string{"GOPACKAGESDRIVER=off"}}
 	if runtime.GOOS == "darwin" {
-		if !preloadExecutableEligible(inv, baseConf) {
+		if !preloadExecutableEligible(inv, baseConf, cleanEnv, []string{"."}) {
 			t.Fatal("expected base Darwin exe config to be eligible")
 		}
 		forceConf := *baseConf
 		forceConf.ForceRebuild = true
-		if preloadExecutableEligible(inv, &forceConf) {
+		if preloadExecutableEligible(inv, &forceConf, cleanEnv, []string{"."}) {
 			t.Fatal("ForceRebuild must not be eligible")
 		}
 		multiInv := Invocation{artifactOnly: true, multipleInitials: true}
-		if preloadExecutableEligible(multiInv, baseConf) {
+		if preloadExecutableEligible(multiInv, baseConf, cleanEnv, []string{"."}) {
 			t.Fatal("multipleInitials must not be eligible")
 		}
 		testConf := *baseConf
 		testConf.Mode = ModeTest
-		if preloadExecutableEligible(inv, &testConf) {
+		if preloadExecutableEligible(inv, &testConf, cleanEnv, []string{"."}) {
 			t.Fatal("ModeTest must not be eligible")
 		}
+		for _, pat := range [][]string{{"./cmd/..."}, {"all"}, {"std"}, {"cmd"}, {"main.go"}, {"./a", "./b"}} {
+			if preloadExecutableEligible(inv, baseConf, cleanEnv, pat) {
+				t.Fatalf("dynamic/multi pattern %v must not be eligible", pat)
+			}
+		}
+		extDriverEnv := commandEnv{environ: []string{"GOPACKAGESDRIVER=/tmp/fake-driver"}}
+		if preloadExecutableEligible(inv, baseConf, extDriverEnv, []string{"."}) {
+			t.Fatal("external GOPACKAGESDRIVER must not be eligible")
+		}
+	}
+
+	// 3b. collectEmbedWatchedDirs handles go/packages absolute EmbedPatterns (incl. empty candidate dirs & all: prefix).
+	absEmbedRoot := t.TempDir()
+	emptyB := filepath.Join(absEmbedRoot, "data", "b")
+	dirA := filepath.Join(absEmbedRoot, "data", "a")
+	if err := os.MkdirAll(dirA, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(emptyB, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	oneTxt := filepath.Join(dirA, "one.txt")
+	writeFile(t, oneTxt, "one")
+	absDirs, ok := collectEmbedWatchedDirs(absEmbedRoot, []string{filepath.Join(absEmbedRoot, "data/*/*.txt"), filepath.Join(absEmbedRoot, "all:data/*/*.txt")}, []string{oneTxt})
+	if !ok {
+		t.Fatal("collectEmbedWatchedDirs failed on absolute patterns")
+	}
+	hasEmptyB := false
+	for _, d := range absDirs {
+		if d == filepath.Clean(emptyB) {
+			hasEmptyB = true
+		}
+	}
+	if !hasEmptyB {
+		t.Fatalf("collectEmbedWatchedDirs missed empty candidate dir %s in %v", emptyB, absDirs)
 	}
 
 	// 4. preLoadExecutableKey reacts to user -overlay target file edits and ignores random sourceOverlayFile path.
@@ -675,5 +711,330 @@ func TestPreLoadExecutableHelpersAndOverlay(t *testing.T) {
 	k3 := preLoadExecutableKey(ctx2, cfg2, sourceGoConfig{}, nil, []string{"."})
 	if k3 == "" || k3 == k1 {
 		t.Fatalf("user -overlay replacement edit must change key: %q vs %q", k1, k3)
+	}
+}
+
+func TestPreLoadExecutableMidBuildIgnoredFileSelectionFlip(t *testing.T) {
+	if runtime.GOOS != "darwin" {
+		t.Skip("Darwin native executable pre-load cache")
+	}
+	cacheDir, llvmCount, preloadHits := isolatePreloadTestEnv(t)
+	t.Setenv("GOWORK", "off")
+
+	dir := t.TempDir()
+	out := filepath.Join(dir, "app")
+	extraPath := filepath.Join(dir, "extra.go")
+	writeFile(t, filepath.Join(dir, "go.mod"), "module example.org/midbuildflip\n\ngo 1.24\n")
+	writeFile(t, filepath.Join(dir, "main.go"), "package main\nvar msg = \"one\"\nfunc main(){ print(msg) }\n")
+	writeFile(t, extraPath, "//go:build !darwin\n\npackage main\nfunc init() { msg = \"two\" }\n")
+
+	// Flip extra.go from !darwin -> darwin AFTER go list returns and BEFORE
+	// capturePreLoadExecutable hashes IgnoredFiles.
+	var flipped atomic.Bool
+	oldHook := preloadExecutableBeforeCaptureHook
+	preloadExecutableBeforeCaptureHook = func() {
+		if flipped.CompareAndSwap(false, true) {
+			writeFile(t, extraPath, "//go:build darwin\n\npackage main\nfunc init() { msg = \"two\" }\n")
+		}
+	}
+	t.Cleanup(func() { preloadExecutableBeforeCaptureHook = oldHook })
+
+	conf1 := NewDefaultConf(ModeBuild)
+	conf1.OutFile = out
+	if _, err := Build(Invocation{Args: []string{"."}, Dir: dir, Config: conf1, artifactOnly: true}); err != nil {
+		t.Fatalf("build 1 failed: %v", err)
+	}
+	if !flipped.Load() {
+		t.Fatal("before-capture hook did not run")
+	}
+	runAndCheckOutput(t, out, "build1", "one")
+
+	// Receipt must have been abandoned because extra.go no longer matches IgnoredFiles.
+	matches, err := filepath.Glob(filepath.Join(cacheDir, "executables", "preload-*.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, m := range matches {
+		raw, err := os.ReadFile(m)
+		if err != nil {
+			continue
+		}
+		var pr preloadExecutableReceipt
+		if json.Unmarshal(raw, &pr) == nil && pr.OutputPath == out {
+			t.Fatalf("expected preload receipt for %s to be abandoned after mid-build selection flip, found %s", out, m)
+		}
+	}
+
+	// Next ordinary build MUST miss pre-load and output "two".
+	llvmCount.Store(0)
+	preloadHits.Store(0)
+	conf2 := NewDefaultConf(ModeBuild)
+	conf2.OutFile = out
+	if _, err := Build(Invocation{Args: []string{"."}, Dir: dir, Config: conf2, artifactOnly: true}); err != nil {
+		t.Fatalf("build 2 failed: %v", err)
+	}
+	if preloadHits.Load() != 0 || llvmCount.Load() != 1 {
+		t.Fatalf("build 2: preloadHits=%d llvmCount=%d, want 0/1", preloadHits.Load(), llvmCount.Load())
+	}
+	runAndCheckOutput(t, out, "build2", "two")
+
+	// Compare against -a forced rebuild into a separate output path so we can
+	// also verify that build 2 certified a reusable preload receipt for out.
+	outForce := filepath.Join(t.TempDir(), "app-force")
+	confForce := NewDefaultConf(ModeBuild)
+	confForce.OutFile = outForce
+	confForce.ForceRebuild = true
+	if _, err := Build(Invocation{Args: []string{"."}, Dir: dir, Config: confForce, artifactOnly: true}); err != nil {
+		t.Fatalf("force build failed: %v", err)
+	}
+	runAndCheckOutput(t, outForce, "force", "two")
+
+	// Subsequent unchanged build now hits pre-load cleanly.
+	llvmCount.Store(0)
+	preloadHits.Store(0)
+	conf3 := NewDefaultConf(ModeBuild)
+	conf3.OutFile = out
+	if _, err := Build(Invocation{Args: []string{"."}, Dir: dir, Config: conf3, artifactOnly: true}); err != nil {
+		t.Fatalf("build 3 failed: %v", err)
+	}
+	if preloadHits.Load() != 1 || llvmCount.Load() != 0 {
+		t.Fatalf("build 3: preloadHits=%d llvmCount=%d, want 1/0", preloadHits.Load(), llvmCount.Load())
+	}
+	runAndCheckOutput(t, out, "build3", "two")
+}
+
+func TestPreLoadExecutableEmbedEmptyDirFirstMatch(t *testing.T) {
+	if runtime.GOOS != "darwin" {
+		t.Skip("Darwin native executable pre-load cache")
+	}
+	_, llvmCount, preloadHits := isolatePreloadTestEnv(t)
+	t.Setenv("GOWORK", "off")
+
+	dir := t.TempDir()
+	out := filepath.Join(dir, "app")
+	dirA := filepath.Join(dir, "data", "a")
+	dirB := filepath.Join(dir, "data", "b")
+	if err := os.MkdirAll(dirA, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(dirB, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, filepath.Join(dir, "go.mod"), "module example.org/embedempty\n\ngo 1.24\n")
+	writeFile(t, filepath.Join(dirA, "one.txt"), "one")
+	writeFile(t, filepath.Join(dir, "main.go"), `package main
+import (
+	"embed"
+	"io/fs"
+	"sort"
+	"strings"
+)
+//go:embed data/*/*.txt
+var assets embed.FS
+func main() {
+	var vals []string
+	_ = fs.WalkDir(assets, ".", func(path string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return err
+		}
+		b, _ := assets.ReadFile(path)
+		vals = append(vals, string(b))
+		return nil
+	})
+	sort.Strings(vals)
+	print(strings.Join(vals, ","))
+}
+`)
+
+	run := func(stage string, force bool) {
+		t.Helper()
+		conf := NewDefaultConf(ModeBuild)
+		conf.OutFile = out
+		conf.ForceRebuild = force
+		if _, err := Build(Invocation{Args: []string{"."}, Dir: dir, Config: conf, artifactOnly: true}); err != nil {
+			t.Fatalf("%s: build failed: %v", stage, err)
+		}
+	}
+
+	run("cold", false)
+	runAndCheckOutput(t, out, "cold", "one")
+
+	llvmCount.Store(0)
+	preloadHits.Store(0)
+	run("warm", false)
+	if preloadHits.Load() != 1 || llvmCount.Load() != 0 {
+		t.Fatalf("warm: preloadHits=%d llvmCount=%d, want 1/0", preloadHits.Load(), llvmCount.Load())
+	}
+
+	// Add first match into pre-existing empty directory data/b.
+	writeFile(t, filepath.Join(dirB, "two.txt"), "two")
+
+	llvmCount.Store(0)
+	preloadHits.Store(0)
+	run("after-add", false)
+	if preloadHits.Load() != 0 || llvmCount.Load() != 1 {
+		t.Fatalf("after-add: preloadHits=%d llvmCount=%d, want 0/1", preloadHits.Load(), llvmCount.Load())
+	}
+	runAndCheckOutput(t, out, "after-add", "one,two")
+
+	run("force", true)
+	runAndCheckOutput(t, out, "force", "one,two")
+}
+
+func TestPreLoadExecutableWildcardPatternAddsSecondMain(t *testing.T) {
+	if runtime.GOOS != "darwin" {
+		t.Skip("Darwin native executable pre-load cache")
+	}
+	_, _, preloadHits := isolatePreloadTestEnv(t)
+	t.Setenv("GOWORK", "off")
+
+	dir := t.TempDir()
+	out := filepath.Join(dir, "app")
+	cmdA := filepath.Join(dir, "cmd", "a")
+	cmdB := filepath.Join(dir, "cmd", "b")
+	if err := os.MkdirAll(cmdA, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(cmdB, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, filepath.Join(dir, "go.mod"), "module example.org/wildcard\n\ngo 1.24\n")
+	writeFile(t, filepath.Join(cmdA, "main.go"), "package main\nfunc main(){ print(\"a\") }\n")
+
+	buildWildcard := func(force bool) error {
+		conf := NewDefaultConf(ModeBuild)
+		conf.OutFile = out
+		conf.ForceRebuild = force
+		_, err := Build(Invocation{Args: []string{"./cmd/..."}, Dir: dir, Config: conf, artifactOnly: true})
+		return err
+	}
+
+	if err := buildWildcard(false); err != nil {
+		t.Fatalf("initial ./cmd/... build failed: %v", err)
+	}
+	runAndCheckOutput(t, out, "initial", "a")
+
+	// Add second main package in existing empty cmd/b directory.
+	writeFile(t, filepath.Join(cmdB, "main.go"), "package main\nfunc main(){ print(\"b\") }\n")
+
+	preloadHits.Store(0)
+	errInc := buildWildcard(false)
+	errForce := buildWildcard(true)
+	if preloadHits.Load() != 0 {
+		t.Fatalf("wildcard pattern should not hit pre-load (got %d)", preloadHits.Load())
+	}
+	if errForce == nil {
+		t.Fatal("expected -a build to reject multiple main packages written to one file")
+	}
+	if errInc == nil {
+		t.Fatalf("ordinary build succeeded while -a failed with: %v", errForce)
+	}
+}
+
+func TestPreLoadExecutableVendorModulesTxtChange(t *testing.T) {
+	if runtime.GOOS != "darwin" {
+		t.Skip("Darwin native executable pre-load cache")
+	}
+	_, llvmCount, preloadHits := isolatePreloadTestEnv(t)
+	t.Setenv("GOWORK", "off")
+
+	dir := t.TempDir()
+	out := filepath.Join(dir, "app")
+	vendorDep := filepath.Join(dir, "vendor", "example.org", "vdep")
+	if err := os.MkdirAll(vendorDep, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, filepath.Join(dir, "go.mod"), "module example.org/vendortest\n\ngo 1.24\n\nrequire example.org/vdep v1.0.0\n")
+	writeFile(t, filepath.Join(vendorDep, "vdep.go"), "package vdep\nfunc Value() string { return \"vendored\" }\n")
+	modulesTxt := filepath.Join(dir, "vendor", "modules.txt")
+	writeFile(t, modulesTxt, "# example.org/vdep v1.0.0\n## explicit; go 1.24\nexample.org/vdep\n")
+	writeFile(t, filepath.Join(dir, "main.go"), "package main\nimport \"example.org/vdep\"\nfunc main(){ print(vdep.Value()) }\n")
+
+	buildVendor := func(force bool) error {
+		conf := NewDefaultConf(ModeBuild)
+		conf.OutFile = out
+		conf.ForceRebuild = force
+		_, err := Build(Invocation{Args: []string{"."}, Dir: dir, Config: conf, artifactOnly: true})
+		return err
+	}
+
+	if err := buildVendor(false); err != nil {
+		t.Fatalf("cold vendor build failed: %v", err)
+	}
+	runAndCheckOutput(t, out, "cold-vendor", "vendored")
+
+	llvmCount.Store(0)
+	preloadHits.Store(0)
+	if err := buildVendor(false); err != nil {
+		t.Fatalf("warm vendor build failed: %v", err)
+	}
+	if preloadHits.Load() != 1 || llvmCount.Load() != 0 {
+		t.Fatalf("warm vendor: preloadHits=%d llvmCount=%d, want 1/0", preloadHits.Load(), llvmCount.Load())
+	}
+
+	// Remove the explicit dependency marker from vendor/modules.txt.
+	writeFile(t, modulesTxt, "# example.org/vdep v1.0.0\nexample.org/vdep\n")
+
+	preloadHits.Store(0)
+	errInc := buildVendor(false)
+	errForce := buildVendor(true)
+	if preloadHits.Load() != 0 {
+		t.Fatalf("modified vendor/modules.txt should miss pre-load (got %d)", preloadHits.Load())
+	}
+	if errForce == nil {
+		t.Fatal("expected -a build to fail on inconsistent vendoring")
+	}
+	if errInc == nil {
+		t.Fatalf("ordinary build succeeded while -a failed with: %v", errForce)
+	}
+}
+
+func TestPreLoadExecutableExternalPackagesDriverReplaced(t *testing.T) {
+	if runtime.GOOS != "darwin" {
+		t.Skip("Darwin native executable pre-load cache")
+	}
+	_, _, preloadHits := isolatePreloadTestEnv(t)
+	t.Setenv("GOWORK", "off")
+
+	dir := t.TempDir()
+	out := filepath.Join(dir, "app")
+	writeFile(t, filepath.Join(dir, "go.mod"), "module example.org/extdriver\n\ngo 1.24\n")
+	writeFile(t, filepath.Join(dir, "main.go"), "package main\nfunc main(){ print(\"driver-ok\") }\n")
+
+	driverPath := filepath.Join(t.TempDir(), "fake-packages-driver")
+	if err := os.WriteFile(driverPath, []byte("#!/bin/sh\necho '{\"NotHandled\":true}'\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("GOPACKAGESDRIVER", driverPath)
+
+	buildWithDriver := func(force bool) error {
+		conf := NewDefaultConf(ModeBuild)
+		conf.OutFile = out
+		conf.ForceRebuild = force
+		_, err := Build(Invocation{Args: []string{"."}, Dir: dir, Config: conf, artifactOnly: true})
+		return err
+	}
+
+	if err := buildWithDriver(false); err != nil {
+		t.Fatalf("initial build with NotHandled external driver failed: %v", err)
+	}
+	runAndCheckOutput(t, out, "initial-driver", "driver-ok")
+
+	// Replace external driver in place with one that returns an error.
+	if err := os.WriteFile(driverPath, []byte("#!/bin/sh\necho 'driver boom' >&2\nexit 1\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	preloadHits.Store(0)
+	errInc := buildWithDriver(false)
+	errForce := buildWithDriver(true)
+	if preloadHits.Load() != 0 {
+		t.Fatalf("external GOPACKAGESDRIVER should not hit pre-load (got %d)", preloadHits.Load())
+	}
+	if errForce == nil {
+		t.Fatal("expected -a build to fail when external driver fails")
+	}
+	if errInc == nil {
+		t.Fatalf("ordinary build succeeded while -a failed with: %v", errForce)
 	}
 }
