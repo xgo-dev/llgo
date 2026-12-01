@@ -363,7 +363,16 @@ func (m *sourceDigests) recordParsed(path string, data []byte) {
 	if prev, loaded := m.disk.LoadOrStore(path, fn); loaded {
 		if prevSum, err := prev.(func() (string, error))(); err != nil || prevSum != sum {
 			m.mutatedDuringBuild.Store(true)
+			// Overwrite with the exact bytes parsed by the compiler so
+			// downstream fingerprinting never binds a stale pre-parse digest.
+			m.disk.Store(path, fn)
 		}
+	}
+}
+
+func (m *sourceDigests) markMutated() {
+	if m != nil {
+		m.mutatedDuringBuild.Store(true)
 	}
 }
 

@@ -92,7 +92,7 @@ func (ctx *context) prepareEscapeAnalysis(event func(int, int)) *goescape.Result
 		ExtraRoots:      roots,
 		Linkname:        linkname,
 	})
-	if files != nil {
+	if files != nil && !ctx.sourceDigests.mutated() {
 		files.flush()
 	}
 	if event != nil {

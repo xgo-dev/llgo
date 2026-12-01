@@ -745,7 +745,7 @@ type cacheArchiveMetadata = manifestMetadata
 
 // saveToCache saves a built package to cache.
 func (c *context) saveToCache(pkg *aPackage) error {
-	if !cacheEnabled() {
+	if !cacheEnabled() || c.sourceDigests.mutated() {
 		return nil
 	}
 	if c.packageCacheDisabled(pkg.ID) {

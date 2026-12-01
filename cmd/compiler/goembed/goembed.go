@@ -21,6 +21,7 @@ type FileData struct {
 }
 
 type VarData struct {
+	Dir   string
 	Files []FileData
 }
 
@@ -82,7 +83,7 @@ func LoadDirectives(fset *token.FileSet, files []*ast.File) (VarMap, error) {
 					pos := positionFor(fset, spec.Pos())
 					return nil, fmt.Errorf("%s: %v", pos, err)
 				}
-				byVar[spec.Names[0].Name] = VarData{Files: resolvedFiles}
+				byVar[spec.Names[0].Name] = VarData{Dir: pkgDir, Files: resolvedFiles}
 			}
 		}
 	}

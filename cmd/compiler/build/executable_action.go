@@ -39,6 +39,7 @@ type executableAction struct {
 	preload                             *preloadExecutableState
 	preloadPath                         string
 	preloadWorkers                      int
+	sourceDigests                       *sourceDigests
 	buildTrace                          *buildTracer
 }
 
@@ -93,11 +94,22 @@ func (c *context) newExecutableAction(mode ssa.BuilderMode, preloadKey string, a
 		return nil
 	}
 	cacheRoot := c.ensureCacheManager().root
+	if c.sourceDigests.mutated() {
+		if lock, lockErr := cachelock.Acquire(executableOutputLockPath(cacheRoot, out.Out)); lockErr == nil {
+			_ = os.Remove(executableOutputReceiptPath(cacheRoot, out.Out))
+			if preloadKey != "" {
+				_ = os.Remove(preloadExecutableReceiptPath(cacheRoot, preloadKey))
+			}
+			_ = cachelock.Release(lock)
+		}
+		return nil
+	}
 	action := &executableAction{
 		key:            digestBytes(buf),
 		output:         out.Out,
 		path:           executableOutputReceiptPath(cacheRoot, out.Out),
 		preloadWorkers: max(1, cfg.parallelism()),
+		sourceDigests:  c.sourceDigests,
 		buildTrace:     c.buildTrace,
 	}
 	action.lock, err = cachelock.Acquire(executableOutputLockPath(cacheRoot, out.Out))
@@ -471,16 +483,18 @@ func (a *executableAction) publish() error {
 	if a.stageDir != "" {
 		_ = os.RemoveAll(a.stageDir)
 	}
-	if a.record != nil && a.record.OutputHash != "" {
+	if a.record != nil && a.record.OutputHash != "" && !a.sourceDigests.mutated() {
 		if raw, err := json.Marshal(a.record); err == nil {
 			_ = writeManifest(a.path, string(raw))
 		}
+	} else if a.sourceDigests.mutated() {
+		_ = os.Remove(a.path)
 	}
 	if preloadExecutableBeforePublishHook != nil {
 		preloadExecutableBeforePublishHook(a.output)
 	}
 	pubVerifySpan := a.buildTrace.startCoordinator("publish preload verify", nil)
-	if a.record != nil && a.record.OutputHash != "" && a.preload != nil && a.preload.verifyUnchangedOnDisk(a.preloadWorkers) {
+	if a.record != nil && a.record.OutputHash != "" && !a.sourceDigests.mutated() && a.preload != nil && a.preload.verifyUnchangedOnDisk(a.preloadWorkers) {
 		a.writePreloadReceipt(a.record)
 		pubVerifySpan.setArg("published", true)
 	} else if a.preloadPath != "" {

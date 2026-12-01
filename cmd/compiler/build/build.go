@@ -2724,7 +2724,7 @@ func publishPackageArchive(ctx *context, task *packageBuildTask, verbose bool) e
 	if err := ctx.saveToCache(aPkg); err != nil && verbose {
 		fmt.Fprintf(os.Stderr, "warning: failed to save cache for %s: %v\n", aPkg.PkgPath, err)
 	}
-	if task.nativeAction != "" {
+	if task.nativeAction != "" && !ctx.sourceDigests.mutated() {
 		storeNativeArchiveAction(aPkg, task.nativeAction)
 	}
 	printCompletedPackage(ctx.buildConf, aPkg)
@@ -4023,6 +4023,7 @@ func preparePackageModule(ctx *context, aPkg *aPackage, verbose bool) ([]string,
 	if err != nil {
 		return nil, fmt.Errorf("load go:embed directives for %s failed: %w", pkgPath, err)
 	}
+	ctx.recordActualEmbedFiles(aPkg.Package, aPkg.AltPkg, embedMap)
 	options := ctx.frontendOptions
 	options.DeclarationsOnly = aPkg.frontendOpaque != nil
 	// Hosted //export entries use final-link wrappers to register foreign caller threads

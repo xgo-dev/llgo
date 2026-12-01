@@ -495,6 +495,7 @@ func (ctx *context) newBackendTask(session backendSession) *context {
 		plan9asmMode:          ctx.plan9asmMode,
 		plan9asmPkgs:          ctx.plan9asmPkgs,
 		goVersion:             ctx.goVersion,
+		preloadDeps:           ctx.preloadDeps,
 	}
 }
 

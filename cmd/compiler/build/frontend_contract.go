@@ -176,9 +176,11 @@ func (f *frontendCache) consumerContract(p Package, input, local string) consume
 		key = m.Fingerprint()
 	}
 	res := consumerContractResult{SurfaceLocal: key, InlineBodies: inlineBodies}
-	if payload, err := json.Marshal(res); err == nil {
-		raw := append(payload, frontendDigest(append([]byte(input), payload...))...)
-		_ = writeFileAtomicBytes(path, raw)
+	if !f.ctx.sourceDigests.mutated() {
+		if payload, err := json.Marshal(res); err == nil {
+			raw := append(payload, frontendDigest(append([]byte(input), payload...))...)
+			_ = writeFileAtomicBytes(path, raw)
+		}
 	}
 	return res
 }
@@ -210,7 +212,7 @@ func (f *frontendCache) loadCalleeSet(baseKey string) ([]string, bool) {
 }
 
 func (f *frontendCache) storeCalleeSet(baseKey string, callees []string) {
-	if baseKey == "" {
+	if baseKey == "" || f.ctx.sourceDigests.mutated() {
 		return
 	}
 	sorted := slices.Clone(callees)

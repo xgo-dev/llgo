@@ -24,6 +24,7 @@ import (
 	"sync/atomic"
 
 	"github.com/xgo-dev/llgo/cmd/compiler/env"
+	"github.com/xgo-dev/llgo/cmd/compiler/goembed"
 	"github.com/xgo-dev/llgo/cmd/compiler/internal/cachelock"
 	"github.com/xgo-dev/llgo/cmd/compiler/packages"
 	"golang.org/x/mod/modfile"
@@ -125,6 +126,18 @@ func (t *preloadDepTracker) record(df *depfileRecord) {
 			t.missing[filepath.Clean(m)] = true
 		}
 	}
+}
+
+func (t *preloadDepTracker) recordFile(path, hash string) {
+	if t == nil || path == "" || hash == "" {
+		return
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.files == nil {
+		t.files = make(map[string]string)
+	}
+	t.files[filepath.Clean(path)] = hash
 }
 
 func executableOutputReceiptPath(cacheRoot, outputPath string) string {
@@ -951,6 +964,7 @@ func (c *context) capturePreLoadExecutable(invKey, outputPath string, altPkgs []
 	dirSet := make(map[string]bool, len(allPkgs))
 	missingSet := make(map[string]bool)
 	seenGoMod := make(map[string]bool)
+	seenNestedModDirs := make(map[string]bool)
 
 	var dirJobs []dirVerifyJob
 	seenDirJobs := make(map[string]bool)
@@ -1084,12 +1098,20 @@ func (c *context) capturePreLoadExecutable(invKey, outputPath string, altPkgs []
 			}
 		}
 		if p.Dir != "" && (len(p.EmbedPatterns) > 0 || len(p.EmbedFiles) > 0) {
+			if !verifyPackageEmbedFiles(p, c.sourceDigests, overlay, userOverlay) {
+				return nil
+			}
 			embedDirs, ok := collectEmbedWatchedDirs(p.Dir, p.EmbedPatterns, p.EmbedFiles)
 			if !ok {
 				return nil
 			}
 			for _, d := range embedDirs {
 				dirSet[d] = true
+			}
+		}
+		if modRoot := packageModuleRoot(p); p.Dir != "" && modRoot != "" {
+			if !collectMissingNestedGoMods(p.Dir, modRoot, seenNestedModDirs, missingSet) {
+				return nil
 			}
 		}
 		if p.Module != nil && p.Module.GoMod != "" {
@@ -1547,4 +1569,184 @@ func collectEmbedWatchedDirs(pkgDir string, patterns, embedFiles []string) ([]st
 		out = append(out, d)
 	}
 	return out, true
+}
+
+func packageModuleRoot(p *packages.Package) string {
+	if p == nil || p.Module == nil {
+		return ""
+	}
+	if p.Module.Dir != "" {
+		return filepath.Clean(p.Module.Dir)
+	}
+	if p.Module.GoMod != "" {
+		return filepath.Clean(filepath.Dir(p.Module.GoMod))
+	}
+	return ""
+}
+
+// collectMissingNestedGoMods walks from pkgDir up to modDir (exclusive) and
+// records every absent go.mod path in missingSet. If a nested go.mod already
+// exists below modDir, it appeared after package discovery, so returns false.
+func collectMissingNestedGoMods(pkgDir, modDir string, seenDirs, missingSet map[string]bool) bool {
+	if pkgDir == "" || modDir == "" {
+		return true
+	}
+	cur := filepath.Clean(pkgDir)
+	root := filepath.Clean(modDir)
+	if !isUnderLocalRoot(cur, root) {
+		return true
+	}
+	for cur != root {
+		if seenDirs[cur] {
+			break
+		}
+		seenDirs[cur] = true
+		cand := filepath.Join(cur, "go.mod")
+		if _, err := os.Stat(cand); err == nil {
+			return false
+		} else if os.IsNotExist(err) {
+			missingSet[cand] = true
+		} else {
+			return false
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			break
+		}
+		cur = parent
+	}
+	return true
+}
+
+func normalizePackageEmbedPatterns(pkgDir string, patterns []string) ([]string, bool) {
+	pkgDir = filepath.Clean(pkgDir)
+	relPatterns := make([]string, 0, len(patterns))
+	for _, pat := range patterns {
+		hasAll := strings.HasPrefix(pat, "all:")
+		raw := strings.TrimPrefix(pat, "all:")
+		if filepath.IsAbs(raw) {
+			rel, err := filepath.Rel(pkgDir, raw)
+			if err != nil {
+				return nil, false
+			}
+			raw = filepath.ToSlash(rel)
+		}
+		if strings.HasPrefix(raw, "all:") {
+			hasAll = true
+			raw = strings.TrimPrefix(raw, "all:")
+		}
+		raw = strings.TrimPrefix(raw, "./")
+		if raw == "" || raw == ".." || strings.HasPrefix(raw, "../") {
+			return nil, false
+		}
+		if hasAll {
+			relPatterns = append(relPatterns, "all:"+raw)
+		} else {
+			relPatterns = append(relPatterns, raw)
+		}
+	}
+	return relPatterns, true
+}
+
+// verifyPackageEmbedFiles proves that the files currently matched by
+// p.EmbedPatterns on disk exactly match p.EmbedFiles reported by go list,
+// closing the window where a file matching //go:embed is added after go list
+// returns and gets compiled into the binary without being tracked in receipts.
+func verifyPackageEmbedFiles(p *packages.Package, sd *sourceDigests, overlay map[string][]byte, userOverlay map[string]string) bool {
+	if p == nil || (len(p.EmbedPatterns) == 0 && len(p.EmbedFiles) == 0) {
+		return true
+	}
+	if p.Dir == "" || len(p.EmbedPatterns) == 0 {
+		return false
+	}
+	pkgDir := filepath.Clean(p.Dir)
+	relPatterns, ok := normalizePackageEmbedPatterns(pkgDir, p.EmbedPatterns)
+	if !ok {
+		return false
+	}
+	resolved, err := goembed.ResolvePatterns(pkgDir, relPatterns)
+	if err != nil {
+		return false
+	}
+	expected := make(map[string]bool, len(p.EmbedFiles))
+	for _, f := range p.EmbedFiles {
+		expected[filepath.Clean(f)] = true
+	}
+	if len(resolved) != len(expected) {
+		return false
+	}
+	for _, f := range resolved {
+		absPath := filepath.Clean(filepath.Join(pkgDir, filepath.FromSlash(f.Name)))
+		if !expected[absPath] {
+			return false
+		}
+		if overlay != nil {
+			if _, overlaid := overlay[absPath]; overlaid {
+				continue
+			}
+		}
+		if userOverlay != nil {
+			if _, overlaid := userOverlay[absPath]; overlaid {
+				continue
+			}
+		}
+		if sd != nil && !sd.verifyOrRecord(absPath, digestBytes(f.Data)) {
+			return false
+		}
+	}
+	return true
+}
+
+// recordActualEmbedFiles checks the concrete files and bytes loaded by
+// goembed.LoadDirectives during codegen against go list's p.EmbedFiles and
+// sourceDigests. Any file embedded into the binary that was absent from
+// p.EmbedFiles (or whose bytes diverged) marks the build mutated so neither
+// package/executable caches nor preload receipts can certify incomplete inputs.
+func (c *context) recordActualEmbedFiles(p *packages.Package, altPkg *packages.Cached, embedMap goembed.VarMap) {
+	if c == nil || len(embedMap) == 0 {
+		return
+	}
+	known := make(map[string]bool)
+	if p != nil {
+		for _, f := range p.EmbedFiles {
+			known[filepath.Clean(f)] = true
+		}
+	}
+	if altPkg != nil && altPkg.Package != nil {
+		for _, f := range altPkg.Package.EmbedFiles {
+			known[filepath.Clean(f)] = true
+		}
+	}
+	var overlay map[string][]byte
+	if c.buildConf != nil {
+		overlay = c.buildConf.Overlay
+	}
+	for _, info := range embedMap {
+		dir := info.Dir
+		if dir == "" && p != nil {
+			dir = p.Dir
+		}
+		if dir == "" {
+			continue
+		}
+		for _, f := range info.Files {
+			absPath := filepath.Clean(filepath.Join(dir, filepath.FromSlash(f.Name)))
+			sum := digestBytes(f.Data)
+			if !known[absPath] {
+				c.preloadUncacheable.Store(true)
+				c.sourceDigests.markMutated()
+			}
+			if overlay != nil {
+				if _, overlaid := overlay[absPath]; overlaid {
+					continue
+				}
+			}
+			if c.sourceDigests != nil {
+				c.sourceDigests.verifyOrRecord(absPath, sum)
+			}
+			if c.preloadDeps != nil {
+				c.preloadDeps.recordFile(absPath, sum)
+			}
+		}
+	}
 }

@@ -541,6 +541,7 @@ func saveCachedPkgGraph(c *context, cfg *packages.Config, sourceGo sourceGoConfi
 	dirSet := make(map[string]bool)
 	missingSet := make(map[string]bool)
 	seenGoMod := make(map[string]bool)
+	seenNestedModDirs := make(map[string]bool)
 
 	queueStrict := func(path string) {
 		if path == "" {
@@ -646,6 +647,10 @@ func saveCachedPkgGraph(c *context, cfg *packages.Config, sourceGo sourceGoConfi
 			queueStrict(f)
 		}
 		if p.Dir != "" && (len(p.EmbedPatterns) > 0 || len(p.EmbedFiles) > 0) {
+			if !verifyPackageEmbedFiles(p, c.sourceDigests, overlay, userOverlay) {
+				visitOK = false
+				return false
+			}
 			embedDirs, ok := collectEmbedWatchedDirs(p.Dir, p.EmbedPatterns, p.EmbedFiles)
 			if !ok {
 				visitOK = false
@@ -653,6 +658,12 @@ func saveCachedPkgGraph(c *context, cfg *packages.Config, sourceGo sourceGoConfi
 			}
 			for _, d := range embedDirs {
 				dirSet[d] = true
+			}
+		}
+		if modRoot := packageModuleRoot(p); p.Dir != "" && modRoot != "" {
+			if !collectMissingNestedGoMods(p.Dir, modRoot, seenNestedModDirs, missingSet) {
+				visitOK = false
+				return false
 			}
 		}
 		if p.Module != nil && p.Module.GoMod != "" {

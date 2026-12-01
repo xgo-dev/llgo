@@ -157,6 +157,9 @@ func (f *frontendCache) captureProgram() {
 			}
 		}
 	}
+	if f.ctx.sourceDigests.mutated() {
+		return
+	}
 	data, err := json.Marshal(record)
 	if err != nil {
 		return

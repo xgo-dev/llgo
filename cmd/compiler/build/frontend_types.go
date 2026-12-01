@@ -310,7 +310,7 @@ func (l *frontendTypeLoader) observeBody(pkg Package) {
 }
 
 func (l *frontendTypeLoader) storeInlineHint(pkgIDs []string, sourceInputs map[string]string) {
-	if l.inlineHintKey == "" {
+	if l.inlineHintKey == "" || l.ctx.sourceDigests.mutated() {
 		return
 	}
 	sorted := append([]string(nil), pkgIDs...)
@@ -579,7 +579,7 @@ func (l *frontendTypeLoader) capture(pkg Package, record *frontendExport, index 
 
 func (l *frontendTypeLoader) store(pkg Package) error {
 	record := l.exports[pkg.ID]
-	if record == nil {
+	if record == nil || l.ctx.sourceDigests.mutated() {
 		return nil
 	}
 	copy := *record

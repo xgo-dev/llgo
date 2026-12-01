@@ -472,7 +472,7 @@ func (f *frontendCache) load(pkg Package) *frontendExport {
 
 func (f *frontendCache) store(pkg Package) error {
 	record := f.records[pkg.ID]
-	if record == nil || record.Input == "" || pkg.frontendOpaque != nil || pkg.linkSnapshot == nil || pkg.Name == "main" || f.ctx.packageCacheDisabled(pkg.ID) {
+	if record == nil || record.Input == "" || pkg.frontendOpaque != nil || pkg.linkSnapshot == nil || pkg.Name == "main" || f.ctx.packageCacheDisabled(pkg.ID) || f.ctx.sourceDigests.mutated() {
 		return nil
 	}
 	// The pre-backend feature record is immutable. Each package worker owns

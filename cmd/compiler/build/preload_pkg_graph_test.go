@@ -418,3 +418,282 @@ func TestPreLoadGoWorkUnusedMemberReplaceChangeAAndB(t *testing.T) {
 	buildOnce(outForce, true)
 	runAndCheckOutput(t, outForce, "force-d3", "d3")
 }
+
+// TestPreLoadSharedDigestMidBuildParseDivergenceNoPoisoning verifies that when
+// a file mutates between pkggraph validation (which seeds sourceDigests) and
+// cfg.ParseFile, no lower-layer cache (executable receipt, archive, frontend
+// export/types) is published under the stale pre-parse digest.
+func TestPreLoadSharedDigestMidBuildParseDivergenceNoPoisoning(t *testing.T) {
+	if runtime.GOOS != "darwin" {
+		t.Skip("Darwin native executable pre-load cache")
+	}
+	_, _, preloadExeHits := isolatePreloadTestEnv(t)
+	t.Setenv("GOWORK", "off")
+
+	dir := t.TempDir()
+	depDir := filepath.Join(dir, "dep")
+	if err := os.MkdirAll(depDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, filepath.Join(dir, "go.mod"), "module example.org/sharedseed\n\ngo 1.24\n")
+	depPath := filepath.Join(depDir, "dep.go")
+	mainPath := filepath.Join(dir, "main.go")
+	writeFile(t, depPath, "package dep\nfunc Value() string { return \"dep-one\" }\n")
+	writeFile(t, mainPath, "package main\nimport \"example.org/sharedseed/dep\"\nfunc main() { print(\"one:\" + dep.Value()) }\n")
+
+	out := filepath.Join(dir, "appbin")
+	buildOnce := func(stage string) {
+		t.Helper()
+		conf := NewDefaultConf(ModeBuild)
+		conf.OutFile = out
+		if _, err := Build(Invocation{Args: []string{"."}, Dir: dir, Config: conf, artifactOnly: true}); err != nil {
+			t.Fatalf("%s: build failed: %v", stage, err)
+		}
+	}
+
+	// 1. Cold build populates pkggraph cache with main="one", dep="dep-one".
+	buildOnce("cold")
+	runAndCheckOutput(t, out, "cold", "one:dep-one")
+
+	// 2. Remove out so Commit A misses and Commit B hits; mutate main.go from
+	//    "one" -> "two" right after pkggraph validation and before ParseFile.
+	_ = os.Remove(out)
+	var mutatedMain atomic.Bool
+	oldHook := preloadPkgGraphHitHook
+	preloadPkgGraphHitHook = func(kind string) {
+		if oldHook != nil {
+			oldHook(kind)
+		}
+		if kind == "pkggraph" && mutatedMain.CompareAndSwap(false, true) {
+			writeFile(t, mainPath, "package main\nimport \"example.org/sharedseed/dep\"\nfunc main() { print(\"two:\" + dep.Value()) }\n")
+		}
+	}
+	t.Cleanup(func() { preloadPkgGraphHitHook = oldHook })
+
+	preloadExeHits.Store(0)
+	buildOnce("mid-build-main-mutated")
+	if !mutatedMain.Load() {
+		t.Fatal("expected pkggraph hit hook to fire and mutate main.go")
+	}
+	runAndCheckOutput(t, out, "mid-build-main-mutated", "two:dep-one")
+
+	// 3. Restore main.go back to "one" and rebuild normally (not -a).
+	//    Lower-layer executableAction receipt must NOT have been poisoned with "two".
+	writeFile(t, mainPath, "package main\nimport \"example.org/sharedseed/dep\"\nfunc main() { print(\"one:\" + dep.Value()) }\n")
+	preloadExeHits.Store(0)
+	buildOnce("restored-main-one")
+	if preloadExeHits.Load() != 0 {
+		t.Fatalf("restored-main-one: expected preload miss, got %d", preloadExeHits.Load())
+	}
+	runAndCheckOutput(t, out, "restored-main-one", "one:dep-one")
+
+	// 4. Repeat the exact same divergence on a non-main imported dependency
+	//    (fresh dep value "dep-three" not in cache -> mutated to "dep-four"
+	//    after pkggraph hit, before ParseFile) to prove .a / .llgotypes / .llgoex
+	//    caches are not poisoned under H("dep-three") either.
+	writeFile(t, depPath, "package dep\nfunc Value() string { return \"dep-three\" }\n")
+	_ = os.Remove(out)
+	var mutatedDep atomic.Bool
+	preloadPkgGraphHitHook = func(kind string) {
+		if oldHook != nil {
+			oldHook(kind)
+		}
+		if kind == "pkggraph" && mutatedDep.CompareAndSwap(false, true) {
+			writeFile(t, depPath, "package dep\nfunc Value() string { return \"dep-four\" }\n")
+		}
+	}
+	buildOnce("mid-build-dep-mutated")
+	if !mutatedDep.Load() {
+		t.Fatal("expected pkggraph hit hook to fire and mutate dep.go")
+	}
+	runAndCheckOutput(t, out, "mid-build-dep-mutated", "one:dep-four")
+
+	// Restore dep.go to "dep-three" -> must build cleanly and output "one:dep-three".
+	writeFile(t, depPath, "package dep\nfunc Value() string { return \"dep-three\" }\n")
+	buildOnce("restored-dep-three")
+	runAndCheckOutput(t, out, "restored-dep-three", "one:dep-three")
+}
+
+// TestPreLoadNestedGoModInvalidatesAAndB verifies that adding a nested go.mod
+// between an imported local package and its owning module root invalidates
+// both Commit A and standalone Commit B (matching -a).
+func TestPreLoadNestedGoModInvalidatesAAndB(t *testing.T) {
+	if runtime.GOOS != "darwin" {
+		t.Skip("Darwin native executable pre-load cache")
+	}
+	for _, tc := range []struct {
+		name    string
+		bypassA bool
+	}{
+		{name: "A+B", bypassA: false},
+		{name: "B-only", bypassA: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, _, preloadExeHits := isolatePreloadTestEnv(t)
+			appHits, _ := installPkgGraphHitCounter(t)
+			t.Setenv("GOWORK", "off")
+
+			dir := t.TempDir()
+			leafDir := filepath.Join(dir, "sub", "leaf")
+			if err := os.MkdirAll(leafDir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			writeFile(t, filepath.Join(dir, "go.mod"), "module example.org/nestedmod\n\ngo 1.24\n")
+			writeFile(t, filepath.Join(leafDir, "leaf.go"), "package leaf\nfunc Msg() string { return \"leaf\" }\n")
+			writeFile(t, filepath.Join(dir, "main.go"), "package main\nimport \"example.org/nestedmod/sub/leaf\"\nfunc main() { print(leaf.Msg()) }\n")
+
+			out := filepath.Join(dir, "appbin")
+			conf1 := NewDefaultConf(ModeBuild)
+			conf1.OutFile = out
+			if _, err := Build(Invocation{Args: []string{"."}, Dir: dir, Config: conf1, artifactOnly: true}); err != nil {
+				t.Fatalf("cold build failed: %v", err)
+			}
+			runAndCheckOutput(t, out, "cold", "leaf")
+
+			if tc.bypassA {
+				_ = os.Remove(out)
+			}
+
+			// Create nested sub/go.mod without any concurrent build activity.
+			// sub/leaf is now owned by a different module, so example.org/nestedmod/sub/leaf
+			// is no longer resolvable.
+			writeFile(t, filepath.Join(dir, "sub", "go.mod"), "module example.org/other\n\ngo 1.24\n")
+
+			preloadExeHits.Store(0)
+			appHits.Store(0)
+			conf2 := NewDefaultConf(ModeBuild)
+			conf2.OutFile = out
+			_, err := Build(Invocation{Args: []string{"."}, Dir: dir, Config: conf2, artifactOnly: true})
+			if err == nil {
+				t.Fatalf("%s: expected build error after adding nested sub/go.mod, but build succeeded (exeHits=%d appHits=%d)",
+					tc.name, preloadExeHits.Load(), appHits.Load())
+			}
+			if preloadExeHits.Load() != 0 || appHits.Load() != 0 {
+				t.Fatalf("%s: expected both Commit A and Commit B to miss, got exeHits=%d appHits=%d",
+					tc.name, preloadExeHits.Load(), appHits.Load())
+			}
+
+			// Confirm -a also fails for the same reason.
+			confForce := NewDefaultConf(ModeBuild)
+			confForce.OutFile = filepath.Join(t.TempDir(), "appbin-force")
+			confForce.ForceRebuild = true
+			if _, forceErr := Build(Invocation{Args: []string{"."}, Dir: dir, Config: confForce, artifactOnly: true}); forceErr == nil {
+				t.Fatalf("%s: expected -a build to fail after adding nested sub/go.mod", tc.name)
+			}
+		})
+	}
+}
+
+// TestPreLoadMidBuildEmbedFileAddedTracksActualEmbeds verifies that when a file
+// matching //go:embed is added after go list returns and gets compiled into the
+// binary, neither Commit A nor Commit B certifies an incomplete EmbedFiles set
+// that would miss subsequent edits to that file.
+func TestPreLoadMidBuildEmbedFileAddedTracksActualEmbeds(t *testing.T) {
+	if runtime.GOOS != "darwin" {
+		t.Skip("Darwin native executable pre-load cache")
+	}
+	for _, tc := range []struct {
+		name           string
+		hookBeforeSave bool
+	}{
+		{name: "after-go-list-before-save", hookBeforeSave: true},
+		{name: "before-capture", hookBeforeSave: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, _, preloadExeHits := isolatePreloadTestEnv(t)
+			t.Setenv("GOWORK", "off")
+
+			dir := t.TempDir()
+			dataDir := filepath.Join(dir, "data")
+			if err := os.MkdirAll(dataDir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			writeFile(t, filepath.Join(dir, "go.mod"), "module example.org/embedrace\n\ngo 1.24\n")
+			writeFile(t, filepath.Join(dataDir, "a.txt"), "A")
+			writeFile(t, filepath.Join(dir, "main.go"), `package main
+import (
+	"embed"
+	"sort"
+)
+//go:embed data/*.txt
+var fs embed.FS
+func main() {
+	entries, _ := fs.ReadDir("data")
+	var names []string
+	for _, e := range entries {
+		names = append(names, e.Name())
+	}
+	sort.Strings(names)
+	var out string
+	for _, n := range names {
+		b, _ := fs.ReadFile("data/" + n)
+		out += n + "=" + string(b) + ";"
+	}
+	print(out)
+}
+`)
+			bPath := filepath.Join(dataDir, "b.txt")
+			var added atomic.Bool
+			if tc.hookBeforeSave {
+				oldHook := preloadPkgGraphBeforeSaveHook
+				preloadPkgGraphBeforeSaveHook = func(prefix string) {
+					if oldHook != nil {
+						oldHook(prefix)
+					}
+					if prefix == "pkggraph" && added.CompareAndSwap(false, true) {
+						writeFile(t, bPath, "one")
+					}
+				}
+				t.Cleanup(func() { preloadPkgGraphBeforeSaveHook = oldHook })
+			} else {
+				oldHook := preloadExecutableBeforeCaptureHook
+				preloadExecutableBeforeCaptureHook = func() {
+					if oldHook != nil {
+						oldHook()
+					}
+					if added.CompareAndSwap(false, true) {
+						writeFile(t, bPath, "one")
+					}
+				}
+				t.Cleanup(func() { preloadExecutableBeforeCaptureHook = oldHook })
+			}
+
+			out := filepath.Join(dir, "appbin")
+			conf1 := NewDefaultConf(ModeBuild)
+			conf1.OutFile = out
+			if _, err := Build(Invocation{Args: []string{"."}, Dir: dir, Config: conf1, artifactOnly: true}); err != nil {
+				t.Fatalf("build 1 failed: %v", err)
+			}
+			if !added.Load() {
+				t.Fatal("expected mid-build embed hook to fire")
+			}
+			runAndCheckOutput(t, out, "build1", "a.txt=A;b.txt=one;")
+
+			// Edit ONLY data/b.txt content from "one" -> "two". Directory entries
+			// of data/ do not change; build 2 must NOT reuse the stale binary.
+			writeFile(t, bPath, "two")
+			preloadExeHits.Store(0)
+			conf2 := NewDefaultConf(ModeBuild)
+			conf2.OutFile = out
+			if _, err := Build(Invocation{Args: []string{"."}, Dir: dir, Config: conf2, artifactOnly: true}); err != nil {
+				t.Fatalf("build 2 failed: %v", err)
+			}
+			if preloadExeHits.Load() != 0 {
+				t.Fatalf("build 2: expected preload miss after editing mid-build embedded file, got %d", preloadExeHits.Load())
+			}
+			runAndCheckOutput(t, out, "build2", "a.txt=A;b.txt=two;")
+
+			// Subsequent clean warm build should now hit Commit A cleanly.
+			preloadExeHits.Store(0)
+			conf3 := NewDefaultConf(ModeBuild)
+			conf3.OutFile = out
+			if _, err := Build(Invocation{Args: []string{"."}, Dir: dir, Config: conf3, artifactOnly: true}); err != nil {
+				t.Fatalf("build 3 failed: %v", err)
+			}
+			if preloadExeHits.Load() != 1 {
+				t.Fatalf("build 3: expected preload hit after clean rebuild, got %d", preloadExeHits.Load())
+			}
+			runAndCheckOutput(t, out, "build3", "a.txt=A;b.txt=two;")
+		})
+	}
+}
