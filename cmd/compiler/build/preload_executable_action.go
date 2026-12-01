@@ -15,6 +15,7 @@ import (
 	"io"
 	"io/fs"
 	"os"
+	"path"
 	"path/filepath"
 	"runtime"
 	"slices"
@@ -30,7 +31,7 @@ import (
 	"golang.org/x/mod/modfile"
 )
 
-const preloadExecutableReceiptVersion = 4
+const preloadExecutableReceiptVersion = 5
 
 // preloadExecutableHitHook is an optional test hook invoked when a build
 // reuses an existing executable before package loading or LLVM initialization.
@@ -54,11 +55,12 @@ type preloadExternLink struct {
 // exact bytes read during the certifying build, including IgnoredFiles so
 // build-tag edits that preserve file size and mtime still invalidate.
 type preloadExecutableReceipt struct {
-	Version       int                 `json:"version"`
-	InvocationKey string              `json:"invocation_key"`
-	Action        string              `json:"action"`
-	OutputPath    string              `json:"output_path"`
-	OutputHash    string              `json:"output_hash"`
+	Version           int                 `json:"version"`
+	InvocationKey     string              `json:"invocation_key"`
+	Action            string              `json:"action"`
+	OutputPath        string              `json:"output_path"`
+	ExcludeOutputPath string              `json:"exclude_output_path,omitempty"`
+	OutputHash        string              `json:"output_hash"`
 	OutputMode    os.FileMode         `json:"output_mode"`
 	DriverJob     string              `json:"driver_job"`
 	Args          []string            `json:"args"`
@@ -73,10 +75,11 @@ type preloadExecutableReceipt struct {
 }
 
 type preloadExecutableState struct {
-	path          string
-	invocationKey string
-	outputPath    string
-	localRoot     string
+	path              string
+	invocationKey     string
+	outputPath        string
+	excludeOutputPath string
+	localRoot         string
 	externLinks   []preloadExternLink
 	localFiles    []preloadFileHash
 	externalFiles []preloadFileHash
@@ -440,15 +443,54 @@ func recordGoWorkMemberModules(h io.Writer, workPath string, overlay map[string]
 		}
 	}
 	sort.Strings(members)
+	modPaths := make([]string, 0, len(members))
 	for _, dir := range members {
 		goMod := filepath.Join(dir, "go.mod")
+		var modData []byte
+		if overlay != nil {
+			if ov, ok := overlay[goMod]; ok {
+				modData = ov
+			}
+		}
+		if modData == nil {
+			var readErr error
+			modData, readErr = os.ReadFile(goMod)
+			if readErr != nil {
+				return false
+			}
+		}
+		mp := modfile.ModulePath(modData)
+		if mp == "" {
+			return false
+		}
+		modPaths = append(modPaths, mp)
 		fmt.Fprintf(h, "workmember=%s\x00", dir)
 		recordEffectiveGoMod(h, dir, goMod, overlay)
 		recordSiblingFileHash(h, "workmodsum", goMod, "go.sum", overlay)
 		recordSiblingDirExists(h, "workmodvendor", goMod, "vendor")
 		recordSiblingFileHash(h, "workmodvendormodules", goMod, filepath.Join("vendor", "modules.txt"), overlay)
 	}
+	// When two go.work use members have overlapping module paths (e.g.
+	// example.org/root and example.org/root/sub), adding a package in an
+	// unused member can introduce an ambiguous import without touching any
+	// go.mod or go.work file. Fall back to go list in this case.
+	if hasOverlappingModulePaths(modPaths) {
+		return false
+	}
 	return true
+}
+
+func hasOverlappingModulePaths(modPaths []string) bool {
+	for i := 0; i < len(modPaths); i++ {
+		a := modPaths[i]
+		for j := i + 1; j < len(modPaths); j++ {
+			b := modPaths[j]
+			if a == b || strings.HasPrefix(b, a+"/") || strings.HasPrefix(a, b+"/") {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func isGoBuildCandidateFile(name string) bool {
@@ -622,7 +664,7 @@ func tryPreLoadExecutableHit(c *context, invKey string, scanCache *preloadScanCa
 	}
 
 	fsWorkers := preloadFSWorkers(c.buildConf.parallelism())
-	excludeDir, excludeName := preloadOutputExclusionSlices(r.OutputPath, r.LocalFiles, r.ExternalFiles)
+	excludeDir, excludeName := preloadOutputExclusionSlices(r.ExcludeOutputPath, r.LocalFiles, r.ExternalFiles)
 
 	// Tier 1: verify workspace/local dirs and files first so any local edit
 	// aborts in a couple of milliseconds without touching GOROOT/GOMODCACHE.
@@ -1269,7 +1311,11 @@ func (c *context) capturePreLoadExecutable(invKey, outputPath string, altPkgs []
 	for d := range dirSet {
 		dirs = append(dirs, d)
 	}
-	excludeDir, excludeName := preloadOutputExclusion(outputPath, watchedFiles)
+	excludeOut := outputPath
+	if outputPathMayAffectPackageInputs(outputPath, allPkgs) {
+		excludeOut = ""
+	}
+	excludeDir, excludeName := preloadOutputExclusion(excludeOut, watchedFiles)
 	var preStats map[string]depfileDirStat
 	if scanCache != nil {
 		preStats = make(map[string]depfileDirStat, len(dirs))
@@ -1313,10 +1359,11 @@ func (c *context) capturePreLoadExecutable(invKey, outputPath string, altPkgs []
 	localDirs, externalDirs := partitionWatchedDirs(mergedDirs, localRoot)
 
 	return &preloadExecutableState{
-		path:          preloadExecutableReceiptPath(c.ensureCacheManager().root, invKey),
-		invocationKey: invKey,
-		outputPath:    outputPath,
-		localRoot:     localRoot,
+		path:              preloadExecutableReceiptPath(c.ensureCacheManager().root, invKey),
+		invocationKey:     invKey,
+		outputPath:        outputPath,
+		excludeOutputPath: excludeOut,
+		localRoot:         localRoot,
 		externLinks:   externLinks,
 		localFiles:    localFiles,
 		externalFiles: externalFiles,
@@ -1432,7 +1479,7 @@ func (s *preloadExecutableState) verifyUnchangedOnDisk(workers int) bool {
 		return false
 	}
 	fsWorkers := preloadFSWorkers(workers)
-	excludeDir, excludeName := preloadOutputExclusionSlices(s.outputPath, s.localFiles, s.externalFiles)
+	excludeDir, excludeName := preloadOutputExclusionSlices(s.excludeOutputPath, s.localFiles, s.externalFiles)
 	// Always verify fresh against disk (cache == nil) to detect any mid-build
 	// mutation before publishing the preload receipt.
 	if !verifyWatchedDirsWithCache(s.localDirs, excludeDir, excludeName, fsWorkers, nil) {
@@ -1698,12 +1745,13 @@ func verifyPackageEmbedFiles(p *packages.Package, sd *sourceDigests, overlay map
 }
 
 // recordActualEmbedFiles checks the concrete files and bytes loaded by
-// goembed.LoadDirectives during codegen against go list's p.EmbedFiles and
-// sourceDigests. Any file embedded into the binary that was absent from
-// p.EmbedFiles (or whose bytes diverged) marks the build mutated so neither
-// package/executable caches nor preload receipts can certify incomplete inputs.
+// goembed.LoadDirectives during codegen bidirectionally against go list's
+// p.EmbedFiles and sourceDigests. Both newly added files absent from
+// p.EmbedFiles and previously discovered files omitted from actual codegen
+// (e.g. deleted before codegen) mark the build mutated so neither lower-layer
+// package/executable caches nor preload receipts can certify mismatched inputs.
 func (c *context) recordActualEmbedFiles(p *packages.Package, altPkg *packages.Cached, embedMap goembed.VarMap) {
-	if c == nil || len(embedMap) == 0 {
+	if c == nil {
 		return
 	}
 	known := make(map[string]bool)
@@ -1717,10 +1765,14 @@ func (c *context) recordActualEmbedFiles(p *packages.Package, altPkg *packages.C
 			known[filepath.Clean(f)] = true
 		}
 	}
+	if len(known) == 0 && len(embedMap) == 0 {
+		return
+	}
 	var overlay map[string][]byte
 	if c.buildConf != nil {
 		overlay = c.buildConf.Overlay
 	}
+	actual := make(map[string]bool, len(known))
 	for _, info := range embedMap {
 		dir := info.Dir
 		if dir == "" && p != nil {
@@ -1731,6 +1783,7 @@ func (c *context) recordActualEmbedFiles(p *packages.Package, altPkg *packages.C
 		}
 		for _, f := range info.Files {
 			absPath := filepath.Clean(filepath.Join(dir, filepath.FromSlash(f.Name)))
+			actual[absPath] = true
 			sum := digestBytes(f.Data)
 			if !known[absPath] {
 				c.preloadUncacheable.Store(true)
@@ -1749,4 +1802,80 @@ func (c *context) recordActualEmbedFiles(p *packages.Package, altPkg *packages.C
 			}
 		}
 	}
+	for expPath := range known {
+		if !actual[expPath] {
+			c.preloadUncacheable.Store(true)
+			c.sourceDigests.markMutated()
+			break
+		}
+	}
+}
+
+func embedPatternCanMatchPath(pattern, relSlash string) bool {
+	pat := strings.TrimPrefix(pattern, "all:")
+	if pat == "." {
+		return true
+	}
+	if matched, err := path.Match(pat, relSlash); err != nil || matched {
+		return true
+	}
+	for cur := path.Dir(relSlash); cur != "." && cur != "/" && cur != ""; cur = path.Dir(cur) {
+		if matched, err := path.Match(pat, cur); err != nil || matched {
+			return true
+		}
+	}
+	return false
+}
+
+// outputPathMayAffectPackageInputs reports whether writing an executable to
+// outputPath could become a build input (source candidate or //go:embed match)
+// on the next build. Such outputs must not be excluded from WatchedDirs.
+func outputPathMayAffectPackageInputs(outputPath string, pkgs []*packages.Package) bool {
+	if outputPath == "" || len(pkgs) == 0 {
+		return false
+	}
+	cleanOut := filepath.Clean(outputPath)
+	outDir := filepath.Dir(cleanOut)
+	outBase := filepath.Base(cleanOut)
+	for _, p := range pkgs {
+		if p == nil || p.Dir == "" {
+			continue
+		}
+		pkgDir := filepath.Clean(p.Dir)
+		if outDir == pkgDir && isGoBuildCandidateFile(outBase) {
+			return true
+		}
+		if len(p.EmbedPatterns) == 0 || !isUnderLocalRoot(cleanOut, pkgDir) {
+			continue
+		}
+		rel, err := filepath.Rel(pkgDir, cleanOut)
+		if err != nil {
+			return true
+		}
+		relSlash := filepath.ToSlash(rel)
+		relPatterns, ok := normalizePackageEmbedPatterns(pkgDir, p.EmbedPatterns)
+		if !ok {
+			return true
+		}
+		for _, pat := range relPatterns {
+			if embedPatternCanMatchPath(pat, relSlash) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func outputPathMayAffectPackageGraphInputs(outputPath string, roots []*packages.Package) bool {
+	if outputPath == "" || len(roots) == 0 {
+		return false
+	}
+	var all []*packages.Package
+	packages.Visit(roots, func(p *packages.Package) bool {
+		if p != nil {
+			all = append(all, p)
+		}
+		return true
+	}, nil)
+	return outputPathMayAffectPackageInputs(outputPath, all)
 }

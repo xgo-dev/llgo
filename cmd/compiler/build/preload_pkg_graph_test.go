@@ -697,3 +697,292 @@ func main() {
 		})
 	}
 }
+
+// TestPreLoadMidBuildEmbedFileDeletedNoArchivePoisoning verifies that when
+// go list discovers two //go:embed files and one is deleted before codegen
+// calls goembed.LoadDirectives, neither a normal single-module package nor a
+// multi-CGU sharded package publishes a poisoned archive/frontend/executable
+// cache under the stale two-file fingerprint.
+func TestPreLoadMidBuildEmbedFileDeletedNoArchivePoisoning(t *testing.T) {
+	if runtime.GOOS != "darwin" {
+		t.Skip("Darwin native executable pre-load cache")
+	}
+	for _, tc := range []struct {
+		name    string
+		sharded bool
+	}{
+		{name: "single-module", sharded: false},
+		{name: "sharded-cgu", sharded: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, _, preloadExeHits := isolatePreloadTestEnv(t)
+			t.Setenv("GOWORK", "off")
+
+			dir := t.TempDir()
+			libDir := filepath.Join(dir, "embpkg")
+			dataDir := filepath.Join(libDir, "data")
+			if err := os.MkdirAll(dataDir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			writeFile(t, filepath.Join(dir, "go.mod"), "module example.org/embeddel\n\ngo 1.24\n")
+			writeFile(t, filepath.Join(dataDir, "a.txt"), "A")
+			bPath := filepath.Join(dataDir, "b.txt")
+			writeFile(t, bPath, "B")
+
+			if tc.sharded {
+				for name, src := range buildLargePureGoMultiFileSource("embpkg", false) {
+					writeFile(t, filepath.Join(libDir, name), src)
+				}
+			}
+			writeFile(t, filepath.Join(libDir, "emb.go"), `package embpkg
+import "embed"
+
+//go:embed data/*.txt
+var fs embed.FS
+
+func Status() string {
+	if _, err := fs.ReadFile("data/b.txt"); err == nil {
+		return "present"
+	}
+	return "missing"
+}
+`)
+			mainSrc := "package main\nimport \"example.org/embeddel/embpkg\"\nfunc main() { print(embpkg.Status()) }\n"
+			if tc.sharded {
+				mainSrc = "package main\nimport \"example.org/embeddel/embpkg\"\nfunc main() { s, _, _ := embpkg.RunAll(); if s == -999999 { print(s) }; print(embpkg.Status()) }\n"
+			}
+			writeFile(t, filepath.Join(dir, "main.go"), mainSrc)
+
+			// Delete data/b.txt AFTER go list discovered both a.txt and b.txt
+			// (and after f.precomputeLocals hashed both into sourceDigests),
+			// right before codegen runs goembed.LoadDirectives.
+			var deleted atomic.Bool
+			oldHook := preloadExecutableBeforeCaptureHook
+			preloadExecutableBeforeCaptureHook = func() {
+				if oldHook != nil {
+					oldHook()
+				}
+				if deleted.CompareAndSwap(false, true) {
+					_ = os.Remove(bPath)
+				}
+			}
+			t.Cleanup(func() { preloadExecutableBeforeCaptureHook = oldHook })
+
+			out := filepath.Join(dir, "appbin")
+			tracePath := filepath.Join(t.TempDir(), "trace.json")
+			conf1 := NewDefaultConf(ModeBuild)
+			conf1.OutFile = out
+			if tc.sharded {
+				conf1.BuildParallelism = 4
+				conf1.BuildTrace = tracePath
+			}
+			if _, err := Build(Invocation{Args: []string{"."}, Dir: dir, Config: conf1, artifactOnly: true}); err != nil {
+				t.Fatalf("build 1 failed: %v", err)
+			}
+			if !deleted.Load() {
+				t.Fatal("expected mid-build embed delete hook to fire")
+			}
+			if tc.sharded {
+				shards := readTraceCGUShards(t, tracePath, "example.org/embeddel/embpkg")
+				if shards <= 1 {
+					t.Fatalf("expected sharded embpkg cgu_shards > 1, got %d", shards)
+				}
+			}
+			runAndCheckOutput(t, out, "build1", "missing")
+
+			// Restore data/b.txt identically to its original bytes.
+			// Next normal warm build must NOT reuse a poisoned archive/executable
+			// and must match -a ("present").
+			writeFile(t, bPath, "B")
+			preloadExeHits.Store(0)
+			conf2 := NewDefaultConf(ModeBuild)
+			conf2.OutFile = out
+			if tc.sharded {
+				conf2.BuildParallelism = 4
+			}
+			if _, err := Build(Invocation{Args: []string{"."}, Dir: dir, Config: conf2, artifactOnly: true}); err != nil {
+				t.Fatalf("build 2 failed: %v", err)
+			}
+			if preloadExeHits.Load() != 0 {
+				t.Fatalf("build 2: expected preload miss, got %d", preloadExeHits.Load())
+			}
+			runAndCheckOutput(t, out, "build2", "present")
+
+			outForce := filepath.Join(t.TempDir(), "appbin-force")
+			confForce := NewDefaultConf(ModeBuild)
+			confForce.OutFile = outForce
+			confForce.ForceRebuild = true
+			if _, err := Build(Invocation{Args: []string{"."}, Dir: dir, Config: confForce, artifactOnly: true}); err != nil {
+				t.Fatalf("-a build failed: %v", err)
+			}
+			runAndCheckOutput(t, outForce, "force", "present")
+		})
+	}
+}
+
+// TestPreLoadGoWorkOverlappingModulePathsAmbiguousImportAAndB verifies that
+// when two go.work use members have overlapping module paths (example.org/root
+// and example.org/root/sub), adding a conflicting package in the second member
+// without modifying go.work or go.mod causes both A+B and standalone B to fall
+// back and report the same ambiguous import error as -a.
+func TestPreLoadGoWorkOverlappingModulePathsAmbiguousImportAAndB(t *testing.T) {
+	if runtime.GOOS != "darwin" {
+		t.Skip("Darwin native executable pre-load cache")
+	}
+	for _, tc := range []struct {
+		name    string
+		bypassA bool
+	}{
+		{name: "A+B", bypassA: false},
+		{name: "B-only", bypassA: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, _, preloadExeHits := isolatePreloadTestEnv(t)
+			appHits, _ := installPkgGraphHitCounter(t)
+
+			wsDir := t.TempDir()
+			rootMod := filepath.Join(wsDir, "root")
+			subMod := filepath.Join(wsDir, "sub")
+			rootDep := filepath.Join(rootMod, "sub", "dep")
+			rootApp := filepath.Join(rootMod, "app")
+			for _, d := range []string{rootDep, rootApp, subMod} {
+				if err := os.MkdirAll(d, 0o755); err != nil {
+					t.Fatal(err)
+				}
+			}
+			workPath := filepath.Join(wsDir, "go.work")
+			writeFile(t, workPath, "go 1.24\n\nuse (\n\t./root\n\t./sub\n)\n")
+			writeFile(t, filepath.Join(rootMod, "go.mod"), "module example.org/root\n\ngo 1.24\n")
+			writeFile(t, filepath.Join(subMod, "go.mod"), "module example.org/root/sub\n\ngo 1.24\n")
+			writeFile(t, filepath.Join(rootDep, "dep.go"), "package dep\nfunc Msg() string { return \"old\" }\n")
+			writeFile(t, filepath.Join(rootApp, "main.go"), "package main\nimport \"example.org/root/sub/dep\"\nfunc main() { print(dep.Msg()) }\n")
+
+			t.Setenv("GOWORK", workPath)
+			out := filepath.Join(rootApp, "appbin")
+			conf1 := NewDefaultConf(ModeBuild)
+			conf1.OutFile = out
+			if _, err := Build(Invocation{Args: []string{"."}, Dir: rootApp, Config: conf1, artifactOnly: true}); err != nil {
+				t.Fatalf("build 1 failed: %v", err)
+			}
+			runAndCheckOutput(t, out, "build1", "old")
+
+			if tc.bypassA {
+				_ = os.Remove(out)
+			}
+
+			// Create conflicting package in ./sub/dep without changing go.work or either go.mod.
+			subDep := filepath.Join(subMod, "dep")
+			if err := os.MkdirAll(subDep, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			writeFile(t, filepath.Join(subDep, "dep.go"), "package dep\nfunc Msg() string { return \"dup\" }\n")
+
+			preloadExeHits.Store(0)
+			appHits.Store(0)
+			conf2 := NewDefaultConf(ModeBuild)
+			conf2.OutFile = out
+			_, err := Build(Invocation{Args: []string{"."}, Dir: rootApp, Config: conf2, artifactOnly: true})
+			if err == nil {
+				t.Fatalf("%s: expected ambiguous import error, got nil (exeHits=%d appHits=%d)",
+					tc.name, preloadExeHits.Load(), appHits.Load())
+			}
+			if preloadExeHits.Load() != 0 || appHits.Load() != 0 {
+				t.Fatalf("%s: expected zero preload/pkggraph hits, got exe=%d app=%d",
+					tc.name, preloadExeHits.Load(), appHits.Load())
+			}
+
+			// Confirm -a also fails with ambiguous import.
+			confForce := NewDefaultConf(ModeBuild)
+			confForce.OutFile = filepath.Join(t.TempDir(), "appbin-force")
+			confForce.ForceRebuild = true
+			if _, forceErr := Build(Invocation{Args: []string{"."}, Dir: rootApp, Config: confForce, artifactOnly: true}); forceErr == nil {
+				t.Fatalf("%s: expected -a build to fail with ambiguous import", tc.name)
+			}
+		})
+	}
+}
+
+// TestPreLoadOutputMatchingEmbedPatternNotExcludedAAndB verifies that when -o
+// targets a path matching //go:embed (e.g. -o assets/app.bin with
+// //go:embed assets/*.bin), Commit A and Commit B do not exclude the output
+// file from WatchedDirs, so the second build embeds the first build's binary
+// and outputs "present" matching -a.
+func TestPreLoadOutputMatchingEmbedPatternNotExcludedAAndB(t *testing.T) {
+	if runtime.GOOS != "darwin" {
+		t.Skip("Darwin native executable pre-load cache")
+	}
+	for _, tc := range []struct {
+		name    string
+		bypassA bool
+	}{
+		{name: "A+B", bypassA: false},
+		{name: "B-only", bypassA: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, _, preloadExeHits := isolatePreloadTestEnv(t)
+			appHits, _ := installPkgGraphHitCounter(t)
+			t.Setenv("GOWORK", "off")
+
+			dir := t.TempDir()
+			assetsDir := filepath.Join(dir, "assets")
+			if err := os.MkdirAll(assetsDir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			writeFile(t, filepath.Join(dir, "go.mod"), "module example.org/embedout\n\ngo 1.24\n")
+			writeFile(t, filepath.Join(assetsDir, "init.bin"), "init")
+			mainPath := filepath.Join(dir, "main.go")
+			mainSrc := `package main
+import "embed"
+
+//go:embed assets/*.bin
+var fs embed.FS
+
+func main() {
+	if _, err := fs.ReadFile("assets/app.bin"); err == nil {
+		print("present")
+		return
+	}
+	print("absent")
+}
+`
+			writeFile(t, mainPath, mainSrc)
+
+			out := filepath.Join(assetsDir, "app.bin")
+			conf1 := NewDefaultConf(ModeBuild)
+			conf1.OutFile = out
+			if _, err := Build(Invocation{Args: []string{"."}, Dir: dir, Config: conf1, artifactOnly: true}); err != nil {
+				t.Fatalf("build 1 failed: %v", err)
+			}
+			runAndCheckOutput(t, out, "build1", "absent")
+
+			if tc.bypassA {
+				// Edit comment in main.go so Commit A misses on source hash
+				// while Commit B would otherwise allow body edits.
+				writeFile(t, mainPath, mainSrc+"\n// body comment\n")
+			}
+
+			// Build 2: assets/app.bin now exists on disk and matches assets/*.bin.
+			preloadExeHits.Store(0)
+			appHits.Store(0)
+			conf2 := NewDefaultConf(ModeBuild)
+			conf2.OutFile = out
+			if _, err := Build(Invocation{Args: []string{"."}, Dir: dir, Config: conf2, artifactOnly: true}); err != nil {
+				t.Fatalf("build 2 failed: %v", err)
+			}
+			if preloadExeHits.Load() != 0 || appHits.Load() != 0 {
+				t.Fatalf("%s: expected Commit A and Commit B to miss when -o matches //go:embed, got exe=%d app=%d",
+					tc.name, preloadExeHits.Load(), appHits.Load())
+			}
+			runAndCheckOutput(t, out, "build2", "present")
+
+			// Verify -a agrees ("present").
+			confForce := NewDefaultConf(ModeBuild)
+			confForce.OutFile = out
+			confForce.ForceRebuild = true
+			if _, err := Build(Invocation{Args: []string{"."}, Dir: dir, Config: confForce, artifactOnly: true}); err != nil {
+				t.Fatalf("-a build failed: %v", err)
+			}
+			runAndCheckOutput(t, out, "force", "present")
+		})
+	}
+}

@@ -447,11 +447,12 @@ func (a *executableAction) writePreloadReceipt(r *executableReceipt) {
 		return
 	}
 	pr := preloadExecutableReceipt{
-		Version:       preloadExecutableReceiptVersion,
-		InvocationKey: a.preload.invocationKey,
-		Action:        r.Action,
-		OutputPath:    a.output,
-		OutputHash:    r.OutputHash,
+		Version:           preloadExecutableReceiptVersion,
+		InvocationKey:     a.preload.invocationKey,
+		Action:            r.Action,
+		OutputPath:        a.output,
+		ExcludeOutputPath: a.preload.excludeOutputPath,
+		OutputHash:        r.OutputHash,
 		OutputMode:    r.OutputMode,
 		DriverJob:     r.DriverJob,
 		Args:          r.Args,

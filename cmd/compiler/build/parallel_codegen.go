@@ -259,11 +259,13 @@ func (ctx *context) executeIsolatedPackageSharded(task *packageBuildTask, verbos
 	if err != nil {
 		return false, fmt.Errorf("load go:embed directives for %s failed: %w", pkgPath, err)
 	}
-	ctx.recordActualEmbedFiles(aPkg.Package, aPkg.AltPkg, embedMap)
+	ctx.recordActualEmbedFiles(aPkg.Package, nil, embedMap)
 
 	wantActionCache := false
-	if dir, _ := ctx.nativeArchiveActionDir(task); dir != "" {
-		wantActionCache = true
+	if !ctx.sourceDigests.mutated() {
+		if dir, _ := ctx.nativeArchiveActionDir(task); dir != "" {
+			wantActionCache = true
+		}
 	}
 
 	states := make([]cguShardState, shards)

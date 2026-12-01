@@ -14,9 +14,10 @@ func TestPreloadExecutableReceiptBinaryCodec(t *testing.T) {
 	want := preloadExecutableReceipt{
 		Version:       preloadExecutableReceiptVersion,
 		InvocationKey: "inv-key-123",
-		Action:        "act-hash-456",
-		OutputPath:    "/tmp/out/app",
-		OutputHash:    "deadbeef",
+		Action:            "act-hash-456",
+		OutputPath:        "/tmp/out/app",
+		ExcludeOutputPath: "/tmp/out/app",
+		OutputHash:        "deadbeef",
 		OutputMode:    0o755,
 		DriverJob:     "job-789",
 		Args:          []string{"-o", "/tmp/out/app", "/tmp/a.o"},

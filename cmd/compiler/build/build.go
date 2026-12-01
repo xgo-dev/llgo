@@ -1135,6 +1135,9 @@ func buildInvocation(inv Invocation, plan *initialBuildPlan) (result []Package, 
 			patchHints = typeLoader.patchImports
 		}
 		excludeOut := plannedExecutableOutputPath(dir, conf, initial, &export)
+		if excludeOut != "" && outputPathMayAffectPackageGraphInputs(excludeOut, initial) {
+			excludeOut = ""
+		}
 		saveCachedPkgGraph(discovery, cfg, sourceGo, llgoFiles, "pkggraph", appGraphKey, initial, patchHints, excludeOut, true)
 	}
 	if conf.AllowNoBody {
@@ -4023,7 +4026,9 @@ func preparePackageModule(ctx *context, aPkg *aPackage, verbose bool) ([]string,
 	if err != nil {
 		return nil, fmt.Errorf("load go:embed directives for %s failed: %w", pkgPath, err)
 	}
-	ctx.recordActualEmbedFiles(aPkg.Package, aPkg.AltPkg, embedMap)
+	if !aPkg.CacheHit {
+		ctx.recordActualEmbedFiles(aPkg.Package, aPkg.AltPkg, embedMap)
+	}
 	options := ctx.frontendOptions
 	options.DeclarationsOnly = aPkg.frontendOpaque != nil
 	// Hosted //export entries use final-link wrappers to register foreign caller threads

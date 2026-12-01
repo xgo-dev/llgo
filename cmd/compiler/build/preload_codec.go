@@ -357,6 +357,7 @@ func marshalPreloadExecutableReceipt(rec *preloadExecutableReceipt) []byte {
 	w.uvarint(uint64(rec.Version))
 	w.str(rec.InvocationKey)
 	w.str(rec.OutputPath)
+	w.str(rec.ExcludeOutputPath)
 	w.str(rec.Action)
 	w.str(rec.OutputHash)
 	w.uvarint(uint64(rec.OutputMode))
@@ -411,6 +412,9 @@ func unmarshalPreloadExecutableReceipt(raw []byte, rec *preloadExecutableReceipt
 		return err
 	}
 	if rec.OutputPath, err = r.str(); err != nil {
+		return err
+	}
+	if rec.ExcludeOutputPath, err = r.str(); err != nil {
 		return err
 	}
 	if rec.Action, err = r.str(); err != nil {
