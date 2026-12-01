@@ -128,6 +128,20 @@ func TestSIMDMapKeyComparability(t *testing.T) {
 	reflect.MapOf(key, reflect.TypeFor[int]())
 }
 
+func TestSIMDReflectMapNilElem(t *testing.T) {
+	for _, key := range []reflect.Type{reflect.TypeFor[[]int](), reflect.TypeFor[archsimd.Int32x4]()} {
+		t.Run(key.String(), func(t *testing.T) {
+			defer func() {
+				got := recover()
+				if _, ok := got.(runtime.Error); !ok {
+					t.Fatalf("MapOf panic = %T (%v), want runtime.Error", got, got)
+				}
+			}()
+			reflect.MapOf(key, nil)
+		})
+	}
+}
+
 func TestSIMDReflectMapValues(t *testing.T) {
 	// Construct the element type at run time to exercise reflect's bucket layout.
 	elem := reflect.StructOf([]reflect.StructField{

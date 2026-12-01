@@ -1542,13 +1542,13 @@ func funcStr(ft *funcType) string {
 // not implement Go's == operator), MapOf panics.
 func MapOf(key, elem Type) Type {
 	ktyp := key.common()
+	publicElem := elem.common()
 	if ktyp.Equal == nil {
 		panic("reflect.MapOf: invalid key type " + stringFor(ktyp))
 	}
 	if key.Align() > abi.MapMaxInlineAlign {
 		panic("reflect.MapOf: vector storage is not supported in map key; use an array of scalars or a pointer")
 	}
-	publicElem := elem.common()
 	etyp := physicalType(publicElem)
 
 	// Look in cache.
