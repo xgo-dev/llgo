@@ -39,9 +39,9 @@ jobs:
     # Individual Go test packages retain their existing timeout limits.
     # Native PCLN integration can relink each fixture; retain room for the
     # serial coverage suites and their upload on a cold Linux cache.
-    # macOS and Windows have hit the 90-minute limit late in the job.
-    # Allow additional time for symbol checks, uploads, and cleanup.
-    timeout-minutes: ${{ (matrix.os == 'macos-latest' || matrix.windows_abi != '') && 120 || 90 }}
+    # macOS has hit 120 minutes during embedded tests on a cold runner.
+    # Reserve time for those tests, symbol checks, uploads, and cleanup.
+    timeout-minutes: ${{ matrix.os == 'macos-latest' && 150 || matrix.windows_abi != '' && 120 || 90 }}
     strategy:
       fail-fast: false
       matrix:

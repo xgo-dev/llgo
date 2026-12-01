@@ -101,6 +101,7 @@ func planPackage(pkg *packages.Package, library *types.Package, decodeSupported 
 	info := pkg.TypesInfo
 	accepted := make(map[*ast.Ident]bool)
 	var known typeutil.Map
+	decodeEligibility := make(map[*shape]bool)
 	for _, file := range pkg.Syntax {
 		ast.Inspect(file, func(n ast.Node) bool {
 			call, ok := n.(*ast.CallExpr)
@@ -129,7 +130,7 @@ func planPackage(pkg *packages.Package, library *types.Package, decodeSupported 
 			if input == nil || llssa.HasTypeParam(input) {
 				return true
 			}
-			if value := planShape(types.Default(input), &known); value != nil && (!decode || canDecode(value)) {
+			if value := planShape(types.Default(input), &known); value != nil && (!decode || canDecode(value, decodeEligibility)) {
 				plan.calls = append(plan.calls, callSite{call: call, shape: value, decode: decode})
 				accepted[id] = true
 			}

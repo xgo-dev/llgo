@@ -655,7 +655,7 @@ func (c *context) saveToCache(pkg *aPackage) error {
 
 	// If ArchiveFile is already set (from normalizeToArchive), copy it to cache
 	if pkg.ArchiveFile != "" {
-		if err := copyFileAtomic(pkg.ArchiveFile, paths.Archive); err != nil {
+		if err := copyCacheArchive(pkg.ArchiveFile, paths.Archive); err != nil {
 			return err
 		}
 	} else if len(pkg.ObjFiles) > 0 {
@@ -713,6 +713,16 @@ func (c *context) saveToCache(pkg *aPackage) error {
 
 // copyFileAtomic copies src to dst using a temp file for atomicity.
 func copyFileAtomic(src, dst string) error {
+	return copyFileWithPublish(src, dst, replaceFile)
+}
+
+// Publish cache archives with a single rename. If another compiler holds the
+// destination open, leave it in place and let this build use its staged archive.
+func copyCacheArchive(src, dst string) error {
+	return copyFileWithPublish(src, dst, os.Rename)
+}
+
+func copyFileWithPublish(src, dst string, publish func(string, string) error) error {
 	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
 		return err
 	}
@@ -757,7 +767,7 @@ func copyFileAtomic(src, dst string) error {
 		return err
 	}
 
-	if err := replaceFile(tmpName, dst); err != nil {
+	if err := publish(tmpName, dst); err != nil {
 		return err
 	}
 

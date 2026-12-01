@@ -2,6 +2,7 @@ package build
 
 import (
 	"go/token"
+	"go/types"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -51,6 +52,10 @@ func Write() {}
 		{name: "enumeration", body: "println(len(syscall.Environ()))"},
 		{name: "startup getter", body: "syscall.Write()", extra: `func init() { println(Getenv("PWD")) }`},
 		{name: "cwd", body: "println(syscall.Getwd())"},
+		{name: "finalizer reads environment", body: `runtime.SetFinalizer(new(int), func(*int) { println(syscall.Getenv("KEY")) })`},
+		{name: "finalizer reads path", body: `runtime.SetFinalizer(new(int), func(*int) { println(syscall.Getwd()) })`},
+		{name: "finalizer without a reader", body: `runtime.SetFinalizer(new(int), func(*int) {})`, wantDrop: true},
+		{name: "opaque finalizer", body: `runtime.SetFinalizer(new(int), callback)`},
 		{name: "assembly observer", body: "syscall.Write()", symbol: "syscall.envs"},
 		{name: "index observer", body: "syscall.Write()", symbol: "syscall.llgoEnvironmentSlots"},
 		{name: "linked getter", body: "syscall.Write()", symbol: "syscall.Getenv"},
@@ -60,7 +65,14 @@ func Write() {}
 		t.Run(tc.name, func(t *testing.T) {
 			prog := ssa.NewProgram(token.NewFileSet(), ssa.SanityCheckFunctions|ssa.GlobalDebug)
 			p := buildFormatTestPackage(t, prog, "syscall", source+tc.extra, nil)
-			entry := buildFormatTestPackage(t, prog, "main", "package main\nimport \"syscall\"\nfunc main() {"+tc.body+"}", p.Pkg)
+			runtimePkg := buildFormatTestPackage(t, prog, "runtime", "package runtime\nfunc SetFinalizer(any, any) {}", nil)
+			imports := codecInitTestImporter{"runtime": runtimePkg.Pkg, "syscall": p.Pkg}
+			main := checkFormatTestPackage(t, prog.Fset, "main", `package main
+import ("runtime"; "syscall")
+var callback = func(*int) {}
+func main() {`+tc.body+`}
+`, types.Config{Importer: imports, DisableUnusedImportCheck: true})
+			entry := prog.CreatePackage(main.Types, main.Syntax, main.TypesInfo, true)
 			prog.Build()
 			backend := llssa.NewProgram(&llssa.Target{GOOS: "wasip1", GOARCH: "wasm", WasmReflectBridges: tc.mayReflect})
 			defer backend.Dispose()

@@ -6,35 +6,42 @@ import (
 	"golang.org/x/tools/go/ssa"
 )
 
-// SetFinalizer invokes the callback outside the SSA call graph. Include exact
-// callback edges in the proof. An indirect registration or a callback whose
-// target we cannot identify prevents link-time omission of initializers.
-func initializerReachability(roots []*ssa.Function) *rta.Result {
-	return initializerReachabilityWithGraph(roots, false)
-}
-
-func initializerReachabilityWithGraph(roots []*ssa.Function, wantGraph bool) *rta.Result {
+// Finalizers and cleanups run outside the SSA call graph. Return their roots
+// for callers checking paths in the graph. Unknown registrations prevent
+// link-time omission of initializers.
+func initializerReachability(roots []*ssa.Function, wantGraph bool) (*rta.Result, []*ssa.Function) {
+	if len(roots) == 0 {
+		return nil, nil
+	}
 	for _, root := range roots {
 		if registersInitializerCallback(root) {
-			return nil
+			return nil, nil
 		}
 	}
-	seen := make(map[*ssa.Function]bool)
+	roots = roots[:len(roots):len(roots)]
+	var rootSet, seen map[*ssa.Function]bool
 	for {
 		result := rta.Analyze(roots, wantGraph)
 		hasRegistration := false
 		for fn, info := range result.Reachable {
 			if registersInitializerCallback(fn) {
 				if info.AddrTaken {
-					return nil
+					return nil, nil
 				}
 				hasRegistration = true
 			}
 		}
 		if !hasRegistration {
-			return result
+			return result, roots
 		}
-		var callbacks []*ssa.Function
+		if rootSet == nil {
+			rootSet = make(map[*ssa.Function]bool, len(roots))
+			for _, root := range roots {
+				rootSet[root] = true
+			}
+			seen = make(map[*ssa.Function]bool)
+		}
+		var reanalyze bool
 		for fn := range result.Reachable {
 			if seen[fn] {
 				continue
@@ -48,22 +55,32 @@ func initializerReachabilityWithGraph(roots []*ssa.Function, wantGraph bool) *rt
 					}
 					common := call.Common()
 					if len(common.Args) < 2 {
-						return nil
+						return nil, nil
 					}
 					target, known := initializerCallback(common.Args[1])
 					if !known {
-						return nil
+						return nil, nil
 					}
-					if _, reachable := result.Reachable[target]; target != nil && !reachable {
-						callbacks = append(callbacks, target)
+					if target == nil || rootSet[target] {
+						continue
+					}
+					rootSet[target] = true
+					roots = append(roots, target)
+					if _, reachable := result.Reachable[target]; !reachable {
+						reanalyze = true
 					}
 				}
 			}
 		}
-		if len(callbacks) == 0 {
-			return result
+		if !reanalyze {
+			if result.CallGraph != nil {
+				// A callback without call edges may have no graph node yet.
+				for _, root := range roots {
+					result.CallGraph.CreateNode(root)
+				}
+			}
+			return result, roots
 		}
-		roots = append(roots[:len(roots):len(roots)], callbacks...)
 	}
 }
 
