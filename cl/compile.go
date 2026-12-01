@@ -62,6 +62,9 @@ var (
 
 // Options contains frontend behavior for one package compilation.
 type Options struct {
+	// GuardedInitializers emits weak defaults for selected package variables.
+	// The final link can override a default after proving the variable unused.
+	GuardedInitializers map[*ssa.BasicBlock][]OptionalInitializer
 	// EscapeAnalysis contains immutable storage decisions prepared before
 	// backend workers. Direct API callers may omit it to analyze their input.
 	EscapeAnalysis *goescape.Result
@@ -198,6 +201,7 @@ type context struct {
 	loaded               map[*types.Package]*pkgInfo // loaded packages
 	bvals                map[ssa.Value]llssa.Expr    // block values
 	concatPlans          stringConcatPlans
+	reflectTypeFactories map[*ssa.Call]*ssa.Function
 	methodNilDerefChecks map[*ssa.UnOp]none
 	recvNilDerefChecks   map[*ssa.UnOp]token.Pos
 	nilCheckBlock        *ssa.BasicBlock
@@ -1435,7 +1439,16 @@ func (p *context) compileBlock(b llssa.Builder, block *ssa.BasicBlock, n int, do
 	isCgoCfunc := isCgoCfunc(fnName)
 	isCgoC2 := isCgoC2func(fnName)
 	isCgoCmacro := isCgoCmacro(fnName)
+	initializers := p.options.GuardedInitializers[block]
+	var initEnd llssa.BasicBlock
 	for i, instr := range instrs {
+		if len(initializers) != 0 && instr == initializers[0].First {
+			body := fn.MakeBlock()
+			initEnd = fn.MakeBlock()
+			guard := DefineInitializerGuard(pkg, InitializerGuardName(initializers[0].Global), true)
+			b.If(b.Load(guard.Expr), body, initEnd)
+			b.SetBlockEx(body, llssa.AtEnd, false)
+		}
 		if p.isCooperativeSafepoint(instr) {
 			p.emitCooperativeSafepoint(b)
 		}
@@ -1485,6 +1498,11 @@ func (p *context) compileBlock(b llssa.Builder, block *ssa.BasicBlock, n int, do
 			}
 		} else {
 			p.compileInstr(b, instr)
+			if len(initializers) != 0 && instr == initializers[0].Store {
+				b.Jump(initEnd)
+				b.ContinueAt(initEnd)
+				initializers = initializers[1:]
+			}
 			// llgo.unreachable is an LLVM terminator. Go SSA still appends a
 			// synthetic Return for a direct tail call, so do not lower that
 			// Return into the already-terminated LLVM block. Restrict this to
@@ -1864,6 +1882,10 @@ func (p *context) compileInstrOrValue(b llssa.Builder, iv instrOrValue, asValue 
 	}
 	switch v := iv.(type) {
 	case *ssa.Call:
+		if concrete := p.directReflectTypeFactory(v); concrete != nil {
+			ret = p.emitDirectReflectTypeFactory(b, v, concrete)
+			break
+		}
 		if src := freshNilAppendSource(v); src != nil {
 			ret = b.AppendFreshSliceToNil(p.type_(v.Type(), llssa.GoDecl), p.compileValue(b, src))
 			break

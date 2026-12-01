@@ -31,8 +31,10 @@ func configureWasmRuntimeFree(ctx *context) {
 		conf.Goarch != "wasm" || conf.BuildMode != BuildModeExe || ctx.mode == ModeGen || conf.Coverage != nil ||
 		conf.OptLevel == optlevel.O0 || ctx.prog.Target().WasmProvider != "wasi" || conf.PCLNLoad.startsAtEntry() ||
 		conf.Target != "" && conf.Target != "wasi" || len(ctx.crossCompile.ExtraFiles) != 0 ||
-		ctx.frontendOptions.DebuggerFrames || needsWasmRuntimeScheduler(ctx) ||
-		os.Getenv("LDFLAGS") != "" || ctx.commands.lookup("LDFLAGS") != "" || conf.LinkOptions.ExternalLinkerFlags != "" {
+		ctx.frontendOptions.DebuggerFrames || needsWasmRuntimeScheduler(ctx) || conf.LinkOptions.ExternalLinker != "" {
+		return
+	}
+	if flags, err := ctx.userLinkerFlags(); err != nil || len(flags) != 0 {
 		return
 	}
 	linkname := func(fn *ssa.Function) string {

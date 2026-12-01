@@ -108,6 +108,29 @@ func TestStdlibAsmSourcePatchesApplyToGo127SDK(t *testing.T) {
 		}
 	})
 
+	t.Run("internal/runtime/gc/scan/linux/amd64/size_profile", func(t *testing.T) {
+		ctx := sourcePatchBuildContext{
+			goos:       "linux",
+			goarch:     "amd64",
+			goversion:  version,
+			targetTags: []string{"llgo", "llgo.size.native"},
+		}
+		changed, overlay, files, err := applySourcePatchForPkg(nil, nil, runtimeDir, goroot, "internal/runtime/gc/scan", ctx)
+		if err != nil || !changed {
+			t.Fatalf("size-profile gc/scan patch failed: changed=%v err=%v", changed, err)
+		}
+		srcDir := filepath.Join(goroot, "src", "internal", "runtime", "gc", "scan")
+		if len(files) != 1 || filepath.Base(files[0]) != "scan_size_amd64.go" {
+			t.Fatalf("size-profile gc/scan selected unexpected patch files: %v", files)
+		}
+		for _, name := range []string{"expand_amd64.s", "scan_amd64.s", "filter_amd64.s"} {
+			got := string(overlay[filepath.Join(srcDir, name)])
+			if got != "// replaced by LLGo source patch\n" {
+				t.Fatalf("%s was not replaced by size-profile source patch: got %q", name, got)
+			}
+		}
+	})
+
 	t.Run("internal/runtime/syscall/windows/go1.26_rejects_go1.27_sources", func(t *testing.T) {
 		ctx := sourcePatchBuildContext{goos: "windows", goarch: "amd64", goversion: "go1.26.7"}
 		if _, _, _, err := applySourcePatchForPkg(nil, nil, runtimeDir, goroot, "internal/runtime/syscall/windows", ctx); err == nil {

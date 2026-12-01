@@ -1,4 +1,4 @@
-//go:build amd64 && go1.26
+//go:build amd64 && go1.26 && !(llgo && linux && llgo.size.native)
 
 package scan
 
