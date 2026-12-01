@@ -516,6 +516,9 @@ func (p *context) compileGlobal(pkg llvmgen.Package, gbl *ssa.Global) {
 	if skip {
 		return
 	}
+	if define && p.options.DebugSymbols && p.options.CGUShard != nil && p.cguDefinesGlobals() && gbl.Pos().IsValid() && p.localityAllowsGlobalDebug(gbl) {
+		pkg.DIGlobal(g.Expr, gbl.Name(), p.fset.Position(gbl.Pos()))
+	}
 	if define && name == llvmgen.RuntimeGoroutineStackSizeVar {
 		p.prog.InitPthreadStackSize(g)
 		return

@@ -148,6 +148,16 @@ func (ctx *context) canShardIsolatedPackage(task *packageBuildTask) bool {
 	if _, hasC := aPkg.Imports["C"]; hasC {
 		return false
 	}
+	// Packages importing Python bindings record used Python symbols on each
+	// module and load them in AfterInit (shard 0's init). Keep them single-CGU
+	// so every Python symbol referenced in the package is loaded by init.
+	for _, imp := range aPkg.Imports {
+		if imp != nil && imp.Types != nil {
+			if impKind, _ := cl.PkgKindOf(imp.Types); impKind == cl.PkgPyModule {
+				return false
+			}
+		}
+	}
 	if flags, imports := collectGoCgoPragmas(aPkg.Syntax); len(flags)+len(imports) != 0 {
 		return false
 	}
@@ -162,14 +172,29 @@ func (ctx *context) canShardIsolatedPackage(task *packageBuildTask) bool {
 		return false
 	}
 	if ctx.prog != nil {
-		if ctx.prog.HasPackageExportsFor(pkgPath) || len(ctx.prog.PackageLocalitiesFor(aPkg.Types)) != 0 {
+		// Preloaded //export entries for package main are keyed by "main.<Func>"
+		// (llvmgen.PathOf(pkg.Types)), whereas library packages use pkgPath.
+		if ctx.prog.HasPackageExportsFor(pkgPath) {
 			return false
+		}
+		if aPkg.Types != nil {
+			if exportPath := llvmgen.PathOf(aPkg.Types); exportPath != pkgPath && ctx.prog.HasPackageExportsFor(exportPath) {
+				return false
+			}
+			if len(ctx.prog.PackageLocalitiesFor(aPkg.Types)) != 0 {
+				return false
+			}
 		}
 	}
 	return true
 }
 
-type cguShardResult struct {
+type cguShardState struct {
+	session     backendSession
+	shardCtx    *context
+	lpkg        llvmgen.Package
+	active      bool
+	bcDigest    string
 	buf         packageArchiveBuffer
 	hasBuf      bool
 	snap        *packageLinkSnapshot
@@ -177,11 +202,22 @@ type cguShardResult struct {
 	needPyInit  bool
 	pcln        objectPCLN
 	err         error
+}
 
-	// Retained only for shard 0 so the coordinator can emit __llgo_pcln.o
-	// without allocating an extra LLVMContext/TargetMachine.
-	session *backendSession
-	lpkg    llvmgen.Package
+func (s *cguShardState) disposeSession() {
+	if s.active {
+		s.session.prog.Dispose()
+		s.active = false
+		s.lpkg = nil
+		s.shardCtx = nil
+	}
+}
+
+func (s *cguShardState) disposeBuf() {
+	if s.hasBuf {
+		s.buf.buffer.Dispose()
+		s.hasBuf = false
+	}
 }
 
 // executeIsolatedPackageSharded attempts pre-llvmgen SSA-level CGU sharding
@@ -201,25 +237,13 @@ func (ctx *context) executeIsolatedPackageSharded(task *packageBuildTask, verbos
 	if extra <= 0 {
 		return false, nil
 	}
-	released := 0
-	defer func() {
-		if rem := extra - released; rem > 0 {
-			releaseCGUExtraSlots(ctx.codegenBudget, rem)
-		}
-	}()
+	defer releaseCGUExtraSlots(ctx.codegenBudget, extra)
 
-	targetShards := 1 + extra
-	if targetShards < plan.ShardCount {
-		plan = cl.PlanCGUShards(aPkg.SSA, ctx.conf.Fset, targetShards)
-		if plan == nil || plan.ShardCount <= 1 {
-			return false, nil
-		}
-	}
+	// Keep plan.ShardCount deterministic for a given package and -p so archive
+	// contents and native archive action keys do not depend on scheduler timing;
+	// bound concurrent shard execution to the acquired 1+extra slots.
 	shards := plan.ShardCount
-	if unused := targetShards - shards; unused > 0 {
-		releaseCGUExtraSlots(ctx.codegenBudget, unused)
-		released += unused
-	}
+	workers := 1 + extra
 
 	pkgPath := aPkg.PkgPath
 	if debugBuild || verbose && !ctx.buildConf.PrintPackages {
@@ -234,52 +258,114 @@ func (ctx *context) executeIsolatedPackageSharded(task *packageBuildTask, verbos
 		return false, fmt.Errorf("load go:embed directives for %s failed: %w", pkgPath, err)
 	}
 
-	results := make([]cguShardResult, shards)
-	var wg sync.WaitGroup
-	for s := 1; s < shards; s++ {
-		wg.Add(1)
-		go func(shardIdx int) {
-			defer wg.Done()
-			results[shardIdx] = ctx.compileCGUShard(aPkg, plan, shardIdx, goembed.VarMap{}, false)
-		}(s)
+	wantActionCache := false
+	if dir, _ := ctx.nativeArchiveActionDir(task); dir != "" {
+		wantActionCache = true
 	}
-	results[0] = ctx.compileCGUShard(aPkg, plan, 0, embedMap, true)
-	wg.Wait()
 
+	states := make([]cguShardState, shards)
 	defer func() {
-		if results[0].session != nil {
-			results[0].session.prog.Dispose()
-			results[0].session = nil
-			results[0].lpkg = nil
+		for i := range states {
+			states[i].disposeSession()
 		}
 	}()
-
-	disposeShardBuffers := func() {
-		for i := range results {
-			if results[i].hasBuf {
-				results[i].buf.buffer.Dispose()
-				results[i].hasBuf = false
-			}
+	disposeAllBuffers := func() {
+		for i := range states {
+			states[i].disposeBuf()
 		}
 	}
 
-	fallback := false
-	var firstErr error
-	for i := range results {
-		if results[i].err != nil {
-			if errors.Is(results[i].err, errCGUInvariantFallback) {
-				fallback = true
-			} else if firstErr == nil {
-				firstErr = results[i].err
+	runShards := func(fn func(shardIdx int)) {
+		if workers >= shards {
+			var wg sync.WaitGroup
+			for s := 1; s < shards; s++ {
+				wg.Add(1)
+				go func(shardIdx int) {
+					defer wg.Done()
+					fn(shardIdx)
+				}(s)
 			}
+			fn(0)
+			wg.Wait()
+			return
 		}
+		jobs := make(chan int, shards)
+		for s := range shards {
+			jobs <- s
+		}
+		close(jobs)
+		var wg sync.WaitGroup
+		for range workers - 1 {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for s := range jobs {
+					fn(s)
+				}
+			}()
+		}
+		for s := range jobs {
+			fn(s)
+		}
+		wg.Wait()
 	}
-	if firstErr != nil {
-		disposeShardBuffers()
+
+	// Phase 1: Lower all K shards from Go SSA to isolated LLVM modules in parallel.
+	runShards(func(shardIdx int) {
+		em := goembed.VarMap{}
+		if shardIdx == 0 {
+			em = embedMap
+		}
+		ctx.lowerCGUShard(&states[shardIdx], aPkg, plan, shardIdx, em, wantActionCache)
+	})
+
+	if fallback, firstErr := checkCGUShardErrors(states); firstErr != nil {
 		return false, firstErr
+	} else if fallback {
+		return false, nil
 	}
-	if fallback {
-		disposeShardBuffers()
+
+	task.trace.setArg("llvm_module_prepared", true)
+
+	// Check the content-addressed native archive action cache across all K
+	// pre-optimization bitcode digests before running LLVM optimization/codegen.
+	action := ""
+	if wantActionCache {
+		digests := make([]string, shards)
+		for i := range states {
+			digests[i] = states[i].bcDigest
+		}
+		action = ctx.nativeArchiveActionSharded(task, states[0].lpkg.Prog, digests)
+		if action != "" {
+			snaps := make([]*packageLinkSnapshot, shards)
+			var needRt, needPyInit bool
+			for i := range states {
+				snaps[i] = snapshotLLVMGenPackage(states[i].lpkg)
+				needRt = needRt || states[i].lpkg.NeedRuntime
+				needPyInit = needPyInit || states[i].lpkg.NeedPyInit
+			}
+			if restoreNativeArchiveActionSharded(aPkg, action, snaps) {
+				if task.needsRuntimeSignals() {
+					aPkg.setNeedRuntimeOrPyInit(needRt, needPyInit)
+				}
+				task.trace.setArg("native_archive_action_hit", true)
+				task.trace.setArg("cgu_shards", shards)
+				return true, nil
+			}
+		}
+	}
+
+	// Phase 2: Run LLVM optimization, lowering, and machine codegen in parallel.
+	task.trace.setArg("llvm_codegen_started", true)
+	runShards(func(shardIdx int) {
+		finishCGUShard(&states[shardIdx], aPkg, plan, shardIdx, shardIdx == 0)
+	})
+
+	if fallback, firstErr := checkCGUShardErrors(states); firstErr != nil {
+		disposeAllBuffers()
+		return false, firstErr
+	} else if fallback {
+		disposeAllBuffers()
 		return false, nil
 	}
 
@@ -287,19 +373,19 @@ func (ctx *context) executeIsolatedPackageSharded(task *packageBuildTask, verbos
 	snaps := make([]*packageLinkSnapshot, 0, shards)
 	pclns := make([]objectPCLN, 0, shards)
 	var needRt, needPyInit bool
-	for i := range results {
-		bufs = append(bufs, results[i].buf)
-		results[i].hasBuf = false
-		if results[i].snap != nil {
-			snaps = append(snaps, results[i].snap)
+	for i := range states {
+		bufs = append(bufs, states[i].buf)
+		states[i].hasBuf = false
+		if states[i].snap != nil {
+			snaps = append(snaps, states[i].snap)
 		}
-		pclns = append(pclns, results[i].pcln)
-		needRt = needRt || results[i].needRuntime
-		needPyInit = needPyInit || results[i].needPyInit
+		pclns = append(pclns, states[i].pcln)
+		needRt = needRt || states[i].needRuntime
+		needPyInit = needPyInit || states[i].needPyInit
 	}
 	aPkg.ObjBuffers = append(aPkg.ObjBuffers, bufs...)
 	if ctx.buildConf.PCLNMode != PCLNNone {
-		if err := emitPackagePCLNData(ctx, results[0].lpkg, aPkg, mergeObjectPCLN(pclns)); err != nil {
+		if err := emitPackagePCLNData(ctx, states[0].lpkg, aPkg, mergeObjectPCLN(pclns)); err != nil {
 			return false, err
 		}
 	}
@@ -307,37 +393,47 @@ func (ctx *context) executeIsolatedPackageSharded(task *packageBuildTask, verbos
 	if task.needsRuntimeSignals() {
 		aPkg.setNeedRuntimeOrPyInit(needRt, needPyInit)
 	}
-	task.trace.setArg("llvm_module_prepared", true)
-	task.trace.setArg("llvm_codegen_started", true)
 	task.trace.setArg("cgu_shards", shards)
+	if action != "" && len(aPkg.ObjFiles) == 0 && normalizeNativeActionBuffers(aPkg, filepath.Base(aPkg.ExportFile)) {
+		task.nativeAction = action
+	}
 	if debugBuild || verbose {
 		fmt.Fprintf(os.Stderr, "==> Export %s: %s\n", pkgPath, aPkg.ExportFile)
 	}
 	return true, nil
 }
 
-func (ctx *context) compileCGUShard(aPkg *aPackage, plan *cl.CGUPlan, shardIdx int, embedMap goembed.VarMap, keepSession bool) (res cguShardResult) {
-	session := ctx.newBackendSession()
-	defer func() {
-		if r := recover(); r != nil {
-			if res.hasBuf {
-				res.buf.buffer.Dispose()
-				res.hasBuf = false
-			}
-			if recovered, ok := r.(error); ok {
-				res.err = recovered
-			} else {
-				res.err = fmt.Errorf("cgu shard %d of %s panicked: %v", shardIdx, aPkg.PkgPath, r)
+func checkCGUShardErrors(states []cguShardState) (fallback bool, firstErr error) {
+	for i := range states {
+		if states[i].err != nil {
+			if errors.Is(states[i].err, errCGUInvariantFallback) {
+				fallback = true
+			} else if firstErr == nil {
+				firstErr = states[i].err
 			}
 		}
-		if !keepSession || res.err != nil {
-			session.prog.Dispose()
-			res.session = nil
-			res.lpkg = nil
+	}
+	return fallback, firstErr
+}
+
+func (ctx *context) lowerCGUShard(st *cguShardState, aPkg *aPackage, plan *cl.CGUPlan, shardIdx int, embedMap goembed.VarMap, computeDigest bool) {
+	session := ctx.newBackendSession()
+	st.session = session
+	st.active = true
+	defer func() {
+		if r := recover(); r != nil {
+			if recovered, ok := r.(error); ok {
+				st.err = recovered
+			} else {
+				st.err = fmt.Errorf("cgu shard %d of %s panicked during lowering: %v", shardIdx, aPkg.PkgPath, r)
+			}
+			st.disposeSession()
 		}
 	}()
 
 	shardCtx := ctx.newBackendTask(session)
+	st.shardCtx = shardCtx
+
 	options := shardCtx.frontendOptions
 	options.DeclarationsOnly = false
 	options.CExportWrappers = needsCExportWrappers(shardCtx, aPkg)
@@ -353,25 +449,52 @@ func (ctx *context) compileCGUShard(aPkg *aPackage, plan *cl.CGUPlan, shardIdx i
 		aPkg.SSA, aPkg.Syntax, embedMap, false, options,
 	)
 	if err != nil {
-		res.err = err
-		return res
+		st.err = err
+		st.disposeSession()
+		return
 	}
-	if len(externs) != 0 {
-		res.err = errCGUInvariantFallback
-		return res
+	if len(externs) != 0 || ret.NeedPyInit || len(ret.ExportFuncs()) != 0 {
+		st.err = errCGUInvariantFallback
+		st.disposeSession()
+		return
 	}
+	st.lpkg = ret
+	if computeDigest {
+		bc := gllvm.WriteBitcodeToMemoryBuffer(ret.Module())
+		st.bcDigest = digestBytes(bc.Bytes())
+		bc.Dispose()
+	}
+}
 
+func finishCGUShard(st *cguShardState, aPkg *aPackage, plan *cl.CGUPlan, shardIdx int, keepSession bool) {
+	defer func() {
+		if r := recover(); r != nil {
+			st.disposeBuf()
+			if recovered, ok := r.(error); ok {
+				st.err = recovered
+			} else {
+				st.err = fmt.Errorf("cgu shard %d of %s panicked during codegen: %v", shardIdx, aPkg.PkgPath, r)
+			}
+		}
+		if !keepSession || st.err != nil {
+			st.disposeSession()
+		}
+	}()
+
+	shardCtx := st.shardCtx
+	ret := st.lpkg
 	pkgPath := aPkg.PkgPath
 	mod := ret.Module()
+
 	lowerLargeAggregates(shardCtx.prog, mod)
 	if err := optimizeHeapAllocations(shardCtx, pkgPath, mod); err != nil {
-		res.err = err
-		return res
+		st.err = err
+		return
 	}
 	shardCtx.cTransformer.LowerGoABI(ret.Path(), mod)
 	if err := ret.SpecializeSIMD(); err != nil {
-		res.err = fmt.Errorf("%s: %w", pkgPath, err)
-		return res
+		st.err = fmt.Errorf("%s: %w", pkgPath, err)
+		return
 	}
 	lowerAggregateCopies(shardCtx.prog.TargetData(), mod, llabi.AggregateLoweringConfig{
 		GoWordSize: shardCtx.prog.GoWordSize(),
@@ -380,25 +503,25 @@ func (ctx *context) compileCGUShard(aPkg *aPackage, plan *cl.CGUPlan, shardIdx i
 	})
 	applySizeOptimizationAttributes(mod, shardCtx.buildConf.OptLevel)
 	if err := optimizeLLVMModule(shardCtx, pkgPath, mod); err != nil {
-		res.err = err
-		return res
+		st.err = err
+		return
 	}
 	if err := optimizePostInlineHeapAllocations(shardCtx, pkgPath, mod); err != nil {
-		res.err = err
-		return res
+		st.err = err
+		return
 	}
 	emitFuncInfoEntrySites(shardCtx, ret)
 	ret.ApplyTargetBaseline()
 
 	if err := verifyCGUShardModule(mod, shardIdx, plan.AnchorSym); err != nil {
-		res.err = err
-		return res
+		st.err = err
+		return
 	}
 
 	buf, kind, err := emitObjectToMemoryBuffer(shardCtx.buildConf, shardCtx.prog, mod)
 	if err != nil {
-		res.err = fmt.Errorf("export object shard %d of %s failed: %w", shardIdx, pkgPath, err)
-		return res
+		st.err = fmt.Errorf("export object shard %d of %s failed: %w", shardIdx, pkgPath, err)
+		return
 	}
 	name := fmt.Sprintf("%s.%d.o", filepath.Base(aPkg.ExportFile), shardIdx)
 	if shardCtx.shouldPrintCommands(false) {
@@ -406,19 +529,14 @@ func (ctx *context) compileCGUShard(aPkg *aPackage, plan *cl.CGUPlan, shardIdx i
 		fmt.Fprintf(os.Stderr, "# using %s\n", kind)
 	}
 
-	res.buf = packageArchiveBuffer{name: name, buffer: buf}
-	res.hasBuf = true
-	res.snap = snapshotLLVMGenPackage(ret)
-	res.needRuntime = ret.NeedRuntime
-	res.needPyInit = ret.NeedPyInit
+	st.buf = packageArchiveBuffer{name: name, buffer: buf}
+	st.hasBuf = true
+	st.snap = snapshotLLVMGenPackage(ret)
+	st.needRuntime = ret.NeedRuntime
+	st.needPyInit = ret.NeedPyInit
 	if shardCtx.buildConf.PCLNMode != PCLNNone {
-		res.pcln = collectModuleObjectPCLN(mod)
+		st.pcln = collectModuleObjectPCLN(mod)
 	}
-	if keepSession {
-		res.session = &session
-		res.lpkg = ret
-	}
-	return res
 }
 
 // verifyCGUShardModule asserts lightweight structural invariants before object

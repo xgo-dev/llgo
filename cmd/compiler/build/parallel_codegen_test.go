@@ -4,6 +4,8 @@
 package build
 
 import (
+	"bytes"
+	"debug/dwarf"
 	"debug/elf"
 	"debug/macho"
 	"debug/pe"
@@ -19,9 +21,14 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/xgo-dev/llgo/cmd/compiler/cl"
 	"github.com/xgo-dev/llgo/cmd/compiler/optlevel"
 	"github.com/xgo-dev/llgo/cmd/compiler/packages"
+	"github.com/xgo-dev/llgo/ssa"
+	"github.com/xgo-dev/llgo/types"
 	gllvm "github.com/xgo-dev/llvm"
+	"go/constant"
+	"go/token"
 )
 
 func buildLargePureGoMultiFileSource(pkgName string, withMain bool) map[string]string {
@@ -160,7 +167,7 @@ func Work%02d(x int) (res int) {
 	return files
 }
 
-func readTraceCGUShards(t *testing.T, tracePath, pkgPath string) int {
+func readTraceBackendArgs(t *testing.T, tracePath, pkgPath string) map[string]any {
 	t.Helper()
 	raw, err := os.ReadFile(tracePath)
 	if err != nil {
@@ -177,9 +184,19 @@ func readTraceCGUShards(t *testing.T, tracePath, pkgPath string) int {
 		if pkg, _ := ev.Args["package"].(string); pkg != pkgPath {
 			continue
 		}
-		if v, ok := ev.Args["cgu_shards"].(float64); ok {
-			return int(v)
-		}
+		return ev.Args
+	}
+	return nil
+}
+
+func readTraceCGUShards(t *testing.T, tracePath, pkgPath string) int {
+	t.Helper()
+	args := readTraceBackendArgs(t, tracePath, pkgPath)
+	if args == nil {
+		return 0
+	}
+	if v, ok := args["cgu_shards"].(float64); ok {
+		return int(v)
 	}
 	return 0
 }
@@ -317,8 +334,14 @@ func objectDefinedAndUndefinedSymbols(t *testing.T, raw []byte) (defined, undefi
 		if err != nil {
 			t.Fatalf("parse COFF/PE: %v", err)
 		}
+		// Only 32-bit x86 COFF prepends a leading underscore to C/external symbols.
+		// AMD64 and ARM64 COFF preserve "__llgo_cgu_anchor_*" verbatim.
+		stripUnderscore := f.Machine == pe.IMAGE_FILE_MACHINE_I386
 		for _, s := range f.Symbols {
-			name := strings.TrimPrefix(s.Name, "_")
+			name := s.Name
+			if stripUnderscore {
+				name = strings.TrimPrefix(name, "_")
+			}
 			if name == "" {
 				continue
 			}
@@ -330,6 +353,50 @@ func objectDefinedAndUndefinedSymbols(t *testing.T, raw []byte) (defined, undefi
 		}
 	}
 	return defined, undefined
+}
+
+func objectDWARFGlobalNames(t *testing.T, raw []byte) map[string]bool {
+	t.Helper()
+	var data *dwarf.Data
+	var err error
+	r := bytes.NewReader(raw)
+	switch {
+	case len(raw) >= 4 && string(raw[:4]) == "\x7fELF":
+		f, openErr := elf.NewFile(r)
+		if openErr != nil {
+			t.Fatalf("parse ELF: %v", openErr)
+		}
+		data, err = f.DWARF()
+	case len(raw) >= 4 && (raw[0] == 0xcf && raw[1] == 0xfa || raw[0] == 0xfe && raw[1] == 0xed):
+		f, openErr := macho.NewFile(r)
+		if openErr != nil {
+			t.Fatalf("parse Mach-O: %v", openErr)
+		}
+		data, err = f.DWARF()
+	default:
+		f, openErr := pe.NewFile(r)
+		if openErr != nil {
+			t.Fatalf("parse PE: %v", openErr)
+		}
+		data, err = f.DWARF()
+	}
+	if err != nil || data == nil {
+		return nil
+	}
+	names := make(map[string]bool)
+	reader := data.Reader()
+	for {
+		entry, readErr := reader.Next()
+		if readErr != nil || entry == nil {
+			break
+		}
+		if entry.Tag == dwarf.TagVariable {
+			if name, ok := entry.Val(dwarf.AttrName).(string); ok && name != "" {
+				names[name] = true
+			}
+		}
+	}
+	return names
 }
 
 // TestCGUArchiveSelectiveExtraction verifies that a multi-CGU library archive
@@ -689,5 +756,400 @@ func TestNormalizeNativeActionBuffersMultiShard(t *testing.T) {
 	}
 	if aPkg.ObjBuffers[0].name != "_llgo_.0.o" || aPkg.ObjBuffers[1].name != "_llgo_.1.o" || aPkg.ObjBuffers[2].name != packagePCLNMember {
 		t.Fatalf("unexpected normalized names: %+v", aPkg.ObjBuffers)
+	}
+}
+
+// TestParallelCodegenMainWithCExport verifies that a large pure-Go main package
+// containing //export directives falls back to single-module compilation (even
+// though preloaded exports are keyed under "main.<Func>" instead of pkgPath).
+func TestParallelCodegenMainWithCExport(t *testing.T) {
+	workDir := t.TempDir()
+	writeFile := func(rel, content string) {
+		t.Helper()
+		full := filepath.Join(workDir, rel)
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeFile("go.mod", "module example.com/cgumainexport\n\ngo 1.24\n")
+	for name, src := range buildLargePureGoMultiFileSource("main", true) {
+		writeFile(name, src)
+	}
+	writeFile("export_cb.go", `package main
+
+//export Callback0
+func Callback0(x int32) int32 {
+	return x + int32(Work00(int(x)))
+}
+`)
+
+	cacheDir := t.TempDir()
+	t.Setenv("LLGO_CACHE", cacheDir)
+	buildAndRun := func(parallelism int) (string, int) {
+		outBin := filepath.Join(t.TempDir(), fmt.Sprintf("exp_p%d", parallelism))
+		if runtime.GOOS == "windows" {
+			outBin += ".exe"
+		}
+		tracePath := filepath.Join(t.TempDir(), "trace.json")
+		prevDir, err := os.Getwd()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chdir(workDir); err != nil {
+			t.Fatal(err)
+		}
+		_, buildErr := Do([]string{"."}, &Config{
+			Goos:             runtime.GOOS,
+			Goarch:           runtime.GOARCH,
+			Mode:             ModeBuild,
+			BuildMode:        BuildModeExe,
+			OptLevel:         optlevel.Os,
+			OutFile:          outBin,
+			BuildParallelism: parallelism,
+			BuildTrace:       tracePath,
+		})
+		_ = os.Chdir(prevDir)
+		if buildErr != nil {
+			t.Fatalf("build main //export -p=%d failed: %v", parallelism, buildErr)
+		}
+		out, err := exec.Command(outBin).CombinedOutput()
+		if err != nil {
+			t.Fatalf("run main //export -p=%d failed: %v\n%s", parallelism, err, out)
+		}
+		return strings.TrimSpace(string(out)), readTraceCGUShards(t, tracePath, "example.com/cgumainexport")
+	}
+
+	wantOut, _ := buildAndRun(1)
+	gotOut, shardsP4 := buildAndRun(4)
+	if shardsP4 != 1 {
+		t.Fatalf("main package with //export expected cgu_shards=1, got %d", shardsP4)
+	}
+	if gotOut != wantOut {
+		t.Fatalf("output mismatch: want=%q got=%q", wantOut, gotOut)
+	}
+}
+
+// TestParallelCodegenSkipsPythonModuleConsumer verifies that packages importing
+// a Python binding package (LLGoPackage = "py.math") are kept single-CGU so
+// shard 0's init loads every Python symbol referenced anywhere in the package.
+func TestParallelCodegenSkipsPythonModuleConsumer(t *testing.T) {
+	pyPkg := types.NewPackage("example.com/pymath", "pymath")
+	pyPkg.Scope().Insert(types.NewConst(token.NoPos, pyPkg, "LLGoPackage", types.Typ[types.String], constant.MakeString("py.math")))
+	if kind, _ := cl.PkgKindOf(pyPkg); kind != cl.PkgPyModule {
+		t.Fatalf("expected PkgPyModule, got %d", kind)
+	}
+
+	userTypes := types.NewPackage("example.com/pyuser", "pyuser")
+	aPkg := &aPackage{
+		Package: &packages.Package{
+			ID:         "example.com/pyuser",
+			PkgPath:    "example.com/pyuser",
+			Name:       "pyuser",
+			Types:      userTypes,
+			ExportFile: "pyuser.a",
+			Imports: map[string]*packages.Package{
+				"example.com/pymath": {
+					ID:      "example.com/pymath",
+					PkgPath: "example.com/pymath",
+					Name:    "pymath",
+					Types:   pyPkg,
+				},
+			},
+		},
+		SSA: &ssa.Package{Pkg: userTypes},
+	}
+	ctx := &context{
+		mode: ModeBuild,
+		buildConf: &Config{
+			Goos:             runtime.GOOS,
+			Goarch:           runtime.GOARCH,
+			BuildMode:        BuildModeExe,
+			BuildParallelism: 4,
+		},
+		codegenBudget: make(chan struct{}, 4),
+	}
+	task := &packageBuildTask{
+		pkg:      aPkg,
+		kind:     cl.PkgNormal,
+		isolated: true,
+	}
+	if ctx.canShardIsolatedPackage(task) {
+		t.Fatal("expected package importing PkgPyModule to be ineligible for CGU sharding")
+	}
+	// Removing the Python import makes the same task eligible.
+	aPkg.Imports = nil
+	if !ctx.canShardIsolatedPackage(task) {
+		t.Fatal("expected pure-Go package without PkgPyModule import to be eligible for CGU sharding")
+	}
+}
+
+// TestParallelCodegenNativeArchiveActionCacheHit verifies that a large sharded
+// workspace library populates and hits the content-addressed native archive
+// action cache when a dependency's non-inlined implementation changes without
+// altering the library's lowered LLVM IR.
+func TestParallelCodegenNativeArchiveActionCacheHit(t *testing.T) {
+	workDir := t.TempDir()
+	writeFile := func(rel, content string) {
+		t.Helper()
+		full := filepath.Join(workDir, rel)
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeFile("go.mod", "module example.com/cguaction\n\ngo 1.24\n")
+	writeFile("dep/dep.go", `package dep
+
+//go:noinline
+func Value(x int) int {
+	return x + 10
+}
+`)
+	for name, src := range buildLargePureGoMultiFileSource("biglib", false) {
+		writeFile(filepath.Join("biglib", name), src)
+	}
+	writeFile("biglib/use_dep.go", `package biglib
+
+import "example.com/cguaction/dep"
+
+//go:noinline
+func FromDep(x int) int {
+	return dep.Value(x)
+}
+`)
+	writeFile("main.go", `package main
+
+import (
+	"fmt"
+	"example.com/cguaction/biglib"
+)
+
+func main() {
+	sum, cnt, inits := biglib.RunAll()
+	fmt.Printf("%d %d %d %d\n", sum, cnt, inits, biglib.FromDep(5))
+}
+`)
+	writeFile("warmup/main.go", "package main\nimport \"fmt\"\nfunc main() { fmt.Println(0) }\n")
+
+	cacheDir := t.TempDir()
+	t.Setenv("LLGO_CACHE", cacheDir)
+	t.Setenv("LLGO_BUILD_CACHE", "1")
+
+	runBuild := func(pattern string) (string, string) {
+		outBin := filepath.Join(t.TempDir(), "app")
+		if runtime.GOOS == "windows" {
+			outBin += ".exe"
+		}
+		tracePath := filepath.Join(t.TempDir(), "trace.json")
+		prevDir, err := os.Getwd()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chdir(workDir); err != nil {
+			t.Fatal(err)
+		}
+		_, buildErr := Do([]string{pattern}, &Config{
+			Goos:             runtime.GOOS,
+			Goarch:           runtime.GOARCH,
+			Mode:             ModeBuild,
+			BuildMode:        BuildModeExe,
+			OptLevel:         optlevel.Os,
+			OutFile:          outBin,
+			BuildParallelism: 4,
+			BuildTrace:       tracePath,
+		})
+		_ = os.Chdir(prevDir)
+		if buildErr != nil {
+			t.Fatalf("build %s failed: %v", pattern, buildErr)
+		}
+		out, err := exec.Command(outBin).CombinedOutput()
+		if err != nil {
+			t.Fatalf("run %s failed: %v\n%s", pattern, err, out)
+		}
+		return strings.TrimSpace(string(out)), tracePath
+	}
+
+	// Warm stdlib cache so biglib shards cleanly.
+	_, _ = runBuild("./warmup")
+
+	// First build: biglib compiles with cgu_shards > 1 and publishes native archive action.
+	out1, trace1 := runBuild(".")
+	args1 := readTraceBackendArgs(t, trace1, "example.com/cguaction/biglib")
+	shards1, _ := args1["cgu_shards"].(float64)
+	if shards1 <= 1 {
+		t.Fatalf("first build expected biglib cgu_shards > 1, got %v (args=%v)", shards1, args1)
+	}
+	if !strings.HasSuffix(out1, " 15") {
+		t.Fatalf("first build output = %q, want suffix ' 15'", out1)
+	}
+
+	// Export an unused symbol from dep so dep's export interface hash changes
+	// (invalidating biglib's package fingerprint cache) while biglib's lowered
+	// LLVM IR stays bit-identical -> must hit the sharded native archive action cache.
+	writeFile("dep/dep.go", `package dep
+
+//go:noinline
+func Value(x int) int {
+	return x + 40
+}
+
+func UnusedExtra() int { return 99 }
+`)
+	out3, trace3 := runBuild(".")
+	if !strings.HasSuffix(out3, " 45") {
+		t.Fatalf("third build output = %q, want suffix ' 45'", out3)
+	}
+	args3 := readTraceBackendArgs(t, trace3, "example.com/cguaction/biglib")
+	if hit, _ := args3["native_archive_action_hit"].(bool); !hit {
+		t.Fatalf("expected sharded native_archive_action_hit=true on interface-changing dep edit, got args=%v", args3)
+	}
+	if started, _ := args3["llvm_codegen_started"].(bool); started {
+		t.Fatalf("expected llvm_codegen_started=false on native archive action hit, got args=%v", args3)
+	}
+}
+
+// TestParallelCodegenDebugPreservesAllGlobals verifies that debug builds of
+// sharded packages emit DWARF DW_TAG_variable records for all package globals
+// defined in shard 0, even when those globals are only referenced by functions
+// living in shards 1..K-1.
+func TestParallelCodegenDebugPreservesAllGlobals(t *testing.T) {
+	workDir := t.TempDir()
+	writeFile := func(rel, content string) {
+		t.Helper()
+		full := filepath.Join(workDir, rel)
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeFile("go.mod", "module example.com/cgudbg\n\ngo 1.24\n")
+	for name, src := range buildLargePureGoMultiFileSource("biglib", false) {
+		writeFile(filepath.Join("biglib", name), src)
+	}
+	// Declare 16 distinct package globals across 4 files, each referenced only
+	// inside its own file so most live outside shard 0's call graph.
+	for fileIdx := range 4 {
+		var b strings.Builder
+		b.WriteString("package biglib\n\n")
+		for j := range 4 {
+			idx := fileIdx*4 + j
+			fmt.Fprintf(&b, "var DbgGlobal%02d = %d\n", idx, idx+100)
+			fmt.Fprintf(&b, "//go:noinline\nfunc UseDbgGlobal%02d(x int) int { DbgGlobal%02d += x; return DbgGlobal%02d }\n\n", idx, idx, idx)
+		}
+		writeFile(filepath.Join("biglib", fmt.Sprintf("dbg_globals_%d.go", fileIdx)), b.String())
+	}
+	var mainSrc strings.Builder
+	mainSrc.WriteString("package main\n\nimport (\n\t\"fmt\"\n\t\"example.com/cgudbg/biglib\"\n)\n\nfunc main() {\n\tsum := 0\n")
+	for i := range 16 {
+		fmt.Fprintf(&mainSrc, "\tsum += biglib.UseDbgGlobal%02d(%d)\n", i, i+1)
+	}
+	mainSrc.WriteString("\t_, _, _ = biglib.RunAll()\n\tfmt.Println(sum)\n}\n")
+	writeFile("main.go", mainSrc.String())
+	writeFile("warmup/main.go", "package main\nimport \"fmt\"\nfunc main() { fmt.Println(0) }\n")
+
+	cacheDir := t.TempDir()
+	t.Setenv("LLGO_CACHE", cacheDir)
+	prevDir, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chdir(workDir); err != nil {
+		t.Fatal(err)
+	}
+	warmOut := filepath.Join(t.TempDir(), "warm")
+	if runtime.GOOS == "windows" {
+		warmOut += ".exe"
+	}
+	if _, err := Do([]string{"./warmup"}, &Config{
+		Goos:                 runtime.GOOS,
+		Goarch:               runtime.GOARCH,
+		Mode:                 ModeBuild,
+		BuildMode:            BuildModeExe,
+		OptLevel:             optlevel.O0,
+		DebugArtifactMode:    DebugArtifactEmbedded,
+		DebugArtifactModeSet: true,
+		OutFile:              warmOut,
+		BuildParallelism:     4,
+	}); err != nil {
+		_ = os.Chdir(prevDir)
+		t.Fatalf("warmup debug build failed: %v", err)
+	}
+
+	tracePath := filepath.Join(t.TempDir(), "trace.json")
+	outBin := filepath.Join(t.TempDir(), "dbgapp")
+	if runtime.GOOS == "windows" {
+		outBin += ".exe"
+	}
+	pkgs, buildErr := Do([]string{"."}, &Config{
+		Goos:                 runtime.GOOS,
+		Goarch:               runtime.GOARCH,
+		Mode:                 ModeBuild,
+		BuildMode:            BuildModeExe,
+		OptLevel:             optlevel.O0,
+		DebugArtifactMode:    DebugArtifactEmbedded,
+		DebugArtifactModeSet: true,
+		OutFile:              outBin,
+		BuildParallelism:     4,
+		BuildTrace:           tracePath,
+	})
+	_ = os.Chdir(prevDir)
+	if buildErr != nil {
+		t.Fatalf("debug build failed: %v", buildErr)
+	}
+	if shards := readTraceCGUShards(t, tracePath, "example.com/cgudbg/biglib"); shards <= 1 {
+		t.Fatalf("expected biglib debug build cgu_shards > 1, got %d", shards)
+	}
+
+	// Collect all DWARF DW_TAG_variable names from every object member in biglib's archive.
+	var archivePath string
+	_ = filepath.WalkDir(cacheDir, func(path string, d os.DirEntry, err error) error {
+		if err == nil && !d.IsDir() && strings.HasSuffix(path, ".a") && strings.Contains(filepath.ToSlash(path), "biglib") {
+			archivePath = path
+		}
+		return nil
+	})
+	if archivePath == "" {
+		for _, p := range pkgs {
+			if p != nil && p.PkgPath == "example.com/cgudbg/biglib" && p.ArchiveFile != "" {
+				archivePath = p.ArchiveFile
+			}
+		}
+	}
+	if archivePath == "" {
+		t.Fatalf("could not locate biglib archive in %s", cacheDir)
+	}
+	foundGlobals := make(map[string]bool)
+	err = visitArchiveMembers(archivePath, func(name string, data *io.SectionReader) error {
+		if name == "" || name == "/" || name == "//" || strings.HasPrefix(name, "__.SYMDEF") || name == packagePCLNMember {
+			return nil
+		}
+		raw, err := io.ReadAll(data)
+		if err != nil {
+			return err
+		}
+		for g := range objectDWARFGlobalNames(t, raw) {
+			foundGlobals[g] = true
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("visitArchiveMembers(%s): %v", archivePath, err)
+	}
+	var missing []string
+	for i := range 16 {
+		want := fmt.Sprintf("DbgGlobal%02d", i)
+		if !foundGlobals[want] {
+			missing = append(missing, want)
+		}
+	}
+	if len(missing) > 0 {
+		t.Fatalf("missing DWARF DW_TAG_variable entries for sharded package globals: %v (found %d globals total)", missing, len(foundGlobals))
 	}
 }

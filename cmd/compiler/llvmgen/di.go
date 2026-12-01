@@ -1123,25 +1123,32 @@ const (
 	MD_dbg = 0
 )
 
-func (b Builder) DIGlobal(v Expr, name string, pos token.Position) {
+func (p Package) DIGlobal(v Expr, name string, pos token.Position) {
 	// Frontend pseudo-variables, such as Python module attributes, have no
 	// native storage to describe or attach metadata to.
-	if v.impl.IsNil() {
+	if p == nil || v.impl.IsNil() || p.di == nil {
 		return
 	}
-	if _, ok := b.Pkg.glbDbgVars[v]; ok {
+	if _, ok := p.glbDbgVars[v]; ok {
 		return
 	}
-	gv := b.di().createGlobalVariableExpression(
-		b.Pkg.cu,
+	gv := p.di.createGlobalVariableExpression(
+		p.cu,
 		pos,
 		name,
 		name,
-		b.Prog.Elem(v.Type),
+		p.Prog.Elem(v.Type),
 		false,
 	)
 	v.impl.AddMetadata(MD_dbg, gv.ll)
-	b.Pkg.glbDbgVars[v] = true
+	p.glbDbgVars[v] = true
+}
+
+func (b Builder) DIGlobal(v Expr, name string, pos token.Position) {
+	if v.impl.IsNil() || b == nil {
+		return
+	}
+	b.Pkg.DIGlobal(v, name, pos)
 }
 
 func (b Builder) setDebugLocation(loc llvm.DebugLoc) {
