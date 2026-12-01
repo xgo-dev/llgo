@@ -323,9 +323,58 @@ type cgoMetadataCompiler struct {
 	id             string
 }
 
+type cachedCgoMetadataCompiler struct {
+	Version   int      `json:"version"`
+	CC        string   `json:"cc"`
+	CCArgs    []string `json:"cc_args,omitempty"`
+	CCSize    int64    `json:"cc_size"`
+	CCModTime int64    `json:"cc_mod_time"`
+	ArchFlags []string `json:"arch_flags,omitempty"`
+	ID        string   `json:"id"`
+}
+
+const cgoMetadataCompilerCacheVersion = 1
+
+func cgoMetadataCompilerCachePath(commands commandEnv, goBin string) string {
+	if !cacheEnabled() || goBin == "" {
+		return ""
+	}
+	fi, err := os.Stat(goBin)
+	if err != nil || fi.IsDir() {
+		return ""
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "v=%d\x00gobin=%s:%d:%d\x00", cgoMetadataCompilerCacheVersion, goBin, fi.Size(), fi.ModTime().UnixNano())
+	for _, name := range []string{
+		"GOROOT", "GOOS", "GOARCH", "CC", "CXX", "CGO_ENABLED", "CGO_CFLAGS", "CGO_CPPFLAGS", "CGO_CXXFLAGS",
+		"GOFLAGS", "GOENV", "GOTOOLCHAIN", "GO386", "GOAMD64", "GOARM", "GOARM64", "PATH",
+	} {
+		fmt.Fprintf(&b, "%s=%s\x00", name, commandEnvLookup(commands, name))
+	}
+	recordEffectiveGoEnv(&b, commands, nil)
+	return filepath.Join(newCacheManager().root, "meta", "cgocc-"+digestBytes([]byte(b.String()))+".json")
+}
+
 func loadCgoMetadataCompiler(cfg *packages.Config) (*cgoMetadataCompiler, error) {
 	commands := commandEnv{dir: cfg.Dir, environ: cfg.Env}
 	goBin := filepath.Join(commands.lookup("GOROOT"), "bin", "go")
+	cachePath := cgoMetadataCompilerCachePath(commands, goBin)
+	if cachePath != "" {
+		if raw, err := os.ReadFile(cachePath); err == nil {
+			var cached cachedCgoMetadataCompiler
+			if json.Unmarshal(raw, &cached) == nil && cached.Version == cgoMetadataCompilerCacheVersion && cached.CC != "" && cached.ID != "" {
+				if fi, err := os.Stat(cached.CC); err == nil && !fi.IsDir() && fi.Size() == cached.CCSize && fi.ModTime().UnixNano() == cached.CCModTime {
+					e := withEnv(cfg.Env, "CFLAGS=", "CCFLAGS=")
+					return &cgoMetadataCompiler{
+						config:    clang.Config{CC: cached.CC, CCArgs: cached.CCArgs},
+						archFlags: cached.ArchFlags,
+						env:       e,
+						id:        cached.ID,
+					}, nil
+				}
+			}
+		}
+	}
 	cmd := commands.configure(exec.Command(goBin, "env", "-json", "CC", "GOGCCFLAGS"))
 	out, err := cmd.Output()
 	if err != nil {
@@ -363,5 +412,21 @@ func loadCgoMetadataCompiler(cfg *packages.Config) (*cgoMetadataCompiler, error)
 		}
 	}
 	e := withEnv(cfg.Env, "CFLAGS=", "CCFLAGS=")
-	return &cgoMetadataCompiler{config: clang.Config{CC: path, CCArgs: cc[1:]}, archFlags: arch, env: e, id: path + "\x00" + string(version)}, nil
+	res := &cgoMetadataCompiler{config: clang.Config{CC: path, CCArgs: cc[1:]}, archFlags: arch, env: e, id: path + "\x00" + string(version)}
+	if cachePath != "" {
+		if fi, err := os.Stat(path); err == nil && !fi.IsDir() {
+			if raw, err := json.Marshal(cachedCgoMetadataCompiler{
+				Version:   cgoMetadataCompilerCacheVersion,
+				CC:        path,
+				CCArgs:    cc[1:],
+				CCSize:    fi.Size(),
+				CCModTime: fi.ModTime().UnixNano(),
+				ArchFlags: arch,
+				ID:        res.id,
+			}); err == nil {
+				_ = writeFileAtomicBytes(cachePath, raw)
+			}
+		}
+	}
+	return res, nil
 }

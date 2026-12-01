@@ -256,8 +256,40 @@ func LoadExWithSourceOverlay(dedup Deduper, sizes func(sizes types.Sizes, compil
 
 // LoadExWithPreloadedMetadata finishes loading packages whose metadata was
 // already fetched with LoadMetadata using MetadataConfig(dedup, cfg).
+// Supplemental LLGoFiles/patch imports are resolved from preloaded packages
+// first, falling back to LoadMetadata only when an import is absent.
 func LoadExWithPreloadedMetadata(dedup Deduper, sizes func(sizes types.Sizes, compiler, arch string) types.Sizes, cfg *Config, goVersion string, sourceOverlay map[string][]byte, initial []*Package) ([]*Package, error) {
-	return finishMetadataLoad(dedup, sizes, cfg, goVersion, sourceOverlay, initial, LoadMetadata)
+	return LoadExWithPreloadedMetadataAndExtra(dedup, sizes, cfg, goVersion, sourceOverlay, initial, nil)
+}
+
+// LoadExWithPreloadedMetadataAndExtra behaves like LoadExWithPreloadedMetadata
+// while also making extra preloaded packages available to supplemental
+// LLGoFiles/patch import resolution without spawning LoadMetadata.
+func LoadExWithPreloadedMetadataAndExtra(dedup Deduper, sizes func(sizes types.Sizes, compiler, arch string) types.Sizes, cfg *Config, goVersion string, sourceOverlay map[string][]byte, initial, extra []*Package) ([]*Package, error) {
+	available := make(map[string]*Package)
+	indexAvailable := func(roots []*Package) {
+		Visit(roots, func(p *Package) bool {
+			if p != nil && p.ID == p.PkgPath && len(p.Errors) == 0 {
+				available[p.ID] = p
+			}
+			return true
+		}, nil)
+	}
+	indexAvailable(initial)
+	indexAvailable(extra)
+	load := func(c *Config, paths ...string) ([]*Package, error) {
+		var found []*Package
+		for _, path := range paths {
+			if p := available[path]; p != nil {
+				found = append(found, p)
+			}
+		}
+		if len(found) == len(paths) {
+			return found, nil
+		}
+		return LoadMetadata(c, paths...)
+	}
+	return finishMetadataLoad(dedup, sizes, cfg, goVersion, sourceOverlay, initial, load)
 }
 
 func finishMetadataLoad(dedup Deduper, sizes func(types.Sizes, string, string) types.Sizes, cfg *Config, goVersion string, sourceOverlay map[string][]byte, initial []*Package, load func(*Config, ...string) ([]*Package, error)) ([]*Package, error) {
@@ -698,7 +730,11 @@ func (tc *typecheckContext) typecheckPackage(pkg *Package) {
 		if _, ok := tc.dedup.checked.Load(pkg.ID); !ok {
 			tc.dedup.checked.Store(pkg.ID, struct{}{})
 			if files, ok := tc.dedup.llgoFiles[pkg.PkgPath]; ok {
-				pkg.CompiledGoFiles = append(pkg.CompiledGoFiles, files...)
+				for _, f := range files {
+					if !slices.Contains(pkg.CompiledGoFiles, f) {
+						pkg.CompiledGoFiles = append(pkg.CompiledGoFiles, f)
+					}
+				}
 			}
 		}
 	}

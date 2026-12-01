@@ -1054,9 +1054,20 @@ func buildInvocation(inv Invocation, plan *initialBuildPlan) (result []Package, 
 	altCfg := runtimePackageConfig(cfg, env.LLGoRuntimeDir())
 	// The runtime submodule may otherwise select a different toolchain from its go.mod.
 	altCfg.Env = withResolvedGoToolchain(altCfg.Env, sourcePatchGoVersion)
+	altPrefetchPaths := prefetchAltPkgPaths(conf, llvmgen.PkgRuntime)
 	var altPrefetchCh chan altMetadataPrefetchResult
-	if conf.parallelism() > 1 {
-		altPrefetchCh = startPrefetchAltMetadata(dedup, &altCfg, prefetchAltPkgPaths(conf, llvmgen.PkgRuntime))
+	var cachedAltPrefetched altMetadataPrefetchResult
+	var altGraphKey string
+	var altGraphHit bool
+	if preloadAltPkgGraphEligible(conf, &altCfg, altPrefetchPaths) {
+		var cachedAlt []*packages.Package
+		cachedAlt, _, altGraphKey, altGraphHit = tryLoadCachedPkgGraph(discovery, &altCfg, dedup, sourceGo, llgoFiles, altPrefetchPaths, "altgraph", false)
+		if altGraphHit {
+			cachedAltPrefetched = altMetadataPrefetchResult{pkgs: cachedAlt}
+		}
+	}
+	if !altGraphHit && conf.parallelism() > 1 {
+		altPrefetchCh = startPrefetchAltMetadata(dedup, &altCfg, altPrefetchPaths)
 	}
 	defer func() {
 		if altPrefetchCh != nil {
@@ -1068,15 +1079,39 @@ func buildInvocation(inv Invocation, plan *initialBuildPlan) (result []Package, 
 		"patterns": slices.Clone(patterns),
 	})
 	var initial []*packages.Package
-	if typeLoader != nil {
-		initial, typeLoader.patchImports, err = packages.LoadWithPatchHints(dedup, sizes, cfg, conf.GoVersion, conf.Overlay, typeLoader.patchImports, patterns...)
-	} else {
-		initial, err = packages.LoadExWithSourceOverlay(dedup, sizes, cfg, conf.GoVersion, conf.Overlay, patterns...)
+	var appGraphKey string
+	var appGraphHit bool
+	if preloadAppPkgGraphEligible(conf, cfg, patterns) {
+		var cachedInitial []*packages.Package
+		var cachedPatchImports []string
+		cachedInitial, cachedPatchImports, appGraphKey, appGraphHit = tryLoadCachedPkgGraph(discovery, cfg, dedup, sourceGo, llgoFiles, patterns, "pkggraph", true)
+		if appGraphHit {
+			initial, err = packages.LoadExWithPreloadedMetadata(dedup, sizes, cfg, conf.GoVersion, conf.Overlay, cachedInitial)
+			if err == nil && typeLoader != nil && len(cachedPatchImports) > 0 {
+				typeLoader.patchImports = cachedPatchImports
+			}
+			loadSpan.setArg("pkg_graph_cache_hit", true)
+		}
+	}
+	if !appGraphHit {
+		if typeLoader != nil {
+			initial, typeLoader.patchImports, err = packages.LoadWithPatchHints(dedup, sizes, cfg, conf.GoVersion, conf.Overlay, typeLoader.patchImports, patterns...)
+		} else {
+			initial, err = packages.LoadExWithSourceOverlay(dedup, sizes, cfg, conf.GoVersion, conf.Overlay, patterns...)
+		}
 	}
 	loadSpan.setArg("skipped_parse", dedup.SkippedParseCount())
 	loadSpan.done()
 	if err != nil {
 		return nil, err
+	}
+	if !appGraphHit && appGraphKey != "" && initialPackageListErrors(initial) == nil && loadSyntaxErr() == nil {
+		var patchHints []string
+		if typeLoader != nil {
+			patchHints = typeLoader.patchImports
+		}
+		excludeOut := plannedExecutableOutputPath(dir, conf, initial, &export)
+		saveCachedPkgGraph(discovery, cfg, sourceGo, llgoFiles, "pkggraph", appGraphKey, initial, patchHints, excludeOut, true)
 	}
 	if conf.AllowNoBody {
 		allowMissingFunctionBodies(initial)
@@ -1139,14 +1174,35 @@ func buildInvocation(inv Invocation, plan *initialBuildPlan) (result []Package, 
 	})
 	var altPkgs []*packages.Package
 	var prefetched altMetadataPrefetchResult
-	if altPrefetchCh != nil {
+	if altGraphHit {
+		prefetched = cachedAltPrefetched
+		loadAltSpan.setArg("pkg_graph_cache_hit", true)
+	} else if altPrefetchCh != nil {
 		prefetched = <-altPrefetchCh
 		altPrefetchCh = nil
 	}
 	if selected, ok := selectPrefetchedAltMetadata(prefetched, altPkgPaths); ok {
-		altPkgs, err = packages.LoadExWithPreloadedMetadata(dedup, sizes, &altCfg, "", conf.Overlay, selected)
+		altPkgs, err = packages.LoadExWithPreloadedMetadataAndExtra(dedup, sizes, &altCfg, "", conf.Overlay, selected, prefetched.pkgs)
+		if err == nil && !altGraphHit && altGraphKey != "" && loadSyntaxErr() == nil {
+			saveCachedPkgGraph(discovery, &altCfg, sourceGo, llgoFiles, "altgraph", altGraphKey, prefetched.pkgs, nil, "", false)
+		}
 	} else {
-		altPkgs, err = packages.LoadExWithSourceOverlay(dedup, sizes, &altCfg, "", conf.Overlay, altPkgPaths...)
+		var exactAltKey string
+		var exactAltHit bool
+		if preloadAltPkgGraphEligible(conf, &altCfg, altPkgPaths) {
+			var cachedExact []*packages.Package
+			cachedExact, _, exactAltKey, exactAltHit = tryLoadCachedPkgGraph(discovery, &altCfg, dedup, sourceGo, llgoFiles, altPkgPaths, "altgraph", false)
+			if exactAltHit {
+				altPkgs, err = packages.LoadExWithPreloadedMetadata(dedup, sizes, &altCfg, "", conf.Overlay, cachedExact)
+				loadAltSpan.setArg("pkg_graph_cache_hit", true)
+			}
+		}
+		if !exactAltHit {
+			altPkgs, err = packages.LoadExWithSourceOverlay(dedup, sizes, &altCfg, "", conf.Overlay, altPkgPaths...)
+			if err == nil && exactAltKey != "" && loadSyntaxErr() == nil {
+				saveCachedPkgGraph(discovery, &altCfg, sourceGo, llgoFiles, "altgraph", exactAltKey, altPkgs, nil, "", false)
+			}
+		}
 	}
 	loadAltSpan.done()
 	if err != nil {
