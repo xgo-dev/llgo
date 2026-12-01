@@ -44,7 +44,7 @@ func TestDebugReplacedGlobalDoesNotLeaveCOFFReference(t *testing.T) {
 			if pkg.ReplaceVarWith(placeholder, callback.Expr) {
 				t.Fatal("repeated cgo lowering replaced the placeholder twice")
 			}
-			if pkg.VarOf(placeholder) != nil || pkg.glbDbgVars[global.Expr] {
+			if pkg.VarOf(placeholder) != nil || pkg.glbDbgVars[glbDbgKey{val: global.Expr, name: placeholder}] {
 				t.Fatal("replaced placeholder remains in package indexes")
 			}
 			if keep.impl.Initializer() != callback.impl {

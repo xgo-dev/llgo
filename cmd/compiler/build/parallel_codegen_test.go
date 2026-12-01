@@ -974,23 +974,23 @@ func main() {
 		return strings.TrimSpace(string(out)), tracePath
 	}
 
-	// Warm stdlib cache so biglib shards cleanly.
-	_, _ = runBuild("./warmup")
-
-	// First build: biglib compiles with cgu_shards > 1 and publishes native archive action.
+	// Build 1 starts from a completely cold cache at -p=4 (no stdlib warmup),
+	// exercising the case where other packages occupy all worker slots so
+	// biglib executes its deterministic shard plan serially (extra==0).
 	out1, trace1 := runBuild(".")
 	args1 := readTraceBackendArgs(t, trace1, "example.com/cguaction/biglib")
 	shards1, _ := args1["cgu_shards"].(float64)
 	if shards1 <= 1 {
-		t.Fatalf("first build expected biglib cgu_shards > 1, got %v (args=%v)", shards1, args1)
+		t.Fatalf("cold build expected biglib cgu_shards > 1, got %v (args=%v)", shards1, args1)
 	}
 	if !strings.HasSuffix(out1, " 15") {
 		t.Fatalf("first build output = %q, want suffix ' 15'", out1)
 	}
 
-	// Export an unused symbol from dep so dep's export interface hash changes
-	// (invalidating biglib's package fingerprint cache) while biglib's lowered
-	// LLVM IR stays bit-identical -> must hit the sharded native archive action cache.
+	// Build 2 edits dep's export interface (invalidating biglib's frontend
+	// fingerprint) while keeping biglib's lowered LLVM IR identical. Because
+	// shard planning is decoupled from idle worker slots, biglib uses the exact
+	// same shard count and hits the sharded native archive action cache.
 	writeFile("dep/dep.go", `package dep
 
 //go:noinline
@@ -1000,16 +1000,19 @@ func Value(x int) int {
 
 func UnusedExtra() int { return 99 }
 `)
-	out3, trace3 := runBuild(".")
-	if !strings.HasSuffix(out3, " 45") {
-		t.Fatalf("third build output = %q, want suffix ' 45'", out3)
+	out2, trace2 := runBuild(".")
+	if !strings.HasSuffix(out2, " 45") {
+		t.Fatalf("second build output = %q, want suffix ' 45'", out2)
 	}
-	args3 := readTraceBackendArgs(t, trace3, "example.com/cguaction/biglib")
-	if hit, _ := args3["native_archive_action_hit"].(bool); !hit {
-		t.Fatalf("expected sharded native_archive_action_hit=true on interface-changing dep edit, got args=%v", args3)
+	args2 := readTraceBackendArgs(t, trace2, "example.com/cguaction/biglib")
+	if hit, _ := args2["native_archive_action_hit"].(bool); !hit {
+		t.Fatalf("expected cold-to-warm sharded native_archive_action_hit=true, got args=%v", args2)
 	}
-	if started, _ := args3["llvm_codegen_started"].(bool); started {
-		t.Fatalf("expected llvm_codegen_started=false on native archive action hit, got args=%v", args3)
+	if started, _ := args2["llvm_codegen_started"].(bool); started {
+		t.Fatalf("expected llvm_codegen_started=false on native archive action hit, got args=%v", args2)
+	}
+	if shards2, _ := args2["cgu_shards"].(float64); shards2 != shards1 {
+		t.Fatalf("expected matching cgu_shards=%v on warm hit, got %v", shards1, shards2)
 	}
 }
 
@@ -1045,12 +1048,24 @@ func TestParallelCodegenDebugPreservesAllGlobals(t *testing.T) {
 		}
 		writeFile(filepath.Join("biglib", fmt.Sprintf("dbg_globals_%d.go", fileIdx)), b.String())
 	}
+	// Also declare two zero-sized globals sharing zerobase storage where only
+	// the alphabetically later variable is referenced.
+	writeFile(filepath.Join("biglib", "dbg_zero_aliases.go"), `package biglib
+
+var ReviewAlias00Unused EmptyTag
+var ReviewAlias99Used EmptyTag
+
+//go:noinline
+func UseZeroAlias() *EmptyTag {
+	return &ReviewAlias99Used
+}
+`)
 	var mainSrc strings.Builder
 	mainSrc.WriteString("package main\n\nimport (\n\t\"fmt\"\n\t\"example.com/cgudbg/biglib\"\n)\n\nfunc main() {\n\tsum := 0\n")
 	for i := range 16 {
 		fmt.Fprintf(&mainSrc, "\tsum += biglib.UseDbgGlobal%02d(%d)\n", i, i+1)
 	}
-	mainSrc.WriteString("\t_, _, _ = biglib.RunAll()\n\tfmt.Println(sum)\n}\n")
+	mainSrc.WriteString("\tif biglib.UseZeroAlias() == nil { panic(\"nil\") }\n\t_, _, _ = biglib.RunAll()\n\tfmt.Println(sum)\n}\n")
 	writeFile("main.go", mainSrc.String())
 	writeFile("warmup/main.go", "package main\nimport \"fmt\"\nfunc main() { fmt.Println(0) }\n")
 
@@ -1145,6 +1160,11 @@ func TestParallelCodegenDebugPreservesAllGlobals(t *testing.T) {
 	var missing []string
 	for i := range 16 {
 		want := fmt.Sprintf("DbgGlobal%02d", i)
+		if !foundGlobals[want] {
+			missing = append(missing, want)
+		}
+	}
+	for _, want := range []string{"ReviewAlias00Unused", "ReviewAlias99Used"} {
 		if !foundGlobals[want] {
 			missing = append(missing, want)
 		}

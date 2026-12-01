@@ -1129,7 +1129,8 @@ func (p Package) DIGlobal(v Expr, name string, pos token.Position) {
 	if p == nil || v.impl.IsNil() || p.di == nil {
 		return
 	}
-	if _, ok := p.glbDbgVars[v]; ok {
+	key := glbDbgKey{val: v, name: name}
+	if _, ok := p.glbDbgVars[key]; ok {
 		return
 	}
 	gv := p.di.createGlobalVariableExpression(
@@ -1141,7 +1142,7 @@ func (p Package) DIGlobal(v Expr, name string, pos token.Position) {
 		false,
 	)
 	v.impl.AddMetadata(MD_dbg, gv.ll)
-	p.glbDbgVars[v] = true
+	p.glbDbgVars[key] = true
 }
 
 func (b Builder) DIGlobal(v Expr, name string, pos token.Position) {

@@ -284,7 +284,11 @@ func (p Package) ReplaceVarWith(name string, replacement Expr) bool {
 	}
 	global.impl.ReplaceAllUsesWith(replacement.impl)
 	global.impl.EraseFromParentAsGlobal()
-	delete(p.glbDbgVars, global.Expr)
+	for key := range p.glbDbgVars {
+		if key.val == global.Expr {
+			delete(p.glbDbgVars, key)
+		}
+	}
 	delete(p.vars, name)
 	return true
 }

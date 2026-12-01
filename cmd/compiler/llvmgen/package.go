@@ -770,7 +770,7 @@ func (p Program) NewPackageEx(name, pkgPath string, metaCollect bool) Package {
 	pyobjs := make(map[string]PyObjRef)
 	pymods := make(map[string]Global)
 	strs := make(map[string]llvm.Value)
-	glbDbgVars := make(map[Expr]bool)
+	glbDbgVars := make(map[glbDbgKey]bool)
 	nullPointerIsValidAttr := mod.Context().CreateEnumAttribute(llvm.AttributeKindID("null_pointer_is_valid"), 0)
 	framePointerAttr := mod.Context().CreateStringAttribute("frame-pointer", "non-leaf")
 	// Don't need reset p.needPyInit here
@@ -1042,6 +1042,11 @@ func (p Program) Uint64() Type {
 // Members also contains entries for "init" (the synthetic package
 // initializer) and "init#%d", the nth declared init function,
 // and unspecified other things too.
+type glbDbgKey struct {
+	val  Expr
+	name string
+}
+
 type aPackage struct {
 	mod  llvm.Module
 	path string
@@ -1053,7 +1058,7 @@ type aPackage struct {
 
 	di         diBuilder
 	cu         CompilationUnit
-	glbDbgVars map[Expr]bool
+	glbDbgVars map[glbDbgKey]bool
 
 	vars   map[string]Global
 	fns    map[string]Function

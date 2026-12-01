@@ -233,15 +233,14 @@ func (ctx *context) executeIsolatedPackageSharded(task *packageBuildTask, verbos
 	if plan == nil || plan.ShardCount <= 1 {
 		return false, nil
 	}
-	extra := acquireCGUExtraSlots(ctx.codegenBudget, plan.ShardCount-1)
-	if extra <= 0 {
-		return false, nil
-	}
-	defer releaseCGUExtraSlots(ctx.codegenBudget, extra)
-
 	// Keep plan.ShardCount deterministic for a given package and -p so archive
-	// contents and native archive action keys do not depend on scheduler timing;
-	// bound concurrent shard execution to the acquired 1+extra slots.
+	// contents and native archive action keys do not depend on scheduler timing
+	// (including cold-to-warm transitions where extra==0 on the cold build);
+	// idle budget tokens only control how many shards execute concurrently.
+	extra := acquireCGUExtraSlots(ctx.codegenBudget, plan.ShardCount-1)
+	if extra > 0 {
+		defer releaseCGUExtraSlots(ctx.codegenBudget, extra)
+	}
 	shards := plan.ShardCount
 	workers := 1 + extra
 
@@ -276,6 +275,12 @@ func (ctx *context) executeIsolatedPackageSharded(task *packageBuildTask, verbos
 	}
 
 	runShards := func(fn func(shardIdx int)) {
+		if workers <= 1 {
+			for s := range shards {
+				fn(s)
+			}
+			return
+		}
 		if workers >= shards {
 			var wg sync.WaitGroup
 			for s := 1; s < shards; s++ {
