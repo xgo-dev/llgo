@@ -5,7 +5,12 @@ import (
 	"go/types"
 )
 
-func canDecode(s *shape) bool {
+func canDecode(s *shape, eligibility map[*shape]bool) bool {
+	if ok, checked := eligibility[s]; checked {
+		return ok
+	}
+	// A shared shape can occur under many fields and at multiple call sites.
+	eligibility[s] = false
 	for _, t := range []types.Type{s.typ, types.NewPointer(s.typ)} {
 		methods := types.NewMethodSet(t)
 		for i := range methods.Len() {
@@ -15,14 +20,15 @@ func canDecode(s *shape) bool {
 			}
 		}
 	}
-	if s.elem != nil && !canDecode(s.elem) {
+	if s.elem != nil && !canDecode(s.elem, eligibility) {
 		return false
 	}
 	for _, field := range s.fields {
-		if !canDecode(field.value) {
+		if !canDecode(field.value, eligibility) {
 			return false
 		}
 	}
+	eligibility[s] = true
 	return true
 }
 

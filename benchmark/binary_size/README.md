@@ -127,14 +127,31 @@ before formatting. The writer exposes only `Write`, which avoids retaining
 other `*os.File` methods when formatting is their only reachability path. The
 write still uses `os.File.Write`, and debugger builds use the standard source.
 
-On closed WASI Wasm32 executables built with `-Oz`, a constant
-`fmt.Sprintf("%v", value)` can use a generated formatter for the operand's
-concrete type. The same pass runs in dev builds for Emscripten J32/J64 and
-macOS arm64 with `-Oz -lto=full -deadcodedrop -globaldce=false`. It supports
-scalars, arrays, slices, structs, maps with compound keys, pointers, channels,
-and `unsafe.Pointer`. The runtime helper provides typed sorting and buffer
-operations. Formatting methods and unresolved interfaces keep the generic
-path.
+Closed `-Oz` builds can generate a concrete formatter for a constant
+`fmt.Sprintf("%v", value)`. WASI Wasm32 uses size-mode wasm-opt. Development
+builds also support Emscripten J32/J64, macOS arm64 and Linux amd64/arm64 with
+`-Oz -lto=full -deadcodedrop -globaldce=false`. Emscripten also requires
+size-mode wasm-opt. The built-in Cortex-M and ESP32-C3 targets support the
+pass with `-Oz -lto=full -deadcodedrop` and their standard boot inputs.
+Thin LTO, external linking, coverage and debug information disable the pass.
+It supports scalars, arrays, slices, structs, maps with compound keys, pointers,
+channels and `unsafe.Pointer`. Formatting methods and unresolved interfaces
+keep the generic path. With `-v`, `llgo: retain generic fmt` identifies an open
+link, a foreign entry point or a reachable general formatter.
+
+With `-Oz -lto=full -deadcodedrop`, eligible executable entry packages can
+specialize `encoding/binary` `Size`, `Encode` and `Decode` for fixed layouts,
+and `encoding/json` `Marshal` for supported static shapes. Typed `Unmarshal`
+also requires the JSON v2 experiment on Go 1.26 or later. Dynamic uses and
+custom JSON methods keep the general codec. `-v` reports a selected
+specialization as `llgo: specialize fixed-size binary encoding` or
+`llgo: specialize statically typed JSON codec`.
+
+The internal `llgo.size.native` and `llgo.size.embedded` source profiles
+provide the stdout writers on supported native and embedded size builds.
+The compiler selects a lighter writer when link analysis proves the program
+cannot observe changes to the standard descriptor. Other calls keep the
+usual `os.Stdout` path.
 
 For size comparisons, report linked bytes and final optimized bytes separately,
 with the same Binaryen version and flags for each compiler. Include JavaScript,

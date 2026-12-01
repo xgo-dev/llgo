@@ -2,15 +2,19 @@ package jsonspecialize
 
 import (
 	"go/ast"
+	"go/parser"
+	"go/token"
 	"go/types"
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"testing"
 
 	"github.com/xgo-dev/llgo/internal/packages"
 	gopackages "golang.org/x/tools/go/packages"
+	"golang.org/x/tools/go/types/typeutil"
 )
 
 func TestRewriteJSONDecode(t *testing.T) {
@@ -71,5 +75,58 @@ func TestRewriteJSONDecode(t *testing.T) {
 	}
 	if decoded != 2 {
 		t.Fatalf("decoded %d call sites, want 2", decoded)
+	}
+}
+
+func TestRewriteJSONDecodeSharedShapeEligibility(t *testing.T) {
+	const depth = 18
+	var typ types.Type = types.Typ[types.Int]
+	for level := range depth {
+		ptr := types.NewPointer(typ)
+		record := types.NewStruct([]*types.Var{
+			types.NewField(token.NoPos, nil, "Left", ptr, false),
+			types.NewField(token.NoPos, nil, "Right", ptr, false),
+		}, nil)
+		name := types.NewTypeName(token.NoPos, nil, "Level"+strconv.Itoa(level), nil)
+		typ = types.NewNamed(name, record, nil)
+	}
+	var known typeutil.Map
+	record := planShape(typ, &known)
+	if record == nil || record.fields[0].value != record.fields[1].value {
+		t.Fatal("expected a shared decode shape")
+	}
+	eligibility := make(map[*shape]bool)
+	if !canDecode(record, eligibility) {
+		t.Fatal("shared shape should support decoding")
+	}
+	if got, want := len(eligibility), 2*depth+1; got != want {
+		t.Fatalf("cached %d shapes, want %d", got, want)
+	}
+
+	const source = `package example
+	type custom int
+	func (*custom) UnmarshalText([]byte) error { return nil }
+	var result struct { A, B []custom }
+	`
+	files := token.NewFileSet()
+	file, err := parser.ParseFile(files, "types.go", source, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pkg, err := (&types.Config{}).Check("example", files, []*ast.File{file}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	custom := planShape(pkg.Scope().Lookup("result").Type(), &known)
+	if custom == nil {
+		t.Fatal("custom decoder should still support encoding")
+	}
+	for _, root := range []*shape{custom, custom.fields[1].value} {
+		if canDecode(root, eligibility) {
+			t.Fatal("custom decoder should retain the standard path")
+		}
+		if ok, checked := eligibility[root]; ok || !checked {
+			t.Fatal("decode rejection should be cached")
+		}
 	}
 }
