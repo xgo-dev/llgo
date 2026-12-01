@@ -127,6 +127,7 @@ func (c *context) refreshCgoPackage(cfg *packages.Config, p *packages.Package, o
 	if err != nil {
 		// A tool wrapper may accept cmd/cgo but reject a separate -E probe.
 		// Let the Go driver regenerate this package and report its own errors.
+		c.preloadUncacheable.Store(true)
 		if c.buildConf.Verbose {
 			fmt.Fprintf(os.Stderr, "cgo %s: refreshing uncertified inputs: %v\n", p.ID, err)
 		}
@@ -189,7 +190,7 @@ func (c *context) cgoTypeInputKey(cfg *packages.Config, p *packages.Package, fir
 	}
 	commands := commandEnv{dir: p.Dir, environ: tool.env}
 	// Depfile lookup is private to this worker.
-	probe := &context{conf: cfg, buildConf: c.buildConf, crossCompile: c.crossCompile, commands: commands, cacheManager: c.cacheManager, llvmVersion: tool.id}
+	probe := &context{conf: cfg, buildConf: c.buildConf, crossCompile: c.crossCompile, commands: commands, cacheManager: c.cacheManager, llvmVersion: tool.id, preloadDeps: c.preloadDeps}
 	plan, err := probe.nativeCgoInputs(nil, preambles, decls)
 	if err != nil {
 		return "", err
@@ -207,6 +208,9 @@ func (c *context) cgoTypeInputKey(cfg *packages.Config, p *packages.Package, fir
 			return cmd, append([]string{"-x", "c"}, input.compilerArgs...)
 		})
 		cleanup()
+		if probe.preloadUncacheable.Load() {
+			c.preloadUncacheable.Store(true)
+		}
 		if err != nil {
 			return "", err
 		}

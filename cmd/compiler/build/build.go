@@ -556,6 +556,10 @@ const (
 
 var llssaInitOnce sync.Once
 
+// newLLVMProgramFunc constructs the LLVM program for a build invocation.
+// Tests may wrap it to verify that pre-load executable hits skip LLVM creation.
+var newLLVMProgramFunc = llvmgen.NewProgram
+
 func Do(args []string, conf *Config) ([]Package, error) {
 	return Build(Invocation{Args: args, Config: conf})
 }
@@ -849,76 +853,6 @@ func buildInvocation(inv Invocation, plan *initialBuildPlan) (result []Package, 
 		CompactCallerLocations: conf.Goarch == "wasm" && conf.PCLNMode == PCLNExternal && !slices.Contains(splitSourcePatchBuildTags(conf.Tags), "llgo.wasm.debugger"),
 	}
 	preloadOptions := frontendOptions
-	llssaInitOnce.Do(func() {
-		llvmgen.Initialize(llvmgen.InitAll)
-	})
-
-	prog := llvmgen.NewProgram(target)
-	prog.DisableBoundsChecks(conf.DisableBoundsChecks)
-	if conf.Mode != ModeGen {
-		// ModeGen callers (llgen and the golden suites) read LPkg.String()
-		// after Do returns and dispose the program themselves; every other
-		// mode's outputs are files or a spawned process, so the compile's
-		// LLVM context can be released when Do finishes. In-process
-		// drivers that build many packages per process (the cltest run
-		// harness) otherwise accumulate every compile's C++-side memory.
-		defer prog.Dispose()
-	}
-	prog.EnableGoGlobalDCE(conf.goGlobalDCEEnabled())
-	prog.EnableDeadcodeDrop(conf.deadcodeDropEnabled())
-	prog.EnableGCRoots(wasmGC)
-	prog.EnableLogicalGoroutineLocality(usesSingleWorkerWasmScheduler(conf))
-	prog.EnableThreadLocalGCRoots(useThreadLocalGCRoots(conf, wasmGC, wasmWorkers))
-	prog.EnableCooperativeSafepoints(wasmGC || wasmWorkers.Enabled())
-	if conf.PthreadStackSize > 0 {
-		prog.SetPthreadStackSize(uint64(conf.PthreadStackSize))
-	}
-	prog.EnableLTOPluginMarkers(conf.LTOPlugin.Enabled())
-	prog.EnableCodeViewDebugInfo(emitCodeView)
-	funcInfo := conf.Mode != ModeGen && conf.PCLNMode != PCLNNone
-	prog.EnableFuncInfoMetadata(funcInfo)
-	// Keep PC-line anchors for precise runtime locations. Darwin DWARF builds
-	// suppress only entry-address sites, which disturb LLDB lexical scopes.
-	prog.EnableFuncInfoSites(shouldEnablePCLNSites(conf, funcInfo))
-	sizes := func(_ types.Sizes, _, _ string) types.Sizes {
-		return prog.TypeContext()
-	}
-	dedup := packages.NewDeduper()
-	dedup.SetParallelism(conf.parallelism())
-	dedup.SetTypeContext(prog.TypeContext())
-	var syntaxErr error
-	var syntaxErrMu sync.Mutex
-	recordSyntaxErr := func(err error) {
-		syntaxErrMu.Lock()
-		defer syntaxErrMu.Unlock()
-		if syntaxErr == nil {
-			syntaxErr = err
-		}
-	}
-	loadSyntaxErr := func() error {
-		syntaxErrMu.Lock()
-		defer syntaxErrMu.Unlock()
-		return syntaxErr
-	}
-	// Assigned before package loading invokes the preload callback.
-	var sourcePatchGOROOT string
-	dedup.SetPreload(func(pkg *packages.Package) {
-		if llruntime.SkipToBuild(pkg.PkgPath) {
-			return
-		}
-		if pkg.Name == "main" && pkg.ForTest != "" {
-			pkg.Types.Scope().Insert(types.NewConst(0, pkg.Types, abi.ForTestMarker, types.Typ[types.UntypedBool], constant.MakeBool(true)))
-		}
-		if dedup.IsExported(pkg.ID) && len(pkg.Syntax) == 0 {
-			cl.HydrateExportedPackageSyntax(prog, pkg.Types)
-			return
-		}
-		options := preloadOptions
-		options.AllowInternalDirectives = isStandardLibraryPackage(pkg, sourcePatchGOROOT)
-		if err := cl.ParsePkgSyntaxWithOptions(prog, cfg.Fset, pkg.Types, pkg.Syntax, options); err != nil {
-			recordSyntaxErr(err)
-		}
-	})
 
 	if patterns == nil {
 		patterns = []string{"."}
@@ -934,11 +868,9 @@ func buildInvocation(inv Invocation, plan *initialBuildPlan) (result []Package, 
 	conf.GOEXPERIMENT = sourceGo.GOEXPERIMENT
 	conf.sourceGoVersion = sourceGo.GOVERSION
 	conf.toolTags = slices.Clone(sourceGo.toolTags)
-	if slices.Contains(sourceGo.toolTags, "goexperiment.simd") && (conf.Goarch == "amd64" || conf.Goarch == "arm64" || conf.Goarch == "wasm") {
+	simdRewrite := slices.Contains(sourceGo.toolTags, "goexperiment.simd") && (conf.Goarch == "amd64" || conf.Goarch == "arm64" || conf.Goarch == "wasm")
+	if simdRewrite {
 		cfg.Mode &^= packages.NeedExportFile
-		dedup.SetRewrite(func(pkg *packages.Package) (bool, error) {
-			return rewritePortableSIMD(pkg, conf.Goarch)
-		})
 	}
 	cfg.Env = sourceGo.apply(cfg.Env)
 	cfg.Env = cgoMetadataEnvironment(cfg.Env, sourceGo.GOVERSION, export.Toolchain.TargetTriple)
@@ -972,15 +904,6 @@ func buildInvocation(inv Invocation, plan *initialBuildPlan) (result []Package, 
 	if err != nil {
 		return nil, err
 	}
-	dedup.SetLLGoFiles(llgoFiles)
-	cfg.ParseFile = func(fset *token.FileSet, filename string, src []byte) (*ast.File, error) {
-		if data, ok := conf.Overlay[filename]; ok {
-			src = data
-		}
-		// We implicitly promise to keep doing ast.Object resolution. :(
-		const mode = parser.AllErrors | parser.ParseComments
-		return parser.ParseFile(fset, filename, src, mode)
-	}
 
 	// Default runtime globals must be registered before frontend cache keys are
 	// computed and before packages are built. The generated program must report
@@ -988,8 +911,116 @@ func buildInvocation(inv Invocation, plan *initialBuildPlan) (result []Package, 
 	// the toolchain used to build llgo.
 	addDefaultRuntimeGlobals(conf, sourcePatchGOROOT, sourcePatchGoVersion)
 
+	var preloadKey string
+	var cachedLLVMVersion string
+	if preloadExecutableEligible(inv, conf) {
+		preloadCtx := &context{
+			conf:            cfg,
+			buildConf:       conf,
+			crossCompile:    export,
+			commands:        commands,
+			goVersion:       sourcePatchGoVersion,
+			mode:            conf.Mode,
+			frontendOptions: frontendOptions,
+		}
+		preloadKey = preLoadExecutableKey(preloadCtx, cfg, sourceGo, llgoFiles, patterns)
+		cachedLLVMVersion = preloadCtx.llvmVersion
+		if outPath, hit := tryPreLoadExecutableHit(preloadCtx, preloadKey); hit {
+			span := buildTrace.startCoordinator("reuse executable", map[string]any{"output": outPath, "preload": true})
+			span.done()
+			return nil, nil
+		}
+	}
+
+	llssaInitOnce.Do(func() {
+		llvmgen.Initialize(llvmgen.InitAll)
+	})
+
+	prog := newLLVMProgramFunc(target)
+	prog.DisableBoundsChecks(conf.DisableBoundsChecks)
+	if conf.Mode != ModeGen {
+		// ModeGen callers (llgen and the golden suites) read LPkg.String()
+		// after Do returns and dispose the program themselves; every other
+		// mode's outputs are files or a spawned process, so the compile's
+		// LLVM context can be released when Do finishes. In-process
+		// drivers that build many packages per process (the cltest run
+		// harness) otherwise accumulate every compile's C++-side memory.
+		defer prog.Dispose()
+	}
+	prog.EnableGoGlobalDCE(conf.goGlobalDCEEnabled())
+	prog.EnableDeadcodeDrop(conf.deadcodeDropEnabled())
+	prog.EnableGCRoots(wasmGC)
+	prog.EnableLogicalGoroutineLocality(usesSingleWorkerWasmScheduler(conf))
+	prog.EnableThreadLocalGCRoots(useThreadLocalGCRoots(conf, wasmGC, wasmWorkers))
+	prog.EnableCooperativeSafepoints(wasmGC || wasmWorkers.Enabled())
+	if conf.PthreadStackSize > 0 {
+		prog.SetPthreadStackSize(uint64(conf.PthreadStackSize))
+	}
+	prog.EnableLTOPluginMarkers(conf.LTOPlugin.Enabled())
+	prog.EnableCodeViewDebugInfo(emitCodeView)
+	funcInfo := conf.Mode != ModeGen && conf.PCLNMode != PCLNNone
+	prog.EnableFuncInfoMetadata(funcInfo)
+	// Keep PC-line anchors for precise runtime locations. Darwin DWARF builds
+	// suppress only entry-address sites, which disturb LLDB lexical scopes.
+	prog.EnableFuncInfoSites(shouldEnablePCLNSites(conf, funcInfo))
+	sizes := func(_ types.Sizes, _, _ string) types.Sizes {
+		return prog.TypeContext()
+	}
+	dedup := packages.NewDeduper()
+	dedup.SetParallelism(conf.parallelism())
+	dedup.SetTypeContext(prog.TypeContext())
+	if simdRewrite {
+		dedup.SetRewrite(func(pkg *packages.Package) (bool, error) {
+			return rewritePortableSIMD(pkg, conf.Goarch)
+		})
+	}
+	var syntaxErr error
+	var syntaxErrMu sync.Mutex
+	recordSyntaxErr := func(err error) {
+		syntaxErrMu.Lock()
+		defer syntaxErrMu.Unlock()
+		if syntaxErr == nil {
+			syntaxErr = err
+		}
+	}
+	loadSyntaxErr := func() error {
+		syntaxErrMu.Lock()
+		defer syntaxErrMu.Unlock()
+		return syntaxErr
+	}
+	dedup.SetPreload(func(pkg *packages.Package) {
+		if llruntime.SkipToBuild(pkg.PkgPath) {
+			return
+		}
+		if pkg.Name == "main" && pkg.ForTest != "" {
+			pkg.Types.Scope().Insert(types.NewConst(0, pkg.Types, abi.ForTestMarker, types.Typ[types.UntypedBool], constant.MakeBool(true)))
+		}
+		if dedup.IsExported(pkg.ID) && len(pkg.Syntax) == 0 {
+			cl.HydrateExportedPackageSyntax(prog, pkg.Types)
+			return
+		}
+		options := preloadOptions
+		options.AllowInternalDirectives = isStandardLibraryPackage(pkg, sourcePatchGOROOT)
+		if err := cl.ParsePkgSyntaxWithOptions(prog, cfg.Fset, pkg.Types, pkg.Syntax, options); err != nil {
+			recordSyntaxErr(err)
+		}
+	})
+	dedup.SetLLGoFiles(llgoFiles)
+
 	inputDigests := new(sourceDigests)
-	discovery := &context{sourceDigests: inputDigests, conf: cfg, buildConf: conf, prog: prog, crossCompile: export, commands: commands, goVersion: sourcePatchGoVersion, mode: conf.Mode, frontendOptions: frontendOptions}
+	cfg.ParseFile = func(fset *token.FileSet, filename string, src []byte) (*ast.File, error) {
+		if data, ok := conf.Overlay[filename]; ok {
+			src = data
+		} else {
+			inputDigests.recordParsed(filename, src)
+		}
+		// We implicitly promise to keep doing ast.Object resolution. :(
+		const mode = parser.AllErrors | parser.ParseComments
+		return parser.ParseFile(fset, filename, src, mode)
+	}
+
+	preloadDeps := new(preloadDepTracker)
+	discovery := &context{sourceDigests: inputDigests, conf: cfg, buildConf: conf, prog: prog, crossCompile: export, commands: commands, goVersion: sourcePatchGoVersion, mode: conf.Mode, frontendOptions: frontendOptions, llvmVersion: cachedLLVMVersion, preloadDeps: preloadDeps}
 	typeLoader := newFrontendTypeLoader(discovery, patterns)
 	prepareInitialTypeLoad := typeLoader != nil
 	if typeLoader != nil {
@@ -1183,6 +1214,10 @@ func buildInvocation(inv Invocation, plan *initialBuildPlan) (result []Package, 
 		codegenBudget:   make(chan struct{}, max(1, conf.parallelism())),
 		goVersion:       sourcePatchGoVersion,
 		defaultGODEBUG:  defaultGODEBUG,
+		preloadDeps:     preloadDeps,
+	}
+	if discovery.preloadUncacheable.Load() {
+		ctx.preloadUncacheable.Store(true)
 	}
 	defer ctx.closePackageMetas()
 	defer ctx.closePackageArchiveBuffers()
@@ -1218,7 +1253,7 @@ func buildInvocation(inv Invocation, plan *initialBuildPlan) (result []Package, 
 		typeLoader.ctx = ctx
 	}
 	if inv.artifactOnly && !inv.multipleInitials && ctx.frontend != nil {
-		ctx.executableAction = ctx.newExecutableAction(buildMode)
+		ctx.executableAction = ctx.newExecutableAction(buildMode, preloadKey, altPkgs)
 		if action := ctx.executableAction; action != nil {
 			defer action.close()
 			if action.hit(ctx) {
@@ -2126,6 +2161,8 @@ type context struct {
 	depfileChecksOnce   sync.Once
 	depfileChecks       *depfileCheckCache
 	pkgInputsMu         sync.RWMutex
+	preloadDeps         *preloadDepTracker
+	preloadUncacheable  atomic.Bool
 
 	// plan9asm package policy parsed from env.
 	plan9asmOnce  sync.Once

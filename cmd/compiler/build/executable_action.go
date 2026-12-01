@@ -17,6 +17,7 @@ import (
 	"github.com/xgo-dev/llgo/cmd/compiler/cl"
 	"github.com/xgo-dev/llgo/cmd/compiler/clang"
 	"github.com/xgo-dev/llgo/cmd/compiler/internal/cachelock"
+	"github.com/xgo-dev/llgo/cmd/compiler/packages"
 	"github.com/xgo-dev/llgo/cmd/compiler/quoted"
 	"github.com/xgo-dev/llgo/ssa"
 )
@@ -35,9 +36,12 @@ type executableAction struct {
 	key, path, output, staged string
 	lock                      *os.File
 	record                    *executableReceipt
+	preload                   *preloadExecutableState
+	preloadPath               string
+	preloadWorkers            int
 }
 
-func (c *context) newExecutableAction(mode ssa.BuilderMode) *executableAction {
+func (c *context) newExecutableAction(mode ssa.BuilderMode, preloadKey string, altPkgs []*packages.Package) *executableAction {
 	cfg := c.buildConf
 	if runtime.GOOS != "darwin" || cfg.Goos != "darwin" || cfg.Target != "" || cfg.Goarch != runtime.GOARCH ||
 		c.mode != ModeBuild || cfg.BuildMode != BuildModeExe || len(c.initial) != 1 || c.initial[0].Name != "main" ||
@@ -62,6 +66,7 @@ func (c *context) newExecutableAction(mode ssa.BuilderMode) *executableAction {
 	// Re-evaluate link directives whose pkg-config expansion may change
 	// independently of source, flags, and the previous linker's input files.
 	var libs []string
+	var externLinks []preloadExternLink
 	for _, pkg := range f.orderedPackages() {
 		if kind, spec := cl.PkgKindOf(pkg.Types); kind == cl.PkgLinkExtern {
 			args, _, _ := externalLinkArgs(c.commands, spec)
@@ -70,6 +75,7 @@ func (c *context) newExecutableAction(mode ssa.BuilderMode) *executableAction {
 			}
 			libs = append(libs, pkg.ID)
 			libs = append(libs, args...)
+			externLinks = append(externLinks, preloadExternLink{Spec: spec, Args: args})
 		}
 	}
 	options := *cfg
@@ -85,11 +91,20 @@ func (c *context) newExecutableAction(mode ssa.BuilderMode) *executableAction {
 	if err != nil {
 		return nil
 	}
-	action := &executableAction{key: digestBytes(buf), output: out.Out}
-	action.path = filepath.Join(c.ensureCacheManager().root, "executables", digestBytes([]byte(out.Out))+".json")
-	action.lock, err = cachelock.Acquire(action.path + ".lock")
+	cacheRoot := c.ensureCacheManager().root
+	action := &executableAction{
+		key:            digestBytes(buf),
+		output:         out.Out,
+		path:           executableOutputReceiptPath(cacheRoot, out.Out),
+		preloadWorkers: max(1, cfg.parallelism()),
+	}
+	action.lock, err = cachelock.Acquire(executableOutputLockPath(cacheRoot, out.Out))
 	if err != nil {
 		return nil
+	}
+	if preloadKey != "" {
+		action.preloadPath = preloadExecutableReceiptPath(cacheRoot, preloadKey)
+		action.preload = c.capturePreLoadExecutable(preloadKey, out.Out, altPkgs, externLinks)
 	}
 	return action
 }
@@ -126,6 +141,10 @@ func (a *executableAction) hit(c *context) bool {
 		if got, err := digestFile(p); err != nil || got != want {
 			return false
 		}
+	}
+	// Backfill preload receipt under the output lock if it was missing/stale.
+	if a.preload != nil && a.preload.verifyUnchangedOnDisk(a.preloadWorkers) {
+		a.writePreloadReceipt(&r)
 	}
 	return true
 }
@@ -401,6 +420,31 @@ func (a *executableAction) stage() bool {
 	return true
 }
 
+func (a *executableAction) writePreloadReceipt(r *executableReceipt) {
+	if r == nil || r.OutputHash == "" || a.preload == nil {
+		return
+	}
+	pr := preloadExecutableReceipt{
+		Version:       preloadExecutableReceiptVersion,
+		InvocationKey: a.preload.invocationKey,
+		Action:        r.Action,
+		OutputPath:    a.output,
+		OutputHash:    r.OutputHash,
+		OutputMode:    r.OutputMode,
+		DriverJob:     r.DriverJob,
+		Args:          r.Args,
+		LinkFiles:     r.Files,
+		LinkMissing:   r.Missing,
+		ExternLinks:   a.preload.externLinks,
+		WatchedFiles:  a.preload.watchedFiles,
+		WatchedDirs:   a.preload.watchedDirs,
+		WatchedMiss:   a.preload.watchedMiss,
+	}
+	if raw, err := json.Marshal(pr); err == nil {
+		_ = writeManifest(a.preload.path, string(raw))
+	}
+}
+
 func (a *executableAction) publish() error {
 	if a.record != nil {
 		hash, err := digestFile(a.staged)
@@ -412,10 +456,22 @@ func (a *executableAction) publish() error {
 	if err := os.Rename(a.staged, a.output); err != nil {
 		return err
 	}
+	// Remove our private staging directory before re-verifying watched package
+	// directories (which commonly include filepath.Dir(a.output)).
+	_ = os.RemoveAll(filepath.Dir(a.staged))
 	if a.record != nil && a.record.OutputHash != "" {
 		if raw, err := json.Marshal(a.record); err == nil {
 			_ = writeManifest(a.path, string(raw))
 		}
+	}
+	if preloadExecutableBeforePublishHook != nil {
+		preloadExecutableBeforePublishHook(a.output)
+	}
+	if a.record != nil && a.record.OutputHash != "" && a.preload != nil && a.preload.verifyUnchangedOnDisk(a.preloadWorkers) {
+		a.writePreloadReceipt(a.record)
+	} else if a.preloadPath != "" {
+		// Sources changed mid-build or build became uncacheable: drop any stale preload receipt.
+		_ = os.Remove(a.preloadPath)
 	}
 	return nil
 }

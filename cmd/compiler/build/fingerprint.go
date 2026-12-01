@@ -30,6 +30,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"github.com/xgo-dev/llgo/cmd/compiler/clang"
 	"go.yaml.in/yaml/v3"
@@ -341,7 +342,8 @@ func digestBytes(data []byte) string {
 // certification for one build. Overlays belong to their caller and never enter
 // the disk map. Only digests, not file contents, are retained.
 type sourceDigests struct {
-	disk sync.Map
+	disk               sync.Map
+	mutatedDuringBuild atomic.Bool
 }
 
 type fileDigest struct {
@@ -351,6 +353,24 @@ type fileDigest struct {
 
 type embedFileDigest = fileDigest
 
+func (m *sourceDigests) recordParsed(path string, data []byte) {
+	if m == nil || path == "" || data == nil {
+		return
+	}
+	path = filepath.Clean(path)
+	sum := digestBytes(data)
+	fn := func() (string, error) { return sum, nil }
+	if prev, loaded := m.disk.LoadOrStore(path, fn); loaded {
+		if prevSum, err := prev.(func() (string, error))(); err != nil || prevSum != sum {
+			m.mutatedDuringBuild.Store(true)
+		}
+	}
+}
+
+func (m *sourceDigests) mutated() bool {
+	return m != nil && m.mutatedDuringBuild.Load()
+}
+
 func (m *sourceDigests) hash(path string, overlay map[string][]byte) (string, error) {
 	if data, ok := overlay[path]; ok {
 		return digestBytes(data), nil
@@ -358,10 +378,11 @@ func (m *sourceDigests) hash(path string, overlay map[string][]byte) (string, er
 	if m == nil {
 		return digestFile(path)
 	}
-	if load, ok := m.disk.Load(path); ok {
+	clean := filepath.Clean(path)
+	if load, ok := m.disk.Load(clean); ok {
 		return load.(func() (string, error))()
 	}
-	load, _ := m.disk.LoadOrStore(path, sync.OnceValues(func() (string, error) { return digestFile(path) }))
+	load, _ := m.disk.LoadOrStore(clean, sync.OnceValues(func() (string, error) { return digestFile(clean) }))
 	return load.(func() (string, error))()
 }
 
@@ -780,6 +801,7 @@ func digestNativeInputs(ctx *context, inputs []llgoFileInput, overlay map[string
 				depPath = ctx.ensureCacheManager().DepfilePath(depKey)
 				if raw, err := os.ReadFile(depPath); err == nil {
 					if df, err := unmarshalDepfile(raw); err == nil && df.Key == depKey && validateDepfileCached(df, ctx.depfileCheckCache()) {
+						ctx.preloadDeps.record(df)
 						objectSource = df.ObjectSource
 						preprocessedHash = df.PreprocessedHash
 						ok = true
@@ -836,6 +858,7 @@ func digestNativeInputs(ctx *context, inputs []llgoFileInput, overlay map[string
 					}
 				}
 				preprocessedHash = hex.EncodeToString(hash.Sum(nil))
+				depRecorded := false
 				if tmpDep != "" {
 					if depBytes, err := os.ReadFile(tmpDep); err == nil {
 						deps := parseMakeDepfile(string(depBytes))
@@ -851,20 +874,26 @@ func digestNativeInputs(ctx *context, inputs []llgoFileInput, overlay map[string
 							if dirStats, err := statDepfileDirs(watchedDirs); err == nil {
 								missing := collectShadowingMissingPaths(searchDirs, deps, contents)
 								objectSource = nativeSourceDigest(stats, contents)
-								if raw, err := marshalDepfile(&depfileRecord{
+								df := &depfileRecord{
 									ObjectSource:     objectSource,
 									Key:              depKey,
 									PreprocessedHash: preprocessedHash,
 									Files:            stats,
 									Dirs:             dirStats,
 									Missing:          missing,
-								}); err == nil {
+								}
+								ctx.preloadDeps.record(df)
+								depRecorded = true
+								if raw, err := marshalDepfile(df); err == nil {
 									_ = writeFileAtomicBytes(depPath, raw)
 								}
 							}
 						}
 					}
 					_ = os.Remove(tmpDep)
+				}
+				if !depRecorded {
+					ctx.preloadUncacheable.Store(true)
 				}
 			}
 			ctx.llgoFileHashMu.Lock()
