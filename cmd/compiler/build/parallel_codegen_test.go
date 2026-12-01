@@ -934,10 +934,10 @@ func main() {
 	fmt.Printf("%d %d %d %d\n", sum, cnt, inits, biglib.FromDep(5))
 }
 `)
-	writeFile("warmup/main.go", "package main\nimport \"fmt\"\nfunc main() { fmt.Println(0) }\n")
-
 	cacheDir := t.TempDir()
-	t.Setenv("LLGO_CACHE", cacheDir)
+	oldCacheRoot := cacheRootFunc
+	cacheRootFunc = func() string { return cacheDir }
+	t.Cleanup(func() { cacheRootFunc = oldCacheRoot })
 	t.Setenv("LLGO_BUILD_CACHE", "1")
 
 	runBuild := func(pattern string) (string, string) {
@@ -974,23 +974,40 @@ func main() {
 		return strings.TrimSpace(string(out)), tracePath
 	}
 
-	// Build 1 starts from a completely cold cache at -p=4 (no stdlib warmup),
-	// exercising the case where other packages occupy all worker slots so
-	// biglib executes its deterministic shard plan serially (extra==0).
+	// Build 1 starts from an isolated empty cache at -p=4 with zero borrowable
+	// extra slots deterministically forced (simulating a saturated scheduler on
+	// a cold build). biglib must still execute its deterministic shard plan
+	// serially (workers==1) and publish the sharded native archive action.
+	origAcquire := cguAcquireExtraSlots
+	t.Cleanup(func() { cguAcquireExtraSlots = origAcquire })
+	var zeroSlotCalls atomic.Int64
+	cguAcquireExtraSlots = func(budget chan struct{}, maxExtra int) int {
+		zeroSlotCalls.Add(1)
+		return 0
+	}
 	out1, trace1 := runBuild(".")
+	if zeroSlotCalls.Load() == 0 {
+		t.Fatal("expected cold build to query cguAcquireExtraSlots")
+	}
 	args1 := readTraceBackendArgs(t, trace1, "example.com/cguaction/biglib")
 	shards1, _ := args1["cgu_shards"].(float64)
 	if shards1 <= 1 {
-		t.Fatalf("cold build expected biglib cgu_shards > 1, got %v (args=%v)", shards1, args1)
+		t.Fatalf("cold build with zero idle slots expected biglib cgu_shards > 1, got %v (args=%v)", shards1, args1)
 	}
 	if !strings.HasSuffix(out1, " 15") {
 		t.Fatalf("first build output = %q, want suffix ' 15'", out1)
 	}
 
-	// Build 2 edits dep's export interface (invalidating biglib's frontend
-	// fingerprint) while keeping biglib's lowered LLVM IR identical. Because
-	// shard planning is decoupled from idle worker slots, biglib uses the exact
-	// same shard count and hits the sharded native archive action cache.
+	// Build 2 restores normal idle-slot borrowing and edits dep's export
+	// interface (invalidating biglib's frontend fingerprint) while keeping
+	// biglib's lowered LLVM IR identical. biglib must borrow > 0 slots yet keep
+	// the exact same shard count and hit the sharded native archive action cache.
+	var warmBorrowed atomic.Int64
+	cguAcquireExtraSlots = func(budget chan struct{}, maxExtra int) int {
+		got := origAcquire(budget, maxExtra)
+		warmBorrowed.Add(int64(got))
+		return got
+	}
 	writeFile("dep/dep.go", `package dep
 
 //go:noinline
@@ -1003,6 +1020,9 @@ func UnusedExtra() int { return 99 }
 	out2, trace2 := runBuild(".")
 	if !strings.HasSuffix(out2, " 45") {
 		t.Fatalf("second build output = %q, want suffix ' 45'", out2)
+	}
+	if warmBorrowed.Load() <= 0 {
+		t.Fatal("expected warm build to borrow > 0 idle CGU slots")
 	}
 	args2 := readTraceBackendArgs(t, trace2, "example.com/cguaction/biglib")
 	if hit, _ := args2["native_archive_action_hit"].(bool); !hit {

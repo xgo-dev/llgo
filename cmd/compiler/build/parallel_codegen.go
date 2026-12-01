@@ -21,7 +21,10 @@ import (
 
 const parallelCodegenMaxCGUs = 6
 
-var errCGUInvariantFallback = errors.New("cgu shard invariant requires single-module fallback")
+var (
+	errCGUInvariantFallback = errors.New("cgu shard invariant requires single-module fallback")
+	cguAcquireExtraSlots    = acquireCGUExtraSlots
+)
 
 func countNativeObjectBuffers(bufs []packageArchiveBuffer) int {
 	n := 0
@@ -237,7 +240,7 @@ func (ctx *context) executeIsolatedPackageSharded(task *packageBuildTask, verbos
 	// contents and native archive action keys do not depend on scheduler timing
 	// (including cold-to-warm transitions where extra==0 on the cold build);
 	// idle budget tokens only control how many shards execute concurrently.
-	extra := acquireCGUExtraSlots(ctx.codegenBudget, plan.ShardCount-1)
+	extra := cguAcquireExtraSlots(ctx.codegenBudget, plan.ShardCount-1)
 	if extra > 0 {
 		defer releaseCGUExtraSlots(ctx.codegenBudget, extra)
 	}
