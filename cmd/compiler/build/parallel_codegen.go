@@ -159,7 +159,7 @@ func parallelCodegenMaxShards(ctx *context, pkg llvmgen.Package) int {
 		return 1
 	}
 	mod := pkg.Module()
-	if mod.IsNil() || moduleHasGlobalAlias(mod) {
+	if mod.IsNil() || moduleHasGlobalAlias(mod) || moduleHasEscapingBlockAddress(mod) {
 		return 1
 	}
 	definedFuncs := 0
@@ -230,6 +230,67 @@ func valueHasGlobalAliasUse(v gllvm.Value, depth int) bool {
 	return false
 }
 
+// moduleHasEscapingBlockAddress reports whether any blockaddress(@fn, %bb)
+// constant in mod is referenced outside fn itself (for example in a global jump
+// table initializer or another function). Stripping fn's basic blocks in a CGU
+// shard that does not own fn would replace such blockaddress entries with
+// inttoptr (i32 1 to ptr), silently corrupting runtime dispatch even though
+// LLVMVerifyModule and linking still succeed. Intra-function blockaddress uses
+// (such as LLGo's defer indirectbr inside fn) remain safe because fn's body and
+// uses are kept or stripped together.
+func moduleHasEscapingBlockAddress(mod gllvm.Module) bool {
+	for fn := mod.FirstFunction(); !fn.IsNil(); fn = gllvm.NextFunction(fn) {
+		if fn.IsDeclaration() {
+			continue
+		}
+		for u := fn.FirstUse(); !u.IsNil(); u = u.NextUse() {
+			user := u.User()
+			if isBlockAddressValue(user) && blockAddressEscapesFunction(user, fn, 0) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func isBlockAddressValue(v gllvm.Value) bool {
+	return !v.IsNil() && !v.IsAConstant().IsNil() && v.IsAGlobalValue().IsNil() &&
+		v.OperandsCount() == 2 && !v.Operand(1).IsABasicBlock().IsNil()
+}
+
+func blockAddressEscapesFunction(v gllvm.Value, ownerFn gllvm.Value, depth int) bool {
+	if depth > parallelCodegenMaxUseDepth {
+		return true
+	}
+	for u := v.FirstUse(); !u.IsNil(); u = u.NextUse() {
+		user := u.User()
+		if user.IsNil() {
+			continue
+		}
+		if !user.IsAInstruction().IsNil() {
+			if user.InstructionParent().Parent() != ownerFn {
+				return true
+			}
+			continue
+		}
+		if !user.IsAConstant().IsNil() && user.IsAGlobalValue().IsNil() {
+			if blockAddressEscapesFunction(user, ownerFn, depth+1) {
+				return true
+			}
+			continue
+		}
+		// GlobalVariable (e.g. jump table), GlobalAlias, Function, or unknown user.
+		return true
+	}
+	return false
+}
+
+func writeBitcodeFile(mod gllvm.Module, path string) error {
+	buf := gllvm.WriteBitcodeToMemoryBuffer(mod)
+	defer buf.Dispose()
+	return os.WriteFile(path, buf.Bytes(), 0o600)
+}
+
 func emitPackageObjectsParallel(ctx *context, pkgPath, exportFile string, pkg llvmgen.Package, shards int) ([]packageArchiveBuffer, error) {
 	mod := pkg.Module()
 	plan := planCGUShards(mod, shards)
@@ -239,12 +300,12 @@ func emitPackageObjectsParallel(ctx *context, pkgPath, exportFile string, pkg ll
 		return nil, err
 	}
 	tmpPath := tmpFile.Name()
-	defer os.Remove(tmpPath)
-	if err := gllvm.WriteBitcodeToFile(mod, tmpFile); err != nil {
-		tmpFile.Close()
+	if err := tmpFile.Close(); err != nil {
+		os.Remove(tmpPath)
 		return nil, err
 	}
-	if err := tmpFile.Close(); err != nil {
+	defer os.Remove(tmpPath)
+	if err := writeBitcodeFile(mod, tmpPath); err != nil {
 		return nil, err
 	}
 
@@ -711,24 +772,32 @@ func isLLVMReservedGlobal(name string) bool {
 }
 
 func stripLLVMFunctionBody(fn gllvm.Value) {
-	for bb := fn.FirstBasicBlock(); !bb.IsNil(); bb = gllvm.NextBasicBlock(bb) {
-		for ins := bb.FirstInstruction(); !ins.IsNil(); ins = gllvm.NextInstruction(ins) {
-			if ins.Type().TypeKind() != gllvm.VoidTypeKind {
-				ins.ReplaceAllUsesWith(gllvm.Undef(ins.Type()))
+	if !fn.FirstBasicBlock().IsNil() {
+		// Redirect intra-function block references to a temporary empty block
+		// and erase each original BasicBlock directly (without erasing
+		// instructions one-by-one). In LLVM 22, erasing instructions
+		// individually moves attached DbgRecords into
+		// LLVMContextImpl::TrailingDbgRecords, which ~BasicBlock() does not
+		// clear; erasing populated BasicBlocks directly invokes
+		// DbgMarker::eraseFromParent() on every instruction and leaks nothing.
+		deadBB := fn.GlobalParent().Context().AddBasicBlock(fn, "")
+		var oldBBs []gllvm.BasicBlock
+		for bb := fn.FirstBasicBlock(); !bb.IsNil() && bb != deadBB; bb = gllvm.NextBasicBlock(bb) {
+			oldBBs = append(oldBBs, bb)
+			for ins := bb.FirstInstruction(); !ins.IsNil(); ins = gllvm.NextInstruction(ins) {
+				if ins.Type().TypeKind() != gllvm.VoidTypeKind {
+					ins.ReplaceAllUsesWith(gllvm.Undef(ins.Type()))
+				}
 			}
 		}
-	}
-	for bb := fn.FirstBasicBlock(); !bb.IsNil(); bb = gllvm.NextBasicBlock(bb) {
-		for ins := bb.FirstInstruction(); !ins.IsNil(); {
-			next := gllvm.NextInstruction(ins)
-			ins.EraseFromParentAsInstruction()
-			ins = next
+		deadVal := deadBB.AsValue()
+		for _, bb := range oldBBs {
+			bb.AsValue().ReplaceAllUsesWith(deadVal)
 		}
-	}
-	for bb := fn.FirstBasicBlock(); !bb.IsNil(); {
-		next := gllvm.NextBasicBlock(bb)
-		bb.EraseFromParent()
-		bb = next
+		for _, bb := range oldBBs {
+			bb.EraseFromParent()
+		}
+		deadBB.EraseFromParent()
 	}
 	fn.SetPersonality(gllvm.Value{})
 	fn.SetComdat(gllvm.Comdat{})

@@ -194,11 +194,13 @@ func (f *frontendCache) inputKey(pkg Package) (string, error) {
 				}
 			}
 			n.inputs = append(n.inputs, current.ID+"\x00"+dep.ID+"\x00"+moduleVersion(dep.Module)+"\x00"+f.consumerKey(dep.ID))
-			if dep.Module != nil && moduleVersion(dep.Module) == "" {
-				localDep = true
-			}
-			if f.hasLocalDep[dep.ID] {
-				localDep = true
+			if !isRuntimePkg(dep.PkgPath) {
+				if dep.Module != nil && moduleVersion(dep.Module) == "" {
+					localDep = true
+				}
+				if f.hasLocalDep[dep.ID] {
+					localDep = true
+				}
 			}
 			if ids := f.pkgInlineIDs[dep.ID]; len(ids) > 0 {
 				if depInline == nil {

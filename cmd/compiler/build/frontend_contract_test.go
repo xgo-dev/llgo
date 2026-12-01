@@ -10,6 +10,8 @@ import (
 	"go/ast"
 	"go/parser"
 	"go/token"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -430,6 +432,9 @@ func Forward(x int) int { return leaf.Calc(x) + 3 }
 		t.Fatal(err)
 	}
 
+	proxySrv := httptest.NewServer(http.FileServer(http.Dir(proxyDir)))
+	defer proxySrv.Close()
+
 	modCacheDir := t.TempDir()
 	t.Cleanup(func() {
 		_ = filepath.WalkDir(modCacheDir, func(path string, d os.DirEntry, err error) error {
@@ -439,7 +444,7 @@ func Forward(x int) int { return leaf.Calc(x) + 3 }
 			return nil
 		})
 	})
-	t.Setenv("GOPROXY", "file://"+filepath.ToSlash(proxyDir))
+	t.Setenv("GOPROXY", proxySrv.URL)
 	t.Setenv("GOSUMDB", "off")
 	t.Setenv("GOMODCACHE", modCacheDir)
 

@@ -5,7 +5,6 @@ package build
 
 import (
 	"fmt"
-	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -61,15 +60,7 @@ func TestPrepareCGUShardModuleVerifiesAllShards(t *testing.T) {
 	}
 
 	bcPath := filepath.Join(t.TempDir(), "test.bc")
-	f, err := os.Create(bcPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := gllvm.WriteBitcodeToFile(srcMod, f); err != nil {
-		f.Close()
-		t.Fatal(err)
-	}
-	if err := f.Close(); err != nil {
+	if err := writeBitcodeFile(srcMod, bcPath); err != nil {
 		t.Fatal(err)
 	}
 
@@ -188,15 +179,7 @@ func TestPrepareCGUShardModuleKeepsSingleShardPrivatesLocal(t *testing.T) {
 	}
 
 	bcPath := filepath.Join(t.TempDir(), "locality.bc")
-	f, err := os.Create(bcPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := gllvm.WriteBitcodeToFile(srcMod, f); err != nil {
-		f.Close()
-		t.Fatal(err)
-	}
-	if err := f.Close(); err != nil {
+	if err := writeBitcodeFile(srcMod, bcPath); err != nil {
 		t.Fatal(err)
 	}
 
@@ -278,6 +261,148 @@ func TestModuleHasGlobalAliasDetectsDirectAndConstExprAliases(t *testing.T) {
 	gllvm.AddAlias(mod, fnTy, 0, fn, "alt_review_test")
 	if !moduleHasGlobalAlias(mod) {
 		t.Fatal("expected module with function GlobalAlias to return true")
+	}
+}
+
+func TestModuleHasEscapingBlockAddress(t *testing.T) {
+	ctx := gllvm.NewContext()
+	defer ctx.Dispose()
+	i32 := ctx.Int32Type()
+	ptrTy := gllvm.PointerType(ctx.Int8Type(), 0)
+	fnTy := gllvm.FunctionType(i32, []gllvm.Type{i32}, false)
+
+	// Case 1: intra-function blockaddress (like Go defer indirectbr) is safe.
+	modLocal := ctx.NewModule("ba_local")
+	defer modLocal.Dispose()
+	b := ctx.NewBuilder()
+	defer b.Dispose()
+
+	fn := gllvm.AddFunction(modLocal, "local_defer", fnTy)
+	entry := ctx.AddBasicBlock(fn, "entry")
+	l0 := ctx.AddBasicBlock(fn, "l0")
+	l1 := ctx.AddBasicBlock(fn, "l1")
+	b.SetInsertPointAtEnd(entry)
+	cond := b.CreateICmp(gllvm.IntEQ, fn.Param(0), gllvm.ConstInt(i32, 0, false), "c")
+	dest := b.CreateSelect(cond, gllvm.BlockAddress(fn, l0), gllvm.BlockAddress(fn, l1), "dest")
+	ibr := b.CreateIndirectBr(dest, 2)
+	ibr.AddDest(l0)
+	ibr.AddDest(l1)
+	b.SetInsertPointAtEnd(l0)
+	b.CreateRet(gllvm.ConstInt(i32, 11, false))
+	b.SetInsertPointAtEnd(l1)
+	b.CreateRet(gllvm.ConstInt(i32, 29, false))
+	if err := gllvm.VerifyModule(modLocal, gllvm.ReturnStatusAction); err != nil {
+		t.Fatalf("modLocal invalid: %v", err)
+	}
+	if moduleHasEscapingBlockAddress(modLocal) {
+		t.Fatal("expected intra-function blockaddress to be safe for CGU sharding")
+	}
+
+	// Case 2: global jump table referencing blockaddress must disable sharding.
+	modGlobal := ctx.NewModule("ba_global")
+	defer modGlobal.Dispose()
+	dfn := gllvm.AddFunction(modGlobal, "dispatch", fnTy)
+	dentry := ctx.AddBasicBlock(dfn, "entry")
+	dl0 := ctx.AddBasicBlock(dfn, "l0")
+	dl1 := ctx.AddBasicBlock(dfn, "l1")
+	arrTy := gllvm.ArrayType(ptrTy, 2)
+	jt := gllvm.AddGlobal(modGlobal, arrTy, "jt")
+	jt.SetInitializer(gllvm.ConstArray(ptrTy, []gllvm.Value{
+		gllvm.BlockAddress(dfn, dl0),
+		gllvm.BlockAddress(dfn, dl1),
+	}))
+	b.SetInsertPointAtEnd(dentry)
+	gep := b.CreateInBoundsGEP(arrTy, jt, []gllvm.Value{gllvm.ConstInt(i32, 0, false), dfn.Param(0)}, "slot")
+	target := b.CreateLoad(ptrTy, gep, "target")
+	dibr := b.CreateIndirectBr(target, 2)
+	dibr.AddDest(dl0)
+	dibr.AddDest(dl1)
+	b.SetInsertPointAtEnd(dl0)
+	b.CreateRet(gllvm.ConstInt(i32, 11, false))
+	b.SetInsertPointAtEnd(dl1)
+	b.CreateRet(gllvm.ConstInt(i32, 29, false))
+	if err := gllvm.VerifyModule(modGlobal, gllvm.ReturnStatusAction); err != nil {
+		t.Fatalf("modGlobal invalid: %v", err)
+	}
+	if !moduleHasEscapingBlockAddress(modGlobal) {
+		t.Fatal("expected global jump table blockaddress to disable CGU sharding")
+	}
+}
+
+func TestParallelCodegenSkipsModuleWithBlockAddressJumpTable(t *testing.T) {
+	t.Setenv("GOWORK", "off")
+	var src strings.Builder
+	src.WriteString("package main\nimport \"os\"\n")
+	src.WriteString("//go:noinline\nfunc dispatchTable(i int32) int32 { return i - 99 }\n")
+	for i := range 140 {
+		fmt.Fprintf(&src, "//go:noinline\nfunc fn%d(x int) int { if x < 0 { return -x }; return x + %d }\n", i, i)
+	}
+	src.WriteString("func main() {\n\tsum := 0\n")
+	for i := range 140 {
+		fmt.Fprintf(&src, "\tsum += fn%d(1)\n", i)
+	}
+	src.WriteString("\tn := int32(len(os.Args))\n")
+	src.WriteString("\tprintln(sum, dispatchTable(n-1)+dispatchTable(n))\n}\n")
+
+	dir := writeMultiBuildModule(t, map[string]string{"main.go": src.String()})
+	for _, p := range []int{1, 4} {
+		t.Run(fmt.Sprintf("p=%d", p), func(t *testing.T) {
+			cfg := NewDefaultConf(ModeBuild)
+			cfg.OptLevel = optlevel.Os
+			cfg.BuildParallelism = p
+			cfg.ForceRebuild = true
+			cfg.OutFile = filepath.Join(dir, fmt.Sprintf("probe_jt_p%d%s", p, defaultAppExt(cfg)))
+			injected := false
+			cfg.ModuleHook = func(pkg Package) {
+				if pkg.Name != "main" || pkg.LPkg == nil {
+					return
+				}
+				mod := pkg.LPkg.Module()
+				lctx := mod.Context()
+				for fn := mod.FirstFunction(); !fn.IsNil(); fn = gllvm.NextFunction(fn) {
+					if fn.IsDeclaration() || !strings.HasSuffix(fn.Name(), ".dispatchTable") {
+						continue
+					}
+					// Replace body with a non-constant global jump table using blockaddress.
+					stripLLVMFunctionBody(fn)
+					fn.SetLinkage(gllvm.ExternalLinkage)
+					i32 := lctx.Int32Type()
+					ptrTy := gllvm.PointerType(lctx.Int8Type(), 0)
+					arrTy := gllvm.ArrayType(ptrTy, 2)
+					entry := lctx.AddBasicBlock(fn, "entry")
+					l0 := lctx.AddBasicBlock(fn, "l0")
+					l1 := lctx.AddBasicBlock(fn, "l1")
+					jt := gllvm.AddGlobal(mod, arrTy, "jt_review_test")
+					jt.SetGlobalConstant(false)
+					jt.SetInitializer(gllvm.ConstArray(ptrTy, []gllvm.Value{
+						gllvm.BlockAddress(fn, l0),
+						gllvm.BlockAddress(fn, l1),
+					}))
+					b := lctx.NewBuilder()
+					defer b.Dispose()
+					b.SetInsertPointAtEnd(entry)
+					slot := b.CreateInBoundsGEP(arrTy, jt, []gllvm.Value{gllvm.ConstInt(i32, 0, false), fn.Param(0)}, "slot")
+					target := b.CreateLoad(ptrTy, slot, "target")
+					ibr := b.CreateIndirectBr(target, 2)
+					ibr.AddDest(l0)
+					ibr.AddDest(l1)
+					b.SetInsertPointAtEnd(l0)
+					b.CreateRet(gllvm.ConstInt(i32, 11, false))
+					b.SetInsertPointAtEnd(l1)
+					b.CreateRet(gllvm.ConstInt(i32, 29, false))
+					injected = true
+					return
+				}
+			}
+			if _, err := Build(Invocation{Args: []string{"."}, Dir: dir, Config: cfg}); err != nil {
+				t.Fatalf("build with -p=%d and blockaddress jump table failed: %v", p, err)
+			}
+			if !injected {
+				t.Fatal("expected ModuleHook to inject blockaddress jump table into dispatchTable")
+			}
+			// Runtime assertion: sum=9870 and dispatchTable(0)+dispatchTable(1)=11+29=40.
+			assertBuiltProgram(t, cfg.OutFile, "9870 40")
+		})
 	}
 }
 
@@ -385,19 +510,21 @@ func TestParallelCodegenEndToEndLargePackage(t *testing.T) {
 	for i := range 140 {
 		fmt.Fprintf(&src, "//go:noinline\nfunc fn%d(x int) int { if x < 0 { return -x + secret }; return x + %d }\n", i, i)
 	}
+	src.WriteString("//go:noinline\nfunc withDefer(x int) (res int) {\n\tdefer func() { res += 1 }()\n\treturn x\n}\n")
 	src.WriteString("func main() {\n\tsum := 0\n")
 	for i := range 140 {
 		fmt.Fprintf(&src, "\tsum += fn%d(1)\n", i)
 	}
-	src.WriteString("\tprintln(sum)\n}\n")
+	src.WriteString("\tprintln(withDefer(sum))\n}\n")
 
 	dir := writeMultiBuildModule(t, map[string]string{"main.go": src.String()})
 	cfg := NewDefaultConf(ModeBuild)
 	cfg.OptLevel = optlevel.Os
+	cfg.BuildParallelism = 4
 	cfg.OutFile = filepath.Join(dir, "probe"+defaultAppExt(cfg))
 	if _, err := Build(Invocation{Args: []string{"."}, Dir: dir, Config: cfg}); err != nil {
 		t.Fatal(err)
 	}
-	// sum_{i=0..139} (1 + i) = 140 + 139*140/2 = 9870
-	assertBuiltProgram(t, cfg.OutFile, "9870")
+	// sum_{i=0..139} (1 + i) + 1 = 9871
+	assertBuiltProgram(t, cfg.OutFile, "9871")
 }
