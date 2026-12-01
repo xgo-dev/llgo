@@ -32,4 +32,4 @@ replace github.com/xgo-dev/llgo/runtime => ./runtime
 // v0.51.0 plus the generic-method wrapper fix; remove when upstream includes it.
 replace golang.org/x/tools => github.com/xgo-dev/tools v0.51.1
 
-replace github.com/xgo-dev/plan9asm => github.com/cpunion/plan9asm v0.0.0-20261201050012-0ebc8f77ca21
+replace github.com/xgo-dev/plan9asm => github.com/cpunion/plan9asm v0.0.0-20261201061753-f612eb9ea6aa
