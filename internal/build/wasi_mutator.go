@@ -183,7 +183,8 @@ func probeWASIMutatorLink(ctx *context, plan *mainLinkPlan, dir string, verbose 
 		return probe, probeDir, nil
 	}
 	if ctx.shouldPrintCommands(verbose) {
-		fmt.Fprintf(os.Stderr, "llgo: retain WASI concurrent collector (%s)\n", reason)
+		fmt.Fprintln(os.Stderr, "llgo: retain WASI concurrent collector")
+		fmt.Fprintf(os.Stderr, "llgo: WASI single-mutator probe: %s\n", reason)
 		_, _ = diagnostics.WriteTo(os.Stderr)
 	}
 	return nil, "", os.RemoveAll(probeDir)
