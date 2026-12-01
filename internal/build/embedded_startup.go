@@ -30,7 +30,7 @@ func defineEmbeddedStartupMarker(pkg llssa.Package) {
 // entry module selects which guards to disable.
 var embeddedStartupPackages = []string{"errors", "io", "internal/oserror", "syscall", "internal/poll", "strconv", "time", llssa.PkgRuntime}
 
-func configureEmbeddedStartup(ctx *context, goroot string, inputs *linkPruningInputs) {
+func configureEmbeddedStartup(ctx *context, goroot string, inputs *linkPruningInputs, omitted []cl.OptionalInitializer) {
 	conf, stdout := ctx.buildConf, ctx.stdout
 	// The descriptor selector has already rejected opaque native entry
 	// points and raw symbol aliases. Compact startup also needs unobserved
@@ -107,6 +107,9 @@ func configureEmbeddedStartup(ctx *context, goroot string, inputs *linkPruningIn
 		return
 	}
 
+	// Ignore the guarded regions the final link already proved unused.
+	restore := omitInitializerEdges(omitted)
+	defer restore()
 	// Prove the standard-library startup bodies before changing the entry.
 	// The core runtime declares its startup requirements at their use sites.
 	dropped := make(map[*ssa.Package]bool)
@@ -164,12 +167,24 @@ func buildCompactEmbeddedEntry(ctx *context, pkg *packages.Package, preparation 
 func linkCompactEmbeddedEntry(ctx *context, plan *mainLinkPlan, output string, verbose bool) (bool, error) {
 	omitFloat := plan.embeddedPrintfFloatMarker != ""
 	inputs := slices.Concat([]string{plan.embeddedStartupEntry}, plan.linkInputs[1:])
-	linked, err := tryEmbeddedLink(ctx, plan, output, inputs, omitFloat, verbose, embeddedStartupMarker, espPrintfFloatMarker)
+	markers := []string{embeddedStartupMarker}
+	if omitFloat {
+		markers = append(markers, espPrintfFloatMarker)
+	}
+	missing, err := tryEmbeddedLink(ctx, plan, output, inputs, omitFloat, verbose, markers...)
+	if err == nil && missing == espPrintfFloatMarker {
+		omitFloat = false
+		inputs = slices.Concat([]string{plan.embeddedPrintfFloatMarker}, inputs)
+		missing, err = tryEmbeddedLink(ctx, plan, output, inputs, false, verbose, embeddedStartupMarker)
+	}
+	linked := err == nil && missing == ""
 	if err == nil && ctx.shouldPrintCommands(verbose) {
 		if linked {
 			fmt.Fprintln(os.Stderr, "llgo: select firmware console and passive startup")
 			if omitFloat {
 				fmt.Fprintln(os.Stderr, "llgo: omit unused ESP32-C3 floating-point printf")
+			} else if plan.embeddedPrintfFloatMarker != "" {
+				fmt.Fprintln(os.Stderr, "llgo: retain ESP32-C3 floating-point printf for Go builtin printing")
 			}
 		} else {
 			fmt.Fprintln(os.Stderr, "llgo: retain firmware initialization (live runtime dependency)")

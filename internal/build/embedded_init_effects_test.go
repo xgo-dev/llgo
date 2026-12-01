@@ -3,6 +3,7 @@ package build
 import (
 	"go/token"
 	"go/types"
+	"strings"
 	"testing"
 
 	llssa "github.com/xgo-dev/llgo/ssa"
@@ -21,13 +22,21 @@ func TestEmbeddedSizePruningConfigStartupEffects(t *testing.T) {
 		{"observable output", "func init() { println(\"init\") }", false},
 		{"explicit panic", "func init() { panic(\"init\") }", false},
 		{"pointer not proved", "var target *int; var v = *target", false},
+		{"pointer conversions", `var target *any; var raw = unsafe.Pointer(target); var typed = (*any)(raw)`, true},
+		{"unsafe pointer dereference", `var raw unsafe.Pointer; var value = *(*any)(raw)`, false},
+		{"unsafe pointer store", `var raw unsafe.Pointer; func init() { *(*any)(raw) = 1 }`, false},
 		{"dynamic division", "var d int; var v = 5 / d", false},
 		{"indirect call", "var f func() int; var v = f()", false},
 		{"loop", "var n int; func init(){ for n > 0 { n-- } }", false},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			prog := ssa.NewProgram(token.NewFileSet(), ssa.SanityCheckFunctions)
-			pkg := buildFormatTestPackage(t, prog, "example.test/effects", "package effects\n"+test.source, nil)
+			prefix := "package effects\n"
+			if strings.Contains(test.source, "unsafe.Pointer") {
+				prog.CreatePackage(types.Unsafe, nil, nil, true)
+				prefix += "import \"unsafe\"\n"
+			}
+			pkg := buildFormatTestPackage(t, prog, "example.test/effects", prefix+test.source, nil)
 			pkg.Build()
 			effects := startupEffects{
 				trusted: map[*types.Package]bool{pkg.Pkg: true},

@@ -1261,8 +1261,8 @@ func buildInvocation(inv Invocation, plan *initialBuildPlan) (result []Package, 
 		asmRoots = ctx.sizePruningInputs(sourcePatchGOROOT, wasiGuardedStaticData(conf, export, frontendOptions))
 		formatInputs = configureFormattingAndInits(ctx, sourcePatchGOROOT, asmRoots)
 	}
-	configureOptionalInitializers(ctx, sourcePatchGOROOT, formatInputs)
-	configureEmbeddedStartup(ctx, sourcePatchGOROOT, formatInputs)
+	omitted := configureOptionalInitializers(ctx, sourcePatchGOROOT, formatInputs)
+	configureEmbeddedStartup(ctx, sourcePatchGOROOT, formatInputs, omitted)
 	ctx.probeEmscriptenScheduler = canProbeEmscriptenScheduler(ctx, formatInputs)
 	ctx.probeWASIMutator = canProbeWASIMutator(ctx, formatInputs)
 	configureWasiReleaseDCE(ctx, asmRoots)

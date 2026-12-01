@@ -29,7 +29,7 @@ func TestESP32C3FlashSectionPlacement(t *testing.T) {
 }
 
 func TestESP32C3FlashSectionBounds(t *testing.T) {
-	for _, offset := range []uint32{0, esp32c3FlashSize - 1} {
+	for _, offset := range []uint32{0, espFlashImageSize - 1} {
 		out := bytes.NewBuffer([]byte{0xe9})
 		if err := appendESP32C3FlashSections(out, []*espImageSegment{{addr: offset, data: []byte{1, 2}}}); err == nil {
 			t.Errorf("accepted two bytes at offset %#x with a boot image present", offset)

@@ -6,9 +6,9 @@ import (
 	"go/token"
 	"go/types"
 	"slices"
+	"strings"
 
 	llssa "github.com/xgo-dev/llgo/ssa"
-	"strings"
 
 	"golang.org/x/tools/go/ssa"
 )
@@ -134,9 +134,15 @@ func (p *startupEffects) instruction(fn *ssa.Function, inst ssa.Instruction) err
 			}
 		}
 	case *ssa.Convert:
-		from, fromOK := v.X.Type().Underlying().(*types.Basic)
-		to, toOK := v.Type().Underlying().(*types.Basic)
-		if fromOK && toOK && from.Info()&types.IsInteger != 0 && to.Info()&types.IsInteger != 0 {
+		from, to := v.X.Type().Underlying(), v.Type().Underlying()
+		src, srcOK := from.(*types.Basic)
+		dst, dstOK := to.(*types.Basic)
+		if srcOK && dstOK && src.Info()&types.IsInteger != 0 && dst.Info()&types.IsInteger != 0 {
+			return nil
+		}
+		// The conversion itself performs no memory access. Dereferences and
+		// stores still need to prove their addresses independently.
+		if startupPointerCast(from, to) || startupPointerCast(to, from) {
 			return nil
 		}
 	case *ssa.Call:
@@ -156,6 +162,11 @@ func (p *startupEffects) instruction(fn *ssa.Function, inst ssa.Instruction) err
 		return p.check(callee)
 	}
 	return fmt.Errorf("unproved %T %v", inst, inst)
+}
+
+func startupPointerCast(from, to types.Type) bool {
+	_, pointer := from.(*types.Pointer)
+	return pointer && to == types.Typ[types.UnsafePointer]
 }
 
 func startupArray(value ssa.Value) (*types.Array, bool) {

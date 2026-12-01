@@ -467,7 +467,7 @@ func main() {`+tc.body+"}"+rawAlias)
 			if plan == nil {
 				t.Fatal("missing stdout plan")
 			}
-			configureOptionalInitializers(ctx, goroot, &linkPruningInputs{roots: tc.assembly})
+			omitted := configureOptionalInitializers(ctx, goroot, &linkPruningInputs{roots: tc.assembly})
 			callee := plan.regular
 			if tc.writer != "" {
 				callee = prog.ImportedPackage("os").Func(tc.writer)
@@ -493,7 +493,7 @@ func main() {`+tc.body+"}"+rawAlias)
 				if tc.externalFlags {
 					ctx.commands.environ = []string{"CCFLAGS=-DEXTERNAL"}
 				}
-				configureEmbeddedStartup(ctx, goroot, &linkPruningInputs{roots: tc.assembly})
+				configureEmbeddedStartup(ctx, goroot, &linkPruningInputs{roots: tc.assembly}, omitted)
 				if ctx.probeEmbeddedStartup != tc.compact {
 					t.Fatalf("compact startup=%t, want %t", ctx.probeEmbeddedStartup, tc.compact)
 				}

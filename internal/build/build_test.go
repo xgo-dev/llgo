@@ -149,6 +149,16 @@ func TestMain(m *testing.M) {
 			fmt.Fprintln(os.Stderr, "undefined symbol:", symbol)
 			os.Exit(8)
 		}
+		if mode == "require-compact-float" {
+			if !slices.Contains(os.Args, "float-marker.o") {
+				fmt.Fprintln(os.Stderr, "undefined symbol:", espPrintfFloatMarker)
+				os.Exit(8)
+			}
+			if !slices.Contains(os.Args, "compact-entry.o") || !slices.Contains(os.Args, espPrintfFloatRoot) {
+				fmt.Fprintln(os.Stderr, "retry lost compact startup or the float root")
+				os.Exit(8)
+			}
+		}
 		if mode == "missing-output" {
 			os.Exit(0)
 		}

@@ -134,12 +134,12 @@ func TestEmbeddedPrintfFloatRuntimeReference(t *testing.T) {
 
 func TestEmbeddedPrintfFloatSpeculativeLink(t *testing.T) {
 	for _, test := range []struct {
-		name, mode     string
-		linked, failed bool
+		name, mode                string
+		linked, failed, keepFloat bool
 	}{
 		{name: "publish reduced link", mode: "write", linked: true},
 		{name: "runtime marker selects fallback", mode: "undefined:" + embeddedStartupMarker},
-		{name: "float marker selects fallback", mode: "undefined:" + espPrintfFloatMarker},
+		{name: "float marker keeps compact startup", mode: "require-compact-float", linked: true, keepFloat: true},
 		{name: "unexpected linker failure", mode: "fail", failed: true},
 		{name: "failed artifact publication", mode: "missing-output", failed: true},
 	} {
@@ -170,8 +170,8 @@ func TestEmbeddedPrintfFloatSpeculativeLink(t *testing.T) {
 			if got, err := os.ReadFile(output); err != nil || string(got) != wantOutput {
 				t.Fatalf("firmware output = (%q, %v), want %q", got, err, wantOutput)
 			}
-			if forceFloat := slices.Contains(ctx.crossCompile.LDFLAGS, espPrintfFloatRoot); forceFloat == linked {
-				t.Fatalf("float root retained=%t, linked=%t", forceFloat, linked)
+			if forceFloat, want := slices.Contains(ctx.crossCompile.LDFLAGS, espPrintfFloatRoot), !linked || test.keepFloat; forceFloat != want {
+				t.Fatalf("float root retained=%t, want %t", forceFloat, want)
 			}
 			files, err := os.ReadDir(dir)
 			if err != nil || len(files) != 1 {

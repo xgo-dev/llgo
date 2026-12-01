@@ -26,15 +26,16 @@ func wasiGuardedStaticData(conf *Config, target crosscompile.Export, frontend cl
 }
 
 // Select unused initializers at the final link. Each package archive defines
-// the same guards for every executable in the selected size profile.
-func configureOptionalInitializers(ctx *context, goroot string, inputs *linkPruningInputs) {
+// the same guards for every executable in the selected size profile. Return
+// the omitted regions used by the embedded startup proof.
+func configureOptionalInitializers(ctx *context, goroot string, inputs *linkPruningInputs) []cl.OptionalInitializer {
 	conf := ctx.buildConf
 	hosted := hostedValueFormatSupport(conf, ctx.crossCompile, ctx.frontendOptions)
 	embedded := embeddedSizePruningConfig(conf, ctx.crossCompile, ctx.frontendOptions)
 	wasi := wasiGuardedStaticData(conf, ctx.crossCompile, ctx.frontendOptions)
 	if (!hosted && !embedded && !wasi) ||
 		ctx.progSSA == nil || ctx.frontend != nil || len(conf.SourceOverlay) != 0 {
-		return
+		return nil
 	}
 	wasm := conf.Goarch == "wasm"
 	native := hosted && !wasm
@@ -98,18 +99,18 @@ func configureOptionalInitializers(ctx *context, goroot string, inputs *linkPrun
 		environment = environmentSyscallPackage(ctx.progSSA)
 	}
 	if len(candidates) == 0 && environment == nil && darwinOS == nil && !wasi {
-		return
+		return nil
 	}
 	assembly := ctx.sizePruningRoots
 	if wasm || embedded {
 		closed := wasm && ctx.wasmClosedProgram || embedded && ctx.embeddedClosedProgram
 		if !closed || inputs == nil || inputs.opaqueAsmPkg != "" ||
 			len(ctx.initial) != 1 || hasOpaqueFormatExports(ctx, goroot) {
-			return
+			return nil
 		}
 		assembly = inputs.roots
 	} else if !ctx.nativeClosedProgram {
-		return
+		return nil
 	}
 
 	symbolRoots := make(map[string]bool)
@@ -159,11 +160,11 @@ func configureOptionalInitializers(ctx *context, goroot string, inputs *linkPrun
 		}
 	}
 	if len(roots) == 0 {
-		return
+		return nil
 	}
 	unused, reachable := unobservedInitializers(roots, candidates, sliceOwners, observedData, nil, false)
 	if reachable == nil {
-		return
+		return nil
 	}
 	if environment != nil {
 		configureReadOnlyEnvironment(ctx, environment, reachable, isSymbolRoot)
@@ -291,6 +292,10 @@ func configureOptionalInitializers(ctx *context, goroot string, inputs *linkPrun
 			fmt.Fprintf(os.Stderr, "llgo: omit unused standard file initializers (%d)\n", filesCount)
 		}
 	}
+	if embedded {
+		return slices.Collect(maps.Values(unused))
+	}
+	return nil
 }
 
 func initializerStoresCallback(value ssa.Value) bool {

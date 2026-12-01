@@ -126,11 +126,11 @@ func buildEmbeddedPrintfFloatMarker(ctx *context, exportFile string) (string, er
 }
 
 func linkEmbeddedPrintfFloat(ctx *context, plan *mainLinkPlan, output string, verbose bool) error {
-	linked, err := tryEmbeddedLink(ctx, plan, output, plan.linkInputs, true, verbose, espPrintfFloatMarker)
+	missing, err := tryEmbeddedLink(ctx, plan, output, plan.linkInputs, true, verbose, espPrintfFloatMarker)
 	if err != nil {
 		return err
 	}
-	if linked {
+	if missing == "" {
 		if ctx.shouldPrintCommands(verbose) {
 			fmt.Fprintln(os.Stderr, "llgo: omit unused ESP32-C3 floating-point printf")
 		}
@@ -143,17 +143,17 @@ func linkEmbeddedPrintfFloat(ctx *context, plan *mainLinkPlan, output string, ve
 	return linkObjFiles(ctx, output, inputs, plan.linkArgs, verbose)
 }
 
-// A missing marker rejects the speculative link. Leave the caller's link
-// flags and output alone until the reduced link has succeeded.
+// Report the missing marker when the linker rejects the speculative link.
+// Leave the caller's link flags and output alone until the link has succeeded.
 func tryEmbeddedLink(ctx *context, plan *mainLinkPlan, output string, inputs []string,
-	omitFloat, verbose bool, fallbackMarkers ...string) (bool, error) {
+	omitFloat, verbose bool, fallbackMarkers ...string) (string, error) {
 	dir := filepath.Dir(output)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return false, err
+		return "", err
 	}
 	temp, err := os.MkdirTemp(dir, ".llgo-embedded-link-*")
 	if err != nil {
-		return false, err
+		return "", err
 	}
 	defer os.RemoveAll(temp)
 	pending := filepath.Join(temp, filepath.Base(output))
@@ -166,18 +166,18 @@ func tryEmbeddedLink(ctx *context, plan *mainLinkPlan, output string, inputs []s
 	if err := linkObjFiles(probe, pending, inputs, plan.linkArgs, verbose); err != nil {
 		for _, marker := range fallbackMarkers {
 			if bytes.Contains(diagnostics.Bytes(), []byte("undefined symbol: "+marker)) {
-				return false, nil
+				return marker, nil
 			}
 		}
 		_, _ = diagnostics.WriteTo(os.Stderr)
-		return false, err
+		return "", err
 	}
 	_, _ = diagnostics.WriteTo(os.Stderr)
 	if err := os.Rename(pending, output); err != nil {
-		return false, err
+		return "", err
 	}
 	ctx.crossCompile.LDFLAGS = probe.crossCompile.LDFLAGS
-	return true, nil
+	return "", nil
 }
 
 func needsEmbeddedPrintfFloat(functions map[*ssa.Function]bool, linked map[*ssa.Package]bool, extern func(*ssa.Function) string) bool {

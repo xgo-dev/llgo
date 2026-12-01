@@ -20,7 +20,7 @@ type espImageSegment struct {
 	data []byte
 }
 
-const esp32c3FlashSize = 4 * 1024 * 1024
+const espFlashImageSize = 4 * 1024 * 1024
 
 // makeESPFirmareImage converts an input ELF file to an image file for an ESP32 or
 // ESP8266 chip. This is a special purpose image format just for the ESP chip
@@ -203,7 +203,7 @@ func makeESPFirmareImage(infile, outfile, format string) error {
 	// image to be a certain size.
 	if makeImage {
 		// Use a default image size of 4MB.
-		grow := esp32c3FlashSize - outf.Len()
+		grow := espFlashImageSize - outf.Len()
 		if grow > 0 {
 			fill := byte(0)
 			if flashMapped {
@@ -221,7 +221,7 @@ func makeESPFirmareImage(infile, outfile, format string) error {
 // windows. Keep these windows in sync with targets/esp32c3-flash.ld.
 func esp32c3FlashOffset(addr uint32) (uint32, bool) {
 	for _, base := range [...]uint32{0x42000000, 0x3c000000} {
-		if addr >= base && addr < base+esp32c3FlashSize {
+		if addr >= base && addr < base+espFlashImageSize {
 			return addr - base, true
 		}
 	}
@@ -237,7 +237,7 @@ func appendESP32C3FlashSections(out *bytes.Buffer, sections []*espImageSegment) 
 		if offset < out.Len() {
 			return fmt.Errorf("ESP32-C3 flash section at offset %#x overlaps preceding image data", offset)
 		}
-		if len(section.data) > esp32c3FlashSize-offset {
+		if len(section.data) > espFlashImageSize-offset {
 			return fmt.Errorf("ESP32-C3 flash section at offset %#x exceeds 4 MiB", offset)
 		}
 		out.Write(bytes.Repeat([]byte{0xff}, offset-out.Len()))
