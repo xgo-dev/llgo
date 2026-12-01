@@ -32,6 +32,22 @@ func emscriptenSizeStdout(conf *Config, target crosscompile.Export, frontend cl.
 		hostedValueFormatSupport(conf, target, frontend)
 }
 
+var sourceInitializerGuards = map[string][]string{
+	"syscall": {mutableEnvironmentGuard, wasiEnvironmentNeededGuard, wasiPathStateGuard, wasmFSNeededGuard},
+	"os":      {darwinExecutableCwdGuard, stdoutPollInitGuard},
+}
+
+// Check against package definitions collected before the final link, including
+// definitions from archives loaded from the package cache.
+func verifyInitializerGuardOverrides(guards []string, globals map[string]none) error {
+	for _, guard := range guards {
+		if _, ok := globals[guard]; !ok {
+			return fmt.Errorf("initializer guard %s has no package definition", guard)
+		}
+	}
+	return nil
+}
+
 // Select unused initializers at the final link. Each package archive defines
 // the same guards for every executable in the selected size profile.
 func configureOptionalInitializers(ctx *context, goroot string, inputs *linkPruningInputs) {
@@ -192,7 +208,7 @@ func configureOptionalInitializers(ctx *context, goroot string, inputs *linkPrun
 		keepFileWriter := ctx.prog.Target().WasmReflectBridges || isSymbolRoot(pollWriteSymbol)
 		updated := plan.specialize(unused, candidates, standardFiles, roots, keepFileWriter, analyze)
 		if plan.selected == plan.descriptor && emscriptenStdout &&
-			!emscriptenStdoutUnobserved(ctx.progSSA, roots, standardFiles, ctx.prog.Target().WasmReflectBridges, isSymbolRoot) {
+			!emscriptenStdoutUnobserved(ctx.progSSA, filterUnreferencedNetNewUnixFile(ctx, roots, assembly), standardFiles, ctx.prog.Target().WasmReflectBridges, isSymbolRoot) {
 			plan.rewrite(nil)
 			plan.selected = nil
 		} else {
@@ -200,6 +216,7 @@ func configureOptionalInitializers(ctx *context, goroot string, inputs *linkPrun
 		}
 		if plan.selected != nil {
 			usesDescriptor := plan.selected == plan.descriptor
+			ctx.emscriptenAsyncStdout = emscriptenStdout && usesDescriptor
 			if native && usesDescriptor {
 				// Disable the skip guard to capture the inherited nonblocking state.
 				ctx.initializerGuardsOff = append(ctx.initializerGuardsOff, stdoutPollInitGuard)

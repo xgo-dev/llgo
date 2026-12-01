@@ -164,9 +164,9 @@ func linkStagedWasm(ctx *context, plan *mainLinkPlan, output, dir string, verbos
 				}
 				return probe, probeDir, nil
 			}
-			// A missing scheduler marker means the direct variant itself requires
-			// the scheduler; retrying with embind/browser host would still fail.
-			if !strings.Contains(diag, emscriptenSchedulerMarker) {
+			// Retry a direct link only if adding the trimmed host back can
+			// provide an unresolved symbol.
+			if missingEmscriptenBrowserHost(diag) {
 				probe, probeDir, _, err := tryDirectEmscriptenLink(ctx, plan, &local, output, dir, verbose, false)
 				if err != nil {
 					return ctx, dir, err
@@ -203,7 +203,10 @@ func tryDirectEmscriptenLink(ctx *context, plan, local *mainLinkPlan, output, di
 		return nil, dir, "", err
 	}
 	probe := newLinkExecutionContext(ctx, plan)
-	configureEmscriptenDirectLink(&probe.crossCompile)
+	// Direct Go startup can still suspend at a callback-based host write.
+	if !plan.directWasmAsyncStdout {
+		configureEmscriptenDirectLink(&probe.crossCompile)
+	}
 	if plan.directWasmAllocator {
 		configureEmscriptenLibcLink(probe)
 	}
@@ -229,12 +232,27 @@ func tryDirectEmscriptenLink(ctx *context, plan, local *mainLinkPlan, output, di
 	err = executeMainLink(probe, &attempt, verbose)
 	// The ordinary fallback uses the same driver and Closure installation.
 	ctx.skipEmscriptenMinifier = probe.skipEmscriptenMinifier
+	diag := diagnostics.String()
 	if err == nil {
-		_, _ = diagnostics.WriteTo(os.Stderr)
-		return probe, probeDir, diagnostics.String(), nil
+		_, _ = fmt.Fprint(os.Stderr, diag)
+		return probe, probeDir, diag, nil
 	}
 	if rmErr := os.RemoveAll(probeDir); rmErr != nil {
-		return nil, dir, diagnostics.String(), rmErr
+		return nil, dir, diag, rmErr
 	}
-	return nil, dir, diagnostics.String(), nil
+	return nil, dir, diag, nil
+}
+
+func missingEmscriptenBrowserHost(diag string) bool {
+	if strings.Contains(diag, emscriptenSchedulerMarker) {
+		return false
+	}
+	for _, line := range strings.Split(diag, "\n") {
+		symbol := strings.Contains(line, "_emval_") || strings.Contains(line, "_embind_") ||
+			strings.Contains(line, "llgoBrowserFS") || strings.Contains(line, "wasm_fs")
+		if symbol && (strings.Contains(line, "undefined symbol") || strings.Contains(line, "undefined reference")) {
+			return true
+		}
+	}
+	return false
 }

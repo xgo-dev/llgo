@@ -814,3 +814,16 @@ func init() { nodeDIRECTORY = constants.intFlag(7) }
 		t.Fatalf("ambiguous directory init should return nil, got %v", got)
 	}
 }
+
+func TestInitializerGuardOverrides(t *testing.T) {
+	for _, guards := range sourceInitializerGuards {
+		for _, guard := range guards {
+			if err := verifyInitializerGuardOverrides([]string{guard}, map[string]none{guard: {}}); err != nil {
+				t.Error(err)
+			}
+			if err := verifyInitializerGuardOverrides([]string{guard}, nil); err == nil {
+				t.Errorf("accepted initializer guard %s without a package definition", guard)
+			}
+		}
+	}
+}

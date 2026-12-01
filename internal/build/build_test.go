@@ -164,7 +164,7 @@ func TestMain(m *testing.M) {
 			os.Exit(9)
 		}
 		if mode == "require-embind" && slices.Contains(os.Args, "-sERROR_ON_UNDEFINED_SYMBOLS=1") && !slices.Contains(os.Args, "-lembind") {
-			fmt.Fprintln(os.Stderr, "undefined symbol: llgo_emval_get_global")
+			fmt.Fprintln(os.Stderr, "undefined symbol: _emval_get_global")
 			os.Exit(8)
 		}
 		if mode == "require-embind" {

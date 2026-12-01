@@ -49,9 +49,10 @@ func configureWASIPathState(ctx *context, p *ssa.Package, roots []*ssa.Function,
 			return nil
 		}
 	}
+	paths := initializerCallPaths(result.CallGraph, roots, nil)
 	var operands [8]*ssa.Value
 	for fn := range result.Reachable {
-		if fn == init {
+		if fn == init || !mayReflect && !paths[fn] {
 			continue
 		}
 		for _, block := range fn.Blocks {
@@ -60,8 +61,7 @@ func configureWASIPathState(ctx *context, p *ssa.Package, roots []*ssa.Function,
 					continue
 				}
 				for _, operand := range inst.Operands(operands[:0]) {
-					if (*operand == cwd || *operand == preopens) &&
-						(mayReflect || hasCallPath(result.CallGraph, roots, fn, nil)) {
+					if *operand == cwd || *operand == preopens {
 						return nil
 					}
 				}

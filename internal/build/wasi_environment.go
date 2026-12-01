@@ -90,6 +90,8 @@ func configureWASIEnvironmentSnapshot(ctx *context, p *ssa.Package, roots []*ssa
 		}
 	}
 	ignored := wasiPathEnvironmentCall(p, pathInit)
+	paths := initializerCallPaths(result.CallGraph, roots, ignored)
+	var operands [8]*ssa.Value
 	copier := p.Func("llgoEnvironmentCopier")
 	copyenv, _ := p.Members["copyenv"].(*ssa.Global)
 	fillIndex := p.Func("llgoCopyEnvironmentIndex")
@@ -98,7 +100,7 @@ func configureWASIEnvironmentSnapshot(ctx *context, p *ssa.Package, roots []*ssa
 	// The snapshot store and its eager index builder only initialize the
 	// table. Any other reachable reference can observe or modify it.
 	for fn := range result.Reachable {
-		if fn == fillIndex {
+		if fn == fillIndex || !paths[fn] {
 			continue
 		}
 		for _, block := range fn.Blocks {
@@ -118,9 +120,8 @@ func configureWASIEnvironmentSnapshot(ctx *context, p *ssa.Package, roots []*ssa
 						}
 					}
 				}
-				for _, operand := range inst.Operands(nil) {
-					if global, ok := (*operand).(*ssa.Global); ok && slices.Contains(state, global) &&
-						hasCallPath(result.CallGraph, roots, fn, ignored) {
+				for _, operand := range inst.Operands(operands[:0]) {
+					if global, ok := (*operand).(*ssa.Global); ok && slices.Contains(state, global) {
 						return
 					}
 				}

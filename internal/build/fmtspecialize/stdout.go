@@ -86,7 +86,7 @@ func (g *formatSource) addStdout(info *types.Info, entry string, call *ast.CallE
 		fmt.Fprintf(&body, "dst = %s(dst, %s)\n", g.appendFunc(param.Type(), true), param.Name())
 	}
 	appendFormatLiteral(&body, parts[len(parts)-1])
-	fmt.Fprintf(&g.funcs, "func %s(%s) (int, error) {\nvar dst []byte\n%sreturn __llgo_std_fmt.LlgoPrintfValue(string(dst))\n}\n",
+	fmt.Fprintf(&g.funcs, "func %s(%s) (int, error) {\nvar buf [64]byte\ndst := buf[:0]\n%sreturn __llgo_std_fmt.LlgoPrintfValue(dst)\n}\n",
 		name, &signature, &body)
 	return name
 }

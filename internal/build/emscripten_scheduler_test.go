@@ -185,8 +185,10 @@ func TestEmscriptenSchedulerEmbindAndBrowserHostFallback(t *testing.T) {
 		wantDirect   bool
 		wantEmbind   bool
 		wantOmitHost bool
+		asyncStdout  bool
 		wantAsyncify bool
 	}{
+		{name: "direct startup with asynchronous host stdout", mode: "write-wasm", asyncStdout: true, wantDirect: true, wantOmitHost: true, wantAsyncify: true},
 		{name: "trim embind and host", mode: "write-wasm", wantDirect: true, wantEmbind: false, wantOmitHost: true, wantAsyncify: false},
 		{name: "retry keeping embind", mode: "require-embind", wantDirect: true, wantEmbind: true, wantOmitHost: false, wantAsyncify: false},
 		{name: "scheduler marker skips retry", mode: "reject-direct-wasm", wantDirect: false, wantEmbind: true, wantOmitHost: false, wantAsyncify: true},
@@ -208,6 +210,7 @@ func TestEmscriptenSchedulerEmbindAndBrowserHostFallback(t *testing.T) {
 				directWasmInputs:          []string{"direct.o", "embind.a"},
 				linkArgs:                  []string{"-lembind", "-sDEFAULT_TO_CXX"},
 				directWasmEmbindArchive:   "embind.a",
+				directWasmAsyncStdout:     tc.asyncStdout,
 				directWasmOmitBrowserHost: true,
 			}
 			result, stage, err := linkStagedWasm(ctx, plan, "app", dir, true)

@@ -238,3 +238,14 @@ func Getenv(key string) (string, bool) {
 		t.Fatalf("unrecognized initialization changed:\n%s", fallback)
 	}
 }
+
+func TestEnvironmentLookupGOROOT(t *testing.T) {
+	path := filepath.Join(runtime.GOROOT(), "src", "syscall", "env_unix.go")
+	source, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rewriteEnvironmentLookup(source) == nil {
+		t.Fatalf("unrecognized environment lookup in %s", path)
+	}
+}

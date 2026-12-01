@@ -87,3 +87,28 @@ func TestEmscriptenMinifierDriver(t *testing.T) {
 		})
 	}
 }
+
+func TestEmscriptenDefaultClosureAvailability(t *testing.T) {
+	root := t.TempDir()
+	for _, profile := range []struct{ goos, name string }{
+		{"linux", "google-closure-compiler"}, {"windows", "google-closure-compiler.cmd"},
+	} {
+		dir := filepath.Join(root, "node_modules", ".bin")
+		if err := os.MkdirAll(dir, 0755); err != nil {
+			t.Fatal(err)
+		}
+		if !emscriptenDefaultClosureMissing("None", root, profile.goos) {
+			t.Fatal("missing Closure installation was not detected")
+		}
+		if emscriptenDefaultClosureMissing("['global-closure']", root, profile.goos) ||
+			emscriptenDefaultClosureMissing("None", "", profile.goos) {
+			t.Fatal("overrode an explicit or unknown Closure installation")
+		}
+		if err := os.WriteFile(filepath.Join(dir, profile.name), nil, 0755); err != nil {
+			t.Fatal(err)
+		}
+		if emscriptenDefaultClosureMissing("None", root, profile.goos) {
+			t.Fatal("skipped the installed Closure compiler")
+		}
+	}
+}

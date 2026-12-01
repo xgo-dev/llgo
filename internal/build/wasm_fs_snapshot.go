@@ -12,7 +12,6 @@ import (
 	"strings"
 
 	"github.com/xgo-dev/llgo/cl"
-	"golang.org/x/tools/go/callgraph/rta"
 	"golang.org/x/tools/go/ssa"
 )
 
@@ -257,11 +256,15 @@ func configureEmscriptenSyscallFS(ctx *context, p *ssa.Package, roots []*ssa.Fun
 	defer restore()
 	mayReflect := ctx.prog.Target().WasmReflectBridges
 	analysisRoots := filterUnreferencedNetNewUnixFile(ctx, roots, assembly)
-	result := rta.Analyze(analysisRoots, !mayReflect)
+	result, analysisRoots := initializerReachability(analysisRoots, !mayReflect)
+	if result == nil {
+		return false
+	}
+	paths := initializerCallPaths(result.CallGraph, analysisRoots, nil)
 
 	var operands [8]*ssa.Value
 	for fn := range result.Reachable {
-		if fn == pkgInit || (dirInit != nil && fn == dirInit) {
+		if fn == pkgInit || (dirInit != nil && fn == dirInit) || !mayReflect && !paths[fn] {
 			continue
 		}
 		for _, block := range fn.Blocks {
@@ -270,8 +273,7 @@ func configureEmscriptenSyscallFS(ctx *context, p *ssa.Package, roots []*ssa.Fun
 					continue
 				}
 				for _, operand := range inst.Operands(operands[:0]) {
-					if operand != nil && watched[*operand] &&
-						(mayReflect || hasCallPath(result.CallGraph, analysisRoots, fn, nil)) {
+					if operand != nil && watched[*operand] {
 						return false
 					}
 				}

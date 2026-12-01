@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 
 	"github.com/xgo-dev/llgo/cl"
 	"github.com/xgo-dev/llgo/internal/crosscompile"
@@ -82,14 +83,17 @@ func buildWASIMutatorSelection(ctx *context, exportFile string) (string, error) 
 
 // Each supported WASI worker must be started via a thread-spawn import.
 // Keep the ordinary Go-thread runtime for opaque imports and exports too.
-func singleWASIMutator(path string) bool {
+func wasiMutatorRejection(path string) string {
 	report, err := sizereport.Collect(path, nil, "")
-	if err != nil || report.Wasm == nil || len(report.Wasm.Memories) != 1 {
-		return false
+	if err != nil {
+		return fmt.Sprintf("read linked module: %v", err)
+	}
+	if report.Wasm == nil || len(report.Wasm.Memories) != 1 {
+		return "expected one Wasm memory"
 	}
 	memory := report.Wasm.Memories[0]
 	if !memory.Imported || !memory.Shared || memory.Memory64 {
-		return false
+		return "expected shared imported Wasm32 memory"
 	}
 	for _, imp := range report.Wasm.Imports {
 		if imp.Kind == "memory" && imp.Module == "env" && imp.Name == "memory" {
@@ -97,26 +101,37 @@ func singleWASIMutator(path string) bool {
 		}
 		if imp.Kind != "function" || imp.Module != "wasi_snapshot_preview1" ||
 			imp.Name == "thread-spawn" || imp.Name == "thread_spawn" {
-			return false
+			return fmt.Sprintf("unexpected %s import %s.%s", imp.Kind, imp.Module, imp.Name)
 		}
 	}
 	hasStart := false
 	for _, exp := range report.Wasm.Exports {
+		var want string
 		switch exp.Name {
 		case "memory":
-			if exp.Kind != "memory" {
-				return false
-			}
+			want = "memory"
 		case "_start", "malloc", "free", "wasi_thread_start":
-			if exp.Kind != "function" {
-				return false
-			}
-			hasStart = hasStart || exp.Name == "_start"
-		default:
-			return false
+			want = "function"
+		}
+		if exp.Kind != want || want == "" {
+			return fmt.Sprintf("unexpected %s export %s", exp.Kind, exp.Name)
+		}
+		hasStart = hasStart || exp.Name == "_start"
+	}
+	if !hasStart {
+		return "missing _start export"
+	}
+	return ""
+}
+
+func wasiSizeAllocatorLinkFailure(diagnostics string) bool {
+	for _, line := range strings.Split(diagnostics, "\n") {
+		if strings.Contains(line, "emmalloc.o") &&
+			(strings.Contains(line, "error:") || strings.HasPrefix(line, ">>> ")) {
+			return true
 		}
 	}
-	return hasStart
+	return false
 }
 
 func probeWASIMutatorLink(ctx *context, plan *mainLinkPlan, dir string, verbose bool) (*context, string, error) {
@@ -141,14 +156,23 @@ func probeWASIMutatorLink(ctx *context, plan *mainLinkPlan, dir string, verbose 
 		diagnostics.Reset()
 	}
 	err = executeMainLink(probe, &attempt, verbose)
-	if err != nil && smallAllocator {
+	if err != nil && smallAllocator && wasiSizeAllocatorLinkFailure(diagnostics.String()) {
+		if ctx.shouldPrintCommands(verbose) {
+			fmt.Fprintf(os.Stderr, "llgo: retry WASI link with the original allocator:\n%s", &diagnostics)
+		}
 		probe = newLinkExecutionContext(ctx, plan)
 		diagnostics.Reset()
 		probe.linkDiagnostics = &diagnostics
 		smallAllocator = false
 		err = executeMainLink(probe, &attempt, verbose)
 	}
-	if err == nil && singleWASIMutator(attempt.outputPath) {
+	var reason string
+	if err == nil {
+		reason = wasiMutatorRejection(attempt.outputPath)
+	} else {
+		reason = fmt.Sprintf("probe link failed: %v", err)
+	}
+	if reason == "" {
 		_, _ = diagnostics.WriteTo(os.Stderr)
 		if ctx.shouldPrintCommands(verbose) {
 			fmt.Fprintln(os.Stderr, "llgo: link WASI collector for one mutator")
@@ -159,7 +183,8 @@ func probeWASIMutatorLink(ctx *context, plan *mainLinkPlan, dir string, verbose 
 		return probe, probeDir, nil
 	}
 	if ctx.shouldPrintCommands(verbose) {
-		fmt.Fprintln(os.Stderr, "llgo: retain WASI concurrent collector")
+		fmt.Fprintf(os.Stderr, "llgo: retain WASI concurrent collector (%s)\n", reason)
+		_, _ = diagnostics.WriteTo(os.Stderr)
 	}
 	return nil, "", os.RemoveAll(probeDir)
 }

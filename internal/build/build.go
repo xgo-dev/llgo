@@ -928,6 +928,8 @@ func buildInvocation(inv Invocation, plan *initialBuildPlan) (result []Package, 
 		if fsSnapshot != nil {
 			export.BuildTags = append(export.BuildTags, wasmFSSnapshotTag)
 			cfg.BuildFlags = appendWasmFSSnapshotTag(cfg.BuildFlags)
+		} else if conf.Verbose || conf.PrintCommands {
+			fmt.Fprintln(os.Stderr, "llgo: retain Emscripten filesystem snapshot (unsupported or overlaid syscall/fs_js.go)")
 		}
 	}
 	var llgoFiles map[string][]string
@@ -958,6 +960,7 @@ func buildInvocation(inv Invocation, plan *initialBuildPlan) (result []Package, 
 		targetTags:     sourceTargetTags,
 		builtinFormats: !conf.disableSizeSpecialization && prepareValueFormatSupport(conf, export, frontendOptions),
 		fsSnapshot:     fsSnapshot,
+		verbose:        conf.Verbose || conf.PrintCommands,
 		cgoEnabled:     &sourceCgoEnabled,
 	})
 	if err != nil {
@@ -2091,6 +2094,7 @@ type context struct {
 	sizePruningRoots     []string
 
 	omitEmscriptenBrowserHost bool // runtime-free link excludes the Go filesystem bridge
+	emscriptenAsyncStdout     bool // selected stdout writer supports callback-based host writes
 	emscriptenOmitBrowserFS   bool // proven-unobserved syscall/fs_js snapshot on Emscripten
 
 	embeddedClosedProgram bool
@@ -2789,6 +2793,7 @@ type mainLinkPlan struct {
 
 	emscriptenUseLibcAllocator bool
 	directWasmAllocator        bool
+	directWasmAsyncStdout      bool
 	directWasmEmbindArchive    string
 	directWasmOmitBrowserHost  bool
 	wasiMutatorSelection       string
@@ -2991,6 +2996,9 @@ func buildMainLink(ctx *context, pkg *packages.Package, preparation *mainLinkPre
 	if _, err := lowerMainCExportModule(ctx, entryPkg.LPkg, cExports); err != nil {
 		return nil, err
 	}
+	if err := verifyInitializerGuardOverrides(ctx.initializerGuardsOff, preparation.gen.abiSymbols); err != nil {
+		return nil, err
+	}
 	for _, name := range ctx.initializerGuardsOff {
 		cl.DefineInitializerGuard(entryPkg.LPkg, name, false)
 	}
@@ -3071,6 +3079,7 @@ func buildMainLink(ctx *context, pkg *packages.Package, preparation *mainLinkPre
 		emscriptenUseLibcAllocator: preparation.emscriptenUseLibcAllocator,
 		directWasmAllocator:        directWasmAllocator,
 		directWasmEmbindArchive:    preparation.emscriptenEmbindArchive,
+		directWasmAsyncStdout:      ctx.emscriptenAsyncStdout,
 		directWasmOmitBrowserHost:  ctx.probeEmscriptenScheduler && ctx.emscriptenOmitBrowserFS,
 		wasiMutatorSelection:       wasiMutatorSelection,
 	}, nil
@@ -3468,7 +3477,7 @@ func linkObjFiles(ctx *context, app string, objFiles, linkArgs []string, verbose
 // at the file-backed tail of the final writable PT_LOAD. pclnpost can shorten
 // p_filesz after replacing the carrier with the compact table without
 // moving any virtual address or pinning otherwise-dead functions. Mach-O gets
-// the same property from the dedicated __LLGO segment named at emission time.
+// the same property from the reserved Mach-O sections named at emission time.
 func funcInfoSiteLayoutArgs(ctx *context, outputPath string) ([]string, func(), error) {
 	cleanup := func() {}
 	if ctx == nil || ctx.buildConf == nil || ctx.buildConf.Goos != "linux" ||
@@ -3892,19 +3901,9 @@ func preparePackageModule(ctx *context, aPkg *aPackage, verbose bool) ([]string,
 		ctx.prog, ctx.callerTracking, ctx.patches, aPkg.rewriteVars,
 		aPkg.SSA, syntax, embedMap, needMeta, options)
 	check(err)
-	if pkgPath == "syscall" {
-		for _, guard := range []string{mutableEnvironmentGuard, wasiEnvironmentNeededGuard, wasiPathStateGuard, wasmFSNeededGuard} {
-			if !ret.Module().NamedGlobal(guard).IsNil() {
-				cl.DefineInitializerGuard(ret, guard, true)
-			}
-		}
-	}
-
-	if pkgPath == "os" {
-		for _, guard := range []string{darwinExecutableCwdGuard, stdoutPollInitGuard} {
-			if !ret.Module().NamedGlobal(guard).IsNil() {
-				cl.DefineInitializerGuard(ret, guard, true)
-			}
+	for _, guard := range sourceInitializerGuards[pkgPath] {
+		if !ret.Module().NamedGlobal(guard).IsNil() {
+			cl.DefineInitializerGuard(ret, guard, true)
 		}
 	}
 

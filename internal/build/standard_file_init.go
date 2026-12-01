@@ -154,11 +154,15 @@ func emscriptenStdoutUnobserved(prog *ssa.Program, roots []*ssa.Function, omitte
 	}
 	restore := omitInitializerEdges(omitted)
 	defer restore()
-	reachable := rta.Analyze(roots, !mayReflect)
+	reachable, roots := initializerReachability(roots, !mayReflect)
+	if reachable == nil {
+		return false
+	}
+	paths := initializerCallPaths(reachable.CallGraph, roots, nil)
 	init := syscallPkg.Func("init")
 	var operands [8]*ssa.Value
 	for fn := range reachable.Reachable {
-		if fn == init {
+		if fn == init || !mayReflect && !paths[fn] {
 			continue
 		}
 		for _, block := range fn.Blocks {
@@ -167,8 +171,7 @@ func emscriptenStdoutUnobserved(prog *ssa.Program, roots []*ssa.Function, omitte
 					continue
 				}
 				for _, operand := range instr.Operands(operands[:0]) {
-					if operand != nil && *operand == files &&
-						(mayReflect || hasCallPath(reachable.CallGraph, roots, fn, nil)) {
+					if operand != nil && *operand == files {
 						return false
 					}
 				}

@@ -368,8 +368,8 @@ def emscripten_startup_probe(llgo, directory, env, target, runner, browser):
             if required not in log:
                 raise RuntimeError(f"{target} {fixture}: missing {required!r}\n{log}")
         manifest = json.loads(artifact.with_suffix(".wasm-manifest.json").read_text(encoding="utf-8"))
-        if "-sASYNCIFY=1" in manifest["link_flags"] or "-lembind" in manifest["link_flags"]:
-            raise RuntimeError(f"{target} {fixture}: retained Asyncify or embind in link flags")
+        if "-sASYNCIFY=1" not in manifest["link_flags"] or "-lembind" in manifest["link_flags"]:
+            raise RuntimeError(f"{target} {fixture}: expected Asyncify for host stdout and no embind")
         if ("wasm_fs.js" in artifact.read_text(encoding="utf-8")
                 or artifact.with_name("wasm_fs.js").exists()
                 or any(entry["path"] == "wasm_fs.js" for entry in manifest["artifacts"])):
@@ -448,6 +448,8 @@ def emscripten_startup_probe(llgo, directory, env, target, runner, browser):
         'func main() {\n'
         '\tcheck(syscall.ENOSPC, "No space left on device")\n'
         '\tcheck(syscall.EPIPE, "Broken pipe")\n'
+        '\tcheck(syscall.ENOLINK, "The link has been severed")\n'
+        '\tcheck(syscall.EADDRNOTAVAIL, "Address not available")\n'
         '\tcheck(syscall.EIO, "I/O error")\n'
         '\tcheck(syscall.EIO, "I/O error")\n'
         '\tcheck(syscall.EIO, "I/O error")\n'
@@ -470,32 +472,10 @@ def emscripten_startup_probe(llgo, directory, env, target, runner, browser):
     ):
         if required not in err_log:
             raise RuntimeError(f"{target} fmtprintf-host-err: missing {required!r}\n{err_log}")
-    host_err_script = (
-        'import { pathToFileURL } from "node:url";\n'
-        'const steps = [\n'
-        '  () => { const e = new Error("ENOSPC"); e.code = "ENOSPC"; throw e; },\n'
-        '  () => { const e = new Error("EPIPE"); e.code = "EPIPE"; throw e; },\n'
-        '  () => { const e = new Error("inherited"); e.code = "constructor"; throw e; },\n'
-        '  () => { const e = new Error("inherited"); e.code = "__proto__"; throw e; },\n'
-        '  () => { const e = new Error("unknown"); e.code = "ELLGOUNKNOWN"; throw e; },\n'
-        '  () => { throw "host failure without code"; },\n'
-        '  () => { const e = new Error("EINTR"); e.code = "EINTR"; throw e; },\n'
-        '  (buf) => { written.push(Buffer.from(buf).toString("utf8")); return buf.length; },\n'
-        '];\n'
-        'const written = [];\n'
-        'let idx = 0;\n'
-        'globalThis.fs = { writeSync(fd, buf) {\n'
-        '  if (fd !== 1) throw new Error("unexpected fd " + fd);\n'
-        '  return steps[idx++](buf);\n'
-        '} };\n'
-        'const mod = (await import(pathToFileURL(process.argv[1]).href)).default;\n'
-        'await mod({ printErr: s => { throw new Error(s); } });\n'
-        'if (idx !== 8 || written.length !== 1 || written[0] !== "after-eintr\\n") {\n'
-        '  throw new Error("unexpected host write sequence: idx=" + idx + " written=" + JSON.stringify(written));\n'
-        '}\n'
-    )
-    command([runner[0], "--input-type=module", "-e", host_err_script, str(err_artifact)], env, timeout=90)
-    print(f"{target} Full LTO fmtprintf-host-err preserved ENOSPC, EPIPE, EIO fallback, and EINTR retry", flush=True)
+    for mode in ("sync", "callback"):
+        command([runner[0], str(ROOT / "test/sizebuild/emscripten-stdout-host.mjs"),
+                 str(err_artifact), mode], env, timeout=90)
+    print(f"{target} Full LTO fmtprintf-host-err passed with synchronous and callback-based hosts", flush=True)
 
     # Both variants use the same standard-library archives. The channel
     # variant needs the scheduler even though it prints the same result.
