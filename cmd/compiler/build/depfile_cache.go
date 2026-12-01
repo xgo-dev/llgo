@@ -22,6 +22,8 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"errors"
+	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"sort"
@@ -93,15 +95,27 @@ func statDepfilesWithContent(paths []string) ([]depfileStat, map[string][]byte, 
 	return stats, contents, nil
 }
 
+func writeDirEntryDigest(h io.Writer, e os.DirEntry) {
+	h.Write([]byte(e.Name()))
+	var tag byte
+	typ := e.Type()
+	switch {
+	case typ == 0:
+		tag = 'f'
+	case typ&fs.ModeDir != 0:
+		tag = 'd'
+	case typ&fs.ModeSymlink != 0:
+		tag = 'l'
+	default:
+		tag = 'o'
+	}
+	h.Write([]byte{0, tag, '\n'})
+}
+
 func hashDirEntries(entries []os.DirEntry) string {
 	h := sha256.New()
 	for _, e := range entries {
-		h.Write([]byte(e.Name()))
-		if e.IsDir() {
-			h.Write([]byte{0, 'd', '\n'})
-		} else {
-			h.Write([]byte{0, 'f', '\n'})
-		}
+		writeDirEntryDigest(h, e)
 	}
 	return hex.EncodeToString(h.Sum(nil))
 }

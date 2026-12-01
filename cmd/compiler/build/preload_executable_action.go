@@ -31,7 +31,7 @@ import (
 	"golang.org/x/mod/modfile"
 )
 
-const preloadExecutableReceiptVersion = 5
+const preloadExecutableReceiptVersion = 6
 
 // preloadExecutableHitHook is an optional test hook invoked when a build
 // reuses an existing executable before package loading or LLVM initialization.
@@ -61,17 +61,17 @@ type preloadExecutableReceipt struct {
 	OutputPath        string              `json:"output_path"`
 	ExcludeOutputPath string              `json:"exclude_output_path,omitempty"`
 	OutputHash        string              `json:"output_hash"`
-	OutputMode    os.FileMode         `json:"output_mode"`
-	DriverJob     string              `json:"driver_job"`
-	Args          []string            `json:"args"`
-	LinkFiles     []preloadFileHash   `json:"link_files"`
-	LinkMissing   []string            `json:"link_missing,omitempty"`
-	ExternLinks   []preloadExternLink `json:"extern_links,omitempty"`
-	LocalFiles    []preloadFileHash   `json:"local_files,omitempty"`
-	ExternalFiles []preloadFileHash   `json:"external_files,omitempty"`
-	LocalDirs     []depfileDirStat    `json:"local_dirs,omitempty"`
-	ExternalDirs  []depfileDirStat    `json:"external_dirs,omitempty"`
-	WatchedMiss   []string            `json:"watched_missing,omitempty"`
+	OutputMode        os.FileMode         `json:"output_mode"`
+	DriverJob         string              `json:"driver_job"`
+	Args              []string            `json:"args"`
+	LinkFiles         []preloadFileHash   `json:"link_files"`
+	LinkMissing       []string            `json:"link_missing,omitempty"`
+	ExternLinks       []preloadExternLink `json:"extern_links,omitempty"`
+	LocalFiles        []preloadFileHash   `json:"local_files,omitempty"`
+	ExternalFiles     []preloadFileHash   `json:"external_files,omitempty"`
+	LocalDirs         []depfileDirStat    `json:"local_dirs,omitempty"`
+	ExternalDirs      []depfileDirStat    `json:"external_dirs,omitempty"`
+	WatchedMiss       []string            `json:"watched_missing,omitempty"`
 }
 
 type preloadExecutableState struct {
@@ -80,16 +80,16 @@ type preloadExecutableState struct {
 	outputPath        string
 	excludeOutputPath string
 	localRoot         string
-	externLinks   []preloadExternLink
-	localFiles    []preloadFileHash
-	externalFiles []preloadFileHash
-	localDirs     []depfileDirStat
-	externalDirs  []depfileDirStat
-	watchedMiss   []string
-	overlay       map[string][]byte
-	sourceDigests *sourceDigests
-	deps          *preloadDepTracker
-	uncacheable   *atomic.Bool
+	externLinks       []preloadExternLink
+	localFiles        []preloadFileHash
+	externalFiles     []preloadFileHash
+	localDirs         []depfileDirStat
+	externalDirs      []depfileDirStat
+	watchedMiss       []string
+	overlay           map[string][]byte
+	sourceDigests     *sourceDigests
+	deps              *preloadDepTracker
+	uncacheable       *atomic.Bool
 }
 
 type preloadDepTracker struct {
@@ -360,6 +360,10 @@ func preLoadExecutableKey(c *context, cfg *packages.Config, sourceGo sourceGoCon
 		if !recordGoWorkMemberModules(h, workClean, conf.Overlay) {
 			return ""
 		}
+	} else if effectiveGoMod != "" {
+		if !checkEffectiveGoModNoOverlap(effectiveGoMod, conf.Overlay) {
+			return ""
+		}
 	}
 	recordEffectiveGoEnv(h, c.commands, conf.Overlay)
 	if goBin, ok := lookPathInCommandEnv(c.commands, "go"); ok {
@@ -443,49 +447,124 @@ func recordGoWorkMemberModules(h io.Writer, workPath string, overlay map[string]
 		}
 	}
 	sort.Strings(members)
-	modPaths := make([]string, 0, len(members))
+	var providers []localModProvider
+	var requires []string
 	for _, dir := range members {
 		goMod := filepath.Join(dir, "go.mod")
-		var modData []byte
-		if overlay != nil {
-			if ov, ok := overlay[goMod]; ok {
-				modData = ov
-			}
-		}
-		if modData == nil {
-			var readErr error
-			modData, readErr = os.ReadFile(goMod)
-			if readErr != nil {
-				return false
-			}
-		}
-		mp := modfile.ModulePath(modData)
-		if mp == "" {
+		if !collectGoModProviders(goMod, overlay, &providers, &requires) {
 			return false
 		}
-		modPaths = append(modPaths, mp)
 		fmt.Fprintf(h, "workmember=%s\x00", dir)
 		recordEffectiveGoMod(h, dir, goMod, overlay)
 		recordSiblingFileHash(h, "workmodsum", goMod, "go.sum", overlay)
 		recordSiblingDirExists(h, "workmodvendor", goMod, "vendor")
 		recordSiblingFileHash(h, "workmodvendormodules", goMod, filepath.Join("vendor", "modules.txt"), overlay)
 	}
-	// When two go.work use members have overlapping module paths (e.g.
-	// example.org/root and example.org/root/sub), adding a package in an
-	// unused member can introduce an ambiguous import without touching any
-	// go.mod or go.work file. Fall back to go list in this case.
-	if hasOverlappingModulePaths(modPaths) {
+	for _, rep := range wf.Replace {
+		if rep == nil || rep.Old.Path == "" || rep.New.Version != "" || rep.New.Path == "" {
+			continue
+		}
+		targetDir := rep.New.Path
+		if !filepath.IsAbs(targetDir) {
+			targetDir = filepath.Join(workDir, targetDir)
+		}
+		providers = append(providers, localModProvider{
+			modPath: rep.Old.Path,
+			dir:     filepath.Clean(targetDir),
+		})
+	}
+	// When multiple local module providers (go.work use members or local
+	// replace targets) or required modules have overlapping module paths,
+	// adding a package in an unseen module tree can introduce an ambiguous
+	// import without changing go.mod/go.work. Fall back to go list.
+	if hasOverlappingModuleProviders(providers, requires) {
 		return false
 	}
 	return true
 }
 
-func hasOverlappingModulePaths(modPaths []string) bool {
-	for i := 0; i < len(modPaths); i++ {
-		a := modPaths[i]
-		for j := i + 1; j < len(modPaths); j++ {
-			b := modPaths[j]
+type localModProvider struct {
+	modPath string
+	dir     string
+}
+
+func collectGoModProviders(goModPath string, overlay map[string][]byte, providers *[]localModProvider, requires *[]string) bool {
+	goModPath = filepath.Clean(goModPath)
+	var modData []byte
+	if overlay != nil {
+		if ov, ok := overlay[goModPath]; ok {
+			modData = ov
+		}
+	}
+	if modData == nil {
+		var err error
+		modData, err = os.ReadFile(goModPath)
+		if err != nil {
+			return false
+		}
+	}
+	mf, err := modfile.ParseLax(goModPath, modData, nil)
+	if err != nil || mf == nil || mf.Module == nil || mf.Module.Mod.Path == "" {
+		return false
+	}
+	modDir := filepath.Dir(goModPath)
+	*providers = append(*providers, localModProvider{
+		modPath: mf.Module.Mod.Path,
+		dir:     filepath.Clean(modDir),
+	})
+	for _, rep := range mf.Replace {
+		if rep == nil || rep.Old.Path == "" || rep.New.Version != "" || rep.New.Path == "" {
+			continue
+		}
+		targetDir := rep.New.Path
+		if !filepath.IsAbs(targetDir) {
+			targetDir = filepath.Join(modDir, targetDir)
+		}
+		*providers = append(*providers, localModProvider{
+			modPath: rep.Old.Path,
+			dir:     filepath.Clean(targetDir),
+		})
+	}
+	for _, req := range mf.Require {
+		if req != nil && req.Mod.Path != "" {
+			*requires = append(*requires, req.Mod.Path)
+		}
+	}
+	return true
+}
+
+func checkEffectiveGoModNoOverlap(goModPath string, overlay map[string][]byte) bool {
+	var providers []localModProvider
+	var requires []string
+	if !collectGoModProviders(goModPath, overlay, &providers, &requires) {
+		return false
+	}
+	return !hasOverlappingModuleProviders(providers, requires)
+}
+
+func hasOverlappingModuleProviders(providers []localModProvider, requires []string) bool {
+	seen := make(map[localModProvider]bool, len(providers))
+	unique := make([]localModProvider, 0, len(providers))
+	for _, p := range providers {
+		if p.modPath == "" || seen[p] {
+			continue
+		}
+		seen[p] = true
+		unique = append(unique, p)
+	}
+	for i := 0; i < len(unique); i++ {
+		a := unique[i].modPath
+		for j := i + 1; j < len(unique); j++ {
+			b := unique[j].modPath
 			if a == b || strings.HasPrefix(b, a+"/") || strings.HasPrefix(a, b+"/") {
+				return true
+			}
+		}
+	}
+	for _, p := range unique {
+		a := p.modPath
+		for _, req := range requires {
+			if strings.HasPrefix(req, a+"/") || strings.HasPrefix(a, req+"/") {
 				return true
 			}
 		}
@@ -501,7 +580,13 @@ func isGoBuildCandidateFile(name string) bool {
 		return false
 	}
 	switch strings.ToLower(filepath.Ext(name)) {
-	case ".go", ".s", ".c", ".cc", ".cpp", ".cxx", ".h", ".hh", ".hpp", ".m", ".mm", ".sx", ".syso":
+	case ".go", ".s", ".sx",
+		".c", ".cc", ".cpp", ".cxx",
+		".h", ".hh", ".hpp", ".hxx",
+		".m", ".mm",
+		".f", ".for", ".f90",
+		".swig", ".swigcxx",
+		".syso":
 		return true
 	default:
 		return false
@@ -766,12 +851,7 @@ func hashDirEntriesExcluding(entries []os.DirEntry, excludeName string) string {
 		if e.Name() == excludeName {
 			continue
 		}
-		h.Write([]byte(e.Name()))
-		if e.IsDir() {
-			h.Write([]byte{0, 'd', '\n'})
-		} else {
-			h.Write([]byte{0, 'f', '\n'})
-		}
+		writeDirEntryDigest(h, e)
 	}
 	return hex.EncodeToString(h.Sum(nil))
 }
@@ -1364,16 +1444,16 @@ func (c *context) capturePreLoadExecutable(invKey, outputPath string, altPkgs []
 		outputPath:        outputPath,
 		excludeOutputPath: excludeOut,
 		localRoot:         localRoot,
-		externLinks:   externLinks,
-		localFiles:    localFiles,
-		externalFiles: externalFiles,
-		localDirs:     localDirs,
-		externalDirs:  externalDirs,
-		watchedMiss:   watchedMiss,
-		overlay:       overlay,
-		sourceDigests: c.sourceDigests,
-		deps:          c.preloadDeps,
-		uncacheable:   &c.preloadUncacheable,
+		externLinks:       externLinks,
+		localFiles:        localFiles,
+		externalFiles:     externalFiles,
+		localDirs:         localDirs,
+		externalDirs:      externalDirs,
+		watchedMiss:       watchedMiss,
+		overlay:           overlay,
+		sourceDigests:     c.sourceDigests,
+		deps:              c.preloadDeps,
+		uncacheable:       &c.preloadUncacheable,
 	}
 }
 

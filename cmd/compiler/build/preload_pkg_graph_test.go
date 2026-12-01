@@ -9,6 +9,8 @@ import (
 	"runtime"
 	"sync/atomic"
 	"testing"
+
+	"github.com/xgo-dev/llgo/cmd/compiler/packages"
 )
 
 func installPkgGraphHitCounter(t *testing.T) (appHits, altHits *atomic.Int64) {
@@ -983,6 +985,332 @@ func main() {
 				t.Fatalf("-a build failed: %v", err)
 			}
 			runAndCheckOutput(t, out, "force", "present")
+		})
+	}
+}
+
+// TestPreLoadLocalReplaceOverlappingModuleAmbiguousImportAAndB verifies that
+// under GOWORK=off, when the main module (example.org/root) has a local replace
+// for an overlapping module path (example.org/root/sub => ../sub), adding a
+// conflicting package in ../sub/dep causes both A+B and B-only to fall back to
+// package discovery and report the same ambiguous import error as -a.
+func TestPreLoadLocalReplaceOverlappingModuleAmbiguousImportAAndB(t *testing.T) {
+	if runtime.GOOS != "darwin" {
+		t.Skip("Darwin native executable pre-load cache")
+	}
+	for _, tc := range []struct {
+		name    string
+		bypassA bool
+	}{
+		{name: "A+B", bypassA: false},
+		{name: "B-only", bypassA: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, _, preloadExeHits := isolatePreloadTestEnv(t)
+			appHits, _ := installPkgGraphHitCounter(t)
+			t.Setenv("GOWORK", "off")
+
+			wsDir := t.TempDir()
+			rootMod := filepath.Join(wsDir, "root")
+			subMod := filepath.Join(wsDir, "sub")
+			rootDep := filepath.Join(rootMod, "sub", "dep")
+			rootApp := filepath.Join(rootMod, "app")
+			for _, d := range []string{rootDep, rootApp, subMod} {
+				if err := os.MkdirAll(d, 0o755); err != nil {
+					t.Fatal(err)
+				}
+			}
+			writeFile(t, filepath.Join(rootMod, "go.mod"), "module example.org/root\n\ngo 1.24\n\nrequire example.org/root/sub v0.0.0\n\nreplace example.org/root/sub => ../sub\n")
+			writeFile(t, filepath.Join(subMod, "go.mod"), "module example.org/root/sub\n\ngo 1.24\n")
+			writeFile(t, filepath.Join(rootDep, "dep.go"), "package dep\nfunc Msg() string { return \"old\" }\n")
+			writeFile(t, filepath.Join(rootApp, "main.go"), "package main\nimport \"example.org/root/sub/dep\"\nfunc main() { print(dep.Msg()) }\n")
+
+			out := filepath.Join(rootApp, "appbin")
+			conf1 := NewDefaultConf(ModeBuild)
+			conf1.OutFile = out
+			if _, err := Build(Invocation{Args: []string{"."}, Dir: rootApp, Config: conf1, artifactOnly: true}); err != nil {
+				t.Fatalf("build 1 failed: %v", err)
+			}
+			runAndCheckOutput(t, out, "build1", "old")
+
+			if tc.bypassA {
+				_ = os.Remove(out)
+			}
+
+			// Add conflicting package in local replace target ../sub/dep without modifying go.mod.
+			subDep := filepath.Join(subMod, "dep")
+			if err := os.MkdirAll(subDep, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			writeFile(t, filepath.Join(subDep, "dep.go"), "package dep\nfunc Msg() string { return \"dup\" }\n")
+
+			preloadExeHits.Store(0)
+			appHits.Store(0)
+			conf2 := NewDefaultConf(ModeBuild)
+			conf2.OutFile = out
+			_, err := Build(Invocation{Args: []string{"."}, Dir: rootApp, Config: conf2, artifactOnly: true})
+			if err == nil {
+				t.Fatalf("%s: expected ambiguous import error, got nil (exeHits=%d appHits=%d)",
+					tc.name, preloadExeHits.Load(), appHits.Load())
+			}
+			if preloadExeHits.Load() != 0 || appHits.Load() != 0 {
+				t.Fatalf("%s: expected zero preload/pkggraph hits, got exe=%d app=%d",
+					tc.name, preloadExeHits.Load(), appHits.Load())
+			}
+
+			// Confirm -a also fails with ambiguous import.
+			confForce := NewDefaultConf(ModeBuild)
+			confForce.OutFile = filepath.Join(t.TempDir(), "appbin-force")
+			confForce.ForceRebuild = true
+			if _, forceErr := Build(Invocation{Args: []string{"."}, Dir: rootApp, Config: confForce, artifactOnly: true}); forceErr == nil {
+				t.Fatalf("%s: expected -a build to fail with ambiguous import", tc.name)
+			}
+		})
+	}
+}
+
+// TestPreLoadEmbedFileReplacedBySymlinkSameContentAAndB verifies that replacing
+// an embedded regular file with a symlink pointing to identical bytes invalidates
+// directory hashes (both full and output-excluding paths) so A+B and B-only match
+// -a for both explicit file embeds and recursive directory embeds.
+func TestPreLoadEmbedFileReplacedBySymlinkSameContentAAndB(t *testing.T) {
+	if runtime.GOOS != "darwin" {
+		t.Skip("Darwin native executable pre-load cache")
+	}
+
+	// Unit check: hashDirEntries and hashDirEntriesExcluding distinguish regular file vs symlink.
+	tmp := t.TempDir()
+	target := filepath.Join(t.TempDir(), "target.txt")
+	writeFile(t, target, "same-bytes")
+	entryFile := filepath.Join(tmp, "b.txt")
+	writeFile(t, filepath.Join(tmp, "other.bin"), "bin")
+	writeFile(t, entryFile, "same-bytes")
+	entriesBefore, err := os.ReadDir(tmp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hFullBefore := hashDirEntries(entriesBefore)
+	hExclBefore := hashDirEntriesExcluding(entriesBefore, "other.bin")
+	if err := os.Remove(entryFile); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(target, entryFile); err != nil {
+		t.Fatal(err)
+	}
+	entriesAfter, err := os.ReadDir(tmp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if hashDirEntries(entriesAfter) == hFullBefore {
+		t.Fatal("hashDirEntries did not change when regular file was replaced with symlink")
+	}
+	if hashDirEntriesExcluding(entriesAfter, "other.bin") == hExclBefore {
+		t.Fatal("hashDirEntriesExcluding did not change when regular file was replaced with symlink")
+	}
+
+	for _, mode := range []struct {
+		name      string
+		mainSrc   string
+		expectErr bool
+		wantAfter string
+	}{
+		{
+			name: "explicit-file",
+			mainSrc: `package main
+import _ "embed"
+
+//go:embed assets/b.txt
+var content string
+
+func main() { print(content) }
+`,
+			expectErr: true,
+		},
+		{
+			name: "recursive-dir",
+			mainSrc: `package main
+import "embed"
+
+//go:embed assets
+var fs embed.FS
+
+func main() {
+	if _, err := fs.ReadFile("assets/b.txt"); err == nil {
+		print("present")
+		return
+	}
+	print("absent")
+}
+`,
+			expectErr: false,
+			wantAfter: "absent",
+		},
+	} {
+		for _, arm := range []struct {
+			name    string
+			bypassA bool
+		}{
+			{name: "A+B", bypassA: false},
+			{name: "B-only", bypassA: true},
+		} {
+			t.Run(mode.name+"/"+arm.name, func(t *testing.T) {
+				_, _, preloadExeHits := isolatePreloadTestEnv(t)
+				appHits, _ := installPkgGraphHitCounter(t)
+				t.Setenv("GOWORK", "off")
+
+				dir := t.TempDir()
+				assetsDir := filepath.Join(dir, "assets")
+				if err := os.MkdirAll(assetsDir, 0o755); err != nil {
+					t.Fatal(err)
+				}
+				extTarget := filepath.Join(t.TempDir(), "b-real.txt")
+				writeFile(t, extTarget, "present")
+				writeFile(t, filepath.Join(dir, "go.mod"), "module example.org/embedsym\n\ngo 1.24\n")
+				writeFile(t, filepath.Join(assetsDir, "a.txt"), "A")
+				bPath := filepath.Join(assetsDir, "b.txt")
+				writeFile(t, bPath, "present")
+				writeFile(t, filepath.Join(dir, "main.go"), mode.mainSrc)
+
+				out := filepath.Join(dir, "appbin")
+				conf1 := NewDefaultConf(ModeBuild)
+				conf1.OutFile = out
+				if _, err := Build(Invocation{Args: []string{"."}, Dir: dir, Config: conf1, artifactOnly: true}); err != nil {
+					t.Fatalf("build 1 failed: %v", err)
+				}
+				runAndCheckOutput(t, out, "build1", "present")
+
+				if arm.bypassA {
+					_ = os.Remove(out)
+				}
+
+				// Replace assets/b.txt with a symlink to identical content.
+				if err := os.Remove(bPath); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Symlink(extTarget, bPath); err != nil {
+					t.Fatal(err)
+				}
+
+				preloadExeHits.Store(0)
+				appHits.Store(0)
+				conf2 := NewDefaultConf(ModeBuild)
+				conf2.OutFile = out
+				_, err := Build(Invocation{Args: []string{"."}, Dir: dir, Config: conf2, artifactOnly: true})
+				if preloadExeHits.Load() != 0 || appHits.Load() != 0 {
+					t.Fatalf("expected zero preload/pkggraph hits after regular->symlink swap, got exe=%d app=%d",
+						preloadExeHits.Load(), appHits.Load())
+				}
+				if mode.expectErr {
+					if err == nil {
+						t.Fatal("expected build error when explicit //go:embed target becomes a symlink, got nil")
+					}
+					confForce := NewDefaultConf(ModeBuild)
+					confForce.OutFile = filepath.Join(t.TempDir(), "appbin-force")
+					confForce.ForceRebuild = true
+					if _, forceErr := Build(Invocation{Args: []string{"."}, Dir: dir, Config: confForce, artifactOnly: true}); forceErr == nil {
+						t.Fatal("expected -a build to fail on explicit symlink embed")
+					}
+				} else {
+					if err != nil {
+						t.Fatalf("build 2 failed: %v", err)
+					}
+					runAndCheckOutput(t, out, "build2", mode.wantAfter)
+					outForce := filepath.Join(t.TempDir(), "appbin-force")
+					confForce := NewDefaultConf(ModeBuild)
+					confForce.OutFile = outForce
+					confForce.ForceRebuild = true
+					if _, forceErr := Build(Invocation{Args: []string{"."}, Dir: dir, Config: confForce, artifactOnly: true}); forceErr != nil {
+						t.Fatalf("-a build failed: %v", forceErr)
+					}
+					runAndCheckOutput(t, outForce, "force", mode.wantAfter)
+				}
+			})
+		}
+	}
+}
+
+// TestPreLoadOutputWithToolchainExtNotExcludedAAndB verifies that isGoBuildCandidateFile
+// covers all Go toolchain source extensions (including Fortran .f/.F/.for/.f90,
+// .hxx, .swig/.swigcxx) for both package discovery and output exclusion, so
+// building a pure Go package with -o app.f90 fails on the second build just like -a.
+func TestPreLoadOutputWithToolchainExtNotExcludedAAndB(t *testing.T) {
+	if runtime.GOOS != "darwin" {
+		t.Skip("Darwin native executable pre-load cache")
+	}
+
+	// Unit check: every Go toolchain recognized extension is flagged for both
+	// package discovery (isGoBuildCandidateFile) and output exclusion.
+	pkgDir := t.TempDir()
+	fakePkg := []*packages.Package{{Dir: pkgDir}}
+	for _, ext := range []string{
+		".go", ".c", ".cc", ".cpp", ".cxx", ".h", ".hh", ".hpp", ".hxx",
+		".m", ".mm", ".f", ".F", ".for", ".f90", ".s", ".S", ".sx",
+		".swig", ".swigcxx", ".syso",
+	} {
+		name := "app" + ext
+		if !isGoBuildCandidateFile(name) {
+			t.Fatalf("isGoBuildCandidateFile(%q) = false, want true", name)
+		}
+		if !outputPathMayAffectPackageInputs(filepath.Join(pkgDir, name), fakePkg) {
+			t.Fatalf("outputPathMayAffectPackageInputs(%q) = false, want true", name)
+		}
+	}
+	if isGoBuildCandidateFile("app") || outputPathMayAffectPackageInputs(filepath.Join(pkgDir, "app"), fakePkg) {
+		t.Fatal("ordinary extensionless executable should remain eligible for output exclusion")
+	}
+
+	for _, tc := range []struct {
+		name    string
+		bypassA bool
+	}{
+		{name: "A+B", bypassA: false},
+		{name: "B-only", bypassA: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, _, preloadExeHits := isolatePreloadTestEnv(t)
+			appHits, _ := installPkgGraphHitCounter(t)
+			t.Setenv("GOWORK", "off")
+
+			dir := t.TempDir()
+			writeFile(t, filepath.Join(dir, "go.mod"), "module example.org/fortranout\n\ngo 1.24\n")
+			mainPath := filepath.Join(dir, "main.go")
+			mainSrc := "package main\nfunc main() { print(\"1\") }\n"
+			writeFile(t, mainPath, mainSrc)
+
+			out := filepath.Join(dir, "app.f90")
+			conf1 := NewDefaultConf(ModeBuild)
+			conf1.OutFile = out
+			if _, err := Build(Invocation{Args: []string{"."}, Dir: dir, Config: conf1, artifactOnly: true}); err != nil {
+				t.Fatalf("build 1 failed: %v", err)
+			}
+			runAndCheckOutput(t, out, "build1", "1")
+
+			if tc.bypassA {
+				writeFile(t, mainPath, mainSrc+"\n// body comment\n")
+			}
+
+			// Build 2: app.f90 now exists in package dir -> Go rejects Fortran source in pure Go package.
+			preloadExeHits.Store(0)
+			appHits.Store(0)
+			conf2 := NewDefaultConf(ModeBuild)
+			conf2.OutFile = out
+			_, err := Build(Invocation{Args: []string{"."}, Dir: dir, Config: conf2, artifactOnly: true})
+			if err == nil {
+				t.Fatalf("%s: expected build error when app.f90 exists in package dir, got nil (exe=%d app=%d)",
+					tc.name, preloadExeHits.Load(), appHits.Load())
+			}
+			if preloadExeHits.Load() != 0 || appHits.Load() != 0 {
+				t.Fatalf("%s: expected zero preload/pkggraph hits, got exe=%d app=%d",
+					tc.name, preloadExeHits.Load(), appHits.Load())
+			}
+
+			// Confirm -a also fails for the same reason.
+			confForce := NewDefaultConf(ModeBuild)
+			confForce.OutFile = filepath.Join(t.TempDir(), "appbin-force")
+			confForce.ForceRebuild = true
+			if _, forceErr := Build(Invocation{Args: []string{"."}, Dir: dir, Config: confForce, artifactOnly: true}); forceErr == nil {
+				t.Fatalf("%s: expected -a build to fail with app.f90 in package dir", tc.name)
+			}
 		})
 	}
 }

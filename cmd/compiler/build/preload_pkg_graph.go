@@ -20,7 +20,7 @@ import (
 	"github.com/xgo-dev/llgo/cmd/compiler/packages"
 )
 
-const preloadPkgGraphVersion = 4
+const preloadPkgGraphVersion = 5
 
 // preloadPkgGraphHitHook is an optional test hook invoked when either the app
 // or runtime metadata graph cache hits.
@@ -196,6 +196,10 @@ func preloadPkgGraphKey(prefix string, conf *Config, cfg *packages.Config, dedup
 		recordSiblingDirExists(h, "workvendor", workClean, "vendor")
 		recordSiblingFileHash(h, "workvendormodules", workClean, filepath.Join("vendor", "modules.txt"), overlay)
 		if !recordGoWorkMemberModules(h, workClean, overlay) {
+			return ""
+		}
+	} else if effectiveGoMod != "" {
+		if !checkEffectiveGoModNoOverlap(effectiveGoMod, overlay) {
 			return ""
 		}
 	}

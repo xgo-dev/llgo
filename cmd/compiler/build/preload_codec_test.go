@@ -12,23 +12,23 @@ import (
 
 func TestPreloadExecutableReceiptBinaryCodec(t *testing.T) {
 	want := preloadExecutableReceipt{
-		Version:       preloadExecutableReceiptVersion,
-		InvocationKey: "inv-key-123",
+		Version:           preloadExecutableReceiptVersion,
+		InvocationKey:     "inv-key-123",
 		Action:            "act-hash-456",
 		OutputPath:        "/tmp/out/app",
 		ExcludeOutputPath: "/tmp/out/app",
 		OutputHash:        "deadbeef",
-		OutputMode:    0o755,
-		DriverJob:     "job-789",
-		Args:          []string{"-o", "/tmp/out/app", "/tmp/a.o"},
-		LinkFiles:     []preloadFileHash{{Path: "/tmp/a.o", Hash: "h1"}},
-		LinkMissing:   []string{"/tmp/missing.a"},
-		ExternLinks:   []preloadExternLink{{Spec: "pkg-config foo", Args: []string{"-lfoo"}}},
-		LocalFiles:    []preloadFileHash{{Path: "/proj/main.go", Hash: "h2"}},
-		ExternalFiles: []preloadFileHash{{Path: "/goroot/src/fmt/print.go", Hash: "h3"}},
-		LocalDirs:     []depfileDirStat{{Path: "/proj", Exists: true, Hash: "dh1"}},
-		ExternalDirs:  []depfileDirStat{{Path: "/goroot/src/fmt", Exists: true, Hash: "dh2"}},
-		WatchedMiss:   []string{"/proj/go.sum"},
+		OutputMode:        0o755,
+		DriverJob:         "job-789",
+		Args:              []string{"-o", "/tmp/out/app", "/tmp/a.o"},
+		LinkFiles:         []preloadFileHash{{Path: "/tmp/a.o", Hash: "h1"}},
+		LinkMissing:       []string{"/tmp/missing.a"},
+		ExternLinks:       []preloadExternLink{{Spec: "pkg-config foo", Args: []string{"-lfoo"}}},
+		LocalFiles:        []preloadFileHash{{Path: "/proj/main.go", Hash: "h2"}},
+		ExternalFiles:     []preloadFileHash{{Path: "/goroot/src/fmt/print.go", Hash: "h3"}},
+		LocalDirs:         []depfileDirStat{{Path: "/proj", Exists: true, Hash: "dh1"}},
+		ExternalDirs:      []depfileDirStat{{Path: "/goroot/src/fmt", Exists: true, Hash: "dh2"}},
+		WatchedMiss:       []string{"/proj/go.sum"},
 	}
 	raw := marshalPreloadExecutableReceipt(&want)
 
