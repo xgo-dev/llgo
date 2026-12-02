@@ -12,6 +12,7 @@ import (
 	gobuild "go/build"
 	"go/parser"
 	"go/token"
+	goversion "go/version"
 	"io"
 	"io/fs"
 	"os"
@@ -1047,8 +1048,8 @@ func isGoModPrunedVersion(mf *modfile.File) bool {
 	if mf == nil || mf.Go == nil || mf.Go.Version == "" {
 		return false
 	}
-	v := "v" + mf.Go.Version
-	return semver.IsValid(v) && semver.Compare(v, "v1.17") >= 0
+	v := "go" + mf.Go.Version
+	return goversion.IsValid(v) && goversion.Compare(v, "go1.17") >= 0
 }
 
 func collectGoModProviders(h, statH io.Writer, modRootDir, modFilePath string, overlay map[string][]byte, workReplaces map[modReplaceKey]modReplaceRule, providers *preloadModuleProviders, requires *[]string) bool {
@@ -1516,7 +1517,10 @@ func evaluateMVSModGraph(providers preloadModuleProviders, loadedMods map[string
 			return true
 		}
 		if _, isMain := providers.mainModules[mv.path]; isMain {
-			return true
+			// A versioned dependency referencing a main/workspace member can pull
+			// in requirements from that published version's go.mod in Go's MVS
+			// graph. Conservatively abandon A/B cache publication.
+			return false
 		}
 		vk := visitKey{mv: mv, pruning: pruning}
 		if visited[vk] {
@@ -1555,7 +1559,7 @@ func evaluateMVSModGraph(providers preloadModuleProviders, loadedMods map[string
 				continue
 			}
 			if _, isMain := providers.mainModules[req.Mod.Path]; isMain {
-				continue
+				return nil, false
 			}
 			r := modVersion{path: req.Mod.Path, version: req.Mod.Version}
 			reqs = append(reqs, r)
@@ -1608,7 +1612,7 @@ func evaluateMVSModGraph(providers preloadModuleProviders, loadedMods map[string
 				continue
 			}
 			if _, isMain := providers.mainModules[r.path]; isMain {
-				continue
+				return nil, false
 			}
 			rootReqs = append(rootReqs, r)
 			mergeMaxModuleVersion(&selected, r.path, r.version)
@@ -1653,7 +1657,7 @@ func evaluateMVSModGraph(providers preloadModuleProviders, loadedMods map[string
 				}
 				for _, r := range requiredBy[m] {
 					if _, isMain := providers.mainModules[r.path]; isMain {
-						continue
+						return nil, false
 					}
 					s := modVersion{path: r.path, version: selected[r.path]}
 					if s.version != "" && semver.Compare(s.version, r.version) > 0 && !seen[s] && !needSet[s] {
