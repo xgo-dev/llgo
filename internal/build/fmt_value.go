@@ -2,14 +2,13 @@ package build
 
 import (
 	"fmt"
-	"go/ast"
 	"os"
 	"slices"
 	"strings"
 
 	"github.com/xgo-dev/llgo/cl"
+	"github.com/xgo-dev/llgo/internal/build/fmtspecialize"
 	"github.com/xgo-dev/llgo/internal/crosscompile"
-	"github.com/xgo-dev/llgo/internal/directive"
 	"github.com/xgo-dev/llgo/internal/env"
 	"github.com/xgo-dev/llgo/internal/lto"
 	"github.com/xgo-dev/llgo/internal/optlevel"
@@ -18,24 +17,21 @@ import (
 	"golang.org/x/tools/go/ssa"
 )
 
-func sizeCodecBuild(conf *Config, frontend cl.Options) bool {
-	return conf.OptLevel == optlevel.Oz && conf.ltoMode() == lto.Full && conf.deadcodeDropEnabled() &&
-		conf.BuildMode == BuildModeExe && conf.Mode != ModeGen && conf.Coverage == nil &&
-		conf.ModuleHook == nil && !frontend.Debug && !frontend.DebuggerFrames &&
-		!conf.LTOPlugin.Enabled() && !frontendCacheEnabled(conf) && len(conf.SourceOverlay) == 0
+func canSpecializeFormats(ctx *context) bool {
+	conf := ctx.buildConf
+	return conf != nil && conf.OptLevel != optlevel.O0 &&
+		ctx.mode != ModeGen && !ctx.frontendOptions.DebuggerFrames
 }
 
-func linuxSizeCodecBuild(conf *Config, target crosscompile.Export, frontend cl.Options) bool {
-	return conf.Target == "" && conf.Goos == "linux" &&
-		(conf.Goarch == "amd64" || conf.Goarch == "arm64") &&
-		len(target.ExtraFiles) == 0 && conf.LinkOptions.ExternalLinker == "" &&
-		conf.LinkOptions.ExternalLinkerFlags == "" && sizeCodecBuild(conf, frontend)
+func prepareValueFormatSupport(conf *Config, target crosscompile.Export, frontend cl.Options) bool {
+	return (wasiSizePruningConfig(conf, target, frontend) || hostedValueFormatSupport(conf, target, frontend) || embeddedSizePruningConfig(conf, target, frontend)) &&
+		conf.ltoMode() != lto.Thin && !conf.LTOPlugin.Enabled() && !frontendCacheEnabled(conf)
 }
 
-// Hosted targets use the same closed-link size checks as WASI. Require the
-// size-link flags under which link-time pruning has been validated.
+// Hosted targets use the same typed functions. Require the size-link flags
+// under which removing the general formatter has been validated.
 func hostedValueFormatSupport(conf *Config, target crosscompile.Export, frontend cl.Options) bool {
-	if (conf.Mode != ModeBuild && conf.Mode != ModeRun && conf.Mode != ModeTest) ||
+	if conf.disableSizeSpecialization || (conf.Mode != ModeBuild && conf.Mode != ModeRun && conf.Mode != ModeTest) ||
 		conf.OptLevel != optlevel.Oz || conf.BuildMode != BuildModeExe ||
 		conf.ltoMode() != lto.Full || !conf.deadcodeDropEnabled() || conf.goGlobalDCEEnabled() ||
 		conf.LinkOptions.ExternalLinker != "" || len(target.ExtraFiles) != 0 ||
@@ -51,12 +47,13 @@ func hostedValueFormatSupport(conf *Config, target crosscompile.Export, frontend
 		linuxSizeCodecBuild(conf, target, frontend)
 }
 
-// Resolve closed-link native/embedded/WASM pruning inputs before initializer
-// guards and release DCE run.
-func configureClosedLinkPruning(ctx *context, goroot string, inputs *linkPruningInputs) *linkPruningInputs {
+// Resolve typed rewrites before init and caller accounting. For hosted targets
+// use the same checks for unknown native code and assembly as WASI.
+func configureFormattingAndInits(ctx *context, goroot string, inputs *linkPruningInputs) *linkPruningInputs {
 	formatInputs := inputs
 	hosted := hostedValueFormatSupport(ctx.buildConf, ctx.crossCompile, ctx.frontendOptions)
-	if formatInputs == nil && hosted {
+	linuxCodec := len(ctx.jsonCodecPackages) != 0 && linuxSizeCodecBuild(ctx.buildConf, ctx.crossCompile, ctx.frontendOptions)
+	if formatInputs == nil && (hosted || linuxCodec) {
 		formatInputs = &linkPruningInputs{goroot: goroot, nativeFormat: ctx.buildConf.Goarch != "wasm"}
 		if ctx.buildConf.Goarch != "wasm" {
 			if opaque := opaqueGlobalInitPackage(ctx, make(map[string]bool), formatInputs); opaque != "" {
@@ -65,7 +62,7 @@ func configureClosedLinkPruning(ctx *context, goroot string, inputs *linkPruning
 				}
 				formatInputs = nil
 			}
-			if formatInputs != nil && formatInputs.opaqueAsmPkg == "" &&
+			if hosted && formatInputs != nil && formatInputs.opaqueAsmPkg == "" &&
 				ctx.frontend == nil && len(ctx.initial) == 1 && !hasOpaqueFormatExports(ctx, goroot) {
 				ctx.nativeClosedProgram = true
 				slices.Sort(formatInputs.roots)
@@ -75,8 +72,12 @@ func configureClosedLinkPruning(ctx *context, goroot string, inputs *linkPruning
 		}
 	}
 	configureUnusedGlobalInits(ctx, formatInputs)
-	if embeddedSizePruningConfig(ctx.buildConf, ctx.crossCompile, ctx.frontendOptions) && !ctx.embeddedClosedProgram {
-		return nil
+	if embeddedSizePruningConfig(ctx.buildConf, ctx.crossCompile, ctx.frontendOptions) {
+		if !ctx.embeddedClosedProgram {
+			return nil
+		}
+	} else {
+		configureValueFormats(ctx, formatInputs)
 	}
 	return formatInputs
 }
@@ -127,70 +128,60 @@ func allowsNativeFormatImports(ctx *context, in *linkPruningInputs, pkg *package
 	return true
 }
 
+// Only replace the calls if doing so can release the general formatter. Use
+// the same input proof as release DCE, including its translated assembly roots.
+func configureValueFormats(ctx *context, in *linkPruningInputs) {
+	plan := ctx.valueFormatPlan
+	ctx.valueFormatPlan = nil
+	if !plan.HasCalls() {
+		return
+	}
+	verbose := ctx.buildConf.Verbose || ctx.buildConf.PrintCommands
+	if in == nil || ctx.buildConf.Goarch == "wasm" && !ctx.wasmClosedProgram || in.opaqueAsmPkg != "" {
+		if verbose {
+			fmt.Fprintln(os.Stderr, "llgo: retain generic fmt: open link inputs")
+			if in != nil && in.opaqueAsmPkg != "" {
+				fmt.Fprintf(os.Stderr, "llgo: opaque assembly for format reachability in %s\n", in.opaqueAsmPkg)
+			}
+		}
+		return
+	}
+	roots := wasmReflectRoots(ctx)
+	for _, pkg := range ctx.pkgByID {
+		var opaque bool
+		roots, opaque = formatExportRoots(ctx.progSSA, roots, pkg.Package, in.goroot)
+		if !opaque && pkg.AltPkg != nil {
+			roots, opaque = formatExportRoots(ctx.progSSA, roots, pkg.AltPkg.Package, in.goroot)
+		}
+		if opaque {
+			if verbose {
+				fmt.Fprintf(os.Stderr, "llgo: retain generic fmt: foreign entry in %s\n", pkg.PkgPath)
+			}
+			return
+		}
+	}
+	if pkg := ctx.progSSA.ImportedPackage(llssa.PkgRuntime); pkg != nil {
+		if init := pkg.Func("init"); init != nil {
+			roots = append(roots, init)
+		}
+	}
+	roots = fmtspecialize.AppendSymbolRoots(ctx.progSSA, roots, in.roots)
+	ctx.valueFormatPackages = plan.ApplyStandalone(roots)
+	if len(ctx.valueFormatPackages) == 0 {
+		if verbose {
+			fmt.Fprintln(os.Stderr, "llgo: retain generic fmt: general formatting is reachable")
+		}
+		return
+	}
+	if ctx.stdout != nil {
+		ctx.stdout.recordBuiltin(plan)
+	}
+	if verbose {
+		fmt.Fprintln(os.Stderr, "llgo: specialize default value formatting")
+	}
+}
+
 func formatExportRoots(prog *ssa.Program, roots []*ssa.Function, pkg *packages.Package, goroot string) ([]*ssa.Function, bool) {
 	trusted := pkg != nil && (isStandardLibraryPackage(pkg, goroot) || pkg.Module != nil && pkg.Module.Path == env.LLGoRuntimePkg)
-	return appendExportRoots(prog, roots, pkg, trusted)
-}
-
-// appendSymbolRoots includes Go functions referenced by translated assembly.
-func appendSymbolRoots(prog *ssa.Program, roots []*ssa.Function, symbols []string) []*ssa.Function {
-	if len(symbols) == 0 {
-		return roots
-	}
-	packagesBySymbolPath := make(map[string][]*ssa.Package)
-	for _, pkg := range prog.AllPackages() {
-		path := llssa.PathOf(pkg.Pkg)
-		packagesBySymbolPath[path] = append(packagesBySymbolPath[path], pkg)
-	}
-	for _, symbol := range symbols {
-		i := strings.LastIndexByte(symbol, '.')
-		if i < 0 {
-			continue
-		}
-		for _, pkg := range packagesBySymbolPath[symbol[:i]] {
-			if fn := pkg.Func(symbol[i+1:]); fn != nil {
-				roots = append(roots, fn)
-			}
-		}
-	}
-	return roots
-}
-
-// appendExportRoots collects modeled C entry points. The second result
-// reports an entry that can enter Go outside the modeled call graph.
-func appendExportRoots(prog *ssa.Program, roots []*ssa.Function, pkg *packages.Package, trusted bool) ([]*ssa.Function, bool) {
-	if pkg == nil {
-		return roots, false
-	}
-	ssaPkg := prog.Package(pkg.Types)
-	for _, file := range pkg.Syntax {
-		for _, group := range file.Comments {
-			for _, item := range directive.ParseGroup(group) {
-				switch item.Name {
-				case "go:wasmexport", "llgo:export":
-					return roots, true
-				case "go:linkname", "llgo:link":
-					if !trusted {
-						return roots, true
-					}
-				}
-			}
-		}
-		for _, decl := range file.Decls {
-			fn, ok := decl.(*ast.FuncDecl)
-			if !ok {
-				continue
-			}
-			for _, item := range directive.ParseGroup(fn.Doc) {
-				if item.Name != "export" {
-					continue
-				}
-				if ssaPkg == nil || fn.Recv != nil || ssaPkg.Func(fn.Name.Name) == nil {
-					return roots, true
-				}
-				roots = append(roots, ssaPkg.Func(fn.Name.Name))
-			}
-		}
-	}
-	return roots, false
+	return fmtspecialize.AppendExportRoots(prog, roots, pkg, trusted)
 }

@@ -10,10 +10,13 @@ import (
 	"slices"
 	"strconv"
 
+	"github.com/xgo-dev/llgo/internal/build/fmtspecialize"
+
 	"github.com/xgo-dev/llgo/cl"
 	"github.com/xgo-dev/llgo/internal/crosscompile"
 	"github.com/xgo-dev/llgo/internal/packages"
 	llssa "github.com/xgo-dev/llgo/ssa"
+	"golang.org/x/tools/go/callgraph"
 	"golang.org/x/tools/go/callgraph/rta"
 	"golang.org/x/tools/go/ssa"
 )
@@ -120,7 +123,7 @@ func configureOptionalInitializers(ctx *context, goroot string, inputs *linkPrun
 			roots = guardedInitializerRoots(ctx, roots, pkg.AltPkg.Package, goroot, blankImports, isSymbolRoot)
 		}
 	}
-	roots = appendSymbolRoots(ctx.progSSA, roots, assembly)
+	roots = fmtspecialize.AppendSymbolRoots(ctx.progSSA, roots, assembly)
 	// A literal slice can keep a shared object alive even when nobody reads
 	// the slice. Allow omission only when the owner's data is private to its
 	// variable initializers, including reads through another package or alias.
@@ -154,9 +157,38 @@ func configureOptionalInitializers(ctx *context, goroot string, inputs *linkPrun
 	if len(roots) == 0 {
 		return
 	}
-	unused, reachable := unobservedInitializers(roots, candidates, sliceOwners, observedData, nil)
+	unused, reachable := unobservedInitializers(roots, candidates, sliceOwners, observedData, nil, false)
 	if reachable == nil {
 		return
+	}
+
+	if plan := ctx.stdout; plan != nil && (len(plan.calls) != 0 || len(plan.builtinCalls) != 0) &&
+		slices.ContainsFunc(standardFiles, func(file cl.OptionalInitializer) bool {
+			return file.Global.Name() == "Stdout" && fixedStdoutDescriptor(file, reachable, isSymbolRoot)
+		}) {
+		analyze := func(wantGraph bool, alternate ...*ssa.Function) (map[*ssa.Global]cl.OptionalInitializer, *callgraph.Graph) {
+			initializers, result := unobservedInitializers(append(roots, alternate...), candidates, sliceOwners, observedData, nil, wantGraph)
+			if result == nil {
+				return nil, nil
+			}
+			return initializers, result.CallGraph
+		}
+		// Reflection may keep file methods without an edge in the call graph.
+		keepFileWriter := ctx.prog.Target().WasmReflectBridges || isSymbolRoot(pollWriteSymbol)
+		unused = plan.specialize(unused, candidates, standardFiles, roots, keepFileWriter, analyze)
+		if plan.selected != nil {
+			usesDescriptor := plan.selected == plan.descriptor
+			if native && usesDescriptor {
+				// Disable the skip guard to capture the inherited nonblocking state.
+				ctx.initializerGuardsOff = append(ctx.initializerGuardsOff, stdoutPollInitGuard)
+			}
+			if conf.Verbose || conf.PrintCommands {
+				fmt.Fprintln(os.Stderr, "llgo: specialize closed literal stdout")
+				if usesDescriptor {
+					fmt.Fprintln(os.Stderr, "llgo: use the stdout descriptor writer")
+				}
+			}
+		}
 	}
 
 	var unusedCallInitializers []cl.OptionalInitializer
@@ -171,7 +203,7 @@ func configureOptionalInitializers(ctx *context, goroot string, inputs *linkPrun
 		init := darwinOS.Func(darwinExecutableCwdInitializer)
 		blocks := init.Blocks
 		init.Blocks = nil
-		withoutStartup, reachable := unobservedInitializers(roots, candidates, sliceOwners, observedData, unusedCallInitializers)
+		withoutStartup, reachable := unobservedInitializers(roots, candidates, sliceOwners, observedData, unusedCallInitializers, false)
 		init.Blocks = blocks
 		// The additional drops are sound only when the omitted cwd edge
 		// really disappears in the linked executable.
@@ -179,7 +211,7 @@ func configureOptionalInitializers(ctx *context, goroot string, inputs *linkPrun
 			maps.Copy(unused, withoutStartup)
 		}
 	} else if len(unusedCallInitializers) != 0 {
-		withoutCallbacks, _ := unobservedInitializers(roots, candidates, sliceOwners, observedData, unusedCallInitializers)
+		withoutCallbacks, _ := unobservedInitializers(roots, candidates, sliceOwners, observedData, unusedCallInitializers, false)
 		maps.Copy(unused, withoutCallbacks)
 	}
 	// Drop the standard file startup group together. Keeping a single standard file
@@ -257,19 +289,23 @@ func initializerStoresCallback(value ssa.Value) bool {
 }
 
 func unobservedInitializers(roots []*ssa.Function, candidates map[*ssa.Global]cl.OptionalInitializer,
-	sliceOwners, knownData map[*ssa.Package]bool, omitted []cl.OptionalInitializer) (map[*ssa.Global]cl.OptionalInitializer, *rta.Result) {
+	sliceOwners, knownData map[*ssa.Package]bool, omitted []cl.OptionalInitializer, wantGraph bool) (map[*ssa.Global]cl.OptionalInitializer, *rta.Result) {
 	if len(omitted) != 0 {
 		restore := omitInitializerEdges(omitted)
 		defer restore()
 	}
 	unused := maps.Clone(candidates)
 	observedData := maps.Clone(knownData)
-	reachable := initializerReachability(roots)
+	reachable := initializerReachabilityWithGraph(roots, wantGraph)
 	if reachable == nil {
 		return nil, nil
 	}
 	var operands [8]*ssa.Value
 	for fn := range reachable.Reachable {
+		var initOwner *ssa.Package
+		if fn.Pkg != nil && sliceOwners[fn.Pkg] && fn == fn.Pkg.Func("init") {
+			initOwner = fn.Pkg
+		}
 		for _, block := range fn.Blocks {
 			for _, inst := range block.Instrs {
 				if _, debug := inst.(*ssa.DebugRef); debug {
@@ -277,7 +313,7 @@ func unobservedInitializers(roots []*ssa.Function, candidates map[*ssa.Global]cl
 				}
 				for _, operand := range inst.Operands(operands[:0]) {
 					if global, ok := (*operand).(*ssa.Global); ok {
-						if sliceOwners[global.Pkg] && fn != global.Pkg.Func("init") {
+						if sliceOwners[global.Pkg] && global.Pkg != initOwner {
 							observedData[global.Pkg] = true
 						}
 						if init, candidate := unused[global]; candidate && init.Store != inst {

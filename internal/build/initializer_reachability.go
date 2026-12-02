@@ -10,6 +10,10 @@ import (
 // callback edges in the proof. An indirect registration or a callback whose
 // target we cannot identify prevents link-time omission of initializers.
 func initializerReachability(roots []*ssa.Function) *rta.Result {
+	return initializerReachabilityWithGraph(roots, false)
+}
+
+func initializerReachabilityWithGraph(roots []*ssa.Function, wantGraph bool) *rta.Result {
 	for _, root := range roots {
 		if registersInitializerCallback(root) {
 			return nil
@@ -17,7 +21,7 @@ func initializerReachability(roots []*ssa.Function) *rta.Result {
 	}
 	seen := make(map[*ssa.Function]bool)
 	for {
-		result := rta.Analyze(roots, false)
+		result := rta.Analyze(roots, wantGraph)
 		hasRegistration := false
 		for fn, info := range result.Reachable {
 			if registersInitializerCallback(fn) {
