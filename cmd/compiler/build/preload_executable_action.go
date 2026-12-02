@@ -80,24 +80,25 @@ type preloadExecutableReceipt struct {
 }
 
 type preloadExecutableState struct {
-	path              string
-	invocationKey     string
-	outputPath        string
-	excludeOutputPath string
-	localRoot         string
-	externLinks       []preloadExternLink
-	localFiles        []preloadFileHash
-	externalFiles     []preloadFileHash
-	localTestFiles    []cachedTestFileMeta
-	externalTestFiles []cachedTestFileMeta
-	localDirs         []depfileDirStat
-	externalDirs      []depfileDirStat
-	watchedMiss       []string
-	matchCtx          gobuild.Context
-	overlay           map[string][]byte
-	sourceDigests     *sourceDigests
-	deps              *preloadDepTracker
-	uncacheable       *atomic.Bool
+	path                string
+	invocationKey       string
+	outputPath          string
+	excludeOutputPath   string
+	localRoot           string
+	externLinks         []preloadExternLink
+	localFiles          []preloadFileHash
+	externalFiles       []preloadFileHash
+	localTestFiles      []cachedTestFileMeta
+	externalTestFiles   []cachedTestFileMeta
+	localDirs           []depfileDirStat
+	externalDirs        []depfileDirStat
+	watchedMiss         []string
+	matchCtx            gobuild.Context
+	overlay             map[string][]byte
+	sourceDigests       *sourceDigests
+	deps                *preloadDepTracker
+	uncacheable         *atomic.Bool
+	verifyModuleContext func() bool
 }
 
 type preloadDepTracker struct {
@@ -266,6 +267,7 @@ func preLoadExecutableKey(c *context, cfg *packages.Config, sourceGo sourceGoCon
 		sourceGo.GOFLAGS,
 		sourceGo.GOWORK,
 		sourceGo.GO111MODULE,
+		sourceGo.GOMOD,
 		sourceGo.CGO_ENABLED,
 		sourceGo.CGO_CFLAGS,
 		sourceGo.CGO_CPPFLAGS,
@@ -308,34 +310,6 @@ func preLoadExecutableKey(c *context, cfg *packages.Config, sourceGo sourceGoCon
 			fmt.Fprintf(h, "ov=%s\x00%s\x00", k, digestBytes(conf.Overlay[k]))
 		}
 	}
-	// Hash any user-supplied -overlay JSON and its referenced replacement targets.
-	userOverlay, ok := loadUserOverlayForPreload(cfg.Dir, c.commands, filteredFlags)
-	if !ok {
-		return ""
-	}
-	if len(userOverlay) > 0 {
-		activeControlPaths := activeModuleControlPaths(c.commands.dir, c.commands, filteredFlags, cfg.BuildFlags, sourceGo)
-		if userOverlayTouchesModuleControlFile(userOverlay, activeControlPaths) {
-			return ""
-		}
-		keys := make([]string, 0, len(userOverlay))
-		for k := range userOverlay {
-			keys = append(keys, k)
-		}
-		sort.Strings(keys)
-		for _, k := range keys {
-			target := userOverlay[k]
-			if target == "" {
-				fmt.Fprintf(h, "uov-del=%s\x00", k)
-				continue
-			}
-			sum, err := digestFile(target)
-			if err != nil {
-				return ""
-			}
-			fmt.Fprintf(h, "uov=%s\x00%s\x00%s\x00", k, target, sum)
-		}
-	}
 	// Hash appended source-patch llgoFiles map.
 	if len(llgoFiles) > 0 {
 		pkgs := make([]string, 0, len(llgoFiles))
@@ -351,12 +325,18 @@ func preLoadExecutableKey(c *context, cfg *packages.Config, sourceGo sourceGoCon
 		}
 	}
 
-	// Hash effective go.mod / -modfile (+ derived .sum and main module root vendor),
-	// go.work (+ derived .sum and vendor), GOENV, and go binary stat.
-	if !recordModuleAndWorkspaceContext(h, c.commands.dir, c.commands, filteredFlags, cfg.BuildFlags, sourceGo, conf.Overlay) {
+	// Hash user -overlay, effective go.mod / -modfile (+ derived .sum and main
+	// module root vendor), go.work (+ derived .sum and vendor), and GOENV.
+	modCtxDir := c.commands.dir
+	if modCtxDir == "" {
+		modCtxDir = cfg.Dir
+	}
+	ctxDigest, _, _, ok := computePreloadModuleContextDigest(modCtxDir, c.commands, filteredFlags, cfg.BuildFlags, sourceGo, conf.Overlay)
+	if !ok {
 		return ""
 	}
-	recordEffectiveGoEnv(h, c.commands, conf.Overlay)
+	c.preloadCtxDigest = ctxDigest
+	fmt.Fprintf(h, "modctx=%s\x00", ctxDigest)
 	if goBin, ok := lookPathInCommandEnv(c.commands, "go"); ok {
 		if fi, err := os.Stat(goBin); err == nil {
 			fmt.Fprintf(h, "gobin=%s:%d:%d\x00", goBin, fi.Size(), fi.ModTime().UnixNano())
@@ -454,6 +434,49 @@ func effectiveGo111Module(cmdEnv commandEnv, sourceGo sourceGoConfig) string {
 	return sourceGo.GO111MODULE
 }
 
+func computePreloadModuleContextDigest(dir string, cmdEnv commandEnv, filteredFlags, buildFlags []string, sourceGo sourceGoConfig, overlay map[string][]byte) (digest string, providers []localModProvider, userOverlay map[string]string, ok bool) {
+	if dir == "" {
+		dir = cmdEnv.dir
+	}
+	if dir == "" {
+		dir, _ = os.Getwd()
+	}
+	h := sha256.New()
+	userOverlay, ok = loadUserOverlayForPreload(dir, cmdEnv, filteredFlags)
+	if !ok {
+		return "", nil, nil, false
+	}
+	if len(userOverlay) > 0 {
+		activeControlPaths := activeModuleControlPaths(dir, cmdEnv, filteredFlags, buildFlags, sourceGo)
+		if userOverlayTouchesModuleControlFile(userOverlay, activeControlPaths) {
+			return "", nil, nil, false
+		}
+		keys := make([]string, 0, len(userOverlay))
+		for k := range userOverlay {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			target := userOverlay[k]
+			if target == "" {
+				fmt.Fprintf(h, "uov-del=%s\x00", k)
+				continue
+			}
+			sum, err := digestFile(target)
+			if err != nil {
+				return "", nil, nil, false
+			}
+			fmt.Fprintf(h, "uov=%s\x00%s\x00%s\x00", k, target, sum)
+		}
+	}
+	providers, ok = resolveModuleAndWorkspaceContext(h, dir, cmdEnv, filteredFlags, buildFlags, sourceGo, overlay)
+	if !ok {
+		return "", nil, nil, false
+	}
+	recordEffectiveGoEnv(h, cmdEnv, overlay)
+	return hex.EncodeToString(h.Sum(nil)), providers, userOverlay, true
+}
+
 func resolveModuleAndWorkspaceContext(h io.Writer, dir string, cmdEnv commandEnv, filteredFlags, buildFlags []string, sourceGo sourceGoConfig, overlay map[string][]byte) ([]localModProvider, bool) {
 	if dir == "" {
 		dir = cmdEnv.dir
@@ -461,6 +484,7 @@ func resolveModuleAndWorkspaceContext(h io.Writer, dir string, cmdEnv commandEnv
 	if dir == "" {
 		dir, _ = os.Getwd()
 	}
+	explicitGo111Mod := commandEnvLookup(cmdEnv, "GO111MODULE")
 	go111mod := effectiveGo111Module(cmdEnv, sourceGo)
 	if go111mod == "off" {
 		// Bypass preload caches in GOPATH mode where multi-entry GOPATH
@@ -506,7 +530,34 @@ func resolveModuleAndWorkspaceContext(h io.Writer, dir string, cmdEnv commandEnv
 		recordSiblingDirExists(h, "workvendor", workClean, "vendor")
 		recordOptionalFileHash(h, "workvendormodules", filepath.Join(filepath.Dir(workClean), "vendor", "modules.txt"), overlay)
 		return recordGoWorkMemberModules(h, workClean, overlay)
-	} else if effectiveGoMod != "" {
+	}
+	// Not in workspace mode. When Go resolved module state (sourceGo.GOROOT != "")
+	// and the caller did not explicitly force GO111MODULE=on (as runtimePackageConfig
+	// does for LLGO_ROOT), trust Go's actual GOMOD decision (which handles cases like
+	// GO111MODULE=auto ignoring go.mod in os.TempDir() root and entering GOPATH mode).
+	if sourceGo.GOROOT != "" && explicitGo111Mod != "on" {
+		if sourceGo.GOMOD == "" {
+			return nil, false
+		}
+		if sourceGo.GOMOD == os.DevNull {
+			if mainGoMod != "" && modFile == "" {
+				return nil, false
+			}
+		} else {
+			if effectiveGoMod == "" {
+				return nil, false
+			}
+			gotMod := canonicalOverlayPath(sourceGo.GOMOD)
+			if gotMod != canonicalOverlayPath(mainGoMod) && gotMod != canonicalOverlayPath(effectiveGoMod) {
+				return nil, false
+			}
+		}
+	}
+	if effectiveGoMod != "" {
+		if go111mod == "auto" && sourceGo.GOROOT == "" && mainGoMod != "" &&
+			canonicalOverlayPath(filepath.Dir(mainGoMod)) == canonicalOverlayPath(os.TempDir()) {
+			return nil, false
+		}
 		return checkEffectiveGoModNoOverlapWithProviders(h, modRootDir, effectiveGoMod, overlay)
 	} else if go111mod == "auto" {
 		// GO111MODULE=auto with no go.mod or go.work runs in GOPATH mode.
@@ -1421,8 +1472,8 @@ func (c *context) capturePreLoadExecutable(invKey, outputPath string, altPkgs []
 	if !matchOK {
 		return nil
 	}
-	var userOverlay map[string]string
 	var filteredFlags []string
+	var buildFlags []string
 	if c.conf != nil {
 		internalFlag := ""
 		if c.buildConf != nil && c.buildConf.sourceOverlayFile != "" {
@@ -1434,21 +1485,28 @@ func (c *context) capturePreLoadExecutable(invKey, outputPath string, altPkgs []
 			}
 			filteredFlags = append(filteredFlags, f)
 		}
-		var ok bool
-		userOverlay, ok = loadUserOverlayForPreload(c.conf.Dir, c.commands, filteredFlags)
-		activeControlPaths := activeModuleControlPaths(c.commands.dir, c.commands, filteredFlags, c.conf.BuildFlags, c.sourceGo)
-		if !ok || userOverlayTouchesModuleControlFile(userOverlay, activeControlPaths) {
-			return nil
-		}
+		buildFlags = c.conf.BuildFlags
 	}
 
 	overlay := c.buildConf.Overlay
-	var buildFlags []string
-	if c.conf != nil {
-		buildFlags = c.conf.BuildFlags
+	modCtxDir := c.commands.dir
+	if modCtxDir == "" && c.conf != nil {
+		modCtxDir = c.conf.Dir
 	}
-	if providers, ok := resolveModuleAndWorkspaceContext(io.Discard, c.commands.dir, c.commands, filteredFlags, buildFlags, c.sourceGo, overlay); !ok || hasLocalProviderOverlapWithLoadedPackages(providers, c.initial) {
+	currentCtxDigest, providers, userOverlay, ok := computePreloadModuleContextDigest(modCtxDir, c.commands, filteredFlags, buildFlags, c.sourceGo, overlay)
+	if !ok || currentCtxDigest == "" || (c.preloadCtxDigest != "" && currentCtxDigest != c.preloadCtxDigest) {
 		return nil
+	}
+	if hasLocalProviderOverlapWithLoadedPackages(providers, c.initial) {
+		return nil
+	}
+	verifyModCtxCmdEnv := c.commands
+	verifyModCtxFiltered := slices.Clone(filteredFlags)
+	verifyModCtxBuildFlags := slices.Clone(buildFlags)
+	verifyModCtxSourceGo := c.sourceGo
+	verifyModuleContext := func() bool {
+		gotDigest, _, _, gotOK := computePreloadModuleContextDigest(modCtxDir, verifyModCtxCmdEnv, verifyModCtxFiltered, verifyModCtxBuildFlags, verifyModCtxSourceGo, overlay)
+		return gotOK && gotDigest == currentCtxDigest
 	}
 	scanCache := c.preloadScanCache
 	workers := max(1, c.buildConf.parallelism())
@@ -1861,24 +1919,25 @@ func (c *context) capturePreLoadExecutable(invKey, outputPath string, altPkgs []
 	localDirs, externalDirs := partitionWatchedDirs(mergedDirs, localRoot)
 
 	return &preloadExecutableState{
-		path:              preloadExecutableReceiptPath(c.ensureCacheManager().root, invKey),
-		invocationKey:     invKey,
-		outputPath:        outputPath,
-		excludeOutputPath: excludeOut,
-		localRoot:         localRoot,
-		externLinks:       externLinks,
-		localFiles:        localFiles,
-		externalFiles:     externalFiles,
-		localTestFiles:    localTestFiles,
-		externalTestFiles: externalTestFiles,
-		localDirs:         localDirs,
-		externalDirs:      externalDirs,
-		watchedMiss:       watchedMiss,
-		matchCtx:          matchCtx,
-		overlay:           overlay,
-		sourceDigests:     c.sourceDigests,
-		deps:              c.preloadDeps,
-		uncacheable:       &c.preloadUncacheable,
+		path:                preloadExecutableReceiptPath(c.ensureCacheManager().root, invKey),
+		invocationKey:       invKey,
+		outputPath:          outputPath,
+		excludeOutputPath:   excludeOut,
+		localRoot:           localRoot,
+		externLinks:         externLinks,
+		localFiles:          localFiles,
+		externalFiles:       externalFiles,
+		localTestFiles:      localTestFiles,
+		externalTestFiles:   externalTestFiles,
+		localDirs:           localDirs,
+		externalDirs:        externalDirs,
+		watchedMiss:         watchedMiss,
+		matchCtx:            matchCtx,
+		overlay:             overlay,
+		sourceDigests:       c.sourceDigests,
+		deps:                c.preloadDeps,
+		uncacheable:         &c.preloadUncacheable,
+		verifyModuleContext: verifyModuleContext,
 	}
 }
 
@@ -1981,6 +2040,9 @@ func (s *preloadExecutableState) verifyUnchangedOnDisk(workers int) bool {
 		return false
 	}
 	if s.sourceDigests != nil && s.sourceDigests.mutated() {
+		return false
+	}
+	if s.verifyModuleContext != nil && !s.verifyModuleContext() {
 		return false
 	}
 	fsWorkers := preloadFSWorkers(workers)

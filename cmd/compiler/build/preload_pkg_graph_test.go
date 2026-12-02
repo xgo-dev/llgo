@@ -3188,3 +3188,197 @@ func main() {
 		})
 	}
 }
+
+func TestPreLoadMidBuildGoWorkReplaceSwitchAbandonsAAndB(t *testing.T) {
+	if runtime.GOOS != "darwin" {
+		t.Skip("Darwin native executable pre-load cache")
+	}
+
+	for _, arm := range []struct {
+		name    string
+		bypassA bool
+	}{
+		{name: "A+B", bypassA: false},
+		{name: "B-only", bypassA: true},
+	} {
+		t.Run(arm.name, func(t *testing.T) {
+			_, _, preloadExeHits := isolatePreloadTestEnv(t)
+
+			root := t.TempDir()
+			appDir := filepath.Join(root, "app")
+			oneDir := filepath.Join(root, "one")
+			twoDir := filepath.Join(root, "two")
+			for _, d := range []string{appDir, oneDir, twoDir} {
+				if err := os.MkdirAll(d, 0o755); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			writeFile(t, filepath.Join(oneDir, "go.mod"), "module example.org/dep\n\ngo 1.24\n")
+			writeFile(t, filepath.Join(oneDir, "dep.go"), "package dep\n\nconst Value = \"one\"\n")
+
+			writeFile(t, filepath.Join(twoDir, "go.mod"), "module example.org/dep\n\ngo 1.24\n")
+			writeFile(t, filepath.Join(twoDir, "dep.go"), "package dep\n\nconst Value = \"two\"\n")
+
+			writeFile(t, filepath.Join(appDir, "go.mod"), "module example.org/app\n\ngo 1.24\n\nrequire example.org/dep v0.0.0\n")
+			writeFile(t, filepath.Join(appDir, "main.go"), `package main
+
+import "example.org/dep"
+
+func main() {
+	print(dep.Value)
+}
+`)
+
+			workFile := filepath.Join(root, "go.work")
+			workOne := "go 1.24\n\nuse ./app\n\nreplace example.org/dep => ./one\n"
+			workTwo := "go 1.24\n\nuse ./app\n\nreplace example.org/dep => ./two\n"
+			writeFile(t, workFile, workOne)
+			t.Setenv("GOWORK", workFile)
+
+			appHits, _ := installPkgGraphHitCounter(t)
+			out := filepath.Join(t.TempDir(), "appbin")
+
+			// Switch go.work from ./one to ./two AFTER pre-discovery cache keys
+			// are computed and BEFORE go list reads go.work.
+			var switched atomic.Bool
+			oldLoadHook := preloadPkgGraphBeforeLoadHook
+			preloadPkgGraphBeforeLoadHook = func() {
+				if switched.CompareAndSwap(false, true) {
+					writeFile(t, workFile, workTwo)
+				}
+			}
+			t.Cleanup(func() { preloadPkgGraphBeforeLoadHook = oldLoadHook })
+
+			conf1 := NewDefaultConf(ModeBuild)
+			conf1.OutFile = out
+			if _, err := Build(Invocation{Args: []string{"."}, Dir: appDir, Config: conf1, artifactOnly: true}); err != nil {
+				t.Fatalf("build 1 failed: %v", err)
+			}
+			preloadPkgGraphBeforeLoadHook = oldLoadHook
+			if !switched.Load() {
+				t.Fatal("expected preloadPkgGraphBeforeLoadHook to fire before go list")
+			}
+			// Build 1 ran go list with ./two, so outputting "two" is expected for build 1.
+			runAndCheckOutput(t, out, "build1", "two")
+
+			// Restore go.work to ./one. Neither A nor B may serve "two" under ./one's key.
+			writeFile(t, workFile, workOne)
+			if arm.bypassA {
+				_ = os.Remove(out)
+			}
+			preloadExeHits.Store(0)
+			appHits.Store(0)
+
+			conf2 := NewDefaultConf(ModeBuild)
+			conf2.OutFile = out
+			if _, err := Build(Invocation{Args: []string{"."}, Dir: appDir, Config: conf2, artifactOnly: true}); err != nil {
+				t.Fatalf("%s: build 2 after restoring go.work failed: %v", arm.name, err)
+			}
+			runAndCheckOutput(t, out, "restored-one", "one")
+			if preloadExeHits.Load() != 0 || appHits.Load() != 0 {
+				t.Fatalf("%s: expected zero preload/pkggraph hits after mid-build go.work mutation, got exe=%d app=%d",
+					arm.name, preloadExeHits.Load(), appHits.Load())
+			}
+
+			outForce := filepath.Join(t.TempDir(), "appbin-force")
+			confForce := NewDefaultConf(ModeBuild)
+			confForce.OutFile = outForce
+			confForce.ForceRebuild = true
+			if _, err := Build(Invocation{Args: []string{"."}, Dir: appDir, Config: confForce, artifactOnly: true}); err != nil {
+				t.Fatalf("%s: -a build failed: %v", arm.name, err)
+			}
+			runAndCheckOutput(t, outForce, "force", "one")
+		})
+	}
+}
+
+func TestPreLoadAutoModeTempRootGoModIgnoresToGoPathAAndB(t *testing.T) {
+	if runtime.GOOS != "darwin" {
+		t.Skip("Darwin native executable pre-load cache")
+	}
+
+	for _, arm := range []struct {
+		name    string
+		bypassA bool
+	}{
+		{name: "A+B", bypassA: false},
+		{name: "B-only", bypassA: true},
+	} {
+		t.Run(arm.name, func(t *testing.T) {
+			_, _, preloadExeHits := isolatePreloadTestEnv(t)
+
+			// Place a go.mod directly in the active TMPDIR root so Go ignores it
+			// under GO111MODULE=auto and resolves dependencies via GOPATH.
+			fakeTemp := t.TempDir()
+			writeFile(t, filepath.Join(fakeTemp, "go.mod"), "module example.org/ignoredtmp\n\ngo 1.24\n")
+
+			first := filepath.Join(fakeTemp, "first")
+			second := filepath.Join(fakeTemp, "second")
+			appDir := filepath.Join(first, "src", "app")
+			secondDepDir := filepath.Join(second, "src", "dep")
+			for _, d := range []string{appDir, secondDepDir} {
+				if err := os.MkdirAll(d, 0o755); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			writeFile(t, filepath.Join(secondDepDir, "dep.go"), "package dep\n\nconst Value = \"old\"\n")
+			writeFile(t, filepath.Join(appDir, "main.go"), `package main
+
+import "dep"
+
+func main() {
+	print(dep.Value)
+}
+`)
+
+			t.Setenv("TMPDIR", fakeTemp)
+			t.Setenv("GO111MODULE", "auto")
+			t.Setenv("GOWORK", "off")
+			t.Setenv("GOPATH", first+string(os.PathListSeparator)+second)
+
+			appHits, _ := installPkgGraphHitCounter(t)
+			out := filepath.Join(t.TempDir(), "appbin")
+
+			conf1 := NewDefaultConf(ModeBuild)
+			conf1.OutFile = out
+			if _, err := Build(Invocation{Args: []string{"."}, Dir: appDir, Config: conf1, artifactOnly: true}); err != nil {
+				t.Fatalf("build 1 failed: %v", err)
+			}
+			runAndCheckOutput(t, out, "build1", "old")
+
+			// Add higher-priority shadowing dep package in first/src/dep.
+			firstDepDir := filepath.Join(first, "src", "dep")
+			if err := os.MkdirAll(firstDepDir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			writeFile(t, filepath.Join(firstDepDir, "dep.go"), "package dep\n\nconst Value = \"new\"\n")
+			if arm.bypassA {
+				_ = os.Remove(out)
+			}
+			preloadExeHits.Store(0)
+			appHits.Store(0)
+
+			conf2 := NewDefaultConf(ModeBuild)
+			conf2.OutFile = out
+			if _, err := Build(Invocation{Args: []string{"."}, Dir: appDir, Config: conf2, artifactOnly: true}); err != nil {
+				t.Fatalf("%s: build 2 failed: %v", arm.name, err)
+			}
+			runAndCheckOutput(t, out, "build2", "new")
+			if preloadExeHits.Load() != 0 || appHits.Load() != 0 {
+				t.Fatalf("%s: expected zero preload/pkggraph hits when GO111MODULE=auto ignores TMPDIR go.mod, got exe=%d app=%d",
+					arm.name, preloadExeHits.Load(), appHits.Load())
+			}
+
+			outForce := filepath.Join(t.TempDir(), "appbin-force")
+			confForce := NewDefaultConf(ModeBuild)
+			confForce.OutFile = outForce
+			confForce.ForceRebuild = true
+			if _, err := Build(Invocation{Args: []string{"."}, Dir: appDir, Config: confForce, artifactOnly: true}); err != nil {
+				t.Fatalf("%s: -a build failed: %v", arm.name, err)
+			}
+			runAndCheckOutput(t, outForce, "force", "new")
+		})
+	}
+}
