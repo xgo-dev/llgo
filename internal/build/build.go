@@ -737,6 +737,7 @@ func buildInvocation(inv Invocation, plan *initialBuildPlan) (result []Package, 
 		LLVMTarget:           export.LLVMTarget,
 		WasmProfile:          string(export.WasmProfile),
 		WasmProvider:         string(export.WasmProvider),
+		CoroDeferBlocks:      conf.Goarch != "wasm" && slices.Contains(splitSourcePatchBuildTags(conf.Tags), "coro"),
 		OptLevel:             conf.OptLevel,
 		SaturatingFloatToInt: conf.SaturatingFloatToInt,
 	}

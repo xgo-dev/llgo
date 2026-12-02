@@ -41,6 +41,7 @@ type Target struct {
 	WasmProvider         string // hosted WebAssembly provider (gojs, emscripten, or wasi)
 	WasmReflectBridges   bool   // emit statically typed reflection bridges for this program
 	WasmFuncInfoEntries  bool   // emit table-index symbolization records for this program
+	CoroDeferBlocks      bool   // group native defer IR for the coroutine pass
 	OptLevel             optlevel.Level
 	SaturatingFloatToInt bool // enable Go's experimental converthash behavior
 }
