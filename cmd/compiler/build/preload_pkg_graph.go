@@ -8,6 +8,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	gobuild "go/build"
 	"go/parser"
 	"go/token"
 	"os"
@@ -20,7 +21,7 @@ import (
 	"github.com/xgo-dev/llgo/cmd/compiler/packages"
 )
 
-const preloadPkgGraphVersion = 5
+const preloadPkgGraphVersion = 6
 
 // preloadPkgGraphHitHook is an optional test hook invoked when either the app
 // or runtime metadata graph cache hits.
@@ -37,6 +38,13 @@ type cachedGoFileMeta struct {
 	Sensitive   bool
 }
 
+type cachedTestFileMeta struct {
+	Path        string
+	ContentHash string
+	Matched     bool
+	HeaderSig   string
+}
+
 type cachedPkgGraph struct {
 	Version             int
 	Key                 string
@@ -45,6 +53,8 @@ type cachedPkgGraph struct {
 	ExcludeOutputPath   string
 	LocalGoFiles        []cachedGoFileMeta
 	ExternalGoFiles     []cachedGoFileMeta
+	LocalTestFiles      []cachedTestFileMeta
+	ExternalTestFiles   []cachedTestFileMeta
 	LocalStrictFiles    []preloadFileHash
 	ExternalStrictFiles []preloadFileHash
 	LocalDirs           []depfileDirStat
@@ -199,7 +209,7 @@ func preloadPkgGraphKey(prefix string, conf *Config, cfg *packages.Config, dedup
 			return ""
 		}
 	} else if effectiveGoMod != "" {
-		if !checkEffectiveGoModNoOverlap(effectiveGoMod, overlay) {
+		if !checkEffectiveGoModNoOverlap(h, effectiveGoMod, overlay) {
 			return ""
 		}
 	}
@@ -297,9 +307,23 @@ func tryLoadCachedPkgGraph(c *context, cfg *packages.Config, dedup packages.Dedu
 	fsWorkers := preloadFSWorkers(c.buildConf.parallelism())
 	scanCache := c.preloadScanCache
 	excludeDir, excludeName := preloadGraphOutputExclusionSlices(rec.ExcludeOutputPath, rec.LocalStrictFiles, rec.ExternalStrictFiles, rec.LocalGoFiles, rec.ExternalGoFiles)
+	var testMatchCtx gobuild.Context
+	if len(rec.LocalTestFiles) > 0 || len(rec.ExternalTestFiles) > 0 {
+		probeCtx := &context{
+			conf:      cfg,
+			buildConf: c.buildConf,
+			goVersion: sourceGo.GOVERSION,
+		}
+		var matchOK bool
+		testMatchCtx, matchOK = probeCtx.newPreloadMatchContext()
+		if !matchOK {
+			return nil, nil, key, false
+		}
+	}
 
-	// Tier 1: check local dirs, local strict files, and local Go files first
-	// so structural edits invalidate immediately without scanning GOROOT/GOMODCACHE.
+	// Tier 1: check local dirs, local strict files, local Go files, and local
+	// *_test.go headers first so structural edits invalidate immediately
+	// without scanning GOROOT/GOMODCACHE.
 	if !verifyWatchedDirsWithCache(rec.LocalDirs, excludeDir, excludeName, fsWorkers, scanCache) {
 		return nil, nil, key, false
 	}
@@ -310,9 +334,14 @@ func tryLoadCachedPkgGraph(c *context, cfg *packages.Config, dedup packages.Dedu
 	if !ok {
 		return nil, nil, key, false
 	}
+	resolvedLocalTests, ok := verifyCachedTestFilesWithContext(rec.LocalTestFiles, testMatchCtx, fsWorkers, scanCache)
+	if !ok {
+		return nil, nil, key, false
+	}
 
-	// Tier 2: check external dirs, missing paths, external strict files, and
-	// external Go files using bounded filesystem concurrency and the shared scan cache.
+	// Tier 2: check external dirs, missing paths, external strict files,
+	// external Go files, and external *_test.go headers using bounded
+	// filesystem concurrency and the shared scan cache.
 	if !verifyWatchedDirsWithCache(rec.ExternalDirs, excludeDir, excludeName, fsWorkers, scanCache) {
 		return nil, nil, key, false
 	}
@@ -323,6 +352,10 @@ func tryLoadCachedPkgGraph(c *context, cfg *packages.Config, dedup packages.Dedu
 		return nil, nil, key, false
 	}
 	extGoHashes, ok := verifyCachedGoFilesWithContext(rec.ExternalGoFiles, allowBodyEdits, c, cfg, sourceGo, fsWorkers, scanCache)
+	if !ok {
+		return nil, nil, key, false
+	}
+	resolvedExtTests, ok := verifyCachedTestFilesWithContext(rec.ExternalTestFiles, testMatchCtx, fsWorkers, scanCache)
 	if !ok {
 		return nil, nil, key, false
 	}
@@ -347,6 +380,15 @@ func tryLoadCachedPkgGraph(c *context, cfg *packages.Config, dedup packages.Dedu
 		for i, gf := range rec.ExternalGoFiles {
 			scanCache.recordVerifiedFile(gf.Path, extGoHashes[i])
 		}
+		testsByDir := make(map[string][]cachedTestFileMeta, len(rec.LocalDirs)+len(rec.ExternalDirs))
+		for _, tf := range resolvedLocalTests {
+			d := filepath.Dir(tf.Path)
+			testsByDir[d] = append(testsByDir[d], tf)
+		}
+		for _, tf := range resolvedExtTests {
+			d := filepath.Dir(tf.Path)
+			testsByDir[d] = append(testsByDir[d], tf)
+		}
 		recordDirs := func(dirs []depfileDirStat) {
 			for _, d := range dirs {
 				skip := ""
@@ -354,6 +396,7 @@ func tryLoadCachedPkgGraph(c *context, cfg *packages.Config, dedup packages.Dedu
 					skip = excludeName
 				}
 				scanCache.recordVerifiedDir(d, skip)
+				scanCache.recordVerifiedDirTestFiles(d.Path, testsByDir[d.Path])
 			}
 		}
 		recordDirs(rec.LocalDirs)
@@ -884,11 +927,21 @@ func saveCachedPkgGraph(c *context, cfg *packages.Config, sourceGo sourceGoConfi
 	}
 	sort.Strings(watchedMiss)
 
+	allPkgs := make([]*packages.Package, 0, len(seenPkgs))
+	for p := range seenPkgs {
+		allPkgs = append(allPkgs, p)
+	}
+	testFiles, testOK := collectPackageTestFiles(allPkgs, pkgDirEntries, nil, matchCtx, overlay, userOverlay, workers)
+	if !testOK {
+		return
+	}
+
 	var localRoot string
 	if cfg != nil {
 		localRoot = resolvePreloadLocalRoot(cfg.Dir, commandEnv{dir: cfg.Dir, environ: cfg.Env}, filtered)
 	}
 	localGo, extGo := partitionGoFiles(goFiles, localRoot)
+	localTest, extTest := partitionTestFiles(testFiles, localRoot)
 	localStrict, extStrict := partitionFileHashMap(strictFiles, localRoot)
 	localDirs, extDirs := partitionWatchedDirs(mergedDirs, localRoot)
 
@@ -900,6 +953,8 @@ func saveCachedPkgGraph(c *context, cfg *packages.Config, sourceGo sourceGoConfi
 		ExcludeOutputPath:   excludeOutputPath,
 		LocalGoFiles:        localGo,
 		ExternalGoFiles:     extGo,
+		LocalTestFiles:      localTest,
+		ExternalTestFiles:   extTest,
 		LocalStrictFiles:    localStrict,
 		ExternalStrictFiles: extStrict,
 		LocalDirs:           localDirs,

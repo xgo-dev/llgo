@@ -461,6 +461,8 @@ func (a *executableAction) writePreloadReceipt(r *executableReceipt) {
 		ExternLinks:       a.preload.externLinks,
 		LocalFiles:        a.preload.localFiles,
 		ExternalFiles:     a.preload.externalFiles,
+		LocalTestFiles:    a.preload.localTestFiles,
+		ExternalTestFiles: a.preload.externalTestFiles,
 		LocalDirs:         a.preload.localDirs,
 		ExternalDirs:      a.preload.externalDirs,
 		WatchedMiss:       a.preload.watchedMiss,

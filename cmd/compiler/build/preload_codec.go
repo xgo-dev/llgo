@@ -120,6 +120,22 @@ func partitionGoFiles(files []cachedGoFileMeta, localRoot string) (local, extern
 	return local, external
 }
 
+func partitionTestFiles(files []cachedTestFileMeta, localRoot string) (local, external []cachedTestFileMeta) {
+	if len(files) == 0 {
+		return nil, nil
+	}
+	for _, tf := range files {
+		if isUnderLocalRoot(tf.Path, localRoot) {
+			local = append(local, tf)
+		} else {
+			external = append(external, tf)
+		}
+	}
+	sort.Slice(local, func(i, j int) bool { return local[i].Path < local[j].Path })
+	sort.Slice(external, func(i, j int) bool { return external[i].Path < external[j].Path })
+	return local, external
+}
+
 type preloadBinWriter struct {
 	buf []byte
 }
@@ -177,6 +193,16 @@ func (w *preloadBinWriter) goFiles(xs []cachedGoFileMeta) {
 		w.str(gf.ContentHash)
 		w.str(gf.HeaderSig)
 		w.bool(gf.Sensitive)
+	}
+}
+
+func (w *preloadBinWriter) testFiles(xs []cachedTestFileMeta) {
+	w.uvarint(uint64(len(xs)))
+	for _, tf := range xs {
+		w.str(tf.Path)
+		w.str(tf.ContentHash)
+		w.bool(tf.Matched)
+		w.str(tf.HeaderSig)
 	}
 }
 
@@ -347,6 +373,42 @@ func (r *preloadBinReader) goFiles() ([]cachedGoFileMeta, error) {
 	return out, nil
 }
 
+func (r *preloadBinReader) testFiles() ([]cachedTestFileMeta, error) {
+	n, err := r.count()
+	if err != nil {
+		return nil, err
+	}
+	if n == 0 {
+		return nil, nil
+	}
+	out := make([]cachedTestFileMeta, n)
+	for i := range n {
+		p, err := r.str()
+		if err != nil {
+			return nil, err
+		}
+		ch, err := r.str()
+		if err != nil {
+			return nil, err
+		}
+		matched, err := r.bool()
+		if err != nil {
+			return nil, err
+		}
+		hs, err := r.str()
+		if err != nil {
+			return nil, err
+		}
+		out[i] = cachedTestFileMeta{
+			Path:        p,
+			ContentHash: ch,
+			Matched:     matched,
+			HeaderSig:   hs,
+		}
+	}
+	return out, nil
+}
+
 func marshalPreloadExecutableReceipt(rec *preloadExecutableReceipt) []byte {
 	est := 512 +
 		(len(rec.LocalFiles)+len(rec.ExternalFiles)+len(rec.LinkFiles))*160 +
@@ -372,6 +434,8 @@ func marshalPreloadExecutableReceipt(rec *preloadExecutableReceipt) []byte {
 	}
 	w.fileHashes(rec.LocalFiles)
 	w.fileHashes(rec.ExternalFiles)
+	w.testFiles(rec.LocalTestFiles)
+	w.testFiles(rec.ExternalTestFiles)
 	w.dirStats(rec.LocalDirs)
 	w.dirStats(rec.ExternalDirs)
 	w.strSlice(rec.WatchedMiss)
@@ -464,6 +528,12 @@ func unmarshalPreloadExecutableReceipt(raw []byte, rec *preloadExecutableReceipt
 	if rec.ExternalFiles, err = r.fileHashes(); err != nil {
 		return err
 	}
+	if rec.LocalTestFiles, err = r.testFiles(); err != nil {
+		return err
+	}
+	if rec.ExternalTestFiles, err = r.testFiles(); err != nil {
+		return err
+	}
 	if rec.LocalDirs, err = r.dirStats(); err != nil {
 		return err
 	}
@@ -498,6 +568,8 @@ func marshalCachedPkgGraph(rec *cachedPkgGraph) []byte {
 	w.fileHashes(rec.ExternalStrictFiles)
 	w.goFiles(rec.LocalGoFiles)
 	w.goFiles(rec.ExternalGoFiles)
+	w.testFiles(rec.LocalTestFiles)
+	w.testFiles(rec.ExternalTestFiles)
 	w.bytes(rec.GraphJSON)
 	return w.buf
 }
@@ -540,6 +612,12 @@ func unmarshalCachedPkgGraph(raw []byte, rec *cachedPkgGraph) error {
 		return err
 	}
 	if rec.ExternalGoFiles, err = r.goFiles(); err != nil {
+		return err
+	}
+	if rec.LocalTestFiles, err = r.testFiles(); err != nil {
+		return err
+	}
+	if rec.ExternalTestFiles, err = r.testFiles(); err != nil {
 		return err
 	}
 	if rec.GraphJSON, err = r.bytesCopy(); err != nil {

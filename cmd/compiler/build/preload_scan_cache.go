@@ -29,11 +29,12 @@ func preloadFSWorkers(workers int) int {
 // capturePreLoadExecutable. It is NEVER used by publish() /
 // verifyUnchangedOnDisk(), which always re-reads directly from disk.
 type preloadScanCache struct {
-	fileHash      sync.Map // cleanPath -> func() (string, error)
-	dirEntries    sync.Map // cleanDir  -> func() ([]os.DirEntry, error)
-	verifiedFiles sync.Map // cleanPath -> string (SHA-256 verified at T1)
-	verifiedDirs  sync.Map // verifiedDirKey -> depfileDirStat
-	verifiedPkgs  sync.Map // *packages.Package -> struct{}
+	fileHash             sync.Map // cleanPath -> func() (string, error)
+	dirEntries           sync.Map // cleanDir  -> func() ([]os.DirEntry, error)
+	verifiedFiles        sync.Map // cleanPath -> string (SHA-256 verified at T1)
+	verifiedDirs         sync.Map // verifiedDirKey -> depfileDirStat
+	verifiedDirTestFiles sync.Map // cleanDir -> []cachedTestFileMeta
+	verifiedPkgs         sync.Map // *packages.Package -> struct{}
 }
 
 type verifiedDirKey struct {
@@ -109,6 +110,24 @@ func (sc *preloadScanCache) verifiedDir(dir, excludeName string) (depfileDirStat
 		return depfileDirStat{}, false
 	}
 	return v.(depfileDirStat), true
+}
+
+func (sc *preloadScanCache) recordVerifiedDirTestFiles(dir string, files []cachedTestFileMeta) {
+	if sc == nil || dir == "" {
+		return
+	}
+	sc.verifiedDirTestFiles.Store(filepath.Clean(dir), files)
+}
+
+func (sc *preloadScanCache) dirTestFiles(dir string) ([]cachedTestFileMeta, bool) {
+	if sc == nil || dir == "" {
+		return nil, false
+	}
+	v, ok := sc.verifiedDirTestFiles.Load(filepath.Clean(dir))
+	if !ok {
+		return nil, false
+	}
+	return v.([]cachedTestFileMeta), true
 }
 
 func (sc *preloadScanCache) markVerifiedPackages(roots []*packages.Package) {

@@ -31,7 +31,7 @@ import (
 	"golang.org/x/mod/modfile"
 )
 
-const preloadExecutableReceiptVersion = 6
+const preloadExecutableReceiptVersion = 7
 
 // preloadExecutableHitHook is an optional test hook invoked when a build
 // reuses an existing executable before package loading or LLVM initialization.
@@ -55,23 +55,25 @@ type preloadExternLink struct {
 // exact bytes read during the certifying build, including IgnoredFiles so
 // build-tag edits that preserve file size and mtime still invalidate.
 type preloadExecutableReceipt struct {
-	Version           int                 `json:"version"`
-	InvocationKey     string              `json:"invocation_key"`
-	Action            string              `json:"action"`
-	OutputPath        string              `json:"output_path"`
-	ExcludeOutputPath string              `json:"exclude_output_path,omitempty"`
-	OutputHash        string              `json:"output_hash"`
-	OutputMode        os.FileMode         `json:"output_mode"`
-	DriverJob         string              `json:"driver_job"`
-	Args              []string            `json:"args"`
-	LinkFiles         []preloadFileHash   `json:"link_files"`
-	LinkMissing       []string            `json:"link_missing,omitempty"`
-	ExternLinks       []preloadExternLink `json:"extern_links,omitempty"`
-	LocalFiles        []preloadFileHash   `json:"local_files,omitempty"`
-	ExternalFiles     []preloadFileHash   `json:"external_files,omitempty"`
-	LocalDirs         []depfileDirStat    `json:"local_dirs,omitempty"`
-	ExternalDirs      []depfileDirStat    `json:"external_dirs,omitempty"`
-	WatchedMiss       []string            `json:"watched_missing,omitempty"`
+	Version           int                  `json:"version"`
+	InvocationKey     string               `json:"invocation_key"`
+	Action            string               `json:"action"`
+	OutputPath        string               `json:"output_path"`
+	ExcludeOutputPath string               `json:"exclude_output_path,omitempty"`
+	OutputHash        string               `json:"output_hash"`
+	OutputMode        os.FileMode          `json:"output_mode"`
+	DriverJob         string               `json:"driver_job"`
+	Args              []string             `json:"args"`
+	LinkFiles         []preloadFileHash    `json:"link_files"`
+	LinkMissing       []string             `json:"link_missing,omitempty"`
+	ExternLinks       []preloadExternLink  `json:"extern_links,omitempty"`
+	LocalFiles        []preloadFileHash    `json:"local_files,omitempty"`
+	ExternalFiles     []preloadFileHash    `json:"external_files,omitempty"`
+	LocalTestFiles    []cachedTestFileMeta `json:"local_test_files,omitempty"`
+	ExternalTestFiles []cachedTestFileMeta `json:"external_test_files,omitempty"`
+	LocalDirs         []depfileDirStat     `json:"local_dirs,omitempty"`
+	ExternalDirs      []depfileDirStat     `json:"external_dirs,omitempty"`
+	WatchedMiss       []string             `json:"watched_missing,omitempty"`
 }
 
 type preloadExecutableState struct {
@@ -83,9 +85,12 @@ type preloadExecutableState struct {
 	externLinks       []preloadExternLink
 	localFiles        []preloadFileHash
 	externalFiles     []preloadFileHash
+	localTestFiles    []cachedTestFileMeta
+	externalTestFiles []cachedTestFileMeta
 	localDirs         []depfileDirStat
 	externalDirs      []depfileDirStat
 	watchedMiss       []string
+	matchCtx          gobuild.Context
 	overlay           map[string][]byte
 	sourceDigests     *sourceDigests
 	deps              *preloadDepTracker
@@ -361,7 +366,7 @@ func preLoadExecutableKey(c *context, cfg *packages.Config, sourceGo sourceGoCon
 			return ""
 		}
 	} else if effectiveGoMod != "" {
-		if !checkEffectiveGoModNoOverlap(effectiveGoMod, conf.Overlay) {
+		if !checkEffectiveGoModNoOverlap(h, effectiveGoMod, conf.Overlay) {
 			return ""
 		}
 	}
@@ -451,7 +456,7 @@ func recordGoWorkMemberModules(h io.Writer, workPath string, overlay map[string]
 	var requires []string
 	for _, dir := range members {
 		goMod := filepath.Join(dir, "go.mod")
-		if !collectGoModProviders(goMod, overlay, &providers, &requires) {
+		if !collectGoModProviders(h, goMod, overlay, &providers, &requires) {
 			return false
 		}
 		fmt.Fprintf(h, "workmember=%s\x00", dir)
@@ -468,10 +473,17 @@ func recordGoWorkMemberModules(h io.Writer, workPath string, overlay map[string]
 		if !filepath.IsAbs(targetDir) {
 			targetDir = filepath.Join(workDir, targetDir)
 		}
-		providers = append(providers, localModProvider{
-			modPath: rep.Old.Path,
-			dir:     filepath.Clean(targetDir),
-		})
+		targetDir = filepath.Clean(targetDir)
+		if fi, err := os.Stat(targetDir); err == nil && fi.IsDir() {
+			providers = append(providers, localModProvider{
+				modPath: rep.Old.Path,
+				dir:     targetDir,
+			})
+		} else if os.IsNotExist(err) {
+			fmt.Fprintf(h, "workrepmiss=%s\x00", targetDir)
+		} else {
+			return false
+		}
 	}
 	// When multiple local module providers (go.work use members or local
 	// replace targets) or required modules have overlapping module paths,
@@ -488,7 +500,7 @@ type localModProvider struct {
 	dir     string
 }
 
-func collectGoModProviders(goModPath string, overlay map[string][]byte, providers *[]localModProvider, requires *[]string) bool {
+func collectGoModProviders(h io.Writer, goModPath string, overlay map[string][]byte, providers *[]localModProvider, requires *[]string) bool {
 	goModPath = filepath.Clean(goModPath)
 	var modData []byte
 	if overlay != nil {
@@ -503,7 +515,8 @@ func collectGoModProviders(goModPath string, overlay map[string][]byte, provider
 			return false
 		}
 	}
-	mf, err := modfile.ParseLax(goModPath, modData, nil)
+	// Use modfile.Parse (not ParseLax) so replace directives are parsed.
+	mf, err := modfile.Parse(goModPath, modData, nil)
 	if err != nil || mf == nil || mf.Module == nil || mf.Module.Mod.Path == "" {
 		return false
 	}
@@ -520,10 +533,20 @@ func collectGoModProviders(goModPath string, overlay map[string][]byte, provider
 		if !filepath.IsAbs(targetDir) {
 			targetDir = filepath.Join(modDir, targetDir)
 		}
-		*providers = append(*providers, localModProvider{
-			modPath: rep.Old.Path,
-			dir:     filepath.Clean(targetDir),
-		})
+		targetDir = filepath.Clean(targetDir)
+		if fi, err := os.Stat(targetDir); err == nil && fi.IsDir() {
+			*providers = append(*providers, localModProvider{
+				modPath: rep.Old.Path,
+				dir:     targetDir,
+			})
+		} else if os.IsNotExist(err) {
+			// Sentinel nonexistent replace targets (e.g. ./FORBIDDEN_DEPENDENCY)
+			// cannot currently provide packages; hash their absence so creating
+			// the directory later invalidates the key.
+			fmt.Fprintf(h, "modrepmiss=%s\x00", targetDir)
+		} else {
+			return false
+		}
 	}
 	for _, req := range mf.Require {
 		if req != nil && req.Mod.Path != "" {
@@ -533,10 +556,10 @@ func collectGoModProviders(goModPath string, overlay map[string][]byte, provider
 	return true
 }
 
-func checkEffectiveGoModNoOverlap(goModPath string, overlay map[string][]byte) bool {
+func checkEffectiveGoModNoOverlap(h io.Writer, goModPath string, overlay map[string][]byte) bool {
 	var providers []localModProvider
 	var requires []string
-	if !collectGoModProviders(goModPath, overlay, &providers, &requires) {
+	if !collectGoModProviders(h, goModPath, overlay, &providers, &requires) {
 		return false
 	}
 	return !hasOverlappingModuleProviders(providers, requires)
@@ -750,18 +773,30 @@ func tryPreLoadExecutableHit(c *context, invKey string, scanCache *preloadScanCa
 
 	fsWorkers := preloadFSWorkers(c.buildConf.parallelism())
 	excludeDir, excludeName := preloadOutputExclusionSlices(r.ExcludeOutputPath, r.LocalFiles, r.ExternalFiles)
+	var matchCtx gobuild.Context
+	if len(r.LocalTestFiles) > 0 || len(r.ExternalTestFiles) > 0 {
+		var matchOK bool
+		matchCtx, matchOK = c.newPreloadMatchContext()
+		if !matchOK {
+			return "", false
+		}
+	}
 
-	// Tier 1: verify workspace/local dirs and files first so any local edit
-	// aborts in a couple of milliseconds without touching GOROOT/GOMODCACHE.
+	// Tier 1: verify workspace/local dirs, files, and *_test.go headers first
+	// so any local edit aborts in a couple of milliseconds without touching
+	// GOROOT/GOMODCACHE.
 	if !verifyWatchedDirsWithCache(r.LocalDirs, excludeDir, excludeName, fsWorkers, scanCache) {
 		return "", false
 	}
 	if !verifyWatchedFileListWithCache(r.LocalFiles, fsWorkers, scanCache) {
 		return "", false
 	}
+	if _, ok := verifyCachedTestFilesWithContext(r.LocalTestFiles, matchCtx, fsWorkers, scanCache); !ok {
+		return "", false
+	}
 
-	// Tier 2: verify external dirs, missing paths, and external files using
-	// bounded filesystem concurrency to avoid VFS lock contention.
+	// Tier 2: verify external dirs, missing paths, external files, and external
+	// *_test.go headers using bounded filesystem concurrency.
 	if !verifyWatchedDirsWithCache(r.ExternalDirs, excludeDir, excludeName, fsWorkers, scanCache) {
 		return "", false
 	}
@@ -769,6 +804,9 @@ func tryPreLoadExecutableHit(c *context, invKey string, scanCache *preloadScanCa
 		return "", false
 	}
 	if !verifyWatchedFileListWithCache(r.ExternalFiles, fsWorkers, scanCache) {
+		return "", false
+	}
+	if _, ok := verifyCachedTestFilesWithContext(r.ExternalTestFiles, matchCtx, fsWorkers, scanCache); !ok {
 		return "", false
 	}
 
@@ -1434,8 +1472,14 @@ func (c *context) capturePreLoadExecutable(invKey, outputPath string, altPkgs []
 	}
 	sort.Strings(watchedMiss)
 
+	testFiles, testOK := collectPackageTestFiles(allPkgs, pkgDirEntries, scanCache, matchCtx, overlay, userOverlay, workers)
+	if !testOK {
+		return nil
+	}
+
 	localRoot := resolvePreloadLocalRoot(c.commands.dir, c.commands, filteredFlags)
 	localFiles, externalFiles := partitionFileHashMap(watchedFiles, localRoot)
+	localTestFiles, externalTestFiles := partitionTestFiles(testFiles, localRoot)
 	localDirs, externalDirs := partitionWatchedDirs(mergedDirs, localRoot)
 
 	return &preloadExecutableState{
@@ -1447,9 +1491,12 @@ func (c *context) capturePreLoadExecutable(invKey, outputPath string, altPkgs []
 		externLinks:       externLinks,
 		localFiles:        localFiles,
 		externalFiles:     externalFiles,
+		localTestFiles:    localTestFiles,
+		externalTestFiles: externalTestFiles,
 		localDirs:         localDirs,
 		externalDirs:      externalDirs,
 		watchedMiss:       watchedMiss,
+		matchCtx:          matchCtx,
 		overlay:           overlay,
 		sourceDigests:     c.sourceDigests,
 		deps:              c.preloadDeps,
@@ -1568,13 +1615,20 @@ func (s *preloadExecutableState) verifyUnchangedOnDisk(workers int) bool {
 	if !verifyWatchedFileListWithCache(s.localFiles, fsWorkers, nil) {
 		return false
 	}
+	if _, ok := verifyCachedTestFilesWithContext(s.localTestFiles, s.matchCtx, fsWorkers, nil); !ok {
+		return false
+	}
 	if !verifyWatchedDirsWithCache(s.externalDirs, excludeDir, excludeName, fsWorkers, nil) {
 		return false
 	}
 	if !verifyMissingPathsParallel(s.watchedMiss, fsWorkers) {
 		return false
 	}
-	return verifyWatchedFileListWithCache(s.externalFiles, fsWorkers, nil)
+	if !verifyWatchedFileListWithCache(s.externalFiles, fsWorkers, nil) {
+		return false
+	}
+	_, ok := verifyCachedTestFilesWithContext(s.externalTestFiles, s.matchCtx, fsWorkers, nil)
+	return ok
 }
 
 func collectEmbedWatchedDirs(pkgDir string, patterns, embedFiles []string) ([]string, bool) {
@@ -1922,7 +1976,7 @@ func outputPathMayAffectPackageInputs(outputPath string, pkgs []*packages.Packag
 			continue
 		}
 		pkgDir := filepath.Clean(p.Dir)
-		if outDir == pkgDir && isGoBuildCandidateFile(outBase) {
+		if outDir == pkgDir && (isGoBuildCandidateFile(outBase) || isGoTestCandidateFile(outBase)) {
 			return true
 		}
 		if len(p.EmbedPatterns) == 0 || !isUnderLocalRoot(cleanOut, pkgDir) {
@@ -1958,4 +2012,227 @@ func outputPathMayAffectPackageGraphInputs(outputPath string, roots []*packages.
 		return true
 	}, nil)
 	return outputPathMayAffectPackageInputs(outputPath, all)
+}
+
+func isGoTestCandidateFile(name string) bool {
+	return name != "" && name[0] != '.' && name[0] != '_' && strings.HasSuffix(name, "_test.go")
+}
+
+// computeTestFileHeaderSig parses only the package clause, leading build
+// constraints, and import block of a *_test.go file. Editing test function
+// bodies outside the header leaves the signature unchanged so non-test builds
+// can continue reusing cached artifacts.
+func computeTestFileHeaderSig(path string, data []byte) (pkgName, sig string, ok bool) {
+	fset := token.NewFileSet()
+	f, err := parser.ParseFile(fset, path, data, parser.ImportsOnly|parser.ParseComments)
+	if err != nil || f == nil || f.Name == nil {
+		return "", "", false
+	}
+	var imports []string
+	for _, imp := range f.Imports {
+		if imp.Path == nil {
+			return "", "", false
+		}
+		imports = append(imports, imp.Path.Value)
+	}
+	sort.Strings(imports)
+	imports = slices.Compact(imports)
+
+	var constraints []string
+	for _, cg := range f.Comments {
+		if cg.Pos() >= f.Package {
+			continue
+		}
+		for _, c := range cg.List {
+			text := strings.TrimSpace(c.Text)
+			if strings.HasPrefix(text, "//go:build") || strings.HasPrefix(text, "// +build") || strings.HasPrefix(text, "//+build") {
+				constraints = append(constraints, text)
+			}
+		}
+	}
+
+	h := sha256.New()
+	fmt.Fprintf(h, "testpkg=%s\x00", f.Name.Name)
+	for _, c := range constraints {
+		fmt.Fprintf(h, "tag=%s\x00", c)
+	}
+	for _, imp := range imports {
+		fmt.Fprintf(h, "imp=%s\x00", imp)
+	}
+	return f.Name.Name, hex.EncodeToString(h.Sum(nil)), true
+}
+
+func testFilePkgValidForPackage(pkgName, expectedPkgName string, matchCtx gobuild.Context, data []byte) bool {
+	if pkgName == expectedPkgName || pkgName == expectedPkgName+"_test" || pkgName == "documentation" {
+		return true
+	}
+	if !matchCtx.CgoEnabled && fileImportsC(data) {
+		return true
+	}
+	return false
+}
+
+func collectPackageTestFiles(pkgs []*packages.Package, pkgDirEntries map[string][]os.DirEntry, scanCache *preloadScanCache, matchCtx gobuild.Context, overlay map[string][]byte, userOverlay map[string]string, workers int) ([]cachedTestFileMeta, bool) {
+	type testJob struct {
+		path     string
+		diskPath string
+		pkgName  string
+	}
+	seenDir := make(map[string]bool, len(pkgs))
+	var reused []cachedTestFileMeta
+	var jobs []testJob
+	seenPath := make(map[string]bool)
+
+	for _, p := range pkgs {
+		if p == nil || p.Dir == "" {
+			continue
+		}
+		cleanDir := filepath.Clean(p.Dir)
+		if seenDir[cleanDir] {
+			continue
+		}
+		seenDir[cleanDir] = true
+		if scanCache != nil && scanCache.isVerifiedPkg(p) {
+			if tfs, ok := scanCache.dirTestFiles(cleanDir); ok {
+				reused = append(reused, tfs...)
+				continue
+			}
+		}
+		entries, ok := pkgDirEntries[cleanDir]
+		if !ok {
+			var err error
+			entries, err = os.ReadDir(cleanDir)
+			if err != nil {
+				return nil, false
+			}
+		}
+		for _, e := range entries {
+			if e.IsDir() || !isGoTestCandidateFile(e.Name()) {
+				continue
+			}
+			full := filepath.Join(cleanDir, e.Name())
+			if overlay != nil {
+				if _, overlaid := overlay[full]; overlaid {
+					continue
+				}
+			}
+			diskPath := full
+			if userOverlay != nil {
+				if repl, exists := userOverlay[full]; exists {
+					if repl == "" {
+						continue
+					}
+					diskPath = filepath.Clean(repl)
+				}
+			}
+			if seenPath[full] {
+				continue
+			}
+			seenPath[full] = true
+			jobs = append(jobs, testJob{
+				path:     full,
+				diskPath: diskPath,
+				pkgName:  p.Name,
+			})
+		}
+	}
+
+	var out []cachedTestFileMeta
+	if len(reused) > 0 {
+		out = append(out, reused...)
+	}
+	if len(jobs) > 0 {
+		results := make([]cachedTestFileMeta, len(jobs))
+		if !parallelCheck(len(jobs), workers, func(i int) bool {
+			j := jobs[i]
+			data, err := os.ReadFile(j.diskPath)
+			if err != nil {
+				return false
+			}
+			sum := digestBytes(data)
+			match, err := matchFileBytes(matchCtx, j.path, data)
+			if err != nil {
+				return false
+			}
+			var sig string
+			if match {
+				pkgName, headerSig, ok := computeTestFileHeaderSig(j.path, data)
+				if !ok || !testFilePkgValidForPackage(pkgName, j.pkgName, matchCtx, data) {
+					return false
+				}
+				sig = headerSig
+			}
+			if j.diskPath == j.path {
+				results[i] = cachedTestFileMeta{
+					Path:        j.path,
+					ContentHash: sum,
+					Matched:     match,
+					HeaderSig:   sig,
+				}
+			}
+			return true
+		}) {
+			return nil, false
+		}
+		for _, tf := range results {
+			if tf.Path != "" {
+				out = append(out, tf)
+			}
+		}
+	}
+	if len(out) == 0 {
+		return nil, true
+	}
+	byPath := make(map[string]cachedTestFileMeta, len(out))
+	for _, tf := range out {
+		byPath[tf.Path] = tf
+	}
+	merged := make([]cachedTestFileMeta, 0, len(byPath))
+	for _, tf := range byPath {
+		merged = append(merged, tf)
+	}
+	sort.Slice(merged, func(i, j int) bool { return merged[i].Path < merged[j].Path })
+	return merged, true
+}
+
+func verifyCachedTestFilesWithContext(files []cachedTestFileMeta, matchCtx gobuild.Context, workers int, scanCache *preloadScanCache) ([]cachedTestFileMeta, bool) {
+	if len(files) == 0 {
+		return nil, true
+	}
+	resolved := make([]cachedTestFileMeta, len(files))
+	ok := parallelCheck(len(files), workers, func(i int) bool {
+		tf := files[i]
+		got, err := scanCache.digestFile(tf.Path)
+		if err != nil {
+			return false
+		}
+		if got == tf.ContentHash {
+			resolved[i] = tf
+			return true
+		}
+		data, err := os.ReadFile(tf.Path)
+		if err != nil {
+			return false
+		}
+		match, err := matchFileBytes(matchCtx, tf.Path, data)
+		if err != nil || match != tf.Matched {
+			return false
+		}
+		if !match {
+			tf.ContentHash = digestBytes(data)
+			resolved[i] = tf
+			return true
+		}
+		_, sig, sigOK := computeTestFileHeaderSig(tf.Path, data)
+		if !sigOK || sig != tf.HeaderSig {
+			return false
+		}
+		tf.ContentHash = digestBytes(data)
+		resolved[i] = tf
+		return true
+	})
+	if !ok {
+		return nil, false
+	}
+	return resolved, true
 }

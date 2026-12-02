@@ -4,9 +4,11 @@
 package build
 
 import (
+	"bytes"
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"sync/atomic"
 	"testing"
 
@@ -1310,6 +1312,287 @@ func TestPreLoadOutputWithToolchainExtNotExcludedAAndB(t *testing.T) {
 			confForce.ForceRebuild = true
 			if _, forceErr := Build(Invocation{Args: []string{"."}, Dir: dir, Config: confForce, artifactOnly: true}); forceErr == nil {
 				t.Fatalf("%s: expected -a build to fail with app.f90 in package dir", tc.name)
+			}
+		})
+	}
+}
+
+// TestPreLoadTwoLocalReplacesOverlappingAmbiguousImportAAndB verifies that when
+// a non-overlapping main module (example.org/app) replaces two overlapping
+// dependencies (example.org/lib and example.org/lib/sub), adding a conflicting
+// package in the second replace target causes A+B and B-only to fall back and
+// match -a under both GOWORK=off and single-member go.work. It also verifies
+// that nonexistent sentinel replaces (e.g. etcdctl's ./FORBIDDEN_DEPENDENCY) do
+// not falsely disable caching while still changing the key if created.
+func TestPreLoadTwoLocalReplacesOverlappingAmbiguousImportAAndB(t *testing.T) {
+	if runtime.GOOS != "darwin" {
+		t.Skip("Darwin native executable pre-load cache")
+	}
+
+	// Unit check: etcdctl-style sentinel replace (nonexistent ./FORBIDDEN_DEPENDENCY)
+	// must remain eligible for fast-path caching, and creating that directory must
+	// invalidate the key.
+	etcdDir := t.TempDir()
+	for _, sub := range []string{"etcdctl", "api", "client/pkg", "client/v3", "pkg"} {
+		if err := os.MkdirAll(filepath.Join(etcdDir, sub), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	etcdGoMod := filepath.Join(etcdDir, "etcdctl", "go.mod")
+	writeFile(t, etcdGoMod, `module go.etcd.io/etcd/etcdctl/v3
+
+go 1.24
+
+require (
+	go.etcd.io/etcd/api/v3 v3.6.14
+	go.etcd.io/etcd/client/pkg/v3 v3.6.14
+	go.etcd.io/etcd/client/v3 v3.6.14
+	go.etcd.io/etcd/pkg/v3 v3.6.14
+)
+
+replace (
+	go.etcd.io/etcd/api/v3 => ../api
+	go.etcd.io/etcd/client/pkg/v3 => ../client/pkg
+	go.etcd.io/etcd/client/v3 => ../client/v3
+	go.etcd.io/etcd/pkg/v3 => ../pkg
+	go.etcd.io/etcd => ./FORBIDDEN_DEPENDENCY
+	go.etcd.io/etcd/v3 => ./FORBIDDEN_DEPENDENCY
+)
+`)
+	var keyBuf1 bytes.Buffer
+	if !checkEffectiveGoModNoOverlap(&keyBuf1, etcdGoMod, nil) {
+		t.Fatal("expected etcdctl-style go.mod with nonexistent sentinel replace to stay eligible for preload caching")
+	}
+	if !strings.Contains(keyBuf1.String(), "FORBIDDEN_DEPENDENCY") {
+		t.Fatalf("expected missing sentinel replace path to be hashed into key, got %q", keyBuf1.String())
+	}
+	if err := os.MkdirAll(filepath.Join(etcdDir, "etcdctl", "FORBIDDEN_DEPENDENCY"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	var keyBuf2 bytes.Buffer
+	if checkEffectiveGoModNoOverlap(&keyBuf2, etcdGoMod, nil) {
+		t.Fatal("expected creating sentinel overlapping replace dir to disable preload caching")
+	}
+
+	for _, mode := range []struct {
+		name    string
+		useWork bool
+	}{
+		{name: "gowork-off", useWork: false},
+		{name: "single-member-work", useWork: true},
+	} {
+		for _, arm := range []struct {
+			name    string
+			bypassA bool
+		}{
+			{name: "A+B", bypassA: false},
+			{name: "B-only", bypassA: true},
+		} {
+			t.Run(mode.name+"/"+arm.name, func(t *testing.T) {
+				_, _, preloadExeHits := isolatePreloadTestEnv(t)
+				appHits, _ := installPkgGraphHitCounter(t)
+
+				wsDir := t.TempDir()
+				appDir := filepath.Join(wsDir, "app")
+				libDir := filepath.Join(wsDir, "lib")
+				libSubDir := filepath.Join(wsDir, "libsub")
+				libDepDir := filepath.Join(libDir, "sub", "dep")
+				for _, d := range []string{appDir, libDepDir, libSubDir} {
+					if err := os.MkdirAll(d, 0o755); err != nil {
+						t.Fatal(err)
+					}
+				}
+				writeFile(t, filepath.Join(appDir, "go.mod"), `module example.org/app
+
+go 1.24
+
+require (
+	example.org/lib v0.0.0
+	example.org/lib/sub v0.0.0
+)
+
+replace (
+	example.org/lib => ../lib
+	example.org/lib/sub => ../libsub
+)
+`)
+				writeFile(t, filepath.Join(libDir, "go.mod"), "module example.org/lib\n\ngo 1.24\n")
+				writeFile(t, filepath.Join(libSubDir, "go.mod"), "module example.org/lib/sub\n\ngo 1.24\n")
+				writeFile(t, filepath.Join(libDepDir, "dep.go"), "package dep\nfunc Msg() string { return \"old\" }\n")
+				writeFile(t, filepath.Join(appDir, "main.go"), "package main\nimport \"example.org/lib/sub/dep\"\nfunc main() { print(dep.Msg()) }\n")
+
+				if mode.useWork {
+					workPath := filepath.Join(wsDir, "go.work")
+					writeFile(t, workPath, "go 1.24\n\nuse ./app\n")
+					t.Setenv("GOWORK", workPath)
+				} else {
+					t.Setenv("GOWORK", "off")
+				}
+
+				out := filepath.Join(appDir, "appbin")
+				conf1 := NewDefaultConf(ModeBuild)
+				conf1.OutFile = out
+				if _, err := Build(Invocation{Args: []string{"."}, Dir: appDir, Config: conf1, artifactOnly: true}); err != nil {
+					t.Fatalf("build 1 failed: %v", err)
+				}
+				runAndCheckOutput(t, out, "build1", "old")
+
+				if arm.bypassA {
+					_ = os.Remove(out)
+				}
+
+				// Create conflicting package in ../libsub/dep without changing go.mod or go.work.
+				subDepDir := filepath.Join(libSubDir, "dep")
+				if err := os.MkdirAll(subDepDir, 0o755); err != nil {
+					t.Fatal(err)
+				}
+				writeFile(t, filepath.Join(subDepDir, "dep.go"), "package dep\nfunc Msg() string { return \"dup\" }\n")
+
+				preloadExeHits.Store(0)
+				appHits.Store(0)
+				conf2 := NewDefaultConf(ModeBuild)
+				conf2.OutFile = out
+				_, err := Build(Invocation{Args: []string{"."}, Dir: appDir, Config: conf2, artifactOnly: true})
+				if err == nil {
+					t.Fatalf("expected ambiguous import error, got nil (exe=%d app=%d)", preloadExeHits.Load(), appHits.Load())
+				}
+				if preloadExeHits.Load() != 0 || appHits.Load() != 0 {
+					t.Fatalf("expected zero preload/pkggraph hits, got exe=%d app=%d", preloadExeHits.Load(), appHits.Load())
+				}
+
+				// Confirm -a also fails with ambiguous import.
+				confForce := NewDefaultConf(ModeBuild)
+				confForce.OutFile = filepath.Join(t.TempDir(), "appbin-force")
+				confForce.ForceRebuild = true
+				if _, forceErr := Build(Invocation{Args: []string{"."}, Dir: appDir, Config: confForce, artifactOnly: true}); forceErr == nil {
+					t.Fatal("expected -a build to fail with ambiguous import")
+				}
+			})
+		}
+	}
+}
+
+// TestPreLoadTestFileHeaderChangeInvalidatesButBodyEditReusesAAndB verifies
+// that editing only a *_test.go function body preserves Commit A and Commit B
+// reuse on ordinary builds, while changing its package declaration or flipping
+// its build constraint invalidates both A and B to match -a.
+func TestPreLoadTestFileHeaderChangeInvalidatesButBodyEditReusesAAndB(t *testing.T) {
+	if runtime.GOOS != "darwin" {
+		t.Skip("Darwin native executable pre-load cache")
+	}
+	for _, tc := range []struct {
+		name    string
+		bypassA bool
+	}{
+		{name: "A+B", bypassA: false},
+		{name: "B-only", bypassA: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, goCount, resetGo := setupCountingGoWrapper(t)
+			_, llvmCount, preloadExeHits := isolatePreloadTestEnv(t)
+			appHits, _ := installPkgGraphHitCounter(t)
+			t.Setenv("GOWORK", "off")
+
+			dir := t.TempDir()
+			writeFile(t, filepath.Join(dir, "go.mod"), "module example.org/testheader\n\ngo 1.24\n")
+			writeFile(t, filepath.Join(dir, "main.go"), "package main\nfunc main() { print(\"1\") }\n")
+			testPath := filepath.Join(dir, "main_test.go")
+			writeFile(t, testPath, "package main_test\n\nimport \"testing\"\n\nfunc TestX(t *testing.T) { _ = 1 }\n")
+
+			out := filepath.Join(dir, "appbin")
+			conf1 := NewDefaultConf(ModeBuild)
+			conf1.OutFile = out
+			if _, err := Build(Invocation{Args: []string{"."}, Dir: dir, Config: conf1, artifactOnly: true}); err != nil {
+				t.Fatalf("build 1 failed: %v", err)
+			}
+			runAndCheckOutput(t, out, "build1", "1")
+
+			// 1. Body-only edit in main_test.go must preserve A (or B-only) cache reuse.
+			writeFile(t, testPath, "package main_test\n\nimport \"testing\"\n\nfunc TestX(t *testing.T) { _ = 2 }\n")
+			if tc.bypassA {
+				_ = os.Remove(out)
+			}
+			resetGo()
+			llvmCount.Store(0)
+			preloadExeHits.Store(0)
+			appHits.Store(0)
+			conf2 := NewDefaultConf(ModeBuild)
+			conf2.OutFile = out
+			if _, err := Build(Invocation{Args: []string{"."}, Dir: dir, Config: conf2, artifactOnly: true}); err != nil {
+				t.Fatalf("body-only test edit failed: %v", err)
+			}
+			if tc.bypassA {
+				if appHits.Load() != 1 || goCount() != 0 {
+					t.Fatalf("B-only body edit: expected app pkggraph hit with 0 go calls, got appHits=%d go=%d", appHits.Load(), goCount())
+				}
+			} else {
+				if preloadExeHits.Load() != 1 || llvmCount.Load() != 0 || goCount() != 0 {
+					t.Fatalf("A+B body edit: expected preload exe hit with 0 llvm and 0 go calls, got exe=%d llvm=%d go=%d",
+						preloadExeHits.Load(), llvmCount.Load(), goCount())
+				}
+			}
+			runAndCheckOutput(t, out, "body-edit", "1")
+
+			// 2. Changing package main_test -> package unrelated must invalidate A and B and fail like -a.
+			writeFile(t, testPath, "package unrelated\n\nimport \"testing\"\n\nfunc TestX(t *testing.T) { _ = 2 }\n")
+			if tc.bypassA {
+				_ = os.Remove(out)
+			}
+			preloadExeHits.Store(0)
+			appHits.Store(0)
+			conf3 := NewDefaultConf(ModeBuild)
+			conf3.OutFile = out
+			if _, err := Build(Invocation{Args: []string{"."}, Dir: dir, Config: conf3, artifactOnly: true}); err == nil {
+				t.Fatalf("%s: expected build error after changing main_test.go to package unrelated (exe=%d app=%d)",
+					tc.name, preloadExeHits.Load(), appHits.Load())
+			}
+			if preloadExeHits.Load() != 0 || appHits.Load() != 0 {
+				t.Fatalf("%s: expected zero preload/pkggraph hits, got exe=%d app=%d",
+					tc.name, preloadExeHits.Load(), appHits.Load())
+			}
+
+			// Confirm -a also fails.
+			confForce := NewDefaultConf(ModeBuild)
+			confForce.OutFile = filepath.Join(t.TempDir(), "appbin-force")
+			confForce.ForceRebuild = true
+			if _, forceErr := Build(Invocation{Args: []string{"."}, Dir: dir, Config: confForce, artifactOnly: true}); forceErr == nil {
+				t.Fatalf("%s: expected -a build to fail on package unrelated in main_test.go", tc.name)
+			}
+
+			// 3. Equal-length + restored-mtime build-tag flip (!darwin -> darwin)
+			//    on an ignored main_test.go with package unrelated must also invalidate.
+			ignoredSrc := "//go:build !darwin\n\npackage unrelated\n"
+			activeSrc := "//go:build  darwin\n\npackage unrelated\n"
+			writeFile(t, testPath, ignoredSrc)
+			conf4 := NewDefaultConf(ModeBuild)
+			conf4.OutFile = out
+			if _, err := Build(Invocation{Args: []string{"."}, Dir: dir, Config: conf4, artifactOnly: true}); err != nil {
+				t.Fatalf("ignored unrelated test build failed: %v", err)
+			}
+			runAndCheckOutput(t, out, "ignored-unrelated", "1")
+			st, err := os.Stat(testPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			origMod := st.ModTime()
+			writeFile(t, testPath, activeSrc)
+			if err := os.Chtimes(testPath, origMod, origMod); err != nil {
+				t.Fatal(err)
+			}
+			if tc.bypassA {
+				_ = os.Remove(out)
+			}
+			preloadExeHits.Store(0)
+			appHits.Store(0)
+			conf5 := NewDefaultConf(ModeBuild)
+			conf5.OutFile = out
+			if _, err := Build(Invocation{Args: []string{"."}, Dir: dir, Config: conf5, artifactOnly: true}); err == nil {
+				t.Fatalf("%s: expected build error after equal-length mtime-preserved build-tag flip on main_test.go (exe=%d app=%d)",
+					tc.name, preloadExeHits.Load(), appHits.Load())
+			}
+			if preloadExeHits.Load() != 0 || appHits.Load() != 0 {
+				t.Fatalf("%s: expected zero preload/pkggraph hits after tag flip, got exe=%d app=%d",
+					tc.name, preloadExeHits.Load(), appHits.Load())
 			}
 		})
 	}
