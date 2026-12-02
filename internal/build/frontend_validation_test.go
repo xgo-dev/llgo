@@ -33,6 +33,26 @@ func TestFrontendExportValidation(t *testing.T) {
 	if got := f.load(pkg); got == nil || got.Archive != pkg.Fingerprint {
 		t.Fatal("complete export failed validation")
 	}
+	t.Run("legacy archive without SSA cost", func(t *testing.T) {
+		record := f.load(pkg)
+		if record == nil || record.SSAInstructions == nil {
+			t.Fatal("missing saved SSA count")
+		}
+		record.SSAInstructions = nil
+		writeFrontendRecord(t, f.path(key), record)
+		previous := f.ctx.buildConf
+		conf := *previous
+		conf.Goarch, conf.optLevelDefaulted = "amd64", true
+		f.ctx.buildConf = &conf
+		defer func() { f.ctx.buildConf = previous }()
+		if f.load(pkg) != nil {
+			t.Fatal("default native build accepted an unknown archive cost")
+		}
+		f.ctx.buildConf.optLevelDefaulted = false
+		if f.load(pkg) == nil {
+			t.Fatal("explicit optimization rejected a valid legacy archive")
+		}
+	})
 	for _, tc := range []struct {
 		name   string
 		change func(*frontendExport)

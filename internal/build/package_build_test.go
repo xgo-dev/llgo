@@ -983,8 +983,12 @@ func TestIsolatedPackageExclusiveOptLevelGuards(t *testing.T) {
 	if got := ctx.isolatedPackageOptLevel(badTask); got != optlevel.O0 {
 		t.Fatalf("isolatedPackageOptLevel(defaulted heavy) = %v, want O0", got)
 	}
-	if err := ctx.executeIsolatedPackage(badTask, false); err == nil {
+	readStderr := captureStderr(t)
+	if err := ctx.executeIsolatedPackage(badTask, true); err == nil {
 		t.Fatal("expected frontend error from invalidEmbedPackage")
+	}
+	if output := readStderr(); !strings.Contains(output, "LLVM "+badPkg.PkgPath+": using -O0 for 500000 SSA instructions (default -Os)") {
+		t.Fatalf("missing package optimization diagnostic: %s", output)
 	}
 	// Explicit optimization flags, LTO, and wasm keep the configured OptLevel.
 	for _, tc := range []struct {
