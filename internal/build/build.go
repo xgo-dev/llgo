@@ -4693,10 +4693,23 @@ func recordPackageSSAInstructions(ctx *context) error {
 		if pkg == nil {
 			continue
 		}
-		pkg.ssaInstructions = counts[pkg.SSA]
-		if pkg.AltPkg != nil && pkg.AltPkg.Types != nil {
-			pkg.ssaInstructions += counts[ctx.progSSA.Package(pkg.AltPkg.Types)]
+		if pkg.frontendOpaque != nil {
+			continue // No SSA body. Keep the cost recorded with the certified archive.
 		}
+		count := counts[pkg.SSA]
+		if pkg.AltPkg != nil && pkg.AltPkg.Types != nil {
+			count += counts[ctx.progSSA.Package(pkg.AltPkg.Types)]
+		}
+		if ctx.frontend != nil && ctx.buildConf.defaultLargePackageO0() && (count >= exclusiveIsolatedPackageSSACost) != (pkg.ssaInstructions >= exclusiveIsolatedPackageSSACost) {
+			// A provisional frontend record may have been replaced by source.
+			// Recompute the final archive key before the backend checks for a hit.
+			pkg.Manifest, pkg.Fingerprint = "", ""
+			if pkg.CacheHit {
+				pkg.CacheHit, pkg.ArchiveFile, pkg.Meta = false, "", nil
+				pkg.NeedRt, pkg.NeedPyInit, pkg.LinkArgs = false, false, nil
+			}
+		}
+		pkg.ssaInstructions = count
 	}
 	span.setArg("packages", len(counts))
 	span.setArg("instructions", total)

@@ -330,6 +330,21 @@ func TestRecordPackageSSAInstructions(t *testing.T) {
 	if pkg.ssaInstructions == 0 {
 		t.Fatal("recorded zero SSA instructions for a non-empty function")
 	}
+	ctx.frontend = &frontendCache{}
+	ctx.buildConf = &Config{Goarch: "amd64", OptLevel: optlevel.Os, optLevelDefaulted: true}
+	pkg.ssaInstructions = exclusiveIsolatedPackageSSACost
+	pkg.frontendOpaque = &frontendExport{}
+	if err := recordPackageSSAInstructions(ctx); err != nil || pkg.ssaInstructions != exclusiveIsolatedPackageSSACost {
+		t.Fatalf("lost certified archive SSA cost: %d, %v", pkg.ssaInstructions, err)
+	}
+	pkg.frontendOpaque = nil
+	pkg.CacheHit, pkg.ArchiveFile, pkg.Manifest, pkg.Fingerprint = true, "old.a", "old manifest", "old key"
+	if err := recordPackageSSAInstructions(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if pkg.ssaInstructions == 0 || pkg.ssaInstructions >= exclusiveIsolatedPackageSSACost || pkg.CacheHit || pkg.ArchiveFile != "" || pkg.Fingerprint != "" || pkg.Manifest != "" {
+		t.Fatal("source materialization did not invalidate the provisional outlier archive")
+	}
 	recordPackageSSAInstructions(nil)
 	recordPackageSSAInstructions(&context{})
 }
@@ -926,14 +941,12 @@ func TestPreparePackageBuildsSerializesHeavyIsolatedPackages(t *testing.T) {
 }
 
 func TestIsolatedPackageExclusiveOptLevelGuards(t *testing.T) {
-	// nil buildConf branch.
+	// A missing configuration inherits the backend level.
 	nilCtx := &context{}
 	if got := nilCtx.isolatedPackageOptLevel(nil); got != optlevel.Unset {
 		t.Fatalf("isolatedPackageOptLevel(nil buildConf) = %v, want Unset", got)
 	}
 
-	// Exercise newBackendSessionWithOptLevel and NewBackendProgramWithOptLevel(O0) directly,
-	// plus tracePackageBuild exclusive class and executeIsolatedPackage O0 override branch.
 	target := &llssa.Target{
 		GOOS:     runtime.GOOS,
 		GOARCH:   runtime.GOARCH,
@@ -961,8 +974,7 @@ func TestIsolatedPackageExclusiveOptLevelGuards(t *testing.T) {
 	}
 	session.prog.Dispose()
 
-	// Exercise executeIsolatedPackage O0 override branch cleanly with invalidEmbedPackage
-	// and preparePackageGroup / tracePackageBuild / buildPackage exclusive FreeOSMemory path with unsafe.
+	// An overridden session still reports the original frontend error.
 	fset, badPkg := invalidEmbedPackage(t)
 	badPkg.ssaInstructions = exclusiveIsolatedPackageSSACost
 	ctx.conf = &packages.Config{Fset: fset}
@@ -1002,42 +1014,84 @@ func TestIsolatedPackageExclusiveOptLevelGuards(t *testing.T) {
 	if _, err := preparePackageGroup(ctx, []*packageBuildTask{heavyTask}, false); err != nil {
 		t.Fatalf("preparePackageGroup(exclusive heavy unsafe) error = %v", err)
 	}
-	// Reset skip=false so estimatedBackendCost() >= exclusiveIsolatedPackageSSACost hits
-	// buildPackage's exclusive FreeOSMemory path (package_build.go:250-252) and tracePackageBuild("exclusive").
+	tracer, err := startBuildTrace(filepath.Join(t.TempDir(), "trace.json"), "", 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tracer.close()
+	ctx.buildTrace = tracer
+	// Record an uncached exclusive build in the trace.
 	heavyTask.skip = false
 	if err := tracePackageBuild(ctx, heavyTask, false, true, false); err != nil {
 		t.Fatalf("tracePackageBuild(exclusive) error = %v", err)
 	}
-	// Also exercise preparePackageGroup's exclusive pre-FreeOSMemory path (package_build.go:185-187)
-	// with a non-skipped heavy task (valid GoFiles, fails inside buildPkg after hitting line 186).
+	// Coordinator preparation propagates the failing exclusive build.
 	badTask2 := newPackageBuildTask(badPkg)
 	ctx.sfilesCache[badPkg.Package.ID] = nil
 	if _, err := preparePackageGroup(ctx, []*packageBuildTask{badTask2}, false); err == nil {
-		t.Fatal("expected preparePackageGroup to propagate invalidEmbedPackage error after exclusive FreeOSMemory")
+		t.Fatal("expected preparePackageGroup to propagate the exclusive package error")
 	}
-	// Also exercise tracePackageBuild class="patched" (package_build.go:205).
+	// Patched work has a distinct coordinator trace class.
 	ctx.patches["unsafe"] = cl.Patch{}
 	if err := tracePackageBuild(ctx, heavyTask, false, true, false); err != nil {
 		t.Fatalf("tracePackageBuild(patched) error = %v", err)
+	}
+	var classes []string
+	for _, event := range tracer.events {
+		if event.Name == "backend+publish unsafe" {
+			classes = append(classes, event.Args["class"].(string))
+		}
+	}
+	if !slices.Equal(classes, []string{"exclusive", "patched"}) {
+		t.Fatalf("trace classes for unsafe = %v", classes)
 	}
 }
 
 func TestLargePackageOptimizationCacheIdentity(t *testing.T) {
 	ctx := &context{
-		mode:      ModeBuild,
-		buildConf: &Config{Goos: "linux", Goarch: "amd64", BuildMode: BuildModeExe, OptLevel: optlevel.Os},
+		conf: &packages.Config{}, mode: ModeBuild, llvmVersion: "test",
+		buildConf:     &Config{Goos: "linux", Goarch: "amd64", BuildMode: BuildModeExe, OptLevel: optlevel.Os},
+		plan9asmReady: true, sfilesCache: map[string][]string{"p": nil},
 	}
-	key := func(defaulted bool) string {
+	key := func(defaulted bool, cost int64) string {
+		t.Helper()
 		ctx.buildConf.optLevelDefaulted = defaulted
-		m := newManifestBuilder()
-		ctx.collectCommonInputs(m)
-		return m.Fingerprint()
+		pkg := &aPackage{Package: &packages.Package{ID: "p", PkgPath: "p"}, ssaInstructions: cost}
+		if err := ctx.collectFingerprint(pkg); err != nil {
+			t.Fatal(err)
+		}
+		return pkg.Fingerprint
 	}
-	if key(true) == key(false) {
-		t.Fatal("native default optimization can emit O0 and must not share explicitly optimized package archives")
+	for _, tc := range []struct {
+		name, arch string
+		cost       int64
+		same       bool
+	}{
+		{"below-threshold", "amd64", exclusiveIsolatedPackageSSACost - 1, true},
+		{"at-threshold", "amd64", exclusiveIsolatedPackageSSACost, false},
+		{"wasm", "wasm", exclusiveIsolatedPackageSSACost, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx.buildConf.Goarch = tc.arch
+			if same := key(true, tc.cost) == key(false, tc.cost); same != tc.same {
+				t.Fatalf("default and explicit Os share archive = %v, want %v", same, tc.same)
+			}
+		})
 	}
-	ctx.buildConf.Goarch = "wasm"
-	if key(true) != key(false) {
-		t.Fatal("the native outlier policy changed the Wasm package fingerprint")
+}
+
+func TestMultiRootExclusivePackageReleasesBackend(t *testing.T) {
+	coordinator := llssa.NewProgram(nil)
+	defer coordinator.Dispose()
+	ctx := &context{prog: coordinator, mode: ModeTest, buildConf: &Config{BuildMode: BuildModeExe},
+		initial: make([]*packages.Package, 2), pkgs: make(map[*packages.Package]Package)}
+	backend := llssa.NewProgram(nil)
+	pkg := addBackendProgramPackage(ctx, backend, "example.com/heavy")
+	pkg.ssaInstructions = exclusiveIsolatedPackageSSACost
+	task := &packageBuildTask{pkg: pkg, isolated: true, parallel: false, nativeTestDAG: true, ssaInstructions: pkg.ssaInstructions}
+	defer ctx.disposeBackendPackage(pkg)
+	ctx.releaseCompletedIsolatedPackage(task)
+	if pkg.LPkg != nil || pkg.linkSnapshot == nil {
+		t.Fatal("expected the multi-root link snapshot to outlive its isolated LLVM Program")
 	}
 }

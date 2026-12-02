@@ -120,8 +120,7 @@ func (s *envSection) empty() bool {
 }
 
 type commonSection struct {
-	DispatchInlineBudget  bool `yaml:"DISPATCH_INLINE_BUDGET,omitempty"`
-	DefaultLargePackageO0 bool `yaml:"DEFAULT_LARGE_PACKAGE_O0,omitempty"`
+	DispatchInlineBudget bool `yaml:"DISPATCH_INLINE_BUDGET,omitempty"`
 
 	EscapeAnalysisVersion int `yaml:"GO_ESCAPE_VERSION,omitempty"`
 
@@ -169,7 +168,7 @@ type commonSection struct {
 }
 
 func (s *commonSection) empty() bool {
-	return !s.DispatchInlineBudget && !s.DefaultLargePackageO0 && s.EscapeAnalysisVersion == 0 && len(s.BuildTags) == 0 && s.Target == "" && s.TargetABI == "" && s.WasmProfile == "" && s.WasmProvider == "" &&
+	return !s.DispatchInlineBudget && s.EscapeAnalysisVersion == 0 && len(s.BuildTags) == 0 && s.Target == "" && s.TargetABI == "" && s.WasmProfile == "" && s.WasmProvider == "" &&
 		!s.WasmReflectBridges && !s.WasmFuncInfoEntries && !s.WasmRuntimeFree && s.PlatformABI == "" && s.ObjectFormat == "" && s.DriverFlavor == "" && s.LinkerFlavor == "" &&
 		s.TargetTriple == "" && s.CRTFlavor == "" && s.CXXRuntime == "" &&
 		s.SDKVersion == "" && s.CRTVersion == "" && s.ToolsetVersion == "" &&
@@ -182,6 +181,7 @@ func (s *commonSection) empty() bool {
 }
 
 type packageSection struct {
+	DefaultLargePackageO0 bool              `yaml:"DEFAULT_LARGE_PACKAGE_O0,omitempty"`
 	GoVersion             string            `yaml:"go_language_version,omitempty"`
 	FrontendInputs        string            `yaml:"frontend_inputs,omitempty"`
 	DeadInits             []string          `yaml:"unused_global_inits,omitempty"`
@@ -206,7 +206,7 @@ type packageSection struct {
 }
 
 func (s *packageSection) empty() bool {
-	return s.GoVersion == "" && s.FrontendInputs == "" && len(s.DeadInits) == 0 && len(s.InitializerGuards) == 0 && !s.GeneratedValueFormat && !s.SpecializeValueFormat && s.StdoutWriter == "" && !s.BinaryCodecAccessor && !s.SpecializeBinary && len(s.CodecInitDrops) == 0 && !s.SpecializeJSON && s.PkgPath == "" && s.PkgID == "" && len(s.GoFiles) == 0 && len(s.AltGoFiles) == 0 &&
+	return !s.DefaultLargePackageO0 && s.GoVersion == "" && s.FrontendInputs == "" && len(s.DeadInits) == 0 && len(s.InitializerGuards) == 0 && !s.GeneratedValueFormat && !s.SpecializeValueFormat && s.StdoutWriter == "" && !s.BinaryCodecAccessor && !s.SpecializeBinary && len(s.CodecInitDrops) == 0 && !s.SpecializeJSON && s.PkgPath == "" && s.PkgID == "" && len(s.GoFiles) == 0 && len(s.AltGoFiles) == 0 &&
 		len(s.EmbedFiles) == 0 && len(s.AltEmbedFiles) == 0 &&
 		len(s.OtherFiles) == 0 && len(s.LLGoFiles) == 0 && len(s.RewriteVars) == 0 && s.PthreadStackSize == 0
 }

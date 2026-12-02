@@ -32,6 +32,7 @@ import (
 	"github.com/xgo-dev/llgo/internal/env"
 	"github.com/xgo-dev/llgo/internal/goescape"
 	"github.com/xgo-dev/llgo/internal/meta"
+	"github.com/xgo-dev/llgo/internal/optlevel"
 	"github.com/xgo-dev/llgo/internal/packages"
 	llssa "github.com/xgo-dev/llgo/ssa"
 	gopackages "golang.org/x/tools/go/packages"
@@ -66,6 +67,16 @@ func (c *context) collectFingerprint(pkg *aPackage) error {
 	// Package section
 	if err := c.collectPackageInputs(m, pkg); err != nil {
 		return err
+	}
+
+	// The archive key includes the optimization actually used for this package.
+	// Frontend source keys are computed before SSA costs are available.
+	if pkg.ssaInstructions >= exclusiveIsolatedPackageSSACost && c.canUseIsolatedBackend() && c.buildConf.defaultLargePackageO0() && c.buildConf.OptLevel != optlevel.O0 {
+		usesAsm, err := c.packageUsesPlan9Asm(pkg)
+		if err != nil {
+			return err
+		}
+		m.pkg.DefaultLargePackageO0 = !usesAsm
 	}
 
 	// Dependency section
@@ -150,9 +161,6 @@ func (c *context) collectCommonInputs(m *manifestBuilder) {
 	// This decision changes cached LLVM call-site attributes, including when
 	// driven by environment or external-linker flags used only at final link.
 	m.common.DispatchInlineBudget = c.dispatchInlineBudgetEnabled()
-	// A default build may cache an unoptimized outlier under the same nominal
-	// optimization level as an explicitly optimized build.
-	m.common.DefaultLargePackageO0 = c.canUseIsolatedBackend() && c.buildConf.defaultLargePackageO0()
 	m.common.EscapeAnalysisVersion = goescape.Version
 	if c.buildConf.Tags != "" {
 		m.common.BuildTags = strings.Split(c.buildConf.Tags, ",")

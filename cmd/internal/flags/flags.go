@@ -203,7 +203,7 @@ func AddOptLevelFlags(fs *flag.FlagSet) {
 	fs.BoolFunc("O3", "Optimize aggressively", optLevelBoolFunc(optlevel.O3, "-O3"))
 	fs.BoolFunc("Os", "Optimize for size", optLevelBoolFunc(optlevel.Os, "-Os"))
 	fs.BoolFunc("Oz", "Optimize aggressively for size, including final hosted WebAssembly optimization", optLevelBoolFunc(optlevel.Oz, "-Oz"))
-	fs.Func("O", "Optimization level (0,1,2,3,s,z; default s for host, z for targets)", func(val string) error {
+	fs.Func("O", "Optimization level (0,1,2,3,s,z; default s for host, z for targets; native non-LTO isolated packages with at least 500k SSA instructions default to 0)", func(val string) error {
 		level, err := optlevel.Parse(val)
 		if err != nil {
 			return err

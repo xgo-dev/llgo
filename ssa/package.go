@@ -393,12 +393,16 @@ func (p Program) NewBackendProgram() Program {
 	return p.NewBackendProgramWithOptLevel(level)
 }
 
+// NewBackendProgramWithOptLevel creates a backend with the given optimization
+// level. Unset inherits the parent target level. O0 disables optimized debug info.
 func (p Program) NewBackendProgramWithOptLevel(level optlevel.Level) Program {
 	var target *Target
 	if p.target != nil {
 		targetCopy := *p.target
 		if level.IsValid() {
 			targetCopy.OptLevel = level
+		} else {
+			level = targetCopy.OptLevel
 		}
 		target = &targetCopy
 	}

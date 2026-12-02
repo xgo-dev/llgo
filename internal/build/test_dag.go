@@ -321,6 +321,7 @@ func prepareNativeTestPackageTasks(ctx *context, pkgs []*aPackage, verbose bool)
 	var normalTasks, runtimeTasks []*packageBuildTask
 	for _, pkg := range pkgs {
 		task := newPackageBuildTask(pkg)
+		task.nativeTestDAG = true
 		if task.isRuntime() {
 			runtimeTasks = append(runtimeTasks, task)
 		} else {

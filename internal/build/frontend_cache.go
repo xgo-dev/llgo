@@ -33,13 +33,14 @@ type frontendFunction struct {
 // be read before whole-program feature selection; archive contracts may only
 // be used after the final archive fingerprint matches Archive.
 type frontendExport struct {
-	Version      int
-	Input        string
-	Archive      string
-	Functions    []frontendFunction
-	Types        frontcache.TypeGraph
-	RuntimeTypes []int
-	Link         *frontendLinkExport `json:",omitempty"`
+	Version         int
+	Input           string
+	Archive         string
+	SSAInstructions *int64 `json:",omitempty"`
+	Functions       []frontendFunction
+	Types           frontcache.TypeGraph
+	RuntimeTypes    []int
+	Link            *frontendLinkExport `json:",omitempty"`
 }
 
 type frontendEnvelope struct {
@@ -185,6 +186,11 @@ func (f *frontendCache) load(pkg Package) *frontendExport {
 		record.Input != key || record.Archive == "" || record.Link == nil || len(record.Functions) == 0 {
 		return nil
 	}
+	// Older exports have no cost. A native default build needs source SSA to
+	// distinguish optimized and O0 archives for those packages.
+	if record.SSAInstructions == nil && f.ctx.buildConf.defaultLargePackageO0() {
+		return nil
+	}
 	return &record
 }
 
@@ -197,6 +203,8 @@ func (f *frontendCache) store(pkg Package) error {
 	// its own copy and type encoder when adding the archive's link snapshot.
 	copy := *record
 	copy.Archive = pkg.Fingerprint
+	count := pkg.ssaInstructions
+	copy.SSAInstructions = &count
 	link, err := f.exportLink(pkg.linkSnapshot)
 	if err != nil {
 		return err

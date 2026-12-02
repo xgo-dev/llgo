@@ -71,6 +71,9 @@ func (f *frontendCache) prepare() error {
 		record := f.load(pkg)
 		if record != nil && pkg.Name != "main" && !f.ctx.packageCacheDisabled(pkg.ID) {
 			f.records[pkg.ID] = record
+			if record.SSAInstructions != nil {
+				pkg.ssaInstructions = *record.SSAInstructions
+			}
 		} else {
 			f.source(pkg, selected)
 		}
@@ -272,6 +275,11 @@ func (f *frontendCache) certify() error {
 	}
 	// Inline preflight also needs archive state for the source-built packages.
 	for _, pkg := range f.orderedPackages() {
+		// Freshly materialized SSA gets its final instruction count after certify.
+		// Until then a default native build cannot select its archive reliably.
+		if pkg.frontendOpaque == nil && f.ctx.buildConf.defaultLargePackageO0() {
+			continue
+		}
 		if pkg.Fingerprint == "" {
 			if err := f.ctx.collectFingerprint(pkg); err != nil {
 				return err

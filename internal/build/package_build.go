@@ -58,6 +58,7 @@ type packageBuildTask struct {
 	skip            bool
 	isolated        bool
 	parallel        bool
+	nativeTestDAG   bool
 }
 
 func newPackageBuildTask(pkg *aPackage) *packageBuildTask {
@@ -182,9 +183,6 @@ func preparePackageGroup(ctx *context, tasks []*packageBuildTask, verbose bool) 
 			isolated = append(isolated, i)
 			continue
 		}
-		if task.isolated && task.estimatedBackendCost() >= exclusiveIsolatedPackageSSACost {
-			debug.FreeOSMemory()
-		}
 		if err := tracePackageBuild(ctx, task, verbose, task.isolated, false); err != nil {
 			return nil, err
 		}
@@ -238,20 +236,24 @@ func buildPackage(ctx *context, task *packageBuildTask, verbose, isolated bool) 
 			fmt.Fprintf(os.Stderr, "warning: frontend cache %s: %v\n", task.pkg.PkgPath, err)
 		}
 	}
-	// Ordinary builds and single-test executable links consume package snapshots
-	// and archives. Let later packages reuse each isolated backend's memory instead of retaining
-	// every LLVM context until the final link. Isolated backends are restricted
-	// to executables; library header and C export wrapper generation cannot
-	// reach this path. Deadcode overrides still inspect live modules.
-	if isolated && !ctx.buildConf.deadcodeDropEnabled() &&
-		(ctx.mode == ModeBuild || ctx.mode == ModeTest && len(ctx.initial) == 1) {
-		ctx.snapshotBackendPackage(task.pkg)
-		ctx.disposeBackendPackage(task.pkg)
-		if task.estimatedBackendCost() >= exclusiveIsolatedPackageSSACost {
-			debug.FreeOSMemory()
-		}
+	if isolated {
+		ctx.releaseCompletedIsolatedPackage(task)
 	}
 	return nil
+}
+
+func (ctx *context) releaseCompletedIsolatedPackage(task *packageBuildTask) {
+	// DAG workers publish their own snapshots. Exclusive DAG packages finish
+	// before any workers start and can release their Program immediately.
+	release := ctx.mode == ModeBuild || ctx.mode == ModeTest && len(ctx.initial) == 1 || task.nativeTestDAG && !task.parallel
+	if !release || ctx.buildConf.deadcodeDropEnabled() {
+		return
+	}
+	ctx.snapshotBackendPackage(task.pkg)
+	ctx.disposeBackendPackage(task.pkg)
+	if task.estimatedBackendCost() >= exclusiveIsolatedPackageSSACost {
+		debug.FreeOSMemory()
+	}
 }
 
 func runBoundedPackageJobs(parallelism int, indexes []int, run func(index int) error) error {
@@ -354,8 +356,12 @@ func (ctx *context) isolatedPackageOptLevel(task *packageBuildTask) optlevel.Lev
 
 func (ctx *context) executeIsolatedPackage(task *packageBuildTask, verbose bool) error {
 	optLevel := ctx.isolatedPackageOptLevel(task)
+	override := optLevel.IsValid() && ctx.buildConf != nil && optLevel != ctx.buildConf.OptLevel
 	var session backendSession
-	if optLevel.IsValid() && ctx.buildConf != nil && optLevel != ctx.buildConf.OptLevel {
+	if override {
+		if verbose {
+			fmt.Fprintf(os.Stderr, "LLVM %s: using -%s for %d SSA instructions (default -%s)\n", task.pkg.PkgPath, optLevel, task.ssaInstructions, ctx.buildConf.OptLevel)
+		}
 		session = ctx.newBackendSessionWithOptLevel(optLevel)
 	} else {
 		session = ctx.newBackendSession()
@@ -368,7 +374,7 @@ func (ctx *context) executeIsolatedPackage(task *packageBuildTask, verbose bool)
 		}
 	}()
 	backendCtx := ctx.newBackendTask(session)
-	if optLevel.IsValid() && ctx.buildConf != nil && optLevel != ctx.buildConf.OptLevel {
+	if override {
 		confCopy := *ctx.buildConf
 		confCopy.OptLevel = optLevel
 		backendCtx.buildConf = &confCopy
