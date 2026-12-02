@@ -3624,20 +3624,41 @@ func TestLoadedPackagesMatchLocalProviders(t *testing.T) {
 		t.Fatalf("expected exact versioned replace winning over wildcard local replace to pass")
 	}
 
-	// Pruned single-module MVS: require v1.0.0 rejects unrequested v1.1.0.
+	// Pruned single-module MVS: require v1.0.0 rejects unrequested v1.1.0,
+	// including when an unrelated `exclude v1.9.0` is present; excluding the
+	// required version itself (v1.0.0) conservatively abandons publication.
+	twoGoMod := filepath.Join(twoDir, "go.mod")
+	writeFile(t, twoGoMod, "module example.org/lib\n\ngo 1.16\n")
 	depV10 := &packages.Package{
 		PkgPath: "example.org/lib",
 		Module:  &packages.Module{Path: "example.org/lib", Version: "v1.0.0", Dir: oneDir},
 	}
 	depV11 := &packages.Package{
 		PkgPath: "example.org/lib",
-		Module:  &packages.Module{Path: "example.org/lib", Version: "v1.1.0", Dir: twoDir},
+		Module:  &packages.Module{Path: "example.org/lib", Version: "v1.1.0", Dir: twoDir, GoMod: twoGoMod},
 	}
 	if !loadedPackagesMatchLocalProviders(provsAppOnly, []*packages.Package{appPkg, depV10}) {
 		t.Fatalf("expected matching required version v1.0.0 to pass")
 	}
 	if loadedPackagesMatchLocalProviders(provsAppOnly, []*packages.Package{appPkg, depV11}) {
 		t.Fatalf("expected unrequested version v1.1.0 against require v1.0.0 to fail")
+	}
+	provsUnrelatedExclude := provsAppOnly
+	provsUnrelatedExclude.excludedVersions = map[string]map[string]bool{
+		"example.org/lib": {"v1.9.0": true},
+	}
+	if !loadedPackagesMatchLocalProviders(provsUnrelatedExclude, []*packages.Package{appPkg, depV10}) {
+		t.Fatalf("expected require v1.0.0 with unrelated exclude v1.9.0 to pass for v1.0.0")
+	}
+	if loadedPackagesMatchLocalProviders(provsUnrelatedExclude, []*packages.Package{appPkg, depV11}) {
+		t.Fatalf("expected unrelated exclude v1.9.0 not to bypass v1.0.0 vs v1.1.0 check")
+	}
+	provsActiveExclude := provsAppOnly
+	provsActiveExclude.excludedVersions = map[string]map[string]bool{
+		"example.org/lib": {"v1.0.0": true},
+	}
+	if loadedPackagesMatchLocalProviders(provsActiveExclude, []*packages.Package{appPkg, depV11}) {
+		t.Fatalf("expected active exclude on required version v1.0.0 to conservatively abandon publication")
 	}
 
 	// Unpruned (go 1.16) MVS: legitimate transitive upgrade from loaded bridge@v1.0.0
@@ -3664,7 +3685,7 @@ func TestLoadedPackagesMatchLocalProviders(t *testing.T) {
 	}
 	depV12 := &packages.Package{
 		PkgPath: "example.org/lib",
-		Module:  &packages.Module{Path: "example.org/lib", Version: "v1.2.0", Dir: twoDir},
+		Module:  &packages.Module{Path: "example.org/lib", Version: "v1.2.0", Dir: twoDir, GoMod: twoGoMod},
 	}
 	bridgeWithUnexplained := &packages.Package{
 		PkgPath: "example.org/bridge",
@@ -3963,4 +3984,281 @@ func main() {
 			runAndCheckOutput(t, outForce, "force", "two")
 		})
 	}
+}
+
+func TestPreLoadMidBuildModfileSymlinkDirExcludeToggleBackAbandonsAAndB(t *testing.T) {
+	if runtime.GOOS != "darwin" {
+		t.Skip("Darwin native executable pre-load cache")
+	}
+
+	proxyDir := t.TempDir()
+	createFileGoProxyModule(t, proxyDir, "example.org/dep", "v1.0.0", map[string]string{
+		"go.mod": "module example.org/dep\n\ngo 1.24\n",
+		"dep.go": "package dep\n\nconst Value = \"one\"\n",
+	})
+	createFileGoProxyModule(t, proxyDir, "example.org/dep", "v1.1.0", map[string]string{
+		"go.mod": "module example.org/dep\n\ngo 1.24\n",
+		"dep.go": "package dep\n\nconst Value = \"two\"\n",
+	})
+	proxyURL := "file://" + filepath.ToSlash(proxyDir)
+
+	repointSymlink := func(t *testing.T, linkPath, target string) {
+		t.Helper()
+		_ = os.Remove(linkPath)
+		if err := os.Symlink(target, linkPath); err != nil {
+			t.Fatalf("symlink %s -> %s: %v", linkPath, target, err)
+		}
+	}
+
+	for _, arm := range []struct {
+		name    string
+		bypassA bool
+	}{
+		{name: "A+B", bypassA: false},
+		{name: "B-only", bypassA: true},
+	} {
+		t.Run(arm.name, func(t *testing.T) {
+			modCache := t.TempDir()
+			t.Cleanup(func() {
+				_ = filepath.WalkDir(modCache, func(p string, d os.DirEntry, err error) error {
+					if err == nil {
+						_ = os.Chmod(p, 0o700)
+					}
+					return nil
+				})
+			})
+			_, _, preloadExeHits := isolatePreloadTestEnv(t)
+			t.Setenv("GOWORK", "off")
+			t.Setenv("GOPROXY", proxyURL)
+			t.Setenv("GOSUMDB", "off")
+			t.Setenv("GOMODCACHE", modCache)
+
+			appDir := t.TempDir()
+			cfgA := filepath.Join(appDir, "cfgA")
+			cfgB := filepath.Join(appDir, "cfgB")
+			for _, d := range []string{cfgA, cfgB} {
+				if err := os.MkdirAll(d, 0o755); err != nil {
+					t.Fatal(err)
+				}
+			}
+			writeFile(t, filepath.Join(appDir, "go.mod"), "module example.org/app\n\ngo 1.24\n")
+			writeFile(t, filepath.Join(appDir, "main.go"), `package main
+
+import "example.org/dep"
+
+func main() {
+	print(dep.Value)
+}
+`)
+			// cfgA requires v1.0.0 with an unrelated exclude v1.9.0; cfgB requires v1.1.0.
+			writeFile(t, filepath.Join(cfgA, "dev.mod"), "module example.org/app\n\ngo 1.24\n\nrequire example.org/dep v1.0.0\n\nexclude example.org/dep v1.9.0\n")
+			writeFile(t, filepath.Join(cfgB, "dev.mod"), "module example.org/app\n\ngo 1.24\n\nrequire example.org/dep v1.1.0\n")
+
+			configLink := filepath.Join(appDir, "config")
+			for _, target := range []string{cfgB, cfgA} {
+				repointSymlink(t, configLink, target)
+				cmd := exec.Command("go", "list", "-mod=mod", "-modfile=config/dev.mod", ".")
+				cmd.Dir = appDir
+				cmd.Env = append(os.Environ(), "GOWORK=off", "GOPROXY="+proxyURL, "GOSUMDB=off", "GOMODCACHE="+modCache)
+				if out, err := cmd.CombinedOutput(); err != nil {
+					t.Fatalf("go list -mod=mod -modfile=config/dev.mod failed: %v\n%s", err, out)
+				}
+			}
+
+			appHits, _ := installPkgGraphHitCounter(t)
+			out := filepath.Join(t.TempDir(), "appbin")
+
+			var switched, restored atomic.Bool
+			oldLoadHook := preloadPkgGraphBeforeLoadHook
+			oldSaveHook := preloadPkgGraphBeforeSaveHook
+			preloadPkgGraphBeforeLoadHook = func() {
+				if switched.CompareAndSwap(false, true) {
+					repointSymlink(t, configLink, cfgB)
+				}
+			}
+			preloadPkgGraphBeforeSaveHook = func(prefix string) {
+				if prefix == "pkggraph" && switched.Load() && restored.CompareAndSwap(false, true) {
+					repointSymlink(t, configLink, cfgA)
+				}
+			}
+			t.Cleanup(func() {
+				preloadPkgGraphBeforeLoadHook = oldLoadHook
+				preloadPkgGraphBeforeSaveHook = oldSaveHook
+			})
+
+			conf1 := NewDefaultConf(ModeBuild)
+			conf1.OutFile = out
+			conf1.GoBuildFlags = []string{"-modfile=config/dev.mod"}
+			if _, err := Build(Invocation{Args: []string{"."}, Dir: appDir, Config: conf1, artifactOnly: true}); err != nil {
+				t.Fatalf("build 1 failed: %v", err)
+			}
+			preloadPkgGraphBeforeLoadHook = oldLoadHook
+			preloadPkgGraphBeforeSaveHook = oldSaveHook
+			if !switched.Load() || !restored.Load() {
+				t.Fatalf("expected both hooks to fire, got switched=%t restored=%t", switched.Load(), restored.Load())
+			}
+			runAndCheckOutput(t, out, "build1", "two")
+
+			if arm.bypassA {
+				_ = os.Remove(out)
+			}
+			preloadExeHits.Store(0)
+			appHits.Store(0)
+
+			conf2 := NewDefaultConf(ModeBuild)
+			conf2.OutFile = out
+			conf2.GoBuildFlags = []string{"-modfile=config/dev.mod"}
+			if _, err := Build(Invocation{Args: []string{"."}, Dir: appDir, Config: conf2, artifactOnly: true}); err != nil {
+				t.Fatalf("%s: build 2 failed: %v", arm.name, err)
+			}
+			runAndCheckOutput(t, out, "after-symlink-exclude-toggle", "one")
+			if preloadExeHits.Load() != 0 || appHits.Load() != 0 {
+				t.Fatalf("%s: expected zero preload/pkggraph hits after config symlink toggle, got exe=%d app=%d",
+					arm.name, preloadExeHits.Load(), appHits.Load())
+			}
+
+			// Subsequent stable build with cfgA (including unrelated exclude v1.9.0) must hit cache.
+			if arm.bypassA {
+				_ = os.Remove(out)
+			}
+			preloadExeHits.Store(0)
+			appHits.Store(0)
+			conf3 := NewDefaultConf(ModeBuild)
+			conf3.OutFile = out
+			conf3.GoBuildFlags = []string{"-modfile=config/dev.mod"}
+			if _, err := Build(Invocation{Args: []string{"."}, Dir: appDir, Config: conf3, artifactOnly: true}); err != nil {
+				t.Fatalf("%s: build 3 failed: %v", arm.name, err)
+			}
+			runAndCheckOutput(t, out, "warm-unrelated-exclude", "one")
+			if arm.bypassA {
+				if appHits.Load() != 1 {
+					t.Fatalf("%s: expected stable unrelated-exclude build to hit B, got app=%d", arm.name, appHits.Load())
+				}
+			} else {
+				if preloadExeHits.Load() != 1 {
+					t.Fatalf("%s: expected stable unrelated-exclude build to hit A, got exe=%d", arm.name, preloadExeHits.Load())
+				}
+			}
+
+			outForce := filepath.Join(t.TempDir(), "appbin-force")
+			confForce := NewDefaultConf(ModeBuild)
+			confForce.OutFile = outForce
+			confForce.GoBuildFlags = []string{"-modfile=config/dev.mod"}
+			confForce.ForceRebuild = true
+			if _, err := Build(Invocation{Args: []string{"."}, Dir: appDir, Config: confForce, artifactOnly: true}); err != nil {
+				t.Fatalf("%s: -a build failed: %v", arm.name, err)
+			}
+			runAndCheckOutput(t, outForce, "force", "one")
+		})
+	}
+}
+
+func TestPreLoadGo116UnimportedPinTransitiveMVSUpgradeWarmHitsAAndB(t *testing.T) {
+	if runtime.GOOS != "darwin" {
+		t.Skip("Darwin native executable pre-load cache")
+	}
+
+	proxyDir := t.TempDir()
+	createFileGoProxyModule(t, proxyDir, "example.org/leaf", "v1.0.0", map[string]string{
+		"go.mod":  "module example.org/leaf\n\ngo 1.16\n",
+		"leaf.go": "package leaf\n\nconst Value = \"one\"\n",
+	})
+	createFileGoProxyModule(t, proxyDir, "example.org/leaf", "v1.1.0", map[string]string{
+		"go.mod":  "module example.org/leaf\n\ngo 1.16\n",
+		"leaf.go": "package leaf\n\nconst Value = \"two\"\n",
+	})
+	createFileGoProxyModule(t, proxyDir, "example.org/core", "v1.0.0", map[string]string{
+		"go.mod":  "module example.org/core\n\ngo 1.16\n\nrequire example.org/leaf v1.0.0\n",
+		"core.go": "package core\n\nimport \"example.org/leaf\"\n\nconst Value = leaf.Value\n",
+	})
+	createFileGoProxyModule(t, proxyDir, "example.org/pin", "v1.0.0", map[string]string{
+		"go.mod": "module example.org/pin\n\ngo 1.16\n\nrequire example.org/leaf v1.1.0\n",
+		"pin.go": "package pin\n",
+	})
+	proxyURL := "file://" + filepath.ToSlash(proxyDir)
+
+	modCache := t.TempDir()
+	t.Cleanup(func() {
+		_ = filepath.WalkDir(modCache, func(p string, d os.DirEntry, err error) error {
+			if err == nil {
+				_ = os.Chmod(p, 0o700)
+			}
+			return nil
+		})
+	})
+	_, _, preloadExeHits := isolatePreloadTestEnv(t)
+	t.Setenv("GOWORK", "off")
+	t.Setenv("GOPROXY", proxyURL)
+	t.Setenv("GOSUMDB", "off")
+	t.Setenv("GOMODCACHE", modCache)
+
+	appDir := t.TempDir()
+	// App (go 1.16) imports example.org/core only; unimported example.org/pin@v1.0.0
+	// raises core's transitive dependency example.org/leaf from v1.0.0 to v1.1.0.
+	writeFile(t, filepath.Join(appDir, "go.mod"), "module example.org/app\n\ngo 1.16\n\nrequire (\n\texample.org/core v1.0.0\n\texample.org/pin v1.0.0\n)\n")
+	writeFile(t, filepath.Join(appDir, "main.go"), `package main
+
+import "example.org/core"
+
+func main() {
+	print(core.Value)
+}
+`)
+	cmd := exec.Command("go", "list", "-mod=mod", ".")
+	cmd.Dir = appDir
+	cmd.Env = append(os.Environ(), "GOWORK=off", "GOPROXY="+proxyURL, "GOSUMDB=off", "GOMODCACHE="+modCache)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("go list -mod=mod failed: %v\n%s", err, out)
+	}
+
+	appHits, _ := installPkgGraphHitCounter(t)
+	out := filepath.Join(t.TempDir(), "appbin")
+
+	// Build 1 (cold): publishes A and B with MVS-selected leaf v1.1.0 ("two").
+	conf1 := NewDefaultConf(ModeBuild)
+	conf1.OutFile = out
+	if _, err := Build(Invocation{Args: []string{"."}, Dir: appDir, Config: conf1, artifactOnly: true}); err != nil {
+		t.Fatalf("build 1 failed: %v", err)
+	}
+	runAndCheckOutput(t, out, "build1", "two")
+
+	// Builds 2 & 3 (warm): must hit A cleanly.
+	for i := 2; i <= 3; i++ {
+		preloadExeHits.Store(0)
+		appHits.Store(0)
+		conf := NewDefaultConf(ModeBuild)
+		conf.OutFile = out
+		if _, err := Build(Invocation{Args: []string{"."}, Dir: appDir, Config: conf, artifactOnly: true}); err != nil {
+			t.Fatalf("build %d failed: %v", i, err)
+		}
+		runAndCheckOutput(t, out, "warm", "two")
+		if preloadExeHits.Load() != 1 {
+			t.Fatalf("build %d: expected A hit=1 for Go 1.16 unimported pin MVS upgrade, got exe=%d app=%d",
+				i, preloadExeHits.Load(), appHits.Load())
+		}
+	}
+
+	// Deleting output bypasses A and must hit B cleanly.
+	_ = os.Remove(out)
+	preloadExeHits.Store(0)
+	appHits.Store(0)
+	confB := NewDefaultConf(ModeBuild)
+	confB.OutFile = out
+	if _, err := Build(Invocation{Args: []string{"."}, Dir: appDir, Config: confB, artifactOnly: true}); err != nil {
+		t.Fatalf("B-only build failed: %v", err)
+	}
+	runAndCheckOutput(t, out, "B-only", "two")
+	if appHits.Load() != 1 {
+		t.Fatalf("expected B-only hit=1 for Go 1.16 unimported pin MVS upgrade, got exe=%d app=%d",
+			preloadExeHits.Load(), appHits.Load())
+	}
+
+	outForce := filepath.Join(t.TempDir(), "appbin-force")
+	confForce := NewDefaultConf(ModeBuild)
+	confForce.OutFile = outForce
+	confForce.ForceRebuild = true
+	if _, err := Build(Invocation{Args: []string{"."}, Dir: appDir, Config: confForce, artifactOnly: true}); err != nil {
+		t.Fatalf("-a build failed: %v", err)
+	}
+	runAndCheckOutput(t, outForce, "force", "two")
 }
