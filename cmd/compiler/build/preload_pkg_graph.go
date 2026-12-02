@@ -522,7 +522,7 @@ func saveCachedPkgGraph(c *context, cfg *packages.Config, sourceGo sourceGoConfi
 		if !ok || currentCtxDigest == "" || (expectedCtxDigest != "" && currentCtxDigest != expectedCtxDigest) {
 			return
 		}
-		if hasLocalProviderOverlapWithLoadedPackages(providers, roots) {
+		if !loadedPackagesMatchLocalProviders(providers, roots) {
 			return
 		}
 		userOverlay = uov
