@@ -213,9 +213,10 @@ def full_lto_codec_probe(llgo, directory, env, target, runner, suffix, browser=F
         fixtures.append(("wasm-literal-stdout-and-file", "console and file writes ok",
                          stdout_marker, True))
         fixtures.append(("native-map-init", "true true true", "llgo: omit unused map initializers", True))
-        fixtures.append(("wasm-environment-finalizer", "finalizer environment lookup ok",
-                         "llgo: omit unobserved WASI environment snapshot", False))
     if target == "wasi" or linux_amd64 or mac_arm64:
+        snapshot_target = "WASI" if target == "wasi" else "native"
+        fixtures.append(("wasm-environment-finalizer", "finalizer environment lookup ok",
+                         f"llgo: omit unobserved {snapshot_target} environment snapshot", False))
         fixtures.append(("typed-stdout", "% {17 [true false] lab} true\n{17 [true false] lab}\n42.125\nvalue",
                          "llgo: specialize default value formatting", True))
         environment_marker = readonly_env_marker if target == "wasi" else "llgo: specialize native read-only environment"

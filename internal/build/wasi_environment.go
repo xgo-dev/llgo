@@ -64,7 +64,7 @@ func configureReadOnlyEnvironment(ctx *context, p *ssa.Package, result *rta.Resu
 
 // A Go environment snapshot is only needed if code can observe its state.
 // libc's process environment does not depend on this copy.
-func configureWASIEnvironmentSnapshot(ctx *context, p *ssa.Package, roots []*ssa.Function, result *rta.Result, pathInit *ssa.Function, isSymbolRoot func(string) bool) {
+func configureEnvironmentSnapshot(ctx *context, p *ssa.Package, paths map[*ssa.Function]bool, isSymbolRoot func(string) bool) {
 	load := p.Func("llgoLoadEnvironment")
 	indexedLoad := p.Func("llgoLoadIndexedEnvironment")
 	snapshot, _ := p.Members["envs"].(*ssa.Global)
@@ -89,7 +89,7 @@ func configureWASIEnvironmentSnapshot(ctx *context, p *ssa.Package, roots []*ssa
 			state = append(state, global)
 		}
 	}
-	ignored := wasiPathEnvironmentCall(p, pathInit)
+	var operands [8]*ssa.Value
 	copier := p.Func("llgoEnvironmentCopier")
 	copyenv, _ := p.Members["copyenv"].(*ssa.Global)
 	fillIndex := p.Func("llgoCopyEnvironmentIndex")
@@ -97,7 +97,7 @@ func configureWASIEnvironmentSnapshot(ctx *context, p *ssa.Package, roots []*ssa
 	init := p.Func("init")
 	// The snapshot store and its eager index builder only initialize the
 	// table. Any other reachable reference can observe or modify it.
-	for fn := range result.Reachable {
+	for fn := range paths {
 		if fn == fillIndex {
 			continue
 		}
@@ -118,9 +118,8 @@ func configureWASIEnvironmentSnapshot(ctx *context, p *ssa.Package, roots []*ssa
 						}
 					}
 				}
-				for _, operand := range inst.Operands(nil) {
-					if global, ok := (*operand).(*ssa.Global); ok && slices.Contains(state, global) &&
-						hasCallPath(result.CallGraph, roots, fn, ignored) {
+				for _, operand := range inst.Operands(operands[:0]) {
+					if global, ok := (*operand).(*ssa.Global); ok && slices.Contains(state, global) {
 						return
 					}
 				}

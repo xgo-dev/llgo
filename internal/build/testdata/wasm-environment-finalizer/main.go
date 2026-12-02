@@ -22,7 +22,7 @@ func registerObject() {
 	runtime.SetFinalizer(new(object), observe)
 }
 
-// Use the WASI clock directly so importing time cannot make the test's
+// Use the syscall clock directly so importing time cannot make the test's
 // environment snapshot reachable independently of the finalizer.
 func nowMicros() int64 {
 	var tv syscall.Timeval
@@ -41,7 +41,7 @@ func main() {
 		close(registered)
 	}()
 	<-registered
-	// A WASI finalizer runs on a host-scheduled worker. A fixed number of
+	// A finalizer runs on a host-scheduled worker. A fixed number of
 	// collections can finish before that worker gets a chance to run.
 	deadline := nowMicros() + 5_000_000
 	for nowMicros() < deadline {
@@ -50,7 +50,7 @@ func main() {
 		select {
 		case ok := <-observed:
 			if !ok {
-				panic("finalizer lost the WASI environment")
+				panic("finalizer lost the environment")
 			}
 			println("finalizer environment lookup ok")
 			return

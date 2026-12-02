@@ -3,7 +3,7 @@
  * Emscripten is available under two separate licenses, the MIT license and the
  * University of Illinois/NCSA Open Source License.  Both these licenses can be
  * found in the LICENSE file.
- * Imported from wasi-libc 574b88da481569b65a237cb80daf9a2d5aeaf82d.
+ * Modified from wasi-libc 574b88da481569b65a237cb80daf9a2d5aeaf82d for LLGo.
  *
  * Simple minimalistic but efficient sbrk()-based malloc/free that works in
  * singlethreaded and multithreaded builds.

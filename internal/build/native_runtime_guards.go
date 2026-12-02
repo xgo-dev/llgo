@@ -46,12 +46,9 @@ func configureNativeRuntimeGuards(ctx *context, goroot string, omitted []cl.Opti
 			}
 		}
 	}
-	// internal/cpu.Initialize always runs at startup so GODEBUG=cpu.*
-	// diagnostics remain intact. Devirtualize only its verified package-local
-	// doDerived() indirect call to its exact stored target set during RTA,
-	// keeping doinit(), processOptions(), and any other calls inside
-	// Initialize fully visible while preventing unrelated address-taken func()
-	// callbacks (e.g. time.initLocal) from being spuriously rooted.
+	// Preserve CPU startup and GODEBUG diagnostics. During RTA only, use the
+	// verified package-local targets of doDerived calls, including calls in
+	// LLGo's architecture-specific startup wrapper.
 	cpuDerivedProviders, restoreCPU := devirtualizeInternalCPUDoDerivedRTA(ctx, goroot, isSymbolRoot)
 	defer restoreCPU()
 	// Packages with a non-additive AltPkg (e.g. runtime replaced by
@@ -92,23 +89,34 @@ func configureNativeRuntimeGuards(ctx *context, goroot string, omitted []cl.Opti
 			}
 		}()
 	}
-	analysisRoots, result := nativeReachabilityFixpoint(ctx, goroot, assembly, replacedPkgs, cpuDerivedProviders)
+	envPkg := environmentSyscallPackage(ctx.progSSA)
+	analyzeEnvironment := envPkg != nil && !slices.Contains(ctx.initializerGuardsOff, wasiEnvironmentNeededGuard)
+	result := nativeReachabilityFixpoint(ctx, goroot, assembly, replacedPkgs, cpuDerivedProviders)
 	if result == nil {
 		return
 	}
-	if configureNativeSingleGoroutine(ctx, analysisRoots, result, assembly, isSymbolRoot) {
-		// Recompute reachability without the newly-omitted stdout mutex and
-		// multi-goroutine traceback edges before checking downstream guards.
-		restoreSingle := omitDisabledNativeRuntimeBodies(ctx)
-		defer restoreSingle()
-		analysisRoots, result = nativeReachabilityFixpoint(ctx, goroot, assembly, replacedPkgs, cpuDerivedProviders)
-		if result == nil {
-			return
+	if !result.callbacksKnown {
+		if ctx.buildConf.Verbose || ctx.buildConf.PrintCommands {
+			fmt.Fprintln(os.Stderr, "llgo: retain native multithreaded runtime and environment snapshot (unresolved finalizer or cleanup)")
+		}
+		return
+	}
+	single := configureNativeSingleGoroutine(ctx, result.paths, assembly, isSymbolRoot)
+	if !analyzeEnvironment {
+		return
+	}
+	if single {
+		// Recheck only if the single-goroutine guards removed call edges.
+		if restore := omitDisabledNativeRuntimeBodies(ctx); restore != nil {
+			defer restore()
+			result = nativeReachabilityFixpoint(ctx, goroot, assembly, replacedPkgs, cpuDerivedProviders)
+			if result == nil {
+				return
+			}
 		}
 	}
-	if envPkg := environmentSyscallPackage(ctx.progSSA); envPkg != nil &&
-		!slices.Contains(ctx.initializerGuardsOff, wasiEnvironmentNeededGuard) {
-		configureWASIEnvironmentSnapshot(ctx, envPkg, analysisRoots, result, nil, isSymbolRoot)
+	if result.callbacksKnown {
+		configureEnvironmentSnapshot(ctx, envPkg, result.paths, isSymbolRoot)
 	}
 }
 
@@ -140,13 +148,10 @@ func devirtualizeInternalCPUDoDerivedRTA(ctx *context, goroot string, isSymbolRo
 	if !ok {
 		return nil, noop
 	}
-	initFn := cpuPkg.Func("Initialize")
-	if initFn == nil || len(initFn.Blocks) == 0 {
-		return nil, noop
-	}
 	// Verify every reference to internal/cpu.doDerived stays inside internal/cpu
 	// and every write stores either nil or a concrete function/closure.
 	var targets []*ssa.Function
+	callers := make(map[*ssa.Function]bool)
 	var operands [8]*ssa.Value
 	for fn := range ssautil.AllFunctions(ctx.progSSA) {
 		if fn == nil {
@@ -175,6 +180,7 @@ func devirtualizeInternalCPUDoDerivedRTA(ctx *context, goroot string, isSymbolRo
 					if inst.Op != token.MUL || inst.X != doDerived {
 						return nil, noop
 					}
+					callers[fn] = true
 				case *ssa.Store:
 					if inst.Addr != doDerived {
 						return nil, noop
@@ -212,44 +218,49 @@ func devirtualizeInternalCPUDoDerivedRTA(ctx *context, goroot string, isSymbolRo
 			return nil, noop
 		}
 	}
-	// Temporarily remove only the verified indirect (*doDerived)() call(s) from
-	// internal/cpu.Initialize while preserving doinit(), processOptions(), and
-	// every other call in Initialize.
+	// Preserve every call except verified indirect calls through doDerived.
+	// The underlying SSA and package archives are unchanged after analysis.
 	type blockPatch struct {
 		block      *ssa.BasicBlock
 		orig, next []ssa.Instruction
 	}
 	var patches []blockPatch
-	for _, block := range initFn.Blocks {
-		var filtered []ssa.Instruction
-		for i, inst := range block.Instrs {
-			call, ok := inst.(*ssa.Call)
-			if !ok || call.Call.IsInvoke() || call.Call.StaticCallee() != nil {
-				if filtered != nil {
-					filtered = append(filtered, inst)
+	extra := make(map[*ssa.Function][]*ssa.Function)
+	for fn := range callers {
+		for _, block := range fn.Blocks {
+			var filtered []ssa.Instruction
+			for i, inst := range block.Instrs {
+				call, ok := inst.(*ssa.Call)
+				if !ok || call.Call.IsInvoke() || call.Call.StaticCallee() != nil {
+					if filtered != nil {
+						filtered = append(filtered, inst)
+					}
+					continue
 				}
-				continue
-			}
-			load, ok := call.Call.Value.(*ssa.UnOp)
-			if !ok || load.Op != token.MUL || load.X != doDerived {
-				if filtered != nil {
-					filtered = append(filtered, inst)
+				load, ok := call.Call.Value.(*ssa.UnOp)
+				if !ok || load.Op != token.MUL || load.X != doDerived {
+					if filtered != nil {
+						filtered = append(filtered, inst)
+					}
+					continue
 				}
-				continue
-			}
-			if refs := call.Referrers(); refs != nil {
-				for _, ref := range *refs {
-					if _, debug := ref.(*ssa.DebugRef); !debug {
-						return nil, noop
+				if refs := call.Referrers(); refs != nil {
+					for _, ref := range *refs {
+						if _, debug := ref.(*ssa.DebugRef); !debug {
+							return nil, noop
+						}
 					}
 				}
+				if filtered == nil {
+					filtered = append(make([]ssa.Instruction, 0, len(block.Instrs)-1), block.Instrs[:i]...)
+				}
 			}
-			if filtered == nil {
-				filtered = append(make([]ssa.Instruction, 0, len(block.Instrs)-1), block.Instrs[:i]...)
+			if filtered != nil {
+				patches = append(patches, blockPatch{block: block, orig: block.Instrs, next: filtered})
+				if len(targets) != 0 {
+					extra[fn] = targets
+				}
 			}
-		}
-		if filtered != nil {
-			patches = append(patches, blockPatch{block: block, orig: block.Instrs, next: filtered})
 		}
 	}
 	if len(patches) == 0 {
@@ -257,10 +268,6 @@ func devirtualizeInternalCPUDoDerivedRTA(ctx *context, goroot string, isSymbolRo
 	}
 	for _, p := range patches {
 		p.block.Instrs = p.next
-	}
-	var extra map[*ssa.Function][]*ssa.Function
-	if len(targets) != 0 {
-		extra = map[*ssa.Function][]*ssa.Function{initFn: targets}
 	}
 	return extra, func() {
 		for _, p := range patches {
@@ -294,6 +301,9 @@ func omitDisabledNativeRuntimeBodies(ctx *context) func() {
 			hide(ctx.progSSA.ImportedPackage(path), "tracebackCreator", "appendCurrentCreatedBy", "appendOtherTracebacks")
 		}
 	}
+	if len(hidden) == 0 {
+		return nil
+	}
 	return func() {
 		for _, item := range hidden {
 			item.fn.Blocks = item.blocks
@@ -301,8 +311,14 @@ func omitDisabledNativeRuntimeBodies(ctx *context) func() {
 	}
 }
 
-func configureNativeSingleGoroutine(ctx *context, roots []*ssa.Function, result *rta.Result,
+func configureNativeSingleGoroutine(ctx *context, paths map[*ssa.Function]bool,
 	assembly []string, isSymbolRoot func(string) bool) bool {
+	retain := func(reason string) bool {
+		if ctx.buildConf.Verbose || ctx.buildConf.PrintCommands {
+			fmt.Fprintf(os.Stderr, "llgo: retain native multithreaded runtime (%s)\n", reason)
+		}
+		return false
+	}
 	rtPkg := ctx.progSSA.ImportedPackage("runtime")
 	rtLibPkg := ctx.progSSA.ImportedPackage(env.LLGoRuntimePkg + "/internal/lib/runtime")
 	rtInternalPkg := ctx.progSSA.ImportedPackage(llssa.PkgRuntime)
@@ -324,37 +340,34 @@ func configureNativeSingleGoroutine(ctx *context, roots []*ssa.Function, result 
 		"runtime.appendCurrentCreatedBy",
 	} {
 		if isSymbolRoot(name) {
-			return false
+			return retain("visible symbol " + name)
 		}
 	}
 	for _, sym := range assembly {
 		if isNativeThreadSpawnSymbol(sym) {
-			return false
+			return retain("assembly references " + sym)
 		}
 	}
 	if ctx.prog != nil {
 		for source, target := range ctx.prog.Linknames() {
 			clean := strings.TrimPrefix(strings.TrimPrefix(target, "go:"), "C.")
 			if isNativeThreadSpawnSymbol(clean) && !strings.HasPrefix(source, env.LLGoRuntimePkg+"/") && !strings.HasPrefix(source, "runtime.") {
-				return false
+				return retain("linkname " + source + " targets " + clean)
 			}
 		}
 	}
-	for fn := range result.Reachable {
-		if !hasCallPath(result.CallGraph, roots, fn, nil) {
-			continue
-		}
+	for fn := range paths {
 		if isNativeConcurrentFunction(fn) {
-			return false
+			return retain("reachable function " + fn.String())
 		}
 		for _, block := range fn.Blocks {
 			for _, inst := range block.Instrs {
 				switch inst := inst.(type) {
 				case *ssa.Go:
-					return false
+					return retain("go statement in " + fn.String())
 				case ssa.CallInstruction:
 					if callee := inst.Common().StaticCallee(); isNativeConcurrentFunction(callee) {
-						return false
+						return retain(fn.String() + " calls " + callee.String())
 					}
 				}
 			}
@@ -418,15 +431,21 @@ func isNativeConcurrentFunction(fn *ssa.Function) bool {
 	return false
 }
 
+type nativeReachabilityResult struct {
+	roots          []*ssa.Function
+	paths          map[*ssa.Function]bool
+	callbacksKnown bool
+}
+
 // nativeReachabilityFixpoint computes reachability for a closed native
 // executable by activating Go //go:linkname providers (such as
 // runtime.newTimer -> time.newTimer or os.net_newUnixFile -> net.newUnixFile)
 // on demand when their linked stub is actually reached, instead of rooting
 // every stdlib/runtime linkname provider unconditionally.
 func nativeReachabilityFixpoint(ctx *context, goroot string, assembly []string,
-	replacedPkgs map[*ssa.Package]*ssa.Package, extraProviders map[*ssa.Function][]*ssa.Function) ([]*ssa.Function, *rta.Result) {
+	replacedPkgs map[*ssa.Package]*ssa.Package, extraProviders map[*ssa.Function][]*ssa.Function) *nativeReachabilityResult {
 	if ctx == nil || ctx.progSSA == nil {
-		return nil, nil
+		return nil
 	}
 	asmSet := make(map[string]bool, len(assembly))
 	for _, sym := range assembly {
@@ -599,25 +618,76 @@ func nativeReachabilityFixpoint(ctx *context, goroot string, assembly []string,
 		}
 	}
 	if len(roots) == 0 {
-		return nil, nil
+		return nil
 	}
+	// A registration can be reached through a runtime overlay or linkname
+	// stub. Recognize the stub while its call still carries the arguments.
+	registrations := make(map[*ssa.Function]bool)
+	for stub, providers := range linkProviders {
+		if slices.ContainsFunc(providers, registersInitializerCallback) {
+			registrations[stub] = true
+		}
+	}
+	isRegistration := func(fn *ssa.Function) bool {
+		return registrations[fn] || registersInitializerCallback(fn)
+	}
+
+	// A registration reachable as a host entry has no Go arguments to inspect.
+	callbacksKnown := !slices.ContainsFunc(roots, isRegistration)
+	seen := make(map[*ssa.Function]bool)
 	for {
 		result := rta.Analyze(roots, true)
+		paths := initializerCallPaths(result.CallGraph, roots, nil)
 		added := false
 		for stub, providers := range linkProviders {
 			if _, ok := result.Reachable[stub]; !ok {
 				continue
 			}
 			for _, fn := range providers {
-				// Only count providers that actually became roots; bodyless
-				// providers are skipped and must not force another round.
-				if addRoot(fn) {
-					added = true
+				// Only a new root can extend the fixpoint.
+				added = addRoot(fn) || added
+			}
+		}
+		hasRegistration := false
+		for fn, info := range result.Reachable {
+			if !isRegistration(fn) {
+				continue
+			}
+			hasRegistration = true
+			if info.AddrTaken {
+				callbacksKnown = false
+				break
+			}
+		}
+		if callbacksKnown && hasRegistration {
+			for fn := range paths {
+				if seen[fn] {
+					continue
+				}
+				seen[fn] = true
+				for _, block := range fn.Blocks {
+					for _, instr := range block.Instrs {
+						call, ok := instr.(ssa.CallInstruction)
+						if !ok || !isRegistration(call.Common().StaticCallee()) {
+							continue
+						}
+						args := call.Common().Args
+						if len(args) < 2 {
+							callbacksKnown = false
+							continue
+						}
+						target, known := initializerCallback(args[1])
+						if !known {
+							callbacksKnown = false
+						} else {
+							added = addRoot(target) || added
+						}
+					}
 				}
 			}
 		}
 		if !added {
-			return roots, result
+			return &nativeReachabilityResult{roots: roots, paths: paths, callbacksKnown: callbacksKnown}
 		}
 	}
 }

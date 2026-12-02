@@ -208,11 +208,11 @@ func main() { ` + tc.body + ` }
 			prog, pkgs := buildNativeGuardFixture(t, sources, order)
 			ctx, cleanup := makeNativeGuardContext(t, prog, pkgs, pkgs["main"], tc.buildMode, tc.linknames)
 			defer cleanup()
-			roots, res := nativeReachabilityFixpoint(ctx, "", tc.assembly, nil, nil)
+			res := nativeReachabilityFixpoint(ctx, "", tc.assembly, nil, nil)
 			if res == nil {
 				t.Fatal("reachability returned nil")
 			}
-			configureNativeSingleGoroutine(ctx, roots, res, tc.assembly, func(name string) bool {
+			configureNativeSingleGoroutine(ctx, res.paths, tc.assembly, func(name string) bool {
 				return name == tc.symbolRoot
 			})
 			if got := slices.Contains(ctx.initializerGuardsOff, nativeMultiGoroutineGuard); got != tc.wantRT {
@@ -348,6 +348,28 @@ func main() { println("ok") }
 			wantOmit:  true,
 		},
 		{
+			name: "LLGo amd64 CPU startup wrapper uses the same proven callback targets",
+			cpuSrc: strings.Replace(baseCPUSrc, `func init() { Initialize("") }`, `
+func llgoInitializeCPU(env string) {
+	doinit()
+	processOptions(env)
+	if doDerived != nil {
+		doDerived()
+	}
+}
+func init() { llgoInitializeCPU("") }
+`, 1),
+			mainSrc: `package main
+import (
+	_ "internal/cpu"
+	_ "time"
+)
+func main() { println("ok") }
+`,
+			linknames: map[string]string{"time.legacyTimeTimeAbs": "time.Time.abs"},
+			wantOmit:  true,
+		},
+		{
 			name:   "static linkname call inside internal/cpu.Initialize retains native snapshot",
 			cpuSrc: linknameEnvCPUSrc,
 			mainSrc: `package main
@@ -453,6 +475,69 @@ func main() { myAbs() }
 			wantOmit: false,
 		},
 		{
+			name:   "finalizer reading env retains native snapshot",
+			cpuSrc: baseCPUSrc,
+			mainSrc: `package main
+import (
+	"runtime"
+	"syscall"
+)
+func observe(*int) { _ = syscall.Getenv("HOME") }
+func main() { runtime.SetFinalizer(new(int), observe) }
+`,
+		},
+		{
+			name:   "cleanup reached from a finalizer retains native snapshot",
+			cpuSrc: baseCPUSrc,
+			mainSrc: `package main
+import (
+	"runtime"
+	"syscall"
+)
+func cleanup(string) { _ = syscall.Getenv("HOME") }
+func finalize(p *int) { runtime.AddCleanup(p, cleanup, "arg") }
+func main() { runtime.SetFinalizer(new(int), finalize) }
+`,
+		},
+		{
+			name:   "known finalizer without an environment read allows snapshot omission",
+			cpuSrc: baseCPUSrc,
+			mainSrc: `package main
+import "runtime"
+func main() { runtime.SetFinalizer(new(int), func(*int) {}) }
+`,
+			wantOmit: true,
+		},
+		{
+			name:   "unresolved callback value retains native snapshot",
+			cpuSrc: baseCPUSrc,
+			mainSrc: `package main
+import "runtime"
+var callback any
+func main() { runtime.SetFinalizer(new(int), callback) }
+`,
+		},
+		{
+			name:   "indirect registrar retains native snapshot",
+			cpuSrc: baseCPUSrc,
+			mainSrc: `package main
+import "runtime"
+var register = runtime.SetFinalizer
+func main() { register(new(int), func(*int) {}) }
+`,
+		},
+		{
+			name:   "linkname finalizer registration retains native snapshot",
+			cpuSrc: baseCPUSrc,
+			mainSrc: `package main
+import "syscall"
+func register(any, any)
+func observe(*int) { _ = syscall.Getenv("HOME") }
+func main() { register(new(int), observe) }
+`,
+			linknames: map[string]string{"main.register": "runtime.SetFinalizer"},
+		},
+		{
 			name:   "direct Getenv retains native snapshot",
 			cpuSrc: baseCPUSrc,
 			mainSrc: `package main
@@ -471,9 +556,13 @@ func main() { println(syscall.Getenv("HOME")) }
 				"internal/cpu": tc.cpuSrc,
 				"syscall":      syscallSrc,
 				"time":         timeSrc,
-				"main":         tc.mainSrc,
+				"runtime": `package runtime
+func SetFinalizer(obj, fn any) {}
+func AddCleanup(obj, fn, arg any) {}
+`,
+				"main": tc.mainSrc,
 			}
-			prog, pkgs := buildNativeGuardFixture(t, sources, []string{"internal/cpu", "syscall", "time", "main"})
+			prog, pkgs := buildNativeGuardFixture(t, sources, []string{"internal/cpu", "syscall", "time", "runtime", "main"})
 			ctx, cleanup := makeNativeGuardContext(t, prog, pkgs, pkgs["main"], BuildModeExe, tc.linknames)
 			defer cleanup()
 			initFn := prog.ImportedPackage("internal/cpu").Func("Initialize")
@@ -717,9 +806,9 @@ func main() { println("ok") }
 	mainFn, stub := mainPkg.Func("main"), mainPkg.Func("stub")
 	done := make(chan []*ssa.Function, 1)
 	go func() {
-		roots, _ := nativeReachabilityFixpoint(ctx, "", nil, nil,
+		res := nativeReachabilityFixpoint(ctx, "", nil, nil,
 			map[*ssa.Function][]*ssa.Function{mainFn: {stub}})
-		done <- roots
+		done <- res.roots
 	}()
 	select {
 	case roots := <-done:
