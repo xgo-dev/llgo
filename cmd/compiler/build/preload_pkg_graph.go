@@ -11,6 +11,7 @@ import (
 	gobuild "go/build"
 	"go/parser"
 	"go/token"
+	"io"
 	"os"
 	"path/filepath"
 	"slices"
@@ -123,8 +124,8 @@ func preloadPkgGraphKey(prefix string, conf *Config, cfg *packages.Config, dedup
 	} {
 		fmt.Fprintf(h, "%s=%s\x00", name, commandEnvLookup(cmdEnv, name))
 	}
-	fmt.Fprintf(h, "sg=%s\x00%s\x00%s\x00%s\x00%s\x00%v\x00",
-		sourceGo.GOROOT, sourceGo.GOVERSION, sourceGo.GOEXPERIMENT, sourceGo.GOFLAGS, sourceGo.CGO_ENABLED, sourceGo.toolTags)
+	fmt.Fprintf(h, "sg=%s\x00%s\x00%s\x00%s\x00%s\x00%s\x00%v\x00",
+		sourceGo.GOROOT, sourceGo.GOVERSION, sourceGo.GOEXPERIMENT, sourceGo.GOFLAGS, sourceGo.GOWORK, sourceGo.CGO_ENABLED, sourceGo.toolTags)
 
 	if conf != nil && len(conf.SourceOverlay) > 0 {
 		keys := make([]string, 0, len(conf.SourceOverlay))
@@ -152,7 +153,8 @@ func preloadPkgGraphKey(prefix string, conf *Config, cfg *packages.Config, dedup
 		return ""
 	}
 	if len(userOverlay) > 0 {
-		if userOverlayTouchesModuleControlFile(userOverlay) {
+		activeControlPaths := activeModuleControlPaths(driverCfg.Dir, cmdEnv, filteredFlags, driverCfg.BuildFlags, sourceGo)
+		if userOverlayTouchesModuleControlFile(userOverlay, activeControlPaths) {
 			return ""
 		}
 		keys := make([]string, 0, len(userOverlay))
@@ -191,7 +193,7 @@ func preloadPkgGraphKey(prefix string, conf *Config, cfg *packages.Config, dedup
 	if conf != nil {
 		overlay = conf.Overlay
 	}
-	if !recordModuleAndWorkspaceContext(h, driverCfg.Dir, cmdEnv, filteredFlags, driverCfg.BuildFlags, overlay) {
+	if !recordModuleAndWorkspaceContext(h, driverCfg.Dir, cmdEnv, filteredFlags, driverCfg.BuildFlags, sourceGo, overlay) {
 		return ""
 	}
 	recordEffectiveGoEnv(h, cmdEnv, overlay)
@@ -534,8 +536,10 @@ func saveCachedPkgGraph(c *context, cfg *packages.Config, sourceGo sourceGoConfi
 			filtered = append(filtered, f)
 		}
 		var ok bool
-		userOverlay, ok = loadUserOverlayForPreload(cfg.Dir, commandEnv{dir: cfg.Dir, environ: cfg.Env}, filtered)
-		if !ok || userOverlayTouchesModuleControlFile(userOverlay) {
+		cmdEnv := commandEnv{dir: cfg.Dir, environ: cfg.Env}
+		userOverlay, ok = loadUserOverlayForPreload(cfg.Dir, cmdEnv, filtered)
+		activeControlPaths := activeModuleControlPaths(cfg.Dir, cmdEnv, filtered, cfg.BuildFlags, sourceGo)
+		if !ok || userOverlayTouchesModuleControlFile(userOverlay, activeControlPaths) {
 			return
 		}
 	}
@@ -543,6 +547,12 @@ func saveCachedPkgGraph(c *context, cfg *packages.Config, sourceGo sourceGoConfi
 	var overlay map[string][]byte
 	if c.buildConf != nil {
 		overlay = c.buildConf.Overlay
+	}
+	if cfg != nil {
+		cmdEnv := commandEnv{dir: cfg.Dir, environ: cfg.Env}
+		if providers, ok := resolveModuleAndWorkspaceContext(io.Discard, cfg.Dir, cmdEnv, filtered, cfg.BuildFlags, sourceGo, overlay); !ok || hasLocalProviderOverlapWithLoadedPackages(providers, roots) {
+			return
+		}
 	}
 	workers := max(1, c.buildConf.parallelism())
 
@@ -924,7 +934,7 @@ func saveCachedPkgGraph(c *context, cfg *packages.Config, sourceGo sourceGoConfi
 
 	var localRoot string
 	if cfg != nil {
-		localRoot = resolvePreloadLocalRoot(cfg.Dir, commandEnv{dir: cfg.Dir, environ: cfg.Env}, filtered)
+		localRoot = resolvePreloadLocalRoot(cfg.Dir, commandEnv{dir: cfg.Dir, environ: cfg.Env}, filtered, sourceGo)
 	}
 	localGo, extGo := partitionGoFiles(goFiles, localRoot)
 	localTest, extTest := partitionTestFiles(testFiles, localRoot)

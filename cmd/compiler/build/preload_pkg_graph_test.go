@@ -1794,15 +1794,15 @@ func TestPreLoadModfileDerivedSumFileInvalidatesAAndB(t *testing.T) {
 	cmdEnv := commandEnv{dir: unitDir, environ: []string{"GOWORK=off"}}
 	flags := []string{"-modfile=config/dev.mod"}
 	var kMissing, kEmpty, kPopulated bytes.Buffer
-	if !recordModuleAndWorkspaceContext(&kMissing, unitDir, cmdEnv, flags, flags, nil) {
+	if !recordModuleAndWorkspaceContext(&kMissing, unitDir, cmdEnv, flags, flags, sourceGoConfig{}, nil) {
 		t.Fatal("expected missing dev.sum context to succeed")
 	}
 	writeFile(t, devSum, "")
-	if !recordModuleAndWorkspaceContext(&kEmpty, unitDir, cmdEnv, flags, flags, nil) {
+	if !recordModuleAndWorkspaceContext(&kEmpty, unitDir, cmdEnv, flags, flags, sourceGoConfig{}, nil) {
 		t.Fatal("expected empty dev.sum context to succeed")
 	}
 	writeFile(t, devSum, "example.org/extmod v1.2.3 h1:abc=\n")
-	if !recordModuleAndWorkspaceContext(&kPopulated, unitDir, cmdEnv, flags, flags, nil) {
+	if !recordModuleAndWorkspaceContext(&kPopulated, unitDir, cmdEnv, flags, flags, sourceGoConfig{}, nil) {
 		t.Fatal("expected populated dev.sum context to succeed")
 	}
 	if kMissing.String() == kEmpty.String() || kEmpty.String() == kPopulated.String() || kMissing.String() == kPopulated.String() {
@@ -2452,6 +2452,445 @@ func TestPreLoadMidBuildTestFileInvalidImportPathAbandonsAAndB(t *testing.T) {
 			confForce.ForceRebuild = true
 			if _, forceErr := Build(Invocation{Args: []string{"."}, Dir: dir, Config: confForce, artifactOnly: true}); forceErr == nil || !strings.Contains(forceErr.Error(), "invalid import path") {
 				t.Fatalf("%s: expected -a to fail with 'invalid import path', got: %v", arm.name, forceErr)
+			}
+		})
+	}
+}
+
+func TestPreLoadLocalReplaceOverlapsTransitiveDepAmbiguousImportAAndB(t *testing.T) {
+	if runtime.GOOS != "darwin" {
+		t.Skip("Darwin native executable pre-load cache")
+	}
+
+	proxyDir := t.TempDir()
+	createFileGoProxyModule(t, proxyDir, "example.org/base/sub", "v1.0.0", map[string]string{
+		"go.mod":     "module example.org/base/sub\n\ngo 1.16\n",
+		"dep/dep.go": "package dep\n\nconst Value = \"old\"\n",
+	})
+	createFileGoProxyModule(t, proxyDir, "example.org/bridge", "v1.0.0", map[string]string{
+		"go.mod":    "module example.org/bridge\n\ngo 1.16\n\nrequire example.org/base/sub v1.0.0\n",
+		"bridge.go": "package bridge\n\nimport \"example.org/base/sub/dep\"\n\nfunc Value() string { return dep.Value }\n",
+	})
+	proxyURL := "file://" + filepath.ToSlash(proxyDir)
+
+	for _, arm := range []struct {
+		name    string
+		bypassA bool
+	}{
+		{name: "A+B", bypassA: false},
+		{name: "B-only", bypassA: true},
+	} {
+		t.Run(arm.name, func(t *testing.T) {
+			modCache := t.TempDir()
+			t.Cleanup(func() {
+				_ = filepath.WalkDir(modCache, func(p string, d os.DirEntry, err error) error {
+					if err == nil {
+						_ = os.Chmod(p, 0o700)
+					}
+					return nil
+				})
+			})
+			_, _, preloadExeHits := isolatePreloadTestEnv(t)
+			t.Setenv("GOWORK", "off")
+			t.Setenv("GOPROXY", proxyURL)
+			t.Setenv("GOSUMDB", "off")
+			t.Setenv("GOMODCACHE", modCache)
+
+			root := t.TempDir()
+			appDir := filepath.Join(root, "app")
+			baseDir := filepath.Join(root, "base")
+			for _, d := range []string{appDir, baseDir} {
+				if err := os.MkdirAll(d, 0o755); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			writeFile(t, filepath.Join(baseDir, "go.mod"), "module example.org/base\n\ngo 1.16\n")
+			writeFile(t, filepath.Join(baseDir, "placeholder.go"), "package base\n")
+
+			// In go 1.16, app/go.mod requires only example.org/bridge (not transitive
+			// example.org/base/sub), while locally replacing example.org/base.
+			appGoMod := filepath.Join(appDir, "go.mod")
+			writeFile(t, appGoMod, `module example.org/app
+
+go 1.16
+
+require (
+	example.org/base v0.0.0
+	example.org/bridge v1.0.0
+)
+
+replace example.org/base => ../base
+`)
+			writeFile(t, filepath.Join(appDir, "main.go"), `package main
+
+import "example.org/bridge"
+
+func main() {
+	print(bridge.Value())
+}
+`)
+			// Populate go.sum while keeping example.org/base/sub absent from app/go.mod.
+			prepCmd := exec.Command("go", "list", "-mod=mod", ".")
+			prepCmd.Dir = appDir
+			prepCmd.Env = os.Environ()
+			if prepOut, err := prepCmd.CombinedOutput(); err != nil {
+				t.Fatalf("go list -mod=mod failed: %v\n%s", err, prepOut)
+			}
+			modBytes, err := os.ReadFile(appGoMod)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if strings.Contains(string(modBytes), "example.org/base/sub") {
+				t.Fatalf("expected example.org/base/sub to remain a transitive dep absent from app/go.mod, got:\n%s", string(modBytes))
+			}
+
+			appHits, _ := installPkgGraphHitCounter(t)
+			out := filepath.Join(t.TempDir(), "appbin")
+			buildFlags := []string{"-mod=readonly"}
+
+			conf1 := NewDefaultConf(ModeBuild)
+			conf1.OutFile = out
+			conf1.GoBuildFlags = buildFlags
+			if _, err := Build(Invocation{Args: []string{"."}, Dir: appDir, Config: conf1, artifactOnly: true}); err != nil {
+				t.Fatalf("build 1 failed: %v", err)
+			}
+			runAndCheckOutput(t, out, "build1", "old")
+
+			// Add sub/dep inside local ../base without touching any go.mod.
+			if err := os.MkdirAll(filepath.Join(baseDir, "sub", "dep"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			writeFile(t, filepath.Join(baseDir, "sub", "dep", "dep.go"), "package dep\n\nconst Value = \"new\"\n")
+			if arm.bypassA {
+				_ = os.Remove(out)
+			}
+			preloadExeHits.Store(0)
+			appHits.Store(0)
+
+			conf2 := NewDefaultConf(ModeBuild)
+			conf2.OutFile = out
+			conf2.GoBuildFlags = buildFlags
+			if _, err2 := Build(Invocation{Args: []string{"."}, Dir: appDir, Config: conf2, artifactOnly: true}); err2 == nil {
+				t.Fatalf("%s: expected ambiguous import error when local replace overlaps transitive dep (exe=%d app=%d)",
+					arm.name, preloadExeHits.Load(), appHits.Load())
+			}
+			if preloadExeHits.Load() != 0 || appHits.Load() != 0 {
+				t.Fatalf("%s: expected zero preload/pkggraph hits, got exe=%d app=%d",
+					arm.name, preloadExeHits.Load(), appHits.Load())
+			}
+
+			confForce := NewDefaultConf(ModeBuild)
+			confForce.OutFile = filepath.Join(t.TempDir(), "appbin-force")
+			confForce.GoBuildFlags = buildFlags
+			confForce.ForceRebuild = true
+			if _, forceErr := Build(Invocation{Args: []string{"."}, Dir: appDir, Config: confForce, artifactOnly: true}); forceErr == nil {
+				t.Fatalf("%s: expected -a to fail with ambiguous import", arm.name)
+			}
+		})
+	}
+}
+
+func TestPreLoadGoEnvWorkspaceOverlappingAmbiguousImportAAndB(t *testing.T) {
+	if runtime.GOOS != "darwin" {
+		t.Skip("Darwin native executable pre-load cache")
+	}
+
+	for _, arm := range []struct {
+		name    string
+		bypassA bool
+	}{
+		{name: "A+B", bypassA: false},
+		{name: "B-only", bypassA: true},
+	} {
+		t.Run(arm.name, func(t *testing.T) {
+			_, _, preloadExeHits := isolatePreloadTestEnv(t)
+
+			root := t.TempDir()
+			appDir := filepath.Join(root, "app")
+			subDir := filepath.Join(root, "sub")
+			workDir := filepath.Join(root, "ws")
+			for _, d := range []string{
+				filepath.Join(appDir, "sub", "dep"),
+				subDir,
+				workDir,
+			} {
+				if err := os.MkdirAll(d, 0o755); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			writeFile(t, filepath.Join(appDir, "go.mod"), "module example.org/root\n\ngo 1.24\n")
+			writeFile(t, filepath.Join(appDir, "sub", "dep", "dep.go"), "package dep\n\nconst Value = \"old\"\n")
+			writeFile(t, filepath.Join(appDir, "main.go"), `package main
+
+import "example.org/root/sub/dep"
+
+func main() {
+	print(dep.Value)
+}
+`)
+
+			writeFile(t, filepath.Join(subDir, "go.mod"), "module example.org/root/sub\n\ngo 1.24\n")
+			writeFile(t, filepath.Join(subDir, "placeholder.go"), "package sub\n")
+
+			workFile := filepath.Join(workDir, "go.work")
+			writeFile(t, workFile, "go 1.24\n\nuse (\n\t../app\n\t../sub\n)\n")
+
+			// Configure GOWORK solely via GOENV (not process GOWORK or upward go.work).
+			goEnvFile := filepath.Join(root, "go.env")
+			writeFile(t, goEnvFile, "GOWORK="+workFile+"\n")
+			t.Setenv("GOWORK", "")
+			t.Setenv("GOENV", goEnvFile)
+
+			appHits, _ := installPkgGraphHitCounter(t)
+			out := filepath.Join(t.TempDir(), "appbin")
+
+			conf1 := NewDefaultConf(ModeBuild)
+			conf1.OutFile = out
+			if _, err := Build(Invocation{Args: []string{"."}, Dir: appDir, Config: conf1, artifactOnly: true}); err != nil {
+				t.Fatalf("build 1 failed: %v", err)
+			}
+			runAndCheckOutput(t, out, "build1", "old")
+
+			// Add conflicting dep package in second workspace member.
+			if err := os.MkdirAll(filepath.Join(subDir, "dep"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			writeFile(t, filepath.Join(subDir, "dep", "dep.go"), "package dep\n\nconst Value = \"new\"\n")
+			if arm.bypassA {
+				_ = os.Remove(out)
+			}
+			preloadExeHits.Store(0)
+			appHits.Store(0)
+
+			conf2 := NewDefaultConf(ModeBuild)
+			conf2.OutFile = out
+			if _, err2 := Build(Invocation{Args: []string{"."}, Dir: appDir, Config: conf2, artifactOnly: true}); err2 == nil {
+				t.Fatalf("%s: expected ambiguous import error with GOWORK from GOENV (exe=%d app=%d)",
+					arm.name, preloadExeHits.Load(), appHits.Load())
+			}
+			if preloadExeHits.Load() != 0 || appHits.Load() != 0 {
+				t.Fatalf("%s: expected zero preload/pkggraph hits, got exe=%d app=%d",
+					arm.name, preloadExeHits.Load(), appHits.Load())
+			}
+
+			confForce := NewDefaultConf(ModeBuild)
+			confForce.OutFile = filepath.Join(t.TempDir(), "appbin-force")
+			confForce.ForceRebuild = true
+			if _, forceErr := Build(Invocation{Args: []string{"."}, Dir: appDir, Config: confForce, artifactOnly: true}); forceErr == nil {
+				t.Fatalf("%s: expected -a to fail with ambiguous import", arm.name)
+			}
+		})
+	}
+}
+
+func TestPreLoadUserOverlayCustomNamedGoWorkAmbiguousImportAAndB(t *testing.T) {
+	if runtime.GOOS != "darwin" {
+		t.Skip("Darwin native executable pre-load cache")
+	}
+
+	for _, arm := range []struct {
+		name    string
+		bypassA bool
+	}{
+		{name: "A+B", bypassA: false},
+		{name: "B-only", bypassA: true},
+	} {
+		t.Run(arm.name, func(t *testing.T) {
+			_, _, preloadExeHits := isolatePreloadTestEnv(t)
+
+			root := t.TempDir()
+			appDir := filepath.Join(root, "app")
+			subDir := filepath.Join(root, "sub")
+			ovDir := filepath.Join(root, "overlay")
+			for _, d := range []string{
+				filepath.Join(appDir, "sub", "dep"),
+				subDir,
+				ovDir,
+			} {
+				if err := os.MkdirAll(d, 0o755); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			writeFile(t, filepath.Join(appDir, "go.mod"), "module example.org/root\n\ngo 1.24\n")
+			writeFile(t, filepath.Join(appDir, "sub", "dep", "dep.go"), "package dep\n\nconst Value = \"old\"\n")
+			writeFile(t, filepath.Join(appDir, "main.go"), `package main
+
+import "example.org/root/sub/dep"
+
+func main() {
+	print(dep.Value)
+}
+`)
+
+			writeFile(t, filepath.Join(subDir, "go.mod"), "module example.org/root/sub\n\ngo 1.24\n")
+			writeFile(t, filepath.Join(subDir, "placeholder.go"), "package sub\n")
+
+			// Active workspace file has a custom name without a .work extension.
+			workConfig := filepath.Join(root, "workspace-config")
+			writeFile(t, workConfig, "go 1.24\n\nuse ./app\n")
+			ovWorkConfig := filepath.Join(ovDir, "workspace-config-overlaid")
+			writeFile(t, ovWorkConfig, "go 1.24\n\nuse (\n\t./app\n\t./sub\n)\n")
+
+			ovJSONBytes, err := json.Marshal(struct {
+				Replace map[string]string
+			}{
+				Replace: map[string]string{workConfig: ovWorkConfig},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			ovJSONPath := filepath.Join(ovDir, "overlay.json")
+			writeFile(t, ovJSONPath, string(ovJSONBytes))
+
+			t.Setenv("GOWORK", workConfig)
+
+			appHits, _ := installPkgGraphHitCounter(t)
+			out := filepath.Join(t.TempDir(), "appbin")
+			buildFlags := []string{"-overlay=" + ovJSONPath}
+
+			conf1 := NewDefaultConf(ModeBuild)
+			conf1.OutFile = out
+			conf1.GoBuildFlags = buildFlags
+			if _, err := Build(Invocation{Args: []string{"."}, Dir: appDir, Config: conf1, artifactOnly: true}); err != nil {
+				t.Fatalf("build 1 failed: %v", err)
+			}
+			runAndCheckOutput(t, out, "build1", "old")
+
+			if err := os.MkdirAll(filepath.Join(subDir, "dep"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			writeFile(t, filepath.Join(subDir, "dep", "dep.go"), "package dep\n\nconst Value = \"new\"\n")
+			if arm.bypassA {
+				_ = os.Remove(out)
+			}
+			preloadExeHits.Store(0)
+			appHits.Store(0)
+
+			conf2 := NewDefaultConf(ModeBuild)
+			conf2.OutFile = out
+			conf2.GoBuildFlags = buildFlags
+			if _, err2 := Build(Invocation{Args: []string{"."}, Dir: appDir, Config: conf2, artifactOnly: true}); err2 == nil {
+				t.Fatalf("%s: expected ambiguous import error when user -overlay replaces custom-named GOWORK (exe=%d app=%d)",
+					arm.name, preloadExeHits.Load(), appHits.Load())
+			}
+			if preloadExeHits.Load() != 0 || appHits.Load() != 0 {
+				t.Fatalf("%s: expected zero preload/pkggraph hits, got exe=%d app=%d",
+					arm.name, preloadExeHits.Load(), appHits.Load())
+			}
+
+			confForce := NewDefaultConf(ModeBuild)
+			confForce.OutFile = filepath.Join(t.TempDir(), "appbin-force")
+			confForce.GoBuildFlags = buildFlags
+			confForce.ForceRebuild = true
+			if _, forceErr := Build(Invocation{Args: []string{"."}, Dir: appDir, Config: confForce, artifactOnly: true}); forceErr == nil {
+				t.Fatalf("%s: expected -a to fail with ambiguous import", arm.name)
+			}
+		})
+	}
+}
+
+func TestPreLoadUserOverlayDuplicateNormalizedPathsAAndB(t *testing.T) {
+	if runtime.GOOS != "darwin" {
+		t.Skip("Darwin native executable pre-load cache")
+	}
+
+	for _, arm := range []struct {
+		name    string
+		bypassA bool
+	}{
+		{name: "A+B", bypassA: false},
+		{name: "B-only", bypassA: true},
+	} {
+		t.Run(arm.name, func(t *testing.T) {
+			_, _, preloadExeHits := isolatePreloadTestEnv(t)
+			t.Setenv("GOWORK", "off")
+
+			dir := t.TempDir()
+			writeFile(t, filepath.Join(dir, "go.mod"), "module example.org/ovdup\n\ngo 1.24\n")
+			writeFile(t, filepath.Join(dir, "main.go"), "package main\n\nfunc main() {\n\tprint(42)\n}\n")
+			backing := filepath.Join(dir, "backing.txt")
+			writeFile(t, backing, "hello\n")
+
+			ovJSONPath := filepath.Join(dir, "overlay.json")
+			writeOverlay := func(m map[string]string) {
+				b, err := json.Marshal(struct{ Replace map[string]string }{Replace: m})
+				if err != nil {
+					t.Fatal(err)
+				}
+				writeFile(t, ovJSONPath, string(b))
+			}
+			writeOverlay(map[string]string{"noop.txt": backing})
+
+			appHits, _ := installPkgGraphHitCounter(t)
+			out := filepath.Join(t.TempDir(), "appbin")
+			buildFlags := []string{"-overlay=" + ovJSONPath}
+
+			// 1. Warm up with valid single-entry overlay.
+			conf1 := NewDefaultConf(ModeBuild)
+			conf1.OutFile = out
+			conf1.GoBuildFlags = buildFlags
+			if _, err := Build(Invocation{Args: []string{"."}, Dir: dir, Config: conf1, artifactOnly: true}); err != nil {
+				t.Fatalf("build 1 failed: %v", err)
+			}
+			runAndCheckOutput(t, out, "build1", "42")
+
+			// 2. Confirm warm hit on unchanged valid overlay.
+			if arm.bypassA {
+				_ = os.Remove(out)
+			}
+			preloadExeHits.Store(0)
+			appHits.Store(0)
+			conf2 := NewDefaultConf(ModeBuild)
+			conf2.OutFile = out
+			conf2.GoBuildFlags = buildFlags
+			if _, err := Build(Invocation{Args: []string{"."}, Dir: dir, Config: conf2, artifactOnly: true}); err != nil {
+				t.Fatalf("build 2 warm hit failed: %v", err)
+			}
+			runAndCheckOutput(t, out, "build2", "42")
+			if arm.bypassA {
+				if appHits.Load() != 1 {
+					t.Fatalf("B-only: expected 1 pkggraph hit before duplicate overlay entry, got %d", appHits.Load())
+				}
+			} else if preloadExeHits.Load() != 1 {
+				t.Fatalf("A+B: expected 1 preload exe hit before duplicate overlay entry, got %d", preloadExeHits.Load())
+			}
+
+			// 3. Add duplicate normalized logical path ./noop.txt pointing to the same file.
+			writeOverlay(map[string]string{
+				"noop.txt":   backing,
+				"./noop.txt": backing,
+			})
+			if arm.bypassA {
+				_ = os.Remove(out)
+			}
+			preloadExeHits.Store(0)
+			appHits.Store(0)
+			conf3 := NewDefaultConf(ModeBuild)
+			conf3.OutFile = out
+			conf3.GoBuildFlags = buildFlags
+			_, err3 := Build(Invocation{Args: []string{"."}, Dir: dir, Config: conf3, artifactOnly: true})
+			if err3 == nil {
+				t.Fatalf("%s: expected duplicate overlay paths error (exe=%d app=%d)",
+					arm.name, preloadExeHits.Load(), appHits.Load())
+			}
+			if !strings.Contains(err3.Error(), "duplicate paths") {
+				t.Fatalf("%s: expected 'duplicate paths' error, got: %v", arm.name, err3)
+			}
+			if preloadExeHits.Load() != 0 || appHits.Load() != 0 {
+				t.Fatalf("%s: expected zero preload/pkggraph hits on duplicate overlay, got exe=%d app=%d",
+					arm.name, preloadExeHits.Load(), appHits.Load())
+			}
+
+			// Confirm -a also fails with duplicate paths.
+			confForce := NewDefaultConf(ModeBuild)
+			confForce.OutFile = filepath.Join(t.TempDir(), "appbin-force")
+			confForce.GoBuildFlags = buildFlags
+			confForce.ForceRebuild = true
+			if _, forceErr := Build(Invocation{Args: []string{"."}, Dir: dir, Config: confForce, artifactOnly: true}); forceErr == nil || !strings.Contains(forceErr.Error(), "duplicate paths") {
+				t.Fatalf("%s: expected -a to fail with 'duplicate paths', got: %v", arm.name, forceErr)
 			}
 		})
 	}

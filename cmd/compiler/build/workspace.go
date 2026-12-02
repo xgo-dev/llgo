@@ -19,6 +19,13 @@ import (
 // It checks build flags (-gowork=...), GOFLAGS, GOWORK environment variable,
 // and finally searches upward for go.work from dir.
 func effectiveGoWork(dir string, cmdEnv commandEnv, buildFlags []string) string {
+	return effectiveGoWorkWithSourceGo(dir, cmdEnv, buildFlags, sourceGoConfig{})
+}
+
+// effectiveGoWorkWithSourceGo extends effectiveGoWork by also consulting
+// sourceGo.GOWORK resolved from `go env -json` (which captures GOWORK persisted
+// in GOENV) whenever the process environment does not explicitly set GOWORK.
+func effectiveGoWorkWithSourceGo(dir string, cmdEnv commandEnv, buildFlags []string, sourceGo sourceGoConfig) string {
 	for _, f := range buildFlags {
 		if f == "-gowork=off" {
 			return "off"
@@ -53,6 +60,12 @@ func effectiveGoWork(dir string, cmdEnv commandEnv, buildFlags []string) string 
 	if gowork != "" && gowork != "auto" {
 		return gowork
 	}
+	if sourceGo.GOWORK == "off" {
+		return "off"
+	}
+	if sourceGo.GOWORK != "" && sourceGo.GOWORK != "auto" {
+		return sourceGo.GOWORK
+	}
 	if dir == "" {
 		dir = cmdEnv.dir
 	}
@@ -78,7 +91,11 @@ func effectiveGoWork(dir string, cmdEnv commandEnv, buildFlags []string) string 
 // into the hasher h, ensuring caches invalidate whenever the active workspace
 // file content changes.
 func recordEffectiveGoWork(h io.Writer, dir string, cmdEnv commandEnv, buildFlags []string, overlay map[string][]byte) {
-	work := effectiveGoWork(dir, cmdEnv, buildFlags)
+	recordEffectiveGoWorkWithSourceGo(h, dir, cmdEnv, buildFlags, sourceGoConfig{}, overlay)
+}
+
+func recordEffectiveGoWorkWithSourceGo(h io.Writer, dir string, cmdEnv commandEnv, buildFlags []string, sourceGo sourceGoConfig, overlay map[string][]byte) {
+	work := effectiveGoWorkWithSourceGo(dir, cmdEnv, buildFlags, sourceGo)
 	if work == "" {
 		fmt.Fprintf(h, "work=none\x00")
 		return

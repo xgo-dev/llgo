@@ -921,6 +921,7 @@ func buildInvocation(inv Invocation, plan *initialBuildPlan) (result []Package, 
 			buildConf:        conf,
 			crossCompile:     export,
 			commands:         commands,
+			sourceGo:         sourceGo,
 			goVersion:        sourcePatchGoVersion,
 			mode:             conf.Mode,
 			frontendOptions:  frontendOptions,
@@ -1027,7 +1028,7 @@ func buildInvocation(inv Invocation, plan *initialBuildPlan) (result []Package, 
 	}
 
 	preloadDeps := new(preloadDepTracker)
-	discovery := &context{sourceDigests: inputDigests, conf: cfg, buildConf: conf, prog: prog, crossCompile: export, commands: commands, goVersion: sourcePatchGoVersion, mode: conf.Mode, frontendOptions: frontendOptions, llvmVersion: cachedLLVMVersion, preloadDeps: preloadDeps, preloadScanCache: scanCache}
+	discovery := &context{sourceDigests: inputDigests, conf: cfg, buildConf: conf, prog: prog, crossCompile: export, commands: commands, sourceGo: sourceGo, goVersion: sourcePatchGoVersion, mode: conf.Mode, frontendOptions: frontendOptions, llvmVersion: cachedLLVMVersion, preloadDeps: preloadDeps, preloadScanCache: scanCache}
 	discovery.ensureCacheManager()
 	typeLoader := newFrontendTypeLoader(discovery, patterns)
 	prepareInitialTypeLoad := typeLoader != nil
@@ -1288,6 +1289,7 @@ func buildInvocation(inv Invocation, plan *initialBuildPlan) (result []Package, 
 	ctx := &context{sourceDigests: inputDigests, conf: cfg, progSSA: progSSA, prog: prog, dedup: dedup,
 		patches: patches, callerTracking: cl.NewCallerTracking(),
 		initial: initial, mode: mode,
+		sourceGo:         sourceGo,
 		fingerprinting:   make(map[string]bool),
 		pkgs:             map[*packages.Package]Package{},
 		pkgByID:          map[string]Package{},
@@ -2238,6 +2240,7 @@ type context struct {
 	// goVersion is the GOVERSION of the GOROOT whose standard library is being
 	// compiled. collectEnvInputs records it through sourceGoVersion; compiled
 	// programs report it through addDefaultRuntimeGlobals as runtime.Version().
+	sourceGo       sourceGoConfig
 	goVersion      string
 	defaultGODEBUG map[string]string // generated entry package ID -> effective defaults
 

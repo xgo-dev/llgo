@@ -24,8 +24,8 @@ type preloadFileHash struct {
 	Hash string
 }
 
-func resolvePreloadLocalRoot(dir string, cmdEnv commandEnv, buildFlags []string) string {
-	if work := effectiveGoWork(dir, cmdEnv, buildFlags); work != "" && work != "off" {
+func resolvePreloadLocalRoot(dir string, cmdEnv commandEnv, buildFlags []string, sourceGo sourceGoConfig) string {
+	if work := effectiveGoWorkWithSourceGo(dir, cmdEnv, buildFlags, sourceGo); work != "" && work != "off" {
 		if !filepath.IsAbs(work) && dir != "" {
 			work = filepath.Join(dir, work)
 		}

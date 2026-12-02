@@ -284,10 +284,12 @@ func cgoGoOverlay(cfg *packages.Config) (map[string]string, error) {
 	var file string
 	for i := 0; i < len(cfg.BuildFlags); i++ {
 		arg := cfg.BuildFlags[i]
-		if arg == "-overlay" && i+1 < len(cfg.BuildFlags) {
+		if (arg == "-overlay" || arg == "--overlay") && i+1 < len(cfg.BuildFlags) {
 			i++
 			file = cfg.BuildFlags[i]
 		} else if name, ok := strings.CutPrefix(arg, "-overlay="); ok {
+			file = name
+		} else if name, ok := strings.CutPrefix(arg, "--overlay="); ok {
 			file = name
 		}
 	}
@@ -308,9 +310,45 @@ func cgoGoOverlay(cfg *packages.Config) (map[string]string, error) {
 	if err := json.Unmarshal(b, &overlay); err != nil {
 		return nil, err
 	}
+	keys := make([]string, 0, len(overlay.Replace))
+	for logical := range overlay.Replace {
+		keys = append(keys, logical)
+	}
+	slices.Sort(keys)
 	replace := make(map[string]string, len(overlay.Replace))
-	for logical, backing := range overlay.Replace {
-		replace[resolve(logical)] = resolve(backing)
+	seen := make(map[string]string, len(overlay.Replace))
+	for _, logical := range keys {
+		if logical == "" {
+			return nil, fmt.Errorf("empty string key in overlay map")
+		}
+		norm := filepath.Clean(resolve(logical))
+		if prev, dup := seen[norm]; dup {
+			return nil, fmt.Errorf("duplicate paths %s and %s in overlay map", prev, logical)
+		}
+		seen[norm] = logical
+		backing := overlay.Replace[logical]
+		if backing == "" {
+			replace[norm] = ""
+		} else {
+			replace[norm] = filepath.Clean(resolve(backing))
+		}
+	}
+	normKeys := make([]string, 0, len(replace))
+	for norm := range replace {
+		normKeys = append(normKeys, norm)
+	}
+	slices.Sort(normKeys)
+	for i, k := range normKeys {
+		if replace[k] == "" {
+			continue
+		}
+		prefix := k + string(filepath.Separator)
+		for j := i + 1; j < len(normKeys); j++ {
+			if strings.HasPrefix(normKeys[j], prefix) {
+				return nil, fmt.Errorf("inconsistent file %s and child %s in overlay map", seen[k], seen[normKeys[j]])
+			}
+			break
+		}
 	}
 	return replace, nil
 }
