@@ -9,7 +9,7 @@
 #include <unistd.h>
 
 int llgo_bind_channel_address_wait(void);
-int llgo_channel_address_wait(uint32_t *notified);
+int llgo_channel_address_wait(uint32_t *notified, uint32_t expected);
 int llgo_channel_address_wake(uint32_t *notified);
 
 // Target only the armed test thread's next wait, an ordinary channel waiter.
@@ -115,9 +115,9 @@ int llgo_lifetime_cond_signal(pthread_cond_t *cond) {
     return result;
 }
 
-int llgo_lifetime_address_wait(uint32_t *notified) {
+int llgo_lifetime_address_wait(uint32_t *notified, uint32_t expected) {
     if (!armed) {
-        return llgo_channel_address_wait(notified);
+        return llgo_channel_address_wait(notified, expected);
     }
     // Exercise the retry logic before the armed waiter reaches its test park.
     static const int transient[] = {EINTR, ENOMEM, EFAULT};

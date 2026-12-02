@@ -39,8 +39,7 @@ const chanCacheLinePad = 128
 var chanSpinBudget struct {
 	_              [chanCacheLinePad]byte
 	maxSpinners    uint32
-	multiCPU       uint32
-	_              [chanCacheLinePad - 8]byte
+	_              [chanCacheLinePad - 4]byte
 	activeSpinners uint32
 	_              [chanCacheLinePad - 4]byte
 }
@@ -57,10 +56,6 @@ func chanDoneBucket(s *chanSignal) *uint32 {
 	h := uintptr(unsafe.Pointer(s))
 	h ^= h >> 16
 	return &chanDoneBuckets[(h>>6)&(chanDoneBucketCount-1)]
-}
-
-func chanIsMultiCPU() bool {
-	return atomic.Load(&chanSpinBudget.multiCPU) != 0
 }
 
 // TryAcquireSpinSlot reserves one slot from the shared core-bounded spin budget
@@ -88,9 +83,6 @@ func ReleaseSpinSlot() {
 func init() {
 	chanAddressWaitInit()
 	cpus := CPUCount()
-	if cpus > 1 {
-		atomic.Store(&chanSpinBudget.multiCPU, uint32(1))
-	}
 	// Cap extended spinners conservatively (up to 6 on >=12-core hosts) so
 	// spinning queue-head waiters never saturate cores or starve workers/GC.
 	maxSpin := cpus / 2

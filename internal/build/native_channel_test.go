@@ -39,10 +39,23 @@ func TestNativeChannelSignalLifetime(t *testing.T) {
 		patched := string(source)
 		for _, pair := range bindings {
 			binding := "C." + pair[0]
-			if strings.Count(patched, binding) != 1 {
-				t.Fatalf("expected one binding for %s in %s", binding, file)
+			lines := strings.Split(patched, "\n")
+			matches := 0
+			for i, line := range lines {
+				trimmed := strings.TrimSuffix(line, "\r")
+				if strings.HasSuffix(trimmed, " "+binding) {
+					suffix := ""
+					if strings.HasSuffix(line, "\r") {
+						suffix = "\r"
+					}
+					lines[i] = strings.TrimSuffix(trimmed, binding) + "C." + pair[1] + suffix
+					matches++
+				}
 			}
-			patched = strings.Replace(patched, binding, "C."+pair[1], 1)
+			if matches != 1 {
+				t.Fatalf("expected one binding for %s in %s (got %d)", binding, file, matches)
+			}
+			patched = strings.Join(lines, "\n")
 		}
 		overlay[file] = []byte(patched)
 	}
