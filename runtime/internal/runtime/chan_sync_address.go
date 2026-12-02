@@ -178,12 +178,11 @@ func (s *chanSignal) waitFastDone() {
 
 // parkFast waits for readyFast without any mutex lock/unlock/init/destroy.
 //
-// spinCooldown is goroutine-private and follows a reused waiter across channel
-// operations. A fresh singleChanWaiter or selectCache starts with zero cooldown.
-// The shared spin budget bounds concurrent extended spins. The cooldown packs
-// exponential-backoff state into one uint32:
+// spinCooldown packs exponential-backoff state into one lock-free uint32
+// (per-channel for single-channel waits, per-selectCache for Select):
 //   - 0: hot — extended spinning allowed for queue-head waiters when a spare
-//     spinner slot is available.
+//     spinner slot is available (not written while already 0; cleared back to 0
+//     on a spin hit after a prior cold backoff).
 //   - (step << 16) | rem: cold — skip extended spin while rem > 0, decrementing
 //     rem on each sleep; when rem reaches 0, re-probe extended spin and either
 //     reset to 0 on hit or double step (2 -> 4 -> 8 -> 16 -> 32 -> 64) on miss.
@@ -209,8 +208,8 @@ func (s *chanSignal) parkFast(spinCooldown *uint32, isHead bool) {
 	}
 	for i := 0; i < firstLimit; i++ {
 		if st := atomic.Load(&s.notified); st >= sigWaking {
-			if spinCooldown != nil && *spinCooldown != 0 {
-				*spinCooldown = 0
+			if spinCooldown != nil && atomic.Load(spinCooldown) != 0 {
+				atomic.Store(spinCooldown, uint32(0))
 			}
 			if st != sigDone {
 				s.waitFastDone()
@@ -222,7 +221,7 @@ func (s *chanSignal) parkFast(spinCooldown *uint32, isHead bool) {
 	didExtend := false
 	var cd uint32
 	if spinCooldown != nil {
-		cd = *spinCooldown
+		cd = atomic.Load(spinCooldown)
 	}
 	if isHead && chanSignalSpinLimit > firstLimit && (cd&0xffff) == 0 {
 		if TryAcquireSpinSlot() {
@@ -231,7 +230,7 @@ func (s *chanSignal) parkFast(spinCooldown *uint32, isHead bool) {
 				if st := atomic.Load(&s.notified); st >= sigWaking {
 					ReleaseSpinSlot()
 					if spinCooldown != nil && cd != 0 {
-						*spinCooldown = 0
+						atomic.Store(spinCooldown, uint32(0))
 					}
 					if st != sigDone {
 						s.waitFastDone()
@@ -251,9 +250,9 @@ func (s *chanSignal) parkFast(spinCooldown *uint32, isHead bool) {
 			} else if step < 64 {
 				step <<= 1
 			}
-			*spinCooldown = (step << 16) | step
+			atomic.Store(spinCooldown, (step<<16)|step)
 		} else if rem := cd & 0xffff; rem > 0 {
-			*spinCooldown = (cd & 0xffff0000) | (rem - 1)
+			atomic.CompareAndExchange(spinCooldown, cd, (cd&0xffff0000)|(rem-1))
 		}
 	}
 	TracebackWaiting(true)
