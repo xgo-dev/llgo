@@ -127,7 +127,7 @@ jobs:
             windows_arch: arm64
             host_go_arch: arm64
             # Cold native toolchain and cache cleanup can exceed an hour.
-            job_timeout: 90
+            job_timeout: 75
           - os: windows-11-arm
             llvm: 22
             windows_abi: mingw
@@ -138,8 +138,6 @@ jobs:
             windows_abi: msvc
             windows_arch: "386"
             host_go_arch: x64
-            # Cold installations can exhaust 60 minutes before the GDB tests start.
-            job_timeout: 90
           - os: windows-2022
             llvm: 22
             windows_abi: mingw
@@ -448,7 +446,7 @@ jobs:
           LLGO_SIMD_ARTIFACT_DIR: ${{ runner.temp }}/llgo-simd-matrix
         run: |
           (cd runtime && go test -count=1 -timeout=2m ./internal/runtime/math)
-          go test -v -count=1 -timeout=2m ./test/simd/... ./test/std/simd
+          go test -count=1 -timeout=2m ./test/simd/... ./test/std/simd
           bash dev/test_native_simd.sh
 
       - name: Upload failed native SIMD executables

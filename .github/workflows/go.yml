@@ -34,7 +34,7 @@ jobs:
       contents: read
       id-token: write
     name: test (${{ matrix.os }}${{ matrix.windows_abi && format(', {0}', matrix.windows_abi) || '' }}, LLVM ${{ matrix.llvm }}, Go current)
-    # macOS coverage alone has taken 83 minutes; Windows has taken 56 minutes.
+    # macOS coverage alone can take 52 minutes; Windows has taken 56 minutes.
     # Allow setup, emulator tests, and coverage upload to finish as well.
     # Individual Go test packages retain their existing timeout limits.
     # Native PCLN integration can relink each fixture; retain room for the

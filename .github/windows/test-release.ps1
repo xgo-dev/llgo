@@ -19,7 +19,7 @@ if ($checksumLine -ne "$actual  $($archive.Name)") { throw 'The Windows ZIP chec
 # A different location, including Unicode and spaces, makes build-tree dependencies
 # and accidentally unquoted paths observable before an archive can be published.
 $releaseRoot = Join-Path $env:RUNNER_TEMP "extracted ZIP 空格 llgo-$GoArch-$Profile"
-Remove-ReleaseTestDirectory $releaseRoot
+if (Test-Path $releaseRoot) { Remove-Item -LiteralPath $releaseRoot -Recurse -Force }
 Expand-Archive -LiteralPath $archive.FullName -DestinationPath $releaseRoot
 & python (Join-Path $PSScriptRoot 'release_zip.py') verify $archive.FullName $releaseRoot
 if ($LASTEXITCODE -ne 0) { throw 'The extracted Windows ZIP is incomplete or has invalid directory records' }
@@ -202,5 +202,5 @@ func main() {
   }
   if (Test-Path variable:savedLocalAppData) { $env:LOCALAPPDATA = $savedLocalAppData }
   Pop-Location
-  Remove-ReleaseTestDirectory $work
+  Remove-Item -LiteralPath $work -Recurse -Force
 }

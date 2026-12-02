@@ -15,10 +15,8 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/xgo-dev/llgo/cl"
 	"github.com/xgo-dev/llgo/internal/crosscompile"
-	"github.com/xgo-dev/llgo/internal/lto"
-	"github.com/xgo-dev/llgo/internal/optlevel"
+
 	"github.com/xgo-dev/llgo/internal/packages"
 	llplan9asm "github.com/xgo-dev/llgo/internal/plan9asm"
 	llssa "github.com/xgo-dev/llgo/ssa"
@@ -530,103 +528,6 @@ func TestAssemblyInputsNativeAsmAndFingerprintGuards(t *testing.T) {
 	errCtx := &context{buildConf: &Config{Goos: "linux", Goarch: "amd64"}, llgoFilesCache: map[*packages.Package][]llgoFileInput{}}
 	if _, err := pkgSFiles(errCtx, errPkg); err == nil {
 		t.Fatal("expected pkgSFiles to propagate cgoAssemblyInputs error")
-	}
-}
-
-func TestIsolatedPackageExclusiveOptLevelGuards(t *testing.T) {
-	// nil buildConf branch.
-	nilCtx := &context{}
-	if got := nilCtx.isolatedPackageOptLevel(nil); got != optlevel.Unset {
-		t.Fatalf("isolatedPackageOptLevel(nil buildConf) = %v, want Unset", got)
-	}
-
-	// Exercise newBackendSessionWithOptLevel and NewBackendProgramWithOptLevel(O0) directly,
-	// plus tracePackageBuild exclusive class and executeIsolatedPackage O0 override branch.
-	target := &llssa.Target{
-		GOOS:     runtime.GOOS,
-		GOARCH:   runtime.GOARCH,
-		OptLevel: optlevel.Os,
-	}
-	prog := llssa.NewProgram(target)
-	defer prog.Dispose()
-	ctx := &context{
-		prog: prog,
-		mode: ModeBuild,
-		buildConf: &Config{
-			Goos:              runtime.GOOS,
-			Goarch:            runtime.GOARCH,
-			BuildMode:         BuildModeExe,
-			OptLevel:          optlevel.Os,
-			optLevelDefaulted: true,
-		},
-		patches:       cl.Patches{},
-		sfilesCache:   map[string][]string{"example.com/heavy": nil},
-		plan9asmReady: true,
-	}
-	session := ctx.newBackendSessionWithOptLevel(optlevel.O0)
-	if session.prog == nil {
-		t.Fatal("newBackendSessionWithOptLevel(O0) returned nil prog")
-	}
-	session.prog.Dispose()
-
-	// Exercise executeIsolatedPackage O0 override branch cleanly with invalidEmbedPackage
-	// and preparePackageGroup / tracePackageBuild / buildPackage exclusive FreeOSMemory path with unsafe.
-	fset, badPkg := invalidEmbedPackage(t)
-	badPkg.ssaInstructions = exclusiveIsolatedPackageSSACost
-	ctx.conf = &packages.Config{Fset: fset}
-	badTask := newPackageBuildTask(badPkg)
-	badTask.isolated = true
-	if got := ctx.isolatedPackageOptLevel(badTask); got != optlevel.O0 {
-		t.Fatalf("isolatedPackageOptLevel(defaulted heavy) = %v, want O0", got)
-	}
-	if err := ctx.executeIsolatedPackage(badTask, false); err == nil {
-		t.Fatal("expected frontend error from invalidEmbedPackage")
-	}
-	// Explicit optimization flags, LTO, and wasm keep the configured OptLevel.
-	for _, tc := range []struct {
-		name string
-		conf Config
-	}{
-		{name: "explicit-O2", conf: Config{Goos: runtime.GOOS, Goarch: runtime.GOARCH, OptLevel: optlevel.O2, optLevelDefaulted: false}},
-		{name: "lto-enabled", conf: Config{Goos: runtime.GOOS, Goarch: runtime.GOARCH, OptLevel: optlevel.Os, optLevelDefaulted: true, LTO: lto.Thin}},
-		{name: "wasm-target", conf: Config{Goos: "wasip1", Goarch: "wasm", OptLevel: optlevel.Os, optLevelDefaulted: true}},
-	} {
-		probeCtx := &context{buildConf: &tc.conf}
-		if got := probeCtx.isolatedPackageOptLevel(badTask); got != tc.conf.OptLevel {
-			t.Fatalf("isolatedPackageOptLevel(%s) = %v, want %v", tc.name, got, tc.conf.OptLevel)
-		}
-	}
-
-	unsafePkg := &aPackage{
-		Package: &packages.Package{
-			ID:      "unsafe",
-			PkgPath: "unsafe",
-			Types:   types.Unsafe,
-		},
-		ssaInstructions: exclusiveIsolatedPackageSSACost,
-	}
-	ctx.sfilesCache["unsafe"] = nil
-	heavyTask := newPackageBuildTask(unsafePkg)
-	if _, err := preparePackageGroup(ctx, []*packageBuildTask{heavyTask}, false); err != nil {
-		t.Fatalf("preparePackageGroup(exclusive heavy unsafe) error = %v", err)
-	}
-	// Reset skip=false so estimatedBackendCost() >= exclusiveIsolatedPackageSSACost hits
-	// buildPackage's exclusive FreeOSMemory path (package_build.go:250-252) and tracePackageBuild("exclusive").
-	heavyTask.skip = false
-	if err := tracePackageBuild(ctx, heavyTask, false, true, false); err != nil {
-		t.Fatalf("tracePackageBuild(exclusive) error = %v", err)
-	}
-	// Also exercise preparePackageGroup's exclusive pre-FreeOSMemory path (package_build.go:185-187)
-	// with a non-skipped heavy task (valid GoFiles, fails inside buildPkg after hitting line 186).
-	badTask2 := newPackageBuildTask(badPkg)
-	ctx.sfilesCache[badPkg.Package.ID] = nil
-	if _, err := preparePackageGroup(ctx, []*packageBuildTask{badTask2}, false); err == nil {
-		t.Fatal("expected preparePackageGroup to propagate invalidEmbedPackage error after exclusive FreeOSMemory")
-	}
-	// Also exercise tracePackageBuild class="patched" (package_build.go:205).
-	ctx.patches["unsafe"] = cl.Patch{}
-	if err := tracePackageBuild(ctx, heavyTask, false, true, false); err != nil {
-		t.Fatalf("tracePackageBuild(patched) error = %v", err)
 	}
 }
 

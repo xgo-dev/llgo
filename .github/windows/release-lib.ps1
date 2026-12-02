@@ -6,27 +6,6 @@ function Get-ReleaseTemporaryRoot {
   return [IO.Path]::GetTempPath()
 }
 
-# Child processes and antivirus scanners may briefly hold a file in a Windows
-# smoke-test directory after the executable has exited.
-function Remove-ReleaseTestDirectory {
-  param([Parameter(Mandatory)][string]$Path)
-  for ($attempt = 0; $attempt -lt 6; $attempt++) {
-    if (-not (Test-Path -LiteralPath $Path)) { return }
-    try {
-      Remove-Item -LiteralPath $Path -Recurse -Force -ErrorAction Stop
-      return
-    } catch [IO.IOException], [UnauthorizedAccessException] {
-      $code = $_.Exception.GetBaseException().HResult -band 0xffff
-      # Access denied, sharing/lock violation, or directory not empty.
-      if ($attempt -eq 5 -or $code -notin 5, 32, 33, 145) { throw }
-      Start-Sleep -Milliseconds (100 -shl $attempt)
-    } catch [System.Management.Automation.ItemNotFoundException] {
-      if (Test-Path -LiteralPath $Path) { throw }
-      return
-    }
-  }
-}
-
 function Get-ReleaseSystemDirectory {
   param([string]$GoArch)
   $folder = if ($GoArch -eq '386' -and [Environment]::Is64BitOperatingSystem) { 'SysWOW64' } else { 'System32' }
