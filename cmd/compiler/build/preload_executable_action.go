@@ -209,7 +209,7 @@ func preloadExecutableEligible(inv Invocation, conf *Config, cmdEnv commandEnv, 
 	if !cacheEnabled() || !useInMemoryNativeCodegenConf(conf) || conf.CheckLLFiles || conf.ForceRebuild {
 		return false
 	}
-	if !isEnvOn(llgoEscapeCache, true) || conf.frontendSourceOnly {
+	if !isEnvOn(llgoEscapeCache, true) {
 		return false
 	}
 	if conf.ModuleHook != nil || conf.TestPythonPackage != nil || conf.Coverage != nil ||
@@ -265,6 +265,7 @@ func preLoadExecutableKey(c *context, cfg *packages.Config, sourceGo sourceGoCon
 		sourceGo.GOEXPERIMENT,
 		sourceGo.GOFLAGS,
 		sourceGo.GOWORK,
+		sourceGo.GO111MODULE,
 		sourceGo.CGO_ENABLED,
 		sourceGo.CGO_CFLAGS,
 		sourceGo.CGO_CPPFLAGS,
@@ -446,12 +447,25 @@ func recordModuleAndWorkspaceContext(h io.Writer, dir string, cmdEnv commandEnv,
 	return ok
 }
 
+func effectiveGo111Module(cmdEnv commandEnv, sourceGo sourceGoConfig) string {
+	if v := commandEnvLookup(cmdEnv, "GO111MODULE"); v != "" {
+		return v
+	}
+	return sourceGo.GO111MODULE
+}
+
 func resolveModuleAndWorkspaceContext(h io.Writer, dir string, cmdEnv commandEnv, filteredFlags, buildFlags []string, sourceGo sourceGoConfig, overlay map[string][]byte) ([]localModProvider, bool) {
 	if dir == "" {
 		dir = cmdEnv.dir
 	}
 	if dir == "" {
 		dir, _ = os.Getwd()
+	}
+	go111mod := effectiveGo111Module(cmdEnv, sourceGo)
+	if go111mod == "off" {
+		// Bypass preload caches in GOPATH mode where multi-entry GOPATH
+		// shadowing can change import resolution without touching go.mod.
+		return nil, false
 	}
 	modFile := effectiveModFileFlag(dir, cmdEnv, filteredFlags)
 	if modFile != "" && !strings.HasSuffix(modFile, ".mod") {
@@ -494,6 +508,9 @@ func resolveModuleAndWorkspaceContext(h io.Writer, dir string, cmdEnv commandEnv
 		return recordGoWorkMemberModules(h, workClean, overlay)
 	} else if effectiveGoMod != "" {
 		return checkEffectiveGoModNoOverlapWithProviders(h, modRootDir, effectiveGoMod, overlay)
+	} else if go111mod == "auto" {
+		// GO111MODULE=auto with no go.mod or go.work runs in GOPATH mode.
+		return nil, false
 	}
 	return nil, true
 }
@@ -757,10 +774,16 @@ func checkEffectiveGoModNoOverlapWithProviders(h io.Writer, modRootDir, modFileP
 
 // hasLocalProviderOverlapWithLoadedPackages checks whether any active local
 // module provider (main module, go.work use member, or local replace target)
-// has a prefix-overlapping module path with any module actually loaded in the
-// package graph (such as a transitive dependency in go 1.16 mode not listed in
-// the main go.mod). Adding a package in the local tree can otherwise introduce
-// an ambiguous import without touching any go.mod file.
+// can overlap with any package loaded in the graph:
+//   - a module package whose module path has a prefix overlap with a different
+//     local provider (e.g. a transitive dependency in go 1.16 mode not listed
+//     in the main go.mod), or
+//   - a standard library package (p.Module == nil) whose PkgPath falls within
+//     an active local provider's module path (e.g. `module text` importing
+//     stdlib `text/scanner`).
+//
+// In both cases, adding a package in the local tree can introduce an ambiguous
+// import without modifying any go.mod file.
 func hasLocalProviderOverlapWithLoadedPackages(providers []localModProvider, roots []*packages.Package) bool {
 	if len(providers) == 0 || len(roots) == 0 {
 		return false
@@ -773,20 +796,33 @@ func hasLocalProviderOverlapWithLoadedPackages(providers []localModProvider, roo
 			return false
 		}
 		seenPkgs[p] = true
-		if p.Module == nil || p.Module.Path == "" {
+		if p.Module != nil && p.Module.Path != "" {
+			pm := p.Module.Path
+			if !seenPkgMod[pm] {
+				seenPkgMod[pm] = true
+				for _, prov := range providers {
+					a := prov.modPath
+					if a == "" || a == pm {
+						continue
+					}
+					if strings.HasPrefix(pm, a+"/") || strings.HasPrefix(a, pm+"/") {
+						overlap = true
+						return false
+					}
+				}
+			}
 			return true
 		}
-		pm := p.Module.Path
-		if seenPkgMod[pm] {
+		pkgPath := p.PkgPath
+		if pkgPath == "" {
 			return true
 		}
-		seenPkgMod[pm] = true
 		for _, prov := range providers {
 			a := prov.modPath
-			if a == "" || a == pm {
+			if a == "" {
 				continue
 			}
-			if strings.HasPrefix(pm, a+"/") || strings.HasPrefix(a, pm+"/") {
+			if pkgPath == a || strings.HasPrefix(pkgPath, a+"/") {
 				overlap = true
 				return false
 			}

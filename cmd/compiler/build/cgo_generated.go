@@ -338,16 +338,19 @@ func cgoGoOverlay(cfg *packages.Config) (map[string]string, error) {
 		normKeys = append(normKeys, norm)
 	}
 	slices.Sort(normKeys)
-	for i, k := range normKeys {
+	for _, k := range normKeys {
 		if replace[k] == "" {
 			continue
 		}
-		prefix := k + string(filepath.Separator)
-		for j := i + 1; j < len(normKeys); j++ {
-			if strings.HasPrefix(normKeys[j], prefix) {
-				return nil, fmt.Errorf("inconsistent file %s and child %s in overlay map", seen[k], seen[normKeys[j]])
+		for parent := filepath.Dir(k); parent != k; {
+			if backing, exists := replace[parent]; exists && backing != "" {
+				return nil, fmt.Errorf("inconsistent files %s and %s in overlay map", seen[parent], seen[k])
 			}
-			break
+			next := filepath.Dir(parent)
+			if next == parent {
+				break
+			}
+			parent = next
 		}
 	}
 	return replace, nil

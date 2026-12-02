@@ -22,6 +22,7 @@ type sourceGoConfig struct {
 	GOEXPERIMENT string
 	GOFLAGS      string
 	GOWORK       string
+	GO111MODULE  string
 	CGO_ENABLED  string
 	CGO_CFLAGS   string
 	CGO_CPPFLAGS string
@@ -35,7 +36,7 @@ type cachedSourceGoConfig struct {
 	ToolTags []string
 }
 
-const sourceGoConfigCacheVersion = 3
+const sourceGoConfigCacheVersion = 4
 
 func findUpwardFileStat(dir, filename string) string {
 	if dir == "" {
@@ -149,7 +150,7 @@ func resolveSourceGoConfig(commands commandEnv, experiment string, buildFlags ..
 		}
 	}
 	var cfg sourceGoConfig
-	cmd := commands.configure(exec.Command("go", "env", "-json", "GOROOT", "GOVERSION", "GOEXPERIMENT", "GOFLAGS", "GOWORK", "CGO_ENABLED", "CGO_CFLAGS", "CGO_CPPFLAGS", "CGO_CXXFLAGS"))
+	cmd := commands.configure(exec.Command("go", "env", "-json", "GOROOT", "GOVERSION", "GOEXPERIMENT", "GOFLAGS", "GOWORK", "GO111MODULE", "CGO_ENABLED", "CGO_CFLAGS", "CGO_CPPFLAGS", "CGO_CXXFLAGS"))
 	output, err := cmd.Output()
 	if err != nil {
 		return cfg, sourceGoConfigError("resolve Go source configuration", err)

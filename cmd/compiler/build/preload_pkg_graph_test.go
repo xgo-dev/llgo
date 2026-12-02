@@ -2895,3 +2895,296 @@ func TestPreLoadUserOverlayDuplicateNormalizedPathsAAndB(t *testing.T) {
 		})
 	}
 }
+
+func TestPreLoadGoPathMultiDirShadowingBypassesAAndB(t *testing.T) {
+	if runtime.GOOS != "darwin" {
+		t.Skip("Darwin native executable pre-load cache")
+	}
+
+	for _, arm := range []struct {
+		name    string
+		bypassA bool
+	}{
+		{name: "A+B", bypassA: false},
+		{name: "B-only", bypassA: true},
+	} {
+		t.Run(arm.name, func(t *testing.T) {
+			_, _, preloadExeHits := isolatePreloadTestEnv(t)
+
+			root := t.TempDir()
+			first := filepath.Join(root, "first")
+			second := filepath.Join(root, "second")
+			appDir := filepath.Join(first, "src", "app")
+			secondDepDir := filepath.Join(second, "src", "dep")
+			for _, d := range []string{appDir, secondDepDir} {
+				if err := os.MkdirAll(d, 0o755); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			writeFile(t, filepath.Join(secondDepDir, "dep.go"), "package dep\n\nconst Value = \"old\"\n")
+			writeFile(t, filepath.Join(appDir, "main.go"), `package main
+
+import "dep"
+
+func main() {
+	print(dep.Value)
+}
+`)
+
+			t.Setenv("GO111MODULE", "off")
+			t.Setenv("GOWORK", "off")
+			t.Setenv("GOPATH", first+string(os.PathListSeparator)+second)
+
+			appHits, _ := installPkgGraphHitCounter(t)
+			out := filepath.Join(t.TempDir(), "appbin")
+
+			conf1 := NewDefaultConf(ModeBuild)
+			conf1.OutFile = out
+			if _, err := Build(Invocation{Args: []string{"."}, Dir: appDir, Config: conf1, artifactOnly: true}); err != nil {
+				t.Fatalf("build 1 failed: %v", err)
+			}
+			runAndCheckOutput(t, out, "build1", "old")
+
+			// Add higher-priority shadowing package in first/src/dep.
+			firstDepDir := filepath.Join(first, "src", "dep")
+			if err := os.MkdirAll(firstDepDir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			writeFile(t, filepath.Join(firstDepDir, "dep.go"), "package dep\n\nconst Value = \"new\"\n")
+			if arm.bypassA {
+				_ = os.Remove(out)
+			}
+			preloadExeHits.Store(0)
+			appHits.Store(0)
+
+			conf2 := NewDefaultConf(ModeBuild)
+			conf2.OutFile = out
+			if _, err := Build(Invocation{Args: []string{"."}, Dir: appDir, Config: conf2, artifactOnly: true}); err != nil {
+				t.Fatalf("%s: build 2 failed: %v", arm.name, err)
+			}
+			runAndCheckOutput(t, out, "build2", "new")
+			if preloadExeHits.Load() != 0 || appHits.Load() != 0 {
+				t.Fatalf("%s: expected zero preload/pkggraph hits in GOPATH mode, got exe=%d app=%d",
+					arm.name, preloadExeHits.Load(), appHits.Load())
+			}
+
+			outForce := filepath.Join(t.TempDir(), "appbin-force")
+			confForce := NewDefaultConf(ModeBuild)
+			confForce.OutFile = outForce
+			confForce.ForceRebuild = true
+			if _, err := Build(Invocation{Args: []string{"."}, Dir: appDir, Config: confForce, artifactOnly: true}); err != nil {
+				t.Fatalf("%s: -a build failed: %v", arm.name, err)
+			}
+			runAndCheckOutput(t, outForce, "force", "new")
+		})
+	}
+}
+
+func TestPreLoadLocalModuleOverlapsStdlibPackageAmbiguousImportAAndB(t *testing.T) {
+	if runtime.GOOS != "darwin" {
+		t.Skip("Darwin native executable pre-load cache")
+	}
+
+	for _, arm := range []struct {
+		name    string
+		bypassA bool
+	}{
+		{name: "A+B", bypassA: false},
+		{name: "B-only", bypassA: true},
+	} {
+		t.Run(arm.name, func(t *testing.T) {
+			_, _, preloadExeHits := isolatePreloadTestEnv(t)
+			t.Setenv("GOWORK", "off")
+
+			dir := t.TempDir()
+			writeFile(t, filepath.Join(dir, "go.mod"), "module text\n\ngo 1.24\n")
+			writeFile(t, filepath.Join(dir, "main.go"), `package main
+
+import (
+	"strings"
+	"text/scanner"
+)
+
+func main() {
+	var s scanner.Scanner
+	s.Init(strings.NewReader("42"))
+	s.Scan()
+	print(s.TokenText())
+}
+`)
+
+			appHits, _ := installPkgGraphHitCounter(t)
+			out := filepath.Join(t.TempDir(), "appbin")
+
+			conf1 := NewDefaultConf(ModeBuild)
+			conf1.OutFile = out
+			if _, err := Build(Invocation{Args: []string{"."}, Dir: dir, Config: conf1, artifactOnly: true}); err != nil {
+				t.Fatalf("build 1 failed: %v", err)
+			}
+			runAndCheckOutput(t, out, "build1", "42")
+
+			// Create local scanner/local.go colliding with stdlib text/scanner.
+			if err := os.MkdirAll(filepath.Join(dir, "scanner"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			writeFile(t, filepath.Join(dir, "scanner", "local.go"), "package scanner\n")
+			if arm.bypassA {
+				_ = os.Remove(out)
+			}
+			preloadExeHits.Store(0)
+			appHits.Store(0)
+
+			conf2 := NewDefaultConf(ModeBuild)
+			conf2.OutFile = out
+			if _, err2 := Build(Invocation{Args: []string{"."}, Dir: dir, Config: conf2, artifactOnly: true}); err2 == nil {
+				t.Fatalf("%s: expected ambiguous import error when module text adds local scanner package (exe=%d app=%d)",
+					arm.name, preloadExeHits.Load(), appHits.Load())
+			}
+			if preloadExeHits.Load() != 0 || appHits.Load() != 0 {
+				t.Fatalf("%s: expected zero preload/pkggraph hits, got exe=%d app=%d",
+					arm.name, preloadExeHits.Load(), appHits.Load())
+			}
+
+			confForce := NewDefaultConf(ModeBuild)
+			confForce.OutFile = filepath.Join(t.TempDir(), "appbin-force")
+			confForce.ForceRebuild = true
+			if _, forceErr := Build(Invocation{Args: []string{"."}, Dir: dir, Config: confForce, artifactOnly: true}); forceErr == nil {
+				t.Fatalf("%s: expected -a to fail with ambiguous import", arm.name)
+			}
+		})
+	}
+}
+
+func TestPreLoadOverlayFileChildDeleteAndNonAdjacentConflictAAndB(t *testing.T) {
+	if runtime.GOOS != "darwin" {
+		t.Skip("Darwin native executable pre-load cache")
+	}
+
+	// Unit checks on cgoGoOverlay matching Go's cmd/go/internal/fsys semantics.
+	unitDir := t.TempDir()
+	unitBacking := filepath.Join(unitDir, "backing.txt")
+	writeFile(t, unitBacking, "ok\n")
+	writeOv := func(name string, m map[string]string) string {
+		b, err := json.Marshal(struct{ Replace map[string]string }{Replace: m})
+		if err != nil {
+			t.Fatal(err)
+		}
+		p := filepath.Join(unitDir, name)
+		writeFile(t, p, string(b))
+		return p
+	}
+	// 1. Parent mapped to file + child mapped to "" (deleted) is valid in Go.
+	ovDeleteChild := writeOv("delete-child.json", map[string]string{
+		"a":       unitBacking,
+		"a/child": "",
+	})
+	if _, err := cgoGoOverlay(&packages.Config{Dir: unitDir, BuildFlags: []string{"-overlay=" + ovDeleteChild}}); err != nil {
+		t.Fatalf("expected parent file + deleted child overlay to succeed, got: %v", err)
+	}
+	// 2. Deleted parent + child file is also valid in Go.
+	ovDeleteParent := writeOv("delete-parent.json", map[string]string{
+		"a":       "",
+		"a/child": unitBacking,
+	})
+	if _, err := cgoGoOverlay(&packages.Config{Dir: unitDir, BuildFlags: []string{"-overlay=" + ovDeleteParent}}); err != nil {
+		t.Fatalf("expected deleted parent + child file overlay to succeed, got: %v", err)
+	}
+	// 3. Non-adjacent sort conflict: a-other sorts between a and a/child, yet a and a/child still conflict.
+	ovNonAdj := writeOv("non-adjacent.json", map[string]string{
+		"a":       unitBacking,
+		"a-other": unitBacking,
+		"a/child": unitBacking,
+	})
+	if _, err := cgoGoOverlay(&packages.Config{Dir: unitDir, BuildFlags: []string{"-overlay=" + ovNonAdj}}); err == nil || !strings.Contains(err.Error(), "inconsistent files") {
+		t.Fatalf("expected inconsistent files error with non-adjacent a-other entry, got: %v", err)
+	}
+
+	// End-to-end cgo build verifying both valid delete-child overlay and invalid non-adjacent conflict.
+	for _, arm := range []struct {
+		name    string
+		bypassA bool
+	}{
+		{name: "A+B", bypassA: false},
+		{name: "B-only", bypassA: true},
+	} {
+		t.Run(arm.name, func(t *testing.T) {
+			_, _, preloadExeHits := isolatePreloadTestEnv(t)
+			t.Setenv("GOWORK", "off")
+
+			dir := t.TempDir()
+			writeFile(t, filepath.Join(dir, "go.mod"), "module example.org/cgoov\n\ngo 1.24\n")
+			writeFile(t, filepath.Join(dir, "main.go"), `package main
+
+/*
+static int answer(void) { return 42; }
+*/
+import "C"
+
+func main() {
+	print(int(C.answer()))
+}
+`)
+			backing := filepath.Join(dir, "backing.txt")
+			writeFile(t, backing, "ok\n")
+			ovJSONPath := filepath.Join(dir, "overlay.json")
+			writeOverlay := func(m map[string]string) {
+				b, err := json.Marshal(struct{ Replace map[string]string }{Replace: m})
+				if err != nil {
+					t.Fatal(err)
+				}
+				writeFile(t, ovJSONPath, string(b))
+			}
+
+			// Valid cgo build with parent file + deleted child.
+			writeOverlay(map[string]string{
+				"a":       backing,
+				"a/child": "",
+			})
+
+			appHits, _ := installPkgGraphHitCounter(t)
+			out := filepath.Join(t.TempDir(), "appbin")
+			buildFlags := []string{"-overlay=" + ovJSONPath}
+
+			conf1 := NewDefaultConf(ModeBuild)
+			conf1.OutFile = out
+			conf1.GoBuildFlags = buildFlags
+			if _, err := Build(Invocation{Args: []string{"."}, Dir: dir, Config: conf1, artifactOnly: true}); err != nil {
+				t.Fatalf("%s: expected valid cgo build with deleted child overlay to succeed, got: %v", arm.name, err)
+			}
+			runAndCheckOutput(t, out, "delete-child", "42")
+
+			// Replace overlay with non-adjacent file conflict (a, a-other, a/child all non-deleted).
+			writeOverlay(map[string]string{
+				"a":       backing,
+				"a-other": backing,
+				"a/child": backing,
+			})
+			if arm.bypassA {
+				_ = os.Remove(out)
+			}
+			preloadExeHits.Store(0)
+			appHits.Store(0)
+
+			conf2 := NewDefaultConf(ModeBuild)
+			conf2.OutFile = out
+			conf2.GoBuildFlags = buildFlags
+			if _, err2 := Build(Invocation{Args: []string{"."}, Dir: dir, Config: conf2, artifactOnly: true}); err2 == nil {
+				t.Fatalf("%s: expected inconsistent overlay conflict error (exe=%d app=%d)",
+					arm.name, preloadExeHits.Load(), appHits.Load())
+			}
+			if preloadExeHits.Load() != 0 || appHits.Load() != 0 {
+				t.Fatalf("%s: expected zero preload/pkggraph hits on inconsistent overlay, got exe=%d app=%d",
+					arm.name, preloadExeHits.Load(), appHits.Load())
+			}
+
+			confForce := NewDefaultConf(ModeBuild)
+			confForce.OutFile = filepath.Join(t.TempDir(), "appbin-force")
+			confForce.GoBuildFlags = buildFlags
+			confForce.ForceRebuild = true
+			if _, forceErr := Build(Invocation{Args: []string{"."}, Dir: dir, Config: confForce, artifactOnly: true}); forceErr == nil {
+				t.Fatalf("%s: expected -a to fail on inconsistent overlay", arm.name)
+			}
+		})
+	}
+}

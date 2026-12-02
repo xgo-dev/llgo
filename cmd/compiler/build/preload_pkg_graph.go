@@ -124,8 +124,8 @@ func preloadPkgGraphKey(prefix string, conf *Config, cfg *packages.Config, dedup
 	} {
 		fmt.Fprintf(h, "%s=%s\x00", name, commandEnvLookup(cmdEnv, name))
 	}
-	fmt.Fprintf(h, "sg=%s\x00%s\x00%s\x00%s\x00%s\x00%s\x00%v\x00",
-		sourceGo.GOROOT, sourceGo.GOVERSION, sourceGo.GOEXPERIMENT, sourceGo.GOFLAGS, sourceGo.GOWORK, sourceGo.CGO_ENABLED, sourceGo.toolTags)
+	fmt.Fprintf(h, "sg=%s\x00%s\x00%s\x00%s\x00%s\x00%s\x00%s\x00%v\x00",
+		sourceGo.GOROOT, sourceGo.GOVERSION, sourceGo.GOEXPERIMENT, sourceGo.GOFLAGS, sourceGo.GOWORK, sourceGo.GO111MODULE, sourceGo.CGO_ENABLED, sourceGo.toolTags)
 
 	if conf != nil && len(conf.SourceOverlay) > 0 {
 		keys := make([]string, 0, len(conf.SourceOverlay))
