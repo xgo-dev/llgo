@@ -150,6 +150,9 @@ func (c *context) collectCommonInputs(m *manifestBuilder) {
 	// This decision changes cached LLVM call-site attributes, including when
 	// driven by environment or external-linker flags used only at final link.
 	m.common.DispatchInlineBudget = c.dispatchInlineBudgetEnabled()
+	// A default build may cache an unoptimized outlier under the same nominal
+	// optimization level as an explicitly optimized build.
+	m.common.DefaultLargePackageO0 = c.canUseIsolatedBackend() && c.buildConf.defaultLargePackageO0()
 	m.common.EscapeAnalysisVersion = goescape.Version
 	if c.buildConf.Tags != "" {
 		m.common.BuildTags = strings.Split(c.buildConf.Tags, ",")
