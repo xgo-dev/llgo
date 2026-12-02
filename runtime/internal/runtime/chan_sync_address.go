@@ -45,8 +45,8 @@ var chanSpinBudget struct {
 	_              [chanCacheLinePad - 4]byte
 }
 
-// Static wait buckets for the rare preempted-notifier slow path in
-// waitFastDone. Waiting on a static bucket instead of &s.notified ensures
+// Static wait buckets for the notifier-completion path in waitFastDone.
+// Waiting on a static bucket instead of &s.notified ensures
 // readyFast never touches s after publishing sigDone, while avoiding any
 // timer-slop c.Usleep(1) cliff.
 const chanDoneBucketCount = 64
@@ -152,15 +152,20 @@ func (s *chanSignal) unlock() { s.mutex.Unlock() }
 
 // waitFastDone waits until readyFast finishes its OS address-wake call and
 // publishes sigDone, guaranteeing the waiter never reuses or destroys
-// s.notified while a kernel wake is still referencing it. If the notifier is
-// preempted between Store(sigWaking) and Exchange(sigDone), the waiter
-// transitions sigWaking -> sigWaitingDone and blocks on a static done bucket
-// via OS address wait instead of sleeping on a timer (c.Usleep).
+// s.notified while a kernel wake is still referencing it. If the wake hasn't
+// completed after the bounded spin, the waiter transitions sigWaking to
+// sigWaitingDone and waits on a static done bucket.
 func (s *chanSignal) waitFastDone() {
 	if atomic.Load(&s.notified) == sigDone {
 		return
 	}
-	for i := 0; i < 64; i++ {
+	// Keep the preexisting 256-hint budget, or the longer platform budget,
+	// so a notifier finishing its wake syscall can avoid a second park.
+	spinLimit := chanSignalSpinLimit
+	if spinLimit < 256 {
+		spinLimit = 256
+	}
+	for i := 0; i < spinLimit; i++ {
 		chanSignalSpinHint()
 		if atomic.Load(&s.notified) == sigDone {
 			return
@@ -184,8 +189,10 @@ func (s *chanSignal) waitFastDone() {
 
 // parkFast waits for readyFast without any mutex lock/unlock/init/destroy.
 //
-// spinCooldown is goroutine-private (stored in singleChanWaiter or selectCache)
-// and packs exponential-backoff state into one uint32:
+// spinCooldown is goroutine-private and follows a reused waiter across channel
+// operations. A fresh singleChanWaiter or selectCache starts with zero cooldown.
+// The shared spin budget bounds concurrent extended spins. The cooldown packs
+// exponential-backoff state into one uint32:
 //   - 0: hot — extended spinning allowed for queue-head waiters when a spare
 //     spinner slot is available.
 //   - (step << 16) | rem: cold — skip extended spin while rem > 0, decrementing

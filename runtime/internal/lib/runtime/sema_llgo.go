@@ -26,11 +26,8 @@ func poll_runtime_Semacquire(addr *uint32) {
 }
 
 //go:linkname sync_runtime_Semrelease sync.runtime_Semrelease
-func sync_runtime_Semrelease(addr *uint32, handoff bool, _ int) {
+func sync_runtime_Semrelease(addr *uint32, _ bool, _ int) {
 	semaRelease(addr)
-	if handoff {
-		rt.Gosched()
-	}
 }
 
 //go:linkname sync_runtime_SemacquireRWMutexR sync.runtime_SemacquireRWMutexR
@@ -61,11 +58,8 @@ func sync_runtime_SemacquireMutex(addr *uint32, lifo bool, skipframes int) {
 }
 
 // runtime_Semrelease is used by internal/sync via linkname.
-func runtime_Semrelease(addr *uint32, handoff bool, _ int) {
+func runtime_Semrelease(addr *uint32, _ bool, _ int) {
 	semaRelease(addr)
-	if handoff {
-		rt.Gosched()
-	}
 }
 
 //go:linkname poll_runtime_Semrelease internal/poll.runtime_Semrelease

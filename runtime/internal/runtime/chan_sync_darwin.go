@@ -22,7 +22,7 @@ const (
 	chanMutexWaiterShift           = 3
 	chanMutexWaiterInc      uint32 = 1 << chanMutexWaiterShift
 	chanClockUptimeRaw             = 8
-	chanMutexStarveThreshNs uint64 = 100_000 // 100us: bounds tail without convoying short locks
+	chanMutexStarveThreshNs uint64 = 1_000_000 // 1 ms
 )
 
 //go:linkname chanClockNsec C.clock_gettime_nsec_np
@@ -35,19 +35,25 @@ func chanClockNsec(clockID int32) uint64
 // Unlike raw os_unfair_lock — which traps immediately to __ulock_wait on first
 // contention and allows unbounded barging starvation under heavy multi-thread
 // contention — chanMutex spins briefly in user space to resolve short (~100ns)
-// channel critical sections without syscalls, and escalates to strict handoff
-// (starvation mode) if a woken waiter repeatedly loses the lock to bargers.
+// channel critical sections without syscalls. A waiter that has waited over
+// 1 ms can switch the lock to strict handoff when it contends for it again.
+// The address-wait backend gives up os_unfair_lock's priority inheritance.
 type chanMutex struct {
 	state   uint32
 	sema    uint32
 	waiters uint32
 	unfair  sync.UnfairMutex
+	address bool
 }
 
-func (m *chanMutex) init() {}
+func (m *chanMutex) init() {
+	// Pick the backend before the mutex is published. A mutex initialized
+	// before address wait is available keeps using os_unfair_lock.
+	m.address = chanAddressWaitAvailable()
+}
 
 func (m *chanMutex) Lock() {
-	if !chanAddressWaitAvailable() {
+	if !m.address {
 		m.unfair.Lock()
 		return
 	}
@@ -58,7 +64,7 @@ func (m *chanMutex) Lock() {
 }
 
 func (m *chanMutex) Unlock() {
-	if !chanAddressWaitAvailable() {
+	if !m.address {
 		m.unfair.Unlock()
 		return
 	}

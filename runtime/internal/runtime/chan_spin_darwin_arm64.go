@@ -11,7 +11,7 @@ func chanSignalSpinAsm(instruction string)
 // pauses the pipeline cleanly (~9ns/iter) without burning issue bandwidth.
 // 256 iterations covers ~2.3us of adaptive spinning for fast cross-core
 // handoffs while preventing multi-tens-of-microsecond CPU burn before kernel
-// sleep; exponential miss backoff further decays cold channels to fastSpin.
+// sleep. On repeated misses, a reused waiter backs off to fastSpin.
 const chanSignalSpinLimit = 256
 
 func chanSignalSpinHint() {
