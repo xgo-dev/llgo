@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/xgo-dev/llgo/cmd/compiler/crosscompile"
@@ -187,31 +188,8 @@ func preloadPkgGraphKey(prefix string, conf *Config, cfg *packages.Config, dedup
 	if conf != nil {
 		overlay = conf.Overlay
 	}
-	modFile := effectiveModFileFlag(driverCfg.Dir, filteredFlags)
-	recordEffectiveGoMod(h, driverCfg.Dir, modFile, overlay)
-	effectiveGoMod := modFile
-	if effectiveGoMod == "" {
-		effectiveGoMod = findUpwardFilePath(driverCfg.Dir, "go.mod")
-	}
-	recordSiblingFileHash(h, "modsum", effectiveGoMod, "go.sum", overlay)
-	recordSiblingDirExists(h, "modvendor", effectiveGoMod, "vendor")
-	recordSiblingFileHash(h, "vendormodules", effectiveGoMod, filepath.Join("vendor", "modules.txt"), overlay)
-	recordEffectiveGoWork(h, driverCfg.Dir, cmdEnv, driverCfg.BuildFlags, overlay)
-	if work := effectiveGoWork(driverCfg.Dir, cmdEnv, driverCfg.BuildFlags); work != "" && work != "off" {
-		if !filepath.IsAbs(work) {
-			work = filepath.Join(driverCfg.Dir, work)
-		}
-		workClean := filepath.Clean(work)
-		recordSiblingFileHash(h, "worksum", workClean, "go.work.sum", overlay)
-		recordSiblingDirExists(h, "workvendor", workClean, "vendor")
-		recordSiblingFileHash(h, "workvendormodules", workClean, filepath.Join("vendor", "modules.txt"), overlay)
-		if !recordGoWorkMemberModules(h, workClean, overlay) {
-			return ""
-		}
-	} else if effectiveGoMod != "" {
-		if !checkEffectiveGoModNoOverlap(h, effectiveGoMod, overlay) {
-			return ""
-		}
+	if !recordModuleAndWorkspaceContext(h, driverCfg.Dir, cmdEnv, filteredFlags, driverCfg.BuildFlags, overlay) {
+		return ""
 	}
 	recordEffectiveGoEnv(h, cmdEnv, overlay)
 	if goBin, ok := lookPathInCommandEnv(cmdEnv, "go"); ok {
@@ -256,7 +234,8 @@ func computeGoFileHeaderSig(path string, data []byte) (sig string, ok bool) {
 		if imp.Path == nil {
 			return "", false
 		}
-		if imp.Path.Value == `"C"` {
+		unquoted, err := strconv.Unquote(imp.Path.Value)
+		if err != nil || unquoted == "C" {
 			return "", false
 		}
 		imports = append(imports, imp.Path.Value)
@@ -713,13 +692,18 @@ func saveCachedPkgGraph(c *context, cfg *packages.Config, sourceGo sourceGoConfi
 				return false
 			}
 		}
-		if p.Module != nil && p.Module.GoMod != "" {
-			goMod := filepath.Clean(p.Module.GoMod)
+		if goMod := resolvePackageGoModPath(p, cfg.Dir); goMod != "" {
 			if !seenGoMod[goMod] {
 				seenGoMod[goMod] = true
 				queueStrict(goMod)
-				for _, rel := range []string{"go.sum", filepath.Join("vendor", "modules.txt")} {
-					cand := filepath.Join(filepath.Dir(goMod), rel)
+				var modWatchPaths []string
+				if sumPath := modSumFilePath(goMod); sumPath != "" {
+					modWatchPaths = append(modWatchPaths, sumPath)
+				}
+				if modRoot := packageModuleRoot(p); modRoot != "" {
+					modWatchPaths = append(modWatchPaths, filepath.Join(modRoot, "vendor", "modules.txt"))
+				}
+				for _, cand := range modWatchPaths {
 					if _, err := os.Stat(cand); err == nil {
 						queueStrict(cand)
 					} else if os.IsNotExist(err) {

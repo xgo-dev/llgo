@@ -31,11 +31,10 @@ func resolvePreloadLocalRoot(dir string, cmdEnv commandEnv, buildFlags []string)
 		}
 		return filepath.Clean(filepath.Dir(work))
 	}
-	modFile := effectiveModFileFlag(dir, buildFlags)
-	if modFile == "" {
-		modFile = findUpwardFilePath(dir, "go.mod")
+	if mainGoMod := findUpwardFilePath(dir, "go.mod"); mainGoMod != "" {
+		return filepath.Clean(filepath.Dir(mainGoMod))
 	}
-	if modFile != "" {
+	if modFile := effectiveModFileFlag(dir, cmdEnv, buildFlags); modFile != "" {
 		return filepath.Clean(filepath.Dir(modFile))
 	}
 	if dir != "" {

@@ -20,6 +20,7 @@ import (
 	"runtime"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -28,6 +29,7 @@ import (
 	"github.com/xgo-dev/llgo/cmd/compiler/goembed"
 	"github.com/xgo-dev/llgo/cmd/compiler/internal/cachelock"
 	"github.com/xgo-dev/llgo/cmd/compiler/packages"
+	"github.com/xgo-dev/llgo/cmd/compiler/quoted"
 	"golang.org/x/mod/modfile"
 )
 
@@ -342,33 +344,10 @@ func preLoadExecutableKey(c *context, cfg *packages.Config, sourceGo sourceGoCon
 		}
 	}
 
-	// Hash effective go.mod (+ sibling go.sum and vendor/modules.txt),
-	// go.work (+ sibling go.work.sum and vendor/modules.txt), GOENV, and go binary stat.
-	modFile := effectiveModFileFlag(c.commands.dir, filteredFlags)
-	recordEffectiveGoMod(h, c.commands.dir, modFile, conf.Overlay)
-	effectiveGoMod := modFile
-	if effectiveGoMod == "" {
-		effectiveGoMod = findUpwardFilePath(c.commands.dir, "go.mod")
-	}
-	recordSiblingFileHash(h, "modsum", effectiveGoMod, "go.sum", conf.Overlay)
-	recordSiblingDirExists(h, "modvendor", effectiveGoMod, "vendor")
-	recordSiblingFileHash(h, "vendormodules", effectiveGoMod, filepath.Join("vendor", "modules.txt"), conf.Overlay)
-	recordEffectiveGoWork(h, c.commands.dir, c.commands, cfg.BuildFlags, conf.Overlay)
-	if work := effectiveGoWork(c.commands.dir, c.commands, cfg.BuildFlags); work != "" && work != "off" {
-		if !filepath.IsAbs(work) {
-			work = filepath.Join(c.commands.dir, work)
-		}
-		workClean := filepath.Clean(work)
-		recordSiblingFileHash(h, "worksum", workClean, "go.work.sum", conf.Overlay)
-		recordSiblingDirExists(h, "workvendor", workClean, "vendor")
-		recordSiblingFileHash(h, "workvendormodules", workClean, filepath.Join("vendor", "modules.txt"), conf.Overlay)
-		if !recordGoWorkMemberModules(h, workClean, conf.Overlay) {
-			return ""
-		}
-	} else if effectiveGoMod != "" {
-		if !checkEffectiveGoModNoOverlap(h, effectiveGoMod, conf.Overlay) {
-			return ""
-		}
+	// Hash effective go.mod / -modfile (+ derived .sum and main module root vendor),
+	// go.work (+ derived .sum and vendor), GOENV, and go binary stat.
+	if !recordModuleAndWorkspaceContext(h, c.commands.dir, c.commands, filteredFlags, cfg.BuildFlags, conf.Overlay) {
+		return ""
 	}
 	recordEffectiveGoEnv(h, c.commands, conf.Overlay)
 	if goBin, ok := lookPathInCommandEnv(c.commands, "go"); ok {
@@ -380,23 +359,136 @@ func preLoadExecutableKey(c *context, cfg *packages.Config, sourceGo sourceGoCon
 	return hex.EncodeToString(h.Sum(nil))
 }
 
-func effectiveModFileFlag(dir string, flags []string) string {
+func modFileFromFlags(flags []string) (string, bool) {
 	var modFile string
+	var set bool
 	for i := 0; i < len(flags); i++ {
-		if flags[i] == "-modfile" && i+1 < len(flags) {
+		f := flags[i]
+		if (f == "-modfile" || f == "--modfile") && i+1 < len(flags) {
 			modFile = flags[i+1]
+			set = true
 			i++
-		} else if strings.HasPrefix(flags[i], "-modfile=") {
-			modFile = strings.TrimPrefix(flags[i], "-modfile=")
+		} else if strings.HasPrefix(f, "-modfile=") {
+			modFile = strings.TrimPrefix(f, "-modfile=")
+			set = true
+		} else if strings.HasPrefix(f, "--modfile=") {
+			modFile = strings.TrimPrefix(f, "--modfile=")
+			set = true
 		}
+	}
+	return modFile, set
+}
+
+func effectiveModFileFlag(dir string, cmdEnv commandEnv, flags []string) string {
+	var modFile string
+	if goflags := commandEnvLookup(cmdEnv, "GOFLAGS"); goflags != "" {
+		if words, err := quoted.Split(goflags); err == nil {
+			if mf, set := modFileFromFlags(words); set {
+				modFile = mf
+			}
+		}
+	}
+	if mf, set := modFileFromFlags(flags); set {
+		modFile = mf
 	}
 	if modFile == "" {
 		return ""
 	}
-	if !filepath.IsAbs(modFile) && dir != "" {
-		modFile = filepath.Join(dir, modFile)
+	if !filepath.IsAbs(modFile) {
+		base := dir
+		if base == "" {
+			base = cmdEnv.dir
+		}
+		if base == "" {
+			base, _ = os.Getwd()
+		}
+		if base != "" {
+			modFile = filepath.Join(base, modFile)
+		}
 	}
 	return filepath.Clean(modFile)
+}
+
+func resolvePackageGoModPath(p *packages.Package, baseDir string) string {
+	if p == nil || p.Module == nil || p.Module.GoMod == "" {
+		return ""
+	}
+	goMod := p.Module.GoMod
+	if !filepath.IsAbs(goMod) {
+		if baseDir != "" {
+			goMod = filepath.Join(baseDir, goMod)
+		} else if p.Module.Dir != "" {
+			goMod = filepath.Join(p.Module.Dir, goMod)
+		}
+	}
+	return filepath.Clean(goMod)
+}
+
+func modSumFilePath(modFile string) string {
+	if modFile == "" {
+		return ""
+	}
+	modFile = filepath.Clean(modFile)
+	if !strings.HasSuffix(modFile, ".mod") {
+		return ""
+	}
+	return strings.TrimSuffix(modFile, ".mod") + ".sum"
+}
+
+func recordModuleAndWorkspaceContext(h io.Writer, dir string, cmdEnv commandEnv, filteredFlags, buildFlags []string, overlay map[string][]byte) bool {
+	if dir == "" {
+		dir = cmdEnv.dir
+	}
+	if dir == "" {
+		dir, _ = os.Getwd()
+	}
+	modFile := effectiveModFileFlag(dir, cmdEnv, filteredFlags)
+	if modFile != "" && !strings.HasSuffix(modFile, ".mod") {
+		return false
+	}
+	mainGoMod := findUpwardFilePath(dir, "go.mod")
+	if modFile != "" && mainGoMod == "" {
+		return false
+	}
+	effectiveGoMod := modFile
+	if effectiveGoMod == "" {
+		effectiveGoMod = mainGoMod
+	}
+	modRootDir := ""
+	if mainGoMod != "" {
+		modRootDir = filepath.Clean(filepath.Dir(mainGoMod))
+	}
+	fmt.Fprintf(h, "modroot=%s\x00", modRootDir)
+	recordEffectiveGoMod(h, dir, effectiveGoMod, overlay)
+	recordOptionalFileHash(h, "modsum", modSumFilePath(effectiveGoMod), overlay)
+	if mainGoMod != "" {
+		recordSiblingDirExists(h, "modvendor", mainGoMod, "vendor")
+		recordOptionalFileHash(h, "vendormodules", filepath.Join(modRootDir, "vendor", "modules.txt"), overlay)
+	} else {
+		fmt.Fprintf(h, "modvendor=none\x00vendormodules=none\x00")
+	}
+	recordEffectiveGoWork(h, dir, cmdEnv, buildFlags, overlay)
+	if work := effectiveGoWork(dir, cmdEnv, buildFlags); work != "" && work != "off" {
+		if modFile != "" {
+			// Go disallows -modfile in workspace mode; fall back to go list.
+			return false
+		}
+		if !filepath.IsAbs(work) {
+			work = filepath.Join(dir, work)
+		}
+		workClean := filepath.Clean(work)
+		recordOptionalFileHash(h, "worksum", workClean+".sum", overlay)
+		recordSiblingDirExists(h, "workvendor", workClean, "vendor")
+		recordOptionalFileHash(h, "workvendormodules", filepath.Join(filepath.Dir(workClean), "vendor", "modules.txt"), overlay)
+		if !recordGoWorkMemberModules(h, workClean, overlay) {
+			return false
+		}
+	} else if effectiveGoMod != "" {
+		if !checkEffectiveGoModNoOverlap(h, modRootDir, effectiveGoMod, overlay) {
+			return false
+		}
+	}
+	return true
 }
 
 func recordSiblingDirExists(h io.Writer, tag, anchorFile, siblingDir string) {
@@ -456,14 +548,14 @@ func recordGoWorkMemberModules(h io.Writer, workPath string, overlay map[string]
 	var requires []string
 	for _, dir := range members {
 		goMod := filepath.Join(dir, "go.mod")
-		if !collectGoModProviders(h, goMod, overlay, &providers, &requires) {
+		if !collectGoModProviders(h, dir, goMod, overlay, &providers, &requires) {
 			return false
 		}
 		fmt.Fprintf(h, "workmember=%s\x00", dir)
 		recordEffectiveGoMod(h, dir, goMod, overlay)
-		recordSiblingFileHash(h, "workmodsum", goMod, "go.sum", overlay)
+		recordOptionalFileHash(h, "workmodsum", modSumFilePath(goMod), overlay)
 		recordSiblingDirExists(h, "workmodvendor", goMod, "vendor")
-		recordSiblingFileHash(h, "workmodvendormodules", goMod, filepath.Join("vendor", "modules.txt"), overlay)
+		recordOptionalFileHash(h, "workmodvendormodules", filepath.Join(dir, "vendor", "modules.txt"), overlay)
 	}
 	for _, rep := range wf.Replace {
 		if rep == nil || rep.Old.Path == "" || rep.New.Version != "" || rep.New.Path == "" {
@@ -500,38 +592,43 @@ type localModProvider struct {
 	dir     string
 }
 
-func collectGoModProviders(h io.Writer, goModPath string, overlay map[string][]byte, providers *[]localModProvider, requires *[]string) bool {
-	goModPath = filepath.Clean(goModPath)
+func collectGoModProviders(h io.Writer, modRootDir, modFilePath string, overlay map[string][]byte, providers *[]localModProvider, requires *[]string) bool {
+	modFilePath = filepath.Clean(modFilePath)
+	if modRootDir == "" {
+		modRootDir = filepath.Dir(modFilePath)
+	}
+	modRootDir = filepath.Clean(modRootDir)
 	var modData []byte
 	if overlay != nil {
-		if ov, ok := overlay[goModPath]; ok {
+		if ov, ok := overlay[modFilePath]; ok {
 			modData = ov
 		}
 	}
 	if modData == nil {
 		var err error
-		modData, err = os.ReadFile(goModPath)
+		modData, err = os.ReadFile(modFilePath)
 		if err != nil {
 			return false
 		}
 	}
 	// Use modfile.Parse (not ParseLax) so replace directives are parsed.
-	mf, err := modfile.Parse(goModPath, modData, nil)
+	mf, err := modfile.Parse(modFilePath, modData, nil)
 	if err != nil || mf == nil || mf.Module == nil || mf.Module.Mod.Path == "" {
 		return false
 	}
-	modDir := filepath.Dir(goModPath)
 	*providers = append(*providers, localModProvider{
 		modPath: mf.Module.Mod.Path,
-		dir:     filepath.Clean(modDir),
+		dir:     modRootDir,
 	})
 	for _, rep := range mf.Replace {
 		if rep == nil || rep.Old.Path == "" || rep.New.Version != "" || rep.New.Path == "" {
 			continue
 		}
+		// Go resolves relative replace targets against the main module root
+		// directory (containing go.mod), not filepath.Dir(-modfile).
 		targetDir := rep.New.Path
 		if !filepath.IsAbs(targetDir) {
-			targetDir = filepath.Join(modDir, targetDir)
+			targetDir = filepath.Join(modRootDir, targetDir)
 		}
 		targetDir = filepath.Clean(targetDir)
 		if fi, err := os.Stat(targetDir); err == nil && fi.IsDir() {
@@ -556,10 +653,10 @@ func collectGoModProviders(h io.Writer, goModPath string, overlay map[string][]b
 	return true
 }
 
-func checkEffectiveGoModNoOverlap(h io.Writer, goModPath string, overlay map[string][]byte) bool {
+func checkEffectiveGoModNoOverlap(h io.Writer, modRootDir, modFilePath string, overlay map[string][]byte) bool {
 	var providers []localModProvider
 	var requires []string
-	if !collectGoModProviders(h, goModPath, overlay, &providers, &requires) {
+	if !collectGoModProviders(h, modRootDir, modFilePath, overlay, &providers, &requires) {
 		return false
 	}
 	return !hasOverlappingModuleProviders(providers, requires)
@@ -686,23 +783,28 @@ func findUpwardFilePath(dir, filename string) string {
 	}
 }
 
-func recordSiblingFileHash(h io.Writer, tag, anchorFile, siblingName string, overlay map[string][]byte) {
-	if anchorFile == "" {
+func recordOptionalFileHash(h io.Writer, tag, path string, overlay map[string][]byte) {
+	if path == "" {
 		fmt.Fprintf(h, "%s=none\x00", tag)
 		return
 	}
-	cand := filepath.Join(filepath.Dir(anchorFile), siblingName)
+	cand := filepath.Clean(path)
 	if overlay != nil {
 		if data, ok := overlay[cand]; ok {
-			fmt.Fprintf(h, "%s=%s:%s\x00", tag, cand, digestBytes(data))
+			fmt.Fprintf(h, "%s=overlay:%s:%s\x00", tag, cand, digestBytes(data))
 			return
 		}
 	}
-	if sum, err := digestFile(cand); err == nil {
-		fmt.Fprintf(h, "%s=%s:%s\x00", tag, cand, sum)
+	sum, err := digestFile(cand)
+	if err == nil {
+		fmt.Fprintf(h, "%s=file:%s:%s\x00", tag, cand, sum)
 		return
 	}
-	fmt.Fprintf(h, "%s=missing:%s\x00", tag, cand)
+	if os.IsNotExist(err) {
+		fmt.Fprintf(h, "%s=missing:%s\x00", tag, cand)
+		return
+	}
+	fmt.Fprintf(h, "%s=err:%s:%s\x00", tag, cand, err.Error())
 }
 
 func executableStatMatches(path string, mode os.FileMode) bool {
@@ -1025,8 +1127,10 @@ func fileImportsC(data []byte) bool {
 		return false
 	}
 	for _, imp := range f.Imports {
-		if imp.Path != nil && imp.Path.Value == `"C"` {
-			return true
+		if imp.Path != nil {
+			if unquoted, err := strconv.Unquote(imp.Path.Value); err == nil && unquoted == "C" {
+				return true
+			}
 		}
 	}
 	return false
@@ -1274,15 +1378,20 @@ func (c *context) capturePreLoadExecutable(invKey, outputPath string, altPkgs []
 				return nil
 			}
 		}
-		if p.Module != nil && p.Module.GoMod != "" {
-			goMod := filepath.Clean(p.Module.GoMod)
+		if goMod := resolvePackageGoModPath(p, c.commands.dir); goMod != "" {
 			if !seenGoMod[goMod] {
 				seenGoMod[goMod] = true
 				if !queueHash(goMod) {
 					return nil
 				}
-				for _, rel := range []string{"go.sum", filepath.Join("vendor", "modules.txt")} {
-					cand := filepath.Join(filepath.Dir(goMod), rel)
+				var modWatchPaths []string
+				if sumPath := modSumFilePath(goMod); sumPath != "" {
+					modWatchPaths = append(modWatchPaths, sumPath)
+				}
+				if modRoot := packageModuleRoot(p); modRoot != "" {
+					modWatchPaths = append(modWatchPaths, filepath.Join(modRoot, "vendor", "modules.txt"))
+				}
+				for _, cand := range modWatchPaths {
 					if scanCache != nil {
 						if sum, ok := scanCache.verifiedFile(cand); ok {
 							if !c.sourceDigests.verifyOrRecord(cand, sum) {
@@ -2022,16 +2131,23 @@ func isGoTestCandidateFile(name string) bool {
 // constraints, and import block of a *_test.go file. Editing test function
 // bodies outside the header leaves the signature unchanged so non-test builds
 // can continue reusing cached artifacts.
-func computeTestFileHeaderSig(path string, data []byte) (pkgName, sig string, ok bool) {
+func computeTestFileHeaderSig(path string, data []byte) (pkgName, sig string, importsC bool, ok bool) {
 	fset := token.NewFileSet()
 	f, err := parser.ParseFile(fset, path, data, parser.ImportsOnly|parser.ParseComments)
 	if err != nil || f == nil || f.Name == nil {
-		return "", "", false
+		return "", "", false, false
 	}
 	var imports []string
 	for _, imp := range f.Imports {
 		if imp.Path == nil {
-			return "", "", false
+			return "", "", false, false
+		}
+		unquoted, err := strconv.Unquote(imp.Path.Value)
+		if err != nil {
+			return "", "", false, false
+		}
+		if unquoted == "C" {
+			importsC = true
 		}
 		imports = append(imports, imp.Path.Value)
 	}
@@ -2059,17 +2175,18 @@ func computeTestFileHeaderSig(path string, data []byte) (pkgName, sig string, ok
 	for _, imp := range imports {
 		fmt.Fprintf(h, "imp=%s\x00", imp)
 	}
-	return f.Name.Name, hex.EncodeToString(h.Sum(nil)), true
+	return f.Name.Name, hex.EncodeToString(h.Sum(nil)), importsC, true
 }
 
-func testFilePkgValidForPackage(pkgName, expectedPkgName string, matchCtx gobuild.Context, data []byte) bool {
-	if pkgName == expectedPkgName || pkgName == expectedPkgName+"_test" || pkgName == "documentation" {
+func testFilePkgValidForPackage(pkgName, expectedPkgName string, importsC bool) bool {
+	if pkgName == "documentation" {
 		return true
 	}
-	if !matchCtx.CgoEnabled && fileImportsC(data) {
-		return true
+	// Go rejects import "C" in any matched *_test.go file (regardless of CGO_ENABLED).
+	if importsC {
+		return false
 	}
-	return false
+	return pkgName == expectedPkgName || pkgName == expectedPkgName+"_test"
 }
 
 func collectPackageTestFiles(pkgs []*packages.Package, pkgDirEntries map[string][]os.DirEntry, scanCache *preloadScanCache, matchCtx gobuild.Context, overlay map[string][]byte, userOverlay map[string]string, workers int) ([]cachedTestFileMeta, bool) {
@@ -2156,8 +2273,8 @@ func collectPackageTestFiles(pkgs []*packages.Package, pkgDirEntries map[string]
 			}
 			var sig string
 			if match {
-				pkgName, headerSig, ok := computeTestFileHeaderSig(j.path, data)
-				if !ok || !testFilePkgValidForPackage(pkgName, j.pkgName, matchCtx, data) {
+				pkgName, headerSig, importsC, ok := computeTestFileHeaderSig(j.path, data)
+				if !ok || !testFilePkgValidForPackage(pkgName, j.pkgName, importsC) {
 					return false
 				}
 				sig = headerSig
@@ -2223,8 +2340,8 @@ func verifyCachedTestFilesWithContext(files []cachedTestFileMeta, matchCtx gobui
 			resolved[i] = tf
 			return true
 		}
-		_, sig, sigOK := computeTestFileHeaderSig(tf.Path, data)
-		if !sigOK || sig != tf.HeaderSig {
+		pkgName, sig, importsC, sigOK := computeTestFileHeaderSig(tf.Path, data)
+		if !sigOK || (importsC && pkgName != "documentation") || sig != tf.HeaderSig {
 			return false
 		}
 		tf.ContentHash = digestBytes(data)
