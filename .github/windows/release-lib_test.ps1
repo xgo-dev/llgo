@@ -25,6 +25,20 @@ function Expect-Failure([scriptblock]$Operation, [string]$Pattern) {
 }
 
 try {
+  & {
+    $directory = Join-Path $temporary 'cleanup [with brackets]'
+    New-Item -ItemType Directory $directory | Out-Null
+    $attempts = [ref]0
+    function Remove-Item {
+      param($LiteralPath, [switch]$Recurse, [switch]$Force, $ErrorAction)
+      $attempts.Value++
+      if ($attempts.Value -eq 1) { throw [IO.IOException]::new('directory not empty', -2147024751) }
+      Microsoft.PowerShell.Management\Remove-Item -LiteralPath $LiteralPath -Recurse -Force
+    }
+    Remove-ReleaseTestDirectory $directory
+    Remove-ReleaseTestDirectory $directory
+    if ($attempts.Value -ne 2 -or (Test-Path -LiteralPath $directory)) { throw 'Release cleanup did not retry successfully' }
+  }
   $systemDirectory = Join-Path $temporary 'system'
   New-Item -ItemType Directory $systemDirectory | Out-Null
   foreach ($goArch in @('amd64', 'arm64', '386')) {
