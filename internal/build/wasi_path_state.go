@@ -23,7 +23,10 @@ func configureWASISyscallState(ctx *context, p *ssa.Package, roots []*ssa.Functi
 	restore := omitInitializerEdges(omitted)
 	defer restore()
 	mayReflect := ctx.prog.Target().WasmReflectBridges
-	result := rta.Analyze(roots, !mayReflect)
+	result, roots := initializerReachability(roots, !mayReflect)
+	if result == nil {
+		return
+	}
 	pathInit := configureWASIPathState(ctx, p, roots, result, mayReflect, isSymbolRoot)
 	if !mayReflect {
 		configureWASIEnvironmentSnapshot(ctx, p, roots, result, pathInit, isSymbolRoot)

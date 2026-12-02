@@ -844,8 +844,9 @@ jobs:
       id-token: write
     if: needs.prepare.outputs.run_code_ci == 'true'
     needs: prepare
-    # Allow the threaded-runtime, LTO and size-build suites to finish on a cold cache.
-    timeout-minutes: 45
+    # Keep time for the covered size builds and upload after the threaded-runtime
+    # and debugger suites, including on a cold cache.
+    timeout-minutes: 75
     strategy:
       matrix:
         # WASI output is host-independent; keep this qualification on Ubuntu.
