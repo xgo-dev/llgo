@@ -1,0 +1,6 @@
+child Colored
+direct Colored
+entry Colored
+github.com/xgo-dev/llgo/runtime/internal/runtime.NewProc Uncolored
+llgo.park Colored
+spawn Uncolored

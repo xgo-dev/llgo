@@ -1,0 +1,85 @@
+package callgraph_test
+
+import (
+	"fmt"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+
+	"github.com/xgo-dev/llgo/internal/callgraph"
+	"github.com/xgo-dev/llvm"
+)
+
+func TestBuild(t *testing.T) {
+	cases, err := os.ReadDir("testdata")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range cases {
+		t.Run(tc.Name(), func(t *testing.T) {
+			dir := filepath.Join("testdata", tc.Name())
+			ctx := llvm.NewContext()
+			defer ctx.Dispose()
+			buf, err := llvm.NewMemoryBufferFromFile(filepath.Join(dir, "in.txt"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			mod, err := ctx.ParseIR(buf)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer mod.Dispose()
+			if err := llvm.VerifyModule(mod, llvm.ReturnStatusAction); err != nil {
+				t.Fatal(err)
+			}
+
+			graph := callgraph.Build(mod)
+			var edges []string
+			functions := 0
+			seen := make(map[llvm.Value]bool)
+			for fn := mod.FirstFunction(); !fn.IsNil(); fn = llvm.NextFunction(fn) {
+				functions++
+				node := graph.Nodes[fn]
+				if node == nil || node.Func != fn {
+					t.Fatalf("missing node for %s", fn.Name())
+				}
+				for _, edge := range node.In {
+					if edge.Callee != node || !slices.Contains(edge.Caller.Out, edge) {
+						t.Fatalf("inconsistent incoming edge for %s", fn.Name())
+					}
+				}
+				for _, edge := range node.Out {
+					site := edge.Site
+					if seen[site] || site.InstructionParent().Parent() != fn || site.CalledValue() != edge.Callee.Func {
+						t.Fatalf("incorrect or duplicate call site: %s", site.String())
+					}
+					if edge.Caller != node || !slices.Contains(edge.Callee.In, edge) {
+						t.Fatalf("inconsistent outgoing edge for %s", fn.Name())
+					}
+					seen[site] = true
+					edges = append(edges, fmt.Sprintf("%s -> %s", fn.Name(), edge.Callee.Func.Name()))
+				}
+				for _, site := range node.Unresolved {
+					if seen[site] || site.InstructionParent().Parent() != fn || !site.CalledValue().IsAFunction().IsNil() {
+						t.Fatalf("incorrect or duplicate unresolved site: %s", site.String())
+					}
+					seen[site] = true
+					edges = append(edges, fn.Name()+" -> ?")
+				}
+			}
+			if len(graph.Nodes) != functions {
+				t.Fatalf("got %d nodes for %d functions", len(graph.Nodes), functions)
+			}
+			slices.Sort(edges)
+			want, err := os.ReadFile(filepath.Join(dir, "out.txt"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := strings.Join(edges, "\n"); got != strings.TrimSuffix(string(want), "\n") {
+				t.Errorf("got:\n%s\nwant:\n%s", got, want)
+			}
+		})
+	}
+}

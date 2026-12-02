@@ -1,0 +1,9 @@
+(*A).F -> (A).F
+(*B).F -> (B).F
+f -> ?
+f -> instantiated[x.io/p.A]
+f -> instantiated[x.io/p.B]
+instantiated[x.io/p.A] -> (A).F
+instantiated[x.io/p.B] -> (B).F
+j -> k[T]
+k[T] -> k

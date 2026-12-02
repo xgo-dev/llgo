@@ -1,0 +1,7 @@
+A Colored
+B Colored
+llgo.park Colored
+plainA Uncolored
+plainB Uncolored
+root HalfColored
+self Colored

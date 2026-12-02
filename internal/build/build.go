@@ -47,6 +47,7 @@ import (
 	"github.com/xgo-dev/llgo/internal/cabi"
 	"github.com/xgo-dev/llgo/internal/clang"
 	"github.com/xgo-dev/llgo/internal/compilerhash"
+	"github.com/xgo-dev/llgo/internal/coro"
 	"github.com/xgo-dev/llgo/internal/crosscompile"
 	"github.com/xgo-dev/llgo/internal/dcepass"
 	"github.com/xgo-dev/llgo/internal/deadcode"
@@ -3725,12 +3726,22 @@ func lowerMainCExportAggregates(prog llssa.Program, mod gllvm.Module, exports []
 	return true
 }
 
+func transformCoroutines(tags string, mod gllvm.Module) error {
+	if slices.Contains(splitSourcePatchBuildTags(tags), "coro") {
+		return coro.Transform(mod)
+	}
+	return nil
+}
+
 func lowerMainCExportModule(ctx *context, pkg llssa.Package, exports []cExport) (bool, error) {
 	mod := pkg.Module()
 	if !lowerMainCExportAggregates(ctx.prog, mod, exports) {
 		return false, nil
 	}
 	ctx.cTransformer.LowerGoABI(pkg.Path(), mod)
+	if err := transformCoroutines(ctx.buildConf.Tags, mod); err != nil {
+		return false, fmt.Errorf("%s: %w", pkg.Path(), err)
+	}
 	// C ABI lowering can introduce 4-64 KiB aggregate snapshots in export
 	// wrappers. Apply the same post-C-ABI copy pass as package modules.
 	lowerAggregateCopies(ctx.prog.TargetData(), mod, llabi.AggregateLoweringConfig{
@@ -3831,6 +3842,9 @@ func compilePackageModule(ctx *context, aPkg *aPackage, externs []string, verbos
 	}
 	ctx.cTransformer.LowerGoABI(ret.Path(), ret.Module())
 	ctx.cTransformer.SetSkipFuncs(nil)
+	if err := transformCoroutines(ctx.buildConf.Tags, ret.Module()); err != nil {
+		return fmt.Errorf("%s: %w", pkgPath, err)
+	}
 	if err := ret.SpecializeSIMD(); err != nil {
 		return fmt.Errorf("%s: %w", pkgPath, err)
 	}

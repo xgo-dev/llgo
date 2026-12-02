@@ -1,0 +1,28 @@
+; Adapted from golang.org/x/tools/go/callgraph/static.TestStatic (genericMethodsInput).
+define void @"(C).F"() {
+  ret void
+}
+
+define void @"(C).F[T]"() {
+  call void @"(C).F"()
+  ret void
+}
+
+define void @"(C).F[string]"() {
+  ret void
+}
+
+define void @"(C).F[int]"() {
+  ret void
+}
+
+define void @f() {
+  call void @"(C).F[string]"()
+  call void @"(C).F[int]"()
+  ret void
+}
+
+define void @g() {
+  call void @"(C).F[T]"()
+  ret void
+}

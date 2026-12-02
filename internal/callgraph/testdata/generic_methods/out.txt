@@ -1,0 +1,4 @@
+(C).F[T] -> (C).F
+f -> (C).F[int]
+f -> (C).F[string]
+g -> (C).F[T]

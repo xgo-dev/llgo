@@ -1,0 +1,9 @@
+constantCase Colored
+constantDefault Colored
+deadBlocks HalfColored
+dispatch Colored
+invoked Colored
+llgo.park Colored
+loop Colored
+loopOrExit Colored
+personality Unknown
