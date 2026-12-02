@@ -6,6 +6,7 @@ package build
 import (
 	"archive/zip"
 	"bytes"
+	"encoding/json"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -2052,6 +2053,405 @@ func TestPreLoadMidBuildTestFileImportCAbandonsAAndB(t *testing.T) {
 			confForce.ForceRebuild = true
 			if _, forceErr := Build(Invocation{Args: []string{"."}, Dir: dir, Config: confForce, artifactOnly: true}); forceErr == nil || !strings.Contains(forceErr.Error(), "use of cgo in test") {
 				t.Fatalf("%s: expected -a to fail with 'use of cgo in test', got: %v", arm.name, forceErr)
+			}
+		})
+	}
+}
+
+func TestPreLoadUnusedLocalReplaceGoModChangeAAndB(t *testing.T) {
+	if runtime.GOOS != "darwin" {
+		t.Skip("Darwin native executable pre-load cache")
+	}
+
+	proxyDir := t.TempDir()
+	createFileGoProxyModule(t, proxyDir, "example.org/value", "v1.0.0", map[string]string{
+		"go.mod":   "module example.org/value\n\ngo 1.16\n",
+		"value.go": "package value\n\nconst Version = \"v1.0.0\"\n",
+	})
+	createFileGoProxyModule(t, proxyDir, "example.org/value", "v1.1.0", map[string]string{
+		"go.mod":   "module example.org/value\n\ngo 1.16\n",
+		"value.go": "package value\n\nconst Version = \"v1.1.0\"\n",
+	})
+	writeFile(t, filepath.Join(proxyDir, "example.org", "value", "@v", "list"), "v1.0.0\nv1.1.0\n")
+	proxyURL := "file://" + filepath.ToSlash(proxyDir)
+
+	for _, arm := range []struct {
+		name    string
+		bypassA bool
+	}{
+		{name: "A+B", bypassA: false},
+		{name: "B-only", bypassA: true},
+	} {
+		t.Run(arm.name, func(t *testing.T) {
+			modCache := t.TempDir()
+			t.Cleanup(func() {
+				_ = filepath.WalkDir(modCache, func(p string, d os.DirEntry, err error) error {
+					if err == nil {
+						_ = os.Chmod(p, 0o700)
+					}
+					return nil
+				})
+			})
+			_, _, preloadExeHits := isolatePreloadTestEnv(t)
+			t.Setenv("GOWORK", "off")
+			t.Setenv("GOPROXY", proxyURL)
+			t.Setenv("GOSUMDB", "off")
+			t.Setenv("GOMODCACHE", modCache)
+
+			root := t.TempDir()
+			appDir := filepath.Join(root, "app")
+			pinDir := filepath.Join(root, "pin")
+			for _, d := range []string{appDir, pinDir} {
+				if err := os.MkdirAll(d, 0o755); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			// example.org/pin is never imported by app, but its go.mod participates
+			// in MVS under go 1.16 + -mod=mod via local replace.
+			pinGoMod := filepath.Join(pinDir, "go.mod")
+			writeFile(t, pinGoMod, "module example.org/pin\n\ngo 1.16\n\nrequire example.org/value v1.0.0\n")
+			writeFile(t, filepath.Join(pinDir, "pin.go"), "package pin\n")
+
+			writeFile(t, filepath.Join(appDir, "go.mod"), `module example.org/app
+
+go 1.16
+
+require (
+	example.org/pin v0.0.0
+	example.org/value v1.0.0
+)
+
+replace example.org/pin => ../pin
+`)
+			writeFile(t, filepath.Join(appDir, "main.go"), `package main
+
+import "example.org/value"
+
+func main() {
+	print(value.Version)
+}
+`)
+			// Stabilize app/go.mod and app/go.sum before warming caches so build 1's
+			// -mod=mod does not rewrite go.mod/go.sum mid-build.
+			prepCmd := exec.Command("go", "list", "-mod=mod", ".")
+			prepCmd.Dir = appDir
+			prepCmd.Env = os.Environ()
+			if prepOut, err := prepCmd.CombinedOutput(); err != nil {
+				t.Fatalf("go list -mod=mod failed: %v\n%s", err, prepOut)
+			}
+
+			appHits, _ := installPkgGraphHitCounter(t)
+			out := filepath.Join(t.TempDir(), "appbin")
+			buildFlags := []string{"-mod=mod"}
+
+			// 1. Warm build produces v1.0.0.
+			conf1 := NewDefaultConf(ModeBuild)
+			conf1.OutFile = out
+			conf1.GoBuildFlags = buildFlags
+			if _, err := Build(Invocation{Args: []string{"."}, Dir: appDir, Config: conf1, artifactOnly: true}); err != nil {
+				t.Fatalf("build 1 failed: %v", err)
+			}
+			runAndCheckOutput(t, out, "build1", "v1.0.0")
+
+			// 2. Unchanged warm build hits A or B cleanly.
+			if arm.bypassA {
+				_ = os.Remove(out)
+			}
+			preloadExeHits.Store(0)
+			appHits.Store(0)
+			conf2 := NewDefaultConf(ModeBuild)
+			conf2.OutFile = out
+			conf2.GoBuildFlags = buildFlags
+			if _, err := Build(Invocation{Args: []string{"."}, Dir: appDir, Config: conf2, artifactOnly: true}); err != nil {
+				t.Fatalf("build 2 warm hit failed: %v", err)
+			}
+			runAndCheckOutput(t, out, "build2", "v1.0.0")
+			if arm.bypassA {
+				if appHits.Load() != 1 {
+					t.Fatalf("B-only: expected 1 pkggraph hit before pin/go.mod edit, got %d", appHits.Load())
+				}
+			} else if preloadExeHits.Load() != 1 {
+				t.Fatalf("A+B: expected 1 preload exe hit before pin/go.mod edit, got %d", preloadExeHits.Load())
+			}
+
+			// 3. Edit ONLY pin/go.mod to bump example.org/value from v1.0.0 to v1.1.0.
+			writeFile(t, pinGoMod, "module example.org/pin\n\ngo 1.16\n\nrequire example.org/value v1.1.0\n")
+			if arm.bypassA {
+				_ = os.Remove(out)
+			}
+			preloadExeHits.Store(0)
+			appHits.Store(0)
+			conf3 := NewDefaultConf(ModeBuild)
+			conf3.OutFile = out
+			conf3.GoBuildFlags = buildFlags
+			if _, err := Build(Invocation{Args: []string{"."}, Dir: appDir, Config: conf3, artifactOnly: true}); err != nil {
+				t.Fatalf("%s: build after pin/go.mod edit failed: %v", arm.name, err)
+			}
+			runAndCheckOutput(t, out, "after-pin-bump", "v1.1.0")
+			if preloadExeHits.Load() != 0 || appHits.Load() != 0 {
+				t.Fatalf("%s: expected zero preload/pkggraph hits after pin/go.mod edit, got exe=%d app=%d",
+					arm.name, preloadExeHits.Load(), appHits.Load())
+			}
+
+			// 4. Confirm -a also outputs v1.1.0.
+			outForce := filepath.Join(t.TempDir(), "appbin-force")
+			confForce := NewDefaultConf(ModeBuild)
+			confForce.OutFile = outForce
+			confForce.GoBuildFlags = buildFlags
+			confForce.ForceRebuild = true
+			if _, err := Build(Invocation{Args: []string{"."}, Dir: appDir, Config: confForce, artifactOnly: true}); err != nil {
+				t.Fatalf("%s: -a build failed: %v", arm.name, err)
+			}
+			runAndCheckOutput(t, outForce, "force", "v1.1.0")
+		})
+	}
+}
+
+func TestPreLoadUserOverlayGoModOverlappingReplaceAmbiguousImportAAndB(t *testing.T) {
+	if runtime.GOOS != "darwin" {
+		t.Skip("Darwin native executable pre-load cache")
+	}
+
+	for _, arm := range []struct {
+		name    string
+		bypassA bool
+	}{
+		{name: "A+B", bypassA: false},
+		{name: "B-only", bypassA: true},
+	} {
+		t.Run(arm.name, func(t *testing.T) {
+			_, _, preloadExeHits := isolatePreloadTestEnv(t)
+			t.Setenv("GOWORK", "off")
+
+			root := t.TempDir()
+			appDir := filepath.Join(root, "app")
+			libDir := filepath.Join(root, "lib")
+			libSubDir := filepath.Join(root, "libsub")
+			ovDir := filepath.Join(root, "overlay")
+			for _, d := range []string{
+				appDir,
+				filepath.Join(libDir, "sub", "dep"),
+				libSubDir,
+				ovDir,
+			} {
+				if err := os.MkdirAll(d, 0o755); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			writeFile(t, filepath.Join(libDir, "go.mod"), "module example.org/lib\n\ngo 1.24\n")
+			writeFile(t, filepath.Join(libDir, "sub", "dep", "dep.go"), "package dep\n\nconst Value = \"old\"\n")
+
+			writeFile(t, filepath.Join(libSubDir, "go.mod"), "module example.org/lib/sub\n\ngo 1.24\n")
+			writeFile(t, filepath.Join(libSubDir, "placeholder.go"), "package sub\n")
+
+			// On-disk go.mod has NO replaces; the overlapping local replaces exist
+			// only in the user -overlay replacement for go.mod.
+			diskGoMod := filepath.Join(appDir, "go.mod")
+			writeFile(t, diskGoMod, "module example.org/app\n\ngo 1.24\n")
+			ovGoMod := filepath.Join(ovDir, "go.mod")
+			writeFile(t, ovGoMod, `module example.org/app
+
+go 1.24
+
+require (
+	example.org/lib v0.0.0
+	example.org/lib/sub v0.0.0
+)
+
+replace (
+	example.org/lib => ../lib
+	example.org/lib/sub => ../libsub
+)
+`)
+			ovJSONBytes, err := json.Marshal(struct {
+				Replace map[string]string
+			}{
+				Replace: map[string]string{diskGoMod: ovGoMod},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			ovJSONPath := filepath.Join(ovDir, "overlay.json")
+			writeFile(t, ovJSONPath, string(ovJSONBytes))
+
+			writeFile(t, filepath.Join(appDir, "main.go"), `package main
+
+import "example.org/lib/sub/dep"
+
+func main() {
+	print(dep.Value)
+}
+`)
+
+			appHits, _ := installPkgGraphHitCounter(t)
+			out := filepath.Join(t.TempDir(), "appbin")
+			buildFlags := []string{"-overlay=" + ovJSONPath}
+
+			conf1 := NewDefaultConf(ModeBuild)
+			conf1.OutFile = out
+			conf1.GoBuildFlags = buildFlags
+			if _, err := Build(Invocation{Args: []string{"."}, Dir: appDir, Config: conf1, artifactOnly: true}); err != nil {
+				t.Fatalf("build 1 failed: %v", err)
+			}
+			runAndCheckOutput(t, out, "build1", "old")
+
+			// Introduce the ambiguous package in ../libsub/dep without changing diskGoMod or overlay.
+			if err := os.MkdirAll(filepath.Join(libSubDir, "dep"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			writeFile(t, filepath.Join(libSubDir, "dep", "dep.go"), "package dep\n\nconst Value = \"new\"\n")
+			if arm.bypassA {
+				_ = os.Remove(out)
+			}
+			preloadExeHits.Store(0)
+			appHits.Store(0)
+
+			conf2 := NewDefaultConf(ModeBuild)
+			conf2.OutFile = out
+			conf2.GoBuildFlags = buildFlags
+			if _, err2 := Build(Invocation{Args: []string{"."}, Dir: appDir, Config: conf2, artifactOnly: true}); err2 == nil {
+				t.Fatalf("%s: expected ambiguous import error with user -overlay go.mod (exe=%d app=%d)",
+					arm.name, preloadExeHits.Load(), appHits.Load())
+			}
+			if preloadExeHits.Load() != 0 || appHits.Load() != 0 {
+				t.Fatalf("%s: expected zero preload/pkggraph hits, got exe=%d app=%d",
+					arm.name, preloadExeHits.Load(), appHits.Load())
+			}
+
+			confForce := NewDefaultConf(ModeBuild)
+			confForce.OutFile = filepath.Join(t.TempDir(), "appbin-force")
+			confForce.GoBuildFlags = buildFlags
+			confForce.ForceRebuild = true
+			if _, forceErr := Build(Invocation{Args: []string{"."}, Dir: appDir, Config: confForce, artifactOnly: true}); forceErr == nil {
+				t.Fatalf("%s: expected -a to fail with ambiguous import", arm.name)
+			}
+		})
+	}
+}
+
+func TestPreLoadMidBuildTestFileInvalidImportPathAbandonsAAndB(t *testing.T) {
+	if runtime.GOOS != "darwin" {
+		t.Skip("Darwin native executable pre-load cache")
+	}
+
+	// Unit check on isValidGoImportPath matching cmd/go/internal/modindex.isValidImport.
+	for _, tc := range []struct {
+		path string
+		want bool
+	}{
+		{"fmt", true},
+		{"example.org/foo/bar", true},
+		{"./rel", true},
+		{"", false},
+		{"bad path", false},
+		{"bad!path", false},
+		{"a\tb", false},
+	} {
+		if got := isValidGoImportPath(tc.path); got != tc.want {
+			t.Fatalf("isValidGoImportPath(%q) = %t, want %t", tc.path, got, tc.want)
+		}
+	}
+
+	for _, arm := range []struct {
+		name    string
+		bypassA bool
+	}{
+		{name: "A+B", bypassA: false},
+		{name: "B-only", bypassA: true},
+	} {
+		t.Run(arm.name, func(t *testing.T) {
+			_, _, preloadExeHits := isolatePreloadTestEnv(t)
+			t.Setenv("GOWORK", "off")
+
+			dir := t.TempDir()
+			writeFile(t, filepath.Join(dir, "go.mod"), "module example.org/testbadimp\n\ngo 1.24\n")
+			mainPath := filepath.Join(dir, "main.go")
+			testPath := filepath.Join(dir, "main_test.go")
+			writeFile(t, mainPath, "package main\n\nfunc main() {\n\tprint(42)\n}\n")
+			writeFile(t, testPath, "package main\n\nfunc TestValue() {\n\t_ = 1\n}\n")
+
+			appHits, _ := installPkgGraphHitCounter(t)
+			out := filepath.Join(t.TempDir(), "appbin")
+
+			// 1. Warm up project.
+			conf1 := NewDefaultConf(ModeBuild)
+			conf1.OutFile = out
+			if _, err := Build(Invocation{Args: []string{"."}, Dir: dir, Config: conf1, artifactOnly: true}); err != nil {
+				t.Fatalf("build 1 failed: %v", err)
+			}
+			runAndCheckOutput(t, out, "build1", "42")
+
+			// 2. Verify test body edit continues reusing cache fast path.
+			writeFile(t, testPath, "package main\n\nfunc TestValue() {\n\t_ = 2\n}\n")
+			if arm.bypassA {
+				_ = os.Remove(out)
+			}
+			preloadExeHits.Store(0)
+			appHits.Store(0)
+			confBody := NewDefaultConf(ModeBuild)
+			confBody.OutFile = out
+			if _, err := Build(Invocation{Args: []string{"."}, Dir: dir, Config: confBody, artifactOnly: true}); err != nil {
+				t.Fatalf("body-edit warm build failed: %v", err)
+			}
+			runAndCheckOutput(t, out, "body-edit", "42")
+			if arm.bypassA {
+				if appHits.Load() != 1 {
+					t.Fatalf("B-only: expected 1 pkggraph hit on test body edit, got %d", appHits.Load())
+				}
+			} else if preloadExeHits.Load() != 1 {
+				t.Fatalf("A+B: expected 1 preload exe hit on test body edit, got %d", preloadExeHits.Load())
+			}
+
+			// 3. Trigger pkg-graph rebuild and inject `import "bad path"` into
+			//    main_test.go after go list returns and before saveCachedPkgGraph.
+			writeFile(t, mainPath, "package main\n\nimport _ \"runtime\"\n\nfunc main() {\n\tprint(42)\n}\n")
+			var injected atomic.Bool
+			oldSaveHook := preloadPkgGraphBeforeSaveHook
+			preloadPkgGraphBeforeSaveHook = func(prefix string) {
+				if prefix == "pkggraph" && injected.CompareAndSwap(false, true) {
+					writeFile(t, testPath, "package main\n\nimport \"bad path\"\n\nfunc TestValue() {\n\t_ = 2\n}\n")
+				}
+			}
+			t.Cleanup(func() { preloadPkgGraphBeforeSaveHook = oldSaveHook })
+
+			conf2 := NewDefaultConf(ModeBuild)
+			conf2.OutFile = out
+			if _, err := Build(Invocation{Args: []string{"."}, Dir: dir, Config: conf2, artifactOnly: true}); err != nil {
+				t.Fatalf("build 2 failed: %v", err)
+			}
+			preloadPkgGraphBeforeSaveHook = oldSaveHook
+			if !injected.Load() {
+				t.Fatal("expected preloadPkgGraphBeforeSaveHook to fire during pkggraph rebuild")
+			}
+
+			// 4. Subsequent build (no further edits) must fail like -a with invalid import path.
+			if arm.bypassA {
+				_ = os.Remove(out)
+			}
+			preloadExeHits.Store(0)
+			appHits.Store(0)
+			conf3 := NewDefaultConf(ModeBuild)
+			conf3.OutFile = out
+			_, err3 := Build(Invocation{Args: []string{"."}, Dir: dir, Config: conf3, artifactOnly: true})
+			if err3 == nil {
+				t.Fatalf("%s: expected invalid import path error after mid-build bad test import (exe=%d app=%d)",
+					arm.name, preloadExeHits.Load(), appHits.Load())
+			}
+			if !strings.Contains(err3.Error(), "invalid import path") {
+				t.Fatalf("%s: expected 'invalid import path' error, got: %v", arm.name, err3)
+			}
+			if preloadExeHits.Load() != 0 || appHits.Load() != 0 {
+				t.Fatalf("%s: expected zero preload/pkggraph hits, got exe=%d app=%d",
+					arm.name, preloadExeHits.Load(), appHits.Load())
+			}
+
+			confForce := NewDefaultConf(ModeBuild)
+			confForce.OutFile = filepath.Join(t.TempDir(), "appbin-force")
+			confForce.ForceRebuild = true
+			if _, forceErr := Build(Invocation{Args: []string{"."}, Dir: dir, Config: confForce, artifactOnly: true}); forceErr == nil || !strings.Contains(forceErr.Error(), "invalid import path") {
+				t.Fatalf("%s: expected -a to fail with 'invalid import path', got: %v", arm.name, forceErr)
 			}
 		})
 	}

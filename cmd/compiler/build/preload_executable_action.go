@@ -24,6 +24,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"unicode"
 
 	"github.com/xgo-dev/llgo/cmd/compiler/env"
 	"github.com/xgo-dev/llgo/cmd/compiler/goembed"
@@ -306,9 +307,12 @@ func preLoadExecutableKey(c *context, cfg *packages.Config, sourceGo sourceGoCon
 		}
 	}
 	// Hash any user-supplied -overlay JSON and its referenced replacement targets.
-	if hasUserOverlayFlag(filteredFlags) {
-		userOverlay, err := cgoGoOverlay(&packages.Config{Dir: cfg.Dir, BuildFlags: filteredFlags})
-		if err != nil {
+	userOverlay, ok := loadUserOverlayForPreload(cfg.Dir, c.commands, filteredFlags)
+	if !ok {
+		return ""
+	}
+	if len(userOverlay) > 0 {
+		if userOverlayTouchesModuleControlFile(userOverlay) {
 			return ""
 		}
 		keys := make([]string, 0, len(userOverlay))
@@ -557,6 +561,7 @@ func recordGoWorkMemberModules(h io.Writer, workPath string, overlay map[string]
 		recordSiblingDirExists(h, "workmodvendor", goMod, "vendor")
 		recordOptionalFileHash(h, "workmodvendormodules", filepath.Join(dir, "vendor", "modules.txt"), overlay)
 	}
+	seenWorkRep := make(map[string]bool)
 	for _, rep := range wf.Replace {
 		if rep == nil || rep.Old.Path == "" || rep.New.Version != "" || rep.New.Path == "" {
 			continue
@@ -571,6 +576,12 @@ func recordGoWorkMemberModules(h io.Writer, workPath string, overlay map[string]
 				modPath: rep.Old.Path,
 				dir:     targetDir,
 			})
+			if !seenWorkRep[targetDir] {
+				seenWorkRep[targetDir] = true
+				if !recordLocalReplaceTargetGoMod(h, "workrepmod", targetDir, overlay, &requires) {
+					return false
+				}
+			}
 		} else if os.IsNotExist(err) {
 			fmt.Fprintf(h, "workrepmiss=%s\x00", targetDir)
 		} else {
@@ -620,6 +631,7 @@ func collectGoModProviders(h io.Writer, modRootDir, modFilePath string, overlay 
 		modPath: mf.Module.Mod.Path,
 		dir:     modRootDir,
 	})
+	seenRepDir := make(map[string]bool)
 	for _, rep := range mf.Replace {
 		if rep == nil || rep.Old.Path == "" || rep.New.Version != "" || rep.New.Path == "" {
 			continue
@@ -636,6 +648,12 @@ func collectGoModProviders(h io.Writer, modRootDir, modFilePath string, overlay 
 				modPath: rep.Old.Path,
 				dir:     targetDir,
 			})
+			if !seenRepDir[targetDir] {
+				seenRepDir[targetDir] = true
+				if !recordLocalReplaceTargetGoMod(h, "modrepmod", targetDir, overlay, requires) {
+					return false
+				}
+			}
 		} else if os.IsNotExist(err) {
 			// Sentinel nonexistent replace targets (e.g. ./FORBIDDEN_DEPENDENCY)
 			// cannot currently provide packages; hash their absence so creating
@@ -644,6 +662,37 @@ func collectGoModProviders(h io.Writer, modRootDir, modFilePath string, overlay 
 		} else {
 			return false
 		}
+	}
+	for _, req := range mf.Require {
+		if req != nil && req.Mod.Path != "" {
+			*requires = append(*requires, req.Mod.Path)
+		}
+	}
+	return true
+}
+
+// recordLocalReplaceTargetGoMod hashes a local replace target's go.mod and
+// records its required module paths, even when no package from the replaced
+// module enters the import graph (its requirements still participate in MVS).
+func recordLocalReplaceTargetGoMod(h io.Writer, tag, targetDir string, overlay map[string][]byte, requires *[]string) bool {
+	targetGoMod := filepath.Join(filepath.Clean(targetDir), "go.mod")
+	recordOptionalFileHash(h, tag, targetGoMod, overlay)
+	var data []byte
+	if overlay != nil {
+		if ov, ok := overlay[targetGoMod]; ok {
+			data = ov
+		}
+	}
+	if data == nil {
+		var err error
+		data, err = os.ReadFile(targetGoMod)
+		if err != nil {
+			return os.IsNotExist(err)
+		}
+	}
+	mf, err := modfile.ParseLax(targetGoMod, data, nil)
+	if err != nil || mf == nil {
+		return false
 	}
 	for _, req := range mf.Require {
 		if req != nil && req.Mod.Path != "" {
@@ -753,16 +802,79 @@ func verifyPackageDirDiscoveredFiles(p *packages.Package, entries []os.DirEntry,
 	return true
 }
 
-func hasUserOverlayFlag(flags []string) bool {
+func overlayFileFromFlags(flags []string) (string, bool) {
+	var file string
+	var set bool
 	for i := 0; i < len(flags); i++ {
-		if flags[i] == "-overlay" && i+1 < len(flags) {
-			return true
+		f := flags[i]
+		if (f == "-overlay" || f == "--overlay") && i+1 < len(flags) {
+			file = flags[i+1]
+			set = true
+			i++
+		} else if strings.HasPrefix(f, "-overlay=") {
+			file = strings.TrimPrefix(f, "-overlay=")
+			set = true
+		} else if strings.HasPrefix(f, "--overlay=") {
+			file = strings.TrimPrefix(f, "--overlay=")
+			set = true
 		}
-		if strings.HasPrefix(flags[i], "-overlay=") {
+	}
+	return file, set
+}
+
+func effectiveUserOverlayFlag(cmdEnv commandEnv, flags []string) string {
+	var file string
+	if goflags := commandEnvLookup(cmdEnv, "GOFLAGS"); goflags != "" {
+		if words, err := quoted.Split(goflags); err == nil {
+			if f, set := overlayFileFromFlags(words); set {
+				file = f
+			}
+		}
+	}
+	if f, set := overlayFileFromFlags(flags); set {
+		file = f
+	}
+	return file
+}
+
+func loadUserOverlayForPreload(dir string, cmdEnv commandEnv, flags []string) (map[string]string, bool) {
+	file := effectiveUserOverlayFlag(cmdEnv, flags)
+	if file == "" {
+		return nil, true
+	}
+	baseDir := dir
+	if baseDir == "" {
+		baseDir = cmdEnv.dir
+	}
+	userOverlay, err := cgoGoOverlay(&packages.Config{
+		Dir:        baseDir,
+		BuildFlags: []string{"-overlay=" + file},
+	})
+	if err != nil {
+		return nil, false
+	}
+	return userOverlay, true
+}
+
+func userOverlayTouchesModuleControlFile(userOverlay map[string]string) bool {
+	for logicalPath := range userOverlay {
+		clean := filepath.ToSlash(filepath.Clean(logicalPath))
+		base := path.Base(clean)
+		if strings.HasSuffix(base, ".mod") ||
+			strings.HasSuffix(base, ".sum") ||
+			strings.HasSuffix(base, ".work") ||
+			base == "go.work" ||
+			strings.HasSuffix(clean, "/vendor/modules.txt") ||
+			clean == "vendor/modules.txt" {
 			return true
 		}
 	}
 	return false
+}
+
+func hasUserOverlayFlag(flags []string) bool {
+	file, _ := overlayFileFromFlags(flags)
+	return file != ""
 }
 
 func findUpwardFilePath(dir, filename string) string {
@@ -1171,12 +1283,10 @@ func (c *context) capturePreLoadExecutable(invKey, outputPath string, altPkgs []
 			}
 			filteredFlags = append(filteredFlags, f)
 		}
-		if hasUserOverlayFlag(filteredFlags) {
-			var err error
-			userOverlay, err = cgoGoOverlay(&packages.Config{Dir: c.conf.Dir, BuildFlags: filteredFlags})
-			if err != nil {
-				return nil
-			}
+		var ok bool
+		userOverlay, ok = loadUserOverlayForPreload(c.conf.Dir, c.commands, filteredFlags)
+		if !ok || userOverlayTouchesModuleControlFile(userOverlay) {
+			return nil
 		}
 	}
 
@@ -2127,6 +2237,19 @@ func isGoTestCandidateFile(name string) bool {
 	return name != "" && name[0] != '.' && name[0] != '_' && strings.HasSuffix(name, "_test.go")
 }
 
+// isValidGoImportPath matches cmd/go/internal/modindex.isValidImport so
+// header validation rejects malformed import paths (e.g. spaces or empty
+// string) that go/parser accepts in ImportsOnly mode.
+func isValidGoImportPath(s string) bool {
+	const illegalChars = `!"#$%&'()*,:;<=>?[\]^{|}` + "`\uFFFD"
+	for _, r := range s {
+		if !unicode.IsGraphic(r) || unicode.IsSpace(r) || strings.ContainsRune(illegalChars, r) {
+			return false
+		}
+	}
+	return s != ""
+}
+
 // computeTestFileHeaderSig parses only the package clause, leading build
 // constraints, and import block of a *_test.go file. Editing test function
 // bodies outside the header leaves the signature unchanged so non-test builds
@@ -2143,7 +2266,7 @@ func computeTestFileHeaderSig(path string, data []byte) (pkgName, sig string, im
 			return "", "", false, false
 		}
 		unquoted, err := strconv.Unquote(imp.Path.Value)
-		if err != nil {
+		if err != nil || !isValidGoImportPath(unquoted) {
 			return "", "", false, false
 		}
 		if unquoted == "C" {

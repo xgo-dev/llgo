@@ -147,9 +147,12 @@ func preloadPkgGraphKey(prefix string, conf *Config, cfg *packages.Config, dedup
 			fmt.Fprintf(h, "ov=%s\x00%s\x00", k, digestBytes(conf.Overlay[k]))
 		}
 	}
-	if hasUserOverlayFlag(filteredFlags) {
-		userOverlay, err := cgoGoOverlay(&packages.Config{Dir: driverCfg.Dir, BuildFlags: filteredFlags})
-		if err != nil {
+	userOverlay, ok := loadUserOverlayForPreload(driverCfg.Dir, cmdEnv, filteredFlags)
+	if !ok {
+		return ""
+	}
+	if len(userOverlay) > 0 {
+		if userOverlayTouchesModuleControlFile(userOverlay) {
 			return ""
 		}
 		keys := make([]string, 0, len(userOverlay))
@@ -235,7 +238,7 @@ func computeGoFileHeaderSig(path string, data []byte) (sig string, ok bool) {
 			return "", false
 		}
 		unquoted, err := strconv.Unquote(imp.Path.Value)
-		if err != nil || unquoted == "C" {
+		if err != nil || unquoted == "C" || !isValidGoImportPath(unquoted) {
 			return "", false
 		}
 		imports = append(imports, imp.Path.Value)
@@ -530,11 +533,10 @@ func saveCachedPkgGraph(c *context, cfg *packages.Config, sourceGo sourceGoConfi
 			}
 			filtered = append(filtered, f)
 		}
-		if hasUserOverlayFlag(filtered) {
-			userOverlay, err = cgoGoOverlay(&packages.Config{Dir: cfg.Dir, BuildFlags: filtered})
-			if err != nil {
-				return
-			}
+		var ok bool
+		userOverlay, ok = loadUserOverlayForPreload(cfg.Dir, commandEnv{dir: cfg.Dir, environ: cfg.Env}, filtered)
+		if !ok || userOverlayTouchesModuleControlFile(userOverlay) {
+			return
 		}
 	}
 
