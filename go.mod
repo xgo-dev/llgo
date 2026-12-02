@@ -13,7 +13,7 @@ require (
 	github.com/qiniu/x v1.19.3
 	github.com/tdewolff/minify/v2 v2.24.19
 	github.com/xgo-dev/llgo/runtime v0.0.0-00010101000000-000000000000
-	github.com/xgo-dev/llvm v0.10.4
+	github.com/xgo-dev/llvm v0.11.0
 	github.com/xgo-dev/plan9asm v0.7.0
 	go.bug.st/serial v1.6.4
 	go.yaml.in/yaml/v3 v3.0.6
@@ -34,6 +34,3 @@ replace github.com/xgo-dev/llgo/runtime => ./runtime
 
 // v0.51.0 plus the generic-method wrapper fix; remove when upstream includes it.
 replace golang.org/x/tools => github.com/xgo-dev/tools v0.51.1
-
-// Temporary LLVM 23 bindings from xgo-dev/llvm#57; remove after its release.
-replace github.com/xgo-dev/llvm => github.com/zhouguangyuan0718/go-llvm v0.0.0-20261118092636-7feaf6b14a63
