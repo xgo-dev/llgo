@@ -143,8 +143,7 @@ int llgo_lifetime_address_wake(uint32_t *notified) {
         resume_notification();
         atomic_store(&signaling, 0);
     } else {
-        // Lock-free 4-state address path (sigWaking -> sigDone): release the
-        // waiter from wait_on_address while wake is still active and verify
+        // Release the waiter from wait_on_address while wake is active and verify
         // that parkFast blocks in waitFastDone until after wake returns.
         atomic_store(&signaling, 1);
         atomic_store(&resume_wait, 1);

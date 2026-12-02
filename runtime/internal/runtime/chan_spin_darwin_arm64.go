@@ -9,10 +9,9 @@ func chanSignalSpinAsm(instruction string)
 
 // On Apple Silicon, YIELD is a 1-cycle no-op (~0.3ns/iter), whereas ISB
 // pauses the pipeline cleanly (~9ns/iter) without burning issue bandwidth.
-// 256 iterations covers ~2.3us of adaptive spinning for fast cross-core
-// handoffs while preventing multi-tens-of-microsecond CPU burn before kernel
-// sleep. On repeated misses, a reused waiter backs off to fastSpin.
-const chanSignalSpinLimit = 256
+// 5120 iterations covers ~47us for queue-head waiters that hold a spin slot.
+// A reused waiter backs off to the initial short spin on repeated misses.
+const chanSignalSpinLimit = 5120
 
 func chanSignalSpinHint() {
 	chanSignalSpinAsm("isb")

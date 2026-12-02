@@ -151,12 +151,9 @@ func (s *chanSignal) waitFastDone() {
 	if atomic.Load(&s.notified) == sigDone {
 		return
 	}
-	// Keep the preexisting 256-hint budget, or the longer platform budget,
-	// so a notifier finishing its wake syscall can avoid a second park.
-	spinLimit := chanSignalSpinLimit
-	if spinLimit < 256 {
-		spinLimit = 256
-	}
+	// Give the notifier a short window to finish the wake syscall before
+	// parking on the completion bucket. The handoff spin has its own budget.
+	const spinLimit = 256
 	for i := 0; i < spinLimit; i++ {
 		chanSignalSpinHint()
 		if atomic.Load(&s.notified) == sigDone {
