@@ -4,6 +4,7 @@ package runtime
 
 import (
 	latomic "sync/atomic"
+	"unsafe"
 
 	c "github.com/xgo-dev/llgo/runtime/internal/clite"
 	psync "github.com/xgo-dev/llgo/runtime/internal/sync"
@@ -14,6 +15,24 @@ import (
 // allocate or retain per-address entries in a global map. Older macOS versions
 // fall back to a refcounted condvar side table keyed by *uint32.
 var darwinSemaBackend uint32 // 0=unknown, 1=cond, 2=address
+
+const darwinSemaWaitBuckets = 64
+
+type darwinSemaWaitBucket struct {
+	waiters uint32
+	_       [124]byte // 128-byte Apple Silicon cache line
+}
+
+// Track threads committed to kernel WaitUint32 per hashed semaphore address so
+// semaReleaseNative skips redundant os_sync_wake_by_address_any syscalls when
+// no waiter is parked in the kernel.
+var darwinSemaWaiters [darwinSemaWaitBuckets]darwinSemaWaitBucket
+
+func darwinSemaWaitSlot(addr *uint32) *uint32 {
+	h := uintptr(unsafe.Pointer(addr))
+	h ^= h >> 16
+	return &darwinSemaWaiters[(h>>3)&(darwinSemaWaitBuckets-1)].waiters
+}
 
 func darwinUseAddressSema() bool {
 	b := latomic.LoadUint32(&darwinSemaBackend)
@@ -87,10 +106,21 @@ func semaAcquire(addr *uint32) {
 	if darwinUseAddressSema() {
 		for {
 			value := latomic.LoadUint32(addr)
-			if value != 0 && latomic.CompareAndSwapUint32(addr, value, value-1) {
-				return
+			if value != 0 {
+				if latomic.CompareAndSwapUint32(addr, value, value-1) {
+					return
+				}
+				continue
 			}
-			if err := psync.WaitUint32(addr, 0); err != 0 && !psync.WaitErrnoRetryable(err) {
+			slot := darwinSemaWaitSlot(addr)
+			latomic.AddUint32(slot, 1)
+			if value = latomic.LoadUint32(addr); value != 0 {
+				latomic.AddUint32(slot, ^uint32(0))
+				continue
+			}
+			err := psync.WaitUint32(addr, 0)
+			latomic.AddUint32(slot, ^uint32(0))
+			if err != 0 && !psync.WaitErrnoRetryable(err) {
 				// Avoid pinning a core in a tight spin if the kernel wait
 				// fails persistently (e.g. ENOMEM/EFAULT).
 				c.Usleep(100)
@@ -126,7 +156,9 @@ func semaAcquire(addr *uint32) {
 func semaReleaseNative(addr *uint32) {
 	if darwinUseAddressSema() {
 		latomic.AddUint32(addr, 1)
-		psync.WakeUint32(addr)
+		if latomic.LoadUint32(darwinSemaWaitSlot(addr)) != 0 {
+			psync.WakeUint32(addr)
+		}
 		return
 	}
 	latomic.AddUint32(addr, 1)
