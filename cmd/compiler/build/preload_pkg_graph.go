@@ -94,7 +94,12 @@ func preloadPkgGraphCachePath(cacheRoot, prefix, key string) string {
 	return filepath.Join(cacheRoot, "meta", prefix+"-"+key+".bin")
 }
 
-func preloadPkgGraphKey(prefix string, conf *Config, cfg *packages.Config, dedup packages.Deduper, sourceGo sourceGoConfig, llgoFiles map[string][]string, patterns []string) (key, ctxDigest string) {
+type preloadPkgGraphGuard struct {
+	ctxDigest  string
+	statDigest string
+}
+
+func preloadPkgGraphKey(prefix string, conf *Config, cfg *packages.Config, dedup packages.Deduper, sourceGo sourceGoConfig, llgoFiles map[string][]string, patterns []string) (key string, guard preloadPkgGraphGuard) {
 	driverCfg := packages.MetadataConfig(dedup, cfg)
 	internalOverlayFlag := ""
 	if conf != nil && conf.sourceOverlayFile != "" {
@@ -170,10 +175,11 @@ func preloadPkgGraphKey(prefix string, conf *Config, cfg *packages.Config, dedup
 		overlay = conf.Overlay
 	}
 	var ok bool
-	ctxDigest, _, _, ok = computePreloadModuleContextDigest(driverCfg.Dir, cmdEnv, filteredFlags, driverCfg.BuildFlags, sourceGo, overlay)
+	ctxDigest, statDigest, _, _, ok := computePreloadModuleContextDigest(driverCfg.Dir, cmdEnv, filteredFlags, driverCfg.BuildFlags, sourceGo, overlay)
 	if !ok {
-		return "", ""
+		return "", preloadPkgGraphGuard{}
 	}
+	guard = preloadPkgGraphGuard{ctxDigest: ctxDigest, statDigest: statDigest}
 	fmt.Fprintf(h, "modctx=%s\x00", ctxDigest)
 	if goBin, ok := lookPathInCommandEnv(cmdEnv, "go"); ok {
 		if fi, err := os.Stat(goBin); err == nil {
@@ -181,7 +187,7 @@ func preloadPkgGraphKey(prefix string, conf *Config, cfg *packages.Config, dedup
 		}
 	}
 
-	return hex.EncodeToString(h.Sum(nil)), ctxDigest
+	return hex.EncodeToString(h.Sum(nil)), guard
 }
 
 // isGraphSensitiveGoSource reports whether a Go source file contains any
@@ -250,20 +256,20 @@ func computeGoFileHeaderSig(path string, data []byte) (sig string, ok bool) {
 	return hex.EncodeToString(h.Sum(nil)), true
 }
 
-func tryLoadCachedPkgGraph(c *context, cfg *packages.Config, dedup packages.Deduper, sourceGo sourceGoConfig, llgoFiles map[string][]string, patterns []string, prefix string, allowBodyEdits bool) (roots []*packages.Package, patchImports []string, key, ctxDigest string, hit bool) {
-	key, ctxDigest = preloadPkgGraphKey(prefix, c.buildConf, cfg, dedup, sourceGo, llgoFiles, patterns)
+func tryLoadCachedPkgGraph(c *context, cfg *packages.Config, dedup packages.Deduper, sourceGo sourceGoConfig, llgoFiles map[string][]string, patterns []string, prefix string, allowBodyEdits bool) (roots []*packages.Package, patchImports []string, key string, guard preloadPkgGraphGuard, hit bool) {
+	key, guard = preloadPkgGraphKey(prefix, c.buildConf, cfg, dedup, sourceGo, llgoFiles, patterns)
 	if key == "" {
-		return nil, nil, "", "", false
+		return nil, nil, "", preloadPkgGraphGuard{}, false
 	}
 	cacheRoot := c.ensureCacheManager().root
 	path := preloadPkgGraphCachePath(cacheRoot, prefix, key)
 	raw, err := os.ReadFile(path)
 	if err != nil {
-		return nil, nil, key, ctxDigest, false
+		return nil, nil, key, guard, false
 	}
 	var rec cachedPkgGraph
 	if unmarshalCachedPkgGraph(raw, &rec) != nil || rec.Version != preloadPkgGraphVersion || rec.Key != key || len(rec.GraphJSON) == 0 {
-		return nil, nil, key, ctxDigest, false
+		return nil, nil, key, guard, false
 	}
 
 	fsWorkers := preloadFSWorkers(c.buildConf.parallelism())
@@ -279,7 +285,7 @@ func tryLoadCachedPkgGraph(c *context, cfg *packages.Config, dedup packages.Dedu
 		var matchOK bool
 		testMatchCtx, matchOK = probeCtx.newPreloadMatchContext()
 		if !matchOK {
-			return nil, nil, key, ctxDigest, false
+			return nil, nil, key, guard, false
 		}
 	}
 
@@ -287,44 +293,44 @@ func tryLoadCachedPkgGraph(c *context, cfg *packages.Config, dedup packages.Dedu
 	// *_test.go headers first so structural edits invalidate immediately
 	// without scanning GOROOT/GOMODCACHE.
 	if !verifyWatchedDirsWithCache(rec.LocalDirs, excludeDir, excludeName, fsWorkers, scanCache) {
-		return nil, nil, key, ctxDigest, false
+		return nil, nil, key, guard, false
 	}
 	if !verifyWatchedFileListWithCache(rec.LocalStrictFiles, fsWorkers, scanCache) {
-		return nil, nil, key, ctxDigest, false
+		return nil, nil, key, guard, false
 	}
 	localGoHashes, ok := verifyCachedGoFilesWithContext(rec.LocalGoFiles, allowBodyEdits, c, cfg, sourceGo, fsWorkers, scanCache)
 	if !ok {
-		return nil, nil, key, ctxDigest, false
+		return nil, nil, key, guard, false
 	}
 	resolvedLocalTests, ok := verifyCachedTestFilesWithContext(rec.LocalTestFiles, testMatchCtx, fsWorkers, scanCache)
 	if !ok {
-		return nil, nil, key, ctxDigest, false
+		return nil, nil, key, guard, false
 	}
 
 	// Tier 2: check external dirs, missing paths, external strict files,
 	// external Go files, and external *_test.go headers using bounded
 	// filesystem concurrency and the shared scan cache.
 	if !verifyWatchedDirsWithCache(rec.ExternalDirs, excludeDir, excludeName, fsWorkers, scanCache) {
-		return nil, nil, key, ctxDigest, false
+		return nil, nil, key, guard, false
 	}
 	if !verifyMissingPathsParallel(rec.WatchedMiss, fsWorkers) {
-		return nil, nil, key, ctxDigest, false
+		return nil, nil, key, guard, false
 	}
 	if !verifyWatchedFileListWithCache(rec.ExternalStrictFiles, fsWorkers, scanCache) {
-		return nil, nil, key, ctxDigest, false
+		return nil, nil, key, guard, false
 	}
 	extGoHashes, ok := verifyCachedGoFilesWithContext(rec.ExternalGoFiles, allowBodyEdits, c, cfg, sourceGo, fsWorkers, scanCache)
 	if !ok {
-		return nil, nil, key, ctxDigest, false
+		return nil, nil, key, guard, false
 	}
 	resolvedExtTests, ok := verifyCachedTestFilesWithContext(rec.ExternalTestFiles, testMatchCtx, fsWorkers, scanCache)
 	if !ok {
-		return nil, nil, key, ctxDigest, false
+		return nil, nil, key, guard, false
 	}
 
 	decoded, err := packages.UnmarshalMetadataGraph(rec.GraphJSON)
 	if err != nil || len(decoded) == 0 {
-		return nil, nil, key, ctxDigest, false
+		return nil, nil, key, guard, false
 	}
 
 	// Record T1-verified file digests and directory stats for downstream
@@ -379,7 +385,7 @@ func tryLoadCachedPkgGraph(c *context, cfg *packages.Config, dedup packages.Dedu
 	if preloadPkgGraphHitHook != nil {
 		preloadPkgGraphHitHook(prefix)
 	}
-	return decoded, rec.PatchImports, key, ctxDigest, true
+	return decoded, rec.PatchImports, key, guard, true
 }
 
 func cachedGoFileContains(sorted []cachedGoFileMeta, target string) bool {
@@ -480,7 +486,7 @@ func plannedExecutableOutputPath(dir string, conf *Config, initial []*packages.P
 	return filepath.Clean(out.Out)
 }
 
-func saveCachedPkgGraph(c *context, cfg *packages.Config, sourceGo sourceGoConfig, llgoFiles map[string][]string, prefix, key, expectedCtxDigest string, roots []*packages.Package, patchImports []string, excludeOutputPath string, allowBodyEdits bool) {
+func saveCachedPkgGraph(c *context, cfg *packages.Config, sourceGo sourceGoConfig, llgoFiles map[string][]string, prefix, key string, expectedGuard preloadPkgGraphGuard, roots []*packages.Package, patchImports []string, excludeOutputPath string, allowBodyEdits bool) {
 	if preloadPkgGraphBeforeSaveHook != nil {
 		preloadPkgGraphBeforeSaveHook(prefix)
 	}
@@ -506,6 +512,7 @@ func saveCachedPkgGraph(c *context, cfg *packages.Config, sourceGo sourceGoConfi
 	if c.buildConf != nil {
 		overlay = c.buildConf.Overlay
 	}
+	var verifyModuleContext func() bool
 	if cfg != nil {
 		internalFlag := ""
 		if c.buildConf != nil && c.buildConf.sourceOverlayFile != "" {
@@ -518,14 +525,20 @@ func saveCachedPkgGraph(c *context, cfg *packages.Config, sourceGo sourceGoConfi
 			filtered = append(filtered, f)
 		}
 		cmdEnv := commandEnv{dir: cfg.Dir, environ: cfg.Env}
-		currentCtxDigest, providers, uov, ok := computePreloadModuleContextDigest(cfg.Dir, cmdEnv, filtered, cfg.BuildFlags, sourceGo, overlay)
-		if !ok || currentCtxDigest == "" || (expectedCtxDigest != "" && currentCtxDigest != expectedCtxDigest) {
+		currentCtxDigest, currentStatDigest, providers, uov, ok := computePreloadModuleContextDigest(cfg.Dir, cmdEnv, filtered, cfg.BuildFlags, sourceGo, overlay)
+		if !ok || currentCtxDigest == "" ||
+			(expectedGuard.ctxDigest != "" && currentCtxDigest != expectedGuard.ctxDigest) ||
+			(expectedGuard.statDigest != "" && currentStatDigest != expectedGuard.statDigest) {
 			return
 		}
 		if !loadedPackagesMatchLocalProviders(providers, roots) {
 			return
 		}
 		userOverlay = uov
+		verifyModuleContext = func() bool {
+			gotDigest, gotStatDigest, _, _, gotOK := computePreloadModuleContextDigest(cfg.Dir, cmdEnv, filtered, cfg.BuildFlags, sourceGo, overlay)
+			return gotOK && gotDigest == currentCtxDigest && gotStatDigest == currentStatDigest
+		}
 	}
 	workers := max(1, c.buildConf.parallelism())
 
@@ -929,6 +942,9 @@ func saveCachedPkgGraph(c *context, cfg *packages.Config, sourceGo sourceGoConfi
 		LocalDirs:           localDirs,
 		ExternalDirs:        extDirs,
 		WatchedMiss:         watchedMiss,
+	}
+	if verifyModuleContext != nil && !verifyModuleContext() {
+		return
 	}
 	raw := marshalCachedPkgGraph(&rec)
 	path := preloadPkgGraphCachePath(c.ensureCacheManager().root, prefix, key)

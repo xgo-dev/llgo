@@ -32,6 +32,7 @@ import (
 	"github.com/xgo-dev/llgo/cmd/compiler/packages"
 	"github.com/xgo-dev/llgo/cmd/compiler/quoted"
 	"golang.org/x/mod/modfile"
+	"golang.org/x/mod/semver"
 )
 
 const preloadExecutableReceiptVersion = 7
@@ -331,11 +332,12 @@ func preLoadExecutableKey(c *context, cfg *packages.Config, sourceGo sourceGoCon
 	if modCtxDir == "" {
 		modCtxDir = cfg.Dir
 	}
-	ctxDigest, _, _, ok := computePreloadModuleContextDigest(modCtxDir, c.commands, filteredFlags, cfg.BuildFlags, sourceGo, conf.Overlay)
+	ctxDigest, statDigest, _, _, ok := computePreloadModuleContextDigest(modCtxDir, c.commands, filteredFlags, cfg.BuildFlags, sourceGo, conf.Overlay)
 	if !ok {
 		return ""
 	}
 	c.preloadCtxDigest = ctxDigest
+	c.preloadCtxStatDigest = statDigest
 	fmt.Fprintf(h, "modctx=%s\x00", ctxDigest)
 	if goBin, ok := lookPathInCommandEnv(c.commands, "go"); ok {
 		if fi, err := os.Stat(goBin); err == nil {
@@ -423,7 +425,7 @@ func modSumFilePath(modFile string) string {
 }
 
 func recordModuleAndWorkspaceContext(h io.Writer, dir string, cmdEnv commandEnv, filteredFlags, buildFlags []string, sourceGo sourceGoConfig, overlay map[string][]byte) bool {
-	_, ok := resolveModuleAndWorkspaceContext(h, dir, cmdEnv, filteredFlags, buildFlags, sourceGo, overlay)
+	_, ok := resolveModuleAndWorkspaceContext(h, nil, dir, cmdEnv, filteredFlags, buildFlags, sourceGo, overlay)
 	return ok
 }
 
@@ -434,7 +436,104 @@ func effectiveGo111Module(cmdEnv commandEnv, sourceGo sourceGoConfig) string {
 	return sourceGo.GO111MODULE
 }
 
-func computePreloadModuleContextDigest(dir string, cmdEnv commandEnv, filteredFlags, buildFlags []string, sourceGo sourceGoConfig, overlay map[string][]byte) (digest string, providers preloadModuleProviders, userOverlay map[string]string, ok bool) {
+func recordControlFileStat(statH io.Writer, tag, path string, overlay map[string][]byte) {
+	if statH == nil || path == "" {
+		return
+	}
+	path = filepath.Clean(path)
+	if overlay != nil {
+		if _, ok := overlay[path]; ok {
+			fmt.Fprintf(statH, "%s=overlay:%s\x00", tag, path)
+			return
+		}
+	}
+	writeStat := func(prefix string, fi os.FileInfo, err error) {
+		if err != nil {
+			if os.IsNotExist(err) {
+				fmt.Fprintf(statH, "%s=missing:%s\x00", prefix, path)
+			} else {
+				fmt.Fprintf(statH, "%s=err:%s:%v\x00", prefix, path, err)
+			}
+			return
+		}
+		dev, ino, csec, cnsec, hasID := statFileIdentity(fi)
+		fmt.Fprintf(statH, "%s=%s:%d:%d:%d:%t:%d:%d:%d:%d\x00",
+			prefix, path, uint32(fi.Mode()), fi.Size(), fi.ModTime().UnixNano(),
+			hasID, dev, ino, csec, cnsec)
+	}
+	lfi, lerr := os.Lstat(path)
+	writeStat(tag+":lstat", lfi, lerr)
+	if lerr == nil && lfi.Mode()&os.ModeSymlink != 0 {
+		fi, err := os.Stat(path)
+		writeStat(tag+":stat", fi, err)
+	}
+}
+
+func effectiveGoEnvFilePath(cmdEnv commandEnv) string {
+	goenv := commandEnvLookup(cmdEnv, "GOENV")
+	if goenv == "off" {
+		return ""
+	}
+	if goenv == "" {
+		if cfgDir, err := os.UserConfigDir(); err == nil {
+			goenv = filepath.Join(cfgDir, "go", "env")
+		}
+	}
+	if goenv == "" {
+		return ""
+	}
+	if !filepath.IsAbs(goenv) {
+		base := cmdEnv.dir
+		if base == "" {
+			base, _ = os.Getwd()
+		}
+		if base != "" {
+			goenv = filepath.Join(base, goenv)
+		}
+	}
+	return filepath.Clean(goenv)
+}
+
+func parseVendorModulesVersions(vendorModulesPath string, overlay map[string][]byte) map[string]string {
+	if vendorModulesPath == "" {
+		return nil
+	}
+	vendorModulesPath = filepath.Clean(vendorModulesPath)
+	var data []byte
+	if overlay != nil {
+		if ov, ok := overlay[vendorModulesPath]; ok {
+			data = ov
+		}
+	}
+	if data == nil {
+		var err error
+		data, err = os.ReadFile(vendorModulesPath)
+		if err != nil {
+			return nil
+		}
+	}
+	var out map[string]string
+	for _, line := range strings.Split(string(data), "\n") {
+		if !strings.HasPrefix(line, "# ") {
+			continue
+		}
+		fields := strings.Fields(line[2:])
+		if len(fields) < 2 {
+			continue
+		}
+		modPath, modVer := fields[0], fields[1]
+		if modPath == "" || !semver.IsValid(modVer) {
+			continue
+		}
+		if out == nil {
+			out = make(map[string]string)
+		}
+		out[modPath] = modVer
+	}
+	return out
+}
+
+func computePreloadModuleContextDigest(dir string, cmdEnv commandEnv, filteredFlags, buildFlags []string, sourceGo sourceGoConfig, overlay map[string][]byte) (digest string, statDigest string, providers preloadModuleProviders, userOverlay map[string]string, ok bool) {
 	if dir == "" {
 		dir = cmdEnv.dir
 	}
@@ -442,14 +541,15 @@ func computePreloadModuleContextDigest(dir string, cmdEnv commandEnv, filteredFl
 		dir, _ = os.Getwd()
 	}
 	h := sha256.New()
+	statH := sha256.New()
 	userOverlay, ok = loadUserOverlayForPreload(dir, cmdEnv, filteredFlags)
 	if !ok {
-		return "", preloadModuleProviders{}, nil, false
+		return "", "", preloadModuleProviders{}, nil, false
 	}
 	if len(userOverlay) > 0 {
 		activeControlPaths := activeModuleControlPaths(dir, cmdEnv, filteredFlags, buildFlags, sourceGo)
 		if userOverlayTouchesModuleControlFile(userOverlay, activeControlPaths) {
-			return "", preloadModuleProviders{}, nil, false
+			return "", "", preloadModuleProviders{}, nil, false
 		}
 		keys := make([]string, 0, len(userOverlay))
 		for k := range userOverlay {
@@ -464,20 +564,22 @@ func computePreloadModuleContextDigest(dir string, cmdEnv commandEnv, filteredFl
 			}
 			sum, err := digestFile(target)
 			if err != nil {
-				return "", preloadModuleProviders{}, nil, false
+				return "", "", preloadModuleProviders{}, nil, false
 			}
 			fmt.Fprintf(h, "uov=%s\x00%s\x00%s\x00", k, target, sum)
+			recordControlFileStat(statH, "uov", target, nil)
 		}
 	}
-	providers, ok = resolveModuleAndWorkspaceContext(h, dir, cmdEnv, filteredFlags, buildFlags, sourceGo, overlay)
+	providers, ok = resolveModuleAndWorkspaceContext(h, statH, dir, cmdEnv, filteredFlags, buildFlags, sourceGo, overlay)
 	if !ok {
-		return "", preloadModuleProviders{}, nil, false
+		return "", "", preloadModuleProviders{}, nil, false
 	}
 	recordEffectiveGoEnv(h, cmdEnv, overlay)
-	return hex.EncodeToString(h.Sum(nil)), providers, userOverlay, true
+	recordControlFileStat(statH, "goenv", effectiveGoEnvFilePath(cmdEnv), overlay)
+	return hex.EncodeToString(h.Sum(nil)), hex.EncodeToString(statH.Sum(nil)), providers, userOverlay, true
 }
 
-func resolveModuleAndWorkspaceContext(h io.Writer, dir string, cmdEnv commandEnv, filteredFlags, buildFlags []string, sourceGo sourceGoConfig, overlay map[string][]byte) (preloadModuleProviders, bool) {
+func resolveModuleAndWorkspaceContext(h, statH io.Writer, dir string, cmdEnv commandEnv, filteredFlags, buildFlags []string, sourceGo sourceGoConfig, overlay map[string][]byte) (preloadModuleProviders, bool) {
 	if dir == "" {
 		dir = cmdEnv.dir
 	}
@@ -509,10 +611,16 @@ func resolveModuleAndWorkspaceContext(h io.Writer, dir string, cmdEnv commandEnv
 	}
 	fmt.Fprintf(h, "modroot=%s\x00", modRootDir)
 	recordEffectiveGoMod(h, dir, effectiveGoMod, overlay)
-	recordOptionalFileHash(h, "modsum", modSumFilePath(effectiveGoMod), overlay)
+	recordControlFileStat(statH, "mod", effectiveGoMod, overlay)
+	modSum := modSumFilePath(effectiveGoMod)
+	recordOptionalFileHash(h, "modsum", modSum, overlay)
+	recordControlFileStat(statH, "modsum", modSum, overlay)
+	var mainVendorModulesPath string
 	if mainGoMod != "" {
+		mainVendorModulesPath = filepath.Join(modRootDir, "vendor", "modules.txt")
 		recordSiblingDirExists(h, "modvendor", mainGoMod, "vendor")
-		recordOptionalFileHash(h, "vendormodules", filepath.Join(modRootDir, "vendor", "modules.txt"), overlay)
+		recordOptionalFileHash(h, "vendormodules", mainVendorModulesPath, overlay)
+		recordControlFileStat(statH, "vendormodules", mainVendorModulesPath, overlay)
 	} else {
 		fmt.Fprintf(h, "modvendor=none\x00vendormodules=none\x00")
 	}
@@ -526,10 +634,18 @@ func resolveModuleAndWorkspaceContext(h io.Writer, dir string, cmdEnv commandEnv
 			work = filepath.Join(dir, work)
 		}
 		workClean := filepath.Clean(work)
+		recordControlFileStat(statH, "work", workClean, overlay)
 		recordOptionalFileHash(h, "worksum", workClean+".sum", overlay)
+		recordControlFileStat(statH, "worksum", workClean+".sum", overlay)
 		recordSiblingDirExists(h, "workvendor", workClean, "vendor")
-		recordOptionalFileHash(h, "workvendormodules", filepath.Join(filepath.Dir(workClean), "vendor", "modules.txt"), overlay)
-		return recordGoWorkMemberModules(h, workClean, overlay)
+		workVendorModules := filepath.Join(filepath.Dir(workClean), "vendor", "modules.txt")
+		recordOptionalFileHash(h, "workvendormodules", workVendorModules, overlay)
+		recordControlFileStat(statH, "workvendormodules", workVendorModules, overlay)
+		providers, ok := recordGoWorkMemberModules(h, statH, workClean, overlay)
+		if ok {
+			providers.vendorVersions = parseVendorModulesVersions(workVendorModules, overlay)
+		}
+		return providers, ok
 	}
 	// Not in workspace mode. When Go resolved module state (sourceGo.GOROOT != "")
 	// and the caller did not explicitly force GO111MODULE=on (as runtimePackageConfig
@@ -558,7 +674,11 @@ func resolveModuleAndWorkspaceContext(h io.Writer, dir string, cmdEnv commandEnv
 			canonicalOverlayPath(filepath.Dir(mainGoMod)) == canonicalOverlayPath(os.TempDir()) {
 			return preloadModuleProviders{}, false
 		}
-		return checkEffectiveGoModNoOverlapWithProviders(h, modRootDir, effectiveGoMod, overlay)
+		providers, ok := checkEffectiveGoModNoOverlapWithProviders(h, statH, modRootDir, effectiveGoMod, overlay)
+		if ok {
+			providers.vendorVersions = parseVendorModulesVersions(mainVendorModulesPath, overlay)
+		}
+		return providers, ok
 	} else if go111mod == "auto" {
 		// GO111MODULE=auto with no go.mod or go.work runs in GOPATH mode.
 		return preloadModuleProviders{}, false
@@ -616,7 +736,7 @@ func recordSiblingDirExists(h io.Writer, tag, anchorFile, siblingDir string) {
 // use member's go.mod (plus sibling go.sum and vendor/modules.txt), even when
 // no package from that member enters the import graph (its replace directives
 // still participate in workspace MVS).
-func recordGoWorkMemberModules(h io.Writer, workPath string, overlay map[string][]byte) (preloadModuleProviders, bool) {
+func recordGoWorkMemberModules(h, statH io.Writer, workPath string, overlay map[string][]byte) (preloadModuleProviders, bool) {
 	var data []byte
 	if overlay != nil {
 		if ov, ok := overlay[workPath]; ok {
@@ -652,38 +772,63 @@ func recordGoWorkMemberModules(h io.Writer, workPath string, overlay map[string]
 		}
 	}
 	sort.Strings(members)
-	workReplaceOverrides := make(map[modReplaceKey]bool, len(wf.Replace))
+	providers := preloadModuleProviders{
+		inWorkspace: true,
+	}
+	workReplaces := make(map[modReplaceKey]modReplaceRule, len(wf.Replace))
+	seenWorkRep := make(map[string]bool)
+	var requires []string
 	for _, rep := range wf.Replace {
 		if rep == nil || rep.Old.Path == "" || rep.New.Path == "" {
 			continue
 		}
-		workReplaceOverrides[modReplaceKey{oldPath: rep.Old.Path, oldVersion: rep.Old.Version}] = true
+		key := modReplaceKey{oldPath: rep.Old.Path, oldVersion: rep.Old.Version}
+		var rule modReplaceRule
+		if rep.New.Version != "" {
+			rule = modReplaceRule{
+				oldPath:    rep.Old.Path,
+				oldVersion: rep.Old.Version,
+				isLocal:    false,
+				newPath:    rep.New.Path,
+				newVersion: rep.New.Version,
+			}
+		} else {
+			targetDir := rep.New.Path
+			if !filepath.IsAbs(targetDir) {
+				targetDir = filepath.Join(workDir, targetDir)
+			}
+			targetDir = filepath.Clean(targetDir)
+			rule = modReplaceRule{
+				oldPath:    rep.Old.Path,
+				oldVersion: rep.Old.Version,
+				isLocal:    true,
+				dir:        targetDir,
+			}
+		}
+		if prev, exists := workReplaces[key]; exists && !sameReplaceRule(prev, rule) {
+			return preloadModuleProviders{}, false
+		}
+		workReplaces[key] = rule
 	}
-	var providers preloadModuleProviders
-	var requires []string
+	providers.workReplaces = workReplaces
 	for _, dir := range members {
 		goMod := filepath.Join(dir, "go.mod")
-		if !collectGoModProviders(h, dir, goMod, overlay, workReplaceOverrides, &providers, &requires) {
+		if !collectGoModProviders(h, statH, dir, goMod, overlay, workReplaces, &providers, &requires) {
 			return preloadModuleProviders{}, false
 		}
 		fmt.Fprintf(h, "workmember=%s\x00", dir)
 		recordEffectiveGoMod(h, dir, goMod, overlay)
-		recordOptionalFileHash(h, "workmodsum", modSumFilePath(goMod), overlay)
+		recordControlFileStat(statH, "workmembermod", goMod, overlay)
+		workModSum := modSumFilePath(goMod)
+		recordOptionalFileHash(h, "workmodsum", workModSum, overlay)
+		recordControlFileStat(statH, "workmodsum", workModSum, overlay)
 		recordSiblingDirExists(h, "workmodvendor", goMod, "vendor")
-		recordOptionalFileHash(h, "workmodvendormodules", filepath.Join(dir, "vendor", "modules.txt"), overlay)
+		workModVendor := filepath.Join(dir, "vendor", "modules.txt")
+		recordOptionalFileHash(h, "workmodvendormodules", workModVendor, overlay)
+		recordControlFileStat(statH, "workmodvendormodules", workModVendor, overlay)
 	}
-	seenWorkRep := make(map[string]bool)
 	for _, rep := range wf.Replace {
-		if rep == nil || rep.Old.Path == "" || rep.New.Path == "" {
-			continue
-		}
-		if rep.New.Version != "" {
-			providers.versionReplaces = append(providers.versionReplaces, versionModReplace{
-				oldPath:    rep.Old.Path,
-				oldVersion: rep.Old.Version,
-				newPath:    rep.New.Path,
-				newVersion: rep.New.Version,
-			})
+		if rep == nil || rep.Old.Path == "" || rep.New.Version != "" || rep.New.Path == "" {
 			continue
 		}
 		targetDir := rep.New.Path
@@ -699,12 +844,13 @@ func recordGoWorkMemberModules(h io.Writer, workPath string, overlay map[string]
 			})
 			if !seenWorkRep[targetDir] {
 				seenWorkRep[targetDir] = true
-				if !recordLocalReplaceTargetGoMod(h, "workrepmod", targetDir, overlay, &requires) {
+				if !recordLocalReplaceTargetGoMod(h, statH, "workrepmod", targetDir, overlay, &providers, &requires) {
 					return preloadModuleProviders{}, false
 				}
 			}
 		} else if os.IsNotExist(err) {
 			fmt.Fprintf(h, "workrepmiss=%s\x00", targetDir)
+			recordControlFileStat(statH, "workrepmiss", targetDir, overlay)
 		} else {
 			return preloadModuleProviders{}, false
 		}
@@ -730,19 +876,125 @@ type modReplaceKey struct {
 	oldVersion string
 }
 
-type versionModReplace struct {
+type modReplaceRule struct {
 	oldPath    string
 	oldVersion string
+	isLocal    bool
+	dir        string
 	newPath    string
 	newVersion string
 }
 
-type preloadModuleProviders struct {
-	local           []localModProvider
-	versionReplaces []versionModReplace
+func sameReplaceRule(a, b modReplaceRule) bool {
+	if a.isLocal != b.isLocal {
+		return false
+	}
+	if a.isLocal {
+		return canonicalOverlayPath(a.dir) == canonicalOverlayPath(b.dir)
+	}
+	return a.newPath == b.newPath && a.newVersion == b.newVersion
 }
 
-func collectGoModProviders(h io.Writer, modRootDir, modFilePath string, overlay map[string][]byte, overriddenReplaces map[modReplaceKey]bool, providers *preloadModuleProviders, requires *[]string) bool {
+type preloadModuleProviders struct {
+	inWorkspace          bool
+	prunedSingleModule   bool
+	mainModules          map[string]string
+	local                []localModProvider
+	workReplaces         map[modReplaceKey]modReplaceRule
+	memberReplaces       []map[modReplaceKey]modReplaceRule
+	rootLowerBounds      map[string]string
+	rootExplained        map[string]map[string]bool
+	mainRequiredVersions map[string]string
+	excludedModules      map[string]bool
+	vendorVersions       map[string]string
+}
+
+func mergeMaxModuleVersion(dst *map[string]string, modPath, ver string) {
+	if modPath == "" || ver == "" {
+		return
+	}
+	if *dst == nil {
+		*dst = make(map[string]string)
+	}
+	if prev, ok := (*dst)[modPath]; !ok || semver.Compare(ver, prev) > 0 {
+		(*dst)[modPath] = ver
+	}
+}
+
+func addExplainedModuleVersion(dst *map[string]map[string]bool, modPath, ver string) bool {
+	if modPath == "" || ver == "" {
+		return false
+	}
+	if *dst == nil {
+		*dst = make(map[string]map[string]bool)
+	}
+	vers := (*dst)[modPath]
+	if vers == nil {
+		vers = make(map[string]bool)
+		(*dst)[modPath] = vers
+	}
+	if vers[ver] {
+		return false
+	}
+	vers[ver] = true
+	return true
+}
+
+func lookupReplaceRuleMap(m map[modReplaceKey]modReplaceRule, modPath, modVersion string) (modReplaceRule, bool) {
+	if len(m) == 0 {
+		return modReplaceRule{}, false
+	}
+	if modVersion != "" {
+		if r, ok := m[modReplaceKey{oldPath: modPath, oldVersion: modVersion}]; ok {
+			return r, true
+		}
+	}
+	if r, ok := m[modReplaceKey{oldPath: modPath}]; ok {
+		return r, true
+	}
+	return modReplaceRule{}, false
+}
+
+// effectiveReplacement resolves the unique active replace rule for (modPath, modVersion)
+// following Go's cmd/go/internal/modload/modfile.go:replacementFrom precedence:
+//  1. Main modules (with empty version) are never replaced.
+//  2. go.work replaces take precedence over all member go.mod replaces
+//     (exact version before wildcard).
+//  3. Member go.mod replaces (exact version before wildcard); conflicting
+//     replacements across workspace members report conflict=true.
+func (p preloadModuleProviders) effectiveReplacement(modPath, modVersion string) (rule modReplaceRule, found bool, conflict bool) {
+	if _, isMain := p.mainModules[modPath]; isMain && modVersion == "" {
+		return modReplaceRule{}, false, false
+	}
+	if r, ok := lookupReplaceRuleMap(p.workReplaces, modPath, modVersion); ok {
+		return r, true, false
+	}
+	for _, mr := range p.memberReplaces {
+		r, ok := lookupReplaceRuleMap(mr, modPath, modVersion)
+		if !ok {
+			continue
+		}
+		if found {
+			if !sameReplaceRule(rule, r) {
+				return modReplaceRule{}, false, true
+			}
+			continue
+		}
+		rule = r
+		found = true
+	}
+	return rule, found, false
+}
+
+func isGoModPrunedVersion(mf *modfile.File) bool {
+	if mf == nil || mf.Go == nil || mf.Go.Version == "" {
+		return false
+	}
+	v := "v" + mf.Go.Version
+	return semver.IsValid(v) && semver.Compare(v, "v1.17") >= 0
+}
+
+func collectGoModProviders(h, statH io.Writer, modRootDir, modFilePath string, overlay map[string][]byte, workReplaces map[modReplaceKey]modReplaceRule, providers *preloadModuleProviders, requires *[]string) bool {
 	modFilePath = filepath.Clean(modFilePath)
 	if modRootDir == "" {
 		modRootDir = filepath.Dir(modFilePath)
@@ -766,34 +1018,64 @@ func collectGoModProviders(h io.Writer, modRootDir, modFilePath string, overlay 
 	if err != nil || mf == nil || mf.Module == nil || mf.Module.Mod.Path == "" {
 		return false
 	}
+	if providers.mainModules == nil {
+		providers.mainModules = make(map[string]string)
+	}
+	providers.mainModules[mf.Module.Mod.Path] = canonicalOverlayPath(modRootDir)
 	providers.local = append(providers.local, localModProvider{
 		modPath: mf.Module.Mod.Path,
 		dir:     modRootDir,
 	})
+	if !providers.inWorkspace && isGoModPrunedVersion(mf) {
+		providers.prunedSingleModule = true
+	}
+	var memberRepMap map[modReplaceKey]modReplaceRule
+	if len(mf.Replace) > 0 {
+		memberRepMap = make(map[modReplaceKey]modReplaceRule, len(mf.Replace))
+	}
 	seenRepDir := make(map[string]bool)
 	for _, rep := range mf.Replace {
 		if rep == nil || rep.Old.Path == "" || rep.New.Path == "" {
 			continue
 		}
-		if overriddenReplaces[modReplaceKey{oldPath: rep.Old.Path, oldVersion: rep.Old.Version}] {
-			continue
-		}
+		key := modReplaceKey{oldPath: rep.Old.Path, oldVersion: rep.Old.Version}
+		var rule modReplaceRule
 		if rep.New.Version != "" {
-			providers.versionReplaces = append(providers.versionReplaces, versionModReplace{
+			rule = modReplaceRule{
 				oldPath:    rep.Old.Path,
 				oldVersion: rep.Old.Version,
+				isLocal:    false,
 				newPath:    rep.New.Path,
 				newVersion: rep.New.Version,
-			})
+			}
+		} else {
+			// Go resolves relative replace targets against the main module root
+			// directory (containing go.mod), not filepath.Dir(-modfile).
+			targetDir := rep.New.Path
+			if !filepath.IsAbs(targetDir) {
+				targetDir = filepath.Join(modRootDir, targetDir)
+			}
+			targetDir = filepath.Clean(targetDir)
+			rule = modReplaceRule{
+				oldPath:    rep.Old.Path,
+				oldVersion: rep.Old.Version,
+				isLocal:    true,
+				dir:        targetDir,
+			}
+		}
+		if prev, exists := memberRepMap[key]; exists && !sameReplaceRule(prev, rule) {
+			return false
+		}
+		memberRepMap[key] = rule
+		if !rule.isLocal {
 			continue
 		}
-		// Go resolves relative replace targets against the main module root
-		// directory (containing go.mod), not filepath.Dir(-modfile).
-		targetDir := rep.New.Path
-		if !filepath.IsAbs(targetDir) {
-			targetDir = filepath.Join(modRootDir, targetDir)
+		// Skip adding shadowed member local replaces to providers.local when
+		// go.work explicitly overrides the same module.
+		if _, shadowed := lookupReplaceRuleMap(workReplaces, rep.Old.Path, rep.Old.Version); shadowed {
+			continue
 		}
-		targetDir = filepath.Clean(targetDir)
+		targetDir := rule.dir
 		if fi, err := os.Stat(targetDir); err == nil && fi.IsDir() {
 			providers.local = append(providers.local, localModProvider{
 				modPath:    rep.Old.Path,
@@ -802,7 +1084,7 @@ func collectGoModProviders(h io.Writer, modRootDir, modFilePath string, overlay 
 			})
 			if !seenRepDir[targetDir] {
 				seenRepDir[targetDir] = true
-				if !recordLocalReplaceTargetGoMod(h, "modrepmod", targetDir, overlay, requires) {
+				if !recordLocalReplaceTargetGoMod(h, statH, "modrepmod", targetDir, overlay, providers, requires) {
 					return false
 				}
 			}
@@ -811,13 +1093,30 @@ func collectGoModProviders(h io.Writer, modRootDir, modFilePath string, overlay 
 			// cannot currently provide packages; hash their absence so creating
 			// the directory later invalidates the key.
 			fmt.Fprintf(h, "modrepmiss=%s\x00", targetDir)
+			recordControlFileStat(statH, "modrepmiss", targetDir, overlay)
 		} else {
 			return false
 		}
 	}
+	if len(memberRepMap) > 0 {
+		providers.memberReplaces = append(providers.memberReplaces, memberRepMap)
+	}
 	for _, req := range mf.Require {
 		if req != nil && req.Mod.Path != "" {
 			*requires = append(*requires, req.Mod.Path)
+			mergeMaxModuleVersion(&providers.rootLowerBounds, req.Mod.Path, req.Mod.Version)
+			addExplainedModuleVersion(&providers.rootExplained, req.Mod.Path, req.Mod.Version)
+			if !providers.inWorkspace {
+				mergeMaxModuleVersion(&providers.mainRequiredVersions, req.Mod.Path, req.Mod.Version)
+			}
+		}
+	}
+	for _, exc := range mf.Exclude {
+		if exc != nil && exc.Mod.Path != "" {
+			if providers.excludedModules == nil {
+				providers.excludedModules = make(map[string]bool)
+			}
+			providers.excludedModules[exc.Mod.Path] = true
 		}
 	}
 	return true
@@ -826,9 +1125,10 @@ func collectGoModProviders(h io.Writer, modRootDir, modFilePath string, overlay 
 // recordLocalReplaceTargetGoMod hashes a local replace target's go.mod and
 // records its required module paths, even when no package from the replaced
 // module enters the import graph (its requirements still participate in MVS).
-func recordLocalReplaceTargetGoMod(h io.Writer, tag, targetDir string, overlay map[string][]byte, requires *[]string) bool {
+func recordLocalReplaceTargetGoMod(h, statH io.Writer, tag, targetDir string, overlay map[string][]byte, providers *preloadModuleProviders, requires *[]string) bool {
 	targetGoMod := filepath.Join(filepath.Clean(targetDir), "go.mod")
 	recordOptionalFileHash(h, tag, targetGoMod, overlay)
+	recordControlFileStat(statH, tag, targetGoMod, overlay)
 	var data []byte
 	if overlay != nil {
 		if ov, ok := overlay[targetGoMod]; ok {
@@ -849,20 +1149,23 @@ func recordLocalReplaceTargetGoMod(h io.Writer, tag, targetDir string, overlay m
 	for _, req := range mf.Require {
 		if req != nil && req.Mod.Path != "" {
 			*requires = append(*requires, req.Mod.Path)
+			if providers != nil {
+				addExplainedModuleVersion(&providers.rootExplained, req.Mod.Path, req.Mod.Version)
+			}
 		}
 	}
 	return true
 }
 
 func checkEffectiveGoModNoOverlap(h io.Writer, modRootDir, modFilePath string, overlay map[string][]byte) bool {
-	_, ok := checkEffectiveGoModNoOverlapWithProviders(h, modRootDir, modFilePath, overlay)
+	_, ok := checkEffectiveGoModNoOverlapWithProviders(h, nil, modRootDir, modFilePath, overlay)
 	return ok
 }
 
-func checkEffectiveGoModNoOverlapWithProviders(h io.Writer, modRootDir, modFilePath string, overlay map[string][]byte) (preloadModuleProviders, bool) {
+func checkEffectiveGoModNoOverlapWithProviders(h, statH io.Writer, modRootDir, modFilePath string, overlay map[string][]byte) (preloadModuleProviders, bool) {
 	var providers preloadModuleProviders
 	var requires []string
-	if !collectGoModProviders(h, modRootDir, modFilePath, overlay, nil, &providers, &requires) {
+	if !collectGoModProviders(h, statH, modRootDir, modFilePath, overlay, nil, &providers, &requires) {
 		return preloadModuleProviders{}, false
 	}
 	if hasOverlappingModuleProviders(providers.local, requires) {
@@ -890,65 +1193,56 @@ func loadedPackageModuleDir(p *packages.Package) string {
 	return ""
 }
 
+func loadedModuleGoModPath(m *packages.Module) string {
+	if m == nil {
+		return ""
+	}
+	if m.Replace != nil && m.Replace.GoMod != "" {
+		return filepath.Clean(m.Replace.GoMod)
+	}
+	if m.GoMod != "" {
+		return filepath.Clean(m.GoMod)
+	}
+	return ""
+}
+
+func isPureVendoredModule(m *packages.Module) bool {
+	if m == nil || m.Main {
+		return false
+	}
+	return m.Dir == "" && m.GoMod == "" && (m.Replace == nil || (m.Replace.Dir == "" && m.Replace.GoMod == ""))
+}
+
 // loadedPackagesMatchLocalProviders verifies that the discovered package graph
-// is consistent with the active local module providers and replace directives
-// (main module, go.work use members, and local or versioned replace targets):
+// is consistent with the active module and workspace context:
 //   - No loaded module package may have a prefix-overlapping module path with a
 //     different local provider (e.g. a transitive dependency in go 1.16 mode).
 //   - No loaded stdlib package (p.Module == nil) may fall under an active local
 //     provider's module path (e.g. `module text` importing `text/scanner`).
-//   - Every loaded package whose module matches an active local provider must
-//     actually resolve to that provider's canonical directory (catching A->B->A
-//     mid-build replace/use toggles where go.work/go.mod is restored before save).
-//   - Conversely, any loaded package marked Main or resolved through a local
-//     directory replace must match an active local provider pointing to that
-//     directory, and versioned replace targets must match active replace rules.
+//   - Main modules (including go.work use members) must match active mainModules
+//     directories, and non-main modules must not collide with active mainModules.
+//   - Each non-main module's Replace field must match the unique effective
+//     replace rule selected with Go's exact precedence (go.work exact/wildcard
+//     before member go.mod exact/wildcard).
+//   - Each non-main module's selected Version must satisfy MVS against the
+//     active go.mod/go.work requirements (exact in pruned Go 1.17+ single-module
+//     mode; lower-bounded by roots and explained by root/reachable loaded
+//     module go.mod requirements in unpruned/workspace mode).
 func loadedPackagesMatchLocalProviders(providers preloadModuleProviders, roots []*packages.Package) bool {
 	if len(roots) == 0 {
 		return true
 	}
-	type canonProvider struct {
-		modPath    string
-		oldVersion string
-		canonDir   string
-	}
-	canonProvs := make([]canonProvider, 0, len(providers.local))
+	localModPaths := make([]string, 0, len(providers.local))
+	seenLocalMod := make(map[string]bool, len(providers.local))
 	for _, prov := range providers.local {
-		if prov.modPath == "" {
+		if prov.modPath == "" || seenLocalMod[prov.modPath] {
 			continue
 		}
-		canonProvs = append(canonProvs, canonProvider{
-			modPath:    prov.modPath,
-			oldVersion: prov.oldVersion,
-			canonDir:   canonicalOverlayPath(prov.dir),
-		})
-	}
-	var effVersionReplaces map[modReplaceKey]versionModReplace
-	if len(providers.versionReplaces) > 0 {
-		effVersionReplaces = make(map[modReplaceKey]versionModReplace, len(providers.versionReplaces))
-		for _, rep := range providers.versionReplaces {
-			key := modReplaceKey{oldPath: rep.oldPath, oldVersion: rep.oldVersion}
-			if prev, exists := effVersionReplaces[key]; exists && prev != rep {
-				// Conflicting versioned replace directives across workspace
-				// members; conservatively abandon cache publication.
-				return false
-			}
-			effVersionReplaces[key] = rep
-		}
-	}
-	lookupVersionReplace := func(modPath, modVersion string) (versionModReplace, bool) {
-		if len(effVersionReplaces) == 0 {
-			return versionModReplace{}, false
-		}
-		if modVersion != "" {
-			if rep, ok := effVersionReplaces[modReplaceKey{oldPath: modPath, oldVersion: modVersion}]; ok {
-				return rep, true
-			}
-		}
-		rep, ok := effVersionReplaces[modReplaceKey{oldPath: modPath}]
-		return rep, ok
+		seenLocalMod[prov.modPath] = true
+		localModPaths = append(localModPaths, prov.modPath)
 	}
 	seenPkgs := make(map[*packages.Package]bool)
+	loadedMods := make(map[string]*packages.Module)
 	matched := true
 	packages.Visit(roots, func(p *packages.Package) bool {
 		if !matched || p == nil || seenPkgs[p] {
@@ -957,51 +1251,64 @@ func loadedPackagesMatchLocalProviders(providers preloadModuleProviders, roots [
 		seenPkgs[p] = true
 		if p.Module != nil && p.Module.Path != "" {
 			pm := p.Module.Path
+			for _, a := range localModPaths {
+				if a == pm {
+					continue
+				}
+				if strings.HasPrefix(pm, a+"/") || strings.HasPrefix(a, pm+"/") {
+					matched = false
+					return false
+				}
+			}
 			actualDir := loadedPackageModuleDir(p)
 			canonActualDir := ""
 			if actualDir != "" {
 				canonActualDir = canonicalOverlayPath(actualDir)
 			}
-			matchedLocalProvider := false
-			for _, prov := range canonProvs {
-				if prov.modPath == pm {
-					if prov.oldVersion != "" && prov.oldVersion != p.Module.Version {
-						continue
-					}
-					if canonActualDir == "" || canonActualDir != prov.canonDir {
-						matched = false
-						return false
-					}
-					matchedLocalProvider = true
-					continue
-				}
-				if strings.HasPrefix(pm, prov.modPath+"/") || strings.HasPrefix(prov.modPath, pm+"/") {
+			if p.Module.Main {
+				mainDir, ok := providers.mainModules[pm]
+				if !ok || p.Module.Replace != nil || canonActualDir == "" || canonActualDir != mainDir {
 					matched = false
 					return false
 				}
+				return true
 			}
-			if p.Module.Main && !matchedLocalProvider {
+			if _, isMain := providers.mainModules[pm]; isMain {
 				matched = false
 				return false
 			}
-			if p.Module.Replace != nil {
-				if p.Module.Replace.Version == "" {
-					if !matchedLocalProvider {
+			rule, hasRule, conflict := providers.effectiveReplacement(pm, p.Module.Version)
+			if conflict {
+				matched = false
+				return false
+			}
+			if hasRule {
+				if p.Module.Replace == nil {
+					matched = false
+					return false
+				}
+				if rule.isLocal {
+					if p.Module.Replace.Version != "" || canonActualDir == "" || canonActualDir != canonicalOverlayPath(rule.dir) {
 						matched = false
 						return false
 					}
 				} else {
-					rep, ok := lookupVersionReplace(pm, p.Module.Version)
-					if !ok || rep.newPath != p.Module.Replace.Path || rep.newVersion != p.Module.Replace.Version {
+					if p.Module.Replace.Version == "" || p.Module.Replace.Path != rule.newPath || p.Module.Replace.Version != rule.newVersion {
 						matched = false
 						return false
 					}
 				}
-			} else if !p.Module.Main {
-				if _, ok := lookupVersionReplace(pm, p.Module.Version); ok {
+			} else if p.Module.Replace != nil {
+				matched = false
+				return false
+			}
+			if prev, exists := loadedMods[pm]; exists {
+				if prev.Version != p.Module.Version {
 					matched = false
 					return false
 				}
+			} else {
+				loadedMods[pm] = p.Module
 			}
 			return true
 		}
@@ -1009,15 +1316,126 @@ func loadedPackagesMatchLocalProviders(providers preloadModuleProviders, roots [
 		if pkgPath == "" {
 			return true
 		}
-		for _, prov := range canonProvs {
-			if pkgPath == prov.modPath || strings.HasPrefix(pkgPath, prov.modPath+"/") {
+		for _, a := range localModPaths {
+			if pkgPath == a || strings.HasPrefix(pkgPath, a+"/") {
 				matched = false
 				return false
 			}
 		}
 		return true
 	}, nil)
-	return matched
+	if !matched || len(loadedMods) == 0 {
+		return matched
+	}
+	return loadedModuleVersionsMatchMVS(providers, loadedMods)
+}
+
+func loadedModuleVersionsMatchMVS(providers preloadModuleProviders, loadedMods map[string]*packages.Module) bool {
+	if providers.prunedSingleModule {
+		for pm, m := range loadedMods {
+			if m.Version == "" {
+				continue
+			}
+			if isPureVendoredModule(m) && len(providers.vendorVersions) > 0 {
+				if providers.vendorVersions[pm] != m.Version {
+					return false
+				}
+				if reqV := providers.mainRequiredVersions[pm]; reqV != "" && semver.Compare(m.Version, reqV) < 0 {
+					return false
+				}
+				continue
+			}
+			reqV, hasReq := providers.mainRequiredVersions[pm]
+			if providers.excludedModules[pm] {
+				if hasReq && semver.Compare(m.Version, reqV) < 0 {
+					return false
+				}
+				continue
+			}
+			if !hasReq || m.Version != reqV {
+				return false
+			}
+		}
+		return true
+	}
+
+	// Workspace or unpruned (go < 1.17) mode:
+	// 1) Every loaded version must satisfy the root lower bound (MVS).
+	// 2) Every loaded version must be explained by a root go.mod, a local
+	//    replace target's go.mod, or a reachable loaded dependency's go.mod
+	//    (computed to a fixed point so unrequested versions cannot bootstrap
+	//    themselves).
+	explained := make(map[string]map[string]bool, len(providers.rootExplained))
+	for pm, vers := range providers.rootExplained {
+		cp := make(map[string]bool, len(vers))
+		for v := range vers {
+			cp[v] = true
+		}
+		explained[pm] = cp
+	}
+	expanded := make(map[string]bool, len(loadedMods))
+	for {
+		changed := false
+		for pm, m := range loadedMods {
+			if m.Version == "" || expanded[pm] {
+				continue
+			}
+			lb := providers.rootLowerBounds[pm]
+			if lb != "" && semver.Compare(m.Version, lb) < 0 {
+				return false
+			}
+			isExplained := explained[pm][m.Version] ||
+				providers.excludedModules[pm] ||
+				(isPureVendoredModule(m) && len(providers.vendorVersions) > 0 && providers.vendorVersions[pm] == m.Version)
+			if !isExplained {
+				continue
+			}
+			expanded[pm] = true
+			goModPath := loadedModuleGoModPath(m)
+			if goModPath == "" {
+				continue
+			}
+			data, err := os.ReadFile(goModPath)
+			if err != nil {
+				continue
+			}
+			mf, err := modfile.ParseLax(goModPath, data, nil)
+			if err != nil || mf == nil {
+				continue
+			}
+			for _, req := range mf.Require {
+				if req != nil && req.Mod.Path != "" && req.Mod.Version != "" {
+					if addExplainedModuleVersion(&explained, req.Mod.Path, req.Mod.Version) {
+						changed = true
+					}
+				}
+			}
+		}
+		if !changed {
+			break
+		}
+	}
+	for pm, m := range loadedMods {
+		if m.Version == "" {
+			continue
+		}
+		if lb := providers.rootLowerBounds[pm]; lb != "" && semver.Compare(m.Version, lb) < 0 {
+			return false
+		}
+		if isPureVendoredModule(m) && len(providers.vendorVersions) > 0 {
+			if providers.vendorVersions[pm] != m.Version {
+				return false
+			}
+			continue
+		}
+		if providers.excludedModules[pm] {
+			continue
+		}
+		if !explained[pm][m.Version] {
+			return false
+		}
+	}
+	return true
 }
 
 func hasOverlappingModuleProviders(providers []localModProvider, requires []string) bool {
@@ -1630,8 +2048,10 @@ func (c *context) capturePreLoadExecutable(invKey, outputPath string, altPkgs []
 	if modCtxDir == "" && c.conf != nil {
 		modCtxDir = c.conf.Dir
 	}
-	currentCtxDigest, providers, userOverlay, ok := computePreloadModuleContextDigest(modCtxDir, c.commands, filteredFlags, buildFlags, c.sourceGo, overlay)
-	if !ok || currentCtxDigest == "" || (c.preloadCtxDigest != "" && currentCtxDigest != c.preloadCtxDigest) {
+	currentCtxDigest, currentStatDigest, providers, userOverlay, ok := computePreloadModuleContextDigest(modCtxDir, c.commands, filteredFlags, buildFlags, c.sourceGo, overlay)
+	if !ok || currentCtxDigest == "" ||
+		(c.preloadCtxDigest != "" && currentCtxDigest != c.preloadCtxDigest) ||
+		(c.preloadCtxStatDigest != "" && currentStatDigest != c.preloadCtxStatDigest) {
 		return nil
 	}
 	if !loadedPackagesMatchLocalProviders(providers, c.initial) {
@@ -1642,8 +2062,8 @@ func (c *context) capturePreLoadExecutable(invKey, outputPath string, altPkgs []
 	verifyModCtxBuildFlags := slices.Clone(buildFlags)
 	verifyModCtxSourceGo := c.sourceGo
 	verifyModuleContext := func() bool {
-		gotDigest, _, _, gotOK := computePreloadModuleContextDigest(modCtxDir, verifyModCtxCmdEnv, verifyModCtxFiltered, verifyModCtxBuildFlags, verifyModCtxSourceGo, overlay)
-		return gotOK && gotDigest == currentCtxDigest
+		gotDigest, gotStatDigest, _, _, gotOK := computePreloadModuleContextDigest(modCtxDir, verifyModCtxCmdEnv, verifyModCtxFiltered, verifyModCtxBuildFlags, verifyModCtxSourceGo, overlay)
+		return gotOK && gotDigest == currentCtxDigest && gotStatDigest == currentStatDigest
 	}
 	scanCache := c.preloadScanCache
 	workers := max(1, c.buildConf.parallelism())
