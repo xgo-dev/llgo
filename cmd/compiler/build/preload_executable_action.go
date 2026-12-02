@@ -937,6 +937,17 @@ func sameReplaceRule(a, b modReplaceRule) bool {
 	return a.newPath == b.newPath && a.newVersion == b.newVersion
 }
 
+type modVersion struct {
+	path    string
+	version string
+}
+
+type rootModSummary struct {
+	modPath  string
+	pruned   bool
+	requires []modVersion
+}
+
 type preloadModuleProviders struct {
 	inWorkspace          bool
 	prunedSingleModule   bool
@@ -945,6 +956,7 @@ type preloadModuleProviders struct {
 	local                []localModProvider
 	workReplaces         map[modReplaceKey]modReplaceRule
 	memberReplaces       []map[modReplaceKey]modReplaceRule
+	rootSummaries        []rootModSummary
 	rootLowerBounds      map[string]string
 	rootExplained        map[string]map[string]bool
 	mainRequiredVersions map[string]string
@@ -1146,16 +1158,28 @@ func collectGoModProviders(h, statH io.Writer, modRootDir, modFilePath string, o
 	if len(memberRepMap) > 0 {
 		providers.memberReplaces = append(providers.memberReplaces, memberRepMap)
 	}
+	rootSummary := rootModSummary{
+		modPath:  mf.Module.Mod.Path,
+		pruned:   isGoModPrunedVersion(mf),
+		requires: make([]modVersion, 0, len(mf.Require)),
+	}
 	for _, req := range mf.Require {
 		if req != nil && req.Mod.Path != "" {
 			*requires = append(*requires, req.Mod.Path)
 			mergeMaxModuleVersion(&providers.rootLowerBounds, req.Mod.Path, req.Mod.Version)
 			addExplainedModuleVersion(&providers.rootExplained, req.Mod.Path, req.Mod.Version)
+			if req.Mod.Version != "" {
+				rootSummary.requires = append(rootSummary.requires, modVersion{
+					path:    req.Mod.Path,
+					version: req.Mod.Version,
+				})
+			}
 			if !providers.inWorkspace {
 				mergeMaxModuleVersion(&providers.mainRequiredVersions, req.Mod.Path, req.Mod.Version)
 			}
 		}
 	}
+	providers.rootSummaries = append(providers.rootSummaries, rootSummary)
 	for _, exc := range mf.Exclude {
 		if exc != nil && exc.Mod.Path != "" && exc.Mod.Version != "" {
 			addExplainedModuleVersion(&providers.excludedVersions, exc.Mod.Path, exc.Mod.Version)
@@ -1430,6 +1454,238 @@ func resolveModCacheGoModPath(modCacheDir string, providers preloadModuleProvide
 	return "", false, false
 }
 
+type modGraphPruning uint8
+
+const (
+	modPruningPruned modGraphPruning = iota
+	modPruningUnpruned
+	modPruningWorkspace
+)
+
+// evaluateMVSModGraph computes the MVS selected module versions matching Go's
+// cmd/go/internal/modload/buildlist.go:readModGraph:
+//   - Nodes in the traversal are keyed by (module path, version, pruning) so
+//     multiple reachable versions of the same module (e.g. bridge@v1.0.0 and
+//     bridge@v1.1.0) are each expanded and contribute their transitive requires.
+//   - Final selected versions are aggregated per module path via semver max.
+//   - In workspace mode, each member go.mod uses its own pruning (go >= 1.17
+//     pruned vs go < 1.17 unpruned), followed by reloading any dependency whose
+//     selected version exceeds what a workspace member/dependency required.
+//   - Any excluded version reached in the active graph or any missing/unreadable
+//     required .mod file causes ok=false so A and B conservatively abandon cache.
+func evaluateMVSModGraph(providers preloadModuleProviders, loadedMods map[string]*packages.Module, modCacheDir string) (selected map[string]string, ok bool) {
+	rootSummaries := providers.rootSummaries
+	if len(rootSummaries) == 0 && len(providers.rootLowerBounds) > 0 {
+		reqs := make([]modVersion, 0, len(providers.rootLowerBounds))
+		for pm, v := range providers.rootLowerBounds {
+			if pm != "" && v != "" {
+				reqs = append(reqs, modVersion{path: pm, version: v})
+			}
+		}
+		sort.Slice(reqs, func(i, j int) bool {
+			if reqs[i].path != reqs[j].path {
+				return reqs[i].path < reqs[j].path
+			}
+			return reqs[i].version < reqs[j].version
+		})
+		rootSummaries = []rootModSummary{{
+			modPath:  "",
+			pruned:   providers.prunedSingleModule,
+			requires: reqs,
+		}}
+	}
+
+	type loadedSummary struct {
+		pruned   bool
+		requires []modVersion
+	}
+	type visitKey struct {
+		mv      modVersion
+		pruning modGraphPruning
+	}
+
+	selected = make(map[string]string)
+	requiredBy := make(map[modVersion][]modVersion)
+	loadedCache := make(map[modVersion]*loadedSummary)
+	visited := make(map[visitKey]bool)
+	var queue []visitKey
+	const maxVisitNodes = 8192
+
+	enqueue := func(mv modVersion, pruning modGraphPruning) bool {
+		if mv.path == "" || mv.version == "" {
+			return true
+		}
+		if _, isMain := providers.mainModules[mv.path]; isMain {
+			return true
+		}
+		vk := visitKey{mv: mv, pruning: pruning}
+		if visited[vk] {
+			return true
+		}
+		if len(visited) >= maxVisitNodes {
+			return false
+		}
+		visited[vk] = true
+		queue = append(queue, vk)
+		return true
+	}
+
+	loadOne := func(mv modVersion) (*loadedSummary, bool) {
+		if sum, ok := loadedCache[mv]; ok {
+			return sum, true
+		}
+		if providers.excludedVersions[mv.path][mv.version] {
+			return nil, false
+		}
+		goModPath, found, conflict := resolveModCacheGoModPath(modCacheDir, providers, loadedMods, mv.path, mv.version)
+		if conflict || !found || goModPath == "" {
+			return nil, false
+		}
+		data, err := os.ReadFile(goModPath)
+		if err != nil {
+			return nil, false
+		}
+		mf, err := modfile.ParseLax(goModPath, data, nil)
+		if err != nil || mf == nil {
+			return nil, false
+		}
+		reqs := make([]modVersion, 0, len(mf.Require))
+		for _, req := range mf.Require {
+			if req == nil || req.Mod.Path == "" || req.Mod.Version == "" {
+				continue
+			}
+			if _, isMain := providers.mainModules[req.Mod.Path]; isMain {
+				continue
+			}
+			r := modVersion{path: req.Mod.Path, version: req.Mod.Version}
+			reqs = append(reqs, r)
+			mergeMaxModuleVersion(&selected, r.path, r.version)
+		}
+		sum := &loadedSummary{
+			pruned:   isGoModPrunedVersion(mf),
+			requires: reqs,
+		}
+		loadedCache[mv] = sum
+		requiredBy[mv] = reqs
+		return sum, true
+	}
+
+	drainQueue := func() bool {
+		for len(queue) > 0 {
+			item := queue[0]
+			queue = queue[1:]
+			sum, ok := loadOne(item.mv)
+			if !ok {
+				return false
+			}
+			nextPruning := modPruningUnpruned
+			if sum.pruned {
+				nextPruning = modPruningPruned
+			}
+			if item.pruning == modPruningUnpruned {
+				nextPruning = modPruningUnpruned
+			}
+			if item.pruning != modPruningPruned || !sum.pruned {
+				for _, r := range sum.requires {
+					if !enqueue(r, nextPruning) {
+						return false
+					}
+				}
+			}
+		}
+		return true
+	}
+
+	for _, rs := range rootSummaries {
+		rootMV := modVersion{path: rs.modPath}
+		rootReqs := make([]modVersion, 0, len(rs.requires))
+		nextPruning := modPruningUnpruned
+		if providers.inWorkspace && rs.pruned {
+			nextPruning = modPruningPruned
+		}
+		for _, r := range rs.requires {
+			if r.path == "" || r.version == "" {
+				continue
+			}
+			if _, isMain := providers.mainModules[r.path]; isMain {
+				continue
+			}
+			rootReqs = append(rootReqs, r)
+			mergeMaxModuleVersion(&selected, r.path, r.version)
+			if !enqueue(r, nextPruning) {
+				return nil, false
+			}
+		}
+		requiredBy[rootMV] = rootReqs
+	}
+	if !drainQueue() {
+		return nil, false
+	}
+
+	if providers.inWorkspace {
+		hasDepsInAll := make(map[string]bool, len(rootSummaries))
+		seen := make(map[modVersion]bool, len(rootSummaries))
+		for _, rs := range rootSummaries {
+			hasDepsInAll[rs.modPath] = true
+			seen[modVersion{path: rs.modPath}] = true
+		}
+		for {
+			paths := make([]string, 0, len(hasDepsInAll))
+			for p := range hasDepsInAll {
+				paths = append(paths, p)
+			}
+			sort.Strings(paths)
+			var needsEnqueue []modVersion
+			needSet := make(map[modVersion]bool)
+			for _, p := range paths {
+				var m modVersion
+				if _, isMain := providers.mainModules[p]; isMain || p == "" {
+					m = modVersion{path: p}
+				} else {
+					m = modVersion{path: p, version: selected[p]}
+				}
+				if !seen[m] {
+					if m.version != "" && !needSet[m] {
+						needSet[m] = true
+						needsEnqueue = append(needsEnqueue, m)
+					}
+					continue
+				}
+				for _, r := range requiredBy[m] {
+					if _, isMain := providers.mainModules[r.path]; isMain {
+						continue
+					}
+					s := modVersion{path: r.path, version: selected[r.path]}
+					if s.version != "" && semver.Compare(s.version, r.version) > 0 && !seen[s] && !needSet[s] {
+						needSet[s] = true
+						needsEnqueue = append(needsEnqueue, s)
+					}
+				}
+			}
+			if len(needsEnqueue) == 0 {
+				break
+			}
+			for _, q := range needsEnqueue {
+				if !enqueue(q, modPruningWorkspace) {
+					return nil, false
+				}
+				seen[q] = true
+				hasDepsInAll[q.path] = true
+			}
+			if !drainQueue() {
+				return nil, false
+			}
+		}
+	}
+
+	for pm, ver := range selected {
+		if ver != "" && providers.excludedVersions[pm][ver] {
+			return nil, false
+		}
+	}
+	return selected, true
+}
+
 func loadedModuleVersionsMatchMVS(providers preloadModuleProviders, loadedMods map[string]*packages.Module) bool {
 	// No excluded (module, version) pair can ever be selected.
 	for pm, m := range loadedMods {
@@ -1470,281 +1726,44 @@ func loadedModuleVersionsMatchMVS(providers preloadModuleProviders, loadedMods m
 		return true
 	}
 
-	modCacheDir := providers.modCacheDir
-	if modCacheDir == "" {
-		modCacheDir = inferModCacheDirFromLoadedMods(loadedMods)
+	allPureVendored := len(providers.vendorVersions) > 0
+	for _, m := range loadedMods {
+		if m.Version != "" && !isPureVendoredModule(m) {
+			allPureVendored = false
+			break
+		}
 	}
-
-	// Unpruned single-module mode (go < 1.17): compute the exact MVS build list
-	// over root requirements and their transitive go.mod files in GOMODCACHE (or
-	// local replacements), so unimported modules (like a version-pinning dep)
-	// legitimately raising a direct dependency's version are verified cleanly.
-	if !providers.inWorkspace {
-		allPureVendored := len(providers.vendorVersions) > 0
-		for _, m := range loadedMods {
-			if m.Version != "" && !isPureVendoredModule(m) {
-				allPureVendored = false
-				break
-			}
-		}
-		if allPureVendored {
-			for pm, m := range loadedMods {
-				if m.Version == "" {
-					continue
-				}
-				if providers.vendorVersions[pm] != m.Version {
-					return false
-				}
-				if lb := providers.rootLowerBounds[pm]; lb != "" {
-					if providers.excludedVersions[pm][lb] || semver.Compare(m.Version, lb) < 0 {
-						return false
-					}
-				}
-			}
-			return true
-		}
-
-		selected := make(map[string]string, len(providers.rootLowerBounds))
-		for pm, v := range providers.rootLowerBounds {
-			selected[pm] = v
-		}
-		parsed := make(map[modReplaceKey]bool)
-		missing := make(map[modReplaceKey]bool)
-		const maxMVSModules = 4096
-		for {
-			changed := false
-			keys := make([]string, 0, len(selected))
-			for pm := range selected {
-				keys = append(keys, pm)
-			}
-			sort.Strings(keys)
-			for _, pm := range keys {
-				ver := selected[pm]
-				if ver == "" {
-					continue
-				}
-				if providers.excludedVersions[pm][ver] {
-					// An active MVS version is excluded; Go consults the proxy
-					// for the next unexcluded version, which we cannot confirm.
-					return false
-				}
-				if _, isMain := providers.mainModules[pm]; isMain {
-					continue
-				}
-				mv := modReplaceKey{oldPath: pm, oldVersion: ver}
-				if parsed[mv] {
-					continue
-				}
-				if len(parsed) >= maxMVSModules {
-					return false
-				}
-				parsed[mv] = true
-				goModPath, found, conflict := resolveModCacheGoModPath(modCacheDir, providers, loadedMods, pm, ver)
-				if conflict {
-					return false
-				}
-				if !found {
-					missing[mv] = true
-					continue
-				}
-				if goModPath == "" {
-					continue
-				}
-				data, err := os.ReadFile(goModPath)
-				if err != nil {
-					missing[mv] = true
-					continue
-				}
-				mf, err := modfile.ParseLax(goModPath, data, nil)
-				if err != nil || mf == nil {
-					missing[mv] = true
-					continue
-				}
-				for _, req := range mf.Require {
-					if req != nil && req.Mod.Path != "" && req.Mod.Version != "" {
-						if mergeMaxModuleVersion(&selected, req.Mod.Path, req.Mod.Version) {
-							changed = true
-						}
-					}
-				}
-			}
-			if !changed {
-				break
-			}
-		}
-		for pm, ver := range selected {
-			if ver == "" {
-				continue
-			}
-			if providers.excludedVersions[pm][ver] {
-				return false
-			}
-			if missing[modReplaceKey{oldPath: pm, oldVersion: ver}] {
-				return false
-			}
-		}
+	if allPureVendored {
 		for pm, m := range loadedMods {
 			if m.Version == "" {
 				continue
 			}
-			wantV, ok := selected[pm]
-			if !ok || m.Version != wantV {
+			if providers.vendorVersions[pm] != m.Version {
 				return false
+			}
+			if lb := providers.rootLowerBounds[pm]; lb != "" {
+				if providers.excludedVersions[pm][lb] || semver.Compare(m.Version, lb) < 0 {
+					return false
+				}
 			}
 		}
 		return true
 	}
 
-	// Workspace mode (go.work):
-	// 1) Every loaded version must satisfy root MVS lower bounds.
-	// 2) Every loaded version must be explained by root go.mod files, local
-	//    replace targets, reachable loaded dependency go.mod files, or (when
-	//    needed) unimported workspace member dependencies in GOMODCACHE.
-	// 3) If an excluded version could have affected selection, abandon publication.
-	explained := make(map[string]map[string]bool, len(providers.rootExplained))
-	for pm, vers := range providers.rootExplained {
-		cp := make(map[string]bool, len(vers))
-		for v := range vers {
-			cp[v] = true
-		}
-		explained[pm] = cp
+	modCacheDir := providers.modCacheDir
+	if modCacheDir == "" {
+		modCacheDir = inferModCacheDirFromLoadedMods(loadedMods)
 	}
-	expanded := make(map[string]bool, len(loadedMods))
-	for {
-		changed := false
-		for pm, m := range loadedMods {
-			if m.Version == "" || expanded[pm] {
-				continue
-			}
-			lb := providers.rootLowerBounds[pm]
-			if lb != "" && semver.Compare(m.Version, lb) < 0 {
-				return false
-			}
-			isExplained := explained[pm][m.Version] ||
-				(isPureVendoredModule(m) && len(providers.vendorVersions) > 0 && providers.vendorVersions[pm] == m.Version)
-			if !isExplained {
-				continue
-			}
-			expanded[pm] = true
-			goModPath := loadedModuleGoModPath(m)
-			if goModPath == "" {
-				continue
-			}
-			data, err := os.ReadFile(goModPath)
-			if err != nil {
-				continue
-			}
-			mf, err := modfile.ParseLax(goModPath, data, nil)
-			if err != nil || mf == nil {
-				continue
-			}
-			for _, req := range mf.Require {
-				if req != nil && req.Mod.Path != "" && req.Mod.Version != "" {
-					if addExplainedModuleVersion(&explained, req.Mod.Path, req.Mod.Version) {
-						changed = true
-					}
-				}
-			}
-		}
-		if !changed {
-			break
-		}
+	selected, ok := evaluateMVSModGraph(providers, loadedMods, modCacheDir)
+	if !ok {
+		return false
 	}
-
-	needsModCacheWalk := false
-	for pm, m := range loadedMods {
-		if m.Version == "" || (isPureVendoredModule(m) && len(providers.vendorVersions) > 0) {
-			continue
-		}
-		if !explained[pm][m.Version] {
-			needsModCacheWalk = true
-			break
-		}
-	}
-	if needsModCacheWalk {
-		selected := make(map[string]string, len(providers.rootLowerBounds))
-		for pm, v := range providers.rootLowerBounds {
-			selected[pm] = v
-		}
-		parsed := make(map[modReplaceKey]bool)
-		const maxMVSModules = 4096
-		for {
-			changed := false
-			keys := make([]string, 0, len(selected))
-			for pm := range selected {
-				keys = append(keys, pm)
-			}
-			sort.Strings(keys)
-			for _, pm := range keys {
-				ver := selected[pm]
-				if ver == "" {
-					continue
-				}
-				if providers.excludedVersions[pm][ver] {
-					return false
-				}
-				if _, isMain := providers.mainModules[pm]; isMain {
-					continue
-				}
-				mv := modReplaceKey{oldPath: pm, oldVersion: ver}
-				if parsed[mv] {
-					continue
-				}
-				if len(parsed) >= maxMVSModules {
-					return false
-				}
-				parsed[mv] = true
-				goModPath, found, conflict := resolveModCacheGoModPath(modCacheDir, providers, loadedMods, pm, ver)
-				if conflict {
-					return false
-				}
-				if !found || goModPath == "" {
-					continue
-				}
-				data, err := os.ReadFile(goModPath)
-				if err != nil {
-					continue
-				}
-				mf, err := modfile.ParseLax(goModPath, data, nil)
-				if err != nil || mf == nil {
-					continue
-				}
-				for _, req := range mf.Require {
-					if req != nil && req.Mod.Path != "" && req.Mod.Version != "" {
-						addExplainedModuleVersion(&explained, req.Mod.Path, req.Mod.Version)
-						if mergeMaxModuleVersion(&selected, req.Mod.Path, req.Mod.Version) {
-							changed = true
-						}
-					}
-				}
-			}
-			if !changed {
-				break
-			}
-		}
-	}
-
 	for pm, m := range loadedMods {
 		if m.Version == "" {
 			continue
 		}
-		if lb := providers.rootLowerBounds[pm]; lb != "" {
-			if providers.excludedVersions[pm][lb] || semver.Compare(m.Version, lb) < 0 {
-				return false
-			}
-		}
-		for v := range explained[pm] {
-			if providers.excludedVersions[pm][v] && semver.Compare(m.Version, v) > 0 {
-				return false
-			}
-		}
-		if isPureVendoredModule(m) && len(providers.vendorVersions) > 0 {
-			if providers.vendorVersions[pm] != m.Version {
-				return false
-			}
-			continue
-		}
-		if !explained[pm][m.Version] {
+		wantV, exists := selected[pm]
+		if !exists || m.Version != wantV {
 			return false
 		}
 	}

@@ -3661,24 +3661,37 @@ func TestLoadedPackagesMatchLocalProviders(t *testing.T) {
 		t.Fatalf("expected active exclude on required version v1.0.0 to conservatively abandon publication")
 	}
 
-	// Unpruned (go 1.16) MVS: legitimate transitive upgrade from loaded bridge@v1.0.0
-	// requiring lib v1.1.0 passes, while an unexplained v1.2.0 fails.
-	bridgeGoMod := filepath.Join(bridgeDir, "go.mod")
-	writeFile(t, bridgeGoMod, "module example.org/bridge\n\ngo 1.16\n\nrequire example.org/lib v1.1.0\n")
+	// Unpruned (go 1.16) MVS: legitimate transitive upgrade from bridge@v1.0.0
+	// requiring lib v1.1.0 passes, while an unexplained v1.2.0 fails; also verify
+	// multi-version reachability where bridge@v1.0.0 (lower version) contributes
+	// leaf@v1.1.0 even though bridge@v1.1.0 is finally selected.
+	unitModCache := t.TempDir()
+	writeCachedMod := func(modPath, ver, content string) string {
+		p := filepath.Join(unitModCache, "cache", "download", filepath.FromSlash(modPath), "@v", ver+".mod")
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		writeFile(t, p, content)
+		return p
+	}
+	writeCachedMod("example.org/lib", "v1.0.0", "module example.org/lib\n\ngo 1.16\n")
+	libV11Mod := writeCachedMod("example.org/lib", "v1.1.0", "module example.org/lib\n\ngo 1.16\n")
+	bridgeGoMod := writeCachedMod("example.org/bridge", "v1.0.0", "module example.org/bridge\n\ngo 1.16\n\nrequire example.org/lib v1.1.0\n")
 	unprunedProvs := preloadModuleProviders{
 		prunedSingleModule: false,
+		modCacheDir:        unitModCache,
 		mainModules:        map[string]string{"example.org/app": canonApp},
 		local:              []localModProvider{{modPath: "example.org/app", dir: appDir}},
 		rootLowerBounds:    map[string]string{"example.org/lib": "v1.0.0", "example.org/bridge": "v1.0.0"},
-		rootExplained: map[string]map[string]bool{
-			"example.org/lib":    {"v1.0.0": true},
-			"example.org/bridge": {"v1.0.0": true},
-		},
+	}
+	depV11Cached := &packages.Package{
+		PkgPath: "example.org/lib",
+		Module:  &packages.Module{Path: "example.org/lib", Version: "v1.1.0", Dir: twoDir, GoMod: libV11Mod},
 	}
 	bridgePkg := &packages.Package{
 		PkgPath: "example.org/bridge",
 		Module:  &packages.Module{Path: "example.org/bridge", Version: "v1.0.0", Dir: bridgeDir, GoMod: bridgeGoMod},
-		Imports: map[string]*packages.Package{"example.org/lib": depV11},
+		Imports: map[string]*packages.Package{"example.org/lib": depV11Cached},
 	}
 	if !loadedPackagesMatchLocalProviders(unprunedProvs, []*packages.Package{appPkg, bridgePkg}) {
 		t.Fatalf("expected legitimate transitive MVS upgrade to v1.1.0 via bridge@v1.0.0 to pass")
@@ -3694,6 +3707,60 @@ func TestLoadedPackagesMatchLocalProviders(t *testing.T) {
 	}
 	if loadedPackagesMatchLocalProviders(unprunedProvs, []*packages.Package{appPkg, bridgeWithUnexplained}) {
 		t.Fatalf("expected unexplained v1.2.0 in unpruned MVS to fail")
+	}
+
+	// Multi-version diamond: core@v1.0.0 -> bridge@v1.0.0 -> leaf@v1.1.0,
+	// pin@v1.0.0 -> bridge@v1.1.0 (no leaf require). Selected must be
+	// bridge@v1.1.0 AND leaf@v1.1.0 in both unpruned single-module and workspace modes.
+	writeCachedMod("example.org/leaf", "v1.0.0", "module example.org/leaf\n\ngo 1.16\n")
+	leafV11Mod := writeCachedMod("example.org/leaf", "v1.1.0", "module example.org/leaf\n\ngo 1.16\n")
+	coreV10Mod := writeCachedMod("example.org/core", "v1.0.0", "module example.org/core\n\ngo 1.16\n\nrequire (\n\texample.org/bridge v1.0.0\n\texample.org/leaf v1.0.0\n)\n")
+	writeCachedMod("example.org/pin", "v1.0.0", "module example.org/pin\n\ngo 1.16\n\nrequire example.org/bridge v1.1.0\n")
+	writeCachedMod("example.org/mvsbridge", "v1.0.0", "module example.org/mvsbridge\n\ngo 1.16\n")
+	writeCachedMod("example.org/bridge", "v1.1.0", "module example.org/bridge\n\ngo 1.16\n")
+	// Overwrite bridge@v1.0.0 to require leaf v1.1.0 for this diamond check.
+	writeCachedMod("example.org/bridge", "v1.0.0", "module example.org/bridge\n\ngo 1.16\n\nrequire example.org/leaf v1.1.0\n")
+	leafV10Pkg := &packages.Package{
+		PkgPath: "example.org/leaf",
+		Module:  &packages.Module{Path: "example.org/leaf", Version: "v1.0.0", Dir: oneDir},
+	}
+	leafV11Pkg := &packages.Package{
+		PkgPath: "example.org/leaf",
+		Module:  &packages.Module{Path: "example.org/leaf", Version: "v1.1.0", Dir: twoDir, GoMod: leafV11Mod},
+	}
+	coreWithLeafV10 := &packages.Package{
+		PkgPath: "example.org/core",
+		Module:  &packages.Module{Path: "example.org/core", Version: "v1.0.0", Dir: bridgeDir, GoMod: coreV10Mod},
+		Imports: map[string]*packages.Package{"example.org/leaf": leafV10Pkg},
+	}
+	coreWithLeafV11 := &packages.Package{
+		PkgPath: "example.org/core",
+		Module:  &packages.Module{Path: "example.org/core", Version: "v1.0.0", Dir: bridgeDir, GoMod: coreV10Mod},
+		Imports: map[string]*packages.Package{"example.org/leaf": leafV11Pkg},
+	}
+	for _, inWork := range []bool{false, true} {
+		diamondProvs := preloadModuleProviders{
+			inWorkspace:        inWork,
+			prunedSingleModule: false,
+			modCacheDir:        unitModCache,
+			mainModules:        map[string]string{"example.org/app": canonApp},
+			local:              []localModProvider{{modPath: "example.org/app", dir: appDir}},
+			rootSummaries: []rootModSummary{{
+				modPath: "example.org/app",
+				pruned:  false,
+				requires: []modVersion{
+					{path: "example.org/core", version: "v1.0.0"},
+					{path: "example.org/pin", version: "v1.0.0"},
+				},
+			}},
+			rootLowerBounds: map[string]string{"example.org/core": "v1.0.0", "example.org/pin": "v1.0.0"},
+		}
+		if loadedPackagesMatchLocalProviders(diamondProvs, []*packages.Package{appPkg, coreWithLeafV10}) {
+			t.Fatalf("inWorkspace=%t: expected leaf@v1.0.0 to be rejected when lower reachable bridge@v1.0.0 requires leaf@v1.1.0", inWork)
+		}
+		if !loadedPackagesMatchLocalProviders(diamondProvs, []*packages.Package{appPkg, coreWithLeafV11}) {
+			t.Fatalf("inWorkspace=%t: expected leaf@v1.1.0 from lower reachable bridge@v1.0.0 to pass", inWork)
+		}
 	}
 }
 
@@ -4261,4 +4328,244 @@ func main() {
 		t.Fatalf("-a build failed: %v", err)
 	}
 	runAndCheckOutput(t, outForce, "force", "two")
+}
+
+func TestPreLoadGo116LowerReachableBridgeTransitiveMVSModfileAndGoWork(t *testing.T) {
+	if runtime.GOOS != "darwin" {
+		t.Skip("Darwin native executable pre-load cache")
+	}
+
+	proxyDir := t.TempDir()
+	createFileGoProxyModule(t, proxyDir, "example.org/leaf", "v1.0.0", map[string]string{
+		"go.mod":  "module example.org/leaf\n\ngo 1.16\n",
+		"leaf.go": "package leaf\n\nconst Value = \"one\"\n",
+	})
+	createFileGoProxyModule(t, proxyDir, "example.org/leaf", "v1.1.0", map[string]string{
+		"go.mod":  "module example.org/leaf\n\ngo 1.16\n",
+		"leaf.go": "package leaf\n\nconst Value = \"two\"\n",
+	})
+	// Only bridge@v1.0.0 requires leaf@v1.1.0; bridge@v1.1.0 drops that requirement.
+	createFileGoProxyModule(t, proxyDir, "example.org/bridge", "v1.0.0", map[string]string{
+		"go.mod":    "module example.org/bridge\n\ngo 1.16\n\nrequire example.org/leaf v1.1.0\n",
+		"bridge.go": "package bridge\n",
+	})
+	createFileGoProxyModule(t, proxyDir, "example.org/bridge", "v1.1.0", map[string]string{
+		"go.mod":    "module example.org/bridge\n\ngo 1.16\n",
+		"bridge.go": "package bridge\n",
+	})
+	createFileGoProxyModule(t, proxyDir, "example.org/core", "v1.0.0", map[string]string{
+		"go.mod":  "module example.org/core\n\ngo 1.16\n\nrequire (\n\texample.org/bridge v1.0.0\n\texample.org/leaf v1.0.0\n)\n",
+		"core.go": "package core\n\nimport \"example.org/leaf\"\n\nconst Value = leaf.Value\n",
+	})
+	createFileGoProxyModule(t, proxyDir, "example.org/pin", "v1.0.0", map[string]string{
+		"go.mod": "module example.org/pin\n\ngo 1.16\n\nrequire example.org/bridge v1.1.0\n",
+		"pin.go": "package pin\n",
+	})
+	proxyURL := "file://" + filepath.ToSlash(proxyDir)
+
+	swapDir := func(t *testing.T, active, alt, backup string) {
+		t.Helper()
+		if err := os.Rename(active, backup); err != nil {
+			t.Fatalf("rename %s -> %s: %v", active, backup, err)
+		}
+		if err := os.Rename(alt, active); err != nil {
+			t.Fatalf("rename %s -> %s: %v", alt, active, err)
+		}
+	}
+
+	for _, mode := range []string{"modfile", "gowork"} {
+		for _, arm := range []struct {
+			name    string
+			bypassA bool
+		}{
+			{name: "A+B", bypassA: false},
+			{name: "B-only", bypassA: true},
+		} {
+			t.Run(mode+"/"+arm.name, func(t *testing.T) {
+				modCache := t.TempDir()
+				t.Cleanup(func() {
+					_ = filepath.WalkDir(modCache, func(p string, d os.DirEntry, err error) error {
+						if err == nil {
+							_ = os.Chmod(p, 0o700)
+						}
+						return nil
+					})
+				})
+				_, _, preloadExeHits := isolatePreloadTestEnv(t)
+				t.Setenv("GOPROXY", proxyURL)
+				t.Setenv("GOSUMDB", "off")
+				t.Setenv("GOMODCACHE", modCache)
+
+				root := t.TempDir()
+				appDir := filepath.Join(root, "app")
+				cfgActive := filepath.Join(root, "config")
+				cfgAlt := filepath.Join(root, "config_alt")
+				cfgBackup := filepath.Join(root, "config_bak")
+				for _, d := range []string{appDir, cfgActive, cfgAlt} {
+					if err := os.MkdirAll(d, 0o755); err != nil {
+						t.Fatal(err)
+					}
+				}
+				writeFile(t, filepath.Join(appDir, "main.go"), `package main
+
+import "example.org/core"
+
+func main() {
+	print(core.Value)
+}
+`)
+
+				baseMod := "module example.org/app\n\ngo 1.16\n\nrequire (\n\texample.org/core v1.0.0\n\texample.org/pin v1.0.0\n)\n"
+				altMod := baseMod + "\nreplace example.org/bridge v1.0.0 => example.org/bridge v1.1.0\n"
+
+				var buildFlags []string
+				var goWorkEnv string
+				if mode == "modfile" {
+					t.Setenv("GOWORK", "off")
+					goWorkEnv = "off"
+					writeFile(t, filepath.Join(appDir, "go.mod"), "module example.org/app\n\ngo 1.16\n")
+					writeFile(t, filepath.Join(cfgActive, "dev.mod"), baseMod)
+					writeFile(t, filepath.Join(cfgAlt, "dev.mod"), altMod)
+					modFileArg := filepath.Join(cfgActive, "dev.mod")
+					buildFlags = []string{"-modfile=" + modFileArg}
+
+					// Populate .sum files in both config directories cleanly.
+					for _, dir := range []string{cfgActive, cfgAlt} {
+						cmd := exec.Command("go", "list", "-mod=mod", "-modfile="+filepath.Join(dir, "dev.mod"), ".")
+						cmd.Dir = appDir
+						cmd.Env = append(os.Environ(), "GOWORK=off", "GOPROXY="+proxyURL, "GOSUMDB=off", "GOMODCACHE="+modCache)
+						if out, err := cmd.CombinedOutput(); err != nil {
+							t.Fatalf("go list -mod=mod failed: %v\n%s", err, out)
+						}
+					}
+				} else {
+					workPath := filepath.Join(cfgActive, "go.work")
+					t.Setenv("GOWORK", workPath)
+					goWorkEnv = workPath
+					writeFile(t, filepath.Join(appDir, "go.mod"), baseMod)
+					writeFile(t, filepath.Join(cfgActive, "go.work"), "go 1.16\n\nuse "+appDir+"\n")
+					writeFile(t, filepath.Join(cfgAlt, "go.work"), "go 1.16\n\nuse "+appDir+"\n\nreplace example.org/bridge v1.0.0 => example.org/bridge v1.1.0\n")
+
+					// Populate go.sum covering both leaf@v1.0.0 and leaf@v1.1.0.
+					cmd := exec.Command("go", "list", "-mod=mod", ".")
+					cmd.Dir = appDir
+					cmd.Env = append(os.Environ(), "GOWORK=off", "GOPROXY="+proxyURL, "GOSUMDB=off", "GOMODCACHE="+modCache)
+					if out, err := cmd.CombinedOutput(); err != nil {
+						t.Fatalf("go list -mod=mod (base) failed: %v\n%s", err, out)
+					}
+					sumBase, err := os.ReadFile(filepath.Join(appDir, "go.sum"))
+					if err != nil {
+						t.Fatal(err)
+					}
+					writeFile(t, filepath.Join(appDir, "go.mod"), altMod)
+					cmd = exec.Command("go", "list", "-mod=mod", ".")
+					cmd.Dir = appDir
+					cmd.Env = append(os.Environ(), "GOWORK=off", "GOPROXY="+proxyURL, "GOSUMDB=off", "GOMODCACHE="+modCache)
+					if out, err := cmd.CombinedOutput(); err != nil {
+						t.Fatalf("go list -mod=mod (alt) failed: %v\n%s", err, out)
+					}
+					sumAlt, err := os.ReadFile(filepath.Join(appDir, "go.sum"))
+					if err != nil {
+						t.Fatal(err)
+					}
+					writeFile(t, filepath.Join(appDir, "go.mod"), baseMod)
+					writeFile(t, filepath.Join(appDir, "go.sum"), string(sumBase)+string(sumAlt))
+				}
+				_ = goWorkEnv
+
+				appHits, _ := installPkgGraphHitCounter(t)
+				out := filepath.Join(t.TempDir(), "appbin")
+
+				// Build 1: swap plain config directory before go list (so bridge@v1.0.0
+				// is replaced by bridge@v1.1.0 and leaf@v1.0.0 "one" is loaded), then
+				// swap back before saveCachedPkgGraph (preserving file inode/ctime).
+				var switched, restored atomic.Bool
+				oldLoadHook := preloadPkgGraphBeforeLoadHook
+				oldSaveHook := preloadPkgGraphBeforeSaveHook
+				preloadPkgGraphBeforeLoadHook = func() {
+					if switched.CompareAndSwap(false, true) {
+						swapDir(t, cfgActive, cfgAlt, cfgBackup)
+					}
+				}
+				preloadPkgGraphBeforeSaveHook = func(prefix string) {
+					if prefix == "pkggraph" && switched.Load() && restored.CompareAndSwap(false, true) {
+						swapDir(t, cfgActive, cfgBackup, cfgAlt)
+					}
+				}
+				t.Cleanup(func() {
+					preloadPkgGraphBeforeLoadHook = oldLoadHook
+					preloadPkgGraphBeforeSaveHook = oldSaveHook
+				})
+
+				conf1 := NewDefaultConf(ModeBuild)
+				conf1.OutFile = out
+				conf1.GoBuildFlags = append([]string(nil), buildFlags...)
+				if _, err := Build(Invocation{Args: []string{"."}, Dir: appDir, Config: conf1, artifactOnly: true}); err != nil {
+					t.Fatalf("build 1 failed: %v", err)
+				}
+				preloadPkgGraphBeforeLoadHook = oldLoadHook
+				preloadPkgGraphBeforeSaveHook = oldSaveHook
+				if !switched.Load() || !restored.Load() {
+					t.Fatalf("expected both hooks to fire, got switched=%t restored=%t", switched.Load(), restored.Load())
+				}
+				runAndCheckOutput(t, out, "build1", "one")
+
+				// Build 2 (config restored): neither A nor B may serve "one"; both must
+				// miss and rebuild "two" (leaf@v1.1.0 via lower reachable bridge@v1.0.0).
+				if arm.bypassA {
+					_ = os.Remove(out)
+				}
+				preloadExeHits.Store(0)
+				appHits.Store(0)
+				conf2 := NewDefaultConf(ModeBuild)
+				conf2.OutFile = out
+				conf2.GoBuildFlags = append([]string(nil), buildFlags...)
+				if _, err := Build(Invocation{Args: []string{"."}, Dir: appDir, Config: conf2, artifactOnly: true}); err != nil {
+					t.Fatalf("build 2 failed: %v", err)
+				}
+				runAndCheckOutput(t, out, "after-restore", "two")
+				if preloadExeHits.Load() != 0 || appHits.Load() != 0 {
+					t.Fatalf("expected zero preload/pkggraph hits after mid-build config swap, got exe=%d app=%d",
+						preloadExeHits.Load(), appHits.Load())
+				}
+
+				// Builds 3 & 4 (stable unchanged config): must hit cache cleanly and output "two".
+				for i := 3; i <= 4; i++ {
+					if arm.bypassA {
+						_ = os.Remove(out)
+					}
+					preloadExeHits.Store(0)
+					appHits.Store(0)
+					conf := NewDefaultConf(ModeBuild)
+					conf.OutFile = out
+					conf.GoBuildFlags = append([]string(nil), buildFlags...)
+					if _, err := Build(Invocation{Args: []string{"."}, Dir: appDir, Config: conf, artifactOnly: true}); err != nil {
+						t.Fatalf("build %d failed: %v", i, err)
+					}
+					runAndCheckOutput(t, out, "warm", "two")
+					if arm.bypassA {
+						if appHits.Load() != 1 {
+							t.Fatalf("build %d: expected B hit=1 on stable multi-version MVS graph, got exe=%d app=%d",
+								i, preloadExeHits.Load(), appHits.Load())
+						}
+					} else {
+						if preloadExeHits.Load() != 1 {
+							t.Fatalf("build %d: expected A hit=1 on stable multi-version MVS graph, got exe=%d app=%d",
+								i, preloadExeHits.Load(), appHits.Load())
+						}
+					}
+				}
+
+				outForce := filepath.Join(t.TempDir(), "appbin-force")
+				confForce := NewDefaultConf(ModeBuild)
+				confForce.OutFile = outForce
+				confForce.GoBuildFlags = append([]string(nil), buildFlags...)
+				confForce.ForceRebuild = true
+				if _, err := Build(Invocation{Args: []string{"."}, Dir: appDir, Config: confForce, artifactOnly: true}); err != nil {
+					t.Fatalf("-a build failed: %v", err)
+				}
+				runAndCheckOutput(t, outForce, "force", "two")
+			})
+		}
+	}
 }
