@@ -58,11 +58,30 @@ func effectiveDependencies(pkg *aPackage) []*packages.Package {
 // includes the core runtime and its dependencies. Other prepared runtime-tree
 // packages may be alternate implementations needed only by a different root.
 func linkedPackageClosure(ctx *context, root *packages.Package, built []*aPackage) []Package {
+	// The Go loader selects variants separately for each test binary. Imports
+	// introduced by LLGo's alternate packages and runtime come from a separate
+	// load, so bind those edges to the same variants as the test's Go graph.
+	var testVariants map[string]*packages.Package
+	if ctx.mode == ModeTest && root != nil {
+		testVariants = make(map[string]*packages.Package)
+		packages.Visit([]*packages.Package{root}, func(p *packages.Package) bool {
+			if p.ForTest != "" {
+				testVariants[p.PkgPath] = p
+			}
+			return true
+		}, nil)
+	}
 	seen := make(map[string]bool)
 	var order []Package
 	var visit func(*packages.Package)
 	visit = func(pkg *packages.Package) {
-		if pkg == nil || seen[pkg.ID] {
+		if pkg == nil {
+			return
+		}
+		if variant := testVariants[pkg.PkgPath]; variant != nil {
+			pkg = variant
+		}
+		if seen[pkg.ID] {
 			return
 		}
 		seen[pkg.ID] = true

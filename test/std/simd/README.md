@@ -11,8 +11,9 @@ modes.
 
 The upstream subprocess driver `testdata_test.go` is intentionally not copied:
 it runs `go test`, which would test the Go compiler even from an LLGo binary.
-Its runnable cases execute directly here with each compiler. Its negative
-compiler-diagnostic fixture `errors_test.go` is not part of this runtime suite.
+Its runnable cases execute directly here with each compiler. The native SIMD
+CI script invokes both compilers on the upstream `errors_test.go` and checks
+the diagnostic for using the size of a portable vector as an array length.
 
 Run with a Go 1.27 toolchain:
 
