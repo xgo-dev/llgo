@@ -112,6 +112,8 @@ static void test_exact_black_alloc_accounting(HGCThread *th) {
 
 typedef struct {
     _Atomic int stop;
+    _Atomic int seen_200;
+    _Atomic int seen_100;
     uint64_t reads;
 } ConcurrentGoalReaderArg;
 
@@ -125,6 +127,11 @@ static void *concurrent_goal_reader(void *raw) {
         read_pacer_cycle_goal(&pct, &goal);
         assert((pct == 200 && goal == 300u * MiB) ||
                (pct == 100 && goal == 200u * MiB));
+        if (pct == 200) {
+            atomic_store_explicit(&arg->seen_200, 1, memory_order_release);
+        } else {
+            atomic_store_explicit(&arg->seen_100, 1, memory_order_release);
+        }
         n++;
     }
     arg->reads = n;
@@ -180,13 +187,25 @@ static void test_mid_cycle_set_gc_percent_updates_assist(void) {
     assert(fabs(ratio_after - (80.0 / 20.0)) < 1e-6);
     assert(ratio_after > ratio_before * 5.0);
 
-    /* Concurrent seqlock publish/read stress: toggle GOGC between 200 (300 MiB) and
-     * 100 (200 MiB) across threads and verify readers never observe a torn pair. */
-    ConcurrentGoalReaderArg r1 = {.stop = 0, .reads = 0};
-    ConcurrentGoalReaderArg r2 = {.stop = 0, .reads = 0};
+    /* Concurrent seqlock publish/read stress: hold each of the first two target
+     * values until both readers confirm observing it (avoiding startup-scheduling
+     * flakes where the writer finishes before a reader starts), then freely toggle
+     * between 200 (300 MiB) and 100 (200 MiB) and verify zero torn pairs. */
+    ConcurrentGoalReaderArg r1 = {.stop = 0, .seen_200 = 0, .seen_100 = 0, .reads = 0};
+    ConcurrentGoalReaderArg r2 = {.stop = 0, .seen_200 = 0, .seen_100 = 0, .reads = 0};
     pthread_t t1, t2;
+    (void)llgo_hgc_set_gc_percent(200);
     assert(pthread_create(&t1, NULL, concurrent_goal_reader, &r1) == 0);
     assert(pthread_create(&t2, NULL, concurrent_goal_reader, &r2) == 0);
+    while (!atomic_load_explicit(&r1.seen_200, memory_order_acquire) ||
+           !atomic_load_explicit(&r2.seen_200, memory_order_acquire)) {
+        sched_yield();
+    }
+    (void)llgo_hgc_set_gc_percent(100);
+    while (!atomic_load_explicit(&r1.seen_100, memory_order_acquire) ||
+           !atomic_load_explicit(&r2.seen_100, memory_order_acquire)) {
+        sched_yield();
+    }
     for (int i = 0; i < 4000; i++) {
         (void)llgo_hgc_set_gc_percent((i & 1) ? 100 : 200);
     }

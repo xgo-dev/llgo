@@ -883,6 +883,7 @@ func TestConcurrentWeakValueAcrossGC(t *testing.T) {
 				obj := newNode(id)
 				wp := weak.Make(obj)
 				strong := wp.Value()
+				runtime.KeepAlive(obj)
 				obj = nil
 				if strong == nil {
 					errCh <- fmt.Errorf("worker %d iter %d: weak.Value returned nil while obj was live", wid, i)
@@ -894,7 +895,6 @@ func TestConcurrentWeakValueAcrossGC(t *testing.T) {
 					return
 				}
 				runtime.KeepAlive(strong)
-				runtime.KeepAlive(obj)
 			}
 		}(w)
 	}
