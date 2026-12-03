@@ -34,7 +34,7 @@ func TestAnalyze(t *testing.T) {
 			if err := llvm.VerifyModule(mod, llvm.ReturnStatusAction); err != nil {
 				t.Fatal(err)
 			}
-			g := callgraph.Build(mod)
+			g := callgraph.Build([]llvm.Module{mod})
 			colors := coloring.Analyze(g)
 			if len(colors) != len(g.Nodes) {
 				t.Fatalf("got %d colors for %d nodes", len(colors), len(g.Nodes))

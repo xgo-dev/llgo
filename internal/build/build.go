@@ -285,6 +285,9 @@ type Config struct {
 	coverage                   *coverageBuild
 	coverageProfileInitialized bool
 
+	// Shared by the package workers compiling one program, e.g. main and its imports.
+	coroutines *coro.Coro
+
 	// Resolved once per invocation, independently of the Go version that built LLGo.
 	sourceGoVersion string
 	toolTags        []string
@@ -616,6 +619,10 @@ func buildInvocation(inv Invocation, plan *initialBuildPlan) (result []Package, 
 	conf, err := resolveBuildConfig(inv.Config)
 	if err != nil {
 		return nil, err
+	}
+	coroTag := slices.Contains(splitSourcePatchBuildTags(conf.Tags), "coro")
+	if coroTag {
+		conf.ForceRebuild = true
 	}
 	// Keep child Go invocations (notably cmptest's baseline) on the same
 	// architecture level as the LLVM build. GOOS/GOARCH retain their existing
@@ -1242,9 +1249,18 @@ func buildInvocation(inv Invocation, plan *initialBuildPlan) (result []Package, 
 		}
 		return allPkgs, errors.Join(errs...)
 	}
+	if coroTag && len(initial) == 1 {
+		conf.coroutines = coro.New()
+	}
 	allPkgs, err = buildAllPkgs(ctx, allPkgs, verbose)
 	if err != nil {
 		return nil, err
+	}
+	if conf.coroutines != nil {
+		if err := conf.coroutines.Transform(); err != nil {
+			return nil, err
+		}
+		conf.coroutines = nil
 	}
 	if conf.coverage != nil {
 		if err := conf.coverage.reportNoTests(conf); err != nil {
@@ -3727,22 +3743,12 @@ func lowerMainCExportAggregates(prog llssa.Program, mod gllvm.Module, exports []
 	return true
 }
 
-func transformCoroutines(tags string, mod gllvm.Module) error {
-	if slices.Contains(splitSourcePatchBuildTags(tags), "coro") {
-		return coro.Transform(mod)
-	}
-	return nil
-}
-
 func lowerMainCExportModule(ctx *context, pkg llssa.Package, exports []cExport) (bool, error) {
 	mod := pkg.Module()
 	if !lowerMainCExportAggregates(ctx.prog, mod, exports) {
 		return false, nil
 	}
 	ctx.cTransformer.LowerGoABI(pkg.Path(), mod)
-	if err := transformCoroutines(ctx.buildConf.Tags, mod); err != nil {
-		return false, fmt.Errorf("%s: %w", pkg.Path(), err)
-	}
 	// C ABI lowering can introduce 4-64 KiB aggregate snapshots in export
 	// wrappers. Apply the same post-C-ABI copy pass as package modules.
 	lowerAggregateCopies(ctx.prog.TargetData(), mod, llabi.AggregateLoweringConfig{
@@ -3843,9 +3849,6 @@ func compilePackageModule(ctx *context, aPkg *aPackage, externs []string, verbos
 	}
 	ctx.cTransformer.LowerGoABI(ret.Path(), ret.Module())
 	ctx.cTransformer.SetSkipFuncs(nil)
-	if err := transformCoroutines(ctx.buildConf.Tags, ret.Module()); err != nil {
-		return fmt.Errorf("%s: %w", pkgPath, err)
-	}
 	if err := ret.SpecializeSIMD(); err != nil {
 		return fmt.Errorf("%s: %w", pkgPath, err)
 	}
@@ -3895,6 +3898,9 @@ func compilePackageModule(ctx *context, aPkg *aPackage, externs []string, verbos
 	dropUnusedWindowsTestMain(ctx, aPkg, ret.Module())
 	emitFuncInfoEntrySites(ctx, ret)
 	ret.ApplyTargetBaseline()
+	if c := ctx.buildConf.coroutines; c != nil {
+		c.Collect(ret.Module())
+	}
 	// ModeGen callers consume the in-memory LLVM module directly. They do not
 	// need cgo/link objects or a package archive for a later link step.
 	if ctx.mode == ModeGen {

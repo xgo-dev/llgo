@@ -228,7 +228,9 @@ func buildPackage(ctx *context, task *packageBuildTask, verbose, isolated bool) 
 	if isolated && !ctx.buildConf.deadcodeDropEnabled() &&
 		(ctx.mode == ModeBuild || ctx.mode == ModeTest && len(ctx.initial) == 1) {
 		ctx.snapshotBackendPackage(task.pkg)
-		ctx.disposeBackendPackage(task.pkg)
+		if ctx.buildConf.coroutines == nil {
+			ctx.disposeBackendPackage(task.pkg)
+		}
 	}
 	return nil
 }
