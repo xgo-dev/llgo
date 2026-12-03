@@ -67,7 +67,8 @@ registration. The single-worker timer scheduler likewise attaches its hooks
 when a real timer is first started or reset. Full LTO can discard each
 implementation when its registration is unreachable.
 
-Named Emscripten size executables with DCE and Full LTO also try Closure's
+Named Emscripten Wasm32 and Wasm64 executables built with
+`-Oz -lto=full -deadcodedrop -globaldce=false` and `-wasm-opt=size` try Closure's
 SIMPLE optimization at final link. SIMPLE preserves property names used by
 host code through `Module.FS` and other runtime exports. Emscripten's default
 optimizer handles builds where Closure is unavailable or fails. Builds with
@@ -103,8 +104,9 @@ in `errors` to the concrete-target check in `errors.As`, which caches the
 descriptor on first use. Programs that only construct or compare errors can
 release that reflection code at link time.
 
-In `-Oz -deadcodedrop -lto=full` builds, the compiler can lower direct
-`encoding/json.Marshal` calls to typed encoders. Closed shapes can use
+In development builds with `-Oz -lto=full -deadcodedrop -globaldce=false`,
+`encoding/json.Marshal` calls can use typed encoders. WASI release builds
+enable the same path through built-in size DCE. Closed shapes can use
 integers, booleans, strings, pointers, arrays, slices, structs and string-keyed
 maps. Custom marshalers, dynamic inputs and other reachable codec operations
 retain the standard encoder. The verbose diagnostic is

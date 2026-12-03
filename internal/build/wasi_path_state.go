@@ -29,7 +29,8 @@ func configureWASISyscallState(ctx *context, p *ssa.Package, roots []*ssa.Functi
 	}
 	pathInit := configureWASIPathState(ctx, p, roots, result, mayReflect, isSymbolRoot)
 	if !mayReflect {
-		configureWASIEnvironmentSnapshot(ctx, p, roots, result, pathInit, isSymbolRoot)
+		paths := initializerCallPaths(result.CallGraph, roots, wasiPathEnvironmentCall(p, pathInit))
+		configureEnvironmentSnapshot(ctx, p, paths, isSymbolRoot)
 	}
 }
 

@@ -64,7 +64,7 @@ func configureReadOnlyEnvironment(ctx *context, p *ssa.Package, result *rta.Resu
 
 // A Go environment snapshot is only needed if code can observe its state.
 // libc's process environment does not depend on this copy.
-func configureWASIEnvironmentSnapshot(ctx *context, p *ssa.Package, roots []*ssa.Function, result *rta.Result, pathInit *ssa.Function, isSymbolRoot func(string) bool) {
+func configureEnvironmentSnapshot(ctx *context, p *ssa.Package, paths map[*ssa.Function]bool, isSymbolRoot func(string) bool) {
 	load := p.Func("llgoLoadEnvironment")
 	indexedLoad := p.Func("llgoLoadIndexedEnvironment")
 	snapshot, _ := p.Members["envs"].(*ssa.Global)
@@ -89,8 +89,6 @@ func configureWASIEnvironmentSnapshot(ctx *context, p *ssa.Package, roots []*ssa
 			state = append(state, global)
 		}
 	}
-	ignored := wasiPathEnvironmentCall(p, pathInit)
-	paths := initializerCallPaths(result.CallGraph, roots, ignored)
 	var operands [8]*ssa.Value
 	copier := p.Func("llgoEnvironmentCopier")
 	copyenv, _ := p.Members["copyenv"].(*ssa.Global)
@@ -99,8 +97,8 @@ func configureWASIEnvironmentSnapshot(ctx *context, p *ssa.Package, roots []*ssa
 	init := p.Func("init")
 	// The snapshot store and its eager index builder only initialize the
 	// table. Any other reachable reference can observe or modify it.
-	for fn := range result.Reachable {
-		if fn == fillIndex || !paths[fn] {
+	for fn := range paths {
+		if fn == fillIndex {
 			continue
 		}
 		for _, block := range fn.Blocks {
@@ -130,7 +128,11 @@ func configureWASIEnvironmentSnapshot(ctx *context, p *ssa.Package, roots []*ssa
 	}
 	ctx.initializerGuardsOff = append(ctx.initializerGuardsOff, wasiEnvironmentNeededGuard)
 	if ctx.buildConf.Verbose || ctx.buildConf.PrintCommands {
-		fmt.Fprintln(os.Stderr, "llgo: omit unobserved WASI environment snapshot")
+		if ctx.buildConf.Goos == "wasip1" {
+			fmt.Fprintln(os.Stderr, "llgo: omit unobserved WASI environment snapshot")
+		} else {
+			fmt.Fprintln(os.Stderr, "llgo: omit unobserved native environment snapshot")
+		}
 	}
 }
 

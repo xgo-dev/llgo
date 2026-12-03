@@ -1243,9 +1243,16 @@ jobs:
             fi
           done
           for profile in J32-GoJS J32-Emscripten J64-Emscripten W32-WASI; do
-            go test ./test/goroot -run '^TestGoRootRunCases$' -count=1 -timeout=4m -v -args \
+            build_timeout=3m
+            test_timeout=4m
+            if [[ "$profile" == *-Emscripten ]]; then
+              # Cold Emscripten links for the generated initializer can exceed 3m.
+              build_timeout=5m
+              test_timeout=7m
+            fi
+            go test ./test/goroot -run '^TestGoRootRunCases$' -count=1 -timeout="$test_timeout" -v -args \
               -llgo "$LLGO" -goroot "$(go env GOROOT)" -directive-mode ci \
-              -case '^cmplxdivide\.go$' -wasm-profile "$profile"
+              -case '^cmplxdivide\.go$' -wasm-profile "$profile" -build-timeout "$build_timeout"
           done
 
       - name: Compare WebAssembly EH encodings and Go/C++ boundary
@@ -1419,7 +1426,7 @@ jobs:
 
       - name: Run caller and large-function regressions on browser targets
         if: matrix.suite == 'test-command'
-        timeout-minutes: 15
+        timeout-minutes: 20
         env:
           LLGO: ${{ runner.temp }}/llgo-bin/llgo
           LLGO_BUILD_CACHE: "1"
@@ -1430,7 +1437,12 @@ jobs:
           done
           GOOS=js GOARCH=wasm "$LLGO" test -v -count=1 -timeout=90s ./test/std/runtime
           for profile in J32-Emscripten J64-Emscripten J32-GoJS; do
+            build_timeout=3m
+            if [[ "$profile" == *-Emscripten ]]; then
+              build_timeout=5m
+            fi
             go test ./test/goroot -v -run '^TestGoRootRunCases$' -count=1 -timeout=10m -args \
               -goroot "$(go env GOROOT)" -llgo "$LLGO" -wasm-profile "$profile" -directive-mode ci -dirs .,fixedbugs \
-              -case '^(clearfat\.go|nilptr2?\.go|fixedbugs/issue(22662|5856)\.go)$' -min-swap-free-mib=0
+              -case '^(clearfat\.go|nilptr2?\.go|fixedbugs/issue(22662|5856)\.go)$' \
+              -min-swap-free-mib=0 -build-timeout "$build_timeout"
           done

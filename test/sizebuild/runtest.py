@@ -213,9 +213,10 @@ def full_lto_codec_probe(llgo, directory, env, target, runner, suffix, browser=F
         fixtures.append(("wasm-literal-stdout-and-file", "console and file writes ok",
                          stdout_marker, True))
         fixtures.append(("native-map-init", "true true true", "llgo: omit unused map initializers", True))
-        fixtures.append(("wasm-environment-finalizer", "finalizer environment lookup ok",
-                         "llgo: omit unobserved WASI environment snapshot", False))
     if target == "wasi" or linux_amd64 or mac_arm64:
+        snapshot_target = "WASI" if target == "wasi" else "native"
+        fixtures.append(("wasm-environment-finalizer", "finalizer environment lookup ok",
+                         f"llgo: omit unobserved {snapshot_target} environment snapshot", False))
         fixtures.append(("typed-stdout", "% {17 [true false] lab} true\n{17 [true false] lab}\n42.125\nvalue",
                          "llgo: specialize default value formatting", True))
         environment_marker = readonly_env_marker if target == "wasi" else "llgo: specialize native read-only environment"
@@ -289,7 +290,18 @@ def full_lto_codec_probe(llgo, directory, env, target, runner, suffix, browser=F
         if (linux_amd64 or mac_arm64) and fixture == "wasm-literal-stdout":
             if descriptor_writer_marker not in log:
                 raise RuntimeError(f"{target}: missing descriptor writer")
+            if "llgo: specialize native single-goroutine runtime" not in log:
+                raise RuntimeError(f"{target} {fixture}: single-goroutine specialization missing\n{log}")
+            if "llgo: omit unobserved native environment snapshot" not in log:
+                raise RuntimeError(f"{target} {fixture}: unobserved native environment snapshot retained\n{log}")
             native_stdout_pipe_probe(artifact, env)
+            cpu_diag = subprocess.run([str(artifact)], cwd=ROOT, env=dict(env, GODEBUG="cpu.llgo_unknown=on"),
+                                      capture_output=True, text=True, timeout=60)
+            if cpu_diag.returncode != 0 or 'GODEBUG: unknown cpu feature "llgo_unknown"' not in cpu_diag.stderr:
+                raise RuntimeError(f"{target} {fixture}: GODEBUG=cpu.* startup diagnostic missing: {cpu_diag}")
+        if (linux_amd64 or mac_arm64) and fixture in ("wasm-environment-readonly", "wasm-environment-mutable"):
+            if "llgo: omit unobserved native environment snapshot" in log:
+                raise RuntimeError(f"{target} {fixture}: observed native environment snapshot omitted\n{log}")
         if wasi_stdout or wasi_readonly_env:
             # The size report precedes stderr, where verbose diagnostics appear.
             report, _ = json.JSONDecoder().raw_decode(log)
@@ -634,6 +646,98 @@ def run_esp32c3_case(llgo, env, package, flags, *, cwd=ROOT, target="esp32c3-bas
     print(f"{target} {package} emulator output passed", flush=True)
 
 
+def native_runtime_guards_probe(llgo, directory, env):
+    linux_amd64 = platform.system() == "Linux" and platform.machine() == "x86_64"
+    mac_arm64 = platform.system() == "Darwin" and platform.machine() == "arm64"
+    if not (linux_amd64 or mac_arm64):
+        return
+    flags = ["-Oz", "-lto=full", "-deadcodedrop", "-globaldce=false", "-debug-artifact=none", "-compiler-verbose"]
+
+    single_dir = directory / "native-single-goroutine"
+    single_dir.mkdir()
+    (single_dir / "go.mod").write_text("module native.probe.single\n\ngo 1.24\n")
+    (single_dir / "main.go").write_text(
+        'package main\n'
+        'import (\n'
+        '\t"fmt"\n'
+        '\t"runtime"\n'
+        ')\n'
+        'func inner(n int) {\n'
+        '\tif n > 0 {\n'
+        '\t\tinner(n - 1)\n'
+        '\t\treturn\n'
+        '\t}\n'
+        '\tvar pcs [32]uintptr\n'
+        '\tframes := runtime.CallersFrames(pcs[:runtime.Callers(1, pcs[:])])\n'
+        '\tfound := false\n'
+        '\tfor {\n'
+        '\t\tf, more := frames.Next()\n'
+        '\t\tif f.Function == "main.inner" && f.Line > 0 {\n'
+        '\t\t\tfound = true\n'
+        '\t\t}\n'
+        '\t\tif !more {\n'
+        '\t\t\tbreak\n'
+        '\t\t}\n'
+        '\t}\n'
+        '\tif !found {\n'
+        '\t\tpanic("missing CallersFrames symbol")\n'
+        '\t}\n'
+        '\tfmt.Printf("single-ok\\n")\n'
+        '\tpanic("single-boom")\n'
+        '}\n'
+        'func main() { inner(3) }\n'
+    )
+    single_bin = directory / "native-single-goroutine-bin"
+    single_log = command([str(llgo), "build", *flags, "-o", str(single_bin), "."], env, cwd=single_dir)
+    if "llgo: specialize native single-goroutine runtime" not in single_log:
+        raise RuntimeError(f"native single-goroutine probe missed specialization\n{single_log}")
+    if "llgo: omit unobserved native environment snapshot" not in single_log:
+        raise RuntimeError(f"native single-goroutine probe kept unobserved environment snapshot\n{single_log}")
+    single_res = subprocess.run([str(single_bin)], cwd=single_dir, env=dict(env, GOTRACEBACK="all", GODEBUG="cpu.llgo_unknown=on"),
+                                capture_output=True, text=True, timeout=60)
+    if single_res.returncode == 0 or "single-ok" not in single_res.stdout:
+        raise RuntimeError(f"native single-goroutine probe output mismatch: {single_res}")
+    if 'GODEBUG: unknown cpu feature "llgo_unknown"' not in single_res.stderr:
+        raise RuntimeError(f"native single-goroutine probe lost GODEBUG=cpu.* diagnostic:\n{single_res.stderr}")
+    if "panic: single-boom" not in single_res.stderr or "main.inner(" not in single_res.stderr or "main.go:" not in single_res.stderr:
+        raise RuntimeError(f"native single-goroutine panic traceback missing frames:\n{single_res.stderr}")
+
+    multi_dir = directory / "native-multi-goroutine"
+    multi_dir.mkdir()
+    (multi_dir / "go.mod").write_text("module native.probe.multi\n\ngo 1.24\n")
+    (multi_dir / "main.go").write_text(
+        'package main\n'
+        'import "fmt"\n'
+        'func worker(ready, release chan struct{}) {\n'
+        '\tclose(ready)\n'
+        '\t<-release\n'
+        '}\n'
+        'func main() {\n'
+        '\tready := make(chan struct{})\n'
+        '\trelease := make(chan struct{})\n'
+        '\tgo worker(ready, release)\n'
+        '\t<-ready\n'
+        '\tfmt.Printf("multi-ok\\n")\n'
+        '\tpanic("multi-boom")\n'
+        '}\n'
+    )
+    multi_bin = directory / "native-multi-goroutine-bin"
+    multi_log = command([str(llgo), "build", *flags, "-o", str(multi_bin), "."], env, cwd=multi_dir)
+    if "llgo: specialize native single-goroutine runtime" in multi_log:
+        raise RuntimeError(f"native multi-goroutine probe wrongly specialized single-goroutine\n{multi_log}")
+    for pkg in ("runtime", "os", "github.com/xgo-dev/llgo/runtime/internal/runtime"):
+        if f"CACHE HIT: {pkg}" not in multi_log:
+            raise RuntimeError(f"native multi-goroutine probe missed shared archive cache for {pkg}\n{multi_log}")
+    multi_res = subprocess.run([str(multi_bin)], cwd=multi_dir, env=dict(env, GOTRACEBACK="all"),
+                               capture_output=True, text=True, timeout=60)
+    if multi_res.returncode == 0 or "multi-ok" not in multi_res.stdout:
+        raise RuntimeError(f"native multi-goroutine probe output mismatch: {multi_res}")
+    for expected in ("panic: multi-boom", "main.worker(", "created by main.main"):
+        if expected not in multi_res.stderr:
+            raise RuntimeError(f"native multi-goroutine traceback missing {expected!r}:\n{multi_res.stderr}")
+    print("native Full LTO runtime-guards and archive-cache probe passed", flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--target", choices=("wasi", "emscripten", "native", "esp32c3", "cortex-m-mps2"), required=True)
@@ -662,6 +766,7 @@ def main():
             return
         if args.target == "native":
             full_lto_codec_probe(llgo, directory, env, "native", [], "")
+            native_runtime_guards_probe(llgo, directory, env)
             return
         if args.target == "cortex-m-mps2":
             embedded_size_probes(llgo, directory, env, "cortex-m-mps2",

@@ -33,8 +33,10 @@ func emscriptenSizeStdout(conf *Config, target crosscompile.Export, frontend cl.
 }
 
 var sourceInitializerGuards = map[string][]string{
-	"syscall": {mutableEnvironmentGuard, wasiEnvironmentNeededGuard, wasiPathStateGuard, wasmFSNeededGuard},
-	"os":      {darwinExecutableCwdGuard, stdoutPollInitGuard, embeddedFullStdout},
+	"syscall":        {mutableEnvironmentGuard, wasiEnvironmentNeededGuard, wasiPathStateGuard, wasmFSNeededGuard},
+	"os":             {darwinExecutableCwdGuard, stdoutPollInitGuard, embeddedFullStdout, stdoutMultiThreadGuard},
+	"runtime":        {nativeMultiGoroutineGuard},
+	llssa.PkgRuntime: {runtimeMultiThreadGuard},
 }
 
 // Check against package definitions collected before the final link, including
@@ -122,7 +124,7 @@ func configureOptionalInitializers(ctx *context, goroot string, inputs *linkPrun
 	if wasi || native || embedded {
 		environment = environmentSyscallPackage(ctx.progSSA)
 	}
-	if len(candidates) == 0 && environment == nil && darwinOS == nil && !wasi {
+	if len(candidates) == 0 && environment == nil && darwinOS == nil && !wasi && !native {
 		return nil
 	}
 	assembly := ctx.sizePruningRoots
@@ -272,6 +274,9 @@ func configureOptionalInitializers(ctx *context, goroot string, inputs *linkPrun
 		if ctx.wasiOmitArgs && (conf.Verbose || conf.PrintCommands) {
 			fmt.Fprintln(os.Stderr, "llgo: omit unobserved WASI arguments")
 		}
+	}
+	if native && ctx.nativeClosedProgram {
+		configureNativeRuntimeGuards(ctx, goroot, slices.Collect(maps.Values(unused)), assembly, isSymbolRoot)
 	}
 	if emscriptenStdout {
 		configureEmscriptenSyscallFS(ctx, ctx.progSSA.ImportedPackage("syscall"), roots, slices.Collect(maps.Values(unused)), assembly, blankImports, isSymbolRoot)
