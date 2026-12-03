@@ -34,10 +34,11 @@ remain unchanged.
 Embedded native executables use the same final-site liveness and ownership
 checks. When records can be removed, the build regenerates only the synthetic
 entry object's metadata and relinks, then verifies the live set against the
-original catalog. This reclaims the actual bytes without changing runtime
-table formats or adding a runtime decoder. It adds one link when pruning is
-needed. Builds without entry sites, library modes and named targets retain
-their existing policy; the Go global DCE dev gate is unchanged.
+original catalog. This reclaims the bytes reserved for dead entries and adds
+one link when pruning is needed. Size builds can also use the compact runtime
+funcinfo layout, which packs record fields, deduplicates file and name pairs,
+and uses 16-bit symbol indexes when they fit. Builds without entry sites,
+library modes and named targets retain their existing policy.
 
 This initial matrix applies to native Darwin/Linux executable builds;
 generation, archive/shared, and fixed-target policies are outside this
@@ -94,17 +95,54 @@ coverage hooks, debugger frames and non-WASI targets retain the full runtime.
 Package cache keys include this decision; development-only DCE flags retain
 their existing policy.
 
-Constant fmt.Printf/Sprintf calls with no formatting arguments can use a literal
-path. Fprintf retains its original caller
-identity for user Writers. Only escaped percent signs are decoded. Other formats
-use the general formatter; Writer.Write calls, counts, errors and current Stdout
-are preserved. Neither optimization applies at -O0 or with debugger frames.
+Constant `fmt.Printf` and `fmt.Sprintf` calls with no formatting arguments
+can use a literal path that decodes `%%`. At `-Oz`, the compiler can also
+specialize constant formats with built-in strings, booleans and integers
+passed as individual arguments. It accepts `%s`, `%t`, `%b`, `%d`, `%o`,
+`%x`, `%X` and `%v`, with optional zero padding and widths through 99.
+`Println` and `Sprintln` specialize the same scalar argument types.
+
+Eligible closed size builds also use the concrete default-value renderer for
+constant `Printf` formats containing `%v`, `%%` and equivalent unmodified
+scalar verbs (`%d`, `%s`, `%t`, `%g`), and typed `Println` calls.
+Formatting methods, unresolved interfaces and spread arguments keep the
+general formatter. The scalar verb path continues to handle widths and flags
+in its supported subset. `Fprintf` preserves
+its caller identity for arbitrary Writers. Stdout calls use the current
+`os.Stdout` and preserve byte counts and errors. The literal and scalar
+specializations are disabled at `-O0` and with logical debugger frames.
 
 WASI `fmt.Print`, `Printf` and `Println` pass a private writer to the existing
 formatting functions. Its underlying pointer is the `os.Stdout` value captured
 before formatting. The writer exposes only `Write`, which avoids retaining
 other `*os.File` methods when formatting is their only reachability path. The
 write still uses `os.File.Write`, and debugger builds use the standard source.
+
+Closed `-Oz` builds can generate a concrete formatter for a constant
+`fmt.Sprintf("%v", value)`. WASI Wasm32 uses size-mode wasm-opt. Development
+builds also support Emscripten J32/J64, macOS arm64 and Linux amd64/arm64 with
+`-Oz -lto=full -deadcodedrop -globaldce=false`. Emscripten also requires
+size-mode wasm-opt. The built-in Cortex-M and ESP32-C3 targets support the
+pass with `-Oz -lto=full -deadcodedrop` and their standard boot inputs.
+Thin LTO, external linking, coverage and debug information disable the pass.
+It supports scalars, arrays, slices, structs, maps with compound keys, pointers,
+channels and `unsafe.Pointer`. Formatting methods and unresolved interfaces
+keep the generic path. With `-v`, `llgo: retain generic fmt` identifies an open
+link, a foreign entry point or a reachable general formatter.
+
+With `-Oz -lto=full -deadcodedrop`, eligible executable entry packages can
+specialize `encoding/binary` `Size`, `Encode` and `Decode` for fixed layouts,
+and `encoding/json` `Marshal` for supported static shapes. Typed `Unmarshal`
+also requires the JSON v2 experiment on Go 1.26 or later. Dynamic uses and
+custom JSON methods keep the general codec. `-v` reports a selected
+specialization as `llgo: specialize fixed-size binary encoding` or
+`llgo: specialize statically typed JSON codec`.
+
+The internal `llgo.size.native` and `llgo.size.embedded` source profiles
+provide the stdout writers on supported native and embedded size builds.
+The compiler selects a lighter writer when link analysis proves the program
+cannot observe changes to the standard descriptor. Other calls keep the
+usual `os.Stdout` path.
 
 For size comparisons, report linked bytes and final optimized bytes separately,
 with the same Binaryen version and flags for each compiler. Include JavaScript,

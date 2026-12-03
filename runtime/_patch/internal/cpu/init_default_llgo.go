@@ -1,4 +1,4 @@
-//go:build (amd64 || 386 || arm64 || wasm) && !(amd64 && go1.26) && !baremetal
+//go:build (amd64 || 386 || arm64) && !(amd64 && go1.26) && !baremetal
 
 package cpu
 

@@ -29,3 +29,11 @@ requests `simd=512`. Its full-profile checks require all 184 cases to pass
 and portable SIMD to select 512 bits. Overrides that remove a required
 feature can therefore fail qualification. Set `SDE_TIMEOUT` to change the
 per-binary test timeout (default `60m`).
+
+The WASI gate runs the 73 upstream `archsimd` instruction tests with official Go
+under Wasmtime and LLGo O2 under the pinned threaded Wasmer. It checks each
+runner's list of passing tests against `dev/simd/upstream-archsimd-wasm.txt`.
+
+To run locally, use Go 1.27.0 and put `wasmtime` on `PATH`. Install Wasmer with
+`bash dev/install_wasmer.sh` and add the directory it prints to `PATH`. From the
+repository root, run `LLGO=/path/to/llgo bash dev/test_upstream_simd_wasi.sh`.

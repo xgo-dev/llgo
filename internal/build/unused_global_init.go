@@ -23,20 +23,23 @@ import (
 	"go/types"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/xgo-dev/llgo/cl"
+	"github.com/xgo-dev/llgo/internal/clang"
 	"github.com/xgo-dev/llgo/internal/env"
 	"github.com/xgo-dev/llgo/internal/optlevel"
 	"github.com/xgo-dev/llgo/internal/packages"
 	llplan9asm "github.com/xgo-dev/llgo/internal/plan9asm"
+	"github.com/xgo-dev/llgo/internal/quoted"
 	llssa "github.com/xgo-dev/llgo/ssa"
 	"github.com/xgo-dev/llgo/xtool/safesplit"
 	gllvm "github.com/xgo-dev/llvm"
 	"golang.org/x/tools/go/ssa"
 )
 
-func configureUnusedGlobalInits(ctx *context, asmRoots *wasiSizePruningInputs) {
+func configureUnusedGlobalInits(ctx *context, asmRoots *linkPruningInputs) {
 	if ctx.frontend != nil && ctx.frontend.program != nil {
 		if err := ctx.frontend.restoreInitializers(); err == nil {
 			return
@@ -46,8 +49,11 @@ func configureUnusedGlobalInits(ctx *context, asmRoots *wasiSizePruningInputs) {
 		ctx.frontend.buildAll()
 	}
 	ctx.wasmClosedProgram = false
+	ctx.embeddedClosedProgram = false
 	ctx.frontendOptions.UnusedGlobalInits = nil
-	if ctx.buildConf.BuildMode != BuildModeExe || ctx.mode == ModeGen || ctx.buildConf.Goarch != "wasm" {
+	embedded := asmRoots != nil && embeddedSizePruningConfig(ctx.buildConf, ctx.crossCompile, ctx.frontendOptions)
+	wasm := ctx.buildConf.Goarch == "wasm"
+	if ctx.buildConf.BuildMode != BuildModeExe || ctx.mode == ModeGen || !wasm && !embedded {
 		return
 	}
 	if ctx.buildConf.OptLevel == optlevel.O0 {
@@ -62,9 +68,36 @@ func configureUnusedGlobalInits(ctx *context, asmRoots *wasiSizePruningInputs) {
 	}
 	// Both pruning passes require this proof, even when no initializer plan
 	// is produced. Its representation is independent of the initializer plan.
-	ctx.wasmClosedProgram = true
-	// A one-name go:linkname is an export annotation, with no alias entry in
-	// Program. Preserve those declarations as well as two-name link aliases.
+	if embedded && asmRoots.opaqueAsmPkg != "" {
+		return
+	}
+	ctx.wasmClosedProgram = wasm
+	ctx.embeddedClosedProgram = embedded
+	if embedded {
+		slices.Sort(asmRoots.roots)
+		ctx.sizePruningRoots = slices.Compact(asmRoots.roots)
+	}
+	configureValueFormats(ctx, asmRoots)
+	addLinknameRoots(ctx.prog, exported)
+	ctx.frontendOptions.UnusedGlobalInits = cl.FindUnusedGlobalInits(ctx.progSSA, globalInitVisibility(ctx, exported))
+	if ctx.buildConf.Verbose || ctx.buildConf.PrintCommands {
+		var count int
+		for _, pkg := range ctx.progSSA.AllPackages() {
+			count += len(ctx.frontendOptions.UnusedGlobalInits.Names(pkg))
+		}
+		fmt.Fprintf(os.Stderr, "llgo: prune %d unused global initializers\n", count)
+	}
+}
+
+func addLinknameRoots(prog llssa.Program, roots map[string]bool) {
+	for name, target := range prog.Linknames() {
+		roots[name], roots[target] = true, true
+	}
+}
+
+func globalInitVisibility(ctx *context, exported map[string]bool) func(*ssa.Global) bool {
+	// exported already contains native symbol roots and two-name link aliases.
+	// A one-name go:linkname has no alias entry in Program.
 	inspect := func(pkg *types.Package, files []*ast.File) {
 		for _, file := range files {
 			for _, group := range file.Comments {
@@ -87,43 +120,46 @@ func configureUnusedGlobalInits(ctx *context, asmRoots *wasiSizePruningInputs) {
 		}
 	}
 
-	ctx.frontendOptions.UnusedGlobalInits = cl.FindUnusedGlobalInits(ctx.progSSA, func(global *ssa.Global) bool {
+	return func(global *ssa.Global) bool {
 		name := llssa.FullName(global.Pkg.Pkg, global.Name())
 		if exported[name] || global.Pkg.Pkg.Name() == "C" {
-			return true
-		}
-		if _, alias := ctx.prog.Linkname(name); alias || ctx.prog.HasLinknameTarget(name) {
 			return true
 		}
 		if _, locality, ok, err := ctx.prog.ResolveLocalityFor(global.Pkg.Pkg, name); err != nil || ok && locality.Locality != llssa.LocalityNone {
 			return true
 		}
 		return false
-	})
-	if ctx.buildConf.Verbose || ctx.buildConf.PrintCommands {
-		var count int
-		for _, pkg := range ctx.progSSA.AllPackages() {
-			count += len(ctx.frontendOptions.UnusedGlobalInits.Names(pkg))
-		}
-		fmt.Fprintf(os.Stderr, "llgo: prune %d unused global initializers\n", count)
 	}
+}
+
+func (ctx *context) userLinkerFlags() ([]string, error) {
+	external, err := quoted.Split(ctx.buildConf.LinkOptions.ExternalLinkerFlags)
+	if err != nil {
+		return nil, err
+	}
+	return slices.Concat(clang.LinkEnvironmentFlags(),
+		safesplit.SplitPkgConfigFlags(ctx.commands.lookup("CCFLAGS")),
+		safesplit.SplitPkgConfigFlags(ctx.commands.lookup("LDFLAGS")),
+		ctx.crossCompile.CCArgs, ctx.crossCompile.CXXArgs, ctx.crossCompile.LinkerArgs, external), nil
 }
 
 // Native objects can reference Go globals without a Go SSA operand. Runtime
 // providers use declared linknames; user-supplied objects require a future
 // linker-summary join, so retain all initializers in their presence.
-func opaqueGlobalInitPackage(ctx *context, exported map[string]bool, asmRoots *wasiSizePruningInputs) string {
+func opaqueGlobalInitPackage(ctx *context, exported map[string]bool, asmRoots *linkPruningInputs) string {
 	// Arbitrary linker arguments can add objects or force exported symbols.
 	// Permit output-only diagnostics and backend caches used by LTO/size jobs.
-	for _, flags := range []string{os.Getenv("LDFLAGS"), ctx.buildConf.LinkOptions.ExternalLinkerFlags} {
-		for _, flag := range safesplit.SplitPkgConfigFlags(flags) {
-			// Clang splits -Wl on every comma; a diagnostic option can be
-			// followed by an export, forced root or native object.
-			if strings.Count(flag, ",") != 1 || flag != "-Wl,--save-temps" && flag != "-Wl,--print-map" &&
-				!strings.HasPrefix(flag, "-Wl,--lto-obj-path=") && !strings.HasPrefix(flag, "-Wl,--thinlto-cache-dir=") &&
-				!strings.HasPrefix(flag, "-Wl,-Map=") {
-				return "linker flags"
-			}
+	flags, err := ctx.userLinkerFlags()
+	if err != nil || ctx.buildConf.LinkOptions.ExternalLinker != "" {
+		return "external linker"
+	}
+	for _, flag := range flags {
+		// Clang splits -Wl on every comma; a diagnostic option can be
+		// followed by an export, forced root or native object.
+		if strings.Count(flag, ",") != 1 || flag != "-Wl,--save-temps" && flag != "-Wl,--print-map" &&
+			!strings.HasPrefix(flag, "-Wl,--lto-obj-path=") && !strings.HasPrefix(flag, "-Wl,--thinlto-cache-dir=") &&
+			!strings.HasPrefix(flag, "-Wl,-Map=") {
+			return "linker flags"
 		}
 	}
 	root := env.LLGoROOT()
@@ -181,7 +217,8 @@ func opaqueGlobalInitPackage(ctx *context, exported map[string]bool, asmRoots *w
 				}
 			}
 		}
-		if flags, imports := collectGoCgoPragmas(pkg.Syntax); len(flags) != 0 || len(imports) != 0 {
+		flags, imports := collectGoCgoPragmas(pkg.Syntax)
+		if (len(flags) != 0 || len(imports) != 0) && !allowsNativeFormatImports(ctx, asmRoots, pkg, flags, imports) {
 			return pkg.PkgPath
 		}
 	}
@@ -190,32 +227,46 @@ func opaqueGlobalInitPackage(ctx *context, exported map[string]bool, asmRoots *w
 
 // Translated assembly exposes its global references in LLVM IR, including
 // cross-package references. Unsupported or opaque inputs retain all Go inits.
-func collectAsmGlobalInitReferences(ctx *context, pkg *packages.Package, exported map[string]bool, asmRoots *wasiSizePruningInputs) bool {
+func collectAsmGlobalInitReferences(ctx *context, pkg *packages.Package, exported map[string]bool, asmRoots *linkPruningInputs) bool {
 	files, err := compiledPkgSFiles(ctx, pkg)
 	if err != nil {
 		return false
 	}
 	for _, path := range files {
-		src, err := llplan9asm.ReadFileWithOverlay(ctx.buildConf.Overlay, path)
+		mod, err := translatePruningAssembly(ctx, pkg, path)
 		if err != nil {
 			return false
 		}
-		tr, err := llplan9asm.TranslateSourceModuleForPkgWithOptions(pkg, path, src, ctx.buildConf.Goos, ctx.buildConf.Goarch, ctx.plan9asmOptions())
-		if err != nil {
-			if strings.Contains(err.Error(), "no TEXT directive found") {
-				continue
-			}
-			return false
+		if mod.IsNil() {
+			continue
 		}
-		for global := tr.Module.FirstGlobal(); !global.IsNil(); global = gllvm.NextGlobal(global) {
+		for global := mod.FirstGlobal(); !global.IsNil(); global = gllvm.NextGlobal(global) {
 			exported[global.Name()] = true
 		}
 		if asmRoots != nil {
-			asmRoots.collectAsmReferences(pkg, path, ctx.buildConf, tr.Module)
+			asmRoots.collectAsmReferences(pkg, path, ctx.buildConf, mod)
 		}
-		tr.Module.Dispose()
+		mod.Dispose()
 	}
 	return true
+}
+
+// translatePruningAssembly returns an empty module for placeholder files
+// skipped by the Plan 9 assembly compiler.
+func translatePruningAssembly(ctx *context, pkg *packages.Package, path string) (gllvm.Module, error) {
+	conf := ctx.buildConf
+	src, err := llplan9asm.ReadFileWithOverlay(conf.Overlay, path)
+	if err != nil {
+		return gllvm.Module{}, err
+	}
+	tr, err := llplan9asm.TranslateSourceModuleForPkgWithOptions(pkg, path, src, conf.Goos, conf.Goarch, ctx.plan9asmOptions())
+	if err != nil {
+		if strings.Contains(err.Error(), "no TEXT directive found") {
+			return gllvm.Module{}, nil
+		}
+		return gllvm.Module{}, err
+	}
+	return tr.Module, nil
 }
 
 // canPruneWasmTypeMetadata shares the closed-program boundary with initializer
