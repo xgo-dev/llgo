@@ -28,11 +28,11 @@
 - **Target enforcement (`internal/build/hybridgc.go`)**: compiler build entry validation and all runtime `//go:build` constraints share the exact `(darwin || linux) && (amd64 || arm64)` predicate and explicitly reject `-tags hybridgc` on unsupported targets or when combined with `nogc`/`baremetal`.
 - **Go-spec 3-pass `STW #2` specials**: pre-finalizer `weak.Pointer` clearing (with concurrent resurrection barrier), topological `SetFinalizer` execution and resurrection, and non-resurrecting cancelable `runtime.AddCleanup`.
 
-### Concurrent marking and sweeping
+### Concurrent marking, Go-ported pacer, and sweeping
 
-When the heap is above its minimum trigger, concurrent marking starts at 75% of the allocation budget. Allocating threads accrue debt based on the estimated heap range left to scan and the remaining allocation budget. Background workers publish credit as they scan. Mutators start assisting at 16 KiB of debt and target up to 32 KiB per assist, finishing the current object before yielding. The counters distinguish the byte range covered by the scanner from the size of objects marked live. Assist duration is elapsed wall time.
+Pacing decisions reuse Go 1.27's `mgcpacer` control model (`runtime/internal/clite/hybridgc/_wrap/hybridgc_pacer.h`): `endCycle` updates the sliding-window maximum `consMark` ratio from observed concurrent allocation, scan work, and assist utilization; `commit` sets the `GOGC` / soft memory-limit heap goal and `consMark`-weighted runway; `trigger` clamps the next GC start between the `45/64` lower bound and `max(61/64, goal - defaultHeapMinimum)`; and `revise` computes the per-allocation mutator assist ratio (`assistWorkPerByte`) with heap-growth extrapolation. Differential Go-vs-C tests (`internal/build/hybridgc_pacer_test.go`) verify parity against Go's `mgcpacer_test.go` scenarios while LLGo keeps its 1:1 thread stop-the-world, root scan, write barrier, and fixed-cap background mark-worker pool.
 
-Background workers divide scanned objects larger than 256 KiB into 256 KiB ranges. Mutators return unfinished work and publish their counts before releasing their active-marker slot and parking. After the final pause the coordinator sweeps small spans in batches of 64.
+Allocating threads accrue assist debt from the lock-free `revise` snapshot and claim background mark-worker scan credit via a CAS retry loop before performing bounded mark assists (starting at 16 KiB of debt, up to 32 KiB per assist step, finishing the current object before yielding). `bytesMarked` includes both traced live bytes and black-allocated bytes during concurrent mark. Background workers divide scanned objects larger than 256 KiB into 256 KiB ranges. Mutators return unfinished work and publish their counts before releasing their active-marker slot and parking. After the final pause the coordinator sweeps small spans in batches of 64.
 
 ## Runtime tuning
 
