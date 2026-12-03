@@ -218,7 +218,7 @@ func compileSelectedPkgSFiles(ctx *context, aPkg *aPackage, pkg *packages.Packag
 // data-only assembly member from the package archive.
 func externalizePlan9DataGlobals(goMod, asmMod gllvm.Module, td gllvm.TargetData) error {
 	for asmGlobal := asmMod.FirstGlobal(); !asmGlobal.IsNil(); asmGlobal = gllvm.NextGlobal(asmGlobal) {
-		if asmGlobal.Initializer().IsNil() {
+		if asmGlobal.Initializer().IsNil() || asmGlobal.Linkage() == gllvm.InternalLinkage || asmGlobal.Linkage() == gllvm.PrivateLinkage {
 			continue
 		}
 		goGlobal := goMod.NamedGlobal(asmGlobal.Name())

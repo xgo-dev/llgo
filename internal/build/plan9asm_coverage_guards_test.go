@@ -179,6 +179,17 @@ func keep() {
 	_ = aliasedVar
 }
 `)
+	localDataPlan, err := planNativeAsmComponents(ctx, cleanPkg, []plan9AsmSource{
+		{path: "root.s", source: []byte("TEXT rootfn(SB), NOSPLIT, $0-0\nMOVD $table<>+8(SB), R0\nRET\nGLOBL table<>(SB), NOPTR, $16\nDATA ·entryAddr(SB)/8, $rootfn(SB)\nGLOBL ·entryAddr(SB), NOPTR, $8\n")},
+		{path: "other.s", source: []byte("GLOBL table<>(SB), NOPTR, $16\n")},
+	})
+	if err != nil {
+		t.Fatalf("file-local native DATA: %v", err)
+	}
+	if len(localDataPlan.files) != 1 || len(localDataPlan.files["root.s"].CodeEntries) != 1 || len(localDataPlan.unresolved["root.s"]) != 0 {
+		t.Fatalf("local DATA escaped its file: files=%#v, unresolved=%#v", localDataPlan.files, localDataPlan.unresolved)
+	}
+
 	// Unreachable TEXT in selected file fails.
 	if _, err := planNativeAsmComponents(ctx, cleanPkg, []plan9AsmSource{
 		{path: "a.s", source: []byte("TEXT rootfn(SB), NOSPLIT, $0-0\nRET\nTEXT deadfn(SB), NOSPLIT, $0-0\nRET\nDATA ·entryAddr(SB)/8, $rootfn(SB)\nGLOBL ·entryAddr(SB), $8\n")},

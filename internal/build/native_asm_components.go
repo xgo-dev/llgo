@@ -32,6 +32,19 @@ type nativeAsmNode struct {
 	references []string
 }
 
+type nativeAsmGlobalKey struct {
+	symbol string
+	file   string
+}
+
+func nativeAsmGlobalIdentity(symbol, file string) nativeAsmGlobalKey {
+	if name, _, local := strings.Cut(symbol, "<>"); local {
+		// A local reference can include a byte addend after the marker.
+		return nativeAsmGlobalKey{symbol: name + "<>", file: file}
+	}
+	return nativeAsmGlobalKey{symbol: symbol}
+}
+
 func captureSelectedPlan9Asm(ctx *context, pkg *packages.Package, files []string) ([]plan9AsmSource, error) {
 	sources := make([]plan9AsmSource, 0, len(files))
 	opt := plan9asmTranslateOptions(ctx)
@@ -57,7 +70,7 @@ func planNativeAsmComponents(ctx *context, pkg *packages.Package, sources []plan
 	nodes := make(map[string]*nativeAsmNode)
 	roots := make(map[string]bool)
 	dataRoots := make(map[string][]string)
-	globalOwners := make(map[string]string)
+	globalOwners := make(map[nativeAsmGlobalKey]string)
 	options := func() extplan9asm.NativeOptions {
 		return extplan9asm.NativeOptions{GOOS: ctx.buildConf.Goos, GOARCH: ctx.buildConf.Goarch, PackagePath: abi.PathOf(pkg.Types), Imports: make(map[string]string), CodeEntries: make(map[string]string)}
 	}
@@ -101,10 +114,11 @@ func planNativeAsmComponents(ctx *context, pkg *packages.Package, sources []plan
 			nodes[fn.Sym] = node
 		}
 		for _, global := range file.Globl {
-			if prior, duplicate := globalOwners[global.Sym]; duplicate {
+			key := nativeAsmGlobalIdentity(global.Sym, source.path)
+			if prior, duplicate := globalOwners[key]; duplicate {
 				return nil, fmt.Errorf("native DATA owner %s is duplicated by %s and %s", global.Sym, prior, source.path)
 			}
-			globalOwners[global.Sym] = source.path
+			globalOwners[key] = source.path
 			name := strings.TrimPrefix(global.Sym, "·")
 			if variable, ok := pkg.Types.Scope().Lookup(name).(*types.Var); ok && strings.HasPrefix(global.Sym, "·") {
 				if variables[name] != variable || links[name] != "" {
@@ -186,8 +200,9 @@ func planNativeAsmComponents(ctx *context, pkg *packages.Package, sources []plan
 	}
 	selectedData := make(map[string]bool)
 	for symbol := range reached {
-		for _, reference := range nodes[symbol].references {
-			if path, exists := globalOwners[reference]; exists {
+		node := nodes[symbol]
+		for _, reference := range node.references {
+			if path, exists := globalOwners[nativeAsmGlobalIdentity(reference, node.file)]; exists {
 				selectedData[path] = true
 			}
 		}
@@ -223,6 +238,13 @@ func planNativeAsmComponents(ctx *context, pkg *packages.Package, sources []plan
 						opt.Imports[target] = dependency.object
 					}
 					continue
+				}
+				key := nativeAsmGlobalIdentity(target, path)
+				if strings.HasSuffix(key.symbol, "<>") {
+					if _, exists := globalOwners[key]; exists {
+						// The emitting file resolves its own local symbol.
+						continue
+					}
 				}
 				if strings.HasPrefix(target, "·") {
 					name := strings.TrimPrefix(target, "·")
