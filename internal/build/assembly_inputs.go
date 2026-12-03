@@ -81,8 +81,8 @@ func cgoAssemblyInputs(ctx *context, pkg *packages.Package, explicit []llgoFileI
 	}
 	// GCC's package assembly also needs the package include directory when
 	// there is no preamble (notably GAS .include in an unpreprocessed .s).
-	if pkg.Dir != "" && !slices.Contains(cflags, "-I"+pkg.Dir) {
-		cflags = append(cflags, "-I"+pkg.Dir)
+	if pkg.Dir != "" && len(preambles) == 0 {
+		cflags = append([]string{"-I" + pkg.Dir}, cflags...)
 	}
 	inputs := make([]llgoFileInput, 0, len(native))
 	for _, file := range native {

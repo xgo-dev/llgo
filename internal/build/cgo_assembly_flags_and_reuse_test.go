@@ -54,7 +54,7 @@ func TestCgoAssemblyInputsAndFingerprintShareCgoEnvFlags(t *testing.T) {
 	if len(overrideInputs) != 1 {
 		t.Fatalf("override cgo assembly inputs = %#v, want 1", overrideInputs)
 	}
-	wantPrefix := []string{"-DTEST_CONST=30", "-DTEST_LABEL=with space", "-DTEST_EXTRA=7"}
+	wantPrefix := []string{"-I" + pkgOverride.Dir, "-DTEST_CONST=30", "-DTEST_LABEL=with space", "-DTEST_EXTRA=7"}
 	if len(overrideInputs[0].compilerArgs) < len(wantPrefix) ||
 		!reflect.DeepEqual(overrideInputs[0].compilerArgs[:len(wantPrefix)], wantPrefix) {
 		t.Fatalf("override compilerArgs = %#v, want prefix %#v", overrideInputs[0].compilerArgs, wantPrefix)
@@ -357,20 +357,20 @@ func TestCgoCompilationFlagsPreservesGroupOrder(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	incFlag := "-I" + dir + string(filepath.Separator)
+	incFlag := "-I" + dir
 	wantC := []string{
+		incFlag,
 		"-DREVIEW_VALUE=10", "-DCPP_ENV=1",
 		"-DREVIEW_VALUE=20", "-DCPP_DECL=1",
 		"-DREVIEW_VALUE=30", "-DC_ENV=1",
 		"-DC_DECL=1",
-		incFlag,
 	}
 	wantCXX := []string{
+		incFlag,
 		"-DREVIEW_VALUE=10", "-DCPP_ENV=1",
 		"-DREVIEW_VALUE=20", "-DCPP_DECL=1",
 		"-DREVIEW_VALUE=35", "-DCXX_ENV=1",
 		"-DCXX_DECL=1",
-		incFlag,
 	}
 	wantLD := []string{"-lenv", "-ldecl"}
 	if !reflect.DeepEqual(cflags, wantC) {
@@ -389,8 +389,8 @@ func TestCgoCompilationFlagsPreservesGroupOrder(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	wantNoEnvC := []string{"-DREVIEW_VALUE=20", "-DCPP_DECL=1", "-DC_DECL=1", incFlag}
-	wantNoEnvCXX := []string{"-DREVIEW_VALUE=20", "-DCPP_DECL=1", "-DCXX_DECL=1", incFlag}
+	wantNoEnvC := []string{incFlag, "-DREVIEW_VALUE=20", "-DCPP_DECL=1", "-DC_DECL=1"}
+	wantNoEnvCXX := []string{incFlag, "-DREVIEW_VALUE=20", "-DCPP_DECL=1", "-DCXX_DECL=1"}
 	wantNoEnvLD := []string{"-ldecl"}
 	if !reflect.DeepEqual(noEnvC, wantNoEnvC) || !reflect.DeepEqual(noEnvCXX, wantNoEnvCXX) || !reflect.DeepEqual(noEnvLD, wantNoEnvLD) {
 		t.Fatalf("includeEnvFlags=false got (%#v, %#v, %#v), want (%#v, %#v, %#v)",
@@ -508,6 +508,45 @@ func main() {
 		if gotGo != tc.want || gotLLGo != tc.want {
 			t.Fatalf("%s (%v): go=%q llgo=%q, want both %q", tc.name, tc.env, gotGo, gotLLGo, tc.want)
 		}
+	}
+
+	if err := os.Mkdir(filepath.Join(dir, "vendorhdr"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeFile("vendorhdr/pick.h", "#define TEST_CONST 93\n")
+	writeFile("pick.h", "#define TEST_CONST 17\n")
+	writeFile("const_asm.S", "#include <pick.h>\n"+cgoConstTestAssembly())
+	const headerMain = `package main
+
+/*
+#cgo CPPFLAGS: -I%s
+extern int asm_const(void);
+*/
+import "C"
+import "fmt"
+
+func main() {
+	fmt.Println(int(C.asm_const()))
+}
+`
+	for _, tc := range []struct {
+		name, include, want string
+		packageHeader       bool
+	}{
+		{"package-header-takes-precedence", filepath.ToSlash(filepath.Join(dir, "vendorhdr")), "17", true},
+		{"srcdir-header", "${SRCDIR}/vendorhdr", "93", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if !tc.packageHeader {
+				if err := os.Remove(filepath.Join(dir, "pick.h")); err != nil {
+					t.Fatal(err)
+				}
+			}
+			writeFile("main.go", fmt.Sprintf(headerMain, tc.include))
+			if gotGo, gotLLGo := runGo(), runLLGo(tc.name); gotGo != tc.want || gotLLGo != tc.want {
+				t.Fatalf("go=%q llgo=%q, want both %q", gotGo, gotLLGo, tc.want)
+			}
+		})
 	}
 }
 

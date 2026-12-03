@@ -501,20 +501,20 @@ func cgoCompilationFlags(commands commandEnv, preambles []cgoPreamble, decls []c
 	//   cgoLDFLAGS  = [CGO_LDFLAGS,  #cgo LDFLAGS / pkg-config --libs]
 	// C / Objective-C / preambles / cgo assembly receive [cgoCPPFLAGS, cgoCFLAGS];
 	// C++ receives [cgoCPPFLAGS, cgoCXXFLAGS].
-	cppflags := slices.Concat(envCPPFLAGS, declCPPFlags)
+	// cmd/go searches the package directory before explicit include paths.
+	var incFlags []string
+	incDirs := make(map[string]none)
+	for _, preamble := range preambles {
+		dir := filepath.Dir(preamble.goFile)
+		if _, ok := incDirs[dir]; !ok {
+			incDirs[dir] = none{}
+			incFlags = append(incFlags, "-I"+dir)
+		}
+	}
+	cppflags := slices.Concat(incFlags, envCPPFLAGS, declCPPFlags)
 	cflags = slices.Concat(cppflags, envCFLAGS, declCFlags)
 	cxxflags = slices.Concat(cppflags, envCXXFLAGS, declCXXFlags)
 	ldflags = slices.Concat(envLDFLAGS, declLDFlags)
-	incDirs := make(map[string]none)
-	for _, preamble := range preambles {
-		dir, _ := filepath.Split(preamble.goFile)
-		if _, ok := incDirs[dir]; !ok {
-			incDirs[dir] = none{}
-			incFlag := "-I" + dir
-			cflags = append(cflags, incFlag)
-			cxxflags = append(cxxflags, incFlag)
-		}
-	}
 	return cflags, cxxflags, ldflags, nil
 }
 
@@ -589,7 +589,8 @@ func parseCgoFilePreambles(commands commandEnv, buildCtx *build.Context, fset *t
 				if doc == nil {
 					continue
 				}
-				preamble, flags, err := parseCgoPreambleWithCommandEnv(commands, buildCtx, fset.Position(doc.Pos()), doc.Text())
+				sourceFile := fset.PositionFor(doc.Pos(), false).Filename
+				preamble, flags, err := parseCgoPreambleWithCommandEnv(commands, buildCtx, fset.Position(doc.Pos()), sourceFile, doc.Text())
 				if err != nil {
 					return nil, nil, err
 				}
@@ -602,10 +603,18 @@ func parseCgoFilePreambles(commands commandEnv, buildCtx *build.Context, fset *t
 }
 
 func parseCgoPreamble(pos token.Position, text string) (preamble cgoPreamble, decls []cgoDecl, err error) {
-	return parseCgoPreambleWithCommandEnv(commandEnv{}, nil, pos, text)
+	return parseCgoPreambleWithCommandEnv(commandEnv{}, nil, pos, pos.Filename, text)
 }
 
-func parseCgoPreambleWithCommandEnv(commands commandEnv, buildCtx *build.Context, pos token.Position, text string) (preamble cgoPreamble, decls []cgoDecl, err error) {
+func parseCgoPreambleWithCommandEnv(commands commandEnv, buildCtx *build.Context, pos token.Position, sourceFile, text string) (preamble cgoPreamble, decls []cgoDecl, err error) {
+	sourceDir := filepath.Dir(sourceFile)
+	if !filepath.IsAbs(sourceDir) {
+		sourceDir, err = filepath.Abs(filepath.Join(commands.dir, sourceDir))
+		if err != nil {
+			return
+		}
+	}
+	sourceDir = filepath.ToSlash(sourceDir)
 	b := strings.Builder{}
 	fline := pos.Line
 	fname := pos.Filename
@@ -616,7 +625,7 @@ func parseCgoPreambleWithCommandEnv(commands commandEnv, buildCtx *build.Context
 		line = strings.TrimSpace(line)
 		if strings.HasPrefix(line, "#cgo ") {
 			var cgoDecls []cgoDecl
-			cgoDecls, err = parseCgoDeclWithCommandEnv(commands, buildCtx, line)
+			cgoDecls, err = parseCgoDeclWithCommandEnv(commands, buildCtx, sourceDir, line)
 			if err != nil {
 				return
 			}
@@ -628,7 +637,7 @@ func parseCgoPreambleWithCommandEnv(commands commandEnv, buildCtx *build.Context
 		}
 	}
 	preamble = cgoPreamble{
-		goFile: pos.Filename,
+		goFile: sourceFile,
 		src:    b.String(),
 	}
 	return
@@ -643,10 +652,10 @@ func parseCgoPreambleWithCommandEnv(commands commandEnv, buildCtx *build.Context
 // #cgo CXXFLAGS: -I/usr/include/c++/v1
 // #cgo LDFLAGS: -L/usr/lib/python3.12/config-3.12-x86_64-linux-gnu -lpython3.12
 func parseCgoDecl(line string) (cgoDecls []cgoDecl, err error) {
-	return parseCgoDeclWithCommandEnv(commandEnv{}, nil, line)
+	return parseCgoDeclWithCommandEnv(commandEnv{}, nil, "", line)
 }
 
-func parseCgoDeclWithCommandEnv(commands commandEnv, buildCtx *build.Context, line string) (cgoDecls []cgoDecl, err error) {
+func parseCgoDeclWithCommandEnv(commands commandEnv, buildCtx *build.Context, sourceDir, line string) (cgoDecls []cgoDecl, err error) {
 	idx := strings.Index(line, ":")
 	if idx == -1 {
 		err = fmt.Errorf("invalid cgo format: %v", line)
@@ -680,8 +689,21 @@ func parseCgoDeclWithCommandEnv(commands commandEnv, buildCtx *build.Context, li
 		return nil, nil
 	}
 
+	// Expand after splitting so spaces in the path stay within the argument.
+	splitFlags := func() []string {
+		flags := safesplit.SplitPkgConfigFlags(arg)
+		if sourceDir != "" {
+			for i := range flags {
+				flags[i] = strings.ReplaceAll(flags[i], "${SRCDIR}", sourceDir)
+			}
+		}
+		return flags
+	}
 	switch flag {
 	case "pkg-config":
+		if sourceDir != "" {
+			arg = strings.ReplaceAll(arg, "${SRCDIR}", sourceDir)
+		}
 		pkgConfig := xenv.PkgConfigCommand(commands.dir, commands.environ)
 		libsCmd := exec.Command(pkgConfig, "--libs", arg)
 		commands.configure(libsCmd)
@@ -705,22 +727,22 @@ func parseCgoDeclWithCommandEnv(commands commandEnv, buildCtx *build.Context, li
 	case "CPPFLAGS":
 		cgoDecls = append(cgoDecls, cgoDecl{
 			tag:      tag,
-			cppflags: safesplit.SplitPkgConfigFlags(arg),
+			cppflags: splitFlags(),
 		})
 	case "CFLAGS":
 		cgoDecls = append(cgoDecls, cgoDecl{
 			tag:    tag,
-			cflags: safesplit.SplitPkgConfigFlags(arg),
+			cflags: splitFlags(),
 		})
 	case "CXXFLAGS":
 		cgoDecls = append(cgoDecls, cgoDecl{
 			tag:      tag,
-			cxxflags: safesplit.SplitPkgConfigFlags(arg),
+			cxxflags: splitFlags(),
 		})
 	case "LDFLAGS":
 		cgoDecls = append(cgoDecls, cgoDecl{
 			tag:     tag,
-			ldflags: safesplit.SplitPkgConfigFlags(arg),
+			ldflags: splitFlags(),
 		})
 	default:
 		err = fmt.Errorf("unsupported cgo flag type: %s", flag)

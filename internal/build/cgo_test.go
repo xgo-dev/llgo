@@ -114,7 +114,7 @@ func TestParseCgoDeclWithCommandEnvBranches(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got, err := parseCgoDeclWithCommandEnv(commands, nil, tt.line)
+			got, err := parseCgoDeclWithCommandEnv(commands, nil, "", tt.line)
 			if tt.wantErr != "" {
 				if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
 					t.Fatalf("parseCgoDeclWithCommandEnv(%q) error = %v, want %q", tt.line, err, tt.wantErr)
@@ -154,7 +154,7 @@ printf '%s\n' '-I/request/include -DREQUEST="request value"'
 	t.Setenv("PATH", dir)
 
 	commands := commandEnv{dir: dir, environ: []string{"PATH=" + dir}}
-	got, err := parseCgoDeclWithCommandEnv(commands, nil, "#cgo linux pkg-config: request")
+	got, err := parseCgoDeclWithCommandEnv(commands, nil, "", "#cgo linux pkg-config: request")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -170,7 +170,7 @@ printf '%s\n' '-I/request/include -DREQUEST="request value"'
 	for _, arg := range []string{"--libs", "--cflags"} {
 		t.Run("failed "+arg, func(t *testing.T) {
 			commands := commandEnv{dir: dir, environ: []string{"PATH=" + dir, "PKG_CONFIG_TEST_FAIL=" + arg}}
-			if _, err := parseCgoDeclWithCommandEnv(commands, nil, "#cgo pkg-config: request"); err == nil || !strings.Contains(err.Error(), "pkg-config") {
+			if _, err := parseCgoDeclWithCommandEnv(commands, nil, "", "#cgo pkg-config: request"); err == nil || !strings.Contains(err.Error(), "pkg-config") {
 				t.Fatalf("parseCgoDeclWithCommandEnv(pkg-config) error = %v, want pkg-config failure", err)
 			}
 		})
@@ -211,6 +211,7 @@ fi
 		commands,
 		&buildCtx,
 		token.Position{Filename: "request.go", Line: 1},
+		"request.go",
 		text,
 	)
 	if err != nil {
@@ -241,7 +242,7 @@ func TestParseCgoDeclWithCommandEnvUsesPkgConfigSetting(t *testing.T) {
 		`PKG_CONFIG='`+executable+`' --ignored-like-go`,
 		"LLGO_TEST_PKG_CONFIG_HELPER=1",
 	)}
-	got, err := parseCgoDeclWithCommandEnv(commands, nil, "#cgo windows pkg-config: request")
+	got, err := parseCgoDeclWithCommandEnv(commands, nil, "", "#cgo windows pkg-config: request")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -262,6 +263,31 @@ func TestParseCgoPreambleDelegatesToCommandEnvParser(t *testing.T) {
 	}
 	if preamble.goFile != "request.go" || preamble.src == "" || !reflect.DeepEqual(decls, []cgoDecl{{cflags: []string{"-I/request/include"}}}) {
 		t.Fatalf("parseCgoPreamble() = %#v, %#v", preamble, decls)
+	}
+}
+
+func TestParseCgoPreambleExpandsSourceDir(t *testing.T) {
+	sourceDir := filepath.Join(t.TempDir(), "header with spaces")
+	sourceFile := filepath.Join(sourceDir, "original.go")
+	pos := token.Position{Filename: "logical/path.go", Line: 21}
+	preamble, decls, err := parseCgoPreambleWithCommandEnv(commandEnv{}, nil, pos, sourceFile, `
+#cgo CPPFLAGS: -I${SRCDIR}/vendorhdr
+#cgo CFLAGS: -I${SRCDIR}/c
+#cgo CXXFLAGS: -I${SRCDIR}/cxx
+#cgo LDFLAGS: -L${SRCDIR}/lib
+`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.ToSlash(sourceDir)
+	want := []cgoDecl{
+		{cppflags: []string{"-I" + dir + "/vendorhdr"}},
+		{cflags: []string{"-I" + dir + "/c"}},
+		{cxxflags: []string{"-I" + dir + "/cxx"}},
+		{ldflags: []string{"-L" + dir + "/lib"}},
+	}
+	if preamble.goFile != sourceFile || !strings.HasPrefix(preamble.src, "#line 21 \"logical/path.go\"\n") || !reflect.DeepEqual(decls, want) {
+		t.Fatalf("preamble = %#v, directives = %#v, want %#v", preamble, decls, want)
 	}
 }
 
