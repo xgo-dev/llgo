@@ -20,7 +20,6 @@ import (
 	"go/token"
 	"go/types"
 	"strings"
-	"unsafe"
 
 	"github.com/xgo-dev/llvm"
 )
@@ -281,16 +280,19 @@ func (p Function) deferInitBuilder(from Builder) (b Builder, next BasicBlock) {
 }
 
 type aDefer struct {
-	nextBit     int        // next defer bit
-	data        Expr       // pointer to runtime.Defer
-	slot        Expr       // pointer to current goroutine's defer chain head (**runtime.Defer)
-	bitsPtr     Expr       // pointer to defer bits
-	rethPtr     Expr       // native block address or wasm Rethrow selector
-	rundPtr     Expr       // native block address or wasm RunDefers selector
-	argsPtr     Expr       // func and args links
-	procBlk     BasicBlock // deferProc block
-	panicBlk    BasicBlock // panic block (runDefers and rethrow)
-	rundTargets []deferTarget
+	noSetjmp          bool            // true when sigsetjmp and runtime defer-chain registration are elided
+	hasDynamicDefer   bool            // true once any defer uses self.argsPtr; subsequent defers also push onto self.argsPtr to preserve LIFO order
+	nextBit           int             // next defer bit
+	data              Expr            // pointer to runtime.Defer
+	slot              Expr            // pointer to current goroutine's defer chain head (**runtime.Defer)
+	bitsPtr           Expr            // pointer to defer bits
+	rethPtr           Expr            // native block address or wasm Rethrow selector
+	rundPtr           Expr            // native block address or wasm/noSetjmp RunDefers selector
+	argsPtr           Expr            // func and args links (loop/explicit defers only)
+	procBlk           BasicBlock      // deferProc block
+	panicBlk          BasicBlock      // panic block (runDefers and rethrow)
+	firstRunDefersBlk llvm.BasicBlock // first RunDefers predecessor block in noSetjmp mode
+	rundTargets       []deferTarget
 	// loopDrainerGenerated marks whether we've already generated the loop-defer
 	// drain loop for the current contiguous run of DeferInLoop statements (when
 	// walking defers in reverse order in endDefer).
@@ -322,8 +324,10 @@ type loopDeferCase struct {
 // Keep the registration's ownership decision with its record. The shared
 // function budget must not be queried again when generating the pop path.
 type deferArgsStorage struct {
-	typ  Type
-	heap bool
+	typ      Type
+	slot     Expr // non-nil for direct per-site storage (stack payload or pointer to heap payload)
+	heap     bool
+	volatile bool // true when direct storage must survive sigsetjmp/siglongjmp
 }
 
 const (
@@ -359,6 +363,9 @@ func (b Builder) getDefer(kind DoAction) *aDefer {
 	}
 	self := b.Func
 	if self.defer_ == nil {
+		if self.deferNoSetjmp {
+			return b.initDeferNoSetjmp()
+		}
 		// TODO(xsw): check if in pkg.init
 		target := self.deferInitTarget()
 		if kind != DeferAlways && target != self.blks[0] && b.blk == target &&
@@ -393,6 +400,38 @@ func (b Builder) getDefer(kind DoAction) *aDefer {
 		}
 	}
 	return self.defer_
+}
+
+func (b Builder) initDeferNoSetjmp() *aDefer {
+	self := b.Func
+	self.defer_ = &aDefer{
+		noSetjmp: true,
+		procBlk:  self.MakeBlock(),
+	}
+	return self.defer_
+}
+
+func (b Builder) initNoSetjmpBits(self *aDefer) Expr {
+	if !self.bitsPtr.IsNil() {
+		return self.bitsPtr
+	}
+	prog := b.Prog
+	bitsPtr := b.uninitializedStackSlot(prog.Uintptr())
+	target := b.Func.deferInitTarget().first
+	ins := prog.ctx.NewBuilder()
+	defer ins.Dispose()
+	inst := target.FirstInstruction()
+	for !inst.IsNil() && (inst.InstructionOpcode() == llvm.PHI || inst.InstructionOpcode() == llvm.Alloca) {
+		inst = llvm.NextInstruction(inst)
+	}
+	if inst.IsNil() {
+		ins.SetInsertPointAtEnd(target)
+	} else {
+		ins.SetInsertPointBefore(inst)
+	}
+	ins.CreateStore(prog.Val(uintptr(0)).impl, bitsPtr.impl)
+	self.bitsPtr = bitsPtr
+	return bitsPtr
 }
 
 // DeferData returns the defer data (*runtime.Defer).
@@ -491,6 +530,7 @@ func (b Builder) initDeferState(procBlk, rethrowBlk BasicBlock) (*aDefer, Expr, 
 		rundTargets: []deferTarget{{index: 0, block: rethrowBlk}},
 	}
 	if len(self.pendingLoopCases) > 0 {
+		self.defer_.hasDynamicDefer = true
 		self.defer_.loopCases = append(self.defer_.loopCases, self.pendingLoopCases...)
 		self.pendingLoopCases = nil
 	}
@@ -504,6 +544,7 @@ func (b Builder) DeferStack() Expr {
 	if self == nil {
 		return b.Prog.Nil(b.Prog.VoidPtr())
 	}
+	self.hasDynamicDefer = true
 	return b.PtrCast(b.Prog.VoidPtr(), self.argsPtr)
 }
 
@@ -514,7 +555,16 @@ func (b Builder) DeferStackDrain() {
 	if self == nil {
 		return
 	}
+	self.hasDynamicDefer = true
 	b.appendLoopDeferDrainer(self)
+}
+
+func (b Builder) maxDeferBits() int {
+	maxBits := b.Prog.PointerSize() * 8
+	if maxBits > 64 {
+		maxBits = 64
+	}
+	return maxBits
 }
 
 // Defer emits a defer instruction.
@@ -527,9 +577,30 @@ func (b Builder) DeferRecover(kind DoAction, mayRecover bool, fn Expr, buildCall
 	dbgInstrCall("Defer", fn, args)
 	var prog Program
 	var nextbit Expr
+	alreadyInit := b.Func.defer_ != nil
 	var self = b.getDefer(kind)
 	if self == nil {
 		return
+	}
+	if self.hasDynamicDefer && !self.noSetjmp {
+		// Once any loop/explicit/overflow defer uses the runtime linked list
+		// (self.argsPtr), every subsequent defer must also push onto self.argsPtr
+		// so later drain loops cannot overtake an intervening non-loop defer.
+		kind = DeferInLoop
+	} else {
+		if kind == DeferAlways && alreadyInit {
+			// A defer frame was already active before this DeferAlways, so an
+			// earlier panic could unwind before this site executes. Guard it
+			// with a defer bit (falling back to the runtime list when bits are full).
+			kind = DeferInCond
+		}
+		if kind == DeferInCond && self.nextBit >= b.maxDeferBits() && !self.noSetjmp {
+			self.hasDynamicDefer = true
+			kind = DeferInLoop
+		}
+	}
+	if kind == DeferInLoop {
+		self.hasDynamicDefer = true
 	}
 	id := b.Prog.Val(b.Func.nextDeferID)
 	b.Func.nextDeferID++
@@ -537,12 +608,15 @@ func (b Builder) DeferRecover(kind DoAction, mayRecover bool, fn Expr, buildCall
 	case DeferInCond:
 		prog = b.Prog
 		next := self.nextBit
-		if uintptr(next) >= unsafe.Sizeof(uintptr(0))*8 {
+		if next >= b.maxDeferBits() {
 			panic("too many conditional defers")
 		}
 		self.nextBit++
+		if self.noSetjmp {
+			b.initNoSetjmpBits(self)
+		}
 		bits := b.Load(self.bitsPtr)
-		nextbit = prog.Val(uintptr(1 << next))
+		nextbit = prog.IntVal(uint64(1)<<uint(next), prog.Uintptr())
 		b.Store(self.bitsPtr, b.BinOp(token.OR, bits, nextbit))
 	case DeferAlways:
 		// nothing to do
@@ -589,6 +663,7 @@ func (b Builder) DeferToRecover(owner Function, stack Expr, mayRecover bool, fn 
 		owner.pendingLoopCases = append(owner.pendingLoopCases, loopCase)
 		return
 	}
+	self.hasDynamicDefer = true
 	self.loopCases = append(self.loopCases, loopCase)
 }
 
@@ -689,7 +764,50 @@ free(node)
 */
 
 func (b Builder) saveDeferArgs(self *aDefer, kind DoAction, id Expr, fn Expr, args []Expr) *deferArgsStorage {
+	if kind != DeferInLoop {
+		return b.saveDirectDeferArgs(self, fn, args)
+	}
 	return b.saveDeferArgsTo(self.argsPtr, kind, id, fn, args)
+}
+
+func (b Builder) saveDirectDeferArgs(self *aDefer, fn Expr, args []Expr) *deferArgsStorage {
+	saveFn := deferNeedsCalleeCapture(fn)
+	if !saveFn && len(args) == 0 {
+		return nil
+	}
+	prog := b.Prog
+	offset := 0
+	if saveFn {
+		offset = 1
+	}
+	typs := make([]Type, len(args)+offset)
+	flds := make([]llvm.Value, len(args)+offset)
+	if saveFn {
+		typs[0] = fn.Type
+		flds[0] = fn.impl
+	}
+	for i, arg := range args {
+		typs[i+offset] = arg.Type
+		flds[i+offset] = arg.impl
+	}
+	typ := prog.Struct(typs...)
+	volatile := !self.noSetjmp
+	if b.Func.reserveEscapeStack(typ) {
+		// Each non-loop site runs at most once per invocation. Store its
+		// payload directly in a dedicated entry-block slot without linking
+		// into runtime.Defer.Args.
+		slot := b.uninitializedStackSlot(typ)
+		b.aggregateInitEx(slot.impl, typ, volatile, flds...)
+		return &deferArgsStorage{typ: typ, slot: slot, volatile: volatile}
+	}
+	storage := b.aggregateAllocU(typ, flds...)
+	ptrTy := prog.Pointer(typ)
+	ptrSlot := b.uninitializedStackSlot(ptrTy)
+	st := b.impl.CreateStore(storage, ptrSlot.impl)
+	if volatile {
+		st.SetVolatile(true)
+	}
+	return &deferArgsStorage{typ: typ, slot: ptrSlot, heap: true, volatile: volatile}
 }
 
 func deferNeedsCalleeCapture(fn Expr) bool {
@@ -752,6 +870,46 @@ func (b Builder) callDefer(self *aDefer, kind DoAction, typ *deferArgsStorage, m
 		return
 	}
 	prog := b.Prog
+	if !typ.slot.IsNil() {
+		payloadPtr := typ.slot.impl
+		fieldVolatile := typ.volatile
+		var heapPtr llvm.Value
+		if typ.heap {
+			ptrTy := prog.Pointer(typ.typ)
+			heapPtr = llvm.CreateLoad(b.impl, ptrTy.ll, typ.slot.impl)
+			if typ.volatile {
+				heapPtr.SetVolatile(true)
+			}
+			payloadPtr = heapPtr
+			fieldVolatile = false
+		}
+		offset := 0
+		if deferNeedsCalleeCapture(fn) {
+			savedType := fn.Type
+			fn = b.loadAggregateField(payloadPtr, typ.typ, 0, fieldVolatile)
+			if savedType.kind == vkIfaceMethod {
+				fn.Type = savedType
+			}
+			offset = 1
+		}
+		callArgs := make([]Expr, len(args))
+		for i := range args {
+			callArgs[i] = b.loadAggregateField(payloadPtr, typ.typ, i+offset, fieldVolatile)
+		}
+		if typ.heap {
+			if prog.GCRootsEnabled() {
+				st := b.impl.CreateStore(llvm.ConstNull(prog.Pointer(typ.typ).ll), typ.slot.impl)
+				if typ.volatile {
+					st.SetVolatile(true)
+				}
+			}
+			b.Call(b.Pkg.rtFunc("FreeDeferNode"), Expr{heapPtr, prog.VoidPtr()})
+		}
+		b.callRecoverScopedDefer(fn, mayRecover, func() {
+			buildCall(b, fn, callArgs...)
+		})
+		return
+	}
 	zero := prog.Nil(prog.VoidPtr())
 	list := b.Load(self.argsPtr)
 	has := b.BinOp(token.NEQ, list, zero)
@@ -886,6 +1044,25 @@ func (b Builder) RunDefers() {
 	target := deferTarget{index: len(self.rundTargets), block: blk}
 	self.rundTargets = append(self.rundTargets, target)
 
+	if self.noSetjmp {
+		if target.index == 0 {
+			self.firstRunDefersBlk = b.blk.last
+		} else {
+			if self.rundPtr.IsNil() {
+				self.rundPtr = b.uninitializedStackSlot(b.Prog.Uintptr())
+				ins := b.Prog.ctx.NewBuilder()
+				defer ins.Dispose()
+				ins.SetInsertPointBefore(self.firstRunDefersBlk.LastInstruction())
+				ins.CreateStore(b.Prog.Val(uintptr(0)).impl, self.rundPtr.impl)
+			}
+			b.Store(self.rundPtr, b.Prog.Val(uintptr(target.index)))
+		}
+		b.Jump(self.procBlk)
+		b.SetBlockEx(blk, AtEnd, false)
+		b.blk.last = blk.last
+		return
+	}
+
 	b.storeDeferTarget(self.rundPtr, target)
 	b.Jump(self.procBlk)
 
@@ -930,7 +1107,40 @@ func (p Function) endDefer(b Builder) {
 	if self == nil {
 		return
 	}
+	if !p.impl.IsNil() && self.procBlk != nil && !self.procBlk.first.IsNil() {
+		if last := p.impl.LastBasicBlock(); !last.IsNil() && self.procBlk.first != last {
+			self.procBlk.first.MoveAfter(last)
+		}
+	}
 	rundTargets := self.rundTargets
+	if self.noSetjmp {
+		if len(rundTargets) == 0 {
+			b.SetBlockEx(self.procBlk, AtEnd, false)
+			b.Unreachable()
+			return
+		}
+		b.SetBlockEx(self.procBlk, AtEnd, true)
+		var bits Expr
+		if !self.bitsPtr.IsNil() {
+			bits = b.Load(self.bitsPtr)
+		}
+		for i := len(self.stmts) - 1; i >= 0; i-- {
+			self.stmts[i](bits, deferTarget{})
+		}
+		if len(rundTargets) == 1 {
+			b.Jump(rundTargets[0].block)
+			return
+		}
+		selector := b.Load(self.rundPtr)
+		invalid := p.MakeBlock()
+		sw := b.impl.CreateSwitch(selector.impl, invalid.first, len(rundTargets))
+		for _, target := range rundTargets {
+			sw.AddCase(b.Prog.Val(uintptr(target.index)).impl, target.block.first)
+		}
+		b.SetBlockEx(invalid, AtEnd, false)
+		b.Unreachable()
+		return
+	}
 	// A partially constructed defer state has no dispatch target yet.
 	// initDeferState seeds selector 0 with the terminal rethrow target.
 	if len(rundTargets) == 0 {

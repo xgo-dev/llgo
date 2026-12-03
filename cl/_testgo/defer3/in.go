@@ -8,22 +8,18 @@ package main
 // CHECK: @[[D3_HELLO:[0-9]+]] = private unnamed_addr constant [5 x i8] c"hello"
 // CHECK: @[[D3_WORLD:[0-9]+]] = private unnamed_addr constant [5 x i8] c"world"
 // CHECK-LABEL: define void @main.fail(){{.*}} {
+// CHECK: [[D3_FAIL_ARG_SLOT:%[0-9]+]] = alloca { %"{{.*}}String" }, align 8
 // CHECK: [[D3_FAIL_SLOT:%[0-9]+]] = call ptr @"{{.*}}ThreadDeferSlot"()
 // CHECK-NEXT: [[D3_FAIL_PREV:%[0-9]+]] = load ptr, ptr [[D3_FAIL_SLOT]]
 // CHECK: [[D3_FAIL_FRAME:%[0-9]+]] = alloca %"{{.*}}Defer", align 8
 // CHECK: [[D3_FAIL_PREV_SLOT:%[0-9]+]] = getelementptr inbounds nuw %"{{.*}}Defer", ptr [[D3_FAIL_FRAME]], i32 0, i32 2
 // CHECK-NEXT: store ptr [[D3_FAIL_PREV]], ptr [[D3_FAIL_PREV_SLOT]]
 // CHECK: store ptr [[D3_FAIL_FRAME]], ptr [[D3_FAIL_SLOT]]
-// CHECK: [[D3_FAIL_HEAD:%[0-9]+]] = getelementptr inbounds nuw %"{{.*}}Defer", ptr [[D3_FAIL_FRAME]], i32 0, i32 5
 // CHECK: call void @"{{.*}}Rethrow"(ptr [[D3_FAIL_PREV]])
-// CHECK: [[D3_FAIL_OLD_HEAD:%[0-9]+]] = load ptr, ptr [[D3_FAIL_HEAD]]
-// CHECK-NEXT: getelementptr inbounds nuw { ptr, i64, %"{{.*}}String" }, ptr [[D3_FAIL_NODE:%[0-9]+]], i32 0, i32 0
-// CHECK: store ptr [[D3_FAIL_OLD_HEAD]], ptr %{{[0-9]+}}
-// CHECK: store %"{{.*}}String" { ptr @[[D3_BYE]], i64 3 }, ptr %{{[0-9]+}}
-// CHECK-NEXT: store ptr [[D3_FAIL_NODE]], ptr [[D3_FAIL_HEAD]]
+// CHECK: getelementptr inbounds nuw { %"{{.*}}String" }, ptr [[D3_FAIL_ARG_SLOT]], i32 0, i32 0
+// CHECK-NEXT: store volatile %"{{.*}}String" { ptr @[[D3_BYE]], i64 3 }, ptr %{{[0-9]+}}
 // CHECK: call void @"{{.*}}Panic"(%"{{.*}}eface" { ptr @_llgo_string, ptr @"_llgo_ifacebox${{.*}}" })
-// CHECK: [[D3_RUN_NODE:%[0-9]+]] = load ptr, ptr [[D3_FAIL_HEAD]]
-// CHECK: [[D3_RUN_PAYLOAD:%[0-9]+]] = extractvalue { ptr, i64, %"{{.*}}String" } %{{[0-9]+}}, 2
+// CHECK: [[D3_RUN_PAYLOAD:%[0-9]+]] = load volatile %"{{.*}}String", ptr %{{[0-9]+}}
 // CHECK-NOT: FreeDeferNode
 // CHECK-NEXT: call void @"{{.*}}PrintString"(%"{{.*}}String" [[D3_RUN_PAYLOAD]])
 // CHECK: [[D3_FAIL_SAVED:%[0-9]+]] = load %"{{.*}}Defer", ptr [[D3_FAIL_FRAME]]
@@ -35,9 +31,9 @@ package main
 // CHECK: [[D3_MAIN_FRAME:%[0-9]+]] = alloca %"{{.*}}Defer", align 8
 // CHECK: store ptr [[D3_MAIN_PREV]], ptr %{{[0-9]+}}
 // CHECK: store ptr [[D3_MAIN_FRAME]], ptr [[D3_MAIN_SLOT]]
-// CHECK: store %"{{.*}}String" { ptr @[[D3_HELLO]], i64 5 }, ptr %{{[0-9]+}}
+// CHECK: store volatile %"{{.*}}String" { ptr @[[D3_HELLO]], i64 5 }, ptr %{{[0-9]+}}
 // CHECK: call void @main.fail()
-// CHECK: store %"{{.*}}String" { ptr @[[D3_WORLD]], i64 5 }, ptr %{{[0-9]+}}
+// CHECK: store volatile %"{{.*}}String" { ptr @[[D3_WORLD]], i64 5 }, ptr %{{[0-9]+}}
 // CHECK: call void @"{{.*}}Rethrow"(ptr [[D3_MAIN_PREV]])
 // CHECK: [[D3_COND:%[0-9]+]] = call i1 @main.f(%"{{.*}}String" { ptr @[[D3_HELLO]], i64 5 })
 // CHECK-NEXT: br i1 [[D3_COND]], label %{{.*}}, label %{{.*}}

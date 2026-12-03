@@ -46,13 +46,14 @@ package main
 // CHECK: store %"{{.*}}String" [[TAIL_LABEL]], ptr %{{[0-9]+}}
 // CHECK-NEXT: store ptr [[TAIL_NODE:%[0-9]+]], ptr [[DEFER_HEAD]]
 // CHECK: call void @"{{.*}}Rethrow"(ptr [[PREVIOUS_DEFER]])
-// CHECK: store { ptr, ptr } [[RECORD_FN]], ptr %{{[0-9]+}}
-// CHECK: store %"{{.*}}String" [[FINAL_LABEL]], ptr %{{[0-9]+}}
-// CHECK-NEXT: store ptr [[FINAL_NODE:%[0-9]+]], ptr [[DEFER_HEAD]]
+// CHECK: store volatile { ptr, ptr } [[RECORD_FN]], ptr %{{[0-9]+}}
+// CHECK: store volatile %"{{.*}}String" [[FINAL_LABEL]], ptr %{{[0-9]+}}
 // CHECK-NEXT: [[BEFORE_LABEL:%[0-9]+]] = call %"{{.*}}String" @main.label1(%"{{.*}}String" { ptr @[[CLEANUP_BEFORE]], i64 19 }, i64 0)
-// CHECK: store { ptr, ptr } [[RECORD_FN]], ptr %{{[0-9]+}}
-// CHECK: store %"{{.*}}String" [[BEFORE_LABEL]], ptr %{{[0-9]+}}
-// CHECK-NEXT: store ptr [[BEFORE_NODE:%[0-9]+]], ptr [[DEFER_HEAD]]
+// CHECK: store volatile { ptr, ptr } [[RECORD_FN]], ptr %{{[0-9]+}}
+// CHECK: store volatile %"{{.*}}String" [[BEFORE_LABEL]], ptr %{{[0-9]+}}
+// CHECK: [[SAVED_DEFER:%[0-9]+]] = load %"{{.*}}Defer", ptr [[DEFER_FRAME]]
+// CHECK-NEXT: [[RESTORED_DEFER:%[0-9]+]] = extractvalue %"{{.*}}Defer" [[SAVED_DEFER]], 2
+// CHECK-NEXT: store ptr [[RESTORED_DEFER]], ptr [[DEFER_SLOT]]
 // CHECK: [[LOOP_HEADER:%[0-9]+]] = load { ptr, i64 }, ptr %{{[0-9]+}}
 // CHECK-NEXT: [[LOOP_TAG:%[0-9]+]] = extractvalue { ptr, i64 } [[LOOP_HEADER]], 1
 // CHECK: [[RUN_RECORD:%[0-9]+]] = load { ptr, i64, { ptr, ptr }, %"{{.*}}String" }, ptr [[RUN_NODE:%[0-9]+]]
@@ -64,9 +65,6 @@ package main
 // CHECK-NEXT: [[RUN_TARGET:%[^ ]+]] = call ptr asm "", "=r,0"(ptr [[RUN_CODE]])
 // ARM64-NEXT: call void [[RUN_TARGET]](ptr swiftself [[RUN_ENV]], %"{{.*}}String" [[RUN_LABEL]])
 // AMD64-NEXT: call void [[RUN_TARGET]](ptr nest [[RUN_ENV]], %"{{.*}}String" [[RUN_LABEL]])
-// CHECK: [[SAVED_DEFER:%[0-9]+]] = load %"{{.*}}Defer", ptr [[DEFER_FRAME]]
-// CHECK-NEXT: [[RESTORED_DEFER:%[0-9]+]] = extractvalue %"{{.*}}Defer" [[SAVED_DEFER]], 2
-// CHECK-NEXT: store ptr [[RESTORED_DEFER]], ptr [[DEFER_SLOT]]
 // ARM64-LABEL: define void @"main.complexOrder$1"(ptr swiftself %0, %"{{.*}}String" %1){{.*}} {
 // AMD64-LABEL: define void @"main.complexOrder$1"(ptr nest %0, %"{{.*}}String" %1){{.*}} {
 // CHECK: [[OLD_RESULT:%[0-9]+]] = load %"{{.*}}Slice", ptr %0
