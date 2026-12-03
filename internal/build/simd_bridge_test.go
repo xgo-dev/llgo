@@ -32,13 +32,6 @@ func masked(x archsimd.Uint32x4, p *[4]uint32, mask archsimd.Mask32x4, n int) in
  for i:=0; i<n; i++ { x.StoreArrayMasked(p,mask) }; return n+1
 }
 `,
-				"multiply_arm64.go": `package main
-import "simd/archsimd"
-func guarded(x, y archsimd.Uint64x2) archsimd.Uint64x2 {
- if archsimd.ARM64.PMULL() { return x.CarrylessMultiplyEven(y) }
- return y
-}
-`,
 				"widen_wasm.go": `package main
 import "simd/archsimd"
 func widen(x,y archsimd.Uint32x4) archsimd.Uint64x2 { return x.MulWidenLo(y) }
@@ -91,16 +84,6 @@ func widen(x,y archsimd.Uint32x4) archsimd.Uint64x2 { return x.MulWidenLo(y) }
 			}
 			pkg := pkgs[mainIndex].LPkg
 			mod := pkg.Module()
-			if target.arch == "arm64" {
-				fn := mod.NamedFunction("main.guarded")
-				features := fn.GetStringAttributeAtIndex(-1, "target-features")
-				if !features.IsNil() && strings.Contains(features.GetStringValue(), "+aes") {
-					t.Fatalf("guarded caller acquired optional target features: %s", features.GetStringValue())
-				}
-				if !strings.Contains(fn.String(), "br i1") {
-					t.Fatalf("missing PMULL guard:\n%s", fn)
-				}
-			}
 			fma := "@llvm.fma.v4f32"
 			if target.os == "windows" {
 				fma = "SIMDFMA32"

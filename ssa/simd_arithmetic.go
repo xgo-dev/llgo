@@ -3,6 +3,7 @@ package ssa
 import (
 	"go/types"
 
+	"github.com/xgo-dev/llgo/internal/llvmfmv"
 	"github.com/xgo-dev/llvm"
 )
 
@@ -47,15 +48,11 @@ func (b Builder) simdMulWiden(op SIMDOp, result Type, x, y Expr) Expr {
 	return Expr{b.impl.CreateMul(widen(x.impl), widen(y.impl), ""), result}
 }
 
-// Only the ARM64 archsimd primitive is compiled with this feature. LLVM
-// groups the 64-bit PMULL instruction under its AES target feature.
+// Keep a hardware implementation for raw calls, including function values.
+// FMV emits the same intrinsic directly in callers that have the feature.
 func (b Builder) simdARM64PMULL(x, y Expr) Expr {
-	b.requireAESFeatures()
-	zero := llvm.ConstNull(b.Prog.tyInt32())
-	a := b.impl.CreateExtractElement(x.impl, zero, "")
-	c := b.impl.CreateExtractElement(y.impl, zero, "")
-	v := b.impl.CreateIntrinsic(b.aesBytes(), llvm.LookupIntrinsicID("llvm.aarch64.neon.pmull64"), []llvm.Value{a, c}, "")
-	return Expr{b.impl.CreateBitCast(v, x.ll, ""), x.Type}
+	llvmfmv.EnableARM64PMULL(b.Func.impl)
+	return Expr{llvmfmv.EmitARM64PMULL(b.impl, x.impl, y.impl, 0, 0), x.Type}
 }
 
 func (b Builder) simdCarrylessMultiply(x, y Expr, selector llvm.Value) Expr {

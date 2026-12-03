@@ -867,8 +867,8 @@ func (d simdOperation) supportsWide() bool {
 
 func (p *context) inlineSIMDOperation(fn *ssa.Function) (simdOperation, bool) {
 	desc, ok := lookupSIMD(fn, p.prog.Target().GOARCH)
-	// The ARM64 polynomial multiply declaration owns its optional target features.
-	// Leave calls to its Go symbol intact so LLVM never needs them on the caller.
+	// Keep the ARM64 polynomial primitive as a normal call until FMV can
+	// determine which bodies may inline the hardware operation.
 	return desc, ok && desc.op != llssa.SIMDUnimplemented && desc.op != llssa.SIMDCarrylessMultiplyLo
 }
 

@@ -125,10 +125,45 @@ func TestSIMDFMVQueryIdentity(t *testing.T) {
 			prog := ssa.NewProgram(fs, 0)
 			prog.CreatePackage(pkg, nil, nil, true)
 			named := pkg.Scope().Lookup(strings.TrimPrefix(tc.recv, "*")).Type().(*types.Named)
-			if got := simdCPUQuery(prog.FuncValue(named.Method(0))); got != tc.want {
+			if got, _ := simdFMVMethod(prog.FuncValue(named.Method(0)), "amd64"); got != tc.want {
 				t.Fatalf("query = %q, want %q", got, tc.want)
 			}
 		})
+	}
+}
+
+func TestSIMDARM64FMVMethods(t *testing.T) {
+	pkg, _ := buildCallerFrameSSAPackage(t, "simd/archsimd", `package archsimd
+type ARM64Features struct{}
+func (ARM64Features) PMULL() bool
+type v128 struct { _ [0]func() }
+type Uint64x2 struct { tag v128; vals [2]uint64 }
+func (x Uint64x2) carrylessMultiplyWidenLo(y Uint64x2) Uint64x2
+func (x Uint64x2) CarrylessMultiplyEven(y Uint64x2) Uint64x2 { return x.carrylessMultiplyWidenLo(y) }
+func (x Uint64x2) CarrylessMultiplyOdd(y Uint64x2) Uint64x2
+func (x Uint64x2) CarrylessMultiplyEvenOdd(y Uint64x2) Uint64x2
+func (x Uint64x2) CarrylessMultiplyOddEven(y Uint64x2) Uint64x2
+type Other struct{}
+func (Other) PMULL() bool
+func (Other) CarrylessMultiplyEven(Other) Other
+`)
+	for _, tc := range []struct{ recv, method, query, lanes string }{
+		{"ARM64Features", "PMULL", "arm64.pmull", ""},
+		{"Uint64x2", "carrylessMultiplyWidenLo", "", "00"},
+		{"Uint64x2", "CarrylessMultiplyEven", "", "00"},
+		{"Uint64x2", "CarrylessMultiplyOdd", "", "11"},
+		{"Uint64x2", "CarrylessMultiplyEvenOdd", "", "01"},
+		{"Uint64x2", "CarrylessMultiplyOddEven", "", "10"},
+		{"Other", "PMULL", "", ""},
+		{"Other", "CarrylessMultiplyEven", "", ""},
+	} {
+		fn := pkg.Prog.LookupMethod(pkg.Type(tc.recv).Type(), pkg.Pkg, tc.method)
+		if q, l := simdFMVMethod(fn, "arm64"); q != tc.query || l != tc.lanes {
+			t.Errorf("%s: got query %q, lanes %q, want %q, %q", fn, q, l, tc.query, tc.lanes)
+		}
+		if q, l := simdFMVMethod(fn, "amd64"); q != "" || l != "" {
+			t.Errorf("amd64 %s: unexpected query %q, lanes %q", fn, q, l)
+		}
 	}
 }
 

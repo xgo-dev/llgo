@@ -39,7 +39,7 @@ if [[ "$arch" != amd64 ]]; then
   GODEBUG=simd=0 "$LLGO" test -O2 -count=1 -timeout=2m ./test/simd/portable ./test/std/simd
   if [[ "$arch" == arm64 ]]; then
     GODEBUG=cpu.pmull=off "$LLGO" test -O2 -count=1 -timeout=2m \
-      -run '^TestPortable(Selection|BridgeCarryless)$' ./test/simd/portable
+      -run '^(TestSIMDGuardedPMULL|TestPortableSelection|TestPortableBridgeCarryless)$' ./test/simd ./test/simd/portable
   fi
   exit
 fi
