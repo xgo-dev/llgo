@@ -110,6 +110,27 @@ static void test_exact_black_alloc_accounting(HGCThread *th) {
     atomic_store_explicit(&g_gc.fast_flags, 0, memory_order_release);
 }
 
+typedef struct {
+    _Atomic int stop;
+    uint64_t reads;
+} ConcurrentGoalReaderArg;
+
+static void *concurrent_goal_reader(void *raw) {
+    ConcurrentGoalReaderArg *arg = (ConcurrentGoalReaderArg *)raw;
+    const uint64_t MiB = 1ULL << 20;
+    uint64_t n = 0;
+    while (!atomic_load_explicit(&arg->stop, memory_order_acquire)) {
+        int32_t pct = 0;
+        uint64_t goal = 0;
+        read_pacer_cycle_goal(&pct, &goal);
+        assert((pct == 200 && goal == 300u * MiB) ||
+               (pct == 100 && goal == 200u * MiB));
+        n++;
+    }
+    arg->reads = n;
+    return NULL;
+}
+
 static void test_mid_cycle_set_gc_percent_updates_assist(void) {
     /* Set up an active mark cycle:
      * heap_marked = 100 MiB, triggered = 180 MiB (bytes_since_gc = 80 MiB),
@@ -149,12 +170,31 @@ static void test_mid_cycle_set_gc_percent_updates_assist(void) {
     /* Lower GOGC mid-cycle from 200 -> 100 and verify live assist ratio updates immediately. */
     int32_t old = llgo_hgc_set_gc_percent(100);
     assert(old == 200);
-    assert(atomic_load_explicit(&g_gc.pacer_cycle_gc_percent, memory_order_acquire) == 100);
-    assert(atomic_load_explicit(&g_gc.pacer_cycle_heap_goal, memory_order_acquire) == 200u * MiB);
+    int32_t cur_pct = 0;
+    uint64_t cur_goal = 0;
+    read_pacer_cycle_goal(&cur_pct, &cur_goal);
+    assert(cur_pct == 100);
+    assert(cur_goal == 200u * MiB);
 
     double ratio_after = current_mutator_assist_ratio();
     assert(fabs(ratio_after - (80.0 / 20.0)) < 1e-6);
     assert(ratio_after > ratio_before * 5.0);
+
+    /* Concurrent seqlock publish/read stress: toggle GOGC between 200 (300 MiB) and
+     * 100 (200 MiB) across threads and verify readers never observe a torn pair. */
+    ConcurrentGoalReaderArg r1 = {.stop = 0, .reads = 0};
+    ConcurrentGoalReaderArg r2 = {.stop = 0, .reads = 0};
+    pthread_t t1, t2;
+    assert(pthread_create(&t1, NULL, concurrent_goal_reader, &r1) == 0);
+    assert(pthread_create(&t2, NULL, concurrent_goal_reader, &r2) == 0);
+    for (int i = 0; i < 4000; i++) {
+        (void)llgo_hgc_set_gc_percent((i & 1) ? 100 : 200);
+    }
+    atomic_store_explicit(&r1.stop, 1, memory_order_release);
+    atomic_store_explicit(&r2.stop, 1, memory_order_release);
+    assert(pthread_join(t1, NULL) == 0);
+    assert(pthread_join(t2, NULL) == 0);
+    assert(r1.reads > 0 && r2.reads > 0);
 
     /* Restore GOGC=-1 and idle phase before shutdown. */
     atomic_store_explicit(&g_gc.gc_phase, GC_OFF, memory_order_release);

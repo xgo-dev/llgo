@@ -170,6 +170,14 @@ static inline uint64_t now_ns(void) {
     return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
 }
 
+static inline uint64_t thread_cpu_ns(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts) != 0) {
+        return 0;
+    }
+    return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+}
+
 /* --------------------------------------------------------------------------
  * Data Structures: Spans, Per-Object HeapBits, Specials, Arenas, Threads
  * -------------------------------------------------------------------------- */
@@ -566,6 +574,7 @@ static struct {
     _Atomic uint64_t bg_marked_bytes;
     _Atomic uint64_t bg_scanned_bytes;
     _Atomic uint64_t bg_mark_wall_ns;
+    _Atomic uint64_t bg_mark_cpu_ns;
     _Atomic uint64_t assist_marked_bytes;
     _Atomic uint64_t assist_scanned_bytes;
     _Atomic uint64_t assist_wall_ns;
@@ -2368,10 +2377,31 @@ static void trigger_gc_async(void) {
 
 static inline void publish_pacer_cycle_goal_locked(int32_t gc_percent, uint64_t heap_goal) {
     uint64_t seq = atomic_load_explicit(&g_gc.pacer_cycle_seq, memory_order_relaxed);
-    atomic_store_explicit(&g_gc.pacer_cycle_seq, seq + 1u, memory_order_release);
+    atomic_store_explicit(&g_gc.pacer_cycle_seq, seq + 1u, memory_order_relaxed);
+    /* Prevent the subsequent payload stores from reordering before the odd sequence
+     * marker (C11 7.17.4: a release store alone does not block later stores hoisting). */
+    atomic_thread_fence(memory_order_release);
     atomic_store_explicit(&g_gc.pacer_cycle_gc_percent, gc_percent, memory_order_relaxed);
     atomic_store_explicit(&g_gc.pacer_cycle_heap_goal, heap_goal, memory_order_relaxed);
     atomic_store_explicit(&g_gc.pacer_cycle_seq, seq + 2u, memory_order_release);
+}
+
+static inline void read_pacer_cycle_goal(int32_t *out_gc_percent, uint64_t *out_heap_goal) {
+    for (;;) {
+        uint64_t s1 = atomic_load_explicit(&g_gc.pacer_cycle_seq, memory_order_acquire);
+        if (s1 & 1u) {
+            continue;
+        }
+        int32_t gc_percent = atomic_load_explicit(&g_gc.pacer_cycle_gc_percent, memory_order_relaxed);
+        uint64_t heap_goal = atomic_load_explicit(&g_gc.pacer_cycle_heap_goal, memory_order_relaxed);
+        atomic_thread_fence(memory_order_acquire);
+        uint64_t s2 = atomic_load_explicit(&g_gc.pacer_cycle_seq, memory_order_relaxed);
+        if (s1 == s2) {
+            *out_gc_percent = gc_percent;
+            *out_heap_goal = heap_goal;
+            return;
+        }
+    }
 }
 
 static inline void record_black_alloc(HGCThread *th, size_t billed) {
@@ -2384,21 +2414,9 @@ static inline void record_black_alloc(HGCThread *th, size_t billed) {
 }
 
 static double current_mutator_assist_ratio(void) {
-    int32_t gc_percent;
-    uint64_t heap_goal;
-    for (;;) {
-        uint64_t s1 = atomic_load_explicit(&g_gc.pacer_cycle_seq, memory_order_acquire);
-        if (s1 & 1u) {
-            continue;
-        }
-        gc_percent = atomic_load_explicit(&g_gc.pacer_cycle_gc_percent, memory_order_relaxed);
-        heap_goal = atomic_load_explicit(&g_gc.pacer_cycle_heap_goal, memory_order_relaxed);
-        atomic_thread_fence(memory_order_acquire);
-        uint64_t s2 = atomic_load_explicit(&g_gc.pacer_cycle_seq, memory_order_relaxed);
-        if (s1 == s2) {
-            break;
-        }
-    }
+    int32_t gc_percent = 100;
+    uint64_t heap_goal = 0;
+    read_pacer_cycle_goal(&gc_percent, &heap_goal);
     uint64_t since = atomic_load_explicit(&g_gc.bytes_since_gc, memory_order_relaxed);
     uint64_t heap_live = g_gc.pacer_cycle_heap_marked + since;
     int64_t scan_work = (int64_t)(atomic_load_explicit(&g_gc.scanned_bytes, memory_order_relaxed) +
@@ -4167,6 +4185,7 @@ static void *mark_worker_main(void *unused) {
 
         for (;;) {
             uint64_t t_bg_start = now_ns();
+            uint64_t t_bg_cpu_start = thread_cpu_ns();
             uint64_t local_marked = 0;
             uint64_t local_scanned = 0;
             uint32_t scanned_objs = 0;
@@ -4245,6 +4264,10 @@ static void *mark_worker_main(void *unused) {
                 atomic_fetch_add_explicit(&g_gc.bg_scan_credit, (int64_t)local_scanned, memory_order_relaxed);
             }
             atomic_fetch_add_explicit(&g_gc.bg_mark_wall_ns, now_ns() - t_bg_start, memory_order_relaxed);
+            uint64_t t_bg_cpu_end = thread_cpu_ns();
+            if (t_bg_cpu_end > t_bg_cpu_start) {
+                atomic_fetch_add_explicit(&g_gc.bg_mark_cpu_ns, t_bg_cpu_end - t_bg_cpu_start, memory_order_relaxed);
+            }
 
             pthread_mutex_lock(&g_gc.work_mu);
             bool pushed_full = false;
@@ -5639,7 +5662,7 @@ static void llgo_hgc_print_stats_atexit(void) {
     fprintf(stderr,
             "HGC_PHASE live_start_avg_mb=%.1f alloc_mark_avg_mb=%.1f alloc_mark_max_mb=%.1f "
             "bg_mark_mb=%.1f assist_mb=%.1f bg_scan_mb=%.1f assist_scan_mb=%.1f "
-            "bg_mark_cpu_ms=%.2f assist_wall_ms=%.2f assist_max_ms=%.3f scav_mb=%.1f "
+            "bg_mark_wall_ms=%.2f bg_mark_cpu_ms=%.2f assist_wall_ms=%.2f assist_max_ms=%.3f scav_mb=%.1f "
             "pre_sweep_ms=%.2f pre_sweep_max_ms=%.3f bg_sweep_ms=%.2f "
             "stw1_stop_max_ms=%.3f stw1_scan_max_ms=%.3f "
             "stw2_stop_max_ms=%.3f stw2_wait_max_ms=%.3f stw2_drain_max_ms=%.3f "
@@ -5653,6 +5676,7 @@ static void llgo_hgc_print_stats_atexit(void) {
             (double)atomic_load_explicit(&g_gc.bg_scanned_bytes, memory_order_relaxed) / (1024.0 * 1024.0),
             (double)atomic_load_explicit(&g_gc.assist_scanned_bytes, memory_order_relaxed) / (1024.0 * 1024.0),
             (double)atomic_load_explicit(&g_gc.bg_mark_wall_ns, memory_order_relaxed) / 1e6,
+            (double)atomic_load_explicit(&g_gc.bg_mark_cpu_ns, memory_order_relaxed) / 1e6,
             (double)atomic_load_explicit(&g_gc.assist_wall_ns, memory_order_relaxed) / 1e6,
             (double)atomic_load_explicit(&g_gc.assist_max_ns, memory_order_relaxed) / 1e6,
             (double)atomic_load_explicit(&g_gc.scavenged_bytes, memory_order_relaxed) / (1024.0 * 1024.0),
