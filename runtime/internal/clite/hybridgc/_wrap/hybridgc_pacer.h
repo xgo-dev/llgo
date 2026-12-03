@@ -97,23 +97,58 @@ typedef struct HGCPacer {
     double fractional_utilization_goal;
 } HGCPacer;
 
+/* Exact saturating floor((a * b) / d) in pure 64-bit C11.
+ * Avoids __uint128_t division, which lowers to __udivti3 and fails to link on
+ * Windows MSVC toolchains without libgcc/compiler-rt 128-bit helpers. */
 static inline uint64_t hgc_pacer_mul_div_u64(uint64_t a, uint64_t b, uint64_t d) {
     if (d == 0) {
         return UINT64_MAX;
     }
-#if defined(__SIZEOF_INT128__)
-    __uint128_t prod = ((__uint128_t)a * (__uint128_t)b) / (__uint128_t)d;
-    return (prod > (__uint128_t)UINT64_MAX) ? UINT64_MAX : (uint64_t)prod;
-#else
-    uint64_t q = a / d;
-    uint64_t r = a % d;
-    if (b != 0 && q > UINT64_MAX / b) {
+    if (a == 0 || b == 0) {
+        return 0;
+    }
+    uint64_t qa = a / d;
+    uint64_t ra = a % d;
+    uint64_t qb = b / d;
+    uint64_t rb = b % d;
+    if (qa > UINT64_MAX / b) {
         return UINT64_MAX;
     }
-    uint64_t hi = q * b;
-    uint64_t lo = (r * b) / d;
-    return (hi > UINT64_MAX - lo) ? UINT64_MAX : (hi + lo);
-#endif
+    uint64_t term1 = qa * b;
+    if (qb != 0 && ra > UINT64_MAX / qb) {
+        return UINT64_MAX;
+    }
+    uint64_t term2 = ra * qb;
+    uint64_t term3 = 0;
+    if (ra != 0 && rb != 0) {
+        if (ra <= UINT64_MAX / rb) {
+            term3 = (ra * rb) / d;
+        } else {
+            uint64_t rem = 0;
+            for (int bit = 63; bit >= 0; bit--) {
+                term3 <<= 1;
+                if (rem >= d - rem) {
+                    rem -= d - rem;
+                    term3++;
+                } else {
+                    rem += rem;
+                }
+                if ((rb >> bit) & 1ULL) {
+                    if (rem >= d - ra) {
+                        rem -= d - ra;
+                        term3++;
+                    } else {
+                        rem += ra;
+                    }
+                }
+            }
+        }
+    }
+    if (term1 > UINT64_MAX - term2) {
+        return UINT64_MAX;
+    }
+    uint64_t sum = term1 + term2;
+    return (sum > UINT64_MAX - term3) ? UINT64_MAX : (sum + term3);
 }
 
 static inline int64_t hgc_pacer_u64_to_i64_sat(uint64_t v) {
