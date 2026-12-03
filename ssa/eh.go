@@ -1126,6 +1126,10 @@ func (p Function) endDefer(b Builder) {
 		}
 		for i := len(self.stmts) - 1; i >= 0; i-- {
 			self.stmts[i](bits, deferTarget{})
+			// A deferred panic unwinds directly to the caller.
+			if isTerminatorInst(b.impl.GetInsertBlock().LastInstruction()) {
+				return
+			}
 		}
 		if len(rundTargets) == 1 {
 			b.Jump(rundTargets[0].block)
@@ -1173,19 +1177,23 @@ func (p Function) endDefer(b Builder) {
 	}
 	rethTargets[n] = deferTarget{index: 0, block: procBlk}
 
+	fallsThrough := true
 	for i := n - 1; i >= 0; i-- {
 		rethNext := rethTargets[i]
 		resume := rethTargets[i+1]
 		b.SetBlockEx(resume.block, AtEnd, true)
 		b.storeDeferTarget(rethPtr, rethNext)
 		stmts[i](b.Load(bitsPtr), resume)
-		if i != 0 {
+		fallsThrough = !isTerminatorInst(b.impl.GetInsertBlock().LastInstruction())
+		if i != 0 && fallsThrough {
 			b.Jump(rethNext.block)
 		}
 	}
-	link := b.getField(b.Load(self.data), deferLink)
-	b.Store(self.slot, link)
-	b.jumpDeferTarget(rundPtr, rundTargets)
+	if fallsThrough {
+		link := b.getField(b.Load(self.data), deferLink)
+		b.Store(self.slot, link)
+		b.jumpDeferTarget(rundPtr, rundTargets)
+	}
 
 	b.SetBlockEx(panicBlk, AtEnd, false) // panicBlk: exec runDefers and rethrow
 	b.storeDeferTarget(rundPtr, rethrowTarget)

@@ -85,6 +85,10 @@ func record(v int) { Sink += v }
 
 // Positive cases: MUST elide ThreadDeferSlot / sigsetjmp / indirectbr.
 
+func deferredPanic(v any) {
+	defer panic(v)
+}
+
 func lockGet(c *Counter) int {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -137,6 +141,11 @@ func guardedPtrDeref(p *int) int {
 }
 
 // Negative / adversarial cases: MUST retain ThreadDeferSlot + sigsetjmp.
+
+func deferredPanicWithCall(v any) {
+	defer panic(v)
+	Work()
+}
 
 func callsUnknown(x int) int {
 	defer record(x)
@@ -240,6 +249,7 @@ func runeToStringAfterDefer(r rune) string {
 }
 `
 	elidedFuncs := []string{
+		"opendefer.deferredPanic",
 		"opendefer.lockGet",
 		"opendefer.lockMapGet",
 		"opendefer.condPanicFree",
@@ -249,6 +259,7 @@ func runeToStringAfterDefer(r rune) string {
 		"opendefer.guardedPtrDeref",
 	}
 	retainedFuncs := []string{
+		"opendefer.deferredPanicWithCall",
 		"opendefer.callsUnknown",
 		"opendefer.twoDefersSamePath",
 		"opendefer.uncheckedPtrDeref",
