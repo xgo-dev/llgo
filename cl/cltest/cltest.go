@@ -44,6 +44,7 @@ import (
 	"github.com/xgo-dev/llgo/internal/filecheck"
 	"github.com/xgo-dev/llgo/internal/littest"
 	"github.com/xgo-dev/llgo/internal/llgen"
+	"github.com/xgo-dev/llgo/internal/meta"
 	"github.com/xgo-dev/llgo/internal/mockable"
 	"github.com/xgo-dev/llgo/ssa/ssatest"
 	"golang.org/x/tools/go/ssa"
@@ -367,7 +368,7 @@ func testRunAndTestFrom(t *testing.T, pkgDir, relPkg, sel string, opts runOption
 	var irSpec littest.Spec
 	conf := opts.conf
 	var capturedIR *string
-	var capturedMeta *string
+	var capturedPkg *build.Package
 	var capturedPrefixes *[]string
 	var checkIR bool
 	if opts.checkIR {
@@ -376,11 +377,11 @@ func testRunAndTestFrom(t *testing.T, pkgDir, relPkg, sel string, opts runOption
 			t.Fatal("LoadSpec failed:", err)
 		}
 		if checkIR && !irSpec.PostABI {
-			conf, capturedIR, capturedMeta, capturedPrefixes = withModuleCapture(opts.conf, pkgDir)
+			conf, capturedIR, capturedPkg, capturedPrefixes = withModuleCapture(opts.conf, pkgDir)
 		}
 	}
-	if opts.checkMeta && capturedMeta == nil {
-		conf, capturedIR, capturedMeta, capturedPrefixes = withModuleCapture(conf, pkgDir)
+	if opts.checkMeta && capturedPkg == nil {
+		conf, capturedIR, capturedPkg, capturedPrefixes = withModuleCapture(conf, pkgDir)
 	}
 
 	var output []byte
@@ -398,7 +399,7 @@ func testRunAndTestFrom(t *testing.T, pkgDir, relPkg, sel string, opts runOption
 
 	assertExpectedOutput(t, pkgDir, expectedOutput, output, opts)
 	if opts.checkMeta {
-		assertExpectedMeta(t, pkgDir, relPkg, capturedMeta)
+		assertExpectedMeta(t, pkgDir, relPkg, *capturedPkg)
 	}
 	if !checkIR {
 		return
@@ -432,7 +433,7 @@ func testRunAndTestFrom(t *testing.T, pkgDir, relPkg, sel string, opts runOption
 	}
 }
 
-func assertExpectedMeta(t *testing.T, pkgDir, relPkg string, capturedMeta *string) {
+func assertExpectedMeta(t *testing.T, pkgDir, relPkg string, pkg build.Package) {
 	t.Helper()
 	expectedMeta, hasMeta, err := readGolden(filepath.Join(pkgDir, "meta-expect.txt"))
 	if err != nil {
@@ -441,15 +442,16 @@ func assertExpectedMeta(t *testing.T, pkgDir, relPkg string, capturedMeta *strin
 	if !hasMeta {
 		t.Fatal("missing meta-expect.txt")
 	}
-	if capturedMeta == nil {
-		t.Fatalf("metadata snapshot missing for %s", relPkg)
+	got, err := finalMeta(pkg)
+	if err != nil {
+		t.Fatalf("metadata for %s: %v", relPkg, err)
 	}
-	if test.Diff(t, filepath.Join(pkgDir, "meta-expect.txt.new"), normalizeGoldenNewlines([]byte(*capturedMeta)), normalizeGoldenNewlines(expectedMeta)) {
+	if test.Diff(t, filepath.Join(pkgDir, "meta-expect.txt.new"), normalizeGoldenNewlines([]byte(got)), normalizeGoldenNewlines(expectedMeta)) {
 		t.Fatal("metadata: unexpected result")
 	}
 }
 
-func assertExpectedMetas(t *testing.T, rootDir, relRoot string, capturedMetas map[string]*string) {
+func assertExpectedMetas(t *testing.T, rootDir, relRoot string, capturedMetas map[string]build.Package) {
 	t.Helper()
 	if len(capturedMetas) == 0 {
 		t.Fatal("missing meta-expect.txt")
@@ -494,12 +496,33 @@ func RunAndCapture(relPkg, pkgDir string) ([]byte, error) {
 
 // CaptureMeta builds relPkg and returns the package metadata captured for pkgDir.
 func CaptureMeta(relPkg, pkgDir string) (string, error) {
-	conf, _, capturedMeta, _ := withModuleCapture(build.NewDefaultConf(build.ModeRun), pkgDir)
+	conf, _, capturedPkg, _ := withModuleCapture(build.NewDefaultConf(build.ModeRun), pkgDir)
+	conf.CollectPackageMeta = true
 	output, err := runWithConf(relPkg, pkgDir, conf)
 	if err != nil {
 		return "", fmt.Errorf("%w\noutput: %s", err, string(output))
 	}
-	return *capturedMeta, nil
+	return finalMeta(*capturedPkg)
+}
+
+// The hook observes frontend IR; the archive's metadata is finalized later.
+// A cache hit borrows a mapping that build.Do closes before returning.
+func finalMeta(pkg build.Package) (string, error) {
+	if pkg == nil {
+		return "", errors.New("package was not built")
+	}
+	if pkg.CacheHit {
+		pm, err := meta.Open(strings.TrimSuffix(pkg.ArchiveFile, ".a") + ".meta")
+		if err != nil {
+			return "", err
+		}
+		defer pm.Close()
+		return pm.String(), nil
+	}
+	if pkg.LPkg == nil || pkg.LPkg.Meta == nil {
+		return "", fmt.Errorf("missing final metadata for %s", pkg.PkgPath)
+	}
+	return pkg.LPkg.Meta.String(), nil
 }
 
 // RunAndCaptureWithConf runs llgo with a custom build config and captures output.
@@ -507,7 +530,7 @@ func RunAndCaptureWithConf(relPkg, pkgDir string, conf *build.Config) ([]byte, e
 	return runWithConf(relPkg, pkgDir, conf)
 }
 
-func withModuleCapture(conf *build.Config, pkgDir string) (*build.Config, *string, *string, *[]string) {
+func withModuleCapture(conf *build.Config, pkgDir string) (*build.Config, *string, *build.Package, *[]string) {
 	if conf == nil {
 		conf = build.NewDefaultConf(build.ModeRun)
 	}
@@ -518,7 +541,7 @@ func withModuleCapture(conf *build.Config, pkgDir string) (*build.Config, *strin
 		localConf.LinkOptions.DWARF = build.DWARFOmit
 	}
 	var module string
-	var meta string
+	var capturedPkg build.Package
 	var prefixes []string
 	prevHook := localConf.ModuleHook
 	localConf.ModuleHook = func(pkg build.Package) {
@@ -529,12 +552,12 @@ func withModuleCapture(conf *build.Config, pkgDir string) (*build.Config, *strin
 			return filepath.Dir(file) == pkgDir
 		}) {
 			module = pkg.LPkg.String()
-			meta = pkg.Meta.String()
+			capturedPkg = pkg
 			target := pkg.LPkg.Prog.Target()
 			prefixes = filecheck.TargetPrefixes(target.GOOS, target.GOARCH, target.Target)
 		}
 	}
-	return &localConf, &module, &meta, &prefixes
+	return &localConf, &module, &capturedPkg, &prefixes
 }
 
 func findMetaCheckDirs(pkgDir string) ([]string, error) {
@@ -562,7 +585,7 @@ func findMetaCheckDirs(pkgDir string) ([]string, error) {
 	return dirs, nil
 }
 
-func withMetaCaptures(conf *build.Config, pkgDirs []string) (*build.Config, map[string]*string) {
+func withMetaCaptures(conf *build.Config, pkgDirs []string) (*build.Config, map[string]build.Package) {
 	if conf == nil {
 		conf = build.NewDefaultConf(build.ModeRun)
 	}
@@ -571,9 +594,9 @@ func withMetaCaptures(conf *build.Config, pkgDirs []string) (*build.Config, map[
 		localConf.LinkOptions.DWARF = build.DWARFOmit
 	}
 	localConf.ForceRebuild = true
-	metas := make(map[string]*string, len(pkgDirs))
+	metas := make(map[string]build.Package, len(pkgDirs))
 	for _, pkgDir := range pkgDirs {
-		metas[filepath.Clean(pkgDir)] = new(string)
+		metas[filepath.Clean(pkgDir)] = nil
 	}
 	prevHook := localConf.ModuleHook
 	localConf.ModuleHook = func(pkg build.Package) {
@@ -581,8 +604,9 @@ func withMetaCaptures(conf *build.Config, pkgDirs []string) (*build.Config, map[
 			prevHook(pkg)
 		}
 		for _, file := range pkg.Package.GoFiles {
-			if meta := metas[filepath.Clean(filepath.Dir(file))]; meta != nil {
-				*meta = pkg.Meta.String()
+			dir := filepath.Clean(filepath.Dir(file))
+			if _, ok := metas[dir]; ok {
+				metas[dir] = pkg
 				return
 			}
 		}

@@ -41,6 +41,7 @@ type Builder struct {
 type symEntry struct {
 	nameOff uint32
 	nameLen uint32
+	call    uint8
 }
 
 type bFuncDemand struct {
@@ -92,6 +93,12 @@ func (b *Builder) internName(s string) nameRef {
 // makes no difference to the metadata format.
 func (b *Builder) Sym(name string) Symbol {
 	return b.sym(name)
+}
+
+// SetCall sets the symbol's two calling-environment bits. For example,
+// f(); go f() gives f both bits (0b11).
+func (b *Builder) SetCall(sym Symbol, call uint8) {
+	b.symNames[sym].call = call & 0b11
 }
 
 func (b *Builder) sym(name string) Symbol {
@@ -302,7 +309,7 @@ func align4(n uint32) uint32 {
 // writeSymbols writes:
 //
 //	nsyms u32
-//	[nsyms] { nameOff u32, nameLen u32, _ [4]byte }  (12 bytes each)
+//	[nsyms] { nameOff u32, nameLen u32, flags u32 }  (12 bytes each)
 func writeSymbols(dst []byte, b *Builder, nsyms uint32) {
 	binary.LittleEndian.PutUint32(dst, nsyms)
 	const rec = 12
@@ -310,7 +317,7 @@ func writeSymbols(dst []byte, b *Builder, nsyms uint32) {
 		base := 4 + i*rec
 		binary.LittleEndian.PutUint32(dst[base:], e.nameOff)
 		binary.LittleEndian.PutUint32(dst[base+4:], e.nameLen)
-		// dst[base+8 : base+12] reserved, already zero
+		binary.LittleEndian.PutUint32(dst[base+8:], uint32(e.call))
 	}
 }
 

@@ -238,6 +238,12 @@ func TestRoundTripFile(t *testing.T) {
 	dep := b.Sym("runtime.X")
 	b.AddOrdinaryEdge(fn, dep)
 	b.AddIfaceUse(fn, dep)
+	plain, worker, dual := b.Sym("pkg.plain"), b.Sym("pkg.worker"), b.Sym("pkg.dual")
+	b.SetCall(plain, 0b01)
+	b.SetCall(worker, 0b10)
+	b.SetCall(dual, 0b11)
+	b.SetCall(fn, 0b11)
+	b.SetCall(fn, 0)
 
 	pm, err := b.Build()
 	if err != nil {
@@ -263,6 +269,12 @@ func TestRoundTripFile(t *testing.T) {
 	}
 	if got := pm2.symbolName(fn); got != "pkg.Fn" {
 		t.Errorf("SymbolName after file round-trip = %q, want \"pkg.Fn\"", got)
+	}
+	for sym, want := range map[Symbol]uint32{dep: 0, fn: 0, plain: 1, worker: 2, dual: 3} {
+		offset := pm2.symOff + 4 + 12*uint32(sym) + 8
+		if got := binary.LittleEndian.Uint32(pm2.raw[offset:]); got != want {
+			t.Errorf("symbol flags for %s = %b, want %b", pm2.symbolName(sym), got, want)
+		}
 	}
 	edges := pm2.ordinaryEdges(fn)
 	if len(edges) != 1 || edges[0] != dep {

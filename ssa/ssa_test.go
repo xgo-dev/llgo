@@ -1416,7 +1416,7 @@ func TestRecordTypeChildren(t *testing.T) {
 	prog.TypeSizes(types.SizesFor("gc", runtime.GOARCH))
 	disabledPkg := prog.NewPackage("pkg", "pkg/disabled")
 	(&aBuilder{Prog: prog, Pkg: disabledPkg}).recordTypeChildren("pkg.disabled", types.Typ[types.Int])
-	if disabledPkg.metaBuilder != nil {
+	if disabledPkg.MetaBuilder != nil {
 		t.Fatal("metadata builder should remain disabled")
 	}
 
@@ -1467,7 +1467,7 @@ func TestRecordTypeChildren(t *testing.T) {
 	b.recordTypeChildren("pkg.namedFloat", types.NewNamed(types.NewTypeName(token.NoPos, pkgTypes, "Number", nil), types.Typ[types.Float64], nil))
 	b.recordTypeChildren("pkg.interface", interfaceType)
 
-	pm, err := pkg.metaBuilder.Build()
+	pm, err := pkg.MetaBuilder.Build()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1561,7 +1561,7 @@ func TestRecordMethodSlots(t *testing.T) {
 	b.abiType(named)
 	b.Return()
 
-	pm, err := pkg.metaBuilder.Build()
+	pm, err := pkg.MetaBuilder.Build()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1592,7 +1592,7 @@ func TestRecordReflectMethodDemands(t *testing.T) {
 	pkg.RecordReflectMethodByName("pkg.named", "Keep")
 	pkg.MarkReflectMethod("pkg.dynamic")
 
-	pm, err := pkg.metaBuilder.Build()
+	pm, err := pkg.MetaBuilder.Build()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1704,7 +1704,7 @@ func TestRecordUseIface(t *testing.T) {
 	b.recordUseIface(prog.Any())
 	b.Return()
 
-	pm, err := pkg.metaBuilder.Build()
+	pm, err := pkg.MetaBuilder.Build()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -2290,7 +2290,10 @@ func TestIfaceMethodClosureCallIR(t *testing.T) {
 	if err := pkg.FinishMetaCollection(); err != nil {
 		t.Fatal(err)
 	}
-	pm := pkg.Meta
+	pm, err := pkg.MetaBuilder.Build()
+	if err != nil {
+		t.Fatal(err)
+	}
 	defer pm.Close()
 	const wantMeta = `[OrdinaryEdges]
 caller:

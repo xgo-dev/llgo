@@ -528,7 +528,7 @@ func (c *Config) deadcodeDropEnabled() bool {
 }
 
 func (c *Config) packageMetaEnabled() bool {
-	return c.CollectPackageMeta || c.deadcodeDropEnabled()
+	return c.CollectPackageMeta || c.deadcodeDropEnabled() || coroEnabled(c.Tags)
 }
 
 func (c *Config) parallelism() int {
@@ -737,7 +737,7 @@ func buildInvocation(inv Invocation, plan *initialBuildPlan) (result []Package, 
 		LLVMTarget:           export.LLVMTarget,
 		WasmProfile:          string(export.WasmProfile),
 		WasmProvider:         string(export.WasmProvider),
-		CoroDeferBlocks:      conf.Goarch != "wasm" && slices.Contains(splitSourcePatchBuildTags(conf.Tags), "coro"),
+		CoroDeferBlocks:      conf.Goarch != "wasm" && coroEnabled(conf.Tags),
 		OptLevel:             conf.OptLevel,
 		SaturatingFloatToInt: conf.SaturatingFloatToInt,
 	}
@@ -2409,6 +2409,13 @@ func publishPackageArchive(ctx *context, task *packageBuildTask, verbose bool) e
 	if aPkg.CacheHit {
 		return nil
 	}
+	if pkg := aPkg.LPkg; pkg != nil && pkg.MetaBuilder != nil {
+		pm, err := pkg.MetaBuilder.Build()
+		if err != nil {
+			return fmt.Errorf("build package metadata for %s: %w", aPkg.PkgPath, err)
+		}
+		pkg.Meta, aPkg.Meta = pm, pm
+	}
 	if err := normalizeToArchive(ctx, aPkg, verbose); err != nil {
 		return err
 	}
@@ -3695,9 +3702,6 @@ func preparePackageModule(ctx *context, aPkg *aPackage, verbose bool) ([]string,
 	}
 
 	aPkg.LPkg = ret
-	if !aPkg.CacheHit {
-		aPkg.Meta = ret.Meta
-	}
 	if hook := ctx.buildConf.ModuleHook; hook != nil {
 		hook(aPkg)
 	}
@@ -3727,11 +3731,31 @@ func lowerMainCExportAggregates(prog llssa.Program, mod gllvm.Module, exports []
 	return true
 }
 
-func transformCoroutines(tags string, mod gllvm.Module) error {
-	if slices.Contains(splitSourcePatchBuildTags(tags), "coro") {
-		return coro.Transform(mod)
+func coroEnabled(tags string) bool {
+	return slices.Contains(splitSourcePatchBuildTags(tags), "coro")
+}
+
+func transformCoroutines(tags string, mod gllvm.Module, builder *meta.Builder) error {
+	if !coroEnabled(tags) {
+		return nil
 	}
-	return nil
+	c := coro.New()
+	c.Collect(mod)
+	c.Mark()
+	if builder != nil {
+		// Symbol IDs follow IR order, including a declaration first reached
+		// after CABI lowering. Map iteration would make the file unstable.
+		for fn := mod.FirstFunction(); !fn.IsNil(); fn = gllvm.NextFunction(fn) {
+			call := c.Calls[fn]
+			if call == 0 {
+				continue
+			}
+			if name := fn.Name(); name != "" {
+				builder.SetCall(builder.Sym(name), uint8(call))
+			}
+		}
+	}
+	return c.Transform()
 }
 
 func lowerMainCExportModule(ctx *context, pkg llssa.Package, exports []cExport) (bool, error) {
@@ -3740,7 +3764,7 @@ func lowerMainCExportModule(ctx *context, pkg llssa.Package, exports []cExport) 
 		return false, nil
 	}
 	ctx.cTransformer.LowerGoABI(pkg.Path(), mod)
-	if err := transformCoroutines(ctx.buildConf.Tags, mod); err != nil {
+	if err := transformCoroutines(ctx.buildConf.Tags, mod, nil); err != nil {
 		return false, fmt.Errorf("%s: %w", pkg.Path(), err)
 	}
 	// C ABI lowering can introduce 4-64 KiB aggregate snapshots in export
@@ -3843,7 +3867,7 @@ func compilePackageModule(ctx *context, aPkg *aPackage, externs []string, verbos
 	}
 	ctx.cTransformer.LowerGoABI(ret.Path(), ret.Module())
 	ctx.cTransformer.SetSkipFuncs(nil)
-	if err := transformCoroutines(ctx.buildConf.Tags, ret.Module()); err != nil {
+	if err := transformCoroutines(ctx.buildConf.Tags, ret.Module(), ret.MetaBuilder); err != nil {
 		return fmt.Errorf("%s: %w", pkgPath, err)
 	}
 	if err := ret.SpecializeSIMD(); err != nil {

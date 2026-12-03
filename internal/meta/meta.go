@@ -58,7 +58,7 @@ const headerSize = 4 + 4 + numSections*4
 //
 //	Symbols
 //	  nsyms
-//	  records[nsyms]: {nameOff, nameLen, reserved}                    // 12 bytes
+//	  records[nsyms]: {nameOff, nameLen, flags}                       // 12 bytes
 //
 //	OrdinaryEdges: CSR<Symbol>
 //	  nsyms
@@ -88,7 +88,8 @@ const headerSize = 4 + 4 + numSections*4
 // Every CSR offsets entry is a record index into that section's data array,
 // not a byte offset. Each CSR nsyms must equal Symbols.nsyms. Every nameOff is
 // relative to the start of StringTable; nameLen excludes alignment padding.
-// The Symbols reserved field is written as zero and ignored when reading.
+// The low two bits of symbol flags record ordinary (1) and coroutine (2)
+// reachability. Earlier writers left this word zero. Other bits are reserved.
 // Section sizes are derived from adjacent header offsets, and InterfaceInfo
 // extends to the end of the file. Every section starts on a 4-byte boundary.
 type PackageMeta struct {
