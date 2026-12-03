@@ -40,8 +40,9 @@ jobs:
     # Native PCLN integration can relink each fixture; retain room for the
     # serial coverage suites and their upload on a cold Linux cache.
     # macOS and Windows have hit the 90-minute limit late in the job.
-    # Allow additional time for symbol checks, uploads, and cleanup.
-    timeout-minutes: ${{ (matrix.os == 'macos-latest' || matrix.windows_abi != '') && 120 || 90 }}
+    # Linux also downloads the cross toolchains for the emulated AES tests.
+    # Leave room for a cold package mirror after the coverage suites.
+    timeout-minutes: ${{ matrix.os == 'ubuntu-latest' && 150 || 120 }}
     strategy:
       fail-fast: false
       matrix:
