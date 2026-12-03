@@ -579,9 +579,50 @@ func TestHybridGCPacerParityWithGo(t *testing.T) {
 	driverBin := buildCPacerDriver(t)
 
 	type cycleResult struct {
+		heapLive      uint64
+		heapTrigger   uint64
 		heapPeak      uint64
 		heapGoal      uint64
 		gcUtilization float64
+	}
+	type goldenPoint struct {
+		cycle   int
+		live    uint64
+		trigger uint64
+		peak    uint64
+		goal    uint64
+	}
+	// Reference trajectories captured directly from upstream Go 1.27.3
+	// (`go test -v runtime -run '^TestGcPacer/(Steady|MaintainMemoryLimitNoGCPercent)$'`).
+	go127SteadyGolden := []goldenPoint{
+		{1, 0, 3997696, 4026999, 4194304},
+		{2, 291447, 4011349, 4063884, 4194304},
+		{5, 1771807, 4034497, 4298201, 4194304},
+		{6, 2950370, 5677996, 6093215, 5941700},
+		{10, 13221879, 25315515, 26776027, 26484718},
+		{13, 20886436, 39968950, 41813831, 41813832},
+		{16, 20886438, 39968953, 41813835, 41813836},
+	}
+	go127MemLimitGolden := []goldenPoint{
+		{1, 0, 516570481, 516599784, 520764785},
+		{8, 54910575, 515920438, 524798437, 520764785},
+		{12, 335544378, 491180683, 525694806, 520764785},
+		{13, 391467783, 486250662, 520764784, 520764785},
+		{16, 391467782, 486250662, 520764784, 520764785},
+	}
+	assertMatchesGolden := func(t *testing.T, c []cycleResult, golden []goldenPoint) {
+		t.Helper()
+		n := len(c)
+		for _, g := range golden {
+			if g.cycle != n {
+				continue
+			}
+			got := c[n-1]
+			if got.heapLive != g.live || got.heapTrigger != g.trigger || got.heapPeak != g.peak || got.heapGoal != g.goal {
+				t.Errorf("cycle %d diverged from Go 1.27.3 golden trace: got %d->%d->%d (goal %d), want %d->%d->%d (goal %d)",
+					n, got.heapLive, got.heapTrigger, got.heapPeak, got.heapGoal, g.live, g.trigger, g.peak, g.goal)
+			}
+		}
 	}
 	goalRatio := func(r cycleResult) float64 {
 		return float64(r.heapPeak) / float64(r.heapGoal)
@@ -636,6 +677,7 @@ func TestHybridGCPacerParityWithGo(t *testing.T) {
 			stackBytes:    pacerConst(8192),
 			length:        50,
 			checker: func(t *testing.T, c []cycleResult) {
+				assertMatchesGolden(t, c, go127SteadyGolden)
 				if n := len(c); n >= 25 {
 					assertInEps(t, "GC utilization", c[n-1].gcUtilization, goRefGoalUtil, 0.005)
 					assertInEps(t, "GC utilization delta", c[n-1].gcUtilization, c[n-2].gcUtilization, 0.005)
@@ -812,6 +854,7 @@ func TestHybridGCPacerParityWithGo(t *testing.T) {
 			stackBytes:    pacerConst(8192),
 			length:        50,
 			checker: func(t *testing.T, c []cycleResult) {
+				assertMatchesGolden(t, c, go127MemLimitGolden)
 				n := len(c)
 				if want := applyMemLimitHeadroom(512 << 20); c[n-1].heapGoal != want {
 					t.Errorf("heapGoal=%d want %d", c[n-1].heapGoal, want)
@@ -925,6 +968,8 @@ func TestHybridGCPacerParityWithGo(t *testing.T) {
 				}
 
 				res := cycleResult{
+					heapLive:      st.heapMarked,
+					heapTrigger:   st.triggered,
 					heapPeak:      st.heapLive,
 					heapGoal:      st.goal,
 					gcUtilization: float64(assistTime)/(float64(gcDuration)*float64(sc.nCores)) + goRefBGUtil,
@@ -1028,4 +1073,26 @@ func TestHybridGCPacerEdgeCases(t *testing.T) {
 			t.Fatalf("expected finite positive consMark under oversubscription, got %v", st.consMark)
 		}
 	})
+}
+
+func TestHybridGCPacerRuntimeWiring(t *testing.T) {
+	if !isHybridGCSupportedTarget(runtime.GOOS, runtime.GOARCH) {
+		t.Skip("requires a supported native HybridGC target")
+	}
+	binary := filepath.Join(t.TempDir(), "pacer-runtime")
+	args := []string{
+		"-O2", "-std=c11", "-pthread",
+		"-I../../runtime/internal/clite/hybridgc/_wrap",
+		"testdata/hybridgc/pacer_runtime.c",
+		"-o", binary,
+	}
+	if runtime.GOOS == "linux" {
+		args = append(args, "-ldl", "-lm")
+	}
+	if output, err := exec.CommandContext(t.Context(), "clang", args...).CombinedOutput(); err != nil {
+		t.Fatalf("build pacer runtime wiring test: %v\n%s", err, output)
+	}
+	if output, err := exec.CommandContext(t.Context(), binary).CombinedOutput(); err != nil {
+		t.Fatalf("run pacer runtime wiring test: %v\n%s", err, output)
+	}
 }
