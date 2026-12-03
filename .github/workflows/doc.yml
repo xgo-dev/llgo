@@ -27,7 +27,8 @@ jobs:
   remote_install:
     if: needs.prepare.outputs.run_code_ci == 'true'
     needs: prepare
-    timeout-minutes: 30
+    # Linux installs and runs LLGo in fresh APT and YUM containers.
+    timeout-minutes: ${{ matrix.os == 'ubuntu-latest' && 60 || 30 }}
     strategy:
       matrix:
         os:

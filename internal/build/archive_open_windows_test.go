@@ -146,3 +146,24 @@ func TestOpenPCLNArchiveMissing(t *testing.T) {
 		t.Fatalf("missing archive: %v", err)
 	}
 }
+
+func TestCopyCacheArchiveKeepsPublishedFileOnSharingConflict(t *testing.T) {
+	dst, release := lockPCLNTestArchive(t)
+	src := filepath.Join(t.TempDir(), "replacement.a")
+	if err := os.WriteFile(src, []byte("replacement archive"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	err := copyCacheArchive(src, dst)
+	if releaseErr := release(); releaseErr != nil {
+		t.Fatal(releaseErr)
+	}
+	if err == nil {
+		t.Fatal("cache publisher replaced an exclusively locked archive")
+	}
+	for path, want := range map[string]string{src: "replacement archive", dst: "archive contents"} {
+		got, err := os.ReadFile(path)
+		if err != nil || string(got) != want {
+			t.Fatalf("read %s = %q, %v, want %q", path, got, err, want)
+		}
+	}
+}
