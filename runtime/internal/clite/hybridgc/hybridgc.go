@@ -44,6 +44,12 @@ func Init()
 //go:linkname SetGCPercent C.llgo_hgc_set_gc_percent
 func SetGCPercent(percent int32) int32
 
+//go:linkname SetMemoryLimit C.llgo_hgc_set_memory_limit
+func SetMemoryLimit(limit int64) int64
+
+//go:linkname FreeOSMemory C.llgo_hgc_free_os_memory
+func FreeOSMemory()
+
 //go:linkname Malloc C.llgo_hgc_malloc
 func Malloc(size uintptr) c.Pointer
 

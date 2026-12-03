@@ -149,6 +149,8 @@ void hgc_get_stats(HGCStats *out);
 /* LLGo runtime ABI entry points (auto-initializing, thread-safe). */
 void llgo_hgc_init(void);
 int32_t llgo_hgc_set_gc_percent(int32_t percent);
+int64_t llgo_hgc_set_memory_limit(int64_t limit);
+void llgo_hgc_free_os_memory(void);
 
 void *llgo_hgc_malloc(size_t size);
 void *llgo_hgc_malloc_typed(size_t size, size_t ptr_bytes);

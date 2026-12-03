@@ -240,6 +240,7 @@ typedef struct Span {
     uint8_t scavenged;
     _Atomic uint8_t has_specials;
     _Atomic uint32_t sweep_gen;
+    uint64_t scavenged_bytes;
 
     /* Two slot bitmaps swapped lazily at sweep time (max 1024 objs/span = 16 u64s) */
     uint64_t bitmap_a[16];
@@ -456,6 +457,7 @@ static struct {
     Span *special_spans;
     uint64_t heap_sys_bytes;
     uint64_t heap_inuse_bytes;
+    uint64_t free_unscavenged_bytes;
     _Atomic uint64_t sweep_reclaimed_bytes;
 
     /* Threads & STW coordination */
@@ -481,6 +483,10 @@ static struct {
     _Atomic uint32_t gc_running;
     _Atomic uint32_t gc_requested;
     _Atomic uint32_t gc_explicit;
+    uint64_t free_os_mem_req_seq;
+    uint64_t free_os_mem_done_seq;
+    uint32_t scavenge_requested;
+    uint64_t scavenge_target_keep;
     _Atomic uint32_t coord_shutdown;
     _Atomic uint32_t gc_shutdown;
 
@@ -1220,7 +1226,8 @@ static inline bool resolve_interior(uintptr_t addr, Span **out_span, uint32_t *o
     if (addr < s->start) {
         return false;
     }
-    uintptr_t span_end = s->start + (uintptr_t)s->npages * PAGE_SIZE;
+    uint32_t npages = __atomic_load_n(&s->npages, __ATOMIC_RELAXED);
+    uintptr_t span_end = s->start + (uintptr_t)npages * PAGE_SIZE;
     if (addr >= span_end) {
         return false;
     }
@@ -1958,28 +1965,137 @@ static void init_span_ptr_bits(Span *s, bool noscan) {
     }
 }
 
-static Span *pop_free_span_locked(uint32_t npages) {
+static inline uint64_t span_os_scavenge_range(uintptr_t start, uint32_t npages, size_t os_ps,
+                                              uintptr_t *out_lo, uintptr_t *out_hi) {
+    uintptr_t lo = (start + os_ps - 1u) & ~(os_ps - 1u);
+    uintptr_t hi = (start + (uintptr_t)npages * PAGE_SIZE) & ~(os_ps - 1u);
+    if (out_lo) {
+        *out_lo = lo;
+    }
+    if (out_hi) {
+        *out_hi = hi;
+    }
+    return (hi > lo) ? (uint64_t)(hi - lo) : 0ULL;
+}
+
+static inline uint64_t span_unscavenged_bytes(const Span *s) {
+    uint64_t total = (uint64_t)s->npages * PAGE_SIZE;
+    return (total > s->scavenged_bytes) ? (total - s->scavenged_bytes) : 0ULL;
+}
+
+static inline void unscavenge_span_os(uintptr_t start, uint32_t npages) {
+#if defined(__APPLE__) && defined(MADV_FREE_REUSE)
+    size_t os_ps = hgc_os_page_size();
+    /* Round outward to OS page boundaries so straddling OS pages (e.g., an 8 KiB
+     * span split from a scavenged 16 KiB OS page) are marked reusable->in-use. */
+    uintptr_t lo = start & ~(os_ps - 1u);
+    uintptr_t hi = (start + (uintptr_t)npages * PAGE_SIZE + os_ps - 1u) & ~(os_ps - 1u);
+    if (hi > lo) {
+        (void)madvise((void *)lo, hi - lo, MADV_FREE_REUSE);
+    }
+#else
+    (void)start;
+    (void)npages;
+#endif
+}
+
+static Span *split_free_span_locked(SpanList lists[16], Span *big, uint32_t npages,
+                                    bool is_unscavenged) {
+    Span *tail = (Span *)calloc(1, sizeof(Span));
+    if (!tail) {
+        span_list_push_front(&lists[free_bucket(big->npages)], big);
+        return NULL;
+    }
+    pthread_mutex_init(&tail->special_mu, NULL);
+    uint64_t old_unscav = span_unscavenged_bytes(big);
+    uint32_t rem = big->npages - npages;
+    tail->start = big->start + (uintptr_t)rem * PAGE_SIZE;
+    tail->npages = npages;
+    tail->scavenged = is_unscavenged ? 0 : 1;
+    tail->scavenged_bytes = 0;
+    tail->alloc_bits = tail->bitmap_a;
+    tail->mark_bits = (_Atomic uint64_t *)tail->bitmap_b;
+    __atomic_store_n(&tail->state, SPAN_FREE, __ATOMIC_RELEASE);
+    tail->all_next = g_gc.all_spans;
+    g_gc.all_spans = tail;
+    register_span_in_arena(tail);
+
+    __atomic_store_n(&big->npages, rem, __ATOMIC_RELEASE);
+    if (is_unscavenged) {
+        big->scavenged = 0;
+        big->scavenged_bytes = 0;
+        span_list_push_front(&g_gc.free_spans[free_bucket(rem)], big);
+    } else {
+        size_t os_ps = hgc_os_page_size();
+        uint64_t new_scav = span_os_scavenge_range(big->start, rem, os_ps, NULL, NULL);
+        if (new_scav > big->scavenged_bytes) {
+            new_scav = big->scavenged_bytes;
+        }
+        big->scavenged_bytes = new_scav;
+        if (new_scav > 0) {
+            big->scavenged = 1;
+            span_list_push_front(&g_gc.scavenged_spans[free_bucket(rem)], big);
+        } else {
+            big->scavenged = 0;
+            span_list_push_front(&g_gc.free_spans[free_bucket(rem)], big);
+        }
+    }
+    uint64_t new_unscav = span_unscavenged_bytes(big);
+    if (g_gc.free_unscavenged_bytes >= old_unscav) {
+        g_gc.free_unscavenged_bytes = g_gc.free_unscavenged_bytes - old_unscav + new_unscav;
+    } else {
+        g_gc.free_unscavenged_bytes = new_unscav;
+    }
+    return tail;
+}
+
+static Span *pop_from_span_lists_locked(SpanList lists[16], uint32_t npages, bool is_unscavenged) {
     uint32_t b = free_bucket(npages);
     if (b != 0) {
-        Span *s = span_list_pop(&g_gc.free_spans[b]);
-        if (!s) {
-            s = span_list_pop(&g_gc.scavenged_spans[b]);
+        Span *s = span_list_pop(&lists[b]);
+        if (s) {
+            uint64_t take = span_unscavenged_bytes(s);
+            g_gc.free_unscavenged_bytes =
+                (g_gc.free_unscavenged_bytes >= take) ? (g_gc.free_unscavenged_bytes - take) : 0;
+            return s;
         }
-        return s;
-    }
-    for (Span *cur = g_gc.free_spans[0].head; cur; cur = cur->next) {
-        if (cur->npages == npages) {
-            span_list_remove(&g_gc.free_spans[0], cur);
-            return cur;
+    } else {
+        for (Span *cur = lists[0].head; cur; cur = cur->next) {
+            if (cur->npages == npages) {
+                span_list_remove(&lists[0], cur);
+                uint64_t take = span_unscavenged_bytes(cur);
+                g_gc.free_unscavenged_bytes =
+                    (g_gc.free_unscavenged_bytes >= take) ? (g_gc.free_unscavenged_bytes - take) : 0;
+                return cur;
+            }
         }
     }
-    for (Span *cur = g_gc.scavenged_spans[0].head; cur; cur = cur->next) {
-        if (cur->npages == npages) {
-            span_list_remove(&g_gc.scavenged_spans[0], cur);
-            return cur;
+
+    /* Split a larger free span so cross-size-class reuse recycles freed arena
+     * memory instead of growing new virtual/physical pages. */
+    if (b != 0) {
+        for (uint32_t cand_b = b + 1u; cand_b < 16u; cand_b++) {
+            Span *big = span_list_pop(&lists[cand_b]);
+            if (big) {
+                return split_free_span_locked(lists, big, npages, is_unscavenged);
+            }
+        }
+    }
+    for (Span *cur = lists[0].head; cur; cur = cur->next) {
+        if (cur->npages > npages) {
+            span_list_remove(&lists[0], cur);
+            return split_free_span_locked(lists, cur, npages, is_unscavenged);
         }
     }
     return NULL;
+}
+
+static Span *pop_free_span_locked(uint32_t npages) {
+    Span *s = pop_from_span_lists_locked(g_gc.free_spans, npages, true);
+    if (s) {
+        return s;
+    }
+    return pop_from_span_lists_locked(g_gc.scavenged_spans, npages, false);
 }
 
 static Span *alloc_large_span_unlinked(uint32_t npages, uint8_t span_class, size_t elem_size) {
@@ -2007,7 +2123,9 @@ static Span *alloc_large_span_unlinked(uint32_t npages, uint8_t span_class, size
         register_span_in_arena(s);
     }
 
+    bool was_scavenged = (s->scavenged != 0);
     s->scavenged = 0;
+    s->scavenged_bytes = 0;
     s->span_class = span_class;
     s->elem_size = elem_size;
     s->nelems = 1u;
@@ -2021,6 +2139,9 @@ static Span *alloc_large_span_unlinked(uint32_t npages, uint8_t span_class, size
     init_span_ptr_bits(s, (span_class & 1u) != 0);
     __atomic_store_n(&s->state, SPAN_FREE, __ATOMIC_RELEASE);
     pthread_mutex_unlock(&g_gc.heap_mu);
+    if (was_scavenged) {
+        unscavenge_span_os(s->start, s->npages);
+    }
     return s;
 }
 
@@ -2050,7 +2171,9 @@ static Span *alloc_span_from_heap(uint32_t npages, uint8_t span_class, size_t el
         g_gc.all_spans = s;
     }
 
+    bool was_scavenged = (s->scavenged != 0);
     s->scavenged = 0;
+    s->scavenged_bytes = 0;
     s->span_class = span_class;
     s->elem_size = elem_size;
     if ((span_class >> 1) == 0) {
@@ -2091,6 +2214,9 @@ static Span *alloc_span_from_heap(uint32_t npages, uint8_t span_class, size_t el
         g_gc.large_inuse = s;
     }
     pthread_mutex_unlock(&g_gc.heap_mu);
+    if (was_scavenged) {
+        unscavenge_span_os(s->start, s->npages);
+    }
     return s;
 }
 
@@ -2101,7 +2227,9 @@ static void free_span_to_heap_locked(Span *s) {
     __atomic_store_n(&s->state, SPAN_FREE, __ATOMIC_RELEASE);
     g_gc.heap_inuse_bytes -= span_inuse_bytes(s);
     s->scavenged = 0;
+    s->scavenged_bytes = 0;
     s->free_gen = atomic_load_explicit(&g_gc.num_gc, memory_order_relaxed);
+    g_gc.free_unscavenged_bytes += (uint64_t)s->npages * PAGE_SIZE;
     span_list_push_front(&g_gc.free_spans[free_bucket(s->npages)], s);
 }
 
@@ -2362,7 +2490,7 @@ static void publish_pacer_targets_locked(void) {
 }
 
 static void trigger_gc_async(void) {
-    if (__atomic_load_n(&g_gc.cfg.gogc, __ATOMIC_RELAXED) < 0) {
+    if (atomic_load_explicit(&g_gc.trigger_gc_bytes, memory_order_relaxed) == UINT64_MAX) {
         return;
     }
     if (atomic_load_explicit(&g_gc.gc_running, memory_order_relaxed)) {
@@ -2839,6 +2967,7 @@ static Span *alloc_large_span_cached(HGCThread *th, uint32_t npages, size_t elem
         }
         if (got) {
             Span *batch[8];
+            bool was_scav[8];
             uint32_t bn = 0;
             batch[bn++] = got;
             while (bn < 8 && th->page_cache.large_count + bn - 1 < PAGE_CACHE_SLOTS) {
@@ -2848,7 +2977,9 @@ static Span *alloc_large_span_cached(HGCThread *th, uint32_t npages, size_t elem
             }
             for (uint32_t k = 0; k < bn; k++) {
                 Span *s = batch[k];
+                was_scav[k] = (s->scavenged != 0);
                 s->scavenged = 0;
+                s->scavenged_bytes = 0;
                 s->span_class = span_class;
                 s->elem_size = elem_size;
                 s->nelems = 1;
@@ -2875,6 +3006,11 @@ static Span *alloc_large_span_cached(HGCThread *th, uint32_t npages, size_t elem
                 }
             }
             pthread_mutex_unlock(&g_gc.heap_mu);
+            for (uint32_t k = 0; k < bn; k++) {
+                if (was_scav[k]) {
+                    unscavenge_span_os(batch[k]->start, batch[k]->npages);
+                }
+            }
             return got;
         }
         pthread_mutex_unlock(&g_gc.heap_mu);
@@ -4738,10 +4874,149 @@ static void scan_c_and_runtime_roots(WorkBuf **gcw, bool in_stw) {
 }
 
 /* --------------------------------------------------------------------------
+ * Free-Span Scavenger & Pacer Memory Accounting
+ * -------------------------------------------------------------------------- */
+
+static void scavenge_free_spans(uint64_t headroom, uint32_t min_age) {
+    uint32_t cur_gc = atomic_load_explicit(&g_gc.num_gc, memory_order_relaxed);
+    size_t os_ps = hgc_os_page_size();
+    pthread_mutex_lock(&g_gc.heap_mu);
+    uint64_t total_unscav = g_gc.free_unscavenged_bytes;
+    uint64_t total_releasable = 0;
+    for (uint32_t b = 0; b < 16u; b++) {
+        for (Span *fs = g_gc.free_spans[b].tail; fs; fs = fs->prev) {
+            if (min_age > 0 && (uint32_t)(cur_gc - fs->free_gen) < min_age) {
+                break;
+            }
+            total_releasable += span_os_scavenge_range(fs->start, fs->npages, os_ps, NULL, NULL);
+        }
+    }
+    pthread_mutex_unlock(&g_gc.heap_mu);
+    if (total_unscav <= headroom || total_releasable == 0) {
+        return;
+    }
+    uint64_t to_release = total_unscav - headroom;
+    if (to_release > total_releasable) {
+        to_release = total_releasable;
+    }
+    static const uint32_t order[16] = {0, 15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1};
+    for (int oi = 0; oi < 16 && to_release > 0; oi++) {
+        uint32_t b = order[oi];
+        if (b != 0 && (size_t)b * PAGE_SIZE < os_ps) {
+            continue;
+        }
+        while (to_release > 0) {
+            Span *batch[64];
+            uint64_t batch_released[64];
+            int nbatch = 0;
+            uint64_t batch_goal = to_release;
+            pthread_mutex_lock(&g_gc.heap_mu);
+            Span *fs = g_gc.free_spans[b].tail;
+            while (fs && nbatch < 64 && batch_goal > 0) {
+                Span *prev = fs->prev;
+                if (min_age > 0 && (uint32_t)(cur_gc - fs->free_gen) < min_age) {
+                    break;
+                }
+                uint64_t rel = span_os_scavenge_range(fs->start, fs->npages, os_ps, NULL, NULL);
+                if (rel == 0) {
+                    fs = prev;
+                    continue;
+                }
+                span_list_remove(&g_gc.free_spans[b], fs);
+                batch[nbatch] = fs;
+                batch_released[nbatch] = 0;
+                nbatch++;
+                batch_goal = (rel >= batch_goal) ? 0 : (batch_goal - rel);
+                fs = prev;
+            }
+            pthread_mutex_unlock(&g_gc.heap_mu);
+            if (nbatch == 0) {
+                break;
+            }
+            bool any_failed = false;
+            for (int bi = 0; bi < nbatch; bi++) {
+                Span *cand = batch[bi];
+                uintptr_t lo = 0, hi = 0;
+                uint64_t rel = span_os_scavenge_range(cand->start, cand->npages, os_ps, &lo, &hi);
+                if (rel == 0) {
+                    any_failed = true;
+                    continue;
+                }
+                bool ok = false;
+#if defined(__APPLE__)
+#if defined(MADV_FREE_REUSABLE)
+                if (madvise((void *)lo, hi - lo, MADV_FREE_REUSABLE) == 0 ||
+                    madvise((void *)lo, hi - lo, MADV_FREE) == 0) {
+                    ok = true;
+                }
+#else
+                if (madvise((void *)lo, hi - lo, MADV_FREE) == 0) {
+                    ok = true;
+                }
+#endif
+#elif defined(__linux__)
+                if (madvise((void *)lo, hi - lo, MADV_DONTNEED) == 0) {
+                    ok = true;
+                }
+#endif
+                if (ok) {
+                    batch_released[bi] = rel;
+                    to_release = (rel >= to_release) ? 0 : (to_release - rel);
+                    atomic_fetch_add_explicit(&g_gc.scavenged_bytes, rel, memory_order_relaxed);
+                } else {
+                    any_failed = true;
+                }
+            }
+            pthread_mutex_lock(&g_gc.heap_mu);
+            for (int bi = 0; bi < nbatch; bi++) {
+                Span *cand = batch[bi];
+                uint64_t rel = batch_released[bi];
+                if (rel > 0) {
+                    cand->scavenged = 1;
+                    cand->scavenged_bytes = rel;
+                    g_gc.free_unscavenged_bytes =
+                        (g_gc.free_unscavenged_bytes >= rel) ? (g_gc.free_unscavenged_bytes - rel) : 0;
+                    span_list_push_back(&g_gc.scavenged_spans[b], cand);
+                } else {
+                    cand->scavenged = 0;
+                    cand->scavenged_bytes = 0;
+                    span_list_push_front(&g_gc.free_spans[b], cand);
+                }
+            }
+            pthread_mutex_unlock(&g_gc.heap_mu);
+            if (any_failed) {
+                break;
+            }
+        }
+    }
+}
+
+static void refresh_pacer_memory_accounting(uint64_t live_override) {
+    pthread_mutex_lock(&g_gc.heap_mu);
+    uint64_t inuse = g_gc.heap_inuse_bytes;
+    uint64_t free_unscav = g_gc.free_unscavenged_bytes;
+    pthread_mutex_unlock(&g_gc.heap_mu);
+
+    uint64_t heap_alloc = live_override > 0 ? live_override : inuse;
+    if (inuse < heap_alloc) {
+        inuse = heap_alloc;
+    }
+    uint64_t mapped_ready = inuse + free_unscav;
+
+    pthread_mutex_lock(&g_gc.pacer_mu);
+    g_gc.pacer.heap_alloc = heap_alloc;
+    g_gc.pacer.heap_free = free_unscav;
+    g_gc.pacer.mapped_ready = mapped_ready;
+    hgc_pacer_commit(&g_gc.pacer, true);
+    publish_pacer_targets_locked();
+    pthread_mutex_unlock(&g_gc.pacer_mu);
+}
+
+/* --------------------------------------------------------------------------
  * Full Concurrent GC Cycle (Unified STOPWORLD_BEGIN -> STARTWORLD_END Timing)
  * -------------------------------------------------------------------------- */
 
-static void run_gc_cycle(void) {
+static void run_gc_cycle(bool force_scavenge_all, uint64_t pending_scavenge_keep) {
     /* 0. Ensure previous cycle's background sweep is complete and WorkBuf pool is warm */
     uint64_t t_pre_sweep = now_ns();
     sweep_all_remaining();
@@ -5087,7 +5362,9 @@ static void run_gc_cycle(void) {
                 s->prev = s->next = NULL;
                 g_gc.heap_inuse_bytes -= span_inuse_bytes(s);
                 s->scavenged = 0;
+                s->scavenged_bytes = 0;
                 s->free_gen = atomic_load_explicit(&g_gc.num_gc, memory_order_relaxed);
+                g_gc.free_unscavenged_bytes += (uint64_t)s->npages * PAGE_SIZE;
                 span_list_push_front(&g_gc.free_spans[free_bucket(s->npages)], s);
             }
             th->page_cache.large_count = 0;
@@ -5168,73 +5445,46 @@ static void run_gc_cycle(void) {
     sweep_all_remaining();
     g_gc.bg_sweep_total_ns += now_ns() - t_bg_sweep;
 
-    /* Advise excess idle free spans (unused for >= 2 GC cycles) back to the OS
-     * outside STW & heap_mu so hot steady-state spans never suffer madvise/fault
-     * thrashing while burst allocations return physical RAM once idle. */
-    uint32_t cur_gc = atomic_load_explicit(&g_gc.num_gc, memory_order_relaxed);
-    uint64_t headroom = live / 2u;
+    /* Scavenge excess free spans outside STW on the coordinator thread.
+     * Retain headroom of max(live/4, 4 MiB) with a 1-cycle cooldown in normal
+     * mode, tighten headroom immediately when a GOMEMLIMIT soft memory limit is
+     * approached, and scavenge all eligible OS pages on FreeOSMemory requests. */
+    uint64_t headroom = live / 4u;
     if (headroom < (4u << 20)) {
         headroom = (4u << 20);
     }
-    size_t os_ps = hgc_os_page_size();
-    pthread_mutex_lock(&g_gc.heap_mu);
-    uint64_t total_eligible = 0;
-    for (uint32_t b = 0; b < 16u; b++) {
-        for (Span *fs = g_gc.free_spans[b].tail; fs; fs = fs->prev) {
-            if ((uint32_t)(cur_gc - fs->free_gen) < 2u) {
-                break;
-            }
-            total_eligible += (uint64_t)fs->npages * PAGE_SIZE;
+    uint32_t min_age = 1u;
+
+    if (force_scavenge_all) {
+        headroom = 0u;
+        min_age = 0u;
+    } else {
+        if (pending_scavenge_keep < headroom) {
+            headroom = pending_scavenge_keep;
+            min_age = 0u;
         }
-    }
-    pthread_mutex_unlock(&g_gc.heap_mu);
-    if (total_eligible > headroom) {
-        uint64_t to_release = total_eligible - headroom;
-        static const uint32_t order[16] = {0, 15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1};
-        for (int oi = 0; oi < 16 && to_release > 0; oi++) {
-            uint32_t b = order[oi];
-            while (to_release > 0) {
-                Span *batch[64];
-                int nbatch = 0;
-                pthread_mutex_lock(&g_gc.heap_mu);
-                while (nbatch < 64 && to_release > 0) {
-                    Span *fs = g_gc.free_spans[b].tail;
-                    if (!fs || (uint32_t)(cur_gc - fs->free_gen) < 2u) {
-                        break;
-                    }
-                    span_list_remove(&g_gc.free_spans[b], fs);
-                    batch[nbatch++] = fs;
-                    uint64_t sz = (uint64_t)fs->npages * PAGE_SIZE;
-                    to_release = (sz >= to_release) ? 0 : (to_release - sz);
+        pthread_mutex_lock(&g_gc.pacer_mu);
+        int64_t mem_limit = g_gc.pacer.memory_limit;
+        pthread_mutex_unlock(&g_gc.pacer_mu);
+
+        if (mem_limit != INT64_MAX && mem_limit >= 0) {
+            pthread_mutex_lock(&g_gc.heap_mu);
+            uint64_t inuse = g_gc.heap_inuse_bytes;
+            uint64_t free_unscav = g_gc.free_unscavenged_bytes;
+            pthread_mutex_unlock(&g_gc.heap_mu);
+            uint64_t ulim = (uint64_t)mem_limit;
+            if (inuse + free_unscav > ulim) {
+                uint64_t limit_headroom = (ulim > inuse) ? (ulim - inuse) : 0u;
+                if (limit_headroom < headroom) {
+                    headroom = limit_headroom;
                 }
-                pthread_mutex_unlock(&g_gc.heap_mu);
-                if (nbatch == 0) {
-                    break;
-                }
-                for (int bi = 0; bi < nbatch; bi++) {
-                    Span *cand = batch[bi];
-                    uintptr_t lo = (cand->start + os_ps - 1u) & ~(os_ps - 1u);
-                    uintptr_t hi = (cand->start + (uintptr_t)cand->npages * PAGE_SIZE) & ~(os_ps - 1u);
-                    if (hi > lo) {
-#if defined(__APPLE__)
-                        (void)madvise((void *)lo, hi - lo, MADV_FREE);
-#elif defined(__linux__)
-                        (void)madvise((void *)lo, hi - lo, MADV_DONTNEED);
-#endif
-                        atomic_fetch_add_explicit(&g_gc.scavenged_bytes, (uint64_t)(hi - lo),
-                                                  memory_order_relaxed);
-                    }
-                }
-                pthread_mutex_lock(&g_gc.heap_mu);
-                for (int bi = 0; bi < nbatch; bi++) {
-                    Span *cand = batch[bi];
-                    cand->scavenged = 1;
-                    span_list_push_back(&g_gc.scavenged_spans[b], cand);
-                }
-                pthread_mutex_unlock(&g_gc.heap_mu);
+                min_age = 0u;
             }
         }
     }
+
+    scavenge_free_spans(headroom, min_age);
+    refresh_pacer_memory_accounting(live);
 }
 
 static void *gc_coordinator_main(void *unused) {
@@ -5242,6 +5492,7 @@ static void *gc_coordinator_main(void *unused) {
     for (;;) {
         pthread_mutex_lock(&g_gc.gc_mu);
         while (!atomic_load_explicit(&g_gc.gc_requested, memory_order_acquire) &&
+               !g_gc.scavenge_requested &&
                !atomic_load_explicit(&g_gc.coord_shutdown, memory_order_acquire)) {
             pthread_cond_wait(&g_gc.gc_wake_cond, &g_gc.gc_mu);
         }
@@ -5249,20 +5500,49 @@ static void *gc_coordinator_main(void *unused) {
             pthread_mutex_unlock(&g_gc.gc_mu);
             break;
         }
+        bool run_gc = atomic_exchange_explicit(&g_gc.gc_requested, 0, memory_order_acq_rel) != 0;
         uint32_t is_explicit = atomic_exchange_explicit(&g_gc.gc_explicit, 0, memory_order_acq_rel);
-        atomic_store_explicit(&g_gc.gc_requested, 0, memory_order_release);
-        atomic_store_explicit(&g_gc.gc_running, 1, memory_order_release);
-        pthread_mutex_unlock(&g_gc.gc_mu);
-
-        run_gc_cycle();
-        if (is_explicit) {
-            sweep_all_remaining();
+        uint64_t free_req_seq = g_gc.free_os_mem_req_seq;
+        bool want_free_os_mem = run_gc && (free_req_seq > g_gc.free_os_mem_done_seq);
+        bool run_scav = false;
+        uint64_t scav_keep = UINT64_MAX;
+        if (g_gc.scavenge_requested) {
+            scav_keep = g_gc.scavenge_target_keep;
+            g_gc.scavenge_requested = 0;
+            g_gc.scavenge_target_keep = UINT64_MAX;
+            if (!run_gc) {
+                run_scav = true;
+            }
         }
-
-        pthread_mutex_lock(&g_gc.gc_mu);
-        atomic_store_explicit(&g_gc.gc_running, 0, memory_order_release);
-        pthread_cond_broadcast(&g_gc.gc_done_cond);
+        if (run_gc) {
+            atomic_store_explicit(&g_gc.gc_running, 1, memory_order_release);
+        }
         pthread_mutex_unlock(&g_gc.gc_mu);
+
+        if (run_gc) {
+            run_gc_cycle(want_free_os_mem, scav_keep);
+            if (is_explicit) {
+                sweep_all_remaining();
+                if (want_free_os_mem) {
+                    scavenge_free_spans(0u, 0u);
+                    refresh_pacer_memory_accounting(
+                        atomic_load_explicit(&g_gc.live_bytes, memory_order_relaxed));
+                }
+            }
+            pthread_mutex_lock(&g_gc.gc_mu);
+            if (want_free_os_mem && free_req_seq > g_gc.free_os_mem_done_seq) {
+                g_gc.free_os_mem_done_seq = free_req_seq;
+            }
+            atomic_store_explicit(&g_gc.gc_running, 0, memory_order_release);
+            pthread_cond_broadcast(&g_gc.gc_done_cond);
+            pthread_mutex_unlock(&g_gc.gc_mu);
+        } else if (run_scav) {
+            scavenge_free_spans(scav_keep, 0u);
+            refresh_pacer_memory_accounting(0u);
+            pthread_mutex_lock(&g_gc.gc_mu);
+            pthread_cond_broadcast(&g_gc.gc_done_cond);
+            pthread_mutex_unlock(&g_gc.gc_mu);
+        }
     }
     return NULL;
 }
@@ -5270,6 +5550,67 @@ static void *gc_coordinator_main(void *unused) {
 /* --------------------------------------------------------------------------
  * Public Lifecycle, Thread Registration (Exact OS Stack Bounds), GC & Stats
  * -------------------------------------------------------------------------- */
+
+static int64_t parse_memlimit_env(const char *value) {
+    if (!value || !*value || strcmp(value, "off") == 0) {
+        return INT64_MAX;
+    }
+    size_t len = strlen(value);
+    size_t num_len = len;
+    uint64_t mult = 1ULL;
+    if (value[len - 1u] >= '0' && value[len - 1u] <= '9') {
+        mult = 1ULL;
+    } else if (value[len - 1u] == 'B' && len >= 2u) {
+        char prev = value[len - 2u];
+        if (prev >= '0' && prev <= '9') {
+            num_len = len - 1u;
+            mult = 1ULL;
+        } else if (prev == 'i' && len >= 4u) {
+            switch (value[len - 3u]) {
+            case 'K': mult = 1ULL << 10; break;
+            case 'M': mult = 1ULL << 20; break;
+            case 'G': mult = 1ULL << 30; break;
+            case 'T': mult = 1ULL << 40; break;
+            default: goto malformed;
+            }
+            num_len = len - 3u;
+        } else {
+            goto malformed;
+        }
+    } else {
+        goto malformed;
+    }
+
+    /* Go parses the numeric prefix as a signed decimal and rejects values
+     * below zero, so a leading plus and negative zero are valid. */
+    bool negative = value[0] == '-';
+    size_t digits = (value[0] == '+' || negative) ? 1u : 0u;
+    if (digits >= num_len) {
+        goto malformed;
+    }
+    uint64_t n = 0;
+    for (size_t i = digits; i < num_len; i++) {
+        char c = value[i];
+        if (c < '0' || c > '9') {
+            goto malformed;
+        }
+        uint64_t d = (uint64_t)(c - '0');
+        if (n > ((uint64_t)INT64_MAX - d) / 10ULL) {
+            goto malformed;
+        }
+        n = n * 10ULL + d;
+    }
+    if ((negative && n != 0) || n > (uint64_t)INT64_MAX / mult) {
+        goto malformed;
+    }
+    return (int64_t)(n * mult);
+
+malformed:
+    fprintf(stderr, "GOMEMLIMIT=%s\nfatal error: malformed GOMEMLIMIT; see `go doc runtime/debug.SetMemoryLimit`\n",
+            value);
+    fflush(stderr);
+    _exit(2);
+}
 
 static long env_in_range(const char *name, long min, long max, long fallback) {
     const char *value = getenv(name);
@@ -5347,7 +5688,9 @@ void hgc_init(const HGCConfig *cfg) {
     g_gc.pacer_procs = procs;
 
     atomic_store(&g_gc.sweep_gen, 2);
-    hgc_pacer_init(&g_gc.pacer, (int32_t)g_gc.cfg.gogc, INT64_MAX, g_gc.cfg.min_heap_bytes);
+    g_gc.scavenge_target_keep = UINT64_MAX;
+    int64_t init_mem_limit = parse_memlimit_env(getenv("GOMEMLIMIT"));
+    hgc_pacer_init(&g_gc.pacer, (int32_t)g_gc.cfg.gogc, init_mem_limit, g_gc.cfg.min_heap_bytes);
     publish_pacer_targets_locked();
 
     for (uint32_t i = 0; i < g_gc.mark_workers_n; i++) {
@@ -5566,7 +5909,9 @@ void hgc_unregister_thread(HGCThread *volatile th) {
             s->prev = s->next = NULL;
             g_gc.heap_inuse_bytes -= span_inuse_bytes(s);
             s->scavenged = 0;
+            s->scavenged_bytes = 0;
             s->free_gen = atomic_load_explicit(&g_gc.num_gc, memory_order_relaxed);
+            g_gc.free_unscavenged_bytes += (uint64_t)s->npages * PAGE_SIZE;
             span_list_push_front(&g_gc.free_spans[free_bucket(s->npages)], s);
         }
         th->page_cache.large_count = 0;
@@ -5725,10 +6070,17 @@ void hgc_get_stats(HGCStats *out) {
     out->sig_preemptions = atomic_load_explicit(&g_gc.sig_preemptions, memory_order_relaxed);
     out->sweep_reclaimed_bytes = atomic_load_explicit(&g_gc.sweep_reclaimed_bytes, memory_order_relaxed);
 
+    HGCThread *th = tls_thread;
+    if (th) {
+        crit_enter(th);
+    }
     pthread_mutex_lock(&g_gc.heap_mu);
     out->heap_inuse_bytes = g_gc.heap_inuse_bytes;
     out->heap_sys_bytes = g_gc.heap_sys_bytes;
     pthread_mutex_unlock(&g_gc.heap_mu);
+    if (th) {
+        crit_exit(th);
+    }
 
     pthread_mutex_lock(&g_gc.pause_mu);
     out->stw_pause_count = g_gc.pause_count;
@@ -5981,6 +6333,74 @@ int32_t llgo_hgc_set_gc_percent(int32_t percent) {
         trigger_gc_async();
     }
     return prev;
+}
+
+static void *wait_free_os_mem_blocking_cb(void *unused) {
+    (void)unused;
+#if defined(__linux__)
+    atomic_fetch_add_explicit(&g_gc.collect_waiters, 1, memory_order_acq_rel);
+#endif
+    uint64_t helped_seq = 0;
+    pthread_mutex_lock(&g_gc.gc_mu);
+    uint64_t target_seq = ++g_gc.free_os_mem_req_seq;
+    atomic_store_explicit(&g_gc.gc_explicit, 1, memory_order_release);
+    atomic_store_explicit(&g_gc.gc_requested, 1, memory_order_release);
+    pthread_cond_signal(&g_gc.gc_wake_cond);
+    while (g_gc.free_os_mem_done_seq < target_seq) {
+        wait_gc_done_helping_dl_scan_locked(&helped_seq);
+    }
+    pthread_mutex_unlock(&g_gc.gc_mu);
+#if defined(__linux__)
+    atomic_fetch_sub_explicit(&g_gc.collect_waiters, 1, memory_order_acq_rel);
+#endif
+    return NULL;
+}
+
+int64_t llgo_hgc_set_memory_limit(int64_t limit) {
+    HGCThread *th = ensure_thread();
+    crit_enter(th);
+    pthread_mutex_lock(&g_gc.heap_mu);
+    uint64_t inuse = g_gc.heap_inuse_bytes;
+    uint64_t free_unscav = g_gc.free_unscavenged_bytes;
+    pthread_mutex_unlock(&g_gc.heap_mu);
+
+    pthread_mutex_lock(&g_gc.pacer_mu);
+    int64_t prev = hgc_pacer_set_memory_limit(&g_gc.pacer, limit);
+    if (limit >= 0) {
+        g_gc.pacer.heap_free = free_unscav;
+        g_gc.pacer.mapped_ready = inuse + free_unscav;
+        hgc_pacer_commit(&g_gc.pacer, true);
+        publish_pacer_targets_locked();
+        if (atomic_load_explicit(&g_gc.gc_phase, memory_order_acquire) == GC_MARK) {
+            publish_pacer_cycle_goal_locked(g_gc.pacer.gc_percent, hgc_pacer_heap_goal(&g_gc.pacer));
+            hgc_pacer_revise(&g_gc.pacer);
+        }
+    }
+    pthread_mutex_unlock(&g_gc.pacer_mu);
+
+    if (limit >= 0 && inuse + free_unscav > (uint64_t)limit) {
+        uint64_t keep = ((uint64_t)limit > inuse) ? ((uint64_t)limit - inuse) : 0u;
+        pthread_mutex_lock(&g_gc.gc_mu);
+        if (!g_gc.scavenge_requested || keep < g_gc.scavenge_target_keep) {
+            g_gc.scavenge_target_keep = keep;
+        }
+        g_gc.scavenge_requested = 1;
+        pthread_cond_signal(&g_gc.gc_wake_cond);
+        pthread_mutex_unlock(&g_gc.gc_mu);
+    }
+    crit_exit(th);
+
+    if (limit >= 0 &&
+        atomic_load_explicit(&g_gc.bytes_since_gc, memory_order_relaxed) >=
+            atomic_load_explicit(&g_gc.trigger_gc_bytes, memory_order_relaxed)) {
+        trigger_gc_async();
+    }
+    return prev;
+}
+
+void llgo_hgc_free_os_memory(void) {
+    HGCThread *th = ensure_thread();
+    hgc_do_blocking(th, wait_free_os_mem_blocking_cb, NULL);
 }
 
 void *llgo_hgc_malloc(size_t size) {

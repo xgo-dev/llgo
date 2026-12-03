@@ -21,3 +21,7 @@ package runtime
 import "github.com/xgo-dev/llgo/runtime/internal/clite/hybridgc"
 
 func setCollectorGCPercent(percent int32) int32 { return hybridgc.SetGCPercent(percent) }
+
+func setCollectorMemoryLimit(limit int64) int64 { return hybridgc.SetMemoryLimit(limit) }
+
+func freeCollectorOSMemory() { hybridgc.FreeOSMemory() }

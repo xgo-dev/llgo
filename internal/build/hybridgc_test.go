@@ -338,19 +338,28 @@ func TestHybridGCRuntimeBuildTagSelection(t *testing.T) {
 }
 
 func TestHybridGCLargeObjectScanCredit(t *testing.T) {
+	runHybridGCRuntimeFixture(t, "scan_credit")
+}
+
+func TestHybridGCScavengeRequestBudget(t *testing.T) {
+	runHybridGCRuntimeFixture(t, "scavenge_budget")
+}
+
+func runHybridGCRuntimeFixture(t *testing.T, name string) {
+	t.Helper()
 	if !isHybridGCSupportedTarget(runtime.GOOS, runtime.GOARCH) {
 		t.Skip("requires a supported native HybridGC target")
 	}
-	binary := filepath.Join(t.TempDir(), "scan-credit")
+	binary := filepath.Join(t.TempDir(), name)
 	args := []string{"-O2", "-std=c11", "-pthread", "-I../../runtime/internal/clite/hybridgc/_wrap",
-		"testdata/hybridgc/scan_credit.c", "-o", binary}
+		filepath.Join("testdata", "hybridgc", name+".c"), "-o", binary}
 	if runtime.GOOS == "linux" {
 		args = append(args, "-ldl")
 	}
 	if output, err := exec.CommandContext(t.Context(), "clang", args...).CombinedOutput(); err != nil {
-		t.Fatalf("build scan credit test: %v\n%s", err, output)
+		t.Fatalf("build %s test: %v\n%s", name, err, output)
 	}
 	if output, err := exec.CommandContext(t.Context(), binary).CombinedOutput(); err != nil {
-		t.Fatalf("run scan credit test: %v\n%s", err, output)
+		t.Fatalf("run %s test: %v\n%s", name, err, output)
 	}
 }
