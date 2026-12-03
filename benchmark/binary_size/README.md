@@ -102,6 +102,15 @@ passed as individual arguments. It accepts `%s`, `%t`, `%b`, `%d`, `%o`,
 `%x`, `%X` and `%v`, with optional zero padding and widths through 99.
 `Println` and `Sprintln` specialize the same scalar argument types.
 
+The `fmtprintf-scalars`, `fmtprintf-struct` and `fmtprintln-struct` cases
+exercise typed default formatting, including floating-point and complex
+values, arrays and structs. The `println-scalars` and `println-fields` cases
+exercise builtin output with scalar operands and fields of a concrete struct.
+Compare the same source and output with Go and TinyGo for each target.
+The `fmtprintf-dynamic-format` case takes a float format such as `%.2f`
+from argv. The `fmtprintf-dynamic-type` case takes either a float or a string
+through a private function's `any` parameter.
+
 Eligible closed size builds also use the concrete default-value renderer for
 constant `Printf` formats containing `%v`, `%%` and equivalent unmodified
 scalar verbs (`%d`, `%s`, `%t`, `%g`), and typed `Println` calls.
@@ -118,8 +127,9 @@ before formatting. The writer exposes only `Write`, which avoids retaining
 other `*os.File` methods when formatting is their only reachability path. The
 write still uses `os.File.Write`, and debugger builds use the standard source.
 
-Closed `-Oz` builds can generate a concrete formatter for a constant
-`fmt.Sprintf("%v", value)`. WASI Wasm32 uses size-mode wasm-opt. Development
+Closed `-Oz` builds can generate concrete formatters for `fmt.Sprintf("%v", value)`,
+supported constant `fmt.Printf` formats, and `fmt.Println` with supported
+operands. WASI Wasm32 uses size-mode wasm-opt. Development
 builds also support Emscripten J32/J64, macOS arm64 and Linux amd64/arm64 with
 `-Oz -lto=full -deadcodedrop -globaldce=false`. Emscripten also requires
 size-mode wasm-opt. The built-in Cortex-M and ESP32-C3 targets support the

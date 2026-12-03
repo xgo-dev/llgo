@@ -25,6 +25,7 @@ import (
 	"go/parser"
 	"go/token"
 	"go/types"
+	"io"
 	"log"
 	"os"
 	"os/exec"
@@ -135,6 +136,8 @@ type OutFmtDetails struct {
 	Zip   string // ZIP/DFU output file path (.zip)
 
 	WasmManifest string // Final Wasm artifact manifest
+
+	omitEmscriptenBrowserHost bool
 
 	wasmSizeNames    map[uint32]string // Function indexes from the final module before stripping
 	wasmSizeNamesErr error             // Optional name metadata parse failure
@@ -730,6 +733,22 @@ func buildInvocation(inv Invocation, plan *initialBuildPlan) (result []Package, 
 	if hostedCompactPCLNProfile(conf) {
 		export.BuildTags = append(slices.Clone(export.BuildTags), hostedCompactPCLNTag)
 	}
+	if embeddedPrintfFloatProfile(conf, export) {
+		export.BuildTags = append(slices.Clone(export.BuildTags), espPrintfFloatTag)
+	}
+	if embeddedConsoleProfile(conf, export) {
+		export.BuildTags = append(slices.Clone(export.BuildTags), embeddedConsoleTag)
+	}
+	if embeddedSizePruningConfig(conf, export, cl.Options{Debug: shouldEmitDebugInfo(conf, &export)}) {
+		export.BuildTags = append(slices.Clone(export.BuildTags), embeddedStartupTag)
+	}
+	if emscriptenSchedulerProofProfile(conf, &export) {
+		export.BuildTags = append(slices.Clone(export.BuildTags), emscriptenSchedulerProofTag)
+	}
+	if wasiMutatorProfile(conf, export, wasmGC) {
+		export.BuildTags = append(slices.Clone(export.BuildTags), wasiMutatorSelectionTag)
+		export.CCFLAGS = append(slices.Clone(export.CCFLAGS), "-DLLGO_WASI_MUTATOR_SELECTION")
+	}
 	applyWindowsAMD64StackReserve(conf, &export)
 	export.LDFLAGS = append(export.LDFLAGS, wasmFinalLinkFlags(conf, &export)...)
 	export.LDFLAGS = append(export.LDFLAGS, goJSLoaderLinkFlags(conf, &export)...)
@@ -904,6 +923,24 @@ func buildInvocation(inv Invocation, plan *initialBuildPlan) (result []Package, 
 		return nil, fmt.Errorf("parse Go package flags: %w", err)
 	}
 	commands.environ = sourceGo.apply(commands.environ)
+	var fsSnapshot []byte
+	if export.WasmProvider == crosscompile.WasmProviderEmscripten && !wasmWorkers.Enabled() &&
+		len(conf.SourceOverlay) == 0 && conf.DebugArtifactMode == DebugArtifactNone &&
+		conf.LinkOptions.ExternalLinkerFlags == "" && commands.lookup("LDFLAGS") == "" && commands.lookup("EMCC_CFLAGS") == "" &&
+		prepareValueFormatSupport(conf, export, frontendOptions) {
+		fsSource := filepath.Join(sourcePatchGOROOT, "src", "syscall", "fs_js.go")
+		if conf.Overlay[fsSource] == nil {
+			if source, err := os.ReadFile(fsSource); err == nil {
+				fsSnapshot = rewriteWasmFSInitializers(source)
+			}
+		}
+		if fsSnapshot != nil {
+			export.BuildTags = append(export.BuildTags, wasmFSSnapshotTag)
+			cfg.BuildFlags = appendWasmFSSnapshotTag(cfg.BuildFlags)
+		} else if conf.Verbose || conf.PrintCommands {
+			fmt.Fprintln(os.Stderr, "llgo: retain Emscripten filesystem snapshot (unsupported or overlaid syscall/fs_js.go)")
+		}
+	}
 	var llgoFiles map[string][]string
 	sourceCgoEnabled := sourceGo.CGO_ENABLED == "1"
 	sourceTargetTags := slices.Clone(export.BuildTags)
@@ -915,6 +952,9 @@ func buildInvocation(inv Invocation, plan *initialBuildPlan) (result []Package, 
 	}
 	if wasiGuardedStaticData(conf, export, frontendOptions) {
 		sourceTargetTags = append(sourceTargetTags, "llgo.size.wasi")
+	}
+	if emscriptenSizeStdout(conf, export, frontendOptions) {
+		sourceTargetTags = append(sourceTargetTags, "llgo.size.emscripten")
 	}
 	if linuxSizeCodecBuild(conf, export, frontendOptions) ||
 		conf.Goos == "darwin" && hostedValueFormatSupport(conf, export, frontendOptions) {
@@ -928,6 +968,8 @@ func buildInvocation(inv Invocation, plan *initialBuildPlan) (result []Package, 
 		buildFlags:     cfg.BuildFlags,
 		targetTags:     sourceTargetTags,
 		builtinFormats: !conf.disableSizeSpecialization && prepareValueFormatSupport(conf, export, frontendOptions),
+		fsSnapshot:     fsSnapshot,
+		verbose:        conf.Verbose || conf.PrintCommands,
 		cgoEnabled:     &sourceCgoEnabled,
 	})
 	if err != nil {
@@ -1182,7 +1224,7 @@ func buildInvocation(inv Invocation, plan *initialBuildPlan) (result []Package, 
 		}
 		if ctx.valueFormatPlan != nil || len(ctx.jsonCodecPackages) != 0 {
 			// Resolve the rewrite before collecting initializer and feature usage.
-			configureWasmRuntimeFree(ctx)
+			configureRuntimeFree(ctx)
 			asmRoots = ctx.sizePruningInputs(sourcePatchGOROOT, true)
 			formatInputs = configureFormattingAndInits(ctx, sourcePatchGOROOT, asmRoots)
 			configureCodecInits(ctx, formatInputs)
@@ -1221,11 +1263,14 @@ func buildInvocation(inv Invocation, plan *initialBuildPlan) (result []Package, 
 	}
 	allPkgs := append([]*aPackage{}, pkgs...)
 	if !preparedInitializers {
-		configureWasmRuntimeFree(ctx)
+		configureRuntimeFree(ctx)
 		asmRoots = ctx.sizePruningInputs(sourcePatchGOROOT, wasiGuardedStaticData(conf, export, frontendOptions))
 		formatInputs = configureFormattingAndInits(ctx, sourcePatchGOROOT, asmRoots)
 	}
-	configureOptionalInitializers(ctx, sourcePatchGOROOT, formatInputs)
+	omitted := configureOptionalInitializers(ctx, sourcePatchGOROOT, formatInputs)
+	configureEmbeddedStartup(ctx, sourcePatchGOROOT, formatInputs, omitted)
+	ctx.probeEmscriptenScheduler = canProbeEmscriptenScheduler(ctx, formatInputs)
+	ctx.probeWASIMutator = canProbeWASIMutator(ctx, formatInputs)
 	configureWasiReleaseDCE(ctx, asmRoots)
 	if ctx.frontend != nil {
 		if err := ctx.frontend.certify(); err != nil {
@@ -1527,6 +1572,7 @@ func executeInitialPackageLink(ctx *context, link *initialPackageLink, verbose, 
 		if err := executeMainLink(linkCtx, plan, verbose); err != nil {
 			return err
 		}
+		link.outFmts.omitEmscriptenBrowserHost = linkCtx.omitEmscriptenBrowserHost
 		if err := finalizeRuntimePCLN(linkCtx, link.outFmts, verbose); err != nil {
 			return err
 		}
@@ -1641,23 +1687,35 @@ func goCompatibleWasmRunner(conf *Config) string {
 }
 
 func newLinkExecutionContext(ctx *context, plan *mainLinkPlan) *context {
-	return &context{
-		prog:                  ctx.prog,
-		mode:                  ctx.mode,
-		buildConf:             ctx.buildConf,
-		crossCompile:          ctx.crossCompile,
-		commands:              ctx.commands,
-		pclnExternal:          plan.pclnExternal,
-		wasmClosedProgram:     ctx.wasmClosedProgram,
-		embeddedClosedProgram: ctx.embeddedClosedProgram,
-		nativeClosedProgram:   ctx.nativeClosedProgram,
-		sizePruningRoots:      ctx.sizePruningRoots,
-		frontendOptions:       cl.Options{CompactCallerLocations: ctx.frontendOptions.CompactCallerLocations},
-		linkRuntimeSites:      &plan.runtimeSites,
-		stripDarwinLTOLocals:  plan.stripDarwinLTOLocals,
-		darwinHiddenGlobals:   plan.darwinHiddenGlobals,
-		goVersion:             ctx.goVersion,
+	target := ctx.crossCompile
+	if ctx.emscriptenDirectMain {
+		configureEmscriptenDirectLink(&target)
 	}
+	link := &context{
+		prog:         ctx.prog,
+		mode:         ctx.mode,
+		buildConf:    ctx.buildConf,
+		crossCompile: target,
+		commands:     ctx.commands,
+		pclnExternal: plan.pclnExternal,
+
+		skipEmscriptenMinifier: ctx.skipEmscriptenMinifier,
+		wasmRuntimeFree:        ctx.wasmRuntimeFree,
+		wasmClosedProgram:      ctx.wasmClosedProgram,
+		embeddedClosedProgram:  ctx.embeddedClosedProgram,
+		nativeClosedProgram:    ctx.nativeClosedProgram,
+		sizePruningRoots:       ctx.sizePruningRoots,
+
+		frontendOptions:      cl.Options{CompactCallerLocations: ctx.frontendOptions.CompactCallerLocations},
+		linkRuntimeSites:     &plan.runtimeSites,
+		stripDarwinLTOLocals: plan.stripDarwinLTOLocals,
+		darwinHiddenGlobals:  plan.darwinHiddenGlobals,
+		goVersion:            ctx.goVersion,
+	}
+	if ctx.emscriptenDirectMain && plan.emscriptenUseLibcAllocator {
+		configureEmscriptenLibcLink(link)
+	}
+	return link
 }
 
 func namedTargetUsesEmulatorPath(conf *Config) bool {
@@ -1799,6 +1857,8 @@ func DefaultBuildTags() string {
 	return "llgo,math_big_pure_go,purego"
 }
 
+const emscriptenAsyncifyExportsJS = "emscripten-asyncify-exports.js"
+
 func configureWasmWorkers(conf *Config, export *crosscompile.Export) (wasmworkers.Config, error) {
 	config, err := wasmworkers.Parse(os.Getenv(llgoWasmWorkers))
 	if err != nil {
@@ -1807,19 +1867,26 @@ func configureWasmWorkers(conf *Config, export *crosscompile.Export) (wasmworker
 	if err := config.ValidateTarget(conf.Goos, conf.Goarch, export.WasmProfile, export.WasmProvider); err != nil {
 		return config, err
 	}
+	if conf.Goos == "js" && conf.Goarch == "wasm" {
+		export.LDFLAGS = append(export.LDFLAGS,
+			"--js-library", filepath.Join(env.LLGoROOT(), "runtime", "internal", "embind", "_wrap", "emval_js.js"),
+			"--js-library", filepath.Join(env.LLGoROOT(), "runtime", "internal", "clite", "emscripten", "_wrap", "stdout_js.js"),
+		)
+	}
 	// GoJS and Emscripten providers both currently use emcc+Asyncify. Bind
 	// this compatibility shim to the actual link contract, so a future JSPI
 	// or non-Emscripten provider does not require Asyncify control exports.
 	if conf.Goos == "js" && conf.Goarch == "wasm" && slices.Contains(export.LDFLAGS, "-sASYNCIFY=1") {
 		export.LDFLAGS = append(export.LDFLAGS,
-			"--pre-js", filepath.Join(env.LLGoROOT(), "targets", "emscripten-asyncify-exports.js"),
+			"--pre-js", filepath.Join(env.LLGoROOT(), "targets", emscriptenAsyncifyExportsJS),
 		)
 	}
 	if conf.Goos == "js" && export.WasmProvider == crosscompile.WasmProviderEmscripten {
 		export.LDFLAGS = append(export.LDFLAGS,
-			"--pre-js", filepath.Join(env.LLGoROOT(), "targets", "wasm_fs.js"),
+			"--pre-js", filepath.Join(env.LLGoROOT(), "targets", wasmFSScriptName),
 			"--js-library", filepath.Join(env.LLGoROOT(), "internal", "wasmworkers", "browser_fs.js"),
-			"-sDEFAULT_LIBRARY_FUNCS_TO_INCLUDE=$llgoBrowserFS",
+			"--js-library", filepath.Join(env.LLGoROOT(), "internal", "wasmworkers", "browser_fs_snapshot.js"),
+			emscriptenBrowserFSRoot,
 		)
 	}
 	if !config.Enabled() {
@@ -2031,11 +2098,20 @@ type context struct {
 	codecInitDrops       map[string]bool
 	initializerGuardsOff []string
 	wasmRuntimeFree      bool
+	emscriptenDirectMain bool
+	wasiOmitArgs         bool
 	wasmClosedProgram    bool // true when native inputs cannot introduce untracked Go references
 	sizePruningRoots     []string
 
+	omitEmscriptenBrowserHost bool // runtime-free link excludes the Go filesystem bridge
+	emscriptenAsyncStdout     bool // selected stdout writer supports callback-based host writes
+	emscriptenOmitBrowserFS   bool // proven-unobserved syscall/fs_js snapshot on Emscripten
+
 	embeddedClosedProgram bool
 	nativeClosedProgram   bool
+	probeEmbeddedStartup  bool
+	embeddedRuntimeFree   bool
+	embeddedDirectConsole bool
 
 	cTransformer *cabi.Transformer
 
@@ -2089,7 +2165,12 @@ type context struct {
 	linkRuntimeSites *bool
 
 	// effectiveLinkArgs records the actual driver invocation for the Wasm manifest.
-	effectiveLinkArgs []string
+	effectiveLinkArgs        []string
+	wasmJSMinifier           string
+	skipEmscriptenMinifier   bool
+	probeEmscriptenScheduler bool
+	probeWASIMutator         bool
+	linkDiagnostics          io.Writer
 
 	buildTrace *buildTracer
 
@@ -2714,6 +2795,7 @@ type mainLinkPlan struct {
 	runtimeSites         bool
 	outputPath           string
 	linkInputs           []string
+	directWasmInputs     []string
 	linkArgs             []string
 	pclnExternal         *pclnmap.Data
 	embeddedPCLN         *pclnmap.Data
@@ -2721,6 +2803,15 @@ type mainLinkPlan struct {
 	entryTarget          llssa.Target
 	stripDarwinLTOLocals bool
 	darwinHiddenGlobals  []string
+
+	emscriptenUseLibcAllocator bool
+	directWasmAllocator        bool
+	directWasmAsyncStdout      bool
+	directWasmEmbindArchive    string
+	directWasmOmitBrowserHost  bool
+	embeddedStartupEntry       string
+	embeddedPrintfFloatMarker  string
+	wasiMutatorSelection       string
 }
 
 // mainLinkPreparation separates shared package inspection from entry-module
@@ -2738,6 +2829,11 @@ type mainLinkPreparation struct {
 	gen                  genConfig
 	stripDarwinLTOLocals bool
 	darwinHiddenGlobals  []string
+
+	emscriptenUseLibcAllocator bool
+	emscriptenCollectorArchive string
+	emscriptenEmbindArchive    string
+	probeEmbeddedPrintfFloat   bool
 }
 
 func linkMainPkg(ctx *context, pkg *packages.Package, pkgs []*aPackage, outputPath string, verbose bool) error {
@@ -2771,7 +2867,9 @@ func planMainLink(ctx *context, pkg *packages.Package, pkgs []*aPackage) (*mainL
 	var linkArgs []string
 	var rtLinkInputs []string
 	var rtLinkArgs []string
-	linkedOrder := linkedPackageClosure(ctx, pkg, pkgs)
+	var collectorArchive string
+	var embindArchive string
+	linkedOrder := mainLinkPackages(ctx, pkg, pkgs)
 
 	// packages.Visit with a post callback yields dependencies before importers.
 	// Reverse that order so static archives are linked after the objects that use them.
@@ -2783,6 +2881,12 @@ func planMainLink(ctx *context, pkg *packages.Package, pkgs []*aPackage) (*mainL
 			rtLinkArgs = append(rtLinkArgs, aPkg.LinkArgs...)
 			if aPkg.ArchiveFile != "" {
 				rtLinkInputs = append(rtLinkInputs, aPkg.ArchiveFile)
+				if ctx.emscriptenDirectMain && p.PkgPath == llssa.PkgRuntime+"/tinygogc" {
+					collectorArchive = aPkg.ArchiveFile
+				}
+				if ctx.probeEmscriptenScheduler && p.PkgPath == env.LLGoRuntimePkg+"/internal/embind" {
+					embindArchive = aPkg.ArchiveFile
+				}
 			}
 			continue
 		}
@@ -2820,9 +2924,12 @@ func planMainLink(ctx *context, pkg *packages.Package, pkgs []*aPackage) (*mainL
 	}
 	// Even a leaf export needs the runtime for foreign-thread registration.
 	needRuntime = needRuntime || len(cExports) != 0
+	probeEmbeddedPrintfFloat := len(cExports) == 0 && !needPyInit && len(linkArgs) == 0 &&
+		configureEmbeddedPrintf(ctx, linkedOrder, needRuntime, rtLinkArgs)
 
 	// Only link runtime objects when needed (or for host builds where runtime is always required).
-	if needRuntime || needPyInit || ctx.buildConf.Target == "" {
+	linkRuntime := needRuntime || needPyInit || ctx.buildConf.Target == ""
+	if linkRuntime {
 		linkArgs = append(linkArgs, rtLinkArgs...)
 		archiveInputs = append(archiveInputs, rtLinkInputs...)
 	}
@@ -2854,9 +2961,13 @@ func planMainLink(ctx *context, pkg *packages.Package, pkgs []*aPackage) (*mainL
 	packageInits = slices.DeleteFunc(packageInits, func(name string) bool {
 		return ctx.codecInitDrops[name]
 	})
+	if ctx.embeddedRuntimeFree && !ctx.embeddedDirectConsole && needRuntime && !slices.Contains(ctx.crossCompile.BuildTags, "llgo.baremetal.cstdio") {
+		// The builtin printer uses the console streams opened by clite.
+		packageInits = append([]string{env.LLGoRuntimePkg + "/internal/clite.init"}, packageInits...)
+	}
 	gen := genConfig{
 		defaultGODEBUG: ctx.defaultGODEBUG[pkg.ID],
-		rtInit:         needRuntime && !ctx.wasmRuntimeFree,
+		rtInit:         needRuntime && !ctx.wasmRuntimeFree && !ctx.embeddedRuntimeFree && !ctx.emscriptenDirectMain,
 		pyInit:         needPyInit,
 		abiInit:        needAbiInit,
 		packageInits:   packageInits,
@@ -2885,6 +2996,11 @@ func planMainLink(ctx *context, pkg *packages.Package, pkgs []*aPackage) (*mainL
 		gen:                  gen,
 		stripDarwinLTOLocals: darwinSymbols.stripLTOLocals,
 		darwinHiddenGlobals:  darwinSymbols.hiddenGlobals,
+
+		emscriptenUseLibcAllocator: ctx.emscriptenDirectMain && !linkRuntime,
+		emscriptenCollectorArchive: collectorArchive,
+		emscriptenEmbindArchive:    embindArchive,
+		probeEmbeddedPrintfFloat:   probeEmbeddedPrintfFloat,
 	}, nil
 }
 
@@ -2899,8 +3015,26 @@ func buildMainLink(ctx *context, pkg *packages.Package, preparation *mainLinkPre
 	ctx.stripDarwinLTOLocals = false
 	ctx.darwinHiddenGlobals = nil
 	entryPkg := genMainModule(ctx, llssa.PkgRuntime, pkg, &preparation.gen)
+	if slices.Contains(ctx.crossCompile.BuildTags, embeddedStartupTag) {
+		defineEmbeddedStartupMarker(entryPkg.LPkg)
+	}
+	var embeddedPrintfFloatMarker string
+	if slices.Contains(ctx.crossCompile.BuildTags, espPrintfFloatTag) {
+		if preparation.probeEmbeddedPrintfFloat {
+			var err error
+			embeddedPrintfFloatMarker, err = buildEmbeddedPrintfFloatMarker(ctx, entryPkg.ExportFile)
+			if err != nil {
+				return nil, err
+			}
+		} else {
+			defineEmbeddedPrintfFloatMarker(entryPkg.LPkg)
+		}
+	}
 	cExports := preparation.gen.cExports
 	if _, err := lowerMainCExportModule(ctx, entryPkg.LPkg, cExports); err != nil {
+		return nil, err
+	}
+	if err := verifyInitializerGuardOverrides(ctx.initializerGuardsOff, preparation.gen.abiSymbols); err != nil {
 		return nil, err
 	}
 	for _, name := range ctx.initializerGuardsOff {
@@ -2911,8 +3045,7 @@ func buildMainLink(ctx *context, pkg *packages.Package, preparation *mainLinkPre
 		trimMethods := canPruneWasmTypeMetadata(ctx) || ctx.embeddedClosedProgram || ctx.nativeClosedProgram
 		var roots []string
 		if ctx.buildConf.wasiReleaseDCE || ctx.embeddedClosedProgram || ctx.nativeClosedProgram {
-			// Entry thunks are generated outside package compilation. Record
-			// their references, including WASI worker entry calls.
+			// Entry thunks are generated outside package compilation.
 			roots = appendModuleDeclarationRoots(slices.Clone(ctx.sizePruningRoots), entryPkg.LPkg.Module())
 		}
 		if ctx.nativeClosedProgram && (ctx.buildConf.Verbose || ctx.buildConf.PrintCommands) {
@@ -2934,6 +3067,14 @@ func buildMainLink(ctx *context, pkg *packages.Package, preparation *mainLinkPre
 	if err != nil {
 		return nil, err
 	}
+	var embeddedStartupEntry string
+	if ctx.probeEmbeddedStartup && ctx.pclnExternal == nil && ctx.pclnEmbedded == nil &&
+		!preparation.gen.pyInit && len(preparation.gen.cExports) == 0 {
+		embeddedStartupEntry, err = buildCompactEmbeddedEntry(ctx, pkg, preparation, verbose)
+		if err != nil {
+			return nil, err
+		}
+	}
 	linkInputs := []string{entryObjFile}
 
 	// Compile extra files from target configuration
@@ -2943,6 +3084,28 @@ func buildMainLink(ctx *context, pkg *packages.Package, preparation *mainLinkPre
 	}
 	linkInputs = append(linkInputs, extraObjFiles...)
 	linkInputs = append(linkInputs, preparation.archiveInputs...)
+	var directWasmInputs []string
+	directWasmAllocator := ctx.emscriptenDirectMain && !preparation.emscriptenUseLibcAllocator &&
+		needsWasmFinalization(ctx.buildConf) && preparation.emscriptenCollectorArchive != ""
+	if ctx.probeEmscriptenScheduler {
+		normal, direct, err := buildEmscriptenDispatch(ctx, entryPkg.ExportFile)
+		if err != nil {
+			return nil, err
+		}
+		directWasmInputs = slices.Concat([]string{entryObjFile, direct}, linkInputs[1:])
+		linkInputs = slices.Concat([]string{entryObjFile, normal}, linkInputs[1:])
+	} else if directWasmAllocator {
+		directWasmInputs = slices.DeleteFunc(slices.Clone(linkInputs), func(input string) bool {
+			return input == preparation.emscriptenCollectorArchive
+		})
+	}
+	var wasiMutatorSelection string
+	if ctx.probeWASIMutator {
+		wasiMutatorSelection, err = buildWASIMutatorSelection(ctx, entryPkg.ExportFile)
+		if err != nil {
+			return nil, err
+		}
+	}
 	ctx.stripDarwinLTOLocals = preparation.stripDarwinLTOLocals
 	ctx.darwinHiddenGlobals = preparation.darwinHiddenGlobals
 
@@ -2950,6 +3113,7 @@ func buildMainLink(ctx *context, pkg *packages.Package, preparation *mainLinkPre
 		runtimeSites:         shouldEmitRuntimeSites(ctx),
 		outputPath:           outputPath,
 		linkInputs:           linkInputs,
+		directWasmInputs:     directWasmInputs,
 		linkArgs:             preparation.linkArgs,
 		pclnExternal:         ctx.pclnExternal,
 		embeddedPCLN:         ctx.pclnEmbedded,
@@ -2957,6 +3121,15 @@ func buildMainLink(ctx *context, pkg *packages.Package, preparation *mainLinkPre
 		entryTarget:          *ctx.prog.Target(),
 		stripDarwinLTOLocals: preparation.stripDarwinLTOLocals,
 		darwinHiddenGlobals:  preparation.darwinHiddenGlobals,
+
+		emscriptenUseLibcAllocator: preparation.emscriptenUseLibcAllocator,
+		directWasmAllocator:        directWasmAllocator,
+		directWasmEmbindArchive:    preparation.emscriptenEmbindArchive,
+		directWasmAsyncStdout:      ctx.emscriptenAsyncStdout,
+		directWasmOmitBrowserHost:  ctx.probeEmscriptenScheduler && ctx.emscriptenOmitBrowserFS,
+		embeddedStartupEntry:       embeddedStartupEntry,
+		embeddedPrintfFloatMarker:  embeddedPrintfFloatMarker,
+		wasiMutatorSelection:       wasiMutatorSelection,
 	}, nil
 }
 
@@ -2965,13 +3138,30 @@ func executeMainLink(ctx *context, plan *mainLinkPlan, verbose bool) error {
 		return errors.New("missing main link plan")
 	}
 	driverOut := emscriptenDriverOutput(ctx.buildConf, plan.outputPath)
+	if ctx.omitEmscriptenBrowserHost && filepath.Base(driverOut) == wasmFSScriptName {
+		return fmt.Errorf("output %s collides with the browser host sidecar", driverOut)
+	}
 	linkOutput, err := prepareWasmLinkOutput(ctx.buildConf, &ctx.crossCompile, driverOut)
 	if err != nil {
 		return err
 	}
 	defer cleanupWasmLinkOutput(linkOutput, driverOut)
-	if err := linkObjFiles(ctx, linkOutput, plan.linkInputs, plan.linkArgs, verbose); err != nil {
-		return err
+	configureEmscriptenESMHost(ctx, driverOut)
+	linked := false
+	if plan.embeddedStartupEntry != "" {
+		linked, err = linkCompactEmbeddedEntry(ctx, plan, linkOutput, verbose)
+		if err != nil {
+			return err
+		}
+	}
+	if !linked {
+		if plan.embeddedPrintfFloatMarker != "" {
+			if err := linkEmbeddedPrintfFloat(ctx, plan, linkOutput, verbose); err != nil {
+				return err
+			}
+		} else if err := linkObjFiles(ctx, linkOutput, plan.linkInputs, plan.linkArgs, verbose); err != nil {
+			return err
+		}
 	}
 	if err := pruneEmbeddedPCLN(ctx, plan, linkOutput, verbose); err != nil {
 		return err
@@ -3305,6 +3495,9 @@ func linkObjFiles(ctx *context, app string, objFiles, linkArgs []string, verbose
 	}
 
 	cmd := ctx.linker()
+	if ctx.linkDiagnostics != nil {
+		cmd.Stderr = ctx.linkDiagnostics
+	}
 	ltoObjectArgs, err := darwinLTOObjectArgs(ctx, app, cmd, buildArgs)
 	if err != nil {
 		return fmt.Errorf("retain Darwin LTO debug object: %w", err)
@@ -3314,10 +3507,7 @@ func linkObjFiles(ctx *context, app string, objFiles, linkArgs []string, verbose
 
 	buildArgs = append(buildArgs, defaultWASIHeapArgs(ctx, cmd, buildArgs)...)
 	cmd.Verbose = printCmds
-	if needsWasmFinalization(ctx.buildConf) {
-		ctx.effectiveLinkArgs = cmd.LinkArguments(buildArgs...)
-	}
-	if err := cmd.Link(buildArgs...); err != nil {
+	if err := linkWithOptionalClosure(ctx, cmd, linkOutput, buildArgs); err != nil {
 		if len(ltoObjectArgs) != 0 {
 			_ = os.RemoveAll(filepath.Dir(ltoObjectArgs[len(ltoObjectArgs)-1]))
 		}
@@ -3348,7 +3538,7 @@ func linkObjFiles(ctx *context, app string, objFiles, linkArgs []string, verbose
 // at the file-backed tail of the final writable PT_LOAD. pclnpost can shorten
 // p_filesz after replacing the carrier with the compact table without
 // moving any virtual address or pinning otherwise-dead functions. Mach-O gets
-// the same property from the dedicated __LLGO segment named at emission time.
+// the same property from the reserved Mach-O sections named at emission time.
 func funcInfoSiteLayoutArgs(ctx *context, outputPath string) ([]string, func(), error) {
 	cleanup := func() {}
 	if ctx == nil || ctx.buildConf == nil || ctx.buildConf.Goos != "linux" ||
@@ -3755,6 +3945,10 @@ func preparePackageModule(ctx *context, aPkg *aPackage, verbose bool) ([]string,
 		return nil, fmt.Errorf("load go:embed directives for %s failed: %w", pkgPath, err)
 	}
 	options := ctx.frontendOptions
+	if isEmscriptenRuntimeFreeEntry(ctx, pkg) {
+		options.ShadowStack = false
+		options.DisableSafepoints = true
+	}
 	options.DeclarationsOnly = aPkg.frontendOpaque != nil
 	// Hosted //export entries use final-link wrappers to register foreign caller threads
 	// with the collector; Windows shared libraries also initialize lazily.
@@ -3764,15 +3958,16 @@ func preparePackageModule(ctx *context, aPkg *aPackage, verbose bool) ([]string,
 	options.CExportWrappers = needsCExportWrappers(ctx, aPkg)
 	options.StaticByteArrays = aPkg.staticByteArrays
 	options.GuardedInitializers = aPkg.guardedInitializers
+	if embeddedSizePruningConfig(ctx.buildConf, ctx.crossCompile, ctx.frontendOptions) {
+		options.GuardPackageInitCalls = embeddedStartupPackages
+	}
 	ret, externs, err := cl.NewPackageExWithEmbedMetaOptions(
 		ctx.prog, ctx.callerTracking, ctx.patches, aPkg.rewriteVars,
 		aPkg.SSA, syntax, embedMap, needMeta, options)
 	check(err)
-	if pkgPath == "os" {
-		for _, guard := range []string{darwinExecutableCwdGuard, stdoutPollInitGuard} {
-			if !ret.Module().NamedGlobal(guard).IsNil() {
-				cl.DefineInitializerGuard(ret, guard, true)
-			}
+	for _, guard := range sourceInitializerGuards[pkgPath] {
+		if !ret.Module().NamedGlobal(guard).IsNil() {
+			cl.DefineInitializerGuard(ret, guard, true)
 		}
 	}
 
@@ -3888,6 +4083,7 @@ func optimizeLLVMModule(ctx *context, pkgPath string, mod gllvm.Module) error {
 	}
 	mod.SetDataLayout(ctx.prog.DataLayout())
 	mod.SetTarget(ctx.prog.Target().Spec().Triple)
+	limitEmscriptenSetjmpInlining(ctx, mod)
 	pbo := gllvm.NewPassBuilderOptions()
 	defer pbo.Dispose()
 	if err := gllvm.VerifyModule(mod, gllvm.ReturnStatusAction); err != nil {

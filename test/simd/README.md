@@ -498,6 +498,9 @@ queries with official Go and check the platform hooks:
 go test ./cl ./ssa ./internal/build -run '^(TestSIMD|TestCPUInitialization|TestEmscriptenSIMDCallBridge)' -count=1
 ```
 
+On Darwin/arm64, `GOEXPERIMENT=simd llgo test -O2 internal/cpu` also runs
+the standard library's CPU tests, including its `GODEBUG=cpu.all=off` subprocess.
+
 Generic LLVM legalization handles baseline operations. CPU-guarded leaves
 carry the features required by instruction-specific operations. The amd64
 assembly check uses `GOAMD64=v1` and rejects AVX instructions in baseline
@@ -517,10 +520,6 @@ Reference boundaries:
   `memory_nil_test.go` therefore checks the nil-panic contract under LLGo on
   every target and under official native Go. Shared WASI tests still cover
   short-slice bounds; LLGo WASI retains both nil assertions.
-- Running the full standard-library `internal/cpu` test package under LLGo
-  currently hits duplicate symbols from the original/test package archives.
-  This was reproduced without the CPU-initialization change. The dedicated
-  CPU startup executables and target-hook tests pass independently.
 
 ### Guarded x86 feature combinations
 
