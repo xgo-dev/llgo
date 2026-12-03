@@ -22,6 +22,7 @@ type stdoutPlan struct {
 	pollWrite, selected                       *ssa.Function
 	discard                                   *ssa.Function
 	calls                                     []stdoutCall
+	typedCalls                                bool
 	builtinClosed, fileBytes, descriptorBytes *ssa.Function
 	builtinCalls                              []builtinStdoutCall
 }
@@ -40,6 +41,7 @@ func newStdoutPlan(ctx *context) *stdoutPlan {
 	if ctx.frontend != nil || len(ctx.initial) != 1 || ctx.initial[0].Name != "main" ||
 		!(wasiGuardedStaticData(ctx.buildConf, ctx.crossCompile, ctx.frontendOptions) ||
 			embeddedSizePruningConfig(ctx.buildConf, ctx.crossCompile, ctx.frontendOptions) ||
+			emscriptenSizeStdout(ctx.buildConf, ctx.crossCompile, ctx.frontendOptions) ||
 			ctx.buildConf.Goarch != "wasm" && hostedValueFormatSupport(ctx.buildConf, ctx.crossCompile, ctx.frontendOptions)) {
 		return nil
 	}
@@ -78,6 +80,7 @@ func (p *stdoutPlan) record(instruction ssa.Instruction) {
 	callee := call.Common().StaticCallee()
 	if callee != nil && (callee == p.regular || callee == p.typed) {
 		p.calls = append(p.calls, stdoutCall{call, call.Common().Value})
+		p.typedCalls = p.typedCalls || callee == p.typed
 	}
 }
 
@@ -111,9 +114,12 @@ func (p *stdoutPlan) specialize(unused, candidates map[*ssa.Global]cl.OptionalIn
 	}
 	p.rewrite(writer)
 	var alternate []*ssa.Function
-	if writer == p.descriptor && p.file != nil && len(p.builtinCalls) == 0 {
+	if writer == p.descriptor && p.canUseWriter(p.file) && len(p.builtinCalls) == 0 {
 		// Either choice only replaces direct calls. Include both writer bodies
 		// in the proof, but check for poll.Write paths from real roots only.
+		if p.typedCalls {
+			alternate = append(alternate, p.fileBytes)
+		}
 		alternate = append(alternate, p.file)
 	}
 	updated, graph := analyze(writer == p.descriptor, alternate...)
@@ -154,17 +160,21 @@ func (p *stdoutPlan) byteWriter(writer *ssa.Function) *ssa.Function {
 }
 
 func (p *stdoutPlan) canUseWriter(writer *ssa.Function) bool {
-	return writer != nil && (len(p.builtinCalls) == 0 || p.byteWriter(writer) != nil)
+	return writer != nil && (!p.typedCalls && len(p.builtinCalls) == 0 || p.byteWriter(writer) != nil)
 }
 
 func (p *stdoutPlan) rewrite(writer *ssa.Function) {
-	for _, call := range p.calls {
-		call.call.Common().Value = call.original
-		if writer != nil {
-			call.call.Common().Value = writer
-		}
-	}
 	byteWriter := p.byteWriter(writer)
+	for _, call := range p.calls {
+		callee := call.original
+		if writer != nil {
+			callee = writer
+			if call.original == p.typed {
+				callee = byteWriter
+			}
+		}
+		call.call.Common().Value = callee
+	}
 	for _, site := range p.builtinCalls {
 		common := site.call.Common()
 		*common = site.original
@@ -180,6 +190,9 @@ func (p *stdoutPlan) rewrite(writer *ssa.Function) {
 // file methods reachable even in a link with no calls to them. Look for an
 // actual static or dynamic call path from a root when estimating link size.
 func hasCallPath(graph *callgraph.Graph, roots []*ssa.Function, target *ssa.Function, omitted ssa.CallInstruction) bool {
+	if graph == nil {
+		return false
+	}
 	entry := graph.Nodes[target]
 	if entry == nil {
 		return false

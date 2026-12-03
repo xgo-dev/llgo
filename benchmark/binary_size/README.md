@@ -127,8 +127,9 @@ before formatting. The writer exposes only `Write`, which avoids retaining
 other `*os.File` methods when formatting is their only reachability path. The
 write still uses `os.File.Write`, and debugger builds use the standard source.
 
-Closed `-Oz` builds can generate a concrete formatter for a constant
-`fmt.Sprintf("%v", value)`. WASI Wasm32 uses size-mode wasm-opt. Development
+Closed `-Oz` builds can generate concrete formatters for `fmt.Sprintf("%v", value)`,
+supported constant `fmt.Printf` formats, and `fmt.Println` with supported
+operands. WASI Wasm32 uses size-mode wasm-opt. Development
 builds also support Emscripten J32/J64, macOS arm64 and Linux amd64/arm64 with
 `-Oz -lto=full -deadcodedrop -globaldce=false`. Emscripten also requires
 size-mode wasm-opt. The built-in Cortex-M and ESP32-C3 targets support the

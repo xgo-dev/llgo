@@ -3,15 +3,18 @@
 Emscripten builds initialize the `syscall/js` filesystem host automatically.
 Both Memory32 and Memory64 work with the single-worker scheduler and the bounded
 worker pool. Single-worker ES modules built with
-`-Oz -lto=full -deadcodedrop -globaldce=false -wasm-opt=size` and the default
-linker settings can import the shared `wasm_fs.js` from the loader directory.
-Deploy all files marked
-`deployment` in the build manifest together. The build publishes a minified
-copy of `targets/wasm_fs.js`. The sidecar/attach API also supports embedding and
-custom loaders.
+`-Oz -lto=full -deadcodedrop -globaldce=false` and default linker settings,
+without a source overlay, can import the shared `wasm_fs.js` from the loader
+directory. Deploy all files marked `deployment` in the manifest together.
+The sidecar is a minified copy of `targets/wasm_fs.js`. The attach API supports
+embedding and custom loaders.
 
-In closed size-optimized executables that can omit Go runtime startup and use
-the Emscripten allocator, the build omits the Go filesystem bridge and sidecar.
+Closed executables can omit the Go filesystem bridge and sidecar when they
+omit Go startup or when the compiler proves the filesystem snapshot is
+unobserved. The second case still runs Go startup. For example, specialized
+stdout writes use the host's synchronous or callback-based writer when
+provided. In a browser they stream text to `Module.print`. Callback-based
+hosts can suspend through Asyncify even when the Go scheduler is omitted.
 The loader still exposes the Emscripten `Module.FS` API.
 
 In a browser, Go file operations use the Emscripten runtime thread's `Module.FS`.

@@ -94,3 +94,14 @@ func TestOptionalInitializersWASIPathStateSource(t *testing.T) {
 		t.Fatal("rewrote a different package")
 	}
 }
+
+func TestWASIPathStateGOROOT(t *testing.T) {
+	path := filepath.Join(runtime.GOROOT(), "src", "syscall", "fs_wasip1.go")
+	source, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rewriteWASIPathState(source) == nil {
+		t.Fatalf("unrecognized WASI path state in %s", path)
+	}
+}

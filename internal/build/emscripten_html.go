@@ -90,19 +90,34 @@ func configureEmscriptenESMHost(ctx *context, output string) {
 // filesystem calls. Keep the public Emscripten Module.FS export.
 // A speculative link must still reject unresolved imports.
 func configureEmscriptenLibcLink(ctx *context) {
-	original := ctx.crossCompile.LDFLAGS
+	original := stripEmscriptenBrowserHostFlags(ctx.crossCompile.LDFLAGS)
+	flags := make([]string, 0, len(original))
+	for _, flag := range original {
+		if flag == "-sMALLOC=none" {
+			flag = "-sMALLOC=emmalloc"
+		}
+		flags = append(flags, flag)
+	}
+	ctx.crossCompile.LDFLAGS = flags
+	ctx.omitEmscriptenBrowserHost = true
+}
+
+func configureEmscriptenNoBrowserHostLink(ctx *context) {
+	ctx.crossCompile.LDFLAGS = stripEmscriptenBrowserHostFlags(ctx.crossCompile.LDFLAGS)
+	ctx.omitEmscriptenBrowserHost = true
+}
+
+func stripEmscriptenBrowserHostFlags(original []string) []string {
 	flags := make([]string, 0, len(original))
 	for i := 0; i < len(original); i++ {
 		flag := original[i]
 		switch flag {
-		case "-sMALLOC=none":
-			flag = "-sMALLOC=emmalloc"
 		case emscriptenBrowserFSRoot:
 			continue
-		case "--pre-js", "--js-library":
+		case "--pre-js", "--extern-pre-js", "--js-library":
 			if i+1 < len(original) {
 				switch filepath.Base(original[i+1]) {
-				case wasmFSScriptName, "browser_fs.js", "browser_fs_snapshot.js":
+				case wasmFSScriptName, "wasm_fs_import.mjs", "browser_fs.js", "browser_fs_snapshot.js":
 					i++
 					continue
 				}
@@ -110,8 +125,7 @@ func configureEmscriptenLibcLink(ctx *context) {
 		}
 		flags = append(flags, flag)
 	}
-	ctx.crossCompile.LDFLAGS = flags
-	ctx.omitEmscriptenBrowserHost = true
+	return flags
 }
 
 func publishEmscriptenBrowserHost(ctx *context, output string, verbose bool) error {

@@ -179,6 +179,7 @@ func TestOptionalInitializersWASIEnvironmentSource(t *testing.T) {
 			t.Errorf("rewrote unsupported environment source %q", unsupported)
 		}
 	}
+	pathSource := filepath.Join(srcDir, "fs_wasip1.go")
 	for _, tc := range []struct {
 		name, goos, goarch, tag string
 		base                    map[string][]byte
@@ -188,7 +189,9 @@ func TestOptionalInitializersWASIEnvironmentSource(t *testing.T) {
 		{name: "macOS size profile", goos: "darwin", goarch: "arm64", tag: "llgo.size.native", want: true},
 		{name: "Linux size profile", goos: "linux", goarch: "amd64", tag: "llgo.size.native", want: true},
 		{name: "native ordinary profile", goos: "linux", goarch: "amd64"},
-		{name: "WASI user overlay", goos: "wasip1", goarch: "wasm", tag: "llgo.size.wasi", base: map[string][]byte{name: source}},
+		{name: "WASI user overlay", goos: "wasip1", goarch: "wasm", tag: "llgo.size.wasi", base: map[string][]byte{
+			name: source, pathSource: []byte("package syscall\n"),
+		}},
 		{name: "native user overlay", goos: "darwin", goarch: "arm64", tag: "llgo.size.native", base: map[string][]byte{name: source}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -196,8 +199,12 @@ func TestOptionalInitializersWASIEnvironmentSource(t *testing.T) {
 			if tc.tag != "" {
 				tags = append(tags, tc.tag)
 			}
+			var readStderr func() string
+			if len(tc.base) != 0 {
+				readStderr = captureStderr(t)
+			}
 			_, overlay, _, err := applySourcePatchForPkg(tc.base, nil, env.LLGoRuntimeDir(), runtime.GOROOT(), "syscall", sourcePatchBuildContext{
-				goos: tc.goos, goarch: tc.goarch, goversion: runtime.Version(), targetTags: tags,
+				goos: tc.goos, goarch: tc.goarch, goversion: runtime.Version(), targetTags: tags, verbose: readStderr != nil,
 			})
 			if err != nil {
 				t.Fatal(err)
@@ -205,6 +212,20 @@ func TestOptionalInitializersWASIEnvironmentSource(t *testing.T) {
 			_, installed := overlay[filepath.Join(srcDir, "z_llgo_patch_"+environmentSizePatch)]
 			if installed != tc.want || strings.Contains(string(overlay[name]), "func llgoGetenvWithLock(") != tc.want {
 				t.Fatalf("environment patch installed = %v, want %v", installed, tc.want)
+			}
+			if readStderr != nil {
+				output := readStderr()
+				for file, contents := range tc.base {
+					if updated, ok := overlay[file]; ok && string(updated) != string(contents) {
+						t.Fatalf("rewrote user overlay %s", file)
+					}
+				}
+				if !strings.Contains(output, "retain standard environment initialization") {
+					t.Fatalf("overlaid environment source should be retained: %s", output)
+				}
+				if tc.goos == "wasip1" && !strings.Contains(output, "retain WASI path state") {
+					t.Fatalf("overlaid path source should be retained: %s", output)
+				}
 			}
 		})
 	}
@@ -236,5 +257,16 @@ func Getenv(key string) (string, bool) {
 		!strings.Contains(fallback, "return llgoGetenvWithoutLock(key)") ||
 		!strings.Contains(fallback, "envOnce.Do(other)") {
 		t.Fatalf("unrecognized initialization changed:\n%s", fallback)
+	}
+}
+
+func TestEnvironmentLookupGOROOT(t *testing.T) {
+	path := filepath.Join(runtime.GOROOT(), "src", "syscall", "env_unix.go")
+	source, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rewriteEnvironmentLookup(source) == nil {
+		t.Fatalf("unrecognized environment lookup in %s", path)
 	}
 }
