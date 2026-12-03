@@ -373,7 +373,7 @@ func TestCgoFlagsAndPackageHelpersGuards(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	preambles, decls, err := parseCgoFilePreambles(commandEnv{}, nil, fset, []*ast.File{goodParsed}, "C")
+	preambles, decls, err := parseCgoFilePreambles(commandEnv{}, nil, fset, []*ast.File{goodParsed}, "C", "")
 	if err != nil || len(preambles) != 1 || len(decls) != 2 {
 		t.Fatalf("parseCgoFilePreambles(good) = %d preambles, %d decls, %v", len(preambles), len(decls), err)
 	}
@@ -385,7 +385,7 @@ func TestCgoFlagsAndPackageHelpersGuards(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := parseCgoFilePreambles(commandEnv{}, nil, fset, []*ast.File{parsed}, "C"); err == nil {
+	if _, _, err := parseCgoFilePreambles(commandEnv{}, nil, fset, []*ast.File{parsed}, "C", ""); err == nil {
 		t.Fatal("expected parseCgoFilePreambles error for invalid #cgo directive")
 	}
 }

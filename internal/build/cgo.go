@@ -54,8 +54,8 @@ type cgoSrcFile struct {
 }
 
 type cgoPreamble struct {
-	goFile string
-	src    string
+	sourceDir string
+	src       string
 }
 
 const (
@@ -405,7 +405,10 @@ func parseCgoWithCommandEnv(commands commandEnv, buildCtx *build.Context, pkg *a
 		}
 	}
 
-	preambles, cdecls, err = parseCgoFilePreambles(commands, buildCtx, pkg.Fset, files, "unsafe")
+	// Rewritten cgo files can live in the Go build cache. Use the source
+	// package directory for header lookup and ${SRCDIR}.
+	sourcePkg := buildCgoSourcePackage(pkg, files)
+	preambles, cdecls, err = parseCgoFilePreambles(commands, buildCtx, pkg.Fset, files, "unsafe", sourcePkg.Dir)
 	return
 }
 
@@ -505,7 +508,7 @@ func cgoCompilationFlags(commands commandEnv, preambles []cgoPreamble, decls []c
 	var incFlags []string
 	incDirs := make(map[string]none)
 	for _, preamble := range preambles {
-		dir := filepath.Dir(preamble.goFile)
+		dir := preamble.sourceDir
 		if _, ok := incDirs[dir]; !ok {
 			incDirs[dir] = none{}
 			incFlags = append(incFlags, "-I"+dir)
@@ -561,7 +564,7 @@ func splitCgoEnvFlags(commands commandEnv, key string) ([]string, error) {
 	return fields, nil
 }
 
-func parseCgoFilePreambles(commands commandEnv, buildCtx *build.Context, fset *token.FileSet, files []*ast.File, importPath string) (preambles []cgoPreamble, decls []cgoDecl, err error) {
+func parseCgoFilePreambles(commands commandEnv, buildCtx *build.Context, fset *token.FileSet, files []*ast.File, importPath, packageDir string) (preambles []cgoPreamble, decls []cgoDecl, err error) {
 	for _, file := range files {
 		for _, node := range file.Decls {
 			decl, ok := node.(*ast.GenDecl)
@@ -589,8 +592,11 @@ func parseCgoFilePreambles(commands commandEnv, buildCtx *build.Context, fset *t
 				if doc == nil {
 					continue
 				}
-				sourceFile := fset.PositionFor(doc.Pos(), false).Filename
-				preamble, flags, err := parseCgoPreambleWithCommandEnv(commands, buildCtx, fset.Position(doc.Pos()), sourceFile, doc.Text())
+				sourceDir := packageDir
+				if sourceDir == "" {
+					sourceDir = filepath.Dir(fset.PositionFor(doc.Pos(), false).Filename)
+				}
+				preamble, flags, err := parseCgoPreambleWithCommandEnv(commands, buildCtx, fset.Position(doc.Pos()), sourceDir, doc.Text())
 				if err != nil {
 					return nil, nil, err
 				}
@@ -603,18 +609,17 @@ func parseCgoFilePreambles(commands commandEnv, buildCtx *build.Context, fset *t
 }
 
 func parseCgoPreamble(pos token.Position, text string) (preamble cgoPreamble, decls []cgoDecl, err error) {
-	return parseCgoPreambleWithCommandEnv(commandEnv{}, nil, pos, pos.Filename, text)
+	return parseCgoPreambleWithCommandEnv(commandEnv{}, nil, pos, filepath.Dir(pos.Filename), text)
 }
 
-func parseCgoPreambleWithCommandEnv(commands commandEnv, buildCtx *build.Context, pos token.Position, sourceFile, text string) (preamble cgoPreamble, decls []cgoDecl, err error) {
-	sourceDir := filepath.Dir(sourceFile)
+func parseCgoPreambleWithCommandEnv(commands commandEnv, buildCtx *build.Context, pos token.Position, sourceDir, text string) (preamble cgoPreamble, decls []cgoDecl, err error) {
 	if !filepath.IsAbs(sourceDir) {
 		sourceDir, err = filepath.Abs(filepath.Join(commands.dir, sourceDir))
 		if err != nil {
 			return
 		}
 	}
-	sourceDir = filepath.ToSlash(sourceDir)
+	flagSourceDir := filepath.ToSlash(sourceDir)
 	b := strings.Builder{}
 	fline := pos.Line
 	fname := pos.Filename
@@ -625,7 +630,7 @@ func parseCgoPreambleWithCommandEnv(commands commandEnv, buildCtx *build.Context
 		line = strings.TrimSpace(line)
 		if strings.HasPrefix(line, "#cgo ") {
 			var cgoDecls []cgoDecl
-			cgoDecls, err = parseCgoDeclWithCommandEnv(commands, buildCtx, sourceDir, line)
+			cgoDecls, err = parseCgoDeclWithCommandEnv(commands, buildCtx, flagSourceDir, line)
 			if err != nil {
 				return
 			}
@@ -637,8 +642,8 @@ func parseCgoPreambleWithCommandEnv(commands commandEnv, buildCtx *build.Context
 		}
 	}
 	preamble = cgoPreamble{
-		goFile: sourceFile,
-		src:    b.String(),
+		sourceDir: sourceDir,
+		src:       b.String(),
 	}
 	return
 }

@@ -336,8 +336,7 @@ ASM_SYM:
 
 func TestCgoCompilationFlagsPreservesGroupOrder(t *testing.T) {
 	dir := t.TempDir()
-	goFile := filepath.Join(dir, "main.go")
-	preambles := []cgoPreamble{{goFile: goFile}}
+	preambles := []cgoPreamble{{sourceDir: dir}}
 	decls := []cgoDecl{
 		{cppflags: []string{"-DREVIEW_VALUE=20", "-DCPP_DECL=1"}},
 		{cflags: []string{"-DC_DECL=1"}},

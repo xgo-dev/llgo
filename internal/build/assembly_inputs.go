@@ -71,7 +71,7 @@ func cgoAssemblyInputs(ctx *context, pkg *packages.Package, explicit []llgoFileI
 		}
 	}
 	buildCtx := cgoBuildContext(ctx)
-	preambles, decls, err := parseCgoFilePreambles(ctx.commands, &buildCtx, fset, files, "C")
+	preambles, decls, err := parseCgoFilePreambles(ctx.commands, &buildCtx, fset, files, "C", pkg.Dir)
 	if err != nil {
 		return nil, err
 	}

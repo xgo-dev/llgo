@@ -211,7 +211,7 @@ fi
 		commands,
 		&buildCtx,
 		token.Position{Filename: "request.go", Line: 1},
-		"request.go",
+		".",
 		text,
 	)
 	if err != nil {
@@ -261,16 +261,15 @@ func TestParseCgoPreambleDelegatesToCommandEnvParser(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if preamble.goFile != "request.go" || preamble.src == "" || !reflect.DeepEqual(decls, []cgoDecl{{cflags: []string{"-I/request/include"}}}) {
+	if !filepath.IsAbs(preamble.sourceDir) || preamble.src == "" || !reflect.DeepEqual(decls, []cgoDecl{{cflags: []string{"-I/request/include"}}}) {
 		t.Fatalf("parseCgoPreamble() = %#v, %#v", preamble, decls)
 	}
 }
 
 func TestParseCgoPreambleExpandsSourceDir(t *testing.T) {
 	sourceDir := filepath.Join(t.TempDir(), "header with spaces")
-	sourceFile := filepath.Join(sourceDir, "original.go")
 	pos := token.Position{Filename: "logical/path.go", Line: 21}
-	preamble, decls, err := parseCgoPreambleWithCommandEnv(commandEnv{}, nil, pos, sourceFile, `
+	preamble, decls, err := parseCgoPreambleWithCommandEnv(commandEnv{}, nil, pos, sourceDir, `
 #cgo CPPFLAGS: -I${SRCDIR}/vendorhdr
 #cgo CFLAGS: -I${SRCDIR}/c
 #cgo CXXFLAGS: -I${SRCDIR}/cxx
@@ -286,8 +285,30 @@ func TestParseCgoPreambleExpandsSourceDir(t *testing.T) {
 		{cxxflags: []string{"-I" + dir + "/cxx"}},
 		{ldflags: []string{"-L" + dir + "/lib"}},
 	}
-	if preamble.goFile != sourceFile || !strings.HasPrefix(preamble.src, "#line 21 \"logical/path.go\"\n") || !reflect.DeepEqual(decls, want) {
+	if preamble.sourceDir != sourceDir || !strings.HasPrefix(preamble.src, "#line 21 \"logical/path.go\"\n") || !reflect.DeepEqual(decls, want) {
 		t.Fatalf("preamble = %#v, directives = %#v, want %#v", preamble, decls, want)
+	}
+}
+
+func TestParseCgoUsesSourcePackageDirForRewrittenFiles(t *testing.T) {
+	sourceDir := t.TempDir()
+	fset := token.NewFileSet()
+	file, err := parser.ParseFile(fset, filepath.Join(t.TempDir(), "generated.cgo1.go"), `package p
+/* #cgo CFLAGS: -I${SRCDIR}/headers */
+import "unsafe"
+`, parser.ParseComments)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pkg := &aPackage{Package: &packages.Package{Dir: sourceDir, Fset: fset}}
+	_, preambles, decls, err := parseCgo_(nil, pkg, []*ast.File{file})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cflags, _, _, err := cgoCompilationFlags(commandEnv{}, preambles, decls, false)
+	want := []string{"-I" + sourceDir, "-I" + filepath.ToSlash(sourceDir) + "/headers"}
+	if err != nil || !reflect.DeepEqual(cflags, want) {
+		t.Fatalf("C flags = %v, %v, want %v", cflags, err, want)
 	}
 }
 
