@@ -149,6 +149,20 @@ func TestMain(m *testing.M) {
 			fmt.Fprintln(os.Stderr, "link failed")
 			os.Exit(8)
 		}
+		if symbol, ok := strings.CutPrefix(mode, "undefined:"); ok {
+			fmt.Fprintln(os.Stderr, "undefined symbol:", symbol)
+			os.Exit(8)
+		}
+		if mode == "require-compact-float" {
+			if !slices.Contains(os.Args, "float-marker.o") {
+				fmt.Fprintln(os.Stderr, "undefined symbol:", espPrintfFloatMarker)
+				os.Exit(8)
+			}
+			if !slices.Contains(os.Args, "compact-entry.o") || !slices.Contains(os.Args, espPrintfFloatRoot) {
+				fmt.Fprintln(os.Stderr, "retry lost compact startup or the float root")
+				os.Exit(8)
+			}
+		}
 		if mode == "missing-output" {
 			os.Exit(0)
 		}
@@ -162,6 +176,17 @@ func TestMain(m *testing.M) {
 		if output == "" {
 			fmt.Fprintln(os.Stderr, "missing -o")
 			os.Exit(9)
+		}
+		if mode == "reject-direct-wasm" && slices.Contains(os.Args, "-sERROR_ON_UNDEFINED_SYMBOLS=1") {
+			if err := os.WriteFile(filepath.Join(filepath.Dir(output), "failed-probe.js"), nil, 0o666); err != nil {
+				fmt.Fprintln(os.Stderr, err)
+				os.Exit(10)
+			}
+			fmt.Fprintln(os.Stderr, "undefined symbol:", emscriptenSchedulerMarker)
+			os.Exit(8)
+		}
+		if mode == "reject-direct-wasm" {
+			mode = "write-wasm"
 		}
 		payload := "linked"
 		if mode == "write-wasm" {

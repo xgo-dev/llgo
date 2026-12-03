@@ -334,37 +334,6 @@ var Stderr = NewFile(2, "/dev/stderr")
 	}
 }
 
-func TestOptionalInitializersStandardFileDescriptorSource(t *testing.T) {
-	for _, tc := range []struct {
-		name, decl, init string
-		match            bool
-	}{
-		{"system descriptor", "", `NewFile(uintptr(syscall.Stdout), "/dev/stdout")`, true},
-		{"wrong system descriptor", "", `NewFile(uintptr(syscall.Stdin), "/dev/stdout")`, false},
-		{"local descriptor", "var fd = 1", `NewFile(uintptr(fd), "/dev/stdout")`, false},
-		{"computed descriptor", "func fd() int { return syscall.Stdout }", `NewFile(uintptr(fd()), "/dev/stdout")`, false},
-		{"different constructor signature", "", `NewFile(uintptr(syscall.Stdout), "/dev/stdout", true)`, false},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			prog := ssa.NewProgram(token.NewFileSet(), ssa.SanityCheckFunctions)
-			sys := checkFormatTestPackage(t, prog.Fset, "syscall", "package syscall; var Stdout, Stdin = 1, 0", types.Config{})
-			prog.CreatePackage(sys.Types, sys.Syntax, sys.TypesInfo, true)
-			args := "uintptr, string"
-			if tc.name == "different constructor signature" {
-				args += ", bool"
-			}
-			src := "package os\nimport \"syscall\"\ntype File struct{}\nfunc NewFile(" + args + ") *File {return new(File)}\n" + tc.decl + "\nvar Stdout = " + tc.init
-			pkg := checkFormatTestPackage(t, prog.Fset, "os", src, types.Config{Importer: codecInitTestImporter{"syscall": sys.Types}, DisableUnusedImportCheck: true})
-			osPkg := prog.CreatePackage(pkg.Types, pkg.Syntax, pkg.TypesInfo, true)
-			prog.Build()
-			groups := optionalStandardFileInitializers(osPkg.Func("init"))
-			if tc.match && (len(groups) != 1 || groups[0].Global.Name() != "Stdout") || !tc.match && len(groups) != 0 {
-				t.Fatalf("standard file groups = %v", groups)
-			}
-		})
-	}
-}
-
 func TestOptionalInitializersStdout(t *testing.T) {
 	if !buildenv.Dev {
 		t.Skip("stdout specialization requires DCE")
@@ -376,7 +345,9 @@ func TestOptionalInitializersStdout(t *testing.T) {
 		embedded          bool
 		native            bool
 		writer            string
+		compact           bool
 		rawAlias          bool
+		externalFlags     bool
 	}{
 		{name: "literal", body: `fmt.Printf("hello")`, writer: "llgoWriteStdoutDescriptor"},
 		{name: "deferred", body: `defer fmt.Printf("hello")`, writer: "llgoWriteStdoutDescriptor"},
@@ -387,8 +358,10 @@ func TestOptionalInitializersStdout(t *testing.T) {
 		{name: "other descriptor", body: `println(os.Stderr); fmt.Printf("hello")`},
 		{name: "assembly reference", body: `fmt.Printf("hello")`, assembly: []string{"os.Stdout"}},
 		{name: "no literal calls", body: `fmt.Printf(os.Dynamic())`},
-		{name: "embedded literal", embedded: true, body: `fmt.Printf("hello")`, writer: "llgoWriteStdoutDescriptor"},
+		{name: "embedded literal", embedded: true, body: `fmt.Printf("hello")`, writer: "llgoWriteStdoutDescriptor", compact: true},
+		{name: "embedded observed result", embedded: true, body: `n, err := fmt.Printf("hello"); if err != nil || n != 5 { panic("failed") }`, writer: "llgoWriteStdoutDescriptor"},
 		{name: "embedded raw alias", embedded: true, rawAlias: true, body: `fmt.Printf("hello")`},
+		{name: "embedded linker flags", embedded: true, externalFlags: true, body: `fmt.Printf("hello")`, writer: "llgoWriteStdoutDescriptor"},
 		{name: "embedded descriptor read", embedded: true, body: `println(syscall.Stdout); fmt.Printf("hello")`, writer: "llgoWriteStdoutDescriptor"},
 		{name: "embedded file writer", embedded: true, body: `os.WriteFile(); fmt.Printf("hello")`, writer: "llgoWriteClosedStdout"},
 		{name: "embedded descriptor write", embedded: true, body: `syscall.Stdout = 2; fmt.Printf("hello")`},
@@ -440,6 +413,7 @@ func NewFile(uintptr, string) *File { return new(File) }
 func Dynamic() string { return "runtime format" }
 func WriteFile() { new(poll.FD).Write("file") }
 func llgoWriteStdoutDescriptor(s string) (int, error) { println(s); return len(s), nil }
+func llgoWriteStdoutDiscard(s string) (int, error) { return len(s), nil }
 `+files+fileWriter)
 			add("fmt", `package fmt
 import "os"
@@ -493,7 +467,7 @@ func main() {`+tc.body+"}"+rawAlias)
 			if plan == nil {
 				t.Fatal("missing stdout plan")
 			}
-			configureOptionalInitializers(ctx, goroot, &linkPruningInputs{roots: tc.assembly})
+			omitted := configureOptionalInitializers(ctx, goroot, &linkPruningInputs{roots: tc.assembly})
 			callee := plan.regular
 			if tc.writer != "" {
 				callee = prog.ImportedPackage("os").Func(tc.writer)
@@ -514,6 +488,46 @@ func main() {`+tc.body+"}"+rawAlias)
 				if got := call.call.Common().StaticCallee(); got != callee {
 					t.Fatalf("callee = %v, want %v", got, callee)
 				}
+			}
+			if tc.embedded {
+				if tc.externalFlags {
+					ctx.commands.environ = []string{"CCFLAGS=-DEXTERNAL"}
+				}
+				configureEmbeddedStartup(ctx, goroot, &linkPruningInputs{roots: tc.assembly}, omitted)
+				if ctx.probeEmbeddedStartup != tc.compact {
+					t.Fatalf("compact startup=%t, want %t", ctx.probeEmbeddedStartup, tc.compact)
+				}
+			}
+		})
+	}
+}
+
+func TestOptionalInitializersStandardFileDescriptorSource(t *testing.T) {
+	for _, tc := range []struct {
+		name, decl, init string
+		match            bool
+	}{
+		{"system descriptor", "", `NewFile(uintptr(syscall.Stdout), "/dev/stdout")`, true},
+		{"wrong system descriptor", "", `NewFile(uintptr(syscall.Stdin), "/dev/stdout")`, false},
+		{"local descriptor", "var fd = 1", `NewFile(uintptr(fd), "/dev/stdout")`, false},
+		{"computed descriptor", "func fd() int { return syscall.Stdout }", `NewFile(uintptr(fd()), "/dev/stdout")`, false},
+		{"different constructor signature", "", `NewFile(uintptr(syscall.Stdout), "/dev/stdout", true)`, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			prog := ssa.NewProgram(token.NewFileSet(), ssa.SanityCheckFunctions)
+			sys := checkFormatTestPackage(t, prog.Fset, "syscall", "package syscall; var Stdout, Stdin = 1, 0", types.Config{})
+			prog.CreatePackage(sys.Types, sys.Syntax, sys.TypesInfo, true)
+			args := "uintptr, string"
+			if tc.name == "different constructor signature" {
+				args += ", bool"
+			}
+			src := "package os\nimport \"syscall\"\ntype File struct{}\nfunc NewFile(" + args + ") *File {return new(File)}\n" + tc.decl + "\nvar Stdout = " + tc.init
+			pkg := checkFormatTestPackage(t, prog.Fset, "os", src, types.Config{Importer: codecInitTestImporter{"syscall": sys.Types}, DisableUnusedImportCheck: true})
+			osPkg := prog.CreatePackage(pkg.Types, pkg.Syntax, pkg.TypesInfo, true)
+			prog.Build()
+			groups := optionalStandardFileInitializers(osPkg.Func("init"))
+			if tc.match && (len(groups) != 1 || groups[0].Global.Name() != "Stdout") || !tc.match && len(groups) != 0 {
+				t.Fatalf("standard file groups = %v", groups)
 			}
 		})
 	}
