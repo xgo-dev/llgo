@@ -1122,7 +1122,8 @@ jobs:
     if: needs.prepare.outputs.run_code_ci == 'true'
     needs: prepare
     name: wasm-runtime (${{ matrix.suite }})
-    timeout-minutes: 60
+    # A cold SIMD run reaches Memory64 Full LTO near the 60-minute limit.
+    timeout-minutes: ${{ matrix.suite == 'simd' && 90 || 60 }}
     strategy:
       fail-fast: false
       matrix:
