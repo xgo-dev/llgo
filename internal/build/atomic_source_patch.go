@@ -42,11 +42,11 @@ func validateAtomicSourcePatchOwners(assembly []byte, declarations, bodies [][]b
 	if len(want) != entries {
 		return fmt.Errorf("%s atomic source has %d entries, want the reviewed complete %d", arch, len(want), entries)
 	}
-	original, err := atomicSourcePatchFunctionsForArch(declarations, arch)
+	original, err := sourcePatchFunctions(declarations)
 	if err != nil {
 		return err
 	}
-	replacements, err := atomicSourcePatchFunctionsForArch(bodies, arch)
+	replacements, err := sourcePatchFunctions(bodies)
 	if err != nil {
 		return err
 	}
@@ -73,11 +73,7 @@ func validateAtomicSourcePatchOwners(assembly []byte, declarations, bodies [][]b
 	return nil
 }
 
-func atomicSourcePatchFunctions(sources [][]byte) (map[string]*ast.FuncDecl, error) {
-	return atomicSourcePatchFunctionsForArch(sources, "ARM64")
-}
-
-func atomicSourcePatchFunctionsForArch(sources [][]byte, arch string) (map[string]*ast.FuncDecl, error) {
+func sourcePatchFunctions(sources [][]byte) (map[string]*ast.FuncDecl, error) {
 	functions := make(map[string]*ast.FuncDecl)
 	for _, source := range sources {
 		file, err := parser.ParseFile(token.NewFileSet(), "owner.go", source, parser.ParseComments)
@@ -87,7 +83,7 @@ func atomicSourcePatchFunctionsForArch(sources [][]byte, arch string) (map[strin
 		for _, declaration := range file.Decls {
 			if function, ok := declaration.(*ast.FuncDecl); ok && function.Recv == nil {
 				if functions[function.Name.Name] != nil {
-					return nil, fmt.Errorf("duplicate %s atomic Go owner %q", arch, function.Name.Name)
+					return nil, fmt.Errorf("duplicate Go function owner %q", function.Name.Name)
 				}
 				functions[function.Name.Name] = function
 			}

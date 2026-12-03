@@ -156,11 +156,11 @@ func gcScanSourcePatchView(dir string, entries []os.DirEntry, buildCtx build.Con
 	if len(seen) != len(gcScanReviewedSources) || pcDeclarations != 1 {
 		return nil, fmt.Errorf("incomplete gc scan source group")
 	}
-	originals, err := atomicSourcePatchFunctions(declarations)
+	originals, err := sourcePatchFunctions(declarations)
 	if err != nil {
 		return nil, err
 	}
-	replacements, err := atomicSourcePatchFunctions([][]byte{body})
+	replacements, err := sourcePatchFunctions([][]byte{body})
 	if err != nil {
 		return nil, err
 	}

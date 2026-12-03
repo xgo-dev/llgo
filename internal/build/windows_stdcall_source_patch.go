@@ -122,11 +122,11 @@ func windowsStdCallSourcePatchView(dir string, entries []os.DirEntry, ctx build.
 	if seen != 2 {
 		return nil, fmt.Errorf("incomplete selected Windows syscall source group")
 	}
-	before, err := atomicSourcePatchFunctions(originals)
+	before, err := sourcePatchFunctions(originals)
 	if err != nil {
 		return nil, err
 	}
-	after, err := atomicSourcePatchFunctions([][]byte{body})
+	after, err := sourcePatchFunctions([][]byte{body})
 	if err != nil {
 		return nil, err
 	}

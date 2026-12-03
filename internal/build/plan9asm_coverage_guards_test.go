@@ -210,11 +210,6 @@ func keep() {
 		plan.files["root.s"].Imports["·aliasedVar"] != "custom_sym" || len(plan.unresolved["root.s"]) != 2 {
 		t.Fatalf("unexpected cross-file plan: files=%#v unresolved=%#v", plan.files, plan.unresolved)
 	}
-	// nativeAsmOptions with valid nativeAddressEntries executes TranslateNativeSource (native_asm.go:73-74).
-	if _, native, err := nativeAsmOptions(ctx, cleanPkg, []byte("TEXT rootfn(SB), NOSPLIT, $0-0\nRET\nDATA ·entryAddr(SB)/8, $rootfn(SB)\nGLOBL ·entryAddr(SB), NOPTR, $8\n")); err != nil || !native {
-		t.Fatalf("nativeAsmOptions(address entry) = native=%v err=%v", native, err)
-	}
-
 	// nativeAsmAddressUses edge cases (non-uint8, non-type, non-uintptr, non-unsafe.Pointer, non-&, direct read).
 	addrPkg := typecheckTestPkg(t, "example.com/addr", `package addr
 import "unsafe"

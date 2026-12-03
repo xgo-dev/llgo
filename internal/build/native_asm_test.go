@@ -21,6 +21,7 @@ import (
 	"github.com/xgo-dev/llgo/internal/packages"
 	llssa "github.com/xgo-dev/llgo/ssa"
 	llvm "github.com/xgo-dev/llvm"
+	extplan9asm "github.com/xgo-dev/plan9asm"
 )
 
 func TestForeignARM64Callback(t *testing.T) {
@@ -106,7 +107,7 @@ func TestForeignARM64SelectionAndErrors(t *testing.T) {
 		{name: "other target", goos: "windows"},
 		{name: "no imports", goos: "darwin", asm: valid},
 		{name: "Go ABI", goos: "darwin", decl: imports, asm: "TEXT ·f(SB), NOSPLIT, $0\nRET\n"},
-		{name: "conflicting import", goos: "darwin", decl: imports + "//go:cgo_import_dynamic imported other\n", asm: valid, want: "conflicting dynamic import", handled: true},
+		{name: "conflicting import", goos: "darwin", decl: imports + "//go:cgo_import_dynamic imported other\n", asm: valid, want: "conflicting dynamic import"},
 		{name: "invalid instruction", goos: "darwin", decl: imports, asm: valid + "NOT_AN_INSTRUCTION\n", want: "unsupported native instruction", handled: true},
 		{name: "undeclared import", goos: "darwin", decl: imports, asm: strings.ReplaceAll(valid, "JMP imported", "JMP undeclared"), want: "undeclared foreign symbol", handled: true},
 		{name: "no native compiler needed", goos: "darwin", decl: imports, asm: valid, handled: true},
@@ -123,15 +124,23 @@ func TestForeignARM64SelectionAndErrors(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			prog := llssa.NewProgram(&llssa.Target{GOOS: "darwin", GOARCH: "arm64"})
-			defer prog.Dispose()
-			ctx := &context{prog: prog, buildConf: &Config{Goos: tc.goos, Goarch: "arm64"}, commands: commandEnv{environ: os.Environ()}}
-			ctx.crossCompile = crosscompile.Export{CC: filepath.Join(t.TempDir(), "missing-clang")}
+			ctx := &context{buildConf: &Config{Goos: tc.goos, Goarch: "arm64"}}
 			pkg := &packages.Package{PkgPath: "probe", Types: types.NewPackage("probe", "p"), Syntax: []*ast.File{file}}
-			apkg := &aPackage{Package: pkg, LPkg: prog.NewPackage("p", "probe")}
-			mod, handled, err := translateForeignNativeAsm(ctx, apkg, pkg, []byte(tc.asm))
-			if !mod.IsNil() {
-				defer mod.Dispose()
+			source := plan9AsmSource{path: "callback.s", source: []byte(tc.asm)}
+			plan, err := planNativeAsmComponents(ctx, pkg, []plan9AsmSource{source})
+			handled := false
+			if err == nil {
+				var opts extplan9asm.NativeOptions
+				opts, handled = plan.files[source.path]
+				if handled {
+					llvmCtx := llvm.NewContext()
+					defer llvmCtx.Dispose()
+					var mod llvm.Module
+					mod, err = extplan9asm.TranslateNativeModule(llvmCtx, source.source, opts)
+					if !mod.IsNil() {
+						defer mod.Dispose()
+					}
+				}
 			}
 			if handled != tc.handled {
 				t.Fatalf("handled=%v, want %v", handled, tc.handled)

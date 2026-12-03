@@ -39,9 +39,9 @@ func llgoFileIsAssembly(ctx *context, args []string, path string) bool {
 	return assembly
 }
 
-// cgoAssemblyInputs gives every selected GCC assembly file a real compiler
-// owner. Go's runtime/cgo is mixed: gcc_* uses GCC/Clang, the other files use
-// the Go assembler. Extension case alone cannot distinguish those languages.
+// cgoAssemblyInputs follows cmd/go's assembly ownership in cgo packages.
+// Both .s and .S go to the C toolchain. In runtime/cgo, only gcc_* goes to
+// the C toolchain and the remaining assembly uses the Go assembler.
 func cgoAssemblyInputs(ctx *context, pkg *packages.Package, explicit []llgoFileInput) ([]llgoFileInput, error) {
 	if cgoDisabled(ctx.commands) {
 		return nil, nil

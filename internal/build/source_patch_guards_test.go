@@ -492,8 +492,8 @@ func llgoStdCallAddr() uintptr { return 1 }
 		t.Fatal(err)
 	}
 	entriesDup, _ := os.ReadDir(dir)
-	if _, err := windowsStdCallSourcePatchView(dir, entriesDup, ctx, readDisk, nil, patchName, validBody, wantSkips); err == nil {
-		t.Fatal("expected duplicate Go function owner error")
+	if _, err := windowsStdCallSourcePatchView(dir, entriesDup, ctx, readDisk, nil, patchName, validBody, wantSkips); err == nil || !strings.Contains(err.Error(), `duplicate Go function owner "StdCall"`) {
+		t.Fatalf("duplicate Windows Go function owner: %v", err)
 	}
 	_ = os.Remove(dupPath)
 }
@@ -712,8 +712,8 @@ func FilterNilAVX512(n int) { _ = llgoGCScanFactor(n) }
 		t.Fatal(err)
 	}
 	entriesDup, _ := os.ReadDir(dir)
-	if _, err := gcScanSourcePatchView(dir, entriesDup, ctx, readDisk, nil, validBody, wantSkips); err == nil {
-		t.Fatal("expected duplicate Go function owner error in gcScanSourcePatchView")
+	if _, err := gcScanSourcePatchView(dir, entriesDup, ctx, readDisk, nil, validBody, wantSkips); err == nil || !strings.Contains(err.Error(), `duplicate Go function owner "ExpandAVX512"`) {
+		t.Fatalf("duplicate gc scan Go function owner: %v", err)
 	}
 	_ = os.Remove(dupPath)
 }
