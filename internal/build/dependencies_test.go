@@ -139,3 +139,43 @@ func TestLinkedPackageClosureUsesPreparedOutput(t *testing.T) {
 		t.Fatalf("metadata-only load dropped the prepared package: %v", got)
 	}
 }
+
+func TestLinkedPackageClosureSelectsEachRootsTestVariants(t *testing.T) {
+	ordinary := &packages.Package{ID: "p", PkgPath: "p", ExportFile: "p.a"}
+	extra := &packages.Package{ID: "helper", PkgPath: "helper", ExportFile: "helper.a"}
+	augmented := &packages.Package{
+		ID: "p [p.test]", PkgPath: "p", ForTest: "p", ExportFile: "augmented.a",
+		Imports: map[string]*packages.Package{"helper": extra},
+	}
+	runtimePkg := &packages.Package{
+		ID: llssa.PkgRuntime, PkgPath: llssa.PkgRuntime, ExportFile: "runtime.a",
+		Imports: map[string]*packages.Package{"p": ordinary},
+	}
+	makeRoot := func(path string, dep *packages.Package) *packages.Package {
+		return &packages.Package{
+			ID: path, PkgPath: path, ExportFile: path + ".a",
+			Imports: map[string]*packages.Package{"p": dep},
+		}
+	}
+	pTest, qTest := makeRoot("p.test", augmented), makeRoot("q.test", ordinary)
+	ctx := &context{mode: ModeTest, pkgs: make(map[*packages.Package]Package)}
+	for _, pkg := range []*packages.Package{ordinary, extra, augmented, runtimePkg, pTest, qTest} {
+		ctx.pkgs[pkg] = &aPackage{Package: pkg, ArchiveFile: pkg.ExportFile}
+	}
+	for _, tc := range []struct {
+		root *packages.Package
+		want []string
+	}{
+		{pTest, []string{extra.ID, augmented.ID, pTest.ID, runtimePkg.ID}},
+		{qTest, []string{ordinary.ID, qTest.ID, runtimePkg.ID}},
+		{nil, []string{ordinary.ID, runtimePkg.ID}},
+	} {
+		var got []string
+		for _, pkg := range linkedPackageClosure(ctx, tc.root, []Package{ctx.pkgs[runtimePkg]}) {
+			got = append(got, pkg.ID)
+		}
+		if !reflect.DeepEqual(got, tc.want) {
+			t.Errorf("linkedPackageClosure(%v) = %v, want %v", tc.root, got, tc.want)
+		}
+	}
+}

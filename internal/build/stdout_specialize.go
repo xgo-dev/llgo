@@ -20,6 +20,7 @@ type stdoutPlan struct {
 	entry                                     *ssa.Package
 	regular, typed, file, descriptor          *ssa.Function
 	pollWrite, selected                       *ssa.Function
+	discard                                   *ssa.Function
 	calls                                     []stdoutCall
 	typedCalls                                bool
 	builtinClosed, fileBytes, descriptorBytes *ssa.Function
@@ -56,7 +57,7 @@ func newStdoutPlan(ctx *context) *stdoutPlan {
 	if regular == nil || file == nil && descriptor == nil {
 		return nil
 	}
-	plan := &stdoutPlan{entry: entry, regular: regular, typed: fmtPkg.Func("LlgoPrintfValue"), file: file, descriptor: descriptor}
+	plan := &stdoutPlan{entry: entry, regular: regular, typed: fmtPkg.Func("LlgoPrintfValue"), file: file, descriptor: descriptor, discard: osPkg.Func("llgoWriteStdoutDiscard")}
 	plan.builtinClosed = fmtPkg.Func(fmtspecialize.BuiltinPrintfClosed)
 	plan.fileBytes = osPkg.Func("llgoWriteClosedStdoutBytes")
 	plan.descriptorBytes = osPkg.Func("llgoWriteStdoutDescriptorBytes")
