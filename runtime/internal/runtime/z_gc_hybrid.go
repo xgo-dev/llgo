@@ -82,10 +82,18 @@ func AllocAtomicU(size uintptr) unsafe.Pointer {
 
 // AllocAtomicZ allocates zero-initialized pointer-free memory.
 func AllocAtomicZ(size uintptr) unsafe.Pointer {
-	p := AllocAtomicU(size)
 	if size == 0 {
-		return p
+		return unsafe.Pointer(&zerobase)
 	}
+	if size < hybridLazyAtomicZeroMinSize {
+		ret := hybridgc.MallocAtomicZ(size)
+		if ret == nil {
+			panic("out of memory")
+		}
+		recordMemProfileAlloc(size)
+		return ret
+	}
+	p := AllocAtomicU(size)
 	zeroAtomicStorage(p, size)
 	return p
 }
