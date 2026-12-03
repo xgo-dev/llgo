@@ -174,6 +174,12 @@ func NewTimer() { newTimer() }
 			buildMode: BuildModeExe,
 		},
 		{
+			name:      "user linkname pthread_create",
+			body:      `os.WriteStdout()`,
+			linknames: map[string]string{"main.startThread": "C.pthread_create"},
+			buildMode: BuildModeExe,
+		},
+		{
 			name:       "symbol root on guard",
 			body:       `os.WriteStdout()`,
 			symbolRoot: nativeMultiGoroutineGuard,
@@ -208,6 +214,12 @@ func main() { ` + tc.body + ` }
 			prog, pkgs := buildNativeGuardFixture(t, sources, order)
 			ctx, cleanup := makeNativeGuardContext(t, prog, pkgs, pkgs["main"], tc.buildMode, tc.linknames)
 			defer cleanup()
+			if tc.buildMode == BuildModeCShared {
+				configureNativeRuntimeGuards(ctx, "", nil, nil, func(string) bool { return false })
+				if len(ctx.initializerGuardsOff) != 0 {
+					t.Fatal("whole-program guards must stay enabled for a shared library")
+				}
+			}
 			res := nativeReachabilityFixpoint(ctx, "", tc.assembly, nil, nil)
 			if res == nil {
 				t.Fatal("reachability returned nil")
@@ -223,6 +235,66 @@ func main() { ` + tc.body + ` }
 			}
 			if got := slices.Contains(ctx.initializerGuardsOff, stdoutMultiThreadGuard); got != tc.wantOS {
 				t.Fatalf("os stdout guard off = %v, want %v", got, tc.wantOS)
+			}
+		})
+	}
+}
+
+func TestNativeCPUCallbackProof(t *testing.T) {
+	const mainSrc = "package main\nimport _ \"internal/cpu\"\nfunc main() {}\n"
+	const direct = "var doDerived func()\nfunc Initialize() { doDerived() }\n"
+	for _, tt := range []struct {
+		name, src string
+		outside   bool
+		rewrite   bool
+	}{
+		{name: "outside GOROOT", src: direct, outside: true},
+		{name: "unrecognized callback", src: "func Initialize() {}"},
+		{name: "stores the callback address", src: "var doDerived func()\nvar alias *func()\nfunc Initialize() { alias = &doDerived; doDerived() }"},
+		{name: "uses the callback result", src: "var doDerived func() int\nfunc Initialize() { println(doDerived()) }"},
+		{name: "never calls the callback", src: "var doDerived func()\nfunc Initialize() { println(doDerived == nil) }"},
+		{name: "keeps a second indirect call", src: `var doDerived func()
+func derived() {}
+func Initialize(other func()) {
+	doDerived = derived
+	doDerived()
+	other()
+}
+`, rewrite: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			prog, pkgs := buildNativeGuardFixture(t, map[string]string{
+				"internal/cpu": "package cpu\n" + tt.src,
+				"main":         mainSrc,
+			}, []string{"internal/cpu", "main"})
+			ctx, cleanup := makeNativeGuardContext(t, prog, pkgs, pkgs["main"], BuildModeExe, nil)
+			defer cleanup()
+			goroot := ""
+			if tt.outside {
+				goroot = t.TempDir()
+				pkgs["internal/cpu"].Dir = filepath.Join(t.TempDir(), "internal", "cpu")
+			}
+			cpu := prog.ImportedPackage("internal/cpu")
+			init := cpu.Func("Initialize")
+			block := init.Blocks[0]
+			original := slices.Clone(block.Instrs)
+			providers, restore := devirtualizeInternalCPUDoDerivedRTA(ctx, goroot, nil)
+			defer restore()
+			if tt.rewrite {
+				if !slices.Equal(providers[init], []*ssa.Function{cpu.Func("derived")}) {
+					t.Fatal("verified callback target is missing")
+				}
+				var indirect []*ssa.Call
+				for _, inst := range block.Instrs {
+					if call, ok := inst.(*ssa.Call); ok && call.Common().StaticCallee() == nil {
+						indirect = append(indirect, call)
+					}
+				}
+				if len(indirect) != 1 || indirect[0].Call.Value != init.Params[0] {
+					t.Fatal("the unrelated indirect call must remain visible")
+				}
+			} else if providers != nil || !slices.Equal(block.Instrs, original) {
+				t.Fatal("unproven callback must remain unchanged")
 			}
 		})
 	}
@@ -484,6 +556,16 @@ import (
 )
 func observe(*int) { _ = syscall.Getenv("HOME") }
 func main() { runtime.SetFinalizer(new(int), observe) }
+`,
+		},
+		{
+			name:   "exported C entry reading env retains native snapshot",
+			cpuSrc: baseCPUSrc,
+			mainSrc: `package main
+import "syscall"
+//export ReadEnv
+func ReadEnv() { _ = syscall.Getenv("HOME") }
+func main() {}
 `,
 		},
 		{
