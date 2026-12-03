@@ -4,6 +4,7 @@ package ssa
 
 import (
 	"fmt"
+	"go/importer"
 	"go/token"
 	"go/types"
 	"math"
@@ -274,7 +275,54 @@ func TestAlignedStorageHelpers(t *testing.T) {
 	}
 }
 
-func TestVectorMapLoweringRejectsStorage(t *testing.T) {
+func TestVectorMapBucketAndMiss(t *testing.T) {
+	prog := NewProgram(&Target{GOOS: "linux", GOARCH: "amd64"})
+	defer prog.Dispose()
+	prog.TypeSizes(types.SizesFor("gc", "amd64"))
+	runtimePkg, err := importer.For("source", nil).Import(PkgRuntime)
+	if err != nil {
+		t.Fatal(err)
+	}
+	prog.SetRuntime(runtimePkg)
+	_, vector := layoutTestVector()
+	for _, elem := range []types.Type{vector, types.NewArray(vector, 0)} {
+		mt := types.NewMap(types.Typ[types.String], elem)
+		if got := mapKeyFastKind(prog, mt); got != mapFastNone {
+			t.Fatalf("%v fast path = %v, want generic", mt, got)
+		}
+		if flags := prog.abi.MapFlags(mt); flags&2 == 0 {
+			t.Fatalf("%v flags = %#x, want indirect element", mt, flags)
+		}
+		bucket := prog.abi.MapBucket(mt).(*types.Struct)
+		slot := bucket.Field(2).Type().(*types.Array).Elem()
+		if !types.Identical(slot, types.NewPointer(elem)) {
+			t.Fatalf("%v bucket element = %v, want *%v", mt, slot, elem)
+		}
+		size := prog.SizeOf(prog.rawType(elem))
+		pkg := prog.NewPackage("test", fmt.Sprintf("example.org/test%d", size))
+		params := types.NewTuple(types.NewParam(token.NoPos, nil, "m", mt), types.NewParam(token.NoPos, nil, "k", mt.Key()))
+		fn := pkg.NewFunc("lookup", types.NewSignatureType(nil, nil, nil, params, nil, false), GoDecl)
+		b := fn.MakeBody(1)
+		b.Lookup(fn.Param(0), fn.Param(1), false)
+		b.Lookup(fn.Param(0), fn.Param(1), true)
+		b.Return()
+		zero := pkg.mod.NamedGlobal(moduleMapZeroName)
+		if zero.IsNil() || zero.Alignment() != 16 || zero.GlobalValueType().ArrayLength() != int(max(size, 1)) {
+			t.Fatalf("%v missing an addressable 16-byte-aligned zero", mt)
+		}
+		ir := fn.impl.String()
+		for _, name := range []string{"MapAccess1Fat", "MapAccess2Fat"} {
+			if !strings.Contains(ir, PkgRuntime+"."+name) {
+				t.Fatalf("%v lookup does not call %s:\n%s", mt, name, ir)
+			}
+		}
+		if err := llvm.VerifyModule(pkg.Module(), llvm.ReturnStatusAction); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestVectorMapLoweringRejectsVectorKey(t *testing.T) {
 	prog := NewProgram(&Target{GOOS: "linux", GOARCH: "amd64"})
 	defer prog.Dispose()
 	_, vector := layoutTestVector()
@@ -283,7 +331,7 @@ func TestVectorMapLoweringRejectsStorage(t *testing.T) {
 			t.Fatalf("vector map lowering panic = %v", got)
 		}
 	}()
-	prog.rawType(types.NewMap(types.Typ[types.Int], vector))
+	prog.rawType(types.NewMap(vector, types.Typ[types.Int]))
 }
 
 func TestSIMDTagRejectsMalformedMarker(t *testing.T) {

@@ -140,11 +140,10 @@ func (p Package) moduleZeroSizedAlloc(elem Type) Expr {
 	return Expr{zerobase, p.Prog.Pointer(elem)}
 }
 
-// mapZeroAddr returns the address of a module-local symbol containing at
-// least size zero bytes. The Go compiler passes an equivalent package-local
-// symbol to mapaccess1_fat and mapaccess2_fat for elements larger than
-// runtime.zeroVal.
+// mapZeroAddr provides a module-local zero for map misses that need more
+// space or a stricter alignment than runtime.zeroVal.
 func (p Package) mapZeroAddr(size uint64, alignment int) Expr {
+	size = max(size, 1) // Keep the address materialized for zero-sized values.
 	if size >= 1<<31 {
 		panic(fmt.Sprintf("map elem too big %d", size))
 	}

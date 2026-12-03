@@ -1325,15 +1325,13 @@ func reflect_makemap(t *maptype, cap int) *hmap {
 		t.Key.Size_ <= maxKeySize && (t.IndirectKey() || t.KeySize != uint8(t.Key.Size_)) {
 		throw("key size wrong")
 	}
-	if t.Elem.Size_ > maxElemSize && (!t.IndirectElem() || t.ValueSize != uint8(goarch.PtrSize)) ||
-		t.Elem.Size_ <= maxElemSize && (t.IndirectElem() || t.ValueSize != uint8(t.Elem.Size_)) {
+	indirectElem := abi.MapIndirectElem(uint64(t.Elem.Size_), uint64(t.Elem.Align_))
+	if indirectElem && (!t.IndirectElem() || t.ValueSize != uint8(goarch.PtrSize)) ||
+		!indirectElem && (t.IndirectElem() || t.ValueSize != uint8(t.Elem.Size_)) {
 		throw("elem size wrong")
 	}
 	if t.Key.Align_ > bucketCnt {
 		throw("key align too big")
-	}
-	if t.Elem.Align_ > bucketCnt {
-		throw("elem align too big")
 	}
 	if t.Key.Size_%uintptr(t.Key.Align_) != 0 {
 		throw("key size not a multiple of key align")
@@ -1347,7 +1345,7 @@ func reflect_makemap(t *maptype, cap int) *hmap {
 	if dataOffset%uintptr(t.Key.Align_) != 0 {
 		throw("need padding in bucket (key)")
 	}
-	if dataOffset%uintptr(t.Elem.Align_) != 0 {
+	if !indirectElem && dataOffset%uintptr(t.Elem.Align_) != 0 {
 		throw("need padding in bucket (elem)")
 	}
 
@@ -1466,6 +1464,12 @@ func mapclone(m any) any {
 	return m
 }
 
+func cloneMapObject(t *_type, src unsafe.Pointer) unsafe.Pointer {
+	dst := newobject(t)
+	typedmemmove(t, dst, src)
+	return dst
+}
+
 // moveToBmap moves a bucket from src to dst. It returns the destination bucket or new destination bucket if it overflows
 // and the pos that the next key/value will be written, if pos == bucketCnt means needs to written in overflow bucket.
 func moveToBmap(t *maptype, h *hmap, dst *bmap, pos int, src *bmap) (*bmap, int) {
@@ -1492,12 +1496,19 @@ func moveToBmap(t *maptype, h *hmap, dst *bmap, pos int, src *bmap) (*bmap, int)
 
 		dst.tophash[pos] = src.tophash[i]
 		if t.IndirectKey() {
-			*(*unsafe.Pointer)(dstK) = *(*unsafe.Pointer)(srcK)
+			key := *(*unsafe.Pointer)(srcK)
+			// Equal keys can have different representations, such as +0 and -0.
+			if t.NeedKeyUpdate() {
+				key = cloneMapObject(t.Key, key)
+			}
+			*(*unsafe.Pointer)(dstK) = key
 		} else {
 			typedmemmove(t.Key, dstK, srcK)
 		}
 		if t.IndirectElem() {
-			*(*unsafe.Pointer)(dstEle) = *(*unsafe.Pointer)(srcEle)
+			// Each map owns its element storage. Assigning to an existing
+			// key writes into that storage without replacing the pointer.
+			*(*unsafe.Pointer)(dstEle) = cloneMapObject(t.Elem, *(*unsafe.Pointer)(srcEle))
 		} else {
 			typedmemmove(t.Elem, dstEle, srcEle)
 		}
@@ -1521,7 +1532,7 @@ func mapclone2(t *maptype, src *hmap) *hmap {
 		fatal("concurrent map clone and map write")
 	}
 
-	if src.B == 0 {
+	if src.B == 0 && !t.IndirectElem() && !(t.IndirectKey() && t.NeedKeyUpdate()) {
 		dst.buckets = newobject(t.Bucket)
 		dst.count = src.count
 		// Bucket descriptors can omit struct fields. Clone the existing key
@@ -1530,7 +1541,6 @@ func mapclone2(t *maptype, src *hmap) *hmap {
 		return dst
 	}
 
-	//src.B != 0
 	if dst.B == 0 {
 		dst.buckets = newobject(t.Bucket)
 	}

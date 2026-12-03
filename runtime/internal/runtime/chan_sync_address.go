@@ -8,6 +8,7 @@ package runtime
 import (
 	"unsafe"
 
+	c "github.com/xgo-dev/llgo/runtime/internal/clite"
 	"github.com/xgo-dev/llgo/runtime/internal/sync"
 	"github.com/xgo-dev/llgo/runtime/internal/sync/atomic"
 )
@@ -58,12 +59,42 @@ func chanDoneBucket(s *chanSignal) *uint32 {
 	return &chanDoneBuckets[(h>>6)&(chanDoneBucketCount-1)]
 }
 
+var chanSyncInitState uint32
+
+// Initialize platform address-wait support and spin caps lazily on first
+// channel or spin-slot synchronization so channel-free executables avoid
+// startup lookups and dead-strip the wait backend.
+func ensureChanSyncInit() {
+	if atomic.Load(&chanSyncInitState) == 2 {
+		return
+	}
+	if _, won := atomic.CompareAndExchange(&chanSyncInitState, 0, 1); won {
+		chanAddressWaitInit()
+		// Cap extended spinners conservatively (up to 6 on >=12-core hosts) so
+		// spinning queue-head waiters never saturate cores or starve workers/GC.
+		maxSpin := CPUCount() / 2
+		if maxSpin < 1 {
+			maxSpin = 1
+		}
+		if maxSpin > 6 {
+			maxSpin = 6
+		}
+		atomic.Store(&chanSpinBudget.maxSpinners, uint32(maxSpin))
+		atomic.Store(&chanSyncInitState, 2)
+		return
+	}
+	for atomic.Load(&chanSyncInitState) != 2 {
+		c.Usleep(1)
+	}
+}
+
 // TryAcquireSpinSlot reserves one slot from the shared core-bounded spin budget
 // (exported for runtime subpackages such as platform netpollers).
 // atomic.Add returns the previous value, so < maxSpin admits at most maxSpin
 // concurrent extended spinners. Callers must pair every true return with
 // ReleaseSpinSlot.
 func TryAcquireSpinSlot() bool {
+	ensureChanSyncInit()
 	maxSpin := atomic.Load(&chanSpinBudget.maxSpinners)
 	if maxSpin == 0 || atomic.Load(&chanSpinBudget.activeSpinners) >= maxSpin {
 		return false
@@ -80,26 +111,12 @@ func ReleaseSpinSlot() {
 	atomic.Sub(&chanSpinBudget.activeSpinners, uint32(1))
 }
 
-func init() {
-	chanAddressWaitInit()
-	cpus := CPUCount()
-	// Cap extended spinners conservatively (up to 6 on >=12-core hosts) so
-	// spinning queue-head waiters never saturate cores or starve workers/GC.
-	maxSpin := cpus / 2
-	if maxSpin < 1 {
-		maxSpin = 1
-	}
-	if maxSpin > 6 {
-		maxSpin = 6
-	}
-	atomic.Store(&chanSpinBudget.maxSpinners, uint32(maxSpin))
-}
-
 func (s *chanSignal) init() {
+	ensureChanSyncInit()
 	s.mutex.Init(nil)
 	s.mutexInit = true
-	// Retain the backend chosen at initialization. On Darwin, early signals
-	// use the condition variable while the address-wait symbols are resolved.
+	// Keep the chosen backend for the lifetime of the signal. The condition
+	// variable is the fallback when OS address waits are unavailable.
 	s.address = chanAddressWaitAvailable()
 	if !s.address {
 		s.cond.Init(nil)
@@ -109,6 +126,7 @@ func (s *chanSignal) init() {
 // initFast initializes a waiter signal without creating a mutex when the
 // lock-free address-wait path is available.
 func (s *chanSignal) initFast() {
+	ensureChanSyncInit()
 	s.address = chanAddressWaitAvailable()
 	if s.address {
 		atomic.Store(&s.notified, sigPending)
