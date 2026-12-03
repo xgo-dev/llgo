@@ -2,6 +2,7 @@ package build
 
 import (
 	"github.com/xgo-dev/llgo/internal/env"
+	"golang.org/x/tools/go/callgraph"
 	"golang.org/x/tools/go/callgraph/rta"
 	"golang.org/x/tools/go/ssa"
 )
@@ -114,4 +115,34 @@ func initializerCallback(value ssa.Value) (*ssa.Function, bool) {
 			return nil, false
 		}
 	}
+}
+
+// RTA visits exported methods of boxed types even without a call path. Walk
+// outward from the analysis roots once to distinguish those methods from
+// functions that may actually be called.
+func initializerCallPaths(graph *callgraph.Graph, roots []*ssa.Function, omitted ssa.CallInstruction) map[*ssa.Function]bool {
+	if graph == nil {
+		return nil
+	}
+	seen := make(map[*ssa.Function]bool, len(graph.Nodes))
+	queue := make([]*callgraph.Node, 0, len(roots))
+	for _, fn := range roots {
+		if node := graph.Nodes[fn]; node != nil && !seen[fn] {
+			seen[fn] = true
+			queue = append(queue, node)
+		}
+	}
+	for i := 0; i < len(queue); i++ {
+		for _, edge := range queue[i].Out {
+			if omitted != nil && edge.Site == omitted {
+				continue
+			}
+			fn := edge.Callee.Func
+			if !seen[fn] {
+				seen[fn] = true
+				queue = append(queue, edge.Callee)
+			}
+		}
+	}
+	return seen
 }

@@ -4,6 +4,7 @@
  * University of Illinois/NCSA Open Source License.  Both these licenses can be
  * found in the LICENSE file.
  * Imported from wasi-libc 574b88da481569b65a237cb80daf9a2d5aeaf82d.
+ * Adapted by LLGo for the compact single-mutator WASI link.
  *
  * Simple minimalistic but efficient sbrk()-based malloc/free that works in
  * singlethreaded and multithreaded builds.

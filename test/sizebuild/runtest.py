@@ -351,6 +351,133 @@ def emscripten_startup_probe(llgo, directory, env, target, runner, browser):
                     env, timeout=90)
         print(f"{target} Full LTO {fixture} used direct entry", flush=True)
 
+    for fixture, expected in (
+        ("fmtprintf", "Hello, world"),
+        ("fmtprintf-struct", "{17 [true false] lab}"),
+    ):
+        artifact = startup_dir / f"{fixture}.mjs"
+        log = command([str(llgo), "build", f"-target={target}", "-Oz", "-lto=full", "-deadcodedrop",
+                       "-globaldce=false", "-debug-artifact=none", "-compiler-verbose",
+                       "-o", str(artifact), f"./benchmark/binary_size/{fixture}"], env)
+        for required in (
+            "llgo: specialize closed literal stdout",
+            "llgo: use the stdout descriptor writer",
+            "llgo: omit unobserved Emscripten filesystem snapshot",
+            "llgo: omit Emscripten scheduler after link reachability check",
+        ):
+            if required not in log:
+                raise RuntimeError(f"{target} {fixture}: missing {required!r}\n{log}")
+        manifest = json.loads(artifact.with_suffix(".wasm-manifest.json").read_text(encoding="utf-8"))
+        if "-sASYNCIFY=1" not in manifest["link_flags"] or "-lembind" in manifest["link_flags"]:
+            raise RuntimeError(f"{target} {fixture}: expected Asyncify for host stdout and no embind")
+        if ("wasm_fs.js" in artifact.read_text(encoding="utf-8")
+                or artifact.with_name("wasm_fs.js").exists()
+                or any(entry["path"] == "wasm_fs.js" for entry in manifest["artifacts"])):
+            raise RuntimeError(f"{target} {fixture}: closed fmt entry retained the Go filesystem host")
+        command([runner[0], str(ROOT / "test/sizebuild/wasm-filesystem-host-api.mjs"),
+                 str(artifact)], env, timeout=90)
+        actual = command([*runner, str(artifact)], env, timeout=90)
+        if actual.strip() != expected:
+            raise RuntimeError(f"{target} {fixture}: expected {expected!r}, got {actual!r}")
+        if browser:
+            command([runner[0], str(ROOT / "dev/test_wasm_browser.mjs"), str(artifact), expected],
+                    env, timeout=90)
+        print(f"{target} Full LTO {fixture} omitted scheduler and browser FS host", flush=True)
+
+    nul_dir = startup_dir / "fmtprintf-nul"
+    nul_dir.mkdir(exist_ok=True)
+    (nul_dir / "go.mod").write_text("module emscripten.probe.nul\n\ngo 1.24\n", encoding="utf-8")
+    (nul_dir / "main.go").write_text(
+        'package main\n'
+        'import "fmt"\n'
+        'func main() {\n'
+        '\tn, err := fmt.Printf("before\\x00after\\n")\n'
+        '\tif n != 13 || err != nil {\n'
+        '\t\tpanic("unexpected stdout write count or error")\n'
+        '\t}\n'
+        '}\n',
+        encoding="utf-8",
+    )
+    nul_artifact = startup_dir / "fmtprintf-nul.mjs"
+    nul_log = command([str(llgo), "build", f"-target={target}", "-Oz", "-lto=full", "-deadcodedrop",
+                       "-globaldce=false", "-debug-artifact=none", "-compiler-verbose",
+                       "-o", str(nul_artifact), "."], env, cwd=nul_dir)
+    for required in (
+        "llgo: specialize closed literal stdout",
+        "llgo: use the stdout descriptor writer",
+        "llgo: omit Emscripten scheduler after link reachability check",
+    ):
+        if required not in nul_log:
+            raise RuntimeError(f"{target} fmtprintf-nul: missing {required!r}\n{nul_log}")
+    nul_raw = subprocess.run([*runner, str(nul_artifact)], cwd=ROOT, env=env, timeout=90, capture_output=True)
+    if nul_raw.returncode != 0 or nul_raw.stdout != b"before\x00after\n":
+        raise RuntimeError(
+            f"{target} fmtprintf-nul: expected raw bytes b'before\\x00after\\n', "
+            f"got rc={nul_raw.returncode} stdout={nul_raw.stdout!r} stderr={nul_raw.stderr!r}"
+        )
+    browser_nul_script = (
+        'import { pathToFileURL } from "node:url";\n'
+        'globalThis.fs = undefined;\n'
+        'const mod = (await import(pathToFileURL(process.argv[1]).href)).default;\n'
+        'const lines = [];\n'
+        'await mod({ print: s => lines.push(s), printErr: s => { throw new Error(s); } });\n'
+        'if (lines.length !== 1 || lines[0] !== "before\\u0000after") {\n'
+        '  throw new Error("unexpected browser stdout lines: " + JSON.stringify(lines));\n'
+        '}\n'
+    )
+    command([runner[0], "--input-type=module", "-e", browser_nul_script, str(nul_artifact)], env, timeout=90)
+    print(f"{target} Full LTO fmtprintf-nul preserved raw NUL bytes in Node and browser fallback", flush=True)
+
+    err_dir = startup_dir / "fmtprintf-host-err"
+    err_dir.mkdir(exist_ok=True)
+    (err_dir / "go.mod").write_text("module emscripten.probe.hosterr\n\ngo 1.24\n", encoding="utf-8")
+    (err_dir / "main.go").write_text(
+        'package main\n'
+        'import (\n'
+        '\t"fmt"\n'
+        '\t"os"\n'
+        '\t"syscall"\n'
+        ')\n'
+        'func check(want syscall.Errno, wantText string) {\n'
+        '\tn, err := fmt.Printf("payload\\n")\n'
+        '\tif err == nil { panic("stdout write unexpectedly succeeded") }\n'
+        '\tpe, ok := err.(*os.PathError)\n'
+        '\tif n != 0 || !ok || pe.Op != "write" || pe.Path != "/dev/stdout" || pe.Err != want || pe.Err.Error() != wantText {\n'
+        '\t\tpanic("unexpected stdout error: " + err.Error())\n'
+        '\t}\n'
+        '}\n'
+        'func main() {\n'
+        '\tcheck(syscall.ENOSPC, "No space left on device")\n'
+        '\tcheck(syscall.EPIPE, "Broken pipe")\n'
+        '\tcheck(syscall.ENOLINK, "The link has been severed")\n'
+        '\tcheck(syscall.EADDRNOTAVAIL, "Address not available")\n'
+        '\tcheck(syscall.EIO, "I/O error")\n'
+        '\tcheck(syscall.EIO, "I/O error")\n'
+        '\tcheck(syscall.EIO, "I/O error")\n'
+        '\tcheck(syscall.EIO, "I/O error")\n'
+        '\tn, err := fmt.Printf("after-eintr\\n")\n'
+        '\tif n != 12 || err != nil {\n'
+        '\t\tpanic("EINTR retry failed")\n'
+        '\t}\n'
+        '}\n',
+        encoding="utf-8",
+    )
+    err_artifact = startup_dir / "fmtprintf-host-err.mjs"
+    err_log = command([str(llgo), "build", f"-target={target}", "-Oz", "-lto=full", "-deadcodedrop",
+                       "-globaldce=false", "-debug-artifact=none", "-compiler-verbose",
+                       "-o", str(err_artifact), "."], env, cwd=err_dir)
+    for required in (
+        "llgo: specialize closed literal stdout",
+        "llgo: use the stdout descriptor writer",
+        "llgo: omit Emscripten scheduler after link reachability check",
+    ):
+        if required not in err_log:
+            raise RuntimeError(f"{target} fmtprintf-host-err: missing {required!r}\n{err_log}")
+    for mode in ("sync", "callback", "mixed"):
+        command([runner[0], str(ROOT / "test/sizebuild/emscripten-stdout-host.mjs"),
+                 str(err_artifact), mode], env, timeout=90)
+    print(f"{target} Full LTO fmtprintf-host-err passed with synchronous, callback-based and mixed hosts", flush=True)
+
     # Both variants use the same standard-library archives. The channel
     # variant needs the scheduler even though it prints the same result.
     for concurrent in (False, True):

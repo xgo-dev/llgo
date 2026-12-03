@@ -10,8 +10,17 @@ import (
 func TestSingleWASIMutatorProof(t *testing.T) {
 	const preview1 = "wasi_snapshot_preview1"
 	t.Run("missing artifact", func(t *testing.T) {
-		if singleWASIMutator(filepath.Join(t.TempDir(), "missing.wasm")) {
+		if wasiMutatorRejection(filepath.Join(t.TempDir(), "missing.wasm")) == "" {
 			t.Fatal("accepted a missing link artifact")
+		}
+	})
+	t.Run("missing linear memory", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "empty.wasm")
+		if err := os.WriteFile(path, []byte("\x00asm\x01\x00\x00\x00"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if reason := wasiMutatorRejection(path); reason != "expected one Wasm memory" {
+			t.Fatalf("unexpected rejection for a module without linear memory: %q", reason)
 		}
 	})
 	for _, tc := range []struct {
@@ -55,7 +64,7 @@ func TestSingleWASIMutatorProof(t *testing.T) {
 			if err := os.WriteFile(path, module, 0o644); err != nil {
 				t.Fatal(err)
 			}
-			if got := singleWASIMutator(path); got != tc.want {
+			if got := wasiMutatorRejection(path) == ""; got != tc.want {
 				t.Fatalf("single mutator proven = %v, want %v", got, tc.want)
 			}
 		})
@@ -66,5 +75,20 @@ func TestWASIMutatorProbeCannotStage(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "missing")
 	if _, _, err := probeWASIMutatorLink(&context{}, &mainLinkPlan{}, dir, false); !os.IsNotExist(err) {
 		t.Fatalf("probe staging error = %v, want a missing directory error", err)
+	}
+}
+
+func TestWASISizeAllocatorProbeRetry(t *testing.T) {
+	for _, test := range []struct {
+		diag string
+		want bool
+	}{
+		{"wasm-ld: error: duplicate symbol: malloc\n>>> defined in /tmp/probe/emmalloc.o", true},
+		{"wasm-ld: error: cannot open /tmp/probe/emmalloc.o", true},
+		{"wasm-ld: error: undefined symbol: userFunction\nclang command: /tmp/probe/emmalloc.o", false},
+	} {
+		if got := wasiSizeAllocatorLinkFailure(test.diag); got != test.want {
+			t.Errorf("retry for %q = %t, want %t", test.diag, got, test.want)
+		}
 	}
 }
