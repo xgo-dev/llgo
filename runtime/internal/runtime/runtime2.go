@@ -74,6 +74,7 @@ type m struct {
 	curg         *g
 	p            *p
 	id           int64
+	randomState  uint64
 	os           mOS
 	allocCache   mediumAllocCache
 	touchedLocal bool

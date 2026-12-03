@@ -1,8 +1,17 @@
-//go:build !windows && (!llgo || !baremetal || !llgo.embedded.startup)
+//go:build !windows && !baremetal
 
 package runtime
 
-import _ "unsafe"
+import (
+	"unsafe"
 
-//go:linkname fastrand C.rand
-func fastrand() uint32
+	clitetime "github.com/xgo-dev/llgo/runtime/internal/clite/time"
+)
+
+var randSeedAnchor byte
+
+func newRandProcessSeed() uint64 {
+	var stackAnchor uintptr
+	seed := uint64(clitetime.Time(nil)) ^ uint64(uintptr(unsafe.Pointer(&stackAnchor))) ^ uint64(uintptr(unsafe.Pointer(&randSeedAnchor)))
+	return mixFastrand(seed + fastrandIncrement)
+}
