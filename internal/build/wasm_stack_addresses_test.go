@@ -22,7 +22,7 @@ func TestWasmStackAddressesCodegen(t *testing.T) {
 declare i32 @setjmp(ptr) returns_twice
 declare void @consume(ptr)
 declare i1 @again()
-define i32 @roots(ptr %data, ptr %jmp, i1 %register) null_pointer_is_valid optsize {
+define i32 @roots(ptr %data, ptr %jmp, i1 %register) null_pointer_is_valid optsize "target-features"="+exception-handling" {
 entry:
   call void @consume(ptr %data)
   br i1 %register, label %setup, label %body
@@ -53,7 +53,7 @@ end:
 				llabi.PopGCRootFrame(mod, fn, frame)
 				options := llvm.NewPassBuilderOptions()
 				defer options.Dispose()
-				if err := mod.RunPasses("default<Os>", llvm.TargetMachine{}, options); err != nil {
+				if err := mod.RunPasses("default<O2>", llvm.TargetMachine{}, options); err != nil {
 					t.Fatal(err)
 				}
 				if mode != 0 {
