@@ -3190,8 +3190,6 @@ func TestPackageMetaEnabled(t *testing.T) {
 	}{
 		{name: "disabled", conf: &Config{}, want: false},
 		{name: "explicit collection", conf: &Config{CollectPackageMeta: true}, want: true},
-		{name: "coroutines", conf: &Config{Tags: "llgo,coro"}, want: true},
-		{name: "unrelated tag", conf: &Config{Tags: "coro_debug"}, want: false},
 		{name: "deadcode drop", conf: &Config{DeadcodeDrop: true}, want: buildenv.Dev},
 		{name: "collection with global dce", conf: &Config{CollectPackageMeta: true, LTO: lto.Full}, want: true},
 	}

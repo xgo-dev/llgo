@@ -1912,13 +1912,13 @@ func (p Package) RecordReflectMethodByName(funcName, name string) {
 		p.MethodByName = make(map[string]none)
 	}
 	p.MethodByName[name] = none{}
-	if mb := p.MetaBuilder; mb != nil {
+	if mb := p.metaBuilder; mb != nil {
 		mb.AddNamedMethodUse(mb.Sym(funcName), name)
 	}
 }
 
 func (p Package) MarkReflectMethod(funcName string) {
-	if mb := p.MetaBuilder; mb != nil {
+	if mb := p.metaBuilder; mb != nil {
 		mb.MarkReflect(mb.Sym(funcName))
 	}
 }

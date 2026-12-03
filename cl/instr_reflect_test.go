@@ -86,10 +86,7 @@ func TestReflectTypeMethodCheckRecordsDemands(t *testing.T) {
 	if err := pkg.FinishMetaCollection(); err != nil {
 		t.Fatal(err)
 	}
-	pm, err := pkg.MetaBuilder.Build()
-	if err != nil {
-		t.Fatal(err)
-	}
+	pm := pkg.Meta
 	defer pm.Close()
 
 	const want = `[UseNamedMethod]
@@ -135,12 +132,8 @@ func TestReflectValueMethodInvokeDemands(t *testing.T) {
 			if err := pkg.FinishMetaCollection(); err != nil {
 				t.Fatal(err)
 			}
-			pm, err := pkg.MetaBuilder.Build()
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer pm.Close()
-			if got := pm.String(); got != tt.want {
+			defer pkg.Meta.Close()
+			if got := pkg.Meta.String(); got != tt.want {
 				t.Fatalf("metadata = %q, want %q", got, tt.want)
 			}
 		})

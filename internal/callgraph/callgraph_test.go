@@ -35,7 +35,7 @@ func TestBuild(t *testing.T) {
 				t.Fatal(err)
 			}
 
-			graph := callgraph.Build([]llvm.Module{mod})
+			graph := callgraph.Build(mod)
 			var edges []string
 			functions := 0
 			seen := make(map[llvm.Value]bool)

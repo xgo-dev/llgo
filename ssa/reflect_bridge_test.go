@@ -257,7 +257,7 @@ func TestWasmReflectTypeDescriptorsCarryBridges(t *testing.T) {
 	if len(pkg.wasmReflectBridges) < 2 {
 		t.Fatalf("reflection descriptors generated %d bridge shapes, want at least 2", len(pkg.wasmReflectBridges))
 	}
-	metadata, err := pkg.MetaBuilder.Build()
+	metadata, err := pkg.metaBuilder.Build()
 	if err != nil {
 		t.Fatal(err)
 	}

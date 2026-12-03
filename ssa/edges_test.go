@@ -117,12 +117,8 @@ func TestFinishMetaCollectionDeduplicatesFunctionEdges(t *testing.T) {
 	if err := pkg.FinishMetaCollection(); err != nil {
 		t.Fatal(err)
 	}
-	pm, err := pkg.MetaBuilder.Build()
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer pm.Close()
-	summary, err := meta.NewGlobalSummary([]*meta.PackageMeta{pm})
+	defer pkg.Meta.Close()
+	summary, err := meta.NewGlobalSummary([]*meta.PackageMeta{pkg.Meta})
 	if err != nil {
 		t.Fatal(err)
 	}

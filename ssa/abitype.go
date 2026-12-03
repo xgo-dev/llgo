@@ -598,7 +598,7 @@ func (b Builder) abiExtendedFields(t types.Type, name string, global llvm.Value)
 }
 
 func (b Builder) recordTypeChildren(parentName string, t types.Type) {
-	mb := b.Pkg.MetaBuilder
+	mb := b.Pkg.metaBuilder
 	if mb == nil {
 		return
 	}
@@ -770,12 +770,12 @@ func (b Builder) abiUncommonMethods(t types.Type, methods []*types.Selection) ll
 			// can expose it.
 			expression := methodExprSignature(m.Type().(*types.Signature))
 			b.abiType(expression)
-			if mb := b.Pkg.MetaBuilder; mb != nil {
+			if mb := b.Pkg.metaBuilder; mb != nil {
 				expressionName, _ := prog.abi.TypeName(expression)
 				mb.AddOrdinaryEdge(mb.Sym(tfn.Name()), mb.Sym(expressionName))
 			}
 		}
-		if mb := b.Pkg.MetaBuilder; mb != nil {
+		if mb := b.Pkg.metaBuilder; mb != nil {
 			mtypeName, _ := prog.abi.TypeName(ftyp)
 			mb.AddMethodSlot(mb.Sym(typeName), fullName, mb.Sym(mtypeName), mb.Sym(ifn.Name()), mb.Sym(tfn.Name()))
 		}
@@ -934,7 +934,7 @@ func (b Builder) abiType(t types.Type) Expr {
 				}
 			}
 			fields = []llvm.Value{prog.constStructValue(prog.Type(rt, GoDecl), fields), public.impl, entry}
-			if mb := pkg.MetaBuilder; mb != nil {
+			if mb := pkg.metaBuilder; mb != nil {
 				publicName, _ := prog.abi.TypeName(publicSig)
 				mb.AddTypeChild(mb.Sym(name), mb.Sym(publicName))
 			}
@@ -945,7 +945,7 @@ func (b Builder) abiType(t types.Type) Expr {
 				b.abiUncommonType(t, methods),
 				b.abiUncommonMethods(t, methods),
 			}
-			if pkg.MetaBuilder != nil {
+			if pkg.metaBuilder != nil {
 				pkg.abiTypeWithUncommon[g.impl] = struct{}{}
 			}
 		}

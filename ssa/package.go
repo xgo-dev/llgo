@@ -753,7 +753,7 @@ func (p Program) NewPackageEx(name, pkgPath string, metaCollect bool) Package {
 		abiTypeFakeUseCache: make(map[llvm.Value][]llvm.Value),
 	}
 	if metaCollect {
-		ret.MetaBuilder = meta.NewBuilder()
+		ret.metaBuilder = meta.NewBuilder()
 		ret.abiTypeWithUncommon = make(map[llvm.Value]struct{})
 	}
 	if p.enableGoGlobalDCE {
@@ -1026,7 +1026,7 @@ type aPackage struct {
 	MethodByIndex       map[int]none
 	MethodByName        map[string]none
 	Meta                *meta.PackageMeta
-	MetaBuilder         *meta.Builder
+	metaBuilder         *meta.Builder
 	abiTypeWithUncommon map[llvm.Value]struct{}
 
 	export         map[string]string   // pkgPath.nameInPkg => exportname
@@ -1050,10 +1050,14 @@ func (p Package) Module() llvm.Module {
 	return p.mod
 }
 
-// FinishMetaCollection records references before ABI lowering can change the IR.
-// For example, Call flags can be added later to the same builder.
 func (p Package) FinishMetaCollection() error {
-	extractOrdinaryEdges(p.MetaBuilder, p.mod, p.abiTypeWithUncommon)
+	extractOrdinaryEdges(p.metaBuilder, p.mod, p.abiTypeWithUncommon)
+	pm, err := p.metaBuilder.Build()
+	if err != nil {
+		return err
+	}
+	p.Meta = pm
+	p.metaBuilder = nil
 	return nil
 }
 
