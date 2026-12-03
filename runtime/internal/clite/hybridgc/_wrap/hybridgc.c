@@ -396,9 +396,11 @@ struct HGCThread {
     /* Thread-local grey workbuf */
     WorkBuf *gcw;
 
-    /* Thread-local allocation, assist-debt & write-barrier accounting */
+    /* Thread-local allocation, black-alloc, assist-debt & write-barrier accounting */
     uint64_t local_alloc_bytes;
     uint64_t local_scan_alloc_bytes;
+    uint64_t local_black_alloc_bytes;
+    uint64_t black_alloc_epoch;
     uint64_t local_mallocs;
     uint64_t local_wb_shaded;
     uint64_t assist_debt_bytes;
@@ -531,12 +533,14 @@ static struct {
     pthread_mutex_t pacer_mu;
     HGCPacer pacer;
     int pacer_procs;
-    /* Immutable per-cycle pacer snapshot published in STW #1 before gc_phase = GC_MARK
-     * so mutator_assist_mark can compute Go's revise() ratio lock-free and race-free. */
-    int32_t pacer_cycle_gc_percent;
+    /* Per-cycle pacer snapshot published in STW #1 before gc_phase = GC_MARK.
+     * gc_percent and heap_goal may be refreshed mid-cycle by llgo_hgc_set_gc_percent
+     * under pacer_cycle_seq so mutator assists immediately observe updated goals. */
+    _Atomic uint64_t pacer_cycle_seq;
+    _Atomic int32_t pacer_cycle_gc_percent;
+    _Atomic uint64_t pacer_cycle_heap_goal;
     uint64_t pacer_cycle_heap_marked;
     uint64_t pacer_cycle_triggered;
-    uint64_t pacer_cycle_heap_goal;
     uint64_t pacer_cycle_scan_expected;
     uint64_t pacer_cycle_max_stack_scan;
     uint64_t pacer_cycle_globals_scan;
@@ -547,6 +551,7 @@ static struct {
     _Atomic uint64_t total_frees;
     _Atomic uint64_t bytes_since_gc;
     _Atomic uint64_t scannable_bytes_since_gc;
+    _Atomic uint64_t black_alloc_bytes;
     _Atomic uint64_t live_bytes;
     _Atomic uint64_t marked_bytes;
     _Atomic uint64_t scanned_bytes;
@@ -560,6 +565,7 @@ static struct {
     _Atomic int64_t bg_scan_credit;
     _Atomic uint64_t bg_marked_bytes;
     _Atomic uint64_t bg_scanned_bytes;
+    _Atomic uint64_t bg_mark_wall_ns;
     _Atomic uint64_t assist_marked_bytes;
     _Atomic uint64_t assist_scanned_bytes;
     _Atomic uint64_t assist_wall_ns;
@@ -2360,6 +2366,63 @@ static void trigger_gc_async(void) {
     }
 }
 
+static inline void publish_pacer_cycle_goal_locked(int32_t gc_percent, uint64_t heap_goal) {
+    uint64_t seq = atomic_load_explicit(&g_gc.pacer_cycle_seq, memory_order_relaxed);
+    atomic_store_explicit(&g_gc.pacer_cycle_seq, seq + 1u, memory_order_release);
+    atomic_store_explicit(&g_gc.pacer_cycle_gc_percent, gc_percent, memory_order_relaxed);
+    atomic_store_explicit(&g_gc.pacer_cycle_heap_goal, heap_goal, memory_order_relaxed);
+    atomic_store_explicit(&g_gc.pacer_cycle_seq, seq + 2u, memory_order_release);
+}
+
+static inline void record_black_alloc(HGCThread *th, size_t billed) {
+    uint64_t ep = atomic_load_explicit(&g_gc.mark_epoch, memory_order_relaxed);
+    if (th->black_alloc_epoch != ep) {
+        th->black_alloc_epoch = ep;
+        th->local_black_alloc_bytes = 0;
+    }
+    th->local_black_alloc_bytes += (uint64_t)billed;
+}
+
+static double current_mutator_assist_ratio(void) {
+    int32_t gc_percent;
+    uint64_t heap_goal;
+    for (;;) {
+        uint64_t s1 = atomic_load_explicit(&g_gc.pacer_cycle_seq, memory_order_acquire);
+        if (s1 & 1u) {
+            continue;
+        }
+        gc_percent = atomic_load_explicit(&g_gc.pacer_cycle_gc_percent, memory_order_relaxed);
+        heap_goal = atomic_load_explicit(&g_gc.pacer_cycle_heap_goal, memory_order_relaxed);
+        atomic_thread_fence(memory_order_acquire);
+        uint64_t s2 = atomic_load_explicit(&g_gc.pacer_cycle_seq, memory_order_relaxed);
+        if (s1 == s2) {
+            break;
+        }
+    }
+    uint64_t since = atomic_load_explicit(&g_gc.bytes_since_gc, memory_order_relaxed);
+    uint64_t heap_live = g_gc.pacer_cycle_heap_marked + since;
+    int64_t scan_work = (int64_t)(atomic_load_explicit(&g_gc.scanned_bytes, memory_order_relaxed) +
+                                  atomic_load_explicit(&g_gc.stack_scanned_bytes, memory_order_relaxed));
+    double work_per_byte = 0.0;
+    hgc_pacer_revise_from_values(gc_percent,
+                                 g_gc.pacer_cycle_triggered,
+                                 heap_goal,
+                                 g_gc.pacer_cycle_scan_expected,
+                                 g_gc.pacer_cycle_max_stack_scan,
+                                 g_gc.pacer_cycle_globals_scan,
+                                 heap_live,
+                                 g_gc.pacer_cycle_heap_scan_start,
+                                 scan_work,
+                                 &work_per_byte,
+                                 NULL);
+    if (!isfinite(work_per_byte) || work_per_byte < 0.0) {
+        work_per_byte = 0.0;
+    } else if (work_per_byte > 6.0) {
+        work_per_byte = 6.0;
+    }
+    return work_per_byte;
+}
+
 /* Bounded, byte-debt mutator mark assist.
  * Called OUTSIDE crit_enter. Enters crit_enter only while holding active_markers,
  * scans depth-first using local wb<->gcw swap to minimize global work_mu traffic,
@@ -2376,30 +2439,7 @@ static void mutator_assist_mark(HGCThread *th, size_t alloc_bytes) {
         th->assist_debt_bytes = 0;
     }
 
-    atomic_fetch_add_explicit(&g_gc.alloc_during_mark,
-                              (uint64_t)alloc_bytes,
-                              memory_order_relaxed);
-    uint64_t since = atomic_load_explicit(&g_gc.bytes_since_gc, memory_order_relaxed);
-    uint64_t heap_live = g_gc.pacer_cycle_heap_marked + since;
-    int64_t scan_work = (int64_t)(atomic_load_explicit(&g_gc.scanned_bytes, memory_order_relaxed) +
-                                  atomic_load_explicit(&g_gc.stack_scanned_bytes, memory_order_relaxed));
-    double work_per_byte = 0.0;
-    hgc_pacer_revise_from_values(g_gc.pacer_cycle_gc_percent,
-                                 g_gc.pacer_cycle_triggered,
-                                 g_gc.pacer_cycle_heap_goal,
-                                 g_gc.pacer_cycle_scan_expected,
-                                 g_gc.pacer_cycle_max_stack_scan,
-                                 g_gc.pacer_cycle_globals_scan,
-                                 heap_live,
-                                 g_gc.pacer_cycle_heap_scan_start,
-                                 scan_work,
-                                 &work_per_byte,
-                                 NULL);
-    if (!isfinite(work_per_byte) || work_per_byte < 0.0) {
-        work_per_byte = 0.0;
-    } else if (work_per_byte > 6.0) {
-        work_per_byte = 6.0;
-    }
+    double work_per_byte = current_mutator_assist_ratio();
     uint64_t debt = (uint64_t)((double)alloc_bytes * work_per_byte);
 
     /* Claim background mark-worker scan-byte credit first with a CAS retry loop so
@@ -2929,11 +2969,11 @@ static void *alloc_internal(HGCThread *th, size_t size, const uint8_t *gcdata, s
         span_set_allocated(s, idx, in_mark);
         s->alloc_count++;
 
+        billed = s->elem_size;
         if (__builtin_expect(in_mark, 0)) {
             span_try_mark(s, idx);
+            record_black_alloc(th, billed);
         }
-
-        billed = s->elem_size;
     } else {
         /* Large object (> 32 KiB): reserve +1 trailing byte in virtual arena
          * pages for one-past-the-end liveness while billing, scanning, and
@@ -2971,6 +3011,7 @@ static void *alloc_internal(HGCThread *th, size_t size, const uint8_t *gcdata, s
             s->alloc_count = 1;
             if (__builtin_expect(in_mark, 0)) {
                 span_try_mark(s, 0);
+                record_black_alloc(th, elem_size);
             }
             pthread_mutex_lock(&g_gc.heap_mu);
             atomic_store_explicit(&s->sweep_gen,
@@ -3012,10 +3053,11 @@ static void *alloc_internal(HGCThread *th, size_t size, const uint8_t *gcdata, s
             }
             span_set_allocated(s, 0, in_mark);
             s->alloc_count = 1;
+            billed = (size_t)elem_size;
             if (__builtin_expect(in_mark, 0)) {
                 span_try_mark(s, 0);
+                record_black_alloc(th, billed);
             }
-            billed = (size_t)elem_size;
         }
     }
 
@@ -4124,6 +4166,7 @@ static void *mark_worker_main(void *unused) {
         pthread_mutex_unlock(&g_gc.work_mu);
 
         for (;;) {
+            uint64_t t_bg_start = now_ns();
             uint64_t local_marked = 0;
             uint64_t local_scanned = 0;
             uint32_t scanned_objs = 0;
@@ -4201,6 +4244,7 @@ static void *mark_worker_main(void *unused) {
                 atomic_fetch_add_explicit(&g_gc.bg_scanned_bytes, local_scanned, memory_order_relaxed);
                 atomic_fetch_add_explicit(&g_gc.bg_scan_credit, (int64_t)local_scanned, memory_order_relaxed);
             }
+            atomic_fetch_add_explicit(&g_gc.bg_mark_wall_ns, now_ns() - t_bg_start, memory_order_relaxed);
 
             pthread_mutex_lock(&g_gc.work_mu);
             bool pushed_full = false;
@@ -4574,6 +4618,7 @@ static void run_gc_cycle(void) {
     atomic_store_explicit(&g_gc.marked_bytes, 0, memory_order_relaxed);
     atomic_store_explicit(&g_gc.scanned_bytes, 0, memory_order_relaxed);
     atomic_store_explicit(&g_gc.stack_scanned_bytes, 0, memory_order_relaxed);
+    atomic_store_explicit(&g_gc.black_alloc_bytes, 0, memory_order_relaxed);
     atomic_store_explicit(&g_gc.alloc_during_mark, 0, memory_order_relaxed);
     atomic_store_explicit(&g_gc.bg_scan_credit, 0, memory_order_relaxed);
     uint64_t cycle_assist_wall_start = atomic_load_explicit(&g_gc.assist_wall_ns, memory_order_relaxed);
@@ -4615,15 +4660,14 @@ static void run_gc_cycle(void) {
     g_gc.pacer.heap_scan = g_gc.pacer.last_heap_scan + scan_since_stw1;
     g_gc.pacer.max_stack_scan = stw1_max_stack_scan;
     hgc_pacer_start_cycle(&g_gc.pacer, (int64_t)t_stw1_scanned, g_gc.pacer_procs);
-    g_gc.pacer_cycle_gc_percent = g_gc.pacer.gc_percent;
     g_gc.pacer_cycle_heap_marked = g_gc.pacer.heap_marked;
     g_gc.pacer_cycle_triggered = g_gc.pacer.triggered;
-    g_gc.pacer_cycle_heap_goal = hgc_pacer_heap_goal(&g_gc.pacer);
     g_gc.pacer_cycle_scan_expected =
         g_gc.pacer.last_heap_scan + g_gc.pacer.last_stack_scan + g_gc.pacer.globals_scan;
     g_gc.pacer_cycle_max_stack_scan = g_gc.pacer.max_stack_scan;
     g_gc.pacer_cycle_globals_scan = g_gc.pacer.globals_scan;
     g_gc.pacer_cycle_heap_scan_start = g_gc.pacer.heap_scan;
+    publish_pacer_cycle_goal_locked(g_gc.pacer.gc_percent, hgc_pacer_heap_goal(&g_gc.pacer));
     pthread_mutex_unlock(&g_gc.pacer_mu);
 
     atomic_store_explicit(&g_gc.gc_phase, GC_MARK, memory_order_release);
@@ -4721,6 +4765,10 @@ static void run_gc_cycle(void) {
 
     pthread_mutex_lock(&g_gc.thread_mu);
     for (HGCThread *th = g_gc.threads; th; th = th->next) {
+        if (th->black_alloc_epoch == epoch && th->local_black_alloc_bytes > 0) {
+            atomic_fetch_add_explicit(&g_gc.black_alloc_bytes, th->local_black_alloc_bytes, memory_order_relaxed);
+            th->local_black_alloc_bytes = 0;
+        }
         if (th->local_wb_shaded > 0) {
             atomic_fetch_add_explicit(&g_gc.wb_shaded_ptrs, th->local_wb_shaded, memory_order_relaxed);
             th->local_wb_shaded = 0;
@@ -4907,7 +4955,8 @@ static void run_gc_cycle(void) {
     uint64_t cycle_scanned = atomic_load_explicit(&g_gc.scanned_bytes, memory_order_acquire);
     uint64_t cycle_stack_scanned = atomic_load_explicit(&g_gc.stack_scanned_bytes, memory_order_acquire);
     atomic_store_explicit(&g_gc.last_scan_bytes, cycle_scanned, memory_order_relaxed);
-    uint64_t alloc_mark = atomic_load_explicit(&g_gc.alloc_during_mark, memory_order_relaxed);
+    uint64_t alloc_mark = atomic_load_explicit(&g_gc.black_alloc_bytes, memory_order_relaxed);
+    atomic_store_explicit(&g_gc.alloc_during_mark, alloc_mark, memory_order_relaxed);
     g_gc.alloc_during_mark_sum += alloc_mark;
     if (alloc_mark > g_gc.alloc_during_mark_max) {
         g_gc.alloc_during_mark_max = alloc_mark;
@@ -5334,6 +5383,12 @@ void hgc_unregister_thread(HGCThread *volatile th) {
 
     flush_wb_buf(th);
     gcw_flush(&th->gcw);
+    if (th->local_black_alloc_bytes > 0 &&
+        th->black_alloc_epoch == atomic_load_explicit(&g_gc.mark_epoch, memory_order_relaxed) &&
+        atomic_load_explicit(&g_gc.gc_phase, memory_order_acquire) == GC_MARK) {
+        atomic_fetch_add_explicit(&g_gc.black_alloc_bytes, th->local_black_alloc_bytes, memory_order_relaxed);
+    }
+    th->local_black_alloc_bytes = 0;
     if (th->local_alloc_bytes > 0) {
         atomic_fetch_add_explicit(&g_gc.total_alloc_bytes, th->local_alloc_bytes, memory_order_relaxed);
         atomic_fetch_add_explicit(&g_gc.total_mallocs, th->local_mallocs, memory_order_relaxed);
@@ -5578,16 +5633,18 @@ static void llgo_hgc_print_stats_atexit(void) {
     double alloc_mark_avg = st.num_gc ? ((double)g_gc.alloc_during_mark_sum / (double)st.num_gc / (1024.0 * 1024.0)) : 0.0;
     pthread_mutex_lock(&g_gc.pacer_mu);
     double pacer_cons_mark = g_gc.pacer.cons_mark;
+    uint64_t pacer_abs_trigger = 0;
+    hgc_pacer_trigger(&g_gc.pacer, &pacer_abs_trigger, NULL);
     pthread_mutex_unlock(&g_gc.pacer_mu);
     fprintf(stderr,
             "HGC_PHASE live_start_avg_mb=%.1f alloc_mark_avg_mb=%.1f alloc_mark_max_mb=%.1f "
             "bg_mark_mb=%.1f assist_mb=%.1f bg_scan_mb=%.1f assist_scan_mb=%.1f "
-            "assist_wall_ms=%.2f assist_max_ms=%.3f scav_mb=%.1f "
+            "bg_mark_cpu_ms=%.2f assist_wall_ms=%.2f assist_max_ms=%.3f scav_mb=%.1f "
             "pre_sweep_ms=%.2f pre_sweep_max_ms=%.3f bg_sweep_ms=%.2f "
             "stw1_stop_max_ms=%.3f stw1_scan_max_ms=%.3f "
             "stw2_stop_max_ms=%.3f stw2_wait_max_ms=%.3f stw2_drain_max_ms=%.3f "
             "stw2_spec_max_ms=%.3f stw2_flush_max_ms=%.3f "
-            "pacer_cons_mark=%.4f pacer_trigger_mb=%.1f pacer_goal_mb=%.1f\n",
+            "pacer_cons_mark=%.4f pacer_trigger_delta_mb=%.1f pacer_abs_trigger_mb=%.1f pacer_goal_mb=%.1f\n",
             live_start_avg,
             alloc_mark_avg,
             (double)g_gc.alloc_during_mark_max / (1024.0 * 1024.0),
@@ -5595,6 +5652,7 @@ static void llgo_hgc_print_stats_atexit(void) {
             (double)atomic_load_explicit(&g_gc.assist_marked_bytes, memory_order_relaxed) / (1024.0 * 1024.0),
             (double)atomic_load_explicit(&g_gc.bg_scanned_bytes, memory_order_relaxed) / (1024.0 * 1024.0),
             (double)atomic_load_explicit(&g_gc.assist_scanned_bytes, memory_order_relaxed) / (1024.0 * 1024.0),
+            (double)atomic_load_explicit(&g_gc.bg_mark_wall_ns, memory_order_relaxed) / 1e6,
             (double)atomic_load_explicit(&g_gc.assist_wall_ns, memory_order_relaxed) / 1e6,
             (double)atomic_load_explicit(&g_gc.assist_max_ns, memory_order_relaxed) / 1e6,
             (double)atomic_load_explicit(&g_gc.scavenged_bytes, memory_order_relaxed) / (1024.0 * 1024.0),
@@ -5610,6 +5668,7 @@ static void llgo_hgc_print_stats_atexit(void) {
             (double)g_gc.stw2_flush_max_ns / 1e6,
             pacer_cons_mark,
             (double)atomic_load_explicit(&g_gc.trigger_gc_bytes, memory_order_relaxed) / (1024.0 * 1024.0),
+            (double)pacer_abs_trigger / (1024.0 * 1024.0),
             (double)atomic_load_explicit(&g_gc.next_gc_bytes, memory_order_relaxed) / (1024.0 * 1024.0));
 }
 
@@ -5752,6 +5811,12 @@ int32_t llgo_hgc_set_gc_percent(int32_t percent) {
     __atomic_store_n(&g_gc.cfg.gogc, (int)g_gc.pacer.gc_percent, __ATOMIC_RELEASE);
     hgc_pacer_commit(&g_gc.pacer, true);
     publish_pacer_targets_locked();
+    if (atomic_load_explicit(&g_gc.gc_phase, memory_order_acquire) == GC_MARK) {
+        /* Mirror Go 1.27 gcControllerCommit -> revise() during an active mark cycle
+         * so concurrent mutator assists immediately pace against the updated goal. */
+        publish_pacer_cycle_goal_locked(g_gc.pacer.gc_percent, hgc_pacer_heap_goal(&g_gc.pacer));
+        hgc_pacer_revise(&g_gc.pacer);
+    }
     pthread_mutex_unlock(&g_gc.pacer_mu);
     crit_exit(th);
     if (percent < 0) {

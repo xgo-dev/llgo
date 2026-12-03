@@ -1,0 +1,178 @@
+#include "hybridgc.c"
+
+#include <assert.h>
+#include <math.h>
+#include <pthread.h>
+#include <stdio.h>
+
+typedef struct {
+    size_t count;
+    size_t size;
+    size_t expected_billed;
+} ExitingBlackAllocArg;
+
+static void *exiting_black_alloc_worker(void *raw) {
+    ExitingBlackAllocArg *arg = (ExitingBlackAllocArg *)raw;
+    int anchor = 0;
+    HGCThread *th = hgc_register_thread(&anchor);
+    assert(th != NULL);
+    size_t total = 0;
+    for (size_t i = 0; i < arg->count; i++) {
+        void *p = hgc_alloc_atomic(th, arg->size);
+        assert(p != NULL);
+        total += hgc_usable_size(p);
+    }
+    arg->expected_billed = total;
+    /* Exiting mid-mark must flush thread-local black-allocated bytes into g_gc.black_alloc_bytes. */
+    hgc_unregister_thread(th);
+    return NULL;
+}
+
+static void test_exact_black_alloc_accounting(HGCThread *th) {
+    /* Start from a clean idle state with automatic GC disabled. */
+    th->local_alloc_bytes = 0;
+    th->local_scan_alloc_bytes = 0;
+    th->local_black_alloc_bytes = 0;
+    th->black_alloc_epoch = 0;
+    atomic_store_explicit(&g_gc.gc_phase, GC_OFF, memory_order_release);
+    atomic_store_explicit(&g_gc.alloc_black, 0, memory_order_release);
+    atomic_store_explicit(&g_gc.fast_flags, 0, memory_order_release);
+
+    /* 1. Allocate 31 KiB BEFORE mark begins (below the 32 KiB batch flush threshold). */
+    for (int i = 0; i < 31; i++) {
+        void *p = hgc_alloc_atomic(th, 1024);
+        assert(p != NULL);
+    }
+    assert(th->local_alloc_bytes == 31u * 1024u);
+    assert(th->local_black_alloc_bytes == 0);
+
+    /* 2. Enter a simulated mark phase. */
+    uint64_t ep = atomic_fetch_add_explicit(&g_gc.mark_epoch, 1u, memory_order_acq_rel) + 1u;
+    atomic_store_explicit(&g_gc.black_alloc_bytes, 0, memory_order_relaxed);
+    atomic_store_explicit(&g_gc.bytes_since_gc, 0, memory_order_relaxed);
+    pthread_mutex_lock(&g_gc.pacer_mu);
+    g_gc.pacer.heap_marked = 16u << 20;
+    g_gc.pacer.heap_live = 16u << 20;
+    g_gc.pacer.last_heap_scan = 8u << 20;
+    hgc_pacer_set_gc_percent(&g_gc.pacer, 100);
+    hgc_pacer_commit(&g_gc.pacer, true);
+    hgc_pacer_start_cycle(&g_gc.pacer, 0, 4);
+    g_gc.pacer_cycle_heap_marked = g_gc.pacer.heap_marked;
+    g_gc.pacer_cycle_triggered = g_gc.pacer.triggered;
+    g_gc.pacer_cycle_scan_expected = g_gc.pacer.last_heap_scan;
+    g_gc.pacer_cycle_max_stack_scan = 0;
+    g_gc.pacer_cycle_globals_scan = 0;
+    g_gc.pacer_cycle_heap_scan_start = g_gc.pacer.heap_scan;
+    publish_pacer_cycle_goal_locked(g_gc.pacer.gc_percent, hgc_pacer_heap_goal(&g_gc.pacer));
+    pthread_mutex_unlock(&g_gc.pacer_mu);
+
+    atomic_store_explicit(&g_gc.alloc_black, 1, memory_order_release);
+    atomic_store_explicit(&g_gc.fast_flags, FAST_FLAG_ALLOC_BLACK, memory_order_release);
+    atomic_store_explicit(&g_gc.gc_phase, GC_MARK, memory_order_release);
+
+    /* 3. Allocate 4 KiB black: crosses the 32 KiB batch threshold (31 + 4 = 35 KiB),
+     *    triggering mutator_assist_mark, then allocate 3 KiB more (sub-32 KiB tail). */
+    size_t main_black_expected = 0;
+    for (int i = 0; i < 7; i++) {
+        void *p = hgc_alloc_atomic(th, 1024);
+        assert(p != NULL);
+        main_black_expected += hgc_usable_size(p);
+    }
+    assert(main_black_expected == 7u * 1024u);
+    /* Must NOT include the 31 KiB allocated before mark started! */
+    assert(th->black_alloc_epoch == ep);
+    assert(th->local_black_alloc_bytes == main_black_expected);
+
+    /* 4. Spawn a thread that allocates 2 KiB black and exits mid-mark. */
+    ExitingBlackAllocArg arg = {.count = 2, .size = 1024, .expected_billed = 0};
+    pthread_t worker;
+    assert(pthread_create(&worker, NULL, exiting_black_alloc_worker, &arg) == 0);
+    assert(pthread_join(worker, NULL) == 0);
+    assert(arg.expected_billed == 2u * 1024u);
+    assert(atomic_load_explicit(&g_gc.black_alloc_bytes, memory_order_relaxed) == arg.expected_billed);
+
+    /* 5. Simulate STW #2 summation across active threads. */
+    pthread_mutex_lock(&g_gc.thread_mu);
+    for (HGCThread *cur = g_gc.threads; cur; cur = cur->next) {
+        if (cur->black_alloc_epoch == ep && cur->local_black_alloc_bytes > 0) {
+            atomic_fetch_add_explicit(&g_gc.black_alloc_bytes, cur->local_black_alloc_bytes, memory_order_relaxed);
+            cur->local_black_alloc_bytes = 0;
+        }
+    }
+    pthread_mutex_unlock(&g_gc.thread_mu);
+
+    uint64_t total_black = atomic_load_explicit(&g_gc.black_alloc_bytes, memory_order_relaxed);
+    assert(total_black == main_black_expected + arg.expected_billed);
+
+    /* Clean up simulated mark state. */
+    atomic_store_explicit(&g_gc.gc_phase, GC_OFF, memory_order_release);
+    atomic_store_explicit(&g_gc.alloc_black, 0, memory_order_release);
+    atomic_store_explicit(&g_gc.fast_flags, 0, memory_order_release);
+}
+
+static void test_mid_cycle_set_gc_percent_updates_assist(void) {
+    /* Set up an active mark cycle:
+     * heap_marked = 100 MiB, triggered = 180 MiB (bytes_since_gc = 80 MiB),
+     * last_heap_scan = 80 MiB, scanned_bytes = 0.
+     * With GOGC=200 -> goal = 300 MiB -> heapRemaining = 120 MiB -> ratio = 80 / 120 = 0.6667.
+     * After mid-cycle SetGCPercent(100) -> goal = 200 MiB -> heapRemaining = 20 MiB -> ratio = 80 / 20 = 4.0. */
+    const uint64_t MiB = 1ULL << 20;
+    atomic_store_explicit(&g_gc.bytes_since_gc, 80u * MiB, memory_order_relaxed);
+    atomic_store_explicit(&g_gc.scanned_bytes, 0, memory_order_relaxed);
+    atomic_store_explicit(&g_gc.stack_scanned_bytes, 0, memory_order_relaxed);
+
+    pthread_mutex_lock(&g_gc.pacer_mu);
+    hgc_pacer_init(&g_gc.pacer, 200, INT64_MAX, 4u * MiB);
+    g_gc.pacer.heap_marked = 100u * MiB;
+    g_gc.pacer.heap_live = 180u * MiB;
+    g_gc.pacer.last_heap_scan = 80u * MiB;
+    g_gc.pacer.heap_scan = 80u * MiB;
+    g_gc.pacer.last_stack_scan = 0;
+    g_gc.pacer.max_stack_scan = 0;
+    g_gc.pacer.globals_scan = 0;
+    hgc_pacer_commit(&g_gc.pacer, true);
+    hgc_pacer_start_cycle(&g_gc.pacer, 0, 4);
+    g_gc.pacer_cycle_heap_marked = g_gc.pacer.heap_marked;
+    g_gc.pacer_cycle_triggered = g_gc.pacer.triggered;
+    g_gc.pacer_cycle_scan_expected = g_gc.pacer.last_heap_scan;
+    g_gc.pacer_cycle_max_stack_scan = 0;
+    g_gc.pacer_cycle_globals_scan = 0;
+    g_gc.pacer_cycle_heap_scan_start = g_gc.pacer.heap_scan;
+    publish_pacer_cycle_goal_locked(g_gc.pacer.gc_percent, hgc_pacer_heap_goal(&g_gc.pacer));
+    pthread_mutex_unlock(&g_gc.pacer_mu);
+
+    atomic_store_explicit(&g_gc.gc_phase, GC_MARK, memory_order_release);
+
+    double ratio_before = current_mutator_assist_ratio();
+    assert(fabs(ratio_before - (80.0 / 120.0)) < 1e-6);
+
+    /* Lower GOGC mid-cycle from 200 -> 100 and verify live assist ratio updates immediately. */
+    int32_t old = llgo_hgc_set_gc_percent(100);
+    assert(old == 200);
+    assert(atomic_load_explicit(&g_gc.pacer_cycle_gc_percent, memory_order_acquire) == 100);
+    assert(atomic_load_explicit(&g_gc.pacer_cycle_heap_goal, memory_order_acquire) == 200u * MiB);
+
+    double ratio_after = current_mutator_assist_ratio();
+    assert(fabs(ratio_after - (80.0 / 20.0)) < 1e-6);
+    assert(ratio_after > ratio_before * 5.0);
+
+    /* Restore GOGC=-1 and idle phase before shutdown. */
+    atomic_store_explicit(&g_gc.gc_phase, GC_OFF, memory_order_release);
+    (void)llgo_hgc_set_gc_percent(-1);
+}
+
+int main(void) {
+    HGCConfig cfg = {.gogc = -1, .mark_workers = 2};
+    hgc_init(&cfg);
+    int anchor = 0;
+    HGCThread *th = hgc_register_thread(&anchor);
+    assert(th != NULL);
+
+    test_exact_black_alloc_accounting(th);
+    test_mid_cycle_set_gc_percent_updates_assist();
+
+    hgc_unregister_thread(th);
+    hgc_shutdown();
+    printf("PACER_RUNTIME_WIRING_OK\n");
+    return 0;
+}
