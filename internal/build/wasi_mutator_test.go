@@ -14,6 +14,15 @@ func TestSingleWASIMutatorProof(t *testing.T) {
 			t.Fatal("accepted a missing link artifact")
 		}
 	})
+	t.Run("missing linear memory", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "empty.wasm")
+		if err := os.WriteFile(path, []byte("\x00asm\x01\x00\x00\x00"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if reason := wasiMutatorRejection(path); reason != "expected one Wasm memory" {
+			t.Fatalf("unexpected rejection for a module without linear memory: %q", reason)
+		}
+	})
 	for _, tc := range []struct {
 		name, module, importName, memoryExport, funcExport string
 		memoryFlags                                        byte

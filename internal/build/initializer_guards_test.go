@@ -694,7 +694,7 @@ func Touch() {}
 	}
 }
 
-func TestEmscriptenSyscallFSEdgeCases(t *testing.T) {
+func TestOptionalInitializersEmscriptenSyscallFSEdgeCases(t *testing.T) {
 	noRoot := func(string) bool { return false }
 	if emscriptenStdoutUnobserved(nil, nil, nil, false, noRoot) {
 		t.Fatal("nil program should not prove unobserved stdout")
@@ -719,7 +719,11 @@ func TestEmscriptenSyscallFSEdgeCases(t *testing.T) {
 			add(path, src)
 		}
 		mainPkg := add("main", `package main
-func main() {}
+func value() int { return 1 }
+func main() {
+	v := value()
+	println(v)
+}
 `)
 		prog.Build()
 		return prog, sysPkg, []*ssa.Function{mainPkg.Func("init"), mainPkg.Func("main")}
@@ -774,6 +778,12 @@ func net_newUnixFile(fd int, name string) int { return fd }
 `,
 	})
 	ctx.progSSA = progFull
+	if emscriptenStdoutUnobserved(progFull, nil, nil, false, noRoot) {
+		t.Fatal("missing entry roots should not prove unobserved stdout")
+	}
+	if configureEmscriptenSyscallFS(ctx, sysFull, nil, nil, nil, nil, noRoot) {
+		t.Fatal("missing entry roots should not omit FS snapshot")
+	}
 	if !emscriptenStdoutUnobserved(progFull, rootsFull, nil, false, noRoot) {
 		t.Fatal("unobserved syscall.files under GlobalDebug should succeed")
 	}
@@ -784,6 +794,9 @@ func net_newUnixFile(fd int, name string) int { return fd }
 	}
 	if configureEmscriptenSyscallFS(ctx, sysFull, rootsFull, nil, nil, map[string]bool{"syscall": true}, noRoot) {
 		t.Fatal("blank import of syscall should retain FS snapshot")
+	}
+	if !configureEmscriptenSyscallFS(ctx, sysFull, rootsFull, nil, nil, nil, noRoot) {
+		t.Fatal("unobserved FS snapshot under GlobalDebug should be omitted")
 	}
 
 	// filterUnreferencedNetNewUnixFile edge cases.
