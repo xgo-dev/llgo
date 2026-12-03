@@ -12,6 +12,7 @@ package main
 // CHECK: @[[NESTED_TAIL:[0-9]+]] = private unnamed_addr constant [11 x i8] c"nested-tail"
 // CHECK: @[[POST_LOOP:[0-9]+]] = private unnamed_addr constant [9 x i8] c"post-loop"
 // CHECK-LABEL: define %"{{.*}}Slice" @main.complexOrder(){{.*}} {
+// CHECK: [[POST_NODE:%[0-9]+]] = alloca { ptr, i64, { ptr, ptr }, %"{{.*}}String" }
 // CHECK: [[RESULT_SLOT:%[0-9]+]] = call ptr @"{{.*}}AllocZ"(i64 24)
 // CHECK-NEXT: [[RECORD_FN:%[0-9]+]] = insertvalue { ptr, ptr } { ptr @"main.complexOrder$1", ptr undef }, ptr [[RESULT_SLOT]], 1
 // CHECK-NEXT: [[FINAL_LABEL:%[0-9]+]] = call %"{{.*}}String" @main.label1(%"{{.*}}String" { ptr @[[CLEANUP_FINAL]], i64 13 }, i64 0)
@@ -25,10 +26,12 @@ package main
 // CHECK: store { ptr, ptr } [[RECORD_FN]], ptr %{{[0-9]+}}
 // CHECK: store %"{{.*}}String" [[OUTER_LABEL]], ptr %{{[0-9]+}}
 // CHECK-NEXT: store ptr [[OUTER_NODE:%[0-9]+]], ptr [[DEFER_HEAD]]
+// The post-loop defer is pushed onto the same list from a dedicated stack slot.
 // CHECK: [[POST_LABEL:%[0-9]+]] = call %"{{.*}}String" @main.label1(%"{{.*}}String" { ptr @[[POST_LOOP]], i64 9 }, i64 0)
-// CHECK: store { ptr, ptr } [[RECORD_FN]], ptr %{{[0-9]+}}
-// CHECK: store %"{{.*}}String" [[POST_LABEL]], ptr %{{[0-9]+}}
-// CHECK-NEXT: store ptr [[POST_NODE:%[0-9]+]], ptr [[DEFER_HEAD]]
+// CHECK: store volatile { ptr, ptr } [[RECORD_FN]], ptr %{{[0-9]+}}
+// CHECK: [[POST_ARG:%[0-9]+]] = getelementptr inbounds nuw { ptr, i64, { ptr, ptr }, %"{{.*}}String" }, ptr [[POST_NODE]], i32 0, i32 3
+// CHECK-NEXT: store volatile %"{{.*}}String" [[POST_LABEL]], ptr [[POST_ARG]]
+// CHECK-NEXT: store ptr [[POST_NODE]], ptr [[DEFER_HEAD]]
 // CHECK: [[EVEN_LABEL:%[0-9]+]] = call %"{{.*}}String" @main.label2(%"{{.*}}String" { ptr @[[BRANCH_EVEN]], i64 11 }, i64 [[OUTER_I]], i64 [[INNER_J:%[0-9]+]])
 // CHECK: store { ptr, ptr } [[RECORD_FN]], ptr %{{[0-9]+}}
 // CHECK: store %"{{.*}}String" [[EVEN_LABEL]], ptr %{{[0-9]+}}
