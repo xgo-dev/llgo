@@ -73,14 +73,7 @@ func (p *context) canElideDeferSetjmp(f *ssa.Function) bool {
 			}
 		}
 	}
-	if len(sites) == 0 {
-		return false
-	}
-	maxBits := p.prog.PointerSize() * 8
-	if maxBits > 64 {
-		maxBits = 64
-	}
-	if len(sites) >= maxBits {
+	if len(sites) == 0 || len(sites) > p.prog.MaxDeferBits() {
 		return false
 	}
 
@@ -91,24 +84,34 @@ func (p *context) canElideDeferSetjmp(f *ssa.Function) bool {
 	//   - every other instruction must be provably panic-free.
 	visited := make([]bool, len(f.Blocks))
 	queue := make([]*ssa.BasicBlock, 0, len(f.Blocks))
-	checkRange := func(blk *ssa.BasicBlock, start int) (stopped bool, ok bool) {
-		for _, instr := range blk.Instrs[start:] {
+	type instructionRange struct{ start, end int }
+	ranges := make([]instructionRange, len(f.Blocks))
+	proofBlocks := make([]bool, len(f.Blocks))
+	recordRange := func(blk *ssa.BasicBlock, start int) (stopped bool, ok bool) {
+		end := len(blk.Instrs)
+		for i, instr := range blk.Instrs[start:] {
 			switch instr.(type) {
 			case *ssa.Defer:
 				return false, false
 			case *ssa.RunDefers, *ssa.Return:
-				return true, true
-			default:
-				if !p.isProvablyPanicFreeAfterDefer(instr) {
-					return false, false
-				}
+				end = start + i
+				stopped = true
+			}
+			if stopped {
+				break
 			}
 		}
-		return false, true
+		if end > start {
+			ranges[blk.Index] = instructionRange{start, end}
+			for dom := blk; dom != nil && !proofBlocks[dom.Index]; dom = dom.Idom() {
+				proofBlocks[dom.Index] = true
+			}
+		}
+		return stopped, true
 	}
 
 	for _, s := range sites {
-		stopped, ok := checkRange(s.blk, s.index+1)
+		stopped, ok := recordRange(s.blk, s.index+1)
 		if !ok {
 			return false
 		}
@@ -124,7 +127,7 @@ func (p *context) canElideDeferSetjmp(f *ssa.Function) bool {
 
 	for head := 0; head < len(queue); head++ {
 		blk := queue[head]
-		stopped, ok := checkRange(blk, 0)
+		stopped, ok := recordRange(blk, 0)
 		if !ok {
 			return false
 		}
@@ -137,10 +140,46 @@ func (p *context) canElideDeferSetjmp(f *ssa.Function) bool {
 			}
 		}
 	}
-	return true
+	// Track proofs in dominance order. Each block and instruction is read at
+	// most once here. Discard the proofs introduced in a block before visiting
+	// a sibling so a check from only one branch cannot justify an elision.
+	facts := make(deferNilFacts)
+	var recorded []ssa.Value
+	add := func(v ssa.Value) {
+		if v != nil && !facts[v] {
+			facts[v] = true
+			recorded = append(recorded, v)
+		}
+	}
+	var verify func(*ssa.BasicBlock) bool
+	verify = func(blk *ssa.BasicBlock) bool {
+		if !proofBlocks[blk.Index] {
+			return true
+		}
+		saved := len(recorded)
+		add(nonNilBranchValue(blk))
+		check := ranges[blk.Index]
+		for i, instr := range blk.Instrs {
+			if i >= check.start && i < check.end && !p.isProvablyPanicFreeAfterDefer(instr, facts) {
+				return false
+			}
+			add(p.nonNilValueProvenBy(instr))
+		}
+		for _, child := range blk.Dominees() {
+			if !verify(child) {
+				return false
+			}
+		}
+		for _, v := range recorded[saved:] {
+			delete(facts, v)
+		}
+		recorded = recorded[:saved]
+		return true
+	}
+	return verify(f.Blocks[0])
 }
 
-func (p *context) isProvablyPanicFreeAfterDefer(instr ssa.Instruction) bool {
+func (p *context) isProvablyPanicFreeAfterDefer(instr ssa.Instruction, facts deferNilFacts) bool {
 	switch v := instr.(type) {
 	case *ssa.Alloc, *ssa.Phi, *ssa.Jump, *ssa.If, *ssa.DebugRef,
 		*ssa.Field, *ssa.Extract, *ssa.ChangeType,
@@ -151,7 +190,7 @@ func (p *context) isProvablyPanicFreeAfterDefer(instr ssa.Instruction) bool {
 		// pointer dereference/nil-check to MakeInterfaceFromPtr here.
 		if load, ok := v.X.(*ssa.UnOp); ok && load.Op == token.MUL &&
 			p.classifyUnOpDeref(load) == unOpDerefElideLargeMakeInterface {
-			return p.isProvablyNonNilAt(load.X, v)
+			return facts.proves(load.X)
 		}
 		return true
 	case *ssa.UnOp:
@@ -159,14 +198,14 @@ func (p *context) isProvablyPanicFreeAfterDefer(instr ssa.Instruction) bool {
 		case token.SUB, token.XOR, token.NOT:
 			return true
 		case token.MUL:
-			return p.isProvablyNonNilAt(v.X, v)
+			return facts.proves(v.X)
 		default:
 			return false
 		}
 	case *ssa.Store:
-		return p.isProvablyNonNilAt(v.Addr, v)
+		return facts.proves(v.Addr)
 	case *ssa.FieldAddr:
-		return p.isProvablyNonNilAt(v.X, v)
+		return facts.proves(v.X)
 	case *ssa.BinOp:
 		if !isProvablyPanicFreeBinOp(v) {
 			return false
@@ -177,7 +216,7 @@ func (p *context) isProvablyPanicFreeAfterDefer(instr ssa.Instruction) bool {
 			for _, side := range []ssa.Value{v.X, v.Y} {
 				if load, ok := side.(*ssa.UnOp); ok && load.Op == token.MUL &&
 					p.classifyUnOpDeref(load) == unOpDerefElideCompare {
-					if !p.isProvablyNonNilAt(load.X, v) {
+					if !facts.proves(load.X) {
 						return false
 					}
 				}
@@ -204,7 +243,7 @@ func (p *context) isProvablyPanicFreeAfterDefer(instr ssa.Instruction) bool {
 			return false
 		}
 		arr, ok := types.Unalias(ptr.Elem()).Underlying().(*types.Array)
-		return ok && isConstInArrayRange(v.Index, arr.Len()) && p.isProvablyNonNilAt(v.X, v)
+		return ok && isConstInArrayRange(v.Index, arr.Len()) && facts.proves(v.X)
 	case *ssa.Lookup:
 		m, ok := types.Unalias(v.X.Type()).Underlying().(*types.Map)
 		return ok && isStaticallyComparableWithoutPanic(m.Key())
@@ -228,63 +267,34 @@ func (p *context) isProvablyPanicFreeAfterDefer(instr ssa.Instruction) bool {
 }
 
 func isProvablyPanicFreeBinOp(v *ssa.BinOp) bool {
-	if v == nil || v.X == nil || v.Y == nil {
-		return false
-	}
 	if isStringAdd(v) {
 		return false
 	}
 	switch v.Op {
-	case token.ADD, token.SUB, token.MUL:
-		basic, ok := types.Unalias(v.X.Type()).Underlying().(*types.Basic)
-		return ok && basic.Info()&(types.IsInteger|types.IsFloat|types.IsComplex) != 0
-	case token.AND, token.OR, token.XOR, token.AND_NOT:
-		basic, ok := types.Unalias(v.X.Type()).Underlying().(*types.Basic)
-		return ok && basic.Info()&types.IsInteger != 0
+	case token.ADD, token.SUB, token.MUL, token.AND, token.OR, token.XOR, token.AND_NOT,
+		token.LSS, token.LEQ, token.GTR, token.GEQ:
+		return true
 	case token.QUO, token.REM:
 		basic, ok := types.Unalias(v.X.Type()).Underlying().(*types.Basic)
-		if !ok {
-			return false
-		}
-		if basic.Info()&(types.IsFloat|types.IsComplex) != 0 {
-			return v.Op == token.QUO
-		}
-		if basic.Info()&types.IsInteger == 0 {
-			return false
+		if ok && basic.Info()&(types.IsFloat|types.IsComplex) != 0 {
+			return true
 		}
 		c, ok := v.Y.(*ssa.Const)
-		if !ok || c.Value == nil {
-			return false
-		}
-		return constant.Sign(c.Value) != 0
+		return ok && c.Value != nil && constant.Sign(c.Value) != 0
 	case token.SHL, token.SHR:
-		xBasic, ok := types.Unalias(v.X.Type()).Underlying().(*types.Basic)
-		if !ok || xBasic.Info()&types.IsInteger == 0 {
-			return false
-		}
-		yBasic, ok := types.Unalias(v.Y.Type()).Underlying().(*types.Basic)
-		if !ok || yBasic.Info()&types.IsInteger == 0 {
-			return false
-		}
-		if yBasic.Info()&types.IsUnsigned != 0 {
+		if count, ok := types.Unalias(v.Y.Type()).Underlying().(*types.Basic); ok && count.Info()&types.IsUnsigned != 0 {
 			return true
 		}
 		c, ok := v.Y.(*ssa.Const)
 		return ok && c.Value != nil && constant.Sign(c.Value) >= 0
 	case token.EQL, token.NEQ:
 		return isStaticallyComparableWithoutPanic(v.X.Type()) && isStaticallyComparableWithoutPanic(v.Y.Type())
-	case token.LSS, token.LEQ, token.GTR, token.GEQ:
-		basic, ok := types.Unalias(v.X.Type()).Underlying().(*types.Basic)
-		return ok && basic.Info()&types.IsOrdered != 0
 	default:
 		return false
 	}
 }
 
 func isProvablyPanicFreeConvert(v *ssa.Convert) bool {
-	if v == nil || v.X == nil || v.X.Type() == nil || v.Type() == nil {
-		return false
-	}
 	isScalarOrPtr := func(t types.Type) bool {
 		switch u := types.Unalias(t).Underlying().(type) {
 		case *types.Basic:
@@ -311,9 +321,6 @@ func isConstInArrayRange(idx ssa.Value, arrLen int64) bool {
 // (or hashing them as map keys) can never dynamically panic on uncomparable
 // interface values.
 func isStaticallyComparableWithoutPanic(t types.Type) bool {
-	if t == nil {
-		return false
-	}
 	switch u := types.Unalias(t).Underlying().(type) {
 	case *types.Basic:
 		return u.Kind() != types.Invalid
@@ -333,157 +340,117 @@ func isStaticallyComparableWithoutPanic(t types.Type) bool {
 	}
 }
 
-func (p *context) isProvablyNonNilAt(v ssa.Value, at ssa.Instruction) bool {
-	if v == nil {
-		return false
-	}
-	if isKnownNonNilAddr(v) || isWrapNilCheckCall(v) {
-		return true
-	}
-	if fa, ok := v.(*ssa.FieldAddr); ok {
-		return p.isProvablyNonNilAt(fa.X, at)
-	}
-	if at == nil || at.Block() == nil {
-		return false
-	}
-	// Walk dominators of at.Block() looking for a dominating non-nil branch
-	// guard, dereference, or checked pointer-method receiver.
-	for cur := at.Block(); cur != nil; cur = cur.Idom() {
-		limit := len(cur.Instrs)
-		if cur == at.Block() {
-			for i, ins := range cur.Instrs {
-				if ins == at {
-					limit = i
-					break
-				}
-			}
-		}
-		for _, ins := range cur.Instrs[:limit] {
-			if p.instrProvesNonNil(ins, v) {
-				return true
-			}
-		}
-		if len(cur.Preds) == 1 {
-			pred := cur.Preds[0]
-			if n := len(pred.Instrs); n > 0 {
-				if condBr, ok := pred.Instrs[n-1].(*ssa.If); ok && branchProvesNonNil(condBr, pred, cur, v) {
-					return true
-				}
-			}
-		}
-	}
-	return false
+type deferNilFacts map[ssa.Value]bool
+
+func (facts deferNilFacts) proves(v ssa.Value) bool {
+	base := deferPointerBase(v)
+	return isKnownNonNilAddr(base) || isWrapNilCheckCall(base) || facts[base]
 }
 
-func (p *context) instrProvesNonNil(ins ssa.Instruction, target ssa.Value) bool {
+func (p *context) nonNilValueProvenBy(ins ssa.Instruction) ssa.Value {
 	if _, skipped := p.staticInitInstrs[ins]; skipped {
-		return false
+		return nil
 	}
 	switch v := ins.(type) {
 	case *ssa.UnOp:
-		return p.unOpProvesNonNil(v, target)
+		return p.nonNilValueProvenByLoad(v)
 	case *ssa.Store:
-		return p.storeProvesNonNil(v, target)
+		if _, replaced := p.staticInitStores[v]; replaced || isBlankFieldStore(v.Addr) || isKnownNonNilAddr(v.Addr) {
+			return nil
+		}
+		typ := p.type_(v.Val.Type(), llssa.GoDecl)
+		if typ.RawType() != nil && p.isZeroSizedValue(typ) && !p.needsRecoverableNilGuard(v.Addr) {
+			return nil
+		}
+		return deferPointerBase(v.Addr)
 	case *ssa.Call:
-		return p.callChecksReceiverNonNil(&v.Call, target)
+		return p.checkedReceiverBase(&v.Call)
 	case *ssa.Defer:
-		return p.callChecksReceiverNonNil(&v.Call, target)
+		return p.checkedReceiverBase(&v.Call)
 	}
-	return false
+	return nil
 }
 
-func (p *context) unOpProvesNonNil(v *ssa.UnOp, target ssa.Value) bool {
-	if v == nil || v.Op != token.MUL {
-		return false
+func (p *context) nonNilValueProvenByLoad(v *ssa.UnOp) ssa.Value {
+	if v.Op != token.MUL {
+		return nil
 	}
 	switch p.classifyUnOpDeref(v) {
 	case unOpDerefChecked:
-		return addrDereferencesBase(v.X, target)
+		return deferPointerBase(v.X)
 	case unOpDerefUnusedAssert:
 		if skipUnusedArrayDeref(v) {
-			// Effectful unused array deref emits AssertNilDeref(v.X) only.
-			return v.X == target
+			// Only the address itself is checked. A derived address does
+			// not prove its base non-nil.
+			return v.X
 		}
-		return addrDereferencesBase(v.X, target)
+		return deferPointerBase(v.X)
 	case unOpDerefLoad:
 		typ := p.type_(v.Type(), llssa.GoDecl)
-		if typ.RawType() != nil && p.isZeroSizedValue(typ) {
-			if p.needsRecoverableNilGuard(v.X) {
-				return addrDereferencesBase(v.X, target)
-			}
-			// Zero-sized loads without a recoverable nil guard only emit
-			// emitNilDerefBaseCheck on pointer FieldAddr bases, not on v.X itself.
-			if fa, ok := v.X.(*ssa.FieldAddr); ok {
-				return addrDereferencesBase(fa.X, target)
-			}
-			return false
+		// A zero-sized load without a guard may only check a FieldAddr base.
+		if _, field := v.X.(*ssa.FieldAddr); !field && typ.RawType() != nil &&
+			p.isZeroSizedValue(typ) && !p.needsRecoverableNilGuard(v.X) {
+			return nil
 		}
-		return addrDereferencesBase(v.X, target)
+		return deferPointerBase(v.X)
 	default:
-		// unOpDerefUnusedSkip, unOpDerefElideCompare, unOpDerefElideLargeMakeInterface,
-		// unOpDerefSkipDirectFreeVar, and unOpDerefTrampoline emit no nil check at v.
-		return false
+		// The load was elided, so it establishes no non-nil fact.
+		return nil
 	}
 }
 
-func (p *context) storeProvesNonNil(v *ssa.Store, target ssa.Value) bool {
-	if p.storeSkipsDeref(v) {
-		return false
-	}
-	if v.Val != nil && v.Val.Type() != nil {
-		typ := p.type_(v.Val.Type(), llssa.GoDecl)
-		if typ.RawType() != nil && p.isZeroSizedValue(typ) && !p.needsRecoverableNilGuard(v.Addr) {
-			return false
+func deferPointerBase(v ssa.Value) ssa.Value {
+	for {
+		field, ok := v.(*ssa.FieldAddr)
+		if !ok {
+			return v
 		}
+		v = field.X
 	}
-	return addrDereferencesBase(v.Addr, target)
 }
 
-func addrDereferencesBase(addr, target ssa.Value) bool {
-	for cur := addr; cur != nil; {
-		if cur == target {
-			return true
-		}
-		if fa, ok := cur.(*ssa.FieldAddr); ok {
-			cur = fa.X
-			continue
-		}
-		return false
-	}
-	return false
-}
-
-func (p *context) callChecksReceiverNonNil(call *ssa.CallCommon, target ssa.Value) bool {
+func (p *context) checkedReceiverBase(call *ssa.CallCommon) ssa.Value {
 	check, ok := p.methodCallReceiverNilCheck(call)
 	if !ok {
-		return false
+		return nil
 	}
 	recv := call.Args[0]
 	if !p.addressedReceiverNeedsCheck(recv, check) {
-		return false
+		return nil
 	}
-	if check.address && recv == target {
-		return true
+	if _, field := recv.(*ssa.FieldAddr); check.address || field {
+		return deferPointerBase(recv)
 	}
-	if fa, ok := recv.(*ssa.FieldAddr); ok {
-		return addrDereferencesBase(fa.X, target)
-	}
-	return false
+	return nil
 }
 
-func branchProvesNonNil(br *ssa.If, pred, succ *ssa.BasicBlock, target ssa.Value) bool {
+func nonNilBranchValue(blk *ssa.BasicBlock) ssa.Value {
+	if len(blk.Preds) != 1 {
+		return nil
+	}
+	pred := blk.Preds[0]
+	br, ok := pred.Instrs[len(pred.Instrs)-1].(*ssa.If)
+	if !ok {
+		return nil
+	}
 	bin, ok := br.Cond.(*ssa.BinOp)
 	if !ok || (bin.Op != token.EQL && bin.Op != token.NEQ) {
-		return false
+		return nil
 	}
-	matches := (bin.X == target && isNilSSAConst(bin.Y)) || (bin.Y == target && isNilSSAConst(bin.X))
-	if !matches {
-		return false
+	nonNilBranch := 0
+	if bin.Op == token.EQL {
+		nonNilBranch = 1
 	}
-	if bin.Op == token.NEQ {
-		return len(pred.Succs) > 0 && pred.Succs[0] == succ
+	if pred.Succs[nonNilBranch] != blk {
+		return nil
 	}
-	return len(pred.Succs) > 1 && pred.Succs[1] == succ
+	if isNilSSAConst(bin.Y) {
+		return bin.X
+	}
+	if isNilSSAConst(bin.X) {
+		return bin.Y
+	}
+	return nil
 }
 
 func isNilSSAConst(v ssa.Value) bool {

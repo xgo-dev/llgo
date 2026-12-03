@@ -1,6 +1,7 @@
 package cl
 
 import (
+	"fmt"
 	"go/ast"
 	"go/parser"
 	"go/token"
@@ -62,6 +63,8 @@ func compileOpenDeferIR(t *testing.T, src string, target *llssa.Target, gcRoots 
 
 func TestOpenCodedDeferSetjmpElisionIR(t *testing.T) {
 	const src = `package opendefer
+
+import "unsafe"
 
 type Lock struct{ state int }
 
@@ -138,6 +141,191 @@ func guardedPtrDeref(p *int) int {
 	}
 	defer record(1)
 	return *p
+}
+
+func arithmetic(a int, b uint, x float64) (int, float64, int64) {
+	defer record(1)
+	return -a + ((a|2) &^ (a^3)) / 7 + a%5 + (a<<b) + (a>>2), x/x, int64(a)
+}
+
+func safeBuiltins(a, b []int, x any, c complex64) (int, bool, complex64) {
+	defer record(1)
+	_, ok := x.(int)
+	return max(len(a), cap(b)), ok, complex(real(c), imag(c))
+}
+
+func nonNilArray(p *[3]int, a [3]int) int {
+	if nil != p {
+		defer record(1)
+		p[0] = a[1]
+		return p[2]
+	}
+	return 0
+}
+
+type SmallKey struct{ a [2]int }
+type InterfaceKey struct{ a [2]any }
+
+func concreteCompositeKey(m map[SmallKey]int, k SmallKey) int {
+	defer record(1)
+	return m[k]
+}
+
+func interfaceCompositeKey(m map[InterfaceKey]int, k InterfaceKey) int {
+	defer record(1)
+	return m[k]
+}
+
+func checkedBeforeRegistration(p *int) int {
+	*p = 17
+	defer record(1)
+	return *p
+}
+
+func dereferencedBeforeRegistration(p *int) int {
+	first := *p
+	defer record(1)
+	return first + *p
+}
+
+func addrOfProvenArrayElement(p *[3]int) *int {
+	if p == nil {
+		return nil
+	}
+	defer record(1)
+	return &p[2]
+}
+
+func selectArrayValue(a [3]int) int {
+	defer record(1)
+	return struct{ a [3]int }{a}.a[1]
+}
+
+func neverReturns() {
+	defer record(1)
+	for {}
+}
+
+func deferInRangeFunc(seq func(func(int) bool)) {
+	for v := range seq {
+		defer record(v)
+	}
+}
+
+
+func checkedInSibling(p *int, yes bool) int {
+	if yes {
+		*p = 17
+	}
+	defer record(1)
+	return *p
+}
+
+func methodValueAfterRegistration(c *Counter) func() {
+	defer record(1)
+	return c.mu.Unlock
+}
+
+func checkedBoxAndCompare(p *BigArr, q *BigZeroCmp) (any, bool) {
+	if p == nil || q == nil {
+		return nil, false
+	}
+	defer record(1)
+	return *p, *q == BigZeroCmp{}
+}
+
+func indexArrayDynamically(a [3]int, n int) int {
+	defer record(1)
+	return a[n]
+}
+
+func receivesAfterDefer(ch chan int) int {
+	defer record(1)
+	return <-ch
+}
+
+func receiverCheckedAtRegistration(c *Counter) int {
+	defer (*c).mu.Unlock()
+	return c.n
+}
+
+func directReceiverCheckedAtRegistration(l *Lock) int {
+	defer (*l).Unlock()
+	return l.state
+}
+
+func localReceiverNeedsNoCheck() int {
+	var l Lock
+	l.Lock()
+	defer l.Unlock()
+	return l.state
+}
+
+func methodValueNeedsCheck(l *Lock) func() {
+	defer record(1)
+	return (*l).Unlock
+}
+
+func deferredCheckFailedInSibling(p *int, q bool) int {
+	defer record(1)
+	if q && p != nil {
+		return *p
+	}
+	return *p
+}
+
+func branchConditionWithNoComparison(p *int, q bool) int {
+	defer record(1)
+	if q {
+		return 0
+	}
+	return *p
+}
+
+func effectfulArrayRange(f func() *[3]int) int {
+	for i := range *f() {
+		Sink += i
+	}
+	defer record(1)
+	return Sink
+}
+
+func discardedDerefProvesNonNil(p *int) int {
+	_ = *p
+	defer record(1)
+	return *p
+}
+
+var Empty struct{ field struct{} }
+
+func zeroSizedGlobalsAreNonNil() struct{} {
+	p := &Empty
+	x := p.field
+	p.field = x
+	defer record(1)
+	return p.field
+}
+
+var libc_sched_yield_trampoline_addr uintptr
+
+func trampolineAddress() uintptr { return libc_sched_yield_trampoline_addr }
+
+
+func convertPointer(p *int) unsafe.Pointer {
+	defer record(1)
+	return unsafe.Pointer(p)
+}
+
+func builtinMayPanic(v []int) []int {
+	defer record(1)
+	return append(v, 9)
+}
+
+type Worker interface { Do() }
+
+func invokeAfterDefer(w Worker) {
+	defer record(1)
+	w.Do()
 }
 
 // Negative / adversarial cases: MUST retain ThreadDeferSlot + sigsetjmp.
@@ -217,7 +405,7 @@ func rangeNilArrayThenDeref(p *[3]int) [3]int {
 	return *p
 }
 
-type BigArr [1024]int
+type BigArr [1 << 19]int
 
 func deferredLargeMakeInterfaceDeref(p *BigArr) any {
 	defer record(1)
@@ -257,6 +445,22 @@ func runeToStringAfterDefer(r rune) string {
 		"opendefer.multiReturnPanicFree",
 		"opendefer.namedReturnClosure",
 		"opendefer.guardedPtrDeref",
+		"opendefer.arithmetic",
+		"opendefer.addrOfProvenArrayElement",
+		"opendefer.selectArrayValue",
+		"opendefer.neverReturns",
+		"opendefer.receiverCheckedAtRegistration",
+		"opendefer.directReceiverCheckedAtRegistration",
+		"opendefer.localReceiverNeedsNoCheck",
+		"opendefer.effectfulArrayRange",
+		"opendefer.discardedDerefProvesNonNil",
+		"opendefer.zeroSizedGlobalsAreNonNil",
+		"opendefer.safeBuiltins",
+		"opendefer.concreteCompositeKey",
+		"opendefer.checkedBeforeRegistration",
+		"opendefer.dereferencedBeforeRegistration",
+		"opendefer.checkedBoxAndCompare",
+		"opendefer.convertPointer",
 	}
 	retainedFuncs := []string{
 		"opendefer.deferredPanicWithCall",
@@ -278,6 +482,18 @@ func runeToStringAfterDefer(r rune) string {
 		"opendefer.stringConcatTwoAfterDefer",
 		"opendefer.stringConcatThreeAfterDefer",
 		"opendefer.runeToStringAfterDefer",
+		"opendefer.interfaceCompositeKey",
+		"opendefer.checkedInSibling",
+		"opendefer.methodValueAfterRegistration",
+		"opendefer.indexArrayDynamically",
+		"opendefer.nonNilArray",
+		"opendefer.deferInRangeFunc",
+		"opendefer.builtinMayPanic",
+		"opendefer.invokeAfterDefer",
+		"opendefer.receivesAfterDefer",
+		"opendefer.methodValueNeedsCheck",
+		"opendefer.deferredCheckFailedInSibling",
+		"opendefer.branchConditionWithNoComparison",
 	}
 
 	for _, target := range []llssa.Target{
@@ -300,6 +516,36 @@ func runeToStringAfterDefer(r rune) string {
 				fnIR := llvmFunction(t, ir, name)
 				if !strings.Contains(fnIR, "ThreadDeferSlot") {
 					t.Errorf("%s unexpectedly elided ThreadDeferSlot:\n%s", name, fnIR)
+				}
+			}
+		})
+	}
+}
+
+func TestOpenCodedDeferUsesTargetActivationLimit(t *testing.T) {
+	for _, target := range []struct {
+		llssa.Target
+		bits int
+	}{
+		{llssa.Target{GOOS: "wasip1", GOARCH: "wasm"}, 32},
+		{llssa.Target{GOOS: "linux", GOARCH: "amd64"}, 64},
+	} {
+		t.Run(target.GOARCH, func(t *testing.T) {
+			var source strings.Builder
+			source.WriteString("package limits\nvar sink int\nfunc record(n int) { sink += n }\n")
+			for _, sites := range []int{target.bits, target.bits + 1} {
+				fmt.Fprintf(&source, "func choose%d(n int) { switch n {\n", sites)
+				for i := 0; i < sites; i++ {
+					fmt.Fprintf(&source, "case %d: defer record(%d)\n", i, i)
+				}
+				source.WriteString("} }\n")
+			}
+			ir := compileOpenDeferIR(t, source.String(), &target.Target, false)
+			for _, sites := range []int{target.bits, target.bits + 1} {
+				name := fmt.Sprintf("limits.choose%d", sites)
+				fn := llvmFunction(t, ir, name)
+				if got, want := strings.Contains(fn, "ThreadDeferSlot"), sites > target.bits; got != want {
+					t.Errorf("%s runtime defer frame = %v, want %v", name, got, want)
 				}
 			}
 		})

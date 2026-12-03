@@ -40,7 +40,7 @@ package main
 // CHECK-NEXT: store volatile %"{{.*}}String" { ptr [[WORLD]], i64 5 }, ptr {{%.*}}
 // CHECK: [[COND:%.*]] = call i1 @main.f(%"{{.*}}String" { ptr [[HELLO]], i64 5 })
 // CHECK-NEXT: br i1 [[COND]], label %{{.*}}, label %{{.*}}
-// The shared cleanup tests bits in reverse registration order (4, 2, 1), then runs the outer closure.
+// Check the cleanup masks and the outer closure in LLVM block layout order.
 // CHECK: [[WORLD_MASK:%.*]] = and i64 {{%.*}}, 4
 // CHECK: call void @"main.main$1"()
 // CHECK: [[HELLO_MASK:%.*]] = and i64 {{%.*}}, 1

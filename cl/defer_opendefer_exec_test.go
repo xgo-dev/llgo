@@ -23,6 +23,7 @@ func TestOpenCodedDeferExecution(t *testing.T) {
 
 import (
 	"fmt"
+	"strings"
 	"sync"
 )
 
@@ -288,17 +289,7 @@ func joinLog() string {
 	return out
 }
 
-func stringsContains(s, sub string) bool {
-	if len(sub) == 0 {
-		return true
-	}
-	for i := 0; i+len(sub) <= len(s); i++ {
-		if s[i:i+len(sub)] == sub {
-			return true
-		}
-	}
-	return false
-}
+
 
 func catch(fn func()) (caught any) {
 	defer func() { caught = recover() }()
@@ -412,21 +403,21 @@ func main() {
 	// stringConcatMaxAlloc to 1 MiB so ordinary 512 KiB storage triggers it portably.
 	chunk := string(make([]byte, 512<<10))
 	log = nil
-	if r := catch(func() { _ = stringConcatThreePanicRunsDefer(chunk) }); r == nil || !stringsContains(fmt.Sprint(r), "string concat length out of range") {
+	if r := catch(func() { _ = stringConcatThreePanicRunsDefer(chunk) }); r == nil || !strings.Contains(fmt.Sprint(r), "string concat length out of range") {
 		panic(fmt.Sprintf("stringConcatThreePanicRunsDefer panic = %v", r))
 	}
 	if len(log) != 1 || log[0] != "string-concat-mark" {
 		panic(fmt.Sprintf("stringConcatThreePanicRunsDefer log = %v, want [string-concat-mark]", log))
 	}
 
-	// P1-1: Two loops interleaved with an ordinary defer must preserve exact LIFO (54321).
+	// Two loops interleaved with an ordinary defer must preserve exact LIFO (54321).
 	log = nil
 	loopInterleaveOrdinary()
 	if got := joinLog(); got != "5,4,3,2,1" {
 		panic(fmt.Sprintf("loopInterleaveOrdinary = %s, want 5,4,3,2,1", got))
 	}
 
-	// P1-1 variants: pre-loop defer, zero-arg mid defer, conditional mid defer, post-loop defer, and panic mid-drain.
+	// Additional order checks: pre-loop defer, zero-arg mid defer, conditional mid defer, post-loop defer, and panic mid-drain.
 	log = nil
 	loopInterleaveZeroArgAndBeforeAfter(true, false)
 	if got := joinLog(); got != "6,5,4,c3,mid,2,1,0" {
@@ -452,7 +443,7 @@ func main() {
 		panic(fmt.Sprintf("rangeOverFuncInterleave = %s, want 6,5,4,3,2,1,0", got))
 	}
 
-	// P1-2: 65 sequential defers + 1 conditional defer + 1 trailing sequential defer.
+	// 65 sequential defers + 1 conditional defer + 1 trailing sequential defer.
 	log = nil
 	_ = manySequentialThenConditional(true)
 	if len(log) != 67 {

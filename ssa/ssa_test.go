@@ -127,7 +127,7 @@ func TestUnsafeString(t *testing.T) {
 	b.Return()
 }
 
-func TestTooManyConditionalDefers(t *testing.T) {
+func TestConditionalDeferBitOverflowFallsBackToList(t *testing.T) {
 	wd, err := os.Getwd()
 	if err != nil {
 		t.Fatal(err)
@@ -178,8 +178,13 @@ func TestTooManyConditionalDefers(t *testing.T) {
 			if err := llvm.VerifyModule(pkg.Module(), llvm.ReturnStatusAction); err != nil {
 				t.Fatalf("VerifyModule failed: %v", err)
 			}
-			if !strings.Contains(pkg.Module().String(), "FreeDeferNode") {
-				t.Fatalf("expected overflow conditional defers to fall back to dynamic defer list")
+			ir := pkg.Module().String()
+			nodeType := fmt.Sprintf("{ ptr, i%d }", prog.PointerSize()*8)
+			if !strings.Contains(ir, "load volatile "+nodeType) {
+				t.Fatal("expected overflow conditional defers to drain stack-backed list nodes")
+			}
+			if strings.Contains(ir, "FreeDeferNode") {
+				t.Fatal("overflow nodes within the stack budget should not be freed")
 			}
 		})
 	}

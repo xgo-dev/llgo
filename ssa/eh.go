@@ -540,6 +540,9 @@ func (b Builder) initDeferState(procBlk, rethrowBlk BasicBlock) (*aDefer, Expr, 
 // DeferStack returns a stable handle to the current function's explicit
 // loop-defer list.
 func (b Builder) DeferStack() Expr {
+	if b.Func.deferNoSetjmp {
+		panic("defer stack requires a runtime defer frame")
+	}
 	self := b.getDeferInCurrentBlock()
 	if self == nil {
 		return b.Prog.Nil(b.Prog.VoidPtr())
@@ -551,6 +554,9 @@ func (b Builder) DeferStack() Expr {
 // DeferStackDrain registers a drain point for defers pushed through an
 // explicit stack, such as range-over-func yield bodies.
 func (b Builder) DeferStackDrain() {
+	if b.Func.deferNoSetjmp {
+		panic("defer stack requires a runtime defer frame")
+	}
 	self := b.getDefer(DeferInLoop)
 	if self == nil {
 		return
@@ -559,12 +565,9 @@ func (b Builder) DeferStackDrain() {
 	b.appendLoopDeferDrainer(self)
 }
 
-func (b Builder) maxDeferBits() int {
-	maxBits := b.Prog.PointerSize() * 8
-	if maxBits > 64 {
-		maxBits = 64
-	}
-	return maxBits
+// MaxDeferBits returns the number of activation bits available for direct defers.
+func (p Program) MaxDeferBits() int {
+	return min(p.PointerSize()*8, 64)
 }
 
 // Defer emits a defer instruction.
@@ -575,6 +578,10 @@ func (b Builder) Defer(kind DoAction, fn Expr, buildCall func(Builder, Expr, ...
 // DeferRecover emits a defer instruction with explicit recover capability.
 func (b Builder) DeferRecover(kind DoAction, mayRecover bool, fn Expr, buildCall func(Builder, Expr, ...Expr) Expr, args ...Expr) {
 	dbgInstrCall("Defer", fn, args)
+	repeated := kind == DeferInLoop
+	if repeated && b.Func.deferNoSetjmp {
+		panic("loop defer requires a runtime defer frame")
+	}
 	var prog Program
 	var nextbit Expr
 	alreadyInit := b.Func.defer_ != nil
@@ -594,7 +601,7 @@ func (b Builder) DeferRecover(kind DoAction, mayRecover bool, fn Expr, buildCall
 			// with a defer bit (falling back to the runtime list when bits are full).
 			kind = DeferInCond
 		}
-		if kind == DeferInCond && self.nextBit >= b.maxDeferBits() && !self.noSetjmp {
+		if kind == DeferInCond && self.nextBit >= b.Prog.MaxDeferBits() && !self.noSetjmp {
 			self.hasDynamicDefer = true
 			kind = DeferInLoop
 		}
@@ -608,7 +615,7 @@ func (b Builder) DeferRecover(kind DoAction, mayRecover bool, fn Expr, buildCall
 	case DeferInCond:
 		prog = b.Prog
 		next := self.nextBit
-		if next >= b.maxDeferBits() {
+		if next >= b.Prog.MaxDeferBits() {
 			panic("too many conditional defers")
 		}
 		self.nextBit++
@@ -623,10 +630,13 @@ func (b Builder) DeferRecover(kind DoAction, mayRecover bool, fn Expr, buildCall
 	case DeferInLoop:
 		// Loop defers rely on a dedicated drain loop inserted below.
 	}
-	typ := b.saveDeferArgs(self, kind, id, fn, args)
+	var typ *deferArgsStorage
 	if kind == DeferInLoop {
+		typ = b.saveDeferArgsTo(self.argsPtr, repeated, id, fn, args)
 		loopCase := loopDeferCase{id: id, typ: typ, mayRecover: mayRecover, fn: fn, args: args, buildCall: buildCall}
 		self.loopCases = append(self.loopCases, loopCase)
+	} else {
+		typ = b.saveDirectDeferArgs(self, fn, args)
 	}
 	b.appendDeferStmt(self, kind, typ, mayRecover, buildCall, fn, args, nextbit)
 }
@@ -646,11 +656,14 @@ func (b Builder) DeferToRecover(owner Function, stack Expr, mayRecover bool, fn 
 		b.Defer(DeferInLoop, fn, buildCall, args...)
 		return
 	}
+	if owner.deferNoSetjmp {
+		panic("defer stack requires a runtime defer frame")
+	}
 	self := owner.defer_
 	id := b.Prog.Val(owner.nextDeferID)
 	owner.nextDeferID++
 	argsPtr := b.PtrCast(b.Prog.Pointer(b.Prog.VoidPtr()), stack)
-	typ := b.saveDeferArgsTo(argsPtr, DeferInLoop, id, fn, args)
+	typ := b.saveDeferArgsTo(argsPtr, true, id, fn, args)
 	loopCase := loopDeferCase{
 		id:         id,
 		typ:        typ,
@@ -678,13 +691,13 @@ func (b Builder) appendDeferStmt(self *aDefer, kind DoAction, typ *deferArgsStor
 			zero := prog.Val(uintptr(0))
 			has := b.BinOp(token.NEQ, b.BinOp(token.AND, bits, nextbit), zero)
 			b.IfThen(has, func() {
-				b.callDefer(self, kind, typ, mayRecover, buildCall, fn, args)
+				b.callDefer(self, typ, mayRecover, buildCall, fn, args)
 			})
 		case DeferAlways:
 			// Leaving a run of loop defers; allow the next loop-defer statement
 			// (earlier in source order) to generate its own drainer.
 			self.loopDrainerGenerated = false
-			b.callDefer(self, kind, typ, mayRecover, buildCall, fn, args)
+			b.callDefer(self, typ, mayRecover, buildCall, fn, args)
 		case DeferInLoop:
 			b.loopDeferDrainer(self, resume)
 		}
@@ -741,7 +754,7 @@ func (b Builder) loopDeferDrainer(self *aDefer, resume deferTarget) {
 
 		b.SetBlockEx(caseBlks[i], AtEnd, true)
 		b.storeDeferTarget(self.rethPtr, resume)
-		b.callDefer(self, DeferInLoop, c.typ, c.mayRecover, c.buildCall, c.fn, c.args)
+		b.callDefer(self, c.typ, c.mayRecover, c.buildCall, c.fn, c.args)
 		b.Jump(condBlk)
 	}
 
@@ -749,6 +762,8 @@ func (b Builder) loopDeferDrainer(self *aDefer, resume deferTarget) {
 }
 
 /*
+For defers on the runtime list (loop defers and sites routed to that list):
+
 type node struct {
 	prev *node
 	id   uintptr // identifies defer statement for dispatch
@@ -762,13 +777,6 @@ node := defer.Args
 defer.Args = node.prev
 free(node)
 */
-
-func (b Builder) saveDeferArgs(self *aDefer, kind DoAction, id Expr, fn Expr, args []Expr) *deferArgsStorage {
-	if kind != DeferInLoop {
-		return b.saveDirectDeferArgs(self, fn, args)
-	}
-	return b.saveDeferArgsTo(self.argsPtr, kind, id, fn, args)
-}
 
 func (b Builder) saveDirectDeferArgs(self *aDefer, fn Expr, args []Expr) *deferArgsStorage {
 	saveFn := deferNeedsCalleeCapture(fn)
@@ -822,11 +830,8 @@ func deferNeedsCalleeCapture(fn Expr) bool {
 		(fn.kind == vkFuncPtr && !fn.impl.IsConstant())
 }
 
-func (b Builder) saveDeferArgsTo(argsPtr Expr, kind DoAction, id Expr, fn Expr, args []Expr) *deferArgsStorage {
+func (b Builder) saveDeferArgsTo(argsPtr Expr, repeated bool, id Expr, fn Expr, args []Expr) *deferArgsStorage {
 	saveFn := deferNeedsCalleeCapture(fn)
-	if kind != DeferInLoop && !fn.IsNil() && !saveFn && len(args) == 0 {
-		return nil
-	}
 	prog := b.Prog
 	offset := 2 // prev + id
 	if saveFn {
@@ -848,12 +853,12 @@ func (b Builder) saveDeferArgsTo(argsPtr Expr, kind DoAction, id Expr, fn Expr, 
 	}
 	typ := prog.Struct(typs...)
 	var storage llvm.Value
-	heap := kind == DeferInLoop || !b.Func.reserveEscapeStack(typ)
+	heap := repeated || !b.Func.reserveEscapeStack(typ)
 	if !heap {
 		// Each non-loop site runs at most once per invocation. Keep its slot
 		// in entry but capture arguments at the original defer statement.
 		storage = b.uninitializedStackSlot(typ).impl
-		b.aggregateInit(storage, typ, flds...)
+		b.aggregateInitEx(storage, typ, true, flds...)
 	} else {
 		storage = b.aggregateAllocU(typ, flds...)
 	}
@@ -862,7 +867,7 @@ func (b Builder) saveDeferArgsTo(argsPtr Expr, kind DoAction, id Expr, fn Expr, 
 	return &deferArgsStorage{typ: typ, heap: heap}
 }
 
-func (b Builder) callDefer(self *aDefer, kind DoAction, typ *deferArgsStorage, mayRecover bool, buildCall func(Builder, Expr, ...Expr) Expr, fn Expr, args []Expr) {
+func (b Builder) callDefer(self *aDefer, typ *deferArgsStorage, mayRecover bool, buildCall func(Builder, Expr, ...Expr) Expr, fn Expr, args []Expr) {
 	if typ == nil {
 		b.callRecoverScopedDefer(fn, mayRecover, func() {
 			buildCall(b, fn, args...)
@@ -919,6 +924,9 @@ func (b Builder) callDefer(self *aDefer, kind DoAction, typ *deferArgsStorage, m
 	b.IfThen(has, func() {
 		ptr := b.Load(self.argsPtr)
 		data := b.Load(Expr{ptr.impl, prog.Pointer(typ.typ)})
+		if !typ.heap {
+			data.impl.SetVolatile(true)
+		}
 		offset := 2 // prev + id
 		b.Store(self.argsPtr, Expr{b.getField(data, 0).impl, prog.VoidPtr()})
 		if deferNeedsCalleeCapture(fn) {

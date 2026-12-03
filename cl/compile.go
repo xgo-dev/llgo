@@ -1623,9 +1623,6 @@ const (
 // elision's non-nil proofs consult this helper so elided derefs are never
 // mistaken for executed runtime nil checks.
 func (p *context) classifyUnOpDeref(v *ssa.UnOp) unOpDerefAction {
-	if v == nil || v.Op != token.MUL {
-		return unOpDerefLoad
-	}
 	if fv, ok := v.X.(*ssa.FreeVar); ok && p.isDirectCaptureByValueFreeVar(fv) {
 		return unOpDerefSkipDirectFreeVar
 	}
@@ -1638,46 +1635,30 @@ func (p *context) classifyUnOpDeref(v *ssa.UnOp) unOpDerefAction {
 	if canElideArrayCompareLoad(v) || p.canElideStructZeroCompareLoad(v) {
 		return unOpDerefElideCompare
 	}
-	if refs, ok := nonDebugReferrers(v); ok && len(refs) == 0 {
+	if first, count := nonDebugUseCount(v); count == 0 {
 		if skipUnusedArrayDeref(v) && !isEffectfulArrayPointerDeref(v) {
 			return unOpDerefUnusedSkip
 		}
 		return unOpDerefUnusedAssert
-	}
-	if refs, ok := nonDebugReferrers(v); ok && len(refs) == 1 {
-		if _, ok := refs[0].(*ssa.MakeInterface); ok {
+	} else if count == 1 {
+		if _, ok := first.(*ssa.MakeInterface); ok {
 			if t := p.type_(v.Type(), llssa.GoDecl); t.RawType() != nil && p.isLargeNonPointerValue(t) {
 				return unOpDerefElideLargeMakeInterface
 			}
 		}
 	}
-	if strings.HasSuffix(v.X.Name(), "_trampoline_addr") {
-		name := v.X.Name()
-		if strings.TrimPrefix(name[:len(name)-16], "libc_") != "" {
-			return unOpDerefTrampoline
-		}
+	if trampolineCName(v.X.Name()) != "" {
+		return unOpDerefTrampoline
 	}
 	return unOpDerefLoad
 }
 
-// storeSkipsDeref reports whether compileInstr elides v without executing a
-// pointer dereference or runtime nil check.
-func (p *context) storeSkipsDeref(v *ssa.Store) bool {
-	if v == nil {
-		return true
+func trampolineCName(name string) string {
+	prefix, ok := strings.CutSuffix(name, "_trampoline_addr")
+	if !ok {
+		return ""
 	}
-	if _, ok := p.staticInitInstrs[v]; ok {
-		return true
-	}
-	if _, ok := p.staticInitStores[v]; ok {
-		return true
-	}
-	if va, ok := v.Addr.(*ssa.IndexAddr); ok {
-		if _, ok := p.isVArgs(va.X); ok {
-			return true
-		}
-	}
-	return isBlankFieldStore(v.Addr)
+	return strings.TrimPrefix(prefix, "libc_")
 }
 
 func skipUnusedArrayDeref(v *ssa.UnOp) bool {
@@ -2080,8 +2061,7 @@ func (p *context) compileInstrOrValue(b llssa.Builder, iv instrOrValue, asValue 
 				return
 			case unOpDerefTrampoline:
 				// "libc_XXX_trampoline_addr" -> "XXX"
-				name := v.X.Name()
-				cname := p.remapTrampolineCName(strings.TrimPrefix(name[:len(name)-16], "libc_"))
+				cname := p.remapTrampolineCName(trampolineCName(v.X.Name()))
 				fnSig := p.syscallFnSig(0)
 				cfn := b.Pkg.NewFunc(cname, fnSig, llssa.CDecl)
 				ret = b.Convert(p.type_(types.Typ[types.Uintptr], llssa.GoDecl), cfn.Expr)
@@ -2524,11 +2504,7 @@ func (p *context) canElideStructZeroCompareLoad(load *ssa.UnOp) bool {
 	if load == nil {
 		return false
 	}
-	refs, ok := nonDebugReferrers(load)
-	if !ok || len(refs) != 1 {
-		return false
-	}
-	comparison, ok := refs[0].(*ssa.BinOp)
+	comparison, ok := singleNonDebugReferrer(load).(*ssa.BinOp)
 	if !ok || (comparison.Op != token.EQL && comparison.Op != token.NEQ) {
 		return false
 	}

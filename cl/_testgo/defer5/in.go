@@ -48,8 +48,8 @@ func main() {
 	// CHECK-NEXT: store volatile %"{{.*}}.String" { ptr [[DEFER_B]], i64 1 }, ptr %{{[0-9]+}}
 	// CHECK: call void @"{{.*}}.Panic"(%"{{.*}}.eface" { ptr @_llgo_string, ptr @"_llgo_ifacebox${{.*}}" })
 
-	// The state machine runs B (outermost), then defer 2, then enters a recover
-	// frame for defer 1, then runs A (innermost) and restores the previous frame.
+	// The state machine runs B (innermost), then defer 2, then enters a recover
+	// frame for defer 1, then runs A (outermost) and restores the previous frame.
 	// CHECK: [[LANDING_BLOCK:[A-Za-z0-9_]+]]:
 	// CHECK-NEXT: store ptr blockaddress(@main.main, %[[RETHROW_BLOCK:[A-Za-z0-9_]+]]), ptr [[DEFER_RETHROW_FIELD]]
 	// CHECK: indirectbr ptr %{{[0-9]+}}, [{{.*}}label %[[OUTER_RESUME]]{{.*}}]
