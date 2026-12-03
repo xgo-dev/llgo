@@ -348,6 +348,7 @@ func TestOptionalInitializersStdout(t *testing.T) {
 		compact           bool
 		rawAlias          bool
 		externalFlags     bool
+		cgoEnabled        bool
 	}{
 		{name: "literal", body: `fmt.Printf("hello")`, writer: "llgoWriteStdoutDescriptor"},
 		{name: "deferred", body: `defer fmt.Printf("hello")`, writer: "llgoWriteStdoutDescriptor"},
@@ -362,6 +363,7 @@ func TestOptionalInitializersStdout(t *testing.T) {
 		{name: "embedded observed result", embedded: true, body: `n, err := fmt.Printf("hello"); if err != nil || n != 5 { panic("failed") }`, writer: "llgoWriteStdoutDescriptor"},
 		{name: "embedded raw alias", embedded: true, rawAlias: true, body: `fmt.Printf("hello")`},
 		{name: "embedded linker flags", embedded: true, externalFlags: true, body: `fmt.Printf("hello")`, writer: "llgoWriteStdoutDescriptor"},
+		{name: "embedded cgo flags", embedded: true, cgoEnabled: true, body: `fmt.Printf("hello")`, writer: "llgoWriteStdoutDescriptor"},
 		{name: "embedded descriptor read", embedded: true, body: `println(syscall.Stdout); fmt.Printf("hello")`, writer: "llgoWriteStdoutDescriptor"},
 		{name: "embedded file writer", embedded: true, body: `os.WriteFile(); fmt.Printf("hello")`, writer: "llgoWriteClosedStdout"},
 		{name: "embedded descriptor write", embedded: true, body: `syscall.Stdout = 2; fmt.Printf("hello")`},
@@ -490,8 +492,12 @@ func main() {`+tc.body+"}"+rawAlias)
 				}
 			}
 			if tc.embedded {
+				ctx.commands.environ = []string{"CGO_ENABLED=0", "CGO_CFLAGS=-O2 -g", "CGO_LDFLAGS=-O2 -g"}
+				if tc.cgoEnabled {
+					ctx.commands.environ = withEnv(ctx.commands.environ, "CGO_ENABLED=1")
+				}
 				if tc.externalFlags {
-					ctx.commands.environ = []string{"CCFLAGS=-DEXTERNAL"}
+					ctx.commands.environ = withEnv(ctx.commands.environ, "CCFLAGS=-DEXTERNAL")
 				}
 				configureEmbeddedStartup(ctx, goroot, &linkPruningInputs{roots: tc.assembly}, omitted)
 				if ctx.probeEmbeddedStartup != tc.compact {
