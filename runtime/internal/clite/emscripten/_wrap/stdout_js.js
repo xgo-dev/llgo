@@ -85,19 +85,8 @@ addToLibrary({
 #if ASYNCIFY
     if (Asyncify.state === Asyncify.State.Rewinding) {
       result = Asyncify.handleSleep();
-    } else
-#endif
-    if (hostFS && typeof hostFS['writeSync'] == 'function') {
-      if (typeof SharedArrayBuffer != 'undefined' && bytes.buffer instanceof SharedArrayBuffer) {
-        bytes = bytes.slice();
-      }
-      try {
-        result = hostFS['writeSync'](1, bytes);
-      } catch (error) {
-        result = -llgoStdoutErrorCode(error);
-      }
-#if ASYNCIFY
     } else if (hostFS && typeof hostFS['write'] == 'function') {
+      // Go's js/wasm syscall.Write uses the host's callback-based writer.
       result = Asyncify.handleSleep((wakeUp) => {
         // The callback can run after memory growth or stack unwinding.
         var buf = bytes.slice();
@@ -114,7 +103,17 @@ addToLibrary({
           done(error);
         }
       });
+    } else
 #endif
+    if (hostFS && typeof hostFS['writeSync'] == 'function') {
+      if (typeof SharedArrayBuffer != 'undefined' && bytes.buffer instanceof SharedArrayBuffer) {
+        bytes = bytes.slice();
+      }
+      try {
+        result = hostFS['writeSync'](1, bytes);
+      } catch (error) {
+        result = -llgoStdoutErrorCode(error);
+      }
     }
 #if ASYNCIFY
     if (Asyncify.state === Asyncify.State.Unwinding) return 0;

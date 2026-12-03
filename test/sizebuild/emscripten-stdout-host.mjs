@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import fs from "node:fs";
 import { pathToFileURL } from "node:url";
 
 import { runEmscriptenModule } from "../../targets/emscripten-exit-status.mjs";
@@ -18,6 +19,7 @@ function write(fd, buf) {
 }
 
 const [artifact, mode] = process.argv.slice(2);
+let syncCalls = 0;
 if (mode === "sync") {
   globalThis.fs = { writeSync: write };
 } else {
@@ -41,6 +43,16 @@ if (mode === "sync") {
       }
     },
   };
+  if (mode === "mixed") {
+    globalThis.fs = {
+      ...fs,
+      ...globalThis.fs,
+      writeSync(fd, buf) {
+        syncCalls++;
+        return fs.writeSync(fd, buf);
+      },
+    };
+  }
 }
 
 const factory = (await import(pathToFileURL(artifact))).default;
@@ -49,5 +61,6 @@ await runEmscriptenModule(factory, {
   printErr: line => assert.fail(line),
 });
 process.on("beforeExit", () => {
+  assert.equal(syncCalls, 0);
   assert.deepEqual(writes, [...Array(8).fill("payload\n"), "after-eintr\n", "after-eintr\n"]);
 });

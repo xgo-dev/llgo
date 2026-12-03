@@ -440,6 +440,7 @@ def emscripten_startup_probe(llgo, directory, env, target, runner, browser):
         ')\n'
         'func check(want syscall.Errno, wantText string) {\n'
         '\tn, err := fmt.Printf("payload\\n")\n'
+        '\tif err == nil { panic("stdout write unexpectedly succeeded") }\n'
         '\tpe, ok := err.(*os.PathError)\n'
         '\tif n != 0 || !ok || pe.Op != "write" || pe.Path != "/dev/stdout" || pe.Err != want || pe.Err.Error() != wantText {\n'
         '\t\tpanic("unexpected stdout error: " + err.Error())\n'
@@ -472,10 +473,10 @@ def emscripten_startup_probe(llgo, directory, env, target, runner, browser):
     ):
         if required not in err_log:
             raise RuntimeError(f"{target} fmtprintf-host-err: missing {required!r}\n{err_log}")
-    for mode in ("sync", "callback"):
+    for mode in ("sync", "callback", "mixed"):
         command([runner[0], str(ROOT / "test/sizebuild/emscripten-stdout-host.mjs"),
                  str(err_artifact), mode], env, timeout=90)
-    print(f"{target} Full LTO fmtprintf-host-err passed with synchronous and callback-based hosts", flush=True)
+    print(f"{target} Full LTO fmtprintf-host-err passed with synchronous, callback-based and mixed hosts", flush=True)
 
     # Both variants use the same standard-library archives. The channel
     # variant needs the scheduler even though it prints the same result.
