@@ -684,6 +684,16 @@ int llgo_traceback_set_gc_urgent_handler(hgc_urgent_gc_fn fn) {
 
 static struct sigaction g_standalone_prev_urg;
 
+/* A signal may interrupt leaf code with live values below SP on these ABIs. */
+static uintptr_t interrupted_stack_scan_low(uintptr_t sp, uintptr_t stack_low) {
+#if defined(__x86_64__) || (defined(__APPLE__) && defined(__aarch64__))
+    return sp - stack_low >= 128u ? sp - 128u : stack_low;
+#else
+    (void)stack_low;
+    return sp;
+#endif
+}
+
 static uintptr_t extract_ucontext_sp(const ucontext_t *uc, uintptr_t fallback_sp) {
 #if defined(__APPLE__) && defined(__aarch64__)
     if (uc && uc->uc_mcontext) {
@@ -781,7 +791,7 @@ static int hgc_urgent_hook(int sig, void *raw_info, void *uctx) {
         const ucontext_t *uc = (const ucontext_t *)uctx;
         uintptr_t orig_sp = extract_ucontext_sp(uc, (uintptr_t)&handler_sp);
         if (orig_sp >= th->stack_low && orig_sp <= th->stack_high) {
-            th->saved_sp = orig_sp;
+            th->saved_sp = interrupted_stack_scan_low(orig_sp, th->stack_low);
         } else {
             th->saved_sp = (uintptr_t)&handler_sp;
         }
@@ -1596,7 +1606,7 @@ static void scan_object(WorkBuf **gcw, void *obj) {
 
 /* Scan the FULL active native stack [saved_sp, stack_high] without any
  * arbitrary 16 MiB cap, plus spilled jmp_buf and async ucontext registers! */
-static void scan_thread_stack(WorkBuf **gcw, HGCThread *th) {
+static void scan_thread_stack(WorkBuf **gcw, HGCThread *th, bool count_pacer) {
     uint64_t scanned = 0;
     uintptr_t lo = th->saved_sp;
     uintptr_t hi = th->stack_high;
@@ -1617,7 +1627,7 @@ static void scan_thread_stack(WorkBuf **gcw, HGCThread *th) {
                           (uintptr_t)th->saved_mcontext + th->saved_mcontext_len);
         scanned += (uint64_t)th->saved_mcontext_len;
     }
-    if (scanned > 0) {
+    if (count_pacer && scanned > 0) {
         atomic_fetch_add_explicit(&g_gc.stack_scanned_bytes, scanned, memory_order_relaxed);
     }
 }
@@ -2766,7 +2776,7 @@ static void self_scan_stack_now(HGCThread *th) {
     th->saved_sp = (uintptr_t)&marker;
     (void)_setjmp(th->saved_regs);
     th->saved_mcontext_len = 0;
-    scan_thread_stack(&th->gcw, th);
+    scan_thread_stack(&th->gcw, th, true);
     gcw_flush(&th->gcw);
     atomic_store_explicit(&th->stack_scanned_epoch, target_epoch, memory_order_release);
     crit_exit(th);
@@ -5070,7 +5080,7 @@ static void run_gc_cycle(bool force_scavenge_all, uint64_t pending_scavenge_keep
             stw1_max_stack_scan += 8192u;
         }
         if (st == TH_STOPPED || st == TH_SIG_STOPPED) {
-            scan_thread_stack(&gcw, th);
+            scan_thread_stack(&gcw, th, true);
             atomic_store_explicit(&th->stack_scanned_epoch, epoch, memory_order_release);
         }
     }
@@ -5137,7 +5147,7 @@ static void run_gc_cycle(bool force_scavenge_all, uint64_t pending_scavenge_keep
         if (!target_th) {
             break;
         }
-        scan_thread_stack(&gcw, target_th);
+        scan_thread_stack(&gcw, target_th, true);
         atomic_store_explicit(&target_th->stack_scanned_epoch, epoch, memory_order_release);
         pthread_mutex_lock(&g_gc.stw_mu);
         atomic_store_explicit(&target_th->state, TH_BLOCKING, memory_order_release);
@@ -5212,8 +5222,13 @@ static void run_gc_cycle(bool force_scavenge_all, uint64_t pending_scavenge_keep
             put_empty_workbuf(th->gcw);
             th->gcw = NULL;
         }
-        if (atomic_load_explicit(&th->stack_scanned_epoch, memory_order_acquire) < epoch) {
-            scan_thread_stack(&gcw, th);
+        /* Unconditionally rescan every thread's stack & registers in STW #2 so
+         * lock-free/crit-free scalar write barriers are tricolor-sound even if
+         * async SIGURG interrupted a mutator between loading hgc_wb_enabled==0
+         * and committing its store. Count pacer stack_scanned_bytes only once. */
+        bool first_scan = atomic_load_explicit(&th->stack_scanned_epoch, memory_order_acquire) < epoch;
+        scan_thread_stack(&gcw, th, first_scan);
+        if (first_scan) {
             atomic_store_explicit(&th->stack_scanned_epoch, epoch, memory_order_release);
         }
     }
@@ -6788,68 +6803,39 @@ void llgo_hgc_wb_crit_exit(void) {
     hgc_wb_crit_exit();
 }
 
-/* Out-of-line write-barrier store helpers for -Os/-Oz and package init
- * functions. Each preserves the exact [check -> barrier -> store] critical
- * region bounded by hgc_tls_state.crit_depth so async SIGURG never splits a
- * barrier check from its store before STW #2 termination. */
+/* Out-of-line scalar write-barrier store helpers for -Os/-Oz and package init
+ * functions. With STW #1 active stack scan + STW #2 full stack rescan, scalar
+ * pointer stores only need new_val live in a register/stack slot before the
+ * hgc_wb_enabled check — zero TLS crit_depth or sig_pending overhead. */
 HGC_NOINLINE HGC_PRESERVE_MOST void llgo_hgc_store_ptr(void **slot, void *new_val) {
-    hgc_tls_state.crit_depth++;
-    atomic_signal_fence(memory_order_seq_cst);
+    __asm__ volatile("" : "+r"(new_val));
     if (__builtin_expect(__atomic_load_n(&hgc_wb_enabled, __ATOMIC_RELAXED) != 0, 0)) {
         hgc_wb_slow(ensure_thread_wb(), slot, new_val);
     }
     __atomic_store_n(slot, new_val, __ATOMIC_RELAXED);
-    atomic_signal_fence(memory_order_seq_cst);
-    uint32_t d = --hgc_tls_state.crit_depth;
-    atomic_signal_fence(memory_order_seq_cst);
-    if (d == 0 && __builtin_expect(hgc_tls_state.sig_pending, 0)) {
-        hgc_wb_park();
-    }
 }
 
 HGC_NOINLINE HGC_PRESERVE_MOST void llgo_hgc_store_ptr_const(void **slot, void *new_val) {
-    hgc_tls_state.crit_depth++;
-    atomic_signal_fence(memory_order_seq_cst);
     if (__builtin_expect(__atomic_load_n(&hgc_wb_enabled, __ATOMIC_RELAXED) != 0, 0)) {
         hgc_wb_clear_ptr_slow(ensure_thread_wb(), slot);
     }
     __atomic_store_n(slot, new_val, __ATOMIC_RELAXED);
-    atomic_signal_fence(memory_order_seq_cst);
-    uint32_t d = --hgc_tls_state.crit_depth;
-    atomic_signal_fence(memory_order_seq_cst);
-    if (d == 0 && __builtin_expect(hgc_tls_state.sig_pending, 0)) {
-        hgc_wb_park();
-    }
 }
 
 HGC_NOINLINE HGC_PRESERVE_MOST void llgo_hgc_store_ptr_fresh(void **slot, void *new_val) {
-    hgc_tls_state.crit_depth++;
-    atomic_signal_fence(memory_order_seq_cst);
+    __asm__ volatile("" : "+r"(new_val));
     if (__builtin_expect(__atomic_load_n(&hgc_wb_enabled, __ATOMIC_RELAXED) != 0, 0)) {
         hgc_wb_shade_ptr_slow(ensure_thread_wb(), new_val);
     }
     __atomic_store_n(slot, new_val, __ATOMIC_RELAXED);
-    atomic_signal_fence(memory_order_seq_cst);
-    uint32_t d = --hgc_tls_state.crit_depth;
-    atomic_signal_fence(memory_order_seq_cst);
-    if (d == 0 && __builtin_expect(hgc_tls_state.sig_pending, 0)) {
-        hgc_wb_park();
-    }
 }
 
 HGC_NOINLINE HGC_PRESERVE_MOST void llgo_hgc_store_ptr_atomic(void **slot, void *new_val) {
-    hgc_tls_state.crit_depth++;
-    atomic_signal_fence(memory_order_seq_cst);
+    __asm__ volatile("" : "+r"(new_val));
     if (__builtin_expect(__atomic_load_n(&hgc_wb_enabled, __ATOMIC_RELAXED) != 0, 0)) {
         hgc_wb_slow(ensure_thread_wb(), slot, new_val);
     }
     __atomic_store_n(slot, new_val, __ATOMIC_SEQ_CST);
-    atomic_signal_fence(memory_order_seq_cst);
-    uint32_t d = --hgc_tls_state.crit_depth;
-    atomic_signal_fence(memory_order_seq_cst);
-    if (d == 0 && __builtin_expect(hgc_tls_state.sig_pending, 0)) {
-        hgc_wb_park();
-    }
 }
 
 HGC_NOINLINE HGC_PRESERVE_MOST void llgo_hgc_store_struct_bitmap(void *dst, const void *src,
@@ -6948,36 +6934,21 @@ void llgo_hgc_write_typed(void *dst, const void *src, size_t size, size_t elem_s
 }
 
 void llgo_hgc_atomic_store_ptr(void **slot, void *new_val) {
-    hgc_tls_state.crit_depth++;
-    atomic_signal_fence(memory_order_seq_cst);
-    if (__builtin_expect(__atomic_load_n(&hgc_wb_enabled, __ATOMIC_ACQUIRE) != 0, 0)) {
+    __asm__ volatile("" : "+r"(new_val));
+    if (__builtin_expect(__atomic_load_n(&hgc_wb_enabled, __ATOMIC_RELAXED) != 0, 0)) {
         hgc_wb_slow(ensure_thread_wb(), slot, new_val);
     }
     __atomic_store_n(slot, new_val, __ATOMIC_SEQ_CST);
-    atomic_signal_fence(memory_order_seq_cst);
-    uint32_t d = --hgc_tls_state.crit_depth;
-    atomic_signal_fence(memory_order_seq_cst);
-    if (d == 0 && __builtin_expect(hgc_tls_state.sig_pending, 0)) {
-        hgc_wb_park();
-    }
 }
 
 int llgo_hgc_atomic_cas_ptr(void **slot, void *old_val, void *new_val) {
-    hgc_tls_state.crit_depth++;
-    atomic_signal_fence(memory_order_seq_cst);
-    if (__builtin_expect(__atomic_load_n(&hgc_wb_enabled, __ATOMIC_ACQUIRE) != 0, 0)) {
+    __asm__ volatile("" : "+r"(new_val));
+    if (__builtin_expect(__atomic_load_n(&hgc_wb_enabled, __ATOMIC_RELAXED) != 0, 0)) {
         hgc_wb_slow(ensure_thread_wb(), slot, new_val);
     }
     void *expected = old_val;
-    int ok = __atomic_compare_exchange_n(slot, &expected, new_val, false,
-                                         __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST) ? 1 : 0;
-    atomic_signal_fence(memory_order_seq_cst);
-    uint32_t d = --hgc_tls_state.crit_depth;
-    atomic_signal_fence(memory_order_seq_cst);
-    if (d == 0 && __builtin_expect(hgc_tls_state.sig_pending, 0)) {
-        hgc_wb_park();
-    }
-    return ok;
+    return __atomic_compare_exchange_n(slot, &expected, new_val, false,
+                                       __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST) ? 1 : 0;
 }
 
 int llgo_hgc_using_shared_sigurg(void) {

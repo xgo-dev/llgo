@@ -345,6 +345,10 @@ func TestHybridGCScavengeRequestBudget(t *testing.T) {
 	runHybridGCRuntimeFixture(t, "scavenge_budget")
 }
 
+func TestHybridGCInterruptedStackScanLow(t *testing.T) {
+	runHybridGCRuntimeFixture(t, "interrupted_stack")
+}
+
 func runHybridGCRuntimeFixture(t *testing.T, name string) {
 	t.Helper()
 	if !isHybridGCSupportedTarget(runtime.GOOS, runtime.GOARCH) {

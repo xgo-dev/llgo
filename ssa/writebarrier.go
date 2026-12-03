@@ -492,6 +492,96 @@ func (b Builder) emitCompilerBarrier() {
 	b.impl.CreateCall(fnTy, asm, nil, "")
 }
 
+// emitOpaquePinPointer emits a zero-instruction inline asm pass-through
+// (`"=r,0"`, without a memory clobber) that forces LLVM to materialize ptr into
+// a live register before a subsequent @hgc_wb_enabled load and thread that
+// exact opaque register/stack value to the committing store without
+// rematerializing it from memory.
+func (b Builder) emitOpaquePinPointer(ptr llvm.Value) llvm.Value {
+	if ptr.IsNil() || isNonHeapConst(ptr) {
+		return ptr
+	}
+	ptrTy := b.Prog.tyVoidPtr()
+	fnTy := llvm.FunctionType(ptrTy, []llvm.Type{ptrTy}, false)
+	asm := llvm.InlineAsm(fnTy, "", "=r,0", true, false, llvm.InlineAsmDialectATT, false)
+	return b.impl.CreateCall(fnTy, asm, []llvm.Value{ptr}, "")
+}
+
+func (b Builder) insertForPath(agg llvm.Value, indices []int, leaf llvm.Value) llvm.Value {
+	if len(indices) == 0 {
+		return leaf
+	}
+	if len(indices) == 1 {
+		return b.impl.CreateInsertValue(agg, leaf, indices[0], "")
+	}
+	sub := b.impl.CreateExtractValue(agg, indices[0], "")
+	sub = b.insertForPath(sub, indices[1:], leaf)
+	return b.impl.CreateInsertValue(agg, sub, indices[0], "")
+}
+
+func (b Builder) pinValueWithPaths(val llvm.Value, paths []wbPtrFieldPath) llvm.Value {
+	if val.Type().TypeKind() == llvm.PointerTypeKind {
+		return b.emitOpaquePinPointer(val)
+	}
+	cur := val
+	for _, p := range paths {
+		fv := b.extractForPath(cur, p.indices)
+		if !isNonHeapConst(fv) {
+			pfv := b.emitOpaquePinPointer(fv)
+			cur = b.insertForPath(cur, p.indices, pfv)
+		}
+	}
+	return cur
+}
+
+// emitWriteBarrierFast emits a 3-instruction fast-path write barrier without
+// per-store TLS crit_depth or sig_pending checks.
+//
+// Soundness (paired with STW #1 active stack scan + STW #2 full stack rescan):
+// Callers pin every non-constant stored pointer leaf via emitOpaquePinPointer
+// (`"=r,0"`) strictly before this helper's volatile atomic load of
+// @hgc_wb_enabled, and thread those opaque pinned SSA values directly into
+// doWrite. Because the committing store consumes the opaque asm result, LLVM
+// cannot rematerialize any stored pointer from memory after @hgc_wb_enabled is
+// loaded; every stored pointer stays live in registers or stack across every
+// machine instruction from the pin through its committing store. If async
+// SIGURG interrupts after reading @hgc_wb_enabled == 0 and before a store,
+// STW #1 scans the thread's registers/stack and shades every remaining new
+// pointer; any already-committed store is part of the pre-STW #1 heap snapshot;
+// any old pointer overwritten after STW #1 without a Yuasa barrier is either
+// dead, already shaded at STW #1, shaded by another thread's Dijkstra barrier
+// on heap/global store, or caught by STW #2's unconditional full stack rescan.
+// Bulk memory-to-memory copies and aggregates with > 8 total pointer leaves
+// retain emitWriteBarrierProtected.
+func (b Builder) emitWriteBarrierFast(slowBody func(Builder), doWrite func(Builder)) {
+	prog := b.Prog
+	i32 := prog.tyInt32()
+
+	wbFlag := b.Pkg.wbEnabledGlobal()
+	load := llvm.CreateLoad(b.impl, i32, wbFlag)
+	load.SetOrdering(llvm.AtomicOrderingMonotonic)
+	load.SetVolatile(true)
+	load.SetAlignment(4)
+	active := llvm.CreateICmp(b.impl, llvm.IntNE, load, llvm.ConstNull(i32))
+	active = b.impl.CreateIntrinsic(prog.Bool().ll, llvm.LookupIntrinsicID("llvm.expect"), []llvm.Value{
+		active, prog.BoolVal(false).impl,
+	}, "")
+
+	cur := b.impl.GetInsertBlock()
+	blks := b.Func.MakeBlocks(2)
+	blks[0].first.MoveAfter(cur)
+	blks[1].first.MoveAfter(blks[0].first)
+	b.If(Expr{active, prog.Bool()}, blks[0], blks[1])
+
+	b.SetBlockEx(blks[0], AtEnd, false)
+	slowBody(b)
+	b.Jump(blks[1])
+
+	b.SetBlockEx(blks[1], AtEnd, false)
+	doWrite(b)
+	b.blk.last = blks[1].last
+}
+
 // wbTLSStateAddr materializes the current thread's @hgc_tls_state address once
 // via @llvm.threadlocal.address so enter/exit blocks reuse a single SSA pointer
 // and LLVM GVN/CSE can share it across dominating write barriers in a function.
@@ -909,10 +999,10 @@ func (b Builder) emitWBValue(dst, val llvm.Value, sizeBytes uint64, checked, fre
 	b.wbCall(fn, fnTy, []llvm.Value{dst, tmp, sizeVal})
 }
 
-func (b Builder) emitStoreWithWriteBarrier(dst llvm.Value, storageType Type, storedVal llvm.Value, doWrite func(Builder) llvm.Value) llvm.Value {
+func (b Builder) emitStoreWithWriteBarrier(dst llvm.Value, storageType Type, storedVal llvm.Value, doWrite func(Builder, llvm.Value) llvm.Value) llvm.Value {
 	if !b.Prog.WriteBarrierEnabled() || b.Func == nil || b.blk == nil ||
 		dst.IsNull() || isLocalAllocaAddr(dst) || !llvmTypeHasPointers(storedVal.Type()) {
-		return doWrite(b)
+		return doWrite(b, storedVal)
 	}
 	cur := b.impl.GetInsertBlock()
 	canSplit := b.canSplitForWriteBarrier()
@@ -920,41 +1010,62 @@ func (b Builder) emitStoreWithWriteBarrier(dst llvm.Value, storageType Type, sto
 	if freshZero && isNonHeapConst(storedVal) {
 		// Storing nil / static globals / function pointers into a freshly
 		// zeroed object is a proven no-op for both Yuasa and Dijkstra barriers.
-		return doWrite(b)
+		return doWrite(b, storedVal)
 	}
 	sizeBytes := b.Prog.SizeOf(storageType)
 	if b.wbPreferOutOfLine() || !canSplit {
 		return b.emitStoreOutOfLine(dst, storedVal, sizeBytes, freshZero)
 	}
 	var stored llvm.Value
+	var paths []wbPtrFieldPath
+	if storedVal.Type().TypeKind() == llvm.PointerTypeKind ||
+		collectPointerFieldPaths(storedVal.Type(), nil, hgcMaxScalarWBFields, &paths) {
+		pinnedVal := b.pinValueWithPaths(storedVal, paths)
+		b.emitWriteBarrierFast(func(sb Builder) {
+			sb.emitWBValue(dst, pinnedVal, sizeBytes, false, freshZero)
+		}, func(wb Builder) {
+			stored = doWrite(wb, pinnedVal)
+		})
+		return stored
+	}
 	b.emitWriteBarrierProtected(func(sb Builder) {
 		sb.emitWBValue(dst, storedVal, sizeBytes, false, freshZero)
 	}, func(wb Builder) {
-		stored = doWrite(wb)
+		stored = doWrite(wb, storedVal)
 	})
 	return stored
 }
 
-func (b Builder) emitAtomicPtrWithWriteBarrier(dst llvm.Value, storageType Type, newVal llvm.Value, doWrite func(Builder)) {
+func (b Builder) emitAtomicPtrWithWriteBarrier(dst llvm.Value, storageType Type, newVal, storedVal llvm.Value, doWrite func(Builder, llvm.Value)) {
 	if !b.Prog.WriteBarrierEnabled() || b.Func == nil || b.blk == nil ||
 		dst.IsNull() || isLocalAllocaAddr(dst) ||
 		(newVal.Type().TypeKind() != llvm.PointerTypeKind && !b.Prog.abi.HasPointers(storageType.RawType())) {
-		doWrite(b)
+		doWrite(b, storedVal)
 		return
 	}
 	ptrVal := newVal
 	if ptrVal.Type().TypeKind() != llvm.PointerTypeKind {
 		ptrVal = b.impl.CreateIntToPtr(ptrVal, b.Prog.tyVoidPtr(), "")
 	}
+	pinnedPtr := b.emitOpaquePinPointer(ptrVal)
+	pinnedStored := storedVal
+	if pinnedPtr != ptrVal {
+		if storedVal.Type().TypeKind() == llvm.PointerTypeKind {
+			pinnedStored = pinnedPtr
+		} else {
+			pinnedStored = b.impl.CreatePtrToInt(pinnedPtr, storedVal.Type(), "")
+		}
+	}
 	if !b.canSplitForWriteBarrier() {
-		b.emitWriteBarrierNoSplit(func(sb Builder) {
-			sb.emitWBPtrSlot(dst, ptrVal, true, false)
-		}, doWrite)
+		b.emitWBPtrSlot(dst, pinnedPtr, true, false)
+		doWrite(b, pinnedStored)
 		return
 	}
-	b.emitWriteBarrierProtected(func(sb Builder) {
-		sb.emitWBPtrSlot(dst, ptrVal, false, false)
-	}, doWrite)
+	b.emitWriteBarrierFast(func(sb Builder) {
+		sb.emitWBPtrSlot(dst, pinnedPtr, false, false)
+	}, func(wb Builder) {
+		doWrite(wb, pinnedStored)
+	})
 }
 
 func (b Builder) emitBulkWithWriteBarrier(dst, src, byteLen llvm.Value, doWrite func(Builder)) {
@@ -977,10 +1088,10 @@ func (b Builder) emitBulkWithWriteBarrier(dst, src, byteLen llvm.Value, doWrite 
 	}, doWrite)
 }
 
-func (b Builder) emitAggregateInitWithWriteBarrier(ptr llvm.Value, t Type, wrappedFlds []llvm.Value, doWrite func(Builder)) {
+func (b Builder) emitAggregateInitWithWriteBarrier(ptr llvm.Value, t Type, wrappedFlds []llvm.Value, doWrite func(Builder, []llvm.Value)) {
 	if !b.Prog.WriteBarrierEnabled() || b.Func == nil || b.blk == nil ||
 		ptr.IsNull() || isLocalAllocaAddr(ptr) {
-		doWrite(b)
+		doWrite(b, wrappedFlds)
 		return
 	}
 	cur := b.impl.GetInsertBlock()
@@ -998,7 +1109,7 @@ func (b Builder) emitAggregateInitWithWriteBarrier(ptr llvm.Value, t Type, wrapp
 		break
 	}
 	if !needWB {
-		doWrite(b)
+		doWrite(b, wrappedFlds)
 		return
 	}
 	if b.wbPreferOutOfLine() || !canSplit {
@@ -1012,6 +1123,52 @@ func (b Builder) emitAggregateInitWithWriteBarrier(ptr llvm.Value, t Type, wrapp
 		}
 		return
 	}
+	fieldPaths := make([][]wbPtrFieldPath, len(wrappedFlds))
+	totalPtrs := 0
+	allScalar := true
+	for i, fld := range wrappedFlds {
+		if !llvmTypeHasPointers(fld.Type()) || (freshZero && isNonHeapConst(fld)) {
+			continue
+		}
+		if fld.Type().TypeKind() == llvm.PointerTypeKind {
+			totalPtrs++
+			if totalPtrs > hgcMaxScalarWBFields {
+				allScalar = false
+				break
+			}
+			continue
+		}
+		var paths []wbPtrFieldPath
+		remaining := hgcMaxScalarWBFields - totalPtrs
+		if remaining <= 0 || !collectPointerFieldPaths(fld.Type(), nil, remaining, &paths) {
+			allScalar = false
+			break
+		}
+		totalPtrs += len(paths)
+		fieldPaths[i] = paths
+	}
+	if allScalar {
+		pinnedFlds := make([]llvm.Value, len(wrappedFlds))
+		for i, fld := range wrappedFlds {
+			if !llvmTypeHasPointers(fld.Type()) || (freshZero && isNonHeapConst(fld)) {
+				pinnedFlds[i] = fld
+				continue
+			}
+			pinnedFlds[i] = b.pinValueWithPaths(fld, fieldPaths[i])
+		}
+		b.emitWriteBarrierFast(func(sb Builder) {
+			for i, fld := range pinnedFlds {
+				if !llvmTypeHasPointers(fld.Type()) || (freshZero && isNonHeapConst(fld)) {
+					continue
+				}
+				fieldDst := llvm.CreateStructGEP(sb.impl, t.ll, ptr, i)
+				sb.emitWBValue(fieldDst, fld, 0, false, freshZero)
+			}
+		}, func(wb Builder) {
+			doWrite(wb, pinnedFlds)
+		})
+		return
+	}
 	b.emitWriteBarrierProtected(func(sb Builder) {
 		for i, fld := range wrappedFlds {
 			if !llvmTypeHasPointers(fld.Type()) || (freshZero && isNonHeapConst(fld)) {
@@ -1020,7 +1177,9 @@ func (b Builder) emitAggregateInitWithWriteBarrier(ptr llvm.Value, t Type, wrapp
 			fieldDst := llvm.CreateStructGEP(sb.impl, t.ll, ptr, i)
 			sb.emitWBValue(fieldDst, fld, 0, false, freshZero)
 		}
-	}, doWrite)
+	}, func(wb Builder) {
+		doWrite(wb, wrappedFlds)
+	})
 }
 
 func isOutOfLineWBStoreCall(inst llvm.Value) (string, bool) {

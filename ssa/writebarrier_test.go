@@ -79,8 +79,8 @@ func TestWriteBarrierLowering(t *testing.T) {
 		}
 		ir := pkg.Module().String()
 		pmCall := wbCallPrefix(prog, true)
-		if !strings.Contains(ir, "@hgc_tls_state = external thread_local global { i32, i32 }, align 4") {
-			t.Fatalf("expected thread_local @hgc_tls_state in IR:\n%s", ir)
+		if strings.Contains(ir, "@hgc_tls_state") {
+			t.Fatalf("unexpected @hgc_tls_state in scalar/pair write-barrier fast path:\n%s", ir)
 		}
 		if !strings.Contains(ir, "@hgc_wb_enabled") {
 			t.Fatalf("expected @hgc_wb_enabled in IR:\n%s", ir)
@@ -88,25 +88,29 @@ func TestWriteBarrierLowering(t *testing.T) {
 		if got := strings.Count(ir, pmCall+"llgo_hgc_wb_ptr("); got != 2 {
 			t.Fatalf("expected 2 @llgo_hgc_wb_ptr calls (ptr + pair, skipping scalar & alloca), got %d:\n%s", got, ir)
 		}
-		if got := strings.Count(ir, pmCall+"llgo_hgc_wb_park()"); got != 2 {
-			t.Fatalf("expected 2 @llgo_hgc_wb_park calls (one per protected write), got %d:\n%s", got, ir)
+		if strings.Contains(ir, "llgo_hgc_wb_park()") {
+			t.Fatalf("unexpected @llgo_hgc_wb_park in scalar write-barrier fast path:\n%s", ir)
 		}
-		if got := strings.Count(ir, `call void asm sideeffect "", "~{memory}"()`); got != 6 {
-			t.Fatalf("expected 6 compiler memory barriers (3 per protected write), got %d:\n%s", got, ir)
+		if got := strings.Count(ir, `call ptr asm sideeffect "", "=r,0"(ptr`); got != 2 {
+			t.Fatalf("expected 2 pointer-pin asms (one per scalar/pair pointer write), got %d:\n%s", got, ir)
 		}
 		if strings.Contains(ir, "@llgo_hgc_wb_struct(") {
 			t.Fatalf("unexpected struct spill barrier for flat pointer/pair stores:\n%s", ir)
 		}
 
-		// Verify strict bracket ordering on the first store:
-		// crit_enter -> barrier -> @hgc_wb_enabled -> actual store -> barrier -> crit_restore -> @llgo_hgc_wb_park
-		idxEnter := strings.Index(ir, "store volatile i32 %")
-		idxWB := strings.Index(ir, "load atomic i32, ptr @hgc_wb_enabled")
-		idxStore := strings.Index(ir, "store ptr %1, ptr %0")
-		idxPark := strings.Index(ir, pmCall+"llgo_hgc_wb_park()")
-		if !(idxEnter > 0 && idxEnter < idxWB && idxWB < idxStore && idxStore < idxPark) {
-			t.Fatalf("write-barrier critical bracket out of order (enter=%d wb=%d store=%d park=%d):\n%s",
-				idxEnter, idxWB, idxStore, idxPark, ir)
+		// Verify strict ordering and SSA def-use on the first store:
+		// %pin = call ptr asm sideeffect "", "=r,0"(ptr %1) -> load @hgc_wb_enabled -> store ptr %pin, ptr %0
+		idxPin := strings.Index(ir, `call ptr asm sideeffect "", "=r,0"(ptr %1)`)
+		idxWB := strings.Index(ir, "load atomic volatile i32, ptr @hgc_wb_enabled")
+		if !(idxPin > 0 && idxPin < idxWB) {
+			t.Fatalf("write-barrier fast-path ordering invalid (pin=%d wb=%d):\n%s",
+				idxPin, idxWB, ir)
+		}
+		if strings.Contains(ir, "store ptr %1, ptr %0") {
+			t.Fatalf("store must consume opaque pinned SSA value rather than raw %%1:\n%s", ir)
+		}
+		if !strings.Contains(ir, ", ptr %0, align 8") {
+			t.Fatalf("expected pinned store to ptr %%0:\n%s", ir)
 		}
 	})
 
@@ -136,16 +140,80 @@ func TestWriteBarrierLowering(t *testing.T) {
 		if got := strings.Count(ir, pmCall+"llgo_hgc_wb_ptr("); got != 2 {
 			t.Fatalf("expected 2 atomic @llgo_hgc_wb_ptr calls, got %d:\n%s", got, ir)
 		}
-		if got := strings.Count(ir, pmCall+"llgo_hgc_wb_park()"); got != 2 {
-			t.Fatalf("expected 2 @llgo_hgc_wb_park calls for xchg+cmpxchg, got %d:\n%s", got, ir)
+		if strings.Contains(ir, "llgo_hgc_wb_park()") || strings.Contains(ir, "@hgc_tls_state") {
+			t.Fatalf("unexpected crit_depth/park overhead in atomic scalar write barrier:\n%s", ir)
 		}
-		idxWB := strings.Index(ir, "load atomic i32, ptr @hgc_wb_enabled")
+		idxPin := strings.Index(ir, `call ptr asm sideeffect "", "=r,0"(ptr %2)`)
+		idxWB := strings.Index(ir, "load atomic volatile i32, ptr @hgc_wb_enabled")
 		idxXchg := strings.Index(ir, "atomicrmw xchg")
-		idxPark1 := strings.Index(ir, pmCall+"llgo_hgc_wb_park()")
 		idxCas := strings.Index(ir, "cmpxchg ptr")
-		idxPark2 := strings.LastIndex(ir, pmCall+"llgo_hgc_wb_park()")
-		if !(idxWB > 0 && idxWB < idxXchg && idxXchg < idxPark1 && idxPark1 < idxCas && idxCas < idxPark2) {
-			t.Fatalf("atomic write-barrier bracket out of order:\n%s", ir)
+		if !(idxPin > 0 && idxPin < idxWB && idxWB < idxXchg && idxXchg < idxCas) {
+			t.Fatalf("atomic write-barrier ordering invalid:\n%s", ir)
+		}
+	})
+
+	t.Run("aggregate_init_total_pointer_bound", func(t *testing.T) {
+		prog := NewProgram(&Target{OptLevel: optlevel.O2})
+		prog.EnableWriteBarrier(true)
+		pkg := prog.NewPackage("wbaggbound", "wbaggbound")
+		ptrInt := types.NewPointer(types.Typ[types.Int])
+
+		makeStruct := func(n int) *types.Struct {
+			flds := make([]*types.Var, n)
+			for i := 0; i < n; i++ {
+				flds[i] = types.NewField(0, nil, string([]byte{'p', byte('0' + i)}), ptrInt, false)
+			}
+			return types.NewStruct(flds, nil)
+		}
+		// 8 total pointer fields -> fast path (opaque "=r,0" pins, no @hgc_tls_state).
+		st8 := makeStruct(8)
+		fn8 := pkg.NewFunc("init8", types.NewSignatureType(nil, nil, nil,
+			types.NewTuple(
+				types.NewVar(0, nil, "dst", types.NewPointer(st8)),
+				types.NewVar(0, nil, "p", ptrInt),
+			), nil, false), GoDecl)
+		b8 := fn8.MakeBody(1)
+		f8 := make([]llvm.Value, 8)
+		for i := range f8 {
+			f8[i] = fn8.Param(1).impl
+		}
+		b8.aggregateInit(fn8.Param(0).impl, prog.rawType(st8), f8...)
+		b8.Return()
+		b8.EndBuild()
+
+		// 9 single-pointer fields (each field <= 8, total 9 > 8) -> MUST fall back to
+		// emitWriteBarrierProtected (@hgc_tls_state + llgo_hgc_wb_park) with zero dead pins.
+		st9 := makeStruct(9)
+		fn9 := pkg.NewFunc("init9", types.NewSignatureType(nil, nil, nil,
+			types.NewTuple(
+				types.NewVar(0, nil, "dst", types.NewPointer(st9)),
+				types.NewVar(0, nil, "p", ptrInt),
+			), nil, false), GoDecl)
+		b9 := fn9.MakeBody(1)
+		f9 := make([]llvm.Value, 9)
+		for i := range f9 {
+			f9[i] = fn9.Param(1).impl
+		}
+		b9.aggregateInit(fn9.Param(0).impl, prog.rawType(st9), f9...)
+		b9.Return()
+		b9.EndBuild()
+
+		if err := llvm.VerifyModule(pkg.Module(), llvm.ReturnStatusAction); err != nil {
+			t.Fatalf("invalid LLVM IR: %v", err)
+		}
+		ir8 := fn8.impl.String()
+		if strings.Contains(ir8, "@hgc_tls_state") || strings.Contains(ir8, "llgo_hgc_wb_park") {
+			t.Fatalf("init8 (8 total pointers) unexpectedly fell back to protected crit_depth:\n%s", ir8)
+		}
+		if got := strings.Count(ir8, `call ptr asm sideeffect "", "=r,0"`); got != 8 {
+			t.Fatalf("init8 expected 8 opaque pins, got %d:\n%s", got, ir8)
+		}
+		ir9 := fn9.impl.String()
+		if !strings.Contains(ir9, "@hgc_tls_state") || !strings.Contains(ir9, "llgo_hgc_wb_park") {
+			t.Fatalf("init9 (9 total pointers) must fall back to protected crit_depth:\n%s", ir9)
+		}
+		if strings.Contains(ir9, `call ptr asm sideeffect "", "=r,0"`) {
+			t.Fatalf("init9 fallback must not emit dead opaque pins:\n%s", ir9)
 		}
 	})
 
@@ -262,8 +330,7 @@ func TestWriteBarrierLowering(t *testing.T) {
 		ir := pkg.Module().String()
 		pmCall := wbCallPrefix(prog, true)
 		for _, want := range []string{
-			"call void @llgo_hgc_wb_crit_enter()",
-			"call void @llgo_hgc_wb_crit_exit()",
+			`call ptr asm sideeffect "", "=r,0"(ptr`,
 			"call void @llgo_hgc_wb_ptr_checked(",
 			"call void @llgo_hgc_wb_struct(",
 			pmCall + "llgo_hgc_store_memmove(",
@@ -396,7 +463,7 @@ func TestWriteBarrierLowering(t *testing.T) {
 			b.impl.CreateExtractValue(fn.Param(1).impl, 0, ""),
 			b.impl.CreateExtractValue(fn.Param(1).impl, 1, ""))
 		// Atomic WB when newVal is integer-typed while storageType has pointers.
-		b.emitAtomicPtrWithWriteBarrier(fieldGEP.impl, prog.rawType(ptrInt), fn.Param(9).impl, func(wb Builder) {})
+		b.emitAtomicPtrWithWriteBarrier(fieldGEP.impl, prog.rawType(ptrInt), fn.Param(9).impl, fn.Param(9).impl, func(wb Builder, _ llvm.Value) {})
 		// emitWBValue with sizeBytes == 0 on nested struct and zero-size aggregate.
 		b.emitWBValue(fn.Param(7).impl, fn.Param(8).impl, 0, false, false)
 		emptyArrTy := llvm.ArrayType(prog.tyVoidPtr(), 0)
@@ -441,7 +508,7 @@ func TestWriteBarrierLowering(t *testing.T) {
 			calledBulk = true
 		})
 		calledAgg := false
-		bo.emitAggregateInitWithWriteBarrier(fnOff.Param(0).impl, progOff.rawType(mixed), nil, func(wb Builder) {
+		bo.emitAggregateInitWithWriteBarrier(fnOff.Param(0).impl, progOff.rawType(mixed), nil, func(wb Builder, _ []llvm.Value) {
 			calledAgg = true
 		})
 		bo.Return()
@@ -796,8 +863,7 @@ func TestWriteBarrierLowering(t *testing.T) {
 		ir := pkg.Module().String()
 		pmCall := wbCallPrefix(prog, true)
 		for _, want := range []string{
-			"call void @llgo_hgc_wb_crit_enter()",
-			"call void @llgo_hgc_wb_crit_exit()",
+			`call ptr asm sideeffect "", "=r,0"(ptr`,
 			"call void @llgo_hgc_wb_ptr_checked(",
 			"call void @llgo_hgc_wb_struct(",
 			pmCall + "llgo_hgc_store_memmove(",

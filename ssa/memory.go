@@ -80,8 +80,8 @@ func (b Builder) aggregateInit(ptr llvm.Value, t Type, flds ...llvm.Value) {
 		for i, fld := range flds {
 			wrapped[i] = b.wrapStructField(t, i, fld)
 		}
-		b.emitAggregateInitWithWriteBarrier(ptr, t, wrapped, func(wb Builder) {
-			for i, fld := range wrapped {
+		b.emitAggregateInitWithWriteBarrier(ptr, t, wrapped, func(wb Builder, pinned []llvm.Value) {
+			for i, fld := range pinned {
 				wb.impl.CreateStore(fld, llvm.CreateStructGEP(wb.impl, t.ll, ptr, i))
 			}
 		})
@@ -505,8 +505,8 @@ func (b Builder) AtomicWithOrdering(op AtomicOp, ptr, val Expr, ordering AtomicO
 	stored := b.toAtomicStorageValue(storageType, val.impl)
 	var ret llvm.Value
 	if op == OpXchg {
-		b.emitAtomicPtrWithWriteBarrier(ptr.impl, storageType, val.impl, func(wb Builder) {
-			ret = wb.impl.CreateAtomicRMW(op, ptr.impl, stored, ordering, false)
+		b.emitAtomicPtrWithWriteBarrier(ptr.impl, storageType, val.impl, stored, func(wb Builder, pinnedStored llvm.Value) {
+			ret = wb.impl.CreateAtomicRMW(op, ptr.impl, pinnedStored, ordering, false)
 		})
 	} else {
 		ret = b.impl.CreateAtomicRMW(op, ptr.impl, stored, ordering, false)
@@ -525,9 +525,9 @@ func (b Builder) AtomicCmpXchg(ptr, old, new Expr) Expr {
 	oldStored := b.toAtomicStorageValue(storageType, old.impl)
 	newStored := b.toAtomicStorageValue(storageType, new.impl)
 	var ret llvm.Value
-	b.emitAtomicPtrWithWriteBarrier(ptr.impl, storageType, new.impl, func(wb Builder) {
+	b.emitAtomicPtrWithWriteBarrier(ptr.impl, storageType, new.impl, newStored, func(wb Builder, pinnedStored llvm.Value) {
 		ret = wb.impl.CreateAtomicCmpXchg(
-			ptr.impl, oldStored, newStored,
+			ptr.impl, oldStored, pinnedStored,
 			llvm.AtomicOrderingSequentiallyConsistent, llvm.AtomicOrderingSequentiallyConsistent, false)
 	})
 	resultType := prog.Struct(t, prog.Bool())
@@ -668,8 +668,8 @@ func (b Builder) Store(ptr, val Expr) Expr {
 		return Expr{b.impl.CreateStore(b.toAtomicStorageValue(storageType, val.impl), ptr.impl), b.Prog.Void()}
 	}
 	storedVal := b.toStorageValue(storageType, val.impl)
-	stored := b.emitStoreWithWriteBarrier(ptr.impl, storageType, storedVal, func(wb Builder) llvm.Value {
-		st := wb.impl.CreateStore(storedVal, ptr.impl)
+	stored := b.emitStoreWithWriteBarrier(ptr.impl, storageType, storedVal, func(wb Builder, pinnedVal llvm.Value) llvm.Value {
+		st := wb.impl.CreateStore(pinnedVal, ptr.impl)
 		wb.setGoAccessAlignment(st, storageType)
 		return st
 	})
