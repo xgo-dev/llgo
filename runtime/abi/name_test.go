@@ -36,9 +36,41 @@ func TestEncodeDecodeName(t *testing.T) {
 	if !NameEqual(nil, nil) {
 		t.Fatal("NameEqual(nil, nil) = false")
 	}
+	if got := EncodeName(""); got != "" {
+		t.Fatalf("EncodeName(\"\") = %q, want empty", got)
+	}
 	zeroLen := byte(0)
 	if !NameEqual(nil, &zeroLen) || !NameEqual(&zeroLen, nil) {
 		t.Fatal("NameEqual(nil, zero-length encoding) = false")
+	}
+
+	st := StructType{PkgPath_: NewName("example.com/pkg")}
+	if got := st.PkgPath(); got != "example.com/pkg" {
+		t.Fatalf("StructType.PkgPath() = %q", got)
+	}
+	it := InterfaceType{PkgPath_: NewName("example.com/iface")}
+	if got := it.PkgPath(); got != "example.com/iface" {
+		t.Fatalf("InterfaceType.PkgPath() = %q", got)
+	}
+	ut := UncommonType{PkgPath_: NewName("example.com/uncommon")}
+	if got := ut.PkgPath(); got != "example.com/uncommon" {
+		t.Fatalf("UncommonType.PkgPath() = %q", got)
+	}
+	imExp := Imethod{Name_: NewName("Read")}
+	if !imExp.Exported() || imExp.FullName() != "Read" || imExp.Name() != "Read" || imExp.PkgPath() != "" {
+		t.Fatalf("exported Imethod mismatch: %+v", imExp)
+	}
+	imUnexp := Imethod{Name_: NewName("example.com/pkg.read")}
+	if imUnexp.Exported() || imUnexp.FullName() != "example.com/pkg.read" || imUnexp.Name() != "read" || imUnexp.PkgPath() != "example.com/pkg" {
+		t.Fatalf("unexported Imethod mismatch: %+v", imUnexp)
+	}
+	plain := Type{Str_: NewName("pkg.Foo")}
+	if plain.RawStr() != "pkg.Foo" || plain.String() != "pkg.Foo" {
+		t.Fatalf("plain Type RawStr/String = %q / %q", plain.RawStr(), plain.String())
+	}
+	extraStar := Type{TFlag: TFlagExtraStar, Str_: NewName("pkg.Foo")}
+	if extraStar.RawStr() != "pkg.Foo" || extraStar.String() != "*pkg.Foo" {
+		t.Fatalf("extraStar Type RawStr/String = %q / %q", extraStar.RawStr(), extraStar.String())
 	}
 	// Verify compact struct sizes relative to pointer size.
 	ptrSize := unsafe.Sizeof((*byte)(nil))
