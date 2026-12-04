@@ -431,6 +431,26 @@ func stringConcatThreeAfterDefer(s string) string {
 	return s + s + s
 }
 
+func stringEqualAfterDefer(a, b string) bool {
+	defer record(1)
+	return a == b
+}
+
+func stringOrderAfterDefer(a, b string) bool {
+	defer record(1)
+	return a < b
+}
+
+func stringMinAfterDefer(a, b string) string {
+	defer record(1)
+	return min(a, b)
+}
+
+func stringKeyAfterDefer(m map[[1]string]int, key [1]string) int {
+	defer record(1)
+	return m[key]
+}
+
 func runeToStringAfterDefer(r rune) string {
 	defer record(1)
 	return string(r)
@@ -481,6 +501,10 @@ func runeToStringAfterDefer(r rune) string {
 		"opendefer.deferredStructZeroCompareDeref",
 		"opendefer.stringConcatTwoAfterDefer",
 		"opendefer.stringConcatThreeAfterDefer",
+		"opendefer.stringEqualAfterDefer",
+		"opendefer.stringOrderAfterDefer",
+		"opendefer.stringMinAfterDefer",
+		"opendefer.stringKeyAfterDefer",
 		"opendefer.runeToStringAfterDefer",
 		"opendefer.interfaceCompositeKey",
 		"opendefer.checkedInSibling",

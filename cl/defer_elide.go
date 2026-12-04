@@ -258,7 +258,9 @@ func (p *context) isProvablyPanicFreeAfterDefer(instr ssa.Instruction, facts def
 			return false
 		}
 		switch bi.Name() {
-		case "len", "cap", "min", "max", "real", "imag", "complex":
+		case "min", "max":
+			return !isStringType(v.Type())
+		case "len", "cap", "real", "imag", "complex":
 			return true
 		default:
 			return false
@@ -269,7 +271,8 @@ func (p *context) isProvablyPanicFreeAfterDefer(instr ssa.Instruction, facts def
 }
 
 func isProvablyPanicFreeBinOp(v *ssa.BinOp) bool {
-	if isStringAdd(v) {
+	// String comparisons and concatenation can read a mapped backing store.
+	if isStringType(v.X.Type()) {
 		return false
 	}
 	switch v.Op {
@@ -319,13 +322,12 @@ func isConstInArrayRange(idx ssa.Value, arrLen int64) bool {
 	return ok && n >= 0 && n < arrLen
 }
 
-// isStaticallyComparableWithoutPanic reports whether comparing values of type t
-// (or hashing them as map keys) can never dynamically panic on uncomparable
-// interface values.
+// isStaticallyComparableWithoutPanic reports whether comparing or hashing
+// values of type t avoids dynamic interface checks and string-memory reads.
 func isStaticallyComparableWithoutPanic(t types.Type) bool {
 	switch u := types.Unalias(t).Underlying().(type) {
 	case *types.Basic:
-		return u.Kind() != types.Invalid
+		return u.Kind() != types.Invalid && u.Info()&types.IsString == 0
 	case *types.Pointer, *types.Chan:
 		return true
 	case *types.Array:
