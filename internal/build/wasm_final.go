@@ -65,6 +65,12 @@ func needsWasmFinalization(conf *Config) bool {
 	return conf != nil && (conf.WasmOpt == WasmOptSize || conf.WasmStrip == WasmStripDebug || conf.WasmStrip == WasmStripAll || conf.WasmStrip == WasmStripSymbols)
 }
 
+// Auto uses a private staging directory for its speculative link and manifest
+// even when the caller requests neither Wasm optimization nor stripping.
+func needsWasmStagedLink(conf *Config) bool {
+	return conf != nil && (conf.WasmFS == WasmFSAuto || needsWasmFinalization(conf))
+}
+
 func validateWasmFinalOptions(conf *Config, target *crosscompile.Export) error {
 	switch conf.WasmOpt {
 	case "", WasmOptOff, WasmOptSize:
@@ -81,7 +87,7 @@ func validateWasmFinalOptions(conf *Config, target *crosscompile.Export) error {
 	default:
 		return fmt.Errorf("invalid wasm-fs mode %q", conf.WasmFS)
 	}
-	if conf.WasmFS == WasmFSAuto || conf.WasmFS == WasmFSNone {
+	if conf.WasmFS != "" {
 		if conf.BuildMode != BuildModeExe || conf.Mode == ModeGen ||
 			target.WasmProvider != crosscompile.WasmProviderEmscripten || conf.OutFmts != (OutFmts{}) {
 			return fmt.Errorf("wasm-fs=%s requires an Emscripten executable", conf.WasmFS)

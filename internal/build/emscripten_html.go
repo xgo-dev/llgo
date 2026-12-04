@@ -26,6 +26,7 @@ import (
 
 	"github.com/tdewolff/minify/v2/js"
 	"github.com/xgo-dev/llgo/internal/env"
+	"github.com/xgo-dev/llgo/internal/quoted"
 )
 
 const (
@@ -158,6 +159,48 @@ func stripEmscriptenFSRuntimeExport(flag string) (string, bool) {
 		return prefix + "[" + strings.Join(kept, ",") + "]", true
 	}
 	return prefix + strings.Join(kept, ","), true
+}
+
+// emcc appends EMCC_CFLAGS after the explicit arguments. Check both sources
+// before declaring that a link can omit its virtual filesystem.
+func checkEmscriptenNoFilesystemSettings(args []string, emccFlags string) error {
+	envArgs, err := quoted.SplitShell(emccFlags)
+	if err != nil {
+		return fmt.Errorf("invalid EMCC_CFLAGS for a link without the Emscripten filesystem: %w", err)
+	}
+	for _, source := range []struct {
+		name string
+		args []string
+	}{
+		{"linker arguments", args},
+		{"EMCC_CFLAGS", envArgs},
+	} {
+		for i := 0; i < len(source.args); i++ {
+			arg := source.args[i]
+			if strings.HasPrefix(arg, "@") {
+				return fmt.Errorf("cannot omit the Emscripten filesystem with a response file in %s", source.name)
+			}
+			if arg == "-s" && i+1 < len(source.args) && !strings.HasPrefix(source.args[i+1], "-") {
+				i++
+				arg += source.args[i]
+			}
+			name, value, assigned := strings.Cut(arg, "=")
+			conflict := false
+			switch name {
+			case "-sFILESYSTEM", "-sFORCE_FILESYSTEM", "-sWASMFS", "-sNODERAWFS":
+				conflict = !assigned || strings.Trim(value, "\"'") != "0"
+			case "-sEXPORTED_RUNTIME_METHODS", "-sEXPORTED_RUNTIME_METHODS+":
+				methods := strings.FieldsFunc(value, func(r rune) bool {
+					return strings.ContainsRune(`[], "'`, r)
+				})
+				conflict = slices.Contains(methods, "FS")
+			}
+			if conflict {
+				return fmt.Errorf("cannot omit the Emscripten filesystem with %s in %s", name, source.name)
+			}
+		}
+	}
+	return nil
 }
 
 func linkedPackagesImportSyscall(linkedOrder []*aPackage) bool {

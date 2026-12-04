@@ -245,10 +245,6 @@ func linkStagedWasm(ctx *context, plan *mainLinkPlan, output, dir string, verbos
 }
 
 func tryDirectEmscriptenLink(ctx *context, plan, local *mainLinkPlan, output, dir string, verbose, trimHost, omitFS bool) (*context, string, string, error) {
-	probeDir, err := os.MkdirTemp(dir, "direct-*")
-	if err != nil {
-		return nil, dir, "", err
-	}
 	probe := newLinkExecutionContext(ctx, plan)
 	// Direct Go startup can still suspend at a callback-based host write.
 	if !plan.directWasmAsyncStdout {
@@ -258,7 +254,6 @@ func tryDirectEmscriptenLink(ctx *context, plan, local *mainLinkPlan, output, di
 		configureEmscriptenLibcLink(probe)
 	}
 	attempt := *local
-	attempt.outputPath = filepath.Join(probeDir, filepath.Base(output))
 	attempt.linkInputs = plan.directWasmInputs
 	if trimHost {
 		if plan.directWasmEmbindArchive != "" {
@@ -276,6 +271,23 @@ func tryDirectEmscriptenLink(ctx *context, plan, local *mainLinkPlan, output, di
 	if omitFS {
 		configureEmscriptenNoFilesystemLink(probe)
 	}
+	return tryEmscriptenStagedLink(ctx, probe, &attempt, output, dir, "direct-*", verbose)
+}
+
+func tryEmscriptenNoFilesystemLink(ctx *context, plan, local *mainLinkPlan, output, dir string, verbose bool) (*context, string, error) {
+	probe := newLinkExecutionContext(ctx, plan)
+	configureEmscriptenNoFilesystemLink(probe)
+	result, probeDir, _, err := tryEmscriptenStagedLink(ctx, probe, local, output, dir, "nofs-*", verbose)
+	return result, probeDir, err
+}
+
+func tryEmscriptenStagedLink(ctx, probe *context, plan *mainLinkPlan, output, dir, pattern string, verbose bool) (*context, string, string, error) {
+	probeDir, err := os.MkdirTemp(dir, pattern)
+	if err != nil {
+		return nil, dir, "", err
+	}
+	attempt := *plan
+	attempt.outputPath = filepath.Join(probeDir, filepath.Base(output))
 	probe.crossCompile.LDFLAGS = append(probe.crossCompile.LDFLAGS, "-sERROR_ON_UNDEFINED_SYMBOLS=1")
 	var diagnostics bytes.Buffer
 	probe.linkDiagnostics = &diagnostics
@@ -291,30 +303,6 @@ func tryDirectEmscriptenLink(ctx *context, plan, local *mainLinkPlan, output, di
 		return nil, dir, diag, rmErr
 	}
 	return nil, dir, diag, nil
-}
-
-func tryEmscriptenNoFilesystemLink(ctx *context, plan, local *mainLinkPlan, output, dir string, verbose bool) (*context, string, error) {
-	probeDir, err := os.MkdirTemp(dir, "nofs-*")
-	if err != nil {
-		return nil, dir, err
-	}
-	probe := newLinkExecutionContext(ctx, plan)
-	configureEmscriptenNoFilesystemLink(probe)
-	probe.crossCompile.LDFLAGS = append(probe.crossCompile.LDFLAGS, "-sERROR_ON_UNDEFINED_SYMBOLS=1")
-	attempt := *local
-	attempt.outputPath = filepath.Join(probeDir, filepath.Base(output))
-	var diagnostics bytes.Buffer
-	probe.linkDiagnostics = &diagnostics
-	err = executeMainLink(probe, &attempt, verbose)
-	ctx.skipEmscriptenMinifier = probe.skipEmscriptenMinifier
-	if err == nil {
-		_, _ = fmt.Fprint(os.Stderr, diagnostics.String())
-		return probe, probeDir, nil
-	}
-	if rmErr := os.RemoveAll(probeDir); rmErr != nil {
-		return nil, dir, rmErr
-	}
-	return nil, dir, nil
 }
 
 func missingEmscriptenBrowserHost(diag string) bool {

@@ -188,12 +188,14 @@ loader code, use `-wasm-fs`:
 - `-wasm-fs=auto`: passes `-sFILESYSTEM=0` and removes `FS` from
   `EXPORTED_RUNTIME_METHODS` when closed-program analysis proves neither Go
   `syscall` filesystem operations nor unverified C/foreign filesystem calls are
-  present; retains `Module.FS` otherwise. Other runtime methods (`cwrap`,
+  present; retains `Module.FS` otherwise. Auto uses staged linking even with
+  optimization and stripping off. Other runtime methods (`cwrap`,
   `allocateUTF8`, `UTF8ToString`, `ENV`) remain available, and cached `.a`
   package archives are shared across all `-wasm-fs` modes.
 - `-wasm-fs=none`: unconditionally passes `-sFILESYSTEM=0` and removes `FS`
   (rejecting builds that require Go's `syscall` filesystem bridge or
-  multi-worker browser FS proxying).
+  multi-worker browser FS proxying, or that re-enable the filesystem through
+  external linker settings such as `EMCC_CFLAGS`).
 
 ## Toolchain and debugging
 

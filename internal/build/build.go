@@ -1567,7 +1567,7 @@ func executeInitialPackageLink(ctx *context, link *initialPackageLink, verbose, 
 	linkCtx := newLinkExecutionContext(ctx, plan)
 	err := func() error {
 		defer linkSpan.done()
-		if needsWasmFinalization(link.conf) {
+		if needsWasmStagedLink(link.conf) {
 			return finalizeWasmArtifacts(linkCtx, plan, link.outFmts, verbose)
 		}
 		if err := executeMainLink(linkCtx, plan, verbose); err != nil {
@@ -3525,6 +3525,15 @@ func linkObjFiles(ctx *context, app string, objFiles, linkArgs []string, verbose
 
 	buildArgs = append(buildArgs, defaultWASIHeapArgs(ctx, cmd, buildArgs)...)
 	cmd.Verbose = printCmds
+	if ctx.omitEmscriptenFilesystem {
+		emccFlags := ctx.commands.lookup("EMCC_CFLAGS")
+		if ctx.commands.environ == nil {
+			emccFlags = os.Getenv("EMCC_CFLAGS")
+		}
+		if err := checkEmscriptenNoFilesystemSettings(cmd.LinkArguments(buildArgs...), emccFlags); err != nil {
+			return err
+		}
+	}
 	if err := linkWithOptionalClosure(ctx, cmd, linkOutput, buildArgs); err != nil {
 		if len(ltoObjectArgs) != 0 {
 			_ = os.RemoveAll(filepath.Dir(ltoObjectArgs[len(ltoObjectArgs)-1]))

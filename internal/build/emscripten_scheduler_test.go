@@ -5,8 +5,10 @@ import (
 	"go/parser"
 	"go/token"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/xgo-dev/llgo/internal/crosscompile"
@@ -281,6 +283,74 @@ func TestEmscriptenNoFilesystemFlags(t *testing.T) {
 	}
 	if err := validateEmscriptenWasmFS(&context{buildConf: &Config{WasmFS: WasmFSNone}}, fmtPkg); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestEmscriptenNoFilesystemOverrides(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		args    []string
+		env     string
+		wantErr string
+	}{
+		{name: "disabled", args: []string{"-sFILESYSTEM=0"}, env: "-s ALLOW_MEMORY_GROWTH=1"},
+		{name: "separate setting", args: []string{"-s", "FILESYSTEM=1"}, wantErr: "-sFILESYSTEM"},
+		{name: "implicit enable", env: "-sFILESYSTEM", wantErr: "-sFILESYSTEM"},
+		{name: "forced FS", env: "-sFORCE_FILESYSTEM=1", wantErr: "-sFORCE_FILESYSTEM"},
+		{name: "WasmFS", env: "-sWASMFS", wantErr: "-sWASMFS"},
+		{name: "native FS", env: "-sNODERAWFS=1", wantErr: "-sNODERAWFS"},
+		{name: "re-export", env: "-sEXPORTED_RUNTIME_METHODS=FS,cwrap", wantErr: "-sEXPORTED_RUNTIME_METHODS"},
+		{name: "append export", args: []string{"-sEXPORTED_RUNTIME_METHODS+=['cwrap','FS']"}, wantErr: "-sEXPORTED_RUNTIME_METHODS+"},
+		{name: "unrelated export", env: "-sEXPORTED_RUNTIME_METHODS=FS_createDataFile,cwrap"},
+		{name: "response file", env: "'@link.rsp'", wantErr: "response file"},
+		{name: "quoted override", env: "'-sFILESYSTEM=1'", wantErr: "-sFILESYSTEM"},
+		{name: "bad quoting", env: "'-sFILESYSTEM=1", wantErr: "invalid EMCC_CFLAGS"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := checkEmscriptenNoFilesystemSettings(tc.args, tc.env)
+			if tc.wantErr == "" {
+				if err != nil {
+					t.Fatal(err)
+				}
+			} else if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("got %v, want error containing %q", err, tc.wantErr)
+			}
+		})
+	}
+}
+
+func TestEmscriptenNoFilesystemRealLink(t *testing.T) {
+	emcc, err := exec.LookPath("emcc")
+	if err != nil {
+		t.Skip("requires emcc")
+	}
+	dir := t.TempDir()
+	input := filepath.Join(dir, "main.c")
+	if err := os.WriteFile(input, []byte("int main(void) { return 0; }\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	conf := &Config{Mode: ModeBuild, BuildMode: BuildModeExe, Target: "emscripten",
+		Goos: "js", Goarch: "wasm", WasmFS: WasmFSNone, WasmStrip: WasmStripDebug, DebugArtifactMode: DebugArtifactNone, PCLNMode: PCLNNone}
+	ctx := &context{
+		buildConf: conf,
+		crossCompile: crosscompile.Export{
+			CC: emcc, WasmProvider: crosscompile.WasmProviderEmscripten, WasmProfile: crosscompile.WasmProfileJ32,
+			LDFLAGS: []string{"-sMODULARIZE=1", "-sEXPORTED_RUNTIME_METHODS=FS,cwrap"},
+		},
+		commands: commandEnv{environ: withEnv(os.Environ(), "LDFLAGS=", "EMCC_CFLAGS=")},
+	}
+	plan := &mainLinkPlan{outputPath: filepath.Join(dir, "plain.mjs"), linkInputs: []string{input}}
+	link := newLinkExecutionContext(ctx, plan)
+	if err := executeMainLink(link, plan, false); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Contains(link.effectiveLinkArgs, "-sFILESYSTEM=0") {
+		t.Fatal("real link did not enforce FILESYSTEM=0")
+	}
+	ctx.commands.environ = withEnv(ctx.commands.environ, "EMCC_CFLAGS=-sFILESYSTEM=1 -sEXPORTED_RUNTIME_METHODS=FS,cwrap")
+	plan.outputPath = filepath.Join(dir, "conflict.mjs")
+	if err := executeMainLink(newLinkExecutionContext(ctx, plan), plan, false); err == nil || !strings.Contains(err.Error(), "EMCC_CFLAGS") {
+		t.Fatalf("real link with a filesystem override: %v", err)
 	}
 }
 

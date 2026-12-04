@@ -68,6 +68,9 @@ func TestWasmFinalOptions(t *testing.T) {
 	if needsWasmFinalization(nil) {
 		t.Fatal("nil enabled")
 	}
+	if !needsWasmStagedLink(&Config{WasmFS: WasmFSAuto}) {
+		t.Fatal("auto must use staged linking without optimization or stripping")
+	}
 	target := crosscompile.Export{WasmProfile: crosscompile.WasmProfileJ32, WasmProvider: crosscompile.WasmProviderEmscripten, LDFLAGS: []string{"-sEXPORT_ALL=1"}}
 	for range 2 {
 		if err := validateWasmFinalOptions(&good, &target); err != nil {
@@ -82,7 +85,9 @@ func TestWasmFinalOptions(t *testing.T) {
 		bad    bool
 	}{
 		{name: "invalid wasm-fs", mode: "memfs", target: target, bad: true},
-		{name: "full on native", mode: WasmFSFull, target: crosscompile.Export{}, bad: false},
+		{name: "full on native", mode: WasmFSFull, target: crosscompile.Export{}, bad: true},
+		{name: "full on wasi", mode: WasmFSFull, target: crosscompile.Export{WasmProfile: crosscompile.WasmProfileW32, WasmProvider: crosscompile.WasmProviderWASI}, bad: true},
+		{name: "full on emscripten", mode: WasmFSFull, target: target},
 		{name: "auto on emscripten", mode: WasmFSAuto, target: target, bad: false},
 		{name: "none on emscripten", mode: WasmFSNone, target: target, bad: false},
 		{name: "auto on wasi", mode: WasmFSAuto, target: crosscompile.Export{WasmProfile: crosscompile.WasmProfileW32, WasmProvider: crosscompile.WasmProviderWASI}, bad: true},
@@ -188,6 +193,12 @@ func TestWasmManifestDeterminism(t *testing.T) {
 	if string(first) != string(second) {
 		t.Fatal("manifest is nondeterministic")
 	}
+	ctx.buildConf.WasmFS = WasmFSFull
+	ctx.crossCompile.WasmProvider = crosscompile.WasmProviderWASI
+	if _, got := run(); got.Filesystem != "" {
+		t.Fatalf("WASI manifest has filesystem = %q", got.Filesystem)
+	}
+	ctx.crossCompile.WasmProvider = crosscompile.WasmProviderEmscripten
 	ctx.buildConf.WasmFS = WasmFSAuto
 	if _, got := run(); got.Filesystem != WasmFSFull {
 		t.Fatalf("manifest filesystem = %q, want %q", got.Filesystem, WasmFSFull)

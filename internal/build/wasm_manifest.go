@@ -31,6 +31,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/xgo-dev/llgo/internal/crosscompile"
 	"github.com/xgo-dev/llgo/internal/env"
 	"github.com/xgo-dev/llgo/internal/wasmdebug"
 	gllvm "github.com/xgo-dev/llvm"
@@ -164,10 +165,12 @@ func writeWasmManifest(ctx *context, dir, module string, moduleData []byte, name
 	if m.Strip == "" {
 		m.Strip = WasmStripNone
 	}
-	if ctx.omitEmscriptenFilesystem {
-		m.Filesystem = WasmFSNone
-	} else if conf.WasmFS != "" {
-		m.Filesystem = WasmFSFull
+	if ctx.crossCompile.WasmProvider == crosscompile.WasmProviderEmscripten {
+		if ctx.omitEmscriptenFilesystem {
+			m.Filesystem = WasmFSNone
+		} else if conf.WasmFS != "" {
+			m.Filesystem = WasmFSFull
+		}
 	}
 	var err error
 	if m.Features, err = wasmdebug.TargetFeatures(moduleData); err != nil {
