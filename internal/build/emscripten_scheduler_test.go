@@ -303,6 +303,10 @@ func TestEmscriptenNoFilesystemOverrides(t *testing.T) {
 		{name: "append export", args: []string{"-sEXPORTED_RUNTIME_METHODS+=['cwrap','FS']"}, wantErr: "-sEXPORTED_RUNTIME_METHODS+"},
 		{name: "unrelated export", env: "-sEXPORTED_RUNTIME_METHODS=FS_createDataFile,cwrap"},
 		{name: "response file", env: "'@link.rsp'", wantErr: "response file"},
+		{name: "response file as setting", env: "-s @setting.rsp", wantErr: "response file"},
+		{name: "runtime methods file", env: "-sEXPORTED_RUNTIME_METHODS=@methods.txt", wantErr: "-sEXPORTED_RUNTIME_METHODS"},
+		{name: "inverted filesystem", args: []string{"-sNO_FILESYSTEM=0"}, wantErr: "-sNO_FILESYSTEM"},
+		{name: "inverted filesystem explicitly disabled", args: []string{"-sNO_FILESYSTEM=1"}},
 		{name: "quoted override", env: "'-sFILESYSTEM=1'", wantErr: "-sFILESYSTEM"},
 		{name: "bad quoting", env: "'-sFILESYSTEM=1", wantErr: "invalid EMCC_CFLAGS"},
 	} {

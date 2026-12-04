@@ -23,6 +23,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"unicode"
 
 	"github.com/tdewolff/minify/v2/js"
 	"github.com/xgo-dev/llgo/internal/env"
@@ -180,20 +181,26 @@ func checkEmscriptenNoFilesystemSettings(args []string, emccFlags string) error 
 			if strings.HasPrefix(arg, "@") {
 				return fmt.Errorf("cannot omit the Emscripten filesystem with a response file in %s", source.name)
 			}
-			if arg == "-s" && i+1 < len(source.args) && !strings.HasPrefix(source.args[i+1], "-") {
-				i++
-				arg += source.args[i]
+			if arg == "-s" && i+1 < len(source.args) {
+				next := source.args[i+1]
+				if !strings.HasPrefix(next, "-") && !strings.HasPrefix(next, "@") {
+					i++
+					arg += next
+				}
 			}
 			name, value, assigned := strings.Cut(arg, "=")
 			conflict := false
 			switch name {
 			case "-sFILESYSTEM", "-sFORCE_FILESYSTEM", "-sWASMFS", "-sNODERAWFS":
 				conflict = !assigned || strings.Trim(value, "\"'") != "0"
+			case "-sNO_FILESYSTEM", "-sNO_FORCE_FILESYSTEM", "-sNO_WASMFS", "-sNO_NODERAWFS":
+				// emcc interprets NO_X=0 as X=1.
+				conflict = assigned && strings.Trim(value, "\"'") != "1"
 			case "-sEXPORTED_RUNTIME_METHODS", "-sEXPORTED_RUNTIME_METHODS+":
 				methods := strings.FieldsFunc(value, func(r rune) bool {
-					return strings.ContainsRune(`[], "'`, r)
+					return unicode.IsSpace(r) || strings.ContainsRune(`[],"'`, r)
 				})
-				conflict = slices.Contains(methods, "FS")
+				conflict = strings.HasPrefix(value, "@") || slices.Contains(methods, "FS")
 			}
 			if conflict {
 				return fmt.Errorf("cannot omit the Emscripten filesystem with %s in %s", name, source.name)
