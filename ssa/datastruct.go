@@ -24,7 +24,7 @@ import (
 	"go/types"
 
 	llabi "github.com/xgo-dev/llgo/internal/abi"
-	"github.com/xgo-dev/llgo/ssa/abi"
+	"github.com/xgo-dev/llgo/runtime/abi"
 	"github.com/xgo-dev/llvm"
 )
 
@@ -725,7 +725,7 @@ func (p Program) MapStackStorage(t Type) (header, bucket Type) {
 	header = p.rtType("Map")
 	mt := t.RawType().Underlying().(*types.Map)
 	if p.AlignOf(p.rawType(mt.Key())) <= uint64(p.GoWordSize()) && p.AlignOf(p.rawType(mt.Elem())) <= uint64(p.GoWordSize()) {
-		bt := p.Type(abi.MapBucketType(mt, p.sizes), GoDecl)
+		bt := p.Type(p.abi.MapBucket(mt), GoDecl)
 		// The bucket is a caller-owned stack slot like a make backing array;
 		// keep it under the fixed-stack budget so a large-key/value map on a
 		// fiber target cannot reserve an alloca bigger than the stack.
@@ -757,13 +757,15 @@ func (b Builder) Lookup(x, key Expr, commaOk bool) (ret Expr) {
 	arg := b.mapKeyAccessArg(x, key, kind)
 	name := kind.accessName(commaOk)
 	args := []Expr{typ, x, arg}
-	if vsize > abi.ZeroValSize {
+	// A miss must supply enough zero bytes at the alignment used by the load.
+	valign := prog.AlignOf(vtyp)
+	if vsize > abi.ZeroValSize || valign > abi.MapMaxInlineAlign {
 		if commaOk {
 			name = "MapAccess2Fat"
 		} else {
 			name = "MapAccess1Fat"
 		}
-		args = append(args, b.Pkg.mapZeroAddr(vsize, int(prog.AlignOf(vtyp))))
+		args = append(args, b.Pkg.mapZeroAddr(vsize, int(valign)))
 	}
 	fn := b.Pkg.rtFunc(RuntimeSymbol(name,
 		"MapAccess1", "MapAccess2", "MapAccess1Fat", "MapAccess2Fat", "MapAccess1Fast32",
@@ -912,10 +914,9 @@ func mapKeyFastKind(prog Program, mapType types.Type) mapFastKind {
 	if !ok {
 		return mapFastNone
 	}
-	// The specialized runtime map operations return direct bucket storage.
-	// Large values are stored indirectly by the map implementation, so use
-	// the generic operations to preserve their pointer indirection semantics.
-	if prog.SizeOf(prog.rawType(m.Elem())) > abi.MAXELEMSIZE {
+	// The specialized runtime operations require values stored inline in the bucket.
+	elem := prog.rawType(m.Elem())
+	if abi.MapIndirectElem(prog.SizeOf(elem), prog.AlignOf(elem)) {
 		return mapFastNone
 	}
 	ptrSize := prog.GoWordSize()

@@ -1,10 +1,21 @@
 # Browser filesystem host
 
-Emscripten builds include the `syscall/js` filesystem host in their generated
-module. Both Memory32 and Memory64 work with the single-worker scheduler and
-the bounded worker pool. Applications do not need to load a sidecar manually
-to enable the built-in host; the existing `wasm_fs.js` sidecar/attach API remains
-available for embedding and custom loaders.
+Emscripten builds initialize the `syscall/js` filesystem host automatically.
+Both Memory32 and Memory64 work with the single-worker scheduler and the bounded
+worker pool. Single-worker ES modules built with
+`-Oz -lto=full -deadcodedrop -globaldce=false` and default linker settings,
+without a source overlay, can import the shared `wasm_fs.js` from the loader
+directory. Deploy all files marked `deployment` in the manifest together.
+The sidecar is a minified copy of `targets/wasm_fs.js`. The attach API supports
+embedding and custom loaders.
+
+Closed executables can omit the Go filesystem bridge and sidecar when they
+omit Go startup or when the compiler proves the filesystem snapshot is
+unobserved. The second case still runs Go startup. For example, specialized
+stdout writes use the host's synchronous or callback-based writer when
+provided. In a browser they stream text to `Module.print`. Callback-based
+hosts can suspend through Asyncify even when the Go scheduler is omitted.
+The loader still exposes the Emscripten `Module.FS` API.
 
 In a browser, Go file operations use the Emscripten runtime thread's `Module.FS`.
 Files, file descriptors, and cwd are shared by Go goroutines on different

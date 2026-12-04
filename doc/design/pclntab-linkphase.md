@@ -49,10 +49,15 @@ not PCLN properties and must not introduce function-class-specific sections.
 
 1. **Parse** the linked binary's metadata sections (`debug/elf`,
    `debug/macho` from the Go stdlib — the tool runs on the host):
-   - `llgo_funcinfo_entry` / `__DATA,__llgo_fie` (Mach-O without physical
-     compaction) / `__LLGO,__llgo_fie` (embedded executable LTO Mach-O):
-     `{pc, symbolID}` records.
-   - Zero records are skipped, as in the runtime today.
+   - Read `{pc, symbolID}` records from ELF `llgo_funcinfo_entry` or Mach-O
+     `__llgo_fie`. Mach-O uses `__DATA` for full-LTO size builds and modes
+     without a dedicated carrier segment. Other embedded executable LTO
+     builds use `__LLGO`.
+   - The funcinfo symbol index uses 16-byte records with a 64-bit symbol ID
+     and a 32-bit record index. When bit 31 of the count word is set, clear
+     that bit to get the count and read two adjacent arrays instead, with
+     64-bit symbol IDs followed by 16-bit record indexes.
+   - Zero entry records are skipped, as in the runtime today.
 2. **Dedup by symbolID**: LTO inline copies register the same symbolID at
    several PCs. The true entry is the record whose PC lies inside the text
    range of the symbol that owns the symbolID; resolve via the binary's
@@ -69,13 +74,14 @@ not PCLN properties and must not introduce function-class-specific sections.
    - The compact table replaces the prefix of `llgo_funcinfo_entry`; if it
      does not fit, the binary is left unchanged and the runtime uses its
      first-use construction fallback.
-   - Embedded executable LTO Mach-O puts the entry carrier in a dedicated
-     `__LLGO` segment. Non-LTO, external-PCLN, c-shared, and c-archive Mach-O
-     keep it in `__DATA`: without a physical post-link compaction step, an
-     isolated carrier makes arm64 output pay for an otherwise-unused 16 KiB
-     file page. ELF links the carrier immediately before `.bss`, at the
-     file-backed tail of the final writable `PT_LOAD`. PC-line sites remain
-     outside the disposable range.
+   - Embedded executable LTO Mach-O normally puts the entry carrier in a
+     dedicated `__LLGO` segment. Full LTO size builds collect entry addresses
+     from the linked symbol catalog and size the reservation from live
+     entries during the metadata relink. Their carrier shares `__DATA` to
+     use space in the existing segment. Non-LTO, external-PCLN, c-shared, and
+     c-archive Mach-O also use `__DATA`. ELF links the carrier immediately
+     before `.bss`, at the file-backed tail of the final writable `PT_LOAD`.
+     PC-line sites remain outside the disposable range.
    - ELF compaction rejects an image with a program segment after the carrier;
      only non-loaded sections and the section-header table may be shifted.
    - After fixing Mach-O chained pointers, section sizes, load commands,

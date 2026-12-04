@@ -602,6 +602,19 @@ func (b Builder) branchyAssert(check Expr, panicCall func()) {
 	b.blk.last = blks[1].last
 }
 
+// WrapNilCheckText lowers the textual wrapnilchk variant branchy like
+// WrapNilCheck: PanicWrapNilPointerText re-tests its boolean, so the cold
+// block passes the constant true and the unconditional helper call (which
+// would block tail calls in generated method wrappers) stays off the hot
+// path.
+func (b Builder) WrapNilCheckText(ptr, text Expr) Expr {
+	isNil := b.BinOp(token.EQL, ptr, b.Prog.Nil(ptr.Type))
+	b.branchyAssert(isNil, func() {
+		b.Call(b.Pkg.rtFunc("PanicWrapNilPointerText"), b.Prog.BoolVal(true), text)
+	})
+	return ptr
+}
+
 // Load returns the value at the pointer ptr.
 func (b Builder) Load(ptr Expr) Expr {
 	dbgInstrf("Load %v\n", ptr.impl)

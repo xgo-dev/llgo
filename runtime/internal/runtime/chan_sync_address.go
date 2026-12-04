@@ -33,6 +33,34 @@ type chanSignal struct {
 
 var chanMaxSpinners uint32
 var chanActiveSpinners uint32
+var chanSyncInitState uint32
+
+// Initialize platform address-wait support and spin caps lazily on first
+// channel or spin-slot synchronization so channel-free executables avoid
+// startup lookups and dead-strip the wait backend.
+func ensureChanSyncInit() {
+	if atomic.Load(&chanSyncInitState) == 2 {
+		return
+	}
+	if _, won := atomic.CompareAndExchange(&chanSyncInitState, 0, 1); won {
+		chanAddressWaitInit()
+		// Cap extended spinners conservatively (up to 6 on >=12-core hosts) so
+		// spinning queue-head waiters never saturate cores or starve workers/GC.
+		maxSpin := CPUCount() / 2
+		if maxSpin < 1 {
+			maxSpin = 1
+		}
+		if maxSpin > 6 {
+			maxSpin = 6
+		}
+		atomic.Store(&chanMaxSpinners, uint32(maxSpin))
+		atomic.Store(&chanSyncInitState, 2)
+		return
+	}
+	for atomic.Load(&chanSyncInitState) != 2 {
+		c.Usleep(1)
+	}
+}
 
 // TryAcquireSpinSlot reserves one slot from the shared core-bounded spin budget
 // (exported for runtime subpackages such as platform netpollers).
@@ -40,6 +68,7 @@ var chanActiveSpinners uint32
 // concurrent extended spinners. Callers must pair every true return with
 // ReleaseSpinSlot.
 func TryAcquireSpinSlot() bool {
+	ensureChanSyncInit()
 	maxSpin := atomic.Load(&chanMaxSpinners)
 	if maxSpin == 0 || atomic.Load(&chanActiveSpinners) >= maxSpin {
 		return false
@@ -56,21 +85,8 @@ func ReleaseSpinSlot() {
 	atomic.Sub(&chanActiveSpinners, uint32(1))
 }
 
-func init() {
-	chanAddressWaitInit()
-	// Cap extended spinners conservatively (up to 6 on >=12-core hosts) so
-	// spinning queue-head waiters never saturate cores or starve workers/GC.
-	maxSpin := CPUCount() / 2
-	if maxSpin < 1 {
-		maxSpin = 1
-	}
-	if maxSpin > 6 {
-		maxSpin = 6
-	}
-	atomic.Store(&chanMaxSpinners, uint32(maxSpin))
-}
-
 func (s *chanSignal) init() {
+	ensureChanSyncInit()
 	s.mutex.Init(nil)
 	s.mutexInit = true
 	// Retain the backend chosen at initialization. On Darwin, early signals
@@ -84,6 +100,7 @@ func (s *chanSignal) init() {
 // initFast initializes a waiter signal without creating a mutex when the
 // lock-free address-wait path is available.
 func (s *chanSignal) initFast() {
+	ensureChanSyncInit()
 	s.address = chanAddressWaitAvailable()
 	if s.address {
 		atomic.Store(&s.notified, sigPending)
