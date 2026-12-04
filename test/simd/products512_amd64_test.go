@@ -7,6 +7,37 @@ import (
 	"testing"
 )
 
+//go:noinline
+func guardedCarrylessProducts512(out *[4][8]uint64, a, b *[8]uint64) {
+	if archsimd.X86.AVX512VPCLMULQDQ() {
+		x, y := archsimd.LoadUint64x8Array(a), archsimd.LoadUint64x8Array(b)
+		x.CarrylessMultiplyEven(y).StoreArray(&out[0])
+		x.CarrylessMultiplyOddEven(y).StoreArray(&out[1])
+		x.CarrylessMultiplyEvenOdd(y).StoreArray(&out[2])
+		x.CarrylessMultiplyOdd(y).StoreArray(&out[3])
+	}
+}
+
+func TestSIMD512GuardedCarrylessMultiply(t *testing.T) {
+	a := [8]uint64{3, 1<<63 | 5, 1<<55 | 7, 11, 13, 1<<48 | 17, ^uint64(0), 19}
+	b := [8]uint64{23, 1<<61 | 29, 31, 1<<62 | 37, 1<<57 | 41, 43, 47, 1<<63 | 53}
+	var got [4][8]uint64
+	guardedCarrylessProducts512(&got, &a, &b)
+	enabled := archsimd.X86.AVX512VPCLMULQDQ()
+	t.Logf("AVX512=%t VPCLMULQDQ=%t", archsimd.X86.AVX512(), enabled)
+	for selector, lanes := range [4][2]int{{0, 0}, {1, 0}, {0, 1}, {1, 1}} {
+		var want [8]uint64
+		if enabled {
+			for i := 0; i < len(a); i += 2 {
+				want[i], want[i+1] = carrylessReference(a[i+lanes[0]], b[i+lanes[1]])
+			}
+		}
+		if got[selector] != want {
+			t.Fatalf("carryless product with lane offsets %v = %x, want %x", lanes, got[selector], want)
+		}
+	}
+}
+
 func TestSIMD512Products(t *testing.T) {
 	if !archsimd.X86.AVX512() {
 		t.Skip("requires AVX512")
