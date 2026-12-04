@@ -314,6 +314,49 @@ func TestBuildStringTableSharing(t *testing.T) {
 	}
 }
 
+func TestEncodeFrontCodedStringsRoundTrip(t *testing.T) {
+	longPrefix := ""
+	for i := 0; i < 30; i++ {
+		longPrefix += "github.com/example/"
+	}
+	var records []Record
+	for i := 0; i < 40; i++ {
+		records = append(records, Record{
+			Symbol: fmt.Sprintf("github.com/xgo-dev/llgo/runtime/internal/pkg%02d.(*TypeName).Method%02d", i/4, i),
+			Name:   fmt.Sprintf("github.com/xgo-dev/llgo/runtime/internal/pkg%02d.(*TypeName).Method%02d", i/4, i),
+			File:   fmt.Sprintf("/workspace/src/github.com/xgo-dev/llgo/runtime/internal/pkg%02d/file_%02d.go", i/4, i%5),
+			Line:   uint32(i + 1),
+		})
+	}
+	records = append(records,
+		Record{Symbol: longPrefix + "Alpha", Name: longPrefix + "Alpha", File: "/a/b.go", Line: 1},
+		Record{Symbol: longPrefix + "Beta", Name: longPrefix + "Beta", File: "/a/b.go", Line: 2},
+	)
+	table, err := Encode(records)
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, blockOffsets := EncodeFrontCodedStrings(table)
+	wantBlocks := (len(table.StringOffsets) + FrontCodeBlockSize - 1) / FrontCodeBlockSize
+	if len(blockOffsets) != wantBlocks {
+		t.Fatalf("blockOffsets = %d, want %d", len(blockOffsets), wantBlocks)
+	}
+	if len(data)+len(blockOffsets)*2 >= len(table.Strings)+len(table.StringOffsets)*2 {
+		t.Fatalf("expected front-coding to shrink table: fc=%d+%d vs raw=%d+%d",
+			len(data), len(blockOffsets)*2, len(table.Strings), len(table.StringOffsets)*2)
+	}
+	for id := uint32(0); id < uint32(len(table.StringOffsets)); id++ {
+		got := DecodeFrontCodedString(data, blockOffsets, uint32(len(table.StringOffsets)), id)
+		want := table.String(id)
+		if got != want {
+			t.Fatalf("id %d: got %q, want %q", id, got, want)
+		}
+	}
+	if got := DecodeFrontCodedString(data, blockOffsets, uint32(len(table.StringOffsets)), uint32(len(table.StringOffsets))); got != "" {
+		t.Fatalf("out-of-range id decoded %q, want empty", got)
+	}
+}
+
 func BenchmarkBuildStringTable(b *testing.B) {
 	for _, count := range []int{100, 1000, 5000} {
 		b.Run(strconv.Itoa(count), func(b *testing.B) {

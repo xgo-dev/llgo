@@ -261,6 +261,7 @@ const (
 	funcInfoShortOffsets
 	funcInfoPackedRecords
 	funcInfoPrebuiltOnly
+	funcInfoFrontCodedStrings
 )
 
 func hostedCompactPCLNProfile(conf *Config) bool {
@@ -289,6 +290,40 @@ func embeddedFuncInfoTypes(lc llvm.Context, table buildfuncinfo.Table, compact b
 	}
 	record = lc.StructType([]llvm.Type{id, id, id, id, id, id, lc.Int32Type()}, false)
 	return
+}
+
+func encodeEmbeddedFuncInfoStrings(lc llvm.Context, table buildfuncinfo.Table, compact bool) (stringsBytes []byte, offsets []uint32, offsetType llvm.Type, layout uint8) {
+	offsetType = lc.Int32Type()
+	stringsBytes = table.Strings
+	offsets = table.StringOffsets
+	if !compact {
+		return
+	}
+	rawOffWidth := 4
+	rawLayout := uint8(0)
+	if len(table.Strings) <= math.MaxUint16+1 {
+		rawOffWidth = 2
+		rawLayout = funcInfoShortOffsets
+	}
+	if len(table.StringOffsets) > 0 && len(table.Strings) > 0 {
+		fcData, blockOffsets := buildfuncinfo.EncodeFrontCodedStrings(table)
+		fcOffWidth := 4
+		fcLayout := uint8(funcInfoFrontCodedStrings)
+		if len(fcData) <= math.MaxUint16+1 {
+			fcOffWidth = 2
+			fcLayout |= funcInfoShortOffsets
+		}
+		if len(fcData)+len(blockOffsets)*fcOffWidth < len(table.Strings)+len(table.StringOffsets)*rawOffWidth {
+			if fcOffWidth == 2 {
+				offsetType = lc.Int16Type()
+			}
+			return fcData, blockOffsets, offsetType, fcLayout
+		}
+	}
+	if rawLayout&funcInfoShortOffsets != 0 {
+		offsetType = lc.Int16Type()
+	}
+	return stringsBytes, offsets, offsetType, rawLayout
 }
 
 func encodeEmbeddedFuncInfo(lc llvm.Context, table buildfuncinfo.Table, compact bool) (data llvm.Value, offset llvm.Type, layout uint8) {
@@ -498,7 +533,9 @@ func emitFuncInfoTable(ctx *context, pkg llssa.Package, records []funcInfoRecord
 		return
 	}
 
-	recordData, offsetType, layoutFlags := encodeEmbeddedFuncInfo(llvmCtx, encoded, !layout.IsNil())
+	recordData, _, layoutFlags := encodeEmbeddedFuncInfo(llvmCtx, encoded, !layout.IsNil())
+	stringsBytes, stringOffsets, offsetType, stringLayoutFlags := encodeEmbeddedFuncInfoStrings(llvmCtx, encoded, !layout.IsNil())
+	layoutFlags = (layoutFlags &^ funcInfoShortOffsets) | stringLayoutFlags
 	if !layout.IsNil() {
 		if darwinSymbolEntries(ctx) {
 			layoutFlags |= funcInfoPrebuiltOnly
@@ -572,16 +609,16 @@ func emitFuncInfoTable(ctx *context, pkg llssa.Package, records []funcInfoRecord
 		entryEndPtr.SetInitializer(llvm.ConstPointerNull(entryEndPtr.GlobalValueType()))
 	}
 
-	stringArrayType := llvm.ArrayType(i8Type, len(encoded.Strings))
+	stringArrayType := llvm.ArrayType(i8Type, len(stringsBytes))
 	stringData := llvm.AddGlobal(mod, stringArrayType, funcInfoStringsDataSymbol)
-	stringData.SetInitializer(llvmCtx.ConstString(string(encoded.Strings), false))
+	stringData.SetInitializer(llvmCtx.ConstString(string(stringsBytes), false))
 	stringData.SetLinkage(llvm.PrivateLinkage)
 	stringData.SetGlobalConstant(true)
 	stringData.SetUnnamedAddr(true)
 	stringData.SetAlignment(1)
 
-	stringOffsetValues := make([]llvm.Value, 0, len(encoded.StringOffsets))
-	for _, off := range encoded.StringOffsets {
+	stringOffsetValues := make([]llvm.Value, 0, len(stringOffsets))
+	for _, off := range stringOffsets {
 		stringOffsetValues = append(stringOffsetValues, llvm.ConstInt(offsetType, uint64(off), false))
 	}
 	stringOffsetsArrayType := llvm.ArrayType(offsetType, len(stringOffsetValues))

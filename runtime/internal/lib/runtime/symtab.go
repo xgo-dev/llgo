@@ -379,6 +379,19 @@ func funcInfoHashString(s string) uintptr {
 }
 
 func funcInfoSymbolEqual(rec *runtimeFuncInfoRecord, symbol string) bool {
+	if funcInfoStringsFrontCoded() {
+		var stackBuf [256]byte
+		buf := appendFuncInfoName(stackBuf[:0], rec.symbolPkg, rec.symbolName)
+		if len(buf) != len(symbol) {
+			return false
+		}
+		for i := 0; i < len(buf); i++ {
+			if buf[i] != symbol[i] {
+				return false
+			}
+		}
+		return true
+	}
 	pkg := funcInfoCString(rec.symbolPkg)
 	name := funcInfoCString(rec.symbolName)
 	pkgLen := cStringLen(pkg)
@@ -396,6 +409,19 @@ func funcInfoSymbolEqual(rec *runtimeFuncInfoRecord, symbol string) bool {
 }
 
 func funcInfoJoinName(pkgID, nameID uint32) string {
+	if funcInfoStringsFrontCoded() {
+		pkgLen := funcInfoFrontCodedLen(pkgID)
+		nameLen := funcInfoFrontCodedLen(nameID)
+		if pkgLen == 0 && nameLen == 0 {
+			return ""
+		}
+		capLen := pkgLen + nameLen
+		if pkgLen > 0 && nameLen > 0 {
+			capLen++
+		}
+		buf := make([]byte, 0, capLen)
+		return string(appendFuncInfoName(buf, pkgID, nameID))
+	}
 	pkg := funcInfoCString(pkgID)
 	name := funcInfoCString(nameID)
 	pkgLen := cStringLen(pkg)
@@ -414,8 +440,14 @@ func funcInfoJoinName(pkgID, nameID uint32) string {
 }
 
 func funcInfoNameLen(pkgID, nameID uint32) int {
-	pkgLen := cStringLen(funcInfoCString(pkgID))
-	nameLen := cStringLen(funcInfoCString(nameID))
+	var pkgLen, nameLen int
+	if funcInfoStringsFrontCoded() {
+		pkgLen = funcInfoFrontCodedLen(pkgID)
+		nameLen = funcInfoFrontCodedLen(nameID)
+	} else {
+		pkgLen = cStringLen(funcInfoCString(pkgID))
+		nameLen = cStringLen(funcInfoCString(nameID))
+	}
 	if pkgLen == 0 {
 		return nameLen
 	}
@@ -426,6 +458,21 @@ func funcInfoNameLen(pkgID, nameID uint32) int {
 }
 
 func appendFuncInfoName(dst []byte, pkgID, nameID uint32) []byte {
+	if funcInfoStringsFrontCoded() {
+		start := len(dst)
+		dst = funcInfoAppendFrontCoded(dst, pkgID)
+		hasPkg := len(dst) > start
+		nameStart := len(dst)
+		if hasPkg {
+			dst = append(dst, '.')
+		}
+		afterDot := len(dst)
+		dst = funcInfoAppendFrontCoded(dst, nameID)
+		if hasPkg && len(dst) == afterDot {
+			dst = dst[:nameStart]
+		}
+		return dst
+	}
 	pkg := funcInfoCString(pkgID)
 	name := funcInfoCString(nameID)
 	pkgLen := cStringLen(pkg)
@@ -442,6 +489,17 @@ func appendFuncInfoName(dst []byte, pkgID, nameID uint32) []byte {
 }
 
 func funcInfoJoinFile(rootID, nameID uint32) string {
+	if funcInfoStringsFrontCoded() {
+		rootLen := funcInfoFrontCodedLen(rootID)
+		nameLen := funcInfoFrontCodedLen(nameID)
+		if rootLen == 0 && nameLen == 0 {
+			return ""
+		}
+		buf := make([]byte, 0, rootLen+nameLen)
+		buf = funcInfoAppendFrontCoded(buf, rootID)
+		buf = funcInfoAppendFrontCoded(buf, nameID)
+		return string(buf)
+	}
 	root := funcInfoCString(rootID)
 	name := funcInfoCString(nameID)
 	rootLen := cStringLen(root)
@@ -1432,11 +1490,15 @@ func init() {
 	}
 	touch(unsafe.Pointer(runtimeFuncInfoTable), runtimeFuncInfoCount*funcInfoRecordSize())
 	touch(unsafe.Pointer(runtimeFuncInfoStringOffsets),
-		runtimeFuncInfoStringCount*funcInfoStringOffsetSize())
+		funcInfoStringOffsetCount()*funcInfoStringOffsetSize())
 	if runtimeFuncInfoStrings != nil && runtimeFuncInfoStringCount > 0 {
-		last := uintptr(funcInfoStringOffset(runtimeFuncInfoStringCount - 1))
-		lastStr := funcInfoCString(uint32(runtimeFuncInfoStringCount - 1))
-		touch(unsafe.Pointer(runtimeFuncInfoStrings), last+uintptr(cStringLen(lastStr))+1)
+		if funcInfoStringsFrontCoded() {
+			touch(unsafe.Pointer(runtimeFuncInfoStrings), funcInfoFrontCodedByteEnd())
+		} else {
+			last := uintptr(funcInfoStringOffset(runtimeFuncInfoStringCount - 1))
+			lastStr := funcInfoCString(uint32(runtimeFuncInfoStringCount - 1))
+			touch(unsafe.Pointer(runtimeFuncInfoStrings), last+uintptr(cStringLen(lastStr))+1)
+		}
 	}
 	// The pcline table is on the Caller/CallersFrames path; building it
 	// here keeps the first user lookup at steady-state cost (the build cost

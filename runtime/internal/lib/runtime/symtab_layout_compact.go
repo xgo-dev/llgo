@@ -12,6 +12,7 @@ const (
 	runtimeFuncInfoShortOffsets
 	runtimeFuncInfoPackedRecords
 	runtimeFuncInfoPrebuiltOnly
+	runtimeFuncInfoFrontCodedStrings
 )
 
 func funcInfoPrebuiltOnly() bool {
@@ -102,4 +103,88 @@ func funcInfoStringOffsetSize() uintptr {
 		return unsafe.Sizeof(uint16(0))
 	}
 	return unsafe.Sizeof(uint32(0))
+}
+
+func funcInfoStringsFrontCoded() bool {
+	return runtimeFuncInfoLayout&runtimeFuncInfoFrontCodedStrings != 0
+}
+
+func funcInfoStringOffsetCount() uintptr {
+	if funcInfoStringsFrontCoded() {
+		return (runtimeFuncInfoStringCount + 15) >> 4
+	}
+	return runtimeFuncInfoStringCount
+}
+
+func readFuncInfoFrontCodeVarint(p unsafe.Pointer) (int, unsafe.Pointer) {
+	v := 0
+	for shift := uint(0); ; shift += 7 {
+		b := *(*byte)(p)
+		p = unsafe.Add(p, 1)
+		v |= int(b&0x7f) << shift
+		if b < 0x80 {
+			return v, p
+		}
+	}
+}
+
+func funcInfoAppendFrontCoded(dst []byte, id uint32) []byte {
+	if id == 0 || runtimeFuncInfoStrings == nil || runtimeFuncInfoStringOffsets == nil ||
+		uintptr(id) >= runtimeFuncInfoStringCount {
+		return dst
+	}
+	start := len(dst)
+	p := unsafe.Add(unsafe.Pointer(runtimeFuncInfoStrings), uintptr(funcInfoStringOffset(uintptr(id>>4))))
+	for step := 0; step <= int(id&15); step++ {
+		lcp := int(*(*byte)(p))
+		p = unsafe.Add(p, 1)
+		sufLen, next := readFuncInfoFrontCodeVarint(p)
+		p = next
+		if step == 0 {
+			dst = dst[:start]
+		} else if start+lcp <= len(dst) {
+			dst = dst[:start+lcp]
+		}
+		for i := 0; i < sufLen; i++ {
+			dst = append(dst, *(*byte)(unsafe.Add(p, i)))
+		}
+		p = unsafe.Add(p, sufLen)
+	}
+	return dst
+}
+
+func funcInfoFrontCodedLen(id uint32) int {
+	if id == 0 || runtimeFuncInfoStrings == nil || runtimeFuncInfoStringOffsets == nil ||
+		uintptr(id) >= runtimeFuncInfoStringCount {
+		return 0
+	}
+	p := unsafe.Add(unsafe.Pointer(runtimeFuncInfoStrings), uintptr(funcInfoStringOffset(uintptr(id>>4))))
+	curLen := 0
+	for step := 0; step <= int(id&15); step++ {
+		lcp := int(*(*byte)(p))
+		p = unsafe.Add(p, 1)
+		sufLen, next := readFuncInfoFrontCodeVarint(p)
+		p = unsafe.Add(next, sufLen)
+		if step == 0 {
+			curLen = sufLen
+		} else {
+			curLen = lcp + sufLen
+		}
+	}
+	return curLen
+}
+
+func funcInfoFrontCodedByteEnd() uintptr {
+	if runtimeFuncInfoStrings == nil || runtimeFuncInfoStringOffsets == nil || runtimeFuncInfoStringCount == 0 {
+		return 0
+	}
+	lastID := runtimeFuncInfoStringCount - 1
+	base := unsafe.Pointer(runtimeFuncInfoStrings)
+	p := unsafe.Add(base, uintptr(funcInfoStringOffset(lastID>>4)))
+	for step := uintptr(0); step <= lastID&15; step++ {
+		p = unsafe.Add(p, 1)
+		sufLen, next := readFuncInfoFrontCodeVarint(p)
+		p = unsafe.Add(next, sufLen)
+	}
+	return uintptr(p) - uintptr(base)
 }

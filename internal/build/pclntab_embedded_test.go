@@ -2,6 +2,7 @@ package build
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -361,11 +362,48 @@ func TestRewriteEmbeddedPCLNIRCompactsFinalWidths(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, want := range []string{
-		"@__llgo_funcinfo_layout = hidden constant i8 3",
+		fmt.Sprintf("@__llgo_funcinfo_layout = hidden constant i8 %d", funcInfoShortIDs|funcInfoShortOffsets|funcInfoFrontCodedStrings),
 		"{ i16, i16, i16, i16, i16, i16, i32 }",
 	} {
 		if !strings.Contains(string(raw), want) {
 			t.Fatalf("pruned pclntab is missing %s", want)
 		}
+	}
+}
+
+func TestEncodeEmbeddedFuncInfoStringsFrontCoding(t *testing.T) {
+	ctx := llvm.NewContext()
+	defer ctx.Dispose()
+	var records []buildfuncinfo.Record
+	for i := 0; i < 32; i++ {
+		records = append(records, buildfuncinfo.Record{
+			Symbol: fmt.Sprintf("github.com/xgo-dev/llgo/pkg/subpkg.(*Widget).Handle%02d", i),
+			Name:   fmt.Sprintf("github.com/xgo-dev/llgo/pkg/subpkg.(*Widget).Handle%02d", i),
+			File:   fmt.Sprintf("/repo/pkg/subpkg/widget_%02d.go", i%4),
+			Line:   uint32(i + 1),
+		})
+	}
+	table, err := buildfuncinfo.Encode(records)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fcBytes, blockOffs, offType, layout := encodeEmbeddedFuncInfoStrings(ctx, table, true)
+	if layout&funcInfoFrontCodedStrings == 0 {
+		t.Fatalf("expected front-coded strings to be selected, layout=%#x", layout)
+	}
+	if layout&funcInfoShortOffsets == 0 || offType != ctx.Int16Type() {
+		t.Fatalf("expected short offsets for compact front-coded table, layout=%#x", layout)
+	}
+	if len(blockOffs) != (len(table.StringOffsets)+buildfuncinfo.FrontCodeBlockSize-1)/buildfuncinfo.FrontCodeBlockSize {
+		t.Fatalf("unexpected block offset count: %d", len(blockOffs))
+	}
+	for id := uint32(0); id < uint32(len(table.StringOffsets)); id++ {
+		if got, want := buildfuncinfo.DecodeFrontCodedString(fcBytes, blockOffs, uint32(len(table.StringOffsets)), id), table.String(id); got != want {
+			t.Fatalf("id %d: got %q, want %q", id, got, want)
+		}
+	}
+	rawBytes, rawOffs, wideOffType, wideLayout := encodeEmbeddedFuncInfoStrings(ctx, table, false)
+	if wideLayout != 0 || wideOffType != ctx.Int32Type() || len(rawBytes) != len(table.Strings) || len(rawOffs) != len(table.StringOffsets) {
+		t.Fatalf("wide mode unexpectedly altered string table: layout=%#x", wideLayout)
 	}
 }
