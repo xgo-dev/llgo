@@ -104,10 +104,8 @@ func planVersions(a *wideABI, baseline string) error {
 		for _, v := range plan.versions {
 			names = append(names, v.suffix())
 		}
-		for _, suffix := range names {
-			if name := fn.Name() + suffix; !mod.NamedValue(name).IsNil() {
-				return fmt.Errorf("SIMD FMV symbol collision: %s", name)
-			}
+		if err := checkVersionSymbols(mod, fn, names); err != nil {
+			return err
 		}
 	}
 	folds.commit()
@@ -139,12 +137,8 @@ func (p functionPlan) emit(a *wideABI, source *sourceInfo, queries map[llvm.Valu
 		return
 	}
 	clone := func(suffix string, cap profile) llvm.Value {
-		v := p.fn.CloneFunction()
-		v.SetName(p.fn.Name() + suffix)
-		v.SetLinkage(llvm.InternalLinkage)
-		v.RemoveStringAttributeAtIndex(-1, InlineEntryAttribute)
+		v := cloneBody(p.fn, suffix, source)
 		cap.attributes(v)
-		source.clone(p.fn, v)
 
 		if cap.isa != 0 {
 			var fold []llvm.Value
@@ -160,7 +154,7 @@ func (p functionPlan) emit(a *wideABI, source *sourceInfo, queries map[llvm.Valu
 		finishBody(v, machineFeatures(p.fn, baseline)|cap.isa)
 		return v
 	}
-	plan := dispatchPlan{baseline: clone(symbolPrefix+"guard_base", profile{})}
+	plan := dispatchPlan{baseline: clone(symbolPrefix+"guard_base", profile{}), forwarding: a.abi.forwardingKind(p.fn)}
 	for _, v := range p.versions {
 		body := clone(v.suffix(), v.profile)
 		plan.choices = append(plan.choices, dispatchChoice{bits: v.isa, anyOf: v.witness, fn: body})

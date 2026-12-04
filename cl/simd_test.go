@@ -125,10 +125,45 @@ func TestSIMDFMVQueryIdentity(t *testing.T) {
 			prog := ssa.NewProgram(fs, 0)
 			prog.CreatePackage(pkg, nil, nil, true)
 			named := pkg.Scope().Lookup(strings.TrimPrefix(tc.recv, "*")).Type().(*types.Named)
-			if got := simdCPUQuery(prog.FuncValue(named.Method(0))); got != tc.want {
+			if got, _ := simdFMVMethod(prog.FuncValue(named.Method(0)), "amd64"); got != tc.want {
 				t.Fatalf("query = %q, want %q", got, tc.want)
 			}
 		})
+	}
+}
+
+func TestSIMDARM64FMVMethods(t *testing.T) {
+	pkg, _ := buildCallerFrameSSAPackage(t, "simd/archsimd", `package archsimd
+type ARM64Features struct{}
+func (ARM64Features) PMULL() bool
+type v128 struct { _ [0]func() }
+type Uint64x2 struct { tag v128; vals [2]uint64 }
+func (x Uint64x2) carrylessMultiplyWidenLo(y Uint64x2) Uint64x2
+func (x Uint64x2) CarrylessMultiplyEven(y Uint64x2) Uint64x2 { return x.carrylessMultiplyWidenLo(y) }
+func (x Uint64x2) CarrylessMultiplyOdd(y Uint64x2) Uint64x2
+func (x Uint64x2) CarrylessMultiplyEvenOdd(y Uint64x2) Uint64x2
+func (x Uint64x2) CarrylessMultiplyOddEven(y Uint64x2) Uint64x2
+type Other struct{}
+func (Other) PMULL() bool
+func (Other) CarrylessMultiplyEven(Other) Other
+`)
+	for _, tc := range []struct{ recv, method, query, lanes string }{
+		{"ARM64Features", "PMULL", "arm64.pmull", ""},
+		{"Uint64x2", "carrylessMultiplyWidenLo", "", "00"},
+		{"Uint64x2", "CarrylessMultiplyEven", "", "00"},
+		{"Uint64x2", "CarrylessMultiplyOdd", "", "11"},
+		{"Uint64x2", "CarrylessMultiplyEvenOdd", "", "01"},
+		{"Uint64x2", "CarrylessMultiplyOddEven", "", "10"},
+		{"Other", "PMULL", "", ""},
+		{"Other", "CarrylessMultiplyEven", "", ""},
+	} {
+		fn := pkg.Prog.LookupMethod(pkg.Type(tc.recv).Type(), pkg.Pkg, tc.method)
+		if q, l := simdFMVMethod(fn, "arm64"); q != tc.query || l != tc.lanes {
+			t.Errorf("%s: got query %q, lanes %q, want %q, %q", fn, q, l, tc.query, tc.lanes)
+		}
+		if q, l := simdFMVMethod(fn, "amd64"); q != "" || l != "" {
+			t.Errorf("amd64 %s: unexpected query %q, lanes %q", fn, q, l)
+		}
 	}
 }
 
@@ -197,6 +232,34 @@ func TestSIMDOperationIdentity(t *testing.T) {
 	}
 }
 
+func TestSIMDARM64InlineOperations(t *testing.T) {
+	pkg, _ := buildCallerFrameSSAPackage(t, "simd/archsimd", `package archsimd
+type v128 struct { _ [0]func() }
+type Uint64x2 struct { tag v128; vals [2]uint64 }
+func (x Uint64x2) carrylessMultiplyWidenLo(y Uint64x2) Uint64x2
+func (x Uint64x2) Add(y Uint64x2) Uint64x2
+`)
+	prog := newLLSSAProgForTarget(t, &llssa.Target{GOOS: "linux", GOARCH: "arm64"})
+	defer prog.Dispose()
+	ctx := &context{prog: prog}
+	for _, tc := range []struct {
+		name   string
+		op     llssa.SIMDOp
+		inline bool
+	}{
+		{"carrylessMultiplyWidenLo", llssa.SIMDCarrylessMultiplyLo, false},
+		{"Add", llssa.SIMDAdd, true},
+	} {
+		fn := pkg.Prog.LookupMethod(pkg.Type("Uint64x2").Type(), pkg.Pkg, tc.name)
+		if desc, ok := lookupSIMD(fn, "arm64"); !ok || desc.op != tc.op {
+			t.Errorf("%s: lookup = %v (%v), want %v", tc.name, desc.op, ok, tc.op)
+		}
+		if _, ok := ctx.inlineSIMDOperation(fn); ok != tc.inline {
+			t.Errorf("%s: inline = %v, want %v", tc.name, ok, tc.inline)
+		}
+	}
+}
+
 func TestSIMDPartialLoadSignature(t *testing.T) {
 	const source = `package archsimd
 type v128 struct { _ [0]func() }
@@ -258,7 +321,7 @@ type Mask64x2 struct { tag v128; vals [2]int64 }
 		{"carryless selection", "Uint64x2", "carrylessMultiply(uint8, Uint64x2) Uint64x2", llssa.SIMDCarrylessMultiply},
 		{"wrong selection type", "Uint64x2", "carrylessMultiply(uint64, Uint64x2) Uint64x2", llssa.SIMDUnimplemented},
 		{"wrong polynomial width", "Uint32x4", "carrylessMultiply(uint8, Uint32x4) Uint32x4", llssa.SIMDUnimplemented},
-		{"carryless low", "Uint64x2", "carrylessMultiplyWidenLo(Uint64x2) Uint64x2", llssa.SIMDCarrylessMultiplyLo},
+		{"ARM64 polynomial multiply on amd64", "Uint64x2", "carrylessMultiplyWidenLo(Uint64x2) Uint64x2", llssa.SIMDUnimplemented},
 		{"integer FMA", "Uint32x4", "MulAdd(Uint32x4, Uint32x4) Uint32x4", llssa.SIMDUnimplemented},
 		{"floating average", "Float32x4", "Average(Float32x4) Float32x4", llssa.SIMDUnimplemented},
 		{"rotate count", "Uint32x4", "RotateAllLeft(uint64) Uint32x4", llssa.SIMDRotateAllLeft},
