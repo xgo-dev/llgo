@@ -163,6 +163,7 @@ type Config struct {
 	OptLevel                  optlevel.Level
 	WasmOpt                   WasmOptMode
 	WasmStrip                 WasmStripMode
+	WasmFS                    WasmFSMode
 	LTO                       lto.Mode
 	LTOPlugin                 lto.PassPlugin
 	BinPath                   string
@@ -1715,6 +1716,10 @@ func newLinkExecutionContext(ctx *context, plan *mainLinkPlan) *context {
 	if ctx.emscriptenDirectMain && plan.emscriptenUseLibcAllocator {
 		configureEmscriptenLibcLink(link)
 	}
+	if ctx.buildConf != nil && ctx.buildConf.WasmFS == WasmFSNone &&
+		ctx.crossCompile.WasmProvider == crosscompile.WasmProviderEmscripten {
+		configureEmscriptenNoFilesystemLink(link)
+	}
 	return link
 }
 
@@ -2104,6 +2109,7 @@ type context struct {
 	sizePruningRoots     []string
 
 	omitEmscriptenBrowserHost bool // runtime-free link excludes the Go filesystem bridge
+	omitEmscriptenFilesystem  bool // final link disables Emscripten's JS virtual filesystem (-sFILESYSTEM=0)
 	emscriptenAsyncStdout     bool // selected stdout writer supports callback-based host writes
 	emscriptenOmitBrowserFS   bool // proven-unobserved syscall/fs_js snapshot on Emscripten
 
@@ -2805,6 +2811,7 @@ type mainLinkPlan struct {
 	darwinHiddenGlobals  []string
 
 	emscriptenUseLibcAllocator bool
+	emscriptenOmitBrowserHost  bool
 	directWasmAllocator        bool
 	directWasmAsyncStdout      bool
 	directWasmEmbindArchive    string
@@ -2831,6 +2838,7 @@ type mainLinkPreparation struct {
 	darwinHiddenGlobals  []string
 
 	emscriptenUseLibcAllocator bool
+	emscriptenOmitBrowserHost  bool
 	emscriptenCollectorArchive string
 	emscriptenEmbindArchive    string
 	probeEmbeddedPrintfFloat   bool
@@ -2989,6 +2997,10 @@ func planMainLink(ctx *context, pkg *packages.Package, pkgs []*aPackage) (*mainL
 	darwinSymbols := planDarwinSizeSymbols(ctx, linkedOrder, linkArgs)
 	linkArgs = append(linkArgs, darwinSymbols.linkerArgs...)
 
+	if err := validateEmscriptenWasmFS(ctx, linkedOrder); err != nil {
+		return nil, err
+	}
+
 	return &mainLinkPreparation{
 		linkedOrder:          linkedOrder,
 		archiveInputs:        archiveInputs,
@@ -2998,6 +3010,8 @@ func planMainLink(ctx *context, pkg *packages.Package, pkgs []*aPackage) (*mainL
 		darwinHiddenGlobals:  darwinSymbols.hiddenGlobals,
 
 		emscriptenUseLibcAllocator: ctx.emscriptenDirectMain && !linkRuntime,
+		emscriptenOmitBrowserHost: (ctx.probeEmscriptenScheduler && ctx.emscriptenOmitBrowserFS) ||
+			(ctx.emscriptenDirectMain && !linkRuntime),
 		emscriptenCollectorArchive: collectorArchive,
 		emscriptenEmbindArchive:    embindArchive,
 		probeEmbeddedPrintfFloat:   probeEmbeddedPrintfFloat,
@@ -3123,6 +3137,7 @@ func buildMainLink(ctx *context, pkg *packages.Package, preparation *mainLinkPre
 		darwinHiddenGlobals:  preparation.darwinHiddenGlobals,
 
 		emscriptenUseLibcAllocator: preparation.emscriptenUseLibcAllocator,
+		emscriptenOmitBrowserHost:  preparation.emscriptenOmitBrowserHost,
 		directWasmAllocator:        directWasmAllocator,
 		directWasmEmbindArchive:    preparation.emscriptenEmbindArchive,
 		directWasmAsyncStdout:      ctx.emscriptenAsyncStdout,
@@ -3147,6 +3162,9 @@ func executeMainLink(ctx *context, plan *mainLinkPlan, verbose bool) error {
 	}
 	defer cleanupWasmLinkOutput(linkOutput, driverOut)
 	configureEmscriptenESMHost(ctx, driverOut)
+	if ctx.omitEmscriptenFilesystem && ctx.linkDiagnostics == nil && ctx.shouldPrintCommands(verbose) {
+		fmt.Fprintln(os.Stderr, "llgo: omit Emscripten virtual filesystem (-sFILESYSTEM=0)")
+	}
 	linked := false
 	if plan.embeddedStartupEntry != "" {
 		linked, err = linkCompactEmbeddedEntry(ctx, plan, linkOutput, verbose)

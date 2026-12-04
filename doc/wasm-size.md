@@ -179,6 +179,22 @@ JS implementation symbols are no longer published on `Module`. `EXPORT_ALL`
 controls publication, not reachability; the final pass does not remove these
 explicit runtime APIs.
 
+To opt out of Emscripten's JavaScript virtual filesystem (`Module.FS` / MEMFS)
+in single-worker Emscripten executables and save ~29 KB of generated `.mjs`
+loader code, use `-wasm-fs`:
+
+- `-wasm-fs=full` (default): keeps `Module.FS` exported even when Go's
+  filesystem bridge (`wasm_fs.js`) is omitted.
+- `-wasm-fs=auto`: passes `-sFILESYSTEM=0` and removes `FS` from
+  `EXPORTED_RUNTIME_METHODS` when closed-program analysis proves neither Go
+  `syscall` filesystem operations nor unverified C/foreign filesystem calls are
+  present; retains `Module.FS` otherwise. Other runtime methods (`cwrap`,
+  `allocateUTF8`, `UTF8ToString`, `ENV`) remain available, and cached `.a`
+  package archives are shared across all `-wasm-fs` modes.
+- `-wasm-fs=none`: unconditionally passes `-sFILESYSTEM=0` and removes `FS`
+  (rejecting builds that require Go's `syscall` filesystem bridge or
+  multi-worker browser FS proxying).
+
 ## Toolchain and debugging
 
 Use LLGo Binaryen `llgo-v132.3`, selected through `WASMOPT` or

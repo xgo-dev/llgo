@@ -74,6 +74,34 @@ func TestWasmFinalOptions(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	for _, tc := range []struct {
+		name   string
+		mode   WasmFSMode
+		target crosscompile.Export
+		change func(*Config)
+		bad    bool
+	}{
+		{name: "invalid wasm-fs", mode: "memfs", target: target, bad: true},
+		{name: "full on native", mode: WasmFSFull, target: crosscompile.Export{}, bad: false},
+		{name: "auto on emscripten", mode: WasmFSAuto, target: target, bad: false},
+		{name: "none on emscripten", mode: WasmFSNone, target: target, bad: false},
+		{name: "auto on wasi", mode: WasmFSAuto, target: crosscompile.Export{WasmProfile: crosscompile.WasmProfileW32, WasmProvider: crosscompile.WasmProviderWASI}, bad: true},
+		{name: "none on gojs", mode: WasmFSNone, target: crosscompile.Export{WasmProfile: crosscompile.WasmProfileJ32, WasmProvider: crosscompile.WasmProviderGoJS}, bad: true},
+		{name: "none on workers", mode: WasmFSNone, target: crosscompile.Export{WasmProfile: crosscompile.WasmProfileJ32, WasmProvider: crosscompile.WasmProviderEmscripten, BuildTags: []string{"llgo.wasm.workers"}}, bad: true},
+		{name: "auto on workers", mode: WasmFSAuto, target: crosscompile.Export{WasmProfile: crosscompile.WasmProfileJ32, WasmProvider: crosscompile.WasmProviderEmscripten, BuildTags: []string{"llgo.wasm.workers"}}, bad: false},
+		{name: "none on library", mode: WasmFSNone, target: target, change: func(c *Config) { c.BuildMode = BuildModeCArchive }, bad: true},
+		{name: "auto on gen", mode: WasmFSAuto, target: target, change: func(c *Config) { c.Mode = ModeGen }, bad: true},
+	} {
+		t.Run("wasm-fs/"+tc.name, func(t *testing.T) {
+			c := Config{BuildMode: BuildModeExe, Mode: ModeBuild, DebugArtifactMode: DebugArtifactNone, WasmFS: tc.mode}
+			if tc.change != nil {
+				tc.change(&c)
+			}
+			if err := validateWasmFinalOptions(&c, &tc.target); (err != nil) != tc.bad {
+				t.Fatalf("validateWasmFinalOptions(%q) = %v, wantErr=%v", tc.mode, err, tc.bad)
+			}
+		})
+	}
 	if !slices.Equal(target.LDFLAGS, []string{"-sEXPORT_ALL=1"}) {
 		t.Fatal("validation mutated linker flags")
 	}
@@ -159,6 +187,14 @@ func TestWasmManifestDeterminism(t *testing.T) {
 	second, _ := run()
 	if string(first) != string(second) {
 		t.Fatal("manifest is nondeterministic")
+	}
+	ctx.buildConf.WasmFS = WasmFSAuto
+	if _, got := run(); got.Filesystem != WasmFSFull {
+		t.Fatalf("manifest filesystem = %q, want %q", got.Filesystem, WasmFSFull)
+	}
+	ctx.omitEmscriptenFilesystem = true
+	if _, got := run(); got.Filesystem != WasmFSNone {
+		t.Fatalf("manifest filesystem = %q, want %q", got.Filesystem, WasmFSNone)
 	}
 	if err := os.Remove(filepath.Join(dir, name)); err != nil {
 		t.Fatal(err)

@@ -15,7 +15,10 @@ unobserved. The second case still runs Go startup. For example, specialized
 stdout writes use the host's synchronous or callback-based writer when
 provided. In a browser they stream text to `Module.print`. Callback-based
 hosts can suspend through Asyncify even when the Go scheduler is omitted.
-The loader still exposes the Emscripten `Module.FS` API.
+The loader still exposes the Emscripten `Module.FS` API by default
+(`-wasm-fs=full`). Pass `-wasm-fs=auto` to also omit Emscripten's virtual
+filesystem (`-sFILESYSTEM=0`) on proven filesystem-free single-worker builds, or
+`-wasm-fs=none` to require `-sFILESYSTEM=0` explicitly.
 
 In a browser, Go file operations use the Emscripten runtime thread's `Module.FS`.
 Files, file descriptors, and cwd are shared by Go goroutines on different
