@@ -1,0 +1,8 @@
+-I/Users/ma6174/worktrees/llgo-net/_demo/esp-net-raw/lwip/include
+-I/Users/ma6174/worktrees/llgo-net/_demo/esp-net-raw/lwipport/include
+-I/Users/ma6174/worktrees/llgo-net/_demo/esp-net-raw/lwipport
+-include sys/fcntl.h
+-Wno-unused-but-set-variable
+-Wno-unused-function
+-Wno-unused-variable
+-Wno-address-of-packed-member

@@ -1,4 +1,4 @@
-//go:build baremetal && !llgo.baremetal.cstdio
+//go:build baremetal && !llgo.baremetal.cstdio && !llgo.idf
 
 /*
  * Copyright (c) 2024 The XGo Authors (xgo.dev). All rights reserved.
@@ -30,3 +30,17 @@ const (
 var Stdin FilePtr = Fopen(Str("/dev/stdin"), Str("r"))
 var Stdout FilePtr = Fopen(Str("/dev/stdout"), Str("w"))
 var Stderr FilePtr = Stdout
+
+func init() {
+	// A bare-metal console is a character device nobody waits on. newlib
+	// fully buffers such streams (1 KiB: the line-buffered tty heuristic
+	// needs _fstat/_isatty support the device files don't provide), so a
+	// short line would sit in the buffer until 1 KiB accumulated or the
+	// program exited - logs and crash output must arrive immediately
+	// (measured on real silicon: a 13-byte println only reached the host
+	// once a later 400-byte write flushed the buffer). Unbuffered is what
+	// a serial console means; the cost is at most one extra memcpy per
+	// write.
+	Setbuf(Stdout, nil)
+	Setbuf(Stderr, nil)
+}

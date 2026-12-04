@@ -123,7 +123,11 @@ func semaAcquire(addr *uint32) {
 	}
 }
 
-func semaReleaseNative(addr *uint32) {
+// semaReleaseNative takes handoff for signature parity with the other sema
+// backends; the darwin address/cond designs decide wakeup order internally,
+// so the flag is accepted and ignored here.
+func semaReleaseNative(addr *uint32, handoff bool) {
+	_ = handoff
 	if darwinUseAddressSema() {
 		latomic.AddUint32(addr, 1)
 		psync.WakeUint32(addr)

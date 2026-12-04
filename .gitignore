@@ -11,6 +11,7 @@
 !runtime/internal/clite/ffi/wasm32/libffi.a
 !runtime/internal/clite/ffi/wasm64/libffi.a
 
+llgo
 test.db
 demo.ll
 llgo_autogen*.ll
@@ -63,3 +64,6 @@ go.work*
 *.uf2
 *.img
 *.zip
+
+# session-local benchmarking tool (not part of the repo)
+/perfbench-tool/
