@@ -201,15 +201,15 @@ func (e *TypeAssertionError) Error() string {
 
 func pkgpath(t *_type) string {
 	if u := t.Uncommon(); u != nil {
-		return u.PkgPath_
+		return u.PkgPath()
 	}
 	switch t.Kind() {
 	case abi.Struct:
 		st := (*structtype)(unsafe.Pointer(t))
-		return st.PkgPath_
+		return st.PkgPath()
 	case abi.Interface:
 		it := (*interfacetype)(unsafe.Pointer(t))
-		return it.PkgPath_
+		return it.PkgPath()
 	}
 	return ""
 }

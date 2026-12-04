@@ -49,8 +49,8 @@ type Type struct {
 	// If the KindGCProg bit is set in kind, GCData is a GC program.
 	// Otherwise it is a ptrmask bitmap. See mbitmap.go for details.
 	GCData     *byte
-	Str_       string // string form
-	PtrToThis_ *Type  // type for pointer to this type, may be nil
+	Str_       *byte // encoded string form
+	PtrToThis_ *Type // type for pointer to this type, may be nil
 }
 */
 
@@ -92,6 +92,15 @@ func staticPtrToThis(t types.Type) (types.Type, bool) {
 	}
 	ptr := types.NewPointer(t)
 	return ptr, types.NewMethodSet(ptr).Len() != 0
+}
+
+// abiName encodes an immutable ABI metadata string as a single *byte pointer
+// (nil for empty strings), avoiding a two-word Go string header per slot.
+func (b Builder) abiName(s string) llvm.Value {
+	if s == "" {
+		return llvm.ConstNull(b.Prog.CStr().ll)
+	}
+	return b.Pkg.createGlobalStr(rabi.EncodeName(s))
 }
 
 func (b Builder) abiCommonFields(t types.Type, name string, hasUncommon bool, publicSig *types.Signature, global llvm.Value) []llvm.Value {
@@ -179,8 +188,8 @@ func (b Builder) abiCommonFieldsFor(t, closure types.Type, name string, hasUncom
 	fields = append(fields, equal.impl)
 	// GCData     *byte
 	fields = append(fields, prog.Nil(prog.Pointer(prog.Byte())).impl)
-	// Str_       string
-	fields = append(fields, b.Str(ab.Str(display)).impl)
+	// Str_       *byte
+	fields = append(fields, b.abiName(ab.Str(display)))
 	// PtrToThis_ *Type
 	ptr, static := staticPtrToThis(t)
 	if !static {
@@ -373,7 +382,7 @@ func (b Builder) abiMapBucket(t *types.Map, bucket types.Type) Expr {
 			prog.IntVal(uint64(ab.Kind(bucket)), prog.Byte()).impl,
 			prog.Nil(prog.Type(equalFunc, GoDecl)).impl,
 			prog.Nil(prog.Pointer(prog.Byte())).impl, // GCData, as for other static types
-			b.Str("bucket").impl,
+			b.abiName("bucket"),
 			prog.Nil(prog.AbiTypePtr()).impl,
 		}
 		g.impl.SetInitializer(prog.constStructValue(typ, fields))
@@ -431,12 +440,12 @@ func (b Builder) abiStructFieldOffsets(t *types.Struct) []int64 {
 /*
 type InterfaceType struct {
 	Type
-	PkgPath_ string    // import path
+	PkgPath_ *byte     // encoded import path
 	Methods  []Imethod // sorted by hash
 }
 
 type Imethod struct {
-	Name_ string    // name of method
+	Name_ *byte     // encoded name of method
 	Typ_  *FuncType // .(*FuncType) underneath
 }
 */
@@ -458,7 +467,7 @@ func (b Builder) abiInterfaceImethods(t *types.Interface, name string) llvm.Valu
 			if !token.IsExported(name) {
 				name = abi.FullName(f.Pkg(), name)
 			}
-			values = append(values, b.Str(name).impl)
+			values = append(values, b.abiName(name))
 			ftyp := funcType(prog, f.Type())
 			values = append(values, b.abiType(ftyp).impl)
 			fields[i] = prog.constStructValue(ft, values)
@@ -582,13 +591,13 @@ func (b Builder) abiExtendedFields(t types.Type, name string, global llvm.Value)
 			}
 		}
 		fields = []llvm.Value{
-			b.Str(pkgPath).impl,
+			b.abiName(pkgPath),
 			b.abiStructFields(t, name+"$fields"),
 		}
 	case *types.Interface:
 		name, _ = prog.abi.TypeName(t)
 		fields = []llvm.Value{
-			b.Str(pkg.Path()).impl,
+			b.abiName(pkg.Path()),
 			b.abiInterfaceImethods(t, name+"$imethods"),
 		}
 	case *types.Named:
@@ -709,7 +718,7 @@ func abiUncommonMethodSet(t types.Type) *types.MethodSet {
 
 /*
 type UncommonType struct {
-	PkgPath_ string // import path; empty for built-in types like int, string
+	PkgPath_ *byte  // encoded import path; nil for built-in types like int, string
 	Mcount   uint16 // number of methods
 	Xcount   uint16 // number of exported methods
 	Moff     uint32 // offset from this uncommontype to [mcount]Method
@@ -721,7 +730,7 @@ func (b Builder) abiUncommonType(t types.Type, methods []*types.Selection) llvm.
 	ft := prog.rtType("uncommonType")
 	var fields []llvm.Value
 	_, pkgPath := b.abiUncommonPkg(t)
-	fields = append(fields, b.Str(pkgPath).impl)
+	fields = append(fields, b.abiName(pkgPath))
 	mcount := len(methods)
 	var xcount int
 	for i := 0; i < mcount; i++ {
@@ -738,7 +747,7 @@ func (b Builder) abiUncommonType(t types.Type, methods []*types.Selection) llvm.
 
 /*
 type Method struct {
-	Name_ string    // name of method
+	Name_ *byte     // encoded name of method
 	Mtyp_ *FuncType // method type (without receiver)
 	Ifn_  Text      // fn used in interface call (one-word receiver)
 	Tfn_  Text      // fn used for normal method call
@@ -755,7 +764,7 @@ func (b Builder) abiUncommonMethods(t types.Type, methods []*types.Selection) ll
 		m := methods[i]
 		obj := m.Obj().(*types.Func)
 		fullName := abiMethodName(obj)
-		name := b.Str(fullName).impl
+		name := b.abiName(fullName)
 		ifn, tfn := b.abiMethodFuncs(t, m)
 		var values []llvm.Value
 		values = append(values, name)

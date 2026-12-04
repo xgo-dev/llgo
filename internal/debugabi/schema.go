@@ -28,7 +28,7 @@ import (
 
 const (
 	SchemaVersion        uint8 = 1
-	RuntimeLayoutVersion uint8 = 2
+	RuntimeLayoutVersion uint8 = 3
 	LLGoABIVersion       uint8 = 1
 	RecordVersion        uint8 = 1
 	RecordSize                 = 16

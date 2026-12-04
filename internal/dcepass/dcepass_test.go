@@ -658,3 +658,65 @@ func TestEmitInterfaceUseOverrides(t *testing.T) {
 		})
 	}
 }
+
+func TestEmitStrongTypeOverridesWasm32AlignedMethod(t *testing.T) {
+	const ir = `target datalayout = "e-m:e-p:32:32-i64:64-n32:64-S128"
+target triple = "wasm32-unknown-wasi"
+
+%"github.com/xgo-dev/llgo/runtime/abi.Method" = type { { ptr, i32 }, { ptr, i32 }, { ptr, i32 }, { ptr, i32 }, [0 x i64] }
+
+@drop.name = private constant [5 x i8] c"\04Drop"
+@run.name = private constant [4 x i8] c"\03Run"
+@method.type = external constant i8
+
+@_llgo_main.Task = weak_odr constant { i32, [2 x %"github.com/xgo-dev/llgo/runtime/abi.Method"] } {
+  i32 2,
+  [2 x %"github.com/xgo-dev/llgo/runtime/abi.Method"] [
+    %"github.com/xgo-dev/llgo/runtime/abi.Method" { { ptr, i32 } { ptr @drop.name, i32 0 }, { ptr, i32 } { ptr @method.type, i32 0 }, { ptr, i32 } { ptr @Drop, i32 0 }, { ptr, i32 } { ptr @Run, i32 0 }, [0 x i64] zeroinitializer },
+    %"github.com/xgo-dev/llgo/runtime/abi.Method" { { ptr, i32 } { ptr @run.name, i32 0 }, { ptr, i32 } { ptr @method.type, i32 0 }, { ptr, i32 } { ptr @Run, i32 0 }, { ptr, i32 } { ptr @Run, i32 0 }, [0 x i64] zeroinitializer }
+  ]
+}, align 8
+
+declare void @Drop()
+declare void @Run()
+`
+	srcCtx := llvm.NewContext()
+	defer srcCtx.Dispose()
+	dstCtx := llvm.NewContext()
+	defer dstCtx.Dispose()
+
+	inPath := filepath.Join(t.TempDir(), "in.ll")
+	if err := os.WriteFile(inPath, []byte(ir), 0600); err != nil {
+		t.Fatal(err)
+	}
+	src := parseModule(t, &srcCtx, inPath)
+	defer src.Dispose()
+	dst := dstCtx.NewModule("dst")
+	defer dst.Dispose()
+
+	EmitStrongTypeOverrides(dst, []llvm.Module{src}, map[string][]int{taskTypeName: {1}}, nil, false)
+	if err := llvm.VerifyModule(dst, llvm.ReturnStatusAction); err != nil {
+		t.Fatalf("override invalid: %v\n%s", err, dst.String())
+	}
+	outIR := dst.String()
+	if !strings.Contains(outIR, unreachableMethodName) {
+		t.Fatalf("expected dropped slot to reference %s:\n%s", unreachableMethodName, outIR)
+	}
+	if strings.Contains(outIR, "@Drop") {
+		t.Fatalf("expected @Drop to be removed from override:\n%s", outIR)
+	}
+	if !strings.Contains(outIR, "@Run") {
+		t.Fatalf("expected live @Run to remain in override:\n%s", outIR)
+	}
+	if !strings.Contains(outIR, "private unnamed_addr constant [4 x i8]") {
+		t.Fatalf("expected cloned byte string constant to retain unnamed_addr:\n%s", outIR)
+	}
+	roundTripCtx := llvm.NewContext()
+	defer roundTripCtx.Dispose()
+	outPath := filepath.Join(t.TempDir(), "out.ll")
+	if err := os.WriteFile(outPath, []byte(outIR), 0600); err != nil {
+		t.Fatal(err)
+	}
+	rt := parseModule(t, &roundTripCtx, outPath)
+	rt.Dispose()
+}

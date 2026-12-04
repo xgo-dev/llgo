@@ -644,7 +644,7 @@
       const stringField = fieldByName(runtimeType, spec.string);
       if (!runtimeType || !stringField) return null;
       const stringType = resolveType(module, module.types.get(stringField.type));
-      const name = await this.readGoString(module, stringType, address + BigInt(stringField.offset), stopId, 4096);
+      const name = await this.readABIName(module, stringType, address + BigInt(stringField.offset), stopId, 4096);
       if (name === null) return null;
       const flagField = fieldByName(runtimeType, spec.tflag);
       if (!flagField) return name;
@@ -670,7 +670,7 @@
         const uncommon = resolveType(module, lookupType(module, spec.uncommon_type));
         const pathField = fieldByName(uncommon, spec.package_path);
         if ((flags & BigInt(spec.uncommon_flag)) === 0n || !layout?.size || !pathField) return null;
-        const path = await this.readGoString(module, resolveType(module, module.types.get(pathField.type)),
+        const path = await this.readABIName(module, resolveType(module, module.types.get(pathField.type)),
             address + BigInt(layout.size + pathField.offset), stopId, 4096);
         if (path === null) return null;
         const dot = name.indexOf('.');
@@ -685,6 +685,46 @@
         return lookupType(module, '*' + runtimeTypeName(elementType));
       }
       return lookupType(module, name);
+    }
+
+    async readABIName(module, type, address, stopId, limit) {
+      if (type?.kind === 'pointer') {
+        const ptrSize = Math.max(1, type.size || module.record?.pointer_size || 4);
+        const pointer = await this.readUnsigned(address, ptrSize, stopId);
+        if (pointer === null) return null;
+        if (pointer === 0n) return '';
+        let header = null;
+        try {
+          const buf = await this.languageServices.getWasmLinearMemory(
+              numberAddress(pointer), 10, stopId);
+          header = new Uint8Array(buf);
+        } catch {
+          header = null;
+        }
+        let length = 0n;
+        let shift = 0n;
+        let headerLen = 0n;
+        for (let i = 0; i < 10; i++) {
+          let b;
+          if (header && i < header.length) {
+            b = header[i];
+          } else {
+            const buf = await this.languageServices.getWasmLinearMemory(
+                numberAddress(pointer + BigInt(i)), 1, stopId);
+            b = new Uint8Array(buf)[0];
+          }
+          length |= BigInt(b & 0x7f) << shift;
+          headerLen = BigInt(i + 1);
+          if (b < 0x80) break;
+          if (i === 9) return null;
+          shift += 7n;
+        }
+        if (length > BigInt(limit)) return null;
+        const raw = length === 0n ? new ArrayBuffer(0) : await this.languageServices.getWasmLinearMemory(
+            numberAddress(pointer + headerLen), Number(length), stopId);
+        return new TextDecoder().decode(raw);
+      }
+      return this.readGoString(module, type, address, stopId, limit);
     }
 
     async readGoString(module, type, address, stopId, limit) {
