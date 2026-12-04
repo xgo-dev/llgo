@@ -5,26 +5,15 @@ package runtime
 import (
 	_ "unsafe"
 
-	c "github.com/xgo-dev/llgo/runtime/internal/clite"
-	rt "github.com/xgo-dev/llgo/runtime/internal/runtime"
-	"github.com/xgo-dev/llgo/runtime/internal/runtime/math"
+	llruntime "github.com/xgo-dev/llgo/runtime/internal/runtime"
 )
 
-//go:linkname c_rand C.rand
-func c_rand() c.Int
-
 func fastrand() uint32 {
-	if rt.EmbeddedStartupProof {
-		rt.RequireEmbeddedStartup()
-	}
-	return uint32(c_rand())
+	return llruntime.Fastrand()
 }
 
 func rand() uint64 {
-	n := uint64(fastrand())
-	n += 0xa0761d6478bd642f
-	hi, lo := math.Mul64(n, n^0xe7037ed1a0b428db)
-	return hi ^ lo
+	return llruntime.Fastrand64()
 }
 
 // randn is a fast reduction of rand() to [0, n).
