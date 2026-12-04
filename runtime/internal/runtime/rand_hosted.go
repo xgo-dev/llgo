@@ -15,7 +15,7 @@ const fastrandIncrement = uint64(0xa0761d6478bd642f)
 
 var (
 	randProcessSeed   = newRandProcessSeed()
-	fallbackRandState uint32
+	fallbackRandState uint64
 )
 
 func mixFastrand(state uint64) uint64 {
@@ -31,6 +31,8 @@ func fastrand64G(gp *g) uint64 {
 		mp := gp.m
 		state := mp.randomState
 		if state == 0 {
+			// M IDs are unique within a process. Hash each ID into the
+			// seed so adjacent IDs cannot create shifted copies of a stream.
 			state = mixFastrand(randProcessSeed ^ uint64(mp.id))
 			if state == 0 {
 				state = fastrandIncrement
@@ -40,7 +42,8 @@ func fastrand64G(gp *g) uint64 {
 		mp.randomState = state
 		return mixFastrand(state)
 	}
-	seq := uint64(atomic.Add(&fallbackRandState, uint32(1)) + 1)
+	// The scheduler system stack can run with no current G or M.
+	seq := atomic.Add(&fallbackRandState, uint64(1)) + 1
 	return mixFastrand(randProcessSeed ^ (seq * fastrandIncrement))
 }
 

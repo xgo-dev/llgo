@@ -10,7 +10,7 @@ import (
 
 var randSeedAnchor byte
 
-func newRandProcessSeed() uint64 {
+func fallbackProcessSeed() uint64 {
 	var stackAnchor uintptr
 	seed := uint64(clitetime.Time(nil)) ^ uint64(uintptr(unsafe.Pointer(&stackAnchor))) ^ uint64(uintptr(unsafe.Pointer(&randSeedAnchor)))
 	return mixFastrand(seed + fastrandIncrement)
