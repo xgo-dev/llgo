@@ -33,7 +33,7 @@ case "$(uname -s)" in
 		;;
 	*) echo "unsupported native assembly test host" >&2; exit 1 ;;
 esac
-clang "${cc_flags[@]}" "${lib_dir}/probe.c" -o "${library}"
+"${CLANG:-clang}" "${cc_flags[@]}" "${lib_dir}/probe.c" -o "${library}"
 
 cat >"${app_dir}/go.mod" <<'EOF'
 module example.com/native-shared-library

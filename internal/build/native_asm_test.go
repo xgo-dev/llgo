@@ -21,6 +21,7 @@ import (
 	"github.com/xgo-dev/llgo/internal/packages"
 	llssa "github.com/xgo-dev/llgo/ssa"
 	llvm "github.com/xgo-dev/llvm"
+	extplan9asm "github.com/xgo-dev/plan9asm"
 )
 
 func TestForeignARM64Callback(t *testing.T) {
@@ -106,7 +107,7 @@ func TestForeignARM64SelectionAndErrors(t *testing.T) {
 		{name: "other target", goos: "windows"},
 		{name: "no imports", goos: "darwin", asm: valid},
 		{name: "Go ABI", goos: "darwin", decl: imports, asm: "TEXT ·f(SB), NOSPLIT, $0\nRET\n"},
-		{name: "conflicting import", goos: "darwin", decl: imports + "//go:cgo_import_dynamic imported other\n", asm: valid, want: "conflicting dynamic import", handled: true},
+		{name: "conflicting import", goos: "darwin", decl: imports + "//go:cgo_import_dynamic imported other\n", asm: valid, want: "conflicting dynamic import"},
 		{name: "invalid instruction", goos: "darwin", decl: imports, asm: valid + "NOT_AN_INSTRUCTION\n", want: "unsupported native instruction", handled: true},
 		{name: "undeclared import", goos: "darwin", decl: imports, asm: strings.ReplaceAll(valid, "JMP imported", "JMP undeclared"), want: "undeclared foreign symbol", handled: true},
 		{name: "no native compiler needed", goos: "darwin", decl: imports, asm: valid, handled: true},
@@ -123,15 +124,23 @@ func TestForeignARM64SelectionAndErrors(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			prog := llssa.NewProgram(&llssa.Target{GOOS: "darwin", GOARCH: "arm64"})
-			defer prog.Dispose()
-			ctx := &context{prog: prog, buildConf: &Config{Goos: tc.goos, Goarch: "arm64"}, commands: commandEnv{environ: os.Environ()}}
-			ctx.crossCompile = crosscompile.Export{CC: filepath.Join(t.TempDir(), "missing-clang")}
+			ctx := &context{buildConf: &Config{Goos: tc.goos, Goarch: "arm64"}}
 			pkg := &packages.Package{PkgPath: "probe", Types: types.NewPackage("probe", "p"), Syntax: []*ast.File{file}}
-			apkg := &aPackage{Package: pkg, LPkg: prog.NewPackage("p", "probe")}
-			mod, handled, err := translateForeignNativeAsm(ctx, apkg, pkg, []byte(tc.asm))
-			if !mod.IsNil() {
-				defer mod.Dispose()
+			source := plan9AsmSource{path: "callback.s", source: []byte(tc.asm)}
+			plan, err := planNativeAsmComponents(ctx, pkg, []plan9AsmSource{source})
+			handled := false
+			if err == nil {
+				var opts extplan9asm.NativeOptions
+				opts, handled = plan.files[source.path]
+				if handled {
+					llvmCtx := llvm.NewContext()
+					defer llvmCtx.Dispose()
+					var mod llvm.Module
+					mod, err = extplan9asm.TranslateNativeModule(llvmCtx, source.source, opts)
+					if !mod.IsNil() {
+						defer mod.Dispose()
+					}
+				}
 			}
 			if handled != tc.handled {
 				t.Fatalf("handled=%v, want %v", handled, tc.handled)
@@ -162,7 +171,13 @@ GLOBL ·entry(SB), RODATA, $%d
 DATA ·entry(SB)/8, $callback<>(SB)
 `, size)
 					sfile := filepath.Join(dir, "callback.s")
-					if err := os.WriteFile(sfile, []byte(src), 0600); err != nil {
+					if err := os.WriteFile(sfile, []byte("#include \"implementation.h\"\n"), 0600); err != nil {
+						t.Fatal(err)
+					}
+					if err := os.WriteFile(filepath.Join(dir, "implementation.h"), []byte(src), 0600); err != nil {
+						t.Fatal(err)
+					}
+					if err := os.WriteFile(filepath.Join(dir, "textflag.h"), []byte("#define NOSPLIT 4\n#define RODATA 8\n"), 0600); err != nil {
 						t.Fatal(err)
 					}
 					file, err := parser.ParseFile(token.NewFileSet(), "imports.go", "package p\n//go:cgo_import_dynamic imported strlen\n", parser.ParseComments)
@@ -178,8 +193,20 @@ DATA ·entry(SB)/8, $callback<>(SB)
 					global := llvm.AddGlobal(mod, mod.Context().Int64Type(), "probe.entry")
 					global.SetInitializer(llvm.ConstNull(global.GlobalValueType()))
 					ctx := &context{prog: prog, buildConf: &Config{Goos: target.goos, Goarch: target.goarch, GenLL: true}, commands: commandEnv{environ: os.Environ()}, crossCompile: crosscompile.Export{CC: "clang", CCFLAGS: []string{"--target=" + target.triple}}, plan9asmReady: true, plan9asmMode: plan9asmEnvAll}
-					// No Go assembler or Go object reader is needed.
-					ctx.commands.environ = withEnv(ctx.commands.environ, "GOROOT="+filepath.Join(dir, "missing-goroot"))
+					// No Go assembler or Go object reader is needed. The selected
+					// source SDK needs only its version here: headers are local.
+					goroot := filepath.Join(dir, "source-sdk")
+					if err := os.Mkdir(goroot, 0700); err != nil {
+						t.Fatal(err)
+					}
+					if err := os.WriteFile(filepath.Join(goroot, "VERSION"), []byte("go1.27.2\n"), 0600); err != nil {
+						t.Fatal(err)
+					}
+					ctx.commands.environ = withEnv(ctx.commands.environ, "GOROOT="+goroot)
+					ctx.pkgs = map[*packages.Package]Package{pkg: {Package: pkg}}
+					if sigs, err := plan9asmSigsForPkg(ctx, pkg.PkgPath); err != nil || len(sigs) != 0 {
+						t.Fatalf("native entries acquired Go signatures: %v, %v", sigs, err)
+					}
 					objects, err := compilePkgSFiles(ctx, apkg, pkg, false)
 					for _, object := range objects {
 						defer os.Remove(object)

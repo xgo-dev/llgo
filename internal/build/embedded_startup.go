@@ -30,6 +30,21 @@ func defineEmbeddedStartupMarker(pkg llssa.Package) {
 // entry module selects which guards to disable.
 var embeddedStartupPackages = []string{"errors", "io", "internal/oserror", "syscall", "internal/poll", "strconv", "time", llssa.PkgRuntime}
 
+func hasEmbeddedNativeFlags(commands commandEnv) bool {
+	keys := []string{"LDFLAGS", "CCFLAGS", "CFLAGS"}
+	// The resolved Go environment includes default cgo flags even when
+	// cgo is disabled and no native input can consume those flags.
+	if !cgoDisabled(commands) {
+		keys = append(keys, "CGO_CPPFLAGS", "CGO_CFLAGS", "CGO_CXXFLAGS", "CGO_LDFLAGS")
+	}
+	for _, key := range keys {
+		if os.Getenv(key) != "" || commands.lookup(key) != "" {
+			return true
+		}
+	}
+	return false
+}
+
 func configureEmbeddedStartup(ctx *context, goroot string, inputs *linkPruningInputs, omitted []cl.OptionalInitializer) {
 	conf, stdout := ctx.buildConf, ctx.stdout
 	// The descriptor selector has already rejected opaque native entry
@@ -44,10 +59,8 @@ func configureEmbeddedStartup(ctx *context, goroot string, inputs *linkPruningIn
 	if conf.PCLNMode == PCLNExternal || conf.PCLNLoad.startsAtEntry() {
 		return
 	}
-	for _, key := range []string{"LDFLAGS", "CCFLAGS", "CFLAGS", "CGO_CFLAGS", "CGO_LDFLAGS"} {
-		if os.Getenv(key) != "" || ctx.commands.lookup(key) != "" {
-			return
-		}
+	if hasEmbeddedNativeFlags(ctx.commands) {
+		return
 	}
 	// Treat explicit blank imports as requests to keep initialization.
 	for _, pkg := range ctx.pkgByID {
