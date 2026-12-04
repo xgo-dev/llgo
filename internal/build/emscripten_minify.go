@@ -38,11 +38,14 @@ func shouldMinifyEmscriptenGlue(ctx *context, output string, env commandEnv, arg
 func linkWithOptionalClosure(ctx *context, cmd *clang.Cmd, output string, args []string) error {
 	// Archives carry the original toolchain configuration. Select the JS
 	// optimization here, where the linker has complete Wasm and host glue.
-	if !needsWasmFinalization(ctx.buildConf) {
+	if !needsWasmStagedLink(ctx.buildConf) {
 		return cmd.Link(args...)
 	}
 	ctx.wasmJSMinifier = ""
 	ctx.effectiveLinkArgs = cmd.LinkArguments(args...)
+	if !needsWasmFinalization(ctx.buildConf) {
+		return cmd.Link(args...)
+	}
 	environ := cmd.Env
 	if environ == nil {
 		environ = os.Environ()
