@@ -693,13 +693,26 @@
         const pointer = await this.readUnsigned(address, ptrSize, stopId);
         if (pointer === null) return null;
         if (pointer === 0n) return '';
+        let header = null;
+        try {
+          const buf = await this.languageServices.getWasmLinearMemory(
+              numberAddress(pointer), 10, stopId);
+          header = new Uint8Array(buf);
+        } catch {
+          header = null;
+        }
         let length = 0n;
         let shift = 0n;
         let headerLen = 0n;
         for (let i = 0; i < 10; i++) {
-          const buf = await this.languageServices.getWasmLinearMemory(
-              numberAddress(pointer + BigInt(i)), 1, stopId);
-          const b = new Uint8Array(buf)[0];
+          let b;
+          if (header && i < header.length) {
+            b = header[i];
+          } else {
+            const buf = await this.languageServices.getWasmLinearMemory(
+                numberAddress(pointer + BigInt(i)), 1, stopId);
+            b = new Uint8Array(buf)[0];
+          }
           length |= BigInt(b & 0x7f) << shift;
           headerLen = BigInt(i + 1);
           if (b < 0x80) break;

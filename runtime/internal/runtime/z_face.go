@@ -292,18 +292,19 @@ func newItabSlow(inter *InterfaceType, typ *Type) *Itab {
 	var indexSlots []uint32
 	var indexMask uintptr
 	for i, m := range inter.Methods {
-		imName := m.Name_
+		imPtr := m.Name_
+		imName := m.FullName()
 		var fn abi.Text
 		matched := false
 		if indexSlots != nil {
-			pos := itabMethodHash(m.FullName(), m.Typ_) & indexMask
+			pos := itabMethodHash(imName, m.Typ_) & indexMask
 			for {
 				entry := indexSlots[pos]
 				if entry == 0 {
 					break
 				}
 				cand := &mthds[entry-1]
-				if abi.NameEqual(cand.Name_, imName) && cand.Mtyp_ == m.Typ_ {
+				if (cand.Name_ == imPtr || cand.FullName() == imName) && cand.Mtyp_ == m.Typ_ {
 					fn = cand.Ifn_
 					matched = true
 					break
@@ -313,7 +314,7 @@ func newItabSlow(inter *InterfaceType, typ *Type) *Itab {
 		} else {
 			start := j
 			for ; j < len(mthds); j++ {
-				if abi.NameEqual(mthds[j].Name_, imName) && mthds[j].Mtyp_ == m.Typ_ {
+				if (mthds[j].Name_ == imPtr || mthds[j].FullName() == imName) && mthds[j].Mtyp_ == m.Typ_ {
 					fn = mthds[j].Ifn_
 					matched = true
 					j++
@@ -322,7 +323,7 @@ func newItabSlow(inter *InterfaceType, typ *Type) *Itab {
 			}
 			if !matched {
 				for k := 0; k < start; k++ {
-					if abi.NameEqual(mthds[k].Name_, imName) && mthds[k].Mtyp_ == m.Typ_ {
+					if (mthds[k].Name_ == imPtr || mthds[k].FullName() == imName) && mthds[k].Mtyp_ == m.Typ_ {
 						fn = mthds[k].Ifn_
 						matched = true
 						j = k + 1

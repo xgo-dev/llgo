@@ -1207,6 +1207,36 @@ def _value_from_address(target: lldb.SBTarget, name: str, address: int,
     return value if value and value.IsValid() else None
 
 
+def _read_uvarint_prefix(process: lldb.SBProcess,
+                         address: int) -> Optional[Tuple[int, int]]:
+    error = lldb.SBError()
+    header = process.ReadMemory(address, 10, error)
+    if error.Success() and header is not None:
+        if isinstance(header, str):
+            header = header.encode("latin-1", errors="surrogateescape")
+        header_bytes: Optional[bytes] = bytes(header)
+    else:
+        header_bytes = None
+    length = 0
+    shift = 0
+    for index in range(10):
+        if header_bytes is not None and index < len(header_bytes):
+            byte_val = header_bytes[index]
+        else:
+            err = lldb.SBError()
+            chunk = process.ReadMemory(address + index, 1, err)
+            if not err.Success() or chunk is None:
+                return None
+            if isinstance(chunk, str):
+                chunk = chunk.encode("latin-1", errors="surrogateescape")
+            byte_val = bytes(chunk)[0]
+        length |= (byte_val & 0x7F) << shift
+        if byte_val < 0x80:
+            return length, index + 1
+        shift += 7
+    return None
+
+
 def _read_abi_name(name_value: lldb.SBValue, process: lldb.SBProcess,
                    layout: LLGoRuntimeLayout) -> Optional[str]:
     fields = _string_fields(name_value, layout)
@@ -1226,24 +1256,10 @@ def _read_abi_name(name_value: lldb.SBValue, process: lldb.SBProcess,
             return None
         if ptr_address == 0:
             return ""
-        length = 0
-        shift = 0
-        header_len = 0
-        for index in range(10):
-            error = lldb.SBError()
-            chunk = process.ReadMemory(ptr_address + index, 1, error)
-            if not error.Success() or chunk is None:
-                return None
-            if isinstance(chunk, str):
-                chunk = chunk.encode("latin-1", errors="surrogateescape")
-            byte_val = bytes(chunk)[0]
-            length |= (byte_val & 0x7F) << shift
-            header_len = index + 1
-            if byte_val < 0x80:
-                break
-            if index == 9:
-                return None
-            shift += 7
+        parsed = _read_uvarint_prefix(process, ptr_address)
+        if parsed is None:
+            return None
+        length, header_len = parsed
         if length < 0 or length > LLGO_MAX_TYPE_NAME_BYTES:
             return None
         data_address = ptr_address + header_len

@@ -87,7 +87,7 @@ func TestGDBIntegration(t *testing.T) {
 	output := integrationRunGDB(t, gdbPath, fixtureDir, args...)
 	for _, expected := range []string{
 		"LLGO_CASE=runtime",
-		"LLGo debugger schema v1 (runtime layout v2)",
+		"LLGo debugger schema v1 (runtime layout v3)",
 		`= "hello"`,
 		`= "a\000b"`,
 		"len=2 cap=4 = {7, 8}",

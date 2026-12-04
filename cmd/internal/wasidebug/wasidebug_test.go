@@ -53,7 +53,7 @@ func sessionFixture(t *testing.T) *browserdebug.Bundle {
 	return &browserdebug.Bundle{SymbolsPath: path, Index: browserdebug.Index{
 		Contract: "llgo.browser.debug", Version: browserdebug.IndexVersion, BuildID: hex.EncodeToString(id),
 		Sources: []browserdebug.Source{}, Types: []browserdebug.Type{}, Variables: []browserdebug.Variable{},
-		Record: browserdebug.Record{RecordVersion: 1, SchemaVersion: 1, RuntimeLayoutVersion: 2,
+		Record: browserdebug.Record{RecordVersion: 1, SchemaVersion: 1, RuntimeLayoutVersion: 3,
 			LLGoABIVersion: 1, PointerSize: 4, ByteOrder: debugabi.ByteOrderLittle},
 	}}
 }

@@ -36,6 +36,10 @@ func TestEncodeDecodeName(t *testing.T) {
 	if !NameEqual(nil, nil) {
 		t.Fatal("NameEqual(nil, nil) = false")
 	}
+	zeroLen := byte(0)
+	if !NameEqual(nil, &zeroLen) || !NameEqual(&zeroLen, nil) {
+		t.Fatal("NameEqual(nil, zero-length encoding) = false")
+	}
 	// Verify compact struct sizes relative to pointer size.
 	ptrSize := unsafe.Sizeof((*byte)(nil))
 	if got, want := unsafe.Sizeof(Method{}), 4*ptrSize; got != want {

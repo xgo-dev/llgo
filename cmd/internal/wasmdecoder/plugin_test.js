@@ -29,7 +29,7 @@ function moduleBytes({marker = true, id = [1, 2, 3, 4], pointerSize = 4} = {}) {
   if (marker) {
     result.push(...custom('llgo.debugger', [
       0x4c, 0x4c, 0x47, 0x4f, 0x44, 0x42, 0x47, 0,
-      1, 1, 2, 1, 0, pointerSize, 1, 0,
+      1, 1, 3, 1, 0, pointerSize, 1, 0,
     ]));
   }
   result.push(...custom('build_id', [...uleb(id.length), ...id]));
@@ -40,7 +40,7 @@ function fixtureIndex() {
   return {
     contract: 'llgo.browser.debug', version: 1, build_id: '01020304', artifact: 'embedded',
     record: {
-      record_version: 1, schema_version: 1, runtime_layout_version: 2,
+      record_version: 1, schema_version: 1, runtime_layout_version: 3,
       llgo_abi_version: 1, pointer_size: 4, byte_order: 1,
     },
     sources: [{id: 'source', path: '/src/main.go', url: '/__llgo/source/source', local: true}],
@@ -57,8 +57,8 @@ function fixtureIndex() {
 }
 
 const schema = {
-  schema_version: 1, runtime_layout_version: 2, llgo_abi_version: 1,
-  runtime_layouts: {'2': {
+  schema_version: 1, runtime_layout_version: 3, llgo_abi_version: 1,
+  runtime_layouts: {'3': {
     string: {type_name: 'string', data: 'data', length: 'len'},
     slice: {type_pattern: '^\\[\\].+', data: 'data', length: 'len', capacity: 'cap'},
   }},
@@ -571,7 +571,7 @@ test(`compact *byte ABI names decode single- and multi-byte varints (${width} by
   const plugin = new LLGoLanguageExtensionPlugin({
     getWasmLinearMemory: async (offset, length) => memory.slice(offset, offset + length).buffer,
   });
-  const module = {record: {pointer_size: width}, layout: debuggerSchema.runtime_layouts['2'],
+  const module = {record: {pointer_size: width}, layout: debuggerSchema.runtime_layouts['3'],
     types: new Map(types.map(type => [type.id, type])), typesByName: new Map(types.map(type => [type.name, type]))};
   assert.equal(await plugin.runtimeTypeName(module, 256n, 'stop'), 'pkg.Record');
   assert.equal((await plugin.interfaceValueType(module, 256n, 'pkg.Record', 'stop')).id, 'actual');

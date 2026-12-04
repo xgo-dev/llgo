@@ -3,7 +3,8 @@ package abi
 import "unsafe"
 
 // EncodeName encodes an immutable ABI metadata string with a leading uvarint
-// byte length. An empty string encodes to "" (represented by a nil *byte).
+// byte length. An empty name encodes to the empty string; NewName and the
+// compiler represent it as a nil *byte.
 // Both the compiler and dynamic reflection constructors use this format so ABI
 // descriptors store a single *byte instead of a two-word Go string header.
 func EncodeName(s string) string {
@@ -33,12 +34,17 @@ func DecodeName(p *byte) string {
 }
 
 // NameEqual reports whether two encoded ABI names have identical contents.
+// Empty names are canonically nil, and a non-nil zero-length encoding compares
+// equal to nil for consistency with DecodeName.
 func NameEqual(a, b *byte) bool {
 	if a == b {
 		return true
 	}
-	if a == nil || b == nil {
-		return false
+	if a == nil {
+		return DecodeName(b) == ""
+	}
+	if b == nil {
+		return DecodeName(a) == ""
 	}
 	return DecodeName(a) == DecodeName(b)
 }

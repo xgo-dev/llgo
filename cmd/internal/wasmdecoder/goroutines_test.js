@@ -47,7 +47,7 @@ function fixture(pointerSize) {
   text(552, 'main.wait'); text(568, '/src/main.go'); u64(584, 20);
   const module = {
     rawModuleId: 'module', record: {pointer_size: pointerSize}, types,
-    layout: schema.runtime_layouts['2'],
+    layout: schema.runtime_layouts['3'],
     index: {variables: [{name: 'wasmDebuggerRegistry', scope: 'GLOBAL', type: 'registry',
       locations: [{expression: pointerSize === 4 ? '0340000000' : '034000000000000000'}]}]},
   };

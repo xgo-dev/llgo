@@ -61,7 +61,7 @@ def session(backend, debugger, artifact, target, server_flags=(), detach=False):
             commands.append("detach")
         for command in commands:
             args += ["-ex", command]
-        expected = ['LLGo debugger schema v1 (runtime layout v2)', '= "embedded"',
+        expected = ['LLGo debugger schema v1 (runtime layout v3)', '= "embedded"',
                     "LLGO_SEED=7", "LLGO_PAIR=7,8", "LLGO_VALUES=9,10,11",
                     "LLGO_TEXT_LEN=8", "LLGO_RESULT=33", "LLGO_SINK=33"]
     elif backend == "lldb":
