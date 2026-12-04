@@ -17,22 +17,41 @@ type Graph struct {
 type Node struct {
 	Func       llvm.Value
 	In, Out    []*Edge
-	Unresolved []llvm.Value // Call sites whose target has not been resolved.
+	Unresolved []*Edge // Alternatives whose callee is unknown.
 }
 
-// Edge connects a call site in Caller to its known Callee.
+// Branch identifies one input of a phi or select. A direct call has no Merge.
+type Branch struct {
+	Merge llvm.Value
+	Index int
+}
+
+// An indirect call can have several edges at the same Site. For example,
+// select %cond, @f, %arg has a known first edge and an unresolved second edge.
 type Edge struct {
 	Caller *Node
 	Site   llvm.Value
 	Callee *Node
+	Branch Branch
 }
 
-// AddEdge records a known target in both directions. For example, resolving
-// call %fn to worker also removes the site from caller.Unresolved.
+// AddEdge records a known target. If the whole site's target is resolved later
+// (e.g. a startup wrapper), its pending alternatives keep their branch numbers.
 func (g *Graph) AddEdge(caller *Node, site llvm.Value, callee *Node) {
 	if g.Nodes[site.CalledValue()] == nil {
-		if i := slices.Index(caller.Unresolved, site); i >= 0 {
-			caller.Unresolved = slices.Delete(caller.Unresolved, i, i+1)
+		resolved := false
+		caller.Unresolved = slices.DeleteFunc(caller.Unresolved, func(edge *Edge) bool {
+			if edge.Site != site {
+				return false
+			}
+			edge.Callee = callee
+			caller.Out = append(caller.Out, edge)
+			callee.In = append(callee.In, edge)
+			resolved = true
+			return true
+		})
+		if resolved {
+			return
 		}
 	}
 	edge := &Edge{Caller: caller, Site: site, Callee: callee}
@@ -45,15 +64,13 @@ func (g *Graph) AddEdge(caller *Node, site llvm.Value, callee *Node) {
 func Build(mods []llvm.Module) *Graph {
 	g := &Graph{Nodes: make(map[llvm.Value]*Node)}
 	symbols := make(map[string]*Node)
-	var bodies []llvm.Value
+	var functions []llvm.Value
 	for _, mod := range mods {
 		for fn := mod.FirstFunction(); !fn.IsNil(); fn = llvm.NextFunction(fn) {
 			if g.Nodes[fn] != nil {
 				continue
 			}
-			if !fn.IsDeclaration() {
-				bodies = append(bodies, fn)
-			}
+			functions = append(functions, fn)
 			name, linkage := fn.Name(), fn.Linkage()
 			if name == "" || linkage == llvm.PrivateLinkage || linkage == llvm.InternalLinkage {
 				g.Nodes[fn] = &Node{Func: fn}
@@ -69,21 +86,32 @@ func Build(mods []llvm.Module) *Graph {
 			g.Nodes[fn] = node
 		}
 	}
-	for _, fn := range bodies {
+	sites := make(map[llvm.Use]*Edge)
+	for _, fn := range functions {
+		if fn.IsDeclaration() {
+			continue
+		}
 		caller := g.Nodes[fn]
 		for block := fn.FirstBasicBlock(); !block.IsNil(); block = llvm.NextBasicBlock(block) {
 			for site := block.FirstInstruction(); !site.IsNil(); site = llvm.NextInstruction(site) {
 				switch site.InstructionOpcode() {
 				case llvm.Call, llvm.Invoke, llvm.CallBr:
-					callee := g.Nodes[site.CalledValue()]
-					if callee == nil {
-						caller.Unresolved = append(caller.Unresolved, site)
+					code := site.CalledValue()
+					if callee := g.Nodes[code]; callee != nil {
+						g.AddEdge(caller, site, callee)
 						continue
 					}
-					g.AddEdge(caller, site, callee)
+					edge := &Edge{Caller: caller, Site: site}
+					caller.Unresolved = append(caller.Unresolved, edge)
+					if code.IsAInlineAsm().IsNil() {
+						sites[site.OperandUse(site.OperandsCount()-1)] = edge
+					}
 				}
 			}
 		}
+	}
+	if len(sites) != 0 {
+		g.resolveIndirectCalls(functions, sites)
 	}
 	return g
 }

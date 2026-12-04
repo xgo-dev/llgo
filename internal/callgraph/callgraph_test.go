@@ -38,7 +38,7 @@ func TestBuild(t *testing.T) {
 			graph := callgraph.Build([]llvm.Module{mod})
 			var edges []string
 			functions := 0
-			seen := make(map[llvm.Value]bool)
+			seen := make(map[callgraph.Edge]bool)
 			for fn := mod.FirstFunction(); !fn.IsNil(); fn = llvm.NextFunction(fn) {
 				functions++
 				node := graph.Nodes[fn]
@@ -50,23 +50,32 @@ func TestBuild(t *testing.T) {
 						t.Fatalf("inconsistent incoming edge for %s", fn.Name())
 					}
 				}
-				for _, edge := range node.Out {
-					site := edge.Site
-					if seen[site] || site.InstructionParent().Parent() != fn || site.CalledValue() != edge.Callee.Func {
-						t.Fatalf("incorrect or duplicate call site: %s", site.String())
+				for _, list := range [][]*callgraph.Edge{node.Out, node.Unresolved} {
+					for _, edge := range list {
+						site := edge.Site
+						if seen[*edge] || edge.Caller != node || site.InstructionParent().Parent() != fn {
+							t.Fatalf("incorrect or duplicate edge: %s", site.String())
+						}
+						seen[*edge] = true
+						target := "?"
+						if edge.Callee != nil {
+							if !slices.Contains(node.Out, edge) || !slices.Contains(edge.Callee.In, edge) {
+								t.Fatalf("inconsistent outgoing edge: %s", site.String())
+							}
+							target = edge.Callee.Func.Name()
+							if called := site.CalledValue(); called.IsAFunction().IsNil() {
+								target = fmt.Sprintf("%%%s -> %s", called.Name(), target)
+							} else if called != edge.Callee.Func {
+								t.Fatalf("incorrect direct target: %s", site.String())
+							}
+						} else if !slices.Contains(node.Unresolved, edge) || !site.CalledValue().IsAFunction().IsNil() {
+							t.Fatalf("incorrect unresolved edge: %s", site.String())
+						}
+						if b := edge.Branch; !b.Merge.IsNil() {
+							target += fmt.Sprintf(" [%%%s.%d]", b.Merge.Name(), b.Index)
+						}
+						edges = append(edges, fn.Name()+" -> "+target)
 					}
-					if edge.Caller != node || !slices.Contains(edge.Callee.In, edge) {
-						t.Fatalf("inconsistent outgoing edge for %s", fn.Name())
-					}
-					seen[site] = true
-					edges = append(edges, fmt.Sprintf("%s -> %s", fn.Name(), edge.Callee.Func.Name()))
-				}
-				for _, site := range node.Unresolved {
-					if seen[site] || site.InstructionParent().Parent() != fn || !site.CalledValue().IsAFunction().IsNil() {
-						t.Fatalf("incorrect or duplicate unresolved site: %s", site.String())
-					}
-					seen[site] = true
-					edges = append(edges, fn.Name()+" -> ?")
 				}
 			}
 			if len(graph.Nodes) != functions {

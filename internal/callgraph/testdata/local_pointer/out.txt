@@ -1,0 +1,20 @@
+branch -> ?
+copies -> %fn -> first
+escaped -> ?
+escaped -> clobber
+local -> %again -> second
+local -> %fn -> first
+loop -> %next -> first [%next.0]
+loop -> %next -> first [%next.1]
+loop_conflict -> ?
+operand_uses -> %maybe -> first [%maybe.0]
+operand_uses -> ?
+operand_uses -> ? [%maybe.1]
+same -> %fn -> first
+ssa_merge -> %fn -> first [%fn.0]
+ssa_merge -> %fn -> first [%fn.1]
+ssa_merge -> %maybe -> first [%maybe.0]
+ssa_merge -> ? [%maybe.1]
+ssa_merge -> clobber
+uninitialized_path -> ?
+unknown_path -> ?

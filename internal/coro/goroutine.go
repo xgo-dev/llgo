@@ -42,8 +42,8 @@ func goroutineRoots(g *callgraph.Graph) []*callgraph.Node {
 		if node.Func != fn {
 			continue
 		}
-		node.Unresolved = slices.DeleteFunc(node.Unresolved, func(site llvm.Value) bool {
-			return !closureCodeInput(site).IsNil()
+		node.Unresolved = slices.DeleteFunc(node.Unresolved, func(edge *callgraph.Edge) bool {
+			return !closureCodeInput(edge.Site).IsNil()
 		})
 	}
 	var roots []*callgraph.Node
@@ -63,7 +63,8 @@ func goroutineRoots(g *callgraph.Graph) []*callgraph.Node {
 		if entryFn.IsDeclaration() || !entryFn.FirstUse().NextUse().IsNil() {
 			continue
 		}
-		for _, call := range slices.Clone(entry.Unresolved) {
+		for _, edge := range slices.Clone(entry.Unresolved) {
+			call := edge.Site
 			if call.InstructionParent().Parent() != entryFn {
 				continue
 			}

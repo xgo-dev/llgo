@@ -1,0 +1,55 @@
+declare void @work()
+declare void @other()
+declare void @register(ptr)
+
+define internal void @sink(ptr %f) {
+  call void %f()
+  ret void
+}
+
+define internal void @relay(i1 %again, ptr %f) {
+  call void @sink(ptr %f)
+  br i1 %again, label %repeat, label %done
+repeat:
+  call void @relay(i1 false, ptr %f)
+  br label %done
+done:
+  ret void
+}
+
+define void @visible(ptr %f) {
+  call void %f()
+  ret void
+}
+
+define internal void @escaped(ptr %f) {
+  call void %f()
+  ret void
+}
+
+define private void @selected(ptr %f) {
+  call void %f()
+  ret void
+}
+
+define internal void @nullable(ptr %f) {
+  call void %f()
+  ret void
+}
+
+define void @one(i1 %cond) {
+  call void @relay(i1 true, ptr @work)
+  call void @visible(ptr @work)
+  call void @register(ptr @escaped)
+  call void @escaped(ptr @work)
+  %choice = select i1 %cond, ptr @work, ptr @work
+  call void @selected(ptr %choice)
+  call void @nullable(ptr @work)
+  call void @nullable(ptr null)
+  ret void
+}
+
+define void @two() {
+  call void @relay(i1 false, ptr @other)
+  ret void
+}

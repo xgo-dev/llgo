@@ -1,0 +1,19 @@
+declare void @first()
+declare void @second()
+
+define void @branches(i1 %cond, ptr %other) {
+entry:
+  %same = select i1 %cond, ptr @first, ptr @first
+  call void %same()
+  %mixed = select i1 %cond, ptr %same, ptr %other
+  call void %mixed()
+  call void %other(ptr %mixed)
+  br label %loop
+loop:
+  %fn = phi ptr [ @second, %entry ], [ %next, %loop ]
+  %next = select i1 %cond, ptr %fn, ptr @first
+  call void %fn()
+  br i1 %cond, label %loop, label %done
+done:
+  ret void
+}
