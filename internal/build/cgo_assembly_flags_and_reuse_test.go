@@ -549,6 +549,67 @@ func main() {
 	}
 }
 
+func TestCgoAssemblyRelativeIncludeMatchesGo(t *testing.T) {
+	if (runtime.GOOS != "darwin" && runtime.GOOS != "linux") ||
+		(runtime.GOARCH != "arm64" && runtime.GOARCH != "amd64") {
+		t.Skip("native cgo assembly fixture targets darwin/linux arm64/amd64")
+	}
+	if _, err := exec.LookPath("clang"); err != nil {
+		t.Skip("clang not found")
+	}
+
+	dir := t.TempDir()
+	for _, subdir := range []string{"headers", "sub/headers", "header files", "sub/header files"} {
+		if err := os.MkdirAll(filepath.Join(dir, subdir), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	assemblyLanguageTestWrite(t, dir, "go.mod", "module example.com/cgoincludes\n\ngo 1.24\n")
+	assemblyLanguageTestWrite(t, dir, "main.go", `package main
+import "example.com/cgoincludes/sub"
+func main() { println(sub.Read()) }
+`)
+	assemblyLanguageTestWrite(t, dir, "headers/pick.h", "#define TEST_CONST 93\n")
+	assemblyLanguageTestWrite(t, dir, "sub/headers/pick.h", "#define TEST_CONST 17\n")
+	assemblyLanguageTestWrite(t, dir, "header files/pick.h", "#define TEST_CONST 93\n")
+	assemblyLanguageTestWrite(t, dir, "sub/header files/pick.h", "#define TEST_CONST 17\n")
+	assemblyLanguageTestWrite(t, dir, "sub/const_asm.S", "#include <pick.h>\n"+cgoConstTestAssembly())
+	t.Setenv("GOWORK", "off")
+	t.Setenv("CGO_ENABLED", "1")
+	for _, key := range []string{"CGO_CPPFLAGS", "CGO_CFLAGS", "CGO_CXXFLAGS", "CGO_LDFLAGS"} {
+		t.Setenv(key, "")
+	}
+	t.Chdir(dir)
+
+	for _, flags := range []string{"-Iheaders", "-I headers", `-I"header files"`, `-I "header files"`} {
+		t.Run(flags, func(t *testing.T) {
+			assemblyLanguageTestWrite(t, dir, "sub/read.go", fmt.Sprintf(`package sub
+/*
+#cgo CPPFLAGS: %s
+extern int asm_const(void);
+*/
+import "C"
+func Read() int { return int(C.asm_const()) }
+`, flags))
+			ref := exec.Command("go", "run", ".")
+			if out, err := ref.CombinedOutput(); err != nil || strings.TrimSpace(string(out)) != "17" {
+				t.Fatalf("Go run = %q, %v; want 17", out, err)
+			}
+
+			outBin := filepath.Join(t.TempDir(), "includes")
+			if _, err := Do([]string{"."}, &Config{
+				Mode: ModeBuild, OutFile: outBin, Goos: runtime.GOOS, Goarch: runtime.GOARCH,
+			}); err != nil {
+				t.Fatal(err)
+			}
+			out, err := exec.Command(outBin).CombinedOutput()
+			if err != nil || strings.TrimSpace(string(out)) != "17" {
+				t.Fatalf("LLGo result = %q, %v; want 17", out, err)
+			}
+		})
+	}
+}
+
 func TestPureGoAndDisabledCgoIgnoreCgoEnvFlags(t *testing.T) {
 	t.Run("PureGoPackageWithCGO_LDFLAGS", func(t *testing.T) {
 		ctx, pkg := assemblyLanguageTestFixture(t, "example.com/purego", false, false)

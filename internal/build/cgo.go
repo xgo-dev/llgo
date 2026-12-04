@@ -31,6 +31,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"unicode"
 
 	"github.com/xgo-dev/llgo/internal/buildtags"
 	llclang "github.com/xgo-dev/llgo/internal/clang"
@@ -694,17 +695,17 @@ func parseCgoDeclWithCommandEnv(commands commandEnv, buildCtx *build.Context, so
 		return nil, nil
 	}
 
-	// Expand after splitting so spaces in the path stay within the argument.
-	splitFlags := func() []string {
-		flags := safesplit.SplitPkgConfigFlags(arg)
-		if sourceDir != "" {
-			for i := range flags {
-				flags[i] = strings.ReplaceAll(flags[i], "${SRCDIR}", sourceDir)
-			}
-		}
-		return flags
-	}
+	parsed := cgoDecl{tag: tag}
+	var dst *[]string
 	switch flag {
+	case "CPPFLAGS":
+		dst = &parsed.cppflags
+	case "CFLAGS":
+		dst = &parsed.cflags
+	case "CXXFLAGS":
+		dst = &parsed.cxxflags
+	case "LDFLAGS":
+		dst = &parsed.ldflags
 	case "pkg-config":
 		if sourceDir != "" {
 			arg = strings.ReplaceAll(arg, "${SRCDIR}", sourceDir)
@@ -729,28 +730,82 @@ func parseCgoDeclWithCommandEnv(commands commandEnv, buildCtx *build.Context, so
 			cppflags: safesplit.SplitPkgConfigFlags(string(cflags)),
 			ldflags:  safesplit.SplitPkgConfigFlags(string(ldflags)),
 		})
-	case "CPPFLAGS":
-		cgoDecls = append(cgoDecls, cgoDecl{
-			tag:      tag,
-			cppflags: splitFlags(),
-		})
-	case "CFLAGS":
-		cgoDecls = append(cgoDecls, cgoDecl{
-			tag:    tag,
-			cflags: splitFlags(),
-		})
-	case "CXXFLAGS":
-		cgoDecls = append(cgoDecls, cgoDecl{
-			tag:      tag,
-			cxxflags: splitFlags(),
-		})
-	case "LDFLAGS":
-		cgoDecls = append(cgoDecls, cgoDecl{
-			tag:     tag,
-			ldflags: splitFlags(),
-		})
+		return
 	default:
-		err = fmt.Errorf("unsupported cgo flag type: %s", flag)
+		return nil, fmt.Errorf("unsupported cgo flag type: %s", flag)
 	}
-	return
+	flags, err := splitCgoDirectiveArgs(arg)
+	if err != nil {
+		return nil, fmt.Errorf("parse #cgo %s: %w", flag, err)
+	}
+	if sourceDir != "" {
+		// Match go/build: -I and -L in a directive are relative to
+		// its source package. Expand after splitting to preserve spaces.
+		nextPath := false
+		for i, arg := range flags {
+			arg = strings.ReplaceAll(arg, "${SRCDIR}", sourceDir)
+			flags[i] = arg
+			switch {
+			case nextPath:
+				if !filepath.IsAbs(arg) {
+					flags[i] = filepath.ToSlash(filepath.Join(sourceDir, arg))
+				}
+				nextPath = false
+			case arg == "-I" || arg == "-L":
+				nextPath = true
+			case strings.HasPrefix(arg, "-I") || strings.HasPrefix(arg, "-L"):
+				if !filepath.IsAbs(arg[2:]) {
+					flags[i] = arg[:2] + filepath.ToSlash(filepath.Join(sourceDir, arg[2:]))
+				}
+			}
+		}
+	}
+
+	*dst = flags
+	return []cgoDecl{parsed}, nil
+}
+
+// splitCgoDirectiveArgs follows go/build's quoting rules for #cgo directives.
+// Quoted segments and backslash escapes can appear anywhere in an argument.
+func splitCgoDirectiveArgs(s string) ([]string, error) {
+	var args []string
+	var field strings.Builder
+	var quote rune
+	escaped, started := false, false
+	for _, ch := range s {
+		switch {
+		case escaped:
+			field.WriteRune(ch)
+			escaped = false
+		case ch == '\\':
+			escaped, started = true, true
+		case quote != 0:
+			if ch == quote {
+				quote = 0
+			} else {
+				field.WriteRune(ch)
+			}
+		case ch == '"' || ch == '\'':
+			quote, started = ch, true
+		case unicode.IsSpace(ch):
+			if started {
+				args = append(args, field.String())
+				field.Reset()
+				started = false
+			}
+		default:
+			field.WriteRune(ch)
+			started = true
+		}
+	}
+	if quote != 0 {
+		return nil, fmt.Errorf("unclosed quote")
+	}
+	if escaped {
+		return nil, fmt.Errorf("unfinished escape")
+	}
+	if started {
+		args = append(args, field.String())
+	}
+	return args, nil
 }

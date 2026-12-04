@@ -1,6 +1,7 @@
 package build
 
 import (
+	"fmt"
 	"go/ast"
 	"go/build"
 	"go/parser"
@@ -10,6 +11,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"runtime"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -108,6 +110,8 @@ func TestParseCgoDeclWithCommandEnvBranches(t *testing.T) {
 			line: "#cgo darwin LDFLAGS: -framework CoreFoundation -lz",
 			want: []cgoDecl{{tag: "darwin", ldflags: []string{"-framework", "CoreFoundation", "-lz"}}},
 		},
+		{name: "unclosed quote", line: "#cgo CFLAGS: -I\"headers", wantErr: "unclosed quote"},
+		{name: "unfinished escape", line: "#cgo CFLAGS: -Iheaders\\", wantErr: "unfinished escape"},
 		{name: "missing colon", line: "#cgo CFLAGS -I/missing", wantErr: "invalid cgo format"},
 		{name: "missing directive", line: "CFLAGS: -I/missing", wantErr: "invalid cgo directive"},
 		{name: "unsupported flag", line: "#cgo FOOFLAGS: -unsupported", wantErr: "unsupported cgo flag type"},
@@ -287,6 +291,22 @@ func TestParseCgoPreambleExpandsSourceDir(t *testing.T) {
 	}
 	if preamble.sourceDir != sourceDir || !strings.HasPrefix(preamble.src, "#line 21 \"logical/path.go\"\n") || !reflect.DeepEqual(decls, want) {
 		t.Fatalf("preamble = %#v, directives = %#v, want %#v", preamble, decls, want)
+	}
+}
+
+func TestParseCgoPreambleMakesDirectivePathsAbsolute(t *testing.T) {
+	sourceDir := filepath.Join(t.TempDir(), "package with spaces")
+	absolute := filepath.ToSlash(t.TempDir())
+	pos := token.Position{Filename: "logical/path.go", Line: 21}
+	_, decls, err := parseCgoPreambleWithCommandEnv(commandEnv{}, nil, pos, sourceDir,
+		fmt.Sprintf("#cgo CPPFLAGS: -Iheaders -I %s -DTEST=1\n#cgo LDFLAGS: -L libs -Llib2 -L %s", strconv.Quote(absolute), strconv.Quote(absolute)))
+	dir := filepath.ToSlash(sourceDir)
+	want := []cgoDecl{
+		{cppflags: []string{"-I" + dir + "/headers", "-I", absolute, "-DTEST=1"}},
+		{ldflags: []string{"-L", dir + "/libs", "-L" + dir + "/lib2", "-L", absolute}},
+	}
+	if err != nil || !reflect.DeepEqual(decls, want) {
+		t.Fatalf("directives = %#v, %v; want %#v", decls, err, want)
 	}
 }
 
