@@ -32,10 +32,30 @@ func widthOnly(x, y archsimd.Uint64x8) archsimd.Uint64x8 {
 	return y
 }
 
+//go:noinline
+func combined(out, a, b *[8]uint64) {
+	if archsimd.X86.AVX512() && archsimd.X86.AVX512VPCLMULQDQ() {
+		x, y := archsimd.LoadUint64x8Array(a), archsimd.LoadUint64x8Array(b)
+		x.CarrylessMultiplyEven(y).StoreArray(out)
+	}
+}
+
+//go:noinline
+func mixed(out, a, b *[8]uint64, f *[4]float32) {
+	if archsimd.X86.FMA() {
+		v := archsimd.LoadFloat32x4Array(f)
+		v.MulAdd(v, v).StoreArray(f)
+	}
+	if archsimd.X86.AVX512VPCLMULQDQ() {
+		x, y := archsimd.LoadUint64x8Array(a), archsimd.LoadUint64x8Array(b)
+		x.CarrylessMultiplyOddEven(y).StoreArray(out)
+	}
+}
+
 func main() {}
 `)
 	// Even v4 guarantees the register width but not VPCLMULQDQ.
-	for _, baseline := range []string{"v1", "v4"} {
+	for _, baseline := range []string{"v1", "v3", "v4"} {
 		t.Run(baseline, func(t *testing.T) {
 			conf := NewDefaultConf(ModeGen)
 			conf.Goos, conf.Goarch, conf.GOAMD64, conf.GOEXPERIMENT = "linux", "amd64", baseline, "simd"
@@ -52,7 +72,22 @@ func main() {}
 			if fn := mod.NamedFunction(fast); fn.IsNil() || fn.IsDeclaration() {
 				t.Fatal("missing guarded VPCLMULQDQ specialization")
 			}
+			const intrinsic = "llvm.x86.pclmulqdq.512"
+			const suffix = ".__llgo_fmv_guard_avx512vpclmulqdq"
+			combined := mod.NamedFunction("main.combined" + suffix)
+			assertDirectSIMDCall(t, combined, intrinsic)
+			if baseline != "v4" {
+				assertDirectSIMDCall(t, combined, "simd/archsimd.X86Features.AVX512")
+			}
+			product := "main.mixed" + suffix
+			if baseline == "v1" {
+				product = assertMixedCarrylessOutline(t, mod, mod.NamedFunction(intrinsic))
+			}
 			simdCodegenVariants(t, []string{"O0", "O2"}, pkgs, func(t *testing.T, m llvm.Module, asm string) {
+				mixed, _, _ := strings.Cut(simdInstructionAssembly(t, asm, product), "\n.Lfunc_end")
+				if !strings.Contains(mixed, "\tvpclmulqdq\t$1,") || !strings.Contains(mixed, "%zmm") {
+					t.Errorf("expected a ZMM VPCLMULQDQ with selector 1 in %s", product)
+				}
 				code, _, _ := strings.Cut(simdInstructionAssembly(t, asm, fast), "\n.Lfunc_end")
 				if n := strings.Count(code, "\tvpclmulqdq\t"); n != 4 {
 					t.Errorf("%s contains %d VPCLMULQDQ instructions, want one per operation", fast, n)
@@ -80,4 +115,42 @@ func main() {}
 			})
 		})
 	}
+}
+
+func assertMixedCarrylessOutline(t *testing.T, mod llvm.Module, intrinsic llvm.Value) string {
+	t.Helper()
+	// Only the two ZMM profiles can call the shared hardware leaf.
+	var product string
+	for use := intrinsic.FirstUse(); !use.IsNil(); use = use.NextUse() {
+		fn := use.User().InstructionParent().Parent()
+		if fn.GlobalValueType().ReturnType().TypeKind() == llvm.VectorTypeKind {
+			product = fn.Name()
+			break
+		}
+	}
+	if product == "" {
+		t.Fatal("missing outlined VPCLMULQDQ for mixed families")
+	}
+	var wide int
+	for body := mod.FirstFunction(); !body.IsNil(); body = llvm.NextFunction(body) {
+		profile, ok := strings.CutPrefix(body.Name(), "main.mixed.__llgo_fmv_guard_")
+		if !ok {
+			continue
+		}
+		switch profile {
+		case "zmm", "zmm_fma":
+			assertDirectSIMDCall(t, body, product)
+			wide++
+		case "base", "ymm", "fma":
+			if strings.Contains(body.String(), product) {
+				t.Errorf("%s calls a ZMM hardware leaf", body.Name())
+			}
+		default:
+			t.Errorf("unexpected whole-function profile %s", profile)
+		}
+	}
+	if wide != 2 {
+		t.Fatalf("found %d ZMM profiles, want with and without FMA", wide)
+	}
+	return product
 }
