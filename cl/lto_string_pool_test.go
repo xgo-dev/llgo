@@ -46,6 +46,7 @@ func TestLTOPluginStringPool(t *testing.T) {
 @go.dup2 = private unnamed_addr constant [5 x i8] c"hello", align 1
 @go.mid = private unnamed_addr constant [5 x i8] c"o-wor", align 1
 @go.one = private unnamed_addr constant [1 x i8] c"w", align 1
+@my_funcinfo_label = private unnamed_addr constant [4 x i8] c"ello", align 1
 @"__llgo_funcinfo_strings$data" = private unnamed_addr constant [6 x i8] c"\00keep\00", align 1
 @aligned_mid = private unnamed_addr constant [5 x i8] c"lo-wo", align 4
 
@@ -60,6 +61,7 @@ entry:
     i32 5, label %l5
     i32 6, label %l6
     i32 7, label %l7
+    i32 8, label %l8
   ]
 l0:
   ret ptr @.str.long
@@ -77,6 +79,8 @@ l6:
   ret ptr @"__llgo_funcinfo_strings$data"
 l7:
   ret ptr @.str.nul_prefix
+l8:
+  ret ptr @my_funcinfo_label
 d:
   %v = load i32, ptr @aligned_mid, align 4
   %p = inttoptr i32 %v to ptr
@@ -100,33 +104,36 @@ d:
 			"@go.dup2 =",
 			"@go.mid =",
 			"@go.one =",
+			"@my_funcinfo_label =",
 		} {
 			if strings.Contains(got, absorbed) {
 				t.Fatalf("expected global %q to be absorbed:\n%s", absorbed, got)
 			}
 		}
-		if !strings.Contains(got, "getelementptr inbounds nuw (i8, ptr @.str.long, i64 6)") &&
-			!strings.Contains(got, "getelementptr inbounds ([13 x i8], ptr @.str.long, i64 0, i64 6)") {
+		if !strings.Contains(got, "ptr @.str.long, i64 6)") &&
+			!strings.Contains(got, "ptr @.str.long, i64 0, i64 6)") {
 			t.Fatalf("expected @.str.suf to rewrite to offset 6 of @.str.long:\n%s", got)
 		}
 	})
 
 	t.Run("transitive_alignment_no_dangling_root", func(t *testing.T) {
-		// @mid (align 4, ReqAlign 1) is absorbed into @root at offset 1.
-		// @leaf (align 4, ReqAlign 4) matches @mid at offset 0, but offset 1 in
-		// @root is not 4-byte aligned, so @leaf MUST stay its own surviving root
-		// rather than referencing the erased @mid.
+		// @mid (align 4) is only read via a non-escaping align-1 load, so its
+		// required alignment is 1 and it is absorbed into @root at offset 1.
+		// @leaf (align 4, load align 4) matches @mid at offset 0, but offset 1
+		// in @root is not 4-byte aligned, so @leaf MUST stay its own surviving
+		// root rather than referencing the erased @mid.
 		ir := `
 @root = private unnamed_addr constant [5 x i8] c"Xabcd", align 16
 @mid = private unnamed_addr constant [4 x i8] c"abcd", align 4
 @leaf = private unnamed_addr constant [2 x i8] c"ab", align 4
 
-define i16 @use_chain(i1 %c, ptr %out) {
+define i16 @use_chain(ptr %out) {
   store ptr @root, ptr %out
-  %p = select i1 %c, ptr @mid, ptr @root
-  store ptr %p, ptr %out
+  %b = load i8, ptr @mid, align 1
+  %b16 = zext i8 %b to i16
   %v = load i16, ptr @leaf, align 4
-  ret i16 %v
+  %r = add i16 %b16, %v
+  ret i16 %r
 }
 `
 		got := runPass(t, ir)
@@ -134,20 +141,50 @@ define i16 @use_chain(i1 %c, ptr %out) {
 			t.Fatalf("expected @root to survive:\n%s", got)
 		}
 		if strings.Contains(got, "@mid =") {
-			t.Fatalf("expected @mid to be absorbed into @root:\n%s", got)
+			t.Fatalf("expected non-escaping align-1 @mid to be absorbed into @root:\n%s", got)
 		}
 		if !strings.Contains(got, "@leaf =") {
 			t.Fatalf("expected aligned @leaf to survive instead of dangling on erased @mid:\n%s", got)
 		}
 	})
 
+	t.Run("escaping_aligned_global_preserved", func(t *testing.T) {
+		// Globals with declared align > 1 whose pointer escapes (store, ret,
+		// constant initializer, call arg) must preserve their declared alignment.
+		ir := `
+@host = private unnamed_addr constant [12 x i8] c"Xabcdefg1234", align 16
+@esc_store = private unnamed_addr constant [4 x i8] c"abcd", align 4
+@esc_ret = private unnamed_addr constant [4 x i8] c"bcde", align 4
+@esc_init = private unnamed_addr constant [4 x i8] c"cdef", align 4
+@esc_aligned_ok = private unnamed_addr constant [4 x i8] c"defg", align 4
+@hdr = global { ptr, i64 } { ptr @esc_init, i64 4 }
+
+define ptr @use_escaping(i1 %c, ptr %out) {
+  store ptr @host, ptr %out
+  store ptr @esc_store, ptr %out
+  store ptr @esc_aligned_ok, ptr %out
+  %p = select i1 %c, ptr @esc_ret, ptr @host
+  ret ptr %p
+}
+`
+		got := runPass(t, ir)
+		for _, kept := range []string{"@host =", "@esc_store =", "@esc_ret =", "@esc_init ="} {
+			if !strings.Contains(got, kept) {
+				t.Fatalf("expected escaping aligned global %q to survive:\n%s", kept, got)
+			}
+		}
+		if strings.Contains(got, "@esc_aligned_ok =") {
+			t.Fatalf("expected escaping aligned global at 4-byte aligned offset 4 to be absorbed:\n%s", got)
+		}
+	})
+
 	t.Run("alignment_via_select_phi_memcpy_param", func(t *testing.T) {
 		ir := `
 @host = private unnamed_addr constant [12 x i8] c"Xabcdefg1234", align 16
-@via_select = private unnamed_addr constant [4 x i8] c"abcd", align 4
-@via_phi = private unnamed_addr constant [4 x i8] c"efg1", align 4
-@via_param = private unnamed_addr constant [4 x i8] c"bcde", align 4
-@via_memcpy = private unnamed_addr constant [4 x i8] c"cdef", align 4
+@via_select = private unnamed_addr constant [4 x i8] c"abcd", align 1
+@via_phi = private unnamed_addr constant [4 x i8] c"efg1", align 1
+@via_param = private unnamed_addr constant [4 x i8] c"bcde", align 1
+@via_memcpy = private unnamed_addr constant [4 x i8] c"cdef", align 1
 @aligned_ok = private unnamed_addr constant [4 x i8] c"defg", align 4
 
 declare void @take_aligned(ptr align 4)
@@ -237,7 +274,7 @@ d:
 		}
 	})
 
-	t.Run("repetitive_large_buffer_fast", func(t *testing.T) {
+	t.Run("repetitive_large_buffers", func(t *testing.T) {
 		ir := fmt.Sprintf(`
 @big_zeros = private unnamed_addr constant [8192 x i8] zeroinitializer, align 1
 @small_zeros = private unnamed_addr constant [16 x i8] zeroinitializer, align 1
@@ -257,6 +294,11 @@ l3: ret ptr @small_a
 }
 `, strings.Repeat("a", 4096))
 		got := runPass(t, ir)
+		for _, kept := range []string{"@big_zeros =", "@big_a ="} {
+			if !strings.Contains(got, kept) {
+				t.Fatalf("expected root buffer %q to survive:\n%s", kept, got)
+			}
+		}
 		if strings.Contains(got, "@small_zeros =") || strings.Contains(got, "@small_a =") {
 			t.Fatalf("expected repetitive substrings to be absorbed:\n%s", got)
 		}

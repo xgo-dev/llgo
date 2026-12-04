@@ -16,7 +16,6 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstdlib>
-#include <limits>
 #include <map>
 #include <optional>
 #include <string>
@@ -30,7 +29,10 @@ namespace {
 
 static constexpr char LLGOStringPoolEnv[] = "LLGO_LTO_STRING_POOL";
 static constexpr uint64_t MaxPooledStringBytes = 65536;
-static constexpr size_t MaxSectionTextBytes = 1u << 26; // 64 MiB safety cap
+// Suffix array construction uses ~22 bytes per text byte (2B Text + 5x4B SA/rank/count),
+// so an 8 MiB per-section text cap bounds peak temporary memory to ~176 MiB.
+static constexpr size_t MaxSectionTextBytes = 8u << 20;
+static constexpr unsigned MaxCandidateProbes = 64;
 
 bool stringPoolEnabled() {
   const char *Value = std::getenv(LLGOStringPoolEnv);
@@ -39,8 +41,14 @@ bool stringPoolEnabled() {
   return StringRef(Value) != "0";
 }
 
-uint64_t requiredAlignment(const Value *RootV, uint64_t FallbackAlign) {
+// Conservatively computes the alignment required for RootV. Direct reads,
+// atomics, memcpy sources, and pointer-forwarding ops are analyzed; any
+// unrecognized or escaping use (store of pointer, return, call arg, constant
+// initializer, ptrtoint, etc.) preserves the global's declared GVAlign so
+// downstream code relying on GVAlign never observes a misaligned address.
+uint64_t requiredAlignment(const Value *RootV, uint64_t GVAlign) {
   uint64_t Req = 1;
+  uint64_t DepthFallback = std::max<uint64_t>(GVAlign, 16);
   SmallPtrSet<const Value *, 16> Visited;
   SmallVector<std::pair<const Value *, unsigned>, 16> Worklist;
   Worklist.push_back({RootV, 0});
@@ -49,34 +57,50 @@ uint64_t requiredAlignment(const Value *RootV, uint64_t FallbackAlign) {
   while (!Worklist.empty()) {
     auto [V, Depth] = Worklist.pop_back_val();
     if (Depth > 8) {
-      Req = std::max(Req, FallbackAlign);
+      Req = std::max(Req, DepthFallback);
       continue;
     }
     for (const Use &U : V->uses()) {
       const User *Usr = U.getUser();
       if (auto *LI = dyn_cast<LoadInst>(Usr)) {
-        if (LI->getPointerOperand() == V)
+        if (LI->getPointerOperand() == V) {
           Req = std::max<uint64_t>(Req, LI->getAlign().value());
-      } else if (auto *AR = dyn_cast<AtomicRMWInst>(Usr)) {
-        if (AR->getPointerOperand() == V)
-          Req = std::max<uint64_t>(Req, AR->getAlign().value());
-      } else if (auto *AC = dyn_cast<AtomicCmpXchgInst>(Usr)) {
-        if (AC->getPointerOperand() == V)
-          Req = std::max<uint64_t>(Req, AC->getAlign().value());
-      } else if (auto *MTI = dyn_cast<MemTransferInst>(Usr)) {
-        if (MTI->getRawSource() == V)
-          Req = std::max<uint64_t>(Req, MTI->getSourceAlign().valueOrOne().value());
-      } else if (auto *CB = dyn_cast<CallBase>(Usr)) {
-        if (CB->isArgOperand(&U)) {
-          unsigned ArgNo = CB->getArgOperandNo(&U);
-          if (MaybeAlign A = CB->getParamAlign(ArgNo))
-            Req = std::max<uint64_t>(Req, A->value());
+          continue;
         }
+      } else if (auto *AR = dyn_cast<AtomicRMWInst>(Usr)) {
+        if (AR->getPointerOperand() == V) {
+          Req = std::max<uint64_t>(Req, AR->getAlign().value());
+          continue;
+        }
+      } else if (auto *AC = dyn_cast<AtomicCmpXchgInst>(Usr)) {
+        if (AC->getPointerOperand() == V) {
+          Req = std::max<uint64_t>(Req, AC->getAlign().value());
+          continue;
+        }
+      } else if (auto *MTI = dyn_cast<MemTransferInst>(Usr)) {
+        if (MTI->getRawSource() == V) {
+          Req = std::max<uint64_t>(Req,
+                                   MTI->getSourceAlign().valueOrOne().value());
+          continue;
+        }
+      } else if (isa<ICmpInst>(Usr)) {
+        continue;
       } else if (isa<GEPOperator>(Usr) || isa<BitCastOperator>(Usr) ||
                  isa<AddrSpaceCastOperator>(Usr) || isa<SelectInst>(Usr) ||
                  isa<PHINode>(Usr)) {
         if (Visited.insert(Usr).second)
           Worklist.push_back({Usr, Depth + 1});
+        continue;
+      }
+
+      // Pointer escapes or is used by an unrecognized instruction/constant.
+      Req = std::max(Req, GVAlign);
+      if (auto *CB = dyn_cast<CallBase>(Usr)) {
+        if (CB->isArgOperand(&U)) {
+          unsigned ArgNo = CB->getArgOperandNo(&U);
+          if (MaybeAlign A = CB->getParamAlign(ArgNo))
+            Req = std::max<uint64_t>(Req, A->value());
+        }
       }
     }
   }
@@ -100,8 +124,12 @@ readPoolableBytes(const GlobalVariable &GV,
   if (UsedGlobals.contains(&GV))
     return std::nullopt;
 
+  // Exclude LLVM intrinsics/metadata globals and LLGo's embedded PCLN/funcinfo
+  // backing tables (__llgo_funcinfo_* emitted by internal/build/funcinfo_table.go
+  // and rewritten/inspected by internal/build/pclntab_embedded.go and
+  // internal/pclnpost).
   StringRef Name = GV.getName();
-  if (Name.starts_with("llvm.") || Name.contains("funcinfo"))
+  if (Name.starts_with("llvm.") || Name.starts_with("__llgo_funcinfo_"))
     return std::nullopt;
 
   auto *ArrayTy = dyn_cast<ArrayType>(GV.getValueType());
@@ -238,8 +266,7 @@ public:
       if (!Bytes)
         continue;
       uint64_t GVAlign = GV.getAlign().valueOrOne().value();
-      uint64_t ReqAlign =
-          requiredAlignment(&GV, std::max<uint64_t>(GVAlign, 16));
+      uint64_t ReqAlign = requiredAlignment(&GV, GVAlign);
       BySection[{GV.getSection().str(), GV.getAddressSpace()}].push_back(
           Entry{&GV, std::move(*Bytes), GVAlign, ReqAlign, NextOrder++});
     }
@@ -248,7 +275,8 @@ public:
 
     bool Changed = false;
     uint64_t TotalEntries = 0, AbsorbedCount = 0;
-    uint64_t TotalInputBytes = 0, SavedBytes = 0;
+    uint64_t TotalInputBytes = 0, AbsorbedBytes = 0;
+    uint64_t SkippedSections = 0;
 
     for (auto &SecPair : BySection) {
       auto &Entries = SecPair.second;
@@ -313,29 +341,24 @@ public:
       for (uint32_t I = 0; I < Unique.size(); ++I)
         FinalRoot[I] = I;
 
-      if (Unique.size() >= 2 && TotalTextLen <= MaxSectionTextBytes) {
-        constexpr uint32_t InvalidEntry = std::numeric_limits<uint32_t>::max();
+      if (Unique.size() >= 2 && TotalTextLen > MaxSectionTextBytes) {
+        SkippedSections++;
+      } else if (Unique.size() >= 2) {
         std::vector<uint16_t> Text;
-        std::vector<uint32_t> PosEntry;
-        std::vector<uint32_t> PosOff;
+        std::vector<uint32_t> EntryStart;
         Text.reserve(TotalTextLen);
-        PosEntry.reserve(TotalTextLen);
-        PosOff.reserve(TotalTextLen);
+        EntryStart.reserve(Unique.size() + 1);
 
         for (uint32_t I = 0; I < Unique.size(); ++I) {
+          EntryStart.push_back(static_cast<uint32_t>(Text.size()));
           const std::string &B = Unique[I].Bytes;
-          for (uint32_t Off = 0; Off < B.size(); ++Off) {
-            Text.push_back(static_cast<uint16_t>(
-                static_cast<uint8_t>(B[Off]) + 2));
-            PosEntry.push_back(I);
-            PosOff.push_back(Off);
-          }
+          for (unsigned char C : B)
+            Text.push_back(static_cast<uint16_t>(C) + 2);
           // Separator 1 sorts strictly below every encoded byte [2..257] so
           // substring queries never match across entry boundaries.
           Text.push_back(1);
-          PosEntry.push_back(InvalidEntry);
-          PosOff.push_back(0);
         }
+        EntryStart.push_back(static_cast<uint32_t>(Text.size()));
 
         std::vector<uint32_t> SA = buildSuffixArray(Text);
         const size_t N = Text.size();
@@ -364,16 +387,20 @@ public:
               [&](uint32_t Pos, StringRef Val) {
                 return cmpSuffixToNeedle(Pos, Val) < 0;
               });
-          for (; It != SA.end(); ++It) {
+          for (unsigned Probes = 0;
+               It != SA.end() && Probes < MaxCandidateProbes; ++It, ++Probes) {
             uint32_t Pos = *It;
             if (cmpSuffixToNeedle(Pos, Needle) != 0)
               break;
-            uint32_t HostIdx = PosEntry[Pos];
-            if (HostIdx == InvalidEntry ||
+            auto EIt = std::upper_bound(EntryStart.begin(), EntryStart.end(), Pos);
+            uint32_t HostIdx =
+                static_cast<uint32_t>(EIt - EntryStart.begin() - 1);
+            uint32_t Off = Pos - EntryStart[HostIdx];
+            if (Off >= Unique[HostIdx].Bytes.size() ||
                 Unique[HostIdx].Bytes.size() <= U.Bytes.size())
               continue;
             uint32_t RootIdx = FinalRoot[HostIdx];
-            uint64_t TotalOff = FinalOff[HostIdx] + PosOff[Pos];
+            uint64_t TotalOff = FinalOff[HostIdx] + Off;
             if (Unique[RootIdx].GVAlign < U.ReqAlign ||
                 (TotalOff % U.ReqAlign) != 0)
               continue;
@@ -404,7 +431,7 @@ public:
           GV->replaceAllUsesWith(Replacement);
           ToErase.push_back(GV);
           AbsorbedCount++;
-          SavedBytes += U.Bytes.size();
+          AbsorbedBytes += U.Bytes.size();
           Changed = true;
         };
 
@@ -418,11 +445,13 @@ public:
         GV->eraseFromParent();
     }
 
-    if (Changed && std::getenv("LLGO_LTO_PLUGIN_VERBOSE")) {
+    if ((Changed || SkippedSections > 0) &&
+        std::getenv("LLGO_LTO_PLUGIN_VERBOSE")) {
       errs() << "llgo-lto-string-pool: globals=" << TotalEntries
              << " absorbed=" << AbsorbedCount
              << " input-bytes=" << TotalInputBytes
-             << " saved-bytes=" << SavedBytes << "\n";
+             << " absorbed-bytes=" << AbsorbedBytes
+             << " skipped-sections=" << SkippedSections << "\n";
     }
     return Changed ? PreservedAnalyses::none() : PreservedAnalyses::all();
   }
