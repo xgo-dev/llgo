@@ -16,6 +16,9 @@ for compiler in go "$LLGO"; do
     GODEBUG="${GODEBUG:+$GODEBUG,}simd=512" "$SDE" -spr -- "$output/test" -test.count=1 -test.timeout="${SDE_TIMEOUT:-60m}" -test.v -test.run="$filter" >"$output/result" || { cat "$output/result"; exit 1; }
     cat "$output/result"
     if [[ "$package" == ./test/simd ]]; then
+      grep -q 'AVX512=true VPCLMULQDQ=true' "$output/result"
+      GODEBUG="${GODEBUG:+$GODEBUG,}cpu.vpclmulqdq=off" "$SDE" -spr -- "$output/test" -test.count=1 -test.run='^TestSIMD512GuardedCarrylessMultiply$' -test.v | tee "$output/result"
+      grep -q 'AVX512=true VPCLMULQDQ=false' "$output/result"
       # Sapphire Rapids supports the register transfers and AES with Go queries off.
       GODEBUG=cpu.all=off LLGO_TEST_MASKED_YMM=1 LLGO_TEST_MASKED_ZMM=1 LLGO_TEST_MASKED_AES=1 "$SDE" -spr -- "$output/test" -test.count=1 \
         -test.run='^TestSIMD(FMVOutlineCallers|256FixedRegisterIndirect|512FixedRegisterCall|512AESRound)$' -test.v
