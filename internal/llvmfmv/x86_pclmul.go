@@ -21,9 +21,14 @@ func (a *wideABI) recordVPCLMUL512(fn llvm.Value) {
 	}
 }
 
-// Replace the tagged Go calls only in a profile dispatched on the effective
-// AVX512VPCLMULQDQ predicate. Raw calls and width-only copies retain the Go
-// implementations, including explicitly requested portable SIMD widths.
+func emitVPCLMUL512(b llvm.Builder, x, y llvm.Value, selector uint64) llvm.Value {
+	return b.CreateIntrinsic(x.Type(), llvm.LookupIntrinsicID("llvm.x86.pclmulqdq.512"), []llvm.Value{
+		x, y, llvm.ConstInt(x.Type().Context().Int8Type(), selector, false),
+	}, "")
+}
+
+// Replace tagged Go calls in a profile selected by the effective VPCLMUL
+// predicate. Mixed profiles use the same instruction in a guarded leaf.
 func (a *wideABI) lowerVPCLMUL512(fn llvm.Value) {
 	if len(a.pclmul512) == 0 {
 		return
@@ -37,9 +42,7 @@ func (a *wideABI) lowerVPCLMUL512(fn llvm.Value) {
 			callee := directGuardCallee(call)
 			if imm, ok := a.pclmul512[callee]; ok && replaceableMultiplyCall(call, callee) {
 				b.SetInsertPointBefore(call)
-				product := b.CreateIntrinsic(call.Type(), llvm.LookupIntrinsicID("llvm.x86.pclmulqdq.512"), []llvm.Value{
-					call.Operand(0), call.Operand(1), llvm.ConstInt(ctx.Int8Type(), imm, false),
-				}, "")
+				product := emitVPCLMUL512(b, call.Operand(0), call.Operand(1), imm)
 				product.InstructionSetDebugLoc(call.InstructionDebugLoc())
 				call.ReplaceAllUsesWith(product)
 				call.EraseFromParentAsInstruction()

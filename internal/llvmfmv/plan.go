@@ -127,7 +127,7 @@ func planVersions(a *wideABI, baseline string) error {
 func (p functionPlan) emit(a *wideABI, source *sourceInfo, queries map[llvm.Value]uint64, baseline string) {
 	finishBody := func(fn llvm.Value, enabled uint64) {
 		if len(p.versions) != 0 || p.outline {
-			a.outlineBody(fn, baseline, queries, enabled)
+			a.outlineBody(fn, baseline, queries, enabled, p.outline)
 		}
 		if p.adapt {
 			a.adaptCalls(fn, baseline)
