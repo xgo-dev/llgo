@@ -245,7 +245,7 @@ func buildItabMethodIndex(mthds []abi.Method) (unsafe.Pointer, []uint32, uintptr
 	mask := uintptr(cap - 1)
 	slots := unsafe.Slice((*uint32)(raw), cap)
 	for idx := range mthds {
-		pos := itabMethodHash(mthds[idx].Name_, mthds[idx].Mtyp_) & mask
+		pos := itabMethodHash(mthds[idx].FullName(), mthds[idx].Mtyp_) & mask
 		for slots[pos] != 0 {
 			pos = (pos + 1) & mask
 		}
@@ -296,14 +296,14 @@ func newItabSlow(inter *InterfaceType, typ *Type) *Itab {
 		var fn abi.Text
 		matched := false
 		if indexSlots != nil {
-			pos := itabMethodHash(imName, m.Typ_) & indexMask
+			pos := itabMethodHash(m.FullName(), m.Typ_) & indexMask
 			for {
 				entry := indexSlots[pos]
 				if entry == 0 {
 					break
 				}
 				cand := &mthds[entry-1]
-				if cand.Name_ == imName && cand.Mtyp_ == m.Typ_ {
+				if abi.NameEqual(cand.Name_, imName) && cand.Mtyp_ == m.Typ_ {
 					fn = cand.Ifn_
 					matched = true
 					break
@@ -313,7 +313,7 @@ func newItabSlow(inter *InterfaceType, typ *Type) *Itab {
 		} else {
 			start := j
 			for ; j < len(mthds); j++ {
-				if mthds[j].Name_ == imName && mthds[j].Mtyp_ == m.Typ_ {
+				if abi.NameEqual(mthds[j].Name_, imName) && mthds[j].Mtyp_ == m.Typ_ {
 					fn = mthds[j].Ifn_
 					matched = true
 					j++
@@ -322,7 +322,7 @@ func newItabSlow(inter *InterfaceType, typ *Type) *Itab {
 			}
 			if !matched {
 				for k := 0; k < start; k++ {
-					if mthds[k].Name_ == imName && mthds[k].Mtyp_ == m.Typ_ {
+					if abi.NameEqual(mthds[k].Name_, imName) && mthds[k].Mtyp_ == m.Typ_ {
 						fn = mthds[k].Ifn_
 						matched = true
 						j = k + 1
@@ -481,7 +481,7 @@ func interfaceImplementation(T, V *abi.Type) (missing *abi.Imethod, ok bool) {
 		for j := 0; j < len(v.Methods); j++ {
 			tm := &t.Methods[i]
 			vm := &v.Methods[j]
-			if vm.Name_ == tm.Name_ && vm.Typ_ == tm.Typ_ {
+			if abi.NameEqual(vm.Name_, tm.Name_) && vm.Typ_ == tm.Typ_ {
 				if i++; i >= len(t.Methods) {
 					return nil, true
 				}
@@ -498,7 +498,7 @@ func interfaceImplementation(T, V *abi.Type) (missing *abi.Imethod, ok bool) {
 	for j := 0; j < int(v.Mcount); j++ {
 		tm := &t.Methods[i]
 		vm := v.Method(j)
-		if vm.Name_ == tm.Name_ && vm.Mtyp_ == tm.Typ_ {
+		if abi.NameEqual(vm.Name_, tm.Name_) && vm.Mtyp_ == tm.Typ_ {
 			if i++; i >= len(t.Methods) {
 				return nil, true
 			}

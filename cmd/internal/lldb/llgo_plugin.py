@@ -1207,6 +1207,61 @@ def _value_from_address(target: lldb.SBTarget, name: str, address: int,
     return value if value and value.IsValid() else None
 
 
+def _read_abi_name(name_value: lldb.SBValue, process: lldb.SBProcess,
+                   layout: LLGoRuntimeLayout) -> Optional[str]:
+    fields = _string_fields(name_value, layout)
+    if fields is not None:
+        data, length = fields
+        if length > LLGO_MAX_TYPE_NAME_BYTES:
+            return None
+        data_address = _value_as_int(data)
+        if data_address is None or length < 0 or (length != 0 and data_address == 0):
+            return None
+    else:
+        raw = _raw_value(name_value)
+        if not raw or not raw.IsValid() or not raw.GetType().GetCanonicalType().IsPointerType():
+            return None
+        ptr_address = _value_as_int(raw)
+        if ptr_address is None:
+            return None
+        if ptr_address == 0:
+            return ""
+        length = 0
+        shift = 0
+        header_len = 0
+        for index in range(10):
+            error = lldb.SBError()
+            chunk = process.ReadMemory(ptr_address + index, 1, error)
+            if not error.Success() or chunk is None:
+                return None
+            if isinstance(chunk, str):
+                chunk = chunk.encode("latin-1", errors="surrogateescape")
+            byte_val = bytes(chunk)[0]
+            length |= (byte_val & 0x7F) << shift
+            header_len = index + 1
+            if byte_val < 0x80:
+                break
+            if index == 9:
+                return None
+            shift += 7
+        if length < 0 or length > LLGO_MAX_TYPE_NAME_BYTES:
+            return None
+        data_address = ptr_address + header_len
+
+    if length == 0:
+        return ""
+    error = lldb.SBError()
+    contents = process.ReadMemory(data_address, length, error)
+    if not error.Success() or contents is None:
+        return None
+    if isinstance(contents, str):
+        contents = contents.encode("latin-1", errors="surrogateescape")
+    try:
+        return bytes(contents).decode("utf-8")
+    except UnicodeDecodeError:
+        return None
+
+
 def _runtime_type_name(value: lldb.SBValue, address: int,
                        layout: LLGoRuntimeLayout) -> Optional[str]:
     runtime_type = _value_from_address(
@@ -1215,30 +1270,13 @@ def _runtime_type_name(value: lldb.SBValue, address: int,
     if runtime_type is None:
         return None
 
+    process = value.GetProcess()
+    if not process or not process.IsValid():
+        return None
     name_value = runtime_type.GetChildMemberWithName(
         layout.runtime_type_string)
-    fields = _string_fields(name_value, layout)
-    if fields is None:
-        return None
-    data, length = fields
-    if length > LLGO_MAX_TYPE_NAME_BYTES:
-        return None
-    data_address = _value_as_int(data)
-    process = value.GetProcess()
-    if (data_address is None or length < 0 or
-            (length != 0 and data_address == 0) or not process or
-            not process.IsValid()):
-        return None
-
-    error = lldb.SBError()
-    contents = process.ReadMemory(data_address, length, error)
-    if not error.Success() or contents is None:
-        return None
-    if isinstance(contents, str):
-        contents = contents.encode("latin-1", errors="surrogateescape")
-    try:
-        name = bytes(contents).decode("utf-8")
-    except UnicodeDecodeError:
+    name = _read_abi_name(name_value, process, layout)
+    if name is None:
         return None
 
     tflag = runtime_type.GetChildMemberWithName(layout.runtime_type_tflag)

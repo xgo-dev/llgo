@@ -427,6 +427,50 @@ def _read_string(value, layout, limit=LLGO_MAX_STRING_SUMMARY_BYTES):
     return text + ("..." if truncated else "")
 
 
+def _read_abi_name(value, layout, limit=LLGO_MAX_TYPE_NAME_BYTES):
+    text = _read_string(value, layout, limit)
+    if text is not None:
+        return text
+    raw = _raw_value(value)
+    if raw is None or raw.type.strip_typedefs().code != gdb.TYPE_CODE_PTR:
+        return None
+    address = _value_as_int(raw)
+    if address is None:
+        return None
+    if address == 0:
+        return ""
+    try:
+        inferior = gdb.selected_inferior()
+    except gdb.error:
+        return None
+    length = 0
+    shift = 0
+    header_len = 0
+    for index in range(10):
+        try:
+            byte_val = bytes(inferior.read_memory(address + index, 1))[0]
+        except (gdb.error, ValueError, TypeError):
+            return None
+        length |= (byte_val & 0x7F) << shift
+        header_len = index + 1
+        if byte_val < 0x80:
+            break
+        if index == 9:
+            return None
+        shift += 7
+    if length < 0 or length > LLGO_MAX_TYPE_NAME_BYTES:
+        return None
+    truncated = length > limit
+    read_len = min(length, limit)
+    if read_len == 0:
+        return ""
+    try:
+        raw_bytes = bytes(inferior.read_memory(address + header_len, read_len))
+    except (gdb.error, ValueError, TypeError):
+        return None
+    return raw_bytes.decode("utf-8", errors="replace") + ("..." if truncated else "")
+
+
 class StringPrinter:
     def __init__(self, value, layout):
         self.value = value
@@ -494,8 +538,8 @@ def _runtime_type_name(value, address, layout):
             runtime_type.pointer()).dereference()
     except gdb.error:
         return None
-    name = _read_string(_field(runtime_value, runtime["string"]),
-                        layout, LLGO_MAX_TYPE_NAME_BYTES)
+    name = _read_abi_name(_field(runtime_value, runtime["string"]),
+                          layout, LLGO_MAX_TYPE_NAME_BYTES)
     if name is None:
         return None
     tflag = _value_as_int(_field(runtime_value, runtime["tflag"]))
