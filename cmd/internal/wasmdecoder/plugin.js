@@ -636,8 +636,8 @@
       };
     }
 
-    async runtimeTypeName(module, address, stopId) {
-      if (!address) return null;
+    async runtimeTypeName(module, address, stopId, depth = 0) {
+      if (!address || depth >= 16) return null;
       const spec = module.layout?.runtime_type;
       if (!spec) return null;
       const runtimeType = resolveType(module, lookupType(module, spec.type_name));
@@ -646,12 +646,80 @@
       const stringType = resolveType(module, module.types.get(stringField.type));
       const name = await this.readGoString(module, stringType, address + BigInt(stringField.offset), stopId, 4096);
       if (name === null) return null;
+      if (name === '') {
+        return this.synthesizeRuntimeTypeName(module, runtimeType, address, stopId, depth);
+      }
       const flagField = fieldByName(runtimeType, spec.tflag);
       if (!flagField) return name;
       const flagType = resolveType(module, module.types.get(flagField.type));
       const flags = await this.readUnsigned(
           address + BigInt(flagField.offset), Math.max(1, flagType?.size || 1), stopId);
       return (flags & BigInt(spec.extra_star_flag)) !== 0n ? `*${name}` : name;
+    }
+
+    async synthesizeRuntimeTypeName(module, baseType, address, stopId, depth) {
+      const spec = module.layout?.runtime_type;
+      if (!spec?.kind_types || !spec.kind) return null;
+      const rawKind = await this.readNamedUnsigned(module, baseType, address, spec.kind, stopId);
+      if (rawKind === null) return null;
+      const kind = Number(rawKind & BigInt(spec.kind_mask ?? 31));
+      const concreteName = spec.kind_types[String(kind)];
+      if (!concreteName) return null;
+      const concrete = resolveType(module, lookupType(module, concreteName));
+      if (!concrete) return null;
+      if (kind === Number(spec.pointer_kind ?? 22)) {
+        const elem = await this.readNamedUnsigned(module, concrete, address, spec.pointer_element || 'Elem', stopId);
+        if (!elem) return null;
+        const elemName = await this.runtimeTypeName(module, elem, stopId, depth + 1);
+        return elemName ? `*${elemName}` : null;
+      }
+      if (kind === 23) { // Slice
+        const elem = await this.readNamedUnsigned(module, concrete, address, 'Elem', stopId);
+        if (!elem) return null;
+        const elemName = await this.runtimeTypeName(module, elem, stopId, depth + 1);
+        return elemName ? `[]${elemName}` : null;
+      }
+      if (kind === 17) { // Array
+        const elem = await this.readNamedUnsigned(module, concrete, address, 'Elem', stopId);
+        const len = await this.readNamedUnsigned(module, concrete, address, 'Len', stopId);
+        if (!elem || len === null) return null;
+        const elemName = await this.runtimeTypeName(module, elem, stopId, depth + 1);
+        return elemName ? `[${len}]${elemName}` : null;
+      }
+      if (kind === 18) { // Chan
+        const elem = await this.readNamedUnsigned(module, concrete, address, 'Elem', stopId);
+        const dir = await this.readNamedUnsigned(module, concrete, address, 'Dir', stopId);
+        if (!elem || dir === null) return null;
+        const elemName = await this.runtimeTypeName(module, elem, stopId, depth + 1);
+        if (!elemName) return null;
+        const prefix = dir === 1n ? '<-chan ' : (dir === 2n ? 'chan<- ' : 'chan ');
+        return `${prefix}${elemName}`;
+      }
+      if (kind === 21) { // Map
+        const key = await this.readNamedUnsigned(module, concrete, address, 'Key', stopId);
+        const elem = await this.readNamedUnsigned(module, concrete, address, 'Elem', stopId);
+        if (!key || !elem) return null;
+        const keyName = await this.runtimeTypeName(module, key, stopId, depth + 1);
+        const elemName = await this.runtimeTypeName(module, elem, stopId, depth + 1);
+        return keyName && elemName ? `map[${keyName}]${elemName}` : null;
+      }
+      if (kind === 25) { // Struct
+        const fieldsField = fieldByName(concrete, 'Fields');
+        const sliceSpec = module.layout?.slice;
+        if (!fieldsField || !sliceSpec) return null;
+        const len = await this.readNamedUnsigned(module, resolveType(module, module.types.get(fieldsField.type)),
+            address + BigInt(fieldsField.offset), sliceSpec.length, stopId);
+        return len === 0n ? 'struct {}' : null;
+      }
+      if (kind === 20) { // Interface
+        const methodsField = fieldByName(concrete, 'Methods');
+        const sliceSpec = module.layout?.slice;
+        if (!methodsField || !sliceSpec) return null;
+        const len = await this.readNamedUnsigned(module, resolveType(module, module.types.get(methodsField.type)),
+            address + BigInt(methodsField.offset), sliceSpec.length, stopId);
+        return len === 0n ? 'interface {}' : null;
+      }
+      return null;
     }
 
     async interfaceValueType(module, address, name, stopId, depth = 0) {

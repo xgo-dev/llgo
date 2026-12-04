@@ -1052,7 +1052,10 @@ func (t *rtype) ptrTo() *abi.Type {
 	var iptr any = (*unsafe.Pointer)(nil)
 	prototype := *(**ptrType)(unsafe.Pointer(&iptr))
 	pp := *prototype
-	if at.TFlag&abi.TFlagExtraStar != 0 {
+	if at.Str_ == "" {
+		pp.Str_ = ""
+		pp.TFlag &^= abi.TFlagExtraStar
+	} else if at.TFlag&abi.TFlagExtraStar != 0 {
 		pp.Str_ = "**" + at.Str_
 		pp.TFlag &= ^abi.TFlagExtraStar
 	} else {
@@ -2526,14 +2529,7 @@ var typelist []*abi.Type
 
 func typesByString(s string) (typs []*abi.Type) {
 	for _, t := range typelist {
-		// Type.String constructs a new string for ExtraStar types. Avoid an
-		// allocation for every pointer type in this whole-program lookup: a
-		// concurrent forced GC can otherwise stop the scan at each allocation.
-		if t.TFlag&abi.TFlagExtraStar != 0 {
-			if len(s) == 0 || s[0] != '*' || t.Str_ != s[1:] {
-				continue
-			}
-		} else if t.Str_ != s {
+		if !t.MatchesString(s) {
 			continue
 		}
 		typs = append(typs, t)

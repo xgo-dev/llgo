@@ -192,3 +192,51 @@ func TestBasicName_RuneAlias(t *testing.T) {
 		t.Fatalf("BasicName(rune) = %q, want %q", got, "_llgo_int32")
 	}
 }
+
+func TestCanSynthesizeStr(t *testing.T) {
+	b := New(unsafe.Sizeof(uintptr(0)), types.SizesFor("gc", runtime.GOARCH))
+	pkg := types.NewPackage("example.com/p", "p")
+	namedObj := types.NewTypeName(token.NoPos, pkg, "Item", nil)
+	named := types.NewNamed(namedObj, types.Typ[types.Int], nil)
+
+	regStruct := types.NewStruct([]*types.Var{
+		types.NewField(token.NoPos, pkg, "X", types.Typ[types.Int], false),
+	}, nil)
+	nonRegStruct := types.NewStruct([]*types.Var{
+		types.NewField(token.NoPos, pkg, "S", types.Typ[types.String], false),
+	}, nil)
+	emptyStruct := types.NewStruct(nil, nil)
+	expSig := types.NewSignatureType(nil, nil, nil, nil, nil, false)
+	expIface := types.NewInterfaceType([]*types.Func{
+		types.NewFunc(token.NoPos, pkg, "Read", expSig),
+	}, nil).Complete()
+	unexpIface := types.NewInterfaceType([]*types.Func{
+		types.NewFunc(token.NoPos, pkg, "read", expSig),
+	}, nil).Complete()
+
+	cases := []struct {
+		name string
+		typ  types.Type
+		want bool
+	}{
+		{"basic", types.Typ[types.Int], false},
+		{"named", named, false},
+		{"pointer", types.NewPointer(named), true},
+		{"slice", types.NewSlice(named), true},
+		{"array", types.NewArray(named, 3), true},
+		{"chan", types.NewChan(types.SendRecv, named), true},
+		{"map", types.NewMap(types.Typ[types.String], named), true},
+		{"signature", expSig, true},
+		{"empty struct", emptyStruct, true},
+		{"regular-memory struct", regStruct, false},
+		{"non-regular struct", nonRegStruct, true},
+		{"empty interface", types.NewInterfaceType(nil, nil).Complete(), true},
+		{"exported interface", expIface, true},
+		{"unexported interface", unexpIface, false},
+	}
+	for _, tc := range cases {
+		if got := b.CanSynthesizeStr(tc.typ); got != tc.want {
+			t.Errorf("CanSynthesizeStr(%s) = %v, want %v", tc.name, got, tc.want)
+		}
+	}
+}

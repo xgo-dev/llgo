@@ -255,6 +255,55 @@ class WindowsCodeAddressTests(unittest.TestCase):
             self.assertTrue(hook.handle_stop(context, None))
             configure.assert_called_with(self.target, self.process)
 
+    def test_runtime_type_name_synthesizes_empty_str_composites(self):
+        layout = plugin.LLGO_RUNTIME_LAYOUTS[2]
+        nodes = {
+            0x100: {"Str_": b"main.Item", "TFlag": 0, "Kind_": 25},
+            0x200: {"Str_": b"", "TFlag": 0, "Kind_": 22 | 32, "Elem": 0x100},
+            0x300: {"Str_": b"", "TFlag": 0, "Kind_": 23, "Elem": 0x200},
+            0x400: {"Str_": b"", "TFlag": 0, "Kind_": 17, "Elem": 0x100, "Len": 4},
+            0x500: {"Str_": b"", "TFlag": 0, "Kind_": 18, "Elem": 0x100, "Dir": 2},
+            0x600: {"Str_": b"", "TFlag": 0, "Kind_": 21, "Key": 0x100, "Elem": 0x200},
+            0x700: {"Str_": b"", "TFlag": 0, "Kind_": 22, "Elem": 0x700},  # cycle
+        }
+
+        class FakeField:
+            def __init__(self, val):
+                self._val = val
+            def IsValid(self):
+                return self._val is not None
+            def GetValue(self):
+                return str(self._val) if isinstance(self._val, int) else None
+            def GetValueAsUnsigned(self, default=0):
+                return self._val if isinstance(self._val, int) else default
+            def GetChildMemberWithName(self, name):
+                return FakeField(self._val.get(name)) if isinstance(self._val, dict) else FakeField(None)
+
+        class FakeError:
+            def Success(self):
+                return True
+
+        val = Mock()
+        val.GetTarget.return_value = self.target
+        val.GetProcess.return_value = SimpleNamespace(
+            IsValid=lambda: True,
+            ReadMemory=lambda addr, length, err: nodes[addr]["Str_"][:length],
+        )
+
+        def string_fields(name_val, _layout):
+            raw = name_val._val
+            return (FakeField(0x100 if raw else 0), len(raw))
+
+        with patch.object(plugin, "_value_from_address", side_effect=lambda _t, _n, addr, _ty: FakeField(nodes[addr])), \
+                patch.object(plugin, "_string_fields", side_effect=string_fields), \
+                patch.object(lldb, "SBError", side_effect=FakeError):
+            self.assertEqual(plugin._runtime_type_name(val, 0x200, layout), "*main.Item")
+            self.assertEqual(plugin._runtime_type_name(val, 0x300, layout), "[]*main.Item")
+            self.assertEqual(plugin._runtime_type_name(val, 0x400, layout), "[4]main.Item")
+            self.assertEqual(plugin._runtime_type_name(val, 0x500, layout), "chan<- main.Item")
+            self.assertEqual(plugin._runtime_type_name(val, 0x600, layout), "map[main.Item]*main.Item")
+            self.assertIsNone(plugin._runtime_type_name(val, 0x700, layout))
+
 
 class CollectorSignalTests(unittest.TestCase):
     def test_launch_can_refine_triple_but_cannot_change_runtime_contract(self):

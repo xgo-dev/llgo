@@ -90,6 +90,11 @@ class LLGoRuntimeLayout:
     runtime_type_tflag: str
     runtime_type_extra_star_flag: int
     runtime_type_string: str
+    runtime_type_kind: str
+    runtime_type_kind_mask: int
+    runtime_type_pointer_kind: int
+    runtime_type_pointer_element: str
+    runtime_type_kind_types: Dict[str, str]
     function_type_pattern: str
     function_code: str
     function_data: str
@@ -196,6 +201,15 @@ def _runtime_layouts() -> Dict[int, LLGoRuntimeLayout]:
                 runtime_type_extra_star_flag=(
                     runtime_type_layout["extra_star_flag"]),
                 runtime_type_string=runtime_type_layout["string"],
+                runtime_type_kind=runtime_type_layout.get("kind", "Kind_"),
+                runtime_type_kind_mask=int(
+                    runtime_type_layout.get("kind_mask", 31)),
+                runtime_type_pointer_kind=int(
+                    runtime_type_layout.get("pointer_kind", 22)),
+                runtime_type_pointer_element=runtime_type_layout.get(
+                    "pointer_element", "Elem"),
+                runtime_type_kind_types=dict(
+                    runtime_type_layout.get("kind_types", {})),
                 function_type_pattern=function_layout["type_pattern"],
                 function_code=function_layout["code"],
                 function_data=function_layout["data"],
@@ -1207,8 +1221,77 @@ def _value_from_address(target: lldb.SBTarget, name: str, address: int,
     return value if value and value.IsValid() else None
 
 
+def _synthesize_runtime_type_name(value: lldb.SBValue, address: int,
+                                  runtime_type: lldb.SBValue,
+                                  layout: LLGoRuntimeLayout,
+                                  depth: int) -> Optional[str]:
+    raw_kind = _value_as_int(
+        runtime_type.GetChildMemberWithName(layout.runtime_type_kind))
+    if raw_kind is None:
+        return None
+    kind = raw_kind & layout.runtime_type_kind_mask
+    kind_type_name = layout.runtime_type_kind_types.get(str(kind))
+    if not kind_type_name:
+        return None
+    concrete = _value_from_address(
+        value.GetTarget(), "__llgo_runtime_concrete_type", address,
+        kind_type_name)
+    if concrete is None:
+        return None
+    if kind == layout.runtime_type_pointer_kind:
+        elem_addr = _value_as_int(
+            concrete.GetChildMemberWithName(layout.runtime_type_pointer_element))
+        if not elem_addr:
+            return None
+        elem_name = _runtime_type_name(value, elem_addr, layout, depth + 1)
+        return ("*" + elem_name) if elem_name else None
+    if kind == 23:  # Slice
+        elem_addr = _value_as_int(concrete.GetChildMemberWithName("Elem"))
+        if not elem_addr:
+            return None
+        elem_name = _runtime_type_name(value, elem_addr, layout, depth + 1)
+        return ("[]" + elem_name) if elem_name else None
+    if kind == 17:  # Array
+        elem_addr = _value_as_int(concrete.GetChildMemberWithName("Elem"))
+        length = _value_as_int(concrete.GetChildMemberWithName("Len"))
+        if not elem_addr or length is None or length < 0:
+            return None
+        elem_name = _runtime_type_name(value, elem_addr, layout, depth + 1)
+        return f"[{length}]{elem_name}" if elem_name else None
+    if kind == 18:  # Chan
+        elem_addr = _value_as_int(concrete.GetChildMemberWithName("Elem"))
+        direction = _value_as_int(concrete.GetChildMemberWithName("Dir"))
+        if not elem_addr or direction is None:
+            return None
+        elem_name = _runtime_type_name(value, elem_addr, layout, depth + 1)
+        if not elem_name:
+            return None
+        prefix = "<-chan " if direction == 1 else ("chan<- " if direction == 2 else "chan ")
+        return prefix + elem_name
+    if kind == 21:  # Map
+        key_addr = _value_as_int(concrete.GetChildMemberWithName("Key"))
+        elem_addr = _value_as_int(concrete.GetChildMemberWithName("Elem"))
+        if not key_addr or not elem_addr:
+            return None
+        key_name = _runtime_type_name(value, key_addr, layout, depth + 1)
+        elem_name = _runtime_type_name(value, elem_addr, layout, depth + 1)
+        return f"map[{key_name}]{elem_name}" if key_name and elem_name else None
+    if kind == 25:  # Struct
+        fields = concrete.GetChildMemberWithName("Fields")
+        length = _value_as_int(fields.GetChildMemberWithName(layout.slice_len)) if fields and fields.IsValid() else None
+        return "struct {}" if length == 0 else None
+    if kind == 20:  # Interface
+        methods = concrete.GetChildMemberWithName("Methods")
+        length = _value_as_int(methods.GetChildMemberWithName(layout.slice_len)) if methods and methods.IsValid() else None
+        return "interface {}" if length == 0 else None
+    return None
+
+
 def _runtime_type_name(value: lldb.SBValue, address: int,
-                       layout: LLGoRuntimeLayout) -> Optional[str]:
+                       layout: LLGoRuntimeLayout,
+                       depth: int = 0) -> Optional[str]:
+    if depth >= 16:
+        return None
     runtime_type = _value_from_address(
         value.GetTarget(), "__llgo_runtime_type", address,
         layout.runtime_type)
@@ -1223,6 +1306,8 @@ def _runtime_type_name(value: lldb.SBValue, address: int,
     data, length = fields
     if length > LLGO_MAX_TYPE_NAME_BYTES:
         return None
+    if length == 0:
+        return _synthesize_runtime_type_name(value, address, runtime_type, layout, depth)
     data_address = _value_as_int(data)
     process = value.GetProcess()
     if (data_address is None or length < 0 or

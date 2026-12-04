@@ -521,6 +521,56 @@ test(`interface type lookup uses runtime import paths and preserves pointer iden
   assert.equal(await plugin.interfaceValueType(module, 256n, 'pkg.Record', 'stop'), null);
   word(384 + 3 * width, 384); // corrupt recursive pointer metadata
   assert.equal(await plugin.interfaceValueType(module, 384n, '*pkg.Record', 'stop'), null);
+
+  // Synthesized unnamed composite types (empty Str_): pointer, slice, array, chan, map, and cycle guard.
+  const synthTypes = [
+    ...types,
+    {id: 'sliceMetadata', name: prefix + 'SliceType', kind: 'struct', size: 4 * width,
+      fields: [{name: 'Elem', type: 'word', offset: 3 * width}]},
+    {id: 'arrayMetadata', name: prefix + 'ArrayType', kind: 'struct', size: 6 * width,
+      fields: [{name: 'Elem', type: 'word', offset: 3 * width}, {name: 'Len', type: 'word', offset: 5 * width}]},
+    {id: 'chanMetadata', name: prefix + 'ChanType', kind: 'struct', size: 5 * width,
+      fields: [{name: 'Elem', type: 'word', offset: 3 * width}, {name: 'Dir', type: 'word', offset: 4 * width}]},
+    {id: 'mapMetadata', name: prefix + 'MapType', kind: 'struct', size: 5 * width,
+      fields: [{name: 'Key', type: 'word', offset: 3 * width}, {name: 'Elem', type: 'word', offset: 4 * width}]},
+  ];
+  const synthMod = {record: {pointer_size: width}, layout: debuggerSchema.runtime_layouts['2'],
+    types: new Map(synthTypes.map(type => [type.id, type])),
+    typesByName: new Map(synthTypes.map(type => [type.name, type]))};
+  // 512: *pkg.Record (Str_ = "")
+  memory[513] = 22 | 32;
+  string(512 + width, '', 0);
+  word(512 + 3 * width, 256);
+  // 640: []*pkg.Record (Str_ = "")
+  memory[641] = 23;
+  string(640 + width, '', 0);
+  word(640 + 3 * width, 512);
+  // 768: [4]pkg.Record (Str_ = "")
+  memory[769] = 17;
+  string(768 + width, '', 0);
+  word(768 + 3 * width, 256);
+  word(768 + 5 * width, 4);
+  // 896: chan<- pkg.Record (Str_ = "")
+  memory[897] = 18;
+  string(896 + width, '', 0);
+  word(896 + 3 * width, 256);
+  word(896 + 4 * width, 2);
+  // 1408: map[pkg.Record]*pkg.Record (Str_ = "")
+  memory[1409] = 21;
+  string(1408 + width, '', 0);
+  word(1408 + 3 * width, 256);
+  word(1408 + 4 * width, 512);
+  // 1536: self-referential corrupt pointer (Str_ = "")
+  memory[1537] = 22;
+  string(1536 + width, '', 0);
+  word(1536 + 3 * width, 1536);
+
+  assert.equal(await plugin.runtimeTypeName(synthMod, 512n, 'stop'), '*pkg.Record');
+  assert.equal(await plugin.runtimeTypeName(synthMod, 640n, 'stop'), '[]*pkg.Record');
+  assert.equal(await plugin.runtimeTypeName(synthMod, 768n, 'stop'), '[4]pkg.Record');
+  assert.equal(await plugin.runtimeTypeName(synthMod, 896n, 'stop'), 'chan<- pkg.Record');
+  assert.equal(await plugin.runtimeTypeName(synthMod, 1408n, 'stop'), 'map[pkg.Record]*pkg.Record');
+  assert.equal(await plugin.runtimeTypeName(synthMod, 1536n, 'stop'), null);
 });
 }
 

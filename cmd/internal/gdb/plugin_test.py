@@ -145,6 +145,36 @@ class PluginTests(unittest.TestCase):
                 self.assertIsNot(plugin._goroutines(), first)
             self.assertEqual(plugin._read_pointer.call_count, 5)
 
+    def test_runtime_type_name_synthesizes_empty_str_composites(self):
+        layout = plugin.LLGO_RUNTIME_LAYOUTS[2]
+        nodes = {
+            0x100: {"Str_": "main.Item", "TFlag": 0, "Kind_": 25},
+            0x200: {"Str_": "", "TFlag": 0, "Kind_": 22 | 32, "Elem": 0x100},
+            0x300: {"Str_": "", "TFlag": 0, "Kind_": 23, "Elem": 0x200},
+            0x400: {"Str_": "", "TFlag": 0, "Kind_": 17, "Elem": 0x100, "Len": 4},
+            0x500: {"Str_": "", "TFlag": 0, "Kind_": 18, "Elem": 0x100, "Dir": 1},
+            0x600: {"Str_": "", "TFlag": 0, "Kind_": 21, "Key": 0x100, "Elem": 0x200},
+            0x700: {"Str_": "", "TFlag": 0, "Kind_": 22, "Elem": 0x700},  # cycle
+        }
+
+        def make_val(addr):
+            v = Mock()
+            v.cast.return_value.dereference.return_value = nodes[addr]
+            return v
+
+        with patch.multiple(plugin,
+                            _lookup_type=Mock(return_value=SimpleNamespace(pointer=lambda: object())),
+                            _read_string=lambda value, _layout, _limit=0: value,
+                            _field=lambda value, name: value.get(name),
+                            _value_as_int=lambda value: value if isinstance(value, int) else None), \
+                patch.object(gdb, "Value", side_effect=make_val):
+            self.assertEqual(plugin._runtime_type_name(None, 0x200, layout), "*main.Item")
+            self.assertEqual(plugin._runtime_type_name(None, 0x300, layout), "[]*main.Item")
+            self.assertEqual(plugin._runtime_type_name(None, 0x400, layout), "[4]main.Item")
+            self.assertEqual(plugin._runtime_type_name(None, 0x500, layout), "<-chan main.Item")
+            self.assertEqual(plugin._runtime_type_name(None, 0x600, layout), "map[main.Item]*main.Item")
+            self.assertIsNone(plugin._runtime_type_name(None, 0x700, layout))
+
 
 if __name__ == "__main__":
     unittest.main()
