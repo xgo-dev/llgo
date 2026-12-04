@@ -190,7 +190,7 @@ func (p *context) isProvablyPanicFreeAfterDefer(instr ssa.Instruction, facts def
 		// pointer dereference/nil-check to MakeInterfaceFromPtr here.
 		if load, ok := v.X.(*ssa.UnOp); ok && load.Op == token.MUL &&
 			p.classifyUnOpDeref(load) == unOpDerefElideLargeMakeInterface {
-			return facts.proves(load.X)
+			return isKnownNonNilAddr(load.X)
 		}
 		return true
 	case *ssa.UnOp:
@@ -198,12 +198,14 @@ func (p *context) isProvablyPanicFreeAfterDefer(instr ssa.Instruction, facts def
 		case token.SUB, token.XOR, token.NOT:
 			return true
 		case token.MUL:
-			return facts.proves(v.X)
+			// A non-nil pointer can still point into an inaccessible mapping.
+			// SetPanicOnFault can turn that access into a recoverable panic.
+			return isKnownNonNilAddr(v.X)
 		default:
 			return false
 		}
 	case *ssa.Store:
-		return facts.proves(v.Addr)
+		return isKnownNonNilAddr(v.Addr)
 	case *ssa.FieldAddr:
 		return facts.proves(v.X)
 	case *ssa.BinOp:
@@ -216,7 +218,7 @@ func (p *context) isProvablyPanicFreeAfterDefer(instr ssa.Instruction, facts def
 			for _, side := range []ssa.Value{v.X, v.Y} {
 				if load, ok := side.(*ssa.UnOp); ok && load.Op == token.MUL &&
 					p.classifyUnOpDeref(load) == unOpDerefElideCompare {
-					if !facts.proves(load.X) {
+					if !isKnownNonNilAddr(load.X) {
 						return false
 					}
 				}

@@ -136,10 +136,10 @@ func namedReturnClosure(x int) (res int) {
 }
 
 func guardedPtrDeref(p *int) int {
+	defer record(1)
 	if p == nil {
 		return 0
 	}
-	defer record(1)
 	return *p
 }
 
@@ -438,31 +438,31 @@ func runeToStringAfterDefer(r rune) string {
 `
 	elidedFuncs := []string{
 		"opendefer.deferredPanic",
-		"opendefer.lockGet",
-		"opendefer.lockMapGet",
 		"opendefer.condPanicFree",
 		"opendefer.mutuallyExclusiveDefers",
 		"opendefer.multiReturnPanicFree",
 		"opendefer.namedReturnClosure",
-		"opendefer.guardedPtrDeref",
 		"opendefer.arithmetic",
 		"opendefer.addrOfProvenArrayElement",
 		"opendefer.selectArrayValue",
 		"opendefer.neverReturns",
-		"opendefer.receiverCheckedAtRegistration",
-		"opendefer.directReceiverCheckedAtRegistration",
 		"opendefer.localReceiverNeedsNoCheck",
 		"opendefer.effectfulArrayRange",
-		"opendefer.discardedDerefProvesNonNil",
 		"opendefer.zeroSizedGlobalsAreNonNil",
 		"opendefer.safeBuiltins",
 		"opendefer.concreteCompositeKey",
-		"opendefer.checkedBeforeRegistration",
-		"opendefer.dereferencedBeforeRegistration",
-		"opendefer.checkedBoxAndCompare",
 		"opendefer.convertPointer",
 	}
 	retainedFuncs := []string{
+		"opendefer.checkedBoxAndCompare",
+		"opendefer.dereferencedBeforeRegistration",
+		"opendefer.checkedBeforeRegistration",
+		"opendefer.discardedDerefProvesNonNil",
+		"opendefer.directReceiverCheckedAtRegistration",
+		"opendefer.receiverCheckedAtRegistration",
+		"opendefer.guardedPtrDeref",
+		"opendefer.lockMapGet",
+		"opendefer.lockGet",
 		"opendefer.deferredPanicWithCall",
 		"opendefer.callsUnknown",
 		"opendefer.twoDefersSamePath",
