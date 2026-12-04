@@ -69,8 +69,34 @@ func TestNativeChannelSignalLifetime(t *testing.T) {
 	patch("runtime/internal/runtime/chan_sync_darwin.go", [][2]string{
 		{"llgo_bind_channel_address_wait", "llgo_lifetime_bind_address_wait"},
 		{"llgo_channel_address_wait", "llgo_lifetime_address_wait"},
+		{"llgo_channel_address_wake_all", "llgo_lifetime_address_wake_all"},
 		{"llgo_channel_address_wake", "llgo_lifetime_address_wake"},
 	})
+	addressSource := filepath.Join(root, "runtime/internal/runtime/chan_sync_address.go")
+	addressCode, err := os.ReadFile(addressSource)
+	if err != nil {
+		t.Fatal(err)
+	}
+	overlay[addressSource] = append(addressCode, `
+func lifetimeCollisionPair() (unsafe.Pointer, unsafe.Pointer, *uint32, *uint32, *uint32) {
+	signals := new([chanDoneBucketCount + 1]chanSignal)
+	seen := make(map[*uint32]*chanSignal)
+	for i := range signals {
+		s := &signals[i]
+		bucket := chanDoneBucket(s)
+		if first := seen[bucket]; first != nil {
+			first.notified = sigPending
+			s.notified = sigPending
+			return unsafe.Pointer(first), unsafe.Pointer(s), &first.notified, &s.notified, bucket
+		}
+		seen[bucket] = s
+	}
+	panic("no colliding completion bucket")
+}
+
+func lifetimeCollisionPark(s unsafe.Pointer) { (*chanSignal)(s).parkFast(nil, false) }
+func lifetimeCollisionReady(s unsafe.Pointer) { (*chanSignal)(s).readyFast() }
+`...)
 	// Compile the shared Go/LLGo testcase with a companion that replaces only
 	// its synchronization factory. Keep each scenario in a separate process so
 	// the C probe can target exactly one wait.
@@ -91,7 +117,10 @@ func TestNativeChannelSignalLifetime(t *testing.T) {
 	companion := filepath.Join(dir, "probe_test.go")
 	if err := os.WriteFile(companion, []byte(`package gotest
 
-import _ "unsafe"
+import (
+	"testing"
+	"unsafe"
+)
 
 const LLGoFiles = "_wrap/channel_signal_lifetime.c"
 
@@ -103,6 +132,58 @@ func lifetimeAwaitWait()
 
 //go:linkname lifetimeCheck C.llgo_lifetime_check
 func lifetimeCheck()
+
+//go:linkname collisionPair github.com/xgo-dev/llgo/runtime/internal/runtime.lifetimeCollisionPair
+func collisionPair() (unsafe.Pointer, unsafe.Pointer, *uint32, *uint32, *uint32)
+
+//go:linkname collisionPark github.com/xgo-dev/llgo/runtime/internal/runtime.lifetimeCollisionPark
+func collisionPark(unsafe.Pointer)
+
+//go:linkname collisionReady github.com/xgo-dev/llgo/runtime/internal/runtime.lifetimeCollisionReady
+func collisionReady(unsafe.Pointer)
+
+//go:linkname bindAddress C.llgo_lifetime_bind_address_wait
+func bindAddress() int32
+
+//go:linkname collisionStart C.llgo_lifetime_collision_start
+func collisionStart(*uint32, *uint32, *uint32)
+
+//go:linkname collisionAwait C.llgo_lifetime_collision_await
+func collisionAwait(int32, uint32)
+
+//go:linkname collisionRelease C.llgo_lifetime_collision_release
+func collisionRelease(int32)
+
+//go:linkname collisionCheck C.llgo_lifetime_collision_check
+func collisionCheck()
+
+func TestCollision(t *testing.T) {
+	if bindAddress() == 0 {
+		t.Skip("requires Darwin address-wait APIs")
+	}
+	a, b, first, second, bucket := collisionPair()
+	collisionStart(first, second, bucket)
+	done1, done2 := make(chan struct{}, 1), make(chan struct{}, 1)
+	go func() { collisionPark(a); done1 <- struct{}{} }()
+	go func() { collisionPark(b); done2 <- struct{}{} }()
+	collisionAwait(0, 0)
+	collisionAwait(1, 0)
+	go collisionReady(a)
+	go collisionReady(b)
+	collisionAwait(0, 1)
+	collisionAwait(1, 1)
+	collisionRelease(0)
+	<-done1
+	collisionAwait(1, 2)
+	select {
+	case <-done2:
+		t.Fatal("second waiter returned on the first signal's completion")
+	default:
+	}
+	collisionRelease(1)
+	<-done2
+	collisionCheck()
+}
 
 func init() {
 	newChannelWaiterSync = func() channelWaiterSync {
@@ -120,6 +201,20 @@ func init() {
 	if _, err := Do([]string{filepath.Join(dir, "channel_waiter_test.go"), filepath.Join(dir, "channel_waiter_norace_test.go"), companion}, conf); err != nil {
 		t.Fatal(err)
 	}
+	t.Run("address-collision", func(t *testing.T) {
+		ctx, cancel := stdcontext.WithTimeout(t.Context(), 30*time.Second)
+		defer cancel()
+		cmd := exec.CommandContext(ctx, conf.OutFile, "-test.v", "-test.run=^TestCollision$")
+		cmd.Env = append(os.Environ(), "LLGO_CHANNEL_LIFETIME_BACKEND=address")
+		out, err := cmd.CombinedOutput()
+		if status, ok := err.(*exec.ExitError); ok && status.ExitCode() == 77 {
+			t.Skip("requires Darwin address-wait APIs")
+		}
+		if err != nil || !strings.Contains(string(out), "--- PASS: TestCollision ") {
+			t.Fatalf("completion bucket collision probe: %v (context: %v)\n%s", err, ctx.Err(), out)
+		}
+	})
+
 	for _, backend := range []string{"condition", "address"} {
 		t.Run(backend, func(t *testing.T) {
 			for _, scenario := range []string{"recv", "send", "close-recv", "close-send"} {
