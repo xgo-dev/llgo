@@ -183,14 +183,6 @@ func splitRecordStrings(rec Record) []string {
 	return []string{symPkg, symName, namePkg, nameName, fileRoot, fileName}
 }
 
-func buildStringTable(strings []string) (map[string]uint32, []uint32, []byte, error) {
-	ids, values, err := assignStringIDs(strings)
-	if err != nil {
-		return nil, nil, nil, err
-	}
-	return buildStringTableWithPoolOrder(ids, values, values[1:])
-}
-
 func buildSortedStringTable(strings []string) (map[string]uint32, []uint32, []byte, error) {
 	ids, values, err := assignStringIDs(strings)
 	if err != nil {
@@ -222,7 +214,11 @@ func buildStringTableWithPoolOrder(ids map[string]uint32, values, poolOrder []st
 	}
 	offsets := make([]uint32, len(values))
 	for id, s := range values {
-		offsets[id] = pool.offsets[s]
+		off, ok := pool.offsets[s]
+		if !ok {
+			return nil, nil, nil, fmt.Errorf("funcinfo: missing pooled offset for %q", s)
+		}
+		offsets[id] = off
 	}
 	return ids, offsets, pool.data, nil
 }

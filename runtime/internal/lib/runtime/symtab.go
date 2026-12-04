@@ -381,16 +381,26 @@ func funcInfoHashString(s string) uintptr {
 func funcInfoSymbolEqual(rec *runtimeFuncInfoRecord, symbol string) bool {
 	if funcInfoStringsFrontCoded() {
 		var stackBuf [256]byte
-		buf := appendFuncInfoName(stackBuf[:0], rec.symbolPkg, rec.symbolName)
-		if len(buf) != len(symbol) {
+		if rec.symbolPkg == 0 {
+			name := funcInfoAppendFrontCoded(stackBuf[:0], rec.symbolName)
+			return bytesEqualString(name, symbol)
+		}
+		// Check package prefix first so linear scans on prebuilt-only compact
+		// tables reject non-matching packages without decoding symbolName.
+		pkg := funcInfoAppendFrontCoded(stackBuf[:0], rec.symbolPkg)
+		pkgLen := len(pkg)
+		if pkgLen == 0 {
+			name := funcInfoAppendFrontCoded(stackBuf[:0], rec.symbolName)
+			return bytesEqualString(name, symbol)
+		}
+		if rec.symbolName == 0 {
+			return bytesEqualString(pkg, symbol)
+		}
+		if len(symbol) <= pkgLen || symbol[pkgLen] != '.' || !bytesEqualString(pkg, symbol[:pkgLen]) {
 			return false
 		}
-		for i := 0; i < len(buf); i++ {
-			if buf[i] != symbol[i] {
-				return false
-			}
-		}
-		return true
+		name := funcInfoAppendFrontCoded(pkg[:0], rec.symbolName)
+		return bytesEqualString(name, symbol[pkgLen+1:])
 	}
 	pkg := funcInfoCString(rec.symbolPkg)
 	name := funcInfoCString(rec.symbolName)
@@ -408,19 +418,26 @@ func funcInfoSymbolEqual(rec *runtimeFuncInfoRecord, symbol string) bool {
 	return cStringCompare(name, symbol[pkgLen+1:]) == 0
 }
 
+func bytesEqualString(b []byte, s string) bool {
+	if len(b) != len(s) {
+		return false
+	}
+	for i := 0; i < len(b); i++ {
+		if b[i] != s[i] {
+			return false
+		}
+	}
+	return true
+}
+
 func funcInfoJoinName(pkgID, nameID uint32) string {
 	if funcInfoStringsFrontCoded() {
-		pkgLen := funcInfoFrontCodedLen(pkgID)
-		nameLen := funcInfoFrontCodedLen(nameID)
-		if pkgLen == 0 && nameLen == 0 {
+		var stackBuf [256]byte
+		buf := appendFuncInfoName(stackBuf[:0], pkgID, nameID)
+		if len(buf) == 0 {
 			return ""
 		}
-		capLen := pkgLen + nameLen
-		if pkgLen > 0 && nameLen > 0 {
-			capLen++
-		}
-		buf := make([]byte, 0, capLen)
-		return string(appendFuncInfoName(buf, pkgID, nameID))
+		return string(buf)
 	}
 	pkg := funcInfoCString(pkgID)
 	name := funcInfoCString(nameID)
@@ -490,14 +507,12 @@ func appendFuncInfoName(dst []byte, pkgID, nameID uint32) []byte {
 
 func funcInfoJoinFile(rootID, nameID uint32) string {
 	if funcInfoStringsFrontCoded() {
-		rootLen := funcInfoFrontCodedLen(rootID)
-		nameLen := funcInfoFrontCodedLen(nameID)
-		if rootLen == 0 && nameLen == 0 {
+		var stackBuf [256]byte
+		buf := funcInfoAppendFrontCoded(stackBuf[:0], rootID)
+		buf = funcInfoAppendFrontCoded(buf, nameID)
+		if len(buf) == 0 {
 			return ""
 		}
-		buf := make([]byte, 0, rootLen+nameLen)
-		buf = funcInfoAppendFrontCoded(buf, rootID)
-		buf = funcInfoAppendFrontCoded(buf, nameID)
 		return string(buf)
 	}
 	root := funcInfoCString(rootID)

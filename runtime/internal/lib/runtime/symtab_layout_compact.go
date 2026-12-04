@@ -19,8 +19,18 @@ func funcInfoPrebuiltOnly() bool {
 	return runtimeFuncInfoLayout&runtimeFuncInfoPrebuiltOnly != 0
 }
 
-// The synthetic entry object sets these bits for the linked metadata. Runtime
-// archives in this profile can consume either width and share the same cache.
+// Keep in sync with buildfuncinfo.FrontCodeBlockSize and
+// buildfuncinfo.EncodeFrontCodedStrings.
+const (
+	runtimeFuncInfoFrontCodeBlockSize  = 16
+	runtimeFuncInfoFrontCodeBlockShift = 4
+	runtimeFuncInfoFrontCodeBlockMask  = runtimeFuncInfoFrontCodeBlockSize - 1
+)
+
+// The synthetic entry object sets these bits for the linked metadata: record
+// field widths, string offset widths, packed records, prebuilt-only tables,
+// and block-16 front-coded strings. Runtime archives in this profile can
+// consume every combination and share the same cache.
 //
 //go:linkname runtimeFuncInfoLayout C.__llgo_funcinfo_layout
 var runtimeFuncInfoLayout uint8
@@ -111,14 +121,26 @@ func funcInfoStringsFrontCoded() bool {
 
 func funcInfoStringOffsetCount() uintptr {
 	if funcInfoStringsFrontCoded() {
-		return (runtimeFuncInfoStringCount + 15) >> 4
+		return (runtimeFuncInfoStringCount + runtimeFuncInfoFrontCodeBlockMask) >> runtimeFuncInfoFrontCodeBlockShift
 	}
 	return runtimeFuncInfoStringCount
 }
 
-func readFuncInfoFrontCodeVarint(p unsafe.Pointer) (int, unsafe.Pointer) {
+func funcInfoFrontCodeBlockBounds(block uintptr) (p, end unsafe.Pointer) {
+	base := unsafe.Pointer(runtimeFuncInfoStrings)
+	p = unsafe.Add(base, uintptr(funcInfoStringOffset(block)))
+	if block+1 < funcInfoStringOffsetCount() {
+		end = unsafe.Add(base, uintptr(funcInfoStringOffset(block+1)))
+	}
+	return p, end
+}
+
+func readFuncInfoFrontCodeVarint(p, end unsafe.Pointer) (int, unsafe.Pointer) {
 	v := 0
-	for shift := uint(0); ; shift += 7 {
+	for shift := uint(0); shift < 35; shift += 7 {
+		if end != nil && uintptr(p) >= uintptr(end) {
+			return -1, nil
+		}
 		b := *(*byte)(p)
 		p = unsafe.Add(p, 1)
 		v |= int(b&0x7f) << shift
@@ -126,6 +148,7 @@ func readFuncInfoFrontCodeVarint(p unsafe.Pointer) (int, unsafe.Pointer) {
 			return v, p
 		}
 	}
+	return -1, nil
 }
 
 func funcInfoAppendFrontCoded(dst []byte, id uint32) []byte {
@@ -134,16 +157,24 @@ func funcInfoAppendFrontCoded(dst []byte, id uint32) []byte {
 		return dst
 	}
 	start := len(dst)
-	p := unsafe.Add(unsafe.Pointer(runtimeFuncInfoStrings), uintptr(funcInfoStringOffset(uintptr(id>>4))))
-	for step := 0; step <= int(id&15); step++ {
+	p, end := funcInfoFrontCodeBlockBounds(uintptr(id >> runtimeFuncInfoFrontCodeBlockShift))
+	for step := 0; step <= int(id&runtimeFuncInfoFrontCodeBlockMask); step++ {
+		if end != nil && uintptr(p) >= uintptr(end) {
+			return dst[:start]
+		}
 		lcp := int(*(*byte)(p))
 		p = unsafe.Add(p, 1)
-		sufLen, next := readFuncInfoFrontCodeVarint(p)
+		sufLen, next := readFuncInfoFrontCodeVarint(p, end)
+		if sufLen < 0 || next == nil || (end != nil && uintptr(next)+uintptr(sufLen) > uintptr(end)) {
+			return dst[:start]
+		}
 		p = next
 		if step == 0 {
 			dst = dst[:start]
 		} else if start+lcp <= len(dst) {
 			dst = dst[:start+lcp]
+		} else {
+			return dst[:start]
 		}
 		for i := 0; i < sufLen; i++ {
 			dst = append(dst, *(*byte)(unsafe.Add(p, i)))
@@ -158,17 +189,25 @@ func funcInfoFrontCodedLen(id uint32) int {
 		uintptr(id) >= runtimeFuncInfoStringCount {
 		return 0
 	}
-	p := unsafe.Add(unsafe.Pointer(runtimeFuncInfoStrings), uintptr(funcInfoStringOffset(uintptr(id>>4))))
+	p, end := funcInfoFrontCodeBlockBounds(uintptr(id >> runtimeFuncInfoFrontCodeBlockShift))
 	curLen := 0
-	for step := 0; step <= int(id&15); step++ {
+	for step := 0; step <= int(id&runtimeFuncInfoFrontCodeBlockMask); step++ {
+		if end != nil && uintptr(p) >= uintptr(end) {
+			return 0
+		}
 		lcp := int(*(*byte)(p))
 		p = unsafe.Add(p, 1)
-		sufLen, next := readFuncInfoFrontCodeVarint(p)
+		sufLen, next := readFuncInfoFrontCodeVarint(p, end)
+		if sufLen < 0 || next == nil || (end != nil && uintptr(next)+uintptr(sufLen) > uintptr(end)) {
+			return 0
+		}
 		p = unsafe.Add(next, sufLen)
 		if step == 0 {
 			curLen = sufLen
-		} else {
+		} else if lcp <= curLen {
 			curLen = lcp + sufLen
+		} else {
+			return 0
 		}
 	}
 	return curLen
@@ -180,10 +219,13 @@ func funcInfoFrontCodedByteEnd() uintptr {
 	}
 	lastID := runtimeFuncInfoStringCount - 1
 	base := unsafe.Pointer(runtimeFuncInfoStrings)
-	p := unsafe.Add(base, uintptr(funcInfoStringOffset(lastID>>4)))
-	for step := uintptr(0); step <= lastID&15; step++ {
+	p := unsafe.Add(base, uintptr(funcInfoStringOffset(lastID>>runtimeFuncInfoFrontCodeBlockShift)))
+	for step := uintptr(0); step <= lastID&runtimeFuncInfoFrontCodeBlockMask; step++ {
 		p = unsafe.Add(p, 1)
-		sufLen, next := readFuncInfoFrontCodeVarint(p)
+		sufLen, next := readFuncInfoFrontCodeVarint(p, nil)
+		if sufLen < 0 || next == nil {
+			return 0
+		}
 		p = unsafe.Add(next, sufLen)
 	}
 	return uintptr(p) - uintptr(base)

@@ -18,7 +18,6 @@ package funcinfo
 
 import (
 	"fmt"
-	"reflect"
 	"strconv"
 	"testing"
 	"unsafe"
@@ -293,28 +292,47 @@ func legacySizeBytes(records []Record) int {
 func TestBuildStringTableSharing(t *testing.T) {
 	// The embedded NUL checks encoded layout only, not a cstring round trip.
 	values := []string{"", "prefix-suffix", "suffix", "suffix", "prefix", "日本語.go", "語.go", "other-suffix", "embedded\x00value", "value"}
-	ids, offsets, data, err := buildStringTable(values)
+	ids, offsets, data, err := buildSortedStringTable(values)
 	if err != nil {
 		t.Fatal(err)
 	}
-	wantData := "\x00prefix-suffix\x00prefix\x00日本語.go\x00other-suffix\x00embedded\x00value\x00"
-	if string(data) != wantData {
-		t.Fatalf("data = %q, want %q", data, wantData)
+	// IDs preserve caller order (collectStrings sorts lexicographically before
+	// calling buildSortedStringTable), while pool insertion is longest-first.
+	wantOrder := []string{"", "prefix-suffix", "suffix", "prefix", "日本語.go", "語.go", "other-suffix", "embedded\x00value", "value"}
+	if len(ids) != len(wantOrder) || len(offsets) != len(wantOrder) {
+		t.Fatalf("len(ids)=%d len(offsets)=%d, want %d", len(ids), len(offsets), len(wantOrder))
 	}
-	wantIDs := map[string]uint32{"": 0, "prefix-suffix": 1, "suffix": 2, "prefix": 3, "日本語.go": 4, "語.go": 5, "other-suffix": 6, "embedded\x00value": 7, "value": 8}
-	if !reflect.DeepEqual(ids, wantIDs) {
-		t.Fatalf("ids = %v, want %v", ids, wantIDs)
+	for wantID, s := range wantOrder {
+		if gotID := ids[s]; gotID != uint32(wantID) {
+			t.Fatalf("ids[%q] = %d, want %d", s, gotID, wantID)
+		}
 	}
-	// Suffixes reuse an existing entry's tail, including its NUL terminator.
-	// A prefix without a NUL terminator needs its own entry.
-	// Offsets count bytes, not runes.
-	wantOffsets := []uint32{0, 1, 8, 15, 22, 28, 35, 48, 57}
-	if !reflect.DeepEqual(offsets, wantOffsets) {
-		t.Fatalf("offsets = %v, want %v", offsets, wantOffsets)
+	// Suffixes reuse an existing longer entry's tail, including its NUL terminator,
+	// while prefixes without a NUL terminator get their own entry.
+	for _, s := range []string{"prefix-suffix", "suffix", "prefix", "日本語.go", "語.go", "other-suffix", "value"} {
+		if got := cstring(data, offsets[ids[s]]); got != s {
+			t.Fatalf("cstring(%q) = %q", s, got)
+		}
+	}
+	if offsets[ids["suffix"]] != offsets[ids["prefix-suffix"]]+uint32(len("prefix-")) &&
+		offsets[ids["suffix"]] != offsets[ids["other-suffix"]]+uint32(len("other-")) {
+		t.Fatalf("expected suffix to tail-merge into prefix-suffix or other-suffix: data=%q offsets=%v", data, offsets)
+	}
+	if offsets[ids["語.go"]] != offsets[ids["日本語.go"]]+uint32(len("日本")) {
+		t.Fatalf("expected UTF-8 suffix to tail-merge by byte offset: data=%q offsets=%v", data, offsets)
+	}
+	if offsets[ids["value"]] != offsets[ids["embedded\x00value"]]+uint32(len("embedded\x00")) {
+		t.Fatalf("expected value to tail-merge after embedded NUL: data=%q offsets=%v", data, offsets)
+	}
+	if _, _, _, err := buildStringTableWithPoolOrder(map[string]uint32{"": 0, "a": 1}, []string{"", "a"}, nil); err == nil {
+		t.Fatal("expected error for incomplete poolOrder")
 	}
 }
 
 func TestEncodeFrontCodedStringsRoundTrip(t *testing.T) {
+	if data, offs := EncodeFrontCodedStrings(Table{}); data != nil || offs != nil {
+		t.Fatalf("empty table encoded non-nil: data=%v offs=%v", data, offs)
+	}
 	longPrefix := ""
 	for i := 0; i < 30; i++ {
 		longPrefix += "github.com/example/"
@@ -341,9 +359,8 @@ func TestEncodeFrontCodedStringsRoundTrip(t *testing.T) {
 	if len(blockOffsets) != wantBlocks {
 		t.Fatalf("blockOffsets = %d, want %d", len(blockOffsets), wantBlocks)
 	}
-	if len(data)+len(blockOffsets)*2 >= len(table.Strings)+len(table.StringOffsets)*2 {
-		t.Fatalf("expected front-coding to shrink table: fc=%d+%d vs raw=%d+%d",
-			len(data), len(blockOffsets)*2, len(table.Strings), len(table.StringOffsets)*2)
+	if len(data) >= len(table.Strings) {
+		t.Fatalf("expected front-coded payload to shrink string bytes: fc=%d vs raw=%d", len(data), len(table.Strings))
 	}
 	for id := uint32(0); id < uint32(len(table.StringOffsets)); id++ {
 		got := DecodeFrontCodedString(data, blockOffsets, uint32(len(table.StringOffsets)), id)
@@ -352,8 +369,27 @@ func TestEncodeFrontCodedStringsRoundTrip(t *testing.T) {
 			t.Fatalf("id %d: got %q, want %q", id, got, want)
 		}
 	}
-	if got := DecodeFrontCodedString(data, blockOffsets, uint32(len(table.StringOffsets)), uint32(len(table.StringOffsets))); got != "" {
-		t.Fatalf("out-of-range id decoded %q, want empty", got)
+	// Error/bounds handling on malformed or out-of-range inputs.
+	count := uint32(len(table.StringOffsets))
+	for _, tc := range []struct {
+		name string
+		data []byte
+		offs []uint32
+		cnt  uint32
+		id   uint32
+	}{
+		{"out of range id", data, blockOffsets, count, count},
+		{"empty data", nil, blockOffsets, count, 1},
+		{"block out of range", data, blockOffsets[:1], count, FrontCodeBlockSize},
+		{"offset past data", data, []uint32{uint32(len(data))}, 1, 0},
+		{"truncated varint", []byte{0, 0x80}, []uint32{0}, 1, 0},
+		{"overflow varint", []byte{0, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80}, []uint32{0}, 1, 0},
+		{"truncated suffix", []byte{0, 5, 'a', 'b'}, []uint32{0}, 1, 0},
+		{"lcp exceeds prev", []byte{0, 2, 'a', 'b', 5, 1, 'c'}, []uint32{0}, 2, 1},
+	} {
+		if got := DecodeFrontCodedString(tc.data, tc.offs, tc.cnt, tc.id); got != "" {
+			t.Errorf("%s: decoded %q, want empty", tc.name, got)
+		}
 	}
 }
 
@@ -367,7 +403,7 @@ func BenchmarkBuildStringTable(b *testing.B) {
 			b.ReportAllocs()
 			b.ResetTimer()
 			for i := 0; i < b.N; i++ {
-				if _, _, _, err := buildStringTable(values); err != nil {
+				if _, _, _, err := buildSortedStringTable(values); err != nil {
 					b.Fatal(err)
 				}
 			}

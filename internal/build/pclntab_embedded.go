@@ -272,9 +272,9 @@ func rewriteEmbeddedPCLNIR(path string, data pclnmap.Data) error {
 	}
 	defer mod.Dispose()
 	layout := mod.NamedGlobal(funcInfoLayoutSymbol)
-	recordData, _, layoutFlags := encodeEmbeddedFuncInfo(lc, data.Table, !layout.IsNil())
+	recordData, layoutFlags := encodeEmbeddedFuncInfo(lc, data.Table, !layout.IsNil())
 	stringsBytes, stringOffsets, offsetType, stringLayoutFlags := encodeEmbeddedFuncInfoStrings(lc, data.Table, !layout.IsNil())
-	layoutFlags = (layoutFlags &^ funcInfoShortOffsets) | stringLayoutFlags
+	layoutFlags |= stringLayoutFlags
 	prebuiltOnly := false
 	if !layout.IsNil() {
 		if init := layout.Initializer(); !init.IsNil() && !init.IsAConstantInt().IsNil() {
