@@ -21,6 +21,10 @@ PassPluginLibraryInfo getLLGOLTOPluginInfo() {
                     llgo::addLLGOPreGlobalDCEPipeline(MPM);
                     return true;
                   }
+                  if (Name == llgo::LLGOStringPoolPassName) {
+                    llgo::addLLGOStringPoolPass(MPM);
+                    return true;
+                  }
                   return false;
                 });
 
@@ -31,6 +35,7 @@ PassPluginLibraryInfo getLLGOLTOPluginInfo() {
             PB.registerFullLinkTimeOptimizationLastEPCallback(
                 [](ModulePassManager &MPM, OptimizationLevel) {
                   llgo::addLLGOTypeIDExportCleanupPass(MPM);
+                  llgo::addLLGOLateStringPoolPass(MPM);
                 });
           }};
 }

@@ -19,6 +19,7 @@ add_llvm_pass_plugin(LLGOLTOPlugin
   LLGOLTOPlugin.cpp
   LLGOInterfaceMethodTypeIDPass.cpp
   LLGOReflectMethodByNamePass.cpp
+  LLGOStringPoolPass.cpp
   LLGOTypeIDExportCleanupPass.cpp
 )
 
