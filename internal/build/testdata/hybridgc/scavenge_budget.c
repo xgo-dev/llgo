@@ -38,6 +38,11 @@ int main(void) {
     assert(failures > 0 && successes == 1);
     assert(first.scavenged_bytes == 0 && second.scavenged_bytes == target);
     assert(g_gc.free_unscavenged_bytes == keep && atomic_load(&g_gc.scavenged_bytes) == target);
+    assert(g_gc.heap_released_bytes == target);
+    assert(span_list_pop(&g_gc.free_spans[0]) == &first);
+    g_gc.free_unscavenged_bytes -= keep;
+    assert(pop_free_span_locked(pages) == &second);
+    assert(g_gc.heap_released_bytes == 0 && atomic_load(&g_gc.scavenged_bytes) == target);
     pthread_mutex_destroy(&g_gc.heap_mu);
     return 0;
 }

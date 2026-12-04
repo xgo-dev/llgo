@@ -299,6 +299,10 @@ func AddCleanupPtr(ptr unsafe.Pointer, cleanup func()) (cancel func()) {
 func AddCancelableCleanupPtr(ptr unsafe.Pointer, cleanup func()) uint64 {
 	e := newCancelableCleanup(cleanup)
 	e.hgcID = hybridgc.AddCleanup(c.Pointer(ptr), hybridCleanupCallback, c.Pointer(e))
+	if e.hgcID == 0 {
+		StopCleanupPtr(e.id)
+		return 0
+	}
 	return e.id
 }
 

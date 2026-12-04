@@ -36,8 +36,6 @@ const (
 	hgcWBStructBitmapFunc        = "llgo_hgc_wb_struct_bitmap"
 	hgcWBClearFunc               = "llgo_hgc_wb_clear"
 	hgcWBParkFunc                = "llgo_hgc_wb_park"
-	hgcWBCritEnterFunc           = "llgo_hgc_wb_crit_enter"
-	hgcWBCritExitFunc            = "llgo_hgc_wb_crit_exit"
 	hgcStorePtrFunc              = "llgo_hgc_store_ptr"
 	hgcStorePtrConstFunc         = "llgo_hgc_store_ptr_const"
 	hgcStorePtrFreshFunc         = "llgo_hgc_store_ptr_fresh"
@@ -177,14 +175,6 @@ func (p Package) wbDeclareFunc(name string, paramTypes []llvm.Type, preserveMost
 
 func (p Package) wbParkFunc() (llvm.Value, llvm.Type) {
 	return p.wbDeclareFunc(hgcWBParkFunc, nil, true, true)
-}
-
-func (p Package) wbCritEnterFunc() (llvm.Value, llvm.Type) {
-	return p.wbDeclareFunc(hgcWBCritEnterFunc, nil, false, false)
-}
-
-func (p Package) wbCritExitFunc() (llvm.Value, llvm.Type) {
-	return p.wbDeclareFunc(hgcWBCritExitFunc, nil, false, false)
 }
 
 func (p Package) wbPtrFunc() (llvm.Value, llvm.Type) {
@@ -504,7 +494,11 @@ func (b Builder) emitOpaquePinPointer(ptr llvm.Value) llvm.Value {
 	ptrTy := b.Prog.tyVoidPtr()
 	fnTy := llvm.FunctionType(ptrTy, []llvm.Type{ptrTy}, false)
 	asm := llvm.InlineAsm(fnTy, "", "=r,0", true, false, llvm.InlineAsmDialectATT, false)
-	return b.impl.CreateCall(fnTy, asm, []llvm.Value{ptr}, "")
+	pin := b.impl.CreateCall(fnTy, asm, []llvm.Value{ptr}, "")
+	pin.AddCallSiteAttribute(-1, b.Prog.ctx.CreateEnumAttribute(llvm.AttributeKindID("nounwind"), 0))
+	// Keep the compiler memory effects: sideeffect plus memory(none) would
+	// not order this pin before the volatile memory access in the barrier.
+	return pin
 }
 
 func (b Builder) insertForPath(agg llvm.Value, indices []int, leaf llvm.Value) llvm.Value {
@@ -660,18 +654,6 @@ func (b Builder) emitWriteBarrierProtected(slowBody func(Builder), doWrite func(
 
 	b.SetBlockEx(blks[3], AtEnd, false)
 	b.blk.last = blks[3].last
-}
-
-// emitWriteBarrierNoSplit protects [checked barrier -> actual write] without
-// splitting the current basic block (used when inserting before an existing
-// terminator).
-func (b Builder) emitWriteBarrierNoSplit(checkedSlowBody func(Builder), doWrite func(Builder)) {
-	enterFn, enterTy := b.Pkg.wbCritEnterFunc()
-	b.wbCall(enterFn, enterTy, nil)
-	checkedSlowBody(b)
-	doWrite(b)
-	exitFn, exitTy := b.Pkg.wbCritExitFunc()
-	b.wbCall(exitFn, exitTy, nil)
 }
 
 type wbPtrFieldPath struct {
@@ -902,9 +884,9 @@ func (b Builder) emitStorePtrOutOfLine(dst, val llvm.Value, freshZero bool) llvm
 	return b.wbCall(fn, fnTy, []llvm.Value{dst, val})
 }
 
-// emitStoreOutOfLine emits straight-line out-of-line write-barrier store
-// helper calls (preserving [check -> barrier -> store] inside the runtime
-// helper's non-preemptible critical region without splitting the caller block).
+// emitStoreOutOfLine emits straight-line calls without splitting the caller
+// block. Scalar pointer helpers pin their operands through the barrier check
+// and store. The non-heap constant and bulk helpers use a critical region.
 func (b Builder) emitStoreOutOfLine(dst, val llvm.Value, sizeBytes uint64, freshZero bool) llvm.Value {
 	vt := val.Type()
 	if vt.TypeKind() == llvm.PointerTypeKind {

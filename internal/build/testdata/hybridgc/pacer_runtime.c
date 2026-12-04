@@ -30,7 +30,7 @@ static void *exiting_black_alloc_worker(void *raw) {
 
 static void test_exact_black_alloc_accounting(HGCThread *th) {
     /* Start from a clean idle state with automatic GC disabled. */
-    th->local_alloc_bytes = 0;
+    th->paced_alloc_bytes = atomic_load_explicit(&th->alloc_bytes, memory_order_relaxed);
     th->local_scan_alloc_bytes = 0;
     th->local_black_alloc_bytes = 0;
     th->black_alloc_epoch = 0;
@@ -43,7 +43,7 @@ static void test_exact_black_alloc_accounting(HGCThread *th) {
         void *p = hgc_alloc_atomic(th, 1024);
         assert(p != NULL);
     }
-    assert(th->local_alloc_bytes == 31u * 1024u);
+    assert(atomic_load_explicit(&th->alloc_bytes, memory_order_relaxed) - th->paced_alloc_bytes == 31u * 1024u);
     assert(th->local_black_alloc_bytes == 0);
 
     /* 2. Enter a simulated mark phase. */
@@ -220,6 +220,24 @@ static void test_mid_cycle_set_gc_percent_updates_assist(void) {
     (void)llgo_hgc_set_gc_percent(-1);
 }
 
+static void test_exiting_thread_triggers_gc(HGCThread *th) {
+    /* Reset prior fixture accounting. The worker's 2 KiB never reach the
+     * normal batching threshold, so only unregister can request this GC. */
+    atomic_store(&g_gc.bytes_since_gc, 0);
+    atomic_store(&g_gc.trigger_gc_bytes, 2048);
+    uint32_t before = atomic_load(&g_gc.num_gc);
+    ExitingBlackAllocArg arg = {.count = 2, .size = 1024};
+    pthread_t worker;
+    assert(pthread_create(&worker, NULL, exiting_black_alloc_worker, &arg) == 0);
+    assert(pthread_join(worker, NULL) == 0);
+    uint64_t deadline = now_ns() + 3000000000ULL;
+    while (atomic_load(&g_gc.num_gc) == before && now_ns() < deadline) {
+        hgc_safepoint(th);
+        sched_yield();
+    }
+    assert(atomic_load(&g_gc.num_gc) > before);
+}
+
 int main(void) {
     HGCConfig cfg = {.gogc = -1, .mark_workers = 2};
     hgc_init(&cfg);
@@ -229,6 +247,7 @@ int main(void) {
 
     test_exact_black_alloc_accounting(th);
     test_mid_cycle_set_gc_percent_updates_assist();
+    test_exiting_thread_triggers_gc(th);
 
     hgc_unregister_thread(th);
     hgc_shutdown();

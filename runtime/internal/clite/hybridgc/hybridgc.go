@@ -157,4 +157,4 @@ func DrainFinalizers()
 
 //go:noescape
 //go:linkname GetMemStats C.llgo_hgc_get_memstats
-func GetMemStats(heapAlloc, totalAlloc, heapSys, heapInuse, mallocs, frees *uint64, numGC *uint32, pauseTotalNs *uint64)
+func GetMemStats(heapAlloc, totalAlloc, heapSys, heapInuse, heapReleased, mallocs, frees *uint64, numGC *uint32, pauseTotalNs *uint64)

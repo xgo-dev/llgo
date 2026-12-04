@@ -406,11 +406,14 @@ struct HGCThread {
     WorkBuf *gcw;
 
     /* Thread-local allocation, black-alloc, assist-debt & write-barrier accounting */
-    uint64_t local_alloc_bytes;
+    /* The owning thread is the sole writer. Readers hold thread_mu to keep
+     * this record alive and serialize the transfer on unregister. */
+    _Atomic uint64_t alloc_bytes;
+    uint64_t paced_alloc_bytes;
     uint64_t local_scan_alloc_bytes;
     uint64_t local_black_alloc_bytes;
     uint64_t black_alloc_epoch;
-    uint64_t local_mallocs;
+    _Atomic uint64_t mallocs;
     uint64_t local_wb_shaded;
     uint64_t assist_debt_bytes;
     uint64_t assist_epoch;
@@ -455,8 +458,9 @@ static struct {
     Span *all_spans;
     Span *large_inuse;
     Span *special_spans;
-    uint64_t heap_sys_bytes;
+    _Atomic uint64_t heap_sys_bytes;
     uint64_t heap_inuse_bytes;
+    uint64_t heap_released_bytes;
     uint64_t free_unscavenged_bytes;
     _Atomic uint64_t sweep_reclaimed_bytes;
 
@@ -561,8 +565,8 @@ static struct {
     uint64_t pacer_cycle_globals_scan;
     uint64_t pacer_cycle_heap_scan_start;
 
-    _Atomic uint64_t total_alloc_bytes;
-    _Atomic uint64_t total_mallocs;
+    uint64_t retired_alloc_bytes; /* protected by thread_mu */
+    uint64_t retired_mallocs;
     _Atomic uint64_t total_frees;
     _Atomic uint64_t bytes_since_gc;
     _Atomic uint64_t scannable_bytes_since_gc;
@@ -1020,7 +1024,7 @@ static bool grow_arena_locked(size_t min_bytes) {
 
     g_gc.bump_cur = aligned;
     g_gc.bump_end = aligned + req;
-    g_gc.heap_sys_bytes += req;
+    atomic_fetch_add_explicit(&g_gc.heap_sys_bytes, req, memory_order_relaxed);
     return true;
 }
 
@@ -2041,6 +2045,7 @@ static Span *split_free_span_locked(SpanList lists[16], Span *big, uint32_t npag
         if (new_scav > big->scavenged_bytes) {
             new_scav = big->scavenged_bytes;
         }
+        g_gc.heap_released_bytes -= big->scavenged_bytes - new_scav;
         big->scavenged_bytes = new_scav;
         if (new_scav > 0) {
             big->scavenged = 1;
@@ -2105,7 +2110,11 @@ static Span *pop_free_span_locked(uint32_t npages) {
     if (s) {
         return s;
     }
-    return pop_from_span_lists_locked(g_gc.scavenged_spans, npages, false);
+    s = pop_from_span_lists_locked(g_gc.scavenged_spans, npages, false);
+    if (s) {
+        g_gc.heap_released_bytes -= s->scavenged_bytes;
+    }
+    return s;
 }
 
 static Span *alloc_large_span_unlinked(uint32_t npages, uint8_t span_class, size_t elem_size) {
@@ -2915,6 +2924,38 @@ void *hgc_do_blocking(HGCThread *th, HGCBlockingFn fn, void *arg) {
  * Fast-Path Allocation (64-bit allocCache + Per-Object HeapBits + PageCache)
  * -------------------------------------------------------------------------- */
 
+static inline uint64_t publish_pacer_batch(HGCThread *th, uint64_t total) {
+    uint64_t b = total - th->paced_alloc_bytes;
+    th->paced_alloc_bytes = total;
+    uint64_t sb = th->local_scan_alloc_bytes;
+    th->local_scan_alloc_bytes = 0;
+    if (sb > 0) {
+        atomic_fetch_add_explicit(&g_gc.scannable_bytes_since_gc, sb, memory_order_relaxed);
+    }
+    return atomic_fetch_add_explicit(&g_gc.bytes_since_gc, b, memory_order_relaxed) + b;
+}
+
+static inline void account_allocation(HGCThread *th, size_t billed, bool scan) {
+    uint64_t total = atomic_load_explicit(&th->alloc_bytes, memory_order_relaxed) + billed;
+    atomic_store_explicit(&th->alloc_bytes, total, memory_order_relaxed);
+    uint64_t count = atomic_load_explicit(&th->mallocs, memory_order_relaxed);
+    atomic_store_explicit(&th->mallocs, count + 1, memory_order_relaxed);
+    if (scan) {
+        th->local_scan_alloc_bytes += billed;
+    }
+    uint64_t batch = total - th->paced_alloc_bytes;
+    if (__builtin_expect(batch >= 32768u, 0)) {
+        uint64_t since = publish_pacer_batch(th, total);
+        if (atomic_load_explicit(&g_gc.gc_phase, memory_order_relaxed) == GC_MARK) {
+            mutator_assist_mark(th, (size_t)batch);
+        } else if (since >= atomic_load_explicit(&g_gc.trigger_gc_bytes, memory_order_relaxed)) {
+            crit_enter(th);
+            trigger_gc_async();
+            crit_exit(th);
+        }
+    }
+}
+
 static Span *alloc_large_span_cached(HGCThread *th, uint32_t npages, size_t elem_size,
                                      uint8_t span_class) {
     bool noscan = (span_class & 1u) != 0;
@@ -3267,33 +3308,7 @@ static void *alloc_internal(HGCThread *th, size_t size, const uint8_t *gcdata, s
         memset(ptr, 0, size);
     }
 
-    /* Batch accounting (outside crit_depth, 1 check per 32 KiB) */
-    th->local_alloc_bytes += billed;
-    if (!noscan) {
-        th->local_scan_alloc_bytes += billed;
-    }
-    th->local_mallocs++;
-    if (__builtin_expect(th->local_alloc_bytes >= 32768u, 0)) {
-        uint64_t b = th->local_alloc_bytes;
-        uint64_t sb = th->local_scan_alloc_bytes;
-        uint64_t m = th->local_mallocs;
-        th->local_alloc_bytes = 0;
-        th->local_scan_alloc_bytes = 0;
-        th->local_mallocs = 0;
-        atomic_fetch_add_explicit(&g_gc.total_alloc_bytes, b, memory_order_relaxed);
-        atomic_fetch_add_explicit(&g_gc.total_mallocs, m, memory_order_relaxed);
-        if (sb > 0) {
-            atomic_fetch_add_explicit(&g_gc.scannable_bytes_since_gc, sb, memory_order_relaxed);
-        }
-        uint64_t since = atomic_fetch_add_explicit(&g_gc.bytes_since_gc, b, memory_order_relaxed) + b;
-        if (atomic_load_explicit(&g_gc.gc_phase, memory_order_relaxed) == GC_MARK) {
-            mutator_assist_mark(th, (size_t)b);
-        } else if (since >= atomic_load_explicit(&g_gc.trigger_gc_bytes, memory_order_relaxed)) {
-            crit_enter(th);
-            trigger_gc_async();
-            crit_exit(th);
-        }
-    }
+    account_allocation(th, billed, !noscan);
     return ptr;
 }
 
@@ -3327,35 +3342,6 @@ static inline void hgc_fast_crit_exit(HGCThread *th) {
     }
 }
 
-static inline void hgc_fast_account_idle(HGCThread *th, uint32_t billed, bool scan) {
-    th->local_alloc_bytes += billed;
-    if (scan) {
-        th->local_scan_alloc_bytes += billed;
-    }
-    th->local_mallocs++;
-    if (__builtin_expect(th->local_alloc_bytes >= 32768u, 0)) {
-        uint64_t b = th->local_alloc_bytes;
-        uint64_t sb = th->local_scan_alloc_bytes;
-        uint64_t m = th->local_mallocs;
-        th->local_alloc_bytes = 0;
-        th->local_scan_alloc_bytes = 0;
-        th->local_mallocs = 0;
-        atomic_fetch_add_explicit(&g_gc.total_alloc_bytes, b, memory_order_relaxed);
-        atomic_fetch_add_explicit(&g_gc.total_mallocs, m, memory_order_relaxed);
-        if (sb > 0) {
-            atomic_fetch_add_explicit(&g_gc.scannable_bytes_since_gc, sb, memory_order_relaxed);
-        }
-        uint64_t since = atomic_fetch_add_explicit(&g_gc.bytes_since_gc, b, memory_order_relaxed) + b;
-        if (atomic_load_explicit(&g_gc.gc_phase, memory_order_relaxed) == GC_MARK) {
-            mutator_assist_mark(th, (size_t)b);
-        } else if (since >= atomic_load_explicit(&g_gc.trigger_gc_bytes, memory_order_relaxed)) {
-            crit_enter(th);
-            trigger_gc_async();
-            crit_exit(th);
-        }
-    }
-}
-
 static inline void *hgc_alloc_small_scanned_fast(HGCThread *th, size_t size,
                                                  const uint8_t *gcdata, size_t ptr_bytes) {
     if (__builtin_expect(th != NULL && g_gc.use_alloc_cache && size < MAX_SMALL_SIZE, 1)) {
@@ -3380,7 +3366,7 @@ static inline void *hgc_alloc_small_scanned_fast(HGCThread *th, size_t size,
                 s->alloc_bits[idx >> 6] |= (1ULL << (idx & 63u));
                 s->alloc_count++;
                 hgc_fast_crit_exit(th);
-                hgc_fast_account_idle(th, billed, true);
+                account_allocation(th, billed, true);
                 return ptr;
             }
         }
@@ -3427,7 +3413,7 @@ void *hgc_alloc_atomic(HGCThread *th, size_t size) {
                 void *ptr = (void *)(s->start + (uintptr_t)idx * s->elem_size);
                 uint32_t billed = (uint32_t)s->elem_size;
                 hgc_fast_crit_exit(th);
-                hgc_fast_account_idle(th, billed, false);
+                account_allocation(th, billed, false);
                 return ptr;
             }
         }
@@ -3456,7 +3442,7 @@ void *hgc_alloc_atomic_z(HGCThread *th, size_t size) {
                 uint32_t billed = (uint32_t)s->elem_size;
                 hgc_fast_crit_exit(th);
                 hgc_fast_zero(ptr, size);
-                hgc_fast_account_idle(th, billed, false);
+                account_allocation(th, billed, false);
                 return ptr;
             }
         }
@@ -4309,56 +4295,40 @@ static void enqueue_ready_special_locked(Special *sp) {
     }
 }
 
+static void *wait_finalizer_work(void *unused) {
+    (void)unused;
+    pthread_mutex_lock(&g_gc.fin_mu);
+    while (!g_gc.fin_head && !atomic_load_explicit(&g_gc.gc_shutdown, memory_order_acquire)) {
+        pthread_cond_wait(&g_gc.fin_cond, &g_gc.fin_mu);
+    }
+    pthread_mutex_unlock(&g_gc.fin_mu);
+    return NULL;
+}
+
 static void *finalizer_worker_main(void *unused) {
     (void)unused;
     int stack_anchor = 0;
     HGCThread *th = hgc_register_thread(&stack_anchor);
 
     for (;;) {
+        crit_enter(th);
         pthread_mutex_lock(&g_gc.fin_mu);
-        while (!g_gc.fin_head && !atomic_load_explicit(&g_gc.gc_shutdown, memory_order_acquire)) {
-            th->gc_crit_depth++;
-            atomic_signal_fence(memory_order_seq_cst);
-            atomic_store_explicit(&th->state, TH_BLOCKING, memory_order_release);
-            pthread_mutex_lock(&g_gc.stw_mu);
-            pthread_cond_signal(&g_gc.stw_ack_cond);
-            pthread_mutex_unlock(&g_gc.stw_mu);
-            th->sig_pending_stop = 0;
-            th->gc_crit_depth--;
-
-            pthread_cond_wait(&g_gc.fin_cond, &g_gc.fin_mu);
-
-            pthread_mutex_unlock(&g_gc.fin_mu);
-            th->gc_crit_depth++;
-            atomic_signal_fence(memory_order_seq_cst);
-            pthread_mutex_lock(&g_gc.stw_mu);
-            for (;;) {
-                int st = atomic_load_explicit(&th->state, memory_order_acquire);
-                if (st == TH_BLOCKING_SCANNING) {
-                    pthread_cond_wait(&g_gc.stw_cond, &g_gc.stw_mu);
-                    continue;
-                }
-                if (atomic_load_explicit(&g_gc.stw_requested, memory_order_acquire) != 0) {
-                    atomic_store_explicit(&th->state, TH_STOPPED, memory_order_release);
-                    pthread_cond_signal(&g_gc.stw_ack_cond);
-                    pthread_cond_wait(&g_gc.stw_cond, &g_gc.stw_mu);
-                    continue;
-                }
-                if (atomic_compare_exchange_strong_explicit(&th->state, &st, TH_RUNNING,
-                                                            memory_order_acq_rel, memory_order_acquire)) {
-                    break;
-                }
-            }
-            pthread_mutex_unlock(&g_gc.stw_mu);
-            th->sig_pending_stop = 0;
-            th->gc_crit_depth--;
-            pthread_mutex_lock(&g_gc.fin_mu);
-        }
-        if (!g_gc.fin_head && atomic_load_explicit(&g_gc.gc_shutdown, memory_order_acquire)) {
-            pthread_mutex_unlock(&g_gc.fin_mu);
-            break;
-        }
         Special *sp = g_gc.fin_head;
+        if (!sp) {
+            bool shutdown = atomic_load_explicit(&g_gc.gc_shutdown, memory_order_acquire);
+            pthread_mutex_unlock(&g_gc.fin_mu);
+            crit_exit(th);
+            if (shutdown) {
+                break;
+            }
+            /* Release fin_mu before transitioning back to a stoppable mutator. */
+            hgc_do_blocking(th, wait_finalizer_work, NULL);
+            continue;
+        }
+        /* Publish the scanned stack roots before removing the queue roots.
+         * crit_exit can itself park the worker. */
+        void *volatile obj = sp->ready_obj;
+        void *volatile arg = sp->kind == SPECIAL_FINALIZER ? sp->u.fin.arg : sp->u.cln.arg;
         g_gc.fin_head = sp->ready_next;
         if (!g_gc.fin_head) {
             g_gc.fin_tail = NULL;
@@ -4366,33 +4336,31 @@ static void *finalizer_worker_main(void *unused) {
         sp->ready_next = NULL;
         g_gc.fin_running++;
         pthread_mutex_unlock(&g_gc.fin_mu);
+        crit_exit(th);
 
         if (sp->kind == SPECIAL_FINALIZER) {
-            void *volatile obj = sp->ready_obj;
-            void *volatile arg = sp->u.fin.arg;
             sp->u.fin.fn(obj, arg);
-            obj = NULL;
-            arg = NULL;
             sp->ready_obj = NULL;
             sp->u.fin.arg = NULL;
         } else if (sp->kind == SPECIAL_CLEANUP) {
             uint32_t expected = 2;
             if (atomic_compare_exchange_strong(&sp->u.cln.state, &expected, 3)) {
-                void *volatile arg = sp->u.cln.arg;
                 sp->u.cln.fn(arg);
-                arg = NULL;
             }
             sp->u.cln.arg = NULL;
         }
+        obj = NULL;
+        arg = NULL;
         free(sp);
-        sp = NULL;
 
+        crit_enter(th);
         pthread_mutex_lock(&g_gc.fin_mu);
         g_gc.fin_running--;
         if (!g_gc.fin_head && g_gc.fin_running == 0) {
             pthread_cond_broadcast(&g_gc.fin_drained_cond);
         }
         pthread_mutex_unlock(&g_gc.fin_mu);
+        crit_exit(th);
     }
 
     hgc_unregister_thread(th);
@@ -4984,6 +4952,7 @@ static void scavenge_free_spans(uint64_t headroom, uint32_t min_age) {
                 if (rel > 0) {
                     cand->scavenged = 1;
                     cand->scavenged_bytes = rel;
+                    g_gc.heap_released_bytes += rel;
                     g_gc.free_unscavenged_bytes =
                         (g_gc.free_unscavenged_bytes >= rel) ? (g_gc.free_unscavenged_bytes - rel) : 0;
                     span_list_push_back(&g_gc.scavenged_spans[b], cand);
@@ -5243,7 +5212,26 @@ static void run_gc_cycle(bool force_scavenge_all, uint64_t pending_scavenge_keep
     bool woke_fin = false;
     pthread_mutex_lock(&g_gc.fin_mu);
 
-    /* Pass A: Weak pointers */
+    /* Trace finalizer dependencies before deciding which weak targets died. */
+    bool any_fin_children = false;
+    for (Span *s = g_gc.special_spans; s; s = s->special_next) {
+        if (__atomic_load_n(&s->state, __ATOMIC_ACQUIRE) != SPAN_INUSE ||
+            !atomic_load_explicit(&s->has_specials, memory_order_relaxed)) {
+            continue;
+        }
+        for (Special *sp = s->specials; sp; sp = sp->next) {
+            uint32_t idx = (s->nelems > 1) ? (sp->offset / s->elem_size) : 0u;
+            if (sp->kind == SPECIAL_FINALIZER && !span_is_marked(s, idx)) {
+                scan_object(&gcw, (void *)(s->start + sp->offset));
+                any_fin_children = true;
+            }
+        }
+    }
+    if (any_fin_children) {
+        drain_work_serial(&gcw);
+    }
+
+    /* Clear weak handles before resurrecting the finalizer targets. */
     for (Span *s = g_gc.special_spans; s; s = s->special_next) {
         if (__atomic_load_n(&s->state, __ATOMIC_ACQUIRE) != SPAN_INUSE ||
             !atomic_load_explicit(&s->has_specials, memory_order_relaxed)) {
@@ -5267,26 +5255,7 @@ static void run_gc_cycle(bool force_scavenge_all, uint64_t pending_scavenge_keep
         }
     }
 
-    /* Pass B1: Topological finalizer child pre-mark */
-    bool any_fin_children = false;
-    for (Span *s = g_gc.special_spans; s; s = s->special_next) {
-        if (__atomic_load_n(&s->state, __ATOMIC_ACQUIRE) != SPAN_INUSE ||
-            !atomic_load_explicit(&s->has_specials, memory_order_relaxed)) {
-            continue;
-        }
-        for (Special *sp = s->specials; sp; sp = sp->next) {
-            uint32_t idx = (s->nelems > 1) ? (sp->offset / s->elem_size) : 0u;
-            if (sp->kind == SPECIAL_FINALIZER && !span_is_marked(s, idx)) {
-                scan_object(&gcw, (void *)(s->start + sp->offset));
-                any_fin_children = true;
-            }
-        }
-    }
-    if (any_fin_children) {
-        drain_work_serial(&gcw);
-    }
-
-    /* Pass B2: Enqueue topological root finalizers & resurrect them (0 malloc!) */
+    /* Enqueue topological root finalizers and resurrect them (0 malloc!) */
     bool any_resurrected = false;
     for (Span *s = g_gc.special_spans; s; s = s->special_next) {
         if (__atomic_load_n(&s->state, __ATOMIC_ACQUIRE) != SPAN_INUSE ||
@@ -5898,15 +5867,12 @@ void hgc_unregister_thread(HGCThread *volatile th) {
         atomic_fetch_add_explicit(&g_gc.black_alloc_bytes, th->local_black_alloc_bytes, memory_order_relaxed);
     }
     th->local_black_alloc_bytes = 0;
-    if (th->local_alloc_bytes > 0) {
-        atomic_fetch_add_explicit(&g_gc.total_alloc_bytes, th->local_alloc_bytes, memory_order_relaxed);
-        atomic_fetch_add_explicit(&g_gc.total_mallocs, th->local_mallocs, memory_order_relaxed);
-        if (th->local_scan_alloc_bytes > 0) {
-            atomic_fetch_add_explicit(&g_gc.scannable_bytes_since_gc, th->local_scan_alloc_bytes, memory_order_relaxed);
+    uint64_t allocated = atomic_load_explicit(&th->alloc_bytes, memory_order_relaxed);
+    if (allocated != th->paced_alloc_bytes) {
+        uint64_t since = publish_pacer_batch(th, allocated);
+        if (since >= atomic_load_explicit(&g_gc.trigger_gc_bytes, memory_order_relaxed)) {
+            trigger_gc_async();
         }
-        th->local_alloc_bytes = 0;
-        th->local_scan_alloc_bytes = 0;
-        th->local_mallocs = 0;
     }
     for (uint32_t sc = 2; sc < NUM_SPAN_CLASSES; sc++) {
         if (th->mcache[sc]) {
@@ -5944,6 +5910,8 @@ void hgc_unregister_thread(HGCThread *volatile th) {
         pthread_cond_wait(&g_gc.stw_cond, &g_gc.stw_mu);
     }
     pthread_mutex_lock(&g_gc.thread_mu);
+    g_gc.retired_alloc_bytes += allocated;
+    g_gc.retired_mallocs += atomic_load_explicit(&th->mallocs, memory_order_relaxed);
     if (th->prev) th->prev->next = th->next;
     else g_gc.threads = th->next;
     if (th->next) th->next->prev = th->prev;
@@ -6074,8 +6042,6 @@ static void calc_percentiles(const uint64_t *src, uint64_t count, uint64_t *p50,
 
 void hgc_get_stats(HGCStats *out) {
     memset(out, 0, sizeof(*out));
-    out->total_alloc_bytes = atomic_load_explicit(&g_gc.total_alloc_bytes, memory_order_relaxed);
-    out->total_mallocs = atomic_load_explicit(&g_gc.total_mallocs, memory_order_relaxed);
     out->total_frees = atomic_load_explicit(&g_gc.total_frees, memory_order_relaxed);
     out->live_bytes = atomic_load_explicit(&g_gc.live_bytes, memory_order_relaxed);
     out->num_gc = atomic_load_explicit(&g_gc.num_gc, memory_order_acquire);
@@ -6091,8 +6057,17 @@ void hgc_get_stats(HGCStats *out) {
     }
     pthread_mutex_lock(&g_gc.heap_mu);
     out->heap_inuse_bytes = g_gc.heap_inuse_bytes;
-    out->heap_sys_bytes = g_gc.heap_sys_bytes;
+    out->heap_released_bytes = g_gc.heap_released_bytes;
+    out->heap_sys_bytes = atomic_load_explicit(&g_gc.heap_sys_bytes, memory_order_relaxed);
     pthread_mutex_unlock(&g_gc.heap_mu);
+    pthread_mutex_lock(&g_gc.thread_mu);
+    out->total_alloc_bytes = g_gc.retired_alloc_bytes;
+    out->total_mallocs = g_gc.retired_mallocs;
+    for (HGCThread *mut = g_gc.threads; mut; mut = mut->next) {
+        out->total_alloc_bytes += atomic_load_explicit(&mut->alloc_bytes, memory_order_relaxed);
+        out->total_mallocs += atomic_load_explicit(&mut->mallocs, memory_order_relaxed);
+    }
+    pthread_mutex_unlock(&g_gc.thread_mu);
     if (th) {
         crit_exit(th);
     }
@@ -6990,15 +6965,19 @@ void llgo_hgc_drain_finalizers(void) {
 }
 
 void llgo_hgc_get_memstats(uint64_t *heap_alloc, uint64_t *total_alloc, uint64_t *heap_sys,
-                           uint64_t *heap_inuse, uint64_t *mallocs, uint64_t *frees,
-                           uint32_t *num_gc, uint64_t *pause_total_ns) {
+                           uint64_t *heap_inuse, uint64_t *heap_released, uint64_t *mallocs,
+                           uint64_t *frees, uint32_t *num_gc, uint64_t *pause_total_ns) {
     (void)ensure_thread();
     HGCStats st;
     hgc_get_stats(&st);
-    if (heap_alloc) *heap_alloc = st.live_bytes;
+    if (heap_alloc) {
+        *heap_alloc = (st.total_alloc_bytes >= st.sweep_reclaimed_bytes)
+                          ? st.total_alloc_bytes - st.sweep_reclaimed_bytes : 0;
+    }
     if (total_alloc) *total_alloc = st.total_alloc_bytes;
     if (heap_sys) *heap_sys = st.heap_sys_bytes;
     if (heap_inuse) *heap_inuse = st.heap_inuse_bytes;
+    if (heap_released) *heap_released = st.heap_released_bytes;
     if (mallocs) *mallocs = st.total_mallocs;
     if (frees) *frees = st.total_frees;
     if (num_gc) *num_gc = st.num_gc;

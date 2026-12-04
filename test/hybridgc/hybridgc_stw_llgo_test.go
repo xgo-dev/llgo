@@ -170,3 +170,20 @@ func TestStoppedCleanupSlotReuse(t *testing.T) {
 	}
 	runtime.KeepAlive(target)
 }
+
+var nonHeapCleanupTarget [32]byte
+
+func TestNonHeapCleanupReleasesSlot(t *testing.T) {
+	target := new([32]byte)
+	first := registerCancelable(unsafe.Pointer(target), func() {})
+	stopCancelable(first)
+	if id := registerCancelable(unsafe.Pointer(&nonHeapCleanupTarget), func() {}); id != 0 {
+		t.Fatalf("non-heap cleanup returned a live handle %x", id)
+	}
+	next := registerCancelable(unsafe.Pointer(target), func() {})
+	defer stopCancelable(next)
+	if first == 0 || uint32(first) != uint32(next) || first == next {
+		t.Fatalf("cleanup slot was not released and reused: %x -> %x", first, next)
+	}
+	runtime.KeepAlive(target)
+}

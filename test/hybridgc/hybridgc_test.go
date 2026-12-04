@@ -321,6 +321,34 @@ func allocFinChain(st *finChainState, baseID uint64) weak.Pointer[gcNode] {
 }
 
 //go:noinline
+func registerParentFinalizer(result chan<- bool) {
+	child := newNode(17)
+	parent := newNode(18)
+	parent.Next = child
+	weakChild := weak.Make(child)
+	weakParent := weak.Make(parent)
+	runtime.SetFinalizer(parent, func(p *gcNode) {
+		result <- weakChild.Value() == p.Next && weakParent.Value() == nil
+	})
+}
+
+func TestFinalizerKeepsChildWeakPointer(t *testing.T) {
+	result := make(chan bool, 1)
+	registered := make(chan struct{})
+	go func() {
+		registerParentFinalizer(result)
+		close(registered)
+	}()
+	<-registered
+	if !waitUntil(func() bool { return len(result) != 0 }, 5*time.Second) {
+		t.Fatal("parent finalizer did not run")
+	}
+	if !<-result {
+		t.Fatal("parent finalizer lost the child's weak handle or kept the parent's own weak handle")
+	}
+}
+
+//go:noinline
 func allocResurrect(resSlot *atomic.Pointer[gcNode], done *atomic.Bool) {
 	n := newNode(9010)
 	runtime.SetFinalizer(n, func(x *gcNode) {

@@ -74,7 +74,33 @@ func TestHybridGCSetMemoryLimitWithGOGCOff(t *testing.T) {
 	}
 }
 
+func TestHybridGCReadMemStatsIncludesUncollectedAllocations(t *testing.T) {
+	oldPercent := debug.SetGCPercent(-1)
+	defer debug.SetGCPercent(oldPercent)
+	oldLimit := debug.SetMemoryLimit(math.MaxInt64)
+	defer debug.SetMemoryLimit(oldLimit)
+	runtime.GC()
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	payload := make([][]byte, 512)
+	for i := range payload {
+		payload[i] = make([]byte, 128<<10)
+	}
+	runtime.ReadMemStats(&after)
+	runtime.KeepAlive(payload)
+	if after.NumGC != before.NumGC {
+		t.Fatalf("GC count changed from %d to %d", before.NumGC, after.NumGC)
+	}
+	if after.HeapAlloc < before.HeapAlloc+(64<<20) {
+		t.Fatalf("HeapAlloc before=%d after=%d; want at least 64 MiB growth", before.HeapAlloc, after.HeapAlloc)
+	}
+}
+
 func TestHybridGCFreeOSMemoryAndSpanSplitReuse(t *testing.T) {
+	oldPercent := debug.SetGCPercent(-1)
+	defer debug.SetGCPercent(oldPercent)
+	oldLimit := debug.SetMemoryLimit(math.MaxInt64)
+	defer debug.SetMemoryLimit(oldLimit)
 	// Phase 1: allocate 48 MiB of 64 KiB (8-page) blocks, then release them.
 	big := make([][]byte, 768)
 	for i := range big {
@@ -83,12 +109,18 @@ func TestHybridGCFreeOSMemoryAndSpanSplitReuse(t *testing.T) {
 		b[len(b)-1] = byte(i ^ 0x5a)
 		big[i] = b
 	}
+	var beforeFree runtime.MemStats
+	runtime.ReadMemStats(&beforeFree)
+	runtime.KeepAlive(big)
 	big = nil
 	debug.FreeOSMemory()
 
 	var afterBig runtime.MemStats
 	runtime.ReadMemStats(&afterBig)
 	sysAfterBig := afterBig.HeapSys
+	if afterBig.HeapReleased <= beforeFree.HeapReleased {
+		t.Fatalf("HeapReleased did not grow after FreeOSMemory: before=%d after=%d", beforeFree.HeapReleased, afterBig.HeapReleased)
+	}
 
 	// Phase 2: allocate 32 MiB of smaller 1-page / 2-page objects (8 KiB / 16 KiB).
 	// Free-span splitting must reuse the freed 8-page spans rather than mapping

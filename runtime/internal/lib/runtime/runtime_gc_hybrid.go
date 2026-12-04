@@ -34,15 +34,12 @@ func ReadMemStats(m *runtime.MemStats) {
 	if m == nil {
 		return
 	}
-	var heapAlloc, totalAlloc, heapSys, heapInuse, mallocs, frees, pauseTotalNs uint64
+	var heapAlloc, totalAlloc, heapSys, heapInuse, heapReleased, mallocs, frees, pauseTotalNs uint64
 	var numGC uint32
-	hybridgc.GetMemStats(&heapAlloc, &totalAlloc, &heapSys, &heapInuse, &mallocs, &frees, &numGC, &pauseTotalNs)
+	hybridgc.GetMemStats(&heapAlloc, &totalAlloc, &heapSys, &heapInuse, &heapReleased, &mallocs, &frees, &numGC, &pauseTotalNs)
 	var heapIdle uint64
 	if heapSys > heapInuse {
 		heapIdle = heapSys - heapInuse
-	}
-	if heapAlloc == 0 {
-		heapAlloc = heapInuse
 	}
 	*m = runtime.MemStats{
 		Alloc:        heapAlloc,
@@ -54,6 +51,7 @@ func ReadMemStats(m *runtime.MemStats) {
 		HeapSys:      heapSys,
 		HeapIdle:     heapIdle,
 		HeapInuse:    heapInuse,
+		HeapReleased: heapReleased,
 		NumGC:        numGC,
 		PauseTotalNs: pauseTotalNs,
 	}

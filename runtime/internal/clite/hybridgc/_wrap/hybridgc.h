@@ -63,6 +63,7 @@ typedef struct HGCStats {
     uint64_t total_frees;
     uint64_t live_bytes;
     uint64_t heap_inuse_bytes;
+    uint64_t heap_released_bytes;
     uint64_t heap_sys_bytes;
     uint32_t num_gc;
 
@@ -214,8 +215,8 @@ void *llgo_hgc_weak_value(void *handle);
 void llgo_hgc_collect(void);
 void llgo_hgc_drain_finalizers(void);
 void llgo_hgc_get_memstats(uint64_t *heap_alloc, uint64_t *total_alloc, uint64_t *heap_sys,
-                           uint64_t *heap_inuse, uint64_t *mallocs, uint64_t *frees,
-                           uint32_t *num_gc, uint64_t *pause_total_ns);
+                           uint64_t *heap_inuse, uint64_t *heap_released, uint64_t *mallocs,
+                           uint64_t *frees, uint32_t *num_gc, uint64_t *pause_total_ns);
 
 #ifdef __cplusplus
 }
