@@ -8,8 +8,8 @@ import (
 )
 
 func (b Builder) simdAverage(x, y Expr) Expr {
-	// ceil((x+y)/2), without overflowing the lane before division. Arithmetic
-	// shifting implements the signed variant's rounding toward positive infinity.
+	// (x | y) - ((x ^ y) >> 1) computes the ceiling average without
+	// overflowing. LLVM recognizes it as a vector rounding-halving add.
 	different := b.impl.CreateXor(x.impl, y.impl, "")
 	one := simdIntegerConstant(x.ll, 1)
 	var half llvm.Value
@@ -18,9 +18,8 @@ func (b Builder) simdAverage(x, y Expr) Expr {
 	} else {
 		half = b.impl.CreateAShr(different, one, "")
 	}
-	shared := b.impl.CreateAnd(x.impl, y.impl, "")
-	round := b.impl.CreateAnd(different, one, "")
-	return Expr{b.impl.CreateAdd(b.impl.CreateAdd(shared, half, ""), round, ""), x.Type}
+	either := b.impl.CreateOr(x.impl, y.impl, "")
+	return Expr{b.impl.CreateSub(either, half, ""), x.Type}
 }
 
 func (b Builder) simdMulWiden(op SIMDOp, result Type, x, y Expr) Expr {
@@ -87,8 +86,7 @@ func (b Builder) simdCarrylessMultiply(x, y Expr, selector llvm.Value) Expr {
 }
 
 func (b Builder) simdFMA(result Type, x, y, z Expr) Expr {
-	target := b.Prog.Target()
-	if target.GOOS != "windows" || target.GOARCH != "amd64" {
+	if !b.Prog.Target().UsesSIMDFMAFallback() {
 		v := b.impl.CreateIntrinsic(result.ll, llvm.LookupIntrinsicID("llvm.fma"), []llvm.Value{x.impl, y.impl, z.impl}, "")
 		return Expr{v, result}
 	}

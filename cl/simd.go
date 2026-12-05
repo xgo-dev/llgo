@@ -872,7 +872,7 @@ func (p *context) inlineSIMDOperation(fn *ssa.Function) (simdOperation, bool) {
 		return desc, false
 	}
 	// Preserve the source method until FMV knows the features of this body.
-	return desc, arch != "amd64" || !guardedX86Permute(fn, desc.op)
+	return desc, arch != "amd64" || !guardedX86Permute(fn, desc.op) && !guardedX86Packed(fn, desc.op) && !p.guardedWindowsFMA(desc.op)
 }
 
 func (p *context) simdCall(b llssa.Builder, fn *ssa.Function, args []ssa.Value) llssa.Expr {

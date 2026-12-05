@@ -102,3 +102,35 @@ func TestSIMDX86NarrowCompress(t *testing.T) {
 		}
 	}
 }
+
+//go:noinline
+func guardedExpand512(x archsimd.Uint8x64, mask archsimd.Mask8x64) (v archsimd.Uint8x64) {
+	if archsimd.X86.AVX512VBMI2() {
+		return x.Expand(mask)
+	}
+	return
+}
+
+func TestSIMDX86ByteExpand(t *testing.T) {
+	if !archsimd.X86.AVX512VBMI2() {
+		t.Skip("requires AVX512VBMI2")
+	}
+	var a [64]uint8
+	for i := range a {
+		a[i] = uint8(i + 1)
+	}
+	x := archsimd.LoadUint8x64Array(&a)
+	for _, bits := range []uint64{0, 1 << 63, 0x3ffffffff, 0x697ae1fd96ce94f6, ^uint64(0)} {
+		var got, want [64]uint8
+		guardedExpand512(x, archsimd.Mask8x64FromBits(bits)).StoreArray(&got)
+		for i, rank := 0, 0; i < len(want); i++ {
+			if bits>>i&1 != 0 {
+				want[i] = a[rank]
+				rank++
+			}
+		}
+		if got != want {
+			t.Fatalf("byte expand mask %#x = %v, want %v", bits, got, want)
+		}
+	}
+}

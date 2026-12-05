@@ -320,6 +320,11 @@ and direct CPU guards. A pointer-only forwarder or a function returning a
 CPU query keeps a single body. A function doing wide arithmetic through a
 pointer can choose a wider implementation even when it has no wide arguments.
 
+For direct `PermuteScalars*` and `ConcatPermuteScalars*` calls on amd64,
+valid constant selectors describe an LLVM shuffle in the caller, including
+each independent 128-bit group of a YMM or ZMM input. Dynamic and
+out-of-range selectors follow the original Go method.
+
 A direct `archsimd.X86.AVX512VPCLMULQDQ()` guard allows one packed
 carryless multiply on `Uint64x2`, `Uint64x4`, or `Uint64x8`. The method
 selects one half of each input's 128-bit group. A guard that also checks
@@ -329,13 +334,23 @@ its register width. The register width alone does not authorize the multiply.
 Disabling the predicate with `GODEBUG=cpu.vpclmulqdq=off` takes the
 source's fallback branch.
 
-The same local selection applies to full-vector indexed permutations and
-packed compression. For example, `Uint8x16.ConcatPermute` uses VBMI,
-while `Uint8x16.Compress` uses VBMI2.
+The same local selection applies to full-vector indexed permutations,
+two-source funnel shifts, packed compression, rotations, leading-zero counts
+and packed arithmetic. For example, `Uint8x16.ConcatPermute` uses VBMI,
+while `Uint8x16.Compress` and a two-source word funnel shift use VBMI2.
 A narrow EVEX encoding can require AVX512VL as well. When only the optional
 extension is guaranteed, the selected code can use a ZMM instruction and
 return its low lanes. Byte permutation repeats the short table so high
 index bits wrap correctly. Compression makes every extra mask bit inactive.
+A full-width byte or word `Expand` under VBMI2 can consume its input vector
+directly without first materializing a temporary array.
+
+Guarded floating-point conversions use the x86 truncating instructions,
+including their result for NaN, infinity, and out-of-range inputs.
+`Round` uses ties-to-even. On a low Windows baseline, floating multiply-add
+keeps its fused Go runtime fallback. A version selected by the FMA query
+can issue the single-rounding hardware operation, including alternating
+add/subtract lanes.
 
 When a function has multiple implementations, its original symbol is their
 common entry. Direct calls, calls through function values, recursion and
