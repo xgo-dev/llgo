@@ -6,6 +6,7 @@ import (
 	"github.com/xgo-dev/llgo/internal/llvmfmv"
 	"github.com/xgo-dev/llgo/internal/midway"
 	llssa "github.com/xgo-dev/llgo/ssa"
+	"github.com/xgo-dev/llvm"
 	"golang.org/x/tools/go/ssa"
 )
 
@@ -31,8 +32,9 @@ func simdFMVMethod(fn *ssa.Function, arch string) (query, multiplyLanes string) 
 			return llvmfmv.ARM64PMULLQuery, ""
 		}
 	}
-	arm64Multiply := arch == "arm64" && recv.Obj().Name() == "Uint64x2"
-	x86Multiply := arch == "amd64" && recv.Obj().Name() == "Uint64x8"
+	name := recv.Obj().Name()
+	arm64Multiply := arch == "arm64" && name == "Uint64x2"
+	x86Multiply := arch == "amd64" && (name == "Uint64x2" || name == "Uint64x4" || name == "Uint64x8")
 	if (arm64Multiply || x86Multiply) && sig.Params().Len() == 1 &&
 		types.Identical(sig.Params().At(0).Type(), recv) && types.Identical(result, recv) {
 		switch obj.Name() {
@@ -70,10 +72,28 @@ func nativeARM64PMULLBridge(fn *types.Func) bool {
 		types.Identical(sig.Params().At(0).Type(), recv) && types.Identical(sig.Results().At(0).Type(), recv)
 }
 
+// Only full dynamic permutations that have a target intrinsic need to remain
+// calls during frontend lowering. Small dword/qword single-table permutations
+// continue through the existing inline shuffle lowering.
+func guardedX86Permute(fn *ssa.Function, op llssa.SIMDOp) bool {
+	switch op {
+	case llssa.SIMDConcatPermute:
+		return true
+	case llssa.SIMDPermute:
+		recv := fn.Signature.Recv().Type()
+		lanes, _ := llssa.SIMDNumericShape(recv)
+		return simdVectorBits(recv) > 128 || lanes.Len() > 4
+	}
+	return false
+}
+
 func (p *context) markSIMDFMV(fn llssa.Function, source *ssa.Function) {
 	arch := p.prog.Target().GOARCH
 	if fn == nil || (arch != "amd64" && arch != "arm64") {
 		return
+	}
+	if arch == "amd64" && source.Signature.Recv() != nil {
+		p.markGuardedX86Method(fn, source)
 	}
 	query, lanes := simdFMVMethod(source, arch)
 	if lanes != "" {
@@ -94,4 +114,21 @@ func (p *context) markSIMDFMV(fn llssa.Function, source *ssa.Function) {
 		}
 	}
 	fn.MarkSIMDFMV(width, query)
+}
+
+func (p *context) markGuardedX86Method(fn llssa.Function, source *ssa.Function) {
+	op, ok := lookupSIMD(source, "amd64")
+	if !ok || !guardedX86Permute(source, op.op) {
+		return
+	}
+	fn.MarkX86Permute(source.Name())
+	// Expose the original portable lowering to the caller's optimizer.
+	// Constant index shuffles, for example, still fold without LTO.
+	if source.Pkg != p.goPkg && !p.options.DeclarationsOnly && !fn.HasBody() {
+		p.buildSIMDMethodBody(fn, source, op)
+		p.pkg.Module().NamedFunction(fn.Name()).SetLinkage(llvm.AvailableExternallyLinkage)
+		if !disableInline && !hasNoInlineDirective(source) {
+			fn.Inline(llssa.AlwaysInline)
+		}
+	}
 }

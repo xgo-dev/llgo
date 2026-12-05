@@ -866,10 +866,13 @@ func (d simdOperation) supportsWide() bool {
 }
 
 func (p *context) inlineSIMDOperation(fn *ssa.Function) (simdOperation, bool) {
-	desc, ok := lookupSIMD(fn, p.prog.Target().GOARCH)
-	// Keep the ARM64 polynomial primitive as a normal call until FMV can
-	// determine which bodies may inline the hardware operation.
-	return desc, ok && desc.op != llssa.SIMDUnimplemented && desc.op != llssa.SIMDCarrylessMultiplyLo
+	arch := p.prog.Target().GOARCH
+	desc, ok := lookupSIMD(fn, arch)
+	if !ok || desc.op == llssa.SIMDUnimplemented || desc.op == llssa.SIMDCarrylessMultiplyLo {
+		return desc, false
+	}
+	// Preserve the source method until FMV knows the features of this body.
+	return desc, arch != "amd64" || !guardedX86Permute(fn, desc.op)
 }
 
 func (p *context) simdCall(b llssa.Builder, fn *ssa.Function, args []ssa.Value) llssa.Expr {
@@ -878,6 +881,31 @@ func (p *context) simdCall(b llssa.Builder, fn *ssa.Function, args []ssa.Value) 
 		panic("invalid SIMD intrinsic")
 	}
 	return b.SIMD(desc.op, p.simdResultType(fn.Signature), p.compileValues(b, args, fnNormal)...)
+}
+
+func (p *context) buildSIMDMethodBody(fn llssa.Function, f *ssa.Function, simd simdOperation) {
+	b := fn.MakeBody(1)
+	if simd.op == llssa.SIMDUnimplemented {
+		b.SIMD(simd.op, p.prog.Void(), b.Str(fn.Name()))
+		b.Unreachable()
+	} else {
+		n := f.Signature.Params().Len()
+		if f.Signature.Recv() != nil {
+			n++
+		}
+		args := make([]llssa.Expr, n)
+		for i := range args {
+			args[i] = fn.Param(i)
+		}
+		result := b.SIMD(simd.op, p.simdResultType(f.Signature), args...)
+		if f.Signature.Results().Len() == 0 {
+			b.Return()
+		} else {
+			b.Return(result)
+		}
+	}
+	b.EndBuild()
+	b.Dispose()
 }
 
 func (p *context) simdResultType(sig *types.Signature) llssa.Type {

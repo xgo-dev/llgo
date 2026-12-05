@@ -31,10 +31,15 @@ func (f Function) MarkSIMDFMV(width int, query string) {
 	}
 }
 
-// MarkX86VPCLMUL512 identifies an archsimd Uint64x8 polynomial multiply for
-// direct instruction selection in callers that can execute VPCLMULQDQ.
+// MarkX86VPCLMUL512 identifies a fixed-width archsimd polynomial multiply
+// that can be specialized under the AVX512VPCLMULQDQ predicate.
 func (f Function) MarkX86VPCLMUL512(lanes string) {
 	f.impl.AddTargetDependentFunctionAttr(llvmfmv.X86VPCLMUL512Attribute, lanes)
+}
+
+// MarkX86Permute preserves the indexed table lookup for guarded lowering.
+func (f Function) MarkX86Permute(method string) {
+	f.impl.AddTargetDependentFunctionAttr(llvmfmv.X86PermuteAttribute, method)
 }
 
 // MarkARM64PMULL records the operand lanes of an archsimd polynomial multiply
