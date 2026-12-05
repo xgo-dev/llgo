@@ -930,7 +930,7 @@ func toClosureType(typ *abi.FuncType) *abi.StructType {
 	ftyp := typ
 	fnstr := funcStr(ftyp)
 	for _, t := range typelist {
-		if t.Kind() == abi.Func && t.String() == fnstr {
+		if t.Kind() == abi.Func && t.MatchesString(fnstr) {
 			ftyp = t.FuncType()
 			break
 		}

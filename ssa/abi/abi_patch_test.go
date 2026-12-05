@@ -205,8 +205,12 @@ func TestCanSynthesizeStr(t *testing.T) {
 	nonRegStruct := types.NewStruct([]*types.Var{
 		types.NewField(token.NoPos, pkg, "S", types.Typ[types.String], false),
 	}, nil)
-	emptyStruct := types.NewStruct(nil, nil)
 	expSig := types.NewSignatureType(nil, nil, nil, nil, nil, false)
+	closureStruct := types.NewStruct([]*types.Var{
+		types.NewField(token.NoPos, nil, "$f", expSig, false),
+		types.NewField(token.NoPos, nil, "$data", types.Typ[types.UnsafePointer], false),
+	}, nil)
+	emptyStruct := types.NewStruct(nil, nil)
 	expIface := types.NewInterfaceType([]*types.Func{
 		types.NewFunc(token.NoPos, pkg, "Read", expSig),
 	}, nil).Complete()
@@ -228,8 +232,9 @@ func TestCanSynthesizeStr(t *testing.T) {
 		{"map", types.NewMap(types.Typ[types.String], named), true},
 		{"signature", expSig, true},
 		{"empty struct", emptyStruct, true},
+		{"closure struct", closureStruct, true},
 		{"regular-memory struct", regStruct, false},
-		{"non-regular struct", nonRegStruct, true},
+		{"non-regular struct", nonRegStruct, false},
 		{"empty interface", types.NewInterfaceType(nil, nil).Complete(), true},
 		{"exported interface", expIface, true},
 		{"unexported interface", unexpIface, false},
@@ -238,5 +243,8 @@ func TestCanSynthesizeStr(t *testing.T) {
 		if got := b.CanSynthesizeStr(tc.typ); got != tc.want {
 			t.Errorf("CanSynthesizeStr(%s) = %v, want %v", tc.name, got, tc.want)
 		}
+	}
+	if got := b.Str(types.NewMap(types.NewPointer(types.Typ[types.Int]), types.Typ[types.Int])); got != "map[*int]int" {
+		t.Fatalf("Str(map[*int]int) = %q, want map[*int]int", got)
 	}
 }

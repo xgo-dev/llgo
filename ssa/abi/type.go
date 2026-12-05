@@ -57,9 +57,10 @@ func (b *Builder) CanSynthesizeStr(t types.Type) bool {
 	case *types.Pointer, *types.Slice, *types.Array, *types.Chan, *types.Map, *types.Signature:
 		return true
 	case *types.Struct:
-		// Deadcode-drop can strip Fields on non-empty regular-memory structs
-		// (trimRegularTypeFields); keep static Str_ for those.
-		return t.NumFields() == 0 || IsClosure(t) || !b.IsRegularMemory(t)
+		// Synthesize empty structs and unnamed closure structs. Non-empty
+		// non-closure structs keep static Str_ so dead-code-dropped regular-memory
+		// structs and debugger readers always have the full struct spelling.
+		return t.NumFields() == 0 || IsClosure(t)
 	case *types.Interface:
 		// Unexported interface methods store full package paths in Imethod.Name_
 		// whereas Type.String uses the package's short Name(). Only synthesize
@@ -102,7 +103,7 @@ func (b *Builder) Str(t types.Type) string {
 	case *types.Struct:
 		return b.structStr(t)
 	case *types.Map:
-		return "map[" + b.Str(t.Key()) + "]" + b.realStr(t.Elem())
+		return "map[" + b.realStr(t.Key()) + "]" + b.realStr(t.Elem())
 	case *types.Array:
 		return "[" + strconv.Itoa(int(t.Len())) + "]" + b.realStr(t.Elem())
 	case *types.Chan:
