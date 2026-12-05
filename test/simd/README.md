@@ -320,6 +320,11 @@ and direct CPU guards. A pointer-only forwarder or a function returning a
 CPU query keeps a single body. A function doing wide arithmetic through a
 pointer can choose a wider implementation even when it has no wide arguments.
 
+For direct `PermuteScalars*` and `ConcatPermuteScalars*` calls on amd64,
+valid constant selectors describe an LLVM shuffle in the caller, including
+each independent 128-bit group of a YMM or ZMM input. Dynamic and
+out-of-range selectors follow the original Go method.
+
 A direct `archsimd.X86.AVX512VPCLMULQDQ()` guard allows one packed
 carryless multiply on `Uint64x2`, `Uint64x4`, or `Uint64x8`. The method
 selects one half of each input's 128-bit group. A guard that also checks
