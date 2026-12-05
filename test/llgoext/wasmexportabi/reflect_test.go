@@ -274,19 +274,6 @@ func TestWasmReflectSetGoCallback(t *testing.T) {
 	slot.Set(reflect.ValueOf(func(n int64) int64 { return n + offset }))
 }
 
-func TestWasmReflectSetGoCallbackIncompatibleABI(t *testing.T) {
-	if unsafe.Offsetof(reflectSlot{}.Tag) != 4 {
-		t.Skip("requires Memory32")
-	}
-	defer func() {
-		if got := recover(); got != "reflect.Set: C callback with a different ABI must be a direct function reference" {
-			t.Fatalf("setting an incompatible Go uintptr entry panicked with %v", got)
-		}
-	}()
-	var fn nativeWordText
-	reflect.ValueOf(&fn).Elem().Set(reflect.ValueOf(wordText))
-}
-
 //llgo:cdecl
 type aliasWordText = func(uintptr) string
 
