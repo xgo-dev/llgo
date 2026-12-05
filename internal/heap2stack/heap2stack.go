@@ -54,7 +54,8 @@ func (entry skippedFunction) restore() {
 	}
 }
 
-// Run preserves heap storage in oversized functions, for tail-call inputs,
+// Run preserves heap storage in oversized functions and functions that call
+// returns-twice operations, for tail-call inputs,
 // and for repeated allocations whose instances cannot be proven disjoint,
 // clears stale tail hints on memory intrinsics touching newly promoted allocas,
 // and moves new fixed slots to entry.
@@ -123,7 +124,7 @@ func run(mod llvm.Module, tm llvm.TargetMachine, onlyAllocFuncs bool) ([]llvm.Va
 		if fn.FirstBasicBlock().IsNil() || !fn.GetEnumFunctionAttribute(optnone).IsNil() {
 			continue
 		}
-		if exceedsAnalysisBudget(fn) || (onlyAllocFuncs && !hasConstantAllocCall(fn, allocKind)) {
+		if skipStackPromotion(fn) || (onlyAllocFuncs && !hasConstantAllocCall(fn, allocKind)) {
 			entry := saveSkippedFunction(fn)
 			skipped = append(skipped, entry)
 			entry.skipAnalysis(mod.Context())
@@ -205,7 +206,7 @@ func hasConstantAllocCall(fn llvm.Value, allocKind uint) bool {
 			if !isCall(i) || i.Type().TypeKind() != llvm.PointerTypeKind {
 				continue
 			}
-			if !isAllocatorFamilyCall(i, allocKind) {
+			if !hasCallAttribute(i, allocKind) {
 				continue
 			}
 			if _, known := i.ConstantAllocationSize(); known {
@@ -216,12 +217,19 @@ func hasConstantAllocCall(fn llvm.Value, allocKind uint) bool {
 	return false
 }
 
-func exceedsAnalysisBudget(fn llvm.Value) bool {
+func skipStackPromotion(fn llvm.Value) bool {
 	n, inserts := 0, 0
+	returnsTwice := llvm.AttributeKindID("returns_twice")
 	for bb := fn.FirstBasicBlock(); !bb.IsNil(); bb = llvm.NextBasicBlock(bb) {
 		for i := bb.FirstInstruction(); !i.IsNil(); i = llvm.NextInstruction(i) {
 			n++
 			if n > maxFunctionInstructions {
+				return true
+			}
+			// Recover may read or modify an allocation from the second return
+			// of setjmp. LLVM's ordinary CFG does not model the longjmp edge,
+			// so stack promotion can expose those accesses to unsafe DSE/SROA.
+			if isCall(i) && hasCallAttribute(i, returnsTwice) {
 				return true
 			}
 			if i.InstructionOpcode() == llvm.InsertValue {
@@ -413,7 +421,7 @@ func canReuseAllocation(call llvm.Value, allocBB llvm.BasicBlock, order map[llvm
 				if !argument {
 					return false
 				}
-				if userBB != allocBB && isAllocatorFamilyCall(user, allocKind) {
+				if userBB != allocBB && hasCallAttribute(user, allocKind) {
 					return false
 				}
 			default:
@@ -450,12 +458,12 @@ func canReuseAllocation(call llvm.Value, allocBB llvm.BasicBlock, order map[llvm
 	return true
 }
 
-func isAllocatorFamilyCall(call llvm.Value, allocKind uint) bool {
-	if !call.GetCallSiteEnumAttribute(-1, allocKind).IsNil() {
+func hasCallAttribute(call llvm.Value, kind uint) bool {
+	if !call.GetCallSiteEnumAttribute(-1, kind).IsNil() {
 		return true
 	}
 	if callee := call.CalledValue().IsAFunction(); !callee.IsNil() {
-		if !callee.GetEnumFunctionAttribute(allocKind).IsNil() {
+		if !callee.GetEnumFunctionAttribute(kind).IsNil() {
 			return true
 		}
 	}
