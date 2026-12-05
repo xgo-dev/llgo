@@ -913,28 +913,7 @@ func (p *context) compileFuncDecl(pkg llssa.Package, f *ssa.Function) (llssa.Fun
 		// Keep the defining entry visible to external linkname aliases, while
 		// allowing it to share a COFF group with imported function-value entries.
 		fn.Coalesce()
-		b := fn.MakeBody(1)
-		if simd.op == llssa.SIMDUnimplemented {
-			b.SIMD(simd.op, p.prog.Void(), b.Str(name))
-			b.Unreachable()
-		} else {
-			n := sig.Params().Len()
-			if sig.Recv() != nil {
-				n++
-			}
-			args := make([]llssa.Expr, n)
-			for i := range args {
-				args[i] = fn.Param(i)
-			}
-			result := b.SIMD(simd.op, p.simdResultType(f.Signature), args...)
-			if sig.Results().Len() == 0 {
-				b.Return()
-			} else {
-				b.Return(result)
-			}
-		}
-		b.EndBuild()
-		b.Dispose()
+		p.buildSIMDMethodBody(fn, f, simd)
 		return fn, nil, goFunc
 	}
 	if len(f.Blocks) != 0 {

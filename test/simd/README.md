@@ -320,19 +320,22 @@ and direct CPU guards. A pointer-only forwarder or a function returning a
 CPU query keeps a single body. A function doing wide arithmetic through a
 pointer can choose a wider implementation even when it has no wide arguments.
 
-A direct `archsimd.X86.AVX512VPCLMULQDQ()` guard around a
-`Uint64x8.CarrylessMultiply*` call lets the selected implementation issue one
-ZMM `VPCLMULQDQ` for all four 128-bit groups. The method determines which
-half of each input group participates. A guard that also checks
-`archsimd.X86.AVX512()` observes both Go predicates.
+A direct `archsimd.X86.AVX512VPCLMULQDQ()` guard allows one packed
+carryless multiply on `Uint64x2`, `Uint64x4`, or `Uint64x8`. The method
+selects one half of each input's 128-bit group. A guard that also checks
+`archsimd.X86.AVX512()` observes both Go predicates. With independent
+guards, a version can call a shared hardware helper if the operands fit
+its register width. The register width alone does not authorize the multiply.
+Disabling the predicate with `GODEBUG=cpu.vpclmulqdq=off` takes the
+source's fallback branch.
 
-If another guarded operation in the same function needs an independent
-feature, such as FMA on a v1 baseline, FMV keeps its usual set of function
-versions. A version with 512-bit registers can call a small hardware helper
-at the multiply site when the VPCLMULQDQ guard is true. Narrower versions
-use the generic multiply. A 512-bit width on its own, including a Midway
-width, still uses the generic multiply. Disabling the predicate with
-`GODEBUG=cpu.vpclmulqdq=off` takes the source's fallback branch.
+The same local selection applies to full-vector indexed permutations and
+packed compression. For example, `Uint8x16.ConcatPermute` uses VBMI,
+while `Uint8x16.Compress` uses VBMI2.
+A narrow EVEX encoding can require AVX512VL as well. When only the optional
+extension is guaranteed, the selected code can use a ZMM instruction and
+return its low lanes. Byte permutation repeats the short table so high
+index bits wrap correctly. Compression makes every extra mask bit inactive.
 
 When a function has multiple implementations, its original symbol is their
 common entry. Direct calls, calls through function values, recursion and
