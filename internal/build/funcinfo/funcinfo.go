@@ -98,7 +98,7 @@ func EncodeWithPCLines(records []Record, pcLines []PCLineRecord) (Table, error) 
 	if len(records) == 0 && len(filteredPCLines) == 0 {
 		return Table{}, nil
 	}
-	ids, offsets, strings, err := buildStringTable(collectStrings(records, filteredPCLines))
+	ids, offsets, strings, err := buildSortedStringTable(collectStrings(records, filteredPCLines))
 	if err != nil {
 		return Table{}, err
 	}
@@ -170,12 +170,9 @@ func collectStrings(records []Record, pcLines []PCLineRecord) []string {
 	for s := range seen {
 		out = append(out, s)
 	}
-	sort.Slice(out, func(i, j int) bool {
-		if len(out[i]) != len(out[j]) {
-			return len(out[i]) > len(out[j])
-		}
-		return out[i] < out[j]
-	})
+	// Assign string IDs in lexicographical order so compact embedded builds
+	// can front-code adjacent IDs without remapping record tables.
+	sort.Strings(out)
 	return out
 }
 
@@ -186,24 +183,146 @@ func splitRecordStrings(rec Record) []string {
 	return []string{symPkg, symName, namePkg, nameName, fileRoot, fileName}
 }
 
-func buildStringTable(strings []string) (map[string]uint32, []uint32, []byte, error) {
+func buildSortedStringTable(strings []string) (map[string]uint32, []uint32, []byte, error) {
 	ids, values, err := assignStringIDs(strings)
 	if err != nil {
 		return nil, nil, nil, err
 	}
+	// Insert longest strings first into the classic NUL-terminated pool so
+	// non-compact and external sidecar tables preserve suffix tail-merging
+	// while IDs remain lexicographically ordered for front-coding.
+	byLen := make([]string, len(values)-1)
+	copy(byLen, values[1:])
+	sort.Slice(byLen, func(i, j int) bool {
+		if len(byLen[i]) != len(byLen[j]) {
+			return len(byLen[i]) > len(byLen[j])
+		}
+		return byLen[i] < byLen[j]
+	})
+	return buildStringTableWithPoolOrder(ids, values, byLen)
+}
+
+func buildStringTableWithPoolOrder(ids map[string]uint32, values, poolOrder []string) (map[string]uint32, []uint32, []byte, error) {
 	pool := stringPool{
 		offsets: map[string]uint32{"": 0},
 		data:    []byte{0},
 	}
+	for _, s := range poolOrder {
+		if _, err := pool.offset(s); err != nil {
+			return nil, nil, nil, err
+		}
+	}
 	offsets := make([]uint32, len(values))
 	for id, s := range values {
-		off, err := pool.offset(s)
-		if err != nil {
-			return nil, nil, nil, err
+		off, ok := pool.offsets[s]
+		if !ok {
+			return nil, nil, nil, fmt.Errorf("funcinfo: missing pooled offset for %q", s)
 		}
 		offsets[id] = off
 	}
 	return ids, offsets, pool.data, nil
+}
+
+// FrontCodeBlockSize is the number of consecutive string IDs per restart block
+// in front-coded embedded funcinfo string tables.
+const FrontCodeBlockSize = 16
+
+// EncodeFrontCodedStrings encodes table strings into Block-16 front-coded bytes
+// plus a per-block offset index. Each block starts at a full string (lcp == 0),
+// and subsequent entries store [lcp:u8][suffixLen:uvarint][suffix bytes].
+func EncodeFrontCodedStrings(t Table) (data []byte, blockOffsets []uint32) {
+	n := len(t.StringOffsets)
+	if n == 0 {
+		return nil, nil
+	}
+	blockOffsets = make([]uint32, 0, (n+FrontCodeBlockSize-1)/FrontCodeBlockSize)
+	data = make([]byte, 0, len(t.Strings))
+	var prev string
+	var varintBuf [10]byte
+	for id := 0; id < n; id++ {
+		s := t.String(uint32(id))
+		lcp := 0
+		if id&(FrontCodeBlockSize-1) == 0 {
+			blockOffsets = append(blockOffsets, uint32(len(data)))
+		} else {
+			lim := len(prev)
+			if len(s) < lim {
+				lim = len(s)
+			}
+			if lim > 255 {
+				lim = 255
+			}
+			for lcp < lim && prev[lcp] == s[lcp] {
+				lcp++
+			}
+		}
+		suffix := s[lcp:]
+		data = append(data, byte(lcp))
+		m := putFrontCodeVarint(varintBuf[:], len(suffix))
+		data = append(data, varintBuf[:m]...)
+		data = append(data, suffix...)
+		prev = s
+	}
+	return data, blockOffsets
+}
+
+// DecodeFrontCodedString decodes one string ID from a Block-16 front-coded table.
+func DecodeFrontCodedString(data []byte, blockOffsets []uint32, count, id uint32) string {
+	if id >= count || len(data) == 0 || len(blockOffsets) == 0 {
+		return ""
+	}
+	block := int(id / FrontCodeBlockSize)
+	if block >= len(blockOffsets) {
+		return ""
+	}
+	pos := int(blockOffsets[block])
+	rem := int(id % FrontCodeBlockSize)
+	var buf []byte
+	for step := 0; step <= rem; step++ {
+		if pos >= len(data) {
+			return ""
+		}
+		lcp := int(data[pos])
+		pos++
+		sufLen, next := readFrontCodeVarint(data, pos)
+		if next < 0 || next+sufLen > len(data) {
+			return ""
+		}
+		if step == 0 {
+			buf = buf[:0]
+		} else if lcp <= len(buf) {
+			buf = buf[:lcp]
+		} else {
+			return ""
+		}
+		buf = append(buf, data[next:next+sufLen]...)
+		pos = next + sufLen
+	}
+	return string(buf)
+}
+
+func putFrontCodeVarint(dst []byte, v int) int {
+	i := 0
+	for v >= 0x80 {
+		dst[i] = byte(v) | 0x80
+		v >>= 7
+		i++
+	}
+	dst[i] = byte(v)
+	return i + 1
+}
+
+func readFrontCodeVarint(data []byte, pos int) (int, int) {
+	v := 0
+	for shift := uint(0); pos < len(data) && shift < 35; shift += 7 {
+		b := data[pos]
+		pos++
+		v |= int(b&0x7f) << shift
+		if b < 0x80 {
+			return v, pos
+		}
+	}
+	return 0, -1
 }
 
 func assignStringIDs(strings []string) (map[string]uint32, []string, error) {

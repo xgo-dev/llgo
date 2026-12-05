@@ -34,10 +34,14 @@ import (
 )
 
 const (
-	funcInfoTableSymbol             = "__llgo_funcinfo_table"
-	funcInfoCountSymbol             = "__llgo_funcinfo_count"
-	funcInfoLayoutSymbol            = "__llgo_funcinfo_layout"
-	funcInfoStringsSymbol           = "__llgo_funcinfo_strings"
+	funcInfoTableSymbol   = "__llgo_funcinfo_table"
+	funcInfoCountSymbol   = "__llgo_funcinfo_count"
+	funcInfoLayoutSymbol  = "__llgo_funcinfo_layout"
+	funcInfoStringsSymbol = "__llgo_funcinfo_strings"
+	// funcInfoStringOffsetsSymbol holds one offset per string ID in raw mode,
+	// or one block-start offset per FrontCodeBlockSize (16) string IDs when
+	// funcInfoFrontCodedStrings is set in __llgo_funcinfo_layout.
+	// __llgo_funcinfo_string_count always holds the total string ID count.
 	funcInfoStringOffsetsSymbol     = "__llgo_funcinfo_string_offsets"
 	funcInfoStringCountSymbol       = "__llgo_funcinfo_string_count"
 	funcInfoHashSymbol              = "__llgo_funcinfo_hash"
@@ -261,6 +265,7 @@ const (
 	funcInfoShortOffsets
 	funcInfoPackedRecords
 	funcInfoPrebuiltOnly
+	funcInfoFrontCodedStrings
 )
 
 func hostedCompactPCLNProfile(conf *Config) bool {
@@ -274,28 +279,62 @@ func hostedCompactPCLNProfile(conf *Config) bool {
 
 // Use the same layouts on the initial link and after pruning. The sidecar
 // format continues to use the full-width records in buildfuncinfo.Table.
-func embeddedFuncInfoTypes(lc llvm.Context, table buildfuncinfo.Table, compact bool) (record, offset llvm.Type, layout uint8) {
+// String offset width and encoding flags are decided separately by
+// encodeEmbeddedFuncInfoStrings.
+func embeddedFuncInfoTypes(lc llvm.Context, table buildfuncinfo.Table, compact bool) (record llvm.Type, layout uint8) {
 	id := lc.Int32Type()
-	offset = id
-	if compact {
-		if len(table.StringOffsets) <= math.MaxUint16+1 {
-			id = lc.Int16Type()
-			layout |= funcInfoShortIDs
-		}
-		if len(table.Strings) <= math.MaxUint16+1 {
-			offset = lc.Int16Type()
-			layout |= funcInfoShortOffsets
-		}
+	if compact && len(table.StringOffsets) <= math.MaxUint16+1 {
+		id = lc.Int16Type()
+		layout |= funcInfoShortIDs
 	}
 	record = lc.StructType([]llvm.Type{id, id, id, id, id, id, lc.Int32Type()}, false)
 	return
 }
 
-func encodeEmbeddedFuncInfo(lc llvm.Context, table buildfuncinfo.Table, compact bool) (data llvm.Value, offset llvm.Type, layout uint8) {
-	recordType, offset, layout := embeddedFuncInfoTypes(lc, table, compact)
+// encodeEmbeddedFuncInfoStrings selects the embedded string payload, its
+// offset table, offset element width, and the string-related layout bits
+// (funcInfoShortOffsets and funcInfoFrontCodedStrings). When
+// funcInfoFrontCodedStrings is set, offsets holds ceil(stringCount/16)
+// block-start offsets while __llgo_funcinfo_string_count stays stringCount.
+func encodeEmbeddedFuncInfoStrings(lc llvm.Context, table buildfuncinfo.Table, compact bool) (stringsBytes []byte, offsets []uint32, offsetType llvm.Type, layout uint8) {
+	offsetType = lc.Int32Type()
+	stringsBytes = table.Strings
+	offsets = table.StringOffsets
+	if !compact {
+		return
+	}
+	rawOffWidth := 4
+	rawLayout := uint8(0)
+	if len(table.Strings) <= math.MaxUint16+1 {
+		rawOffWidth = 2
+		rawLayout = funcInfoShortOffsets
+	}
+	if len(table.StringOffsets) > 0 && len(table.Strings) > 0 {
+		fcData, blockOffsets := buildfuncinfo.EncodeFrontCodedStrings(table)
+		fcOffWidth := 4
+		fcLayout := uint8(funcInfoFrontCodedStrings)
+		if len(fcData) <= math.MaxUint16+1 {
+			fcOffWidth = 2
+			fcLayout |= funcInfoShortOffsets
+		}
+		if len(fcData)+len(blockOffsets)*fcOffWidth < len(table.Strings)+len(table.StringOffsets)*rawOffWidth {
+			if fcOffWidth == 2 {
+				offsetType = lc.Int16Type()
+			}
+			return fcData, blockOffsets, offsetType, fcLayout
+		}
+	}
+	if rawLayout&funcInfoShortOffsets != 0 {
+		offsetType = lc.Int16Type()
+	}
+	return stringsBytes, offsets, offsetType, rawLayout
+}
+
+func encodeEmbeddedFuncInfo(lc llvm.Context, table buildfuncinfo.Table, compact bool) (data llvm.Value, layout uint8) {
+	recordType, layout := embeddedFuncInfoTypes(lc, table, compact)
 	if layout&funcInfoShortIDs != 0 {
 		if records := encodePackedFuncInfo(lc, table.Records); !records.IsNil() {
-			return records, offset, layout | funcInfoPackedRecords
+			return records, layout | funcInfoPackedRecords
 		}
 	}
 	idType := recordType.StructElementTypes()[0]
@@ -311,7 +350,7 @@ func encodeEmbeddedFuncInfo(lc llvm.Context, table buildfuncinfo.Table, compact 
 			llvm.ConstInt(lc.Int32Type(), uint64(rec.Line), false),
 		})
 	}
-	return llvm.ConstArray(recordType, values), offset, layout
+	return llvm.ConstArray(recordType, values), layout
 }
 
 // Packed records store the symbol directly and index a small dictionary of
@@ -498,7 +537,9 @@ func emitFuncInfoTable(ctx *context, pkg llssa.Package, records []funcInfoRecord
 		return
 	}
 
-	recordData, offsetType, layoutFlags := encodeEmbeddedFuncInfo(llvmCtx, encoded, !layout.IsNil())
+	recordData, layoutFlags := encodeEmbeddedFuncInfo(llvmCtx, encoded, !layout.IsNil())
+	stringsBytes, stringOffsets, offsetType, stringLayoutFlags := encodeEmbeddedFuncInfoStrings(llvmCtx, encoded, !layout.IsNil())
+	layoutFlags |= stringLayoutFlags
 	if !layout.IsNil() {
 		if darwinSymbolEntries(ctx) {
 			layoutFlags |= funcInfoPrebuiltOnly
@@ -572,16 +613,16 @@ func emitFuncInfoTable(ctx *context, pkg llssa.Package, records []funcInfoRecord
 		entryEndPtr.SetInitializer(llvm.ConstPointerNull(entryEndPtr.GlobalValueType()))
 	}
 
-	stringArrayType := llvm.ArrayType(i8Type, len(encoded.Strings))
+	stringArrayType := llvm.ArrayType(i8Type, len(stringsBytes))
 	stringData := llvm.AddGlobal(mod, stringArrayType, funcInfoStringsDataSymbol)
-	stringData.SetInitializer(llvmCtx.ConstString(string(encoded.Strings), false))
+	stringData.SetInitializer(llvmCtx.ConstString(string(stringsBytes), false))
 	stringData.SetLinkage(llvm.PrivateLinkage)
 	stringData.SetGlobalConstant(true)
 	stringData.SetUnnamedAddr(true)
 	stringData.SetAlignment(1)
 
-	stringOffsetValues := make([]llvm.Value, 0, len(encoded.StringOffsets))
-	for _, off := range encoded.StringOffsets {
+	stringOffsetValues := make([]llvm.Value, 0, len(stringOffsets))
+	for _, off := range stringOffsets {
 		stringOffsetValues = append(stringOffsetValues, llvm.ConstInt(offsetType, uint64(off), false))
 	}
 	stringOffsetsArrayType := llvm.ArrayType(offsetType, len(stringOffsetValues))
