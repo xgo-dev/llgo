@@ -277,8 +277,8 @@ func (a *wideABI) operation(inst, callee llvm.Value) profile {
 	case llvm.Call, llvm.Invoke:
 		if callee.IsNil() || callee.IntrinsicID() == 0 {
 			p.width = a.callWidth(inst)
-			if _, ok := a.pclmul512[callee]; ok && replaceableMultiplyCall(inst, callee) {
-				p.isa = predicateBits[vpclmul512Query]
+			if op, ok := a.guardedMethods[callee]; ok && replaceableSIMDCall(inst, callee) {
+				p.isa = op.feature
 			}
 			return p
 		}
