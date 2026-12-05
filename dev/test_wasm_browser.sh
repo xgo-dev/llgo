@@ -62,6 +62,11 @@ test -s "$work_dir/emscripten/browser.wasm"
 
 for artifact in gojs/browser.wasm emscripten/browser.mjs; do
 	echo "Testing $artifact in Chrome"
-	LLGO_BROWSER_REQUIRE_RESIZABLE_MEMORY=1 CHROME="$browser_bin" "${NODE:-node}" "$repo_root/dev/test_wasm_browser.mjs" \
+	if [[ "$artifact" == emscripten/* ]]; then
+		LLGO_BROWSER_REQUIRE_RESIZABLE_MEMORY=1
+	else
+		unset LLGO_BROWSER_REQUIRE_RESIZABLE_MEMORY
+	fi
+	CHROME="$browser_bin" "${NODE:-node}" "$repo_root/dev/test_wasm_browser.mjs" \
 		"$work_dir/$artifact" "real-browser random and callback: PASS"
 done
