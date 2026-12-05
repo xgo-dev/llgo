@@ -678,3 +678,41 @@ func parseModule(t *testing.T, source string) llvm.Module {
 	}
 	return mod
 }
+
+func TestPreserveHeapAcrossReturnsTwice(t *testing.T) {
+	const source = `
+declare nonnull ptr @alloc(i64) allocsize(0)
+declare i32 @save() returns_twice
+declare i32 @other_save()
+declare void @use(ptr nocapture)
+
+define void @direct() {
+entry:
+  %p = call ptr @alloc(i64 20) allockind("alloc,uninitialized")
+  %saved = call i32 @save()
+  call void @use(ptr %p)
+  ret void
+}
+
+define void @callsite() {
+entry:
+  %p = call ptr @alloc(i64 20) allockind("alloc,uninitialized")
+  %saved = call i32 @other_save() returns_twice
+  call void @use(ptr %p)
+  ret void
+}
+`
+	for _, postInline := range []bool{false, true} {
+		mod := parseModule(t, source)
+		tm := tailTarget(t, mod)
+		if _, err := run(mod, tm, postInline); err != nil {
+			t.Fatal(err)
+		}
+		for _, name := range []string{"direct", "callsite"} {
+			ir := mod.NamedFunction(name).String()
+			if !strings.Contains(ir, "@alloc(") || strings.Contains(ir, "alloca ") {
+				t.Errorf("postInline=%v: %s lost heap storage across returns_twice:\n%s", postInline, name, ir)
+			}
+		}
+	}
+}
