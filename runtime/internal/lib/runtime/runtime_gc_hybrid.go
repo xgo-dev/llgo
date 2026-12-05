@@ -52,6 +52,7 @@ func ReadMemStats(m *runtime.MemStats) {
 		HeapIdle:     heapIdle,
 		HeapInuse:    heapInuse,
 		HeapReleased: heapReleased,
+		HeapObjects:  mallocs - frees,
 		NumGC:        numGC,
 		PauseTotalNs: pauseTotalNs,
 	}
