@@ -101,6 +101,18 @@
           "22": "github.com/xgo-dev/llgo/runtime/abi.PtrType",
           "23": "github.com/xgo-dev/llgo/runtime/abi.SliceType",
           "25": "github.com/xgo-dev/llgo/runtime/abi.StructType"
+        },
+        "variadic_flag": 16,
+        "closure_flag": 32,
+        "kinds": {
+          "array": 17,
+          "chan": 18,
+          "func": 19,
+          "interface": 20,
+          "map": 21,
+          "pointer": 22,
+          "slice": 23,
+          "struct": 25
         }
       },
       "function": {
