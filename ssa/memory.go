@@ -75,10 +75,35 @@ func (b Builder) aggregateValue(t Type, flds ...llvm.Value) Expr {
 }
 
 func (b Builder) aggregateInit(ptr llvm.Value, t Type, flds ...llvm.Value) {
+	b.aggregateInitEx(ptr, t, false, flds...)
+}
+
+func (b Builder) aggregateInitEx(ptr llvm.Value, t Type, volatile bool, flds ...llvm.Value) {
 	for i, fld := range flds {
+		if volatile && b.Prog.SizeOf(b.Prog.Field(t, i)) == 0 {
+			continue
+		}
 		fld = b.wrapStructField(t, i, fld)
-		b.impl.CreateStore(fld, llvm.CreateStructGEP(b.impl, t.ll, ptr, i))
+		st := b.impl.CreateStore(fld, llvm.CreateStructGEP(b.impl, t.ll, ptr, i))
+		if volatile {
+			st.SetVolatile(true)
+		}
 	}
+}
+
+func (b Builder) loadAggregateField(ptr llvm.Value, t Type, idx int, volatile bool) Expr {
+	tfld := b.Prog.Field(t, idx)
+	if b.Prog.SizeOf(tfld) == 0 {
+		return b.Prog.Zero(tfld)
+	}
+	elemTy := t.ll.StructElementTypes()[idx]
+	gep := llvm.CreateStructGEP(b.impl, t.ll, ptr, idx)
+	ld := llvm.CreateLoad(b.impl, elemTy, gep)
+	if volatile {
+		ld.SetVolatile(true)
+	}
+	fld := b.unwrapStructField(t, idx, ld)
+	return Expr{fld, tfld}
 }
 
 func (b Builder) wrapStructField(t Type, index int, value llvm.Value) llvm.Value {
