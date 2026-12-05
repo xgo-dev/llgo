@@ -26,9 +26,20 @@ trap 'rm -rf "$work_dir"' EXIT
 cat >"$work_dir/main.go" <<'EOF'
 package main
 
-import "syscall/js"
+import (
+	"bytes"
+	"crypto/rand"
+	"syscall/js"
+)
 
 func main() {
+	// Read more than 64 KiB and check that both ends were filled.
+	buf := make([]byte, 65536+32)
+	if n, err := rand.Read(buf); err != nil || n != len(buf) ||
+		bytes.Equal(buf[:32], make([]byte, 32)) ||
+		bytes.Equal(buf[65536:], make([]byte, 32)) {
+		panic("crypto/rand did not fill the buffer")
+	}
 	done := make(chan struct{})
 	callback := js.FuncOf(func(js.Value, []js.Value) any {
 		close(done)
@@ -38,17 +49,24 @@ func main() {
 	<-done
 	callback.Release()
 	js.Global().Get("document").Call("getElementById", "result").Set("textContent", "PASS")
-	println("real-browser GoJS callback: PASS")
+	println("real-browser random and callback: PASS")
 }
 EOF
 
-GOENV=off GOOS=js GOARCH=wasm LLGO_ROOT="$repo_root" "$llgo_bin" build -o "$work_dir/browser.mjs" "$work_dir/main.go"
-test -s "$work_dir/browser.mjs"
-test -s "$work_dir/browser.wasm"
+export GOENV=off LLGO_ROOT="$repo_root"
+mkdir "$work_dir/gojs" "$work_dir/emscripten"
+GOOS=js GOARCH=wasm "$llgo_bin" build -o "$work_dir/gojs/browser.wasm" "$work_dir/main.go"
+"$llgo_bin" build -target emscripten -o "$work_dir/emscripten/browser.mjs" "$work_dir/main.go"
+test -s "$work_dir/gojs/wasm_exec.js"
+test -s "$work_dir/emscripten/browser.wasm"
 
-# Use the existing browser acceptance driver: it gives each invocation an
-# isolated Chrome profile, waits for the guest's report in real time, and kills
-# the browser process group after a 60-second wall-clock timeout. Chrome's
-# --virtual-time-budget alone does not bound --dump-dom on CI hosts.
-CHROME="$browser_bin" "${NODE:-node}" "$repo_root/dev/test_wasm_browser.mjs" \
-	"$work_dir/browser.mjs" "real-browser GoJS callback: PASS"
+for artifact in gojs/browser.wasm emscripten/browser.mjs; do
+	echo "Testing $artifact in Chrome"
+	if [[ "$artifact" == emscripten/* ]]; then
+		LLGO_BROWSER_REQUIRE_RESIZABLE_MEMORY=1
+	else
+		unset LLGO_BROWSER_REQUIRE_RESIZABLE_MEMORY
+	fi
+	CHROME="$browser_bin" "${NODE:-node}" "$repo_root/dev/test_wasm_browser.mjs" \
+		"$work_dir/$artifact" "real-browser random and callback: PASS"
+done

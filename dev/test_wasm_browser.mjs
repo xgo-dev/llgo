@@ -12,6 +12,7 @@ const modulePath = path.resolve(process.argv[2]);
 const expected = process.argv[3];
 const programArgs = process.argv.slice(4);
 const requireExit = process.env.LLGO_BROWSER_REQUIRE_EXIT === "1";
+const requireResizableMemory = process.env.LLGO_BROWSER_REQUIRE_RESIZABLE_MEMORY === "1";
 const pclnMode = process.env.LLGO_BROWSER_PCLN;
 let pclnRequests = 0;
 const root = path.dirname(modulePath);
@@ -51,8 +52,14 @@ const expected = ${JSON.stringify(expected)};
 const requireExit = ${JSON.stringify(requireExit)};
 let finished = false;
 let successfulExit = false;
+const requireResizableMemory = ${JSON.stringify(requireResizableMemory)};
+let sawResizableMemory = false;
 const finish = (status, detail) => {
 	if (finished) return;
+	if (status === "success" && requireResizableMemory && !sawResizableMemory) {
+		status = "failure";
+		detail = "Emscripten did not use resizable WebAssembly memory";
+	}
 	finished = true;
 	result.dataset.status = status;
 	const report = String(detail).slice(-4096);
@@ -79,6 +86,17 @@ const recordExit = status => {
 	if (result.textContent.includes(expected)) finish("success", result.textContent);
 };
 try {
+	if (requireResizableMemory) {
+		// Observe Emscripten's default memory selection without changing linker flags.
+		const proto = WebAssembly.Memory.prototype;
+		const toResizableBuffer = proto.toResizableBuffer;
+		if (typeof toResizableBuffer !== "function") throw new Error("Chrome must support WebAssembly.Memory.toResizableBuffer");
+		proto.toResizableBuffer = function () {
+			const buffer = toResizableBuffer.call(this);
+			sawResizableMemory ||= buffer.resizable || buffer.growable;
+			return buffer;
+		};
+	}
 	if (${JSON.stringify(moduleName.endsWith(".wasm"))}) {
 		// Raw GoJS keeps Emscripten alive by design. Its supported completion
 		// contract is Go.run/Go.exit from the generated wasm_exec.js adapter.

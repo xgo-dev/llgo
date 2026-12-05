@@ -1876,6 +1876,7 @@ func configureWasmWorkers(conf *Config, export *crosscompile.Export) (wasmworker
 		export.LDFLAGS = append(export.LDFLAGS,
 			"--js-library", filepath.Join(env.LLGoROOT(), "runtime", "internal", "embind", "_wrap", "emval_js.js"),
 			"--js-library", filepath.Join(env.LLGoROOT(), "runtime", "internal", "clite", "emscripten", "_wrap", "stdout_js.js"),
+			"--js-library", filepath.Join(env.LLGoROOT(), "runtime", "internal", "clite", "emscripten", "_wrap", "random_js.js"),
 		)
 	}
 	// GoJS and Emscripten providers both currently use emcc+Asyncify. Bind
