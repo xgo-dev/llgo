@@ -39,6 +39,7 @@ const (
 // See PR #1059 for wasm platform requirements.
 func init() {
 	handleFault := func(v c.Int) {
+		recoverWriteBarrierCrit()
 		if v == SIGSEGV || v == SIGBUS {
 			panic(errorString("invalid memory address or nil pointer dereference"))
 		}

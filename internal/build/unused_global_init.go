@@ -259,7 +259,7 @@ func translatePruningAssembly(ctx *context, pkg *packages.Package, path string) 
 	if err != nil {
 		return gllvm.Module{}, err
 	}
-	tr, err := llplan9asm.TranslateSourceModuleForPkgWithOptions(pkg, path, src, conf.Goos, conf.Goarch, plan9asmTranslateOptions(conf, ctx.crossCompile.BuildTags))
+	tr, err := llplan9asm.TranslateSourceModuleForPkgWithOptions(pkg, path, src, conf.Goos, conf.Goarch, ctx.plan9asmOptions())
 	if err != nil {
 		if strings.Contains(err.Error(), "no TEXT directive found") {
 			return gllvm.Module{}, nil

@@ -1,3 +1,5 @@
+//go:build !hybridgc || !(darwin || linux) || !(amd64 || arm64) || nogc || baremetal
+
 package runtime
 
 import (

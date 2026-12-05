@@ -157,7 +157,11 @@ func Typedmemmove(typ *Type, dst, src unsafe.Pointer) {
 	// other goroutine must also be accompanied by a write
 	// barrier, so at worst we've unnecessarily greyed the old
 	// pointer that was in src.
-	c.Memmove(dst, src, typ.Size_)
+	if typ.Pointers() {
+		writeTyped(typ, dst, src, typ.Size_)
+	} else {
+		c.Memmove(dst, src, typ.Size_)
+	}
 	if wideGoHeaderSlots {
 		clearTypedHeaderRange(typ, dst, 1, typ.Size_)
 	}
@@ -172,7 +176,12 @@ func typedSliceCopy(typ *_type, dstPtr unsafe.Pointer, dstLen int, srcPtr unsafe
 	if n == 0 || dstPtr == srcPtr {
 		return n
 	}
-	c.Memmove(dstPtr, srcPtr, uintptr(n)*typ.Size_)
+	size := uintptr(n) * typ.Size_
+	if typ.Pointers() {
+		writeTyped(typ, dstPtr, srcPtr, size)
+	} else {
+		c.Memmove(dstPtr, srcPtr, size)
+	}
 	if wideGoHeaderSlots {
 		clearTypedHeaderRange(typ, dstPtr, uintptr(n), typ.Size_)
 	}
@@ -325,7 +334,11 @@ func reflect_typedslicecopy(elemType *_type, dst, src slice) int {
 //
 // TODO: A "go:nosplitrec" annotation would be perfect for this.
 func Typedmemclr(typ *Type, ptr unsafe.Pointer) {
-	c.Memset(ptr, 0, typ.Size_)
+	if typ.Pointers() {
+		writeTyped(typ, ptr, nil, typ.Size_)
+	} else {
+		c.Memset(ptr, 0, typ.Size_)
+	}
 }
 
 /*

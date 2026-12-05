@@ -1,4 +1,4 @@
-//go:build llgo && !wasm && !baremetal && !nogc
+//go:build llgo && !wasm && !baremetal && !nogc && (!hybridgc || !(darwin || linux) || !(amd64 || arm64))
 
 package gotest
 

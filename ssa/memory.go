@@ -75,9 +75,22 @@ func (b Builder) aggregateValue(t Type, flds ...llvm.Value) Expr {
 }
 
 func (b Builder) aggregateInit(ptr llvm.Value, t Type, flds ...llvm.Value) {
+	if b.Prog.WriteBarrierEnabled() && len(flds) > 0 {
+		wrapped := make([]llvm.Value, len(flds))
+		for i, fld := range flds {
+			wrapped[i] = b.wrapStructField(t, i, fld)
+		}
+		b.emitAggregateInitWithWriteBarrier(ptr, t, wrapped, func(wb Builder, pinned []llvm.Value) {
+			for i, fld := range pinned {
+				wb.impl.CreateStore(fld, llvm.CreateStructGEP(wb.impl, t.ll, ptr, i))
+			}
+		})
+		return
+	}
 	b.aggregateInitEx(ptr, t, false, flds...)
 }
 
+// aggregateInitEx also initializes defer payloads in known stack slots.
 func (b Builder) aggregateInitEx(ptr llvm.Value, t Type, volatile bool, flds ...llvm.Value) {
 	for i, fld := range flds {
 		if volatile && b.Prog.SizeOf(b.Prog.Field(t, i)) == 0 {
@@ -260,6 +273,28 @@ func (b Builder) allocTyped(elem Type, size Expr, zero bool) Expr {
 	alignment := b.Prog.AlignOf(elem)
 	if alignment > uint64(b.Prog.GoWordSize()) {
 		ret = b.InlineCall(b.Pkg.rtFunc(RuntimeSymbol(helper+"Aligned", "AllocUAligned", "AllocZAligned", "AllocAtomicUAligned")), size, b.Prog.IntVal(alignment, b.Prog.Uintptr()))
+	} else if b.Prog.WriteBarrierEnabled() && hasPointers {
+		elemSize := b.Prog.SizeOf(elem)
+		if elemSize > 0 && !size.impl.IsAConstantInt().IsNil() {
+			totalSize := size.impl.ZExtValue()
+			if totalSize >= elemSize && totalSize%elemSize == 0 {
+				count := totalSize / elemSize
+				if count == 1 || totalSize <= 8192 {
+					ptrBytes, mask, dense := b.Prog.llvmTypeAllocBitmap(b.Prog.storageType(elem), count)
+					if ptrBytes > 0 {
+						if !dense && len(mask) > 0 {
+							gcdata := Expr{b.Pkg.gcBitmapGlobal(mask), b.Prog.Pointer(b.Prog.Byte())}
+							ret = b.InlineCall(b.Pkg.rtFunc("AllocBitmapZ"), size, b.Prog.IntVal(ptrBytes, b.Prog.Uintptr()), gcdata)
+						} else if ptrBytes < totalSize {
+							ret = b.InlineCall(b.Pkg.rtFunc("AllocTypedZ"), size, b.Prog.IntVal(ptrBytes, b.Prog.Uintptr()))
+						}
+					}
+				}
+			}
+		}
+		if ret.IsNil() {
+			ret = b.InlineCall(b.Pkg.rtFunc(RuntimeSymbol(helper, "AllocU", "AllocZ", "AllocAtomicU")), size)
+		}
 	} else {
 		ret = b.InlineCall(b.Pkg.rtFunc(RuntimeSymbol(helper, "AllocU", "AllocZ", "AllocAtomicU")), size)
 	}
@@ -468,7 +503,14 @@ func (b Builder) AtomicWithOrdering(op AtomicOp, ptr, val Expr, ordering AtomicO
 	t := b.Prog.withoutNativeStorage(storageType)
 	val = b.ChangeType(t, val)
 	stored := b.toAtomicStorageValue(storageType, val.impl)
-	ret := b.impl.CreateAtomicRMW(op, ptr.impl, stored, ordering, false)
+	var ret llvm.Value
+	if op == OpXchg {
+		b.emitAtomicPtrWithWriteBarrier(ptr.impl, storageType, val.impl, stored, func(wb Builder, pinnedStored llvm.Value) {
+			ret = wb.impl.CreateAtomicRMW(op, ptr.impl, pinnedStored, ordering, false)
+		})
+	} else {
+		ret = b.impl.CreateAtomicRMW(op, ptr.impl, stored, ordering, false)
+	}
 	return Expr{b.fromAtomicStorageValue(storageType, ret), t}
 }
 
@@ -480,9 +522,14 @@ func (b Builder) AtomicCmpXchg(ptr, old, new Expr) Expr {
 	t := prog.withoutNativeStorage(storageType)
 	old = b.ChangeType(t, old)
 	new = b.ChangeType(t, new)
-	ret := b.impl.CreateAtomicCmpXchg(
-		ptr.impl, b.toAtomicStorageValue(storageType, old.impl), b.toAtomicStorageValue(storageType, new.impl),
-		llvm.AtomicOrderingSequentiallyConsistent, llvm.AtomicOrderingSequentiallyConsistent, false)
+	oldStored := b.toAtomicStorageValue(storageType, old.impl)
+	newStored := b.toAtomicStorageValue(storageType, new.impl)
+	var ret llvm.Value
+	b.emitAtomicPtrWithWriteBarrier(ptr.impl, storageType, new.impl, newStored, func(wb Builder, pinnedStored llvm.Value) {
+		ret = wb.impl.CreateAtomicCmpXchg(
+			ptr.impl, oldStored, pinnedStored,
+			llvm.AtomicOrderingSequentiallyConsistent, llvm.AtomicOrderingSequentiallyConsistent, false)
+	})
 	resultType := prog.Struct(t, prog.Bool())
 	if !prog.needsWidePointerStorage(storageType) && !prog.isNativeStorage(storageType) {
 		return Expr{ret, resultType}
@@ -620,8 +667,12 @@ func (b Builder) Store(ptr, val Expr) Expr {
 	if b.Prog.needsWidePointerStorage(storageType) {
 		return Expr{b.impl.CreateStore(b.toAtomicStorageValue(storageType, val.impl), ptr.impl), b.Prog.Void()}
 	}
-	stored := b.impl.CreateStore(b.toStorageValue(storageType, val.impl), ptr.impl)
-	b.setGoAccessAlignment(stored, storageType)
+	storedVal := b.toStorageValue(storageType, val.impl)
+	stored := b.emitStoreWithWriteBarrier(ptr.impl, storageType, storedVal, func(wb Builder, pinnedVal llvm.Value) llvm.Value {
+		st := wb.impl.CreateStore(pinnedVal, ptr.impl)
+		wb.setGoAccessAlignment(st, storageType)
+		return st
+	})
 	return Expr{stored, b.Prog.Void()}
 }
 

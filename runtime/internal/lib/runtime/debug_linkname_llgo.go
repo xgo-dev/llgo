@@ -20,7 +20,7 @@ func setTraceback(level string) { llrt.SetTraceback(level) }
 func readGCStats(_ *[]uint64) {}
 
 //go:linkname freeOSMemory runtime/debug.freeOSMemory
-func freeOSMemory() {}
+func freeOSMemory() { freeCollectorOSMemory() }
 
 //go:linkname setMaxStack runtime/debug.setMaxStack
 func setMaxStack(in int) (out int) {
@@ -48,9 +48,7 @@ func setMaxThreads(in int) (out int) {
 
 //go:linkname setMemoryLimit runtime/debug.setMemoryLimit
 func setMemoryLimit(in int64) (out int64) {
-	out = llgoMemLimit
-	llgoMemLimit = in
-	return out
+	return setCollectorMemoryLimit(in)
 }
 
 //go:linkname runtime_debug_WriteHeapDump runtime/debug.WriteHeapDump

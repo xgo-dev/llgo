@@ -36,6 +36,6 @@ func mPoolStart(fn goroutineFunc, arg unsafe.Pointer, stackSize uintptr, callerg
 
 func mPoolPark(ctx *runtimeContext) bool { return false }
 
-func mPoolScrubStack() {}
+func ScrubStack() {}
 
 func mPoolDestroySlot(slot *mPoolSlot) {}
