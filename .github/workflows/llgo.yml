@@ -451,6 +451,14 @@ jobs:
           pkg-config --libs cargs
           (cd ./_demo/c/cargs && llgo run .)
 
+      - name: Prepare the Windows host Go SIMD test runtime
+        if: runner.os == 'Windows' && matrix.windows_arch == 'amd64'
+        id: windows_go_runtime
+        shell: python {0}
+        run: |
+          import runpy
+          runpy.run_path('dev/prepare_windows_go_test_runtime.py', run_name='__main__')
+
       - name: Test SIMD behavior with Go and LLGo
         id: native_simd
         if: matrix.windows_arch != '386'
@@ -458,9 +466,15 @@ jobs:
         env:
           GOEXPERIMENT: simd
           LLGO_SIMD_ARTIFACT_DIR: ${{ runner.temp }}/llgo-simd-matrix
+          LLGO_GO_TEST_OVERLAY: ${{ steps.windows_go_runtime.outputs.overlay }}
         run: |
           (cd runtime && go test -count=1 -timeout=2m ./internal/runtime/math)
-          go test -v -count=1 -timeout=2m ./test/simd/... ./test/std/simd
+          go_test=(go test)
+          # TestSIMDReflectMapNilElem recovers a hardware fault on stock Go.
+          if [[ -n "$LLGO_GO_TEST_OVERLAY" ]]; then
+            go_test+=("-overlay=$LLGO_GO_TEST_OVERLAY")
+          fi
+          "${go_test[@]}" -v -count=1 -timeout=2m ./test/simd/... ./test/std/simd
           bash dev/test_native_simd.sh
 
       - name: Upload failed native SIMD executables
