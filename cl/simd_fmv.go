@@ -87,6 +87,38 @@ func guardedX86Permute(fn *ssa.Function, op llssa.SIMDOp) bool {
 	return false
 }
 
+// These operations have a directly corresponding packed instruction under the
+// guard declared by archsimd. Keep the Go callable for the baseline lowering.
+func guardedX86Packed(fn *ssa.Function, op llssa.SIMDOp) bool {
+	if fn.Signature.Recv() == nil {
+		return false
+	}
+	switch op {
+	case llssa.SIMDExpand:
+		recv := fn.Signature.Recv().Type()
+		lanes, _ := llssa.SIMDNumericShape(recv)
+		return simdVectorBits(recv) == 512 && lanes.Len() >= 32
+	case llssa.SIMDRound, llssa.SIMDConvert:
+		recv, ok := fn.Signature.Recv().Type().(*types.Named)
+		if !ok || recv.Obj().Pkg().Path() != "simd/archsimd" {
+			return false
+		}
+		lanes, ok := llssa.SIMDNumericShape(recv)
+		if !ok || lanes.Elem().Underlying().(*types.Basic).Info()&types.IsFloat == 0 {
+			return false
+		}
+		switch fn.Name() {
+		case "Round", "ConvertToInt32", "ConvertToUint32", "ConvertToInt64", "ConvertToUint64":
+			return true
+		}
+	case llssa.SIMDSaturateConcat, llssa.SIMDSaturateConcatGrouped, llssa.SIMDMulSign, llssa.SIMDDotProductPairsSaturated, llssa.SIMDPermuteOrZero, llssa.SIMDPermuteOrZeroGrouped,
+		llssa.SIMDAddOddSubEven, llssa.SIMDConcatAddPairs, llssa.SIMDConcatSubPairs,
+		llssa.SIMDConcatAddPairsSaturated, llssa.SIMDConcatSubPairsSaturated:
+		return true
+	}
+	return false
+}
+
 func (p *context) markSIMDFMV(fn llssa.Function, source *ssa.Function) {
 	arch := p.prog.Target().GOARCH
 	if fn == nil || (arch != "amd64" && arch != "arm64") {
@@ -116,12 +148,34 @@ func (p *context) markSIMDFMV(fn llssa.Function, source *ssa.Function) {
 	fn.MarkSIMDFMV(width, query)
 }
 
+// Low Windows baselines retain the fused Go runtime fallback until a local
+// feature guard establishes that LLVM can issue a hardware instruction.
+func (p *context) guardedWindowsFMA(op llssa.SIMDOp) bool {
+	switch op {
+	case llssa.SIMDFMA, llssa.SIMDMulAddEvenSubOdd, llssa.SIMDMulAddOddSubEven:
+		return p.prog.Target().UsesSIMDFMAFallback()
+	}
+	return false
+}
+
 func (p *context) markGuardedX86Method(fn llssa.Function, source *ssa.Function) {
 	op, ok := lookupSIMD(source, "amd64")
-	if !ok || !guardedX86Permute(source, op.op) {
+	if !ok {
 		return
 	}
-	fn.MarkX86Permute(source.Name())
+	switch {
+	case guardedX86Permute(source, op.op):
+		fn.MarkX86Permute(source.Name())
+	case guardedX86Packed(source, op.op) || p.guardedWindowsFMA(op.op):
+		method := source.Name()
+		if op.op == llssa.SIMDConvert {
+			// Win64 passes XMM arguments indirectly. A conversion can change the source shape.
+			method = source.Signature.Recv().Type().(*types.Named).Obj().Name() + "." + method
+		}
+		fn.MarkX86Packed(method)
+	default:
+		return
+	}
 	// Expose the original portable lowering to the caller's optimizer.
 	// Constant index shuffles, for example, still fold without LTO.
 	if source.Pkg != p.goPkg && !p.options.DeclarationsOnly && !p.options.DisableInlineBodyImports && !fn.HasBody() {

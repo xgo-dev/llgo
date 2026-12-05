@@ -104,21 +104,12 @@ func main() { println(identity()()); var p [4]float32; ordinary(&p); gated(&p); 
 				}
 				assertDirectSIMDCall(t, mod.NamedFunction("main.optional"), entry.Name())
 				assertDirectSIMDCall(t, mod.NamedFunction("main.sameWidth"+width), entry.Name())
-				bodies := []llvm.Value{entry}
-				if goos == "windows" {
-					// Win64 lowers FMA to the scalar runtime helper; the original
-					// conditional call must still observe the source CPU query.
-					if !strings.Contains(entry.String(), "runtime.SIMDFMA32") || !strings.Contains(entry.String(), "X86Features.FMA") {
-						t.Fatalf("missing guarded runtime FMA in %s", entry.Name())
-					}
-				} else {
-					assertAggregateTailForwarding(t, entry)
-					fast := mod.NamedFunction(entry.Name() + ".__llgo_fmv_guard_fma")
-					if fast.IsNil() || !strings.Contains(fast.String(), "llvm.fma.") {
-						t.Fatalf("%s lost its independent FMA implementation", entry.Name())
-					}
-					bodies = append(bodies, fast)
+				assertAggregateTailForwarding(t, entry)
+				fast := mod.NamedFunction(entry.Name() + ".__llgo_fmv_guard_fma")
+				if fast.IsNil() || !strings.Contains(fast.String(), "llvm.fma.") {
+					t.Fatalf("%s lost its independent FMA implementation", entry.Name())
 				}
+				bodies := []llvm.Value{entry, fast}
 				for _, fn := range bodies {
 					attr := fn.GetStringAttributeAtIndex(-1, "target-features")
 					if tc.floor != "" && (attr.IsNil() || !strings.Contains(attr.GetStringValue(), tc.floor)) {
