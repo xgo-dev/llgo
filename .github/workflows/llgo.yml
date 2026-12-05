@@ -1386,7 +1386,7 @@ jobs:
         shell: bash
         run: |
           GOOS=js GOARCH=wasm go test \
-            -exec="$(go env GOROOT)/lib/wasm/go_js_wasm_exec" \
+            -exec="'$PWD/dev/run_go_js_wasm.sh' '$(go env GOROOT)/lib/wasm/go_js_wasm_exec'" \
             -run '^TestJS(Call|Host)' -count=1 -timeout=30s \
             ./internal/build/testdata/wasm-test
 
