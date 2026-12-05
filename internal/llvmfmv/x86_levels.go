@@ -53,7 +53,8 @@ func machineFeatures(fn llvm.Value, baseline string) uint64 {
 }
 
 // Collect local requirements after the baseline's guaranteed queries have
-// been folded. Calls contribute only their machine signature.
+// been folded. Ordinary calls contribute their machine signature; recognized
+// archsimd operations can also benefit from a local ISA guard.
 func (a *wideABI) planFunction(fn, view llvm.Value, baseline string, contexts map[llvm.BasicBlock]uint64) functionPlan {
 	floor := a.registerFloor(fn, baseline)
 	var widths [2]bool // YMM, ZMM
