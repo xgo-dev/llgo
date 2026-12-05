@@ -684,22 +684,35 @@ func TestPreserveHeapAcrossReturnsTwice(t *testing.T) {
 declare nonnull ptr @alloc(i64) allocsize(0)
 declare i32 @save() returns_twice
 declare i32 @other_save()
-declare void @use(ptr nocapture)
 
-define void @direct() {
+define i32 @direct() {
 entry:
   %p = call ptr @alloc(i64 20) allockind("alloc,uninitialized")
+  store i32 0, ptr %p, align 4
   %saved = call i32 @save()
-  call void @use(ptr %p)
-  ret void
+  %initial = icmp eq i32 %saved, 0
+  br i1 %initial, label %body, label %recover
+body:
+  store i32 42, ptr %p, align 4
+  br label %recover
+recover:
+  %result = load i32, ptr %p, align 4
+  ret i32 %result
 }
 
-define void @callsite() {
+define i32 @callsite() {
 entry:
   %p = call ptr @alloc(i64 20) allockind("alloc,uninitialized")
+  store i32 0, ptr %p, align 4
   %saved = call i32 @other_save() returns_twice
-  call void @use(ptr %p)
-  ret void
+  %initial = icmp eq i32 %saved, 0
+  br i1 %initial, label %body, label %recover
+body:
+  store i32 42, ptr %p, align 4
+  br label %recover
+recover:
+  %result = load i32, ptr %p, align 4
+  ret i32 %result
 }
 `
 	for _, postInline := range []bool{false, true} {
