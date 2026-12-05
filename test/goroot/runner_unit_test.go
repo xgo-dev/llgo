@@ -489,7 +489,7 @@ func TestWasmObservedResourceExceptions(t *testing.T) {
 				t.Errorf("%s %s rangegen timeout = %s, %v; want 15m, true", version, platform, timeout, match)
 			}
 		}
-		for _, platform := range []string{"darwin/amd64", "linux/amd64", "windows-mingw/amd64", "windows-msvc/arm64", "windows-mingw/arm64"} {
+		for _, platform := range []string{"darwin/amd64", "linux/amd64", "linux/arm64", "windows-mingw/amd64", "windows-msvc/arm64", "windows-mingw/arm64"} {
 			if timeout, _, match := cfg.MatchTimeout(version, platform, rangegen); !match || timeout != 10*time.Minute {
 				t.Errorf("%s %s rangegen timeout = %s, %v; want 10m, true", version, platform, timeout, match)
 			}
@@ -572,7 +572,7 @@ func TestBoundedCaseEnv(t *testing.T) {
 		{"linux", "amd64", rangegen, []string{"GOMEMLIMIT=1GiB"}, []string{"GOMEMLIMIT=3GiB"}},
 		{"windows", "arm64", rangegen, nil, []string{"GOMEMLIMIT=1GiB"}},
 		{"windows", "arm64", rangegen, []string{"GOMEMLIMIT=4GiB"}, []string{"GOMEMLIMIT=1GiB"}},
-		{"linux", "arm64", rangegen, nil, nil},
+		{"linux", "arm64", rangegen, nil, []string{"GOMEMLIMIT=2GiB"}},
 		{"darwin", "arm64", rangegen, nil, []string{"GOMEMLIMIT=2GiB"}},
 		{"darwin", "arm64", rangegen, []string{"GOMEMLIMIT=4GiB"}, []string{"GOMEMLIMIT=2GiB"}},
 		{"linux", "amd64", testCase{RelPath: "other.go", Directive: "runoutput"}, nil, nil},
