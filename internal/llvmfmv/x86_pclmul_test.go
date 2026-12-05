@@ -7,8 +7,7 @@ import (
 	"github.com/xgo-dev/llvm"
 )
 
-func TestVPCLMUL512PreservesTailCall(t *testing.T) {
-	const ir = `
+const guardedVPCLMUL512IR = `
 target triple = "x86_64-unknown-linux-gnu"
 declare i1 @feature() "llgo.cpu.query"="x86.avx512vpclmulqdq"
 declare <8 x i64> @product(<8 x i64>, <8 x i64>) "llgo.x86.vpclmul512"="10"
@@ -23,7 +22,25 @@ no:
  ret <8 x i64> %y
 }
 `
-	m := parseModule(t, ir)
+
+func TestVPCLMUL512GuardMask(t *testing.T) {
+	for _, query := range []string{vpclmul512Query, X86Query("AVX512")} {
+		t.Run(query, func(t *testing.T) {
+			m := parseModule(t, guardedVPCLMUL512IR)
+			if err := Run(m, "v1"); err != nil {
+				t.Fatal(err)
+			}
+			target := cachedGuardTarget(t, m, "root", predicateBits[query])
+			hasProduct := strings.Contains(target.String(), "@llvm.x86.pclmulqdq.512(")
+			if hasProduct != (query == vpclmul512Query) {
+				t.Fatalf("with only %s, resolver selected:\n%s", query, target)
+			}
+		})
+	}
+}
+
+func TestVPCLMUL512PreservesTailCall(t *testing.T) {
+	m := parseModule(t, guardedVPCLMUL512IR)
 	if err := Run(m, "v4"); err != nil {
 		t.Fatal(err)
 	}
