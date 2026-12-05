@@ -1273,6 +1273,7 @@ jobs:
 
       - name: Test WebAssembly random data and callbacks in Chrome
         if: matrix.suite == 'runtime'
+        timeout-minutes: 10
         env:
           BROWSER_BIN: ${{ steps.setup-chrome.outputs.chrome-path }}
           LLGO: ${{ runner.temp }}/llgo-bin/llgo

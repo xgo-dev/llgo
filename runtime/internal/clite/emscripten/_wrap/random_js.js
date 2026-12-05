@@ -4,7 +4,7 @@
 addToLibrary({
   $llgoRandomFill: (view, fill) => {
     // Web Crypto rejects views backed by resizable or shared buffers.
-    var copy = view.buffer.resizable ||
+    var copy = view.buffer.resizable || view.buffer.growable ||
       (typeof SharedArrayBuffer !== 'undefined' && view.buffer instanceof SharedArrayBuffer);
     for (var offset = 0; offset < view.length; offset += 65536) {
       // getRandomValues accepts at most 65536 bytes per call.

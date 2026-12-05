@@ -33,7 +33,7 @@ import (
 )
 
 func main() {
-	// Read across the Web Crypto call limit and check that both ends were filled.
+	// Read more than 64 KiB and check that both ends were filled.
 	buf := make([]byte, 65536+32)
 	if n, err := rand.Read(buf); err != nil || n != len(buf) ||
 		bytes.Equal(buf[:32], make([]byte, 32)) ||
@@ -53,8 +53,6 @@ func main() {
 }
 EOF
 
-# Require growable Wasm views so the test cannot pass using fixed memory.
-export EMCC_CFLAGS="${EMCC_CFLAGS:+$EMCC_CFLAGS }-sGROWABLE_ARRAYBUFFERS=2"
 export GOENV=off LLGO_ROOT="$repo_root"
 mkdir "$work_dir/gojs" "$work_dir/emscripten"
 GOOS=js GOARCH=wasm "$llgo_bin" build -o "$work_dir/gojs/browser.wasm" "$work_dir/main.go"
@@ -64,6 +62,6 @@ test -s "$work_dir/emscripten/browser.wasm"
 
 for artifact in gojs/browser.wasm emscripten/browser.mjs; do
 	echo "Testing $artifact in Chrome"
-	CHROME="$browser_bin" "${NODE:-node}" "$repo_root/dev/test_wasm_browser.mjs" \
+	LLGO_BROWSER_REQUIRE_RESIZABLE_MEMORY=1 CHROME="$browser_bin" "${NODE:-node}" "$repo_root/dev/test_wasm_browser.mjs" \
 		"$work_dir/$artifact" "real-browser random and callback: PASS"
 done
