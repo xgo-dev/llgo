@@ -3,6 +3,7 @@ package ssa
 import (
 	"go/types"
 
+	"github.com/xgo-dev/llgo/internal/llvmfmv"
 	"github.com/xgo-dev/llvm"
 )
 
@@ -47,9 +48,15 @@ func (b Builder) simdMulWiden(op SIMDOp, result Type, x, y Expr) Expr {
 	return Expr{b.impl.CreateMul(widen(x.impl), widen(y.impl), ""), result}
 }
 
+// Keep a hardware implementation for raw calls, including function values.
+// FMV emits the same intrinsic directly in callers that have the feature.
+func (b Builder) simdARM64PMULL(x, y Expr) Expr {
+	llvmfmv.EnableARM64PMULL(b.Func.impl)
+	return Expr{llvmfmv.EmitARM64PMULL(b.impl, x.impl, y.impl, 0, 0), x.Type}
+}
+
 func (b Builder) simdCarrylessMultiply(x, y Expr, selector llvm.Value) Expr {
-	// AMD64 chooses x's lane with bit 0 and y's lane with bit 4. ARM64's
-	// low-half primitive uses the same operation with a constant zero selector.
+	// AMD64 chooses x's lane with bit 0 and y's lane with bit 4.
 	one := llvm.ConstInt(selector.Type(), 1, false)
 	xIndex := b.impl.CreateAnd(selector, one, "")
 	yIndex := b.impl.CreateAnd(b.impl.CreateLShr(selector, llvm.ConstInt(selector.Type(), 4, false), ""), one, "")

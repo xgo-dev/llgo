@@ -10,9 +10,19 @@ import (
 const llgoStdoutNative = true
 
 var llgoStdoutMu sync.Mutex
+var llgoStdoutMultiThread bool
 
-func llgoStdoutLock()   { llgoStdoutMu.Lock() }
-func llgoStdoutUnlock() { llgoStdoutMu.Unlock() }
+func llgoStdoutLock() {
+	if llgoStdoutMultiThread {
+		llgoStdoutMu.Lock()
+	}
+}
+
+func llgoStdoutUnlock() {
+	if llgoStdoutMultiThread {
+		llgoStdoutMu.Unlock()
+	}
+}
 
 func llgoStdoutPollableAtStartup() bool
 func llgoStdoutPoll()

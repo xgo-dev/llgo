@@ -6,6 +6,8 @@ import "unsafe"
 
 const runtimeFuncInfoShortIndexFlag uintptr = 0
 
+func funcInfoPrebuiltOnly() bool { return false }
+
 func funcInfoAt(index uintptr, _ *runtimeFuncInfoRecord) *runtimeFuncInfoRecord {
 	return (*runtimeFuncInfoRecord)(unsafe.Add(unsafe.Pointer(runtimeFuncInfoTable), index*unsafe.Sizeof(runtimeFuncInfoRecord{})))
 }

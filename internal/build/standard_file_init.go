@@ -135,3 +135,48 @@ func fixedStdoutDescriptor(group cl.OptionalInitializer, reachable *rta.Result, 
 	}
 	return found
 }
+
+// emscriptenStdoutUnobserved proves that syscall.files is never accessed
+// outside syscall.init after omitted standard-file initializers are removed,
+// so descriptor 1 in syscall's table cannot be closed or replaced and the
+// direct Emscripten stdout writer preserves stdout semantics.
+func emscriptenStdoutUnobserved(prog *ssa.Program, roots []*ssa.Function, omitted []cl.OptionalInitializer, mayReflect bool, isSymbolRoot func(string) bool) bool {
+	if prog == nil || isSymbolRoot("syscall.files") {
+		return false
+	}
+	syscallPkg := prog.ImportedPackage("syscall")
+	if syscallPkg == nil {
+		return false
+	}
+	files, ok := syscallPkg.Members["files"].(*ssa.Global)
+	if !ok {
+		return false
+	}
+	restore := omitInitializerEdges(omitted)
+	defer restore()
+	reachable, roots := initializerReachability(roots, !mayReflect)
+	if reachable == nil {
+		return false
+	}
+	paths := initializerCallPaths(reachable.CallGraph, roots, nil)
+	init := syscallPkg.Func("init")
+	var operands [8]*ssa.Value
+	for fn := range reachable.Reachable {
+		if fn == init || !mayReflect && !paths[fn] {
+			continue
+		}
+		for _, block := range fn.Blocks {
+			for _, instr := range block.Instrs {
+				if _, debug := instr.(*ssa.DebugRef); debug {
+					continue
+				}
+				for _, operand := range instr.Operands(operands[:0]) {
+					if operand != nil && *operand == files {
+						return false
+					}
+				}
+			}
+		}
+	}
+	return true
+}

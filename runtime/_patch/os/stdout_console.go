@@ -4,7 +4,6 @@ package os
 
 import (
 	"io"
-	"strconv"
 	"syscall"
 	"unsafe"
 )
@@ -27,7 +26,7 @@ func llgoWriteStdoutDescriptorBytes(data []byte) (int, error) {
 		if size > llgoStdoutMaxWrite {
 			size = llgoStdoutMaxWrite
 		}
-		panic("invalid return from write: got " + strconv.Itoa(invalidCount) + " from a write of " + strconv.Itoa(size))
+		panic("invalid return from write: got " + llgoFormatStdoutInt(invalidCount) + " from a write of " + llgoFormatStdoutInt(size))
 	}
 	if err != nil {
 		if llgoStdoutNative {
@@ -36,6 +35,31 @@ func llgoWriteStdoutDescriptorBytes(data []byte) (int, error) {
 		return written, &PathError{Op: "write", Path: "/dev/stdout", Err: err}
 	}
 	return written, nil
+}
+
+func llgoFormatStdoutInt(v int) string {
+	if v == 0 {
+		return "0"
+	}
+	var buf [24]byte
+	i := len(buf)
+	neg := v < 0
+	var u uint64
+	if neg {
+		u = uint64(-(v + 1)) + 1
+	} else {
+		u = uint64(v)
+	}
+	for u > 0 {
+		i--
+		buf[i] = byte(u%10) + '0'
+		u /= 10
+	}
+	if neg {
+		i--
+		buf[i] = '-'
+	}
+	return string(buf[i:])
 }
 
 // The write path uses synchronous console syscalls. Report invalid host

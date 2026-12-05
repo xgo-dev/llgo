@@ -9,7 +9,7 @@ trap 'rm -rf "$output"' EXIT
 for compiler in go "$LLGO"; do
   build=("$compiler" test)
   if [[ "$compiler" != go ]]; then build+=(-O2); fi
-  for package in ./test/simd ./test/simd/portable ./test/std/simd simd/archsimd/internal/simd_test; do
+  for package in ./test/simd ./test/simd/portable ./test/std/simd simd/archsimd/internal/simd_test simd/archsimd; do
     "${build[@]}" -c -o "$output/test" "$package"
     filter=.
     if [[ "$package" == ./test/simd ]]; then filter='^TestSIMD(512|X86)'; fi
@@ -24,9 +24,11 @@ for compiler in go "$LLGO"; do
       grep -q 'FMA=true SHA=false AVXVNNI=true VBMI2=true' "$output/result"
     elif [[ "$package" == ./test/simd/portable ]]; then
       grep -q 'width=512 emulated=false AVX512=true' "$output/result"
-    elif [[ "$package" == simd/archsimd/internal/simd_test ]]; then
+    elif [[ "$package" == simd/archsimd* ]]; then
+      manifest=dev/simd/upstream-archsimd-amd64.txt
+      if [[ "$package" == simd/archsimd ]]; then manifest=dev/simd/upstream-archsimd-package-amd64.txt; fi
       awk '/^--- PASS: Test/ {print $3}' "$output/result" | sort >"$output/passed"
-      awk '/^Test/ {print $1}' dev/simd/upstream-archsimd-amd64.txt | sort >"$output/expected"
+      awk '/^Test/ {print $1}' "$manifest" | sort >"$output/expected"
       diff -u "$output/expected" "$output/passed"
     fi
   done

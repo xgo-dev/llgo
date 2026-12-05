@@ -195,10 +195,10 @@ done: ret void
 }
 
 func TestOtherTargetUnchanged(t *testing.T) {
-	mod := parseModule(t, strings.Replace(fixture, "x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu", 1))
+	mod := parseModule(t, strings.Replace(fixture, "x86_64-unknown-linux-gnu", "riscv64-unknown-linux-gnu", 1))
 	before := mod.String()
 	if err := Run(mod, "v1"); err != nil || mod.String() != before {
-		t.Fatalf("non-amd64 module changed: %v", err)
+		t.Fatalf("unsupported target module changed: %v", err)
 	}
 }
 
@@ -354,8 +354,9 @@ define void @base() { ret void }
 define void @impl() { ret void }
 `)
 		emitDispatch(m, newSourceInfo(m), m.NamedFunction("root"), dispatchPlan{
-			baseline: m.NamedFunction("base"),
-			choices:  []dispatchChoice{{bits: fma, anyOf: wide | vbmi2, fn: m.NamedFunction("impl")}},
+			forwarding: llvm.TailCallKindMustTail,
+			baseline:   m.NamedFunction("base"),
+			choices:    []dispatchChoice{{bits: fma, anyOf: wide | vbmi2, fn: m.NamedFunction("impl")}},
 		})
 		checkCachedGuard(t, m, tc.mask, m.NamedFunction(tc.impl))
 	}

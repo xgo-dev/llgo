@@ -8,6 +8,8 @@ func (pkg Package) SpecializeSIMD() error {
 	switch target.effectiveGOARCH() {
 	case "amd64":
 		return llvmfmv.Run(pkg.Module(), target.GOAMD64)
+	case "arm64":
+		return llvmfmv.Run(pkg.Module(), target.goArchitectureSetting(target.GOARM64))
 	default:
 		return nil
 	}
@@ -16,13 +18,29 @@ func (pkg Package) SpecializeSIMD() error {
 // MarkSIMDFMV records a source query and the execution contract of an
 // explicitly selected Midway implementation.
 func (f Function) MarkSIMDFMV(width int, query string) {
-	if f.Prog.Target().GOARCH != "amd64" {
+	switch f.Prog.Target().GOARCH {
+	case "amd64":
+		llvmfmv.MarkMidwayFloor(f.impl, width)
+	case "arm64":
+		llvmfmv.MarkARM64MidwayFloor(f.impl, width)
+	default:
 		return
 	}
-	llvmfmv.MarkMidwayFloor(f.impl, width)
 	if query != "" {
 		f.impl.AddFunctionAttr(f.Prog.ctx.CreateStringAttribute(llvmfmv.QueryAttribute, query))
 	}
+}
+
+// MarkARM64PMULL records the operand lanes of an archsimd polynomial multiply
+// so an eligible caller can emit the instruction without importing its body.
+func (f Function) MarkARM64PMULL(lanes string) {
+	f.impl.AddTargetDependentFunctionAttr(llvmfmv.ARM64PMULLAttribute, lanes)
+}
+
+// EnableARM64PMULL permits hardware multiply in a native archsimd or bridge
+// body. Its caller retains its own target and Go feature-query semantics.
+func (f Function) EnableARM64PMULL() {
+	llvmfmv.EnableARM64PMULL(f.impl)
 }
 
 // AllowSIMDDispatcherInlining separates a compiler-required physical source
@@ -30,7 +48,8 @@ func (f Function) MarkSIMDFMV(width int, query string) {
 // the tail-only dispatcher may inline without changing the source call stack.
 // Callers must not set this for an explicit noinline directive or -l.
 func (f Function) AllowSIMDDispatcherInlining() {
-	if f.Prog.Target().GOARCH == "amd64" {
+	switch f.Prog.Target().GOARCH {
+	case "amd64", "arm64":
 		f.impl.AddFunctionAttr(f.Prog.ctx.CreateStringAttribute(llvmfmv.InlineEntryAttribute, ""))
 	}
 }

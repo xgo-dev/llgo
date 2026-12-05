@@ -10,7 +10,17 @@ import (
 	"github.com/xgo-dev/llgo/runtime/internal/traceback"
 )
 
-func init() { rtdebug.TracebackCreator = tracebackCreator }
+// llgoNativeMultiGoroutine stays true in shared runtime archives. A closed
+// native executable proven to never create another goroutine or foreign thread
+// overrides it to false at the final link so LTO can drop multi-goroutine
+// traceback machinery.
+var llgoNativeMultiGoroutine bool
+
+func init() {
+	if llgoNativeMultiGoroutine {
+		rtdebug.TracebackCreator = tracebackCreator
+	}
+}
 
 // Capture the chain while the parent is alive; native registrations own a copy.
 // On Unix, native stack bounds avoid initializing symbol indexes at capture.
@@ -57,11 +67,17 @@ func appendCreatedBy(out []byte, parent uint64, pc uintptr) []byte {
 }
 
 func appendCurrentCreatedBy(out []byte) []byte {
+	if !llgoNativeMultiGoroutine {
+		return out
+	}
 	parent, pcs := rtdebug.TracebackParentPCs()
 	return appendCreatedBy(out, parent, creatorPC(pcs))
 }
 
 func appendOtherTracebacks(out []byte, system bool, limit int) []byte {
+	if !llgoNativeMultiGoroutine {
+		return out
+	}
 	snapshots := stacktrace.Capture(goid())
 	defer stacktrace.Free(snapshots)
 	for s := snapshots; s != nil; s = stacktrace.Next(s) {

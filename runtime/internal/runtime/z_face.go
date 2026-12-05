@@ -93,17 +93,23 @@ var itabTable struct {
 }
 
 func init() {
-	(*sync.Mutex)(&itabTable.mutex).Init(nil)
+	if llgoRuntimeMultiThread {
+		(*sync.Mutex)(&itabTable.mutex).Init(nil)
+	}
 }
 
 type mutex sync.Mutex
 
 func (m *mutex) Lock() {
-	(*sync.Mutex)(m).Lock()
+	if llgoRuntimeMultiThread {
+		(*sync.Mutex)(m).Lock()
+	}
 }
 
 func (m *mutex) Unlock() {
-	(*sync.Mutex)(m).Unlock()
+	if llgoRuntimeMultiThread {
+		(*sync.Mutex)(m).Unlock()
+	}
 }
 
 func itabHash(inter *InterfaceType, typ *Type) uintptr {

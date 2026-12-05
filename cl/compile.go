@@ -62,6 +62,9 @@ var (
 
 // Options contains frontend behavior for one package compilation.
 type Options struct {
+	// GuardPackageInitCalls lists package initializers with a weak enabled
+	// default. A closed final link may override the default.
+	GuardPackageInitCalls []string
 	// GuardedInitializers emits weak defaults for selected package variables.
 	// The final link can override a default after proving the variable unused.
 	GuardedInitializers map[*ssa.BasicBlock][]OptionalInitializer
@@ -88,6 +91,7 @@ type Options struct {
 	// It does not apply to package C, which defines its exports directly.
 	CExportWrappers        bool
 	ShadowStack            bool
+	DisableSafepoints      bool
 	CompactCallerLocations bool
 	// DebuggerFrames retains logical stacks for every eligible function in
 	// opt-in Wasm debugger builds, including parked goroutines.
@@ -1041,6 +1045,10 @@ func (p *context) compileFuncDecl(pkg llssa.Package, f *ssa.Function) (llssa.Fun
 			}
 			p.blkInfos = blocks.Infos(f.Blocks)
 			if !isCgo {
+				if p.canElideDeferSetjmp(f) {
+					p.fn.SetDeferNoSetjmp(true)
+					p.recoverSlots = nil
+				}
 				p.prepareLazyDeferInit(f)
 			}
 			i := 0
@@ -1597,6 +1605,62 @@ func intVal(v ssa.Value) int64 {
 	panic("intVal: ssa.Value is not a const int")
 }
 
+type unOpDerefAction uint8
+
+const (
+	unOpDerefLoad unOpDerefAction = iota
+	unOpDerefSkipDirectFreeVar
+	unOpDerefChecked
+	unOpDerefElideCompare
+	unOpDerefUnusedSkip
+	unOpDerefUnusedAssert
+	unOpDerefElideLargeMakeInterface
+	unOpDerefTrampoline
+)
+
+// classifyUnOpDeref is the single source of truth for how *ssa.UnOp{Op: MUL}
+// lowers pointer dereferences. Both compileInstrOrValue and defer setjmp
+// elision's non-nil proofs consult this helper so elided derefs are never
+// mistaken for executed runtime nil checks.
+func (p *context) classifyUnOpDeref(v *ssa.UnOp) unOpDerefAction {
+	if fv, ok := v.X.(*ssa.FreeVar); ok && p.isDirectCaptureByValueFreeVar(fv) {
+		return unOpDerefSkipDirectFreeVar
+	}
+	if _, ok := p.recvNilDerefChecks[v]; ok {
+		return unOpDerefChecked
+	}
+	if _, ok := p.methodNilDerefChecks[v]; ok {
+		return unOpDerefChecked
+	}
+	if canElideArrayCompareLoad(v) || p.canElideStructZeroCompareLoad(v) {
+		return unOpDerefElideCompare
+	}
+	if first, count := nonDebugUseCount(v); count == 0 {
+		if skipUnusedArrayDeref(v) && !isEffectfulArrayPointerDeref(v) {
+			return unOpDerefUnusedSkip
+		}
+		return unOpDerefUnusedAssert
+	} else if count == 1 {
+		if _, ok := first.(*ssa.MakeInterface); ok {
+			if t := p.type_(v.Type(), llssa.GoDecl); t.RawType() != nil && p.isLargeNonPointerValue(t) {
+				return unOpDerefElideLargeMakeInterface
+			}
+		}
+	}
+	if trampolineCName(v.X.Name()) != "" {
+		return unOpDerefTrampoline
+	}
+	return unOpDerefLoad
+}
+
+func trampolineCName(name string) string {
+	prefix, ok := strings.CutSuffix(name, "_trampoline_addr")
+	if !ok {
+		return ""
+	}
+	return strings.TrimPrefix(prefix, "libc_")
+}
+
 func skipUnusedArrayDeref(v *ssa.UnOp) bool {
 	if v.Op != token.MUL {
 		return false
@@ -1882,6 +1946,9 @@ func (p *context) compileInstrOrValue(b llssa.Builder, iv instrOrValue, asValue 
 	}
 	switch v := iv.(type) {
 	case *ssa.Call:
+		if len(p.options.GuardPackageInitCalls) != 0 && p.compileGuardedPackageInit(b, v) {
+			return
+		}
 		if concrete := p.directReflectTypeFactory(v); concrete != nil {
 			ret = p.emitDirectReflectTypeFactory(b, v, concrete)
 			break
@@ -1963,65 +2030,49 @@ func (p *context) compileInstrOrValue(b llssa.Builder, iv instrOrValue, asValue 
 	case *ssa.UnOp:
 		pointerNilChecked := false
 		if v.Op == token.MUL {
-			if fv, ok := v.X.(*ssa.FreeVar); ok && p.isDirectCaptureByValueFreeVar(fv) {
+			switch p.classifyUnOpDeref(v) {
+			case unOpDerefSkipDirectFreeVar:
 				ret = p.fn.DirectEnvValue(b)
-				break
-			}
-			if pos, ok := p.recvNilDerefChecks[v]; ok {
-				p.recordPanicSite(b, pos)
+				p.bvals[iv] = ret
+				return ret
+			case unOpDerefChecked:
+				if pos, ok := p.recvNilDerefChecks[v]; ok {
+					p.recordPanicSite(b, pos)
+				}
 				return p.compileCheckedDeref(b, v)
-			}
-			if _, ok := p.methodNilDerefChecks[v]; ok {
-				return p.compileCheckedDeref(b, v)
-			}
-			if canElideArrayCompareLoad(v) || p.canElideStructZeroCompareLoad(v) {
+			case unOpDerefElideCompare:
 				return
-			}
-			effectfulArrayDeref := isEffectfulArrayPointerDeref(v)
-			if refs, ok := nonDebugReferrers(v); ok && len(refs) == 0 {
-				if skipUnusedArrayDeref(v) {
+			case unOpDerefUnusedSkip:
+				_ = p.compileValue(b, v.X)
+				return
+			case unOpDerefUnusedAssert:
+				x := p.compileValue(b, v.X)
+				p.recordPanicSite(b, v.Pos())
+				if !skipUnusedArrayDeref(v) {
+					// Elide the unused load, but keep an explicit nil check so the
+					// Go dereference still panics instead of relying on a trapping load.
+					p.assertNilDerefBase(b, v.X)
+				}
+				b.AssertNilDeref(x)
+				return
+			case unOpDerefElideLargeMakeInterface:
+				// Skip the load: the MakeInterface handler below copies
+				// from the original pointer and preserves the nil check.
+				return
+			case unOpDerefTrampoline:
+				// "libc_XXX_trampoline_addr" -> "XXX"
+				cname := p.remapTrampolineCName(trampolineCName(v.X.Name()))
+				fnSig := p.syscallFnSig(0)
+				cfn := b.Pkg.NewFunc(cname, fnSig, llssa.CDecl)
+				ret = b.Convert(p.type_(types.Typ[types.Uintptr], llssa.GoDecl), cfn.Expr)
+				p.bvals[iv] = ret
+				return ret
+			case unOpDerefLoad:
+				if isEffectfulArrayPointerDeref(v) {
 					x := p.compileValue(b, v.X)
-					if effectfulArrayDeref {
-						p.recordPanicSite(b, v.Pos())
-						b.AssertNilDeref(x)
-					}
-					return
-				}
-				// Elide the unused load, but keep an explicit nil check so the
-				// Go dereference still panics instead of relying on a trapping load.
-				x := p.compileValue(b, v.X)
-				p.recordPanicSite(b, v.Pos())
-				p.assertNilDerefBase(b, v.X)
-				b.AssertNilDeref(x)
-				return
-			}
-			if effectfulArrayDeref {
-				x := p.compileValue(b, v.X)
-				p.recordPanicSite(b, v.Pos())
-				b.AssertNilDeref(x)
-				pointerNilChecked = true
-			}
-			if refs, ok := nonDebugReferrers(v); ok && len(refs) == 1 {
-				if _, ok := refs[0].(*ssa.MakeInterface); ok {
-					if t := p.type_(v.Type(), llssa.GoDecl); t.RawType() != nil {
-						if p.isLargeNonPointerValue(t) {
-							// Skip the load: the MakeInterface handler below copies
-							// from the original pointer and preserves the nil check.
-							return
-						}
-					}
-				}
-			}
-			// "libc_XXX_trampoline_addr" -> "XXX"
-			if strings.HasSuffix(v.X.Name(), "_trampoline_addr") {
-				name := v.X.Name()
-				if cname := strings.TrimPrefix(name[:len(name)-16], "libc_"); cname != "" {
-					cname = p.remapTrampolineCName(cname)
-					fnSig := p.syscallFnSig(0)
-					cfn := b.Pkg.NewFunc(cname, fnSig, llssa.CDecl)
-					ret = b.Convert(p.type_(types.Typ[types.Uintptr], llssa.GoDecl), cfn.Expr)
-					p.bvals[iv] = ret
-					return ret
+					p.recordPanicSite(b, v.Pos())
+					b.AssertNilDeref(x)
+					pointerNilChecked = true
 				}
 			}
 		}
@@ -2453,11 +2504,7 @@ func (p *context) canElideStructZeroCompareLoad(load *ssa.UnOp) bool {
 	if load == nil {
 		return false
 	}
-	refs, ok := nonDebugReferrers(load)
-	if !ok || len(refs) != 1 {
-		return false
-	}
-	comparison, ok := refs[0].(*ssa.BinOp)
+	comparison, ok := singleNonDebugReferrer(load).(*ssa.BinOp)
 	if !ok || (comparison.Op != token.EQL && comparison.Op != token.NEQ) {
 		return false
 	}

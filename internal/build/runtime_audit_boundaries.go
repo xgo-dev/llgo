@@ -107,6 +107,7 @@ type runtimeNativeOwner struct {
 // preprocessing or LLGoFiles. SDK entries are supplied by the target sysroot.
 var runtimeNativeOwners = []runtimeNativeOwner{
 	{"C.__llgo_funcinfo_layout", "Compiler-generated native pclntab record layout", "internal/build/funcinfo_table.go"},
+	{"C.__llgo_esp32c3_requires_printf_float", "Compiler-generated ESP32-C3 floating-point printf link marker", "internal/build/embedded_printf.go"},
 	{"C.llgo_wasm_debug_capture_pcs", "LLGo opt-in browser suspended-PC bridge", "runtime/internal/wasmdebugpc/_wrap/capture.c"},
 	{
 		`C.getenv C.getauxval C.getpagesize C.gettimeofday C.pipe2 C.poll C.rand C.srand C.syscall C.write C.getentropy
@@ -144,7 +145,7 @@ C.llgo_cpu_profile_stop C.llgo_cpu_profile_update_signal`,
 runtime/internal/lib/runtime/_wrap/profile_windows.c`,
 	},
 	{
-		`C.llgo_bind_channel_address_wait C.llgo_channel_address_wait C.llgo_channel_address_wake`,
+		`C.llgo_bind_channel_address_wait C.llgo_channel_address_wait C.llgo_channel_address_wake C.llgo_channel_address_wake_all`,
 		"LLGo Darwin channel address-wait bridge",
 		`runtime/internal/runtime/_wrap/chan_sync_darwin.c`,
 	},

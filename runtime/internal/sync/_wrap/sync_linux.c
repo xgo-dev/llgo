@@ -62,6 +62,13 @@ void llgo_linux_wake_uint32(uint32_t *addr)
     errno = saved_errno;
 }
 
+void llgo_linux_wake_uint32_all(uint32_t *addr)
+{
+    int saved_errno = errno;
+    syscall(LLGO_SYS_FUTEX, addr, FUTEX_WAKE_PRIVATE, 0x7fffffff, 0, 0, 0);
+    errno = saved_errno;
+}
+
 int llgo_linux_wait_errno_retryable(int err)
 {
     return err == 0 || err == EINTR || err == EAGAIN || err == ETIMEDOUT;

@@ -297,14 +297,24 @@ GOEXPERIMENT=simd llgo run -target wasi -emulator ./test/simd/testdata/upstream-
 ```
 
 The shared suite checks even-lane carryless multiplication on all three
-architectures; native tests also check odd-lane and AMD64 mixed-lane selection.
+architectures. Native tests also check odd- and mixed-lane selection. On ARM64,
+the four Go methods select the low or high lane of each operand.
+On a baseline target, an unguarded archsimd call uses a hardware PMULL
+primitive. Portable SIMD selects emulation by default when PMULL is disabled.
 The closure check establishes implementation coverage, not correctness of every
 upstream Go helper.
 
 ## Function-local SIMD multiversioning
 
-FMV runs once per amd64 module, after calling conventions are fixed and
-before target optimization. Each function is planned from its own vector
+FMV runs once per supported module, after calling conventions are fixed and
+before target optimization. On arm64, a direct `archsimd.ARM64.PMULL()` guard
+around a local carryless multiply selects a PMULL implementation of that
+function. The selected implementation can emit PMULL or PMULL2 in place.
+An explicit crypto target or a native Midway implementation can use the same
+instructions directly. Source queries in those bodies still observe
+`GODEBUG=cpu.pmull=off`. A query on its own keeps ordinary Go control flow.
+
+On amd64, each function is planned from its own vector
 operations, the machine signatures at its call sites, its compilation floor
 and direct CPU guards. A pointer-only forwarder or a function returning a
 CPU query keeps a single body. A function doing wide arithmetic through a
@@ -498,6 +508,9 @@ queries with official Go and check the platform hooks:
 go test ./cl ./ssa ./internal/build -run '^(TestSIMD|TestCPUInitialization|TestEmscriptenSIMDCallBridge)' -count=1
 ```
 
+On Darwin/arm64, `GOEXPERIMENT=simd llgo test -O2 internal/cpu` also runs
+the standard library's CPU tests, including its `GODEBUG=cpu.all=off` subprocess.
+
 Generic LLVM legalization handles baseline operations. CPU-guarded leaves
 carry the features required by instruction-specific operations. The amd64
 assembly check uses `GOAMD64=v1` and rejects AVX instructions in baseline
@@ -517,10 +530,6 @@ Reference boundaries:
   `memory_nil_test.go` therefore checks the nil-panic contract under LLGo on
   every target and under official native Go. Shared WASI tests still cover
   short-slice bounds; LLGo WASI retains both nil assertions.
-- Running the full standard-library `internal/cpu` test package under LLGo
-  currently hits duplicate symbols from the original/test package archives.
-  This was reproduced without the CPU-initialization change. The dedicated
-  CPU startup executables and target-hook tests pass independently.
 
 ### Guarded x86 feature combinations
 
