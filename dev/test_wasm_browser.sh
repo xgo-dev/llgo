@@ -54,19 +54,25 @@ func main() {
 EOF
 
 export GOENV=off LLGO_ROOT="$repo_root"
-mkdir "$work_dir/gojs" "$work_dir/emscripten"
+mkdir "$work_dir/gojs" "$work_dir/emscripten" "$work_dir/growable"
 GOOS=js GOARCH=wasm "$llgo_bin" build -o "$work_dir/gojs/browser.wasm" "$work_dir/main.go"
 "$llgo_bin" build -target emscripten -o "$work_dir/emscripten/browser.mjs" "$work_dir/main.go"
 test -s "$work_dir/gojs/wasm_exec.js"
 test -s "$work_dir/emscripten/browser.wasm"
 
+# Keep the default browser-host and filesystem-snapshot paths covered by the smoke test.
 for artifact in gojs/browser.wasm emscripten/browser.mjs; do
 	echo "Testing $artifact in Chrome"
-	if [[ "$artifact" == emscripten/* ]]; then
-		LLGO_BROWSER_REQUIRE_RESIZABLE_MEMORY=1
-	else
-		unset LLGO_BROWSER_REQUIRE_RESIZABLE_MEMORY
-	fi
 	CHROME="$browser_bin" "${NODE:-node}" "$repo_root/dev/test_wasm_browser.mjs" \
 		"$work_dir/$artifact" "real-browser random and callback: PASS"
 done
+
+# Exercise the resizable-memory path explicitly. EMCC_CFLAGS is scoped to this
+# build so the default ESM host remains covered above.
+mkdir -p "$work_dir/growable"
+EMCC_CFLAGS="${EMCC_CFLAGS:+$EMCC_CFLAGS }-sGROWABLE_ARRAYBUFFERS=2" \
+	"$llgo_bin" build -target emscripten -o "$work_dir/growable/browser.mjs" "$work_dir/main.go"
+test -s "$work_dir/growable/browser.wasm"
+export LLGO_BROWSER_REQUIRE_RESIZABLE_MEMORY=1
+CHROME="$browser_bin" "${NODE:-node}" "$repo_root/dev/test_wasm_browser.mjs" \
+	"$work_dir/growable/browser.mjs" "real-browser random and callback: PASS"
