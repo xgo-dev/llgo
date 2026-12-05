@@ -11,11 +11,14 @@ import (
 const X86PermuteAttribute = "llgo.x86.permute"
 
 type x86GuardedMethod struct {
-	feature   uint64
-	vector    llvm.Type
-	indices   llvm.Type // last parameter of a permutation
-	intrinsic string
-	selector  uint64 // carryless multiply immediate
+	input          llvm.Type // when the source vector type differs from the result
+	maskedConvert  bool
+	alternatingFMA string
+	feature        uint64
+	vector         llvm.Type
+	indices        llvm.Type // last parameter of a permutation
+	intrinsic      string
+	selector       uint64 // carryless multiply immediate
 }
 
 func (a *wideABI) recordGuardedMethod(fn llvm.Value) {
@@ -26,7 +29,20 @@ func (a *wideABI) recordGuardedMethod(fn llvm.Value) {
 	}
 	var op x86GuardedMethod
 	lanes := stringAttribute(fn, X86VPCLMUL512Attribute)
+	packed := stringAttribute(fn, X86PackedAttribute)
 	switch {
+	case packed != "":
+		switch ft.ParamTypesCount() {
+		case 1:
+			op = x86FloatUnaryInstruction(ret, packed)
+		case 2:
+			op = a.packedInstruction(ret, packed)
+		case 3:
+			op = a.packedFMA(ret, packed)
+		}
+		if op.intrinsic == "" {
+			return
+		}
 	case lanes == "00" || lanes == "01" || lanes == "10" || lanes == "11":
 		if ret.ElementType() != ret.Context().Int64Type() || ft.ParamTypesCount() != 2 || pclmulIntrinsic[ret.VectorSize()] == "" {
 			return
@@ -69,6 +85,9 @@ func (a *wideABI) recordGuardedMethod(fn llvm.Value) {
 func (op x86GuardedMethod) argType(i, count int) llvm.Type {
 	if i == count-1 && !op.indices.IsNil() {
 		return op.indices
+	}
+	if !op.input.IsNil() {
+		return op.input
 	}
 	return op.vector
 }
@@ -134,7 +153,18 @@ func (op x86GuardedMethod) emit(b llvm.Builder, args []llvm.Value, hasVL bool) l
 	if !hasVL && op.feature == predicateBits["x86.avx512vbmi"] && op.vector.VectorSize() < 64 {
 		return emitZMMBytePermute(b, args)
 	}
-	if len(args) == 3 {
+	if op.intrinsic == "llvm.x86.avx512.mask.expand" {
+		zero := llvm.ConstNull(op.vector)
+		active := b.CreateICmp(llvm.IntNE, args[1], zero, "")
+		args = []llvm.Value{args[0], zero, active}
+	}
+	if op.maskedConvert {
+		return op.emitMaskedConvert(b, args[0])
+	}
+	if op.alternatingFMA != "" {
+		return AlternatingFloat(b, args, op.alternatingFMA == "MulAddOddSubEven")
+	}
+	if len(args) == 3 && !op.indices.IsNil() {
 		args = []llvm.Value{args[0], args[2], args[1]} // table, indices, second table
 	}
 	return b.CreateIntrinsic(op.vector, llvm.LookupIntrinsicID(op.intrinsic), args, "")

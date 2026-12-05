@@ -329,13 +329,23 @@ its register width. The register width alone does not authorize the multiply.
 Disabling the predicate with `GODEBUG=cpu.vpclmulqdq=off` takes the
 source's fallback branch.
 
-The same local selection applies to full-vector indexed permutations and
-packed compression. For example, `Uint8x16.ConcatPermute` uses VBMI,
-while `Uint8x16.Compress` uses VBMI2.
+The same local selection applies to full-vector indexed permutations,
+two-source funnel shifts, packed compression, rotations, leading-zero counts
+and packed arithmetic. For example, `Uint8x16.ConcatPermute` uses VBMI,
+while `Uint8x16.Compress` and a two-source word funnel shift use VBMI2.
 A narrow EVEX encoding can require AVX512VL as well. When only the optional
 extension is guaranteed, the selected code can use a ZMM instruction and
 return its low lanes. Byte permutation repeats the short table so high
 index bits wrap correctly. Compression makes every extra mask bit inactive.
+A full-width byte or word `Expand` under VBMI2 can consume its input vector
+directly without first materializing a temporary array.
+
+Guarded floating-point conversions use the x86 truncating instructions,
+including their result for NaN, infinity, and out-of-range inputs.
+`Round` uses ties-to-even. On a low Windows baseline, floating multiply-add
+keeps its fused Go runtime fallback. A version selected by the FMA query
+can issue the single-rounding hardware operation, including alternating
+add/subtract lanes.
 
 When a function has multiple implementations, its original symbol is their
 common entry. Direct calls, calls through function values, recursion and

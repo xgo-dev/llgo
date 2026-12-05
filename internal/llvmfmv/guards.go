@@ -168,6 +168,22 @@ func (a *wideABI) intrinsicGuards(inst, fn llvm.Value) uint64 {
 	}
 	name := fn.Name()
 	switch {
+	case strings.HasPrefix(name, "llvm.fshl.v"), strings.HasPrefix(name, "llvm.fshr.v"):
+		// VBMI2 shifts two input vectors together. Single-input dword and
+		// qword rotates are part of the ordinary AVX512 bundle.
+		bits := inst.Type().ElementType().IntTypeWidth()
+		if inst.Operand(0) == inst.Operand(1) {
+			if bits == 32 || bits == 64 {
+				return predicateBits["x86.avx512"]
+			}
+		} else if bits == 16 || bits == 32 || bits == 64 {
+			return predicateBits["x86.avx512vbmi2"]
+		}
+	case strings.HasPrefix(name, "llvm.ctlz.v"):
+		bits := inst.Type().ElementType().IntTypeWidth()
+		if bits == 32 || bits == 64 {
+			return predicateBits["x86.avx512"]
+		}
 	case strings.HasPrefix(name, "llvm.fma."), strings.HasPrefix(name, "llvm.fmuladd."):
 		return predicateBits["x86.fma"]
 	case strings.HasPrefix(name, "llvm.clmul."):

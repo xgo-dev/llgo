@@ -72,7 +72,11 @@ func planVersions(a *wideABI, baseline string) error {
 		view := folds.view(fn)
 		// Functions ineligible for FMV still have to honor a callee's register ABI.
 		plan := functionPlan{fn: fn, adapt: true}
-		if supported(fn) {
+		// The caller imports a portable archsimd body for inlining. Only
+		// the method's defining package owns its FMV entry and resolver.
+		_, guardedMethod := a.guardedMethods[fn]
+		inlineBody := guardedMethod && fn.Linkage() == llvm.AvailableExternallyLinkage
+		if !inlineBody && supported(fn) {
 			var contexts map[llvm.BasicBlock]uint64
 			if candidates[fn] {
 				contexts = blockGuards(view, queries)
