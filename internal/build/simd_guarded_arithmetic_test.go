@@ -44,6 +44,41 @@ func widthOnly(x,y,count a.Uint32x4) a.Uint32x4 {
 	if a.X86.AVX512() { return x.ShiftLeftConcatMod32(y,count) }
 	return x
 }
+func wordShuffle(x a.Uint16x32) a.Uint16x32 {
+	if a.X86.AVX512() { return x.PermuteScalarsLoGrouped(2,0,3,1) }
+	return x
+}
+func shrink(x a.Int32x16) (out a.Int8x16) {
+	if a.X86.AVX512() { return x.TruncToInt8() }
+	return
+}
+func widenedFloat(x a.Int64x4) (out a.Float64x4) {
+	if a.X86.AVX512() { return x.ConvertToFloat64() }
+	return
+}
+func extend(x a.Int8x16) (out a.Int32x4) {
+	if a.X86.AVX() { return x.ExtendLo4ToInt32() }
+	return
+}
+func queryOnly() bool { return a.X86.AVX512() }
+func copyOnly(dst, src *[4]uint32) {
+	if a.X86.AVX512() { a.LoadUint32x4Array(src).StoreArray(dst) }
+}
+//go:noinline
+func callee(x a.Uint32x8) a.Uint32x8 { return x }
+func wideForward(x a.Uint32x8) a.Uint32x8 {
+	if a.X86.AVX512() { return callee(x) }
+	return x
+}
+func baselineFloat(x a.Int32x4) (out a.Float32x4) {
+	if a.X86.AVX512() { return x.ConvertToFloat32() }
+	return
+}
+func optionalWord(x a.Uint16x32) a.Uint16x32 {
+	if a.X86.AVX512BITALG() { return x.PermuteScalarsLoGrouped(2,0,3,1) }
+	return x
+}
+func unguardedWord(x a.Uint16x32) a.Uint16x32 { return x.PermuteScalarsLoGrouped(2,0,3,1) }
 func addSub(x,y,z a.Float32x4) a.Float32x4 {
 	if a.X86.FMA() { return x.MulAddEvenSubOdd(y,z) }
 	return x
@@ -122,6 +157,8 @@ func main(){}
 				}
 				for _, tc := range []struct{ fn, opcode string }{
 					// A constant shift can use the complementary immediate and direction.
+					{"wordShuffle" + avx512, "vpshuflw[^\n]*%zmm"},
+					{"shrink" + avx512, "vpmovdb"}, {"widenedFloat" + avx512, "vcvtqq2pd"}, {"extend" + avx, "vpmovsxbd"},
 					{"word" + vbmi2, "vpshldvw"}, {"dword" + vbmi2, "vpsh(ld|rd)d"},
 					{"qword" + vbmi2, "vpshrdvq"}, {"addSub" + fma, "vfmaddsub"},
 					{"subAdd" + fma, "vfmsubadd"}, {"regular" + fma, "vfmadd"},
@@ -141,6 +178,14 @@ func main(){}
 					if !strings.Contains(fallback, "runtime.SIMDFMA32") || strings.Contains(fallback, "\tvfmadd") {
 						t.Fatalf("unguarded low-baseline Windows FMA lost its fused Go fallback:\n%s", fallback)
 					}
+				}
+				for _, fn := range []string{"main.queryOnly", "main.copyOnly", "main.wideForward", "main.baselineFloat", "main.optionalWord", "main.unguardedWord"} {
+					if !m.NamedFunction(fn + avx512).IsNil() {
+						t.Errorf("%s unexpectedly acquired an AVX512 specialization", fn)
+					}
+				}
+				if !m.NamedFunction("main.optionalWord.__llgo_fmv_guard_avx512bitalg").IsNil() {
+					t.Error("word shuffle unexpectedly requested BITALG")
 				}
 				for _, fn := range []string{"main.rotate", "main.widthOnly"} {
 					if !m.NamedFunction(fn + vbmi2).IsNil() {
