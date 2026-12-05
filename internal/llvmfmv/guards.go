@@ -312,6 +312,7 @@ func (a *wideABI) operation(inst, callee llvm.Value) profile {
 		case w > 128:
 			p.width = 256
 		}
+		p.isa |= packedConversionOrShuffleISA(inst, typ, p.width)
 		// AVX2 also supplies packed integer arithmetic for YMM registers.
 		if p.width != 0 && typ.ElementType().TypeKind() == llvm.IntegerTypeKind {
 			switch inst.InstructionOpcode() {
@@ -321,4 +322,31 @@ func (a *wideABI) operation(inst, callee llvm.Value) profile {
 		}
 	}
 	return p
+}
+
+// A width-only ZMM body guarantees AVX512F. A source AVX512 guard also
+// admits BW word/byte shuffles, narrowing moves, and DQ/VL integer-to-float
+// conversions. A source AVX guard admits the VEX widening moves in XMM.
+func packedConversionOrShuffleISA(inst llvm.Value, typ llvm.Type, width int) uint64 {
+	elem := typ.ElementType()
+	switch inst.InstructionOpcode() {
+	case llvm.ShuffleVector:
+		if width == 512 && elem.TypeKind() == llvm.IntegerTypeKind && (elem.IntTypeWidth() == 8 || elem.IntTypeWidth() == 16) {
+			return predicateBits["x86.avx512"]
+		}
+	case llvm.Trunc:
+		if elem.IntTypeWidth() >= 8 {
+			return predicateBits["x86.avx512"]
+		}
+	case llvm.SExt, llvm.ZExt:
+		if width == 0 && inst.Operand(0).Type().ElementType().IntTypeWidth() >= 8 {
+			return featureAVX
+		}
+	case llvm.SIToFP, llvm.UIToFP:
+		bits := inst.Operand(0).Type().ElementType().IntTypeWidth()
+		if bits == 64 || bits == 32 && inst.InstructionOpcode() == llvm.UIToFP {
+			return predicateBits["x86.avx512"]
+		}
+	}
+	return 0
 }
