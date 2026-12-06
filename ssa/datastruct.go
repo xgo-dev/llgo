@@ -336,6 +336,27 @@ func (b Builder) checkIndex(idx Expr, max Expr) Expr {
 	return nativeIdx
 }
 
+// ReserveArrayIndexStorage charges an array snapshot against the function's stack budget.
+func (f Function) ReserveArrayIndexStorage(typ Type) bool {
+	return f.reserveEscapeStack(typ)
+}
+
+// ArrayIndexStorage saves an evaluated array in private storage for indexing.
+func (b Builder) ArrayIndexStorage(x Expr, heap bool) Expr {
+	var addr Expr
+	if !heap {
+		addr = b.uninitializedStackSlot(x.Type)
+	} else {
+		addr = b.AllocU(x.Type)
+		if b.Prog.GCRootsEnabled() {
+			// The Go SSA tracks the array value, not this new backing pointer.
+			b.Store(b.uninitializedStackSlot(addr.Type), addr)
+		}
+	}
+	b.Store(addr, x)
+	return addr
+}
+
 // The Index instruction yields element Index of collection X, an array,
 // string or type parameter containing an array, a string, a pointer to an,
 // array or a slice.
@@ -369,8 +390,7 @@ func (b Builder) Index(x, idx Expr, takeAddr func() (addr Expr, zero bool)) Expr
 		return prog.Zero(telem)
 	}
 	if ptr.IsNil() {
-		ptr = b.Alloc(x.Type, false)
-		b.impl.CreateStore(x.impl, ptr.impl)
+		ptr = b.ArrayIndexStorage(x, !b.Func.ReserveArrayIndexStorage(x.Type))
 	}
 	pt := prog.Pointer(telem)
 	indices := []llvm.Value{idx.impl}

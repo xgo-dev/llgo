@@ -208,6 +208,7 @@ type context struct {
 	skips                map[string]none
 	loaded               map[*types.Package]*pkgInfo // loaded packages
 	bvals                map[ssa.Value]llssa.Expr    // block values
+	arrayIndexes         map[ssa.Value]*arrayIndexStorage
 	concatPlans          stringConcatPlans
 	reflectTypeFactories map[*ssa.Call]*ssa.Function
 	methodNilDerefChecks map[*ssa.UnOp]none
@@ -1019,6 +1020,7 @@ func (p *context) compileFuncDecl(pkg llssa.Package, f *ssa.Function) (llssa.Fun
 			p.prepareStringConcatPlans(f)
 			p.methodNilDerefChecks, p.recvNilDerefChecks = collectMethodNilDerefChecks(f, p.options.ReceiverNilChecks)
 			p.prepareCooperativeSafepoints(f, isCgo)
+			p.planArrayIndexes(f)
 			p.prepareGCRoots(f, hasCtx)
 			p.initGCRoots(b, f)
 			off := make([]int, len(f.Blocks))
@@ -1402,6 +1404,19 @@ func (p *context) compileBlock(b llssa.Builder, block *ssa.BasicBlock, n int, do
 	if block.Index == 0 {
 		p.prepareImplicitDeferResults(b, block.Parent())
 	}
+	if len(p.arrayIndexes) != 0 {
+		if block.Index == 0 {
+			for _, param := range block.Parent().Params {
+				p.saveIndexedArray(b, param)
+			}
+			for _, free := range block.Parent().FreeVars {
+				p.saveIndexedArray(b, free)
+			}
+		}
+		for _, instr := range block.Instrs[:n] {
+			p.saveIndexedArray(b, instr.(*ssa.Phi))
+		}
+	}
 	if block.Index == 0 && p.functionUsesRecover(block.Parent()) {
 		b.BindRecoverFrame()
 	}
@@ -1610,7 +1625,6 @@ const (
 	unOpDerefElideCompare
 	unOpDerefUnusedSkip
 	unOpDerefUnusedAssert
-	unOpDerefElideLargeMakeInterface
 	unOpDerefTrampoline
 )
 
@@ -1631,17 +1645,11 @@ func (p *context) classifyUnOpDeref(v *ssa.UnOp) unOpDerefAction {
 	if canElideArrayCompareLoad(v) || p.canElideStructZeroCompareLoad(v) {
 		return unOpDerefElideCompare
 	}
-	if first, count := nonDebugUseCount(v); count == 0 {
+	if _, count := nonDebugUseCount(v); count == 0 {
 		if skipUnusedArrayDeref(v) && !isEffectfulArrayPointerDeref(v) {
 			return unOpDerefUnusedSkip
 		}
 		return unOpDerefUnusedAssert
-	} else if count == 1 {
-		if _, ok := first.(*ssa.MakeInterface); ok {
-			if t := p.type_(v.Type(), llssa.GoDecl); t.RawType() != nil && p.isLargeNonPointerValue(t) {
-				return unOpDerefElideLargeMakeInterface
-			}
-		}
 	}
 	if trampolineCName(v.X.Name()) != "" {
 		return unOpDerefTrampoline
@@ -2051,10 +2059,6 @@ func (p *context) compileInstrOrValue(b llssa.Builder, iv instrOrValue, asValue 
 				}
 				b.AssertNilDeref(x)
 				return
-			case unOpDerefElideLargeMakeInterface:
-				// Skip the load: the MakeInterface handler below copies
-				// from the original pointer and preserves the nil check.
-				return
 			case unOpDerefTrampoline:
 				// "libc_XXX_trampoline_addr" -> "XXX"
 				cname := p.remapTrampolineCName(trampolineCName(v.X.Name()))
@@ -2183,14 +2187,12 @@ func (p *context) compileInstrOrValue(b llssa.Builder, iv instrOrValue, asValue 
 		x := p.compileValue(b, v.X)
 		idx := p.compileValue(b, v.Index)
 		p.recordPanicSite(b, v.Pos())
-		ret = b.Index(x, idx, func() (addr llssa.Expr, zero bool) {
-			switch n := v.X.(type) {
-			case *ssa.Const:
-				zero = true
-			case *ssa.UnOp:
-				addr = p.compileValue(b, n.X)
+		ret = b.Index(x, idx, func() (llssa.Expr, bool) {
+			if plan := p.arrayIndexes[v.X]; plan != nil {
+				return plan.addr, false
 			}
-			return
+			_, zero := v.X.(*ssa.Const)
+			return llssa.Nil, zero
 		})
 	case *ssa.Lookup:
 		x := p.compileValue(b, v.X)
@@ -2254,9 +2256,9 @@ func (p *context) compileInstrOrValue(b llssa.Builder, iv instrOrValue, asValue 
 		}
 		if unop, ok := v.X.(*ssa.UnOp); ok && unop.Op == token.MUL {
 			if vt := p.type_(unop.Type(), llssa.GoDecl); vt.RawType() != nil {
-				if p.isLargeNonPointerValue(vt) || p.isZeroSizedValue(vt) {
+				if (p.isLargeNonPointerValue(vt) || p.isZeroSizedValue(vt)) && immediatelyPrecedes(unop, v) {
 					if ptr := p.compileValue(b, unop.X); ptr.Type != nil {
-						p.assertNilDerefBase(b, unop.X)
+						p.emitNilDerefBaseCheck(b, unop.X)
 						ret = b.MakeInterfaceFromPtr(t, ptr)
 						break
 					}
@@ -2472,6 +2474,49 @@ func (p *context) compileValueAs(b llssa.Builder, v ssa.Value, typ types.Type) l
 	return p.compileValue(b, v)
 }
 
+type arrayIndexStorage struct {
+	source *ssa.Alloc // original address when proven immutable
+	heap   bool
+	addr   llssa.Expr
+}
+
+// Plan one backing address per indexed array value. Its definition fills
+// the snapshot once, before a range loop can modify the original array.
+func (p *context) planArrayIndexes(f *ssa.Function) {
+	p.arrayIndexes = nil
+	for _, block := range f.Blocks {
+		for _, instr := range block.Instrs {
+			index, ok := instr.(*ssa.Index)
+			if !ok || p.arrayIndexes[index.X] != nil {
+				continue
+			}
+			x := index.X
+			if _, array := x.Type().Underlying().(*types.Array); !array {
+				continue
+			}
+			if _, zero := x.(*ssa.Const); zero {
+				continue
+			}
+			source, stable := immutableLocalArrayLoadAddr(x)
+			heap := !stable && !p.fn.ReserveArrayIndexStorage(p.type_(x.Type(), llssa.GoDecl))
+			if p.arrayIndexes == nil {
+				p.arrayIndexes = make(map[ssa.Value]*arrayIndexStorage)
+			}
+			p.arrayIndexes[x] = &arrayIndexStorage{source: source, heap: heap}
+		}
+	}
+}
+
+func (p *context) saveIndexedArray(b llssa.Builder, v ssa.Value) {
+	if plan := p.arrayIndexes[v]; plan != nil {
+		if plan.source != nil {
+			plan.addr = p.compileValue(b, plan.source)
+		} else {
+			plan.addr = b.ArrayIndexStorage(p.compileValue(b, v), plan.heap)
+		}
+	}
+}
+
 func (p *context) arrayCompareAddr(b llssa.Builder, v ssa.Value) llssa.Expr {
 	addr, ok := immutableLocalArrayLoadAddr(v)
 	if !ok {
@@ -2524,7 +2569,7 @@ func (p *context) canElideStructZeroCompareLoad(load *ssa.UnOp) bool {
 
 func structZeroCompareLoad(value, other ssa.Value, comparison *ssa.BinOp) *ssa.UnOp {
 	load, ok := value.(*ssa.UnOp)
-	if !ok || load.Op != token.MUL || load.Block() == nil || load.Block() != comparison.Block() {
+	if !ok || load.Op != token.MUL {
 		return nil
 	}
 	zero, ok := other.(*ssa.Const)
@@ -2534,24 +2579,28 @@ func structZeroCompareLoad(value, other ssa.Value, comparison *ssa.BinOp) *ssa.U
 	if _, ok := zero.Type().Underlying().(*types.Struct); !ok {
 		return nil
 	}
-	seenLoad := false
-	for _, instruction := range load.Block().Instrs {
-		switch instruction {
-		case load:
-			seenLoad = true
-		case comparison:
-			if seenLoad {
-				return load
-			}
-		default:
-			if seenLoad {
-				if _, ok := instruction.(*ssa.DebugRef); !ok {
-					return nil
-				}
-			}
-		}
+	if immediatelyPrecedes(load, comparison) {
+		return load
 	}
 	return nil
+}
+
+// immediatelyPrecedes reports whether the consumer can still read the bytes
+// at the producer's address, with no intervening executable instruction.
+func immediatelyPrecedes(producer, consumer ssa.Instruction) bool {
+	if producer.Block() != consumer.Block() {
+		return false
+	}
+	i := instrIndex(producer)
+	if i < 0 {
+		return false
+	}
+	for _, instr := range producer.Block().Instrs[i+1:] {
+		if _, debug := instr.(*ssa.DebugRef); !debug {
+			return instr == consumer
+		}
+	}
+	return false
 }
 
 // canElideArrayCompareLoad reports whether every executable use of load is a
@@ -2596,9 +2645,8 @@ func canElideArrayCompareLoad(load *ssa.UnOp) bool {
 
 // immutableLocalArrayLoadAddr recognizes array values loaded from a local
 // allocation that cannot change after the load. Reusing the allocation lets
-// equality helpers read the value in place, as cmd/compile does for its
-// addressable comparison operands, and avoids scalarizing a copied array.
-func immutableLocalArrayLoadAddr(v ssa.Value) (ssa.Value, bool) {
+// indexing and equality helpers read that value in place.
+func immutableLocalArrayLoadAddr(v ssa.Value) (*ssa.Alloc, bool) {
 	load, ok := v.(*ssa.UnOp)
 	if !ok || load.Op != token.MUL {
 		return nil, false
@@ -2613,7 +2661,7 @@ func immutableLocalArrayLoadAddr(v ssa.Value) (ssa.Value, bool) {
 	if !immutableArrayAddrUses(alloc, load, make(map[ssa.Value]bool)) {
 		return nil, false
 	}
-	return load.X, true
+	return alloc, true
 }
 
 func immutableArrayAddrUses(ptr ssa.Value, load *ssa.UnOp, seen map[ssa.Value]bool) bool {
@@ -2786,6 +2834,7 @@ func (p *context) compileInstr(b llssa.Builder, instr ssa.Instruction) {
 	}
 	if iv, ok := instr.(instrOrValue); ok {
 		p.compileInstrOrValue(b, iv, false)
+		p.saveIndexedArray(b, iv)
 		return
 	}
 	switch v := instr.(type) {

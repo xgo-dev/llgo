@@ -48,6 +48,66 @@ func keep(live *int, source *[%d]byte) *int {
 	}
 }
 
+func TestArrayIndexSnapshotGCRoots(t *testing.T) {
+	for _, tc := range []struct{ name, arguments, init, array string }{
+		{"parameter", "a Big", "", "a"},
+		{"field", "s struct{ a Big }", "", "Holder(s).a"},
+		{"phi", "a, b Big, cond bool", "if cond { a = b }", "a"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			src := fmt.Sprintf(`package main
+type Big [65537]byte
+type Holder struct{ a Big }
+func keep(live *int, %s) *int {
+	%s
+	for _, v := range %s {
+		if v != 0 { return nil }
+	}
+	return live
+}
+`, tc.arguments, tc.init, tc.array)
+			ir := cltest.CompileIREx(t, src, "array_roots.go", false, func(p llssa.Program) {
+				p.EnableGCRoots(true)
+			})
+			root := strings.Index(ir, "store ptr %0,")
+			alloc := strings.Index(ir, `call ptr @"github.com/xgo-dev/llgo/runtime/internal/runtime.AllocAtomicU"`)
+			if root < 0 || alloc < root {
+				t.Fatalf("pointer live across array snapshot was not rooted before allocation:\n%s", ir)
+			}
+		})
+	}
+}
+
+func TestBorrowedArrayIndexGCRoot(t *testing.T) {
+	// Exhaust the stack budget so the local array of two pointers is placed
+	// on the heap. The loop borrows its address across the call to tick.
+	const src = `package main
+//go:noescape
+func reserve(*[65536]byte)
+func tick()
+func run(p, q *int) (sum int) {
+	reserve(new([65536]byte))
+	a := [2]*int{p, q}
+	for _, v := range a {
+		tick()
+		if v != nil { sum++ }
+	}
+	return
+}`
+	ir := cltest.CompileIREx(t, src, "borrowed_array.go", false, func(p llssa.Program) {
+		p.EnableGCRoots(true)
+	})
+	var backing string
+	for _, line := range strings.Split(ir, "\n") {
+		if id, _, ok := strings.Cut(line, ` = call ptr @"github.com/xgo-dev/llgo/runtime/internal/runtime.AllocZ"(`); ok {
+			backing = strings.TrimSpace(id)
+		} else if backing != "" && strings.Contains(line, "store ptr "+backing+", ptr ") {
+			return
+		}
+	}
+	t.Fatalf("borrowed heap array was not published as a GC root:\n%s", ir)
+}
+
 func TestCompileDirectGCRoots(t *testing.T) {
 	const src = `package main
 
