@@ -42,3 +42,33 @@ func TestMapIterClearStops(t *testing.T) {
 		t.Fatal("map iteration did not start")
 	}
 }
+
+func TestMapIterAfterClearAndRefill(t *testing.T) {
+	const keys = 1000
+	m := make(map[int]int)
+	for generation := range 4 {
+		clear(m)
+		for k := range keys {
+			m[k] = generation + k
+		}
+		if len(m) != keys {
+			t.Fatalf("len(m) = %d after refill, want %d", len(m), keys)
+		}
+
+		var seen [keys]bool
+		for k, v := range m {
+			if k < 0 || k >= keys || v != generation+k {
+				t.Fatalf("generation %d: unexpected entry m[%d] = %d", generation, k, v)
+			}
+			if seen[k] {
+				t.Fatalf("range visited key %d twice", k)
+			}
+			seen[k] = true
+		}
+		for k, ok := range seen {
+			if !ok {
+				t.Fatalf("range missed key %d", k)
+			}
+		}
+	}
+}

@@ -7,6 +7,7 @@ package runtime
 import (
 	"unsafe"
 
+	c "github.com/xgo-dev/llgo/runtime/internal/clite"
 	"github.com/xgo-dev/llgo/runtime/internal/clite/time"
 	"github.com/xgo-dev/llgo/runtime/internal/runtime/math"
 	"github.com/xgo-dev/llgo/runtime/internal/sync/atomic"
@@ -112,11 +113,48 @@ const (
 )
 
 func memclrHasPointers(ptr unsafe.Pointer, n uintptr) {
-	// bulkBarrierPreWrite(uintptr(ptr), 0, n)
-	// memclrNoHeapPointers(ptr, n)
+	// LLGo's collectors do not require a deletion barrier.
+	memclrNoHeapPointers(ptr, n)
 }
 
+// MemclrNoHeapPointers supplies the standard runtime linkname hook.
+func MemclrNoHeapPointers(ptr unsafe.Pointer, n uintptr) {
+	memclrNoHeapPointers(ptr, n)
+}
+
+//go:nosplit
 func memclrNoHeapPointers(ptr unsafe.Pointer, n uintptr) {
+	const wordSize = unsafe.Sizeof(uintptr(0))
+	const blockWords = 8
+
+	if n == 0 {
+		return
+	}
+	if (uintptr(ptr)|n)&(wordSize-1) == 0 {
+		// Clear aligned pointer-sized words without tearing.
+		if n <= 2*wordSize {
+			atomic.StoreUnordered((*uintptr)(ptr), uintptr(0))
+			atomic.StoreUnordered((*uintptr)(unsafe.Add(ptr, n-wordSize)), uintptr(0))
+			return
+		}
+		offset := uintptr(0)
+		for n-offset >= blockWords*wordSize {
+			atomic.StoreUnordered((*uintptr)(unsafe.Add(ptr, offset)), uintptr(0))
+			atomic.StoreUnordered((*uintptr)(unsafe.Add(ptr, offset+wordSize)), uintptr(0))
+			atomic.StoreUnordered((*uintptr)(unsafe.Add(ptr, offset+2*wordSize)), uintptr(0))
+			atomic.StoreUnordered((*uintptr)(unsafe.Add(ptr, offset+3*wordSize)), uintptr(0))
+			atomic.StoreUnordered((*uintptr)(unsafe.Add(ptr, offset+4*wordSize)), uintptr(0))
+			atomic.StoreUnordered((*uintptr)(unsafe.Add(ptr, offset+5*wordSize)), uintptr(0))
+			atomic.StoreUnordered((*uintptr)(unsafe.Add(ptr, offset+6*wordSize)), uintptr(0))
+			atomic.StoreUnordered((*uintptr)(unsafe.Add(ptr, offset+7*wordSize)), uintptr(0))
+			offset += blockWords * wordSize
+		}
+		for ; offset < n; offset += wordSize {
+			atomic.StoreUnordered((*uintptr)(unsafe.Add(ptr, offset)), uintptr(0))
+		}
+		return
+	}
+	c.Memset(ptr, 0, n)
 }
 
 //go:noinline
