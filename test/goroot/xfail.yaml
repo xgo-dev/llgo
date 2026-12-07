@@ -218,7 +218,7 @@ xfails:
     directive: run
     case: heapsampling.go
     reason: retain the expected failure pending Windows 386 stack-sampling qualification
-  - platform: windows/amd64
+  - platform: windows-msvc/amd64
     directive: run
     case: heapsampling.go
     reason: retain the expected failure pending Windows AMD64 stack-sampling qualification

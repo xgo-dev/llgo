@@ -1,5 +1,3 @@
-//go:build !baremetal
-
 package runtime
 
 func hasPrefix(s, prefix string) bool {
