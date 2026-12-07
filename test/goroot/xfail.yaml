@@ -205,12 +205,3 @@ xfails:
   - directive: errorcheck
     case: bombad.go
     reason: llgo parser recovery emits additional byte-order-mark diagnostics
-
-  - platform: windows-mingw/386
-    directive: run
-    case: heapsampling.go
-    reason: retain the expected failure pending Windows 386 stack-sampling qualification
-  - platform: windows-msvc/arm64
-    directive: run
-    case: heapsampling.go
-    reason: retain the expected failure pending Windows ARM64 stack-sampling qualification
