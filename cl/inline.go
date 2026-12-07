@@ -19,11 +19,14 @@ import (
 // the final call-site inlining decision after normal lowering. Like Go's
 // inliner, charge calls whose bodies cannot be imported more than simple ops.
 const (
-	inlineBodyBudget   = 160
-	inlineCallCost     = 57
-	inlineColdCallCost = 1
-	inlineModuleBudget = 1024
-	inlineImportDepth  = 5
+	inlineBodyBudget      = 160
+	inlineMaxBodyBudget   = 512
+	inlinePGOBudget       = 512
+	inlineCallCost        = 57
+	inlineColdCallCost    = 1
+	inlineModuleBudget    = 1024
+	inlinePGOModuleBudget = 4096
+	inlineImportDepth     = 5
 )
 
 type inlineCost struct {
@@ -75,7 +78,7 @@ func (f *inlineFacts) info(fn *ssa.Function) inlineCost {
 }
 
 func analyzeInlineCost(fn *ssa.Function, costs map[*ssa.Function]inlineCost, active map[*ssa.Function]bool) inlineCost {
-	reject := inlineCost{cost: inlineBodyBudget + 1}
+	reject := inlineCost{cost: inlineMaxBodyBudget + 1}
 	if fn == nil {
 		return reject
 	}
@@ -144,7 +147,7 @@ func analyzeInlineCost(fn *ssa.Function, costs map[*ssa.Function]inlineCost, act
 					switch {
 					case callee.cold:
 						cost += inlineColdCallCost
-					case callee.cost <= inlineBodyBudget:
+					case callee.cost <= inlineMaxBodyBudget:
 						cost += callee.cost
 					default:
 						cost += inlineCallCost
@@ -160,7 +163,7 @@ func analyzeInlineCost(fn *ssa.Function, costs map[*ssa.Function]inlineCost, act
 				}
 			}
 			cost++
-			if cost > inlineBodyBudget {
+			if cost > inlineMaxBodyBudget {
 				return reject
 			}
 		}
@@ -251,7 +254,7 @@ func ResolveInlineTarget(fn *ssa.Function, patches Patches) *ssa.Function {
 // forceRuntimeHelperInline lists the tiny lowering helpers whose imported
 // copies must be inlined even at -Os. Keep this list narrow: alwaysinline
 // duplicates the body at every call site.
-func forceRuntimeHelperInline(fn *ssa.Function) bool {
+func staticForceInline(fn *ssa.Function) bool {
 	if fn == nil {
 		return false
 	}
@@ -261,6 +264,57 @@ func forceRuntimeHelperInline(fn *ssa.Function) bool {
 		return true
 	}
 	return false
+}
+
+// pgoFuncName normalizes an SSA function to the <package-base>.<name> form
+// used by internal/pgo.
+func pgoFuncName(fn *ssa.Function) string {
+	if fn == nil || fn.Pkg == nil || fn.Pkg.Pkg == nil {
+		return ""
+	}
+	pkg := fn.Pkg.Pkg.Path()
+	if i := strings.LastIndexByte(pkg, '/'); i >= 0 {
+		pkg = pkg[i+1:]
+	}
+	return pkg + "." + fn.Name()
+}
+
+// pgoHot reports whether fn is hot according to the loaded PGO profile.
+func (p *context) pgoHot(fn *ssa.Function) bool {
+	if p == nil || p.options.PGO == nil || fn == nil {
+		return false
+	}
+	return p.options.PGO.Hot(pgoFuncName(fn))
+}
+
+// smallInlineFunc keeps alwaysinline from marking huge functions such as
+// encoding/xml.(*Decoder).text even when they are hot.
+func smallInlineFunc(fn *ssa.Function) bool {
+	if fn == nil || len(fn.Blocks) == 0 {
+		return false
+	}
+	const maxInstructions = 400
+	n := 0
+	for _, block := range fn.Blocks {
+		n += len(block.Instrs)
+		if n > maxInstructions {
+			return false
+		}
+	}
+	return true
+}
+
+// forceInlineBody reports whether fn should carry alwaysinline and use the
+// extended import budget. With PGO, the decision comes from the profile; the
+// static list is the fallback when no profile is supplied.
+func (p *context) forceInlineBody(fn *ssa.Function) bool {
+	if fn == nil {
+		return false
+	}
+	if p.options.PGO != nil {
+		return p.pgoHot(fn) && smallInlineFunc(fn)
+	}
+	return staticForceInline(fn)
 }
 
 // tryImportRuntimeInlineBody is the lowering-time bridge for runtime helpers
@@ -277,10 +331,16 @@ func (p *context) tryImportRuntimeInlineBody(name string) {
 	if i := strings.LastIndexByte(base, '.'); i >= 0 {
 		base = base[i+1:]
 	}
-	switch base {
-	case "NewSlice2", "NewSlice3Bounds":
-	default:
-		return
+	if p.options.PGO != nil {
+		if !p.options.PGO.Hot("runtime." + base) {
+			return
+		}
+	} else {
+		switch base {
+		case "NewSlice2", "NewSlice3Bounds":
+		default:
+			return
+		}
 	}
 	rt := p.goProg.ImportedPackage(llssa.PkgRuntime)
 	if rt == nil {
@@ -329,7 +389,16 @@ func (p *context) importInlineBody(original *ssa.Function) {
 	}
 	facts := p.inlineFacts.info(fn)
 	cost := facts.cost
-	if cost > inlineBodyBudget || p.inlineCost+cost > inlineModuleBudget ||
+	force := p.forceInlineBody(fn)
+	budget := inlineBodyBudget
+	moduleBudget := inlineModuleBudget
+	if force {
+		budget = inlinePGOBudget
+	}
+	if p.options.PGO != nil {
+		moduleBudget = inlinePGOModuleBudget
+	}
+	if cost > budget || p.inlineCost+cost > moduleBudget ||
 		p.callerTracking != nil && runtimeCallerFuncSet(p.callerTracking, fn.Pkg)[fn] ||
 		needsRuntimeStackNoInline(fn.Pkg.Pkg, fn) || p.functionUsesRecover(fn) {
 		return
@@ -389,7 +458,7 @@ func (p *context) importInlineBody(original *ssa.Function) {
 		entry, _, _ := p.compileFuncDecl(p.pkg, fn)
 		p.state = state
 		p.pkg.Module().NamedFunction(entry.Name()).SetLinkage(llvm.AvailableExternallyLinkage)
-		if forceRuntimeHelperInline(fn) {
+		if force {
 			entry.AddAlwaysInlineAttr()
 		}
 	})

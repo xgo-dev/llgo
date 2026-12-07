@@ -37,6 +37,7 @@ import (
 	"github.com/xgo-dev/llgo/internal/goembed"
 	"github.com/xgo-dev/llgo/internal/goescape"
 	"github.com/xgo-dev/llgo/internal/optlevel"
+	"github.com/xgo-dev/llgo/internal/pgo"
 	"github.com/xgo-dev/llgo/internal/typepatch"
 	"golang.org/x/tools/go/ssa"
 
@@ -96,6 +97,9 @@ type Options struct {
 	// DebuggerFrames retains logical stacks for every eligible function in
 	// opt-in Wasm debugger builds, including parked goroutines.
 	DebuggerFrames bool
+	// PGO supplies profile-guided hotness for inline-body imports and
+	// alwaysinline hints.
+	PGO *pgo.Profile
 	// DisableInlineBodyImports leaves cross-package inlining to the linker.
 	DisableInlineBodyImports bool
 	// PreloadedSyntax means all Program-side source metadata was collected
@@ -1069,7 +1073,7 @@ func (p *context) compileFuncDecl(pkg llssa.Package, f *ssa.Function) (llssa.Fun
 			}
 			p.panicSitePos = token.NoPos
 			b.EndBuild()
-			if p.pkg != nil && p.pkg.Path() == "bytes" && forceRuntimeHelperInline(f) {
+			if p.forceInlineBody(f) {
 				fn.AddAlwaysInlineAttr()
 			}
 		})

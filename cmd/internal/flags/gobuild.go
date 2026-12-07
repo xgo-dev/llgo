@@ -33,7 +33,7 @@ func CaptureGoBuildFlags(cmd *base.Command) *base.PassArgs {
 	for _, name := range []string{"n", "linkshared", "race", "msan", "asan", "trimpath", "work"} {
 		rejectBool(&cmd.Flag, name, buildFlagHelp(name))
 	}
-	for _, name := range []string{"asmflags", "compiler", "gccgoflags", "installsuffix", "pkgdir", "toolexec", "buildvcs", "pgo"} {
+	for _, name := range []string{"asmflags", "compiler", "gccgoflags", "installsuffix", "pkgdir", "toolexec", "buildvcs"} {
 		rejectValue(&cmd.Flag, name, buildFlagHelp(name))
 	}
 	return p
