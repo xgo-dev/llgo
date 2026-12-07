@@ -151,7 +151,7 @@ func fpProfileCallers(pc []uintptr) int {
 	}
 	var storage windowsFaultContextStorage
 	context := storage.context()
-	if c_windowsCaptureContext(context, windowsFaultContextPCOffset) == nil {
+	if c_windowsCaptureContext(context, windowsFaultContextPCOffset) == 0 {
 		return 0
 	}
 	n := 0
