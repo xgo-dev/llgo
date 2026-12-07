@@ -124,7 +124,7 @@ func (p *context) markGuardedX86Method(fn llssa.Function, source *ssa.Function) 
 	fn.MarkX86Permute(source.Name())
 	// Expose the original portable lowering to the caller's optimizer.
 	// Constant index shuffles, for example, still fold without LTO.
-	if source.Pkg != p.goPkg && !p.options.DeclarationsOnly && !fn.HasBody() {
+	if source.Pkg != p.goPkg && !p.options.DeclarationsOnly && !p.options.DisableInlineBodyImports && !fn.HasBody() {
 		p.buildSIMDMethodBody(fn, source, op)
 		p.pkg.Module().NamedFunction(fn.Name()).SetLinkage(llvm.AvailableExternallyLinkage)
 		if !disableInline && !hasNoInlineDirective(source) {

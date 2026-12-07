@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/xgo-dev/llgo/internal/lto"
 	"github.com/xgo-dev/llvm"
 )
 
@@ -56,15 +57,29 @@ func TestSIMDX86GuardedPermuteCodegen(t *testing.T) {
 		}
 	}
 	writeFile(t, filepath.Join(dir, "main.go"), src.String())
-	for _, tc := range []struct{ os, level string }{{"linux", "v1"}, {"linux", "v4"}, {"windows", "v1"}} {
-		t.Run(tc.os+"/"+tc.level, func(t *testing.T) {
+	for _, tc := range []struct {
+		os, level string
+		lto       lto.Mode
+	}{{"linux", "v1", lto.Off}, {"linux", "v1", lto.Full}, {"linux", "v4", lto.Off}, {"windows", "v1", lto.Off}} {
+		name := tc.os + "/" + tc.level
+		if tc.lto == lto.Full {
+			name += "/full"
+		}
+		t.Run(name, func(t *testing.T) {
 			conf := NewDefaultConf(ModeGen)
+			conf.LTO = tc.lto
 			conf.Goos, conf.Goarch, conf.GOAMD64, conf.GOEXPERIMENT = tc.os, "amd64", tc.level, "simd"
 			pkgs, err := Build(Invocation{Args: []string{"."}, Config: conf, Dir: dir})
 			if err != nil {
 				t.Fatal(err)
 			}
 			defer pkgs[0].LPkg.Prog.Dispose()
+			// Full LTO owns cross-package inlining. The guarded callers below
+			// must still select the packed instructions from a declaration.
+			method := pkgs[0].LPkg.Module().NamedFunction("simd/archsimd.Uint8x16.Permute")
+			if method.IsNil() || method.IsDeclaration() != (tc.lto == lto.Full) {
+				t.Fatalf("unexpected Permute body import with LTO %s", tc.lto)
+			}
 			simdCodegenVariants(t, []string{"O2"}, pkgs, func(t *testing.T, m llvm.Module, asm string) {
 				for _, c := range cases {
 					name := "main." + c.name
