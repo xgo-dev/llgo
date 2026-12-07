@@ -104,6 +104,40 @@ func main() {}
 	}
 }
 
+func TestWasmMemoryProfileRecordsAllocationSite(t *testing.T) {
+	dir := t.TempDir()
+	source := filepath.Join(dir, "main.go")
+	if err := os.WriteFile(source, []byte(`package main
+import "runtime"
+var sink *[64]byte
+func allocSite() { sink = new([64]byte) }
+func main() { allocSite(); runtime.MemProfile(nil, false) }
+`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	conf := NewDefaultConf(ModeGen)
+	conf.Target = "wasi"
+	var mainIR string
+	conf.ModuleHook = func(pkg Package) {
+		if pkg.Name == "main" {
+			mainIR = pkg.LPkg.String()
+		}
+	}
+	if _, err := Do([]string{source}, conf); err != nil {
+		t.Fatal(err)
+	}
+	for part := range strings.SplitSeq(mainIR, "\ndefine ") {
+		signature, body, _ := strings.Cut(part, "\n")
+		if strings.Contains(signature, ".allocSite(") || strings.Contains(signature, ".allocSite\"(") {
+			if !strings.Contains(strings.SplitN(body, "\n}", 2)[0], "RecordCallerLocation") {
+				t.Fatal("Wasm heap allocation has no source location update")
+			}
+			return
+		}
+	}
+	t.Fatal("missing Wasm allocation function")
+}
+
 func TestMemoryProfileLibraryModeSelection(t *testing.T) {
 	for _, mode := range []BuildMode{BuildModeCArchive, BuildModeCShared} {
 		if !enableMemoryProfiling(mode, "") {

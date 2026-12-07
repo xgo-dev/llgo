@@ -275,6 +275,19 @@ func TestMemoryProfileConvertMayAllocate(t *testing.T) {
 	}
 }
 
+func TestMemoryProfileAttributionRejectsLateConfiguration(t *testing.T) {
+	var unused *CallerTracking
+	unused.SetMemoryProfileAttribution(true)
+	tracking := NewCallerTracking()
+	tracking.Precompute(nil)
+	defer func() {
+		if recover() == nil {
+			t.Fatal("configuring memory profiling after caller tracking was accepted")
+		}
+	}()
+	tracking.SetMemoryProfileAttribution(true)
+}
+
 func TestCallerTrackingPrecomputeRejectsLatePackages(t *testing.T) {
 	dep, root := buildCallerFrameSSAProgram(t,
 		"example.com/dep", `package dep
