@@ -59,7 +59,7 @@ func TestVPCLMUL512PreservesTailCall(t *testing.T) {
 
 func TestVPCLMULMixedOutlineReusesSelectors(t *testing.T) {
 	for _, tc := range []struct{ vector, intrinsic string }{
-		{"<2 x i64>", "llvm.x86.pclmulqdq"},
+		{"<2 x i64>", "llvm.x86.pclmulqdq.256"},
 		{"<4 x i64>", "llvm.x86.pclmulqdq.256"},
 		{"<8 x i64>", "llvm.x86.pclmulqdq.512"},
 	} {

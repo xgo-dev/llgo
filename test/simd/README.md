@@ -322,7 +322,9 @@ pointer can choose a wider implementation even when it has no wide arguments.
 
 A direct `archsimd.X86.AVX512VPCLMULQDQ()` guard allows one packed
 carryless multiply on `Uint64x2`, `Uint64x4`, or `Uint64x8`. The method
-selects one half of each input's 128-bit group. A guard that also checks
+selects one half of each input's 128-bit group. For `Uint64x2`, LLGo uses
+the 256-bit instruction and returns its low 128 bits. The VEX.128 encoding
+requires the separate PCLMULQDQ feature. A guard that also checks
 `archsimd.X86.AVX512()` observes both Go predicates. With independent
 guards, a version can call a shared hardware helper if the operands fit
 its register width. The register width alone does not authorize the multiply.

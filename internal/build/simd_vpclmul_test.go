@@ -3,6 +3,8 @@
 package build
 
 import (
+	"bytes"
+	"debug/elf"
 	"fmt"
 	"path/filepath"
 	"slices"
@@ -19,7 +21,7 @@ func TestSIMDX86GuardedCarrylessMultiply(t *testing.T) {
 		reg       string
 		intrinsic string
 	}{
-		{2, "AVX", "%xmm", "llvm.x86.pclmulqdq"},
+		{2, "AVX", "%ymm", "llvm.x86.pclmulqdq.256"},
 		{4, "AVX2", "%ymm", "llvm.x86.pclmulqdq.256"},
 		{8, "AVX512", "%zmm", "llvm.x86.pclmulqdq.512"},
 	}
@@ -99,21 +101,31 @@ func main() {}
 			if baseline != "v4" {
 				assertDirectSIMDCall(t, combined, "simd/archsimd.X86Features.AVX512")
 			}
-			products := make(map[int]string)
+			type product struct{ name, intrinsic, reg string }
+			products := make(map[product][]uint64)
 			for _, w := range widths {
 				fast := fmt.Sprintf("main.guarded%d%s", w.lanes, suffix)
 				assertCarrylessSelectors(t, mod.NamedFunction(fast), w.intrinsic, 0, 1, 16, 17)
-				products[w.lanes] = "main.mixed" + suffix
+				name := "main.mixed" + suffix
 				if baseline == "v1" {
-					products[w.lanes] = assertMixedCarrylessOutline(t, mod, mod.NamedFunction(w.intrinsic), w.lanes)
+					name = assertMixedCarrylessOutline(t, mod, mod.NamedFunction(w.intrinsic), w.lanes)
 				}
-				assertCarrylessSelectors(t, mod.NamedFunction(products[w.lanes]), w.intrinsic, 1)
+				p := product{name, w.intrinsic, w.reg}
+				products[p] = append(products[p], 1)
+			}
+			for p, selectors := range products {
+				assertCarrylessSelectors(t, mod.NamedFunction(p.name), p.intrinsic, selectors...)
 			}
 			simdCodegenVariants(t, []string{"O0", "O2"}, pkgs, func(t *testing.T, m llvm.Module, asm string) {
+				for p, selectors := range products {
+					assertCarrylessInstructions(t, asm, p.name, p.reg, len(selectors))
+				}
 				for _, w := range widths {
-					assertCarrylessInstructions(t, asm, products[w.lanes], w.reg, 1)
 					fast := fmt.Sprintf("main.guarded%d%s", w.lanes, suffix)
 					assertCarrylessInstructions(t, asm, fast, w.reg, 4)
+					if w.lanes == 2 && target.goos == "linux" && baseline == "v1" {
+						assertCarrylessVEX256(t, m, pkgs[0].LPkg.Prog.TargetMachine(), fast)
+					}
 				}
 				// Neither width-only source guards nor width-only copies of the strong
 				// guard authorize polynomial instructions.
@@ -172,6 +184,41 @@ func assertCarrylessInstructions(t *testing.T, asm, name, reg string, want int) 
 	}
 }
 
+// A YMM operand rules out VEX.128. For a baseline without AVX512VL, also
+// verify the encoding is VEX.256: EVEX.256 would require VL.
+func assertCarrylessVEX256(t *testing.T, mod llvm.Module, tm llvm.TargetMachine, name string) {
+	t.Helper()
+	const section = ".text.clmul128"
+	mod.NamedFunction(name).SetSection(section)
+	buf, err := tm.EmitToMemoryBuffer(mod, llvm.ObjectFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer buf.Dispose()
+	obj, err := elf.NewFile(bytes.NewReader(buf.Bytes()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := obj.Section(section)
+	if text == nil {
+		t.Fatalf("missing section for %s", name)
+	}
+	code, err := text.Data()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var count int
+	for i := 0; i+4 <= len(code); i++ {
+		// 3-byte VEX prefix, 0F3A opcode map, L=1 (256 bits), 66 prefix, opcode 44.
+		if code[i] == 0xc4 && code[i+1]&0x1f == 3 && code[i+2]&7 == 5 && code[i+3] == 0x44 {
+			count++
+		}
+	}
+	if count != 4 {
+		t.Errorf("%s: got %d VEX.256 polynomial multiplies, want 4:\n%x", name, count, code)
+	}
+}
+
 func assertMixedCarrylessOutline(t *testing.T, mod llvm.Module, intrinsic llvm.Value, lanes int) string {
 	t.Helper()
 	if intrinsic.IsNil() {
@@ -181,7 +228,7 @@ func assertMixedCarrylessOutline(t *testing.T, mod llvm.Module, intrinsic llvm.V
 	for use := intrinsic.FirstUse(); !use.IsNil(); use = use.NextUse() {
 		fn := use.User().InstructionParent().Parent()
 		ft := fn.GlobalValueType()
-		if ft.ReturnType().TypeKind() == llvm.VectorTypeKind {
+		if ft.ReturnType().TypeKind() == llvm.VectorTypeKind && ft.ReturnType().VectorSize() == lanes {
 			if params := ft.ParamTypes(); len(params) != 2 || params[0] != ft.ReturnType() || params[1] != ft.ReturnType() {
 				t.Fatalf("%s does not transport both operands as vectors: %s", fn.Name(), ft.String())
 			}
