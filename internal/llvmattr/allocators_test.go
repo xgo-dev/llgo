@@ -29,8 +29,9 @@ func TestAllocatorContracts(t *testing.T) {
 						t.Fatalf("%s: nonnull = %v", name, got)
 					}
 					wantSize := name == "AllocU" || name == "AllocZ" || name == "AllocAtomicU" || name == "AllocAtomicZ"
-					if got := strings.Contains(fn.String(), "allocsize(0)"); got != wantSize {
-						t.Fatalf("wrong size contract: %s", fn.String())
+					// The runtime uses allocator slack past sizes it requests itself.
+					if strings.Contains(fn.String(), "allocsize") {
+						t.Fatalf("declaration promises an exact size for every call: %s", fn.String())
 					}
 					if !fn.GetEnumFunctionAttribute(llvm.AttributeKindID("allockind")).IsNil() ||
 						!fn.GetEnumAttributeAtIndex(0, llvm.AttributeKindID("noalias")).IsNil() {
@@ -46,8 +47,15 @@ func TestAllocatorContracts(t *testing.T) {
 						args := []llvm.Value{size}
 						call := b.CreateCall(fnType, fn, args, "")
 						ApplyAllocatorCall(ctx, call, fn, args, roots)
+						wantCallSize := wantSize && i == 2 && bits >= 2 && bits <= 64
+						if got := !call.GetCallSiteEnumAttribute(-1, llvm.AttributeKindID("allocsize")).IsNil(); got != wantCallSize {
+							t.Fatalf("%s size %s: allocsize = %v", name, size.String(), got)
+						}
+						if wantCallSize && !strings.Contains(mod.String(), "allocsize(0)") {
+							t.Fatalf("missing allocsize(0):\n%s", mod.String())
+						}
 						attr := call.GetCallSiteEnumAttribute(-1, llvm.AttributeKindID("allockind"))
-						wantKind := wantSize && !roots && i == 2 && bits >= 2 && bits <= 64
+						wantKind := wantCallSize && !roots
 						if got := !attr.IsNil(); got != wantKind {
 							t.Fatalf("%s size %s: allockind = %v", name, size.String(), got)
 						}
@@ -74,7 +82,8 @@ func TestAllocatorContracts(t *testing.T) {
 					args := []llvm.Value{llvm.ConstInt(intType, 16, false)}
 					call := b.CreateCall(fnType, callee, args, "")
 					ApplyAllocatorCall(ctx, call, callee, args, false)
-					if !call.GetCallSiteEnumAttribute(-1, llvm.AttributeKindID("allockind")).IsNil() {
+					if !call.GetCallSiteEnumAttribute(-1, llvm.AttributeKindID("allockind")).IsNil() ||
+						!call.GetCallSiteEnumAttribute(-1, llvm.AttributeKindID("allocsize")).IsNil() {
 						t.Fatal("untrusted callee received allocator contract")
 					}
 				}
