@@ -47,3 +47,8 @@ func currentWasmWorker() *wasmWorker {
 func setCurrentWasmWorker(worker *wasmWorker) {
 	wasmworkers.SetCurrent(unsafe.Pointer(worker))
 }
+
+func wasmCallerHasG() bool {
+	worker := currentWasmWorker()
+	return worker != nil && worker.m.curg != nil && worker.m.curg.context != nil
+}

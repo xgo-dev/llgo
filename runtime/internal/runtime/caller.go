@@ -65,6 +65,10 @@ type callerLocationStore struct {
 }
 
 func PushCallerLocationFrame(entry uintptr, name, file string, startLine int) int {
+	// The WebAssembly scheduler polls host events outside a goroutine.
+	if !wasmCallerHasG() {
+		return -1
+	}
 	var update unsafe.Pointer
 	if wasmDebuggerEnabled {
 		update = beginWasmCallerUpdate()
@@ -93,12 +97,15 @@ func PushCallerLocationFrame(entry uintptr, name, file string, startLine int) in
 }
 
 func PopCallerLocationFrame(mark int) {
+	if mark < 0 || !wasmCallerHasG() {
+		return
+	}
 	store := callerLocationStoreCurrent
 	if store == nil {
 		return
 	}
 	oldLen := len(store.stack)
-	if mark < 0 || mark > oldLen {
+	if mark > oldLen {
 		return
 	}
 	if mark < store.panicDepth && store.panicDepth <= oldLen {
@@ -139,6 +146,9 @@ func recordCallerLocation(entry uintptr, name, file string, line int, metadata c
 }
 
 func updateCurrentFrame(entry uintptr, name, file string, line int, metadata callerLocationMetadata) {
+	if !wasmCallerHasG() {
+		return
+	}
 	store := callerLocationStoreCurrent
 	if store == nil {
 		return
@@ -475,6 +485,9 @@ func FrameForPC(pc uintptr) (CallerFrame, bool) {
 		if frame, ok := syntheticFrameForPC(pc); ok {
 			return frame, true
 		}
+		if frame, ok := memProfileFrameForPC(pc); ok {
+			return frame, true
+		}
 	}
 	if !physicalCallerLookup {
 		return CallerFrame{}, false
@@ -517,10 +530,26 @@ func FrameForPC(pc uintptr) (CallerFrame, bool) {
 }
 
 func syntheticFrameForPC(pc uintptr) (CallerFrame, bool) {
+	if !wasmCallerHasG() {
+		return CallerFrame{}, false
+	}
 	store := callerLocationStoreCurrent
 	if store == nil {
 		return CallerFrame{}, false
 	}
+	idx, ok := store.syntheticFrameIndex(pc)
+	if !ok {
+		return CallerFrame{}, false
+	}
+	frame := resolveCachedCallerFrame(&store.synthetic[idx])
+	frame.PC = pc
+	if frame.Entry == 0 {
+		frame.Entry = pc
+	}
+	return frame, true
+}
+
+func (store *callerLocationStore) syntheticFrameIndex(pc uintptr) (int, bool) {
 	base := pc &^ callerPCMask
 	// Sequence assignment is monotonic, so the subset appended to one
 	// goroutine's store remains sorted even when other goroutines interleave.
@@ -534,15 +563,7 @@ func syntheticFrameForPC(pc uintptr) (CallerFrame, bool) {
 			hi = mid
 		}
 	}
-	if lo == len(store.synthetic) || store.synthetic[lo].PC&^callerPCMask != base {
-		return CallerFrame{}, false
-	}
-	frame := resolveCachedCallerFrame(&store.synthetic[lo])
-	frame.PC = pc
-	if frame.Entry == 0 {
-		frame.Entry = pc
-	}
-	return frame, true
+	return lo, lo < len(store.synthetic) && store.synthetic[lo].PC&^callerPCMask == base
 }
 
 func callerLocationStoreForGoroutine() *callerLocationStore {

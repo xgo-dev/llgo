@@ -2169,7 +2169,11 @@ func (p *context) compileInstrOrValue(b llssa.Builder, iv instrOrValue, asValue 
 		}
 		elem := p.type_(t.Elem(), llssa.GoDecl)
 		if v.Heap && p.prog.MemoryProfilingEnabled() {
-			p.emitPCLineLabel(b, v.Pos())
+			if p.prog.Target().GOARCH == "wasm" {
+				p.recordCallerLocation(b, v.Pos())
+			} else {
+				p.emitPCLineLabel(b, v.Pos())
+			}
 		}
 		hoistToEntry := true
 		if p.goFn != nil && (p.goFn.Synthetic == "package initializer" || p.goFn.Name() == "init") {

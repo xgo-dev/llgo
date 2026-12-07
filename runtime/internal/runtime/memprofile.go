@@ -75,11 +75,9 @@ func recordMemProfileAlloc(size uintptr) {
 	}
 }
 
-// MemProfileStackCapture, set by the public runtime package, walks the
-// physical stack at a sampled allocation. When present, MemProfile reports
-// stack-keyed buckets (gc semantics: heapsampling.go attributes sampled
-// bytes to call stacks); without it the legacy size-class counters remain
-// (baremetal, wasm).
+// MemProfileStackCapture supplies allocation frames from the host stack or
+// the WebAssembly shadow stack. Without a capture hook, MemProfile reports
+// the allocator's size-class counters.
 var MemProfileStackCapture func(pcs []uintptr) int
 
 // MemProfileRatePtr points at the public runtime.MemProfileRate variable

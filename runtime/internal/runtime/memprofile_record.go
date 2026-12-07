@@ -1,4 +1,4 @@
-//go:build llgo && !baremetal && !wasm
+//go:build llgo && !baremetal
 
 package runtime
 
@@ -10,29 +10,23 @@ import (
 
 const memProfileSampling = ^uintptr(0)
 
-// Keep the hot-path fields in one TLS object so one address lookup serves the
-// whole allocation decision. A sentinel countdown marks recursive sampling.
-//
-//llgointernal:tls
-var memProfileState memProfileThreadState
-
 // MemProfilePause suppresses allocations made while materializing a profile.
 // Without it, rate-1 profiling would observe its own symbolization and buffer
 // work and recursively grow the bucket table. The returned value supports
 // nested readers and is restored by MemProfileResume.
 func MemProfilePause() uintptr {
-	state := &memProfileState
+	state := currentMemProfileState()
 	previous := state.remaining
 	state.remaining = memProfileSampling
 	return previous
 }
 
 func MemProfileResume(previous uintptr) {
-	memProfileState.remaining = previous
+	currentMemProfileState().remaining = previous
 }
 
 // recordMemProfileSample is deliberately small enough to inline into AllocZ/U.
-// The usual enabled path does one rate load, one TLS address calculation, and
+// The usual enabled path does one rate load, one thread-state lookup, and
 // one countdown update. Random threshold generation and stack capture stay on
 // the sampled slow path.
 func recordMemProfileSample(size uintptr) {
@@ -43,7 +37,7 @@ func recordMemProfileSample(size uintptr) {
 	if rate <= 0 {
 		return
 	}
-	state := &memProfileState
+	state := currentMemProfileState()
 	remaining := state.remaining
 	if remaining == memProfileSampling {
 		return

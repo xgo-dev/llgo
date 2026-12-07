@@ -1223,7 +1223,7 @@ func buildInvocation(inv Invocation, plan *initialBuildPlan) (result []Package, 
 	// Archive-backed frontend facts can omit dependency SSA bodies. Keep
 	// instrumentation available for those builds, even if the current bodies
 	// do not contain a visible memory-profile consumer.
-	if target.GOARCH != "wasm" && !slices.Contains(parseSourcePatchBuildTags(goBuildFlags), "baremetal") {
+	if !slices.Contains(parseSourcePatchBuildTags(goBuildFlags), "baremetal") {
 		consumer := cl.MemProfileConsumer(progSSA.AllPackages(), ctx.mode == ModeTest)
 		conf.memoryProfiling = ctx.frontend != nil || enableMemoryProfiling(conf.BuildMode, consumer) ||
 			testMemoryProfileRequired(ctx.mode, conf)
