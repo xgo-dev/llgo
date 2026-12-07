@@ -876,9 +876,13 @@ func (p *context) compileFuncDecl(pkg llssa.Package, f *ssa.Function) (llssa.Fun
 		}
 	}
 	noInlineDirective := hasNoInlineDirective(f)
+	noCoroDirective := hasNoCoroDirective(f)
 	runtimeStackNoInline := needsRuntimeStackNoInline(pkgTypes, f)
 	pcLineNoInline := p.needsPCLineNoInline(f)
 	usesRecover := p.functionUsesRecover(f)
+	if noCoroDirective {
+		fn.SetNoCoro()
+	}
 	if disableInline || noInlineDirective || runtimeStackNoInline || pcLineNoInline || usesRecover {
 		fn.Inline(llssa.NoInline)
 	}
@@ -1078,6 +1082,13 @@ func funcInfoDisplayName(goName string) string {
 
 func hasNoInlineDirective(f *ssa.Function) bool {
 	return hasFuncDirective(f, "go:noinline")
+}
+
+func hasNoCoroDirective(f *ssa.Function) bool {
+	if origin := f.Origin(); origin != nil {
+		f = origin
+	}
+	return f.Synthetic == "" && hasFuncDirective(f, "llgo:nocoro")
 }
 
 func hasFuncDirective(f *ssa.Function, name string) bool {
@@ -3455,6 +3466,14 @@ func newPackageEx(prog llssa.Program, ct *CallerTracking, patches Patches, rewri
 	}
 	if !options.PreloadedSyntax {
 		if err = ParsePkgSyntaxWithOptions(prog, pkgProg.Fset, pkgTypes, files, options); err != nil {
+			return nil, nil, err
+		}
+	}
+	if err := validateCoroSignatures(pkg); err != nil {
+		return nil, nil, err
+	}
+	if hasPatch {
+		if err := validateCoroSignatures(patch.Alt); err != nil {
 			return nil, nil, err
 		}
 	}
