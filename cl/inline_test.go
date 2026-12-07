@@ -541,3 +541,41 @@ func TestCrossPackageInlineModuleBudget(t *testing.T) {
 		})
 	}
 }
+
+// A panic-only helper is a cold call: it is not itself imported, but calling
+// it must not make an otherwise small bounds-check helper exceed the inline
+// budget. runtime.NewSlice2 has exactly this shape (two panicBounds calls).
+func TestInlineColdPanicCost(t *testing.T) {
+	dep, _ := buildCallerFrameSSAProgram(t, "example.com/dep", `package dep
+func fail() { panic("x") }
+func TwoBounds(s []byte, i, j int) []byte {
+	if j > cap(s) { fail() }
+	if i > j { fail() }
+	return s[i:j]
+}
+func TwoPanics(s []byte, i, j int) []byte {
+	if j > cap(s) { panic("a") }
+	if i > j { panic("b") }
+	return s[i:j]
+}
+func Mixed(x int) int {
+	if x < 0 { panic("x") }
+	return x
+}
+`, "example.com/root", `package root
+import "example.com/dep"
+func Use(s []byte, i, j int) []byte { return dep.TwoBounds(s, i, j) }
+`)
+	facts := newInlineFacts()
+	if got := facts.info(dep.Func("fail")); !got.cold {
+		t.Fatalf("panic-only fail: cold=false cost=%d", got.cost)
+	}
+	for _, name := range []string{"TwoBounds", "TwoPanics"} {
+		if got := facts.cost(dep.Func(name)); got > inlineBodyBudget {
+			t.Fatalf("%s: cost=%d, want <= %d", name, got, inlineBodyBudget)
+		}
+	}
+	if got := facts.info(dep.Func("Mixed")); got.cold {
+		t.Fatal("panic branch with a normal return marked cold")
+	}
+}

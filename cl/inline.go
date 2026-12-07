@@ -19,8 +19,9 @@ import (
 // the final call-site inlining decision after normal lowering. Like Go's
 // inliner, charge calls whose bodies cannot be imported more than simple ops.
 const (
-	inlineBodyBudget   = 80
+	inlineBodyBudget   = 160
 	inlineCallCost     = 57
+	inlineColdCallCost = 1
 	inlineModuleBudget = 1024
 	inlineImportDepth  = 5
 )
@@ -29,6 +30,7 @@ type inlineCost struct {
 	cost      int
 	recursive bool
 	limited   bool
+	cold      bool
 	globals   []*ssa.Global
 }
 
@@ -104,6 +106,8 @@ func analyzeInlineCost(fn *ssa.Function, costs map[*ssa.Function]inlineCost, act
 	active[fn] = true
 	defer delete(active, fn)
 	cost := 0
+	hasPanic := false
+	hasReturn := false
 	var globals []*ssa.Global
 	seenGlobals := make(map[*ssa.Global]bool)
 	for _, block := range fn.Blocks {
@@ -116,8 +120,16 @@ func analyzeInlineCost(fn *ssa.Function, costs map[*ssa.Function]inlineCost, act
 			switch v := instr.(type) {
 			case *ssa.DebugRef:
 				continue
-			case *ssa.Go, *ssa.Defer, *ssa.RunDefers, *ssa.MakeClosure, *ssa.Panic:
+			case *ssa.Go, *ssa.Defer, *ssa.RunDefers, *ssa.MakeClosure:
 				return reject
+			case *ssa.Panic:
+				// A panic branch is cold: charge it like an ordinary
+				// instruction and let the caller decide the final cost. A
+				// panic-only function is not imported, but calling it from an
+				// otherwise hot body is cheap (see inlineColdCallCost).
+				hasPanic = true
+			case *ssa.Return:
+				hasReturn = true
 			case *ssa.Call:
 				if builtin, ok := v.Call.Value.(*ssa.Builtin); ok {
 					if builtin.Name() == "recover" {
@@ -129,9 +141,12 @@ func analyzeInlineCost(fn *ssa.Function, costs map[*ssa.Function]inlineCost, act
 						result = callee
 						return result
 					}
-					if callee.cost <= inlineBodyBudget {
+					switch {
+					case callee.cold:
+						cost += inlineColdCallCost
+					case callee.cost <= inlineBodyBudget:
 						cost += callee.cost
-					} else {
+					default:
 						cost += inlineCallCost
 					}
 				}
@@ -149,6 +164,13 @@ func analyzeInlineCost(fn *ssa.Function, costs map[*ssa.Function]inlineCost, act
 				return reject
 			}
 		}
+	}
+	if hasPanic && !hasReturn {
+		// A function whose every path panics is a cold helper (for example
+		// runtime.panicBounds). Keep it out of imported bodies, but make calls
+		// to it cheap for the caller.
+		result = inlineCost{cost: reject.cost, cold: true}
+		return result
 	}
 	result = inlineCost{cost: cost, globals: globals}
 	return result
@@ -224,6 +246,59 @@ func ResolveInlineTarget(fn *ssa.Function, patches Patches) *ssa.Function {
 		}
 	}
 	return nil
+}
+
+// forceRuntimeHelperInline lists the tiny lowering helpers whose imported
+// copies must be inlined even at -Os. Keep this list narrow: alwaysinline
+// duplicates the body at every call site.
+func forceRuntimeHelperInline(fn *ssa.Function) bool {
+	if fn == nil {
+		return false
+	}
+	switch fn.Name() {
+	case "NewSlice2", "NewSlice3Bounds", "newSliceUnchecked",
+		"tryGrowByReslice":
+		return true
+	}
+	return false
+}
+
+// tryImportRuntimeInlineBody is the lowering-time bridge for runtime helpers
+// that are introduced by LLGo itself (slice, make, append, ...) rather than by
+// a Go SSA call. The frontend already has the helper's Go SSA available as a
+// dependency; reuse the same eligibility and cost policy as an ordinary
+// cross-package call.
+func (p *context) tryImportRuntimeInlineBody(name string) {
+	if disableInline || p.options.DisableInlineBodyImports || p.inlineFacts == nil ||
+		p.prog.Target().OptLevel == optlevel.O0 || p.goProg == nil {
+		return
+	}
+	base := name
+	if i := strings.LastIndexByte(base, '.'); i >= 0 {
+		base = base[i+1:]
+	}
+	switch base {
+	case "NewSlice2", "NewSlice3Bounds":
+	default:
+		return
+	}
+	rt := p.goProg.ImportedPackage(llssa.PkgRuntime)
+	if rt == nil {
+		for _, pkg := range p.goProg.AllPackages() {
+			if pkg.Pkg != nil && pkg.Pkg.Path() == llssa.PkgRuntime {
+				rt = pkg
+				break
+			}
+		}
+	}
+	if rt == nil {
+		return
+	}
+	fn, _ := rt.Members[base].(*ssa.Function)
+	if fn == nil {
+		return
+	}
+	p.importInlineBody(fn)
 }
 
 // importInlineBody supplies an optimization-only definition for a direct
@@ -314,5 +389,8 @@ func (p *context) importInlineBody(original *ssa.Function) {
 		entry, _, _ := p.compileFuncDecl(p.pkg, fn)
 		p.state = state
 		p.pkg.Module().NamedFunction(entry.Name()).SetLinkage(llvm.AvailableExternallyLinkage)
+		if forceRuntimeHelperInline(fn) {
+			entry.AddAlwaysInlineAttr()
+		}
 	})
 }

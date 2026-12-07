@@ -1018,6 +1018,7 @@ func (p *context) compileFuncDecl(pkg llssa.Package, f *ssa.Function) (llssa.Fun
 			dbgGoSSADump(f)
 			dbgInstrln("==> FuncBody", name)
 			b := fn.NewBuilder()
+			b.InlineCallHook = p.tryImportRuntimeInlineBody
 			if dbgEnabled {
 				pos := p.goProg.Fset.Position(f.Pos())
 				bodyPos := p.getFuncBodyPos(f)
@@ -1068,6 +1069,9 @@ func (p *context) compileFuncDecl(pkg llssa.Package, f *ssa.Function) (llssa.Fun
 			}
 			p.panicSitePos = token.NoPos
 			b.EndBuild()
+			if p.pkg != nil && p.pkg.Path() == "bytes" && forceRuntimeHelperInline(f) {
+				fn.AddAlwaysInlineAttr()
+			}
 		})
 	}
 	return fn, nil, goFunc

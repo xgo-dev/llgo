@@ -1603,6 +1603,9 @@ func (b Builder) MakeClosureEx(fn Expr, bindings []Expr, heap bool) Expr {
 
 // TODO(xsw): make inline call
 func (b Builder) InlineCall(fn Expr, args ...Expr) (ret Expr) {
+	if b.InlineCallHook != nil && fn.kind == vkFuncDecl {
+		b.InlineCallHook(fn.impl.Name())
+	}
 	return b.Call(fn, args...)
 }
 
