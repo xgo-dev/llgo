@@ -804,6 +804,7 @@ const (
 	llgoKeepAlive            = llgoInstrBase + 0x54
 	llgoNoEscape             = llgoInstrBase + 0x55
 	llgoAtomicAddRelaxed     = llgoInstrBase + 0x56
+	llgoPark                 = llgoInstrBase + 0x57
 
 	llgoAtomicOpLast = llgoAtomicOpBase + int(llssa.OpUMin)
 )

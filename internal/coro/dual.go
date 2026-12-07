@@ -1,0 +1,152 @@
+package coro
+
+import (
+	"strings"
+
+	"github.com/xgo-dev/llgo/internal/callgraph"
+	"github.com/xgo-dev/llgo/internal/coro/coloring"
+	"github.com/xgo-dev/llvm"
+)
+
+// Call records the calling environments that can reach a function.
+type Call uint8
+
+const (
+	noCalls       Call = 0b00
+	normalCall    Call = 0b01
+	coroutineCall Call = 0b10
+	bothCalls          = normalCall | coroutineCall
+)
+
+// IsDual reports whether both environments reach the function, as in f(); go f().
+func (c Call) IsDual() bool { return c == bothCalls }
+
+type bodyTarget struct {
+	value llvm.Value
+	call  Call
+}
+
+type dualPass struct {
+	graph   *callgraph.Graph
+	roots   []*callgraph.Node
+	colors  map[*callgraph.Node]coloring.Color
+	targets map[llvm.Value]bodyTarget
+}
+
+// Only an operation in this definition establishes a local suspension point.
+// Calling leaf(), even if leaf contains a panic, leaves the caller to rewriteCall.
+func hasBodyOperation(fn llvm.Value) bool {
+	for bb := fn.FirstBasicBlock(); !bb.IsNil(); bb = llvm.NextBasicBlock(bb) {
+		for inst := bb.FirstInstruction(); !inst.IsNil(); inst = llvm.NextInstruction(inst) {
+			if isBodyOperation(inst) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func isBodyOperation(inst llvm.Value) bool {
+	switch inst.InstructionOpcode() {
+	case llvm.Call, llvm.Invoke, llvm.CallBr:
+		if callee := inst.CalledValue().IsAFunction(); !callee.IsNil() {
+			switch callee.Name() {
+			case "llgo.await", "llgo.park", runtimePrefix + "gopark", runtimePrefix + "Panic",
+				runtimePrefix + "PanicIndex", runtimePrefix + "PanicIndexU",
+				runtimePrefix + "PanicExtendIndex", runtimePrefix + "PanicExtendIndexU":
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (p dualPass) runPass() {
+	const suffix = "$coro"
+	type entry struct {
+		fn   *callgraph.Node
+		coro bool
+	}
+	var work []entry
+	for _, root := range p.roots {
+		work = append(work, entry{root, true})
+	}
+	replacements := make(map[*callgraph.Node]*callgraph.Node)
+	handwritten := make(map[*callgraph.Node]bool)
+	for value, fn := range p.graph.Nodes {
+		mod := value.GlobalParent()
+		if name, ok := strings.CutSuffix(value.Name(), suffix); ok && !fn.Func.IsDeclaration() {
+			if original := p.graph.Nodes[mod.NamedFunction(name)]; original != nil {
+				replacements[original] = fn
+				handwritten[fn] = true
+				work = append(work, entry{fn, true})
+			}
+		}
+		if value == fn.Func && (value.Name() == "main.main" || value.Name() == "main.init") {
+			work = append(work, entry{fn, false})
+		}
+	}
+
+	// With a supplied read$coro, the two roots visit different definitions:
+	//
+	//     main.main → read      → wait     used[{wait, false}]
+	//     go worker → read$coro → park     used[{park, true}]
+	used := make(map[entry]bool)
+	for len(work) > 0 {
+		i := len(work) - 1
+		e := work[i]
+		work = work[:i]
+		if replacement := replacements[e.fn]; e.coro && replacement != nil {
+			e.fn = replacement
+		}
+		if !e.fn.Func.GetStringAttributeAtIndex(-1, "llgo.nocoro").IsNil() {
+			e.coro = false
+		}
+		if used[e] {
+			continue
+		}
+		used[e] = true
+		for _, call := range e.fn.Out {
+			if call.Callee.Func.Name() != newProc {
+				work = append(work, entry{call.Callee, e.coro})
+			}
+		}
+	}
+
+	// For f with a local park and no supplied f$coro, the visits select a body:
+	//
+	//     go worker → f                   targets[f] = {f,      coroutineCall}
+	//     go worker → f AND main.main → f  targets[f] = {f$coro, bothCalls}
+	//
+	// In the second case f$coro is a declaration for rewriteBodyPass to fill.
+	for fn, node := range p.graph.Nodes {
+		if fn.IsDeclaration() || !used[entry{node, true}] || replacements[node] != nil ||
+			!fn.GetStringAttributeAtIndex(-1, "llgo.nocoro").IsNil() {
+			continue
+		}
+		target := bodyTarget{value: fn, call: coroutineCall}
+		if used[entry{node, false}] {
+			target.call |= normalCall
+		}
+		if !handwritten[node] {
+			if p.colors[node]&coloring.Colored == 0 || !hasBodyOperation(fn) {
+				continue
+			}
+			if target.call.IsDual() {
+				mod := fn.GlobalParent()
+				dest := mod.NamedFunction(fn.Name() + suffix)
+				if dest.IsNil() {
+					dest = llvm.AddFunction(mod, fn.Name()+suffix, fn.GlobalValueType())
+					dest.SetFunctionCallConv(fn.FunctionCallConv())
+					for index := range fn.ParamsCount() + 1 {
+						for _, attr := range fn.GetAttributesAtIndex(index) {
+							dest.AddAttributeAtIndex(index, attr)
+						}
+					}
+				}
+				target.value = dest
+			}
+		}
+		p.targets[fn] = target
+	}
+}

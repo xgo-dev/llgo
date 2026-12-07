@@ -1251,6 +1251,12 @@ func buildInvocation(inv Invocation, plan *initialBuildPlan) (result []Package, 
 	}
 	if coroTag && len(initial) == 1 {
 		conf.coroutines = coro.New()
+		if mode != ModeGen {
+			// A cgo .o may already exist when another package fails before Transform.
+			for _, pkg := range allPkgs {
+				defer pkg.cleanupTemporaryObjFiles()
+			}
+		}
 	}
 	allPkgs, err = buildAllPkgs(ctx, allPkgs, verbose)
 	if err != nil {
@@ -1258,6 +1264,9 @@ func buildInvocation(inv Invocation, plan *initialBuildPlan) (result []Package, 
 	}
 	if conf.coroutines != nil {
 		if err := conf.coroutines.Transform(); err != nil {
+			return nil, err
+		}
+		if err := finishCoroPackages(ctx, allPkgs, verbose); err != nil {
 			return nil, err
 		}
 		conf.coroutines = nil
@@ -3833,6 +3842,27 @@ func optimizeLLVMModule(ctx *context, pkgPath string, mod gllvm.Module) error {
 	return nil
 }
 
+// Keep the defer blocks visible to Transform before O2 merges them into entry.
+//
+//	plain: CABI → O2 → post-inline passes
+//	coro:  CABI → Collect → Transform → O2 → post-inline passes
+func finishPackageIR(ctx *context, pkg *aPackage) error {
+	mod := pkg.LPkg.Module()
+	if err := optimizeLLVMModule(ctx, pkg.PkgPath, mod); err != nil {
+		return err
+	}
+	if err := optimizePostInlineHeapAllocations(ctx, pkg.PkgPath, mod); err != nil {
+		return err
+	}
+	applyPackageDispatchInlineBudget(ctx, pkg, mod)
+	lowerEmscriptenSIMDCalls(ctx, mod)
+	localizeWasmStackAddresses(ctx.buildConf.Goarch, mod)
+	dropUnusedWindowsTestMain(ctx, pkg, mod)
+	emitFuncInfoEntrySites(ctx, pkg.LPkg)
+	pkg.LPkg.ApplyTargetBaseline()
+	return nil
+}
+
 // compilePackageModule applies LLVM transforms and emits package objects.
 func compilePackageModule(ctx *context, aPkg *aPackage, externs []string, verbose bool) error {
 	pkg := aPkg.Package
@@ -3885,21 +3915,10 @@ func compilePackageModule(ctx *context, aPkg *aPackage, externs []string, verbos
 		}
 	}
 
-	// Run the default LLVM optimization pipeline selected by the requested -O level.
-	if err := optimizeLLVMModule(ctx, pkgPath, ret.Module()); err != nil {
-		return err
-	}
-	if err := optimizePostInlineHeapAllocations(ctx, pkgPath, ret.Module()); err != nil {
-		return err
-	}
-	applyPackageDispatchInlineBudget(ctx, aPkg, ret.Module())
-	lowerEmscriptenSIMDCalls(ctx, ret.Module())
-	localizeWasmStackAddresses(ctx.buildConf.Goarch, ret.Module())
-	dropUnusedWindowsTestMain(ctx, aPkg, ret.Module())
-	emitFuncInfoEntrySites(ctx, ret)
-	ret.ApplyTargetBaseline()
 	if c := ctx.buildConf.coroutines; c != nil {
 		c.Collect(ret.Module())
+	} else if err := finishPackageIR(ctx, aPkg); err != nil {
+		return err
 	}
 	// ModeGen callers consume the in-memory LLVM module directly. They do not
 	// need cgo/link objects or a package archive for a later link step.
@@ -3951,10 +3970,17 @@ func compilePackageModule(ctx *context, aPkg *aPackage, externs []string, verbos
 		}
 		aPkg.LinkArgs = append(aPkg.LinkArgs, pragmaLdflags...)
 	}
-	if pkg.ExportFile != "" {
-		exportFile, exportBuffer, err := exportPackageObject(ctx, pkg.PkgPath, pkg.ExportFile, ret)
+	if ctx.buildConf.coroutines != nil {
+		return nil
+	}
+	return emitPackageObject(ctx, aPkg, verbose)
+}
+
+func emitPackageObject(ctx *context, aPkg *aPackage, verbose bool) error {
+	if aPkg.ExportFile != "" {
+		exportFile, exportBuffer, err := exportPackageObject(ctx, aPkg.PkgPath, aPkg.ExportFile, aPkg.LPkg)
 		if err != nil {
-			return fmt.Errorf("export object of %v failed: %v", pkgPath, err)
+			return fmt.Errorf("export object of %v failed: %v", aPkg.PkgPath, err)
 		}
 		if exportFile != "" {
 			aPkg.ObjFiles = append(aPkg.ObjFiles, exportFile)
@@ -3962,7 +3988,7 @@ func compilePackageModule(ctx *context, aPkg *aPackage, externs []string, verbos
 			aPkg.ObjBuffers = append(aPkg.ObjBuffers, exportBuffer)
 		}
 		if debugBuild || verbose {
-			fmt.Fprintf(os.Stderr, "==> Export %s: %s\n", aPkg.PkgPath, pkg.ExportFile)
+			fmt.Fprintf(os.Stderr, "==> Export %s: %s\n", aPkg.PkgPath, aPkg.ExportFile)
 		}
 	}
 	return emitPackagePCLN(ctx, aPkg)
@@ -4029,7 +4055,7 @@ func exportPackageObject(ctx *context, pkgPath string, exportFile string, pkg ll
 			return "", packageArchiveBuffer{}, err
 		}
 	}
-	buf, kind, err := emitObjectToMemoryBuffer(ctx.buildConf, ctx.prog, pkg.Module())
+	buf, kind, err := emitObjectToMemoryBuffer(ctx.buildConf, pkg.Prog, pkg.Module())
 	if err != nil {
 		return "", packageArchiveBuffer{}, err
 	}

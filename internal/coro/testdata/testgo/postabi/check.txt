@@ -1,0 +1,45 @@
+// CHECK-LABEL: define void @main.init(){{.*}} {
+// CHECK-NEXT: _llgo_[[BB0:[0-9]+]]:
+// DARWIN-ARM64-NEXT:   %[[TMP0:[0-9]+]] = load i1, ptr @"main.init$guard", align 1
+// DARWIN-ARM64-NEXT:   br i1 %[[TMP0]], label %_llgo_[[BB2:[0-9]+]], label %_llgo_[[BB1:[0-9]+]]
+// LINUX-AMD64-NEXT:   %[[TMP0:[0-9]+]] = load i1, ptr @"main.init$guard", align 1
+// LINUX-AMD64-NEXT:   br i1 %[[TMP0]], label %_llgo_[[BB2:[0-9]+]], label %_llgo_[[BB1:[0-9]+]]
+// WASIP1-WASM-NEXT:   %[[TMP0:[0-9]+]] = call i64 @"github.com/xgo-dev/llgo/runtime/internal/runtime.PushCallerLocationFrameWasm"(i64 ptrtoint (ptr @main.init to i64), ptr @"__llgo_noscan_string$6147e04890bff5e07f04b1441c37781281b6fd67215cc04e460f929a6cebeed6", i64 9, ptr null, i64 0, i64 0)
+// WASIP1-WASM-NEXT:   call void @"github.com/xgo-dev/llgo/runtime/internal/runtime.CooperativeSafepoint"()
+// WASIP1-WASM-NEXT:   %[[TMP1:[0-9]+]] = load i1, ptr @"main.init$guard", align 1
+// WASIP1-WASM-NEXT:   br i1 %[[TMP1]], label %_llgo_[[BB2:[0-9]+]], label %_llgo_[[BB1:[0-9]+]]
+// CHECK-EMPTY:
+// CHECK-NEXT: _llgo_[[BB1]]:
+// CHECK-NEXT:   store i1 true, ptr @"main.init$guard", align 1
+// CHECK-NEXT:   br label %_llgo_[[BB2]]
+// CHECK-EMPTY:
+// CHECK-NEXT: _llgo_[[BB2]]:
+// WASIP1-WASM-NEXT:   call void @"github.com/xgo-dev/llgo/runtime/internal/runtime.PopCallerLocationFrame"(i64 %[[TMP0]])
+// CHECK-NEXT:   ret void
+// CHECK-NEXT: }
+// CHECK-LABEL: define void @main.main(){{.*}} {
+// CHECK-NEXT: _llgo_[[BB0:[0-9]+]]:
+// CHECK-NEXT:   %[[TMP0:[0-9]+]] = alloca %main.result, align 8
+// WASIP1-WASM-NEXT:   %[[TMP1:[0-9]+]] = call i64 @"github.com/xgo-dev/llgo/runtime/internal/runtime.PushCallerLocationFrameWasm"(i64 ptrtoint (ptr @main.main to i64), ptr @"__llgo_noscan_string$e5cbb47b8f97e81b44dbf498d36b9d1fef5f69edb562a7668d4ce81ae774e326", i64 9, ptr @"__llgo_noscan_string$281be4b90d838b773c971c01f8ddccbafe8a1249bee10830ea9096ba70d6ae8d", i64 63, i64 18)
+// WASIP1-WASM-NEXT:   call void @"github.com/xgo-dev/llgo/runtime/internal/runtime.CooperativeSafepoint"()
+// WASIP1-WASM-NEXT:   call void @"github.com/xgo-dev/llgo/runtime/internal/runtime.RecordPanicLocationWasm"(i64 ptrtoint (ptr @main.main to i64), ptr @"__llgo_noscan_string$e5cbb47b8f97e81b44dbf498d36b9d1fef5f69edb562a7668d4ce81ae774e326", i64 9, ptr @"__llgo_noscan_string$281be4b90d838b773c971c01f8ddccbafe8a1249bee10830ea9096ba70d6ae8d", i64 63, i64 19)
+// CHECK-NEXT:   call void @main.values(ptr sret(%main.result) %[[TMP0]])
+// WASIP1-WASM-NEXT:   call void @"github.com/xgo-dev/llgo/runtime/internal/runtime.PopCallerLocationFrame"(i64 %[[TMP1]])
+// CHECK-NEXT:   ret void
+// CHECK-NEXT: }
+// CHECK-LABEL: define void @main.values(
+// CHECK-SAME: ptr sret(%main.result) %[[TMP0:[0-9]+]]){{.*}} {
+// CHECK-NEXT: _llgo_[[BB0:[0-9]+]]:
+// CHECK-NEXT:   %[[TMP1:[0-9]+]] = alloca %main.result, align 8
+// WASIP1-WASM-NEXT:   call void @"github.com/xgo-dev/llgo/runtime/internal/runtime.CooperativeSafepoint"()
+// CHECK-NEXT:   call void @llvm.memset.p0.i64(ptr %[[TMP1]], i8 0, i64 24, i1 false)
+// CHECK-NEXT:   %[[TMP2:[0-9]+]] = getelementptr inbounds nuw %main.result, ptr %[[TMP1]], i32 0, i32 0
+// CHECK-NEXT:   %[[TMP3:[0-9]+]] = getelementptr inbounds nuw %main.result, ptr %[[TMP1]], i32 0, i32 1
+// CHECK-NEXT:   %[[TMP4:[0-9]+]] = getelementptr inbounds nuw %main.result, ptr %[[TMP1]], i32 0, i32 2
+// CHECK-NEXT:   store i64 1, ptr %[[TMP2]], align 8
+// CHECK-NEXT:   store i64 2, ptr %[[TMP3]], align 8
+// CHECK-NEXT:   store i64 3, ptr %[[TMP4]], align 8
+// CHECK-NEXT:   %[[TMP5:[0-9]+]] = load %main.result, ptr %[[TMP1]], align 8
+// CHECK-NEXT:   store %main.result %[[TMP5]], ptr %[[TMP0]], align 8
+// CHECK-NEXT:   ret void
+// CHECK-NEXT: }

@@ -10,6 +10,39 @@ import (
 	"github.com/xgo-dev/llvm"
 )
 
+func TestPark(t *testing.T) {
+	const dir = "./testdata/park"
+	spec, err := littest.LoadSpec(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	conf := build.NewDefaultConf(build.ModeGen)
+	conf.Goos, conf.Goarch = spec.Targets[0].GOOS, spec.Targets[0].GOARCH
+	conf.Tags = "coro"
+	var frontend string
+	conf.ModuleHook = func(pkg build.Package) {
+		if pkg.PkgPath == "github.com/xgo-dev/llgo/internal/coro/testdata/park" {
+			frontend = pkg.LPkg.String()
+		}
+	}
+	pkgs, err := build.Do([]string{dir}, conf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pkg := pkgs[0].LPkg
+	defer pkg.Prog.Dispose()
+	if err := littest.Check(spec, frontend, "FRONTEND"); err != nil {
+		t.Fatal(err)
+	}
+	mod := pkg.Module()
+	if err := llvm.VerifyModule(mod, llvm.ReturnStatusAction); err != nil {
+		t.Fatal(err)
+	}
+	if err := littest.Check(spec, mod.String(), "CHECK"); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestCallMetadata(t *testing.T) {
 	const dir = "./testdata/calls"
 	spec, err := littest.LoadSpec(dir)

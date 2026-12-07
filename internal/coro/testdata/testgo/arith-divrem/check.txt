@@ -1,0 +1,82 @@
+// CHECK-LABEL: define void @main.init(){{.*}} {
+// CHECK-NEXT: _llgo_[[BB0:[0-9]+]]:
+// CHECK-NEXT:   %[[TMP0:[0-9]+]] = load i1, ptr @"main.init$guard", align 1
+// CHECK-NEXT:   br i1 %[[TMP0]], label %_llgo_[[BB2:[0-9]+]], label %_llgo_[[BB1:[0-9]+]]
+// CHECK-EMPTY:
+// CHECK-NEXT: _llgo_[[BB1]]:
+// CHECK-NEXT:   store i1 true, ptr @"main.init$guard", align 1
+// CHECK-NEXT:   br label %_llgo_[[BB2]]
+// CHECK-EMPTY:
+// CHECK-NEXT: _llgo_[[BB2]]:
+// CHECK-NEXT:   ret void
+// CHECK-NEXT: }
+// CHECK-LABEL: define void @main.main(){{.*}} {
+// CHECK-NEXT: _llgo_[[BB0:[0-9]+]]:
+// CHECK-NEXT:   %[[TMP0:[0-9]+]] = call i64 @main.signedDiv(i64 17, i64 5)
+// CHECK-NEXT:   %[[TMP1:[0-9]+]] = call i64 @main.signedRem(i64 -17, i64 5)
+// CHECK-NEXT:   call void @"github.com/xgo-dev/llgo/runtime/internal/runtime.PrintInt"(i64 %[[TMP0]])
+// CHECK-NEXT:   call void @"github.com/xgo-dev/llgo/runtime/internal/runtime.PrintByte"(i8 32)
+// CHECK-NEXT:   call void @"github.com/xgo-dev/llgo/runtime/internal/runtime.PrintInt"(i64 %[[TMP1]])
+// CHECK-NEXT:   call void @"github.com/xgo-dev/llgo/runtime/internal/runtime.PrintByte"(i8 10)
+// CHECK-NEXT:   %[[TMP2:[0-9]+]] = call i64 @main.unsignedDiv(i64 17, i64 5)
+// CHECK-NEXT:   %[[TMP3:[0-9]+]] = call i64 @main.unsignedRem(i64 17, i64 5)
+// CHECK-NEXT:   call void @"github.com/xgo-dev/llgo/runtime/internal/runtime.PrintUint"(i64 %[[TMP2]])
+// CHECK-NEXT:   call void @"github.com/xgo-dev/llgo/runtime/internal/runtime.PrintByte"(i8 32)
+// CHECK-NEXT:   call void @"github.com/xgo-dev/llgo/runtime/internal/runtime.PrintUint"(i64 %[[TMP3]])
+// CHECK-NEXT:   call void @"github.com/xgo-dev/llgo/runtime/internal/runtime.PrintByte"(i8 10)
+// CHECK-NEXT:   %[[TMP4:[0-9]+]] = call i64 @main.signedDiv(i64 -9223372036854775808, i64 -1)
+// CHECK-NEXT:   %[[TMP5:[0-9]+]] = call i64 @main.signedRem(i64 -9223372036854775808, i64 -1)
+// CHECK-NEXT:   call void @"github.com/xgo-dev/llgo/runtime/internal/runtime.PrintInt"(i64 %[[TMP4]])
+// CHECK-NEXT:   call void @"github.com/xgo-dev/llgo/runtime/internal/runtime.PrintByte"(i8 32)
+// CHECK-NEXT:   call void @"github.com/xgo-dev/llgo/runtime/internal/runtime.PrintInt"(i64 %[[TMP5]])
+// CHECK-NEXT:   call void @"github.com/xgo-dev/llgo/runtime/internal/runtime.PrintByte"(i8 10)
+// CHECK-NEXT:   ret void
+// CHECK-NEXT: }
+// CHECK-LABEL: define i64 @main.signedDiv(
+// CHECK-SAME: i64 %[[TMP0:[0-9]+]], i64 %[[TMP1:[0-9]+]]){{.*}} {
+// CHECK-NEXT: _llgo_[[BB0:[0-9]+]]:
+// CHECK-NEXT:   %[[TMP2:[0-9]+]] = icmp eq i64 %[[TMP1]], 0
+// CHECK-NEXT:   call void @"github.com/xgo-dev/llgo/runtime/internal/runtime.AssertDivideByZero"(i1 %[[TMP2]])
+// CHECK-NEXT:   %[[TMP3:[0-9]+]] = select i1 %[[TMP2]], i64 1, i64 %[[TMP1]]
+// CHECK-NEXT:   %[[TMP4:[0-9]+]] = icmp eq i64 %[[TMP0]], -9223372036854775808
+// CHECK-NEXT:   %[[TMP5:[0-9]+]] = icmp eq i64 %[[TMP1]], -1
+// CHECK-NEXT:   %[[TMP6:[0-9]+]] = and i1 %[[TMP4]], %[[TMP5]]
+// CHECK-NEXT:   %[[TMP7:[0-9]+]] = select i1 %[[TMP6]], i64 0, i64 %[[TMP0]]
+// CHECK-NEXT:   %[[TMP8:[0-9]+]] = select i1 %[[TMP6]], i64 1, i64 %[[TMP3]]
+// CHECK-NEXT:   %[[TMP9:[0-9]+]] = sdiv i64 %[[TMP7]], %[[TMP8]]
+// CHECK-NEXT:   %[[TMP10:[0-9]+]] = select i1 %[[TMP6]], i64 %[[TMP0]], i64 %[[TMP9]]
+// CHECK-NEXT:   ret i64 %[[TMP10]]
+// CHECK-NEXT: }
+// CHECK-LABEL: define i64 @main.signedRem(
+// CHECK-SAME: i64 %[[TMP0:[0-9]+]], i64 %[[TMP1:[0-9]+]]){{.*}} {
+// CHECK-NEXT: _llgo_[[BB0:[0-9]+]]:
+// CHECK-NEXT:   %[[TMP2:[0-9]+]] = icmp eq i64 %[[TMP1]], 0
+// CHECK-NEXT:   call void @"github.com/xgo-dev/llgo/runtime/internal/runtime.AssertDivideByZero"(i1 %[[TMP2]])
+// CHECK-NEXT:   %[[TMP3:[0-9]+]] = select i1 %[[TMP2]], i64 1, i64 %[[TMP1]]
+// CHECK-NEXT:   %[[TMP4:[0-9]+]] = icmp eq i64 %[[TMP0]], -9223372036854775808
+// CHECK-NEXT:   %[[TMP5:[0-9]+]] = icmp eq i64 %[[TMP1]], -1
+// CHECK-NEXT:   %[[TMP6:[0-9]+]] = and i1 %[[TMP4]], %[[TMP5]]
+// CHECK-NEXT:   %[[TMP7:[0-9]+]] = select i1 %[[TMP6]], i64 0, i64 %[[TMP0]]
+// CHECK-NEXT:   %[[TMP8:[0-9]+]] = select i1 %[[TMP6]], i64 1, i64 %[[TMP3]]
+// CHECK-NEXT:   %[[TMP9:[0-9]+]] = srem i64 %[[TMP7]], %[[TMP8]]
+// CHECK-NEXT:   %[[TMP10:[0-9]+]] = select i1 %[[TMP6]], i64 0, i64 %[[TMP9]]
+// CHECK-NEXT:   ret i64 %[[TMP10]]
+// CHECK-NEXT: }
+// CHECK-LABEL: define i64 @main.unsignedDiv(
+// CHECK-SAME: i64 %[[TMP0:[0-9]+]], i64 %[[TMP1:[0-9]+]]){{.*}} {
+// CHECK-NEXT: _llgo_[[BB0:[0-9]+]]:
+// CHECK-NEXT:   %[[TMP2:[0-9]+]] = icmp eq i64 %[[TMP1]], 0
+// CHECK-NEXT:   call void @"github.com/xgo-dev/llgo/runtime/internal/runtime.AssertDivideByZero"(i1 %[[TMP2]])
+// CHECK-NEXT:   %[[TMP3:[0-9]+]] = select i1 %[[TMP2]], i64 1, i64 %[[TMP1]]
+// CHECK-NEXT:   %[[TMP4:[0-9]+]] = udiv i64 %[[TMP0]], %[[TMP3]]
+// CHECK-NEXT:   ret i64 %[[TMP4]]
+// CHECK-NEXT: }
+// CHECK-LABEL: define i64 @main.unsignedRem(
+// CHECK-SAME: i64 %[[TMP0:[0-9]+]], i64 %[[TMP1:[0-9]+]]){{.*}} {
+// CHECK-NEXT: _llgo_[[BB0:[0-9]+]]:
+// CHECK-NEXT:   %[[TMP2:[0-9]+]] = icmp eq i64 %[[TMP1]], 0
+// CHECK-NEXT:   call void @"github.com/xgo-dev/llgo/runtime/internal/runtime.AssertDivideByZero"(i1 %[[TMP2]])
+// CHECK-NEXT:   %[[TMP3:[0-9]+]] = select i1 %[[TMP2]], i64 1, i64 %[[TMP1]]
+// CHECK-NEXT:   %[[TMP4:[0-9]+]] = urem i64 %[[TMP0]], %[[TMP3]]
+// CHECK-NEXT:   ret i64 %[[TMP4]]
+// CHECK-NEXT: }

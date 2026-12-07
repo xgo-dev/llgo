@@ -14,16 +14,9 @@ type pass interface {
 	runPass()
 }
 
-type passContext struct {
-	roots  []*callgraph.Node
-	colors map[*callgraph.Node]coloring.Color
-	calls  map[*callgraph.Node]Call
-}
-
 // Coro collects the post-CABI modules of one program.
 type Coro struct {
 	Colors map[llvm.Value]coloring.Color
-	Calls  map[llvm.Value]Call
 
 	mu   sync.Mutex
 	mods []llvm.Module
@@ -47,22 +40,24 @@ func (c *Coro) Transform() error {
 	graph := callgraph.Build(c.mods)
 	roots := goroutineRoots(graph)
 	colors := coloring.Analyze(graph)
-	calls := make(map[*callgraph.Node]Call, len(colors))
-	newMarkCallPass(passContext{roots: roots, colors: colors, calls: calls}).runPass()
+	targets := make(map[llvm.Value]bodyTarget)
+	dualPass{graph: graph, roots: roots, colors: colors, targets: targets}.runPass()
 
 	// Transform visits the actual definition in each module. For example,
 	// p.F and an available_externally copy in q share a graph node.
 	c.Colors = make(map[llvm.Value]coloring.Color, len(graph.Nodes))
-	c.Calls = make(map[llvm.Value]Call, len(graph.Nodes))
 	for fn, node := range graph.Nodes {
 		c.Colors[fn] = colors[node]
-		c.Calls[fn] = calls[node]
 	}
 
 	opts := llvm.NewPassBuilderOptions()
 	defer opts.Dispose()
 	for _, mod := range c.mods {
-		rewriteBodies(mod, c.Colors)
+		body := rewriteBodyPass{mod: mod, colors: c.Colors, targets: targets}
+		body.runPass()
+		// TODO: rewriteCall should expand calls before splitting. For example,
+		// a coroutine caller must await a child that hands back a handle.
+		parkPass{mod: mod, exits: body.exits}.runPass()
 		if err := mod.RunPasses("coro-early,cgscc(coro-split)", llvm.TargetMachine{}, opts); err != nil {
 			return fmt.Errorf("split coroutines: %w", err)
 		}
@@ -72,10 +67,6 @@ func (c *Coro) Transform() error {
 		}
 	}
 	return nil
-}
-
-func rewriteBodies(mod llvm.Module, colors map[llvm.Value]coloring.Color) {
-	// TODO: Lower colored bodies and awaits, marking direct results before final suspend.
 }
 
 func rewriteResumes(mod llvm.Module) {

@@ -1,0 +1,38 @@
+// CHECK-LABEL: define void @main.init(){{.*}} {
+// CHECK-NEXT: _llgo_[[BB0:[0-9]+]]:
+// CHECK-NEXT:   %[[TMP0:[0-9]+]] = load i1, ptr @"main.init$guard", align 1
+// CHECK-NEXT:   br i1 %[[TMP0]], label %_llgo_[[BB2:[0-9]+]], label %_llgo_[[BB1:[0-9]+]]
+// CHECK-EMPTY:
+// CHECK-NEXT: _llgo_[[BB1]]:
+// CHECK-NEXT:   store i1 true, ptr @"main.init$guard", align 1
+// CHECK-NEXT:   br label %_llgo_[[BB2]]
+// CHECK-EMPTY:
+// CHECK-NEXT: _llgo_[[BB2]]:
+// CHECK-NEXT:   ret void
+// CHECK-NEXT: }
+// CHECK-LABEL: define void @main.main(){{.*}} {
+// CHECK-NEXT: _llgo_[[BB0:[0-9]+]]:
+// CHECK-NEXT:   %[[TMP0:[0-9]+]] = call i64 @main.use1()
+// CHECK-NEXT:   %[[TMP1:[0-9]+]] = call i64 @main.use2()
+// CHECK-NEXT:   ret void
+// CHECK-NEXT: }
+// CHECK-LABEL: define i64 @main.use1(){{.*}} {
+// CHECK-NEXT: _llgo_[[BB0:[0-9]+]]:
+// CHECK-NEXT:   %[[TMP0:[0-9]+]] = call i64 @"main.id[main.T.1.0]"(i64 1)
+// CHECK-NEXT:   ret i64 %[[TMP0]]
+// CHECK-NEXT: }
+// CHECK-LABEL: define i64 @main.use2(){{.*}} {
+// CHECK-NEXT: _llgo_[[BB0:[0-9]+]]:
+// CHECK-NEXT:   %[[TMP0:[0-9]+]] = call i64 @"main.id[main.T.2.0]"(i64 2)
+// CHECK-NEXT:   ret i64 %[[TMP0]]
+// CHECK-NEXT: }
+// CHECK-LABEL: define linkonce i64 @"main.id[main.T.1.0]"(
+// CHECK-SAME: i64 %[[TMP0:[0-9]+]]){{.*}} {
+// CHECK-NEXT: _llgo_[[BB0:[0-9]+]]:
+// CHECK-NEXT:   ret i64 %[[TMP0]]
+// CHECK-NEXT: }
+// CHECK-LABEL: define linkonce i64 @"main.id[main.T.2.0]"(
+// CHECK-SAME: i64 %[[TMP0:[0-9]+]]){{.*}} {
+// CHECK-NEXT: _llgo_[[BB0:[0-9]+]]:
+// CHECK-NEXT:   ret i64 %[[TMP0]]
+// CHECK-NEXT: }
