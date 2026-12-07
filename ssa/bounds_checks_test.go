@@ -143,6 +143,43 @@ func TestSignedIndexUsesUnsignedCompare(t *testing.T) {
 	}
 }
 
+func TestSliceHighBoundIR(t *testing.T) {
+	t.Setenv("GOOS", "windows")
+	t.Setenv("GOARCH", "386")
+	prog := ssatest.NewProgram(t, &ssa.Target{GOOS: "windows", GOARCH: "386"})
+	t.Cleanup(prog.Dispose)
+
+	sliceType := types.NewSlice(types.Typ[types.Byte])
+	for _, kind := range []types.BasicKind{types.Int, types.Uint, types.Uint64} {
+		highType := types.Typ[kind]
+		t.Run(highType.Name(), func(t *testing.T) {
+			params := types.NewTuple(
+				types.NewVar(0, nil, "s", sliceType),
+				types.NewVar(0, nil, "hi", highType),
+			)
+			results := types.NewTuple(types.NewVar(0, nil, "", sliceType))
+			sig := types.NewSignatureType(nil, nil, nil, params, results, false)
+			pkg := prog.NewPackage("bounds", "example.com/bounds/"+highType.Name())
+			fn := pkg.NewFunc("reslice", sig, ssa.GoDecl)
+			b := fn.MakeBody(1)
+			slice, high := fn.Param(0).SetName("slice"), fn.Param(1).SetName("high")
+			b.Return(b.Slice(slice, ssa.Expr{}, high, ssa.Expr{}))
+			b.EndBuild()
+
+			ir := pkg.String()
+			if kind == types.Uint64 {
+				if strings.Contains(ir, "icmp ugt i32") || !strings.Contains(ir, "i64 0, i64 %high, i1 true, i1 false") {
+					t.Fatalf("wide bound must reach the runtime check without truncation:\n%s", ir)
+				}
+				return
+			}
+			if !strings.Contains(ir, "icmp ugt i32 %high,") || !strings.Contains(ir, `Slice" %slice, i32 %high, 1`) {
+				t.Fatalf("native bound must be checked inline and only replace the length field:\n%s", ir)
+			}
+		})
+	}
+}
+
 func TestWideIndexBoundsCheck386(t *testing.T) {
 	t.Setenv("GOOS", "windows")
 	t.Setenv("GOARCH", "386")
@@ -215,6 +252,7 @@ func boundsCheckModeIR(t *testing.T, disable bool) string {
 	b.Index(str, low, nil)
 	b.IndexAddr(slice, low)
 	b.Slice(str, low, high, none)
+	b.Slice(slice, none, high, none)
 	b.Slice(slice, low, high, none)
 	b.Slice(slice, low, high, max)
 	b.Slice(array, none, none, none)

@@ -395,8 +395,7 @@ func (b Builder) Index(x, idx Expr, takeAddr func() (addr Expr, zero bool)) Expr
 func (b Builder) Slice(x, low, high, max Expr) (ret Expr) {
 	dbgInstrf("Slice %v, %v, %v\n", x.impl, low.impl, high.impl)
 	prog := b.Prog
-	// Preserve the original widths before FitIntSize truncates wide indices.
-	// Only signed indices that fit a native int use the smaller string entry.
+	// Check the original widths before FitIntSize can truncate a wide index.
 	nativeIndices := (low.IsNil() || prog.SizeOf(low.Type) <= prog.SizeOf(prog.Int())) &&
 		(high.IsNil() || prog.SizeOf(high.Type) <= prog.SizeOf(prog.Int()))
 	var nCap Expr
@@ -446,6 +445,27 @@ func (b Builder) Slice(x, low, high, max Expr) (ret Expr) {
 	case *types.Slice:
 		nEltSize = SizeOf(prog, prog.Index(x.Type))
 		nCap = b.SliceCap(x)
+		if !prog.disableBoundsChecks && lowIsNil && !high.IsNil() && max.IsNil() && nativeIndices {
+			// s[:high] keeps its data pointer and capacity. A single unsigned
+			// comparison also rejects negative indices, even when len < cap.
+			invalid := llvm.CreateICmp(b.impl, llvm.IntUGT, high.impl, nCap.impl)
+			invalid = b.impl.CreateIntrinsic(prog.Bool().ll, llvm.LookupIntrinsicID("llvm.expect"), []llvm.Value{
+				invalid, prog.BoolVal(false).impl,
+			}, "")
+			blocks := b.Func.MakeBlocks(2)
+			failure, success := blocks[0], blocks[1]
+			b.If(Expr{invalid, prog.Bool()}, failure, success)
+			b.SetBlockEx(failure, AtEnd, false)
+			if b.PanicSite != nil {
+				b.PanicSite(b)
+			}
+			b.Call(b.Pkg.rtFunc("NewSlice2"), b.SliceData(x), nEltSize, nCap, lowArg, highArg,
+				prog.BoolVal(true), prog.BoolVal(highSigned), prog.BoolVal(false))
+			// As for checked indexing, retain a post-call instruction for the return PC.
+			b.Jump(failure)
+			b.ContinueAt(success)
+			return Expr{b.impl.CreateInsertValue(x.impl, high.impl, 1, ""), x.Type}
+		}
 		if high.IsNil() {
 			high = b.SliceLen(x)
 			highArg, highSigned = b.boundsArg(high)
