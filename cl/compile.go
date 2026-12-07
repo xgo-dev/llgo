@@ -2275,6 +2275,13 @@ func (p *context) compileInstrOrValue(b llssa.Builder, iv instrOrValue, asValue 
 		// Only dynamic-length *ssa.MakeSlice uses MakeSliceRounded; constant-length
 		// make([]T, k) lowers to an array Alloc whose capacity equals k.
 		if freshNilAppendAllocation(v) {
+			// Preserve the initialized contents visible to a stepping debugger.
+			if p.prog.Target().OptLevel != optlevel.O0 && !p.options.DebuggerFrames {
+				if src := immediateFreshAppendCopy(v); src != nil {
+					ret = b.MakeSliceRoundedForCopy(t, nLen, p.compileValue(b, src))
+					break
+				}
+			}
 			ret = b.MakeSliceRounded(t, nLen)
 			break
 		}

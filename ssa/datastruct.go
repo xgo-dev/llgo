@@ -575,7 +575,14 @@ func (b Builder) MakeSliceEx(t Type, len, cap Expr, heap bool) (ret Expr) {
 // rounding capacity up to the allocator's size class on the common natural-alignment
 // path while falling back to standard MakeSlice for 64-on-32 lengths, over-aligned
 // elements, or zero-sized elements.
-func (b Builder) MakeSliceRounded(t Type, length Expr) (ret Expr) {
+func (b Builder) MakeSliceRounded(t Type, length Expr) Expr {
+	return b.MakeSliceRoundedForCopy(t, length, Nil)
+}
+
+// MakeSliceRoundedForCopy can omit clearing the prefix that copy will fill.
+// A non-nil source must be the already evaluated slice or string supplied to
+// an unconditional copy into the fresh destination before any other use.
+func (b Builder) MakeSliceRoundedForCopy(t Type, length, src Expr) (ret Expr) {
 	prog := b.Prog
 	telem := prog.Index(t)
 	if prog.SizeOf(length.Type) > prog.SizeOf(prog.Int()) ||
@@ -584,10 +591,13 @@ func (b Builder) MakeSliceRounded(t Type, length Expr) (ret Expr) {
 		return b.makeSlice(t, length, length, true, -1)
 	}
 	length = b.FitIntSize(length)
-	ret = b.InlineCall(b.Pkg.rtFunc("MakeSliceRounded"),
-		length,
-		prog.IntVal(prog.SizeOf(telem), prog.Int()),
-		prog.BoolVal(prog.abi.HasPointers(telem.raw.Type)))
+	size := prog.IntVal(prog.SizeOf(telem), prog.Int())
+	hasPointers := prog.abi.HasPointers(telem.raw.Type)
+	if !src.IsNil() && !hasPointers {
+		ret = b.InlineCall(b.Pkg.rtFunc("MakeSliceRoundedForCopy"), length, size, b.BuiltinCall("len", src))
+	} else {
+		ret = b.InlineCall(b.Pkg.rtFunc("MakeSliceRounded"), length, size, prog.BoolVal(hasPointers))
+	}
 	ret.Type = t
 	return
 }
