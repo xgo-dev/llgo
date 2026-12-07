@@ -22,6 +22,7 @@ for compiler in go "$LLGO"; do
       GODEBUG="${GODEBUG:+$GODEBUG,}cpu.fma=off" "$SDE" -spr -- "$output/test" -test.count=1 -test.run='^TestSIMD(512MixedCarrylessMultiply|X86GuardedAlternatingFMA)$' -test.v | tee "$output/result"
       grep -q 'AVX512=true VPCLMULQDQ=true FMA=false' "$output/result"
       # Sapphire Rapids supports the register transfers and AES with Go queries off.
+      # The disabled AVX and AVX512 guards leave the round and conversion outputs untouched.
       GODEBUG=cpu.all=off LLGO_TEST_MASKED_YMM=1 LLGO_TEST_MASKED_ZMM=1 LLGO_TEST_MASKED_AES=1 "$SDE" -spr -- "$output/test" -test.count=1 \
         -test.run='^TestSIMD(FMVOutlineCallers|256FixedRegisterIndirect|512FixedRegisterCall|512AESRound|X86GuardedRoundAndConvert)$' -test.v
       GODEBUG="${GODEBUG:+$GODEBUG,}cpu.avx512f=off,cpu.sha=off" "$SDE" -spr -- "$output/test" -test.count=1 -test.run='^TestSIMD(512((VBMI2|EitherGuard|IndependentGuards)WideCall|MixedCarrylessMultiply)|X86Guarded(CarrylessMultiply|RotateAndLeadingZeros|Permute|RoundAndConvert))$' -test.v | tee "$output/result"

@@ -87,6 +87,8 @@ func subAdd(x,y,z a.Float64x4) a.Float64x4 {
 	if a.X86.FMA() { return x.MulAddOddSubEven(y,z) }
 	return x
 }
+func unguardedAddSub(x,y,z a.Float32x8) a.Float32x8 { return x.MulAddEvenSubOdd(y,z) }
+func unguardedSubAdd(x,y,z a.Float64x2) a.Float64x2 { return x.MulAddOddSubEven(y,z) }
 func signShuffle(x,y a.Int8x16) a.Int8x16 {
 	if a.X86.AVX() { return x.MulSign(y).PermuteOrZero(y) }
 	return x
@@ -126,7 +128,7 @@ func regular(x,y,z a.Float32x4) a.Float32x4 {
 func unguarded(x,y,z a.Float32x4) a.Float32x4 { return x.MulAdd(y,z) }
 func main(){}
 `)
-	for _, target := range []struct{ os, level string }{{"linux", "v1"}, {"windows", "v1"}, {"windows", "v2"}, {"windows", "v3"}, {"windows", "v4"}} {
+	for _, target := range []struct{ os, level string }{{"linux", "v1"}, {"linux", "v2"}, {"windows", "v1"}, {"windows", "v2"}, {"windows", "v3"}, {"windows", "v4"}} {
 		t.Run(target.os+"/"+target.level, func(t *testing.T) {
 			conf := NewDefaultConf(ModeGen)
 			conf.Goos, conf.Goarch, conf.GOAMD64, conf.GOEXPERIMENT = target.os, "amd64", target.level, "simd"
@@ -177,6 +179,18 @@ func main(){}
 					fallback := simdInstructionAssembly(t, asm, "main.unguarded")
 					if !strings.Contains(fallback, "runtime.SIMDFMA32") || strings.Contains(fallback, "\tvfmadd") {
 						t.Fatalf("unguarded low-baseline Windows FMA lost its fused Go fallback:\n%s", fallback)
+					}
+				} else {
+					// Alternating lane signs still need only one scalar FMA per lane.
+					for _, tc := range []struct {
+						name, libcall string
+						lanes         int
+					}{{"unguardedAddSub", "fmaf", 8}, {"unguardedSubAdd", "fma", 2}} {
+						body, _, _ := strings.Cut(simdInstructionAssembly(t, asm, "main."+tc.name), "\n.Lfunc_end")
+						call := regexp.MustCompile(`(?m)^\s*callq?\s+` + tc.libcall + `(?:@PLT)?$`)
+						if got := len(call.FindAllStringIndex(body, -1)); got != tc.lanes {
+							t.Errorf("%s has %d calls to %s, want %d:\n%s", tc.name, got, tc.libcall, tc.lanes, body)
+						}
 					}
 				}
 				for _, fn := range []string{"main.queryOnly", "main.copyOnly", "main.wideForward", "main.baselineFloat", "main.optionalWord", "main.unguardedWord"} {

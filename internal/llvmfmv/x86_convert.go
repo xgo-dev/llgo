@@ -30,8 +30,11 @@ func x86FloatUnaryInstruction(result llvm.Type, tag string) (op x86GuardedMethod
 	}
 	recv, method, _ := strings.Cut(tag, ".")
 	column, ok := x86CVTTColumn[method]
+	if !ok {
+		return
+	}
 	name := x86CVTT[recv][column]
-	if !ok || name == "" {
+	if name == "" {
 		return
 	}
 	op.intrinsic = "llvm.x86." + name

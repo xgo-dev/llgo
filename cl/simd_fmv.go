@@ -87,8 +87,9 @@ func guardedX86Permute(fn *ssa.Function, op llssa.SIMDOp) bool {
 	return false
 }
 
-// These operations have a directly corresponding packed instruction under the
-// guard declared by archsimd. Keep the Go callable for the baseline lowering.
+// lookupSIMD has already checked the archsimd method signature. For example,
+// Go 1.27 declares wide saturating concatenations only in their grouped form.
+// Keep these calls for the instruction tables in llvmfmv/x86_packed.go and x86_convert.go.
 func guardedX86Packed(fn *ssa.Function, op llssa.SIMDOp) bool {
 	if fn.Signature.Recv() == nil {
 		return false

@@ -272,11 +272,13 @@ The compiler checks the static call closure of the official Go toolchain's
 `archsimd` dependencies now have implementations. Midway reuses these entries
 for its hardware representation and the official software bridge for emulation.
 Go helper bodies retain the toolchain's semantics, including separate multiply
-and add for wasm and fused rounding for native `MulAdd`. Windows/amd64 uses
-software FMA helpers because MinGW's `fma`/`fmaf` can overflow before cancellation.
-The float64 helper follows Go's integer-significand implementation; float32
-retains a residual before conversion to prevent double rounding. Other native
-targets use LLVM's FMA intrinsic.
+and add for wasm and fused rounding for native `MulAdd`. On Windows/amd64,
+the default target uses hardware FMA at `GOAMD64=v3` and `v4`. Lower baselines
+and named targets use software helpers unless an FMA guard selects a hardware
+version. The helpers preserve fused rounding when MinGW's `fma`/`fmaf` would
+overflow before cancellation. The float64 helper follows Go's integer-significand
+implementation. The float32 helper retains a residual before conversion to
+prevent double rounding. Other native targets use LLVM's FMA intrinsic.
 
 Bridge-operation regressions cover exhaustive byte averages, signed and
 unsigned overflow boundaries, modulo rotate counts, widening multiplication,
