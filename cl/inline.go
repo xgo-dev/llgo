@@ -19,7 +19,7 @@ import (
 // the final call-site inlining decision after normal lowering. Like Go's
 // inliner, charge calls whose bodies cannot be imported more than simple ops.
 const (
-	inlineBodyBudget      = 160
+	inlineBodyBudget      = 80
 	inlineMaxBodyBudget   = 512
 	inlinePGOBudget       = 512
 	inlineCallCost        = 57
@@ -138,7 +138,11 @@ func analyzeInlineCost(fn *ssa.Function, costs map[*ssa.Function]inlineCost, act
 					if builtin.Name() == "recover" {
 						return reject
 					}
-				} else {
+				} else if !isCheapLinkedIntrinsic(v.Call.StaticCallee()) {
+					// llgo:link functions spelled as llgo.* are compiler
+					// intrinsics (for example clite.Advance -> llgo.advance),
+					// not real calls; charging 57 for them makes small runtime
+					// helpers such as NewSlice2 look unimportable.
 					callee := analyzeInlineCost(v.Call.StaticCallee(), costs, active)
 					if callee.recursive || callee.limited {
 						result = callee
@@ -171,12 +175,40 @@ func analyzeInlineCost(fn *ssa.Function, costs map[*ssa.Function]inlineCost, act
 	if hasPanic && !hasReturn {
 		// A function whose every path panics is a cold helper (for example
 		// runtime.panicBounds). Keep it out of imported bodies, but make calls
-		// to it cheap for the caller.
+		// to it cheap for the caller. The globals slice is intentionally not
+		// carried: cost == reject.cost keeps this body out of importInlineBody,
+		// so its locality/global checks never apply. If cold bodies ever become
+		// importable, carry globals through and re-run those checks.
 		result = inlineCost{cost: reject.cost, cold: true}
 		return result
 	}
 	result = inlineCost{cost: cost, globals: globals}
 	return result
+}
+
+// isCheapLinkedIntrinsic reports whether fn is an llgo:link function whose
+// target is a compiler intrinsic (llgo.*), rather than a C or runtime call.
+func isCheapLinkedIntrinsic(fn *ssa.Function) bool {
+	if fn == nil {
+		return false
+	}
+	if origin := fn.Origin(); origin != nil {
+		fn = origin
+	}
+	decl, _ := fn.Syntax().(*ast.FuncDecl)
+	if decl == nil {
+		return false
+	}
+	for _, d := range directive.ParseGroup(decl.Doc) {
+		if d.Name != "llgo:link" {
+			continue
+		}
+		fields := strings.Fields(d.Args)
+		if len(fields) != 0 && strings.HasPrefix(fields[len(fields)-1], "llgo.") {
+			return true
+		}
+	}
+	return false
 }
 
 // inlineProhibited checks declaration restrictions shared by the original and
@@ -253,30 +285,36 @@ func ResolveInlineTarget(fn *ssa.Function, patches Patches) *ssa.Function {
 
 // forceRuntimeHelperInline lists the tiny lowering helpers whose imported
 // copies must be inlined even at -Os. Keep this list narrow: alwaysinline
-// duplicates the body at every call site.
+// duplicates the body at every call site. Match package and receiver, not
+// just the function name: a user package may define the same symbol.
 func staticForceInline(fn *ssa.Function) bool {
-	if fn == nil {
+	if fn == nil || fn.Pkg == nil || fn.Pkg.Pkg == nil {
 		return false
 	}
-	switch fn.Name() {
-	case "NewSlice2", "NewSlice3Bounds", "newSliceUnchecked",
-		"tryGrowByReslice":
-		return true
+	switch fn.Pkg.Pkg.Path() {
+	case llssa.PkgRuntime:
+		switch fn.Name() {
+		case "NewSlice2", "NewSlice3Bounds", "newSliceUnchecked":
+			return true
+		}
+	case "bytes":
+		if fn.Name() != "tryGrowByReslice" || fn.Signature.Recv() == nil {
+			return false
+		}
+		named := recvNamedOk(fn.Signature.Recv().Type())
+		return named != nil && named.Obj().Name() == "Buffer"
 	}
 	return false
 }
 
-// pgoFuncName normalizes an SSA function to the <package-base>.<name> form
-// used by internal/pgo.
+// pgoFuncName maps an SSA function to the package-qualified key used by
+// internal/pgo. The key keeps the full package path (stdlib included) and
+// omits the receiver, matching the profile normalizer.
 func pgoFuncName(fn *ssa.Function) string {
 	if fn == nil || fn.Pkg == nil || fn.Pkg.Pkg == nil {
 		return ""
 	}
-	pkg := fn.Pkg.Pkg.Path()
-	if i := strings.LastIndexByte(pkg, '/'); i >= 0 {
-		pkg = pkg[i+1:]
-	}
-	return pkg + "." + fn.Name()
+	return fn.Pkg.Pkg.Path() + "." + fn.Name()
 }
 
 // pgoHot reports whether fn is hot according to the loaded PGO profile.
@@ -317,14 +355,41 @@ func (p *context) forceInlineBody(fn *ssa.Function) bool {
 	return staticForceInline(fn)
 }
 
+// runtimeInlineFunc resolves a lowering helper from the runtime package once
+// per frontend context. The hook fires for every InlineCall site, so walking
+// AllPackages on a miss would add compile-time cost to slice-heavy packages.
+func (p *context) runtimeInlineFunc(name string) *ssa.Function {
+	if p.runtimeInlineFns == nil {
+		p.runtimeInlineFns = make(map[string]*ssa.Function)
+		rt := p.goProg.ImportedPackage(llssa.PkgRuntime)
+		if rt == nil {
+			for _, pkg := range p.goProg.AllPackages() {
+				if pkg.Pkg != nil && pkg.Pkg.Path() == llssa.PkgRuntime {
+					rt = pkg
+					break
+				}
+			}
+		}
+		p.runtimeInlinePkg = rt
+	}
+	if fn, ok := p.runtimeInlineFns[name]; ok {
+		return fn
+	}
+	var fn *ssa.Function
+	if p.runtimeInlinePkg != nil {
+		fn, _ = p.runtimeInlinePkg.Members[name].(*ssa.Function)
+	}
+	p.runtimeInlineFns[name] = fn
+	return fn
+}
+
 // tryImportRuntimeInlineBody is the lowering-time bridge for runtime helpers
 // that are introduced by LLGo itself (slice, make, append, ...) rather than by
 // a Go SSA call. The frontend already has the helper's Go SSA available as a
 // dependency; reuse the same eligibility and cost policy as an ordinary
 // cross-package call.
 func (p *context) tryImportRuntimeInlineBody(name string) {
-	if disableInline || p.options.DisableInlineBodyImports || p.inlineFacts == nil ||
-		p.prog.Target().OptLevel == optlevel.O0 || p.goProg == nil {
+	if !p.inlineBodiesEnabled() || p.goProg == nil {
 		return
 	}
 	base := name
@@ -332,7 +397,7 @@ func (p *context) tryImportRuntimeInlineBody(name string) {
 		base = base[i+1:]
 	}
 	if p.options.PGO != nil {
-		if !p.options.PGO.Hot("runtime." + base) {
+		if !p.options.PGO.Hot(llssa.PkgRuntime + "." + base) {
 			return
 		}
 	} else {
@@ -342,32 +407,25 @@ func (p *context) tryImportRuntimeInlineBody(name string) {
 			return
 		}
 	}
-	rt := p.goProg.ImportedPackage(llssa.PkgRuntime)
-	if rt == nil {
-		for _, pkg := range p.goProg.AllPackages() {
-			if pkg.Pkg != nil && pkg.Pkg.Path() == llssa.PkgRuntime {
-				rt = pkg
-				break
-			}
-		}
-	}
-	if rt == nil {
-		return
-	}
-	fn, _ := rt.Members[base].(*ssa.Function)
-	if fn == nil {
+	fn := p.runtimeInlineFunc(base)
+	if fn == nil || p.inlineChecked[fn] {
 		return
 	}
 	p.importInlineBody(fn)
+}
+
+// inlineBodiesEnabled is the common guard for frontend inline-body imports.
+func (p *context) inlineBodiesEnabled() bool {
+	return !disableInline && !p.options.DisableInlineBodyImports && p.inlineFacts != nil &&
+		p.prog.Target().OptLevel != optlevel.O0 &&
+		!p.options.DebuggerFrames && !p.options.ShadowStack
 }
 
 // importInlineBody supplies an optimization-only definition for a direct
 // cross-package call. The defining package remains the owner of the real
 // function entry, including when its address escapes or LLVM declines to inline.
 func (p *context) importInlineBody(original *ssa.Function) {
-	if disableInline || p.options.DisableInlineBodyImports ||
-		p.prog.Target().OptLevel == optlevel.O0 || p.inlineFacts == nil ||
-		p.options.DebuggerFrames || p.options.ShadowStack ||
+	if !p.inlineBodiesEnabled() ||
 		p.inlineCost >= inlineModuleBudget || original.Pkg == nil || original.Pkg == p.goPkg ||
 		llssa.PathOf(original.Pkg.Pkg) == p.pkg.Path() {
 		return
@@ -392,7 +450,7 @@ func (p *context) importInlineBody(original *ssa.Function) {
 	force := p.forceInlineBody(fn)
 	budget := inlineBodyBudget
 	moduleBudget := inlineModuleBudget
-	if force {
+	if force && p.options.PGO != nil {
 		budget = inlinePGOBudget
 	}
 	if p.options.PGO != nil {
@@ -458,8 +516,8 @@ func (p *context) importInlineBody(original *ssa.Function) {
 		entry, _, _ := p.compileFuncDecl(p.pkg, fn)
 		p.state = state
 		p.pkg.Module().NamedFunction(entry.Name()).SetLinkage(llvm.AvailableExternallyLinkage)
-		if force {
-			entry.AddAlwaysInlineAttr()
+		if force && entry != nil {
+			entry.Inline(llssa.AlwaysInline)
 		}
 	})
 }

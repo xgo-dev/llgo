@@ -6,6 +6,7 @@ package cl
 import (
 	"go/types"
 
+	"github.com/xgo-dev/llgo/internal/pgo"
 	"golang.org/x/tools/go/ssa"
 )
 
@@ -22,6 +23,17 @@ type FrontendFacts struct {
 // which materializes eligible dependency bodies before backend workers start.
 func FrontendInlinePolicy() (bodyBudget, moduleBudget, depth int) {
 	return inlineBodyBudget, inlineModuleBudget, inlineImportDepth
+}
+
+// FrontendInlineBudget is the body budget the coordinator uses when
+// materializing dependency bodies. PGO builds need the larger hot budget so a
+// profile-hot function above the ordinary 80-unit ceiling is still available
+// after a frontend-cache warm start.
+func FrontendInlineBudget(profile *pgo.Profile) int {
+	if profile != nil {
+		return inlinePGOBudget
+	}
+	return inlineBodyBudget
 }
 
 // MaterializeFrontendMethods restores runtime method requirements before

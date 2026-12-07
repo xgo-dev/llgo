@@ -39,8 +39,8 @@ func TestLoadHotFunctions(t *testing.T) {
 func TestNormalize(t *testing.T) {
 	for in, want := range map[string]string{
 		"bytes.(*Buffer).WriteByte":                                  "bytes.WriteByte",
-		"encoding/xml.(*Decoder).text":                               "xml.text",
-		"github.com/xgo-dev/llgo/runtime/internal/runtime.NewSlice2": "runtime.NewSlice2",
+		"encoding/xml.(*Decoder).text":                               "encoding/xml.text",
+		"github.com/xgo-dev/llgo/runtime/internal/runtime.NewSlice2": "github.com/xgo-dev/llgo/runtime/internal/runtime.NewSlice2",
 		"main.main":         "main.main",
 		"":                  "",
 		"funcwith[noslash]": "",

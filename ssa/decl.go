@@ -778,16 +778,6 @@ func (p Function) NewBuilder() Builder {
 	return ret
 }
 
-// AddAlwaysInlineAttr marks the function definition with LLVM's
-// alwaysinline attribute. The frontend uses this for a small set of imported
-// hot helpers whose bodies must also be inlined at -Os.
-func (f Function) AddAlwaysInlineAttr() {
-	if f == nil || f.impl.C == nil {
-		return
-	}
-	f.impl.AddFunctionAttr(f.Prog.ctx.CreateEnumAttribute(llvm.AttributeKindID("alwaysinline"), 0))
-}
-
 // HasBody reports whether the function has a body.
 func (p Function) HasBody() bool {
 	return len(p.blks) > 0

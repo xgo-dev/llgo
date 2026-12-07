@@ -227,19 +227,22 @@ type context struct {
 	inlineChecked        map[*ssa.Function]bool
 	inlineImports        map[*ssa.Function]int
 	inlineCost           int
-	debugDIVars          map[*types.Var]llssa.DIVar
-	debugAllocVars       map[*ssa.Alloc]*types.Var
-	debugAllocObjects    map[*types.Var]bool
-	debugStableParams    map[*types.Var]debugStableParam
-	runtimeCallerFuncs   map[*ssa.Function]bool
-	panicSiteFuncs       map[*ssa.Function]bool
-	gcRoots              map[ssa.Value][]llssa.Expr
-	gcClosureRoot        llssa.Expr
-	safepointEntry       bool
-	safepoints           map[ssa.Instruction]struct{}
-	pcLineSeq            uint64
-	pcLineIDs            map[pcLinePosition]uint64
-	panicSitePos         token.Pos
+
+	runtimeInlinePkg   *ssa.Package
+	runtimeInlineFns   map[string]*ssa.Function
+	debugDIVars        map[*types.Var]llssa.DIVar
+	debugAllocVars     map[*ssa.Alloc]*types.Var
+	debugAllocObjects  map[*types.Var]bool
+	debugStableParams  map[*types.Var]debugStableParam
+	runtimeCallerFuncs map[*ssa.Function]bool
+	panicSiteFuncs     map[*ssa.Function]bool
+	gcRoots            map[ssa.Value][]llssa.Expr
+	gcClosureRoot      llssa.Expr
+	safepointEntry     bool
+	safepoints         map[ssa.Instruction]struct{}
+	pcLineSeq          uint64
+	pcLineIDs          map[pcLinePosition]uint64
+	panicSitePos       token.Pos
 	// The runtime PC-line table stores file and line, but not column. Keep the
 	// last emitted position within one SSA basic block so repeated checks for a
 	// single source line can share an anchor.
@@ -1073,8 +1076,11 @@ func (p *context) compileFuncDecl(pkg llssa.Package, f *ssa.Function) (llssa.Fun
 			}
 			p.panicSitePos = token.NoPos
 			b.EndBuild()
-			if p.forceInlineBody(f) {
-				fn.AddAlwaysInlineAttr()
+			if p.forceInlineBody(f) &&
+				!disableInline && !noInlineDirective && !runtimeStackNoInline && !pcLineNoInline && !usesRecover &&
+				p.prog.Target().OptLevel != optlevel.O0 &&
+				!p.options.DebuggerFrames && !p.options.ShadowStack {
+				fn.Inline(llssa.AlwaysInline)
 			}
 		})
 	}

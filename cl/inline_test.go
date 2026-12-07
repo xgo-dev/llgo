@@ -570,12 +570,47 @@ func Use(s []byte, i, j int) []byte { return dep.TwoBounds(s, i, j) }
 	if got := facts.info(dep.Func("fail")); !got.cold {
 		t.Fatalf("panic-only fail: cold=false cost=%d", got.cost)
 	}
-	for _, name := range []string{"TwoBounds", "TwoPanics"} {
-		if got := facts.cost(dep.Func(name)); got > inlineBodyBudget {
-			t.Fatalf("%s: cost=%d, want <= %d", name, got, inlineBodyBudget)
+	// Pin the cold-call accounting: two panic-only calls cost 1 each, not 57.
+	for name, want := range map[string]int{"TwoBounds": 13, "TwoPanics": 11} {
+		if got := facts.cost(dep.Func(name)); got != want {
+			t.Fatalf("%s: cost=%d, want %d (budget %d)", name, got, want, inlineBodyBudget)
 		}
 	}
 	if got := facts.info(dep.Func("Mixed")); got.cold {
 		t.Fatal("panic branch with a normal return marked cold")
+	}
+}
+
+// The lowering hook must actually resolve and queue an import for a runtime
+// helper; a silent early return here would make the whole feature a no-op.
+func TestTryImportRuntimeInlineBody(t *testing.T) {
+	dep, root := buildCallerFrameSSAProgram(t, llssa.PkgRuntime, `package runtime
+func NewSlice2(x int) int { return x + 1 }
+`, "example.com/root", `package root
+func NewSlice2(x int) int { return x + 2 }
+func Use(x int) int { return NewSlice2(x) }
+`)
+	prog := newLLSSAProgForTarget(t, &llssa.Target{GOOS: "linux", GOARCH: "amd64"})
+	defer prog.Dispose()
+	pkg := prog.NewPackage("root", "example.com/root")
+	defer pkg.Module().Dispose()
+	ctx := &context{
+		prog: prog, pkg: pkg, goPkg: root, goTyps: root.Pkg, goProg: root.Prog,
+		inlineFacts: newInlineFacts(),
+		loaded:      map[*types.Package]*pkgInfo{dep.Pkg: {kind: PkgNormal}},
+	}
+	runtimeFn := dep.Func("NewSlice2")
+	if runtimeFn == nil || !staticForceInline(runtimeFn) {
+		t.Fatal("runtime.NewSlice2 must be in the static hot list")
+	}
+	if localFn := root.Func("NewSlice2"); localFn == nil || staticForceInline(localFn) {
+		t.Fatal("a user package function named NewSlice2 must not be forced")
+	}
+	// The runtime package is normally resolved through goProg; pre-seed the
+	// memoized lookup so the test does not need a full runtime SSA program.
+	ctx.runtimeInlineFns = map[string]*gossa.Function{"NewSlice2": runtimeFn}
+	ctx.tryImportRuntimeInlineBody(llssa.PkgRuntime + ".NewSlice2")
+	if len(ctx.inits) != 1 {
+		t.Fatalf("runtime.NewSlice2 import queued %d bodies, want 1", len(ctx.inits))
 	}
 }

@@ -332,9 +332,6 @@ func normalize(name string) string {
 	if i := strings.Index(prefix, ".("); i >= 0 {
 		prefix = prefix[:i]
 	}
-	if i := strings.LastIndexByte(prefix, '/'); i >= 0 {
-		prefix = prefix[i+1:]
-	}
 	prefix = strings.Trim(prefix, "()")
 	if prefix == "" {
 		return fn

@@ -15,9 +15,16 @@ No new directive is introduced. `//go:noinline` prevents import and marks both
 the defining function and importing declarations with LLVM `noinline`, including
 when LTO later makes the definition visible. Functions and methods remain
 defined in their original package for function values and calls that LLVM does
-not inline. Importing a body does not force inlining; LLVM applies its normal
-optimization-level, target and call-site cost policy.
+not inline. Importing a body does not force inlining by default: LLVM applies
+its normal optimization-level, target and call-site cost policy.
 Cross-package inlining therefore does not require LTO.
+
+Two explicit exceptions apply to a narrow set of lowering helpers and to
+profile-hot functions: their imported copy carries LLVM `alwaysinline`, so
+`-Os` and `-Oz` builds inline them as well. These attributes are skipped when
+the caller disables inlining (`-O0`, `-O0`-equivalent frontend options,
+`debugger-frames`, shadow stack, `//go:noinline`, runtime stack/PC-line
+barriers, or recover). `-pgo` can extend the hot set; see below.
 
 With Full LTO, the frontend skips optimization-body imports and leaves
 cross-package inlining to the final linker, which sees the defining packages'
@@ -44,7 +51,10 @@ linkers retain their existing behavior.
 ## Candidate and import limits
 
 The initial frontend policy uses a budget of 80 SSA cost units per body,
-charging a non-importable call an additional 57 units. A call to another
+charging a non-importable call an additional 57 units. A panic-only callee is a
+cold call and costs 1 unit, so bounds-check helpers are not rejected because of
+their panic branches. The budget is 512 for profile-hot (`-pgo`) bodies, and the
+module budget is 4096 in that mode. A call to another
 candidate includes its body cost. These are frontend costs, not source-line or
 LLVM instruction counts, and are deliberately separate from LLVM's inliner.
 Each candidate's decision is cached once per compilation. Nested depth and
@@ -57,7 +67,9 @@ Value and pointer receiver methods use the same budget and lowering as ordinary
 functions. The policy excludes loops, recursion, synthetic method wrappers,
 generic declarations and instances, closure environments, goroutines,
 defer/recover, and functions with pragmas that depend on retaining their call
-frame. Functions that need runtime caller frames or access package-owned
+frame. A function with a `panic` on a branch is no longer excluded: the branch is
+costed as cold, and if such a caller is inlined the panic traceback loses the
+callee frame. Panic-only functions remain unimported but their calls are cheap. Functions that need runtime caller frames or access package-owned
 locality storage are also excluded. Missing bodies remain ordinary calls.
 Declaration-only packages (`LLGoPackage = "decl"`) are excluded even when their
 source contains a body: the build driver does not emit that body, and the real
@@ -70,6 +82,19 @@ Methods are resolved among the receiver's declared methods in the replacement
 SSA package and must also match the mapped receiver type, including pointer
 versus value receivers. Missing or incompatible replacement methods remain
 ordinary calls; their original bodies are never used as a fallback.
+
+## Profile-guided hot inlining
+
+`-pgo=<path>` loads a pprof CPU profile (gzip or protobuf), `-pgo=auto` uses
+`default.pgo` in the invocation directory, and `-pgo=off` disables it. The
+profile is parsed into package-qualified function hotness (`<package-path>.<func>`,
+receiver omitted); functions above 1% of total samples are hot. Hot functions
+with at most 400 SSA instructions are imported with a larger budget and marked
+`alwaysinline`; larger hot functions such as `encoding/xml.(*Decoder).text` are
+left alone. The profile digest is part of the package fingerprint, so changing
+the profile invalidates cached packages. Without `-pgo`, the narrow static hot
+list for `NewSlice2`/`NewSlice3Bounds`/`newSliceUnchecked`/`bytes.(*Buffer).tryGrowByReslice`
+remains in effect.
 
 ## LLVM representation
 

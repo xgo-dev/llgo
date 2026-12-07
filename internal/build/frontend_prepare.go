@@ -12,6 +12,8 @@ import (
 	"github.com/xgo-dev/llgo/cl"
 	"github.com/xgo-dev/llgo/internal/frontcache"
 	"github.com/xgo-dev/llgo/internal/goescape"
+	"github.com/xgo-dev/llgo/internal/optlevel"
+	llssa "github.com/xgo-dev/llgo/ssa"
 	"golang.org/x/tools/go/ssa"
 	"golang.org/x/tools/go/ssa/ssautil"
 )
@@ -167,6 +169,41 @@ func (f *frontendCache) bindFunctions() {
 	}
 }
 
+// selectLoweringHelperBodies materializes the runtime helpers that are
+// introduced by LLGo lowering rather than by a Go SSA call. importBodies
+// normally follows only CallInstructions, so a warm frontend cache would
+// otherwise hand the lowering hook declaration-only functions.
+func (f *frontendCache) selectLoweringHelperBodies(selected map[*ssa.Package]bool) {
+	if f.ctx.frontendOptions.DisableInlineBodyImports || f.ctx.buildConf.OptLevel == optlevel.O0 {
+		return
+	}
+	rt := f.ctx.progSSA.ImportedPackage(llssa.PkgRuntime)
+	if rt == nil {
+		return
+	}
+	selectFn := func(fn *ssa.Function) {
+		if fn == nil || fn.Pkg == nil {
+			return
+		}
+		owner := f.owners[fn.Pkg]
+		if owner != nil && owner.CacheHit && !f.built[fn.Pkg] {
+			f.source(owner, selected)
+		}
+	}
+	for _, name := range []string{"NewSlice2", "NewSlice3Bounds", "newSliceUnchecked"} {
+		fn, _ := rt.Members[name].(*ssa.Function)
+		selectFn(fn)
+	}
+	if pgo := f.ctx.frontendOptions.PGO; pgo != nil {
+		for name, obj := range rt.Members {
+			fn, _ := obj.(*ssa.Function)
+			if fn != nil && pgo.Hot(llssa.PkgRuntime+"."+name) {
+				selectFn(fn)
+			}
+		}
+	}
+}
+
 // importBodies preserves the ordinary inliner's decisions. Source packages
 // which actually lower code may import an eligible dependency body; cached
 // packages that only contribute declarations do not request optimization bodies.
@@ -174,7 +211,8 @@ func (f *frontendCache) importBodies() error {
 	if f.ctx.frontendOptions.DisableInlineBodyImports {
 		return nil
 	}
-	bodyBudget, _, depth := cl.FrontendInlinePolicy()
+	_, _, depth := cl.FrontendInlinePolicy()
+	bodyBudget := cl.FrontendInlineBudget(f.ctx.frontendOptions.PGO)
 	// Resolving a target depends on declarations, not materialized bodies.
 	// Keep these results across rounds without caching depth-dependent visits.
 	targets := make(map[*ssa.Function]*ssa.Function)
@@ -224,6 +262,7 @@ func (f *frontendCache) importBodies() error {
 				visit(fn, 0, selected)
 			}
 		}
+		f.selectLoweringHelperBodies(selected)
 		if len(selected) == 0 {
 			return nil
 		}
