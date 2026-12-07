@@ -118,12 +118,13 @@ require one package, retain its executable in the invocation directory (or
 the explicit `-o` path), and resolve output directories from the invocation
 directory.
 
-Allocation profiles contain cumulative size-class counts, rather than gc's
-sampled allocation stacks or precise live-heap accounting. LLGo counts every
-allocation and defaults `runtime.MemProfileRate` to 1 so pprof does not rescale
-these counts as probabilistic samples. `-memprofilerate=1` is supported; other
-rates fail explicitly. CPU samples come from LLGo's native sampler. Executable
-acceptance tests validate both file formats with Go's pprof reader.
+Heap profiling samples allocation stacks at a default mean interval of 512 KiB
+on supported targets. `-memprofilerate=1` records every allocation and other
+explicit command-line rates fail. Targets without stack profiling report exact
+cumulative size-class counts at rate 1. LLGo currently records allocation totals.
+The in-use fields in pprof show those totals because the profile does not track
+frees. CPU samples come from LLGo's native sampler. Executable acceptance tests
+validate both file formats with Go's pprof reader.
 
 `-artifacts` retains `testing.ArtifactDir` output. Its default output directory
 is the invocation directory; relative `-outputdir` paths are resolved there

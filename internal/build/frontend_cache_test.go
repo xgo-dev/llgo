@@ -121,3 +121,56 @@ func TestFrontendExportsMethodsCallerRecoverAndGenericBodies(t *testing.T) {
 		}
 	}
 }
+
+func TestFrontendCachePreservesMemoryProfileSelection(t *testing.T) {
+	t.Setenv(llgoBuildCache, "1")
+	t.Setenv(llgoEscapeCache, "1")
+	cache := t.TempDir()
+	oldCacheRoot := cacheRootFunc
+	cacheRootFunc = func() string { return cache }
+	t.Cleanup(func() { cacheRootFunc = oldCacheRoot })
+
+	dir := t.TempDir()
+	for path, contents := range map[string]string{
+		"go.mod":       "module example.com/profile-cache\n\ngo 1.23\n",
+		"heap/heap.go": "package heap\nimport \"runtime\"\nfunc Read() { runtime.MemProfile(nil, false) }",
+		"plain/main.go": `package main
+import "runtime"
+func main() { println(runtime.MemProfileRate) }
+`,
+		"profiled/main.go": `package main
+import ("example.com/profile-cache/heap"; "runtime")
+func main() { heap.Read(); println(runtime.MemProfileRate) }
+`,
+	} {
+		filename := filepath.Join(dir, path)
+		if err := os.MkdirAll(filepath.Dir(filename), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filename, []byte(contents), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	for _, tc := range []struct {
+		pkg, rate string
+	}{
+		{"./plain", "1"},
+		{"./profiled", "524288"},
+		{"./profiled", "524288"},
+		{"./plain", "1"},
+	} {
+		cfg := NewDefaultConf(ModeBuild)
+		cfg.OutFile = filepath.Join(t.TempDir(), "probe")
+		if runtime.GOOS == "windows" {
+			cfg.OutFile += ".exe"
+		}
+		if _, err := Build(Invocation{Args: []string{tc.pkg}, Dir: dir, Config: cfg}); err != nil {
+			t.Fatalf("build %s: %v", tc.pkg, err)
+		}
+		out, err := exec.Command(cfg.OutFile).CombinedOutput()
+		if err != nil || strings.TrimSpace(string(out)) != tc.rate {
+			t.Fatalf("%s: expected sampling rate %s, got %q (%v)", tc.pkg, tc.rate, out, err)
+		}
+	}
+}

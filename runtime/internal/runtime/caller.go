@@ -153,6 +153,13 @@ func updateCurrentFrame(entry uintptr, name, file string, line int, metadata cal
 	if store == nil {
 		return
 	}
+	if n := len(store.stack); n != 0 {
+		top := &store.stack[n-1]
+		if top.Entry == entry && top.Line == line && top.File == file &&
+			top.Function == name && top.callerLocationMetadata == metadata {
+			return
+		}
+	}
 	var update unsafe.Pointer
 	if wasmDebuggerEnabled {
 		update = beginWasmCallerUpdate()

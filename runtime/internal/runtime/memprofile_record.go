@@ -25,7 +25,7 @@ func MemProfileResume(previous uintptr) {
 	currentMemProfileState().remaining = previous
 }
 
-// recordMemProfileSample is deliberately small enough to inline into AllocZ/U.
+// recordMemProfileSample is deliberately inlined into recordMemProfileAlloc.
 // The usual enabled path does one rate load, one thread-state lookup, and
 // one countdown update. Random threshold generation and stack capture stay on
 // the sampled slow path.

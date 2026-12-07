@@ -2,7 +2,11 @@
 
 package runtime
 
-import _ "unsafe"
+import (
+	_ "unsafe"
+
+	llrt "github.com/xgo-dev/llgo/runtime/internal/runtime"
+)
 
 type pprofMemProfileRecord struct {
 	ObjectSize                int64
@@ -12,7 +16,9 @@ type pprofMemProfileRecord struct {
 
 //go:linkname pprof_memProfileInternal runtime.pprof_memProfileInternal
 func pprof_memProfileInternal(p []pprofMemProfileRecord, inuseZero bool) (n int, ok bool) {
-	n, _ = MemProfile(nil, inuseZero)
+	previous := llrt.MemProfilePause()
+	defer llrt.MemProfileResume(previous)
+	n, _ = memProfile(nil, inuseZero)
 	if len(p) < n {
 		return n, false
 	}
@@ -21,7 +27,7 @@ func pprof_memProfileInternal(p []pprofMemProfileRecord, inuseZero bool) (n int,
 	}
 	records := make([]MemProfileRecord, n+n/4+16)
 	for attempt := 0; attempt < 4; attempt++ {
-		n, ok = MemProfile(records, inuseZero)
+		n, ok = memProfile(records, inuseZero)
 		if ok {
 			break
 		}

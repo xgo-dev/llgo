@@ -211,19 +211,67 @@ import (
 )
 func UseAlloc() *[64]byte { return dep.Alloc() }
 func Plain() int { return dep.Plain() }
+func Invoke(x interface{ Value() int }) int { return x.Value() }
+func WrapInvoke(x interface{ Value() int }) int { return Invoke(x) }
+func InvokeFunc(f func() int) int { return f() }
 func Report(records []runtime.MemProfileRecord) { runtime.MemProfile(records, false) }
 `)
-	tracking := NewCallerTracking()
-	tracking.SetMemoryProfileAttribution(true)
-	tracking.Precompute([]*gossa.Package{dep, root})
-	if !runtimeCallerFuncSet(tracking, dep)[dep.Func("Alloc")] {
-		t.Fatal("cross-package allocation leaf was not pinned")
+	for _, tc := range []struct {
+		name       string
+		precompute bool
+		configured bool
+		enabled    bool
+	}{
+		{"precomputed", true, true, true},
+		{"lazy", false, true, true},
+		{"detected in another package", false, false, true},
+		{"disabled", false, true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tracking := NewCallerTracking()
+			if tc.configured {
+				tracking.SetMemoryProfileAttribution(tc.enabled)
+			}
+			if tc.precompute {
+				tracking.Precompute([]*gossa.Package{dep, root})
+			}
+			depFrames := runtimeCallerFuncSet(tracking, dep)
+			rootFrames := runtimeCallerFuncSet(tracking, root)
+			if depFrames[dep.Func("Alloc")] != tc.enabled || rootFrames[root.Func("UseAlloc")] != tc.enabled {
+				t.Fatal("incorrect allocation frame retention across packages")
+			}
+			for _, name := range []string{"Plain", "Invoke", "WrapInvoke", "InvokeFunc"} {
+				if rootFrames[root.Func(name)] {
+					t.Errorf("unrelated frame %s was pinned", name)
+				}
+			}
+		})
 	}
-	if !runtimeCallerFuncSet(tracking, root)[root.Func("UseAlloc")] {
-		t.Fatal("cross-package allocation wrapper was not pinned")
-	}
-	if runtimeCallerFuncSet(tracking, dep)[dep.Func("Plain")] || runtimeCallerFuncSet(tracking, root)[root.Func("Plain")] {
-		t.Fatal("unrelated cross-package path was pinned")
+}
+
+func TestMemoryProfileConvertMayAllocate(t *testing.T) {
+	stringType := types.Typ[types.String]
+	bytesType := types.NewSlice(types.Typ[types.Byte])
+	runesType := types.NewSlice(types.Typ[types.Rune])
+	intsType := types.NewSlice(types.Typ[types.Int])
+	for _, tc := range []struct {
+		from, to types.Type
+		want     bool
+	}{
+		{types.Typ[types.Int], stringType, true},
+		{bytesType, stringType, true},
+		{runesType, stringType, true},
+		{intsType, stringType, false},
+		{stringType, bytesType, true},
+		{stringType, runesType, true},
+		{stringType, intsType, false},
+		{stringType, stringType, false},
+		{types.Typ[types.Float32], stringType, false},
+		{types.Typ[types.Int], types.Typ[types.Int64], false},
+	} {
+		if got := memoryProfileConvertMayAllocate(tc.from, tc.to); got != tc.want {
+			t.Errorf("%v to %v may allocate = %t, want %t", tc.from, tc.to, got, tc.want)
+		}
 	}
 }
 

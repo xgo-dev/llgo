@@ -1049,11 +1049,7 @@ func callerTrackingFuncSetsForPackage(c *CallerTracking, pkg *ssa.Package) calle
 	}
 	base := runtimeCallerBaseSet(c, pkg)
 	funcs, trackable := collectRuntimeCallerFunctions(pkg)
-	var profileFrames map[*ssa.Function]bool
-	if _, consumer := packageReadsMemProfile(trackable); consumer {
-		profileFrames = memoryProfileAllocationFrames(trackable)
-	}
-	sets := computeRuntimeCallerFuncSets(c.recoverAnalysis(), pkg, funcs, base, trackable, profileFrames, func(dep *ssa.Package) map[*ssa.Function]bool {
+	sets := computeRuntimeCallerFuncSets(c.recoverAnalysis(), pkg, funcs, base, trackable, c.lazyMemoryProfileFrames(pkg.Prog), func(dep *ssa.Package) map[*ssa.Function]bool {
 		return runtimeCallerBaseSet(c, dep)
 	})
 	c.extended[pkg] = sets
@@ -1119,43 +1115,42 @@ func computeRuntimeCallerFuncSets(recover *recoverFacts, pkg *ssa.Package, funcs
 	return callerTrackingFuncSets{frames: frames, recoverPanicSites: recoverPanicSites}
 }
 
-// memoryProfileAllocationFrames returns allocation-bearing functions and
-// their static callers. Calls whose implementation is outside the analyzed
-// function set are conservatively allocation-bearing: the external callee may
-// use AllocZ/U, and the local wrapper is part of the exposed profile stack.
+// memoryProfileAllocationFrames retains known allocation sites and their
+// static callers. Unknown calls can still appear in a sample, but they do not
+// make every caller in the program require a separate physical frame.
 func memoryProfileAllocationFrames(funcs map[*ssa.Function]bool) map[*ssa.Function]bool {
 	frames := make(map[*ssa.Function]bool)
+	callers := make(map[*ssa.Function][]*ssa.Function)
+	var pending []*ssa.Function
 	for fn := range funcs {
 		for _, block := range fn.Blocks {
 			for _, instr := range block.Instrs {
-				if memoryProfileInstructionMayAllocate(instr, funcs) {
+				if !frames[fn] && memoryProfileInstructionMayAllocate(instr) {
 					frames[fn] = true
-					break
+					pending = append(pending, fn)
 				}
-			}
-			if frames[fn] {
-				break
+				if call, ok := instr.(*ssa.Call); ok {
+					if callee := call.Common().StaticCallee(); funcs[callee] {
+						callers[callee] = append(callers[callee], fn)
+					}
+				}
 			}
 		}
 	}
-	for changed := true; changed; {
-		changed = false
-		for fn := range funcs {
-			if frames[fn] {
-				continue
+	for len(pending) != 0 {
+		fn := pending[len(pending)-1]
+		pending = pending[:len(pending)-1]
+		for _, caller := range callers[fn] {
+			if !frames[caller] {
+				frames[caller] = true
+				pending = append(pending, caller)
 			}
-			forEachCall(fn, func(call *ssa.CallCommon) {
-				if callee := call.StaticCallee(); callee != nil && frames[callee] {
-					frames[fn] = true
-					changed = true
-				}
-			})
 		}
 	}
 	return frames
 }
 
-func memoryProfileInstructionMayAllocate(instr ssa.Instruction, funcs map[*ssa.Function]bool) bool {
+func memoryProfileInstructionMayAllocate(instr ssa.Instruction) bool {
 	switch instr := instr.(type) {
 	case *ssa.Alloc:
 		return instr.Heap
@@ -1168,16 +1163,11 @@ func memoryProfileInstructionMayAllocate(instr ssa.Instruction, funcs map[*ssa.F
 		return memoryProfileConvertMayAllocate(instr.X.Type(), instr.Type())
 	case *ssa.MultiConvert:
 		// A type-parameter conversion can select an allocating string/slice
-		// conversion after instantiation. Keep it conservative until its type
-		// set is lowered to concrete alternatives here.
+		// conversion after instantiation.
 		return true
-	case ssa.CallInstruction:
-		call := instr.Common()
-		if builtin, ok := call.Value.(*ssa.Builtin); ok {
-			return builtin.Name() == "append"
-		}
-		callee := call.StaticCallee()
-		return callee == nil || !funcs[callee]
+	case *ssa.Call:
+		builtin, ok := instr.Common().Value.(*ssa.Builtin)
+		return ok && builtin.Name() == "append"
 	}
 	return false
 }
@@ -1479,12 +1469,8 @@ func (c *CallerTracking) Precompute(pkgs []*ssa.Package) {
 		analyses[i] = analyzeCallerTrackingPackage(pkgs[i], methods[pkgs[i]])
 		base[i] = analyses[i].base
 	}
-	profileEnabled := c.memoryProfileAttribution
-	if !c.memoryProfileConfigured {
-		profileEnabled = MemProfileConsumer(pkgs, false) != ""
-	}
 	var profileFrames map[*ssa.Function]bool
-	if profileEnabled {
+	if c.memoryProfileEnabled(pkgs) {
 		allTrackable := make(map[*ssa.Function]bool)
 		for i := range analyses {
 			for fn := range analyses[i].trackable {
@@ -1578,6 +1564,33 @@ func callerTrackingRuntimeTypes(pkgs []*ssa.Package, extra ...types.Type) map[*s
 		result[pkg] = byPackage[pkg.Pkg]
 	}
 	return result
+}
+
+func (c *CallerTracking) memoryProfileEnabled(pkgs []*ssa.Package) bool {
+	if c.memoryProfileConfigured {
+		return c.memoryProfileAttribution
+	}
+	return MemProfileConsumer(pkgs, false) != ""
+}
+
+func (c *CallerTracking) lazyMemoryProfileFrames(prog *ssa.Program) map[*ssa.Function]bool {
+	if prog == nil || (c.memoryProfileConfigured && !c.memoryProfileAttribution) {
+		return nil
+	}
+	pkgs := prog.AllPackages()
+	if !c.memoryProfileEnabled(pkgs) {
+		return nil
+	}
+	runtimeTypes := callerTrackingRuntimeTypes(pkgs)
+	methods := callerTrackingMethods(pkgs, runtimeTypes)
+	trackable := make(map[*ssa.Function]bool)
+	for _, pkg := range pkgs {
+		_, functions := collectRuntimeCallerFunctionsWithMethods(pkg, methods[pkg])
+		for fn := range functions {
+			trackable[fn] = true
+		}
+	}
+	return memoryProfileAllocationFrames(trackable)
 }
 
 func uniqueCallerTrackingPackages(pkgs []*ssa.Package) []*ssa.Package {
@@ -1745,6 +1758,12 @@ func MemProfileConsumer(pkgs []*ssa.Package, ignoreImplicitTestProfile bool) str
 	return ""
 }
 
+// These are runtime entry points in the allocator and public runtime packages.
+const (
+	memProfileSampleRuntimeFunc  = "recordMemProfileSample"
+	memProfileInstallRuntimeFunc = "installMemProfileHooks"
+)
+
 func (p *context) omitMemProfileProviderCall(fn *ssa.Function) bool {
 	if p.prog.MemoryProfilingEnabled() || p.pkg == nil || fn == nil {
 		return false
@@ -1752,9 +1771,9 @@ func (p *context) omitMemProfileProviderCall(fn *ssa.Function) bool {
 	path := p.pkg.Path()
 	switch {
 	case path == llssa.PkgRuntime:
-		return fn.Name() == "recordMemProfileSample"
+		return fn.Name() == memProfileSampleRuntimeFunc
 	case isPublicRuntimePath(path):
-		return fn.Name() == "installMemProfileHooks"
+		return fn.Name() == memProfileInstallRuntimeFunc
 	}
 	return false
 }

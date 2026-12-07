@@ -27,6 +27,7 @@ const (
 	memProfileLockUninitialized uint32 = iota
 	memProfileLockInitializing
 	memProfileLockReady
+	memProfileLockFailed
 )
 
 type memProfileLock struct {
@@ -49,11 +50,19 @@ func (l *memProfileLock) ensureInitialized() {
 	}
 	if _, won := atomic.CompareAndExchange(&l.state, memProfileLockUninitialized, memProfileLockInitializing); won {
 		if l.mu.Init(nil) != 0 {
+			atomic.Store(&l.state, memProfileLockFailed)
 			panic("runtime: failed to initialize memory profile lock")
 		}
 		atomic.Store(&l.state, memProfileLockReady)
 		return
 	}
-	for atomic.Load(&l.state) != memProfileLockReady {
+	for {
+		switch atomic.Load(&l.state) {
+		case memProfileLockReady:
+			return
+		case memProfileLockFailed:
+			panic("runtime: failed to initialize memory profile lock")
+		}
+		Gosched()
 	}
 }

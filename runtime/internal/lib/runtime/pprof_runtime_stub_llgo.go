@@ -79,6 +79,8 @@ func isRuntimePlumbingFrame(pc uintptr) bool {
 		name == "runtime.captureMemProfileStack"
 }
 
+// MemProfile reports cumulative allocation records. LLGo does not currently
+// track frees in these records, so the in-use values are allocation totals.
 func MemProfile(p []MemProfileRecord, inuseZero bool) (n int, ok bool) {
 	previous := llrt.MemProfilePause()
 	defer llrt.MemProfileResume(previous)

@@ -895,7 +895,7 @@ func (p *context) compileFuncDecl(pkg llssa.Package, f *ssa.Function) (llssa.Fun
 		fn.AllowSIMDDispatcherInlining()
 	}
 	if !noInline && p.prog.MemoryProfilingEnabled() && pkg.Path() == llssa.PkgRuntime &&
-		f.Name() == "recordMemProfileSample" {
+		f.Name() == memProfileSampleRuntimeFunc {
 		// Keep the unsampled allocation path in the allocator; only the
 		// stack-capturing slow path needs its own physical frame.
 		fn.Inline(llssa.AlwaysInline)
@@ -1140,7 +1140,7 @@ func (p *context) needsPCLineNoInline(f *ssa.Function) bool {
 func (p *context) needsMemoryProfileFrame(f *ssa.Function) bool {
 	// The recorder is runtime plumbing, removed from reported stacks. Keeping
 	// its physical frame would force a call on every profiled allocation.
-	if p != nil && p.pkg != nil && p.pkg.Path() == llssa.PkgRuntime && f != nil && f.Name() == "recordMemProfileSample" {
+	if p != nil && p.pkg != nil && p.pkg.Path() == llssa.PkgRuntime && f != nil && f.Name() == memProfileSampleRuntimeFunc {
 		return false
 	}
 	return p != nil && f != nil && p.pkg != nil && p.prog.MemoryProfilingEnabled() &&

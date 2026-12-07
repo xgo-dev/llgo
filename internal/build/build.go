@@ -1220,13 +1220,26 @@ func buildInvocation(inv Invocation, plan *initialBuildPlan) (result []Package, 
 	} else {
 		buildSSAPkgs(ctx, ssaEntries)
 	}
-	// Archive-backed frontend facts can omit dependency SSA bodies. Keep
-	// instrumentation available for those builds, even if the current bodies
-	// do not contain a visible memory-profile consumer.
-	if !slices.Contains(parseSourcePatchBuildTags(goBuildFlags), "baremetal") {
-		consumer := cl.MemProfileConsumer(progSSA.AllPackages(), ctx.mode == ModeTest)
-		conf.memoryProfiling = ctx.frontend != nil || enableMemoryProfiling(conf.BuildMode, consumer) ||
-			testMemoryProfileRequired(ctx.mode, conf)
+	if !slices.Contains(sourcePatchBuildTags(goBuildFlags, sourceTargetTags), "baremetal") {
+		ignoreTestDeps := ctx.mode == ModeTest
+		var consumer string
+		if ctx.frontend == nil {
+			consumer = cl.MemProfileConsumer(progSSA.AllPackages(), ignoreTestDeps)
+		} else {
+			consumer = ctx.frontend.memProfileConsumer(ignoreTestDeps)
+		}
+		conf.memoryProfiling = enableMemoryProfiling(conf.BuildMode, consumer) || testMemoryProfileRequired(ctx.mode, conf)
+		if conf.memoryProfiling && ctx.frontend != nil {
+			// Allocation-frame retention depends on callers and callees across
+			// the program. Restore bodies before computing that call graph.
+			ctx.frontend.buildAll()
+			if ctx.frontend.err != nil {
+				return nil, ctx.frontend.err
+			}
+			if err := ctx.frontend.materialize(); err != nil {
+				return nil, err
+			}
+		}
 	}
 	prog.EnableMemoryProfiling(conf.memoryProfiling)
 	ctx.callerTracking.SetMemoryProfileAttribution(conf.memoryProfiling)
