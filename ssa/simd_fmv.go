@@ -31,6 +31,12 @@ func (f Function) MarkSIMDFMV(width int, query string) {
 	}
 }
 
+// MarkX86VPCLMUL512 identifies an archsimd Uint64x8 polynomial multiply for
+// direct instruction selection in callers that can execute VPCLMULQDQ.
+func (f Function) MarkX86VPCLMUL512(lanes string) {
+	f.impl.AddTargetDependentFunctionAttr(llvmfmv.X86VPCLMUL512Attribute, lanes)
+}
+
 // MarkARM64PMULL records the operand lanes of an archsimd polynomial multiply
 // so an eligible caller can emit the instruction without importing its body.
 func (f Function) MarkARM64PMULL(lanes string) {

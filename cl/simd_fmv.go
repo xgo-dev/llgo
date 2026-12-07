@@ -11,7 +11,7 @@ import (
 
 // Identify the actual archsimd declarations, including those in another package.
 // The lane pair describes which uint64 each operand contributes to the product.
-func simdFMVMethod(fn *ssa.Function, arch string) (query, pmullLanes string) {
+func simdFMVMethod(fn *ssa.Function, arch string) (query, multiplyLanes string) {
 	obj, ok := fn.Object().(*types.Func)
 	sig := fn.Signature
 	if !ok || obj.Pkg() == nil || obj.Pkg().Path() != "simd/archsimd" ||
@@ -31,10 +31,16 @@ func simdFMVMethod(fn *ssa.Function, arch string) (query, pmullLanes string) {
 			return llvmfmv.ARM64PMULLQuery, ""
 		}
 	}
-	if arch == "arm64" && recv.Obj().Name() == "Uint64x2" && sig.Params().Len() == 1 &&
+	arm64Multiply := arch == "arm64" && recv.Obj().Name() == "Uint64x2"
+	x86Multiply := arch == "amd64" && recv.Obj().Name() == "Uint64x8"
+	if (arm64Multiply || x86Multiply) && sig.Params().Len() == 1 &&
 		types.Identical(sig.Params().At(0).Type(), recv) && types.Identical(result, recv) {
 		switch obj.Name() {
-		case "carrylessMultiplyWidenLo", "CarrylessMultiplyEven":
+		case "carrylessMultiplyWidenLo":
+			if arm64Multiply {
+				return "", "00"
+			}
+		case "CarrylessMultiplyEven":
 			return "", "00"
 		case "CarrylessMultiplyEvenOdd":
 			return "", "01"
@@ -71,7 +77,11 @@ func (p *context) markSIMDFMV(fn llssa.Function, source *ssa.Function) {
 	}
 	query, lanes := simdFMVMethod(source, arch)
 	if lanes != "" {
-		fn.MarkARM64PMULL(lanes)
+		if arch == "amd64" {
+			fn.MarkX86VPCLMUL512(lanes)
+		} else {
+			fn.MarkARM64PMULL(lanes)
+		}
 	}
 	if origin := source.Origin(); origin != nil {
 		source = origin

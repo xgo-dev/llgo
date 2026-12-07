@@ -171,7 +171,7 @@ func (a *wideABI) intrinsicGuards(inst, fn llvm.Value) uint64 {
 	case strings.HasPrefix(name, "llvm.fma."), strings.HasPrefix(name, "llvm.fmuladd."):
 		return predicateBits["x86.fma"]
 	case strings.HasPrefix(name, "llvm.clmul."):
-		return predicateBits["x86.avx512vpclmulqdq"]
+		return predicateBits[vpclmul512Query]
 	case strings.HasPrefix(name, "llvm.experimental.vector.compress."), strings.HasPrefix(name, "llvm.masked.expandload."):
 		if a.data.TypeSizeInBits(fn.GlobalValueType().ReturnType().ElementType()) < 32 {
 			return predicateBits["x86.avx512vbmi2"]
@@ -277,6 +277,9 @@ func (a *wideABI) operation(inst, callee llvm.Value) profile {
 	case llvm.Call, llvm.Invoke:
 		if callee.IsNil() || callee.IntrinsicID() == 0 {
 			p.width = a.callWidth(inst)
+			if _, ok := a.pclmul512[callee]; ok && replaceableMultiplyCall(inst, callee) {
+				p.isa = predicateBits[vpclmul512Query]
+			}
 			return p
 		}
 		p.isa = a.intrinsicGuards(inst, callee)

@@ -38,6 +38,7 @@ func planVersions(a *wideABI, baseline string) error {
 	}()
 	for fn := mod.FirstFunction(); !fn.IsNil(); fn = llvm.NextFunction(fn) {
 		functions = append(functions, fn)
+		a.recordVPCLMUL512(fn)
 		name := checkedQuery(fn)
 		bit := predicateBits[name]
 		if bit == 0 {
@@ -126,7 +127,7 @@ func planVersions(a *wideABI, baseline string) error {
 func (p functionPlan) emit(a *wideABI, source *sourceInfo, queries map[llvm.Value]uint64, baseline string) {
 	finishBody := func(fn llvm.Value, enabled uint64) {
 		if len(p.versions) != 0 || p.outline {
-			a.outlineBody(fn, baseline, queries, enabled)
+			a.outlineBody(fn, baseline, queries, enabled, p.outline)
 		}
 		if p.adapt {
 			a.adaptCalls(fn, baseline)
@@ -150,6 +151,9 @@ func (p functionPlan) emit(a *wideABI, source *sourceInfo, queries map[llvm.Valu
 				}
 			}
 			foldTrue(v, fold)
+			if cap.isa&predicateBits[vpclmul512Query] != 0 {
+				a.lowerVPCLMUL512(v)
+			}
 		}
 		finishBody(v, machineFeatures(p.fn, baseline)|cap.isa)
 		return v

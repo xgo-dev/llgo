@@ -320,6 +320,20 @@ and direct CPU guards. A pointer-only forwarder or a function returning a
 CPU query keeps a single body. A function doing wide arithmetic through a
 pointer can choose a wider implementation even when it has no wide arguments.
 
+A direct `archsimd.X86.AVX512VPCLMULQDQ()` guard around a
+`Uint64x8.CarrylessMultiply*` call lets the selected implementation issue one
+ZMM `VPCLMULQDQ` for all four 128-bit groups. The method determines which
+half of each input group participates. A guard that also checks
+`archsimd.X86.AVX512()` observes both Go predicates.
+
+If another guarded operation in the same function needs an independent
+feature, such as FMA on a v1 baseline, FMV keeps its usual set of function
+versions. A version with 512-bit registers can call a small hardware helper
+at the multiply site when the VPCLMULQDQ guard is true. Narrower versions
+use the generic multiply. A 512-bit width on its own, including a Midway
+width, still uses the generic multiply. Disabling the predicate with
+`GODEBUG=cpu.vpclmulqdq=off` takes the source's fallback branch.
+
 When a function has multiple implementations, its original symbol is their
 common entry. Direct calls, calls through function values, recursion and
 separately compiled callers all use that symbol. The first call after CPU
