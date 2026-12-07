@@ -10,20 +10,20 @@ import (
 // Only a private call boundary can have different operands. The application
 // callee and its calling convention are identical in every machine-code body.
 type outlineKey struct {
-	intrinsic llvm.Value
+	callee    llvm.Value
 	required  uint64
 	signature llvm.Type
 }
 
-type guardedIntrinsic struct {
+type guardedOperation struct {
 	call     llvm.Value
 	required uint64
 }
 
 // Check every guarded intrinsic before mutating any public definition.
-// A wider body may outline an intrinsic that the baseline lowers in place.
+// Go calls with bundles or musttail keep their original callee.
 func (a *wideABI) validateOutlines(fn llvm.Value, queries map[llvm.Value]uint64, enabled uint64) error {
-	for _, s := range a.guardedIntrinsics(fn, queries, enabled) {
+	for _, s := range a.guardedOperations(fn, queries, enabled, false) {
 		call := s.call
 		if hasOutlineBundles(call) {
 			return fmt.Errorf("SIMD FMV cannot outline call with an operand bundle in %s", fn.Name())
@@ -35,37 +35,35 @@ func (a *wideABI) validateOutlines(fn llvm.Value, queries map[llvm.Value]uint64,
 	return nil
 }
 
-func (a *wideABI) outlineBody(fn llvm.Value, baseline string, queries map[llvm.Value]uint64, enabled uint64) {
+func (a *wideABI) outlineBody(fn llvm.Value, baseline string, queries map[llvm.Value]uint64, enabled uint64, mixed bool) {
 	floor := a.registerFloor(fn, baseline)
-	for _, s := range a.guardedIntrinsics(fn, queries, enabled) {
-		// Leave the generic intrinsic in place if the private call would
-		// need wider registers for its arguments or result.
+	for _, s := range a.guardedOperations(fn, queries, enabled, mixed) {
+		// A call to the hardware helper must fit this version's register ABI.
 		if a.signature(s.call.CalledFunctionType()) <= floor {
-			a.outlineIntrinsic(s.call, s.required)
+			a.outlineOperation(s.call, s.required)
 		}
 	}
 }
 
-func (a *wideABI) guardedIntrinsics(fn llvm.Value, queries map[llvm.Value]uint64, enabled uint64) []guardedIntrinsic {
+func (a *wideABI) guardedOperations(fn llvm.Value, queries map[llvm.Value]uint64, enabled uint64, mixed bool) []guardedOperation {
 	facts := blockGuards(fn, queries)
-	var sites []guardedIntrinsic
+	var sites []guardedOperation
 	for bb := fn.FirstBasicBlock(); !bb.IsNil(); bb = llvm.NextBasicBlock(bb) {
 		if facts[bb] == 0 {
 			continue
 		}
 		for i := bb.FirstInstruction(); !i.IsNil(); i = llvm.NextInstruction(i) {
-			// The arithmetic intrinsics eligible for ISA outlining are calls.
-			// LLVM does not allow them as invoke targets.
+			// Keep exceptional control flow at the original call site.
 			if i.IsACallInst().IsNil() {
 				continue
 			}
 			c := i.CalledValue().IsAFunction()
-			if c.IsNil() || c.IntrinsicID() == 0 {
+			if c.IsNil() || (!mixed && c.IntrinsicID() == 0) {
 				continue
 			}
-			req := a.intrinsicGuards(i, c)
+			req := a.operation(i, c).isa
 			if req&^enabled != 0 && req&^(facts[bb]|enabled) == 0 {
-				sites = append(sites, guardedIntrinsic{call: i, required: req})
+				sites = append(sites, guardedOperation{call: i, required: req})
 			}
 		}
 	}
@@ -95,7 +93,7 @@ func reusableOperation(c llvm.Value) bool {
 	return false
 }
 
-func (a *wideABI) outlineIntrinsic(inst llvm.Value, required uint64) {
+func (a *wideABI) outlineOperation(inst llvm.Value, required uint64) {
 	ctx := a.mod.Context()
 	b := ctx.NewBuilder()
 	defer b.Dispose()
@@ -107,7 +105,8 @@ func (a *wideABI) outlineIntrinsic(inst llvm.Value, required uint64) {
 	callee := inst.CalledValue()
 	// An intrinsic immediate is part of its opcode. Preserve constants in
 	// per-site wrappers, including immediate and metadata operands.
-	share := reusableOperation(callee) && !hasOutlineAttrs(inst)
+	selector, product := a.pclmul512[callee]
+	share := product || (reusableOperation(callee) && !hasOutlineAttrs(inst))
 	operands := make([]int, inst.ArgOperandsCount())
 	for i := range operands {
 		v := inst.Operand(i)
@@ -162,8 +161,13 @@ func (a *wideABI) outlineIntrinsic(inst llvm.Value, required uint64) {
 			}
 			innerArgs = append(innerArgs, v)
 		}
-		call := b.CreateCall(inst.CalledFunctionType(), callee, innerArgs, "")
-		copyOutlineCallAttrs(inst, call)
+		var call llvm.Value
+		if product {
+			call = emitVPCLMUL512(b, innerArgs[0], innerArgs[1], selector)
+		} else {
+			call = b.CreateCall(inst.CalledFunctionType(), callee, innerArgs, "")
+			copyOutlineCallAttrs(inst, call)
+		}
 		switch {
 		case result.TypeKind() == llvm.VoidTypeKind:
 			b.CreateRetVoid()
@@ -172,6 +176,13 @@ func (a *wideABI) outlineIntrinsic(inst llvm.Value, required uint64) {
 		default:
 			b.CreateRet(call)
 		}
+	}
+	if product {
+		// The tagged method and its hardware leaf share the same vector ABI.
+		// Reuse this call so that its operands, attributes and location survive.
+		inst.SetOperand(inst.OperandsCount()-1, leaf)
+		inst.SetInstructionCallConv(leaf.FunctionCallConv())
+		return
 	}
 	b.SetInsertPointBefore(inst)
 	replacement := b.CreateCall(ft, leaf, args, "")
