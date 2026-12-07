@@ -280,6 +280,8 @@ func (c *context) collectPackageInputs(m *manifestBuilder, pkg *aPackage) error 
 		// configuration-independent ABI. Match SetPthreadStackSize in Build.
 		m.pkg.PthreadStackSize = max(0, c.buildConf.PthreadStackSize)
 	}
+	// Sampling can pin allocation frames in packages outside the runtime.
+	m.pkg.MemoryProfiling = c.buildConf.memoryProfiling
 
 	// Go source files
 	goFilesList, err := digestFilesWithOverlay(packageGoSourceInputs(p, c.patchFiles[p.PkgPath]), c.buildConf.Overlay)
