@@ -185,7 +185,7 @@ xfails:
   - platform: windows/386
     directive: run
     case: gcgort.go
-    reason: LLGo fails the concurrent GC stress test on Windows 386
+    reason: the nested GC stress workload exhausts native threads with LLGo's 1:1 goroutine backend on Windows 386
   - directive: errorcheck
     case: fixedbugs/issue4776.go
     reason: llgo parser uses a different missing-package-clause diagnostic
