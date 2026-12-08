@@ -260,6 +260,30 @@ func (x Uint64x2) Add(y Uint64x2) Uint64x2
 	}
 }
 
+func TestSIMDRoundInlineByTarget(t *testing.T) {
+	pkg, _ := buildCallerFrameSSAPackage(t, "simd/archsimd", `package archsimd
+type v128 struct { _ [0]func() }
+type Float32x4 struct { tag v128; vals [4]float32 }
+func (x Float32x4) Round() Float32x4
+`)
+	round := pkg.Prog.LookupMethod(pkg.Type("Float32x4").Type(), pkg.Pkg, "Round")
+	for _, target := range []*llssa.Target{
+		{GOOS: "linux", GOARCH: "amd64"},
+		{GOOS: "linux", GOARCH: "arm64"},
+		{GOOS: "js", GOARCH: "wasm"},
+	} {
+		t.Run(target.GOARCH, func(t *testing.T) {
+			prog := newLLSSAProgForTarget(t, target)
+			defer prog.Dispose()
+			ctx := &context{prog: prog}
+			desc, inline := ctx.inlineSIMDOperation(round)
+			if desc.op != llssa.SIMDRound || inline != (target.GOARCH != "amd64") {
+				t.Fatalf("Round: op = %v, inline = %v", desc.op, inline)
+			}
+		})
+	}
+}
+
 func TestSIMDPartialLoadSignature(t *testing.T) {
 	const source = `package archsimd
 type v128 struct { _ [0]func() }

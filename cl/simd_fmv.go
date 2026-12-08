@@ -72,19 +72,15 @@ func nativeARM64PMULLBridge(fn *types.Func) bool {
 		types.Identical(sig.Params().At(0).Type(), recv) && types.Identical(sig.Results().At(0).Type(), recv)
 }
 
-// Only full dynamic permutations that have a target intrinsic need to remain
-// calls during frontend lowering. Small dword/qword single-table permutations
-// continue through the existing inline shuffle lowering.
-func guardedX86Permute(fn *ssa.Function, op llssa.SIMDOp) bool {
-	switch op {
-	case llssa.SIMDConcatPermute:
-		return true
-	case llssa.SIMDPermute:
-		recv := fn.Signature.Recv().Type()
-		lanes, _ := llssa.SIMDNumericShape(recv)
-		return simdVectorBits(recv) > 128 || lanes.Len() > 4
+type simdMethodMarker func(llssa.Function, string)
+
+// A target can keep a recognized method call until FMV knows the caller's
+// features. The same marker identifies its declaration to the backend.
+func guardedSIMDMethod(target *llssa.Target, source *ssa.Function, op llssa.SIMDOp) (simdMethodMarker, string) {
+	if target.GOARCH == "amd64" && source.Signature.Recv() != nil {
+		return x86GuardedSIMDMethod(target, source, op)
 	}
-	return false
+	return nil, ""
 }
 
 func (p *context) markSIMDFMV(fn llssa.Function, source *ssa.Function) {
@@ -92,8 +88,8 @@ func (p *context) markSIMDFMV(fn llssa.Function, source *ssa.Function) {
 	if fn == nil || (arch != "amd64" && arch != "arm64") {
 		return
 	}
-	if arch == "amd64" && source.Signature.Recv() != nil {
-		p.markGuardedX86Method(fn, source)
+	if source.Signature.Recv() != nil {
+		p.markGuardedSIMDMethod(fn, source)
 	}
 	query, lanes := simdFMVMethod(source, arch)
 	if lanes != "" {
@@ -116,19 +112,23 @@ func (p *context) markSIMDFMV(fn llssa.Function, source *ssa.Function) {
 	fn.MarkSIMDFMV(width, query)
 }
 
-func (p *context) markGuardedX86Method(fn llssa.Function, source *ssa.Function) {
-	op, ok := lookupSIMD(source, "amd64")
-	if !ok || !guardedX86Permute(source, op.op) {
+func (p *context) markGuardedSIMDMethod(fn llssa.Function, source *ssa.Function) {
+	target := p.prog.Target()
+	op, ok := lookupSIMD(source, target.GOARCH)
+	if !ok {
 		return
 	}
-	fn.MarkX86Permute(source.Name())
-	// Expose the original portable lowering to the caller's optimizer.
-	// Constant index shuffles, for example, still fold without LTO.
-	if source.Pkg != p.goPkg && !p.options.DeclarationsOnly && !p.options.DisableInlineBodyImports && !fn.HasBody() {
-		p.buildSIMDMethodBody(fn, source, op)
-		p.pkg.Module().NamedFunction(fn.Name()).SetLinkage(llvm.AvailableExternallyLinkage)
-		if !disableInline && !hasNoInlineDirective(source) {
-			fn.Inline(llssa.AlwaysInline)
-		}
+	mark, method := guardedSIMDMethod(target, source, op.op)
+	if mark == nil {
+		return
 	}
+	mark(fn, method)
+	if source.Pkg == p.goPkg || !p.inlineBodyImportsEnabled() || fn.HasBody() || hasNoInlineDirective(source) {
+		return
+	}
+	// An optimizing caller can fold the portable body, for example when
+	// permutation indices are constant. FMV only needs the marker above.
+	p.buildSIMDMethodBody(fn, source, op)
+	p.pkg.Module().NamedFunction(fn.Name()).SetLinkage(llvm.AvailableExternallyLinkage)
+	fn.Inline(llssa.AlwaysInline)
 }

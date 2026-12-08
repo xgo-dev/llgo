@@ -865,14 +865,21 @@ func (d simdOperation) supportsWide() bool {
 	return false
 }
 
+func (p *context) foldTargetSIMDCall(b llssa.Builder, fn *ssa.Function, args []ssa.Value) (llssa.Expr, bool) {
+	if p.prog.Target().GOARCH == "amd64" {
+		return p.foldX86SIMDShuffle(b, fn, args)
+	}
+	return llssa.Expr{}, false
+}
+
 func (p *context) inlineSIMDOperation(fn *ssa.Function) (simdOperation, bool) {
-	arch := p.prog.Target().GOARCH
-	desc, ok := lookupSIMD(fn, arch)
+	target := p.prog.Target()
+	desc, ok := lookupSIMD(fn, target.GOARCH)
 	if !ok || desc.op == llssa.SIMDUnimplemented || desc.op == llssa.SIMDCarrylessMultiplyLo {
 		return desc, false
 	}
-	// Preserve the source method until FMV knows the features of this body.
-	return desc, arch != "amd64" || !guardedX86Permute(fn, desc.op)
+	mark, _ := guardedSIMDMethod(target, fn, desc.op)
+	return desc, mark == nil
 }
 
 func (p *context) simdCall(b llssa.Builder, fn *ssa.Function, args []ssa.Value) llssa.Expr {

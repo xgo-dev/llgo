@@ -71,7 +71,7 @@ func unsigned(x archsimd.Uint32x4) archsimd.Float64x2 {return x.ConvertLo2ToFloa
 					if fn.IsNil() {
 						t.Fatalf("missing %s", name)
 					}
-					body := fn.String()
+					body := simdIRWithMethodBodies(fn)
 					if !strings.Contains(body, op) || strings.Contains(body, "PanicSIMDUnimplemented") {
 						t.Fatalf("missing %s in %s:\n%s", op, name, body)
 					}
