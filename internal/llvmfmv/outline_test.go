@@ -172,7 +172,7 @@ out: ret void
 	caller := m.NamedFunction("caller")
 	bb := llvm.NextBasicBlock(caller.FirstBasicBlock())
 	call := llvm.NextInstruction(bb.FirstInstruction())
-	a.outlineOperation(call, predicateBits[X86Query("AVX512")])
+	a.outlineOperation(call, predicateBits[X86Query("AVX512")], "v1")
 	if err := llvm.VerifyModule(m, llvm.ReturnStatusAction); err != nil {
 		t.Fatal(err, m.String())
 	}
@@ -256,8 +256,8 @@ define <4 x float> @caller(<4 x float> %x) {
 	first := m.NamedFunction("caller").FirstBasicBlock().FirstInstruction()
 	second := llvm.NextInstruction(first)
 	req := predicateBits[X86Query("FMA")]
-	a.outlineOperation(first, req)
-	a.outlineOperation(second, req)
+	a.outlineOperation(first, req, "v1")
+	a.outlineOperation(second, req, "v1")
 	if err := llvm.VerifyModule(m, llvm.ReturnStatusAction); err != nil {
 		t.Fatal(err, m.String())
 	}

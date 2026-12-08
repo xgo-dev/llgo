@@ -132,7 +132,7 @@ func TestSIMDFMVQueryIdentity(t *testing.T) {
 	}
 }
 
-func TestSIMDARM64FMVMethods(t *testing.T) {
+func TestSIMDPolynomialFMVMethods(t *testing.T) {
 	pkg, _ := buildCallerFrameSSAPackage(t, "simd/archsimd", `package archsimd
 type ARM64Features struct{}
 func (ARM64Features) PMULL() bool
@@ -147,22 +147,22 @@ type Other struct{}
 func (Other) PMULL() bool
 func (Other) CarrylessMultiplyEven(Other) Other
 `)
-	for _, tc := range []struct{ recv, method, query, lanes string }{
-		{"ARM64Features", "PMULL", "arm64.pmull", ""},
-		{"Uint64x2", "carrylessMultiplyWidenLo", "", "00"},
-		{"Uint64x2", "CarrylessMultiplyEven", "", "00"},
-		{"Uint64x2", "CarrylessMultiplyOdd", "", "11"},
-		{"Uint64x2", "CarrylessMultiplyEvenOdd", "", "01"},
-		{"Uint64x2", "CarrylessMultiplyOddEven", "", "10"},
-		{"Other", "PMULL", "", ""},
-		{"Other", "CarrylessMultiplyEven", "", ""},
+	for _, tc := range []struct{ recv, method, query, armLanes, x86Lanes string }{
+		{"ARM64Features", "PMULL", "arm64.pmull", "", ""},
+		{"Uint64x2", "carrylessMultiplyWidenLo", "", "00", ""},
+		{"Uint64x2", "CarrylessMultiplyEven", "", "00", "00"},
+		{"Uint64x2", "CarrylessMultiplyOdd", "", "11", "11"},
+		{"Uint64x2", "CarrylessMultiplyEvenOdd", "", "01", "01"},
+		{"Uint64x2", "CarrylessMultiplyOddEven", "", "10", "10"},
+		{"Other", "PMULL", "", "", ""},
+		{"Other", "CarrylessMultiplyEven", "", "", ""},
 	} {
 		fn := pkg.Prog.LookupMethod(pkg.Type(tc.recv).Type(), pkg.Pkg, tc.method)
-		if q, l := simdFMVMethod(fn, "arm64"); q != tc.query || l != tc.lanes {
-			t.Errorf("%s: got query %q, lanes %q, want %q, %q", fn, q, l, tc.query, tc.lanes)
+		if q, l := simdFMVMethod(fn, "arm64"); q != tc.query || l != tc.armLanes {
+			t.Errorf("arm64 %s: got query %q, lanes %q, want %q, %q", fn, q, l, tc.query, tc.armLanes)
 		}
-		if q, l := simdFMVMethod(fn, "amd64"); q != "" || l != "" {
-			t.Errorf("amd64 %s: unexpected query %q, lanes %q", fn, q, l)
+		if q, l := simdFMVMethod(fn, "amd64"); q != "" || l != tc.x86Lanes {
+			t.Errorf("amd64 %s: got query %q, lanes %q, want empty query, lanes %q", fn, q, l, tc.x86Lanes)
 		}
 	}
 }
