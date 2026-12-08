@@ -6,12 +6,13 @@ import (
 	"github.com/xgo-dev/llgo/internal/llvmfmv"
 	"github.com/xgo-dev/llgo/internal/midway"
 	llssa "github.com/xgo-dev/llgo/ssa"
+	"github.com/xgo-dev/llvm"
 	"golang.org/x/tools/go/ssa"
 )
 
 // Identify the actual archsimd declarations, including those in another package.
 // The lane pair describes which uint64 each operand contributes to the product.
-func simdFMVMethod(fn *ssa.Function, arch string) (query, pmullLanes string) {
+func simdFMVMethod(fn *ssa.Function, arch string) (query, multiplyLanes string) {
 	obj, ok := fn.Object().(*types.Func)
 	sig := fn.Signature
 	if !ok || obj.Pkg() == nil || obj.Pkg().Path() != "simd/archsimd" ||
@@ -31,10 +32,17 @@ func simdFMVMethod(fn *ssa.Function, arch string) (query, pmullLanes string) {
 			return llvmfmv.ARM64PMULLQuery, ""
 		}
 	}
-	if arch == "arm64" && recv.Obj().Name() == "Uint64x2" && sig.Params().Len() == 1 &&
+	name := recv.Obj().Name()
+	arm64Multiply := arch == "arm64" && name == "Uint64x2"
+	x86Multiply := arch == "amd64" && (name == "Uint64x2" || name == "Uint64x4" || name == "Uint64x8")
+	if (arm64Multiply || x86Multiply) && sig.Params().Len() == 1 &&
 		types.Identical(sig.Params().At(0).Type(), recv) && types.Identical(result, recv) {
 		switch obj.Name() {
-		case "carrylessMultiplyWidenLo", "CarrylessMultiplyEven":
+		case "carrylessMultiplyWidenLo":
+			if arm64Multiply {
+				return "", "00"
+			}
+		case "CarrylessMultiplyEven":
 			return "", "00"
 		case "CarrylessMultiplyEvenOdd":
 			return "", "01"
@@ -64,14 +72,32 @@ func nativeARM64PMULLBridge(fn *types.Func) bool {
 		types.Identical(sig.Params().At(0).Type(), recv) && types.Identical(sig.Results().At(0).Type(), recv)
 }
 
+type simdMethodMarker func(llssa.Function, string)
+
+// A target can keep a recognized method call until FMV knows the caller's
+// features. The same marker identifies its declaration to the backend.
+func guardedSIMDMethod(target *llssa.Target, source *ssa.Function, op llssa.SIMDOp) (simdMethodMarker, string) {
+	if target.GOARCH == "amd64" && source.Signature.Recv() != nil {
+		return x86GuardedSIMDMethod(target, source, op)
+	}
+	return nil, ""
+}
+
 func (p *context) markSIMDFMV(fn llssa.Function, source *ssa.Function) {
 	arch := p.prog.Target().GOARCH
 	if fn == nil || (arch != "amd64" && arch != "arm64") {
 		return
 	}
+	if source.Signature.Recv() != nil {
+		p.markGuardedSIMDMethod(fn, source)
+	}
 	query, lanes := simdFMVMethod(source, arch)
 	if lanes != "" {
-		fn.MarkARM64PMULL(lanes)
+		if arch == "amd64" {
+			fn.MarkX86VPCLMUL512(lanes)
+		} else {
+			fn.MarkARM64PMULL(lanes)
+		}
 	}
 	if origin := source.Origin(); origin != nil {
 		source = origin
@@ -84,4 +110,25 @@ func (p *context) markSIMDFMV(fn llssa.Function, source *ssa.Function) {
 		}
 	}
 	fn.MarkSIMDFMV(width, query)
+}
+
+func (p *context) markGuardedSIMDMethod(fn llssa.Function, source *ssa.Function) {
+	target := p.prog.Target()
+	op, ok := lookupSIMD(source, target.GOARCH)
+	if !ok {
+		return
+	}
+	mark, method := guardedSIMDMethod(target, source, op.op)
+	if mark == nil {
+		return
+	}
+	mark(fn, method)
+	if source.Pkg == p.goPkg || !p.inlineBodyImportsEnabled() || fn.HasBody() || hasNoInlineDirective(source) {
+		return
+	}
+	// An optimizing caller can fold the portable body, for example when
+	// permutation indices are constant. FMV only needs the marker above.
+	p.buildSIMDMethodBody(fn, source, op)
+	p.pkg.Module().NamedFunction(fn.Name()).SetLinkage(llvm.AvailableExternallyLinkage)
+	fn.Inline(llssa.AlwaysInline)
 }

@@ -433,6 +433,9 @@ func UpdateConfig(conf *build.Config) error {
 	if WasmStrip != "" {
 		conf.WasmStrip = build.WasmStripMode(WasmStrip)
 	}
+	if WasmFS != "" {
+		conf.WasmFS = build.WasmFSMode(WasmFS)
+	}
 	if PCLN.Specified {
 		conf.PCLNMode = PCLN.Mode
 		conf.PCLNModeSet = true

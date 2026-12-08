@@ -31,6 +31,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/xgo-dev/llgo/internal/crosscompile"
 	"github.com/xgo-dev/llgo/internal/env"
 	"github.com/xgo-dev/llgo/internal/wasmdebug"
 	gllvm "github.com/xgo-dev/llvm"
@@ -67,6 +68,7 @@ type wasmManifest struct {
 	PCLN            string                 `json:"pclntab"`
 	Optimization    WasmOptMode            `json:"optimization"`
 	Strip           WasmStripMode          `json:"strip"`
+	Filesystem      WasmFSMode             `json:"filesystem,omitempty"`
 	Features        []string               `json:"features"`
 	AllowedFeatures []string               `json:"allowed_features"`
 	Tool            wasmManifestTool       `json:"wasm_opt"`
@@ -162,6 +164,13 @@ func writeWasmManifest(ctx *context, dir, module string, moduleData []byte, name
 	}
 	if m.Strip == "" {
 		m.Strip = WasmStripNone
+	}
+	if ctx.crossCompile.WasmProvider == crosscompile.WasmProviderEmscripten {
+		if ctx.omitEmscriptenFilesystem {
+			m.Filesystem = WasmFSNone
+		} else if conf.WasmFS != "" {
+			m.Filesystem = WasmFSFull
+		}
 	}
 	var err error
 	if m.Features, err = wasmdebug.TargetFeatures(moduleData); err != nil {

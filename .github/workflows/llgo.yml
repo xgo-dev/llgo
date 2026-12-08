@@ -1122,7 +1122,8 @@ jobs:
     if: needs.prepare.outputs.run_code_ci == 'true'
     needs: prepare
     name: wasm-runtime (${{ matrix.suite }})
-    timeout-minutes: 60
+    # A cold SIMD run reaches Memory64 Full LTO near the 60-minute limit.
+    timeout-minutes: ${{ matrix.suite == 'simd' && 90 || 60 }}
     strategy:
       fail-fast: false
       matrix:
@@ -1271,6 +1272,15 @@ jobs:
           LLGO: ${{ runner.temp }}/llgo-bin/llgo
         run: python3 dev/test_wasm_pclntab.py --browser
 
+      - name: Test WebAssembly random data and callbacks in Chrome
+        if: matrix.suite == 'runtime'
+        timeout-minutes: 10
+        env:
+          BROWSER_BIN: ${{ steps.setup-chrome.outputs.chrome-path }}
+          LLGO: ${{ runner.temp }}/llgo-bin/llgo
+          LLGO_BUILD_CACHE: "1"
+        run: dev/test_wasm_browser.sh
+
       - name: Test WebAssembly target profiles
         if: matrix.suite == 'runtime'
         shell: bash
@@ -1385,7 +1395,7 @@ jobs:
         shell: bash
         run: |
           GOOS=js GOARCH=wasm go test \
-            -exec="$(go env GOROOT)/lib/wasm/go_js_wasm_exec" \
+            -exec="'$PWD/dev/run_go_js_wasm.sh' '$(go env GOROOT)/lib/wasm/go_js_wasm_exec'" \
             -run '^TestJS(Call|Host)' -count=1 -timeout=30s \
             ./internal/build/testdata/wasm-test
 

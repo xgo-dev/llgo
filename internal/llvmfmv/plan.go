@@ -38,6 +38,7 @@ func planVersions(a *wideABI, baseline string) error {
 	}()
 	for fn := mod.FirstFunction(); !fn.IsNil(); fn = llvm.NextFunction(fn) {
 		functions = append(functions, fn)
+		a.recordGuardedMethod(fn)
 		name := checkedQuery(fn)
 		bit := predicateBits[name]
 		if bit == 0 {
@@ -71,7 +72,11 @@ func planVersions(a *wideABI, baseline string) error {
 		view := folds.view(fn)
 		// Functions ineligible for FMV still have to honor a callee's register ABI.
 		plan := functionPlan{fn: fn, adapt: true}
-		if supported(fn) {
+		// The caller imports a portable archsimd body for inlining. Only
+		// the method's defining package owns its FMV entry and resolver.
+		_, guardedMethod := a.guardedMethods[fn]
+		inlineBody := guardedMethod && fn.Linkage() == llvm.AvailableExternallyLinkage
+		if !inlineBody && supported(fn) {
 			var contexts map[llvm.BasicBlock]uint64
 			if candidates[fn] {
 				contexts = blockGuards(view, queries)
@@ -111,6 +116,9 @@ func planVersions(a *wideABI, baseline string) error {
 	folds.commit()
 	for _, fn := range functions {
 		if fn.IntrinsicID() == 0 {
+			if enabled := machineFeatures(fn, baseline); enabled != 0 && !fn.IsDeclaration() {
+				a.lowerGuardedX86(fn, baseline, enabled)
+			}
 			a.applyRegisterABI(fn, baseline)
 		}
 	}
@@ -126,7 +134,7 @@ func planVersions(a *wideABI, baseline string) error {
 func (p functionPlan) emit(a *wideABI, source *sourceInfo, queries map[llvm.Value]uint64, baseline string) {
 	finishBody := func(fn llvm.Value, enabled uint64) {
 		if len(p.versions) != 0 || p.outline {
-			a.outlineBody(fn, baseline, queries, enabled)
+			a.outlineBody(fn, baseline, queries, enabled, p.outline)
 		}
 		if p.adapt {
 			a.adaptCalls(fn, baseline)
@@ -150,6 +158,7 @@ func (p functionPlan) emit(a *wideABI, source *sourceInfo, queries map[llvm.Valu
 				}
 			}
 			foldTrue(v, fold)
+			a.lowerGuardedX86(v, baseline, cap.isa)
 		}
 		finishBody(v, machineFeatures(p.fn, baseline)|cap.isa)
 		return v

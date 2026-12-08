@@ -414,11 +414,13 @@ func (p *context) tryImportRuntimeInlineBody(name string) {
 	p.importInlineBody(fn)
 }
 
-// inlineBodiesEnabled is the common guard for frontend inline-body imports.
 func (p *context) inlineBodiesEnabled() bool {
-	return !disableInline && !p.options.DisableInlineBodyImports && p.inlineFacts != nil &&
-		p.prog.Target().OptLevel != optlevel.O0 &&
-		!p.options.DebuggerFrames && !p.options.ShadowStack
+	return p.inlineBodyImportsEnabled() && p.inlineFacts != nil
+}
+
+func (p *context) inlineBodyImportsEnabled() bool {
+	return !disableInline && !p.options.DisableInlineBodyImports && !p.options.DeclarationsOnly &&
+		!p.options.DebuggerFrames && !p.options.ShadowStack && p.prog.Target().OptLevel != optlevel.O0
 }
 
 // importInlineBody supplies an optimization-only definition for a direct

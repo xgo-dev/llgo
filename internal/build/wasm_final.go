@@ -51,8 +51,24 @@ const (
 	WasmStripSymbols WasmStripMode = "symbols"
 )
 
+// WasmFSMode selects whether Emscripten executables retain Emscripten's
+// JavaScript virtual filesystem (Module.FS / MEMFS).
+type WasmFSMode string
+
+const (
+	WasmFSFull WasmFSMode = "full"
+	WasmFSAuto WasmFSMode = "auto"
+	WasmFSNone WasmFSMode = "none"
+)
+
 func needsWasmFinalization(conf *Config) bool {
 	return conf != nil && (conf.WasmOpt == WasmOptSize || conf.WasmStrip == WasmStripDebug || conf.WasmStrip == WasmStripAll || conf.WasmStrip == WasmStripSymbols)
+}
+
+// Auto uses a private staging directory for its speculative link and manifest
+// even when the caller requests neither Wasm optimization nor stripping.
+func needsWasmStagedLink(conf *Config) bool {
+	return conf != nil && (conf.WasmFS == WasmFSAuto || needsWasmFinalization(conf))
 }
 
 func validateWasmFinalOptions(conf *Config, target *crosscompile.Export) error {
@@ -65,6 +81,20 @@ func validateWasmFinalOptions(conf *Config, target *crosscompile.Export) error {
 	case "", WasmStripNone, WasmStripDebug, WasmStripAll, WasmStripSymbols:
 	default:
 		return fmt.Errorf("invalid wasm-strip mode %q", conf.WasmStrip)
+	}
+	switch conf.WasmFS {
+	case "", WasmFSFull, WasmFSAuto, WasmFSNone:
+	default:
+		return fmt.Errorf("invalid wasm-fs mode %q", conf.WasmFS)
+	}
+	if conf.WasmFS != "" {
+		if conf.BuildMode != BuildModeExe || conf.Mode == ModeGen ||
+			target.WasmProvider != crosscompile.WasmProviderEmscripten || conf.OutFmts != (OutFmts{}) {
+			return fmt.Errorf("wasm-fs=%s requires an Emscripten executable", conf.WasmFS)
+		}
+		if conf.WasmFS == WasmFSNone && slices.Contains(target.BuildTags, "llgo.wasm.workers") {
+			return fmt.Errorf("wasm-fs=none is not supported with multi-worker Emscripten builds")
+		}
 	}
 	hostedExe := conf.BuildMode == BuildModeExe && conf.Mode != ModeGen &&
 		target.WasmProfile != crosscompile.WasmProfileNone && conf.OutFmts == (OutFmts{})

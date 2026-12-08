@@ -145,7 +145,7 @@ C.llgo_cpu_profile_stop C.llgo_cpu_profile_update_signal`,
 runtime/internal/lib/runtime/_wrap/profile_windows.c`,
 	},
 	{
-		`C.llgo_bind_channel_address_wait C.llgo_channel_address_wait C.llgo_channel_address_wake`,
+		`C.llgo_bind_channel_address_wait C.llgo_channel_address_wait C.llgo_channel_address_wake C.llgo_channel_address_wake_all`,
 		"LLGo Darwin channel address-wait bridge",
 		`runtime/internal/runtime/_wrap/chan_sync_darwin.c`,
 	},

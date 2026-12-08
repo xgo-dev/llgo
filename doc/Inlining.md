@@ -75,7 +75,9 @@ Declaration-only packages (`LLGoPackage = "decl"`) are excluded even when their
 source contains a body: the build driver does not emit that body, and the real
 implementation may be supplied by another module.
 Imports are disabled at `-O0` and for shadow-stack and debugger-frame
-instrumented builds.
+instrumented builds. Guarded SIMD methods follow these import settings.
+Their declarations carry the FMV marker, so callers can still select a
+hardware instruction when their CPU guard permits it.
 
 Source-patch imports require matching symbols and mapped parameter/result types.
 Methods are resolved among the receiver's declared methods in the replacement

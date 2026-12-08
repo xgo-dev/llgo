@@ -53,19 +53,6 @@ func EmitARM64PMULL(b llvm.Builder, x, y llvm.Value, xLane, yLane int) llvm.Valu
 	return b.CreateBitCast(product, x.Type(), "")
 }
 
-func arm64PMULLCall(call, callee llvm.Value) bool {
-	// Keep exceptional edges, musttail transfers and operand bundles intact.
-	return !call.IsACallInst().IsNil() && call.CalledValue() == callee && call.CalledFunctionType() == callee.GlobalValueType() &&
-		call.TailCallKind() != llvm.TailCallKindMustTail && !hasOutlineBundles(call)
-}
-
-func validPMULLPrimitive(fn llvm.Value) bool {
-	ft := fn.GlobalValueType()
-	vector := llvm.VectorType(fn.Type().Context().Int64Type(), 2)
-	params := ft.ParamTypes()
-	return !ft.IsFunctionVarArg() && ft.ReturnType() == vector && len(params) == 2 && params[0] == vector && params[1] == vector
-}
-
 func lowerPMULL(call llvm.Value, lanes string) {
 	b := call.Type().Context().NewBuilder()
 	defer b.Dispose()
@@ -107,13 +94,13 @@ func planARM64(mod llvm.Module, baseline string) error {
 		}
 		switch selector := stringAttribute(fn, ARM64PMULLAttribute); selector {
 		case "00", "01", "10", "11":
-			if !validPMULLPrimitive(fn) {
+			if binaryUint64VectorLanes(fn) != 2 {
 				continue
 			}
 			lanes[fn] = selector
 			for use := fn.FirstUse(); !use.IsNil(); use = use.NextUse() {
 				call := use.User()
-				if arm64PMULLCall(call, fn) {
+				if replaceableSIMDCall(call, fn) {
 					parent := call.InstructionParent().Parent()
 					calls[parent] = append(calls[parent], call)
 				}
@@ -178,7 +165,7 @@ func planARM64(mod llvm.Module, baseline string) error {
 					callee := i.CalledValue()
 					if queries[callee] == featurePMULL {
 						fold = append(fold, i)
-					} else if selector := lanes[callee]; selector != "" && arm64PMULLCall(i, callee) {
+					} else if selector := lanes[callee]; selector != "" && replaceableSIMDCall(i, callee) {
 						lowerPMULL(i, selector)
 					}
 				}

@@ -180,6 +180,20 @@ func TestMain(m *testing.M) {
 		if mode == "require-embind" {
 			mode = "write-wasm"
 		}
+		if mode == "require-fs" && slices.Contains(os.Args, "-sFILESYSTEM=0") {
+			fmt.Fprintln(os.Stderr, "undefined symbol: __syscall_openat")
+			os.Exit(8)
+		}
+		if mode == "require-fs" {
+			mode = "write-wasm"
+		}
+		if mode == "reject-direct-only" && slices.Contains(os.Args, "direct.o") {
+			fmt.Fprintln(os.Stderr, "undefined symbol:", emscriptenSchedulerMarker)
+			os.Exit(8)
+		}
+		if mode == "reject-direct-only" {
+			mode = "write-wasm"
+		}
 		if mode == "reject-direct-wasm" && slices.Contains(os.Args, "-sERROR_ON_UNDEFINED_SYMBOLS=1") {
 			if err := os.WriteFile(filepath.Join(filepath.Dir(output), "failed-probe.js"), nil, 0o666); err != nil {
 				fmt.Fprintln(os.Stderr, err)
