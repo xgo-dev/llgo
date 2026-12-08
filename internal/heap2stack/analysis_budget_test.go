@@ -66,7 +66,7 @@ define i64 @local() {
 			mod := parseModule(t, source.String())
 			tm := tailTarget(t, mod)
 			fn := mod.NamedFunction("phi_chain")
-			if !skipStackPromotion(fn) || skipStackPromotion(mod.NamedFunction("local")) {
+			if !exceedsAnalysisBudget(fn) || exceedsAnalysisBudget(mod.NamedFunction("local")) {
 				t.Fatal("fixture must cover both sides of the analysis budget")
 			}
 			wantAttributes := make(map[string]bool)
