@@ -110,6 +110,13 @@ func (b Builder) SetBlock(blk BasicBlock) Builder {
 	return b
 }
 
+// ContinueAt resumes the current logical block at a synthetic join.
+// Successor PHIs use this join as the logical block's outgoing edge.
+func (b Builder) ContinueAt(join BasicBlock) {
+	b.SetBlockEx(join, AtEnd, false)
+	b.blk.last = join.last
+}
+
 func (b Builder) setBlockMoveLast(blk BasicBlock) (next BasicBlock) {
 	blkLast := blk.last
 	last := blkLast.LastInstruction()
@@ -240,6 +247,24 @@ func (b Builder) Jump(jmpb BasicBlock) {
 	b.impl.CreateBr(jmpb.first)
 }
 
+// endPanicBlock terminates a block after a runtime call that panics for the
+// arguments passed here. Never rejoin the success path. On targets that walk
+// frame pointers, a self-loop lets LLVM infer noreturn for a statically failing
+// function and place its caller's return PC at the next function entry.
+// Emit a formal LLVM return there. Its result is never observed.
+func (b Builder) endPanicBlock(failure BasicBlock) {
+	if !b.Prog.NeedsFramePointer() {
+		b.Jump(failure)
+		return
+	}
+	ret := b.Func.impl.GlobalValueType().ReturnType()
+	if ret.TypeKind() == llvm.VoidTypeKind {
+		b.impl.CreateRetVoid()
+	} else {
+		b.impl.CreateRet(llvm.Undef(ret))
+	}
+}
+
 // IndirectJump emits an indirect jump instruction.
 func (b Builder) IndirectJump(addr Expr, dests []BasicBlock) {
 	dbgInstrf("IndirectJump %v\n", addr.impl)
@@ -268,8 +293,7 @@ func (b Builder) IfThen(cond Expr, then func()) {
 	if lastInst.IsNil() || lastInst.IsAUnreachableInst().IsNil() {
 		b.Jump(blks[1])
 	}
-	b.SetBlockEx(blks[1], AtEnd, false)
-	b.blk.last = blks[1].last
+	b.ContinueAt(blks[1])
 }
 
 /* TODO(xsw):

@@ -1,4 +1,4 @@
-//go:build llgo && wasip1 && !llgo.wasm.debugger
+//go:build llgo && ((wasip1 && !llgo.wasm.debugger) || llgo.size.native || (js && wasm && llgo.wasm.emscripten && llgo.size.emscripten && !llgo.wasm.workers) || (linux && baremetal && llgo.baremetal.stdio && llgo.size.embedded))
 
 package fmt
 

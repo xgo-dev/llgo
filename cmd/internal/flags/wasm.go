@@ -23,9 +23,11 @@ import (
 )
 
 var WasmStrip string
+var WasmFS string
 
 func addWasmFinalFlags(fs *flag.FlagSet) {
 	WasmStrip = ""
+	WasmFS = ""
 	add := func(name, usage string, dst *string, values ...string) {
 		fs.Func(name, usage, func(value string) error {
 			if !slices.Contains(values, value) {
@@ -36,4 +38,5 @@ func addWasmFinalFlags(fs *flag.FlagSet) {
 		})
 	}
 	add("wasm-strip", "Final WebAssembly metadata stripping: none, debug, or all (default none)", &WasmStrip, "none", "debug", "all")
+	add("wasm-fs", "Emscripten JavaScript virtual filesystem (Module.FS): full, auto, or none (default full)", &WasmFS, "full", "auto", "none")
 }

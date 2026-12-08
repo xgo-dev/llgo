@@ -176,6 +176,21 @@ func TestCPUInitializationTargetHooks(t *testing.T) {
 				}
 				return fn
 			}
+			if target.arch == "wasm" {
+				// The Wasm detector has no CPU options. Keep host environment
+				// reads and CPU hooks out of its package initializer.
+				for _, name := range []string{"internal/cpu.llgoPrepareCPU", "internal/cpu.llgoInitializeCPU"} {
+					if fn := mod.NamedFunction(name); !fn.IsNil() {
+						t.Fatalf("unexpected Wasm CPU hook %s", name)
+					}
+				}
+				for fn := mod.FirstFunction(); !fn.IsNil(); fn = llvm.NextFunction(fn) {
+					if strings.HasPrefix(fn.Name(), "internal/cpu.init") && strings.Contains(fn.String(), "CPUEnvironment") {
+						t.Fatal("Wasm CPU initialization reads process overrides")
+					}
+				}
+				return
+			}
 			prepare := definition("internal/cpu.llgoPrepareCPU")
 			const prepareCall = `call void @"internal/cpu.llgoPrepareCPU"()`
 			var initBody string

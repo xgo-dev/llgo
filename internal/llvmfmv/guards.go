@@ -168,10 +168,26 @@ func (a *wideABI) intrinsicGuards(inst, fn llvm.Value) uint64 {
 	}
 	name := fn.Name()
 	switch {
+	case strings.HasPrefix(name, "llvm.fshl.v"), strings.HasPrefix(name, "llvm.fshr.v"):
+		// VBMI2 shifts two input vectors together. Single-input dword and
+		// qword rotates are part of the ordinary AVX512 bundle.
+		bits := inst.Type().ElementType().IntTypeWidth()
+		if inst.Operand(0) == inst.Operand(1) {
+			if bits == 32 || bits == 64 {
+				return predicateBits["x86.avx512"]
+			}
+		} else if bits == 16 || bits == 32 || bits == 64 {
+			return predicateBits["x86.avx512vbmi2"]
+		}
+	case strings.HasPrefix(name, "llvm.ctlz.v"):
+		bits := inst.Type().ElementType().IntTypeWidth()
+		if bits == 32 || bits == 64 {
+			return predicateBits["x86.avx512"]
+		}
 	case strings.HasPrefix(name, "llvm.fma."), strings.HasPrefix(name, "llvm.fmuladd."):
 		return predicateBits["x86.fma"]
 	case strings.HasPrefix(name, "llvm.clmul."):
-		return predicateBits["x86.avx512vpclmulqdq"]
+		return predicateBits[vpclmul512Query]
 	case strings.HasPrefix(name, "llvm.experimental.vector.compress."), strings.HasPrefix(name, "llvm.masked.expandload."):
 		if a.data.TypeSizeInBits(fn.GlobalValueType().ReturnType().ElementType()) < 32 {
 			return predicateBits["x86.avx512vbmi2"]
@@ -277,6 +293,9 @@ func (a *wideABI) operation(inst, callee llvm.Value) profile {
 	case llvm.Call, llvm.Invoke:
 		if callee.IsNil() || callee.IntrinsicID() == 0 {
 			p.width = a.callWidth(inst)
+			if op, ok := a.guardedMethods[callee]; ok && replaceableSIMDCall(inst, callee) {
+				p.isa = op.feature
+			}
 			return p
 		}
 		p.isa = a.intrinsicGuards(inst, callee)
@@ -293,6 +312,7 @@ func (a *wideABI) operation(inst, callee llvm.Value) profile {
 		case w > 128:
 			p.width = 256
 		}
+		p.isa |= packedConversionOrShuffleISA(inst, typ, p.width)
 		// AVX2 also supplies packed integer arithmetic for YMM registers.
 		if p.width != 0 && typ.ElementType().TypeKind() == llvm.IntegerTypeKind {
 			switch inst.InstructionOpcode() {
@@ -302,4 +322,31 @@ func (a *wideABI) operation(inst, callee llvm.Value) profile {
 		}
 	}
 	return p
+}
+
+// A width-only ZMM body guarantees AVX512F. A source AVX512 guard also
+// admits BW word/byte shuffles, narrowing moves, and DQ/VL integer-to-float
+// conversions. A source AVX guard admits the VEX widening moves in XMM.
+func packedConversionOrShuffleISA(inst llvm.Value, typ llvm.Type, width int) uint64 {
+	elem := typ.ElementType()
+	switch inst.InstructionOpcode() {
+	case llvm.ShuffleVector:
+		if width == 512 && elem.TypeKind() == llvm.IntegerTypeKind && (elem.IntTypeWidth() == 8 || elem.IntTypeWidth() == 16) {
+			return predicateBits["x86.avx512"]
+		}
+	case llvm.Trunc:
+		if elem.IntTypeWidth() >= 8 {
+			return predicateBits["x86.avx512"]
+		}
+	case llvm.SExt, llvm.ZExt:
+		if width == 0 && inst.Operand(0).Type().ElementType().IntTypeWidth() >= 8 {
+			return featureAVX
+		}
+	case llvm.SIToFP, llvm.UIToFP:
+		bits := inst.Operand(0).Type().ElementType().IntTypeWidth()
+		if bits == 64 || bits == 32 && inst.InstructionOpcode() == llvm.UIToFP {
+			return predicateBits["x86.avx512"]
+		}
+	}
+	return 0
 }
