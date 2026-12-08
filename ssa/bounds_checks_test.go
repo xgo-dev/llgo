@@ -46,8 +46,6 @@ func TestBoundsCheckModesIR(t *testing.T) {
 // A wide unsigned high bound on 386 can have a valid low word. The
 // slicing fast path must compare the original i64 before using that word.
 func TestTwoIndexSliceFastPath(t *testing.T) {
-	t.Setenv("GOOS", "windows")
-	t.Setenv("GOARCH", "386")
 	for _, level := range []optlevel.Level{optlevel.O0, optlevel.O1, optlevel.O2, optlevel.O3, optlevel.Os, optlevel.Oz} {
 		t.Run(level.String(), func(t *testing.T) {
 			prog := ssatest.NewProgram(t, &ssa.Target{GOOS: "windows", GOARCH: "386", OptLevel: level})
@@ -64,33 +62,48 @@ func TestTwoIndexSliceFastPath(t *testing.T) {
 			b := fn.MakeBody(1)
 			b.Return(b.Slice(fn.Param(0), fn.Param(1), fn.Param(2), ssa.Expr{}))
 			b.EndBuild()
-			ir := pkg.Module().NamedFunction(fn.Name()).String()
-			if !strings.Contains(ir, ".NewSlice2\"(") {
-				t.Fatalf("missing bounds helper:\n%s", ir)
+			function := pkg.Module().NamedFunction(fn.Name())
+			helper := pkg.Module().NamedFunction(ssa.PkgRuntime + ".NewSlice2")
+			if helper.IsNil() || helper.FirstUse().IsNil() || !helper.FirstUse().NextUse().IsNil() {
+				t.Fatalf("expected one NewSlice2 call:\n%s", function)
 			}
+			call := helper.FirstUse().User()
+			block := call.InstructionParent()
+			entry := function.EntryBasicBlock()
 			if level != optlevel.O2 && level != optlevel.O3 {
-				if strings.Contains(ir, "br i1") {
-					t.Fatalf("unexpected inline bounds check:\n%s", ir)
+				if block != entry {
+					t.Fatalf("expected the runtime to construct the slice:\n%s", function)
 				}
 				return
 			}
-			if strings.Count(ir, "icmp ugt i64") != 2 {
-				t.Fatalf("expected full-width comparisons for both bounds:\n%s", ir)
+			branch := entry.LastInstruction()
+			if branch.InstructionOpcode() != llvm.Br || branch.SuccessorsCount() != 2 ||
+				branch.Successor(0) != block || block.LastInstruction().InstructionOpcode() != llvm.Ret {
+				t.Fatalf("expected the failing bounds check to end at NewSlice2:\n%s", function)
 			}
-			// The call belongs to the failure block; the success block builds
-			// the slice from the original base and the caller's indices.
-			blocks := strings.Split(ir, "\n\n")
-			var failure, success bool
-			for _, block := range blocks {
-				if strings.Contains(block, ".NewSlice2\"(") {
-					failure = !strings.Contains(block, "icmp ugt")
+			// Check the branch's operands against the full-width index and the
+			// values passed to the runtime, regardless of comparison order.
+			failed := branch.Operand(0)
+			if failed.IsABinaryOperator().IsNil() || failed.InstructionOpcode() != llvm.Or {
+				t.Fatalf("expected a branch on either invalid bound:\n%s", function)
+			}
+			high := function.Param(2)
+			var aboveCap, aboveHigh bool
+			for i := 0; i < failed.OperandsCount(); i++ {
+				cmp := failed.Operand(i)
+				if cmp.IsAICmpInst().IsNil() || cmp.IntPredicate() != llvm.IntUGT {
+					continue
 				}
-				if strings.Contains(block, "getelementptr i32") && strings.Contains(block, "ret ") {
-					success = !strings.Contains(block, ".NewSlice2")
+				left, right := cmp.Operand(0), cmp.Operand(1)
+				if left == high && (!right.IsASExtInst().IsNil() || !right.IsAZExtInst().IsNil()) && right.Operand(0) == call.Operand(2) {
+					aboveCap = true
+				}
+				if left == call.Operand(3) && right == high {
+					aboveHigh = true
 				}
 			}
-			if !failure || !success {
-				t.Fatalf("slice check did not separate the failure call from the success path:\n%s", ir)
+			if !aboveCap || !aboveHigh {
+				t.Fatalf("expected unsigned high > cap or low > high with the original high bound:\n%s", function)
 			}
 		})
 	}

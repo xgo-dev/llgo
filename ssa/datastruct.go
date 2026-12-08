@@ -515,8 +515,8 @@ func (b Builder) Slice(x, low, high, max Expr) (ret Expr) {
 		}
 		level := prog.Target().effectiveOptLevel()
 		if x.kind == vkSlice && (level == optlevel.O2 || level == optlevel.O3) {
-			// Check the full-width indices before using their native-width values.
-			// Unsigned comparisons also reject negative indices against cap >= 0.
+			// Keep these full-width comparisons in sync with runtime.NewSlice2.
+			// Every input on the failure edge must panic in that helper.
 			limit, _ := b.boundsArg(nCap)
 			highBad := llvm.CreateICmp(b.impl, llvm.IntUGT, highArg.impl, limit.impl)
 			lowBad := llvm.CreateICmp(b.impl, llvm.IntUGT, lowArg.impl, highArg.impl)

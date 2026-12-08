@@ -405,11 +405,11 @@ func (p *context) importInlineBody(original *ssa.Function) {
 		original.Pkg == p.goPkg || llssa.PathOf(original.Pkg.Pkg) == p.pkg.Path() || p.inlineChecked[original] {
 		return
 	}
-	// A fixed-width slice load should expose its Go bounds check and native
-	// array load even when unrelated calls have exhausted the module budget.
+	// Once the ordinary budget is spent, only the SIMD packages can still
+	// supply priority imports. Skip target resolution for unrelated calls.
 	level := p.prog.Target().OptLevel
-	priority := (level == optlevel.O2 || level == optlevel.O3) && prioritySIMDInline(original)
-	if p.inlineCost >= moduleBudget && !priority {
+	speed := level == optlevel.O2 || level == optlevel.O3
+	if p.inlineCost >= moduleBudget && (!speed || !strings.HasPrefix(original.Pkg.Pkg.Path(), "simd/")) {
 		return
 	}
 	if p.inlineChecked == nil {
@@ -431,7 +431,9 @@ func (p *context) importInlineBody(original *ssa.Function) {
 		budget = inlineBodyBudget
 	}
 	moduleCost := cost
-	if priority {
+	// At O2/O3, fixed-width Len and full Load bodies use only the individual
+	// function budget. Classify the body selected by patch resolution.
+	if speed && prioritySIMDInline(fn) {
 		moduleCost = 0
 	}
 	if cost > budget || p.inlineCost+moduleCost > moduleBudget ||
