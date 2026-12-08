@@ -637,28 +637,8 @@ func buildInvocation(inv Invocation, plan *initialBuildPlan) (result []Package, 
 	if err != nil {
 		return nil, err
 	}
-	if conf.PGO == nil {
-		pgoPath := conf.PGOProfile
-		switch pgoPath {
-		case "", "off":
-			// No profile-guided optimization.
-		case "auto":
-			pgoPath = filepath.Join(dir, "default.pgo")
-			if _, statErr := os.Stat(pgoPath); statErr != nil {
-				pgoPath = ""
-			}
-			fallthrough
-		default:
-			if pgoPath != "" {
-				conf.PGO, err = pgo.Load(pgoPath)
-				if err != nil {
-					return nil, err
-				}
-				if conf.Verbose {
-					fmt.Fprintf(os.Stderr, "llgo: loaded PGO profile %s (%d samples)\n", pgoPath, conf.PGO.Total())
-				}
-			}
-		}
+	if err := conf.loadPGOProfile(dir); err != nil {
+		return nil, err
 	}
 	// Keep child Go invocations (notably cmptest's baseline) on the same
 	// architecture level as the LLVM build. GOOS/GOARCH retain their existing

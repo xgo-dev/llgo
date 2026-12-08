@@ -4,6 +4,7 @@ go 1.27.0
 
 require (
 	github.com/coder/websocket v1.8.15
+	github.com/google/pprof v0.0.0-20260709232956-b9395ee17fa0
 	github.com/goplus/cobra v1.9.12 //xgo:class
 	github.com/goplus/gogen v1.26.7
 	github.com/goplus/lib v0.7.1
