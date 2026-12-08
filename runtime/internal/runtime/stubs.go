@@ -15,11 +15,16 @@ import (
 //go:linkname srand C.srand
 func srand(uint32)
 
-func fastrand64() uint64 {
-	n := uint64(fastrand())
-	n += 0xa0761d6478bd642f
-	hi, lo := math.Mul64(n, n^0xe7037ed1a0b428db)
-	return hi ^ lo
+// Fastrand exposes the core random source to the public runtime compatibility
+// package. Compiler-lowered maps and channels call fastrand directly.
+func Fastrand() uint32 {
+	return fastrand()
+}
+
+// Fastrand64 exposes the core 64-bit random source to the public runtime
+// compatibility package.
+func Fastrand64() uint64 {
+	return fastrand64()
 }
 
 func init() {

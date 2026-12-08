@@ -87,8 +87,10 @@ func TestWasmFSSnapshotSourcePatch(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := ctx.fsSnapshot != nil
-	if changed != want || (overlay[path] != nil) != want || (len(files) != 0) != want {
+	if ctx.fsSnapshot == nil {
+		t.Fatalf("unrecognized syscall/fs_js.go in %s", goroot)
+	}
+	if !changed || overlay[path] == nil || len(files) == 0 {
 		t.Fatalf("source and helper must be selected together, got changed=%v overlay=%v files=%v", changed, overlay[path] != nil, files)
 	}
 	changed, _, _, err = applySourcePatchForPkg(map[string][]byte{path: source}, nil, env.LLGoRuntimeDir(), goroot, "syscall", ctx)

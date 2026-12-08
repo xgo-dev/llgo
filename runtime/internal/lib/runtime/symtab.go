@@ -507,7 +507,7 @@ func funcInfoForSymbol(symbol string, record *runtimeFuncInfoRecord) *runtimeFun
 	if runtimeFuncInfoStrings == nil || runtimeFuncInfoStringOffsets == nil || runtimeFuncInfoCount > 1<<20 || runtimeFuncInfoHashMask > 1<<22 {
 		return nil
 	}
-	if runtimeFuncInfoHash != nil && runtimeFuncInfoHashMask != 0 {
+	if !funcInfoPrebuiltOnly() && runtimeFuncInfoHash != nil && runtimeFuncInfoHashMask != 0 {
 		slot := funcInfoHashString(symbol) & runtimeFuncInfoHashMask
 		for probes := uintptr(0); probes <= runtimeFuncInfoHashMask; probes++ {
 			idx := *(*uint16)(unsafe.Add(unsafe.Pointer(runtimeFuncInfoHash), slot*unsafe.Sizeof(*runtimeFuncInfoHash)))
@@ -661,13 +661,11 @@ func reportRuntimeFuncPCDebug() {
 	if !runtimeFuncInfoDebugEnabled() {
 		return
 	}
-	entrySrc := runtimeFuncInfoDebugSource(runtimeFuncPCFramesFromSites)
-	if runtimeFuncPCFramesPrebuilt {
-		entrySrc = "prebuilt"
-	}
-	frameCount := len(runtimeFuncPCFrames)
-	if runtimeFuncPCFramesPrebuilt {
-		frameCount = prebuiltFrameCount()
+	entrySrc := "prebuilt"
+	frameCount := prebuiltFrameCount()
+	if !funcInfoPrebuiltOnly() && !runtimeFuncPCFramesPrebuilt {
+		entrySrc = runtimeFuncInfoDebugSource(runtimeFuncPCFramesFromSites)
+		frameCount = len(runtimeFuncPCFrames)
 	}
 	println("llgo funcinfo: func table frames=", frameCount,
 		" buckets=", len(runtimeFuncPCIndex.buckets),
@@ -860,7 +858,7 @@ func initRuntimeFuncPCFramesOnce() {
 	if runtimeFuncInfoCount > 1<<20 {
 		return
 	}
-	if adoptPrebuiltFuncPCTable() {
+	if adoptPrebuiltFuncPCTable() || funcInfoPrebuiltOnly() {
 		return
 	}
 	// Keep potentially large materialization loops free of append and checked
@@ -1210,7 +1208,7 @@ func runtimePCFindRange(index runtimePCFindIndex, n int, pc uintptr) (int, int, 
 // table to jump near the containing function, then scan the sorted frame table
 // inside that narrow range.
 func runtimeFuncPCFrameIndex(pc uintptr) int {
-	if runtimeFuncPCFramesPrebuilt {
+	if runtimeFuncPCFramesPrebuilt || funcInfoPrebuiltOnly() {
 		return prebuiltFrameIndex(pc)
 	}
 	frames := runtimeFuncPCFrames
@@ -1365,7 +1363,7 @@ func coldFuncInfoScanRange(start, end, size, pc uintptr, bestDelta uintptr) (uin
 var coldFuncPCLookupCount uint32
 
 func coldFuncPCLookupBudget() bool {
-	if prebuiltFuncPCTablePresent() {
+	if funcInfoPrebuiltOnly() || prebuiltFuncPCTablePresent() {
 		// The prebuilt table makes first-use initialization cheap; skip the
 		// scan/dladdr path entirely and let the caller fall through to it.
 		return false
@@ -1461,7 +1459,7 @@ func init() {
 }
 
 func coldFuncInfoEntryLookup(pc uintptr) (pcSymbol, bool) {
-	if pc == 0 || prebuiltFuncPCTablePresent() {
+	if pc == 0 || funcInfoPrebuiltOnly() || prebuiltFuncPCTablePresent() {
 		return pcSymbol{}, false
 	}
 	bestDelta := uintptr(runtimeFuncPCEntrySlack) + 1
@@ -1491,7 +1489,7 @@ func funcPCFrameForPC(pc uintptr) (pcSymbol, bool) {
 		return pcSymbol{}, false
 	}
 	var frame runtimeFuncPCFrame
-	if runtimeFuncPCFramesPrebuilt {
+	if runtimeFuncPCFramesPrebuilt || funcInfoPrebuiltOnly() {
 		frame = prebuiltFrame(idx)
 	} else {
 		frame = runtimeFuncPCFrames[idx]
@@ -1504,7 +1502,7 @@ func funcPCFrameForEntryPC(pc uintptr) (pcSymbol, bool) {
 		return pcSymbol{}, false
 	}
 	initRuntimeFuncPCFrames()
-	if runtimeFuncPCFramesPrebuilt {
+	if runtimeFuncPCFramesPrebuilt || funcInfoPrebuiltOnly() {
 		// Prebuilt entries are true symbol starts (normalized against the
 		// symbol table by the link-phase tool), so no slack is needed.
 		idx := prebuiltFrameIndex(pc)
@@ -1652,7 +1650,10 @@ func initRuntimePCLineFramesOnce() {
 	frameBase := unsafe.Pointer(&frames[0])
 	frameSize := unsafe.Sizeof(frames[0])
 	nframes := 0
-	symbolBuf := make([]byte, 0, maxFuncInfoSymbolLen()+1)
+	var symbolBuf []byte
+	if !funcInfoPrebuiltOnly() {
+		symbolBuf = make([]byte, 0, maxFuncInfoSymbolLen()+1)
+	}
 	// Sites vastly outnumber distinct functions and files, so materialize the
 	// per-function strings and entry PCs once and the file strings once
 	// per file ID. Building them per site used to dominate first-use latency.
@@ -1666,7 +1667,7 @@ func initRuntimePCLineFramesOnce() {
 	funcCache := make([]pcLineFuncInfo, runtimeFuncInfoCount+1)
 	funcCacheBase := unsafe.Pointer(&funcCache[0])
 	funcCacheSize := unsafe.Sizeof(funcCache[0])
-	fileCache := make(map[uint64]string)
+	var fileCache runtimeFileCache
 	var scratch runtimeFuncInfoRecord
 	for i := uintptr(0); i < nsite; i++ {
 		site := (*runtimePCSiteRecord)(unsafe.Pointer(start + i*size))
@@ -1682,7 +1683,7 @@ func initRuntimePCLineFramesOnce() {
 		fc := (*pcLineFuncInfo)(unsafe.Add(funcCacheBase, uintptr(rec.funcIndex)*funcCacheSize))
 		if !fc.resolved {
 			fc.entry = funcEntryForIndex(rec.funcIndex)
-			if fc.entry == 0 {
+			if fc.entry == 0 && !funcInfoPrebuiltOnly() {
 				fc.entry = symbolPCFuncInfoName(symbolBuf, fn.symbolPkg, fn.symbolName)
 			}
 			fc.function = publicFunctionName(funcInfoJoinName(fn.namePkg, fn.nameName))
@@ -1702,9 +1703,9 @@ func initRuntimePCLineFramesOnce() {
 		fileID := uint64(rec.fileRoot)<<32 | uint64(rec.fileName)
 		if fileID != 0 {
 			var ok bool
-			if file, ok = fileCache[fileID]; !ok {
+			if file, ok = fileCache.get(fileID); !ok {
 				file = funcInfoJoinFile(rec.fileRoot, rec.fileName)
-				fileCache[fileID] = file
+				fileCache.put(fileID, file)
 			}
 		}
 		if file == "" {
@@ -2071,11 +2072,74 @@ func prebuiltTextContains(pc uintptr) bool {
 	if n := len(runtimePrebuiltFtab); n > 0 {
 		return pc >= runtimePrebuiltBase && pc-runtimePrebuiltBase < uintptr(runtimePrebuiltFtab[n-1].entryOff)
 	}
+	if funcInfoPrebuiltOnly() {
+		return false
+	}
 	if frames := runtimeFuncPCFrames; len(frames) > 0 {
 		const lastFuncSlack = 1 << 20
 		return pc >= frames[0].entry && pc < frames[len(frames)-1].entry+lastFuncSlack
 	}
 	return false
+}
+
+// runtimeFileCache is a minimal open-addressed table keyed by non-zero
+// (fileRoot, fileName) pairs so PCLN initialization does not pull the Go
+// runtime hash-map implementation into map-free executables.
+type runtimeFileCacheEntry struct {
+	key uint64
+	val string
+}
+
+type runtimeFileCache struct {
+	entries []runtimeFileCacheEntry
+	used    int
+}
+
+func (c *runtimeFileCache) get(key uint64) (string, bool) {
+	if len(c.entries) == 0 {
+		return "", false
+	}
+	mask := uint64(len(c.entries) - 1)
+	slot := ((key * 0x9e3779b97f4a7c15) >> 32) & mask
+	for {
+		e := c.entries[slot]
+		if e.key == 0 {
+			return "", false
+		}
+		if e.key == key {
+			return e.val, true
+		}
+		slot = (slot + 1) & mask
+	}
+}
+
+func (c *runtimeFileCache) put(key uint64, val string) {
+	if len(c.entries) == 0 {
+		c.entries = make([]runtimeFileCacheEntry, 32)
+	} else if (c.used+1)*2 > len(c.entries) {
+		old := c.entries
+		c.entries = make([]runtimeFileCacheEntry, len(old)*2)
+		c.used = 0
+		for _, e := range old {
+			if e.key != 0 {
+				c.put(e.key, e.val)
+			}
+		}
+	}
+	mask := uint64(len(c.entries) - 1)
+	slot := ((key * 0x9e3779b97f4a7c15) >> 32) & mask
+	for {
+		if c.entries[slot].key == 0 {
+			c.entries[slot] = runtimeFileCacheEntry{key: key, val: val}
+			c.used++
+			return
+		}
+		if c.entries[slot].key == key {
+			c.entries[slot].val = val
+			return
+		}
+		slot = (slot + 1) & mask
+	}
 }
 
 // frameSymbolResultCache memoizes full symbolization results per pc. Deep

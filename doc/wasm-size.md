@@ -67,7 +67,8 @@ registration. The single-worker timer scheduler likewise attaches its hooks
 when a real timer is first started or reset. Full LTO can discard each
 implementation when its registration is unreachable.
 
-Named Emscripten size executables with DCE and Full LTO also try Closure's
+Named Emscripten Wasm32 and Wasm64 executables built with
+`-Oz -lto=full -deadcodedrop -globaldce=false` and `-wasm-opt=size` try Closure's
 SIMPLE optimization at final link. SIMPLE preserves property names used by
 host code through `Module.FS` and other runtime exports. Emscripten's default
 optimizer handles builds where Closure is unavailable or fails. Builds with
@@ -103,8 +104,9 @@ in `errors` to the concrete-target check in `errors.As`, which caches the
 descriptor on first use. Programs that only construct or compare errors can
 release that reflection code at link time.
 
-In `-Oz -deadcodedrop -lto=full` builds, the compiler can lower direct
-`encoding/json.Marshal` calls to typed encoders. Closed shapes can use
+In development builds with `-Oz -lto=full -deadcodedrop -globaldce=false`,
+`encoding/json.Marshal` calls can use typed encoders. WASI release builds
+enable the same path through built-in size DCE. Closed shapes can use
 integers, booleans, strings, pointers, arrays, slices, structs and string-keyed
 maps. Custom marshalers, dynamic inputs and other reachable codec operations
 retain the standard encoder. The verbose diagnostic is
@@ -176,6 +178,24 @@ and the existing runtime methods (`cwrap`, `allocateUTF8`, `stringToUTF8`,
 JS implementation symbols are no longer published on `Module`. `EXPORT_ALL`
 controls publication, not reachability; the final pass does not remove these
 explicit runtime APIs.
+
+To opt out of Emscripten's JavaScript virtual filesystem (`Module.FS` / MEMFS)
+in single-worker Emscripten executables and save ~29 KB of generated `.mjs`
+loader code, use `-wasm-fs`:
+
+- `-wasm-fs=full` (default): keeps `Module.FS` exported even when Go's
+  filesystem bridge (`wasm_fs.js`) is omitted.
+- `-wasm-fs=auto`: passes `-sFILESYSTEM=0` and removes `FS` from
+  `EXPORTED_RUNTIME_METHODS` when closed-program analysis proves neither Go
+  `syscall` filesystem operations nor unverified C/foreign filesystem calls are
+  present; retains `Module.FS` otherwise. Auto uses staged linking even with
+  optimization and stripping off. Other runtime methods (`cwrap`,
+  `allocateUTF8`, `UTF8ToString`, `ENV`) remain available, and cached `.a`
+  package archives are shared across all `-wasm-fs` modes.
+- `-wasm-fs=none`: unconditionally passes `-sFILESYSTEM=0` and removes `FS`
+  (rejecting builds that require Go's `syscall` filesystem bridge or
+  multi-worker browser FS proxying, or that re-enable the filesystem through
+  external linker settings such as `EMCC_CFLAGS`).
 
 ## Toolchain and debugging
 

@@ -2811,12 +2811,15 @@ func (p *context) callEx(b llssa.Builder, act llssa.DoAction, call *ssa.CallComm
 		ret = p.emitDo(b, act, call, ds, false, llssa.Builtin(fn), llssa.Builder.Call, args...)
 	case *ssa.Function:
 		if act == llssa.Call {
+			if folded, ok := p.foldTargetSIMDCall(b, cv, args); ok {
+				return folded
+			}
 			if folded, ok := p.foldConstantMakeValue(b, cv, call); ok {
 				return folded
 			}
 			p.importInlineBody(cv)
 		}
-		if _, ok := p.simdOperation(cv); ok && act != llssa.Call {
+		if _, ok := p.inlineSIMDOperation(cv); ok && act != llssa.Call {
 			fn := p.compileValue(b, cv)
 			ret = p.emitDo(b, act, call, ds, mayRecover, fn, llssa.Builder.Call, p.compileValues(b, args, kind)...)
 			return

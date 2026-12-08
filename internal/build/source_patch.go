@@ -43,6 +43,7 @@ type sourcePatchBuildContext struct {
 	targetTags     []string
 	builtinFormats bool
 	fsSnapshot     []byte
+	verbose        bool
 	cgoEnabled     *bool
 }
 
@@ -463,6 +464,9 @@ func applySourcePatchForPkg(base, current map[string][]byte, runtimeDir, goroot,
 		}
 		if patched == nil {
 			delete(patchSrcs, environmentSizePatch)
+			if ctx.verbose {
+				fmt.Fprintln(os.Stderr, "llgo: retain standard environment initialization (unsupported or overlaid syscall/env_unix.go)")
+			}
 		} else {
 			ensureOverlay()
 			out[file] = patched
@@ -470,12 +474,16 @@ func applySourcePatchForPkg(base, current map[string][]byte, runtimeDir, goroot,
 	}
 	if pkgPath == "syscall" && slices.Contains(ctx.targetTags, "llgo.size.wasi") {
 		file := filepath.Join(srcDir, "fs_wasip1.go")
+		var patched []byte
 		if source, err := readOverlay(file); err == nil && base[file] == nil {
-			if patched := rewriteWASIPathState(source); patched != nil {
-				ensureOverlay()
-				out[file] = patched
-				changed = true
-			}
+			patched = rewriteWASIPathState(source)
+		}
+		if patched != nil {
+			ensureOverlay()
+			out[file] = patched
+			changed = true
+		} else if ctx.verbose {
+			fmt.Fprintln(os.Stderr, "llgo: retain WASI path state (unsupported or overlaid syscall/fs_wasip1.go)")
 		}
 	}
 	for name, src := range patchSrcs {

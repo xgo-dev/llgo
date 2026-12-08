@@ -74,6 +74,7 @@ func gorootJSRuntimeEnv(env []string) []string {
 	// flags and CI service variables can exhaust it before main starts. Give
 	// both JS baselines the same runtime environment, retaining test directives
 	// and paths needed by the runner and source-tree tests.
+	// The standalone ABI and syscall/js fixtures use dev/run_go_js_wasm.sh.
 	out := make([]string, 0, len(env))
 	for _, item := range env {
 		key, _, _ := strings.Cut(item, "=")

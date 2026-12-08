@@ -27,7 +27,7 @@ func elideWrapperPC(pc, callee uintptr) bool {
 		return false
 	}
 	var index uint32
-	if runtimeFuncPCFramesPrebuilt {
+	if runtimeFuncPCFramesPrebuilt || funcInfoPrebuiltOnly() {
 		index = prebuiltFrame(i).funcIndex
 	} else {
 		index = runtimeFuncPCFrames[i].funcIndex

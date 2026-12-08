@@ -911,7 +911,7 @@ func (p *context) funcName(fn *ssa.Function) (*types.Package, string, int) {
 		}
 		return pkg, v, goFunc
 	}
-	if _, ok := p.simdOperation(fn); ok {
+	if _, ok := p.inlineSIMDOperation(fn); ok {
 		return nil, "simd", llgoInstr
 	}
 	// Stdlib compiler intrinsics that are defined as `panic("intrinsic")` in

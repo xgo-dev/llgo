@@ -159,7 +159,7 @@ func TestSIMD128LLVM(t *testing.T) {
 				"shift":      {"icmp uge i64", "shl <4 x i32>", "ashr <4 x i32>"},
 				"saturated":  {"@llvm.sadd.sat.v16i8", "@llvm.ssub.sat.v16i8", "@llvm.smin.v16i8", "@llvm.smax.v16i8"},
 			} {
-				ir := mod.NamedFunction("main." + name).String()
+				ir := simdIRWithMethodBodies(mod.NamedFunction("main." + name))
 				for _, instruction := range instructions {
 					if !strings.Contains(ir, instruction) {
 						t.Fatalf("%s missing %s:\n%s", name, instruction, ir)
@@ -575,4 +575,23 @@ func main() {}
 			})
 		})
 	}
+}
+
+// Guarded methods expose their portable body to the caller's optimizer. A
+// baseline IR check follows those direct calls when they have not been inlined.
+func simdIRWithMethodBodies(caller llvm.Value) string {
+	var body strings.Builder
+	body.WriteString(caller.String())
+	for bb := caller.FirstBasicBlock(); !bb.IsNil(); bb = llvm.NextBasicBlock(bb) {
+		for inst := bb.FirstInstruction(); !inst.IsNil(); inst = llvm.NextInstruction(inst) {
+			if inst.IsACallInst().IsNil() {
+				continue
+			}
+			callee := inst.CalledValue()
+			if !callee.IsAFunction().IsNil() && !callee.IsDeclaration() && strings.HasPrefix(callee.Name(), "simd/archsimd.") {
+				body.WriteString(callee.String())
+			}
+		}
+	}
+	return body.String()
 }

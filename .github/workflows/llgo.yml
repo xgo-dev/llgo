@@ -127,7 +127,7 @@ jobs:
             windows_arch: arm64
             host_go_arch: arm64
             # Cold native toolchain and cache cleanup can exceed an hour.
-            job_timeout: 75
+            job_timeout: 90
           - os: windows-11-arm
             llvm: 22
             windows_abi: mingw
@@ -138,6 +138,8 @@ jobs:
             windows_abi: msvc
             windows_arch: "386"
             host_go_arch: x64
+            # Cold installations can exhaust 60 minutes before the GDB tests start.
+            job_timeout: 90
           - os: windows-2022
             llvm: 22
             windows_abi: mingw
@@ -446,7 +448,7 @@ jobs:
           LLGO_SIMD_ARTIFACT_DIR: ${{ runner.temp }}/llgo-simd-matrix
         run: |
           (cd runtime && go test -count=1 -timeout=2m ./internal/runtime/math)
-          go test -count=1 -timeout=2m ./test/simd/... ./test/std/simd
+          go test -v -count=1 -timeout=2m ./test/simd/... ./test/std/simd
           bash dev/test_native_simd.sh
 
       - name: Upload failed native SIMD executables
@@ -1120,9 +1122,8 @@ jobs:
     if: needs.prepare.outputs.run_code_ci == 'true'
     needs: prepare
     name: wasm-runtime (${{ matrix.suite }})
-    # Cold setup plus the complete JavaScript SIMD/LTO matrix can exceed
-    # an hour. Keep the original budget for the other suites.
-    timeout-minutes: ${{ matrix.suite == 'simd' && 75 || 60 }}
+    # A cold SIMD run reaches Memory64 Full LTO near the 60-minute limit.
+    timeout-minutes: ${{ matrix.suite == 'simd' && 90 || 60 }}
     strategy:
       fail-fast: false
       matrix:
@@ -1243,9 +1244,16 @@ jobs:
             fi
           done
           for profile in J32-GoJS J32-Emscripten J64-Emscripten W32-WASI; do
-            go test ./test/goroot -run '^TestGoRootRunCases$' -count=1 -timeout=4m -v -args \
+            build_timeout=3m
+            test_timeout=4m
+            if [[ "$profile" == *-Emscripten ]]; then
+              # Cold Emscripten links for the generated initializer can exceed 3m.
+              build_timeout=5m
+              test_timeout=7m
+            fi
+            go test ./test/goroot -run '^TestGoRootRunCases$' -count=1 -timeout="$test_timeout" -v -args \
               -llgo "$LLGO" -goroot "$(go env GOROOT)" -directive-mode ci \
-              -case '^cmplxdivide\.go$' -wasm-profile "$profile"
+              -case '^cmplxdivide\.go$' -wasm-profile "$profile" -build-timeout "$build_timeout"
           done
 
       - name: Compare WebAssembly EH encodings and Go/C++ boundary
@@ -1263,6 +1271,15 @@ jobs:
           CHROME: ${{ steps.setup-chrome.outputs.chrome-path }}
           LLGO: ${{ runner.temp }}/llgo-bin/llgo
         run: python3 dev/test_wasm_pclntab.py --browser
+
+      - name: Test WebAssembly random data and callbacks in Chrome
+        if: matrix.suite == 'runtime'
+        timeout-minutes: 10
+        env:
+          BROWSER_BIN: ${{ steps.setup-chrome.outputs.chrome-path }}
+          LLGO: ${{ runner.temp }}/llgo-bin/llgo
+          LLGO_BUILD_CACHE: "1"
+        run: dev/test_wasm_browser.sh
 
       - name: Test WebAssembly target profiles
         if: matrix.suite == 'runtime'
@@ -1378,7 +1395,7 @@ jobs:
         shell: bash
         run: |
           GOOS=js GOARCH=wasm go test \
-            -exec="$(go env GOROOT)/lib/wasm/go_js_wasm_exec" \
+            -exec="'$PWD/dev/run_go_js_wasm.sh' '$(go env GOROOT)/lib/wasm/go_js_wasm_exec'" \
             -run '^TestJS(Call|Host)' -count=1 -timeout=30s \
             ./internal/build/testdata/wasm-test
 
@@ -1419,7 +1436,7 @@ jobs:
 
       - name: Run caller and large-function regressions on browser targets
         if: matrix.suite == 'test-command'
-        timeout-minutes: 15
+        timeout-minutes: 20
         env:
           LLGO: ${{ runner.temp }}/llgo-bin/llgo
           LLGO_BUILD_CACHE: "1"
@@ -1430,7 +1447,12 @@ jobs:
           done
           GOOS=js GOARCH=wasm "$LLGO" test -v -count=1 -timeout=90s ./test/std/runtime
           for profile in J32-Emscripten J64-Emscripten J32-GoJS; do
+            build_timeout=3m
+            if [[ "$profile" == *-Emscripten ]]; then
+              build_timeout=5m
+            fi
             go test ./test/goroot -v -run '^TestGoRootRunCases$' -count=1 -timeout=10m -args \
               -goroot "$(go env GOROOT)" -llgo "$LLGO" -wasm-profile "$profile" -directive-mode ci -dirs .,fixedbugs \
-              -case '^(clearfat\.go|nilptr2?\.go|fixedbugs/issue(22662|5856)\.go)$' -min-swap-free-mib=0
+              -case '^(clearfat\.go|nilptr2?\.go|fixedbugs/issue(22662|5856)\.go)$' \
+              -min-swap-free-mib=0 -build-timeout "$build_timeout"
           done

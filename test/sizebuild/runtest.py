@@ -213,9 +213,10 @@ def full_lto_codec_probe(llgo, directory, env, target, runner, suffix, browser=F
         fixtures.append(("wasm-literal-stdout-and-file", "console and file writes ok",
                          stdout_marker, True))
         fixtures.append(("native-map-init", "true true true", "llgo: omit unused map initializers", True))
-        fixtures.append(("wasm-environment-finalizer", "finalizer environment lookup ok",
-                         "llgo: omit unobserved WASI environment snapshot", False))
     if target == "wasi" or linux_amd64 or mac_arm64:
+        snapshot_target = "WASI" if target == "wasi" else "native"
+        fixtures.append(("wasm-environment-finalizer", "finalizer environment lookup ok",
+                         f"llgo: omit unobserved {snapshot_target} environment snapshot", False))
         fixtures.append(("typed-stdout", "% {17 [true false] lab} true\n{17 [true false] lab}\n42.125\nvalue",
                          "llgo: specialize default value formatting", True))
         environment_marker = readonly_env_marker if target == "wasi" else "llgo: specialize native read-only environment"
@@ -289,7 +290,18 @@ def full_lto_codec_probe(llgo, directory, env, target, runner, suffix, browser=F
         if (linux_amd64 or mac_arm64) and fixture == "wasm-literal-stdout":
             if descriptor_writer_marker not in log:
                 raise RuntimeError(f"{target}: missing descriptor writer")
+            if "llgo: specialize native single-goroutine runtime" not in log:
+                raise RuntimeError(f"{target} {fixture}: single-goroutine specialization missing\n{log}")
+            if "llgo: omit unobserved native environment snapshot" not in log:
+                raise RuntimeError(f"{target} {fixture}: unobserved native environment snapshot retained\n{log}")
             native_stdout_pipe_probe(artifact, env)
+            cpu_diag = subprocess.run([str(artifact)], cwd=ROOT, env=dict(env, GODEBUG="cpu.llgo_unknown=on"),
+                                      capture_output=True, text=True, timeout=60)
+            if cpu_diag.returncode != 0 or 'GODEBUG: unknown cpu feature "llgo_unknown"' not in cpu_diag.stderr:
+                raise RuntimeError(f"{target} {fixture}: GODEBUG=cpu.* startup diagnostic missing: {cpu_diag}")
+        if (linux_amd64 or mac_arm64) and fixture in ("wasm-environment-readonly", "wasm-environment-mutable"):
+            if "llgo: omit unobserved native environment snapshot" in log:
+                raise RuntimeError(f"{target} {fixture}: observed native environment snapshot omitted\n{log}")
         if wasi_stdout or wasi_readonly_env:
             # The size report precedes stderr, where verbose diagnostics appear.
             report, _ = json.JSONDecoder().raw_decode(log)
@@ -350,6 +362,175 @@ def emscripten_startup_probe(llgo, directory, env, target, runner, browser):
             command([runner[0], str(ROOT / "dev/test_wasm_browser.mjs"), str(artifact), expected],
                     env, timeout=90)
         print(f"{target} Full LTO {fixture} used direct entry", flush=True)
+
+    for fixture, expected in (
+        ("fmtprintf", "Hello, world"),
+        ("fmtprintf-struct", "{17 [true false] lab}"),
+    ):
+        artifact = startup_dir / f"{fixture}.mjs"
+        log = command([str(llgo), "build", f"-target={target}", "-Oz", "-lto=full", "-deadcodedrop",
+                       "-globaldce=false", "-debug-artifact=none", "-compiler-verbose",
+                       "-o", str(artifact), f"./benchmark/binary_size/{fixture}"], env)
+        for required in (
+            "llgo: specialize closed literal stdout",
+            "llgo: use the stdout descriptor writer",
+            "llgo: omit unobserved Emscripten filesystem snapshot",
+            "llgo: omit Emscripten scheduler after link reachability check",
+        ):
+            if required not in log:
+                raise RuntimeError(f"{target} {fixture}: missing {required!r}\n{log}")
+        manifest = json.loads(artifact.with_suffix(".wasm-manifest.json").read_text(encoding="utf-8"))
+        if "-sASYNCIFY=1" not in manifest["link_flags"] or "-lembind" in manifest["link_flags"]:
+            raise RuntimeError(f"{target} {fixture}: expected Asyncify for host stdout and no embind")
+        if ("wasm_fs.js" in artifact.read_text(encoding="utf-8")
+                or artifact.with_name("wasm_fs.js").exists()
+                or any(entry["path"] == "wasm_fs.js" for entry in manifest["artifacts"])):
+            raise RuntimeError(f"{target} {fixture}: closed fmt entry retained the Go filesystem host")
+        command([runner[0], str(ROOT / "test/sizebuild/wasm-filesystem-host-api.mjs"),
+                 str(artifact)], env, timeout=90)
+        actual = command([*runner, str(artifact)], env, timeout=90)
+        if actual.strip() != expected:
+            raise RuntimeError(f"{target} {fixture}: expected {expected!r}, got {actual!r}")
+        if browser:
+            command([runner[0], str(ROOT / "dev/test_wasm_browser.mjs"), str(artifact), expected],
+                    env, timeout=90)
+        print(f"{target} Full LTO {fixture} omitted scheduler and browser FS host", flush=True)
+
+    nofs_artifact = startup_dir / "fmtprintf-nofs.mjs"
+    nofs_log = command([str(llgo), "build", f"-target={target}", "-Oz", "-lto=full", "-deadcodedrop",
+                        "-globaldce=false", "-debug-artifact=none", "-compiler-verbose", "-wasm-fs=auto",
+                        "-o", str(nofs_artifact), "./benchmark/binary_size/fmtprintf"], env)
+    for required in (
+        "llgo: omit unobserved Emscripten filesystem snapshot",
+        "llgo: omit Emscripten scheduler after link reachability check",
+        "llgo: omit Emscripten virtual filesystem (-sFILESYSTEM=0)",
+    ):
+        if required not in nofs_log:
+            raise RuntimeError(f"{target} fmtprintf -wasm-fs=auto: missing {required!r}\n{nofs_log}")
+    nofs_manifest = json.loads(nofs_artifact.with_suffix(".wasm-manifest.json").read_text(encoding="utf-8"))
+    if "-sFILESYSTEM=0" not in nofs_manifest["link_flags"] or nofs_manifest.get("filesystem") != "none":
+        raise RuntimeError(f"{target} fmtprintf -wasm-fs=auto: unexpected manifest {nofs_manifest}")
+    full_mjs_size = (startup_dir / "fmtprintf.mjs").stat().st_size
+    nofs_mjs_size = nofs_artifact.stat().st_size
+    if full_mjs_size - nofs_mjs_size < 20000:
+        raise RuntimeError(f"{target} fmtprintf -wasm-fs=auto: expected >20KB .mjs reduction ({full_mjs_size} -> {nofs_mjs_size})")
+    nofs_abi_script = (
+        'import assert from "node:assert/strict";\n'
+        'import { pathToFileURL } from "node:url";\n'
+        'const { default: init } = await import(pathToFileURL(process.argv[1]));\n'
+        'const m = await init({ noInitialRun: true });\n'
+        'assert.equal(m.FS, undefined, "Module.FS should be omitted under -wasm-fs=auto");\n'
+        'assert.equal(typeof m.cwrap, "function");\n'
+        'assert.equal(m.UTF8ToString(m.allocateUTF8("ok")), "ok");\n'
+    )
+    command([runner[0], "--input-type=module", "-e", nofs_abi_script, str(nofs_artifact)], env, timeout=90)
+    if command([*runner, str(nofs_artifact)], env, timeout=90).strip() != "Hello, world":
+        raise RuntimeError(f"{target} fmtprintf -wasm-fs=auto: output mismatch")
+    if browser:
+        command([runner[0], str(ROOT / "dev/test_wasm_browser.mjs"), str(nofs_artifact), "Hello, world"],
+                env, timeout=90)
+    rejected = subprocess.run([str(llgo), "build", f"-target={target}", "-Oz", "-lto=full", "-deadcodedrop",
+                               "-globaldce=false", "-debug-artifact=none", "-wasm-fs=none",
+                               "-o", str(startup_dir / "stdfiles-none.mjs"),
+                               "./internal/build/testdata/wasm-standard-files"],
+                              cwd=ROOT, env=env, capture_output=True, text=True, timeout=90)
+    if rejected.returncode == 0 or "syscall filesystem support is required" not in rejected.stderr:
+        raise RuntimeError(f"{target} wasm-standard-files -wasm-fs=none: expected rejection\n{rejected}")
+    print(f"{target} Full LTO -wasm-fs=auto/none omitted Module.FS ({full_mjs_size} -> {nofs_mjs_size} B .mjs) and rejected FS-dependent none", flush=True)
+
+    nul_dir = startup_dir / "fmtprintf-nul"
+    nul_dir.mkdir(exist_ok=True)
+    (nul_dir / "go.mod").write_text("module emscripten.probe.nul\n\ngo 1.24\n", encoding="utf-8")
+    (nul_dir / "main.go").write_text(
+        'package main\n'
+        'import "fmt"\n'
+        'func main() {\n'
+        '\tn, err := fmt.Printf("before\\x00after\\n")\n'
+        '\tif n != 13 || err != nil {\n'
+        '\t\tpanic("unexpected stdout write count or error")\n'
+        '\t}\n'
+        '}\n',
+        encoding="utf-8",
+    )
+    nul_artifact = startup_dir / "fmtprintf-nul.mjs"
+    nul_log = command([str(llgo), "build", f"-target={target}", "-Oz", "-lto=full", "-deadcodedrop",
+                       "-globaldce=false", "-debug-artifact=none", "-compiler-verbose",
+                       "-o", str(nul_artifact), "."], env, cwd=nul_dir)
+    for required in (
+        "llgo: specialize closed literal stdout",
+        "llgo: use the stdout descriptor writer",
+        "llgo: omit Emscripten scheduler after link reachability check",
+    ):
+        if required not in nul_log:
+            raise RuntimeError(f"{target} fmtprintf-nul: missing {required!r}\n{nul_log}")
+    nul_raw = subprocess.run([*runner, str(nul_artifact)], cwd=ROOT, env=env, timeout=90, capture_output=True)
+    if nul_raw.returncode != 0 or nul_raw.stdout != b"before\x00after\n":
+        raise RuntimeError(
+            f"{target} fmtprintf-nul: expected raw bytes b'before\\x00after\\n', "
+            f"got rc={nul_raw.returncode} stdout={nul_raw.stdout!r} stderr={nul_raw.stderr!r}"
+        )
+    browser_nul_script = (
+        'import { pathToFileURL } from "node:url";\n'
+        'globalThis.fs = undefined;\n'
+        'const mod = (await import(pathToFileURL(process.argv[1]).href)).default;\n'
+        'const lines = [];\n'
+        'await mod({ print: s => lines.push(s), printErr: s => { throw new Error(s); } });\n'
+        'if (lines.length !== 1 || lines[0] !== "before\\u0000after") {\n'
+        '  throw new Error("unexpected browser stdout lines: " + JSON.stringify(lines));\n'
+        '}\n'
+    )
+    command([runner[0], "--input-type=module", "-e", browser_nul_script, str(nul_artifact)], env, timeout=90)
+    print(f"{target} Full LTO fmtprintf-nul preserved raw NUL bytes in Node and browser fallback", flush=True)
+
+    err_dir = startup_dir / "fmtprintf-host-err"
+    err_dir.mkdir(exist_ok=True)
+    (err_dir / "go.mod").write_text("module emscripten.probe.hosterr\n\ngo 1.24\n", encoding="utf-8")
+    (err_dir / "main.go").write_text(
+        'package main\n'
+        'import (\n'
+        '\t"fmt"\n'
+        '\t"os"\n'
+        '\t"syscall"\n'
+        ')\n'
+        'func check(want syscall.Errno, wantText string) {\n'
+        '\tn, err := fmt.Printf("payload\\n")\n'
+        '\tif err == nil { panic("stdout write unexpectedly succeeded") }\n'
+        '\tpe, ok := err.(*os.PathError)\n'
+        '\tif n != 0 || !ok || pe.Op != "write" || pe.Path != "/dev/stdout" || pe.Err != want || pe.Err.Error() != wantText {\n'
+        '\t\tpanic("unexpected stdout error: " + err.Error())\n'
+        '\t}\n'
+        '}\n'
+        'func main() {\n'
+        '\tcheck(syscall.ENOSPC, "No space left on device")\n'
+        '\tcheck(syscall.EPIPE, "Broken pipe")\n'
+        '\tcheck(syscall.ENOLINK, "The link has been severed")\n'
+        '\tcheck(syscall.EADDRNOTAVAIL, "Address not available")\n'
+        '\tcheck(syscall.EIO, "I/O error")\n'
+        '\tcheck(syscall.EIO, "I/O error")\n'
+        '\tcheck(syscall.EIO, "I/O error")\n'
+        '\tcheck(syscall.EIO, "I/O error")\n'
+        '\tn, err := fmt.Printf("after-eintr\\n")\n'
+        '\tif n != 12 || err != nil {\n'
+        '\t\tpanic("EINTR retry failed")\n'
+        '\t}\n'
+        '}\n',
+        encoding="utf-8",
+    )
+    err_artifact = startup_dir / "fmtprintf-host-err.mjs"
+    err_log = command([str(llgo), "build", f"-target={target}", "-Oz", "-lto=full", "-deadcodedrop",
+                       "-globaldce=false", "-debug-artifact=none", "-compiler-verbose",
+                       "-o", str(err_artifact), "."], env, cwd=err_dir)
+    for required in (
+        "llgo: specialize closed literal stdout",
+        "llgo: use the stdout descriptor writer",
+        "llgo: omit Emscripten scheduler after link reachability check",
+    ):
+        if required not in err_log:
+            raise RuntimeError(f"{target} fmtprintf-host-err: missing {required!r}\n{err_log}")
+    for mode in ("sync", "callback", "mixed"):
+        command([runner[0], str(ROOT / "test/sizebuild/emscripten-stdout-host.mjs"),
+                 str(err_artifact), mode], env, timeout=90)
+    print(f"{target} Full LTO fmtprintf-host-err passed with synchronous, callback-based and mixed hosts", flush=True)
 
     # Both variants use the same standard-library archives. The channel
     # variant needs the scheduler even though it prints the same result.
@@ -507,6 +688,98 @@ def run_esp32c3_case(llgo, env, package, flags, *, cwd=ROOT, target="esp32c3-bas
     print(f"{target} {package} emulator output passed", flush=True)
 
 
+def native_runtime_guards_probe(llgo, directory, env):
+    linux_amd64 = platform.system() == "Linux" and platform.machine() == "x86_64"
+    mac_arm64 = platform.system() == "Darwin" and platform.machine() == "arm64"
+    if not (linux_amd64 or mac_arm64):
+        return
+    flags = ["-Oz", "-lto=full", "-deadcodedrop", "-globaldce=false", "-debug-artifact=none", "-compiler-verbose"]
+
+    single_dir = directory / "native-single-goroutine"
+    single_dir.mkdir()
+    (single_dir / "go.mod").write_text("module native.probe.single\n\ngo 1.24\n")
+    (single_dir / "main.go").write_text(
+        'package main\n'
+        'import (\n'
+        '\t"fmt"\n'
+        '\t"runtime"\n'
+        ')\n'
+        'func inner(n int) {\n'
+        '\tif n > 0 {\n'
+        '\t\tinner(n - 1)\n'
+        '\t\treturn\n'
+        '\t}\n'
+        '\tvar pcs [32]uintptr\n'
+        '\tframes := runtime.CallersFrames(pcs[:runtime.Callers(1, pcs[:])])\n'
+        '\tfound := false\n'
+        '\tfor {\n'
+        '\t\tf, more := frames.Next()\n'
+        '\t\tif f.Function == "main.inner" && f.Line > 0 {\n'
+        '\t\t\tfound = true\n'
+        '\t\t}\n'
+        '\t\tif !more {\n'
+        '\t\t\tbreak\n'
+        '\t\t}\n'
+        '\t}\n'
+        '\tif !found {\n'
+        '\t\tpanic("missing CallersFrames symbol")\n'
+        '\t}\n'
+        '\tfmt.Printf("single-ok\\n")\n'
+        '\tpanic("single-boom")\n'
+        '}\n'
+        'func main() { inner(3) }\n'
+    )
+    single_bin = directory / "native-single-goroutine-bin"
+    single_log = command([str(llgo), "build", *flags, "-o", str(single_bin), "."], env, cwd=single_dir)
+    if "llgo: specialize native single-goroutine runtime" not in single_log:
+        raise RuntimeError(f"native single-goroutine probe missed specialization\n{single_log}")
+    if "llgo: omit unobserved native environment snapshot" not in single_log:
+        raise RuntimeError(f"native single-goroutine probe kept unobserved environment snapshot\n{single_log}")
+    single_res = subprocess.run([str(single_bin)], cwd=single_dir, env=dict(env, GOTRACEBACK="all", GODEBUG="cpu.llgo_unknown=on"),
+                                capture_output=True, text=True, timeout=60)
+    if single_res.returncode == 0 or "single-ok" not in single_res.stdout:
+        raise RuntimeError(f"native single-goroutine probe output mismatch: {single_res}")
+    if 'GODEBUG: unknown cpu feature "llgo_unknown"' not in single_res.stderr:
+        raise RuntimeError(f"native single-goroutine probe lost GODEBUG=cpu.* diagnostic:\n{single_res.stderr}")
+    if "panic: single-boom" not in single_res.stderr or "main.inner(" not in single_res.stderr or "main.go:" not in single_res.stderr:
+        raise RuntimeError(f"native single-goroutine panic traceback missing frames:\n{single_res.stderr}")
+
+    multi_dir = directory / "native-multi-goroutine"
+    multi_dir.mkdir()
+    (multi_dir / "go.mod").write_text("module native.probe.multi\n\ngo 1.24\n")
+    (multi_dir / "main.go").write_text(
+        'package main\n'
+        'import "fmt"\n'
+        'func worker(ready, release chan struct{}) {\n'
+        '\tclose(ready)\n'
+        '\t<-release\n'
+        '}\n'
+        'func main() {\n'
+        '\tready := make(chan struct{})\n'
+        '\trelease := make(chan struct{})\n'
+        '\tgo worker(ready, release)\n'
+        '\t<-ready\n'
+        '\tfmt.Printf("multi-ok\\n")\n'
+        '\tpanic("multi-boom")\n'
+        '}\n'
+    )
+    multi_bin = directory / "native-multi-goroutine-bin"
+    multi_log = command([str(llgo), "build", *flags, "-o", str(multi_bin), "."], env, cwd=multi_dir)
+    if "llgo: specialize native single-goroutine runtime" in multi_log:
+        raise RuntimeError(f"native multi-goroutine probe wrongly specialized single-goroutine\n{multi_log}")
+    for pkg in ("runtime", "os", "github.com/xgo-dev/llgo/runtime/internal/runtime"):
+        if f"CACHE HIT: {pkg}" not in multi_log:
+            raise RuntimeError(f"native multi-goroutine probe missed shared archive cache for {pkg}\n{multi_log}")
+    multi_res = subprocess.run([str(multi_bin)], cwd=multi_dir, env=dict(env, GOTRACEBACK="all"),
+                               capture_output=True, text=True, timeout=60)
+    if multi_res.returncode == 0 or "multi-ok" not in multi_res.stdout:
+        raise RuntimeError(f"native multi-goroutine probe output mismatch: {multi_res}")
+    for expected in ("panic: multi-boom", "main.worker(", "created by main.main"):
+        if expected not in multi_res.stderr:
+            raise RuntimeError(f"native multi-goroutine traceback missing {expected!r}:\n{multi_res.stderr}")
+    print("native Full LTO runtime-guards and archive-cache probe passed", flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--target", choices=("wasi", "emscripten", "native", "esp32c3", "cortex-m-mps2"), required=True)
@@ -535,6 +808,7 @@ def main():
             return
         if args.target == "native":
             full_lto_codec_probe(llgo, directory, env, "native", [], "")
+            native_runtime_guards_probe(llgo, directory, env)
             return
         if args.target == "cortex-m-mps2":
             embedded_size_probes(llgo, directory, env, "cortex-m-mps2",

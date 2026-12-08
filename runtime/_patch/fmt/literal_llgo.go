@@ -16,6 +16,6 @@ func llgoSprintfLiteral(text string) string {
 }
 
 // LlgoPrintfValue writes text that the compiler formatted from concrete values.
-func LlgoPrintfValue(text string) (int, error) {
-	return llgoPrintfLiteral(text)
+func LlgoPrintfValue(data []byte) (int, error) {
+	return os.Stdout.Write(data)
 }

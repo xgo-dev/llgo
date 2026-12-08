@@ -5,6 +5,9 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 
@@ -35,16 +38,26 @@ func shouldMinifyEmscriptenGlue(ctx *context, output string, env commandEnv, arg
 func linkWithOptionalClosure(ctx *context, cmd *clang.Cmd, output string, args []string) error {
 	// Archives carry the original toolchain configuration. Select the JS
 	// optimization here, where the linker has complete Wasm and host glue.
-	if !needsWasmFinalization(ctx.buildConf) {
+	if !needsWasmStagedLink(ctx.buildConf) {
 		return cmd.Link(args...)
 	}
 	ctx.wasmJSMinifier = ""
 	ctx.effectiveLinkArgs = cmd.LinkArguments(args...)
+	if !needsWasmFinalization(ctx.buildConf) {
+		return cmd.Link(args...)
+	}
 	environ := cmd.Env
 	if environ == nil {
 		environ = os.Environ()
 	}
 	if shouldMinifyEmscriptenGlue(ctx, output, commandEnv{environ: environ}, ctx.effectiveLinkArgs) {
+		if emscriptenClosureUnavailable(ctx.crossCompile, commandEnv{dir: cmd.Dir, environ: environ}) {
+			ctx.skipEmscriptenMinifier = true
+			if cmd.Verbose {
+				fmt.Fprintln(os.Stderr, "llgo: skip Emscripten JavaScript minification (Closure is not installed)")
+			}
+			return cmd.Link(args...)
+		}
 		opt := *cmd
 		opt.Env = withEnv(environ, emccClosureArgs+"="+closureSimpleArgs)
 		extra := append(slices.Clone(args), "--closure", "1")
@@ -77,4 +90,52 @@ func emscriptenClosureFailure(output string) bool {
 		strings.Contains(output, "google-closure-compiler was not found") ||
 		strings.Contains(output, "unrecognized closure compiler --version output") ||
 		(strings.Contains(output, "closure compiler (") && strings.Contains(output, "did not execute properly"))
+}
+
+// Ask the same SDK that supplies emcc about its Closure configuration. If
+// em-config is unavailable or cannot identify the SDK, let the driver decide.
+func emscriptenClosureUnavailable(target crosscompile.Export, env commandEnv) bool {
+	driver := target.Linker
+	if driver == "" {
+		driver = target.CXX
+	}
+	if driver == "" {
+		driver = target.CC
+	}
+	if !slices.Contains([]string{"emcc", "em++", "emcc.bat", "em++.bat"}, filepath.Base(driver)) {
+		return false
+	}
+	path, err := exec.LookPath(driver)
+	if err != nil {
+		return false
+	}
+	config := "em-config"
+	if runtime.GOOS == "windows" {
+		config += ".bat"
+	}
+	read := func(key string) string {
+		out, err := env.configure(exec.Command(filepath.Join(filepath.Dir(path), config), key)).Output()
+		if err != nil {
+			return ""
+		}
+		return strings.TrimSpace(string(out))
+	}
+	configured := read("CLOSURE_COMPILER")
+	if configured == "" {
+		return false
+	}
+	return emscriptenDefaultClosureMissing(configured, read("EMSCRIPTEN_ROOT"), runtime.GOOS)
+}
+
+func emscriptenDefaultClosureMissing(configured, root, goos string) bool {
+	if (configured != "None" && configured != "[]") || !filepath.IsAbs(root) {
+		return false
+	}
+	// Emscripten's default compiler is the npm executable in this SDK.
+	npm := "google-closure-compiler"
+	if goos == "windows" {
+		npm += ".cmd"
+	}
+	_, err := os.Stat(filepath.Join(root, "node_modules", ".bin", npm))
+	return os.IsNotExist(err)
 }
