@@ -1,7 +1,5 @@
 github.com/coder/websocket v1.8.15 h1:6B2JPeOGlpff2Uz6vOEH1Vzpi0iUz20A+lPVhPHtNUA=
 github.com/coder/websocket v1.8.15/go.mod h1:NX3SzP+inril6yawo5CQXx8+fk145lPDC6pumgx0mVg=
-github.com/cpunion/plan9asm v0.0.0-20261204022736-97df8d62ceb6 h1:dje8oc8vYGLg5wHpV2H/I3tJ4uKRsgIo8SDLWOOApic=
-github.com/cpunion/plan9asm v0.0.0-20261204022736-97df8d62ceb6/go.mod h1:aKdiujwhWTH4+I2QWMh7X+8XL3/8i1Iz/ntB2bsFPbc=
 github.com/creack/goselect v0.1.2 h1:2DNy14+JPjRBgPzAd1thbQp4BSIihxcBf0IXhQXDRa0=
 github.com/creack/goselect v0.1.2/go.mod h1:a/NhLweNvqIYMuxcMOuWY516Cimucms3DglDzQP3hKY=
 github.com/davecgh/go-spew v1.1.1 h1:vj9j/u1bqnvCEfJOwUhtlOARqs3+rkHYY13jYWTU97c=
@@ -34,6 +32,8 @@ github.com/tdewolff/test v1.0.12 h1:7F21DqIajswxuche0geHdrUZRCWE4oko4b7bcmkkrxk=
 github.com/tdewolff/test v1.0.12/go.mod h1:XPuWBzvdUzhCuxWO1ojpXsyzsA5bFoS3tO/Q3kFuTG8=
 github.com/xgo-dev/llvm v0.10.4 h1:sXBuxr6xvDnqQjwOW//0NJWpeJQ5ukL7JzVHkAOBNmA=
 github.com/xgo-dev/llvm v0.10.4/go.mod h1:42vav2/cI5BAIcL543DZSMO9do8/aCK2z7JERH+AE+M=
+github.com/xgo-dev/plan9asm v0.6.3-0.20261207224358-81e249245e67 h1:hjQKEekctWnKp9JcENF2CJPtfr7OzW9gksp18OVaA+U=
+github.com/xgo-dev/plan9asm v0.6.3-0.20261207224358-81e249245e67/go.mod h1:aKdiujwhWTH4+I2QWMh7X+8XL3/8i1Iz/ntB2bsFPbc=
 github.com/xgo-dev/tools v0.51.1 h1:cocBch2ttDeBEzUJFJmZncSzgwQdLMv6YJQxRC5jPVw=
 github.com/xgo-dev/tools v0.51.1/go.mod h1:9eEncMayCV6zRMGhR5eZEC2iBx98qWcF1HZ9Z7wJOoA=
 go.bug.st/serial v1.6.4 h1:7FmqNPgVp3pu2Jz5PoPtbZ9jJO5gnEnZIvnI1lzve8A=
