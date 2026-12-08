@@ -865,6 +865,13 @@ func (d simdOperation) supportsWide() bool {
 	return false
 }
 
+func (p *context) foldTargetSIMDCall(b llssa.Builder, fn *ssa.Function, args []ssa.Value) (llssa.Expr, bool) {
+	if p.prog.Target().GOARCH == "amd64" {
+		return p.foldX86SIMDShuffle(b, fn, args)
+	}
+	return llssa.Expr{}, false
+}
+
 func (p *context) inlineSIMDOperation(fn *ssa.Function) (simdOperation, bool) {
 	target := p.prog.Target()
 	desc, ok := lookupSIMD(fn, target.GOARCH)

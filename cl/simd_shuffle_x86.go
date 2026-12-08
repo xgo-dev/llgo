@@ -10,7 +10,7 @@ import (
 
 // The public Go wrappers decode selectors before calling a private shuffle.
 // Propagate valid literal selectors without importing their switch statements.
-func (p *context) foldSIMDShuffle(b llssa.Builder, fn *ssa.Function, args []ssa.Value) (llssa.Expr, bool) {
+func (p *context) foldX86SIMDShuffle(b llssa.Builder, fn *ssa.Function, args []ssa.Value) (llssa.Expr, bool) {
 	name := fn.Name()
 	singleGroup := 0
 	switch name {
@@ -24,7 +24,7 @@ func (p *context) foldSIMDShuffle(b llssa.Builder, fn *ssa.Function, args []ssa.
 	}
 	obj, ok := fn.Object().(*types.Func)
 	sig := fn.Signature
-	if p.prog.Target().GOARCH != "amd64" || !ok || obj.Pkg() == nil || obj.Pkg().Path() != "simd/archsimd" ||
+	if !ok || obj.Pkg() == nil || obj.Pkg().Path() != "simd/archsimd" ||
 		sig.Recv() == nil || !types.Identical(obj.Type(), sig) || sig.Variadic() || sig.Results().Len() != 1 {
 		return llssa.Expr{}, false
 	}
