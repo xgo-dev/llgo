@@ -53,6 +53,20 @@ func chanAddressWaitAvailable() bool {
 
 func chanAddressSleep(notified *uint32) {
 	for atomic.Load(notified) == sigSleeping {
+		if chanAddressWaitParked(notified, sigSleeping) < 0 {
+			switch syscall.Errno(os.Errno()) {
+			case syscall.EINTR:
+			case syscall.ENOMEM, syscall.EFAULT:
+				c.Usleep(100)
+			default:
+				panic("channel address wait failed")
+			}
+		}
+	}
+}
+
+func chanAddressSleepRaw(notified *uint32) {
+	for atomic.Load(notified) == sigSleeping {
 		if chanAddressWait(notified, sigSleeping) < 0 {
 			switch syscall.Errno(os.Errno()) {
 			case syscall.EINTR:
@@ -69,7 +83,7 @@ func chanAddressWaitVal(addr *uint32, expected uint32) {
 	if atomic.Load(addr) != expected {
 		return
 	}
-	if chanAddressWait(addr, expected) < 0 {
+	if chanAddressWaitParked(addr, expected) < 0 {
 		switch syscall.Errno(os.Errno()) {
 		case syscall.EINTR:
 		case syscall.ENOMEM, syscall.EFAULT:
@@ -82,7 +96,7 @@ func chanAddressWaitVal(addr *uint32, expected uint32) {
 
 //llgo:cdecl
 func parkIdleBlockingDarwinAddress(arg unsafe.Pointer) unsafe.Pointer {
-	chanAddressSleep((*uint32)(arg))
+	chanAddressSleepRaw((*uint32)(arg))
 	return nil
 }
 

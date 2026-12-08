@@ -1,4 +1,4 @@
-//go:build !windows && !wasm && !nogc && !baremetal
+//go:build !windows && !wasm && !nogc && !baremetal && (!hybridgc || !(darwin || linux) || !(amd64 || arm64))
 
 package thread
 

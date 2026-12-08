@@ -112,8 +112,7 @@ const (
 )
 
 func memclrHasPointers(ptr unsafe.Pointer, n uintptr) {
-	// bulkBarrierPreWrite(uintptr(ptr), 0, n)
-	// memclrNoHeapPointers(ptr, n)
+	memclrHasPointersImpl(ptr, n)
 }
 
 func memclrNoHeapPointers(ptr unsafe.Pointer, n uintptr) {

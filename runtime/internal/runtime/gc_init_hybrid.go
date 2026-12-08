@@ -1,0 +1,25 @@
+//go:build (darwin || linux) && (amd64 || arm64) && !nogc && !baremetal && hybridgc
+
+/*
+ * Copyright (c) 2026 The XGo Authors (xgo.dev). All rights reserved.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package runtime
+
+// InitGC is a no-op under hybridgc; the collector initializes lazily on the
+// first heap allocation, goroutine/thread creation, or runtime GC API call so
+// allocation-free binaries can dead-strip the collector runtime and avoid
+// spawning background threads.
+func InitGC() {}
