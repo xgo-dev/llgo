@@ -123,13 +123,12 @@ func (p *context) markGuardedSIMDMethod(fn llssa.Function, source *ssa.Function)
 		return
 	}
 	mark(fn, method)
-	// Expose the original portable lowering to the caller's optimizer.
-	// Constant index shuffles, for example, still fold without LTO.
-	if source.Pkg != p.goPkg && !p.options.DeclarationsOnly && !p.options.DisableInlineBodyImports && !fn.HasBody() {
-		p.buildSIMDMethodBody(fn, source, op)
-		p.pkg.Module().NamedFunction(fn.Name()).SetLinkage(llvm.AvailableExternallyLinkage)
-		if !disableInline && !hasNoInlineDirective(source) {
-			fn.Inline(llssa.AlwaysInline)
-		}
+	if source.Pkg == p.goPkg || !p.inlineBodyImportsEnabled() || fn.HasBody() || hasNoInlineDirective(source) {
+		return
 	}
+	// An optimizing caller can fold the portable body, for example when
+	// permutation indices are constant. FMV only needs the marker above.
+	p.buildSIMDMethodBody(fn, source, op)
+	p.pkg.Module().NamedFunction(fn.Name()).SetLinkage(llvm.AvailableExternallyLinkage)
+	fn.Inline(llssa.AlwaysInline)
 }
