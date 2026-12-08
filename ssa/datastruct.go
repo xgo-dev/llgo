@@ -24,6 +24,7 @@ import (
 	"go/types"
 
 	llabi "github.com/xgo-dev/llgo/internal/abi"
+	"github.com/xgo-dev/llgo/internal/optlevel"
 	"github.com/xgo-dev/llgo/runtime/abi"
 	"github.com/xgo-dev/llvm"
 )
@@ -508,17 +509,30 @@ func (b Builder) Slice(x, low, high, max Expr) (ret Expr) {
 		return
 	}
 	if max.IsNil() {
-		ret.impl = b.InlineCall(
-			b.Pkg.rtFunc("NewSlice2"),
-			base,
-			nEltSize,
-			nCap,
-			lowArg,
-			highArg,
-			prog.BoolVal(lowSigned),
-			prog.BoolVal(highSigned),
-			prog.BoolVal(upperIsLen),
-		).impl
+		newSlice := func() Expr {
+			return b.InlineCall(b.Pkg.rtFunc("NewSlice2"), base, nEltSize, nCap, lowArg, highArg,
+				prog.BoolVal(lowSigned), prog.BoolVal(highSigned), prog.BoolVal(upperIsLen))
+		}
+		level := prog.Target().effectiveOptLevel()
+		if x.kind == vkSlice && (level == optlevel.O2 || level == optlevel.O3) {
+			// Check the full-width indices before using their native-width values.
+			// Unsigned comparisons also reject negative indices against cap >= 0.
+			limit, _ := b.boundsArg(nCap)
+			highBad := llvm.CreateICmp(b.impl, llvm.IntUGT, highArg.impl, limit.impl)
+			lowBad := llvm.CreateICmp(b.impl, llvm.IntUGT, lowArg.impl, highArg.impl)
+			failed := Expr{b.impl.CreateOr(highBad, lowBad, ""), prog.Bool()}
+			blocks := b.Func.MakeBlocks(2)
+			b.If(failed, blocks[0], blocks[1])
+			b.SetBlockEx(blocks[0], AtEnd, false)
+			if b.PanicSite != nil {
+				b.PanicSite(b)
+			}
+			newSlice() // runtime preserves the priority and signedness of the failing bound
+			b.endPanicBlock(blocks[0])
+			b.ContinueAt(blocks[1])
+			return b.sliceUnchecked(ret.Type, base, low, high, nCap)
+		}
+		ret.impl = newSlice().impl
 		return
 	}
 	ret.impl = b.InlineCall(

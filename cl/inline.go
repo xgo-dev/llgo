@@ -9,6 +9,7 @@ import (
 
 	"github.com/xgo-dev/llgo/internal/directive"
 	"github.com/xgo-dev/llgo/internal/locality"
+	"github.com/xgo-dev/llgo/internal/optlevel"
 	llssa "github.com/xgo-dev/llgo/ssa"
 	"github.com/xgo-dev/llvm"
 	"golang.org/x/tools/go/ssa"
@@ -400,12 +401,15 @@ func (p *context) importInlineBody(original *ssa.Function) {
 	if p.options.PGO != nil {
 		moduleBudget = inlinePGOModuleBudget
 	}
-	if !p.inlineBodiesEnabled() ||
-		p.inlineCost >= moduleBudget || original.Pkg == nil || original.Pkg == p.goPkg ||
-		llssa.PathOf(original.Pkg.Pkg) == p.pkg.Path() {
+	if !p.inlineBodiesEnabled() || original.Pkg == nil ||
+		original.Pkg == p.goPkg || llssa.PathOf(original.Pkg.Pkg) == p.pkg.Path() || p.inlineChecked[original] {
 		return
 	}
-	if p.inlineChecked[original] {
+	// A fixed-width slice load should expose its Go bounds check and native
+	// array load even when unrelated calls have exhausted the module budget.
+	level := p.prog.Target().OptLevel
+	priority := (level == optlevel.O2 || level == optlevel.O3) && prioritySIMDInline(original)
+	if p.inlineCost >= moduleBudget && !priority {
 		return
 	}
 	if p.inlineChecked == nil {
@@ -426,7 +430,11 @@ func (p *context) importInlineBody(original *ssa.Function) {
 	if budget > inlineBodyBudget && !smallInlineFunc(fn) {
 		budget = inlineBodyBudget
 	}
-	if cost > budget || p.inlineCost+cost > moduleBudget ||
+	moduleCost := cost
+	if priority {
+		moduleCost = 0
+	}
+	if cost > budget || p.inlineCost+moduleCost > moduleBudget ||
 		p.callerTracking != nil && runtimeCallerFuncSet(p.callerTracking, fn.Pkg)[fn] ||
 		needsRuntimeStackNoInline(fn.Pkg.Pkg, fn) || p.functionUsesRecover(fn) {
 		return
@@ -465,7 +473,7 @@ func (p *context) importInlineBody(original *ssa.Function) {
 		return
 	}
 	p.inlineImports[fn] = depth
-	p.inlineCost += cost
+	p.inlineCost += moduleCost
 	// Queue declaration/body construction between function lowerings: lowering
 	// an imported body recursively would overwrite the current builder's state.
 	p.inits = append(p.inits, func() {
