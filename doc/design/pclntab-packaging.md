@@ -61,10 +61,10 @@ artifact.
 
 ## Package boundaries
 
-Go-compatible build syntax is parsed once in `internal/goflags`, which is
+Go-compatible build syntax is parsed once in `cmd/compiler/goflags`, which is
 shared by command entry points and the `flags.txt` golden-test driver.
 LLGo-specific command flags such as `-pclntab` remain in
-`cmd/internal/flags`. Both paths write only typed `internal/build.Config`
+`cmd/internal/flags`. Both paths write only typed `cmd/compiler/build.Config`
 fields; the build package does not parse command strings.
 
 The golden-test `flags.txt` format accepts native Go build flags. It accepts
@@ -87,10 +87,10 @@ IR golden tests remain non-debug unless a fixture explicitly selects
 and do not depend on incidental debug metadata. Native integration and LLDB
 suites exercise both default and explicit-DWARF executable paths.
 
-`internal/build` validates the selected target, enables compiler metadata,
-coordinates link finalization, and owns output paths. `internal/pclnpost`
-contains host-side ELF/Mach-O inspection and rewriting; `internal/wasmdebug`
-owns the Wasm identity-slot rewrite. `internal/pclnmap` owns the versioned
+`cmd/compiler/build` validates the selected target, enables compiler metadata,
+coordinates link finalization, and owns output paths. `cmd/compiler/pclnpost`
+contains host-side ELF/Mach-O inspection and rewriting; `cmd/compiler/wasmdebug`
+owns the Wasm identity-slot rewrite. `cmd/compiler/pclnmap` owns the versioned
 sidecar format. Build tags select the native loader/decoder in
 `runtime/internal/lib/runtime/pclntab_external.go` or the Wasm implementation
 in `runtime/internal/pcln`. Both runtime decoders keep their format constants

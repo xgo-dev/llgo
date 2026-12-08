@@ -10,9 +10,9 @@ module carries its own copy of LLGo's Apache-2.0 license in `runtime/LICENSE`.
 LLGo contains source derived from the [TinyGo project](https://github.com/tinygo-org/tinygo):
 
 - the conservative bare-metal collector in `runtime/internal/runtime/tinygogc/gc_tinygo.go`;
-- firmware image support in `internal/firmware/esp.go`, `nrfutil.go`, `objcopy.go`, and `uf2.go`;
-- the marked flashing-support portions of `internal/flash/flash.go`;
-- serial monitoring and panic-location support in `internal/monitor/monitor.go`;
+- firmware image support in `cmd/compiler/firmware/esp.go`, `nrfutil.go`, `objcopy.go`, and `uf2.go`;
+- the marked flashing-support portions of `cmd/compiler/flash/flash.go`;
+- serial monitoring and panic-location support in `cmd/compiler/monitor/monitor.go`;
 - target configurations and support files under `targets`.
 
 Reference snapshots contemporaneous with the initial LLGo imports are:
@@ -45,8 +45,8 @@ runtime module also carries a copy at
 
 | Component | Distributed in | License |
 | --- | --- | --- |
-| `github.com/sigurn/crc16` and LLGo adaptations | `internal/crc16`, compiled CLI | [MIT](LICENSES/CRC16-MIT.txt) |
-| `github.com/marcinbor85/gohex` and LLGo adaptations | `internal/gohex`, compiled CLI | [MIT](LICENSES/GoHex-MIT.txt) |
+| `github.com/sigurn/crc16` and LLGo adaptations | `cmd/compiler/crc16`, compiled CLI | [MIT](LICENSES/CRC16-MIT.txt) |
+| `github.com/marcinbor85/gohex` and LLGo adaptations | `cmd/compiler/gohex`, compiled CLI | [MIT](LICENSES/GoHex-MIT.txt) |
 | `github.com/blakesmith/ar` and LLGo adaptations | `xtool/ar`, source and development tools | [MIT](LICENSES/BlakeSmith-AR-MIT.txt) |
 | Hardware-vendor target support | marked files under `targets/device` and `targets/rp2040-boot-stage2.S` | [vendor notices](LICENSES/Target-Device-Notices.txt), including the [Nordic BSD license](LICENSES/Nordic-BSD-3-Clause.txt) |
 
@@ -100,8 +100,8 @@ locations when a selected target needs them. They are stored in the user's LLGo
 cache; they are not vendored in this source tree. Their license files remain in
 the extracted source or SDK directory.
 
-The Go packages under `internal/crosscompile/compile/libc` and
-`internal/crosscompile/compile/rtlib` are LLGo build manifests, not copies of
+The Go packages under `cmd/compiler/crosscompile/compile/libc` and
+`cmd/compiler/crosscompile/compile/rtlib` are LLGo build manifests, not copies of
 the C library sources. The manifest code itself is compiled into `llgo` and is
 covered by LLGo's Apache-2.0 license. At cross-compilation time, those manifests
 select files from the downloaded picolibc, ESP newlib, or compiler-rt tree and

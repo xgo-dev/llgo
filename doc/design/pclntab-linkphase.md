@@ -25,7 +25,7 @@ final linked text order. This leaves four measured gaps against Go 1.26:
 
 ## Approach: post-link table generation
 
-Insert a post-link step into `internal/build` after the final clang/lld link:
+Insert a post-link step into `cmd/compiler/build` after the final clang/lld link:
 
 ```
 link -> post-link tool: parse binary -> sort/dedup -> build buckets -> write back
@@ -65,8 +65,8 @@ not PCLN properties and must not introduce function-class-specific sections.
    function's range are inline copies — drop them. This is the fix for gap 2
    that IR-level metadata could not express.
 3. **Sort** by PC; append a sentinel entry (end of text) so the runtime can
-   use Go's forward-scan lookup shape (`internal/pclntab.LookupFuncIndex`).
-4. **Build buckets** with `internal/pclntab.BuildFindFuncBuckets` — the
+   use Go's forward-scan lookup shape (`cmd/compiler/pclntab.LookupFuncIndex`).
+4. **Build buckets** with `cmd/compiler/pclntab.BuildFindFuncBuckets` — the
    faithful port of `cmd/link`'s algorithm that has been sitting unwired
    since #2012. Delta overflow is a hard error here, mirroring Go's linker;
    if it ever fires, fall back to leaving the prebuilt table absent.
@@ -138,7 +138,7 @@ change is strictly additive and safe to land incrementally.
 - **P1** `chore/pclnpost`: standalone tool, parse + dedup + sort + bucket
   build + stats printing; golden tests against binaries produced by the
   existing test programs. No behavior change.
-- **P2** Reserve the section in `internal/build`, run the tool as a post-link
+- **P2** Reserve the section in `cmd/compiler/build`, run the tool as a post-link
   step, wire the runtime fast path. Benchmarks: cold.FirstFuncForPC on both
   platforms; assert `llgo funcinfo: ... entries= prebuilt` via
   LLGO_FUNCINFO_DEBUG.
@@ -174,7 +174,7 @@ change is strictly additive and safe to land incrementally.
   dyld uses page-in linking (the kernel applies fixups lazily at first
   touch), so "sacrificial fixups to warm the table's pages" is not a
   viable optimization — measured no effect on first-lookup latency.
-- `internal/pclntab` is a faithful port of Go 1.26's findfunctab generation
+- `cmd/compiler/pclntab` is a faithful port of Go 1.26's findfunctab generation
   and lookup (uint8 deltas, overflow error, forward scan, sentinel); the
   runtime's in-process variant deliberately uses uint16 deltas because LLGo
   lacks Go's MINFUNC guarantee. The post-link table can use the faithful

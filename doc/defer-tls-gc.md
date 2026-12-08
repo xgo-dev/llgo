@@ -28,7 +28,7 @@ Prior experiments (`test-defer-dont-free` branch) confirmed the crash disappeare
      current-G read path does not call `pthread_getspecific`.
 
 2. **SSA codegen synchronization**
-   - `ssa/eh.go` calls `runtime.ThreadDeferSlot` once per defer activation to
+   - `cmd/compiler/llvmgen/eh.go` calls `runtime.ThreadDeferSlot` once per defer activation to
      obtain `&getg().defer_`, then loads the previous head, installs the new
      frame, and restores the previous link on exit/unwind through that cached
      slot pointer.

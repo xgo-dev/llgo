@@ -39,7 +39,7 @@ def runtime_free_cache_probe(llgo, wasmer, directory, env):
     for fixture in ("wasm-runtime-free", "wasm-runtime-required", "wasm-runtime-free"):
         module = directory / f"{fixture}.wasm"
         log = command([str(llgo), "build", "-compiler-verbose", "-target=wasi", "-debug-artifact=none",
-                       "-o", str(module), f"./internal/build/testdata/{fixture}"], env)
+                       "-o", str(module), f"./cmd/compiler/build/testdata/{fixture}"], env)
         minimal = fixture == "wasm-runtime-free"
         if (marker in log) != minimal:
             raise RuntimeError(f"{fixture}: incorrect runtime policy\n{log}")
@@ -56,7 +56,7 @@ def runtime_free_cache_probe(llgo, wasmer, directory, env):
     print("WASI runtime-free/full-runtime cache switching and stderr semantics passed", flush=True)
 
     module = directory / "wasi-minimal-startup.wasm"
-    wasi_exported_allocator_probe(llgo, module, env, "./internal/build/testdata/wasm-runtime-free")
+    wasi_exported_allocator_probe(llgo, module, env, "./cmd/compiler/build/testdata/wasm-runtime-free")
     print("WASI allocation-free startup and exported allocator passed", flush=True)
 
 
@@ -91,7 +91,7 @@ def wasi_full_lto_size_probe(llgo, wasmer, directory, env):
         module = directory / f"{fixture}-full-size.wasm"
         log = command([str(llgo), "build", "-target=wasi", "-Oz", "-lto=full",
                        "-globaldce=false", "-debug-artifact=none", "-compiler-verbose",
-                       "-o", str(module), f"./internal/build/testdata/{fixture}"], env)
+                       "-o", str(module), f"./cmd/compiler/build/testdata/{fixture}"], env)
         if "llgo: enable closed-program WASI size pruning" not in log:
             raise RuntimeError(f"{fixture}: WASI Full LTO skipped Go reachability pruning\n{log}")
         if fixture == "wasm-fmt-map" and "llgo: specialize default value formatting" not in log:
@@ -108,7 +108,7 @@ def wasi_full_lto_size_probe(llgo, wasmer, directory, env):
             if compact_allocator not in log:
                 raise RuntimeError(f"{fixture}: compact allocator was not linked\n{log}")
             wasi_exported_allocator_probe(llgo, module, env,
-                                          f"./internal/build/testdata/{fixture}", compact=True)
+                                          f"./cmd/compiler/build/testdata/{fixture}", compact=True)
         elif collector and compact_allocator in log:
             raise RuntimeError(f"{fixture}: concurrent program changed libc allocator\n{log}")
         actual = command([wasmer, "run", "--enable-exceptions", "--enable-simd",
@@ -121,7 +121,7 @@ def wasi_full_lto_size_probe(llgo, wasmer, directory, env):
 def reflect_size_probes(llgo, wasmer, directory, env):
     fixtures = (
         ("./test/wasm/reflect-method-value", "wasm reflect method values: 42 42 42 42 42"),
-        ("./internal/build/testdata/wasm-reflect-type-queries", "reflect type queries passed"),
+        ("./cmd/compiler/build/testdata/wasm-reflect-type-queries", "reflect type queries passed"),
     )
     for fixture, expected in fixtures:
         module = directory / f"{pathlib.Path(fixture).name}.wasm"
@@ -194,11 +194,11 @@ def full_lto_codec_probe(llgo, directory, env, target, runner, suffix, browser=F
     on_v2 = legacy_json_uses_v2(env)
     if on_v2:
         fixture = "json-typed-decode"
-        expected = command(["go", "run", f"./internal/build/testdata/{fixture}"], env).strip()
+        expected = command(["go", "run", f"./cmd/compiler/build/testdata/{fixture}"], env).strip()
         fixtures.append((fixture, expected, json_marker, True))
         if linux_native:
             fixture = "json-init-linked"
-            expected = command(["go", "run", f"./internal/build/testdata/{fixture}"], env).strip()
+            expected = command(["go", "run", f"./cmd/compiler/build/testdata/{fixture}"], env).strip()
             fixtures.append((fixture, expected, init_marker, False))
     if target != "wasi" and (not linux_native or linux_amd64):
         fixtures.append(("wasm-fmt-map", "wasi default value formatting ok",
@@ -235,7 +235,7 @@ def full_lto_codec_probe(llgo, directory, env, target, runner, suffix, browser=F
             ("wasm-standard-files", "standard files and redirected stdout ok", stdout_marker, False),
         ])
         fixture = "native-link-parity"
-        expected = command(["go", "run", f"./internal/build/testdata/{fixture}"], env).strip()
+        expected = command(["go", "run", f"./cmd/compiler/build/testdata/{fixture}"], env).strip()
         fixtures.append((fixture, expected, "llgo: prune native type metadata", True))
         fixtures.append(("native-map-init", "true true true", "llgo: omit unused map initializers", True))
     for fixture, expected, marker, specialized in fixtures:
@@ -247,7 +247,7 @@ def full_lto_codec_probe(llgo, directory, env, target, runner, suffix, browser=F
             flags.extend(["-size", "-size-format=json"])
         log = command([str(llgo), "build", *flags, "-Oz", "-lto=full", "-deadcodedrop",
                        "-globaldce=false", "-debug-artifact=none", "-compiler-verbose",
-                       "-o", str(artifact), f"./internal/build/testdata/{fixture}"], env)
+                       "-o", str(artifact), f"./cmd/compiler/build/testdata/{fixture}"], env)
         if marker is not None and (marker in log) != specialized:
             raise RuntimeError(f"{target} {fixture}: incorrect specialization policy\n{log}")
         if fixture == "typed-stdout" and descriptor_writer_marker not in log:
@@ -284,7 +284,7 @@ def full_lto_codec_probe(llgo, directory, env, target, runner, suffix, browser=F
         actual = command([*run, str(artifact)], run_env, timeout=90)
         expected_output = expected
         if fixture == "json-static":
-            expected_output = command(["go", "run", "./internal/build/testdata/json-static"], env).strip()
+            expected_output = command(["go", "run", "./cmd/compiler/build/testdata/json-static"], env).strip()
         if actual.strip() != expected_output:
             raise RuntimeError(f"{target} {fixture}: expected {expected_output!r}, got {actual!r}")
         if (linux_amd64 or mac_arm64) and fixture == "wasm-literal-stdout":
@@ -432,7 +432,7 @@ def emscripten_startup_probe(llgo, directory, env, target, runner, browser):
     rejected = subprocess.run([str(llgo), "build", f"-target={target}", "-Oz", "-lto=full", "-deadcodedrop",
                                "-globaldce=false", "-debug-artifact=none", "-wasm-fs=none",
                                "-o", str(startup_dir / "stdfiles-none.mjs"),
-                               "./internal/build/testdata/wasm-standard-files"],
+                               "./cmd/compiler/build/testdata/wasm-standard-files"],
                               cwd=ROOT, env=env, capture_output=True, text=True, timeout=90)
     if rejected.returncode == 0 or "syscall filesystem support is required" not in rejected.stderr:
         raise RuntimeError(f"{target} wasm-standard-files -wasm-fs=none: expected rejection\n{rejected}")
@@ -580,7 +580,7 @@ def wasi_specialization_probe(llgo, directory, env, runner):
         ("json-static", "llgo: omit unused JSON package initialization", True),
         ("json-init-linked", "llgo: omit unused JSON package initialization", False),
     ):
-        fixture = f"./internal/build/testdata/{case}"
+        fixture = f"./cmd/compiler/build/testdata/{case}"
         artifact = directory / (case + ".wasm")
         log = command([str(llgo), "build", "-target=wasi", "-Oz", "-lto=full", "-deadcodedrop",
                        "-globaldce=false", "-debug-artifact=none", "-compiler-verbose",
@@ -619,7 +619,7 @@ def embedded_output_probe(llgo, directory, env, target, flags, package, expected
 
 
 def embedded_size_probes(llgo, directory, env, target, flags):
-    package = "./internal/build/testdata/json-typed-decode"
+    package = "./cmd/compiler/build/testdata/json-typed-decode"
     expected = command(["go", "run", package], env)
     log = embedded_output_probe(llgo, directory, env, target, flags, package, expected)
     marker = "llgo: omit unused JSON package initialization"
@@ -656,22 +656,22 @@ def embedded_size_probes(llgo, directory, env, target, flags):
         omit_float = "llgo: omit unused ESP32-C3 floating-point printf"
         if omit_float not in log:
             raise RuntimeError(f"{target}: literal stdout retained the newlib float formatter\n{log}")
-        package = "./internal/build/testdata/embedded-printf-go-float"
+        package = "./cmd/compiler/build/testdata/embedded-printf-go-float"
         expected = command(["go", "run", package], env)
         output = embedded_output_probe(llgo, directory, env, target, flags, package, expected)
         if "llgo: retain ESP32-C3 floating-point printf for Go builtin printing" not in output:
             raise RuntimeError(f"{target}: builtin float printing did not require the full link\n{output}")
         output = embedded_output_probe(llgo, directory, env, target, flags,
-                                       "./internal/build/testdata/embedded-printf-c-float", "C float 1.25\n")
+                                       "./cmd/compiler/build/testdata/embedded-printf-c-float", "C float 1.25\n")
         if omit_float in output:
             raise RuntimeError(f"{target}: dynamic C format dropped float support\n{output}")
     log = embedded_output_probe(llgo, directory, env, target, flags,
-                                "./internal/build/testdata/embedded-link-parity",
+                                "./cmd/compiler/build/testdata/embedded-link-parity",
                                 "redirected\nembedded output and reflection ok\n")
     if stdout_marker in log:
         raise RuntimeError(f"{target}: redirected stdout selected the descriptor writer\n{log}")
     log = embedded_output_probe(llgo, directory, env, target, flags,
-                                "./internal/build/testdata/embedded-printf-result",
+                                "./cmd/compiler/build/testdata/embedded-printf-result",
                                 "first\nchecked\n")
     if "llgo: select firmware console and passive startup" in log:
         raise RuntimeError(f"{target}: discarded an observed fmt.Printf result\n{log}")
@@ -867,9 +867,9 @@ def main():
                  ("full", "fmtprintf"), ("full", "goexit-defer"),
                  ("thin", "goexit-defer"), ("full", "threaded-gc"))
         probes = {
-            "goexit-defer": ("./internal/build/testdata/wasm-wasi-goexit-defer",
+            "goexit-defer": ("./cmd/compiler/build/testdata/wasm-wasi-goexit-defer",
                              "wasi worker defer ok"),
-            "threaded-gc": ("./internal/build/testdata/wasm-wasi-threaded-gc",
+            "threaded-gc": ("./cmd/compiler/build/testdata/wasm-wasi-threaded-gc",
                             "wasi threaded gc ok"),
         }
         for mode, sample in cases:

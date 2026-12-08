@@ -57,9 +57,11 @@ runs:
       uses: actions/cache@v6
       with:
         # Cache the host architecture's full LLVM archive: x64 on windows-2022
-        # and native ARM64 on windows-11-arm.
+        # and native ARM64 on windows-11-arm. Include workspace-drive because
+        # actions/cache stores relative paths when workspace and tool_cache share
+        # a drive letter and absolute paths otherwise.
         path: ${{ runner.tool_cache }}\llgo-llvm-archives\${{ runner.arch == 'ARM64' && 'clang+llvm-22.1.8-aarch64-pc-windows-msvc.tar.xz' || 'clang+llvm-22.1.8-x86_64-pc-windows-msvc.tar.xz' }}
-        key: ${{ runner.arch == 'ARM64' && 'llgo-llvm-archive-22.1.8-aarch64-pc-windows-msvc-de718c58ebbc5f61d58c17b90457fcf42983bc2c4a4aba3e010d108713bfd7f1' || 'llgo-llvm-archive-22.1.8-x86_64-pc-windows-msvc-d96c2cc1736f4eb7fa43cb9bbdf56d93551a9ae0a9aadb9c99c3c3b2b712a234' }}
+        key: ${{ runner.arch == 'ARM64' && 'llgo-llvm-archive-22.1.8-aarch64-pc-windows-msvc-de718c58ebbc5f61d58c17b90457fcf42983bc2c4a4aba3e010d108713bfd7f1' || 'llgo-llvm-archive-22.1.8-x86_64-pc-windows-msvc-d96c2cc1736f4eb7fa43cb9bbdf56d93551a9ae0a9aadb9c99c3c3b2b712a234' }}-${{ steps.windows_profile.outputs.workspace-drive }}
 
     - name: Install full-target Windows LLVM
       if: runner.os == 'Windows' && inputs.install-llvm == 'true' && inputs.windows-abi == 'msvc'
@@ -171,6 +173,24 @@ runs:
       run: |
         $ErrorActionPreference = "Stop"
 
+        $cacheRoot = Join-Path $env:RUNNER_TOOL_CACHE "llgo-windows-support\$env:LLVM_VERSION\${{ inputs.windows-arch }}"
+        $lldbRoot = Join-Path $cacheRoot "lldb"
+        $required = @(
+          (Join-Path $lldbRoot "bin\lldb.exe"),
+          (Join-Path $lldbRoot "bin\liblldb.dll"),
+          (Join-Path $lldbRoot "lib\site-packages\lldb\__init__.py")
+        )
+        if ("${{ inputs.windows-arch }}" -ne "amd64" -and "${{ inputs.windows-abi }}" -eq "msvc") {
+          $required += (Join-Path $cacheRoot "clang_rt.builtins-$env:LLVM_BUILTINS_ARCH.lib")
+        }
+        if (($required | Where-Object { -not (Test-Path -LiteralPath $_) }).Count -eq 0) {
+          Write-Host "Using validated Windows ${{ inputs.windows-arch }} LLDB support at $cacheRoot"
+          return
+        }
+        if (Test-Path -LiteralPath $cacheRoot) {
+          Remove-Item -LiteralPath $cacheRoot -Recurse -Force
+        }
+
         # The upstream x64 full-target archive supplies the host LLVM tools but
         # omits LLDB and only carries x64 compiler-rt. Official LLVM installers
         # supply x64/ARM64 LLDB and builtins. The separate Win32 step below
@@ -236,6 +256,24 @@ runs:
         LLVM_MINGW_SHA256: c68b26561883d5c7f33307aeb2b9b6c188eb705808b3f780dfce0be49f4e835d
       run: |
         $ErrorActionPreference = "Stop"
+        $cacheRoot = Join-Path $env:RUNNER_TOOL_CACHE "llgo-windows-support\22.1.8\386"
+        $lldbRoot = Join-Path $cacheRoot "lldb"
+        $required = @(
+          (Join-Path $lldbRoot "bin\lldb.exe"),
+          (Join-Path $lldbRoot "bin\liblldb.dll"),
+          (Join-Path $lldbRoot "python\bin\python3.exe"),
+          (Join-Path $lldbRoot "python\lib\python3.14\site-packages\lldb\__init__.py")
+        )
+        if ("${{ inputs.windows-abi }}" -eq "msvc") {
+          $required += (Join-Path $cacheRoot "clang_rt.builtins-i386.lib")
+        }
+        if (($required | Where-Object { -not (Test-Path -LiteralPath $_) }).Count -eq 0) {
+          Write-Host "Using validated Win32 LLDB support at $cacheRoot"
+          return
+        }
+        if (Test-Path -LiteralPath $cacheRoot) {
+          Remove-Item -LiteralPath $cacheRoot -Recurse -Force
+        }
         $asset = "llvm-mingw-$env:LLVM_MINGW_VERSION-ucrt-i686.zip"
         $archive = Join-Path $env:RUNNER_TEMP $asset
         $url = "https://github.com/mstorsjo/llvm-mingw/releases/download/$env:LLVM_MINGW_VERSION/$asset"

@@ -22,10 +22,10 @@ import (
 	"fmt"
 	"os"
 
+	"github.com/xgo-dev/llgo/cmd/compiler/build"
+	"github.com/xgo-dev/llgo/cmd/compiler/mockable"
 	"github.com/xgo-dev/llgo/cmd/internal/base"
 	"github.com/xgo-dev/llgo/cmd/internal/flags"
-	"github.com/xgo-dev/llgo/internal/build"
-	"github.com/xgo-dev/llgo/internal/mockable"
 )
 
 // llgo build
@@ -80,7 +80,7 @@ func runCmd(cmd *base.Command, args []string) {
 
 	args = cmd.Flag.Args()
 
-	_, err := build.Do(args, conf)
+	err := build.BuildArtifact(args, conf)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		mockable.Exit(1)

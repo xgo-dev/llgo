@@ -6,7 +6,7 @@ The [unified escape-analysis proposal](https://github.com/xgo-dev/llgo/issues/30
 
 ## Relation to the Go compiler and LLVM
 
-`internal/goescape/graph.go` adapts the weighted location graph, worklist solver and leak encoding from Go 1.27.3's `cmd/compile/internal/escape/{graph,solve,leaks}.go`, with Go's BSD attribution. The SSA adapter, target policy and call-graph integration are LLGo-specific. Importing cmd/compile's implementation directly would require its internal IR, types and export format; LLGo uses go/types and x/tools/go/ssa instead.
+`cmd/compiler/goescape/graph.go` adapts the weighted location graph, worklist solver and leak encoding from Go 1.27.3's `cmd/compile/internal/escape/{graph,solve,leaks}.go`, with Go's BSD attribution. The SSA adapter, target policy and call-graph integration are LLGo-specific. Importing cmd/compile's implementation directly would require its internal IR, types and export format; LLGo feeds the solver its own llgo/types and llgo/ssa objects.
 
 The Go compiler reference also includes `call.go` (parameter/result effects and go/defer lifetimes), `expr.go` (interface storage versus payload), and `walk/convert.go` (allocation placement). The issue reproducers' `go build -gcflags=-m=2` output confirms borrowed parameter addresses and nonescaping callback boxes. Matching Go's diagnostic text or every optimization is not a goal.
 
@@ -15,13 +15,13 @@ This operates before inlining and LLVM optimization. The allocator contracts and
 ```text
 patched sources + resolved declarations
                  |
-           complete Go SSA
+           source SSA and certified dependency summaries
                  |
- internal/goescape: graph + call SCC summaries
+ cmd/compiler/goescape: graph + call SCC summaries
                  |
   immutable, target-aware storage decisions
                  |
-   cl placement + SSA defer ownership lowering
+   cmd/compiler/cl placement + llvmgen defer lowering
                  |
        LLVM optimization / inlining / LTO
 ```
@@ -61,7 +61,7 @@ The analysis is deliberately field-insensitive, like cmd/compile. Stores through
 
 ## Target placement and GC
 
-`cl/escape.go` combines lifetime proofs with LLGo layout. Queries use a disposable backend context so original types cannot pollute the named-type cache before source replacements are lowered (including shared/archive builds). Existing explicit locals retain the 128 KiB stack-object limit; newly promoted allocations and implicit boxes/environments use 64 KiB. Backend allocation helpers retain alignment, initialization and zero-sized identity rules. Fixed stack reservation is hoisted, while initialization stays at the original statement.
+`cmd/compiler/ssaopt/escape.go` combines lifetime proofs with the target type context and resolved patch types before backend workers start. Existing explicit locals retain the 128 KiB stack-object limit; newly promoted allocations and implicit boxes/environments use 64 KiB. Backend allocation helpers retain alignment, initialization and zero-sized identity rules. Fixed stack reservation is hoisted, while initialization stays at the original statement.
 
 Forced heap placement feeds back into the graph **before** summaries are finalized. Otherwise a large or GC-constrained container could retain a pointer to an object incorrectly moved to the stack. The diagnostic records the constraint, and retention propagates to its contents.
 
@@ -79,7 +79,7 @@ Native conservative GC can scan stack fields. Explicit-root targets register the
 
 One root frame is finalized after storage lowering, before returns are completed. Static allocas remain in LLVM's entry block. Conditional and loop objects are initialized before frame publication, and declaration-time initialization still runs at its original statement. The existing head/replay guards preserve the single frame and its fields through Asyncify/SjLj replay, context switches, defer cleanup and exceptional exits. Frames containing field roots retain inline initialization; ordinary value-root frames can still use the size-oriented outlined helpers.
 
-`ssa/eh.go` owns compiler-generated defer storage. Native frames live until the invocation unlinks them. Each non-loop argument record up to 64 KiB uses a dedicated entry slot, with arguments captured at registration. Eligible explicit-root frames and records register their pointer fields too. Loop/foreign-owner/oversized records stay on the heap. Pop code uses the same ownership policy: stack nodes never reach `FreeDeferNode`. Mixed lists retain LIFO order, panic/recover behavior and Goexit handling.
+`cmd/compiler/llvmgen/eh.go` owns compiler-generated defer storage. Native frames live until the invocation unlinks them. Each non-loop argument record up to 64 KiB uses a dedicated entry slot, with arguments captured at registration. Eligible explicit-root frames and records register their pointer fields too. Loop/foreign-owner/oversized records stay on the heap. Pop code uses the same ownership policy: stack nodes never reach `FreeDeferNode`. Mixed lists retain LIFO order, panic/recover behavior and Goexit handling.
 
 ## Packages, caches and diagnostics
 
@@ -108,10 +108,10 @@ llgo tool compile -m=2 file.go
 
 ## Validation and measurements
 
-- `internal/goescape`: LLVM-independent graph, scope and SSA tests; recursive/result effects, box/payload separation, aliases, forced storage, malformed contracts and work-limit fallback. Run with `go test -race ./internal/goescape`.
+- `cmd/compiler/goescape`: LLVM-independent graph, scope and SSA tests; recursive/result effects, box/payload separation, aliases, forced storage, malformed contracts and work-limit fallback. Run with `go test -race ./cmd/compiler/goescape`.
 - `cl`: existing named-result, append and closure regressions now use the unified analysis. Interface tests cover native 64-bit, Windows 386 and Wasm layouts, including typed stack roots. KeepAlive tests cover its borrowing contract and shared object/helper budgets. Atomic tests verify actual lowered instructions with deliberately misleading Go stub bodies.
 - `test/go/keep_alive_stack_test.go`: common Go/LLGo tests cover reachable stack fields, boxing before GC, deferred iteration snapshots, panic-unwind GC and callable function values. Focused tests pass natively and on actual Wasm J32/J64/W32 runtimes. The aggregate benchmark covers the allocation-free path; its measurements are separate from the earlier full escape benchmark batch.
-- `internal/build/escape_test.go`: cold/warm archives and 1/8 workers in fresh processes, with allocation checks and diagnostic proofs for cross-package borrows and callback boxes. A caller rebuild reuses the analyzed dependency's archive.
+- `cmd/compiler/build/escape_test.go`: cold/warm archives and 1/8 workers in fresh processes, with allocation checks and diagnostic proofs for cross-package borrows and callback boxes. A caller rebuild reuses the analyzed dependency's archive.
 - `test/escape`: forced GC and finalizers, stack-held fields, boxed closures, escaped aliases, loop identity, atomic publication, goroutines, recovery and mixed defer/range-function ownership. Run natively, with `-O3 -lto=full`, and with `-target wasi|emscripten|emscripten-memory64 -emulator`. Multiworker Emscripten uses `LLGO_WASM_WORKERS=2`.
 - [benchmark/escape](../benchmark/escape/README.md): reproducible issue probes and measured allocation, timing and build-size comparisons. Report allocation events, bytes and timing separately. Native BDWGC `MemStats.Mallocs` uses the existing allocator event counters; historical measurements predating the #2923 fix did not use it.
 
