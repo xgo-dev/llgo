@@ -23,3 +23,13 @@ func funcInfoRecordSize() uintptr {
 func funcInfoStringOffsetSize() uintptr {
 	return unsafe.Sizeof(uint32(0))
 }
+
+func funcInfoStringsFrontCoded() bool { return false }
+
+func funcInfoStringOffsetCount() uintptr { return runtimeFuncInfoStringCount }
+
+func funcInfoAppendFrontCoded(dst []byte, _ uint32) []byte { return dst }
+
+func funcInfoFrontCodedLen(_ uint32) int { return 0 }
+
+func funcInfoFrontCodedByteEnd() uintptr { return 0 }
