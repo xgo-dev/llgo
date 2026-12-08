@@ -12,7 +12,6 @@ import (
 	"github.com/xgo-dev/llgo/cl"
 	"github.com/xgo-dev/llgo/internal/frontcache"
 	"github.com/xgo-dev/llgo/internal/goescape"
-	"github.com/xgo-dev/llgo/internal/optlevel"
 	llssa "github.com/xgo-dev/llgo/ssa"
 	"golang.org/x/tools/go/ssa"
 	"golang.org/x/tools/go/ssa/ssautil"
@@ -169,52 +168,52 @@ func (f *frontendCache) bindFunctions() {
 	}
 }
 
-// selectLoweringHelperBodies materializes the runtime helpers that are
-// introduced by LLGo lowering rather than by a Go SSA call. importBodies
-// normally follows only CallInstructions, so a warm frontend cache would
-// otherwise hand the lowering hook declaration-only functions.
-func (f *frontendCache) selectLoweringHelperBodies(selected map[*ssa.Package]bool) {
-	if f.ctx.frontendOptions.DisableInlineBodyImports || f.ctx.buildConf.OptLevel == optlevel.O0 {
-		return
-	}
-	rt := f.ctx.progSSA.ImportedPackage(llssa.PkgRuntime)
-	if rt == nil {
-		return
-	}
-	selectFn := func(fn *ssa.Function) {
-		if fn == nil || fn.Pkg == nil {
-			return
-		}
-		owner := f.owners[fn.Pkg]
-		if owner != nil && owner.CacheHit && !f.built[fn.Pkg] {
-			f.source(owner, selected)
-		}
-	}
-	for _, name := range []string{"NewSlice2", "NewSlice3Bounds", "newSliceUnchecked"} {
-		fn, _ := rt.Members[name].(*ssa.Function)
-		selectFn(fn)
-	}
-	if pgo := f.ctx.frontendOptions.PGO; pgo != nil {
-		for name, obj := range rt.Members {
-			fn, _ := obj.(*ssa.Function)
-			if fn != nil && pgo.Hot(llssa.PkgRuntime+"."+name) {
-				selectFn(fn)
+// sliceInlineHelper identifies a checked reslice that can call an inlineable
+// runtime helper. String slicing uses separate helpers. A full array slice and
+// a native-width s[:hi] on a slice already have dedicated lowering.
+func sliceInlineHelper(s *ssa.Slice, sizes types.Sizes) string {
+	switch t := s.X.Type().Underlying().(type) {
+	case *types.Slice:
+		if s.Low == nil && s.High != nil && s.Max == nil {
+			if basic, ok := s.High.Type().Underlying().(*types.Basic); ok &&
+				sizes != nil && sizes.Sizeof(types.Default(basic)) <= sizes.Sizeof(types.Typ[types.Int]) {
+				return ""
 			}
 		}
+	case *types.Pointer:
+		if _, ok := t.Elem().Underlying().(*types.Array); !ok || s.Low == nil && s.High == nil && s.Max == nil {
+			return ""
+		}
+	default:
+		return ""
 	}
+	if s.Max != nil {
+		return "NewSlice3Bounds"
+	}
+	return "NewSlice2"
 }
 
 // importBodies preserves the ordinary inliner's decisions. Source packages
 // which actually lower code may import an eligible dependency body; cached
 // packages that only contribute declarations do not request optimization bodies.
 func (f *frontendCache) importBodies() error {
-	if f.ctx.frontendOptions.DisableInlineBodyImports {
+	options := f.ctx.frontendOptions
+	if !options.FrontendInlineBodiesEnabled(f.ctx.buildConf.OptLevel) {
 		return nil
 	}
 	_, _, depth := cl.FrontendInlinePolicy()
-	bodyBudget := cl.FrontendInlineBudget(f.ctx.frontendOptions.PGO)
-	// Resolving a target depends on declarations, not materialized bodies.
-	// Keep these results across rounds without caching depth-dependent visits.
+	// A hot helper may be introduced by lowering without appearing as an SSA
+	// call. Resolve its declaration once; preloading still checks its saved cost.
+	rt := f.ctx.progSSA.ImportedPackage(llssa.PkgRuntime)
+	var profiledHelpers []*ssa.Function
+	if rt != nil && options.PGO != nil {
+		for name, m := range rt.Members {
+			if fn, ok := m.(*ssa.Function); ok && name != "NewSlice2" && name != "NewSlice3Bounds" &&
+				cl.FrontendRuntimeInlineCandidate(options.PGO, name) {
+				profiledHelpers = append(profiledHelpers, fn)
+			}
+		}
+	}
 	targets := make(map[*ssa.Function]*ssa.Function)
 	costs := make(map[string]int)
 	for _, record := range f.records {
@@ -224,45 +223,68 @@ func (f *frontendCache) importBodies() error {
 	}
 	active := make(map[*ssa.Function]bool)
 	var visit func(*ssa.Function, int, map[*ssa.Package]bool)
+	request := func(callee *ssa.Function, level int, needed map[*ssa.Package]bool) {
+		if callee == nil {
+			return
+		}
+		target, resolved := targets[callee]
+		if !resolved {
+			target = cl.ResolveInlineTarget(callee, f.ctx.patches)
+			targets[callee] = target
+		}
+		if target == nil {
+			return
+		}
+		cost, ok := costs[frontcache.FunctionID(target, f.types)]
+		if !ok || cost > cl.FrontendInlineBudget(options.PGO, target) {
+			return
+		}
+		if owner := f.owners[target.Pkg]; owner != nil && !f.built[target.Pkg] {
+			f.source(owner, needed)
+		}
+		visit(target, level, needed)
+	}
 	visit = func(fn *ssa.Function, level int, needed map[*ssa.Package]bool) {
-		if fn == nil || active[fn] || level > depth {
+		if active[fn] || level >= depth {
 			return
 		}
 		active[fn] = true
 		defer delete(active, fn)
 		for _, block := range fn.Blocks {
 			for _, instr := range block.Instrs {
-				call, ok := instr.(ssa.CallInstruction)
-				if !ok {
-					continue
-				}
-				callee := call.Common().StaticCallee()
-				target, resolved := targets[callee]
-				if !resolved {
-					target = cl.ResolveInlineTarget(callee, f.ctx.patches)
-					targets[callee] = target
-				}
-				if target == nil {
-					continue
-				}
-				if cost, ok := costs[frontcache.FunctionID(target, f.types)]; ok && cost <= bodyBudget {
-					if owner := f.owners[target.Pkg]; owner != nil && !f.built[target.Pkg] {
-						f.source(owner, needed)
+				switch v := instr.(type) {
+				case ssa.CallInstruction:
+					request(v.Common().StaticCallee(), level+1, needed)
+				case *ssa.Slice:
+					if rt == nil || f.ctx.buildConf.DisableBoundsChecks {
+						continue
 					}
-					visit(target, level+1, needed)
+					var sizes types.Sizes
+					if owner := f.owners[f.functionPackage(fn)]; owner != nil {
+						sizes = owner.TypesSizes
+					}
+					if name := sliceInlineHelper(v, sizes); name != "" && cl.FrontendRuntimeInlineCandidate(options.PGO, name) {
+						request(rt.Func(name), level+1, needed)
+					}
 				}
 			}
 		}
 	}
 	for round := 0; round <= depth; round++ {
 		selected := make(map[*ssa.Package]bool)
+		compiling := false
 		for _, fn := range f.functions {
 			owner := f.owners[f.functionPackage(fn)]
 			if owner != nil && (!owner.CacheHit || owner.Name == "main") && f.built[f.functionPackage(fn)] {
+				compiling = true
 				visit(fn, 0, selected)
 			}
 		}
-		f.selectLoweringHelperBodies(selected)
+		if compiling {
+			for _, helper := range profiledHelpers {
+				request(helper, 1, selected)
+			}
+		}
 		if len(selected) == 0 {
 			return nil
 		}

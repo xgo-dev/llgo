@@ -9,7 +9,6 @@ import (
 
 	"github.com/xgo-dev/llgo/internal/directive"
 	"github.com/xgo-dev/llgo/internal/locality"
-	"github.com/xgo-dev/llgo/internal/optlevel"
 	llssa "github.com/xgo-dev/llgo/ssa"
 	"github.com/xgo-dev/llvm"
 	"golang.org/x/tools/go/ssa"
@@ -20,7 +19,6 @@ import (
 // inliner, charge calls whose bodies cannot be imported more than simple ops.
 const (
 	inlineBodyBudget      = 80
-	inlineMaxBodyBudget   = 512
 	inlinePGOBudget       = 512
 	inlineCallCost        = 57
 	inlineColdCallCost    = 1
@@ -78,7 +76,7 @@ func (f *inlineFacts) info(fn *ssa.Function) inlineCost {
 }
 
 func analyzeInlineCost(fn *ssa.Function, costs map[*ssa.Function]inlineCost, active map[*ssa.Function]bool) inlineCost {
-	reject := inlineCost{cost: inlineMaxBodyBudget + 1}
+	reject := inlineCost{cost: inlinePGOBudget + 1}
 	if fn == nil {
 		return reject
 	}
@@ -106,6 +104,12 @@ func analyzeInlineCost(fn *ssa.Function, costs map[*ssa.Function]inlineCost, act
 		inlineProhibited(fn) {
 		return reject
 	}
+	// Charge an ordinary call when a nested callee exceeds the normal budget.
+	// The profile may widen the budget of the root candidate independently.
+	budget := inlinePGOBudget
+	if len(active) != 0 {
+		budget = inlineBodyBudget
+	}
 	active[fn] = true
 	defer delete(active, fn)
 	cost := 0
@@ -126,10 +130,6 @@ func analyzeInlineCost(fn *ssa.Function, costs map[*ssa.Function]inlineCost, act
 			case *ssa.Go, *ssa.Defer, *ssa.RunDefers, *ssa.MakeClosure:
 				return reject
 			case *ssa.Panic:
-				// A panic branch is cold: charge it like an ordinary
-				// instruction and let the caller decide the final cost. A
-				// panic-only function is not imported, but calling it from an
-				// otherwise hot body is cheap (see inlineColdCallCost).
 				hasPanic = true
 			case *ssa.Return:
 				hasReturn = true
@@ -139,19 +139,16 @@ func analyzeInlineCost(fn *ssa.Function, costs map[*ssa.Function]inlineCost, act
 						return reject
 					}
 				} else if !isCheapLinkedIntrinsic(v.Call.StaticCallee()) {
-					// llgo:link functions spelled as llgo.* are compiler
-					// intrinsics (for example clite.Advance -> llgo.advance),
-					// not real calls; charging 57 for them makes small runtime
-					// helpers such as NewSlice2 look unimportable.
-					callee := analyzeInlineCost(v.Call.StaticCallee(), costs, active)
+					calleeFn := v.Call.StaticCallee()
+					callee := analyzeInlineCost(calleeFn, costs, active)
 					if callee.recursive || callee.limited {
 						result = callee
 						return result
 					}
 					switch {
-					case callee.cold:
+					case callee.cold && calleeFn.Pkg == fn.Pkg:
 						cost += inlineColdCallCost
-					case callee.cost <= inlineMaxBodyBudget:
+					case callee.cost <= inlineBodyBudget:
 						cost += callee.cost
 					default:
 						cost += inlineCallCost
@@ -167,19 +164,15 @@ func analyzeInlineCost(fn *ssa.Function, costs map[*ssa.Function]inlineCost, act
 				}
 			}
 			cost++
-			if cost > inlineMaxBodyBudget {
+			if cost > budget {
 				return reject
 			}
 		}
 	}
-	if hasPanic && !hasReturn {
-		// A function whose every path panics is a cold helper (for example
-		// runtime.panicBounds). Keep it out of imported bodies, but make calls
-		// to it cheap for the caller. The globals slice is intentionally not
-		// carried: cost == reject.cost keeps this body out of importInlineBody,
-		// so its locality/global checks never apply. If cold bodies ever become
-		// importable, carry globals through and re-run those checks.
-		result = inlineCost{cost: reject.cost, cold: true}
+	if hasPanic {
+		// Importing an explicit panic loses its frame on targets without
+		// inline frame metadata. A call to a panic-only helper is still cheap.
+		result.cold = !hasReturn
 		return result
 	}
 	result = inlineCost{cost: cost, globals: globals}
@@ -203,8 +196,8 @@ func isCheapLinkedIntrinsic(fn *ssa.Function) bool {
 		if d.Name != "llgo:link" {
 			continue
 		}
-		fields := strings.Fields(d.Args)
-		if len(fields) != 0 && strings.HasPrefix(fields[len(fields)-1], "llgo.") {
+		_, target := directive.ParseLinknameArgs(d.Args)
+		if strings.HasPrefix(target, "llgo.") {
 			return true
 		}
 	}
@@ -283,7 +276,7 @@ func ResolveInlineTarget(fn *ssa.Function, patches Patches) *ssa.Function {
 	return nil
 }
 
-// forceRuntimeHelperInline lists the tiny lowering helpers whose imported
+// staticForceInline lists the tiny lowering helpers whose imported
 // copies must be inlined even at -Os. Keep this list narrow: alwaysinline
 // duplicates the body at every call site. Match package and receiver, not
 // just the function name: a user package may define the same symbol.
@@ -307,22 +300,12 @@ func staticForceInline(fn *ssa.Function) bool {
 	return false
 }
 
-// pgoFuncName maps an SSA function to the package-qualified key used by
-// internal/pgo. The key keeps the full package path (stdlib included) and
-// omits the receiver, matching the profile normalizer.
+// pgoFuncName uses the runtime symbol spelling, including the receiver.
 func pgoFuncName(fn *ssa.Function) string {
 	if fn == nil || fn.Pkg == nil || fn.Pkg.Pkg == nil {
 		return ""
 	}
-	return fn.Pkg.Pkg.Path() + "." + fn.Name()
-}
-
-// pgoHot reports whether fn is hot according to the loaded PGO profile.
-func (p *context) pgoHot(fn *ssa.Function) bool {
-	if p == nil || p.options.PGO == nil || fn == nil {
-		return false
-	}
-	return p.options.PGO.Hot(pgoFuncName(fn))
+	return funcName(fn.Pkg.Pkg, fn, true)
 }
 
 // smallInlineFunc keeps alwaysinline from marking huge functions such as
@@ -346,13 +329,11 @@ func smallInlineFunc(fn *ssa.Function) bool {
 // extended import budget. With PGO, the decision comes from the profile; the
 // static list is the fallback when no profile is supplied.
 func (p *context) forceInlineBody(fn *ssa.Function) bool {
-	if fn == nil {
-		return false
+	if p.options.PGO == nil {
+		return staticForceInline(fn)
 	}
-	if p.options.PGO != nil {
-		return p.pgoHot(fn) && smallInlineFunc(fn)
-	}
-	return staticForceInline(fn)
+	return p.inlineFacts != nil && p.options.PGO.Hot(pgoFuncName(fn)) && smallInlineFunc(fn) &&
+		p.inlineFacts.cost(fn) <= inlinePGOBudget
 }
 
 // runtimeInlineFunc resolves a lowering helper from the runtime package once
@@ -392,20 +373,9 @@ func (p *context) tryImportRuntimeInlineBody(name string) {
 	if !p.inlineBodiesEnabled() || p.goProg == nil {
 		return
 	}
-	base := name
-	if i := strings.LastIndexByte(base, '.'); i >= 0 {
-		base = base[i+1:]
-	}
-	if p.options.PGO != nil {
-		if !p.options.PGO.Hot(llssa.PkgRuntime + "." + base) {
-			return
-		}
-	} else {
-		switch base {
-		case "NewSlice2", "NewSlice3Bounds":
-		default:
-			return
-		}
+	base, ok := strings.CutPrefix(name, llssa.PkgRuntime+".")
+	if !ok || !FrontendRuntimeInlineCandidate(p.options.PGO, base) {
+		return
 	}
 	fn := p.runtimeInlineFunc(base)
 	if fn == nil || p.inlineChecked[fn] {
@@ -419,16 +389,19 @@ func (p *context) inlineBodiesEnabled() bool {
 }
 
 func (p *context) inlineBodyImportsEnabled() bool {
-	return !disableInline && !p.options.DisableInlineBodyImports && !p.options.DeclarationsOnly &&
-		!p.options.DebuggerFrames && !p.options.ShadowStack && p.prog.Target().OptLevel != optlevel.O0
+	return p.options.FrontendInlineBodiesEnabled(p.prog.Target().OptLevel)
 }
 
 // importInlineBody supplies an optimization-only definition for a direct
 // cross-package call. The defining package remains the owner of the real
 // function entry, including when its address escapes or LLVM declines to inline.
 func (p *context) importInlineBody(original *ssa.Function) {
+	moduleBudget := inlineModuleBudget
+	if p.options.PGO != nil {
+		moduleBudget = inlinePGOModuleBudget
+	}
 	if !p.inlineBodiesEnabled() ||
-		p.inlineCost >= inlineModuleBudget || original.Pkg == nil || original.Pkg == p.goPkg ||
+		p.inlineCost >= moduleBudget || original.Pkg == nil || original.Pkg == p.goPkg ||
 		llssa.PathOf(original.Pkg.Pkg) == p.pkg.Path() {
 		return
 	}
@@ -449,14 +422,9 @@ func (p *context) importInlineBody(original *ssa.Function) {
 	}
 	facts := p.inlineFacts.info(fn)
 	cost := facts.cost
-	force := p.forceInlineBody(fn)
-	budget := inlineBodyBudget
-	moduleBudget := inlineModuleBudget
-	if force && p.options.PGO != nil {
-		budget = inlinePGOBudget
-	}
-	if p.options.PGO != nil {
-		moduleBudget = inlinePGOModuleBudget
+	budget := FrontendInlineBudget(p.options.PGO, fn)
+	if budget > inlineBodyBudget && !smallInlineFunc(fn) {
+		budget = inlineBodyBudget
 	}
 	if cost > budget || p.inlineCost+cost > moduleBudget ||
 		p.callerTracking != nil && runtimeCallerFuncSet(p.callerTracking, fn.Pkg)[fn] ||
@@ -518,8 +486,5 @@ func (p *context) importInlineBody(original *ssa.Function) {
 		entry, _, _ := p.compileFuncDecl(p.pkg, fn)
 		p.state = state
 		p.pkg.Module().NamedFunction(entry.Name()).SetLinkage(llvm.AvailableExternallyLinkage)
-		if force && entry != nil {
-			entry.Inline(llssa.AlwaysInline)
-		}
 	})
 }

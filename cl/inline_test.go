@@ -9,7 +9,9 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/google/pprof/profile"
 	"github.com/xgo-dev/llgo/internal/optlevel"
+	"github.com/xgo-dev/llgo/internal/pgo"
 	llssa "github.com/xgo-dev/llgo/ssa"
 	"github.com/xgo-dev/llvm"
 	gossa "golang.org/x/tools/go/ssa"
@@ -146,7 +148,7 @@ func Kept(x dep.T) int64 { return x.Kept() }
 `)
 	prog := newLLSSAProgForTarget(t, &llssa.Target{GOOS: "linux", GOARCH: "amd64"})
 	defer prog.Dispose()
-	options := Options{DisableInlineBodyImports: true}
+	options := Options{DisableInlineBodyImports: true, PGO: writeInlineProfile(t, "example.com/dep.Add")}
 	pkg, _, err := NewPackageExWithEmbedMetaOptions(prog, nil, nil, nil, root, nil, nil, false, options)
 	if err != nil {
 		t.Fatal(err)
@@ -162,6 +164,9 @@ func Kept(x dep.T) int64 { return x.Kept() }
 	owner, _, err := NewPackageExWithEmbedMetaOptions(prog, nil, nil, nil, dep, nil, nil, false, options)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if fn := mustNamedFunction(t, owner.Module(), "example.com/dep.Add"); !fn.GetEnumFunctionAttribute(llvm.AttributeKindID("alwaysinline")).IsNil() {
+		t.Fatalf("PGO forced an owning definition under Full LTO:\n%s", fn)
 	}
 	runModulePasses(t, prog, owner.Module(), "lto-pre-link<O2>")
 	// LinkModules consumes the source module, including on failure.
@@ -546,11 +551,11 @@ func TestCrossPackageInlineModuleBudget(t *testing.T) {
 // it must not make an otherwise small bounds-check helper exceed the inline
 // budget. runtime.NewSlice2 has exactly this shape (two panicBounds calls).
 func TestInlineColdPanicCost(t *testing.T) {
-	dep, _ := buildCallerFrameSSAProgram(t, "example.com/dep", `package dep
-func fail() { panic("x") }
+	dep, root := buildCallerFrameSSAProgram(t, "example.com/dep", `package dep
+func Fail() { panic("x") }
 func TwoBounds(s []byte, i, j int) []byte {
-	if j > cap(s) { fail() }
-	if i > j { fail() }
+	if j > cap(s) { Fail() }
+	if i > j { Fail() }
 	return s[i:j]
 }
 func TwoPanics(s []byte, i, j int) []byte {
@@ -565,19 +570,23 @@ func Mixed(x int) int {
 `, "example.com/root", `package root
 import "example.com/dep"
 func Use(s []byte, i, j int) []byte { return dep.TwoBounds(s, i, j) }
+func WrapFail() { dep.Fail() }
 `)
 	facts := newInlineFacts()
-	if got := facts.info(dep.Func("fail")); !got.cold {
-		t.Fatalf("panic-only fail: cold=false cost=%d", got.cost)
+	if got := facts.info(dep.Func("Fail")); !got.cold {
+		t.Fatalf("panic-only Fail: cold=false cost=%d", got.cost)
 	}
 	// Pin the cold-call accounting: two panic-only calls cost 1 each, not 57.
-	for name, want := range map[string]int{"TwoBounds": 13, "TwoPanics": 11} {
-		if got := facts.cost(dep.Func(name)); got != want {
-			t.Fatalf("%s: cost=%d, want %d (budget %d)", name, got, want, inlineBodyBudget)
-		}
+	if got := facts.cost(dep.Func("TwoBounds")); got != 13 {
+		t.Fatalf("TwoBounds: cost=%d, want 13", got)
 	}
-	if got := facts.info(dep.Func("Mixed")); got.cold {
-		t.Fatal("panic branch with a normal return marked cold")
+	if got := facts.cost(root.Func("WrapFail")); got != inlineCallCost+2 {
+		t.Fatalf("cross-package call to Fail: wrapper cost %d, want %d", got, inlineCallCost+2)
+	}
+	for _, name := range []string{"TwoPanics", "Mixed"} {
+		if got := facts.info(dep.Func(name)); got.cold || got.cost <= inlinePGOBudget {
+			t.Fatalf("%s: explicit panic with a normal return must keep its frame: %+v", name, got)
+		}
 	}
 }
 
@@ -599,6 +608,12 @@ func Use(x int) int { return NewSlice2(x) }
 		inlineFacts: newInlineFacts(),
 		loaded:      map[*types.Package]*pkgInfo{dep.Pkg: {kind: PkgNormal}},
 	}
+	ctx.options.DisableInlineBodyImports = true
+	ctx.tryImportRuntimeInlineBody(llssa.PkgRuntime + ".NewSlice2")
+	if len(ctx.inits) != 0 {
+		t.Fatal("lowering imported runtime code when body imports were disabled")
+	}
+	ctx.options.DisableInlineBodyImports = false
 	runtimeFn := dep.Func("NewSlice2")
 	if runtimeFn == nil || !staticForceInline(runtimeFn) {
 		t.Fatal("runtime.NewSlice2 must be in the static hot list")
@@ -609,8 +624,296 @@ func Use(x int) int { return NewSlice2(x) }
 	// The runtime package is normally resolved through goProg; pre-seed the
 	// memoized lookup so the test does not need a full runtime SSA program.
 	ctx.runtimeInlineFns = map[string]*gossa.Function{"NewSlice2": runtimeFn}
+	ctx.tryImportRuntimeInlineBody("unrelated.NewSlice2")
+	if len(ctx.inits) != 0 {
+		t.Fatal("a non-runtime lowering call queued an unrelated runtime helper")
+	}
+	ctx.tryImportRuntimeInlineBody(llssa.PkgRuntime + ".NewSlice3Bounds") // not in the test runtime
+	ctx.tryImportRuntimeInlineBody(llssa.PkgRuntime + ".NewSlice2")
 	ctx.tryImportRuntimeInlineBody(llssa.PkgRuntime + ".NewSlice2")
 	if len(ctx.inits) != 1 {
 		t.Fatalf("runtime.NewSlice2 import queued %d bodies, want 1", len(ctx.inits))
+	}
+}
+
+func TestPGOInlineEligibilityAndBudget(t *testing.T) {
+	var body strings.Builder
+	for i := 1; i <= inlineBodyBudget; i++ {
+		fmt.Fprintf(&body, "x = x*3 + %d\n", i)
+	}
+	body.WriteString("return x\n}\n")
+	dep, root := buildCallerFrameSSAProgram(t, "example.com/dep", `package dep
+func Loop(x int) int { for x > 0 { x /= 3 }; return x }
+func Panic(x int) int { if x < 0 { panic(x) }; return x }
+//go:noinline
+func Kept(x int) int { return x+1 }
+func Hot(x int) int {
+`+body.String()+`func Cold(x int) int {
+`+body.String(), "example.com/root", `package root
+import "example.com/dep"
+func Use(x int) int { return dep.Hot(x)+dep.Cold(x)+dep.Loop(x)+dep.Panic(x)+dep.Kept(x) }
+`)
+	prof := writeInlineProfile(t, "example.com/dep.Hot", "example.com/dep.Loop", "example.com/dep.Panic", "example.com/dep.Kept")
+	prog := newLLSSAProgForTarget(t, &llssa.Target{GOOS: "linux", GOARCH: "amd64", OptLevel: optlevel.Os})
+	defer prog.Dispose()
+	tracking := NewCallerTracking()
+	options := Options{PGO: prof}
+	owner, _, err := NewPackageExWithEmbedMetaOptions(prog, tracking, nil, nil, dep, nil, nil, false, options)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer owner.Module().Dispose()
+	pkg, _, err := NewPackageExWithEmbedMetaOptions(prog, tracking, nil, nil, root, nil, nil, false, options)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mod := pkg.Module()
+	defer mod.Dispose()
+	alwaysInline := llvm.AttributeKindID("alwaysinline")
+	for _, m := range []llvm.Module{owner.Module(), mod} {
+		if err := llvm.VerifyModule(m, llvm.ReturnStatusAction); err != nil {
+			t.Fatal(err)
+		}
+		hot := mustNamedFunction(t, m, "example.com/dep.Hot")
+		forced := !hot.GetEnumFunctionAttribute(alwaysInline).IsNil()
+		if hot.IsDeclaration() || forced != (m == mod) {
+			t.Fatalf("only the imported hot body should be forced inline:\n%s", hot.String())
+		}
+		for _, name := range []string{"Cold", "Loop", "Panic", "Kept"} {
+			fn := mustNamedFunction(t, m, "example.com/dep."+name)
+			if fn.IsDeclaration() != (m == mod) || !fn.GetEnumFunctionAttribute(alwaysInline).IsNil() {
+				t.Fatalf("function %s was imported or forced despite compiler policy:\n%s", name, fn.String())
+			}
+		}
+	}
+
+	// A module that has spent its ordinary budget can still import this
+	// profile-hot body, up to its higher PGO limit.
+	budgetPkg := prog.NewPackage("budget", "example.com/budget")
+	defer budgetPkg.Module().Dispose()
+	ctx := &context{
+		prog: prog, pkg: budgetPkg, goPkg: root, goTyps: root.Pkg, goProg: root.Prog, options: options,
+		inlineFacts: tracking.inlines, loaded: map[*types.Package]*pkgInfo{dep.Pkg: {kind: PkgNormal}},
+	}
+	hot := dep.Func("Hot")
+	ctx.inlineCost = inlinePGOModuleBudget - ctx.inlineFacts.cost(hot) + 1
+	ctx.importInlineBody(hot)
+	if len(ctx.inits) != 0 {
+		t.Fatal("profile-hot body exceeded the PGO module budget")
+	}
+	ctx.inlineChecked = nil
+	ctx.inlineCost = inlineModuleBudget
+	ctx.importInlineBody(hot)
+	if len(ctx.inits) != 1 {
+		t.Fatal("ordinary module budget blocked a profile-hot body")
+	}
+}
+
+func writeInlineProfile(t *testing.T, names ...string) *pgo.Profile {
+	t.Helper()
+	p := &profile.Profile{SampleType: []*profile.ValueType{{Type: "cpu", Unit: "nanoseconds"}}}
+	for i, name := range names {
+		fn := &profile.Function{ID: uint64(i + 1), Name: name}
+		loc := &profile.Location{ID: uint64(i + 1), Line: []profile.Line{{Function: fn}}}
+		p.Function = append(p.Function, fn)
+		p.Location = append(p.Location, loc)
+		p.Sample = append(p.Sample, &profile.Sample{Location: []*profile.Location{loc}, Value: []int64{100}})
+	}
+	path := filepath.Join(t.TempDir(), "inline.pgo")
+	file, err := os.Create(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeErr := p.Write(file)
+	closeErr := file.Close()
+	if writeErr != nil || closeErr != nil {
+		t.Fatalf("write profile: %v, close profile: %v", writeErr, closeErr)
+	}
+	prof, err := pgo.Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return prof
+}
+
+func TestPGOInlineFunctionIdentity(t *testing.T) {
+	dep, _ := buildCallerFrameSSAProgram(t, "example.com/dep", `package dep
+type A int
+type B int
+func (*A) Read() int { return 1 }
+func (B) Read() int { return 2 }
+func Read() int { return 3 }
+`, "example.com/root", `package root
+import _ "example.com/dep"
+`)
+	a := dep.Prog.LookupMethod(types.NewPointer(dep.Type("A").Type()), dep.Pkg, "Read")
+	b := dep.Prog.LookupMethod(dep.Type("B").Type(), dep.Pkg, "Read")
+	f := dep.Func("Read")
+	for _, test := range []struct {
+		name string
+		fn   *gossa.Function
+	}{
+		{"example.com/dep.(*A).Read", a}, {"example.com/dep.B.Read", b}, {"example.com/dep.Read", f},
+	} {
+		p := writeInlineProfile(t, test.name)
+		for _, candidate := range []*gossa.Function{a, b, f} {
+			if got := FrontendInlineBudget(p, candidate); (got == inlinePGOBudget) != (test.fn == candidate) {
+				t.Errorf("profile contains %q: %q was assigned budget %d", test.name, pgoFuncName(candidate), got)
+			}
+		}
+	}
+}
+
+func TestCrossPackageInlineNestedBudget(t *testing.T) {
+	var body strings.Builder
+	body.WriteString("package dep\nfunc Wrapper(x int) int { return Large(x) }\nfunc Large(x int) int {\n")
+	for i := 0; i < inlineBodyBudget; i++ {
+		fmt.Fprintf(&body, "x = x * 3 + %d\n", i)
+	}
+	body.WriteString("return x }")
+	dep, _, _ := buildGoSSAPkg(t, body.String())
+	facts := newInlineFacts()
+	if c := facts.cost(dep.Func("Large")); c <= inlineBodyBudget || c > inlinePGOBudget {
+		t.Fatalf("large root cost = %d, want eligible for PGO only", c)
+	}
+	if c := facts.cost(dep.Func("Wrapper")); c != inlineCallCost+2 {
+		t.Fatalf("wrapper cost = %d, want a call and return", c)
+	}
+}
+
+func TestLoweringImportsRuntimeInlineBody(t *testing.T) {
+	dep, root := buildCallerFrameSSAProgram(t, llssa.PkgRuntime, `package runtime
+import "unsafe"
+type Slice struct { data unsafe.Pointer; len, cap int }
+func NewSlice2(base unsafe.Pointer, eltSize, cap int, i, j int64, iSigned, jSigned, upperIsLen bool) Slice {
+	return Slice{base, int(j-i), cap-int(i)}
+}
+`, "example.com/root", `package root
+func NewSlice2(x int) int { return x + 2 }
+func Use(s []byte, i, j int) []byte { return s[i:j] }
+`)
+	for _, level := range []optlevel.Level{optlevel.Os, optlevel.Oz, optlevel.O0} {
+		t.Run(level.String(), func(t *testing.T) {
+			prog := llssa.NewProgram(&llssa.Target{GOOS: "linux", GOARCH: "amd64", OptLevel: level})
+			defer prog.Dispose()
+			prog.TypeSizes(types.SizesFor("gc", "amd64"))
+			prog.SetRuntime(dep.Pkg)
+			pkg, err := NewPackage(prog, root, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			mod := pkg.Module()
+			defer mod.Dispose()
+			if err := llvm.VerifyModule(mod, llvm.ReturnStatusAction); err != nil {
+				t.Fatal(err)
+			}
+			alwaysInline := llvm.AttributeKindID("alwaysinline")
+			name := llssa.PkgRuntime + ".NewSlice2"
+			fn := mustNamedFunction(t, mod, name)
+			if level == optlevel.O0 {
+				if !fn.IsDeclaration() || !fn.GetEnumFunctionAttribute(alwaysInline).IsNil() {
+					t.Fatalf("runtime helper imported or forced at %s:\n%s", level, fn.String())
+				}
+				return
+			}
+			if fn.IsDeclaration() || fn.Linkage() != llvm.AvailableExternallyLinkage || fn.GetEnumFunctionAttribute(alwaysInline).IsNil() {
+				t.Fatalf("lowering did not import and mark the runtime helper:\n%s", fn.String())
+			}
+			if local := mustNamedFunction(t, mod, "example.com/root.NewSlice2"); !local.GetEnumFunctionAttribute(alwaysInline).IsNil() {
+				t.Fatalf("runtime helper name forced a user function:\n%s", local.String())
+			}
+			runModulePasses(t, prog, mod, "default<Os>")
+			if use := mustNamedFunction(t, mod, "example.com/root.Use").String(); strings.Contains(use, name) {
+				t.Fatalf("runtime helper call survived -Os:\n%s", use)
+			}
+		})
+	}
+}
+
+func TestFrontendPGOInlineBounds(t *testing.T) {
+	var body strings.Builder
+	body.WriteString("package dep\nfunc Recover() any { return recover() }\nfunc Big(x int) int {\n")
+	for i := 0; i < 205; i++ {
+		fmt.Fprintf(&body, "x = x * 3 + %d\n", i)
+	}
+	body.WriteString("return x }")
+	dep, root := buildCallerFrameSSAProgram(t, "example.com/dep", body.String(), "example.com/root", `package root
+import "example.com/dep"
+func Use(x int) int { return dep.Big(x) }`)
+	tracking := NewCallerTracking()
+	tracking.Precompute([]*gossa.Package{dep, root})
+	prof := writeInlineProfile(t, "example.com/dep.Big", "example.com/dep.Recover", llssa.PkgRuntime+".NewSlice2")
+	ctx := &context{options: Options{PGO: prof}, inlineFacts: tracking.inlines}
+	if got := tracking.ExportFrontendFacts(dep, dep.Func("Recover")); !got.UsesRecover || got.InlineCost <= FrontendInlineBudget(prof, nil) {
+		t.Fatalf("recover barrier looks importable on a warm PGO build: %+v", got)
+	}
+	big := dep.Func("Big")
+	if c := tracking.inlines.cost(big); c > inlinePGOBudget || smallInlineFunc(big) || ctx.forceInlineBody(big) {
+		t.Fatalf("large hot function must not be forced even below the cost budget: %d", c)
+	}
+	prog := newLLSSAProgForTarget(t, &llssa.Target{GOOS: "linux", GOARCH: "amd64", OptLevel: optlevel.Os})
+	defer prog.Dispose()
+	pkg, _, err := NewPackageExWithEmbedMetaOptions(prog, tracking, nil, nil, root, nil, nil, false, ctx.options)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pkg.Module().Dispose()
+	if fn := mustNamedFunction(t, pkg.Module(), "example.com/dep.Big"); !fn.IsDeclaration() {
+		t.Fatalf("profile imported a large hot body: %s", fn)
+	}
+	if !FrontendRuntimeInlineCandidate(prof, "NewSlice2") || FrontendRuntimeInlineCandidate(prof, "NewSlice3Bounds") {
+		t.Fatal("profile did not select just its hot runtime symbol")
+	}
+}
+
+func TestInlineCostForLinkedIntrinsics(t *testing.T) {
+	dep, _, _ := buildGoSSAPkg(t, `package dep
+// llgo:link Intrinsic llgo.advance
+func Intrinsic[T any](x T) T { return x }
+// llgo:link Foreign C.library
+func Foreign(x int) int
+func WrapIntrinsic(x int) int { return Intrinsic(x) }
+func WrapForeign(x int) int { return Foreign(x) }
+func Indirect(f func(int) int, x int) int { return f(x) }
+`)
+	facts := newInlineFacts()
+	for name, want := range map[string]int{"WrapIntrinsic": 2, "WrapForeign": inlineCallCost + 2, "Indirect": inlineCallCost + 2} {
+		if got := facts.cost(dep.Func(name)); got != want {
+			t.Errorf("%s cost = %d, want %d", name, got, want)
+		}
+	}
+}
+
+func TestStaticForcedMethodSelection(t *testing.T) {
+	dep, _, _ := buildGoSSAPkg(t, `package bytes
+type Buffer struct{}
+type Reader struct{}
+func (*Buffer) tryGrowByReslice() {}
+func (*Reader) tryGrowByReslice() {}
+func tryGrowByReslice() {}
+`)
+	for _, name := range []string{"Buffer", "Reader"} {
+		fn := dep.Prog.LookupMethod(types.NewPointer(dep.Type(name).Type()), dep.Pkg, "tryGrowByReslice")
+		if staticForceInline(fn) != (name == "Buffer") {
+			t.Errorf("unexpected forced-inlining policy for %s", fn)
+		}
+	}
+	if staticForceInline(dep.Func("tryGrowByReslice")) || staticForceInline(nil) {
+		t.Fatal("only the method on Buffer should be forced")
+	}
+}
+
+func TestInlineLoweringRuntimeLookup(t *testing.T) {
+	dep, _ := buildCallerFrameSSAProgram(t, llssa.PkgRuntime, "package runtime\nfunc Helper() {}", "example.com/noop", "package noop")
+	// A dependency may be present as a non-importable SSA package. In that
+	// case ImportedPackage misses and the lowering hook finds it in AllPackages.
+	prog := gossa.NewProgram(dep.Prog.Fset, 0)
+	runtime := prog.CreatePackage(dep.Pkg, nil, nil, false)
+	ctx := context{goProg: prog}
+	if got := ctx.runtimeInlineFunc("Helper"); got != runtime.Func("Helper") || got == nil {
+		t.Fatalf("missing non-importable runtime helper: %v", got)
+	}
+	if ctx.runtimeInlineFunc("Missing") != nil || ctx.runtimeInlineFunc("Missing") != nil {
+		t.Fatal("unexpected function for a missing runtime symbol")
 	}
 }

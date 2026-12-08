@@ -6,7 +6,9 @@ package cl
 import (
 	"go/types"
 
+	"github.com/xgo-dev/llgo/internal/optlevel"
 	"github.com/xgo-dev/llgo/internal/pgo"
+	llssa "github.com/xgo-dev/llgo/ssa"
 	"golang.org/x/tools/go/ssa"
 )
 
@@ -25,15 +27,29 @@ func FrontendInlinePolicy() (bodyBudget, moduleBudget, depth int) {
 	return inlineBodyBudget, inlineModuleBudget, inlineImportDepth
 }
 
-// FrontendInlineBudget is the body budget the coordinator uses when
-// materializing dependency bodies. PGO builds need the larger hot budget so a
-// profile-hot function above the ordinary 80-unit ceiling is still available
-// after a frontend-cache warm start.
-func FrontendInlineBudget(profile *pgo.Profile) int {
-	if profile != nil {
+// FrontendInlineBodiesEnabled reports whether the compiler may import
+// dependency definitions with these options.
+func (o Options) FrontendInlineBodiesEnabled(level optlevel.Level) bool {
+	return !disableInline && !o.DisableInlineBodyImports && !o.DeclarationsOnly &&
+		!o.DebuggerFrames && !o.ShadowStack && level != optlevel.O0
+}
+
+// FrontendInlineBudget reports the import budget for a dependency function.
+// If its declaration is unavailable, retain any potentially hot body's source.
+func FrontendInlineBudget(profile *pgo.Profile, fn *ssa.Function) int {
+	if profile != nil && (fn == nil || profile.Hot(pgoFuncName(fn))) {
 		return inlinePGOBudget
 	}
 	return inlineBodyBudget
+}
+
+// FrontendRuntimeInlineCandidate selects runtime functions referenced by a
+// lowering-generated call rather than by a Go SSA call instruction.
+func FrontendRuntimeInlineCandidate(profile *pgo.Profile, name string) bool {
+	if profile != nil {
+		return profile.Hot(llssa.PkgRuntime + "." + name)
+	}
+	return name == "NewSlice2" || name == "NewSlice3Bounds"
 }
 
 // MaterializeFrontendMethods restores runtime method requirements before
@@ -50,7 +66,7 @@ func (c *CallerTracking) ExportFrontendFacts(pkg *ssa.Package, fn *ssa.Function)
 	facts := FrontendFacts{
 		CallerBase: runtimeCallerBaseSet(c, pkg)[fn], CallerFrame: sets.frames[fn], RecoverPanicSite: sets.recoverPanicSites[fn],
 		UsesRecover: r.functionUsesRecover(fn), RecoverScope: r.needsRecoverScope(fn),
-		InlineCost: inlineBodyBudget + 1,
+		InlineCost: inlinePGOBudget + 1,
 	}
 	if !facts.CallerBase && !facts.UsesRecover && !needsRuntimeStackNoInline(pkg.Pkg, fn) {
 		facts.InlineCost = c.inlines.info(fn).cost

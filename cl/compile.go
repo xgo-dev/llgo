@@ -1004,7 +1004,9 @@ func (p *context) compileFuncDecl(pkg llssa.Package, f *ssa.Function) (llssa.Fun
 			dbgGoSSADump(f)
 			dbgInstrln("==> FuncBody", name)
 			b := fn.NewBuilder()
-			b.InlineCallHook = p.tryImportRuntimeInlineBody
+			if p.inlineBodiesEnabled() {
+				b.InlineCallHook = p.tryImportRuntimeInlineBody
+			}
 			if dbgEnabled {
 				pos := p.goProg.Fset.Position(f.Pos())
 				bodyPos := p.getFuncBodyPos(f)
@@ -1059,10 +1061,11 @@ func (p *context) compileFuncDecl(pkg llssa.Package, f *ssa.Function) (llssa.Fun
 			}
 			p.panicSitePos = token.NoPos
 			b.EndBuild()
-			if p.forceInlineBody(f) &&
-				!disableInline && !noInlineDirective && !runtimeStackNoInline && !pcLineNoInline && !usesRecover &&
-				p.prog.Target().OptLevel != optlevel.O0 &&
-				!p.options.DebuggerFrames && !p.options.ShadowStack {
+			// Keep the defining package's function, including Full LTO builds,
+			// under LLVM's ordinary inlining policy.
+			if p.inlineImports[f] != 0 && !disableInline && !noInlineDirective &&
+				!runtimeStackNoInline && !pcLineNoInline && !usesRecover &&
+				!p.runtimeCallerFuncs[f] && p.forceInlineBody(f) {
 				fn.Inline(llssa.AlwaysInline)
 			}
 		})
