@@ -8,6 +8,7 @@ import (
 
 	"github.com/xgo-dev/llgo/ssa"
 	"github.com/xgo-dev/llgo/ssa/ssatest"
+	"github.com/xgo-dev/llvm"
 )
 
 func TestBoundsCheckModesIR(t *testing.T) {
@@ -185,7 +186,11 @@ func TestSliceHighBoundIR(t *testing.T) {
 			if branch.SuccessorsCount() != 2 {
 				t.Fatalf("expected a conditional reslice bounds check:\n%s", ir)
 			}
-			failure := branch.Successor(0).AsValue().String()
+			failureBlock := branch.Successor(0)
+			if failureBlock.LastInstruction().InstructionOpcode() != llvm.Ret {
+				t.Fatalf("native reslice failure must retain a formal return:\n%s", ir)
+			}
+			failure := failureBlock.AsValue().String()
 			beforeCall, _, found := strings.Cut(failure, ".NewSlice2\"(")
 			if !found || !strings.Contains(beforeCall, panicSite) || strings.Count(ir, panicSite) != 1 {
 				t.Fatalf("expected one panic site before NewSlice2 in the failure block:\n%s", ir)

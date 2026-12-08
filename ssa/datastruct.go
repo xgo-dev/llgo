@@ -437,6 +437,8 @@ func (b Builder) Slice(x, low, high, max Expr) (ret Expr) {
 		if prog.disableBoundsChecks {
 			ret.impl = b.stringSliceUnchecked(x, low, high).impl
 		} else if nativeIndices && lowSigned && highSigned {
+			// StringSlice takes signed native ints. StringSlice2 preserves wider
+			// or unsigned bounds for bounds checks and panic messages.
 			ret.impl = b.InlineCall(b.Pkg.rtFunc("StringSlice"), x, low, high).impl
 		} else {
 			ret.impl = b.InlineCall(b.Pkg.rtFunc("StringSlice2"), x, lowArg, highArg, prog.BoolVal(lowSigned), prog.BoolVal(highSigned)).impl
@@ -461,8 +463,7 @@ func (b Builder) Slice(x, low, high, max Expr) (ret Expr) {
 			}
 			b.Call(b.Pkg.rtFunc("NewSlice2"), b.SliceData(x), nEltSize, nCap, lowArg, highArg,
 				prog.BoolVal(true), prog.BoolVal(highSigned), prog.BoolVal(false))
-			// As for checked indexing, retain a post-call instruction for the return PC.
-			b.Jump(failure)
+			b.endPanicBlock(failure)
 			b.ContinueAt(success)
 			return Expr{b.impl.CreateInsertValue(x.impl, high.impl, 1, ""), x.Type}
 		}

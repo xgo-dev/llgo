@@ -247,6 +247,24 @@ func (b Builder) Jump(jmpb BasicBlock) {
 	b.impl.CreateBr(jmpb.first)
 }
 
+// endPanicBlock terminates a block after a runtime call that panics for the
+// arguments passed here. Never rejoin the success path. On targets that walk
+// frame pointers, a self-loop lets LLVM infer noreturn for a statically failing
+// function and place its caller's return PC at the next function entry.
+// Emit a formal LLVM return there. Its result is never observed.
+func (b Builder) endPanicBlock(failure BasicBlock) {
+	if !b.Prog.NeedsFramePointer() {
+		b.Jump(failure)
+		return
+	}
+	ret := b.Func.impl.GlobalValueType().ReturnType()
+	if ret.TypeKind() == llvm.VoidTypeKind {
+		b.impl.CreateRetVoid()
+	} else {
+		b.impl.CreateRet(llvm.Undef(ret))
+	}
+}
+
 // IndirectJump emits an indirect jump instruction.
 func (b Builder) IndirectJump(addr Expr, dests []BasicBlock) {
 	dbgInstrf("IndirectJump %v\n", addr.impl)

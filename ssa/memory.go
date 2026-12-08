@@ -511,23 +511,7 @@ func (b Builder) AssertNilDeref(ptr Expr) {
 		b.PanicSite(b)
 	}
 	b.Call(b.Pkg.rtFunc("AssertNilDeref"), b.Prog.BoolVal(true))
-	if b.Prog.NeedsFramePointer() {
-		// AssertNilDeref(true) never returns. A self-loop here, however, lets
-		// LLVM infer noreturn for statically nil callers and place their
-		// callers' return PCs at the next function entry. Keep a formal return
-		// so those PCs stay inside the caller. Do not join the success block:
-		// that would lose its non-nil fact and force spills around cold calls.
-		// These undefined results are never observed; this is not a Go return
-		// and must not dispatch defers or other source-level return handling.
-		ret := b.Func.impl.GlobalValueType().ReturnType()
-		if ret.TypeKind() == llvm.VoidTypeKind {
-			b.impl.CreateRetVoid()
-		} else {
-			b.impl.CreateRet(llvm.Undef(ret))
-		}
-	} else {
-		b.Jump(blks[0])
-	}
+	b.endPanicBlock(blks[0])
 	b.SetBlockEx(blks[1], AtEnd, false)
 	b.blk.last = blks[1].last
 }
