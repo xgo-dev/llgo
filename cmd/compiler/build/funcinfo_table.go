@@ -261,6 +261,7 @@ const (
 	funcInfoShortIDs = 1 << iota
 	funcInfoShortOffsets
 	funcInfoPackedRecords
+	funcInfoPrebuiltOnly
 )
 
 func hostedCompactPCLNProfile(conf *Config) bool {
@@ -507,6 +508,9 @@ func emitFuncInfoTable(ctx *context, pkg llvmgen.Package, records []funcInfoReco
 	order := targetByteOrder(ctx.prog.TargetData())
 	recordData, offsetType, layoutFlags := embeddedRecordsForTarget(llvmCtx, order, encoded, !layout.IsNil())
 	if !layout.IsNil() {
+		if darwinSymbolEntries(ctx) {
+			layoutFlags |= funcInfoPrebuiltOnly
+		}
 		layout.SetInitializer(llvm.ConstInt(i8Type, uint64(layoutFlags), false))
 	}
 	data := llvm.AddGlobal(mod, recordData.Type(), funcInfoDataSymbol)
@@ -582,7 +586,7 @@ func emitFuncInfoTable(ctx *context, pkg llvmgen.Package, records []funcInfoReco
 		llvm.ConstInt(countType, 0, false),
 	}))
 	stringCount.SetInitializer(llvm.ConstInt(countType, uint64(len(encoded.StringOffsets)), false))
-	if len(encoded.Hash) == 0 {
+	if len(encoded.Hash) == 0 || darwinSymbolEntries(ctx) && hostedCompactPCLNProfile(ctx.buildConf) {
 		hashPtr.SetInitializer(llvm.ConstPointerNull(hashPtr.GlobalValueType()))
 		hashMask.SetInitializer(llvm.ConstInt(countType, 0, false))
 	} else {

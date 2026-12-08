@@ -11,6 +11,7 @@ import (
 func TestLazyConditionalDeferInit(t *testing.T) {
 	const source = `package lazydefer
 var Sink int
+var Work func()
 
 func cleanup() { Sink++ }
 
@@ -19,6 +20,7 @@ func fastEarlyReturn(fast bool) int {
 		return 1
 	}
 	defer cleanup()
+	Work()
 	Sink += 2
 	return 2
 }
@@ -27,6 +29,7 @@ func sharedReturn(cond bool) int {
 	res := 1
 	if cond {
 		defer cleanup()
+		Work()
 		res = 2
 	}
 	return res
@@ -44,6 +47,7 @@ func loopBehindGuard(fast bool, n int) int {
 
 func alwaysEntry() int {
 	defer cleanup()
+	Work()
 	return 3
 }
 
@@ -56,6 +60,7 @@ func twoDefersBehindGuard(fast, cond bool) int {
 	} else {
 		defer cleanup()
 	}
+	Work()
 	return 1
 }
 

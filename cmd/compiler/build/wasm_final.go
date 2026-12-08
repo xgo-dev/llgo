@@ -25,6 +25,7 @@ import (
 	"strings"
 
 	"github.com/xgo-dev/llgo/cmd/compiler/crosscompile"
+	"github.com/xgo-dev/llgo/cmd/compiler/lto"
 	"github.com/xgo-dev/llgo/cmd/compiler/optlevel"
 	"github.com/xgo-dev/llgo/cmd/compiler/wasmdebug"
 )
@@ -50,8 +51,24 @@ const (
 	WasmStripSymbols WasmStripMode = "symbols"
 )
 
+// WasmFSMode selects whether Emscripten executables retain Emscripten's
+// JavaScript virtual filesystem (Module.FS / MEMFS).
+type WasmFSMode string
+
+const (
+	WasmFSFull WasmFSMode = "full"
+	WasmFSAuto WasmFSMode = "auto"
+	WasmFSNone WasmFSMode = "none"
+)
+
 func needsWasmFinalization(conf *Config) bool {
 	return conf != nil && (conf.WasmOpt == WasmOptSize || conf.WasmStrip == WasmStripDebug || conf.WasmStrip == WasmStripAll || conf.WasmStrip == WasmStripSymbols)
+}
+
+// Auto uses a private staging directory for its speculative link and manifest
+// even when the caller requests neither Wasm optimization nor stripping.
+func needsWasmStagedLink(conf *Config) bool {
+	return conf != nil && (conf.WasmFS == WasmFSAuto || needsWasmFinalization(conf))
 }
 
 func validateWasmFinalOptions(conf *Config, target *crosscompile.Export) error {
@@ -64,6 +81,20 @@ func validateWasmFinalOptions(conf *Config, target *crosscompile.Export) error {
 	case "", WasmStripNone, WasmStripDebug, WasmStripAll, WasmStripSymbols:
 	default:
 		return fmt.Errorf("invalid wasm-strip mode %q", conf.WasmStrip)
+	}
+	switch conf.WasmFS {
+	case "", WasmFSFull, WasmFSAuto, WasmFSNone:
+	default:
+		return fmt.Errorf("invalid wasm-fs mode %q", conf.WasmFS)
+	}
+	if conf.WasmFS != "" {
+		if conf.BuildMode != BuildModeExe || conf.Mode == ModeGen ||
+			target.WasmProvider != crosscompile.WasmProviderEmscripten || conf.OutFmts != (OutFmts{}) {
+			return fmt.Errorf("wasm-fs=%s requires an Emscripten executable", conf.WasmFS)
+		}
+		if conf.WasmFS == WasmFSNone && slices.Contains(target.BuildTags, "llgo.wasm.workers") {
+			return fmt.Errorf("wasm-fs=none is not supported with multi-worker Emscripten builds")
+		}
 	}
 	hostedExe := conf.BuildMode == BuildModeExe && conf.Mode != ModeGen &&
 		target.WasmProfile != crosscompile.WasmProfileNone && conf.OutFmts == (OutFmts{})
@@ -158,6 +189,10 @@ func wasmFinalArgs(conf *Config, target *crosscompile.Export, input, output stri
 			// passes. Keep the rest of -Oz, including its DWARF compatibility
 			// checks, until those passes preserve the debugger contract too.
 			args = append(args, "--skip-pass=precompute", "--skip-pass=precompute-propagate", "--skip-pass=local-cse")
+		} else if target.WasmProvider == crosscompile.WasmProviderEmscripten && conf.ltoMode() == lto.Full {
+			// Asyncify and wrapper lowering expose new simplifications after
+			// the first size pass. Repeat while the deployment module shrinks.
+			args = append(args, "--converge")
 		}
 	}
 	// Keep names and DWARF until debugger packaging and explicit stripping.
@@ -203,6 +238,10 @@ func finalizeWasmArtifacts(ctx *context, plan *mainLinkPlan, out *OutFmtDetails,
 		return err
 	}
 	defer os.RemoveAll(dir)
+	ctx, dir, err = linkStagedWasm(ctx, plan, out.Out, dir, verbose)
+	if err != nil {
+		return err
+	}
 	staged := *out
 	staged.Out = filepath.Join(dir, filepath.Base(out.Out))
 	if out.DWARF != "" {
@@ -210,11 +249,6 @@ func finalizeWasmArtifacts(ctx *context, plan *mainLinkPlan, out *OutFmtDetails,
 	}
 	if out.PCLN != "" {
 		staged.PCLN = filepath.Join(dir, filepath.Base(out.PCLN))
-	}
-	localPlan := *plan
-	localPlan.outputPath = staged.Out
-	if err := executeMainLink(ctx, &localPlan, verbose); err != nil {
-		return err
 	}
 	module := debugWasmModulePath(ctx.buildConf, staged.Out)
 	before, err := os.Stat(module)
@@ -317,6 +351,7 @@ func finalizeWasmArtifacts(ctx *context, plan *mainLinkPlan, out *OutFmtDetails,
 		return err
 	}
 	out.WasmManifest = filepath.Join(filepath.Dir(out.Out), manifestName)
+	out.omitEmscriptenBrowserHost = ctx.omitEmscriptenBrowserHost
 	out.wasmSizeNames = sizeNames
 	out.wasmSizeNamesErr = sizeNamesErr
 	return nil

@@ -3,6 +3,7 @@ package build
 import (
 	"github.com/xgo-dev/llgo/types"
 	"go/token"
+	"slices"
 	"testing"
 
 	"github.com/xgo-dev/llgo/ssa"
@@ -18,6 +19,7 @@ func AddCleanup[T, S any](*T, func(S), S) {}
 		opaque, external bool
 	}{
 		{name: "plain finalizer", body: "runtime.SetFinalizer(ptr, observe)", want: "observe"},
+		{name: "already reachable callback", body: "observe(ptr); runtime.SetFinalizer(ptr, observe)", want: "observe"},
 		{name: "closure registers another callback", body: "captured := new(int); runtime.SetFinalizer(ptr, func(*int) { runtime.SetFinalizer(captured, observe) })", want: "observe"},
 		{name: "typed cleanup", body: "runtime.AddCleanup(ptr, observe, ptr)", want: "observe"},
 		{name: "converted function", body: "runtime.SetFinalizer(ptr, callback(observe))", want: "observe"},
@@ -52,7 +54,7 @@ func main() { `+tc.body+` }
 			if tc.external {
 				roots = append(roots, prog.Package(runtimePkg.Types).Func("SetFinalizer"))
 			}
-			result := initializerReachability(roots)
+			result, expandedRoots := initializerReachability(roots, true)
 			if tc.opaque {
 				if result != nil {
 					t.Fatal("unknown callback target allowed initializer omission")
@@ -63,8 +65,10 @@ func main() { `+tc.body+` }
 				t.Fatal("known callback target rejected")
 			}
 			if tc.want != "" {
-				if _, ok := result.Reachable[root.Func(tc.want)]; !ok {
-					t.Fatalf("callback %s is unreachable", tc.want)
+				callback := root.Func(tc.want)
+				if _, ok := result.Reachable[callback]; !ok || !slices.Contains(expandedRoots, callback) ||
+					!hasCallPath(result.CallGraph, expandedRoots, callback, nil) {
+					t.Fatalf("callback %s is missing from the reachability proof", tc.want)
 				}
 			}
 		})

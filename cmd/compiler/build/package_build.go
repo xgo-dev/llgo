@@ -483,6 +483,7 @@ func (ctx *context) newBackendTask(session backendSession) *context {
 		staticByteArrays:      ctx.staticByteArrays,
 		wasmClosedProgram:     ctx.wasmClosedProgram,
 		embeddedClosedProgram: ctx.embeddedClosedProgram,
+		emscriptenDirectMain:  ctx.emscriptenDirectMain,
 		sizePruningRoots:      ctx.sizePruningRoots,
 		cTransformer:          session.transformer,
 		buildTrace:            ctx.buildTrace,

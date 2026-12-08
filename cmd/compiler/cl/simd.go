@@ -392,7 +392,7 @@ func lookupSIMD(fn *ssa.Function, arch string) (simdOperation, bool) {
 		return fallback()
 	}
 	switch desc.op {
-	case llvmgen.SIMDShiftSaturated, llvmgen.SIMDReduceSum, llvmgen.SIMDReduceMin, llvmgen.SIMDReduceMax:
+	case llvmgen.SIMDCarrylessMultiplyLo, llvmgen.SIMDShiftSaturated, llvmgen.SIMDReduceSum, llvmgen.SIMDReduceMin, llvmgen.SIMDReduceMax:
 		if arch != "arm64" {
 			return fallback()
 		}
@@ -887,17 +887,54 @@ func (d simdOperation) supportsWide() bool {
 	return false
 }
 
-func (p *context) simdOperation(fn *ssa.Function) (simdOperation, bool) {
-	desc, ok := lookupSIMD(fn, p.prog.Target().GOARCH)
-	return desc, ok && desc.op != llvmgen.SIMDUnimplemented
+func (p *context) foldTargetSIMDCall(b llvmgen.Builder, fn *ssa.Function, args []ssa.Value) (llvmgen.Expr, bool) {
+	if p.prog.Target().GOARCH == "amd64" {
+		return p.foldX86SIMDShuffle(b, fn, args)
+	}
+	return llvmgen.Expr{}, false
+}
+
+func (p *context) inlineSIMDOperation(fn *ssa.Function) (simdOperation, bool) {
+	target := p.prog.Target()
+	desc, ok := lookupSIMD(fn, target.GOARCH)
+	if !ok || desc.op == llvmgen.SIMDUnimplemented || desc.op == llvmgen.SIMDCarrylessMultiplyLo {
+		return desc, false
+	}
+	mark, _ := guardedSIMDMethod(target, fn, desc.op)
+	return desc, mark == nil
 }
 
 func (p *context) simdCall(b llvmgen.Builder, fn *ssa.Function, args []ssa.Value) llvmgen.Expr {
-	desc, ok := p.simdOperation(fn)
+	desc, ok := p.inlineSIMDOperation(fn)
 	if !ok {
 		panic("invalid SIMD intrinsic")
 	}
 	return b.SIMD(desc.op, p.simdResultType(fn.Signature), p.compileValues(b, args, fnNormal)...)
+}
+
+func (p *context) buildSIMDMethodBody(fn llvmgen.Function, f *ssa.Function, simd simdOperation) {
+	b := fn.MakeBody(1)
+	if simd.op == llvmgen.SIMDUnimplemented {
+		b.SIMD(simd.op, p.prog.Void(), b.Str(fn.Name()))
+		b.Unreachable()
+	} else {
+		n := f.Signature.Params().Len()
+		if f.Signature.Recv() != nil {
+			n++
+		}
+		args := make([]llvmgen.Expr, n)
+		for i := range args {
+			args[i] = fn.Param(i)
+		}
+		result := b.SIMD(simd.op, p.simdResultType(f.Signature), args...)
+		if f.Signature.Results().Len() == 0 {
+			b.Return()
+		} else {
+			b.Return(result)
+		}
+	}
+	b.EndBuild()
+	b.Dispose()
 }
 
 func (p *context) simdResultType(sig *types.Signature) llvmgen.Type {

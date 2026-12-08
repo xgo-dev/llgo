@@ -144,6 +144,9 @@ func NewChecker(conf *Config, fset *token.FileSet, pkg *Package, info *Info) *Ch
 		cfg = *conf
 	}
 	ctx := cfg.Context
+	if ctx == nil && pkg != nil {
+		ctx = pkg.ctx
+	}
 	if ctx == nil && cfg.Sizes != nil {
 		switch s := cfg.Sizes.(type) {
 		case *Context:
@@ -214,6 +217,11 @@ func (check *Checker) Files(files []*ast.File) error {
 		return nil
 	}
 	check.ctx.registerCheckedGoPackage(check.pkg, check.goPkg)
+	// A later batch can reference declarations inserted directly in the
+	// LLGo package scope, such as aliases used by generated source.
+	check.pkg.evalMu.Lock()
+	check.ctx.syncPackageScopeToGoLocked(check.pkg)
+	check.pkg.evalMu.Unlock()
 	checkFiles := files
 	var prep erasedAliasPrep
 	if goTypesErasesAliases() {

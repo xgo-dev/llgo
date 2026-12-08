@@ -20,6 +20,8 @@ import (
 	"fmt"
 	"strings"
 	"unicode"
+
+	"github.com/xgo-dev/llgo/cmd/compiler/quoted"
 )
 
 var argumentListFlagNames = [...]string{
@@ -51,7 +53,10 @@ func ParseFlagFile(data string) ([]string, error) {
 			flags = append(flags, flag)
 			continue
 		}
-		fields := splitFlagFields(line)
+		fields, err := quoted.SplitShell(line)
+		if err != nil {
+			return nil, fmt.Errorf("flags line %d: %w", lineNo+1, err)
+		}
 		fields, err = normalizeBuildFlags(fields)
 		if err != nil {
 			return nil, fmt.Errorf("flags line %d: %w", lineNo+1, err)
@@ -121,55 +126,4 @@ func trimFlagComment(line string) (string, error) {
 		return "", fmt.Errorf("unterminated %c quote", quote)
 	}
 	return line, nil
-}
-
-// splitFlagFields lexes a line already validated by trimFlagComment.
-func splitFlagFields(line string) []string {
-	var fields []string
-	var field strings.Builder
-	var quote rune
-	escaped := false
-	inField := false
-	flush := func() {
-		if inField {
-			fields = append(fields, field.String())
-			field.Reset()
-			inField = false
-		}
-	}
-	for _, r := range line {
-		if escaped {
-			field.WriteRune(r)
-			inField = true
-			escaped = false
-			continue
-		}
-		if quote != 0 {
-			switch {
-			case r == quote:
-				quote = 0
-			case r == '\\' && quote == '"':
-				escaped = true
-			default:
-				field.WriteRune(r)
-			}
-			inField = true
-			continue
-		}
-		switch {
-		case r == '\\':
-			escaped = true
-			inField = true
-		case r == '\'' || r == '"':
-			quote = r
-			inField = true
-		case unicode.IsSpace(r):
-			flush()
-		default:
-			field.WriteRune(r)
-			inField = true
-		}
-	}
-	flush()
-	return fields
 }

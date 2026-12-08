@@ -78,6 +78,7 @@ func configureUnusedGlobalInits(ctx *context, asmRoots *linkPruningInputs) {
 		slices.Sort(asmRoots.roots)
 		ctx.sizePruningRoots = slices.Compact(asmRoots.roots)
 	}
+	configureValueFormats(ctx, asmRoots)
 	addLinknameRoots(ctx.prog, exported)
 	ctx.frontendOptions.UnusedGlobalInits = cl.FindUnusedGlobalInits(ctx.progSSA, globalInitVisibility(ctx, exported))
 	if ctx.buildConf.Verbose || ctx.buildConf.PrintCommands {

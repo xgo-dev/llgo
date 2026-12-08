@@ -42,7 +42,7 @@ func MapBucketType(t *types.Map, sizes types.Sizes) types.Type {
 	if sizes.Sizeof(keytype) > MAXKEYSIZE {
 		keytype = types.NewPointer(keytype)
 	}
-	if sizes.Sizeof(elemtype) > MAXELEMSIZE {
+	if mapIndirectElem(elemtype, sizes) {
 		elemtype = types.NewPointer(elemtype)
 	}
 
@@ -94,14 +94,11 @@ func MapBucketType(t *types.Map, sizes types.Sizes) types.Type {
 	if sizes.Alignof(keytype) > MAXKEYSIZE {
 		log.Fatalf("key size too large for %v", t)
 	}
-	if sizes.Alignof(elemtype) > MAXELEMSIZE {
+	if sizes.Sizeof(elemtype) > MAXELEMSIZE {
 		log.Fatalf("elem size too large for %v", t)
 	}
 	if sizes.Alignof(t.Key()) > MAXKEYSIZE && !isPointer(keytype) {
 		log.Fatalf("key indirect incorrect for %v", t)
-	}
-	if sizes.Alignof(t.Elem()) > MAXELEMSIZE && !isPointer(elemtype) {
-		log.Fatalf("elem indirect incorrect for %v", t)
 	}
 	if sizes.Sizeof(keytype)%sizes.Alignof(keytype) != 0 {
 		log.Fatalf("key size not a multiple of key align for %v", t)
@@ -137,11 +134,15 @@ func isPointer(t types.Type) (ok bool) {
 	return
 }
 
+func mapIndirectElem(elem types.Type, sizes types.Sizes) bool {
+	return abi.MapIndirectElem(uint64(sizes.Sizeof(elem)), uint64(sizes.Alignof(elem)))
+}
+
 func MapTypeFlags(t *types.Map, sizes types.Sizes) (flags int) {
 	if sizes.Sizeof(t.Key()) > MAXKEYSIZE {
 		flags |= 1 // indirect key
 	}
-	if sizes.Sizeof(t.Elem()) > MAXELEMSIZE {
+	if mapIndirectElem(t.Elem(), sizes) {
 		flags |= 2 // indirect value
 	}
 	if IsReflexive(t.Key()) {

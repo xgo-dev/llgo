@@ -10,28 +10,57 @@ import (
 	"slices"
 	"strconv"
 
+	"github.com/xgo-dev/llgo/callgraph"
 	"github.com/xgo-dev/llgo/callgraph/rta"
+	"github.com/xgo-dev/llgo/cmd/compiler/build/fmtspecialize"
 	"github.com/xgo-dev/llgo/cmd/compiler/cl"
 	"github.com/xgo-dev/llgo/cmd/compiler/crosscompile"
-	llssa "github.com/xgo-dev/llgo/cmd/compiler/llvmgen"
+	"github.com/xgo-dev/llgo/cmd/compiler/llvmgen"
 	"github.com/xgo-dev/llgo/cmd/compiler/packages"
 	"github.com/xgo-dev/llgo/ssa"
 )
 
 func wasiGuardedStaticData(conf *Config, target crosscompile.Export, frontend cl.Options) bool {
-	return sizeCodecBuild(conf, frontend) && wasiSizePruningConfig(conf, target, frontend)
+	return !conf.disableSizeSpecialization && sizeCodecBuild(conf, frontend) && wasiSizePruningConfig(conf, target, frontend)
+}
+
+func emscriptenSizeStdout(conf *Config, target crosscompile.Export, frontend cl.Options) bool {
+	return conf.Goos == "js" && conf.Goarch == "wasm" &&
+		target.WasmProvider == crosscompile.WasmProviderEmscripten &&
+		!slices.Contains(target.BuildTags, "llgo.wasm.workers") &&
+		hostedValueFormatSupport(conf, target, frontend)
+}
+
+var sourceInitializerGuards = map[string][]string{
+	"syscall":          {mutableEnvironmentGuard, wasiEnvironmentNeededGuard, wasiPathStateGuard, wasmFSNeededGuard},
+	"os":               {darwinExecutableCwdGuard, stdoutPollInitGuard, embeddedFullStdout, stdoutMultiThreadGuard},
+	"runtime":          {nativeMultiGoroutineGuard},
+	llvmgen.PkgRuntime: {runtimeMultiThreadGuard},
+}
+
+// Check against package definitions collected before the final link, including
+// definitions from archives loaded from the package cache.
+func verifyInitializerGuardOverrides(guards []string, globals map[string]none) error {
+	for _, guard := range guards {
+		if _, ok := globals[guard]; !ok {
+			return fmt.Errorf("initializer guard %s has no package definition", guard)
+		}
+	}
+	return nil
 }
 
 // Select unused initializers at the final link. Each package archive defines
-// the same guards for every executable in the selected size profile.
-func configureOptionalInitializers(ctx *context, goroot string, inputs *linkPruningInputs) {
+// the same guards for every executable in the selected size profile. Return
+// the omitted regions used by the embedded startup proof.
+func configureOptionalInitializers(ctx *context, goroot string, inputs *linkPruningInputs) []cl.OptionalInitializer {
 	conf := ctx.buildConf
 	hosted := hostedValueFormatSupport(conf, ctx.crossCompile, ctx.frontendOptions)
 	embedded := embeddedSizePruningConfig(conf, ctx.crossCompile, ctx.frontendOptions)
 	wasi := wasiGuardedStaticData(conf, ctx.crossCompile, ctx.frontendOptions)
+	emscriptenStdout := emscriptenSizeStdout(conf, ctx.crossCompile, ctx.frontendOptions)
 	if (!hosted && !embedded && !wasi) ||
 		ctx.progSSA == nil || ctx.frontend != nil || len(conf.SourceOverlay) != 0 {
-		return
+		return nil
 	}
 	wasm := conf.Goarch == "wasm"
 	native := hosted && !wasm
@@ -60,13 +89,13 @@ func configureOptionalInitializers(ctx *context, goroot string, inputs *linkPrun
 			groups = orderedOptionalInitializers(init, optionalErrorTypeInitializer(init), optionalLiteralInitializers(init, constructors))
 		case (hosted || wasi || embedded) && pkg.PkgPath == "os":
 			groups = optionalStandardFileInitializers(init)
-			if wasi || embedded || native {
+			if wasi || embedded || native || emscriptenStdout {
 				if len(groups) != 3 {
 					groups = nil
 				}
 				standardFiles = groups
 			}
-			if embedded || native {
+			if embedded || native || emscriptenStdout {
 				groups = orderedOptionalInitializers(init, groups, optionalLiteralInitializers(init, constructors))
 			}
 		case hasStaticDataValues(pkg.Package):
@@ -90,19 +119,23 @@ func configureOptionalInitializers(ctx *context, goroot string, inputs *linkPrun
 			}
 		}
 	}
-	if len(candidates) == 0 && darwinOS == nil {
-		return
+	var environment *ssa.Package
+	if wasi || native || embedded {
+		environment = environmentSyscallPackage(ctx.progSSA)
+	}
+	if len(candidates) == 0 && environment == nil && darwinOS == nil && !wasi && !native {
+		return nil
 	}
 	assembly := ctx.sizePruningRoots
 	if wasm || embedded {
 		closed := wasm && ctx.wasmClosedProgram || embedded && ctx.embeddedClosedProgram
 		if !closed || inputs == nil || inputs.opaqueAsmPkg != "" ||
 			len(ctx.initial) != 1 || hasOpaqueFormatExports(ctx, goroot) {
-			return
+			return nil
 		}
 		assembly = inputs.roots
 	} else if !ctx.nativeClosedProgram {
-		return
+		return nil
 	}
 
 	symbolRoots := make(map[string]bool)
@@ -120,7 +153,7 @@ func configureOptionalInitializers(ctx *context, goroot string, inputs *linkPrun
 			roots = guardedInitializerRoots(ctx, roots, pkg.AltPkg.Package, goroot, blankImports, isSymbolRoot)
 		}
 	}
-	roots = appendSymbolRoots(ctx.progSSA, roots, assembly)
+	roots = fmtspecialize.AppendSymbolRoots(ctx.progSSA, roots, assembly)
 	// A literal slice can keep a shared object alive even when nobody reads
 	// the slice. Allow omission only when the owner's data is private to its
 	// variable initializers, including reads through another package or alias.
@@ -128,7 +161,7 @@ func configureOptionalInitializers(ctx *context, goroot string, inputs *linkPrun
 	for owner := range sliceOwners {
 		for _, member := range owner.Members {
 			if global, ok := member.(*ssa.Global); ok {
-				name := llssa.FullName(owner.Pkg, global.Name())
+				name := llvmgen.FullName(owner.Pkg, global.Name())
 				if isSymbolRoot(name) {
 					observedData[owner] = true
 				}
@@ -136,7 +169,7 @@ func configureOptionalInitializers(ctx *context, goroot string, inputs *linkPrun
 		}
 	}
 	for global, group := range candidates {
-		name := llssa.FullName(global.Pkg.Pkg, global.Name())
+		name := llvmgen.FullName(global.Pkg.Pkg, global.Name())
 		if isSymbolRoot(name) || blankImports[global.Pkg.Pkg.Path()] {
 			delete(candidates, global)
 			continue
@@ -145,18 +178,58 @@ func configureOptionalInitializers(ctx *context, goroot string, inputs *linkPrun
 			// A symbol reference can reach or replace the selected constructor.
 			callee := call.Common().StaticCallee()
 			origin := initializerFunctionOrigin(callee)
-			if isSymbolRoot(llssa.FullName(origin.Pkg.Pkg, origin.Name())) ||
-				origin != callee && isSymbolRoot(llssa.FullName(origin.Pkg.Pkg, callee.Name())) {
+			if isSymbolRoot(llvmgen.FullName(origin.Pkg.Pkg, origin.Name())) ||
+				origin != callee && isSymbolRoot(llvmgen.FullName(origin.Pkg.Pkg, callee.Name())) {
 				delete(candidates, global)
 			}
 		}
 	}
 	if len(roots) == 0 {
-		return
+		return nil
 	}
-	unused, reachable := unobservedInitializers(roots, candidates, sliceOwners, observedData, nil)
+	unused, reachable := unobservedInitializers(roots, candidates, sliceOwners, observedData, nil, false)
 	if reachable == nil {
-		return
+		return nil
+	}
+	if environment != nil {
+		configureReadOnlyEnvironment(ctx, environment, reachable, isSymbolRoot)
+	}
+
+	if plan := ctx.stdout; plan != nil && (len(plan.calls) != 0 || len(plan.builtinCalls) != 0) &&
+		slices.ContainsFunc(standardFiles, func(file cl.OptionalInitializer) bool {
+			return file.Global.Name() == "Stdout" && fixedStdoutDescriptor(file, reachable, isSymbolRoot)
+		}) {
+		analyze := func(wantGraph bool, alternate ...*ssa.Function) (map[*ssa.Global]cl.OptionalInitializer, *callgraph.Graph) {
+			initializers, result := unobservedInitializers(append(roots, alternate...), candidates, sliceOwners, observedData, nil, wantGraph)
+			if result == nil {
+				return nil, nil
+			}
+			return initializers, result.CallGraph
+		}
+		// Reflection may keep file methods without an edge in the call graph.
+		keepFileWriter := ctx.prog.Target().WasmReflectBridges || isSymbolRoot(pollWriteSymbol)
+		updated := plan.specialize(unused, candidates, standardFiles, roots, keepFileWriter, analyze)
+		if plan.selected == plan.descriptor && emscriptenStdout &&
+			!emscriptenStdoutUnobserved(ctx.progSSA, filterUnreferencedNetNewUnixFile(ctx, roots, assembly), standardFiles, ctx.prog.Target().WasmReflectBridges, isSymbolRoot) {
+			plan.rewrite(nil)
+			plan.selected = nil
+		} else {
+			unused = updated
+		}
+		if plan.selected != nil {
+			usesDescriptor := plan.selected == plan.descriptor
+			ctx.emscriptenAsyncStdout = emscriptenStdout && usesDescriptor
+			if native && usesDescriptor {
+				// Disable the skip guard to capture the inherited nonblocking state.
+				ctx.initializerGuardsOff = append(ctx.initializerGuardsOff, stdoutPollInitGuard)
+			}
+			if conf.Verbose || conf.PrintCommands {
+				fmt.Fprintln(os.Stderr, "llgo: specialize closed literal stdout")
+				if usesDescriptor {
+					fmt.Fprintln(os.Stderr, "llgo: use the stdout descriptor writer")
+				}
+			}
+		}
 	}
 
 	var unusedCallInitializers []cl.OptionalInitializer
@@ -171,7 +244,7 @@ func configureOptionalInitializers(ctx *context, goroot string, inputs *linkPrun
 		init := darwinOS.Func(darwinExecutableCwdInitializer)
 		blocks := init.Blocks
 		init.Blocks = nil
-		withoutStartup, reachable := unobservedInitializers(roots, candidates, sliceOwners, observedData, unusedCallInitializers)
+		withoutStartup, reachable := unobservedInitializers(roots, candidates, sliceOwners, observedData, unusedCallInitializers, false)
 		init.Blocks = blocks
 		// The additional drops are sound only when the omitted cwd edge
 		// really disappears in the linked executable.
@@ -179,7 +252,7 @@ func configureOptionalInitializers(ctx *context, goroot string, inputs *linkPrun
 			maps.Copy(unused, withoutStartup)
 		}
 	} else if len(unusedCallInitializers) != 0 {
-		withoutCallbacks, _ := unobservedInitializers(roots, candidates, sliceOwners, observedData, unusedCallInitializers)
+		withoutCallbacks, _ := unobservedInitializers(roots, candidates, sliceOwners, observedData, unusedCallInitializers, false)
 		maps.Copy(unused, withoutCallbacks)
 	}
 	// Drop the standard file startup group together. Keeping a single standard file
@@ -191,6 +264,21 @@ func configureOptionalInitializers(ctx *context, goroot string, inputs *linkPrun
 		for _, group := range standardFiles {
 			delete(unused, group.Global)
 		}
+	}
+	if wasi {
+		if environment != nil {
+			configureWASISyscallState(ctx, environment, roots, slices.Collect(maps.Values(unused)), isSymbolRoot)
+		}
+		ctx.wasiOmitArgs = canOmitWASIArgs(ctx, reachable, assembly, isSymbolRoot)
+		if ctx.wasiOmitArgs && (conf.Verbose || conf.PrintCommands) {
+			fmt.Fprintln(os.Stderr, "llgo: omit unobserved WASI arguments")
+		}
+	}
+	if native && ctx.nativeClosedProgram {
+		configureNativeRuntimeGuards(ctx, goroot, slices.Collect(maps.Values(unused)), assembly, isSymbolRoot)
+	}
+	if emscriptenStdout {
+		configureEmscriptenSyscallFS(ctx, ctx.progSSA.ImportedPackage("syscall"), roots, slices.Collect(maps.Values(unused)), assembly, blankImports, isSymbolRoot)
 	}
 	var dataCount, errorCount, interfaceCount, callbackCount, mapCount, filesCount int
 	var errorTypeOmitted bool
@@ -243,6 +331,10 @@ func configureOptionalInitializers(ctx *context, goroot string, inputs *linkPrun
 			fmt.Fprintf(os.Stderr, "llgo: omit unused standard file initializers (%d)\n", filesCount)
 		}
 	}
+	if embedded {
+		return slices.Collect(maps.Values(unused))
+	}
+	return nil
 }
 
 func initializerStoresCallback(value ssa.Value) bool {
@@ -257,19 +349,23 @@ func initializerStoresCallback(value ssa.Value) bool {
 }
 
 func unobservedInitializers(roots []*ssa.Function, candidates map[*ssa.Global]cl.OptionalInitializer,
-	sliceOwners, knownData map[*ssa.Package]bool, omitted []cl.OptionalInitializer) (map[*ssa.Global]cl.OptionalInitializer, *rta.Result) {
+	sliceOwners, knownData map[*ssa.Package]bool, omitted []cl.OptionalInitializer, wantGraph bool) (map[*ssa.Global]cl.OptionalInitializer, *rta.Result) {
 	if len(omitted) != 0 {
 		restore := omitInitializerEdges(omitted)
 		defer restore()
 	}
 	unused := maps.Clone(candidates)
 	observedData := maps.Clone(knownData)
-	reachable := initializerReachability(roots)
+	reachable, _ := initializerReachability(roots, wantGraph)
 	if reachable == nil {
 		return nil, nil
 	}
 	var operands [8]*ssa.Value
 	for fn := range reachable.Reachable {
+		var initOwner *ssa.Package
+		if fn.Pkg != nil && sliceOwners[fn.Pkg] && fn == fn.Pkg.Func("init") {
+			initOwner = fn.Pkg
+		}
 		for _, block := range fn.Blocks {
 			for _, inst := range block.Instrs {
 				if _, debug := inst.(*ssa.DebugRef); debug {
@@ -277,7 +373,7 @@ func unobservedInitializers(roots []*ssa.Function, candidates map[*ssa.Global]cl
 				}
 				for _, operand := range inst.Operands(operands[:0]) {
 					if global, ok := (*operand).(*ssa.Global); ok {
-						if sliceOwners[global.Pkg] && fn != global.Pkg.Func("init") {
+						if sliceOwners[global.Pkg] && global.Pkg != initOwner {
 							observedData[global.Pkg] = true
 						}
 						if init, candidate := unused[global]; candidate && init.Store != inst {
@@ -410,7 +506,7 @@ func guardedInitializerRoots(ctx *context, roots []*ssa.Function, pkg *packages.
 		}
 		for _, member := range p.Members {
 			if fn, ok := member.(*ssa.Function); ok && len(fn.Blocks) != 0 {
-				name := llssa.FullName(pkg.Types, fn.Name())
+				name := llvmgen.FullName(pkg.Types, fn.Name())
 				if isSymbolRoot(name) {
 					roots = append(roots, fn)
 				}

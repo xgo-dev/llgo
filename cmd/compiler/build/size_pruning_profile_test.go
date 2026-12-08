@@ -11,10 +11,11 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/xgo-dev/llgo/cmd/compiler/build/fmtspecialize"
 	buildenv "github.com/xgo-dev/llgo/cmd/compiler/buildenv"
 	"github.com/xgo-dev/llgo/cmd/compiler/cl"
 	"github.com/xgo-dev/llgo/cmd/compiler/crosscompile"
-	llssa "github.com/xgo-dev/llgo/cmd/compiler/llvmgen"
+	"github.com/xgo-dev/llgo/cmd/compiler/llvmgen"
 	"github.com/xgo-dev/llgo/cmd/compiler/lto"
 	"github.com/xgo-dev/llgo/cmd/compiler/optlevel"
 	"github.com/xgo-dev/llgo/cmd/compiler/packages"
@@ -34,6 +35,7 @@ func TestHostedValueFormatSupport(t *testing.T) {
 		{name: "darwin arm64", want: true},
 		{name: "linux amd64", want: true, change: func(c *Config, _ *crosscompile.Export) { c.Goos, c.Goarch = "linux", "amd64" }},
 		{name: "linux arm64", want: true, change: func(c *Config, _ *crosscompile.Export) { c.Goos = "linux" }},
+		{name: "disabled specialization", change: func(c *Config, _ *crosscompile.Export) { c.disableSizeSpecialization = true }},
 		{name: "shared library", change: func(c *Config, _ *crosscompile.Export) { c.BuildMode = BuildModeCShared }},
 		{name: "ordinary build", change: func(c *Config, _ *crosscompile.Export) { c.DeadcodeDrop = false }},
 		{name: "thin LTO", change: func(c *Config, _ *crosscompile.Export) { c.LTO = lto.Thin }},
@@ -124,7 +126,7 @@ func TestClosedLinkExportRoots(t *testing.T) {
 			}
 			if tc.root {
 				// Other linker inputs may contain external symbols without a Go package.
-				got := appendSymbolRoots(prog, nil, []string{"C.external", "bare", "dep.Entry", "dep.absent"})
+				got := fmtspecialize.AppendSymbolRoots(prog, nil, []string{"C.external", "bare", "dep.Entry", "dep.absent"})
 				if len(got) != 1 || got[0] != roots[0] {
 					t.Fatalf("assembly roots=%v", got)
 				}
@@ -225,7 +227,7 @@ func TestClosedLinkPruningBoundaries(t *testing.T) {
 			if tc.target != "" {
 				conf.Goarch = "riscv32"
 			}
-			backend := llssa.NewProgram(&llssa.Target{GOOS: conf.Goos, GOARCH: conf.Goarch})
+			backend := llvmgen.NewProgram(&llvmgen.Target{GOOS: conf.Goos, GOARCH: conf.Goarch})
 			defer backend.Dispose()
 			ctx := &context{progSSA: prog, prog: backend, buildConf: conf, initial: []*packages.Package{pkg}, pkgByID: map[string]*aPackage{"main": entry}}
 			if tc.change != nil {
@@ -235,7 +237,7 @@ func TestClosedLinkPruningBoundaries(t *testing.T) {
 			if tc.opaqueAsm {
 				inputs.opaqueAsmPkg = "main"
 			}
-			got := configureClosedLinkPruning(ctx, goroot, inputs)
+			got := configureFormattingAndInits(ctx, goroot, inputs)
 			if (got != nil) != tc.wantInputs || ctx.nativeClosedProgram != tc.wantNative || ctx.embeddedClosedProgram != tc.wantEmbedded {
 				t.Fatalf("inputs=%v native=%t embedded=%t", got, ctx.nativeClosedProgram, ctx.embeddedClosedProgram)
 			}

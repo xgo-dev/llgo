@@ -132,14 +132,38 @@ runs:
 
     - name: Cache Windows LLDB and target builtins
       if: runner.os == 'Windows' && inputs.install-llvm == 'true' && (inputs.windows-abi == 'msvc' || inputs.windows-arch != 'amd64')
-      id: windows_target_llvm_cache
       uses: actions/cache@v6
       with:
         path: ${{ runner.tool_cache }}\llgo-windows-support\22.1.8\${{ inputs.windows-arch }}
-        key: llgo-windows-support-22.1.8-${{ inputs.windows-arch }}-${{ inputs.windows-abi }}-${{ runner.arch }}-${{ steps.windows_profile.outputs.workspace-drive }}-16e5709785fef73c854646241c4a92c5cd574318d1b33c63330dd7721903e55c-76f44ef1ba6eeb5a65904e9500f042f588fade49952778ce48f0374daa934396-c68b26561883d5c7f33307aeb2b9b6c188eb705808b3f780dfce0be49f4e835d-native-lldb-v2
+        key: llgo-windows-support-22.1.8-${{ inputs.windows-arch }}-${{ inputs.windows-abi }}-${{ runner.arch }}-${{ steps.windows_profile.outputs.workspace-drive }}-16e5709785fef73c854646241c4a92c5cd574318d1b33c63330dd7721903e55c-76f44ef1ba6eeb5a65904e9500f042f588fade49952778ce48f0374daa934396-c68b26561883d5c7f33307aeb2b9b6c188eb705808b3f780dfce0be49f4e835d-native-lldb-v3
+
+    - name: Verify restored Windows LLDB and target builtins
+      id: windows_support
+      if: runner.os == 'Windows' && inputs.install-llvm == 'true' && (inputs.windows-abi == 'msvc' || inputs.windows-arch != 'amd64')
+      shell: pwsh
+      run: |
+        $arch = "${{ inputs.windows-arch }}"
+        $cacheRoot = Join-Path $env:RUNNER_TOOL_CACHE "llgo-windows-support\22.1.8\$arch"
+        $required = @("lldb\bin\lldb.exe", "lldb\bin\liblldb.dll")
+        if ($arch -eq "386") {
+          $required += @("lldb\python\bin\python3.exe", "lldb\python\lib\python3.14\site-packages\lldb\__init__.py")
+        } else {
+          $required += "lldb\lib\site-packages\lldb\__init__.py"
+        }
+        if ("${{ inputs.windows-abi }}" -eq "msvc" -and $arch -ne "amd64") {
+          $builtinsArch = if ($arch -eq "arm64") { "aarch64" } else { "i386" }
+          $required += "clang_rt.builtins-$builtinsArch.lib"
+        }
+        $missing = @($required | Where-Object { -not (Test-Path -LiteralPath (Join-Path $cacheRoot $_) -PathType Leaf) })
+        if ($missing.Count -eq 0) {
+          "ready=true" >> $env:GITHUB_OUTPUT
+        } elseif (Test-Path -LiteralPath $cacheRoot) {
+          Write-Host "Reinstalling Windows support files: $($missing -join ', ')"
+          Remove-Item -LiteralPath $cacheRoot -Recurse -Force
+        }
 
     - name: Install Windows LLDB and target builtins
-      if: runner.os == 'Windows' && inputs.install-llvm == 'true' && inputs.windows-arch != '386' && (inputs.windows-abi == 'msvc' || inputs.windows-arch != 'amd64')
+      if: runner.os == 'Windows' && inputs.install-llvm == 'true' && inputs.windows-arch != '386' && (inputs.windows-abi == 'msvc' || inputs.windows-arch != 'amd64') && steps.windows_support.outputs.ready != 'true'
       shell: pwsh
       env:
         LLVM_VERSION: "22.1.8"
@@ -225,7 +249,7 @@ runs:
         }
 
     - name: Install native Win32 LLDB and target builtins
-      if: runner.os == 'Windows' && inputs.install-llvm == 'true' && inputs.windows-arch == '386'
+      if: runner.os == 'Windows' && inputs.install-llvm == 'true' && inputs.windows-arch == '386' && steps.windows_support.outputs.ready != 'true'
       shell: pwsh
       env:
         LLVM_MINGW_VERSION: "20260616"
@@ -287,6 +311,8 @@ runs:
       uses: actions/cache@v6
       with:
         path: ${{ runner.tool_cache }}\llgo-vcpkg\${{ steps.windows_profile.outputs.manifest-hash }}
+        # Cache archives may use relative paths when the workspace and tool
+        # cache share a drive. Separate these from cross-drive restores.
         key: llgo-vcpkg-${{ inputs.windows-arch }}-windows-${{ runner.arch }}-${{ steps.windows_profile.outputs.workspace-drive }}-${{ steps.windows_profile.outputs.manifest-hash }}
 
     - name: Install Windows MSVC dependencies
@@ -331,7 +357,6 @@ runs:
         if ($LASTEXITCODE -ne 0) {
           throw "Bootstrapping vcpkg failed with exit code $LASTEXITCODE"
         }
-        $hostVcpkgTriplet = if ($env:RUNNER_ARCH -eq "ARM64") { "arm64-windows" } else { "x64-windows" }
         & (Join-Path $sourceRoot "vcpkg.exe") install `
           "--triplet=$($target.VcpkgTriplet)" `
           "--host-triplet=$hostVcpkgTriplet" `

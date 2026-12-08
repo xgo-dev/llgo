@@ -2,6 +2,22 @@ package llvmgen
 
 import "github.com/xgo-dev/llvm"
 
+// SIMDConcatPermuteScalars applies constant two-input selectors independently
+// to each 128-bit group. The compiler has checked each selector is in range.
+func (b Builder) SIMDConcatPermuteScalars(x, y Expr, selectors []int) Expr {
+	n, group := x.ll.VectorSize(), len(selectors)
+	mask := make([]llvm.Value, n)
+	for i := range mask {
+		index := selectors[i%group]
+		lane := i/group*group + index%group
+		if index >= group {
+			lane += n
+		}
+		mask[i] = llvm.ConstInt(b.Prog.tyInt32(), uint64(lane), false)
+	}
+	return Expr{b.impl.CreateShuffleVector(x.impl, y.impl, llvm.ConstVector(mask, false), ""), x.Type}
+}
+
 // simdConcatSelected implements the 128/256-bit SHUFPS/SHUFPD lane semantics.
 // Each 128-bit output group takes its lower half from x and upper half from y.
 // 32-bit lanes reuse the same four two-bit selectors in every group; 64-bit

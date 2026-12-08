@@ -20,19 +20,32 @@ func nonDebugReferrers(v ssa.Value) (refs []ssa.Instruction, available bool) {
 // singleNonDebugReferrer returns the sole executable user without allocating.
 // Missing referrer information and any other use count return nil.
 func singleNonDebugReferrer(v ssa.Value) ssa.Instruction {
+	first, count := nonDebugUseCount(v)
+	if count == 1 {
+		return first
+	}
+	return nil
+}
+
+// nonDebugUseCount distinguishes zero, one and multiple uses without building
+// a referrer slice. A negative count denotes missing referrer information.
+func nonDebugUseCount(v ssa.Value) (ssa.Instruction, int) {
 	all := v.Referrers()
 	if all == nil {
-		return nil
+		return nil, -1
 	}
-	var sole ssa.Instruction
+	var first ssa.Instruction
 	for _, ref := range *all {
 		if _, debug := ref.(*ssa.DebugRef); debug {
 			continue
 		}
-		if sole != nil {
-			return nil
+		if first != nil {
+			return first, 2
 		}
-		sole = ref
+		first = ref
 	}
-	return sole
+	if first != nil {
+		return first, 1
+	}
+	return nil, 0
 }

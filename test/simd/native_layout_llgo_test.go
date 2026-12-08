@@ -159,16 +159,6 @@ func TestSIMDNativeContainers(t *testing.T) {
 	if dyn.Align() != 16 || dyn.Field(1).Offset != 16 || dyn.Size() != 32 || reflect.New(dyn).Pointer()&15 != 0 {
 		t.Fatal("reflect.StructOf layout")
 	}
-	for _, element := range []reflect.Type{typ, reflect.TypeFor[nativeVectorBox](), reflect.ArrayOf(0, typ)} {
-		func() {
-			defer func() {
-				if recover() == nil {
-					t.Error("reflect.MapOf accepted SIMD storage", element)
-				}
-			}()
-			reflect.MapOf(reflect.TypeFor[int](), element)
-		}()
-	}
 	m := map[int]*archsimd.Float32x4{1: &xs[0]}
 	check(*m[1])
 }

@@ -23,6 +23,7 @@ require (
 require (
 	github.com/creack/goselect v0.1.2 // indirect
 	github.com/mattn/go-isatty v0.0.20 // indirect
+	github.com/tdewolff/minify/v2 v2.24.19
 	golang.org/x/sync v0.24.0 // indirect
 )
 

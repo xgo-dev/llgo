@@ -80,16 +80,18 @@ offset 16 and total size 32. Source `unsafe.Sizeof`/`Alignof`/`Offsetof`, LLVM
 storage and reflection agree. Stack/global storage, heap allocation, slice
 growth, channel buffers and reflection allocations honor this alignment.
 Zero-sized SIMD arrays retain their alignment; a final zero-sized field still
-receives Go's in-object-address padding.
+receives Go's in-object-address padding. Layout is recognized directly from type
+identity, without import-order prerequisites.
 
 Array Load/Store APIs retain the scalar array's alignment requirements; an
 aligned vector result does not require aligned input. This storage rule does
 not change the Go/C calling convention or add support for new native aggregate
 signatures.
 
-Vector storage cannot appear by value in map keys or values, including inside
-arrays or structs. Use an array of scalars or a pointer instead. Layout is
-recognized directly from type identity, without import-order prerequisites.
+Map values can hold vectors directly or inside arrays and structs. When a value
+needs more than 8-byte alignment, the bucket stores a pointer to an aligned
+copy. The same rule applies to maps created with `reflect.MapOf`. Go 1.27 SIMD
+vectors are not comparable and cannot be map keys.
 
 On native targets, `reflect.Call`, `CallSlice`, and `MakeFunc` reject signatures
 that pass or return vector storage by value through libffi. This includes arrays,
@@ -270,11 +272,13 @@ The compiler checks the static call closure of the official Go toolchain's
 `archsimd` dependencies now have implementations. Midway reuses these entries
 for its hardware representation and the official software bridge for emulation.
 Go helper bodies retain the toolchain's semantics, including separate multiply
-and add for wasm and fused rounding for native `MulAdd`. Windows/amd64 uses
-software FMA helpers because MinGW's `fma`/`fmaf` can overflow before cancellation.
-The float64 helper follows Go's integer-significand implementation; float32
-retains a residual before conversion to prevent double rounding. Other native
-targets use LLVM's FMA intrinsic.
+and add for wasm and fused rounding for native `MulAdd`. On Windows/amd64,
+the default target uses hardware FMA at `GOAMD64=v3` and `v4`. Lower baselines
+and named targets use software helpers unless an FMA guard selects a hardware
+version. The helpers preserve fused rounding when MinGW's `fma`/`fmaf` would
+overflow before cancellation. The float64 helper follows Go's integer-significand
+implementation. The float32 helper retains a residual before conversion to
+prevent double rounding. Other native targets use LLVM's FMA intrinsic.
 
 Bridge-operation regressions cover exhaustive byte averages, signed and
 unsigned overflow boundaries, modulo rotate counts, widening multiplication,
@@ -295,18 +299,62 @@ GOEXPERIMENT=simd llgo run -target wasi -emulator ./test/simd/testdata/upstream-
 ```
 
 The shared suite checks even-lane carryless multiplication on all three
-architectures; native tests also check odd-lane and AMD64 mixed-lane selection.
+architectures. Native tests also check odd- and mixed-lane selection. On ARM64,
+the four Go methods select the low or high lane of each operand.
+On a baseline target, an unguarded archsimd call uses a hardware PMULL
+primitive. Portable SIMD selects emulation by default when PMULL is disabled.
 The closure check establishes implementation coverage, not correctness of every
 upstream Go helper.
 
 ## Function-local SIMD multiversioning
 
-FMV runs once per amd64 module, after calling conventions are fixed and
-before target optimization. Each function is planned from its own vector
+FMV runs once per supported module, after calling conventions are fixed and
+before target optimization. On arm64, a direct `archsimd.ARM64.PMULL()` guard
+around a local carryless multiply selects a PMULL implementation of that
+function. The selected implementation can emit PMULL or PMULL2 in place.
+An explicit crypto target or a native Midway implementation can use the same
+instructions directly. Source queries in those bodies still observe
+`GODEBUG=cpu.pmull=off`. A query on its own keeps ordinary Go control flow.
+
+On amd64, each function is planned from its own vector
 operations, the machine signatures at its call sites, its compilation floor
 and direct CPU guards. A pointer-only forwarder or a function returning a
 CPU query keeps a single body. A function doing wide arithmetic through a
 pointer can choose a wider implementation even when it has no wide arguments.
+
+For direct `PermuteScalars*` and `ConcatPermuteScalars*` calls on amd64,
+valid constant selectors describe an LLVM shuffle in the caller, including
+each independent 128-bit group of a YMM or ZMM input. Dynamic and
+out-of-range selectors follow the original Go method.
+
+A direct `archsimd.X86.AVX512VPCLMULQDQ()` guard allows one packed
+carryless multiply on `Uint64x2`, `Uint64x4`, or `Uint64x8`. The method
+selects one half of each input's 128-bit group. For `Uint64x2`, LLGo uses
+the 256-bit instruction and returns its low 128 bits. The VEX.128 encoding
+requires the separate PCLMULQDQ feature. A guard that also checks
+`archsimd.X86.AVX512()` observes both Go predicates. With independent
+guards, a version can call a shared hardware helper if the operands fit
+its register width. The register width alone does not authorize the multiply.
+Disabling the predicate with `GODEBUG=cpu.vpclmulqdq=off` takes the
+source's fallback branch.
+
+The same local selection applies to full-vector indexed permutations,
+two-source funnel shifts, packed compression, rotations, leading-zero counts
+and packed arithmetic. For example, `Uint8x16.ConcatPermute` uses VBMI,
+while `Uint8x16.Compress` and a two-source word funnel shift use VBMI2.
+A narrow EVEX encoding can require AVX512VL as well. When only the optional
+extension is guaranteed, the selected code can use a ZMM instruction and
+return its low lanes. Byte permutation repeats the short table so high
+index bits wrap correctly. Compression makes every extra mask bit inactive.
+A full-width byte or word `Expand` under VBMI2 can consume its input vector
+directly without first materializing a temporary array.
+
+Guarded floating-point conversions use the x86 truncating instructions,
+including their result for NaN, infinity, and out-of-range inputs.
+`Round` uses ties-to-even. On a low Windows baseline, floating multiply-add
+keeps its fused Go runtime fallback. A version selected by the FMA query
+can issue the single-rounding hardware operation, including alternating
+add/subtract lanes.
 
 When a function has multiple implementations, its original symbol is their
 common entry. Direct calls, calls through function values, recursion and
@@ -496,6 +544,9 @@ queries with official Go and check the platform hooks:
 go test ./cmd/compiler/cl ./cmd/compiler/llvmgen ./cmd/compiler/build -run '^(TestSIMD|TestCPUInitialization|TestEmscriptenSIMDCallBridge)' -count=1
 ```
 
+On Darwin/arm64, `GOEXPERIMENT=simd llgo test -O2 internal/cpu` also runs
+the standard library's CPU tests, including its `GODEBUG=cpu.all=off` subprocess.
+
 Generic LLVM legalization handles baseline operations. CPU-guarded leaves
 carry the features required by instruction-specific operations. The amd64
 assembly check uses `GOAMD64=v1` and rejects AVX instructions in baseline
@@ -515,10 +566,6 @@ Reference boundaries:
   `memory_nil_test.go` therefore checks the nil-panic contract under LLGo on
   every target and under official native Go. Shared WASI tests still cover
   short-slice bounds; LLGo WASI retains both nil assertions.
-- Running the full standard-library `internal/cpu` test package under LLGo
-  currently hits duplicate symbols from the original/test package archives.
-  This was reproduced without the CPU-initialization change. The dedicated
-  CPU startup executables and target-hook tests pass independently.
 
 ### Guarded x86 feature combinations
 

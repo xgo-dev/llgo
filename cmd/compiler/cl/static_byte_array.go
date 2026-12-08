@@ -35,7 +35,7 @@ import (
 const minStripStaticByteArray = ssa.DefaultStaticByteArrayMin
 
 // StaticByteArrayKey is the lookup key for a stripped package-level byte array.
-// pkgPath must be types.Package.Path(), not llssa.PathOf: PathOf maps every
+// pkgPath must be types.Package.Path(), not llvmgen.PathOf: PathOf maps every
 // ordinary main package to "main" and would collide across commands.
 func StaticByteArrayKey(pkgPath, name string) string {
 	if pkgPath == "" {
@@ -150,6 +150,13 @@ func SkipNamesRetainingInit(altFiles []*ast.File) map[string]bool {
 		return nil
 	}
 	return names
+}
+
+// PatchSkipsOriginalPackage reports whether the alternate replaces every
+// declaration, including the original package initializer.
+func PatchSkipsOriginalPackage(files []*ast.File) bool {
+	_, skipAll := patchSkipNames(files)
+	return skipAll
 }
 
 func patchSkipNames(files []*ast.File) (map[string]bool, bool) {

@@ -9,6 +9,20 @@ param(
 
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'release-lib.ps1')
+
+function Remove-ReleaseScratchDirectory([string]$Path) {
+  for ($attempt = 1; $attempt -le 5; $attempt++) {
+    if (-not (Test-Path -LiteralPath $Path)) { return }
+    try {
+      Remove-Item -LiteralPath $Path -Recurse -Force -ErrorAction Stop
+      return
+    } catch {
+      if ($attempt -eq 5) { throw }
+      Start-Sleep -Seconds 1
+    }
+  }
+}
+
 $archives = @(Get-ChildItem '.windows-dist' -Filter "*.windows-$GoArch.zip")
 if ($archives.Count -ne 1) { throw "Expected exactly one windows/$GoArch ZIP" }
 $archive = $archives[0]
@@ -19,7 +33,7 @@ if ($checksumLine -ne "$actual  $($archive.Name)") { throw 'The Windows ZIP chec
 # A different location, including Unicode and spaces, makes build-tree dependencies
 # and accidentally unquoted paths observable before an archive can be published.
 $releaseRoot = Join-Path $env:RUNNER_TEMP "extracted ZIP 空格 llgo-$GoArch-$Profile"
-if (Test-Path $releaseRoot) { Remove-Item -LiteralPath $releaseRoot -Recurse -Force }
+Remove-ReleaseScratchDirectory $releaseRoot
 Expand-Archive -LiteralPath $archive.FullName -DestinationPath $releaseRoot
 & python (Join-Path $PSScriptRoot 'release_zip.py') verify $archive.FullName $releaseRoot
 if ($LASTEXITCODE -ne 0) { throw 'The extracted Windows ZIP is incomplete or has invalid directory records' }
@@ -202,5 +216,9 @@ func main() {
   }
   if (Test-Path variable:savedLocalAppData) { $env:LOCALAPPDATA = $savedLocalAppData }
   Pop-Location
-  Remove-Item -LiteralPath $work -Recurse -Force
+  try {
+    Remove-ReleaseScratchDirectory $work
+  } catch {
+    Write-Warning "Could not clean up release test directory '$work': $_"
+  }
 }

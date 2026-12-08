@@ -17,6 +17,34 @@ func requireSIMD256(t *testing.T) {
 	}
 }
 
+func TestSIMD256MapValue(t *testing.T) {
+	requireSIMD256(t)
+	want := [8]int32{0, 1, 2, 3, -4, -5, -6, -7}
+	m := map[uint32]archsimd.Int32x8{1: archsimd.LoadInt32x8Array(&want)}
+	var got [8]int32
+	m[1].StoreArray(&got)
+	if got != want {
+		t.Fatal("256-bit map value", got)
+	}
+}
+
+func TestSIMD512MapValue(t *testing.T) {
+	if !archsimd.X86.AVX512() {
+		t.Skip("requires AVX512")
+	}
+	want := [16]int32{0, 1, 2, 3, -4, -5, -6, -7, 8, 9, 10, 11, -12, -13, -14, -15}
+	m := map[string]archsimd.Int32x16{"key": archsimd.LoadInt32x16Array(&want)}
+	var got [16]int32
+	m["key"].StoreArray(&got)
+	if got != want {
+		t.Fatal("512-bit map value", got)
+	}
+	m["absent"].StoreArray(&got)
+	if got != [16]int32{} {
+		t.Fatal("missing 512-bit map value", got)
+	}
+}
+
 // Distinct upper/lower halves catch accidental 128-bit truncation. Exercise
 // every power-of-two boundary at every lane width, as well as a random stream.
 func testSIMD256Integer[T resizeInteger](t *testing.T, apply func([]T, []T, [][]T) (uint32, uint32)) {

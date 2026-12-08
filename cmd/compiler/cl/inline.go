@@ -227,13 +227,16 @@ func ResolveInlineTarget(fn *ssa.Function, patches Patches) *ssa.Function {
 	return nil
 }
 
+func (p *context) inlineBodyImportsEnabled() bool {
+	return !disableInline && !p.options.DisableInlineBodyImports && !p.options.DeclarationsOnly &&
+		!p.options.DebuggerFrames && !p.options.ShadowStack && p.prog.Target().OptLevel != optlevel.O0
+}
+
 // importInlineBody supplies an optimization-only definition for a direct
 // cross-package call. The defining package remains the owner of the real
 // function entry, including when its address escapes or LLVM declines to inline.
 func (p *context) importInlineBody(original *ssa.Function) {
-	if disableInline || p.options.DisableInlineBodyImports ||
-		p.prog.Target().OptLevel == optlevel.O0 || p.inlineFacts == nil ||
-		p.options.DebuggerFrames || p.options.ShadowStack ||
+	if !p.inlineBodyImportsEnabled() || p.inlineFacts == nil ||
 		p.inlineCost >= inlineModuleBudget || original.Pkg == nil || original.Pkg == p.goPkg ||
 		llvmgen.PathOf(original.Pkg.Pkg) == p.pkg.Path() {
 		return

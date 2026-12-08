@@ -11,8 +11,13 @@
 
 EM_JS_DEPS(llgo_js_host, "$getWasmTableEntry,$Asyncify,$Fibers,$ExitStatus,emscripten_stack_get_base,emscripten_stack_get_end,emscripten_stack_set_limits");
 
+EM_JS_DEPS(llgo_js_random_data, "$llgoRandomFill");
 EM_JS(void, llgo_js_random_data, (uint8_t *data, size_t length), {
-    globalThis.crypto.getRandomValues(HEAPU8.subarray(Number(data), Number(data) + Number(length)));
+    const start = Number(data);
+    llgoRandomFill(HEAPU8.subarray(start, start + Number(length)), (bytes) => {
+        globalThis.crypto.getRandomValues(bytes);
+        return 0;
+    });
 });
 
 EM_JS(void, llgo_js_host, (int32_t op, uint64_t *frame), {

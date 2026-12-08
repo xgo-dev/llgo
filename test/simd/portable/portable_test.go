@@ -4,6 +4,7 @@ package portable
 
 import (
 	"os"
+	"runtime"
 	"simd"
 	"simd/archsimd"
 	"testing"
@@ -14,6 +15,9 @@ import (
 func TestPortableSelection(t *testing.T) {
 	if os.Getenv("GODEBUG") == "simd=0" && !simd.Emulated() {
 		t.Fatal("explicit emulation request selected hardware vectors")
+	}
+	if runtime.GOARCH == "arm64" && os.Getenv("GODEBUG") == "cpu.pmull=off" && !simd.Emulated() {
+		t.Fatal("portable SIMD selected hardware vectors with PMULL disabled")
 	}
 }
 

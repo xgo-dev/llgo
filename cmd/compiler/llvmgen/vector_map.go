@@ -5,10 +5,8 @@ import (
 	"github.com/xgo-dev/llgo/types"
 )
 
-// ValidateVectorMaps rejects map storage requiring native vector alignment.
-// Follow containers to find maps, but check each key/value's by-value layout:
-// a pointer to a vector is allowed, while arrays and structs containing one
-// are not. Keep the runtime's bucket layout and indirection policy unchanged.
+// ValidateVectorMaps rejects native vector storage in map keys, including
+// arrays and structs that embed it. Pointers to vectors are ordinary keys.
 func (p Program) ValidateVectorMaps(t types.Type) error {
 	return p.VectorMapValidator()(t)
 }
@@ -68,13 +66,8 @@ func (p Program) VectorMapValidator() func(types.Type) error {
 }
 
 func (p Program) validateVectorMap(t *types.Map) error {
-	for _, part := range []struct {
-		name string
-		typ  types.Type
-	}{{"key", t.Key()}, {"value", t.Elem()}} {
-		if p.containsVectorStorage(part.typ) {
-			return fmt.Errorf("vector storage is not supported in map %s type %s; use an array of scalars or a pointer", part.name, part.typ)
-		}
+	if p.containsVectorStorage(t.Key()) {
+		return fmt.Errorf("vector storage is not supported in map key type %s; use an array of scalars or a pointer", t.Key())
 	}
 	return nil
 }

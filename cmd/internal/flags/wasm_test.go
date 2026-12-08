@@ -25,7 +25,15 @@ import (
 )
 
 func TestWasmFinalFlags(t *testing.T) {
-	for _, args := range [][]string{{}, {"-Oz", "-wasm-strip=debug"}, {"-Os", "-wasm-strip=all"}, {"-wasm-strip=none"}} {
+	for _, args := range [][]string{
+		{},
+		{"-Oz", "-wasm-strip=debug"},
+		{"-Os", "-wasm-strip=all"},
+		{"-wasm-strip=none"},
+		{"-wasm-fs=full"},
+		{"-Oz", "-wasm-fs=auto"},
+		{"-wasm-fs=none"},
+	} {
 		fs := flag.NewFlagSet("wasm", flag.ContinueOnError)
 		AddBuildFlags(fs)
 		if err := fs.Parse(args); err != nil {
@@ -35,11 +43,11 @@ func TestWasmFinalFlags(t *testing.T) {
 		if err := UpdateConfig(conf); err != nil {
 			t.Fatal(err)
 		}
-		if conf.WasmOpt != "" || string(conf.WasmStrip) != WasmStrip {
+		if conf.WasmOpt != "" || string(conf.WasmStrip) != WasmStrip || string(conf.WasmFS) != WasmFS {
 			t.Fatalf("config=%+v", conf)
 		}
 	}
-	for _, arg := range []string{"-wasm-opt=size", "-wasm-strip=", "-wasm-strip=symbols"} {
+	for _, arg := range []string{"-wasm-opt=size", "-wasm-strip=", "-wasm-strip=symbols", "-wasm-fs=", "-wasm-fs=memfs"} {
 		fs := flag.NewFlagSet("bad", flag.ContinueOnError)
 		AddBuildFlags(fs)
 		if err := fs.Parse([]string{arg}); err == nil {

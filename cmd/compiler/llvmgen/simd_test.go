@@ -59,8 +59,8 @@ func TestSIMDValueAndStorageLayout(t *testing.T) {
 			if sizes.Offsetsof([]*types.Var{zeroTail.Field(0), zeroTail.Field(1)})[1] != 16 {
 				t.Fatal("source SIMD field offset before LLVM construction")
 			}
-			if err := prog.ValidateVectorMaps(types.NewMap(types.Typ[types.Int], defined)); err == nil {
-				t.Fatal("source SIMD map storage accepted before LLVM construction")
+			if err := prog.ValidateVectorMaps(types.NewMap(types.Typ[types.Int], defined)); err != nil {
+				t.Fatal(err)
 			}
 			typ := prog.rawType(raw)
 			if typ.ll.TypeKind() != llvm.VectorTypeKind || prog.SizeOf(typ) != 16 || prog.AlignOf(typ) != 16 || prog.OffsetOf(typ, 1) != 0 {
@@ -75,8 +75,8 @@ func TestSIMDValueAndStorageLayout(t *testing.T) {
 			if prog.SizeOf(tailType) != 32 || prog.AlignOf(tailType) != 16 || prog.OffsetOf(tailType, 1) != 16 {
 				t.Fatal("zero-sized vector tail LLVM layout", tailType.ll.String())
 			}
-			if err := prog.ValidateVectorMaps(types.NewMap(types.Typ[types.Int], defined)); err == nil {
-				t.Fatal("defined SIMD map value accepted")
+			if err := prog.ValidateVectorMaps(types.NewMap(defined, types.Typ[types.Int])); err == nil {
+				t.Fatal("defined SIMD map key accepted")
 			}
 			setTestRuntime(t, prog)
 			pkg := prog.NewPackage("p", "p")

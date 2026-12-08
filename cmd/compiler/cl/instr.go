@@ -2723,12 +2723,15 @@ func (p *context) callExInstr(b llvmgen.Builder, act llvmgen.DoAction, callInstr
 		ret = p.emitDo(b, act, call, ds, false, llvmgen.Builtin(fn), llvmgen.Builder.Call, args...)
 	case *ssa.Function:
 		if act == llvmgen.Call {
+			if folded, ok := p.foldTargetSIMDCall(b, cv, args); ok {
+				return folded
+			}
 			if folded, ok := p.foldConstantMakeValue(b, cv, call); ok {
 				return folded
 			}
 			p.importInlineBody(cv)
 		}
-		if _, ok := p.simdOperation(cv); ok {
+		if _, ok := p.inlineSIMDOperation(cv); ok {
 			if act == llvmgen.Call && (p.goPkg == nil || p.goPkg.Pkg == nil || simdPackageOf(cv) != p.goPkg.Pkg) {
 				return p.simdCall(b, cv, call.Args)
 			}

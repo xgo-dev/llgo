@@ -26,7 +26,7 @@ import (
 func (p *context) prepareCooperativeSafepoints(fn *ssa.Function, isCgo bool) {
 	p.safepointEntry = false
 	p.safepoints = nil
-	if !p.prog.CooperativeSafepointsEnabled() || fn == nil || len(fn.Blocks) == 0 || isCgo {
+	if p.options.DisableSafepoints || !p.prog.CooperativeSafepointsEnabled() || fn == nil || len(fn.Blocks) == 0 || isCgo {
 		return
 	}
 	if p.optPlan != nil && p.optPlan.SafepointPlanned {
