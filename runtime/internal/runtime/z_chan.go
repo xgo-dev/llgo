@@ -951,7 +951,8 @@ func Select(ops ...ChanOp) (isel int, recvOK bool) {
 
 	inlineUsed := 0
 	hasHeapWaiters := false
-	anyHead := false
+	allHead := true
+	hasCase := false
 	var waiters *chanWaiter
 	var lastWaiter *chanWaiter
 	for n := 0; n < len(ops); n++ {
@@ -979,8 +980,9 @@ func Select(ops ...ChanOp) (isel int, recvOK bool) {
 		} else {
 			op.C.recvq.enqueue(w)
 		}
-		if w.isHead {
-			anyHead = true
+		hasCase = true
+		if !w.isHead {
+			allHead = false
 		}
 		if lastWaiter == nil {
 			waiters = w
@@ -993,7 +995,7 @@ func Select(ops ...ChanOp) (isel int, recvOK bool) {
 
 	var status waitStatus
 	if state.fastWait {
-		state.signal.parkFast(&sc.spinCooldown, anyHead)
+		state.signal.parkFast(&sc.spinCooldown, hasCase && allHead)
 		isel = state.chosen
 		status = waitStatus(atomic.Load(&state.status))
 		recvOK = status.recvOK()

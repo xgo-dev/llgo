@@ -20,8 +20,8 @@ func TestDeferBudgetKeepsRegistrationOwnership(t *testing.T) {
 	cb.Return()
 	cb.EndBuild()
 	fn := pkg.NewFunc("main", ssa.NoArgsNoRet, ssa.GoDecl)
-	node := prog.Struct(prog.VoidPtr(), prog.Uintptr(), prog.Int())
-	fn.SetEscapeStackBytes(llabi.MaxEscapeStackBytes - prog.SizeOf(prog.Defer()) - 3*prog.SizeOf(node))
+	slot := prog.Struct(prog.Int())
+	fn.SetEscapeStackBytes(llabi.MaxEscapeStackBytes - prog.SizeOf(prog.Defer()) - 3*prog.SizeOf(slot))
 	b := fn.MakeBody(1)
 	fn.SetRecover(fn.MakeBlock())
 	for i := 0; i < 5; i++ {

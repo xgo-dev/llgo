@@ -23,15 +23,23 @@ import (
 	"github.com/xgo-dev/llgo/runtime/internal/clite/hybridgc"
 )
 
+type chanAddressWaitArgs struct {
+	addr     *uint32
+	expected uint32
+}
+
 //llgo:cdecl
 func chanAddressWaitBlockingFn(arg c.Pointer) c.Pointer {
-	r := chanAddressWait((*uint32)(arg))
+	wait := (*chanAddressWaitArgs)(arg)
+	r := chanAddressWait(wait.addr, wait.expected)
 	return c.Pointer(uintptr(int(r)))
 }
 
 // chanAddressWaitParked enters TH_BLOCKING before sleeping in __ulock_wait2 so
 // goroutines parked on channels never delay stop-the-world pauses.
-func chanAddressWaitParked(notified *uint32) int32 {
-	r := hybridgc.DoBlocking(chanAddressWaitBlockingFn, c.Pointer(notified))
+func chanAddressWaitParked(addr *uint32, expected uint32) int32 {
+	wait := chanAddressWaitArgs{addr: addr, expected: expected}
+	// The blocking callback consumes wait before DoBlocking returns.
+	r := hybridgc.DoBlocking(chanAddressWaitBlockingFn, noescape(c.Pointer(&wait)))
 	return int32(int(uintptr(r)))
 }

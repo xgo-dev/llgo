@@ -87,10 +87,36 @@ func (b Builder) aggregateInit(ptr llvm.Value, t Type, flds ...llvm.Value) {
 		})
 		return
 	}
+	b.aggregateInitEx(ptr, t, false, flds...)
+}
+
+// aggregateInitEx also initializes defer payloads in known stack slots.
+func (b Builder) aggregateInitEx(ptr llvm.Value, t Type, volatile bool, flds ...llvm.Value) {
 	for i, fld := range flds {
+		if volatile && b.Prog.SizeOf(b.Prog.Field(t, i)) == 0 {
+			continue
+		}
 		fld = b.wrapStructField(t, i, fld)
-		b.impl.CreateStore(fld, llvm.CreateStructGEP(b.impl, t.ll, ptr, i))
+		st := b.impl.CreateStore(fld, llvm.CreateStructGEP(b.impl, t.ll, ptr, i))
+		if volatile {
+			st.SetVolatile(true)
+		}
 	}
+}
+
+func (b Builder) loadAggregateField(ptr llvm.Value, t Type, idx int, volatile bool) Expr {
+	tfld := b.Prog.Field(t, idx)
+	if b.Prog.SizeOf(tfld) == 0 {
+		return b.Prog.Zero(tfld)
+	}
+	elemTy := t.ll.StructElementTypes()[idx]
+	gep := llvm.CreateStructGEP(b.impl, t.ll, ptr, idx)
+	ld := llvm.CreateLoad(b.impl, elemTy, gep)
+	if volatile {
+		ld.SetVolatile(true)
+	}
+	fld := b.unwrapStructField(t, idx, ld)
+	return Expr{fld, tfld}
 }
 
 func (b Builder) wrapStructField(t Type, index int, value llvm.Value) llvm.Value {
@@ -532,23 +558,7 @@ func (b Builder) AssertNilDeref(ptr Expr) {
 		b.PanicSite(b)
 	}
 	b.Call(b.Pkg.rtFunc("AssertNilDeref"), b.Prog.BoolVal(true))
-	if b.Prog.NeedsFramePointer() {
-		// AssertNilDeref(true) never returns. A self-loop here, however, lets
-		// LLVM infer noreturn for statically nil callers and place their
-		// callers' return PCs at the next function entry. Keep a formal return
-		// so those PCs stay inside the caller. Do not join the success block:
-		// that would lose its non-nil fact and force spills around cold calls.
-		// These undefined results are never observed; this is not a Go return
-		// and must not dispatch defers or other source-level return handling.
-		ret := b.Func.impl.GlobalValueType().ReturnType()
-		if ret.TypeKind() == llvm.VoidTypeKind {
-			b.impl.CreateRetVoid()
-		} else {
-			b.impl.CreateRet(llvm.Undef(ret))
-		}
-	} else {
-		b.Jump(blks[0])
-	}
+	b.endPanicBlock(blks[0])
 	b.SetBlockEx(blks[1], AtEnd, false)
 	b.blk.last = blks[1].last
 }
@@ -584,6 +594,12 @@ func (b Builder) assertStaticNilDeref(ptr Expr) {
 func (b Builder) WrapNilCheck(ptr, recvType, methodName Expr) Expr {
 	isNil := b.BinOp(token.EQL, ptr, b.Prog.Nil(ptr.Type))
 	b.Call(b.Pkg.rtFunc("PanicWrapNilPointer"), isNil, recvType, methodName)
+	return ptr
+}
+
+func (b Builder) WrapNilCheckText(ptr, text Expr) Expr {
+	isNil := b.BinOp(token.EQL, ptr, b.Prog.Nil(ptr.Type))
+	b.Call(b.Pkg.rtFunc("PanicWrapNilPointerText"), isNil, text)
 	return ptr
 }
 

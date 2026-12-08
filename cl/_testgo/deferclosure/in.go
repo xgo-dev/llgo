@@ -28,10 +28,9 @@ package main
 // CHECK: [[VALUE_FN:%.*]] = insertvalue { ptr, ptr } { ptr @"main.testDeferClosureValue$1", ptr undef }, ptr [[VALUE_ENV]], 1
 // CHECK: [[VALUE_DEFER_SLOT:%.*]] = call ptr @"{{.*}}/runtime/internal/runtime.ThreadDeferSlot"()
 // CHECK-NEXT: [[VALUE_PREV_DEFER:%.*]] = load ptr, ptr [[VALUE_DEFER_SLOT]]
-// CHECK: store { ptr, ptr } [[VALUE_FN]], ptr %{{.*}}
-// When unwound, the deferred function pair is removed and invoked with its environment.
-// CHECK: [[VALUE_NODE_DATA:%.*]] = load { ptr, i64, { ptr, ptr } }, ptr [[VALUE_NODE:%[-A-Za-z0-9_.]+]]
-// CHECK: [[VALUE_RUN_FN:%.*]] = extractvalue { ptr, i64, { ptr, ptr } } [[VALUE_NODE_DATA]], 2
+// CHECK: store volatile { ptr, ptr } [[VALUE_FN]], ptr %{{.*}}
+// When unwound, the deferred function pair is loaded directly from its per-site slot and invoked with its environment.
+// CHECK: [[VALUE_RUN_FN:%.*]] = load volatile { ptr, ptr }, ptr %{{.*}}
 // CHECK-NOT: FreeDeferNode
 // CHECK: [[VALUE_RUN_ENV:%.*]] = extractvalue { ptr, ptr } [[VALUE_RUN_FN]], 1
 // CHECK: [[VALUE_RUN_CODE_RAW:%.*]] = extractvalue { ptr, ptr } [[VALUE_RUN_FN]], 0
@@ -46,16 +45,15 @@ package main
 // CHECK: call void @"{{.*}}/runtime/internal/runtime.PrintInt"(i64 [[VALUE_BODY_X]])
 
 // CHECK-LABEL: define void @main.testDeferFieldAccess(){{.*}} {
-// The field value, rather than its declaration, is the pair placed into the defer record.
+// The field value, rather than its declaration, is the pair placed into the defer slot.
 // CHECK: [[FIELD_HOLDER:%.*]] = alloca %main.FuncHolder
 // CHECK: [[FIELD_STORE_SLOT:%.*]] = getelementptr inbounds nuw %main.FuncHolder, ptr [[FIELD_HOLDER]], i32 0, i32 0
 // CHECK: store volatile { ptr, ptr } { ptr @"main.testDeferFieldAccess$1", ptr null }, ptr [[FIELD_STORE_SLOT]]
 // CHECK: [[FIELD_LOAD_SLOT:%.*]] = getelementptr inbounds nuw %main.FuncHolder, ptr [[FIELD_HOLDER]], i32 0, i32 0
 // CHECK: [[FIELD_FN:%.*]] = load volatile { ptr, ptr }, ptr [[FIELD_LOAD_SLOT]]
 // CHECK: call ptr @"{{.*}}/runtime/internal/runtime.ThreadDeferSlot"()
-// CHECK: store { ptr, ptr } [[FIELD_FN]], ptr %{{.*}}
-// CHECK: [[FIELD_NODE_DATA:%.*]] = load { ptr, i64, { ptr, ptr } }, ptr [[FIELD_NODE:%[-A-Za-z0-9_.]+]]
-// CHECK: [[FIELD_RUN_FN:%.*]] = extractvalue { ptr, i64, { ptr, ptr } } [[FIELD_NODE_DATA]], 2
+// CHECK: store volatile { ptr, ptr } [[FIELD_FN]], ptr %{{.*}}
+// CHECK: [[FIELD_RUN_FN:%.*]] = load volatile { ptr, ptr }, ptr %{{.*}}
 // CHECK-NOT: FreeDeferNode
 // CHECK: [[FIELD_RECOVER_CODE:%.*]] = extractvalue { ptr, ptr } [[FIELD_RUN_FN]], 0
 // CHECK: [[FIELD_RECOVER:%.*]] = call %"{{.*}}recoverState" @"{{.*}}/runtime/internal/runtime.StartRecoverFrame"(ptr [[FIELD_RECOVER_CODE]])
@@ -73,12 +71,11 @@ package main
 // CHECK: [[METHOD_HANDLER:%.*]] = alloca %main.Handler
 // CHECK: call void @"main.(*Handler).SetHandler"(ptr [[METHOD_HANDLER]], { ptr, ptr } { ptr @"main.testDeferMethodLiteral$1", ptr null })
 // CHECK: call ptr @"{{.*}}/runtime/internal/runtime.ThreadDeferSlot"()
-// The deferred receiver and second literal are recorded independently.
-// CHECK: store ptr [[METHOD_HANDLER]], ptr [[METHOD_RECEIVER_SLOT:%.*]]
-// CHECK: store ptr @"main.testDeferMethodLiteral$2", ptr [[METHOD_CODE_SLOT:%.*]]
-// CHECK: [[METHOD_NODE_DATA:%.*]] = load { ptr, i64, ptr, ptr }, ptr [[METHOD_NODE:%[-A-Za-z0-9_.]+]]
-// CHECK: [[METHOD_RECEIVER:%.*]] = extractvalue { ptr, i64, ptr, ptr } [[METHOD_NODE_DATA]], 2
-// CHECK: [[METHOD_CODE:%.*]] = extractvalue { ptr, i64, ptr, ptr } [[METHOD_NODE_DATA]], 3
+// The deferred receiver and second literal are stored in a direct stack slot.
+// CHECK: store volatile ptr [[METHOD_HANDLER]], ptr [[METHOD_RECEIVER_SLOT:%.*]]
+// CHECK: store volatile ptr @"main.testDeferMethodLiteral$2", ptr [[METHOD_CODE_SLOT:%.*]]
+// CHECK: [[METHOD_RECEIVER:%.*]] = load volatile ptr, ptr %{{.*}}
+// CHECK: [[METHOD_CODE:%.*]] = load volatile ptr, ptr %{{.*}}
 // CHECK-NOT: FreeDeferNode
 // CHECK: [[METHOD_PAIR_0:%.*]] = insertvalue { ptr, ptr } undef, ptr [[METHOD_CODE]], 0
 // CHECK: [[METHOD_PAIR:%.*]] = insertvalue { ptr, ptr } [[METHOD_PAIR_0]], ptr null, 1
@@ -96,11 +93,10 @@ package main
 // CHECK: store %"{{.*}}String" [[STRUCT_COPY]], ptr %{{.*}}
 // CHECK: [[STRUCT_FN:%.*]] = insertvalue { ptr, ptr } { ptr @"main.testDeferStructClosure$1", ptr undef }, ptr [[STRUCT_ENV]], 1
 // CHECK: call ptr @"{{.*}}/runtime/internal/runtime.ThreadDeferSlot"()
-// CHECK: store ptr [[STRUCT_PROCESSOR]], ptr %{{.*}}
-// CHECK: store { ptr, ptr } [[STRUCT_FN]], ptr %{{.*}}
-// CHECK: [[STRUCT_NODE_DATA:%.*]] = load { ptr, i64, ptr, { ptr, ptr } }, ptr [[STRUCT_NODE:%[-A-Za-z0-9_.]+]]
-// CHECK: [[STRUCT_RUN_PROCESSOR:%.*]] = extractvalue { ptr, i64, ptr, { ptr, ptr } } [[STRUCT_NODE_DATA]], 2
-// CHECK: [[STRUCT_RUN_FN:%.*]] = extractvalue { ptr, i64, ptr, { ptr, ptr } } [[STRUCT_NODE_DATA]], 3
+// CHECK: store volatile ptr [[STRUCT_PROCESSOR]], ptr %{{.*}}
+// CHECK: store volatile { ptr, ptr } [[STRUCT_FN]], ptr %{{.*}}
+// CHECK: [[STRUCT_RUN_PROCESSOR:%.*]] = load volatile ptr, ptr %{{.*}}
+// CHECK: [[STRUCT_RUN_FN:%.*]] = load volatile { ptr, ptr }, ptr %{{.*}}
 // CHECK-NOT: FreeDeferNode
 // CHECK: call void @"main.(*Processor).SetCallback"(ptr [[STRUCT_RUN_PROCESSOR]], { ptr, ptr } [[STRUCT_RUN_FN]])
 

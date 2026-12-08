@@ -82,6 +82,24 @@ func TestBoundsPanicText(t *testing.T) {
 			},
 		},
 		{
+			name: "negative slice high",
+			want: "runtime error: slice bounds out of range [:-1]",
+			f: func() {
+				s := []int{1, 2, 3}
+				j := int8(-1)
+				_ = s[:j]
+			},
+		},
+		{
+			name: "unsigned slice high",
+			want: "runtime error: slice bounds out of range [:18446744073709551615] with capacity 3",
+			f: func() {
+				s := []int{1, 2, 3}
+				j := ^uint64(0)
+				_ = s[:j]
+			},
+		},
+		{
 			name: "array high length",
 			want: "runtime error: slice bounds out of range [:4] with length 3",
 			f: func() {

@@ -1,6 +1,7 @@
 package gotest
 
 import (
+	"encoding/json"
 	"reflect"
 	"testing"
 )
@@ -22,6 +23,46 @@ type reflectClosureFieldHolder struct {
 }
 
 type reflectNamedFunc func(int) bool
+
+func TestReflectClosureStructFields(t *testing.T) {
+	type fields = struct {
+		F     func(int) bool
+		Named reflectNamedFunc
+	}
+	offset := 3
+	original := fields{F: func(n int) bool { return n > offset }}
+	typ := reflect.TypeOf(original)
+	dynamic := reflect.StructOf([]reflect.StructField{typ.Field(0), typ.Field(1)})
+	if dynamic != typ {
+		t.Fatalf("StructOf = %v, want canonical %v", dynamic, typ)
+	}
+
+	type promoted struct{ *fields }
+	value := reflect.ValueOf(promoted{&original})
+	field := value.FieldByName("F")
+	if field.Type() != typ.Field(0).Type || !field.Interface().(func(int) bool)(offset+1) {
+		t.Fatalf("promoted function field = %v", field)
+	}
+	named := reflectNamedFunc(func(n int) bool { return n == offset })
+	field, err := value.FieldByIndexErr([]int{0, 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	field.Set(reflect.ValueOf(named))
+	if !original.Named(offset) || original.Named(offset+1) {
+		t.Fatal("setting the named function field lost the closure")
+	}
+	zero := reflect.ValueOf(promoted{})
+	if field, err := zero.FieldByIndexErr([]int{0, 0}); err == nil || field.IsValid() {
+		t.Fatal("nil embedded pointer did not return an invalid value and an error")
+	}
+	defer func() {
+		if recover() == nil {
+			t.Error("FieldByName through a nil embedded pointer did not panic")
+		}
+	}()
+	zero.FieldByName("F")
+}
 
 func TestReflectClosureNestedTypeString(t *testing.T) {
 	field := reflect.TypeOf(reflectClosureFieldHolder{}).Field(0).Type
@@ -96,6 +137,38 @@ func TestReflectClosurePointerTypeIdentity(t *testing.T) {
 	types := map[reflect.Type]bool{namedParam: true}
 	if !types[namedPointer] || !types[namedAddr] {
 		t.Fatalf("canonical named function pointer type was not found as a reflect.Type map key")
+	}
+}
+
+func TestReflectUnnamedFuncConcurrentPublication(t *testing.T) {
+	input := reflect.StructOf([]reflect.StructField{{Name: "ColdClosureArg", Type: reflect.TypeOf(0)}})
+	fn := reflect.FuncOf([]reflect.Type{input}, nil, false)
+	const workers = 32
+	start := make(chan struct{})
+	results := make(chan reflect.Type, workers)
+	for i := 0; i < workers; i++ {
+		go func() {
+			<-start
+			v := reflect.New(fn)
+			if v.Elem().Type() != fn || !v.Elem().IsNil() {
+				results <- nil
+				return
+			}
+			results <- v.Type()
+		}()
+	}
+	close(start)
+	want := <-results
+	if want == nil {
+		t.Fatal("reflect.New did not create a zero function of the synthesized type")
+	}
+	for i := 1; i < workers; i++ {
+		if got := <-results; got != want {
+			t.Fatalf("concurrent function pointer = %v, want canonical %v", got, want)
+		}
+	}
+	if got := reflect.PointerTo(fn); got != want {
+		t.Fatalf("reflect.PointerTo = %v, want canonical %v", got, want)
 	}
 }
 
@@ -475,6 +548,31 @@ func TestReflectCallCapturedClosure(t *testing.T) {
 		result := reflect.ValueOf(fn).Call(args)
 		if got := result[0].Int(); got != want || int64(*captured) != want {
 			t.Fatalf("captured closure returned %d, captured %d; want %d", got, *captured, want)
+		}
+	}
+}
+
+func TestReflectUnicodeStructFieldExport(t *testing.T) {
+	type fields struct {
+		Étage int
+		écart int
+	}
+	static := reflect.TypeOf(fields{})
+	dynamic := reflect.StructOf([]reflect.StructField{
+		{Name: "Étage", Type: reflect.TypeOf(0)},
+		{Name: "écart", PkgPath: static.PkgPath(), Type: reflect.TypeOf(0)},
+	})
+	for _, typ := range []reflect.Type{static, dynamic} {
+		val := reflect.New(typ).Elem()
+		if field := typ.Field(0); !field.IsExported() || !val.Field(0).CanSet() {
+			t.Fatalf("%v: Unicode uppercase field is not exported", typ)
+		}
+		if field := typ.Field(1); field.IsExported() || val.Field(1).CanSet() {
+			t.Fatalf("%v: Unicode lowercase field is exported", typ)
+		}
+		data, err := json.Marshal(val.Interface())
+		if err != nil || string(data) != `{"Étage":0}` {
+			t.Fatalf("%v: json.Marshal = %s, %v", typ, data, err)
 		}
 	}
 }

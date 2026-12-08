@@ -61,7 +61,7 @@ func TestProcessPath_UsesFlagsFileTarget(t *testing.T) {
 		_ = os.RemoveAll(pkgDir)
 	})
 	sourceFile := filepath.Join(pkgDir, "in.go")
-	if err := os.WriteFile(sourceFile, []byte("// LITTEST\npackage main\n\nfunc main() { defer func() {}() }\n"), 0644); err != nil {
+	if err := os.WriteFile(sourceFile, []byte("// LITTEST\npackage main\n\nfunc main() { defer func() { recover() }() }\n"), 0644); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(pkgDir, "flags.txt"), []byte("-target=wasm\n"), 0644); err != nil {

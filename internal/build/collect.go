@@ -19,6 +19,7 @@ package build
 import (
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -27,6 +28,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/xgo-dev/llgo/cl"
 	"github.com/xgo-dev/llgo/internal/env"
 	"github.com/xgo-dev/llgo/internal/goescape"
 	"github.com/xgo-dev/llgo/internal/meta"
@@ -178,6 +180,7 @@ func (c *context) collectCommonInputs(m *manifestBuilder) {
 	m.common.EnableLTOPlugin = c.buildConf.LTOPlugin.Enabled()
 	m.common.EmitDWARF = shouldEmitDebugInfo(c.buildConf, &c.crossCompile)
 	m.common.EmitCodeView = shouldEmitCodeView(c.buildConf, &c.crossCompile)
+	m.common.DarwinSymbolEntries = darwinSymbolEntries(c)
 	m.common.PCLNMode = effectivePCLNMode(c.buildConf).String()
 	m.common.DisableBoundsChecks = c.buildConf.DisableBoundsChecks
 	m.common.SaturatingFloatToInt = c.buildConf.SaturatingFloatToInt
@@ -243,6 +246,7 @@ func (c *context) collectPackageInputs(m *manifestBuilder, pkg *aPackage) error 
 
 	m.pkg.PkgPath = p.PkgPath
 	m.pkg.PkgID = p.ID
+	m.pkg.EmscriptenRuntimeFree = isEmscriptenRuntimeFreeEntry(c, p)
 	m.pkg.GoVersion = c.buildConf.GoVersion
 	if m.pkg.GoVersion == "" && p.Module != nil {
 		m.pkg.GoVersion = p.Module.GoVersion
@@ -250,6 +254,23 @@ func (c *context) collectPackageInputs(m *manifestBuilder, pkg *aPackage) error 
 	if c.frontend != nil {
 		m.pkg.FrontendInputs = c.frontend.keys[p.ID]
 	}
+	m.pkg.BinaryCodecAccessor = c.binaryCodecLibrary == p.Types
+	m.pkg.SpecializeBinary = c.binaryCodecPackages[p.Types]
+	m.pkg.SpecializeJSON = c.jsonCodecPackages[p.Types]
+	for _, groups := range pkg.guardedInitializers {
+		for _, group := range groups {
+			m.pkg.InitializerGuards = append(m.pkg.InitializerGuards, cl.InitializerGuardName(group.Global))
+		}
+	}
+	slices.Sort(m.pkg.InitializerGuards)
+	if m.pkg.SpecializeBinary || m.pkg.SpecializeJSON {
+		m.pkg.CodecInitDrops = slices.Sorted(maps.Keys(c.codecInitDrops))
+	}
+	if plan := c.stdout; plan != nil && plan.selected != nil && plan.entry.Pkg == p.Types {
+		m.pkg.StdoutWriter = plan.selected.Name()
+	}
+	m.pkg.GeneratedValueFormat = c.valueFormatFunctions[p.Types] != nil
+	m.pkg.SpecializeValueFormat = c.valueFormatPackages[p.Types] || pkg.AltPkg != nil && c.valueFormatPackages[pkg.AltPkg.Types]
 	m.pkg.DeadInits = slices.Clone(c.frontendOptions.UnusedGlobalInits.CacheKeys(pkg.SSA))
 	if pkg.AltPkg != nil && c.progSSA != nil {
 		m.pkg.DeadInits = append(m.pkg.DeadInits, c.frontendOptions.UnusedGlobalInits.CacheKeys(c.progSSA.Package(pkg.AltPkg.Types))...)
@@ -635,7 +656,7 @@ func (c *context) saveToCache(pkg *aPackage) error {
 
 	// If ArchiveFile is already set (from normalizeToArchive), copy it to cache
 	if pkg.ArchiveFile != "" {
-		if err := copyFileAtomic(pkg.ArchiveFile, paths.Archive); err != nil {
+		if err := copyCacheArchive(pkg.ArchiveFile, paths.Archive); err != nil {
 			return err
 		}
 	} else if len(pkg.ObjFiles) > 0 {
@@ -693,6 +714,16 @@ func (c *context) saveToCache(pkg *aPackage) error {
 
 // copyFileAtomic copies src to dst using a temp file for atomicity.
 func copyFileAtomic(src, dst string) error {
+	return copyFileWithPublish(src, dst, replaceFile)
+}
+
+// Publish cache archives with a single rename. If another compiler holds the
+// destination open, leave it in place and let this build use its staged archive.
+func copyCacheArchive(src, dst string) error {
+	return copyFileWithPublish(src, dst, os.Rename)
+}
+
+func copyFileWithPublish(src, dst string, publish func(string, string) error) error {
 	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
 		return err
 	}
@@ -737,7 +768,7 @@ func copyFileAtomic(src, dst string) error {
 		return err
 	}
 
-	if err := replaceFile(tmpName, dst); err != nil {
+	if err := publish(tmpName, dst); err != nil {
 		return err
 	}
 

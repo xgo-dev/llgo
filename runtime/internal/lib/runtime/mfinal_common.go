@@ -62,7 +62,7 @@ func finalizerFuncType(t *abi.Type) *abi.FuncType {
 
 //go:noinline
 func callFinalizer(entry *finalizerEntry, hasInterfaceArg bool) {
-	face := (*eface)(unsafe.Pointer(&entry.fn))
+	face := &entry.fn
 	c := decodeCallback(face)
 	var ret unsafe.Pointer
 	if entry.retSize != 0 {
@@ -108,6 +108,7 @@ func runFinalizers(started chan struct{}) {
 		// A later SetFinalizer may already have installed a replacement entry
 		// for the same object key; do not delete that newer entry.
 		finalizerState.registryMu.Lock()
+		invoke := finalizerState.invoke
 		if finalizerState.m[entry.key] == entry {
 			delete(finalizerState.m, entry.key)
 		}
@@ -116,7 +117,13 @@ func runFinalizers(started chan struct{}) {
 		state := atomic.Load(&entry.state)
 		if state != finalizerStopped {
 			llruntime.MarkUserGoroutine()
-			callFinalizer(entry, state == finalizerInterfaceState)
+			if entry.fn._type != nil {
+				invoke(entry, state == finalizerInterfaceState)
+			} else if entry.retSize == 0 {
+				(*(*func(unsafe.Pointer))(entry.fn.data))(entry.arg)
+			} else {
+				_ = (*(*func(unsafe.Pointer) error)(entry.fn.data))(entry.arg)
+			}
 			llruntime.MarkSystemGoroutine()
 		}
 		// A finalizerEntry is registered and dequeued at most once, so no

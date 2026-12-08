@@ -18,6 +18,6 @@
 
 package runtime
 
-func chanAddressWaitParked(notified *uint32) int32 {
-	return chanAddressWait(notified)
+func chanAddressWaitParked(addr *uint32, expected uint32) int32 {
+	return chanAddressWait(addr, expected)
 }

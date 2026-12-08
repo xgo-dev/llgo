@@ -485,6 +485,19 @@ sys.exit(subprocess.call(command + ['./internal/build']))
         self.assertEqual(steps["Set up Chrome for browser acceptance"]["if"],
                          "matrix.suite == 'runtime' || matrix.suite == 'workers' || matrix.suite == 'optimization'")
 
+    def test_go_js_wasm_runner_filters_large_host_environment(self):
+        runner = WORKFLOWS.parents[1] / "dev/run_go_js_wasm.sh"
+        settings = {"PATH": os.environ["PATH"], "TMPDIR": "/tmp/guest files", "GOMAXPROCS": "1"}
+        env = {**settings, "CI_METADATA": "x" * 16384}
+        result = subprocess.run(
+            [runner, sys.executable, "-c", "import json, os; print(json.dumps(dict(os.environ)))"],
+            env=env, check=True, capture_output=True, text=True,
+        )
+        guest = json.loads(result.stdout)
+        self.assertNotIn("CI_METADATA", guest)
+        for key, value in settings.items():
+            self.assertEqual(guest[key], value)
+
     def test_benchmark_runtime_manifest_keeps_versions_and_full_demo_dependencies(self):
         root = WORKFLOWS.parents[1]
         full = json.loads((root / ".github/windows/vcpkg/vcpkg.json").read_text())

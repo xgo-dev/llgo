@@ -5,7 +5,11 @@
 // command for compiler environment variables and linker flag values.
 package quoted
 
-import "fmt"
+import (
+	"fmt"
+	"strings"
+	"unicode"
+)
 
 func isSpaceByte(c byte) bool {
 	return c == ' ' || c == '\t' || c == '\n' || c == '\r'
@@ -44,5 +48,63 @@ func Split(s string) ([]string, error) {
 		fields = append(fields, s[:i])
 		s = s[i:]
 	}
+	return fields, nil
+}
+
+// SplitShell splits an argument list with shell-style quoting and escaping.
+// A # is an ordinary character, and expansions are never performed.
+func SplitShell(line string) ([]string, error) {
+	var fields []string
+	var field strings.Builder
+	var quote rune
+	escaped := false
+	inField := false
+	flush := func() {
+		if inField {
+			fields = append(fields, field.String())
+			field.Reset()
+			inField = false
+		}
+	}
+	for _, r := range line {
+		if escaped {
+			field.WriteRune(r)
+			inField = true
+			escaped = false
+			continue
+		}
+		if quote != 0 {
+			switch {
+			case r == quote:
+				quote = 0
+			case r == '\\' && quote == '"':
+				escaped = true
+			default:
+				field.WriteRune(r)
+			}
+			inField = true
+			continue
+		}
+		switch {
+		case r == '\\':
+			escaped = true
+			inField = true
+		case r == '\'' || r == '"':
+			quote = r
+			inField = true
+		case unicode.IsSpace(r):
+			flush()
+		default:
+			field.WriteRune(r)
+			inField = true
+		}
+	}
+	if escaped {
+		return nil, fmt.Errorf("unfinished escape")
+	}
+	if quote != 0 {
+		return nil, fmt.Errorf("unterminated %c quote", quote)
+	}
+	flush()
 	return fields, nil
 }

@@ -3,12 +3,13 @@ package ssa
 import (
 	"go/types"
 
+	"github.com/xgo-dev/llgo/internal/llvmfmv"
 	"github.com/xgo-dev/llvm"
 )
 
 func (b Builder) simdAverage(x, y Expr) Expr {
-	// ceil((x+y)/2), without overflowing the lane before division. Arithmetic
-	// shifting implements the signed variant's rounding toward positive infinity.
+	// (x | y) - ((x ^ y) >> 1) computes the ceiling average without
+	// overflowing. LLVM recognizes it as a vector rounding-halving add.
 	different := b.impl.CreateXor(x.impl, y.impl, "")
 	one := simdIntegerConstant(x.ll, 1)
 	var half llvm.Value
@@ -17,9 +18,8 @@ func (b Builder) simdAverage(x, y Expr) Expr {
 	} else {
 		half = b.impl.CreateAShr(different, one, "")
 	}
-	shared := b.impl.CreateAnd(x.impl, y.impl, "")
-	round := b.impl.CreateAnd(different, one, "")
-	return Expr{b.impl.CreateAdd(b.impl.CreateAdd(shared, half, ""), round, ""), x.Type}
+	either := b.impl.CreateOr(x.impl, y.impl, "")
+	return Expr{b.impl.CreateSub(either, half, ""), x.Type}
 }
 
 func (b Builder) simdMulWiden(op SIMDOp, result Type, x, y Expr) Expr {
@@ -47,9 +47,15 @@ func (b Builder) simdMulWiden(op SIMDOp, result Type, x, y Expr) Expr {
 	return Expr{b.impl.CreateMul(widen(x.impl), widen(y.impl), ""), result}
 }
 
+// Keep a hardware implementation for raw calls, including function values.
+// FMV emits the same intrinsic directly in callers that have the feature.
+func (b Builder) simdARM64PMULL(x, y Expr) Expr {
+	llvmfmv.EnableARM64PMULL(b.Func.impl)
+	return Expr{llvmfmv.EmitARM64PMULL(b.impl, x.impl, y.impl, 0, 0), x.Type}
+}
+
 func (b Builder) simdCarrylessMultiply(x, y Expr, selector llvm.Value) Expr {
-	// AMD64 chooses x's lane with bit 0 and y's lane with bit 4. ARM64's
-	// low-half primitive uses the same operation with a constant zero selector.
+	// AMD64 chooses x's lane with bit 0 and y's lane with bit 4.
 	one := llvm.ConstInt(selector.Type(), 1, false)
 	xIndex := b.impl.CreateAnd(selector, one, "")
 	yIndex := b.impl.CreateAnd(b.impl.CreateLShr(selector, llvm.ConstInt(selector.Type(), 4, false), ""), one, "")
@@ -80,8 +86,7 @@ func (b Builder) simdCarrylessMultiply(x, y Expr, selector llvm.Value) Expr {
 }
 
 func (b Builder) simdFMA(result Type, x, y, z Expr) Expr {
-	target := b.Prog.Target()
-	if target.GOOS != "windows" || target.GOARCH != "amd64" {
+	if !b.Prog.Target().UsesSIMDFMAFallback() {
 		v := b.impl.CreateIntrinsic(result.ll, llvm.LookupIntrinsicID("llvm.fma"), []llvm.Value{x.impl, y.impl, z.impl}, "")
 		return Expr{v, result}
 	}
