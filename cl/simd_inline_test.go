@@ -2,10 +2,12 @@ package cl
 
 import (
 	"go/types"
+	"strings"
 	"testing"
 
 	"github.com/xgo-dev/llgo/internal/optlevel"
 	llssa "github.com/xgo-dev/llgo/ssa"
+	"github.com/xgo-dev/llvm"
 	"golang.org/x/tools/go/ssa"
 )
 
@@ -14,6 +16,9 @@ func TestFixedSIMDInlineModuleBudget(t *testing.T) {
 type v128 struct { _ [0]func() }
 type Float32x4 struct { tag v128; vals [4]float32 }
 func (x Float32x4) Len() int { return 4 }
+func (x Float32x4) Add(y Float32x4) Float32x4
+func (x Float32x4) Mul(y Float32x4) Float32x4
+func (x Float32x4) Sub(y Float32x4) Float32x4
 func LoadFloat32x4Array(s *[4]float32) Float32x4
 func LoadFloat32x4(s []float32) Float32x4 { return LoadFloat32x4Array((*[4]float32)(s)) }
 type Float64x2 struct { tag v128; vals [2]float64 }
@@ -23,6 +28,14 @@ func Ordinary() int { return 1 }
 `, "simd/internal/bridge", `package bridge
 import "simd/archsimd"
 type Float32x4 archsimd.Float32x4
+func (x Float32x4) Add(y Float32x4) Float32x4 { return Float32x4(archsimd.Float32x4(x).Add(archsimd.Float32x4(y))) }
+//go:noinline
+func (x Float32x4) Mul(y Float32x4) Float32x4 { return Float32x4(archsimd.Float32x4(x).Mul(archsimd.Float32x4(y))) }
+var enabled bool
+func (x Float32x4) Sub(y Float32x4) Float32x4 {
+    if enabled { return Float32x4(archsimd.Float32x4(x).Sub(archsimd.Float32x4(y))) }
+    return x
+}
 func (x Float32x4) Len() int { return archsimd.Float32x4(x).Len() }
 func LoadFloat32x4(s []float32) Float32x4 { return Float32x4(archsimd.LoadFloat32x4(s)) }
 // These are not direct same-name forwarders: each one changes which
@@ -36,8 +49,8 @@ func LoadIfFull(s []float32) Float32x4 {
 type Float32s [1]float32
 func (x Float32s) Len() int { return 1 }
 `)
-	method := func(pkg *ssa.Package, recv string) *ssa.Function {
-		return pkg.Prog.LookupMethod(pkg.Type(recv).Type(), pkg.Pkg, "Len")
+	method := func(pkg *ssa.Package, recv, name string) *ssa.Function {
+		return pkg.Prog.LookupMethod(pkg.Type(recv).Type(), pkg.Pkg, name)
 	}
 	// A profile-hot ordinary function still needs room in the module budget.
 	profiled := Options{PGO: writeInlineProfile(t, "simd/archsimd.Ordinary", "simd/archsimd.Float64x2.Len")}
@@ -65,11 +78,14 @@ func (x Float32s) Len() int { return 1 }
 				fn    *ssa.Function
 				fixed bool
 			}{
-				{method(arch, "Float32x4"), true}, {arch.Func("LoadFloat32x4"), true},
-				{method(bridge, "Float32x4"), true}, {bridge.Func("LoadFloat32x4"), true},
-				{method(arch, "Float64x2"), false}, {method(bridge, "Float32s"), false},
+				{method(arch, "Float32x4", "Len"), true}, {arch.Func("LoadFloat32x4"), true},
+				{method(bridge, "Float32x4", "Len"), true}, {bridge.Func("LoadFloat32x4"), true},
+				{method(arch, "Float64x2", "Len"), false}, {method(bridge, "Float32s", "Len"), false},
 				{arch.Func("Ordinary"), false},
 				{bridge.Func("LoadAlias"), false}, {bridge.Func("LoadTail"), false}, {bridge.Func("LoadIfFull"), false},
+				{method(bridge, "Float32x4", "Add"), true},
+				{method(bridge, "Float32x4", "Mul"), false},
+				{method(bridge, "Float32x4", "Sub"), false},
 			} {
 				ctx.importInlineBody(test.fn)
 				if got, want := ctx.inlineImports[test.fn] != 0, test.fixed && level == optlevel.O2; got != want {
@@ -78,6 +94,68 @@ func (x Float32s) Len() int { return 1 }
 			}
 			if ctx.inlineCost != mode.budget {
 				t.Errorf("fixed wrappers consumed module budget: cost=%d", ctx.inlineCost)
+			}
+		})
+	}
+}
+
+func TestFixedSIMDBridgeLoopPhi(t *testing.T) {
+	_, bridge := buildCallerFrameSSAProgram(t, "simd/archsimd", `package archsimd
+type v128 struct { _ [0]func() }
+type Float32x4 struct { tag v128; vals [4]float32 }
+func (x Float32x4) Add(y Float32x4) Float32x4
+`, "simd/internal/bridge", `package bridge
+import "simd/archsimd"
+type Float32x4 archsimd.Float32x4
+func (x Float32x4) Add(y Float32x4) Float32x4 {
+	return Float32x4(archsimd.Float32x4(x).Add(archsimd.Float32x4(y)))
+}
+//go:noinline
+func Keep(x Float32x4) Float32x4 { return x }
+func Loop(a, b Float32x4, n int, out *Float32x4) Float32x4 {
+	for i := 0; i < n; i++ {
+		if i&1 == 0 { a = a.Add(b) } else { a = Keep(b) }
+		b = b.Add(a)
+	}
+	*out = b
+	return Keep(a)
+}
+func Branch(a, b Float32x4, choose bool) Float32x4 {
+	if choose { a = b }
+	return Keep(a)
+}
+type Other Float32x4
+func OtherLoop(a, b Other, n int) Other {
+	for i := 0; i < n; i++ { a, b = b, a }
+	return a
+}
+`)
+	for _, level := range []optlevel.Level{optlevel.O2, optlevel.Os} {
+		t.Run(level.String(), func(t *testing.T) {
+			prog := newLLSSAProgForTarget(t, &llssa.Target{GOOS: "linux", GOARCH: "arm64", OptLevel: level})
+			defer prog.Dispose()
+			pkg, err := NewPackage(prog, bridge, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer pkg.Module().Dispose()
+			mod := pkg.Module()
+			if err := llvm.VerifyModule(mod, llvm.ReturnStatusAction); err != nil {
+				t.Fatal(err)
+			}
+			for _, name := range []string{"Loop", "Branch", "OtherLoop"} {
+				fn := mustNamedFunction(t, mod, "simd/internal/bridge."+name)
+				got := strings.Contains(fn.String(), "phi <4 x float>")
+				want := name == "Loop" && level == optlevel.O2
+				if got != want {
+					t.Errorf("%s vector PHI = %t, want %t:\n%s", name, got, want, fn.String())
+				}
+				if strings.Contains(fn.GlobalValueType().String(), "<4 x float>") {
+					t.Errorf("%s exposes loop vector representation in its signature", name)
+				}
+			}
+			if !strings.Contains(mustNamedFunction(t, mod, "simd/internal/bridge.Loop").String(), "simd/internal/bridge.Keep") {
+				t.Fatal("lost the original non-inlined bridge call")
 			}
 		})
 	}

@@ -4,8 +4,10 @@ import (
 	"fmt"
 	"go/ast"
 	"go/types"
+	"slices"
 	"strings"
 
+	"github.com/xgo-dev/llgo/internal/optlevel"
 	llssa "github.com/xgo-dev/llgo/ssa"
 	"golang.org/x/tools/go/ssa"
 )
@@ -332,13 +334,21 @@ func forwardedArchSIMD(fn *ssa.Function) *ssa.Function {
 	return target
 }
 
-// Prefer the Go bodies of fixed-width Len and full slice loads. LLVM can
-// then fold the lane count and inline the checked conversion to an array.
+// Expose fixed-width lane counts, checked loads and bridge arithmetic to LLVM
+// even after the caller has exhausted its ordinary body import budget.
 func prioritySIMDInline(fn *ssa.Function) bool {
 	switch fn.Pkg.Pkg.Path() {
 	case "simd/internal/bridge":
 		fn = forwardedArchSIMD(fn)
 		if fn == nil {
+			return false
+		}
+		switch fn.Name() {
+		case "Add", "Sub", "Mul", "Div":
+			if recv := fn.Signature.Recv(); recv != nil {
+				_, numeric := llssa.SIMDNumericShape(recv.Type())
+				return numeric && simdOperations[simdKey{"numeric", fn.Name()}].matches(fn.Signature, recv.Type())
+			}
 			return false
 		}
 	case "simd/archsimd":
@@ -363,6 +373,35 @@ func prioritySIMDInline(fn *ssa.Function) bool {
 	lanes, ok := llssa.SIMDNumericShape(result)
 	return ok && fn.Name() == "Load"+types.Unalias(result).(*types.Named).Obj().Name() &&
 		types.Identical(sig.Params().At(0).Type(), types.NewSlice(lanes.Elem()))
+}
+
+// Fixed-width bridge functions keep their Go storage ABI. Within a loop, merge
+// the numeric value as a vector so the back edge can retain its lanes together.
+func simdLoopPhiType(v *ssa.Phi, level optlevel.Level) types.Type {
+	if level != optlevel.O2 && level != optlevel.O3 {
+		return nil
+	}
+	named, ok := types.Unalias(v.Type()).(*types.Named)
+	if !ok || named.Obj().Pkg() == nil || named.Obj().Pkg().Path() != "simd/internal/bridge" {
+		return nil
+	}
+	block := v.Block()
+	if !slices.ContainsFunc(block.Preds, block.Dominates) {
+		return nil
+	}
+	for _, pkg := range named.Obj().Pkg().Imports() {
+		if pkg.Path() != "simd/archsimd" {
+			continue
+		}
+		obj, ok := pkg.Scope().Lookup(named.Obj().Name()).(*types.TypeName)
+		if !ok || !types.Identical(named.Underlying(), obj.Type().Underlying()) {
+			return nil
+		}
+		if _, ok := llssa.SIMDNumericShape(obj.Type()); ok {
+			return obj.Type()
+		}
+	}
+	return nil
 }
 
 // Resolve only declared official operations, never synthetic wrapper names.
