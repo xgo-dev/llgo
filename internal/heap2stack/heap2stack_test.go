@@ -684,6 +684,7 @@ func TestPreserveHeapAcrossReturnsTwice(t *testing.T) {
 declare nonnull ptr @alloc(i64) allocsize(0)
 declare i32 @save() returns_twice
 declare i32 @other_save()
+declare void @use(ptr nocapture)
 
 define i32 @direct() {
 entry:
@@ -714,6 +715,30 @@ recover:
   %result = load i32, ptr %p, align 4
   ret i32 %result
 }
+
+define i32 @ordinary() {
+entry:
+  %p = call ptr @alloc(i64 20) allockind("alloc,uninitialized")
+  store volatile i32 42, ptr %p, align 4
+  %result = load volatile i32, ptr %p, align 4
+  ret i32 %result
+}
+
+define internal void @inspect(ptr %input) {
+entry:
+  %local = call ptr @alloc(i64 20) allockind("alloc,uninitialized")
+  %saved = call i32 @save()
+  call void @use(ptr %local)
+  call void @use(ptr %input)
+  ret void
+}
+
+define void @ordinary_caller() {
+entry:
+  %p = call ptr @alloc(i64 20) allockind("alloc,uninitialized")
+  call void @inspect(ptr %p)
+  ret void
+}
 `
 	for _, postInline := range []bool{false, true} {
 		mod := parseModule(t, source)
@@ -721,7 +746,15 @@ recover:
 		if _, err := run(mod, tm, postInline); err != nil {
 			t.Fatal(err)
 		}
-		for _, name := range []string{"direct", "callsite"} {
+		ordinary := mod.NamedFunction("ordinary").String()
+		if strings.Contains(ordinary, "@alloc(") || !strings.Contains(ordinary, "alloca ") {
+			t.Errorf("postInline=%v: ordinary allocation was not promoted:\n%s", postInline, ordinary)
+		}
+		caller := mod.NamedFunction("ordinary_caller").String()
+		if !strings.Contains(caller, "@inspect(ptr captures(none)") {
+			t.Errorf("postInline=%v: no-capture effect of returns-twice callee was lost:\n%s", postInline, caller)
+		}
+		for _, name := range []string{"direct", "callsite", "inspect"} {
 			ir := mod.NamedFunction(name).String()
 			if !strings.Contains(ir, "@alloc(") || strings.Contains(ir, "alloca ") {
 				t.Errorf("postInline=%v: %s lost heap storage across returns_twice:\n%s", postInline, name, ir)

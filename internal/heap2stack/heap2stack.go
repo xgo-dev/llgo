@@ -54,11 +54,10 @@ func (entry skippedFunction) restore() {
 	}
 }
 
-// Run preserves heap storage in oversized functions and functions that call
-// returns-twice operations, for tail-call inputs,
-// and for repeated allocations whose instances cannot be proven disjoint,
-// clears stale tail hints on memory intrinsics touching newly promoted allocas,
-// and moves new fixed slots to entry.
+// Run preserves heap storage in oversized functions, in functions containing
+// returns-twice calls, for tail-call inputs, and for repeated allocations whose
+// instances cannot be proven disjoint. It clears stale tail hints on memory
+// intrinsics touching newly promoted allocas and moves new fixed slots to entry.
 // Initialization stays at the original allocation site. No lifetime markers
 // are needed for this placement, and pre-existing allocas are left alone.
 func Run(mod llvm.Module, tm llvm.TargetMachine) error {
@@ -114,6 +113,7 @@ func run(mod llvm.Module, tm llvm.TargetMachine, onlyAllocFuncs bool) ([]llvm.Va
 	existing := make(map[llvm.Value]bool)
 	optnone := llvm.AttributeKindID("optnone")
 	allocKind := llvm.AttributeKindID("allockind")
+	returnsTwice := llvm.AttributeKindID("returns_twice")
 	var skipped []skippedFunction
 	defer func() {
 		for _, entry := range skipped {
@@ -124,13 +124,14 @@ func run(mod llvm.Module, tm llvm.TargetMachine, onlyAllocFuncs bool) ([]llvm.Va
 		if fn.FirstBasicBlock().IsNil() || !fn.GetEnumFunctionAttribute(optnone).IsNil() {
 			continue
 		}
-		if skipStackPromotion(fn) || (onlyAllocFuncs && !hasConstantAllocCall(fn, allocKind)) {
+		if exceedsAnalysisBudget(fn) || (onlyAllocFuncs && !hasConstantAllocCall(fn, allocKind)) {
 			entry := saveSkippedFunction(fn)
 			skipped = append(skipped, entry)
 			entry.skipAnalysis(mod.Context())
 			continue
 		}
 		functions = append(functions, fn)
+		preserveAllocations := callsReturnsTwice(fn, returnsTwice)
 		cycles := cyclicBlocks(fn.EntryBasicBlock())
 		tailInputs := tailCallInputs(fn)
 		for bb := fn.FirstBasicBlock(); !bb.IsNil(); bb = llvm.NextBasicBlock(bb) {
@@ -150,7 +151,7 @@ func run(mod llvm.Module, tm llvm.TargetMachine, onlyAllocFuncs bool) ([]llvm.Va
 				if !isCall(i) || i.Type().TypeKind() != llvm.PointerTypeKind {
 					continue
 				}
-				if tailInputs[i] {
+				if preserveAllocations || tailInputs[i] {
 					excluded = append(excluded, i)
 					continue
 				}
@@ -217,19 +218,12 @@ func hasConstantAllocCall(fn llvm.Value, allocKind uint) bool {
 	return false
 }
 
-func skipStackPromotion(fn llvm.Value) bool {
+func exceedsAnalysisBudget(fn llvm.Value) bool {
 	n, inserts := 0, 0
-	returnsTwice := llvm.AttributeKindID("returns_twice")
 	for bb := fn.FirstBasicBlock(); !bb.IsNil(); bb = llvm.NextBasicBlock(bb) {
 		for i := bb.FirstInstruction(); !i.IsNil(); i = llvm.NextInstruction(i) {
 			n++
 			if n > maxFunctionInstructions {
-				return true
-			}
-			// Recover may read or modify an allocation from the second return
-			// of setjmp. LLVM's ordinary CFG does not model the longjmp edge,
-			// so stack promotion can expose those accesses to unsafe DSE/SROA.
-			if isCall(i) && hasCallAttribute(i, returnsTwice) {
 				return true
 			}
 			if i.InstructionOpcode() == llvm.InsertValue {
@@ -247,6 +241,20 @@ func skipStackPromotion(fn llvm.Value) bool {
 					return true
 				}
 				depth++
+			}
+		}
+	}
+	return false
+}
+
+// callsReturnsTwice detects nonlocal continuations, where a recover path can
+// observe heap mutations across longjmp. Exclude allocation calls in this
+// function while still letting Attributor analyze its effects on callers.
+func callsReturnsTwice(fn llvm.Value, kind uint) bool {
+	for bb := fn.FirstBasicBlock(); !bb.IsNil(); bb = llvm.NextBasicBlock(bb) {
+		for i := bb.FirstInstruction(); !i.IsNil(); i = llvm.NextInstruction(i) {
+			if isCall(i) && hasCallAttribute(i, kind) {
+				return true
 			}
 		}
 	}
