@@ -105,8 +105,9 @@ func (x Float32s) Len() int { return 1 }
 func TestFixedSIMDBridgeLoopPhi(t *testing.T) {
 	_, bridge := buildCallerFrameSSAProgram(t, "simd/archsimd", `package archsimd
 type v128 struct { _ [0]func() }
+type Tag128 = v128
 type Float32x4 struct { tag v128; vals [4]float32 }
-type Float64x2 struct { tag v128; vals [2]float64 }
+type Float64x2 struct { Tag v128; Lanes [2]float64 }
 type Mask32x4 struct { tag v128; vals [4]int32 }
 func (x Float32x4) Add(y Float32x4) Float32x4
 `, "simd/internal/bridge", `package bridge
@@ -139,7 +140,7 @@ func OtherLoop(a, b Other, n int) Other {
 	for i := 0; i < n; i++ { a, b = b, a }
 	return a
 }
-type Float64x2 struct { archsimd.Float64x2; extra int32 }
+type Float64x2 struct { Tag archsimd.Tag128; Lanes [2]float64; Extra int32 }
 func MismatchLoop(a, b Float64x2, n int) Float64x2 {
 	for i := 0; i < n; i++ { a, b = b, a }
 	return a
