@@ -341,6 +341,9 @@ func (t *StructType) PublicFuncType() *FuncType {
 	if t.HasName() {
 		return (*NamedClosureType)(unsafe.Pointer(t)).PublicFunc
 	}
+	if len(t.Fields) == 0 || t.Fields[0].Typ == nil {
+		return nil
+	}
 	return t.Fields[0].Typ.FuncType()
 }
 
@@ -528,10 +531,252 @@ func (t *Type) FieldAlign() int { return int(t.FieldAlign_) }
 
 // String returns string form of type t.
 func (t *Type) String() string {
-	if t.TFlag&TFlagExtraStar != 0 {
-		return "*" + t.Str_ // TODO(xsw): misunderstand
+	if t.Str_ != "" {
+		if t.TFlag&TFlagExtraStar != 0 {
+			return "*" + t.Str_ // TODO(xsw): misunderstand
+		}
+		return t.Str_
 	}
-	return t.Str_
+	var buf [128]byte
+	w := typeStrBuf{b: buf[:0]}
+	w.writeType(t)
+	return string(w.b)
+}
+
+// MatchesString reports whether t.String() == s without heap allocation,
+// short-circuiting on the first mismatched byte.
+func (t *Type) MatchesString(s string) bool {
+	if t.Str_ != "" {
+		if t.TFlag&TFlagExtraStar != 0 {
+			return len(s) > 0 && s[0] == '*' && t.Str_ == s[1:]
+		}
+		return t.Str_ == s
+	}
+	w := typeStrBuf{target: s, matching: true}
+	w.writeType(t)
+	return !w.mismatch && w.pos == len(s)
+}
+
+type typeStrBuf struct {
+	b         []byte
+	target    string
+	pos       int
+	matching  bool
+	mismatch  bool
+	path      [16]*Type
+	pathLen   int
+	pathExtra []*Type
+}
+
+func (w *typeStrBuf) write(s string) {
+	if w.matching {
+		if w.mismatch || len(s) > len(w.target)-w.pos || w.target[w.pos:w.pos+len(s)] != s {
+			w.mismatch = true
+			return
+		}
+		w.pos += len(s)
+		return
+	}
+	w.b = append(w.b, s...)
+}
+
+func (w *typeStrBuf) pushPath(t *Type) bool {
+	for i := 0; i < w.pathLen; i++ {
+		if w.path[i] == t {
+			return false
+		}
+	}
+	for _, p := range w.pathExtra {
+		if p == t {
+			return false
+		}
+	}
+	if w.pathLen < len(w.path) {
+		w.path[w.pathLen] = t
+		w.pathLen++
+	} else {
+		w.pathExtra = append(w.pathExtra, t)
+	}
+	return true
+}
+
+func (w *typeStrBuf) popPath() {
+	if len(w.pathExtra) > 0 {
+		w.pathExtra = w.pathExtra[:len(w.pathExtra)-1]
+		return
+	}
+	if w.pathLen > 0 {
+		w.pathLen--
+	}
+}
+
+func (w *typeStrBuf) writePublic(t *Type) {
+	if t == nil || w.mismatch {
+		return
+	}
+	if t.IsClosure() && !t.HasName() {
+		if pub := t.StructType().PublicFuncType(); pub != nil {
+			t = pub.Common()
+		}
+	}
+	if pub := t.PublicFunc(); pub != nil {
+		w.writeType(pub)
+	}
+}
+
+func (w *typeStrBuf) writeType(t *Type) {
+	if t == nil || w.mismatch {
+		return
+	}
+	if t.Str_ != "" {
+		if t.TFlag&TFlagExtraStar != 0 {
+			w.write("*")
+		}
+		w.write(t.Str_)
+		return
+	}
+	if !w.pushPath(t) {
+		if w.matching {
+			w.mismatch = true
+		} else {
+			w.write("<cycle>")
+		}
+		return
+	}
+	defer w.popPath()
+	switch t.Kind() {
+	case Pointer, Slice, Array, Chan:
+		switch t.Kind() {
+		case Pointer:
+			w.write("*")
+		case Slice:
+			w.write("[]")
+		case Array:
+			at := (*ArrayType)(unsafe.Pointer(t))
+			var digits [24]byte
+			i := len(digits) - 1
+			digits[i] = ']'
+			v := at.Len
+			for {
+				i--
+				digits[i] = byte('0' + v%10)
+				v /= 10
+				if v == 0 {
+					break
+				}
+			}
+			i--
+			digits[i] = '['
+			w.write(unsafe.String(&digits[i], len(digits)-i))
+		case Chan:
+			ct := (*ChanType)(unsafe.Pointer(t))
+			s := "chan "
+			if ct.Dir == SendDir {
+				s = "chan<- "
+			} else if ct.Dir == RecvDir {
+				s = "<-chan "
+			}
+			w.write(s)
+		}
+		// PtrType, SliceType, ArrayType, and ChanType all place Elem *Type
+		// immediately after the embedded Type header (verified in synth_str_test.go).
+		w.writePublic((*PtrType)(unsafe.Pointer(t)).Elem)
+	case Map:
+		mt := (*MapType)(unsafe.Pointer(t))
+		w.write("map[")
+		w.writePublic(mt.Key)
+		w.write("]")
+		w.writePublic(mt.Elem)
+	case Func:
+		pub := t.PublicFunc()
+		if pub != t {
+			w.writeType(pub)
+			return
+		}
+		w.write("func")
+		w.writeFuncSig((*FuncType)(unsafe.Pointer(t)))
+	case Struct:
+		st := (*StructType)(unsafe.Pointer(t))
+		if t.IsClosure() && !t.HasName() {
+			if pub := st.PublicFuncType(); pub != nil {
+				w.writeType(pub.Common())
+			}
+			return
+		}
+		w.write("struct {")
+		if n := len(st.Fields); n > 0 {
+			p := unsafe.SliceData(st.Fields)
+			sep := " "
+			for i := 0; i < n && !w.mismatch; i++ {
+				w.write(sep)
+				sep = "; "
+				f := (*StructField)(unsafe.Add(unsafe.Pointer(p), uintptr(i)*unsafe.Sizeof(StructField{})))
+				if !f.Embedded() {
+					w.write(f.Name())
+					w.write(" ")
+				}
+				w.writePublic(f.Typ)
+			}
+			w.write(" ")
+		}
+		w.write("}")
+	case Interface:
+		it := (*InterfaceType)(unsafe.Pointer(t))
+		w.write("interface {")
+		if n := len(it.Methods); n > 0 {
+			p := unsafe.SliceData(it.Methods)
+			sep := " "
+			for i := 0; i < n && !w.mismatch; i++ {
+				w.write(sep)
+				sep = "; "
+				m := (*Imethod)(unsafe.Add(unsafe.Pointer(p), uintptr(i)*unsafe.Sizeof(Imethod{})))
+				w.write(m.Name_)
+				if m.Typ_ != nil {
+					if pub := m.Typ_.Common().PublicFunc(); pub != nil && pub.Kind() == Func {
+						w.writeFuncSig(pub.FuncType())
+					}
+				}
+			}
+			w.write(" ")
+		}
+		w.write("}")
+	}
+}
+
+func (w *typeStrBuf) writeTypeList(ts []*Type, variadic bool) {
+	p := unsafe.SliceData(ts)
+	for i := 0; i < len(ts) && !w.mismatch; i++ {
+		if i > 0 {
+			w.write(", ")
+		}
+		pt := *(**Type)(unsafe.Add(unsafe.Pointer(p), uintptr(i)*unsafe.Sizeof(uintptr(0))))
+		if pt == nil {
+			continue
+		}
+		if variadic && i == len(ts)-1 && pt.Kind() == Slice {
+			w.write("...")
+			w.writePublic((*SliceType)(unsafe.Pointer(pt)).Elem)
+		} else {
+			w.writePublic(pt)
+		}
+	}
+}
+
+func (w *typeStrBuf) writeFuncSig(ft *FuncType) {
+	w.write("(")
+	w.writeTypeList(ft.In(), ft.Variadic())
+	w.write(")")
+	if out := ft.Out(); len(out) > 0 {
+		if len(out) > 1 {
+			w.write(" (")
+		} else {
+			w.write(" ")
+		}
+		w.writeTypeList(out, false)
+		if len(out) > 1 {
+			w.write(")")
+		}
+	}
 }
 
 func (t *Type) Common() *Type {
