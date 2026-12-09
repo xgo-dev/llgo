@@ -204,6 +204,75 @@ func isCheapLinkedIntrinsic(fn *ssa.Function) bool {
 	return false
 }
 
+// smallCheckedLeaf recognizes short Go leaf functions whose bounds and nil
+// checks can introduce out-of-line panic calls during lowering. LLVM charges
+// those calls to the function even when the caller specializes its fast path.
+func smallCheckedLeaf(fn *ssa.Function) bool {
+	const maxOps = inlineBodyBudget / 4
+	if len(fn.Blocks) == 0 || len(fn.Blocks) > maxOps || fn.Parent() != nil || fn.Recover != nil || inlineProhibited(fn) {
+		return false
+	}
+	ops := 0
+	checked := false
+	for _, block := range fn.Blocks {
+		for _, succ := range block.Succs {
+			if succ.Dominates(block) {
+				return false
+			}
+		}
+		for _, instr := range block.Instrs {
+			switch v := instr.(type) {
+			case *ssa.DebugRef:
+				continue
+			case *ssa.Slice:
+				if _, ok := v.X.Type().Underlying().(*types.Slice); !ok {
+					return false
+				}
+				checked = checked || v.Low != nil || v.High != nil || v.Max != nil
+			case *ssa.IndexAddr:
+				if _, ok := v.X.Type().Underlying().(*types.Slice); !ok {
+					return false
+				}
+				checked = true
+			case *ssa.BinOp:
+				if !integerOrBool(v.X.Type()) {
+					return false // e.g. string concatenation or interface equality
+				}
+			case *ssa.UnOp:
+				if v.Op != token.MUL && !integerOrBool(v.X.Type()) {
+					return false // includes channel receive
+				}
+			case *ssa.Convert:
+				if !integerOrBool(v.X.Type()) || !integerOrBool(v.Type()) {
+					return false // e.g. allocating string-to-slice conversions
+				}
+			case *ssa.Field, *ssa.FieldAddr, *ssa.Store, *ssa.If, *ssa.Jump,
+				*ssa.Return, *ssa.ChangeType, *ssa.Phi:
+			case *ssa.Call:
+				bi, ok := v.Call.Value.(*ssa.Builtin)
+				if !ok || (bi.Name() != "len" && bi.Name() != "cap") {
+					return false
+				}
+				if _, ok := v.Call.Args[0].Type().Underlying().(*types.Slice); !ok {
+					return false
+				}
+			default:
+				return false
+			}
+			ops++
+			if ops > maxOps {
+				return false
+			}
+		}
+	}
+	return checked
+}
+
+func integerOrBool(t types.Type) bool {
+	b, ok := t.Underlying().(*types.Basic)
+	return ok && b.Info()&(types.IsInteger|types.IsBoolean) != 0
+}
+
 // inlineProhibited checks declaration restrictions shared by the original and
 // replacement. Body availability and cost apply only to the resolved target.
 func inlineProhibited(fn *ssa.Function) bool {

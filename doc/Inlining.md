@@ -47,6 +47,22 @@ settings. Ordinary C flags and library paths do not disable these policies.
 Other optimization levels, Thin/off LTO and explicitly selected alternate
 linkers retain their existing behavior.
 
+## Small slice helpers within a package
+
+At `-Os`, a small Go leaf function can acquire runtime calls for nil and bounds
+checks during lowering. The size inliner charges these failure paths even at a
+call site where its arguments simplify the common path. For owning definitions
+that index or reslice a slice, LLGo can attach LLVM's `inlinehint` attribute.
+LLVM still makes the decision for each call and the ordinary function entry
+remains available.
+
+The hint is limited to loop-free bodies with at most 20 non-debug Go SSA
+instructions, simple loads, stores, integer or boolean operations, and slice
+`len` or `cap`. Calls to Go functions, allocations and channel operations
+exclude a body. Explicit profiles, Full LTO, `//go:noinline`, debugger
+frames, shadow stacks and functions with protected caller or recover frames
+retain their existing policies.
+
 ## Candidate and import limits
 
 The initial frontend policy uses a budget of 80 SSA cost units per body,
