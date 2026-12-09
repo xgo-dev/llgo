@@ -566,6 +566,12 @@ func (b Builder) sliceUnchecked(t Type, base, low, high, upper Expr) Expr {
 	advanced := b.Advance(base, low)
 	zero := llvm.ConstInt(capacity.Type(), 0, false)
 	hasCapacity := llvm.CreateICmp(b.impl, llvm.IntSGT, capacity, zero)
+	if !b.Prog.disableBoundsChecks {
+		// After the bounds check, a nonempty result always has remaining capacity.
+		empty := llvm.CreateICmp(b.impl, llvm.IntEQ, length, zero)
+		valid := b.impl.CreateOr(empty, hasCapacity, "")
+		b.impl.CreateIntrinsic(b.Prog.Void().ll, llvm.LookupIntrinsicID("llvm.assume"), []llvm.Value{valid}, "")
+	}
 	base.impl = llvm.CreateSelect(b.impl, hasCapacity, advanced.impl, base.impl)
 	ret := b.unsafeSlice(base, length, capacity)
 	ret.Type = t
