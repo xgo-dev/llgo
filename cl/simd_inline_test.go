@@ -17,6 +17,7 @@ type v128 struct { _ [0]func() }
 type Float32x4 struct { tag v128; vals [4]float32 }
 func (x Float32x4) Len() int { return 4 }
 func (x Float32x4) Add(y Float32x4) Float32x4
+func Add(x,y Float32x4) Float32x4
 func (x Float32x4) Mul(y Float32x4) Float32x4
 func (x Float32x4) Sub(y Float32x4) Float32x4
 func LoadFloat32x4Array(s *[4]float32) Float32x4
@@ -28,6 +29,7 @@ func Ordinary() int { return 1 }
 `, "simd/internal/bridge", `package bridge
 import "simd/archsimd"
 type Float32x4 archsimd.Float32x4
+func Add(x,y Float32x4) Float32x4 { return Float32x4(archsimd.Add(archsimd.Float32x4(x),archsimd.Float32x4(y))) }
 func (x Float32x4) Add(y Float32x4) Float32x4 { return Float32x4(archsimd.Float32x4(x).Add(archsimd.Float32x4(y))) }
 //go:noinline
 func (x Float32x4) Mul(y Float32x4) Float32x4 { return Float32x4(archsimd.Float32x4(x).Mul(archsimd.Float32x4(y))) }
@@ -84,6 +86,7 @@ func (x Float32s) Len() int { return 1 }
 				{arch.Func("Ordinary"), false},
 				{bridge.Func("LoadAlias"), false}, {bridge.Func("LoadTail"), false}, {bridge.Func("LoadIfFull"), false},
 				{method(bridge, "Float32x4", "Add"), true},
+				{bridge.Func("Add"), false},
 				{method(bridge, "Float32x4", "Mul"), false},
 				{method(bridge, "Float32x4", "Sub"), false},
 			} {
@@ -103,9 +106,10 @@ func TestFixedSIMDBridgeLoopPhi(t *testing.T) {
 	_, bridge := buildCallerFrameSSAProgram(t, "simd/archsimd", `package archsimd
 type v128 struct { _ [0]func() }
 type Float32x4 struct { tag v128; vals [4]float32 }
+type Mask32x4 struct { tag v128; vals [4]int32 }
 func (x Float32x4) Add(y Float32x4) Float32x4
 `, "simd/internal/bridge", `package bridge
-import "simd/archsimd"
+import ("simd/archsimd"; "unsafe")
 type Float32x4 archsimd.Float32x4
 func (x Float32x4) Add(y Float32x4) Float32x4 {
 	return Float32x4(archsimd.Float32x4(x).Add(archsimd.Float32x4(y)))
@@ -123,6 +127,11 @@ func Loop(a, b Float32x4, n int, out *Float32x4) Float32x4 {
 func Branch(a, b Float32x4, choose bool) Float32x4 {
 	if choose { a = b }
 	return Keep(a)
+}
+type Mask32x4 archsimd.Mask32x4
+func MaskLoop(a,b Mask32x4, nbytes int) Mask32x4 {
+    for i:=0; i<nbytes; i+=int(unsafe.Sizeof(a)) { a,b=b,a }
+    return a
 }
 type Other Float32x4
 func OtherLoop(a, b Other, n int) Other {
@@ -143,9 +152,9 @@ func OtherLoop(a, b Other, n int) Other {
 			if err := llvm.VerifyModule(mod, llvm.ReturnStatusAction); err != nil {
 				t.Fatal(err)
 			}
-			for _, name := range []string{"Loop", "Branch", "OtherLoop"} {
+			for _, name := range []string{"Loop", "Branch", "OtherLoop", "MaskLoop"} {
 				fn := mustNamedFunction(t, mod, "simd/internal/bridge."+name)
-				got := strings.Contains(fn.String(), "phi <4 x float>")
+				got := strings.Contains(fn.String(), "phi <")
 				want := name == "Loop" && level == optlevel.O2
 				if got != want {
 					t.Errorf("%s vector PHI = %t, want %t:\n%s", name, got, want, fn.String())
