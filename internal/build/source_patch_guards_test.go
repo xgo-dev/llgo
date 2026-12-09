@@ -181,6 +181,11 @@ func memequalVarlen(a, b unsafe.Pointer) bool { return true }
 `,
 		},
 		{
+			name: "extra llgo:env on fixed-size entry",
+			asm:  string(validAsm),
+			body: strings.Replace(string(validBody), "//go:linkname memequal runtime.memequal", "//llgo:env\n//go:linkname memequal runtime.memequal", 1),
+		},
+		{
 			name: "missing one body",
 			asm:  string(validAsm),
 			body: `package bytealg
