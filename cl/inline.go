@@ -29,6 +29,7 @@ const (
 
 type inlineCost struct {
 	cost      int
+	hasLoop   bool
 	recursive bool
 	limited   bool
 	cold      bool
@@ -113,6 +114,7 @@ func analyzeInlineCost(fn *ssa.Function, costs map[*ssa.Function]inlineCost, act
 	active[fn] = true
 	defer delete(active, fn)
 	cost := 0
+	hasLoop := false
 	hasPanic := false
 	hasReturn := false
 	var globals []*ssa.Global
@@ -120,7 +122,13 @@ func analyzeInlineCost(fn *ssa.Function, costs map[*ssa.Function]inlineCost, act
 	for _, block := range fn.Blocks {
 		for _, succ := range block.Succs {
 			if succ.Dominates(block) {
-				return reject // Keep loops out of the initial import policy.
+				// Allow one natural back edge to a conditional loop header.
+				// Loop bodies always use the ordinary budget, even with PGO.
+				if hasLoop || len(succ.Succs) != 2 {
+					return reject
+				}
+				hasLoop = true
+				budget = inlineBodyBudget
 			}
 		}
 		for _, instr := range block.Instrs {
@@ -172,10 +180,10 @@ func analyzeInlineCost(fn *ssa.Function, costs map[*ssa.Function]inlineCost, act
 	if hasPanic {
 		// Importing an explicit panic loses its frame on targets without
 		// inline frame metadata. A call to a panic-only helper is still cheap.
-		result.cold = !hasReturn
+		result.cold = !hasReturn && !hasLoop
 		return result
 	}
-	result = inlineCost{cost: cost, globals: globals}
+	result = inlineCost{cost: cost, hasLoop: hasLoop, globals: globals}
 	return result
 }
 
@@ -332,8 +340,11 @@ func (p *context) forceInlineBody(fn *ssa.Function) bool {
 	if p.options.PGO == nil {
 		return staticForceInline(fn)
 	}
-	return p.inlineFacts != nil && p.options.PGO.Hot(pgoFuncName(fn)) && smallInlineFunc(fn) &&
-		p.inlineFacts.cost(fn) <= inlinePGOBudget
+	if p.inlineFacts == nil || !p.options.PGO.Hot(pgoFuncName(fn)) || !smallInlineFunc(fn) {
+		return false
+	}
+	facts := p.inlineFacts.info(fn)
+	return !facts.hasLoop && facts.cost <= inlinePGOBudget
 }
 
 // runtimeInlineFunc resolves a lowering helper from the runtime package once

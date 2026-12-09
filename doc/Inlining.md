@@ -50,9 +50,9 @@ linkers retain their existing behavior.
 ## Candidate and import limits
 
 The initial frontend policy uses a budget of 80 SSA cost units per body,
-charging a non-importable call an additional 57 units. A panic-only callee is a
-cold call and costs 1 unit, so bounds-check helpers are not rejected because of
-their panic branches. The budget is 512 for profile-hot (`-pgo`) bodies, and the
+charging a non-importable call an additional 57 units. A loop-free panic-only
+callee costs 1 unit, so bounds-check helpers can qualify despite their panic
+branches. The budget is 512 for profile-hot (`-pgo`) bodies, and the
 module budget is 4096 in that mode. A call to another
 candidate includes its body cost. These are frontend costs, not source-line or
 LLVM instruction counts, and are deliberately separate from LLVM's inliner.
@@ -63,7 +63,11 @@ the shared cache lock only covers entry lookup and publication.
 
 Without a profile, each module imports at most 1024 cost units. Discovery depth is limited to five.
 Value and pointer receiver methods use the same budget and lowering as ordinary
-functions. The policy excludes loops, recursion, synthetic method wrappers,
+functions. A function with a single back edge to a conditional loop header,
+such as a slice sum, can be imported within the ordinary 80-unit budget.
+LLVM decides whether to inline it at each call site, even with a hot profile.
+Multiple back edges (including nested loops) and unconditional loop headers
+remain ineligible. The policy also excludes recursion, synthetic method wrappers,
 generic declarations and instances, closure environments, goroutines,
 defer/recover, and functions with pragmas that depend on retaining their call
 frame. Bodies containing an explicit `panic` remain out of line to preserve
@@ -100,8 +104,8 @@ Package and receiver names are preserved, so methods on different types can
 have different weights. This policy uses function weights. It does not use
 Go's call-edge-based inlining or perform indirect-call devirtualization.
 
-An eligible hot body of at most 400 SSA instructions can use the larger
-import budget and receive
+An eligible loop-free hot body of at most 400 SSA instructions can use the
+larger import budget and receive
 `alwaysinline` on the caller's imported copy. The defining package retains
 its ordinary definition. The build cache includes the profile content digest.
 Without a profile, the existing static rules select
