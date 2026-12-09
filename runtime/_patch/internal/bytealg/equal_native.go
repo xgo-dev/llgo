@@ -7,8 +7,8 @@ import "unsafe"
 // These are real LLGo runtime bodies for the complete equality source group.
 // Other bytealg assembly remains selected and translated normally.
 
-//go:linkname equalityMemcmp C.memcmp
-func equalityMemcmp(a, b unsafe.Pointer, size uintptr) int32
+//go:linkname equalityBytes github.com/xgo-dev/llgo/runtime/internal/runtime.memequal
+func equalityBytes(a, b unsafe.Pointer, size uintptr) bool
 
 //go:linkname equalityClosureEnv llgo.closureEnv
 func equalityClosureEnv() unsafe.Pointer
@@ -18,10 +18,7 @@ func equalityTypeSize(context unsafe.Pointer) uintptr
 
 //go:linkname abigen_runtime_memequal runtime.memequal
 func abigen_runtime_memequal(a, b unsafe.Pointer, size uintptr) bool {
-	if size == 0 || a == b {
-		return true
-	}
-	return equalityMemcmp(a, b, size) == 0
+	return equalityBytes(a, b, size)
 }
 
 // This entry deliberately implements LLGo's typed environment contract. The

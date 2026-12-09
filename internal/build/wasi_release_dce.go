@@ -97,7 +97,7 @@ func (in *linkPruningInputs) collectAsmReferences(pkg *packages.Package, path st
 					continue
 				}
 				callee := inst.CalledValue()
-				if callee.IsAFunction().IsNil() && !(in.nativeFormat && isSystemRegisterAsm(callee)) {
+				if callee.IsAFunction().IsNil() && !(in.nativeFormat && isKnownNativePruningAsm(pkg.PkgPath, callee)) {
 					in.opaqueAsmPkg = pkg.PkgPath
 					return
 				}
@@ -111,8 +111,26 @@ func (in *linkPruningInputs) collectAsmReferences(pkg *packages.Package, path st
 // inline assembly. They cannot transfer control or reference a Go symbol.
 var systemRegisterAsm = regexp.MustCompile(`(?i)^[ \t]*(?:cpuid|xgetbv|mrs[ \t]+\$0,[ \t]+[a-z0-9_]+|msr[ \t]+[a-z0-9_]+,[ \t]+\$0)[ \t]*$`)
 
-func isSystemRegisterAsm(callee llvm.Value) bool {
-	return !callee.IsAInlineAsm().IsNil() && systemRegisterAsm.MatchString(callee.InlineAsmInfo().Assembly)
+func isKnownNativePruningAsm(pkgPath string, callee llvm.Value) bool {
+	if callee.IsAInlineAsm().IsNil() {
+		return false
+	}
+	assembly := callee.InlineAsmInfo().Assembly
+	if systemRegisterAsm.MatchString(assembly) {
+		return true
+	}
+	// Match only the exact single-instruction templates used by these SDK
+	// packages. Their operands are visible in IR and they name no Go symbols.
+	switch pkgPath {
+	case "internal/runtime/maps":
+		// ARM64 AESE and AESMC on the vector registers chosen by Plan9asm.
+		return assembly == ".inst 0x4e284820" || assembly == ".inst 0x4e286820"
+	case "internal/runtime/sys":
+		return assembly == "dsb #7" || assembly == "isb #15"
+	case "internal/runtime/syscall", "internal/runtime/syscall/linux":
+		return assembly == "syscall" || assembly == "svc #0"
+	}
+	return false
 }
 
 func appendModuleDeclarationRoots(roots []string, mod llvm.Module) []string {

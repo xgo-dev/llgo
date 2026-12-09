@@ -257,6 +257,84 @@ func applySourcePatchForPkg(base, current map[string][]byte, runtimeDir, goroot,
 		ensureOverlay()
 		out[filename] = []byte("// replaced by LLGo source patch\n")
 		changed = true
+	} else if (pkgPath == "internal/runtime/atomic" || pkgPath == "runtime/internal/atomic") &&
+		(buildCtx.GOARCH == "arm64" || buildCtx.GOARCH == "386") {
+		arch, entries := "ARM64", 42
+		if buildCtx.GOARCH == "386" {
+			arch, entries = "386", 42
+		} else if slices.Contains(buildCtx.ReleaseTags, "go1.24") {
+			entries = 49
+		} else if slices.Contains(buildCtx.ReleaseTags, "go1.22") {
+			entries = 48
+		}
+		if skipAll {
+			return false, nil, nil, fmt.Errorf("%s atomic owner must retain the other package Go declarations", arch)
+		}
+		filename := filepath.Join(srcDir, "atomic_"+buildCtx.GOARCH+".s")
+		assembly, err := readOverlay(filename)
+		if err != nil {
+			return false, nil, nil, fmt.Errorf("read %s atomic assembly owner: %w", arch, err)
+		}
+		reused := string(assembly) == "// replaced by LLGo source patch\n"
+		var bodies, declarations [][]byte
+		for name, source := range patchSrcs {
+			if reused && !bytes.Equal(base[filepath.Join(srcDir, "z_llgo_patch_"+name)], source.data) {
+				return false, nil, nil, fmt.Errorf("%s atomic marker lacks its exact generated owner", arch)
+			}
+			bodies = append(bodies, source.data)
+		}
+		if reused {
+			assembly, err = os.ReadFile(filename)
+			if err != nil {
+				return false, nil, nil, err
+			}
+		}
+		for _, name := range []string{"stubs.go", "atomic_" + buildCtx.GOARCH + ".go"} {
+			path := filepath.Join(srcDir, name)
+			source, err := readOverlay(path)
+			if err != nil {
+				return false, nil, nil, err
+			}
+			if reused {
+				original, err := os.ReadFile(path)
+				if err != nil {
+					return false, nil, nil, err
+				}
+				filtered, _, err := filterSourcePatchFile(original, skips)
+				if err != nil || !bytes.Equal(source, filtered) {
+					return false, nil, nil, fmt.Errorf("%s atomic generated declaration view changed: %s", arch, name)
+				}
+				source = original
+			}
+			declarations = append(declarations, source)
+		}
+		if err := validateAtomicSourcePatchOwners(assembly, declarations, bodies, arch, entries); err != nil {
+			return false, nil, nil, fmt.Errorf("%s atomic complete source owner: %w", arch, err)
+		}
+		ensureOverlay()
+		out[filename] = []byte("// replaced by LLGo source patch\n")
+		changed = true
+	} else if pkgPath == "internal/runtime/syscall/windows" && buildCtx.GOOS == "windows" {
+		if skipAll || len(patchSrcs) != 1 {
+			return false, nil, nil, fmt.Errorf("Windows syscall owner must retain the other SDK sources")
+		}
+		var patchName string
+		var patchData []byte
+		for name, src := range patchSrcs {
+			patchName, patchData = name, src.data
+		}
+		if _, ok := windowsStdCallReviewedSourcesByPatch[patchName]; !ok {
+			return false, nil, nil, fmt.Errorf("missing complete Windows syscall owner for %s", patchName)
+		}
+		view, err := windowsStdCallSourcePatchView(srcDir, srcEntries, buildCtx, readOverlay, base, patchName, patchData, skips)
+		if err != nil {
+			return false, nil, nil, fmt.Errorf("Windows syscall complete source owner: %w", err)
+		}
+		ensureOverlay()
+		for filename, source := range view {
+			out[filename] = source
+		}
+		changed = true
 	} else if pkgPath == "internal/runtime/gc/scan" && buildCtx.GOARCH == "amd64" {
 		if skipAll || len(patchSrcs) != 1 {
 			return false, nil, nil, fmt.Errorf("AMD64 gc scan owner must retain the other SDK Go sources")

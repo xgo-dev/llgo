@@ -10,16 +10,16 @@ import (
 	"strings"
 )
 
-// Equality is an explicit runtime implementation selection, not translation
-// coverage for the replaced SDK assembly. Both original public roots must be
-// present exactly once and have a real selected Go body with the matching ABI.
+var equalityTextLine = regexp.MustCompile(`^TEXT\s+([^\s(,]+)\(SB\)(?:\s*,|\s*$)`)
+
+// Verify the original public TEXT symbols and the replacement Go signatures.
+// The closure entry must also have the llgo:env directive.
 func validateEqualitySourcePatchOwners(assembly []byte, bodies [][]byte) error {
 	want := map[string]int{"runtime.memequal": 3, "runtime.memequal_varlen": 2}
 	texts := make(map[string]bool)
-	textLine := regexp.MustCompile(`^TEXT\s+([^\s(,]+)\(SB\)(?:\s*,|\s*$)`)
 	for _, line := range strings.Split(string(assembly), "\n") {
 		code := strings.TrimSpace(strings.SplitN(line, "//", 2)[0])
-		match := textLine.FindStringSubmatch(code)
+		match := equalityTextLine.FindStringSubmatch(code)
 		declarations := 0
 		for _, word := range strings.FieldsFunc(code, func(r rune) bool {
 			return r == ' ' || r == '\t' || r == ';'
