@@ -217,6 +217,7 @@ func TestSourceGoCGOFlagsSnapshotFromGOENV(t *testing.T) {
 	commands.environ = cfg.apply(commands.environ)
 	after := mustResolveSourceGo(t, commands, "")
 	after.originalExperiment = cfg.originalExperiment
+	after.originalExperiment = cfg.originalExperiment
 	if !reflect.DeepEqual(cfg, after) {
 		t.Fatalf("GOENV mutation changed pinned cgo flags:\n%+v\n%+v", cfg, after)
 	}
