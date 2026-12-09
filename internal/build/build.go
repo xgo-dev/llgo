@@ -5410,6 +5410,9 @@ func clFile(ctx *context, args []string, cFile, expFile, pkgPath string, verbose
 		if cachedObj, ok := ctx.nativeAsmObjects[cacheKey]; ok {
 			objFile, err := reuseCompiledObject(cFile, cachedObj)
 			if err == nil {
+				if printCmds {
+					fmt.Fprintf(os.Stderr, "# reusing %s for assembly %s in pkg: %s\n", cachedObj, cFile, pkgPath)
+				}
 				return objFile, nil
 			}
 		}
@@ -5463,8 +5466,8 @@ func (c *context) cleanupNativeAsmObjects() {
 }
 
 // llgoFileCompilerArgs returns the source-specific arguments shared by the
-// fingerprint preprocessor pass and the object compilation pass. Keeping this
-// in one place prevents cache keys from drifting away from compilation.
+// fingerprint and object compilation passes so native assembly reuse keys
+// match the flags that produced the object.
 func llgoFileCompilerArgs(ctx *context, args []string, source string) []string {
 	// A configured C++ driver must not change the source language or mangle C
 	// symbols. Put these defaults before explicit flags so cgo can override

@@ -19,8 +19,8 @@ func nativeAssemblyFile(path string) bool {
 	return ext == ".s" || ext == ".S"
 }
 
-// Respect the last explicit Clang language override, including flags from the
-// configured driver. This is only an IR-emission decision, not source routing.
+// Respect the last Clang language override for LLVM IR emission, object
+// fingerprinting, and object reuse. Source ownership is selected separately.
 func llgoFileIsAssembly(ctx *context, args []string, path string) bool {
 	assembly := nativeAssemblyFile(path)
 	args = ctx.compilerForSource(path).CompileArguments(args...)

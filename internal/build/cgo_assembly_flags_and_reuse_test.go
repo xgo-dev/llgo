@@ -228,7 +228,11 @@ func TestBuildReusesNativeAssemblyObject(t *testing.T) {
 
 		// Calling clFile with the identical inputs must reuse the retained .o
 		// without invoking clang a second time.
-		obj, err := clFile(ctx, inputs[0].compilerArgs, asmPath, filepath.Join(dir, "pkg.a"), "example.com/reuse", false)
+		stderr := captureStderr(t)
+		obj, err := clFile(ctx, inputs[0].compilerArgs, asmPath, filepath.Join(dir, "pkg.a"), "example.com/reuse", true)
+		if output := stderr(); !strings.Contains(output, "reusing") || !strings.Contains(output, asmPath) {
+			t.Fatalf("verbose assembly reuse = %q, missing source and reuse message", output)
+		}
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -528,6 +532,11 @@ func TestCgoAssemblyRelativeIncludeMatchesGo(t *testing.T) {
 	if _, err := exec.LookPath("clang"); err != nil {
 		t.Skip("clang not found")
 	}
+
+	cacheDir := t.TempDir()
+	oldCacheRoot := cacheRootFunc
+	cacheRootFunc = func() string { return cacheDir }
+	t.Cleanup(func() { cacheRootFunc = oldCacheRoot })
 
 	dir := t.TempDir()
 	for _, subdir := range []string{"headers", "sub/headers", "header files", "sub/header files"} {

@@ -21,10 +21,8 @@ type sourceGoConfig struct {
 	GOEXPERIMENT string
 	GOFLAGS      string
 	CGO_ENABLED  string
-	CGO_CPPFLAGS string
-	CGO_CFLAGS   string
-	CGO_CXXFLAGS string
-	CGO_LDFLAGS  string
+	GOENV        string
+	cgoFlags     []string
 	GOPATH       string
 	GOMODCACHE   string
 	GOCACHE      string
@@ -46,7 +44,7 @@ func resolveSourceGoConfig(commands commandEnv, experiment string, buildFlags ..
 	var cfg sourceGoConfig
 	cmd := commands.configure(exec.Command("go", "env", "-json",
 		"GOROOT", "GOVERSION", "GOEXPERIMENT", "GOFLAGS",
-		"CGO_ENABLED", "CGO_CPPFLAGS", "CGO_CFLAGS", "CGO_CXXFLAGS", "CGO_LDFLAGS",
+		"CGO_ENABLED", "GOENV",
 		"GOPATH", "GOMODCACHE", "GOCACHE"))
 	output, err := cmd.Output()
 	if err != nil {
@@ -64,6 +62,7 @@ func resolveSourceGoConfig(commands commandEnv, experiment string, buildFlags ..
 		return cfg, fmt.Errorf("read selected SDK version: %w", err)
 	}
 	cfg.originalExperiment = cfg.GOEXPERIMENT
+	cfg.cgoFlags = resolveCgoFlagOverrides(commands, cfg.GOENV)
 	// An empty environment value makes cmd/go consult GOENV again. A comma
 	// means the same default experiment set but pins that choice even if GOENV
 	// changes before the next subprocess starts.
@@ -121,15 +120,41 @@ func (cfg sourceGoConfig) resolvedToolchainVersion() string {
 	return cfg.GOVERSION
 }
 
+var cgoFlagNames = []string{"CGO_CPPFLAGS", "CGO_CFLAGS", "CGO_CXXFLAGS", "CGO_LDFLAGS"}
+
+func resolveCgoFlagOverrides(commands commandEnv, goenv string) []string {
+	// cmd/go fills in -O2 -g even with no user configuration. Apply only
+	// explicit flags so LLGo's compile profiles supply the default settings.
+	saved := make(map[string]string, len(cgoFlagNames))
+	if goenv != "" && goenv != "off" {
+		// cmd/go ignores missing or unreadable GOENV files. Use the same
+		// line format and precedence, including the last duplicate key.
+		if content, err := os.ReadFile(resolvePath(commands.dir, goenv)); err == nil {
+			for line := range strings.SplitSeq(string(content), "\n") {
+				if key, value, ok := strings.Cut(line, "="); ok && slices.Contains(cgoFlagNames, key) {
+					saved[key] = value
+				}
+			}
+		}
+	}
+	var flags []string
+	for _, key := range cgoFlagNames {
+		value := commands.lookup(key)
+		if value == "" {
+			value = saved[key]
+		}
+		if value != "" {
+			flags = append(flags, key+"="+value)
+		}
+	}
+	return flags
+}
+
 func (cfg sourceGoConfig) apply(environ []string) []string {
 	environ = withEnv(withResolvedGoToolchain(environ, cfg.resolvedToolchainVersion()),
 		"GOROOT="+cfg.GOROOT,
 		"GOEXPERIMENT="+cfg.GOEXPERIMENT,
 		"CGO_ENABLED="+cfg.CGO_ENABLED,
-		"CGO_CPPFLAGS="+cfg.CGO_CPPFLAGS,
-		"CGO_CFLAGS="+cfg.CGO_CFLAGS,
-		"CGO_CXXFLAGS="+cfg.CGO_CXXFLAGS,
-		"CGO_LDFLAGS="+cfg.CGO_LDFLAGS,
 	)
 	for _, setting := range []struct{ key, value string }{
 		{"GOPATH", cfg.GOPATH}, {"GOMODCACHE", cfg.GOMODCACHE}, {"GOCACHE", cfg.GOCACHE},
@@ -138,5 +163,5 @@ func (cfg sourceGoConfig) apply(environ []string) []string {
 			environ = withEnv(environ, setting.key+"="+setting.value)
 		}
 	}
-	return environ
+	return withEnv(environ, cfg.cgoFlags...)
 }

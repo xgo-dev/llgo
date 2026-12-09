@@ -385,7 +385,7 @@ func digestLLGoFileInputs(ctx *context, inputs []llgoFileInput, overlay map[stri
 			path:         input.path,
 			compilerArgs: strings.Join(compilerArgs, "\x00"),
 		}
-		objectFingerprint := nativeAssemblyFile(input.path) || llgoFileIsAssembly(ctx, compilerArgs, input.path)
+		objectFingerprint := llgoFileIsAssembly(ctx, compilerArgs, input.path)
 		contentHash, ok := ctx.llgoFileHashCache[cacheKey]
 		if !ok {
 			if objectFingerprint {
