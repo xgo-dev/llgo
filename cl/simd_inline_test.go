@@ -25,6 +25,14 @@ import "simd/archsimd"
 type Float32x4 archsimd.Float32x4
 func (x Float32x4) Len() int { return archsimd.Float32x4(x).Len() }
 func LoadFloat32x4(s []float32) Float32x4 { return Float32x4(archsimd.LoadFloat32x4(s)) }
+// These are not direct same-name forwarders: each one changes which
+// operation is called, the argument passed to it, or when it runs.
+func LoadAlias(s []float32) Float32x4 { return Float32x4(archsimd.LoadFloat32x4(s)) }
+func LoadTail(s []float32) Float32x4 { return Float32x4(archsimd.LoadFloat32x4(s[1:])) }
+func LoadIfFull(s []float32) Float32x4 {
+    if len(s) >= 4 { return Float32x4(archsimd.LoadFloat32x4(s)) }
+    return Float32x4{}
+}
 type Float32s [1]float32
 func (x Float32s) Len() int { return 1 }
 `)
@@ -48,6 +56,7 @@ func (x Float32s) Len() int { return 1 }
 				{method(bridge, "Float32x4"), true}, {bridge.Func("LoadFloat32x4"), true},
 				{method(arch, "Float64x2"), false}, {method(bridge, "Float32s"), false},
 				{arch.Func("Ordinary"), false},
+				{bridge.Func("LoadAlias"), false}, {bridge.Func("LoadTail"), false}, {bridge.Func("LoadIfFull"), false},
 			} {
 				ctx.importInlineBody(test.fn)
 				if got, want := ctx.inlineImports[test.fn] != 0, test.fixed && level == optlevel.O2; got != want {
