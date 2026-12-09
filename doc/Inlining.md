@@ -15,9 +15,15 @@ No new directive is introduced. `//go:noinline` prevents import and marks both
 the defining function and importing declarations with LLVM `noinline`, including
 when LTO later makes the definition visible. Functions and methods remain
 defined in their original package for function values and calls that LLVM does
-not inline. Importing a body does not force inlining; LLVM applies its normal
-optimization-level, target and call-site cost policy.
+not inline. Importing a body does not force inlining by default: LLVM applies
+its normal optimization-level, target and call-site cost policy.
 Cross-package inlining therefore does not require LTO.
+
+Selected runtime helpers and profile-hot functions can carry LLVM
+`alwaysinline` on the caller's imported copy, including with `-Os` and `-Oz`.
+Imports are disabled at `-O0`, with debugger frames or shadow stacks, and for
+declaration-only compilation. Functions that require a frame for `recover` or
+stack inspection, and functions marked `//go:noinline`, remain out of line.
 
 With Full LTO, the frontend skips optimization-body imports and leaves
 cross-package inlining to the final linker, which sees the defining packages'
@@ -44,7 +50,10 @@ linkers retain their existing behavior.
 ## Candidate and import limits
 
 The initial frontend policy uses a budget of 80 SSA cost units per body,
-charging a non-importable call an additional 57 units. A call to another
+charging a non-importable call an additional 57 units. A panic-only callee is a
+cold call and costs 1 unit, so bounds-check helpers are not rejected because of
+their panic branches. The budget is 512 for profile-hot (`-pgo`) bodies, and the
+module budget is 4096 in that mode. A call to another
 candidate includes its body cost. These are frontend costs, not source-line or
 LLVM instruction counts, and are deliberately separate from LLVM's inliner.
 Each candidate's decision is cached once per compilation. Nested depth and
@@ -52,12 +61,14 @@ cycle analysis remains local to that candidate, so cache warmup order does not
 change import decisions. Different candidates can be analyzed concurrently;
 the shared cache lock only covers entry lookup and publication.
 
-Each module imports at most 1024 cost units, with a discovery depth of five.
+Without a profile, each module imports at most 1024 cost units. Discovery depth is limited to five.
 Value and pointer receiver methods use the same budget and lowering as ordinary
 functions. The policy excludes loops, recursion, synthetic method wrappers,
 generic declarations and instances, closure environments, goroutines,
 defer/recover, and functions with pragmas that depend on retaining their call
-frame. Functions that need runtime caller frames or access package-owned
+frame. Bodies containing an explicit `panic` remain out of line to preserve
+their frame in tracebacks. Calls to panic-only helpers can still be cheap.
+Functions that need runtime caller frames or access package-owned
 locality storage are also excluded. Missing bodies remain ordinary calls.
 Declaration-only packages (`LLGoPackage = "decl"`) are excluded even when their
 source contains a body: the build driver does not emit that body, and the real
@@ -72,6 +83,30 @@ Methods are resolved among the receiver's declared methods in the replacement
 SSA package and must also match the mapped receiver type, including pointer
 versus value receivers. Missing or incompatible replacement methods remain
 ordinary calls; their original bodies are never used as a fallback.
+
+## Profile-guided hot inlining
+
+`-pgo=<path>` loads a pprof CPU profile. Relative paths resolve against the
+invocation directory (after `-C`). With `-pgo=auto`, LLGo looks for
+`default.pgo` in that directory. A missing automatic profile or an empty
+profile leaves PGO disabled. PGO is off when the flag is omitted or set to
+`off`. Go's default is `auto`, with discovery per main package.
+
+Both raw protobuf and gzip-compressed profiles are supported. The encoded
+and decompressed inputs are each limited to 256 MiB. The first declared
+`samples/count` or `cpu/nanoseconds` column supplies the weight. A function
+is hot when its leaf samples account for at least 1% of the total weight.
+Package and receiver names are preserved, so methods on different types can
+have different weights. This policy uses function weights. It does not use
+Go's call-edge-based inlining or perform indirect-call devirtualization.
+
+An eligible hot body of at most 400 SSA instructions can use the larger
+import budget and receive
+`alwaysinline` on the caller's imported copy. The defining package retains
+its ordinary definition. The build cache includes the profile content digest.
+Without a profile, the existing static rules select
+`NewSlice2`, `NewSlice3Bounds`, `newSliceUnchecked`, and
+`bytes.(*Buffer).tryGrowByReslice` when eligible.
 
 ## LLVM representation
 

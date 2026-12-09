@@ -37,6 +37,7 @@ import (
 	"github.com/xgo-dev/llgo/internal/goembed"
 	"github.com/xgo-dev/llgo/internal/goescape"
 	"github.com/xgo-dev/llgo/internal/optlevel"
+	"github.com/xgo-dev/llgo/internal/pgo"
 	"github.com/xgo-dev/llgo/internal/typepatch"
 	"golang.org/x/tools/go/ssa"
 
@@ -96,6 +97,9 @@ type Options struct {
 	// DebuggerFrames retains logical stacks for every eligible function in
 	// opt-in Wasm debugger builds, including parked goroutines.
 	DebuggerFrames bool
+	// PGO supplies profile-guided hotness for inline-body imports and
+	// alwaysinline hints.
+	PGO *pgo.Profile
 	// DisableInlineBodyImports leaves cross-package inlining to the linker.
 	DisableInlineBodyImports bool
 	// PreloadedSyntax means all Program-side source metadata was collected
@@ -223,19 +227,22 @@ type context struct {
 	inlineChecked        map[*ssa.Function]bool
 	inlineImports        map[*ssa.Function]int
 	inlineCost           int
-	debugDIVars          map[*types.Var]llssa.DIVar
-	debugAllocVars       map[*ssa.Alloc]*types.Var
-	debugAllocObjects    map[*types.Var]bool
-	debugStableParams    map[*types.Var]debugStableParam
-	runtimeCallerFuncs   map[*ssa.Function]bool
-	panicSiteFuncs       map[*ssa.Function]bool
-	gcRoots              map[ssa.Value][]llssa.Expr
-	gcClosureRoot        llssa.Expr
-	safepointEntry       bool
-	safepoints           map[ssa.Instruction]struct{}
-	pcLineSeq            uint64
-	pcLineIDs            map[pcLinePosition]uint64
-	panicSitePos         token.Pos
+
+	runtimeInlinePkg   *ssa.Package
+	runtimeInlineFns   map[string]*ssa.Function
+	debugDIVars        map[*types.Var]llssa.DIVar
+	debugAllocVars     map[*ssa.Alloc]*types.Var
+	debugAllocObjects  map[*types.Var]bool
+	debugStableParams  map[*types.Var]debugStableParam
+	runtimeCallerFuncs map[*ssa.Function]bool
+	panicSiteFuncs     map[*ssa.Function]bool
+	gcRoots            map[ssa.Value][]llssa.Expr
+	gcClosureRoot      llssa.Expr
+	safepointEntry     bool
+	safepoints         map[ssa.Instruction]struct{}
+	pcLineSeq          uint64
+	pcLineIDs          map[pcLinePosition]uint64
+	panicSitePos       token.Pos
 	// The runtime PC-line table stores file and line, but not column. Keep the
 	// last emitted position within one SSA basic block so repeated checks for a
 	// single source line can share an anchor.
@@ -997,6 +1004,9 @@ func (p *context) compileFuncDecl(pkg llssa.Package, f *ssa.Function) (llssa.Fun
 			dbgGoSSADump(f)
 			dbgInstrln("==> FuncBody", name)
 			b := fn.NewBuilder()
+			if p.inlineBodiesEnabled() {
+				b.InlineCallHook = p.tryImportRuntimeInlineBody
+			}
 			if dbgEnabled {
 				pos := p.goProg.Fset.Position(f.Pos())
 				bodyPos := p.getFuncBodyPos(f)
@@ -1051,6 +1061,13 @@ func (p *context) compileFuncDecl(pkg llssa.Package, f *ssa.Function) (llssa.Fun
 			}
 			p.panicSitePos = token.NoPos
 			b.EndBuild()
+			// Keep the defining package's function, including Full LTO builds,
+			// under LLVM's ordinary inlining policy.
+			if p.inlineImports[f] != 0 && !disableInline && !noInlineDirective &&
+				!runtimeStackNoInline && !pcLineNoInline && !usesRecover &&
+				!p.runtimeCallerFuncs[f] && p.forceInlineBody(f) {
+				fn.Inline(llssa.AlwaysInline)
+			}
 		})
 	}
 	return fn, nil, goFunc
