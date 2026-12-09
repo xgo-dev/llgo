@@ -9,6 +9,7 @@ import (
 
 	"github.com/xgo-dev/llgo/internal/directive"
 	"github.com/xgo-dev/llgo/internal/locality"
+	"github.com/xgo-dev/llgo/internal/optlevel"
 	llssa "github.com/xgo-dev/llgo/ssa"
 	"github.com/xgo-dev/llvm"
 	"golang.org/x/tools/go/ssa"
@@ -400,12 +401,15 @@ func (p *context) importInlineBody(original *ssa.Function) {
 	if p.options.PGO != nil {
 		moduleBudget = inlinePGOModuleBudget
 	}
-	if !p.inlineBodiesEnabled() ||
-		p.inlineCost >= moduleBudget || original.Pkg == nil || original.Pkg == p.goPkg ||
-		llssa.PathOf(original.Pkg.Pkg) == p.pkg.Path() {
+	if !p.inlineBodiesEnabled() || original.Pkg == nil ||
+		original.Pkg == p.goPkg || llssa.PathOf(original.Pkg.Pkg) == p.pkg.Path() || p.inlineChecked[original] {
 		return
 	}
-	if p.inlineChecked[original] {
+	// Once the ordinary budget is spent, only the SIMD packages can still
+	// supply priority imports. Skip target resolution for unrelated calls.
+	level := p.prog.Target().OptLevel
+	speed := level == optlevel.O2 || level == optlevel.O3
+	if p.inlineCost >= moduleBudget && (!speed || !strings.HasPrefix(original.Pkg.Pkg.Path(), "simd/")) {
 		return
 	}
 	if p.inlineChecked == nil {
@@ -426,7 +430,13 @@ func (p *context) importInlineBody(original *ssa.Function) {
 	if budget > inlineBodyBudget && !smallInlineFunc(fn) {
 		budget = inlineBodyBudget
 	}
-	if cost > budget || p.inlineCost+cost > moduleBudget ||
+	moduleCost := cost
+	// At O2/O3, fixed-width Len and full Load bodies use only the individual
+	// function budget. Classify the body selected by patch resolution.
+	if speed && prioritySIMDInline(fn) {
+		moduleCost = 0
+	}
+	if cost > budget || p.inlineCost+moduleCost > moduleBudget ||
 		p.callerTracking != nil && runtimeCallerFuncSet(p.callerTracking, fn.Pkg)[fn] ||
 		needsRuntimeStackNoInline(fn.Pkg.Pkg, fn) || p.functionUsesRecover(fn) {
 		return
@@ -465,7 +475,7 @@ func (p *context) importInlineBody(original *ssa.Function) {
 		return
 	}
 	p.inlineImports[fn] = depth
-	p.inlineCost += cost
+	p.inlineCost += moduleCost
 	// Queue declaration/body construction between function lowerings: lowering
 	// an imported body recursively would overwrite the current builder's state.
 	p.inits = append(p.inits, func() {
