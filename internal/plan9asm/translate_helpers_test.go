@@ -13,6 +13,7 @@ import (
 	"testing"
 
 	llpackages "github.com/xgo-dev/llgo/internal/packages"
+	"github.com/xgo-dev/llvm"
 	extplan9asm "github.com/xgo-dev/plan9asm"
 )
 
@@ -160,23 +161,32 @@ func Round(value float64) int64
 	FMOVVP F0, ret+8(FP)
 	RET
 `)
+	// Software lowering cannot inherit a hardware control word. Initialize it
+	// before loading F0: FINIT after FMOVD would also clear that live x87 stack.
+	initializedAsm := []byte(strings.Replace(string(asm), "\tFMOVD", "\tFINIT\n\tFMOVD", 1))
 
 	tests := []struct {
 		name       string
 		mode       extplan9asm.X87Mode
+		source     []byte
 		want       string
 		unwanted   string
 		wantErrSub string
 	}{
-		{name: "default hardware", mode: extplan9asm.X87Auto, want: `asm sideeffect "fldl $1; frndint; fstpl $0"`, unwanted: "call double @llvm.floor.f64"},
-		{name: "software fallback", mode: extplan9asm.X87Software, want: "call double @llvm.floor.f64", unwanted: "frndint"},
-		{name: "invalid", mode: extplan9asm.X87Mode(255), wantErrSub: "invalid x87 mode"},
+		{name: "default hardware", mode: extplan9asm.X87Auto, source: asm, want: `asm sideeffect "fldt $3; frndint; fnstsw $2; fstpt $0"`, unwanted: "call i64 @llvm.ctlz.i64"},
+		{name: "software initialized control word", mode: extplan9asm.X87Software, source: initializedAsm, want: "call i64 @llvm.ctlz.i64", unwanted: "asm sideeffect"},
+		{name: "software missing control word", mode: extplan9asm.X87Software, source: asm, wantErrSub: "instruction probe needs function context: result initialization"},
+		{name: "invalid", mode: extplan9asm.X87Mode(255), source: asm, wantErrSub: "invalid x87 mode"},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			tr, err := TranslateSourceModuleForPkgWithOptions(pkg, "round_386.s", asm, "windows", "386", TranslateOptions{X87Mode: test.mode})
+			tr, err := TranslateSourceModuleForPkgWithOptions(pkg, "round_386.s", test.source, "windows", "386", TranslateOptions{X87Mode: test.mode})
 			if test.wantErrSub != "" {
-				if err == nil || !strings.Contains(err.Error(), test.wantErrSub) {
+				if err == nil {
+					tr.Module.Dispose()
+					t.Fatalf("expected rejection containing %q", test.wantErrSub)
+				}
+				if !strings.Contains(err.Error(), test.wantErrSub) {
 					t.Fatalf("error = %v, want containing %q", err, test.wantErrSub)
 				}
 				return
@@ -185,6 +195,9 @@ func Round(value float64) int64
 				t.Fatal(err)
 			}
 			defer tr.Module.Dispose()
+			if err := llvm.VerifyModule(tr.Module, llvm.ReturnStatusAction); err != nil {
+				t.Fatalf("invalid x87 module: %v", err)
+			}
 			ir := tr.Module.String()
 			if !strings.Contains(ir, test.want) {
 				t.Fatalf("IR missing %q:\n%s", test.want, ir)

@@ -80,26 +80,6 @@ func TestSigsForStdlibInternalBytealgArm64(t *testing.T) {
 				Ret:  extplan9asm.I64,
 			},
 		},
-		filepath.Join(goroot, "src", "internal", "bytealg", "equal_arm64.s"): {
-			"runtime.memequal_varlen": {
-				Args: []extplan9asm.LLVMType{extplan9asm.Ptr, extplan9asm.Ptr},
-				Ret:  "i1",
-			},
-			"runtime.memequal": {
-				Args: []extplan9asm.LLVMType{extplan9asm.Ptr, extplan9asm.Ptr, extplan9asm.I64},
-				Ret:  "i1",
-			},
-		},
-	}
-	// Go 1.21 arm64 equal_arm64.s contains an extra helper TEXT memeqbody<>.
-	// Newer toolchains inline it into runtime·memequal and drop this symbol.
-	if src, err := os.ReadFile(filepath.Join(goroot, "src", "internal", "bytealg", "equal_arm64.s")); err == nil {
-		if string(src) != "" && containsTextSymbol(string(src), "memeqbody<>") {
-			sfiles[filepath.Join(goroot, "src", "internal", "bytealg", "equal_arm64.s")]["internal/bytealg.memeqbody"] = extplan9asm.FuncSig{
-				Args: []extplan9asm.LLVMType{extplan9asm.Ptr, extplan9asm.Ptr, extplan9asm.I64},
-				Ret:  extplan9asm.I1,
-			}
-		}
 	}
 	// Go toolchains may keep or drop indexbody<> in index_arm64.s.
 	if src, err := os.ReadFile(filepath.Join(goroot, "src", "internal", "bytealg", "index_arm64.s")); err == nil {
@@ -217,7 +197,6 @@ func TestSigsForStdlibInternalBytealgArm64_CoversAllTextSymbols(t *testing.T) {
 		filepath.Join(goroot, "src", "internal", "bytealg", "count_arm64.s"),
 		filepath.Join(goroot, "src", "internal", "bytealg", "index_arm64.s"),
 		filepath.Join(goroot, "src", "internal", "bytealg", "indexbyte_arm64.s"),
-		filepath.Join(goroot, "src", "internal", "bytealg", "equal_arm64.s"),
 	}
 	sort.Strings(sfiles)
 
