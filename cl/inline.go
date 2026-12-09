@@ -114,7 +114,7 @@ func analyzeInlineCost(fn *ssa.Function, costs map[*ssa.Function]inlineCost, act
 	active[fn] = true
 	defer delete(active, fn)
 	cost := 0
-	hasLoop := false
+	var loopHeader *ssa.BasicBlock
 	hasPanic := false
 	hasReturn := false
 	var globals []*ssa.Global
@@ -122,12 +122,11 @@ func analyzeInlineCost(fn *ssa.Function, costs map[*ssa.Function]inlineCost, act
 	for _, block := range fn.Blocks {
 		for _, succ := range block.Succs {
 			if succ.Dominates(block) {
-				// Allow one natural back edge to a conditional loop header.
-				// Loop bodies always use the ordinary budget, even with PGO.
-				if hasLoop || len(succ.Succs) != 2 {
+				// A continue can add another back edge to the same loop header.
+				if len(succ.Succs) != 2 || (loopHeader != nil && loopHeader != succ) {
 					return reject
 				}
-				hasLoop = true
+				loopHeader = succ
 				budget = inlineBodyBudget
 			}
 		}
@@ -177,13 +176,14 @@ func analyzeInlineCost(fn *ssa.Function, costs map[*ssa.Function]inlineCost, act
 			}
 		}
 	}
+	result.hasLoop = loopHeader != nil
 	if hasPanic {
-		// Importing an explicit panic loses its frame on targets without
-		// inline frame metadata. A call to a panic-only helper is still cheap.
-		result.cold = !hasReturn && !hasLoop
+		// Preserve the panic frame. Only discount loop-free panic-only helpers,
+		// since a loop can do unbounded work before reaching the panic.
+		result.cold = !hasReturn && !result.hasLoop
 		return result
 	}
-	result = inlineCost{cost: cost, hasLoop: hasLoop, globals: globals}
+	result.cost, result.globals = cost, globals
 	return result
 }
 
