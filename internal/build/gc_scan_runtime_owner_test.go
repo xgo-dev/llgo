@@ -156,9 +156,13 @@ func TestGCScanRuntimeAMD64SourceOwnerBoundaries(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			assemblyLanguageTestWrite(t, fixture, name, string(source))
+			if err := os.WriteFile(filepath.Join(fixture, name), source, 0o600); err != nil {
+				t.Fatal(err)
+			}
 		}
-		assemblyLanguageTestWrite(t, fixture, "new_amd64.s", "TEXT ·NewEntry(SB),$0-0\nRET\n")
+		if err := os.WriteFile(filepath.Join(fixture, "new_amd64.s"), []byte("TEXT ·NewEntry(SB),$0-0\nRET\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
 		if _, _, _, err := applySourcePatchForPkg(nil, nil, runtimeDir, goroot, gcScanRuntimePackage, ctx); err == nil {
 			t.Fatal("accepted a new assembly owner outside the complete reviewed group")
 		}
