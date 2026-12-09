@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/google/pprof/profile"
+	"github.com/xgo-dev/llgo/cl/blocks"
 	"github.com/xgo-dev/llgo/internal/optlevel"
 	"github.com/xgo-dev/llgo/internal/pgo"
 	llssa "github.com/xgo-dev/llgo/ssa"
@@ -547,6 +548,19 @@ func TestCrossPackageInlineModuleBudget(t *testing.T) {
 	}
 }
 
+// Both A and B are reachable directly from the entry, so neither dominates the other.
+const twoEntrySliceLoopSrc = `
+func TwoEntryLoop(s []byte, i int, alternate bool) byte {
+	if alternate { goto B }
+A:
+	if i == 0 { return s[0] }
+	i--
+B:
+	if i > 0 { goto A }
+	return s[i]
+}
+`
+
 // TestSmallCheckedLeaf covers the Go SSA shapes eligible for an inline hint.
 func TestSmallCheckedLeaf(t *testing.T) {
 	// IndexAddr, load and return use three instructions. Each addition uses one.
@@ -572,7 +586,7 @@ func WithLoop(s []byte) byte {
 }
 func AtLimit(s []byte, i int) byte { return ` + atLimit + ` }
 func OverLimit(s []byte, i int) byte { return ` + atLimit + ` + 1 }
-`
+` + twoEntrySliceLoopSrc
 	pkg, _, _ := buildGoSSAPkg(t, src)
 	for _, tc := range []struct {
 		name string
@@ -580,11 +594,12 @@ func OverLimit(s []byte, i int) byte { return ` + atLimit + ` + 1 }
 	}{
 		{"At", true}, {"Head", true}, {"ArrayAt", false}, {"Plain", false}, {"Keep", false},
 		{"Receive", false}, {"CopyString", false}, {"Concat", false}, {"MapLen", false}, {"Full", false},
-		{"WithCall", false}, {"WithAppend", false}, {"WithLoop", false},
+		{"WithCall", false}, {"WithAppend", false}, {"WithLoop", false}, {"TwoEntryLoop", false},
 		{"AtLimit", true}, {"OverLimit", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := smallCheckedLeaf(pkg.Func(tc.name)); got != tc.want {
+			fn := pkg.Func(tc.name)
+			if got := smallCheckedLeaf(fn, blocks.Infos(fn.Blocks)); got != tc.want {
 				t.Errorf("smallCheckedLeaf(%s) = %v, want %v", tc.name, got, tc.want)
 			}
 		})
@@ -602,7 +617,7 @@ func Reserve(c *Cursor, n int) (int, bool) {
 //go:noinline
 func Keep(s []uint32, i int) uint32 { return s[i] }
 func Step(c *Cursor) bool { _, ok := Reserve(c, 1); return ok }
-`
+` + twoEntrySliceLoopSrc
 	pkg, _, files := buildGoSSAPkg(t, src)
 	for _, tc := range []struct {
 		name    string
@@ -636,6 +651,10 @@ func Step(c *Cursor) bool { _, ok := Reserve(c, 1); return ok }
 			if keep.GetEnumFunctionAttribute(llvm.AttributeKindID("noinline")).IsNil() ||
 				!keep.GetEnumFunctionAttribute(llvm.AttributeKindID("inlinehint")).IsNil() {
 				t.Fatalf("conflicting or missing attributes on go:noinline function:\n%s", keep)
+			}
+			loop := mustNamedFunction(t, mod, "wire.TwoEntryLoop")
+			if !loop.GetEnumFunctionAttribute(llvm.AttributeKindID("inlinehint")).IsNil() {
+				t.Fatal("two-entry loop received an inline hint")
 			}
 			if tc.want {
 				if before := mustNamedFunction(t, mod, "wire.Step").String(); !strings.Contains(before, "@wire.Reserve(") {

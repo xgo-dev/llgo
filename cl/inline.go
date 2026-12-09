@@ -7,6 +7,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/xgo-dev/llgo/cl/blocks"
 	"github.com/xgo-dev/llgo/internal/directive"
 	"github.com/xgo-dev/llgo/internal/locality"
 	llssa "github.com/xgo-dev/llgo/ssa"
@@ -210,17 +211,15 @@ const smallCheckedLeafMaxOps = 20
 // smallCheckedLeaf recognizes short Go leaf functions whose bounds and nil
 // checks can introduce out-of-line panic calls during lowering. LLVM charges
 // those calls to the function even when the caller specializes its fast path.
-func smallCheckedLeaf(fn *ssa.Function) bool {
+func smallCheckedLeaf(fn *ssa.Function, blkInfos []blocks.Info) bool {
 	if len(fn.Blocks) == 0 || len(fn.Blocks) > smallCheckedLeafMaxOps || fn.Parent() != nil || fn.Recover != nil || inlineProhibited(fn) {
 		return false
 	}
 	ops := 0
 	checked := false
 	for _, block := range fn.Blocks {
-		for _, succ := range block.Succs {
-			if succ.Dominates(block) {
-				return false
-			}
+		if blkInfos[block.Index].Kind == llssa.DeferInLoop {
+			return false
 		}
 		for _, instr := range block.Instrs {
 			switch v := instr.(type) {
