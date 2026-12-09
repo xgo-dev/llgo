@@ -19,7 +19,7 @@ func TestReflectNamedFuncReverseConcurrentPublication(t *testing.T) {
 	for round := 0; round < 20; round++ {
 		ft := &abi.FuncType{Type: abi.Type{
 			Kind_: uint8(abi.Func), TFlag: abi.TFlagNamed,
-			Str_: "gotest.reverseCacheFunc", Size_: 2 * unsafe.Sizeof(uintptr(0)),
+			Str_: abi.NewName("gotest.reverseCacheFunc"), Size_: 2 * unsafe.Sizeof(uintptr(0)),
 		}}
 		const workers = 32
 		start := make(chan struct{})

@@ -55,8 +55,8 @@ type Type struct {
 	// If the KindGCProg bit is set in kind, GCData is a GC program.
 	// Otherwise it is a ptrmask bitmap. See mbitmap.go for details.
 	GCData     *byte
-	Str_       string // string form
-	PtrToThis_ *Type  // type for pointer to this type, may be nil
+	Str_       *byte // encoded string form
+	PtrToThis_ *Type // type for pointer to this type, may be nil
 }
 
 // A Kind represents the specific kind of type that a Type represents.
@@ -319,8 +319,13 @@ type StructField struct {
 
 type StructType struct {
 	Type
-	PkgPath_ string
+	PkgPath_ *byte
 	Fields   []StructField
+}
+
+// PkgPath returns the struct's package path, or empty if none.
+func (t *StructType) PkgPath() string {
+	return DecodeName(t.PkgPath_)
 }
 
 // NamedClosureType is the storage descriptor for a defined Go function type.
@@ -354,34 +359,44 @@ func (t *FuncType) PhysicalClosure() *StructType {
 
 type InterfaceType struct {
 	Type
-	PkgPath_ string    // import path
+	PkgPath_ *byte     // encoded import path
 	Methods  []Imethod // sorted by hash
+}
+
+// PkgPath returns the interface's package path, or empty if none.
+func (t *InterfaceType) PkgPath() string {
+	return DecodeName(t.PkgPath_)
 }
 
 type Text = unsafe.Pointer // TODO(xsw): to be confirmed
 
 // Method on non-interface type
 type Method struct {
-	Name_ string    // name of method
+	Name_ *byte     // encoded name of method
 	Mtyp_ *FuncType // method type (without receiver)
 	Ifn_  Text      // fn used in interface call (one-word receiver)
 	Tfn_  Text      // fn used for normal method call
 }
 
+// FullName returns the raw qualified or exported method name.
+func (p *Method) FullName() string {
+	return DecodeName(p.Name_)
+}
+
 // Exported reports whether the method is exported.
 func (p *Method) Exported() bool {
-	return lastDot(p.Name_) == -1
+	return lastDot(p.FullName()) == -1
 }
 
 // Name returns the tag string for method.
 func (p *Method) Name() string {
-	_, name := splitName(p.Name_)
+	_, name := splitName(p.FullName())
 	return name
 }
 
 // PkgPath returns the pkgpath string for method, or empty if there is none.
 func (p *Method) PkgPath() string {
-	pkg, _ := splitName(p.Name_)
+	pkg, _ := splitName(p.FullName())
 	return pkg
 }
 
@@ -390,10 +405,15 @@ func (p *Method) PkgPath() string {
 // Using a pointer to this struct reduces the overall size required
 // to describe a non-defined type with no methods.
 type UncommonType struct {
-	PkgPath_ string // import path; empty for built-in types like int, string
+	PkgPath_ *byte  // encoded import path; nil for built-in types like int, string
 	Mcount   uint16 // number of methods
 	Xcount   uint16 // number of exported methods
 	Moff     uint32 // offset from this uncommontype to [mcount]Method
+}
+
+// PkgPath returns the import path for t, or empty for built-in types.
+func (t *UncommonType) PkgPath() string {
+	return DecodeName(t.PkgPath_)
 }
 
 // Method returns a pointer into t's method table without copying it.
@@ -439,24 +459,29 @@ func (t *UncommonType) ExportedMethods() []Method {
 
 // Imethod represents a method on an interface type
 type Imethod struct {
-	Name_ string    // name of method
+	Name_ *byte     // encoded name of method
 	Typ_  *FuncType // .(*FuncType) underneath
+}
+
+// FullName returns the raw qualified or exported interface method name.
+func (p *Imethod) FullName() string {
+	return DecodeName(p.Name_)
 }
 
 // Exported reports whether the imethod is exported.
 func (p *Imethod) Exported() bool {
-	return lastDot(p.Name_) == -1
+	return lastDot(p.FullName()) == -1
 }
 
 // Name returns the tag string for imethod.
 func (p *Imethod) Name() string {
-	_, name := splitName(p.Name_)
+	_, name := splitName(p.FullName())
 	return name
 }
 
 // PkgPath returns the pkgpath string for imethod, or empty if there is none.
 func (p *Imethod) PkgPath() string {
-	pkg, _ := splitName(p.Name_)
+	pkg, _ := splitName(p.FullName())
 	return pkg
 }
 
@@ -526,12 +551,18 @@ func (t *Type) Align() int { return int(t.Align_) }
 
 func (t *Type) FieldAlign() int { return int(t.FieldAlign_) }
 
+// RawStr returns the decoded raw Str_ field without the TFlagExtraStar prefix.
+func (t *Type) RawStr() string {
+	return DecodeName(t.Str_)
+}
+
 // String returns string form of type t.
 func (t *Type) String() string {
+	s := DecodeName(t.Str_)
 	if t.TFlag&TFlagExtraStar != 0 {
-		return "*" + t.Str_ // TODO(xsw): misunderstand
+		return "*" + s // TODO(xsw): misunderstand
 	}
-	return t.Str_
+	return s
 }
 
 func (t *Type) Common() *Type {
