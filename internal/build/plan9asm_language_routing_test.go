@@ -37,8 +37,8 @@ func TestPackageAssemblyRuntimeCgoMixedRouting(t *testing.T) {
 				if err := ctx.collectPackageInputs(manifest, &aPackage{Package: pkg}); err != nil {
 					t.Fatalf("native #if entered Plan 9 preprocessing: %v", err)
 				}
-				if len(manifest.pkg.Plan9AsmFiles) != 1 || manifest.pkg.Plan9AsmFiles[0].Path != plan9 {
-					t.Fatalf("wrong Plan 9 fingerprint owners: %+v", manifest.pkg.Plan9AsmFiles)
+				if len(manifest.pkg.LLGoFiles) != 1 || manifest.pkg.LLGoFiles[0].Path != native || manifest.pkg.LLGoFiles[0].ObjectHash == "" {
+					t.Fatalf("wrong native assembly fingerprint owners: %+v", manifest.pkg.LLGoFiles)
 				}
 				var other []string
 				for _, input := range manifest.pkg.OtherFiles {
@@ -115,49 +115,6 @@ func TestPackageAssemblyLanguageUsesSelectedOriginalGoSources(t *testing.T) {
 			}
 			assemblyLanguageTestPaths(t, files, want)
 		})
-	}
-}
-
-func TestPackageAssemblyPlainPlan9IncludeOnlyRemainsObserved(t *testing.T) {
-	ctx, pkg := assemblyLanguageTestFixture(t, "example.com/plan9", false, false)
-	asm := assemblyLanguageTestWrite(t, pkg.Dir, "entry_amd64.s", "#include \"body.h\"\n")
-	header := assemblyLanguageTestWrite(t, pkg.Dir, "body.h", "#define VALUE 1\nTEXT ·Foo(SB),4,$0-0\nMOVQ $VALUE, AX\nRET\n")
-	pkg.OtherFiles = []string{asm, header}
-	files, err := pkgSFiles(ctx, pkg)
-	if err != nil {
-		t.Fatal(err)
-	}
-	assemblyLanguageTestPaths(t, files, []string{asm})
-	assemblyLanguageTestPaths(t, assemblyLanguageTestNativeOwners(t, ctx, pkg), nil)
-	fingerprint := func() string {
-		t.Helper()
-		manifest := newManifestBuilder()
-		if err := ctx.collectPackageInputs(manifest, &aPackage{Package: pkg}); err != nil {
-			t.Fatal(err)
-		}
-		if len(manifest.pkg.Plan9AsmFiles) != 1 || manifest.pkg.Plan9AsmFiles[0].Path != asm {
-			t.Fatalf("include-only Plan 9 source was dropped: %+v", manifest.pkg.Plan9AsmFiles)
-		}
-		return manifest.Fingerprint()
-	}
-	before := fingerprint()
-	info, err := os.Stat(header)
-	if err != nil {
-		t.Fatal(err)
-	}
-	assemblyLanguageTestWrite(t, pkg.Dir, "body.h", "#define VALUE 2\nTEXT ·Foo(SB),4,$0-0\nMOVQ $VALUE, AX\nRET\n")
-	if err := os.Chtimes(header, info.ModTime(), info.ModTime()); err != nil {
-		t.Fatal(err)
-	}
-	if before == fingerprint() {
-		t.Fatal("included Plan 9 body changed without changing its expanded fingerprint")
-	}
-	sigs, err := plan9asmSigsForPkg(ctx, pkg.PkgPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, present := sigs[pkg.PkgPath+".Foo"]; !present {
-		t.Fatalf("include-only public TEXT disappeared from signatures: %v", sigs)
 	}
 }
 

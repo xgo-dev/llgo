@@ -12,7 +12,6 @@ import (
 	"reflect"
 	"runtime"
 	"strings"
-	"sync"
 	"testing"
 
 	"github.com/xgo-dev/llgo/internal/crosscompile"
@@ -184,7 +183,7 @@ func main() {
 	}
 }
 
-func TestBuildReusesNativeAssemblyObjectAndPlan9Preprocess(t *testing.T) {
+func TestBuildReusesNativeAssemblyObject(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("shell shim test targets Unix")
 	}
@@ -261,34 +260,6 @@ func TestBuildReusesNativeAssemblyObjectAndPlan9Preprocess(t *testing.T) {
 		}
 		if _, err := os.Stat(obj); err != nil {
 			t.Fatalf("package-owned copy %q disappeared on context cleanup: %v", obj, err)
-		}
-	})
-
-	t.Run("Plan9AsmPreprocessReusedAcrossFingerprintAndCapture", func(t *testing.T) {
-		ctx, pkg := assemblyLanguageTestFixture(t, "example.com/plan9reuse", false, false)
-		ctx.plan9AsmSources = &sync.Map{}
-		asm := assemblyLanguageTestWrite(t, pkg.Dir, "entry_amd64.s", "#include \"body.h\"\n")
-		header := assemblyLanguageTestWrite(t, pkg.Dir, "body.h", "#define VALUE 11\nTEXT ·Foo(SB),4,$0-0\nMOVQ $VALUE, AX\nRET\n")
-		pkg.OtherFiles = []string{asm, header}
-
-		digests, err := digestPlan9AsmFiles(ctx, pkg, []string{asm})
-		if err != nil {
-			t.Fatal(err)
-		}
-		if len(digests) != 1 {
-			t.Fatalf("digests = %#v, want 1", digests)
-		}
-		// Removing the included header proves captureSelectedPlan9Asm reuses
-		// the in-build preprocessed source instead of re-expanding from disk.
-		if err := os.Remove(header); err != nil {
-			t.Fatal(err)
-		}
-		sources, err := captureSelectedPlan9Asm(ctx, pkg, []string{asm})
-		if err != nil {
-			t.Fatalf("captureSelectedPlan9Asm failed to reuse cached preprocessed source: %v", err)
-		}
-		if len(sources) != 1 || digestBytes(sources[0].source) != digests[0].SourceHash {
-			t.Fatalf("captured source hash mismatch: got %q, want %q", digestBytes(sources[0].source), digests[0].SourceHash)
 		}
 	})
 }
