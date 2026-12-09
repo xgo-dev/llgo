@@ -350,6 +350,20 @@ func (c *context) collectPackageInputs(m *manifestBuilder, pkg *aPackage) error 
 		m.pkg.LLGoFiles = llgoFiles
 	}
 
+	if !cgoDisabled(c.commands) {
+		usesCgo, err := c.packageUsesOriginalCgo(pkg)
+		if err != nil {
+			return fmt.Errorf("inspect cgo inputs: %w", err)
+		}
+		if usesCgo {
+			for _, cgoVar := range []string{"CGO_CPPFLAGS", "CGO_CFLAGS", "CGO_CXXFLAGS", "CGO_LDFLAGS"} {
+				if v := c.commands.lookup(cgoVar); v != "" {
+					m.pkg.CgoEnvFlags = m.pkg.CgoEnvFlags.Add(cgoVar, v)
+				}
+			}
+		}
+	}
+
 	// Rewrite vars
 	if len(pkg.rewriteVars) > 0 {
 		rewrites := make(map[string]string, len(pkg.rewriteVars))

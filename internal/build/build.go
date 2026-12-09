@@ -1175,12 +1175,14 @@ func buildInvocation(inv Invocation, plan *initialBuildPlan) (result []Package, 
 		buildTrace:          buildTrace,
 		goVersion:           sourcePatchGoVersion,
 		defaultGODEBUG:      defaultGODEBUG,
+		nativeAsmObjects:    make(map[llgoFileHashKey]string),
 	}
 	if formatSupport {
 		ctx.formatRuntime = dedup.Check(fmtspecialize.RuntimePath)
 	}
 	defer ctx.closePackageMetas()
 	defer ctx.closePackageArchiveBuffers()
+	defer ctx.cleanupNativeAsmObjects()
 	// Isolated backends use independent LLVM contexts. Keep Programs needed by
 	// whole-program consumers alive through deadcode analysis and strong ABI type
 	// override emission, then release them on every normal, error, or panic path.
@@ -2147,6 +2149,7 @@ type context struct {
 	llgoFilesCache    map[*packages.Package][]llgoFileInput
 	llgoFilesFrozen   bool
 	llgoFileHashCache map[llgoFileHashKey]string
+	nativeAsmObjects  map[llgoFileHashKey]string // build-scoped native objects, written by the coordinator
 
 	// plan9asm package policy parsed from env.
 	plan9asmOnce  sync.Once
@@ -5312,6 +5315,14 @@ func llgoPkgFileInputs(ctx *context, pkg *packages.Package) ([]llgoFileInput, er
 			}
 		}
 	}
+	if err := validateExplicitAssemblyOwners(inputs); err != nil {
+		return nil, err
+	}
+	native, err := cgoAssemblyInputs(ctx, pkg, inputs)
+	if err != nil {
+		return nil, fmt.Errorf("package %s assembly inputs: %w", pkg.PkgPath, err)
+	}
+	inputs = append(inputs, native...)
 	ctx.llgoFilesCache[pkg] = inputs
 	return inputs, nil
 }
@@ -5349,9 +5360,10 @@ func clFile(ctx *context, args []string, cFile, expFile, pkgPath string, verbose
 	baseName := expFile + filepath.Base(cFile)
 	args = llgoFileCompilerArgs(ctx, args, cFile)
 
-	// If GenLL is enabled, first emit .ll for debugging, then compile to .o
+	// Native assembly emits an object without generating an empty LLVM IR file.
 	printCmds := ctx.shouldPrintCommands(verbose)
-	if ctx.buildConf.GenLL {
+	isAsm := llgoFileIsAssembly(ctx, args, cFile)
+	if ctx.buildConf.GenLL && !isAsm {
 		llFile, err := genLLGoFileOutput(cFile, ".ll")
 		if err != nil {
 			return "", fmt.Errorf("create temporary LLVM IR output for %s: %w", cFile, err)
@@ -5374,6 +5386,20 @@ func clFile(ctx *context, args []string, cFile, expFile, pkgPath string, verbose
 			return "", fmt.Errorf("set LLVM IR permissions for %s: %w", cFile, err)
 		}
 	}
+	// Reuse the native assembly object already compiled during cache
+	// fingerprinting in this build instead of invoking clang a second time.
+	if isAsm && ctx.nativeAsmObjects != nil {
+		cacheKey := llgoFileHashKey{
+			path:         cFile,
+			compilerArgs: strings.Join(args, "\x00"),
+		}
+		if cachedObj, ok := ctx.nativeAsmObjects[cacheKey]; ok {
+			objFile, err := reuseCompiledObject(cFile, cachedObj)
+			if err == nil {
+				return objFile, nil
+			}
+		}
+	}
 
 	// Always compile to .o for linking
 	objFile, err := genLLGoFileOutput(cFile, ".o")
@@ -5391,6 +5417,35 @@ func clFile(ctx *context, args []string, cFile, expFile, pkgPath string, verbose
 		return "", fmt.Errorf("compile %s: %w", cFile, err)
 	}
 	return objFile, nil
+}
+
+func reuseCompiledObject(source, cachedObj string) (string, error) {
+	if info, err := os.Stat(cachedObj); err != nil || !info.Mode().IsRegular() || info.Size() == 0 {
+		return "", fmt.Errorf("cached object unavailable: %v", err)
+	}
+	objFile, err := genLLGoFileOutput(source, ".o")
+	if err != nil {
+		return "", err
+	}
+	// Create a package-owned temp path so per-package cleanup can remove it
+	// without invalidating the build-scoped cached object for other packages.
+	if err := os.Remove(objFile); err == nil {
+		if linkErr := os.Link(cachedObj, objFile); linkErr == nil {
+			return objFile, nil
+		}
+	}
+	if err := copyFileAtomic(cachedObj, objFile); err != nil {
+		_ = os.Remove(objFile)
+		return "", err
+	}
+	return objFile, nil
+}
+
+func (c *context) cleanupNativeAsmObjects() {
+	for key, path := range c.nativeAsmObjects {
+		_ = os.Remove(path)
+		delete(c.nativeAsmObjects, key)
+	}
 }
 
 // llgoFileCompilerArgs returns the source-specific arguments shared by the
