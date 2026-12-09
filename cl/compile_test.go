@@ -269,6 +269,7 @@ var testltoLTOPluginTests = []string{
 	"globaldce_reflect_method_by_name_ltoplugin_concat",
 	"globaldce_reflect_method_by_name_ltoplugin_global",
 	"globaldce_reflect_method_by_name_ltoplugin_loop",
+	"globaldce_reflect_method_by_name_ltoplugin_snapshot_mutable",
 	"globaldce_reflect_method_by_name_ltoplugin_string_abi",
 }
 

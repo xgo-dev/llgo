@@ -709,6 +709,33 @@ struct LocalStringSlot {
 bool enumerateLocalStringSlots(Value *Ptr, const DataLayout &DL,
                                SmallVectorImpl<LocalStringSlot> &Slots) {
   Ptr = Ptr->stripPointerCasts();
+  // SROA can turn a snapshot's indexed access into a phi of fixed slots.
+  if (auto *Phi = dyn_cast<PHINode>(Ptr)) {
+    if (Phi->getNumIncomingValues() > MaxConstantGEPChoices)
+      return false;
+    for (Value *Incoming : Phi->incoming_values()) {
+      int64_t Offset = 0;
+      auto *Base = dyn_cast<AllocaInst>(
+          GetPointerBaseWithConstantOffset(Incoming, Offset, DL));
+      if (!Base || Base->isArrayAllocation() || Offset < 0 ||
+          (!Slots.empty() && Slots.front().Base != Base))
+        return false;
+      auto *ArrayTy = dyn_cast<ArrayType>(Base->getAllocatedType());
+      if (!ArrayTy)
+        return false;
+      TypeSize Stride = DL.getTypeAllocSize(ArrayTy->getElementType());
+      if (Stride.isScalable() || Stride.isZero())
+        return false;
+      uint64_t ElemSize = Stride.getFixedValue();
+      auto SlotOffset = static_cast<uint64_t>(Offset);
+      if (SlotOffset % ElemSize != 0 ||
+          SlotOffset / ElemSize >= ArrayTy->getNumElements())
+        return false;
+      Slots.push_back({Base, SlotOffset});
+    }
+    return !Slots.empty();
+  }
+
   auto *GEP = dyn_cast<GEPOperator>(Ptr);
   if (!GEP || GEP->getNumIndices() != 1)
     return false;
@@ -737,6 +764,21 @@ bool enumerateLocalStringSlots(Value *Ptr, const DataLayout &DL,
   return true;
 }
 
+// Follow a snapshot store back to its source only if the global is proven
+// read-only. A mutable source must keep the generic reflection check.
+Constant *foldLocalSlotStoreValue(Value *V, const DataLayout &DL) {
+  if (auto *C = dyn_cast<Constant>(V))
+    return C;
+  auto *Load = dyn_cast<LoadInst>(V);
+  if (!Load)
+    return nullptr;
+  auto *Global =
+      dyn_cast<GlobalVariable>(getUnderlyingObject(Load->getPointerOperand()));
+  if (!Global || !Global->hasLocalLinkage() || Global->isExternallyInitialized())
+    return nullptr;
+  return foldConstantLoad(Load, DL);
+}
+
 bool hasOnlyConstantLocalSlotUses(Value *Ptr, AllocaInst *Base,
                                   const DataLayout &DL,
                                   SmallPtrSetImpl<User *> &Seen) {
@@ -751,7 +793,8 @@ bool hasOnlyConstantLocalSlotUses(Value *Ptr, AllocaInst *Base,
     }
 
     if (auto *Store = dyn_cast<StoreInst>(U)) {
-      if (!Store->isSimple() || !isa<Constant>(Store->getValueOperand()))
+      if (!Store->isSimple() ||
+          !foldLocalSlotStoreValue(Store->getValueOperand(), DL))
         return false;
       int64_t Offset = 0;
       Value *FoundBase = GetPointerBaseWithConstantOffset(
@@ -761,7 +804,7 @@ bool hasOnlyConstantLocalSlotUses(Value *Ptr, AllocaInst *Base,
       continue;
     }
 
-    if (isa<GEPOperator>(U) || isa<BitCastOperator>(U) ||
+    if (isa<PHINode>(U) || isa<GEPOperator>(U) || isa<BitCastOperator>(U) ||
         isa<AddrSpaceCastOperator>(U) || isa<BitCastInst>(U) ||
         isa<AddrSpaceCastInst>(U)) {
       if (!hasOnlyConstantLocalSlotUses(U, Base, DL, Seen))
@@ -802,7 +845,7 @@ Constant *findDominatingLocalConstant(AllocaInst *Base, uint64_t WantOffset,
           WantOffset + LoadSize <= StoreOffset)
         continue;
 
-      auto *C = dyn_cast<Constant>(Store->getValueOperand());
+      auto *C = foldLocalSlotStoreValue(Store->getValueOperand(), DL);
       if (!Store->isSimple() || StoreOffset != WantOffset ||
           Store->getValueOperand()->getType() != Load->getType() || !C ||
           !DT.dominates(Store, Load) || (Found && Found != C))
