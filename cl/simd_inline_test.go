@@ -39,15 +39,28 @@ func (x Float32s) Len() int { return 1 }
 	method := func(pkg *ssa.Package, recv string) *ssa.Function {
 		return pkg.Prog.LookupMethod(pkg.Type(recv).Type(), pkg.Pkg, "Len")
 	}
-	for _, level := range []optlevel.Level{optlevel.O2, optlevel.Os} {
-		t.Run(level.String(), func(t *testing.T) {
+	// A profile-hot ordinary function still needs room in the module budget.
+	profiled := Options{PGO: writeInlineProfile(t, "simd/archsimd.Ordinary", "simd/archsimd.Float64x2.Len")}
+	for _, mode := range []struct {
+		name    string
+		level   optlevel.Level
+		options Options
+		budget  int
+	}{
+		{"O2", optlevel.O2, Options{}, inlineModuleBudget},
+		{"Os", optlevel.Os, Options{}, inlineModuleBudget},
+		{"O2/PGO", optlevel.O2, profiled, inlinePGOModuleBudget},
+		{"Os/PGO", optlevel.Os, profiled, inlinePGOModuleBudget},
+	} {
+		t.Run(mode.name, func(t *testing.T) {
+			level := mode.level
 			prog := newLLSSAProgForTarget(t, &llssa.Target{GOOS: "linux", GOARCH: "amd64", OptLevel: level})
 			defer prog.Dispose()
 			root := prog.NewPackage("root", "example.com/root")
 			defer root.Module().Dispose()
 			ctx := &context{prog: prog, pkg: root, goProg: arch.Prog, inlineFacts: newInlineFacts(),
 				loaded:     map[*types.Package]*pkgInfo{arch.Pkg: {kind: PkgNormal}, bridge.Pkg: {kind: PkgNormal}},
-				inlineCost: inlineModuleBudget}
+				inlineCost: mode.budget, options: mode.options}
 			for _, test := range []struct {
 				fn    *ssa.Function
 				fixed bool
@@ -63,8 +76,8 @@ func (x Float32s) Len() int { return 1 }
 					t.Errorf("imported %v = %v, want %v", test.fn, got, want)
 				}
 			}
-			if ctx.inlineCost != inlineModuleBudget {
-				t.Errorf("fixed wrappers consumed ordinary module budget: cost=%d", ctx.inlineCost)
+			if ctx.inlineCost != mode.budget {
+				t.Errorf("fixed wrappers consumed module budget: cost=%d", ctx.inlineCost)
 			}
 		})
 	}
