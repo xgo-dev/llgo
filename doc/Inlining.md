@@ -19,8 +19,10 @@ not inline. Importing a body does not force inlining by default: LLVM applies
 its normal optimization-level, target and call-site cost policy.
 Cross-package inlining therefore does not require LTO.
 
-Selected runtime helpers and profile-hot functions can carry LLVM
-`alwaysinline` on the caller's imported copy, including with `-Os` and `-Oz`.
+Selected helpers and profile-hot functions can carry LLVM `alwaysinline` on
+the caller's imported copy, including with `-Os` and `-Oz`. In both cases the
+compiler checks that the imported body is loop-free, including after source
+replacement.
 Imports are disabled at `-O0`, with debugger frames or shadow stacks, and for
 declaration-only compilation. Functions that require a frame for `recover` or
 stack inspection, and functions marked `//go:noinline`, remain out of line.

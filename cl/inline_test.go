@@ -959,6 +959,45 @@ func Indirect(f func(int) int, x int) int { return f(x) }
 	}
 }
 
+func TestStaticForcedMethodWithLoop(t *testing.T) {
+	for _, tt := range []struct {
+		name, loop string
+		wantForced bool
+	}{
+		{"loopFree", "", true},
+		{"withLoop", "for n > 0 { n /= 3 }", false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			_, root := buildCallerFrameSSAProgram(t, "bytes", `package bytes
+type Buffer struct{}
+func (b *Buffer) Grow(n int) int { return b.tryGrowByReslice(n) }
+func (*Buffer) tryGrowByReslice(n int) int {
+`+tt.loop+`
+	return n
+}
+`, "example.com/root", `package root
+import "bytes"
+func Use(b *bytes.Buffer, n int) int { return b.Grow(n) }
+`)
+			prog := newLLSSAProgForTarget(t, &llssa.Target{GOOS: "linux", GOARCH: "amd64", OptLevel: optlevel.Os})
+			defer prog.Dispose()
+			pkg, err := NewPackage(prog, root, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			mod := pkg.Module()
+			defer mod.Dispose()
+			fn := mustNamedFunction(t, mod, "bytes.(*Buffer).tryGrowByReslice")
+			if fn.IsDeclaration() || fn.Linkage() != llvm.AvailableExternallyLinkage {
+				t.Fatalf("expected an imported helper body:\n%s", fn)
+			}
+			if got := !fn.GetEnumFunctionAttribute(llvm.AttributeKindID("alwaysinline")).IsNil(); got != tt.wantForced {
+				t.Fatalf("alwaysinline = %v, want %v:\n%s", got, tt.wantForced, fn)
+			}
+		})
+	}
+}
+
 func TestStaticForcedMethodSelection(t *testing.T) {
 	dep, _, _ := buildGoSSAPkg(t, `package bytes
 type Buffer struct{}
@@ -971,6 +1010,9 @@ func tryGrowByReslice() {}
 		fn := dep.Prog.LookupMethod(types.NewPointer(dep.Type(name).Type()), dep.Pkg, "tryGrowByReslice")
 		if staticForceInline(fn) != (name == "Buffer") {
 			t.Errorf("unexpected forced-inlining policy for %s", fn)
+		}
+		if (&context{}).forceInlineBody(fn) {
+			t.Errorf("%s forced without inline facts", fn)
 		}
 	}
 	if staticForceInline(dep.Func("tryGrowByReslice")) || staticForceInline(nil) {
