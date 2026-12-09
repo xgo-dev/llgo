@@ -49,19 +49,27 @@ linkers retain their existing behavior.
 
 ## Small slice helpers within a package
 
-At `-Os`, a small Go leaf function can acquire runtime calls for nil and bounds
-checks during lowering. The size inliner charges these failure paths even at a
-call site where its arguments simplify the common path. For owning definitions
-that index or reslice a slice, LLGo can attach LLVM's `inlinehint` attribute.
-LLVM still makes the decision for each call and the ordinary function entry
-remains available.
+LLGo considers this hint only at `-Os`, the host default. It examines each
+package's own Go definitions, including those in dependencies and the standard
+library. A leaf function must index a slice or reslice it with an explicit
+bound. A whole-slice expression such as `s[:]` alone does not qualify.
+Array indexing is also excluded.
 
-The hint is limited to loop-free bodies with at most 20 non-debug Go SSA
-instructions, simple loads, stores, integer or boolean operations, and slice
-`len` or `cap`. Calls to Go functions, allocations and channel operations
-exclude a body. Explicit profiles, Full LTO, `//go:noinline`, debugger
-frames, shadow stacks and functions with protected caller or recover frames
-retain their existing policies.
+Lowering can introduce nil and bounds checks with out-of-line panic calls.
+LLVM charges these calls to the inline cost even when the caller simplifies
+the common path. The `inlinehint` attribute lets LLVM use a higher threshold
+at calls to the definition. Inlining can duplicate the failure paths and
+increase machine-code size. LLVM decides at each call site, and the original
+function entry remains available.
+
+The body must be loop-free and fit the [`smallCheckedLeafMaxOps`](../cl/inline.go)
+limit on non-debug Go SSA instructions. It may contain simple loads, stores,
+integer or boolean operations, and slice `len` or `cap`. Calls to Go functions,
+allocations and channel operations exclude a body. LLGo skips cgo-generated
+entry points for C functions and macros. Other optimization levels, including
+`-Oz` (the default for named targets), do not use this hint. Explicit profiles,
+Full LTO, `//go:noinline`, debugger frames, shadow stacks and functions with
+protected caller or recover frames retain their existing policies.
 
 ## Candidate and import limits
 

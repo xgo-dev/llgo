@@ -204,12 +204,14 @@ func isCheapLinkedIntrinsic(fn *ssa.Function) bool {
 	return false
 }
 
+// smallCheckedLeafMaxOps counts non-debug Go SSA instructions.
+const smallCheckedLeafMaxOps = 20
+
 // smallCheckedLeaf recognizes short Go leaf functions whose bounds and nil
 // checks can introduce out-of-line panic calls during lowering. LLVM charges
 // those calls to the function even when the caller specializes its fast path.
 func smallCheckedLeaf(fn *ssa.Function) bool {
-	const maxOps = inlineBodyBudget / 4
-	if len(fn.Blocks) == 0 || len(fn.Blocks) > maxOps || fn.Parent() != nil || fn.Recover != nil || inlineProhibited(fn) {
+	if len(fn.Blocks) == 0 || len(fn.Blocks) > smallCheckedLeafMaxOps || fn.Parent() != nil || fn.Recover != nil || inlineProhibited(fn) {
 		return false
 	}
 	ops := 0
@@ -260,7 +262,7 @@ func smallCheckedLeaf(fn *ssa.Function) bool {
 				return false
 			}
 			ops++
-			if ops > maxOps {
+			if ops > smallCheckedLeafMaxOps {
 				return false
 			}
 		}

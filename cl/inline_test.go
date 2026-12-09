@@ -547,13 +547,14 @@ func TestCrossPackageInlineModuleBudget(t *testing.T) {
 	}
 }
 
-// A panic-only helper is a cold call: it is not itself imported, but calling
-// it must not make an otherwise small bounds-check helper exceed the inline
-// budget. runtime.NewSlice2 has exactly this shape (two panicBounds calls).
+// TestSmallCheckedLeaf covers the Go SSA shapes eligible for an inline hint.
 func TestSmallCheckedLeaf(t *testing.T) {
+	// IndexAddr, load and return use three instructions. Each addition uses one.
+	atLimit := "s[i]" + strings.Repeat(" + 1", smallCheckedLeafMaxOps-3)
 	src := `package packet
 func At(s []byte, i int) byte { return s[i] }
 func Head(s []byte, n int) []byte { return s[:n] }
+func ArrayAt(a *[4]byte, i int) byte { return a[i] }
 func Plain(x int) int { return x + 1 }
 //go:noinline
 func Keep(s []byte, i int) byte { return s[i] }
@@ -569,17 +570,18 @@ func WithLoop(s []byte) byte {
 	for i := 0; i < len(s); i++ { v ^= s[i] }
 	return v
 }
-func Large(s []byte, i int) int {
-	x := int(s[i])
-` + strings.Repeat("x = 3*x + i\n", 24) + "return x\n}"
+func AtLimit(s []byte, i int) byte { return ` + atLimit + ` }
+func OverLimit(s []byte, i int) byte { return ` + atLimit + ` + 1 }
+`
 	pkg, _, _ := buildGoSSAPkg(t, src)
 	for _, tc := range []struct {
 		name string
 		want bool
 	}{
-		{"At", true}, {"Head", true}, {"Plain", false}, {"Keep", false},
+		{"At", true}, {"Head", true}, {"ArrayAt", false}, {"Plain", false}, {"Keep", false},
 		{"Receive", false}, {"CopyString", false}, {"Concat", false}, {"MapLen", false}, {"Full", false},
-		{"WithCall", false}, {"WithAppend", false}, {"WithLoop", false}, {"Large", false},
+		{"WithCall", false}, {"WithAppend", false}, {"WithLoop", false},
+		{"AtLimit", true}, {"OverLimit", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if got := smallCheckedLeaf(pkg.Func(tc.name)); got != tc.want {
@@ -648,6 +650,9 @@ func Step(c *Cursor) bool { _, ok := Reserve(c, 1); return ok }
 	}
 }
 
+// A panic-only helper is a cold call: it is not itself imported, but calling
+// it must not make an otherwise small bounds-check helper exceed the inline
+// budget. runtime.NewSlice2 has exactly this shape (two panicBounds calls).
 func TestInlineColdPanicCost(t *testing.T) {
 	dep, root := buildCallerFrameSSAProgram(t, "example.com/dep", `package dep
 func Fail() { panic("x") }
