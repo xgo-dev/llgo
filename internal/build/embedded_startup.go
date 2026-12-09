@@ -31,15 +31,16 @@ func defineEmbeddedStartupMarker(pkg llssa.Package) {
 var embeddedStartupPackages = []string{"errors", "io", "internal/oserror", "syscall", "internal/poll", "strconv", "time", llssa.PkgRuntime}
 
 func hasEmbeddedNativeFlags(commands commandEnv) bool {
-	keys := []string{"LDFLAGS", "CCFLAGS", "CFLAGS"}
-	// The resolved Go environment includes default cgo flags even when
-	// cgo is disabled and no native input can consume those flags.
-	if !cgoDisabled(commands) {
-		keys = append(keys, "CGO_CPPFLAGS", "CGO_CFLAGS", "CGO_CXXFLAGS", "CGO_LDFLAGS")
-	}
-	for _, key := range keys {
+	for _, key := range []string{"LDFLAGS", "CCFLAGS", "CFLAGS"} {
 		if os.Getenv(key) != "" || commands.lookup(key) != "" {
 			return true
+		}
+	}
+	if !cgoDisabled(commands) {
+		for _, key := range cgoFlagNames {
+			if commands.lookup(key) != "" {
+				return true
+			}
 		}
 	}
 	return false

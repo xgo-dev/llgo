@@ -356,7 +356,7 @@ func (c *context) collectPackageInputs(m *manifestBuilder, pkg *aPackage) error 
 			return fmt.Errorf("inspect cgo inputs: %w", err)
 		}
 		if usesCgo {
-			for _, cgoVar := range []string{"CGO_CPPFLAGS", "CGO_CFLAGS", "CGO_CXXFLAGS", "CGO_LDFLAGS"} {
+			for _, cgoVar := range cgoFlagNames {
 				if v := c.commands.lookup(cgoVar); v != "" {
 					m.pkg.CgoEnvFlags = m.pkg.CgoEnvFlags.Add(cgoVar, v)
 				}

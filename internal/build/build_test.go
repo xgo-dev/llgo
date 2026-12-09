@@ -35,6 +35,10 @@ import (
 )
 
 func TestMain(m *testing.M) {
+	if mode := os.Getenv("LLGO_TEST_FAKE_CC_HELPER"); mode != "" {
+		runFakeCCHelper(mode)
+		os.Exit(0)
+	}
 	if os.Getenv("LLGO_TEST_GODEBUG_METADATA") != "" {
 		runDefaultGODEBUGMetadataHelper()
 		os.Exit(0)
