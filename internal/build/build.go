@@ -165,6 +165,8 @@ type Config struct {
 	WasmOpt                   WasmOptMode
 	WasmStrip                 WasmStripMode
 	WasmFS                    WasmFSMode
+	LLVMPGO                   string // off, generate, or a path to an indexed LLVM IR instrumentation profile
+	llvmProfile               *llvmProfile
 	LTO                       lto.Mode
 	LTOPlugin                 lto.PassPlugin
 	BinPath                   string
@@ -217,7 +219,8 @@ type Config struct {
 	LoaderBuildFlags []string
 	// GoFlagsParsed means the command layer has consumed GOFLAGS into native
 	// configuration. Package probes must not parse those command defaults again.
-	GoFlagsParsed bool
+	GoFlagsParsed  bool
+	cmpTestGOFLAGS string // effective defaults for the reference compiler only
 	// BuildParallelism is the package-build, test-link, and test-run concurrency
 	// requested by Go's -p build flag. Zero uses the Go default, GOMAXPROCS.
 	BuildParallelism int
@@ -569,6 +572,9 @@ func Do(args []string, conf *Config) ([]Package, error) {
 func Build(inv Invocation) ([]Package, error) {
 	var plan initialBuildPlan
 	defer func() {
+		if plan.llvmProfile != nil && plan.llvmProfile.Path != "" {
+			os.Remove(plan.llvmProfile.Path)
+		}
 		if plan.sourceOverlayFile != "" {
 			os.Remove(plan.sourceOverlayFile)
 		}
@@ -641,6 +647,20 @@ func buildInvocation(inv Invocation, plan *initialBuildPlan) (result []Package, 
 	if err := conf.loadPGOProfile(dir); err != nil {
 		return nil, err
 	}
+	// Retries reuse the owner's snapshot. Child groups and fallback builds
+	// inherit it in their cloned Config until all package workers complete.
+	if conf.llvmProfile == nil && conf.LLVMPGO != "" && conf.LLVMPGO != "off" {
+		if plan.llvmProfile == nil {
+			plan.llvmProfile, err = prepareLLVMProfile(conf, dir)
+			if err != nil {
+				return nil, err
+			}
+			if plan.llvmProfile.testOutput != "" {
+				fmt.Fprintf(os.Stderr, "llgo: writing LLVM training profiles to %s\n", plan.llvmProfile.testOutput)
+			}
+		}
+		conf.llvmProfile = plan.llvmProfile
+	}
 	// Keep child Go invocations (notably cmptest's baseline) on the same
 	// architecture level as the LLVM build. GOOS/GOARCH retain their existing
 	// per-command handling.
@@ -699,6 +719,11 @@ func buildInvocation(inv Invocation, plan *initialBuildPlan) (result []Package, 
 	export, err := crosscompile.UseWithGOARMAndToolchain(conf.Goos, conf.Goarch, conf.GOARM, conf.Target, forceEspClang, conf.OptLevel, conf.ltoMode(), conf.goGlobalDCEEnabled(), nativeInput)
 	if err != nil {
 		return nil, fmt.Errorf("failed to setup crosscompile: %w", err)
+	}
+	if conf.llvmProfile != nil {
+		if err := validatePGOClang(commands, &export, conf.llvmProfile.Generate); err != nil {
+			return nil, err
+		}
 	}
 	// Update GOOS/GOARCH from export if target was used
 	if conf.Target != "" && export.GOOS != "" {
@@ -910,10 +935,7 @@ func buildInvocation(inv Invocation, plan *initialBuildPlan) (result []Package, 
 	if patterns == nil {
 		patterns = []string{"."}
 	}
-	if conf.GoFlagsParsed {
-		cfg.Env = withEnv(cfg.Env, "GOFLAGS= ")
-	}
-	sourceGo, err := resolveSourceGoConfig(commandEnv{dir: cfg.Dir, environ: cfg.Env}, conf.GOEXPERIMENT, cfg.BuildFlags...)
+	sourceGo, err := resolveSourceGoConfig(commandEnv{dir: cfg.Dir, environ: cfg.Env}, conf.GOEXPERIMENT, conf.GoFlagsParsed, cfg.BuildFlags...)
 	if err != nil {
 		return nil, err
 	}
@@ -932,7 +954,20 @@ func buildInvocation(inv Invocation, plan *initialBuildPlan) (result []Package, 
 	}
 	cfg.Env = sourceGo.apply(cfg.Env)
 	cfg.Env = cgoMetadataEnvironment(cfg.Env, sourceReleaseGoVersion, export.Toolchain.TargetTriple)
-	if err := applyPackageLoadFlags(cfg, sourceGo.GOFLAGS); err != nil {
+	if conf.llvmProfile != nil && sourceGo.CGO_ENABLED == "1" {
+		// cmd/cgo needs the same C declarations as the actual Clang compile.
+		// Define the mode macro without instrumenting Go's metadata probes.
+		cppflags := commandEnv{environ: cfg.Env}.lookup("CGO_CPPFLAGS")
+		cfg.Env = withEnv(cfg.Env, "CGO_CPPFLAGS=-D"+conf.llvmProfile.clangMacro()+"=1 "+cppflags)
+	}
+	loadFlags := sourceGo.GOFLAGS
+	if conf.Mode == ModeCmpTest {
+		conf.cmpTestGOFLAGS = sourceGo.GOFLAGS
+	}
+	if conf.GoFlagsParsed {
+		loadFlags = ""
+	}
+	if err := applyPackageLoadFlags(cfg, loadFlags); err != nil {
 		return nil, fmt.Errorf("parse Go package flags: %w", err)
 	}
 	commands.environ = sourceGo.apply(commands.environ)
@@ -1025,6 +1060,13 @@ func buildInvocation(inv Invocation, plan *initialBuildPlan) (result []Package, 
 	}
 	if err := initialPackageListErrors(initial); err != nil {
 		return nil, err
+	}
+	if plan.llvmProfile != nil {
+		// Choose one native source namespace for the original selection.
+		// Grouped and fallback children inherit it along with the snapshot.
+		pgo := *plan.llvmProfile
+		pgo.clangRoot = pgoClangSourceRoot(initial)
+		conf.llvmProfile = &pgo
 	}
 	mode := conf.Mode
 	var multiOutputDir string
@@ -1363,8 +1405,8 @@ func buildInvocation(inv Invocation, plan *initialBuildPlan) (result []Package, 
 			fmt.Fprintf(os.Stderr, "FAIL\t%d package(s) skipped by -failfast\n", dagResult.tests.skipped)
 		}
 		if ctx.testFail {
-			if conf.coverage != nil {
-				return allPkgs, coverageTestFailure(errs)
+			if conf.coverage != nil || conf.llvmProfile != nil {
+				return allPkgs, buildTestFailure(errs)
 			}
 			mockable.Exit(1)
 		}
@@ -1421,8 +1463,8 @@ func buildInvocation(inv Invocation, plan *initialBuildPlan) (result []Package, 
 	}
 
 	if mode == ModeTest && ctx.testFail {
-		if conf.coverage != nil {
-			return allPkgs, coverageTestFailure(linkErrs)
+		if conf.coverage != nil || conf.llvmProfile != nil {
+			return allPkgs, buildTestFailure(linkErrs)
 		}
 		mockable.Exit(1)
 	}
@@ -1637,7 +1679,7 @@ func executeInitialPackageLink(ctx *context, link *initialPackageLink, verbose, 
 			// The reference must compile the same selected files. The synthetic
 			// package name is not importable, and using the directory would also
 			// compile files the caller deliberately omitted.
-			cmpTest(linkCtx.commands, link.pkg.Dir, link.pkg.PkgPath, link.outFmts.Out, link.conf.GenExpect, link.conf.RunArgs, link.pkg.GoFiles...)
+			cmpTest(linkCtx.commands, link.pkg.Dir, link.pkg.PkgPath, link.outFmts.Out, link.conf, link.pkg.GoFiles...)
 			return nil, nil
 		}
 		if link.conf.Mode == ModeTest && (len(link.conf.Exec) != 0 || link.conf.Target == "" || namedTargetUsesEmulatorPath(link.conf) && !link.conf.CompileOnly) {
@@ -2896,6 +2938,9 @@ func planMainLink(ctx *context, pkg *packages.Package, pkgs []*aPackage) (*mainL
 	var collectorArchive string
 	var embindArchive string
 	linkedOrder := mainLinkPackages(ctx, pkg, pkgs)
+	if pgo := ctx.buildConf.llvmProfile; pgo != nil && !pgo.Generate && !slices.ContainsFunc(linkedOrder, func(p *aPackage) bool { return p.pgoMatched > 0 }) {
+		fmt.Fprintf(os.Stderr, "llgo: warning: %s: LLVM profile %q matched no Go functions\n", pkg.PkgPath, ctx.buildConf.LLVMPGO)
+	}
 
 	// packages.Visit with a post callback yields dependencies before importers.
 	// Reverse that order so static archives are linked after the objects that use them.
@@ -3479,6 +3524,11 @@ func linkObjFiles(ctx *context, app string, objFiles, linkArgs []string, verbose
 		}
 	}
 	buildArgs := []string{"-o", linkOutput}
+	if p := ctx.buildConf.llvmProfile; p != nil && p.Generate {
+		// Let the target Clang driver select and retain compiler-rt on every
+		// executable link, including the PCLN metadata relink.
+		buildArgs = append(buildArgs, "-fprofile-generate")
+	}
 	buildArgs = append(buildArgs, linkArgs...)
 	siteLayoutArgs, cleanupSiteLayout, err := funcInfoSiteLayoutArgs(ctx, app)
 	if err != nil {
@@ -4072,7 +4122,7 @@ func lowerMainCExportModule(ctx *context, pkg llssa.Package, exports []cExport) 
 		return true, nil
 	}
 	applySizeOptimizationAttributes(mod, ctx.buildConf.OptLevel)
-	if err := optimizeLLVMModule(ctx, pkg.Path(), mod); err != nil {
+	if _, err := optimizeLLVMModule(ctx, pkg.Path(), mod); err != nil {
 		return true, err
 	}
 	lowerEmscriptenSIMDCalls(ctx, mod)
@@ -4128,22 +4178,31 @@ func optimizePostInlineHeapAllocations(ctx *context, pkgPath string, mod gllvm.M
 	return nil
 }
 
-func optimizeLLVMModule(ctx *context, pkgPath string, mod gllvm.Module) error {
+func optimizeLLVMModule(ctx *context, pkgPath string, mod gllvm.Module) (int, error) {
 	if !ctx.passOpt {
-		return nil
+		return 0, nil
 	}
 	mod.SetDataLayout(ctx.prog.DataLayout())
 	mod.SetTarget(ctx.prog.Target().Spec().Triple)
 	limitEmscriptenSetjmpInlining(ctx, mod)
+	if err := gllvm.VerifyModule(mod, gllvm.ReturnStatusAction); err != nil {
+		return 0, fmt.Errorf("verify LLVM module for %v failed: %w", pkgPath, err)
+	}
+	pipeline := llvmPassPipeline(ctx.buildConf.OptLevel, ctx.buildConf.ltoMode())
+	tm := ctx.prog.TargetMachine()
+	if profile := ctx.buildConf.llvmProfile; profile != nil {
+		matched, err := profile.runPipeline(mod, tm, pipeline)
+		if err != nil {
+			return 0, fmt.Errorf("run LLVM PGO passes for %v: %w", pkgPath, err)
+		}
+		return matched, nil
+	}
 	pbo := gllvm.NewPassBuilderOptions()
 	defer pbo.Dispose()
-	if err := gllvm.VerifyModule(mod, gllvm.ReturnStatusAction); err != nil {
-		return fmt.Errorf("verify LLVM module for %v failed: %w", pkgPath, err)
+	if err := mod.RunPasses(pipeline, tm, pbo); err != nil {
+		return 0, fmt.Errorf("run LLVM passes failed for %v: %w", pkgPath, err)
 	}
-	if err := mod.RunPasses(llvmPassPipeline(ctx.buildConf.OptLevel, ctx.buildConf.ltoMode()), ctx.prog.TargetMachine(), pbo); err != nil {
-		return fmt.Errorf("run LLVM passes failed for %v: %w", pkgPath, err)
-	}
-	return nil
+	return 0, nil
 }
 
 // compilePackageModule applies LLVM transforms and emits package objects.
@@ -4199,9 +4258,11 @@ func compilePackageModule(ctx *context, aPkg *aPackage, externs []string, verbos
 	}
 
 	// Run the default LLVM optimization pipeline selected by the requested -O level.
-	if err := optimizeLLVMModule(ctx, pkgPath, ret.Module()); err != nil {
+	matched, err := optimizeLLVMModule(ctx, pkgPath, ret.Module())
+	if err != nil {
 		return err
 	}
+	aPkg.pgoMatched = matched
 	if err := optimizePostInlineHeapAllocations(ctx, pkgPath, ret.Module()); err != nil {
 		return err
 	}
@@ -4689,6 +4750,7 @@ type aPackage struct {
 	pcln *packagePCLN // source mappings read from ArchiveFile before linking
 
 	// Cache related fields
+	pgoMatched     int             // Go function definitions matched by profile use
 	Fingerprint    string          // fingerprint digest
 	Manifest       string          // manifest text content
 	CacheHit       bool            // whether cache was hit
@@ -5370,8 +5432,11 @@ func parseLLGoFileInputs(ctx *context, files string, pkg *packages.Package) []ll
 }
 
 func clFile(ctx *context, args []string, cFile, expFile, pkgPath string, verbose bool) (string, error) {
+	return clFileWithArgs(ctx, llgoFileCompilerArgs(ctx, args, cFile, ""), cFile, expFile, pkgPath, verbose)
+}
+
+func clFileWithArgs(ctx *context, args []string, cFile, expFile, pkgPath string, verbose bool) (string, error) {
 	baseName := expFile + filepath.Base(cFile)
-	args = llgoFileCompilerArgs(ctx, args, cFile)
 
 	// Native assembly emits an object without generating an empty LLVM IR file.
 	printCmds := ctx.shouldPrintCommands(verbose)
@@ -5467,7 +5532,7 @@ func (c *context) cleanupNativeAsmObjects() {
 // llgoFileCompilerArgs returns the source-specific arguments shared by the
 // fingerprint and object compilation passes so native assembly reuse keys
 // match the flags that produced the object.
-func llgoFileCompilerArgs(ctx *context, args []string, source string) []string {
+func llgoFileCompilerArgs(ctx *context, args []string, source, generatedRoot string) []string {
 	// A configured C++ driver must not change the source language or mangle C
 	// symbols. Put these defaults before explicit flags so cgo can override
 	// the language of generated .c preambles (for example, -x objective-c).
@@ -5481,6 +5546,10 @@ func llgoFileCompilerArgs(ctx *context, args []string, source string) []string {
 		defaults = []string{"-x", "objective-c"}
 	}
 	args = slices.Concat(defaults, args, debugInfoCompilerArgs(ctx.buildConf, &ctx.crossCompile))
+	if p := ctx.buildConf.llvmProfile; p != nil {
+		lang := clangInputLanguage(ctx.compilerForSource(source).CompileArguments(args...))
+		args = append(args, p.clangSourceFlags(source, generatedRoot, lang)...)
+	}
 	if ctx.crossCompile.Toolchain.ABI == crosscompile.PlatformABIMsvc && llgoFileIsAssembly(ctx, args, source) {
 		// LLVM 23 can stamp MSVC assembly objects with the current time.
 		// Keep the cached object deterministic unless incremental linking was requested.

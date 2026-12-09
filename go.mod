@@ -34,3 +34,6 @@ replace github.com/xgo-dev/llgo/runtime => ./runtime
 
 // v0.51.0 plus the generic-method wrapper fix; remove when upstream includes it.
 replace golang.org/x/tools => github.com/xgo-dev/tools v0.51.1
+
+// LLVM 23 PGO binding pending xgo-dev/llvm#62. Use the upstream release once available.
+replace github.com/xgo-dev/llvm v0.11.0 => github.com/zhouguangyuan0718/go-llvm v0.0.0-20261209084423-462f5a763f91

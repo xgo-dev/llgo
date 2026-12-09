@@ -25,15 +25,18 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
+
+	"github.com/xgo-dev/llgo/internal/quoted"
 )
 
-func cmpTest(commands commandEnv, dir, pkgPath, llApp string, genExpect bool, runArgs []string, goFiles ...string) {
+func cmpTest(commands commandEnv, dir, pkgPath, llApp string, conf *Config, goFiles ...string) {
 	var llgoOut, llgoErr bytes.Buffer
-	var llgoRunErr = runApp(commands, runArgs, dir, &llgoOut, &llgoErr, llApp)
+	var llgoRunErr = runApp(commands, conf.RunArgs, dir, &llgoOut, &llgoErr, llApp)
 
 	llgoExpect := formatExpect(llgoOut.Bytes(), llgoErr.Bytes(), llgoRunErr)
 	llgoExpectFile := filepath.Join(dir, "llgo.expect")
-	if genExpect {
+	if conf.GenExpect {
 		if _, err := os.Stat(llgoExpectFile); !errors.Is(err, os.ErrNotExist) {
 			fatal(fmt.Errorf("llgo.expect file already exists: %s", llgoExpectFile))
 		}
@@ -65,14 +68,58 @@ func cmpTest(commands commandEnv, dir, pkgPath, llApp string, genExpect bool, ru
 		goArgs = append(goArgs, pkgPath)
 	}
 	var buildOutput bytes.Buffer
-	if err := runApp(commands, nil, dir, &buildOutput, &buildOutput, "go", goArgs...); err != nil {
+	reference, err := cmpTestReferenceEnv(commands, conf.cmpTestGOFLAGS)
+	if err != nil {
+		fatal(err)
+	}
+	if err := runApp(reference, nil, dir, &buildOutput, &buildOutput, "go", goArgs...); err != nil {
 		fatal(fmt.Errorf("build cmptest reference: %w\n%s", err, buildOutput.Bytes()))
 	}
-	goRunErr := runApp(commands, runArgs, dir, &goOut, &goErr, goApp)
+	goRunErr := runApp(commands, conf.RunArgs, dir, &goOut, &goErr, goApp)
 
 	checkEqual("output", llgoOut.Bytes(), goOut.Bytes())
 	checkEqual("stderr", llgoErr.Bytes(), goErr.Bytes())
 	checkEqualRunErr(llgoRunErr, goRunErr)
+}
+
+// The reference build uses the caller's standard GOFLAGS. Leave the environment
+// of both executed programs intact so they can observe the same values.
+func cmpTestReferenceEnv(commands commandEnv, value string) (commandEnv, error) {
+	if !strings.Contains(value, "-llvmpgo") && !strings.Contains(value, "-lto") {
+		return commands, nil
+	}
+	fields, err := quoted.Split(value)
+	if err != nil {
+		return commands, fmt.Errorf("parse cmptest reference GOFLAGS: %w", err)
+	}
+	var keep []string
+	for _, field := range fields {
+		name, _, _ := strings.Cut(strings.TrimLeft(field, "-"), "=")
+		switch name {
+		case "llvmpgo", "lto", "lto-pass-plugin":
+			continue
+		}
+		// GOFLAGS only accepts dash-prefixed fields. A field containing spaces
+		// was originally delimited by a quote absent from the field itself.
+		if strings.ContainsAny(field, " \t\n\r") {
+			q := "'"
+			if strings.Contains(field, q) {
+				q = "\""
+			}
+			field = q + field + q
+		}
+		keep = append(keep, field)
+	}
+	if len(keep) == len(fields) {
+		return commands, nil
+	}
+	// A nonempty whitespace value also overrides a persistent GOFLAGS when
+	// all the options were for LLGo.
+	if commands.environ == nil {
+		commands.environ = os.Environ()
+	}
+	commands.environ = withEnv(commands.environ, "GOFLAGS= "+strings.Join(keep, " "))
+	return commands, nil
 }
 
 func formatExpect(stdout, stderr []byte, runErr error) []byte {
