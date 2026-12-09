@@ -257,6 +257,46 @@ func applySourcePatchForPkg(base, current map[string][]byte, runtimeDir, goroot,
 		ensureOverlay()
 		out[filename] = []byte("// replaced by LLGo source patch\n")
 		changed = true
+	} else if pkgPath == "internal/runtime/gc/scan" && buildCtx.GOARCH == "amd64" {
+		if skipAll || len(patchSrcs) != 1 {
+			return false, nil, nil, fmt.Errorf("AMD64 gc scan owner must retain the other SDK Go sources")
+		}
+		if _, ok := patchSrcs["scan_size_amd64.go"]; ok && buildCtx.GOOS == "linux" &&
+			slices.Contains(buildCtx.BuildTags, "llgo") && slices.Contains(buildCtx.BuildTags, "llgo.size.native") {
+			for _, entry := range srcEntries {
+				if entry.IsDir() {
+					continue
+				}
+				name := entry.Name()
+				if !strings.HasSuffix(name, ".s") || strings.HasSuffix(name, "_test.s") {
+					continue
+				}
+				match, err := matchSourcePatchTargetFile(buildCtx, filenameCtx, srcDir, name)
+				if err != nil {
+					return false, nil, nil, fmt.Errorf("match stdlib assembly file %s: %w", filepath.Join(srcDir, name), err)
+				}
+				if !match {
+					continue
+				}
+				ensureOverlay()
+				out[filepath.Join(srcDir, name)] = []byte("// replaced by LLGo source patch\n")
+				changed = true
+			}
+		} else {
+			patch, ok := patchSrcs["scan_amd64.go"]
+			if !ok {
+				return false, nil, nil, fmt.Errorf("AMD64 gc scan owner lacks its complete Go body source")
+			}
+			view, err := gcScanSourcePatchView(srcDir, srcEntries, buildCtx, readOverlay, base, patch.data, skips)
+			if err != nil {
+				return false, nil, nil, fmt.Errorf("AMD64 gc scan complete source owner: %w", err)
+			}
+			ensureOverlay()
+			for filename, source := range view {
+				out[filename] = source
+			}
+			changed = true
+		}
 	}
 
 	var files []string
