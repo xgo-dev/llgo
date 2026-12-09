@@ -68,6 +68,7 @@ import (
 	"github.com/xgo-dev/llgo/internal/packages"
 	"github.com/xgo-dev/llgo/internal/pclnmap"
 	"github.com/xgo-dev/llgo/internal/pclnpost"
+	"github.com/xgo-dev/llgo/internal/pgo"
 	"github.com/xgo-dev/llgo/internal/quoted"
 	"github.com/xgo-dev/llgo/internal/typepatch"
 	"github.com/xgo-dev/llgo/internal/wasmworkers"
@@ -194,12 +195,15 @@ type Config struct {
 	disableSizeSpecialization bool
 	ForceRebuild              bool // force rebuilding of packages that are already up-to-date
 	Tags                      string
-	SizeReport                bool   // print size report after successful build
-	SizeFormat                string // size report format: text,json (default text)
-	SizeLevel                 string // size aggregation level: full,module,package (default module)
-	CompilerHash              string // content hash for the running compiler (development builds only)
-	GoVersion                 string // Go language version accepted by the frontend (for example, "go1.22")
-	NoErrorColumn             bool   // omit source columns from frontend diagnostics
+	// PGOProfile is a pprof CPU profile used for hot-function inlining.
+	PGOProfile    string
+	PGO           *pgo.Profile
+	SizeReport    bool   // print size report after successful build
+	SizeFormat    string // size report format: text,json (default text)
+	SizeLevel     string // size aggregation level: full,module,package (default module)
+	CompilerHash  string // content hash for the running compiler (development builds only)
+	GoVersion     string // Go language version accepted by the frontend (for example, "go1.22")
+	NoErrorColumn bool   // omit source columns from frontend diagnostics
 
 	EscapeDiagnostics           int // -m count for explicitly selected packages
 	DependencyEscapeDiagnostics int // -m count for dependencies selected by all=
@@ -634,6 +638,9 @@ func buildInvocation(inv Invocation, plan *initialBuildPlan) (result []Package, 
 	if err != nil {
 		return nil, err
 	}
+	if err := conf.loadPGOProfile(dir); err != nil {
+		return nil, err
+	}
 	// Keep child Go invocations (notably cmptest's baseline) on the same
 	// architecture level as the LLVM build. GOOS/GOARCH retain their existing
 	// per-command handling.
@@ -819,6 +826,7 @@ func buildInvocation(inv Invocation, plan *initialBuildPlan) (result []Package, 
 	emitDebugInfo := shouldEmitDebugInfo(conf, &export)
 	emitCodeView := shouldEmitCodeView(conf, &export)
 	frontendOptions := cl.Options{
+		PGO:                      conf.PGO,
 		DisableInlineBodyImports: conf.ltoMode() == lto.Full,
 		Debug:                    emitDebugInfo,
 		DebugSymbols:             emitDebugInfo,
