@@ -232,6 +232,7 @@ func TestRunAndTestFromTestlto(t *testing.T) {
 		"./_testlto/globaldce_reflect_method_by_name_ltoplugin_concat",
 		"./_testlto/globaldce_reflect_method_by_name_ltoplugin_global",
 		"./_testlto/globaldce_reflect_method_by_name_ltoplugin_loop",
+		"./_testlto/globaldce_reflect_method_by_name_ltoplugin_snapshot_mutable",
 		"./_testlto/globaldce_reflect_method_by_name_ltoplugin_string_abi",
 	}
 	if !buildenv.Dev {
