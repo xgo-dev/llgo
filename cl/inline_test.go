@@ -1019,9 +1019,10 @@ func Use(s []byte, i, j int) []byte { return s[i:j] }
 			if local := mustNamedFunction(t, mod, "example.com/root.NewSlice2"); !local.GetEnumFunctionAttribute(alwaysInline).IsNil() {
 				t.Fatalf("runtime helper name forced a user function:\n%s", local.String())
 			}
-			runModulePasses(t, prog, mod, "default<Os>")
+			addTestOptSizeAttr(mod)
+			runModulePasses(t, prog, mod, "default<"+level.PipelineName()+">")
 			if use := mustNamedFunction(t, mod, "example.com/root.Use").String(); strings.Contains(use, name) {
-				t.Fatalf("runtime helper call survived -Os:\n%s", use)
+				t.Fatalf("runtime helper call survived %s:\n%s", level, use)
 			}
 		})
 	}
