@@ -106,6 +106,7 @@ func TestFixedSIMDBridgeLoopPhi(t *testing.T) {
 	_, bridge := buildCallerFrameSSAProgram(t, "simd/archsimd", `package archsimd
 type v128 struct { _ [0]func() }
 type Float32x4 struct { tag v128; vals [4]float32 }
+type Float64x2 struct { tag v128; vals [2]float64 }
 type Mask32x4 struct { tag v128; vals [4]int32 }
 func (x Float32x4) Add(y Float32x4) Float32x4
 `, "simd/internal/bridge", `package bridge
@@ -138,8 +139,13 @@ func OtherLoop(a, b Other, n int) Other {
 	for i := 0; i < n; i++ { a, b = b, a }
 	return a
 }
+type Float64x2 struct { archsimd.Float64x2; extra int32 }
+func MismatchLoop(a, b Float64x2, n int) Float64x2 {
+	for i := 0; i < n; i++ { a, b = b, a }
+	return a
+}
 `)
-	for _, level := range []optlevel.Level{optlevel.O2, optlevel.Os} {
+	for _, level := range []optlevel.Level{optlevel.O2, optlevel.O3, optlevel.Os} {
 		t.Run(level.String(), func(t *testing.T) {
 			prog := newLLSSAProgForTarget(t, &llssa.Target{GOOS: "linux", GOARCH: "arm64", OptLevel: level})
 			defer prog.Dispose()
@@ -152,12 +158,34 @@ func OtherLoop(a, b Other, n int) Other {
 			if err := llvm.VerifyModule(mod, llvm.ReturnStatusAction); err != nil {
 				t.Fatal(err)
 			}
-			for _, name := range []string{"Loop", "Branch", "OtherLoop", "MaskLoop"} {
+			for _, name := range []string{"Loop", "Branch", "OtherLoop", "MaskLoop", "MismatchLoop"} {
 				fn := mustNamedFunction(t, mod, "simd/internal/bridge."+name)
-				got := strings.Contains(fn.String(), "phi <")
-				want := name == "Loop" && level == optlevel.O2
-				if got != want {
-					t.Errorf("%s vector PHI = %t, want %t:\n%s", name, got, want, fn.String())
+				var vectorHeader llvm.BasicBlock
+				if name == "Loop" && (level == optlevel.O2 || level == optlevel.O3) {
+					// Loop enters the for header unconditionally before branching on i.
+					entryBranch := fn.EntryBasicBlock().LastInstruction()
+					if entryBranch.InstructionOpcode() != llvm.UncondBr || entryBranch.SuccessorsCount() != 1 {
+						t.Fatalf("unexpected Loop entry: %s", entryBranch)
+					}
+					vectorHeader = entryBranch.Successor(0)
+				}
+				for _, block := range fn.BasicBlocks() {
+					want := 0
+					if block == vectorHeader {
+						want = 2 // a and b
+					}
+					got := 0
+					for phi := block.FirstInstruction(); !phi.IsNil() && phi.InstructionOpcode() == llvm.PHI; phi = llvm.NextInstruction(phi) {
+						if phi.Type().TypeKind() == llvm.VectorTypeKind {
+							got++
+							if phi.Type() != llvm.VectorType(mod.Context().FloatType(), 4) {
+								t.Errorf("%s has unexpected vector PHI: %s", name, phi)
+							}
+						}
+					}
+					if got != want {
+						t.Errorf("%s block %s has %d vector PHIs, want %d", name, block.AsValue().Name(), got, want)
+					}
 				}
 				if strings.Contains(fn.GlobalValueType().String(), "<4 x float>") {
 					t.Errorf("%s exposes loop vector representation in its signature", name)

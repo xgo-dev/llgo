@@ -375,8 +375,9 @@ func prioritySIMDInline(fn *ssa.Function) bool {
 		types.Identical(sig.Params().At(0).Type(), types.NewSlice(lanes.Elem()))
 }
 
-// Fixed-width bridge functions keep their Go storage ABI. Within a loop, merge
-// the numeric value as a vector so the back edge can retain its lanes together.
+// At O2 and O3, a loop-header PHI of a named simd/internal/bridge type can use
+// the same-named numeric archsimd vector if their underlying types are identical.
+// Bridge function boundaries still use the Go storage type.
 func simdLoopPhiType(v *ssa.Phi, level optlevel.Level) types.Type {
 	if level != optlevel.O2 && level != optlevel.O3 {
 		return nil
@@ -386,6 +387,7 @@ func simdLoopPhiType(v *ssa.Phi, level optlevel.Level) types.Type {
 		return nil
 	}
 	block := v.Block()
+	// An incoming edge is a back edge when this block dominates its predecessor.
 	if !slices.ContainsFunc(block.Preds, block.Dominates) {
 		return nil
 	}
