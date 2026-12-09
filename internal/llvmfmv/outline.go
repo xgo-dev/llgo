@@ -62,6 +62,11 @@ func (a *wideABI) guardedOperations(fn llvm.Value, queries map[llvm.Value]uint64
 				continue
 			}
 			req := a.operation(i, c).isa
+			// Even a dominated VPCLMUL call needs the independent PCLMULQDQ
+			// check. Only the version selected by the resolver can specialize it.
+			if req&predicateBits[vpclmul512Query] != 0 {
+				continue
+			}
 			if req&^enabled != 0 && req&^(facts[bb]|enabled) == 0 {
 				sites = append(sites, guardedOperation{call: i, required: req})
 			}

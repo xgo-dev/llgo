@@ -95,6 +95,14 @@ func (a *wideABI) planFunction(fn, view llvm.Value, baseline string, contexts ma
 	isa &^= machineFeatures(fn, baseline)
 	masks := x86VersionMasks(isa)
 	plan.outline = isa&^masks[len(masks)-1] != 0
+	if vpclmul := predicateBits[vpclmul512Query]; plan.outline && isa&vpclmul != 0 {
+		// Its source guard alone cannot authorize an LLVM +vpclmulqdq leaf.
+		// Check both CPU bits at entry while preserving the other guarded
+		// instructions that a common ISA version already handles directly.
+		for _, common := range masks {
+			masks = append(masks, common|vpclmul)
+		}
+	}
 	for _, bits := range masks {
 		if bits != 0 {
 			plan.versions = append(plan.versions, localVersion{profile: profile{isa: bits}})

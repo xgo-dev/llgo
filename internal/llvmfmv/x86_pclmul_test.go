@@ -16,7 +16,8 @@ define <8 x i64> @root(<8 x i64> %x, <8 x i64> %y) {
  br i1 %ok, label %yes, label %no
 yes:
  %p = call <8 x i64> @product(<8 x i64> %x, <8 x i64> %y)
- %tail = musttail call <8 x i64> @product(<8 x i64> %p, <8 x i64> %y)
+ %bundled = call <8 x i64> @product(<8 x i64> %p, <8 x i64> %y) [ "deopt"(i32 1) ]
+ %tail = musttail call <8 x i64> @product(<8 x i64> %bundled, <8 x i64> %y)
  ret <8 x i64> %tail
 no:
  ret <8 x i64> %y
@@ -24,22 +25,37 @@ no:
 `
 
 func TestVPCLMUL512GuardMask(t *testing.T) {
-	for _, query := range []string{vpclmul512Query, X86Query("AVX512")} {
-		t.Run(query, func(t *testing.T) {
+	vpclmul := predicateBits[vpclmul512Query]
+	for _, tc := range []struct {
+		name string
+		bits uint64
+		fast bool
+	}{
+		{"neither", 0, false},
+		{"VPCLMUL only", vpclmul, false},
+		{"PCLMUL only", featurePCLMULQDQ, false},
+		{"AVX512 width", predicateBits[X86Query("AVX512")], false},
+		{"both", vpclmul | featurePCLMULQDQ, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			m := parseModule(t, guardedVPCLMUL512IR)
 			if err := Run(m, "v1"); err != nil {
 				t.Fatal(err)
 			}
-			target := cachedGuardTarget(t, m, "root", predicateBits[query])
-			hasProduct := strings.Contains(target.String(), "@llvm.x86.pclmulqdq.512(")
-			if hasProduct != (query == vpclmul512Query) {
-				t.Fatalf("with only %s, resolver selected:\n%s", query, target)
+			target := cachedGuardTarget(t, m, "root", tc.bits)
+			body := target.String()
+			if strings.Contains(body, "@llvm.x86.pclmulqdq.512(") != tc.fast ||
+				strings.Contains(stringAttribute(target, "target-features"), "+vpclmulqdq") != tc.fast {
+				t.Fatalf("with features %#x, resolver selected:\n%s", tc.bits, body)
+			}
+			if !tc.fast && !strings.Contains(body, "call i1 @feature()") {
+				t.Fatalf("fallback lost the public Go feature check:\n%s", body)
 			}
 		})
 	}
 }
 
-func TestVPCLMUL512PreservesTailCall(t *testing.T) {
+func TestVPCLMUL512PreservesSpecialCalls(t *testing.T) {
 	m := parseModule(t, guardedVPCLMUL512IR)
 	if err := Run(m, "v4"); err != nil {
 		t.Fatal(err)
@@ -52,69 +68,74 @@ func TestVPCLMUL512PreservesTailCall(t *testing.T) {
 		t.Fatal("expected an AVX512VPCLMULQDQ version")
 	}
 	body := specialized.String()
-	if !strings.Contains(body, "@llvm.x86.pclmulqdq.512") || !strings.Contains(body, "musttail call <8 x i64> @product(") {
-		t.Fatalf("expected the ordinary multiply to lower and the tail call to keep its ABI:\n%s", body)
+	if !strings.Contains(body, "@llvm.x86.pclmulqdq.512") ||
+		!strings.Contains(body, `[ "deopt"(i32 1) ]`) || !strings.Contains(body, "musttail call <8 x i64> @product(") {
+		t.Fatalf("expected the ordinary multiply to lower and both special calls to retain their operands:\n%s", body)
 	}
 }
 
-func TestVPCLMULMixedOutlineReusesSelectors(t *testing.T) {
-	for _, tc := range []struct{ vector, intrinsic string }{
-		{"<2 x i64>", "llvm.x86.pclmulqdq.256"},
-		{"<4 x i64>", "llvm.x86.pclmulqdq.256"},
-		{"<8 x i64>", "llvm.x86.pclmulqdq.512"},
-	} {
-		t.Run(tc.vector, func(t *testing.T) {
-			testVPCLMULMixedOutline(t, tc.vector, tc.intrinsic)
-		})
-	}
-}
-
-func testVPCLMULMixedOutline(t *testing.T, vector, intrinsic string) {
+// A mixed function retains its original Go guards in the portable versions.
+// The polynomial fast path must be safe even when the AVX2 query is disabled.
+func TestVPCLMULMixedDispatch(t *testing.T) {
 	const ir = `target triple = "x86_64-pc-windows-msvc"
-declare i1 @q()
-declare VECTOR @even(VECTOR, VECTOR) "llgo.x86.vpclmul512"="00"
-declare VECTOR @odd(VECTOR, VECTOR) "llgo.x86.vpclmul512"="11"
-define VECTOR @caller(VECTOR %x, VECTOR %y) {
- %before = call VECTOR @even(VECTOR %x, VECTOR %y)
- %ok = call i1 @q()
- br i1 %ok, label %yes, label %no
+declare i1 @vp() "llgo.cpu.query"="x86.avx512vpclmulqdq"
+declare i1 @avx2() "llgo.cpu.query"="x86.avx2"
+declare <2 x i64> @product(<2 x i64>, <2 x i64>) "llgo.x86.vpclmul512"="10"
+declare i128 @llvm.clmul.i128(i128, i128)
+define void @caller(ptr %p, ptr %raw, <2 x i64> %x, <2 x i64> %y) {
+ %a = call i1 @avx2()
+ br i1 %a, label %sum, label %check
+sum:
+ %v = load <8 x i32>, ptr %p
+ %w = add <8 x i32> %v, %v
+ store <8 x i32> %w, ptr %p
+ br label %check
+check:
+ %ok = call i1 @vp()
+ br i1 %ok, label %yes, label %end
 yes:
- %a = call VECTOR @even(VECTOR noundef %x, VECTOR %y)
- %b = call VECTOR @even(VECTOR %a, VECTOR zeroinitializer)
- %c = call VECTOR @odd(VECTOR %a, VECTOR %b)
- %d = call VECTOR @even(VECTOR %c, VECTOR %b) [ "deopt"(i32 1) ]
- %e = musttail call VECTOR @even(VECTOR %d, VECTOR %b)
- ret VECTOR %e
-no:
- ret VECTOR %before
+ %prod = call <2 x i64> @product(<2 x i64> %x, <2 x i64> %y)
+ store <2 x i64> %prod, ptr %p
+ %a128 = bitcast <2 x i64> %x to i128
+ %b128 = bitcast <2 x i64> %y to i128
+ %rawprod = call i128 @llvm.clmul.i128(i128 %a128, i128 %b128)
+ store i128 %rawprod, ptr %raw
+ br label %end
+end:
+ ret void
 }`
-	m := parseModule(t, strings.ReplaceAll(ir, "VECTOR", vector))
-	a := newWideABI(m)
-	defer a.data.Dispose()
-	a.recordGuardedMethod(m.NamedFunction("even"))
-	a.recordGuardedMethod(m.NamedFunction("odd"))
-	fn := m.NamedFunction("caller")
-	a.outlineBody(fn, "v1", map[llvm.Value]uint64{m.NamedFunction("q"): predicateBits[vpclmul512Query]}, 0, true)
-	if err := llvm.VerifyModule(m, llvm.ReturnStatusAction); err != nil {
-		t.Fatal(err)
-	}
-	body := fn.String()
+	vp := predicateBits[vpclmul512Query]
 	for _, tc := range []struct {
-		method string
-		imm    string
-		calls  int
-	}{{"even", "0", 2}, {"odd", "17", 1}} {
-		leaf := m.NamedFunction(symbolPrefix + "op_" + tc.method)
-		if leaf.IsNil() || !strings.Contains(leaf.String(), "@"+intrinsic+"(") ||
-			!strings.Contains(leaf.String(), ", i8 "+tc.imm+")") || !strings.Contains(stringAttribute(leaf, "target-features"), "+vpclmulqdq") ||
-			strings.Count(body, "call x86_vectorcallcc "+vector+" @"+leaf.Name()+"(") != tc.calls {
-			t.Fatal(m.String())
-		}
-	}
-	if !strings.Contains(body, vector+" noundef %x") ||
-		!strings.Contains(body, "%before = call "+vector+" @even") ||
-		!strings.Contains(body, "%d = call "+vector+" @even") ||
-		!strings.Contains(body, "musttail call "+vector+" @even") {
-		t.Fatal(body)
+		name     string
+		bits     uint64
+		wantFast bool
+	}{
+		{"AVX2 and public predicate", featureAVX2 | vp, false},
+		{"AVX2 and PCLMUL", featureAVX2 | featurePCLMULQDQ, false},
+		{"both multiply features", vp | featurePCLMULQDQ, true},
+		{"all three features", featureAVX2 | vp | featurePCLMULQDQ, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := parseModule(t, ir)
+			if err := Run(m, "v1"); err != nil {
+				t.Fatal(err)
+			}
+			if err := llvm.VerifyModule(m, llvm.ReturnStatusAction); err != nil {
+				t.Fatal(err)
+			}
+			body := cachedGuardTarget(t, m, "caller", tc.bits).String()
+			wantAVX2Check := tc.bits&featureAVX2 == 0
+			if strings.Contains(body, "call i1 @avx2()") != wantAVX2Check {
+				t.Fatalf("AVX2 check does not match mask %#x:\n%s", tc.bits, body)
+			}
+			if tc.wantFast {
+				if !strings.Contains(body, "@llvm.x86.pclmulqdq(") {
+					t.Fatalf("missing 128-bit product:\n%s", body)
+				}
+			} else if !strings.Contains(body, "call i1 @vp()") || !strings.Contains(body, "@product(") ||
+				!strings.Contains(body, "@llvm.clmul.i128(") {
+				t.Fatalf("fallback lost the public guard or portable call:\n%s", body)
+			}
+		})
 	}
 }
