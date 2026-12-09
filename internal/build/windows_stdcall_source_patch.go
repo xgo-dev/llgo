@@ -138,11 +138,11 @@ func windowsStdCallSourcePatchView(dir string, entries []os.DirEntry, ctx build.
 		if original == nil || replacement == nil || replacement.Body == nil || len(replacement.Body.List) == 0 {
 			return nil, fmt.Errorf("Windows syscall %s lacks its original signature and real Go body", name)
 		}
-		want, err := atomicSourcePatchSignature(original.Type)
+		want, err := sourcePatchSignature(original.Type)
 		if err != nil {
 			return nil, err
 		}
-		got, err := atomicSourcePatchSignature(replacement.Type)
+		got, err := sourcePatchSignature(replacement.Type)
 		if err != nil || !reflect.DeepEqual(got, want) {
 			return nil, fmt.Errorf("Windows syscall %s signature changed", name)
 		}

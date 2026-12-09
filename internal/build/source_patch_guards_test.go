@@ -122,11 +122,11 @@ func TestAtomicSourcePatchValidationGuards(t *testing.T) {
 		})
 	}
 
-	// atomicSourcePatchSignature rejects nil/unformattable AST field types.
-	if _, err := atomicSourcePatchSignature(&ast.FuncType{
+	// sourcePatchSignature rejects nil/unformattable AST field types.
+	if _, err := sourcePatchSignature(&ast.FuncType{
 		Params: &ast.FieldList{List: []*ast.Field{{Type: nil}}},
 	}); err == nil {
-		t.Fatal("expected atomicSourcePatchSignature error for nil type")
+		t.Fatal("expected sourcePatchSignature error for nil type")
 	}
 }
 
