@@ -3129,6 +3129,9 @@ func (p *context) callEx(b llssa.Builder, act llssa.DoAction, call *ssa.CallComm
 			return
 		}
 		if act == llssa.Call {
+			if folded, ok := p.foldTargetSIMDCall(b, cv, args); ok {
+				return folded
+			}
 			if folded, ok := p.foldConstantMakeValue(b, cv, call); ok {
 				return folded
 			}

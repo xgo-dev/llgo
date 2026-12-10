@@ -41,6 +41,7 @@ func TestRuntimeStatementLineInfo(t *testing.T) {
 	checkAdjacentRuntimeStack(t)
 	checkRecoveredDebugStackBounds(t, runtimeStatementMarkerLine(t, "// BOUNDS_MARK"))
 	t.Run("panic_caller", checkRuntimePanicCaller)
+	t.Run("reslice_panic_caller", checkRuntimeReslicePanicCaller)
 	t.Run("load_panic_line", checkRecoveredStaticPanicLine)
 	t.Run("store_panic_line", checkRecoveredStorePanicLine)
 	checkRecoveredIndirectPanicLine(t)
@@ -225,20 +226,23 @@ func runtimeStatementStoreNilPanic() {
 //
 //go:noinline
 func checkRuntimePanicCaller(t *testing.T) {
-	defer func() {
-		if recover() == nil {
-			t.Fatal("missing nil panic")
-		}
-		var pcs [20]uintptr
-		n := runtime.Callers(1, pcs[:])
-		for _, pc := range pcs[:n] {
-			if fn := runtime.FuncForPC(pc); fn != nil && strings.HasSuffix(fn.Name(), ".checkRuntimePanicCaller") {
-				return
-			}
-		}
-		t.Fatalf("missing original caller after nil panic: %x", pcs[:n])
-	}()
+	defer checkRecoveredCallerPC(t, ".checkRuntimePanicCaller")
 	runtimeStatementNilFrame()
+}
+
+func checkRecoveredCallerPC(t *testing.T, caller string) {
+	if recover() == nil {
+		t.Fatalf("missing panic from %s", caller)
+	}
+	var pcs [20]uintptr
+	n := runtime.Callers(1, pcs[:])
+	for _, pc := range pcs[:n] {
+		// CallersFrames adjusts the return PC and can hide a PC at the next function's entry.
+		if fn := runtime.FuncForPC(pc); fn != nil && strings.HasSuffix(fn.Name(), caller) {
+			return
+		}
+	}
+	t.Fatalf("missing caller %s in raw return PCs: %x", caller, pcs[:n])
 }
 
 //go:noinline
@@ -247,13 +251,36 @@ func runtimeStatementNilFrame() {
 	*(*int)(nil) = frame[0]
 }
 
+func checkRuntimeReslicePanicCaller(t *testing.T) {
+	defer checkRecoveredCallerPC(t, ".runtimeStatementResliceCaller")
+	runtimeStatementResliceCaller()
+}
+
+//go:noinline
+func runtimeStatementResliceCaller() {
+	runtimeStatementReslicePanic()
+}
+
+//go:noinline
+func runtimeStatementReslicePanic() {
+	s := []byte{1, 2, 3}
+	_ = s[:4]
+}
+
 func checkRecoveredIndirectPanicLine(t *testing.T) {
 	checkRecoveredPanicLine(t, "runtimeStatementIndirectBoundsPanic", runtimeStatementMarkerLine(t, "// INDIRECT_BOUNDS_PANIC_MARK"), runtimeStatementIndirectBoundsPanic)
+	checkRecoveredPanicLine(t, "runtimeStatementIndirectSlicePanic", runtimeStatementMarkerLine(t, "// INDIRECT_SLICE_PANIC_MARK"), runtimeStatementIndirectSlicePanic)
 }
 
 func runtimeStatementIndirectBoundsPanic() {
 	values := []int{0}
 	_ = values[1] // INDIRECT_BOUNDS_PANIC_MARK
+}
+
+func runtimeStatementIndirectSlicePanic() {
+	values := []int{0}
+	end := 2
+	_ = values[1:end] // INDIRECT_SLICE_PANIC_MARK
 }
 
 func checkRecoveredPanicLine(t *testing.T, function string, want int, panicFunc func()) {

@@ -180,7 +180,7 @@ func (l *frontendTypeLoader) capture(pkg Package, record *frontendExport, index 
 	// Never discard bodies that can be used by the current cross-package inliner
 	// or generic instantiator. A demand outside these contracts restarts loading
 	// from source before any backend work is published.
-	budget, _, _ := cl.FrontendInlinePolicy()
+	budget := cl.FrontendInlineBudget(l.ctx.buildConf.PGO, nil)
 	for _, fn := range record.Functions {
 		if fn.Facts.InlineCost <= budget {
 			return

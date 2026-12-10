@@ -20,6 +20,7 @@ import (
 	"regexp"
 	"testing"
 
+	"github.com/xgo-dev/llgo/internal/llvmfmv"
 	"github.com/xgo-dev/llvm"
 )
 
@@ -56,6 +57,36 @@ func TestTargetArchitectureFeatures(t *testing.T) {
 				t.Fatalf("target spec = CPU %q, features %q; want CPU %q, features %q", spec.CPU, spec.Features, test.wantCPU, test.wantFeat)
 			}
 		})
+	}
+}
+
+func TestNamedTargetSIMDBaseline(t *testing.T) {
+	Initialize(InitAll)
+	for _, name := range []string{"", "custom"} {
+		target := &Target{GOOS: "windows", GOARCH: "amd64", GOAMD64: "v4", Target: name}
+		wantFallback := name != ""
+		if target.UsesSIMDFMAFallback() != wantFallback {
+			t.Fatalf("target %q: FMA fallback = %t, want %t", name, target.UsesSIMDFMAFallback(), wantFallback)
+		}
+		prog := NewProgram(target)
+		defer prog.Dispose()
+		pkg := prog.NewPackage("p", "p")
+		mod, ctx := pkg.Module(), prog.ctx
+		ft := llvm.FunctionType(ctx.Int1Type(), nil, false)
+		query := llvm.AddFunction(mod, "avx2", ft)
+		query.AddFunctionAttr(ctx.CreateStringAttribute(llvmfmv.QueryAttribute, llvmfmv.AVX2Query))
+		caller := llvm.AddFunction(mod, "check", ft)
+		b := ctx.NewBuilder()
+		b.SetInsertPointAtEnd(ctx.AddBasicBlock(caller, "entry"))
+		b.CreateRet(b.CreateCall(ft, query, nil, ""))
+		b.Dispose()
+		if err := pkg.SpecializeSIMD(); err != nil {
+			t.Fatal(err)
+		}
+		result := caller.FirstBasicBlock().LastInstruction().Operand(0)
+		if wantFallback && result.IsACallInst().IsNil() || !wantFallback && result != llvm.ConstInt(ctx.Int1Type(), 1, false) {
+			t.Errorf("target %q: unexpected AVX2 query lowering:\n%s", name, caller.String())
+		}
 	}
 }
 

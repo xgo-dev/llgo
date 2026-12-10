@@ -40,7 +40,7 @@ func (a *wideABI) outlineBody(fn llvm.Value, baseline string, queries map[llvm.V
 	for _, s := range a.guardedOperations(fn, queries, enabled, mixed) {
 		// A call to the hardware helper must fit this version's register ABI.
 		if a.signature(s.call.CalledFunctionType()) <= floor {
-			a.outlineOperation(s.call, s.required)
+			a.outlineOperation(s.call, s.required, baseline)
 		}
 	}
 }
@@ -93,7 +93,7 @@ func reusableOperation(c llvm.Value) bool {
 	return false
 }
 
-func (a *wideABI) outlineOperation(inst llvm.Value, required uint64) {
+func (a *wideABI) outlineOperation(inst llvm.Value, required uint64, baseline string) {
 	ctx := a.mod.Context()
 	b := ctx.NewBuilder()
 	defer b.Dispose()
@@ -105,11 +105,14 @@ func (a *wideABI) outlineOperation(inst llvm.Value, required uint64) {
 	callee := inst.CalledValue()
 	// An intrinsic immediate is part of its opcode. Preserve constants in
 	// per-site wrappers, including immediate and metadata operands.
-	selector, product := a.pclmul512[callee]
-	share := product || (reusableOperation(callee) && !hasOutlineAttrs(inst))
+	op, method := a.guardedMethods[callee]
+	share := method || (reusableOperation(callee) && !hasOutlineAttrs(inst))
 	operands := make([]int, inst.ArgOperandsCount())
 	for i := range operands {
 		v := inst.Operand(i)
+		if method {
+			v = op.argument(b, v, i, len(operands))
+		}
 		if !share && !v.IsAConstant().IsNil() {
 			operands[i] = -1
 			continue
@@ -156,15 +159,18 @@ func (a *wideABI) outlineOperation(inst llvm.Value, required uint64) {
 			}
 			t := original.Type()
 			v := leaf.Param(index)
-			if v.Type() != t {
+			if !method && v.Type() != t {
 				v = b.CreateBitCast(v, t, "")
 			}
 			innerArgs = append(innerArgs, v)
 		}
 		var call llvm.Value
-		if product {
-			call = emitVPCLMUL512(b, innerArgs[0], innerArgs[1], selector)
-		} else {
+		switch {
+		case method:
+			call = op.emit(b, innerArgs, hasAVX512VL(leaf, baseline))
+		case useZMMCompress(leaf, baseline, required) && narrowVBMI2Compress(callee):
+			call = emitZMMCompress(b, innerArgs[0], innerArgs[1], innerArgs[2])
+		default:
 			call = b.CreateCall(inst.CalledFunctionType(), callee, innerArgs, "")
 			copyOutlineCallAttrs(inst, call)
 		}
@@ -177,7 +183,7 @@ func (a *wideABI) outlineOperation(inst llvm.Value, required uint64) {
 			b.CreateRet(call)
 		}
 	}
-	if product {
+	if method && ft == inst.CalledFunctionType() {
 		// The tagged method and its hardware leaf share the same vector ABI.
 		// Reuse this call so that its operands, attributes and location survive.
 		inst.SetOperand(inst.OperandsCount()-1, leaf)

@@ -94,13 +94,13 @@ func planARM64(mod llvm.Module, baseline string) error {
 		}
 		switch selector := stringAttribute(fn, ARM64PMULLAttribute); selector {
 		case "00", "01", "10", "11":
-			if !binaryUint64Vector(fn, 2) {
+			if binaryUint64VectorLanes(fn) != 2 {
 				continue
 			}
 			lanes[fn] = selector
 			for use := fn.FirstUse(); !use.IsNil(); use = use.NextUse() {
 				call := use.User()
-				if replaceableMultiplyCall(call, fn) {
+				if replaceableSIMDCall(call, fn) {
 					parent := call.InstructionParent().Parent()
 					calls[parent] = append(calls[parent], call)
 				}
@@ -165,7 +165,7 @@ func planARM64(mod llvm.Module, baseline string) error {
 					callee := i.CalledValue()
 					if queries[callee] == featurePMULL {
 						fold = append(fold, i)
-					} else if selector := lanes[callee]; selector != "" && replaceableMultiplyCall(i, callee) {
+					} else if selector := lanes[callee]; selector != "" && replaceableSIMDCall(i, callee) {
 						lowerPMULL(i, selector)
 					}
 				}

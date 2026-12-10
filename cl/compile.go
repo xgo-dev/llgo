@@ -37,6 +37,7 @@ import (
 	"github.com/xgo-dev/llgo/internal/goembed"
 	"github.com/xgo-dev/llgo/internal/goescape"
 	"github.com/xgo-dev/llgo/internal/optlevel"
+	"github.com/xgo-dev/llgo/internal/pgo"
 	"github.com/xgo-dev/llgo/internal/typepatch"
 	"golang.org/x/tools/go/ssa"
 
@@ -96,6 +97,9 @@ type Options struct {
 	// DebuggerFrames retains logical stacks for every eligible function in
 	// opt-in Wasm debugger builds, including parked goroutines.
 	DebuggerFrames bool
+	// PGO supplies profile-guided hotness for inline-body imports and
+	// alwaysinline hints.
+	PGO *pgo.Profile
 	// DisableInlineBodyImports leaves cross-package inlining to the linker.
 	DisableInlineBodyImports bool
 	// PreloadedSyntax means all Program-side source metadata was collected
@@ -223,19 +227,22 @@ type context struct {
 	inlineChecked        map[*ssa.Function]bool
 	inlineImports        map[*ssa.Function]int
 	inlineCost           int
-	debugDIVars          map[*types.Var]llssa.DIVar
-	debugAllocVars       map[*ssa.Alloc]*types.Var
-	debugAllocObjects    map[*types.Var]bool
-	debugStableParams    map[*types.Var]debugStableParam
-	runtimeCallerFuncs   map[*ssa.Function]bool
-	panicSiteFuncs       map[*ssa.Function]bool
-	gcRoots              map[ssa.Value][]llssa.Expr
-	gcClosureRoot        llssa.Expr
-	safepointEntry       bool
-	safepoints           map[ssa.Instruction]struct{}
-	pcLineSeq            uint64
-	pcLineIDs            map[pcLinePosition]uint64
-	panicSitePos         token.Pos
+
+	runtimeInlinePkg   *ssa.Package
+	runtimeInlineFns   map[string]*ssa.Function
+	debugDIVars        map[*types.Var]llssa.DIVar
+	debugAllocVars     map[*ssa.Alloc]*types.Var
+	debugAllocObjects  map[*types.Var]bool
+	debugStableParams  map[*types.Var]debugStableParam
+	runtimeCallerFuncs map[*ssa.Function]bool
+	panicSiteFuncs     map[*ssa.Function]bool
+	gcRoots            map[ssa.Value][]llssa.Expr
+	gcClosureRoot      llssa.Expr
+	safepointEntry     bool
+	safepoints         map[ssa.Instruction]struct{}
+	pcLineSeq          uint64
+	pcLineIDs          map[pcLinePosition]uint64
+	panicSitePos       token.Pos
 	// The runtime PC-line table stores file and line, but not column. Keep the
 	// last emitted position within one SSA basic block so repeated checks for a
 	// single source line can share an anchor.
@@ -921,28 +928,7 @@ func (p *context) compileFuncDecl(pkg llssa.Package, f *ssa.Function) (llssa.Fun
 		// Keep the defining entry visible to external linkname aliases, while
 		// allowing it to share a COFF group with imported function-value entries.
 		fn.Coalesce()
-		b := fn.MakeBody(1)
-		if simd.op == llssa.SIMDUnimplemented {
-			b.SIMD(simd.op, p.prog.Void(), b.Str(name))
-			b.Unreachable()
-		} else {
-			n := sig.Params().Len()
-			if sig.Recv() != nil {
-				n++
-			}
-			args := make([]llssa.Expr, n)
-			for i := range args {
-				args[i] = fn.Param(i)
-			}
-			result := b.SIMD(simd.op, p.simdResultType(f.Signature), args...)
-			if sig.Results().Len() == 0 {
-				b.Return()
-			} else {
-				b.Return(result)
-			}
-		}
-		b.EndBuild()
-		b.Dispose()
+		p.buildSIMDMethodBody(fn, f, simd)
 		return fn, nil, goFunc
 	}
 	if len(f.Blocks) != 0 {
@@ -1026,6 +1012,9 @@ func (p *context) compileFuncDecl(pkg llssa.Package, f *ssa.Function) (llssa.Fun
 			dbgGoSSADump(f)
 			dbgInstrln("==> FuncBody", name)
 			b := fn.NewBuilder()
+			if p.inlineBodiesEnabled() {
+				b.InlineCallHook = p.tryImportRuntimeInlineBody
+			}
 			if dbgEnabled {
 				pos := p.goProg.Fset.Position(f.Pos())
 				bodyPos := p.getFuncBodyPos(f)
@@ -1051,7 +1040,9 @@ func (p *context) compileFuncDecl(pkg llssa.Package, f *ssa.Function) (llssa.Fun
 					off[i] = p.compilePhis(b, block)
 				}
 			}
-			p.blkInfos = blocks.Infos(f.Blocks)
+			// Child initializers can replace p.blkInfos before the inline decision.
+			blkInfos := blocks.Infos(f.Blocks)
+			p.blkInfos = blkInfos
 			if !isCgo {
 				if p.canElideDeferSetjmp(f) {
 					p.fn.SetDeferNoSetjmp(true)
@@ -1080,6 +1071,16 @@ func (p *context) compileFuncDecl(pkg llssa.Package, f *ssa.Function) (llssa.Fun
 			}
 			p.panicSitePos = token.NoPos
 			b.EndBuild()
+			if !disableInline && !noInlineDirective && !runtimeStackNoInline &&
+				!pcLineNoInline && !usesRecover && !p.runtimeCallerFuncs[f] {
+				if p.inlineImports[f] != 0 && p.forceInlineBody(f) {
+					fn.Inline(llssa.AlwaysInline)
+				} else if p.inlineImports[f] == 0 && !isCgo && p.options.PGO == nil &&
+					p.prog.Target().OptLevel == optlevel.Os && p.inlineBodyImportsEnabled() && smallCheckedLeaf(f, blkInfos) {
+					// Keep the owner's real entry. LLVM still prices each call site.
+					fn.Inline(llssa.InlineHint)
+				}
+			}
 		})
 	}
 	return fn, nil, goFunc

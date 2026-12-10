@@ -24,6 +24,7 @@ import (
 	"go/types"
 
 	llabi "github.com/xgo-dev/llgo/internal/abi"
+	"github.com/xgo-dev/llgo/internal/optlevel"
 	"github.com/xgo-dev/llgo/runtime/abi"
 	"github.com/xgo-dev/llvm"
 )
@@ -395,8 +396,7 @@ func (b Builder) Index(x, idx Expr, takeAddr func() (addr Expr, zero bool)) Expr
 func (b Builder) Slice(x, low, high, max Expr) (ret Expr) {
 	dbgInstrf("Slice %v, %v, %v\n", x.impl, low.impl, high.impl)
 	prog := b.Prog
-	// Preserve the original widths before FitIntSize truncates wide indices.
-	// Only signed indices that fit a native int use the smaller string entry.
+	// Check the original widths before FitIntSize can truncate a wide index.
 	nativeIndices := (low.IsNil() || prog.SizeOf(low.Type) <= prog.SizeOf(prog.Int())) &&
 		(high.IsNil() || prog.SizeOf(high.Type) <= prog.SizeOf(prog.Int()))
 	var nCap Expr
@@ -438,6 +438,8 @@ func (b Builder) Slice(x, low, high, max Expr) (ret Expr) {
 		if prog.disableBoundsChecks {
 			ret.impl = b.stringSliceUnchecked(x, low, high).impl
 		} else if nativeIndices && lowSigned && highSigned {
+			// StringSlice takes signed native ints. StringSlice2 preserves wider
+			// or unsigned bounds for bounds checks and panic messages.
 			ret.impl = b.InlineCall(b.Pkg.rtFunc("StringSlice"), x, low, high).impl
 		} else {
 			ret.impl = b.InlineCall(b.Pkg.rtFunc("StringSlice2"), x, lowArg, highArg, prog.BoolVal(lowSigned), prog.BoolVal(highSigned)).impl
@@ -446,6 +448,26 @@ func (b Builder) Slice(x, low, high, max Expr) (ret Expr) {
 	case *types.Slice:
 		nEltSize = SizeOf(prog, prog.Index(x.Type))
 		nCap = b.SliceCap(x)
+		if !prog.disableBoundsChecks && lowIsNil && !high.IsNil() && max.IsNil() && nativeIndices {
+			// s[:high] keeps its data pointer and capacity. A single unsigned
+			// comparison also rejects negative indices, even when len < cap.
+			invalid := llvm.CreateICmp(b.impl, llvm.IntUGT, high.impl, nCap.impl)
+			invalid = b.impl.CreateIntrinsic(prog.Bool().ll, llvm.LookupIntrinsicID("llvm.expect"), []llvm.Value{
+				invalid, prog.BoolVal(false).impl,
+			}, "")
+			blocks := b.Func.MakeBlocks(2)
+			failure, success := blocks[0], blocks[1]
+			b.If(Expr{invalid, prog.Bool()}, failure, success)
+			b.SetBlockEx(failure, AtEnd, false)
+			if b.PanicSite != nil {
+				b.PanicSite(b)
+			}
+			b.Call(b.Pkg.rtFunc("NewSlice2"), b.SliceData(x), nEltSize, nCap, lowArg, highArg,
+				prog.BoolVal(true), prog.BoolVal(highSigned), prog.BoolVal(false))
+			b.endPanicBlock(failure)
+			b.ContinueAt(success)
+			return Expr{b.impl.CreateInsertValue(x.impl, high.impl, 1, ""), x.Type}
+		}
 		if high.IsNil() {
 			high = b.SliceLen(x)
 			highArg, highSigned = b.boundsArg(high)
@@ -487,17 +509,30 @@ func (b Builder) Slice(x, low, high, max Expr) (ret Expr) {
 		return
 	}
 	if max.IsNil() {
-		ret.impl = b.InlineCall(
-			b.Pkg.rtFunc("NewSlice2"),
-			base,
-			nEltSize,
-			nCap,
-			lowArg,
-			highArg,
-			prog.BoolVal(lowSigned),
-			prog.BoolVal(highSigned),
-			prog.BoolVal(upperIsLen),
-		).impl
+		newSlice := func() Expr {
+			return b.InlineCall(b.Pkg.rtFunc("NewSlice2"), base, nEltSize, nCap, lowArg, highArg,
+				prog.BoolVal(lowSigned), prog.BoolVal(highSigned), prog.BoolVal(upperIsLen))
+		}
+		level := prog.Target().effectiveOptLevel()
+		if x.kind == vkSlice && (level == optlevel.O2 || level == optlevel.O3) {
+			// Keep these full-width comparisons in sync with runtime.NewSlice2.
+			// Every input on the failure edge must panic in that helper.
+			limit, _ := b.boundsArg(nCap)
+			highBad := llvm.CreateICmp(b.impl, llvm.IntUGT, highArg.impl, limit.impl)
+			lowBad := llvm.CreateICmp(b.impl, llvm.IntUGT, lowArg.impl, highArg.impl)
+			failed := Expr{b.impl.CreateOr(highBad, lowBad, ""), prog.Bool()}
+			blocks := b.Func.MakeBlocks(2)
+			b.If(failed, blocks[0], blocks[1])
+			b.SetBlockEx(blocks[0], AtEnd, false)
+			if b.PanicSite != nil {
+				b.PanicSite(b)
+			}
+			newSlice() // runtime preserves the priority and signedness of the failing bound
+			b.endPanicBlock(blocks[0])
+			b.ContinueAt(blocks[1])
+			return b.sliceUnchecked(ret.Type, base, low, high, nCap)
+		}
+		ret.impl = newSlice().impl
 		return
 	}
 	ret.impl = b.InlineCall(
@@ -531,6 +566,12 @@ func (b Builder) sliceUnchecked(t Type, base, low, high, upper Expr) Expr {
 	advanced := b.Advance(base, low)
 	zero := llvm.ConstInt(capacity.Type(), 0, false)
 	hasCapacity := llvm.CreateICmp(b.impl, llvm.IntSGT, capacity, zero)
+	if !b.Prog.disableBoundsChecks {
+		// After the bounds check, a nonempty result always has remaining capacity.
+		empty := llvm.CreateICmp(b.impl, llvm.IntEQ, length, zero)
+		valid := b.impl.CreateOr(empty, hasCapacity, "")
+		b.impl.CreateIntrinsic(b.Prog.Void().ll, llvm.LookupIntrinsicID("llvm.assume"), []llvm.Value{valid}, "")
+	}
 	base.impl = llvm.CreateSelect(b.impl, hasCapacity, advanced.impl, base.impl)
 	ret := b.unsafeSlice(base, length, capacity)
 	ret.Type = t

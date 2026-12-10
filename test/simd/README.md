@@ -272,11 +272,13 @@ The compiler checks the static call closure of the official Go toolchain's
 `archsimd` dependencies now have implementations. Midway reuses these entries
 for its hardware representation and the official software bridge for emulation.
 Go helper bodies retain the toolchain's semantics, including separate multiply
-and add for wasm and fused rounding for native `MulAdd`. Windows/amd64 uses
-software FMA helpers because MinGW's `fma`/`fmaf` can overflow before cancellation.
-The float64 helper follows Go's integer-significand implementation; float32
-retains a residual before conversion to prevent double rounding. Other native
-targets use LLVM's FMA intrinsic.
+and add for wasm and fused rounding for native `MulAdd`. On Windows/amd64,
+the default target uses hardware FMA at `GOAMD64=v3` and `v4`. Lower baselines
+and named targets use software helpers unless an FMA guard selects a hardware
+version. The helpers preserve fused rounding when MinGW's `fma`/`fmaf` would
+overflow before cancellation. The float64 helper follows Go's integer-significand
+implementation. The float32 helper retains a residual before conversion to
+prevent double rounding. Other native targets use LLVM's FMA intrinsic.
 
 Bridge-operation regressions cover exhaustive byte averages, signed and
 unsigned overflow boundaries, modulo rotate counts, widening multiplication,
@@ -320,19 +322,39 @@ and direct CPU guards. A pointer-only forwarder or a function returning a
 CPU query keeps a single body. A function doing wide arithmetic through a
 pointer can choose a wider implementation even when it has no wide arguments.
 
-A direct `archsimd.X86.AVX512VPCLMULQDQ()` guard around a
-`Uint64x8.CarrylessMultiply*` call lets the selected implementation issue one
-ZMM `VPCLMULQDQ` for all four 128-bit groups. The method determines which
-half of each input group participates. A guard that also checks
-`archsimd.X86.AVX512()` observes both Go predicates.
+For direct `PermuteScalars*` and `ConcatPermuteScalars*` calls on amd64,
+valid constant selectors describe an LLVM shuffle in the caller, including
+each independent 128-bit group of a YMM or ZMM input. Dynamic and
+out-of-range selectors follow the original Go method.
 
-If another guarded operation in the same function needs an independent
-feature, such as FMA on a v1 baseline, FMV keeps its usual set of function
-versions. A version with 512-bit registers can call a small hardware helper
-at the multiply site when the VPCLMULQDQ guard is true. Narrower versions
-use the generic multiply. A 512-bit width on its own, including a Midway
-width, still uses the generic multiply. Disabling the predicate with
-`GODEBUG=cpu.vpclmulqdq=off` takes the source's fallback branch.
+A direct `archsimd.X86.AVX512VPCLMULQDQ()` guard allows one packed
+carryless multiply on `Uint64x2`, `Uint64x4`, or `Uint64x8`. The method
+selects one half of each input's 128-bit group. For `Uint64x2`, LLGo uses
+the 256-bit instruction and returns its low 128 bits. The VEX.128 encoding
+requires the separate PCLMULQDQ feature. A guard that also checks
+`archsimd.X86.AVX512()` observes both Go predicates. With independent
+guards, a version can call a shared hardware helper if the operands fit
+its register width. The register width alone does not authorize the multiply.
+Disabling the predicate with `GODEBUG=cpu.vpclmulqdq=off` takes the
+source's fallback branch.
+
+The same local selection applies to full-vector indexed permutations,
+two-source funnel shifts, packed compression, rotations, leading-zero counts
+and packed arithmetic. For example, `Uint8x16.ConcatPermute` uses VBMI,
+while `Uint8x16.Compress` and a two-source word funnel shift use VBMI2.
+A narrow EVEX encoding can require AVX512VL as well. When only the optional
+extension is guaranteed, the selected code can use a ZMM instruction and
+return its low lanes. Byte permutation repeats the short table so high
+index bits wrap correctly. Compression makes every extra mask bit inactive.
+A full-width byte or word `Expand` under VBMI2 can consume its input vector
+directly without first materializing a temporary array.
+
+Guarded floating-point conversions use the x86 truncating instructions,
+including their result for NaN, infinity, and out-of-range inputs.
+`Round` uses ties-to-even. On a low Windows baseline, floating multiply-add
+keeps its fused Go runtime fallback. A version selected by the FMA query
+can issue the single-rounding hardware operation, including alternating
+add/subtract lanes.
 
 When a function has multiple implementations, its original symbol is their
 common entry. Direct calls, calls through function values, recursion and
