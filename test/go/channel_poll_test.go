@@ -146,6 +146,17 @@ func BenchmarkChannelPollEmpty(b *testing.B) {
 	}
 }
 
+func BenchmarkSelectPollEmpty(b *testing.B) {
+	left, right := make(chan struct{}), make(chan struct{})
+	for i := 0; i < b.N; i++ {
+		select {
+		case <-left:
+		case <-right:
+		default:
+		}
+	}
+}
+
 func BenchmarkChannelBufferedRoundTrip(b *testing.B) {
 	for _, capacity := range []int{1, 64, 1024} {
 		b.Run(strconv.Itoa(capacity), func(b *testing.B) {

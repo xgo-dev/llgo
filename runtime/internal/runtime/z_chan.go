@@ -304,7 +304,7 @@ func chanBuf(p *Chan, i int) unsafe.Pointer {
 	return c.Advance(p.buf, i*p.elemsize)
 }
 
-func newChanWaiter(ch *Chan, elem unsafe.Pointer) *chanWaiter {
+func newChanWaiter(ch *Chan, elem unsafe.Pointer, send bool) *chanWaiter {
 	var sw *singleChanWaiter
 	if gp := getg(); gp != nil {
 		sw = gp.chanWaiter
@@ -323,6 +323,7 @@ func newChanWaiter(ch *Chan, elem unsafe.Pointer) *chanWaiter {
 	}
 	w.ch = ch
 	w.elem = elem
+	w.send = send
 	w.signal = &sw.signal
 	if w.synctest == nil && sw.signal.useFast() {
 		w.fastWait = true
@@ -336,31 +337,29 @@ func newChanWaiter(ch *Chan, elem unsafe.Pointer) *chanWaiter {
 
 func (w *chanWaiter) wait() waitStatus {
 	sig := w.signal
-	var status waitStatus
 	if w.fastWait {
 		sig.parkFast(&w.ch.spinCooldown, w.isHead)
-		status = w.status
-		// Clear channel/element pointers before caching, including on panic wakes,
-		// while keeping the lock-free signal initialized for reuse.
-		*w = chanWaiter{}
-		sw := (*singleChanWaiter)(unsafe.Pointer(w))
-		if gp := getg(); gp != nil && gp.chanWaiter == nil {
-			gp.chanWaiter = sw
-		} else {
-			sig.destroy()
+	} else {
+		for !w.status.done() {
+			w.synctest.Block()
+			sig.park()
 		}
-		return status
+		sig.unlock()
 	}
-	for !w.status.done() {
-		w.synctest.Block()
-		sig.park()
-	}
-	sig.unlock()
-	sig.destroy()
-	status = w.status
+
+	status := w.status
 	sw := (*singleChanWaiter)(unsafe.Pointer(w))
-	*sw = singleChanWaiter{}
-	if gp := getg(); gp != nil && gp.chanWaiter == nil {
+	gp := getg()
+	cache := gp != nil && gp.chanWaiter == nil
+	if cache && w.fastWait {
+		// Reset the whole waiter. Its enclosing slot keeps the initialized
+		// signal for newChanWaiter to reattach on reuse.
+		*w = chanWaiter{}
+	} else {
+		sig.destroy()
+		*sw = singleChanWaiter{}
+	}
+	if cache {
 		gp.chanWaiter = sw
 	}
 	return status
@@ -546,7 +545,7 @@ func ChanSend(p *Chan, v unsafe.Pointer, _ int) bool {
 		}
 		return true
 	}
-	w := newChanWaiter(p, v)
+	w := newChanWaiter(p, v, true)
 	p.sendq.enqueue(w)
 	p.unlock()
 
@@ -629,7 +628,7 @@ func ChanRecv(p *Chan, v unsafe.Pointer, _ int) (recvOK bool) {
 		}
 		return recvOK
 	}
-	w := newChanWaiter(p, v)
+	w := newChanWaiter(p, v, false)
 	p.recvq.enqueue(w)
 	p.unlock()
 
@@ -709,7 +708,7 @@ type ChanOp struct {
 	C *Chan
 
 	Val  unsafe.Pointer
-	Size int32
+	Size int32 // Part of the compiler and reflect ABI. Chan.elemsize determines the copy size.
 
 	Send bool
 }
@@ -731,9 +730,17 @@ func selectCases(ops []ChanOp, block bool) (isel int, recvOK, tryOK bool) {
 	var inline [2 * selectInlineChanCount]int
 	storage := inline[:]
 	if len(ops) > selectInlineChanCount {
-		storage = make([]int, 2*len(ops))
+		active := 0
+		for i := range ops {
+			if ops[i].C != nil {
+				active++
+			}
+		}
+		if active > selectInlineChanCount {
+			storage = make([]int, 2*active)
+		}
 	}
-	pollOrder := storage[:0:len(ops)]
+	pollOrder := storage[: 0 : len(storage)/2]
 	durable := true
 	for i, op := range ops {
 		if op.C == nil {
@@ -741,6 +748,7 @@ func selectCases(ops []ChanOp, block bool) (isel int, recvOK, tryOK bool) {
 		}
 		checkSynctestChannel(op.C)
 		pollOrder = append(pollOrder, i)
+		// The check above guarantees that every non-nil bubble is the current one.
 		if op.C.bubble == nil {
 			durable = false
 		}
@@ -761,7 +769,7 @@ func selectCases(ops []ChanOp, block bool) (isel int, recvOK, tryOK bool) {
 		return
 	}
 
-	lockOrder := storage[len(ops) : len(ops)+len(pollOrder)]
+	lockOrder := storage[len(pollOrder) : 2*len(pollOrder)]
 	copy(lockOrder, pollOrder)
 	for i := len(pollOrder) - 1; i > 0; i-- {
 		j := selectRandN(uint64(i + 1))

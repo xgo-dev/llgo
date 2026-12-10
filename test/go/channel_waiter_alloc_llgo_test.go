@@ -99,3 +99,29 @@ func TestSelectSteadyStateAllocations(t *testing.T) {
 		t.Errorf("steady-state blocking select allocated %d bytes", allocated)
 	}
 }
+
+func TestSelectWithDisabledCasesAllocations(t *testing.T) {
+	ready := make(chan struct{})
+	close(ready)
+	var off chan struct{}
+	// Nine cases exceed the inline capacity only if nil channels count.
+	poll := func() {
+		select {
+		case <-off:
+		case <-off:
+		case <-off:
+		case <-off:
+		case <-off:
+		case <-off:
+		case <-off:
+		case <-off:
+		case <-ready:
+			return
+		default:
+		}
+		t.Fatal("missed the ready channel")
+	}
+	if allocs := testing.AllocsPerRun(1000, poll); allocs != 0 {
+		t.Fatalf("select with one active case allocated %v times per poll", allocs)
+	}
+}

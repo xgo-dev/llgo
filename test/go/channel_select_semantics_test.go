@@ -112,7 +112,11 @@ func TestSelectDefaultDuringChannelHandoff(t *testing.T) {
 		}
 		channels[chosen] <- 1
 	}
-	<-done
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("channel handoff producer did not finish")
+	}
 }
 
 func TestNilChannelSendRecvBlock(t *testing.T) {
