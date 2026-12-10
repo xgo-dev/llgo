@@ -975,7 +975,7 @@ func buildInvocation(inv Invocation, plan *initialBuildPlan) (result []Package, 
 		goversion:      sourcePatchGoVersion,
 		toolTags:       sourceGo.toolTags,
 		buildFlags:     cfg.BuildFlags,
-		targetTags:     sourceTargetTags,
+		targetTags:     sourceGo.patchTargetTags(sourceTargetTags),
 		builtinFormats: !conf.disableSizeSpecialization && prepareValueFormatSupport(conf, export, frontendOptions),
 		fsSnapshot:     fsSnapshot,
 		verbose:        conf.Verbose || conf.PrintCommands,
@@ -3524,6 +3524,9 @@ func linkObjFiles(ctx *context, app string, objFiles, linkArgs []string, verbose
 	cmd := ctx.linker()
 	if ctx.linkDiagnostics != nil {
 		cmd.Stderr = ctx.linkDiagnostics
+	}
+	if ctx.buildConf.ltoMode() == lto.Thin {
+		buildArgs = append(buildArgs, nativeThinLTOCacheArgs(ctx, cmd.LinkArguments(buildArgs...))...)
 	}
 	ltoObjectArgs, err := darwinLTOObjectArgs(ctx, app, cmd, buildArgs)
 	if err != nil {

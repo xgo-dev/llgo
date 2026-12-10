@@ -70,3 +70,36 @@ func TestGo126MSVCCgoMetadataCompiler(t *testing.T) {
 		})
 	}
 }
+
+func TestCgoBindingTagModes(t *testing.T) {
+	tags := []string{"goexperiment.cgobindings"}
+	for _, tc := range []struct {
+		mode string
+		tags []string
+		want bool
+	}{{"0", tags, false}, {"1", nil, false}, {"1", tags, true}, {"bindings", tags, true}} {
+		base := []string{"arch", "reserved"}
+		cfg := sourceGoConfig{CGO_ENABLED: tc.mode, toolTags: tc.tags}
+		got := cfg.patchTargetTags(base[:1])
+		want := []string{"arch"}
+		if tc.want {
+			want = append(want, "cgobindings")
+		}
+		if !reflect.DeepEqual(got, want) || base[1] != "reserved" {
+			t.Errorf("mode %s tags %v: got %v, original %v, want %v", tc.mode, tc.tags, got, base, want)
+		}
+	}
+}
+
+func TestDevelopmentToolchainReleaseTags(t *testing.T) {
+	v := "devel go1.28-3fabb12ed4 Mon Nov 30 01:00:00 2026 +0000"
+	tags, err := releaseTagsForGoVersion(v)
+	if err != nil || len(tags) == 0 || tags[len(tags)-1] != "go1.28" {
+		t.Fatalf("release tags for %s: %v, %v", v, tags, err)
+	}
+	for _, version := range []string{"go1.27rc1", "go1.27.3", "devel go1.27-abc"} {
+		if got := sourceLanguageVersion(version); got != "go1.27" {
+			t.Errorf("%s selected %s", version, got)
+		}
+	}
+}

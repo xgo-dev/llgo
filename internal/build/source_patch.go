@@ -8,6 +8,7 @@ import (
 	"go/build"
 	"go/parser"
 	"go/token"
+	"go/version"
 	"io"
 	"os"
 	"path/filepath"
@@ -424,7 +425,21 @@ func splitSourcePatchBuildTags(s string) []string {
 	})
 }
 
+// Development toolchains report e.g. "devel go1.28-<revision> <date>".
+// Preserve the original version in cache keys, and use its language version
+// only when choosing source and runtime ABI contracts.
+func sourceLanguageVersion(v string) string {
+	if rest, ok := strings.CutPrefix(v, "devel "); ok {
+		rest, _, _ = strings.Cut(rest, " ")
+		v, _, _ = strings.Cut(rest, "-")
+	}
+	return version.Lang(v)
+}
+
 func releaseTagsForGoVersion(goVersion string) ([]string, error) {
+	if lang := sourceLanguageVersion(goVersion); lang != "" {
+		goVersion = lang
+	}
 	goVersion = strings.TrimPrefix(goVersion, "go")
 	parts := strings.Split(goVersion, ".")
 	if len(parts) < 2 {

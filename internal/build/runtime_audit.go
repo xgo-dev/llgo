@@ -134,7 +134,7 @@ func AuditRuntimeSources(conf RuntimeAuditConfig) (*RuntimeOwnership, error) {
 	cgoEnabled := source.CGO_ENABLED == "1"
 	report, err := auditRuntimeSources(conf.RuntimeDir, source.GOROOT, sourcePatchBuildContext{
 		goos: conf.GOOS, goarch: conf.GOARCH, goversion: source.GOVERSION,
-		buildFlags: flags, toolTags: source.toolTags, cgoEnabled: &cgoEnabled})
+		buildFlags: flags, targetTags: source.patchTargetTags(nil), toolTags: source.toolTags, cgoEnabled: &cgoEnabled})
 	if err != nil {
 		return nil, err
 	}
