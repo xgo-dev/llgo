@@ -77,7 +77,7 @@ func TestTwoIndexSliceFastPath(t *testing.T) {
 				return
 			}
 			branch := entry.LastInstruction()
-			if branch.InstructionOpcode() != llvm.Br || branch.SuccessorsCount() != 2 ||
+			if branch.InstructionOpcode() != llvm.CondBr || branch.SuccessorsCount() != 2 ||
 				branch.Successor(0) != block || block.LastInstruction().InstructionOpcode() != llvm.Ret {
 				t.Fatalf("expected the failing bounds check to end at NewSlice2:\n%s", function)
 			}
