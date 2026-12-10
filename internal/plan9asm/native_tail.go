@@ -191,7 +191,8 @@ func validateNativeTailTransfer(fn asm.Func, sig asm.FuncSig) (int, error) {
 			if arg.Kind == asm.OpFP && (ins.Op != "MOVD" || i != 0 || stackTouched || arg.FPOffset < 0 || arg.FPOffset%8 != 0 || arg.FPOffset >= int64(argc*8)) {
 				return 0, fmt.Errorf("unsupported ABI0 frame access: %s", ins.Raw)
 			}
-			if arg.Kind == asm.OpReg && arg.Reg == "SP" || arg.Kind == asm.OpMem && arg.Mem.Base == "SP" {
+			if arg.Kind == asm.OpReg && (arg.Reg == "SP" || arg.Reg == "RSP") ||
+				arg.Kind == asm.OpMem && (arg.Mem.Base == "SP" || arg.Mem.Base == "RSP") {
 				stackTouched = true
 			}
 		}

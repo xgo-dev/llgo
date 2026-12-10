@@ -25,10 +25,22 @@ func hashMapKeyString(key string, seed uintptr) uintptr {
 }
 
 func memequal(p, q unsafe.Pointer, size uintptr) bool {
-	if size == 0 {
+	switch {
+	case size == 0 || p == q:
 		return true
+	case size < 4:
+		return *(*byte)(p) == *(*byte)(q) &&
+			*(*byte)(add(p, size/2)) == *(*byte)(add(q, size/2)) &&
+			*(*byte)(add(p, size-1)) == *(*byte)(add(q, size-1))
+	case size < 8:
+		return readUnaligned32(p) == readUnaligned32(q) &&
+			readUnaligned32(add(p, size-4)) == readUnaligned32(add(q, size-4))
+	case size <= 16:
+		return readUnaligned64(p) == readUnaligned64(q) &&
+			readUnaligned64(add(p, size-8)) == readUnaligned64(add(q, size-8))
+	default:
+		return c.Memcmp(p, q, size) == 0
 	}
-	return c.Memcmp(p, q, size) == 0
 }
 
 func mapaccess1_faststr(t *maptype, h *hmap, ky string) unsafe.Pointer {
