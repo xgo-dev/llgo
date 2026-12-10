@@ -125,7 +125,7 @@ type Outer struct { T }
 		named := pkg.Type(typeName).Type().(*types.Named)
 		for method := range named.Methods() {
 			fn := pkg.Prog.FuncValue(method)
-			if got, want := facts.cost(fn) <= inlineBodyBudget, fn.Name() == "Small"; got != want {
+			if got, want := facts.cost(fn) <= inlineBodyBudget, fn.Name() == "Small" || fn.Name() == "Loop"; got != want {
 				t.Errorf("%s eligible = %v, want %v", fn, got, want)
 			}
 		}

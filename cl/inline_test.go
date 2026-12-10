@@ -221,6 +221,55 @@ func Sum(x, y uint64) uint64 { return dep.Sum(x, y) }
 	}
 }
 
+func TestCrossPackageInlineSimpleLoop(t *testing.T) {
+	_, root := buildCallerFrameSSAProgram(t, "example.com/dep", `package dep
+func Sum(s []int) int {
+	var n int
+	for _, v := range s { n += v }
+	return n
+}
+func SkipNegative(s []int) int {
+	sum := 0
+	for _, v := range s { if v < 0 { continue }; sum += v }
+	return sum
+}
+`, "example.com/root", `package root
+import "example.com/dep"
+func Score(s []int) int { return dep.Sum(s) + 1 }
+func Positive(s []int) int { return dep.SkipNegative(s) + 1 }
+`)
+	prog := newLLSSAProgForTarget(t, &llssa.Target{GOOS: "linux", GOARCH: "amd64", OptLevel: optlevel.Os})
+	defer prog.Dispose()
+	pkg, err := NewPackage(prog, root, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mod := pkg.Module()
+	defer mod.Dispose()
+	tests := []struct{ caller, callee string }{
+		{"Score", "Sum"},
+		{"Positive", "SkipNegative"},
+	}
+	for _, tt := range tests {
+		name := "example.com/dep." + tt.callee
+		fn := mustNamedFunction(t, mod, name)
+		if fn.IsDeclaration() || fn.Linkage() != llvm.AvailableExternallyLinkage || !fn.GetEnumFunctionAttribute(llvm.AttributeKindID("alwaysinline")).IsNil() {
+			t.Fatalf("expected an ordinary optimization-only loop body:\n%s", fn)
+		}
+		caller := mustNamedFunction(t, mod, "example.com/root."+tt.caller)
+		if !strings.Contains(caller.String(), `@"`+name+`"(`) {
+			t.Fatalf("missing direct call before optimization:\n%s", caller)
+		}
+	}
+	runModulePasses(t, prog, mod, "default<Os>")
+	for _, tt := range tests {
+		caller := mustNamedFunction(t, mod, "example.com/root."+tt.caller)
+		if strings.Contains(caller.String(), `@"example.com/dep.`+tt.callee+`"(`) {
+			t.Fatalf("loop call survived -Os:\n%s", caller)
+		}
+	}
+}
+
 func TestCrossPackageInlineCostPolicy(t *testing.T) {
 	large := "func Large(x int) int {\n"
 	for i := 1; i <= inlineBodyBudget; i++ {
@@ -236,21 +285,42 @@ func Recursive(x int) int { if x == 0 { return 0 }; return Recursive(x-1) }
 func A(x int) int { return B(x) }
 func B(x int) int { return A(x) }
 func Loop(x int) int { for x > 0 { x-- }; return x }
+func UntilZero(x int) int { for { if x == 0 { break }; x-- }; return x }
+func Sequential(s, t []int) int {
+	sum := 0
+	for _, v := range s { sum += v }
+	for _, v := range t { sum += v }
+	return sum
+}
+func Nested(n int) int {
+	sum := 0
+	for i := 0; i < n; i++ { for j := 0; j < i; j++ { sum += j } }
+	return sum
+}
+func Forever() { for {} }
+func PanicLoop(x int) { for x > 0 { x-- }; panic(x) }
 func Defers(x int) int { defer Small(x); return x }
 func Recover() any { return recover() }
 func Closure(x int) func() int { return func() int { return x } }
 `+large)
 	facts := newInlineFacts()
-	for _, name := range []string{"Kept", "Recursive", "A", "B", "Loop", "Defers", "Recover", "Closure", "Large"} {
+	for _, name := range []string{"Kept", "Recursive", "A", "B", "Defers", "Recover", "Closure", "Large"} {
 		if cost := facts.cost(pkg.Func(name)); cost <= inlineBodyBudget {
 			t.Errorf("%s accepted with cost %d", name, cost)
 		}
 	}
-	if cost := facts.cost(pkg.Func("Small")); cost > inlineBodyBudget {
-		t.Fatal("small function rejected")
+	for _, name := range []string{"Small", "Twice", "Loop", "UntilZero"} {
+		if cost := facts.cost(pkg.Func(name)); cost > inlineBodyBudget {
+			t.Errorf("%s rejected with cost %d", name, cost)
+		}
 	}
-	if cost := facts.cost(pkg.Func("Twice")); cost > inlineBodyBudget {
-		t.Fatal("small repeated callee rejected")
+	for _, name := range []string{"Nested", "Sequential", "Forever", "PanicLoop"} {
+		if info := facts.info(pkg.Func(name)); info.cost <= inlinePGOBudget || info.cold {
+			t.Errorf("%s must neither be imported nor counted as a cold call: %+v", name, info)
+		}
+	}
+	if !facts.info(pkg.Func("PanicLoop")).hasLoop {
+		t.Fatal("panic-only loop lost its loop fact")
 	}
 	count := len(facts.costs)
 	var wg sync.WaitGroup
@@ -766,16 +836,17 @@ func TestPGOInlineEligibilityAndBudget(t *testing.T) {
 	body.WriteString("return x\n}\n")
 	dep, root := buildCallerFrameSSAProgram(t, "example.com/dep", `package dep
 func Loop(x int) int { for x > 0 { x /= 3 }; return x }
-func Panic(x int) int { if x < 0 { panic(x) }; return x }
+func LargeLoop(x int) int { for x > 0 { x /= 3 }
+`+body.String()+`func Panic(x int) int { if x < 0 { panic(x) }; return x }
 //go:noinline
 func Kept(x int) int { return x+1 }
 func Hot(x int) int {
 `+body.String()+`func Cold(x int) int {
 `+body.String(), "example.com/root", `package root
 import "example.com/dep"
-func Use(x int) int { return dep.Hot(x)+dep.Cold(x)+dep.Loop(x)+dep.Panic(x)+dep.Kept(x) }
+func Use(x int) int { return dep.Hot(x)+dep.Cold(x)+dep.Loop(x)+dep.LargeLoop(x)+dep.Panic(x)+dep.Kept(x) }
 `)
-	prof := writeInlineProfile(t, "example.com/dep.Hot", "example.com/dep.Loop", "example.com/dep.Panic", "example.com/dep.Kept")
+	prof := writeInlineProfile(t, "example.com/dep.Hot", "example.com/dep.Loop", "example.com/dep.LargeLoop", "example.com/dep.Panic", "example.com/dep.Kept")
 	prog := newLLSSAProgForTarget(t, &llssa.Target{GOOS: "linux", GOARCH: "amd64", OptLevel: optlevel.Os})
 	defer prog.Dispose()
 	tracking := NewCallerTracking()
@@ -801,7 +872,11 @@ func Use(x int) int { return dep.Hot(x)+dep.Cold(x)+dep.Loop(x)+dep.Panic(x)+dep
 		if hot.IsDeclaration() || forced != (m == mod) {
 			t.Fatalf("only the imported hot body should be forced inline:\n%s", hot.String())
 		}
-		for _, name := range []string{"Cold", "Loop", "Panic", "Kept"} {
+		loop := mustNamedFunction(t, m, "example.com/dep.Loop")
+		if loop.IsDeclaration() || !loop.GetEnumFunctionAttribute(alwaysInline).IsNil() {
+			t.Fatalf("hot small loop should remain an ordinary candidate:\n%s", loop)
+		}
+		for _, name := range []string{"Cold", "LargeLoop", "Panic", "Kept"} {
 			fn := mustNamedFunction(t, m, "example.com/dep."+name)
 			if fn.IsDeclaration() != (m == mod) || !fn.GetEnumFunctionAttribute(alwaysInline).IsNil() {
 				t.Fatalf("function %s was imported or forced despite compiler policy:\n%s", name, fn.String())
@@ -1006,6 +1081,45 @@ func Indirect(f func(int) int, x int) int { return f(x) }
 	}
 }
 
+func TestStaticForcedMethodWithLoop(t *testing.T) {
+	for _, tt := range []struct {
+		name, loop string
+		wantForced bool
+	}{
+		{"loopFree", "", true},
+		{"withLoop", "for n > 0 { n /= 3 }", false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			_, root := buildCallerFrameSSAProgram(t, "bytes", `package bytes
+type Buffer struct{}
+func (b *Buffer) Grow(n int) int { return b.tryGrowByReslice(n) }
+func (*Buffer) tryGrowByReslice(n int) int {
+`+tt.loop+`
+	return n
+}
+`, "example.com/root", `package root
+import "bytes"
+func Use(b *bytes.Buffer, n int) int { return b.Grow(n) }
+`)
+			prog := newLLSSAProgForTarget(t, &llssa.Target{GOOS: "linux", GOARCH: "amd64", OptLevel: optlevel.Os})
+			defer prog.Dispose()
+			pkg, err := NewPackage(prog, root, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			mod := pkg.Module()
+			defer mod.Dispose()
+			fn := mustNamedFunction(t, mod, "bytes.(*Buffer).tryGrowByReslice")
+			if fn.IsDeclaration() || fn.Linkage() != llvm.AvailableExternallyLinkage {
+				t.Fatalf("expected an imported helper body:\n%s", fn)
+			}
+			if got := !fn.GetEnumFunctionAttribute(llvm.AttributeKindID("alwaysinline")).IsNil(); got != tt.wantForced {
+				t.Fatalf("alwaysinline = %v, want %v:\n%s", got, tt.wantForced, fn)
+			}
+		})
+	}
+}
+
 func TestStaticForcedMethodSelection(t *testing.T) {
 	dep, _, _ := buildGoSSAPkg(t, `package bytes
 type Buffer struct{}
@@ -1018,6 +1132,9 @@ func tryGrowByReslice() {}
 		fn := dep.Prog.LookupMethod(types.NewPointer(dep.Type(name).Type()), dep.Pkg, "tryGrowByReslice")
 		if staticForceInline(fn) != (name == "Buffer") {
 			t.Errorf("unexpected forced-inlining policy for %s", fn)
+		}
+		if (&context{}).forceInlineBody(fn) {
+			t.Errorf("%s forced without inline facts", fn)
 		}
 	}
 	if staticForceInline(dep.Func("tryGrowByReslice")) || staticForceInline(nil) {

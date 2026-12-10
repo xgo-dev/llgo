@@ -31,6 +31,7 @@ const (
 
 type inlineCost struct {
 	cost      int
+	hasLoop   bool
 	recursive bool
 	limited   bool
 	cold      bool
@@ -115,6 +116,7 @@ func analyzeInlineCost(fn *ssa.Function, costs map[*ssa.Function]inlineCost, act
 	active[fn] = true
 	defer delete(active, fn)
 	cost := 0
+	var loopHeader *ssa.BasicBlock
 	hasPanic := false
 	hasReturn := false
 	var globals []*ssa.Global
@@ -122,7 +124,12 @@ func analyzeInlineCost(fn *ssa.Function, costs map[*ssa.Function]inlineCost, act
 	for _, block := range fn.Blocks {
 		for _, succ := range block.Succs {
 			if succ.Dominates(block) {
-				return reject // Keep loops out of the initial import policy.
+				// A continue can add another back edge to the same loop header.
+				if len(succ.Succs) != 2 || (loopHeader != nil && loopHeader != succ) {
+					return reject
+				}
+				loopHeader = succ
+				budget = inlineBodyBudget
 			}
 		}
 		for _, instr := range block.Instrs {
@@ -171,13 +178,14 @@ func analyzeInlineCost(fn *ssa.Function, costs map[*ssa.Function]inlineCost, act
 			}
 		}
 	}
+	result.hasLoop = loopHeader != nil
 	if hasPanic {
-		// Importing an explicit panic loses its frame on targets without
-		// inline frame metadata. A call to a panic-only helper is still cheap.
-		result.cold = !hasReturn
+		// Preserve the panic frame. Only discount loop-free panic-only helpers,
+		// since a loop can do unbounded work before reaching the panic.
+		result.cold = !hasReturn && !result.hasLoop
 		return result
 	}
-	result = inlineCost{cost: cost, globals: globals}
+	result.cost, result.globals = cost, globals
 	return result
 }
 
@@ -347,10 +355,9 @@ func ResolveInlineTarget(fn *ssa.Function, patches Patches) *ssa.Function {
 	return nil
 }
 
-// staticForceInline lists the tiny lowering helpers whose imported
-// copies must be inlined even at -Os. Keep this list narrow: alwaysinline
-// duplicates the body at every call site. Match package and receiver, not
-// just the function name: a user package may define the same symbol.
+// staticForceInline identifies helpers eligible for alwaysinline without PGO.
+// Keep the list narrow because inlining duplicates code at call sites. Match
+// the package and receiver to avoid picking an unrelated function of the same name.
 func staticForceInline(fn *ssa.Function) bool {
 	if fn == nil || fn.Pkg == nil || fn.Pkg.Pkg == nil {
 		return false
@@ -396,15 +403,20 @@ func smallInlineFunc(fn *ssa.Function) bool {
 	return true
 }
 
-// forceInlineBody reports whether fn should carry alwaysinline and use the
-// extended import budget. With PGO, the decision comes from the profile; the
-// static list is the fallback when no profile is supplied.
+// forceInlineBody reports whether the imported body should carry alwaysinline.
+// LLVM decides whether to inline loops, including those in replacement helpers.
 func (p *context) forceInlineBody(fn *ssa.Function) bool {
+	if p.inlineFacts == nil {
+		return false
+	}
+	facts := p.inlineFacts.info(fn)
+	if facts.hasLoop {
+		return false
+	}
 	if p.options.PGO == nil {
 		return staticForceInline(fn)
 	}
-	return p.inlineFacts != nil && p.options.PGO.Hot(pgoFuncName(fn)) && smallInlineFunc(fn) &&
-		p.inlineFacts.cost(fn) <= inlinePGOBudget
+	return p.options.PGO.Hot(pgoFuncName(fn)) && smallInlineFunc(fn) && facts.cost <= inlinePGOBudget
 }
 
 // runtimeInlineFunc resolves a lowering helper from the runtime package once
