@@ -203,15 +203,16 @@ type packageSection struct {
 	EmbedFiles            []embedFileDigest `yaml:"embed_files,omitempty"`
 	AltEmbedFiles         []embedFileDigest `yaml:"alt_embed_files,omitempty"`
 	OtherFiles            []fileDigest      `yaml:"other_files,omitempty"`
-	CgoEnvFlags           orderedStringMap  `yaml:"cgo_env_flags,omitempty"`
+	Plan9AsmFiles         []plan9AsmDigest  `yaml:"plan9asm_files,omitempty"`
 	LLGoFiles             []llgoFileDigest  `yaml:"llgo_files,omitempty"`
+	CgoEnvFlags           orderedStringMap  `yaml:"cgo_env_flags,omitempty"`
 	RewriteVars           orderedStringMap  `yaml:"rewrite_vars,omitempty"`
 }
 
 func (s *packageSection) empty() bool {
 	return s.GoVersion == "" && s.FrontendInputs == "" && len(s.DeadInits) == 0 && len(s.InitializerGuards) == 0 && !s.EmscriptenRuntimeFree && !s.GeneratedValueFormat && !s.SpecializeValueFormat && s.StdoutWriter == "" && !s.BinaryCodecAccessor && !s.SpecializeBinary && len(s.CodecInitDrops) == 0 && !s.SpecializeJSON && s.PkgPath == "" && s.PkgID == "" && len(s.GoFiles) == 0 && len(s.AltGoFiles) == 0 &&
 		len(s.EmbedFiles) == 0 && len(s.AltEmbedFiles) == 0 &&
-		len(s.OtherFiles) == 0 && len(s.LLGoFiles) == 0 && len(s.CgoEnvFlags) == 0 && len(s.RewriteVars) == 0 && s.PthreadStackSize == 0
+		len(s.OtherFiles) == 0 && len(s.Plan9AsmFiles) == 0 && len(s.LLGoFiles) == 0 && len(s.CgoEnvFlags) == 0 && len(s.RewriteVars) == 0 && s.PthreadStackSize == 0
 }
 
 // manifestBuilder builds manifest text with sorted sections.

@@ -39,9 +39,10 @@ jobs:
     # Individual Go test packages retain their existing timeout limits.
     # Native PCLN integration can relink each fixture; retain room for the
     # serial coverage suites and their upload on a cold Linux cache.
+    # Linux also downloads the cross toolchains for the emulated AES tests.
     # macOS has hit 120 minutes during embedded tests on a cold runner.
     # Reserve time for those tests, symbol checks, uploads, and cleanup.
-    timeout-minutes: ${{ matrix.os == 'macos-latest' && 150 || matrix.windows_abi != '' && 120 || 90 }}
+    timeout-minutes: ${{ (matrix.os == 'ubuntu-latest' || matrix.os == 'macos-latest') && 150 || 120 }}
     strategy:
       fail-fast: false
       matrix:

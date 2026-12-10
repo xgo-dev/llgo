@@ -15,11 +15,21 @@ import (
 	extplan9asm "github.com/xgo-dev/plan9asm"
 )
 
-func plan9asmTranslateOptions(conf *Config, targetTags []string) llplan9asm.TranslateOptions {
-	opt := llplan9asm.TranslateOptions{GOARM: conf.GOARM, GOAMD64: conf.GOAMD64}
+func plan9asmTranslateOptions(ctx *context) llplan9asm.TranslateOptions {
+	conf := ctx.buildConf
+	opt := llplan9asm.TranslateOptions{
+		GOROOT: ctx.commands.lookup("GOROOT"), Overlay: conf.Overlay,
+		GO386: conf.GO386, GOARM: conf.GOARM, GOAMD64: conf.GOAMD64, GOARM64: conf.GOARM64,
+		SourceGoVersion: conf.sourceGoVersion,
+		ToolTags:        conf.toolTags,
+		Environment:     ctx.commands.environ,
+	}
+	if conf.sourceGoVersion != "" {
+		opt.Environment = withEnv(opt.Environment, "GOEXPERIMENT="+conf.sourceGoExperiment)
+	}
+	targetTags := ctx.crossCompile.BuildTags
 	tags := splitSourcePatchBuildTags(conf.Tags)
-	opt.NativeBDWGC = conf.Goarch == "arm64" &&
-		(conf.Goos == "darwin" || conf.Goos == "linux") &&
+	opt.NativeBDWGC = conf.Goarch == "arm64" && (conf.Goos == "darwin" || conf.Goos == "linux") &&
 		!slices.Contains(tags, "nogc") && !slices.Contains(tags, "baremetal") &&
 		!slices.Contains(targetTags, "nogc") && !slices.Contains(targetTags, "baremetal")
 	if conf.Goarch == "386" && conf.GO386 == "softfloat" {
@@ -66,14 +76,16 @@ func compiledPkgSFiles(ctx *context, pkg *packages.Package) ([]string, error) {
 			// Some stdlib .s files are placeholders without any TEXT bodies
 			// (e.g. runtime/debug/debug.s). They carry no executable asm and
 			// are safe to ignore.
-			hasText, err := llplan9asm.HasAnyTextAsm(ctx.buildConf.Overlay, sfiles)
-			if err != nil {
-				return nil, fmt.Errorf("%s: inspect asm files: %w", pkg.PkgPath, err)
+			opt := plan9asmTranslateOptions(ctx)
+			for _, file := range sfiles {
+				source, err := preprocessPlan9AsmForPkg(ctx, pkg, file, opt)
+				if err != nil {
+					return nil, fmt.Errorf("%s: inspect asm file %s: %w", pkg.PkgPath, file, err)
+				}
+				if llplan9asm.HasTextAsmSource(source) {
+					return nil, fmt.Errorf("%s: selected .s files require plan9asm translation; add support or whitelist via runtime/build.go hasAltPkg", pkg.PkgPath)
+				}
 			}
-			if !hasText {
-				return nil, nil
-			}
-			return nil, fmt.Errorf("%s: selected .s files require plan9asm translation; add support or whitelist via runtime/build.go hasAltPkg", pkg.PkgPath)
 		}
 		return nil, nil
 	}
@@ -85,23 +97,43 @@ func compileSelectedPkgSFiles(ctx *context, aPkg *aPackage, pkg *packages.Packag
 		return nil, fmt.Errorf("%s: missing types (needed for asm signatures)", pkg.PkgPath)
 	}
 
+	sources, err := captureSelectedPlan9Asm(ctx, pkg, sfiles)
+	if err != nil {
+		return nil, err
+	}
+	nativePlan, err := planNativeAsmComponents(ctx, pkg, sources)
+	if err != nil {
+		return nil, err
+	}
+	if err := bindNativeAsmExports(ctx, aPkg, pkg, nativePlan); err != nil {
+		return nil, err
+	}
 	skipDarwinDynimportTrampolines := shouldCheckDarwinDynimportTrampolineAsm(ctx, pkg)
 	objFiles := make([]string, 0, len(sfiles))
-	for _, sfile := range sfiles {
-		src, err := llplan9asm.ReadFileWithOverlay(ctx.buildConf.Overlay, sfile)
-		if err != nil {
-			return nil, fmt.Errorf("%s: read %s: %w", pkg.PkgPath, sfile, err)
-		}
+	for _, input := range sources {
+		sfile, src := input.path, input.source
+		opt := plan9asmTranslateOptions(ctx)
+		// Native routing, the trampoline filter and typed translation must all
+		// see the same source. Do not expand macro output a second time.
+		opt.SourcePreprocessed = true
 		if shouldSkipDarwinDynimportTrampolineAsm(skipDarwinDynimportTrampolines, sfile, src) {
 			continue
 		}
-		mod, native, err := translateForeignNativeAsm(ctx, aPkg, pkg, src)
+		var mod gllvm.Module
+		nativeOptions, native := nativePlan.files[sfile]
 		if native {
+			mod, err = extplan9asm.TranslateNativeModule(aPkg.LPkg.Module().Context(), src, nativeOptions)
 			if err != nil {
 				return nil, fmt.Errorf("%s: native assembly %s: %w", pkg.PkgPath, sfile, err)
 			}
+			mod.SetTarget(ctx.prog.Target().Spec().Triple)
+			mod.SetDataLayout(ctx.prog.DataLayout())
+			if err := externalizeNativeCodeAliases(aPkg.LPkg.Module(), mod, nativePlan); err != nil {
+				mod.Dispose()
+				return nil, err
+			}
 		} else {
-			tr, err := llplan9asm.TranslateSourceModuleForPkgWithOptions(pkg, sfile, src, ctx.buildConf.Goos, ctx.buildConf.Goarch, plan9asmTranslateOptions(ctx.buildConf, ctx.crossCompile.BuildTags))
+			tr, err := llplan9asm.TranslateSourceModuleForPkgWithOptions(pkg, sfile, src, ctx.buildConf.Goos, ctx.buildConf.Goarch, opt)
 			if err != nil {
 				// Some stdlib .s files are comment-only placeholders (e.g. internal/cpu/cpu.s).
 				// Skip those silently.
@@ -188,7 +220,7 @@ func compileSelectedPkgSFiles(ctx *context, aPkg *aPackage, pkg *packages.Packag
 // data-only assembly member from the package archive.
 func externalizePlan9DataGlobals(goMod, asmMod gllvm.Module, td gllvm.TargetData) error {
 	for asmGlobal := asmMod.FirstGlobal(); !asmGlobal.IsNil(); asmGlobal = gllvm.NextGlobal(asmGlobal) {
-		if asmGlobal.Initializer().IsNil() {
+		if asmGlobal.Initializer().IsNil() || asmGlobal.Linkage() == gllvm.InternalLinkage || asmGlobal.Linkage() == gllvm.PrivateLinkage {
 			continue
 		}
 		goGlobal := goMod.NamedGlobal(asmGlobal.Name())
@@ -327,12 +359,29 @@ func plan9asmSigsForPkg(ctx *context, pkgPath string) (map[string]struct{}, erro
 	if err != nil {
 		return nil, err
 	}
-	for _, sfile := range sfiles {
-		src, err := llplan9asm.ReadFileWithOverlay(ctx.buildConf.Overlay, sfile)
-		if err != nil {
-			return nil, fmt.Errorf("%s: read %s: %w", pkg.PkgPath, sfile, err)
+	sources, err := captureSelectedPlan9Asm(ctx, pkg, sfiles)
+	if err != nil {
+		return nil, err
+	}
+	nativePlan, err := planNativeAsmComponents(ctx, pkg, sources)
+	if err != nil {
+		return nil, err
+	}
+	for _, input := range sources {
+		sfile, src := input.path, input.source
+		opt := plan9asmTranslateOptions(ctx)
+		if nativeOptions, native := nativePlan.files[sfile]; native {
+			// Role inventory must not invent an external provider before its
+			// selected dependency has compiler-owned export metadata.
+			if len(nativePlan.unresolved[sfile]) == 0 {
+				if _, _, err := extplan9asm.TranslateNativeSource(src, nativeOptions); err != nil {
+					return nil, err
+				}
+			}
+			continue
 		}
-		tr, err := llplan9asm.TranslateSourceForPkgWithOptions(pkg, sfile, src, ctx.buildConf.Goos, ctx.buildConf.Goarch, plan9asmTranslateOptions(ctx.buildConf, ctx.crossCompile.BuildTags))
+		opt.SourcePreprocessed = true
+		tr, err := llplan9asm.TranslateSourceForPkgWithOptions(pkg, sfile, src, ctx.buildConf.Goos, ctx.buildConf.Goarch, opt)
 		if err != nil {
 			if strings.Contains(err.Error(), "no TEXT directive found") {
 				continue

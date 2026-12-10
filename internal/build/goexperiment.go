@@ -9,6 +9,8 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+
+	llplan9asm "github.com/xgo-dev/llgo/internal/plan9asm"
 )
 
 // sourceGoConfig records the toolchain and effective feature tags used to select
@@ -22,7 +24,18 @@ type sourceGoConfig struct {
 	CGO_ENABLED  string
 	GOENV        string
 	cgoFlags     []string
-	toolTags     []string
+	GOPATH       string
+	GOMODCACHE   string
+	GOCACHE      string
+	// Preserve the actual SDK setting separately from its canonical cache key.
+	originalExperiment string
+	// True when `go env GOVERSION` reported a non-standard distro/experiment/devel
+	// build (for example Fedora's "go1.26.11 X:strictfipsruntime"). In that case
+	// setting GOTOOLCHAIN from GOROOT/VERSION ("go1.26.11") would make cmd/go
+	// download a different upstream toolchain whose GOROOT does not match
+	// sourcePatchGOROOT.
+	nonStandardLauncher bool
+	toolTags            []string
 }
 
 func resolveSourceGoConfig(commands commandEnv, experiment string, buildFlags ...string) (sourceGoConfig, error) {
@@ -30,7 +43,10 @@ func resolveSourceGoConfig(commands commandEnv, experiment string, buildFlags ..
 		commands.environ = withEnv(commands.environ, "GOEXPERIMENT="+experiment)
 	}
 	var cfg sourceGoConfig
-	cmd := commands.configure(exec.Command("go", "env", "-json", "GOROOT", "GOVERSION", "GOEXPERIMENT", "GOFLAGS", "CGO_ENABLED", "GOENV"))
+	cmd := commands.configure(exec.Command("go", "env", "-json",
+		"GOROOT", "GOVERSION", "GOEXPERIMENT", "GOFLAGS",
+		"CGO_ENABLED", "GOENV",
+		"GOPATH", "GOMODCACHE", "GOCACHE"))
 	output, err := cmd.Output()
 	if err != nil {
 		return cfg, sourceGoConfigError("resolve Go source configuration", err)
@@ -41,6 +57,12 @@ func resolveSourceGoConfig(commands commandEnv, experiment string, buildFlags ..
 	if cfg.GOROOT == "" || cfg.GOVERSION == "" {
 		return cfg, fmt.Errorf("Go source configuration is missing GOROOT or GOVERSION")
 	}
+	cfg.nonStandardLauncher = !standardToolchainVersion(cfg.GOVERSION)
+	cfg.GOVERSION, err = llplan9asm.AssemblySDKVersion(cfg.GOROOT)
+	if err != nil {
+		return cfg, fmt.Errorf("read selected SDK version: %w", err)
+	}
+	cfg.originalExperiment = cfg.GOEXPERIMENT
 	cfg.cgoFlags = resolveCgoFlagOverrides(commands, cfg.GOENV)
 	// An empty environment value makes cmd/go consult GOENV again. A comma
 	// means the same default experiment set but pins that choice even if GOENV
@@ -49,7 +71,7 @@ func resolveSourceGoConfig(commands commandEnv, experiment string, buildFlags ..
 	if resolvedExperiment == "" {
 		resolvedExperiment = ","
 	}
-	commands.environ = withResolvedGoToolchain(commands.environ, cfg.GOVERSION)
+	commands.environ = withResolvedGoToolchain(commands.environ, cfg.resolvedToolchainVersion())
 	commands.environ = withEnv(commands.environ, "GOROOT="+cfg.GOROOT, "GOEXPERIMENT="+resolvedExperiment)
 	// Query the resolved compiler while preserving the invocation's module,
 	// workspace, and GOFLAGS settings. The launcher on PATH may be a different
@@ -90,6 +112,15 @@ func sourceGoConfigError(action string, err error) error {
 	return fmt.Errorf("%s: %w", action, err)
 }
 
+func (cfg sourceGoConfig) releaseVersion() string { return llplan9asm.SDKReleaseVersion(cfg.GOVERSION) }
+
+func (cfg sourceGoConfig) resolvedToolchainVersion() string {
+	if cfg.nonStandardLauncher {
+		return ""
+	}
+	return cfg.GOVERSION
+}
+
 var cgoFlagNames = []string{"CGO_CPPFLAGS", "CGO_CFLAGS", "CGO_CXXFLAGS", "CGO_LDFLAGS"}
 
 func resolveCgoFlagOverrides(commands commandEnv, goenv string) []string {
@@ -121,7 +152,17 @@ func resolveCgoFlagOverrides(commands commandEnv, goenv string) []string {
 }
 
 func (cfg sourceGoConfig) apply(environ []string) []string {
-	environ = withEnv(withResolvedGoToolchain(environ, cfg.GOVERSION),
-		"GOROOT="+cfg.GOROOT, "GOEXPERIMENT="+cfg.GOEXPERIMENT, "CGO_ENABLED="+cfg.CGO_ENABLED)
+	environ = withEnv(withResolvedGoToolchain(environ, cfg.resolvedToolchainVersion()),
+		"GOROOT="+cfg.GOROOT,
+		"GOEXPERIMENT="+cfg.GOEXPERIMENT,
+		"CGO_ENABLED="+cfg.CGO_ENABLED,
+	)
+	for _, setting := range []struct{ key, value string }{
+		{"GOPATH", cfg.GOPATH}, {"GOMODCACHE", cfg.GOMODCACHE}, {"GOCACHE", cfg.GOCACHE},
+	} {
+		if setting.value != "" {
+			environ = withEnv(environ, setting.key+"="+setting.value)
+		}
+	}
 	return withEnv(environ, cfg.cgoFlags...)
 }
