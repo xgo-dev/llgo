@@ -353,3 +353,31 @@ func TestCrossPackageInlinePatchedMethodGuards(t *testing.T) {
 		})
 	}
 }
+
+func TestCrossPackageInlinePatchedSIMDBudget(t *testing.T) {
+	arch, alt := buildCallerFrameSSAProgram(t, "simd/archsimd", `package archsimd
+type v128 struct { _ [0]func() }
+type Float32x4 struct { tag v128; vals [4]float32 }
+func (x Float32x4) Len() int { return 4 }
+`, abi.PatchPathPrefix+"simd/archsimd", `package archsimd
+type v128 struct { _ [0]func() }
+type Float32x4 struct { tag v128; vals [4]float32 }
+func (x Float32x4) Len() int { return len(x.vals) + int(x.vals[0]) }
+`)
+	patch := Patch{Alt: alt, Types: typepatch.Clone(alt.Pkg)}
+	typepatch.Merge(patch.Types, arch.Pkg, nil, false)
+	prog := newLLSSAProgForTarget(t, &llssa.Target{GOOS: "linux", GOARCH: "amd64", OptLevel: optlevel.O2})
+	defer prog.Dispose()
+	root := prog.NewPackage("root", "example.com/root")
+	defer root.Module().Dispose()
+	ctx := &context{prog: prog, pkg: root, goProg: arch.Prog, inlineFacts: newInlineFacts(),
+		patches: Patches{arch.Pkg.Path(): patch},
+		loaded:  map[*types.Package]*pkgInfo{arch.Pkg: {kind: PkgNormal}, alt.Pkg: {kind: PkgNormal}},
+	}
+	orig := arch.Prog.LookupMethod(arch.Type("Float32x4").Type(), arch.Pkg, "Len")
+	replacement := alt.Prog.LookupMethod(alt.Type("Float32x4").Type(), alt.Pkg, "Len")
+	ctx.importInlineBody(orig)
+	if ctx.inlineImports[replacement] == 0 || ctx.inlineCost == 0 {
+		t.Fatalf("patched Len should import with a charge to the ordinary budget, got depth=%d cost=%d", ctx.inlineImports[replacement], ctx.inlineCost)
+	}
+}

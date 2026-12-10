@@ -308,6 +308,63 @@ func simdPartialLoadType(f *ssa.Function, arch string) types.Type {
 	return result
 }
 
+// A fixed-width bridge wrapper only converts types around a direct call to
+// the same archsimd operation. The emulated representation has its own body.
+func forwardedArchSIMD(fn *ssa.Function) *ssa.Function {
+	if len(fn.Blocks) != 1 {
+		return nil
+	}
+	var target *ssa.Function
+	for _, instr := range fn.Blocks[0].Instrs {
+		switch instr := instr.(type) {
+		case *ssa.Call:
+			callee := instr.Call.StaticCallee()
+			if target != nil || callee == nil || callee.Pkg == nil ||
+				callee.Pkg.Pkg.Path() != "simd/archsimd" || callee.Name() != fn.Name() {
+				return nil
+			}
+			target = callee
+		case *ssa.ChangeType, *ssa.Return, *ssa.DebugRef:
+		default:
+			return nil
+		}
+	}
+	return target
+}
+
+// Prefer the Go bodies of fixed-width Len and full slice loads. LLVM can
+// then fold the lane count and inline the checked conversion to an array.
+func prioritySIMDInline(fn *ssa.Function) bool {
+	switch fn.Pkg.Pkg.Path() {
+	case "simd/internal/bridge":
+		fn = forwardedArchSIMD(fn)
+		if fn == nil {
+			return false
+		}
+	case "simd/archsimd":
+	default:
+		return false
+	}
+	sig := fn.Signature
+	if sig.Results().Len() != 1 {
+		return false
+	}
+	result := sig.Results().At(0).Type()
+	if recv := sig.Recv(); recv != nil {
+		if fn.Name() != "Len" || sig.Params().Len() != 0 || !types.Identical(result, types.Typ[types.Int]) {
+			return false
+		}
+		_, ok := llssa.SIMDVectorShape(recv.Type())
+		return ok
+	}
+	if sig.Params().Len() != 1 {
+		return false
+	}
+	lanes, ok := llssa.SIMDNumericShape(result)
+	return ok && fn.Name() == "Load"+types.Unalias(result).(*types.Named).Obj().Name() &&
+		types.Identical(sig.Params().At(0).Type(), types.NewSlice(lanes.Elem()))
+}
+
 // Resolve only declared official operations, never synthetic wrapper names.
 // Direct calls and calls inside the existing SSA wrappers use this same path.
 func lookupSIMD(fn *ssa.Function, arch string) (simdOperation, bool) {

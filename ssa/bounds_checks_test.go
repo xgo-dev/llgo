@@ -6,6 +6,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/xgo-dev/llgo/internal/optlevel"
 	"github.com/xgo-dev/llgo/ssa"
 	"github.com/xgo-dev/llgo/ssa/ssatest"
 	"github.com/xgo-dev/llvm"
@@ -39,6 +40,72 @@ func TestBoundsCheckModesIR(t *testing.T) {
 	}
 	if got := strings.Count(unchecked, "select i1"); got < 4 {
 		t.Errorf("unchecked IR contains %d select operations, want at least 4", got)
+	}
+}
+
+// A wide unsigned high bound on 386 can have a valid low word. The
+// slicing fast path must compare the original i64 before using that word.
+func TestTwoIndexSliceFastPath(t *testing.T) {
+	for _, level := range []optlevel.Level{optlevel.O0, optlevel.O1, optlevel.O2, optlevel.O3, optlevel.Os, optlevel.Oz} {
+		t.Run(level.String(), func(t *testing.T) {
+			prog := ssatest.NewProgram(t, &ssa.Target{GOOS: "windows", GOARCH: "386", OptLevel: level})
+			t.Cleanup(prog.Dispose)
+			slice := types.NewSlice(types.Typ[types.Int32])
+			params := types.NewTuple(
+				types.NewVar(0, nil, "s", slice),
+				types.NewVar(0, nil, "i", types.Typ[types.Int]),
+				types.NewVar(0, nil, "j", types.Typ[types.Uint64]),
+			)
+			result := types.NewTuple(types.NewVar(0, nil, "", slice))
+			pkg := prog.NewPackage("bounds", "example.com/bounds")
+			fn := pkg.NewFunc("slice", types.NewSignatureType(nil, nil, nil, params, result, false), ssa.GoDecl)
+			b := fn.MakeBody(1)
+			b.Return(b.Slice(fn.Param(0), fn.Param(1), fn.Param(2), ssa.Expr{}))
+			b.EndBuild()
+			function := pkg.Module().NamedFunction(fn.Name())
+			helper := pkg.Module().NamedFunction(ssa.PkgRuntime + ".NewSlice2")
+			if helper.IsNil() || helper.FirstUse().IsNil() || !helper.FirstUse().NextUse().IsNil() {
+				t.Fatalf("expected one NewSlice2 call:\n%s", function)
+			}
+			call := helper.FirstUse().User()
+			block := call.InstructionParent()
+			entry := function.EntryBasicBlock()
+			if level != optlevel.O2 && level != optlevel.O3 {
+				if block != entry {
+					t.Fatalf("expected the runtime to construct the slice:\n%s", function)
+				}
+				return
+			}
+			branch := entry.LastInstruction()
+			if branch.InstructionOpcode() != llvm.Br || branch.SuccessorsCount() != 2 ||
+				branch.Successor(0) != block || block.LastInstruction().InstructionOpcode() != llvm.Ret {
+				t.Fatalf("expected the failing bounds check to end at NewSlice2:\n%s", function)
+			}
+			// Check the branch's operands against the full-width index and the
+			// values passed to the runtime, regardless of comparison order.
+			failed := branch.Operand(0)
+			if failed.IsABinaryOperator().IsNil() || failed.InstructionOpcode() != llvm.Or {
+				t.Fatalf("expected a branch on either invalid bound:\n%s", function)
+			}
+			high := function.Param(2)
+			var aboveCap, aboveHigh bool
+			for i := 0; i < failed.OperandsCount(); i++ {
+				cmp := failed.Operand(i)
+				if cmp.IsAICmpInst().IsNil() || cmp.IntPredicate() != llvm.IntUGT {
+					continue
+				}
+				left, right := cmp.Operand(0), cmp.Operand(1)
+				if left == high && (!right.IsASExtInst().IsNil() || !right.IsAZExtInst().IsNil()) && right.Operand(0) == call.Operand(2) {
+					aboveCap = true
+				}
+				if left == call.Operand(3) && right == high {
+					aboveHigh = true
+				}
+			}
+			if !aboveCap || !aboveHigh {
+				t.Fatalf("expected unsigned high > cap or low > high with the original high bound:\n%s", function)
+			}
+		})
 	}
 }
 
