@@ -47,7 +47,6 @@ func TestMapIterAfterClearAndRefill(t *testing.T) {
 	const keys = 1000
 	m := make(map[int]int)
 	for generation := range 4 {
-		clear(m)
 		for k := range keys {
 			m[k] = generation + k
 		}
@@ -70,5 +69,38 @@ func TestMapIterAfterClearAndRefill(t *testing.T) {
 				t.Fatalf("range missed key %d", k)
 			}
 		}
+
+		clear(m)
+		if len(m) != 0 {
+			t.Fatalf("generation %d: len(m) = %d after clear, want 0", generation, len(m))
+		}
+		for k := range m {
+			t.Fatalf("generation %d: range visited key %d after clear", generation, k)
+		}
 	}
+}
+
+func BenchmarkMapBuckets(b *testing.B) {
+	const entries = 1 << 20
+	value := 1
+	fill := func(m map[int]*int) {
+		for k := 0; k < entries; k++ {
+			m[k] = &value
+		}
+	}
+	b.Run("Clear", func(b *testing.B) {
+		b.StopTimer()
+		m := make(map[int]*int, entries)
+		for i := 0; i < b.N; i++ {
+			fill(m)
+			b.StartTimer()
+			clear(m)
+			b.StopTimer()
+		}
+	})
+	b.Run("Grow", func(b *testing.B) {
+		for i := 0; i < b.N; i++ {
+			fill(make(map[int]*int))
+		}
+	})
 }
