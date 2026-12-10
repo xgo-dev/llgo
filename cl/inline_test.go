@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/google/pprof/profile"
+	"github.com/xgo-dev/llgo/cl/blocks"
 	"github.com/xgo-dev/llgo/internal/optlevel"
 	"github.com/xgo-dev/llgo/internal/pgo"
 	llssa "github.com/xgo-dev/llgo/ssa"
@@ -542,6 +543,127 @@ func TestCrossPackageInlineModuleBudget(t *testing.T) {
 			}
 			if imported == 0 || imported == count || cost > inlineModuleBudget || cost+facts.cost(dep.Func("F1")) <= inlineModuleBudget {
 				t.Fatalf("imported %d bodies at cost %d", imported, cost)
+			}
+		})
+	}
+}
+
+// Both A and B are reachable directly from the entry, so neither dominates the other.
+const twoEntrySliceLoopSrc = `
+func TwoEntryLoop(s []byte, i int, alternate bool) byte {
+	if alternate { goto B }
+A:
+	if i == 0 { return s[0] }
+	i--
+B:
+	if i > 0 { goto A }
+	return s[i]
+}
+`
+
+// TestSmallCheckedLeaf covers the Go SSA shapes eligible for an inline hint.
+func TestSmallCheckedLeaf(t *testing.T) {
+	// IndexAddr, load and return use three instructions. Each addition uses one.
+	atLimit := "s[i]" + strings.Repeat(" + 1", smallCheckedLeafMaxOps-3)
+	src := `package packet
+func At(s []byte, i int) byte { return s[i] }
+func Head(s []byte, n int) []byte { return s[:n] }
+func ArrayAt(a *[4]byte, i int) byte { return a[i] }
+func Plain(x int) int { return x + 1 }
+//go:noinline
+func Keep(s []byte, i int) byte { return s[i] }
+func WithCall(s []byte, i int) byte { return s[Plain(i)] }
+func WithAppend(s []byte, i int) []byte { return append(s, s[i]) }
+func Receive(s []byte, ch chan byte) byte { return s[0] + <-ch }
+func CopyString(s string, i int) byte { return []byte(s)[i] }
+func Concat(s, t string, i int) byte { return (s+t)[i] }
+func MapLen(s []byte, m map[int]int) byte { return s[len(m)] }
+func Full(s []byte) []byte { return s[:] }
+func WithLoop(s []byte) byte {
+	var v byte
+	for i := 0; i < len(s); i++ { v ^= s[i] }
+	return v
+}
+func AtLimit(s []byte, i int) byte { return ` + atLimit + ` }
+func OverLimit(s []byte, i int) byte { return ` + atLimit + ` + 1 }
+` + twoEntrySliceLoopSrc
+	pkg, _, _ := buildGoSSAPkg(t, src)
+	for _, tc := range []struct {
+		name string
+		want bool
+	}{
+		{"At", true}, {"Head", true}, {"ArrayAt", false}, {"Plain", false}, {"Keep", false},
+		{"Receive", false}, {"CopyString", false}, {"Concat", false}, {"MapLen", false}, {"Full", false},
+		{"WithCall", false}, {"WithAppend", false}, {"WithLoop", false}, {"TwoEntryLoop", false},
+		{"AtLimit", true}, {"OverLimit", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fn := pkg.Func(tc.name)
+			if got := smallCheckedLeaf(fn, blocks.Infos(fn.Blocks)); got != tc.want {
+				t.Errorf("smallCheckedLeaf(%s) = %v, want %v", tc.name, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestSmallCheckedLeafInlineHint(t *testing.T) {
+	const src = `package wire
+type Cursor struct { words []uint32 }
+func Reserve(c *Cursor, n int) (int, bool) {
+	l := len(c.words)
+	if n <= cap(c.words)-l { c.words = c.words[:l+n]; return l, true }
+	return 0, false
+}
+//go:noinline
+func Keep(s []uint32, i int) uint32 { return s[i] }
+func Step(c *Cursor) bool { _, ok := Reserve(c, 1); return ok }
+` + twoEntrySliceLoopSrc
+	pkg, _, files := buildGoSSAPkg(t, src)
+	for _, tc := range []struct {
+		name    string
+		level   optlevel.Level
+		options Options
+		want    bool
+	}{
+		{"Os", optlevel.Os, Options{}, true},
+		{"O2", optlevel.O2, Options{}, false},
+		{"Oz", optlevel.Oz, Options{}, false},
+		{"OsFullLTO", optlevel.Os, Options{DisableInlineBodyImports: true}, false},
+		{"OsPGO", optlevel.Os, Options{PGO: writeInlineProfile(t, "wire.Reserve")}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			prog := newLLSSAProgForTarget(t, &llssa.Target{GOOS: "linux", GOARCH: "amd64", OptLevel: tc.level})
+			defer prog.Dispose()
+			out, _, err := NewPackageExWithEmbedMetaOptions(prog, nil, nil, nil, pkg, files, nil, false, tc.options)
+			if err != nil {
+				t.Fatal(err)
+			}
+			mod := out.Module()
+			defer mod.Dispose()
+			fn := mustNamedFunction(t, mod, "wire.Reserve")
+			if got := !fn.GetEnumFunctionAttribute(llvm.AttributeKindID("inlinehint")).IsNil(); got != tc.want {
+				t.Fatalf("inlinehint = %v, want %v:\n%s", got, tc.want, fn)
+			}
+			if !fn.GetEnumFunctionAttribute(llvm.AttributeKindID("alwaysinline")).IsNil() {
+				t.Fatal("the owner of Reserve must remain eligible for LLVM's cost decision")
+			}
+			keep := mustNamedFunction(t, mod, "wire.Keep")
+			if keep.GetEnumFunctionAttribute(llvm.AttributeKindID("noinline")).IsNil() ||
+				!keep.GetEnumFunctionAttribute(llvm.AttributeKindID("inlinehint")).IsNil() {
+				t.Fatalf("conflicting or missing attributes on go:noinline function:\n%s", keep)
+			}
+			loop := mustNamedFunction(t, mod, "wire.TwoEntryLoop")
+			if !loop.GetEnumFunctionAttribute(llvm.AttributeKindID("inlinehint")).IsNil() {
+				t.Fatal("two-entry loop received an inline hint")
+			}
+			if tc.want {
+				if before := mustNamedFunction(t, mod, "wire.Step").String(); !strings.Contains(before, "@wire.Reserve(") {
+					t.Fatalf("missing direct call before optimization:\n%s", before)
+				}
+				runModulePasses(t, prog, mod, "default<Os>")
+				if caller := mustNamedFunction(t, mod, "wire.Step").String(); strings.Contains(caller, "@wire.Reserve(") {
+					t.Errorf("call to Reserve survived the default -Os pipeline:\n%s", caller)
+				}
 			}
 		})
 	}
