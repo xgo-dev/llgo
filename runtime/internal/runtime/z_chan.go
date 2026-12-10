@@ -19,6 +19,7 @@ package runtime
 import (
 	"unsafe"
 
+	"github.com/xgo-dev/llgo/runtime/abi"
 	c "github.com/xgo-dev/llgo/runtime/internal/clite"
 	"github.com/xgo-dev/llgo/runtime/internal/runtime/math"
 	"github.com/xgo-dev/llgo/runtime/internal/sync/atomic"
@@ -97,7 +98,7 @@ type selectState struct {
 type selectCache struct {
 	state        selectState
 	spinCooldown uint32
-	waiters      [selectInlineChanCount]chanWaiter
+	waiters      [abi.SelectInlineCases]chanWaiter
 }
 
 func acquireSelectCache() *selectCache {
@@ -713,30 +714,32 @@ type ChanOp struct {
 	Send bool
 }
 
-const selectInlineChanCount = 8
-
 // TrySelect executes a non-blocking select operation.
 func TrySelect(ops ...ChanOp) (isel int, recvOK, tryOK bool) {
-	return selectCases(ops, false)
+	return SelectWithBuffer(ops, false, nil)
 }
 
 // Select executes a blocking select operation.
 func Select(ops ...ChanOp) (isel int, recvOK bool) {
-	isel, recvOK, _ = selectCases(ops, true)
+	isel, recvOK, _ = SelectWithBuffer(ops, true, nil)
 	return
 }
 
-func selectCases(ops []ChanOp, block bool) (isel int, recvOK, tryOK bool) {
-	var inline [2 * selectInlineChanCount]int
+// SelectWithBuffer borrows order for the poll and lock orders when the caller
+// provides two ints per case.
+func SelectWithBuffer(ops []ChanOp, block bool, order []int) (isel int, recvOK, tryOK bool) {
+	var inline [2 * abi.SelectInlineCases]int
 	storage := inline[:]
-	if len(ops) > selectInlineChanCount {
+	if len(order) >= 2*len(ops) {
+		storage = order
+	} else if len(ops) > abi.SelectInlineCases {
 		active := 0
 		for i := range ops {
 			if ops[i].C != nil {
 				active++
 			}
 		}
-		if active > selectInlineChanCount {
+		if active > abi.SelectInlineCases {
 			storage = make([]int, 2*active)
 		}
 	}

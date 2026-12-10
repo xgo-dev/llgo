@@ -7,9 +7,49 @@ import (
 	"testing"
 
 	llabi "github.com/xgo-dev/llgo/internal/abi"
+	"github.com/xgo-dev/llgo/runtime/abi"
 	"github.com/xgo-dev/llgo/ssa"
 	"github.com/xgo-dev/llgo/ssa/ssatest"
 )
+
+func TestSelectOrderStackBudget(t *testing.T) {
+	prog := ssatest.NewProgram(t, nil)
+	pkg := prog.NewPackage("budget", "budget")
+	const cases = abi.SelectInlineCases + 1
+	const budget = llabi.MaxEscapeStackBytes
+	for _, tc := range []struct {
+		name      string
+		n         int
+		elemBytes int64
+		remaining uint64
+		want      string
+	}{
+		{"inline", abi.SelectInlineCases, 1, budget, "TrySelect"},
+		{"caller", cases, 1, budget, "SelectWithBuffer"},
+		{"onlyOrderFits", cases, 1, 2 * cases * prog.SizeOf(prog.Int()), "TrySelect"},
+		{"largeValues", cases, int64(budget / abi.SelectInlineCases), budget, "TrySelect"},
+	} {
+		fn := pkg.NewFunc(tc.name, ssa.NoArgsNoRet, ssa.GoDecl)
+		fn.SetEscapeStackBytes(budget - tc.remaining)
+		b := fn.MakeBody(1)
+		element := types.NewArray(types.Typ[types.Byte], tc.elemBytes)
+		ch := prog.Nil(prog.Type(types.NewChan(types.RecvOnly, element), ssa.GoDecl))
+		states := make([]*ssa.SelectState, tc.n)
+		for i := range states {
+			states[i] = &ssa.SelectState{Chan: ch}
+		}
+		b.Select(states, false)
+		if tc.name == "largeValues" && !fn.ReserveStringConcatTable(3) {
+			t.Error("failed select reservation consumed the remaining stack budget")
+		}
+		b.Return()
+		b.EndBuild()
+		ir := pkg.Module().NamedFunction(tc.name).String()
+		if !strings.Contains(ir, "runtime."+tc.want+"\"(") {
+			t.Errorf("%s: missing call to %s", tc.name, tc.want)
+		}
+	}
+}
 
 func TestDeferBudgetKeepsRegistrationOwnership(t *testing.T) {
 	prog := ssatest.NewProgram(t, nil)

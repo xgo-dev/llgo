@@ -1292,25 +1292,17 @@ type SelectState struct {
 //	t4 = select blocking []
 func (b Builder) Select(states []*SelectState, blocking bool) (ret Expr) {
 	sp := b.StackSave()
+	prog := b.Prog
 	ops := make([]Expr, len(states))
 	for i, s := range states {
 		ops[i] = b.chanOp(s)
 	}
-	var fn Expr
-	if blocking {
-		fn = b.Pkg.rtFunc("Select")
-	} else {
-		fn = b.Pkg.rtFunc("TrySelect")
-	}
-	prog := b.Prog
-	tSlice := lastParamType(prog, fn)
-	slice := b.selectOpsSlice(tSlice, ops)
-	ret = b.Call(fn, slice)
+	ret = b.callSelect(states, ops, blocking)
 	chosen := b.getField(ret, 0).impl
 	recvOK := b.getField(ret, 1).impl
 	if !blocking {
-		// runtime.TrySelect returns (isel, recvOK, tryOK). recvOK is only meaningful
-		// for receives; selection success is reported by tryOK.
+		// Non-blocking selects return (isel, recvOK, tryOK). tryOK reports
+		// whether a case was selected, including receives from a closed channel.
 		tryOK := b.getField(ret, 2).impl
 		chosen = llvm.CreateSelect(b.impl, tryOK, chosen, prog.Val(-1).impl)
 	}
@@ -1336,21 +1328,34 @@ func (b Builder) Select(states []*SelectState, blocking bool) (ret Expr) {
 	return b.aggregateValue(b.Prog.Struct(typs...), results...)
 }
 
-func (b Builder) selectOpsSlice(t Type, ops []Expr) Expr {
+func (b Builder) callSelect(states []*SelectState, ops []Expr, blocking bool) Expr {
 	prog := b.Prog
-	telem := prog.Index(t)
+	telem := prog.rtType("ChanOp")
 	size := SizeOf(prog, telem, int64(len(ops)))
 	opPtr := Expr{b.Alloca(size).impl, prog.Pointer(telem)}
 	for i, op := range ops {
 		b.Store(b.Advance(opPtr, prog.Val(i)), op)
 	}
 	n := llvm.ConstInt(prog.tyInt(), uint64(len(ops)), false)
-	return b.unsafeSlice(opPtr, n, n)
-}
-
-func lastParamType(prog Program, fn Expr) Type {
-	params := fn.raw.Type.(*types.Signature).Params()
-	return prog.rawType(params.At(params.Len() - 1).Type())
+	cases := b.unsafeSlice(opPtr, n, n)
+	if len(ops) > abi.SelectInlineCases {
+		// Include the existing send/receive slots and operation table when
+		// deciding whether the additional order array fits on this stack.
+		slots := make([]Type, len(states), len(states)+2)
+		for i, s := range states {
+			slots[i] = prog.Elem(s.Chan.Type)
+		}
+		table := prog.Type(types.NewArray(telem.RawType(), int64(len(ops))), GoDecl)
+		order := prog.Type(types.NewArray(types.Typ[types.Int], 2*int64(len(ops))), GoDecl)
+		if b.Func.reserveEscapeStack(append(slots, table, order)...) {
+			buf := b.Slice(b.AllocaT(order), Nil, Nil, Nil)
+			return b.Call(b.Pkg.rtFunc("SelectWithBuffer"), cases, prog.BoolVal(blocking), buf)
+		}
+	}
+	if blocking {
+		return b.Call(b.Pkg.rtFunc("Select"), cases)
+	}
+	return b.Call(b.Pkg.rtFunc("TrySelect"), cases)
 }
 
 func (b Builder) chanOp(s *SelectState) Expr {

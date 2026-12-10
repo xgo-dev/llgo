@@ -157,6 +157,36 @@ func BenchmarkSelectPollEmpty(b *testing.B) {
 	}
 }
 
+func nineChannelPoll() func() {
+	var ch [9]chan struct{}
+	for i := range ch {
+		ch[i] = make(chan struct{})
+	}
+	return func() {
+		select {
+		case <-ch[0]:
+		case <-ch[1]:
+		case <-ch[2]:
+		case <-ch[3]:
+		case <-ch[4]:
+		case <-ch[5]:
+		case <-ch[6]:
+		case <-ch[7]:
+		case <-ch[8]:
+		default:
+		}
+	}
+}
+
+func BenchmarkSelectPollNineEmpty(b *testing.B) {
+	poll := nineChannelPoll()
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		poll()
+	}
+}
+
 func BenchmarkChannelBufferedRoundTrip(b *testing.B) {
 	for _, capacity := range []int{1, 64, 1024} {
 		b.Run(strconv.Itoa(capacity), func(b *testing.B) {
