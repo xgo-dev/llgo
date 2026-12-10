@@ -1027,9 +1027,12 @@ func mapclear(t *maptype, h *hmap) {
 			}
 		}
 	}
-	markBucketsEmpty(h.buckets, bucketMask(h.B))
-	if oldBuckets := h.oldbuckets; oldBuckets != nil {
-		markBucketsEmpty(oldBuckets, h.oldbucketmask())
+	// The bulk clear below suffices for buckets unreachable by iterators.
+	if h.flags&(iterator|oldIterator) != 0 {
+		markBucketsEmpty(h.buckets, bucketMask(h.B))
+		if oldBuckets := h.oldbuckets; oldBuckets != nil {
+			markBucketsEmpty(oldBuckets, h.oldbucketmask())
+		}
 	}
 
 	h.flags &^= sameSizeGrow
