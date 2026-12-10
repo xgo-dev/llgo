@@ -65,7 +65,11 @@ Copy-Item -LiteralPath $espArchive -Destination (Join-Path $embedded $payload.as
 # Directory records must be STORE for WinGet compatibility.
 $zipName = "llgo$($metadata.version).windows-$GoArch.zip"
 $zip = Join-Path $root ".windows-dist/$zipName"
-& python (Join-Path $PSScriptRoot 'release_zip.py') create $zip $stage
+$zipOptions = @()
+if ($GoArch -eq '386') {
+  $zipOptions = @('--seven-zip', (Join-Path $env:ProgramFiles '7-Zip/7z.exe'))
+}
+& python (Join-Path $PSScriptRoot 'release_zip.py') create $zip $stage @zipOptions
 if ($LASTEXITCODE -ne 0) { throw 'Creating or verifying the Windows ZIP failed' }
 $zipChecksum = (Get-FileHash -Algorithm SHA256 $zip).Hash.ToLowerInvariant()
 "$zipChecksum  $zipName" | Set-Content -Encoding ascii "$zip.sha256"
