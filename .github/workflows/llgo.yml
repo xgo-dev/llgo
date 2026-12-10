@@ -763,6 +763,10 @@ jobs:
           # Ensure the changed GNU libunwind path actually ran.
           grep -Eq '\[dynunwind\] flavor=linux-nongnu frames=[1-9]' "$RUNNER_TEMP/arm64-faults.log"
           "$LLGO" test -v -count=1 -timeout=2m ./test/std/runtime ./test/std/sync
+      - name: Run optimized slice and panic-line regressions
+        run: >-
+          "$LLGO" test -O2 -v -count=1 -timeout=2m
+          -run '^(TestTwoIndexReslice|TestBoundsPanicText|TestRuntimeStatementLineInfo)$' ./test/go
       - name: Run C ABI regressions
         env:
           LLGO_TEST_LLGO: ${{ runner.temp }}/llgo

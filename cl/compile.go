@@ -1024,7 +1024,9 @@ func (p *context) compileFuncDecl(pkg llssa.Package, f *ssa.Function) (llssa.Fun
 			p.prepareStringConcatPlans(f)
 			p.methodNilDerefChecks, p.recvNilDerefChecks = collectMethodNilDerefChecks(f, p.options.ReceiverNilChecks)
 			p.prepareCooperativeSafepoints(f, isCgo)
-			p.blkInfos = blocks.Infos(f.Blocks)
+			// Child initializers can replace p.blkInfos before the inline decision.
+			blkInfos := blocks.Infos(f.Blocks)
+			p.blkInfos = blkInfos
 			p.planArrayIndexes(f)
 			p.prepareGCRoots(f, hasCtx)
 			p.initGCRoots(b, f)
@@ -1067,12 +1069,15 @@ func (p *context) compileFuncDecl(pkg llssa.Package, f *ssa.Function) (llssa.Fun
 			}
 			p.panicSitePos = token.NoPos
 			b.EndBuild()
-			// Keep the defining package's function, including Full LTO builds,
-			// under LLVM's ordinary inlining policy.
-			if p.inlineImports[f] != 0 && !disableInline && !noInlineDirective &&
-				!runtimeStackNoInline && !pcLineNoInline && !usesRecover &&
-				!p.runtimeCallerFuncs[f] && p.forceInlineBody(f) {
-				fn.Inline(llssa.AlwaysInline)
+			if !disableInline && !noInlineDirective && !runtimeStackNoInline &&
+				!pcLineNoInline && !usesRecover && !p.runtimeCallerFuncs[f] {
+				if p.inlineImports[f] != 0 && p.forceInlineBody(f) {
+					fn.Inline(llssa.AlwaysInline)
+				} else if p.inlineImports[f] == 0 && !isCgo && p.options.PGO == nil &&
+					p.prog.Target().OptLevel == optlevel.Os && p.inlineBodyImportsEnabled() && smallCheckedLeaf(f, blkInfos) {
+					// Keep the owner's real entry. LLVM still prices each call site.
+					fn.Inline(llssa.InlineHint)
+				}
 			}
 		})
 	}

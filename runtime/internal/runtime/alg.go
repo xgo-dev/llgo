@@ -14,6 +14,12 @@ import (
 //go:linkname closureEnv llgo.closureEnv
 func closureEnv() unsafe.Pointer
 
+// The source-patched SDK package reaches this real typed field access through
+// linkname, without adding an unlisted module import to its cmd/go metadata.
+func equalityTypeSize(context unsafe.Pointer) uintptr {
+	return (*abi.Type)(context).Size_
+}
+
 const (
 	c0 = uintptr((8-goarch.PtrSize)/4*2860486313 + (goarch.PtrSize-4)/4*33054211828000289)
 	c1 = uintptr((8-goarch.PtrSize)/4*3267000013 + (goarch.PtrSize-4)/4*23344194077549503)

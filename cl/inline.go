@@ -7,8 +7,10 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/xgo-dev/llgo/cl/blocks"
 	"github.com/xgo-dev/llgo/internal/directive"
 	"github.com/xgo-dev/llgo/internal/locality"
+	"github.com/xgo-dev/llgo/internal/optlevel"
 	llssa "github.com/xgo-dev/llgo/ssa"
 	"github.com/xgo-dev/llvm"
 	"golang.org/x/tools/go/ssa"
@@ -29,6 +31,7 @@ const (
 
 type inlineCost struct {
 	cost      int
+	hasLoop   bool
 	recursive bool
 	limited   bool
 	cold      bool
@@ -113,6 +116,7 @@ func analyzeInlineCost(fn *ssa.Function, costs map[*ssa.Function]inlineCost, act
 	active[fn] = true
 	defer delete(active, fn)
 	cost := 0
+	var loopHeader *ssa.BasicBlock
 	hasPanic := false
 	hasReturn := false
 	var globals []*ssa.Global
@@ -120,7 +124,12 @@ func analyzeInlineCost(fn *ssa.Function, costs map[*ssa.Function]inlineCost, act
 	for _, block := range fn.Blocks {
 		for _, succ := range block.Succs {
 			if succ.Dominates(block) {
-				return reject // Keep loops out of the initial import policy.
+				// A continue can add another back edge to the same loop header.
+				if len(succ.Succs) != 2 || (loopHeader != nil && loopHeader != succ) {
+					return reject
+				}
+				loopHeader = succ
+				budget = inlineBodyBudget
 			}
 		}
 		for _, instr := range block.Instrs {
@@ -169,13 +178,14 @@ func analyzeInlineCost(fn *ssa.Function, costs map[*ssa.Function]inlineCost, act
 			}
 		}
 	}
+	result.hasLoop = loopHeader != nil
 	if hasPanic {
-		// Importing an explicit panic loses its frame on targets without
-		// inline frame metadata. A call to a panic-only helper is still cheap.
-		result.cold = !hasReturn
+		// Preserve the panic frame. Only discount loop-free panic-only helpers,
+		// since a loop can do unbounded work before reaching the panic.
+		result.cold = !hasReturn && !result.hasLoop
 		return result
 	}
-	result = inlineCost{cost: cost, globals: globals}
+	result.cost, result.globals = cost, globals
 	return result
 }
 
@@ -202,6 +212,75 @@ func isCheapLinkedIntrinsic(fn *ssa.Function) bool {
 		}
 	}
 	return false
+}
+
+// smallCheckedLeafMaxOps counts non-debug Go SSA instructions.
+const smallCheckedLeafMaxOps = 20
+
+// smallCheckedLeaf recognizes short Go leaf functions whose bounds and nil
+// checks can introduce out-of-line panic calls during lowering. LLVM charges
+// those calls to the function even when the caller specializes its fast path.
+func smallCheckedLeaf(fn *ssa.Function, blkInfos []blocks.Info) bool {
+	if len(fn.Blocks) == 0 || len(fn.Blocks) > smallCheckedLeafMaxOps || fn.Parent() != nil || fn.Recover != nil || inlineProhibited(fn) {
+		return false
+	}
+	ops := 0
+	checked := false
+	for _, block := range fn.Blocks {
+		if blkInfos[block.Index].Kind == llssa.DeferInLoop {
+			return false
+		}
+		for _, instr := range block.Instrs {
+			switch v := instr.(type) {
+			case *ssa.DebugRef:
+				continue
+			case *ssa.Slice:
+				if _, ok := v.X.Type().Underlying().(*types.Slice); !ok {
+					return false
+				}
+				checked = checked || v.Low != nil || v.High != nil || v.Max != nil
+			case *ssa.IndexAddr:
+				if _, ok := v.X.Type().Underlying().(*types.Slice); !ok {
+					return false
+				}
+				checked = true
+			case *ssa.BinOp:
+				if !integerOrBool(v.X.Type()) {
+					return false // e.g. string concatenation or interface equality
+				}
+			case *ssa.UnOp:
+				if v.Op != token.MUL && !integerOrBool(v.X.Type()) {
+					return false // includes channel receive
+				}
+			case *ssa.Convert:
+				if !integerOrBool(v.X.Type()) || !integerOrBool(v.Type()) {
+					return false // e.g. allocating string-to-slice conversions
+				}
+			case *ssa.Field, *ssa.FieldAddr, *ssa.Store, *ssa.If, *ssa.Jump,
+				*ssa.Return, *ssa.ChangeType, *ssa.Phi:
+			case *ssa.Call:
+				bi, ok := v.Call.Value.(*ssa.Builtin)
+				if !ok || (bi.Name() != "len" && bi.Name() != "cap") {
+					return false
+				}
+				if _, ok := v.Call.Args[0].Type().Underlying().(*types.Slice); !ok {
+					return false
+				}
+			default:
+				return false
+			}
+			ops++
+			if ops > smallCheckedLeafMaxOps {
+				return false
+			}
+		}
+	}
+	return checked
+}
+
+func integerOrBool(t types.Type) bool {
+	b, ok := t.Underlying().(*types.Basic)
+	return ok && b.Info()&(types.IsInteger|types.IsBoolean) != 0
 }
 
 // inlineProhibited checks declaration restrictions shared by the original and
@@ -276,10 +355,9 @@ func ResolveInlineTarget(fn *ssa.Function, patches Patches) *ssa.Function {
 	return nil
 }
 
-// staticForceInline lists the tiny lowering helpers whose imported
-// copies must be inlined even at -Os. Keep this list narrow: alwaysinline
-// duplicates the body at every call site. Match package and receiver, not
-// just the function name: a user package may define the same symbol.
+// staticForceInline identifies helpers eligible for alwaysinline without PGO.
+// Keep the list narrow because inlining duplicates code at call sites. Match
+// the package and receiver to avoid picking an unrelated function of the same name.
 func staticForceInline(fn *ssa.Function) bool {
 	if fn == nil || fn.Pkg == nil || fn.Pkg.Pkg == nil {
 		return false
@@ -325,15 +403,20 @@ func smallInlineFunc(fn *ssa.Function) bool {
 	return true
 }
 
-// forceInlineBody reports whether fn should carry alwaysinline and use the
-// extended import budget. With PGO, the decision comes from the profile; the
-// static list is the fallback when no profile is supplied.
+// forceInlineBody reports whether the imported body should carry alwaysinline.
+// LLVM decides whether to inline loops, including those in replacement helpers.
 func (p *context) forceInlineBody(fn *ssa.Function) bool {
+	if p.inlineFacts == nil {
+		return false
+	}
+	facts := p.inlineFacts.info(fn)
+	if facts.hasLoop {
+		return false
+	}
 	if p.options.PGO == nil {
 		return staticForceInline(fn)
 	}
-	return p.inlineFacts != nil && p.options.PGO.Hot(pgoFuncName(fn)) && smallInlineFunc(fn) &&
-		p.inlineFacts.cost(fn) <= inlinePGOBudget
+	return p.options.PGO.Hot(pgoFuncName(fn)) && smallInlineFunc(fn) && facts.cost <= inlinePGOBudget
 }
 
 // runtimeInlineFunc resolves a lowering helper from the runtime package once
@@ -400,12 +483,15 @@ func (p *context) importInlineBody(original *ssa.Function) {
 	if p.options.PGO != nil {
 		moduleBudget = inlinePGOModuleBudget
 	}
-	if !p.inlineBodiesEnabled() ||
-		p.inlineCost >= moduleBudget || original.Pkg == nil || original.Pkg == p.goPkg ||
-		llssa.PathOf(original.Pkg.Pkg) == p.pkg.Path() {
+	if !p.inlineBodiesEnabled() || original.Pkg == nil ||
+		original.Pkg == p.goPkg || llssa.PathOf(original.Pkg.Pkg) == p.pkg.Path() || p.inlineChecked[original] {
 		return
 	}
-	if p.inlineChecked[original] {
+	// Once the ordinary budget is spent, only the SIMD packages can still
+	// supply priority imports. Skip target resolution for unrelated calls.
+	level := p.prog.Target().OptLevel
+	speed := level == optlevel.O2 || level == optlevel.O3
+	if p.inlineCost >= moduleBudget && (!speed || !strings.HasPrefix(original.Pkg.Pkg.Path(), "simd/")) {
 		return
 	}
 	if p.inlineChecked == nil {
@@ -426,7 +512,13 @@ func (p *context) importInlineBody(original *ssa.Function) {
 	if budget > inlineBodyBudget && !smallInlineFunc(fn) {
 		budget = inlineBodyBudget
 	}
-	if cost > budget || p.inlineCost+cost > moduleBudget ||
+	moduleCost := cost
+	// At O2/O3, fixed-width Len and full Load bodies use only the individual
+	// function budget. Classify the body selected by patch resolution.
+	if speed && prioritySIMDInline(fn) {
+		moduleCost = 0
+	}
+	if cost > budget || p.inlineCost+moduleCost > moduleBudget ||
 		p.callerTracking != nil && runtimeCallerFuncSet(p.callerTracking, fn.Pkg)[fn] ||
 		needsRuntimeStackNoInline(fn.Pkg.Pkg, fn) || p.functionUsesRecover(fn) {
 		return
@@ -465,7 +557,7 @@ func (p *context) importInlineBody(original *ssa.Function) {
 		return
 	}
 	p.inlineImports[fn] = depth
-	p.inlineCost += cost
+	p.inlineCost += moduleCost
 	// Queue declaration/body construction between function lowerings: lowering
 	// an imported body recursively would overwrite the current builder's state.
 	p.inits = append(p.inits, func() {

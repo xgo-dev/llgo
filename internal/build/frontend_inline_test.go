@@ -26,9 +26,9 @@ func TestFrontendInlineReplacementBodies(t *testing.T) {
 		name, original, replacement, call string
 		wantBuild, disableImports         bool
 	}{
-		{"function", "func Value(x T) int { for x > 0 { x-- }; return int(x) }", "func Value(x T) int { return int(x) + 1 }", "dep.Value(1)", true, false},
-		{"value method", "func (x T) Value() int { for x > 0 { x-- }; return int(x) }", "func (x T) Value() int { return int(x) + 1 }", "dep.T(1).Value()", true, false},
-		{"pointer method", "func (x *T) Value() int { for *x > 0 { *x-- }; return int(*x) }", "func (x *T) Value() int { return int(*x) + 1 }", "new(dep.T).Value()", true, false},
+		{"function", "func Value(x T) int { panic(x) }", "func Value(x T) int { for x > 0 { x-- }; return int(x) }", "dep.Value(1)", true, false},
+		{"value method", "func (x T) Value() int { panic(x) }", "func (x T) Value() int { return int(x) + 1 }", "dep.T(1).Value()", true, false},
+		{"pointer method", "func (x *T) Value() int { panic(x) }", "func (x *T) Value() int { return int(*x) + 1 }", "new(dep.T).Value()", true, false},
 		{"bodyless method", "func (T) Value() int", "func (x T) Value() int { return int(x) + 1 }", "dep.T(1).Value()", true, false},
 		{"noinline method", "//go:noinline\nfunc (x T) Value() int { return int(x) }", "func (x T) Value() int { return int(x) + 1 }", "dep.T(1).Value()", false, false},
 		{"missing method", "func (x T) Value() int { return int(x) }", "", "dep.T(1).Value()", false, false},

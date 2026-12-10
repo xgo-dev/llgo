@@ -24,6 +24,7 @@ import (
 	"go/types"
 
 	llabi "github.com/xgo-dev/llgo/internal/abi"
+	"github.com/xgo-dev/llgo/internal/optlevel"
 	"github.com/xgo-dev/llgo/runtime/abi"
 	"github.com/xgo-dev/llvm"
 )
@@ -537,17 +538,30 @@ func (b Builder) Slice(x, low, high, max Expr) (ret Expr) {
 		return
 	}
 	if max.IsNil() {
-		ret.impl = b.InlineCall(
-			b.Pkg.rtFunc("NewSlice2"),
-			base,
-			nEltSize,
-			nCap,
-			lowArg,
-			highArg,
-			prog.BoolVal(lowSigned),
-			prog.BoolVal(highSigned),
-			prog.BoolVal(upperIsLen),
-		).impl
+		newSlice := func() Expr {
+			return b.InlineCall(b.Pkg.rtFunc("NewSlice2"), base, nEltSize, nCap, lowArg, highArg,
+				prog.BoolVal(lowSigned), prog.BoolVal(highSigned), prog.BoolVal(upperIsLen))
+		}
+		level := prog.Target().effectiveOptLevel()
+		if x.kind == vkSlice && (level == optlevel.O2 || level == optlevel.O3) {
+			// Keep these full-width comparisons in sync with runtime.NewSlice2.
+			// Every input on the failure edge must panic in that helper.
+			limit, _ := b.boundsArg(nCap)
+			highBad := llvm.CreateICmp(b.impl, llvm.IntUGT, highArg.impl, limit.impl)
+			lowBad := llvm.CreateICmp(b.impl, llvm.IntUGT, lowArg.impl, highArg.impl)
+			failed := Expr{b.impl.CreateOr(highBad, lowBad, ""), prog.Bool()}
+			blocks := b.Func.MakeBlocks(2)
+			b.If(failed, blocks[0], blocks[1])
+			b.SetBlockEx(blocks[0], AtEnd, false)
+			if b.PanicSite != nil {
+				b.PanicSite(b)
+			}
+			newSlice() // runtime preserves the priority and signedness of the failing bound
+			b.endPanicBlock(blocks[0])
+			b.ContinueAt(blocks[1])
+			return b.sliceUnchecked(ret.Type, base, low, high, nCap)
+		}
+		ret.impl = newSlice().impl
 		return
 	}
 	ret.impl = b.InlineCall(
@@ -581,6 +595,12 @@ func (b Builder) sliceUnchecked(t Type, base, low, high, upper Expr) Expr {
 	advanced := b.Advance(base, low)
 	zero := llvm.ConstInt(capacity.Type(), 0, false)
 	hasCapacity := llvm.CreateICmp(b.impl, llvm.IntSGT, capacity, zero)
+	if !b.Prog.disableBoundsChecks {
+		// After the bounds check, a nonempty result always has remaining capacity.
+		empty := llvm.CreateICmp(b.impl, llvm.IntEQ, length, zero)
+		valid := b.impl.CreateOr(empty, hasCapacity, "")
+		b.impl.CreateIntrinsic(b.Prog.Void().ll, llvm.LookupIntrinsicID("llvm.assume"), []llvm.Value{valid}, "")
+	}
 	base.impl = llvm.CreateSelect(b.impl, hasCapacity, advanced.impl, base.impl)
 	ret := b.unsafeSlice(base, length, capacity)
 	ret.Type = t
