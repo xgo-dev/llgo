@@ -19,6 +19,7 @@
 #include "llvm/IR/Operator.h"
 #include "llvm/IR/PassManager.h"
 #include "llvm/Support/raw_ostream.h"
+#include "llvm/Transforms/Utils/GlobalStatus.h"
 #include "llvm/Transforms/Utils/ModuleUtils.h"
 
 #include <algorithm>
@@ -770,13 +771,25 @@ Constant *foldLocalSlotStoreValue(Value *V, const DataLayout &DL) {
   if (auto *C = dyn_cast<Constant>(V))
     return C;
   auto *Load = dyn_cast<LoadInst>(V);
-  if (!Load)
+  if (!Load || !Load->isSimple())
     return nullptr;
-  auto *Global =
-      dyn_cast<GlobalVariable>(getUnderlyingObject(Load->getPointerOperand()));
-  if (!Global || !Global->hasLocalLinkage() || Global->isExternallyInitialized())
+  int64_t Offset = 0;
+  auto *Global = dyn_cast<GlobalVariable>(
+      GetPointerBaseWithConstantOffset(Load->getPointerOperand(), Offset, DL));
+  if (!Global || !Global->hasLocalLinkage() ||
+      !Global->hasDefinitiveInitializer() || Offset < 0)
     return nullptr;
-  return foldConstantLoad(Load, DL);
+  if (Global->isConstant())
+    return foldConstantLoad(Load, DL);
+
+  // A pointer stored in another global can reach this snapshot source
+  // through a field load or a copy of the entire containing aggregate.
+  GlobalStatus Status;
+  if (GlobalStatus::analyzeGlobal(Global, Status) ||
+      Status.StoredType != GlobalStatus::NotStored)
+    return nullptr;
+  return constantAtByteOffset(Global->getInitializer(),
+                              static_cast<uint64_t>(Offset), Load->getType(), DL);
 }
 
 bool hasOnlyConstantLocalSlotUses(Value *Ptr, AllocaInst *Base,

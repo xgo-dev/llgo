@@ -96,8 +96,36 @@ func TestLTOPluginStringConcat(t *testing.T) {
 	}
 	// The historical reader has an eight-byte field offset and always uses
 	// scalar stores. Running it under both table representations adds no coverage.
-	check("legacy_local_slots", concatPluginIR(64, true, "legacy_local_slots"), []string{"KeepA"})
+	localSlots := concatPluginIR(64, true, "legacy_local_slots")
+	check("legacy_local_slots", localSlots, []string{"KeepA"})
 	check("legacy_local_slots_clobber", concatPluginIR(64, true, "legacy_local_slots_clobber"), nil)
+
+	// The snapshot copies its first name from a mutable global. Its initializer
+	// is a valid candidate only while nobody can write through another address.
+	const source = `@names = internal global %string { ptr @prefix, i64 5 }
+@changed = private constant [5 x i8] c"Other"
+`
+	const holder = `{ i64, ptr } { i64 0, ptr @names }`
+	for _, tc := range []struct {
+		name, alias, access string
+		want                []string
+	}{
+		{name: "unaliased", want: []string{"KeepA"}},
+		{name: "field_store", alias: "@holder = internal global " + holder, access: `
+  %address = load ptr, ptr getelementptr ({ i64, ptr }, ptr @holder, i64 0, i32 1)
+  store ptr @changed, ptr %address`},
+		{name: "whole_holder_load", alias: "@holder = internal global " + holder, access: `
+  %record = load { i64, ptr }, ptr @holder
+  %address = extractvalue { i64, ptr } %record, 1
+  store ptr @changed, ptr %address`},
+		{name: "exported_holder", alias: "@holder = global " + holder},
+	} {
+		ir := strings.Replace(localSlots, "@other =", source+tc.alias+"\n@other =", 1)
+		ir = strings.Replace(ir, "store ptr @prefix, ptr %table", tc.access+`
+  %saved = load ptr, ptr @names
+  store ptr %saved, ptr %table`, 1)
+		check("snapshot/"+tc.name, ir, tc.want)
+	}
 	for _, helper := range []string{"StringConcat", "StringCatBuffer"} {
 		check("wasm32/"+helper, concatPluginWasmABIIR(helper), nil)
 	}
