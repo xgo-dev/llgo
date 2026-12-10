@@ -168,18 +168,21 @@ func f(c bool) {
 	producer := findStaticCall(t, fn, "makeValue")
 	consumer := findStaticCall(t, fn, "useValue")
 	block := producer.Block()
-	if !immediatelyPrecedes(producer, consumer) || immediatelyPrecedes(consumer, producer) {
+	var positions instructionPositions
+	if !positions.immediatelyPrecedes(producer, consumer) || positions.immediatelyPrecedes(consumer, producer) {
 		t.Fatal("adjacent instructions must be recognized in execution order")
 	}
-	if immediatelyPrecedes(producer, block.Instrs[len(block.Instrs)-1]) || immediatelyPrecedes(producer, block.Succs[0].Instrs[0]) {
+	if positions.immediatelyPrecedes(producer, block.Instrs[len(block.Instrs)-1]) || positions.immediatelyPrecedes(producer, block.Succs[0].Instrs[0]) {
 		t.Fatal("adjacency must not cross other instructions or block boundaries")
 	}
+	positions = nil // the compiler treats the SSA as immutable during lowering
 	block.Instrs = []ssa.Instruction{producer, &ssa.DebugRef{}, consumer}
-	if !immediatelyPrecedes(producer, consumer) {
+	if !positions.immediatelyPrecedes(producer, consumer) {
 		t.Fatal("debug metadata interrupted executable adjacency")
 	}
+	positions = nil
 	block.Instrs = block.Instrs[:1]
-	if immediatelyPrecedes(producer, consumer) || immediatelyPrecedes(consumer, producer) {
+	if positions.immediatelyPrecedes(producer, consumer) || positions.immediatelyPrecedes(consumer, producer) {
 		t.Fatal("instructions removed from the block cannot be adjacent")
 	}
 }

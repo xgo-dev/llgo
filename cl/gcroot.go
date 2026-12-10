@@ -143,7 +143,10 @@ func (p *context) prepareGCRoots(fn *ssa.Function, hasClosureContext bool) {
 	if hasClosureRoot {
 		total++
 	}
-	allSlots := p.fn.NewGCRoots(total)
+	allSlots := p.fn.NewGCRoots(total + len(p.arrayIndexes.roots))
+	for i, plan := range p.arrayIndexes.roots {
+		plan.root = allSlots[total+i]
+	}
 	next := 0
 	roots := make(map[ssa.Value][]llssa.Expr, len(counts))
 	assign := func(value ssa.Value) {

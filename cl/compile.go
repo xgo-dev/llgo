@@ -209,6 +209,7 @@ type context struct {
 	loaded               map[*types.Package]*pkgInfo // loaded packages
 	bvals                map[ssa.Value]llssa.Expr    // block values
 	arrayIndexes         arrayIndexPlans
+	instrPositions       instructionPositions
 	concatPlans          stringConcatPlans
 	reflectTypeFactories map[*ssa.Call]*ssa.Function
 	methodNilDerefChecks map[*ssa.UnOp]none
@@ -965,7 +966,8 @@ func (p *context) compileFuncDecl(pkg llssa.Package, f *ssa.Function) (llssa.Fun
 			oldRecoverSlots, oldImplicitDeferResults := p.recoverSlots, p.implicitDeferResults
 			oldSkipRunDefers := p.skipRunDefers
 			oldGCRoots, oldGCClosureRoot := p.gcRoots, p.gcClosureRoot
-			oldArrayIndexes, oldConcatPlans, oldVargs := p.arrayIndexes, p.concatPlans, p.vargs
+			oldArrayIndexes, oldPositions := p.arrayIndexes, p.instrPositions
+			oldConcatPlans, oldVargs := p.concatPlans, p.vargs
 			oldSafepointEntry, oldSafepoints := p.safepointEntry, p.safepoints
 			p.fn = fn
 			p.goFn = f
@@ -987,7 +989,8 @@ func (p *context) compileFuncDecl(pkg llssa.Package, f *ssa.Function) (llssa.Fun
 				p.implicitDeferResults = oldImplicitDeferResults
 				p.skipRunDefers = oldSkipRunDefers
 				p.gcRoots, p.gcClosureRoot = oldGCRoots, oldGCClosureRoot
-				p.arrayIndexes, p.concatPlans, p.vargs = oldArrayIndexes, oldConcatPlans, oldVargs
+				p.arrayIndexes, p.instrPositions = oldArrayIndexes, oldPositions
+				p.concatPlans, p.vargs = oldConcatPlans, oldVargs
 				p.safepointEntry, p.safepoints = oldSafepointEntry, oldSafepoints
 			}()
 			p.phis = nil
@@ -1015,7 +1018,7 @@ func (p *context) compileFuncDecl(pkg llssa.Package, f *ssa.Function) (llssa.Fun
 			}
 			p.prepareExportedLocalContext(f)
 			p.bvals = make(map[ssa.Value]llssa.Expr)
-			p.vargs = nil
+			p.vargs, p.instrPositions = nil, nil
 			p.mapLitLoops = collectLargeMapLits(f)
 			p.applyMapLitPlans(p.mapLitLoops)
 			p.prepareStringConcatPlans(f)
@@ -1449,8 +1452,12 @@ func (p *context) compileBlock(b llssa.Builder, block *ssa.BasicBlock, n int, do
 	initializers := p.options.GuardedInitializers[block]
 	var initEnd llssa.BasicBlock
 	for i, instr := range instrs {
+		for _, plan := range p.arrayIndexes.clear[instr] {
+			b.SetGCRoot(plan.root, p.prog.Nil(p.prog.VoidPtr()))
+		}
 		for _, plan := range p.arrayIndexes.before[instr] {
-			plan.addr = b.ArrayIndexStorage(p.compileValue(b, plan.value), plan.heap)
+			x := p.compileValue(b, plan.value)
+			b.Store(plan.allocate(b, x.Type), x)
 		}
 		if len(initializers) != 0 && instr == initializers[0].First {
 			body := fn.MakeBlock()
@@ -1657,7 +1664,7 @@ func (p *context) classifyUnOpDeref(v *ssa.UnOp) unOpDerefAction {
 // source. Debuggers and specialized interface consumers can need the SSA value.
 func (p *context) canBoxFromPtr(load *ssa.UnOp, box *ssa.MakeInterface) bool {
 	t := p.type_(load.Type(), llssa.GoDecl)
-	if t.RawType() == nil || !(p.isLargeNonPointerValue(t) || p.isZeroSizedValue(t)) || !immediatelyPrecedes(load, box) {
+	if t.RawType() == nil || !(p.isLargeNonPointerValue(t) || p.isZeroSizedValue(t)) || !p.instrPositions.immediatelyPrecedes(load, box) {
 		return false
 	}
 	if load.Parent().Recover != nil {
@@ -2131,8 +2138,7 @@ func (p *context) compileInstrOrValue(b llssa.Builder, iv instrOrValue, asValue 
 				if plan := p.arrayIndexes.storage[v]; plan != nil && plan.heapAtLoad {
 					// Allocate after the nil check so the load and its snapshot
 					// store are adjacent for ABI copy lowering.
-					snapshot = b.AllocArrayIndexStorage(typ, true)
-					plan.addr = snapshot
+					snapshot = plan.allocate(b, typ)
 				}
 			}
 			ret = b.UnOp(v.Op, x)
@@ -2502,89 +2508,6 @@ func (p *context) compileValueAs(b llssa.Builder, v ssa.Value, typ types.Type) l
 	return p.compileValue(b, v)
 }
 
-type arrayIndexPlans struct {
-	storage map[ssa.Value]*arrayIndexStorage
-	before  map[ssa.Instruction][]*arrayIndexStorage
-}
-
-type arrayIndexStorage struct {
-	value      ssa.Value
-	source     *ssa.Alloc // original address when proven immutable
-	heap       bool
-	heapAtLoad bool
-	addr       llssa.Expr
-}
-
-func (p *context) planArrayIndexes(f *ssa.Function) {
-	p.arrayIndexes = arrayIndexPlans{}
-	for _, block := range f.Blocks {
-		for _, instr := range block.Instrs {
-			index, ok := instr.(*ssa.Index)
-			if !ok || p.arrayIndexes.storage[index.X] != nil {
-				continue
-			}
-			x := index.X
-			if _, array := x.Type().Underlying().(*types.Array); !array {
-				continue
-			}
-			if _, zero := x.(*ssa.Const); zero {
-				continue
-			}
-			if _, skipped := p.staticInitInstrs[index]; skipped {
-				continue
-			}
-			if p.arrayIndexes.storage == nil {
-				p.arrayIndexes.storage = make(map[ssa.Value]*arrayIndexStorage)
-				p.arrayIndexes.before = make(map[ssa.Instruction][]*arrayIndexStorage)
-			}
-			source, stable := immutableLocalArrayLoadAddr(x)
-			plan := &arrayIndexStorage{value: x, source: source}
-			p.arrayIndexes.storage[x] = plan
-			if stable {
-				continue
-			}
-			plan.heap = !p.fn.ReserveArrayIndexStorage(p.type_(x.Type(), llssa.GoDecl))
-			if load, ok := x.(*ssa.UnOp); ok && plan.heap && load.Op == token.MUL && p.classifyUnOpDeref(load) == unOpDerefLoad {
-				plan.heapAtLoad = true
-				continue
-			}
-			before := p.arraySnapshotPoint(index)
-			p.arrayIndexes.before[before] = append(p.arrayIndexes.before[before], plan)
-		}
-	}
-}
-
-func (p *context) arraySnapshotPoint(index *ssa.Index) ssa.Instruction {
-	x := index.X
-	def := x.Parent().Blocks[0]
-	if instr, ok := x.(ssa.Instruction); ok {
-		def = instr.Block()
-		if _, phi := instr.(*ssa.Phi); !phi {
-			// Capture a computed array at evaluation, before the source can change.
-			return def.Instrs[instrIndex(instr)+1]
-		}
-	}
-
-	// Parameters, free variables and phis already hold their evaluated value.
-	// Delay the copy until control reaches their indexes, outside repeating
-	// blocks unless the value itself is redefined inside the loop.
-	dom := index.Block()
-	for _, ref := range *x.Referrers() {
-		if use, ok := ref.(*ssa.Index); ok && use.X == x {
-			dom = nearestCommonDominator(dom, use.Block())
-		}
-	}
-	for dom != def && p.blkInfos[dom.Index].Kind == llssa.DeferInLoop {
-		dom = dom.Idom()
-	}
-	for _, instr := range dom.Instrs {
-		if use, ok := instr.(*ssa.Index); ok && use.X == x {
-			return instr
-		}
-	}
-	return dom.Instrs[len(dom.Instrs)-1]
-}
-
 func (p *context) arrayCompareAddr(b llssa.Builder, v ssa.Value) llssa.Expr {
 	addr, ok := immutableLocalArrayLoadAddr(v)
 	if !ok {
@@ -2598,7 +2521,7 @@ func (p *context) arrayCompareAddr(b llssa.Builder, v ssa.Value) llssa.Expr {
 // load, and structZeroCompareLoad has verified that no executable instruction
 // occurs before the comparison, so the address still holds the loaded value.
 func (p *context) structZeroCompareAddr(b llssa.Builder, value, other ssa.Value, comparison *ssa.BinOp) llssa.Expr {
-	load := structZeroCompareLoad(value, other, comparison)
+	load := p.structZeroCompareLoad(value, other, comparison)
 	if load == nil {
 		return llssa.Nil
 	}
@@ -2632,10 +2555,10 @@ func (p *context) canElideStructZeroCompareLoad(load *ssa.UnOp) bool {
 	if other == load {
 		other = comparison.Y
 	}
-	return structZeroCompareLoad(load, other, comparison) != nil
+	return p.structZeroCompareLoad(load, other, comparison) != nil
 }
 
-func structZeroCompareLoad(value, other ssa.Value, comparison *ssa.BinOp) *ssa.UnOp {
+func (p *context) structZeroCompareLoad(value, other ssa.Value, comparison *ssa.BinOp) *ssa.UnOp {
 	load, ok := value.(*ssa.UnOp)
 	if !ok || load.Op != token.MUL {
 		return nil
@@ -2647,28 +2570,10 @@ func structZeroCompareLoad(value, other ssa.Value, comparison *ssa.BinOp) *ssa.U
 	if _, ok := zero.Type().Underlying().(*types.Struct); !ok {
 		return nil
 	}
-	if immediatelyPrecedes(load, comparison) {
+	if p.instrPositions.immediatelyPrecedes(load, comparison) {
 		return load
 	}
 	return nil
-}
-
-// immediatelyPrecedes reports whether the consumer can still read the bytes
-// at the producer's address, with no intervening executable instruction.
-func immediatelyPrecedes(producer, consumer ssa.Instruction) bool {
-	if producer.Block() != consumer.Block() {
-		return false
-	}
-	i := instrIndex(producer)
-	if i < 0 {
-		return false
-	}
-	for _, instr := range producer.Block().Instrs[i+1:] {
-		if _, debug := instr.(*ssa.DebugRef); !debug {
-			return instr == consumer
-		}
-	}
-	return false
 }
 
 // canElideArrayCompareLoad reports whether every executable use of load is a
