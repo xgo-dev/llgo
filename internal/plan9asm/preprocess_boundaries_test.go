@@ -73,19 +73,14 @@ func TestPreprocessFileAndTextSelectionBoundaries(t *testing.T) {
 	if got, err := PreprocessFileForPkg(pkg, filepath.Base(file), "linux", "amd64", opt); err != nil || HasTextAsmSource(got) {
 		t.Fatal("relative package file selection changed", string(got), err)
 	}
-	for _, files := range [][]string{nil, {file}} {
-		if found, err := HasAnyTextAsmForPkg(pkg, files, "linux", "amd64", opt); err != nil || found {
-			t.Fatal("a no-TEXT selection invented an entry", found, err)
-		}
-	}
 	if _, err := PreprocessFileForPkg(pkg, "", "linux", "amd64", opt); err == nil {
 		t.Fatal("empty selected filename accepted")
 	}
 	if got, err := TranslateFileForPkgWithOptions(pkg, "", "linux", "amd64", nil, opt); err == nil || got != nil {
 		t.Fatal("translation bypassed the same filename boundary", got, err)
 	}
-	if found, err := HasAnyTextAsmForPkg(pkg, []string{file + ".missing"}, "linux", "amd64", opt); err == nil || found {
-		t.Fatal("missing selected file was treated as no assembly", found, err)
+	if got, err := PreprocessFileForPkg(pkg, file+".missing", "linux", "amd64", opt); err == nil || got != nil {
+		t.Fatal("missing selected file was treated as no assembly", string(got), err)
 	}
 }
 

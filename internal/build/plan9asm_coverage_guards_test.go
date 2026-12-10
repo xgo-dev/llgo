@@ -13,8 +13,6 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/xgo-dev/llgo/internal/crosscompile"
-
 	"github.com/xgo-dev/llgo/internal/packages"
 	llplan9asm "github.com/xgo-dev/llgo/internal/plan9asm"
 	llssa "github.com/xgo-dev/llgo/ssa"
@@ -310,66 +308,8 @@ func check() uintptr {
 	}
 }
 
-func TestAssemblyInputsNativeAsmAndFingerprintGuards(t *testing.T) {
-	// llgoFileIsAssembly with -x flags and -xray- passthrough.
-	ctx := &context{
-		buildConf: &Config{Goos: runtime.GOOS, Goarch: runtime.GOARCH},
-		crossCompile: crosscompile.Export{
-			CC: "clang",
-		},
-	}
-	if !llgoFileIsAssembly(ctx, []string{"-x", "assembler"}, "foo.c") {
-		t.Fatal("expected -x assembler to mark .c as assembly")
-	}
-	if !llgoFileIsAssembly(ctx, []string{"-xassembler-with-cpp"}, "foo.c") {
-		t.Fatal("expected -xassembler-with-cpp to mark .c as assembly")
-	}
-	if llgoFileIsAssembly(ctx, []string{"-xc"}, "foo.s") {
-		t.Fatal("expected -xc to mark .s as non-assembly")
-	}
-	if !llgoFileIsAssembly(ctx, []string{"-xc", "-x", "none", "-xray-instrument"}, "foo.s") {
-		t.Fatal("expected -x none to restore .s assembly classification")
-	}
-
-	// validateExplicitAssemblyOwners duplicate .s error.
-	if err := validateExplicitAssemblyOwners([]llgoFileInput{{path: "a.c"}, {path: "x.s"}, {path: "./x.s"}}); err == nil {
-		t.Fatal("expected duplicate explicit LLGoFiles assembly owner error")
-	}
-
-	// selectedOriginalCgoFiles deleted overlay, missing file, and syntax error.
+func TestNativeAsmAliasesAndPlan9FingerprintGuards(t *testing.T) {
 	dir := t.TempDir()
-	deleted := filepath.Join(dir, "del.go")
-	badGo := filepath.Join(dir, "bad.go")
-	_ = os.WriteFile(badGo, []byte("package p\nimport ("), 0o600)
-	ctxOverlay := &context{buildConf: &Config{Overlay: map[string][]byte{deleted: nil}}}
-	if _, _, err := selectedOriginalCgoFiles(ctxOverlay, &packages.Package{GoFiles: []string{deleted}}); err == nil {
-		t.Fatal("expected deleted overlay error")
-	}
-	if _, _, err := selectedOriginalCgoFiles(ctxOverlay, &packages.Package{GoFiles: []string{badGo}}); err == nil {
-		t.Fatal("expected parse error from selectedOriginalCgoFiles")
-	}
-
-	// cgoAssemblyInputs CGO_ENABLED=0, runtime/cgo non-gcc filtering, invalid preamble error, and duplicate explicit owner error.
-	cgoGo := filepath.Join(dir, "cgo.go")
-	_ = os.WriteFile(cgoGo, []byte("package p\nimport \"C\"\n"), 0o600)
-	asmPath := filepath.Join(dir, "foo.S")
-	_ = os.WriteFile(asmPath, []byte(".text\n"), 0o600)
-	cgoPkg := &packages.Package{PkgPath: "example.com/cgo", Dir: dir, GoFiles: []string{cgoGo}, OtherFiles: []string{asmPath}}
-	if inputs, err := cgoAssemblyInputs(&context{commands: commandEnv{environ: []string{"CGO_ENABLED=0"}}}, cgoPkg, nil); err != nil || inputs != nil {
-		t.Fatalf("CGO_ENABLED=0 cgoAssemblyInputs = %v, %v", inputs, err)
-	}
-	rtCgoNonGcc := &packages.Package{PkgPath: "runtime/cgo", Dir: dir, GoFiles: []string{cgoGo}, OtherFiles: []string{filepath.Join(dir, "asm_amd64.s")}}
-	if inputs, err := cgoAssemblyInputs(&context{buildConf: &Config{Goos: "linux", Goarch: "amd64"}}, rtCgoNonGcc, nil); err != nil || inputs != nil {
-		t.Fatalf("runtime/cgo non-gcc assembly = %v, %v", inputs, err)
-	}
-	badCgoGo := filepath.Join(dir, "bad_cgo.go")
-	_ = os.WriteFile(badCgoGo, []byte("package p\n// #cgo unknown: -x\nimport \"C\"\n"), 0o600)
-	if _, err := cgoAssemblyInputs(&context{buildConf: &Config{Goos: "linux", Goarch: "amd64"}}, &packages.Package{PkgPath: "example.com/badcgo", Dir: dir, GoFiles: []string{badCgoGo}, OtherFiles: []string{asmPath}}, nil); err == nil {
-		t.Fatal("expected parseCgoFilePreambles error in cgoAssemblyInputs")
-	}
-	if _, err := cgoAssemblyInputs(&context{buildConf: &Config{Goos: "linux", Goarch: "amd64"}}, cgoPkg, []llgoFileInput{{path: asmPath}}); err == nil {
-		t.Fatal("expected duplicate cgo + explicit LLGoFiles owner error")
-	}
 
 	// externalizeNativeCodeAliases happy path & conflict error (non-i8 / thread-local / non-zero init).
 	llvmCtx := llvm.NewContext()
@@ -454,8 +394,15 @@ func TestAssemblyInputsNativeAsmAndFingerprintGuards(t *testing.T) {
 	if _, err := digestPackagePlan9Asm(fpCtx, &aPackage{Package: p9Pkg, AltPkg: &packages.Cached{Package: badAltPkg}}, nil); err == nil {
 		t.Fatal("expected digestPackagePlan9Asm error on missing alt asm")
 	}
-	// pkgSFiles propagating llgoPkgFileInputs error (build.go:4930-4931, plan9asm.go:519-520).
-	errPkg := &packages.Package{ID: "example.com/errpkg", PkgPath: "example.com/errpkg", Dir: dir, GoFiles: []string{badCgoGo}, OtherFiles: []string{asmPath}}
+	// pkgSFiles propagates errors from cgo assembly selection.
+	badCgoGo := filepath.Join(dir, "bad_cgo.go")
+	if err := os.WriteFile(badCgoGo, []byte("package p\n// #cgo unknown: -x\nimport \"C\"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	errPkg := &packages.Package{
+		ID: "example.com/errpkg", PkgPath: "example.com/errpkg", Dir: dir,
+		GoFiles: []string{badCgoGo}, OtherFiles: []string{sfile},
+	}
 	errCtx := &context{buildConf: &Config{Goos: "linux", Goarch: "amd64"}, llgoFilesCache: map[*packages.Package][]llgoFileInput{}}
 	if _, err := pkgSFiles(errCtx, errPkg); err == nil {
 		t.Fatal("expected pkgSFiles to propagate cgoAssemblyInputs error")

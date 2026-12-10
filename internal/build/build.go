@@ -2154,7 +2154,7 @@ type context struct {
 	llgoFilesCache    map[*packages.Package][]llgoFileInput
 	llgoFilesFrozen   bool
 	llgoFileHashCache map[llgoFileHashKey]string
-	nativeAsmObjects  map[llgoFileHashKey]string // build-scoped compiled native assembly .o; owned by coordinator
+	nativeAsmObjects  map[llgoFileHashKey]string // build-scoped native objects, written by the coordinator
 	plan9AsmSources   *sync.Map                  // build-scoped preprocessed Plan 9 .s cache: plan9AsmSourceKey -> []byte
 
 	// plan9asm package policy parsed from env.
@@ -5372,8 +5372,7 @@ func clFile(ctx *context, args []string, cFile, expFile, pkgPath string, verbose
 	baseName := expFile + filepath.Base(cFile)
 	args = llgoFileCompilerArgs(ctx, args, cFile)
 
-	// Native assembly has no LLVM IR representation. GenLL still compiles
-	// its real object, but must not publish an empty .ll from ignored flags.
+	// Native assembly emits an object without generating an empty LLVM IR file.
 	printCmds := ctx.shouldPrintCommands(verbose)
 	isAsm := llgoFileIsAssembly(ctx, args, cFile)
 	if ctx.buildConf.GenLL && !isAsm {
@@ -5399,7 +5398,6 @@ func clFile(ctx *context, args []string, cFile, expFile, pkgPath string, verbose
 			return "", fmt.Errorf("set LLVM IR permissions for %s: %w", cFile, err)
 		}
 	}
-
 	// Reuse the native assembly object already compiled during cache
 	// fingerprinting in this build instead of invoking clang a second time.
 	if isAsm && ctx.nativeAsmObjects != nil {

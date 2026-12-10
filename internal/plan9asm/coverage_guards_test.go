@@ -46,19 +46,6 @@ func TestPreprocessAndSDKVersionGuards(t *testing.T) {
 		}
 	}
 
-	// HasAnyTextAsmForPkg true path and error path.
-	goodAsm := filepath.Join(dir, "ok.s")
-	if err := os.WriteFile(goodAsm, []byte("TEXT ·F(SB),$0-0\nRET\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	has, err := HasAnyTextAsmForPkg(pkg, []string{goodAsm}, "linux", "amd64", TranslateOptions{GOROOT: runtime.GOROOT()})
-	if err != nil || !has {
-		t.Fatalf("HasAnyTextAsmForPkg = %v, %v, want true, nil", has, err)
-	}
-	if _, err := HasAnyTextAsmForPkg(pkg, []string{filepath.Join(dir, "missing.s")}, "linux", "amd64", TranslateOptions{GOROOT: runtime.GOROOT()}); err == nil {
-		t.Fatal("expected error from HasAnyTextAsmForPkg for missing file")
-	}
-
 	// readAssemblyFile on directory fails (not regular file).
 	if _, err := readAssemblyFile(nil, dir); err == nil {
 		t.Fatal("expected error reading directory as assembly file")

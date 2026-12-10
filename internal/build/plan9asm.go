@@ -76,14 +76,16 @@ func compiledPkgSFiles(ctx *context, pkg *packages.Package) ([]string, error) {
 			// Some stdlib .s files are placeholders without any TEXT bodies
 			// (e.g. runtime/debug/debug.s). They carry no executable asm and
 			// are safe to ignore.
-			hasText, err := llplan9asm.HasAnyTextAsmForPkg(pkg, sfiles, ctx.buildConf.Goos, ctx.buildConf.Goarch, plan9asmTranslateOptions(ctx))
-			if err != nil {
-				return nil, fmt.Errorf("%s: inspect asm files: %w", pkg.PkgPath, err)
+			opt := plan9asmTranslateOptions(ctx)
+			for _, file := range sfiles {
+				source, err := preprocessPlan9AsmForPkg(ctx, pkg, file, opt)
+				if err != nil {
+					return nil, fmt.Errorf("%s: inspect asm file %s: %w", pkg.PkgPath, file, err)
+				}
+				if llplan9asm.HasTextAsmSource(source) {
+					return nil, fmt.Errorf("%s: selected .s files require plan9asm translation; add support or whitelist via runtime/build.go hasAltPkg", pkg.PkgPath)
+				}
 			}
-			if !hasText {
-				return nil, nil
-			}
-			return nil, fmt.Errorf("%s: selected .s files require plan9asm translation; add support or whitelist via runtime/build.go hasAltPkg", pkg.PkgPath)
 		}
 		return nil, nil
 	}

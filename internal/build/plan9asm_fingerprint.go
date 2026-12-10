@@ -48,16 +48,15 @@ type plan9AsmSourceKey struct {
 	path  string
 }
 
-// preprocessPlan9AsmForPkg expands a Plan 9 assembly source once per build
-// context so fingerprinting, unused-global analysis, signature discovery, and
-// translation share the exact same expanded source.
+// preprocessPlan9AsmForPkg caches the expanded source per build so source
+// selection, fingerprinting, analysis, and translation see the same bytes.
 func preprocessPlan9AsmForPkg(ctx *context, pkg *packages.Package, file string, opt llplan9asm.TranslateOptions) ([]byte, error) {
 	pkgKey := pkg.ID
 	if pkgKey == "" {
 		pkgKey = pkg.PkgPath
 	}
 	key := plan9AsmSourceKey{pkgID: pkgKey, path: file}
-	if ctx != nil && ctx.plan9AsmSources != nil {
+	if ctx.plan9AsmSources != nil {
 		if cached, ok := ctx.plan9AsmSources.Load(key); ok {
 			return cached.([]byte), nil
 		}
@@ -66,8 +65,9 @@ func preprocessPlan9AsmForPkg(ctx *context, pkg *packages.Package, file string, 
 	if err != nil {
 		return nil, err
 	}
-	if ctx != nil && ctx.plan9AsmSources != nil {
-		ctx.plan9AsmSources.Store(key, src)
+	if ctx.plan9AsmSources != nil {
+		cached, _ := ctx.plan9AsmSources.LoadOrStore(key, src)
+		return cached.([]byte), nil
 	}
 	return src, nil
 }

@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/xgo-dev/llgo/internal/packages"
@@ -130,5 +131,26 @@ func TestPlan9AsmDisabledPolicyChecksIncludedText(t *testing.T) {
 	_, err := compilePkgSFiles(ctx, nil, plan9AsmTestPackage(ctx), false)
 	if err == nil || !strings.Contains(err.Error(), "require plan9asm translation") {
 		t.Fatalf("disabled translation silently dropped included TEXT: %v", err)
+	}
+}
+
+func TestPlan9AsmDisabledPolicyUsesFingerprintSource(t *testing.T) {
+	ctx, _, asm := newPlan9AsmSignatureTestContext(t)
+	ctx.plan9asmMode = plan9asmEnvNone
+	ctx.plan9AsmSources = &sync.Map{}
+	pkg := plan9AsmTestPackage(ctx)
+	header := filepath.Join(filepath.Dir(asm), "implementation.h")
+	ctx.buildConf.Overlay[asm] = []byte("#include \"implementation.h\"\n")
+	if err := os.WriteFile(header, []byte("TEXT ·Foo(SB),4,$0-0\nRET\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := digestPlan9AsmFiles(ctx, pkg, []string{asm}); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(header, []byte("// no entry\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := compiledPkgSFiles(ctx, pkg); err == nil || !strings.Contains(err.Error(), "require plan9asm translation") {
+		t.Fatalf("disabled translation dropped TEXT seen by the fingerprint: %v", err)
 	}
 }

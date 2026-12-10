@@ -203,21 +203,6 @@ func PreprocessFileForPkg(pkg *packages.Package, sfile, goos, goarch string, opt
 	return PreprocessSourceForPkg(pkg, file, src, goos, goarch, opt)
 }
 
-// HasAnyTextAsmForPkg inspects the same selected, expanded source as translation.
-// Callers already retaining expanded bytes can use HasTextAsmSource directly.
-func HasAnyTextAsmForPkg(pkg *packages.Package, files []string, goos, goarch string, opt TranslateOptions) (bool, error) {
-	for _, file := range files {
-		src, err := PreprocessFileForPkg(pkg, file, goos, goarch, opt)
-		if err != nil {
-			return false, err
-		}
-		if HasTextAsmSource(src) {
-			return true, nil
-		}
-	}
-	return false, nil
-}
-
 func HasTextAsmSource(src []byte) bool { return reTextDirective.Match(src) }
 
 func assemblyTargetEnvironment(goos, goarch string, opt TranslateOptions) (map[string]string, error) {
