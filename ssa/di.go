@@ -586,7 +586,6 @@ func (b diBuilder) createChanType(name string, ty Type, chanType *types.Chan) DI
 	waiterReplacements := map[string]llvm.Metadata{
 		"prev": typedWaiterPtr,
 		"next": typedWaiterPtr,
-		"all":  typedWaiterPtr,
 		"ch":   ret.ll,
 		"elem": elemPtr,
 	}

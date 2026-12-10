@@ -24,12 +24,18 @@ func hasMainJSWorkerExecutor() bool
 //go:linkname queueTransition github.com/xgo-dev/llgo/runtime/internal/runtime.ExerciseWasmRunqueueTransitionForTesting
 func queueTransition(func())
 
+//go:linkname selectPolledTimers github.com/xgo-dev/llgo/runtime/internal/runtime.WasmSelectPolledTimersForTesting
+func selectPolledTimers(func()) bool
+
 func main() {
 	testLocalAllocations()
 	testPortablePrimitives()
 	println("js workers: queue transitions")
 	queueTransition(func() {})
 	queueTransition(runtime.GC)
+	if selectPolledTimers(runtime.GC) {
+		panic("select polled timers while acquiring channel locks")
+	}
 	println("js workers: finalizers")
 	testFinalizerContention()
 	println("js workers: shared values")

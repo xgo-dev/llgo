@@ -452,7 +452,7 @@ func TestCollectFingerprintIncludesPthreadStackSize(t *testing.T) {
 		t.Run(target.goos+"/"+target.goarch, func(t *testing.T) {
 			for _, pkgPath := range []string{llssa.PkgRuntime, "runtime", "test/stack"} {
 				fingerprints := make(map[int64]string)
-				for _, size := range []int64{0, 256 << 10, 512 << 10, -1} {
+				for _, size := range []int64{0, 20 << 10, 256 << 10, 512 << 10, -1} {
 					ctx := &context{
 						conf: &packages.Config{},
 						buildConf: &Config{Goos: target.goos, Goarch: target.goarch,
@@ -467,7 +467,7 @@ func TestCollectFingerprintIncludesPthreadStackSize(t *testing.T) {
 						t.Fatal(err)
 					}
 					wantSize := max(0, size)
-					if pkgPath != llssa.PkgRuntime {
+					if pkgPath != llssa.PkgRuntime && size != 20<<10 {
 						wantSize = 0
 					}
 					if data.Package == nil || data.Package.PthreadStackSize != wantSize {
@@ -477,6 +477,9 @@ func TestCollectFingerprintIncludesPthreadStackSize(t *testing.T) {
 						t.Fatalf("package stack input presence = %v, want %v:\n%s", got, wantSize > 0, pkg.Manifest)
 					}
 					fingerprints[size] = pkg.Fingerprint
+				}
+				if fingerprints[0] == fingerprints[20<<10] {
+					t.Fatal("small goroutine stack did not invalidate cached code")
 				}
 				if fingerprints[0] != fingerprints[-1] {
 					t.Fatal("equivalent default stack settings have different fingerprints")

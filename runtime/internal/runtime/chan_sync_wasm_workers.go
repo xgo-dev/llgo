@@ -13,7 +13,9 @@ type chanMutex struct {
 func (*chanMutex) init() {}
 
 func (m *chanMutex) Lock() {
-	m.mutex.Lock(CooperativeSafepoint)
+	// A select may already hold another channel lock. Stop in place for GC
+	// so a timer callback cannot reenter a channel locked by this worker.
+	m.mutex.Lock(wasmGCAllocatorYield)
 }
 
 func (m *chanMutex) Unlock() {
@@ -21,7 +23,7 @@ func (m *chanMutex) Unlock() {
 }
 
 type chanSignal struct {
-	mutex  wasmsync.Mutex
+	mutex  chanMutex
 	waiter SchedulerWaiter
 }
 
@@ -38,7 +40,7 @@ func (s *chanSignal) readyFast()             {}
 func (s *chanSignal) parkIdleFast()          {}
 
 func (s *chanSignal) lock() {
-	s.mutex.Lock(CooperativeSafepoint)
+	s.mutex.Lock()
 }
 
 func (s *chanSignal) unlock() {
