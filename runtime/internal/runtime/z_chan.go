@@ -770,14 +770,9 @@ func selectCases(ops []ChanOp, block bool) (isel int, recvOK, tryOK bool) {
 	}
 
 	lockOrder := storage[len(pollOrder) : 2*len(pollOrder)]
-	copy(lockOrder, pollOrder)
-	for i := len(pollOrder) - 1; i > 0; i-- {
-		j := selectRandN(uint64(i + 1))
-		pollOrder[i], pollOrder[j] = pollOrder[j], pollOrder[i]
-	}
 	// Keep every channel locked through the choice of a ready case, default,
 	// or registering all waiters. Readiness can move between channels.
-	locked := lockSelectChannels(ops, lockOrder)
+	locked := lockSelectChannels(ops, pollOrder, lockOrder)
 
 	for _, i := range pollOrder {
 		op := ops[i]
@@ -910,8 +905,34 @@ func siftDownSelect(ops []ChanOp, heap []int, root int) {
 	}
 }
 
-// lockSelectChannels compacts order to one case index per locked channel.
-func lockSelectChannels(ops []ChanOp, order []int) []int {
+// lockSelectChannels randomizes the poll order and locks distinct channels in
+// address order. It returns one case index per lock for the matching unlock.
+func lockSelectChannels(ops []ChanOp, pollOrder, order []int) []int {
+	if len(pollOrder) == 2 {
+		i, j := pollOrder[0], pollOrder[1]
+		if fastrand64()>>63 != 0 {
+			pollOrder[0], pollOrder[1] = j, i
+		}
+		a, b := ops[i].C, ops[j].C
+		if a.sortKey() > b.sortKey() {
+			a, b = b, a
+			i, j = j, i
+		}
+		order[0] = i
+		a.mutex.Lock()
+		if a == b {
+			return order[:1]
+		}
+		order[1] = j
+		b.mutex.Lock()
+		return order
+	}
+
+	copy(order, pollOrder)
+	for i := len(pollOrder) - 1; i > 0; i-- {
+		j := selectRandN(uint64(i + 1))
+		pollOrder[i], pollOrder[j] = pollOrder[j], pollOrder[i]
+	}
 	sortSelectLockOrder(ops, order)
 	locked := order[:0]
 	var last *Chan

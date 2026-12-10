@@ -10,12 +10,17 @@ import (
 
 func TestSelectReadyCaseDistribution(t *testing.T) {
 	const trials = 4000
-	for _, idle := range []int{2, 1} {
+	for _, tc := range []struct {
+		idle     int
+		disabled bool
+	}{{idle: 2}, {idle: 1}, {idle: 1, disabled: true}} {
 		var channels [3]chan int
 		var cases [3]reflect.SelectCase
 		for i := range channels {
-			channels[i] = make(chan int)
-			if i != idle {
+			if i != tc.idle || !tc.disabled {
+				channels[i] = make(chan int)
+			}
+			if i != tc.idle {
 				close(channels[i])
 			}
 			cases[i] = reflect.SelectCase{Dir: reflect.SelectRecv, Chan: reflect.ValueOf(channels[i])}
@@ -40,10 +45,10 @@ func TestSelectReadyCaseDistribution(t *testing.T) {
 		// A random cyclic start gives case 0 either 1/3 or 2/3 of the
 		// selections. Both fall well outside this tolerance around 1/2.
 		balanced := func(counts [3]int) bool {
-			return counts[idle] == 0 && counts[0] >= trials*4/10 && counts[0] <= trials*6/10
+			return counts[tc.idle] == 0 && counts[0] >= trials*4/10 && counts[0] <= trials*6/10
 		}
 		if !balanced(direct) || !balanced(reflected) {
-			t.Errorf("idle case %d, select %v, reflect.Select %v, want an even split between ready cases", idle, direct, reflected)
+			t.Errorf("idle case %d (disabled=%t), select %v, reflect.Select %v, want an even split between ready cases", tc.idle, tc.disabled, direct, reflected)
 		}
 	}
 }
