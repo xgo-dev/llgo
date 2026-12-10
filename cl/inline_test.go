@@ -261,7 +261,8 @@ func Positive(s []int) int { return dep.SkipNegative(s) + 1 }
 			t.Fatalf("missing direct call before optimization:\n%s", caller)
 		}
 	}
-	runModulePasses(t, prog, mod, "default<Os>")
+	addTestOptSizeAttr(mod)
+	runModulePasses(t, prog, mod, "default<"+optlevel.Os.PipelineName()+">")
 	for _, tt := range tests {
 		caller := mustNamedFunction(t, mod, "example.com/root."+tt.caller)
 		if strings.Contains(caller.String(), `@"example.com/dep.`+tt.callee+`"(`) {
@@ -730,7 +731,8 @@ func Step(c *Cursor) bool { _, ok := Reserve(c, 1); return ok }
 				if before := mustNamedFunction(t, mod, "wire.Step").String(); !strings.Contains(before, "@wire.Reserve(") {
 					t.Fatalf("missing direct call before optimization:\n%s", before)
 				}
-				runModulePasses(t, prog, mod, "default<Os>")
+				addTestOptSizeAttr(mod)
+				runModulePasses(t, prog, mod, "default<"+tc.level.PipelineName()+">")
 				if caller := mustNamedFunction(t, mod, "wire.Step").String(); strings.Contains(caller, "@wire.Reserve(") {
 					t.Errorf("call to Reserve survived the default -Os pipeline:\n%s", caller)
 				}
