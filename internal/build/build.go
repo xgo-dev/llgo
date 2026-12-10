@@ -5480,7 +5480,16 @@ func llgoFileCompilerArgs(ctx *context, args []string, source string) []string {
 	case ".m":
 		defaults = []string{"-x", "objective-c"}
 	}
-	return slices.Concat(defaults, args, debugInfoCompilerArgs(ctx.buildConf, &ctx.crossCompile))
+	args = slices.Concat(defaults, args, debugInfoCompilerArgs(ctx.buildConf, &ctx.crossCompile))
+	if ctx.crossCompile.Toolchain.ABI == crosscompile.PlatformABIMsvc && llgoFileIsAssembly(ctx, args, source) {
+		// LLVM 23 can stamp MSVC assembly objects with the current time.
+		// Keep the cached object deterministic unless incremental linking was requested.
+		effective := ctx.compilerForSource(source).CompileArguments(args...)
+		if !slices.Contains(effective, "-mincremental-linker-compatible") {
+			args = append(args, "-mno-incremental-linker-compatible")
+		}
+	}
+	return args
 }
 
 func removeFiles(files []string) {
