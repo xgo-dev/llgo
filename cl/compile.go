@@ -215,7 +215,7 @@ type context struct {
 	recvNilDerefChecks   map[*ssa.UnOp]token.Pos
 	nilCheckBlock        *ssa.BasicBlock
 	nilCheckedPointers   map[ssa.Value]bool
-	vargs                map[*ssa.Alloc][]llssa.Expr // varargs
+	vargs                map[*ssa.Alloc][]llssa.Expr // C argument slots, or nil for Go variadics
 	funcs                map[*ssa.Function]llssa.Function
 	variadicErrors       map[*ssa.Function]error
 	llvmIntrinsics       map[*ssa.Function]*llssa.LLVMIntrinsic
@@ -965,7 +965,7 @@ func (p *context) compileFuncDecl(pkg llssa.Package, f *ssa.Function) (llssa.Fun
 			oldRecoverSlots, oldImplicitDeferResults := p.recoverSlots, p.implicitDeferResults
 			oldSkipRunDefers := p.skipRunDefers
 			oldGCRoots, oldGCClosureRoot := p.gcRoots, p.gcClosureRoot
-			oldArrayIndexes, oldConcatPlans := p.arrayIndexes, p.concatPlans
+			oldArrayIndexes, oldConcatPlans, oldVargs := p.arrayIndexes, p.concatPlans, p.vargs
 			oldSafepointEntry, oldSafepoints := p.safepointEntry, p.safepoints
 			p.fn = fn
 			p.goFn = f
@@ -987,7 +987,7 @@ func (p *context) compileFuncDecl(pkg llssa.Package, f *ssa.Function) (llssa.Fun
 				p.implicitDeferResults = oldImplicitDeferResults
 				p.skipRunDefers = oldSkipRunDefers
 				p.gcRoots, p.gcClosureRoot = oldGCRoots, oldGCClosureRoot
-				p.arrayIndexes, p.concatPlans = oldArrayIndexes, oldConcatPlans
+				p.arrayIndexes, p.concatPlans, p.vargs = oldArrayIndexes, oldConcatPlans, oldVargs
 				p.safepointEntry, p.safepoints = oldSafepointEntry, oldSafepoints
 			}()
 			p.phis = nil
@@ -1015,6 +1015,7 @@ func (p *context) compileFuncDecl(pkg llssa.Package, f *ssa.Function) (llssa.Fun
 			}
 			p.prepareExportedLocalContext(f)
 			p.bvals = make(map[ssa.Value]llssa.Expr)
+			p.vargs = nil
 			p.mapLitLoops = collectLargeMapLits(f)
 			p.applyMapLitPlans(p.mapLitLoops)
 			p.prepareStringConcatPlans(f)
@@ -1762,20 +1763,12 @@ func (p *context) cgoC2Return(b llssa.Builder, ret llssa.Expr, errType types.Typ
 	b.Return(ret, nilErr)
 }
 
-func (p *context) isVArgs(v ssa.Value) (ret []llssa.Expr, ok bool) {
-	switch v := v.(type) {
-	case *ssa.Alloc:
-		ret, ok = p.vargs[v] // varargs: this is a varargs index
-	}
-	return
-}
-
 // C varargs and function-address intrinsics consume the unboxed operand.
 func (p *context) omitInterfaceBox(v *ssa.MakeInterface) bool {
 	switch use := singleNonDebugReferrer(v).(type) {
 	case *ssa.Store:
 		if index, ok := use.Addr.(*ssa.IndexAddr); ok {
-			return p.cVarargArray(index.X) != nil
+			return p.cVarargs(index.X) != nil
 		}
 	case *ssa.Call:
 		if fn, ok := use.Call.Value.(*ssa.Function); ok {
@@ -1786,16 +1779,30 @@ func (p *context) omitInterfaceBox(v *ssa.MakeInterface) bool {
 	return false
 }
 
-func (p *context) cVarargArray(value ssa.Value) *types.Array {
+// cVarargs returns the unboxed argument slots for a synthetic C varargs array.
+// Boxing may precede the allocation in SSA order. Classify its uses once and
+// cache ordinary Go variadic arrays too, since each element queries the result.
+func (p *context) cVarargs(value ssa.Value) []llssa.Expr {
 	alloc, ok := value.(*ssa.Alloc)
 	if !ok || alloc.Comment != "varargs" {
 		return nil
 	}
 	array, ok := alloc.Type().(*types.Pointer).Elem().(*types.Array)
-	if ok && isAny(array.Elem()) && isAllocVargs(p, alloc) {
-		return array
+	if !ok || !isAny(array.Elem()) {
+		return nil
 	}
-	return nil
+	if args, found := p.vargs[alloc]; found {
+		return args
+	}
+	var args []llssa.Expr
+	if isAllocVargs(p, alloc) {
+		args = make([]llssa.Expr, array.Len())
+	}
+	if p.vargs == nil {
+		p.vargs = make(map[*ssa.Alloc][]llssa.Expr)
+	}
+	p.vargs[alloc] = args
+	return args
 }
 
 func (p *context) skipSyntheticMakeSliceAlloc(v *ssa.Alloc) bool {
@@ -1871,30 +1878,26 @@ func (p *context) isRecoverSlotAddr(v ssa.Value) bool {
 }
 
 func isAllocVargs(ctx *context, v *ssa.Alloc) bool {
-	refs, ok := nonDebugReferrers(v)
-	if !ok || len(refs) == 0 {
-		return false
-	}
-	n := len(refs)
-	lastref := refs[n-1]
-	if i, ok := lastref.(*ssa.Slice); ok {
-		if refs, _ = nonDebugReferrers(i); len(refs) == 1 {
-			var call *ssa.CallCommon
-			switch ref := refs[0].(type) {
-			case *ssa.Call:
-				call = &ref.Call
-			case *ssa.Defer:
-				call = &ref.Call
-			case *ssa.Go:
-				call = &ref.Call
-			default:
-				return false
-			}
-			if call.IsInvoke() {
-				return llssa.HasNameValist(call.Signature())
-			}
-			return ctx.funcKind(call.Value) == fnHasVArg
+	// The synthetic array is populated by index stores and finally sliced for
+	// the call. Debug references may follow the slice.
+	refs := *v.Referrers()
+	for i := len(refs) - 1; i >= 0; i-- {
+		if _, debug := refs[i].(*ssa.DebugRef); debug {
+			continue
 		}
+		slice, ok := refs[i].(*ssa.Slice)
+		if !ok {
+			return false
+		}
+		instr, ok := singleNonDebugReferrer(slice).(ssa.CallInstruction)
+		if !ok {
+			return false
+		}
+		call := instr.Common()
+		if call.IsInvoke() {
+			return llssa.HasNameValist(call.Signature())
+		}
+		return ctx.funcKind(call.Value) == fnHasVArg
 	}
 	return false
 }
@@ -2168,8 +2171,7 @@ func (p *context) compileInstrOrValue(b llssa.Builder, iv instrOrValue, asValue 
 			return
 		}
 		t := v.Type().(*types.Pointer)
-		if array := p.cVarargArray(v); array != nil {
-			p.vargs[v] = make([]llssa.Expr, array.Len())
+		if p.cVarargs(v) != nil {
 			return
 		}
 		if p.skipSyntheticMakeSliceAlloc(v) {
@@ -2201,7 +2203,7 @@ func (p *context) compileInstrOrValue(b llssa.Builder, iv instrOrValue, asValue 
 		p.markRecoverSlot(v, heap)
 	case *ssa.IndexAddr:
 		vx := v.X
-		if _, ok := p.isVArgs(vx); ok { // varargs: this is a varargs index
+		if p.cVarargs(vx) != nil { // varargs: this is a varargs index
 			return
 		}
 		x := p.compileValue(b, vx)
@@ -2238,7 +2240,7 @@ func (p *context) compileInstrOrValue(b llssa.Builder, iv instrOrValue, asValue 
 			break
 		}
 		vx := v.X
-		if _, ok := p.isVArgs(vx); ok { // varargs: this is a varargs slice
+		if p.cVarargs(vx) != nil { // varargs: this is a varargs slice
 			return
 		}
 		var low, high, max llssa.Expr
@@ -2893,7 +2895,7 @@ func (p *context) compileInstr(b llssa.Builder, instr ssa.Instruction) {
 		}
 		va := v.Addr
 		if va, ok := va.(*ssa.IndexAddr); ok {
-			if args, ok := p.isVArgs(va.X); ok { // varargs: this is a varargs store
+			if args := p.cVarargs(va.X); args != nil { // varargs: this is a varargs store
 				idx := intVal(va.Index)
 				val := v.Val
 				if vi, ok := val.(*ssa.MakeInterface); ok {
@@ -3487,7 +3489,7 @@ func (p *context) compileVArg(ret []llssa.Expr, b llssa.Builder, v ssa.Value) []
 	_ = b
 	switch v := v.(type) {
 	case *ssa.Slice: // varargs: this is a varargs slice
-		if args, ok := p.isVArgs(v.X); ok {
+		if args := p.cVarargs(v.X); args != nil {
 			return append(ret, args...)
 		}
 	case *ssa.Const:
@@ -3630,7 +3632,6 @@ func newPackageEx(prog llssa.Program, ct *CallerTracking, patches Patches, rewri
 		patches:          patches,
 		options:          options,
 		skips:            make(map[string]none),
-		vargs:            make(map[*ssa.Alloc][]llssa.Expr),
 		funcs:            make(map[*ssa.Function]llssa.Function),
 		linkOnceFns:      make(map[*ssa.Function]none),
 		recoverFacts:     ct.recoverAnalysis(),
