@@ -339,7 +339,7 @@ func (b Builder) checkIndex(idx Expr, max Expr) Expr {
 // ReserveArrayIndexStorage returns true if the snapshot fits in the remaining
 // stack budget and charges its storage to the function.
 func (f Function) ReserveArrayIndexStorage(typ Type) bool {
-	return f.reserveEscapeStack(typ)
+	return f.reserveCallerStack(typ)
 }
 
 // ArrayIndexStorage saves an evaluated array in private storage for indexing.

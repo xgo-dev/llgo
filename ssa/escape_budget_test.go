@@ -37,3 +37,24 @@ func TestDeferBudgetKeepsRegistrationOwnership(t *testing.T) {
 		t.Fatalf("heap cleanup count=%d, want 2:\n%s", got, ir)
 	}
 }
+
+func TestArrayIndexStorageConfiguredStack(t *testing.T) {
+	prog := ssatest.NewProgram(t, nil)
+	pkg := prog.NewPackage("budget", "budget")
+	snapshot := prog.Type(types.NewArray(types.Typ[types.Byte], 24<<10), ssa.GoDecl)
+	for _, tc := range []struct {
+		name  string
+		stack uint64
+		fits  bool
+	}{
+		{"platformDefault", 0, true},
+		{"smallStack", 20 << 10, false},
+		{"largeStack", 256 << 10, true},
+	} {
+		prog.SetPthreadStackSize(tc.stack)
+		fn := pkg.NewFunc(tc.name, ssa.NoArgsNoRet, ssa.GoDecl)
+		if got := fn.ReserveArrayIndexStorage(snapshot); got != tc.fits {
+			t.Errorf("%s: stack reservation = %t, want %t", tc.name, got, tc.fits)
+		}
+	}
+}
