@@ -307,12 +307,10 @@ func TestForeignNativeSharedLibrary(t *testing.T) {
 		t.Skip("native ELF/Mach-O backend")
 	}
 	dir := t.TempDir()
-	libDir := filepath.Join(dir, "library with spaces")
-	appDir := filepath.Join(dir, "app")
-	for _, path := range []string{libDir, appDir} {
-		if err := os.Mkdir(path, 0700); err != nil {
-			t.Fatal(err)
-		}
+	appDir := filepath.Join(dir, "app with spaces")
+	libDir := filepath.Join(appDir, "lib")
+	if err := os.MkdirAll(libDir, 0700); err != nil {
+		t.Fatal(err)
 	}
 	lib := filepath.Join(libDir, "libprobe.so.1")
 	args := []string{"-shared", "-fPIC"}
@@ -348,7 +346,8 @@ DATA ·entry(SB)/8, $bridge<>(SB)
 	}
 	t.Chdir(appDir)
 	t.Setenv("LIBRARY_PATH", libDir)
-	libraries := []string{lib}
+	// Keep the directive valid for cmd/compile when the workspace contains spaces.
+	libraries := []string{"./lib/" + filepath.Base(lib)}
 	if runtime.GOOS == "linux" {
 		libraries = append(libraries, filepath.Base(lib))
 	}
