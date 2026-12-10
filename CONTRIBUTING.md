@@ -138,6 +138,12 @@ brew link --force --overwrite llvm@23 lld@23 libffi
 ./install.sh
 ```
 
+Check that `llvm-config --version`, `clang -dumpversion`, and
+`ld64.lld --version` on your `PATH` report the same LLVM 23 patch release.
+An older Homebrew LLD can load a newer LLVM library and crash during Full LTO.
+If the versions differ, run `brew upgrade llvm@23 lld@23` and check that
+`PATH` selects the tools from those two formulae.
+
 LLGo with LLVM 23 supports macOS SDKs through 27.x. By default it uses the
 active SDK reported by `xcrun --sdk macosx --show-sdk-path`. If that SDK is
 missing or unsupported, LLGo uses the newest supported SDK it can find.

@@ -880,22 +880,35 @@ runs:
           done < <(brew list --formula)
 
           brew_install_missing "${llvm_formula}" "${lld_formula}"
-          brew link --force --overwrite "${llvm_formula}" "${lld_formula}"
           llvm_bin="$(brew --prefix "${llvm_formula}")/bin"
           lld_bin="$(brew --prefix "${lld_formula}")/bin"
+
+          # Homebrew LLD loads libLLVM through the LLVM opt prefix. A patch
+          # mismatch can crash the macOS linker during Full LTO.
+          macos_llvm_versions_match() {
+            local llvm_version clang_version macho_version elf_version
+            llvm_version="$("${llvm_bin}/llvm-config" --version)" || return 1
+            clang_version="$("${llvm_bin}/clang" -dumpversion)" || return 1
+            macho_version="$("${lld_bin}/ld64.lld" --version)" || return 1
+            elf_version="$("${lld_bin}/ld.lld" --version)" || return 1
+            printf '%s: %s\n' \
+              "${llvm_bin}/llvm-config" "$llvm_version" "${llvm_bin}/clang" "$clang_version" \
+              "${lld_bin}/ld64.lld" "$macho_version" "${lld_bin}/ld.lld" "$elf_version"
+            [[ "$llvm_version" == "${{ inputs.llvm-version }}."* && "$clang_version" == "$llvm_version" &&
+               " $macho_version " == *" LLD $llvm_version "* && " $elf_version " == *" LLD $llvm_version "* ]]
+          }
+          if ! macos_llvm_versions_match; then
+            echo "LLVM and LLD must have matching patch versions; attempting to upgrade $llvm_formula and $lld_formula." >&2
+            brew upgrade "$llvm_formula" "$lld_formula"
+            if ! macos_llvm_versions_match; then
+              echo "Install matching LLVM ${{ inputs.llvm-version }} and LLD patch versions before continuing." >&2
+              exit 1
+            fi
+          fi
+
+          brew link --force --overwrite "${llvm_formula}" "${lld_formula}"
           echo "${llvm_bin}" >> "$GITHUB_PATH"
           echo "${lld_bin}" >> "$GITHUB_PATH"
-
-          # Print resolved toolchain versions for CI diagnostics.
-          echo "LLVM/LLD versions:"
-          brew list --versions "${llvm_formula}" "${lld_formula}"
-          clang_version="$("${llvm_bin}/clang" --version | head -n 1)"
-          lld_version="$("${lld_bin}/ld.lld" --version | head -n 1)"
-          echo "clang: ${clang_version}"
-          echo "ld.lld: ${lld_version}"
-          test "$("${llvm_bin}/clang" -dumpversion | cut -d. -f1)" = "${{inputs.llvm-version}}"
-          "${lld_bin}/ld.lld" --version | grep -Eq "(^|[[:space:]])${{inputs.llvm-version}}\."
-          echo "linked ld.lld path: $(command -v ld.lld || true)"
         fi
         
         # Install common dependencies
