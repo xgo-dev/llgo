@@ -1347,7 +1347,7 @@ func (b Builder) callSelect(states []*SelectState, ops []Expr, blocking bool) Ex
 		}
 		table := prog.Type(types.NewArray(telem.RawType(), int64(len(ops))), GoDecl)
 		order := prog.Type(types.NewArray(types.Typ[types.Int], 2*int64(len(ops))), GoDecl)
-		if b.Func.reserveEscapeStack(append(slots, table, order)...) {
+		if b.Func.reserveCallerStack(append(slots, table, order)...) {
 			buf := b.Slice(b.AllocaT(order), Nil, Nil, Nil)
 			return b.Call(b.Pkg.rtFunc("SelectWithBuffer"), cases, prog.BoolVal(blocking), buf)
 		}

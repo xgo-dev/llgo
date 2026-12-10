@@ -22,13 +22,17 @@ func TestSelectOrderStackBudget(t *testing.T) {
 		n         int
 		elemBytes int64
 		remaining uint64
+		stack     uint64
 		want      string
 	}{
-		{"inline", abi.SelectInlineCases, 1, budget, "TrySelect"},
-		{"caller", cases, 1, budget, "SelectWithBuffer"},
-		{"onlyOrderFits", cases, 1, 2 * cases * prog.SizeOf(prog.Int()), "TrySelect"},
-		{"largeValues", cases, int64(budget / abi.SelectInlineCases), budget, "TrySelect"},
+		{"inline", abi.SelectInlineCases, 1, budget, 0, "TrySelect"},
+		{"caller", cases, 1, budget, 0, "SelectWithBuffer"},
+		{"onlyOrderFits", cases, 1, 2 * cases * prog.SizeOf(prog.Int()), 0, "TrySelect"},
+		{"largeValues", cases, int64(budget / abi.SelectInlineCases), budget, 0, "TrySelect"},
+		{"smallStack", cases, 2048, budget, 20 << 10, "TrySelect"},
+		{"smallStackFits", cases, 8, budget, 20 << 10, "SelectWithBuffer"},
 	} {
+		prog.SetPthreadStackSize(tc.stack)
 		fn := pkg.NewFunc(tc.name, ssa.NoArgsNoRet, ssa.GoDecl)
 		fn.SetEscapeStackBytes(budget - tc.remaining)
 		b := fn.MakeBody(1)
