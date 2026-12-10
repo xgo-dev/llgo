@@ -158,6 +158,89 @@ func TestGOEXPERIMENTSnapshotFromGOENV(t *testing.T) {
 	}
 }
 
+func TestSourceGoCGOFlagsSnapshotFromGOENV(t *testing.T) {
+	goenv := filepath.Join(t.TempDir(), "env")
+	writeGoenv := func(content string) {
+		t.Helper()
+		if err := os.WriteFile(goenv, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeGoenv("CGO_CPPFLAGS=-DENV_CPP=1\nCGO_CFLAGS=-DREVIEW_VALUE=30\nCGO_CXXFLAGS=-DENV_CXX=2\nCGO_LDFLAGS=-L/env/lib\n")
+
+	// Start with an environment that explicitly omits all CGO_* keys so values
+	// come strictly from the isolated GOENV file.
+	stripCgoEnv := func(env []string) []string {
+		out := make([]string, 0, len(env))
+		for _, kv := range env {
+			if strings.HasPrefix(kv, "CGO_CPPFLAGS=") ||
+				strings.HasPrefix(kv, "CGO_CFLAGS=") ||
+				strings.HasPrefix(kv, "CGO_CXXFLAGS=") ||
+				strings.HasPrefix(kv, "CGO_LDFLAGS=") {
+				continue
+			}
+			out = append(out, kv)
+		}
+		return out
+	}
+
+	commands := experimentCommands(t, "")
+	commands.environ = withEnv(stripCgoEnv(commands.environ), "GOENV="+goenv)
+	cfg := mustResolveSourceGo(t, commands, "")
+	want := []string{"CGO_CPPFLAGS=-DENV_CPP=1", "CGO_CFLAGS=-DREVIEW_VALUE=30", "CGO_CXXFLAGS=-DENV_CXX=2", "CGO_LDFLAGS=-L/env/lib"}
+	if !slices.Equal(cfg.cgoFlags, want) {
+		t.Fatalf("resolved GOENV cgo flags = %q, want %q", cfg.cgoFlags, want)
+	}
+
+	// Non-empty process environment overrides GOENV, while empty process env
+	// falls back to GOENV (matching cmd/go's cfg.Getenv).
+	procOverride := commands
+	procOverride.environ = withEnv(commands.environ, "CGO_CFLAGS=-DREVIEW_VALUE=40", "CGO_CPPFLAGS=")
+	overrideCfg := mustResolveSourceGo(t, procOverride, "")
+	want[1] = "CGO_CFLAGS=-DREVIEW_VALUE=40"
+	if !slices.Equal(overrideCfg.cgoFlags, want) {
+		t.Fatalf("process env override = %q, want %q", overrideCfg.cgoFlags, want)
+	}
+
+	// Mutating GOENV after cfg.apply must not change the pinned cgo flags.
+	writeGoenv("CGO_CPPFLAGS=-DMUTATED=1\nCGO_CFLAGS=-DMUTATED=2\nCGO_CXXFLAGS=-DMUTATED=3\nCGO_LDFLAGS=-DMUTATED=4\n")
+	commands.environ = cfg.apply(commands.environ)
+	after := mustResolveSourceGo(t, commands, "")
+	if !reflect.DeepEqual(cfg, after) {
+		t.Fatalf("GOENV mutation changed pinned cgo flags:\n%+v\n%+v", cfg, after)
+	}
+}
+
+func TestSourceGoCGOFlagDefaultsPreserveEmbeddedProfile(t *testing.T) {
+	for _, key := range append(slices.Clone(cgoFlagNames), "LDFLAGS", "CCFLAGS", "CFLAGS") {
+		t.Setenv(key, "")
+	}
+	commands := commandEnv{dir: t.TempDir(), environ: withEnv(os.Environ(), "GOENV=off", "CGO_ENABLED=1")}
+	cfg := mustResolveSourceGo(t, commands, "")
+	applied := commands
+	applied.environ = cfg.apply(commands.environ)
+	if len(cfg.cgoFlags) != 0 || hasEmbeddedNativeFlags(applied) {
+		t.Fatalf("SDK defaults were treated as overrides: %q", cfg.cgoFlags)
+	}
+	cflags, cxxflags, ldflags, err := cgoCompilationFlags(applied, nil, nil, true)
+	if err != nil || len(cflags)+len(cxxflags)+len(ldflags) != 0 {
+		t.Fatalf("SDK defaults override compiler profile: %q %q %q (%v)", cflags, cxxflags, ldflags, err)
+	}
+
+	// An explicit setting equal to cmd/go's default is still an override.
+	goenv := filepath.Join(commands.dir, "go.env")
+	if err := os.WriteFile(goenv, []byte("CGO_CFLAGS=-O2 -g\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	commands.environ = withEnv(commands.environ, "GOENV="+goenv, "CGO_CXXFLAGS=-O2 -g")
+	cfg = mustResolveSourceGo(t, commands, "")
+	applied.environ = cfg.apply(commands.environ)
+	want := []string{"CGO_CFLAGS=-O2 -g", "CGO_CXXFLAGS=-O2 -g"}
+	if !slices.Equal(cfg.cgoFlags, want) || !hasEmbeddedNativeFlags(applied) {
+		t.Fatalf("explicit flags = %q, want %q", cfg.cgoFlags, want)
+	}
+}
+
 func TestResolveSourceGoUsesInvocationDir(t *testing.T) {
 	commands := experimentCommands(t, "")
 	commands.environ = withEnv(commands.environ, "GOTOOLCHAIN=path")

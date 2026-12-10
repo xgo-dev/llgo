@@ -414,16 +414,17 @@ func (ctx *context) newBackendTask(session backendSession) *context {
 		emscriptenDirectMain:  ctx.emscriptenDirectMain,
 		sizePruningRoots:      ctx.sizePruningRoots,
 
-		cTransformer:    session.transformer,
-		buildTrace:      ctx.buildTrace,
-		sfilesCache:     ctx.sfilesCache,
-		sfilesFrozen:    true,
-		llgoFilesCache:  ctx.llgoFilesCache,
-		llgoFilesFrozen: true,
-		plan9asmReady:   true,
-		plan9asmMode:    ctx.plan9asmMode,
-		plan9asmPkgs:    ctx.plan9asmPkgs,
-		goVersion:       ctx.goVersion,
+		cTransformer:     session.transformer,
+		buildTrace:       ctx.buildTrace,
+		sfilesCache:      ctx.sfilesCache,
+		sfilesFrozen:     true,
+		llgoFilesCache:   ctx.llgoFilesCache,
+		llgoFilesFrozen:  true,
+		nativeAsmObjects: ctx.nativeAsmObjects,
+		plan9asmReady:    true,
+		plan9asmMode:     ctx.plan9asmMode,
+		plan9asmPkgs:     ctx.plan9asmPkgs,
+		goVersion:        ctx.goVersion,
 	}
 }
 
