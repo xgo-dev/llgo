@@ -58,8 +58,9 @@ func TestArrayIndexSnapshotGCRoots(t *testing.T) {
 			src := fmt.Sprintf(`package main
 type Big [65537]byte
 type Holder struct{ a Big }
-func keep(live *int, %s) *int {
+func keep(live *int, skip bool, %s) *int {
 	%s
+	if skip { return nil }
 	for _, v := range %s {
 		if v != 0 { return nil }
 	}
@@ -71,6 +72,11 @@ func keep(live *int, %s) *int {
 			})
 			root := strings.Index(ir, "store ptr %0,")
 			alloc := strings.Index(ir, `call ptr @"github.com/xgo-dev/llgo/runtime/internal/runtime.AllocAtomicU"`)
+			guard := strings.Index(ir, "br i1 %1,")
+			loop := strings.Index(ir, "phi i64")
+			if guard < 0 || alloc < guard || loop < alloc {
+				t.Fatalf("array snapshot should allocate after the guard and before the range loop:\n%s", ir)
+			}
 			if root < 0 || alloc < root {
 				t.Fatalf("pointer live across array snapshot was not rooted before allocation:\n%s", ir)
 			}

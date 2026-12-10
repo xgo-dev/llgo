@@ -183,7 +183,13 @@ func (p *context) isProvablyPanicFreeAfterDefer(instr ssa.Instruction, facts def
 	switch v := instr.(type) {
 	case *ssa.Alloc, *ssa.Phi, *ssa.Jump, *ssa.If, *ssa.DebugRef,
 		*ssa.Field, *ssa.Extract, *ssa.ChangeType,
-		*ssa.ChangeInterface, *ssa.MakeInterface:
+		*ssa.ChangeInterface:
+		return true
+	case *ssa.MakeInterface:
+		// Boxing from the pointer moves the dereference and its nil check here.
+		if load, ok := v.X.(*ssa.UnOp); ok && load.Op == token.MUL && p.classifyUnOpDeref(load) == unOpDerefBoxFromPtr {
+			return isKnownNonNilAddr(load.X)
+		}
 		return true
 	case *ssa.UnOp:
 		switch v.Op {

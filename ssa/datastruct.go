@@ -336,12 +336,14 @@ func (b Builder) checkIndex(idx Expr, max Expr) Expr {
 	return nativeIdx
 }
 
-// ReserveArrayIndexStorage charges an array snapshot against the function's stack budget.
+// ReserveArrayIndexStorage returns true if the snapshot fits in the remaining
+// stack budget and charges its storage to the function.
 func (f Function) ReserveArrayIndexStorage(typ Type) bool {
 	return f.reserveEscapeStack(typ)
 }
 
 // ArrayIndexStorage saves an evaluated array in private storage for indexing.
+// Set heap when stack storage was unavailable during planning.
 func (b Builder) ArrayIndexStorage(x Expr, heap bool) Expr {
 	var addr Expr
 	if !heap {
@@ -360,6 +362,9 @@ func (b Builder) ArrayIndexStorage(x Expr, heap bool) Expr {
 // The Index instruction yields element Index of collection X, an array,
 // string or type parameter containing an array, a string, a pointer to an,
 // array or a slice.
+//
+// For arrays, takeAddr returns stable backing storage, or reports a zero
+// constant. A nil address with zero false requests a private copy at the index.
 //
 // Example printed form:
 //
@@ -390,7 +395,7 @@ func (b Builder) Index(x, idx Expr, takeAddr func() (addr Expr, zero bool)) Expr
 		return prog.Zero(telem)
 	}
 	if ptr.IsNil() {
-		ptr = b.ArrayIndexStorage(x, !b.Func.ReserveArrayIndexStorage(x.Type))
+		ptr = b.ArrayIndexStorage(x, prog.SizeOf(x.Type) > llabi.MaxStackVarSize)
 	}
 	pt := prog.Pointer(telem)
 	indices := []llvm.Value{idx.impl}

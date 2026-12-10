@@ -33,7 +33,6 @@ func (p *context) prepareGCRoots(fn *ssa.Function, hasClosureContext bool) {
 		return
 	}
 
-	arraySafepoints := p.arrayIndexSafepoints(fn)
 	planned := gcrootplan.Plan(fn, func(value ssa.Value) bool {
 		switch v := value.(type) {
 		case *ssa.FreeVar:
@@ -55,12 +54,15 @@ func (p *context) prepareGCRoots(fn *ssa.Function, hasClosureContext bool) {
 		if !mayContainGCRoot(value.Type()) {
 			return false
 		}
+		if load, ok := value.(*ssa.UnOp); ok && load.Op == token.MUL && p.classifyUnOpDeref(load) == unOpDerefBoxFromPtr {
+			// The large dereference is a safepoint. Its source pointer is
+			// rooted there and keeps the box's source live through allocation.
+			return false
+		}
 		typ := p.type_(value.Type(), llssa.GoDecl)
 		return p.prog.GCRootCount(typ) != 0
-	}, func(instr ssa.Instruction) bool {
-		return arraySafepoints[instr] || p.isGCSafepoint(instr)
-	})
-	for _, plan := range p.arrayIndexes {
+	}, p.isGCSafepoint)
+	for _, plan := range p.arrayIndexes.storage {
 		// Indexing can keep the original allocation live after the SSA load's
 		// last use of its address. Escape analysis may place that local on the heap.
 		if plan.source != nil && !p.stackStorage(plan.source) {
@@ -131,7 +133,9 @@ func (p *context) prepareGCRoots(fn *ssa.Function, hasClosureContext bool) {
 			}
 		}
 	}
-	hasClosureRoot := hasClosureContext && (len(arraySafepoints) != 0 || p.functionHasGCSafepoint(fn))
+	// The closure environment keeps free variables live across safepoints,
+	// including allocations introduced by lowering.
+	hasClosureRoot := hasClosureContext && p.functionHasGCSafepoint(fn)
 	if hasClosureRoot {
 		total++
 	}
@@ -158,35 +162,6 @@ func (p *context) prepareGCRoots(fn *ssa.Function, hasClosureContext bool) {
 	if hasClosureRoot {
 		p.gcClosureRoot = allSlots[next]
 	}
-}
-
-// An array snapshot allocates after its SSA definition, when the result and
-// the other values live across the allocation must already be rooted. Use the
-// next instruction's live-in set. Parameters and phis are available together
-// before the first executable instruction in their block.
-func (p *context) arrayIndexSafepoints(fn *ssa.Function) map[ssa.Instruction]bool {
-	var points map[ssa.Instruction]bool
-	for value, plan := range p.arrayIndexes {
-		if !plan.heap {
-			continue
-		}
-		block, start := fn.Blocks[0], 0
-		if instr, ok := value.(ssa.Instruction); ok {
-			block, start = instr.Block(), instrIndex(instr)+1
-		}
-		for _, next := range block.Instrs[start:] {
-			switch next.(type) {
-			case *ssa.Phi, *ssa.DebugRef:
-				continue
-			}
-			if points == nil {
-				points = make(map[ssa.Instruction]bool)
-			}
-			points[next] = true
-			break
-		}
-	}
-	return points
 }
 
 func mayContainGCRoot(typ types.Type) bool {
@@ -256,6 +231,11 @@ func (p *context) functionHasGCSafepoint(fn *ssa.Function) bool {
 }
 
 func (p *context) isGCSafepoint(instr ssa.Instruction) bool {
+	for _, plan := range p.arrayIndexes.before[instr] {
+		if plan.heap {
+			return true
+		}
+	}
 	if load, ok := instr.(*ssa.UnOp); ok && load.Op == token.MUL {
 		// ABI lowering may snapshot these loads with AllocU after this root
 		// plan is built. Keep the predicate in sync with abi.ShouldSnapshotAggregateLoad.
