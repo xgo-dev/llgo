@@ -1652,11 +1652,11 @@ func (p *context) classifyUnOpDeref(v *ssa.UnOp) unOpDerefAction {
 	return unOpDerefLoad
 }
 
-// Only an adjacent box that consumes the large value itself can copy from its
+// Only an adjacent box that consumes the dereferenced value itself can copy from its
 // source. Debuggers and specialized interface consumers can need the SSA value.
 func (p *context) canBoxFromPtr(load *ssa.UnOp, box *ssa.MakeInterface) bool {
 	t := p.type_(load.Type(), llssa.GoDecl)
-	if t.RawType() == nil || !p.isLargeNonPointerValue(t) || !immediatelyPrecedes(load, box) {
+	if t.RawType() == nil || !(p.isLargeNonPointerValue(t) || p.isZeroSizedValue(t)) || !immediatelyPrecedes(load, box) {
 		return false
 	}
 	if load.Parent().Recover != nil {
