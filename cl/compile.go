@@ -2113,6 +2113,7 @@ func (p *context) compileInstrOrValue(b llssa.Builder, iv instrOrValue, asValue 
 		if v.Op == token.ARROW {
 			ret = b.Recv(x, v.CommaOk)
 		} else {
+			var snapshot llssa.Expr
 			if v.Op == token.MUL {
 				nilGuard := p.needsRecoverableNilGuard(v.X)
 				typ := p.type_(v.Type(), llssa.GoDecl)
@@ -2127,10 +2128,19 @@ func (p *context) compileInstrOrValue(b llssa.Builder, iv instrOrValue, asValue 
 				if checkPointer && !pointerNilChecked {
 					b.AssertNilDeref(x)
 				}
+				if plan := p.arrayIndexes.storage[v]; plan != nil && plan.heapAtLoad {
+					// Allocate after the nil check so the load and its snapshot
+					// store are adjacent for ABI copy lowering.
+					snapshot = b.AllocArrayIndexStorage(typ, true)
+					plan.addr = snapshot
+				}
 			}
 			ret = b.UnOp(v.Op, x)
 			if v.Op == token.MUL && p.isRecoverSlotAddr(v.X) {
 				ret = ret.SetVolatile(true)
+			}
+			if !snapshot.IsNil() {
+				b.Store(snapshot, ret)
 			}
 		}
 	case *ssa.ChangeType:
@@ -2498,10 +2508,11 @@ type arrayIndexPlans struct {
 }
 
 type arrayIndexStorage struct {
-	value  ssa.Value
-	source *ssa.Alloc // original address when proven immutable
-	heap   bool
-	addr   llssa.Expr
+	value      ssa.Value
+	source     *ssa.Alloc // original address when proven immutable
+	heap       bool
+	heapAtLoad bool
+	addr       llssa.Expr
 }
 
 func (p *context) planArrayIndexes(f *ssa.Function) {
@@ -2529,11 +2540,16 @@ func (p *context) planArrayIndexes(f *ssa.Function) {
 			source, stable := immutableLocalArrayLoadAddr(x)
 			plan := &arrayIndexStorage{value: x, source: source}
 			p.arrayIndexes.storage[x] = plan
-			if !stable {
-				plan.heap = !p.fn.ReserveArrayIndexStorage(p.type_(x.Type(), llssa.GoDecl))
-				before := p.arraySnapshotPoint(index)
-				p.arrayIndexes.before[before] = append(p.arrayIndexes.before[before], plan)
+			if stable {
+				continue
 			}
+			plan.heap = !p.fn.ReserveArrayIndexStorage(p.type_(x.Type(), llssa.GoDecl))
+			if load, ok := x.(*ssa.UnOp); ok && plan.heap && load.Op == token.MUL && p.classifyUnOpDeref(load) == unOpDerefLoad {
+				plan.heapAtLoad = true
+				continue
+			}
+			before := p.arraySnapshotPoint(index)
+			p.arrayIndexes.before[before] = append(p.arrayIndexes.before[before], plan)
 		}
 	}
 }

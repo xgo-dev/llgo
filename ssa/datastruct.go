@@ -345,17 +345,21 @@ func (f Function) ReserveArrayIndexStorage(typ Type) bool {
 // ArrayIndexStorage saves an evaluated array in private storage for indexing.
 // Set heap when stack storage was unavailable during planning.
 func (b Builder) ArrayIndexStorage(x Expr, heap bool) Expr {
-	var addr Expr
-	if !heap {
-		addr = b.uninitializedStackSlot(x.Type)
-	} else {
-		addr = b.AllocU(x.Type)
-		if b.Prog.GCRootsEnabled() {
-			// The Go SSA tracks the array value, not this new backing pointer.
-			b.Store(b.uninitializedStackSlot(addr.Type), addr)
-		}
-	}
+	addr := b.AllocArrayIndexStorage(x.Type, heap)
 	b.Store(addr, x)
+	return addr
+}
+
+// AllocArrayIndexStorage reserves the destination before a snapshot load.
+func (b Builder) AllocArrayIndexStorage(typ Type, heap bool) Expr {
+	if !heap {
+		return b.uninitializedStackSlot(typ)
+	}
+	addr := b.AllocU(typ)
+	if b.Prog.GCRootsEnabled() {
+		// The Go SSA tracks the array value, not this new backing pointer.
+		b.Store(b.uninitializedStackSlot(addr.Type), addr)
+	}
 	return addr
 }
 

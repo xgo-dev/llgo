@@ -41,6 +41,22 @@ func TestRangeArraySnapshot(t *testing.T) {
 	}
 }
 
+func TestRangeHeapArraySnapshot(t *testing.T) {
+	var a [1 << 18]byte
+	a[1] = 7
+	for i, v := range a {
+		if i == 0 {
+			a[1] = 42
+		}
+		if i == 1 {
+			if v != 7 {
+				t.Fatalf("range saw %d after the write, want 7", v)
+			}
+			break
+		}
+	}
+}
+
 func TestRangeReceivedArray(t *testing.T) {
 	ch := make(chan [2]int, 1)
 	ch <- [2]int{3, 7}

@@ -74,3 +74,66 @@ func Read() uint64 { return result().Mid.Item.N }
 		t.Fatal(err)
 	}
 }
+
+func TestHeapArrayRangeUsesSingleSnapshot(t *testing.T) {
+	const src = `package snapshot
+type Big [8193]*byte
+func Last(p *Big) (last *byte) {
+	for i, v := range *p {
+		p[i] = nil
+		last = v
+	}
+	return
+}
+
+//go:noescape
+func reserve(*[65536]byte)
+func Small(p *[2]*byte, skip bool) *byte {
+	if skip { reserve(new([65536]byte)); return nil }
+	for _, v := range *p { return v }
+	return nil
+}
+`
+	pkg, _, files := buildGoSSAPkg(t, src)
+	for _, target := range []*llssa.Target{
+		{GOOS: "linux", GOARCH: "amd64"},
+		{GOOS: "wasip1", GOARCH: "wasm", WasmProfile: "w32"},
+	} {
+		t.Run(target.GOOS, func(t *testing.T) {
+			p := newLLSSAProgForTarget(t, target)
+			defer p.Dispose()
+			wasm := target.GOARCH == "wasm"
+			p.EnableGCRoots(wasm)
+			lp, err := NewPackage(p, pkg, files)
+			if err != nil {
+				t.Fatal(err)
+			}
+			mod := lp.Module()
+			cfg := abi.AggregateLoweringConfig{GoWordSize: p.GoWordSize(), Wasm: wasm, GCRoots: wasm}
+			abi.LowerLargeAggregates(p.TargetData(), mod, cfg)
+			abi.LowerAggregateCopies(p.TargetData(), mod, cfg)
+			ir := mustNamedFunction(t, mod, "snapshot.Last").String()
+			allocs := strings.Count(ir, "runtime.Alloc")
+			copies := strings.Count(ir, "@llvm.memmove.") + strings.Count(ir, "@llvm.memcpy.")
+			if allocs != 1 || copies != 1 {
+				t.Fatalf("got %d allocations and %d copies for one array snapshot", allocs, copies)
+			}
+			if wasm {
+				if strings.Contains(ir, "extractvalue [8193 x") {
+					t.Fatal("the heap snapshot already roots the array's pointer elements")
+				}
+				// Small's stack budget is exhausted, but the source load is
+				// below the ABI threshold and its address has no further use.
+				small := mustNamedFunction(t, mod, "snapshot.Small").String()
+				root := strings.Index(small, "store ptr %0,")
+				alloc := strings.Index(small, `runtime.AllocU"(i64 16)`)
+				if root < 0 || alloc < root {
+					t.Fatalf("small snapshot source was not rooted before allocation:\n%s", small)
+				}
+			}
+			if err := llvm.VerifyModule(mod, llvm.ReturnStatusAction); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}

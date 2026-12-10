@@ -54,6 +54,10 @@ func (p *context) prepareGCRoots(fn *ssa.Function, hasClosureContext bool) {
 		if !mayContainGCRoot(value.Type()) {
 			return false
 		}
+		if plan := p.arrayIndexes.storage[value]; plan != nil && plan.heapAtLoad {
+			// The rooted heap snapshot owns all pointer fields of this SSA value.
+			return false
+		}
 		if load, ok := value.(*ssa.UnOp); ok && load.Op == token.MUL && p.classifyUnOpDeref(load) == unOpDerefBoxFromPtr {
 			// The large dereference is a safepoint. Its source pointer is
 			// rooted there and keeps the box's source live through allocation.
@@ -237,6 +241,9 @@ func (p *context) isGCSafepoint(instr ssa.Instruction) bool {
 		}
 	}
 	if load, ok := instr.(*ssa.UnOp); ok && load.Op == token.MUL {
+		if plan := p.arrayIndexes.storage[load]; plan != nil && plan.heapAtLoad {
+			return true
+		}
 		// ABI lowering may snapshot these loads with AllocU after this root
 		// plan is built. Keep the predicate in sync with abi.ShouldSnapshotAggregateLoad.
 		size := p.prog.SizeOf(p.type_(load.Type(), llssa.GoDecl))
