@@ -106,10 +106,20 @@ std::optional<std::string> readConstantString(Value *Ptr, Value *Len,
   return Bytes.substr(Start, Size).str();
 }
 
-bool collectStringSet(Value *Ptr, Value *Len, const DataLayout &DL,
+struct MethodNameAnalysis {
+  explicit MethodNameAnalysis(const DataLayout &DL) : DL(DL) {}
+
+  const DataLayout &DL;
+  DenseMap<GlobalVariable *, bool> ReadOnlyGlobals;
+
+  Constant *foldSnapshotStore(Value *V);
+};
+
+bool collectStringSet(Value *Ptr, Value *Len, MethodNameAnalysis &Analysis,
                       SmallVectorImpl<std::string> &Names, unsigned Depth = 0);
 
-bool collectStringSetFromStringValue(Value *StringValue, const DataLayout &DL,
+bool collectStringSetFromStringValue(Value *StringValue,
+                                     MethodNameAnalysis &Analysis,
                                      SmallVectorImpl<std::string> &Names,
                                      unsigned Depth = 0);
 
@@ -117,7 +127,7 @@ bool collectIntegerChoices(Value *V, SmallVectorImpl<uint64_t> &Choices,
                            unsigned Depth = 0);
 
 bool collectStringSetFromFunctionStringArg(Value *Ptr, Value *Len,
-                                           const DataLayout &DL,
+                                           MethodNameAnalysis &Analysis,
                                            SmallVectorImpl<std::string> &Names,
                                            unsigned Depth);
 
@@ -145,7 +155,8 @@ Value *findInsertedValue(Value *Aggregate, unsigned Index) {
   }
 }
 
-bool collectStringSetFromStringConstant(Constant *C, const DataLayout &DL,
+bool collectStringSetFromStringConstant(Constant *C,
+                                        MethodNameAnalysis &Analysis,
                                         SmallVectorImpl<std::string> &Names,
                                         unsigned Depth) {
   if (isa<ConstantAggregateZero>(C))
@@ -155,7 +166,7 @@ bool collectStringSetFromStringConstant(Constant *C, const DataLayout &DL,
   Constant *Len = C->getAggregateElement(1U);
   if (!Ptr || !Len)
     return false;
-  return collectStringSet(Ptr, Len, DL, Names, Depth + 1);
+  return collectStringSet(Ptr, Len, Analysis, Names, Depth + 1);
 }
 
 bool addConcatenatedNames(SmallVectorImpl<std::string> &Names,
@@ -192,7 +203,7 @@ unsigned runtimeStringSliceBoundsArgs(CallBase *CB) {
 }
 
 bool consumeStringCallArgument(CallBase *CB, unsigned &NextArgIndex,
-                               const DataLayout &DL,
+                               MethodNameAnalysis &Analysis,
                                SmallVectorImpl<std::string> &Names,
                                unsigned Depth) {
   if (NextArgIndex >= CB->arg_size())
@@ -201,7 +212,7 @@ bool consumeStringCallArgument(CallBase *CB, unsigned &NextArgIndex,
   Value *Arg = CB->getArgOperand(NextArgIndex);
   if (Arg->getType()->isStructTy()) {
     ++NextArgIndex;
-    return collectStringSetFromStringValue(Arg, DL, Names, Depth + 1);
+    return collectStringSetFromStringValue(Arg, Analysis, Names, Depth + 1);
   }
 
   if (NextArgIndex + 1 >= CB->arg_size())
@@ -210,10 +221,10 @@ bool consumeStringCallArgument(CallBase *CB, unsigned &NextArgIndex,
   if (!Arg->getType()->isPointerTy() || !Len->getType()->isIntegerTy())
     return false;
   NextArgIndex += 2;
-  return collectStringSet(Arg, Len, DL, Names, Depth + 1);
+  return collectStringSet(Arg, Len, Analysis, Names, Depth + 1);
 }
 
-bool collectStringSetFromStringCat(CallBase *CB, const DataLayout &DL,
+bool collectStringSetFromStringCat(CallBase *CB, MethodNameAnalysis &Analysis,
                                    SmallVectorImpl<std::string> &Names,
                                    unsigned Depth) {
   if (!isRuntimeStringCat(CB))
@@ -226,15 +237,15 @@ bool collectStringSetFromStringCat(CallBase *CB, const DataLayout &DL,
   // storage pointer that does not affect the set of possible method names.
   bool HasBuffer = CB->getCalledFunction()->getName().ends_with(
       RuntimeStringCatBufferSuffix);
-  if (!consumeStringCallArgument(CB, NextArgIndex, DL, Prefixes, Depth) ||
-      !consumeStringCallArgument(CB, NextArgIndex, DL, Suffixes, Depth) ||
+  if (!consumeStringCallArgument(CB, NextArgIndex, Analysis, Prefixes, Depth) ||
+      !consumeStringCallArgument(CB, NextArgIndex, Analysis, Suffixes, Depth) ||
       NextArgIndex + unsigned(HasBuffer) != CB->arg_size() ||
       (HasBuffer && !CB->getArgOperand(NextArgIndex)->getType()->isPointerTy()))
     return false;
   return addConcatenatedNames(Names, Prefixes, Suffixes);
 }
 
-bool collectStringSetFromStringSlice(CallBase *CB, const DataLayout &DL,
+bool collectStringSetFromStringSlice(CallBase *CB, MethodNameAnalysis &Analysis,
                                      SmallVectorImpl<std::string> &Names,
                                      unsigned Depth) {
   unsigned BoundsArgs = runtimeStringSliceBoundsArgs(CB);
@@ -243,7 +254,7 @@ bool collectStringSetFromStringSlice(CallBase *CB, const DataLayout &DL,
 
   SmallVector<std::string, 4> Bases;
   unsigned NextArgIndex = 0;
-  if (!consumeStringCallArgument(CB, NextArgIndex, DL, Bases, Depth) ||
+  if (!consumeStringCallArgument(CB, NextArgIndex, Analysis, Bases, Depth) ||
       CB->arg_size() != NextArgIndex + BoundsArgs)
     return false;
 
@@ -767,7 +778,7 @@ bool enumerateLocalStringSlots(Value *Ptr, const DataLayout &DL,
 
 // Follow a snapshot store back to its source only if the global is proven
 // read-only. A mutable source must keep the generic reflection check.
-Constant *foldLocalSlotStoreValue(Value *V, const DataLayout &DL) {
+Constant *MethodNameAnalysis::foldSnapshotStore(Value *V) {
   if (auto *C = dyn_cast<Constant>(V))
     return C;
   auto *Load = dyn_cast<LoadInst>(V);
@@ -779,21 +790,29 @@ Constant *foldLocalSlotStoreValue(Value *V, const DataLayout &DL) {
   if (!Global || !Global->hasLocalLinkage() ||
       !Global->hasDefinitiveInitializer() || Offset < 0)
     return nullptr;
-  if (Global->isConstant())
-    return foldConstantLoad(Load, DL);
-
-  // A pointer stored in another global can reach this snapshot source
-  // through a field load or a copy of the entire containing aggregate.
-  GlobalStatus Status;
-  if (GlobalStatus::analyzeGlobal(Global, Status) ||
-      Status.StoredType != GlobalStatus::NotStored)
-    return nullptr;
-  return constantAtByteOffset(Global->getInitializer(),
-                              static_cast<uint64_t>(Offset), Load->getType(), DL);
+  if (!Global->isConstant()) {
+    // A pointer stored in another global may escape through a field or an
+    // aggregate load. Prove immutability once for all snapshots in the module.
+    auto [It, Inserted] = ReadOnlyGlobals.try_emplace(Global, false);
+    if (Inserted) {
+      GlobalStatus Status;
+      It->second = !GlobalStatus::analyzeGlobal(Global, Status) &&
+                   Status.StoredType == GlobalStatus::NotStored;
+    }
+    if (!It->second)
+      return nullptr;
+  }
+  Constant *Init = Global->getInitializer();
+  Type *Ty = Load->getType();
+  if (Constant *C = constantAtByteOffset(Init, Offset, Ty, DL))
+    return C;
+  return ConstantFoldLoadFromConst(
+      Init, Ty, APInt(DL.getIndexSizeInBits(Global->getAddressSpace()), Offset),
+      DL);
 }
 
 bool hasOnlyConstantLocalSlotUses(Value *Ptr, AllocaInst *Base,
-                                  const DataLayout &DL,
+                                  MethodNameAnalysis &Analysis,
                                   SmallPtrSetImpl<User *> &Seen) {
   for (User *U : Ptr->users()) {
     if (!Seen.insert(U).second)
@@ -807,11 +826,11 @@ bool hasOnlyConstantLocalSlotUses(Value *Ptr, AllocaInst *Base,
 
     if (auto *Store = dyn_cast<StoreInst>(U)) {
       if (!Store->isSimple() ||
-          !foldLocalSlotStoreValue(Store->getValueOperand(), DL))
+          !Analysis.foldSnapshotStore(Store->getValueOperand()))
         return false;
       int64_t Offset = 0;
       Value *FoundBase = GetPointerBaseWithConstantOffset(
-          Store->getPointerOperand(), Offset, DL);
+          Store->getPointerOperand(), Offset, Analysis.DL);
       if (FoundBase != Base || Offset < 0)
         return false;
       continue;
@@ -820,7 +839,7 @@ bool hasOnlyConstantLocalSlotUses(Value *Ptr, AllocaInst *Base,
     if (isa<PHINode>(U) || isa<GEPOperator>(U) || isa<BitCastOperator>(U) ||
         isa<AddrSpaceCastOperator>(U) || isa<BitCastInst>(U) ||
         isa<AddrSpaceCastInst>(U)) {
-      if (!hasOnlyConstantLocalSlotUses(U, Base, DL, Seen))
+      if (!hasOnlyConstantLocalSlotUses(U, Base, Analysis, Seen))
         return false;
       continue;
     }
@@ -835,9 +854,10 @@ bool hasOnlyConstantLocalSlotUses(Value *Ptr, AllocaInst *Base,
 }
 
 Constant *findDominatingLocalConstant(AllocaInst *Base, uint64_t WantOffset,
-                                      LoadInst *Load, const DataLayout &DL,
+                                      LoadInst *Load,
+                                      MethodNameAnalysis &Analysis,
                                       DominatorTree &DT) {
-  uint64_t LoadSize = DL.getTypeStoreSize(Load->getType());
+  uint64_t LoadSize = Analysis.DL.getTypeStoreSize(Load->getType());
   Constant *Found = nullptr;
   for (BasicBlock &BB : *Base->getFunction()) {
     for (Instruction &I : BB) {
@@ -847,18 +867,18 @@ Constant *findDominatingLocalConstant(AllocaInst *Base, uint64_t WantOffset,
 
       int64_t Offset = 0;
       Value *FoundBase = GetPointerBaseWithConstantOffset(
-          Store->getPointerOperand(), Offset, DL);
+          Store->getPointerOperand(), Offset, Analysis.DL);
       if (FoundBase != Base || Offset < 0)
         continue;
 
       uint64_t StoreOffset = static_cast<uint64_t>(Offset);
       uint64_t StoreSize =
-          DL.getTypeStoreSize(Store->getValueOperand()->getType());
+          Analysis.DL.getTypeStoreSize(Store->getValueOperand()->getType());
       if (StoreOffset + StoreSize <= WantOffset ||
           WantOffset + LoadSize <= StoreOffset)
         continue;
 
-      auto *C = foldLocalSlotStoreValue(Store->getValueOperand(), DL);
+      auto *C = Analysis.foldSnapshotStore(Store->getValueOperand());
       if (!Store->isSimple() || StoreOffset != WantOffset ||
           Store->getValueOperand()->getType() != Load->getType() || !C ||
           !DT.dominates(Store, Load) || (Found && Found != C))
@@ -885,49 +905,54 @@ Constant *byteOffsetPointer(Constant *Base, uint64_t Offset, LLVMContext &Ctx) {
 }
 
 bool collectStringSetFromConstantSlots(LoadInst *PtrLoad, LoadInst *LenLoad,
-                                       const DataLayout &DL,
+                                       MethodNameAnalysis &Analysis,
                                        SmallVectorImpl<std::string> &Names,
                                        unsigned Depth) {
   if (!PtrLoad || !LenLoad || !PtrLoad->isSimple() || !LenLoad->isSimple())
     return false;
 
   Value *StringSlot = PtrLoad->getPointerOperand()->stripPointerCasts();
-  if (!isByteOffsetFrom(LenLoad->getPointerOperand(), StringSlot, 8, DL))
+  if (!isByteOffsetFrom(LenLoad->getPointerOperand(), StringSlot, 8,
+                        Analysis.DL))
     return false;
 
   SmallVector<Constant *, 4> Slots;
-  if (!enumerateConstantPointers(StringSlot, DL, Slots))
+  if (!enumerateConstantPointers(StringSlot, Analysis.DL, Slots))
     return false;
 
   LLVMContext &Ctx = PtrLoad->getContext();
   for (Constant *Slot : Slots) {
-    Constant *Ptr = foldLoadFromConstantPtr(Slot, PtrLoad->getType(), DL);
+    Constant *Ptr =
+        foldLoadFromConstantPtr(Slot, PtrLoad->getType(), Analysis.DL);
     Constant *LenPtr = byteOffsetPointer(Slot, 8, Ctx);
-    Constant *Len = foldLoadFromConstantPtr(LenPtr, LenLoad->getType(), DL);
-    if (!Ptr || !Len || !collectStringSet(Ptr, Len, DL, Names, Depth + 1))
+    Constant *Len =
+        foldLoadFromConstantPtr(LenPtr, LenLoad->getType(), Analysis.DL);
+    if (!Ptr || !Len || !collectStringSet(Ptr, Len, Analysis, Names, Depth + 1))
       return false;
   }
   return true;
 }
 
 bool collectStringSetFromLocalSlots(LoadInst *PtrLoad, LoadInst *LenLoad,
-                                    const DataLayout &DL,
+                                    MethodNameAnalysis &Analysis,
                                     SmallVectorImpl<std::string> &Names,
                                     unsigned Depth) {
   if (!PtrLoad || !LenLoad || !PtrLoad->isSimple() || !LenLoad->isSimple())
     return false;
 
   Value *StringSlot = PtrLoad->getPointerOperand()->stripPointerCasts();
-  if (!isByteOffsetFrom(LenLoad->getPointerOperand(), StringSlot, 8, DL))
+  if (!isByteOffsetFrom(LenLoad->getPointerOperand(), StringSlot, 8,
+                        Analysis.DL))
     return false;
 
   SmallVector<LocalStringSlot, 4> Slots;
-  if (!enumerateLocalStringSlots(StringSlot, DL, Slots) || Slots.empty())
+  if (!enumerateLocalStringSlots(StringSlot, Analysis.DL, Slots) ||
+      Slots.empty())
     return false;
 
   AllocaInst *Base = Slots.front().Base;
   SmallPtrSet<User *, 16> Seen;
-  if (!hasOnlyConstantLocalSlotUses(Base, Base, DL, Seen))
+  if (!hasOnlyConstantLocalSlotUses(Base, Base, Analysis, Seen))
     return false;
 
   DominatorTree DT(*Base->getFunction());
@@ -935,10 +960,10 @@ bool collectStringSetFromLocalSlots(LoadInst *PtrLoad, LoadInst *LenLoad,
     if (Slot.Base != Base)
       return false;
     Constant *Ptr =
-        findDominatingLocalConstant(Base, Slot.Offset, PtrLoad, DL, DT);
-    Constant *Len =
-        findDominatingLocalConstant(Base, Slot.Offset + 8, LenLoad, DL, DT);
-    if (!Ptr || !Len || !collectStringSet(Ptr, Len, DL, Names, Depth + 1))
+        findDominatingLocalConstant(Base, Slot.Offset, PtrLoad, Analysis, DT);
+    Constant *Len = findDominatingLocalConstant(Base, Slot.Offset + 8, LenLoad,
+                                                Analysis, DT);
+    if (!Ptr || !Len || !collectStringSet(Ptr, Len, Analysis, Names, Depth + 1))
       return false;
   }
   return true;
@@ -1035,7 +1060,8 @@ bool collectStringConcatSlots(AllocaInst *Base, StructType *ElemTy,
 
 // The compiler passes the start of one fixed array and its exact element count.
 // Recover only that shape; unknown aliases or writes keep reflection generic.
-bool collectStringSetFromStringConcat(CallBase *CB, const DataLayout &DL,
+bool collectStringSetFromStringConcat(CallBase *CB,
+                                      MethodNameAnalysis &Analysis,
                                       SmallVectorImpl<std::string> &Names,
                                       unsigned Depth) {
   Function *Callee = CB ? CB->getCalledFunction() : nullptr;
@@ -1046,8 +1072,9 @@ bool collectStringSetFromStringConcat(CallBase *CB, const DataLayout &DL,
     return false;
   auto *Count = dyn_cast<ConstantInt>(CB->getArgOperand(1));
   if (!Count || (Count->getBitWidth() != 32 && Count->getBitWidth() != 64) ||
-      Count->getBitWidth() != DL.getPointerSizeInBits() || Count->isNegative() ||
-      Count->isZero() || Count->getZExtValue() > MaxConstantGEPChoices)
+      Count->getBitWidth() != Analysis.DL.getPointerSizeInBits() ||
+      Count->isNegative() || Count->isZero() ||
+      Count->getZExtValue() > MaxConstantGEPChoices)
     return false;
   auto *Base = dyn_cast<AllocaInst>(CB->getArgOperand(0)->stripPointerCasts());
   if (!Base || Base->isArrayAllocation())
@@ -1062,7 +1089,7 @@ bool collectStringSetFromStringConcat(CallBase *CB, const DataLayout &DL,
     return false;
 
   SmallVector<ConcatSlot, 16> Slots(ArrayTy->getNumElements());
-  if (!collectStringConcatSlots(Base, ElemTy, CB, DL, Slots))
+  if (!collectStringConcatSlots(Base, ElemTy, CB, Analysis.DL, Slots))
     return false;
 
   SmallVector<std::string, 4> Prefixes;
@@ -1072,13 +1099,12 @@ bool collectStringSetFromStringConcat(CallBase *CB, const DataLayout &DL,
       return false;
     SmallVector<std::string, 4> Parts;
     if (Slot.StringOrPointer->getType() == ElemTy) {
-      if (Slot.Length ||
-          !collectStringSetFromStringValue(Slot.StringOrPointer, DL, Parts,
-                                           Depth + 1))
+      if (Slot.Length || !collectStringSetFromStringValue(
+                             Slot.StringOrPointer, Analysis, Parts, Depth + 1))
         return false;
     } else if (!Slot.Length ||
-               !collectStringSet(Slot.StringOrPointer, Slot.Length, DL, Parts,
-                                  Depth + 1)) {
+               !collectStringSet(Slot.StringOrPointer, Slot.Length, Analysis,
+                                 Parts, Depth + 1)) {
       return false;
     }
     SmallVector<std::string, 4> Combined;
@@ -1094,7 +1120,7 @@ bool collectStringSetFromStringConcat(CallBase *CB, const DataLayout &DL,
 }
 
 bool collectStringSetFromFunctionStringArg(Value *Ptr, Value *Len,
-                                           const DataLayout &DL,
+                                           MethodNameAnalysis &Analysis,
                                            SmallVectorImpl<std::string> &Names,
                                            unsigned Depth) {
   auto *PtrArg = dyn_cast<Argument>(Ptr);
@@ -1129,14 +1155,14 @@ bool collectStringSetFromFunctionStringArg(Value *Ptr, Value *Len,
     Value *CallLen = CB->getArgOperand(LenArgNo);
     if (!CallPtr->getType()->isPointerTy() || !CallLen->getType()->isIntegerTy())
       return false;
-    if (!collectStringSet(CallPtr, CallLen, DL, Names, Depth + 1))
+    if (!collectStringSet(CallPtr, CallLen, Analysis, Names, Depth + 1))
       return false;
   }
   return true;
 }
 
 bool collectStringSetFromFunctionStringValueArg(
-    Value *StringValue, const DataLayout &DL,
+    Value *StringValue, MethodNameAnalysis &Analysis,
     SmallVectorImpl<std::string> &Names, unsigned Depth) {
   auto *Arg = dyn_cast<Argument>(StringValue);
   if (!Arg || !Arg->getType()->isStructTy())
@@ -1160,7 +1186,7 @@ bool collectStringSetFromFunctionStringValueArg(
   for (CallBase *CB : Callers) {
     Value *CallValue = CB->getArgOperand(ArgNo);
     if (!CallValue->getType()->isStructTy() ||
-        !collectStringSetFromStringValue(CallValue, DL, Names, Depth + 1))
+        !collectStringSetFromStringValue(CallValue, Analysis, Names, Depth + 1))
       return false;
   }
   return true;
@@ -1171,9 +1197,10 @@ bool collectStringSetFromFunctionStringValueArg(
 // names remains visible to the MethodByName refinement without depending on
 // the inliner. Unknown or recursive return flows still fail closed through the
 // existing depth bound.
-bool collectStringSetFromDirectCallReturn(
-    CallBase *CB, const DataLayout &DL,
-    SmallVectorImpl<std::string> &Names, unsigned Depth) {
+bool collectStringSetFromDirectCallReturn(CallBase *CB,
+                                          MethodNameAnalysis &Analysis,
+                                          SmallVectorImpl<std::string> &Names,
+                                          unsigned Depth) {
   if (!CB)
     return false;
 
@@ -1187,40 +1214,43 @@ bool collectStringSetFromDirectCallReturn(
     if (!Ret)
       continue;
     Value *ReturnValue = Ret->getReturnValue();
-    if (!ReturnValue ||
-        !collectStringSetFromStringValue(ReturnValue, DL, Names, Depth + 1))
+    if (!ReturnValue || !collectStringSetFromStringValue(ReturnValue, Analysis,
+                                                         Names, Depth + 1))
       return false;
     SawReturn = true;
   }
   return SawReturn;
 }
 
-bool collectStringSetFromStringValue(Value *StringValue, const DataLayout &DL,
+bool collectStringSetFromStringValue(Value *StringValue,
+                                     MethodNameAnalysis &Analysis,
                                      SmallVectorImpl<std::string> &Names,
                                      unsigned Depth) {
   if (Depth > MaxStringAnalysisDepth)
     return false;
 
   if (auto *C = dyn_cast<Constant>(StringValue))
-    return collectStringSetFromStringConstant(C, DL, Names, Depth);
+    return collectStringSetFromStringConstant(C, Analysis, Names, Depth);
 
   if (auto *CB = dyn_cast<CallBase>(StringValue)) {
-    if (collectStringSetFromStringSlice(CB, DL, Names, Depth))
+    if (collectStringSetFromStringSlice(CB, Analysis, Names, Depth))
       return true;
-    if (collectStringSetFromStringConcat(CB, DL, Names, Depth))
+    if (collectStringSetFromStringConcat(CB, Analysis, Names, Depth))
       return true;
-    if (collectStringSetFromStringCat(CB, DL, Names, Depth))
+    if (collectStringSetFromStringCat(CB, Analysis, Names, Depth))
       return true;
-    if (collectStringSetFromDirectCallReturn(CB, DL, Names, Depth))
+    if (collectStringSetFromDirectCallReturn(CB, Analysis, Names, Depth))
       return true;
   }
 
   if (auto *Load = dyn_cast<LoadInst>(StringValue)) {
-    if (Constant *Folded = foldConstantLoad(Load, DL))
-      return collectStringSetFromStringConstant(Folded, DL, Names, Depth + 1);
+    if (Constant *Folded = foldConstantLoad(Load, Analysis.DL))
+      return collectStringSetFromStringConstant(Folded, Analysis, Names,
+                                                Depth + 1);
   }
 
-  if (collectStringSetFromFunctionStringValueArg(StringValue, DL, Names, Depth))
+  if (collectStringSetFromFunctionStringValueArg(StringValue, Analysis, Names,
+                                                 Depth))
     return true;
 
   if (auto *Insert = dyn_cast<InsertValueInst>(StringValue)) {
@@ -1228,19 +1258,20 @@ bool collectStringSetFromStringValue(Value *StringValue, const DataLayout &DL,
     Value *Len = findInsertedValue(Insert, 1);
     if (!Ptr || !Len)
       return false;
-    return collectStringSet(Ptr, Len, DL, Names, Depth + 1);
+    return collectStringSet(Ptr, Len, Analysis, Names, Depth + 1);
   }
 
   if (auto *Sel = dyn_cast<SelectInst>(StringValue)) {
-    return collectStringSetFromStringValue(Sel->getTrueValue(), DL, Names,
+    return collectStringSetFromStringValue(Sel->getTrueValue(), Analysis, Names,
                                            Depth + 1) &&
-           collectStringSetFromStringValue(Sel->getFalseValue(), DL, Names,
-                                           Depth + 1);
+           collectStringSetFromStringValue(Sel->getFalseValue(), Analysis,
+                                           Names, Depth + 1);
   }
 
   if (auto *Phi = dyn_cast<PHINode>(StringValue)) {
     for (Value *Incoming : Phi->incoming_values()) {
-      if (!collectStringSetFromStringValue(Incoming, DL, Names, Depth + 1))
+      if (!collectStringSetFromStringValue(Incoming, Analysis, Names,
+                                           Depth + 1))
         return false;
     }
     return true;
@@ -1249,7 +1280,8 @@ bool collectStringSetFromStringValue(Value *StringValue, const DataLayout &DL,
   return false;
 }
 
-bool collectExtractedStringSet(Value *Ptr, Value *Len, const DataLayout &DL,
+bool collectExtractedStringSet(Value *Ptr, Value *Len,
+                               MethodNameAnalysis &Analysis,
                                SmallVectorImpl<std::string> &Names,
                                unsigned Depth) {
   auto *PtrExtract = dyn_cast<ExtractValueInst>(Ptr);
@@ -1261,7 +1293,8 @@ bool collectExtractedStringSet(Value *Ptr, Value *Len, const DataLayout &DL,
   Value *StringValue = PtrExtract->getAggregateOperand();
   if (LenIndex && *LenIndex == 1 &&
       StringValue == LenExtract->getAggregateOperand())
-    return collectStringSetFromStringValue(StringValue, DL, Names, Depth + 1);
+    return collectStringSetFromStringValue(StringValue, Analysis, Names,
+                                           Depth + 1);
 
   // Interprocedural constant propagation can replace just the length of a
   // returned string. This occurs for same-length alternatives in optimized
@@ -1272,7 +1305,8 @@ bool collectExtractedStringSet(Value *Ptr, Value *Len, const DataLayout &DL,
   if (!LenC)
     return false;
   SmallVector<std::string, 4> Candidates;
-  if (!collectStringSetFromStringValue(StringValue, DL, Candidates, Depth + 1))
+  if (!collectStringSetFromStringValue(StringValue, Analysis, Candidates,
+                                       Depth + 1))
     return false;
   for (const std::string &Name : Candidates) {
     if (LenC->getValue() != Name.size())
@@ -1291,7 +1325,7 @@ bool collectExtractedStringSet(Value *Ptr, Value *Len, const DataLayout &DL,
 // incoming value is unknown. That way a partially understood dynamic
 // MethodByName call cannot accidentally lose the generic reflect marker and
 // make GlobalDCE drop a method that may still be reachable at runtime.
-bool collectStringSet(Value *Ptr, Value *Len, const DataLayout &DL,
+bool collectStringSet(Value *Ptr, Value *Len, MethodNameAnalysis &Analysis,
                       SmallVectorImpl<std::string> &Names, unsigned Depth) {
   if (Depth > MaxStringAnalysisDepth)
     return false;
@@ -1300,52 +1334,55 @@ bool collectStringSet(Value *Ptr, Value *Len, const DataLayout &DL,
 
   bool FoldedLoad = false;
   if (auto *PtrLoad = dyn_cast<LoadInst>(Ptr)) {
-    if (Constant *Folded = foldConstantLoad(PtrLoad, DL)) {
+    if (Constant *Folded = foldConstantLoad(PtrLoad, Analysis.DL)) {
       Ptr = Folded;
       FoldedLoad = true;
     }
   }
   if (auto *LenLoad = dyn_cast<LoadInst>(Len)) {
-    if (Constant *Folded = foldConstantLoad(LenLoad, DL)) {
+    if (Constant *Folded = foldConstantLoad(LenLoad, Analysis.DL)) {
       Len = Folded;
       FoldedLoad = true;
     }
   }
   if (FoldedLoad)
-    return collectStringSet(Ptr, Len, DL, Names, Depth + 1);
+    return collectStringSet(Ptr, Len, Analysis, Names, Depth + 1);
 
-  if (collectStringSetFromFunctionStringArg(Ptr, Len, DL, Names, Depth))
+  if (collectStringSetFromFunctionStringArg(Ptr, Len, Analysis, Names, Depth))
     return true;
 
-  if (collectStringSetFromConstantSlots(
-          dyn_cast<LoadInst>(Ptr), dyn_cast<LoadInst>(Len), DL, Names, Depth))
+  if (collectStringSetFromConstantSlots(dyn_cast<LoadInst>(Ptr),
+                                        dyn_cast<LoadInst>(Len), Analysis,
+                                        Names, Depth))
     return true;
 
   if (collectStringSetFromLocalSlots(dyn_cast<LoadInst>(Ptr),
-                                     dyn_cast<LoadInst>(Len), DL, Names, Depth))
+                                     dyn_cast<LoadInst>(Len), Analysis, Names,
+                                     Depth))
     return true;
 
   if (auto *LenC = dyn_cast<ConstantInt>(Len); LenC && LenC->isZero())
     return addName(Names, "");
 
-  if (auto Name = readConstantString(Ptr, Len, DL))
+  if (auto Name = readConstantString(Ptr, Len, Analysis.DL))
     return addName(Names, *Name);
 
-  if (collectExtractedStringSet(Ptr, Len, DL, Names, Depth))
+  if (collectExtractedStringSet(Ptr, Len, Analysis, Names, Depth))
     return true;
 
   auto *PtrSel = dyn_cast<SelectInst>(Ptr);
   auto *LenSel = dyn_cast<SelectInst>(Len);
   if (PtrSel && LenSel && PtrSel->getCondition() == LenSel->getCondition()) {
-    return collectStringSet(PtrSel->getTrueValue(), LenSel->getTrueValue(), DL,
-                            Names, Depth + 1) &&
+    return collectStringSet(PtrSel->getTrueValue(), LenSel->getTrueValue(),
+                            Analysis, Names, Depth + 1) &&
            collectStringSet(PtrSel->getFalseValue(), LenSel->getFalseValue(),
-                            DL, Names, Depth + 1);
+                            Analysis, Names, Depth + 1);
   }
   if (PtrSel && isa<ConstantInt>(Len)) {
-    return collectStringSet(PtrSel->getTrueValue(), Len, DL, Names,
+    return collectStringSet(PtrSel->getTrueValue(), Len, Analysis, Names,
                             Depth + 1) &&
-           collectStringSet(PtrSel->getFalseValue(), Len, DL, Names, Depth + 1);
+           collectStringSet(PtrSel->getFalseValue(), Len, Analysis, Names,
+                            Depth + 1);
   }
 
   auto *PtrPhi = dyn_cast<PHINode>(Ptr);
@@ -1358,7 +1395,7 @@ bool collectStringSet(Value *Ptr, Value *Len, const DataLayout &DL,
       if (LenIndex < 0)
         return false;
       if (!collectStringSet(PtrPhi->getIncomingValue(I),
-                            LenPhi->getIncomingValue(LenIndex), DL, Names,
+                            LenPhi->getIncomingValue(LenIndex), Analysis, Names,
                             Depth + 1))
         return false;
     }
@@ -1381,14 +1418,16 @@ std::optional<unsigned> findReflectMethodNameArg(CallBase *ReflectCall) {
 // attribute on the pointer. Debug-preserving builds can retain the original
 // aggregate string argument instead. Accept both representations so enabling
 // DWARF does not change MethodByName reachability.
-bool collectStringSetFromCallArgs(CallBase *ReflectCall, const DataLayout &DL,
+bool collectStringSetFromCallArgs(CallBase *ReflectCall,
+                                  MethodNameAnalysis &Analysis,
                                   SmallVectorImpl<std::string> &Names) {
   std::optional<unsigned> NameArg = findReflectMethodNameArg(ReflectCall);
   if (!NameArg)
     return false;
 
   unsigned NextArgIndex = *NameArg;
-  return consumeStringCallArgument(ReflectCall, NextArgIndex, DL, Names, 0);
+  return consumeStringCallArgument(ReflectCall, NextArgIndex, Analysis, Names,
+                                   0);
 }
 
 bool isTypeCheckedLoad(CallBase *CB) {
@@ -2300,6 +2339,7 @@ public:
         CallsBySRetStorage[SRetStorage].push_back(ReflectCall);
     }
 
+    MethodNameAnalysis Analysis(DL);
     SmallPtrSet<CallBase *, 16> ProcessedCalls;
     for (CallBase *ReflectCall : Calls) {
       if (!ProcessedCalls.insert(ReflectCall).second)
@@ -2350,7 +2390,7 @@ public:
       // The bounded name budget applies to the combined group. Exceeding it
       // leaves every generic marker intact.
       for (CallBase *SharedCall : SharedCalls) {
-        if (!collectStringSetFromCallArgs(SharedCall, DL, Names)) {
+        if (!collectStringSetFromCallArgs(SharedCall, Analysis, Names)) {
           KnownNames = false;
           break;
         }

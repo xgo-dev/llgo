@@ -126,6 +126,16 @@ func TestLTOPluginStringConcat(t *testing.T) {
   store ptr %saved, ptr %table`, 1)
 		check("snapshot/"+tc.name, ir, tc.want)
 	}
+	// Both forms of read-only storage can supply a snapshot through an
+	// instruction GEP with a nonzero offset.
+	for _, storage := range []string{"constant", "global"} {
+		field := "@record = internal " + storage + " { i64, ptr } { i64 0, ptr @prefix }\n"
+		ir := strings.Replace(localSlots, "@other =", field+"@other =", 1)
+		ir = strings.Replace(ir, "store ptr @prefix, ptr %table", `%field = getelementptr { i64, ptr }, ptr @record, i64 0, i32 1
+  %saved = load ptr, ptr %field
+  store ptr %saved, ptr %table`, 1)
+		check("snapshot/field_"+storage, ir, []string{"KeepA"})
+	}
 	for _, helper := range []string{"StringConcat", "StringCatBuffer"} {
 		check("wasm32/"+helper, concatPluginWasmABIIR(helper), nil)
 	}
