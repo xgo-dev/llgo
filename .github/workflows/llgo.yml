@@ -145,6 +145,8 @@ jobs:
             windows_abi: mingw
             windows_arch: "386"
             host_go_arch: x64
+            # Cold setup and demos can exhaust the default hour before GDB runs.
+            job_timeout: 90
     runs-on: ${{ startsWith(matrix.os, 'ubuntu') && fromJSON(needs.prepare.outputs.linux_large_runner) || matrix.os }}
     steps:
       - uses: actions/checkout@v7
