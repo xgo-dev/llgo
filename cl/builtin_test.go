@@ -155,6 +155,35 @@ func TestIsLargeNonPointerValue(t *testing.T) {
 	}
 }
 
+func TestImmediatelyPrecedes(t *testing.T) {
+	pkg, _, _ := buildGoSSAPkg(t, `package foo
+func makeValue() int
+func useValue(int)
+func f(c bool) {
+	x := makeValue()
+	useValue(x)
+	if c { useValue(x) }
+}`)
+	fn := pkg.Func("f")
+	producer := findStaticCall(t, fn, "makeValue")
+	consumer := findStaticCall(t, fn, "useValue")
+	block := producer.Block()
+	if !immediatelyPrecedes(producer, consumer) || immediatelyPrecedes(consumer, producer) {
+		t.Fatal("adjacent instructions must be recognized in execution order")
+	}
+	if immediatelyPrecedes(producer, block.Instrs[len(block.Instrs)-1]) || immediatelyPrecedes(producer, block.Succs[0].Instrs[0]) {
+		t.Fatal("adjacency must not cross other instructions or block boundaries")
+	}
+	block.Instrs = []ssa.Instruction{producer, &ssa.DebugRef{}, consumer}
+	if !immediatelyPrecedes(producer, consumer) {
+		t.Fatal("debug metadata interrupted executable adjacency")
+	}
+	block.Instrs = block.Instrs[:1]
+	if immediatelyPrecedes(producer, consumer) || immediatelyPrecedes(consumer, producer) {
+		t.Fatal("instructions removed from the block cannot be adjacent")
+	}
+}
+
 func TestCompileLargeNilDerefInterfaceGuards(t *testing.T) {
 	_, m := mustCompileLLPkgFromSrc(t, `
 package foo

@@ -1,6 +1,7 @@
 package ssa
 
 import (
+	"fmt"
 	"go/token"
 	"go/types"
 	"strings"
@@ -40,5 +41,33 @@ func TestAllocLargeLocalOnHeap(t *testing.T) {
 	}
 	if !pkg.NeedRuntime {
 		t.Fatal("large local heap allocation did not mark the runtime as needed")
+	}
+}
+
+func TestArrayIndexPrivateStorage(t *testing.T) {
+	prog := NewProgram(nil)
+	defer prog.Dispose()
+	setTestRuntime(t, prog)
+	pkg := prog.NewPackage("p", "p")
+	for _, size := range []uint64{llabi.MaxStackVarSize, llabi.MaxStackVarSize + 1} {
+		array := types.NewArray(types.Typ[types.Byte], int64(size))
+		param := types.NewParam(token.NoPos, nil, "array", array)
+		result := types.NewParam(token.NoPos, nil, "", types.Typ[types.Byte])
+		sig := types.NewSignatureType(nil, nil, nil, types.NewTuple(param), types.NewTuple(result), false)
+		name := fmt.Sprintf("p.index%d", size)
+		fn := pkg.NewFunc(name, sig, GoDecl)
+		fn.SetEscapeStackBytes(llabi.MaxEscapeStackBytes)
+		b := fn.MakeBody(1)
+		b.Return(b.Index(b.Param(0), prog.Val(1), func() (Expr, bool) { return Nil, false }))
+		b.EndBuild()
+
+		ir := pkg.Module().NamedFunction(name).String()
+		wantStack := size == llabi.MaxStackVarSize
+		if strings.Contains(ir, "alloca [") != wantStack || strings.Contains(ir, "AllocAtomicU") == wantStack {
+			t.Fatalf("%s uses the wrong storage for its private array copy:\n%s", name, ir)
+		}
+		if !strings.Contains(ir, fmt.Sprintf("store [%d x i8] %%0,", size)) || !strings.Contains(ir, "load i8, ptr") {
+			t.Fatalf("%s did not read from a copy of the array argument:\n%s", name, ir)
+		}
 	}
 }
