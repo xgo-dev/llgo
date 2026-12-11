@@ -604,21 +604,21 @@ extern int asm_const(void);
 import "C"
 func Read() int { return int(C.asm_const()) }
 `, flags))
-			ref := exec.Command("go", "run", ".")
-			if out, err := ref.CombinedOutput(); err != nil || strings.TrimSpace(string(out)) != "17" {
-				t.Fatalf("Go run = %q, %v; want 17", out, err)
+			// The fixture uses println, which shares stderr with go run's linker diagnostics.
+			binDir := t.TempDir()
+			refBin := filepath.Join(binDir, "go-includes")
+			if out, err := exec.Command("go", "build", "-o", refBin, ".").CombinedOutput(); err != nil {
+				t.Fatalf("go build failed: %v\n%s", err, out)
 			}
+			assertBuiltProgram(t, refBin, "17")
 
-			outBin := filepath.Join(t.TempDir(), "includes")
+			outBin := filepath.Join(binDir, "llgo-includes")
 			if _, err := Do([]string{"."}, &Config{
 				Mode: ModeBuild, OutFile: outBin, Goos: runtime.GOOS, Goarch: runtime.GOARCH,
 			}); err != nil {
 				t.Fatal(err)
 			}
-			out, err := exec.Command(outBin).CombinedOutput()
-			if err != nil || strings.TrimSpace(string(out)) != "17" {
-				t.Fatalf("LLGo result = %q, %v; want 17", out, err)
-			}
+			assertBuiltProgram(t, outBin, "17")
 		})
 	}
 }
