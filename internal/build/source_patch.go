@@ -203,7 +203,8 @@ func applySourcePatchForPkg(base, current map[string][]byte, runtimeDir, goroot,
 		}
 	}
 
-	if llruntime.SourcePatchReplacesAsm(pkgPath, buildCtx.GOARCH, buildCtx.BuildTags) {
+	// The version-specific SHA-256 patch owns the active block assembly.
+	if llruntime.SourcePatchReplacesAsm(pkgPath, buildCtx.GOARCH, buildCtx.BuildTags) || pkgPath == "crypto/sha256" {
 		for _, entry := range srcEntries {
 			if entry.IsDir() {
 				continue
