@@ -105,13 +105,17 @@ const (
 	hashWriting  = 4 // a goroutine is writing to the map
 	sameSizeGrow = 8 // the current map growth is to a new map of the same size
 
-	// sentinel bucket ID for iterator checks
-	noCheck = 1<<(8*goarch.PtrSize) - 1
 )
 
 // isEmpty reports whether the given tophash array entry represents an empty bucket entry.
 func isEmpty(x uint8) bool {
 	return x <= emptyOne
+}
+
+// Two 32-bit words keep the generation four-byte aligned on 32-bit targets.
+// Some LLVM targets align uint64 more strictly than Go's public reflect.MapIter.
+type mapClearSeq struct {
+	lo, hi uint32
 }
 
 // A header for a Go map.
@@ -128,7 +132,8 @@ type hmap struct {
 	oldbuckets unsafe.Pointer // previous bucket array of half the size, non-nil only when growing
 	nevacuate  uintptr        // progress counter for evacuation (buckets less than this have been evacuated)
 
-	extra *mapextra // optional fields
+	extra    *mapextra   // optional fields
+	clearSeq mapClearSeq // incremented by each nonempty clear
 }
 
 // mapextra holds fields that are not present on all maps.
@@ -140,7 +145,7 @@ type mapextra struct {
 	// overflow and oldoverflow are only used if key and elem do not contain pointers.
 	// overflow contains overflow buckets for hmap.buckets.
 	// oldoverflow contains overflow buckets for hmap.oldbuckets.
-	// The indirection allows to store a pointer to the slice in hiter.
+	// MapIter holds a pointer to each slice so it can see newly added overflow buckets.
 	overflow    *[]*bmap
 	oldoverflow *[]*bmap
 
@@ -161,25 +166,22 @@ type bmap struct {
 	// Followed by an overflow pointer.
 }
 
-// A hash iteration structure.
-// If you modify hiter, also change cmd/compile/internal/reflectdata/reflect.go
-// and reflect/value.go to match the layout of this structure.
-type hiter struct {
-	key         unsafe.Pointer // Must be in first position.  Write nil to indicate iteration end (see cmd/compile/internal/walk/range.go).
-	elem        unsafe.Pointer // Must be in second position (see cmd/compile/internal/walk/range.go).
-	t           *maptype
-	h           *hmap
-	buckets     unsafe.Pointer // bucket ptr at hash_iter initialization time
-	bptr        *bmap          // current bucket
-	overflow    *[]*bmap       // keeps overflow buckets of hmap.buckets alive
-	oldoverflow *[]*bmap       // keeps overflow buckets of hmap.oldbuckets alive
-	startBucket uintptr        // bucket iteration started at
-	offset      uint8          // intra-bucket offset to start from during iteration (should be big enough to hold bucketCnt-1)
-	wrapped     bool           // already wrapped around from end of bucket array to beginning
-	B           uint8
-	i           uint8
-	bucket      uintptr
-	checkBucket uintptr
+// MapIter is embedded in reflect.MapIter. RangeBorrowed looks it up by name
+// to size the stack slot for a range loop.
+type MapIter struct {
+	Key, Elem    unsafe.Pointer // current entry, or nil before the first Next and after exhaustion
+	h            *hmap
+	buckets      unsafe.Pointer // bucket array at initialization
+	bptr         *bmap          // current bucket
+	overflow     *[]*bmap       // keeps overflow buckets of hmap.buckets alive
+	oldoverflow  *[]*bmap       // keeps overflow buckets of hmap.oldbuckets alive
+	bucket       uintptr        // next logical bucket, masked to index the array
+	endBucket    uintptr        // exclusive end of one lap, zero until Init
+	offset       uint8          // starting slot within each bucket
+	B            uint8
+	i            uint8
+	filterBucket bool        // split this old bucket between the two new buckets
+	clearSeq     mapClearSeq // snapshot of h.clearSeq at initialization
 }
 
 // bucketShift returns 1<<b, optimized for code generation.
@@ -817,25 +819,19 @@ search:
 	h.flags &^= hashWriting
 }
 
-// mapiterinit initializes the hiter struct used for ranging over maps.
-// The hiter struct pointed to by 'it' is allocated on the stack
-// by the compilers order pass or on the heap by reflect_mapiterinit.
-// Both need to have zeroed hiter since the struct contains pointers.
-func mapiterinit(t *maptype, h *hmap, it *hiter) {
-	// if raceenabled && h != nil {
-	// 	callerpc := getcallerpc()
-	// 	racereadpc(unsafe.Pointer(h), callerpc, abi.FuncPCABIInternal(mapiterinit))
-	// }
+// Initialized reports whether Init has been called, including for an empty map.
+func (it *MapIter) Initialized() bool {
+	return it.endBucket != 0
+}
 
-	it.t = t
+// Init resets the iterator and records its starting position before the first Next.
+func (it *MapIter) Init(t *maptype, h *Map) {
+	*it = MapIter{endBucket: 1}
 	if h == nil || h.count == 0 {
 		return
 	}
-
-	if unsafe.Sizeof(hiter{})/goarch.PtrSize != 12 {
-		throw("hash_iter size incorrect") // see cmd/compile/internal/reflectdata/reflect.go
-	}
 	it.h = h
+	it.clearSeq = h.clearSeq
 
 	// grab snapshot of bucket state
 	it.B = h.B
@@ -857,66 +853,59 @@ func mapiterinit(t *maptype, h *hmap, it *hiter) {
 	} else {
 		r = uintptr(fastrand())
 	}
-	it.startBucket = r & bucketMask(h.B)
+	it.bucket = r & bucketMask(h.B)
+	it.endBucket = it.bucket + bucketShift(h.B)
 	it.offset = uint8(r >> h.B & (bucketCnt - 1))
 
-	// iterator state
-	it.bucket = it.startBucket
-
 	// Remember we have an iterator.
-	// Can run concurrently with another mapiterinit().
+	// Other iterators can initialize concurrently.
 	if old := h.flags; old&(iterator|oldIterator) != iterator|oldIterator {
 		atomicOr8(&h.flags, iterator|oldIterator)
 	}
-
-	mapiternext(it)
 }
 
-func mapiternext(it *hiter) {
+// Next advances to an entry and records its Key and Elem.
+func (it *MapIter) Next(t *maptype) bool {
 	h := it.h
-	// if raceenabled {
-	// 	callerpc := getcallerpc()
-	// 	racereadpc(unsafe.Pointer(h), callerpc, abi.FuncPCABIInternal(mapiternext))
-	// }
+	if h == nil {
+		return false
+	}
 	if h.flags&hashWriting != 0 {
 		fatal("concurrent map iteration and map write")
 	}
-	t := it.t
+	mask := bucketMask(it.B)
 	bucket := it.bucket
 	b := it.bptr
 	i := it.i
-	checkBucket := it.checkBucket
+	filterBucket := it.filterBucket
+
+	// A clear can abandon an old bucket array or reuse the current overflow
+	// buckets. Entries inserted after the clear may be skipped.
+	if h.count == 0 || it.clearSeq != h.clearSeq {
+		goto exhausted
+	}
 
 next:
 	if b == nil {
-		if bucket == it.startBucket && it.wrapped {
-			// end of iteration
-			it.key = nil
-			it.elem = nil
-			return
+		if bucket == it.endBucket {
+			goto exhausted
 		}
+		index := bucket & mask
+		b = (*bmap)(add(it.buckets, index*uintptr(t.BucketSize)))
+		filterBucket = false
 		if h.growing() && it.B == h.B {
 			// Iterator was started in the middle of a grow, and the grow isn't done yet.
 			// If the bucket we're looking at hasn't been filled in yet (i.e. the old
 			// bucket hasn't been evacuated) then we need to iterate through the old
 			// bucket and only return the ones that will be migrated to this bucket.
-			oldbucket := bucket & it.h.oldbucketmask()
-			b = (*bmap)(add(h.oldbuckets, oldbucket*uintptr(t.BucketSize)))
-			if !evacuated(b) {
-				checkBucket = bucket
-			} else {
-				b = (*bmap)(add(it.buckets, bucket*uintptr(t.BucketSize)))
-				checkBucket = noCheck
+			oldbucket := index & h.oldbucketmask()
+			old := (*bmap)(add(h.oldbuckets, oldbucket*uintptr(t.BucketSize)))
+			if !evacuated(old) {
+				b = old
+				filterBucket = !h.sameSizeGrow()
 			}
-		} else {
-			b = (*bmap)(add(it.buckets, bucket*uintptr(t.BucketSize)))
-			checkBucket = noCheck
 		}
 		bucket++
-		if bucket == bucketShift(it.B) {
-			bucket = 0
-			it.wrapped = true
-		}
 		i = 0
 	}
 	for ; i < bucketCnt; i++ {
@@ -931,7 +920,8 @@ next:
 			k = *((*unsafe.Pointer)(k))
 		}
 		e := add(unsafe.Pointer(b), dataOffset+bucketCnt*uintptr(t.KeySize)+uintptr(offi)*uintptr(t.ValueSize))
-		if checkBucket != noCheck && !h.sameSizeGrow() {
+		if filterBucket {
+			checkBucket := (bucket - 1) & mask
 			// Special case: iterator was started during a grow to a larger size
 			// and the grow is not done yet. We're working on a bucket whose
 			// oldbucket has not been evacuated yet. Or at least, it wasn't
@@ -943,7 +933,7 @@ next:
 				// If the item in the oldbucket is not destined for
 				// the current new bucket in the iteration, skip it.
 				hash := t.Hasher(k, uintptr(h.hash0))
-				if hash&bucketMask(it.B) != checkBucket {
+				if hash&mask != checkBucket {
 					continue
 				}
 			} else {
@@ -965,11 +955,11 @@ next:
 			// OR
 			// key!=key, so the entry can't be deleted or updated, so we can just return it.
 			// That's lucky for us because when key!=key we can't look it up successfully.
-			it.key = k
+			it.Key = k
 			if t.IndirectElem() {
 				e = *((*unsafe.Pointer)(e))
 			}
-			it.elem = e
+			it.Elem = e
 		} else {
 			// The hash table has grown since the iterator was started.
 			// The golden data for this key is now somewhere else.
@@ -982,20 +972,25 @@ next:
 			if rk == nil {
 				continue // key has been deleted
 			}
-			it.key = rk
-			it.elem = re
+			it.Key = rk
+			it.Elem = re
 		}
 		it.bucket = bucket
 		if it.bptr != b { // avoid unnecessary write barrier; see issue 14921
 			it.bptr = b
 		}
 		it.i = i + 1
-		it.checkBucket = checkBucket
-		return
+		it.filterBucket = filterBucket
+		return true
 	}
 	b = b.overflow(t)
 	i = 0
 	goto next
+
+exhausted:
+	// Release the bucket snapshots while keeping the iterator initialized for reflect.
+	*it = MapIter{endBucket: 1}
+	return false
 }
 
 // mapclear deletes all keys from a map.
@@ -1016,27 +1011,15 @@ func mapclear(t *maptype, h *hmap) {
 
 	h.flags ^= hashWriting
 
-	// Mark buckets empty, so existing iterators can be terminated, see issue #59411.
-	markBucketsEmpty := func(bucket unsafe.Pointer, mask uintptr) {
-		for i := uintptr(0); i <= mask; i++ {
-			b := (*bmap)(add(bucket, i*uintptr(t.BucketSize)))
-			for ; b != nil; b = b.overflow(t) {
-				for i := uintptr(0); i < bucketCnt; i++ {
-					b.tophash[i] = emptyRest
-				}
-			}
-		}
-	}
-	markBucketsEmpty(h.buckets, bucketMask(h.B))
-	if oldBuckets := h.oldbuckets; oldBuckets != nil {
-		markBucketsEmpty(oldBuckets, h.oldbucketmask())
-	}
-
 	h.flags &^= sameSizeGrow
 	h.oldbuckets = nil
 	h.nevacuate = 0
 	h.noverflow = 0
 	h.count = 0
+	h.clearSeq.lo++
+	if h.clearSeq.lo == 0 {
+		h.clearSeq.hi++
+	}
 
 	// Reset the hash seed to make it more difficult for attackers to
 	// repeatedly trigger hash collisions. See issue 25237.
@@ -1392,26 +1375,6 @@ func reflect_mapdelete(t *maptype, h *hmap, key unsafe.Pointer) {
 //go:linkname reflect_mapdelete_faststr reflect.mapdelete_faststr
 func reflect_mapdelete_faststr(t *maptype, h *hmap, key string) {
 	mapdelete_faststr(t, h, key)
-}
-
-//go:linkname reflect_mapiterinit reflect.mapiterinit
-func reflect_mapiterinit(t *maptype, h *hmap, it *hiter) {
-	mapiterinit(t, h, it)
-}
-
-//go:linkname reflect_mapiternext reflect.mapiternext
-func reflect_mapiternext(it *hiter) {
-	mapiternext(it)
-}
-
-//go:linkname reflect_mapiterkey reflect.mapiterkey
-func reflect_mapiterkey(it *hiter) unsafe.Pointer {
-	return it.key
-}
-
-//go:linkname reflect_mapiterelem reflect.mapiterelem
-func reflect_mapiterelem(it *hiter) unsafe.Pointer {
-	return it.elem
 }
 
 //go:linkname reflect_maplen reflect.maplen

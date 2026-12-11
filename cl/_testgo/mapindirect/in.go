@@ -33,7 +33,7 @@ func main() {
 // CHECK-LABEL: define void @main.main(){{.*}} {
 // CHECK-NEXT: _llgo_[[BB0:[0-9]+]]:
 // CHECK-NEXT:   %[[TMP0:[0-9]+]] = alloca [256 x i8], align 1
-// CHECK-NEXT:   %[[TMP1:[0-9]+]] = alloca %"{{.*}}/runtime/internal/runtime.llgoMapIter", align 8
+// CHECK-NEXT:   %[[TMP1:[0-9]+]] = alloca %"{{.*}}/runtime/internal/runtime.MapIter", align 8
 // CHECK-NEXT:   %[[TMP2:[0-9]+]] = alloca [256 x i8], align 1
 // CHECK-NEXT:   %[[TMP3:[0-9]+]] = alloca [256 x i8], align 1
 // CHECK-NEXT:   %[[TMP4:[0-9]+]] = alloca [256 x i8], align 1
@@ -72,7 +72,7 @@ func main() {
 // CHECK-EMPTY:
 // CHECK-NEXT: _llgo_[[BB4]]:
 // CHECK-NEXT:   %[[TMP21:[0-9]+]] = phi i64 [ 0, %_llgo_[[BB3]] ], [ %[[TMP30:[0-9]+]], %_llgo_[[BB5:[0-9]+]] ]
-// CHECK-NEXT:   %[[TMP22:[0-9]+]] = call { i1, ptr, ptr } @"{{.*}}/runtime/internal/runtime.MapIterNext"(ptr %[[TMP20]])
+// CHECK-NEXT:   %[[TMP22:[0-9]+]] = call { i1, ptr, ptr } @"{{.*}}/runtime/internal/runtime.MapIterNext"(ptr @"map[_llgo_main.LargeKey]_llgo_int", ptr %[[TMP20]])
 // CHECK-NEXT:   %[[TMP23:[0-9]+]] = extractvalue { i1, ptr, ptr } %[[TMP22]], 0
 // CHECK-NEXT:   br i1 %[[TMP23]], label %_llgo_[[BB7:[0-9]+]], label %_llgo_[[BB8:[0-9]+]]
 // CHECK-EMPTY:
