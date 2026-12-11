@@ -88,6 +88,11 @@ Each ESP payload includes `THIRD-PARTY-LICENSES.txt`
 and the component license texts for LLVM, Clang, LLD, compiler-rt, libc++,
 libc++abi, and libunwind.
 
+When using ESP payload 23.1.6_20261118.3, the macOS/arm64 and Linux/amd64
+archives also carry the LLVM 23.1.7 compiler-rt
+instrumentation profile library from conda-forge, with its license in
+`crosscompile/clang/LICENSE-compiler-rt-profile.txt`. [conda-forge compiler-rt](https://github.com/conda-forge/compiler-rt-feedstock)
+
 LLVM, Clang, LLD, libc++, libc++abi, libunwind, compiler-rt, and other
 LLVM-project components are licensed under Apache License 2.0 with LLVM
 Exceptions. The complete license is reproduced in

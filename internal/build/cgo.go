@@ -18,6 +18,7 @@ package build
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"go/ast"
@@ -56,6 +57,8 @@ type cgoSrcFile struct {
 
 type cgoPreamble struct {
 	sourceDir string
+	line      int
+	goFile    string
 	src       string
 }
 
@@ -115,21 +118,21 @@ func buildCgo(ctx *context, pkg *aPackage, files []*ast.File, externs []string, 
 	}
 	cgoSymbols := collectCgoSymbols(externs)
 	for _, preamble := range preambles {
-		tmpFile, err := os.CreateTemp("", "-cgo-*.c")
+		tmpName, cleanupPath, err := preamble.tempSource(pkg.PkgPath, ctx.buildConf.llvmProfile)
 		if err != nil {
-			return nil, nil, fmt.Errorf("failed to create temp file: %v", err)
+			return nil, nil, fmt.Errorf("create cgo source: %w", err)
 		}
-		tmpName := tmpFile.Name()
-		defer os.Remove(tmpName)
+		defer os.RemoveAll(cleanupPath)
+		args := llgoFileCompilerArgs(ctx, cflags, tmpName, cleanupPath)
 		code := cgoHeader + "\n\n" + preamble.src
-		externDecls, err := genExternDeclsByClang(ctx.compiler(), pkg, code, cflags, cgoSymbols, verbose)
+		externDecls, err := genExternDeclsByClang(ctx.compiler(), pkg, code, args, cgoSymbols, verbose)
 		if err != nil {
 			return nil, nil, fmt.Errorf("failed to generate extern decls: %v", err)
 		}
 		if err = os.WriteFile(tmpName, []byte(code+"\n\n"+externDecls), 0644); err != nil {
 			return nil, nil, fmt.Errorf("failed to write temp file: %v", err)
 		}
-		linkFile, compileErr := clFile(ctx, cflags, tmpName, pkg.ExportFile, pkg.PkgPath, verbose)
+		linkFile, compileErr := clFileWithArgs(ctx, args, tmpName, pkg.ExportFile, pkg.PkgPath, verbose)
 		if compileErr != nil {
 			return nil, nil, compileErr
 		}
@@ -139,6 +142,35 @@ func buildCgo(ctx *context, pkg *aPackage, files []*ast.File, externs []string, 
 	// Re-splitting individual arguments corrupts standalone framework names.
 	cgoLdflags = ldflags
 	return
+}
+
+// tempSource preserves the ordinary generated filename when profiling is off.
+// In PGO mode, LLVM removes the private temp root from static function names.
+func (p cgoPreamble) tempSource(pkgPath string, profile *llvmProfile) (name, cleanupPath string, err error) {
+	if profile == nil {
+		f, err := os.CreateTemp("", "-cgo-*.c")
+		if err != nil {
+			return "", "", err
+		}
+		if err := f.Close(); err != nil {
+			os.Remove(f.Name())
+			return "", "", err
+		}
+		return f.Name(), f.Name(), nil
+	}
+	dir, err := os.MkdirTemp("", "llgo-cgo-")
+	if err != nil {
+		return "", "", err
+	}
+	if !filepath.IsLocal(pkgPath) {
+		pkgPath = fmt.Sprintf("pkg-%x", sha256.Sum256([]byte(pkgPath)))
+	}
+	name = filepath.Join(dir, pkgPath, "cgo", fmt.Sprintf("%s.%d.c", filepath.Base(p.goFile), p.line))
+	if err := os.MkdirAll(filepath.Dir(name), 0700); err != nil {
+		os.RemoveAll(dir)
+		return "", "", err
+	}
+	return name, dir, nil
 }
 
 func collectCgoFlagGroups(decls []cgoDecl) (cppflags, cflags, cxxflags, ldflags []string) {
@@ -644,6 +676,8 @@ func parseCgoPreambleWithCommandEnv(commands commandEnv, buildCtx *build.Context
 	}
 	preamble = cgoPreamble{
 		sourceDir: sourceDir,
+		line:      pos.Line,
+		goFile:    pos.Filename,
 		src:       b.String(),
 	}
 	return

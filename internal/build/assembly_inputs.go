@@ -22,8 +22,19 @@ func nativeAssemblyFile(path string) bool {
 // Respect the last Clang language override for LLVM IR emission, object
 // fingerprinting, and object reuse. Source ownership is selected separately.
 func llgoFileIsAssembly(ctx *context, args []string, path string) bool {
-	assembly := nativeAssemblyFile(path)
-	args = ctx.compilerForSource(path).CompileArguments(args...)
+	switch clangInputLanguage(ctx.compilerForSource(path).CompileArguments(args...)) {
+	case "assembler", "assembler-with-cpp":
+		return true
+	case "", "none":
+		return nativeAssemblyFile(path)
+	}
+	return false
+}
+
+// clangInputLanguage returns the last explicit driver language. An empty
+// value or "none" lets the driver infer the language from the source path.
+func clangInputLanguage(args []string) string {
+	var result string
 	for i := 0; i < len(args); i++ {
 		language := ""
 		if args[i] == "-x" && i+1 < len(args) {
@@ -33,10 +44,10 @@ func llgoFileIsAssembly(ctx *context, args []string, path string) bool {
 			language = strings.TrimPrefix(args[i], "-x")
 		}
 		if language != "" {
-			assembly = language == "assembler" || language == "assembler-with-cpp" || language == "none" && nativeAssemblyFile(path)
+			result = language
 		}
 	}
-	return assembly
+	return result
 }
 
 // cgoAssemblyInputs follows cmd/go's assembly ownership in cgo packages.

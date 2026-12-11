@@ -11,6 +11,15 @@ test -x "$clang/bin/ld.lld"
 test -x "$clang/bin/llvm-config"
 test -f "$clang/LICENSE-LLVM.txt"
 test -d "$clang/lib/clang/23/include"
+case "$(uname -sm)" in
+    'Darwin arm64'|'Linux x86_64')
+        test -s "$clang/third-party-licenses/COMPILER-RT-LICENSE.txt"
+        if grep -Fxq 'payload_version=23.1.6_20261118.3' "$clang/LLGO-LLVM-MANIFEST.txt"; then
+            test -s "$clang/LICENSE-compiler-rt-profile.txt"
+        fi
+        bash "$(dirname "${BASH_SOURCE[0]}")/test-llvm-pgo.sh" "$clang/bin"
+        ;;
+esac
 for directory in llvm llvm-c clang clang-c; do
     test ! -e "$clang/include/$directory"
 done

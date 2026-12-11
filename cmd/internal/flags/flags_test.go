@@ -706,3 +706,36 @@ func TestCompilerVerboseFlag(t *testing.T) {
 		})
 	}
 }
+
+func TestLLVMPGOOverridesAndLoaderFlags(t *testing.T) {
+	t.Setenv("GOENV", "off")
+	t.Setenv("GOFLAGS", "-pgo=cpu.pprof -llvmpgo=generate")
+	t.Cleanup(func() { llvmPGO, PGO = "", "" })
+	for _, tc := range []struct {
+		args []string
+		want string
+	}{
+		{nil, "generate"},
+		{[]string{"-llvmpgo=off"}, "off"},
+		{[]string{"-llvmpgo", "training profile.profdata"}, "training profile.profdata"},
+	} {
+		fs := flag.NewFlagSet("pgo", flag.ContinueOnError)
+		AddBuildFlags(fs)
+		if err := ParseAfterDirectory(fs, tc.args); err != nil {
+			t.Fatal(err)
+		}
+		conf := &build.Config{}
+		if err := UpdateConfig(conf); err != nil {
+			t.Fatal(err)
+		}
+		if conf.PGOProfile != "cpu.pprof" || conf.LLVMPGO != tc.want || len(conf.GoBuildFlags) != 0 {
+			t.Fatalf("PGO=%q, loader flags=%v", conf.LLVMPGO, conf.GoBuildFlags)
+		}
+	}
+	fs := flag.NewFlagSet("pgo", flag.ContinueOnError)
+	fs.SetOutput(new(bytes.Buffer))
+	AddBuildFlags(fs)
+	if err := ParseAfterDirectory(fs, []string{"-llvmpgo="}); err == nil {
+		t.Fatal("empty -llvmpgo accepted")
+	}
+}

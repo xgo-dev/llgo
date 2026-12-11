@@ -6,9 +6,12 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
+
+	"github.com/xgo-dev/llgo/internal/quoted"
 )
 
 func TestCmpTestExitStatus(t *testing.T) {
@@ -72,7 +75,7 @@ func main() {
 	}
 	compare := func(file string) {
 		commands := commandEnv{dir: dir, environ: append(os.Environ(), "LLGO_CMPTEST_HELPER_EXIT=0")}
-		cmpTest(commands, dir, ".", os.Args[0], false, []string{"-test.run=^TestCmpTestExitStatus$"}, file)
+		cmpTest(commands, dir, ".", os.Args[0], &Config{RunArgs: []string{"-test.run=^TestCmpTestExitStatus$"}}, file)
 	}
 	t.Run("selected files and program arguments", func(t *testing.T) {
 		// The invalid neighboring file must not be part of the Go reference.
@@ -98,4 +101,34 @@ func main() {
 		}()
 		compare("main.go")
 	})
+}
+
+func TestCmpTestReferenceGOFLAGS(t *testing.T) {
+	dir := t.TempDir()
+	const flags = `--llvmpgo=generate -lto=full "-ldflags=-X main.message=hello" -tags=selected -lto-pass-plugin=pass.so`
+	for _, persisted := range []bool{false, true} {
+		envFile, value := "off", flags
+		if persisted {
+			envFile, value = filepath.Join(dir, "goenv"), ""
+			if err := os.WriteFile(envFile, []byte("GOFLAGS="+flags+"\n"), 0600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		original := commandEnv{dir: dir, environ: withEnv(os.Environ(), "GOENV="+envFile, "GOFLAGS="+value)}
+		source, err := resolveSourceGoConfig(original, "", true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		filtered, err := cmpTestReferenceEnv(original, source.GOFLAGS)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if original.lookup("GOFLAGS") != value {
+			t.Fatal("filter mutated the environment of the compared programs")
+		}
+		args, err := quoted.Split(filtered.lookup("GOFLAGS"))
+		if err != nil || !slices.Equal(args, []string{"-ldflags=-X main.message=hello", "-tags=selected"}) {
+			t.Fatalf("persisted=%v: got %q, %v", persisted, args, err)
+		}
+	}
 }

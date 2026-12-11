@@ -74,7 +74,7 @@ func TestWasmRuntimeSourcePatchTypeChecks(t *testing.T) {
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			cfgEnv := withEnv(os.Environ(), "GOOS="+test.goos, "GOARCH=wasm")
-			sourceGo, err := resolveSourceGoConfig(commandEnv{environ: cfgEnv}, "")
+			sourceGo, err := resolveSourceGoConfig(commandEnv{environ: cfgEnv}, "", false)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -1354,7 +1354,7 @@ func TestLLVMAESPatchTypeChecks(t *testing.T) {
 		t.Run(target, func(t *testing.T) {
 			parts := strings.Split(target, "/")
 			cfgEnv := withEnv(os.Environ(), "GOOS="+parts[0], "GOARCH="+parts[1])
-			sourceGo, err := resolveSourceGoConfig(commandEnv{environ: cfgEnv}, "")
+			sourceGo, err := resolveSourceGoConfig(commandEnv{environ: cfgEnv}, "", false)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -1474,7 +1474,7 @@ func TestNetHTTPSourcePatchTypeChecks(t *testing.T) {
 		t.Run(target, func(t *testing.T) {
 			parts := strings.Split(target, "/")
 			cfgEnv := withEnv(os.Environ(), "GOOS="+parts[0], "GOARCH="+parts[1], "CGO_ENABLED=0")
-			sourceGo, err := resolveSourceGoConfig(commandEnv{environ: cfgEnv}, "")
+			sourceGo, err := resolveSourceGoConfig(commandEnv{environ: cfgEnv}, "", false)
 			if err != nil {
 				t.Fatal(err)
 			}

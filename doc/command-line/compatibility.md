@@ -78,6 +78,23 @@ the command line nor `GOFLAGS` specifies a profile, PGO is off. A command-line
 `-pgo=off` also overrides a profile supplied through `GOFLAGS`. See
 [Inlining](../Inlining.md) for the optimization policy.
 
+Native Linux/amd64 and macOS/arm64 executable builds support
+`-llvmpgo=generate` for LLVM instrumentation and `-llvmpgo=<profile>` to
+consume an indexed IR profile. The default is `off`. Both modes work with
+ordinary builds, ThinLTO and Full LTO. Keep the same optimization level and LTO
+mode when training and rebuilding. A training `llgo test` writes
+`llgo-%m-%p.profraw` in the invocation directory unless `LLVM_PROFILE_FILE`
+is set. Merge the raw files with the matching toolchain's `llvm-profdata`.
+Clang-built C and C++ sources participate. Static functions in generated cgo
+preambles use package-qualified source names. For a build rooted in a single
+Go module, native sources inside it use module-relative profile names.
+External sources and multi-module builds use Clang's physical input paths, so
+moving those sources can require a new training run.
+See [LLVM instrumentation PGO](../design/llvm-pgo.md) for a build example.
+
+Both PGO flags can be used together. Keep the CPU profile and optimization settings
+identical when generating and applying LLVM instrumentation data.
+
 `-race`, `-msan`, `-asan`, `-linkshared`, compiler selection and gc object
 archive controls have no implemented LLGo backend contract. `-n`, `-work`,
 `-trimpath`, `-buildvcs` and build JSON are also rejected pending native artifact

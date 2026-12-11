@@ -28,7 +28,7 @@ func TestMSVCNativeAssemblyFingerprint(t *testing.T) {
 	ctx.crossCompile.Toolchain.ABI = crosscompile.PlatformABIMsvc
 	build := func(value string) string {
 		t.Helper()
-		args := llgoFileCompilerArgs(ctx, []string{"-DVALUE=" + value}, source)
+		args := llgoFileCompilerArgs(ctx, []string{"-DVALUE=" + value}, source, "")
 		hash, object, err := digestNativeAssemblyObject(ctx, source, args, true)
 		if err != nil {
 			t.Fatal(err)

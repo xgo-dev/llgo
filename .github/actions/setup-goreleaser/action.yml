@@ -50,6 +50,9 @@ runs:
     - name: Stage verified ESP runtimes and bundled archives
       run: python3 .github/esp-toolchain.py
       shell: bash
+    - name: Stage native compiler-rt profile libraries
+      run: bash .github/unix/stage-profile-runtimes.sh
+      shell: bash
     - name: Check file
       run: tree .sysroot
       shell: bash
