@@ -112,6 +112,12 @@ func isEmpty(x uint8) bool {
 	return x <= emptyOne
 }
 
+// Two 32-bit words keep the generation four-byte aligned on 32-bit targets.
+// Some LLVM targets align uint64 more strictly than Go's public reflect.MapIter.
+type mapClearSeq struct {
+	lo, hi uint32
+}
+
 // A header for a Go map.
 type hmap struct {
 	// Note: the format of the hmap is also encoded in cmd/compile/internal/reflectdata/reflect.go.
@@ -126,7 +132,8 @@ type hmap struct {
 	oldbuckets unsafe.Pointer // previous bucket array of half the size, non-nil only when growing
 	nevacuate  uintptr        // progress counter for evacuation (buckets less than this have been evacuated)
 
-	extra *mapextra // optional fields
+	extra    *mapextra   // optional fields
+	clearSeq mapClearSeq // incremented by each nonempty clear
 }
 
 // mapextra holds fields that are not present on all maps.
@@ -173,7 +180,8 @@ type MapIter struct {
 	offset       uint8          // starting slot within each bucket
 	B            uint8
 	i            uint8
-	filterBucket bool // split this old bucket between the two new buckets
+	filterBucket bool        // split this old bucket between the two new buckets
+	clearSeq     mapClearSeq // snapshot of h.clearSeq at initialization
 }
 
 // bucketShift returns 1<<b, optimized for code generation.
@@ -823,6 +831,7 @@ func (it *MapIter) Init(t *maptype, h *Map) {
 		return
 	}
 	it.h = h
+	it.clearSeq = h.clearSeq
 
 	// grab snapshot of bucket state
 	it.B = h.B
@@ -870,7 +879,9 @@ func (it *MapIter) Next(t *maptype) bool {
 	i := it.i
 	filterBucket := it.filterBucket
 
-	if h.count == 0 {
+	// A clear can abandon an old bucket array or reuse the current overflow
+	// buckets. Entries inserted after the clear may be skipped.
+	if h.count == 0 || it.clearSeq != h.clearSeq {
 		goto exhausted
 	}
 
@@ -1000,27 +1011,15 @@ func mapclear(t *maptype, h *hmap) {
 
 	h.flags ^= hashWriting
 
-	// Mark buckets empty, so existing iterators can be terminated, see issue #59411.
-	markBucketsEmpty := func(bucket unsafe.Pointer, mask uintptr) {
-		for i := uintptr(0); i <= mask; i++ {
-			b := (*bmap)(add(bucket, i*uintptr(t.BucketSize)))
-			for ; b != nil; b = b.overflow(t) {
-				for i := uintptr(0); i < bucketCnt; i++ {
-					b.tophash[i] = emptyRest
-				}
-			}
-		}
-	}
-	markBucketsEmpty(h.buckets, bucketMask(h.B))
-	if oldBuckets := h.oldbuckets; oldBuckets != nil {
-		markBucketsEmpty(oldBuckets, h.oldbucketmask())
-	}
-
 	h.flags &^= sameSizeGrow
 	h.oldbuckets = nil
 	h.nevacuate = 0
 	h.noverflow = 0
 	h.count = 0
+	h.clearSeq.lo++
+	if h.clearSeq.lo == 0 {
+		h.clearSeq.hi++
+	}
 
 	// Reset the hash seed to make it more difficult for attackers to
 	// repeatedly trigger hash collisions. See issue 25237.
