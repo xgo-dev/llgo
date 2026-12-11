@@ -4,6 +4,7 @@ set -euxo pipefail
 # Run outside the checkout without LLGO_ROOT or a prepopulated build cache.
 unset LLGO_ROOT LLVM_CONFIG
 export LLGO_BUILD_CACHE=0
+tests=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 cd "$work"
@@ -34,6 +35,9 @@ llvm_bin=$("$llvm_config" --bindir)
 if grep -q LLVMInitializeXtensa imports.txt; then exit 1; fi
 "$llvm_bin/clang++" --version
 llgo version
+if [[ $(uname -m) == x86_64 ]]; then
+    bash "$tests/../unix/test-llvm-pgo.sh" "$llvm_bin"
+fi
 
 cat > go.mod <<'MODULE'
 module example.com/llgo-release-smoke

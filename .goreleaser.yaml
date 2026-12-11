@@ -177,6 +177,7 @@ nfpms:
           - libllvm23 (>= 1:23.1)
           - llvm-23
           - clang-23
+          - libclang-rt-23-dev
           - lld-23
           - libc++-23-dev
           - build-essential
@@ -203,6 +204,8 @@ nfpms:
           - llvm-devel < 24
           - clang >= 23.1
           - clang < 24
+          - compiler-rt >= 23.1
+          - compiler-rt < 24
           - lld >= 23.1
           - lld < 24
           - libcxx-devel

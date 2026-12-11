@@ -643,8 +643,8 @@ jobs:
       - name: Test release container
         run: |
           docker run --rm llgo-release:test
-          docker run --rm -v "$PWD/.github/linux:/tests:ro" \
-            llgo-release:test bash /tests/test-installed.sh
+          docker run --rm -v "$PWD/.github:/tests:ro" \
+            llgo-release:test bash /tests/linux/test-installed.sh
 
   release:
     permissions:

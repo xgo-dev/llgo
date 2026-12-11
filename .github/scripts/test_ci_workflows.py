@@ -130,9 +130,10 @@ class WorkflowContractTests(unittest.TestCase):
         license_file = 'LICENSES/XGo-LLVM-Apache-2.0-WITH-LLVM-exception.txt'
         license = next(item for item in package['contents'] if item['dst'] == '/usr/lib/llgo/' + license_file)
         self.assertEqual(license['src'], license_file)
-        for dependency in ('libllvm23 (>= 1:23.1)', 'llvm-23', 'clang-23', 'lld-23'):
+        for dependency in ('libllvm23 (>= 1:23.1)', 'llvm-23', 'clang-23', 'libclang-rt-23-dev', 'lld-23'):
             self.assertIn(dependency, package['overrides']['deb']['dependencies'])
-        for dependency in ('llvm-libs >= 23.1', 'llvm < 24', 'clang < 24', 'lld < 24'):
+        for dependency in ('llvm-libs >= 23.1', 'llvm < 24', 'clang < 24',
+                           'compiler-rt >= 23.1', 'compiler-rt < 24', 'lld < 24'):
             self.assertIn(dependency, package['overrides']['rpm']['dependencies'])
         for build in config['builds']:
             if build['id'].startswith('llgo-linux-'):

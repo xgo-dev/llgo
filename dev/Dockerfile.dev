@@ -65,6 +65,9 @@ RUN set -eux; \
       libunwind-${LLVM_VERSION}-dev \
       libc++-${LLVM_VERSION}-dev; \
   fi; \
+  if [ "$(dpkg --print-architecture)" = amd64 ]; then \
+    apt-get install -y --no-install-recommends libclang-rt-${LLVM_VERSION}-dev; \
+  fi; \
   if command -v "clang-${LLVM_VERSION}" >/dev/null 2>&1; then \
     ln -sf "$(command -v "clang-${LLVM_VERSION}")" /usr/local/bin/clang; \
   fi; \
