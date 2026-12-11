@@ -392,13 +392,6 @@ func TestS31XIPReflectSmoke(t *testing.T) {
 	if !ok {
 		t.Skip("esp-emu is not available; set ESP_EMU to the emulator path")
 	}
-	// reflectmkfn prints nothing, so there is no output line to key --exit-on
-	// from: on emulator releases that raise the exit EBREAK as an exception
-	// instead of ending the run (esp-emu 1.4.0, GH #85), the silent fixture
-	// cannot exit cleanly.
-	if !espEmuTerminatesOnEbreak(emu) {
-		t.Skip("emulator raises the semihosting exit EBREAK as an exception (esp-emu >= 1.4.0); reflectmkfn prints nothing to key --exit-on from")
-	}
 	bootloader := os.Getenv("LLGO_S31_XIP_BOOTLOADER")
 	parttable := os.Getenv("LLGO_S31_XIP_PARTTABLE")
 	if bootloader == "" || parttable == "" {
@@ -419,7 +412,10 @@ func TestS31XIPReflectSmoke(t *testing.T) {
 
 	imgPath := filepath.Join(t.TempDir(), "flash.bin")
 	mergeS31XIPFlash(t, bootloader, parttable, appImg, imgPath)
-	runS31XIPImage(t, emu, imgPath, "")
+	raw := runS31XIPImage(t, emu, imgPath, "reflectmkfn ok")
+	if !strings.Contains(s31XIPAppOutput(t, raw), "reflectmkfn ok") {
+		t.Fatalf("missing reflectmkfn marker\n%s", espOutputTail(raw))
+	}
 }
 
 // TestS31XIPFmtConsole runs the fmtall golden fixture on the flash (XIP)
@@ -615,7 +611,7 @@ func TestS31ReflectSmoke(t *testing.T) {
 	assertESPRAMLayout(t, esp32s31BasicTarget, reflectElf)
 	assertS31CacheSyncWrap(t, reflectElf)
 	runESPEmuImage(t, emu, esp32s31BasicTarget, reflectElf, []string{
-		"call.slice 9 6", "call.func", "101", "call.closure", "201", "call.method", "202",
+		"call.slice 9 6", "call.func", "101", "call.closure", "201", "call.method", "202", "reflect ok",
 	})
 
 	for _, tc := range []struct {
@@ -623,7 +619,7 @@ func TestS31ReflectSmoke(t *testing.T) {
 		want   []string
 		golden bool
 	}{
-		{pkg: "./_testgo/reflectmkfn"},
+		{pkg: "./_testgo/reflectmkfn", want: []string{"reflectmkfn ok"}},
 		{pkg: "./_testrt/reflectclosureenv", want: []string{"ok"}},
 		{pkg: "./_testrt/ptrtothislazy", want: []string{"ok"}},
 		// The time and starvation fixtures exercise the cycle-clock paths end
@@ -663,9 +659,9 @@ func TestS31ReflectSmoke(t *testing.T) {
 		// Too close to the C3 IRAM ceiling to keep running there once the
 		// vendored memmove/division shims landed; the 512 KiB S31 SRAM has
 		// room, so the Value.Convert coverage stays on a baremetal target.
-		// The fixture is assert-based (panics on any mismatch) and prints
-		// nothing, so the plain run entry's clean-exit check is the assert.
-		{pkg: "./_testgo/reflectconv"},
+		// The fixture is assert-based (panics on any mismatch); the trailing
+		// println marks a full pass and doubles as the --exit-on key.
+		{pkg: "./_testgo/reflectconv", want: []string{"reflectconv ok"}},
 	} {
 		t.Run(filepath.Base(tc.pkg), func(t *testing.T) {
 			elfPath := buildESPEmuELF(t, esp32s31BasicTarget, tc.pkg, t.TempDir())
@@ -707,22 +703,6 @@ func goldenExitKey(expected string) string {
 		}
 	}
 	return ""
-}
-
-// espEmuTerminatesOnEbreak reports whether the emulator ends the emulation
-// when the firmware's semihosting exit EBREAK executes. esp-emu 1.4.0
-// changed the policy to raise the EBREAK as a guest breakpoint exception
-// instead (GH #85); unknown versions are assumed to still terminate.
-func espEmuTerminatesOnEbreak(emu string) bool {
-	out, err := exec.Command(emu, "--version").Output()
-	if err != nil {
-		return true
-	}
-	var major, minor int
-	if _, err := fmt.Sscanf(strings.TrimSpace(string(out)), "esp-emu %d.%d", &major, &minor); err != nil {
-		return true
-	}
-	return major < 1 || (major == 1 && minor < 4)
 }
 
 // findEspEmu locates the emulator binary; ESP_EMU overrides the PATH lookup.
@@ -1016,12 +996,20 @@ func runEspEmuFirmware(t *testing.T, emu string, tgt espEmuTarget, elfPath, exit
 // markers in the filtered output.
 func runESPEmuImage(t *testing.T, emu string, tgt espEmuTarget, elfPath string, want []string) {
 	t.Helper()
-	// No --exit-on here: the markers are substrings and short ones like "202"
-	// also match the ROM banner, so an early exit would hide real output.
-	// Marker assertions are containment checks, so the fault report a
-	// non-EBREAK-terminating emulator appends after the guest's exit is
-	// harmless; such runs just end on the emulator timeout.
-	filtered := cltest.FilterEmulatorOutput(runEspEmuFirmware(t, emu, tgt, elfPath, ""))
+	// The last marker doubles as the --exit-on key. esp-emu matches a single
+	// UART line against the needle, so the key must be the fixture's own
+	// final line and must not also occur in the boot banner: a short numeric
+	// marker like "202" matches the ROM's "esp32s31-20251218" build line and
+	// would end the run during boot. Marker lists therefore end in a
+	// distinctive terminal line; suites whose last line cannot be safe stay
+	// timeout-ended, where the containment assertions are unaffected by the
+	// fault report a non-EBREAK-terminating emulator appends after the
+	// guest's exit.
+	exitOn := ""
+	if len(want) > 0 {
+		exitOn = want[len(want)-1]
+	}
+	filtered := cltest.FilterEmulatorOutput(runEspEmuFirmware(t, emu, tgt, elfPath, exitOn))
 	for _, w := range want {
 		if !strings.Contains(filtered, w) {
 			t.Fatalf("missing output marker %q\n%s", w, espOutputTail(filtered))
