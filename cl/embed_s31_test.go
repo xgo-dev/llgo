@@ -392,6 +392,13 @@ func TestS31XIPReflectSmoke(t *testing.T) {
 	if !ok {
 		t.Skip("esp-emu is not available; set ESP_EMU to the emulator path")
 	}
+	// reflectmkfn prints nothing, so there is no output line to key --exit-on
+	// from: on emulator releases that raise the exit EBREAK as an exception
+	// instead of ending the run (esp-emu 1.4.0, GH #85), the silent fixture
+	// cannot exit cleanly.
+	if !espEmuTerminatesOnEbreak(emu) {
+		t.Skip("emulator raises the semihosting exit EBREAK as an exception (esp-emu >= 1.4.0); reflectmkfn prints nothing to key --exit-on from")
+	}
 	bootloader := os.Getenv("LLGO_S31_XIP_BOOTLOADER")
 	parttable := os.Getenv("LLGO_S31_XIP_PARTTABLE")
 	if bootloader == "" || parttable == "" {
@@ -412,7 +419,7 @@ func TestS31XIPReflectSmoke(t *testing.T) {
 
 	imgPath := filepath.Join(t.TempDir(), "flash.bin")
 	mergeS31XIPFlash(t, bootloader, parttable, appImg, imgPath)
-	runS31XIPImage(t, emu, imgPath)
+	runS31XIPImage(t, emu, imgPath, "")
 }
 
 // TestS31XIPFmtConsole runs the fmtall golden fixture on the flash (XIP)
@@ -444,14 +451,15 @@ func TestS31XIPFmtConsole(t *testing.T) {
 	}
 	assertS31XIPImage(t, appImg)
 
-	imgPath := filepath.Join(t.TempDir(), "flash.bin")
-	mergeS31XIPFlash(t, bootloader, parttable, appImg, imgPath)
-	raw := runS31XIPImage(t, emu, imgPath)
-
 	_, expected, err := cltest.ReadGolden(filepath.Join("_testgo/fmtall", "expect.txt"))
 	if err != nil {
 		t.Fatal("ReadGolden failed:", err)
 	}
+
+	imgPath := filepath.Join(t.TempDir(), "flash.bin")
+	mergeS31XIPFlash(t, bootloader, parttable, appImg, imgPath)
+	raw := runS31XIPImage(t, emu, imgPath, goldenExitKey(string(expected)))
+
 	filtered := s31XIPAppOutput(t, raw)
 	if test.Diff(t, filepath.Join("_testgo/fmtall", "expect.txt.new"),
 		normalizeGoldenOutput(filtered), normalizeGoldenOutput(string(expected))) {
@@ -557,13 +565,16 @@ func mergeS31XIPFlash(t *testing.T, bootloader, parttable, appImg, imgPath strin
 // must be pinned to usb-jtag. A clean baremetal exit shows up as the
 // semihost EBREAK with the PC inside the flash window; a crash would print
 // a Guru Meditation dump instead. Returns the raw emulator output.
-func runS31XIPImage(t *testing.T, emu, imgPath string) string {
+func runS31XIPImage(t *testing.T, emu, imgPath, exitOn string) string {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, emu,
 		"--chip", "esp32s31", "--firmware", imgPath,
 		"--timeout", "15s", "--console", "usb-jtag")
+	if exitOn != "" {
+		cmd.Args = append(cmd.Args, "--exit-on", exitOn)
+	}
 	var buf bytes.Buffer
 	cmd.Stdout = &buf
 	cmd.Stderr = &buf
@@ -580,7 +591,10 @@ func runS31XIPImage(t *testing.T, emu, imgPath string) string {
 	if !strings.Contains(out, "Loaded app from partition") {
 		t.Fatalf("bootloader did not load the app\n%s", espOutputTail(out))
 	}
-	if !strings.Contains(out, "EBREAK at PC=0x4") {
+	// The EBREAK line only exists on emulator releases that still terminate
+	// the emulation on the exit EBREAK; an --exit-on run ends before any
+	// EBREAK happens.
+	if exitOn == "" && !strings.Contains(out, "EBREAK at PC=0x4") {
 		t.Fatalf("application did not exit cleanly through the semihost EBREAK\n%s", espOutputTail(out))
 	}
 	return out
@@ -669,16 +683,46 @@ func TestS31ReflectSmoke(t *testing.T) {
 // TestS31XIPFmtConsole applied to the SRAM target.
 func runESPEmuGolden(t *testing.T, emu string, tgt espEmuTarget, elfPath, golden string) {
 	t.Helper()
-	raw := runEspEmuFirmware(t, emu, tgt, elfPath)
 	_, expected, err := cltest.ReadGolden(golden)
 	if err != nil {
 		t.Fatal("ReadGolden failed:", err)
 	}
+	raw := runEspEmuFirmware(t, emu, tgt, elfPath, goldenExitKey(string(expected)))
 	filtered := filterEspEmuOutput(cltest.FilterEmulatorOutput(raw))
 	if test.Diff(t, filepath.Join(filepath.Dir(golden), "expect.txt.new"),
 		normalizeGoldenOutput(filtered), normalizeGoldenOutput(string(expected))) {
 		t.Fatal("unexpected output")
 	}
+}
+
+// goldenExitKey returns the last non-empty line of a fixture golden: the
+// string handed to esp-emu --exit-on so the emulator ends the run as soon
+// as the fixture's final expected line reached the UART.
+func goldenExitKey(expected string) string {
+	expected = strings.ReplaceAll(expected, "\r\n", "\n")
+	lines := strings.Split(expected, "\n")
+	for i := len(lines) - 1; i >= 0; i-- {
+		if line := strings.TrimSpace(lines[i]); line != "" {
+			return line
+		}
+	}
+	return ""
+}
+
+// espEmuTerminatesOnEbreak reports whether the emulator ends the emulation
+// when the firmware's semihosting exit EBREAK executes. esp-emu 1.4.0
+// changed the policy to raise the EBREAK as a guest breakpoint exception
+// instead (GH #85); unknown versions are assumed to still terminate.
+func espEmuTerminatesOnEbreak(emu string) bool {
+	out, err := exec.Command(emu, "--version").Output()
+	if err != nil {
+		return true
+	}
+	var major, minor int
+	if _, err := fmt.Sscanf(strings.TrimSpace(string(out)), "esp-emu %d.%d", &major, &minor); err != nil {
+		return true
+	}
+	return major < 1 || (major == 1 && minor < 4)
 }
 
 // findEspEmu locates the emulator binary; ESP_EMU overrides the PATH lookup.
@@ -931,8 +975,12 @@ func buildESPEmuFlashImage(t *testing.T, tgt espEmuTarget, elfPath, imgPath stri
 
 // runEspEmuFirmware images the ELF and boots it under esp-emu. It rejects
 // the baremetal runtime's fatal/panic output in the raw stream and returns
-// the unfiltered output for the caller's assertions.
-func runEspEmuFirmware(t *testing.T, emu string, tgt espEmuTarget, elfPath string) string {
+// the unfiltered output for the caller's assertions. A non-empty exitOn is
+// handed to --exit-on: esp-emu 1.4.0 stopped terminating the emulation on
+// the firmware's semihosting exit EBREAK (GH #85) and raises it as a guest
+// exception instead, so the run ends through the last line the fixture
+// expects; 1.2.0 exits through the flag the same way.
+func runEspEmuFirmware(t *testing.T, emu string, tgt espEmuTarget, elfPath, exitOn string) string {
 	t.Helper()
 	imgPath := filepath.Join(t.TempDir(), "flash.bin")
 	buildESPEmuFlashImage(t, tgt, elfPath, imgPath)
@@ -940,6 +988,9 @@ func runEspEmuFirmware(t *testing.T, emu string, tgt espEmuTarget, elfPath strin
 	ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, emu, "--chip", tgt.emuArg, "--firmware", imgPath, "--timeout", "15s")
+	if exitOn != "" {
+		cmd.Args = append(cmd.Args, "--exit-on", exitOn)
+	}
 	var buf bytes.Buffer
 	cmd.Stdout = &buf
 	cmd.Stderr = &buf
@@ -965,7 +1016,12 @@ func runEspEmuFirmware(t *testing.T, emu string, tgt espEmuTarget, elfPath strin
 // markers in the filtered output.
 func runESPEmuImage(t *testing.T, emu string, tgt espEmuTarget, elfPath string, want []string) {
 	t.Helper()
-	filtered := cltest.FilterEmulatorOutput(runEspEmuFirmware(t, emu, tgt, elfPath))
+	// No --exit-on here: the markers are substrings and short ones like "202"
+	// also match the ROM banner, so an early exit would hide real output.
+	// Marker assertions are containment checks, so the fault report a
+	// non-EBREAK-terminating emulator appends after the guest's exit is
+	// harmless; such runs just end on the emulator timeout.
+	filtered := cltest.FilterEmulatorOutput(runEspEmuFirmware(t, emu, tgt, elfPath, ""))
 	for _, w := range want {
 		if !strings.Contains(filtered, w) {
 			t.Fatalf("missing output marker %q\n%s", w, espOutputTail(filtered))

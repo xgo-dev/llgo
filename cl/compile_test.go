@@ -317,9 +317,15 @@ func runEspEmuFixture(t *testing.T, tgt espEmuTarget, emu, pkgDir, relPkg string
 		return
 	}
 	elfPath := buildESPEmuELF(t, tgt, relPkg, t.TempDir())
+	// Run-only goldens have no expected output to hand to --exit-on; they
+	// end on the emulator timeout like they always have.
+	exitKey := ""
+	if !isGoldenMarker(string(expected), ";") {
+		exitKey = goldenExitKey(string(expected))
+	}
 	var raw string
 	if _, err := os.Stat(elfPath); err == nil {
-		raw = runEspEmuFirmware(t, emu, tgt, elfPath)
+		raw = runEspEmuFirmware(t, emu, tgt, elfPath, exitKey)
 	} else if !errors.Is(err, os.ErrNotExist) {
 		t.Fatal(err)
 	}
