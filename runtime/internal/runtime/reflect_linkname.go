@@ -50,29 +50,26 @@ func reflect_mapaccess(t *maptype, h *hmap, key unsafe.Pointer) unsafe.Pointer {
 // Match the four-pointer layout of Go's runtime.linknameIter, which also fits
 // the 12-word hiter allocated by older linkname callers. Both layouts expose
 // the current key, element, and map type in the first three words. The fourth
-// word keeps the separately allocated hiter and its bucket references alive.
+// word keeps the runtime cursor and its bucket references alive.
 type reflectLinknameIter struct {
 	key, elem unsafe.Pointer
 	t         *maptype
-	iter      *hiter
+	iter      *MapIter
 }
 
 //go:linkname reflect_mapiterinit reflect.mapiterinit
 func reflect_mapiterinit(t *maptype, h *hmap, it *reflectLinknameIter) {
-	inner := new(hiter)
-	mapiterinit(t, h, inner)
-	*it = reflectLinknameIter{key: inner.key, elem: inner.elem, t: t, iter: inner}
+	*it = reflectLinknameIter{t: t, iter: NewMapIter(t, h)}
+	reflect_mapiternext(it)
 }
 
 //go:linkname reflect_mapiternext reflect.mapiternext
 func reflect_mapiternext(it *reflectLinknameIter) {
-	inner := it.iter
-	if inner == nil || inner.key == nil {
-		it.key, it.elem = nil, nil
+	if inner := it.iter; inner != nil && inner.Next(it.t) {
+		it.key, it.elem = inner.Key, inner.Elem
 		return
 	}
-	mapiternext(inner)
-	it.key, it.elem = inner.key, inner.elem
+	it.key, it.elem, it.iter = nil, nil, nil
 }
 
 //go:linkname reflect_mapiterkey reflect.mapiterkey

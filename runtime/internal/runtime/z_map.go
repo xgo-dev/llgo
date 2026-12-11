@@ -144,45 +144,21 @@ func MapClear(t *maptype, h *hmap) {
 	mapclear(t, h)
 }
 
-type llgoMapIter struct {
-	hiter
-	// ready reports whether hiter.key/elem is still waiting to be yielded.
-	// Advancing is delayed until the next call so mutation after yield can stop
-	// iteration before mapiternext touches cleared map state.
-	ready bool
+func NewMapIter(t *maptype, h *Map) *MapIter {
+	return NewMapIterBuffer(t, h, new(MapIter))
 }
 
-func NewMapIter(t *maptype, h *hmap) *llgoMapIter {
-	return NewMapIterBuffer(t, h, new(llgoMapIter))
-}
-
-// NewMapIterBuffer initializes caller-owned iteration storage, resetting every
-// field even for nil or empty maps. The caller must retain the buffer and its
-// managed fields until iteration stops; neither the map nor its buckets retain it.
-func NewMapIterBuffer(t *maptype, h *hmap, it *llgoMapIter) *llgoMapIter {
-	*it = llgoMapIter{}
-	mapiterinit(t, h, &it.hiter)
-	it.ready = true
+// NewMapIterBuffer initializes caller-owned storage for a range loop.
+// Only the caller retains the buffer, so it may live on its stack.
+func NewMapIterBuffer(t *maptype, h *Map, it *MapIter) *MapIter {
+	it.Init(t, h)
 	return it
 }
 
-func MapIterNext(it *llgoMapIter) (ok bool, k unsafe.Pointer, v unsafe.Pointer) {
-	if it.h == nil || it.h.count == 0 {
-		it.key = nil
-		it.elem = nil
-		return
-	}
-	if !it.ready {
-		mapiternext(&it.hiter)
-		it.ready = true
-	}
-	if it.key == nil {
-		return
-	}
-	ok = true
-	k, v = it.key, it.elem
-	it.ready = false
-	return
+// MapIterNext returns (false, nil, nil) after exhaustion until the next Init.
+func MapIterNext(t *maptype, it *MapIter) (bool, unsafe.Pointer, unsafe.Pointer) {
+	ok := it.Next(t)
+	return ok, it.Key, it.Elem
 }
 
 func MapLen(h *Map) int {

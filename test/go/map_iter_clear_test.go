@@ -1,10 +1,23 @@
 package gotest
 
-import "testing"
+import (
+	"reflect"
+	"testing"
+	"unsafe"
+)
 
 func mapIterClearNaN() float64 {
 	var x, y float64
 	return x / y
+}
+
+func TestReflectMapIterSize(t *testing.T) {
+	var it [2]reflect.MapIter
+	size := unsafe.Sizeof(it[0])
+	stride := uintptr(unsafe.Pointer(&it[1])) - uintptr(unsafe.Pointer(&it[0]))
+	if got := reflect.TypeOf(it[0]).Size(); got != size || stride != size {
+		t.Fatalf("MapIter size %d, array stride %d, unsafe.Sizeof %d", got, stride, size)
+	}
 }
 
 func TestMapIterClearAfterGrowStops(t *testing.T) {
