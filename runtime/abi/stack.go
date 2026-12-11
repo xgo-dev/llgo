@@ -14,3 +14,7 @@ const SmallStackBufferSize = 32
 // and fiberMinStackSize in runtime/internal/runtime; the runtime pins the
 // split with compile-time assertions in fiber_guard_layout.go.
 const FiberStackOverhead = 256
+
+// SelectInlineCases is the number of cases whose poll and lock orders fit
+// in the runtime's inline storage.
+const SelectInlineCases = 8

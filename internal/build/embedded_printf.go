@@ -62,10 +62,8 @@ func configureEmbeddedPrintf(ctx *context, linkedOrder []*aPackage, needRuntime 
 			}
 		}
 	}
-	for _, name := range []string{"LDFLAGS", "CCFLAGS", "CFLAGS", "CGO_CFLAGS", "CGO_LDFLAGS"} {
-		if os.Getenv(name) != "" || ctx.commands.lookup(name) != "" {
-			return false
-		}
+	if hasEmbeddedNativeFlags(ctx.commands) {
+		return false
 	}
 	opaqueAssembly := &linkPruningInputs{}
 	if opaqueGlobalInitPackage(ctx, make(map[string]bool), opaqueAssembly) != "" ||

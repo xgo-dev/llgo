@@ -34,11 +34,11 @@ func main() {
 // CHECK: [[ITEM_IFACE:%.*]] = insertvalue %"{{.*}}iface" { ptr @"_llgo_itab${{.*}}", ptr undef }, ptr [[ITEM]], 1
 // CHECK-NEXT: call void @main.run(%"{{.*}}iface" [[ITEM_IFACE]])
 
-// run resolves Reset once, stores its code+receiver pair as the defer payload,
-// then invokes exactly that payload from cleanup under a recover frame.
+// run resolves Reset once, stores its code+receiver pair in a direct per-site
+// stack slot, then invokes exactly that payload from cleanup under a recover frame.
 // CHECK-LABEL: define void @main.run(%"{{.*}}iface" %0){{.*}} {
-// The Defer frame is hoisted to the entry block: the branchy method nil
-// check splits the flow before initDeferState runs, so hoistSlot is true.
+// CHECK: [[CALL_SLOT:%.*]] = alloca { { ptr, ptr } }, align 8
+// The Defer frame is hoisted to the entry block next to the per-site payload slot.
 // CHECK: [[FRAME:%.*]] = alloca %"{{.*}}Defer", align 8
 // CHECK: [[RESET_ITAB:%.*]] = extractvalue %"{{.*}}/runtime/internal/runtime.iface" %0, 0
 // CHECK: [[RESET_ITAB_NIL:%.*]] = icmp eq ptr [[RESET_ITAB]], null
@@ -53,22 +53,11 @@ func main() {
 // CHECK-NEXT: [[PREV_DEFER:%.*]] = load ptr, ptr [[DEFER_SLOT]]
 // CHECK: store ptr [[PREV_DEFER]], ptr {{%.*}}
 // CHECK: store ptr [[FRAME]], ptr [[DEFER_SLOT]]
-// CHECK: [[HEAD:%.*]] = getelementptr inbounds nuw %"{{.*}}Defer", ptr [[FRAME]], i32 0, i32 5
-// CHECK: [[HEAD_CANDIDATE:%.*]] = load ptr, ptr [[HEAD]]
-// CHECK-NEXT: icmp ne ptr [[HEAD_CANDIDATE]], null
 // CHECK: call void @"{{.*}}Rethrow"(ptr [[PREV_DEFER]])
-// CHECK: [[OLD_HEAD:%.*]] = load ptr, ptr [[HEAD]]
-// CHECK: [[NODE_PREV:%.*]] = getelementptr inbounds nuw { ptr, i64, { ptr, ptr } }, ptr [[NODE:%[0-9]+]], i32 0, i32 0
-// CHECK-NEXT: store ptr [[OLD_HEAD]], ptr [[NODE_PREV]]
-// CHECK: [[NODE_CALL:%.*]] = getelementptr inbounds nuw { ptr, i64, { ptr, ptr } }, ptr [[NODE]], i32 0, i32 2
-// CHECK-NEXT: store { ptr, ptr } [[RESET_CALL]], ptr [[NODE_CALL]]
-// CHECK-NEXT: store ptr [[NODE]], ptr [[HEAD]]
+// CHECK: [[NODE_CALL:%.*]] = getelementptr inbounds nuw { { ptr, ptr } }, ptr [[CALL_SLOT]], i32 0, i32 0
+// CHECK-NEXT: store volatile { ptr, ptr } [[RESET_CALL]], ptr [[NODE_CALL]]
 // CHECK: call void @"{{.*}}PrintString"(%"{{.*}}String" { ptr @{{[0-9]+}}, i64 4 })
-// CHECK: [[ACTIVE_NODE:%.*]] = load ptr, ptr [[HEAD]]
-// CHECK-NEXT: [[NODE_VALUE:%.*]] = load { ptr, i64, { ptr, ptr } }, ptr [[ACTIVE_NODE]]
-// CHECK: [[NEXT_NODE:%.*]] = extractvalue { ptr, i64, { ptr, ptr } } [[NODE_VALUE]], 0
-// CHECK-NEXT: store ptr [[NEXT_NODE]], ptr [[HEAD]]
-// CHECK-NEXT: [[DEFERRED_RESET:%.*]] = extractvalue { ptr, i64, { ptr, ptr } } [[NODE_VALUE]], 2
+// CHECK: [[DEFERRED_RESET:%.*]] = load volatile { ptr, ptr }, ptr %{{[0-9]+}}
 // CHECK-NOT: FreeDeferNode
 // CHECK-NEXT: [[DEFERRED_RESET_FN:%.*]] = extractvalue { ptr, ptr } [[DEFERRED_RESET]], 0
 // CHECK-NEXT: [[RESET_RECOVER:%.*]] = call %"{{.*}}recoverState" @"{{.*}}StartRecoverFrame"(ptr [[DEFERRED_RESET_FN]])

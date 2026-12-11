@@ -14,3 +14,13 @@ const FiberStackOverhead = runtimeabi.FiberStackOverhead
 // its lowering helpers in one function. Existing locals and later LLVM frame
 // layout remain independent; this is not a bound on the entire call stack.
 const MaxEscapeStackBytes uint64 = 64 * 1024
+
+// CallerStackBudget limits optional caller-owned temporaries to half an
+// explicitly configured goroutine stack. The rest is available for existing
+// locals, call frames and runtime code.
+func CallerStackBudget(stackSize uint64) uint64 {
+	if stackSize == 0 {
+		return MaxEscapeStackBytes
+	}
+	return min(MaxEscapeStackBytes, stackSize/2)
+}

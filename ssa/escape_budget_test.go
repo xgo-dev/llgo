@@ -7,9 +7,53 @@ import (
 	"testing"
 
 	llabi "github.com/xgo-dev/llgo/internal/abi"
+	"github.com/xgo-dev/llgo/runtime/abi"
 	"github.com/xgo-dev/llgo/ssa"
 	"github.com/xgo-dev/llgo/ssa/ssatest"
 )
+
+func TestSelectOrderStackBudget(t *testing.T) {
+	prog := ssatest.NewProgram(t, nil)
+	pkg := prog.NewPackage("budget", "budget")
+	const cases = abi.SelectInlineCases + 1
+	const budget = llabi.MaxEscapeStackBytes
+	for _, tc := range []struct {
+		name      string
+		n         int
+		elemBytes int64
+		remaining uint64
+		stack     uint64
+		want      string
+	}{
+		{"inline", abi.SelectInlineCases, 1, budget, 0, "TrySelect"},
+		{"caller", cases, 1, budget, 0, "SelectWithBuffer"},
+		{"onlyOrderFits", cases, 1, 2 * cases * prog.SizeOf(prog.Int()), 0, "TrySelect"},
+		{"largeValues", cases, int64(budget / abi.SelectInlineCases), budget, 0, "TrySelect"},
+		{"smallStack", cases, 2048, budget, 20 << 10, "TrySelect"},
+		{"smallStackFits", cases, 8, budget, 20 << 10, "SelectWithBuffer"},
+	} {
+		prog.SetPthreadStackSize(tc.stack)
+		fn := pkg.NewFunc(tc.name, ssa.NoArgsNoRet, ssa.GoDecl)
+		fn.SetEscapeStackBytes(budget - tc.remaining)
+		b := fn.MakeBody(1)
+		element := types.NewArray(types.Typ[types.Byte], tc.elemBytes)
+		ch := prog.Nil(prog.Type(types.NewChan(types.RecvOnly, element), ssa.GoDecl))
+		states := make([]*ssa.SelectState, tc.n)
+		for i := range states {
+			states[i] = &ssa.SelectState{Chan: ch}
+		}
+		b.Select(states, false)
+		if tc.name == "largeValues" && !fn.ReserveStringConcatTable(3) {
+			t.Error("failed select reservation consumed the remaining stack budget")
+		}
+		b.Return()
+		b.EndBuild()
+		ir := pkg.Module().NamedFunction(tc.name).String()
+		if !strings.Contains(ir, "runtime."+tc.want+"\"(") {
+			t.Errorf("%s: missing call to %s", tc.name, tc.want)
+		}
+	}
+}
 
 func TestDeferBudgetKeepsRegistrationOwnership(t *testing.T) {
 	prog := ssatest.NewProgram(t, nil)
@@ -20,8 +64,8 @@ func TestDeferBudgetKeepsRegistrationOwnership(t *testing.T) {
 	cb.Return()
 	cb.EndBuild()
 	fn := pkg.NewFunc("main", ssa.NoArgsNoRet, ssa.GoDecl)
-	node := prog.Struct(prog.VoidPtr(), prog.Uintptr(), prog.Int())
-	fn.SetEscapeStackBytes(llabi.MaxEscapeStackBytes - prog.SizeOf(prog.Defer()) - 3*prog.SizeOf(node))
+	slot := prog.Struct(prog.Int())
+	fn.SetEscapeStackBytes(llabi.MaxEscapeStackBytes - prog.SizeOf(prog.Defer()) - 3*prog.SizeOf(slot))
 	b := fn.MakeBody(1)
 	fn.SetRecover(fn.MakeBlock())
 	for i := 0; i < 5; i++ {

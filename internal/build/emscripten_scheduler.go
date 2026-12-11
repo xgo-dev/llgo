@@ -148,60 +148,103 @@ func linkStagedWasm(ctx *context, plan *mainLinkPlan, output, dir string, verbos
 		}
 	}
 
+	autoNoFS := ctx.buildConf != nil && ctx.buildConf.WasmFS == WasmFSAuto &&
+		ctx.crossCompile.WasmProvider == crosscompile.WasmProviderEmscripten &&
+		!slices.Contains(ctx.crossCompile.BuildTags, "llgo.wasm.workers")
+	forceNoFS := ctx.buildConf != nil && ctx.buildConf.WasmFS == WasmFSNone &&
+		ctx.crossCompile.WasmProvider == crosscompile.WasmProviderEmscripten
+
 	if len(plan.directWasmInputs) != 0 {
 		feature := "scheduler"
 		if plan.directWasmAllocator {
 			feature = "Go allocator"
 		}
+		reportDirect := func(probe *context) {
+			if ctx.shouldPrintCommands(verbose) {
+				fmt.Fprintf(os.Stderr, "llgo: omit Emscripten %s after link reachability check\n", feature)
+				if probe.omitEmscriptenFilesystem {
+					fmt.Fprintln(os.Stderr, "llgo: omit Emscripten virtual filesystem (-sFILESYSTEM=0)")
+				}
+			}
+		}
 		if !plan.directWasmAllocator && (plan.directWasmEmbindArchive != "" || plan.directWasmOmitBrowserHost) {
-			probe, probeDir, diag, err := tryDirectEmscriptenLink(ctx, plan, &local, output, dir, verbose, true)
+			tryNoFS := forceNoFS || (autoNoFS && plan.directWasmOmitBrowserHost)
+			probe, probeDir, diag, err := tryDirectEmscriptenLink(ctx, plan, &local, output, dir, verbose, true, tryNoFS)
 			if err != nil {
 				return ctx, dir, err
 			}
 			if probe != nil {
-				if ctx.shouldPrintCommands(verbose) {
-					fmt.Fprintf(os.Stderr, "llgo: omit Emscripten %s after link reachability check\n", feature)
-				}
+				reportDirect(probe)
 				return probe, probeDir, nil
 			}
-			// Retry a direct link only if adding the trimmed host back can
-			// provide an unresolved symbol.
-			if missingEmscriptenBrowserHost(diag) {
-				probe, probeDir, _, err := tryDirectEmscriptenLink(ctx, plan, &local, output, dir, verbose, false)
+			// If speculative -sFILESYSTEM=0 failed without requiring the scheduler,
+			// retry direct link keeping Module.FS (still trimming embind/wasm_fs.js).
+			if tryNoFS && !forceNoFS && !strings.Contains(diag, emscriptenSchedulerMarker) {
+				probe, probeDir, diag, err = tryDirectEmscriptenLink(ctx, plan, &local, output, dir, verbose, true, false)
 				if err != nil {
 					return ctx, dir, err
 				}
 				if probe != nil {
-					if ctx.shouldPrintCommands(verbose) {
-						fmt.Fprintf(os.Stderr, "llgo: omit Emscripten %s after link reachability check\n", feature)
-					}
+					reportDirect(probe)
+					return probe, probeDir, nil
+				}
+			}
+			// Retry a direct link only if adding the trimmed host back can
+			// provide an unresolved symbol.
+			if missingEmscriptenBrowserHost(diag) {
+				probe, probeDir, _, err := tryDirectEmscriptenLink(ctx, plan, &local, output, dir, verbose, false, forceNoFS)
+				if err != nil {
+					return ctx, dir, err
+				}
+				if probe != nil {
+					reportDirect(probe)
 					return probe, probeDir, nil
 				}
 			}
 		} else {
-			probe, probeDir, _, err := tryDirectEmscriptenLink(ctx, plan, &local, output, dir, verbose, false)
+			tryNoFS := forceNoFS || (autoNoFS && plan.directWasmAllocator)
+			probe, probeDir, diag, err := tryDirectEmscriptenLink(ctx, plan, &local, output, dir, verbose, false, tryNoFS)
 			if err != nil {
 				return ctx, dir, err
 			}
 			if probe != nil {
-				if ctx.shouldPrintCommands(verbose) {
-					fmt.Fprintf(os.Stderr, "llgo: omit Emscripten %s after link reachability check\n", feature)
-				}
+				reportDirect(probe)
 				return probe, probeDir, nil
+			}
+			if tryNoFS && !forceNoFS && !strings.Contains(diag, emscriptenSchedulerMarker) {
+				probe, probeDir, _, err = tryDirectEmscriptenLink(ctx, plan, &local, output, dir, verbose, false, false)
+				if err != nil {
+					return ctx, dir, err
+				}
+				if probe != nil {
+					reportDirect(probe)
+					return probe, probeDir, nil
+				}
 			}
 		}
 		if ctx.shouldPrintCommands(verbose) {
 			fmt.Fprintf(os.Stderr, "llgo: retain Emscripten %s after link reachability check\n", feature)
 		}
 	}
+	if autoNoFS && (ctx.omitEmscriptenBrowserHost || plan.emscriptenOmitBrowserHost) {
+		probe, probeDir, err := tryEmscriptenNoFilesystemLink(ctx, plan, &local, output, dir, verbose)
+		if err != nil {
+			return ctx, dir, err
+		}
+		if probe != nil {
+			if ctx.shouldPrintCommands(verbose) {
+				fmt.Fprintln(os.Stderr, "llgo: omit Emscripten virtual filesystem (-sFILESYSTEM=0)")
+			}
+			return probe, probeDir, nil
+		}
+		if ctx.shouldPrintCommands(verbose) {
+			fmt.Fprintln(os.Stderr, "llgo: retain Emscripten virtual filesystem after link reachability check")
+		}
+	}
 	return ctx, dir, executeMainLink(ctx, &local, verbose)
 }
 
-func tryDirectEmscriptenLink(ctx *context, plan, local *mainLinkPlan, output, dir string, verbose, trimHost bool) (*context, string, string, error) {
-	probeDir, err := os.MkdirTemp(dir, "direct-*")
-	if err != nil {
-		return nil, dir, "", err
-	}
+func tryDirectEmscriptenLink(ctx *context, plan, local *mainLinkPlan, output, dir string, verbose, trimHost, omitFS bool) (*context, string, string, error) {
 	probe := newLinkExecutionContext(ctx, plan)
 	// Direct Go startup can still suspend at a callback-based host write.
 	if !plan.directWasmAsyncStdout {
@@ -211,7 +254,6 @@ func tryDirectEmscriptenLink(ctx *context, plan, local *mainLinkPlan, output, di
 		configureEmscriptenLibcLink(probe)
 	}
 	attempt := *local
-	attempt.outputPath = filepath.Join(probeDir, filepath.Base(output))
 	attempt.linkInputs = plan.directWasmInputs
 	if trimHost {
 		if plan.directWasmEmbindArchive != "" {
@@ -226,6 +268,26 @@ func tryDirectEmscriptenLink(ctx *context, plan, local *mainLinkPlan, output, di
 			configureEmscriptenNoBrowserHostLink(probe)
 		}
 	}
+	if omitFS {
+		configureEmscriptenNoFilesystemLink(probe)
+	}
+	return tryEmscriptenStagedLink(ctx, probe, &attempt, output, dir, "direct-*", verbose)
+}
+
+func tryEmscriptenNoFilesystemLink(ctx *context, plan, local *mainLinkPlan, output, dir string, verbose bool) (*context, string, error) {
+	probe := newLinkExecutionContext(ctx, plan)
+	configureEmscriptenNoFilesystemLink(probe)
+	result, probeDir, _, err := tryEmscriptenStagedLink(ctx, probe, local, output, dir, "nofs-*", verbose)
+	return result, probeDir, err
+}
+
+func tryEmscriptenStagedLink(ctx, probe *context, plan *mainLinkPlan, output, dir, pattern string, verbose bool) (*context, string, string, error) {
+	probeDir, err := os.MkdirTemp(dir, pattern)
+	if err != nil {
+		return nil, dir, "", err
+	}
+	attempt := *plan
+	attempt.outputPath = filepath.Join(probeDir, filepath.Base(output))
 	probe.crossCompile.LDFLAGS = append(probe.crossCompile.LDFLAGS, "-sERROR_ON_UNDEFINED_SYMBOLS=1")
 	var diagnostics bytes.Buffer
 	probe.linkDiagnostics = &diagnostics

@@ -53,6 +53,19 @@ func chanAddressNotify(notified *uint32) {
 	sync.WakeUint32(notified)
 }
 
+func chanAddressWaitVal(addr *uint32, expected uint32) {
+	if atomic.Load(addr) != expected {
+		return
+	}
+	if err := sync.WaitUint32(addr, expected); err != 0 && atomic.Load(addr) == expected {
+		c.Usleep(100)
+	}
+}
+
+func chanAddressNotifyAll(addr *uint32) {
+	sync.WakeUint32All(addr)
+}
+
 func chanCondSleepIdle(s *chanSignal) {
 	s.cond.WaitInactive(&s.mutex)
 }

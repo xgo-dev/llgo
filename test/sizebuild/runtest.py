@@ -396,6 +396,48 @@ def emscripten_startup_probe(llgo, directory, env, target, runner, browser):
                     env, timeout=90)
         print(f"{target} Full LTO {fixture} omitted scheduler and browser FS host", flush=True)
 
+    nofs_artifact = startup_dir / "fmtprintf-nofs.mjs"
+    nofs_log = command([str(llgo), "build", f"-target={target}", "-Oz", "-lto=full", "-deadcodedrop",
+                        "-globaldce=false", "-debug-artifact=none", "-compiler-verbose", "-wasm-fs=auto",
+                        "-o", str(nofs_artifact), "./benchmark/binary_size/fmtprintf"], env)
+    for required in (
+        "llgo: omit unobserved Emscripten filesystem snapshot",
+        "llgo: omit Emscripten scheduler after link reachability check",
+        "llgo: omit Emscripten virtual filesystem (-sFILESYSTEM=0)",
+    ):
+        if required not in nofs_log:
+            raise RuntimeError(f"{target} fmtprintf -wasm-fs=auto: missing {required!r}\n{nofs_log}")
+    nofs_manifest = json.loads(nofs_artifact.with_suffix(".wasm-manifest.json").read_text(encoding="utf-8"))
+    if "-sFILESYSTEM=0" not in nofs_manifest["link_flags"] or nofs_manifest.get("filesystem") != "none":
+        raise RuntimeError(f"{target} fmtprintf -wasm-fs=auto: unexpected manifest {nofs_manifest}")
+    full_mjs_size = (startup_dir / "fmtprintf.mjs").stat().st_size
+    nofs_mjs_size = nofs_artifact.stat().st_size
+    if full_mjs_size - nofs_mjs_size < 20000:
+        raise RuntimeError(f"{target} fmtprintf -wasm-fs=auto: expected >20KB .mjs reduction ({full_mjs_size} -> {nofs_mjs_size})")
+    nofs_abi_script = (
+        'import assert from "node:assert/strict";\n'
+        'import { pathToFileURL } from "node:url";\n'
+        'const { default: init } = await import(pathToFileURL(process.argv[1]));\n'
+        'const m = await init({ noInitialRun: true });\n'
+        'assert.equal(m.FS, undefined, "Module.FS should be omitted under -wasm-fs=auto");\n'
+        'assert.equal(typeof m.cwrap, "function");\n'
+        'assert.equal(m.UTF8ToString(m.allocateUTF8("ok")), "ok");\n'
+    )
+    command([runner[0], "--input-type=module", "-e", nofs_abi_script, str(nofs_artifact)], env, timeout=90)
+    if command([*runner, str(nofs_artifact)], env, timeout=90).strip() != "Hello, world":
+        raise RuntimeError(f"{target} fmtprintf -wasm-fs=auto: output mismatch")
+    if browser:
+        command([runner[0], str(ROOT / "dev/test_wasm_browser.mjs"), str(nofs_artifact), "Hello, world"],
+                env, timeout=90)
+    rejected = subprocess.run([str(llgo), "build", f"-target={target}", "-Oz", "-lto=full", "-deadcodedrop",
+                               "-globaldce=false", "-debug-artifact=none", "-wasm-fs=none",
+                               "-o", str(startup_dir / "stdfiles-none.mjs"),
+                               "./internal/build/testdata/wasm-standard-files"],
+                              cwd=ROOT, env=env, capture_output=True, text=True, timeout=90)
+    if rejected.returncode == 0 or "syscall filesystem support is required" not in rejected.stderr:
+        raise RuntimeError(f"{target} wasm-standard-files -wasm-fs=none: expected rejection\n{rejected}")
+    print(f"{target} Full LTO -wasm-fs=auto/none omitted Module.FS ({full_mjs_size} -> {nofs_mjs_size} B .mjs) and rejected FS-dependent none", flush=True)
+
     nul_dir = startup_dir / "fmtprintf-nul"
     nul_dir.mkdir(exist_ok=True)
     (nul_dir / "go.mod").write_text("module emscripten.probe.nul\n\ngo 1.24\n", encoding="utf-8")

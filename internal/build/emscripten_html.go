@@ -23,9 +23,11 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"unicode"
 
 	"github.com/tdewolff/minify/v2/js"
 	"github.com/xgo-dev/llgo/internal/env"
+	"github.com/xgo-dev/llgo/internal/quoted"
 )
 
 const (
@@ -105,6 +107,126 @@ func configureEmscriptenLibcLink(ctx *context) {
 func configureEmscriptenNoBrowserHostLink(ctx *context) {
 	ctx.crossCompile.LDFLAGS = stripEmscriptenBrowserHostFlags(ctx.crossCompile.LDFLAGS)
 	ctx.omitEmscriptenBrowserHost = true
+}
+
+func configureEmscriptenNoFilesystemLink(ctx *context) {
+	ctx.crossCompile.LDFLAGS = stripEmscriptenFilesystemFlags(ctx.crossCompile.LDFLAGS)
+	ctx.omitEmscriptenBrowserHost = true
+	ctx.omitEmscriptenFilesystem = true
+}
+
+func stripEmscriptenFilesystemFlags(original []string) []string {
+	stripped := stripEmscriptenBrowserHostFlags(original)
+	flags := make([]string, 0, len(stripped)+1)
+	for _, flag := range stripped {
+		if strings.HasPrefix(flag, "-sFILESYSTEM=") {
+			continue
+		}
+		if updated, keep := stripEmscriptenFSRuntimeExport(flag); !keep {
+			continue
+		} else {
+			flag = updated
+		}
+		flags = append(flags, flag)
+	}
+	return append(flags, "-sFILESYSTEM=0")
+}
+
+func stripEmscriptenFSRuntimeExport(flag string) (string, bool) {
+	const prefix = "-sEXPORTED_RUNTIME_METHODS="
+	rest, ok := strings.CutPrefix(flag, prefix)
+	if !ok {
+		return flag, true
+	}
+	bracketed := strings.HasPrefix(rest, "[") && strings.HasSuffix(rest, "]")
+	inner := rest
+	if bracketed {
+		inner = rest[1 : len(rest)-1]
+	}
+	parts := strings.Split(inner, ",")
+	kept := make([]string, 0, len(parts))
+	for _, part := range parts {
+		trimmed := strings.TrimSpace(part)
+		unquoted := strings.Trim(trimmed, `"'`)
+		if unquoted == "" || unquoted == "FS" {
+			continue
+		}
+		kept = append(kept, trimmed)
+	}
+	if len(kept) == 0 {
+		return "", false
+	}
+	if bracketed {
+		return prefix + "[" + strings.Join(kept, ",") + "]", true
+	}
+	return prefix + strings.Join(kept, ","), true
+}
+
+// emcc appends EMCC_CFLAGS after the explicit arguments. Check both sources
+// before declaring that a link can omit its virtual filesystem.
+func checkEmscriptenNoFilesystemSettings(args []string, emccFlags string) error {
+	envArgs, err := quoted.SplitShell(emccFlags)
+	if err != nil {
+		return fmt.Errorf("invalid EMCC_CFLAGS for a link without the Emscripten filesystem: %w", err)
+	}
+	for _, source := range []struct {
+		name string
+		args []string
+	}{
+		{"linker arguments", args},
+		{"EMCC_CFLAGS", envArgs},
+	} {
+		for i := 0; i < len(source.args); i++ {
+			arg := source.args[i]
+			if strings.HasPrefix(arg, "@") {
+				return fmt.Errorf("cannot omit the Emscripten filesystem with a response file in %s", source.name)
+			}
+			if arg == "-s" && i+1 < len(source.args) {
+				next := source.args[i+1]
+				if !strings.HasPrefix(next, "-") && !strings.HasPrefix(next, "@") {
+					i++
+					arg += next
+				}
+			}
+			name, value, assigned := strings.Cut(arg, "=")
+			conflict := false
+			switch name {
+			case "-sFILESYSTEM", "-sFORCE_FILESYSTEM", "-sWASMFS", "-sNODERAWFS":
+				conflict = !assigned || strings.Trim(value, "\"'") != "0"
+			case "-sNO_FILESYSTEM", "-sNO_FORCE_FILESYSTEM", "-sNO_WASMFS", "-sNO_NODERAWFS":
+				// emcc interprets NO_X=0 as X=1.
+				conflict = assigned && strings.Trim(value, "\"'") != "1"
+			case "-sEXPORTED_RUNTIME_METHODS", "-sEXPORTED_RUNTIME_METHODS+":
+				methods := strings.FieldsFunc(value, func(r rune) bool {
+					return unicode.IsSpace(r) || strings.ContainsRune(`[],"'`, r)
+				})
+				conflict = strings.HasPrefix(value, "@") || slices.Contains(methods, "FS")
+			}
+			if conflict {
+				return fmt.Errorf("cannot omit the Emscripten filesystem with %s in %s", name, source.name)
+			}
+		}
+	}
+	return nil
+}
+
+func linkedPackagesImportSyscall(linkedOrder []*aPackage) bool {
+	for _, pkg := range linkedOrder {
+		if pkg != nil && pkg.Package != nil && pkg.Package.PkgPath == "syscall" {
+			return true
+		}
+	}
+	return false
+}
+
+func validateEmscriptenWasmFS(ctx *context, linkedOrder []*aPackage) error {
+	if ctx == nil || ctx.buildConf == nil || ctx.buildConf.WasmFS != WasmFSNone {
+		return nil
+	}
+	if ctx.emscriptenDirectMain || ctx.emscriptenOmitBrowserFS || !linkedPackagesImportSyscall(linkedOrder) {
+		return nil
+	}
+	return fmt.Errorf("-wasm-fs=none cannot omit the Emscripten virtual filesystem while Go package syscall filesystem support is required (use -wasm-fs=auto, or -Oz -lto=full -deadcodedrop for closed stdout-only executables)")
 }
 
 func stripEmscriptenBrowserHostFlags(original []string) []string {

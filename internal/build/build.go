@@ -68,6 +68,7 @@ import (
 	"github.com/xgo-dev/llgo/internal/packages"
 	"github.com/xgo-dev/llgo/internal/pclnmap"
 	"github.com/xgo-dev/llgo/internal/pclnpost"
+	"github.com/xgo-dev/llgo/internal/pgo"
 	"github.com/xgo-dev/llgo/internal/quoted"
 	"github.com/xgo-dev/llgo/internal/typepatch"
 	"github.com/xgo-dev/llgo/internal/wasmworkers"
@@ -163,6 +164,7 @@ type Config struct {
 	OptLevel                  optlevel.Level
 	WasmOpt                   WasmOptMode
 	WasmStrip                 WasmStripMode
+	WasmFS                    WasmFSMode
 	LTO                       lto.Mode
 	LTOPlugin                 lto.PassPlugin
 	BinPath                   string
@@ -193,12 +195,15 @@ type Config struct {
 	disableSizeSpecialization bool
 	ForceRebuild              bool // force rebuilding of packages that are already up-to-date
 	Tags                      string
-	SizeReport                bool   // print size report after successful build
-	SizeFormat                string // size report format: text,json (default text)
-	SizeLevel                 string // size aggregation level: full,module,package (default module)
-	CompilerHash              string // content hash for the running compiler (development builds only)
-	GoVersion                 string // Go language version accepted by the frontend (for example, "go1.22")
-	NoErrorColumn             bool   // omit source columns from frontend diagnostics
+	// PGOProfile is a pprof CPU profile used for hot-function inlining.
+	PGOProfile    string
+	PGO           *pgo.Profile
+	SizeReport    bool   // print size report after successful build
+	SizeFormat    string // size report format: text,json (default text)
+	SizeLevel     string // size aggregation level: full,module,package (default module)
+	CompilerHash  string // content hash for the running compiler (development builds only)
+	GoVersion     string // Go language version accepted by the frontend (for example, "go1.22")
+	NoErrorColumn bool   // omit source columns from frontend diagnostics
 
 	EscapeDiagnostics           int // -m count for explicitly selected packages
 	DependencyEscapeDiagnostics int // -m count for dependencies selected by all=
@@ -290,8 +295,9 @@ type Config struct {
 	coverageProfileInitialized bool
 
 	// Resolved once per invocation, independently of the Go version that built LLGo.
-	sourceGoVersion string
-	toolTags        []string
+	sourceGoVersion    string
+	sourceGoExperiment string
+	toolTags           []string
 	// Preserve inferred optimization levels when invocations are cloned.
 	// Only explicit -Oz requests the optional final optimizer.
 	optLevelDefaulted bool
@@ -632,6 +638,9 @@ func buildInvocation(inv Invocation, plan *initialBuildPlan) (result []Package, 
 	if err != nil {
 		return nil, err
 	}
+	if err := conf.loadPGOProfile(dir); err != nil {
+		return nil, err
+	}
 	// Keep child Go invocations (notably cmptest's baseline) on the same
 	// architecture level as the LLVM build. GOOS/GOARCH retain their existing
 	// per-command handling.
@@ -850,6 +859,7 @@ func buildInvocation(inv Invocation, plan *initialBuildPlan) (result []Package, 
 	emitDebugInfo := shouldEmitDebugInfo(conf, &export)
 	emitCodeView := shouldEmitCodeView(conf, &export)
 	frontendOptions := cl.Options{
+		PGO:                      conf.PGO,
 		DisableInlineBodyImports: conf.ltoMode() == lto.Full,
 		Debug:                    emitDebugInfo,
 		DebugSymbols:             emitDebugInfo,
@@ -940,8 +950,11 @@ func buildInvocation(inv Invocation, plan *initialBuildPlan) (result []Package, 
 	if conf.GoFlagsParsed {
 		cfg.Env = withEnv(cfg.Env, "GOFLAGS= ")
 	}
-	sourcePatchGOROOT, sourcePatchGoVersion := sourceGo.GOROOT, sourceGo.GOVERSION
+	sourcePatchGOROOT, sourceReleaseGoVersion := sourceGo.GOROOT, sourceGo.releaseVersion()
 	conf.GOEXPERIMENT = sourceGo.GOEXPERIMENT
+	if conf.sourceGoVersion == "" {
+		conf.sourceGoExperiment = sourceGo.originalExperiment
+	}
 	conf.sourceGoVersion = sourceGo.GOVERSION
 	conf.toolTags = slices.Clone(sourceGo.toolTags)
 	if slices.Contains(sourceGo.toolTags, "goexperiment.simd") && (conf.Goarch == "amd64" || conf.Goarch == "arm64" || conf.Goarch == "wasm") {
@@ -951,7 +964,7 @@ func buildInvocation(inv Invocation, plan *initialBuildPlan) (result []Package, 
 		})
 	}
 	cfg.Env = sourceGo.apply(cfg.Env)
-	cfg.Env = cgoMetadataEnvironment(cfg.Env, sourceGo.GOVERSION, export.Toolchain.TargetTriple)
+	cfg.Env = cgoMetadataEnvironment(cfg.Env, sourceReleaseGoVersion, export.Toolchain.TargetTriple)
 	if err := applyPackageLoadFlags(cfg, sourceGo.GOFLAGS); err != nil {
 		return nil, fmt.Errorf("parse Go package flags: %w", err)
 	}
@@ -997,7 +1010,7 @@ func buildInvocation(inv Invocation, plan *initialBuildPlan) (result []Package, 
 	conf.Overlay, llgoFiles, err = buildSourcePatchOverlayForGOROOT(conf.Overlay, env.LLGoRuntimeDir(), sourcePatchGOROOT, sourcePatchBuildContext{
 		goos:           conf.Goos,
 		goarch:         conf.Goarch,
-		goversion:      sourcePatchGoVersion,
+		goversion:      sourceReleaseGoVersion,
 		toolTags:       sourceGo.toolTags,
 		buildFlags:     cfg.BuildFlags,
 		targetTags:     sourceTargetTags,
@@ -1009,7 +1022,7 @@ func buildInvocation(inv Invocation, plan *initialBuildPlan) (result []Package, 
 	if err != nil {
 		return nil, err
 	}
-	conf.Overlay, err = runtimeSourceOverlay(conf.Overlay, env.LLGoRuntimeDir(), sourcePatchGOROOT, sourcePatchGoVersion)
+	conf.Overlay, err = runtimeSourceOverlay(conf.Overlay, env.LLGoRuntimeDir(), sourcePatchGOROOT, sourceReleaseGoVersion)
 	if err != nil {
 		return nil, err
 	}
@@ -1046,7 +1059,7 @@ func buildInvocation(inv Invocation, plan *initialBuildPlan) (result []Package, 
 		})
 	}
 
-	typeLoader := newFrontendTypeLoader(&context{conf: cfg, buildConf: conf, prog: prog, crossCompile: export, commands: commands, goVersion: sourcePatchGoVersion, mode: conf.Mode})
+	typeLoader := newFrontendTypeLoader(&context{conf: cfg, buildConf: conf, prog: prog, crossCompile: export, commands: commands, goVersion: sourceGo.GOVERSION, mode: conf.Mode})
 	if typeLoader != nil {
 		dedup.SetImportTypes(typeLoader.load)
 	}
@@ -1120,7 +1133,7 @@ func buildInvocation(inv Invocation, plan *initialBuildPlan) (result []Package, 
 	}
 	altCfg := runtimePackageConfig(cfg, env.LLGoRuntimeDir())
 	// The runtime submodule may otherwise select a different toolchain from its go.mod.
-	altCfg.Env = withResolvedGoToolchain(altCfg.Env, sourcePatchGoVersion)
+	altCfg.Env = withResolvedGoToolchain(altCfg.Env, sourceGo.resolvedToolchainVersion())
 	loadAltSpan := buildTrace.startCoordinator("load runtime packages", map[string]any{
 		"packages": slices.Clone(altPkgPaths),
 	})
@@ -1221,14 +1234,17 @@ func buildInvocation(inv Invocation, plan *initialBuildPlan) (result []Package, 
 		jsonCodecPackages:   jsonCodecPackages,
 		cTransformer:        cabi.NewTransformer(prog, export.LLVMTarget, export.TargetABI, true),
 		buildTrace:          buildTrace,
-		goVersion:           sourcePatchGoVersion,
+		goVersion:           sourceGo.GOVERSION,
 		defaultGODEBUG:      defaultGODEBUG,
+		nativeAsmObjects:    make(map[llgoFileHashKey]string),
+		plan9AsmSources:     &sync.Map{},
 	}
 	if formatSupport {
 		ctx.formatRuntime = dedup.Check(fmtspecialize.RuntimePath)
 	}
 	defer ctx.closePackageMetas()
 	defer ctx.closePackageArchiveBuffers()
+	defer ctx.cleanupNativeAsmObjects()
 	// Isolated backends use independent LLVM contexts. Keep Programs needed by
 	// whole-program consumers alive through deadcode analysis and strong ABI type
 	// override emission, then release them on every normal, error, or panic path.
@@ -1250,7 +1266,7 @@ func buildInvocation(inv Invocation, plan *initialBuildPlan) (result []Package, 
 	// default runtime globals must be registered before packages are built
 	// The generated program must report the GOROOT whose standard library is
 	// being compiled, which may differ from the toolchain used to build llgo.
-	addDefaultRuntimeGlobals(conf, sourcePatchGOROOT, sourcePatchGoVersion)
+	addDefaultRuntimeGlobals(conf, sourcePatchGOROOT, sourceGo.GOVERSION)
 	pkgs, pkgEntries, err := registerSSAPkgs(ctx, initial, verbose)
 	if err != nil {
 		return nil, err
@@ -1623,7 +1639,7 @@ func executeInitialPackageLink(ctx *context, link *initialPackageLink, verbose, 
 	linkCtx := newLinkExecutionContext(ctx, plan)
 	err := func() error {
 		defer linkSpan.done()
-		if needsWasmFinalization(link.conf) {
+		if needsWasmStagedLink(link.conf) {
 			return finalizeWasmArtifacts(linkCtx, plan, link.outFmts, verbose)
 		}
 		if err := executeMainLink(linkCtx, plan, verbose); err != nil {
@@ -1771,6 +1787,10 @@ func newLinkExecutionContext(ctx *context, plan *mainLinkPlan) *context {
 	}
 	if ctx.emscriptenDirectMain && plan.emscriptenUseLibcAllocator {
 		configureEmscriptenLibcLink(link)
+	}
+	if ctx.buildConf != nil && ctx.buildConf.WasmFS == WasmFSNone &&
+		ctx.crossCompile.WasmProvider == crosscompile.WasmProviderEmscripten {
+		configureEmscriptenNoFilesystemLink(link)
 	}
 	return link
 }
@@ -1928,6 +1948,7 @@ func configureWasmWorkers(conf *Config, export *crosscompile.Export) (wasmworker
 		export.LDFLAGS = append(export.LDFLAGS,
 			"--js-library", filepath.Join(env.LLGoROOT(), "runtime", "internal", "embind", "_wrap", "emval_js.js"),
 			"--js-library", filepath.Join(env.LLGoROOT(), "runtime", "internal", "clite", "emscripten", "_wrap", "stdout_js.js"),
+			"--js-library", filepath.Join(env.LLGoROOT(), "runtime", "internal", "clite", "emscripten", "_wrap", "random_js.js"),
 		)
 	}
 	// GoJS and Emscripten providers both currently use emcc+Asyncify. Bind
@@ -2161,6 +2182,7 @@ type context struct {
 	sizePruningRoots     []string
 
 	omitEmscriptenBrowserHost bool // runtime-free link excludes the Go filesystem bridge
+	omitEmscriptenFilesystem  bool // final link disables Emscripten's JS virtual filesystem (-sFILESYSTEM=0)
 	emscriptenAsyncStdout     bool // selected stdout writer supports callback-based host writes
 	emscriptenOmitBrowserFS   bool // proven-unobserved syscall/fs_js snapshot on Emscripten
 
@@ -2189,6 +2211,8 @@ type context struct {
 	llgoFilesCache    map[*packages.Package][]llgoFileInput
 	llgoFilesFrozen   bool
 	llgoFileHashCache map[llgoFileHashKey]string
+	nativeAsmObjects  map[llgoFileHashKey]string // build-scoped native objects, written by the coordinator
+	plan9AsmSources   *sync.Map                  // build-scoped preprocessed Plan 9 .s cache: plan9AsmSourceKey -> []byte
 
 	// plan9asm package policy parsed from env.
 	plan9asmOnce  sync.Once
@@ -2864,6 +2888,7 @@ type mainLinkPlan struct {
 	darwinHiddenGlobals  []string
 
 	emscriptenUseLibcAllocator bool
+	emscriptenOmitBrowserHost  bool
 	directWasmAllocator        bool
 	directWasmAsyncStdout      bool
 	directWasmEmbindArchive    string
@@ -2890,6 +2915,7 @@ type mainLinkPreparation struct {
 	darwinHiddenGlobals  []string
 
 	emscriptenUseLibcAllocator bool
+	emscriptenOmitBrowserHost  bool
 	emscriptenCollectorArchive string
 	emscriptenEmbindArchive    string
 	probeEmbeddedPrintfFloat   bool
@@ -3050,6 +3076,10 @@ func planMainLink(ctx *context, pkg *packages.Package, pkgs []*aPackage) (*mainL
 	darwinSymbols := planDarwinSizeSymbols(ctx, linkedOrder, linkArgs)
 	linkArgs = append(linkArgs, darwinSymbols.linkerArgs...)
 
+	if err := validateEmscriptenWasmFS(ctx, linkedOrder); err != nil {
+		return nil, err
+	}
+
 	return &mainLinkPreparation{
 		linkedOrder:          linkedOrder,
 		archiveInputs:        archiveInputs,
@@ -3059,6 +3089,8 @@ func planMainLink(ctx *context, pkg *packages.Package, pkgs []*aPackage) (*mainL
 		darwinHiddenGlobals:  darwinSymbols.hiddenGlobals,
 
 		emscriptenUseLibcAllocator: ctx.emscriptenDirectMain && !linkRuntime,
+		emscriptenOmitBrowserHost: (ctx.probeEmscriptenScheduler && ctx.emscriptenOmitBrowserFS) ||
+			(ctx.emscriptenDirectMain && !linkRuntime),
 		emscriptenCollectorArchive: collectorArchive,
 		emscriptenEmbindArchive:    embindArchive,
 		probeEmbeddedPrintfFloat:   probeEmbeddedPrintfFloat,
@@ -3184,6 +3216,7 @@ func buildMainLink(ctx *context, pkg *packages.Package, preparation *mainLinkPre
 		darwinHiddenGlobals:  preparation.darwinHiddenGlobals,
 
 		emscriptenUseLibcAllocator: preparation.emscriptenUseLibcAllocator,
+		emscriptenOmitBrowserHost:  preparation.emscriptenOmitBrowserHost,
 		directWasmAllocator:        directWasmAllocator,
 		directWasmEmbindArchive:    preparation.emscriptenEmbindArchive,
 		directWasmAsyncStdout:      ctx.emscriptenAsyncStdout,
@@ -3208,6 +3241,9 @@ func executeMainLink(ctx *context, plan *mainLinkPlan, verbose bool) error {
 	}
 	defer cleanupWasmLinkOutput(linkOutput, driverOut)
 	configureEmscriptenESMHost(ctx, driverOut)
+	if ctx.omitEmscriptenFilesystem && ctx.linkDiagnostics == nil && ctx.shouldPrintCommands(verbose) {
+		fmt.Fprintln(os.Stderr, "llgo: omit Emscripten virtual filesystem (-sFILESYSTEM=0)")
+	}
 	linked := false
 	if plan.embeddedStartupEntry != "" {
 		linked, err = linkCompactEmbeddedEntry(ctx, plan, linkOutput, verbose)
@@ -3344,7 +3380,13 @@ func packageCExportDeclarations(pkg llssa.Package) []cExport {
 			continue
 		}
 		var sig *types.Signature
-		if fn := pkg.FuncOf(goName); fn != nil {
+		fn := pkg.FuncOf(goName)
+		if fn == nil {
+			// Runtime-owned/direct exports retain the same compiler export
+			// mapping but register their actual entry under the C name.
+			fn = pkg.FuncOf(cName)
+		}
+		if fn != nil {
 			sig, _ = fn.RawType().(*types.Signature)
 		}
 		exports = append(exports, cExport{goName: goName, cName: cName, sig: sig})
@@ -3568,6 +3610,15 @@ func linkObjFiles(ctx *context, app string, objFiles, linkArgs []string, verbose
 
 	buildArgs = append(buildArgs, defaultWASIHeapArgs(ctx, cmd, buildArgs)...)
 	cmd.Verbose = printCmds
+	if ctx.omitEmscriptenFilesystem {
+		emccFlags := ctx.commands.lookup("EMCC_CFLAGS")
+		if ctx.commands.environ == nil {
+			emccFlags = os.Getenv("EMCC_CFLAGS")
+		}
+		if err := checkEmscriptenNoFilesystemSettings(cmd.LinkArguments(buildArgs...), emccFlags); err != nil {
+			return err
+		}
+	}
 	if err := linkWithOptionalClosure(ctx, cmd, linkOutput, buildArgs); err != nil {
 		if len(ltoObjectArgs) != 0 {
 			_ = os.RemoveAll(filepath.Dir(ltoObjectArgs[len(ltoObjectArgs)-1]))
@@ -4328,7 +4379,7 @@ func printCompletedPackage(conf *Config, pkg *aPackage) {
 func exportObject(ctx *context, pkgPath string, exportFile string, pkg llssa.Package) (string, error) {
 	prepareWasmGCGlobals(pkg.Module(), pkg.Prog.GCRootsEnabled(), pkgPath+"/"+filepath.Base(exportFile), ctx.buildConf.goGlobalDCEEnabled())
 	applySizeOptimizationAttributes(pkg.Module(), ctx.buildConf.OptLevel)
-	applyWASILTOFeatures(ctx, pkg.Module())
+	applyWASIFeatures(ctx, pkg.Module())
 	applyEmscriptenEHFeature(ctx, pkg.Module())
 	if useInMemoryNativeCodegen(ctx) {
 		return exportObjectInMemory(ctx, pkgPath, exportFile, pkg)
@@ -4338,7 +4389,7 @@ func exportObject(ctx *context, pkgPath string, exportFile string, pkg llssa.Pac
 
 func exportPackageObject(ctx *context, pkgPath string, exportFile string, pkg llssa.Package) (string, packageArchiveBuffer, error) {
 	prepareWasmGCGlobals(pkg.Module(), pkg.Prog.GCRootsEnabled(), pkgPath+"/"+filepath.Base(exportFile), ctx.buildConf.goGlobalDCEEnabled())
-	applyWASILTOFeatures(ctx, pkg.Module())
+	applyWASIFeatures(ctx, pkg.Module())
 	applyEmscriptenEHFeature(ctx, pkg.Module())
 	if !useInMemoryNativeCodegen(ctx) {
 		path, err := exportObjectWithClang(ctx, pkgPath, exportFile, []byte(pkg.String()))
@@ -4361,10 +4412,12 @@ func exportPackageObject(ctx *context, pkgPath string, exportFile string, pkg ll
 	return "", packageArchiveBuffer{name: name, buffer: buf}, nil
 }
 
-// LTO backend defaults do not merge into existing target-features attributes.
-// Fill the WASI profile requirements without replacing features such as SIMD.
-func applyWASILTOFeatures(ctx *context, mod gllvm.Module) {
-	if !ctx.buildConf.ltoEnabled() || ctx.crossCompile.WasmProfile != crosscompile.WasmProfileW32 {
+// LLVM 23 requires the native SjLj feature on every calling function, including
+// definitions without existing target-features. Backend defaults also do not
+// merge into existing attributes. Carry the WASI profile in every codegen mode
+// without replacing unrelated capabilities such as SIMD.
+func applyWASIFeatures(ctx *context, mod gllvm.Module) {
+	if ctx.crossCompile.WasmProfile != crosscompile.WasmProfileW32 {
 		return
 	}
 	// Match the WASI compiler/backend flags in internal/crosscompile/crosscompile.go.
@@ -4374,9 +4427,9 @@ func applyWASILTOFeatures(ctx *context, mod gllvm.Module) {
 		if fn.IsDeclaration() {
 			continue
 		}
+		merged := slices.Clone(requiredFeatures)
 		for _, existing := range fn.GetFunctionAttributes() {
 			if existing.IsString() && existing.GetStringKind() == "target-features" {
-				merged := slices.Clone(requiredFeatures)
 				for _, feature := range strings.Split(existing.GetStringValue(), ",") {
 					// The mandatory profile features supersede both positive
 					// and negative copies; retain unrelated per-function ones.
@@ -4384,12 +4437,12 @@ func applyWASILTOFeatures(ctx *context, mod gllvm.Module) {
 						merged = append(merged, feature)
 					}
 				}
-				slices.Sort(merged)
-				features := strings.Join(slices.Compact(merged), ",")
-				fn.AddFunctionAttr(mod.Context().CreateStringAttribute("target-features", features))
 				break
 			}
 		}
+		slices.Sort(merged)
+		features := strings.Join(slices.Compact(merged), ",")
+		fn.AddFunctionAttr(mod.Context().CreateStringAttribute("target-features", features))
 	}
 }
 
@@ -5233,9 +5286,8 @@ func effectiveOptLevel(conf *Config) optlevel.Level {
 
 // applySizeOptimizationAttributes records the per-function size policy that
 // LLVM preserves in bitcode and consumes during both ordinary and LTO
-// optimization/code generation. The PassBuilder's Os/Oz pipeline selection is
-// not sufficient by itself: unlike Clang's frontend, it does not add these
-// attributes to existing IR.
+// optimization/code generation. LLVM 23 uses the O2 pipeline for both Os and
+// Oz, with these attributes carrying the size policy.
 func applySizeOptimizationAttributes(mod gllvm.Module, level optlevel.Level) {
 	if level != optlevel.Os && level != optlevel.Oz {
 		return
@@ -5260,11 +5312,11 @@ func applySizeOptimizationAttributes(mod gllvm.Module, level optlevel.Level) {
 func llvmPassPipeline(level optlevel.Level, ltoMode lto.Mode) string {
 	switch ltoMode {
 	case lto.Full:
-		return "lto-pre-link<" + level.Name() + ">"
+		return "lto-pre-link<" + level.PipelineName() + ">"
 	case lto.Thin:
-		return "thinlto-pre-link<" + level.Name() + ">"
+		return "thinlto-pre-link<" + level.PipelineName() + ">"
 	default:
-		return "default<" + level.Name() + ">"
+		return "default<" + level.PipelineName() + ">"
 	}
 }
 
@@ -5345,6 +5397,14 @@ func llgoPkgFileInputs(ctx *context, pkg *packages.Package) ([]llgoFileInput, er
 			}
 		}
 	}
+	if err := validateExplicitAssemblyOwners(inputs); err != nil {
+		return nil, err
+	}
+	native, err := cgoAssemblyInputs(ctx, pkg, inputs)
+	if err != nil {
+		return nil, fmt.Errorf("package %s assembly inputs: %w", pkg.PkgPath, err)
+	}
+	inputs = append(inputs, native...)
 	ctx.llgoFilesCache[pkg] = inputs
 	return inputs, nil
 }
@@ -5382,9 +5442,10 @@ func clFile(ctx *context, args []string, cFile, expFile, pkgPath string, verbose
 	baseName := expFile + filepath.Base(cFile)
 	args = llgoFileCompilerArgs(ctx, args, cFile)
 
-	// If GenLL is enabled, first emit .ll for debugging, then compile to .o
+	// Native assembly emits an object without generating an empty LLVM IR file.
 	printCmds := ctx.shouldPrintCommands(verbose)
-	if ctx.buildConf.GenLL {
+	isAsm := llgoFileIsAssembly(ctx, args, cFile)
+	if ctx.buildConf.GenLL && !isAsm {
 		llFile, err := genLLGoFileOutput(cFile, ".ll")
 		if err != nil {
 			return "", fmt.Errorf("create temporary LLVM IR output for %s: %w", cFile, err)
@@ -5407,6 +5468,23 @@ func clFile(ctx *context, args []string, cFile, expFile, pkgPath string, verbose
 			return "", fmt.Errorf("set LLVM IR permissions for %s: %w", cFile, err)
 		}
 	}
+	// Reuse the native assembly object already compiled during cache
+	// fingerprinting in this build instead of invoking clang a second time.
+	if isAsm && ctx.nativeAsmObjects != nil {
+		cacheKey := llgoFileHashKey{
+			path:         cFile,
+			compilerArgs: strings.Join(args, "\x00"),
+		}
+		if cachedObj, ok := ctx.nativeAsmObjects[cacheKey]; ok {
+			objFile, err := reuseCompiledObject(cFile, cachedObj)
+			if err == nil {
+				if printCmds {
+					fmt.Fprintf(os.Stderr, "# reusing %s for assembly %s in pkg: %s\n", cachedObj, cFile, pkgPath)
+				}
+				return objFile, nil
+			}
+		}
+	}
 
 	// Always compile to .o for linking
 	objFile, err := genLLGoFileOutput(cFile, ".o")
@@ -5426,9 +5504,38 @@ func clFile(ctx *context, args []string, cFile, expFile, pkgPath string, verbose
 	return objFile, nil
 }
 
+func reuseCompiledObject(source, cachedObj string) (string, error) {
+	if info, err := os.Stat(cachedObj); err != nil || !info.Mode().IsRegular() || info.Size() == 0 {
+		return "", fmt.Errorf("cached object unavailable: %v", err)
+	}
+	objFile, err := genLLGoFileOutput(source, ".o")
+	if err != nil {
+		return "", err
+	}
+	// Create a package-owned temp path so per-package cleanup can remove it
+	// without invalidating the build-scoped cached object for other packages.
+	if err := os.Remove(objFile); err == nil {
+		if linkErr := os.Link(cachedObj, objFile); linkErr == nil {
+			return objFile, nil
+		}
+	}
+	if err := copyFileAtomic(cachedObj, objFile); err != nil {
+		_ = os.Remove(objFile)
+		return "", err
+	}
+	return objFile, nil
+}
+
+func (c *context) cleanupNativeAsmObjects() {
+	for key, path := range c.nativeAsmObjects {
+		_ = os.Remove(path)
+		delete(c.nativeAsmObjects, key)
+	}
+}
+
 // llgoFileCompilerArgs returns the source-specific arguments shared by the
-// fingerprint preprocessor pass and the object compilation pass. Keeping this
-// in one place prevents cache keys from drifting away from compilation.
+// fingerprint and object compilation passes so native assembly reuse keys
+// match the flags that produced the object.
 func llgoFileCompilerArgs(ctx *context, args []string, source string) []string {
 	// A configured C++ driver must not change the source language or mangle C
 	// symbols. Put these defaults before explicit flags so cgo can override
@@ -5442,7 +5549,16 @@ func llgoFileCompilerArgs(ctx *context, args []string, source string) []string {
 	case ".m":
 		defaults = []string{"-x", "objective-c"}
 	}
-	return slices.Concat(defaults, args, debugInfoCompilerArgs(ctx.buildConf, &ctx.crossCompile))
+	args = slices.Concat(defaults, args, debugInfoCompilerArgs(ctx.buildConf, &ctx.crossCompile))
+	if ctx.crossCompile.Toolchain.ABI == crosscompile.PlatformABIMsvc && llgoFileIsAssembly(ctx, args, source) {
+		// LLVM 23 can stamp MSVC assembly objects with the current time.
+		// Keep the cached object deterministic unless incremental linking was requested.
+		effective := ctx.compilerForSource(source).CompileArguments(args...)
+		if !slices.Contains(effective, "-mincremental-linker-compatible") {
+			args = append(args, "-mno-incremental-linker-compatible")
+		}
+	}
+	return args
 }
 
 func removeFiles(files []string) {

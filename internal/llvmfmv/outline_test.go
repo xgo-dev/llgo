@@ -70,12 +70,12 @@ out: ret void
 	caller := m.NamedFunction("caller")
 	// At baseline the generic intrinsic remains available for scalar lowering.
 	queries := map[llvm.Value]uint64{m.NamedFunction("q"): bit}
-	abi.outlineBody(caller, "v1", queries, 0)
+	abi.outlineBody(caller, "v1", queries, 0, false)
 	if !strings.Contains(caller.String(), "call <64 x i8> @llvm.experimental.vector.compress") || strings.Contains(caller.String(), "alloca") {
 		t.Fatal(caller.String())
 	}
 	enableWidth(caller, 512)
-	abi.outlineBody(caller, "v1", map[llvm.Value]uint64{m.NamedFunction("q"): bit}, 0)
+	abi.outlineBody(caller, "v1", map[llvm.Value]uint64{m.NamedFunction("q"): bit}, 0, false)
 	if err := llvm.VerifyModule(m, llvm.ReturnStatusAction); err != nil {
 		t.Fatal(err, m.String())
 	}
@@ -112,7 +112,7 @@ out: ret void
 	abi := newWideABI(m)
 	defer abi.data.Dispose()
 	caller := m.NamedFunction("caller")
-	abi.outlineBody(caller, "v1", map[llvm.Value]uint64{m.NamedFunction("q"): predicateBits[X86Query("FMA")]}, 0)
+	abi.outlineBody(caller, "v1", map[llvm.Value]uint64{m.NamedFunction("q"): predicateBits[X86Query("FMA")]}, 0, false)
 	if err := llvm.VerifyModule(m, llvm.ReturnStatusAction); err != nil {
 		t.Fatal(err, m.String())
 	}
@@ -125,26 +125,26 @@ out: ret void
 func TestOutlineExpandLoadKeepsPointerAlignment(t *testing.T) {
 	m := parseModule(t, `target triple = "x86_64-unknown-linux-gnu"
 declare i1 @q()
-declare <64 x i8> @llvm.masked.expandload.v64i8(ptr,<64 x i1>,<64 x i8>)
+declare <64 x i8> @llvm.masked.expandload.v64i8.p0(ptr,<64 x i1>,<64 x i8>)
 define void @caller(ptr %p, ptr %out, i64 %bits) "target-features"="+avx512f" {
 entry:
  %g=call i1 @q()
  br i1 %g,label %yes,label %outblk
 yes:
  %mask=bitcast i64 %bits to <64 x i1>
- %r=call <64 x i8> @llvm.masked.expandload.v64i8(ptr align 4 %p,<64 x i1> %mask,<64 x i8> zeroinitializer)
+ %r=call <64 x i8> @llvm.masked.expandload.v64i8.p0(ptr align 4 %p,<64 x i1> %mask,<64 x i8> zeroinitializer)
  store <64 x i8> %r,ptr %out
  br label %outblk
 outblk: ret void
 }`)
 	a := newWideABI(m)
 	defer a.data.Dispose()
-	a.outlineBody(m.NamedFunction("caller"), "v1", map[llvm.Value]uint64{m.NamedFunction("q"): predicateBits[X86Query("AVX512VBMI2")]}, 0)
+	a.outlineBody(m.NamedFunction("caller"), "v1", map[llvm.Value]uint64{m.NamedFunction("q"): predicateBits[X86Query("AVX512VBMI2")]}, 0, false)
 	if err := llvm.VerifyModule(m, llvm.ReturnStatusAction); err != nil {
 		t.Fatal(err, m.String())
 	}
 	leaf := m.NamedFunction("caller" + symbolPrefix + "call")
-	if leaf.IsNil() || !strings.Contains(leaf.String(), "@llvm.masked.expandload.v64i8(ptr align 4") || !strings.Contains(leaf.String(), "<64 x i8> zeroinitializer") {
+	if leaf.IsNil() || !strings.Contains(leaf.String(), "@llvm.masked.expandload.v64i8.p0(ptr align 4") || !strings.Contains(leaf.String(), "<64 x i8> zeroinitializer") {
 		t.Fatal(m.String())
 	}
 }
@@ -172,7 +172,7 @@ out: ret void
 	caller := m.NamedFunction("caller")
 	bb := llvm.NextBasicBlock(caller.FirstBasicBlock())
 	call := llvm.NextInstruction(bb.FirstInstruction())
-	a.outlineIntrinsic(call, predicateBits[X86Query("AVX512")])
+	a.outlineOperation(call, predicateBits[X86Query("AVX512")], "v1")
 	if err := llvm.VerifyModule(m, llvm.ReturnStatusAction); err != nil {
 		t.Fatal(err, m.String())
 	}
@@ -256,8 +256,8 @@ define <4 x float> @caller(<4 x float> %x) {
 	first := m.NamedFunction("caller").FirstBasicBlock().FirstInstruction()
 	second := llvm.NextInstruction(first)
 	req := predicateBits[X86Query("FMA")]
-	a.outlineIntrinsic(first, req)
-	a.outlineIntrinsic(second, req)
+	a.outlineOperation(first, req, "v1")
+	a.outlineOperation(second, req, "v1")
 	if err := llvm.VerifyModule(m, llvm.ReturnStatusAction); err != nil {
 		t.Fatal(err, m.String())
 	}

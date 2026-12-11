@@ -43,6 +43,10 @@ func TestMain(m *testing.M) {
 		runGoConfigHelper(mode)
 		os.Exit(0)
 	}
+	if mode := os.Getenv("LLGO_TEST_FAKE_CC_HELPER"); mode != "" {
+		runFakeCCHelper(mode)
+		os.Exit(0)
+	}
 	if os.Getenv("LLGO_TEST_NODE_HELPER") == "1" && strings.TrimSuffix(strings.ToLower(filepath.Base(os.Args[0])), ".exe") == "node" {
 		os.Exit(0)
 	}
@@ -178,6 +182,20 @@ func TestMain(m *testing.M) {
 			os.Exit(8)
 		}
 		if mode == "require-embind" {
+			mode = "write-wasm"
+		}
+		if mode == "require-fs" && slices.Contains(os.Args, "-sFILESYSTEM=0") {
+			fmt.Fprintln(os.Stderr, "undefined symbol: __syscall_openat")
+			os.Exit(8)
+		}
+		if mode == "require-fs" {
+			mode = "write-wasm"
+		}
+		if mode == "reject-direct-only" && slices.Contains(os.Args, "direct.o") {
+			fmt.Fprintln(os.Stderr, "undefined symbol:", emscriptenSchedulerMarker)
+			os.Exit(8)
+		}
+		if mode == "reject-direct-only" {
 			mode = "write-wasm"
 		}
 		if mode == "reject-direct-wasm" && slices.Contains(os.Args, "-sERROR_ON_UNDEFINED_SYMBOLS=1") {
@@ -918,6 +936,9 @@ func TestWithResolvedGoToolchain(t *testing.T) {
 	}{
 		{"replace existing", []string{"PATH=/bin", "GOTOOLCHAIN=auto"}, "go1.25.0", []string{"PATH=/bin", "GOTOOLCHAIN=go1.25.0"}},
 		{"append missing", []string{"PATH=/bin"}, "go1.25.0", []string{"PATH=/bin", "GOTOOLCHAIN=go1.25.0"}},
+		{"preserve local language version", []string{"GOTOOLCHAIN=local"}, "go1.27", []string{"GOTOOLCHAIN=local"}},
+		{"initial pre-1.21 release", nil, "go1.20", []string{"GOTOOLCHAIN=go1.20"}},
+		{"release candidate", nil, "go1.27rc1", []string{"GOTOOLCHAIN=go1.27rc1"}},
 		{"preserve development version", []string{"PATH=/bin"}, "devel go1.26-deadbeef", []string{"PATH=/bin"}},
 		{"preserve empty version", []string{"PATH=/bin"}, "", []string{"PATH=/bin"}},
 	}

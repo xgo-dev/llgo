@@ -29,6 +29,7 @@ import (
 	"strings"
 
 	"github.com/xgo-dev/llgo/cl"
+	"github.com/xgo-dev/llgo/internal/abi"
 	"github.com/xgo-dev/llgo/internal/env"
 	"github.com/xgo-dev/llgo/internal/goescape"
 	"github.com/xgo-dev/llgo/internal/meta"
@@ -150,6 +151,9 @@ func (c *context) collectCommonInputs(m *manifestBuilder) {
 	// This decision changes cached LLVM call-site attributes, including when
 	// driven by environment or external-linker flags used only at final link.
 	m.common.DispatchInlineBudget = c.dispatchInlineBudgetEnabled()
+	if c.buildConf.PGO != nil {
+		m.common.PGOProfileHash = c.buildConf.PGO.Digest()
+	}
 	m.common.EscapeAnalysisVersion = goescape.Version
 	if c.buildConf.Tags != "" {
 		m.common.BuildTags = strings.Split(c.buildConf.Tags, ",")
@@ -275,10 +279,11 @@ func (c *context) collectPackageInputs(m *manifestBuilder, pkg *aPackage) error 
 		m.pkg.DeadInits = append(m.pkg.DeadInits, c.frontendOptions.UnusedGlobalInits.CacheKeys(c.progSSA.Package(pkg.AltPkg.Types))...)
 		slices.Sort(m.pkg.DeadInits)
 	}
-	if p.PkgPath == llssa.PkgRuntime {
-		// Only the runtime embeds this setting; goroutine callers have a
-		// configuration-independent ABI. Match SetPthreadStackSize in Build.
-		m.pkg.PthreadStackSize = max(0, c.buildConf.PthreadStackSize)
+	// The runtime embeds the exact size. Other packages depend on it only
+	// when a small configured stack limits their optional temporaries.
+	stackSize := max(0, c.buildConf.PthreadStackSize)
+	if p.PkgPath == llssa.PkgRuntime || abi.CallerStackBudget(uint64(stackSize)) < abi.MaxEscapeStackBytes {
+		m.pkg.PthreadStackSize = stackSize
 	}
 
 	// Go source files
@@ -323,6 +328,13 @@ func (c *context) collectPackageInputs(m *manifestBuilder, pkg *aPackage) error 
 		}
 		m.pkg.OtherFiles = otherList
 	}
+	if c.mode != ModeGen {
+		asmInputs, err := digestPackagePlan9Asm(c, pkg, sfiles)
+		if err != nil {
+			return fmt.Errorf("digest Plan 9 assembly: %w", err)
+		}
+		m.pkg.Plan9AsmFiles = asmInputs
+	}
 
 	// ModeGen returns the in-memory Go LLVM module before C/C++/assembly
 	// LLGoFiles are compiled or archived, so it must not require the target
@@ -345,6 +357,20 @@ func (c *context) collectPackageInputs(m *manifestBuilder, pkg *aPackage) error 
 			return fmt.Errorf("digest LLGoFiles: %w", err)
 		}
 		m.pkg.LLGoFiles = llgoFiles
+	}
+
+	if !cgoDisabled(c.commands) {
+		usesCgo, err := c.packageUsesOriginalCgo(pkg)
+		if err != nil {
+			return fmt.Errorf("inspect cgo inputs: %w", err)
+		}
+		if usesCgo {
+			for _, cgoVar := range cgoFlagNames {
+				if v := c.commands.lookup(cgoVar); v != "" {
+					m.pkg.CgoEnvFlags = m.pkg.CgoEnvFlags.Add(cgoVar, v)
+				}
+			}
+		}
 	}
 
 	// Rewrite vars

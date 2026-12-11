@@ -127,7 +127,7 @@ func TestUnsafeString(t *testing.T) {
 	b.Return()
 }
 
-func TestTooManyConditionalDefers(t *testing.T) {
+func TestConditionalDeferBitOverflowFallsBackToList(t *testing.T) {
 	wd, err := os.Getwd()
 	if err != nil {
 		t.Fatal(err)
@@ -135,31 +135,58 @@ func TestTooManyConditionalDefers(t *testing.T) {
 	os.Chdir("../../runtime")
 	defer os.Chdir(wd)
 
-	prog := NewProgram(nil)
-	prog.SetRuntime(func() *types.Package {
-		fset := token.NewFileSet()
-		imp := packages.NewImporter(fset)
-		pkg, _ := imp.Import(PkgRuntime)
-		return pkg
-	})
+	for _, tc := range []struct {
+		name   string
+		target *Target
+		count  int
+	}{
+		{name: "host", target: nil, count: 66},
+		{name: "wasm32", target: &Target{GOOS: "wasip1", GOARCH: "wasm"}, count: 34},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			prog := NewProgram(tc.target)
+			prog.SetRuntime(func() *types.Package {
+				fset := token.NewFileSet()
+				imp := packages.NewImporter(fset)
+				pkg, _ := imp.Import(PkgRuntime)
+				return pkg
+			})
 
-	pkg := prog.NewPackage("foo", "foo")
-	target := pkg.NewFunc("f", NoArgsNoRet, GoDecl)
-	fn := pkg.NewFunc("main", NoArgsNoRet, GoDecl)
-	fn.SetRecover(fn.MakeBlock())
-	b := fn.MakeBody(1)
+			pkg := prog.NewPackage("foo", "foo")
+			targetFn := pkg.NewFunc("f", NoArgsNoRet, GoDecl)
+			tb := targetFn.MakeBody(1)
+			tb.Return()
+			tb.EndBuild()
 
-	defer func() {
-		if r := recover(); r == nil {
-			t.Fatal("expected panic: too many conditional defers")
-		} else if r != "too many conditional defers" {
-			t.Fatalf("unexpected panic: %v", r)
-		}
-	}()
+			fn := pkg.NewFunc("main", NoArgsNoRet, GoDecl)
+			b := fn.MakeBody(2)
+			rec := fn.MakeBlock()
+			fn.SetRecover(rec)
+			b.SetBlock(rec)
+			b.Return()
+			b.SetBlock(fn.Block(0))
+			b.Jump(fn.Block(1))
+			b.SetBlock(fn.Block(1))
 
-	b.Return()
-	for i := 0; i < 65; i++ {
-		b.Defer(DeferInCond, target.Expr, Builder.Call)
+			for i := 0; i < tc.count; i++ {
+				b.Defer(DeferInCond, targetFn.Expr, Builder.Call)
+			}
+			b.RunDefers()
+			b.Return()
+			b.EndBuild()
+
+			if err := llvm.VerifyModule(pkg.Module(), llvm.ReturnStatusAction); err != nil {
+				t.Fatalf("VerifyModule failed: %v", err)
+			}
+			ir := pkg.Module().String()
+			nodeType := fmt.Sprintf("{ ptr, i%d }", prog.PointerSize()*8)
+			if !strings.Contains(ir, "load volatile "+nodeType) {
+				t.Fatal("expected overflow conditional defers to drain stack-backed list nodes")
+			}
+			if strings.Contains(ir, "FreeDeferNode") {
+				t.Fatal("overflow nodes within the stack budget should not be freed")
+			}
+		})
 	}
 }
 

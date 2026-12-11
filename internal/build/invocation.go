@@ -98,8 +98,15 @@ func withEnv(environ []string, values ...string) []string {
 	return append(ret, values...)
 }
 
+// Only pin official toolchain names. go/version ignores vendor suffixes,
+// and since Go 1.21 a language version alone cannot name a toolchain.
+func standardToolchainVersion(v string) bool {
+	return strings.HasPrefix(v, "go1.") && !strings.Contains(v, "-") && version.IsValid(v) &&
+		(version.Compare(v, "go1.21") < 0 || version.Lang(v) != v)
+}
+
 func withResolvedGoToolchain(environ []string, goversion string) []string {
-	if !version.IsValid(goversion) {
+	if !standardToolchainVersion(goversion) {
 		return environ
 	}
 	return withEnv(environ, "GOTOOLCHAIN="+goversion)

@@ -69,11 +69,12 @@ type g struct {
 }
 
 // m represents the host execution resource running Go code. Platform-specific
-// scheduler state is confined to mOS so it does not leak into the common core.
+// scheduler state lives in mOS. Hosted schedulers share the per-M RNG state.
 type m struct {
 	curg         *g
 	p            *p
 	id           int64
+	randomState  uint64
 	os           mOS
 	allocCache   mediumAllocCache
 	touchedLocal bool

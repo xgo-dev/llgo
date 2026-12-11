@@ -9,8 +9,9 @@
 #include <unistd.h>
 
 int llgo_bind_channel_address_wait(void);
-int llgo_channel_address_wait(uint32_t *notified);
+int llgo_channel_address_wait(uint32_t *notified, uint32_t expected);
 int llgo_channel_address_wake(uint32_t *notified);
+int llgo_channel_address_wake_all(uint32_t *notified);
 
 // Target only the armed test thread's next wait, an ordinary channel waiter.
 // Select waiters have additional lifetime protection through channel cleanup.
@@ -29,6 +30,59 @@ static _Atomic int address_woken;
 static void fail(const char *message) {
     fprintf(stderr, "%s\n", message);
     _Exit(90);
+}
+
+/* Separate process and probe for two independent signals sharing a real done
+ * bucket. Emulate the wait/wake boundary with a condvar so the test can count
+ * arrivals before releasing either notifier. */
+static pthread_mutex_t collision_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t collision_cond = PTHREAD_COND_INITIALIZER;
+static _Atomic int collision_active;
+static uint32_t *collision_signal[2];
+static uint32_t *collision_bucket;
+static int collision_initial[2], collision_waking[2], collision_release[2];
+static unsigned collision_parks[2], collision_broadcasts;
+static _Thread_local int collision_waiter;
+
+void llgo_lifetime_collision_start(uint32_t *a, uint32_t *b, uint32_t *bucket) {
+    collision_signal[0] = a;
+    collision_signal[1] = b;
+    collision_bucket = bucket;
+    atomic_store(&collision_active, 1);
+}
+
+void llgo_lifetime_collision_await(int index, unsigned parks) {
+    pthread_mutex_lock(&collision_mu);
+    while (!collision_initial[index] || collision_parks[index] < parks) {
+        pthread_cond_wait(&collision_cond, &collision_mu);
+    }
+    pthread_mutex_unlock(&collision_mu);
+}
+
+void llgo_lifetime_collision_release(int index) {
+    pthread_mutex_lock(&collision_mu);
+    collision_release[index] = 1;
+    pthread_cond_broadcast(&collision_cond);
+    pthread_mutex_unlock(&collision_mu);
+}
+
+void llgo_lifetime_collision_check(void) {
+    pthread_mutex_lock(&collision_mu);
+    if (collision_broadcasts != 2 || collision_parks[0] != 1 || collision_parks[1] != 2) {
+        fail("did not observe both completion broadcasts and both bucket waiters");
+    }
+    pthread_mutex_unlock(&collision_mu);
+}
+
+int llgo_lifetime_address_wake_all(uint32_t *notified) {
+    if (!atomic_load(&collision_active) || notified != collision_bucket) {
+        return llgo_channel_address_wake_all(notified);
+    }
+    pthread_mutex_lock(&collision_mu);
+    collision_broadcasts++;
+    pthread_cond_broadcast(&collision_cond);
+    pthread_mutex_unlock(&collision_mu);
+    return 0;
 }
 
 void llgo_lifetime_arm(void) {
@@ -115,9 +169,33 @@ int llgo_lifetime_cond_signal(pthread_cond_t *cond) {
     return result;
 }
 
-int llgo_lifetime_address_wait(uint32_t *notified) {
+int llgo_lifetime_address_wait(uint32_t *notified, uint32_t expected) {
+    if (atomic_load(&collision_active)) {
+        if (notified == collision_signal[0] || notified == collision_signal[1]) {
+            int index = (notified == collision_signal[1]);
+            collision_waiter = index + 1;
+            pthread_mutex_lock(&collision_mu);
+            collision_initial[index] = 1;
+            pthread_cond_broadcast(&collision_cond);
+            while (!collision_waking[index]) {
+                pthread_cond_wait(&collision_cond, &collision_mu);
+            }
+            pthread_mutex_unlock(&collision_mu);
+            return 0;
+        }
+        if (collision_waiter != 0 && notified == collision_bucket) {
+            pthread_mutex_lock(&collision_mu);
+            collision_parks[collision_waiter - 1]++;
+            pthread_cond_broadcast(&collision_cond);
+            while (__atomic_load_n(notified, __ATOMIC_ACQUIRE) == expected) {
+                pthread_cond_wait(&collision_cond, &collision_mu);
+            }
+            pthread_mutex_unlock(&collision_mu);
+            return 0;
+        }
+    }
     if (!armed) {
-        return llgo_channel_address_wait(notified);
+        return llgo_channel_address_wait(notified, expected);
     }
     // Exercise the retry logic before the armed waiter reaches its test park.
     static const int transient[] = {EINTR, ENOMEM, EFAULT};
@@ -136,6 +214,22 @@ int llgo_lifetime_address_wait(uint32_t *notified) {
 }
 
 int llgo_lifetime_address_wake(uint32_t *notified) {
+    if (atomic_load(&collision_active)) {
+        if (notified == collision_bucket) {
+            fail("completion bucket used a single wake instead of a broadcast");
+        }
+        if (notified == collision_signal[0] || notified == collision_signal[1]) {
+            int index = (notified == collision_signal[1]);
+            pthread_mutex_lock(&collision_mu);
+            collision_waking[index] = 1;
+            pthread_cond_broadcast(&collision_cond);
+            while (!collision_release[index]) {
+                pthread_cond_wait(&collision_cond, &collision_mu);
+            }
+            pthread_mutex_unlock(&collision_mu);
+            return 0;
+        }
+    }
     if (!atomic_load(&waiting) || notified != target_address) {
         return llgo_channel_address_wake(notified);
     }
@@ -143,8 +237,7 @@ int llgo_lifetime_address_wake(uint32_t *notified) {
         resume_notification();
         atomic_store(&signaling, 0);
     } else {
-        // Lock-free 4-state address path (sigWaking -> sigDone): release the
-        // waiter from wait_on_address while wake is still active and verify
+        // Release the waiter from wait_on_address while wake is active and verify
         // that parkFast blocks in waitFastDone until after wake returns.
         atomic_store(&signaling, 1);
         atomic_store(&resume_wait, 1);

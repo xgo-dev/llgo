@@ -88,7 +88,10 @@ func Address(b *dep.Box) *uint64 { return b.Address() }
 				if level == optlevel.O0 {
 					return
 				}
-				runModulePasses(t, prog, mod, "default<"+level.String()+">")
+				if level == optlevel.Os {
+					addTestOptSizeAttr(mod)
+				}
+				runModulePasses(t, prog, mod, "default<"+level.PipelineName()+">")
 				for _, name := range []string{"Add", "Value", "Read"} {
 					if ir := mustNamedFunction(t, mod, "example.com/root."+name).String(); strings.Contains(ir, "call ") {
 						t.Fatalf("method call survived optimization:\n%s", ir)
@@ -100,6 +103,15 @@ func Address(b *dep.Box) *uint64 { return b.Address() }
 				}
 				buf.Dispose()
 			})
+		}
+	}
+}
+
+func addTestOptSizeAttr(mod llvm.Module) {
+	optSize := mod.Context().CreateEnumAttribute(llvm.AttributeKindID("optsize"), 0)
+	for fn := mod.FirstFunction(); !fn.IsNil(); fn = llvm.NextFunction(fn) {
+		if !fn.IsDeclaration() {
+			fn.AddFunctionAttr(optSize)
 		}
 	}
 }
@@ -125,7 +137,7 @@ type Outer struct { T }
 		named := pkg.Type(typeName).Type().(*types.Named)
 		for method := range named.Methods() {
 			fn := pkg.Prog.FuncValue(method)
-			if got, want := facts.cost(fn) <= inlineBodyBudget, fn.Name() == "Small"; got != want {
+			if got, want := facts.cost(fn) <= inlineBodyBudget, fn.Name() == "Small" || fn.Name() == "Loop"; got != want {
 				t.Errorf("%s eligible = %v, want %v", fn, got, want)
 			}
 		}
@@ -351,5 +363,33 @@ func TestCrossPackageInlinePatchedMethodGuards(t *testing.T) {
 				t.Fatalf("imported = %v, want %v", got, test.wantImport)
 			}
 		})
+	}
+}
+
+func TestCrossPackageInlinePatchedSIMDBudget(t *testing.T) {
+	arch, alt := buildCallerFrameSSAProgram(t, "simd/archsimd", `package archsimd
+type v128 struct { _ [0]func() }
+type Float32x4 struct { tag v128; vals [4]float32 }
+func (x Float32x4) Len() int { return 4 }
+`, abi.PatchPathPrefix+"simd/archsimd", `package archsimd
+type v128 struct { _ [0]func() }
+type Float32x4 struct { tag v128; vals [4]float32 }
+func (x Float32x4) Len() int { return len(x.vals) + int(x.vals[0]) }
+`)
+	patch := Patch{Alt: alt, Types: typepatch.Clone(alt.Pkg)}
+	typepatch.Merge(patch.Types, arch.Pkg, nil, false)
+	prog := newLLSSAProgForTarget(t, &llssa.Target{GOOS: "linux", GOARCH: "amd64", OptLevel: optlevel.O2})
+	defer prog.Dispose()
+	root := prog.NewPackage("root", "example.com/root")
+	defer root.Module().Dispose()
+	ctx := &context{prog: prog, pkg: root, goProg: arch.Prog, inlineFacts: newInlineFacts(),
+		patches: Patches{arch.Pkg.Path(): patch},
+		loaded:  map[*types.Package]*pkgInfo{arch.Pkg: {kind: PkgNormal}, alt.Pkg: {kind: PkgNormal}},
+	}
+	orig := arch.Prog.LookupMethod(arch.Type("Float32x4").Type(), arch.Pkg, "Len")
+	replacement := alt.Prog.LookupMethod(alt.Type("Float32x4").Type(), alt.Pkg, "Len")
+	ctx.importInlineBody(orig)
+	if ctx.inlineImports[replacement] == 0 || ctx.inlineCost == 0 {
+		t.Fatalf("patched Len should import with a charge to the ordinary budget, got depth=%d cost=%d", ctx.inlineImports[replacement], ctx.inlineCost)
 	}
 }
