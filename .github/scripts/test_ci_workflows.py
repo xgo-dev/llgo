@@ -114,6 +114,19 @@ class WorkflowContractTests(unittest.TestCase):
         self.assertNotIn('$GITHUB_ENV', install['run'])
         self.assertNotIn('$GITHUB_PATH', install['run'])
 
+    def test_staged_profile_libraries_match_pixi_lock(self):
+        lock = yaml.safe_load((WORKFLOWS.parents[1] / "dev/pixi.lock").read_text())
+        script = (WORKFLOWS.parent / "unix/stage-profile-runtimes.sh").read_text()
+        packages = {p["conda"]: p["sha256"] for p in lock["packages"] if "conda" in p}
+        inputs = lock["environments"]["default"]["packages"]
+        args = script.replace("\\\n", "").split()
+        for platform, target in (("osx-arm64", "darwin/arm64"), ("linux-64", "linux/amd64")):
+            url, = (p["conda"] for p in inputs[platform]
+                    if "compiler-rt23_" in p.get("conda", ""))
+            package = Path(url).stem
+            index = args.index(target)
+            self.assertEqual(args[index + 1:index + 3], [package, packages[url]])
+
     def test_unix_archives_and_system_packages_bundle_pinned_esp(self):
         root = WORKFLOWS.parents[1]
         config = yaml.safe_load((root / '.goreleaser.yaml').read_text())

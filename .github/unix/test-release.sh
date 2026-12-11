@@ -14,6 +14,9 @@ test -d "$clang/lib/clang/23/include"
 case "$(uname -sm)" in
     'Darwin arm64'|'Linux x86_64')
         test -s "$clang/third-party-licenses/COMPILER-RT-LICENSE.txt"
+        if grep -Fxq 'payload_version=23.1.6_20261118.3' "$clang/LLGO-LLVM-MANIFEST.txt"; then
+            test -s "$clang/LICENSE-compiler-rt-profile.txt"
+        fi
         bash "$(dirname "${BASH_SOURCE[0]}")/test-llvm-pgo.sh" "$clang/bin"
         ;;
 esac
