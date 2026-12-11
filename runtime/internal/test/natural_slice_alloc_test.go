@@ -64,6 +64,33 @@ func TestNaturalMakeSlice(t *testing.T) {
 	}
 }
 
+func TestMakeSliceRoundedForCopy(t *testing.T) {
+	for _, tc := range []struct{ length, size, srcLen int }{
+		{0, 1, 5}, {17, 1, 0}, {17, 1, 8}, {17, 1, 17}, {17, 1, 32},
+		{11, 3, 4}, {262145, 1, 7},
+	} {
+		result := rt.MakeSliceRoundedForCopy(tc.length, tc.size, tc.srcLen)
+		header := *(*[]byte)(unsafe.Pointer(&result))
+		if len(header) != tc.length || cap(header) < tc.length || (header == nil) != (tc.length == 0) {
+			t.Fatalf("case %+v: len=%d cap=%d nil=%v", tc, len(header), cap(header), header == nil)
+		}
+		bytes := unsafe.Slice(unsafe.SliceData(header), cap(header)*tc.size)
+		copied := tc.srcLen
+		if copied > tc.length {
+			copied = tc.length
+		}
+		prefix := copied * tc.size
+		for i := range bytes[:prefix] {
+			bytes[i] = 0xa5
+		}
+		for i := prefix; i < len(bytes); i++ {
+			if bytes[i] != 0 {
+				t.Fatalf("case %+v: byte %d in uncopied capacity = %#x", tc, i, bytes[i])
+			}
+		}
+	}
+}
+
 var naturalMakeSliceBenchmarkSink rt.Slice
 
 func BenchmarkNaturalMakeSlice(b *testing.B) {

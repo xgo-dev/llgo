@@ -275,6 +275,26 @@ func MakeSliceRounded(length, etSize int, hasPointers bool) Slice {
 	return Slice{data, length, cap}
 }
 
+// MakeSliceRoundedForCopy is MakeSliceRounded for a pointer-free slice whose
+// first use is copy(dst, src). The caller must overwrite min(length, srcLen)
+// elements before exposing dst. Everything else reachable by reslicing is zero.
+func MakeSliceRoundedForCopy(length, etSize, srcLen int) Slice {
+	mem := makeSliceMemory(length, length, etSize)
+	if length == 0 {
+		return Slice{}
+	}
+	data := allocAtomicStorage(mem)
+	capacity := expandSliceCap(data, length, mem, uintptr(etSize), false)
+	if srcLen > length {
+		srcLen = length
+	}
+	if srcLen < capacity {
+		start := uintptr(srcLen) * uintptr(etSize)
+		zeroAtomicSliceTail(unsafe.Add(data, start), uintptr(capacity-srcLen)*uintptr(etSize), mem)
+	}
+	return Slice{data, length, capacity}
+}
+
 func MakeSliceAligned(len, cap, etSize, etAlign int, hasPointers bool) Slice {
 	return Slice{allocZTyped(makeSliceMemory(len, cap, etSize), uintptr(etAlign), hasPointers), len, cap}
 }
