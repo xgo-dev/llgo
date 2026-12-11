@@ -21,7 +21,7 @@ func TestSIMDX86GuardedCarrylessMultiply(t *testing.T) {
 		reg       string
 		intrinsic string
 	}{
-		{2, "AVX", "%ymm", "llvm.x86.pclmulqdq.256"},
+		{2, "AVX", "%xmm", "llvm.x86.pclmulqdq"},
 		{4, "AVX2", "%ymm", "llvm.x86.pclmulqdq.256"},
 		{8, "AVX512", "%zmm", "llvm.x86.pclmulqdq.512"},
 	}
@@ -101,37 +101,72 @@ func main() {}
 			if baseline != "v4" {
 				assertDirectSIMDCall(t, combined, "simd/archsimd.X86Features.AVX512")
 			}
-			type product struct{ name, intrinsic, reg string }
-			products := make(map[product][]uint64)
+			if baseline == "v1" {
+				mixed := mod.NamedFunction("main.mixed" + suffix)
+				assertDirectSIMDCall(t, mixed, "simd/archsimd.X86Features.AVX2")
+				both := mod.NamedFunction("main.mixed.__llgo_fmv_guard_avx2_avx512vpclmulqdq")
+				if both.IsNil() {
+					t.Fatal("missing mixed AVX2 and VPCLMULQDQ implementation")
+				}
+				body := both.String()
+				if strings.Contains(body, "simd/archsimd.X86Features.AVX2") || !strings.Contains(body, "add <8 x i32>") {
+					t.Fatalf("combined fast path did not specialize AVX2 addition:\n%s", body)
+				}
+			}
 			for _, w := range widths {
 				fast := fmt.Sprintf("main.guarded%d%s", w.lanes, suffix)
 				assertCarrylessSelectors(t, mod.NamedFunction(fast), w.intrinsic, 0, 1, 16, 17)
-				name := "main.mixed" + suffix
-				if baseline == "v1" {
-					name = assertMixedCarrylessOutline(t, mod, mod.NamedFunction(w.intrinsic), w.lanes)
-				}
-				p := product{name, w.intrinsic, w.reg}
-				products[p] = append(products[p], 1)
 			}
-			for p, selectors := range products {
-				assertCarrylessSelectors(t, mod.NamedFunction(p.name), p.intrinsic, selectors...)
+			var mixedFast []string
+			for fn := mod.FirstFunction(); !fn.IsNil(); fn = llvm.NextFunction(fn) {
+				if !strings.HasPrefix(fn.Name(), "main.mixed.__llgo_fmv_guard_") {
+					continue
+				}
+				if strings.HasSuffix(fn.Name(), "_avx512vpclmulqdq") {
+					mixedFast = append(mixedFast, fn.Name())
+					for _, w := range widths {
+						assertCarrylessSelectors(t, fn, w.intrinsic, 1)
+					}
+					continue
+				}
+				assertDirectSIMDCall(t, fn, "simd/archsimd.X86Features.AVX512VPCLMULQDQ")
+				// Wide calls may pass the source method to a register ABI adapter.
+				body := fn.String()
+				for _, w := range widths {
+					method := fmt.Sprintf(`@"simd/archsimd.Uint64x%d.CarrylessMultiplyOddEven"`, w.lanes)
+					if !strings.Contains(body, method) {
+						t.Errorf("%s lost the portable call to %s", fn.Name(), method)
+					}
+				}
+			}
+			if len(mixedFast) == 0 {
+				t.Fatal("missing mixed VPCLMULQDQ implementation")
+			}
+			// The fallback must still execute the source operations when the Go
+			// query is true but the independent PCLMULQDQ capability is disabled.
+			base := mod.NamedFunction("main.guarded2.__llgo_fmv_guard_base")
+			assertDirectSIMDCall(t, base, "simd/archsimd.X86Features.AVX512VPCLMULQDQ")
+			for _, selection := range []string{"Even", "Odd", "OddEven", "EvenOdd"} {
+				name := "simd/archsimd.Uint64x2.CarrylessMultiply" + selection
+				assertDirectSIMDCall(t, base, name)
+				assertDirectSIMDCall(t, mod.NamedFunction(name), "llvm.clmul.i128")
 			}
 			simdCodegenVariants(t, []string{"O0", "O2"}, pkgs, func(t *testing.T, m llvm.Module, asm string) {
-				for p, selectors := range products {
-					assertCarrylessInstructions(t, asm, p.name, p.reg, len(selectors))
-				}
 				for _, w := range widths {
 					fast := fmt.Sprintf("main.guarded%d%s", w.lanes, suffix)
 					assertCarrylessInstructions(t, asm, fast, w.reg, 4)
+					for _, name := range mixedFast {
+						assertCarrylessInstructions(t, asm, name, w.reg, 1)
+					}
 					if w.lanes == 2 && target.goos == "linux" && baseline == "v1" {
-						assertCarrylessVEX256(t, m, pkgs[0].LPkg.Prog.TargetMachine(), fast)
+						assertCarrylessVEX128(t, m, pkgs[0].LPkg.Prog.TargetMachine(), fast)
 					}
 				}
 				// Neither width-only source guards nor width-only copies of the strong
 				// guard authorize polynomial instructions.
 				for fn := m.FirstFunction(); !fn.IsNil(); fn = llvm.NextFunction(fn) {
 					name := fn.Name()
-					guarded := strings.HasPrefix(name, "main.guarded") && !strings.HasSuffix(name, suffix)
+					guarded := (strings.HasPrefix(name, "main.guarded") || strings.HasPrefix(name, "main.mixed")) && !strings.HasSuffix(name, "_avx512vpclmulqdq")
 					if fn.IsDeclaration() || !(guarded || strings.HasPrefix(name, "main.widthOnly")) {
 						continue
 					}
@@ -184,9 +219,9 @@ func assertCarrylessInstructions(t *testing.T, asm, name, reg string, want int) 
 	}
 }
 
-// A YMM operand rules out VEX.128. For a baseline without AVX512VL, also
-// verify the encoding is VEX.256: EVEX.256 would require VL.
-func assertCarrylessVEX256(t *testing.T, mod llvm.Module, tm llvm.TargetMachine, name string) {
+// The fast path checks PCLMULQDQ and can use VEX.128. EVEX.128 would
+// additionally require AVX512VL, which the Go feature query does not guarantee.
+func assertCarrylessVEX128(t *testing.T, mod llvm.Module, tm llvm.TargetMachine, name string) {
 	t.Helper()
 	const section = ".text.clmul128"
 	mod.NamedFunction(name).SetSection(section)
@@ -209,58 +244,12 @@ func assertCarrylessVEX256(t *testing.T, mod llvm.Module, tm llvm.TargetMachine,
 	}
 	var count int
 	for i := 0; i+4 <= len(code); i++ {
-		// 3-byte VEX prefix, 0F3A opcode map, L=1 (256 bits), 66 prefix, opcode 44.
-		if code[i] == 0xc4 && code[i+1]&0x1f == 3 && code[i+2]&7 == 5 && code[i+3] == 0x44 {
+		// 3-byte VEX prefix, 0F3A opcode map, L=0 (128 bits), 66 prefix, opcode 44.
+		if code[i] == 0xc4 && code[i+1]&0x1f == 3 && code[i+2]&7 == 1 && code[i+3] == 0x44 {
 			count++
 		}
 	}
 	if count != 4 {
-		t.Errorf("%s: got %d VEX.256 polynomial multiplies, want 4:\n%x", name, count, code)
+		t.Errorf("%s: got %d VEX.128 polynomial multiplies, want 4:\n%x", name, count, code)
 	}
-}
-
-func assertMixedCarrylessOutline(t *testing.T, mod llvm.Module, intrinsic llvm.Value, lanes int) string {
-	t.Helper()
-	if intrinsic.IsNil() {
-		t.Fatalf("missing %d-bit VPCLMULQDQ intrinsic", lanes*64)
-	}
-	var product string
-	for use := intrinsic.FirstUse(); !use.IsNil(); use = use.NextUse() {
-		fn := use.User().InstructionParent().Parent()
-		ft := fn.GlobalValueType()
-		if ft.ReturnType().TypeKind() == llvm.VectorTypeKind && ft.ReturnType().VectorSize() == lanes {
-			if params := ft.ParamTypes(); len(params) != 2 || params[0] != ft.ReturnType() || params[1] != ft.ReturnType() {
-				t.Fatalf("%s does not transport both operands as vectors: %s", fn.Name(), ft.String())
-			}
-			product = fn.Name()
-			break
-		}
-	}
-	if product == "" {
-		t.Fatalf("missing outlined %d-bit VPCLMULQDQ for mixed families", lanes*64)
-	}
-	// The same five function versions serve every operation. Only versions
-	// with a large enough register file can call a leaf of the given width.
-	versionLanes := map[string]int{"base": 2, "ymm": 4, "avx2": 4, "zmm": 8, "zmm_avx2": 8}
-	var versions int
-	for body := mod.FirstFunction(); !body.IsNil(); body = llvm.NextFunction(body) {
-		profile, ok := strings.CutPrefix(body.Name(), "main.mixed.__llgo_fmv_guard_")
-		if !ok {
-			continue
-		}
-		versions++
-		available, ok := versionLanes[profile]
-		switch {
-		case !ok:
-			t.Errorf("unexpected whole-function profile %s", profile)
-		case available >= lanes:
-			assertDirectSIMDCall(t, body, product)
-		case strings.Contains(body.String(), product):
-			t.Errorf("%s calls a %d-bit hardware leaf", body.Name(), lanes*64)
-		}
-	}
-	if versions != len(versionLanes) {
-		t.Fatalf("found %d mixed-function versions, want %d", versions, len(versionLanes))
-	}
-	return product
 }

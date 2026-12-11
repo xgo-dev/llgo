@@ -50,8 +50,8 @@ func TestPlan9AsmABI0Objects(t *testing.T) {
 		Fset: fset, Syntax: []*ast.File{file},
 	}
 	clangVersion, err := abi0FixtureCommand(t, 10*time.Second, "clang", "--version").CombinedOutput()
-	if err != nil || !strings.Contains(string(clangVersion), "clang version 22.") {
-		t.Fatalf("LLVM 22 clang is required: %v\n%s", err, clangVersion)
+	if err != nil || !strings.Contains(string(clangVersion), "clang version 23.") {
+		t.Fatalf("LLVM 23 clang is required: %v\n%s", err, clangVersion)
 	}
 	for _, target := range []struct{ goos, triple string }{
 		{"linux", "x86_64-unknown-linux-gnu"},
@@ -80,7 +80,7 @@ func TestPlan9AsmABI0Objects(t *testing.T) {
 			}
 			cmd = abi0FixtureCommand(t, time.Minute, "clang", "--target="+target.triple, "-Wno-override-module", "-c", llPath, "-o", filepath.Join(outDir, "wrappers.o"))
 			if output, err := cmd.CombinedOutput(); err != nil {
-				t.Fatalf("LLVM 22 assembly object: %v\n%s", err, output)
+				t.Fatalf("LLVM 23 assembly object: %v\n%s", err, output)
 			}
 		})
 	}

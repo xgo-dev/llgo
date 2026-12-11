@@ -100,8 +100,8 @@ func nativeAddressFixturePackageAtPath(t *testing.T, files map[string]string, pa
 // address while the actual Go global is supplied by the assembly member.
 func TestPlan9AsmAddressOnlyNativeEntryObjects(t *testing.T) {
 	version, err := abi0FixtureCommand(t, 10*time.Second, "clang", "--version").CombinedOutput()
-	if err != nil || !strings.Contains(string(version), "clang version 22.") {
-		t.Fatalf("LLVM22 clang is required: %v\n%s", err, version)
+	if err != nil || !strings.Contains(string(version), "clang version 23.") {
+		t.Fatalf("LLVM 23 clang is required: %v\n%s", err, version)
 	}
 	for _, target := range []struct {
 		goos, arch, triple string

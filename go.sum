@@ -32,8 +32,8 @@ github.com/tdewolff/parse/v2 v2.8.16 h1:bLk5svUOQRkW/Y2SJ+DeENSIkZBcTIkq+Atyv5D8
 github.com/tdewolff/parse/v2 v2.8.16/go.mod h1:XdsoSFThlVIRIajAuqz1evNY7bagZS8LBOPA3aVopwQ=
 github.com/tdewolff/test v1.0.12 h1:7F21DqIajswxuche0geHdrUZRCWE4oko4b7bcmkkrxk=
 github.com/tdewolff/test v1.0.12/go.mod h1:XPuWBzvdUzhCuxWO1ojpXsyzsA5bFoS3tO/Q3kFuTG8=
-github.com/xgo-dev/llvm v0.10.4 h1:sXBuxr6xvDnqQjwOW//0NJWpeJQ5ukL7JzVHkAOBNmA=
-github.com/xgo-dev/llvm v0.10.4/go.mod h1:42vav2/cI5BAIcL543DZSMO9do8/aCK2z7JERH+AE+M=
+github.com/xgo-dev/llvm v0.11.0 h1:+CpMqDitTWyi1Xa4wk/08oYMgv0S4fiXbc2C5X1pAtA=
+github.com/xgo-dev/llvm v0.11.0/go.mod h1:42vav2/cI5BAIcL543DZSMO9do8/aCK2z7JERH+AE+M=
 github.com/xgo-dev/plan9asm v0.7.0 h1:z9jIjgiX48siJrwnBW0Wu18cNHcfzOI+ymGkKguDJ84=
 github.com/xgo-dev/plan9asm v0.7.0/go.mod h1:aKdiujwhWTH4+I2QWMh7X+8XL3/8i1Iz/ntB2bsFPbc=
 github.com/xgo-dev/tools v0.51.1 h1:cocBch2ttDeBEzUJFJmZncSzgwQdLMv6YJQxRC5jPVw=

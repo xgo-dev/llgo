@@ -29,6 +29,10 @@ func llgoArchSIMDFeatures() uint64 {
 	if X86.HasAVX512VPOPCNTDQ {
 		features |= 1 << 15
 	}
+	// A VEX.128 carryless multiply needs PCLMULQDQ independently of the Go query.
+	if X86.HasPCLMULQDQ {
+		features |= 1 << 20
+	}
 	if X86.HasAVX512VPCLMULQDQ {
 		features |= 1 << 14
 	}
