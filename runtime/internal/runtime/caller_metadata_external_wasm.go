@@ -33,7 +33,9 @@ func sameCallerLocationMetadata(a, b CallerFrame) bool { return a.locationID == 
 //go:noinline
 func PushCallerLocationFrameID(entry uintptr, id uint64, line int) int {
 	mark := PushCallerLocationFrame(entry, "", "", line)
-	callerLocationStoreCurrent.stack[mark].locationID = id
+	if mark >= 0 {
+		callerLocationStoreCurrent.stack[mark].locationID = id
+	}
 	return mark
 }
 

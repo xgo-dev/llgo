@@ -33,6 +33,7 @@ import (
 	"github.com/xgo-dev/llgo/internal/genmethod"
 	"github.com/xgo-dev/llgo/runtime/abi"
 	llssa "github.com/xgo-dev/llgo/ssa"
+	llabi "github.com/xgo-dev/llgo/ssa/abi"
 )
 
 var asmRegisterRegex = regexp.MustCompile(`\{[a-zA-Z]+\}`)
@@ -1001,7 +1002,7 @@ func fnUsesRuntimeCaller(c *CallerTracking, fn *ssa.Function) bool {
 
 // runtimeCallerFuncSet is the per-package tracking set: functions that
 // must keep physical frames (noinline, no tail calls) and get statement
-// anchors at their call sites. Five criteria feed it:
+// anchors at their call sites. Six criteria feed it:
 //
 //  1. the function (transitively, within the package) reaches a
 //     runtime.Caller/Callers call — it consumes caller pcs itself;
@@ -1017,6 +1018,8 @@ func fnUsesRuntimeCaller(c *CallerTracking, fn *ssa.Function) bool {
 //  5. the function can run below a defer that consumes panic pcs — recover
 //     exposes the panicked call chain after longjmp has removed those physical
 //     frames, so the compiler must keep and annotate the possible callees.
+//  6. the program reads the memory profile — functions on a path to an
+//     allocation keep physical frames for per-site attribution.
 //
 // Criterion 2 tests membership against the callee package's *base* set
 // (criterion 1 alone), so tracking extends exactly one call level past a
@@ -1046,7 +1049,7 @@ func callerTrackingFuncSetsForPackage(c *CallerTracking, pkg *ssa.Package) calle
 	}
 	base := runtimeCallerBaseSet(c, pkg)
 	funcs, trackable := collectRuntimeCallerFunctions(pkg)
-	sets := computeRuntimeCallerFuncSets(c.recoverAnalysis(), pkg, funcs, base, trackable, func(dep *ssa.Package) map[*ssa.Function]bool {
+	sets := computeRuntimeCallerFuncSets(c.recoverAnalysis(), pkg, funcs, base, trackable, c.lazyMemoryProfileFrames(pkg.Prog), func(dep *ssa.Package) map[*ssa.Function]bool {
 		return runtimeCallerBaseSet(c, dep)
 	})
 	c.extended[pkg] = sets
@@ -1058,13 +1061,22 @@ type callerTrackingFuncSets struct {
 	recoverPanicSites map[*ssa.Function]bool
 }
 
-func computeRuntimeCallerFuncSets(recover *recoverFacts, pkg *ssa.Package, funcs, base, trackable map[*ssa.Function]bool, baseSet func(*ssa.Package) map[*ssa.Function]bool) callerTrackingFuncSets {
+func computeRuntimeCallerFuncSets(recover *recoverFacts, pkg *ssa.Package, funcs, base, trackable, profileFrames map[*ssa.Function]bool, baseSet func(*ssa.Package) map[*ssa.Function]bool) callerTrackingFuncSets {
 	frames := make(map[*ssa.Function]bool, len(base))
 	for fn := range base {
 		frames[fn] = true
 	}
+	// Criterion 6: retain only functions that can reach an allocation when the
+	// program reads the profile. This keeps allocation leaf and wrapper
+	// identities, including across packages, without disabling inlining for
+	// unrelated helpers. gc represents the same logical frames in its inline
+	// tree; LLGo currently keeps these selected physical frames.
 	for fn := range trackable {
 		if frames[fn] {
+			continue
+		}
+		if profileFrames[fn] {
+			frames[fn] = true
 			continue
 		}
 		// Criterion 3: pin program-unique frames. main.main and package
@@ -1101,6 +1113,89 @@ func computeRuntimeCallerFuncSets(recover *recoverFacts, pkg *ssa.Package, funcs
 		frames = nil
 	}
 	return callerTrackingFuncSets{frames: frames, recoverPanicSites: recoverPanicSites}
+}
+
+// memoryProfileAllocationFrames retains known allocation sites and their
+// static callers. Unknown calls can still appear in a sample, but they do not
+// make every caller in the program require a separate physical frame.
+func memoryProfileAllocationFrames(funcs map[*ssa.Function]bool) map[*ssa.Function]bool {
+	frames := make(map[*ssa.Function]bool)
+	callers := make(map[*ssa.Function][]*ssa.Function)
+	var pending []*ssa.Function
+	for fn := range funcs {
+		for _, block := range fn.Blocks {
+			for _, instr := range block.Instrs {
+				if !frames[fn] && memoryProfileInstructionMayAllocate(instr) {
+					frames[fn] = true
+					pending = append(pending, fn)
+				}
+				if call, ok := instr.(*ssa.Call); ok {
+					if callee := call.Common().StaticCallee(); funcs[callee] {
+						callers[callee] = append(callers[callee], fn)
+					}
+				}
+			}
+		}
+	}
+	for len(pending) != 0 {
+		fn := pending[len(pending)-1]
+		pending = pending[:len(pending)-1]
+		for _, caller := range callers[fn] {
+			if !frames[caller] {
+				frames[caller] = true
+				pending = append(pending, caller)
+			}
+		}
+	}
+	return frames
+}
+
+func memoryProfileInstructionMayAllocate(instr ssa.Instruction) bool {
+	switch instr := instr.(type) {
+	case *ssa.Alloc:
+		return instr.Heap
+	case *ssa.MakeChan, *ssa.MakeClosure, *ssa.MakeInterface, *ssa.MakeMap, *ssa.MakeSlice,
+		*ssa.Defer, *ssa.Go, *ssa.MapUpdate, *ssa.Send:
+		return true
+	case *ssa.BinOp:
+		return instr.Op == token.ADD && types.Identical(instr.Type(), types.Typ[types.String])
+	case *ssa.Convert:
+		return memoryProfileConvertMayAllocate(instr.X.Type(), instr.Type())
+	case *ssa.MultiConvert:
+		// A type-parameter conversion can select an allocating string/slice
+		// conversion after instantiation.
+		return true
+	case *ssa.Call:
+		builtin, ok := instr.Common().Value.(*ssa.Builtin)
+		return ok && builtin.Name() == "append"
+	}
+	return false
+}
+
+func memoryProfileConvertMayAllocate(from, to types.Type) bool {
+	from = types.Unalias(from).Underlying()
+	to = types.Unalias(to).Underlying()
+	switch to := to.(type) {
+	case *types.Basic:
+		if to.Kind() != types.String {
+			return false
+		}
+		switch from := from.(type) {
+		case *types.Basic:
+			return from.Info()&types.IsInteger != 0
+		case *types.Slice:
+			return isByteOrRune(from.Elem())
+		}
+	case *types.Slice:
+		from, ok := from.(*types.Basic)
+		return ok && from.Kind() == types.String && isByteOrRune(to.Elem())
+	}
+	return false
+}
+
+func isByteOrRune(typ types.Type) bool {
+	basic, ok := types.Unalias(typ).Underlying().(*types.Basic)
+	return ok && (basic.Kind() == types.Uint8 || basic.Kind() == types.Int32)
 }
 
 // addRecoverObservableCallees keeps the same-package synchronous call/defer
@@ -1295,13 +1390,30 @@ func (a *runtimeCallerAnalysis) callTargets(fn *ssa.Function, call *ssa.CallComm
 // Precompute before workers start; recover facts also synchronize lazy queries
 // for nested and synthetic functions that are not package members.
 type CallerTracking struct {
-	base                 map[*ssa.Package]map[*ssa.Function]bool
-	extended             map[*ssa.Package]callerTrackingFuncSets
-	recover              *recoverFacts
-	inlines              *inlineFacts
-	precomputed          bool
-	imported             map[*ssa.Package]bool // validated archive-owned frontend facts
-	exportedRuntimeTypes []types.Type
+	base                     map[*ssa.Package]map[*ssa.Function]bool
+	extended                 map[*ssa.Package]callerTrackingFuncSets
+	recover                  *recoverFacts
+	inlines                  *inlineFacts
+	precomputed              bool
+	imported                 map[*ssa.Package]bool // validated archive-owned frontend facts
+	exportedRuntimeTypes     []types.Type
+	memoryProfileAttribution bool
+	memoryProfileConfigured  bool
+}
+
+// SetMemoryProfileAttribution supplies the build-wide profiling decision.
+// The build coordinator already computed it for allocator selection, so
+// reusing it avoids a second program scan and covers externally callable
+// library modes that have no visible profile consumer.
+func (c *CallerTracking) SetMemoryProfileAttribution(enable bool) {
+	if c == nil {
+		return
+	}
+	if c.precomputed {
+		panic("memory-profile attribution configured after caller tracking")
+	}
+	c.memoryProfileAttribution = enable
+	c.memoryProfileConfigured = true
 }
 
 // Precompute resolves caller-tracking and recover data before package backends
@@ -1357,11 +1469,21 @@ func (c *CallerTracking) Precompute(pkgs []*ssa.Package) {
 		analyses[i] = analyzeCallerTrackingPackage(pkgs[i], methods[pkgs[i]])
 		base[i] = analyses[i].base
 	}
+	var profileFrames map[*ssa.Function]bool
+	if c.memoryProfileEnabled(pkgs) {
+		allTrackable := make(map[*ssa.Function]bool)
+		for i := range analyses {
+			for fn := range analyses[i].trackable {
+				allTrackable[fn] = true
+			}
+		}
+		profileFrames = memoryProfileAllocationFrames(allTrackable)
+	}
 	for i := range pkgs {
 		if c.imported[pkgs[i]] {
 			continue
 		}
-		extended[i] = computeRuntimeCallerFuncSets(c.recoverAnalysis(), pkgs[i], analyses[i].funcs, base[i], analyses[i].trackable, func(dep *ssa.Package) map[*ssa.Function]bool {
+		extended[i] = computeRuntimeCallerFuncSets(c.recoverAnalysis(), pkgs[i], analyses[i].funcs, base[i], analyses[i].trackable, profileFrames, func(dep *ssa.Package) map[*ssa.Function]bool {
 			j, ok := index[dep]
 			if !ok {
 				panic("caller-tracking dependency was not precomputed")
@@ -1444,6 +1566,33 @@ func callerTrackingRuntimeTypes(pkgs []*ssa.Package, extra ...types.Type) map[*s
 	return result
 }
 
+func (c *CallerTracking) memoryProfileEnabled(pkgs []*ssa.Package) bool {
+	if c.memoryProfileConfigured {
+		return c.memoryProfileAttribution
+	}
+	return MemProfileConsumer(pkgs, false) != ""
+}
+
+func (c *CallerTracking) lazyMemoryProfileFrames(prog *ssa.Program) map[*ssa.Function]bool {
+	if prog == nil || (c.memoryProfileConfigured && !c.memoryProfileAttribution) {
+		return nil
+	}
+	pkgs := prog.AllPackages()
+	if !c.memoryProfileEnabled(pkgs) {
+		return nil
+	}
+	runtimeTypes := callerTrackingRuntimeTypes(pkgs)
+	methods := callerTrackingMethods(pkgs, runtimeTypes)
+	trackable := make(map[*ssa.Function]bool)
+	for _, pkg := range pkgs {
+		_, functions := collectRuntimeCallerFunctionsWithMethods(pkg, methods[pkg])
+		for fn := range functions {
+			trackable[fn] = true
+		}
+	}
+	return memoryProfileAllocationFrames(trackable)
+}
+
 func uniqueCallerTrackingPackages(pkgs []*ssa.Package) []*ssa.Package {
 	unique := make([]*ssa.Package, 0, len(pkgs))
 	seen := make(map[*ssa.Package]bool, len(pkgs))
@@ -1464,6 +1613,169 @@ func NewCallerTracking() *CallerTracking {
 		recover:  newRecoverFacts(),
 		inlines:  newInlineFacts(),
 	}
+}
+
+// isPublicRuntimePath matches the public runtime package under both
+// spellings: go/ssa unit builds see "runtime"; the real pipeline patches
+// it to LLGo's implementation package.
+func isPublicRuntimePath(path string) bool {
+	return path == "runtime" ||
+		path == llabi.PatchPathPrefix+"runtime"
+}
+
+func nonHeapPprofFunction(name string) bool {
+	switch name {
+	case "StartCPUProfile", "StopCPUProfile", "WithLabels", "Labels", "Label", "ForLabels", "SetGoroutineLabels", "Do":
+		return true
+	}
+	return false
+}
+
+func memProfileFunctionUse(fn *ssa.Function) (pprofRef, consumer bool) {
+	if fn == nil || fn.Pkg == nil || fn.Pkg.Pkg == nil {
+		return false, false
+	}
+	path := fn.Pkg.Pkg.Path()
+	if isPublicRuntimePath(path) {
+		return false, fn.Name() == "MemProfile"
+	}
+	if path == "runtime/pprof" {
+		if fn.Name() == "init" {
+			// Import initialization is not evidence that any profile API is
+			// used. A blank import stays conservative in the caller.
+			return false, false
+		}
+		return true, !nonHeapPprofFunction(fn.Name())
+	}
+	return false, false
+}
+
+// packageReadsMemProfile reports whether a package references pprof at all
+// and whether one of its references can read a heap profile. The first result
+// lets callers retain profiling for an import with no visible SSA references
+// (for example, an import kept for a linkname user).
+func packageReadsMemProfile(funcs map[*ssa.Function]bool) (pprofRef, consumer bool) {
+	// Cheap import pre-filter: scanning every instruction of every
+	// function costs real compile time across thousands of small
+	// packages (goroot shards).
+	imported := false
+	for fn := range funcs {
+		if fn.Pkg == nil || fn.Pkg.Pkg == nil {
+			continue
+		}
+		for _, imp := range fn.Pkg.Pkg.Imports() {
+			if isPublicRuntimePath(imp.Path()) || imp.Path() == "runtime/pprof" {
+				imported = true
+			}
+		}
+		break
+	}
+	if !imported {
+		return false, false
+	}
+	for fn := range funcs {
+		for _, block := range fn.Blocks {
+			for _, instr := range block.Instrs {
+				if call, ok := instr.(ssa.CallInstruction); ok {
+					ref, reads := memProfileFunctionUse(call.Common().StaticCallee())
+					pprofRef = pprofRef || ref
+					if reads {
+						return pprofRef, true
+					}
+				}
+				rands := instr.Operands(nil)
+				for _, rand := range rands {
+					if rand == nil {
+						continue
+					}
+					if value, ok := (*rand).(*ssa.Function); ok {
+						ref, reads := memProfileFunctionUse(value)
+						pprofRef = pprofRef || ref
+						if reads {
+							return pprofRef, true
+						}
+					}
+				}
+			}
+		}
+	}
+	return pprofRef, false
+}
+
+// MemProfileConsumer returns the package that made whole-program allocation
+// recording necessary, or an empty string when it is provably unused.
+// It runs after Go SSA construction but before backend compilation, so the
+// same decision applies to runtime and every dependency. Known CPU-only pprof
+// functions do not need heap sampling; other pprof uses remain conservative
+// because its heap reader reaches runtime through go:linkname. Reading or
+// writing MemProfileRate alone cannot consume collected samples.
+func MemProfileConsumer(pkgs []*ssa.Package, ignoreImplicitTestProfile bool) string {
+	// Every test binary imports runtime/pprof through testdeps, and testing
+	// references MemProfileRate for its optional command-line flag. Neither
+	// means an ordinary test reads a heap profile. Explicit profile flags are
+	// handled by the build driver.
+	for _, pkg := range pkgs {
+		if pkg == nil || pkg.Pkg == nil {
+			continue
+		}
+		// The public runtime implementation wires MemProfileRate and the
+		// capture hook internally; those references exist in every program and
+		// are providers, not consumers.
+		if isPublicRuntimePath(pkg.Pkg.Path()) {
+			continue
+		}
+		if ignoreImplicitTestProfile && (pkg.Pkg.Path() == "testing" || pkg.Pkg.Path() == "testing/internal/testdeps") {
+			continue
+		}
+		if pkg.Pkg.Path() == "runtime/pprof" {
+			// Its heap-reader bodies exist even in CPU-only programs, but are
+			// not necessarily called. Check importers instead.
+			continue
+		}
+		// Collecting method bodies is expensive. Most packages cannot refer
+		// to the public runtime profile API at all.
+		importsRuntime := false
+		importsPprof := false
+		for _, imp := range pkg.Pkg.Imports() {
+			if isPublicRuntimePath(imp.Path()) {
+				importsRuntime = true
+			} else if imp.Path() == "runtime/pprof" {
+				importsPprof = true
+			}
+		}
+		if !importsRuntime && !importsPprof {
+			continue
+		}
+		_, funcs := collectRuntimeCallerFunctions(pkg)
+		pprofRef, consumer := packageReadsMemProfile(funcs)
+		if consumer {
+			return pkg.Pkg.Path()
+		}
+		if importsPprof && !pprofRef {
+			return "runtime/pprof"
+		}
+	}
+	return ""
+}
+
+// These are runtime entry points in the allocator and public runtime packages.
+const (
+	memProfileSampleRuntimeFunc  = "recordMemProfileSample"
+	memProfileInstallRuntimeFunc = "installMemProfileHooks"
+)
+
+func (p *context) omitMemProfileProviderCall(fn *ssa.Function) bool {
+	if p.prog.MemoryProfilingEnabled() || p.pkg == nil || fn == nil {
+		return false
+	}
+	path := p.pkg.Path()
+	switch {
+	case path == llssa.PkgRuntime:
+		return fn.Name() == memProfileSampleRuntimeFunc
+	case isPublicRuntimePath(path):
+		return fn.Name() == memProfileInstallRuntimeFunc
+	}
+	return false
 }
 
 func isProgramUniqueFrame(pkg *ssa.Package, fn *ssa.Function) bool {
@@ -1935,10 +2247,10 @@ func isRuntimeCallerFunc(fn *ssa.Function) bool {
 	if fn == nil || fn.Pkg == nil || fn.Pkg.Pkg == nil {
 		return false
 	}
-	switch fn.Pkg.Pkg.Path() {
-	case "runtime", "github.com/xgo-dev/llgo/runtime/internal/lib/runtime":
+	switch path := fn.Pkg.Pkg.Path(); {
+	case isPublicRuntimePath(path):
 		return isRuntimeCallerName(fn.Name())
-	case "runtime/debug":
+	case path == "runtime/debug":
 		return fn.Name() == "Stack"
 	default:
 		return false
@@ -1949,10 +2261,10 @@ func isRuntimeCallerFrameFunc(fn *ssa.Function) bool {
 	if fn == nil || fn.Pkg == nil || fn.Pkg.Pkg == nil {
 		return false
 	}
-	switch fn.Pkg.Pkg.Path() {
-	case "runtime", "github.com/xgo-dev/llgo/runtime/internal/lib/runtime":
+	switch path := fn.Pkg.Pkg.Path(); {
+	case isPublicRuntimePath(path):
 		return isRuntimeCallerFrameName(fn.Name())
-	case "runtime/debug":
+	case path == "runtime/debug":
 		return fn.Name() == "Stack"
 	default:
 		return false
@@ -1963,13 +2275,13 @@ func isRuntimeCallerLookupFunc(fn *ssa.Function) bool {
 	if fn == nil || fn.Pkg == nil || fn.Pkg.Pkg == nil {
 		return false
 	}
-	switch fn.Pkg.Pkg.Path() {
-	case "runtime", "github.com/xgo-dev/llgo/runtime/internal/lib/runtime":
+	switch path := fn.Pkg.Pkg.Path(); {
+	case isPublicRuntimePath(path):
 		switch fn.Name() {
 		case "Caller", "Callers", "Stack":
 			return true
 		}
-	case "runtime/debug":
+	case path == "runtime/debug":
 		return fn.Name() == "Stack"
 	}
 	return false
@@ -2810,6 +3122,12 @@ func (p *context) callEx(b llssa.Builder, act llssa.DoAction, call *ssa.CallComm
 		args := p.compileValues(b, args, kind)
 		ret = p.emitDo(b, act, call, ds, false, llssa.Builtin(fn), llssa.Builder.Call, args...)
 	case *ssa.Function:
+		if p.omitMemProfileProviderCall(cv) {
+			// These provider calls have no result. Evaluate arguments for
+			// completeness, then omit the call itself even at O0.
+			p.compileValues(b, args, kind)
+			return
+		}
 		if act == llssa.Call {
 			if folded, ok := p.foldTargetSIMDCall(b, cv, args); ok {
 				return folded

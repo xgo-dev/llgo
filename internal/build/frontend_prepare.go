@@ -99,6 +99,29 @@ func (f *frontendCache) prepare() error {
 	return f.materialize()
 }
 
+// memProfileConsumer combines observations from built packages with the
+// source-derived observations saved for dependencies whose bodies were skipped.
+func (f *frontendCache) memProfileConsumer(ignoreTestDeps bool) string {
+	built := make([]*ssa.Package, 0, len(f.entries))
+	for _, entry := range f.entries {
+		if f.built[entry.pkg] {
+			built = append(built, entry.pkg)
+		}
+	}
+	if consumer := cl.MemProfileConsumer(built, ignoreTestDeps); consumer != "" {
+		return consumer
+	}
+	for _, pkg := range f.orderedPackages() {
+		if f.built[pkg.SSA] || (ignoreTestDeps && (pkg.PkgPath == "testing" || pkg.PkgPath == "testing/internal/testdeps")) {
+			continue
+		}
+		if record := f.records[pkg.ID]; record != nil && record.MemProfileConsumer != "" {
+			return record.MemProfileConsumer
+		}
+	}
+	return ""
+}
+
 func (f *frontendCache) materialize() error {
 	var runtimeTypes []types.Type
 	for _, pkg := range f.orderedPackages() {
@@ -450,6 +473,9 @@ func (f *frontendCache) capture(result *goescape.Result) {
 		sort.Slice(record.Functions, func(i, j int) bool { return record.Functions[i].ID < record.Functions[j].ID })
 		for ssaPkg, owner := range f.owners {
 			if owner == pkg {
+				if record.MemProfileConsumer == "" {
+					record.MemProfileConsumer = cl.MemProfileConsumer([]*ssa.Package{ssaPkg}, false)
+				}
 				for _, typ := range ssaPkg.Prog.RuntimeTypes() {
 					// RuntimeTypes is global. Only retain types owned by this archive;
 					// caller-created instances remain owned by the referring package.

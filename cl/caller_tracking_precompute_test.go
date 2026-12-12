@@ -17,12 +17,85 @@
 package cl
 
 import (
+	"go/types"
 	"reflect"
 	"sync"
 	"testing"
 
 	gossa "golang.org/x/tools/go/ssa"
 )
+
+func TestMemProfileConsumerIgnoresUnusedTestdeps(t *testing.T) {
+	pprof := types.NewPackage("runtime/pprof", "pprof")
+	testdeps := types.NewPackage("testing/internal/testdeps", "testdeps")
+	testdeps.SetImports([]*types.Package{pprof})
+	pkgs := []*gossa.Package{{Pkg: pprof}, {Pkg: testdeps}}
+	if got := MemProfileConsumer(pkgs, true); got != "" {
+		t.Fatalf("unused testdeps enabled profiling: %s", got)
+	}
+	if got := MemProfileConsumer(pkgs, false); got != "runtime/pprof" {
+		t.Fatalf("requested test profile consumer = %q", got)
+	}
+
+	user := types.NewPackage("example.com/user", "user")
+	user.SetImports([]*types.Package{pprof})
+	pkgs = append(pkgs, &gossa.Package{Pkg: user})
+	if got := MemProfileConsumer(pkgs, true); got != "runtime/pprof" {
+		t.Fatalf("explicit pprof import consumer = %q", got)
+	}
+}
+
+func TestMemProfileConsumerDistinguishesCPUAndHeapUse(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		source string
+		want   bool
+	}{
+		{name: "rate only", source: `package root
+import "runtime"
+func Use() int { runtime.MemProfileRate = 4096; return runtime.MemProfileRate }
+`},
+		{name: "CPU only", source: `package root
+import (
+	"io"
+	"runtime/pprof"
+)
+func Use() { _ = pprof.StartCPUProfile(io.Discard); pprof.StopCPUProfile() }
+`},
+		{name: "blank pprof import", source: `package root
+import _ "runtime/pprof"
+func Use() {}
+`, want: true},
+		{name: "heap lookup", source: `package root
+import "runtime/pprof"
+func Use() { _ = pprof.Lookup("heap") }
+`, want: true},
+		{name: "indirect heap lookup", source: `package root
+import "runtime/pprof"
+func Use() func(string) *pprof.Profile { return pprof.Lookup }
+`, want: true},
+		{name: "heap writer", source: `package root
+import (
+	"io"
+	"runtime/pprof"
+)
+func Use() { _ = pprof.WriteHeapProfile(io.Discard) }
+`, want: true},
+		{name: "runtime reader", source: `package root
+import "runtime"
+func Use() { runtime.MemProfile(nil, false) }
+`, want: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, root := buildCallerFrameSSAProgram(t,
+				"example.com/dep", "package dep\nfunc Dummy() {}",
+				"example.com/root", tc.source)
+			if got := MemProfileConsumer([]*gossa.Package{root}, false) != ""; got != tc.want {
+				t.Errorf("MemProfileConsumer = %t, want %t", got, tc.want)
+			}
+		})
+	}
+}
 
 func TestCallerTrackingPrecomputeSupportsConcurrentReads(t *testing.T) {
 	var nilTracking *CallerTracking
@@ -123,6 +196,96 @@ func Plain() { dep.Quiet() }
 			t.Fatalf("precomputed extended set for %s differs from lazy set", pkg.Pkg.Path())
 		}
 	}
+}
+
+func TestCallerTrackingPrecomputePinsCrossPackageMemoryProfileAllocations(t *testing.T) {
+	dep, root := buildCallerFrameSSAProgram(t,
+		"example.com/dep", `package dep
+func Alloc() *[64]byte { return new([64]byte) }
+func Plain() int { return 1 }
+`,
+		"example.com/root", `package root
+import (
+	"example.com/dep"
+	"runtime"
+)
+func UseAlloc() *[64]byte { return dep.Alloc() }
+func Plain() int { return dep.Plain() }
+func Invoke(x interface{ Value() int }) int { return x.Value() }
+func WrapInvoke(x interface{ Value() int }) int { return Invoke(x) }
+func InvokeFunc(f func() int) int { return f() }
+func Report(records []runtime.MemProfileRecord) { runtime.MemProfile(records, false) }
+`)
+	for _, tc := range []struct {
+		name       string
+		precompute bool
+		configured bool
+		enabled    bool
+	}{
+		{"precomputed", true, true, true},
+		{"lazy", false, true, true},
+		{"detected in another package", false, false, true},
+		{"disabled", false, true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tracking := NewCallerTracking()
+			if tc.configured {
+				tracking.SetMemoryProfileAttribution(tc.enabled)
+			}
+			if tc.precompute {
+				tracking.Precompute([]*gossa.Package{dep, root})
+			}
+			depFrames := runtimeCallerFuncSet(tracking, dep)
+			rootFrames := runtimeCallerFuncSet(tracking, root)
+			if depFrames[dep.Func("Alloc")] != tc.enabled || rootFrames[root.Func("UseAlloc")] != tc.enabled {
+				t.Fatal("incorrect allocation frame retention across packages")
+			}
+			for _, name := range []string{"Plain", "Invoke", "WrapInvoke", "InvokeFunc"} {
+				if rootFrames[root.Func(name)] {
+					t.Errorf("unrelated frame %s was pinned", name)
+				}
+			}
+		})
+	}
+}
+
+func TestMemoryProfileConvertMayAllocate(t *testing.T) {
+	stringType := types.Typ[types.String]
+	bytesType := types.NewSlice(types.Typ[types.Byte])
+	runesType := types.NewSlice(types.Typ[types.Rune])
+	intsType := types.NewSlice(types.Typ[types.Int])
+	for _, tc := range []struct {
+		from, to types.Type
+		want     bool
+	}{
+		{types.Typ[types.Int], stringType, true},
+		{bytesType, stringType, true},
+		{runesType, stringType, true},
+		{intsType, stringType, false},
+		{stringType, bytesType, true},
+		{stringType, runesType, true},
+		{stringType, intsType, false},
+		{stringType, stringType, false},
+		{types.Typ[types.Float32], stringType, false},
+		{types.Typ[types.Int], types.Typ[types.Int64], false},
+	} {
+		if got := memoryProfileConvertMayAllocate(tc.from, tc.to); got != tc.want {
+			t.Errorf("%v to %v may allocate = %t, want %t", tc.from, tc.to, got, tc.want)
+		}
+	}
+}
+
+func TestMemoryProfileAttributionRejectsLateConfiguration(t *testing.T) {
+	var unused *CallerTracking
+	unused.SetMemoryProfileAttribution(true)
+	tracking := NewCallerTracking()
+	tracking.Precompute(nil)
+	defer func() {
+		if recover() == nil {
+			t.Fatal("configuring memory profiling after caller tracking was accepted")
+		}
+	}()
+	tracking.SetMemoryProfileAttribution(true)
 }
 
 func TestCallerTrackingPrecomputeRejectsLatePackages(t *testing.T) {

@@ -141,19 +141,29 @@ func TestNativeProfileConcurrentCounterSnapshots(t *testing.T) {
 var nativeProfileRetained [16]*[262144]byte
 
 func TestNativeProfilePublicAllocationRecords(t *testing.T) {
-	t.Cleanup(func() { clear(nativeProfileRetained[:]) })
-	var records [64]runtime.MemProfileRecord
+	// Sample every allocation so the expected count is deterministic.
+	oldRate := runtime.MemProfileRate
+	runtime.MemProfileRate = 1
+	t.Cleanup(func() {
+		runtime.MemProfileRate = oldRate
+		clear(nativeProfileRetained[:])
+	})
+	records := make([]runtime.MemProfileRecord, 64)
 	objects := func() int64 {
-		n, ok := runtime.MemProfile(records[:], true)
-		if !ok {
-			t.Fatal("profile capacity")
-		}
-		for _, record := range records[:n] {
-			if record.AllocObjects > 0 && record.AllocBytes/record.AllocObjects == 262144 {
-				return record.AllocObjects
+		for {
+			n, ok := runtime.MemProfile(records, true)
+			if !ok {
+				records = make([]runtime.MemProfileRecord, n+16)
+				continue
 			}
+			var total int64
+			for _, record := range records[:n] {
+				if record.AllocObjects > 0 && record.AllocBytes/record.AllocObjects == 262144 {
+					total += record.AllocObjects
+				}
+			}
+			return total
 		}
-		return 0
 	}
 	before := objects()
 	for i := range nativeProfileRetained {
@@ -162,7 +172,7 @@ func TestNativeProfilePublicAllocationRecords(t *testing.T) {
 		nativeProfileRetained[i] = p
 	}
 	after := objects()
-	if after-before < 16 {
+	if after-before < int64(len(nativeProfileRetained)) {
 		t.Fatal("public profile lost managed allocations", before, after)
 	}
 	runtime.KeepAlive(nativeProfileRetained)

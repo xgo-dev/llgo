@@ -195,6 +195,7 @@ type packageSection struct {
 	SpecializeJSON        bool              `yaml:"specialize_json,omitempty"`
 	StdoutWriter          string            `yaml:"stdout_writer,omitempty"`
 	SpecializeValueFormat bool              `yaml:"specialize_value_format,omitempty"`
+	MemoryProfiling       bool              `yaml:"memory_profiling,omitempty"`
 	PthreadStackSize      int64             `yaml:"pthread_stack_size,omitempty"`
 	PkgPath               string            `yaml:"pkg_path,omitempty"`
 	PkgID                 string            `yaml:"pkg_id,omitempty"`
@@ -212,7 +213,8 @@ type packageSection struct {
 func (s *packageSection) empty() bool {
 	return s.GoVersion == "" && s.FrontendInputs == "" && len(s.DeadInits) == 0 && len(s.InitializerGuards) == 0 && !s.EmscriptenRuntimeFree && !s.GeneratedValueFormat && !s.SpecializeValueFormat && s.StdoutWriter == "" && !s.BinaryCodecAccessor && !s.SpecializeBinary && len(s.CodecInitDrops) == 0 && !s.SpecializeJSON && s.PkgPath == "" && s.PkgID == "" && len(s.GoFiles) == 0 && len(s.AltGoFiles) == 0 &&
 		len(s.EmbedFiles) == 0 && len(s.AltEmbedFiles) == 0 &&
-		len(s.OtherFiles) == 0 && len(s.Plan9AsmFiles) == 0 && len(s.LLGoFiles) == 0 && len(s.CgoEnvFlags) == 0 && len(s.RewriteVars) == 0 && s.PthreadStackSize == 0
+		len(s.OtherFiles) == 0 && len(s.Plan9AsmFiles) == 0 && len(s.LLGoFiles) == 0 && len(s.CgoEnvFlags) == 0 &&
+		len(s.RewriteVars) == 0 && s.PthreadStackSize == 0 && !s.MemoryProfiling
 }
 
 // manifestBuilder builds manifest text with sorted sections.

@@ -2,6 +2,18 @@
 
 package runtime
 
+import rtdebug "github.com/xgo-dev/llgo/runtime/internal/runtime"
+
+func init() {
+	installMemProfileHooks()
+}
+
+func installMemProfileHooks() {
+	MemProfileRate = 512 * 1024
+	rtdebug.MemProfileStackCapture = rtdebug.CaptureMemProfileFrames
+	rtdebug.MemProfileRatePtr = &MemProfileRate
+}
+
 func fpCallers(skip int, pc []uintptr) int {
 	_, _ = skip, pc
 	return 0

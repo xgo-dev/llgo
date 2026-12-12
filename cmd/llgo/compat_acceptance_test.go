@@ -175,7 +175,9 @@ func TestProfile(t *testing.T) {
 		}
 		args := []string{"test", "./pkg", "-cpuprofile=cpu.prof", "-memprofile=mem.prof", "-outputdir=" + filepath.Base(profileDir)}
 		binary := filepath.Join(dir, "pkg.test")
+		period := 512 * 1024
 		if output != "" {
+			period = 1
 			args = append(args, "-test.memprofilerate=1")
 			binary = filepath.Join(dir, output)
 			if runtime.GOOS == "windows" {
@@ -199,8 +201,8 @@ func TestProfile(t *testing.T) {
 			if err != nil {
 				t.Fatalf("invalid %s: %v\n%s", name, err, data)
 			}
-			if name == "mem.prof" && !bytes.Contains(data, []byte("Period: 1\n")) {
-				t.Fatalf("full allocation counts were rescaled: %s", data)
+			if name == "mem.prof" && !bytes.Contains(data, fmt.Appendf(nil, "Period: %d\n", period)) {
+				t.Fatalf("heap profile sampling period, want %d: %s", period, data)
 			}
 		}
 	}

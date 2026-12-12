@@ -257,6 +257,10 @@ type Config struct {
 	// for float-to-integer conversions.
 	SaturatingFloatToInt bool
 
+	// memoryProfiling is derived from whole-program SSA before package cache
+	// lookup. Library build modes set it conservatively.
+	memoryProfiling bool
+
 	// PthreadStackSize sets a custom stack size, in bytes, for native and Wasm
 	// goroutines. A zero value keeps the backend's default.
 	PthreadStackSize int64
@@ -1231,6 +1235,29 @@ func buildInvocation(inv Invocation, plan *initialBuildPlan) (result []Package, 
 	} else {
 		buildSSAPkgs(ctx, ssaEntries)
 	}
+	if !slices.Contains(sourcePatchBuildTags(goBuildFlags, sourceTargetTags), "baremetal") {
+		ignoreTestDeps := ctx.mode == ModeTest
+		var consumer string
+		if ctx.frontend == nil {
+			consumer = cl.MemProfileConsumer(progSSA.AllPackages(), ignoreTestDeps)
+		} else {
+			consumer = ctx.frontend.memProfileConsumer(ignoreTestDeps)
+		}
+		conf.memoryProfiling = enableMemoryProfiling(conf.BuildMode, consumer) || testMemoryProfileRequired(ctx.mode, conf)
+		if conf.memoryProfiling && ctx.frontend != nil {
+			// Allocation-frame retention depends on callers and callees across
+			// the program. Restore bodies before computing that call graph.
+			ctx.frontend.buildAll()
+			if ctx.frontend.err != nil {
+				return nil, ctx.frontend.err
+			}
+			if err := ctx.frontend.materialize(); err != nil {
+				return nil, err
+			}
+		}
+	}
+	prog.EnableMemoryProfiling(conf.memoryProfiling)
+	ctx.callerTracking.SetMemoryProfileAttribution(conf.memoryProfiling)
 	var asmRoots *linkPruningInputs
 	var formatInputs *linkPruningInputs
 	var preparedInitializers bool
@@ -1251,9 +1278,9 @@ func buildInvocation(inv Invocation, plan *initialBuildPlan) (result []Package, 
 		callerSpan.done()
 	}
 	ctx.frontendOptions.ReceiverNilChecks = collectReceiverNilChecks(initial, altPkgs)
-	if features == nil {
-		if target.GOARCH == "wasm" {
-			groups = groupInitialBuilds(ctx, altPkgs)
+	if features == nil || (ctx.mode == ModeTest && conf.memoryProfiling) {
+		if target.GOARCH == "wasm" || (ctx.mode == ModeTest && conf.memoryProfiling) {
+			groups = groupInitialBuildsWithProfiles(ctx, altPkgs, conf.memoryProfiling)
 		}
 		if len(groups) > 1 {
 			// Rebuild each group's frontend deliberately: sharing the parent's
@@ -1264,7 +1291,7 @@ func buildInvocation(inv Invocation, plan *initialBuildPlan) (result []Package, 
 			plan.finishTrace = finishTrace
 			return nil, nil
 		}
-		if len(groups) == 1 {
+		if features == nil && len(groups) == 1 {
 			features = &groups[0].features
 		}
 	}
@@ -1815,6 +1842,27 @@ func parseNativeToolchainInput(commands commandEnv, options LinkOptions, resolve
 		*setting.out = args
 	}
 	return input, nil
+}
+
+func enableMemoryProfiling(mode BuildMode, consumer string) bool {
+	return mode != BuildModeExe || consumer != ""
+}
+
+// A compiled test binary may receive -test.memprofile only when run later.
+func testMemoryProfileRequired(mode Mode, conf *Config) bool {
+	return mode == ModeTest && (conf.CompileOnly || testMemoryProfileRequested(conf.RunArgs))
+}
+
+func testMemoryProfileRequested(args []string) bool {
+	for _, arg := range args {
+		if strings.HasPrefix(arg, "-test.memprofile=") && len(arg) > len("-test.memprofile=") {
+			return true
+		}
+		if strings.HasPrefix(arg, "-test.memprofilerate=") && arg != "-test.memprofilerate=0" {
+			return true
+		}
+	}
+	return false
 }
 
 // cHeaderPackages excludes the patched standard runtime implementation. Its
