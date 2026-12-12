@@ -25,3 +25,13 @@ scripts = ["activate_pixi.bat"]
 
 [target.win-64.dependencies]
 pkgconf = ">=3.0.8,<4"
+
+[feature.intel-gdb]
+platforms = ["osx-64"]
+
+[feature.intel-gdb.dependencies]
+gdb = "18.1.*"
+python = "3.13.*"
+
+[environments]
+intel-gdb = { features = ["intel-gdb"], no-default-feature = true }

@@ -830,8 +830,16 @@ jobs:
         run: |
           llgo test -v -count=1 -timeout=2m \
             ./test/cgo ./test/llgoext
-      - name: Install GDB
-        uses: ./.github/actions/setup-gdb
+      - name: Install the locked Intel macOS GDB
+        shell: bash
+        run: |
+          set -euo pipefail
+          # The prebuilt debugger has its own Python and runtime libraries.
+          gdb_prefix="$(pixi run --locked --manifest-path dev/pixi.toml -e intel-gdb printenv CONDA_PREFIX)"
+          gdb_path="$gdb_prefix/bin/gdb"
+          "$gdb_path" --version
+          "$gdb_path" --batch --nx -ex 'python import json; print("GDB Python ready")'
+          echo "LLGO_GDB=$gdb_path" >> "$GITHUB_ENV"
       - name: Enable native GDB on the ephemeral Intel runner
         shell: bash
         run: |
