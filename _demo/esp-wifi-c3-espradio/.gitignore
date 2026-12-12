@@ -1,7 +1,0 @@
-idfparts/
-lwip/
-lwipport/cflags.rsp
-lwipport/llgofiles.go
-creds_local.go
-wifi.bin*
-radio/link_args.go

@@ -2663,15 +2663,53 @@ func publishPackageArchive(ctx *context, task *packageBuildTask, verbose bool) e
 	return nil
 }
 
+func hasPkgDirVar(s string) bool {
+	return strings.Contains(s, "$LLGO_PKG_DIR") || strings.Contains(s, "${LLGO_PKG_DIR}")
+}
+
+func expandPkgDirArgs(s, pkgDir string, environ []string) []string {
+	expanded := os.Expand(s, func(key string) string {
+		if key == "LLGO_PKG_DIR" {
+			return filepath.ToSlash(pkgDir)
+		}
+		if environ != nil {
+			prefix := key + "="
+			for i := len(environ) - 1; i >= 0; i-- {
+				if strings.HasPrefix(environ[i], prefix) {
+					return strings.TrimPrefix(environ[i], prefix)
+				}
+			}
+			return ""
+		}
+		return os.Getenv(key)
+	})
+	expanded = strings.TrimSpace(expanded)
+	if expanded == "" {
+		return nil
+	}
+	args, err := quoted.Split(expanded)
+	if err != nil {
+		return strings.Fields(expanded)
+	}
+	return args
+}
+
 func appendExternalLinkArgs(ctx *context, aPkg *aPackage, spec string) {
 	// need to be linked with external library
 	// format: ';' separated alternative link methods. e.g.
 	//   link: $LLGO_LIB_PYTHON; $(pkg-config --libs python3-embed); -lpython3
+	pkgDir := aPkg.Dir
+	if pkgDir == "" && len(aPkg.GoFiles) > 0 {
+		pkgDir = filepath.Dir(aPkg.GoFiles[0])
+	}
 	altParts := strings.Split(spec, ";")
 	expdArgs := make([]string, 0, len(altParts))
 	for _, alt := range altParts {
 		alt = strings.TrimSpace(alt)
-		if strings.ContainsRune(alt, '$') {
+		if hasPkgDirVar(alt) && pkgDir != "" {
+			expdArgs = append(expdArgs, expandPkgDirArgs(alt, pkgDir, ctx.commands.environ)...)
+			atomic.AddInt32(&ctx.nLibdir, 1)
+		} else if strings.ContainsRune(alt, '$') {
 			expdArgs = append(expdArgs, xenv.ExpandEnvToArgsWith(alt, ctx.commands.dir, ctx.commands.environ)...)
 			atomic.AddInt32(&ctx.nLibdir, 1)
 		} else {
@@ -5417,9 +5455,14 @@ func parseLLGoFileInputs(ctx *context, files string, pkg *packages.Package) []ll
 	}
 	dir := filepath.Dir(pkg.GoFiles[0])
 	args := make([]string, 0, 16)
-	if strings.HasPrefix(files, "$") { // has cflags
-		if pos := strings.IndexByte(files, ':'); pos > 0 {
-			cflags := xenv.ExpandEnvToArgsWith(files[:pos], ctx.commands.dir, ctx.commands.environ)
+	if pos := strings.IndexByte(files, ':'); pos > 0 {
+		prefix := files[:pos]
+		if hasPkgDirVar(prefix) {
+			cflags := expandPkgDirArgs(prefix, dir, ctx.commands.environ)
+			files = files[pos+1:]
+			args = append(args, cflags...)
+		} else if strings.HasPrefix(prefix, "$") { // has cflags
+			cflags := xenv.ExpandEnvToArgsWith(prefix, ctx.commands.dir, ctx.commands.environ)
 			files = files[pos+1:]
 			args = append(args, cflags...)
 		}

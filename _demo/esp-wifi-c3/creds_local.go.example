@@ -1,0 +1,7 @@
+// Copy to creds_local.go (gitignored) and set your AP credentials.
+package main
+
+const (
+	wifiSSID     = ""
+	wifiPassword = ""
+)
