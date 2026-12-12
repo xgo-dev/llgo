@@ -35,6 +35,7 @@ for f in esp32c3.rom.ld esp32c3.rom.api.ld esp32c3.rom.libgcc.ld \
 done
 
 git -C "$IDF_PATH" show "$IDF_TAG:components/esp_wifi/include/esp_wifi.h" > "$PARTS/include-all/esp_wifi.h"
+git -C "$IDF_PATH" show "$IDF_TAG:components/esp_wifi/include/esp_now.h" > "$PARTS/include-all/esp_now.h"
 git -C "$IDF_PATH" show "$IDF_TAG:components/esp_wifi/include/esp_wifi_types_generic.h" > "$PARTS/include-all/esp_wifi_types_generic.h"
 git -C "$IDF_PATH" show "$IDF_TAG:components/esp_wifi/include/esp_wifi_crypto_types.h" > "$PARTS/include-all/esp_wifi_crypto_types.h"
 git -C "$IDF_PATH" show "$IDF_TAG:components/esp_wifi/include/esp_private/wifi_os_adapter.h" > "$PARTS/include-all/esp_private/wifi_os_adapter.h"
