@@ -1,4 +1,4 @@
-//go:build !windows && !(baremetal && llgo.singlecontext)
+//go:build !windows && (!baremetal || llgo.idf)
 
 package sync
 

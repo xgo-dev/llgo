@@ -2,4 +2,7 @@
 
 package wifi
 
-import _ "github.com/xgo-dev/llgo/pkg/esp/internal/radio"
+import (
+	_ "github.com/xgo-dev/llgo/pkg/esp/internal/radio"
+	_ "github.com/xgo-dev/llgo/pkg/esp/lwip"
+)

@@ -121,6 +121,7 @@ var sourcePatchPkgs = map[string]struct{}{
 	"internal/sync":                    {},
 	"iter":                             {},
 	"math/bits":                        {},
+	"net":                              {},
 	"net/http":                         {},
 	"os":                               {},
 	"reflect":                          {},
