@@ -443,3 +443,39 @@ func findBuiltinCall(t *testing.T, fn *ssa.Function, name string) ssa.Value {
 	t.Fatalf("missing builtin %s call in %s", name, fn.Name())
 	return nil
 }
+
+func TestRangeArraySnapshotStorage(t *testing.T) {
+	_, mod := mustCompileLLPkgFromSrc(t, `
+package foo
+
+func mutable() (sum byte) {
+	var a [32]byte
+	a[0] = 3
+	for i, v := range a {
+		a[i]++
+		sum += v
+	}
+	return
+}
+
+func immutable() (sum byte) {
+	var a [32]byte
+	a[0] = 3
+	for _, v := range a {
+		sum += v
+	}
+	return
+}
+`)
+	const snapshotStore = "store [32 x i8] %"
+	mutable := mustNamedFunction(t, mod, "foo.mutable").String()
+	entry, loop, ok := strings.Cut(mutable, "br label")
+	if !ok || strings.Count(entry, snapshotStore) != 1 || strings.Contains(loop, snapshotStore) {
+		t.Fatalf("mutable array should be saved once before entering the loop:\n%s", mutable)
+	}
+
+	immutable := mustNamedFunction(t, mod, "foo.immutable").String()
+	if strings.Contains(immutable, snapshotStore) {
+		t.Fatalf("immutable array should use its original storage:\n%s", immutable)
+	}
+}

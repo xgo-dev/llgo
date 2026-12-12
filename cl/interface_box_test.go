@@ -144,3 +144,20 @@ func TestInterfaceBoxExplicitRoots(t *testing.T) {
 		}
 	}
 }
+
+func TestLargeBoxRootsSourcePointer(t *testing.T) {
+	const src = `package main
+type Large struct {
+	pad [1<<21]byte
+	refs [8]*int
+}
+func box(p *Large) any { return *p }
+`
+	module := compileInterfaceBoxIR(t, src, ssa.InstantiateGenerics, nil, true)
+	ir := llvmFunction(t, module, "main.box")
+	// One root keeps both the allocation and its eight pointer fields live.
+	if !strings.Contains(ir, "[1 x ptr]") || strings.Contains(ir, "[9 x ptr]") ||
+		!strings.Contains(ir, "store ptr %0,") || !strings.Contains(ir, ".Typedmemmove") {
+		t.Fatalf("expected direct boxing with its source pointer rooted:\n%s", ir)
+	}
+}

@@ -155,9 +155,46 @@ func TestIsLargeNonPointerValue(t *testing.T) {
 	}
 }
 
+func TestImmediatelyPrecedes(t *testing.T) {
+	pkg, _, _ := buildGoSSAPkg(t, `package foo
+func makeValue() int
+func useValue(int)
+func f(c bool) {
+	x := makeValue()
+	useValue(x)
+	if c { useValue(x) }
+}`)
+	fn := pkg.Func("f")
+	producer := findStaticCall(t, fn, "makeValue")
+	consumer := findStaticCall(t, fn, "useValue")
+	block := producer.Block()
+	var positions instructionPositions
+	if !positions.immediatelyPrecedes(producer, consumer) || positions.immediatelyPrecedes(consumer, producer) {
+		t.Fatal("adjacent instructions must be recognized in execution order")
+	}
+	if positions.immediatelyPrecedes(producer, block.Instrs[len(block.Instrs)-1]) || positions.immediatelyPrecedes(producer, block.Succs[0].Instrs[0]) {
+		t.Fatal("adjacency must not cross other instructions or block boundaries")
+	}
+	positions = nil // the compiler treats the SSA as immutable during lowering
+	block.Instrs = []ssa.Instruction{producer, &ssa.DebugRef{}, consumer}
+	if !positions.immediatelyPrecedes(producer, consumer) {
+		t.Fatal("debug metadata interrupted executable adjacency")
+	}
+	positions = nil
+	block.Instrs = block.Instrs[:1]
+	if positions.immediatelyPrecedes(producer, consumer) || positions.immediatelyPrecedes(consumer, producer) {
+		t.Fatal("instructions removed from the block cannot be adjacent")
+	}
+}
+
 func TestCompileLargeNilDerefInterfaceGuards(t *testing.T) {
 	_, m := mustCompileLLPkgFromSrc(t, `
 package foo
+
+import _ "unsafe"
+
+//go:linkname keepAlive llgo.keepAlive
+func keepAlive(any)
 
 type large [1 << 21]byte
 type largeStruct struct {
@@ -174,6 +211,14 @@ func arrayIface(p *large) {
 	sink = *p
 }
 
+func savedIface(p *large, dst *byte) {
+	saved := *p
+	*dst = 42
+	sink = saved
+}
+
+func keep(p *large) { keepAlive(*p) }
+
 func standalone(p *large) {
 	_ = *p
 }
@@ -182,10 +227,23 @@ func fieldIface(p *holder) {
 	sink = p.value
 }
 `)
-	ir := m.String()
-	for _, want := range []string{"AssertNilDeref", "Typedmemmove"} {
-		if !strings.Contains(ir, want) {
-			t.Fatalf("compiled IR missing %s for large nil-deref guard path:\n%s", want, ir)
+	array := mustNamedFunction(t, m, "foo.arrayIface").String()
+	if strings.Count(array, "AssertNilDeref") != 1 || !strings.Contains(array, "Typedmemmove") || strings.Contains(array, "load [2097152 x i8]") {
+		t.Fatalf("adjacent boxing should check and copy directly from the pointer:\n%s", array)
+	}
+	saved := mustNamedFunction(t, m, "foo.savedIface").String()
+	beforeStore, _, ok := strings.Cut(saved, "store i8 42")
+	if !ok || !strings.Contains(beforeStore, "load [2097152 x i8]") || strings.Contains(saved, "Typedmemmove") {
+		t.Fatalf("delayed boxing should use the value loaded before the store:\n%s", saved)
+	}
+	keep := mustNamedFunction(t, m, "foo.keep").String()
+	if !strings.Contains(keep, "load [2097152 x i8]") || strings.Contains(keep, "Typedmemmove") {
+		t.Fatalf("KeepAlive should consume the evaluated value in its data-only box:\n%s", keep)
+	}
+	for _, name := range []string{"standalone", "fieldIface"} {
+		ir := mustNamedFunction(t, m, "foo."+name).String()
+		if !strings.Contains(ir, "AssertNilDeref") {
+			t.Fatalf("%s missing nil check:\n%s", name, ir)
 		}
 	}
 }
