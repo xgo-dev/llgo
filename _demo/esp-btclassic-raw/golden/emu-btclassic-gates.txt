@@ -1,0 +1,71 @@
+# Golden for the bare-metal classic-BT (Bluedroid SPP) gate run
+# (_demo/esp-btclassic-raw main.go), captured from an acceptance run
+# (esp-emu v1.2.0, esp32s31, host peer bumble_spp_peer.py on 127.0.0.1:9544).
+#
+# Scope: every "btc-raw:" line that states gate semantics - the boot marker,
+# the gate banners and verdicts, and the per-gate evidence lines. The run also
+# prints OS-level diagnostics that are NOT part of the golden (the periodic
+# timer/queue/mutex registration dumps with heap addresses, the sem/give
+# traces, and the BlkStats block on FAIL paths): addresses legitimately move
+# between builds and the trace counts depend on timing.
+#
+# Floater rule. Everything a `*` replaces comes from the peer script or the
+# emu controller, not from the firmware under test:
+#
+#   scn=                      the RFCOMM server channel the SPP record binds;
+#                             Bluedroid records the requested SCN, but the
+#                             value is an SDP-facing peer artifact
+#   handle=, peer=            the controller-assigned SPP slot handle (129 =
+#                             first slot on the BTC layer) and the host peer's
+#                             address, both fixed by bumble_spp_peer.py /
+#                             the controller model
+#   peer_initiated=           which side's DISC won the close race: the peer
+#                             closes right after its last write, the firmware
+#                             closes when it has the whole stream; either
+#                             direction is a legal teardown of gate C4
+#   acl disc event / links=   the ACL disconnect completion rides the
+#                             emulated link and may or may not land inside
+#                             the telemetry window; links= is reported either
+#                             way (0 = teardown observed from the controller
+#                             side, which is exact whenever printed)
+#
+# Everything else is exact, and each of those values was produced by the
+# firmware:
+#
+#   rx= 12800                 the full peer payload (25 x 512 B) as the
+#                             firmware counted it, byte for byte
+#   marker= 1024              the 1 KiB marker block the firmware wrote
+#                             mid-stream (the peer independently verifies
+#                             its bytes and prints "marker verified")
+#   pattern=ok                the firmware's own stream check: byte i of the
+#                             inbound stream carried 0x30 + (i/512)%10
+#   the GATE verdicts         the firmware's own gate state machine
+#
+# Regression check (the console is a USB-Serial/JTAG stream, so its lines end
+# in CR/LF: strip the CR before comparing):
+#   grep -aE '^btc-raw: (boot|gate|GATE|spp |rx=|acl |done)' <emu log> \
+#     | tr -d '\r' | sed -E \
+#       -e 's/scn= +[0-9]+/scn=*/' \
+#       -e 's/handle= +[0-9]+/handle=*/' \
+#       -e 's/peer=.*//' \
+#       -e 's/peer_initiated= +[01]/peer_initiated=*/' \
+#       -e 's/acl disc event not seen \(links= +[0-9]+ \)/acl disc event not seen (links=*)/' \
+#       -e 's/acl links= +[0-9]+/acl links=*/' \
+#     | diff - <this file, comments excluded>
+# A diff means the gate sequence's behavior changed: the golden only grows by
+# appending a phase, never by editing an existing line.
+btc-raw: boot
+btc-raw: gate C1 controller init + bluedroid enable
+btc-raw: GATE1 OK (stack up)
+btc-raw: gate C2 name + discoverable + spp listen
+btc-raw: spp listening scn=*
+btc-raw: GATE2 OK (spp server up)
+btc-raw: gate C3 waiting for the peer to page in
+btc-raw: spp open handle=*  status= 0
+btc-raw: GATE3 OK (spp channel open)
+btc-raw: gate C4 spp round-trip
+btc-raw: spp closed handle=*  peer_initiated=*
+btc-raw: rx= 12800  marker= 1024  pattern=ok
+btc-raw: acl disc event not seen (links=*)
+btc-raw: GATE4 OK (spp round-trip)
+btc-raw: done

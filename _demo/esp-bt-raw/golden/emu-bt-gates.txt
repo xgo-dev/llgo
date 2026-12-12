@@ -1,0 +1,80 @@
+# Golden for the bare-metal BLE gate run (_demo/esp-bt-raw main.go), captured
+# from an acceptance run (esp-emu v1.2.0, esp32s31, host peer
+# ../esp-idf-ble/idfproj/host/bumble_peer.py on 127.0.0.1:9544).
+#
+# Scope: every "bt-raw:" line that states gate semantics - the boot marker,
+# the gate banners and verdicts, and the per-gate evidence lines. The run
+# also prints OS-level diagnostics that are NOT part of the golden (the
+# BlkStats block on FAIL paths, timer/queue/mutex registration traces with
+# heap addresses, sync-wait heartbeat lines): addresses legitimately move
+# between builds and the trace counts depend on timing.
+#
+# Floater rule. Everything a `*` replaces comes from the peer script or the
+# emu controller, not from the firmware under test:
+#
+#   addr=, type=              the host peer's advertised address and its type
+#                             (1 = random static), fixed by bumble_peer.py
+#   adv reports=              how many reports arrive inside the 2 s scan
+#                             window; the Bumble LocalLink repeats the peer's
+#                             advertisement, so the count varies with timing
+#   conn handle=              the controller's connection handle (1 for the
+#                             first connection on a Bumble LocalLink)
+#   svc start=/end=,          the peer's attribute table handles (Bumble's GAP
+#   chr handle=               + GATT services plus the script's FFF0 and
+#                             128-bit services); role= is the firmware's own
+#                             classification (1 = echo, 2 = notify, 3 = CCCD)
+#                             and is exact
+#   read len=/val=            the echo characteristic's initial value, which
+#                             is empty in the peer script
+#
+# Everything else is exact, and each of those values was produced by the
+# firmware:
+#
+#   notify len=16 val=6c:..   exactly the bytes the gate wrote to FFF1: the
+#                             peer stores them and pushes the same bytes back
+#                             as a notification on FFF2, so the payload is
+#                             firmware input returning to the firmware
+#                             (match=true is the firmware's own comparison)
+#   reason=531                the disconnect reason the firmware itself sent
+#                             (BLE_ERR_REM_USER_CONN_TERM = 0x213), echoed
+#                             back by the peer's disconnect event
+#   the GATE verdicts         the firmware's own gate state machine
+#
+# Regression check (the console is a USB-Serial/JTAG stream, so its lines end
+# in CR/LF: strip the CR before comparing):
+#   grep -aE '^bt-raw: (boot|gate|GATE|peer found|conn handle|svc start|chr handle|read issued|read len|notify |disconnected|done)' <emu log> \
+#     | tr -d '\r' | sed -E \
+#       -e 's/peer found addr=.*/peer found addr=* type=*/' \
+#       -e 's/adv reports=.*/adv reports=*)/' \
+#       -e 's/conn handle=.*/conn handle=*/' \
+#       -e 's/svc start=.* end=.*/svc start=* end=*/' \
+#       -e 's/chr handle=[ 0-9]+ (role= [0-9])/chr handle=* \1/' \
+#       -e 's/read len=.* val=.*/read len=* val=/' \
+#       -e 's/notify len= +([0-9]+) +val= +([0-9a-f:]+) +match= +(true|false)/notify len=\1 val=\2 match=\3/' \
+#       -e 's/disconnected reason= +([0-9]+)/disconnected reason=\1/' \
+#     | diff - <this file, comments excluded>
+# A diff means the gate sequence's behavior changed: the golden only grows by
+# appending a phase, never by editing an existing line.
+bt-raw: boot
+bt-raw: gate1 controller init + host sync
+bt-raw: GATE1 OK (synced)
+bt-raw: gate2 scan
+bt-raw: peer found addr=* type=*
+bt-raw: GATE2 OK (adv reports=*)
+bt-raw: gate3 connect
+bt-raw: conn handle=*
+bt-raw: GATE3 OK (connected)
+bt-raw: gate4 gatt
+bt-raw: svc start=* end=*
+bt-raw: svc start=* end=*
+bt-raw: svc start=* end=*
+bt-raw: svc start=* end=*
+bt-raw: chr handle=* role= 1
+bt-raw: chr handle=* role= 2
+bt-raw: chr handle=* role= 3
+bt-raw: read issued
+bt-raw: read len=* val=
+bt-raw: notify len=16 val=6c:6c:67:6f:2d:62:74:2d:72:61:77:2d:65:63:68:6f match=true
+bt-raw: disconnected reason=531
+bt-raw: GATE4 OK (gatt round-trip)
+bt-raw: done

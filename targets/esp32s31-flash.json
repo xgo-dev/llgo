@@ -1,0 +1,9 @@
+{
+	"inherits": [
+		"esp32s31-flash-basic"
+	],
+	"default-stack-size": 8192,
+	"extra-files": [
+		"targets/device/esp/esp32s31.c"
+	]
+}

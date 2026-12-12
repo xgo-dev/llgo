@@ -1,0 +1,12 @@
+idfparts/lib/
+idfparts/lib-soft/
+idfparts/rom/
+idfparts/sdkconfig.h
+idfparts/bootloader.bin
+idfparts/partition-table.bin
+osal/link_args.go
+flash.bin
+*.bin.bin
+*.bin.elf
+wifi.bin*
+emu-*.log

@@ -710,6 +710,9 @@ func buildInvocation(inv Invocation, plan *initialBuildPlan) (result []Package, 
 	if err := validatePCLNMode(conf); err != nil {
 		return nil, err
 	}
+	if err := validateBaremetalFiber(conf, &export); err != nil {
+		return nil, err
+	}
 	resolveTestPthreadStackSize(conf)
 	if err := validateWASIThreads(conf); err != nil {
 		return nil, err
@@ -729,6 +732,7 @@ func buildInvocation(inv Invocation, plan *initialBuildPlan) (result []Package, 
 	if conf.AppExt == "" {
 		conf.AppExt = defaultAppExt(conf)
 	}
+	purgeStaleOutputs(conf)
 	applyBuildModeCompileFlags(conf.BuildMode, export.Toolchain, &export)
 	if err := resolveDebugArtifactMode(conf, &export); err != nil {
 		return nil, err
@@ -802,6 +806,35 @@ func buildInvocation(inv Invocation, plan *initialBuildPlan) (result []Package, 
 	}
 	goBuildFlags = append(goBuildFlags, loaderFlags...)
 	ownsOverlay := conf.sourceOverlayFile == ""
+	// Resolve the source toolchain before the overlay is materialized: the
+	// driver-visible runtime patches (//llgo:driver) join conf.SourceOverlay
+	// and must be part of this one materialization. The result is reused for
+	// the patch wiring below, so both views select identical files.
+	sourceGo, err := resolveSourceGoConfig(commandEnv{dir: dir, environ: withEnv(commands.environ, "GOOS="+conf.Goos, "GOARCH="+conf.Goarch)}, conf.GOEXPERIMENT, goBuildFlags...)
+	if err != nil {
+		return nil, err
+	}
+	sourceCgoEnabled := sourceGo.CGO_ENABLED == "1"
+	driverPatchFiles, driverDelivered, err := driverPatchOverlayForRuntime(env.LLGoRuntimeDir(), sourceGo.GOROOT, sourcePatchBuildContext{
+		goos:       conf.Goos,
+		goarch:     conf.Goarch,
+		goversion:  sourceGo.GOVERSION,
+		toolTags:   sourceGo.toolTags,
+		buildFlags: goBuildFlags,
+		targetTags: export.BuildTags,
+		cgoEnabled: &sourceCgoEnabled,
+	})
+	if err != nil {
+		return nil, err
+	}
+	if len(driverPatchFiles) != 0 {
+		if conf.SourceOverlay == nil {
+			conf.SourceOverlay = make(map[string]SourceOverlayFile, len(driverPatchFiles))
+		}
+		for name, file := range driverPatchFiles {
+			conf.SourceOverlay[name] = file
+		}
+	}
 	overlayFile, err := prepareSourceOverlay(conf)
 	if err != nil {
 		return nil, err
@@ -864,6 +897,10 @@ func buildInvocation(inv Invocation, plan *initialBuildPlan) (result []Package, 
 	prog.EnableCooperativeSafepoints(wasmGC || wasmWorkers.Enabled())
 	if conf.PthreadStackSize > 0 {
 		prog.SetPthreadStackSize(uint64(conf.PthreadStackSize))
+	} else if stack := fiberDefaultGoroutineStackSize(conf, &export); stack > 0 {
+		// Baremetal fiber targets take their goroutine stack size from the
+		// target default-stack-size; an explicit stack size always wins.
+		prog.SetPthreadStackSize(stack)
 	}
 	prog.EnableLTOPluginMarkers(conf.LTOPlugin.Enabled())
 	prog.EnableCodeViewDebugInfo(emitCodeView)
@@ -913,10 +950,6 @@ func buildInvocation(inv Invocation, plan *initialBuildPlan) (result []Package, 
 	if conf.GoFlagsParsed {
 		cfg.Env = withEnv(cfg.Env, "GOFLAGS= ")
 	}
-	sourceGo, err := resolveSourceGoConfig(commandEnv{dir: cfg.Dir, environ: cfg.Env}, conf.GOEXPERIMENT, cfg.BuildFlags...)
-	if err != nil {
-		return nil, err
-	}
 	sourcePatchGOROOT, sourceReleaseGoVersion := sourceGo.GOROOT, sourceGo.releaseVersion()
 	conf.GOEXPERIMENT = sourceGo.GOEXPERIMENT
 	if conf.sourceGoVersion == "" {
@@ -955,7 +988,8 @@ func buildInvocation(inv Invocation, plan *initialBuildPlan) (result []Package, 
 		}
 	}
 	var llgoFiles map[string][]string
-	sourceCgoEnabled := sourceGo.CGO_ENABLED == "1"
+	// sourceCgoEnabled was resolved above for the driver patch view; the same
+	// pointer is shared with the GOROOT patch view below.
 	sourceTargetTags := slices.Clone(export.BuildTags)
 	if embeddedSizePruningConfig(conf, export, frontendOptions) {
 		sourceTargetTags = append(sourceTargetTags, "llgo.size.embedded")
@@ -993,6 +1027,23 @@ func buildInvocation(inv Invocation, plan *initialBuildPlan) (result []Package, 
 		return nil, err
 	}
 	dedup.SetLLGoFiles(llgoFiles)
+
+	// Patch files marked //llgo:driver were already folded into the driver's
+	// -overlay view before it materialized (see the sourceGo hoist above);
+	// the driver delivers them to the parser through CompiledGoFiles, so the
+	// LLGo-only llgoFiles list must not repeat them - a second copy would
+	// redeclare the declarations.
+	if len(driverDelivered) != 0 {
+		if files := llgoFiles["runtime"]; len(files) != 0 {
+			kept := files[:0]
+			for _, file := range files {
+				if !slices.Contains(driverDelivered, file) {
+					kept = append(kept, file)
+				}
+			}
+			llgoFiles["runtime"] = kept
+		}
+	}
 	cfg.ParseFile = func(fset *token.FileSet, filename string, src []byte) (*ast.File, error) {
 		if data, ok := conf.Overlay[filename]; ok {
 			src = data
@@ -1095,6 +1146,12 @@ func buildInvocation(inv Invocation, plan *initialBuildPlan) (result []Package, 
 		return nil, err
 	}
 
+	if len(altPkgs) == 0 {
+		// Loading the runtime normally fails loudly; a silent empty result
+		// would index out of range three lines down.
+		return nil, fmt.Errorf("runtime packages %s: no packages loaded (build tags %q)",
+			strings.Join(altPkgPaths, " "), conf.Tags)
+	}
 	prog.SetRuntime(altPkgs[0].Types)
 	var pythonPackage *types.Package
 	if python := dedup.Check(llssa.PkgPython); python != nil {
@@ -2500,12 +2557,14 @@ func buildAllPkgs(ctx *context, pkgs []*aPackage, verbose bool) ([]*aPackage, er
 
 	// Cross builds still defer all runtime preparation until ordinary package
 	// results show it is needed; unused target runtimes must remain untouched.
+	// The baremetal fiber scheduler always links the runtime for RunMain, so
+	// its targets always build it.
 	if err := buildPackageGroup(ctx, normalTasks, verbose); err != nil {
 		return nil, err
 	}
 	needRuntime, needPyInit := packageRuntimeNeeds(normalTasks)
 
-	if needRuntime || needPyInit {
+	if needRuntime || needPyInit || needsBaremetalFiberScheduler(ctx) {
 		if err := buildPackageGroup(ctx, runtimeTasks, verbose); err != nil {
 			return nil, err
 		}
@@ -2604,15 +2663,53 @@ func publishPackageArchive(ctx *context, task *packageBuildTask, verbose bool) e
 	return nil
 }
 
+func hasPkgDirVar(s string) bool {
+	return strings.Contains(s, "$LLGO_PKG_DIR") || strings.Contains(s, "${LLGO_PKG_DIR}")
+}
+
+func expandPkgDirArgs(s, pkgDir string, environ []string) []string {
+	expanded := os.Expand(s, func(key string) string {
+		if key == "LLGO_PKG_DIR" {
+			return filepath.ToSlash(pkgDir)
+		}
+		if environ != nil {
+			prefix := key + "="
+			for i := len(environ) - 1; i >= 0; i-- {
+				if strings.HasPrefix(environ[i], prefix) {
+					return strings.TrimPrefix(environ[i], prefix)
+				}
+			}
+			return ""
+		}
+		return os.Getenv(key)
+	})
+	expanded = strings.TrimSpace(expanded)
+	if expanded == "" {
+		return nil
+	}
+	args, err := quoted.Split(expanded)
+	if err != nil {
+		return strings.Fields(expanded)
+	}
+	return args
+}
+
 func appendExternalLinkArgs(ctx *context, aPkg *aPackage, spec string) {
 	// need to be linked with external library
 	// format: ';' separated alternative link methods. e.g.
 	//   link: $LLGO_LIB_PYTHON; $(pkg-config --libs python3-embed); -lpython3
+	pkgDir := aPkg.Dir
+	if pkgDir == "" && len(aPkg.GoFiles) > 0 {
+		pkgDir = filepath.Dir(aPkg.GoFiles[0])
+	}
 	altParts := strings.Split(spec, ";")
 	expdArgs := make([]string, 0, len(altParts))
 	for _, alt := range altParts {
 		alt = strings.TrimSpace(alt)
-		if strings.ContainsRune(alt, '$') {
+		if hasPkgDirVar(alt) && pkgDir != "" {
+			expdArgs = append(expdArgs, expandPkgDirArgs(alt, pkgDir, ctx.commands.environ)...)
+			atomic.AddInt32(&ctx.nLibdir, 1)
+		} else if strings.ContainsRune(alt, '$') {
 			expdArgs = append(expdArgs, xenv.ExpandEnvToArgsWith(alt, ctx.commands.dir, ctx.commands.environ)...)
 			atomic.AddInt32(&ctx.nLibdir, 1)
 		} else {
@@ -2954,7 +3051,9 @@ func planMainLink(ctx *context, pkg *packages.Package, pkgs []*aPackage) (*mainL
 		configureEmbeddedPrintf(ctx, linkedOrder, needRuntime, rtLinkArgs)
 
 	// Only link runtime objects when needed (or for host builds where runtime is always required).
-	linkRuntime := needRuntime || needPyInit || ctx.buildConf.Target == ""
+	// The baremetal fiber scheduler's RunMain lives in the runtime package, so
+	// its targets always link it.
+	linkRuntime := needRuntime || needPyInit || needsBaremetalFiberScheduler(ctx) || ctx.buildConf.Target == ""
 	if linkRuntime {
 		linkArgs = append(linkArgs, rtLinkArgs...)
 		archiveInputs = append(archiveInputs, rtLinkInputs...)
@@ -2974,7 +3073,7 @@ func planMainLink(ctx *context, pkg *packages.Package, pkgs []*aPackage) (*mainL
 		// rather than by the presence of those archives on the link command.
 		// genMainModule supplies runtime.main/runtime.goexit records separately.
 		metadataOrder := linkedOrder
-		if !needRuntime && !needPyInit && !needsWasmRuntimeScheduler(ctx) && (ctx.prog == nil || !ctx.prog.NeedsLocalContext()) {
+		if !needRuntime && !needPyInit && !needsWasmRuntimeScheduler(ctx) && !needsBaremetalFiberScheduler(ctx) && (ctx.prog == nil || !ctx.prog.NeedsLocalContext()) {
 			metadataOrder = filterOutRuntimePkgs(linkedOrder)
 		}
 		funcInfo = prepareFuncInfoTableRecords(collectFuncInfo(metadataOrder), nil)
@@ -5175,6 +5274,14 @@ func isEnvOn(env string, defVal bool) bool {
 	return envVal == "1" || envVal == "true" || envVal == "on"
 }
 
+// isEnvExplicitlyOn reports whether env is set to an affirmative value.
+// Unlike isEnvOn with a default, leaving the variable unset fails the check,
+// letting callers distinguish the documented default from an explicit opt-in.
+func isEnvExplicitlyOn(env string) bool {
+	envVal := strings.ToLower(os.Getenv(env))
+	return envVal == "1" || envVal == "true" || envVal == "on"
+}
+
 // cacheEnabled checks if build cache is enabled.
 // Cache can be disabled by setting LLGO_BUILD_CACHE=off|0
 func cacheEnabled() bool {
@@ -5348,9 +5455,14 @@ func parseLLGoFileInputs(ctx *context, files string, pkg *packages.Package) []ll
 	}
 	dir := filepath.Dir(pkg.GoFiles[0])
 	args := make([]string, 0, 16)
-	if strings.HasPrefix(files, "$") { // has cflags
-		if pos := strings.IndexByte(files, ':'); pos > 0 {
-			cflags := xenv.ExpandEnvToArgsWith(files[:pos], ctx.commands.dir, ctx.commands.environ)
+	if pos := strings.IndexByte(files, ':'); pos > 0 {
+		prefix := files[:pos]
+		if hasPkgDirVar(prefix) {
+			cflags := expandPkgDirArgs(prefix, dir, ctx.commands.environ)
+			files = files[pos+1:]
+			args = append(args, cflags...)
+		} else if strings.HasPrefix(prefix, "$") { // has cflags
+			cflags := xenv.ExpandEnvToArgsWith(prefix, ctx.commands.dir, ctx.commands.environ)
 			files = files[pos+1:]
 			args = append(args, cflags...)
 		}

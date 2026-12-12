@@ -261,6 +261,12 @@ func Fread(data Pointer, size, count uintptr, fp FilePtr) uintptr
 //go:linkname Fflush C.fflush
 func Fflush(fp FilePtr) Int
 
+// Setbuf with a nil buffer switches the stream unbuffered (ISO C:
+// setbuf(fp, NULL) == setvbuf(fp, NULL, _IONBF, BUFSIZ), without having
+// to spell the libc-specific mode constant).
+//go:linkname Setbuf C.setbuf
+func Setbuf(fp FilePtr, buf Pointer)
+
 //go:linkname Fopen C.fopen
 func Fopen(c *Char, mod *Char) FilePtr
 
