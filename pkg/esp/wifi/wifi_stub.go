@@ -1,4 +1,4 @@
-//go:build !llgo.idf
+//go:build !llgo.idf && (!llgo || !baremetal)
 
 // Host build (go build / go vet / gopls): the C glue only exists in the
 // ESP-IDF link environment, so every binding returns errUnsupported and

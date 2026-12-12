@@ -253,8 +253,8 @@ func RunMain() {
 	}
 	addBaremetalAll(gp)
 	// The main fiber hosts package initialization too, so it scales the
-	// goroutine stack size up (4x) with the same 16 KiB floor.
-	mainStack := goroutineStackSize * 4
+	// goroutine stack size up (2x) with the same 16 KiB floor.
+	mainStack := goroutineStackSize * 2
 	if mainStack < defaultBaremetalMainStack {
 		mainStack = defaultBaremetalMainStack
 	}
@@ -467,6 +467,11 @@ func gopark() {
 	gp := getg()
 	casgstatus(gp, _Grunning, _Gwaiting)
 	fiberSwap(&gp.context.platform.context, &baremetalSched.system)
+}
+
+//export llgo_current_task
+func llgoCurrentTask() unsafe.Pointer {
+	return unsafe.Pointer(getg())
 }
 
 func goready(gp *g) {

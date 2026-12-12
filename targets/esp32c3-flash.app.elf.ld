@@ -31,6 +31,8 @@ SECTIONS
   {
     KEEP(*(.appdesc))
     *(.rodata .rodata.* .gnu.linkonce.r.*)
+    *(.rodata_wlog*)
+    *(.srodata .srodata.*)
     *(.rodata1)
     *(.sdata2 .sdata2.* .gnu.linkonce.s2.*)
     *(.sbss2 .sbss2.* .gnu.linkonce.sb2.*)
@@ -71,6 +73,7 @@ SECTIONS
   {
     _data_start = .;
     *(.data .data.* .gnu.linkonce.d.*)
+    *(.dram1 .dram1.*)
     SORT(CONSTRUCTORS)
     *(.data1)
     PROVIDE(__global_pointer$ = . + 0x800);
@@ -81,7 +84,28 @@ SECTIONS
 
   _text_off = _data_off
             + SIZEOF(.data)
+            + 8
+            + SIZEOF(.wifiiram)
             + 8;
+
+  /* WiFi blob instruction RAM (see esp32c3-flash.memory.ld for the SRAM
+   * aliasing rationale). Declared BEFORE .text so the .text.wifi_blob*
+   * inputs (the blob's heritage iram sections renamed by
+   * normalize-blobs.sh) are claimed here instead of being swallowed by
+   * .text's *(.text .text.*). */
+  .wifiiram WIFI_IRAM_DATA_BASE + 0x700000 : SUBALIGN(4)
+  {
+    _wifiiram_start = .;
+    *(.text.wifi_blob*)
+    *(.iram1 .iram1.*)
+    *(.wifi0iram .wifi0iram.*)
+    *(.wifirxiram .wifirxiram.*)
+    *(.wifislpiram .wifislpiram.*)
+    *(.wifislprxiram .wifislprxiram.*)
+    *(.wifiextrairam .wifiextrairam.*)
+    . = ALIGN(4);
+    _wifiiram_end = .;
+  } > iram_seg
 
   /* Code: mapped segment (IROM window). SUBALIGN(4) keeps the stored input
      placement alignment low so the explicit VMA (which mirrors the image
@@ -118,9 +142,32 @@ SECTIONS
     _end = .; PROVIDE (end = .);
   } > sram_seg
 
+  /* Dedicated DRAM for the wifi blob's allocator. It must live outside the
+     GC's conservative root window (which ends at _globals_end, i.e. the end
+     of .bss) and outside the GC heap (which starts at _heapStart), otherwise
+     either the collector walks blob buffers as if they were Go objects or the
+     blob's buffers get recycled under it. Only programs that reference the
+     section contribute bytes; everything else links it empty. */
+  .wifiarena (NOLOAD) :
+  {
+    . = ALIGN(16);
+    _arena_start = .;
+    KEEP(*(.wifiarena))
+    . = ALIGN(16);
+    _arena_end = .;
+  } > sram_seg
+
   /* The stack sits at the very top of the application SRAM; the heap gets
-     everything between .bss and the stack. */
-  .stack ORIGIN(sram_seg) + LENGTH(sram_seg) - STACK_SIZE (NOLOAD) :
+     everything between .bss and the wifi blob's IRAM segment (whose data
+     view occupies the top 50 KiB of the heap range, see
+     esp32c3-flash.memory.ld). */
+  /* R1139: the trap-path control globals sat in 0x3fc94400..44, inside
+     the DRAM window the blob PMP-locks once wifi_hwstart completes -
+     stores then faulted and wedged the trap dispatch into a PMP fault
+     loop (PC parked at the dispatch's own counter load). This fixed low
+     band is proven machine-mode writable: the R1138 gate flags at
+     0x3fc80a04/0c live in the same neighborhood and never faulted. */
+  .stack ORIGIN(sram_seg) + 0x46000 (NOLOAD) : /* 0x3FCC6000..0x3FCCA000, strictly above .wifiiram (max 0x3FCC6000) */
   {
     _stack_end = .;
     . += STACK_SIZE;
@@ -128,8 +175,16 @@ SECTIONS
     . = ALIGN(16);
   } > sram_seg
 
-  /* Check if data + heap + stack stays inside SRAM */
+  .exc_safe 0x3FCCA000 (NOLOAD) :
+  {
+    KEEP(*(.exc_safe))
+  } > sram_seg
+
+  /* Check physical SRAM non-overlap invariants */
   ASSERT(_end <= _stack_end, "region SRAM overflowed by .data and .bss sections")
+  ASSERT((_wifiiram_end - 0x700000) <= _stack_end, ".wifiiram physical SRAM overlaps .stack")
+  ASSERT(__stack <= _fiber_stack_pool_start, ".stack overlaps fiber stack pool")
+  ASSERT(_fiber_stack_pool_end <= _rom_slot_band_start, "fiber stack pool overlaps ROM slot band")
 
   /* Stabs debugging sections.  */
   .stab          0 : { *(.stab) }
@@ -160,7 +215,9 @@ SECTIONS
 }
 
 _globals_start = ALIGN(_data_start, 4);
-_globals_end = ALIGN(_end, 4);
-_heapStart = _end;
-_heapEnd = _stack_end;
+_globals_end = ALIGN(_end, 4);   /* end of .bss: the arena below is NOT a root */
+_heapStart = _arena_end;
+_heapEnd = WIFI_IRAM_DATA_BASE;
 _stack_top = __stack;
+
+ASSERT(_arena_end < WIFI_IRAM_DATA_BASE, "region SRAM overflowed into .wifiiram / zero GC heap")

@@ -7,7 +7,11 @@
 //
 //	wifi.go          public API, no build tag
 //	wifi_idf.go      //go:build llgo.idf - bodyless //go:linkname externs
-//	wifi_stub.go     //go:build !llgo.idf - host-build stubs (go vet/gopls)
+//	wifi_baremetal.go //go:build llgo && baremetal && !llgo.idf - the same
+//	                 ABI for bare-metal links (e.g. the esp32c3-flash
+//	                 espradio backend)
+//	wifi_stub.go     //go:build !llgo.idf && (!llgo || !baremetal) -
+//	                 host-build stubs (go vet/gopls)
 //	wifi_glue.c      glue/wifi_glue.c - ESP-IDF C glue template, compiled
 //	                 only under ESP_PLATFORM
 //

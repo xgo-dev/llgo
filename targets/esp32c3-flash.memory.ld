@@ -20,7 +20,7 @@ FLASH_BASE_ADDRESS = 0x42000000;
 FLASH_LEN = 0x400000; /* 4 MiB flash image */
 DROM_BASE_ADDRESS = 0x3C000000;
 SRAM_START_ADDRESS = 0x3FC80000;
-SRAM_LEN = 0x4E710;
+SRAM_LEN = 0x60000; /* extended to the real 400 KiB SRAM top: the fiber pool and .wifiarena2 live in the band the vendor reserved for its ROM slot table */
 
 CPU_FREQUENCY = 40000000; /* SYSTIMER rate on real silicon (40 MHz XTAL); the emu C3 model ticks at 16 MHz, which stretches emulated durations ~2.5x */
 UART0_BAUD = 115200;
@@ -53,16 +53,34 @@ PROVIDE ( USB_SERIAL_JTAG = 0x60043000 );
  * here so the largest single allocation a wifi task creation makes never
  * depends on heap contiguity. Live stacks are GC roots through the fiber
  * scheduler's StackRootsHook; free slots stay out of every scan. */
-PROVIDE ( _fiber_stack_pool_start = 0x3fcce720 );
-PROVIDE ( _fiber_stack_pool_end = 0x3fcdf400 );
+PROVIDE ( _fiber_stack_pool_start = 0x3fcca100 );
+PROVIDE ( _fiber_stack_pool_end = 0x3fcde000 ); /* 79.75 KiB free band below ROM lock counter (0x3fcde710) and ROM pointer slots (0x3fcdf830+) */
 
-PROVIDE ( _rom_slot_band_start = 0x3fcce720 );
+PROVIDE ( _rom_slot_band_start = 0x3fcdf800 ); /* ROM WiFi/BLE pointer slots (0x3fcdf830..0x3fcdfffc) */
 PROVIDE ( _rom_slot_band_end = 0x3fce0000 );
+
+/* WiFi blob IRAM: the blob's heritage sections (.wifi0iram/.iram1/.wifirxiram
+ * etc., renamed .text.wifi_blob* by normalize-blobs.sh) execute from SRAM on
+ * the vendor firmware, not from the flash XIP window.
+ *
+ * SRAM is one physical memory aliased at 0x3FC80000 (data view) and
+ * 0x40380000 (instruction view), offset 0x700000.
+ *
+ * Physical SRAM map (384 KiB: 0x3FC80000..0x3FCE0000, zero overlap):
+ *   0x3FC80000..0x3FCB8000  224 KiB  .data + .bss + .wifiarena + Go GC heap
+ *   0x3FCB8000..0x3FCC6000   56 KiB  .wifiiram (IRAM alias 0x403B8000..0x403C6000)
+ *   0x3FCC6000..0x3FCCA000   16 KiB  .stack (bootstrap / scheduler stack)
+ *   0x3FCCA000..0x3FCCA100  256 B    .exc_safe
+ *   0x3FCCA100..0x3FCDF000 83.75 KiB fiber stack pool (NOLOAD, runtime managed)
+ *   0x3FCDF800..0x3FCE0000    2 KiB  ROM WiFi/BLE pointer slots (GC root band)
+ */
+WIFI_IRAM_DATA_BASE = 0x3FCB8000;
 
 MEMORY
 {
   sram_seg  (RW)  : org = SRAM_START_ADDRESS, len = SRAM_LEN
   drom_seg  (R)   : org = DROM_BASE_ADDRESS,  len = FLASH_LEN
+  iram_seg  (RX)  : org = WIFI_IRAM_DATA_BASE + 0x700000, len = 0xE000
   flash_seg (RX)  : org = FLASH_BASE_ADDRESS, len = FLASH_LEN
 }
 

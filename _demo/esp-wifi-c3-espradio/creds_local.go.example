@@ -1,0 +1,8 @@
+// Copy this file to creds_local.go (gitignored) and fill in your AP credentials.
+// Leave wifiSSID empty to stop after WiFi scan (W3).
+package main
+
+const (
+	wifiSSID     = ""
+	wifiPassword = ""
+)

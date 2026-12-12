@@ -5,10 +5,12 @@ package runtime
 import (
 	"unsafe"
 	_ "unsafe"
+
+	c "github.com/xgo-dev/llgo/runtime/internal/clite"
 )
 
 // The fiber stack arena, from targets/esp32c3-flash.memory.ld: the free SRAM
-// between this target's main stack top and the ROM slot band.
+// between this target's main stack top and the ROM lock/slot area.
 //
 //go:linkname _fiberStackPoolStart C._fiber_stack_pool_start
 var _fiberStackPoolStart [0]byte
@@ -17,50 +19,55 @@ var _fiberStackPoolStart [0]byte
 var _fiberStackPoolEnd [0]byte
 
 const (
-	fiberPoolSlotSize = 8192 // the build's goroutine stack size
-	fiberPoolSlots    = 8
+	fiberPoolSlots = 6
 )
+
+// fiberPoolSlotSizes lists per-slot capacities ascending; served smallest first.
+// Total: 6 * 12 KiB = 72 KiB inside the 79.75 KiB pool [0x3fcca100, 0x3fcde000).
+var fiberPoolSlotSizes = [fiberPoolSlots]uintptr{12288, 12288, 12288, 12288, 12288, 12288}
 
 // fiberPoolUsed marks the slots the arena currently serves out.
 var fiberPoolUsed [fiberPoolSlots]bool
 
-// The wifi blob creates a task (one goroutine, one 8 KiB stack) when the
-// connect flow starts, late in the run. By then the 250 KiB collector heap is
-// fragmented by the scan's frame churn: gc() finds 120 KiB+ free but no
-// contiguous 8 KiB run, and the allocator panics with "out of memory". The
-// arena keeps goroutine stacks out of that heap entirely. Slots are zeroed on
-// release (the fresh-stack contract the guard canary relies on) and are only
-// reported as roots while live, through the fiber scheduler's
-// StackRootsHook.
 func init() {
 	start := uintptr(unsafe.Pointer(&_fiberStackPoolStart))
 	end := uintptr(unsafe.Pointer(&_fiberStackPoolEnd))
-	if end <= start || end-start < fiberPoolSlots*fiberPoolSlotSize {
+	var total uintptr
+	for i := 0; i < fiberPoolSlots; i++ {
+		total += fiberPoolSlotSizes[i]
+	}
+	if end <= start || end-start < total {
 		return
 	}
+	var slotBase [fiberPoolSlots]uintptr
+	var slotCap [fiberPoolSlots]uintptr
+	cur := start
+	for i := 0; i < fiberPoolSlots; i++ {
+		slotBase[i] = cur
+		slotCap[i] = fiberPoolSlotSizes[i]
+		cur += fiberPoolSlotSizes[i]
+	}
 	FiberStackAllocHook = func(size uintptr) unsafe.Pointer {
-		if size > fiberPoolSlotSize {
-			return nil
-		}
 		for i := 0; i < fiberPoolSlots; i++ {
-			if fiberPoolUsed[i] {
+			if fiberPoolUsed[i] || size > slotCap[i] {
 				continue
 			}
 			fiberPoolUsed[i] = true
-			p := unsafe.Pointer(start + uintptr(i)*fiberPoolSlotSize)
-			memclrNoHeapPointers(p, fiberPoolSlotSize)
+			p := unsafe.Pointer(slotBase[i])
+			c.Memset(p, 0, slotCap[i])
 			return p
 		}
 		return nil
 	}
 	FiberStackFreeHook = func(stack unsafe.Pointer) bool {
 		a := uintptr(stack)
-		if a < start || a >= start+uintptr(fiberPoolSlots)*fiberPoolSlotSize ||
-			(a-start)%fiberPoolSlotSize != 0 {
-			return false
+		for i := 0; i < fiberPoolSlots; i++ {
+			if a == slotBase[i] {
+				fiberPoolUsed[i] = false
+				c.Memset(stack, 0, slotCap[i])
+				return true
+			}
 		}
-		fiberPoolUsed[(a-start)/fiberPoolSlotSize] = false
-		memclrNoHeapPointers(stack, fiberPoolSlotSize)
-		return true
+		return false
 	}
 }
