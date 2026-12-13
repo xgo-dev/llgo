@@ -182,7 +182,7 @@ func espradio_task_get_current_task() unsafe.Pointer {
 }
 
 func safeGosched() bool {
-	if wifiIntsOff > 0 {
+	if wifiIntsOff > 0 || cInHWISR() {
 		return false
 	}
 	runtime.Gosched()

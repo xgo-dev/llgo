@@ -18,12 +18,37 @@
 #define C3_EXC_RTC_MAGIC    0xEC5A0001u
 
 __attribute__((used)) static uint32_t s_prev_mtvec;
+static volatile uint32_t s_trap_installed;
 static volatile uint32_t s_isr_kicked;
 static volatile uint32_t s_hw_wifi_isr_count;
+static volatile uint32_t s_hw_bt_isr_count;
 static volatile uint32_t s_hw_other_isr_count;
 
+typedef struct {
+    void (*fn)(void *);
+    void *arg;
+} c3_irq_slot_t;
+
+static c3_irq_slot_t s_c3_irq_slots[32];
+
 uint32_t espradio_c3_hw_isr_count(void) { return s_hw_wifi_isr_count; }
+uint32_t espradio_c3_hw_bt_isr_count(void) { return s_hw_bt_isr_count; }
 uint32_t espradio_c3_other_isr_count(void) { return s_hw_other_isr_count; }
+
+void espradio_c3_register_irq_handler(uint32_t inum, void (*fn)(void *), void *arg) {
+    if (inum == 0u || inum >= 32u) return;
+    s_c3_irq_slots[inum].arg = arg;
+    __asm__ volatile("fence rw, rw" ::: "memory");
+    s_c3_irq_slots[inum].fn = fn;
+    __asm__ volatile("fence rw, rw" ::: "memory");
+}
+
+void espradio_c3_unregister_irq_handler(uint32_t inum) {
+    if (inum == 0u || inum >= 32u) return;
+    s_c3_irq_slots[inum].fn = NULL;
+    s_c3_irq_slots[inum].arg = NULL;
+    __asm__ volatile("fence rw, rw" ::: "memory");
+}
 
 uint32_t espradio_c3_take_kick(void) {
     uint32_t v = s_isr_kicked;
@@ -73,8 +98,16 @@ void espradio_c3_irq_dispatch(uint32_t inum) {
         s_isr_kicked = 1u;
         return;
     }
+    if (inum > 0u && inum < 32u && s_c3_irq_slots[inum].fn != NULL) {
+        s_hw_bt_isr_count++;
+        espradio_enter_hw_isr();
+        s_c3_irq_slots[inum].fn(s_c3_irq_slots[inum].arg);
+        espradio_exit_hw_isr();
+        s_isr_kicked = 1u;
+        return;
+    }
     s_hw_other_isr_count++;
-    /* Mask any unexpected non-WiFi line so an unserviced level line cannot storm. */
+    /* Mask any unexpected line so an unserviced level line cannot storm. */
     if (inum > 0u && inum < 32u) {
         REG32(C3_INTC_ENABLE_REG) &= ~(1u << inum);
     }
@@ -88,7 +121,7 @@ void espradio_c3_irq_dispatch(uint32_t inum) {
  *   (preserves semihosting exit trap in esp32c3.c).
  * - Other synchronous exceptions: save snapshot to RTC RAM, print, and halt.
  */
-__attribute__((naked, aligned(4)))
+__attribute__((naked, aligned(4), section(".iram1.c3_trap")))
 void espradio_c3_trap_entry(void) {
     __asm__ volatile(
         "addi sp, sp, -80\n"
@@ -191,8 +224,9 @@ void espradio_c3_trap_entry(void) {
     );
 }
 
-/* 256-byte aligned vectored trap table (all 32 slots jump to espradio_c3_trap_entry). */
-__attribute__((naked, aligned(256)))
+/* 256-byte aligned vectored trap table at the start of .wifiiram (0x403B8000,
+ * guaranteeing strict 256-byte mtvec alignment and zero flash-cache latency). */
+__attribute__((naked, aligned(256), section(".c3_vectors")))
 static void espradio_c3_vector_table(void) {
     __asm__ volatile(
         ".option push\n"
@@ -204,14 +238,32 @@ static void espradio_c3_vector_table(void) {
     );
 }
 
+/* Install our trap vector once (idempotent so WiFi and BLE can initialize in any order). */
+void espradio_c3_ensure_trap_vector(void) {
+    if (s_trap_installed) {
+        return;
+    }
+    uint32_t prev;
+    __asm__ volatile("csrr %0, mtvec" : "=r"(prev));
+    s_prev_mtvec = prev & ~3u;
+    uintptr_t vec = ((uintptr_t)espradio_c3_vector_table) | 1u;
+    __asm__ volatile("csrw mtvec, %0" : : "r"(vec));
+    REG32(C3_INTC_THRESH_REG) = 1u;
+    __asm__ volatile("fence iorw, iorw" ::: "memory");
+    s_trap_installed = 1u;
+}
+
+/* Enable global RISC-V machine interrupts (mstatus.MIE) for real-time BLE RF ISRs. */
+void espradio_c3_enable_global_mie(void) {
+    espradio_c3_ensure_trap_vector();
+    __asm__ volatile("csrsi mstatus, 8" ::: "memory");
+    __asm__ volatile("fence iorw, iorw" ::: "memory");
+}
+
 /* Install our trap vector and enable CPU interrupt 1 (edge initially, raised to
  * priority 6 > threshold 1; espradio_wifi_int_to_level() switches to level after
  * esp_wifi_init_internal() registers the blob ISR). */
 void espradio_c3_enable_wifi_isr(void) {
-    uint32_t prev;
-    __asm__ volatile("csrr %0, mtvec" : "=r"(prev));
-    s_prev_mtvec = prev & ~3u;
-
     /* Mask WiFi line while installing vector. */
     REG32(C3_INTC_ENABLE_REG) &= ~(1u << C3_WIFI_CPU_INT);
     REG32(C3_INTC_CLEAR_REG)  |=  (1u << C3_WIFI_CPU_INT);
@@ -219,13 +271,12 @@ void espradio_c3_enable_wifi_isr(void) {
     REG32(C3_INTC_TYPE_REG)   |=  (1u << C3_WIFI_CPU_INT); /* edge until wifi_init done */
     REG32(C3_INTC_PRI_REG(C3_WIFI_CPU_INT)) = 6u;
 
-    uintptr_t vec = ((uintptr_t)espradio_c3_vector_table) | 1u;
-    __asm__ volatile("csrw mtvec, %0" : : "r"(vec));
-    REG32(C3_INTC_THRESH_REG) = 1u;
-    __asm__ volatile("fence iorw, iorw" ::: "memory");
+    espradio_c3_ensure_trap_vector();
     REG32(C3_INTC_ENABLE_REG) |= (1u << C3_WIFI_CPU_INT);
-    /* Keep global MIE masked; schedOnce() polls the blob WiFi ISR cleanly in task context. */
-    __asm__ volatile("csrci mstatus, 8" ::: "memory");
+    /* Keep global MIE masked unless BLE has enabled real-time RF interrupts. */
+    if (!s_hw_bt_isr_count && s_c3_irq_slots[28].fn == NULL && s_c3_irq_slots[30].fn == NULL) {
+        __asm__ volatile("csrci mstatus, 8" ::: "memory");
+    }
     __asm__ volatile("fence iorw, iorw" ::: "memory");
 }
 

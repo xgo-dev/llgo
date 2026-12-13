@@ -54,7 +54,7 @@ PROVIDE ( USB_SERIAL_JTAG = 0x60043000 );
  * depends on heap contiguity. Live stacks are GC roots through the fiber
  * scheduler's StackRootsHook; free slots stay out of every scan. */
 PROVIDE ( _fiber_stack_pool_start = 0x3fcca100 );
-PROVIDE ( _fiber_stack_pool_end = 0x3fcde000 ); /* 79.75 KiB free band below ROM lock counter (0x3fcde710) and ROM pointer slots (0x3fcdf830+) */
+PROVIDE ( _fiber_stack_pool_end = 0x3fcde100 ); /* 80 KiB free band below ROM lock counter (0x3fcde710) and ROM pointer slots (0x3fcdf830+) */
 
 PROVIDE ( _rom_slot_band_start = 0x3fcdf800 ); /* ROM WiFi/BLE pointer slots (0x3fcdf830..0x3fcdfffc) */
 PROVIDE ( _rom_slot_band_end = 0x3fce0000 );
@@ -67,20 +67,20 @@ PROVIDE ( _rom_slot_band_end = 0x3fce0000 );
  * 0x40380000 (instruction view), offset 0x700000.
  *
  * Physical SRAM map (384 KiB: 0x3FC80000..0x3FCE0000, zero overlap):
- *   0x3FC80000..0x3FCB8000  224 KiB  .data + .bss + .wifiarena + Go GC heap
- *   0x3FCB8000..0x3FCC6000   56 KiB  .wifiiram (IRAM alias 0x403B8000..0x403C6000)
+ *   0x3FC80000..0x3FCBA000  232 KiB  .data + .bss + .wifiarena + Go GC heap
+ *   0x3FCBA000..0x3FCC6000   48 KiB  .wifiiram (IRAM alias 0x403BA000..0x403C6000)
  *   0x3FCC6000..0x3FCCA000   16 KiB  .stack (bootstrap / scheduler stack)
  *   0x3FCCA000..0x3FCCA100  256 B    .exc_safe
- *   0x3FCCA100..0x3FCDF000 83.75 KiB fiber stack pool (NOLOAD, runtime managed)
+ *   0x3FCCA100..0x3FCDE100   80 KiB  fiber stack pool (NOLOAD, runtime managed)
  *   0x3FCDF800..0x3FCE0000    2 KiB  ROM WiFi/BLE pointer slots (GC root band)
  */
-WIFI_IRAM_DATA_BASE = 0x3FCB8000;
+WIFI_IRAM_DATA_BASE = 0x3FCBA000;
 
 MEMORY
 {
   sram_seg  (RW)  : org = SRAM_START_ADDRESS, len = SRAM_LEN
   drom_seg  (R)   : org = DROM_BASE_ADDRESS,  len = FLASH_LEN
-  iram_seg  (RX)  : org = WIFI_IRAM_DATA_BASE + 0x700000, len = 0xE000
+  iram_seg  (RX)  : org = WIFI_IRAM_DATA_BASE + 0x700000, len = 0xC000
   flash_seg (RX)  : org = FLASH_BASE_ADDRESS, len = FLASH_LEN
 }
 

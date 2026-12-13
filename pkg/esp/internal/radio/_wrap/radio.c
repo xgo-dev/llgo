@@ -342,13 +342,9 @@ esp_err_t espradio_wifi_init(void) {
     espradio_bt_irq_prewire();
     RADIO_DBG("espradio: after bt_irq_prewire\n");
 
-    extern void espradio_coex_adapter_init(void);
-    espradio_coex_adapter_init();
-    RADIO_DBG("espradio: after coex_adapter_init\n");
-    extern esp_err_t coex_pre_init(void);
-    RADIO_DBG("espradio: calling coex_pre_init\n");
-    esp_err_t coex_rc = coex_pre_init();
-    RADIO_DBG("espradio: coex_pre_init returned %d\n", (int)coex_rc);
+    extern esp_err_t espradio_coex_pre_init_once(void);
+    esp_err_t coex_rc = espradio_coex_pre_init_once();
+    RADIO_DBG("espradio: coex_pre_init_once returned %d\n", (int)coex_rc);
     RADIO_DBG("espradio: before esp_wifi_init_internal cfg.osi_funcs=%p\n", (void*)cfg.osi_funcs);
     RADIO_DBG("espradio: &cfg=%p s_heap=%p cfg.magic=%08x\n",
               (void*)&cfg, (void*)s_heap_osi_funcs, (unsigned)cfg.magic);
@@ -373,6 +369,29 @@ esp_err_t espradio_wifi_init(void) {
         extern esp_err_t esp_supplicant_init(void);
         esp_err_t sup_rc = esp_supplicant_init();
         RADIO_DBG("espradio: esp_supplicant_init -> %d\n", (int)sup_rc);
+#if CONFIG_IDF_TARGET_ESP32C3
+        /* IDF v6.1.1 libnet80211.a reads slot 27 (offset 0x6c: wpa_parse_wpa_ie_scan_only)
+         * from struct wpa_funcs, whereas prebuilt libwpa_supplicant.a allocates 27 slots
+         * (0x6c bytes). Re-allocate a 28-slot (0x70-byte) copy with slot 27 zeroed so
+         * libnet80211 cleanly falls back to slot 15 (wpa_parse_wpa_ie) without OOB read. */
+        if (sup_rc == 0) {
+            extern void *wpa_cb;
+            extern int esp_wifi_register_wpa_cb_internal(void *cb);
+            extern void *espradio_arena_calloc(size_t nmemb, size_t size);
+            extern void espradio_arena_free(void *ptr);
+            if (wpa_cb != NULL) {
+                void **grown = (void **)espradio_arena_calloc(28, sizeof(void *));
+                if (grown != NULL) {
+                    memcpy(grown, wpa_cb, 27 * sizeof(void *));
+                    grown[27] = NULL;
+                    void *old = wpa_cb;
+                    wpa_cb = grown;
+                    esp_wifi_register_wpa_cb_internal(grown);
+                    espradio_arena_free(old);
+                }
+            }
+        }
+#endif
     }
     return ret;
 }

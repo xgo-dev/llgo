@@ -904,35 +904,36 @@ void espradio_timer_fire(void *ptimer);
  * 1:1 compatibility with esp-wifi timer_compat: timer_setfn only registers callback/arg
  * and clears active state; the callback executes only via timer_arm/timer_arm_us.
  *************************************************************************/
+#if CONFIG_IDF_TARGET_ESP32C3
+#define C3_COEX_INTC_THRESH_REG (*(volatile uint32_t *)0x600C2194u)
+static inline uint32_t c3_timer_lock(void) {
+    uint32_t prev = C3_COEX_INTC_THRESH_REG;
+    C3_COEX_INTC_THRESH_REG = 15u;
+    __asm__ volatile("fence iorw, iorw" ::: "memory");
+    return prev;
+}
+static inline void c3_timer_unlock(uint32_t prev) {
+    __asm__ volatile("fence iorw, iorw" ::: "memory");
+    C3_COEX_INTC_THRESH_REG = prev;
+    __asm__ volatile("fence iorw, iorw" ::: "memory");
+}
+#else
+static inline uint32_t c3_timer_lock(void) { return 0; }
+static inline void c3_timer_unlock(uint32_t prev) { (void)prev; }
+#endif
+
 static void espradio_timer_setfn(void *ptimer, void *pfunction, void *parg) {
 #if ESPRADIO_OSI_DEBUG
     printf("osi: timer_setfn ptimer=%p fn=%p arg=%p\n", (void *)ptimer, (void *)pfunction, (void *)parg);
 #endif
+    uint32_t lk = c3_timer_lock();
     if (ptimer) {
         struct ets_timer *t = (struct ets_timer *)ptimer;
-#if ESPRADIO_OSI_DEBUG
-        printf("osi: timer_setfn before ptimer=%p expire=%lu period=%lu func=%p priv=%p next=%p\n",
-               (void *)ptimer,
-               (unsigned long)t->expire,
-               (unsigned long)t->period,
-               (void *)t->func,
-               t->priv,
-               (void *)t->next);
-#endif
         t->next = NULL;
         t->period = 0;
         t->func = (void (*)(void *))pfunction;
         t->priv = parg;
         t->expire = 0;
-#if ESPRADIO_OSI_DEBUG
-        printf("osi: timer_setfn after  ptimer=%p expire=%lu period=%lu func=%p priv=%p next=%p\n",
-               (void *)ptimer,
-               (unsigned long)t->expire,
-               (unsigned long)t->period,
-               (void *)t->func,
-               t->priv,
-               (void *)t->next);
-#endif
     }
     int i = timer_slot_alloc(ptimer);
     if (i >= 0) {
@@ -944,21 +945,25 @@ static void espradio_timer_setfn(void *ptimer, void *pfunction, void *parg) {
         timer_slots[i].interval_us = 0;
         timer_slots[i].deadline_us = 0;
     }
+    c3_timer_unlock(lk);
     // IDF-compatible behavior: timer_setfn only registers callback/arg.
 }
 
 static void espradio_timer_disarm(void *timer) {
+    uint32_t lk = c3_timer_lock();
     int i = timer_slot_find(timer);
     if (i >= 0) {
         timer_slots[i].active = false;
         timer_slots[i].pending_setfn = false;
     }
+    c3_timer_unlock(lk);
 }
 
 static void espradio_timer_done(void *ptimer) {
 #if ESPRADIO_OSI_DEBUG
     printf("osi: timer_done ptimer=%p\n", (void *)ptimer);
 #endif
+    uint32_t lk = c3_timer_lock();
     int i = timer_slot_find(ptimer);
     if (i >= 0) {
         timer_slots[i].active = false;
@@ -975,6 +980,7 @@ static void espradio_timer_done(void *ptimer) {
         t->priv = NULL;
         t->func = NULL;
     }
+    c3_timer_unlock(lk);
 }
 
 /**************************************************************************
@@ -992,8 +998,11 @@ static void espradio_timer_arm(void *timer, uint32_t tmout, bool repeat) {
 #if ESPRADIO_OSI_DEBUG
     printf("osi: timer_arm timer=%p tmout=%lu repeat=%d\n", (void *)timer, (unsigned long)tmout, (int)repeat);
 #endif
+    uint64_t now = espradio_time_us_now();
+    uint32_t lk = c3_timer_lock();
     int i = timer_slot_find(timer);
     if (i < 0) {
+        c3_timer_unlock(lk);
 #if ESPRADIO_OSI_DEBUG
         printf("osi: timer_arm not found timer=%p\n", timer);
 #endif
@@ -1001,12 +1010,12 @@ static void espradio_timer_arm(void *timer, uint32_t tmout, bool repeat) {
     }
     uint64_t us = (uint64_t)tmout * 1000ULL;
     if (us == 0) us = 1;
-    uint64_t now = espradio_time_us_now();
     timer_slots[i].active = true;
     timer_slots[i].periodic = repeat;
     timer_slots[i].pending_setfn = false;
     timer_slots[i].interval_us = us;
     timer_slots[i].deadline_us = now + us;
+    c3_timer_unlock(lk);
     if (tmout == 0) {
         espradio_timer_fire(timer);
         return;
@@ -1017,11 +1026,13 @@ void espradio_timer_fire(void *ptimer) {
 #if ESPRADIO_OSI_DEBUG
     printf("osi: timer_fire begin ptimer=%p\n", (void *)ptimer);
 #endif
+    uint32_t lk = c3_timer_lock();
     int i = timer_slot_find(ptimer);
     void (*fn)(void *) = NULL;
     void *arg = NULL;
     if (i >= 0) {
         if (!timer_slots[i].active) {
+            c3_timer_unlock(lk);
 #if ESPRADIO_OSI_DEBUG
             printf("osi: timer_fire skip inactive ptimer=%p\n", (void *)ptimer);
 #endif
@@ -1040,6 +1051,7 @@ void espradio_timer_fire(void *ptimer) {
         fn = t->func;
         arg = t->priv;
     }
+    c3_timer_unlock(lk);
  #if ESPRADIO_OSI_DEBUG
     printf("osi: timer_fire resolved ptimer=%p slot=%d fn=%p arg=%p\n", (void *)ptimer, i, (void *)fn, arg);
  #endif
@@ -1069,8 +1081,11 @@ static void espradio_timer_arm_us(void *ptimer, uint32_t us, bool repeat) {
 #if ESPRADIO_OSI_DEBUG
     printf("osi: timer_arm_us ptimer=%p us=%lu repeat=%d\n", (void *)ptimer, (unsigned long)us, (int)repeat);
 #endif
+    uint64_t now = espradio_time_us_now();
+    uint32_t lk = c3_timer_lock();
     int i = timer_slot_find(ptimer);
     if (i < 0) {
+        c3_timer_unlock(lk);
 #if ESPRADIO_OSI_DEBUG
         printf("osi: timer_arm_us not found ptimer=%p\n", ptimer);
 #endif
@@ -1078,12 +1093,12 @@ static void espradio_timer_arm_us(void *ptimer, uint32_t us, bool repeat) {
     }
     uint64_t usec = us;
     if (usec == 0) usec = 1;
-    uint64_t now = espradio_time_us_now();
     timer_slots[i].active = true;
     timer_slots[i].periodic = repeat;
     timer_slots[i].pending_setfn = false;
     timer_slots[i].interval_us = usec;
     timer_slots[i].deadline_us = now + usec;
+    c3_timer_unlock(lk);
     if (us == 0) {
         espradio_timer_fire(ptimer);
         return;
@@ -1096,45 +1111,42 @@ int espradio_timer_poll_due(int max_fire) {
     }
     int fired = 0;
     uint64_t now = espradio_time_us_now();
-    for (unsigned i = 0; i < timer_slots_used; i++) {
-        if (timer_slots[i].active) {
-            continue;
+    {
+        uint32_t lk = c3_timer_lock();
+        for (unsigned i = 0; i < timer_slots_used; i++) {
+            if (timer_slots[i].active) {
+                continue;
+            }
+            struct ets_timer *t = (struct ets_timer *)timer_slots[i].ptimer;
+            if (!t || !t->func || t->expire == 0) {
+                continue;
+            }
+            uint64_t interval_us = (uint64_t)t->expire * 1000ULL;
+            if (interval_us == 0) {
+                interval_us = 1;
+            }
+            timer_slots[i].active = true;
+            timer_slots[i].periodic = (t->period != 0);
+            timer_slots[i].interval_us = interval_us;
+            timer_slots[i].deadline_us = now + interval_us;
         }
-        struct ets_timer *t = (struct ets_timer *)timer_slots[i].ptimer;
-        if (!t || !t->func || t->expire == 0) {
-            continue;
-        }
-        uint64_t interval_us = (uint64_t)t->expire * 1000ULL;
-        if (interval_us == 0) {
-            interval_us = 1;
-        }
-        timer_slots[i].active = true;
-        timer_slots[i].periodic = (t->period != 0);
-        timer_slots[i].interval_us = interval_us;
-        timer_slots[i].deadline_us = now + interval_us;
-#if ESPRADIO_OSI_DEBUG
-        printf("osi: timer_poll_due adopt ets_timer idx=%u ptimer=%p expire=%lu period=%lu\n",
-               i, timer_slots[i].ptimer, (unsigned long)t->expire, (unsigned long)t->period);
-#endif
+        c3_timer_unlock(lk);
     }
     for (int pass = 0; pass < max_fire; pass++) {
-        int idx = -1;
+        void *ptimer = NULL;
+        uint32_t lk = c3_timer_lock();
         for (unsigned i = 0; i < timer_slots_used; i++) {
             if (timer_slots[i].active && timer_slots[i].deadline_us <= now) {
-                idx = (int)i;
+                ptimer = timer_slots[i].ptimer;
+                if (timer_slots[i].periodic) {
+                    timer_slots[i].deadline_us = now + timer_slots[i].interval_us;
+                }
                 break;
             }
         }
-        if (idx < 0) {
+        c3_timer_unlock(lk);
+        if (!ptimer) {
             break;
-        }
-        void *ptimer = timer_slots[idx].ptimer;
-#if ESPRADIO_OSI_DEBUG
-        printf("osi: timer_poll_due fire idx=%d ptimer=%p pending=%d active=%d periodic=%d\n",
-               idx, ptimer, 0, (int)timer_slots[idx].active, (int)timer_slots[idx].periodic);
-#endif
-        if (timer_slots[idx].active && timer_slots[idx].periodic) {
-            timer_slots[idx].deadline_us = now + timer_slots[idx].interval_us;
         }
         espradio_timer_fire(ptimer);
         fired++;
@@ -1434,17 +1446,73 @@ void * espradio_wifi_create_queue(int queue_len, int item_size);
 void espradio_wifi_delete_queue(void * queue);
 
 /* -------------------------------------------------------------------------
- * Coex stubs — WiFi-only, no Bluetooth coexistence needed.
+ * Software coexistence bridge.
  *
- * Many libcoexist.a functions (even those in flash) internally call ROM
- * trampoline functions (coex_schm_lock, coex_schm_unlock, coex_core_request,
- * etc.) whose implementation pointers in DRAM are never fully initialized.
- * Calling any of them crashes with pc:nil.
- *
- * We replace ALL coex entries in the wifi_osi_funcs_t table with safe stubs
- * that never touch libcoexist or ROM code.
+ * On ESP32-C3 (ESP-IDF v6.1.1) libcoexist.a lives in flash/IRAM and runs
+ * cleanly bare-metal. Forwarding WiFi OSI coex hooks to libcoexist.a enables
+ * real WiFi + BLE time-division arbitration (matching esp_wifi/esp32c3/esp_adapter.c).
+ * Other targets retain safe no-op stubs until their coex path is verified.
  * ----------------------------------------------------------------------- */
 
+#if CONFIG_IDF_TARGET_ESP32C3
+extern void espradio_c3_set_kick(void);
+extern int  coex_pti_get(uint32_t event, uint8_t *pti);
+
+esp_err_t espradio_coex_pre_init_once(void);
+
+static int espradio_coex_init(void) {
+    (void)espradio_coex_pre_init_once();
+    return (int)coex_init();
+}
+static void espradio_coex_deinit(void) { coex_deinit(); }
+static int espradio_coex_enable(void) { return (int)coex_enable(); }
+static void espradio_coex_disable(void) { coex_disable(); }
+static uint32_t espradio_coex_status_get(void) { return coex_status_get(COEX_STATUS_GET_WIFI_BITMAP); }
+static void espradio_coex_condition_set(uint32_t type, bool dissatisfy) {
+    (void)type; (void)dissatisfy;
+}
+static int espradio_coex_wifi_request(uint32_t event, uint32_t latency, uint32_t duration) {
+    return coex_wifi_request(event, latency, duration);
+}
+static int espradio_coex_wifi_release(uint32_t event) {
+    return coex_wifi_release(event);
+}
+static int espradio_coex_wifi_channel_set(uint8_t primary, uint8_t secondary) {
+    return coex_wifi_channel_set(primary, secondary);
+}
+static int espradio_coex_event_duration_get(uint32_t event, uint32_t *duration) {
+    return coex_event_duration_get(event, duration);
+}
+static int espradio_coex_pti_get(uint32_t event, uint8_t *pti) {
+    return coex_pti_get(event, pti);
+}
+static void espradio_coex_schm_status_bit_clear(uint32_t type, uint32_t status) {
+    coex_schm_status_bit_clear(type, status);
+}
+static void espradio_coex_schm_status_bit_set(uint32_t type, uint32_t status) {
+    coex_schm_status_bit_set(type, status);
+}
+static int espradio_coex_schm_interval_set(uint32_t interval) {
+    return coex_schm_interval_set(interval);
+}
+static uint32_t espradio_coex_schm_interval_get(void) { return coex_schm_interval_get(); }
+static uint8_t espradio_coex_schm_curr_period_get(void) { return coex_schm_curr_period_get(); }
+static void *espradio_coex_schm_curr_phase_get(void) { return coex_schm_curr_phase_get(); }
+static int espradio_coex_schm_process_restart(void) { return coex_schm_process_restart(); }
+static int espradio_coex_schm_register_cb(int type, int (*cb)(int)) {
+    return coex_schm_register_callback((coex_schm_callback_type_t)type, (void *)cb);
+}
+static int espradio_coex_register_start_cb(int (*cb)(void)) {
+    return coex_register_start_cb(cb);
+}
+static int espradio_coex_schm_flexible_period_set(uint8_t period) {
+    (void)period; return 0;
+}
+static uint8_t espradio_coex_schm_flexible_period_get(void) { return 1; }
+static void *espradio_coex_schm_get_phase_by_idx(int idx) {
+    return coex_schm_get_phase_by_idx(idx);
+}
+#else
 static int espradio_coex_init(void) { return 0; }
 static void espradio_coex_deinit(void) {}
 static int espradio_coex_enable(void) { return 0; }
@@ -1538,66 +1606,151 @@ static uint8_t espradio_coex_schm_flexible_period_get(void) { return 0; }
 static void *espradio_coex_schm_get_phase_by_idx(int idx) {
     (void)idx; return NULL;
 }
+#endif /* CONFIG_IDF_TARGET_ESP32C3 */
 
 /* Coexistence adapter (esp_coexist_adapter.h) ********************************************/
 
+#if CONFIG_IDF_TARGET_ESP32C3
+/* Pure-C ISR-safe counting semaphores for libcoexist.a so WiFi/BT hardware ISRs
+ * never invoke Go runtime or scheduler functions. */
+#define COEX_SEM_SLOTS 8
+typedef struct {
+    volatile uint32_t count;
+    uint32_t max;
+    uint8_t used;
+} coex_c_sem_t;
+
+static coex_c_sem_t s_coex_sems[COEX_SEM_SLOTS];
+
+static void *coex_c_sem_create(uint32_t max, uint32_t init) {
+    uint32_t lk = c3_timer_lock();
+    for (int i = 0; i < COEX_SEM_SLOTS; i++) {
+        if (!s_coex_sems[i].used) {
+            s_coex_sems[i].used = 1;
+            s_coex_sems[i].max = max ? max : 1u;
+            s_coex_sems[i].count = init;
+            c3_timer_unlock(lk);
+            return &s_coex_sems[i];
+        }
+    }
+    c3_timer_unlock(lk);
+    return NULL;
+}
+
+static void coex_c_sem_delete(void *h) {
+    coex_c_sem_t *s = (coex_c_sem_t *)h;
+    if (!s) return;
+    uint32_t lk = c3_timer_lock();
+    s->used = 0;
+    s->count = 0;
+    c3_timer_unlock(lk);
+}
+
+static int32_t coex_c_sem_take_isr(void *h, void *hptw) {
+    (void)hptw;
+    coex_c_sem_t *s = (coex_c_sem_t *)h;
+    if (!s) return 0;
+    uint32_t lk = c3_timer_lock();
+    int32_t ok = 0;
+    if (s->count > 0u) {
+        s->count--;
+        ok = 1;
+    }
+    c3_timer_unlock(lk);
+    return ok;
+}
+
+static int32_t coex_c_sem_give_isr(void *h, void *hptw) {
+    coex_c_sem_t *s = (coex_c_sem_t *)h;
+    if (!s) return 0;
+    uint32_t lk = c3_timer_lock();
+    int32_t ok = 0;
+    if (s->count < s->max) {
+        s->count++;
+        ok = 1;
+    }
+    c3_timer_unlock(lk);
+    if (hptw) *(uint32_t *)hptw = 0;
+    return ok;
+}
+
+static int32_t coex_c_sem_take(void *h, uint32_t block_time_tick) {
+    if (coex_c_sem_take_isr(h, NULL)) return 1;
+    if (block_time_tick == 0u || espradio_in_hw_isr() || espradio_is_from_isr()) return 0;
+    uint64_t start = espradio_time_us_now();
+    uint64_t limit = (block_time_tick == OSI_FUNCS_TIME_BLOCKING)
+        ? 50000ULL : ((uint64_t)block_time_tick * 1000ULL);
+    for (;;) {
+        if (coex_c_sem_take_isr(h, NULL)) return 1;
+        if ((espradio_time_us_now() - start) >= limit) return 0;
+        espradio_task_yield_go();
+    }
+}
+#endif
+
 /* Adapter wrappers with logging; most of them delegate to existing OSI functions. */
 static void espradio_coex_adapter_task_yield_from_isr(void) {
-#if ESPRADIO_OSI_DEBUG
-    printf("coex_adapter: task_yield_from_isr\n");
+#if CONFIG_IDF_TARGET_ESP32C3
+    espradio_c3_set_kick();
 #endif
 }
 
 static void *espradio_coex_adapter_semphr_create(uint32_t max, uint32_t init) {
-#if ESPRADIO_OSI_DEBUG
-    printf("coex_adapter: semphr_create max=%lu init=%lu\n",
-           (unsigned long)max, (unsigned long)init);
-#endif
+#if CONFIG_IDF_TARGET_ESP32C3
+    return coex_c_sem_create(max, init);
+#else
     return espradio_semphr_create(max, init);
+#endif
 }
 
 static void espradio_coex_adapter_semphr_delete(void *semphr) {
-#if ESPRADIO_OSI_DEBUG
-    printf("coex_adapter: semphr_delete %p\n", semphr);
-#endif
+#if CONFIG_IDF_TARGET_ESP32C3
+    coex_c_sem_delete(semphr);
+#else
     espradio_semphr_delete(semphr);
+#endif
 }
 
 static int32_t espradio_coex_adapter_semphr_take_from_isr(void *semphr, void *hptw) {
-#if ESPRADIO_OSI_DEBUG
-    printf("coex_adapter: semphr_take_from_isr sem=%p hptw=%p\n", semphr, hptw);
-#endif
-    /* Treat as non-blocking take. */
+#if CONFIG_IDF_TARGET_ESP32C3
+    return coex_c_sem_take_isr(semphr, hptw);
+#else
+    (void)hptw;
     return espradio_semphr_take(semphr, 0);
+#endif
 }
 
 static int32_t espradio_coex_adapter_semphr_give_from_isr(void *semphr, void *hptw) {
-#if ESPRADIO_OSI_DEBUG
-    printf("coex_adapter: semphr_give_from_isr sem=%p hptw=%p\n", semphr, hptw);
-#endif
+#if CONFIG_IDF_TARGET_ESP32C3
+    return coex_c_sem_give_isr(semphr, hptw);
+#else
+    (void)hptw;
     return espradio_semphr_give(semphr);
+#endif
 }
 
 static int32_t espradio_coex_adapter_semphr_take(void *semphr, uint32_t block_time_tick) {
-#if ESPRADIO_OSI_DEBUG
-    printf("coex_adapter: semphr_take sem=%p block=%lu\n",
-           semphr, (unsigned long)block_time_tick);
-#endif
+#if CONFIG_IDF_TARGET_ESP32C3
+    return coex_c_sem_take(semphr, block_time_tick);
+#else
     return espradio_semphr_take(semphr, block_time_tick);
+#endif
 }
 
 static int32_t espradio_coex_adapter_semphr_give(void *semphr) {
-#if ESPRADIO_OSI_DEBUG
-    printf("coex_adapter: semphr_give sem=%p\n", semphr);
-#endif
+#if CONFIG_IDF_TARGET_ESP32C3
+    return coex_c_sem_give_isr(semphr, NULL);
+#else
     return espradio_semphr_give(semphr);
+#endif
 }
 
 static int espradio_coex_adapter_is_in_isr(void) {
-#if ESPRADIO_OSI_DEBUG
-    printf("coex_adapter: is_in_isr\n");
-#endif
+#if CONFIG_IDF_TARGET_ESP32C3
+    return (espradio_in_hw_isr() || espradio_is_from_isr()) ? 1 : 0;
+#else
     return 0;
+#endif
 }
 
 static void *espradio_coex_adapter_malloc_internal(size_t size) {
@@ -1704,20 +1857,25 @@ coex_adapter_funcs_t g_coex_adapter_funcs = {
 
 extern esp_err_t esp_coex_adapter_register(coex_adapter_funcs_t *funcs);
 
+static uint8_t s_coex_pre_inited;
+
 void espradio_coex_adapter_init(void) {
     esp_err_t r = esp_coex_adapter_register(&g_coex_adapter_funcs);
+    (void)r;
 #if ESPRADIO_OSI_DEBUG
     printf("osi: esp_coex_adapter_register -> %ld\n", (long)r);
-    /* Dump adapter table to verify struct layout */
-    {
-        uint32_t *p = (uint32_t *)&g_coex_adapter_funcs;
-        int n = sizeof(g_coex_adapter_funcs) / sizeof(uint32_t);
-        printf("osi: coex_adapter_funcs @ %p (%d words):\n", (void*)p, n);
-        for (int i = 0; i < n && i < 24; i++) {
-            printf("  [%2d] offset %3d = 0x%08lx\n", i, i*4, (unsigned long)p[i]);
-        }
-    }
 #endif
+}
+
+esp_err_t espradio_coex_pre_init_once(void) {
+    if (s_coex_pre_inited) {
+        return ESP_OK;
+    }
+    espradio_coex_adapter_init();
+    extern esp_err_t coex_pre_init(void);
+    esp_err_t rc = coex_pre_init();
+    s_coex_pre_inited = 1;
+    return rc;
 }
 
 

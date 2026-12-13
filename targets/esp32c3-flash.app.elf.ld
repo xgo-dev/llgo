@@ -96,6 +96,7 @@ SECTIONS
   .wifiiram WIFI_IRAM_DATA_BASE + 0x700000 : SUBALIGN(4)
   {
     _wifiiram_start = .;
+    KEEP(*(.c3_vectors))
     *(.text.wifi_blob*)
     *(.iram1 .iram1.*)
     *(.wifi0iram .wifi0iram.*)
@@ -103,6 +104,7 @@ SECTIONS
     *(.wifislpiram .wifislpiram.*)
     *(.wifislprxiram .wifislprxiram.*)
     *(.wifiextrairam .wifiextrairam.*)
+    *(.coexiram .coexiram.*)
     . = ALIGN(4);
     _wifiiram_end = .;
   } > iram_seg

@@ -14,7 +14,7 @@ mkdir -p "$DST"
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
 
-for lib in core espnow mesh net80211 pp smartconfig wapi phy coexist wpa_supplicant regulatory; do
+for lib in core espnow mesh net80211 pp smartconfig wapi phy btbb coexist btdm_app_flash wpa_supplicant regulatory; do
   in_a="$SRC/lib${lib}.a"
   out_a="$DST/lib${lib}.a"
   if [ ! -f "$in_a" ]; then

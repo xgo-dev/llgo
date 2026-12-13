@@ -19,13 +19,14 @@ var _fiberStackPoolStart [0]byte
 var _fiberStackPoolEnd [0]byte
 
 const (
-	fiberPoolSlots = 7
+	fiberPoolSlots = 9
 )
 
 // fiberPoolSlotSizes lists per-slot capacities ascending; served smallest first.
-// Total: 4*8 KiB + 2*12 KiB + 16 KiB = 72 KiB inside the 79.75 KiB pool [0x3fcca100, 0x3fcde000).
-// The 16 KiB slot serves the main fiber (default 2*8 KiB), keeping all stacks off the GC heap.
-var fiberPoolSlotSizes = [fiberPoolSlots]uintptr{8192, 8192, 8192, 8192, 12288, 12288, 16384}
+// Total: 8*8 KiB + 16 KiB = 80 KiB inside [0x3fcca100, 0x3fcde100).
+// Covers main (16 KiB) plus up to 8 concurrent fibers (WiFi + lwIP + BLE + app)
+// completely off the Go GC heap.
+var fiberPoolSlotSizes = [fiberPoolSlots]uintptr{8192, 8192, 8192, 8192, 8192, 8192, 8192, 8192, 16384}
 
 // fiberPoolUsed marks the slots the arena currently serves out.
 var fiberPoolUsed [fiberPoolSlots]bool

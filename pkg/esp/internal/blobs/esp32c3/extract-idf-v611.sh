@@ -20,19 +20,25 @@ sub_sha() {
 WIFI_SHA="$(sub_sha components/esp_wifi/lib)"
 PHY_SHA="$(sub_sha components/esp_phy/lib)"
 COEX_SHA="$(sub_sha components/esp_coex/lib)"
+BT_SHA="$(sub_sha components/bt/controller/lib_esp32c3_family)"
 
 mkdir -p "$PARTS/lib" "$PARTS/rom" "$PARTS/include-all/esp_private"
 
 for lib in core espnow mesh net80211 pp smartconfig wapi; do
-  git -C "$IDF_PATH/components/esp_wifi/lib" show "$WIFI_SHA:esp32c3/lib${lib}.a" > "$PARTS/lib/lib${lib}.a"
+  git -C "$IDF_PATH/components/esp_wifi/lib" show "${WIFI_SHA}:esp32c3/lib${lib}.a" > "$PARTS/lib/lib${lib}.a"
 done
-git -C "$IDF_PATH/components/esp_phy/lib" show "$PHY_SHA:esp32c3/libphy.a" > "$PARTS/lib/libphy.a"
-git -C "$IDF_PATH/components/esp_coex/lib" show "$COEX_SHA:esp32c3/libcoexist.a" > "$PARTS/lib/libcoexist.a"
+git -C "$IDF_PATH/components/esp_phy/lib" show "${PHY_SHA}:esp32c3/libphy.a" > "$PARTS/lib/libphy.a"
+git -C "$IDF_PATH/components/esp_phy/lib" show "${PHY_SHA}:esp32c3/libbtbb.a" > "$PARTS/lib/libbtbb.a"
+git -C "$IDF_PATH/components/esp_coex/lib" show "${COEX_SHA}:esp32c3/libcoexist.a" > "$PARTS/lib/libcoexist.a"
+git -C "$IDF_PATH/components/bt/controller/lib_esp32c3_family" show "${BT_SHA}:esp32c3/libbtdm_app_flash.a" > "$PARTS/lib/libbtdm_app_flash.a"
 
 for f in esp32c3.rom.ld esp32c3.rom.api.ld esp32c3.rom.libgcc.ld \
-         esp32c3.rom.version.ld esp32c3.rom.eco3.ld; do
+         esp32c3.rom.version.ld esp32c3.rom.eco3.ld \
+         esp32c3.rom.bt_funcs.ld esp32c3.rom.eco3_bt_funcs.ld; do
   git -C "$IDF_PATH" show "$IDF_TAG:components/esp_rom/esp32c3/ld/$f" > "$PARTS/rom/$f"
 done
+
+git -C "$IDF_PATH" show "$IDF_TAG:components/bt/include/esp32c3/include/esp_bt.h" > "$PARTS/include-all/esp_bt.h"
 
 git -C "$IDF_PATH" show "$IDF_TAG:components/esp_wifi/include/esp_wifi.h" > "$PARTS/include-all/esp_wifi.h"
 git -C "$IDF_PATH" show "$IDF_TAG:components/esp_wifi/include/esp_now.h" > "$PARTS/include-all/esp_now.h"
