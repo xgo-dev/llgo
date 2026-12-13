@@ -238,6 +238,26 @@ static void test_exiting_thread_triggers_gc(HGCThread *th) {
     assert(atomic_load(&g_gc.num_gc) > before);
 }
 
+static void test_memory_limit_counts_inuse_spans_once(HGCThread *th) {
+    const uint64_t MiB = 1ULL << 20;
+    for (int i = 0; i < 36; i++) {
+        assert(hgc_alloc_atomic(th, MiB) != NULL);
+    }
+
+    /* Keep a premature cycle from changing the snapshot before we inspect it. */
+    crit_enter(th);
+    int64_t prev = llgo_hgc_set_memory_limit(64u * MiB);
+    pthread_mutex_lock(&g_gc.pacer_mu);
+    uint64_t goal = hgc_pacer_heap_goal(&g_gc.pacer);
+    assert(g_gc.pacer.heap_alloc >= 36u * MiB);
+    assert(g_gc.pacer.mapped_ready == g_gc.pacer.heap_alloc + g_gc.pacer.heap_free);
+    assert(goal > 60u * MiB);
+    pthread_mutex_unlock(&g_gc.pacer_mu);
+    crit_exit(th);
+
+    llgo_hgc_set_memory_limit(prev);
+}
+
 int main(void) {
     HGCConfig cfg = {.gogc = -1, .mark_workers = 2};
     hgc_init(&cfg);
@@ -245,6 +265,7 @@ int main(void) {
     HGCThread *th = hgc_register_thread(&anchor);
     assert(th != NULL);
 
+    test_memory_limit_counts_inuse_spans_once(th);
     test_exact_black_alloc_accounting(th);
     test_mid_cycle_set_gc_percent_updates_assist();
     test_exiting_thread_triggers_gc(th);

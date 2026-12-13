@@ -63,6 +63,9 @@ allocates nor calls Go code, and preserves a previously installed event callback
 No work is added to ordinary allocation calls.
 
 This policy applies to native BDWGC builds. WebAssembly, bare-metal and `nogc`
-builds keep their existing collector policies. `debug.SetMemoryLimit` is not
-implemented by this change. The heap budget covers collector-managed blocks;
-it does not bound process RSS, foreign allocations or JIT/linear memory.
+builds keep their existing collector policies. BDWGC and stub builds remember
+values from `debug.SetMemoryLimit` without enforcing them. Opt-in
+[HybridGC](hybridgc-stage2.md#runtime-tuning) supports both
+`debug.SetMemoryLimit` and `GOMEMLIMIT` for the memory it manages. The BDWGC
+heap budget covers collector-managed blocks and excludes process RSS,
+foreign allocations and JIT/linear memory.

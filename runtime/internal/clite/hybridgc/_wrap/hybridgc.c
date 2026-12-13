@@ -4970,22 +4970,23 @@ static void scavenge_free_spans(uint64_t headroom, uint32_t min_age) {
     }
 }
 
-static void refresh_pacer_memory_accounting(uint64_t live_override) {
+/* Caller holds pacer_mu. The managed mapping consists of in-use spans and
+ * unscavenged free pages. Marked object bytes are tracked separately in
+ * heap_marked; unused slots in in-use spans are still managed heap. */
+static void snapshot_pacer_memory_locked(void) {
     pthread_mutex_lock(&g_gc.heap_mu);
     uint64_t inuse = g_gc.heap_inuse_bytes;
     uint64_t free_unscav = g_gc.free_unscavenged_bytes;
     pthread_mutex_unlock(&g_gc.heap_mu);
 
-    uint64_t heap_alloc = live_override > 0 ? live_override : inuse;
-    if (inuse < heap_alloc) {
-        inuse = heap_alloc;
-    }
-    uint64_t mapped_ready = inuse + free_unscav;
-
-    pthread_mutex_lock(&g_gc.pacer_mu);
-    g_gc.pacer.heap_alloc = heap_alloc;
+    g_gc.pacer.heap_alloc = inuse;
     g_gc.pacer.heap_free = free_unscav;
-    g_gc.pacer.mapped_ready = mapped_ready;
+    g_gc.pacer.mapped_ready = inuse + free_unscav;
+}
+
+static void refresh_pacer_memory_accounting(void) {
+    pthread_mutex_lock(&g_gc.pacer_mu);
+    snapshot_pacer_memory_locked();
     hgc_pacer_commit(&g_gc.pacer, true);
     publish_pacer_targets_locked();
     pthread_mutex_unlock(&g_gc.pacer_mu);
@@ -5388,7 +5389,7 @@ static void run_gc_cycle(bool force_scavenge_all, uint64_t pending_scavenge_keep
     g_gc.pacer.stack_scan_work = (int64_t)cycle_stack_scanned;
     g_gc.pacer.globals_scan_work = 0;
     g_gc.pacer.assist_time_ns = (int64_t)cycle_assist_ns;
-    g_gc.pacer.heap_alloc = live;
+    snapshot_pacer_memory_locked();
     hgc_pacer_end_cycle(&g_gc.pacer, (int64_t)t_mark_end, g_gc.pacer_procs);
     hgc_pacer_reset_live(&g_gc.pacer, live);
     hgc_pacer_commit(&g_gc.pacer, true);
@@ -5468,7 +5469,7 @@ static void run_gc_cycle(bool force_scavenge_all, uint64_t pending_scavenge_keep
     }
 
     scavenge_free_spans(headroom, min_age);
-    refresh_pacer_memory_accounting(live);
+    refresh_pacer_memory_accounting();
 }
 
 static void *gc_coordinator_main(void *unused) {
@@ -5509,8 +5510,7 @@ static void *gc_coordinator_main(void *unused) {
                 sweep_all_remaining();
                 if (want_free_os_mem) {
                     scavenge_free_spans(0u, 0u);
-                    refresh_pacer_memory_accounting(
-                        atomic_load_explicit(&g_gc.live_bytes, memory_order_relaxed));
+                    refresh_pacer_memory_accounting();
                 }
             }
             pthread_mutex_lock(&g_gc.gc_mu);
@@ -5522,7 +5522,7 @@ static void *gc_coordinator_main(void *unused) {
             pthread_mutex_unlock(&g_gc.gc_mu);
         } else if (run_scav) {
             scavenge_free_spans(scav_keep, 0u);
-            refresh_pacer_memory_accounting(0u);
+            refresh_pacer_memory_accounting();
             pthread_mutex_lock(&g_gc.gc_mu);
             pthread_cond_broadcast(&g_gc.gc_done_cond);
             pthread_mutex_unlock(&g_gc.gc_mu);
@@ -6349,16 +6349,14 @@ static void *wait_free_os_mem_blocking_cb(void *unused) {
 int64_t llgo_hgc_set_memory_limit(int64_t limit) {
     HGCThread *th = ensure_thread();
     crit_enter(th);
-    pthread_mutex_lock(&g_gc.heap_mu);
-    uint64_t inuse = g_gc.heap_inuse_bytes;
-    uint64_t free_unscav = g_gc.free_unscavenged_bytes;
-    pthread_mutex_unlock(&g_gc.heap_mu);
-
+    uint64_t inuse = 0;
+    uint64_t mapped_ready = 0;
     pthread_mutex_lock(&g_gc.pacer_mu);
     int64_t prev = hgc_pacer_set_memory_limit(&g_gc.pacer, limit);
     if (limit >= 0) {
-        g_gc.pacer.heap_free = free_unscav;
-        g_gc.pacer.mapped_ready = inuse + free_unscav;
+        snapshot_pacer_memory_locked();
+        inuse = g_gc.pacer.heap_alloc;
+        mapped_ready = g_gc.pacer.mapped_ready;
         hgc_pacer_commit(&g_gc.pacer, true);
         publish_pacer_targets_locked();
         if (atomic_load_explicit(&g_gc.gc_phase, memory_order_acquire) == GC_MARK) {
@@ -6368,7 +6366,7 @@ int64_t llgo_hgc_set_memory_limit(int64_t limit) {
     }
     pthread_mutex_unlock(&g_gc.pacer_mu);
 
-    if (limit >= 0 && inuse + free_unscav > (uint64_t)limit) {
+    if (limit >= 0 && mapped_ready > (uint64_t)limit) {
         uint64_t keep = ((uint64_t)limit > inuse) ? ((uint64_t)limit - inuse) : 0u;
         pthread_mutex_lock(&g_gc.gc_mu);
         if (!g_gc.scavenge_requested || keep < g_gc.scavenge_target_keep) {
