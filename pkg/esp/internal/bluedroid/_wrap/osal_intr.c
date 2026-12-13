@@ -535,7 +535,9 @@ static uint32_t s_osal_mtvt_table[OSAL_INT_COUNT + OSAL_INT_OFFSET]
  * interrupted goroutine's stack (Go fiber stacks are 16 KiB or larger; the
  * FreeRTOS separate ISR stack is a memory-footprint optimization we skip).
  */
-__attribute__((naked, aligned(64))) void llgo_osal_isr_port_entry(void) {
+void llgo_osal_clic_dispatch(uint32_t raw_mcause);
+
+__attribute__((naked, aligned(64), section(".iram1.osal_isr"))) void llgo_osal_isr_port_entry(void) {
     __asm__ volatile(
         ".option push\n"
         ".option norvc\n"
@@ -596,13 +598,10 @@ __attribute__((naked, aligned(64))) void llgo_osal_isr_port_entry(void) {
         "   sw ra, 0x4(sp)\n"
         "   call llgo_osal_exc_report\n"
         "5:\n"
-        "li t0, 0x7ff\n"
-        "and a0, a0, t0\n"
-        /* Call the ROM _global_interrupt_handler (0x2f80193e) - not exported
-         * by the rom ld fragments, so hand-encode the call. */
-        "lui t2, 0x2f802\n"
-        "addi t2, t2, -0x6c2\n"
-        "jalr ra, 0(t2)\n"
+        /* Dispatch directly through s_rom_slots[] in C — avoids relying on a
+         * hardcoded ROM _global_interrupt_handler address that varies across
+         * silicon revisions and emulator builds. */
+        "call llgo_osal_clic_dispatch\n"
         /* Restore in reverse. mstatus/mepc first while sp is still ours. */
         "lw t0, 0x84(sp)\n"
         "csrw mstatus, t0\n"
@@ -648,35 +647,22 @@ __attribute__((naked, aligned(64))) void llgo_osal_isr_port_entry(void) {
 #define LLGO_ROM_GLOBAL_HANDLER 0x2f80193eu
 
 void llgo_osal_intr_init(void) {
-    /* The wifi lines run through the ROM's vectored interrupt framework,
-     * mirrored from the working IDF firmware: the lines carry SHV=1, so the
-     * CPU vectors through mtvt[line] into our port wrapper
-     * (llgo_osal_isr_port_entry), which saves the full register file and
-     * dispatches through the ROM intr_handler_set table with the registered
-     * arg in a0.
-     * The OSAL's own mtvec trap stays for the synchronous exception chain
-     * (EBREAK exit) only - it is installed by the device boot constructor
-     * and is not touched here. */
+    /* CLIC vectored interrupt setup:
+     * All peripheral lines run with SHV=1, so the CPU fetches the handler
+     * address from mtvt[line] -> llgo_osal_isr_port_entry (.iram1.osal_isr),
+     * which saves the register file and dispatches through s_rom_slots[].
+     * Keep the boot mtvec base for synchronous exceptions, and ensure CLIC
+     * mode (bits[1:0] = 3) so hardware CLIC vectoring through mtvt is active. */
     s_osal_intr_ready = true;
     for (uint32_t i = 0; i < OSAL_INT_COUNT + OSAL_INT_OFFSET; i++) {
         s_osal_mtvt_table[i] = (uint32_t)(uintptr_t)llgo_osal_isr_port_entry;
     }
     __asm__ volatile ("csrw 0x307, %0" :: "r"(&s_osal_mtvt_table[0]));
-    osal_mtvec_table_init();
-    osal_mtvec_pin();
-    /* Install the OSAL mtvec entry for synchronous exceptions. Nothing else
-     * ever pointed mtvec at the OSAL entry (the device boot constructor only
-     * provides the early boot vectors), so every exception chained straight
-     * into llgo_early_trap_common, whose report path itself faulted and
-     * swallowed the primary fault. Save the old base for the EBREAK chain,
-     * keep direct mode (bit0 = 0). */
     uint32_t prev_mtvec;
     __asm__ volatile ("csrr %0, mtvec" : "=r"(prev_mtvec));
-    llgo_osal_prev_mtvec = prev_mtvec & ~1u;
-    __asm__ volatile ("csrw mtvec, %0" :: "r"((uintptr_t)&llgo_osal_trap_entry));
+    llgo_osal_prev_mtvec = prev_mtvec & ~3u;
+    __asm__ volatile ("csrw mtvec, %0" :: "r"((prev_mtvec & ~3u) | 3u));
     osal_wr_mintthresh(osal_thresh_byte(0)); /* admit all levels */
-    uint32_t mstatus;
-    __asm__ volatile ("csrr %0, mstatus" : "=r"(mstatus));
     __asm__ volatile ("csrs mstatus, %0" :: "r"(1u << 3)); /* MIE */
 }
 
@@ -747,6 +733,27 @@ static void osal_rom_isr_thunk(void *p) {
     llgo_osal_isr_nest--;
 }
 
+__attribute__((section(".iram1.osal_isr")))
+void llgo_osal_clic_dispatch(uint32_t raw_mcause) {
+    uint32_t cause = raw_mcause & 0x7ffu;
+    if (cause >= OSAL_INT_OFFSET) {
+        uint32_t line = cause - OSAL_INT_OFFSET;
+        if (line < OSAL_INT_COUNT) {
+            osal_isr_fn fn = s_rom_slots[line].fn;
+            void *arg = s_rom_slots[line].arg;
+            if (fn != 0) {
+                llgo_osal_trap_count++;
+                llgo_osal_isr_nest++;
+                fn(arg);
+                llgo_osal_isr_nest--;
+                return;
+            }
+        }
+    }
+    /* Unhandled CLIC line: mask its IE bit to prevent an infinite level-IRQ storm. */
+    OSAL_REG32(OSAL_CLIC_CTRL_BASE + 4u * cause) &= ~(1u << 8);
+}
+
 void llgo_osal_set_isr(int32_t n, void *f, void *arg) {
     if (n < 0 || (uint32_t)n >= OSAL_INT_COUNT) {
         return;
@@ -796,31 +803,17 @@ void llgo_osal_mtvec_pin_pub(void);
 void llgo_osal_mtvec_pin_pub(void) { osal_mtvec_pin(); }
 
 static void osal_mtvec_pin(void) {
-    /* The runtime's early-vector table is the only exception vector that
-     * this core serves (64-byte-aligned VMA in the XIP window). Our own
-     * entries latch a truncated base because the linker cannot give their
-     * section a 64-aligned VMA under the image's VMA==file-offset rule, so
-     * the runtime table - whose fault report prints mcause/mepc/s0/sp and
-     * a stack-frame scan - is what we rely on for diagnosis. */
-    extern void llgo_osal_exc_entry(void);
-    extern void s_exc_entry_end(void);
-    static uint8_t s_vec[256] __attribute__((aligned(64)));
-    size_t n = (uintptr_t)&s_exc_entry_end - (uintptr_t)&llgo_osal_exc_entry;
-    if (n > sizeof(s_vec)) {
-        n = sizeof(s_vec);
-    }
-    memcpy(s_vec, (const void *)&llgo_osal_exc_entry, n);
-    __asm__ volatile ("csrw mtvec, %0" :: "r"((uintptr_t)&s_vec[0]));
+    /* No-op: copying code into a .bss buffer without L1 D/I-cache sync faults
+     * on real ESP32-S31 silicon. Keep mtvt + CLIC mode configured by
+     * llgo_osal_intr_init() untouched. */
 }
 
 void llgo_osal_ints_on(uint32_t mask) {
     esprv_intc_int_enable(mask);
-    osal_mtvec_pin();
 }
 
 void llgo_osal_ints_off(uint32_t mask) {
     esprv_intc_int_disable(mask);
-    osal_mtvec_pin();
 }
 
 /* _wifi_int_disable/_wifi_int_restore: the critical section pair. Single

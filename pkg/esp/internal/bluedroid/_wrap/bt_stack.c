@@ -136,19 +136,23 @@ int esp_intr_free(intr_handle_t handle) { return llgo_bt_intr_free((void *)handl
  * also intercepts `read_mac_wrapper` (BLE: Read_BD_ADDR note in its log). */
 /* The S31 ROM export (also intercepted by esp-emu); if a build's ROM
  * script lacks it the weak fallback below reads the eFuse MAC words. */
+static int s31_read_efuse_mac(uint8_t *mac) {
+    /* ESP32-S31 EFUSE_RD_MAC_SYS0_REG (0x20715050, low 32 bits) and
+     * EFUSE_RD_MAC_SYS1_REG (0x20715054, high 16 bits). */
+    uint32_t mac0 = *(volatile uint32_t *)0x20715050u;
+    uint32_t mac1 = *(volatile uint32_t *)0x20715054u;
+    mac[0] = (uint8_t)(mac1 >> 8);
+    mac[1] = (uint8_t)(mac1 >> 0);
+    mac[2] = (uint8_t)(mac0 >> 24);
+    mac[3] = (uint8_t)(mac0 >> 16);
+    mac[4] = (uint8_t)(mac0 >> 8);
+    mac[5] = (uint8_t)(mac0 >> 0);
+    return (mac0 | (mac1 & 0xFFFFu)) ? 0 : -1;
+}
+
 extern int read_mac_wrapper(uint8_t *mac);
 __attribute__((weak)) int read_mac_wrapper(uint8_t *mac) {
-    /* EFUSE block2 (MAC) registers: 0x2010E000 + 0x44/0x40 (per the S31
-     * efuse_reg.h layout the chip headers carry) */
-    uint32_t w0 = *(volatile uint32_t *)0x2010E044u;
-    uint32_t w1 = *(volatile uint32_t *)0x2010E040u;
-    mac[0] = (uint8_t)(w0 >> 0);
-    mac[1] = (uint8_t)(w0 >> 8);
-    mac[2] = (uint8_t)(w0 >> 16);
-    mac[3] = (uint8_t)(w0 >> 24);
-    mac[4] = (uint8_t)(w1 >> 0);
-    mac[5] = (uint8_t)(w1 >> 8);
-    return 0;
+    return s31_read_efuse_mac(mac);
 }
 
 static uint8_t btdm_base_mac[6];
@@ -156,9 +160,13 @@ static int btdm_mac_read;
 
 int esp_efuse_mac_get_default(uint8_t *mac) {
     if (!btdm_mac_read) {
-        if (read_mac_wrapper(btdm_base_mac) != 0) {
-            return -1;
+        uint8_t tmp[6] = {0};
+        if (s31_read_efuse_mac(tmp) != 0) {
+            if (read_mac_wrapper(tmp) != 0) {
+                return -1;
+            }
         }
+        memcpy(btdm_base_mac, tmp, 6);
         btdm_mac_read = 1;
     }
     memcpy(mac, btdm_base_mac, 6);

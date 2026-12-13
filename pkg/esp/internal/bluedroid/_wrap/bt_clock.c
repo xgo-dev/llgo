@@ -47,7 +47,9 @@ static bool bt_clk_on;
 /* HP_SYS_CLKRST.modem_conf (offset 0x1e0): the modem PLL/XTAL gating and
  * source select - the same two-pass write the WiFi OSAL proved. */
 static void hp_sys_clkrst_modem_on(void) {
+    volatile uint32_t *modem_ctrl0 = (volatile uint32_t *)(uintptr_t)(HP_SYS_CLKRST_BASE + 0x040);
     volatile uint32_t *modem_conf = (volatile uint32_t *)(uintptr_t)(HP_SYS_CLKRST_BASE + 0x1e0);
+    *modem_ctrl0 |= 1u;
     uint32_t v = *modem_conf;
     v |= (1u << 0);  /* apb en */
     v |= (1u << 2);  /* clk en */
@@ -58,6 +60,12 @@ static void hp_sys_clkrst_modem_on(void) {
     v = *modem_conf;
     v |= (1u << 3); /* modem_clk_source_sel = pll */
     *modem_conf = v;
+    v = *modem_conf;
+    v |= (1u << 5); /* re-enable modem_xtal_clk_en (IDF modem_clock_ll.h step 3) */
+    *modem_conf = v;
+    /* Keep modem/bt/fe clocks forced on (same idle mask verified in IDF) */
+    *(volatile uint32_t *)(uintptr_t)(MODEM_SYSCON_BASE + 0x0cu) |= 0x64646400u;
+    *(volatile uint32_t *)(uintptr_t)(MODEM_SYSCON_BASE + 0x14u) |= 0x0038e7ffu;
 }
 
 void modem_clock_module_enable(shared_periph_module_t module) {
@@ -84,9 +92,12 @@ void modem_clock_module_enable(shared_periph_module_t module) {
              * link). */
             modem_syscon_ll_enable_bt_mac_clock(SYSCON, true);
             modem_syscon_ll_enable_bt_bb_clock(SYSCON, true);
+            modem_syscon_ll_enable_bt_apb_clock(SYSCON, true);
             modem_syscon_ll_enable_modem_sec_clock(SYSCON, true);
+            modem_syscon_ll_enable_modem_sec_apb_clock(SYSCON, true);
             modem_syscon_ll_enable_ble_timer_clock(SYSCON, true);
             modem_syscon_ll_enable_etm_clock(SYSCON, true);
+            modem_syscon_ll_enable_wifibb_80x1_clock(SYSCON, true);
             modem_lpcon_ll_enable_coex_clock(LPCON, true);
             bt_clk_on = true;
         }
@@ -116,8 +127,12 @@ void modem_clock_module_disable(shared_periph_module_t module) {
     llgo_osal_crit_enter();
     switch (module) {
     case PERIPH_BT_APB_MODULE:
-        modem_syscon_ll_enable_bt_apb_clock(SYSCON, false);
-        modem_syscon_ll_enable_modem_sec_apb_clock(SYSCON, false);
+        /* PERIPH_BT_MODULE holds a BLE_CLOCK_DEPS reference on BT_APB; do not
+         * gate BT APB off while BT is active or reads to 0x2010b000 hang. */
+        if (!bt_clk_on) {
+            modem_syscon_ll_enable_bt_apb_clock(SYSCON, false);
+            modem_syscon_ll_enable_modem_sec_apb_clock(SYSCON, false);
+        }
         break;
     case PERIPH_BT_MODULE:
         /* symmetric disable; this build never reaches it (sleep_en = 0) */

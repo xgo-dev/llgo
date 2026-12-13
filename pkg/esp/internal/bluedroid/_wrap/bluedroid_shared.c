@@ -17,11 +17,13 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 
+extern void llgo_osal_intr_init(void);
 extern void llgo_bt_start_cpu1(void);
 extern coex_adapter_funcs_t g_coex_adapter_funcs;
 extern const uint32_t llgo_bluedroid_cfg_hash;
 
 static int32_t s_bd_refcount;
+static uint8_t s_intr_inited;
 static uint8_t s_cpu1_started;
 static uint8_t s_coex_armed;
 static SemaphoreHandle_t s_bd_mu;
@@ -77,6 +79,11 @@ esp_err_t llgo_bluedroid_acquire(void) {
         printf("bluedroid: controller_init failed=%d\n", (int)err);
         bd_unlock();
         return err;
+    }
+
+    if (!s_intr_inited) {
+        llgo_osal_intr_init();
+        s_intr_inited = 1;
     }
 
     err = esp_bt_controller_enable(ESP_BT_MODE_BTDM);
