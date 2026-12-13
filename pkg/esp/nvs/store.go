@@ -418,6 +418,23 @@ func (s *store) scanPageLocked(pm *pageMeta) int32 {
 	for idx := 0; idx < entryCount; {
 		st := bitmapGet(&pm.bitmap, idx)
 		if st == entryEmpty {
+			// Guard against power loss after payload/header write but before
+			// bitmap commit: any non-0xFF EMPTY slot is dirty and must be
+			// marked ERASED so NOR-AND writes never corrupt future entries.
+			if err := s.dev.Read(pm.baseOffset+entriesOff+uint32(idx)*entrySize, raw[:]); err != nil {
+				return espFail
+			}
+			dirty := false
+			for _, b := range raw {
+				if b != 0xFF {
+					dirty = true
+					break
+				}
+			}
+			if dirty {
+				_ = s.markEntriesErasedLocked(pm, idx, 1)
+				pm.firstFree = idx + 1
+			}
 			idx++
 			continue
 		}

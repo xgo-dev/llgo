@@ -1172,6 +1172,9 @@ func buildInvocation(inv Invocation, plan *initialBuildPlan) (result []Package, 
 		buildMode |= ssa.NaiveForm
 	}
 	prog.SetDebugInfoOptimized(passOpt && conf.OptLevel != optlevel.O0)
+	if len(initial) == 0 {
+		return nil, fmt.Errorf("no Go packages loaded for build (check go.mod Go version and package path)")
+	}
 	progSSA := ssa.NewProgram(initial[0].Fset, buildMode)
 	// Register codec declarations before creating SSA packages.
 	var binaryCodecPackages map[*types.Package]bool

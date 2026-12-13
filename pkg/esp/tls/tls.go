@@ -91,10 +91,11 @@
 //     (mbedtls parses them all; any failed member rejects the dial with
 //     CaParseFailed before any bytes hit the network) - a single-CA PEM is
 //     the documented and tested path. The server chain must verify against
-//     that anchor, including validity dates, AND the ServerName must match
-//     the certificate's CN/SAN entries (IP literals match IP SANs, names
-//     match dNSName SANs); either failure ends the dial with
-//     CertVerifyFailed.
+//     that anchor (signature chain and CA constraints; bare-metal targets
+//     without wall-clock time do not check notBefore/notAfter validity dates)
+//     AND the ServerName must match the certificate's CN/SAN entries (IP
+//     literals match IP SANs, names match dNSName SANs); either failure ends
+//     the dial with CertVerifyFailed.
 //   - InsecureSkipVerify: MBEDTLS_SSL_VERIFY_NONE - the handshake runs and
 //     the session key is still authenticated (an active MITM cannot read
 //     the traffic), but the peer's identity is not checked. A RootCAs set
@@ -508,7 +509,8 @@ func Dial(addr string, timeoutMs int32, cfg *Config) (*TLSConn, error) {
 //     peer's identity is not checked.
 //   - caPEM != nil: VERIFY_REQUIRED against that PEM (same parse rules
 //     and codes as Config.RootCAs), with mbedtls_ssl_set_hostname(NULL):
-//     the chain and validity dates are checked, the CN/SAN match is not.
+//     the certificate chain is verified (without validity dates or CN/SAN
+//     hostname matching).
 //
 // Deprecated: use Dial with a Config (ServerName + RootCAs, or
 // InsecureSkipVerify for the VERIFY_NONE shape).

@@ -16,22 +16,28 @@ var _romSlotBandStart [0]byte
 //go:linkname _romSlotBandEnd C._rom_slot_band_end
 var _romSlotBandEnd [0]byte
 
-// Register the band as an extra conservative root range. The WiFi blob keeps
-// its dispatch tables behind the ROM's fixed slots (the esp32c3.rom.ld
-// absolute assignments: coexist_funcs, net80211_funcs, pp_wdev_funcs, g_ic,
-// g_chm, ...). The tables are allocated through the OSI allocator - the GC
-// heap - but the only pointer to them lives in the band, which sits outside
-// the globals window. Without the extra range the collector cannot see the
-// reference and reuses the tables mid-flow; the boot ROM then calls through
-// a zeroed slot (measured: the coex table read back all zeros mid-scan and
-// ROM coex_schm_interval_set jumped to address 0).
+//go:linkname _arenaStart C._arena_start
+var _arenaStart [0]byte
+
+//go:linkname _arenaEnd C._arena_end
+var _arenaEnd [0]byte
+
+// Register both the ROM-shared slot band and the .wifiarena band as extra
+// conservative GC root ranges. The WiFi blob keeps dispatch tables in the ROM
+// slot band, and lwIP mailboxes living in .wifiarena hold queued pbuf/tcpip_msg
+// pointers allocated on the Go GC heap; scanning both ranges keeps those
+// live heap objects reachable across GC cycles.
 func init() {
-	start := uintptr(unsafe.Pointer(&_romSlotBandStart))
-	end := uintptr(unsafe.Pointer(&_romSlotBandEnd))
-	if start >= end {
-		return
-	}
+	romStart := uintptr(unsafe.Pointer(&_romSlotBandStart))
+	romEnd := uintptr(unsafe.Pointer(&_romSlotBandEnd))
+	arenaStart := uintptr(unsafe.Pointer(&_arenaStart))
+	arenaEnd := uintptr(unsafe.Pointer(&_arenaEnd))
 	tinygogc.ExtraRootsHook = func(mark func(a, b uintptr)) {
-		mark(start, end)
+		if romStart < romEnd {
+			mark(romStart, romEnd)
+		}
+		if arenaStart < arenaEnd {
+			mark(arenaStart, arenaEnd)
+		}
 	}
 }

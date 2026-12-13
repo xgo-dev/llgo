@@ -41,6 +41,7 @@ extern void llgo_osal_intr_init(void);
 extern void llgo_osal_set_intr(int32_t cpu_no, uint32_t intr_source, uint32_t intr_num, int32_t intr_prio);
 extern void llgo_osal_set_isr(int32_t n, void *f, void *arg);
 extern void llgo_osal_ints_on(uint32_t mask);
+extern void llgo_osal_ints_off(uint32_t mask);
 extern int32_t llgo_osal_task_create(uintptr_t fn, uintptr_t name, uint32_t stack,
                                      uintptr_t param, uint32_t prio, uintptr_t handleOut);
 

@@ -170,7 +170,7 @@ func lwipPollOnce(sfd int32, wantWrite int32, dl time.Time) (bool, error) {
 		if rem <= 0 {
 			return false, os.ErrDeadlineExceeded
 		}
-		if ms64 := rem / time.Millisecond; ms64 < int64(q) {
+		if ms64 := int64(rem / time.Millisecond); ms64 < int64(q) {
 			if ms64 < 1 {
 				ms64 = 1
 			}

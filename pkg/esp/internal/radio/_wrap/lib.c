@@ -178,13 +178,19 @@ void __wrap_exit(int code) {
 
 /* __assert_func is provided by newlib. */
 
-/* Bare-metal builds use tinygogc and wifiarena rather than newlib _sbrk. */
+/* newlib stdio (fopen of /dev/stdout in clite) still allocates its FILE
+ * buffers through _sbrk, so keep a small dedicated pool. */
+static uint8_t s_sbrk_pool[4096] __attribute__((aligned(16)));
+static size_t s_sbrk_off;
 void *__wrap__sbrk(ptrdiff_t incr) {
-    (void)incr;
-    return (void *)-1;
+    if (incr < 0 || s_sbrk_off + (size_t)incr > sizeof(s_sbrk_pool)) {
+        return (void *)-1;
+    }
+    void *p = &s_sbrk_pool[s_sbrk_off];
+    s_sbrk_off += (size_t)incr;
+    return p;
 }
 void *__wrap__sbrk_r(void *reent, ptrdiff_t incr) {
     (void)reent;
-    (void)incr;
-    return (void *)-1;
+    return __wrap__sbrk(incr);
 }

@@ -2,7 +2,14 @@
 
 package sync
 
-import c "github.com/xgo-dev/llgo/runtime/internal/clite"
+import (
+	_ "unsafe"
+
+	c "github.com/xgo-dev/llgo/runtime/internal/clite"
+)
+
+//go:linkname fiberGosched github.com/xgo-dev/llgo/runtime/internal/runtime.Gosched
+func fiberGosched()
 
 // Bare-metal fiber targets link newlib's libnosys pthread stubs where
 // pthread_once returns -1 without invoking the callback. Implement the
@@ -37,14 +44,15 @@ func pthreadMutexUnlock(m *Mutex) c.Int {
 }
 
 func (o *Once) Do(f OnceFunc) c.Int {
+	for o.unused[0] == 1 {
+		fiberGosched()
+	}
 	if o.unused[0] == 2 {
 		return 0
 	}
-	if o.unused[0] == 0 {
-		o.unused[0] = 1
-		f()
-		o.unused[0] = 2
-	}
+	o.unused[0] = 1
+	f()
+	o.unused[0] = 2
 	return 0
 }
 

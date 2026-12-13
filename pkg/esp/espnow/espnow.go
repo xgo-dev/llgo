@@ -398,7 +398,7 @@ func Init() error {
 func Deinit() error {
 	err := errOf(deinitNow())
 	if err == nil {
-		pending = nil
+		clear(pending)
 	}
 	return err
 }
