@@ -242,6 +242,14 @@ class WorkflowContractTests(unittest.TestCase):
         self.assertIn("go test ./cmd/internal/gdb", linux["run"])
         self.assertNotIn("-run", linux["run"])
 
+    def test_windows_mingw_386_keeps_extended_qualification_timeout(self):
+        job = load("llgo.yml")["jobs"]["llgo"]
+        self.assertEqual(job["timeout-minutes"], "${{ matrix.job_timeout || 60 }}")
+        entries = job["strategy"]["matrix"]["include"]
+        mingw_386 = next(entry for entry in entries
+                         if entry.get("windows_abi") == "mingw" and entry.get("windows_arch") == "386")
+        self.assertEqual(mingw_386["job_timeout"], "90")
+
     def test_intel_macos_runs_both_native_debuggers(self):
         job = load("llgo.yml")["jobs"]["native-debuggers-intel"]
         self.assertEqual(job["runs-on"], "macos-15-intel")
