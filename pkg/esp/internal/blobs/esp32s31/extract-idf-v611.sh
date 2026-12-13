@@ -77,6 +77,7 @@ PY
 BT_LIB="$IDF_PATH/components/bt/controller/lib_esp32s31/esp32s31-bt-lib"
 PHY_LIB="$IDF_PATH/components/esp_phy/lib/esp32s31"
 COEX_LIB="$IDF_PATH/components/esp_coex/lib/esp32s31"
+WIFI_LIB="$IDF_PATH/components/esp_wifi/lib/esp32s31"
 
 normalize_archive "$BT_LIB/libbredr_app.a"   "libbredr_app.a"   0
 normalize_archive "$BT_LIB/libble_app.a"     "libble_app.a"     0
@@ -84,6 +85,10 @@ normalize_archive "$BT_LIB/libbtdm_common.a" "libbtdm_common.a" 1
 normalize_archive "$PHY_LIB/libbtbb.a"       "libbtbb.a"        0
 normalize_archive "$PHY_LIB/libphy.a"        "libphy.a"         0
 normalize_archive "$COEX_LIB/libcoexist.a"   "libcoexist.a"     0
+normalize_archive "$WIFI_LIB/libnet80211.a"  "libnet80211.a"    0
+normalize_archive "$WIFI_LIB/libpp.a"        "libpp.a"          0
+normalize_archive "$WIFI_LIB/libcore.a"      "libcore.a"        0
+normalize_archive "$WIFI_LIB/libespnow.a"    "libespnow.a"      0
 
 # ---- 2. ROM linker scripts ----
 rm -f "$DIR/_rom/"*.ld
@@ -127,8 +132,10 @@ cp "$C/esp_coex/include/private/esp_coexist_internal.h" "$C/esp_coex/include/pri
 cp "$C/esp_hw_support/include/esp_private/esp_modem_clock.h" "$DIR/_include/esp_private/"
 cp "$C/esp_hw_support/include/esp_private/sleep_retention.h" "$DIR/_include/esp_private/" 2>/dev/null || true
 cp "$C/esp_sleep/include/esp_private/sleep_retention.h" "$DIR/_include/esp_private/" 2>/dev/null || true
-cp "$C/esp_wifi/include/esp_private/wifi_os_adapter.h" "$DIR/_include/esp_private/" 2>/dev/null || true
-cp "$C/esp_wifi/include/esp_wifi_types.h" "$C/esp_wifi/include/esp_wifi_types_generic.h" "$C/esp_wifi/include/esp_wifi_types_native.h" "$DIR/_include/" 2>/dev/null || true
+cp "$C/esp_wifi/include/esp_private/wifi_os_adapter.h" "$C/esp_wifi/include/esp_private/wifi.h" "$C/esp_wifi/include/esp_private/wifi_types.h" "$C/esp_wifi/include/esp_private/esp_wifi_private.h" "$DIR/_include/esp_private/" 2>/dev/null || true
+cp "$C/esp_wifi/include/esp_wifi.h" "$C/esp_wifi/include/esp_wifi_default.h" "$C/esp_wifi/include/esp_wifi_types.h" "$C/esp_wifi/include/esp_wifi_types_generic.h" "$C/esp_wifi/include/esp_wifi_types_native.h" "$C/esp_wifi/include/esp_wifi_he_types.h" "$C/esp_wifi/include/esp_now.h" "$DIR/_include/" 2>/dev/null || true
+cp "$C/esp_wifi/include/local/esp_wifi_types_native.h" "$DIR/_include/" 2>/dev/null || true
+cp "$C/esp_wifi/wifi_apps/include/"*.h "$DIR/_include/" 2>/dev/null || true
 cp "$C/esp_event/include/esp_event_base.h" "$DIR/_include/" 2>/dev/null || true
 cp "$C/bt/include/esp32s31/include/"*.h "$DIR/_include/"
 sed -i '' 's|\.\./\.\./common/|common/|g' "$DIR/_include/esp_bt.h"

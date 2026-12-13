@@ -37,7 +37,7 @@ extern void espradio_wifi_int_restore(void *mux, uint32_t prev);
 #define ESPRADIO_TICKS_PER_MS  16000u /* 16 MHz SYSTIMER ticks/sec */
 
 /* Used by cc.h (LWIP_RAND) and net_glue.c (llgo_net_now_ms). */
-int64_t
+__attribute__((weak)) int64_t
 llgo_osal_esp_timer_get_time(void)
 {
   return (int64_t)espradio_time_us_now();

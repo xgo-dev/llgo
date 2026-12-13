@@ -212,6 +212,9 @@ typedef struct {
     void *storage;    /* FreeRTOS static-storage slot; unused here */
 } osal_wifi_queue_t;
 
+static void *osal_arena_malloc(size_t req);
+static void osal_arena_free(void *ptr);
+
 void *llgo_osal_wifi_create_queue(int queue_len, int item_size) {
     uintptr_t h = (uintptr_t)llgo_osal_queue_create((uint32_t)queue_len, (uint32_t)item_size);
     if (h == 0 || h > OSAL_ISR_RING_MAX) {
@@ -219,14 +222,14 @@ void *llgo_osal_wifi_create_queue(int queue_len, int item_size) {
     }
     uint32_t ring_slot = (uint32_t)h - 1;
     if (s_isr_rings[ring_slot] == 0) {
-        osal_isr_ring_t *r = malloc(sizeof(osal_isr_ring_t));
+        osal_isr_ring_t *r = osal_arena_malloc(sizeof(osal_isr_ring_t));
         if (r != 0) {
             memset(r, 0, sizeof(*r));
             r->item_size = item_size > 64 ? 64 : (uint32_t)item_size;
             s_isr_rings[ring_slot] = r;
         }
     }
-    osal_wifi_queue_t *w = malloc(sizeof(osal_wifi_queue_t));
+    osal_wifi_queue_t *w = osal_arena_malloc(sizeof(osal_wifi_queue_t));
     if (w == 0) {
         return 0;
     }
@@ -242,11 +245,11 @@ void llgo_osal_wifi_delete_queue(void *q) {
     }
     uintptr_t h = w->handle;
     if (h >= 1 && h <= OSAL_ISR_RING_MAX) {
-        free(s_isr_rings[h - 1]);
+        osal_arena_free(s_isr_rings[h - 1]);
         s_isr_rings[h - 1] = 0;
     }
     llgo_osal_queue_delete((void *)h);
-    free(w);
+    osal_arena_free(w);
 }
 
 /* ---- queue_recv with ISR-ring drain (Go owns the park; this is the C
@@ -421,7 +424,7 @@ static int osal_hexval(char c) {
     return -1;
 }
 
-int hexstr2bin(const char *hex, uint8_t *buf, size_t len) {
+__attribute__((weak)) int hexstr2bin(const char *hex, uint8_t *buf, size_t len) {
     size_t i;
     for (i = 0; i < len * 2; i += 2) {
         int a = osal_hexval(hex[i]);
@@ -507,7 +510,9 @@ int coexist_printf(const char *format, ...) {
  * config (the emu models those registers). */
 extern unsigned int ets_clk_get_xtal_freq(void);
 unsigned int rtc_clk_xtal_freq_get(void) {
-    return ets_clk_get_xtal_freq();
+    unsigned int f = ets_clk_get_xtal_freq();
+    if (f >= 1000000u) f /= 1000000u;
+    return f ? f : 40u;
 }
 
 /* ---- log ---- */
@@ -607,8 +612,180 @@ void *osal_counted_malloc_r(void *reent, size_t size) {
 volatile uint32_t llgo_osal_alloc_fail;
 volatile uint32_t llgo_osal_alloc_max;
 
+/* ---- Non-GC boundary-tag arena for S31 radio/BT/coex C blobs ----
+ *
+ * LLGO baremetal's malloc() is backed by Go's conservative GC heap. WiFi,
+ * coexist, PHY, and BT blobs store heap pointers in ROM fixed RAM slots
+ * (0x2f07ff30..0x2f07ffff) and hardware DMA descriptors that Go's GC cannot
+ * scan, causing live tables (such as coexist_funcs at 0x2f07ff9c) to be
+ * reclaimed and zeroed mid-session. Serve all OSAL C allocations from a
+ * static .bss arena invisible to the Go GC.
+ */
+#define OSAL_ARENA_SIZE   (144 * 1024)
+#define OSAL_ARENA_ALIGN  8u
+#define OSAL_BLK_HDR      sizeof(size_t)
+#define OSAL_BLK_FTR      sizeof(size_t)
+#define OSAL_BLK_OVERHEAD (OSAL_BLK_HDR + OSAL_BLK_FTR)
+#define OSAL_BLK_MIN      (OSAL_BLK_OVERHEAD + OSAL_ARENA_ALIGN)
+#define OSAL_ALLOC_BIT    ((size_t)1u)
+
+#define OSAL_BLK_HDR_OF(b)     (*(size_t *)(b))
+#define OSAL_BLK_SIZE(b)       (OSAL_BLK_HDR_OF(b) & ~OSAL_ALLOC_BIT)
+#define OSAL_BLK_IS_ALLOC(b)   (OSAL_BLK_HDR_OF(b) & OSAL_ALLOC_BIT)
+#define OSAL_BLK_FTR_OF(b)     (*(size_t *)((uint8_t *)(b) + OSAL_BLK_SIZE(b) - OSAL_BLK_FTR))
+#define OSAL_BLK_PAYLOAD(b)    ((void *)((uint8_t *)(b) + OSAL_BLK_HDR))
+#define OSAL_PAYLOAD_BLK(p)    ((uint8_t *)(p) - OSAL_BLK_HDR)
+#define OSAL_FREE_NEXT(b)      (*(uint8_t **)((uint8_t *)(b) + OSAL_BLK_HDR))
+
+static uint8_t s_osal_arena[OSAL_ARENA_SIZE] __attribute__((aligned(8)));
+static uint8_t *s_osal_arena_end;
+static uint8_t *s_osal_free_list;
+static size_t s_osal_arena_used;
+static int s_osal_arena_ready;
+
+static inline uint32_t osal_arena_irq_lock(void) {
+    uint32_t mstatus;
+    __asm__ volatile("csrrci %0, mstatus, 8" : "=r"(mstatus));
+    return mstatus;
+}
+
+static inline void osal_arena_irq_unlock(uint32_t mstatus) {
+    __asm__ volatile("csrw mstatus, %0" :: "r"(mstatus));
+}
+
+static void osal_arena_ensure_init(void) {
+    if (s_osal_arena_ready) return;
+    size_t sz = OSAL_ARENA_SIZE & ~(OSAL_ARENA_ALIGN - 1u);
+    s_osal_arena_end = s_osal_arena + sz;
+    OSAL_BLK_HDR_OF(s_osal_arena) = sz;
+    OSAL_BLK_FTR_OF(s_osal_arena) = sz;
+    OSAL_FREE_NEXT(s_osal_arena) = NULL;
+    s_osal_free_list = s_osal_arena;
+    s_osal_arena_used = 0;
+    s_osal_arena_ready = 1;
+}
+
+static void osal_fl_remove(uint8_t *target) {
+    uint8_t **pp = &s_osal_free_list;
+    while (*pp) {
+        if (*pp == target) {
+            *pp = OSAL_FREE_NEXT(target);
+            return;
+        }
+        pp = &OSAL_FREE_NEXT(*pp);
+    }
+}
+
+static void *osal_arena_malloc(size_t req) {
+    if (req == 0) req = 1;
+    size_t aligned = (req + OSAL_ARENA_ALIGN - 1u) & ~(OSAL_ARENA_ALIGN - 1u);
+    size_t need = aligned + OSAL_BLK_OVERHEAD;
+    if (need < OSAL_BLK_MIN) need = OSAL_BLK_MIN;
+
+    uint32_t irq = osal_arena_irq_lock();
+    osal_arena_ensure_init();
+
+    uint8_t **pp = &s_osal_free_list;
+    while (*pp) {
+        uint8_t *blk = *pp;
+        size_t bsz = OSAL_BLK_SIZE(blk);
+        if (bsz >= need) {
+            *pp = OSAL_FREE_NEXT(blk);
+            size_t rem = bsz - need;
+            if (rem >= OSAL_BLK_MIN) {
+                OSAL_BLK_HDR_OF(blk) = need | OSAL_ALLOC_BIT;
+                OSAL_BLK_FTR_OF(blk) = need | OSAL_ALLOC_BIT;
+                uint8_t *split = blk + need;
+                OSAL_BLK_HDR_OF(split) = rem;
+                OSAL_BLK_FTR_OF(split) = rem;
+                OSAL_FREE_NEXT(split) = s_osal_free_list;
+                s_osal_free_list = split;
+                s_osal_arena_used += need;
+            } else {
+                OSAL_BLK_HDR_OF(blk) = bsz | OSAL_ALLOC_BIT;
+                OSAL_BLK_FTR_OF(blk) = bsz | OSAL_ALLOC_BIT;
+                s_osal_arena_used += bsz;
+            }
+            osal_arena_irq_unlock(irq);
+            return OSAL_BLK_PAYLOAD(blk);
+        }
+        pp = &OSAL_FREE_NEXT(blk);
+    }
+    osal_arena_irq_unlock(irq);
+    return NULL;
+}
+
+static void osal_arena_free(void *ptr) {
+    if (!ptr) return;
+    uint8_t *p = (uint8_t *)ptr;
+    if (p < s_osal_arena || p >= s_osal_arena + OSAL_ARENA_SIZE) {
+        free(ptr);
+        return;
+    }
+    uint32_t irq = osal_arena_irq_lock();
+    uint8_t *blk = OSAL_PAYLOAD_BLK(p);
+    if (!OSAL_BLK_IS_ALLOC(blk)) {
+        osal_arena_irq_unlock(irq);
+        return;
+    }
+    size_t bsz = OSAL_BLK_SIZE(blk);
+    s_osal_arena_used -= bsz;
+    OSAL_BLK_HDR_OF(blk) = bsz;
+    OSAL_BLK_FTR_OF(blk) = bsz;
+
+    uint8_t *next = blk + bsz;
+    if (next < s_osal_arena_end && !OSAL_BLK_IS_ALLOC(next)) {
+        osal_fl_remove(next);
+        bsz += OSAL_BLK_SIZE(next);
+        OSAL_BLK_HDR_OF(blk) = bsz;
+        OSAL_BLK_FTR_OF(blk) = bsz;
+    }
+    if (blk > s_osal_arena) {
+        size_t prev_ftr = *(size_t *)(blk - OSAL_BLK_FTR);
+        if (!(prev_ftr & OSAL_ALLOC_BIT)) {
+            size_t prev_sz = prev_ftr & ~OSAL_ALLOC_BIT;
+            uint8_t *prev = blk - prev_sz;
+            osal_fl_remove(prev);
+            bsz += prev_sz;
+            blk = prev;
+            OSAL_BLK_HDR_OF(blk) = bsz;
+            OSAL_BLK_FTR_OF(blk) = bsz;
+        }
+    }
+    OSAL_FREE_NEXT(blk) = s_osal_free_list;
+    s_osal_free_list = blk;
+    osal_arena_irq_unlock(irq);
+}
+
+static void *osal_arena_calloc(size_t n, size_t size) {
+    size_t total = n * size;
+    void *p = osal_arena_malloc(total);
+    if (p) memset(p, 0, total);
+    return p;
+}
+
+static void *osal_arena_realloc(void *ptr, size_t size) {
+    if (!ptr) return osal_arena_malloc(size);
+    if (size == 0) {
+        osal_arena_free(ptr);
+        return NULL;
+    }
+    uint8_t *p = (uint8_t *)ptr;
+    if (p < s_osal_arena || p >= s_osal_arena + OSAL_ARENA_SIZE) {
+        return realloc(ptr, size);
+    }
+    uint8_t *blk = OSAL_PAYLOAD_BLK(p);
+    size_t old_payload = OSAL_BLK_SIZE(blk) - OSAL_BLK_OVERHEAD;
+    if (old_payload >= size) return ptr;
+    void *np = osal_arena_malloc(size);
+    if (!np) return NULL;
+    memcpy(np, ptr, old_payload);
+    osal_arena_free(ptr);
+    return np;
+}
+
 void *llgo_osal_malloc(size_t size) {
-    void *p = malloc(size);
+    void *p = osal_arena_malloc(size);
     llgo_osal_alloc_count++;
     if ((uint32_t)size > llgo_osal_alloc_max) llgo_osal_alloc_max = (uint32_t)size;
     if (p == 0) llgo_osal_alloc_fail++;
@@ -713,7 +890,7 @@ static const volatile uint32_t *const s_live_slots[3] = {
     (const volatile uint32_t *)0x2f07ff48u,
 };
 /* Defined with the _malloc_internal prefix allocator below. */
-#define LLGO_OSAL_MINTERNAL_PREFIX 0x300u
+#define LLGO_OSAL_MINTERNAL_PREFIX 0u
 extern volatile uint32_t llgo_osal_mi_ring[64][3];
 static int mi_ring_find(uint32_t q);
 void llgo_osal_free(void *p) {
@@ -731,11 +908,11 @@ void llgo_osal_free(void *p) {
             llgo_osal_mi_ring[mi][2] = 0; /* freed: stale entries must not map again */
         }
         if (mbase != 0) {
-            free((void *)(uintptr_t)mbase);
+            osal_arena_free((void *)(uintptr_t)mbase);
             return;
         }
     }
-    free(p);
+    osal_arena_free(p);
 }
 volatile uint32_t llgo_osal_minternal_n;
 volatile uint32_t llgo_osal_minternal_fail;
@@ -761,7 +938,7 @@ static void alloc_ring_note(uint32_t ra, uint32_t size, void *p) {
  * build works on the IDF heap only because its layout keeps them apart).
  * Reserve the 0x300 prefix so ret - 0x300 is the real chunk start; callers
  * that use ret raw still land inside the chunk, so both conventions work. */
-#define LLGO_OSAL_MINTERNAL_PREFIX 0x300u
+#define LLGO_OSAL_MINTERNAL_PREFIX 0u
 #define MI_RING_N 64
 volatile uint32_t llgo_osal_mi_ring_n;
 volatile uint32_t llgo_osal_mi_ring[MI_RING_N][3];
@@ -784,7 +961,7 @@ static int mi_ring_find(uint32_t q) {
     return -1;
 }
 void *llgo_osal_malloc_internal(size_t size) {
-    void *base = malloc(size + LLGO_OSAL_MINTERNAL_PREFIX);
+    void *base = osal_arena_malloc(size + LLGO_OSAL_MINTERNAL_PREFIX);
     void *ret = base ? (void *)((uintptr_t)base + LLGO_OSAL_MINTERNAL_PREFIX) : NULL;
     alloc_ring_note((uint32_t)(uintptr_t)__builtin_return_address(0), (uint32_t)size, ret);
     mi_ring_note((uint32_t)(uintptr_t)__builtin_return_address(0), (uint32_t)size, ret);
@@ -798,7 +975,7 @@ void *llgo_osal_realloc_internal(void *p, size_t size) {
         int i = mi_ring_find((uint32_t)(uintptr_t)p);
         if (i >= 0) {
             void *base = (void *)(uintptr_t)(llgo_osal_mi_ring[i][2] - LLGO_OSAL_MINTERNAL_PREFIX);
-            void *nb = realloc(base, size + LLGO_OSAL_MINTERNAL_PREFIX);
+            void *nb = osal_arena_realloc(base, size + LLGO_OSAL_MINTERNAL_PREFIX);
             if (nb != NULL) {
                 llgo_osal_mi_ring[i][2] = (uint32_t)(uintptr_t)nb + LLGO_OSAL_MINTERNAL_PREFIX;
                 return (void *)((uintptr_t)nb + LLGO_OSAL_MINTERNAL_PREFIX);
@@ -806,11 +983,11 @@ void *llgo_osal_realloc_internal(void *p, size_t size) {
             return NULL;
         }
     }
-    return realloc(p, size);
+    return osal_arena_realloc(p, size);
 }
-void *llgo_osal_calloc_internal(size_t n, size_t size) { return calloc(n, size); }
+void *llgo_osal_calloc_internal(size_t n, size_t size) { return osal_arena_calloc(n, size); }
 void *llgo_osal_zalloc_internal(size_t size) {
-    void *p = calloc(1, size);
+    void *p = osal_arena_calloc(1, size);
     alloc_ring_note((uint32_t)(uintptr_t)__builtin_return_address(0), (uint32_t)size, p);
     llgo_osal_alloc_count++;
     if ((uint32_t)size > llgo_osal_alloc_max) llgo_osal_alloc_max = (uint32_t)size;
@@ -818,23 +995,23 @@ void *llgo_osal_zalloc_internal(size_t size) {
     return p;
 }
 void *llgo_osal_wifi_malloc(size_t size) {
-    void *p = malloc(size);
+    void *p = osal_arena_malloc(size);
     alloc_ring_note((uint32_t)(uintptr_t)__builtin_return_address(0), (uint32_t)size, p);
     return p;
 }
-void *llgo_osal_wifi_realloc(void *p, size_t size) { return realloc(p, size); }
-void *llgo_osal_wifi_calloc(size_t n, size_t size) { return calloc(n, size); }
+void *llgo_osal_wifi_realloc(void *p, size_t size) { return osal_arena_realloc(p, size); }
+void *llgo_osal_wifi_calloc(size_t n, size_t size) { return osal_arena_calloc(n, size); }
 void *llgo_osal_wifi_zalloc(size_t size) {
-    void *p = calloc(1, size);
+    void *p = osal_arena_calloc(1, size);
     llgo_osal_alloc_count++;
     if (p == 0) llgo_osal_alloc_fail++;
     return p;
 }
 
-/* _get_free_heap_size: newlib heap view (blob uses it for flow control). */
+/* _get_free_heap_size: non-GC arena free bytes (blob uses it for flow control). */
 uint32_t llgo_osal_get_free_heap_size(void) {
-    struct mallinfo mi = mallinfo();
-    return (uint32_t)mi.fordblks;
+    if (s_osal_arena_used >= OSAL_ARENA_SIZE) return 0;
+    return (uint32_t)(OSAL_ARENA_SIZE - s_osal_arena_used);
 }
 
 /* ---- time ---- */
@@ -916,12 +1093,16 @@ int llgo_osal_get_random(uint8_t *buf, size_t len) {
 static const uint8_t s_osal_base_mac[6] = {0x42, 0xf0, 0x07, 0x31, 0x00, 0x01};
 
 int llgo_osal_read_mac(uint8_t *mac, unsigned int type) {
+    extern int esp_read_mac(uint8_t *mac, unsigned int type);
     if (mac == 0) {
         return -1;
     }
+    if (esp_read_mac(mac, type) == 0) {
+        return 0;
+    }
     memcpy(mac, s_osal_base_mac, 6);
-    if (type == 2) { /* ESP_MAC_WIFI_SOFTAP */
-        mac[5] |= 0x40;
+    if (type == 1 || type == 2) { /* ESP_MAC_WIFI_SOFTAP */
+        mac[5] += 1;
     }
     return 0;
 }
@@ -956,9 +1137,22 @@ extern void set_bb_wdg(bool busy_chk, bool srch_chk, uint16_t max_busy,
                        uint16_t max_srch, bool rst_en, bool int_en, bool clr);
 
 void llgo_osal_phy_enable(void) {
+    /* Release analog peripheral regi2c reset (PMU_ANA_PERI_PWR_CTRL_REG:
+     * RSTB_PERIF_I2C=bit31 defaults to 0/reset when pmu_init() is skipped). */
+    extern void ets_delay_us(uint32_t us);
+    OSAL_REG32(0x20704000u + 0x208u) &= ~(1u << 31);
+    ets_delay_us(2);
+    OSAL_REG32(0x20704000u + 0x208u) |= (1u << 30);
+    OSAL_REG32(0x20704000u + 0x208u) |= (1u << 31);
+    /* Ensure ref_160m / ref_80m / ref_20m BBPLL-derived clocks are ungated. */
+    OSAL_REG32(0x20587000u + 0x180u) |= (1u << 8);
+    OSAL_REG32(0x20587000u + 0x188u) |= (1u << 8) | (1u << 9);
+    OSAL_REG32(0x20587000u + 0x190u) |= (1u << 8);
+
     /* Ensure all PHY / FE / WiFiBB / I2C_MST / LP_TIMER clocks and ICG bitmaps
      * are ungated before ROM register_chipv7_phy() touches modem registers
      * (mirrors IDF PHY_CLOCK_DEPS + PHY_CALIBRATION_CLOCK_DEPS). */
+    OSAL_REG32(0x20109C00u + 0x04u) |= 0x3E001001u; /* MODEM_SYSCON_CLK_CONF: pwdet_sar | i2c_mst_160m | modem_sec */
     OSAL_REG32(0x20109C00u + 0x08u) |= 0x700000FFu; /* MODEM_SYSCON_CLK_CONF_FORCE_ON */
     OSAL_REG32(0x20109C00u + 0x0cu) = 0xFFFFFF00u;  /* MODEM_SYSCON_CLK_CONF_POWER_ST: all ICG=0xF */
     OSAL_REG32(0x20109C00u + 0x14u) |= 0x003FFFFFu; /* MODEM_SYSCON_CLK_CONF1: WIFI/FE/BT/ADC/DAC */
@@ -971,16 +1165,21 @@ void llgo_osal_phy_enable(void) {
         /* No NVS (P1 stubs): no stored calibration data -> full calibration,
          * exactly IDF's first-boot path. The cal record is dropped instead of
          * persisted; every boot recalibrates. */
-        esp_phy_calibration_data_t *cal = calloc(1, sizeof(esp_phy_calibration_data_t));
+        esp_phy_calibration_data_t *cal = osal_arena_calloc(1, sizeof(esp_phy_calibration_data_t));
         if (cal != 0) {
-            register_chipv7_phy(&phy_init_data, cal, PHY_RF_CAL_FULL);
-            free(cal);
+            llgo_osal_read_mac(cal->mac, 0);
+            (void)register_chipv7_phy(&phy_init_data, cal, PHY_RF_CAL_FULL);
+            extern void phy_version_print(void);
+            phy_version_print();
+            osal_arena_free(cal);
         }
         s_phy_calibrated = true;
     } else {
         phy_wakeup_init();
     }
     phy_wifi_enable_set(1);
+    extern void phy_param_track_tot(bool en_wifi, bool en_ble_154);
+    phy_param_track_tot(true, false);
     set_bb_wdg(true, false, 0x18, 0xaa, false, false, false);
 }
 
@@ -1033,17 +1232,34 @@ void llgo_osal_wifi_reset_mac(void) {
 #define OSAL_MODEM_LPCON_BASE 0x2010F000u /* MODEM_PWR_BASE(0x2010D000)+0x2000 */
 
 void llgo_osal_wifi_clock_enable(void) {
+    /* 1. Power up BBPLL (480M/160M) per IDF clk_ll_bbpll_enable() */
+    extern void ets_delay_us(uint32_t us);
+    OSAL_REG32(0x20704000u + 0x0f4u) |= (1u << 28) | (1u << 24); /* TIE_HIGH_XPD_BBPLL | _I2C */
+    OSAL_REG32(0x20704000u + 0x0f4u) |= (1u << 20);              /* TIE_HIGH_GLOBAL_BBPLL_ICG */
+    OSAL_REG32(0x20589000u + 0x000u) |= (1u << 30);              /* HP_SPLL_480M_CLK_EN */
+    OSAL_REG32(0x20704000u + 0x01cu) |= (1u << 28) | (1u << 24); /* HP_ACTIVE_XPD_BBPLL | _I2C */
+    ets_delay_us(100);
+
+    /* 2. Enable ref_160m & modem root clock, then 3-step switch to PLL + XTAL */
+    OSAL_REG32(0x20587000u + 0x040u) |= 1u;
+    OSAL_REG32(0x20587000u + 0x180u) |= (1u << 8); /* reg_ref_160m_clk_en */
     uint32_t conf = OSAL_REG32(0x20587000u + 0x1e0u);
     conf |= (1u << 0) | (1u << 2) | (1u << 4); /* apb | clk | pll */
     conf &= ~((1u << 1) | (1u << 5));          /* rst_en=0, xtal_clk=0 */
     OSAL_REG32(0x20587000u + 0x1e0u) = conf;
-    conf |= (1u << 3);                          /* modem_clk_source_sel = PLL */
+    conf |= (1u << 3);                         /* modem_clk_source_sel = PLL */
     OSAL_REG32(0x20587000u + 0x1e0u) = conf;
-    OSAL_REG32(OSAL_MODEMSYS_BASE + 0x0cu) |= 0x64646400u;
-    /* clk_conf1: wifi apb/mac + all bb clock gates incl clk_wifibb_80x1(bit7) */
-    OSAL_REG32(OSAL_MODEMSYS_BASE + 0x14u) |= 0x0038e7ffu;
-    /* coex clock (shared by the radios, as IDF's COEXIST_CLOCK_DEPS) */
-    OSAL_REG32(OSAL_MODEM_LPCON_BASE + 0x18u) |= (1u << 1);
+    conf |= (1u << 5);                         /* re-enable modem_xtal_clk_en */
+    OSAL_REG32(0x20587000u + 0x1e0u) = conf;
+
+    /* 3. Ungate all modem/wifi/fe/coex clocks and ICG bitmaps across PMU codes 0..3 */
+    OSAL_REG32(OSAL_MODEMSYS_BASE + 0x04u) |= 0x3E001001u;
+    OSAL_REG32(OSAL_MODEMSYS_BASE + 0x08u) |= 0x700000FFu;
+    OSAL_REG32(OSAL_MODEMSYS_BASE + 0x0cu) = 0xFFFFFF00u;
+    OSAL_REG32(OSAL_MODEMSYS_BASE + 0x14u) |= 0x003FFFFFu;
+    OSAL_REG32(OSAL_MODEM_LPCON_BASE + 0x18u) |= 0x0000000Fu;
+    OSAL_REG32(OSAL_MODEM_LPCON_BASE + 0x1cu) |= 0x0000001Fu;
+    OSAL_REG32(OSAL_MODEM_LPCON_BASE + 0x20u) = 0xFFFF0000u;
 }
 
 /* wifi_reset_mac, same reference: pulse MODEM_SYSCON.modem_rst_conf
@@ -1139,8 +1355,8 @@ static int32_t osal_coex_semphr_give_from_isr(void *sem, void *hptw) { (void)hpt
 static int32_t osal_coex_semphr_take(void *sem, uint32_t tick) { return llgo_osal_semphr_take(sem, tick); }
 static int32_t osal_coex_semphr_give(void *sem) { return llgo_osal_semphr_give(sem); }
 static int osal_coex_is_in_isr(void) { return llgo_osal_is_from_isr_context(); }
-static void *osal_coex_malloc_internal(size_t size) { return malloc(size); }
-static void osal_coex_free(void *p) { free(p); }
+static void *osal_coex_malloc_internal(size_t size) { return osal_arena_malloc(size); }
+static void osal_coex_free(void *p) { osal_arena_free(p); }
 static int64_t osal_coex_esp_timer_get_time(void) { return llgo_osal_esp_timer_get_time(); }
 static bool osal_coex_env_is_chip(void) { return llgo_osal_env_is_chip(); }
 static void osal_coex_timer_disarm(void *t) { llgo_osal_timer_disarm(t); }
@@ -1299,9 +1515,9 @@ void llgo_osal_schm_trace_dump(void) {
     write(1, b, (size_t)n);
 }
 
-int llgo_osal_coex_init(void) { return 0; }
-void llgo_osal_coex_deinit(void) {}
-int llgo_osal_coex_enable(void) { return 0; }
+int llgo_osal_coex_init(void) { return coex_init(); }
+void llgo_osal_coex_deinit(void) { coex_deinit(); }
+int llgo_osal_coex_enable(void) { return coex_enable(); }
 void llgo_osal_coex_disable(void) { coex_disable(); }
 /* With coex un-armed (IDF parity: the golden firmware never calls
  * coex_init) the schm state must report idle, or scan_op_end restarts the

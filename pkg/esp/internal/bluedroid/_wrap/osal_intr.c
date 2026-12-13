@@ -360,12 +360,13 @@ __attribute__((used)) void llgo_osal_exc_report_full(uintptr_t sp) {
 
 __attribute__((used)) void llgo_osal_nullcall_report(uintptr_t sp) {
     char b[80];
-    int n = snprintf(b, sizeof b, "wifi-raw: NULL-call trap; stack=%x\n",
-                     (unsigned)sp);
+    uintptr_t *regs = (uintptr_t *)sp;
+    int n = snprintf(b, sizeof b, "wifi-raw: NULL-call trap; stack=%x ra=%x a0=%x a5=%x\n",
+                     (unsigned)sp, (unsigned)regs[0], (unsigned)regs[1], (unsigned)regs[6]);
     write(1, b, (size_t)n);
     for (int i = 0; i < 64; i++) {
         uintptr_t v = ((uintptr_t *)sp)[i];
-        if (v >= 0x40000000u && v < 0x40100000u && (v & 1) == 0) {
+        if (((v >= 0x40000000u && v < 0x40200000u) || (v >= 0x2f800000u && v < 0x2f900000u)) && (v & 1) == 0) {
             n = snprintf(b, sizeof b, "wifi-raw:  sp[%d]=%x\n", i, (unsigned)v);
             write(1, b, (size_t)n);
         }
@@ -421,7 +422,7 @@ __attribute__((used)) void llgo_osal_trap_dispatch(uint32_t mcause) {
  * llgo_osal_prev_mtvec with registers restored; interrupts dispatch in C and
  * mret back.
  */
-__attribute__((naked, aligned(64))) void llgo_osal_trap_entry(void) {
+__attribute__((naked, aligned(64), section(".iram1.osal_isr"))) void llgo_osal_trap_entry(void) {
     __asm__ volatile(
         ".option push\n"
         ".option norvc\n"          /* direct-mode entry stays uncompressed */
@@ -661,7 +662,9 @@ void llgo_osal_intr_init(void) {
     uint32_t prev_mtvec;
     __asm__ volatile ("csrr %0, mtvec" : "=r"(prev_mtvec));
     llgo_osal_prev_mtvec = prev_mtvec & ~3u;
-    __asm__ volatile ("csrw mtvec, %0" :: "r"((prev_mtvec & ~3u) | 3u));
+    /* Install 64B-aligned IRAM trap entry in CLIC mode (bits[1:0]=3) so both
+     * SHV vectored IRQs (via mtvt) and synchronous exceptions work cleanly. */
+    __asm__ volatile ("csrw mtvec, %0" :: "r"(((uintptr_t)&llgo_osal_trap_entry & ~3u) | 3u));
     osal_wr_mintthresh(osal_thresh_byte(0)); /* admit all levels */
     __asm__ volatile ("csrs mstatus, %0" :: "r"(1u << 3)); /* MIE */
 }

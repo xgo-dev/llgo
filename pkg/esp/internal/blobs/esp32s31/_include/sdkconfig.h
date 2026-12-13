@@ -23,6 +23,7 @@
 /* ---- Target / System / PHY / Coex ---- */
 #define CONFIG_IDF_TARGET "esp32s31"
 #define CONFIG_IDF_TARGET_ESP32S31 1
+#define CONFIG_SOC_WIFI_HE_SUPPORT 1
 #define CONFIG_IDF_TARGET_ARCH_RISCV 1
 #define CONFIG_XTAL_FREQ 40
 #define CONFIG_FREERTOS_HZ 100

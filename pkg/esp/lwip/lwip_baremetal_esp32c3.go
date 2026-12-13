@@ -1,4 +1,4 @@
-//go:build llgo && baremetal && esp32c3flash
+//go:build llgo && baremetal && (esp32c3flash || esp32s31)
 
 // Package lwip provides the bare-metal lwIP 2.2.0 TCP/IP stack and llgo_net_*
 // socket C ABI for ESP targets without FreeRTOS or ESP-IDF.

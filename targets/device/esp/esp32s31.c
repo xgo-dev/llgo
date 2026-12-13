@@ -631,10 +631,51 @@ static void esp_probe_cycle_count(void) {
   }
 }
 
+// ============================================================================
+// APM / PMS access-path unlock
+// ============================================================================
+// The ROM enters only the HP CPU in TEE mode; every other bus master (AXI
+// GDMA, the WiFi/BT modem block, LP core) boots in REE, and the APM
+// access-path filters deny REE masters by default. The modem master issues
+// the RX/TX DMA transfers, so with the filters left armed the radio engines
+// can never fetch descriptors or buffer memory even though the CPU-side
+// bring-up (calibration, register I/O) works fine.
+//
+// A second-stage bootloader would run bootloader_init_mem() (IDF
+// bootloader_mem.c), which disables the three APM control filters and opens
+// the peripheral PMS control registers for all security modes; esp-hal does
+// the same in its pre_init(). Bare-metal boots straight from ROM, so neither
+// ever runs - do the identical sequence here.
+//
+// Addresses follow IDF soc headers (soc/reg_base.h + *_apm_reg.h):
+//   HP_APM      0x20504400, FUNC_CTRL at +0xc4
+//   HP_MEM_APM  0x20504800, FUNC_CTRL at +0xc4
+//   LP_APM      0x20706c00, FUNC_CTRL at +0xbc
+//   LP_PERI_PMS 0x20706000, ctrl regs 0x00..0x70
+//   HP_PERI0_PMS 0x20505000, ctrl regs 0x00..0x78
+//   HP_PERI1_PMS 0x2058a000, ctrl regs 0x00..0x98
+
+#define ESP_APM_FUNC_CTRL_WRITE(base, off) (*(volatile uint32_t *)((base) + (off)) = 0)
+#define ESP_APM_PMS_OPEN(base, last)                                    \
+    do {                                                                \
+        for (uint32_t off = 0; off <= (last); off += 4)                 \
+            *(volatile uint32_t *)((base) + off) = 0xff;                \
+    } while (0)
+
+static void esp_open_apm_pms(void) {
+  ESP_APM_FUNC_CTRL_WRITE(0x20504400u, 0xc4); // HP_APM
+  ESP_APM_FUNC_CTRL_WRITE(0x20504800u, 0xc4); // HP_MEM_APM
+  ESP_APM_FUNC_CTRL_WRITE(0x20706c00u, 0xbc); // LP_APM
+  ESP_APM_PMS_OPEN(0x20706000u, 0x70);        // LP_PERI_PMS
+  ESP_APM_PMS_OPEN(0x20505000u, 0x78);        // HP_PERI0_PMS
+  ESP_APM_PMS_OPEN(0x2058a000u, 0x98);        // HP_PERI1_PMS
+}
+
 // Boot hook: disarm the ROM-armed watchdogs and install the exit trap.
 // crt0 runs .init_array constructors before main, so this happens before
 // any Go code - the earliest hook the device C file can install.
 __attribute__((constructor)) static void esp_boot_early(void) {
+    esp_open_apm_pms();
     esp_probe_cycle_count();
     esp_disable_hp_wdt();
     uint32_t prev;

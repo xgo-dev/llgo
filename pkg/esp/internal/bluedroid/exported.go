@@ -337,17 +337,26 @@ func EventHistogram() {
 	}
 }
 
+// eventPostHook lets pkg/esp/internal/radio receive WiFi events posted by
+// libnet80211.a through g_wifi_osi_funcs._event_post on ESP32-S31.
+var eventPostHook func(id int32, data uintptr, size uintptr)
+
+// RegisterEventPostHook installs a callback invoked whenever the radio blob
+// posts an event through g_wifi_osi_funcs._event_post.
+func RegisterEventPostHook(fn func(id int32, data uintptr, size uintptr)) {
+	eventPostHook = fn
+}
+
 //export llgo_osal_event_post
 func osalEventPost(base uintptr, id int32, data uintptr, size uintptr, tickMs uint32) int32 {
-	// The BT stack has no esp_event bridge (the NimBLE host callbacks are
-	// direct C calls through bt_api.c); this OSI-shaped entry only counts.
 	evHistoMu.Lock()
 	evHisto[id]++
 	evPostCount++
 	evHistoMu.Unlock()
+	if fn := eventPostHook; fn != nil {
+		fn(id, data, size)
+	}
 	_ = base
-	_ = data
-	_ = size
 	_ = tickMs
 	return 0 // ESP_OK
 }

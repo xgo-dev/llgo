@@ -177,9 +177,14 @@ int esp_read_mac(uint8_t *mac, unsigned int type) {
     if (esp_efuse_mac_get_default(mac) != 0) {
         return -1;
     }
-    if (type == ESP_MAC_BT) {
-        /* universal MAC +2, matching the IDF efuse derivation for BT */
-        unsigned int carry = 2u;
+    unsigned int add = 0u;
+    if (type == 1u) { /* ESP_MAC_WIFI_SOFTAP */
+        add = 1u;
+    } else if (type == ESP_MAC_BT) { /* ESP_MAC_BT = 2 */
+        add = 2u;
+    }
+    if (add > 0u) {
+        unsigned int carry = add;
         for (int i = 5; i >= 0 && carry > 0u; i--) {
             unsigned int sum = (unsigned int)mac[i] + carry;
             mac[i] = (uint8_t)sum;

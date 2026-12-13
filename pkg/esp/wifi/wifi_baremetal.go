@@ -94,9 +94,6 @@ func heapSpiramFree() uint32
 //go:linkname poll C.llgo_wifi_poll
 func poll(kind *int32, aux *int32, ip *uint32, mac *uint8, aid *uint16) int32
 
-//go:linkname vTaskDelay C.vTaskDelay
-func vTaskDelay(ticks uint32)
-
 //go:linkname gosched github.com/xgo-dev/llgo/runtime/internal/runtime.Gosched
 func gosched()
 
