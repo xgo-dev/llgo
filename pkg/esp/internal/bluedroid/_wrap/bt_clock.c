@@ -33,23 +33,41 @@ extern void llgo_bt_ets_printf(const char *fmt, ...);
 #define MODEM_SYSCON_BASE  0x20109C00u
 #define MODEM_LPCON_BASE   0x2010F000u
 #define HP_SYS_CLKRST_BASE 0x20587000u
+#define HP_ALIVE_SYS_BASE  0x20589000u
+#define PMU_BASE           0x20704000u
+
+extern void ets_delay_us(uint32_t us);
 
 static modem_syscon_dev_t *const SYSCON = (modem_syscon_dev_t *)(uintptr_t)MODEM_SYSCON_BASE;
 static modem_lpcon_dev_t *const LPCON = (modem_lpcon_dev_t *)(uintptr_t)MODEM_LPCON_BASE;
 
-/* ICG bitmap code: clock ungated in the HP_ACTIVE and HP_MODEM modulator
- * modes (PMU_HP_ICG_MODEM_CODE_ACTIVE=2, _MODEM=1; the wifi bring-up saw
- * 0x6 per IDF domain field). */
-#define ICG_ACTIVE_MODEM ((1u << 2) | (1u << 1))
+/* ICG bitmap code: ungate modem clocks across all 4 PMU ICG codes (0..3).
+ * On bare-metal silicon without pmu_init(), PMU_HP_ACTIVE_DIG_ICG_MODEM_CODE
+ * resets to 0 (bit 0); using 0x6 (bits 2|1 only) hardware-gates every modem
+ * clock off in HP_ACTIVE and hangs the first read to 0x2010b000. */
+#define ICG_ACTIVE_MODEM 0xFu
 
 static bool bt_clk_on;
 
-/* HP_SYS_CLKRST.modem_conf (offset 0x1e0): the modem PLL/XTAL gating and
- * source select - the same two-pass write the WiFi OSAL proved. */
+/* Power up BBPLL (480M/160M) per IDF clk_ll_bbpll_enable(), then switch
+ * HP_SYS_CLKRST.modem_conf to PLL and keep XTAL enabled (modem_clock_ll.h). */
 static void hp_sys_clkrst_modem_on(void) {
+    /* 1. Power up BBPLL circuit (IDF esp_hal_clock/esp32s31/include/hal/clk_tree_ll.h) */
+    volatile uint32_t *pmu_imm_ck1 = (volatile uint32_t *)(uintptr_t)(PMU_BASE + 0x0f4u);
+    volatile uint32_t *pmu_act_ck  = (volatile uint32_t *)(uintptr_t)(PMU_BASE + 0x01cu);
+    volatile uint32_t *hp_clk_ctrl = (volatile uint32_t *)(uintptr_t)(HP_ALIVE_SYS_BASE + 0x000u);
+    *pmu_imm_ck1 |= (1u << 28) | (1u << 24); /* TIE_HIGH_XPD_BBPLL | TIE_HIGH_XPD_BBPLL_I2C */
+    *pmu_imm_ck1 |= (1u << 20);              /* TIE_HIGH_GLOBAL_BBPLL_ICG */
+    *hp_clk_ctrl |= (1u << 30);              /* HP_SPLL_480M_CLK_EN */
+    *pmu_act_ck  |= (1u << 28) | (1u << 24); /* HP_ACTIVE_XPD_BBPLL | HP_ACTIVE_XPD_BBPLL_I2C */
+    ets_delay_us(100);
+
+    /* 2. Enable ref_160m & modem root clock, then 3-step switch to PLL + XTAL */
     volatile uint32_t *modem_ctrl0 = (volatile uint32_t *)(uintptr_t)(HP_SYS_CLKRST_BASE + 0x040);
-    volatile uint32_t *modem_conf = (volatile uint32_t *)(uintptr_t)(HP_SYS_CLKRST_BASE + 0x1e0);
+    volatile uint32_t *ref160      = (volatile uint32_t *)(uintptr_t)(HP_SYS_CLKRST_BASE + 0x180);
+    volatile uint32_t *modem_conf  = (volatile uint32_t *)(uintptr_t)(HP_SYS_CLKRST_BASE + 0x1e0);
     *modem_ctrl0 |= 1u;
+    *ref160 |= (1u << 8); /* reg_ref_160m_clk_en */
     uint32_t v = *modem_conf;
     v |= (1u << 0);  /* apb en */
     v |= (1u << 2);  /* clk en */
@@ -63,9 +81,11 @@ static void hp_sys_clkrst_modem_on(void) {
     v = *modem_conf;
     v |= (1u << 5); /* re-enable modem_xtal_clk_en (IDF modem_clock_ll.h step 3) */
     *modem_conf = v;
-    /* Keep modem/bt/fe clocks forced on (same idle mask verified in IDF) */
-    *(volatile uint32_t *)(uintptr_t)(MODEM_SYSCON_BASE + 0x0cu) |= 0x64646400u;
-    *(volatile uint32_t *)(uintptr_t)(MODEM_SYSCON_BASE + 0x14u) |= 0x0038e7ffu;
+    /* Force-on BT/BLE/MODEM_SEC/ETM clocks in MODEM_SYSCON_CLK_CONF_FORCE_ON_REG (+0x08). */
+    *(volatile uint32_t *)(uintptr_t)(MODEM_SYSCON_BASE + 0x08u) |=
+        (1u << 30) | (1u << 29) | (1u << 28) | (1u << 7) | (1u << 6) | (1u << 5);
+    /* Enable LP_TIMER + COEX clocks in MODEM_LPCON_CLK_CONF_REG (+0x18). */
+    *(volatile uint32_t *)(uintptr_t)(MODEM_LPCON_BASE + 0x18u) |= (1u << 3) | (1u << 1);
 }
 
 void modem_clock_module_enable(shared_periph_module_t module) {

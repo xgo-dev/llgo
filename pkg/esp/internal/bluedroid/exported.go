@@ -3,6 +3,7 @@
 package bluedroid
 
 import (
+	"runtime"
 	"sync"
 	"time"
 	"unsafe"
@@ -39,6 +40,13 @@ func osalCritEnter() { critEnter() }
 
 //export llgo_osal_crit_exit
 func osalCritExit() { critExit() }
+
+//export llgo_osal_yield
+func osalYield() {
+	if critDepth == 0 {
+		runtime.Gosched()
+	}
+}
 
 // ---- task identity ----
 

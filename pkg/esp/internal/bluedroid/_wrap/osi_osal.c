@@ -956,6 +956,16 @@ extern void set_bb_wdg(bool busy_chk, bool srch_chk, uint16_t max_busy,
                        uint16_t max_srch, bool rst_en, bool int_en, bool clr);
 
 void llgo_osal_phy_enable(void) {
+    /* Ensure all PHY / FE / WiFiBB / I2C_MST / LP_TIMER clocks and ICG bitmaps
+     * are ungated before ROM register_chipv7_phy() touches modem registers
+     * (mirrors IDF PHY_CLOCK_DEPS + PHY_CALIBRATION_CLOCK_DEPS). */
+    OSAL_REG32(0x20109C00u + 0x08u) |= 0x700000FFu; /* MODEM_SYSCON_CLK_CONF_FORCE_ON */
+    OSAL_REG32(0x20109C00u + 0x0cu) = 0xFFFFFF00u;  /* MODEM_SYSCON_CLK_CONF_POWER_ST: all ICG=0xF */
+    OSAL_REG32(0x20109C00u + 0x14u) |= 0x003FFFFFu; /* MODEM_SYSCON_CLK_CONF1: WIFI/FE/BT/ADC/DAC */
+    OSAL_REG32(0x2010F000u + 0x18u) |= 0x0000000Fu; /* MODEM_LPCON_CLK_CONF: WIFIPWR|COEX|I2C_MST|LP_TIMER */
+    OSAL_REG32(0x2010F000u + 0x1cu) |= 0x0000001Fu; /* MODEM_LPCON_CLK_CONF_FORCE_ON */
+    OSAL_REG32(0x2010F000u + 0x20u) = 0xFFFF0000u;  /* MODEM_LPCON_CLK_CONF_POWER_ST: all ICG=0xF */
+
     phy_init_param_set(1);
     if (!s_phy_calibrated) {
         /* No NVS (P1 stubs): no stored calibration data -> full calibration,

@@ -184,10 +184,6 @@ struct btdm_osal_event *wr_btdm_osal_eventq_get(struct btdm_osal_eventq *evq, bt
     if (!ok) {
         ev = NULL;
     }
-    if (evq_get_trace < 8) {
-        evq_get_trace++;
-        llgo_bt_ets_printf("btdm: eq_get q=%p tmo=%u -> ev=%p\n", q->q, tmo, ev);
-    }
     if (ev && ev_impl(ev)) {
         ev_impl(ev)->queued = false;
     }
@@ -211,6 +207,10 @@ static inline void evq_put_impl(struct btdm_osal_eventq *evq, struct btdm_osal_e
     } else {
         ok = front ? llgo_osal_queue_send_to_front((uintptr_t)q->q, (uintptr_t)&ev, TIME_FOREVER)
                    : llgo_osal_queue_send((uintptr_t)q->q, (uintptr_t)&ev, TIME_FOREVER);
+        if (ok) {
+            extern void llgo_osal_yield(void);
+            llgo_osal_yield();
+        }
     }
     if (!ok && !IS_ISR()) {
         /* impossible upstream (portMAX_DELAY); surface loudly */

@@ -44,7 +44,14 @@ static void bd_unlock(void) {
 }
 
 void llgo_bluedroid_idle(void) {
-    __asm__ volatile("wfi");
+    /* On esp-emu (eFuse MAC words == 0), wfi yields to the emulator's virtual
+     * HCI controller. On real silicon without a periodic timer IRQ, wfi would
+     * stall the cooperative Go scheduler forever — return immediately instead. */
+    uint32_t mac0 = *(volatile uint32_t *)0x20715050u;
+    uint32_t mac1 = *(volatile uint32_t *)0x20715054u;
+    if ((mac0 | (mac1 & 0xFFFFu)) == 0) {
+        __asm__ volatile("wfi");
+    }
 }
 
 esp_err_t llgo_bluedroid_acquire(void) {
