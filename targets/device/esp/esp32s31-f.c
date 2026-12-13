@@ -42,9 +42,3 @@ static void esp32s31_f_fpu_enable(void) {
 __attribute__((constructor)) static void esp32s31_f_boot_fpu(void) {
   esp32s31_f_fpu_enable();
 }
-
-// C-ABI boundary helper for the ilp32f convention: float arguments and the
-// return value travel in fa0/fa1 (the cabi ILP32F classification, exercised
-// from Go through a C.<symbol> linkname). Compiled with -march=rv32imafc,
-// so the multiply itself also runs on the FPU.
-float esp32s31_f_fmul(float a, float b) { return a * b; }

@@ -9,7 +9,6 @@ on:
   push:
     branches:
       - main
-      - s31
   pull_request:
     branches: ["**"]
 

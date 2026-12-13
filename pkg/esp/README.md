@@ -26,7 +26,6 @@ and linked strictly on demand (unused stacks add zero Flash/SRAM overhead):
 - **Bare-metal MMIO, reliability & storage drivers implemented**: `pkg/esp/nvs` (ESP-IDF NVS v2 flash format, C3 & S31), `pkg/esp/wdt` (TIMG0 MWDT0 hardware watchdog, C3 & S31), `pkg/esp/gpio`, `pkg/esp/i2c`,
   `pkg/esp/uart`, `pkg/esp/spi`, `pkg/esp/i2s`, `pkg/esp/adc`, `pkg/esp/temp`,
   `pkg/esp/touch`, `pkg/esp/bmperf`.
-- **API & host stubs (bare-metal implementation planned)**: `pkg/esp/opus`, `pkg/esp/lpcore`, `pkg/esp/wakenet`.
 - **Shared error base**: `pkg/esp/esperr` (Go-idiomatic `errors.Is` / `errors.As`
   sentinels preserving raw ESP/lwIP codes).
 

@@ -366,33 +366,6 @@ func IfaceType(i iface) *abi.Type {
 	return i.tab._type
 }
 
-func IfacePtrData(i iface) unsafe.Pointer {
-	if i.tab == nil {
-		panic(errorString("invalid memory address or nil pointer dereference"))
-	}
-	if DirectIfaceData(i.tab._type) {
-		// For direct-iface values, i.data holds the value bits (not a stable
-		// pointer). Interface method calls use the "one-word receiver" ABI which
-		// expects a pointer to the receiver value. We must return a stable
-		// address, not the address of a stack copy of i.
-		p := AllocU(pointerSize)
-		*(*unsafe.Pointer)(p) = i.data
-		return p
-	}
-	return i.data
-}
-
-func IfacePtrDataBuffer(i iface, buffer *unsafe.Pointer) unsafe.Pointer {
-	if i.tab == nil {
-		panic(errorString("invalid memory address or nil pointer dereference"))
-	}
-	if DirectIfaceData(i.tab._type) {
-		*buffer = i.data
-		return unsafe.Pointer(buffer)
-	}
-	return i.data
-}
-
 // itabFunEntry mirrors the static itab selection in ssa.itabFunEntry: fun
 // entries take the raw data word as their receiver argument. For direct
 // non-pointer types the word is a pointer-class value that fills the

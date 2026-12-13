@@ -10,6 +10,7 @@
 *.a
 !runtime/internal/clite/ffi/wasm32/libffi.a
 !runtime/internal/clite/ffi/wasm64/libffi.a
+!runtime/internal/clite/ffi/riscv32/libffi.a
 
 llgo
 test.db
@@ -64,6 +65,4 @@ go.work*
 *.uf2
 *.img
 *.zip
-
-# session-local benchmarking tool (not part of the repo)
-/perfbench-tool/
+*.stamp

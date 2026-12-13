@@ -16,7 +16,7 @@ SHIM_DIR="$(cd "$DIR/../../bluedroid/_inc" && pwd)"
 OUT_LIB="$DIR/_lib/libbluedroid_btdm.a"
 STAMP="$DIR/_lib/.libbluedroid_btdm.stamp"
 
-CFG_SHA="$(shasum -a 256 "$DIR/sdkconfig_bt.h" "$DIR/bluedroid-srcs.txt" | shasum -a 256 | awk '{print $1}')"
+CFG_SHA="$((cd "$DIR" && shasum -a 256 sdkconfig_bt.h bluedroid-srcs.txt) | shasum -a 256 | awk '{print $1}')"
 CFG_HASH32="0x${CFG_SHA:0:8}u"
 
 if [ "${FORCE:-0}" != "1" ] && [ -f "$OUT_LIB" ] && [ -f "$STAMP" ] && [ "$(cat "$STAMP")" = "$CFG_SHA" ]; then
@@ -29,8 +29,12 @@ if [ ! -d "$IDF_PATH/components/bt/host/bluedroid" ]; then
     exit 1
 fi
 
-CLANG_DIR="$(ls -d "$HOME"/Library/Caches/llgo/crosscompile/esp-clang-* 2>/dev/null | grep -v '\.lock$' | sort | tail -1)"
-NEWLIB_SRC="$(ls -d "$HOME"/Library/Caches/llgo/crosscompile/newlib-esp32-esp-* 2>/dev/null | grep -vE '(\.lock$|-llvm-)' | sort | tail -1)"
+CACHE_ROOT="${LLGO_CROSSCOMPILE_CACHE:-$HOME/Library/Caches/llgo/crosscompile}"
+if [ ! -d "$CACHE_ROOT" ] && [ -d "$HOME/.cache/llgo/crosscompile" ]; then
+    CACHE_ROOT="$HOME/.cache/llgo/crosscompile"
+fi
+CLANG_DIR="$(ls -d "$CACHE_ROOT"/esp-clang-* 2>/dev/null | grep -v '\.lock$' | sort | tail -1)"
+NEWLIB_SRC="$(ls -d "$CACHE_ROOT"/newlib-esp32-esp-* 2>/dev/null | grep -vE '(\.lock$|-llvm-)' | sort | tail -1)"
 CC="$CLANG_DIR/bin/clang"
 AR="$CLANG_DIR/bin/llvm-ar"
 OBJCOPY="$CLANG_DIR/bin/llvm-objcopy"
@@ -230,7 +234,7 @@ while IFS= read -r line; do
 done < "$DIR/bluedroid-srcs.txt"
 
 echo "Compiling ${#SRCS[@]} C files for libbluedroid_btdm.a (ESP-IDF v6.1.1, cfg=$CFG_HASH32)..."
-NPROC="$(sysctl -n hw.ncpu 2>/dev/null || echo 4)"
+NPROC="$(sysctl -n hw.ncpu 2>/dev/null || nproc 2>/dev/null || echo 4)"
 
 # Parallel compile (fail immediately on any error)
 export CC RSP WORK OBJCOPY
