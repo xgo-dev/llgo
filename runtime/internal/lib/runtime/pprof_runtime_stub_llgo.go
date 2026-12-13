@@ -88,9 +88,6 @@ func MemProfile(p []MemProfileRecord, inuseZero bool) (n int, ok bool) {
 }
 
 func memProfile(p []MemProfileRecord, inuseZero bool) (n int, ok bool) {
-	if heapProfilingDisabled {
-		return 0, true
-	}
 	n, _ = llrt.MemProfile(nil, inuseZero)
 	if len(p) < n {
 		return n, false

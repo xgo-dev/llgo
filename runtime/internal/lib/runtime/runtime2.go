@@ -186,4 +186,4 @@ func SetBlockProfileRate(rate int) {
 // MemProfileRate is the mean number of bytes between allocation samples.
 // Stack profiling initializes it to 512 KiB. The size-class fallback uses
 // a rate of one to report exact counts without pprof rescaling.
-var MemProfileRate = defaultMemProfileRate
+var MemProfileRate int = 1

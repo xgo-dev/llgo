@@ -1,4 +1,4 @@
-//go:build llgo && !baremetal && !wasm && !llgo.noheapprofile
+//go:build llgo && !baremetal && !wasm
 
 package runtime
 
