@@ -30,5 +30,3 @@ func getg() *g {
 func setg(gp *g) {
 	currentG = gp
 }
-
-func wasmCallerHasG() bool { return currentG != nil && currentG.context != nil }

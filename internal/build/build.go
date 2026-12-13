@@ -1235,7 +1235,7 @@ func buildInvocation(inv Invocation, plan *initialBuildPlan) (result []Package, 
 	} else {
 		buildSSAPkgs(ctx, ssaEntries)
 	}
-	if !slices.Contains(sourcePatchBuildTags(goBuildFlags, sourceTargetTags), "baremetal") {
+	if target.GOARCH != "wasm" && !slices.Contains(sourcePatchBuildTags(goBuildFlags, sourceTargetTags), "baremetal") {
 		ignoreTestDeps := ctx.mode == ModeTest
 		var consumer string
 		if ctx.frontend == nil {

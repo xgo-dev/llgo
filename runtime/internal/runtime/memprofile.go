@@ -75,9 +75,8 @@ func recordMemProfileAlloc(size uintptr) {
 	}
 }
 
-// MemProfileStackCapture supplies allocation frames from the host stack or
-// the WebAssembly shadow stack. Without a capture hook, MemProfile reports
-// the allocator's size-class counters.
+// MemProfileStackCapture supplies frames from the native stack. Without a
+// capture hook, MemProfile reports the allocator's size-class counters.
 var MemProfileStackCapture func(pcs []uintptr) int
 
 // MemProfileRatePtr points at the public runtime.MemProfileRate variable
