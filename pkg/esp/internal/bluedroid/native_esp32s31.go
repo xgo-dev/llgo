@@ -1,0 +1,44 @@
+//go:build llgo && baremetal && !llgo.idf && esp32s31
+
+package bluedroid
+
+import (
+	"runtime"
+	"sync"
+	"time"
+	_ "unsafe"
+)
+
+// Baremetal ESP32-S31 BTDM (Classic BT + BLE) Bluedroid runtime package.
+// Compiles only the 9 lightweight OSAL/clock/shim C wrappers and links the
+// prebuilt ESP-IDF v6.1.1 libbluedroid_btdm.a + S31 closed-source BT/PHY/Coex
+// archives on demand — programs that never import pkg/esp/bt or Bluedroid BLE
+// pay zero Flash and zero SRAM overhead.
+const LLGoFiles = "-Os -I${LLGO_PKG_DIR}/_inc -I${LLGO_PKG_DIR}/_inc/freertos -I${LLGO_PKG_DIR}/../blobs/esp32s31/_include -include string.h -include stdlib.h -include esp_misc_shims.h -include esp_compiler.h -Wno-macro-redefined -Wno-unused-function -Wno-unused-variable -Wno-deprecated-declarations: _wrap/osi_osal.c; _wrap/osal_intr.c; _wrap/phy_init_data.c; _wrap/btdm_osal_llgo.c; _wrap/freertos_shim.c; _wrap/bt_stack.c; _wrap/bt_clock.c; _wrap/cpu1.c; _wrap/bluedroid_shared.c"
+
+const LLGoPackage = "link: --start-group ${LLGO_PKG_DIR}/../blobs/esp32s31/_lib/libbluedroid_btdm.a ${LLGO_PKG_DIR}/../blobs/esp32s31/_lib/libbtdm_common.a ${LLGO_PKG_DIR}/../blobs/esp32s31/_lib/libbtbb.a ${LLGO_PKG_DIR}/../blobs/esp32s31/_lib/libbredr_app.a ${LLGO_PKG_DIR}/../blobs/esp32s31/_lib/libble_app.a ${LLGO_PKG_DIR}/../blobs/esp32s31/_lib/libphy.a ${LLGO_PKG_DIR}/../blobs/esp32s31/_lib/libcoexist.a --wrap=_sbrk --end-group -T ${LLGO_PKG_DIR}/../blobs/esp32s31/_rom/esp32s31.rom.api.ld -T ${LLGO_PKG_DIR}/../blobs/esp32s31/_rom/esp32s31.rom.coexist.ld -T ${LLGO_PKG_DIR}/../blobs/esp32s31/_rom/esp32s31.rom.ld -T ${LLGO_PKG_DIR}/../blobs/esp32s31/_rom/esp32s31.rom.libc.ld -T ${LLGO_PKG_DIR}/../blobs/esp32s31/_rom/esp32s31.rom.libgcc.ld -T ${LLGO_PKG_DIR}/../blobs/esp32s31/_rom/esp32s31.rom.net80211.ld -T ${LLGO_PKG_DIR}/../blobs/esp32s31/_rom/esp32s31.rom.newlib-nano.ld -T ${LLGO_PKG_DIR}/../blobs/esp32s31/_rom/esp32s31.rom.newlib.ld -T ${LLGO_PKG_DIR}/../blobs/esp32s31/_rom/esp32s31.rom.phy.ld -T ${LLGO_PKG_DIR}/../blobs/esp32s31/_rom/esp32s31.rom.pp.ld -T ${LLGO_PKG_DIR}/../blobs/esp32s31/_rom/esp32s31.rom.rvfp.ld -T ${LLGO_PKG_DIR}/../blobs/esp32s31/_rom/esp32s31.rom.spiflash.ld -T ${LLGO_PKG_DIR}/../blobs/esp32s31/_rom/esp32s31.rom.version.ld"
+
+var bootOnce sync.Once
+
+// EnsureBoot initializes the baremetal Bluedroid OSAL maps and starts a
+// lightweight background GC pacer once. Safe to call from both pkg/esp/bt and
+// pkg/esp/ble in any order.
+func EnsureBoot() {
+	bootOnce.Do(func() {
+		Boot()
+		// Baremetal GC only collects on exhaustion; proactive periodic sweep
+		// prevents Bluedroid churn from stalling allocations mid-connection.
+		go func() {
+			for {
+				time.Sleep(250 * time.Millisecond)
+				runtime.GC()
+			}
+		}()
+	})
+}
+
+//go:linkname cIdle C.llgo_bluedroid_idle
+func cIdle()
+
+// Idle parks the core in WFI briefly so controller interrupts can advance.
+func Idle() { cIdle() }

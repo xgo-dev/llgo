@@ -1,0 +1,79 @@
+// Bring up HP core 1 (the "app" core).
+//
+// The S31 ROM keeps its BLE controller side on core 1: the emulator's radio
+// model only runs its controller half while core 1 is executing, so a
+// single-core bring-up stalls every HCI command in the queue (commands are
+// accepted, no event ever comes back).
+//
+// Mirrors IDF's start_other_core() (components/esp_system/port/cpu_start.c)
+// minus FreeRTOS: unstall the core, enable its clock, release reset, point the
+// boot address at a small wait-for-interrupt loop.
+//
+// Register addresses come from components/soc/esp32s31/register/soc/:
+//   hp_sys_clkrst_reg.h  HPCORE1_CTRL0  (base 0x20587000 + 0x20)
+//   pmu_reg.h            CPU_STALL_SW   (base 0x20704000 + 0x1ec)
+//   hp_system_reg.h      CPU_CORESTALLED_ST (base 0x20586000 + 0x64)
+
+#include <stdint.h>
+
+#define REG32(addr) (*(volatile uint32_t *)(uintptr_t)(addr))
+
+#define HP_SYS_CLKRST_HPCORE1_CTRL0 0x20587020u
+#define HP_SYS_REG_CORE1_CLIC_CLK_EN (1u << 0)
+#define HP_SYS_REG_CORE1_CPU_CLK_EN (1u << 1)
+#define HP_SYS_REG_CORE1_GLOBAL_RST_EN (1u << 2)
+
+#define PMU_CPU_STALL_SW 0x207041ECu
+#define PMU_HPCORE1_SW_STALL_CODE_S 16
+#define PMU_HPCORE1_SW_STALL_CODE_M (0xFFu << PMU_HPCORE1_SW_STALL_CODE_S)
+
+#define HP_SYS_CPU_CORESTALLED_ST 0x20586064u
+#define HP_SYS_REG_CORE1_CORESTALLED_ST (1u << 1)
+
+/* ROM helper, address fixed by esp32s31.rom.ld. */
+extern void ets_set_appcpu_boot_addr(uint32_t addr);
+
+void cpu1_entry(void);
+
+/* Core 1 parks here with interrupts masked: the radio model runs its
+ * controller code in this core's idle context. */
+uint32_t s_cpu1_stack[1024] __attribute__((aligned(16), section(".data")));
+
+__asm__(
+    ".section .data,\"aw\",@progbits\n"
+    ".globl cpu1_entry\n"
+    ".type cpu1_entry,@function\n"
+    "cpu1_entry:\n"
+    "  la sp, s_cpu1_stack\n"
+    "  li t0, 4096\n"
+    "  add sp, sp, t0\n"
+    "  csrci mstatus, 8\n"
+    "1:\n"
+    "  wfi\n"
+    "  j 1b\n"
+    ".size cpu1_entry, . - cpu1_entry\n"
+    ".previous\n");
+
+void llgo_bt_start_cpu1(void)
+{
+    extern int printf(const char *, ...);
+    uint32_t v;
+
+    /* Unstall core 1 (PMU stall code 0xFF) and wait for the core to leave
+     * the stalled state. */
+    v = REG32(PMU_CPU_STALL_SW);
+    v = (v & ~PMU_HPCORE1_SW_STALL_CODE_M) | (0xFFu << PMU_HPCORE1_SW_STALL_CODE_S);
+    REG32(PMU_CPU_STALL_SW) = v;
+    while (REG32(HP_SYS_CPU_CORESTALLED_ST) & HP_SYS_REG_CORE1_CORESTALLED_ST) {
+    }
+
+    /* Enable the core's CPU and CLIC clocks, then release its reset. */
+    v = REG32(HP_SYS_CLKRST_HPCORE1_CTRL0);
+    v |= HP_SYS_REG_CORE1_CPU_CLK_EN | HP_SYS_REG_CORE1_CLIC_CLK_EN;
+    v &= ~HP_SYS_REG_CORE1_GLOBAL_RST_EN;
+    REG32(HP_SYS_CLKRST_HPCORE1_CTRL0) = v;
+
+    ets_set_appcpu_boot_addr((uint32_t)cpu1_entry);
+    printf("bt-raw: cpu1 up entry=%p ctrl0=0x%08x\n", (void *)cpu1_entry,
+           (unsigned)REG32(HP_SYS_CLKRST_HPCORE1_CTRL0));
+}

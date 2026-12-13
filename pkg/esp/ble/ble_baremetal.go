@@ -7,8 +7,13 @@ package ble
 
 import _ "unsafe" // for go:linkname
 
-//go:linkname initHost C.llgo_ble_init
-func initHost() int32
+//go:linkname cInitHost C.llgo_ble_init
+func cInitHost() int32
+
+func initHost() int32 {
+	bleEnsureBoot()
+	return cInitHost()
+}
 
 //go:linkname deinitHost C.llgo_ble_deinit
 func deinitHost() int32
@@ -101,8 +106,12 @@ func gattsClose(connID uint32) int32
 //go:linkname securityParams C.llgo_ble_security
 func securityParams(ioCap, mitm, bond int32, passkey uint32, keySize int32) int32
 
-//go:linkname vTaskDelay C.vTaskDelay
-func vTaskDelay(ticks uint32)
+//go:linkname cVTaskDelay C.vTaskDelay
+func cVTaskDelay(ticks uint32)
+
+func vTaskDelay(ticks uint32) {
+	bleTaskDelay(ticks)
+}
 
 //go:linkname gosched github.com/xgo-dev/llgo/runtime/internal/runtime.Gosched
 func gosched()
