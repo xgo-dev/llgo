@@ -15,6 +15,7 @@ and linked strictly on demand (unused stacks add zero Flash/SRAM overhead):
 |---|---|---|---|
 | `pkg/esp/wifi` | ESP32-C3 | `pkg/esp/internal/radio` (`v6.1.1` blobs) + `pkg/esp/lwip` | STA scan/connect, DHCP, RSSI, auto-reconnect, true `libcoexist.a` software coex with BLE |
 | Go stdlib `net` / `pkg/esp/net` | ESP32-C3 | `pkg/esp/lwip` (lwIP raw API) | `net.Dial`, `net.Listen`, `net.LookupHost`, `net.ListenPacket` (`TCP`/`UDP`/`DNS`) over bare-metal lwIP |
+| `pkg/esp/tls` | ESP32-C3, ESP32-S31 | `pkg/esp/internal/mbedtls` (Mbed TLS 4.1.1, `v6.1.1`) | Client TLS 1.2/1.3, X.509 PEM/DER & SNI/SAN verification, hardware TRNG, `DialNetConn` stdlib `net.Conn` adapter (~1.3 KiB BSS) |
 | `pkg/esp/espnow` | ESP32-C3 | `pkg/esp/internal/radio` (`esp_now.h`) | Connectionless MAC-layer TX/RX over WiFi radio, peer table, broadcast, channel switch |
 | `pkg/esp/ble` | ESP32-C3 (NimBLE)<br>ESP32-S31 (Bluedroid) | C3: `pkg/esp/internal/nimble` (NimBLE)<br>S31: `pkg/esp/internal/bluedroid` (shared BTDM) | BLE GAP scan/adv + GATT client/server. Pure-BLE chips use lightweight NimBLE; dual-mode S31 shares Bluedroid with Classic BT (zero NimBLE linked) |
 | `pkg/esp/bt` | ESP32-S31 | `pkg/esp/internal/bluedroid` (`libbluedroid_btdm.a`, `v6.1.1`) | Classic Bluetooth (BR/EDR) GAP + SPP server/stream; shares one BTDM controller & Bluedroid Host with `pkg/esp/ble` via refcounted lifecycle coordinator |
@@ -25,7 +26,7 @@ and linked strictly on demand (unused stacks add zero Flash/SRAM overhead):
 - **Bare-metal MMIO & storage drivers implemented**: `pkg/esp/nvs` (ESP-IDF NVS v2 flash format, C3 & S31), `pkg/esp/gpio`, `pkg/esp/i2c`,
   `pkg/esp/uart`, `pkg/esp/spi`, `pkg/esp/i2s`, `pkg/esp/adc`, `pkg/esp/temp`,
   `pkg/esp/touch`, `pkg/esp/bmperf`.
-- **API & host stubs (bare-metal implementation planned)**: `pkg/esp/tls`, `pkg/esp/opus`, `pkg/esp/lpcore`, `pkg/esp/wakenet`.
+- **API & host stubs (bare-metal implementation planned)**: `pkg/esp/opus`, `pkg/esp/lpcore`, `pkg/esp/wakenet`.
 - **Shared error base**: `pkg/esp/esperr` (Go-idiomatic `errors.Is` / `errors.As`
   sentinels preserving raw ESP/lwIP codes).
 
@@ -55,5 +56,6 @@ pkg/esp/<name>/
 - `_demo/esp-ble-c3`: ESP32-C3 bare-metal BLE (NimBLE scan + GATT + advertising)
 - `_demo/esp-coex-c3`: ESP32-C3 WiFi + BLE software coexistence (`libcoexist.a`)
 - `_demo/esp-nvs-c3`: ESP32-C3 bare-metal NVS v2 flash persistence
+- `_demo/esp-tls-c3`: ESP32-C3 bare-metal Mbed TLS 4.1.1 HTTPS (X.509 CA + MITM check + `net.Conn`)
 - `_demo/esp-bt-s31`: ESP32-S31 shared Bluedroid BTDM Classic SPP + BLE dual-mode (`esp-emu` + `bumble_spp_peer.py`)
 - `_demo/esp-baremetal-periph`: Bare-metal peripheral probes

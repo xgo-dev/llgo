@@ -1,6 +1,8 @@
-// Host build (go build / go vet / gopls): the C glue only exists in the
-// ESP-IDF link environment, so every binding returns errUnsupported and
-// nowMs is a stub. Nothing here is meant to run on a host.
+//go:build !(llgo && baremetal && (esp32c3 || esp32s31))
+
+// Host build (go build / go vet / gopls): the bare-metal mbedTLS stack only
+// links on supported ESP32 targets, so every binding returns errUnsupported
+// and nowMs is a stub. Nothing here is meant to run on a host.
 package tls
 
 // errUnsupported is what every stub below returns: it lies outside the TLS
