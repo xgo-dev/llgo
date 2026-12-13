@@ -92,9 +92,9 @@ func runtimePCLNReady() bool {
 	return latomic.LoadUint32(&externalPCLNState) == externalPCLNLoaded
 }
 
-// ensureRuntimePCLN is called only by allocation/I/O-safe public
-// symbolization entry points. Fatal-signal paths consult runtimePCLNReady and
-// never enter this function. Success and failure are both terminal states.
+// ensureRuntimePCLN loads symbols at allocation/I/O-safe entry points.
+// Fatal-signal paths consult runtimePCLNReady. Success and failure are both
+// terminal states.
 func ensureRuntimePCLN() bool {
 	for {
 		switch latomic.LoadUint32(&externalPCLNState) {

@@ -1854,15 +1854,31 @@ func testMemoryProfileRequired(mode Mode, conf *Config) bool {
 }
 
 func testMemoryProfileRequested(args []string) bool {
-	for _, arg := range args {
-		if strings.HasPrefix(arg, "-test.memprofile=") && len(arg) > len("-test.memprofile=") {
-			return true
+	var path, rate string
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		if arg == "--" {
+			break
 		}
-		if strings.HasPrefix(arg, "-test.memprofilerate=") && arg != "-test.memprofilerate=0" {
-			return true
+		flag := strings.TrimPrefix(strings.TrimPrefix(arg, "-"), "-")
+		if flag == arg {
+			continue
+		}
+		name, value, inline := strings.Cut(flag, "=")
+		if name != "test.memprofile" && name != "test.memprofilerate" {
+			continue
+		}
+		if !inline && i+1 < len(args) {
+			i++
+			value = args[i]
+		}
+		if name == "test.memprofile" {
+			path = value
+		} else {
+			rate = value
 		}
 	}
-	return false
+	return path != "" || (rate != "" && rate != "0")
 }
 
 // cHeaderPackages excludes the patched standard runtime implementation. Its

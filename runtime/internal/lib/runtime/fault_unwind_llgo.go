@@ -90,9 +90,12 @@ func fpCallers(skip int, pc []uintptr) int {
 		return 0
 	}
 	initRuntimeFuncPCFrames()
+	return walkConventionalFrames(uintptr(c_framepointer()), skip, pc, runtimeFPChain&fpHasWrappers != 0)
+}
+
+func walkConventionalFrames(fp uintptr, skip int, pc []uintptr, elideWrappers bool) int {
 	var low, high uintptr
 	stacktrace.Bounds(&low, &high)
-	fp := uintptr(c_framepointer())
 	n, lastGo := 0, 0
 	var callee uintptr
 	const maxFrames = maxPanicSpliceFrames
@@ -106,7 +109,7 @@ func fpCallers(skip int, pc []uintptr) int {
 		if ret < minLegalPC || high == 0 && !inGo {
 			break
 		}
-		if runtimeFPChain&fpHasWrappers == 0 || !inGo || !elideWrapperPC(ret-1, callee) {
+		if !elideWrappers || !inGo || !elideWrapperPC(ret-1, callee) {
 			if skip > 0 {
 				skip--
 			} else {
@@ -131,10 +134,12 @@ func fpCallers(skip int, pc []uintptr) int {
 	return lastGo
 }
 
-// Non-Windows frame-pointer walks already record raw PCs without symbolizing
-// them. Keep profile capture on the same path as other physical stack walks.
+// Profile capture runs inside the allocator. Leave wrapper resolution and any
+// lazy metadata work to the profile reader.
+//
+//go:noinline
 func fpProfileCallers(pc []uintptr) int {
-	return fpCallers(0, pc)
+	return walkConventionalFrames(uintptr(c_framepointer()), 0, pc, false)
 }
 
 func init() {

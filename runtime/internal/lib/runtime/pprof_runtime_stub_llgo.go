@@ -53,30 +53,27 @@ type BlockProfileRecord struct {
 // capture recorded above the allocation site (AllocZ, the capture path
 // itself) so record stacks start at user code like gc's.
 func trimMemProfileStack(stk [32]uintptr) [32]uintptr {
-	i := 0
-	for i < len(stk) && stk[i] != 0 {
-		if !isRuntimePlumbingFrame(stk[i]) {
+	var out [32]uintptr
+	n := 0
+	var callee string
+	for _, pc := range stk {
+		if pc == 0 {
 			break
 		}
-		i++
+		sym := frameSymbol(pc - 1)
+		elide := uint32(sym.startLine)&runtimeFuncInfoLineWrapper != 0 && elideWrapperCalling(callee)
+		callee = sym.function
+		if n == 0 && (hasPrefix(sym.function, "github.com/xgo-dev/llgo/runtime/internal/") ||
+			sym.function == "runtime.captureMemProfileStack") {
+			continue
+		}
+		if elide {
+			continue
+		}
+		out[n] = pc
+		n++
 	}
-	if i == 0 {
-		return stk
-	}
-	var out [32]uintptr
-	copy(out[:], stk[i:])
 	return out
-}
-
-// isRuntimePlumbingFrame reports whether pc belongs to LLGo runtime
-// plumbing (allocator and capture hooks).
-func isRuntimePlumbingFrame(pc uintptr) bool {
-	name := frameSymbol(pc - 1).function
-	if name == "" {
-		return false
-	}
-	return hasPrefix(name, "github.com/xgo-dev/llgo/runtime/internal/") ||
-		name == "runtime.captureMemProfileStack"
 }
 
 // MemProfile reports cumulative allocation records. LLGo does not currently

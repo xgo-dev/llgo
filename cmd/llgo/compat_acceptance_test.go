@@ -216,6 +216,45 @@ func TestProfile(t *testing.T) {
 	}
 }
 
+func TestNativeHeapProfileAllocationStacks(t *testing.T) {
+	dir := t.TempDir()
+	nativeFile(t, filepath.Join(dir, "go.mod"), "module example.com/profileframes\n\ngo 1.27.0\n")
+	nativeFile(t, filepath.Join(dir, "profile_test.go"), `package fixture
+
+import "testing"
+
+var heapProfileTestSink [][]byte
+
+//go:noinline
+func allocateProfileSample() {
+	for i := 0; i < 16; i++ {
+		heapProfileTestSink = append(heapProfileTestSink, make([]byte, 1<<20))
+	}
+}
+
+func TestProfile(t *testing.T) { allocateProfileSample() }
+`)
+	for _, tt := range []struct {
+		name string
+		args []string
+	}{
+		{"split", []string{"-args", "-test.memprofilerate", "1", "-test.memprofile", "split.out"}},
+		{"external", []string{"-pclntab=external", "-memprofilerate=1", "-memprofile=external.out"}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			output, code := nativeCommand(t, dir, nil, append([]string{"test", "."}, tt.args...)...)
+			if code != 0 {
+				t.Fatalf("profile execution: exit=%d output=%s", code, output)
+			}
+			cmd := exec.Command("go", "tool", "pprof", "-raw", filepath.Join(dir, tt.name+".out"))
+			data, err := cmd.CombinedOutput()
+			if err != nil || !bytes.Contains(data, []byte(".allocateProfileSample")) {
+				t.Fatalf("profile lost allocation stack: %v\n%s", err, data)
+			}
+		})
+	}
+}
+
 func TestDelegatedCommandStreamsAndExitStatus(t *testing.T) {
 	dir := t.TempDir()
 	nativeFile(t, filepath.Join(dir, "go.mod"), "module example.com/delegation\n\ngo 1.27.0\n")

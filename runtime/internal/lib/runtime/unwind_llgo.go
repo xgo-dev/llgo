@@ -27,14 +27,12 @@ func init() {
 // builds that do not consume memory profiles can omit the complete setup and
 // capture path without changing runtime APIs.
 func installMemProfileHooks() {
-	// Table initialization may allocate. Complete it before installing the
-	// allocator hook so the first sample never initializes it from AllocZ/U.
-	// Only profile-enabled programs reach this setup; ordinary test binaries
-	// are kept in a separate build group.
-	initRuntimeFuncPCFrames()
-	if !fpUnwindAvailable() {
+	// Load external symbol data and finish any allocating frame-table
+	// initialization before publishing the allocator hook.
+	if !ensureRuntimePCLN() || !fpUnwindAvailable() {
 		return
 	}
+	initRuntimeFuncPCFrames()
 	MemProfileRate = 512 * 1024
 	rtdebug.MemProfileStackCapture = captureMemProfileStack
 	rtdebug.MemProfileRatePtr = &MemProfileRate

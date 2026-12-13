@@ -128,6 +128,13 @@ func TestMemoryProfileTestFlags(t *testing.T) {
 		{args: []string{"-test.memprofilerate=0"}},
 		{args: []string{"-test.memprofile=heap.out"}, want: true},
 		{args: []string{"-test.memprofilerate=1"}, want: true},
+		{args: []string{"-test.memprofilerate", "1"}, want: true},
+		{args: []string{"--test.memprofile", "heap.out"}, want: true},
+		{args: []string{"-test.memprofile", ""}},
+		{args: []string{"-test.memprofile"}},
+		{args: []string{"--", "-test.memprofile", "heap.out"}},
+		{args: []string{"-test.memprofile=old", "-test.memprofile", ""}},
+		{args: []string{"-test.memprofilerate=1", "-test.memprofilerate", "0"}},
 	} {
 		if got := testMemoryProfileRequested(tc.args); got != tc.want {
 			t.Errorf("testMemoryProfileRequested(%q) = %v, want %v", tc.args, got, tc.want)
