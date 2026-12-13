@@ -87,8 +87,12 @@ func main() {
 	// 1. stdlib net.LookupIP
 	const host = "www.baidu.com"
 	ips, err := net.LookupIP(host)
-	if err != nil || len(ips) == 0 {
+	if err != nil {
 		println("FAIL net.LookupIP:", err.Error())
+		return
+	}
+	if len(ips) == 0 {
+		println("FAIL net.LookupIP: empty result")
 		return
 	}
 	println("STDNET DNS PASS", host, "->", ips[0].String())

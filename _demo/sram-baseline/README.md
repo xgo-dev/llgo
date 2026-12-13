@@ -1,9 +1,7 @@
 # ESP32-S31 baremetal SRAM baseline
 
 The baremetal half of the SRAM budget: no ESP-IDF, no WiFi, just llgo's own
-fiber runtime on the 512 KiB DIRAM window (`esp32s31-basic` target). Paired
-with `_demo/esp-idf-wifi`, which measures the same program shape with the
-IDF heap pool and the WiFi stack in play.
+fiber runtime on the 512 KiB DIRAM window (`esp32s31-basic` target).
 
 ## Layout
 
@@ -37,12 +35,10 @@ The repo's S31 emu suite pins `esp32s31-basic` for SRAM-only runs; the plain
 `_exit` before its first print under esp-emu, so it is not used here.
 
 ```
-/tmp/llgo-wifi build -target esp32s31-basic -o app.elf .
+llgo build -target esp32s31-basic -o app.elf .
 python3 build_flash.py app.elf flash.bin
-while ! mkdir /tmp/esp-emu.lock; do sleep 5; done
-~/.local/bin/esp-emu --chip esp32s31 --firmware flash.bin --console uart0 \
-    --timeout 30s --exit-on "[go] sram done"
-rmdir /tmp/esp-emu.lock
+esp-emu --chip esp32s31 --firmware flash.bin --console uart0 \
+    --timeout 30s --exit-on "[go] sram: done"
 ```
 
 Static segments come from the linked ELF:

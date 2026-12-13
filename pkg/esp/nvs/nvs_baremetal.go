@@ -281,7 +281,7 @@ func cNVSGetBlob(handle uint32, key *byte, outValue unsafe.Pointer, length *uint
 	}
 	if *length < uintptr(len(b)) {
 		*length = uintptr(len(b))
-		return espErrInvalidSize
+		return espErrNVSInvalidLen
 	}
 	if len(b) > 0 {
 		copy(unsafe.Slice((*byte)(outValue), len(b)), b)
@@ -292,6 +292,9 @@ func cNVSGetBlob(handle uint32, key *byte, outValue unsafe.Pointer, length *uint
 
 //export nvs_set_blob
 func cNVSSetBlob(handle uint32, key *byte, value unsafe.Pointer, length uintptr) int32 {
+	if value == nil && length > 0 {
+		return espErrInvalidArg
+	}
 	var b []byte
 	if value != nil && length > 0 {
 		b = unsafe.Slice((*byte)(value), int(length))

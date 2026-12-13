@@ -25,8 +25,8 @@ func TestWDTConfigEncoding(t *testing.T) {
 	if got := encodeConfig0(false, wdtUseXTALBit); got != wdtConfUpdateBit {
 		t.Fatalf("disable config0 = %#x, want %#x", got, wdtConfUpdateBit)
 	}
-	if got := encodeConfig1(wdtPrescale40MHz); got != (20000 << 16) {
-		t.Fatalf("config1 = %#x, want %#x", got, uint32(20000<<16))
+	if got := encodeConfig1(wdtPrescale40MHz); got != ((20000 << 16) | wdtDivCntRstBit) {
+		t.Fatalf("config1 = %#x, want %#x", got, uint32((20000<<16)|wdtDivCntRstBit))
 	}
 	if got := timeoutTicks(5000); got != 10000 {
 		t.Fatalf("timeoutTicks(5000) = %d, want 10000", got)

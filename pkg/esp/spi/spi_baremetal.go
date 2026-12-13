@@ -180,7 +180,11 @@ func spiRouteOut(pin int32, sig uint32) {
 	mmio.Clear32(mux, spiIoMuxMcuSel)
 	mmio.Set32(mux, spiIoMuxFuncGPIO<<12|spiIoMuxFunIE)
 	mmio.Write32(spiGpioBase+spiGpioOutSel+uintptr(pin)*4, sig&spiOutSelMask)
-	mmio.Write32(spiGpioBase+spiGpioEnW1TS, 1<<uint(pin))
+	if pin < 32 {
+		mmio.Write32(spiGpioBase+spiGpioEnW1TS, 1<<uint(pin))
+	} else {
+		mmio.Write32(spiGpioBase+0x44, 1<<uint(pin-32))
+	}
 }
 
 // spiRouteIn connects one pad to one SPI input signal: pad function GPIO,
@@ -200,7 +204,11 @@ func spiRouteIn(pin int32, sig uint32) {
 // pad function and input buffer keep their GPIO shape, exactly like the
 // gpio backend leaves a pin it last made an output.
 func spiUnroute(pin int32, sig uint32, in bool) {
-	mmio.Write32(spiGpioBase+spiGpioEnW1TC, 1<<uint(pin))
+	if pin < 32 {
+		mmio.Write32(spiGpioBase+spiGpioEnW1TC, 1<<uint(pin))
+	} else {
+		mmio.Write32(spiGpioBase+0x48, 1<<uint(pin-32))
+	}
 	mmio.Write32(spiGpioBase+spiGpioOutSel+uintptr(pin)*4, 0x100)
 	if in {
 		mmio.Write32(spiGpioBase+spiGpioInSel+uintptr(sig)*4, 0x80)
@@ -224,6 +232,9 @@ func spiFifoReset() {
 func setFrequency(hz uint32) int32 {
 	if !s_bmInit {
 		return bmErrNotInit
+	}
+	if s_bmHeld {
+		return bmErrBusy
 	}
 	clk := hpClkrstBase + hpClkrstGpspi2Ctrl0
 	pre := spiPreDiv(hz)
@@ -316,23 +327,23 @@ func releaseBus() int32 {
 	if !s_bmHeld {
 		return bmErrBusy
 	}
-	if s_bmHeldTrans {
+	s_bmHeld = false
+	hadTrans := s_bmHeldTrans
+	s_bmHeldTrans = false
+	if hadTrans {
 		if e := spiSequence(nil, 0, nil, 0); e != 0 {
 			return e
 		}
 	}
-	s_bmHeld = false
-	s_bmHeldTrans = false
 	return 0
 }
 
-// deinit tears the bus down: a peripheral reset pulse puts every GPSPI2
-// register back at its reset value, the four pins lose their matrix
-// connections and pad output enables, and the package is back at the
-// pre-Init state. Deinit while held was refused in spi.go.
 func deinit() int32 {
 	if !s_bmInit {
 		return bmErrNotInit
+	}
+	if s_bmHeld {
+		return bmErrBusy
 	}
 	clk := hpClkrstBase + hpClkrstGpspi2Ctrl0
 	mmio.Set32(clk, hpGpspi2RstEn)

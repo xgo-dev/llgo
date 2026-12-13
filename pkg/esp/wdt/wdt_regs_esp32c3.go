@@ -7,3 +7,5 @@ const (
 	wdtClockFlags   uint32  = wdtUseXTALBit
 	wdtPrescaleChip uint32  = wdtPrescale40MHz
 )
+
+func hwInitClock() {}

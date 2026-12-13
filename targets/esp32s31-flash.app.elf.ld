@@ -29,8 +29,8 @@ SECTIONS
   .data :
   {
     KEEP(*(.appdesc))
-    _data_start = .;
     *(.iram1 .iram1.*)
+    _data_start = .;
     *(.data .data.* .gnu.linkonce.d.*)
     SORT(CONSTRUCTORS)
     *(.data1)

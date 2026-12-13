@@ -93,7 +93,7 @@ func uartInit(port int32, txPin int32, rxPin int32, baud int32) int32 {
 	}
 	// Clock: source REF_F80M, pre-divider from the baud math, gates on.
 	// The divider math must run first: the SCLK pre-divider is part of it.
-	ctrl := portClkCtrl(port)
+	ctrl := portClkCtrl(idx)
 	sclkDiv, ok := uartSclkDiv(uint32(baud))
 	if !ok {
 		return espErrInvalidArgU // baud unachievable (uart_ll_set_baudrate)
@@ -108,7 +108,7 @@ func uartInit(port int32, txPin int32, rxPin int32, baud int32) int32 {
 	mmio.Set32(ctrl, hpUartApbRstEn)
 	mmio.Clear32(ctrl, hpUartApbRstEn)
 
-	base := portBase(port)
+	base := portBase(idx)
 	uartSetBaudReg(base, uint32(baud), sclkDiv)
 
 	// Frame 8N1, no flow control (uart_hal_init's defaults): conf0 bit_num
@@ -155,7 +155,11 @@ func uartRouteOut(pin int32, sig uint32) {
 	mmio.Clear32(mux, uartIoMuxMcuSel)
 	mmio.Set32(mux, uartIoMuxFuncGPIO<<12|uartIoMuxFunIE)
 	mmio.Write32(uartGpioBase+uartGpioOutSel+uintptr(pin)*4, sig&uartOutSelMask)
-	mmio.Write32(uartGpioBase+uartGpioEnW1TS, 1<<uint(pin))
+	if pin < 32 {
+		mmio.Write32(uartGpioBase+uartGpioEnW1TS, 1<<uint(pin))
+	} else {
+		mmio.Write32(uartGpioBase+0x44, 1<<uint(pin-32))
+	}
 }
 
 func uartRouteIn(pin int32, sig uint32) {

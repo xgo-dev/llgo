@@ -63,6 +63,7 @@ const (
 	espErrNVSNoSpace      int32 = 0x1105
 	espErrNVSInvalidName  int32 = 0x1106
 	espErrNVSInvalidHdl   int32 = 0x1107
+	espErrNVSInvalidLen   int32 = 0x110C
 	espErrNVSNoFreePages  int32 = 0x110D
 	espErrNVSValTooLong   int32 = 0x110E
 	espErrNVSNewVersion   int32 = 0x1110
@@ -485,18 +486,37 @@ func (s *store) cleanupOrphanBlobsLocked() {
 		ns  uint8
 		key string
 	}
-	valid := make(map[blobKey]uint8) // -> chunkStart (0x00 or 0x80)
+	type blobWinner struct {
+		pm    *pageMeta
+		idx   int
+		seqNo uint32
+		start uint8
+	}
+	valid := make(map[blobKey]blobWinner)
 	s.forEachEntryLocked(func(pm *pageMeta, idx int, e *nvsEntry) bool {
-		if e.datatype == itemTypeBlobIdx {
-			_, _, start := e.blobIdx()
-			valid[blobKey{e.nsIndex, e.key}] = start
+		if e.datatype != itemTypeBlobIdx {
+			return true
+		}
+		_, _, start := e.blobIdx()
+		bk := blobKey{e.nsIndex, e.key}
+		cur, ok := valid[bk]
+		if !ok {
+			valid[bk] = blobWinner{pm: pm, idx: idx, seqNo: pm.seqNo, start: start}
+			return true
+		}
+		if pm.seqNo > cur.seqNo || (pm.seqNo == cur.seqNo && idx > cur.idx) {
+			// Erase superseded BLOB_IDX left over from a crash mid-update.
+			_ = s.markEntriesErasedLocked(cur.pm, cur.idx, 1)
+			valid[bk] = blobWinner{pm: pm, idx: idx, seqNo: pm.seqNo, start: start}
+		} else {
+			_ = s.markEntriesErasedLocked(pm, idx, 1)
 		}
 		return true
 	})
 	s.forEachEntryLocked(func(pm *pageMeta, idx int, e *nvsEntry) bool {
 		if e.datatype == itemTypeBlobData {
-			start, ok := valid[blobKey{e.nsIndex, e.key}]
-			if !ok || (e.chunkIndex&0x80) != (start&0x80) {
+			w, ok := valid[blobKey{e.nsIndex, e.key}]
+			if !ok || (e.chunkIndex&0x80) != (w.start&0x80) {
 				_ = s.markEntriesErasedLocked(pm, idx, int(e.span))
 			}
 		}
@@ -712,9 +732,9 @@ func (s *store) finishFreeingPageLocked(victimIdx int) int32 {
 				return espFail
 			}
 		}
-		// Copy entry verbatim to active page (deduplicating against already-copied
-		// entries in case we are resuming from a crash mid-GC).
-		if !s.entryExistsInActiveLocked(&e) {
+		// Copy entry verbatim to active page only if it is not already present
+		// and has not been superseded by a newer entry on another active/full page.
+		if !s.entryExistsInActiveLocked(&e) && !s.hasNewerEntryLocked(v, idx, &e) {
 			if rc := s.appendRawEntryToActiveLocked(raw[:], payload, span); rc != espOK {
 				return rc
 			}
@@ -722,6 +742,27 @@ func (s *store) finishFreeingPageLocked(victimIdx int) int32 {
 		idx += span
 	}
 	return s.erasePageLocked(v)
+}
+
+func (s *store) hasNewerEntryLocked(srcPM *pageMeta, srcIdx int, target *nvsEntry) bool {
+	if target.datatype == itemTypeBlobData {
+		return false
+	}
+	foundNewer := false
+	s.forEachEntryLocked(func(pm *pageMeta, idx int, e *nvsEntry) bool {
+		if pm == srcPM && idx == srcIdx {
+			return true
+		}
+		if e.nsIndex != target.nsIndex || e.key != target.key || e.datatype == itemTypeBlobData {
+			return true
+		}
+		if pm.seqNo > srcPM.seqNo || (pm.seqNo == srcPM.seqNo && idx > srcIdx) {
+			foundNewer = true
+			return false
+		}
+		return true
+	})
+	return foundNewer
 }
 
 func (s *store) entryExistsInActiveLocked(target *nvsEntry) bool {
@@ -992,7 +1033,13 @@ func (s *store) writeBlobFlashLocked(nsIdx uint8, key string, data []byte) int32
 					need = 2
 				}
 			}
-			if rc := s.ensureSpaceLocked(need); rc != espOK {
+			rc := s.ensureSpaceLocked(need)
+			if rc == espErrNVSNoSpace && need > 2 {
+				// Active page after GC may already hold migrated live entries;
+				// fall back to splitting the blob across multiple chunks.
+				rc = s.ensureSpaceLocked(2)
+			}
+			if rc != espOK {
 				s.eraseBlobChunksLocked(nsIdx, key, newVer)
 				return rc
 			}
@@ -1386,13 +1433,17 @@ func (s *store) commit(h uintptr) int32 {
 		oh.nsIndex = nsIdx
 	}
 
+	// Apply deletes first so freed space is available for writes in the same commit.
 	for key, op := range oh.staged {
-		if op.deleted {
-			if oh.nsIndex != 0 {
-				_ = s.eraseKeyFlashLocked(oh.nsIndex, key)
-			}
+		if !op.deleted {
 			continue
 		}
+		if oh.nsIndex != 0 {
+			_ = s.eraseKeyFlashLocked(oh.nsIndex, key)
+		}
+		delete(oh.staged, key)
+	}
+	for key, op := range oh.staged {
 		var wrc int32
 		switch op.datatype {
 		case itemTypeStr:
@@ -1405,8 +1456,8 @@ func (s *store) commit(h uintptr) int32 {
 		if wrc != espOK {
 			return wrc
 		}
+		delete(oh.staged, key)
 	}
-	oh.staged = make(map[string]stagedOp)
 	return espOK
 }
 

@@ -1,7 +1,7 @@
-// Copy to creds_local.go (gitignored) and set your AP credentials.
 package main
 
-const (
-	wifiSSID     = ""
-	wifiPassword = ""
-)
+// Copy to creds_local.go (gitignored) and set your AP credentials.
+func init() {
+	wifiSSID = "YOUR_WIFI_SSID"
+	wifiPassword = "YOUR_WIFI_PASSWORD"
+}

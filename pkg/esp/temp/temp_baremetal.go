@@ -92,6 +92,8 @@ func bmRegi2cSelect() uint32 {
 	var sel uint32
 	if mmio.Read32(anaMstBase+anaMstAnaConf2)&(regi2cPerifConfB<<regi2cConf2SelShift) != 0 {
 		sel = 0
+	} else {
+		sel = 1
 	}
 	mmio.Write32(anaMstBase+anaMstAnaConf1, ^(regi2cPerifConfB<<regi2cConf1SelShift)&0xFFFFFF)
 	return sel
@@ -163,6 +165,9 @@ func install(rangeMinC, rangeMaxC, allowPD int32) int32 {
 	if bmInstalled {
 		return erInvalidState
 	}
+	if rangeMinC > rangeMaxC {
+		return erInvalidArg
+	}
 	order := sortRangeOrder()
 	for _, i := range order {
 		a := tsensAttributes[i]
@@ -205,7 +210,7 @@ func start() int32 {
 	v := mmio.Read32(tsensBase + tsensRegWakeup)
 	v |= tsensWakeupEn
 	mmio.Write32(tsensBase+tsensRegWakeup, v)
-	mmio.Set32(tsensBase+tsensRegCtrl, tsensSampleEn)
+	mmio.Set32(tsensBase+tsensRegCtrl, tsensPowerUp|tsensSampleEn)
 	bmDelayUS(300)
 	bmStarted = true
 	return 0

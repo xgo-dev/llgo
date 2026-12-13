@@ -201,5 +201,5 @@ func main() {
 		return
 	}
 	println("P4 PASS hardware WDT disarmed cleanly")
-	println("=== ALL DONE (P6.3 WDT+SoftAP+AutoReconnect PASS) ===")
+	println("=== ALL DONE (WDT+SoftAP+AutoReconnect PASS) ===")
 }

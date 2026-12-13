@@ -48,8 +48,8 @@ func ConnectRX(ch int, peri uint32) {
 	mmio.Set32(in, gdmaInRst)
 	mmio.Clear32(in, gdmaInRst)
 	mmio.Write32(inBlk(ch, gdmaRegInPeriSel), peri&gdmaPeriSelMask)
-	mmio.Write32(inBlk(ch, gdmaRegInIntClr), gdmaIntRxSucEOF|gdmaIntRxErrEOF|gdmaIntRxDescErr|gdmaIntRxDescEmpty|gdmaIntRxOvf|gdmaIntRxUdf)
-	mmio.Write32(inBlk(ch, gdmaRegInIntEna), gdmaIntRxSucEOF|gdmaIntRxErrEOF|gdmaIntRxDescErr|gdmaIntRxDescEmpty|gdmaIntRxOvf|gdmaIntRxUdf)
+	mmio.Write32(inIntBlk(ch, gdmaRegInIntClr), gdmaIntRxSucEOF|gdmaIntRxErrEOF|gdmaIntRxDescErr|gdmaIntRxDescEmpty|gdmaIntRxOvf|gdmaIntRxUdf)
+	mmio.Write32(inIntBlk(ch, gdmaRegInIntEna), gdmaIntRxSucEOF|gdmaIntRxErrEOF|gdmaIntRxDescErr|gdmaIntRxDescEmpty|gdmaIntRxOvf|gdmaIntRxUdf)
 }
 
 // ConnectTX is ConnectRX for the OUT direction (total-eof plus error
@@ -58,9 +58,10 @@ func ConnectTX(ch int, peri uint32) {
 	out := outBlk(ch, gdmaRegOutConf0)
 	mmio.Set32(out, gdmaOutRst)
 	mmio.Clear32(out, gdmaOutRst)
+	mmio.Set32(out, gdmaOutAutoWrback)
 	mmio.Write32(outBlk(ch, gdmaRegOutPeriSel), peri&gdmaPeriSelMask)
-	mmio.Write32(outBlk(ch, gdmaRegOutIntClr), gdmaIntTxEOF|gdmaIntTxDescErr|gdmaIntTxTotalEOF|gdmaIntTxOvf|gdmaIntTxUdf)
-	mmio.Write32(outBlk(ch, gdmaRegOutIntEna), gdmaIntTxEOF|gdmaIntTxDescErr|gdmaIntTxTotalEOF|gdmaIntTxOvf|gdmaIntTxUdf)
+	mmio.Write32(outIntBlk(ch, gdmaRegOutIntClr), gdmaIntTxEOF|gdmaIntTxDescErr|gdmaIntTxTotalEOF|gdmaIntTxOvf|gdmaIntTxUdf)
+	mmio.Write32(outIntBlk(ch, gdmaRegOutIntEna), gdmaIntTxEOF|gdmaIntTxDescErr|gdmaIntTxTotalEOF|gdmaIntTxOvf|gdmaIntTxUdf)
 }
 
 // StartRX hands the head descriptor address to the RX engine and starts
@@ -93,7 +94,7 @@ func ResetRX(ch int) {
 	in := inBlk(ch, gdmaRegInConf0)
 	mmio.Set32(in, gdmaInRst)
 	mmio.Clear32(in, gdmaInRst)
-	mmio.Write32(inBlk(ch, gdmaRegInIntClr), 0x7F)
+	mmio.Write32(inIntBlk(ch, gdmaRegInIntClr), 0x7F)
 }
 
 // ResetTX pulses the TX FIFO/FSM reset.
@@ -101,17 +102,17 @@ func ResetTX(ch int) {
 	out := outBlk(ch, gdmaRegOutConf0)
 	mmio.Set32(out, gdmaOutRst)
 	mmio.Clear32(out, gdmaOutRst)
-	mmio.Write32(outBlk(ch, gdmaRegOutIntClr), 0x3F)
+	mmio.Write32(outIntBlk(ch, gdmaRegOutIntClr), 0x3F)
 }
 
 // RxSucEOF reports a completed RX buffer (suc_eof in INT_ST).
 func RxSucEOF(ch int) bool {
-	return mmio.Read32(inBlk(ch, gdmaRegInIntSt))&gdmaIntRxSucEOF != 0
+	return mmio.Read32(inIntBlk(ch, gdmaRegInIntSt))&gdmaIntRxSucEOF != 0
 }
 
 // TxTotalEOF reports the TX chain drained (total_eof in INT_ST).
 func TxTotalEOF(ch int) bool {
-	return mmio.Read32(outBlk(ch, gdmaRegOutIntSt))&gdmaIntTxTotalEOF != 0
+	return mmio.Read32(outIntBlk(ch, gdmaRegOutIntSt))&gdmaIntTxTotalEOF != 0
 }
 
 // TxIdle reports the TX descriptor FSM parked (out_link park).
@@ -126,10 +127,10 @@ func RxIdle(ch int) bool {
 
 // ClearTX acknowledges TX interrupt raw bits.
 func ClearTX(ch int, mask uint32) {
-	mmio.Write32(outBlk(ch, gdmaRegOutIntClr), mask)
+	mmio.Write32(outIntBlk(ch, gdmaRegOutIntClr), mask)
 }
 
 // ClearRX acknowledges RX interrupt raw bits.
 func ClearRX(ch int, mask uint32) {
-	mmio.Write32(inBlk(ch, gdmaRegInIntClr), mask)
+	mmio.Write32(inIntBlk(ch, gdmaRegInIntClr), mask)
 }

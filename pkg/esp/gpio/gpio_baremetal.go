@@ -69,7 +69,7 @@ func setDirection(pin int32, mode int32, pull int32) int32 {
 		return e
 	}
 	mux := ioMuxAddr(pin)
-	bit := uint32(1) << uint(pin)
+	bit := uint32(1) << uint(pin&31)
 
 	// MCU_SEL = PIN_FUNC_GPIO routes the pad through the GPIO block; the
 	// drive strength and the sleep-mode bits keep their reset values.
@@ -91,15 +91,18 @@ func setDirection(pin int32, mode int32, pull int32) int32 {
 		mmio.Clear32(mux, ioMuxFunPU|ioMuxFunPD)
 	}
 
-	// Write-1-to-set / write-1-to-clear registers: one store of the mask,
-	// never a read-modify-write. They are write-only, so a read returns a
-	// value with no defined meaning, and `read | mask` / `read &^ mask`
-	// written back would either do nothing (read as 0) or touch every other
-	// pin's enable bit (a 1 in the mask clears that pin).
 	if Mode(mode) == Output {
-		mmio.Write32(gpioBase+gpioRegEnableW1S, bit)
+		if pin < 32 {
+			mmio.Write32(gpioBase+gpioRegEnableW1S, bit)
+		} else {
+			mmio.Write32(gpioBase+gpioRegEnable1W1S, bit)
+		}
 	} else {
-		mmio.Write32(gpioBase+gpioRegEnableW1C, bit)
+		if pin < 32 {
+			mmio.Write32(gpioBase+gpioRegEnableW1C, bit)
+		} else {
+			mmio.Write32(gpioBase+gpioRegEnable1W1C, bit)
+		}
 	}
 	return 0
 }
@@ -111,11 +114,19 @@ func setLevel(pin int32, level int32) int32 {
 	if e := unsupported(pin); e != 0 {
 		return e
 	}
-	bit := uint32(1) << uint(pin)
+	bit := uint32(1) << uint(pin&31)
 	if level != 0 {
-		mmio.Write32(gpioBase+gpioRegOutW1TS, bit)
+		if pin < 32 {
+			mmio.Write32(gpioBase+gpioRegOutW1TS, bit)
+		} else {
+			mmio.Write32(gpioBase+gpioRegOut1W1TS, bit)
+		}
 	} else {
-		mmio.Write32(gpioBase+gpioRegOutW1TC, bit)
+		if pin < 32 {
+			mmio.Write32(gpioBase+gpioRegOutW1TC, bit)
+		} else {
+			mmio.Write32(gpioBase+gpioRegOut1W1TC, bit)
+		}
 	}
 	return 0
 }
@@ -125,7 +136,10 @@ func getLevel(pin int32) int32 {
 	if unsupported(pin) != 0 {
 		return 0
 	}
-	return int32(mmio.Read32(gpioBase+gpioRegIn) >> uint(pin) & 1)
+	if pin < 32 {
+		return int32(mmio.Read32(gpioBase+gpioRegIn) >> uint(pin) & 1)
+	}
+	return int32(mmio.Read32(gpioBase+gpioRegIn1) >> uint(pin-32) & 1)
 }
 
 // toggle inverts an output pin. The driver output register carries every pin's
@@ -134,8 +148,14 @@ func toggle(pin int32) int32 {
 	if e := unsupported(pin); e != 0 {
 		return e
 	}
-	bit := uint32(1) << uint(pin)
-	if mmio.Read32(gpioBase+gpioRegOut)&bit != 0 {
+	bit := uint32(1) << uint(pin&31)
+	var cur uint32
+	if pin < 32 {
+		cur = mmio.Read32(gpioBase + gpioRegOut)
+	} else {
+		cur = mmio.Read32(gpioBase + gpioRegOut1)
+	}
+	if cur&bit != 0 {
 		return setLevel(pin, 0)
 	}
 	return setLevel(pin, 1)

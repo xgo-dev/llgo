@@ -36,8 +36,8 @@ const (
 	// Prescaler divides 40 MHz XTAL by 20,000 -> 2,000 Hz (0.5 ms per tick).
 	wdtPrescale40MHz uint32 = 20_000
 	wdtTicksPerMs    uint32 = 2
+	wdtDivCntRstBit  uint32 = 1 << 0
 
-	errInvalidArg  int32 = 0x102
 	errUnsupported int32 = 0x7F00
 )
 
@@ -60,7 +60,7 @@ func encodeConfig0(enable bool, extraFlags uint32) uint32 {
 }
 
 func encodeConfig1(prescale uint32) uint32 {
-	return (prescale & 0xFFFF) << 16
+	return ((prescale & 0xFFFF) << 16) | wdtDivCntRstBit
 }
 
 func timeoutTicks(timeoutMs uint32) uint32 {

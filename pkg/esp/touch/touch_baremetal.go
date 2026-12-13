@@ -195,14 +195,15 @@ func configFilter(bmMode, jitterStep, denoiseLvl, smooth, hysteresis, debounce i
 	w |= (uint32(bmMode) << aonFilterModeSh) & aonFilterModeMsk
 	w |= aonFilterEn
 	w |= (uint32(debounce) << aonDebounceSh) & aonDebounceMsk
-	mmio.Write32(bmAon(aonFilter1), w)
-	w = mmio.Read32(bmAon(aonFilter2))
-	w &^= aonBypassNoise | aonBypassNn | aonNoiseMsk | aonNnThresMsk
-	if denoiseLvl == 0 {
-		w |= aonBypassNoise | aonBypassNn
-	} else {
+	if denoiseLvl > 0 {
 		w |= (uint32(denoiseLvl) << aonNoiseSh) & aonNoiseMsk
 		w |= (uint32(denoiseLvl) << aonNnThresSh) & aonNnThresMsk
+	}
+	mmio.Write32(bmAon(aonFilter1), w)
+	w = mmio.Read32(bmAon(aonFilter2))
+	w &^= aonBypassNoise | aonBypassNn
+	if denoiseLvl == 0 {
+		w |= aonBypassNoise | aonBypassNn
 	}
 	mmio.Write32(bmAon(aonFilter2), w)
 	return 0

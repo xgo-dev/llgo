@@ -127,7 +127,11 @@ func bmRouteOut(pin int32, sig uint32) {
 	mmio.Clear32(mux, i2sIoMuxMcuSel)
 	mmio.Set32(mux, i2sIoMuxFuncGPIO<<12|i2sIoMuxFunIE)
 	mmio.Write32(i2sGpioBase+i2sGpioOutSel+uintptr(pin)*4, sig&i2sOutSelMask)
-	mmio.Write32(i2sGpioBase+i2sGpioEnW1TS, 1<<uint(pin))
+	if pin < 32 {
+		mmio.Write32(i2sGpioBase+i2sGpioEnW1TS, 1<<uint(pin))
+	} else {
+		mmio.Write32(i2sGpioBase+0x44, 1<<uint(pin-32))
+	}
 }
 
 // bmRouteIn connects one pad to one input signal: pad function GPIO,
@@ -204,9 +208,8 @@ func bmSetSlotShape(port int8, tx, slave, stereo bool, bits int32) {
 	// enable that selects std mode.
 	v := mmio.Read32(conf)
 	v &^= i2sConfStart | i2sConfChanEq | i2sConfMono | i2sConfBigEnd |
-		i2sConfMsbShift | i2sConfLeftAln | i2sConfWsPol | i2sConfBitOrder |
-		i2sConfPdmEn
-	v |= i2sConfMonoFst | i2sConfTdmEn
+		i2sConfWsPol | i2sConfBitOrder | i2sConfPdmEn
+	v |= i2sConfMsbShift | i2sConfLeftAln | i2sConfMonoFst | i2sConfTdmEn
 	if slave {
 		v |= i2sConfSlaveMod
 	}
@@ -483,13 +486,13 @@ func write(chan_ uintptr, data *uint8, length int32, written *int32, timeoutMs i
 	budget := uint32(timeoutMs) * bmCyclesPerMs
 	for n < length {
 		d := &bmDesc[si][s.fill]
-		if d.Dw0&(1<<31) == 0 { // owner says CPU: the buffer came around
+		if mmio.Read32(uintptr(unsafe.Pointer(&d.Dw0)))&(1<<31) == 0 { // owner says CPU: the buffer came around
 			chunk := length - n
 			if int(chunk) > bmBufBytes {
 				chunk = bmBufBytes
 			}
 			dst := uintptr(unsafe.Pointer(&bmBuf[si][s.fill][0]))
-			src := uintptr(unsafe.Pointer(data))
+			src := uintptr(unsafe.Pointer(data)) + uintptr(n)
 			for k := int32(0); k < chunk; k++ {
 				*(*uint8)(unsafe.Pointer(dst + uintptr(k))) = *(*uint8)(unsafe.Pointer(src + uintptr(k)))
 			}
@@ -524,7 +527,7 @@ func read(chan_ uintptr, data *uint8, length int32, filled *int32, timeoutMs int
 	budget := uint32(timeoutMs) * bmCyclesPerMs
 	for n < length {
 		d := &bmDesc[si][s.fill]
-		if d.Dw0&(1<<31) == 0 {
+		if mmio.Read32(uintptr(unsafe.Pointer(&d.Dw0)))&(1<<31) == 0 {
 			total := d.Length()
 			if total > bmBufBytes {
 				total = bmBufBytes

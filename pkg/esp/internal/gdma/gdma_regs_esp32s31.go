@@ -82,9 +82,10 @@ const (
 
 	// OUT_CONF0 (ahb_dma_struct.h:559-594): out_rst b0, out_eof_mode b3
 	// (reset 1), outdscr_burst b4, out_etm b6, out_data_burst_mode [9:8].
-	gdmaOutRst       uint32 = 1 << 0
-	gdmaOutEOFMode   uint32 = 1 << 3
-	gdmaOutDscrBurst uint32 = 1 << 4
+	gdmaOutRst        uint32 = 1 << 0
+	gdmaOutAutoWrback uint32 = 1 << 2
+	gdmaOutEOFMode    uint32 = 1 << 3
+	gdmaOutDscrBurst  uint32 = 1 << 4
 
 	// OUT_LINK (ahb_dma_struct.h:649-667): stop b0, start b1, restart b2
 	// (pulses), park b3 RO - ahb_dma_ll.h:529-556.
@@ -144,6 +145,14 @@ func inBlk(ch int, off uintptr) uintptr {
 
 func outBlk(ch int, off uintptr) uintptr {
 	return gdmaBase + off + uintptr(ch)*gdmaChStride
+}
+
+func inIntBlk(ch int, off uintptr) uintptr {
+	return gdmaBase + off + uintptr(ch)*gdmaIntStride
+}
+
+func outIntBlk(ch int, off uintptr) uintptr {
+	return gdmaBase + off + uintptr(ch)*gdmaIntStride
 }
 
 // PeriI2S0/PeriI2S1 report the AHB-GDMA trigger ids the two I2S

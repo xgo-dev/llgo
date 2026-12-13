@@ -8,11 +8,11 @@ Zero-script bare-metal ESP32-C3 WiFi + Go standard library `net` demo
 1. Copy `creds_local.go.example` to `creds_local.go` (gitignored) and fill in your AP credentials.
 2. Build directly with `llgo`:
    ```bash
-   llgo build -target esp32c3-flash -obin -o app.bin .
+   llgo build -target esp32c3-flash -obin -o app .
    ```
 3. Flash to ESP32-C3:
    ```bash
-   esptool --chip esp32c3 -p /dev/cu.usbmodem1201 --baud 921600 --after hard-reset write-flash 0x10000 app.bin.bin
+   esptool --chip esp32c3 -p <PORT> --baud 921600 --after hard-reset write-flash 0x10000 app.bin
    ```
 
 ## Verified Hardware Results (ESP32-C3 rev0.4, ESP-IDF v6.1.1 blobs)
