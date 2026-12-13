@@ -1167,6 +1167,15 @@ func (b Builder) ChangeType(t Type, x Expr) (ret Expr) {
 			ret.impl = b.impl.CreateInsertValue(ret.impl, part, i, "")
 		}
 	} else if t.kind == vkStruct {
+		if x.kind == vkSIMD {
+			// Materialize the source fields once. A named destination can have
+			// a distinct LLVM struct type and still needs its own aggregate.
+			storage := b.Prog.rawType(x.RawType().Underlying())
+			x = Expr{b.simdToStorage(x.impl, x.Type), storage}
+			if x.impl.Type() == t.ll {
+				return Expr{x.impl, t}
+			}
+		}
 		xt := types.Unalias(x.RawType()).Underlying().(*types.Struct)
 		fields := make([]llvm.Value, xt.NumFields())
 		for i := 0; i < xt.NumFields(); i++ {

@@ -2,6 +2,7 @@ package build
 
 import (
 	"bytes"
+	"debug/pe"
 	"fmt"
 	"go/ast"
 	"go/parser"
@@ -16,6 +17,38 @@ import (
 
 	"github.com/xgo-dev/llgo/internal/crosscompile"
 )
+
+func TestMSVCNativeAssemblyFingerprint(t *testing.T) {
+	t.Setenv("CCFLAGS", "")
+	t.Setenv("CFLAGS", "")
+	dir := t.TempDir()
+	source := assemblyLanguageTestWrite(t, dir, "const.S", ".data\n.byte VALUE\n")
+	ctx := llgoFilesBuildContext(dir, false)
+	ctx.crossCompile.CCArgs = []string{"--target=x86_64-pc-windows-msvc"}
+	ctx.crossCompile.Toolchain.ABI = crosscompile.PlatformABIMsvc
+	build := func(value string) string {
+		t.Helper()
+		args := llgoFileCompilerArgs(ctx, []string{"-DVALUE=" + value}, source)
+		hash, object, err := digestNativeAssemblyObject(ctx, source, args, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer os.Remove(object)
+		f, err := pe.Open(object)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer f.Close()
+		if f.TimeDateStamp != 0 {
+			t.Fatalf("assembly fingerprint includes COFF timestamp %d", f.TimeDateStamp)
+		}
+		return hash
+	}
+	original := build("1")
+	if build("1") != original || build("2") == original {
+		t.Fatal("assembly fingerprint must change only when the assembled value changes")
+	}
+}
 
 func TestCgoAssemblyInputsAndFingerprintShareCgoEnvFlags(t *testing.T) {
 	ctx, pkg := assemblyLanguageTestFixture(t, "example.com/cgoflags", true, false)

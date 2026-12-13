@@ -51,7 +51,7 @@ def main():
         artifact = tmp / "embedded-debug.elf"
         for backend in backends:
             debugger = (tool("GDB", os.getenv("LLGO_GDB"), "gdb-multiarch", "arm-none-eabi-gdb", "gdb")
-                        if backend == "gdb" else tool("LLDB", os.getenv("LLGO_LLDB"), "lldb-22", "lldb"))
+                        if backend == "gdb" else tool("LLDB", os.getenv("LLGO_LLDB"), "lldb-23", "lldb"))
             # Existing preloaded-image transport, with no reset/write permission.
             session(backend, debugger, artifact, "cortex-m-qemu")
             # Start with NO kernel image. Reaching the fixture can only succeed

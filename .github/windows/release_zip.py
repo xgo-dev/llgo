@@ -3,6 +3,8 @@ import argparse
 import hashlib
 from pathlib import Path, PurePosixPath
 import stat
+import subprocess
+import tempfile
 import zipfile
 
 
@@ -17,12 +19,28 @@ def entries(root):
     return result
 
 
-def create(source, destination):
+def create(source, destination, seven_zip=None):
     source, destination = Path(source).resolve(), Path(destination).resolve()
     if destination.is_relative_to(source):
         raise ValueError("The ZIP must be outside the release directory")
-    with zipfile.ZipFile(destination, "w", compression=zipfile.ZIP_DEFLATED) as archive:
-        for name, path in entries(source).items():
+    files = entries(source)
+    with tempfile.TemporaryDirectory(dir=destination.parent) as temp:
+        archive_path = Path(temp) / "release.zip"
+        if seven_zip:
+            # Use 7-Zip's stronger Deflate encoder for the x86 compiler
+            # to keep the ZIP within the WinGet package budget.
+            compiler = "bin/llgo.exe"
+            del files[compiler]
+            subprocess.run([seven_zip, "a", "-tzip", "-mm=Deflate", "-mx=9",
+                            str(archive_path), compiler], cwd=source, check=True)
+        append_files(archive_path, files)
+        verify(archive_path, source)
+        archive_path.replace(destination)
+
+
+def append_files(archive_path, files):
+    with zipfile.ZipFile(archive_path, "a", compression=zipfile.ZIP_DEFLATED) as archive:
+        for name, path in files.items():
             if path.is_dir():
                 # DEFLATE produces nonzero compressed data even for empty input.
                 # WinGet's pure ZIP checker rejects such directory records.
@@ -34,7 +52,6 @@ def create(source, destination):
                 # recompressing their hard-linked tool aliases.
                 method = zipfile.ZIP_STORED if name.endswith('.tar.xz') else zipfile.ZIP_DEFLATED
                 archive.write(path, name, compress_type=method)
-    verify(destination, source)
 
 
 def digest(stream):
@@ -70,9 +87,10 @@ def main():
     parser.add_argument("operation", choices=("create", "verify"))
     parser.add_argument("archive", type=Path)
     parser.add_argument("directory", type=Path)
+    parser.add_argument("--seven-zip", help="Use this 7-Zip executable to compress bin/llgo.exe")
     args = parser.parse_args()
     if args.operation == "create":
-        create(args.directory, args.archive)
+        create(args.directory, args.archive, args.seven_zip)
     else:
         verify(args.archive, args.directory)
     print(f"Verified ZIP contents and directory records: {args.archive.name}")

@@ -118,6 +118,42 @@ func TestSIMDValueAndStorageLayout(t *testing.T) {
 	}
 }
 
+func TestSIMDChangeTypeToStruct(t *testing.T) {
+	prog := NewProgram(&Target{GOOS: "linux", GOARCH: "amd64"})
+	defer prog.Dispose()
+	_, vector := layoutTestVector()
+	bridgePkg := types.NewPackage("simd/internal/bridge", "bridge")
+	bridge := types.NewNamed(types.NewTypeName(token.NoPos, bridgePkg, "Float32x4", nil), vector.Underlying(), nil)
+	pkg := prog.NewPackage("p", "p")
+	for _, raw := range []types.Type{vector.Underlying(), bridge} {
+		dst := prog.Type(raw, GoDecl)
+		name := "underlying"
+		if raw == bridge {
+			name = "bridge"
+		}
+		sig := types.NewSignatureType(nil, nil, nil, types.NewTuple(types.NewParam(0, nil, "v", vector)), types.NewTuple(types.NewParam(0, nil, "", raw)), false)
+		fn := pkg.NewFunc(name, sig, GoDecl)
+		b := fn.MakeBody(1)
+		value := b.ChangeType(dst, fn.Param(0))
+		if value.Type != dst || value.impl.Type() != dst.ll {
+			t.Fatalf("%s: wrong Go or LLVM result type", name)
+		}
+		b.Return(value)
+		b.EndBuild()
+		b.Dispose()
+		ir := fn.impl.String()
+		if got := strings.Count(ir, "extractelement "); got != 4 {
+			t.Errorf("%s: unpacked %d lanes, want 4:\n%s", name, got, ir)
+		}
+		if raw != bridge && strings.Contains(ir, "extractvalue ") {
+			t.Errorf("rebuilt the exact storage type field by field:\n%s", ir)
+		}
+	}
+	if err := llvm.VerifyModule(pkg.Module(), llvm.ReturnStatusAction); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestSIMDTagNativeAlignment(t *testing.T) {
 	for _, arch := range []string{"amd64", "arm64", "wasm"} {
 		t.Run(arch, func(t *testing.T) {

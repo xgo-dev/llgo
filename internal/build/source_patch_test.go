@@ -22,6 +22,51 @@ import (
 	llruntime "github.com/xgo-dev/llgo/runtime"
 )
 
+func TestLegacySHA256AMD64SourcePatch(t *testing.T) {
+	goroot := t.TempDir()
+	srcDir := filepath.Join(goroot, "src", "crypto", "sha256")
+	if err := os.MkdirAll(srcDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	decl := filepath.Join(srcDir, "sha256block_decl.go")
+	asm := filepath.Join(srcDir, "sha256block_amd64.s")
+	writeFile(t, decl, "package sha256\nfunc block(dig *digest, p []byte)\n")
+	writeFile(t, asm, "TEXT ·block(SB), 0, $0-32\n\tRET\n")
+	for _, tc := range []struct {
+		version string
+		arch    string
+		want    bool
+	}{
+		{"go1.20.14", "amd64", true},
+		{"go1.21.13", "amd64", true},
+		{"go1.22.12", "amd64", true},
+		{"go1.23.12", "amd64", false},
+		{"go1.22.12", "arm64", false},
+	} {
+		t.Run(tc.version+"/"+tc.arch, func(t *testing.T) {
+			ctx := sourcePatchBuildContext{goos: "linux", goarch: tc.arch, goversion: tc.version}
+			changed, overlay, _, err := applySourcePatchForPkg(nil, nil, env.LLGoRuntimeDir(), goroot, "crypto/sha256", ctx)
+			if err != nil || changed != tc.want {
+				t.Fatalf("patch changed source = %v, want %v (err = %v)", changed, tc.want, err)
+			}
+			if !tc.want {
+				return
+			}
+			if string(overlay[asm]) != "// replaced by LLGo source patch\n" {
+				t.Fatalf("legacy block assembly still selected: %q", overlay[asm])
+			}
+			decls, err := parser.ParseFile(token.NewFileSet(), decl, overlay[decl], 0)
+			if err != nil || len(decls.Decls) != 0 {
+				t.Fatalf("legacy block declaration remained: %q (err = %v)", overlay[decl], err)
+			}
+			replacement := overlay[filepath.Join(srcDir, "z_llgo_patch_block_amd64.go")]
+			if !strings.Contains(string(replacement), "blockGeneric(dig, p)") {
+				t.Fatalf("generic block replacement is missing: %q", replacement)
+			}
+		})
+	}
+}
+
 func TestSourcePatchBuiltinFormatter(t *testing.T) {
 	if version.Lang(runtime.Version()) != "go1.27" {
 		t.Skip("requires the Go 1.27 fmt source")

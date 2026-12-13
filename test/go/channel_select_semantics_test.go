@@ -2,10 +2,127 @@ package gotest
 
 import (
 	"fmt"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
 )
+
+func TestSelectReadyCaseDistribution(t *testing.T) {
+	const trials = 4000
+	for _, tc := range []struct {
+		idle     int
+		disabled bool
+	}{{idle: 2}, {idle: 1}, {idle: 1, disabled: true}} {
+		var channels [3]chan int
+		var cases [3]reflect.SelectCase
+		for i := range channels {
+			if i != tc.idle || !tc.disabled {
+				channels[i] = make(chan int)
+			}
+			if i != tc.idle {
+				close(channels[i])
+			}
+			cases[i] = reflect.SelectCase{Dir: reflect.SelectRecv, Chan: reflect.ValueOf(channels[i])}
+		}
+
+		var direct, reflected [3]int
+		for range trials {
+			select {
+			case <-channels[0]:
+				direct[0]++
+			case <-channels[1]:
+				direct[1]++
+			case <-channels[2]:
+				direct[2]++
+			default:
+				t.Fatal("selected default with two ready cases")
+			}
+			chosen, _, _ := reflect.Select(cases[:])
+			reflected[chosen]++
+		}
+
+		// A random cyclic start gives case 0 either 1/3 or 2/3 of the
+		// selections. Both fall well outside this tolerance around 1/2.
+		balanced := func(counts [3]int) bool {
+			return counts[tc.idle] == 0 && counts[0] >= trials*4/10 && counts[0] <= trials*6/10
+		}
+		if !balanced(direct) || !balanced(reflected) {
+			t.Errorf("idle case %d (disabled=%t), select %v, reflect.Select %v, want an even split between ready cases", tc.idle, tc.disabled, direct, reflected)
+		}
+	}
+}
+
+func TestSelectDefaultObservesChannelAtomically(t *testing.T) {
+	// On a one-slot channel either a send or a receive can always proceed.
+	// Concurrent selects can change which operation is ready between probes.
+	const trials = 10000
+	ch := make(chan int, 1)
+	channel := reflect.ValueOf(ch)
+	cases := []reflect.SelectCase{
+		{Dir: reflect.SelectSend, Chan: channel, Send: reflect.ValueOf(1)},
+		{Dir: reflect.SelectRecv, Chan: channel},
+		{Dir: reflect.SelectDefault},
+	}
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for i := range trials {
+			select {
+			case ch <- 1:
+			case <-ch:
+			default:
+				t.Errorf("select chose default at iteration %d", i)
+				return
+			}
+		}
+	}()
+
+	for i := range trials {
+		if chosen, _, _ := reflect.Select(cases); cases[chosen].Dir == reflect.SelectDefault {
+			t.Errorf("reflect.Select chose default at iteration %d", i)
+			break
+		}
+	}
+	<-done
+}
+
+func TestSelectDefaultDuringChannelHandoff(t *testing.T) {
+	const trials = 10000
+	var channels [4]chan int
+	var cases [len(channels) + 1]reflect.SelectCase
+	for i := range channels {
+		channels[i] = make(chan int, 1)
+		cases[i] = reflect.SelectCase{Dir: reflect.SelectRecv, Chan: reflect.ValueOf(channels[i])}
+	}
+	cases[len(channels)].Dir = reflect.SelectDefault
+
+	// Publish the token on the next channel before removing it from the
+	// previous one, so every select has at least one ready receive.
+	channels[0] <- 1
+	done := make(chan struct{})
+	go func() {
+		for i := range trials {
+			channels[(i+1)%len(channels)] <- 1
+			<-channels[i%len(channels)]
+		}
+		close(done)
+	}()
+	for i := range trials {
+		chosen, _, _ := reflect.Select(cases[:])
+		if chosen == len(channels) {
+			t.Errorf("selected default during channel handoff at iteration %d", i)
+			break
+		}
+		channels[chosen] <- 1
+	}
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("channel handoff producer did not finish")
+	}
+}
 
 func TestNilChannelSendRecvBlock(t *testing.T) {
 	done := make(chan string, 2)

@@ -166,7 +166,11 @@ func (p functionPlan) emit(a *wideABI, source *sourceInfo, queries map[llvm.Valu
 	plan := dispatchPlan{baseline: clone(symbolPrefix+"guard_base", profile{}), forwarding: a.abi.forwardingKind(p.fn)}
 	for _, v := range p.versions {
 		body := clone(v.suffix(), v.profile)
-		plan.choices = append(plan.choices, dispatchChoice{bits: v.isa, anyOf: v.witness, fn: body})
+		bits := v.isa
+		if bits&predicateBits[vpclmul512Query] != 0 {
+			bits |= featurePCLMULQDQ
+		}
+		plan.choices = append(plan.choices, dispatchChoice{bits: bits, anyOf: v.witness, fn: body})
 	}
 	emitDispatch(a.mod, source, p.fn, plan)
 }

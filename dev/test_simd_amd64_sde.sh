@@ -17,6 +17,8 @@ for compiler in go "$LLGO"; do
     cat "$output/result"
     if [[ "$package" == ./test/simd ]]; then
       grep -q 'AVX512=true VPCLMULQDQ=true' "$output/result"
+      GODEBUG="${GODEBUG:+$GODEBUG,}cpu.pclmulqdq=off" "$SDE" -spr -- "$output/test" -test.count=1 -test.run='^TestSIMD(X86Guarded|512Mixed)CarrylessMultiply$' -test.v | tee "$output/result"
+      grep -q 'AVX512=true VPCLMULQDQ=true FMA=true' "$output/result"
       GODEBUG="${GODEBUG:+$GODEBUG,}cpu.vpclmulqdq=off" "$SDE" -spr -- "$output/test" -test.count=1 -test.run='^TestSIMD(X86Guarded|512Mixed)CarrylessMultiply$' -test.v | tee "$output/result"
       grep -q 'AVX512=true VPCLMULQDQ=false FMA=true' "$output/result"
       GODEBUG="${GODEBUG:+$GODEBUG,}cpu.fma=off" "$SDE" -spr -- "$output/test" -test.count=1 -test.run='^TestSIMD(512MixedCarrylessMultiply|X86GuardedAlternatingFMA)$' -test.v | tee "$output/result"
