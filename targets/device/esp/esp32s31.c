@@ -563,7 +563,7 @@ __attribute__((used, noreturn)) static void esp_baremetal_halt(void) {
 // which the optimizer cannot see.
 __attribute__((used)) static uint32_t esp_prev_mtvec;
 
-__attribute__((naked, aligned(4))) static void esp_trap_handler(void) {
+__attribute__((naked, aligned(64))) static void esp_trap_handler(void) {
     __asm__ volatile(
         "addi sp, sp, -24\n"
         "sw a0, 0(sp)\n"

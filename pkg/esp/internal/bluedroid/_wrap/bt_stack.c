@@ -223,7 +223,8 @@ int llgo_bt_rand(void) { return (int)esp_random(); }
 void llgo_bt_idle(void) {
     uint32_t mac0 = *(volatile uint32_t *)0x20715050u;
     uint32_t mac1 = *(volatile uint32_t *)0x20715054u;
-    if ((mac0 | (mac1 & 0xFFFFu)) == 0) {
+    if ((mac0 | (mac1 & 0xFFFFu)) == 0 ||
+        ((mac1 & 0xFFFFu) == 0x240au && (mac0 >> 8) == 0xc40000u)) {
         __asm__ volatile("wfi");
     }
 }
