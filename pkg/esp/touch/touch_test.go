@@ -1,5 +1,3 @@
-//go:build !llgo.idf
-
 // Host-build tests for the touch surface. A host build has no touch
 // controller and no glue, so nothing here claims a sensor exists: the tests
 // pin what the pure-Go layer owns - the S31 channel->GPIO table (against the

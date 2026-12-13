@@ -1,4 +1,4 @@
-//go:build !llgo.idf && (!llgo || !baremetal)
+//go:build !llgo || !baremetal
 
 // Host-build tests for the i2c surface. A host build has no glue, so
 // nothing here claims a bus exists: the tests pin what the pure-Go layer

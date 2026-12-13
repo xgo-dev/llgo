@@ -1,5 +1,3 @@
-//go:build !llgo.idf
-
 // Host-build tests for the soft-AP surface. A host build has no WiFi stack,
 // so nothing here claims a radio exists: the tests pin what the pure-Go layer
 // owns - APConfig validation and the error domain it reports, the ErrName

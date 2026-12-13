@@ -1,4 +1,4 @@
-//go:build llgo && baremetal && !llgo.idf && (esp32c3 || esp32s31)
+//go:build llgo && baremetal && (esp32c3 || esp32s31)
 
 // Package mmio is the volatile register-access layer the pkg/esp baremetal
 // backends are built on.

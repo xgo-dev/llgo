@@ -1,4 +1,4 @@
-//go:build llgo && baremetal && !llgo.idf
+//go:build llgo && baremetal
 
 // Bare-metal build: the same bodyless llgo_espnow_* externs the llgo.idf build
 // binds (espnow_idf.go), resolved by the bare-metal ESP-NOW glue linked into

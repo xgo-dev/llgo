@@ -1,5 +1,3 @@
-//go:build !llgo.idf
-
 // Host-build tests for the LP core surface. A host build has no LP core and
 // no mailbox, so nothing here claims a coprocessor exists: the tests pin
 // what the pure-Go layer owns - the program size guards and the error codes

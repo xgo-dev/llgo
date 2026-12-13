@@ -1,4 +1,4 @@
-//go:build llgo && baremetal && !llgo.idf && esp32s31
+//go:build llgo && baremetal && esp32s31
 
 // Package osal is the WiFi OSAL (OS abstraction layer) for linking the
 // ESP32-S31 closed-source WiFi libraries (libpp.a / libnet80211.a / libphy.a

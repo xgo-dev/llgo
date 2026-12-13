@@ -1,5 +1,3 @@
-//go:build !llgo.idf
-
 // Host-build tests. They exercise what a host build can exercise: the stub
 // path (no engine in this build), the argument validation the Go layer does
 // before any binding runs, the state-machine guards, and the error spaces.

@@ -1,5 +1,3 @@
-//go:build !llgo.idf
-
 // Host-build tests for the UART surface. A host build has no ports and no
 // glue, so nothing here claims hardware exists: the tests pin what the
 // pure-Go layer owns - the default frame format, the internal error segment

@@ -1,5 +1,3 @@
-//go:build !llgo.idf
-
 // Host-build tests. They exercise what a host build can exercise: the stub
 // path (no BLE in this build) and the pure-Go pieces - address and advertising
 // payload rendering, and the three error spaces. Device behavior is verified

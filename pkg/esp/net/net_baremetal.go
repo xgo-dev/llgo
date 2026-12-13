@@ -1,4 +1,4 @@
-//go:build llgo && baremetal && !llgo.idf
+//go:build llgo && baremetal
 
 // Bare-metal build: the same bodyless llgo_net_* externs the llgo.idf
 // build binds (net_idf.go), resolved by whatever C glue the bare-metal

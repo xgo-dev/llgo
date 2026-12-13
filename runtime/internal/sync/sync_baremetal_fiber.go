@@ -1,4 +1,4 @@
-//go:build baremetal && !llgo.singlecontext && !llgo.idf
+//go:build baremetal && !llgo.singlecontext
 
 package sync
 

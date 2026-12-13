@@ -1,4 +1,4 @@
-//go:build !llgo || !baremetal || llgo.idf || !esp32c3flash
+//go:build !llgo || !baremetal || !esp32c3flash
 
 // Package lwip provides the bare-metal lwIP 2.2.0 TCP/IP stack on supported ESP targets.
 package lwip

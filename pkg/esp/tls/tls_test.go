@@ -1,5 +1,3 @@
-//go:build !llgo.idf
-
 // Host-build tests for the tls error surface. A host build has no glue, so
 // nothing here claims a session exists: the tests pin what the pure-Go
 // layer owns - the text-first sentinel catalog (each with its historical

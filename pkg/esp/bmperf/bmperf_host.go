@@ -1,4 +1,4 @@
-//go:build !(llgo && baremetal && !llgo.idf && (esp32c3 || esp32s31))
+//go:build !(llgo && baremetal && (esp32c3 || esp32s31))
 
 // Every build without the register window behind it: a hosted go build, an
 // ESP-IDF build, or a baremetal target this package has no shim for. The

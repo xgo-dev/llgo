@@ -1,4 +1,4 @@
-//go:build llgo && baremetal && tinygo.riscv32 && esp && !llgo.idf && !nogc
+//go:build llgo && baremetal && tinygo.riscv32 && esp && !nogc
 
 package runtime
 

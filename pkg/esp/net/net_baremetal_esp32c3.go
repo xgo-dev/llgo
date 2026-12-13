@@ -1,4 +1,4 @@
-//go:build llgo && baremetal && !llgo.idf && esp32c3flash
+//go:build llgo && baremetal && esp32c3flash
 
 package net
 

@@ -1,5 +1,3 @@
-//go:build !llgo.idf
-
 // Host-build tests for the adc surface. A host build has no analog
 // converter and no glue, so nothing here claims a unit exists: the tests
 // pin what the pure-Go layer owns - the S31 analog pad table and its

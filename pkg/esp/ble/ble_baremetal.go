@@ -1,4 +1,4 @@
-//go:build llgo && baremetal && !llgo.idf
+//go:build llgo && baremetal
 
 // Bare-metal build: the same bodyless llgo_ble_* externs the llgo.idf build
 // binds (ble_idf.go), resolved by the bare-metal NimBLE glue linked into the

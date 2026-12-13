@@ -1,4 +1,4 @@
-//go:build llgo && baremetal && !llgo.idf && esp32s31
+//go:build llgo && baremetal && esp32s31
 
 // Bare-metal ESP32-S31 build: binds the same llgo_bt_* C ABI as bt_idf.go
 // directly against pkg/esp/internal/bluedroid (no ESP-IDF project, no FreeRTOS).

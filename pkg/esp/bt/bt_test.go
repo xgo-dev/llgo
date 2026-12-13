@@ -1,5 +1,3 @@
-//go:build !llgo.idf
-
 // Host-build tests. They exercise what a host build can exercise: the stub
 // path (no Bluedroid in this build) and the pure-Go pieces - address
 // rendering, the event kind space, the fan-out machinery and the error

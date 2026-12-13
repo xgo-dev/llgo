@@ -1,4 +1,4 @@
-//go:build llgo && baremetal && !llgo.idf && (esp32c3 || esp32s31)
+//go:build llgo && baremetal && (esp32c3 || esp32s31)
 
 // Package bmperf is the baremetal benchmark harness for the pkg/esp
 // register-level backends: a cycle-counter read and a coarse busy-wait,

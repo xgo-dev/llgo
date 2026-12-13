@@ -1,5 +1,3 @@
-//go:build !llgo.idf
-
 // Host-build tests for the spi surface. A host build has no SPI controller
 // and no glue, so nothing here claims a bus exists: the tests pin what the
 // pure-Go layer owns - the frequency table and its guard, the pin-range

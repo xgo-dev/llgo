@@ -1,4 +1,4 @@
-//go:build !llgo.idf && !(llgo && baremetal && (esp32c3 || esp32s31))
+//go:build !(llgo && baremetal && (esp32c3 || esp32s31))
 
 // Every build without a transfer driver behind it: a hosted go build (go
 // build, go vet, gopls), a baremetal llgo target this package has no register

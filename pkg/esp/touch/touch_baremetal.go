@@ -1,4 +1,4 @@
-//go:build llgo && baremetal && !llgo.idf && esp32s31
+//go:build llgo && baremetal && esp32s31
 
 // The register-level touch backend: no ESP-IDF, no FreeRTOS, no glue
 // template. It keeps the package's public API byte for byte (touch.go) and

@@ -1,5 +1,3 @@
-//go:build !llgo.idf
-
 // Host-build tests for the espnow package. A host build has no ESP-NOW
 // stack, so nothing here claims a radio exists: the tests pin what the
 // pure-Go layer owns - the payload validation and the error domain it

@@ -1,5 +1,3 @@
-//go:build !llgo.idf
-
 // Host-build tests for the net error surface. A host build has no glue, so
 // nothing here claims a socket exists: the tests pin what the pure-Go layer
 // owns - the transport-sentinel re-export identity (the package values ARE

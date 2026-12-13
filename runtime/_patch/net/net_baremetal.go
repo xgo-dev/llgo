@@ -1,4 +1,4 @@
-//go:build llgo && baremetal && !llgo.idf
+//go:build llgo && baremetal
 
 package net
 

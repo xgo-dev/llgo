@@ -1,5 +1,3 @@
-//go:build !llgo.idf
-
 // Host build (go build / go vet / gopls): the C glue only exists in the
 // ESP-IDF link environment, so every binding reports the family's
 // unsupported sentinel. Nothing here talks to a codec; the Go layer turns

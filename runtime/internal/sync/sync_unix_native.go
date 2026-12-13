@@ -1,4 +1,4 @@
-//go:build !windows && (!baremetal || llgo.idf)
+//go:build !windows && !baremetal
 
 package sync
 

@@ -1,5 +1,3 @@
-//go:build !llgo.idf
-
 // Host build (go build / go vet / gopls): the C glue only exists in the
 // ESP-IDF link environment, so every binding returns errUnsupported. It lies
 // between the real esp_err ranges so it can never be mistaken for one.

@@ -1,4 +1,4 @@
-//go:build llgo && baremetal && linux && arm && !llgo.idf
+//go:build llgo && baremetal && linux && arm
 
 package runtime
 

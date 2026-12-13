@@ -1,4 +1,4 @@
-//go:build llgo && baremetal && !llgo.idf && esp32s31
+//go:build llgo && baremetal && esp32s31
 
 // The register-level AHB-GDMA driver backing pkg/esp's baremetal I2S. It
 // follows the setup order of the ESP-IDF DMA layer (esp_private/gdma.c +

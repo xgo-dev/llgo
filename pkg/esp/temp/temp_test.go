@@ -1,5 +1,3 @@
-//go:build !llgo.idf
-
 // Host-build tests for the temperature sensor surface. A host build has no
 // sensor and no glue, so nothing here claims hardware exists: the tests pin
 // what the pure-Go layer owns - the default configuration (against the IDF

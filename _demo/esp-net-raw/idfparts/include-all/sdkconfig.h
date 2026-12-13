@@ -1,1 +1,0 @@
-../sdkconfig.h
