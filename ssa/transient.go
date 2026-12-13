@@ -13,17 +13,30 @@ func (f Function) SetEscapeStackBytes(size uint64) {
 }
 
 func (f Function) reserveEscapeStack(typ Type) bool {
-	size := f.Prog.SizeOf(typ) + f.Prog.StackRootBytes(typ)
-	alignment := f.Prog.AlignOf(typ)
-	if alignment == 0 || alignment&(alignment-1) != 0 || f.escapeStackBytes > llabi.MaxEscapeStackBytes {
-		return false
+	return f.reserveStack(llabi.MaxEscapeStackBytes, typ)
+}
+
+func (f Function) reserveCallerStack(slots ...Type) bool {
+	return f.reserveStack(llabi.CallerStackBudget(f.Prog.pthreadStackSize), slots...)
+}
+
+// Reserve the whole group or leave the budget available to later operations.
+func (f Function) reserveStack(limit uint64, slots ...Type) bool {
+	used := f.escapeStackBytes
+	for _, typ := range slots {
+		size := f.Prog.SizeOf(typ) + f.Prog.StackRootBytes(typ)
+		alignment := f.Prog.AlignOf(typ)
+		if alignment == 0 || alignment&(alignment-1) != 0 || used > limit {
+			return false
+		}
+		padding := -used & (alignment - 1)
+		remaining := limit - used
+		if padding > remaining || size > remaining-padding {
+			return false
+		}
+		used += padding + size
 	}
-	padding := -f.escapeStackBytes & (alignment - 1)
-	remaining := llabi.MaxEscapeStackBytes - f.escapeStackBytes
-	if padding > remaining || size > remaining-padding {
-		return false
-	}
-	f.escapeStackBytes += padding + size
+	f.escapeStackBytes = used
 	return true
 }
 

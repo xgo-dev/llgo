@@ -590,14 +590,9 @@ jobs:
         with:
           mod-version: ${{ matrix.go-mod-version }}
 
-      - name: Install native assembly test compiler
-        if: runner.os == 'Linux'
-        run: |
-          # install-llvm=false above leaves minimal runners without clang.
-          sudo timeout --kill-after=30s 10m apt-get install -y clang
-          clang --version
-
       - name: Test native assembly shared-library calls
+        env:
+          CLANG: ${{ runner.os == 'Linux' && format('{0}/llgo-release-install/current/crosscompile/clang/bin/clang', runner.temp) || 'clang' }}
         run: bash dev/test_native_asm.sh
 
       - name: Test bundled ESP runtime and firmware

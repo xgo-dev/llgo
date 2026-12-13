@@ -7,7 +7,7 @@ func (pkg Package) SpecializeSIMD() error {
 	target := pkg.Prog.Target()
 	switch target.effectiveGOARCH() {
 	case "amd64":
-		return llvmfmv.Run(pkg.Module(), target.GOAMD64)
+		return llvmfmv.Run(pkg.Module(), target.goArchitectureSetting(target.GOAMD64))
 	case "arm64":
 		return llvmfmv.Run(pkg.Module(), target.goArchitectureSetting(target.GOARM64))
 	default:
@@ -29,6 +29,22 @@ func (f Function) MarkSIMDFMV(width int, query string) {
 	if query != "" {
 		f.impl.AddFunctionAttr(f.Prog.ctx.CreateStringAttribute(llvmfmv.QueryAttribute, query))
 	}
+}
+
+// MarkX86VPCLMUL512 identifies a fixed-width archsimd polynomial multiply
+// that can be specialized under the AVX512VPCLMULQDQ predicate.
+func (f Function) MarkX86VPCLMUL512(lanes string) {
+	f.impl.AddTargetDependentFunctionAttr(llvmfmv.X86VPCLMUL512Attribute, lanes)
+}
+
+// MarkX86Permute preserves the indexed table lookup for guarded lowering.
+func (f Function) MarkX86Permute(method string) {
+	f.impl.AddTargetDependentFunctionAttr(llvmfmv.X86PermuteAttribute, method)
+}
+
+// MarkX86Packed preserves an archsimd method for local packed lowering.
+func (f Function) MarkX86Packed(method string) {
+	f.impl.AddTargetDependentFunctionAttr(llvmfmv.X86PackedAttribute, method)
 }
 
 // MarkARM64PMULL records the operand lanes of an archsimd polynomial multiply

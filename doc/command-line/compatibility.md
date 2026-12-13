@@ -72,7 +72,13 @@ rejected. Malformed argument lists and unsupported package patterns are always
 rejected, including in superseded lists. For `-ldflags`, malformed syntax and
 invalid values of recognized options are still rejected in superseded lists.
 
-`-race`, `-msan`, `-asan`, `-pgo`, `-linkshared`, compiler selection and gc object
+`-pgo=<path>` uses a pprof CPU profile for hot-function inlining. `-pgo=auto`
+looks for `default.pgo` in the invocation directory after `-C`. When neither
+the command line nor `GOFLAGS` specifies a profile, PGO is off. A command-line
+`-pgo=off` also overrides a profile supplied through `GOFLAGS`. See
+[Inlining](../Inlining.md) for the optimization policy.
+
+`-race`, `-msan`, `-asan`, `-linkshared`, compiler selection and gc object
 archive controls have no implemented LLGo backend contract. `-n`, `-work`,
 `-trimpath`, `-buildvcs` and build JSON are also rejected pending native artifact
 support. `-buildmode` supports `exe`, `c-archive` and `c-shared`; gc shared-package,

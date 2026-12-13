@@ -90,7 +90,6 @@ var buildFlagDescriptions = map[string]string{
 	"installsuffix": "LLGo does not use gc package installation directories",
 	"pkgdir":        "LLGo cannot import gc object archives",
 	"toolexec":      "LLGo does not wrap native compiler and linker invocations",
-	"pgo":           "LLGo profile-guided optimization is not implemented",
 }
 
 func buildFlagHelp(name string) string { return buildFlagDescriptions[name] }

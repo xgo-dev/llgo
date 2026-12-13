@@ -51,7 +51,7 @@ func main() {}
 				"maximum":    {"llvm.umax.v8i32"},
 				"squareRoot": {"llvm.sqrt.v4f64"},
 				"convert":    {"llvm.fptosi.sat.v8i32.v8f32", "fcmp uge <8 x float>"},
-				"average":    {"lshr <16 x i16>", "add <16 x i16>"},
+				"average":    {"lshr <16 x i16>", "sub <16 x i16>"},
 				"saturated":  {"llvm.sadd.sat.v32i8", "llvm.ssub.sat.v32i8"},
 			}
 			if goos == "windows" {
@@ -64,9 +64,10 @@ func main() {}
 				if fn.IsNil() {
 					t.Fatalf("missing %s", name)
 				}
+				body := simdIRWithMethodBodies(fn)
 				for _, want := range wants {
-					if !strings.Contains(fn.String(), want) {
-						t.Fatalf("%s missing %s:\n%s", name, want, fn.String())
+					if !strings.Contains(body, want) {
+						t.Fatalf("%s missing %s:\n%s", name, want, body)
 					}
 				}
 			}
@@ -87,7 +88,11 @@ func main() {}
 					t.Fatal(err)
 				}
 				if goos == "linux" {
-					assertSIMDBaselineAssembly(t, mod, string(asm.Bytes()))
+					assembly := string(asm.Bytes())
+					assertSIMDBaselineAssembly(t, mod, assembly)
+					if level == "O2" && !strings.Contains(simdInstructionAssembly(t, assembly, "main.average"), "pavgw") {
+						t.Fatal("word average did not lower to packed average")
+					}
 				}
 				asm.Dispose()
 			}

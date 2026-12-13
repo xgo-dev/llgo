@@ -133,6 +133,9 @@ func Flag(command, name string) Record {
 	if in(name, "C a p v x tags mod modfile modcacherw") {
 		return Record{"native", "cmd/internal/flags", "Typed native build configuration or source graph selection"}
 	}
+	if name == "pgo" {
+		return Record{"partial", "internal/build", "Sampled hot-function inlining using an explicit pprof CPU profile or invocation-directory default.pgo with auto"}
+	}
 	if name == "exec" && in(command, "run test") {
 		return Record{"native", "internal/build", "Quoted external execution wrapper, overriding the default target runner"}
 	}

@@ -248,7 +248,7 @@ func TestDefaultsApplyOnlyToRelevantCommands(t *testing.T) {
 }
 
 func TestUnsupportedBuildFlagsHaveHelpAndFail(t *testing.T) {
-	for _, arg := range []string{"-race", "-race=false", "-msan", "-asan", "-pgo=auto", "-asmflags=-S", "-compiler=gc", "-gccgoflags=-O2", "-installsuffix=other", "-pkgdir=tmp", "-toolexec=wrapper", "-buildvcs=false", "-linkshared", "-n", "-work", "-trimpath"} {
+	for _, arg := range []string{"-race", "-race=false", "-msan", "-asan", "-asmflags=-S", "-compiler=gc", "-gccgoflags=-O2", "-installsuffix=other", "-pkgdir=tmp", "-toolexec=wrapper", "-buildvcs=false", "-linkshared", "-n", "-work", "-trimpath"} {
 		t.Run(arg, func(t *testing.T) {
 			cmd := &base.Command{}
 			CaptureGoBuildFlags(cmd)
@@ -272,6 +272,14 @@ func TestUnsupportedBuildFlagsHaveHelpAndFail(t *testing.T) {
 	if fs.Lookup("buildenv") != nil {
 		t.Fatal("dead buildenv flag still registered")
 	}
+	fs = flag.NewFlagSet("pgo", flag.ContinueOnError)
+	fs.SetOutput(new(bytes.Buffer))
+	AddBuildFlags(fs)
+	PGO = ""
+	if err := fs.Parse([]string{"-pgo=/tmp/cpu.pgo"}); err != nil || PGO != "/tmp/cpu.pgo" {
+		t.Fatalf("pgo flag: value=%q err=%v", PGO, err)
+	}
+	PGO = ""
 }
 
 func sameDirectory(a, b string) bool {

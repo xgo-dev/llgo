@@ -32,6 +32,12 @@ func (abi x86ABI) queryReceiver(param llvm.Type) bool {
 		(abi == x86Win64 && param.TypeKind() == llvm.IntegerTypeKind && param.IntTypeWidth() == 32)
 }
 
+// The ordinary Win64 Go ABI can pass an XMM value by pointer to a caller
+// copy. A direct replacement reads that existing value at the original call.
+func (abi x86ABI) matchesVectorArg(physical, vector llvm.Type, data llvm.TargetData) bool {
+	return physical == vector || abi == x86Win64 && physical.TypeKind() == llvm.PointerTypeKind && data.TypeSizeInBits(vector) == 128
+}
+
 // SetX86VectorCallConvention gives a compiler-generated vector instruction
 // function the platform register convention, including XMM arguments on Win64.
 func SetX86VectorCallConvention(mod llvm.Module, fn llvm.Value) {

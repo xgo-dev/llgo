@@ -27,6 +27,7 @@ import (
 
 	llabi "github.com/xgo-dev/llgo/internal/abi"
 	"github.com/xgo-dev/llgo/internal/llvmattr"
+	"github.com/xgo-dev/llgo/internal/optlevel"
 	"github.com/xgo-dev/llvm"
 )
 
@@ -1173,6 +1174,15 @@ func (b Builder) ChangeType(t Type, x Expr) (ret Expr) {
 			ret.impl = b.impl.CreateInsertValue(ret.impl, part, i, "")
 		}
 	} else if t.kind == vkStruct {
+		if x.kind == vkSIMD {
+			// Materialize the source fields once. A named destination can have
+			// a distinct LLVM struct type and still needs its own aggregate.
+			storage := b.Prog.rawType(x.RawType().Underlying())
+			x = Expr{b.simdToStorage(x.impl, x.Type), storage}
+			if x.impl.Type() == t.ll {
+				return Expr{x.impl, t}
+			}
+		}
 		xt := types.Unalias(x.RawType()).Underlying().(*types.Struct)
 		fields := make([]llvm.Value, xt.NumFields())
 		for i := 0; i < xt.NumFields(); i++ {
@@ -1610,6 +1620,9 @@ func (b Builder) MakeClosureEx(fn Expr, bindings []Expr, heap bool) Expr {
 
 // TODO(xsw): make inline call
 func (b Builder) InlineCall(fn Expr, args ...Expr) (ret Expr) {
+	if b.InlineCallHook != nil && fn.kind == vkFuncDecl {
+		b.InlineCallHook(fn.impl.Name())
+	}
 	return b.Call(fn, args...)
 }
 
@@ -2054,14 +2067,23 @@ func (b Builder) SelectValue(cond Expr, a Expr, bExpr Expr) Expr {
 //	t1 = slice to array pointer *[4]byte <- []byte (t0)
 func (b Builder) SliceToArrayPointer(x Expr, typ Type) (ret Expr) {
 	ret.Type = typ
-	if !b.Prog.disableBoundsChecks {
-		max := b.Prog.IntVal(uint64(typ.RawType().Underlying().(*types.Pointer).Elem().Underlying().(*types.Array).Len()), b.Prog.Int())
-		failed := Expr{llvm.CreateICmp(b.impl, llvm.IntSLT, b.SliceLen(x).impl, max.impl), b.Prog.Bool()}
-		b.IfThen(failed, func() {
-			b.InlineCall(b.Pkg.rtFunc("PanicSliceConvert"), max, b.SliceLen(x))
-		})
-	}
 	ret.impl = b.SliceData(x).impl
+	if !b.Prog.disableBoundsChecks {
+		n := typ.RawType().Underlying().(*types.Pointer).Elem().Underlying().(*types.Array).Len()
+		max := b.Prog.IntVal(uint64(n), b.Prog.Int())
+		length := b.SliceLen(x)
+		failed := Expr{llvm.CreateICmp(b.impl, llvm.IntSLT, length.impl, max.impl), b.Prog.Bool()}
+		b.IfThen(failed, func() {
+			b.InlineCall(b.Pkg.rtFunc("PanicSliceConvert"), max, length)
+		})
+		level := b.Prog.Target().effectiveOptLevel()
+		if n > 0 && (level == optlevel.O2 || level == optlevel.O3) {
+			// A slice long enough for a nonempty array has a non-nil backing pointer.
+			nonNil := llvm.CreateICmp(b.impl, llvm.IntNE, ret.impl, llvm.ConstNull(ret.impl.Type()))
+			valid := b.impl.CreateOr(failed.impl, nonNil, "")
+			b.impl.CreateIntrinsic(b.Prog.Void().ll, llvm.LookupIntrinsicID("llvm.assume"), []llvm.Value{valid}, "")
+		}
+	}
 	return
 }
 

@@ -90,9 +90,10 @@ func extendHighUnsigned(x archsimd.Uint16x8) archsimd.Uint32x4 { return x.Extend
 				if fn.IsNil() {
 					t.Fatalf("missing function %s", name)
 				}
+				body := simdIRWithMethodBodies(fn)
 				for _, want := range wants {
-					if !strings.Contains(fn.String(), want) {
-						t.Fatalf("%s missing %s:\n%s", name, want, fn.String())
+					if !strings.Contains(body, want) {
+						t.Fatalf("%s missing %s:\n%s", name, want, body)
 					}
 				}
 			}

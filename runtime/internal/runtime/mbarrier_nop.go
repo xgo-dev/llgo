@@ -35,7 +35,9 @@ func memclrWithBarrier(dst unsafe.Pointer, size uintptr) {
 	c.Memset(dst, 0, size)
 }
 
-func memclrHasPointersImpl(ptr unsafe.Pointer, n uintptr) {}
+func memclrHasPointersImpl(ptr unsafe.Pointer, n uintptr) {
+	MemclrNoHeapPointers(ptr, n)
+}
 
 func recoverWriteBarrierCrit() {}
 

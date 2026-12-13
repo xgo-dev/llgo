@@ -70,6 +70,12 @@ type aBuilder struct {
 	// failure block, which machine block placement can move away from it.
 	PanicSite func(Builder)
 
+	// InlineCallHook lets the frontend import an optimization-only body for a
+	// direct call emitted during lowering (for example runtime.NewSlice2).
+	// It is nil for synthetic builders and for callers that do not request
+	// cross-package inline-body imports.
+	InlineCallHook func(name string)
+
 	diScopeCache map[*types.Scope]DIScope // avoid duplicated DILexicalBlock(s)
 	diFuncScope  *types.Scope
 	// diLocation mirrors the LLVM builder state. Route every debug-location
@@ -245,6 +251,24 @@ func (b Builder) Jump(jmpb BasicBlock) {
 	}
 	dbgInstrf("Jump _llgo_%v\n", jmpb.idx)
 	b.impl.CreateBr(jmpb.first)
+}
+
+// endPanicBlock terminates a block after a runtime call that panics for the
+// arguments passed here. Never rejoin the success path. On targets that walk
+// frame pointers, a self-loop lets LLVM infer noreturn for a statically failing
+// function and place its caller's return PC at the next function entry.
+// Emit a formal LLVM return there. Its result is never observed.
+func (b Builder) endPanicBlock(failure BasicBlock) {
+	if !b.Prog.NeedsFramePointer() {
+		b.Jump(failure)
+		return
+	}
+	ret := b.Func.impl.GlobalValueType().ReturnType()
+	if ret.TypeKind() == llvm.VoidTypeKind {
+		b.impl.CreateRetVoid()
+	} else {
+		b.impl.CreateRet(llvm.Undef(ret))
+	}
 }
 
 // IndirectJump emits an indirect jump instruction.

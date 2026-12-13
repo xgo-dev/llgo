@@ -138,3 +138,68 @@ func halvesUint8x32Guarded(x,y archsimd.Uint8x32,lo,hi uint8) archsimd.Uint8x32 
 		})
 	}
 }
+
+func TestSIMDConstantSelectorWrappers(t *testing.T) {
+	dir := t.TempDir()
+	writeFile(t, filepath.Join(dir, "go.mod"), "module shuffle\n\ngo 1.27\n")
+	var src strings.Builder
+	src.WriteString("package main\nimport a \"simd/archsimd\"\nfunc main(){}\n")
+	var names []string
+	for _, width := range []int{128, 256, 512} {
+		for _, bits := range []int{32, 64} {
+			for _, kind := range []string{"Int", "Uint", "Float"} {
+				typ := fmt.Sprintf("%s%dx%d", kind, bits, width/bits)
+				method, selectors := "ConcatPermuteScalars", "2,3,5,7"
+				if width > 128 {
+					method += "Grouped"
+				}
+				if bits == 64 {
+					selectors = "1,2"
+				}
+				fmt.Fprintf(&src, "func shuffle%s(x,y a.%s) a.%s { return x.%s(%s,y) }\n", typ, typ, typ, method, selectors)
+				names = append(names, "shuffle"+typ)
+			}
+		}
+	}
+	src.WriteString(`
+func word(x a.Uint16x8) a.Uint16x8 { return x.PermuteScalarsLo(1,0,3,2) }
+func dword(x a.Uint32x16) a.Uint32x16 { return x.PermuteScalarsGrouped(2,0,3,1) }
+func variable(x,y a.Float32x4,i uint8) a.Float32x4 { return x.ConcatPermuteScalars(i,3,5,7,y) }
+func outOfRange(x,y a.Float32x4) a.Float32x4 { return x.ConcatPermuteScalars(255,1,6,0,y) }
+func outOfRangeSingle(x a.Uint32x4) a.Uint32x4 { return x.PermuteScalars(4,3,2,1) }
+`)
+	writeFile(t, filepath.Join(dir, "main.go"), src.String())
+	conf := NewDefaultConf(ModeGen)
+	conf.Goos, conf.Goarch, conf.GOAMD64, conf.GOEXPERIMENT = "linux", "amd64", "v4", "simd"
+	pkgs, err := Build(Invocation{Args: []string{"."}, Config: conf, Dir: dir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pkgs[0].LPkg.Prog.Dispose()
+	m := pkgs[0].LPkg.Module()
+	for _, name := range append(names, "word", "dword") {
+		body := m.NamedFunction("main." + name).String()
+		if strings.Count(body, "shufflevector") != 1 || strings.Contains(body, "call ") {
+			t.Errorf("%s is not a single shuffle:\n%s", name, body)
+		}
+	}
+	// The second table starts after the entire first vector. Both input
+	// indices repeat relative to each 128-bit group.
+	for name, mask := range map[string]string{
+		"shuffleFloat32x8": "<i32 2, i32 3, i32 9, i32 11, i32 6, i32 7, i32 13, i32 15>",
+		"shuffleUint64x8":  "<i32 1, i32 8, i32 3, i32 10, i32 5, i32 12, i32 7, i32 14>",
+		"word":             "<i32 1, i32 0, i32 3, i32 2, i32 4, i32 5, i32 6, i32 7>",
+	} {
+		if body := m.NamedFunction("main." + name).String(); !strings.Contains(body, mask) {
+			t.Errorf("%s has the wrong lane order:\n%s", name, body)
+		}
+	}
+	for name, method := range map[string]string{
+		"variable": "Float32x4.ConcatPermuteScalars", "outOfRange": "Float32x4.ConcatPermuteScalars",
+		"outOfRangeSingle": "Uint32x4.PermuteScalars",
+	} {
+		if body := m.NamedFunction("main." + name).String(); !strings.Contains(body, "simd/archsimd."+method) {
+			t.Errorf("%s bypassed its Go method:\n%s", name, body)
+		}
+	}
+}

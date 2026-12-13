@@ -17,8 +17,9 @@ type macOSSDK struct {
 	parts   []int
 }
 
-// Keep native Darwin on the LLVM 22 toolchain. SDK 27 introduces text stubs
-// that LLD 22 cannot read; newer SDKs require a separate compatibility update.
+// LLVM 23 supports SDK 27, including its arm64e.x1 text stubs.
+const maxMacOSSDKMajor = 27
+
 func readMacOSSDK(path string) (macOSSDK, error) {
 	sdk := macOSSDK{}
 	canonical, err := filepath.EvalSymlinks(path)
@@ -63,14 +64,21 @@ func readMacOSSDK(path string) (macOSSDK, error) {
 		}
 		parts = append(parts, n)
 	}
-	if parts[0] < 1 || parts[0] >= 27 {
-		return sdk, fmt.Errorf("macOS SDK %s is unsupported; LLVM 22 requires an SDK older than 27", version)
+	if parts[0] < 1 {
+		return sdk, fmt.Errorf("invalid macOS SDK version %s", version)
+	}
+	if parts[0] > maxMacOSSDKMajor {
+		return sdk, fmt.Errorf("macOS SDK %s is unsupported; LLGo with LLVM 23 supports SDKs through %d.x", version, maxMacOSSDKMajor)
+	}
+	// Make numeric comparisons treat 27, 27.0 and 27.0.0 as equal.
+	for len(parts) > 1 && parts[len(parts)-1] == 0 {
+		parts = parts[:len(parts)-1]
 	}
 	return macOSSDK{path: canonical, version: version, parts: parts}, nil
 }
 
-// Honor an explicit SDKROOT without fallback. Otherwise keep the active SDK
-// when supported, and search installed alternatives only when it is unusable.
+// Honor SDKROOT first, then the active Xcode SDK. Search other installations
+// only when the active SDK is missing or unsupported.
 func selectMacOSSDK(explicit, preferred string, discover func() []string) (macOSSDK, error) {
 	if explicit != "" {
 		sdk, err := readMacOSSDK(explicit)
@@ -84,37 +92,21 @@ func selectMacOSSDK(explicit, preferred string, discover func() []string) (macOS
 			return sdk, nil
 		}
 	}
-	var candidates []macOSSDK
-	seen := make(map[string]bool)
+	var best macOSSDK
 	for _, path := range discover() {
 		sdk, err := readMacOSSDK(path)
-		if err == nil && !seen[sdk.path] {
-			seen[sdk.path] = true
-			candidates = append(candidates, sdk)
+		if err != nil {
+			continue
+		}
+		order := slices.Compare(sdk.parts, best.parts)
+		if order > 0 || (order == 0 && sdk.path < best.path) {
+			best = sdk
 		}
 	}
-	slices.SortFunc(candidates, func(a, b macOSSDK) int {
-		for i := 0; i < max(len(a.parts), len(b.parts)); i++ {
-			var av, bv int
-			if i < len(a.parts) {
-				av = a.parts[i]
-			}
-			if i < len(b.parts) {
-				bv = b.parts[i]
-			}
-			if av < bv {
-				return 1
-			}
-			if av > bv {
-				return -1
-			}
-		}
-		return strings.Compare(a.path, b.path)
-	})
-	if len(candidates) != 0 {
-		return candidates[0], nil
+	if best.path != "" {
+		return best, nil
 	}
-	return macOSSDK{}, fmt.Errorf("no supported macOS SDK found (active SDK: %q); install an SDK older than 27 with Xcode or Command Line Tools, or set SDKROOT to an installed older SDK", preferred)
+	return macOSSDK{}, fmt.Errorf("no supported macOS SDK found (active SDK: %q); install a macOS SDK at version %d.x or earlier with Xcode or Command Line Tools, or set SDKROOT to an installed supported SDK", preferred, maxMacOSSDKMajor)
 }
 
 func installedMacOSSDKs(preferred, developer, home string) []string {
@@ -145,6 +137,10 @@ func installedMacOSSDKs(preferred, developer, home string) []string {
 }
 
 func getMacOSSDK() (macOSSDK, error) {
+	return macOSSDKFromEnvironment(installedMacOSSDKs)
+}
+
+func macOSSDKFromEnvironment(installed func(preferred, developer, home string) []string) (macOSSDK, error) {
 	if explicit := os.Getenv("SDKROOT"); explicit != "" {
 		return selectMacOSSDK(explicit, "", nil)
 	}
@@ -156,6 +152,6 @@ func getMacOSSDK() (macOSSDK, error) {
 			out, _ := exec.Command("xcode-select", "-p").Output()
 			developer = strings.TrimSpace(string(out))
 		}
-		return installedMacOSSDKs(preferred, developer, os.Getenv("HOME"))
+		return installed(preferred, developer, os.Getenv("HOME"))
 	})
 }

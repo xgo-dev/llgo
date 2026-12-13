@@ -53,7 +53,8 @@ func machineFeatures(fn llvm.Value, baseline string) uint64 {
 }
 
 // Collect local requirements after the baseline's guaranteed queries have
-// been folded. Calls contribute only their machine signature.
+// been folded. Ordinary calls contribute their machine signature; recognized
+// archsimd operations can also benefit from a local ISA guard.
 func (a *wideABI) planFunction(fn, view llvm.Value, baseline string, contexts map[llvm.BasicBlock]uint64) functionPlan {
 	floor := a.registerFloor(fn, baseline)
 	var widths [2]bool // YMM, ZMM
@@ -94,6 +95,14 @@ func (a *wideABI) planFunction(fn, view llvm.Value, baseline string, contexts ma
 	isa &^= machineFeatures(fn, baseline)
 	masks := x86VersionMasks(isa)
 	plan.outline = isa&^masks[len(masks)-1] != 0
+	if vpclmul := predicateBits[vpclmul512Query]; plan.outline && isa&vpclmul != 0 {
+		// Its source guard alone cannot authorize an LLVM +vpclmulqdq leaf.
+		// Check both CPU bits at entry while preserving the other guarded
+		// instructions that a common ISA version already handles directly.
+		for _, common := range masks {
+			masks = append(masks, common|vpclmul)
+		}
+	}
 	for _, bits := range masks {
 		if bits != 0 {
 			plan.versions = append(plan.versions, localVersion{profile: profile{isa: bits}})

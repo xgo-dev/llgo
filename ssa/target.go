@@ -152,6 +152,13 @@ type TargetSpec struct {
 	Features string
 }
 
+// UsesSIMDFMAFallback reports whether fused vector operations need Go's
+// single-rounding fallback when no local hardware guard is present.
+func (p *Target) UsesSIMDFMAFallback() bool {
+	level := p.goArchitectureSetting(p.GOAMD64)
+	return p.effectiveGOOS() == "windows" && p.effectiveGOARCH() == "amd64" && level != "v3" && level != "v4"
+}
+
 func (p *Target) goArchitectureSetting(value string) string {
 	if p.Target != "" {
 		return ""

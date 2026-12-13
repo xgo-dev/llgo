@@ -159,6 +159,11 @@ timeouts:
     case: rangegen.go
     timeout: 10m
     reason: rangegen generates a 6.4 MB compiler torture test; allow bounded build time while its 3 GiB heap target stays under the 4 GiB host guard
+  - platform: linux/arm64
+    directive: runoutput
+    case: rangegen.go
+    timeout: 10m
+    reason: the Go 1.27 generated build exceeded the 4 GiB host guard; bound the compiler heap to 1 GiB and retain the full case
   - platform: windows-mingw/amd64
     directive: runoutput
     case: rangegen.go
@@ -180,7 +185,7 @@ xfails:
   - platform: windows/386
     directive: run
     case: gcgort.go
-    reason: LLGo fails the concurrent GC stress test on Windows 386
+    reason: the nested GC stress workload exhausts native threads with LLGo's 1:1 goroutine backend on Windows 386
   - directive: errorcheck
     case: fixedbugs/issue4776.go
     reason: llgo parser uses a different missing-package-clause diagnostic

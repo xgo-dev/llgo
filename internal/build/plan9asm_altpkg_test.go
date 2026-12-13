@@ -3,6 +3,7 @@ package build
 import (
 	"testing"
 
+	"github.com/xgo-dev/llgo/internal/crosscompile"
 	llplan9asm "github.com/xgo-dev/llgo/internal/plan9asm"
 	llruntime "github.com/xgo-dev/llgo/runtime"
 	extplan9asm "github.com/xgo-dev/plan9asm"
@@ -22,7 +23,7 @@ func TestPlan9AsmTranslateOptions(t *testing.T) {
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			got := plan9asmTestOptions(&test.conf, nil)
+			got := plan9asmTranslateOptions(&context{buildConf: &test.conf})
 			if got.GOARM != test.conf.GOARM {
 				t.Fatalf("GOARM = %q, want %q", got.GOARM, test.conf.GOARM)
 			}
@@ -60,14 +61,14 @@ func TestPlan9AsmNativeCollectorSelection(t *testing.T) {
 		{"other architecture", Config{Goos: "linux", Goarch: "amd64"}, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := plan9asmTestOptions(&tc.conf, nil).NativeBDWGC; got != tc.want {
+			if got := plan9asmTranslateOptions(&context{buildConf: &tc.conf}).NativeBDWGC; got != tc.want {
 				t.Fatalf("NativeBDWGC = %t, want %t", got, tc.want)
 			}
 		})
 	}
 	for _, tag := range []string{"nogc", "baremetal"} {
 		conf := Config{Goos: "linux", Goarch: "arm64", Target: "custom"}
-		if plan9asmTestOptions(&conf, []string{tag}).NativeBDWGC {
+		if plan9asmTranslateOptions(&context{buildConf: &conf, crossCompile: crosscompile.Export{BuildTags: []string{tag}}}).NativeBDWGC {
 			t.Fatalf("target tag %s acquired a BDWGC dependency", tag)
 		}
 	}
@@ -126,7 +127,7 @@ func TestInternalRuntimeAtomicUsesSourcePatchOnArm(t *testing.T) {
 }
 
 func plan9asmTestOptions(conf *Config, tags []string) llplan9asm.TranslateOptions {
-	return plan9asmTranslateOptions(conf, collectHybridGCBuildTags(conf, tags))
+	return plan9asmTranslateOptions(&context{buildConf: conf, crossCompile: crosscompile.Export{BuildTags: tags}})
 }
 
 func TestCollectorTagPrecedence(t *testing.T) {
@@ -144,7 +145,7 @@ func TestCollectorTagPrecedence(t *testing.T) {
 		flags := canonicalPackageTags(tc.flags, 1, "llgo", tc.explicit)
 		tags := parseSourcePatchBuildTags(flags)
 		on, err := validateHybridGCTags(conf, tags)
-		opt := plan9asmTranslateOptions(conf, tags)
+		opt := plan9asmTestOptions(conf, tags)
 		if err != nil || len(flags) != 1 || on != tc.want || opt.NativeHybridGC != on || opt.NativeBDWGC == on {
 			t.Fatalf("%v explicit %q: loader %v, compiler %t, asm %+v, err %v", tc.flags, tc.explicit, flags, on, opt, err)
 		}

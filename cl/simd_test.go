@@ -132,7 +132,7 @@ func TestSIMDFMVQueryIdentity(t *testing.T) {
 	}
 }
 
-func TestSIMDARM64FMVMethods(t *testing.T) {
+func TestSIMDPolynomialFMVMethods(t *testing.T) {
 	pkg, _ := buildCallerFrameSSAPackage(t, "simd/archsimd", `package archsimd
 type ARM64Features struct{}
 func (ARM64Features) PMULL() bool
@@ -147,22 +147,22 @@ type Other struct{}
 func (Other) PMULL() bool
 func (Other) CarrylessMultiplyEven(Other) Other
 `)
-	for _, tc := range []struct{ recv, method, query, lanes string }{
-		{"ARM64Features", "PMULL", "arm64.pmull", ""},
-		{"Uint64x2", "carrylessMultiplyWidenLo", "", "00"},
-		{"Uint64x2", "CarrylessMultiplyEven", "", "00"},
-		{"Uint64x2", "CarrylessMultiplyOdd", "", "11"},
-		{"Uint64x2", "CarrylessMultiplyEvenOdd", "", "01"},
-		{"Uint64x2", "CarrylessMultiplyOddEven", "", "10"},
-		{"Other", "PMULL", "", ""},
-		{"Other", "CarrylessMultiplyEven", "", ""},
+	for _, tc := range []struct{ recv, method, query, armLanes, x86Lanes string }{
+		{"ARM64Features", "PMULL", "arm64.pmull", "", ""},
+		{"Uint64x2", "carrylessMultiplyWidenLo", "", "00", ""},
+		{"Uint64x2", "CarrylessMultiplyEven", "", "00", "00"},
+		{"Uint64x2", "CarrylessMultiplyOdd", "", "11", "11"},
+		{"Uint64x2", "CarrylessMultiplyEvenOdd", "", "01", "01"},
+		{"Uint64x2", "CarrylessMultiplyOddEven", "", "10", "10"},
+		{"Other", "PMULL", "", "", ""},
+		{"Other", "CarrylessMultiplyEven", "", "", ""},
 	} {
 		fn := pkg.Prog.LookupMethod(pkg.Type(tc.recv).Type(), pkg.Pkg, tc.method)
-		if q, l := simdFMVMethod(fn, "arm64"); q != tc.query || l != tc.lanes {
-			t.Errorf("%s: got query %q, lanes %q, want %q, %q", fn, q, l, tc.query, tc.lanes)
+		if q, l := simdFMVMethod(fn, "arm64"); q != tc.query || l != tc.armLanes {
+			t.Errorf("arm64 %s: got query %q, lanes %q, want %q, %q", fn, q, l, tc.query, tc.armLanes)
 		}
-		if q, l := simdFMVMethod(fn, "amd64"); q != "" || l != "" {
-			t.Errorf("amd64 %s: unexpected query %q, lanes %q", fn, q, l)
+		if q, l := simdFMVMethod(fn, "amd64"); q != "" || l != tc.x86Lanes {
+			t.Errorf("amd64 %s: got query %q, lanes %q, want empty query, lanes %q", fn, q, l, tc.x86Lanes)
 		}
 	}
 }
@@ -257,6 +257,30 @@ func (x Uint64x2) Add(y Uint64x2) Uint64x2
 		if _, ok := ctx.inlineSIMDOperation(fn); ok != tc.inline {
 			t.Errorf("%s: inline = %v, want %v", tc.name, ok, tc.inline)
 		}
+	}
+}
+
+func TestSIMDRoundInlineByTarget(t *testing.T) {
+	pkg, _ := buildCallerFrameSSAPackage(t, "simd/archsimd", `package archsimd
+type v128 struct { _ [0]func() }
+type Float32x4 struct { tag v128; vals [4]float32 }
+func (x Float32x4) Round() Float32x4
+`)
+	round := pkg.Prog.LookupMethod(pkg.Type("Float32x4").Type(), pkg.Pkg, "Round")
+	for _, target := range []*llssa.Target{
+		{GOOS: "linux", GOARCH: "amd64"},
+		{GOOS: "linux", GOARCH: "arm64"},
+		{GOOS: "js", GOARCH: "wasm"},
+	} {
+		t.Run(target.GOARCH, func(t *testing.T) {
+			prog := newLLSSAProgForTarget(t, target)
+			defer prog.Dispose()
+			ctx := &context{prog: prog}
+			desc, inline := ctx.inlineSIMDOperation(round)
+			if desc.op != llssa.SIMDRound || inline != (target.GOARCH != "amd64") {
+				t.Fatalf("Round: op = %v, inline = %v", desc.op, inline)
+			}
+		})
 	}
 }
 

@@ -88,7 +88,7 @@ func widen(x,y archsimd.Uint32x4) archsimd.Uint64x2 { return x.MulWidenLo(y) }
 			if target.os == "windows" {
 				fma = "SIMDFMA32"
 			}
-			if target.arch != "wasm" && !strings.Contains(mod.NamedFunction("main.madd").String(), fma) {
+			if target.arch != "wasm" && !strings.Contains(simdIRWithMethodBodies(mod.NamedFunction("main.madd")), fma) {
 				t.Fatal("native MulAdd lost fused rounding")
 			}
 			if target.arch == "amd64" && !strings.Contains(mod.NamedFunction("main.masked").String(), "@llvm.masked.store") {

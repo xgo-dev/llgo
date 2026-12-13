@@ -6,6 +6,29 @@ import (
 	"testing"
 )
 
+func TestSliceRangeAfterAppendReallocation(t *testing.T) {
+	var values []int64
+	for value := int64(1); value <= 4; value++ {
+		values = append(values, value)
+	}
+
+	// Bound the capacity so appending two values to the tail must allocate.
+	values = values[:len(values):len(values)]
+	var digits int64
+	for i, value := range values {
+		digits = digits*10 + value
+		if i == 0 {
+			values = append(values[3:3], 9, 9)
+		}
+	}
+	if digits != 1234 {
+		t.Fatalf("range read %d after append, want 1234", digits)
+	}
+	if len(values) != 2 || values[0] != 9 || values[1] != 9 {
+		t.Fatalf("append returned %v, want [9 9]", values)
+	}
+}
+
 func TestSliceRoundupAndFreshNilAppend(t *testing.T) {
 	// 1. Empty fresh nil-append must preserve nil and cap 0.
 	n0 := 0
