@@ -197,6 +197,7 @@ void ble_transport_ll_deinit(void) {}
 /* ---- NimBLE port lifecycle ---- */
 static struct ble_npl_eventq s_dflt_evq;
 static struct ble_npl_sem s_stop_sem;
+static struct ble_npl_sem s_exit_sem;
 static struct ble_npl_event s_stop_ev;
 static struct ble_hs_stop_listener s_stop_listener;
 static volatile uint8_t s_host_running;
@@ -238,33 +239,45 @@ esp_err_t nimble_port_init(void) {
 
     ble_npl_eventq_init(&s_dflt_evq);
     ble_npl_sem_init(&s_stop_sem, 0);
+    ble_npl_sem_init(&s_exit_sem, 0);
     ble_npl_event_init(&s_stop_ev, stop_ev_fn, NULL);
 
     os_mempool_module_init();
     if (os_msys_buf_alloc() != 0) {
-        printf("[nimble] FAIL os_msys_buf_alloc\n"); fflush(stdout);
-        return ESP_ERR_NO_MEM;
+        rc = ESP_ERR_NO_MEM;
+        goto fail_ctrl;
     }
     os_msys_init();
     if (ble_buf_alloc() != ESP_OK) {
-        printf("[nimble] FAIL ble_buf_alloc\n"); fflush(stdout);
-        return ESP_ERR_NO_MEM;
+        rc = ESP_ERR_NO_MEM;
+        goto fail_msys;
     }
     ble_transport_init();
     ble_transport_hs_init();
 
     rc = esp_nimble_hci_init();
-    if (rc != ESP_OK) return rc;
+    if (rc != ESP_OK) {
+        goto fail_transport;
+    }
 
     ble_svc_gap_init();
     ble_svc_gatt_init();
 
-    uint32_t bt_used = 0, bt_cap = 0;
-    llgo_bt_arena_stats(&bt_used, &bt_cap);
-    printf("[nimble] port_init ok bt_arena=%lu/%lu\n", (unsigned long)bt_used, (unsigned long)bt_cap);
-    fflush(stdout);
     s_port_inited = 1;
     return ESP_OK;
+
+fail_transport:
+    ble_transport_deinit();
+    ble_buf_free();
+fail_msys:
+    os_msys_buf_free();
+fail_ctrl:
+    ble_npl_sem_deinit(&s_exit_sem);
+    ble_npl_sem_deinit(&s_stop_sem);
+    ble_npl_eventq_deinit(&s_dflt_evq);
+    esp_bt_controller_disable();
+    esp_bt_controller_deinit();
+    return rc;
 }
 
 void nimble_port_run(void) {
@@ -275,6 +288,7 @@ void nimble_port_run(void) {
             ble_npl_event_run(ev);
         }
     }
+    ble_npl_sem_release(&s_exit_sem);
 }
 
 int nimble_port_stop(void) {
@@ -282,19 +296,23 @@ int nimble_port_stop(void) {
     ble_npl_eventq_put(&s_dflt_evq, &s_stop_ev);
     ble_npl_sem_pend(&s_stop_sem, ble_npl_time_ms_to_ticks32(2000));
     s_host_running = 0;
+    ble_npl_sem_pend(&s_exit_sem, ble_npl_time_ms_to_ticks32(1000));
     return 0;
 }
 
 esp_err_t nimble_port_deinit(void) {
     if (!s_port_inited) return ESP_OK;
+    /* Stop controller before freeing NimBLE pools so VHCI RX callbacks cannot
+     * touch freed mbufs or event queues. */
+    esp_bt_controller_disable();
     esp_nimble_hci_deinit();
     ble_hs_deinit();
     ble_transport_deinit();
     ble_buf_free();
     os_msys_buf_free();
+    ble_npl_sem_deinit(&s_exit_sem);
     ble_npl_sem_deinit(&s_stop_sem);
     ble_npl_eventq_deinit(&s_dflt_evq);
-    esp_bt_controller_disable();
     esp_bt_controller_deinit();
     s_port_inited = 0;
     return ESP_OK;

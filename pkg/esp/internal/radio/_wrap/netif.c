@@ -394,7 +394,7 @@ esp_err_t espradio_netif_start_rx(int ap_mode) {
      * ISR context on the C3; zeroing both indices underneath a live producer
      * either loses queued frames or resurrects stale ones.  Draining the ring is
      * the consumer's job and it is already safe to start mid-stream. */
-    return esp_wifi_internal_reg_rxcb(s_active_if, espradio_sta_rxcb);
+    return esp_wifi_internal_reg_rxcb(s_active_if, ap_mode ? espradio_ap_rxcb : espradio_sta_rxcb);
 }
 
 int espradio_netif_rx_available(void) {

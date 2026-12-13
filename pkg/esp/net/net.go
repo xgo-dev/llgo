@@ -413,7 +413,7 @@ func (l *Listener) accept(deadline uint32, hasDeadline bool) (*TCPConn, int32) {
 		if pe := netPoll(l.fd, 0, quantumMs, &ready); pe != 0 {
 			return nil, pe
 		}
-		if !hasDeadline {
+		if ready == 0 && !hasDeadline {
 			return nil, eagain
 		}
 		if past(deadline) {

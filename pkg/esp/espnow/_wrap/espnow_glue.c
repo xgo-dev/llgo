@@ -220,9 +220,10 @@ int32_t llgo_espnow_poll(int32_t *kind, uint8_t *mac, int32_t *aux,
     }
     uint32_t dropped = en_acquire(&s_dropped);
     if (dropped != s_dropped_seen) {
+        uint32_t delta = dropped - s_dropped_seen;
         s_dropped_seen = dropped;
         *kind = EN_EV_OVERFLOW;
-        *aux = 0;
+        *aux = (int32_t)delta;
         *len = 0;
         memset(mac, 0, 6);
         return 1;

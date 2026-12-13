@@ -395,7 +395,13 @@ func Init() error {
 // resolve; the pump keeps running (it drains whatever the ring still holds
 // and then idles, like the wifi package's poller). A later Init restarts
 // cleanly.
-func Deinit() error { return errOf(deinitNow()) }
+func Deinit() error {
+	err := errOf(deinitNow())
+	if err == nil {
+		pending = nil
+	}
+	return err
+}
 
 // SetChannel moves the radio to a primary 2.4 GHz channel (1..14), the way
 // two ESP-NOW nodes find each other without a common AP: both sides call it

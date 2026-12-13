@@ -186,9 +186,9 @@ int32_t llgo_tls_new(int32_t fd, const uint8_t *ca_pem, int32_t ca_len,
     return 0;
 
 fail:
-    mbedtls_x509_crt_free(&c->ca);
-    mbedtls_ssl_config_free(&c->conf);
     mbedtls_ssl_free(&c->ssl);
+    mbedtls_ssl_config_free(&c->conf);
+    mbedtls_x509_crt_free(&c->ca);
     free(c);
     return (int32_t)rc;
 }
@@ -242,9 +242,9 @@ void llgo_tls_free(uintptr_t h) {
     if (c == NULL) {
         return;
     }
-    mbedtls_x509_crt_free(&c->ca);
-    mbedtls_ssl_config_free(&c->conf);
     mbedtls_ssl_free(&c->ssl);
+    mbedtls_ssl_config_free(&c->conf);
+    mbedtls_x509_crt_free(&c->ca);
     free(c);
 }
 

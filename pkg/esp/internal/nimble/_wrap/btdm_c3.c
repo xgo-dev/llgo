@@ -759,7 +759,6 @@ esp_err_t esp_bt_controller_disable(void) {
         return ESP_ERR_INVALID_STATE;
     }
     btdm_controller_disable();
-    coex_disable();
     esp_phy_disable(PHY_MODEM_BT);
     s_bt_status = ESP_BT_CONTROLLER_STATUS_INITED;
     return ESP_OK;
@@ -774,8 +773,6 @@ esp_err_t esp_bt_controller_deinit(void) {
     advFilter_stack_enableDupExcListVsCmd(false);
     chanSel_stack_enableSetCsaVsCmd(false);
     btdm_controller_deinit();
-    coex_deinit();
-    esp_phy_modem_deinit();
     s_bt_status = ESP_BT_CONTROLLER_STATUS_IDLE;
     return ESP_OK;
 }

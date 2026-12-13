@@ -248,7 +248,7 @@ func (e *opError) Unwrap() error { return e.next }
 // 0 - the same value as success; errors that mean failure always carry a
 // non-zero code or a sentinel identity of their own.
 func Code(err error) int32 {
-	for hop := 0; err != nil && hop < 3; hop++ {
+	for hop := 0; err != nil && hop < 16; hop++ {
 		if e, ok := err.(*Error); ok {
 			return e.Code
 		}
@@ -275,7 +275,7 @@ func itoa(v int32) string {
 	if x == 0 {
 		return "0"
 	}
-	var buf [10]byte
+	var buf [11]byte
 	i := len(buf)
 	for x > 0 {
 		i--

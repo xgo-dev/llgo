@@ -231,16 +231,28 @@ static void arena_stats(uint32_t *used, uint32_t *capacity) {
     if (capacity) *capacity = (uint32_t)arena_cap;
 }
 
-/* The wrapped malloc can run on either core with the cores scheduler. */
-static volatile int arena_lock;
+/* Protect the arena with interrupt masking so an ISR cannot re-enter while
+ * a task holds the arena lock on a single-core RISC-V CPU. */
+extern uint32_t espradio_c3_int_disable(void);
+extern void espradio_c3_int_restore(uint32_t mask);
+static uint32_t arena_irq_mask;
+static uint32_t arena_lock_depth;
 
 static void arena_lock_take(void) {
-    while (__sync_lock_test_and_set(&arena_lock, 1)) {
+    uint32_t m = espradio_c3_int_disable();
+    if (arena_lock_depth == 0) {
+        arena_irq_mask = m;
     }
+    arena_lock_depth++;
 }
 
 static void arena_lock_give(void) {
-    __sync_lock_release(&arena_lock);
+    if (arena_lock_depth > 0) {
+        arena_lock_depth--;
+        if (arena_lock_depth == 0) {
+            espradio_c3_int_restore(arena_irq_mask);
+        }
+    }
 }
 
 static uint8_t s_static_wifi_arena[44 * 1024] __attribute__((section(".wifiarena"), aligned(16)));

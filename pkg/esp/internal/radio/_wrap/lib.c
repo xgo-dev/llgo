@@ -35,6 +35,24 @@ static size_t fmt_uint(char *dst, uint32_t v, unsigned base, int upper) {
     return n;
 }
 
+static size_t fmt_uint64(char *out, uint64_t v, unsigned base, int upper) {
+    const char *digits = upper ? "0123456789ABCDEF" : "0123456789abcdef";
+    char rev[24];
+    size_t n = 0;
+    if (v == 0) {
+        out[0] = '0';
+        return 1;
+    }
+    while (v != 0 && n < sizeof(rev)) {
+        rev[n++] = digits[v % base];
+        v /= base;
+    }
+    for (size_t i = 0; i < n; i++) {
+        out[i] = rev[n - 1 - i];
+    }
+    return n;
+}
+
 static int raw_vprintf(const char *fmt, va_list ap) {
     char buf[256];
     size_t pos = 0;
@@ -61,10 +79,14 @@ static int raw_vprintf(const char *fmt, va_list ap) {
             p++;
             while (*p >= '0' && *p <= '9') p++;
         }
-        int is_long = 0;
-        if (*p == 'l') { is_long = 1; p++; if (*p == 'l') p++; }
-        else if (*p == 'z' || *p == 'h') { p++; if (*p == 'h') p++; }
-        (void)is_long;
+        int is_ll = 0;
+        if (*p == 'l') {
+            p++;
+            if (*p == 'l') { is_ll = 1; p++; }
+        } else if (*p == 'z' || *p == 'h') {
+            p++;
+            if (*p == 'h') p++;
+        }
 
         char spec = *p;
         if (!spec) break;
@@ -78,20 +100,27 @@ static int raw_vprintf(const char *fmt, va_list ap) {
             if (!s) s = "(null)";
             while (*s) EMIT_CH(*s++);
         } else if (spec == 'd' || spec == 'i') {
-            int32_t v = va_arg(ap, int32_t);
-            uint32_t uv;
-            if (v < 0) { EMIT_CH('-'); uv = (uint32_t)(-(int64_t)v); }
-            else { uv = (uint32_t)v; }
-            char tmp[16];
-            size_t n = fmt_uint(tmp, uv, 10, 0);
+            int64_t v = is_ll ? va_arg(ap, int64_t) : (int64_t)va_arg(ap, int32_t);
+            uint64_t uv;
+            if (v < 0) { EMIT_CH('-'); uv = (uint64_t)(-(v + 1)) + 1u; }
+            else { uv = (uint64_t)v; }
+            char tmp[24];
+            size_t n = is_ll ? fmt_uint64(tmp, uv, 10, 0) : fmt_uint(tmp, (uint32_t)uv, 10, 0);
             while ((int)n < width) { EMIT_CH(pad_zero ? '0' : ' '); width--; }
             for (size_t i = 0; i < n; i++) EMIT_CH(tmp[i]);
         } else if (spec == 'u' || spec == 'x' || spec == 'X' || spec == 'p') {
-            uint32_t v = (spec == 'p') ? (uint32_t)(uintptr_t)va_arg(ap, void *) : va_arg(ap, uint32_t);
-            if (spec == 'p') { EMIT_CH('0'); EMIT_CH('x'); }
+            uint64_t v;
+            if (spec == 'p') {
+                v = (uint64_t)(uintptr_t)va_arg(ap, void *);
+                EMIT_CH('0'); EMIT_CH('x');
+            } else if (is_ll) {
+                v = va_arg(ap, uint64_t);
+            } else {
+                v = (uint64_t)va_arg(ap, uint32_t);
+            }
             unsigned base = (spec == 'u') ? 10u : 16u;
-            char tmp[16];
-            size_t n = fmt_uint(tmp, v, base, spec == 'X');
+            char tmp[24];
+            size_t n = is_ll ? fmt_uint64(tmp, v, base, spec == 'X') : fmt_uint(tmp, (uint32_t)v, base, spec == 'X');
             while ((int)n < width) { EMIT_CH(pad_zero ? '0' : ' '); width--; }
             for (size_t i = 0; i < n; i++) EMIT_CH(tmp[i]);
         } else {
@@ -149,18 +178,13 @@ void __wrap_exit(int code) {
 
 /* __assert_func is provided by newlib. */
 
-/* Fallback _sbrk for any libc code that might touch it. */
-static uint8_t s_sbrk_pool[4096] __attribute__((aligned(16)));
-static size_t s_sbrk_off;
+/* Bare-metal builds use tinygogc and wifiarena rather than newlib _sbrk. */
 void *__wrap__sbrk(ptrdiff_t incr) {
-    if (incr < 0 || s_sbrk_off + (size_t)incr > sizeof(s_sbrk_pool)) {
-        return (void *)-1;
-    }
-    void *p = &s_sbrk_pool[s_sbrk_off];
-    s_sbrk_off += (size_t)incr;
-    return p;
+    (void)incr;
+    return (void *)-1;
 }
 void *__wrap__sbrk_r(void *reent, ptrdiff_t incr) {
     (void)reent;
-    return __wrap__sbrk(incr);
+    (void)incr;
+    return (void *)-1;
 }

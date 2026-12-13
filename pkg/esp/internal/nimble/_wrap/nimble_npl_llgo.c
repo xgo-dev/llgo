@@ -295,11 +295,18 @@ int ble_npl_callout_init(struct ble_npl_callout *co, struct ble_npl_eventq *evq,
     co->evq = evq;
     co->active = 0;
     co->expire_ticks = 0;
-    if (!co->registered) {
+    int found = 0;
+    for (struct ble_npl_callout *p = s_callouts; p; p = p->next) {
+        if (p == co) {
+            found = 1;
+            break;
+        }
+    }
+    if (!found) {
         co->next = s_callouts;
         s_callouts = co;
-        co->registered = 1;
     }
+    co->registered = 1;
     ble_npl_hw_exit_critical(ctx);
     return BLE_NPL_OK;
 }

@@ -14,6 +14,8 @@
 #include "esp_bt.h"
 #include "esp_bt_main.h"
 #include "private/esp_coexist_internal.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
 
 extern void llgo_bt_start_cpu1(void);
 extern coex_adapter_funcs_t g_coex_adapter_funcs;
@@ -22,14 +24,32 @@ extern const uint32_t llgo_bluedroid_cfg_hash;
 static int32_t s_bd_refcount;
 static uint8_t s_cpu1_started;
 static uint8_t s_coex_armed;
+static SemaphoreHandle_t s_bd_mu;
+
+static void bd_lock(void) {
+    if (s_bd_mu == NULL) {
+        s_bd_mu = xSemaphoreCreateMutex();
+    }
+    if (s_bd_mu != NULL) {
+        xSemaphoreTake(s_bd_mu, portMAX_DELAY);
+    }
+}
+
+static void bd_unlock(void) {
+    if (s_bd_mu != NULL) {
+        xSemaphoreGive(s_bd_mu);
+    }
+}
 
 void llgo_bluedroid_idle(void) {
     __asm__ volatile("wfi");
 }
 
 esp_err_t llgo_bluedroid_acquire(void) {
+    bd_lock();
     if (s_bd_refcount > 0) {
         s_bd_refcount++;
+        bd_unlock();
         return ESP_OK;
     }
 
@@ -55,6 +75,7 @@ esp_err_t llgo_bluedroid_acquire(void) {
     err = esp_bt_controller_init(&cfg);
     if (err != ESP_OK && err != ESP_ERR_INVALID_STATE) {
         printf("bluedroid: controller_init failed=%d\n", (int)err);
+        bd_unlock();
         return err;
     }
 
@@ -62,6 +83,7 @@ esp_err_t llgo_bluedroid_acquire(void) {
     if (err != ESP_OK && err != ESP_ERR_INVALID_STATE) {
         printf("bluedroid: controller_enable(BTDM) failed=%d\n", (int)err);
         esp_bt_controller_deinit();
+        bd_unlock();
         return err;
     }
 
@@ -70,6 +92,7 @@ esp_err_t llgo_bluedroid_acquire(void) {
         printf("bluedroid: esp_bluedroid_init failed=%d\n", (int)err);
         esp_bt_controller_disable();
         esp_bt_controller_deinit();
+        bd_unlock();
         return err;
     }
 
@@ -79,19 +102,24 @@ esp_err_t llgo_bluedroid_acquire(void) {
         esp_bluedroid_deinit();
         esp_bt_controller_disable();
         esp_bt_controller_deinit();
+        bd_unlock();
         return err;
     }
 
     s_bd_refcount = 1;
+    bd_unlock();
     return ESP_OK;
 }
 
 esp_err_t llgo_bluedroid_release(void) {
+    bd_lock();
     if (s_bd_refcount <= 0) {
+        bd_unlock();
         return ESP_OK;
     }
-    s_bd_refcount--;
-    if (s_bd_refcount > 0) {
+    if (s_bd_refcount > 1) {
+        s_bd_refcount--;
+        bd_unlock();
         return ESP_OK;
     }
     esp_err_t first = ESP_OK;
@@ -100,6 +128,8 @@ esp_err_t llgo_bluedroid_release(void) {
     if ((e = esp_bluedroid_deinit()) != ESP_OK && first == ESP_OK) first = e;
     if ((e = esp_bt_controller_disable()) != ESP_OK && first == ESP_OK) first = e;
     if ((e = esp_bt_controller_deinit()) != ESP_OK && first == ESP_OK) first = e;
+    s_bd_refcount = 0;
+    bd_unlock();
     return first;
 }
 

@@ -32,7 +32,7 @@ typedef struct intr_handle_data_t *intr_handle_t;
 #define ESP_INTR_FLAG_LEVEL3 (3 << 1)
 #define ESP_INTR_FLAG_IRAM   (1 << 8)
 int esp_intr_alloc(int source, int flags, intr_handler_t handler, void *arg, intr_handle_t *ret_handle);
-int esp_intr_free(intr_handle_t *handle);
+int esp_intr_free(intr_handle_t handle);
 
 /* esp_ipc.h - single-hart build: IPC calls run inline. */
 typedef void (*esp_ipc_func_t)(void *);

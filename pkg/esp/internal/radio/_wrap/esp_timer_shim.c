@@ -52,8 +52,10 @@ __attribute__((weak)) esp_err_t esp_timer_start_once(esp_timer_handle_t timer, u
     t->expiry_us = now + timeout_us;
     t->active = true;
     if (timeout_us == 0 && t->callback != NULL) {
-        t->callback(t->arg);
+        esp_timer_cb_t cb = t->callback;
+        void *arg = t->arg;
         t->active = false;
+        cb(arg);
     }
     return ESP_OK;
 }
@@ -127,29 +129,33 @@ int espradio_esp_timer_poll_due(int max_fire) {
         return 0;
     }
     int fired = 0;
-    uint64_t now = espradio_time_us_now();
-    for (struct esp_timer *t = s_timer_list; t != NULL && fired < max_fire; t = t->next) {
-        if ((!t->active) || (t->callback == NULL)) {
-            continue;
+    while (fired < max_fire) {
+        uint64_t now = espradio_time_us_now();
+        esp_timer_cb_t cb = NULL;
+        void *arg = NULL;
+        for (struct esp_timer *t = s_timer_list; t != NULL; t = t->next) {
+            if ((!t->active) || (t->callback == NULL) || (now < t->expiry_us)) {
+                continue;
+            }
+            uintptr_t cb_addr = (uintptr_t)t->callback;
+            if (cb_addr < 0x40000000u || cb_addr >= 0x42800000u) {
+                t->active = false;
+                continue;
+            }
+            cb = t->callback;
+            arg = t->arg;
+            if (t->periodic) {
+                t->expiry_us = now + t->period_us;
+            } else {
+                t->active = false;
+            }
+            break;
         }
-        if (now < t->expiry_us) {
-            continue;
+        if (cb == NULL) {
+            break;
         }
-        uintptr_t cb_addr = (uintptr_t)t->callback;
-        if (cb_addr < 0x40000000u || cb_addr >= 0x42800000u) {
-            printf("esp_timer: BAD callback=%p arg=%p — skipping\n",
-                   (void *)t->callback, t->arg);
-            t->active = false;
-            continue;
-        }
-        t->callback(t->arg);
+        cb(arg);
         fired++;
-        now = espradio_time_us_now();
-        if (t->periodic) {
-            t->expiry_us = now + t->period_us;
-        } else {
-            t->active = false;
-        }
     }
     return fired;
 }

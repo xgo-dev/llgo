@@ -5,6 +5,7 @@
 package lwip
 
 import (
+	"sync"
 	"sync/atomic"
 	"unsafe"
 
@@ -29,7 +30,10 @@ const LLGoFiles = "-I${LLGO_PKG_DIR}/_src/include " +
 	"_src/api/api_lib.c; _src/api/api_msg.c; _src/api/err.c; _src/api/if_api.c; " +
 	"_src/api/netbuf.c; _src/api/netdb.c; _src/api/netifapi.c; _src/api/sockets.c; _src/api/tcpip.c"
 
-var tcpipStarted atomic.Uint32
+var (
+	tcpipOnce    sync.Once
+	tcpipStarted atomic.Uint32
+)
 
 func init() {
 	radio.RegisterNetifHooks(StaLinkUp, StaLinkDown)
@@ -59,9 +63,10 @@ func cNetifStats(buf *byte, cap int32) int32
 
 // EnsureInit starts the lwIP tcpip thread once.
 func EnsureInit() {
-	if tcpipStarted.CompareAndSwap(0, 1) {
+	tcpipOnce.Do(func() {
 		cTcpipInit()
-	}
+		tcpipStarted.Store(1)
+	})
 }
 
 // StaLinkUp brings up the station netif and starts native lwIP DHCP.

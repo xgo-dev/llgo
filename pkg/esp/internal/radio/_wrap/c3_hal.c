@@ -155,7 +155,8 @@ int espradio_c3_wifi_get_rssi(int *out_rssi) {
 }
 
 void espradio_c3_flush_stdout(void) {
-    fflush(stdout);
+    /* Bare-metal stdout writes directly via _write(1, ...); avoid touching
+     * uninitialized newlib FILE* stdio state. */
 }
 
 /* Compact scan record returned to Go without C struct layout fragility. */

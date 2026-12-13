@@ -364,19 +364,16 @@ func mutexLock(h uintptr, tickMs uint32) bool {
 	if m == nil {
 		return false
 	}
-	self := curTaskValue()
+	self := gid()
+	if self == 0 {
+		self = curTaskValue()
+	}
 	if m.count > 0 && m.owner == self {
-		// Recursive re-entry by the owner never blocks. Identity 0 (a
-		// goroutine outside the task registry, e.g. Go main calling a GAP
-		// API) recurses like any other: ble_hs_lock nests inside itself.
+		// Recursive re-entry by the exact same goroutine never blocks.
 		m.count++
 		return true
 	}
 	if critDepth > 0 {
-		// Blocking inside a wifi_int_disable region would deadlock the
-		// scheduler (the lock holder can never be scheduled). Turn the
-		// "impossible" state into an observable failure, like espradio's
-		// safeGosched does for its yieldSuppressed counter.
 		cfatal("mutex_lock would block inside critical section")
 	}
 	if tickMs == 0 {
@@ -398,10 +395,11 @@ func mutexUnlock(h uintptr) bool {
 	if m == nil {
 		return false
 	}
-	if m.owner != curTaskValue() || m.count == 0 {
-		// Not the owner: FreeRTOS returns failure; never unlock someone
-		// else's mutex (the library has a 250 ms-starvation class of bug
-		// here per espradio, which we surface instead of papering over).
+	self := gid()
+	if self == 0 {
+		self = curTaskValue()
+	}
+	if m.owner != self || m.count == 0 {
 		return false
 	}
 	m.count--

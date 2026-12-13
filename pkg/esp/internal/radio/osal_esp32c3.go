@@ -411,7 +411,8 @@ func espradio_event_group_wait_bits(ptr unsafe.Pointer, bitsToWaitFor uint32, cl
 // ─── Semaphores ──────────────────────────────────────────────────────────────
 
 type semaphore struct {
-	count atomic.Uint32
+	count    atomic.Uint32
+	maxCount uint32
 }
 
 type threadSemSlot struct {
@@ -421,8 +422,8 @@ type threadSemSlot struct {
 }
 
 var (
-	semaphores      [48]semaphore
-	semaphoreInUse  [48]atomic.Uint32
+	semaphores      [64]semaphore
+	semaphoreInUse  [64]atomic.Uint32
 	threadSemMu     sync.Mutex
 	threadSemSlots  [16]threadSemSlot
 	wifiThreadSemFB semaphore
@@ -442,13 +443,20 @@ func semTryTake(sem *semaphore) bool {
 
 //export espradio_semphr_create
 func espradio_semphr_create(maxCount, initCount uint32) unsafe.Pointer {
+	if maxCount == 0 {
+		maxCount = 1
+	}
+	if initCount > maxCount {
+		initCount = maxCount
+	}
 	for i := range semaphores {
 		if semaphoreInUse[i].CompareAndSwap(0, 1) {
+			semaphores[i].maxCount = maxCount
 			semaphores[i].count.Store(initCount)
 			return unsafe.Pointer(&semaphores[i])
 		}
 	}
-	panic("espradio: too many semaphores")
+	return nil
 }
 
 //export espradio_semphr_take
@@ -483,9 +491,20 @@ func espradio_semphr_take(semphr unsafe.Pointer, blockTimeTick uint32) int32 {
 
 //export espradio_semphr_give
 func espradio_semphr_give(semphr unsafe.Pointer) int32 {
+	if semphr == nil {
+		return 0
+	}
 	sem := (*semaphore)(semphr)
-	sem.count.Add(1)
-	return 1
+	limit := sem.maxCount
+	for {
+		cur := sem.count.Load()
+		if limit > 0 && cur >= limit {
+			return 0
+		}
+		if sem.count.CompareAndSwap(cur, cur+1) {
+			return 1
+		}
+	}
 }
 
 //export espradio_semphr_delete

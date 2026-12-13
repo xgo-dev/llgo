@@ -1060,7 +1060,16 @@ func Ready() bool { return ready() == 1 }
 // works: it must run on a task other than the host task). A second call - or
 // any call outside a live stack - reports ESP_ERR_INVALID_STATE rather than
 // pretending there was something to stop.
-func Deinit() error { return espErr(deinitHost()) }
+func Deinit() error {
+	err := espErr(deinitHost())
+	if err == nil {
+		gsvcs = nil
+		gchrs = nil
+		committed = false
+		gattBusy = false
+	}
+	return err
+}
 
 // PrintVersion prints the C side's view (free heap and the adapter's own
 // address) to the console; the string never crosses into Go (integer-only
@@ -1804,7 +1813,11 @@ func CommitServices() error {
 	op := nextOp()
 	sub := Subscribe(EvServicesDone, EvError)
 	defer sub.Close()
-	if e := nimbleErr(gattsDeclare(&svcs[0], int32(len(svcs)), &chrs[0], int32(len(chrs)), uint32(op))); e != nil {
+	var chrPtr *gchrWire
+	if len(chrs) > 0 {
+		chrPtr = &chrs[0]
+	}
+	if e := nimbleErr(gattsDeclare(&svcs[0], int32(len(svcs)), chrPtr, int32(len(chrs)), uint32(op))); e != nil {
 		return e
 	}
 	ev, err := waitOp(sub, op)
@@ -2293,7 +2306,7 @@ func nimbleName(status int32) string {
 	if status >= 0x0200 { // HCI namespace: BLE_HS_ERR_HCI_BASE | HCI error code
 		switch status & 0xFF {
 		case 0x01:
-			return "HCI_UNKNOWN_CONN_ID"
+			return "HCI_UNKNOWN_HCI_CMD"
 		case 0x02:
 			return "HCI_UNKNOWN_CONN_ID"
 		case 0x03:

@@ -1,8 +1,7 @@
-//go:build llgo && baremetal
+//go:build llgo && baremetal && (esp32c3flash || esp32s31)
 
-// Bare-metal build: the same bodyless llgo_ble_* externs the llgo.idf build
-// binds (ble_idf.go), resolved by the bare-metal NimBLE glue linked into the
-// firmware alongside pkg/esp/internal/nimble.
+// Bare-metal build: llgo_ble_* C ABI resolved by either NimBLE (ESP32-C3)
+// or shared Bluedroid BTDM (ESP32-S31).
 package ble
 
 import _ "unsafe" // for go:linkname

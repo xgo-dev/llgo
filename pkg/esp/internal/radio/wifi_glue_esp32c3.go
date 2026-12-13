@@ -76,6 +76,7 @@ var (
 
 	apConfigured      atomic.Uint32
 	apRunning         atomic.Uint32
+	apSeq             atomic.Uint32
 	apLinkUpHook      func(mac [6]byte) int32
 	apLinkDownHook    func()
 	apLeaseLookupHook func(mac [6]byte) uint32
@@ -171,10 +172,12 @@ func onWifiEventGlue(eventID int32, data unsafe.Pointer) {
 		pushGlueEvent(evStaDisconnected, reason, 0)
 	case wifiEventAPStart:
 		apRunning.Store(1)
-		go bringUpAPNetif()
+		seq := apSeq.Add(1)
+		go bringUpAPNetif(seq)
 		pushGlueEvent(evAPStart, 0, 0)
 	case wifiEventAPStop:
 		apRunning.Store(0)
+		apSeq.Add(1)
 		if apLinkDownHook != nil {
 			go apLinkDownHook()
 		}
@@ -182,8 +185,7 @@ func onWifiEventGlue(eventID int32, data unsafe.Pointer) {
 	case wifiEventAPSTAConnected:
 		var mac [6]uint8
 		var aid uint16
-		var reason int32
-		cParseAPSTAEvent(data, &mac[0], &aid, &reason)
+		cParseAPSTAEvent(data, &mac[0], &aid, nil)
 		pushGlueEventFull(evAPStaConnected, 0, 0, mac, aid)
 	case wifiEventAPSTADisconn:
 		var mac [6]uint8
@@ -194,12 +196,12 @@ func onWifiEventGlue(eventID int32, data unsafe.Pointer) {
 	}
 }
 
-func bringUpAPNetif() {
-	if apLinkUpHook == nil {
+func bringUpAPNetif(seq uint32) {
+	if apLinkUpHook == nil || apSeq.Load() != seq || apRunning.Load() == 0 {
 		return
 	}
 	var mac [6]byte
-	if cNetifGetAPMAC(&mac[0]) == 0 {
+	if cNetifGetAPMAC(&mac[0]) == 0 && apSeq.Load() == seq {
 		_ = apLinkUpHook(mac)
 	}
 }
@@ -267,9 +269,11 @@ func llgo_wifi_start() int32 {
 //export llgo_wifi_stop
 func llgo_wifi_stop() int32 {
 	linkSeq.Add(1)
-	if staIP.Swap(0) != 0 && netifLinkDownHook != nil {
+	staIP.Store(0)
+	if netifLinkDownHook != nil {
 		netifLinkDownHook()
 	}
+	apSeq.Add(1)
 	if apRunning.Swap(0) != 0 && apLinkDownHook != nil {
 		apLinkDownHook()
 	}

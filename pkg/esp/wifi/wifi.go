@@ -535,8 +535,18 @@ func Scan(opts ScanOptions) ([]ScanResult, error) {
 	if err := ScanStart(false); err != nil {
 		return nil, err
 	}
-	if ev, err := sub.Next(timeoutMs); err != nil || ev.Kind != EvScanDone {
-		return nil, esperr.Wrap("wifi: scan", ErrTimeout) // no SCAN_DONE within the bound
+	for {
+		ev, err := sub.Next(timeoutMs)
+		if err != nil {
+			return nil, esperr.Wrap("wifi: scan", ErrTimeout)
+		}
+		if ev.Kind == EvOverflow {
+			continue
+		}
+		if ev.Kind == EvScanDone {
+			break
+		}
+		return nil, esperr.Wrap("wifi: scan", ErrTimeout)
 	}
 	return ScanFetch(max)
 }

@@ -70,7 +70,8 @@ static uint8_t dhcps_alloc_octet(const uint8_t mac[6]) {
     return 2;
 }
 
-static void dhcps_release_mac(const uint8_t mac[6]) {
+void llgo_dhcps_release_mac(const uint8_t mac[6]) {
+    if (mac == NULL) return;
     for (int i = 0; i < DHCPS_MAX_LEASES; i++) {
         if (s_leases[i].used && memcmp(s_leases[i].mac, mac, 6) == 0) {
             s_leases[i].used = 0;
@@ -92,42 +93,45 @@ static void dhcps_recv(void *arg, struct udp_pcb *pcb, struct pbuf *p,
                        const ip_addr_t *addr, u16_t port)
 {
     (void)arg; (void)addr; (void)port;
-    static uint8_t req[384];
-    static uint8_t rep[300];
+    static uint8_t pkt[576];
 
     if (p == NULL) return;
     if (p->tot_len < 240) {
         pbuf_free(p);
         return;
     }
-    u16_t copy_len = p->tot_len < sizeof(req) ? p->tot_len : (u16_t)sizeof(req);
-    pbuf_copy_partial(p, req, copy_len, 0);
+    u16_t copy_len = p->tot_len < sizeof(pkt) ? p->tot_len : (u16_t)sizeof(pkt);
+    pbuf_copy_partial(p, pkt, copy_len, 0);
     pbuf_free(p);
 
-    if (req[0] != DHCP_OP_REQUEST) return;
+    if (pkt[0] != DHCP_OP_REQUEST) return;
     /* Verify DHCP magic cookie 99.130.83.99 at offset 236. */
-    if (req[236] != 99 || req[237] != 130 || req[238] != 83 || req[239] != 99) return;
+    if (pkt[236] != 99 || pkt[237] != 130 || pkt[238] != 83 || pkt[239] != 99) return;
 
     /* Find option 53 (DHCP Message Type). */
     uint8_t msg_type = 0;
     u16_t off = 240;
     while (off < copy_len) {
-        uint8_t code = req[off++];
+        uint8_t code = pkt[off++];
         if (code == DHCP_OPT_END) break;
         if (code == 0) continue;
         if (off >= copy_len) break;
-        uint8_t olen = req[off++];
+        uint8_t olen = pkt[off++];
         if (off + olen > copy_len) break;
         if (code == DHCP_OPT_MSG_TYPE && olen >= 1) {
-            msg_type = req[off];
+            msg_type = pkt[off];
             break;
         }
         off = (u16_t)(off + olen);
     }
 
-    const uint8_t *chaddr = &req[28];
+    uint8_t xid[4], flags[2], chaddr[16];
+    memcpy(xid, &pkt[4], 4);
+    memcpy(flags, &pkt[10], 2);
+    memcpy(chaddr, &pkt[28], 16);
+
     if (msg_type == DHCP_MSG_RELEASE) {
-        dhcps_release_mac(chaddr);
+        llgo_dhcps_release_mac(chaddr);
         return;
     }
     if (msg_type != DHCP_MSG_DISCOVER && msg_type != DHCP_MSG_REQUEST) {
@@ -138,45 +142,45 @@ static void dhcps_recv(void *arg, struct udp_pcb *pcb, struct pbuf *p,
     uint32_t yiaddr = ap_ip_be(octet);
     uint32_t srv_ip = ap_ip_be(1);
 
-    memset(rep, 0, sizeof(rep));
-    rep[0] = DHCP_OP_REPLY;
-    rep[1] = 1; /* HTYPE Ethernet */
-    rep[2] = 6; /* HLEN */
-    memcpy(&rep[4], &req[4], 4);   /* XID */
-    memcpy(&rep[10], &req[10], 2); /* FLAGS */
-    memcpy(&rep[16], &yiaddr, 4);  /* YIADDR */
-    memcpy(&rep[20], &srv_ip, 4);  /* SIADDR */
-    memcpy(&rep[28], chaddr, 16);  /* CHADDR */
-    rep[236] = 99; rep[237] = 130; rep[238] = 83; rep[239] = 99;
+    memset(pkt, 0, 300);
+    pkt[0] = DHCP_OP_REPLY;
+    pkt[1] = 1; /* HTYPE Ethernet */
+    pkt[2] = 6; /* HLEN */
+    memcpy(&pkt[4], xid, 4);       /* XID */
+    memcpy(&pkt[10], flags, 2);    /* FLAGS */
+    memcpy(&pkt[16], &yiaddr, 4);  /* YIADDR */
+    memcpy(&pkt[20], &srv_ip, 4);  /* SIADDR */
+    memcpy(&pkt[28], chaddr, 16);  /* CHADDR */
+    pkt[236] = 99; pkt[237] = 130; pkt[238] = 83; pkt[239] = 99;
 
     int o = 240;
     /* Option 53: Message Type */
-    rep[o++] = DHCP_OPT_MSG_TYPE; rep[o++] = 1;
-    rep[o++] = (msg_type == DHCP_MSG_DISCOVER) ? DHCP_MSG_OFFER : DHCP_MSG_ACK;
+    pkt[o++] = DHCP_OPT_MSG_TYPE; pkt[o++] = 1;
+    pkt[o++] = (msg_type == DHCP_MSG_DISCOVER) ? DHCP_MSG_OFFER : DHCP_MSG_ACK;
     /* Option 54: Server Identifier */
-    rep[o++] = DHCP_OPT_SERVER_ID; rep[o++] = 4;
-    memcpy(&rep[o], &srv_ip, 4); o += 4;
+    pkt[o++] = DHCP_OPT_SERVER_ID; pkt[o++] = 4;
+    memcpy(&pkt[o], &srv_ip, 4); o += 4;
     /* Option 51: IP Address Lease Time */
-    rep[o++] = DHCP_OPT_LEASE_TIME; rep[o++] = 4;
-    rep[o++] = (uint8_t)(DHCPS_LEASE_SEC >> 24);
-    rep[o++] = (uint8_t)(DHCPS_LEASE_SEC >> 16);
-    rep[o++] = (uint8_t)(DHCPS_LEASE_SEC >> 8);
-    rep[o++] = (uint8_t)(DHCPS_LEASE_SEC & 0xFF);
+    pkt[o++] = DHCP_OPT_LEASE_TIME; pkt[o++] = 4;
+    pkt[o++] = (uint8_t)(DHCPS_LEASE_SEC >> 24);
+    pkt[o++] = (uint8_t)(DHCPS_LEASE_SEC >> 16);
+    pkt[o++] = (uint8_t)(DHCPS_LEASE_SEC >> 8);
+    pkt[o++] = (uint8_t)(DHCPS_LEASE_SEC & 0xFF);
     /* Option 1: Subnet Mask 255.255.255.0 */
-    rep[o++] = DHCP_OPT_SUBNET; rep[o++] = 4;
-    rep[o++] = 255; rep[o++] = 255; rep[o++] = 255; rep[o++] = 0;
+    pkt[o++] = DHCP_OPT_SUBNET; pkt[o++] = 4;
+    pkt[o++] = 255; pkt[o++] = 255; pkt[o++] = 255; pkt[o++] = 0;
     /* Option 3: Router 192.168.4.1 */
-    rep[o++] = DHCP_OPT_ROUTER; rep[o++] = 4;
-    memcpy(&rep[o], &srv_ip, 4); o += 4;
+    pkt[o++] = DHCP_OPT_ROUTER; pkt[o++] = 4;
+    memcpy(&pkt[o], &srv_ip, 4); o += 4;
     /* Option 6: DNS 192.168.4.1 */
-    rep[o++] = DHCP_OPT_DNS; rep[o++] = 4;
-    memcpy(&rep[o], &srv_ip, 4); o += 4;
+    pkt[o++] = DHCP_OPT_DNS; pkt[o++] = 4;
+    memcpy(&pkt[o], &srv_ip, 4); o += 4;
     /* End */
-    rep[o++] = DHCP_OPT_END;
+    pkt[o++] = DHCP_OPT_END;
 
     struct pbuf *out = pbuf_alloc(PBUF_TRANSPORT, (u16_t)o, PBUF_RAM);
     if (out == NULL) return;
-    pbuf_take(out, rep, (u16_t)o);
+    pbuf_take(out, pkt, (u16_t)o);
     ip_addr_t bcast = IPADDR4_INIT(0xFFFFFFFFu);
     if (s_ap_if != NULL) {
         udp_sendto_if(pcb, out, &bcast, DHCPS_CLIENT_PORT, s_ap_if);
@@ -201,6 +205,9 @@ void llgo_dhcps_start(struct netif *ap_netif) {
         return;
     }
     ip_set_option(s_pcb, SOF_BROADCAST);
+    if (ap_netif != NULL) {
+        udp_bind_netif(s_pcb, ap_netif);
+    }
     if (udp_bind(s_pcb, IP_ADDR_ANY, DHCPS_SERVER_PORT) != ERR_OK) {
         udp_remove(s_pcb);
         s_pcb = NULL;

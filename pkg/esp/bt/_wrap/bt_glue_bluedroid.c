@@ -174,8 +174,12 @@ void ctrl_push(int32_t kind, int32_t status, uint32_t handle,
 /* data_push parks one received SPP record in strict FIFO ring order. */
 static void data_push(uint32_t handle, int len, const uint8_t *data)
 {
+    if (len <= 0 || data == NULL) {
+        return;
+    }
     if (len > SPP_DATA_CAP) {
         len = SPP_DATA_CAP;
+        s_data_drop++;
     }
     uint32_t head = s_data_head;
     uint32_t next = (head + 1) % SPP_DATA_SLOTS;
@@ -260,7 +264,9 @@ static void gap_cb(esp_bt_gap_cb_event_t event, esp_bt_gap_cb_param_t *param)
 {
     switch (event) {
     case ESP_BT_GAP_ACL_CONN_CMPL_STAT_EVT:
-        s_acl_links++;
+        if (param->acl_conn_cmpl_stat.stat == ESP_BT_STATUS_SUCCESS) {
+            s_acl_links++;
+        }
         break;
     case ESP_BT_GAP_ACL_DISCONN_CMPL_STAT_EVT:
         if (s_acl_links > 0) {
@@ -302,6 +308,7 @@ static volatile int32_t s_spp_up; /* the SPP profile came up (SPPListen) */
 static int32_t bt_teardown(void)
 {
     esp_err_t err = ESP_OK, first = ESP_OK;
+    s_ready = 0;
     if (s_stage >= BT_STAGE_HOST_INIT) {
         if (s_spp_up) {
             esp_spp_deinit(); /* posts to BTC; the handshake serializes it */

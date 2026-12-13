@@ -73,6 +73,9 @@ int32_t llgo_net_poll(int32_t fd, int32_t want_write, int32_t timeout_ms,
                       int32_t *out_ready)
 {
     *out_ready = 0;
+    if (fd < 0 || fd >= FD_SETSIZE) {
+        return EBADF;
+    }
     if (timeout_ms <= 0) {
         timeout_ms = 1; /* net.go always passes a positive quantum */
     }
@@ -80,17 +83,20 @@ int32_t llgo_net_poll(int32_t fd, int32_t want_write, int32_t timeout_ms,
     FD_ZERO(&rs);
     FD_ZERO(&ws);
     FD_ZERO(&es);
-    FD_SET(fd, &rs);
     FD_SET(fd, &es);
+    fd_set *rp = NULL;
     fd_set *wp = NULL;
     if (want_write) {
         FD_SET(fd, &ws);
         wp = &ws;
+    } else {
+        FD_SET(fd, &rs);
+        rp = &rs;
     }
     struct timeval tv;
     tv.tv_sec = timeout_ms / 1000;
     tv.tv_usec = (timeout_ms % 1000) * 1000;
-    int r = lwip_select(fd + 1, &rs, wp, &es, &tv);
+    int r = lwip_select(fd + 1, rp, wp, &es, &tv);
     if (r < 0) {
         return errno;
     }
@@ -324,9 +330,13 @@ int32_t llgo_net_resolve(const uint8_t *host, int32_t host_len,
     char name[256];
     memcpy(name, host, (size_t)host_len);
     name[host_len] = '\0';
-    struct hostent *h = lwip_gethostbyname(name);
-    if (h == NULL || h->h_addrtype != AF_INET || h->h_addr_list[0] == NULL) {
-        return h_errno != 0 ? h_errno : HOST_NOT_FOUND;
+    struct hostent ret;
+    struct hostent *h = NULL;
+    char buf[128];
+    int herr = 0;
+    if (lwip_gethostbyname_r(name, &ret, buf, sizeof(buf), &h, &herr) != 0 ||
+        h == NULL || h->h_addrtype != AF_INET || h->h_addr_list[0] == NULL) {
+        return herr != 0 ? herr : HOST_NOT_FOUND;
     }
     /* h_addr_list[0] is the network-order address word net.go stores. */
     memcpy(out_ip, h->h_addr_list[0], 4);

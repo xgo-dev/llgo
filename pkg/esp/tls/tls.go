@@ -762,20 +762,26 @@ func (c *TLSConn) Write(p []byte) (int, error) {
 	if len(p) == 0 {
 		return 0, nil
 	}
-	for {
+	total := 0
+	for total < len(p) {
 		var n int32
-		e := tlsWrite(c.h, &p[0], int32(len(p)), &n)
+		e := tlsWrite(c.h, &p[total], int32(len(p)-total), &n)
 		if e == 0 {
-			return int(n), nil // the whole buffer, or nothing on the error paths below
+			if n <= 0 {
+				return total, esperr.Wrap("tls: write", ErrWouldBlock)
+			}
+			total += int(n)
+			continue
 		}
 		if e == mbErrWantRead || e == mbErrWantWrite {
 			if pe := c.pace(e == mbErrWantWrite); pe != 0 {
-				return 0, errOf(pe) // nothing accepted: caller retries all of p
+				return total, errOf(pe)
 			}
 			continue
 		}
-		return 0, errOf(e)
+		return total, errOf(e)
 	}
+	return total, nil
 }
 
 // Close ends the session: it tries to send the TLS close notification

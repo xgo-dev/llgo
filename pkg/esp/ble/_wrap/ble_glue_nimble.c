@@ -1594,9 +1594,9 @@ int32_t llgo_ble_deinit(void)
         return ESP_ERR_INVALID_STATE;
     }
     s_inited = 0;
-    /* The peripheral half's in-flight state: an advertising operation or a
-     * service registration that never completed has no stack left to complete
-     * on, the connections are gone, and a fresh Init must not inherit them. */
+    s_synced = 0;
+    s_disc_op = 0;
+    s_conn_op = 0;
     s_adv_op = 0;
     s_adv_running = 0;
     s_gatts_op = 0;
@@ -1608,23 +1608,10 @@ int32_t llgo_ble_deinit(void)
     for (int i = 0; i < BW_PCONN_MAX; i++) {
         s_pconns[i].used = 0;
     }
-    /* nimble_port_stop posts the stop event and waits for the host task to
-     * service it; it must run on a task other than the host task (the Go
-     * task), which is why the shutdown is a documented blocking call. */
     int rc = nimble_port_stop();
-    /* Return the command event's BTDM OSAL pool element. NimBLE's npl is
-     * implemented over the BTDM OSAL on this chip (nimble_npl_os.h:
-     * struct ble_npl_event wraps struct btdm_osal_event), so
-     * ble_npl_event_init() takes one element of s_btdm_osal_ev_pool and keeps
-     * it until ble_npl_event_deinit(). Left out, the controller's own deinit
-     * asserts that the pool is empty (btdm_osal_elem_mempool_deinit), which is
-     * an abort in the middle of esp_bt_controller_disable(). The host task has
-     * stopped by now, so the event cannot be queued any more. */
     ble_npl_event_deinit(&s_cmd_ev);
-    if (rc != 0) {
-        return rc;
-    }
-    return nimble_port_deinit();
+    esp_err_t drc = nimble_port_deinit();
+    return rc != 0 ? rc : drc;
 }
 
 int32_t llgo_ble_ready(void)

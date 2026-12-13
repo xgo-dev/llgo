@@ -1113,19 +1113,20 @@ static void bw_gatts_respond_read(esp_gatt_if_t gatts_if, uint16_t conn_id,
                                     &s_read_rsp);
         return;
     }
+    memset(&s_read_rsp, 0, sizeof s_read_rsp);
+    s_read_rsp.attr_value.handle = handle;
     BW_CTRL_LOCK();
     uint16_t len = s_gchrs[idx].value_len;
-    BW_CTRL_UNLOCK();
     if (offset > len) {
+        BW_CTRL_UNLOCK();
         esp_ble_gatts_send_response(gatts_if, conn_id, trans_id,
                                     ESP_GATT_INVALID_OFFSET, NULL);
         return;
     }
-    memset(&s_read_rsp, 0, sizeof s_read_rsp);
-    s_read_rsp.attr_value.handle = handle;
-    BW_CTRL_LOCK();
     s_read_rsp.attr_value.len = len - offset;
-    memcpy(s_read_rsp.attr_value.value, s_gchrs[idx].value + offset, len - offset);
+    if (len > offset) {
+        memcpy(s_read_rsp.attr_value.value, s_gchrs[idx].value + offset, len - offset);
+    }
     BW_CTRL_UNLOCK();
     esp_ble_gatts_send_response(gatts_if, conn_id, trans_id, ESP_GATT_OK, &s_read_rsp);
 }
@@ -2093,18 +2094,24 @@ int32_t llgo_ble_deinit(void)
     }
     s_inited = 0;
     s_synced = 0;
-    /* The teardown order is the bring-up's mirror, each step synchronous: the
-     * host stack stops answering callbacks before the controller under it
-     * goes away. (Bluedroid's documented constraint: a disable/deinit stack
-     * cannot re-enable in place - a fresh init/enable cycle is required,
-     * which is what a second Init runs.) */
-    esp_timer_stop(s_conn_timer);
-    esp_timer_delete(s_conn_timer);
+    if (s_conn_timer != NULL) {
+        esp_timer_stop(s_conn_timer);
+        esp_timer_delete(s_conn_timer);
+        s_conn_timer = NULL;
+    }
+    if (s_gattc_reg && s_gattc_if != 0) {
+        (void)esp_ble_gattc_app_unregister(s_gattc_if);
+    }
+    if (s_gatts_reg && s_gatts_if != 0) {
+        (void)esp_ble_gatts_app_unregister(s_gatts_if);
+    }
+    s_gattc_reg = 0;
+    s_gatts_reg = 0;
+    s_gatts_fail = 0;
+    s_gattc_if = 0;
+    s_gatts_if = 0;
     s_conn_op = 0;
     s_disc_op = 0;
-    /* The peripheral half's in-flight state: an advertising operation or a
-     * service registration that never completed has no stack left to complete
-     * on, the connections are gone, and a fresh Init must not inherit them. */
     s_adv_op = 0;
     s_adv_running = 0;
     s_gatts_op = 0;

@@ -401,21 +401,6 @@ void llgo_osal_call_void_ptrptr(void (*fn)(void *), void *arg) {
     llgo_osal_schm_rec_pub(4, (uint32_t)(uintptr_t)fn,
                            (uint32_t)(uintptr_t)arg,
                            llgo_osal_cur_task_id());
-    /* The chm op watchdog is the timer that keeps refiring while the
-     * connect scan stalls. Dump the whole chm op block plus scanflags
-     * on every fire so the op lifecycle is visible. */
-    uint32_t g_chmp = *(uint32_t *)0x2f07ff88;
-    if (g_chmp) {
-        uint8_t *p = (uint8_t *)g_chmp;
-        static char hb[130];
-        int n = snprintf(hb, sizeof hb, "wifi-raw: chmdump fn=%p sf=%08x",
-                         fn, *(uint32_t *)0x2f005138);
-        for (int i = 0; i < 0x30; i++) {
-            n += snprintf(hb + n, sizeof hb - n, " %02x", p[i]);
-        }
-        hb[n++] = '\n';
-        write(1, hb, (size_t)n);
-    }
     fn(arg);
 }
 

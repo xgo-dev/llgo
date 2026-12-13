@@ -26,7 +26,7 @@ extern void llgo_dhcps_start(struct netif *ap_netif);
 extern void llgo_dhcps_stop(void);
 
 #define TX_FRAME_MAX  1600
-#define TX_RING_SLOTS 4
+#define TX_RING_SLOTS 1
 
 static struct netif s_sta_netif;
 static int s_netif_added;
@@ -139,7 +139,6 @@ llgo_lwip_sta_link_up(const uint8_t *mac)
   if (mac != NULL) {
     memcpy(s_mac, mac, 6);
   }
-  espradio_netif_set_rx_hook(lwip_rx_hook);
   if (!s_netif_added) {
     err = netifapi_netif_add(&s_sta_netif, IP4_ADDR_ANY4, IP4_ADDR_ANY4,
                              IP4_ADDR_ANY4, NULL, sta_if_init, tcpip_input);
@@ -153,8 +152,14 @@ llgo_lwip_sta_link_up(const uint8_t *mac)
   netifapi_netif_set_default(&s_sta_netif);
   netifapi_netif_set_link_up(&s_sta_netif);
   netifapi_netif_set_up(&s_sta_netif);
+  espradio_netif_set_rx_hook(lwip_rx_hook);
   err = netifapi_dhcp_start(&s_sta_netif);
   return (int32_t)err;
+}
+
+static void dns_clear_cb(void *arg) {
+  (void)arg;
+  dns_setserver(0, IP_ADDR_ANY);
 }
 
 void
@@ -165,6 +170,7 @@ llgo_lwip_sta_link_down(void)
     netifapi_dhcp_stop(&s_sta_netif);
     netifapi_netif_set_link_down(&s_sta_netif);
     netifapi_netif_set_addr(&s_sta_netif, IP4_ADDR_ANY4, IP4_ADDR_ANY4, IP4_ADDR_ANY4);
+    tcpip_callback(dns_clear_cb, NULL);
   }
   s_last_ip = 0;
 }
@@ -249,7 +255,6 @@ llgo_lwip_ap_link_up(const uint8_t *mac)
   if (mac != NULL) {
     memcpy(s_ap_mac, mac, 6);
   }
-  espradio_netif_set_ap_rx_hook(lwip_ap_rx_hook);
   if (!s_ap_netif_added) {
     err = netifapi_netif_add(&s_ap_netif, &ip, &mask, &gw, NULL, ap_if_init, tcpip_input);
     if (err != ERR_OK) {
@@ -265,6 +270,7 @@ llgo_lwip_ap_link_up(const uint8_t *mac)
   }
   netifapi_netif_set_link_up(&s_ap_netif);
   netifapi_netif_set_up(&s_ap_netif);
+  espradio_netif_set_ap_rx_hook(lwip_ap_rx_hook);
   tcpip_callback(dhcps_start_cb, &s_ap_netif);
   return 0;
 }
@@ -276,6 +282,7 @@ llgo_lwip_ap_link_down(void)
   tcpip_callback(dhcps_stop_cb, NULL);
   if (s_ap_netif_added) {
     netifapi_netif_set_link_down(&s_ap_netif);
+    netifapi_netif_set_down(&s_ap_netif);
   }
 }
 

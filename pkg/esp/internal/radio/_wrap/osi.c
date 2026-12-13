@@ -372,7 +372,9 @@ int32_t espradio_queue_recv(void *queue, void *item, uint32_t block_time_tick) {
         queue_unlock(q);
 
         if (block_time_tick == 0) {
-            espradio_task_yield_go(); /* yield on failed non-blocking recv (prevents BT task starvation) */
+            if (!espradio_in_hw_isr()) {
+                espradio_task_yield_go(); /* yield on failed non-blocking recv (prevents BT task starvation) */
+            }
             return 0;
         }
         if (!forever && espradio_time_us_now() >= deadline) return 0;
@@ -413,7 +415,19 @@ void espradio_queue_delete_internal(void *queue) {
 }
 int32_t espradio_queue_recv_from_isr(void *queue, void *item, void *hptw) {
     (void)hptw;
-    return espradio_queue_recv(queue, item, 0);
+    espradio_queue_t *q = queue_resolve(queue);
+    if (!q || !item) return 0;
+    queue_lock(q);
+    if (q->count != 0) {
+        memcpy(item, q->storage + ((size_t)q->read * q->item_size), q->item_size);
+        q->read++;
+        if (q->read == q->len) q->read = 0;
+        q->count--;
+        queue_unlock(q);
+        return 1;
+    }
+    queue_unlock(q);
+    return 0;
 }
 
 /* Event group functions — implemented in Go (radio.go), declared here

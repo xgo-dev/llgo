@@ -627,9 +627,17 @@ func SPPListen(opts SPPOptions) error {
 	if err := errOf(sppInit()); err != nil {
 		return err
 	}
-	ev, err := nextBounded(sub, SPPWaitMs)
-	if err != nil {
-		return err
+	var ev Event
+	var err error
+	for {
+		ev, err = nextBounded(sub, SPPWaitMs)
+		if err != nil {
+			return err
+		}
+		if ev.Kind == int32(EvOverflow) {
+			continue
+		}
+		break
 	}
 	if ev.Kind != int32(EvSPPInit) {
 		return esperr.Wrap("bt: listen", errOf(0x103)) // ESP_ERR_INVALID_STATE: unexpected event shape
@@ -640,9 +648,15 @@ func SPPListen(opts SPPOptions) error {
 	if err := errOf(sppStartSrv(int32(scn), &nameBuf[0], int32(n))); err != nil {
 		return err
 	}
-	ev, err = nextBounded(sub, SPPWaitMs)
-	if err != nil {
-		return err
+	for {
+		ev, err = nextBounded(sub, SPPWaitMs)
+		if err != nil {
+			return err
+		}
+		if ev.Kind == int32(EvOverflow) {
+			continue
+		}
+		break
 	}
 	if ev.Kind != int32(EvSPPListen) {
 		return esperr.Wrap("bt: listen", errOf(0x103)) // ESP_ERR_INVALID_STATE: unexpected event shape
@@ -668,11 +682,21 @@ func SPPAccept(timeoutMs int32) (*SPPConn, error) {
 	}
 	acceptBusy = true
 	sub := Subscribe(EvSPPConnOpen)
-	ev, err := nextBounded(sub, timeoutMs)
+	var ev Event
+	var err error
+	for {
+		ev, err = nextBounded(sub, timeoutMs)
+		if err != nil || ev.Kind != int32(EvOverflow) {
+			break
+		}
+	}
 	sub.Close() // the open event is consumed; keep the fan-out list lean
 	acceptBusy = false
 	if err != nil {
 		return nil, err
+	}
+	if ev.Kind != int32(EvSPPConnOpen) {
+		return nil, esperr.Wrap("bt: accept", errOf(0x103))
 	}
 	c := &SPPConn{
 		handle:   ev.Handle,
@@ -786,8 +810,15 @@ func (c *SPPConn) Read(buf []byte, timeoutMs int32) (int, error) {
 			return 0, esperr.ErrClosed
 		}
 		if !c.remote {
-			if ev, ok := c.closeSub.pop(); ok {
-				c.remote = ev.Aux != 0
+			for {
+				ev, ok := c.closeSub.pop()
+				if !ok {
+					break
+				}
+				if ev.Kind == int32(EvSPPConnClose) && ev.Handle == c.handle {
+					c.remote = ev.Aux != 0
+					break
+				}
 			}
 		}
 		if c.remote { // peer closed: drain-first already done above
@@ -852,7 +883,7 @@ func (c *SPPConn) Write(data []byte, timeoutMs int32) (int, error) {
 // retry).
 func (c *SPPConn) waitCong(cong *Subscription, deadline int32) bool {
 	for {
-		if ev, ok := cong.pop(); ok && ev.Kind == int32(EvSPPCong) {
+		if ev, ok := cong.pop(); ok && ev.Kind == int32(EvSPPCong) && ev.Handle == c.handle && ev.Aux == 0 {
 			return true
 		}
 		if int32(nowMs())-deadline >= 0 {
@@ -870,45 +901,43 @@ func (c *SPPConn) waitCong(cong *Subscription, deadline int32) bool {
 // ring fills). Afterwards every method reports esperr.ErrClosed. Closing an
 // already-closed - or remotely closed, whose handle is already gone -
 // connection reports esperr.ErrClosed too.
+func (c *SPPConn) closeCleanup() {
+	removeConn(c)
+	if c.closeSub != nil {
+		c.closeSub.Close()
+		c.closeSub = nil
+	}
+}
+
 func (c *SPPConn) Close() error {
 	if c.closed {
-		// Also removes a conn that another path (a failed Read, Deinit's
-		// sweep) already closed; removeConn is a no-op when absent.
-		removeConn(c)
+		c.closeCleanup()
 		return esperr.Wrap("bt: close", esperr.ErrClosed)
 	}
 	if c.remote {
-		// The peer's close already tore the RFCOMM link down and Read (or
-		// the close-event stream) consumed its CLOSE record; a disconnect
-		// call would just park this goroutine waiting for a confirmation
-		// that never comes.
 		c.closed = true
-		removeConn(c)
+		c.closeCleanup()
 		c.drain()
 		return esperr.Wrap("bt: close", esperr.ErrClosed)
 	}
 	if err := errOf(sppDisconnect(c.handle)); err != nil {
 		c.closed = true
-		removeConn(c)
+		c.closeCleanup()
 		return err
 	}
 	c.closed = true
 	deadline := int32(nowMs()) + CloseWaitMs
 	for {
 		if ev, ok := c.closeSub.pop(); ok {
-			if ev.Aux == 0 { // local-initiated close confirmed
-				removeConn(c)
-				c.drain()
-				return nil
+			if ev.Kind != int32(EvSPPConnClose) || ev.Handle != c.handle {
+				continue
 			}
-			// The peer closed at the same moment; the disconnect call
-			// already reported success, so treat this as the answer.
-			removeConn(c)
+			c.closeCleanup()
 			c.drain()
 			return nil
 		}
 		if int32(nowMs())-deadline >= 0 {
-			removeConn(c)
+			c.closeCleanup()
 			c.drain()
 			return ErrTimeout
 		}

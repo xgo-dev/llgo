@@ -114,6 +114,7 @@ int llgo_bt_intr_alloc(int src, int flags, bt_intr_fn fn, void *arg, void **hand
 int llgo_bt_intr_free(void *handle) {
     uintptr_t line = (uintptr_t)handle;
     if (line >= BT_INTR_LINE_FIRST && line <= BT_INTR_LINE_LAST) {
+        llgo_osal_ints_off(1u << line);
         btdm_line_used[line] = 0;
     }
     return 0;
@@ -123,7 +124,7 @@ int llgo_bt_intr_free(void *handle) {
 int esp_intr_alloc(int source, int flags, intr_handler_t handler, void *arg, intr_handle_t *ret_handle) {
     return llgo_bt_intr_alloc(source, flags, (bt_intr_fn)handler, arg, (void **)ret_handle);
 }
-int esp_intr_free(intr_handle_t *handle) { return llgo_bt_intr_free((void *)handle); }
+int esp_intr_free(intr_handle_t handle) { return llgo_bt_intr_free((void *)handle); }
 
 /* ==========================================================================
  * esp_read_mac / entropy
@@ -169,8 +170,11 @@ int esp_read_mac(uint8_t *mac, unsigned int type) {
     }
     if (type == ESP_MAC_BT) {
         /* universal MAC +2, matching the IDF efuse derivation for BT */
-        for (int i = 5; i >= 0; i--) {
-            if (++mac[i]) break;
+        unsigned int carry = 2u;
+        for (int i = 5; i >= 0 && carry > 0u; i--) {
+            unsigned int sum = (unsigned int)mac[i] + carry;
+            mac[i] = (uint8_t)sum;
+            carry = sum >> 8;
         }
     }
     return 0;

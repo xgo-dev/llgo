@@ -543,11 +543,13 @@ func parseResponse(resp []byte, keyB64 string) error {
 	// prefix (HTTP/1.0 and every other version is rejected below), one
 	// space, then the 3-digit code.
 	if len(line) < 12 || !prefixBytes(line, "HTTP/1.") || line[7] != '1' ||
-		line[8] != ' ' || line[9] != '1' || line[10] != '0' || line[11] != '1' {
+		line[8] != ' ' || line[9] != '1' || line[10] != '0' || line[11] != '1' ||
+		(len(line) > 12 && line[12] != ' ') {
 		return ErrNotWS
 	}
 
 	upgrade, connection, accept := false, false, false
+	seenUpgrade, seenConnection, seenAccept := false, false, false
 	pos := lineEnd + 2
 	for pos < int32(len(resp)) {
 		if pos+1 < int32(len(resp)) && resp[pos] == '\r' && resp[pos+1] == '\n' {
@@ -573,19 +575,22 @@ func parseResponse(resp []byte, keyB64 string) error {
 		value := trimOWS(line[colon+1:])
 		switch {
 		case eqFoldASCII(name, "upgrade"):
-			if upgrade {
+			if seenUpgrade {
 				return ErrHandshake
 			}
+			seenUpgrade = true
 			upgrade = hasTokenFold(value, "websocket")
 		case eqFoldASCII(name, "connection"):
-			if connection {
+			if seenConnection {
 				return ErrHandshake
 			}
+			seenConnection = true
 			connection = hasTokenFold(value, "upgrade")
 		case eqFoldASCII(name, "sec-websocket-accept"):
-			if accept {
+			if seenAccept {
 				return ErrHandshake
 			}
+			seenAccept = true
 			accept = bytesEqual(value, []byte(AcceptKey([]byte(keyB64))))
 		}
 	}
@@ -744,7 +749,7 @@ func (w *WSConn) ReadMessage(p []byte) (int, error) {
 			case OpPing, OpPong, OpClose:
 				// control: payload staged into w.ctrl below
 			default:
-				return 0, ErrProtocol // reserved opcode (0x3-0x7, 0xB-0xF)
+				return 0, w.fatal(ErrProtocol) // reserved opcode (0x3-0x7, 0xB-0xF)
 			}
 		}
 		if w.fgot == w.flen { // this frame's payload is complete
@@ -785,7 +790,7 @@ func (w *WSConn) ReadMessage(p []byte) (int, error) {
 			continue
 		}
 		if rerr == nil || rerr == ErrEOF {
-			return 0, ErrConnDead // transport closed mid-frame
+			return 0, w.fatal(ErrConnDead) // transport closed mid-frame
 		}
 		return 0, rerr // would-block / timeout / transport error, progress kept
 	}
@@ -1040,6 +1045,9 @@ func (w *WSConn) Close(code uint16) error {
 		_, re := w.ReadMessage(nil)
 		if re == ErrPeerClosed {
 			return nil
+		}
+		if re == ErrTooBig {
+			continue
 		}
 		if re != nil {
 			report = re

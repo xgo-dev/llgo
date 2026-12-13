@@ -1,9 +1,6 @@
-//go:build !llgo || !baremetal
+//go:build !(llgo && baremetal && (esp32c3flash || esp32s31))
 
-// Host build (go build / go vet / gopls): the C glue only exists in the
-// ESP-IDF link environment, so every binding reports the family's unsupported
-// sentinel. Nothing here talks to hardware; vTaskDelay sleeps so a host-side
-// caller of the API (a test, a smoke program) idles instead of spinning.
+// Host and unsupported-target stubs: every binding reports ErrUnsupported.
 package ble
 
 import (
