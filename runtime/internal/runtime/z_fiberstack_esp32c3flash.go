@@ -1,10 +1,9 @@
-//go:build llgo && baremetal && tinygo.riscv32 && esp32c3flash
+//go:build llgo && baremetal && tinygo.riscv32 && !nogc && esp32c3flash
 
 package runtime
 
 import (
 	"unsafe"
-	_ "unsafe"
 
 	c "github.com/xgo-dev/llgo/runtime/internal/clite"
 )

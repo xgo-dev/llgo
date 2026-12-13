@@ -41,6 +41,10 @@ func init() {
 	// once a later 400-byte write flushed the buffer). Unbuffered is what
 	// a serial console means; the cost is at most one extra memcpy per
 	// write.
-	Setbuf(Stdout, nil)
-	Setbuf(Stderr, nil)
+	if Stdout != nil {
+		Setbuf(Stdout, nil)
+	}
+	if Stderr != nil && Stderr != Stdout {
+		Setbuf(Stderr, nil)
+	}
 }

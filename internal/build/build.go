@@ -828,12 +828,14 @@ func buildInvocation(inv Invocation, plan *initialBuildPlan) (result []Package, 
 		return nil, err
 	}
 	if len(driverPatchFiles) != 0 {
-		if conf.SourceOverlay == nil {
-			conf.SourceOverlay = make(map[string]SourceOverlayFile, len(driverPatchFiles))
+		merged := make(map[string]SourceOverlayFile, len(conf.SourceOverlay)+len(driverPatchFiles))
+		for name, file := range conf.SourceOverlay {
+			merged[name] = file
 		}
 		for name, file := range driverPatchFiles {
-			conf.SourceOverlay[name] = file
+			merged[name] = file
 		}
+		conf.SourceOverlay = merged
 	}
 	overlayFile, err := prepareSourceOverlay(conf)
 	if err != nil {

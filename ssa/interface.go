@@ -181,12 +181,6 @@ func (p Package) cacheStaticItab(key staticItabKey, itab Expr) {
 // and to reflection. The two pointer-receiver guards above are ssa-only: the
 // dynamic side folds them into DirectIfaceData's non-pointer rule.
 func (b Builder) itabFunEntry(concrete types.Type, m *types.Selection, ifn, tfn llvm.Value) llvm.Value {
-	declaredRecv := m.Obj().(*types.Func).Type().(*types.Signature).Recv()
-	if _, ok := types.Unalias(declaredRecv.Type()).(*types.Pointer); ok {
-		// Pointer-receiver methods take the raw pointer as their first
-		// argument; the method itself already matches the call site.
-		return ifn
-	}
 	if _, ok := types.Unalias(m.Recv().Underlying()).(*types.Pointer); ok {
 		// Selected from a pointer method set: the entry is the deref wrapper,
 		// whose nil check stays live because the data word may box a nil

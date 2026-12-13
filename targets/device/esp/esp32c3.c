@@ -655,39 +655,10 @@ __attribute__((naked, aligned(4))) static void esp_trap_handler(void) {
         : "i"(ESP_SEMIHOST_SLII_HIGH), "i"(ESP_USB_SJ_BASE), "i"(ESP_TRAP_DRAIN_SPIN));
 }
 
-// ============================================================================
-// Cycle counter health probe
-// ============================================================================
-// The runtime cycle source feeds the monotonic clock, time.Sleep deadlines
-// and GC pacing. This core has no base cycle CSR - the counter is the
-// performance-counter CSR 0x7e2 (z_clock_files_fiber_c3.go) and a base
-// `csrr cycle` is an illegal instruction (measured: mtval carried the csrrs
-// encoding). Nor does it implement mcountinhibit, so *writing* 0x320 traps
-// too: a frozen counter needs a different time base, not a CSR poke. This
-// probe only says so out loud instead of letting time.Sleep spin forever.
-static void esp_probe_cycle_count(void) {
-  // Through the runtime clock symbol, not the CSR directly: a target with a
-  // different counter overrides the weak definition (the esp32c3-flash
-  // target reads the SYSTIMER), and an unimplemented CSR would trap here
-  // before the override could help.
-  extern unsigned int llgoRiscv32Cycle(void);
-  uint32_t t0, t1;
-  t0 = llgoRiscv32Cycle();
-  for (volatile int i = 0; i < 64; i++) {
-  }
-  t1 = llgoRiscv32Cycle();
-  if (t1 == t0) {
-    static const char msg[] =
-        "[c] warning: cycle counter is frozen; time.Sleep cannot advance\n";
-    _write(2, msg, sizeof msg - 1);
-  }
-}
-
 // Boot hook: disarm the ROM-armed watchdogs and install the exit trap.
 // crt0 runs .init_array constructors before main, so this happens before
 // any Go code - the earliest hook the device C file can install.
 __attribute__((constructor)) static void esp_boot_early(void) {
-    esp_probe_cycle_count();
     esp_disable_hp_wdt();
     uint32_t prev;
     __asm__ volatile("csrr %0, mtvec" : "=r"(prev));

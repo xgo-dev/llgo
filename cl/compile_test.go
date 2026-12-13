@@ -153,6 +153,7 @@ var embedTargetConfigs = []embedTargetConfig{
 
 				"./_testrt/reflectclosureenv", // baseline embedded runtime cannot build this reflect path
 				"./_testrt/ptrtothislazy",     // baseline embedded runtime cannot build this reflect path
+				"./_testrt/fpuyield",          // xtensa keeps the pthread scheduler: no fiber yield
 			},
 			"./_testdata": {
 				"./_testdata/debug", // llgo panic: unsatisfied import internal/runtime/sys
@@ -213,6 +214,20 @@ var embedTargetConfigs = []embedTargetConfig{
 				// xtensa keeps the pthread scheduler: no fiber swap guard runs here.
 				"./_testgo/stacksafe",
 				"./_testgo/stackover",
+				// Multi-goroutine / sync / heavy stdlib suites added for RV32 targets.
+				"./_testgo/gotask",
+				"./_testgo/panictask",
+				"./_testgo/pipeline",
+				"./_testgo/syncmutex",
+				"./_testgo/syncrwcond",
+				"./_testgo/synconce",
+				"./_testgo/syncpoolret",
+				"./_testgo/syncgcfight",
+				"./_testgo/mutexstarve",
+				"./_testgo/syncpkg",
+				"./_testgo/osfile",
+				"./_testgo/fmtall",
+				"./_testgo/jsonpkg",
 			},
 			"./_testlibc": {
 				"./_testlibc/atomic",  // output mismatch: baremetal newlib nano printf has no %lld support
@@ -233,6 +248,7 @@ var embedTargetConfigs = []embedTargetConfig{
 
 				"./_testrt/reflectclosureenv", // baseline embedded runtime cannot build this reflect path
 				"./_testrt/ptrtothislazy",     // baseline embedded runtime cannot build this reflect path
+				"./_testrt/fpuyield",          // xtensa keeps the pthread scheduler: no fiber yield
 			},
 			"./_testdata": {
 				"./_testdata/cpkgimp", // unexpected output

@@ -4,7 +4,6 @@ package runtime
 
 import (
 	"unsafe"
-	_ "unsafe"
 
 	"github.com/xgo-dev/llgo/runtime/internal/runtime/tinygogc"
 )

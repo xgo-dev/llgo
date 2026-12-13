@@ -171,7 +171,9 @@ func baremetalTimerNextWhen(when, period, now int64) int64 {
 // flight must read an immutable snapshot instead of shared state. goexit
 // frees the snapshot through releaseStartArg once the callback returned.
 type baremetalTimerFire struct {
-	t     *BaremetalTimer
+	f     func(any, uintptr, int64)
+	arg   any
+	seq   uintptr
 	delta int64 // how far past the deadline the delivery happened
 }
 
@@ -181,54 +183,62 @@ type baremetalTimerFire struct {
 // intended send time.
 func baremetalTimerRun(arg unsafe.Pointer) unsafe.Pointer {
 	fire := (*baremetalTimerFire)(arg)
-	fire.t.f(fire.t.arg, fire.t.seq, fire.delta)
+	fire.f(fire.arg, fire.seq, fire.delta)
 	return nil
 }
 
 // baremetalWakeTimers unlinks and dispatches every timer due under one
-// clock snapshot, reporting whether any fired. Like baremetalWakeSleepers
-// it scans the whole list: dispatch allocates and spawns goroutines, and
-// the allocator's collection advances the wrap extension mid-pass, so a
-// node further down the list can cross its deadline while the pass is
-// running and must leave on the next pass rather than trust pairwise
-// deadline spread. Dispatch runs newprocBackend from the scheduler context,
-// where no user goroutine can be running — single-hart cooperation keeps
-// every list mutation exclusive — and the spawned G carries no creator
-// (callergp nil): a timer is global state, not owned by whichever G
-// happened to register it, so it inherits no bubble and no parent id.
-// A nil list answers without touching the CSR, so targets whose clock never
-// runs (the gated stubs never register anything) schedule normally.
+// clock snapshot, reporting whether any fired. Unlinking completes in a
+// dedicated first pass before any periodic timer is reinserted or any
+// goroutine is spawned, so reinserting a periodic timer cannot corrupt the
+// traversal cursor or drop adjacent due timers.
 func baremetalWakeTimers() bool {
 	if baremetalTimers == nil {
 		return false
 	}
 	now := BaremetalNanoTime()
-	woken := false
 	var prev *BaremetalTimer
+	var dueHead, dueTail *BaremetalTimer
 	for t := baremetalTimers; t != nil; {
 		next := t.next
 		if t.when <= now {
-			delta := now - t.when
 			if prev == nil {
 				baremetalTimers = next
 			} else {
 				prev.next = next
 			}
 			t.next = nil
-			if t.period > 0 {
-				// Refire from the original schedule, one period past now:
-				// the reinserted deadline is strictly greater than this
-				// pass's snapshot, so the scan below never sees it again.
-				t.when = baremetalTimerNextWhen(t.when, t.period, now)
-				baremetalInsertTimer(t)
+			if dueTail == nil {
+				dueHead = t
+				dueTail = t
+			} else {
+				dueTail.next = t
+				dueTail = t
 			}
-			fire := &baremetalTimerFire{t: t, delta: delta}
-			newprocBackend(baremetalTimerRun, unsafe.Pointer(fire), goroutineStackSize, nil)
-			woken = true
 		} else {
 			prev = t
 		}
 		t = next
 	}
-	return woken
+	if dueHead == nil {
+		return false
+	}
+	for t := dueHead; t != nil; {
+		next := t.next
+		t.next = nil
+		fire := &baremetalTimerFire{
+			f:     t.f,
+			arg:   t.arg,
+			seq:   t.seq,
+			delta: now - t.when,
+		}
+		if t.period > 0 {
+			// Refire from the original schedule, one period past now.
+			t.when = baremetalTimerNextWhen(t.when, t.period, now)
+			baremetalInsertTimer(t)
+		}
+		newprocBackend(baremetalTimerRun, unsafe.Pointer(fire), goroutineStackSize, nil)
+		t = next
+	}
+	return true
 }

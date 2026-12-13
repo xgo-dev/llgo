@@ -95,7 +95,7 @@ const (
 	lwipENOTCONN     = 128
 
 	lwipPollQuantumMs = 20
-	lwipMaxFDs        = 32
+	lwipMaxFDs        = 64
 )
 
 type lwipFDState struct {
@@ -170,11 +170,11 @@ func lwipPollOnce(sfd int32, wantWrite int32, dl time.Time) (bool, error) {
 		if rem <= 0 {
 			return false, os.ErrDeadlineExceeded
 		}
-		if ms := int32(rem / time.Millisecond); ms < q {
-			if ms < 1 {
-				ms = 1
+		if ms64 := rem / time.Millisecond; ms64 < int64(q) {
+			if ms64 < 1 {
+				ms64 = 1
 			}
-			q = ms
+			q = int32(ms64)
 		}
 	}
 	var ready int32
@@ -499,6 +499,9 @@ func (fd *netFD) Write(p []byte) (int, error) {
 			total += int(n)
 			if fd.sotype == syscall.SOCK_DGRAM {
 				return total, nil
+			}
+			if n == 0 {
+				runtime.Gosched()
 			}
 			continue
 		}

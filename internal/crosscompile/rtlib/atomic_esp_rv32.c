@@ -233,5 +233,8 @@ __attribute__((weak)) _Bool atomic_test_and_set_c(void *ptr, int model)
 
 __attribute__((weak)) _Bool atomic_is_lock_free_c(size_t size, const void *ptr)
 {
+    if (size != 1 && size != 2 && size != 4) {
+        return 0;
+    }
     return ((uintptr_t)ptr & (size - 1)) == 0;
 }

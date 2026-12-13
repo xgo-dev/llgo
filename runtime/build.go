@@ -143,7 +143,7 @@ var sourcePatchAsmPkgs = map[string]map[string]struct{}{
 	"crypto/internal/boring/sig":     {"*": {}},
 	"crypto/internal/fips140/aes":    {"amd64": {}, "386": {}, "arm64": {}, "arm": {}, "ppc64": {}, "ppc64le": {}, "riscv64": {}},
 	"internal/bytealg":               {"arm": {}},
-	"internal/chacha8rand":           {"*": {}},
+	"internal/chacha8rand":           {"arm": {}},
 	"internal/runtime/atomic":        {"arm": {}},
 	"internal/runtime/syscall/linux": {"arm": {}},
 	"runtime/internal/atomic":        {"arm": {}},

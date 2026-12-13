@@ -37,9 +37,13 @@ func pthreadMutexUnlock(m *Mutex) c.Int {
 }
 
 func (o *Once) Do(f OnceFunc) c.Int {
+	if o.unused[0] == 2 {
+		return 0
+	}
 	if o.unused[0] == 0 {
 		o.unused[0] = 1
 		f()
+		o.unused[0] = 2
 	}
 	return 0
 }

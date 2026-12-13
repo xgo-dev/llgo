@@ -2,6 +2,8 @@
 
 package sysrand
 
+//llgo:skip read
+
 import (
 	"errors"
 	_ "unsafe"
@@ -13,9 +15,9 @@ import (
 // urandom fallback crashes with a load fault on targets without a console
 // file layer). Declaring read here drops the stdlib declaration through the
 // source-patch skip rule and routes the entropy request to the runtime
-// instead: llgo.idf targets bridge to the ESP-IDF hardware TRNG, every
-// other baremetal target fails honestly rather than pretending the bytes
-// are random. Hosted targets never match this file's build constraint and
+// instead: targets with hardware TRNG support bridge to runtime.llgoEntropyFill,
+// while every other baremetal target fails honestly rather than pretending the
+// bytes are random. Hosted targets never match this file's build constraint and
 // keep the stdlib implementations untouched.
 
 //go:linkname llgoEntropyFill runtime.llgoEntropyFill

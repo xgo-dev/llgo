@@ -544,6 +544,9 @@ func mergeS31XIPFlash(t *testing.T, bootloader, parttable, appImg, imgPath strin
 	} {
 		data, err := os.ReadFile(place.src)
 		if err != nil {
+			if os.IsNotExist(err) && place.off != s31XIPAppOff {
+				t.Skipf("missing S31 XIP image component %s (see cl/testdata/s31-xip/README.md)", place.src)
+			}
 			t.Fatalf("read %s: %v", place.src, err)
 		}
 		if place.off+len(data) > len(flash) {

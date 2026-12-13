@@ -152,7 +152,7 @@ void llgoEarlyFaultReport(void *cap); // exported by earlypanic_baremetal.go
  * install therefore points mtvec at a 32-entry jump table, every entry
  * entering the same common handler, so every cause lands on real code. The
  * table is 128 bytes so the whole cause range stays inside it. */
-__attribute__((naked, used, aligned(128), section(".text.llgo_early_trap_table")))
+__attribute__((naked, used, aligned(256), section(".text.llgo_early_trap_table")))
 static void llgo_early_trap_vectors(void) {
     __asm__ volatile(
         /* 32 four-byte jumps: vectored dispatch lands on base + 4*cause, so
@@ -215,6 +215,7 @@ __attribute__((naked, used)) static void llgo_early_trap_common(void) {
         "mv a0, sp\n"
         "addi a0, a0, " llgoStr(TRAP_FRAME_CAP_OFF) "\n"
         "call llgoEarlyFaultReport\n"
+        "lui t0, %hi(llgo_early_reporting)\n"
         "sw zero, %lo(llgo_early_reporting)(t0)\n"
         /* A reported exception is fatal: exit through the same semihosting
          * sequence the runtime's exit uses. Emulators intercept it and
@@ -271,6 +272,6 @@ void llgo_early_trap_install(void) {
     llgo_early_prev_mtvec = prev;
     __asm__ volatile("csrw mtvec, %0"
                      :
-                     : "r"((uint32_t)(intptr_t)&llgo_early_trap_vectors));
+                     : "r"(((uint32_t)(intptr_t)&llgo_early_trap_vectors) | 1u));
     llgo_early_reporting = 0;
 }

@@ -19,7 +19,7 @@ func assertBranchyShape(t *testing.T, prog Program, fn Function, callee string, 
 	t.Helper()
 	entry := fnImpl.EntryBasicBlock()
 	branch := entry.LastInstruction()
-	if branch.InstructionOpcode() != llvm.Br || branch.SuccessorsCount() != 2 {
+	if branch.InstructionOpcode() != llvm.CondBr || branch.SuccessorsCount() != 2 {
 		t.Fatalf("%s check must branch before calling runtime:\n%s", callee, fnImpl.String())
 	}
 	for inst := entry.FirstInstruction(); !inst.IsNil(); inst = llvm.NextInstruction(inst) {
@@ -45,7 +45,7 @@ func assertBranchyShape(t *testing.T, prog Program, fn Function, callee string, 
 		if next.InstructionOpcode() != llvm.Ret {
 			t.Fatalf("native %s failure must retain a separate formal return:\n%s", callee, fnImpl.String())
 		}
-	} else if next.InstructionOpcode() != llvm.Br || next.SuccessorsCount() != 1 || next.Successor(0) != failure {
+	} else if next.InstructionOpcode() != llvm.UncondBr || next.SuccessorsCount() != 1 || next.Successor(0) != failure {
 		t.Fatalf("non-native %s failure must not rejoin the success path:\n%s", callee, fnImpl.String())
 	}
 	return branch.Successor(1)

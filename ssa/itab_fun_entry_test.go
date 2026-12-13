@@ -132,7 +132,7 @@ func TestItabFunEntryDataWord(t *testing.T) {
 		}
 	}
 	branch := entry.LastInstruction()
-	if branch.InstructionOpcode() != llvm.Br || branch.SuccessorsCount() != 2 {
+	if branch.InstructionOpcode() != llvm.CondBr || branch.SuccessorsCount() != 2 {
 		t.Fatalf("nil interface guard must branch on the hot path:\n%s", fn.impl.String())
 	}
 	cond := branch.Operand(0)
