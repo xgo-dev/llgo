@@ -1,4 +1,4 @@
-//go:build !windows && !darwin && !wasm && !baremetal && !nogc
+//go:build !windows && !darwin && !wasm && !baremetal && !nogc && (!hybridgc || !linux || !(amd64 || arm64))
 
 package sync
 

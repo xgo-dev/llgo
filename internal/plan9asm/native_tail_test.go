@@ -105,6 +105,28 @@ func TestNativeTailTransferBDWGC(t *testing.T) {
 	}
 }
 
+func TestNativeTailTransferHybridGC(t *testing.T) {
+	pkg := mustTestPackage(t, "example.com/tail", "package tail\nfunc Enter(target *byte, context uintptr)\nvar entryAddr uintptr\n")
+	source := nativeTailFixture + "DATA ·entryAddr(SB)/8, $·Enter(SB)\nGLOBL ·entryAddr(SB), NOPTR, $8\n"
+	for _, goos := range []string{"darwin", "linux"} {
+		t.Run(goos, func(t *testing.T) {
+			tr, err := TranslateSourceModuleForPkgWithOptions(pkg, "tail_arm64.s", []byte(source), goos, "arm64", TranslateOptions{NativeHybridGC: true})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer tr.Module.Dispose()
+			if err := llvm.VerifyModule(tr.Module, llvm.ReturnStatusAction); err != nil {
+				t.Fatal(err)
+			}
+			entry := tr.Module.NamedFunction("example.com/tail.Enter")
+			if ir := entry.String(); !strings.Contains(ir, "@llgo_hgc_do_blocking") || strings.Contains(ir, "asm sideeffect") {
+				t.Fatalf("public entry bypasses hybridgc collector transition:\n%s", ir)
+			}
+			emitNativeTailObject(t, tr.Module)
+		})
+	}
+}
+
 func TestNativeTailTransferPreprocessedFlags(t *testing.T) {
 	pkg := mustTestPackage(t, "example.com/tail", "package tail\nfunc Enter(target, context uintptr)\n")
 	for _, goos := range []string{"darwin", "linux"} {
@@ -139,7 +161,7 @@ func TestNativeTailTransferBDWGCArgumentAttributes(t *testing.T) {
 	native := tr.Module.NamedFunction("example.com/tail.Enter")
 	kind := llvm.AttributeKindID("nonnull")
 	native.AddAttributeAtIndex(1, tr.Module.Context().CreateEnumAttribute(kind, 0))
-	wrapNativeTailBDWGC(tr.Module, native)
+	wrapNativeTailBlocking(tr.Module, native, "GC_do_blocking")
 	entry := tr.Module.NamedFunction("example.com/tail.Enter")
 	if entry.GetEnumAttributeAtIndex(1, kind).IsNil() {
 		t.Fatal("public collector wrapper dropped its argument guarantee")
@@ -358,11 +380,11 @@ func TestNativeTailInternalGuards(t *testing.T) {
 	{
 		mod := ctx.NewModule("lower_guards")
 		defer mod.Dispose()
-		if err := lowerNativeTailTransfers(mod, []byte("TEXT ·Enter(SB), NOSPLIT, $bad\n"), nil, resolve, "linux", "arm64", false, nil); err == nil {
+		if err := lowerNativeTailTransfers(mod, []byte("TEXT ·Enter(SB), NOSPLIT, $bad\n"), nil, resolve, "linux", "arm64", "", nil); err == nil {
 			t.Fatal("expected parse error from lowerNativeTailTransfers")
 		}
 		llvm.AddFunction(mod, sig.Name, llvm.FunctionType(ctx.VoidType(), nil, false))
-		if err := lowerNativeTailTransfers(mod, []byte(nativeTailFixture), map[string]asm.FuncSig{}, resolve, "linux", "arm64", false, sigsMap); err == nil {
+		if err := lowerNativeTailTransfers(mod, []byte(nativeTailFixture), map[string]asm.FuncSig{}, resolve, "linux", "arm64", "", sigsMap); err == nil {
 			t.Fatal("expected missing Go declaration error")
 		}
 		if err := replaceNativeTailEntry(mod, sig, "linux", "ret\n"); err == nil {

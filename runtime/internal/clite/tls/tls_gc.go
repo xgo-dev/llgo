@@ -1,4 +1,4 @@
-//go:build llgo && !baremetal && !wasm && !nogc
+//go:build llgo && !baremetal && !wasm && !nogc && (!hybridgc || !(darwin || linux) || !(amd64 || arm64))
 
 /*
  * Copyright (c) 2025 The XGo Authors (xgo.dev). All rights reserved.

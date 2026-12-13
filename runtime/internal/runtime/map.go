@@ -1537,7 +1537,11 @@ func mapclone2(t *maptype, src *hmap) *hmap {
 		dst.count = src.count
 		// Bucket descriptors can omit struct fields. Clone the existing key
 		// and element slots together with the bucket's bookkeeping.
-		c.Memmove(dst.buckets, src.buckets, t.Bucket.Size_)
+		if t.Bucket.Pointers() {
+			memmoveWithBarrier(dst.buckets, src.buckets, t.Bucket.Size_)
+		} else {
+			c.Memmove(dst.buckets, src.buckets, t.Bucket.Size_)
+		}
 		return dst
 	}
 

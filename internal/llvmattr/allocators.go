@@ -22,9 +22,21 @@ const runtimePrefix = env.LLGoRuntimePkg + "/internal/runtime."
 var allocatorKinds = map[string]uint64{
 	runtimePrefix + "AllocU":       allocKindAlloc | allocKindUninitialized,
 	runtimePrefix + "AllocZ":       allocKindAlloc | allocKindZeroed,
+	runtimePrefix + "AllocTypedZ":  allocKindAlloc | allocKindZeroed,
+	runtimePrefix + "AllocBitmapZ": allocKindAlloc | allocKindZeroed,
 	runtimePrefix + "AllocAtomicU": allocKindAlloc | allocKindUninitialized,
 	runtimePrefix + "AllocAtomicZ": allocKindAlloc | allocKindZeroed,
 	runtimePrefix + "AllocRoot":    0,
+}
+
+var allocatorArity = map[string]int{
+	runtimePrefix + "AllocU":       1,
+	runtimePrefix + "AllocZ":       1,
+	runtimePrefix + "AllocTypedZ":  2,
+	runtimePrefix + "AllocBitmapZ": 3,
+	runtimePrefix + "AllocAtomicU": 1,
+	runtimePrefix + "AllocAtomicZ": 1,
+	runtimePrefix + "AllocRoot":    1,
 }
 
 // ApplyAllocatorFunction is shared by SSA declarations and late ABI lowering.
@@ -49,10 +61,15 @@ func ApplyAllocatorFunction(ctx llvm.Context, fn llvm.Value) {
 // stack storage, so they keep
 // their heap allocations as well.
 func ApplyAllocatorCall(ctx llvm.Context, call, callee llvm.Value, args []llvm.Value, gcRoots bool) {
-	if gcRoots || len(args) != 1 || callee.IsAFunction().IsNil() {
+	if gcRoots || callee.IsAFunction().IsNil() {
 		return
 	}
-	kind := allocatorKinds[callee.Name()]
+	name := callee.Name()
+	wantArity, ok := allocatorArity[name]
+	if !ok || len(args) != wantArity {
+		return
+	}
+	kind := allocatorKinds[name]
 	if kind == 0 {
 		return
 	}

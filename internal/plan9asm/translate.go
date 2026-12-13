@@ -33,8 +33,10 @@ type ModuleTranslation struct {
 }
 
 type TranslateOptions struct {
-	// NativeBDWGC keeps foreign stack switches outside BDWGC's active scan.
+	// NativeBDWGC and NativeHybridGC protect foreign stack switches by saving
+	// the managed stack for the selected collector.
 	NativeBDWGC    bool
+	NativeHybridGC bool
 	AnnotateSource bool
 	GOROOT         string
 	Overlay        map[string][]byte
@@ -246,7 +248,13 @@ func TranslateSourceModuleForPkgWithOptions(pkg *packages.Package, sfile string,
 		tr.Module.Dispose()
 		return nil, err
 	}
-	if err := lowerNativeTailTransfers(tr.Module, src, tr.Signatures, resolve, goos, goarch, opt.NativeBDWGC, physicalTails); err != nil {
+	blockingSym := ""
+	if opt.NativeHybridGC {
+		blockingSym = "llgo_hgc_do_blocking"
+	} else if opt.NativeBDWGC {
+		blockingSym = "GC_do_blocking"
+	}
+	if err := lowerNativeTailTransfers(tr.Module, src, tr.Signatures, resolve, goos, goarch, blockingSym, physicalTails); err != nil {
 		tr.Module.Dispose()
 		return nil, err
 	}

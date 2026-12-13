@@ -113,8 +113,7 @@ const (
 )
 
 func memclrHasPointers(ptr unsafe.Pointer, n uintptr) {
-	// LLGo's collectors do not require a deletion barrier.
-	MemclrNoHeapPointers(ptr, n)
+	memclrHasPointersImpl(ptr, n)
 }
 
 // MemclrNoHeapPointers clears memory for maps and the standard runtime's

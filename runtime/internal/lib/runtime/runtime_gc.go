@@ -1,4 +1,4 @@
-//go:build !nogc && !baremetal && !wasm
+//go:build !nogc && !baremetal && !wasm && (!hybridgc || !(darwin || linux) || !(amd64 || arm64))
 
 package runtime
 
@@ -63,6 +63,9 @@ func collectAndEnqueueFinalizers() {
 	// finalize-on-demand. Go finalizers are enqueued for the finalizer worker;
 	// foreign C finalizers may execute here or inside GC_gcollect and reenter GC.
 	bdwgc.InvokeFinalizers()
+	// Scrub object pointers left in dead stack frames or volatile registers by
+	// BDWGC finalizer callbacks before the next GC descends over them.
+	llruntime.ScrubStack()
 	// Let mutators run before another stop-the-world cycle, including the
 	// second collection in the same batch.
 	llruntime.Gosched()

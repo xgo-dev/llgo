@@ -108,7 +108,12 @@ func SliceAppendAligned(src Slice, data unsafe.Pointer, num, etSize, etAlign int
 		return src
 	}
 	// An in-capacity append may take its arguments from the same backing array.
-	c.Memmove(c.Advance(src.data, oldLen*etSize), data, uintptr(num*etSize))
+	dst := c.Advance(src.data, oldLen*etSize)
+	if hasPointers {
+		memmoveWithBarrier(dst, data, uintptr(num*etSize))
+	} else {
+		c.Memmove(dst, data, uintptr(num*etSize))
+	}
 	return src
 }
 
@@ -172,7 +177,11 @@ func GrowSliceAligned(src Slice, num, etSize, etAlign int, hasPointers bool) Sli
 			c.Memset(unsafe.Add(p, copied), 0, mem-copied)
 		}
 		if oldLen != 0 {
-			c.Memcpy(p, src.data, uintptr(oldLen*etSize))
+			if hasPointers {
+				copyToFresh(p, src.data, uintptr(oldLen*etSize))
+			} else {
+				c.Memcpy(p, src.data, uintptr(oldLen*etSize))
+			}
 		}
 		src.data = p
 		src.cap = newCap
@@ -239,6 +248,19 @@ func SliceCopy(dst Slice, data unsafe.Pointer, num int, etSize int) int {
 	}
 	if n > 0 {
 		c.Memmove(dst.data, data, uintptr(n*etSize))
+	}
+	return n
+}
+
+// SliceCopyPtr copies pointer-bearing slice elements with a pre-write bulk barrier.
+func SliceCopyPtr(dst Slice, data unsafe.Pointer, num int, etSize int) int {
+	n := dst.len
+	if n > num {
+		n = num
+	}
+	if n > 0 {
+		size := uintptr(n * etSize)
+		memmoveWithBarrier(dst.data, data, size)
 	}
 	return n
 }
@@ -318,7 +340,12 @@ func panicgrowslicelen() {
 }
 
 func SliceClear(t *abi.SliceType, s Slice) {
-	c.Memset(s.data, 0, uintptr(s.len)*t.Elem.Size())
+	size := uintptr(s.len) * t.Elem.Size()
+	if t.Elem.Pointers() {
+		writeTyped(t.Elem, s.data, nil, size)
+	} else {
+		c.Memset(s.data, 0, size)
+	}
 }
 
 func unsafeslice(et *abi.Type, ptr unsafe.Pointer, len int) {

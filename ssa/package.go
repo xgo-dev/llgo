@@ -257,6 +257,7 @@ type aProgram struct {
 	logicalGoroutineLocal bool
 	threadLocalGCRoots    bool
 	enableSafepoints      bool
+	enableWriteBarrier    bool
 	disableBoundsChecks   bool
 	pthreadStackSize      uint64
 	enableLTOPluginMarker bool
@@ -404,6 +405,7 @@ func (p Program) NewBackendProgram() Program {
 	backend.logicalGoroutineLocal = p.logicalGoroutineLocal
 	backend.threadLocalGCRoots = p.threadLocalGCRoots
 	backend.enableSafepoints = p.enableSafepoints
+	backend.enableWriteBarrier = p.enableWriteBarrier
 	backend.disableBoundsChecks = p.disableBoundsChecks
 	backend.pthreadStackSize = p.pthreadStackSize
 	backend.enableLTOPluginMarker = p.enableLTOPluginMarker

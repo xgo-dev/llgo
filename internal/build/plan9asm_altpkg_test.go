@@ -4,6 +4,7 @@ import (
 	"testing"
 
 	"github.com/xgo-dev/llgo/internal/crosscompile"
+	llplan9asm "github.com/xgo-dev/llgo/internal/plan9asm"
 	llruntime "github.com/xgo-dev/llgo/runtime"
 	extplan9asm "github.com/xgo-dev/plan9asm"
 )
@@ -122,5 +123,31 @@ func TestInternalRuntimeAtomicUsesSourcePatchOnArm(t *testing.T) {
 	conf = &Config{Goarch: "arm64"}
 	if hasAltPkgForTarget(conf, "internal/runtime/atomic") {
 		t.Fatal("internal/runtime/atomic should keep plan9asm/std paths on arm64")
+	}
+}
+
+func plan9asmTestOptions(conf *Config, tags []string) llplan9asm.TranslateOptions {
+	return plan9asmTranslateOptions(&context{buildConf: conf, crossCompile: crosscompile.Export{BuildTags: tags}})
+}
+
+func TestCollectorTagPrecedence(t *testing.T) {
+	conf := &Config{Goos: "linux", Goarch: "arm64"}
+	for _, tc := range []struct {
+		flags    []string
+		explicit string
+		want     bool
+	}{
+		{[]string{"-tags=hybridgc", "-tags=llgo"}, "", true},
+		{[]string{"-tags=hybridgc", "-tags=llgo"}, "custom", false},
+		{[]string{"-tags=hybridgc", "-tags=llgo", "-tags", "custom"}, "", false},
+		{[]string{"-tags=custom", "-tags=llgo", "-tags=hybridgc"}, "", true},
+	} {
+		flags := canonicalPackageTags(tc.flags, 1, "llgo", tc.explicit)
+		tags := parseSourcePatchBuildTags(flags)
+		on, err := validateHybridGCTags(conf, tags)
+		opt := plan9asmTestOptions(conf, tags)
+		if err != nil || len(flags) != 1 || on != tc.want || opt.NativeHybridGC != on || opt.NativeBDWGC == on {
+			t.Fatalf("%v explicit %q: loader %v, compiler %t, asm %+v, err %v", tc.flags, tc.explicit, flags, on, opt, err)
+		}
 	}
 }

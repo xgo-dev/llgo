@@ -20,8 +20,10 @@ typedef struct llgo_traceback_snapshot {
 /* A platform-local unwinder, installed and warmed before user code runs. */
 typedef size_t (*llgo_traceback_unwinder)(void *, uintptr_t *, size_t, uintptr_t *);
 typedef void (*llgo_traceback_thread_init)(void);
+typedef int (*llgo_urgent_gc_handler)(int, void *, void *);
 void llgo_traceback_set_unwinder(llgo_traceback_unwinder,
                                 llgo_traceback_thread_init);
+int llgo_traceback_set_gc_urgent_handler(llgo_urgent_gc_handler);
 void *llgo_traceback_register(uint64_t, uint64_t, const uintptr_t *, uintptr_t);
 uintptr_t *llgo_traceback_thread_creator(void *, uintptr_t *);
 uintptr_t *llgo_traceback_creator(llgo_traceback_snapshot *, uintptr_t *);

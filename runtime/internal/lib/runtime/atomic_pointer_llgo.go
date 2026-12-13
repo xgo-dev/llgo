@@ -1,4 +1,4 @@
-//go:build darwin || linux || windows
+//go:build (darwin || linux || windows) && (!hybridgc || !(darwin || linux) || !(amd64 || arm64) || nogc || baremetal)
 
 package runtime
 

@@ -278,6 +278,7 @@ var PanicTraceback func(skip int) bool
 // PanicSignal converts a hardware signal into the same Go panic the
 // legacy signal handler raised.
 func PanicSignal(sig int) {
+	recoverWriteBarrierCrit()
 	switch sig {
 	case 8: // SIGFPE
 		panic(errorString("integer divide by zero"))

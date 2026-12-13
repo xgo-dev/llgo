@@ -69,6 +69,7 @@ static struct sigaction previous_urgent;
  * must never read a struct sigaction concurrently with os/signal changing it. */
 static void original_urgent(int sig) { (void)sig; }
 static void (*urgent_user)(int) = original_urgent;
+static llgo_urgent_gc_handler urgent_gc;
 
 #if defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__))
 static int handle_allthreads(thread_node *);
@@ -192,18 +193,24 @@ static void urgent_handler(int sig, siginfo_t *info, void *raw)
                                             __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
         node->count = capture_context(raw, node);
         __atomic_store_n(&node->request, 3, __ATOMIC_RELEASE);
-    } else {
-        void (*user)(int) = __atomic_load_n(&urgent_user, __ATOMIC_ACQUIRE);
-        if (user == original_urgent) {
-            if (previous_urgent.sa_handler != SIG_IGN && previous_urgent.sa_handler != SIG_DFL) {
-                if (previous_urgent.sa_flags & SA_SIGINFO)
-                    previous_urgent.sa_sigaction(sig, info, raw);
-                else
-                    previous_urgent.sa_handler(sig);
-            }
-        } else if (user != SIG_IGN && user != SIG_DFL) {
-            user(sig);
+        errno = saved;
+        return;
+    }
+    llgo_urgent_gc_handler gc = __atomic_load_n(&urgent_gc, __ATOMIC_ACQUIRE);
+    if (gc && gc(sig, info, raw)) {
+        errno = saved;
+        return;
+    }
+    void (*user)(int) = __atomic_load_n(&urgent_user, __ATOMIC_ACQUIRE);
+    if (user == original_urgent) {
+        if (previous_urgent.sa_handler != SIG_IGN && previous_urgent.sa_handler != SIG_DFL) {
+            if (previous_urgent.sa_flags & SA_SIGINFO)
+                previous_urgent.sa_sigaction(sig, info, raw);
+            else
+                previous_urgent.sa_handler(sig);
         }
+    } else if (user != SIG_IGN && user != SIG_DFL) {
+        user(sig);
     }
     errno = saved;
 }
@@ -223,11 +230,21 @@ static void install_handler(void)
 }
 
 /* os/signal keeps its requested SIGURG disposition while the runtime retains
- * the transport used for stack capture. Ordinary signals still reach it. */
+ * the transport used for stack capture and GC preemption. Ordinary signals
+ * still reach it. */
 void llgo_traceback_urgent_action(void (*handler)(int))
 {
     pthread_once(&handler_once, install_handler);
     __atomic_store_n(&urgent_user, handler, __ATOMIC_RELEASE);
+}
+
+/* Register a GC preemption handler onto the shared SIGURG transport.
+ * Returns 1 so callers can detect the shared dispatcher vs standalone C mode. */
+int llgo_traceback_set_gc_urgent_handler(llgo_urgent_gc_handler fn)
+{
+    pthread_once(&handler_once, install_handler);
+    __atomic_store_n(&urgent_gc, fn, __ATOMIC_RELEASE);
+    return 1;
 }
 
 void llgo_traceback_set_unwinder(llgo_traceback_unwinder walk,

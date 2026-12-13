@@ -24,6 +24,44 @@ func applyPackageLoadFlags(conf *packages.Config, goflags string) error {
 	return nil
 }
 
+// The Go driver takes the last -tags option. Preserve that precedence among
+// user flags, then add LLGo's mandatory target and runtime tags exactly once.
+func lastPackageTags(flags []string) (string, bool) {
+	var tags string
+	var found bool
+	for i := 0; i < len(flags); i++ {
+		if v, ok := strings.CutPrefix(flags[i], "-tags="); ok {
+			tags, found = v, true
+		} else if flags[i] == "-tags" && i+1 < len(flags) {
+			i++
+			tags, found = flags[i], true
+		}
+	}
+	return tags, found
+}
+
+func canonicalPackageTags(flags []string, generated int, mandatory, explicit string) []string {
+	tags, _ := lastPackageTags(flags[:generated])
+	if explicit != "" {
+		tags = explicit
+	}
+	if raw, ok := lastPackageTags(flags[generated+1:]); ok {
+		tags = raw
+	}
+	result := make([]string, 0, len(flags))
+	for i := 0; i < len(flags); i++ {
+		if flags[i] == "-tags" && i+1 < len(flags) {
+			i++
+		} else if !strings.HasPrefix(flags[i], "-tags=") {
+			result = append(result, flags[i])
+		}
+	}
+	if tags != "" {
+		mandatory += "," + strings.Join(splitSourcePatchBuildTags(tags), ",")
+	}
+	return append(result, "-tags="+mandatory)
+}
+
 // Runtime implementation packages belong to the compiler's module. An
 // explicit GOWORK applies even after changing directories, and GOFLAGS can
 // select a caller modfile or vendor tree. Override those choices through

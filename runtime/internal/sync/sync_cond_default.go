@@ -1,4 +1,4 @@
-//go:build !windows && (darwin || nogc || baremetal || wasm) && (!llgo || !wasip1 || !wasm || !llgo.wasi_threads || !llgo.wasm.gc.linear)
+//go:build !windows && ((darwin && (!hybridgc || !(amd64 || arm64))) || nogc || baremetal || wasm) && (!llgo || !wasip1 || !wasm || !llgo.wasi_threads || !llgo.wasm.gc.linear)
 
 package sync
 
