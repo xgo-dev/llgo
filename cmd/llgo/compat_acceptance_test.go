@@ -242,6 +242,14 @@ func TestProfile(t *testing.T) { allocateProfileSample() }
 		{"external", []string{"-pclntab=external", "-memprofilerate=1", "-memprofile=external.out"}},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
+			if tt.name == "external" {
+				if runtime.GOOS != "darwin" && runtime.GOOS != "linux" {
+					t.Skip("external native PCLN sidecars require Mach-O or ELF")
+				}
+				if runtime.GOARCH != "amd64" && runtime.GOARCH != "arm64" {
+					t.Skip("external native PCLN sidecars require amd64 or arm64")
+				}
+			}
 			output, code := nativeCommand(t, dir, nil, append([]string{"test", "."}, tt.args...)...)
 			if code != 0 {
 				t.Fatalf("profile execution: exit=%d output=%s", code, output)
