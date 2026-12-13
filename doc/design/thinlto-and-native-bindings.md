@@ -19,6 +19,11 @@ linker selection takes precedence. Forced builds bypass the automatic cache.
 | ld.lld, MinGW PE | `--thinlto-cache-dir=<dir>` | Linked and disassembled a PE executable |
 | lld-link, MSVC PE | `/lldltocache:<dir>` | Linked and disassembled a PE executable |
 
+LLGo sets a default pruning policy of one week and 1 GiB per target
+cache directory. An explicit linker cache directory or pruning policy takes
+precedence. Run `llgo clean -cache` to remove the shared build cache, including
+ThinLTO backend objects.
+
 On Darwin arm64, build a program that prints 41 with `llgo build -lto=thin`,
 change the constant to 42, then repeat the build. In the November 2026 LLVM
 22 experiment the three runs printed 41, 42 and 42. The cache contained 26,

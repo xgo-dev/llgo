@@ -122,6 +122,9 @@ func Flag(command, name string) Record {
 		return rejected
 	}
 	if command == "clean" {
+		if name == "cache" {
+			return Record{"native", "cmd/internal/clean", "Removes the LLGo build cache, including ThinLTO backend objects"}
+		}
 		if in(name, "C tags v") {
 			return Record{"native", "cmd/internal/clean", "Package selection and cleanup output"}
 		}

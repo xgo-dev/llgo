@@ -36,6 +36,11 @@ var (
 )
 */
 
+// CleanBuildCache removes LLGo's shared build artifacts and linker cache.
+func CleanBuildCache(verbose bool) error {
+	return removeArtifactDirectory(buildCacheRootDir(), verbose)
+}
+
 func Clean(patterns []string, conf *Config) error {
 	if conf.Goos == "" {
 		conf.Goos = runtime.GOOS

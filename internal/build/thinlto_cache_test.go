@@ -19,14 +19,15 @@ func TestNativeThinLTOCacheArgs(t *testing.T) {
 	ctx := &context{buildConf: &Config{LTO: lto.Thin, Goos: "linux", Goarch: "amd64"}, cacheManager: &cacheManager{root: root}}
 	ctx.crossCompile.Toolchain.Driver = crosscompile.DriverFlavorClangGNU
 	dir := filepath.Join(root, "thinlto", "amd64-linux")
+	policy := "--thinlto-cache-policy=" + nativeThinLTOCachePolicy
 	for _, test := range []struct {
 		flavor crosscompile.LinkerFlavor
 		want   []string
 	}{
-		{crosscompile.LinkerFlavorMachO, []string{"-Xlinker", "-cache_path_lto", "-Xlinker", dir}},
-		{crosscompile.LinkerFlavorELFLLD, []string{"-Xlinker", "--thinlto-cache-dir=" + dir}},
-		{crosscompile.LinkerFlavorMinGWLLD, []string{"-Xlinker", "--thinlto-cache-dir=" + dir}},
-		{crosscompile.LinkerFlavorCOFFLLD, []string{"-Xlinker", "/lldltocache:" + dir}},
+		{crosscompile.LinkerFlavorMachO, []string{"-Xlinker", "-cache_path_lto", "-Xlinker", dir, "-Xlinker", policy}},
+		{crosscompile.LinkerFlavorELFLLD, []string{"-Xlinker", "--thinlto-cache-dir=" + dir, "-Xlinker", policy}},
+		{crosscompile.LinkerFlavorMinGWLLD, []string{"-Xlinker", "--thinlto-cache-dir=" + dir, "-Xlinker", policy}},
+		{crosscompile.LinkerFlavorCOFFLLD, []string{"-Xlinker", "/lldltocache:" + dir, "-Xlinker", "/lldltocachepolicy:" + nativeThinLTOCachePolicy}},
 	} {
 		ctx.crossCompile.Toolchain.Linker = test.flavor
 		if got := nativeThinLTOCacheArgs(ctx, []string{"-fuse-ld=lld"}); !slices.Equal(got, test.want) {
@@ -36,11 +37,28 @@ func TestNativeThinLTOCacheArgs(t *testing.T) {
 	if st, err := os.Stat(dir); err != nil || !st.IsDir() {
 		t.Fatalf("cache directory: %v", err)
 	}
-	for _, a := range [][]string{{"-fuse-ld=bfd"}, {"-Xlinker", "-cache_path_lto", "-Xlinker", "elsewhere"}, {"-Wl,--thinlto-cache-dir=elsewhere"}, {"-Wl,/LLDLTOCACHE:elsewhere"}, {"-Wl,@opts"}, {"--ld-path=/usr/bin/ld"}} {
+	for _, a := range [][]string{
+		{"-fuse-ld=bfd"},
+		{"-Xlinker", "-cache_path_lto", "-Xlinker", "elsewhere"},
+		{"-Wl,--thinlto-cache-dir=elsewhere"},
+		{"-Xlinker", "-thinlto-cache-dir=elsewhere"},
+		{"-Wl,-plugin-opt=cache-dir=elsewhere"},
+		{"-Wl,-plugin-opt,cache-dir=elsewhere"},
+		{"-Xlinker", "-plugin-opt", "-Xlinker", "cache-dir=elsewhere"},
+		{"-Wl,/LLDLTOCACHE:elsewhere"},
+		{"-Wl,@opts"},
+		{"--ld-path=/usr/bin/ld"},
+	} {
 		if got := nativeThinLTOCacheArgs(ctx, append([]string{"-fuse-ld=lld"}, a...)); len(got) > 0 {
 			t.Errorf("overrode %v with %v", a, got)
 		}
 	}
+	ctx.crossCompile.Toolchain.Linker = crosscompile.LinkerFlavorELFLLD
+	got := nativeThinLTOCacheArgs(ctx, []string{"-fuse-ld=lld", "-Wl,-thinlto-cache-policy=prune_after=1h"})
+	if want := []string{"-Xlinker", "--thinlto-cache-dir=" + dir}; !slices.Equal(got, want) {
+		t.Errorf("overrode explicit cache pruning policy: got %q, want %q", got, want)
+	}
+
 	for _, mode := range []lto.Mode{lto.Off, lto.Full} {
 		ctx.buildConf.LTO = mode
 		if got := nativeThinLTOCacheArgs(ctx, []string{"-fuse-ld=lld"}); len(got) > 0 {
