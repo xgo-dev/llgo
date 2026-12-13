@@ -132,6 +132,13 @@ The in-use fields in pprof show those totals because the profile does not track
 frees. CPU samples come from LLGo's native sampler. Executable acceptance tests
 validate both file formats with Go's pprof reader.
 
+Build with `-tags=llgo.noheapprofile` to omit heap-sampling code and allocation
+frame instrumentation, including in programs that import `net/http/pprof`.
+`runtime.MemProfileRate` starts at zero, and heap profiles have no samples even
+if the program changes the rate later. `runtime.ReadMemStats` and CPU profiling
+remain available. Setting the rate to zero at run time in a build with heap
+sampling enabled still pays the allocator's rate check.
+
 `-artifacts` retains `testing.ArtifactDir` output. Its default output directory
 is the invocation directory; relative `-outputdir` paths are resolved there
 before changing into package directories. Test execution requires

@@ -104,6 +104,29 @@ func main() {}
 	}
 }
 
+func TestMemoryProfileOptOutUsesUninstrumentedAllocator(t *testing.T) {
+	plain := memoryProfileProviderIR(t, `package main
+import "runtime"
+func main() { println(runtime.GOOS) }
+`)
+	disabled := memoryProfileProviderIR(t, `package main
+import (
+	_ "net/http/pprof"
+	"runtime"
+)
+func main() {
+	runtime.MemProfileRate = 1
+	runtime.MemProfile(nil, false)
+}
+`, "llgo.noheapprofile")
+	if disabled.allocator != plain.allocator {
+		t.Fatalf("disabled heap profiling changed allocator IR:\nplain:\n%s\ndisabled:\n%s", plain.allocator, disabled.allocator)
+	}
+	if hasMemProfileHookInstall(disabled.publicRuntime) {
+		t.Fatal("disabled heap profiling installed sampling hooks")
+	}
+}
+
 func TestMemoryProfileLibraryModeSelection(t *testing.T) {
 	for _, mode := range []BuildMode{BuildModeCArchive, BuildModeCShared} {
 		if !enableMemoryProfiling(mode, "") {
@@ -146,7 +169,7 @@ type memoryProfileProviders struct {
 	publicRuntime string
 }
 
-func memoryProfileProviderIR(t *testing.T, source string) memoryProfileProviders {
+func memoryProfileProviderIR(t *testing.T, source string, tags ...string) memoryProfileProviders {
 	t.Helper()
 	dir := t.TempDir()
 	mainFile := filepath.Join(dir, "main.go")
@@ -154,6 +177,7 @@ func memoryProfileProviderIR(t *testing.T, source string) memoryProfileProviders
 		t.Fatal(err)
 	}
 	conf := NewDefaultConf(ModeGen)
+	conf.Tags = strings.Join(tags, ",")
 	var providers memoryProfileProviders
 	conf.ModuleHook = func(pkg Package) {
 		if pkg.PkgPath == "runtime" || pkg.PkgPath == altPkgPathPrefix+"runtime" {

@@ -216,6 +216,45 @@ func TestProfile(t *testing.T) {
 	}
 }
 
+func TestNativeHeapProfileOptOut(t *testing.T) {
+	dir := t.TempDir()
+	nativeFile(t, filepath.Join(dir, "go.mod"), "module example.com/profileoff\n\ngo 1.27.0\n")
+	nativeFile(t, filepath.Join(dir, "main.go"), `package main
+import (
+	"io"
+	_ "net/http/pprof"
+	"runtime"
+	"runtime/pprof"
+)
+
+var sink []byte
+
+func main() {
+	if runtime.MemProfileRate != 0 {
+		panic("heap profiling did not start disabled")
+	}
+	runtime.MemProfileRate = 1
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	sink = make([]byte, 64 << 10)
+	runtime.ReadMemStats(&after)
+	if after.TotalAlloc - before.TotalAlloc < uint64(len(sink)) {
+		panic("ReadMemStats lost allocation accounting")
+	}
+	if n, ok := runtime.MemProfile(nil, false); n != 0 || !ok {
+		panic("disabled heap profiling produced samples")
+	}
+	if err := pprof.WriteHeapProfile(io.Discard); err != nil {
+		panic(err)
+	}
+}
+`)
+	output, code := nativeCommand(t, dir, nil, "run", "-tags=llgo.noheapprofile", ".")
+	if code != 0 {
+		t.Fatalf("heap profiling opt-out: exit=%d output=%s", code, output)
+	}
+}
+
 func TestDelegatedCommandStreamsAndExitStatus(t *testing.T) {
 	dir := t.TempDir()
 	nativeFile(t, filepath.Join(dir, "go.mod"), "module example.com/delegation\n\ngo 1.27.0\n")
