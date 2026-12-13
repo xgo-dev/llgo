@@ -133,6 +133,8 @@ void espradio_rom_hooks_init(void) {
  * The WiFi radio TX causes EMI/power noise that trips these detectors,
  * resulting in a GLITCH_RTC_RESET (reset_reason=19) that wipes the
  * entire RTC domain.  ESP-IDF disables these during normal startup. */
+__attribute__((weak)) int32_t llgo_wdt_user_armed(void) { return 0; }
+
 static void espradio_disable_all_wdt(void) {
 #ifdef __XTENSA__
 #if !CONFIG_IDF_TARGET_ESP32
@@ -219,7 +221,11 @@ static void espradio_disable_all_wdt(void) {
 
     /* --- Timer Group 0 MWDT --- */
     *(volatile uint32_t *)0x6001F064 = 0x50D83AA1;          /* unlock */
-    *(volatile uint32_t *)0x6001F048 &= ~(1u << 31);        /* WDT_EN=0 */
+    if (llgo_wdt_user_armed()) {
+        *(volatile uint32_t *)0x6001F060 = 1u;              /* feed user-armed WDT */
+    } else {
+        *(volatile uint32_t *)0x6001F048 &= ~(1u << 31);    /* WDT_EN=0 */
+    }
     *(volatile uint32_t *)0x6001F064 = 0;                   /* re-lock */
 
     /* --- Timer Group 1 MWDT --- */
@@ -486,6 +492,101 @@ esp_err_t espradio_ap_set_config(const char *ssid, int ssid_len,
     cfg.ap.max_connection = 4;
     cfg.ap.authmode = (auth_open || pwd_len == 0) ? WIFI_AUTH_OPEN : WIFI_AUTH_WPA2_PSK;
     return esp_wifi_set_config(WIFI_IF_AP, &cfg);
+}
+
+esp_err_t espradio_set_mode(int32_t mode) {
+    if (mode < 0 || mode > 3) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    return esp_wifi_set_mode((wifi_mode_t)mode);
+}
+
+esp_err_t espradio_ap_set_config_ext(const uint8_t *ssid, int32_t ssid_len,
+                                     const uint8_t *pwd, int32_t pwd_len,
+                                     int32_t channel, int32_t hidden,
+                                     int32_t max_sta, int32_t auth_mode) {
+    if (ssid_len < 0 || pwd_len < 0 || ssid_len > 32 || pwd_len > 64) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    wifi_config_t cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    if (ssid_len > 0 && ssid != NULL) memcpy(cfg.ap.ssid, ssid, (size_t)ssid_len);
+    cfg.ap.ssid_len = (uint8_t)ssid_len;
+    if (pwd_len > 0 && pwd != NULL) memcpy(cfg.ap.password, pwd, (size_t)pwd_len);
+    cfg.ap.channel = (channel >= 1 && channel <= 13) ? (uint8_t)channel : 1;
+    cfg.ap.ssid_hidden = hidden ? 1 : 0;
+    cfg.ap.max_connection = (max_sta >= 1 && max_sta <= 4) ? (uint8_t)max_sta : 4;
+    cfg.ap.authmode = (wifi_auth_mode_t)auth_mode;
+    return esp_wifi_set_config(WIFI_IF_AP, &cfg);
+}
+
+esp_err_t espradio_ap_get_config(uint8_t *ssid, int32_t ssid_max, int32_t *ssid_len,
+                                 int32_t *channel, int32_t *hidden,
+                                 int32_t *max_sta, int32_t *auth_mode) {
+    wifi_config_t cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    esp_err_t rc = esp_wifi_get_config(WIFI_IF_AP, &cfg);
+    if (rc != ESP_OK) return rc;
+    int32_t sl = (int32_t)cfg.ap.ssid_len;
+    if (sl == 0) {
+        while (sl < 32 && cfg.ap.ssid[sl] != 0) sl++;
+    }
+    int32_t cp = sl < ssid_max ? sl : ssid_max;
+    if (cp > 0 && ssid != NULL) memcpy(ssid, cfg.ap.ssid, (size_t)cp);
+    if (ssid_len) *ssid_len = sl;
+    if (channel) *channel = (int32_t)cfg.ap.channel;
+    if (hidden) *hidden = (int32_t)cfg.ap.ssid_hidden;
+    if (max_sta) *max_sta = (int32_t)cfg.ap.max_connection;
+    if (auth_mode) *auth_mode = (int32_t)cfg.ap.authmode;
+    return ESP_OK;
+}
+
+typedef struct {
+    uint8_t  mac[6];
+    int8_t   rssi;
+    uint8_t  _pad;
+    uint32_t ip;
+} espradio_sta_entry_t;
+
+esp_err_t espradio_ap_get_sta_list(espradio_sta_entry_t *out, int32_t max, int32_t *out_count) {
+    wifi_sta_list_t list;
+    memset(&list, 0, sizeof(list));
+    esp_err_t rc = esp_wifi_ap_get_sta_list(&list);
+    if (rc != ESP_OK) {
+        if (out_count) *out_count = 0;
+        return rc;
+    }
+    int32_t n = list.num;
+    if (n > max) n = max;
+    for (int32_t i = 0; i < n; i++) {
+        memcpy(out[i].mac, list.sta[i].mac, 6);
+        out[i].rssi = list.sta[i].rssi;
+        out[i]._pad = 0;
+        out[i].ip = 0;
+    }
+    if (out_count) *out_count = n;
+    return ESP_OK;
+}
+
+esp_err_t espradio_ap_deauth_sta(const uint8_t mac[6]) {
+    if (mac == NULL) return ESP_ERR_INVALID_ARG;
+    uint16_t aid = 0;
+    esp_err_t rc = esp_wifi_ap_get_sta_aid(mac, &aid);
+    if (rc != ESP_OK) return rc;
+    return esp_wifi_deauth_sta(aid);
+}
+
+void espradio_parse_ap_sta_event(const void *data, uint8_t mac_out[6], uint16_t *aid_out, int32_t *reason_out) {
+    if (mac_out) memset(mac_out, 0, 6);
+    if (aid_out) *aid_out = 0;
+    if (reason_out) *reason_out = 0;
+    if (data == NULL) return;
+    /* Both wifi_event_ap_staconnected_t and wifi_event_ap_stadisconnected_t start
+     * with: uint8_t mac[6]; uint8_t aid; (followed by uint8_t reason on disconn). */
+    const wifi_event_ap_stadisconnected_t *ev = (const wifi_event_ap_stadisconnected_t *)data;
+    if (mac_out) memcpy(mac_out, ev->mac, 6);
+    if (aid_out) *aid_out = (uint16_t)ev->aid;
+    if (reason_out) *reason_out = (int32_t)ev->reason;
 }
 
 esp_err_t espradio_set_channel(uint8_t channel) {

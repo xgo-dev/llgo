@@ -13,7 +13,7 @@ and linked strictly on demand (unused stacks add zero Flash/SRAM overhead):
 
 | Package | Bare-Metal Targets | Underlying Stack | Notes |
 |---|---|---|---|
-| `pkg/esp/wifi` | ESP32-C3 | `pkg/esp/internal/radio` (`v6.1.1` blobs) + `pkg/esp/lwip` | STA scan/connect, DHCP, RSSI, auto-reconnect, true `libcoexist.a` software coex with BLE |
+| `pkg/esp/wifi` | ESP32-C3 | `pkg/esp/internal/radio` (`v6.1.1` blobs) + `pkg/esp/lwip` | STA scan/connect, DHCP, SoftAP + bare-metal DHCP server (`192.168.4.1/24`), RSSI, exponential-backoff auto-reconnect, true `libcoexist.a` software coex with BLE |
 | Go stdlib `net` / `pkg/esp/net` | ESP32-C3 | `pkg/esp/lwip` (lwIP raw API) | `net.Dial`, `net.Listen`, `net.LookupHost`, `net.ListenPacket` (`TCP`/`UDP`/`DNS`) over bare-metal lwIP |
 | `pkg/esp/tls` | ESP32-C3, ESP32-S31 | `pkg/esp/internal/mbedtls` (Mbed TLS 4.1.1, `v6.1.1`) | Client TLS 1.2/1.3, X.509 PEM/DER & SNI/SAN verification, hardware TRNG, `DialNetConn` stdlib `net.Conn` adapter (~1.3 KiB BSS) |
 | `pkg/esp/espnow` | ESP32-C3 | `pkg/esp/internal/radio` (`esp_now.h`) | Connectionless MAC-layer TX/RX over WiFi radio, peer table, broadcast, channel switch |
@@ -23,7 +23,7 @@ and linked strictly on demand (unused stacks add zero Flash/SRAM overhead):
 
 ## Peripherals & Other Packages
 
-- **Bare-metal MMIO & storage drivers implemented**: `pkg/esp/nvs` (ESP-IDF NVS v2 flash format, C3 & S31), `pkg/esp/gpio`, `pkg/esp/i2c`,
+- **Bare-metal MMIO, reliability & storage drivers implemented**: `pkg/esp/nvs` (ESP-IDF NVS v2 flash format, C3 & S31), `pkg/esp/wdt` (TIMG0 MWDT0 hardware watchdog, C3 & S31), `pkg/esp/gpio`, `pkg/esp/i2c`,
   `pkg/esp/uart`, `pkg/esp/spi`, `pkg/esp/i2s`, `pkg/esp/adc`, `pkg/esp/temp`,
   `pkg/esp/touch`, `pkg/esp/bmperf`.
 - **API & host stubs (bare-metal implementation planned)**: `pkg/esp/opus`, `pkg/esp/lpcore`, `pkg/esp/wakenet`.
@@ -57,5 +57,6 @@ pkg/esp/<name>/
 - `_demo/esp-coex-c3`: ESP32-C3 WiFi + BLE software coexistence (`libcoexist.a`)
 - `_demo/esp-nvs-c3`: ESP32-C3 bare-metal NVS v2 flash persistence
 - `_demo/esp-tls-c3`: ESP32-C3 bare-metal Mbed TLS 4.1.1 HTTPS (X.509 CA + MITM check + `net.Conn`)
+- `_demo/esp-softap-c3`: ESP32-C3 bare-metal hardware WDT + SoftAP/DHCP Server + AutoReconnect probe
 - `_demo/esp-bt-s31`: ESP32-S31 shared Bluedroid BTDM Classic SPP + BLE dual-mode (`esp-emu` + `bumble_spp_peer.py`)
 - `_demo/esp-baremetal-periph`: Bare-metal peripheral probes

@@ -17,7 +17,7 @@ const LLGoFiles = "-I${LLGO_PKG_DIR}/_src/include " +
 	"-I${LLGO_PKG_DIR}/_include " +
 	"-include sys/fcntl.h " +
 	"-Wno-unused-but-set-variable -Wno-unused-function -Wno-unused-variable -Wno-address-of-packed-member: " +
-	"_wrap/sys_arch.c; _wrap/netif_wifi.c; _wrap/net_glue.c; _wrap/wrap.c; " +
+	"_wrap/sys_arch.c; _wrap/dhcps.c; _wrap/netif_wifi.c; _wrap/net_glue.c; _wrap/wrap.c; " +
 	"_src/core/altcp.c; _src/core/altcp_alloc.c; _src/core/altcp_tcp.c; " +
 	"_src/core/def.c; _src/core/dns.c; _src/core/inet_chksum.c; _src/core/init.c; " +
 	"_src/core/ip.c; _src/core/mem.c; _src/core/memp.c; _src/core/netif.c; " +
@@ -33,6 +33,7 @@ var tcpipStarted atomic.Uint32
 
 func init() {
 	radio.RegisterNetifHooks(StaLinkUp, StaLinkDown)
+	radio.RegisterAPNetifHooks(APLinkUp, APLinkDown, APLookupLeaseIP)
 }
 
 //go:linkname cTcpipInit C.llgo_lwip_tcpip_init
@@ -43,6 +44,15 @@ func cStaLinkUp(mac *uint8) int32
 
 //go:linkname cStaLinkDown C.llgo_lwip_sta_link_down
 func cStaLinkDown()
+
+//go:linkname cAPLinkUp C.llgo_lwip_ap_link_up
+func cAPLinkUp(mac *uint8) int32
+
+//go:linkname cAPLinkDown C.llgo_lwip_ap_link_down
+func cAPLinkDown()
+
+//go:linkname cDHCPSLookupIP C.llgo_dhcps_lookup_ip
+func cDHCPSLookupIP(mac *uint8) uint32
 
 //go:linkname cNetifStats C.llgo_lwip_netif_stats
 func cNetifStats(buf *byte, cap int32) int32
@@ -65,6 +75,27 @@ func StaLinkDown() {
 	if tcpipStarted.Load() != 0 {
 		cStaLinkDown()
 	}
+}
+
+// APLinkUp brings up the SoftAP netif (192.168.4.1/24) and starts the DHCP server.
+func APLinkUp(mac [6]byte) int32 {
+	EnsureInit()
+	return cAPLinkUp(&mac[0])
+}
+
+// APLinkDown detaches SoftAP RX, stops the DHCP server, and marks the AP link down.
+func APLinkDown() {
+	if tcpipStarted.Load() != 0 {
+		cAPLinkDown()
+	}
+}
+
+// APLookupLeaseIP returns the leased IPv4 address (network byte order) for mac, or 0.
+func APLookupLeaseIP(mac [6]byte) uint32 {
+	if tcpipStarted.Load() == 0 {
+		return 0
+	}
+	return cDHCPSLookupIP(&mac[0])
 }
 
 // StatsLine returns a compact summary of lwIP netif TX/RX counters.

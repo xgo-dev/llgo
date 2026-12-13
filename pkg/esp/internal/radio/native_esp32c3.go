@@ -227,5 +227,28 @@ func cFlushStdout()
 //go:linkname cParseDisconnectedReason C.espradio_c3_parse_disconnected_reason
 func cParseDisconnectedReason(data unsafe.Pointer) uint8
 
+//go:linkname cSetMode C.espradio_set_mode
+func cSetMode(mode int32) int32
+
+//go:linkname cAPSetConfigExt C.espradio_ap_set_config_ext
+func cAPSetConfigExt(ssid *uint8, ssidLen int32, pwd *uint8, pwdLen int32,
+	channel int32, hidden int32, maxSTA int32, authMode int32) int32
+
+//go:linkname cAPGetConfig C.espradio_ap_get_config
+func cAPGetConfig(ssid *uint8, ssidMax int32, ssidLen *int32,
+	channel *int32, hidden *int32, maxSTA *int32, authMode *int32) int32
+
+//go:linkname cAPGetSTAList C.espradio_ap_get_sta_list
+func cAPGetSTAList(out unsafe.Pointer, max int32, outCount *int32) int32
+
+//go:linkname cAPDeauthSTA C.espradio_ap_deauth_sta
+func cAPDeauthSTA(mac *uint8) int32
+
+//go:linkname cParseAPSTAEvent C.espradio_parse_ap_sta_event
+func cParseAPSTAEvent(data unsafe.Pointer, macOut *uint8, aidOut *uint16, reasonOut *int32)
+
+//go:linkname cNetifGetAPMAC C.espradio_netif_get_ap_mac
+func cNetifGetAPMAC(mac *uint8) int32
+
 //go:linkname cPuts C.puts
 func cPuts(s *byte) int32

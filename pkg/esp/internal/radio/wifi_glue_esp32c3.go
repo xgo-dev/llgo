@@ -16,13 +16,22 @@ const (
 	wifiGlueABIVersion = 2
 
 	// Event kinds matching pkg/esp/wifi.Ev*.
-	evStaStart        = 1
-	evStaConnected    = 2
-	evStaDisconnected = 3
-	evScanDone        = 4
-	evGotIP           = 5
-	evLostIP          = 6
-	evOverflow        = -1
+	evStaStart          = 1
+	evStaConnected      = 2
+	evStaDisconnected   = 3
+	evScanDone          = 4
+	evGotIP             = 5
+	evLostIP            = 6
+	evAPStart           = 7
+	evAPStop            = 8
+	evAPStaConnected    = 9
+	evAPStaDisconnected = 10
+	evAPStaIPAssigned   = 11
+	evOverflow          = -1
+
+	// SoftAP default gateway IP: 192.168.4.1 in network byte order (big-endian bytes in little-endian uint32).
+	defaultAPIPBE uint32 = 0x0104A8C0
+	apMaxConnNum         = 4
 
 	espErrInvalidArg   = 0x102
 	espErrNotSupported = 0x106
@@ -65,6 +74,12 @@ var (
 	netifLinkUpHook   func(mac [6]byte) int32
 	netifLinkDownHook func()
 
+	apConfigured      atomic.Uint32
+	apRunning         atomic.Uint32
+	apLinkUpHook      func(mac [6]byte) int32
+	apLinkDownHook    func()
+	apLeaseLookupHook func(mac [6]byte) uint32
+
 	defaultSSID string
 	defaultPass string
 )
@@ -76,13 +91,20 @@ func RegisterNetifHooks(linkUp func(mac [6]byte) int32, linkDown func()) {
 	netifLinkDownHook = linkDown
 }
 
+// RegisterAPNetifHooks attaches the SoftAP lwIP netif and DHCP server hooks.
+func RegisterAPNetifHooks(linkUp func(mac [6]byte) int32, linkDown func(), leaseLookup func(mac [6]byte) uint32) {
+	apLinkUpHook = linkUp
+	apLinkDownHook = linkDown
+	apLeaseLookupHook = leaseLookup
+}
+
 // RegisterDefaultSTA registers optional default credentials returned by wifi.DefaultSTA().
 func RegisterDefaultSTA(ssid, pass string) {
 	defaultSSID = ssid
 	defaultPass = pass
 }
 
-func pushGlueEvent(kind, aux int32, ip uint32) {
+func pushGlueEventFull(kind, aux int32, ip uint32, mac [6]uint8, aid uint16) {
 	if evReg.Load() == 0 {
 		return
 	}
@@ -90,11 +112,24 @@ func pushGlueEvent(kind, aux int32, ip uint32) {
 	if evCount >= eventQueueCap {
 		evOverflowFlag = true
 	} else {
-		evRing[evHead] = glueEvent{kind: kind, aux: aux, ip: ip}
+		evRing[evHead] = glueEvent{kind: kind, aux: aux, ip: ip, mac: mac, aid: aid}
 		evHead = (evHead + 1) % eventQueueCap
 		evCount++
 	}
 	evMu.Unlock()
+}
+
+func pushGlueEvent(kind, aux int32, ip uint32) {
+	pushGlueEventFull(kind, aux, ip, [6]uint8{}, 0)
+}
+
+//export espradio_on_ap_sta_ip_assigned
+func espradio_on_ap_sta_ip_assigned(macPtr *uint8, ipBE uint32) {
+	var mac [6]uint8
+	if macPtr != nil {
+		copy(mac[:], unsafe.Slice(macPtr, 6))
+	}
+	pushGlueEventFull(evAPStaIPAssigned, 0, ipBE, mac, 0)
 }
 
 //export espradio_on_got_ip
@@ -134,6 +169,38 @@ func onWifiEventGlue(eventID int32, data unsafe.Pointer) {
 			pushGlueEvent(evLostIP, 0, 0)
 		}
 		pushGlueEvent(evStaDisconnected, reason, 0)
+	case wifiEventAPStart:
+		apRunning.Store(1)
+		go bringUpAPNetif()
+		pushGlueEvent(evAPStart, 0, 0)
+	case wifiEventAPStop:
+		apRunning.Store(0)
+		if apLinkDownHook != nil {
+			go apLinkDownHook()
+		}
+		pushGlueEvent(evAPStop, 0, 0)
+	case wifiEventAPSTAConnected:
+		var mac [6]uint8
+		var aid uint16
+		var reason int32
+		cParseAPSTAEvent(data, &mac[0], &aid, &reason)
+		pushGlueEventFull(evAPStaConnected, 0, 0, mac, aid)
+	case wifiEventAPSTADisconn:
+		var mac [6]uint8
+		var aid uint16
+		var reason int32
+		cParseAPSTAEvent(data, &mac[0], &aid, &reason)
+		pushGlueEventFull(evAPStaDisconnected, reason, 0, mac, aid)
+	}
+}
+
+func bringUpAPNetif() {
+	if apLinkUpHook == nil {
+		return
+	}
+	var mac [6]byte
+	if cNetifGetAPMAC(&mac[0]) == 0 {
+		_ = apLinkUpHook(mac)
 	}
 }
 
@@ -203,6 +270,9 @@ func llgo_wifi_stop() int32 {
 	if staIP.Swap(0) != 0 && netifLinkDownHook != nil {
 		netifLinkDownHook()
 	}
+	if apRunning.Swap(0) != 0 && apLinkDownHook != nil {
+		apLinkDownHook()
+	}
 	cNetifSetConnected(0)
 	cNetifSetTxEnabled(0)
 	wifiStarted.Store(0)
@@ -211,16 +281,24 @@ func llgo_wifi_stop() int32 {
 
 //export llgo_wifi_set_mode
 func llgo_wifi_set_mode(mode int32) int32 {
-	if mode != 1 {
-		return espErrNotSupported
+	if mode < 1 || mode > 3 {
+		return espErrInvalidArg
 	}
-	return cStartSTAMode()
+	if rc := cSetMode(mode); rc != 0 {
+		return rc
+	}
+	wifiMode.Store(mode)
+	wifiModeLock.Store(1)
+	return 0
 }
 
 //export llgo_wifi_set_sta
 func llgo_wifi_set_sta(ssid *uint8, ssidLen int32, pass *uint8, passLen int32) int32 {
-	if rc := cStartSTAMode(); rc != 0 {
-		return rc
+	if wifiModeLock.Load() == 0 {
+		if rc := cSetMode(1); rc != 0 {
+			return rc
+		}
+		wifiMode.Store(1)
 	}
 	return cSTASetConfig((*byte)(unsafe.Pointer(ssid)), ssidLen, (*byte)(unsafe.Pointer(pass)), passLen)
 }
@@ -228,13 +306,27 @@ func llgo_wifi_set_sta(ssid *uint8, ssidLen int32, pass *uint8, passLen int32) i
 //export llgo_wifi_set_ap
 func llgo_wifi_set_ap(ssid *uint8, ssidLen int32, pass *uint8, passLen int32,
 	channel int32, hidden int32, maxSTA int32, authMode int32) int32 {
-	return espErrNotSupported
+	if wifiModeLock.Load() == 0 {
+		if rc := cSetMode(2); rc != 0 {
+			return rc
+		}
+		wifiMode.Store(2)
+	}
+	rc := cAPSetConfigExt(ssid, ssidLen, pass, passLen, channel, hidden, maxSTA, authMode)
+	if rc == 0 {
+		apConfigured.Store(1)
+	}
+	return rc
 }
 
 //export llgo_wifi_get_ap_config
 func llgo_wifi_get_ap_config(ssid *uint8, ssidMax int32, ssidLen *int32,
 	channel *int32, hidden *int32, maxSTA *int32, authMode *int32) int32 {
-	return espErrWiFiMode
+	m := wifiMode.Load()
+	if m != 2 && m != 3 {
+		return espErrWiFiMode
+	}
+	return cAPGetConfig(ssid, ssidMax, ssidLen, channel, hidden, maxSTA, authMode)
 }
 
 //export llgo_wifi_scan
@@ -317,24 +409,71 @@ func llgo_wifi_get_ip() uint32 {
 	return staIP.Load()
 }
 
+// glueStation matches pkg/esp/wifi.Station layout identically.
+type glueStation struct {
+	MAC  [6]uint8
+	RSSI int8
+	_    uint8
+	IP   uint32
+}
+
 //export llgo_wifi_get_ap_ip
 func llgo_wifi_get_ap_ip(ip *uint32) int32 {
-	return espErrWiFiMode
+	if apConfigured.Load() == 0 && wifiMode.Load() != 2 && wifiMode.Load() != 3 {
+		return espErrWiFiMode
+	}
+	if ip != nil {
+		*ip = defaultAPIPBE
+	}
+	return 0
 }
 
 //export llgo_wifi_ap_sta_list
 func llgo_wifi_ap_sta_list(out unsafe.Pointer, max int32, count *int32) int32 {
-	if count != nil {
-		*count = 0
+	m := wifiMode.Load()
+	if m != 2 && m != 3 {
+		if count != nil {
+			*count = 0
+		}
+		return espErrWiFiMode
 	}
-	return espErrWiFiMode
+	if max <= 0 || out == nil {
+		if count != nil {
+			*count = 0
+		}
+		return 0
+	}
+	var n int32
+	rc := cAPGetSTAList(out, max, &n)
+	if rc != 0 {
+		if count != nil {
+			*count = 0
+		}
+		return rc
+	}
+	if apLeaseLookupHook != nil && n > 0 {
+		dst := unsafe.Slice((*glueStation)(out), n)
+		for i := range n {
+			dst[i].IP = apLeaseLookupHook(dst[i].MAC)
+		}
+	}
+	if count != nil {
+		*count = n
+	}
+	return 0
 }
 
 //export llgo_wifi_max_sta
-func llgo_wifi_max_sta() int32 { return 0 }
+func llgo_wifi_max_sta() int32 { return apMaxConnNum }
 
 //export llgo_wifi_deauth_sta
-func llgo_wifi_deauth_sta(mac *uint8) int32 { return espErrWiFiMode }
+func llgo_wifi_deauth_sta(mac *uint8) int32 {
+	m := wifiMode.Load()
+	if m != 2 && m != 3 {
+		return espErrWiFiMode
+	}
+	return cAPDeauthSTA(mac)
+}
 
 //export llgo_wifi_default_sta
 func llgo_wifi_default_sta(ssid *uint8, ssidMax int32, ssidLen *int32,

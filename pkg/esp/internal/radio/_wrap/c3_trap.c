@@ -83,6 +83,17 @@ void espradio_c3_exc_fatal(uint32_t mcause, uint32_t mepc, uint32_t mtval, uint3
     printf("\n*** C3 EXCEPTION mcause=%08lx mepc=%08lx mtval=%08lx ra=%08lx sp=%08lx ***\n",
            (unsigned long)mcause, (unsigned long)mepc, (unsigned long)mtval,
            (unsigned long)ra, (unsigned long)sp);
+    if (sp >= 0x3FC80000u && sp < 0x3FCE0000u) {
+        const volatile uint32_t *stk = (const volatile uint32_t *)(uintptr_t)sp;
+        printf("bt:");
+        for (int i = 0; i < 256 && (sp + (uint32_t)i * 4u) < 0x3FCDE100u; i++) {
+            uint32_t v = stk[i];
+            if ((v >= 0x42000000u && v < 0x42200000u) || (v >= 0x40380000u && v < 0x403E0000u)) {
+                printf(" +%x=%08lx", i * 4, (unsigned long)v);
+            }
+        }
+        printf("\n");
+    }
     for (;;) {
         __asm__ volatile("wfi");
     }

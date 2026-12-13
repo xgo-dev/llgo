@@ -17,6 +17,10 @@ const (
 	wifiEventSTAStop         = 3
 	wifiEventSTAConnected    = 4
 	wifiEventSTADisconnected = 5
+	wifiEventAPStart         = 12
+	wifiEventAPStop          = 13
+	wifiEventAPSTAConnected  = 14
+	wifiEventAPSTADisconn    = 15
 )
 
 type apSummaryC struct {
@@ -28,8 +32,10 @@ type apSummaryC struct {
 }
 
 var (
-	wifiEnabled atomic.Uint32
-	wifiStarted atomic.Uint32
+	wifiEnabled  atomic.Uint32
+	wifiStarted  atomic.Uint32
+	wifiMode     atomic.Int32 // 0=unset, 1=STA, 2=AP, 3=APSTA
+	wifiModeLock atomic.Uint32
 )
 
 // CheckPrevException prints any trap record preserved across reset in RTC memory.
@@ -80,8 +86,11 @@ func Enable(logLevel uint32) int32 {
 
 // Start configures STA mode if unset, starts the WiFi radio, and settles ROM pointers.
 func Start() int32 {
-	if rc := cStartSTAMode(); rc != 0 {
-		return rc
+	if wifiMode.Load() == 0 {
+		if rc := cStartSTAMode(); rc != 0 {
+			return rc
+		}
+		wifiMode.Store(1)
 	}
 	cSetCountryEU()
 	if rc := cEspWiFiStart(); rc != 0 {

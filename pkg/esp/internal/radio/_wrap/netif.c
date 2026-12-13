@@ -75,6 +75,7 @@ static int      s_rom_ptrs_saved;
 
 /* Forward declaration — defined below. */
 static esp_err_t espradio_sta_rxcb(void *buffer, uint16_t len, void *eb);
+static esp_err_t espradio_ap_rxcb(void *buffer, uint16_t len, void *eb);
 
 /* Proper-signature TX-done callback (matches wifi_tx_done_cb_t). */
 typedef void (*wifi_tx_done_cb_t)(uint8_t ifidx, uint8_t *data,
@@ -114,7 +115,7 @@ void espradio_netif_init_netstack_cb(void) {
     esp_wifi_set_mode(WIFI_MODE_NULL);
     esp_wifi_set_tx_done_cb(espradio_tx_done_noop);
     esp_wifi_internal_reg_rxcb(WIFI_IF_STA, espradio_sta_rxcb);
-    esp_wifi_internal_reg_rxcb(WIFI_IF_AP, espradio_sta_rxcb);
+    esp_wifi_internal_reg_rxcb(WIFI_IF_AP, espradio_ap_rxcb);
 }
 
 /* Called after esp_wifi_start(): re-patch any DRAM variables that
@@ -127,8 +128,8 @@ void espradio_post_start_cb(void) {
      * OSI function pointers in ways that can crash without a full FreeRTOS
      * environment.  Matches the Rust esp-wifi approach. */
     esp_wifi_set_ps(WIFI_PS_NONE);
-    /* Register AP rxcb too (blob may call it even in STA mode). */
-    esp_wifi_internal_reg_rxcb(WIFI_IF_AP, espradio_sta_rxcb);
+    /* Register AP rxcb (keep AP RX routed to espradio_ap_rxcb). */
+    esp_wifi_internal_reg_rxcb(WIFI_IF_AP, espradio_ap_rxcb);
 
     /* Check whether the blob moved g_osi_funcs_p away from our table. */
     extern wifi_osi_funcs_t espradio_osi_funcs;
@@ -312,9 +313,23 @@ static volatile uint32_t   s_rx_cb_drop;
 
 typedef void (*espradio_rx_hook_t)(const void *buf, uint16_t len);
 static espradio_rx_hook_t s_rx_hook;
+static espradio_rx_hook_t s_ap_rx_hook;
 
 void espradio_netif_set_rx_hook(espradio_rx_hook_t cb) {
     s_rx_hook = cb;
+}
+
+void espradio_netif_set_ap_rx_hook(espradio_rx_hook_t cb) {
+    s_ap_rx_hook = cb;
+}
+
+static esp_err_t espradio_ap_rxcb(void *buffer, uint16_t len, void *eb) {
+    s_rx_cb_count++;
+    if (s_ap_rx_hook != NULL && buffer != NULL && len > 0) {
+        s_ap_rx_hook(buffer, len);
+    }
+    esp_wifi_internal_free_rx_buffer(eb);
+    return 0;
 }
 
 size_t espradio_netif_rx_slot_size(void) { return sizeof(espradio_rx_frame_t); }
@@ -463,12 +478,12 @@ int espradio_netif_tx_busy(void) {
  *
  *   - Serialise writers.  The pump yields, so without a gate a second sender
  *     could enter and interleave with this one. */
-int espradio_netif_tx(void *buf, uint16_t len) {
+static int espradio_netif_tx_ifx(wifi_interface_t ifx, void *buf, uint16_t len) {
     if (!s_tx_enabled) {
         return ESP_ERR_WIFI_NOT_STARTED;
     }
 
-    if (s_active_if == WIFI_IF_STA && !s_sta_connected) {
+    if (ifx == WIFI_IF_STA && !s_sta_connected) {
         s_tx_not_connected++;
         return ESP_ERR_WIFI_NOT_CONNECT;
     }
@@ -490,21 +505,18 @@ int espradio_netif_tx(void *buf, uint16_t len) {
     espradio_restore_rom_ptrs();
     s_tx_attempts++;
 
-    int ret = esp_wifi_internal_tx(s_active_if, buf, len);
+    int ret = esp_wifi_internal_tx(ifx, buf, len);
     for (int i = 0; ret == ESP_ERR_NO_MEM && i < ESPRADIO_TX_RETRIES; i++) {
         uint32_t seen = s_tx_done_cb_count;
         s_tx_retries++;
 
-        /* Drive the blob until it reports releasing a buffer, bounded within the
-         * retry as well: the callback is only promised on a transition, so a
-         * buffer may come free without it and a hard wait would stall. */
         for (int p = 0; p < ESPRADIO_TX_PUMP_PASSES; p++) {
             espradio_pump_sched_once();
             if (s_tx_done_cb_count != seen) break;
         }
 
         espradio_restore_rom_ptrs();
-        ret = esp_wifi_internal_tx(s_active_if, buf, len);
+        ret = esp_wifi_internal_tx(ifx, buf, len);
     }
 
     if (ret != ESP_OK) {
@@ -517,6 +529,14 @@ int espradio_netif_tx(void *buf, uint16_t len) {
 
     s_tx_busy = 0;
     return ret;
+}
+
+int espradio_netif_tx(void *buf, uint16_t len) {
+    return espradio_netif_tx_ifx(WIFI_IF_STA, buf, len);
+}
+
+int espradio_netif_ap_tx(void *buf, uint16_t len) {
+    return espradio_netif_tx_ifx(WIFI_IF_AP, buf, len);
 }
 
 void espradio_netif_tx_stats(uint32_t *attempts, uint32_t *fail_nomem,
@@ -533,7 +553,11 @@ void espradio_netif_tx_stats(uint32_t *attempts, uint32_t *fail_nomem,
 }
 
 esp_err_t espradio_netif_get_mac(uint8_t mac[6]) {
-    return esp_wifi_get_mac(s_active_if, mac);
+    return esp_wifi_get_mac(WIFI_IF_STA, mac);
+}
+
+esp_err_t espradio_netif_get_ap_mac(uint8_t mac[6]) {
+    return esp_wifi_get_mac(WIFI_IF_AP, mac);
 }
 
 uint32_t espradio_netif_rx_cb_count(void) { return s_rx_cb_count; }
