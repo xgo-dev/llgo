@@ -132,7 +132,7 @@ func main() {
 func TestNativeUnsupportedControlsFailBeforeLoading(t *testing.T) {
 	dir := t.TempDir()
 	for _, command := range []string{"build", "install", "run", "cmptest", "test"} {
-		for _, control := range []string{"-race", "-msan", "-asan", "-pgo=off", "-trimpath", "-work", "-n", "-gcflags=-live", "-ldflags=-X main.Version=1"} {
+		for _, control := range []string{"-race", "-msan", "-asan", "-trimpath", "-work", "-n", "-gcflags=-live", "-ldflags=-X main.Version=1"} {
 			t.Run(command+control, func(t *testing.T) {
 				out, code := nativeCommand(t, dir, nil, command, control, "./nonexistent-package")
 				if code == 0 || !strings.Contains(out, "unsupported") || strings.Contains(out, "nonexistent-package") {
@@ -215,7 +215,7 @@ func TestMonitorHelpDoesNotRequireGoDefaultsOrToolchain(t *testing.T) {
 
 func TestNativeGOFLAGSCannotBypassUnsupportedControls(t *testing.T) {
 	dir := t.TempDir()
-	for _, value := range []string{"-race", "-gcflags=-live", "-pgo=off"} {
+	for _, value := range []string{"-race", "-gcflags=-live"} {
 		for _, command := range []string{"build", "install", "run", "test"} {
 			out, code := nativeCommand(t, dir, []string{"GOFLAGS=" + value}, command, "./missing")
 			if code == 0 || !strings.Contains(out, "unsupported") {
@@ -228,6 +228,48 @@ func TestNativeGOFLAGSCannotBypassUnsupportedControls(t *testing.T) {
 	out, code := nativeCommand(t, dir, []string{"GOENV=" + goenv, "GOFLAGS="}, "build", "./missing")
 	if code == 0 || !strings.Contains(out, "unsupported") {
 		t.Fatalf("persisted GOFLAGS exit=%d output=%s", code, out)
+	}
+}
+
+func TestNativePGOReachesProfileLoader(t *testing.T) {
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	const profile = "missing-profile.pgo"
+	for _, tc := range []struct {
+		args []string
+		env  []string
+	}{
+		{[]string{"build", "-pgo=" + profile, "."}, nil},
+		{[]string{"test", ".", "-pgo=" + profile}, nil},
+		{[]string{"build", "."}, []string{"GOFLAGS=-pgo=" + profile}},
+	} {
+		out, code := nativeCommand(t, dir, tc.env, tc.args...)
+		if code != 1 || !strings.Contains(out, filepath.Join(dir, profile)) {
+			t.Fatalf("%v %v exit=%d output=%s", tc.env, tc.args, code, out)
+		}
+	}
+}
+
+func TestNativePGODefaultAndOff(t *testing.T) {
+	dir := t.TempDir()
+	nativeFile(t, filepath.Join(dir, "go.mod"), "module example.com/pgo\ngo 1.27.0\n")
+	nativeFile(t, filepath.Join(dir, "main.go"), "package main\nfunc main() { println(42) }\n")
+	// Loading this file would fail. Both ordinary builds and an explicit
+	// -pgo=off overriding GOFLAGS must ignore it.
+	nativeFile(t, filepath.Join(dir, "default.pgo"), "invalid CPU profile")
+	for _, tc := range []struct {
+		args []string
+		env  []string
+	}{
+		{[]string{"run", "."}, nil},
+		{[]string{"run", "-pgo=off", "."}, []string{"GOFLAGS=-pgo=auto"}},
+	} {
+		out, code := nativeCommand(t, dir, tc.env, tc.args...)
+		if code != 0 || strings.TrimSpace(out) != "42" {
+			t.Fatalf("%v %v exit=%d output=%s", tc.env, tc.args, code, out)
+		}
 	}
 }
 

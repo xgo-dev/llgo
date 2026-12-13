@@ -77,13 +77,10 @@ define void @asmEntry(ptr %fn) {
 
 func TestWasiSizePruningAssemblySystemRegisters(t *testing.T) {
 	goroot := t.TempDir()
-	dir := filepath.Join(goroot, "src", "internal", "cpu")
-	pkg := &packages.Package{PkgPath: "internal/cpu", Dir: dir}
-	path := filepath.Join(dir, "cpu_arm64.s")
 	const read = `%n = call i64 asm sideeffect "mrs $0, ID_AA64ISAR0_EL1", "=r"()`
 	for _, tc := range []struct {
-		name, call   string
-		native, want bool
+		name, pkgPath, call string
+		native, want        bool
 	}{
 		{name: "read", call: read, native: true, want: true},
 		{name: "write", call: `call void asm sideeffect "msr S3_3_C4_C2_5, $0", "r,~{memory}"(i64 1)`, native: true, want: true},
@@ -92,13 +89,25 @@ func TestWasiSizePruningAssemblySystemRegisters(t *testing.T) {
 		{name: "x86 escape", call: `call void asm sideeffect "cpuid; call other", ""()`, native: true},
 		{name: "wasm", call: read},
 		{name: "escape", call: strings.Replace(read, "EL1", "EL1; bl external", 1), native: true},
+		{name: "ARM64 AES", pkgPath: "internal/runtime/maps", call: `call void asm ".inst 0x4e284820", ""()`, native: true, want: true},
+		{name: "raw branch", pkgPath: "internal/runtime/maps", call: `call void asm ".inst 0xd63f0000", ""()`, native: true},
+		{name: "DIT barrier", pkgPath: "internal/runtime/sys", call: `call void asm sideeffect "dsb #7", "~{memory}"()`, native: true, want: true},
+		{name: "Linux ARM64 syscall", pkgPath: "internal/runtime/syscall/linux", call: `call void asm sideeffect "svc #0", "~{memory}"()`, native: true, want: true},
+		{name: "Linux AMD64 syscall", pkgPath: "internal/runtime/syscall/linux", call: `call void asm sideeffect "syscall", "~{memory}"()`, native: true, want: true},
+		{name: "unknown syscall wrapper", call: `call void asm sideeffect "syscall", "~{memory}"()`, native: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			pkgPath := tc.pkgPath
+			if pkgPath == "" {
+				pkgPath = "internal/cpu"
+			}
+			dir := filepath.Join(goroot, "src", filepath.FromSlash(pkgPath))
+			pkg := &packages.Package{PkgPath: pkgPath, Dir: dir}
 			mod := parseWasmAggregateIR(t, "define void @asmEntry() { "+tc.call+" ret void }")
 			in := &linkPruningInputs{goroot: goroot, nativeFormat: tc.native}
-			in.collectAsmReferences(pkg, path, &Config{}, mod)
+			in.collectAsmReferences(pkg, filepath.Join(dir, "native.s"), &Config{}, mod)
 			if got := in.opaqueAsmPkg == ""; got != tc.want {
-				t.Fatalf("register instruction modeled as closed = %v, want %v", got, tc.want)
+				t.Fatalf("inline assembly modeled as closed = %v, want %v", got, tc.want)
 			}
 		})
 	}

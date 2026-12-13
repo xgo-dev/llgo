@@ -7,29 +7,19 @@ import "github.com/xgo-dev/llvm"
 const X86VPCLMUL512Attribute = "llgo.x86.vpclmul512"
 const vpclmul512Query = "x86.avx512vpclmulqdq"
 
+// Go 1.27 reports PCLMULQDQ independently of AVX512VPCLMULQDQ.
+// LLVM's +vpclmulqdq also enables +pclmul and may narrow a vector product.
+const featurePCLMULQDQ = 1 << 20
+
 var pclmulIntrinsic = map[int]string{
-	2: "llvm.x86.pclmulqdq.256",
+	2: "llvm.x86.pclmulqdq",
 	4: "llvm.x86.pclmulqdq.256",
 	8: "llvm.x86.pclmulqdq.512",
 }
 
 func emitVPCLMUL(b llvm.Builder, x, y llvm.Value, selector uint64) llvm.Value {
-	result := x.Type()
-	offset := llvm.ConstInt(result.Context().Int64Type(), 0, false)
-	if result.VectorSize() == 2 {
-		// VEX.128 needs the separate PCLMULQDQ bit, and EVEX.128 needs AVX512VL.
-		// VEX.256 is covered by the VPCLMULQDQ guard. Its halves are independent.
-		wide := llvm.VectorType(result.ElementType(), 4)
-		insert := llvm.LookupIntrinsicID("llvm.vector.insert")
-		x = b.CreateIntrinsic(wide, insert, []llvm.Value{llvm.Undef(wide), x, offset}, "")
-		y = b.CreateIntrinsic(wide, insert, []llvm.Value{llvm.Undef(wide), y, offset}, "")
-	}
-	intrinsic := pclmulIntrinsic[result.VectorSize()]
-	product := b.CreateIntrinsic(x.Type(), llvm.LookupIntrinsicID(intrinsic), []llvm.Value{
-		x, y, llvm.ConstInt(result.Context().Int8Type(), selector, false),
+	t := x.Type()
+	return b.CreateIntrinsic(t, llvm.LookupIntrinsicID(pclmulIntrinsic[t.VectorSize()]), []llvm.Value{
+		x, y, llvm.ConstInt(t.Context().Int8Type(), selector, false),
 	}, "")
-	if product.Type() != result {
-		return b.CreateIntrinsic(result, llvm.LookupIntrinsicID("llvm.vector.extract"), []llvm.Value{product, offset}, "")
-	}
-	return product
 }

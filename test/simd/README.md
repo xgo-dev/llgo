@@ -327,16 +327,14 @@ valid constant selectors describe an LLVM shuffle in the caller, including
 each independent 128-bit group of a YMM or ZMM input. Dynamic and
 out-of-range selectors follow the original Go method.
 
-A direct `archsimd.X86.AVX512VPCLMULQDQ()` guard allows one packed
-carryless multiply on `Uint64x2`, `Uint64x4`, or `Uint64x8`. The method
-selects one half of each input's 128-bit group. For `Uint64x2`, LLGo uses
-the 256-bit instruction and returns its low 128 bits. The VEX.128 encoding
-requires the separate PCLMULQDQ feature. A guard that also checks
-`archsimd.X86.AVX512()` observes both Go predicates. With independent
-guards, a version can call a shared hardware helper if the operands fit
-its register width. The register width alone does not authorize the multiply.
-Disabling the predicate with `GODEBUG=cpu.vpclmulqdq=off` takes the
-source's fallback branch.
+Under a direct `archsimd.X86.AVX512VPCLMULQDQ()` guard, LLGo selects
+the hardware multiply when Go also reports PCLMULQDQ. LLVM can use the
+128-bit instruction for `Uint64x2` or narrow a wider product when only
+its low lanes are used. With `GODEBUG=cpu.pclmulqdq=off`, the public
+Go 1.27 guard can still be true and the portable multiply computes the
+same result. With `GODEBUG=cpu.vpclmulqdq=off`, the public guard is false
+and the program takes its own fallback branch. Independent guards such as
+`archsimd.X86.AVX512()` keep their Go semantics.
 
 The same local selection applies to full-vector indexed permutations,
 two-source funnel shifts, packed compression, rotations, leading-zero counts

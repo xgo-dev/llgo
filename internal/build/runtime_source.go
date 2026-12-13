@@ -12,6 +12,8 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+
+	llplan9asm "github.com/xgo-dev/llgo/internal/plan9asm"
 )
 
 // Runtime source reuse is deliberately a small allowlist. The destinations are
@@ -46,8 +48,11 @@ func runtimeSourceOverlay(base map[string][]byte, runtimeDir, goroot, goVersion 
 	if err != nil {
 		return nil, err
 	}
+	if rel := llplan9asm.SDKReleaseVersion(goVersion); rel != "" {
+		goVersion = rel
+	}
 	indexType := "int"
-	if version.Compare(sourceLanguageVersion(goVersion), "go1.27") >= 0 {
+	if version.Compare(goVersion, "go1.27") >= 0 {
 		indexType = "uint"
 	}
 	want := map[string]string{
@@ -124,7 +129,7 @@ func runtimeSourceOverlay(base map[string][]byte, runtimeDir, goroot, goVersion 
 		out[filepath.Join(runtimeDir, "internal", "runtime", name+"_goroot.go")] = data
 	}
 
-	if version.Compare(sourceLanguageVersion(goVersion), "go1.23") < 0 {
+	if version.Compare(goVersion, "go1.23") < 0 {
 		return out, nil // SetCrashOutput was introduced in Go 1.23.
 	}
 	src, fset, file, err = load("runtime.go")

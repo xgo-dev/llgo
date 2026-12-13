@@ -70,6 +70,12 @@ type aBuilder struct {
 	// failure block, which machine block placement can move away from it.
 	PanicSite func(Builder)
 
+	// InlineCallHook lets the frontend import an optimization-only body for a
+	// direct call emitted during lowering (for example runtime.NewSlice2).
+	// It is nil for synthetic builders and for callers that do not request
+	// cross-package inline-body imports.
+	InlineCallHook func(name string)
+
 	diScopeCache map[*types.Scope]DIScope // avoid duplicated DILexicalBlock(s)
 	diFuncScope  *types.Scope
 	// diLocation mirrors the LLVM builder state. Route every debug-location

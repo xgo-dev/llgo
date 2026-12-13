@@ -4,6 +4,7 @@ import (
 	"unsafe"
 
 	c "github.com/xgo-dev/llgo/runtime/internal/clite"
+	llruntime "github.com/xgo-dev/llgo/runtime/internal/runtime"
 	"github.com/xgo-dev/llgo/runtime/internal/sync/atomic"
 )
 
@@ -103,34 +104,5 @@ func memmove(dst, src unsafe.Pointer, n uintptr) {
 //go:linkname memclrNoHeapPointers runtime.memclrNoHeapPointers
 //go:nosplit
 func memclrNoHeapPointers(ptr unsafe.Pointer, n uintptr) {
-	if n == 0 {
-		return
-	}
-	if (uintptr(ptr)|n)&(memoryHookWordSize-1) == 0 {
-		// This hook also underlies pointer-bearing clears in Go, so aligned
-		// pointer-sized words must become zero without tearing at every size.
-		// Unordered stores provide atomicity without synchronization fences.
-		if n <= 2*memoryHookWordSize {
-			atomic.StoreUnordered((*uintptr)(ptr), uintptr(0))
-			atomic.StoreUnordered((*uintptr)(unsafe.Add(ptr, n-memoryHookWordSize)), uintptr(0))
-			return
-		}
-		offset := uintptr(0)
-		for n-offset >= memoryHookBlockWords*memoryHookWordSize {
-			atomic.StoreUnordered((*uintptr)(unsafe.Add(ptr, offset)), uintptr(0))
-			atomic.StoreUnordered((*uintptr)(unsafe.Add(ptr, offset+memoryHookWordSize)), uintptr(0))
-			atomic.StoreUnordered((*uintptr)(unsafe.Add(ptr, offset+2*memoryHookWordSize)), uintptr(0))
-			atomic.StoreUnordered((*uintptr)(unsafe.Add(ptr, offset+3*memoryHookWordSize)), uintptr(0))
-			atomic.StoreUnordered((*uintptr)(unsafe.Add(ptr, offset+4*memoryHookWordSize)), uintptr(0))
-			atomic.StoreUnordered((*uintptr)(unsafe.Add(ptr, offset+5*memoryHookWordSize)), uintptr(0))
-			atomic.StoreUnordered((*uintptr)(unsafe.Add(ptr, offset+6*memoryHookWordSize)), uintptr(0))
-			atomic.StoreUnordered((*uintptr)(unsafe.Add(ptr, offset+7*memoryHookWordSize)), uintptr(0))
-			offset += memoryHookBlockWords * memoryHookWordSize
-		}
-		for ; offset < n; offset += memoryHookWordSize {
-			atomic.StoreUnordered((*uintptr)(unsafe.Add(ptr, offset)), uintptr(0))
-		}
-		return
-	}
-	c.Memset(ptr, 0, n)
+	llruntime.MemclrNoHeapPointers(ptr, n)
 }

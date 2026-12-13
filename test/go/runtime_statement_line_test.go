@@ -269,11 +269,18 @@ func runtimeStatementReslicePanic() {
 
 func checkRecoveredIndirectPanicLine(t *testing.T) {
 	checkRecoveredPanicLine(t, "runtimeStatementIndirectBoundsPanic", runtimeStatementMarkerLine(t, "// INDIRECT_BOUNDS_PANIC_MARK"), runtimeStatementIndirectBoundsPanic)
+	checkRecoveredPanicLine(t, "runtimeStatementIndirectSlicePanic", runtimeStatementMarkerLine(t, "// INDIRECT_SLICE_PANIC_MARK"), runtimeStatementIndirectSlicePanic)
 }
 
 func runtimeStatementIndirectBoundsPanic() {
 	values := []int{0}
 	_ = values[1] // INDIRECT_BOUNDS_PANIC_MARK
+}
+
+func runtimeStatementIndirectSlicePanic() {
+	values := []int{0}
+	end := 2
+	_ = values[1:end] // INDIRECT_SLICE_PANIC_MARK
 }
 
 func checkRecoveredPanicLine(t *testing.T, function string, want int, panicFunc func()) {

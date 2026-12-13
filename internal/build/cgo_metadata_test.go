@@ -98,8 +98,9 @@ func TestDevelopmentToolchainReleaseTags(t *testing.T) {
 		t.Fatalf("release tags for %s: %v, %v", v, tags, err)
 	}
 	for _, version := range []string{"go1.27rc1", "go1.27.3", "devel go1.27-abc"} {
-		if got := sourceLanguageVersion(version); got != "go1.27" {
-			t.Errorf("%s selected %s", version, got)
+		tags, err := releaseTagsForGoVersion(version)
+		if err != nil || len(tags) == 0 || tags[len(tags)-1] != "go1.27" {
+			t.Errorf("release tags for %s: %v, %v", version, tags, err)
 		}
 	}
 }
