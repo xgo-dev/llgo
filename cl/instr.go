@@ -1158,7 +1158,7 @@ func memoryProfileInstructionMayAllocate(instr ssa.Instruction) bool {
 		*ssa.Defer, *ssa.Go, *ssa.MapUpdate, *ssa.Send:
 		return true
 	case *ssa.BinOp:
-		return instr.Op == token.ADD && types.Identical(instr.Type(), types.Typ[types.String])
+		return instr.Op == token.ADD && isStringType(instr.Type())
 	case *ssa.Convert:
 		return memoryProfileConvertMayAllocate(instr.X.Type(), instr.Type())
 	case *ssa.MultiConvert:
