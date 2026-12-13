@@ -22,11 +22,10 @@ and linked strictly on demand (unused stacks add zero Flash/SRAM overhead):
 
 ## Peripherals & Other Packages
 
-- **Bare-metal MMIO drivers implemented**: `pkg/esp/gpio`, `pkg/esp/i2c`,
+- **Bare-metal MMIO & storage drivers implemented**: `pkg/esp/nvs` (ESP-IDF NVS v2 flash format, C3 & S31), `pkg/esp/gpio`, `pkg/esp/i2c`,
   `pkg/esp/uart`, `pkg/esp/spi`, `pkg/esp/i2s`, `pkg/esp/adc`, `pkg/esp/temp`,
   `pkg/esp/touch`, `pkg/esp/bmperf`.
-- **API & host stubs (bare-metal implementation planned)**: `pkg/esp/nvs`,
-  `pkg/esp/tls`, `pkg/esp/opus`, `pkg/esp/lpcore`, `pkg/esp/wakenet`.
+- **API & host stubs (bare-metal implementation planned)**: `pkg/esp/tls`, `pkg/esp/opus`, `pkg/esp/lpcore`, `pkg/esp/wakenet`.
 - **Shared error base**: `pkg/esp/esperr` (Go-idiomatic `errors.Is` / `errors.As`
   sentinels preserving raw ESP/lwIP codes).
 
@@ -55,5 +54,6 @@ pkg/esp/<name>/
 - `_demo/esp-espnow-c3`: ESP32-C3 bare-metal ESP-NOW
 - `_demo/esp-ble-c3`: ESP32-C3 bare-metal BLE (NimBLE scan + GATT + advertising)
 - `_demo/esp-coex-c3`: ESP32-C3 WiFi + BLE software coexistence (`libcoexist.a`)
+- `_demo/esp-nvs-c3`: ESP32-C3 bare-metal NVS v2 flash persistence
 - `_demo/esp-bt-s31`: ESP32-S31 shared Bluedroid BTDM Classic SPP + BLE dual-mode (`esp-emu` + `bumble_spp_peer.py`)
 - `_demo/esp-baremetal-periph`: Bare-metal peripheral probes

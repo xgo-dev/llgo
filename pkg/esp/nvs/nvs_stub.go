@@ -1,7 +1,8 @@
-// Host build (go build / go vet / gopls): the C glue only exists in the
-// ESP-IDF link environment, so every binding returns errUnsupported. It lies
-// between the real esp_err ranges so it can never be mistaken for one.
-// Nothing here is meant to run on a host.
+//go:build !(llgo && baremetal && (esp32c3 || esp32s31))
+
+// Host build (go build / go vet / gopls): the bare-metal flash driver only
+// exists on supported ESP32 targets, so every binding returns errUnsupported.
+// It lies between the real esp_err ranges so it can never be mistaken for one.
 package nvs
 
 const errUnsupported = 0x7F00

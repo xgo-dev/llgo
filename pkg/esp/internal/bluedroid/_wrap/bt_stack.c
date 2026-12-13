@@ -413,23 +413,23 @@ void *__wrap__sbrk(int incr) {
 typedef uint32_t nvs_handle_t;
 #define NVS_READWRITE 1
 #define ESP_ERR_NVS_NOT_INITIALIZED 0x1101
-int nvs_flash_init(void) { return ESP_OK; }
-int nvs_open(const char *name, unsigned int open_mode, nvs_handle_t *out_handle) {
+__attribute__((weak)) int nvs_flash_init(void) { return ESP_OK; }
+__attribute__((weak)) int nvs_open(const char *name, unsigned int open_mode, nvs_handle_t *out_handle) {
     (void)name; (void)open_mode; (void)out_handle;
     return ESP_ERR_NVS_NOT_INITIALIZED;
 }
-void nvs_close(nvs_handle_t handle) { (void)handle; }
-int nvs_commit(nvs_handle_t handle) { (void)handle; return 0; }
-int nvs_get_blob(nvs_handle_t handle, const char *key, void *out_value, size_t *length) {
+__attribute__((weak)) void nvs_close(nvs_handle_t handle) { (void)handle; }
+__attribute__((weak)) int nvs_commit(nvs_handle_t handle) { (void)handle; return 0; }
+__attribute__((weak)) int nvs_get_blob(nvs_handle_t handle, const char *key, void *out_value, size_t *length) {
     (void)handle; (void)key; (void)out_value; (void)length; return ESP_ERR_NVS_NOT_INITIALIZED;
 }
-int nvs_set_blob(nvs_handle_t handle, const char *key, const void *value, size_t length) {
+__attribute__((weak)) int nvs_set_blob(nvs_handle_t handle, const char *key, const void *value, size_t length) {
     (void)handle; (void)key; (void)value; (void)length; return ESP_ERR_NVS_NOT_INITIALIZED;
 }
-int nvs_erase_key(nvs_handle_t handle, const char *key) {
+__attribute__((weak)) int nvs_erase_key(nvs_handle_t handle, const char *key) {
     (void)handle; (void)key; return ESP_ERR_NVS_NOT_INITIALIZED;
 }
-int nvs_erase_all(nvs_handle_t handle) {
+__attribute__((weak)) int nvs_erase_all(nvs_handle_t handle) {
     (void)handle; return ESP_ERR_NVS_NOT_INITIALIZED;
 }
 

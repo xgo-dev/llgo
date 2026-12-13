@@ -1,0 +1,55 @@
+//go:build llgo && baremetal && esp32c3
+
+package flash
+
+import "unsafe"
+
+const (
+	LLGoPackage = "link"
+	LLGoFiles   = "_wrap/flash_esp32c3.c"
+)
+
+//go:linkname cFlashRead C.llgo_esp_flash_read
+func cFlashRead(offset uint32, dst unsafe.Pointer, n uint32) int32
+
+//go:linkname cFlashWrite C.llgo_esp_flash_write
+func cFlashWrite(offset uint32, src unsafe.Pointer, n uint32) int32
+
+//go:linkname cFlashEraseSector C.llgo_esp_flash_erase_sector
+func cFlashEraseSector(sector uint32) int32
+
+type romFlash struct{}
+
+var defaultDev romFlash
+
+// Default returns the chip's internal SPI flash device.
+func Default() Device { return defaultDev }
+
+func (romFlash) SectorSize() uint32 { return SectorSize }
+
+func (romFlash) Read(offset uint32, dst []byte) error {
+	if len(dst) == 0 {
+		return nil
+	}
+	if cFlashRead(offset, unsafe.Pointer(&dst[0]), uint32(len(dst))) != 0 {
+		return ErrFlashIO
+	}
+	return nil
+}
+
+func (romFlash) Write(offset uint32, src []byte) error {
+	if len(src) == 0 {
+		return nil
+	}
+	if cFlashWrite(offset, unsafe.Pointer(&src[0]), uint32(len(src))) != 0 {
+		return ErrFlashIO
+	}
+	return nil
+}
+
+func (romFlash) EraseSector(sector uint32) error {
+	if cFlashEraseSector(sector) != 0 {
+		return ErrFlashIO
+	}
+	return nil
+}
