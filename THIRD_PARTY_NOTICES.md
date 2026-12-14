@@ -91,7 +91,7 @@ libc++abi, and libunwind.
 When using ESP payload 23.1.6_20261118.3, the macOS/arm64 and Linux/amd64
 archives also carry the LLVM 23.1.7 compiler-rt
 instrumentation profile library from conda-forge, with its license in
-`crosscompile/clang/LICENSE-compiler-rt-profile.txt`. [conda-forge compiler-rt](https://github.com/conda-forge/compiler-rt-feedstock)
+`crosscompile/clang/third-party-licenses/COMPILER-RT-LICENSE.txt`. [conda-forge compiler-rt](https://github.com/conda-forge/compiler-rt-feedstock)
 
 LLVM, Clang, LLD, libc++, libc++abi, libunwind, compiler-rt, and other
 LLVM-project components are licensed under Apache License 2.0 with LLVM

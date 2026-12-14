@@ -32,8 +32,8 @@ GO
 llgo build -O2 -lto=thin -llvmpgo=generate -o train .
 LLVM_PROFILE_FILE="$work/train.profraw" ./train
 "$llvm_bin/llvm-profdata" merge -o train.profdata train.profraw
-"$llvm_bin/llvm-profdata" show --counts --function=releasePGOBranch train.profdata > counts.txt
-grep -F releasePGOBranch counts.txt
+"$llvm_bin/llvm-profdata" show --counts --function=main.releasePGOBranch train.profdata > counts.txt
+grep -Eq 'Block counts: \[[^]]*[1-9][0-9]*' counts.txt
 llgo build -O2 -lto=thin -llvmpgo=train.profdata -o app .
 LLVM_PROFILE_FILE="$work/release.profraw" ./app
 test ! -e release.profraw
