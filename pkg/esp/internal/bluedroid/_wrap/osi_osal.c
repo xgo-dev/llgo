@@ -155,6 +155,8 @@ static osal_isr_ring_t *s_isr_rings[OSAL_ISR_RING_MAX];
 volatile uint32_t llgo_osal_isr_put_count;
 volatile uint32_t llgo_osal_isr_put_last_line;
 
+static void *osal_arena_malloc(size_t req);
+
 int32_t llgo_osal_isr_ring_put(uint32_t handle, void *item, uint32_t item_size) {
     llgo_osal_isr_put_count++;
     if (handle == 0 || handle > OSAL_ISR_RING_MAX) {
@@ -162,7 +164,17 @@ int32_t llgo_osal_isr_ring_put(uint32_t handle, void *item, uint32_t item_size) 
     }
     osal_isr_ring_t *r = s_isr_rings[handle - 1];
     if (r == 0) {
-        return 0;
+        /* Lazy ring: any queue can gain ISR/timer-goroutine staging (the BT
+         * callout path posts event pointers here from the runtime's timer
+         * goroutine, which cannot touch Go channels). Item size comes from
+         * the first post. */
+        r = osal_arena_malloc(sizeof(osal_isr_ring_t));
+        if (r == 0) {
+            return 0;
+        }
+        memset(r, 0, sizeof(*r));
+        r->item_size = item_size > 64 ? 64 : (uint32_t)item_size;
+        s_isr_rings[handle - 1] = r;
     }
     /* Same-hart producer/consumer: the mask only guards against re-entrant
      * pushes from nested interrupts. */

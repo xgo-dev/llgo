@@ -50,15 +50,17 @@ func llgo_gc_set_world_hooks(suspendFn, resumeFn unsafe.Pointer) {
 }
 
 func gcWorldSuspend() {
-	if cWorldSuspendPtr != nil {
-		(*(*func())(unsafe.Pointer(&cWorldSuspendPtr)))()
-	}
+	// DISABLED, empirically: masking MTIE + the external CLIC lines around
+	// the collection cycle corrupted the runtime timer table on the S31 -
+	// live panics ("time: Stop called on uninitialized Timer", "channel
+	// operation from outside synctest bubble") with the BT callout period
+	// active, both gone the moment the hooks return no-ops. The deferred
+	// machine ticks race the runtime timer list. The mark/ssetState race
+	// this hook was built for needs a different cure (alloc-free blob
+	// bridges), not wider masking.
 }
 
 func gcWorldResume() {
-	if cWorldResumePtr != nil {
-		(*(*func())(unsafe.Pointer(&cWorldResumePtr)))()
-	}
 }
 
 //export llgo_gc_set_alloc_hooks

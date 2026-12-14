@@ -219,7 +219,21 @@ static inline void evq_put_impl(struct btdm_osal_eventq *evq, struct btdm_osal_e
     }
 }
 
+volatile uint32_t llgo_osal_null_event_drops;
+
 void wr_btdm_osal_eventq_put(struct btdm_osal_eventq *evq, struct btdm_osal_event *ev) {
+    /* Unregistered-callback guard: a callout armed before its event fn was
+     * set posts an event whose fn is NULL; the consumer would dispatch it
+     * and jump through NULL. Drop and count. */
+    struct btdm_osal_event_freertos *e = ev_impl(ev);
+    if (e && e->fn == NULL) {
+        extern volatile uint32_t llgo_osal_null_event_drops;
+        llgo_osal_null_event_drops++;
+        if (llgo_osal_null_event_drops <= 4) {
+            llgo_bt_ets_printf("btdm: dropped NULL-fn event\n");
+        }
+        return;
+    }
     evq_put_impl(evq, ev, false);
 }
 
@@ -350,7 +364,28 @@ static void callout_timer_cb(void *arg) {
     struct llgo_callout *co = (struct llgo_callout *)arg;
     btdm_stat_callout_fires++;
     if (co->evq) {
-        wr_btdm_osal_eventq_put(co->evq, &co->ev);
+        /* The esp_timer callback runs on the runtime's timer goroutine,
+         * outside the scheduling bubble the eventq's Go channel belongs to -
+         * any channel operation from here panics ("channel operation from
+         * outside synctest bubble"), which is exactly what happened the
+         * first time a callout was actually armed (real NVS bring-up arms
+         * the config periodic). Deliver through the ISR staging ring
+         * instead: pure C ring on the arena, zero Go, and the consumer's
+         * queue recv polls it before every park. */
+        struct btdm_osal_eventq_freertos *q = (struct btdm_osal_eventq_freertos *)co->evq;
+        struct btdm_osal_event *ev = &co->ev;
+        struct btdm_osal_event_freertos *e = ev_impl(ev);
+        if (e && e->fn == NULL) {
+            extern volatile uint32_t llgo_osal_null_event_drops;
+            llgo_osal_null_event_drops++;
+            return;
+        }
+        if (e->queued) return;
+        e->queued = true;
+        extern int32_t llgo_osal_isr_ring_put(uint32_t handle, void *item, uint32_t item_size);
+        if (llgo_osal_isr_ring_put((uint32_t)(uintptr_t)q->q, &ev, sizeof(ev)) != 0) {
+            e->queued = false; /* ring full: the next fire retries */
+        }
     } else {
         wr_btdm_osal_event_run(&co->ev);
     }

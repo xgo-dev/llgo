@@ -272,21 +272,18 @@ func semTake(h uintptr, tickMs uint32) (ok bool) {
 	}
 	prev := curTaskValue()
 	if tickMs == timeBlocking {
-		timer := time.NewTimer(queuePollSlice)
+		// Sleep-poll, not channels or Go timers: the runtime's timer
+		// goroutine lives outside every scheduling bubble, so any
+		// time.NewTimer/time.After channel fired from it panics with
+		// "channel operation from outside synctest bubble". The fiber
+		// sleep is WFI-based and legal from any goroutine.
 		for {
 			parkIdle()
-			timer.Reset(queuePollSlice)
-			select {
-			case <-s.ch:
-				timer.Stop()
-				select {
-				case <-timer.C:
-				default:
-				}
+			if s.tryTake() {
 				slotSet(prev)
 				return true
-			case <-timer.C:
 			}
+			time.Sleep(queuePollSlice)
 		}
 	}
 	parkIdle()
@@ -613,12 +610,6 @@ func queueRecv(h uintptr, item uintptr, tickMs uint32) bool {
 	prev := curTaskValue()
 	defer func() { slotSet(prev) }()
 	deadline := time.Now().Add(time.Duration(tickMs) * time.Millisecond)
-	var qtimer *time.Timer
-	defer func() {
-		if qtimer != nil {
-			qtimer.Stop()
-		}
-	}()
 	for {
 		// ISR-staged items first: the MAC ISR posts into the C staging ring
 		// (it must not touch Go state), so the bounded park below re-checks
@@ -662,24 +653,13 @@ func queueRecv(h uintptr, item uintptr, tickMs uint32) bool {
 			}
 		}
 		parkIdle()
-		if qtimer == nil {
-			// one timer per wait (multiple goroutines poll queues
-			// concurrently, so the timer cannot be shared); reset per slice
-			// - the classic stack polls at message rate and a fresh timer
-			// per slice would churn the GC heap away
-			qtimer = time.NewTimer(d)
-		} else {
-			if !qtimer.Stop() {
-				select {
-				case <-qtimer.C:
-				default:
-				}
-			}
-			qtimer.Reset(d)
-		}
+		// time.After per slice, not a NewTimer+Stop+Reset cycle - the
+		// runtime's Reset breaks the internal timer entry on this sequence
+		// (same live panic as semTake). Slices are 10ms; the churn is
+		// per-slice on the Go heap and stays trivial post-arena.
 		select {
 		case <-wake:
-		case <-qtimer.C:
+		case <-time.After(d):
 		}
 	}
 }
