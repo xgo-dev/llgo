@@ -42,9 +42,11 @@ func main() {
 	}
 	println("SPP listening SCN=1")
 
-	for i := 1; i <= 6; i++ {
+	for i := 1; i <= 8; i++ {
 		time.Sleep(4 * time.Second)
-		println("=== DUMP t=", i*4, "s ===")
-		bt.DebugEMS()
+		println("=== CLKDUMP t=", i*4, "s ===")
+		bt.DebugClock()
 	}
+	println("=== EMS final ===")
+	bt.DebugEMS()
 }

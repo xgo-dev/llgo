@@ -546,6 +546,10 @@ func Ready() bool { return readyBT() == 1 }
 // Bare-metal diagnostics only; a no-op return value elsewhere.
 func DebugEMS() { diagDump() }
 
+// DebugClock prints the modem clock windows (MODEM_SYSCON / MODEM_LPCON /
+// HP_SYS_CLKRST) plus the OSAL trap counter - the bring-up diagnosis view.
+func DebugClock() { clkDump() }
+
 // Backend names the BT host stack this firmware runs, for logs and
 // diagnostics: "bluedroid" for the classic build, "none" when the build
 // carries no host. The glue selects the backend; a program's own code never

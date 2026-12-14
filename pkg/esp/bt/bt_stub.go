@@ -18,6 +18,8 @@ func deinitBT() int32 { return codeUnsupport }
 func readyBT() int32  { return 0 }
 
 func diagDump() int32 { return 0 }
+
+func clkDump() int32 { return 0 }
 func setName(name *uint8, n int32) int32 {
 	_, _ = name, n
 	return codeUnsupport

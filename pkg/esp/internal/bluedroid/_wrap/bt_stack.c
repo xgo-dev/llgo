@@ -337,8 +337,16 @@ void *bt_osi_mem_calloc_internal(size_t n, size_t size) { return llgo_osal_wifi_
 void bt_osi_mem_free_internal(void *ptr) { llgo_osal_free(ptr); }
 
 /* esp_security crypto lock API (esp_crypto_lock.c): one global recursive
- * lock is the upstream shape; the periph clock enable is a no-op because the
- * ECC block clock is always on in this build. */
+ * lock is the upstream shape. The periph-clock call is NOT a no-op: the
+ * tinycrypt port offloads secp192r1/secp256r1 point multiplication to the
+ * hardware ECC block, and this is the hook that turns its clocks on. With
+ * the stubbed version the ECC block stayed unclocked - the first key-pair
+ * generation at controller init read a dead peripheral and came back a zero
+ * point, which trips the odm_main.c:3126 assert in the blob. The sequence
+ * mirrors the upstream always-on path (esp_security/src/esp32s31/
+ * esp_crypto_clk.c esp_crypto_clk_always_on + ecc_ll power-up/reset
+ * deassert), matching the clock-gate state observed on the working IDF
+ * reference build: crypto sys/sec gates on, module resets deasserted. */
 void esp_crypto_ecc_lock_acquire(void);
 void esp_crypto_ecc_lock_release(void);
 void esp_crypto_ecc_enable_periph_clk(bool enable);
@@ -356,7 +364,45 @@ void esp_crypto_ecc_lock_release(void) {
     s_crypto_ecc_lock = 0;
     llgo_osal_crit_exit();
 }
-void esp_crypto_ecc_enable_periph_clk(bool enable) { (void)enable; }
+
+#define HP_SYS_CLKRST_BASE 0x20587000u
+#define HP_SYS_BASE 0x20586000u
+#define HP_SYS_CLKRST_CRYPTO_CTRL0 (*(volatile uint32_t *)(HP_SYS_CLKRST_BASE + 0x58))
+#define HP_SYS_ECC_MEM_LP_CTRL (*(volatile uint32_t *)(HP_SYS_BASE + 0x218))
+/* crypto_ctrl0 fields: [0] sys_clk_en, [1] crypto_rst_en, [2] sec_clk_en,
+ * [3] sec_rst_en, [12] ecc_clk_en, [13] ecc_rst_en, [17] ecdsa_rst_en */
+#define CRYPTO_SYS_CLK_EN (1u << 0)
+#define CRYPTO_CRYPTO_RST (1u << 1)
+#define CRYPTO_SEC_CLK_EN (1u << 2)
+#define CRYPTO_SEC_RST (1u << 3)
+#define CRYPTO_ECC_CLK_EN (1u << 12)
+#define CRYPTO_ECC_RST (1u << 13)
+#define CRYPTO_ECDSA_RST (1u << 17)
+
+static bool s_crypto_ecc_clk_on;
+static void esp_crypto_ecc_clk_bringup_once(void)
+{
+    if (s_crypto_ecc_clk_on) {
+        return;
+    }
+    uint32_t c = HP_SYS_CLKRST_CRYPTO_CTRL0;
+    c |= CRYPTO_SYS_CLK_EN | CRYPTO_SEC_CLK_EN | CRYPTO_ECC_CLK_EN;
+    c &= ~(CRYPTO_CRYPTO_RST | CRYPTO_SEC_RST | CRYPTO_ECC_RST | CRYPTO_ECDSA_RST);
+    HP_SYS_CLKRST_CRYPTO_CTRL0 = c;
+    /* one reset pulse on the ECC module now that its clock is live */
+    HP_SYS_CLKRST_CRYPTO_CTRL0 = c | CRYPTO_ECC_RST;
+    HP_SYS_CLKRST_CRYPTO_CTRL0 = c;
+    /* ECC memory power-up: force control, disable the low-power stage */
+    uint32_t m = HP_SYS_ECC_MEM_LP_CTRL;
+    m &= ~(1u << 2); /* LP_EN clear */
+    m |= (1u << 3);  /* LP_FORCE_CTRL set */
+    HP_SYS_ECC_MEM_LP_CTRL = m;
+    s_crypto_ecc_clk_on = true;
+}
+void esp_crypto_ecc_enable_periph_clk(bool enable) {
+    (void)enable; /* clocks stay on for the whole session once brought up */
+    esp_crypto_ecc_clk_bringup_once();
+}
 
 /* esp_clk_tree queries btdm_lp.c uses to size the BT LP timer: the S31
  * RC_SLOW source is the 136 kHz RC oscillator (btdm_lp.c's own log text),

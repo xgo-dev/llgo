@@ -214,7 +214,8 @@ void llgo_bt_clock_dump(void)
     volatile uint32_t *sys = (volatile uint32_t *)(uintptr_t)0x20109C00u;
     volatile uint32_t *lpc = (volatile uint32_t *)(uintptr_t)0x2010F000u;
     volatile uint32_t *hps = (volatile uint32_t *)(uintptr_t)0x20587000u;
-    printf("[clkdump] seq=%d\n", s_clkdump_n++);
+    extern volatile uint32_t llgo_osal_trap_count;
+    printf("[clkdump] seq=%d traps=%u\n", s_clkdump_n++, llgo_osal_trap_count);
     for (int w = 0; w < 16; w += 4) {
         printf("[clkdump] sys+%02x %08x %08x %08x %08x\n", w * 4,
                sys[w], sys[w+1], sys[w+2], sys[w+3]);
@@ -222,6 +223,10 @@ void llgo_bt_clock_dump(void)
     for (int w = 0; w < 16; w += 4) {
         printf("[clkdump] lpc+%02x %08x %08x %08x %08x\n", w * 4,
                lpc[w], lpc[w+1], lpc[w+2], lpc[w+3]);
+    }
+    for (int w = 0; w < 24; w += 4) {
+        printf("[clkdump] hps+%02x %08x %08x %08x %08x\n", w * 4,
+               hps[w], hps[w+1], hps[w+2], hps[w+3]);
     }
     printf("[clkdump] hps+40 %08x hps+180 %08x hps+1e0 %08x hps+68 %08x\n",
            hps[0x40/4], hps[0x180/4], hps[0x1e0/4], hps[0x68/4]);

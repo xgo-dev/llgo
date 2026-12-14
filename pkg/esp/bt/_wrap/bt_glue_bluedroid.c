@@ -375,6 +375,14 @@ int32_t llgo_bt_diag_dump(void)
     return 0;
 }
 
+void llgo_bt_clock_dump(void);
+
+int32_t llgo_bt_clk_dump(void)
+{
+    llgo_bt_clock_dump();
+    return 0;
+}
+
 int32_t llgo_bt_init(void)
 {
     if (s_ready) {
