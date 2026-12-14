@@ -6,7 +6,8 @@ package bt
 
 import (
 	"github.com/xgo-dev/llgo/pkg/esp/internal/bluedroid"
-	_ "unsafe" // for go:linkname
+	_ "github.com/xgo-dev/llgo/pkg/esp/nvs" // strong NVS exports for the host + PHY cal
+	_ "unsafe"                              // for go:linkname
 )
 
 //go:linkname glueABI C.llgo_bt_glue_abi

@@ -414,11 +414,25 @@ int32_t llgo_bt_init(void)
      * partition initialized every bring-up logs a config_save failure. The
      * partition is never formatted here - erasing is an application
      * decision, not a stack bring-up's. */
+    extern void llgo_bt_ets_printf(const char *fmt, ...);
+#ifndef LLGO_NVS_SKIP
     err = nvs_flash_init();
+#endif
+    llgo_bt_ets_printf("nvs: flash_init rc=0x%x\n", (unsigned)err);
     if (err != ESP_OK && err != ESP_ERR_NVS_NO_FREE_PAGES &&
         err != ESP_ERR_NVS_NEW_VERSION_FOUND) {
         return err;
     }
+#ifndef LLGO_NVS_SKIP
+    {
+        /* btc_config uses nvs_open("config"); probe the same call so the
+         * link's nvs wiring is visible at boot, not on a config failure. */
+        uint32_t h = 0;
+        int orc = nvs_open("config", 1, &h); /* NVS_READWRITE */
+        llgo_bt_ets_printf("nvs: open config rc=0x%x handle=%u\n",
+                           (unsigned)(orc < 0 ? (unsigned)-orc : (unsigned)orc), h);
+    }
+#endif
     if (s_uninit_sem == NULL) {
         s_uninit_sem = xSemaphoreCreateBinaryStatic(&s_uninit_sem_buf);
     }
