@@ -39,17 +39,42 @@ func hex(v uintptr) string {
 	return string(buf)
 }
 
-func main() {
-	println("=== bt bring-up heap sentinel ===")
-	buf := make([]byte, probeBytes)
-	addr := uintptr(unsafe.Pointer(&buf[0]))
-	println("sentinel addr=0x", hex(addr))
-	probeSet(addr, probeBytes/4)
-	probeFill()
-	if probeVerify(-2, 1) != -1 {
-		println("SENTINEL-FAIL before bring-up")
-		return
+const sentN = 48
+const sentBytes = 2048
+
+var sentBufs [][]byte
+
+// goSentinelCheck verifies every sentinel with a stride-7 byte walk using
+// the SAME per-sentinel salt the fill used, and returns (index, offset,
+// want, got) of the first dead one, or (-1,0,0,0).
+func goSentinelCheck() (int, uint32, byte, byte) {
+	for idx, b := range sentBufs {
+		salt := byte(idx*31 + 7)
+		for off := 0; off < len(b); off += 7 {
+			want := byte(idx*31) ^ byte(off) ^ salt
+			if b[off] != want {
+				return idx, uint32(off), want, b[off]
+			}
+		}
 	}
+	return -1, 0, 0, 0
+}
+
+func main() {
+	println("=== bt bring-up heap sentinel v2 (multi) ===")
+	// Interleave sentinels with real allocations so they scatter across the
+	// heap segments instead of clustering at the segment start.
+	for i := 0; i < sentN; i++ {
+		b := make([]byte, sentBytes)
+		salt := byte(i*31 + 7)
+		for off := 0; off < len(b); off += 7 {
+			b[off] = byte(i*31) ^ byte(off) ^ salt
+		}
+		sentBufs = append(sentBufs, b)
+		_ = make([]byte, 1536) // real-class allocation between sentinels
+	}
+	println("sentinels=", sentN, "first=0x", hex(uintptr(unsafe.Pointer(&sentBufs[0][0]))),
+		"last=0x", hex(uintptr(unsafe.Pointer(&sentBufs[sentN-1][0]))))
 
 	if err := bt.Init(); err != nil {
 		println("bt.Init err:", err.Error())
@@ -68,8 +93,12 @@ func main() {
 
 	for i := 0; ; i++ {
 		time.Sleep(2 * time.Second)
-		if probeVerify(int32(i), 1) != -1 {
-			println("SENTINEL TORN at idle ", i, " - parking for JTAG")
+		idx, off, want, got := goSentinelCheck()
+		if idx >= 0 {
+			b := sentBufs[idx]
+			println("SENTINEL TORN idx=", idx, " addr=0x", hex(uintptr(unsafe.Pointer(&b[0]))),
+				" off=", int(off), " want=0x", hex(uintptr(want)), " got=0x", hex(uintptr(got)),
+				" idle=", i, " - parking")
 			for {
 				time.Sleep(3600 * time.Second)
 			}
