@@ -45,7 +45,16 @@ static modem_lpcon_dev_t *const LPCON = (modem_lpcon_dev_t *)(uintptr_t)MODEM_LP
  * On bare-metal silicon without pmu_init(), PMU_HP_ACTIVE_DIG_ICG_MODEM_CODE
  * resets to 0 (bit 0); using 0x6 (bits 2|1 only) hardware-gates every modem
  * clock off in HP_ACTIVE and hangs the first read to 0x2010b000. */
-#define ICG_ACTIVE_MODEM 0xFu
+/* IDF working-state ICG maps captured on this board (see
+ * artifacts/IDF-BT-DIFF.md): the bt and fe domains run with map 0x4, the
+ * other modem domains with 0x6 - NOT the all-states 0xF mask this file
+ * used before. The original 0xF was chosen from a C-series reading of
+ * "0x6 gates the clocks off in HP_ACTIVE"; on the S31 the IDF stack runs
+ * the radio fine with exactly these values, and the previous 0xF state
+ * correlated with a dead radio. Match IDF bit-for-bit. */
+#define ICG_MAP_BT 0x4u
+#define ICG_MAP_FE 0x4u
+#define ICG_MAP_STD 0x6u
 
 static bool bt_clk_on;
 
@@ -97,14 +106,14 @@ void modem_clock_module_enable(shared_periph_module_t module) {
         if (!bt_clk_on) {
             int __DECLARE_RCC_ATOMIC_ENV = 0;
             hp_sys_clkrst_modem_on();
-            modem_syscon_ll_set_bt_icg_bitmap(SYSCON, ICG_ACTIVE_MODEM);
-            modem_syscon_ll_set_modem_periph_icg_bitmap(SYSCON, ICG_ACTIVE_MODEM);
-            modem_syscon_ll_set_fe_icg_bitmap(SYSCON, ICG_ACTIVE_MODEM);
-            modem_syscon_ll_set_ieee802154_icg_bitmap(SYSCON, ICG_ACTIVE_MODEM);
-            modem_syscon_ll_set_wifi_icg_bitmap(SYSCON, ICG_ACTIVE_MODEM);
-            modem_syscon_ll_set_modem_apb_icg_bitmap(SYSCON, ICG_ACTIVE_MODEM);
-            modem_lpcon_ll_set_coex_icg_bitmap(LPCON, ICG_ACTIVE_MODEM);
-            modem_lpcon_ll_set_i2c_master_icg_bitmap(LPCON, ICG_ACTIVE_MODEM);
+            modem_syscon_ll_set_bt_icg_bitmap(SYSCON, ICG_MAP_BT);
+            modem_syscon_ll_set_modem_periph_icg_bitmap(SYSCON, ICG_MAP_STD);
+            modem_syscon_ll_set_fe_icg_bitmap(SYSCON, ICG_MAP_FE);
+            modem_syscon_ll_set_ieee802154_icg_bitmap(SYSCON, ICG_MAP_STD);
+            modem_syscon_ll_set_wifi_icg_bitmap(SYSCON, ICG_MAP_STD);
+            modem_syscon_ll_set_modem_apb_icg_bitmap(SYSCON, ICG_MAP_STD);
+            modem_lpcon_ll_set_coex_icg_bitmap(LPCON, ICG_MAP_STD);
+            modem_lpcon_ll_set_i2c_master_icg_bitmap(LPCON, ICG_MAP_STD);
             /* SOC_PLL_SOURCE_CG: the PLL gate is the modem_conf.pll_clk_en
              * bit hp_sys_clkrst_modem_on() already set (the upstream
              * modem_clock_ll_enable_pll_clock_source does the same bit
@@ -130,11 +139,11 @@ void modem_clock_module_enable(shared_periph_module_t module) {
     case PERIPH_PHY_MODULE:
         /* PHY_CLOCK_DEPS minus what the wifi PHY path already brings: the
          * shared BB 80x1 clock. */
-        modem_syscon_ll_set_wifi_icg_bitmap(SYSCON, ICG_ACTIVE_MODEM);
+        modem_syscon_ll_set_wifi_icg_bitmap(SYSCON, ICG_MAP_STD);
         modem_syscon_ll_enable_wifibb_80x1_clock(SYSCON, true);
         break;
     case PERIPH_COEX_MODULE:
-        modem_lpcon_ll_set_coex_icg_bitmap(LPCON, ICG_ACTIVE_MODEM);
+        modem_lpcon_ll_set_coex_icg_bitmap(LPCON, ICG_MAP_STD);
         modem_lpcon_ll_enable_coex_clock(LPCON, true);
         break;
     default:

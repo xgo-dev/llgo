@@ -181,7 +181,11 @@ int esp_read_mac(uint8_t *mac, unsigned int type) {
     if (type == 1u) { /* ESP_MAC_WIFI_SOFTAP */
         add = 1u;
     } else if (type == ESP_MAC_BT) { /* ESP_MAC_BT = 2 */
-        add = 2u;
+        /* The S31 sdkconfig is a two-universe split (WIFI STA + BT), where
+         * IDF's ESP_MAC_BT derivation adds 1 to the base MAC's last byte -
+         * captured from the IDF working state (1c:29:04:d1:f9:fd on the
+         * same efuse this firmware reads). +2 was the four-universe rule. */
+        add = 1u;
     }
     if (add > 0u) {
         unsigned int carry = add;
