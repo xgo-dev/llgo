@@ -383,6 +383,22 @@ int32_t llgo_bt_clk_dump(void)
     return 0;
 }
 
+extern uint32_t btdm_stat_callout_fires;
+extern uint32_t btdm_stat_malloc_total;
+extern uint32_t btdm_stat_free_total;
+extern volatile uint32_t llgo_osal_trap_count;
+extern volatile uint32_t llgo_osal_isr_spins; /* may not exist; see below */
+
+int32_t llgo_bt_stats(uint32_t *callouts, uint32_t *traps,
+                      uint32_t *mallocs, uint32_t *frees)
+{
+    *callouts = btdm_stat_callout_fires;
+    *traps = llgo_osal_trap_count;
+    *mallocs = btdm_stat_malloc_total;
+    *frees = btdm_stat_free_total;
+    return 0;
+}
+
 int32_t llgo_bt_init(void)
 {
     if (s_ready) {

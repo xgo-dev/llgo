@@ -550,6 +550,12 @@ func DebugEMS() { diagDump() }
 // HP_SYS_CLKRST) plus the OSAL trap counter - the bring-up diagnosis view.
 func DebugClock() { clkDump() }
 
+// DebugStats reports the OSAL callout/trap/malloc counters - the wedge hunt.
+func DebugStats() (callouts, traps, mallocs, frees uint32) {
+	btStats(&callouts, &traps, &mallocs, &frees)
+	return
+}
+
 // Backend names the BT host stack this firmware runs, for logs and
 // diagnostics: "bluedroid" for the classic build, "none" when the build
 // carries no host. The glue selects the backend; a program's own code never

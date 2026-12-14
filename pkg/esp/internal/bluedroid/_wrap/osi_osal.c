@@ -1221,7 +1221,13 @@ void llgo_osal_phy_enable(void) {
     phy_wifi_enable_set(1);
     extern void phy_param_track_tot(bool en_wifi, bool en_ble_154);
     phy_param_track_tot(true, false);
-    set_bb_wdg(true, false, 0x18, 0xaa, false, false, false);
+    /* BB watchdog diagnostic run: IDF arms it (busy_chk 0x18/0xaa) to catch
+     * RX/TX panics under coex, and its radio never sits idle enough to fill
+     * the counter. The baremetal radio idles hard, the decay-to-wedge shape
+     * (radio alive for the first ~12s, then scans go quiet, firmware frozen
+     * by ~23s) tracks a counter filling to 0x18, so this build runs with the
+     * watchdog cleared until the page-scan path is proven. */
+    set_bb_wdg(false, false, 0, 0, false, false, true);
 }
 
 void llgo_osal_phy_disable(void) {

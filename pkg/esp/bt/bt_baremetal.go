@@ -32,6 +32,9 @@ func diagDump() int32
 //go:linkname clkDump C.llgo_bt_clk_dump
 func clkDump() int32
 
+//go:linkname btStats C.llgo_bt_stats
+func btStats(callouts, traps, mallocs, frees *uint32) int32
+
 //go:linkname backendName C.llgo_bt_backend_name
 func backendName(buf *uint8, n int32) int32
 

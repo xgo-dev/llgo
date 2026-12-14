@@ -20,6 +20,11 @@ func readyBT() int32  { return 0 }
 func diagDump() int32 { return 0 }
 
 func clkDump() int32 { return 0 }
+
+func btStats(callouts, traps, mallocs, frees *uint32) int32 {
+	*callouts, *traps, *mallocs, *frees = 0, 0, 0, 0
+	return 0
+}
 func setName(name *uint8, n int32) int32 {
 	_, _ = name, n
 	return codeUnsupport
