@@ -51,7 +51,7 @@ func isBodyOperation(inst llvm.Value) bool {
 	case llvm.Call, llvm.Invoke, llvm.CallBr:
 		if callee := inst.CalledValue().IsAFunction(); !callee.IsNil() {
 			switch callee.Name() {
-			case "llgo.await", "llgo.park", runtimePrefix + "gopark", runtimePrefix + "Panic",
+			case "llgo.await", "llgo.park", runtimePrefix + "gopark", runtimePrefix + "Panic", runtimePrefix + "Panic$coro",
 				runtimePrefix + "PanicIndex", runtimePrefix + "PanicIndexU",
 				runtimePrefix + "PanicExtendIndex", runtimePrefix + "PanicExtendIndexU":
 				return true
@@ -118,7 +118,7 @@ func (p dualPass) runPass() {
 	//     go worker → f                   targets[f] = {f,      coroutineCall}
 	//     go worker → f AND main.main → f  targets[f] = {f$coro, bothCalls}
 	//
-	// In the second case f$coro is a declaration for rewriteBodyPass to fill.
+	// Transform fills the declaration before running the per-function passes.
 	for fn, node := range p.graph.Nodes {
 		if fn.IsDeclaration() || !used[entry{node, true}] || replacements[node] != nil ||
 			!fn.GetStringAttributeAtIndex(-1, "llgo.nocoro").IsNil() {

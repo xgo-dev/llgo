@@ -11,7 +11,18 @@ import (
 )
 
 func TestPark(t *testing.T) {
-	const dir = "./testdata/park"
+	testGoCoroIR(t, "park")
+}
+
+func TestFinalIR(t *testing.T) {
+	for _, name := range []string{"deferpanic", "returns", "mixed-panic", "parkpaths", "coro-split"} {
+		t.Run(name, func(t *testing.T) { testGoCoroIR(t, name) })
+	}
+}
+
+func testGoCoroIR(t *testing.T, name string) {
+	t.Helper()
+	dir := filepath.Join("testdata", "littest", "go", name)
 	spec, err := littest.LoadSpec(dir)
 	if err != nil {
 		t.Fatal(err)
@@ -21,30 +32,32 @@ func TestPark(t *testing.T) {
 	conf.Tags = "coro"
 	var frontend string
 	conf.ModuleHook = func(pkg build.Package) {
-		if pkg.PkgPath == "github.com/xgo-dev/llgo/internal/coro/testdata/park" {
+		if pkg.PkgPath == "github.com/xgo-dev/llgo/internal/coro/testdata/littest/go/"+name {
 			frontend = pkg.LPkg.String()
 		}
 	}
-	pkgs, err := build.Do([]string{dir}, conf)
+	pkgs, err := build.Do([]string{"./" + dir}, conf)
 	if err != nil {
 		t.Fatal(err)
 	}
 	pkg := pkgs[0].LPkg
 	defer pkg.Prog.Dispose()
-	if err := littest.Check(spec, frontend, "FRONTEND"); err != nil {
-		t.Fatal(err)
-	}
 	mod := pkg.Module()
 	if err := llvm.VerifyModule(mod, llvm.ReturnStatusAction); err != nil {
 		t.Fatal(err)
 	}
-	if err := littest.Check(spec, mod.String(), "CHECK"); err != nil {
-		t.Fatal(err)
+	for _, stage := range []struct{ prefix, ir string }{{"FRONTEND", frontend}, {"CHECK", mod.String()}} {
+		if err := os.WriteFile(filepath.Join(t.ArtifactDir(), stage.prefix+".ll"), []byte(stage.ir), 0644); err != nil {
+			t.Fatal(err)
+		}
+		if err := littest.Check(spec, stage.ir, stage.prefix); err != nil {
+			t.Error(err)
+		}
 	}
 }
 
 func TestCallMetadata(t *testing.T) {
-	const dir = "./testdata/calls"
+	const dir = "./testdata/littest/go/calls"
 	spec, err := littest.LoadSpec(dir)
 	if err != nil {
 		t.Fatal(err)
@@ -63,7 +76,7 @@ func TestCallMetadata(t *testing.T) {
 			conf.ForceRebuild = true
 			var other build.Package
 			conf.ModuleHook = func(pkg build.Package) {
-				if pkg.PkgPath == "github.com/xgo-dev/llgo/internal/coro/testdata/calls/other" {
+				if pkg.PkgPath == "github.com/xgo-dev/llgo/internal/coro/testdata/littest/go/calls/other" {
 					other = pkg
 				}
 			}

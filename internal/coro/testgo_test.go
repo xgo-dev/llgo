@@ -33,7 +33,7 @@ func TestTestgoIR(t *testing.T) {
 			continue
 		}
 		t.Run(entry.Name(), func(t *testing.T) {
-			checks := littest.Spec{Path: filepath.Join("testdata", "testgo", entry.Name(), "check.txt")}
+			checks := littest.Spec{Path: filepath.Join("testdata", "littest", "go", entry.Name(), "check.txt")}
 			targets := spec.Targets
 			if !slices.Contains(targets, host) {
 				targets = append(targets, host)

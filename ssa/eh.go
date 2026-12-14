@@ -498,7 +498,10 @@ func (b Builder) initDeferState(procBlk, rethrowBlk BasicBlock) (*aDefer, Expr, 
 	initialReth := deferTarget{index: 0, block: procBlk}
 	fields := []llvm.Value{jb.impl, zero.impl, link.impl, b.deferTargetValue(initialReth).impl}
 	var ptr llvm.Value
-	if !self.reserveEscapeStack(prog.Defer()) {
+	// A Defer linked on the G needs a stable address across suspension.
+	// defer.init → coro.begin → park: CoroSplit can copy a stack Defer into
+	// the coroutine frame while g.defer_ still points to the original.
+	if prog.target.CoroDeferBlocks || !self.reserveEscapeStack(prog.Defer()) {
 		ptr = b.aggregateAllocU(prog.Defer(), fields...)
 	} else {
 		// The thread chain borrows this frame until endDefer unlinks it.
@@ -795,7 +798,8 @@ func (b Builder) saveDeferArgsTo(argsPtr Expr, kind DoAction, id Expr, fn Expr, 
 	}
 	typ := prog.Struct(typs...)
 	var storage llvm.Value
-	heap := kind == DeferInLoop || !b.Func.reserveEscapeStack(typ)
+	// defer f(n) → park → resume: Defer.Args must still point to the node holding n.
+	heap := prog.target.CoroDeferBlocks || kind == DeferInLoop || !b.Func.reserveEscapeStack(typ)
 	if !heap {
 		// Each non-loop site runs at most once per invocation. Keep its slot
 		// in entry but capture arguments at the original defer statement.

@@ -53,12 +53,41 @@ func (c *Coro) Transform() error {
 	opts := llvm.NewPassBuilderOptions()
 	defer opts.Dispose()
 	for _, mod := range c.mods {
-		body := rewriteBodyPass{mod: mod, colors: c.Colors, targets: targets}
-		body.runPass()
+		var exits []bodyExit
+		for fn, target := range targets {
+			color := c.Colors[fn]
+			if fn.GlobalParent() != mod || color&coloring.Colored == 0 {
+				continue
+			}
+			// ordinary caller → f        coroutine caller → f$coro
+			// Materialize f$coro before either pass rewrites the selected body.
+			if target.value.IsDeclaration() {
+				name := target.value.Name()
+				clone := fn.CloneFunction()
+				target.value.ReplaceAllUsesWith(clone)
+				target.value.EraseFromParentAsFunction()
+				clone.SetName(name)
+				if sp := clone.Subprogram(); !sp.IsNil() && sp != fn.Subprogram() {
+					sp.SetSubprogramLinkageName(name)
+				}
+				target.value = clone
+				targets[fn] = target
+			}
+			if hasMustTailCall(target.value) {
+				continue
+			}
+			dp := deferPanicPass{fn: target.value}
+			dp.runPass()
+			body := rewriteBodyPass{fn: target.value, color: color, panicOut: dp.panicOut}
+			body.runPass()
+			if !body.exit.block.IsNil() {
+				exits = append(exits, body.exit)
+			}
+		}
 		// TODO: rewriteCall should expand calls before splitting. For example,
 		// a coroutine caller must await a child that hands back a handle.
-		parkPass{mod: mod, exits: body.exits}.runPass()
-		if err := mod.RunPasses("coro-early,cgscc(coro-split)", llvm.TargetMachine{}, opts); err != nil {
+		parkPass{mod: mod, exits: exits}.runPass()
+		if err := mod.RunPasses("coro-early,function(simplifycfg,instcombine<no-verify-fixpoint>),cgscc(coro-split)", llvm.TargetMachine{}, opts); err != nil {
 			return fmt.Errorf("split coroutines: %w", err)
 		}
 		rewriteResumes(mod)
@@ -67,6 +96,19 @@ func (c *Coro) Transform() error {
 		}
 	}
 	return nil
+}
+
+// A musttail call owns its ret. Both passes must skip that body until tail
+// forwarding across a suspension is supported: park → musttail f() → ret.
+func hasMustTailCall(fn llvm.Value) bool {
+	for bb := fn.FirstBasicBlock(); !bb.IsNil(); bb = llvm.NextBasicBlock(bb) {
+		for inst := bb.FirstInstruction(); !inst.IsNil(); inst = llvm.NextInstruction(inst) {
+			if inst.InstructionOpcode() == llvm.Call && inst.TailCallKind() == llvm.TailCallKindMustTail {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func rewriteResumes(mod llvm.Module) {

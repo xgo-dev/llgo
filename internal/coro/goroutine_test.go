@@ -1,55 +1,78 @@
 package coro
 
 import (
+	"fmt"
+	"os"
+	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/xgo-dev/llgo/internal/callgraph"
 	"github.com/xgo-dev/llgo/internal/coro/coloring"
+	"github.com/xgo-dev/llgo/internal/littest"
 	"github.com/xgo-dev/llvm"
 )
 
 func TestStartupEdge(t *testing.T) {
-	ctx := llvm.NewContext()
-	defer ctx.Dispose()
-	buf, err := llvm.NewMemoryBufferFromFile("testdata/startup/in.ll")
-	if err != nil {
-		t.Fatal(err)
-	}
-	mod, err := ctx.ParseIR(buf)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer mod.Dispose()
+	mod, spec := compileGoFixture(t, "startup")
 	before := mod.String()
 	g := callgraph.Build([]llvm.Module{mod})
-	entry := g.Nodes[mod.NamedFunction("entry")]
-	ordinary := g.Nodes[mod.NamedFunction("ordinary")]
-	optimized := g.Nodes[mod.NamedFunction("optimized")]
-	overlap := g.Nodes[mod.NamedFunction("overlap")]
 	roots := goroutineRoots(g)
-	if len(roots) != 3 || !slices.Contains(roots, entry) || !slices.Contains(roots, optimized) || !slices.Contains(roots, overlap) {
-		t.Fatal("expected all three NewProc entries as roots")
+	colors := coloring.Analyze(g)
+	var result strings.Builder
+	fmt.Fprintf(&result, "roots = %d\n", len(roots))
+	for fn := mod.FirstFunction(); !fn.IsNil(); fn = llvm.NextFunction(fn) {
+		if fn.IsDeclaration() {
+			continue
+		}
+		node := g.Nodes[fn]
+		fmt.Fprintf(&result, "@%s root=%t color=%02b\n", fn.Name(), slices.Contains(roots, node), colors[node])
+		fmt.Fprintf(&result, "in=%d out=%d unresolved=%d\n", len(node.In), len(node.Out), len(node.Unresolved))
+		for _, edge := range node.Out {
+			if !slices.Contains(edge.Callee.In, edge) {
+				t.Fatalf("missing incoming edge from %s to %s", fn.Name(), edge.Callee.Func.Name())
+			}
+			fmt.Fprintf(&result, "%s -> %s\n", edge.Site.CalledValue().Name(), edge.Callee.Func.Name())
+		}
 	}
-	if len(entry.Out) != 1 || len(ordinary.In) != 1 || entry.Out[0] != ordinary.In[0] ||
-		entry.Out[0].Callee != ordinary || entry.Out[0].Site.CalledValue().Name() != "fn" {
-		t.Fatal("expected entry's indirect call to resolve to ordinary in both directions")
+	if err := os.WriteFile(filepath.Join(t.ArtifactDir(), "roots.txt"), []byte(result.String()), 0644); err != nil {
+		t.Fatal(err)
 	}
-	if len(entry.Unresolved) != 0 || coloring.Analyze(g)[entry] != coloring.Uncolored {
-		t.Fatal("the register barrier still contributes an unknown callee")
-	}
-	if len(g.Nodes[mod.NamedFunction("otherAsm")].Unresolved) != 1 {
-		t.Fatal("side-effecting inline asm was treated as a closure code pointer")
-	}
-	sleeper := g.Nodes[mod.NamedFunction("sleeper")]
-	if len(optimized.Unresolved) != 0 || len(optimized.Out) != 1 || len(sleeper.In) != 1 ||
-		optimized.Out[0] != sleeper.In[0] || optimized.Out[0].Site.CalledValue().Name() != "code" {
-		t.Fatal("expected only the unmodified code word to reach sleeper")
-	}
-	if len(overlap.Out) != 0 || len(overlap.Unresolved) != 1 {
-		t.Fatal("a partial overwrite must leave the startup call unresolved")
+	if err := littest.Check(spec, result.String(), "ROOTS"); err != nil {
+		t.Fatalf("%v\n%s", err, result.String())
 	}
 	if mod.String() != before {
 		t.Fatal("resolving the startup edge changed the LLVM IR")
 	}
+	t.Run("sideeffect", func(t *testing.T) {
+		// invoke(f): code → asm → f(). Only the copy marked sideeffect
+		// should remain among the graph's unresolved assembly calls.
+		fn := mod.NamedFunction("main.invoke")
+		for inst := fn.EntryBasicBlock().FirstInstruction(); !inst.IsNil(); inst = llvm.NextInstruction(inst) {
+			if inst.IsACallInst().IsNil() || inst.CalledValue().IsAInlineAsm().IsNil() {
+				continue
+			}
+			asm := inst.CalledValue().InlineAsmInfo()
+			if asm.HasSideEffects || closureCodeInput(inst) != inst.Operand(0) {
+				t.Fatal("expected the closure code pointer from invoke(f)")
+			}
+			variant := llvm.InlineAsm(asm.Type, asm.Assembly, asm.Constraints, true, asm.IsAlignStack, asm.Dialect, asm.CanThrow)
+			b := mod.Context().NewBuilder()
+			defer b.Dispose()
+			b.SetInsertPointBefore(inst)
+			copy := b.CreateCall(asm.Type, variant, []llvm.Value{inst.Operand(0)}, "")
+			graph := callgraph.Build([]llvm.Module{mod})
+			goroutineRoots(graph)
+			unresolved := graph.Nodes[fn].Unresolved
+			for _, site := range []llvm.Value{inst, copy} {
+				found := slices.ContainsFunc(unresolved, func(e *callgraph.Edge) bool { return e.Site == site })
+				if found != (site == copy) {
+					t.Fatalf("unresolved=%t for %s", found, site)
+				}
+			}
+			return
+		}
+		t.Fatal("invoke(f) did not emit inline assembly")
+	})
 }

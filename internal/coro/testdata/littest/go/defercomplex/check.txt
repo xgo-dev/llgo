@@ -1,0 +1,1400 @@
+// CHECK: {{^}}@[[GLOB0:[0-9]+]] = private unnamed_addr constant [13 x i8] c"cleanup-final", align 1{{$}}
+// CHECK: {{^}}@[[GLOB1:[0-9]+]] = private unnamed_addr constant [19 x i8] c"cleanup-before-loop", align 1{{$}}
+// CHECK: {{^}}@[[GLOB2:[0-9]+]] = private unnamed_addr constant [10 x i8] c"exit-outer", align 1{{$}}
+// CHECK: {{^}}@[[GLOB3:[0-9]+]] = private unnamed_addr constant [11 x i8] c"branch-even", align 1{{$}}
+// CHECK: {{^}}@[[GLOB4:[0-9]+]] = private unnamed_addr constant [10 x i8] c"branch-odd", align 1{{$}}
+// CHECK: {{^}}@[[GLOB5:[0-9]+]] = private unnamed_addr constant [6 x i8] c"nested", align 1{{$}}
+// CHECK: {{^}}@[[GLOB6:[0-9]+]] = private unnamed_addr constant [11 x i8] c"nested-tail", align 1{{$}}
+// CHECK: {{^}}@[[GLOB7:[0-9]+]] = private unnamed_addr constant [9 x i8] c"post-loop", align 1{{$}}
+// CHECK: {{^}}@[[GLOB8:[0-9]+]] = private unnamed_addr constant [1 x i8] c"-", align 1{{$}}
+// DARWIN-ARM64-LABEL: define void @"main.complexOrder$1"(
+// DARWIN-ARM64-SAME: ptr swiftself %[[TMP0:[0-9]+]], %"github.com/xgo-dev/llgo/runtime/internal/runtime.String" %[[TMP1:[0-9]+]]){{.*}} {
+// DARWIN-ARM64-NEXT: _llgo_[[BB0:[0-9]+]]:
+// DARWIN-ARM64-NEXT:   %[[TMP2:[0-9]+]] = alloca %"github.com/xgo-dev/llgo/runtime/internal/runtime.Slice", align 8
+// DARWIN-ARM64-NEXT:   %[[TMP3:[0-9]+]] = alloca %"github.com/xgo-dev/llgo/runtime/internal/runtime.Slice", align 8
+// DARWIN-ARM64-NEXT:   %[[TMP4:[0-9]+]] = alloca [1 x %"github.com/xgo-dev/llgo/runtime/internal/runtime.String"], align 8
+// DARWIN-ARM64-NEXT:   %[[TMP5:[0-9]+]] = icmp eq ptr %[[TMP0]], null
+// DARWIN-ARM64-NEXT:   br i1 %[[TMP5]], label %_llgo_[[BB1:[0-9]+]], label %_llgo_[[BB2:[0-9]+]]
+// DARWIN-ARM64-EMPTY:
+// DARWIN-ARM64-NEXT: _llgo_[[BB1]]:
+// DARWIN-ARM64-NEXT:   call void @"github.com/xgo-dev/llgo/runtime/internal/runtime.AssertNilDeref"(i1 true)
+// DARWIN-ARM64-NEXT:   ret void
+// DARWIN-ARM64-EMPTY:
+// DARWIN-ARM64-NEXT: _llgo_[[BB2]]:
+// DARWIN-ARM64-NEXT:   %[[TMP6:[0-9]+]] = load %"github.com/xgo-dev/llgo/runtime/internal/runtime.Slice", ptr %[[TMP0]], align 8
+// DARWIN-ARM64-NEXT:   call void @llvm.memset.p0.i64(ptr %[[TMP4]], i8 0, i64 16, i1 false)
+// DARWIN-ARM64-NEXT:   %[[TMP7:[0-9]+]] = getelementptr inbounds %"github.com/xgo-dev/llgo/runtime/internal/runtime.String", ptr %[[TMP4]], i64 0
+// DARWIN-ARM64-NEXT:   store %"github.com/xgo-dev/llgo/runtime/internal/runtime.String" %[[TMP1]], ptr %[[TMP7]], align 8
+// DARWIN-ARM64-NEXT:   %[[TMP8:[0-9]+]] = insertvalue %"github.com/xgo-dev/llgo/runtime/internal/runtime.Slice" undef, ptr %[[TMP4]], 0
+// DARWIN-ARM64-NEXT:   %[[TMP9:[0-9]+]] = insertvalue %"github.com/xgo-dev/llgo/runtime/internal/runtime.Slice" %[[TMP8]], i64 1, 1
+// DARWIN-ARM64-NEXT:   %[[TMP10:[0-9]+]] = insertvalue %"github.com/xgo-dev/llgo/runtime/internal/runtime.Slice" %[[TMP9]], i64 1, 2
+// DARWIN-ARM64-NEXT:   %[[TMP11:[0-9]+]] = extractvalue %"github.com/xgo-dev/llgo/runtime/internal/runtime.Slice" %[[TMP10]], 0
+// DARWIN-ARM64-NEXT:   %[[TMP12:[0-9]+]] = extractvalue %"github.com/xgo-dev/llgo/runtime/internal/runtime.Slice" %[[TMP10]], 1
+// DARWIN-ARM64-NEXT:   %[[TMP13:[0-9]+]] = extractvalue %"github.com/xgo-dev/llgo/runtime/internal/runtime.Slice" %[[TMP6]], 1
+// DARWIN-ARM64-NEXT:   %[[TMP14:[0-9]+]] = extractvalue %"github.com/xgo-dev/llgo/runtime/internal/runtime.Slice" %[[TMP6]], 2
+// DARWIN-ARM64-NEXT:   %[[TMP15:[0-9]+]] = sub i64 %[[TMP14]], %[[TMP13]]
+// DARWIN-ARM64-NEXT:   %[[TMP16:[0-9]+]] = icmp ule i64 %[[TMP12]], %[[TMP15]]
+// DARWIN-ARM64-NEXT:   %[[TMP17:[0-9]+]] = call i1 @llvm.expect.i1(i1 %[[TMP16]], i1 true)
+// DARWIN-ARM64-NEXT:   br i1 %[[TMP17]], label %_llgo_[[BB3:[0-9]+]], label %_llgo_[[BB4:[0-9]+]]
+// DARWIN-ARM64-EMPTY:
+// DARWIN-ARM64-NEXT: _llgo_[[BB3]]:
+// DARWIN-ARM64-NEXT:   %[[TMP18:[0-9]+]] = extractvalue %"github.com/xgo-dev/llgo/runtime/internal/runtime.Slice" %[[TMP6]], 0
+// DARWIN-ARM64-NEXT:   %[[TMP19:[0-9]+]] = mul i64 %[[TMP12]], 16
+// DARWIN-ARM64-NEXT:   %[[TMP20:[0-9]+]] = getelementptr %"github.com/xgo-dev/llgo/runtime/internal/runtime.String", ptr %[[TMP18]], i64 %[[TMP13]]
+// DARWIN-ARM64-NEXT:   call void @llvm.memmove.p0.p0.i64(ptr %[[TMP20]], ptr %[[TMP11]], i64 %[[TMP19]], i1 false)
+// DARWIN-ARM64-NEXT:   %[[TMP21:[0-9]+]] = add i64 %[[TMP13]], %[[TMP12]]
+// DARWIN-ARM64-NEXT:   %[[TMP22:[0-9]+]] = insertvalue %"github.com/xgo-dev/llgo/runtime/internal/runtime.Slice" %[[TMP6]], i64 %[[TMP21]], 1
+// DARWIN-ARM64-NEXT:   br label %_llgo_[[BB5:[0-9]+]]
+// DARWIN-ARM64-EMPTY:
+// DARWIN-ARM64-NEXT: _llgo_[[BB4]]:
+// DARWIN-ARM64-NEXT:   store %"github.com/xgo-dev/llgo/runtime/internal/runtime.Slice" %[[TMP6]], ptr %[[TMP3]], align 8
+// DARWIN-ARM64-NEXT:   call void @"github.com/xgo-dev/llgo/runtime/internal/runtime.SliceAppend"(ptr sret(%"github.com/xgo-dev/llgo/runtime/internal/runtime.Slice") %[[TMP2]], ptr %[[TMP3]], ptr %[[TMP11]], i64 %[[TMP12]], i64 16, i1 true)
+// DARWIN-ARM64-NEXT:   %[[TMP23:[0-9]+]] = load %"github.com/xgo-dev/llgo/runtime/internal/runtime.Slice", ptr %[[TMP2]], align 8
+// DARWIN-ARM64-NEXT:   br label %_llgo_[[BB5]]
+// DARWIN-ARM64-EMPTY:
+// DARWIN-ARM64-NEXT: _llgo_[[BB5]]:
+// DARWIN-ARM64-NEXT:   %[[TMP24:[0-9]+]] = phi %"github.com/xgo-dev/llgo/runtime/internal/runtime.Slice" [ %[[TMP22]], %_llgo_[[BB3]] ], [ %[[TMP23]], %_llgo_[[BB4]] ]
+// DARWIN-ARM64-NEXT:   %[[TMP25:[0-9]+]] = icmp eq ptr %[[TMP0]], null
+// DARWIN-ARM64-NEXT:   br i1 %[[TMP25]], label %_llgo_[[BB6:[0-9]+]], label %_llgo_[[BB7:[0-9]+]]
+// DARWIN-ARM64-EMPTY:
+// DARWIN-ARM64-NEXT: _llgo_[[BB6]]:
+// DARWIN-ARM64-NEXT:   call void @"github.com/xgo-dev/llgo/runtime/internal/runtime.AssertNilDeref"(i1 true)
+// DARWIN-ARM64-NEXT:   ret void
+// DARWIN-ARM64-EMPTY:
+// DARWIN-ARM64-NEXT: _llgo_[[BB7]]:
+// DARWIN-ARM64-NEXT:   store %"github.com/xgo-dev/llgo/runtime/internal/runtime.Slice" %[[TMP24]], ptr %[[TMP0]], align 8
+// DARWIN-ARM64-NEXT:   ret void
+// DARWIN-ARM64-NEXT: }
+// DARWIN-ARM64-LABEL: define %"github.com/xgo-dev/llgo/runtime/internal/runtime.String" @main.digit(
+// DARWIN-ARM64-SAME: i64 %[[TMP0:[0-9]+]]){{.*}} {
+// DARWIN-ARM64-NEXT: _llgo_[[BB0:[0-9]+]]:
+// DARWIN-ARM64-NEXT:   %[[TMP1:[0-9]+]] = add i64 48, %[[TMP0]]
+// DARWIN-ARM64-NEXT:   %[[TMP2:[0-9]+]] = trunc i64 %[[TMP1]] to i32
+// DARWIN-ARM64-NEXT:   %[[TMP3:[0-9]+]] = sext i32 %[[TMP2]] to i64
+// DARWIN-ARM64-NEXT:   %[[TMP4:[0-9]+]] = call %"github.com/xgo-dev/llgo/runtime/internal/runtime.String" @"github.com/xgo-dev/llgo/runtime/internal/runtime.StringFromInt64"(i64 %[[TMP3]])
+// DARWIN-ARM64-NEXT:   ret %"github.com/xgo-dev/llgo/runtime/internal/runtime.String" %[[TMP4]]
+// DARWIN-ARM64-NEXT: }
+// CHECK-LABEL: define void @main.init(){{.*}} {
+// CHECK-NEXT: _llgo_[[BB0:[0-9]+]]:
+// CHECK-NEXT:   %[[TMP0:[0-9]+]] = load i1, ptr @"main.init$guard", align 1
+// CHECK-NEXT:   br i1 %[[TMP0]], label %_llgo_[[BB2:[0-9]+]], label %_llgo_[[BB1:[0-9]+]]
+// CHECK-EMPTY:
+// CHECK-NEXT: _llgo_[[BB1]]:
+// CHECK-NEXT:   store i1 true, ptr @"main.init$guard", align 1
+// CHECK-NEXT:   br label %_llgo_[[BB2]]
+// CHECK-EMPTY:
+// CHECK-NEXT: _llgo_[[BB2]]:
+// CHECK-NEXT:   ret void
+// CHECK-NEXT: }
+// DARWIN-ARM64-LABEL: define %"github.com/xgo-dev/llgo/runtime/internal/runtime.String" @main.label1(
+// DARWIN-ARM64-SAME: %"github.com/xgo-dev/llgo/runtime/internal/runtime.String" %[[TMP0:[0-9]+]], i64 %[[TMP1:[0-9]+]]){{.*}} {
+// DARWIN-ARM64-NEXT: _llgo_[[BB0:[0-9]+]]:
+// DARWIN-ARM64-NEXT:   %[[TMP2:[0-9]+]] = alloca [32 x i8], align 1
+// DARWIN-ARM64-NEXT:   %[[TMP3:[0-9]+]] = call %"github.com/xgo-dev/llgo/runtime/internal/runtime.String" @"github.com/xgo-dev/llgo/runtime/internal/runtime.StringCatBuffer"(%"github.com/xgo-dev/llgo/runtime/internal/runtime.String" %[[TMP0]], %"github.com/xgo-dev/llgo/runtime/internal/runtime.String" { ptr @[[GLOB8]], i64 1 }, ptr %[[TMP2]])
+// DARWIN-ARM64-NEXT:   %[[TMP4:[0-9]+]] = call %"github.com/xgo-dev/llgo/runtime/internal/runtime.String" @main.digit(i64 %[[TMP1]])
+// DARWIN-ARM64-NEXT:   %[[TMP5:[0-9]+]] = call %"github.com/xgo-dev/llgo/runtime/internal/runtime.String" @"github.com/xgo-dev/llgo/runtime/internal/runtime.StringCat"(%"github.com/xgo-dev/llgo/runtime/internal/runtime.String" %[[TMP3]], %"github.com/xgo-dev/llgo/runtime/internal/runtime.String" %[[TMP4]])
+// DARWIN-ARM64-NEXT:   ret %"github.com/xgo-dev/llgo/runtime/internal/runtime.String" %[[TMP5]]
+// DARWIN-ARM64-NEXT: }
+// DARWIN-ARM64-LABEL: define %"github.com/xgo-dev/llgo/runtime/internal/runtime.String" @main.label2(
+// DARWIN-ARM64-SAME: %"github.com/xgo-dev/llgo/runtime/internal/runtime.String" %[[TMP0:[0-9]+]], i64 %[[TMP1:[0-9]+]], i64 %[[TMP2:[0-9]+]]){{.*}} {
+// DARWIN-ARM64-NEXT: _llgo_[[BB0:[0-9]+]]:
+// DARWIN-ARM64-NEXT:   %[[TMP3:[0-9]+]] = alloca [32 x i8], align 1
+// DARWIN-ARM64-NEXT:   %[[TMP4:[0-9]+]] = alloca [3 x %"github.com/xgo-dev/llgo/runtime/internal/runtime.String"], align 8
+// DARWIN-ARM64-NEXT:   %[[TMP5:[0-9]+]] = alloca [32 x i8], align 1
+// DARWIN-ARM64-NEXT:   %[[TMP6:[0-9]+]] = call %"github.com/xgo-dev/llgo/runtime/internal/runtime.String" @"github.com/xgo-dev/llgo/runtime/internal/runtime.StringCatBuffer"(%"github.com/xgo-dev/llgo/runtime/internal/runtime.String" %[[TMP0]], %"github.com/xgo-dev/llgo/runtime/internal/runtime.String" { ptr @[[GLOB8]], i64 1 }, ptr %[[TMP5]])
+// DARWIN-ARM64-NEXT:   %[[TMP7:[0-9]+]] = call %"github.com/xgo-dev/llgo/runtime/internal/runtime.String" @main.digit(i64 %[[TMP1]])
+// DARWIN-ARM64-NEXT:   %[[TMP8:[0-9]+]] = getelementptr %"github.com/xgo-dev/llgo/runtime/internal/runtime.String", ptr %[[TMP4]], i64 0
+// DARWIN-ARM64-NEXT:   store %"github.com/xgo-dev/llgo/runtime/internal/runtime.String" %[[TMP6]], ptr %[[TMP8]], align 8
+// DARWIN-ARM64-NEXT:   %[[TMP9:[0-9]+]] = getelementptr %"github.com/xgo-dev/llgo/runtime/internal/runtime.String", ptr %[[TMP4]], i64 1
+// DARWIN-ARM64-NEXT:   store %"github.com/xgo-dev/llgo/runtime/internal/runtime.String" %[[TMP7]], ptr %[[TMP9]], align 8
+// DARWIN-ARM64-NEXT:   %[[TMP10:[0-9]+]] = getelementptr %"github.com/xgo-dev/llgo/runtime/internal/runtime.String", ptr %[[TMP4]], i64 2
+// DARWIN-ARM64-NEXT:   store %"github.com/xgo-dev/llgo/runtime/internal/runtime.String" { ptr @[[GLOB8]], i64 1 }, ptr %[[TMP10]], align 8
+// DARWIN-ARM64-NEXT:   %[[TMP11:[0-9]+]] = call %"github.com/xgo-dev/llgo/runtime/internal/runtime.String" @"github.com/xgo-dev/llgo/runtime/internal/runtime.StringConcat"(ptr %[[TMP4]], i64 3, ptr %[[TMP3]])
+// DARWIN-ARM64-NEXT:   %[[TMP12:[0-9]+]] = call %"github.com/xgo-dev/llgo/runtime/internal/runtime.String" @main.digit(i64 %[[TMP2]])
+// DARWIN-ARM64-NEXT:   %[[TMP13:[0-9]+]] = call %"github.com/xgo-dev/llgo/runtime/internal/runtime.String" @"github.com/xgo-dev/llgo/runtime/internal/runtime.StringCat"(%"github.com/xgo-dev/llgo/runtime/internal/runtime.String" %[[TMP11]], %"github.com/xgo-dev/llgo/runtime/internal/runtime.String" %[[TMP12]])
+// DARWIN-ARM64-NEXT:   ret %"github.com/xgo-dev/llgo/runtime/internal/runtime.String" %[[TMP13]]
+// DARWIN-ARM64-NEXT: }
+// DARWIN-ARM64-LABEL: define %"github.com/xgo-dev/llgo/runtime/internal/runtime.String" @main.label3(
+// DARWIN-ARM64-SAME: %"github.com/xgo-dev/llgo/runtime/internal/runtime.String" %[[TMP0:[0-9]+]], i64 %[[TMP1:[0-9]+]], i64 %[[TMP2:[0-9]+]], i64 %[[TMP3:[0-9]+]]){{.*}} {
+// DARWIN-ARM64-NEXT: _llgo_[[BB0:[0-9]+]]:
+// DARWIN-ARM64-NEXT:   %[[TMP4:[0-9]+]] = alloca [32 x i8], align 1
+// DARWIN-ARM64-NEXT:   %[[TMP5:[0-9]+]] = alloca [3 x %"github.com/xgo-dev/llgo/runtime/internal/runtime.String"], align 8
+// DARWIN-ARM64-NEXT:   %[[TMP6:[0-9]+]] = alloca [32 x i8], align 1
+// DARWIN-ARM64-NEXT:   %[[TMP7:[0-9]+]] = alloca [3 x %"github.com/xgo-dev/llgo/runtime/internal/runtime.String"], align 8
+// DARWIN-ARM64-NEXT:   %[[TMP8:[0-9]+]] = alloca [32 x i8], align 1
+// DARWIN-ARM64-NEXT:   %[[TMP9:[0-9]+]] = call %"github.com/xgo-dev/llgo/runtime/internal/runtime.String" @"github.com/xgo-dev/llgo/runtime/internal/runtime.StringCatBuffer"(%"github.com/xgo-dev/llgo/runtime/internal/runtime.String" %[[TMP0]], %"github.com/xgo-dev/llgo/runtime/internal/runtime.String" { ptr @[[GLOB8]], i64 1 }, ptr %[[TMP8]])
+// DARWIN-ARM64-NEXT:   %[[TMP10:[0-9]+]] = call %"github.com/xgo-dev/llgo/runtime/internal/runtime.String" @main.digit(i64 %[[TMP1]])
+// DARWIN-ARM64-NEXT:   %[[TMP11:[0-9]+]] = getelementptr %"github.com/xgo-dev/llgo/runtime/internal/runtime.String", ptr %[[TMP7]], i64 0
+// DARWIN-ARM64-NEXT:   store %"github.com/xgo-dev/llgo/runtime/internal/runtime.String" %[[TMP9]], ptr %[[TMP11]], align 8
+// DARWIN-ARM64-NEXT:   %[[TMP12:[0-9]+]] = getelementptr %"github.com/xgo-dev/llgo/runtime/internal/runtime.String", ptr %[[TMP7]], i64 1
+// DARWIN-ARM64-NEXT:   store %"github.com/xgo-dev/llgo/runtime/internal/runtime.String" %[[TMP10]], ptr %[[TMP12]], align 8
+// DARWIN-ARM64-NEXT:   %[[TMP13:[0-9]+]] = getelementptr %"github.com/xgo-dev/llgo/runtime/internal/runtime.String", ptr %[[TMP7]], i64 2
+// DARWIN-ARM64-NEXT:   store %"github.com/xgo-dev/llgo/runtime/internal/runtime.String" { ptr @[[GLOB8]], i64 1 }, ptr %[[TMP13]], align 8
+// DARWIN-ARM64-NEXT:   %[[TMP14:[0-9]+]] = call %"github.com/xgo-dev/llgo/runtime/internal/runtime.String" @"github.com/xgo-dev/llgo/runtime/internal/runtime.StringConcat"(ptr %[[TMP7]], i64 3, ptr %[[TMP6]])
+// DARWIN-ARM64-NEXT:   %[[TMP15:[0-9]+]] = call %"github.com/xgo-dev/llgo/runtime/internal/runtime.String" @main.digit(i64 %[[TMP2]])
+// DARWIN-ARM64-NEXT:   %[[TMP16:[0-9]+]] = getelementptr %"github.com/xgo-dev/llgo/runtime/internal/runtime.String", ptr %[[TMP5]], i64 0
+// DARWIN-ARM64-NEXT:   store %"github.com/xgo-dev/llgo/runtime/internal/runtime.String" %[[TMP14]], ptr %[[TMP16]], align 8
+// DARWIN-ARM64-NEXT:   %[[TMP17:[0-9]+]] = getelementptr %"github.com/xgo-dev/llgo/runtime/internal/runtime.String", ptr %[[TMP5]], i64 1
+// DARWIN-ARM64-NEXT:   store %"github.com/xgo-dev/llgo/runtime/internal/runtime.String" %[[TMP15]], ptr %[[TMP17]], align 8
+// DARWIN-ARM64-NEXT:   %[[TMP18:[0-9]+]] = getelementptr %"github.com/xgo-dev/llgo/runtime/internal/runtime.String", ptr %[[TMP5]], i64 2
+// DARWIN-ARM64-NEXT:   store %"github.com/xgo-dev/llgo/runtime/internal/runtime.String" { ptr @[[GLOB8]], i64 1 }, ptr %[[TMP18]], align 8
+// DARWIN-ARM64-NEXT:   %[[TMP19:[0-9]+]] = call %"github.com/xgo-dev/llgo/runtime/internal/runtime.String" @"github.com/xgo-dev/llgo/runtime/internal/runtime.StringConcat"(ptr %[[TMP5]], i64 3, ptr %[[TMP4]])
+// DARWIN-ARM64-NEXT:   %[[TMP20:[0-9]+]] = call %"github.com/xgo-dev/llgo/runtime/internal/runtime.String" @main.digit(i64 %[[TMP3]])
+// DARWIN-ARM64-NEXT:   %[[TMP21:[0-9]+]] = call %"github.com/xgo-dev/llgo/runtime/internal/runtime.String" @"github.com/xgo-dev/llgo/runtime/internal/runtime.StringCat"(%"github.com/xgo-dev/llgo/runtime/internal/runtime.String" %[[TMP19]], %"github.com/xgo-dev/llgo/runtime/internal/runtime.String" %[[TMP20]])
+// DARWIN-ARM64-NEXT:   ret %"github.com/xgo-dev/llgo/runtime/internal/runtime.String" %[[TMP21]]
+// DARWIN-ARM64-NEXT: }
+// CHECK-LABEL: define void @main.main(){{.*}} {
+// CHECK-NEXT: _llgo_[[BB0:[0-9]+]]:
+// DARWIN-ARM64-NEXT:   %[[TMP0:[0-9]+]] = alloca %"github.com/xgo-dev/llgo/runtime/internal/runtime.Slice", align 8
+// DARWIN-ARM64-NEXT:   call void @main.complexOrder(ptr sret(%"github.com/xgo-dev/llgo/runtime/internal/runtime.Slice") %[[TMP0]])
+// DARWIN-ARM64-NEXT:   %[[TMP1:[0-9]+]] = load %"github.com/xgo-dev/llgo/runtime/internal/runtime.Slice", ptr %[[TMP0]], align 8
+// DARWIN-ARM64-NEXT:   %[[TMP2:[0-9]+]] = extractvalue %"github.com/xgo-dev/llgo/runtime/internal/runtime.Slice" %[[TMP1]], 1
+// LINUX-AMD64-NEXT:   %[[TMP0:[0-9]+]] = alloca %"github.com/xgo-dev/llgo/runtime/internal/runtime.String", align 8
+// LINUX-AMD64-NEXT:   %[[TMP1:[0-9]+]] = alloca %"github.com/xgo-dev/llgo/runtime/internal/runtime.Slice", align 8
+// LINUX-AMD64-NEXT:   call void @main.complexOrder(ptr sret(%"github.com/xgo-dev/llgo/runtime/internal/runtime.Slice") %[[TMP1]])
+// LINUX-AMD64-NEXT:   %[[TMP2:[0-9]+]] = load %"github.com/xgo-dev/llgo/runtime/internal/runtime.Slice", ptr %[[TMP1]], align 8
+// LINUX-AMD64-NEXT:   %[[TMP3:[0-9]+]] = extractvalue %"github.com/xgo-dev/llgo/runtime/internal/runtime.Slice" %[[TMP2]], 1
+// CHECK-NEXT:   br label %_llgo_[[BB1:[0-9]+]]
+// CHECK-EMPTY:
+// CHECK-NEXT: _llgo_[[BB1]]:
+// DARWIN-ARM64-NEXT:   %[[TMP3:[0-9]+]] = phi i64 [ -1, %_llgo_[[BB0]] ], [ %[[TMP4:[0-9]+]], %_llgo_[[BB5:[0-9]+]] ]
+// DARWIN-ARM64-NEXT:   %[[TMP4]] = add i64 %[[TMP3]], 1
+// DARWIN-ARM64-NEXT:   %[[TMP5:[0-9]+]] = icmp slt i64 %[[TMP4]], %[[TMP2]]
+// DARWIN-ARM64-NEXT:   br i1 %[[TMP5]], label %_llgo_[[BB2:[0-9]+]], label %_llgo_[[BB3:[0-9]+]]
+// LINUX-AMD64-NEXT:   %[[TMP4:[0-9]+]] = phi i64 [ -1, %_llgo_[[BB0]] ], [ %[[TMP5:[0-9]+]], %_llgo_[[BB5:[0-9]+]] ]
+// LINUX-AMD64-NEXT:   %[[TMP5]] = add i64 %[[TMP4]], 1
+// LINUX-AMD64-NEXT:   %[[TMP6:[0-9]+]] = icmp slt i64 %[[TMP5]], %[[TMP3]]
+// LINUX-AMD64-NEXT:   br i1 %[[TMP6]], label %_llgo_[[BB2:[0-9]+]], label %_llgo_[[BB3:[0-9]+]]
+// CHECK-EMPTY:
+// CHECK-NEXT: _llgo_[[BB2]]:
+// DARWIN-ARM64-NEXT:   %[[TMP6:[0-9]+]] = extractvalue %"github.com/xgo-dev/llgo/runtime/internal/runtime.Slice" %[[TMP1]], 0
+// DARWIN-ARM64-NEXT:   %[[TMP7:[0-9]+]] = extractvalue %"github.com/xgo-dev/llgo/runtime/internal/runtime.Slice" %[[TMP1]], 1
+// DARWIN-ARM64-NEXT:   %[[TMP8:[0-9]+]] = icmp uge i64 %[[TMP4]], %[[TMP7]]
+// DARWIN-ARM64-NEXT:   br i1 %[[TMP8]], label %_llgo_[[BB4:[0-9]+]], label %_llgo_[[BB5]]
+// LINUX-AMD64-NEXT:   %[[TMP7:[0-9]+]] = extractvalue %"github.com/xgo-dev/llgo/runtime/internal/runtime.Slice" %[[TMP2]], 0
+// LINUX-AMD64-NEXT:   %[[TMP8:[0-9]+]] = extractvalue %"github.com/xgo-dev/llgo/runtime/internal/runtime.Slice" %[[TMP2]], 1
+// LINUX-AMD64-NEXT:   %[[TMP9:[0-9]+]] = icmp uge i64 %[[TMP5]], %[[TMP8]]
+// LINUX-AMD64-NEXT:   br i1 %[[TMP9]], label %_llgo_[[BB4:[0-9]+]], label %_llgo_[[BB5]]
+// CHECK-EMPTY:
+// CHECK-NEXT: _llgo_[[BB3]]:
+// CHECK-NEXT:   ret void
+// CHECK-EMPTY:
+// CHECK-NEXT: _llgo_[[BB4]]:
+// DARWIN-ARM64-NEXT:   call void @"github.com/xgo-dev/llgo/runtime/internal/runtime.PanicIndex"(i64 %[[TMP4]], i64 %[[TMP7]])
+// LINUX-AMD64-NEXT:   call void @"github.com/xgo-dev/llgo/runtime/internal/runtime.PanicIndex"(i64 %[[TMP5]], i64 %[[TMP8]])
+// CHECK-NEXT:   br label %_llgo_[[BB4]]
+// CHECK-EMPTY:
+// CHECK-NEXT: _llgo_[[BB5]]:
+// DARWIN-ARM64-NEXT:   %[[TMP9:[0-9]+]] = getelementptr inbounds %"github.com/xgo-dev/llgo/runtime/internal/runtime.String", ptr %[[TMP6]], i64 %[[TMP4]]
+// DARWIN-ARM64-NEXT:   %[[TMP10:[0-9]+]] = load %"github.com/xgo-dev/llgo/runtime/internal/runtime.String", ptr %[[TMP9]], align 8
+// DARWIN-ARM64-NEXT:   call void @"github.com/xgo-dev/llgo/runtime/internal/runtime.PrintString"(%"github.com/xgo-dev/llgo/runtime/internal/runtime.String" %[[TMP10]])
+// LINUX-AMD64-NEXT:   %[[TMP10:[0-9]+]] = getelementptr inbounds %"github.com/xgo-dev/llgo/runtime/internal/runtime.String", ptr %[[TMP7]], i64 %[[TMP5]]
+// LINUX-AMD64-NEXT:   %[[TMP11:[0-9]+]] = load %"github.com/xgo-dev/llgo/runtime/internal/runtime.String", ptr %[[TMP10]], align 8
+// LINUX-AMD64-NEXT:   store %"github.com/xgo-dev/llgo/runtime/internal/runtime.String" %[[TMP11]], ptr %[[TMP0]], align 8
+// LINUX-AMD64-NEXT:   %[[TMP12:[0-9]+]] = getelementptr inbounds nuw { ptr, i64 }, ptr %[[TMP0]], i32 0, i32 0
+// LINUX-AMD64-NEXT:   %[[TMP13:[0-9]+]] = load ptr, ptr %[[TMP12]], align 8
+// LINUX-AMD64-NEXT:   %[[TMP14:[0-9]+]] = getelementptr inbounds nuw { ptr, i64 }, ptr %[[TMP0]], i32 0, i32 1
+// LINUX-AMD64-NEXT:   %[[TMP15:[0-9]+]] = load i64, ptr %[[TMP14]], align 8
+// LINUX-AMD64-NEXT:   call void @"github.com/xgo-dev/llgo/runtime/internal/runtime.PrintString"(ptr %[[TMP13]], i64 %[[TMP15]])
+// CHECK-NEXT:   call void @"github.com/xgo-dev/llgo/runtime/internal/runtime.PrintByte"(i8 10)
+// CHECK-NEXT:   br label %_llgo_[[BB1]]
+// CHECK-NEXT: }
+// CHECK-LABEL: define void @main.complexOrder(
+// CHECK-SAME: ptr sret(%"github.com/xgo-dev/llgo/runtime/internal/runtime.Slice") %[[TMP0:[0-9]+]]){{.*}} {
+// CHECK-NEXT: _llgo_[[BB0:[0-9]+]]:
+// DARWIN-ARM64-NEXT:   %[[TMP5:[0-9]+]] = alloca i8, i64 196, align 1
+// DARWIN-ARM64-NEXT:   %[[TMP6:[0-9]+]] = call ptr @"github.com/xgo-dev/llgo/runtime/internal/runtime.AllocZ"(i64 24) #{{[0-9]+}}
+// DARWIN-ARM64-NEXT:   %[[TMP7:[0-9]+]] = insertvalue { ptr, ptr } { ptr @"main.complexOrder$1", ptr undef }, ptr %[[TMP6]], 1
+// DARWIN-ARM64-NEXT:   %[[TMP8:[0-9]+]] = call %"github.com/xgo-dev/llgo/runtime/internal/runtime.String" @main.label1(%"github.com/xgo-dev/llgo/runtime/internal/runtime.String" { ptr @[[GLOB0]], i64 13 }, i64 0)
+// LINUX-AMD64-NEXT:   %[[TMP1:[0-9]+]] = alloca %"github.com/xgo-dev/llgo/runtime/internal/runtime.String", align 8
+// LINUX-AMD64-NEXT:   %[[TMP2:[0-9]+]] = alloca %"github.com/xgo-dev/llgo/runtime/internal/runtime.String", align 8
+// LINUX-AMD64-NEXT:   %[[TMP3:[0-9]+]] = alloca %"github.com/xgo-dev/llgo/runtime/internal/runtime.String", align 8
+// LINUX-AMD64-NEXT:   %[[TMP4:[0-9]+]] = alloca %"github.com/xgo-dev/llgo/runtime/internal/runtime.String", align 8
+// LINUX-AMD64-NEXT:   %[[TMP5:[0-9]+]] = alloca %"github.com/xgo-dev/llgo/runtime/internal/runtime.String", align 8
+// LINUX-AMD64-NEXT:   %[[TMP6:[0-9]+]] = alloca %"github.com/xgo-dev/llgo/runtime/internal/runtime.String", align 8
+// LINUX-AMD64-NEXT:   %[[TMP7:[0-9]+]] = alloca %"github.com/xgo-dev/llgo/runtime/internal/runtime.String", align 8
+// LINUX-AMD64-NEXT:   %[[TMP8:[0-9]+]] = alloca %"github.com/xgo-dev/llgo/runtime/internal/runtime.String", align 8
+// LINUX-AMD64-NEXT:   %[[TMP9:[0-9]+]] = alloca { ptr, i64 }, align 8
+// LINUX-AMD64-NEXT:   %[[TMP10:[0-9]+]] = alloca %"github.com/xgo-dev/llgo/runtime/internal/runtime.String", align 8
+// LINUX-AMD64-NEXT:   %[[TMP11:[0-9]+]] = alloca { ptr, i64 }, align 8
+// LINUX-AMD64-NEXT:   %[[TMP12:[0-9]+]] = alloca %"github.com/xgo-dev/llgo/runtime/internal/runtime.String", align 8
+// LINUX-AMD64-NEXT:   %[[TMP13:[0-9]+]] = alloca { ptr, i64 }, align 8
+// LINUX-AMD64-NEXT:   %[[TMP14:[0-9]+]] = alloca %"github.com/xgo-dev/llgo/runtime/internal/runtime.String", align 8
+// LINUX-AMD64-NEXT:   %[[TMP15:[0-9]+]] = alloca { ptr, i64 }, align 8
+// LINUX-AMD64-NEXT:   %[[TMP16:[0-9]+]] = alloca %"github.com/xgo-dev/llgo/runtime/internal/runtime.String", align 8
+// LINUX-AMD64-NEXT:   %[[TMP17:[0-9]+]] = alloca { ptr, i64 }, align 8
+// LINUX-AMD64-NEXT:   %[[TMP18:[0-9]+]] = alloca %"github.com/xgo-dev/llgo/runtime/internal/runtime.String", align 8
+// LINUX-AMD64-NEXT:   %[[TMP19:[0-9]+]] = alloca { ptr, i64 }, align 8
+// LINUX-AMD64-NEXT:   %[[TMP20:[0-9]+]] = alloca %"github.com/xgo-dev/llgo/runtime/internal/runtime.String", align 8
+// LINUX-AMD64-NEXT:   %[[TMP21:[0-9]+]] = alloca { ptr, i64 }, align 8
+// LINUX-AMD64-NEXT:   %[[TMP22:[0-9]+]] = alloca %"github.com/xgo-dev/llgo/runtime/internal/runtime.String", align 8
+// LINUX-AMD64-NEXT:   %[[TMP23:[0-9]+]] = alloca { ptr, i64 }, align 8
+// LINUX-AMD64-NEXT:   %[[TMP24:[0-9]+]] = alloca %"github.com/xgo-dev/llgo/runtime/internal/runtime.String", align 8
+// LINUX-AMD64-NEXT:   %[[TMP29:[0-9]+]] = alloca i8, i64 200, align 1
+// LINUX-AMD64-NEXT:   %[[TMP30:[0-9]+]] = call ptr @"github.com/xgo-dev/llgo/runtime/internal/runtime.AllocZ"(i64 24) #{{[0-9]+}}
+// LINUX-AMD64-NEXT:   %[[TMP31:[0-9]+]] = insertvalue { ptr, ptr } { ptr @"main.complexOrder$1", ptr undef }, ptr %[[TMP30]], 1
+// LINUX-AMD64-NEXT:   store %"github.com/xgo-dev/llgo/runtime/internal/runtime.String" { ptr @[[GLOB0]], i64 13 }, ptr %[[TMP24]], align 8
+// LINUX-AMD64-NEXT:   %[[TMP32:[0-9]+]] = getelementptr inbounds nuw { ptr, i64 }, ptr %[[TMP24]], i32 0, i32 0
+// LINUX-AMD64-NEXT:   %[[TMP33:[0-9]+]] = load ptr, ptr %[[TMP32]], align 8
+// LINUX-AMD64-NEXT:   %[[TMP34:[0-9]+]] = getelementptr inbounds nuw { ptr, i64 }, ptr %[[TMP24]], i32 0, i32 1
+// LINUX-AMD64-NEXT:   %[[TMP35:[0-9]+]] = load i64, ptr %[[TMP34]], align 8
+// LINUX-AMD64-NEXT:   %[[TMP36:[0-9]+]] = call { ptr, i64 } @main.label1(ptr %[[TMP33]], i64 %[[TMP35]], i64 0)
+// LINUX-AMD64-NEXT:   store { ptr, i64 } %[[TMP36]], ptr %[[TMP23]], align 8
+// LINUX-AMD64-NEXT:   %[[TMP37:[0-9]+]] = load %"github.com/xgo-dev/llgo/runtime/internal/runtime.String", ptr %[[TMP23]], align 8
+// CHECK-NEXT:   br label %__llgo_defer_init
+// CHECK-EMPTY:
+// CHECK-NEXT: _llgo_[[BB1:[0-9]+]]:
+// DARWIN-ARM64-NEXT:   %[[TMP9:[0-9]+]] = load %"github.com/xgo-dev/llgo/runtime/internal/runtime.Slice", ptr %[[TMP6]], align 8
+// DARWIN-ARM64-NEXT:   store %"github.com/xgo-dev/llgo/runtime/internal/runtime.Slice" %[[TMP9]], ptr %[[TMP0]], align 8
+// LINUX-AMD64-NEXT:   %[[TMP38:[0-9]+]] = load %"github.com/xgo-dev/llgo/runtime/internal/runtime.Slice", ptr %[[TMP30]], align 8
+// LINUX-AMD64-NEXT:   store %"github.com/xgo-dev/llgo/runtime/internal/runtime.Slice" %[[TMP38]], ptr %[[TMP0]], align 8
+// CHECK-NEXT:   ret void
+// CHECK-EMPTY:
+// CHECK-NEXT: _llgo_[[BB2:[0-9]+]]:
+// DARWIN-ARM64-NEXT:   %[[TMP10:[0-9]+]] = phi i64 [ 0, %_llgo_[[BB24:[0-9]+]] ], [ %[[TMP17:[0-9]+]], %_llgo_[[BB7:[0-9]+]] ]
+// DARWIN-ARM64-NEXT:   %[[TMP11:[0-9]+]] = icmp slt i64 %[[TMP10]], 2
+// DARWIN-ARM64-NEXT:   br i1 %[[TMP11]], label %_llgo_[[BB3:[0-9]+]], label %_llgo_[[BB4:[0-9]+]]
+// LINUX-AMD64-NEXT:   %[[TMP39:[0-9]+]] = phi i64 [ 0, %_llgo_[[BB24:[0-9]+]] ], [ %[[TMP56:[0-9]+]], %_llgo_[[BB7:[0-9]+]] ]
+// LINUX-AMD64-NEXT:   %[[TMP40:[0-9]+]] = icmp slt i64 %[[TMP39]], 2
+// LINUX-AMD64-NEXT:   br i1 %[[TMP40]], label %_llgo_[[BB3:[0-9]+]], label %_llgo_[[BB4:[0-9]+]]
+// CHECK-EMPTY:
+// CHECK-NEXT: _llgo_[[BB3]]:
+// DARWIN-ARM64-NEXT:   %[[TMP12:[0-9]+]] = call %"github.com/xgo-dev/llgo/runtime/internal/runtime.String" @main.label1(%"github.com/xgo-dev/llgo/runtime/internal/runtime.String" { ptr @[[GLOB2]], i64 10 }, i64 %[[TMP10]])
+// LINUX-AMD64-NEXT:   store %"github.com/xgo-dev/llgo/runtime/internal/runtime.String" { ptr @[[GLOB2]], i64 10 }, ptr %[[TMP22]], align 8
+// LINUX-AMD64-NEXT:   %[[TMP41:[0-9]+]] = getelementptr inbounds nuw { ptr, i64 }, ptr %[[TMP22]], i32 0, i32 0
+// LINUX-AMD64-NEXT:   %[[TMP42:[0-9]+]] = load ptr, ptr %[[TMP41]], align 8
+// LINUX-AMD64-NEXT:   %[[TMP43:[0-9]+]] = getelementptr inbounds nuw { ptr, i64 }, ptr %[[TMP22]], i32 0, i32 1
+// LINUX-AMD64-NEXT:   %[[TMP44:[0-9]+]] = load i64, ptr %[[TMP43]], align 8
+// LINUX-AMD64-NEXT:   %[[TMP45:[0-9]+]] = call { ptr, i64 } @main.label1(ptr %[[TMP42]], i64 %[[TMP44]], i64 %[[TMP39]])
+// LINUX-AMD64-NEXT:   store { ptr, i64 } %[[TMP45]], ptr %[[TMP21]], align 8
+// LINUX-AMD64-NEXT:   %[[TMP46:[0-9]+]] = load %"github.com/xgo-dev/llgo/runtime/internal/runtime.String", ptr %[[TMP21]], align 8
+// CHECK-NEXT:   br label %__llgo_defer_setup.2
+// CHECK-EMPTY:
+// CHECK-NEXT: _llgo_[[BB4]]:
+// DARWIN-ARM64-NEXT:   %[[TMP13:[0-9]+]] = call %"github.com/xgo-dev/llgo/runtime/internal/runtime.String" @main.label1(%"github.com/xgo-dev/llgo/runtime/internal/runtime.String" { ptr @[[GLOB7]], i64 9 }, i64 0)
+// LINUX-AMD64-NEXT:   store %"github.com/xgo-dev/llgo/runtime/internal/runtime.String" { ptr @[[GLOB7]], i64 9 }, ptr %[[TMP20]], align 8
+// LINUX-AMD64-NEXT:   %[[TMP47:[0-9]+]] = getelementptr inbounds nuw { ptr, i64 }, ptr %[[TMP20]], i32 0, i32 0
+// LINUX-AMD64-NEXT:   %[[TMP48:[0-9]+]] = load ptr, ptr %[[TMP47]], align 8
+// LINUX-AMD64-NEXT:   %[[TMP49:[0-9]+]] = getelementptr inbounds nuw { ptr, i64 }, ptr %[[TMP20]], i32 0, i32 1
+// LINUX-AMD64-NEXT:   %[[TMP50:[0-9]+]] = load i64, ptr %[[TMP49]], align 8
+// LINUX-AMD64-NEXT:   %[[TMP51:[0-9]+]] = call { ptr, i64 } @main.label1(ptr %[[TMP48]], i64 %[[TMP50]], i64 0)
+// LINUX-AMD64-NEXT:   store { ptr, i64 } %[[TMP51]], ptr %[[TMP19]], align 8
+// LINUX-AMD64-NEXT:   %[[TMP52:[0-9]+]] = load %"github.com/xgo-dev/llgo/runtime/internal/runtime.String", ptr %[[TMP19]], align 8
+// CHECK-NEXT:   br label %__llgo_defer_setup.7
+// CHECK-EMPTY:
+// CHECK-NEXT: _llgo_[[BB5:[0-9]+]]:
+// DARWIN-ARM64-NEXT:   %[[TMP14:[0-9]+]] = phi i64 [ 0, %_llgo_[[BB26:[0-9]+]] ], [ %[[TMP23:[0-9]+]], %_llgo_[[BB13:[0-9]+]] ]
+// DARWIN-ARM64-NEXT:   %[[TMP15:[0-9]+]] = icmp slt i64 %[[TMP14]], 2
+// DARWIN-ARM64-NEXT:   br i1 %[[TMP15]], label %_llgo_[[BB6:[0-9]+]], label %_llgo_[[BB7]]
+// LINUX-AMD64-NEXT:   %[[TMP53:[0-9]+]] = phi i64 [ 0, %_llgo_[[BB26:[0-9]+]] ], [ %[[TMP77:[0-9]+]], %_llgo_[[BB13:[0-9]+]] ]
+// LINUX-AMD64-NEXT:   %[[TMP54:[0-9]+]] = icmp slt i64 %[[TMP53]], 2
+// LINUX-AMD64-NEXT:   br i1 %[[TMP54]], label %_llgo_[[BB6:[0-9]+]], label %_llgo_[[BB7]]
+// CHECK-EMPTY:
+// CHECK-NEXT: _llgo_[[BB6]]:
+// DARWIN-ARM64-NEXT:   %[[TMP16:[0-9]+]] = icmp eq i64 %[[TMP14]], 0
+// DARWIN-ARM64-NEXT:   br i1 %[[TMP16]], label %_llgo_[[BB8:[0-9]+]], label %_llgo_[[BB10:[0-9]+]]
+// LINUX-AMD64-NEXT:   %[[TMP55:[0-9]+]] = icmp eq i64 %[[TMP53]], 0
+// LINUX-AMD64-NEXT:   br i1 %[[TMP55]], label %_llgo_[[BB8:[0-9]+]], label %_llgo_[[BB10:[0-9]+]]
+// CHECK-EMPTY:
+// CHECK-NEXT: _llgo_[[BB7]]:
+// DARWIN-ARM64-NEXT:   %[[TMP17]] = add i64 %[[TMP10]], 1
+// LINUX-AMD64-NEXT:   %[[TMP56]] = add i64 %[[TMP39]], 1
+// CHECK-NEXT:   br label %_llgo_[[BB2]]
+// CHECK-EMPTY:
+// CHECK-NEXT: _llgo_[[BB8]]:
+// DARWIN-ARM64-NEXT:   %[[TMP18:[0-9]+]] = call %"github.com/xgo-dev/llgo/runtime/internal/runtime.String" @main.label2(%"github.com/xgo-dev/llgo/runtime/internal/runtime.String" { ptr @[[GLOB3]], i64 11 }, i64 %[[TMP10]], i64 %[[TMP14]])
+// LINUX-AMD64-NEXT:   store %"github.com/xgo-dev/llgo/runtime/internal/runtime.String" { ptr @[[GLOB3]], i64 11 }, ptr %[[TMP18]], align 8
+// LINUX-AMD64-NEXT:   %[[TMP57:[0-9]+]] = getelementptr inbounds nuw { ptr, i64 }, ptr %[[TMP18]], i32 0, i32 0
+// LINUX-AMD64-NEXT:   %[[TMP58:[0-9]+]] = load ptr, ptr %[[TMP57]], align 8
+// LINUX-AMD64-NEXT:   %[[TMP59:[0-9]+]] = getelementptr inbounds nuw { ptr, i64 }, ptr %[[TMP18]], i32 0, i32 1
+// LINUX-AMD64-NEXT:   %[[TMP60:[0-9]+]] = load i64, ptr %[[TMP59]], align 8
+// LINUX-AMD64-NEXT:   %[[TMP61:[0-9]+]] = call { ptr, i64 } @main.label2(ptr %[[TMP58]], i64 %[[TMP60]], i64 %[[TMP39]], i64 %[[TMP53]])
+// LINUX-AMD64-NEXT:   store { ptr, i64 } %[[TMP61]], ptr %[[TMP17]], align 8
+// LINUX-AMD64-NEXT:   %[[TMP62:[0-9]+]] = load %"github.com/xgo-dev/llgo/runtime/internal/runtime.String", ptr %[[TMP17]], align 8
+// CHECK-NEXT:   br label %__llgo_defer_setup.3
+// CHECK-EMPTY:
+// CHECK-NEXT: _llgo_[[BB9:[0-9]+]]:
+// CHECK-NEXT:   br label %_llgo_[[BB11:[0-9]+]]
+// CHECK-EMPTY:
+// CHECK-NEXT: _llgo_[[BB10]]:
+// DARWIN-ARM64-NEXT:   %[[TMP19:[0-9]+]] = call %"github.com/xgo-dev/llgo/runtime/internal/runtime.String" @main.label2(%"github.com/xgo-dev/llgo/runtime/internal/runtime.String" { ptr @[[GLOB4]], i64 10 }, i64 %[[TMP10]], i64 %[[TMP14]])
+// LINUX-AMD64-NEXT:   store %"github.com/xgo-dev/llgo/runtime/internal/runtime.String" { ptr @[[GLOB4]], i64 10 }, ptr %[[TMP16]], align 8
+// LINUX-AMD64-NEXT:   %[[TMP63:[0-9]+]] = getelementptr inbounds nuw { ptr, i64 }, ptr %[[TMP16]], i32 0, i32 0
+// LINUX-AMD64-NEXT:   %[[TMP64:[0-9]+]] = load ptr, ptr %[[TMP63]], align 8
+// LINUX-AMD64-NEXT:   %[[TMP65:[0-9]+]] = getelementptr inbounds nuw { ptr, i64 }, ptr %[[TMP16]], i32 0, i32 1
+// LINUX-AMD64-NEXT:   %[[TMP66:[0-9]+]] = load i64, ptr %[[TMP65]], align 8
+// LINUX-AMD64-NEXT:   %[[TMP67:[0-9]+]] = call { ptr, i64 } @main.label2(ptr %[[TMP64]], i64 %[[TMP66]], i64 %[[TMP39]], i64 %[[TMP53]])
+// LINUX-AMD64-NEXT:   store { ptr, i64 } %[[TMP67]], ptr %[[TMP15]], align 8
+// LINUX-AMD64-NEXT:   %[[TMP68:[0-9]+]] = load %"github.com/xgo-dev/llgo/runtime/internal/runtime.String", ptr %[[TMP15]], align 8
+// CHECK-NEXT:   br label %__llgo_defer_setup.4
+// CHECK-EMPTY:
+// CHECK-NEXT: _llgo_[[BB11]]:
+// DARWIN-ARM64-NEXT:   %[[TMP20:[0-9]+]] = phi i64 [ 0, %_llgo_[[BB9]] ], [ %[[TMP25:[0-9]+]], %_llgo_[[BB15:[0-9]+]] ]
+// DARWIN-ARM64-NEXT:   %[[TMP21:[0-9]+]] = icmp slt i64 %[[TMP20]], 2
+// DARWIN-ARM64-NEXT:   br i1 %[[TMP21]], label %_llgo_[[BB12:[0-9]+]], label %_llgo_[[BB13]]
+// LINUX-AMD64-NEXT:   %[[TMP69:[0-9]+]] = phi i64 [ 0, %_llgo_[[BB9]] ], [ %[[TMP84:[0-9]+]], %_llgo_[[BB15:[0-9]+]] ]
+// LINUX-AMD64-NEXT:   %[[TMP70:[0-9]+]] = icmp slt i64 %[[TMP69]], 2
+// LINUX-AMD64-NEXT:   br i1 %[[TMP70]], label %_llgo_[[BB12:[0-9]+]], label %_llgo_[[BB13]]
+// CHECK-EMPTY:
+// CHECK-NEXT: _llgo_[[BB12]]:
+// DARWIN-ARM64-NEXT:   %[[TMP22:[0-9]+]] = call %"github.com/xgo-dev/llgo/runtime/internal/runtime.String" @main.label3(%"github.com/xgo-dev/llgo/runtime/internal/runtime.String" { ptr @[[GLOB5]], i64 6 }, i64 %[[TMP10]], i64 %[[TMP14]], i64 %[[TMP20]])
+// LINUX-AMD64-NEXT:   store %"github.com/xgo-dev/llgo/runtime/internal/runtime.String" { ptr @[[GLOB5]], i64 6 }, ptr %[[TMP14]], align 8
+// LINUX-AMD64-NEXT:   %[[TMP71:[0-9]+]] = getelementptr inbounds nuw { ptr, i64 }, ptr %[[TMP14]], i32 0, i32 0
+// LINUX-AMD64-NEXT:   %[[TMP72:[0-9]+]] = load ptr, ptr %[[TMP71]], align 8
+// LINUX-AMD64-NEXT:   %[[TMP73:[0-9]+]] = getelementptr inbounds nuw { ptr, i64 }, ptr %[[TMP14]], i32 0, i32 1
+// LINUX-AMD64-NEXT:   %[[TMP74:[0-9]+]] = load i64, ptr %[[TMP73]], align 8
+// LINUX-AMD64-NEXT:   %[[TMP75:[0-9]+]] = call { ptr, i64 } @main.label3(ptr %[[TMP72]], i64 %[[TMP74]], i64 %[[TMP39]], i64 %[[TMP53]], i64 %[[TMP69]])
+// LINUX-AMD64-NEXT:   store { ptr, i64 } %[[TMP75]], ptr %[[TMP13]], align 8
+// LINUX-AMD64-NEXT:   %[[TMP76:[0-9]+]] = load %"github.com/xgo-dev/llgo/runtime/internal/runtime.String", ptr %[[TMP13]], align 8
+// CHECK-NEXT:   br label %__llgo_defer_setup.5
+// CHECK-EMPTY:
+// CHECK-NEXT: _llgo_[[BB13]]:
+// DARWIN-ARM64-NEXT:   %[[TMP23]] = add i64 %[[TMP14]], 1
+// LINUX-AMD64-NEXT:   %[[TMP77]] = add i64 %[[TMP53]], 1
+// CHECK-NEXT:   br label %_llgo_[[BB5]]
+// CHECK-EMPTY:
+// CHECK-NEXT: _llgo_[[BB14:[0-9]+]]:
+// DARWIN-ARM64-NEXT:   %[[TMP24:[0-9]+]] = call %"github.com/xgo-dev/llgo/runtime/internal/runtime.String" @main.label3(%"github.com/xgo-dev/llgo/runtime/internal/runtime.String" { ptr @[[GLOB6]], i64 11 }, i64 %[[TMP10]], i64 %[[TMP14]], i64 %[[TMP20]])
+// LINUX-AMD64-NEXT:   store %"github.com/xgo-dev/llgo/runtime/internal/runtime.String" { ptr @[[GLOB6]], i64 11 }, ptr %[[TMP12]], align 8
+// LINUX-AMD64-NEXT:   %[[TMP78:[0-9]+]] = getelementptr inbounds nuw { ptr, i64 }, ptr %[[TMP12]], i32 0, i32 0
+// LINUX-AMD64-NEXT:   %[[TMP79:[0-9]+]] = load ptr, ptr %[[TMP78]], align 8
+// LINUX-AMD64-NEXT:   %[[TMP80:[0-9]+]] = getelementptr inbounds nuw { ptr, i64 }, ptr %[[TMP12]], i32 0, i32 1
+// LINUX-AMD64-NEXT:   %[[TMP81:[0-9]+]] = load i64, ptr %[[TMP80]], align 8
+// LINUX-AMD64-NEXT:   %[[TMP82:[0-9]+]] = call { ptr, i64 } @main.label3(ptr %[[TMP79]], i64 %[[TMP81]], i64 %[[TMP39]], i64 %[[TMP53]], i64 %[[TMP69]])
+// LINUX-AMD64-NEXT:   store { ptr, i64 } %[[TMP82]], ptr %[[TMP11]], align 8
+// LINUX-AMD64-NEXT:   %[[TMP83:[0-9]+]] = load %"github.com/xgo-dev/llgo/runtime/internal/runtime.String", ptr %[[TMP11]], align 8
+// CHECK-NEXT:   br label %__llgo_defer_setup.6
+// CHECK-EMPTY:
+// CHECK-NEXT: _llgo_[[BB15]]:
+// DARWIN-ARM64-NEXT:   %[[TMP25]] = add i64 %[[TMP20]], 1
+// LINUX-AMD64-NEXT:   %[[TMP84]] = add i64 %[[TMP69]], 1
+// CHECK-NEXT:   br label %_llgo_[[BB11]]
+// CHECK-EMPTY:
+// CHECK-NEXT: __llgo_defer16.run.7:
+// DARWIN-ARM64-NEXT:   store ptr blockaddress(@main.complexOrder, %__llgo_defer_run.drain.6), ptr %[[TMP36:[0-9]+]], align 8
+// DARWIN-ARM64-NEXT:   %[[TMP26:[0-9]+]] = load i64, ptr %[[TMP35:[0-9]+]], align 8
+// DARWIN-ARM64-NEXT:   %[[TMP27:[0-9]+]] = load ptr, ptr %[[TMP38:[0-9]+]], align 8
+// DARWIN-ARM64-NEXT:   %[[TMP28:[0-9]+]] = icmp ne ptr %[[TMP27]], null
+// DARWIN-ARM64-NEXT:   br i1 %[[TMP28]], label %__llgo_defer45.run.7, label %__llgo_defer46.run.7
+// LINUX-AMD64-NEXT:   store ptr blockaddress(@main.complexOrder, %__llgo_defer_run.drain.6), ptr %[[TMP95:[0-9]+]], align 8
+// LINUX-AMD64-NEXT:   %[[TMP85:[0-9]+]] = load i64, ptr %[[TMP94:[0-9]+]], align 8
+// LINUX-AMD64-NEXT:   %[[TMP86:[0-9]+]] = load ptr, ptr %[[TMP97:[0-9]+]], align 8
+// LINUX-AMD64-NEXT:   %[[TMP87:[0-9]+]] = icmp ne ptr %[[TMP86]], null
+// LINUX-AMD64-NEXT:   br i1 %[[TMP87]], label %__llgo_defer45.run.7, label %__llgo_defer46.run.7
+// CHECK-EMPTY:
+// CHECK-NEXT: __llgo_defer_unwind.rethrow:
+// DARWIN-ARM64-NEXT:   call void @"github.com/xgo-dev/llgo/runtime/internal/runtime.Rethrow"(ptr %[[TMP30:[0-9]+]])
+// LINUX-AMD64-NEXT:   call void @"github.com/xgo-dev/llgo/runtime/internal/runtime.Rethrow"(ptr %[[TMP89:[0-9]+]])
+// CHECK-NEXT:   br label %_llgo_[[BB1]]
+// CHECK-EMPTY:
+// CHECK-NEXT: __llgo_defer_init:
+// DARWIN-ARM64-NEXT:   %[[TMP29:[0-9]+]] = call ptr @"github.com/xgo-dev/llgo/runtime/internal/runtime.ThreadDeferSlot"()
+// DARWIN-ARM64-NEXT:   %[[TMP30]] = load ptr, ptr %[[TMP29]], align 8
+// DARWIN-ARM64-NEXT:   %[[TMP4:[0-9]+]] = call ptr @"github.com/xgo-dev/llgo/runtime/internal/runtime.AllocU"(i64 48) #{{[0-9]+}}
+// DARWIN-ARM64-NEXT:   %[[TMP31:[0-9]+]] = getelementptr inbounds nuw %"github.com/xgo-dev/llgo/runtime/internal/runtime.Defer", ptr %[[TMP4]], i32 0, i32 0
+// DARWIN-ARM64-NEXT:   store ptr %[[TMP5]], ptr %[[TMP31]], align 8
+// DARWIN-ARM64-NEXT:   %[[TMP32:[0-9]+]] = getelementptr inbounds nuw %"github.com/xgo-dev/llgo/runtime/internal/runtime.Defer", ptr %[[TMP4]], i32 0, i32 1
+// DARWIN-ARM64-NEXT:   store i64 0, ptr %[[TMP32]], align 8
+// DARWIN-ARM64-NEXT:   %[[TMP33:[0-9]+]] = getelementptr inbounds nuw %"github.com/xgo-dev/llgo/runtime/internal/runtime.Defer", ptr %[[TMP4]], i32 0, i32 2
+// DARWIN-ARM64-NEXT:   store ptr %[[TMP30]], ptr %[[TMP33]], align 8
+// DARWIN-ARM64-NEXT:   %[[TMP34:[0-9]+]] = getelementptr inbounds nuw %"github.com/xgo-dev/llgo/runtime/internal/runtime.Defer", ptr %[[TMP4]], i32 0, i32 3
+// DARWIN-ARM64-NEXT:   store ptr blockaddress(@main.complexOrder, %__llgo_defer16.run.7), ptr %[[TMP34]], align 8
+// DARWIN-ARM64-NEXT:   store ptr %[[TMP4]], ptr %[[TMP29]], align 8
+// DARWIN-ARM64-NEXT:   %[[TMP35]] = getelementptr inbounds nuw %"github.com/xgo-dev/llgo/runtime/internal/runtime.Defer", ptr %[[TMP4]], i32 0, i32 1
+// DARWIN-ARM64-NEXT:   %[[TMP36]] = getelementptr inbounds nuw %"github.com/xgo-dev/llgo/runtime/internal/runtime.Defer", ptr %[[TMP4]], i32 0, i32 3
+// DARWIN-ARM64-NEXT:   %[[TMP37:[0-9]+]] = getelementptr inbounds nuw %"github.com/xgo-dev/llgo/runtime/internal/runtime.Defer", ptr %[[TMP4]], i32 0, i32 4
+// DARWIN-ARM64-NEXT:   %[[TMP38]] = getelementptr inbounds nuw %"github.com/xgo-dev/llgo/runtime/internal/runtime.Defer", ptr %[[TMP4]], i32 0, i32 5
+// DARWIN-ARM64-NEXT:   store ptr null, ptr %[[TMP38]], align 8
+// DARWIN-ARM64-NEXT:   %[[TMP39:[0-9]+]] = call i32 @sigsetjmp(ptr %[[TMP5]], i32 0)
+// DARWIN-ARM64-NEXT:   %[[TMP40:[0-9]+]] = icmp eq i32 %[[TMP39]], 0
+// DARWIN-ARM64-NEXT:   br i1 %[[TMP40]], label %_llgo_[[BB19:[0-9]+]], label %__llgo_defer_unwind
+// LINUX-AMD64-NEXT:   %[[TMP88:[0-9]+]] = call ptr @"github.com/xgo-dev/llgo/runtime/internal/runtime.ThreadDeferSlot"()
+// LINUX-AMD64-NEXT:   %[[TMP89]] = load ptr, ptr %[[TMP88]], align 8
+// LINUX-AMD64-NEXT:   %[[TMP28:[0-9]+]] = call ptr @"github.com/xgo-dev/llgo/runtime/internal/runtime.AllocU"(i64 48) #{{[0-9]+}}
+// LINUX-AMD64-NEXT:   %[[TMP90:[0-9]+]] = getelementptr inbounds nuw %"github.com/xgo-dev/llgo/runtime/internal/runtime.Defer", ptr %[[TMP28]], i32 0, i32 0
+// LINUX-AMD64-NEXT:   store ptr %[[TMP29]], ptr %[[TMP90]], align 8
+// LINUX-AMD64-NEXT:   %[[TMP91:[0-9]+]] = getelementptr inbounds nuw %"github.com/xgo-dev/llgo/runtime/internal/runtime.Defer", ptr %[[TMP28]], i32 0, i32 1
+// LINUX-AMD64-NEXT:   store i64 0, ptr %[[TMP91]], align 8
+// LINUX-AMD64-NEXT:   %[[TMP92:[0-9]+]] = getelementptr inbounds nuw %"github.com/xgo-dev/llgo/runtime/internal/runtime.Defer", ptr %[[TMP28]], i32 0, i32 2
+// LINUX-AMD64-NEXT:   store ptr %[[TMP89]], ptr %[[TMP92]], align 8
+// LINUX-AMD64-NEXT:   %[[TMP93:[0-9]+]] = getelementptr inbounds nuw %"github.com/xgo-dev/llgo/runtime/internal/runtime.Defer", ptr %[[TMP28]], i32 0, i32 3
+// LINUX-AMD64-NEXT:   store ptr blockaddress(@main.complexOrder, %__llgo_defer16.run.7), ptr %[[TMP93]], align 8
+// LINUX-AMD64-NEXT:   store ptr %[[TMP28]], ptr %[[TMP88]], align 8
+// LINUX-AMD64-NEXT:   %[[TMP94]] = getelementptr inbounds nuw %"github.com/xgo-dev/llgo/runtime/internal/runtime.Defer", ptr %[[TMP28]], i32 0, i32 1
+// LINUX-AMD64-NEXT:   %[[TMP95]] = getelementptr inbounds nuw %"github.com/xgo-dev/llgo/runtime/internal/runtime.Defer", ptr %[[TMP28]], i32 0, i32 3
+// LINUX-AMD64-NEXT:   %[[TMP96:[0-9]+]] = getelementptr inbounds nuw %"github.com/xgo-dev/llgo/runtime/internal/runtime.Defer", ptr %[[TMP28]], i32 0, i32 4
+// LINUX-AMD64-NEXT:   %[[TMP97]] = getelementptr inbounds nuw %"github.com/xgo-dev/llgo/runtime/internal/runtime.Defer", ptr %[[TMP28]], i32 0, i32 5
+// LINUX-AMD64-NEXT:   store ptr null, ptr %[[TMP97]], align 8
+// LINUX-AMD64-NEXT:   %[[TMP98:[0-9]+]] = call i32 @__sigsetjmp(ptr %[[TMP29]], i32 0)
+// LINUX-AMD64-NEXT:   %[[TMP99:[0-9]+]] = icmp eq i32 %[[TMP98]], 0
+// LINUX-AMD64-NEXT:   br i1 %[[TMP99]], label %_llgo_[[BB19:[0-9]+]], label %__llgo_defer_unwind
+// CHECK-EMPTY:
+// CHECK-NEXT: _llgo_[[BB19]]:
+// CHECK-NEXT:   br label %__llgo_defer_setup.0
+// CHECK-EMPTY:
+// CHECK-NEXT: __llgo_defer_unwind:
+// DARWIN-ARM64-NEXT:   store ptr blockaddress(@main.complexOrder, %__llgo_defer_unwind.rethrow), ptr %[[TMP37]], align 8
+// DARWIN-ARM64-NEXT:   %[[TMP41:[0-9]+]] = load ptr, ptr %[[TMP36]], align 8
+// DARWIN-ARM64-NEXT:   indirectbr ptr %[[TMP41]], [label %__llgo_defer_unwind.rethrow, label %__llgo_defer38.run.0, label %__llgo_defer39.run.1, label %__llgo_defer_run.drain.2, label %__llgo_defer_run.drain.3, label %__llgo_defer_run.drain.4, label %__llgo_defer_run.drain.5, label %__llgo_defer_run.drain.6, label %__llgo_defer16.run.7]
+// LINUX-AMD64-NEXT:   store ptr blockaddress(@main.complexOrder, %__llgo_defer_unwind.rethrow), ptr %[[TMP96]], align 8
+// LINUX-AMD64-NEXT:   %[[TMP100:[0-9]+]] = load ptr, ptr %[[TMP95]], align 8
+// LINUX-AMD64-NEXT:   indirectbr ptr %[[TMP100]], [label %__llgo_defer_unwind.rethrow, label %__llgo_defer38.run.0, label %__llgo_defer39.run.1, label %__llgo_defer_run.drain.2, label %__llgo_defer_run.drain.3, label %__llgo_defer_run.drain.4, label %__llgo_defer_run.drain.5, label %__llgo_defer_run.drain.6, label %__llgo_defer16.run.7]
+// CHECK-EMPTY:
+// CHECK-NEXT: __llgo_defer_setup.0:
+// DARWIN-ARM64-NEXT:   %[[TMP42:[0-9]+]] = load ptr, ptr %[[TMP38]], align 8
+// DARWIN-ARM64-NEXT:   %[[TMP3:[0-9]+]] = call ptr @"github.com/xgo-dev/llgo/runtime/internal/runtime.AllocU"(i64 48) #{{[0-9]+}}
+// DARWIN-ARM64-NEXT:   %[[TMP43:[0-9]+]] = getelementptr inbounds nuw { ptr, i64, { ptr, ptr }, %"github.com/xgo-dev/llgo/runtime/internal/runtime.String" }, ptr %[[TMP3]], i32 0, i32 0
+// DARWIN-ARM64-NEXT:   store ptr %[[TMP42]], ptr %[[TMP43]], align 8
+// DARWIN-ARM64-NEXT:   %[[TMP44:[0-9]+]] = getelementptr inbounds nuw { ptr, i64, { ptr, ptr }, %"github.com/xgo-dev/llgo/runtime/internal/runtime.String" }, ptr %[[TMP3]], i32 0, i32 1
+// DARWIN-ARM64-NEXT:   store i64 0, ptr %[[TMP44]], align 8
+// DARWIN-ARM64-NEXT:   %[[TMP45:[0-9]+]] = getelementptr inbounds nuw { ptr, i64, { ptr, ptr }, %"github.com/xgo-dev/llgo/runtime/internal/runtime.String" }, ptr %[[TMP3]], i32 0, i32 2
+// DARWIN-ARM64-NEXT:   store { ptr, ptr } %[[TMP7]], ptr %[[TMP45]], align 8
+// DARWIN-ARM64-NEXT:   %[[TMP46:[0-9]+]] = getelementptr inbounds nuw { ptr, i64, { ptr, ptr }, %"github.com/xgo-dev/llgo/runtime/internal/runtime.String" }, ptr %[[TMP3]], i32 0, i32 3
+// DARWIN-ARM64-NEXT:   store %"github.com/xgo-dev/llgo/runtime/internal/runtime.String" %[[TMP8]], ptr %[[TMP46]], align 8
+// DARWIN-ARM64-NEXT:   store ptr %[[TMP3]], ptr %[[TMP38]], align 8
+// LINUX-AMD64-NEXT:   %[[TMP101:[0-9]+]] = load ptr, ptr %[[TMP97]], align 8
+// LINUX-AMD64-NEXT:   %[[TMP27:[0-9]+]] = call ptr @"github.com/xgo-dev/llgo/runtime/internal/runtime.AllocU"(i64 48) #{{[0-9]+}}
+// LINUX-AMD64-NEXT:   %[[TMP102:[0-9]+]] = getelementptr inbounds nuw { ptr, i64, { ptr, ptr }, %"github.com/xgo-dev/llgo/runtime/internal/runtime.String" }, ptr %[[TMP27]], i32 0, i32 0
+// LINUX-AMD64-NEXT:   store ptr %[[TMP101]], ptr %[[TMP102]], align 8
+// LINUX-AMD64-NEXT:   %[[TMP103:[0-9]+]] = getelementptr inbounds nuw { ptr, i64, { ptr, ptr }, %"github.com/xgo-dev/llgo/runtime/internal/runtime.String" }, ptr %[[TMP27]], i32 0, i32 1
+// LINUX-AMD64-NEXT:   store i64 0, ptr %[[TMP103]], align 8
+// LINUX-AMD64-NEXT:   %[[TMP104:[0-9]+]] = getelementptr inbounds nuw { ptr, i64, { ptr, ptr }, %"github.com/xgo-dev/llgo/runtime/internal/runtime.String" }, ptr %[[TMP27]], i32 0, i32 2
+// LINUX-AMD64-NEXT:   store { ptr, ptr } %[[TMP31]], ptr %[[TMP104]], align 8
+// LINUX-AMD64-NEXT:   %[[TMP105:[0-9]+]] = getelementptr inbounds nuw { ptr, i64, { ptr, ptr }, %"github.com/xgo-dev/llgo/runtime/internal/runtime.String" }, ptr %[[TMP27]], i32 0, i32 3
+// LINUX-AMD64-NEXT:   store %"github.com/xgo-dev/llgo/runtime/internal/runtime.String" %[[TMP37]], ptr %[[TMP105]], align 8
+// LINUX-AMD64-NEXT:   store ptr %[[TMP27]], ptr %[[TMP97]], align 8
+// CHECK-NEXT:   br label %_llgo_[[BB22:[0-9]+]]
+// CHECK-EMPTY:
+// CHECK-NEXT: _llgo_[[BB22]]:
+// DARWIN-ARM64-NEXT:   %[[TMP47:[0-9]+]] = call %"github.com/xgo-dev/llgo/runtime/internal/runtime.String" @main.label1(%"github.com/xgo-dev/llgo/runtime/internal/runtime.String" { ptr @[[GLOB1]], i64 19 }, i64 0)
+// LINUX-AMD64-NEXT:   store %"github.com/xgo-dev/llgo/runtime/internal/runtime.String" { ptr @[[GLOB1]], i64 19 }, ptr %[[TMP10]], align 8
+// LINUX-AMD64-NEXT:   %[[TMP106:[0-9]+]] = getelementptr inbounds nuw { ptr, i64 }, ptr %[[TMP10]], i32 0, i32 0
+// LINUX-AMD64-NEXT:   %[[TMP107:[0-9]+]] = load ptr, ptr %[[TMP106]], align 8
+// LINUX-AMD64-NEXT:   %[[TMP108:[0-9]+]] = getelementptr inbounds nuw { ptr, i64 }, ptr %[[TMP10]], i32 0, i32 1
+// LINUX-AMD64-NEXT:   %[[TMP109:[0-9]+]] = load i64, ptr %[[TMP108]], align 8
+// LINUX-AMD64-NEXT:   %[[TMP110:[0-9]+]] = call { ptr, i64 } @main.label1(ptr %[[TMP107]], i64 %[[TMP109]], i64 0)
+// LINUX-AMD64-NEXT:   store { ptr, i64 } %[[TMP110]], ptr %[[TMP9]], align 8
+// LINUX-AMD64-NEXT:   %[[TMP111:[0-9]+]] = load %"github.com/xgo-dev/llgo/runtime/internal/runtime.String", ptr %[[TMP9]], align 8
+// CHECK-NEXT:   br label %__llgo_defer_setup.1
+// CHECK-EMPTY:
+// CHECK-NEXT: __llgo_defer_setup.1:
+// DARWIN-ARM64-NEXT:   %[[TMP48:[0-9]+]] = load ptr, ptr %[[TMP38]], align 8
+// DARWIN-ARM64-NEXT:   %[[TMP2:[0-9]+]] = call ptr @"github.com/xgo-dev/llgo/runtime/internal/runtime.AllocU"(i64 48) #{{[0-9]+}}
+// DARWIN-ARM64-NEXT:   %[[TMP49:[0-9]+]] = getelementptr inbounds nuw { ptr, i64, { ptr, ptr }, %"github.com/xgo-dev/llgo/runtime/internal/runtime.String" }, ptr %[[TMP2]], i32 0, i32 0
+// DARWIN-ARM64-NEXT:   store ptr %[[TMP48]], ptr %[[TMP49]], align 8
+// DARWIN-ARM64-NEXT:   %[[TMP50:[0-9]+]] = getelementptr inbounds nuw { ptr, i64, { ptr, ptr }, %"github.com/xgo-dev/llgo/runtime/internal/runtime.String" }, ptr %[[TMP2]], i32 0, i32 1
+// DARWIN-ARM64-NEXT:   store i64 1, ptr %[[TMP50]], align 8
+// DARWIN-ARM64-NEXT:   %[[TMP51:[0-9]+]] = getelementptr inbounds nuw { ptr, i64, { ptr, ptr }, %"github.com/xgo-dev/llgo/runtime/internal/runtime.String" }, ptr %[[TMP2]], i32 0, i32 2
+// DARWIN-ARM64-NEXT:   store { ptr, ptr } %[[TMP7]], ptr %[[TMP51]], align 8
+// DARWIN-ARM64-NEXT:   %[[TMP52:[0-9]+]] = getelementptr inbounds nuw { ptr, i64, { ptr, ptr }, %"github.com/xgo-dev/llgo/runtime/internal/runtime.String" }, ptr %[[TMP2]], i32 0, i32 3
+// DARWIN-ARM64-NEXT:   store %"github.com/xgo-dev/llgo/runtime/internal/runtime.String" %[[TMP47]], ptr %[[TMP52]], align 8
+// DARWIN-ARM64-NEXT:   store ptr %[[TMP2]], ptr %[[TMP38]], align 8
+// LINUX-AMD64-NEXT:   %[[TMP112:[0-9]+]] = load ptr, ptr %[[TMP97]], align 8
+// LINUX-AMD64-NEXT:   %[[TMP26:[0-9]+]] = call ptr @"github.com/xgo-dev/llgo/runtime/internal/runtime.AllocU"(i64 48) #{{[0-9]+}}
+// LINUX-AMD64-NEXT:   %[[TMP113:[0-9]+]] = getelementptr inbounds nuw { ptr, i64, { ptr, ptr }, %"github.com/xgo-dev/llgo/runtime/internal/runtime.String" }, ptr %[[TMP26]], i32 0, i32 0
+// LINUX-AMD64-NEXT:   store ptr %[[TMP112]], ptr %[[TMP113]], align 8
+// LINUX-AMD64-NEXT:   %[[TMP114:[0-9]+]] = getelementptr inbounds nuw { ptr, i64, { ptr, ptr }, %"github.com/xgo-dev/llgo/runtime/internal/runtime.String" }, ptr %[[TMP26]], i32 0, i32 1
+// LINUX-AMD64-NEXT:   store i64 1, ptr %[[TMP114]], align 8
+// LINUX-AMD64-NEXT:   %[[TMP115:[0-9]+]] = getelementptr inbounds nuw { ptr, i64, { ptr, ptr }, %"github.com/xgo-dev/llgo/runtime/internal/runtime.String" }, ptr %[[TMP26]], i32 0, i32 2
+// LINUX-AMD64-NEXT:   store { ptr, ptr } %[[TMP31]], ptr %[[TMP115]], align 8
+// LINUX-AMD64-NEXT:   %[[TMP116:[0-9]+]] = getelementptr inbounds nuw { ptr, i64, { ptr, ptr }, %"github.com/xgo-dev/llgo/runtime/internal/runtime.String" }, ptr %[[TMP26]], i32 0, i32 3
+// LINUX-AMD64-NEXT:   store %"github.com/xgo-dev/llgo/runtime/internal/runtime.String" %[[TMP111]], ptr %[[TMP116]], align 8
+// LINUX-AMD64-NEXT:   store ptr %[[TMP26]], ptr %[[TMP97]], align 8
+// CHECK-NEXT:   br label %_llgo_[[BB24]]
+// CHECK-EMPTY:
+// CHECK-NEXT: _llgo_[[BB24]]:
+// CHECK-NEXT:   br label %_llgo_[[BB2]]
+// CHECK-EMPTY:
+// CHECK-NEXT: __llgo_defer_setup.2:
+// DARWIN-ARM64-NEXT:   %[[TMP53:[0-9]+]] = load ptr, ptr %[[TMP38]], align 8
+// DARWIN-ARM64-NEXT:   %[[TMP54:[0-9]+]] = call ptr @"github.com/xgo-dev/llgo/runtime/internal/runtime.AllocU"(i64 48) #{{[0-9]+}}
+// DARWIN-ARM64-NEXT:   %[[TMP55:[0-9]+]] = getelementptr inbounds nuw { ptr, i64, { ptr, ptr }, %"github.com/xgo-dev/llgo/runtime/internal/runtime.String" }, ptr %[[TMP54]], i32 0, i32 0
+// DARWIN-ARM64-NEXT:   store ptr %[[TMP53]], ptr %[[TMP55]], align 8
+// DARWIN-ARM64-NEXT:   %[[TMP56:[0-9]+]] = getelementptr inbounds nuw { ptr, i64, { ptr, ptr }, %"github.com/xgo-dev/llgo/runtime/internal/runtime.String" }, ptr %[[TMP54]], i32 0, i32 1
+// DARWIN-ARM64-NEXT:   store i64 2, ptr %[[TMP56]], align 8
+// DARWIN-ARM64-NEXT:   %[[TMP57:[0-9]+]] = getelementptr inbounds nuw { ptr, i64, { ptr, ptr }, %"github.com/xgo-dev/llgo/runtime/internal/runtime.String" }, ptr %[[TMP54]], i32 0, i32 2
+// DARWIN-ARM64-NEXT:   store { ptr, ptr } %[[TMP7]], ptr %[[TMP57]], align 8
+// DARWIN-ARM64-NEXT:   %[[TMP58:[0-9]+]] = getelementptr inbounds nuw { ptr, i64, { ptr, ptr }, %"github.com/xgo-dev/llgo/runtime/internal/runtime.String" }, ptr %[[TMP54]], i32 0, i32 3
+// DARWIN-ARM64-NEXT:   store %"github.com/xgo-dev/llgo/runtime/internal/runtime.String" %[[TMP12]], ptr %[[TMP58]], align 8
+// DARWIN-ARM64-NEXT:   store ptr %[[TMP54]], ptr %[[TMP38]], align 8
+// LINUX-AMD64-NEXT:   %[[TMP117:[0-9]+]] = load ptr, ptr %[[TMP97]], align 8
+// LINUX-AMD64-NEXT:   %[[TMP118:[0-9]+]] = call ptr @"github.com/xgo-dev/llgo/runtime/internal/runtime.AllocU"(i64 48) #{{[0-9]+}}
+// LINUX-AMD64-NEXT:   %[[TMP119:[0-9]+]] = getelementptr inbounds nuw { ptr, i64, { ptr, ptr }, %"github.com/xgo-dev/llgo/runtime/internal/runtime.String" }, ptr %[[TMP118]], i32 0, i32 0
+// LINUX-AMD64-NEXT:   store ptr %[[TMP117]], ptr %[[TMP119]], align 8
+// LINUX-AMD64-NEXT:   %[[TMP120:[0-9]+]] = getelementptr inbounds nuw { ptr, i64, { ptr, ptr }, %"github.com/xgo-dev/llgo/runtime/internal/runtime.String" }, ptr %[[TMP118]], i32 0, i32 1
+// LINUX-AMD64-NEXT:   store i64 2, ptr %[[TMP120]], align 8
+// LINUX-AMD64-NEXT:   %[[TMP121:[0-9]+]] = getelementptr inbounds nuw { ptr, i64, { ptr, ptr }, %"github.com/xgo-dev/llgo/runtime/internal/runtime.String" }, ptr %[[TMP118]], i32 0, i32 2
+// LINUX-AMD64-NEXT:   store { ptr, ptr } %[[TMP31]], ptr %[[TMP121]], align 8
+// LINUX-AMD64-NEXT:   %[[TMP122:[0-9]+]] = getelementptr inbounds nuw { ptr, i64, { ptr, ptr }, %"github.com/xgo-dev/llgo/runtime/internal/runtime.String" }, ptr %[[TMP118]], i32 0, i32 3
+// LINUX-AMD64-NEXT:   store %"github.com/xgo-dev/llgo/runtime/internal/runtime.String" %[[TMP46]], ptr %[[TMP122]], align 8
+// LINUX-AMD64-NEXT:   store ptr %[[TMP118]], ptr %[[TMP97]], align 8
+// CHECK-NEXT:   br label %_llgo_[[BB26]]
+// CHECK-EMPTY:
+// CHECK-NEXT: _llgo_[[BB26]]:
+// CHECK-NEXT:   br label %_llgo_[[BB5]]
+// CHECK-EMPTY:
+// CHECK-NEXT: __llgo_defer_setup.3:
+// DARWIN-ARM64-NEXT:   %[[TMP59:[0-9]+]] = load ptr, ptr %[[TMP38]], align 8
+// DARWIN-ARM64-NEXT:   %[[TMP60:[0-9]+]] = call ptr @"github.com/xgo-dev/llgo/runtime/internal/runtime.AllocU"(i64 48) #{{[0-9]+}}
+// DARWIN-ARM64-NEXT:   %[[TMP61:[0-9]+]] = getelementptr inbounds nuw { ptr, i64, { ptr, ptr }, %"github.com/xgo-dev/llgo/runtime/internal/runtime.String" }, ptr %[[TMP60]], i32 0, i32 0
+// DARWIN-ARM64-NEXT:   store ptr %[[TMP59]], ptr %[[TMP61]], align 8
+// DARWIN-ARM64-NEXT:   %[[TMP62:[0-9]+]] = getelementptr inbounds nuw { ptr, i64, { ptr, ptr }, %"github.com/xgo-dev/llgo/runtime/internal/runtime.String" }, ptr %[[TMP60]], i32 0, i32 1
+// DARWIN-ARM64-NEXT:   store i64 3, ptr %[[TMP62]], align 8
+// DARWIN-ARM64-NEXT:   %[[TMP63:[0-9]+]] = getelementptr inbounds nuw { ptr, i64, { ptr, ptr }, %"github.com/xgo-dev/llgo/runtime/internal/runtime.String" }, ptr %[[TMP60]], i32 0, i32 2
+// DARWIN-ARM64-NEXT:   store { ptr, ptr } %[[TMP7]], ptr %[[TMP63]], align 8
+// DARWIN-ARM64-NEXT:   %[[TMP64:[0-9]+]] = getelementptr inbounds nuw { ptr, i64, { ptr, ptr }, %"github.com/xgo-dev/llgo/runtime/internal/runtime.String" }, ptr %[[TMP60]], i32 0, i32 3
+// DARWIN-ARM64-NEXT:   store %"github.com/xgo-dev/llgo/runtime/internal/runtime.String" %[[TMP18]], ptr %[[TMP64]], align 8
+// DARWIN-ARM64-NEXT:   store ptr %[[TMP60]], ptr %[[TMP38]], align 8
+// LINUX-AMD64-NEXT:   %[[TMP123:[0-9]+]] = load ptr, ptr %[[TMP97]], align 8
+// LINUX-AMD64-NEXT:   %[[TMP124:[0-9]+]] = call ptr @"github.com/xgo-dev/llgo/runtime/internal/runtime.AllocU"(i64 48) #{{[0-9]+}}
+// LINUX-AMD64-NEXT:   %[[TMP125:[0-9]+]] = getelementptr inbounds nuw { ptr, i64, { ptr, ptr }, %"github.com/xgo-dev/llgo/runtime/internal/runtime.String" }, ptr %[[TMP124]], i32 0, i32 0
+// LINUX-AMD64-NEXT:   store ptr %[[TMP123]], ptr %[[TMP125]], align 8
+// LINUX-AMD64-NEXT:   %[[TMP126:[0-9]+]] = getelementptr inbounds nuw { ptr, i64, { ptr, ptr }, %"github.com/xgo-dev/llgo/runtime/internal/runtime.String" }, ptr %[[TMP124]], i32 0, i32 1
+// LINUX-AMD64-NEXT:   store i64 3, ptr %[[TMP126]], align 8
+// LINUX-AMD64-NEXT:   %[[TMP127:[0-9]+]] = getelementptr inbounds nuw { ptr, i64, { ptr, ptr }, %"github.com/xgo-dev/llgo/runtime/internal/runtime.String" }, ptr %[[TMP124]], i32 0, i32 2
+// LINUX-AMD64-NEXT:   store { ptr, ptr } %[[TMP31]], ptr %[[TMP127]], align 8
+// LINUX-AMD64-NEXT:   %[[TMP128:[0-9]+]] = getelementptr inbounds nuw { ptr, i64, { ptr, ptr }, %"github.com/xgo-dev/llgo/runtime/internal/runtime.String" }, ptr %[[TMP124]], i32 0, i32 3
+// LINUX-AMD64-NEXT:   store %"github.com/xgo-dev/llgo/runtime/internal/runtime.String" %[[TMP62]], ptr %[[TMP128]], align 8
+// LINUX-AMD64-NEXT:   store ptr %[[TMP124]], ptr %[[TMP97]], align 8
+// CHECK-NEXT:   br label %_llgo_[[BB28:[0-9]+]]
+// CHECK-EMPTY:
+// CHECK-NEXT: _llgo_[[BB28]]:
+// CHECK-NEXT:   br label %_llgo_[[BB9]]
+// CHECK-EMPTY:
+// CHECK-NEXT: __llgo_defer_setup.4:
+// DARWIN-ARM64-NEXT:   %[[TMP65:[0-9]+]] = load ptr, ptr %[[TMP38]], align 8
+// DARWIN-ARM64-NEXT:   %[[TMP66:[0-9]+]] = call ptr @"github.com/xgo-dev/llgo/runtime/internal/runtime.AllocU"(i64 48) #{{[0-9]+}}
+// DARWIN-ARM64-NEXT:   %[[TMP67:[0-9]+]] = getelementptr inbounds nuw { ptr, i64, { ptr, ptr }, %"github.com/xgo-dev/llgo/runtime/internal/runtime.String" }, ptr %[[TMP66]], i32 0, i32 0
+// DARWIN-ARM64-NEXT:   store ptr %[[TMP65]], ptr %[[TMP67]], align 8
+// DARWIN-ARM64-NEXT:   %[[TMP68:[0-9]+]] = getelementptr inbounds nuw { ptr, i64, { ptr, ptr }, %"github.com/xgo-dev/llgo/runtime/internal/runtime.String" }, ptr %[[TMP66]], i32 0, i32 1
+// DARWIN-ARM64-NEXT:   store i64 4, ptr %[[TMP68]], align 8
+// DARWIN-ARM64-NEXT:   %[[TMP69:[0-9]+]] = getelementptr inbounds nuw { ptr, i64, { ptr, ptr }, %"github.com/xgo-dev/llgo/runtime/internal/runtime.String" }, ptr %[[TMP66]], i32 0, i32 2
+// DARWIN-ARM64-NEXT:   store { ptr, ptr } %[[TMP7]], ptr %[[TMP69]], align 8
+// DARWIN-ARM64-NEXT:   %[[TMP70:[0-9]+]] = getelementptr inbounds nuw { ptr, i64, { ptr, ptr }, %"github.com/xgo-dev/llgo/runtime/internal/runtime.String" }, ptr %[[TMP66]], i32 0, i32 3
+// DARWIN-ARM64-NEXT:   store %"github.com/xgo-dev/llgo/runtime/internal/runtime.String" %[[TMP19]], ptr %[[TMP70]], align 8
+// DARWIN-ARM64-NEXT:   store ptr %[[TMP66]], ptr %[[TMP38]], align 8
+// LINUX-AMD64-NEXT:   %[[TMP129:[0-9]+]] = load ptr, ptr %[[TMP97]], align 8
+// LINUX-AMD64-NEXT:   %[[TMP130:[0-9]+]] = call ptr @"github.com/xgo-dev/llgo/runtime/internal/runtime.AllocU"(i64 48) #{{[0-9]+}}
+// LINUX-AMD64-NEXT:   %[[TMP131:[0-9]+]] = getelementptr inbounds nuw { ptr, i64, { ptr, ptr }, %"github.com/xgo-dev/llgo/runtime/internal/runtime.String" }, ptr %[[TMP130]], i32 0, i32 0
+// LINUX-AMD64-NEXT:   store ptr %[[TMP129]], ptr %[[TMP131]], align 8
+// LINUX-AMD64-NEXT:   %[[TMP132:[0-9]+]] = getelementptr inbounds nuw { ptr, i64, { ptr, ptr }, %"github.com/xgo-dev/llgo/runtime/internal/runtime.String" }, ptr %[[TMP130]], i32 0, i32 1
+// LINUX-AMD64-NEXT:   store i64 4, ptr %[[TMP132]], align 8
+// LINUX-AMD64-NEXT:   %[[TMP133:[0-9]+]] = getelementptr inbounds nuw { ptr, i64, { ptr, ptr }, %"github.com/xgo-dev/llgo/runtime/internal/runtime.String" }, ptr %[[TMP130]], i32 0, i32 2
+// LINUX-AMD64-NEXT:   store { ptr, ptr } %[[TMP31]], ptr %[[TMP133]], align 8
+// LINUX-AMD64-NEXT:   %[[TMP134:[0-9]+]] = getelementptr inbounds nuw { ptr, i64, { ptr, ptr }, %"github.com/xgo-dev/llgo/runtime/internal/runtime.String" }, ptr %[[TMP130]], i32 0, i32 3
+// LINUX-AMD64-NEXT:   store %"github.com/xgo-dev/llgo/runtime/internal/runtime.String" %[[TMP68]], ptr %[[TMP134]], align 8
+// LINUX-AMD64-NEXT:   store ptr %[[TMP130]], ptr %[[TMP97]], align 8
+// CHECK-NEXT:   br label %_llgo_[[BB30:[0-9]+]]
+// CHECK-EMPTY:
+// CHECK-NEXT: _llgo_[[BB30]]:
+// CHECK-NEXT:   br label %_llgo_[[BB9]]
+// CHECK-EMPTY:
+// CHECK-NEXT: __llgo_defer_setup.5:
+// DARWIN-ARM64-NEXT:   %[[TMP71:[0-9]+]] = load ptr, ptr %[[TMP38]], align 8
+// DARWIN-ARM64-NEXT:   %[[TMP72:[0-9]+]] = call ptr @"github.com/xgo-dev/llgo/runtime/internal/runtime.AllocU"(i64 48) #{{[0-9]+}}
+// DARWIN-ARM64-NEXT:   %[[TMP73:[0-9]+]] = getelementptr inbounds nuw { ptr, i64, { ptr, ptr }, %"github.com/xgo-dev/llgo/runtime/internal/runtime.String" }, ptr %[[TMP72]], i32 0, i32 0
+// DARWIN-ARM64-NEXT:   store ptr %[[TMP71]], ptr %[[TMP73]], align 8
+// DARWIN-ARM64-NEXT:   %[[TMP74:[0-9]+]] = getelementptr inbounds nuw { ptr, i64, { ptr, ptr }, %"github.com/xgo-dev/llgo/runtime/internal/runtime.String" }, ptr %[[TMP72]], i32 0, i32 1
+// DARWIN-ARM64-NEXT:   store i64 5, ptr %[[TMP74]], align 8
+// DARWIN-ARM64-NEXT:   %[[TMP75:[0-9]+]] = getelementptr inbounds nuw { ptr, i64, { ptr, ptr }, %"github.com/xgo-dev/llgo/runtime/internal/runtime.String" }, ptr %[[TMP72]], i32 0, i32 2
+// DARWIN-ARM64-NEXT:   store { ptr, ptr } %[[TMP7]], ptr %[[TMP75]], align 8
+// DARWIN-ARM64-NEXT:   %[[TMP76:[0-9]+]] = getelementptr inbounds nuw { ptr, i64, { ptr, ptr }, %"github.com/xgo-dev/llgo/runtime/internal/runtime.String" }, ptr %[[TMP72]], i32 0, i32 3
+// DARWIN-ARM64-NEXT:   store %"github.com/xgo-dev/llgo/runtime/internal/runtime.String" %[[TMP22]], ptr %[[TMP76]], align 8
+// DARWIN-ARM64-NEXT:   store ptr %[[TMP72]], ptr %[[TMP38]], align 8
+// LINUX-AMD64-NEXT:   %[[TMP135:[0-9]+]] = load ptr, ptr %[[TMP97]], align 8
+// LINUX-AMD64-NEXT:   %[[TMP136:[0-9]+]] = call ptr @"github.com/xgo-dev/llgo/runtime/internal/runtime.AllocU"(i64 48) #{{[0-9]+}}
+// LINUX-AMD64-NEXT:   %[[TMP137:[0-9]+]] = getelementptr inbounds nuw { ptr, i64, { ptr, ptr }, %"github.com/xgo-dev/llgo/runtime/internal/runtime.String" }, ptr %[[TMP136]], i32 0, i32 0
+// LINUX-AMD64-NEXT:   store ptr %[[TMP135]], ptr %[[TMP137]], align 8
+// LINUX-AMD64-NEXT:   %[[TMP138:[0-9]+]] = getelementptr inbounds nuw { ptr, i64, { ptr, ptr }, %"github.com/xgo-dev/llgo/runtime/internal/runtime.String" }, ptr %[[TMP136]], i32 0, i32 1
+// LINUX-AMD64-NEXT:   store i64 5, ptr %[[TMP138]], align 8
+// LINUX-AMD64-NEXT:   %[[TMP139:[0-9]+]] = getelementptr inbounds nuw { ptr, i64, { ptr, ptr }, %"github.com/xgo-dev/llgo/runtime/internal/runtime.String" }, ptr %[[TMP136]], i32 0, i32 2
+// LINUX-AMD64-NEXT:   store { ptr, ptr } %[[TMP31]], ptr %[[TMP139]], align 8
+// LINUX-AMD64-NEXT:   %[[TMP140:[0-9]+]] = getelementptr inbounds nuw { ptr, i64, { ptr, ptr }, %"github.com/xgo-dev/llgo/runtime/internal/runtime.String" }, ptr %[[TMP136]], i32 0, i32 3
+// LINUX-AMD64-NEXT:   store %"github.com/xgo-dev/llgo/runtime/internal/runtime.String" %[[TMP76]], ptr %[[TMP140]], align 8
+// LINUX-AMD64-NEXT:   store ptr %[[TMP136]], ptr %[[TMP97]], align 8
+// CHECK-NEXT:   br label %_llgo_[[BB32:[0-9]+]]
+// CHECK-EMPTY:
+// CHECK-NEXT: _llgo_[[BB32]]:
+// DARWIN-ARM64-NEXT:   %[[TMP77:[0-9]+]] = icmp eq i64 %[[TMP20]], 1
+// DARWIN-ARM64-NEXT:   br i1 %[[TMP77]], label %_llgo_[[BB14]], label %_llgo_[[BB15]]
+// LINUX-AMD64-NEXT:   %[[TMP141:[0-9]+]] = icmp eq i64 %[[TMP69]], 1
+// LINUX-AMD64-NEXT:   br i1 %[[TMP141]], label %_llgo_[[BB14]], label %_llgo_[[BB15]]
+// CHECK-EMPTY:
+// CHECK-NEXT: __llgo_defer_setup.6:
+// DARWIN-ARM64-NEXT:   %[[TMP78:[0-9]+]] = load ptr, ptr %[[TMP38]], align 8
+// DARWIN-ARM64-NEXT:   %[[TMP79:[0-9]+]] = call ptr @"github.com/xgo-dev/llgo/runtime/internal/runtime.AllocU"(i64 48) #{{[0-9]+}}
+// DARWIN-ARM64-NEXT:   %[[TMP80:[0-9]+]] = getelementptr inbounds nuw { ptr, i64, { ptr, ptr }, %"github.com/xgo-dev/llgo/runtime/internal/runtime.String" }, ptr %[[TMP79]], i32 0, i32 0
+// DARWIN-ARM64-NEXT:   store ptr %[[TMP78]], ptr %[[TMP80]], align 8
+// DARWIN-ARM64-NEXT:   %[[TMP81:[0-9]+]] = getelementptr inbounds nuw { ptr, i64, { ptr, ptr }, %"github.com/xgo-dev/llgo/runtime/internal/runtime.String" }, ptr %[[TMP79]], i32 0, i32 1
+// DARWIN-ARM64-NEXT:   store i64 6, ptr %[[TMP81]], align 8
+// DARWIN-ARM64-NEXT:   %[[TMP82:[0-9]+]] = getelementptr inbounds nuw { ptr, i64, { ptr, ptr }, %"github.com/xgo-dev/llgo/runtime/internal/runtime.String" }, ptr %[[TMP79]], i32 0, i32 2
+// DARWIN-ARM64-NEXT:   store { ptr, ptr } %[[TMP7]], ptr %[[TMP82]], align 8
+// DARWIN-ARM64-NEXT:   %[[TMP83:[0-9]+]] = getelementptr inbounds nuw { ptr, i64, { ptr, ptr }, %"github.com/xgo-dev/llgo/runtime/internal/runtime.String" }, ptr %[[TMP79]], i32 0, i32 3
+// DARWIN-ARM64-NEXT:   store %"github.com/xgo-dev/llgo/runtime/internal/runtime.String" %[[TMP24]], ptr %[[TMP83]], align 8
+// DARWIN-ARM64-NEXT:   store ptr %[[TMP79]], ptr %[[TMP38]], align 8
+// LINUX-AMD64-NEXT:   %[[TMP142:[0-9]+]] = load ptr, ptr %[[TMP97]], align 8
+// LINUX-AMD64-NEXT:   %[[TMP143:[0-9]+]] = call ptr @"github.com/xgo-dev/llgo/runtime/internal/runtime.AllocU"(i64 48) #{{[0-9]+}}
+// LINUX-AMD64-NEXT:   %[[TMP144:[0-9]+]] = getelementptr inbounds nuw { ptr, i64, { ptr, ptr }, %"github.com/xgo-dev/llgo/runtime/internal/runtime.String" }, ptr %[[TMP143]], i32 0, i32 0
+// LINUX-AMD64-NEXT:   store ptr %[[TMP142]], ptr %[[TMP144]], align 8
+// LINUX-AMD64-NEXT:   %[[TMP145:[0-9]+]] = getelementptr inbounds nuw { ptr, i64, { ptr, ptr }, %"github.com/xgo-dev/llgo/runtime/internal/runtime.String" }, ptr %[[TMP143]], i32 0, i32 1
+// LINUX-AMD64-NEXT:   store i64 6, ptr %[[TMP145]], align 8
+// LINUX-AMD64-NEXT:   %[[TMP146:[0-9]+]] = getelementptr inbounds nuw { ptr, i64, { ptr, ptr }, %"github.com/xgo-dev/llgo/runtime/internal/runtime.String" }, ptr %[[TMP143]], i32 0, i32 2
+// LINUX-AMD64-NEXT:   store { ptr, ptr } %[[TMP31]], ptr %[[TMP146]], align 8
+// LINUX-AMD64-NEXT:   %[[TMP147:[0-9]+]] = getelementptr inbounds nuw { ptr, i64, { ptr, ptr }, %"github.com/xgo-dev/llgo/runtime/internal/runtime.String" }, ptr %[[TMP143]], i32 0, i32 3
+// LINUX-AMD64-NEXT:   store %"github.com/xgo-dev/llgo/runtime/internal/runtime.String" %[[TMP83]], ptr %[[TMP147]], align 8
+// LINUX-AMD64-NEXT:   store ptr %[[TMP143]], ptr %[[TMP97]], align 8
+// CHECK-NEXT:   br label %_llgo_[[BB34:[0-9]+]]
+// CHECK-EMPTY:
+// CHECK-NEXT: _llgo_[[BB34]]:
+// CHECK-NEXT:   br label %_llgo_[[BB15]]
+// CHECK-EMPTY:
+// CHECK-NEXT: __llgo_defer_setup.7:
+// DARWIN-ARM64-NEXT:   %[[TMP84:[0-9]+]] = load ptr, ptr %[[TMP38]], align 8
+// DARWIN-ARM64-NEXT:   %[[TMP1:[0-9]+]] = call ptr @"github.com/xgo-dev/llgo/runtime/internal/runtime.AllocU"(i64 48) #{{[0-9]+}}
+// DARWIN-ARM64-NEXT:   %[[TMP85:[0-9]+]] = getelementptr inbounds nuw { ptr, i64, { ptr, ptr }, %"github.com/xgo-dev/llgo/runtime/internal/runtime.String" }, ptr %[[TMP1]], i32 0, i32 0
+// DARWIN-ARM64-NEXT:   store ptr %[[TMP84]], ptr %[[TMP85]], align 8
+// DARWIN-ARM64-NEXT:   %[[TMP86:[0-9]+]] = getelementptr inbounds nuw { ptr, i64, { ptr, ptr }, %"github.com/xgo-dev/llgo/runtime/internal/runtime.String" }, ptr %[[TMP1]], i32 0, i32 1
+// DARWIN-ARM64-NEXT:   store i64 7, ptr %[[TMP86]], align 8
+// DARWIN-ARM64-NEXT:   %[[TMP87:[0-9]+]] = getelementptr inbounds nuw { ptr, i64, { ptr, ptr }, %"github.com/xgo-dev/llgo/runtime/internal/runtime.String" }, ptr %[[TMP1]], i32 0, i32 2
+// DARWIN-ARM64-NEXT:   store { ptr, ptr } %[[TMP7]], ptr %[[TMP87]], align 8
+// DARWIN-ARM64-NEXT:   %[[TMP88:[0-9]+]] = getelementptr inbounds nuw { ptr, i64, { ptr, ptr }, %"github.com/xgo-dev/llgo/runtime/internal/runtime.String" }, ptr %[[TMP1]], i32 0, i32 3
+// DARWIN-ARM64-NEXT:   store %"github.com/xgo-dev/llgo/runtime/internal/runtime.String" %[[TMP13]], ptr %[[TMP88]], align 8
+// DARWIN-ARM64-NEXT:   store ptr %[[TMP1]], ptr %[[TMP38]], align 8
+// LINUX-AMD64-NEXT:   %[[TMP148:[0-9]+]] = load ptr, ptr %[[TMP97]], align 8
+// LINUX-AMD64-NEXT:   %[[TMP25:[0-9]+]] = call ptr @"github.com/xgo-dev/llgo/runtime/internal/runtime.AllocU"(i64 48) #{{[0-9]+}}
+// LINUX-AMD64-NEXT:   %[[TMP149:[0-9]+]] = getelementptr inbounds nuw { ptr, i64, { ptr, ptr }, %"github.com/xgo-dev/llgo/runtime/internal/runtime.String" }, ptr %[[TMP25]], i32 0, i32 0
+// LINUX-AMD64-NEXT:   store ptr %[[TMP148]], ptr %[[TMP149]], align 8
+// LINUX-AMD64-NEXT:   %[[TMP150:[0-9]+]] = getelementptr inbounds nuw { ptr, i64, { ptr, ptr }, %"github.com/xgo-dev/llgo/runtime/internal/runtime.String" }, ptr %[[TMP25]], i32 0, i32 1
+// LINUX-AMD64-NEXT:   store i64 7, ptr %[[TMP150]], align 8
+// LINUX-AMD64-NEXT:   %[[TMP151:[0-9]+]] = getelementptr inbounds nuw { ptr, i64, { ptr, ptr }, %"github.com/xgo-dev/llgo/runtime/internal/runtime.String" }, ptr %[[TMP25]], i32 0, i32 2
+// LINUX-AMD64-NEXT:   store { ptr, ptr } %[[TMP31]], ptr %[[TMP151]], align 8
+// LINUX-AMD64-NEXT:   %[[TMP152:[0-9]+]] = getelementptr inbounds nuw { ptr, i64, { ptr, ptr }, %"github.com/xgo-dev/llgo/runtime/internal/runtime.String" }, ptr %[[TMP25]], i32 0, i32 3
+// LINUX-AMD64-NEXT:   store %"github.com/xgo-dev/llgo/runtime/internal/runtime.String" %[[TMP52]], ptr %[[TMP152]], align 8
+// LINUX-AMD64-NEXT:   store ptr %[[TMP25]], ptr %[[TMP97]], align 8
+// CHECK-NEXT:   br label %_llgo_[[BB36:[0-9]+]]
+// CHECK-EMPTY:
+// CHECK-NEXT: _llgo_[[BB36]]:
+// DARWIN-ARM64-NEXT:   store ptr blockaddress(@main.complexOrder, %_llgo_[[BB37:[0-9]+]]), ptr %[[TMP37]], align 8
+// LINUX-AMD64-NEXT:   store ptr blockaddress(@main.complexOrder, %_llgo_[[BB37:[0-9]+]]), ptr %[[TMP96]], align 8
+// CHECK-NEXT:   br label %__llgo_defer16.run.7
+// CHECK-EMPTY:
+// CHECK-NEXT: _llgo_[[BB37]]:
+// DARWIN-ARM64-NEXT:   %[[TMP89:[0-9]+]] = load %"github.com/xgo-dev/llgo/runtime/internal/runtime.Slice", ptr %[[TMP6]], align 8
+// DARWIN-ARM64-NEXT:   store %"github.com/xgo-dev/llgo/runtime/internal/runtime.Slice" %[[TMP89]], ptr %[[TMP0]], align 8
+// LINUX-AMD64-NEXT:   %[[TMP153:[0-9]+]] = load %"github.com/xgo-dev/llgo/runtime/internal/runtime.Slice", ptr %[[TMP30]], align 8
+// LINUX-AMD64-NEXT:   store %"github.com/xgo-dev/llgo/runtime/internal/runtime.Slice" %[[TMP153]], ptr %[[TMP0]], align 8
+// CHECK-NEXT:   ret void
+// CHECK-EMPTY:
+// CHECK-NEXT: __llgo_defer38.run.0:
+// DARWIN-ARM64-NEXT:   store ptr blockaddress(@main.complexOrder, %__llgo_defer_unwind.rethrow), ptr %[[TMP36]], align 8
+// DARWIN-ARM64-NEXT:   %[[TMP90:[0-9]+]] = load i64, ptr %[[TMP35]], align 8
+// DARWIN-ARM64-NEXT:   %[[TMP91:[0-9]+]] = load ptr, ptr %[[TMP38]], align 8
+// DARWIN-ARM64-NEXT:   %[[TMP92:[0-9]+]] = icmp ne ptr %[[TMP91]], null
+// DARWIN-ARM64-NEXT:   br i1 %[[TMP92]], label %__llgo_defer72.run.0, label %__llgo_defer73.run.0
+// LINUX-AMD64-NEXT:   store ptr blockaddress(@main.complexOrder, %__llgo_defer_unwind.rethrow), ptr %[[TMP95]], align 8
+// LINUX-AMD64-NEXT:   %[[TMP154:[0-9]+]] = load i64, ptr %[[TMP94]], align 8
+// LINUX-AMD64-NEXT:   %[[TMP155:[0-9]+]] = load ptr, ptr %[[TMP97]], align 8
+// LINUX-AMD64-NEXT:   %[[TMP156:[0-9]+]] = icmp ne ptr %[[TMP155]], null
+// LINUX-AMD64-NEXT:   br i1 %[[TMP156]], label %__llgo_defer72.run.0, label %__llgo_defer73.run.0
+// CHECK-EMPTY:
+// CHECK-NEXT: __llgo_defer39.run.1:
+// DARWIN-ARM64-NEXT:   store ptr blockaddress(@main.complexOrder, %__llgo_defer38.run.0), ptr %[[TMP36]], align 8
+// DARWIN-ARM64-NEXT:   %[[TMP93:[0-9]+]] = load i64, ptr %[[TMP35]], align 8
+// DARWIN-ARM64-NEXT:   %[[TMP94:[0-9]+]] = load ptr, ptr %[[TMP38]], align 8
+// DARWIN-ARM64-NEXT:   %[[TMP95:[0-9]+]] = icmp ne ptr %[[TMP94]], null
+// DARWIN-ARM64-NEXT:   br i1 %[[TMP95]], label %__llgo_defer70.run.1, label %__llgo_defer71.run.1
+// LINUX-AMD64-NEXT:   store ptr blockaddress(@main.complexOrder, %__llgo_defer38.run.0), ptr %[[TMP95]], align 8
+// LINUX-AMD64-NEXT:   %[[TMP157:[0-9]+]] = load i64, ptr %[[TMP94]], align 8
+// LINUX-AMD64-NEXT:   %[[TMP158:[0-9]+]] = load ptr, ptr %[[TMP97]], align 8
+// LINUX-AMD64-NEXT:   %[[TMP159:[0-9]+]] = icmp ne ptr %[[TMP158]], null
+// LINUX-AMD64-NEXT:   br i1 %[[TMP159]], label %__llgo_defer70.run.1, label %__llgo_defer71.run.1
+// CHECK-EMPTY:
+// CHECK-NEXT: __llgo_defer_run.drain.2:
+// DARWIN-ARM64-NEXT:   store ptr blockaddress(@main.complexOrder, %__llgo_defer39.run.1), ptr %[[TMP36]], align 8
+// DARWIN-ARM64-NEXT:   %[[TMP96:[0-9]+]] = load i64, ptr %[[TMP35]], align 8
+// LINUX-AMD64-NEXT:   store ptr blockaddress(@main.complexOrder, %__llgo_defer39.run.1), ptr %[[TMP95]], align 8
+// LINUX-AMD64-NEXT:   %[[TMP160:[0-9]+]] = load i64, ptr %[[TMP94]], align 8
+// CHECK-NEXT:   br label %__llgo_defer39.run.1
+// CHECK-EMPTY:
+// CHECK-NEXT: __llgo_defer_run.drain.3:
+// DARWIN-ARM64-NEXT:   store ptr blockaddress(@main.complexOrder, %__llgo_defer_run.drain.2), ptr %[[TMP36]], align 8
+// DARWIN-ARM64-NEXT:   %[[TMP97:[0-9]+]] = load i64, ptr %[[TMP35]], align 8
+// LINUX-AMD64-NEXT:   store ptr blockaddress(@main.complexOrder, %__llgo_defer_run.drain.2), ptr %[[TMP95]], align 8
+// LINUX-AMD64-NEXT:   %[[TMP161:[0-9]+]] = load i64, ptr %[[TMP94]], align 8
+// CHECK-NEXT:   br label %__llgo_defer_run.drain.2
+// CHECK-EMPTY:
+// CHECK-NEXT: __llgo_defer_run.drain.4:
+// DARWIN-ARM64-NEXT:   store ptr blockaddress(@main.complexOrder, %__llgo_defer_run.drain.3), ptr %[[TMP36]], align 8
+// DARWIN-ARM64-NEXT:   %[[TMP98:[0-9]+]] = load i64, ptr %[[TMP35]], align 8
+// LINUX-AMD64-NEXT:   store ptr blockaddress(@main.complexOrder, %__llgo_defer_run.drain.3), ptr %[[TMP95]], align 8
+// LINUX-AMD64-NEXT:   %[[TMP162:[0-9]+]] = load i64, ptr %[[TMP94]], align 8
+// CHECK-NEXT:   br label %__llgo_defer_run.drain.3
+// CHECK-EMPTY:
+// CHECK-NEXT: __llgo_defer_run.drain.5:
+// DARWIN-ARM64-NEXT:   store ptr blockaddress(@main.complexOrder, %__llgo_defer_run.drain.4), ptr %[[TMP36]], align 8
+// DARWIN-ARM64-NEXT:   %[[TMP99:[0-9]+]] = load i64, ptr %[[TMP35]], align 8
+// LINUX-AMD64-NEXT:   store ptr blockaddress(@main.complexOrder, %__llgo_defer_run.drain.4), ptr %[[TMP95]], align 8
+// LINUX-AMD64-NEXT:   %[[TMP163:[0-9]+]] = load i64, ptr %[[TMP94]], align 8
+// CHECK-NEXT:   br label %__llgo_defer_run.drain.4
+// CHECK-EMPTY:
+// CHECK-NEXT: __llgo_defer_run.drain.6:
+// DARWIN-ARM64-NEXT:   store ptr blockaddress(@main.complexOrder, %__llgo_defer_run.drain.5), ptr %[[TMP36]], align 8
+// DARWIN-ARM64-NEXT:   %[[TMP100:[0-9]+]] = load i64, ptr %[[TMP35]], align 8
+// LINUX-AMD64-NEXT:   store ptr blockaddress(@main.complexOrder, %__llgo_defer_run.drain.5), ptr %[[TMP95]], align 8
+// LINUX-AMD64-NEXT:   %[[TMP164:[0-9]+]] = load i64, ptr %[[TMP94]], align 8
+// CHECK-NEXT:   br label %__llgo_defer_run.drain.6.part.0
+// CHECK-EMPTY:
+// CHECK-NEXT: __llgo_defer45.run.7:
+// DARWIN-ARM64-NEXT:   %[[TMP101:[0-9]+]] = load ptr, ptr %[[TMP38]], align 8
+// DARWIN-ARM64-NEXT:   %[[TMP102:[0-9]+]] = load { ptr, i64, { ptr, ptr }, %"github.com/xgo-dev/llgo/runtime/internal/runtime.String" }, ptr %[[TMP101]], align 8
+// DARWIN-ARM64-NEXT:   %[[TMP103:[0-9]+]] = extractvalue { ptr, i64, { ptr, ptr }, %"github.com/xgo-dev/llgo/runtime/internal/runtime.String" } %[[TMP102]], 0
+// DARWIN-ARM64-NEXT:   store ptr %[[TMP103]], ptr %[[TMP38]], align 8
+// DARWIN-ARM64-NEXT:   %[[TMP104:[0-9]+]] = extractvalue { ptr, i64, { ptr, ptr }, %"github.com/xgo-dev/llgo/runtime/internal/runtime.String" } %[[TMP102]], 2
+// DARWIN-ARM64-NEXT:   %[[TMP105:[0-9]+]] = extractvalue { ptr, i64, { ptr, ptr }, %"github.com/xgo-dev/llgo/runtime/internal/runtime.String" } %[[TMP102]], 3
+// DARWIN-ARM64-NEXT:   call void @"github.com/xgo-dev/llgo/runtime/internal/runtime.FreeDeferNode"(ptr %[[TMP101]])
+// DARWIN-ARM64-NEXT:   %[[TMP106:[0-9]+]] = extractvalue { ptr, ptr } %[[TMP104]], 1
+// DARWIN-ARM64-NEXT:   %[[TMP107:[0-9]+]] = extractvalue { ptr, ptr } %[[TMP104]], 0
+// DARWIN-ARM64-NEXT:   %__llgo_funcval_code = call ptr asm "", "=r,0"(ptr %[[TMP107]])
+// DARWIN-ARM64-NEXT:   call void %__llgo_funcval_code(ptr swiftself %[[TMP106]], %"github.com/xgo-dev/llgo/runtime/internal/runtime.String" %[[TMP105]])
+// LINUX-AMD64-NEXT:   %[[TMP165:[0-9]+]] = load ptr, ptr %[[TMP97]], align 8
+// LINUX-AMD64-NEXT:   %[[TMP166:[0-9]+]] = load { ptr, i64, { ptr, ptr }, %"github.com/xgo-dev/llgo/runtime/internal/runtime.String" }, ptr %[[TMP165]], align 8
+// LINUX-AMD64-NEXT:   %[[TMP167:[0-9]+]] = extractvalue { ptr, i64, { ptr, ptr }, %"github.com/xgo-dev/llgo/runtime/internal/runtime.String" } %[[TMP166]], 0
+// LINUX-AMD64-NEXT:   store ptr %[[TMP167]], ptr %[[TMP97]], align 8
+// LINUX-AMD64-NEXT:   %[[TMP168:[0-9]+]] = extractvalue { ptr, i64, { ptr, ptr }, %"github.com/xgo-dev/llgo/runtime/internal/runtime.String" } %[[TMP166]], 2
+// LINUX-AMD64-NEXT:   %[[TMP169:[0-9]+]] = extractvalue { ptr, i64, { ptr, ptr }, %"github.com/xgo-dev/llgo/runtime/internal/runtime.String" } %[[TMP166]], 3
+// LINUX-AMD64-NEXT:   call void @"github.com/xgo-dev/llgo/runtime/internal/runtime.FreeDeferNode"(ptr %[[TMP165]])
+// LINUX-AMD64-NEXT:   %[[TMP170:[0-9]+]] = extractvalue { ptr, ptr } %[[TMP168]], 1
+// LINUX-AMD64-NEXT:   %[[TMP171:[0-9]+]] = extractvalue { ptr, ptr } %[[TMP168]], 0
+// LINUX-AMD64-NEXT:   %__llgo_funcval_code = call ptr asm "", "=r,0"(ptr %[[TMP171]])
+// LINUX-AMD64-NEXT:   store %"github.com/xgo-dev/llgo/runtime/internal/runtime.String" %[[TMP169]], ptr %[[TMP8]], align 8
+// LINUX-AMD64-NEXT:   %[[TMP172:[0-9]+]] = getelementptr inbounds nuw { ptr, i64 }, ptr %[[TMP8]], i32 0, i32 0
+// LINUX-AMD64-NEXT:   %[[TMP173:[0-9]+]] = load ptr, ptr %[[TMP172]], align 8
+// LINUX-AMD64-NEXT:   %[[TMP174:[0-9]+]] = getelementptr inbounds nuw { ptr, i64 }, ptr %[[TMP8]], i32 0, i32 1
+// LINUX-AMD64-NEXT:   %[[TMP175:[0-9]+]] = load i64, ptr %[[TMP174]], align 8
+// LINUX-AMD64-NEXT:   call void %__llgo_funcval_code(ptr nest %[[TMP170]], ptr %[[TMP173]], i64 %[[TMP175]])
+// CHECK-NEXT:   br label %__llgo_defer46.run.7
+// CHECK-EMPTY:
+// CHECK-NEXT: __llgo_defer46.run.7:
+// CHECK-NEXT:   br label %__llgo_defer_run.drain.6
+// CHECK-EMPTY:
+// CHECK-NEXT: __llgo_defer_run.drain.6.part.0:
+// DARWIN-ARM64-NEXT:   %[[TMP108:[0-9]+]] = load ptr, ptr %[[TMP38]], align 8
+// DARWIN-ARM64-NEXT:   %[[TMP109:[0-9]+]] = icmp ne ptr %[[TMP108]], null
+// DARWIN-ARM64-NEXT:   br i1 %[[TMP109]], label %__llgo_defer_run.drain.6.part.2, label %__llgo_defer_run.drain.6.part.1
+// LINUX-AMD64-NEXT:   %[[TMP176:[0-9]+]] = load ptr, ptr %[[TMP97]], align 8
+// LINUX-AMD64-NEXT:   %[[TMP177:[0-9]+]] = icmp ne ptr %[[TMP176]], null
+// LINUX-AMD64-NEXT:   br i1 %[[TMP177]], label %__llgo_defer_run.drain.6.part.2, label %__llgo_defer_run.drain.6.part.1
+// CHECK-EMPTY:
+// CHECK-NEXT: __llgo_defer_run.drain.6.part.1:
+// CHECK-NEXT:   br label %__llgo_defer_run.drain.5
+// CHECK-EMPTY:
+// CHECK-NEXT: __llgo_defer_run.drain.6.part.2:
+// DARWIN-ARM64-NEXT:   %[[TMP110:[0-9]+]] = load { ptr, i64 }, ptr %[[TMP108]], align 8
+// DARWIN-ARM64-NEXT:   %[[TMP111:[0-9]+]] = extractvalue { ptr, i64 } %[[TMP110]], 1
+// LINUX-AMD64-NEXT:   %[[TMP178:[0-9]+]] = load { ptr, i64 }, ptr %[[TMP176]], align 8
+// LINUX-AMD64-NEXT:   %[[TMP179:[0-9]+]] = extractvalue { ptr, i64 } %[[TMP178]], 1
+// CHECK-NEXT:   br label %__llgo_defer_run.drain.6.part.3
+// CHECK-EMPTY:
+// CHECK-NEXT: __llgo_defer_run.drain.6.part.3:
+// DARWIN-ARM64-NEXT:   %[[TMP112:[0-9]+]] = icmp eq i64 %[[TMP111]], 2
+// DARWIN-ARM64-NEXT:   br i1 %[[TMP112]], label %__llgo_defer51.run.2, label %__llgo_defer_run.drain.6.part.5
+// LINUX-AMD64-NEXT:   %[[TMP180:[0-9]+]] = icmp eq i64 %[[TMP179]], 2
+// LINUX-AMD64-NEXT:   br i1 %[[TMP180]], label %__llgo_defer51.run.2, label %__llgo_defer_run.drain.6.part.5
+// CHECK-EMPTY:
+// CHECK-NEXT: __llgo_defer51.run.2:
+// DARWIN-ARM64-NEXT:   store ptr blockaddress(@main.complexOrder, %__llgo_defer_run.drain.6), ptr %[[TMP36]], align 8
+// DARWIN-ARM64-NEXT:   %[[TMP113:[0-9]+]] = load ptr, ptr %[[TMP38]], align 8
+// DARWIN-ARM64-NEXT:   %[[TMP114:[0-9]+]] = icmp ne ptr %[[TMP113]], null
+// DARWIN-ARM64-NEXT:   br i1 %[[TMP114]], label %__llgo_defer60.run.2, label %__llgo_defer61.run.2
+// LINUX-AMD64-NEXT:   store ptr blockaddress(@main.complexOrder, %__llgo_defer_run.drain.6), ptr %[[TMP95]], align 8
+// LINUX-AMD64-NEXT:   %[[TMP181:[0-9]+]] = load ptr, ptr %[[TMP97]], align 8
+// LINUX-AMD64-NEXT:   %[[TMP182:[0-9]+]] = icmp ne ptr %[[TMP181]], null
+// LINUX-AMD64-NEXT:   br i1 %[[TMP182]], label %__llgo_defer60.run.2, label %__llgo_defer61.run.2
+// CHECK-EMPTY:
+// CHECK-NEXT: __llgo_defer_run.drain.6.part.5:
+// DARWIN-ARM64-NEXT:   %[[TMP115:[0-9]+]] = icmp eq i64 %[[TMP111]], 3
+// DARWIN-ARM64-NEXT:   br i1 %[[TMP115]], label %__llgo_defer53.run.3, label %__llgo_defer_run.drain.6.part.7
+// LINUX-AMD64-NEXT:   %[[TMP183:[0-9]+]] = icmp eq i64 %[[TMP179]], 3
+// LINUX-AMD64-NEXT:   br i1 %[[TMP183]], label %__llgo_defer53.run.3, label %__llgo_defer_run.drain.6.part.7
+// CHECK-EMPTY:
+// CHECK-NEXT: __llgo_defer53.run.3:
+// DARWIN-ARM64-NEXT:   store ptr blockaddress(@main.complexOrder, %__llgo_defer_run.drain.6), ptr %[[TMP36]], align 8
+// DARWIN-ARM64-NEXT:   %[[TMP116:[0-9]+]] = load ptr, ptr %[[TMP38]], align 8
+// DARWIN-ARM64-NEXT:   %[[TMP117:[0-9]+]] = icmp ne ptr %[[TMP116]], null
+// DARWIN-ARM64-NEXT:   br i1 %[[TMP117]], label %__llgo_defer62.run.3, label %__llgo_defer63.run.3
+// LINUX-AMD64-NEXT:   store ptr blockaddress(@main.complexOrder, %__llgo_defer_run.drain.6), ptr %[[TMP95]], align 8
+// LINUX-AMD64-NEXT:   %[[TMP184:[0-9]+]] = load ptr, ptr %[[TMP97]], align 8
+// LINUX-AMD64-NEXT:   %[[TMP185:[0-9]+]] = icmp ne ptr %[[TMP184]], null
+// LINUX-AMD64-NEXT:   br i1 %[[TMP185]], label %__llgo_defer62.run.3, label %__llgo_defer63.run.3
+// CHECK-EMPTY:
+// CHECK-NEXT: __llgo_defer_run.drain.6.part.7:
+// DARWIN-ARM64-NEXT:   %[[TMP118:[0-9]+]] = icmp eq i64 %[[TMP111]], 4
+// DARWIN-ARM64-NEXT:   br i1 %[[TMP118]], label %__llgo_defer55.run.4, label %__llgo_defer_run.drain.6.part.9
+// LINUX-AMD64-NEXT:   %[[TMP186:[0-9]+]] = icmp eq i64 %[[TMP179]], 4
+// LINUX-AMD64-NEXT:   br i1 %[[TMP186]], label %__llgo_defer55.run.4, label %__llgo_defer_run.drain.6.part.9
+// CHECK-EMPTY:
+// CHECK-NEXT: __llgo_defer55.run.4:
+// DARWIN-ARM64-NEXT:   store ptr blockaddress(@main.complexOrder, %__llgo_defer_run.drain.6), ptr %[[TMP36]], align 8
+// DARWIN-ARM64-NEXT:   %[[TMP119:[0-9]+]] = load ptr, ptr %[[TMP38]], align 8
+// DARWIN-ARM64-NEXT:   %[[TMP120:[0-9]+]] = icmp ne ptr %[[TMP119]], null
+// DARWIN-ARM64-NEXT:   br i1 %[[TMP120]], label %__llgo_defer64.run.4, label %__llgo_defer65.run.4
+// LINUX-AMD64-NEXT:   store ptr blockaddress(@main.complexOrder, %__llgo_defer_run.drain.6), ptr %[[TMP95]], align 8
+// LINUX-AMD64-NEXT:   %[[TMP187:[0-9]+]] = load ptr, ptr %[[TMP97]], align 8
+// LINUX-AMD64-NEXT:   %[[TMP188:[0-9]+]] = icmp ne ptr %[[TMP187]], null
+// LINUX-AMD64-NEXT:   br i1 %[[TMP188]], label %__llgo_defer64.run.4, label %__llgo_defer65.run.4
+// CHECK-EMPTY:
+// CHECK-NEXT: __llgo_defer_run.drain.6.part.9:
+// DARWIN-ARM64-NEXT:   %[[TMP121:[0-9]+]] = icmp eq i64 %[[TMP111]], 5
+// DARWIN-ARM64-NEXT:   br i1 %[[TMP121]], label %__llgo_defer57.run.5, label %__llgo_defer_run.drain.6.part.11
+// LINUX-AMD64-NEXT:   %[[TMP189:[0-9]+]] = icmp eq i64 %[[TMP179]], 5
+// LINUX-AMD64-NEXT:   br i1 %[[TMP189]], label %__llgo_defer57.run.5, label %__llgo_defer_run.drain.6.part.11
+// CHECK-EMPTY:
+// CHECK-NEXT: __llgo_defer57.run.5:
+// DARWIN-ARM64-NEXT:   store ptr blockaddress(@main.complexOrder, %__llgo_defer_run.drain.6), ptr %[[TMP36]], align 8
+// DARWIN-ARM64-NEXT:   %[[TMP122:[0-9]+]] = load ptr, ptr %[[TMP38]], align 8
+// DARWIN-ARM64-NEXT:   %[[TMP123:[0-9]+]] = icmp ne ptr %[[TMP122]], null
+// DARWIN-ARM64-NEXT:   br i1 %[[TMP123]], label %__llgo_defer66.run.5, label %__llgo_defer67.run.5
+// LINUX-AMD64-NEXT:   store ptr blockaddress(@main.complexOrder, %__llgo_defer_run.drain.6), ptr %[[TMP95]], align 8
+// LINUX-AMD64-NEXT:   %[[TMP190:[0-9]+]] = load ptr, ptr %[[TMP97]], align 8
+// LINUX-AMD64-NEXT:   %[[TMP191:[0-9]+]] = icmp ne ptr %[[TMP190]], null
+// LINUX-AMD64-NEXT:   br i1 %[[TMP191]], label %__llgo_defer66.run.5, label %__llgo_defer67.run.5
+// CHECK-EMPTY:
+// CHECK-NEXT: __llgo_defer_run.drain.6.part.11:
+// DARWIN-ARM64-NEXT:   %[[TMP124:[0-9]+]] = icmp eq i64 %[[TMP111]], 6
+// DARWIN-ARM64-NEXT:   br i1 %[[TMP124]], label %__llgo_defer59.run.6, label %__llgo_defer_run.drain.6.part.1
+// LINUX-AMD64-NEXT:   %[[TMP192:[0-9]+]] = icmp eq i64 %[[TMP179]], 6
+// LINUX-AMD64-NEXT:   br i1 %[[TMP192]], label %__llgo_defer59.run.6, label %__llgo_defer_run.drain.6.part.1
+// CHECK-EMPTY:
+// CHECK-NEXT: __llgo_defer59.run.6:
+// DARWIN-ARM64-NEXT:   store ptr blockaddress(@main.complexOrder, %__llgo_defer_run.drain.6), ptr %[[TMP36]], align 8
+// DARWIN-ARM64-NEXT:   %[[TMP125:[0-9]+]] = load ptr, ptr %[[TMP38]], align 8
+// DARWIN-ARM64-NEXT:   %[[TMP126:[0-9]+]] = icmp ne ptr %[[TMP125]], null
+// DARWIN-ARM64-NEXT:   br i1 %[[TMP126]], label %__llgo_defer68.run.6, label %__llgo_defer69.run.6
+// LINUX-AMD64-NEXT:   store ptr blockaddress(@main.complexOrder, %__llgo_defer_run.drain.6), ptr %[[TMP95]], align 8
+// LINUX-AMD64-NEXT:   %[[TMP193:[0-9]+]] = load ptr, ptr %[[TMP97]], align 8
+// LINUX-AMD64-NEXT:   %[[TMP194:[0-9]+]] = icmp ne ptr %[[TMP193]], null
+// LINUX-AMD64-NEXT:   br i1 %[[TMP194]], label %__llgo_defer68.run.6, label %__llgo_defer69.run.6
+// CHECK-EMPTY:
+// CHECK-NEXT: __llgo_defer60.run.2:
+// DARWIN-ARM64-NEXT:   %[[TMP127:[0-9]+]] = load ptr, ptr %[[TMP38]], align 8
+// DARWIN-ARM64-NEXT:   %[[TMP128:[0-9]+]] = load { ptr, i64, { ptr, ptr }, %"github.com/xgo-dev/llgo/runtime/internal/runtime.String" }, ptr %[[TMP127]], align 8
+// DARWIN-ARM64-NEXT:   %[[TMP129:[0-9]+]] = extractvalue { ptr, i64, { ptr, ptr }, %"github.com/xgo-dev/llgo/runtime/internal/runtime.String" } %[[TMP128]], 0
+// DARWIN-ARM64-NEXT:   store ptr %[[TMP129]], ptr %[[TMP38]], align 8
+// DARWIN-ARM64-NEXT:   %[[TMP130:[0-9]+]] = extractvalue { ptr, i64, { ptr, ptr }, %"github.com/xgo-dev/llgo/runtime/internal/runtime.String" } %[[TMP128]], 2
+// DARWIN-ARM64-NEXT:   %[[TMP131:[0-9]+]] = extractvalue { ptr, i64, { ptr, ptr }, %"github.com/xgo-dev/llgo/runtime/internal/runtime.String" } %[[TMP128]], 3
+// DARWIN-ARM64-NEXT:   call void @"github.com/xgo-dev/llgo/runtime/internal/runtime.FreeDeferNode"(ptr %[[TMP127]])
+// DARWIN-ARM64-NEXT:   %[[TMP132:[0-9]+]] = extractvalue { ptr, ptr } %[[TMP130]], 1
+// DARWIN-ARM64-NEXT:   %[[TMP133:[0-9]+]] = extractvalue { ptr, ptr } %[[TMP130]], 0
+// DARWIN-ARM64-NEXT:   %__llgo_funcval_code1 = call ptr asm "", "=r,0"(ptr %[[TMP133]])
+// DARWIN-ARM64-NEXT:   call void %__llgo_funcval_code1(ptr swiftself %[[TMP132]], %"github.com/xgo-dev/llgo/runtime/internal/runtime.String" %[[TMP131]])
+// LINUX-AMD64-NEXT:   %[[TMP195:[0-9]+]] = load ptr, ptr %[[TMP97]], align 8
+// LINUX-AMD64-NEXT:   %[[TMP196:[0-9]+]] = load { ptr, i64, { ptr, ptr }, %"github.com/xgo-dev/llgo/runtime/internal/runtime.String" }, ptr %[[TMP195]], align 8
+// LINUX-AMD64-NEXT:   %[[TMP197:[0-9]+]] = extractvalue { ptr, i64, { ptr, ptr }, %"github.com/xgo-dev/llgo/runtime/internal/runtime.String" } %[[TMP196]], 0
+// LINUX-AMD64-NEXT:   store ptr %[[TMP197]], ptr %[[TMP97]], align 8
+// LINUX-AMD64-NEXT:   %[[TMP198:[0-9]+]] = extractvalue { ptr, i64, { ptr, ptr }, %"github.com/xgo-dev/llgo/runtime/internal/runtime.String" } %[[TMP196]], 2
+// LINUX-AMD64-NEXT:   %[[TMP199:[0-9]+]] = extractvalue { ptr, i64, { ptr, ptr }, %"github.com/xgo-dev/llgo/runtime/internal/runtime.String" } %[[TMP196]], 3
+// LINUX-AMD64-NEXT:   call void @"github.com/xgo-dev/llgo/runtime/internal/runtime.FreeDeferNode"(ptr %[[TMP195]])
+// LINUX-AMD64-NEXT:   %[[TMP200:[0-9]+]] = extractvalue { ptr, ptr } %[[TMP198]], 1
+// LINUX-AMD64-NEXT:   %[[TMP201:[0-9]+]] = extractvalue { ptr, ptr } %[[TMP198]], 0
+// LINUX-AMD64-NEXT:   %__llgo_funcval_code1 = call ptr asm "", "=r,0"(ptr %[[TMP201]])
+// LINUX-AMD64-NEXT:   store %"github.com/xgo-dev/llgo/runtime/internal/runtime.String" %[[TMP199]], ptr %[[TMP7]], align 8
+// LINUX-AMD64-NEXT:   %[[TMP202:[0-9]+]] = getelementptr inbounds nuw { ptr, i64 }, ptr %[[TMP7]], i32 0, i32 0
+// LINUX-AMD64-NEXT:   %[[TMP203:[0-9]+]] = load ptr, ptr %[[TMP202]], align 8
+// LINUX-AMD64-NEXT:   %[[TMP204:[0-9]+]] = getelementptr inbounds nuw { ptr, i64 }, ptr %[[TMP7]], i32 0, i32 1
+// LINUX-AMD64-NEXT:   %[[TMP205:[0-9]+]] = load i64, ptr %[[TMP204]], align 8
+// LINUX-AMD64-NEXT:   call void %__llgo_funcval_code1(ptr nest %[[TMP200]], ptr %[[TMP203]], i64 %[[TMP205]])
+// CHECK-NEXT:   br label %__llgo_defer61.run.2
+// CHECK-EMPTY:
+// CHECK-NEXT: __llgo_defer61.run.2:
+// CHECK-NEXT:   br label %__llgo_defer_run.drain.6.part.0
+// CHECK-EMPTY:
+// CHECK-NEXT: __llgo_defer62.run.3:
+// DARWIN-ARM64-NEXT:   %[[TMP134:[0-9]+]] = load ptr, ptr %[[TMP38]], align 8
+// DARWIN-ARM64-NEXT:   %[[TMP135:[0-9]+]] = load { ptr, i64, { ptr, ptr }, %"github.com/xgo-dev/llgo/runtime/internal/runtime.String" }, ptr %[[TMP134]], align 8
+// DARWIN-ARM64-NEXT:   %[[TMP136:[0-9]+]] = extractvalue { ptr, i64, { ptr, ptr }, %"github.com/xgo-dev/llgo/runtime/internal/runtime.String" } %[[TMP135]], 0
+// DARWIN-ARM64-NEXT:   store ptr %[[TMP136]], ptr %[[TMP38]], align 8
+// DARWIN-ARM64-NEXT:   %[[TMP137:[0-9]+]] = extractvalue { ptr, i64, { ptr, ptr }, %"github.com/xgo-dev/llgo/runtime/internal/runtime.String" } %[[TMP135]], 2
+// DARWIN-ARM64-NEXT:   %[[TMP138:[0-9]+]] = extractvalue { ptr, i64, { ptr, ptr }, %"github.com/xgo-dev/llgo/runtime/internal/runtime.String" } %[[TMP135]], 3
+// DARWIN-ARM64-NEXT:   call void @"github.com/xgo-dev/llgo/runtime/internal/runtime.FreeDeferNode"(ptr %[[TMP134]])
+// DARWIN-ARM64-NEXT:   %[[TMP139:[0-9]+]] = extractvalue { ptr, ptr } %[[TMP137]], 1
+// DARWIN-ARM64-NEXT:   %[[TMP140:[0-9]+]] = extractvalue { ptr, ptr } %[[TMP137]], 0
+// DARWIN-ARM64-NEXT:   %__llgo_funcval_code2 = call ptr asm "", "=r,0"(ptr %[[TMP140]])
+// DARWIN-ARM64-NEXT:   call void %__llgo_funcval_code2(ptr swiftself %[[TMP139]], %"github.com/xgo-dev/llgo/runtime/internal/runtime.String" %[[TMP138]])
+// LINUX-AMD64-NEXT:   %[[TMP206:[0-9]+]] = load ptr, ptr %[[TMP97]], align 8
+// LINUX-AMD64-NEXT:   %[[TMP207:[0-9]+]] = load { ptr, i64, { ptr, ptr }, %"github.com/xgo-dev/llgo/runtime/internal/runtime.String" }, ptr %[[TMP206]], align 8
+// LINUX-AMD64-NEXT:   %[[TMP208:[0-9]+]] = extractvalue { ptr, i64, { ptr, ptr }, %"github.com/xgo-dev/llgo/runtime/internal/runtime.String" } %[[TMP207]], 0
+// LINUX-AMD64-NEXT:   store ptr %[[TMP208]], ptr %[[TMP97]], align 8
+// LINUX-AMD64-NEXT:   %[[TMP209:[0-9]+]] = extractvalue { ptr, i64, { ptr, ptr }, %"github.com/xgo-dev/llgo/runtime/internal/runtime.String" } %[[TMP207]], 2
+// LINUX-AMD64-NEXT:   %[[TMP210:[0-9]+]] = extractvalue { ptr, i64, { ptr, ptr }, %"github.com/xgo-dev/llgo/runtime/internal/runtime.String" } %[[TMP207]], 3
+// LINUX-AMD64-NEXT:   call void @"github.com/xgo-dev/llgo/runtime/internal/runtime.FreeDeferNode"(ptr %[[TMP206]])
+// LINUX-AMD64-NEXT:   %[[TMP211:[0-9]+]] = extractvalue { ptr, ptr } %[[TMP209]], 1
+// LINUX-AMD64-NEXT:   %[[TMP212:[0-9]+]] = extractvalue { ptr, ptr } %[[TMP209]], 0
+// LINUX-AMD64-NEXT:   %__llgo_funcval_code2 = call ptr asm "", "=r,0"(ptr %[[TMP212]])
+// LINUX-AMD64-NEXT:   store %"github.com/xgo-dev/llgo/runtime/internal/runtime.String" %[[TMP210]], ptr %[[TMP6]], align 8
+// LINUX-AMD64-NEXT:   %[[TMP213:[0-9]+]] = getelementptr inbounds nuw { ptr, i64 }, ptr %[[TMP6]], i32 0, i32 0
+// LINUX-AMD64-NEXT:   %[[TMP214:[0-9]+]] = load ptr, ptr %[[TMP213]], align 8
+// LINUX-AMD64-NEXT:   %[[TMP215:[0-9]+]] = getelementptr inbounds nuw { ptr, i64 }, ptr %[[TMP6]], i32 0, i32 1
+// LINUX-AMD64-NEXT:   %[[TMP216:[0-9]+]] = load i64, ptr %[[TMP215]], align 8
+// LINUX-AMD64-NEXT:   call void %__llgo_funcval_code2(ptr nest %[[TMP211]], ptr %[[TMP214]], i64 %[[TMP216]])
+// CHECK-NEXT:   br label %__llgo_defer63.run.3
+// CHECK-EMPTY:
+// CHECK-NEXT: __llgo_defer63.run.3:
+// CHECK-NEXT:   br label %__llgo_defer_run.drain.6.part.0
+// CHECK-EMPTY:
+// CHECK-NEXT: __llgo_defer64.run.4:
+// DARWIN-ARM64-NEXT:   %[[TMP141:[0-9]+]] = load ptr, ptr %[[TMP38]], align 8
+// DARWIN-ARM64-NEXT:   %[[TMP142:[0-9]+]] = load { ptr, i64, { ptr, ptr }, %"github.com/xgo-dev/llgo/runtime/internal/runtime.String" }, ptr %[[TMP141]], align 8
+// DARWIN-ARM64-NEXT:   %[[TMP143:[0-9]+]] = extractvalue { ptr, i64, { ptr, ptr }, %"github.com/xgo-dev/llgo/runtime/internal/runtime.String" } %[[TMP142]], 0
+// DARWIN-ARM64-NEXT:   store ptr %[[TMP143]], ptr %[[TMP38]], align 8
+// DARWIN-ARM64-NEXT:   %[[TMP144:[0-9]+]] = extractvalue { ptr, i64, { ptr, ptr }, %"github.com/xgo-dev/llgo/runtime/internal/runtime.String" } %[[TMP142]], 2
+// DARWIN-ARM64-NEXT:   %[[TMP145:[0-9]+]] = extractvalue { ptr, i64, { ptr, ptr }, %"github.com/xgo-dev/llgo/runtime/internal/runtime.String" } %[[TMP142]], 3
+// DARWIN-ARM64-NEXT:   call void @"github.com/xgo-dev/llgo/runtime/internal/runtime.FreeDeferNode"(ptr %[[TMP141]])
+// DARWIN-ARM64-NEXT:   %[[TMP146:[0-9]+]] = extractvalue { ptr, ptr } %[[TMP144]], 1
+// DARWIN-ARM64-NEXT:   %[[TMP147:[0-9]+]] = extractvalue { ptr, ptr } %[[TMP144]], 0
+// DARWIN-ARM64-NEXT:   %__llgo_funcval_code3 = call ptr asm "", "=r,0"(ptr %[[TMP147]])
+// DARWIN-ARM64-NEXT:   call void %__llgo_funcval_code3(ptr swiftself %[[TMP146]], %"github.com/xgo-dev/llgo/runtime/internal/runtime.String" %[[TMP145]])
+// LINUX-AMD64-NEXT:   %[[TMP217:[0-9]+]] = load ptr, ptr %[[TMP97]], align 8
+// LINUX-AMD64-NEXT:   %[[TMP218:[0-9]+]] = load { ptr, i64, { ptr, ptr }, %"github.com/xgo-dev/llgo/runtime/internal/runtime.String" }, ptr %[[TMP217]], align 8
+// LINUX-AMD64-NEXT:   %[[TMP219:[0-9]+]] = extractvalue { ptr, i64, { ptr, ptr }, %"github.com/xgo-dev/llgo/runtime/internal/runtime.String" } %[[TMP218]], 0
+// LINUX-AMD64-NEXT:   store ptr %[[TMP219]], ptr %[[TMP97]], align 8
+// LINUX-AMD64-NEXT:   %[[TMP220:[0-9]+]] = extractvalue { ptr, i64, { ptr, ptr }, %"github.com/xgo-dev/llgo/runtime/internal/runtime.String" } %[[TMP218]], 2
+// LINUX-AMD64-NEXT:   %[[TMP221:[0-9]+]] = extractvalue { ptr, i64, { ptr, ptr }, %"github.com/xgo-dev/llgo/runtime/internal/runtime.String" } %[[TMP218]], 3
+// LINUX-AMD64-NEXT:   call void @"github.com/xgo-dev/llgo/runtime/internal/runtime.FreeDeferNode"(ptr %[[TMP217]])
+// LINUX-AMD64-NEXT:   %[[TMP222:[0-9]+]] = extractvalue { ptr, ptr } %[[TMP220]], 1
+// LINUX-AMD64-NEXT:   %[[TMP223:[0-9]+]] = extractvalue { ptr, ptr } %[[TMP220]], 0
+// LINUX-AMD64-NEXT:   %__llgo_funcval_code3 = call ptr asm "", "=r,0"(ptr %[[TMP223]])
+// LINUX-AMD64-NEXT:   store %"github.com/xgo-dev/llgo/runtime/internal/runtime.String" %[[TMP221]], ptr %[[TMP5]], align 8
+// LINUX-AMD64-NEXT:   %[[TMP224:[0-9]+]] = getelementptr inbounds nuw { ptr, i64 }, ptr %[[TMP5]], i32 0, i32 0
+// LINUX-AMD64-NEXT:   %[[TMP225:[0-9]+]] = load ptr, ptr %[[TMP224]], align 8
+// LINUX-AMD64-NEXT:   %[[TMP226:[0-9]+]] = getelementptr inbounds nuw { ptr, i64 }, ptr %[[TMP5]], i32 0, i32 1
+// LINUX-AMD64-NEXT:   %[[TMP227:[0-9]+]] = load i64, ptr %[[TMP226]], align 8
+// LINUX-AMD64-NEXT:   call void %__llgo_funcval_code3(ptr nest %[[TMP222]], ptr %[[TMP225]], i64 %[[TMP227]])
+// CHECK-NEXT:   br label %__llgo_defer65.run.4
+// CHECK-EMPTY:
+// CHECK-NEXT: __llgo_defer65.run.4:
+// CHECK-NEXT:   br label %__llgo_defer_run.drain.6.part.0
+// CHECK-EMPTY:
+// CHECK-NEXT: __llgo_defer66.run.5:
+// DARWIN-ARM64-NEXT:   %[[TMP148:[0-9]+]] = load ptr, ptr %[[TMP38]], align 8
+// DARWIN-ARM64-NEXT:   %[[TMP149:[0-9]+]] = load { ptr, i64, { ptr, ptr }, %"github.com/xgo-dev/llgo/runtime/internal/runtime.String" }, ptr %[[TMP148]], align 8
+// DARWIN-ARM64-NEXT:   %[[TMP150:[0-9]+]] = extractvalue { ptr, i64, { ptr, ptr }, %"github.com/xgo-dev/llgo/runtime/internal/runtime.String" } %[[TMP149]], 0
+// DARWIN-ARM64-NEXT:   store ptr %[[TMP150]], ptr %[[TMP38]], align 8
+// DARWIN-ARM64-NEXT:   %[[TMP151:[0-9]+]] = extractvalue { ptr, i64, { ptr, ptr }, %"github.com/xgo-dev/llgo/runtime/internal/runtime.String" } %[[TMP149]], 2
+// DARWIN-ARM64-NEXT:   %[[TMP152:[0-9]+]] = extractvalue { ptr, i64, { ptr, ptr }, %"github.com/xgo-dev/llgo/runtime/internal/runtime.String" } %[[TMP149]], 3
+// DARWIN-ARM64-NEXT:   call void @"github.com/xgo-dev/llgo/runtime/internal/runtime.FreeDeferNode"(ptr %[[TMP148]])
+// DARWIN-ARM64-NEXT:   %[[TMP153:[0-9]+]] = extractvalue { ptr, ptr } %[[TMP151]], 1
+// DARWIN-ARM64-NEXT:   %[[TMP154:[0-9]+]] = extractvalue { ptr, ptr } %[[TMP151]], 0
+// DARWIN-ARM64-NEXT:   %__llgo_funcval_code4 = call ptr asm "", "=r,0"(ptr %[[TMP154]])
+// DARWIN-ARM64-NEXT:   call void %__llgo_funcval_code4(ptr swiftself %[[TMP153]], %"github.com/xgo-dev/llgo/runtime/internal/runtime.String" %[[TMP152]])
+// LINUX-AMD64-NEXT:   %[[TMP228:[0-9]+]] = load ptr, ptr %[[TMP97]], align 8
+// LINUX-AMD64-NEXT:   %[[TMP229:[0-9]+]] = load { ptr, i64, { ptr, ptr }, %"github.com/xgo-dev/llgo/runtime/internal/runtime.String" }, ptr %[[TMP228]], align 8
+// LINUX-AMD64-NEXT:   %[[TMP230:[0-9]+]] = extractvalue { ptr, i64, { ptr, ptr }, %"github.com/xgo-dev/llgo/runtime/internal/runtime.String" } %[[TMP229]], 0
+// LINUX-AMD64-NEXT:   store ptr %[[TMP230]], ptr %[[TMP97]], align 8
+// LINUX-AMD64-NEXT:   %[[TMP231:[0-9]+]] = extractvalue { ptr, i64, { ptr, ptr }, %"github.com/xgo-dev/llgo/runtime/internal/runtime.String" } %[[TMP229]], 2
+// LINUX-AMD64-NEXT:   %[[TMP232:[0-9]+]] = extractvalue { ptr, i64, { ptr, ptr }, %"github.com/xgo-dev/llgo/runtime/internal/runtime.String" } %[[TMP229]], 3
+// LINUX-AMD64-NEXT:   call void @"github.com/xgo-dev/llgo/runtime/internal/runtime.FreeDeferNode"(ptr %[[TMP228]])
+// LINUX-AMD64-NEXT:   %[[TMP233:[0-9]+]] = extractvalue { ptr, ptr } %[[TMP231]], 1
+// LINUX-AMD64-NEXT:   %[[TMP234:[0-9]+]] = extractvalue { ptr, ptr } %[[TMP231]], 0
+// LINUX-AMD64-NEXT:   %__llgo_funcval_code4 = call ptr asm "", "=r,0"(ptr %[[TMP234]])
+// LINUX-AMD64-NEXT:   store %"github.com/xgo-dev/llgo/runtime/internal/runtime.String" %[[TMP232]], ptr %[[TMP4]], align 8
+// LINUX-AMD64-NEXT:   %[[TMP235:[0-9]+]] = getelementptr inbounds nuw { ptr, i64 }, ptr %[[TMP4]], i32 0, i32 0
+// LINUX-AMD64-NEXT:   %[[TMP236:[0-9]+]] = load ptr, ptr %[[TMP235]], align 8
+// LINUX-AMD64-NEXT:   %[[TMP237:[0-9]+]] = getelementptr inbounds nuw { ptr, i64 }, ptr %[[TMP4]], i32 0, i32 1
+// LINUX-AMD64-NEXT:   %[[TMP238:[0-9]+]] = load i64, ptr %[[TMP237]], align 8
+// LINUX-AMD64-NEXT:   call void %__llgo_funcval_code4(ptr nest %[[TMP233]], ptr %[[TMP236]], i64 %[[TMP238]])
+// CHECK-NEXT:   br label %__llgo_defer67.run.5
+// CHECK-EMPTY:
+// CHECK-NEXT: __llgo_defer67.run.5:
+// CHECK-NEXT:   br label %__llgo_defer_run.drain.6.part.0
+// CHECK-EMPTY:
+// CHECK-NEXT: __llgo_defer68.run.6:
+// DARWIN-ARM64-NEXT:   %[[TMP155:[0-9]+]] = load ptr, ptr %[[TMP38]], align 8
+// DARWIN-ARM64-NEXT:   %[[TMP156:[0-9]+]] = load { ptr, i64, { ptr, ptr }, %"github.com/xgo-dev/llgo/runtime/internal/runtime.String" }, ptr %[[TMP155]], align 8
+// DARWIN-ARM64-NEXT:   %[[TMP157:[0-9]+]] = extractvalue { ptr, i64, { ptr, ptr }, %"github.com/xgo-dev/llgo/runtime/internal/runtime.String" } %[[TMP156]], 0
+// DARWIN-ARM64-NEXT:   store ptr %[[TMP157]], ptr %[[TMP38]], align 8
+// DARWIN-ARM64-NEXT:   %[[TMP158:[0-9]+]] = extractvalue { ptr, i64, { ptr, ptr }, %"github.com/xgo-dev/llgo/runtime/internal/runtime.String" } %[[TMP156]], 2
+// DARWIN-ARM64-NEXT:   %[[TMP159:[0-9]+]] = extractvalue { ptr, i64, { ptr, ptr }, %"github.com/xgo-dev/llgo/runtime/internal/runtime.String" } %[[TMP156]], 3
+// DARWIN-ARM64-NEXT:   call void @"github.com/xgo-dev/llgo/runtime/internal/runtime.FreeDeferNode"(ptr %[[TMP155]])
+// DARWIN-ARM64-NEXT:   %[[TMP160:[0-9]+]] = extractvalue { ptr, ptr } %[[TMP158]], 1
+// DARWIN-ARM64-NEXT:   %[[TMP161:[0-9]+]] = extractvalue { ptr, ptr } %[[TMP158]], 0
+// DARWIN-ARM64-NEXT:   %__llgo_funcval_code5 = call ptr asm "", "=r,0"(ptr %[[TMP161]])
+// DARWIN-ARM64-NEXT:   call void %__llgo_funcval_code5(ptr swiftself %[[TMP160]], %"github.com/xgo-dev/llgo/runtime/internal/runtime.String" %[[TMP159]])
+// LINUX-AMD64-NEXT:   %[[TMP239:[0-9]+]] = load ptr, ptr %[[TMP97]], align 8
+// LINUX-AMD64-NEXT:   %[[TMP240:[0-9]+]] = load { ptr, i64, { ptr, ptr }, %"github.com/xgo-dev/llgo/runtime/internal/runtime.String" }, ptr %[[TMP239]], align 8
+// LINUX-AMD64-NEXT:   %[[TMP241:[0-9]+]] = extractvalue { ptr, i64, { ptr, ptr }, %"github.com/xgo-dev/llgo/runtime/internal/runtime.String" } %[[TMP240]], 0
+// LINUX-AMD64-NEXT:   store ptr %[[TMP241]], ptr %[[TMP97]], align 8
+// LINUX-AMD64-NEXT:   %[[TMP242:[0-9]+]] = extractvalue { ptr, i64, { ptr, ptr }, %"github.com/xgo-dev/llgo/runtime/internal/runtime.String" } %[[TMP240]], 2
+// LINUX-AMD64-NEXT:   %[[TMP243:[0-9]+]] = extractvalue { ptr, i64, { ptr, ptr }, %"github.com/xgo-dev/llgo/runtime/internal/runtime.String" } %[[TMP240]], 3
+// LINUX-AMD64-NEXT:   call void @"github.com/xgo-dev/llgo/runtime/internal/runtime.FreeDeferNode"(ptr %[[TMP239]])
+// LINUX-AMD64-NEXT:   %[[TMP244:[0-9]+]] = extractvalue { ptr, ptr } %[[TMP242]], 1
+// LINUX-AMD64-NEXT:   %[[TMP245:[0-9]+]] = extractvalue { ptr, ptr } %[[TMP242]], 0
+// LINUX-AMD64-NEXT:   %__llgo_funcval_code5 = call ptr asm "", "=r,0"(ptr %[[TMP245]])
+// LINUX-AMD64-NEXT:   store %"github.com/xgo-dev/llgo/runtime/internal/runtime.String" %[[TMP243]], ptr %[[TMP3]], align 8
+// LINUX-AMD64-NEXT:   %[[TMP246:[0-9]+]] = getelementptr inbounds nuw { ptr, i64 }, ptr %[[TMP3]], i32 0, i32 0
+// LINUX-AMD64-NEXT:   %[[TMP247:[0-9]+]] = load ptr, ptr %[[TMP246]], align 8
+// LINUX-AMD64-NEXT:   %[[TMP248:[0-9]+]] = getelementptr inbounds nuw { ptr, i64 }, ptr %[[TMP3]], i32 0, i32 1
+// LINUX-AMD64-NEXT:   %[[TMP249:[0-9]+]] = load i64, ptr %[[TMP248]], align 8
+// LINUX-AMD64-NEXT:   call void %__llgo_funcval_code5(ptr nest %[[TMP244]], ptr %[[TMP247]], i64 %[[TMP249]])
+// CHECK-NEXT:   br label %__llgo_defer69.run.6
+// CHECK-EMPTY:
+// CHECK-NEXT: __llgo_defer69.run.6:
+// CHECK-NEXT:   br label %__llgo_defer_run.drain.6.part.0
+// CHECK-EMPTY:
+// CHECK-NEXT: __llgo_defer70.run.1:
+// DARWIN-ARM64-NEXT:   %[[TMP162:[0-9]+]] = load ptr, ptr %[[TMP38]], align 8
+// DARWIN-ARM64-NEXT:   %[[TMP163:[0-9]+]] = load { ptr, i64, { ptr, ptr }, %"github.com/xgo-dev/llgo/runtime/internal/runtime.String" }, ptr %[[TMP162]], align 8
+// DARWIN-ARM64-NEXT:   %[[TMP164:[0-9]+]] = extractvalue { ptr, i64, { ptr, ptr }, %"github.com/xgo-dev/llgo/runtime/internal/runtime.String" } %[[TMP163]], 0
+// DARWIN-ARM64-NEXT:   store ptr %[[TMP164]], ptr %[[TMP38]], align 8
+// DARWIN-ARM64-NEXT:   %[[TMP165:[0-9]+]] = extractvalue { ptr, i64, { ptr, ptr }, %"github.com/xgo-dev/llgo/runtime/internal/runtime.String" } %[[TMP163]], 2
+// DARWIN-ARM64-NEXT:   %[[TMP166:[0-9]+]] = extractvalue { ptr, i64, { ptr, ptr }, %"github.com/xgo-dev/llgo/runtime/internal/runtime.String" } %[[TMP163]], 3
+// DARWIN-ARM64-NEXT:   call void @"github.com/xgo-dev/llgo/runtime/internal/runtime.FreeDeferNode"(ptr %[[TMP162]])
+// DARWIN-ARM64-NEXT:   %[[TMP167:[0-9]+]] = extractvalue { ptr, ptr } %[[TMP165]], 1
+// DARWIN-ARM64-NEXT:   %[[TMP168:[0-9]+]] = extractvalue { ptr, ptr } %[[TMP165]], 0
+// DARWIN-ARM64-NEXT:   %__llgo_funcval_code6 = call ptr asm "", "=r,0"(ptr %[[TMP168]])
+// DARWIN-ARM64-NEXT:   call void %__llgo_funcval_code6(ptr swiftself %[[TMP167]], %"github.com/xgo-dev/llgo/runtime/internal/runtime.String" %[[TMP166]])
+// LINUX-AMD64-NEXT:   %[[TMP250:[0-9]+]] = load ptr, ptr %[[TMP97]], align 8
+// LINUX-AMD64-NEXT:   %[[TMP251:[0-9]+]] = load { ptr, i64, { ptr, ptr }, %"github.com/xgo-dev/llgo/runtime/internal/runtime.String" }, ptr %[[TMP250]], align 8
+// LINUX-AMD64-NEXT:   %[[TMP252:[0-9]+]] = extractvalue { ptr, i64, { ptr, ptr }, %"github.com/xgo-dev/llgo/runtime/internal/runtime.String" } %[[TMP251]], 0
+// LINUX-AMD64-NEXT:   store ptr %[[TMP252]], ptr %[[TMP97]], align 8
+// LINUX-AMD64-NEXT:   %[[TMP253:[0-9]+]] = extractvalue { ptr, i64, { ptr, ptr }, %"github.com/xgo-dev/llgo/runtime/internal/runtime.String" } %[[TMP251]], 2
+// LINUX-AMD64-NEXT:   %[[TMP254:[0-9]+]] = extractvalue { ptr, i64, { ptr, ptr }, %"github.com/xgo-dev/llgo/runtime/internal/runtime.String" } %[[TMP251]], 3
+// LINUX-AMD64-NEXT:   call void @"github.com/xgo-dev/llgo/runtime/internal/runtime.FreeDeferNode"(ptr %[[TMP250]])
+// LINUX-AMD64-NEXT:   %[[TMP255:[0-9]+]] = extractvalue { ptr, ptr } %[[TMP253]], 1
+// LINUX-AMD64-NEXT:   %[[TMP256:[0-9]+]] = extractvalue { ptr, ptr } %[[TMP253]], 0
+// LINUX-AMD64-NEXT:   %__llgo_funcval_code6 = call ptr asm "", "=r,0"(ptr %[[TMP256]])
+// LINUX-AMD64-NEXT:   store %"github.com/xgo-dev/llgo/runtime/internal/runtime.String" %[[TMP254]], ptr %[[TMP2]], align 8
+// LINUX-AMD64-NEXT:   %[[TMP257:[0-9]+]] = getelementptr inbounds nuw { ptr, i64 }, ptr %[[TMP2]], i32 0, i32 0
+// LINUX-AMD64-NEXT:   %[[TMP258:[0-9]+]] = load ptr, ptr %[[TMP257]], align 8
+// LINUX-AMD64-NEXT:   %[[TMP259:[0-9]+]] = getelementptr inbounds nuw { ptr, i64 }, ptr %[[TMP2]], i32 0, i32 1
+// LINUX-AMD64-NEXT:   %[[TMP260:[0-9]+]] = load i64, ptr %[[TMP259]], align 8
+// LINUX-AMD64-NEXT:   call void %__llgo_funcval_code6(ptr nest %[[TMP255]], ptr %[[TMP258]], i64 %[[TMP260]])
+// CHECK-NEXT:   br label %__llgo_defer71.run.1
+// CHECK-EMPTY:
+// CHECK-NEXT: __llgo_defer71.run.1:
+// CHECK-NEXT:   br label %__llgo_defer38.run.0
+// CHECK-EMPTY:
+// CHECK-NEXT: __llgo_defer72.run.0:
+// DARWIN-ARM64-NEXT:   %[[TMP169:[0-9]+]] = load ptr, ptr %[[TMP38]], align 8
+// DARWIN-ARM64-NEXT:   %[[TMP170:[0-9]+]] = load { ptr, i64, { ptr, ptr }, %"github.com/xgo-dev/llgo/runtime/internal/runtime.String" }, ptr %[[TMP169]], align 8
+// DARWIN-ARM64-NEXT:   %[[TMP171:[0-9]+]] = extractvalue { ptr, i64, { ptr, ptr }, %"github.com/xgo-dev/llgo/runtime/internal/runtime.String" } %[[TMP170]], 0
+// DARWIN-ARM64-NEXT:   store ptr %[[TMP171]], ptr %[[TMP38]], align 8
+// DARWIN-ARM64-NEXT:   %[[TMP172:[0-9]+]] = extractvalue { ptr, i64, { ptr, ptr }, %"github.com/xgo-dev/llgo/runtime/internal/runtime.String" } %[[TMP170]], 2
+// DARWIN-ARM64-NEXT:   %[[TMP173:[0-9]+]] = extractvalue { ptr, i64, { ptr, ptr }, %"github.com/xgo-dev/llgo/runtime/internal/runtime.String" } %[[TMP170]], 3
+// DARWIN-ARM64-NEXT:   call void @"github.com/xgo-dev/llgo/runtime/internal/runtime.FreeDeferNode"(ptr %[[TMP169]])
+// DARWIN-ARM64-NEXT:   %[[TMP174:[0-9]+]] = extractvalue { ptr, ptr } %[[TMP172]], 1
+// DARWIN-ARM64-NEXT:   %[[TMP175:[0-9]+]] = extractvalue { ptr, ptr } %[[TMP172]], 0
+// DARWIN-ARM64-NEXT:   %__llgo_funcval_code7 = call ptr asm "", "=r,0"(ptr %[[TMP175]])
+// DARWIN-ARM64-NEXT:   call void %__llgo_funcval_code7(ptr swiftself %[[TMP174]], %"github.com/xgo-dev/llgo/runtime/internal/runtime.String" %[[TMP173]])
+// LINUX-AMD64-NEXT:   %[[TMP261:[0-9]+]] = load ptr, ptr %[[TMP97]], align 8
+// LINUX-AMD64-NEXT:   %[[TMP262:[0-9]+]] = load { ptr, i64, { ptr, ptr }, %"github.com/xgo-dev/llgo/runtime/internal/runtime.String" }, ptr %[[TMP261]], align 8
+// LINUX-AMD64-NEXT:   %[[TMP263:[0-9]+]] = extractvalue { ptr, i64, { ptr, ptr }, %"github.com/xgo-dev/llgo/runtime/internal/runtime.String" } %[[TMP262]], 0
+// LINUX-AMD64-NEXT:   store ptr %[[TMP263]], ptr %[[TMP97]], align 8
+// LINUX-AMD64-NEXT:   %[[TMP264:[0-9]+]] = extractvalue { ptr, i64, { ptr, ptr }, %"github.com/xgo-dev/llgo/runtime/internal/runtime.String" } %[[TMP262]], 2
+// LINUX-AMD64-NEXT:   %[[TMP265:[0-9]+]] = extractvalue { ptr, i64, { ptr, ptr }, %"github.com/xgo-dev/llgo/runtime/internal/runtime.String" } %[[TMP262]], 3
+// LINUX-AMD64-NEXT:   call void @"github.com/xgo-dev/llgo/runtime/internal/runtime.FreeDeferNode"(ptr %[[TMP261]])
+// LINUX-AMD64-NEXT:   %[[TMP266:[0-9]+]] = extractvalue { ptr, ptr } %[[TMP264]], 1
+// LINUX-AMD64-NEXT:   %[[TMP267:[0-9]+]] = extractvalue { ptr, ptr } %[[TMP264]], 0
+// LINUX-AMD64-NEXT:   %__llgo_funcval_code7 = call ptr asm "", "=r,0"(ptr %[[TMP267]])
+// LINUX-AMD64-NEXT:   store %"github.com/xgo-dev/llgo/runtime/internal/runtime.String" %[[TMP265]], ptr %[[TMP1]], align 8
+// LINUX-AMD64-NEXT:   %[[TMP268:[0-9]+]] = getelementptr inbounds nuw { ptr, i64 }, ptr %[[TMP1]], i32 0, i32 0
+// LINUX-AMD64-NEXT:   %[[TMP269:[0-9]+]] = load ptr, ptr %[[TMP268]], align 8
+// LINUX-AMD64-NEXT:   %[[TMP270:[0-9]+]] = getelementptr inbounds nuw { ptr, i64 }, ptr %[[TMP1]], i32 0, i32 1
+// LINUX-AMD64-NEXT:   %[[TMP271:[0-9]+]] = load i64, ptr %[[TMP270]], align 8
+// LINUX-AMD64-NEXT:   call void %__llgo_funcval_code7(ptr nest %[[TMP266]], ptr %[[TMP269]], i64 %[[TMP271]])
+// CHECK-NEXT:   br label %__llgo_defer73.run.0
+// CHECK-EMPTY:
+// CHECK-NEXT: __llgo_defer73.run.0:
+// CHECK-NEXT:   br label %__llgo_defer_exit
+// CHECK-EMPTY:
+// CHECK-NEXT: __llgo_defer_exit:
+// DARWIN-ARM64-NEXT:   %[[TMP176:[0-9]+]] = load %"github.com/xgo-dev/llgo/runtime/internal/runtime.Defer", ptr %[[TMP4]], align 8
+// DARWIN-ARM64-NEXT:   %[[TMP177:[0-9]+]] = extractvalue %"github.com/xgo-dev/llgo/runtime/internal/runtime.Defer" %[[TMP176]], 2
+// DARWIN-ARM64-NEXT:   store ptr %[[TMP177]], ptr %[[TMP29]], align 8
+// DARWIN-ARM64-NEXT:   %[[TMP178:[0-9]+]] = load ptr, ptr %[[TMP37]], align 8
+// DARWIN-ARM64-NEXT:   indirectbr ptr %[[TMP178]], [label %__llgo_defer_unwind.rethrow, label %_llgo_[[BB37]]]
+// LINUX-AMD64-NEXT:   %[[TMP272:[0-9]+]] = load %"github.com/xgo-dev/llgo/runtime/internal/runtime.Defer", ptr %[[TMP28]], align 8
+// LINUX-AMD64-NEXT:   %[[TMP273:[0-9]+]] = extractvalue %"github.com/xgo-dev/llgo/runtime/internal/runtime.Defer" %[[TMP272]], 2
+// LINUX-AMD64-NEXT:   store ptr %[[TMP273]], ptr %[[TMP88]], align 8
+// LINUX-AMD64-NEXT:   %[[TMP274:[0-9]+]] = load ptr, ptr %[[TMP96]], align 8
+// LINUX-AMD64-NEXT:   indirectbr ptr %[[TMP274]], [label %__llgo_defer_unwind.rethrow, label %_llgo_[[BB37]]]
+// CHECK-NEXT: }
+// LINUX-AMD64-LABEL: define void @"main.complexOrder$1"(
+// LINUX-AMD64-SAME: ptr nest %[[TMP0:[0-9]+]], ptr %[[TMP1:[0-9]+]], i64 %[[TMP2:[0-9]+]]){{.*}} {
+// LINUX-AMD64-NEXT: _llgo_[[BB0:[0-9]+]]:
+// LINUX-AMD64-NEXT:   %[[TMP3:[0-9]+]] = alloca { ptr, i64 }, align 8
+// LINUX-AMD64-NEXT:   %[[TMP4:[0-9]+]] = getelementptr inbounds nuw { ptr, i64 }, ptr %[[TMP3]], i32 0, i32 0
+// LINUX-AMD64-NEXT:   store ptr %[[TMP1]], ptr %[[TMP4]], align 8
+// LINUX-AMD64-NEXT:   %[[TMP5:[0-9]+]] = getelementptr inbounds nuw { ptr, i64 }, ptr %[[TMP3]], i32 0, i32 1
+// LINUX-AMD64-NEXT:   store i64 %[[TMP2]], ptr %[[TMP5]], align 8
+// LINUX-AMD64-NEXT:   %[[TMP6:[0-9]+]] = load %"github.com/xgo-dev/llgo/runtime/internal/runtime.String", ptr %[[TMP3]], align 8
+// LINUX-AMD64-NEXT:   %[[TMP7:[0-9]+]] = alloca %"github.com/xgo-dev/llgo/runtime/internal/runtime.Slice", align 8
+// LINUX-AMD64-NEXT:   %[[TMP8:[0-9]+]] = alloca %"github.com/xgo-dev/llgo/runtime/internal/runtime.Slice", align 8
+// LINUX-AMD64-NEXT:   %[[TMP9:[0-9]+]] = alloca [1 x %"github.com/xgo-dev/llgo/runtime/internal/runtime.String"], align 8
+// LINUX-AMD64-NEXT:   %[[TMP10:[0-9]+]] = icmp eq ptr %[[TMP0]], null
+// LINUX-AMD64-NEXT:   br i1 %[[TMP10]], label %_llgo_[[BB1:[0-9]+]], label %_llgo_[[BB2:[0-9]+]]
+// LINUX-AMD64-EMPTY:
+// LINUX-AMD64-NEXT: _llgo_[[BB1]]:
+// LINUX-AMD64-NEXT:   call void @"github.com/xgo-dev/llgo/runtime/internal/runtime.AssertNilDeref"(i1 true)
+// LINUX-AMD64-NEXT:   ret void
+// LINUX-AMD64-EMPTY:
+// LINUX-AMD64-NEXT: _llgo_[[BB2]]:
+// LINUX-AMD64-NEXT:   %[[TMP11:[0-9]+]] = load %"github.com/xgo-dev/llgo/runtime/internal/runtime.Slice", ptr %[[TMP0]], align 8
+// LINUX-AMD64-NEXT:   call void @llvm.memset.p0.i64(ptr %[[TMP9]], i8 0, i64 16, i1 false)
+// LINUX-AMD64-NEXT:   %[[TMP12:[0-9]+]] = getelementptr inbounds %"github.com/xgo-dev/llgo/runtime/internal/runtime.String", ptr %[[TMP9]], i64 0
+// LINUX-AMD64-NEXT:   store %"github.com/xgo-dev/llgo/runtime/internal/runtime.String" %[[TMP6]], ptr %[[TMP12]], align 8
+// LINUX-AMD64-NEXT:   %[[TMP13:[0-9]+]] = insertvalue %"github.com/xgo-dev/llgo/runtime/internal/runtime.Slice" undef, ptr %[[TMP9]], 0
+// LINUX-AMD64-NEXT:   %[[TMP14:[0-9]+]] = insertvalue %"github.com/xgo-dev/llgo/runtime/internal/runtime.Slice" %[[TMP13]], i64 1, 1
+// LINUX-AMD64-NEXT:   %[[TMP15:[0-9]+]] = insertvalue %"github.com/xgo-dev/llgo/runtime/internal/runtime.Slice" %[[TMP14]], i64 1, 2
+// LINUX-AMD64-NEXT:   %[[TMP16:[0-9]+]] = extractvalue %"github.com/xgo-dev/llgo/runtime/internal/runtime.Slice" %[[TMP15]], 0
+// LINUX-AMD64-NEXT:   %[[TMP17:[0-9]+]] = extractvalue %"github.com/xgo-dev/llgo/runtime/internal/runtime.Slice" %[[TMP15]], 1
+// LINUX-AMD64-NEXT:   %[[TMP18:[0-9]+]] = extractvalue %"github.com/xgo-dev/llgo/runtime/internal/runtime.Slice" %[[TMP11]], 1
+// LINUX-AMD64-NEXT:   %[[TMP19:[0-9]+]] = extractvalue %"github.com/xgo-dev/llgo/runtime/internal/runtime.Slice" %[[TMP11]], 2
+// LINUX-AMD64-NEXT:   %[[TMP20:[0-9]+]] = sub i64 %[[TMP19]], %[[TMP18]]
+// LINUX-AMD64-NEXT:   %[[TMP21:[0-9]+]] = icmp ule i64 %[[TMP17]], %[[TMP20]]
+// LINUX-AMD64-NEXT:   %[[TMP22:[0-9]+]] = call i1 @llvm.expect.i1(i1 %[[TMP21]], i1 true)
+// LINUX-AMD64-NEXT:   br i1 %[[TMP22]], label %_llgo_[[BB3:[0-9]+]], label %_llgo_[[BB4:[0-9]+]]
+// LINUX-AMD64-EMPTY:
+// LINUX-AMD64-NEXT: _llgo_[[BB3]]:
+// LINUX-AMD64-NEXT:   %[[TMP23:[0-9]+]] = extractvalue %"github.com/xgo-dev/llgo/runtime/internal/runtime.Slice" %[[TMP11]], 0
+// LINUX-AMD64-NEXT:   %[[TMP24:[0-9]+]] = mul i64 %[[TMP17]], 16
+// LINUX-AMD64-NEXT:   %[[TMP25:[0-9]+]] = getelementptr %"github.com/xgo-dev/llgo/runtime/internal/runtime.String", ptr %[[TMP23]], i64 %[[TMP18]]
+// LINUX-AMD64-NEXT:   call void @llvm.memmove.p0.p0.i64(ptr %[[TMP25]], ptr %[[TMP16]], i64 %[[TMP24]], i1 false)
+// LINUX-AMD64-NEXT:   %[[TMP26:[0-9]+]] = add i64 %[[TMP18]], %[[TMP17]]
+// LINUX-AMD64-NEXT:   %[[TMP27:[0-9]+]] = insertvalue %"github.com/xgo-dev/llgo/runtime/internal/runtime.Slice" %[[TMP11]], i64 %[[TMP26]], 1
+// LINUX-AMD64-NEXT:   br label %_llgo_[[BB5:[0-9]+]]
+// LINUX-AMD64-EMPTY:
+// LINUX-AMD64-NEXT: _llgo_[[BB4]]:
+// LINUX-AMD64-NEXT:   store %"github.com/xgo-dev/llgo/runtime/internal/runtime.Slice" %[[TMP11]], ptr %[[TMP8]], align 8
+// LINUX-AMD64-NEXT:   call void @"github.com/xgo-dev/llgo/runtime/internal/runtime.SliceAppend"(ptr sret(%"github.com/xgo-dev/llgo/runtime/internal/runtime.Slice") %[[TMP7]], ptr byval(%"github.com/xgo-dev/llgo/runtime/internal/runtime.Slice") %[[TMP8]], ptr %[[TMP16]], i64 %[[TMP17]], i64 16, i1 true)
+// LINUX-AMD64-NEXT:   %[[TMP28:[0-9]+]] = load %"github.com/xgo-dev/llgo/runtime/internal/runtime.Slice", ptr %[[TMP7]], align 8
+// LINUX-AMD64-NEXT:   br label %_llgo_[[BB5]]
+// LINUX-AMD64-EMPTY:
+// LINUX-AMD64-NEXT: _llgo_[[BB5]]:
+// LINUX-AMD64-NEXT:   %[[TMP29:[0-9]+]] = phi %"github.com/xgo-dev/llgo/runtime/internal/runtime.Slice" [ %[[TMP27]], %_llgo_[[BB3]] ], [ %[[TMP28]], %_llgo_[[BB4]] ]
+// LINUX-AMD64-NEXT:   %[[TMP30:[0-9]+]] = icmp eq ptr %[[TMP0]], null
+// LINUX-AMD64-NEXT:   br i1 %[[TMP30]], label %_llgo_[[BB6:[0-9]+]], label %_llgo_[[BB7:[0-9]+]]
+// LINUX-AMD64-EMPTY:
+// LINUX-AMD64-NEXT: _llgo_[[BB6]]:
+// LINUX-AMD64-NEXT:   call void @"github.com/xgo-dev/llgo/runtime/internal/runtime.AssertNilDeref"(i1 true)
+// LINUX-AMD64-NEXT:   ret void
+// LINUX-AMD64-EMPTY:
+// LINUX-AMD64-NEXT: _llgo_[[BB7]]:
+// LINUX-AMD64-NEXT:   store %"github.com/xgo-dev/llgo/runtime/internal/runtime.Slice" %[[TMP29]], ptr %[[TMP0]], align 8
+// LINUX-AMD64-NEXT:   ret void
+// LINUX-AMD64-NEXT: }
+// LINUX-AMD64-LABEL: define { ptr, i64 } @main.digit(
+// LINUX-AMD64-SAME: i64 %[[TMP0:[0-9]+]]){{.*}} {
+// LINUX-AMD64-NEXT: _llgo_[[BB0:[0-9]+]]:
+// LINUX-AMD64-NEXT:   %[[TMP1:[0-9]+]] = alloca %"github.com/xgo-dev/llgo/runtime/internal/runtime.String", align 8
+// LINUX-AMD64-NEXT:   %[[TMP2:[0-9]+]] = alloca { ptr, i64 }, align 8
+// LINUX-AMD64-NEXT:   %[[TMP3:[0-9]+]] = add i64 48, %[[TMP0]]
+// LINUX-AMD64-NEXT:   %[[TMP4:[0-9]+]] = trunc i64 %[[TMP3]] to i32
+// LINUX-AMD64-NEXT:   %[[TMP5:[0-9]+]] = sext i32 %[[TMP4]] to i64
+// LINUX-AMD64-NEXT:   %[[TMP6:[0-9]+]] = call { ptr, i64 } @"github.com/xgo-dev/llgo/runtime/internal/runtime.StringFromInt64"(i64 %[[TMP5]])
+// LINUX-AMD64-NEXT:   store { ptr, i64 } %[[TMP6]], ptr %[[TMP2]], align 8
+// LINUX-AMD64-NEXT:   %[[TMP7:[0-9]+]] = load %"github.com/xgo-dev/llgo/runtime/internal/runtime.String", ptr %[[TMP2]], align 8
+// LINUX-AMD64-NEXT:   store %"github.com/xgo-dev/llgo/runtime/internal/runtime.String" %[[TMP7]], ptr %[[TMP1]], align 8
+// LINUX-AMD64-NEXT:   %[[TMP8:[0-9]+]] = load { ptr, i64 }, ptr %[[TMP1]], align 8
+// LINUX-AMD64-NEXT:   ret { ptr, i64 } %[[TMP8]]
+// LINUX-AMD64-NEXT: }
+// LINUX-AMD64-LABEL: define { ptr, i64 } @main.label1(
+// LINUX-AMD64-SAME: ptr %[[TMP0:[0-9]+]], i64 %[[TMP1:[0-9]+]], i64 %[[TMP2:[0-9]+]]){{.*}} {
+// LINUX-AMD64-NEXT: _llgo_[[BB0:[0-9]+]]:
+// LINUX-AMD64-NEXT:   %[[TMP3:[0-9]+]] = alloca %"github.com/xgo-dev/llgo/runtime/internal/runtime.String", align 8
+// LINUX-AMD64-NEXT:   %[[TMP4:[0-9]+]] = alloca { ptr, i64 }, align 8
+// LINUX-AMD64-NEXT:   %[[TMP5:[0-9]+]] = getelementptr inbounds nuw { ptr, i64 }, ptr %[[TMP4]], i32 0, i32 0
+// LINUX-AMD64-NEXT:   store ptr %[[TMP0]], ptr %[[TMP5]], align 8
+// LINUX-AMD64-NEXT:   %[[TMP6:[0-9]+]] = getelementptr inbounds nuw { ptr, i64 }, ptr %[[TMP4]], i32 0, i32 1
+// LINUX-AMD64-NEXT:   store i64 %[[TMP1]], ptr %[[TMP6]], align 8
+// LINUX-AMD64-NEXT:   %[[TMP7:[0-9]+]] = load %"github.com/xgo-dev/llgo/runtime/internal/runtime.String", ptr %[[TMP4]], align 8
+// LINUX-AMD64-NEXT:   %[[TMP8:[0-9]+]] = alloca { ptr, i64 }, align 8
+// LINUX-AMD64-NEXT:   %[[TMP9:[0-9]+]] = alloca %"github.com/xgo-dev/llgo/runtime/internal/runtime.String", align 8
+// LINUX-AMD64-NEXT:   %[[TMP10:[0-9]+]] = alloca %"github.com/xgo-dev/llgo/runtime/internal/runtime.String", align 8
+// LINUX-AMD64-NEXT:   %[[TMP11:[0-9]+]] = alloca { ptr, i64 }, align 8
+// LINUX-AMD64-NEXT:   %[[TMP12:[0-9]+]] = alloca { ptr, i64 }, align 8
+// LINUX-AMD64-NEXT:   %[[TMP13:[0-9]+]] = alloca %"github.com/xgo-dev/llgo/runtime/internal/runtime.String", align 8
+// LINUX-AMD64-NEXT:   %[[TMP14:[0-9]+]] = alloca %"github.com/xgo-dev/llgo/runtime/internal/runtime.String", align 8
+// LINUX-AMD64-NEXT:   %[[TMP15:[0-9]+]] = alloca [32 x i8], align 1
+// LINUX-AMD64-NEXT:   store %"github.com/xgo-dev/llgo/runtime/internal/runtime.String" %[[TMP7]], ptr %[[TMP4]], align 8
+// LINUX-AMD64-NEXT:   %[[TMP16:[0-9]+]] = getelementptr inbounds nuw { ptr, i64 }, ptr %[[TMP4]], i32 0, i32 0
+// LINUX-AMD64-NEXT:   %[[TMP17:[0-9]+]] = load ptr, ptr %[[TMP16]], align 8
+// LINUX-AMD64-NEXT:   %[[TMP18:[0-9]+]] = getelementptr inbounds nuw { ptr, i64 }, ptr %[[TMP4]], i32 0, i32 1
+// LINUX-AMD64-NEXT:   %[[TMP19:[0-9]+]] = load i64, ptr %[[TMP18]], align 8
+// LINUX-AMD64-NEXT:   store %"github.com/xgo-dev/llgo/runtime/internal/runtime.String" { ptr @[[GLOB8]], i64 1 }, ptr %[[TMP13]], align 8
+// LINUX-AMD64-NEXT:   %[[TMP20:[0-9]+]] = getelementptr inbounds nuw { ptr, i64 }, ptr %[[TMP13]], i32 0, i32 0
+// LINUX-AMD64-NEXT:   %[[TMP21:[0-9]+]] = load ptr, ptr %[[TMP20]], align 8
+// LINUX-AMD64-NEXT:   %[[TMP22:[0-9]+]] = getelementptr inbounds nuw { ptr, i64 }, ptr %[[TMP13]], i32 0, i32 1
+// LINUX-AMD64-NEXT:   %[[TMP23:[0-9]+]] = load i64, ptr %[[TMP22]], align 8
+// LINUX-AMD64-NEXT:   %[[TMP24:[0-9]+]] = call { ptr, i64 } @"github.com/xgo-dev/llgo/runtime/internal/runtime.StringCatBuffer"(ptr %[[TMP17]], i64 %[[TMP19]], ptr %[[TMP21]], i64 %[[TMP23]], ptr %[[TMP15]])
+// LINUX-AMD64-NEXT:   store { ptr, i64 } %[[TMP24]], ptr %[[TMP12]], align 8
+// LINUX-AMD64-NEXT:   %[[TMP25:[0-9]+]] = load %"github.com/xgo-dev/llgo/runtime/internal/runtime.String", ptr %[[TMP12]], align 8
+// LINUX-AMD64-NEXT:   %[[TMP26:[0-9]+]] = call { ptr, i64 } @main.digit(i64 %[[TMP2]])
+// LINUX-AMD64-NEXT:   store { ptr, i64 } %[[TMP26]], ptr %[[TMP11]], align 8
+// LINUX-AMD64-NEXT:   %[[TMP27:[0-9]+]] = load %"github.com/xgo-dev/llgo/runtime/internal/runtime.String", ptr %[[TMP11]], align 8
+// LINUX-AMD64-NEXT:   store %"github.com/xgo-dev/llgo/runtime/internal/runtime.String" %[[TMP25]], ptr %[[TMP10]], align 8
+// LINUX-AMD64-NEXT:   %[[TMP28:[0-9]+]] = getelementptr inbounds nuw { ptr, i64 }, ptr %[[TMP10]], i32 0, i32 0
+// LINUX-AMD64-NEXT:   %[[TMP29:[0-9]+]] = load ptr, ptr %[[TMP28]], align 8
+// LINUX-AMD64-NEXT:   %[[TMP30:[0-9]+]] = getelementptr inbounds nuw { ptr, i64 }, ptr %[[TMP10]], i32 0, i32 1
+// LINUX-AMD64-NEXT:   %[[TMP31:[0-9]+]] = load i64, ptr %[[TMP30]], align 8
+// LINUX-AMD64-NEXT:   store %"github.com/xgo-dev/llgo/runtime/internal/runtime.String" %[[TMP27]], ptr %[[TMP9]], align 8
+// LINUX-AMD64-NEXT:   %[[TMP32:[0-9]+]] = getelementptr inbounds nuw { ptr, i64 }, ptr %[[TMP9]], i32 0, i32 0
+// LINUX-AMD64-NEXT:   %[[TMP33:[0-9]+]] = load ptr, ptr %[[TMP32]], align 8
+// LINUX-AMD64-NEXT:   %[[TMP34:[0-9]+]] = getelementptr inbounds nuw { ptr, i64 }, ptr %[[TMP9]], i32 0, i32 1
+// LINUX-AMD64-NEXT:   %[[TMP35:[0-9]+]] = load i64, ptr %[[TMP34]], align 8
+// LINUX-AMD64-NEXT:   %[[TMP36:[0-9]+]] = call { ptr, i64 } @"github.com/xgo-dev/llgo/runtime/internal/runtime.StringCat"(ptr %[[TMP29]], i64 %[[TMP31]], ptr %[[TMP33]], i64 %[[TMP35]])
+// LINUX-AMD64-NEXT:   store { ptr, i64 } %[[TMP36]], ptr %[[TMP8]], align 8
+// LINUX-AMD64-NEXT:   %[[TMP37:[0-9]+]] = load %"github.com/xgo-dev/llgo/runtime/internal/runtime.String", ptr %[[TMP8]], align 8
+// LINUX-AMD64-NEXT:   store %"github.com/xgo-dev/llgo/runtime/internal/runtime.String" %[[TMP37]], ptr %[[TMP3]], align 8
+// LINUX-AMD64-NEXT:   %[[TMP38:[0-9]+]] = load { ptr, i64 }, ptr %[[TMP3]], align 8
+// LINUX-AMD64-NEXT:   ret { ptr, i64 } %[[TMP38]]
+// LINUX-AMD64-NEXT: }
+// LINUX-AMD64-LABEL: define { ptr, i64 } @main.label2(
+// LINUX-AMD64-SAME: ptr %[[TMP0:[0-9]+]], i64 %[[TMP1:[0-9]+]], i64 %[[TMP2:[0-9]+]], i64 %[[TMP3:[0-9]+]]){{.*}} {
+// LINUX-AMD64-NEXT: _llgo_[[BB0:[0-9]+]]:
+// LINUX-AMD64-NEXT:   %[[TMP4:[0-9]+]] = alloca %"github.com/xgo-dev/llgo/runtime/internal/runtime.String", align 8
+// LINUX-AMD64-NEXT:   %[[TMP5:[0-9]+]] = alloca { ptr, i64 }, align 8
+// LINUX-AMD64-NEXT:   %[[TMP6:[0-9]+]] = getelementptr inbounds nuw { ptr, i64 }, ptr %[[TMP5]], i32 0, i32 0
+// LINUX-AMD64-NEXT:   store ptr %[[TMP0]], ptr %[[TMP6]], align 8
+// LINUX-AMD64-NEXT:   %[[TMP7:[0-9]+]] = getelementptr inbounds nuw { ptr, i64 }, ptr %[[TMP5]], i32 0, i32 1
+// LINUX-AMD64-NEXT:   store i64 %[[TMP1]], ptr %[[TMP7]], align 8
+// LINUX-AMD64-NEXT:   %[[TMP8:[0-9]+]] = load %"github.com/xgo-dev/llgo/runtime/internal/runtime.String", ptr %[[TMP5]], align 8
+// LINUX-AMD64-NEXT:   %[[TMP9:[0-9]+]] = alloca { ptr, i64 }, align 8
+// LINUX-AMD64-NEXT:   %[[TMP10:[0-9]+]] = alloca %"github.com/xgo-dev/llgo/runtime/internal/runtime.String", align 8
+// LINUX-AMD64-NEXT:   %[[TMP11:[0-9]+]] = alloca %"github.com/xgo-dev/llgo/runtime/internal/runtime.String", align 8
+// LINUX-AMD64-NEXT:   %[[TMP12:[0-9]+]] = alloca { ptr, i64 }, align 8
+// LINUX-AMD64-NEXT:   %[[TMP13:[0-9]+]] = alloca { ptr, i64 }, align 8
+// LINUX-AMD64-NEXT:   %[[TMP14:[0-9]+]] = alloca { ptr, i64 }, align 8
+// LINUX-AMD64-NEXT:   %[[TMP15:[0-9]+]] = alloca { ptr, i64 }, align 8
+// LINUX-AMD64-NEXT:   %[[TMP16:[0-9]+]] = alloca %"github.com/xgo-dev/llgo/runtime/internal/runtime.String", align 8
+// LINUX-AMD64-NEXT:   %[[TMP17:[0-9]+]] = alloca %"github.com/xgo-dev/llgo/runtime/internal/runtime.String", align 8
+// LINUX-AMD64-NEXT:   %[[TMP18:[0-9]+]] = alloca [32 x i8], align 1
+// LINUX-AMD64-NEXT:   %[[TMP19:[0-9]+]] = alloca [3 x %"github.com/xgo-dev/llgo/runtime/internal/runtime.String"], align 8
+// LINUX-AMD64-NEXT:   %[[TMP20:[0-9]+]] = alloca [32 x i8], align 1
+// LINUX-AMD64-NEXT:   store %"github.com/xgo-dev/llgo/runtime/internal/runtime.String" %[[TMP8]], ptr %[[TMP5]], align 8
+// LINUX-AMD64-NEXT:   %[[TMP21:[0-9]+]] = getelementptr inbounds nuw { ptr, i64 }, ptr %[[TMP5]], i32 0, i32 0
+// LINUX-AMD64-NEXT:   %[[TMP22:[0-9]+]] = load ptr, ptr %[[TMP21]], align 8
+// LINUX-AMD64-NEXT:   %[[TMP23:[0-9]+]] = getelementptr inbounds nuw { ptr, i64 }, ptr %[[TMP5]], i32 0, i32 1
+// LINUX-AMD64-NEXT:   %[[TMP24:[0-9]+]] = load i64, ptr %[[TMP23]], align 8
+// LINUX-AMD64-NEXT:   store %"github.com/xgo-dev/llgo/runtime/internal/runtime.String" { ptr @[[GLOB8]], i64 1 }, ptr %[[TMP16]], align 8
+// LINUX-AMD64-NEXT:   %[[TMP25:[0-9]+]] = getelementptr inbounds nuw { ptr, i64 }, ptr %[[TMP16]], i32 0, i32 0
+// LINUX-AMD64-NEXT:   %[[TMP26:[0-9]+]] = load ptr, ptr %[[TMP25]], align 8
+// LINUX-AMD64-NEXT:   %[[TMP27:[0-9]+]] = getelementptr inbounds nuw { ptr, i64 }, ptr %[[TMP16]], i32 0, i32 1
+// LINUX-AMD64-NEXT:   %[[TMP28:[0-9]+]] = load i64, ptr %[[TMP27]], align 8
+// LINUX-AMD64-NEXT:   %[[TMP29:[0-9]+]] = call { ptr, i64 } @"github.com/xgo-dev/llgo/runtime/internal/runtime.StringCatBuffer"(ptr %[[TMP22]], i64 %[[TMP24]], ptr %[[TMP26]], i64 %[[TMP28]], ptr %[[TMP20]])
+// LINUX-AMD64-NEXT:   store { ptr, i64 } %[[TMP29]], ptr %[[TMP15]], align 8
+// LINUX-AMD64-NEXT:   %[[TMP30:[0-9]+]] = load %"github.com/xgo-dev/llgo/runtime/internal/runtime.String", ptr %[[TMP15]], align 8
+// LINUX-AMD64-NEXT:   %[[TMP31:[0-9]+]] = call { ptr, i64 } @main.digit(i64 %[[TMP2]])
+// LINUX-AMD64-NEXT:   store { ptr, i64 } %[[TMP31]], ptr %[[TMP14]], align 8
+// LINUX-AMD64-NEXT:   %[[TMP32:[0-9]+]] = load %"github.com/xgo-dev/llgo/runtime/internal/runtime.String", ptr %[[TMP14]], align 8
+// LINUX-AMD64-NEXT:   %[[TMP33:[0-9]+]] = getelementptr %"github.com/xgo-dev/llgo/runtime/internal/runtime.String", ptr %[[TMP19]], i64 0
+// LINUX-AMD64-NEXT:   store %"github.com/xgo-dev/llgo/runtime/internal/runtime.String" %[[TMP30]], ptr %[[TMP33]], align 8
+// LINUX-AMD64-NEXT:   %[[TMP34:[0-9]+]] = getelementptr %"github.com/xgo-dev/llgo/runtime/internal/runtime.String", ptr %[[TMP19]], i64 1
+// LINUX-AMD64-NEXT:   store %"github.com/xgo-dev/llgo/runtime/internal/runtime.String" %[[TMP32]], ptr %[[TMP34]], align 8
+// LINUX-AMD64-NEXT:   %[[TMP35:[0-9]+]] = getelementptr %"github.com/xgo-dev/llgo/runtime/internal/runtime.String", ptr %[[TMP19]], i64 2
+// LINUX-AMD64-NEXT:   store %"github.com/xgo-dev/llgo/runtime/internal/runtime.String" { ptr @[[GLOB8]], i64 1 }, ptr %[[TMP35]], align 8
+// LINUX-AMD64-NEXT:   %[[TMP36:[0-9]+]] = call { ptr, i64 } @"github.com/xgo-dev/llgo/runtime/internal/runtime.StringConcat"(ptr %[[TMP19]], i64 3, ptr %[[TMP18]])
+// LINUX-AMD64-NEXT:   store { ptr, i64 } %[[TMP36]], ptr %[[TMP13]], align 8
+// LINUX-AMD64-NEXT:   %[[TMP37:[0-9]+]] = load %"github.com/xgo-dev/llgo/runtime/internal/runtime.String", ptr %[[TMP13]], align 8
+// LINUX-AMD64-NEXT:   %[[TMP38:[0-9]+]] = call { ptr, i64 } @main.digit(i64 %[[TMP3]])
+// LINUX-AMD64-NEXT:   store { ptr, i64 } %[[TMP38]], ptr %[[TMP12]], align 8
+// LINUX-AMD64-NEXT:   %[[TMP39:[0-9]+]] = load %"github.com/xgo-dev/llgo/runtime/internal/runtime.String", ptr %[[TMP12]], align 8
+// LINUX-AMD64-NEXT:   store %"github.com/xgo-dev/llgo/runtime/internal/runtime.String" %[[TMP37]], ptr %[[TMP11]], align 8
+// LINUX-AMD64-NEXT:   %[[TMP40:[0-9]+]] = getelementptr inbounds nuw { ptr, i64 }, ptr %[[TMP11]], i32 0, i32 0
+// LINUX-AMD64-NEXT:   %[[TMP41:[0-9]+]] = load ptr, ptr %[[TMP40]], align 8
+// LINUX-AMD64-NEXT:   %[[TMP42:[0-9]+]] = getelementptr inbounds nuw { ptr, i64 }, ptr %[[TMP11]], i32 0, i32 1
+// LINUX-AMD64-NEXT:   %[[TMP43:[0-9]+]] = load i64, ptr %[[TMP42]], align 8
+// LINUX-AMD64-NEXT:   store %"github.com/xgo-dev/llgo/runtime/internal/runtime.String" %[[TMP39]], ptr %[[TMP10]], align 8
+// LINUX-AMD64-NEXT:   %[[TMP44:[0-9]+]] = getelementptr inbounds nuw { ptr, i64 }, ptr %[[TMP10]], i32 0, i32 0
+// LINUX-AMD64-NEXT:   %[[TMP45:[0-9]+]] = load ptr, ptr %[[TMP44]], align 8
+// LINUX-AMD64-NEXT:   %[[TMP46:[0-9]+]] = getelementptr inbounds nuw { ptr, i64 }, ptr %[[TMP10]], i32 0, i32 1
+// LINUX-AMD64-NEXT:   %[[TMP47:[0-9]+]] = load i64, ptr %[[TMP46]], align 8
+// LINUX-AMD64-NEXT:   %[[TMP48:[0-9]+]] = call { ptr, i64 } @"github.com/xgo-dev/llgo/runtime/internal/runtime.StringCat"(ptr %[[TMP41]], i64 %[[TMP43]], ptr %[[TMP45]], i64 %[[TMP47]])
+// LINUX-AMD64-NEXT:   store { ptr, i64 } %[[TMP48]], ptr %[[TMP9]], align 8
+// LINUX-AMD64-NEXT:   %[[TMP49:[0-9]+]] = load %"github.com/xgo-dev/llgo/runtime/internal/runtime.String", ptr %[[TMP9]], align 8
+// LINUX-AMD64-NEXT:   store %"github.com/xgo-dev/llgo/runtime/internal/runtime.String" %[[TMP49]], ptr %[[TMP4]], align 8
+// LINUX-AMD64-NEXT:   %[[TMP50:[0-9]+]] = load { ptr, i64 }, ptr %[[TMP4]], align 8
+// LINUX-AMD64-NEXT:   ret { ptr, i64 } %[[TMP50]]
+// LINUX-AMD64-NEXT: }
+// LINUX-AMD64-LABEL: define { ptr, i64 } @main.label3(
+// LINUX-AMD64-SAME: ptr %[[TMP0:[0-9]+]], i64 %[[TMP1:[0-9]+]], i64 %[[TMP2:[0-9]+]], i64 %[[TMP3:[0-9]+]], i64 %[[TMP4:[0-9]+]]){{.*}} {
+// LINUX-AMD64-NEXT: _llgo_[[BB0:[0-9]+]]:
+// LINUX-AMD64-NEXT:   %[[TMP5:[0-9]+]] = alloca %"github.com/xgo-dev/llgo/runtime/internal/runtime.String", align 8
+// LINUX-AMD64-NEXT:   %[[TMP6:[0-9]+]] = alloca { ptr, i64 }, align 8
+// LINUX-AMD64-NEXT:   %[[TMP7:[0-9]+]] = getelementptr inbounds nuw { ptr, i64 }, ptr %[[TMP6]], i32 0, i32 0
+// LINUX-AMD64-NEXT:   store ptr %[[TMP0]], ptr %[[TMP7]], align 8
+// LINUX-AMD64-NEXT:   %[[TMP8:[0-9]+]] = getelementptr inbounds nuw { ptr, i64 }, ptr %[[TMP6]], i32 0, i32 1
+// LINUX-AMD64-NEXT:   store i64 %[[TMP1]], ptr %[[TMP8]], align 8
+// LINUX-AMD64-NEXT:   %[[TMP9:[0-9]+]] = load %"github.com/xgo-dev/llgo/runtime/internal/runtime.String", ptr %[[TMP6]], align 8
+// LINUX-AMD64-NEXT:   %[[TMP10:[0-9]+]] = alloca { ptr, i64 }, align 8
+// LINUX-AMD64-NEXT:   %[[TMP11:[0-9]+]] = alloca %"github.com/xgo-dev/llgo/runtime/internal/runtime.String", align 8
+// LINUX-AMD64-NEXT:   %[[TMP12:[0-9]+]] = alloca %"github.com/xgo-dev/llgo/runtime/internal/runtime.String", align 8
+// LINUX-AMD64-NEXT:   %[[TMP13:[0-9]+]] = alloca { ptr, i64 }, align 8
+// LINUX-AMD64-NEXT:   %[[TMP14:[0-9]+]] = alloca { ptr, i64 }, align 8
+// LINUX-AMD64-NEXT:   %[[TMP15:[0-9]+]] = alloca { ptr, i64 }, align 8
+// LINUX-AMD64-NEXT:   %[[TMP16:[0-9]+]] = alloca { ptr, i64 }, align 8
+// LINUX-AMD64-NEXT:   %[[TMP17:[0-9]+]] = alloca { ptr, i64 }, align 8
+// LINUX-AMD64-NEXT:   %[[TMP18:[0-9]+]] = alloca { ptr, i64 }, align 8
+// LINUX-AMD64-NEXT:   %[[TMP19:[0-9]+]] = alloca %"github.com/xgo-dev/llgo/runtime/internal/runtime.String", align 8
+// LINUX-AMD64-NEXT:   %[[TMP20:[0-9]+]] = alloca %"github.com/xgo-dev/llgo/runtime/internal/runtime.String", align 8
+// LINUX-AMD64-NEXT:   %[[TMP21:[0-9]+]] = alloca [32 x i8], align 1
+// LINUX-AMD64-NEXT:   %[[TMP22:[0-9]+]] = alloca [3 x %"github.com/xgo-dev/llgo/runtime/internal/runtime.String"], align 8
+// LINUX-AMD64-NEXT:   %[[TMP23:[0-9]+]] = alloca [32 x i8], align 1
+// LINUX-AMD64-NEXT:   %[[TMP24:[0-9]+]] = alloca [3 x %"github.com/xgo-dev/llgo/runtime/internal/runtime.String"], align 8
+// LINUX-AMD64-NEXT:   %[[TMP25:[0-9]+]] = alloca [32 x i8], align 1
+// LINUX-AMD64-NEXT:   store %"github.com/xgo-dev/llgo/runtime/internal/runtime.String" %[[TMP9]], ptr %[[TMP6]], align 8
+// LINUX-AMD64-NEXT:   %[[TMP26:[0-9]+]] = getelementptr inbounds nuw { ptr, i64 }, ptr %[[TMP6]], i32 0, i32 0
+// LINUX-AMD64-NEXT:   %[[TMP27:[0-9]+]] = load ptr, ptr %[[TMP26]], align 8
+// LINUX-AMD64-NEXT:   %[[TMP28:[0-9]+]] = getelementptr inbounds nuw { ptr, i64 }, ptr %[[TMP6]], i32 0, i32 1
+// LINUX-AMD64-NEXT:   %[[TMP29:[0-9]+]] = load i64, ptr %[[TMP28]], align 8
+// LINUX-AMD64-NEXT:   store %"github.com/xgo-dev/llgo/runtime/internal/runtime.String" { ptr @[[GLOB8]], i64 1 }, ptr %[[TMP19]], align 8
+// LINUX-AMD64-NEXT:   %[[TMP30:[0-9]+]] = getelementptr inbounds nuw { ptr, i64 }, ptr %[[TMP19]], i32 0, i32 0
+// LINUX-AMD64-NEXT:   %[[TMP31:[0-9]+]] = load ptr, ptr %[[TMP30]], align 8
+// LINUX-AMD64-NEXT:   %[[TMP32:[0-9]+]] = getelementptr inbounds nuw { ptr, i64 }, ptr %[[TMP19]], i32 0, i32 1
+// LINUX-AMD64-NEXT:   %[[TMP33:[0-9]+]] = load i64, ptr %[[TMP32]], align 8
+// LINUX-AMD64-NEXT:   %[[TMP34:[0-9]+]] = call { ptr, i64 } @"github.com/xgo-dev/llgo/runtime/internal/runtime.StringCatBuffer"(ptr %[[TMP27]], i64 %[[TMP29]], ptr %[[TMP31]], i64 %[[TMP33]], ptr %[[TMP25]])
+// LINUX-AMD64-NEXT:   store { ptr, i64 } %[[TMP34]], ptr %[[TMP18]], align 8
+// LINUX-AMD64-NEXT:   %[[TMP35:[0-9]+]] = load %"github.com/xgo-dev/llgo/runtime/internal/runtime.String", ptr %[[TMP18]], align 8
+// LINUX-AMD64-NEXT:   %[[TMP36:[0-9]+]] = call { ptr, i64 } @main.digit(i64 %[[TMP2]])
+// LINUX-AMD64-NEXT:   store { ptr, i64 } %[[TMP36]], ptr %[[TMP17]], align 8
+// LINUX-AMD64-NEXT:   %[[TMP37:[0-9]+]] = load %"github.com/xgo-dev/llgo/runtime/internal/runtime.String", ptr %[[TMP17]], align 8
+// LINUX-AMD64-NEXT:   %[[TMP38:[0-9]+]] = getelementptr %"github.com/xgo-dev/llgo/runtime/internal/runtime.String", ptr %[[TMP24]], i64 0
+// LINUX-AMD64-NEXT:   store %"github.com/xgo-dev/llgo/runtime/internal/runtime.String" %[[TMP35]], ptr %[[TMP38]], align 8
+// LINUX-AMD64-NEXT:   %[[TMP39:[0-9]+]] = getelementptr %"github.com/xgo-dev/llgo/runtime/internal/runtime.String", ptr %[[TMP24]], i64 1
+// LINUX-AMD64-NEXT:   store %"github.com/xgo-dev/llgo/runtime/internal/runtime.String" %[[TMP37]], ptr %[[TMP39]], align 8
+// LINUX-AMD64-NEXT:   %[[TMP40:[0-9]+]] = getelementptr %"github.com/xgo-dev/llgo/runtime/internal/runtime.String", ptr %[[TMP24]], i64 2
+// LINUX-AMD64-NEXT:   store %"github.com/xgo-dev/llgo/runtime/internal/runtime.String" { ptr @[[GLOB8]], i64 1 }, ptr %[[TMP40]], align 8
+// LINUX-AMD64-NEXT:   %[[TMP41:[0-9]+]] = call { ptr, i64 } @"github.com/xgo-dev/llgo/runtime/internal/runtime.StringConcat"(ptr %[[TMP24]], i64 3, ptr %[[TMP23]])
+// LINUX-AMD64-NEXT:   store { ptr, i64 } %[[TMP41]], ptr %[[TMP16]], align 8
+// LINUX-AMD64-NEXT:   %[[TMP42:[0-9]+]] = load %"github.com/xgo-dev/llgo/runtime/internal/runtime.String", ptr %[[TMP16]], align 8
+// LINUX-AMD64-NEXT:   %[[TMP43:[0-9]+]] = call { ptr, i64 } @main.digit(i64 %[[TMP3]])
+// LINUX-AMD64-NEXT:   store { ptr, i64 } %[[TMP43]], ptr %[[TMP15]], align 8
+// LINUX-AMD64-NEXT:   %[[TMP44:[0-9]+]] = load %"github.com/xgo-dev/llgo/runtime/internal/runtime.String", ptr %[[TMP15]], align 8
+// LINUX-AMD64-NEXT:   %[[TMP45:[0-9]+]] = getelementptr %"github.com/xgo-dev/llgo/runtime/internal/runtime.String", ptr %[[TMP22]], i64 0
+// LINUX-AMD64-NEXT:   store %"github.com/xgo-dev/llgo/runtime/internal/runtime.String" %[[TMP42]], ptr %[[TMP45]], align 8
+// LINUX-AMD64-NEXT:   %[[TMP46:[0-9]+]] = getelementptr %"github.com/xgo-dev/llgo/runtime/internal/runtime.String", ptr %[[TMP22]], i64 1
+// LINUX-AMD64-NEXT:   store %"github.com/xgo-dev/llgo/runtime/internal/runtime.String" %[[TMP44]], ptr %[[TMP46]], align 8
+// LINUX-AMD64-NEXT:   %[[TMP47:[0-9]+]] = getelementptr %"github.com/xgo-dev/llgo/runtime/internal/runtime.String", ptr %[[TMP22]], i64 2
+// LINUX-AMD64-NEXT:   store %"github.com/xgo-dev/llgo/runtime/internal/runtime.String" { ptr @[[GLOB8]], i64 1 }, ptr %[[TMP47]], align 8
+// LINUX-AMD64-NEXT:   %[[TMP48:[0-9]+]] = call { ptr, i64 } @"github.com/xgo-dev/llgo/runtime/internal/runtime.StringConcat"(ptr %[[TMP22]], i64 3, ptr %[[TMP21]])
+// LINUX-AMD64-NEXT:   store { ptr, i64 } %[[TMP48]], ptr %[[TMP14]], align 8
+// LINUX-AMD64-NEXT:   %[[TMP49:[0-9]+]] = load %"github.com/xgo-dev/llgo/runtime/internal/runtime.String", ptr %[[TMP14]], align 8
+// LINUX-AMD64-NEXT:   %[[TMP50:[0-9]+]] = call { ptr, i64 } @main.digit(i64 %[[TMP4]])
+// LINUX-AMD64-NEXT:   store { ptr, i64 } %[[TMP50]], ptr %[[TMP13]], align 8
+// LINUX-AMD64-NEXT:   %[[TMP51:[0-9]+]] = load %"github.com/xgo-dev/llgo/runtime/internal/runtime.String", ptr %[[TMP13]], align 8
+// LINUX-AMD64-NEXT:   store %"github.com/xgo-dev/llgo/runtime/internal/runtime.String" %[[TMP49]], ptr %[[TMP12]], align 8
+// LINUX-AMD64-NEXT:   %[[TMP52:[0-9]+]] = getelementptr inbounds nuw { ptr, i64 }, ptr %[[TMP12]], i32 0, i32 0
+// LINUX-AMD64-NEXT:   %[[TMP53:[0-9]+]] = load ptr, ptr %[[TMP52]], align 8
+// LINUX-AMD64-NEXT:   %[[TMP54:[0-9]+]] = getelementptr inbounds nuw { ptr, i64 }, ptr %[[TMP12]], i32 0, i32 1
+// LINUX-AMD64-NEXT:   %[[TMP55:[0-9]+]] = load i64, ptr %[[TMP54]], align 8
+// LINUX-AMD64-NEXT:   store %"github.com/xgo-dev/llgo/runtime/internal/runtime.String" %[[TMP51]], ptr %[[TMP11]], align 8
+// LINUX-AMD64-NEXT:   %[[TMP56:[0-9]+]] = getelementptr inbounds nuw { ptr, i64 }, ptr %[[TMP11]], i32 0, i32 0
+// LINUX-AMD64-NEXT:   %[[TMP57:[0-9]+]] = load ptr, ptr %[[TMP56]], align 8
+// LINUX-AMD64-NEXT:   %[[TMP58:[0-9]+]] = getelementptr inbounds nuw { ptr, i64 }, ptr %[[TMP11]], i32 0, i32 1
+// LINUX-AMD64-NEXT:   %[[TMP59:[0-9]+]] = load i64, ptr %[[TMP58]], align 8
+// LINUX-AMD64-NEXT:   %[[TMP60:[0-9]+]] = call { ptr, i64 } @"github.com/xgo-dev/llgo/runtime/internal/runtime.StringCat"(ptr %[[TMP53]], i64 %[[TMP55]], ptr %[[TMP57]], i64 %[[TMP59]])
+// LINUX-AMD64-NEXT:   store { ptr, i64 } %[[TMP60]], ptr %[[TMP10]], align 8
+// LINUX-AMD64-NEXT:   %[[TMP61:[0-9]+]] = load %"github.com/xgo-dev/llgo/runtime/internal/runtime.String", ptr %[[TMP10]], align 8
+// LINUX-AMD64-NEXT:   store %"github.com/xgo-dev/llgo/runtime/internal/runtime.String" %[[TMP61]], ptr %[[TMP5]], align 8
+// LINUX-AMD64-NEXT:   %[[TMP62:[0-9]+]] = load { ptr, i64 }, ptr %[[TMP5]], align 8
+// LINUX-AMD64-NEXT:   ret { ptr, i64 } %[[TMP62]]
+// LINUX-AMD64-NEXT: }
