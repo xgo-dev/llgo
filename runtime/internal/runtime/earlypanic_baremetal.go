@@ -306,7 +306,13 @@ func earlyPanicReport(arg any) {
 	}
 	earlyScanChain(ep, earlyStackHiFor(gp))
 	earlyDumpParkedGs(gp)
+	// Park instead of returning into the fatal path: the exit sequence
+	// churns the panicking goroutine's stack, destroying the very tear
+	// evidence a JTAG attach would want. Everything above stays pristine.
 	earlyReporting = false
+	earlyPuts("\n[panic-park] state frozen for JTAG attach\n")
+	for {
+	}
 }
 
 // captureRecord mirrors struct llgo_early_fault_capture in
