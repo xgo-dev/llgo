@@ -532,8 +532,9 @@ func queueSendInner(h uintptr, item uintptr, tickMs uint32, front bool) bool {
 				q.items = append(q.items, buf)
 			}
 			qsAppends++
-			close(q.wake)
-			q.wake = make(chan struct{})
+			// No wake channel swap: every waiter polls (the close-and-
+			// replace broadcast allocated a channel per message on the
+			// blob-task fibers).
 			q.mu.Unlock()
 			return true
 		}
@@ -627,8 +628,6 @@ func queueRecv(h uintptr, item uintptr, tickMs uint32) bool {
 			// Broadcast a free slot: close wakes every blocked sender, each
 			// re-checks capacity on its own next pass, so none are lost when
 			// multiple senders queue up.
-			close(q.wake)
-			q.wake = make(chan struct{})
 			q.mu.Unlock()
 			// A nil or short buffer would send cMemmove (ROM memmove) to a
 			// NULL source with the caller's stack as destination - the
@@ -723,8 +722,8 @@ func egSetBits(h uintptr, bits uint32) uint32 {
 	}
 	eg.mu.Lock()
 	eg.bits |= bits
-	close(eg.wake)
-	eg.wake = make(chan struct{})
+	// waiters poll (no channel broadcast - it allocated per set on the
+	// blob-task fibers)
 	eg.mu.Unlock()
 	return eg.bits
 }
