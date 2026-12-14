@@ -3,7 +3,8 @@
 // Bluedroid BTDM stack (no NimBLE, no FreeRTOS, no ESP-IDF project).
 //
 // Build:
-//   llgo build -target esp32s31-flash -goroutine-stack-size 8192 -obin -o app.bin .
+//
+//	llgo build -target esp32s31-flash -goroutine-stack-size 8192 -obin -o app.bin .
 package main
 
 import (

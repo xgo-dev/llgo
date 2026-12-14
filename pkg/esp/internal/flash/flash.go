@@ -3,9 +3,31 @@
 package flash
 
 import (
-	"encoding/binary"
 	"errors"
 )
+
+// le16/le32/le64 and the put* family are local little-endian shims. The
+// stdlib encoding/binary package is deliberately not imported here: it drags
+// reflect (and reflect drags ~86 KiB of unicode case tables) into every
+// bare-metal image that mounts the store - see esperr's dependency note.
+func le16(b []byte) uint16 { return uint16(b[0]) | uint16(b[1])<<8 }
+func le32(b []byte) uint32 {
+	return uint32(b[0]) | uint32(b[1])<<8 | uint32(b[2])<<16 | uint32(b[3])<<24
+}
+func le64(b []byte) uint64 {
+	return uint64(le32(b)) | uint64(le32(b[4:]))<<32
+}
+func putLe16(b []byte, v uint16) { b[0] = byte(v); b[1] = byte(v >> 8) }
+func putLe32(b []byte, v uint32) {
+	b[0] = byte(v)
+	b[1] = byte(v >> 8)
+	b[2] = byte(v >> 16)
+	b[3] = byte(v >> 24)
+}
+func putLe64(b []byte, v uint64) {
+	putLe32(b, uint32(v))
+	putLe32(b[4:], uint32(v>>32))
+}
 
 const (
 	// SectorSize is the standard SPI NOR erase sector size (4 KiB).
@@ -70,14 +92,14 @@ func FindPartition(dev Device, ptype, subtype uint8, label string) (Partition, b
 		}
 		pt := entry[2]
 		st := entry[3]
-		pOff := binary.LittleEndian.Uint32(entry[4:8])
-		pSize := binary.LittleEndian.Uint32(entry[8:12])
+		pOff := le32(entry[4:8])
+		pSize := le32(entry[8:12])
 		lblEnd := 12
 		for lblEnd < 28 && entry[lblEnd] != 0 {
 			lblEnd++
 		}
 		lbl := string(entry[12:lblEnd])
-		flags := binary.LittleEndian.Uint32(entry[28:32])
+		flags := le32(entry[28:32])
 
 		if pt != ptype {
 			continue

@@ -7,8 +7,23 @@
 # the application keeps the SRAM below the ROM stack top for its writable
 # data, heap and stack.
 
-SRAM_START_ADDRESS = 0x2F000000;
-SRAM_LEN = 0x2F07CFB0 - 0x2F000000;
+# Two SRAM ranges are reserved for the on-chip modem and are never ours;
+# both edges are pinned against the IDF master linker scripts, not guessed:
+#  - the bottom 0x14700 bytes: the IDF .dram0.bt.data/.bss segments for the
+#    BT controller blob occupy exactly [0x2F000000, 0x2F014700); the SPP
+#    reference image loads its app .data at 0x2F014700 (ld.dram.sections
+#    pins those sections to the start of DRAM),
+#  - the top 64KiB (0x2F070000-0x2F080000): the ROM keeps fixed RAM slots
+#    there - every entry in our rom.*.ld files lives between 0x2f07fc3c
+#    (phy_param_rom) and 0x2f080000 (coexist_funcs 0x2f07ff9c, syscall
+#    table 0x2f07ffc8, ets_ops_table_ptr 0x2f07fff4) - plus ROM
+#    .data/.bss from 0x2f07cfb0 (SOC_ROM_STACK_START) and the 2nd-stage
+#    bootloader's loader/stack working region below that; our data placed
+#    inside this window trampled the blob's ISR chain.
+# The application keeps a 1 KiB guard on both edges of the remaining
+# window so stray alignment growth cannot reach either reserve.
+SRAM_START_ADDRESS = 0x2F015100; /* 0x2F014700 + 1 KiB */
+SRAM_LEN = 0x5AB00; /* through 0x2F06FC00 = 0x2F070000 - 1 KiB */
 FLASH_BASE_ADDRESS = 0x40000000;
 FLASH_LEN = 0x400000; /* 4 MiB flash image */
 

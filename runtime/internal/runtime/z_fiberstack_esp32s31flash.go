@@ -18,8 +18,14 @@ import (
 // predictable allocation class off the collector heap entirely.
 //
 // The pool lives in .bss next to the OSAL blob arena (which holds the blobs'
-// own allocations), so the GC window keeps only the Go-object share.
-var s31FiberPool [144 * 1024]byte
+// own allocations), so the GC window keeps only the Go-object share. The
+// size is capped by the SRAM window left between the BT modem's bottom
+// reserve and the ROM's top reserve (targets/esp32s31-flash.memory.ld):
+// 144 KiB pushed the DRAM totals past that window, so 112 KiB (a double
+// slot plus 12 single slots, matching the dozen-plus radio fibers) is the
+// largest pool that still leaves the collector a usable SRAM share; slots
+// that run out fall back to the collector heap.
+var s31FiberPool [112 * 1024]byte
 
 // Slot layout is derived from goroutineStackSize at init, so one array
 // serves every -goroutine-stack-size build: one double-size slot hosts the

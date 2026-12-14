@@ -135,6 +135,19 @@ static bool s_osal_intr_ready;
 volatile uint32_t llgo_osal_isr_nest;
 uint32_t llgo_osal_isr_nest_get(void) { return llgo_osal_isr_nest; }
 
+/* Drop one ISR-nest level on the NULL-call resume path. The naked trap
+ * entry increments llgo_osal_isr_nest around every registered handler body
+ * (llgo_osal_trap_dispatch); when that body faults on a NULL callback, the
+ * resume path mret-straight out of the nested trap and the dispatch C frame
+ * never returns - without this the nest stays elevated forever and every
+ * IS_ISR() branch in the OSAL takes the zero-timeout path (blob tasks then
+ * poll their queues hot and starve the scheduler). */
+void llgo_osal_isr_nest_leave(void) {
+    if (llgo_osal_isr_nest != 0u) {
+        llgo_osal_isr_nest--;
+    }
+}
+
 /* Trap counters for the stall forensics: total interrupt-trap entries, the
  * most recent mcause, and a small ring of the last 8 causes. Pure counters,
  * no printing (trap-safe). */
@@ -597,6 +610,7 @@ __attribute__((naked, aligned(64), section(".iram1.osal_isr"))) void llgo_osal_t
         "   bnez a5, 2f\n"
         "   mv a0, sp\n"
         "   call llgo_osal_nullcall_report\n"
+        "   call llgo_osal_isr_nest_leave\n"
         /* Resume at the interrupted ra: the NULL call is skipped and the
          * caller continues past it with a0=0 (a status callback reporting
          * failure is harmless; hanging takes the whole radio down). The

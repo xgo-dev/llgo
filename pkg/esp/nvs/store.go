@@ -1,11 +1,33 @@
 package nvs
 
 import (
-	"encoding/binary"
 	"sync"
 
 	"github.com/xgo-dev/llgo/pkg/esp/internal/flash"
 )
+
+// le16/le32/le64 and the put* family are local little-endian shims. The
+// stdlib encoding/binary package is deliberately not imported here: it drags
+// reflect (and reflect drags ~86 KiB of unicode case tables) into every
+// bare-metal image that mounts the store - see esperr's dependency note.
+func le16(b []byte) uint16 { return uint16(b[0]) | uint16(b[1])<<8 }
+func le32(b []byte) uint32 {
+	return uint32(b[0]) | uint32(b[1])<<8 | uint32(b[2])<<16 | uint32(b[3])<<24
+}
+func le64(b []byte) uint64 {
+	return uint64(le32(b)) | uint64(le32(b[4:]))<<32
+}
+func putLe16(b []byte, v uint16) { b[0] = byte(v); b[1] = byte(v >> 8) }
+func putLe32(b []byte, v uint32) {
+	b[0] = byte(v)
+	b[1] = byte(v >> 8)
+	b[2] = byte(v >> 16)
+	b[3] = byte(v >> 24)
+}
+func putLe64(b []byte, v uint64) {
+	putLe32(b, uint32(v))
+	putLe32(b[4:], uint32(v>>32))
+}
 
 // ESP-IDF NVS v2 on-disk format constants (matches nvs_constants.h / nvs.h).
 const (
@@ -136,17 +158,17 @@ func parseEntry(raw []byte) nvsEntry {
 	e.datatype = raw[1]
 	e.span = raw[2]
 	e.chunkIndex = raw[3]
-	e.crc32 = binary.LittleEndian.Uint32(raw[4:8])
+	e.crc32 = le32(raw[4:8])
 	e.key = decodeKey(raw[8:24])
 	return e
 }
 
 func (e *nvsEntry) varLen() (uint16, uint32) {
-	return binary.LittleEndian.Uint16(e.raw[24:26]), binary.LittleEndian.Uint32(e.raw[28:32])
+	return le16(e.raw[24:26]), le32(e.raw[28:32])
 }
 
 func (e *nvsEntry) blobIdx() (dataSize uint32, chunkCount uint8, chunkStart uint8) {
-	return binary.LittleEndian.Uint32(e.raw[24:28]), e.raw[28], e.raw[29]
+	return le32(e.raw[24:28]), e.raw[28], e.raw[29]
 }
 
 func (e *nvsEntry) validHeader(idx int) bool {
@@ -299,7 +321,7 @@ func (s *store) mountLocked() int32 {
 		if err := s.dev.Read(pm.baseOffset, hdr[:]); err != nil {
 			return espFail
 		}
-		state := binary.LittleEndian.Uint32(hdr[0:4])
+		state := le32(hdr[0:4])
 		if state == pageStateUninit {
 			// Verify the page is truly erased.
 			clean := true
@@ -326,7 +348,7 @@ func (s *store) mountLocked() int32 {
 			continue
 		}
 
-		wantCRC := binary.LittleEndian.Uint32(hdr[28:32])
+		wantCRC := le32(hdr[28:32])
 		if pageHeaderCRC32(hdr[:]) != wantCRC {
 			pm.state = pageStateCorrupt
 			continue
@@ -340,7 +362,7 @@ func (s *store) mountLocked() int32 {
 			continue
 		}
 		pm.state = state
-		pm.seqNo = binary.LittleEndian.Uint32(hdr[4:8])
+		pm.seqNo = le32(hdr[4:8])
 		pm.version = ver
 		if pm.seqNo >= s.nextSeq {
 			s.nextSeq = pm.seqNo + 1
@@ -597,10 +619,10 @@ func (s *store) activatePageLocked(pageIdx int) int32 {
 	}
 	seq := s.nextSeq
 	s.nextSeq++
-	binary.LittleEndian.PutUint32(hdr[0:4], pageStateActive)
-	binary.LittleEndian.PutUint32(hdr[4:8], seq)
+	putLe32(hdr[0:4], pageStateActive)
+	putLe32(hdr[4:8], seq)
 	hdr[8] = nvsVersionV2
-	binary.LittleEndian.PutUint32(hdr[28:32], pageHeaderCRC32(hdr[:]))
+	putLe32(hdr[28:32], pageHeaderCRC32(hdr[:]))
 	if err := s.dev.Write(pm.baseOffset+headerOff, hdr[:]); err != nil {
 		return espFail
 	}
@@ -618,7 +640,7 @@ func (s *store) activatePageLocked(pageIdx int) int32 {
 
 func (s *store) setPageStateLocked(pm *pageMeta, newState uint32) int32 {
 	var b [4]byte
-	binary.LittleEndian.PutUint32(b[:], newState)
+	putLe32(b[:], newState)
 	if err := s.dev.Write(pm.baseOffset+headerOff, b[:]); err != nil {
 		return espFail
 	}
@@ -864,14 +886,14 @@ func (s *store) writeEntryLocked(nsIdx, datatype, chunkIdx uint8, key string, da
 	hdr[3] = chunkIdx
 	encodeKey(hdr[8:24], key)
 	if datatype == itemTypeStr || datatype == itemTypeBlobData || datatype == itemTypeBlobV1 {
-		binary.LittleEndian.PutUint16(hdr[24:26], uint16(len(payload)))
+		putLe16(hdr[24:26], uint16(len(payload)))
 		hdr[26] = 0xFF
 		hdr[27] = 0xFF
-		binary.LittleEndian.PutUint32(hdr[28:32], nvsCRC32(0xFFFFFFFF, payload))
+		putLe32(hdr[28:32], nvsCRC32(0xFFFFFFFF, payload))
 	} else {
 		copy(hdr[24:32], data8)
 	}
-	binary.LittleEndian.PutUint32(hdr[4:8], entryCRC32(hdr[:]))
+	putLe32(hdr[4:8], entryCRC32(hdr[:]))
 	pm := &s.pages[s.activeIdx]
 	idx := pm.firstFree
 	if rc := s.appendRawEntryToActiveLocked(hdr[:], padded, span); rc != espOK {
@@ -984,11 +1006,11 @@ func (s *store) writePrimitiveFlashLocked(nsIdx, datatype uint8, key string, v u
 	case itemTypeU8, itemTypeI8:
 		data8[0] = byte(v)
 	case itemTypeU16, itemTypeI16:
-		binary.LittleEndian.PutUint16(data8[0:2], uint16(v))
+		putLe16(data8[0:2], uint16(v))
 	case itemTypeU32, itemTypeI32:
-		binary.LittleEndian.PutUint32(data8[0:4], uint32(v))
+		putLe32(data8[0:4], uint32(v))
 	case itemTypeU64, itemTypeI64:
-		binary.LittleEndian.PutUint64(data8[0:8], v)
+		putLe64(data8[0:8], v)
 	}
 	newPM, newIdx, rc := s.writeEntryLocked(nsIdx, datatype, chunkAny, key, data8[:], nil)
 	if rc != espOK {
@@ -1090,7 +1112,7 @@ func (s *store) writeBlobFlashLocked(nsIdx uint8, key string, data []byte) int32
 	for i := range idxData {
 		idxData[i] = 0xFF
 	}
-	binary.LittleEndian.PutUint32(idxData[0:4], uint32(len(data)))
+	putLe32(idxData[0:4], uint32(len(data)))
 	idxData[4] = chunkCount
 	idxData[5] = newVer
 	idxPM, idxSlot, rc := s.writeEntryLocked(nsIdx, itemTypeBlobIdx, chunkAny, key, idxData[:], nil)
@@ -1259,11 +1281,11 @@ func (s *store) getPrim(h uintptr, key string, datatype uint8) (uint64, int32) {
 	case itemTypeU8, itemTypeI8:
 		return uint64(e.raw[24]), espOK
 	case itemTypeU16, itemTypeI16:
-		return uint64(binary.LittleEndian.Uint16(e.raw[24:26])), espOK
+		return uint64(le16(e.raw[24:26])), espOK
 	case itemTypeU32, itemTypeI32:
-		return uint64(binary.LittleEndian.Uint32(e.raw[24:28])), espOK
+		return uint64(le32(e.raw[24:28])), espOK
 	case itemTypeU64, itemTypeI64:
-		return binary.LittleEndian.Uint64(e.raw[24:32]), espOK
+		return le64(e.raw[24:32]), espOK
 	}
 	return 0, espErrNVSNotFound
 }
