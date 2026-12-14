@@ -430,7 +430,31 @@ __attribute__((used)) void llgo_osal_exc_report_full(uintptr_t sp) {
             b[i++] = '\n';
             write(1, b, (size_t)i);
         }
+    }    /* Interrupted-context stack dump: the register frame mapping is not
+     * trustworthy for cause-3 (semihosting exit) traps, but the interrupted
+     * stack always holds the real call chain. sp points at the trap frame
+     * pushed on the interrupted stack; dump 96 words around it. */
+    {
+        extern void llgo_early_write(const char *s, uint32_t n);
+        char b[32];
+        static const char hd[] = "STK sp=";
+        uint32_t i = 0;
+        for (; hd[i]; i++) b[i] = hd[i];
+        for (int d = 7; d >= 0; d--) b[i++] = "0123456789abcdef"[(sp >> (4 * d)) & 0xf];
+        b[i++] = '\n';
+        write(1, b, i);
+        for (int w = -4; w < 92; w++) {
+            uint32_t addr = (uint32_t)sp + (uint32_t)(w * 4);
+            uint32_t v = *(volatile uint32_t *)addr;
+            b[0] = 'W'; b[1] = ' ';
+            for (int d = 7; d >= 0; d--) b[2 + (7 - d)] = "0123456789abcdef"[(addr >> (4 * d)) & 0xf];
+            b[10] = ' ';
+            for (int d = 7; d >= 0; d--) b[11 + (7 - d)] = "0123456789abcdef"[(v >> (4 * d)) & 0xf];
+            b[19] = '\n';
+            write(1, b, 20);
+        }
     }
+
     for (;;) {
     }
 }
@@ -559,6 +583,31 @@ __attribute__((naked, aligned(64), section(".iram1.osal_isr"))) void llgo_osal_t
         "   bnez a5, 2f\n"
         "   mv a0, sp\n"
         "   call llgo_osal_nullcall_report\n"
+        /* Resume at the interrupted ra: the NULL call is skipped and the
+         * caller continues past it with a0=0 (a status callback reporting
+         * failure is harmless; hanging takes the whole radio down). The
+         * frame at 0(sp) is the interrupted context - the NULL target never
+         * executed a prologue, so sp still belongs to the caller. */
+        "   lw t0, 0(sp)\n"
+        "   csrw mepc, t0\n"
+        "   li a0, 0\n"
+        "   lw ra, 0(sp)\n"
+        "   lw a1, 8(sp)\n"
+        "   lw a2, 12(sp)\n"
+        "   lw a3, 16(sp)\n"
+        "   lw a4, 20(sp)\n"
+        "   lw a5, 24(sp)\n"
+        "   lw a6, 28(sp)\n"
+        "   lw a7, 32(sp)\n"
+        "   lw t0, 36(sp)\n"
+        "   lw t1, 40(sp)\n"
+        "   lw t2, 44(sp)\n"
+        "   lw t3, 48(sp)\n"
+        "   lw t4, 52(sp)\n"
+        "   lw t5, 56(sp)\n"
+        "   lw t6, 60(sp)\n"
+        "   addi sp, sp, 64\n"
+        "   mret\n"
         "1: j 1b\n"
         "2: mv a0, sp\n"
         "   call llgo_osal_exc_report_full\n"
