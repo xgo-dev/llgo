@@ -64,11 +64,7 @@ FLASH_IRAM static int32_t iram_write_aligned(uint32_t addr, const uint32_t *src,
     if (rc == 0) {
         rc = ROM_SPIFLASH_WRITE(addr, src, len);
     }
-    /* No ROM_CACHE_INV_ALL here: the driver only ever touches data sectors
-     * (NVS records, PHY calibration), never the XIP image, so there is no
-     * instruction window to invalidate - and the blanket invalidation was
-     * observed to leave the ROM's SRAM data page (ets ops table region)
-     * unreadable, faulting the next blob ets_printf path. */
+    ROM_CACHE_INV_ALL(CACHE_MAP_IC0_DC);
     ROM_CACHE_RESUME_DCACHE(d_al);
     ROM_CACHE_RESUME_ICACHE0(i_al);
     flash_irq_restore(irq);
@@ -89,7 +85,7 @@ FLASH_IRAM static int32_t iram_erase_sector(uint32_t sector) {
     if (rc == 0) {
         rc = ROM_SPIFLASH_ERASE_SECTOR(sector);
     }
-    /* see the note in iram_write_aligned: data-sector ops only */
+    ROM_CACHE_INV_ALL(CACHE_MAP_IC0_DC);
     ROM_CACHE_RESUME_DCACHE(d_al);
     ROM_CACHE_RESUME_ICACHE0(i_al);
     flash_irq_restore(irq);

@@ -18,13 +18,41 @@ import (
 // collector scans the GC heap, not the platform heap.
 const LLGoPackage = "link: --wrap=malloc --wrap=realloc --wrap=calloc --wrap=free"
 
+// C-allocator hooks. Targets whose C blobs keep pointers inside hardware DMA
+// descriptors and fixed RAM slots the collector cannot scan (BT/WiFi firmware)
+// divert the wrapped malloc family onto a static SRAM allocator by installing
+// C function pointers through llgo_gc_set_alloc_hooks. A nil pointer = the
+// plain GC allocator. The hooked paths dispatch through the raw pointers (a
+// func value on this runtime is a single code pointer, so the pointer-to-func
+// reinterpretation is exact).
+var (
+	cMallocPtr  unsafe.Pointer
+	cCallocPtr  unsafe.Pointer
+	cReallocPtr unsafe.Pointer
+	cFreePtr    unsafe.Pointer
+)
+
+//export llgo_gc_set_alloc_hooks
+func llgo_gc_set_alloc_hooks(mallocFn, callocFn, reallocFn, freeFn unsafe.Pointer) {
+	cMallocPtr = mallocFn
+	cCallocPtr = callocFn
+	cReallocPtr = reallocFn
+	cFreePtr = freeFn
+}
+
 //export __wrap_malloc
 func __wrap_malloc(size uintptr) unsafe.Pointer {
+	if cMallocPtr != nil {
+		return (*(*func(uintptr) unsafe.Pointer)(unsafe.Pointer(&cMallocPtr)))(size)
+	}
 	return Alloc(size)
 }
 
 //export __wrap_calloc
 func __wrap_calloc(nmemb, size uintptr) unsafe.Pointer {
+	if cCallocPtr != nil {
+		return (*(*func(uintptr, uintptr) unsafe.Pointer)(unsafe.Pointer(&cCallocPtr)))(nmemb, size)
+	}
 	totalSize := nmemb * size
 	// Check for multiplication overflow
 	if nmemb != 0 && totalSize/nmemb != size {
@@ -35,12 +63,33 @@ func __wrap_calloc(nmemb, size uintptr) unsafe.Pointer {
 
 //export __wrap_realloc
 func __wrap_realloc(ptr unsafe.Pointer, size uintptr) unsafe.Pointer {
+	if cReallocPtr != nil {
+		return (*(*func(unsafe.Pointer, uintptr) unsafe.Pointer)(unsafe.Pointer(&cReallocPtr)))(ptr, size)
+	}
 	return Realloc(ptr, size)
 }
 
 //export __wrap_free
 func __wrap_free(ptr unsafe.Pointer) {
+	if cFreePtr != nil {
+		(*(*func(unsafe.Pointer))(unsafe.Pointer(&cFreePtr)))(ptr)
+		return
+	}
 	Free(ptr)
+}
+
+// Unhooked collector entry points. Hooked free/realloc shims call these for
+// pointers that were allocated before the hooks went live (or that came from
+// another allocator) - calling the hooked symbols from there would recurse.
+//
+//export llgo_gc_free_unhooked
+func llgo_gc_free_unhooked(ptr unsafe.Pointer) {
+	Free(ptr)
+}
+
+//export llgo_gc_realloc_unhooked
+func llgo_gc_realloc_unhooked(ptr unsafe.Pointer, size uintptr) unsafe.Pointer {
+	return Realloc(ptr, size)
 }
 
 //go:linkname _heapStart C._heapStart

@@ -11,3 +11,10 @@ const LLGoFiles = "-Os -DESP_PLATFORM=1 " +
 	"-include string.h -include stdlib.h -include esp_misc_shims.h -include esp_compiler.h " +
 	"-Wno-macro-redefined -Wno-unused-function -Wno-unused-variable -Wno-deprecated-declarations: " +
 	"_wrap/bt_glue_bluedroid.c"
+
+// The BT blobs keep allocation results inside DMA descriptors and fixed RAM
+// slots the collector cannot scan, and the radio hardware reads descriptor
+// chains directly - so blob-era C allocations must stay in the static SRAM
+// arena (see osi_osal.c's blob allocator bridge), never in the GC heap (it
+// spills into PSRAM, which the baseband cannot reach). The C glue installs
+// the collector allocator hooks at startup (llgo_osal_install_alloc_hooks).

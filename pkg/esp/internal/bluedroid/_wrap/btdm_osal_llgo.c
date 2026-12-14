@@ -522,10 +522,14 @@ int wr_btdm_osal_intr_free(btdm_osal_intr_handle_t intr_handle) {
  * malloc / free (multi-link build: mmgmt_block_* not needed)
  * ------------------------------------------------------------------------ */
 
+/* Arena-backed: blob buffers must stay SRAM (DMA-reachable, GC-invisible) -
+ * see osi_osal.c's blob allocator bridge. */
+extern void *llgo_osal_malloc(size_t size);
+
 void *wr_btdm_osal_malloc(uint32_t size, btdm_osal_malloc_flag_t flags) {
-    (void)flags; /* no SPIRAM in this build; every cap maps to the SRAM heap */
+    (void)flags; /* no SPIRAM in this build; every cap maps to the arena */
     btdm_stat_malloc_total++;
-    void *p = malloc(size);
+    void *p = llgo_osal_malloc(size);
     if (!p && size > 0) {
         btdm_stat_malloc_fail++;
         llgo_bt_ets_printf("btdm: malloc FAIL size=%u total=%u\n", size, btdm_stat_malloc_total);

@@ -365,10 +365,13 @@ void llgo_osal_boot_install(void) {
     write(1, ok, sizeof(ok) - 1);
 }
 
+void llgo_osal_install_alloc_hooks(void);
+
 /* Run from crt0's __libc_init_array (the same hook the device file uses for
  * its WDT/trap setup) - before main and before Go package inits, i.e. before
  * anything can reach a ROM newlib entry. */
 __attribute__((constructor)) static void osal_boot_early(void) {
+    llgo_osal_install_alloc_hooks();
     static const char hi[] = "osal: constructor\n";
     write(1, hi, sizeof(hi) - 1);
     llgo_osal_boot_install();
@@ -784,6 +787,56 @@ static void *osal_arena_realloc(void *ptr, size_t size) {
     return np;
 }
 
+/* ---- blob allocator bridge (GC malloc-hook targets) ----
+ *
+ * The tinygogc --wrap=malloc family routes every C allocation to the GC
+ * heap. When that heap spills into PSRAM, blob-owned buffers (DMA
+ * descriptors, buflink chains) become unreachable by the radio hardware and
+ * every descriptor word reads back as garbage. The BT package installs the
+ * hooks below at init, so blob-era C allocations land in the static SRAM
+ * arena instead: DMA-reachable and invisible to the collector.
+ * Foreign (non-arena) pointers - allocated before the hooks went live - are
+ * released back to the collector through the unhooked entry points. */
+static int osal_in_arena(const void *p) {
+    return (const uint8_t *)p >= s_osal_arena &&
+           (const uint8_t *)p < s_osal_arena + OSAL_ARENA_SIZE;
+}
+
+void *llgo_osal_blob_malloc(size_t size) {
+    return osal_arena_malloc(size);
+}
+
+void *llgo_osal_blob_calloc(size_t n, size_t size) {
+    return osal_arena_calloc(n, size);
+}
+
+void *llgo_osal_blob_realloc(void *ptr, size_t size) {
+    if (ptr != NULL && !osal_in_arena(ptr)) {
+        extern void *llgo_gc_realloc_unhooked(void *ptr, size_t size);
+        return llgo_gc_realloc_unhooked(ptr, size);
+    }
+    return osal_arena_realloc(ptr, size);
+}
+
+void llgo_osal_blob_free(void *ptr) {
+    if (ptr != NULL && !osal_in_arena(ptr)) {
+        extern void llgo_gc_free_unhooked(void *ptr);
+        llgo_gc_free_unhooked(ptr);
+        return;
+    }
+    osal_arena_free(ptr);
+}
+
+/* Install the collector allocator hooks (tinygogc's --wrap=malloc family).
+ * Runs from the early-init constructor below, before any blob allocation. */
+void llgo_osal_install_alloc_hooks(void) {
+    void llgo_gc_set_alloc_hooks(void *m, void *c, void *r, void *f);
+    llgo_gc_set_alloc_hooks((void *)llgo_osal_blob_malloc,
+                            (void *)llgo_osal_blob_calloc,
+                            (void *)llgo_osal_blob_realloc,
+                            (void *)llgo_osal_blob_free);
+}
+
 void *llgo_osal_malloc(size_t size) {
     void *p = osal_arena_malloc(size);
     llgo_osal_alloc_count++;
@@ -1193,38 +1246,13 @@ void llgo_osal_phy_enable(void) {
 
     phy_init_param_set(1);
     if (!s_phy_calibrated) {
-        /* Calibration persistence: the record lives raw in the phy partition
-         * (0xf000, one 4 KiB sector), written after a full calibration and
-         * reused as partial calibration on later boots - the IDF rhythm.
-         * Every record embeds the board MAC, which the validity check
-         * compares against efuse, so a stale/foreign record is rejected.
-         * The previous build dropped the record, and the per-boot full-cal
-         * variance showed up as the radio answering inquiry on some boots
-         * and staying silent on others. */
+        /* No NVS (P1 stubs): no stored calibration data -> full calibration,
+         * exactly IDF's first-boot path. The cal record is dropped instead of
+         * persisted; every boot recalibrates. */
         esp_phy_calibration_data_t *cal = osal_arena_calloc(1, sizeof(esp_phy_calibration_data_t));
         if (cal != 0) {
-#ifndef LLGO_PHY_CAL_READ_DISABLED
-            extern int llgo_phy_cal_flash_read(uint32_t off, uint8_t *dst, int len);
-#endif
-            extern int llgo_phy_cal_flash_write(uint32_t off, const uint8_t *src, int len);
-            int have = 0;
-            uint8_t mac[6] = {0};
-            llgo_osal_read_mac(mac, 0);
-#ifndef LLGO_PHY_CAL_READ_DISABLED
-            if (llgo_phy_cal_flash_read(0xf000u, (uint8_t *)cal, sizeof(*cal)) == 0 &&
-                memcmp(cal->mac, mac, 6) == 0) {
-                have = 1;
-            }
-#endif
-            if (!have) {
-                llgo_osal_read_mac(cal->mac, 0);
-                (void)register_chipv7_phy(&phy_init_data, cal, PHY_RF_CAL_FULL);
-#ifndef LLGO_PHY_CAL_WRITE_DISABLED
-                llgo_phy_cal_flash_write(0xf000u, (const uint8_t *)cal, sizeof(*cal));
-#endif
-            } else {
-                (void)register_chipv7_phy(&phy_init_data, cal, PHY_RF_CAL_PARTIAL);
-            }
+            llgo_osal_read_mac(cal->mac, 0);
+            (void)register_chipv7_phy(&phy_init_data, cal, PHY_RF_CAL_FULL);
             extern void phy_version_print(void);
             phy_version_print();
             osal_arena_free(cal);
@@ -1246,7 +1274,13 @@ void llgo_osal_phy_enable(void) {
     phy_wifi_enable_set(1);
     extern void phy_param_track_tot(bool en_wifi, bool en_ble_154);
     phy_param_track_tot(true, false);
-    set_bb_wdg(true, false, 0x18, 0xaa, false, false, false);
+    /* BB watchdog diagnostic run: IDF arms it (busy_chk 0x18/0xaa) to catch
+     * RX/TX panics under coex, and its radio never sits idle enough to fill
+     * the counter. The baremetal radio idles hard, the decay-to-wedge shape
+     * (radio alive for the first ~12s, then scans go quiet, firmware frozen
+     * by ~23s) tracks a counter filling to 0x18, so this build runs with the
+     * watchdog cleared until the page-scan path is proven. */
+    set_bb_wdg(false, false, 0, 0, false, false, true);
 }
 
 void llgo_osal_phy_disable(void) {
