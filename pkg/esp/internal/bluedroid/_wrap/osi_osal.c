@@ -335,6 +335,10 @@ static void *llgo_osal_rom_slot_miss(void) {
     return 0;
 }
 
+static void *osal_arena_sbrk_r(struct _reent *reent, ptrdiff_t incr);
+void __wrap__free_r(struct _reent *reent, void *ptr);
+void *__wrap__realloc_r(struct _reent *reent, void *ptr, size_t size);
+
 void llgo_osal_boot_install(void) {
     static const char ok[] = "osal: syscall table installed\n";
     for (unsigned i = 0; i < 42; i++) {
@@ -348,11 +352,16 @@ void llgo_osal_boot_install(void) {
      * text. */
     s_rom_syscall_table[0] = (void *)osal_global_getreent; /* 0x00 */
     s_rom_syscall_table[1] = (void *)osal_counted_malloc_r; /* malloc  0x04 */
-    s_rom_syscall_table[2] = (void *)_free_r;      /* _free_r         0x08 */
-    s_rom_syscall_table[3] = (void *)_realloc_r;   /* _realloc_r      0x0c */
+    /* The device-libc archive members that used to provide strong
+     * _free_r/_realloc_r are not linked into the BT build, so these names
+     * resolve to the ROM stubs themselves - pointing the slots at them made
+     * every reentrant free/realloc recurse until the stack died in a ROM
+     * ebreak. Route them onto the blob arena instead. */
+    s_rom_syscall_table[2] = (void *)__wrap__free_r;    /* _free_r    0x08 */
+    s_rom_syscall_table[3] = (void *)__wrap__realloc_r; /* _realloc_r 0x0c */
     s_rom_syscall_table[5] = (void *)abort;        /* abort           0x14 */
     s_rom_syscall_table[14] = (void *)_fstat_r;    /* _fstat_r        0x38 */
-    s_rom_syscall_table[15] = (void *)_sbrk_r;     /* _sbrk_r         0x3c */
+    s_rom_syscall_table[15] = (void *)osal_arena_sbrk_r;   /* _sbrk_r    0x3c */
     s_rom_syscall_table[29] = (void *)osal_lock_noop; /* acquire_recursive 0x74 */
     s_rom_syscall_table[33] = (void *)osal_lock_noop; /* release_recursive 0x84 */
     s_rom_syscall_table[37] = (void *)__sinit;     /* __sinit         0x94 */
@@ -825,6 +834,47 @@ void llgo_osal_blob_free(void *ptr) {
         return;
     }
     osal_arena_free(ptr);
+}
+
+/* Strong reentrant newlib entry points. The blob's GOT carries BOTH the
+ * plain malloc/free symbols (wrapped onto the arena by the GC allocator
+ * hooks) and direct _malloc_r/_free_r calls (newlib internals and some blob
+ * objects). With the C allocations diverted to the arena, a direct
+ * _free_r receiving an arena pointer walks the nano-malloc free list into
+ * foreign memory and trips its freelist asserts (observed: assert
+ * "cmpl_callback" -> abort -> the semihosting ebreak ~9s in). The bt
+ * package adds --wrap=_malloc_r/--wrap=_free_r/--wrap=_realloc_r/
+ * --wrap=_calloc_r to the link so every reentrant reference resolves to
+ * these arena-backed shims; the nano heap never wakes up. The reent
+ * argument is ignored: every context shares the one arena. */
+void *__wrap__malloc_r(struct _reent *reent, size_t size) {
+    (void)reent;
+    return osal_arena_malloc(size);
+}
+
+void *__wrap__calloc_r(struct _reent *reent, size_t n, size_t size) {
+    (void)reent;
+    return osal_arena_calloc(n, size);
+}
+
+void __wrap__free_r(struct _reent *reent, void *ptr) {
+    (void)reent;
+    llgo_osal_blob_free(ptr);
+}
+
+void *__wrap__realloc_r(struct _reent *reent, void *ptr, size_t size) {
+    (void)reent;
+    return llgo_osal_blob_realloc(ptr, size);
+}
+
+static void osal_arena_free_r(void *reent, void *ptr) {
+    _free_r(reent, ptr);
+}
+
+static void *osal_arena_sbrk_r(struct _reent *reent, ptrdiff_t incr) {
+    (void)reent;
+    (void)incr;
+    return (void *)-1; /* no linear heap behind the ROM stubs */
 }
 
 /* Install the collector allocator hooks (tinygogc's --wrap=malloc family).
