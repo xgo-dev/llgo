@@ -296,12 +296,14 @@ static void modem_domain_on(void) {
     *modem_conf = v;
     printf("[psram] modem_conf now=0x%08x (bit5 xtal must be 1)\n", *modem_conf);
 
-    /* ICG bitmaps: cover all four PMU states so nothing gates the domain in
-     * HP_ACTIVE. SYSCON power_st (+0xc): fe[15:12] bt[19:16] wifi[23:20]
-     * modem_peri[27:24] modem_apb[31:28]; LPCON power_st (+0x20):
-     * coex[23:20] i2c_mst[27:24]. */
-    REG32(MSYSCON_CLK_CONF_POWER_ST) = (REG32(MSYSCON_CLK_CONF_POWER_ST) & 0x00000fffu) | 0xfffff000u;
-    REG32(MLPCON_CLK_CONF_POWER_ST) = (REG32(MLPCON_CLK_CONF_POWER_ST) & 0xff00ffffu) | 0x0f0f0000u;
+    /* ICG bitmaps: this bring-up only needs the analog I2C master alive in
+     * every PMU state for the MPLL access below. The MODEM_SYSCON power_st
+     * stomp this used to do (all-F on every modem domain) ran AFTER the BT
+     * bring-up had programmed the working IDF maps (bt/fe/modem domains at
+     * 0x4/0x6) and silently reverted them - the BT radio never actually ran
+     * with those maps. The analog I2C master lives in MODEM_LPCON
+     * i2c_mst[27:24]; leave every other domain bitmap untouched. */
+    REG32(MLPCON_CLK_CONF_POWER_ST) = (REG32(MLPCON_CLK_CONF_POWER_ST) & 0xffc0ffffu) | 0x00f00000u;
 
     /* Analog I2C master: route to the 160 MHz source and force its clocks. */
     REG32(MSYSCON_CLK_CONF) |= CLK_I2C_MST_SEL_160M;

@@ -1175,14 +1175,21 @@ void llgo_osal_phy_enable(void) {
 
     /* Ensure all PHY / FE / WiFiBB / I2C_MST / LP_TIMER clocks and ICG bitmaps
      * are ungated before ROM register_chipv7_phy() touches modem registers
-     * (mirrors IDF PHY_CLOCK_DEPS + PHY_CALIBRATION_CLOCK_DEPS). */
-    OSAL_REG32(0x20109C00u + 0x04u) |= 0x3E001001u; /* MODEM_SYSCON_CLK_CONF: pwdet_sar | i2c_mst_160m | modem_sec */
-    OSAL_REG32(0x20109C00u + 0x08u) |= 0x700000FFu; /* MODEM_SYSCON_CLK_CONF_FORCE_ON */
-    OSAL_REG32(0x20109C00u + 0x0cu) = 0xFFFFFF00u;  /* MODEM_SYSCON_CLK_CONF_POWER_ST: all ICG=0xF */
+     * (mirrors IDF PHY_CLOCK_DEPS + PHY_CALIBRATION_CLOCK_DEPS). The ICG
+     * maps and force-on bits below are the WORKING-IDF reference state read
+     * back off this board (artifacts/master-idf-spp.raw REGDUMP): the IDF
+     * stack drives the radio with no FORCE_ON bits at all - the BB manages
+     * its own gating through the per-domain ICG maps (bt/fe=0x4, other
+     * modem domains=0x6) - while the previous all-F state here overrode
+     * those maps after the BT bring-up had programmed them. The BT radio
+     * must see exactly the reference state, not a stronger one. */
+    OSAL_REG32(0x20109C00u + 0x04u) |= 0x3E001000u; /* MODEM_SYSCON_CLK_CONF: i2c_mst_160m | modem_sec (pwdet left off, like IDF) */
+    OSAL_REG32(0x20109C00u + 0x08u) |= 0x700000FFu; /* FORCE_ON during calibration: the PHY_CLOCK_DEPS window IDF itself uses */
+    OSAL_REG32(0x20109C00u + 0x0cu) |= 0xFFFFFF00u; /* all ICG=0xF during calibration (PHY_CALIBRATION_CLOCK_DEPS) */
     OSAL_REG32(0x20109C00u + 0x14u) |= 0x003FFFFFu; /* MODEM_SYSCON_CLK_CONF1: WIFI/FE/BT/ADC/DAC */
     OSAL_REG32(0x2010F000u + 0x18u) |= 0x0000000Fu; /* MODEM_LPCON_CLK_CONF: WIFIPWR|COEX|I2C_MST|LP_TIMER */
-    OSAL_REG32(0x2010F000u + 0x1cu) |= 0x0000001Fu; /* MODEM_LPCON_CLK_CONF_FORCE_ON */
-    OSAL_REG32(0x2010F000u + 0x20u) = 0xFFFF0000u;  /* MODEM_LPCON_CLK_CONF_POWER_ST: all ICG=0xF */
+    OSAL_REG32(0x2010F000u + 0x1cu) |= 0x0000001Fu; /* MODEM_LPCON_CLK_CONF_FORCE_ON (calibration window) */
+    OSAL_REG32(0x2010F000u + 0x20u) |= 0xFFFF0000u; /* all LP ICG=0xF (calibration window) */
 
     phy_init_param_set(1);
     if (!s_phy_calibrated) {
@@ -1201,6 +1208,16 @@ void llgo_osal_phy_enable(void) {
     } else {
         phy_wakeup_init();
     }
+    /* Steady-state modem clock shape = the working-IDF reference state
+     * (master-idf-spp.raw REGDUMP, taken after its own calibration window):
+     * no FORCE_ON bits anywhere - the BB manages its own gating through the
+     * per-domain ICG maps (bt/fe=0x4, other modem domains=0x6) - so the
+     * radio runs under the same clock discipline as the reference. The
+     * calibration window above needed the force-ons; runtime must not. */
+    OSAL_REG32(0x20109C00u + 0x08u) = 0x00000000u;  /* MODEM_SYSCON CLK_CONF_FORCE_ON: none */
+    OSAL_REG32(0x20109C00u + 0x0cu) = 0x64646400u;  /* MODEM_SYSCON CLK_CONF_POWER_ST: IDF ICG maps */
+    OSAL_REG32(0x2010F000u + 0x1cu) = 0x00000004u;  /* MODEM_LPCON CLK_CONF_FORCE_ON: I2C_MST only */
+    OSAL_REG32(0x2010F000u + 0x20u) = 0x66660000u;  /* MODEM_LPCON CLK_CONF_POWER_ST: IDF ICG maps */
     phy_wifi_enable_set(1);
     extern void phy_param_track_tot(bool en_wifi, bool en_ble_154);
     phy_param_track_tot(true, false);

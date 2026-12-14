@@ -126,18 +126,6 @@ extern void *g_orca_mempool_env;
 extern unsigned int r_orca_ems_get_allocated_num(unsigned char id);
 extern unsigned int r_orca_ems_get_pool_free_num(unsigned char id);
 extern void r_orca_ems_get_pool_info(unsigned char id, void *out);
-extern unsigned int tlsf_size(void);
-extern void tlsf_walk_pool(void *pool, bool (*walker)(void *, size_t, int, void *), void *user);
-
-static bool llgo_tlsf_blk_walker(void *ptr, size_t size, int used, void *user)
-{
-    int *n = (int *)user;
-    if (*n < 96) {
-        esp_rom_printf("[emsdiag] blk %p size=%u used=%d\n", ptr, (unsigned)size, used);
-    }
-    (*n)++;
-    return true;
-}
 
 void llgo_bt_assert_diag(unsigned int id, unsigned int p1, unsigned int p2)
 {
@@ -175,16 +163,14 @@ void llgo_bt_assert_diag(unsigned int id, unsigned int p1, unsigned int p2)
                            i, pa[0], pa[1], pa[2], pa[3], pb[0], pb[1], pb[2], pb[3]);
         }
     }
+    /* The tlsf block walk faults inside tlsf_walk_pool on this blob's heap
+     * (first walked block never prints), so it stays out of the dump: the
+     * pool table above is the payload, and a dead diagnostic must not take
+     * the firmware down after it has already reported. */
     void **env = (void **)g_orca_mempool_env;
-    if (env != NULL && env[0] != NULL) {
-        esp_rom_printf("[emsdiag] orca env=%p tlsf=%p mem=%p bytes=%u\n",
-                       (void *)env, env[0], env[2], (unsigned)(unsigned int)env[3]);
-        int n = 0;
-        tlsf_walk_pool((char *)env[2] + tlsf_size(), llgo_tlsf_blk_walker, &n);
-        esp_rom_printf("[emsdiag] blocks=%d\n", n);
-    } else {
-        esp_rom_printf("[emsdiag] orca env=%p tlsf not created\n", (void *)env);
-    }
+    esp_rom_printf("[emsdiag] orca env=%p tlsf=%p mem=%p bytes=%u\n",
+                   (void *)env, env ? env[0] : 0, env ? env[2] : 0,
+                   env ? (unsigned)(unsigned int)env[3] : 0u);
 }
 """
 
