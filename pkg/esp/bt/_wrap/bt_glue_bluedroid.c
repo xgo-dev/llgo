@@ -415,6 +415,7 @@ int32_t llgo_bt_init(void)
      * partition is never formatted here - erasing is an application
      * decision, not a stack bring-up's. */
     extern void llgo_bt_ets_printf(const char *fmt, ...);
+    extern void llgo_bt_stage_probe(int stage);
 #ifndef LLGO_NVS_SKIP
     err = nvs_flash_init();
 #endif
@@ -433,6 +434,7 @@ int32_t llgo_bt_init(void)
                            (unsigned)(orc < 0 ? (unsigned)-orc : (unsigned)orc), h);
     }
 #endif
+    llgo_bt_stage_probe(100); /* post-NVS: flash IO + cache windows survived */
     if (s_uninit_sem == NULL) {
         s_uninit_sem = xSemaphoreCreateBinaryStatic(&s_uninit_sem_buf);
     }

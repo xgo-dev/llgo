@@ -20,7 +20,18 @@ typedef int (*rom_cache_inv_all_fn)(uint32_t map);
 #define ROM_CACHE_SUSPEND_DCACHE    ((rom_cache_suspend_fn)0x2f8006b4u)
 #define ROM_CACHE_RESUME_DCACHE     ((rom_cache_resume_fn)0x2f8006b8u)
 #define ROM_CACHE_INV_ALL           ((rom_cache_inv_all_fn)0x2f8005f8u)
+#define ROM_CACHE_WRITEBACK_ALL     ((rom_cache_inv_all_fn)0x2f800600u)
 #define CACHE_MAP_IC0_DC            ((1u << 0) | (1u << 4))
+#define CACHE_MAP_L1_DCACHE         (1u << 4)
+
+/* The DCACHE covers the PSRAM chip with write-back semantics: an
+ * invalidate-all that does not run after a writeback discards dirty PSRAM
+ * lines and the PSRAM contents revert to stale data (measured on this
+ * board: Cache_Invalidate_All alone lost a freshly-written pattern, while
+ * writeback-then-invalidate preserved it). Suspend/resume alone preserves
+ * dirty lines, so reads never need the invalidate. Cache_WriteBack_All
+ * rejects any map outside the DCACHE bit (BIT4), so the writeback passes
+ * CACHE_MAP_L1_DCACHE only - measured rc=1 for the combined IC0|DC map. */
 
 #define FLASH_IRAM __attribute__((noinline, section(".iram1.flash")))
 
@@ -41,6 +52,7 @@ static inline void flash_irq_restore(uint32_t mstatus) {
 
 FLASH_IRAM static int32_t iram_read_aligned(uint32_t addr, uint32_t *dst, int32_t len) {
     uint32_t irq = flash_irq_save();
+    ROM_CACHE_WRITEBACK_ALL(CACHE_MAP_L1_DCACHE);
     uint32_t i_al = ROM_CACHE_SUSPEND_ICACHE0();
     uint32_t d_al = ROM_CACHE_SUSPEND_DCACHE();
     int rc = ROM_SPIFLASH_READ(addr, dst, len);
@@ -52,6 +64,7 @@ FLASH_IRAM static int32_t iram_read_aligned(uint32_t addr, uint32_t *dst, int32_
 
 FLASH_IRAM static int32_t iram_write_aligned(uint32_t addr, const uint32_t *src, int32_t len) {
     uint32_t irq = flash_irq_save();
+    ROM_CACHE_WRITEBACK_ALL(CACHE_MAP_L1_DCACHE);
     uint32_t i_al = ROM_CACHE_SUSPEND_ICACHE0();
     uint32_t d_al = ROM_CACHE_SUSPEND_DCACHE();
     int rc = 0;
@@ -73,6 +86,7 @@ FLASH_IRAM static int32_t iram_write_aligned(uint32_t addr, const uint32_t *src,
 
 FLASH_IRAM static int32_t iram_erase_sector(uint32_t sector) {
     uint32_t irq = flash_irq_save();
+    ROM_CACHE_WRITEBACK_ALL(CACHE_MAP_L1_DCACHE);
     uint32_t i_al = ROM_CACHE_SUSPEND_ICACHE0();
     uint32_t d_al = ROM_CACHE_SUSPEND_DCACHE();
     int rc = 0;

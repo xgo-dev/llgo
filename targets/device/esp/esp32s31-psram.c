@@ -646,3 +646,158 @@ uintptr_t llgo_psram_heap_end(void) {
     psram_init_once();
     return s_psram_end;
 }
+
+/* ------------------------------------------------------------ BT bring-up probe
+ * Locates which stage of the BT bring-up breaks PSRAM. The probe demo
+ * registers an 8 MiB GC block that provably lives in PSRAM, fills it with an
+ * address-keyed pattern, and every llgo_bt_stage_probe() call between the
+ * bring-up stages re-checks a sampled stride (escalating to a full scan on
+ * the first mismatch) plus diffs the MSPI/PMU/clock register set against the
+ * healthy baseline captured at registration. Idle until
+ * llgo_psram_probe_set arms it, so production firmware pays nothing.
+ */
+
+static uint32_t *s_probe_buf;
+static uint32_t s_probe_words;
+
+#define PROBE_NREGS 36
+/* Addresses live in .bss, written back from immediate operands at arm time:
+ * a rodata-resident table would make the baseline loop itself depend on the
+ * exact memory path under test (the first armed run died on a rodata load
+ * that returned zero). Names are 4-char tags, likewise immediate-built. */
+static uint32_t s_probe_addr[PROBE_NREGS];
+static uint32_t s_probe_base[PROBE_NREGS];
+
+static uint32_t probe_reg_addr(int r) {
+    switch (r) {
+    case 0: return 0x20587068u; /* psram_ctrl0 */
+    case 1: return 0x20587020u; /* hpcore1_ctrl0 */
+    case 2: return 0x20587040u; /* modem_ctrl0 */
+    case 3: return 0x20587174u; /* ana_pll_ctrl0 */
+    case 4: return 0x20587178u; /* ref500_ctrl0 */
+    case 5: return 0x20587180u; /* ref160_ctrl0 */
+    case 6: return 0x20587194u; /* ref50_ctrl0 */
+    case 7: return 0x20587198u; /* ref25_ctrl0 */
+    case 8: return 0x205871e0u; /* modem_conf */
+    case 9: return 0x20589000u; /* halive_clk_ctrl */
+    case 10: return 0x2070401cu; /* pmu_act_ck */
+    case 11: return 0x207040f4u; /* pmu_imm_ck1 */
+    case 12: return 0x207041e8u; /* pmu_psram_cfg */
+    case 13: return 0x20704218u; /* pmu_ext_ldo */
+    case 14: return 0x20701054u; /* lpaon_mspi_div */
+    case 15: return 0x2050200cu; /* m0_ctrl1 */
+    case 16: return 0x2050203cu; /* m0_fctrl */
+    case 17: return 0x20502040u; /* m0_sctrl */
+    case 18: return 0x20502044u; /* m0_sram_cmd */
+    case 19: return 0x20502048u; /* m0_drd */
+    case 20: return 0x2050204cu; /* m0_dwr */
+    case 21: return 0x20502050u; /* m0_sram_clk */
+    case 22: return 0x205020d8u; /* m0_ddr */
+    case 23: return 0x20502178u; /* m0_axi_addr */
+    case 24: return 0x20502180u; /* m0_timing_cali */
+    case 25: return 0x20502190u; /* m0_smem_cali */
+    case 26: return 0x205021a0u; /* m0_smem_ac */
+    case 27: return 0x20503014u; /* m1_clock */
+    case 28: return 0x20503034u; /* m1_misc */
+    case 29: return 0x20109c04u; /* msys_clk_conf */
+    case 30: return 0x20109c0cu; /* msys_pwst */
+    case 31: return 0x2010f018u; /* mlp_clk_conf */
+    case 32: return 0x2010f01cu; /* mlp_force_on */
+    case 33: return 0x2010f020u; /* mlp_pwst */
+    case 34: return 0x20109c08u; /* msys_force_on */
+    default: return 0x20109c00u; /* msys_id */
+    }
+}
+
+static uint32_t probe_pattern(uint32_t i) {
+    return i * 0x9E3779B1u ^ 0xA5A5A5A5u;
+}
+
+void llgo_psram_probe_set(uintptr_t buf, uint32_t words) {
+    if (s_probe_words != 0) {
+        return;
+    }
+    s_probe_buf = (uint32_t *)buf;
+    s_probe_words = words;
+    psram_log("[pv] arming\n");
+    for (int r = 0; r < PROBE_NREGS; r++) {
+        s_probe_addr[r] = probe_reg_addr(r);
+        s_probe_base[r] = REG32(s_probe_addr[r]);
+        if (r % 4 == 3) {
+            psram_log_u32("[pv] r", (uint32_t)r);
+            _write(1, "\n", 1);
+            for (volatile int d = 0; d < 20000; d++) {
+            }
+        }
+    }
+    psram_log("[pv] armed\n");
+}
+
+void llgo_psram_probe_fill(void) {
+    for (uint32_t i = 0; i < s_probe_words; i++) {
+        s_probe_buf[i] = probe_pattern(i);
+    }
+}
+
+/* Returns -1 when the sampled stride (or the whole buffer when full) still
+ * holds the pattern, else the first bad word index. */
+int32_t llgo_psram_probe_verify(int32_t stage, int32_t full) {
+    if (s_probe_words == 0) {
+        return -1;
+    }
+    uint32_t step = full ? 1 : 64;
+    for (uint32_t i = 0; i < s_probe_words; i += step) {
+        if (s_probe_buf[i] != probe_pattern(i)) {
+            uint32_t bad = s_probe_words;
+            for (uint32_t j = 0; j < s_probe_words; j++) {
+                if (s_probe_buf[j] != probe_pattern(j)) {
+                    bad = j;
+                    break;
+                }
+            }
+            if (bad == s_probe_words) {
+                psram_log("[pv] S");
+                psram_log_u32("", (uint32_t)stage);
+                psram_log(" marginal\n");
+                return -1;
+            }
+            psram_log("[pv] S");
+            psram_log_u32("", (uint32_t)stage);
+            psram_log(" BAD w");
+            psram_log_u32("=", bad);
+            psram_log_u32(" a=", (uint32_t)(uintptr_t)(s_probe_buf + bad));
+            psram_log_u32(" want=", probe_pattern(bad));
+            psram_log_u32(" got=", s_probe_buf[bad]);
+            _write(1, "\n", 1);
+            return (int32_t)bad;
+        }
+    }
+    psram_log("[pv] S");
+    psram_log_u32("", (uint32_t)stage);
+    psram_log(" ok\n");
+    return -1;
+}
+
+static void probe_regdump(int stage) {
+    for (int r = 0; r < PROBE_NREGS; r++) {
+        uint32_t now = REG32(s_probe_addr[r]);
+        if (now != s_probe_base[r]) {
+            psram_log_u32("[rd] r", (uint32_t)r);
+            psram_log_u32(" ", s_probe_addr[r]);
+            psram_log_u32(" ", s_probe_base[r]);
+            psram_log_u32(">", now);
+            _write(1, "\n", 1);
+            s_probe_base[r] = now;
+        }
+    }
+}
+
+/* Strong hook the BT bring-up sequence calls between its stages; idle (and
+ * free) whenever no probe buffer is armed. */
+void llgo_bt_stage_probe(int stage) {
+    if (s_probe_words == 0) {
+        return;
+    }
+    llgo_psram_probe_verify(stage, 0);
+    probe_regdump(stage);
+}

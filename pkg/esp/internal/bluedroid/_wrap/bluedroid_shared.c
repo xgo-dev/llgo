@@ -19,6 +19,7 @@
 
 extern void llgo_osal_intr_init(void);
 extern void llgo_bt_start_cpu1(void);
+extern void llgo_bt_stage_probe(int stage); /* BT bring-up PSRAM probe hook */
 extern coex_adapter_funcs_t g_coex_adapter_funcs;
 extern const uint32_t llgo_bluedroid_cfg_hash;
 
@@ -68,10 +69,12 @@ esp_err_t llgo_bluedroid_acquire(void) {
     volatile uint32_t cfg_hash = llgo_bluedroid_cfg_hash;
     (void)cfg_hash;
 
+    llgo_bt_stage_probe(0); /* acquire entry */
     if (!s_cpu1_started) {
         llgo_bt_start_cpu1();
         s_cpu1_started = 1;
     }
+    llgo_bt_stage_probe(1); /* cpu1 released */
 
     if (!s_coex_armed) {
         (void)esp_coex_adapter_register(&g_coex_adapter_funcs);
@@ -89,6 +92,7 @@ esp_err_t llgo_bluedroid_acquire(void) {
         }
         s_coex_armed = 1;
     }
+    llgo_bt_stage_probe(2); /* coex armed */
 
     esp_err_t err;
     esp_bt_controller_config_t cfg = BT_CONTROLLER_INIT_CONFIG_DEFAULT();
@@ -105,10 +109,12 @@ esp_err_t llgo_bluedroid_acquire(void) {
         return err;
     }
 
+    llgo_bt_stage_probe(3); /* controller_init done */
     if (!s_intr_inited) {
         llgo_osal_intr_init();
         s_intr_inited = 1;
     }
+    llgo_bt_stage_probe(4); /* intr matrix wired */
 
     err = esp_bt_controller_enable(ESP_BT_MODE_BTDM);
     if (err != ESP_OK && err != ESP_ERR_INVALID_STATE) {
@@ -118,6 +124,7 @@ esp_err_t llgo_bluedroid_acquire(void) {
         return err;
     }
 
+    llgo_bt_stage_probe(5); /* controller_enable(BTDM) done */
     err = esp_bluedroid_init();
     if (err != ESP_OK && err != ESP_ERR_INVALID_STATE) {
         printf("bluedroid: esp_bluedroid_init failed=%d\n", (int)err);
@@ -127,6 +134,7 @@ esp_err_t llgo_bluedroid_acquire(void) {
         return err;
     }
 
+    llgo_bt_stage_probe(6); /* bluedroid_init done */
     err = esp_bluedroid_enable();
     if (err != ESP_OK && err != ESP_ERR_INVALID_STATE) {
         printf("bluedroid: esp_bluedroid_enable failed=%d\n", (int)err);
@@ -137,6 +145,7 @@ esp_err_t llgo_bluedroid_acquire(void) {
         return err;
     }
 
+    llgo_bt_stage_probe(7); /* bluedroid_enable done */
     s_bd_refcount = 1;
     bd_unlock();
     return ESP_OK;
