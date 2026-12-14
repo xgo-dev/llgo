@@ -39,3 +39,23 @@ func TestSplitMatchesGoCommandQuoting(t *testing.T) {
 		})
 	}
 }
+
+func TestFilterPreservesQuotedFields(t *testing.T) {
+	keep := func(field string) bool { return field != "omit this" }
+	for _, tc := range []struct {
+		name, input, want string
+		wantError         bool
+	}{
+		{"original whitespace", "\t'keep one'  two ", "\t'keep one'  two ", false},
+		{"drop decoded field", `"omit this" 'keep "A B"' "keep 'C D'"`, `'keep "A B"' "keep 'C D'"`, false},
+		{"drop all", `'omit this' "omit this"`, "", false},
+		{"invalid input", `"omit this" 'incomplete`, `"omit this" 'incomplete`, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := Filter(tc.input, keep)
+			if got != tc.want || (err != nil) != tc.wantError {
+				t.Fatalf("Filter(%q) = %q, %v; want %q, error=%v", tc.input, got, err, tc.want, tc.wantError)
+			}
+		})
+	}
+}
