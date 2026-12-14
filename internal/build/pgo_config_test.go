@@ -119,15 +119,22 @@ func TestLLVMProfileTestOutput(t *testing.T) {
 }
 
 func TestLLVMProfileUnsupportedTarget(t *testing.T) {
-	for _, conf := range []Config{
-		{Target: "wasi"}, {Goos: "windows", Goarch: "amd64"},
-		{Goos: runtime.GOOS, Goarch: runtime.GOARCH, Tags: "llgo,baremetal"},
-		{Goos: runtime.GOOS, Goarch: runtime.GOARCH, BuildMode: BuildModeCArchive},
+	for _, tc := range []struct {
+		conf Config
+		want string
+	}{
+		{Config{Target: "wasi"}, "-target=wasi"},
+		{Config{Goos: "windows", Goarch: "amd64", BuildMode: BuildModeExe}, "selected windows/amd64"},
+		{Config{Mode: ModeGen}, "LLVM IR generation"},
+		{Config{ForceEspClang: true}, "-force-espclang"},
+		{Config{Tags: "llgo,baremetal", BuildMode: BuildModeExe}, `build tag "baremetal"`},
+		{Config{Tags: "llgo wasm", BuildMode: BuildModeExe}, `build tag "wasm"`},
+		{Config{BuildMode: BuildModeCArchive}, "selected c-archive"},
 	} {
-		conf.LLVMPGO = "missing.profdata"
-		_, err := Build(Invocation{Config: &conf, Dir: t.TempDir()})
-		if err == nil || !strings.Contains(err.Error(), "-llvmpgo requires") {
-			t.Fatalf("%+v: %v", conf, err)
+		tc.conf.LLVMPGO = "missing.profdata"
+		_, err := Build(Invocation{Config: &tc.conf, Dir: t.TempDir()})
+		if err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Fatalf("%+v: got %v, want %q", tc.conf, err, tc.want)
 		}
 	}
 }

@@ -82,35 +82,24 @@ func cmpTest(commands commandEnv, dir, pkgPath, llApp string, conf *Config, goFi
 	checkEqualRunErr(llgoRunErr, goRunErr)
 }
 
-// The reference build uses the caller's standard GOFLAGS. Leave the environment
-// of both executed programs intact so they can observe the same values.
+// Remove LLGo-only flags from the Go reference build. The two programs run
+// with the caller's original environment.
 func cmpTestReferenceEnv(commands commandEnv, value string) (commandEnv, error) {
 	if !strings.Contains(value, "-llvmpgo") && !strings.Contains(value, "-lto") {
 		return commands, nil
 	}
-	fields, err := quoted.Split(value)
+	filtered, err := quoted.Filter(value, func(field string) bool {
+		name, _, _ := strings.Cut(field, "=")
+		switch name {
+		case "-llvmpgo", "--llvmpgo", "-lto", "--lto", "-lto-pass-plugin", "--lto-pass-plugin":
+			return false
+		}
+		return true
+	})
 	if err != nil {
 		return commands, fmt.Errorf("parse cmptest reference GOFLAGS: %w", err)
 	}
-	var keep []string
-	for _, field := range fields {
-		name, _, _ := strings.Cut(strings.TrimLeft(field, "-"), "=")
-		switch name {
-		case "llvmpgo", "lto", "lto-pass-plugin":
-			continue
-		}
-		// GOFLAGS only accepts dash-prefixed fields. A field containing spaces
-		// was originally delimited by a quote absent from the field itself.
-		if strings.ContainsAny(field, " \t\n\r") {
-			q := "'"
-			if strings.Contains(field, q) {
-				q = "\""
-			}
-			field = q + field + q
-		}
-		keep = append(keep, field)
-	}
-	if len(keep) == len(fields) {
+	if filtered == value {
 		return commands, nil
 	}
 	// A nonempty whitespace value also overrides a persistent GOFLAGS when
@@ -118,7 +107,7 @@ func cmpTestReferenceEnv(commands commandEnv, value string) (commandEnv, error) 
 	if commands.environ == nil {
 		commands.environ = os.Environ()
 	}
-	commands.environ = withEnv(commands.environ, "GOFLAGS= "+strings.Join(keep, " "))
+	commands.environ = withEnv(commands.environ, "GOFLAGS= "+filtered)
 	return commands, nil
 }
 

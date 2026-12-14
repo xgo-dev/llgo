@@ -34,14 +34,23 @@ func supportedPGOTarget(goos, goarch string) bool {
 }
 
 func prepareLLVMProfile(conf *Config, dir string) (*llvmProfile, error) {
-	hosted := conf.Target == "" && conf.Goos == runtime.GOOS && conf.Goarch == runtime.GOARCH
+	switch {
+	case conf.Target != "":
+		return nil, fmt.Errorf("-llvmpgo requires a native target (selected -target=%s)", conf.Target)
+	case conf.Mode == ModeGen:
+		return nil, errors.New("-llvmpgo requires an executable build; LLVM IR generation was selected")
+	case conf.ForceEspClang:
+		return nil, errors.New("-llvmpgo requires the native Clang toolchain (-force-espclang was selected)")
+	case conf.BuildMode != BuildModeExe:
+		return nil, fmt.Errorf("-llvmpgo requires -buildmode=exe (selected %s)", conf.BuildMode)
+	}
 	for _, tag := range strings.Fields(strings.ReplaceAll(conf.Tags, ",", " ")) {
 		if tag == "baremetal" || tag == "wasm" {
-			hosted = false
+			return nil, fmt.Errorf("-llvmpgo requires a hosted target (selected build tag %q)", tag)
 		}
 	}
-	if !hosted || !supportedPGOTarget(conf.Goos, conf.Goarch) || conf.BuildMode != BuildModeExe || conf.Mode == ModeGen || conf.ForceEspClang {
-		return nil, fmt.Errorf("-llvmpgo requires a native linux/amd64 or darwin/arm64 executable build (selected %s/%s, target %q, build mode %s)", conf.Goos, conf.Goarch, conf.Target, conf.BuildMode)
+	if !supportedPGOTarget(conf.Goos, conf.Goarch) || conf.Goos != runtime.GOOS || conf.Goarch != runtime.GOARCH {
+		return nil, fmt.Errorf("-llvmpgo requires a native linux/amd64 or darwin/arm64 executable (selected %s/%s on %s/%s)", conf.Goos, conf.Goarch, runtime.GOOS, runtime.GOARCH)
 	}
 	if err := llvm.CheckIRPGOAvailable(); err != nil {
 		return nil, err

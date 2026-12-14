@@ -132,3 +132,27 @@ func TestCmpTestReferenceGOFLAGS(t *testing.T) {
 		}
 	}
 }
+
+func TestCmpTestReferencePreservesGOFLAGSQuoting(t *testing.T) {
+	const retain = `'-ldflags=-X main.msg=he"llo' "-gcflags=-D it's valid" -tags=a'"b`
+	original := commandEnv{environ: []string{"GOENV=off"}}
+	filtered, err := cmpTestReferenceEnv(original, "--lto=thin "+retain+" -llvmpgo=generate")
+	if err != nil || strings.TrimSpace(filtered.lookup("GOFLAGS")) != retain {
+		t.Fatalf("reference GOFLAGS = %q, %v", filtered.lookup("GOFLAGS"), err)
+	}
+	for _, flags := range []string{"-lto=full", "-llvmpgo=off -lto=thin"} {
+		env, err := cmpTestReferenceEnv(original, flags)
+		if err != nil || env.lookup("GOFLAGS") != " " {
+			t.Fatalf("LLGo-only flags = %q, %v", env.lookup("GOFLAGS"), err)
+		}
+	}
+	for _, flags := range []string{"-tags=hello", "-tags=contains-lto"} {
+		env, err := cmpTestReferenceEnv(original, flags)
+		if err != nil || env.lookup("GOFLAGS") != "" {
+			t.Fatalf("unchanged flags = %q, %v", env.lookup("GOFLAGS"), err)
+		}
+	}
+	if _, err := cmpTestReferenceEnv(original, `-llvmpgo=off "-tags=unterminated`); err == nil {
+		t.Fatal("expected an unterminated quote error")
+	}
+}

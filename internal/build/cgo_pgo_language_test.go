@@ -1,6 +1,7 @@
 package build
 
 import (
+	"go/ast"
 	"os"
 	"path/filepath"
 	"slices"
@@ -62,5 +63,28 @@ func TestPGOPreambleInsideModule(t *testing.T) {
 	}
 	if want := pgoClangStripFlag(tmpRoot)[1:]; !slices.Equal(strip, want) {
 		t.Fatalf("strip-prefix flags for generated source = %q, want %q", strip, want)
+	}
+}
+
+func TestPGOCgoPreambleMetadata(t *testing.T) {
+	nativePGOConfig(t)
+	for _, profile := range []*llvmProfile{{Generate: true}, {Path: filepath.Join(t.TempDir(), "missing.profdata")}} {
+		dir := t.TempDir()
+		preamble := "#ifndef " + profile.clangMacro() + "\n#error missing mode macro\n#endif\nint pick(void) { return 1; }"
+		file, pkg, ctx := buildCgoTestFile(t, dir, preamble)
+		ctx.crossCompile.CC = filepath.Join(llvmenv.New("").BinDir(), "clang")
+		ctx.crossCompile.CCFLAGS = []string{"-Werror"}
+		ctx.buildConf.llvmProfile = profile
+		objects, _, err := buildCgo(ctx, pkg, []*ast.File{file}, nil, false)
+		removeFiles(objects)
+		if profile.Generate {
+			if err != nil || len(objects) != 1 {
+				t.Fatalf("training preamble: got %d objects, %v", len(objects), err)
+			}
+		} else if err == nil || !strings.HasPrefix(err.Error(), "compile ") {
+			// Both metadata probes see the mode macro without accessing the
+			// profile. Only the subsequent object compile needs the file.
+			t.Fatalf("expected the missing profile to fail in object compilation, got %v", err)
+		}
 	}
 }

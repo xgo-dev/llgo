@@ -123,15 +123,22 @@ func buildCgo(ctx *context, pkg *aPackage, files []*ast.File, externs []string, 
 			return nil, nil, fmt.Errorf("create cgo source: %w", err)
 		}
 		defer os.RemoveAll(cleanupPath)
-		args := llgoFileCompilerArgs(ctx, cflags, tmpName, cleanupPath)
+		// Metadata probes need the same conditional declarations as the object.
+		// Apply the mode macro before user -D/-U flags, as Clang does for its
+		// predefined macros. Profile files and counters belong to code generation.
+		probeFlags := cflags
+		if p := ctx.buildConf.llvmProfile; p != nil {
+			probeFlags = slices.Concat([]string{"-D" + p.clangMacro() + "=1"}, cflags)
+		}
 		code := cgoHeader + "\n\n" + preamble.src
-		externDecls, err := genExternDeclsByClang(ctx.compiler(), pkg, code, args, cgoSymbols, verbose)
+		externDecls, err := genExternDeclsByClang(ctx.compilerForSource(tmpName), pkg, code, probeFlags, cgoSymbols, verbose)
 		if err != nil {
 			return nil, nil, fmt.Errorf("failed to generate extern decls: %v", err)
 		}
 		if err = os.WriteFile(tmpName, []byte(code+"\n\n"+externDecls), 0644); err != nil {
 			return nil, nil, fmt.Errorf("failed to write temp file: %v", err)
 		}
+		args := llgoFileCompilerArgs(ctx, cflags, tmpName, cleanupPath)
 		linkFile, compileErr := clFileWithArgs(ctx, args, tmpName, pkg.ExportFile, pkg.PkgPath, verbose)
 		if compileErr != nil {
 			return nil, nil, compileErr

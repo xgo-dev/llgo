@@ -85,7 +85,10 @@ ordinary builds, ThinLTO and Full LTO. Keep the same optimization level and LTO
 mode when training and rebuilding. A training `llgo test` writes
 `llgo-%m-%p.profraw` in the invocation directory unless `LLVM_PROFILE_FILE`
 is set. Merge the raw files with the matching toolchain's `llvm-profdata`.
-Clang-built C and C++ sources participate. Static functions in generated cgo
+The C and C++ drivers must be Clang from the same LLVM major version as LLGo,
+including for pure Go builds. Training also requires a matching Clang link
+driver and native compiler-rt profile library. Clang-built C and C++ sources
+participate. Static functions in generated cgo
 preambles use package-qualified source names. For a build rooted in a single
 Go module, native sources inside it use module-relative profile names.
 External sources and multi-module builds use Clang's physical input paths, so

@@ -1,6 +1,6 @@
 # LLVM instrumentation PGO with ThinLTO and Full LTO
 
-LLGo supports instrumentation-based profile-guided optimization for native Linux/amd64 and macOS/arm64 executables. `-llvmpgo` works with `build`, `run`, `test` and `install`, independently of the LTO selection and LLGo's CPU-profile-guided inlining.
+LLGo supports instrumentation-based profile-guided optimization for native Linux/amd64 and macOS/arm64 executables. `-llvmpgo` works with `build`, `run`, `test`, `install`, `debug` and `cmptest`, independently of the LTO selection and LLGo's CPU-profile-guided inlining.
 
 ## Train and rebuild
 
@@ -11,6 +11,8 @@ LLVM_PROFILE_FILE="$PWD/profiles/app-%m-%p.profraw" ./app.train
 llvm-profdata merge -o profiles/app.profdata profiles/*.profraw
 llgo build -O2 -lto=thin -llvmpgo=profiles/app.profdata -o app ./cmd/app
 ```
+
+Set the C and C++ drivers to Clang from the same LLVM major version as LLGo. Training also requires a matching Clang link driver and its native compiler-rt profile runtime.
 
 Run the training executable with a representative workload. `%m` and `%p` distinguish binaries and processes. Merge the resulting raw files with `llvm-profdata` from the same LLVM toolchain as LLGo. Repeat both builds with `-lto=full` to select Full LTO, or omit `-lto` in both for native object generation. `-llvmpgo=off` is the default and can override a setting in `GOFLAGS`.
 

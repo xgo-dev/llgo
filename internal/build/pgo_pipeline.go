@@ -12,6 +12,9 @@ import (
 
 func (p *llvmProfile) runPipeline(mod llvm.Module, tm llvm.TargetMachine, pipeline string) (int, error) {
 	if !p.Generate {
+		// LLVM opens an independent indexed reader per module and looks up the
+		// module's functions by name and CFG hash. prepareLLVMProfile validates
+		// all records once before the workers start.
 		return mod.RunPassesWithPGO(pipeline, tm, llvm.PGOOptions{Action: llvm.PGOUse, ProfileFile: p.Path})
 	}
 	matched, err := mod.RunPassesWithPGO(pipeline, tm, llvm.PGOOptions{Action: llvm.PGOGenerate, AtomicCounters: true})
