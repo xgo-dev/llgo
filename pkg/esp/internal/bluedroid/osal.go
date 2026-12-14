@@ -214,7 +214,7 @@ type semaphore struct {
 var (
 	semMu   sync.Mutex
 	sems    []*semaphore
-	semDead = map[uintptr]bool{}
+	semDead = make(map[uintptr]bool, 64)
 )
 
 func allocSem(max, init uint32) uintptr {
@@ -331,7 +331,7 @@ type mutex struct {
 var (
 	mutexMu   sync.Mutex
 	mutexes   []*mutex
-	mutexDead = map[uintptr]bool{}
+	mutexDead = make(map[uintptr]bool, 64)
 )
 
 func allocMutex() uintptr {
@@ -429,7 +429,7 @@ type queue struct {
 var (
 	queueMu   sync.Mutex
 	queues    []*queue
-	queueDead = map[uintptr]bool{}
+	queueDead = make(map[uintptr]bool, 64)
 )
 
 func allocQueue(len_, itemSize uint32) uintptr {
@@ -684,7 +684,7 @@ type eventGroup struct {
 var (
 	egMu   sync.Mutex
 	egs    []*eventGroup
-	egDead = map[uintptr]bool{}
+	egDead = make(map[uintptr]bool, 64)
 )
 
 func allocEventGroup() uintptr {
@@ -789,8 +789,8 @@ type timerState struct {
 // Blocking-primitive accounting: which OSI calls go in but never come out.
 var (
 	blkMu  sync.Mutex
-	blkIn  = map[string]int{}
-	blkOut = map[string]int{}
+	blkIn  = make(map[string]int, 32)
+	blkOut = make(map[string]int, 32)
 )
 
 func blkEnter(name string) {

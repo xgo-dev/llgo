@@ -336,7 +336,7 @@ func osalTimerDone(h uintptr) { timerDrop(h) }
 // (id, size) pair the blob posts. Dumped once at the end by EventHistogram.
 var (
 	evHistoMu sync.Mutex
-	evHisto   = map[int32]int32{}
+	evHisto   = make(map[int32]int32, 64)
 )
 
 // evPostCount is the total number of posts (periodic stats hook).

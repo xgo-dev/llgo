@@ -16,18 +16,24 @@ import "sync"
 
 // Boot re-creates the pruned package variables.
 func Boot() {
-	taskSlots = map[uintptr]uintptr{}
-	semDead = map[uintptr]bool{}
-	mutexDead = map[uintptr]bool{}
-	queueDead = map[uintptr]bool{}
-	egDead = map[uintptr]bool{}
-	timers = map[uintptr]*timerState{}
+	// Every map is pre-sized here: a map that outgrows its buckets calls
+	// GrowSliceAligned -> AllocU -> growHeap from inside the OSAL bridges,
+	// and that growth path is the scan-window panic site. With the hints
+	// below none of these maps ever re-bucket during BT operation (the
+	// key sets are bounded: goroutine identities, library handles, the
+	// fixed blocking-primitive tag strings).
+	taskSlots = make(map[uintptr]uintptr, 128)
+	semDead = make(map[uintptr]bool, 64)
+	mutexDead = make(map[uintptr]bool, 64)
+	queueDead = make(map[uintptr]bool, 64)
+	egDead = make(map[uintptr]bool, 64)
+	timers = make(map[uintptr]*timerState, 64)
 	timerSrv = make(chan struct{}, 1)
-	evHisto = map[int32]int32{}
-	blkIn = map[string]int{}
-	blkOut = map[string]int{}
-	semParked = map[uintptr]int{}
-	semOwner = map[uintptr]uintptr{}
-	queueBufPools = map[int]*sync.Pool{}
+	evHisto = make(map[int32]int32, 64)
+	blkIn = make(map[string]int, 32)
+	blkOut = make(map[string]int, 32)
+	semParked = make(map[uintptr]int, 64)
+	semOwner = make(map[uintptr]uintptr, 64)
+	queueBufPools = make(map[int]*sync.Pool, 16)
 	bootInstall()
 }

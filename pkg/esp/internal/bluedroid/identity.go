@@ -28,7 +28,7 @@ func osalGetg() uintptr
 
 // taskSlots maps goroutine identity -> the blob task handle this goroutine is
 // currently masquerading as (set by the task trampoline and by apiCall).
-var taskSlots = map[uintptr]uintptr{}
+var taskSlots = make(map[uintptr]uintptr, 128)
 var taskSlotsMu sync.Mutex
 
 func gid() uintptr {

@@ -23,6 +23,7 @@ var bootOnce sync.Once
 // EnsureBoot initializes the baremetal Bluedroid OSAL maps and starts a
 // lightweight background GC pacer once. Safe to call from both pkg/esp/bt and
 // pkg/esp/ble in any order.
+//
 //go:linkname psramHeapStartEarly C.llgo_psram_heap_start
 func psramHeapStartEarly() uintptr
 
