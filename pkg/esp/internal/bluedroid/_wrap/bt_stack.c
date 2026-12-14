@@ -85,9 +85,9 @@ void llgo_bt_ets_printf(const char *fmt, ...) {
  * (1-based like the wifi framework's ints_on masks).
  * ========================================================================== */
 
-#define BT_INTR_LINE_FIRST 2 /* line 1 is the WiFi MAC line in the wifi demo */
-#define BT_INTR_LINE_LAST  9
-static uint8_t btdm_line_used[BT_INTR_LINE_LAST + 1];
+const int btdm_intr_line_first = 2; /* line 1 is the WiFi MAC line in the wifi demo */
+const int btdm_intr_line_last = 9;
+uint8_t btdm_line_used[10];
 
 typedef void (*bt_intr_fn)(void *);
 
@@ -98,7 +98,7 @@ int llgo_bt_intr_alloc(int src, int flags, bt_intr_fn fn, void *arg, void **hand
     if (!handle_out) {
         return -1;
     }
-    for (int line = BT_INTR_LINE_FIRST; line <= BT_INTR_LINE_LAST; line++) {
+    for (int line = btdm_intr_line_first; line <= btdm_intr_line_last; line++) {
         if (btdm_line_used[line]) continue;
         btdm_line_used[line] = 1;
         /* route + CLIC attrs (level, prio 1, vectored) + handler table */
@@ -114,7 +114,7 @@ int llgo_bt_intr_alloc(int src, int flags, bt_intr_fn fn, void *arg, void **hand
 
 int llgo_bt_intr_free(void *handle) {
     uintptr_t line = (uintptr_t)handle;
-    if (line >= BT_INTR_LINE_FIRST && line <= BT_INTR_LINE_LAST) {
+    if (line >= btdm_intr_line_first && line <= btdm_intr_line_last) {
         llgo_osal_ints_off(1u << line);
         btdm_line_used[line] = 0;
     }
@@ -484,12 +484,35 @@ void *__wrap__sbrk(int incr) {
     return prev;
 }
 
-/* NVS: resolved by the pkg/esp/nvs Go exports (nvs_baremetal.go) - the
- * classic link-key store (btc_config via common/osi/config.c) and the PHY
- * calibration record both reach NVS through them. No C stubs here: a weak
- * stub defined in this object satisfied the linker before the Go export
- * object was ever pulled, and the whole store silently degraded to
- * "not initialized" (config_new empty, cal records dropped). */
+/* ==========================================================================
+ * NVS shim: the classic link-key store (btc_config via common/osi/config.c)
+ * reaches NVS directly. This build has no NVS: nvs_open reports
+ * NOT_INITIALIZED, the stack's own config_new falls back to an empty
+ * in-memory config (btc_config.c:93-96), which a no-bonding demo needs.
+ * ========================================================================== */
+
+typedef uint32_t nvs_handle_t;
+#define NVS_READWRITE 1
+#define ESP_ERR_NVS_NOT_INITIALIZED 0x1101
+__attribute__((weak)) int nvs_flash_init(void) { return ESP_OK; }
+__attribute__((weak)) int nvs_open(const char *name, unsigned int open_mode, nvs_handle_t *out_handle) {
+    (void)name; (void)open_mode; (void)out_handle;
+    return ESP_ERR_NVS_NOT_INITIALIZED;
+}
+__attribute__((weak)) void nvs_close(nvs_handle_t handle) { (void)handle; }
+__attribute__((weak)) int nvs_commit(nvs_handle_t handle) { (void)handle; return 0; }
+__attribute__((weak)) int nvs_get_blob(nvs_handle_t handle, const char *key, void *out_value, size_t *length) {
+    (void)handle; (void)key; (void)out_value; (void)length; return ESP_ERR_NVS_NOT_INITIALIZED;
+}
+__attribute__((weak)) int nvs_set_blob(nvs_handle_t handle, const char *key, const void *value, size_t length) {
+    (void)handle; (void)key; (void)value; (void)length; return ESP_ERR_NVS_NOT_INITIALIZED;
+}
+__attribute__((weak)) int nvs_erase_key(nvs_handle_t handle, const char *key) {
+    (void)handle; (void)key; return ESP_ERR_NVS_NOT_INITIALIZED;
+}
+__attribute__((weak)) int nvs_erase_all(nvs_handle_t handle) {
+    (void)handle; return ESP_ERR_NVS_NOT_INITIALIZED;
+}
 
 /* VFS stubs: the SPP profile runs in callback mode (ESP_SPP_MODE_CB), so the
  * VFS registration paths are dead; the stubs keep them linkable. */

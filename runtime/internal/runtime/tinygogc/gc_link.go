@@ -32,6 +32,35 @@ var (
 	cFreePtr    unsafe.Pointer
 )
 
+// C-interrupt world hooks. Goroutine-level stop-the-world does not stop
+// hardware interrupts: a radio ISR that runs Go code (OSAL queue/sem
+// primitives) can interleave with the mark/sweep state writes and trip the
+// setState consistency check. Targets with radio ISRs install a pair of C
+// hooks that mask/unmask their interrupt lines around the collector's
+// critical section. Nil pointers = no masking.
+var (
+	cWorldSuspendPtr unsafe.Pointer
+	cWorldResumePtr  unsafe.Pointer
+)
+
+//export llgo_gc_set_world_hooks
+func llgo_gc_set_world_hooks(suspendFn, resumeFn unsafe.Pointer) {
+	cWorldSuspendPtr = suspendFn
+	cWorldResumePtr = resumeFn
+}
+
+func gcWorldSuspend() {
+	if cWorldSuspendPtr != nil {
+		(*(*func())(unsafe.Pointer(&cWorldSuspendPtr)))()
+	}
+}
+
+func gcWorldResume() {
+	if cWorldResumePtr != nil {
+		(*(*func())(unsafe.Pointer(&cWorldResumePtr)))()
+	}
+}
+
 //export llgo_gc_set_alloc_hooks
 func llgo_gc_set_alloc_hooks(mallocFn, callocFn, reallocFn, freeFn unsafe.Pointer) {
 	cMallocPtr = mallocFn

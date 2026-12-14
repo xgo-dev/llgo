@@ -339,6 +339,9 @@ static void *osal_arena_sbrk_r(struct _reent *reent, ptrdiff_t incr);
 void __wrap__free_r(struct _reent *reent, void *ptr);
 void *__wrap__realloc_r(struct _reent *reent, void *ptr, size_t size);
 
+void llgo_osal_gc_world_suspend(void);
+void llgo_osal_gc_world_resume(void);
+
 void llgo_osal_boot_install(void) {
     static const char ok[] = "osal: syscall table installed\n";
     for (unsigned i = 0; i < 42; i++) {
@@ -879,12 +882,65 @@ static void *osal_arena_sbrk_r(struct _reent *reent, ptrdiff_t incr) {
 
 /* Install the collector allocator hooks (tinygogc's --wrap=malloc family).
  * Runs from the early-init constructor below, before any blob allocation. */
+/* GC world hooks: mask every radio CLIC line while the collector runs its
+ * mark/sweep state writes, so a radio ISR interleaving Go code cannot race
+ * the two-bit state machine. Lines are read at call time - the BT intr
+ * allocation happens later than boot, so this tracks whatever is live. */
+extern const int btdm_intr_line_first, btdm_intr_line_last;
+extern uint8_t btdm_line_used[];
+
+static uint32_t s_gc_masked_lines;
+
+static uint32_t s_gc_suspend_n;
+static uint32_t s_gc_mtie_was;
+extern void llgo_bt_ets_printf(const char *fmt, ...);
+extern volatile uint32_t llgo_osal_isr_nest;
+
+void llgo_osal_gc_world_suspend(void) {
+    /* Mask every external CLIC line (16..31), not just the OSAL-registered
+     * set: peripheral ISRs outside the OSAL framework (runtime timer, USB
+     * serial) also run Go code and the cooperative gcMutex cannot serialize
+     * them against the collector. A full gc() cycle is a few milliseconds -
+     * the latency hit is acceptable. */
+    s_gc_masked_lines = 0xffff0000u;
+    if (s_gc_suspend_n < 3) {
+        llgo_bt_ets_printf("gc: world suspend #%u mask=%08x nest=%u\n",
+                           s_gc_suspend_n++, s_gc_masked_lines,
+                           llgo_osal_isr_nest);
+    }
+    if (s_gc_masked_lines) {
+        llgo_osal_ints_off(s_gc_masked_lines);
+    }
+    /* The runtime ticker fires on the CLIC machine-timer line, outside the
+     * OSAL registry - its callbacks allocate on the ISR stack, which the
+     * cooperative gcMutex cannot serialize. Mask MTIE around the cycle. */
+    __asm__ volatile("csrr %0, mie" : "=r"(s_gc_mtie_was));
+    s_gc_mtie_was &= 0x80u;
+    if (s_gc_mtie_was) {
+        __asm__ volatile("csrc mie, %0" :: "r"(0x80u));
+    }
+}
+
+void llgo_osal_gc_world_resume(void) {
+    if (s_gc_masked_lines) {
+        llgo_osal_ints_on(s_gc_masked_lines);
+        s_gc_masked_lines = 0;
+    }
+    if (s_gc_mtie_was) {
+        __asm__ volatile("csrs mie, %0" :: "r"(s_gc_mtie_was));
+        s_gc_mtie_was = 0;
+    }
+}
+
 void llgo_osal_install_alloc_hooks(void) {
     void llgo_gc_set_alloc_hooks(void *m, void *c, void *r, void *f);
     llgo_gc_set_alloc_hooks((void *)llgo_osal_blob_malloc,
                             (void *)llgo_osal_blob_calloc,
                             (void *)llgo_osal_blob_realloc,
                             (void *)llgo_osal_blob_free);
+    void llgo_gc_set_world_hooks(void *suspend_fn, void *resume_fn);
+    llgo_gc_set_world_hooks((void *)llgo_osal_gc_world_suspend,
+                            (void *)llgo_osal_gc_world_resume);
 }
 
 void *llgo_osal_malloc(size_t size) {

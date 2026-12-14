@@ -364,6 +364,16 @@ func gcSetStateIn(segment *heapSegment, blockAddr uintptr, newState uint8) {
 	stateBytePtr := (*uint8)(unsafe.Pointer(segment.metadata + (blockAddr-segment.first)/blocksPerStateByte))
 	*stateBytePtr |= uint8(newState << (((blockAddr - segment.first) % blocksPerStateByte) * stateBits))
 	if gcStateOfIn(segment, blockAddr) != newState {
+		byteAddr := segment.metadata + (blockAddr-segment.first)/blocksPerStateByte
+		var r [6]byte
+		for i := 0; i < 6; i++ {
+			r[i] = *(*uint8)(unsafe.Pointer(byteAddr))
+			for d := 0; d < 200; d++ {
+			}
+		}
+		println("gc: setState failed block=", blockAddr, "new=", newState,
+			"bytes=", r[0], r[1], r[2], r[3], r[4], r[5],
+			"isrNest=", gcIsrNest())
 		gcPanic(c.Str("gc: setState() was not successful"))
 	}
 }
@@ -640,6 +650,8 @@ func gc() (freeBytes uintptr) {
 		return 0
 	}
 
+	gcWorldSuspend()
+
 	if gcDebug {
 		println("running collection cycle...")
 	}
@@ -658,6 +670,7 @@ func gc() (freeBytes uintptr) {
 	// the next collection cycle.
 	freeBytes = sweep()
 	gcNumGC++
+	gcWorldResume()
 	gcResumeWorld()
 
 	return
@@ -936,6 +949,9 @@ func growHeapWithWorldStopped(minimum uintptr) bool {
 	gcResumeWorld()
 	return grew
 }
+
+//go:linkname gcIsrNest C.llgo_osal_isr_nest_get
+func gcIsrNest() uintptr
 
 //go:linkname getsp llgo.stackSave
 func getsp() unsafe.Pointer

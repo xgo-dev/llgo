@@ -133,6 +133,7 @@ static bool s_osal_intr_ready;
  * _is_from_isr reads this through llgo_osal_is_from_isr_context.
  */
 volatile uint32_t llgo_osal_isr_nest;
+uint32_t llgo_osal_isr_nest_get(void) { return llgo_osal_isr_nest; }
 
 /* Trap counters for the stall forensics: total interrupt-trap entries, the
  * most recent mcause, and a small ring of the last 8 causes. Pure counters,
@@ -887,6 +888,19 @@ static void osal_mtvec_pin(void) {
     /* No-op: copying code into a .bss buffer without L1 D/I-cache sync faults
      * on real ESP32-S31 silicon. Keep mtvt + CLIC mode configured by
      * llgo_osal_intr_init() untouched. */
+}
+
+/* Mask of every CLIC line that has a registered OSAL handler - the GC
+ * world hook masks exactly these during mark/sweep so an ISR running Go
+ * queue/sem code cannot interleave with the collector's state writes. */
+uint32_t llgo_osal_registered_isr_mask(void) {
+    uint32_t mask = 0;
+    for (uint32_t line = 0; line < OSAL_INT_COUNT; line++) {
+        if (s_rom_slots[line].fn != 0 || s_osal_handlers[line].fn != 0) {
+            mask |= (1u << line);
+        }
+    }
+    return mask;
 }
 
 void llgo_osal_ints_on(uint32_t mask) {
