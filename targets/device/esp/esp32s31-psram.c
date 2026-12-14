@@ -217,9 +217,16 @@ static void delay_us(uint32_t us) {
 #define MMU_ACCESS_PSRAM          (1u << 10)
 #define MMU_PSRAM_VALID           (1u << 11)
 
-/* Timing preset: MPLL 400 MHz / PSRAM 200 MHz (esp-hal PsramTimingParams::MHZ_200). */
+/* Timing preset: MPLL 400 MHz (esp-hal PsramTimingParams::MHZ_200 latencies).
+ *
+ * The bus clock runs at 20 MHz, not 200 MHz: this bare-metal target keeps
+ * the CPU on the 40 MHz XTAL (no CPU-PLL configuration), and the MSPI AXI
+ * FIFO overflows when the PSRAM clock exceeds 4x the AXI clock - the same
+ * constraint that drives esp-hal's psram_idle_low_speed_switch and IDF's
+ * BELOW_FREQ_THRESHOLD guard. Latency and dummy settings count chip-side
+ * cycles, so the 200 MHz values stay valid at the slower bus. */
 #define PSRAM_MPLL_MHZ            400u
-#define PSRAM_BUS_MHZ             200u
+#define PSRAM_BUS_MHZ             20u
 #define MR0_READ_LATENCY          4                    /* cycles = 2*value + 6 */
 #define MR4_WRITE_LATENCY         1
 #define RD_DUMMY_BITS             25                   /* sync read dummy - 1 */

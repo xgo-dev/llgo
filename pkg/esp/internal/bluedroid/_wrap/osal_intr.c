@@ -247,6 +247,47 @@ __attribute__((used)) void llgo_osal_exc_report_full(uintptr_t sp) {
     }
     b[i++] = '\n';
     write(1, b, (size_t)i);
+    for (int k = 0; k < 30; k++) {
+        static const char *vnames[30] = {
+            "sp0", "ra", "gp", "tp", "a0", "a1", "a2", "a3",
+            "a4", "a5", "a6", "a7", "t0", "t1", "t2", "s0",
+            "s1", "s2", "s3", "s4", "s5", "s6", "s7", "s8",
+            "s9", "s10", "s11", "t3", "t4", "t5",
+        };
+        int idx = 0;
+        const char *nm = vnames[k];
+        while (*nm) b[idx++] = *nm++;
+        b[idx++] = '=';
+        uint32_t v = (uint32_t)f[k];
+        for (int d = 7; d >= 0; d--) b[idx++] = hex[(v >> (4 * d)) & 0xf];
+        b[idx++] = ((k & 1) == 1) ? '\n' : ' ';
+        write(1, b, (size_t)idx);
+    }
+    for (int k = 30; k < 32; k++) {
+        int idx = 0;
+        b[idx++] = 't'; b[idx++] = '0' + (k - 30) + 5; /* t5/t6 */
+        b[idx++] = '=';
+        uint32_t v = (uint32_t)f[k];
+        for (int d = 7; d >= 0; d--) b[idx++] = hex[(v >> (4 * d)) & 0xf];
+        b[idx++] = '\n';
+        write(1, b, (size_t)idx);
+    }
+    /* Faulting code window: 64 bytes before and after mepc, so the ROM
+     * function that dereferenced the NULL pointer can be disassembled
+     * offline (the ROM region is readable, just not symbolized). */
+    {
+        uint32_t win = (mepc & ~3u) - 0x40u;
+        for (int k = 0; k < 48; k++) {
+            uint32_t addr = win + k * 4u;
+            uint32_t v = *(volatile uint32_t *)addr;
+            b[0] = 'R'; b[1] = 'M'; b[2] = ' ';
+            for (int d = 7; d >= 0; d--) b[3 + (7 - d)] = hex[(addr >> (4 * d)) & 0xf];
+            b[11] = ' ';
+            for (int d = 7; d >= 0; d--) b[12 + (7 - d)] = hex[(v >> (4 * d)) & 0xf];
+            b[20] = '\n';
+            write(1, b, 21);
+        }
+    }
     for (int k = 0; k < 32; k += 4) {
         i = 0;
         for (int j = 0; j < 4; j++) {
@@ -352,6 +393,30 @@ __attribute__((used)) void llgo_osal_exc_report_full(uintptr_t sp) {
                 b[i++] = '\n';
                 write(1, b, (size_t)i);
             }
+        }
+    }
+    /* Last blob callbacks before the fault (the OSI schm ring): a bad
+     * timer/alarm body shows up as the newest entry. */
+    {
+        extern void llgo_osal_schm_ring_get(uint32_t *, uint8_t *, uint32_t *, uint32_t *);
+        uint32_t n, a0[32], a1[32];
+        uint8_t tag[32];
+        llgo_osal_schm_ring_get(&n, tag, a0, a1);
+        uint32_t start = n > 10 ? n - 10 : 0;
+        for (uint32_t k = start; k < n; k++) {
+            uint32_t r = k % 32u;
+            i = 0;
+            const char *p2 = "SCHM ";
+            while (*p2) b[i++] = *p2++;
+            b[i++] = hex[(r >> 4) & 0xf]; b[i++] = hex[r & 0xf];
+            b[i++] = ' '; b[i++] = 't'; b[i++] = '=';
+            b[i++] = hex[(tag[r] >> 4) & 0xf]; b[i++] = hex[tag[r] & 0xf];
+            b[i++] = ' '; b[i++] = 'f'; b[i++] = 'n'; b[i++] = '=';
+            for (int d = 7; d >= 0; d--) b[i++] = hex[(a0[r] >> (4 * d)) & 0xf];
+            b[i++] = ' '; b[i++] = 'a'; b[i++] = 'r'; b[i++] = 'g'; b[i++] = '=';
+            for (int d = 7; d >= 0; d--) b[i++] = hex[(a1[r] >> (4 * d)) & 0xf];
+            b[i++] = '\n';
+            write(1, b, (size_t)i);
         }
     }
     for (;;) {
@@ -484,7 +549,7 @@ __attribute__((naked, aligned(64), section(".iram1.osal_isr"))) void llgo_osal_t
         "   call llgo_osal_nullcall_report\n"
         "1: j 1b\n"
         "2: mv a0, sp\n"
-        "   call llgo_osal_exc_report\n"
+        "   call llgo_osal_exc_report_full\n"
         "   la t0, llgo_osal_prev_mtvec\n"
         "lw t0, 0(t0)\n"
         "lw ra, 0(sp)\n"
@@ -594,10 +659,8 @@ __attribute__((naked, aligned(64), section(".iram1.osal_isr"))) void llgo_osal_i
          * number (an exception dispatched as line 1 with the ROM handler
          * table produced exactly the mid-instruction jumps we chased). */
         "bltz a0, 5f\n"
-        "   addi sp, sp, -0x40\n"
-        "   sw a0, 0x0(sp)\n"
-        "   sw ra, 0x4(sp)\n"
-        "   call llgo_osal_exc_report\n"
+        "   mv a0, sp\n"
+        "   call llgo_osal_exc_report_full\n"
         "5:\n"
         /* Dispatch directly through s_rom_slots[] in C — avoids relying on a
          * hardcoded ROM _global_interrupt_handler address that varies across
@@ -647,6 +710,8 @@ __attribute__((naked, aligned(64), section(".iram1.osal_isr"))) void llgo_osal_i
  * pin it like LLGO_ROM_INTERRUPT_HANDLER. */
 #define LLGO_ROM_GLOBAL_HANDLER 0x2f80193eu
 
+void llgo_osal_exc_entry(void);
+
 void llgo_osal_intr_init(void) {
     /* CLIC vectored interrupt setup:
      * All peripheral lines run with SHV=1, so the CPU fetches the handler
@@ -658,6 +723,8 @@ void llgo_osal_intr_init(void) {
     for (uint32_t i = 0; i < OSAL_INT_COUNT + OSAL_INT_OFFSET; i++) {
         s_osal_mtvt_table[i] = (uint32_t)(uintptr_t)llgo_osal_isr_port_entry;
     }
+    /* CLIC delivers synchronous exceptions through mtvt[0]. */
+    s_osal_mtvt_table[0] = (uint32_t)(uintptr_t)llgo_osal_exc_entry;
     __asm__ volatile ("csrw 0x307, %0" :: "r"(&s_osal_mtvt_table[0]));
     uint32_t prev_mtvec;
     __asm__ volatile ("csrr %0, mtvec" : "=r"(prev_mtvec));

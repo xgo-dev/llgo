@@ -494,8 +494,16 @@ int32_t llgo_bt_spp_start_srv(int32_t scn, const uint8_t *name, int32_t len)
     }
     memcpy(s_srv_name, name, (size_t)len);
     s_srv_name[len] = '\0';
-    return esp_spp_start_srv(ESP_SPP_SEC_NONE, ESP_SPP_ROLE_SLAVE, scn,
-                             s_srv_name);
+    esp_err_t err = esp_spp_start_srv(ESP_SPP_SEC_NONE, ESP_SPP_ROLE_SLAVE, scn,
+                                      s_srv_name);
+    if (err == ESP_OK) {
+        /* Later ROM calls re-point mtvec at the ROM vectored table, which
+         * buries synchronous faults in ROM handler frames; route them back
+         * through the OSAL entry so fault-time state stays readable. */
+        extern void llgo_osal_mtvec_reinstall(void);
+        llgo_osal_mtvec_reinstall();
+    }
+    return err;
 }
 
 int32_t llgo_bt_spp_disconnect(uint32_t handle)

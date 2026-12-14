@@ -1456,6 +1456,18 @@ void llgo_osal_schm_rec_pub(uint8_t tag, uint32_t a0, uint32_t a1, int32_t ret) 
     schm_rec(tag, a0, a1, ret);
 }
 
+/* Fault-time read access to the callback ring: the last entry the blob
+ * dispatched before a synchronous fault. */
+void llgo_osal_schm_ring_get(uint32_t *out_n, uint8_t *out_tag,
+                             uint32_t *out_a0, uint32_t *out_a1) {
+    *out_n = s_schm_n;
+    for (int i = 0; i < SCHMTRACE_N; i++) {
+        out_tag[i] = s_schm_tag[i];
+        out_a0[i] = s_schm_a0[i];
+        out_a1[i] = s_schm_a1[i];
+    }
+}
+
 /* 1 ms-granularity wdev sampler: called from the Go 1 ms tick. Records
  * (pp_wdev_funcs, its 0x4d0 field) whenever either changes, into a ring,
  * so the transient NULL window around the deinit/init rebuild is visible
