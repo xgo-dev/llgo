@@ -85,9 +85,9 @@ void llgo_bt_ets_printf(const char *fmt, ...) {
  * (1-based like the wifi framework's ints_on masks).
  * ========================================================================== */
 
-const int btdm_intr_line_first = 2; /* line 1 is the WiFi MAC line in the wifi demo */
-const int btdm_intr_line_last = 9;
-uint8_t btdm_line_used[10];
+#define BT_INTR_LINE_FIRST 2 /* line 1 is the WiFi MAC line in the wifi demo */
+#define BT_INTR_LINE_LAST  9
+static uint8_t btdm_line_used[BT_INTR_LINE_LAST + 1];
 
 typedef void (*bt_intr_fn)(void *);
 
@@ -98,7 +98,7 @@ int llgo_bt_intr_alloc(int src, int flags, bt_intr_fn fn, void *arg, void **hand
     if (!handle_out) {
         return -1;
     }
-    for (int line = btdm_intr_line_first; line <= btdm_intr_line_last; line++) {
+    for (int line = BT_INTR_LINE_FIRST; line <= BT_INTR_LINE_LAST; line++) {
         if (btdm_line_used[line]) continue;
         btdm_line_used[line] = 1;
         /* route + CLIC attrs (level, prio 1, vectored) + handler table */
@@ -114,7 +114,7 @@ int llgo_bt_intr_alloc(int src, int flags, bt_intr_fn fn, void *arg, void **hand
 
 int llgo_bt_intr_free(void *handle) {
     uintptr_t line = (uintptr_t)handle;
-    if (line >= btdm_intr_line_first && line <= btdm_intr_line_last) {
+    if (line >= BT_INTR_LINE_FIRST && line <= BT_INTR_LINE_LAST) {
         llgo_osal_ints_off(1u << line);
         btdm_line_used[line] = 0;
     }

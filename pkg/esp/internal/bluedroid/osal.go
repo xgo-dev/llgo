@@ -85,7 +85,7 @@ import (
 	"runtime"
 	"sync"
 	"time"
-	_ "unsafe"
+	"unsafe"
 )
 
 // OSI_FUNCS_TIME_BLOCKING: the library's "wait forever" tick count
@@ -474,12 +474,23 @@ func llgoOsalCurTaskID() int32 {
 	return int32(curTaskValue())
 }
 
+var qsNullDrops uint32
+
 func queueSend(h uintptr, item uintptr, tickMs uint32, front bool) bool {
 	blkEnter("qsend")
 	defer blkLeave("qsend")
 	q := queueByHandle(h)
 	if q == nil || item == 0 {
 		return false
+	}
+	// Work-item NULL-fn filter: the blob's osi_thread_run dispatches the
+	// first word of an 8-byte queue item as a function pointer. A zero
+	// first word is an unregistered callback - dropping it here keeps the
+	// radio task alive instead of trapping on a NULL jump in the dispatch
+	// loop (B4-FAULT-REPORT round 12).
+	if q.itemSize == 8 && *(*uint32)(unsafe.Pointer(item)) == 0 {
+		qsNullDrops++
+		return true
 	}
 	ret := queueSendInner(h, item, tickMs, front)
 	r := int32(0)
