@@ -11,6 +11,30 @@ import (
 	llvmenv "github.com/xgo-dev/llgo/xtool/env/llvm"
 )
 
+func TestClangInputLanguageOperands(t *testing.T) {
+	for _, tc := range []struct {
+		args []string
+		want string
+	}{
+		{[]string{"-xc", "-mllvm", "-x86-asm-syntax=intel"}, "c"},
+		{[]string{"-Xlinker", "-x", "-xc++"}, "c++"},
+		{[]string{"-Xclang", "-xassembler", "-Xpreprocessor", "-xc"}, ""},
+		{[]string{"-x", "assembler", "-Xassembler", "-xc"}, "assembler"},
+		{[]string{"-Xarch_arm64", "-xc", "-Xopenmp-target=arm64", "-xc++"}, ""},
+		{[]string{"-mllvm=-x86-asm-syntax=intel", "-xc"}, "c"},
+		{[]string{"-Xclang=-Wall", "-xnone"}, "none"},
+		{[]string{"-x", "c", "-include", "-xassembler", "-isystem", "-x"}, "c"},
+		{[]string{"-iwithsysroot", "-xc", "--include-directory", "-xassembler"}, ""},
+		{[]string{"-sectcreate", "SEG", "SECT", "-xc", "-segaddr", "SEG", "-xc++"}, ""},
+		{[]string{"--language", "c++", "-x"}, "c++"},
+		{[]string{"--language", "c", "--language=assembler", "--", "-xc"}, "assembler"},
+	} {
+		if got := clangInputLanguage(tc.args); got != tc.want {
+			t.Errorf("clangInputLanguage(%q) = %q, want %q", tc.args, got, tc.want)
+		}
+	}
+}
+
 func TestPGOSourceLanguageOverrides(t *testing.T) {
 	dir := t.TempDir()
 	ctx := llgoFilesBuildContext(dir, false)
@@ -28,7 +52,9 @@ func TestPGOSourceLanguageOverrides(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			source := assemblyLanguageTestWrite(t, dir, tc.name, tc.content)
-			args := []string{"-x", tc.language}
+			// A directory named like a language option must not affect
+			// either the fingerprint or the object compilation.
+			args := []string{"-x", tc.language, "-I", "-xassembler"}
 			digests, err := digestLLGoFileInputs(ctx, []llgoFileInput{{path: source, compilerArgs: args}}, nil)
 			if err != nil {
 				t.Fatal(err)
@@ -70,7 +96,8 @@ func TestPGOCgoPreambleMetadata(t *testing.T) {
 	nativePGOConfig(t)
 	for _, profile := range []*llvmProfile{{Generate: true}, {Path: filepath.Join(t.TempDir(), "missing.profdata")}} {
 		dir := t.TempDir()
-		preamble := "#ifndef " + profile.clangMacro() + "\n#error missing mode macro\n#endif\nint pick(void) { return 1; }"
+		// The backend option starts with -x but leaves the preamble in C mode.
+		preamble := "#cgo CFLAGS: -mllvm -x86-asm-syntax=intel\n#ifndef " + profile.clangMacro() + "\n#error missing mode macro\n#endif\nint pick(void) { return 1; }"
 		file, pkg, ctx := buildCgoTestFile(t, dir, preamble)
 		ctx.crossCompile.CC = filepath.Join(llvmenv.New("").BinDir(), "clang")
 		ctx.crossCompile.CCFLAGS = []string{"-Werror"}

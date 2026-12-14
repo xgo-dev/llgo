@@ -36,18 +36,76 @@ func llgoFileIsAssembly(ctx *context, args []string, path string) bool {
 func clangInputLanguage(args []string) string {
 	var result string
 	for i := 0; i < len(args); i++ {
-		language := ""
-		if args[i] == "-x" && i+1 < len(args) {
+		arg := args[i]
+		switch {
+		case arg == "--":
+			return result
+		case arg == "-x" || arg == "--language":
 			i++
-			language = args[i]
-		} else if strings.HasPrefix(args[i], "-x") && !strings.HasPrefix(args[i], "-xray-") {
-			language = strings.TrimPrefix(args[i], "-x")
-		}
-		if language != "" {
-			result = language
+			if i < len(args) && args[i] != "" {
+				result = args[i]
+			}
+		case strings.HasPrefix(arg, "-x") && !strings.HasPrefix(arg, "-xray-"):
+			result = strings.TrimPrefix(arg, "-x")
+		case strings.HasPrefix(arg, "--language="):
+			result = strings.TrimPrefix(arg, "--language=")
+		default:
+			i += clangOptionOperands(arg)
 		}
 	}
 	return result
+}
+
+// clangOptionOperands counts following argv entries consumed by a Clang 23
+// driver option (DefaultVis in clang/Options/Options.inc). An operand can look
+// exactly like a language option, e.g. -mllvm -x86-asm-syntax=intel or -I -xc.
+func clangOptionOperands(arg string) int {
+	switch arg {
+	case "-sectalign", "-sectcreate", "-sectorder", "-segcreate", "-segprot":
+		return 3
+	case "-sectobjectsymbols", "-segaddr":
+		return 2
+	// Separate and JoinedOrSeparate consume an operand only on an exact match.
+	case "--CLASSPATH", "--analyzer-output", "--assert", "--bootclasspath", "--classpath", "--config",
+		"--cstdlib", "--define-macro", "--dyld-prefix", "--encoding", "--extdirs", "--for-linker",
+		"--force-link", "--imacros", "--include", "--include-directory", "--include-directory-after",
+		"--include-prefix", "--include-with-prefix", "--include-with-prefix-after",
+		"--include-with-prefix-before", "--library-directory", "--mhwdiv", "--no-system-header-prefix",
+		"--output", "--output-class-directory", "--param", "--prefix", "--print-file-name",
+		"--print-prog-name", "--resource", "--rtlib", "--serialize-diagnostics", "--specs", "--std",
+		"--stdlib", "--sysroot", "--system-header-prefix", "--undefine-macro", "--vfsoverlay", "-A", "-B",
+		"-D", "-F", "-G", "-I", "-L", "-MF", "-MJ", "-MQ", "-MT", "-T", "-U", "-V", "-Xanalyzer",
+		"-Xarch_device", "-Xarch_host", "-Xassembler", "-Xclang", "-Xclangas", "-Xcuda-fatbinary",
+		"-Xcuda-ptxas", "-Xlinker", "-Xmicrosoft-visualc-tools-root", "-Xmicrosoft-visualc-tools-version",
+		"-Xmicrosoft-windows-sdk-root", "-Xmicrosoft-windows-sdk-version", "-Xmicrosoft-windows-sys-root",
+		"-Xopenmp-target", "-Xpreprocessor", "-Zlinker-input", "-alias_list", "-allowable_client",
+		"-arch", "-arch_only", "-b", "-bundle_loader", "-ccc-gcc-name", "-ccc-install-dir",
+		"-client_name", "-compatibility_version", "-current_version", "-cxx-isystem",
+		"-darwin-target-variant", "-darwin-target-variant-triple", "-dependency-dot", "-dependency-file",
+		"-dsym-dir", "-dumpdir", "-dylib_file", "-dylinker_install_name", "-e", "-exported_symbols_list",
+		"-fdebug-compilation-dir", "-fexperimental-openacc-macro-override", "-filelist",
+		"-fmodule-implementation-of", "-fmodules-user-build-path", "-fnew-alignment", "-force_load",
+		"-framework", "-ftrapv-handler", "-gen-cdb-fragment-path", "-hlsl-entry", "-iapinotes-modules",
+		"-idirafter", "-iframework", "-iframeworkwithsysroot", "-imacros", "-image_base", "-imultilib",
+		"-include", "-include-pch", "-init", "-install_name", "-interface-stub-version=", "-iprefix",
+		"-iquote", "-isysroot", "-isystem", "-isystem-after", "-ivfsoverlay", "-iwithprefix",
+		"-iwithprefixbefore", "-iwithsysroot", "-l", "-lazy_framework", "-lazy_library", "-meabi",
+		"-mllvm", "-mmlir", "-module-dependency-dir", "-mthread-model", "-multiply_defined",
+		"-multiply_defined_unused", "-o", "-object-file-name", "-pagezero_size", "-read_only_relocs",
+		"-reexport_framework", "-reexport_library", "-resource-dir", "-rpath", "-seg1addr",
+		"-seg_addr_table", "-seg_addr_table_filename", "-segs_read_only_addr", "-segs_read_write_addr",
+		"-serialize-diagnostics", "-specs", "-stdlib++-isystem", "-sub_library", "-sub_umbrella",
+		"-target", "-u", "-umbrella", "-undefined", "-unexported_symbols_list", "-validator-version",
+		"-vfsoverlay", "-weak_framework", "-weak_library", "-weak_reference_mismatches",
+		"-working-directory", "-z", "/validator-version":
+		return 1
+	}
+	// JoinedAndSeparate options also take an operand after the selector.
+	if strings.HasPrefix(arg, "-Xarch_") || strings.HasPrefix(arg, "-Xopenmp-target=") ||
+		strings.HasPrefix(arg, "-Xoffload-compiler") || strings.HasPrefix(arg, "-Xoffload-linker") {
+		return 1
+	}
+	return 0
 }
 
 // cgoAssemblyInputs follows cmd/go's assembly ownership in cgo packages.
