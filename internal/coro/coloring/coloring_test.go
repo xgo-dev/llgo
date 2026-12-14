@@ -1,6 +1,7 @@
 package coloring_test
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -9,20 +10,22 @@ import (
 
 	"github.com/xgo-dev/llgo/internal/callgraph"
 	"github.com/xgo-dev/llgo/internal/coro/coloring"
+	"github.com/xgo-dev/llgo/internal/littest"
 	"github.com/xgo-dev/llvm"
 )
 
 func TestAnalyze(t *testing.T) {
-	cases, err := os.ReadDir("testdata")
+	const root = "testdata/littest/ir"
+	cases, err := os.ReadDir(root)
 	if err != nil {
 		t.Fatal(err)
 	}
 	for _, tc := range cases {
 		t.Run(tc.Name(), func(t *testing.T) {
-			dir := filepath.Join("testdata", tc.Name())
+			path := filepath.Join(root, tc.Name(), "in.ll")
 			ctx := llvm.NewContext()
 			defer ctx.Dispose()
-			buf, err := llvm.NewMemoryBufferFromFile(filepath.Join(dir, "in.txt"))
+			buf, err := llvm.NewMemoryBufferFromFile(path)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -49,12 +52,9 @@ func TestAnalyze(t *testing.T) {
 				rows = append(rows, fn.Name()+" "+names[color])
 			}
 			slices.Sort(rows)
-			want, err := os.ReadFile(filepath.Join(dir, "out.txt"))
-			if err != nil {
+			result := fmt.Sprintf("functions = %d\n%s\n", len(rows), strings.Join(rows, "\n"))
+			if err := littest.Check(littest.Spec{Path: path}, result); err != nil {
 				t.Fatal(err)
-			}
-			if got := strings.Join(rows, "\n"); got != strings.TrimSuffix(string(want), "\n") {
-				t.Errorf("got:\n%s\nwant:\n%s", got, want)
 			}
 		})
 	}

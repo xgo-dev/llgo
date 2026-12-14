@@ -3,7 +3,6 @@ package build
 import (
 	"os"
 	"path/filepath"
-	"strings"
 	"testing"
 
 	"github.com/xgo-dev/llgo/internal/coro"
@@ -11,10 +10,10 @@ import (
 )
 
 func TestCoroutineSplit(t *testing.T) {
-	dir := filepath.Join("testdata", "coro-split")
+	dir := filepath.Join("testdata", "littest", "ir", "coro-split")
 	ctx := llvm.NewContext()
 	defer ctx.Dispose()
-	input, err := llvm.NewMemoryBufferFromFile(filepath.Join(dir, "in.txt"))
+	input, err := llvm.NewMemoryBufferFromFile(filepath.Join(dir, "in.ll"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -31,11 +30,12 @@ func TestCoroutineSplit(t *testing.T) {
 	if err := llvm.VerifyModule(mod, llvm.ReturnStatusAction); err != nil {
 		t.Fatal(err)
 	}
-	want, err := os.ReadFile(filepath.Join(dir, "out.txt"))
-	if err != nil {
+	ir := mod.String()
+	actual := filepath.Join(t.ArtifactDir(), "out.ll")
+	if err := os.WriteFile(actual, []byte(ir), 0644); err != nil {
 		t.Fatal(err)
 	}
-	for _, name := range strings.Fields(string(want)) {
+	for _, name := range []string{"pause.resume", "pause.destroy"} {
 		if fn := mod.NamedFunction(name); fn.IsNil() || fn.IsDeclaration() {
 			t.Errorf("missing split definition %s", name)
 		}

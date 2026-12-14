@@ -1,8 +1,0 @@
-branches -> %fn -> first [%fn.1]
-branches -> %fn -> second [%fn.0]
-branches -> %fn -> second [%fn.1]
-branches -> %mixed -> first [%mixed.0]
-branches -> %same -> first [%same.0]
-branches -> %same -> first [%same.1]
-branches -> ?
-branches -> ? [%mixed.1]

@@ -1,2 +1,0 @@
-pause.resume
-pause.destroy
