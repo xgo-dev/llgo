@@ -862,6 +862,36 @@ void llgo_osal_blob_free(void *ptr) {
  * --wrap=_calloc_r to the link so every reentrant reference resolves to
  * these arena-backed shims; the nano heap never wakes up. The reent
  * argument is ignored: every context shares the one arena. */
+/* The blob/library asserts print through the ROM fiprintf, which is dead
+ * on this build, so assert failures exit silently through semihosting.
+ * Intercept the assert entry and write file/line through the working
+ * console write before aborting. */
+void __wrap___assert_func(const char *file, int line, const char *func, const char *expr);
+
+/* abort() goes straight to the semihosting _exit with no diagnostics;
+ * record the caller's return address and park. */
+void __wrap_abort(void);
+
+void __wrap_abort(void) {
+    char b[64];
+    uintptr_t ra = (uintptr_t)__builtin_return_address(0);
+    int n = snprintf(b, sizeof b, "ABORT called from ra=%x\n", (unsigned)ra);
+    write(1, b, (size_t)n);
+    for (;;) {
+    }
+}
+
+void __wrap___assert_func(const char *file, int line, const char *func, const char *expr) {
+    char b[192];
+    int n = snprintf(b, sizeof b, "ASSERT: %s:%d (%s) expr=%s\n",
+                     file ? file : "?", line, func ? func : "?", expr ? expr : "?");
+    write(1, b, (size_t)n);
+    for (;;) {
+        /* park instead of semihosting _exit: keeps the board halted for
+         * post-mortem and avoids the silent exit path entirely */
+    }
+}
+
 void *__wrap__malloc_r(struct _reent *reent, size_t size) {
     (void)reent;
     return osal_arena_malloc(size);

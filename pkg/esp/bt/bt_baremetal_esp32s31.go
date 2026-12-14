@@ -6,7 +6,7 @@ package bt
 // wrapped malloc/free do, or a nano-heap free walks foreign memory (see
 // osi_osal.c). The linker wraps the reentrant symbols the same way the
 // runtime wraps malloc.
-const LLGoPackage = "link: --wrap=_malloc_r --wrap=_free_r --wrap=_realloc_r --wrap=_calloc_r"
+const LLGoPackage = "link: --wrap=_malloc_r --wrap=_free_r --wrap=_realloc_r --wrap=_calloc_r --wrap=__assert_func --wrap=abort"
 
 // LLGoFiles compiles the bare-metal Bluedroid classic BT glue on demand
 // against the shared ESP32-S31 v6.1.1 BTDM headers and OSAL shims.

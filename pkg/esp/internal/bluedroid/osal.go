@@ -279,9 +279,11 @@ func semTake(h uintptr, tickMs uint32) (ok bool) {
 		// sleep is WFI-based and legal from any goroutine.
 		for {
 			parkIdle()
-			if s.tryTake() {
+			select {
+			case <-s.ch:
 				slotSet(prev)
 				return true
+			default:
 			}
 			time.Sleep(queuePollSlice)
 		}
@@ -1178,6 +1180,13 @@ func timerService() {
 		timerMu.Unlock()
 		_ = timerLastDump
 		for i := range fire {
+			// Guard: a timer armed before its fn was registered (or a
+			// handle the library never bound) fires with fn=0 - a wild
+			// jump into unmapped memory. Drop and count instead.
+			if fire[i].fn == 0 {
+				timerNilFnCount++
+				continue
+			}
 			// Latency accounting (unattended): how late the callback runs
 			// relative to its deadline.
 			late := now.Sub(fire[i].deadline)
@@ -1204,32 +1213,24 @@ func timerService() {
 			d = time.Millisecond
 		}
 		parkIdle()
-		// one timer for the life of the service goroutine, reset per park:
-		// this loop runs every millisecond and a fresh timer per pass
-		// churns the GC heap away
-		if srvTimer == nil {
-			srvTimer = time.NewTimer(d)
-		} else {
-			if !srvTimer.Stop() {
-				select {
-				case <-srvTimer.C:
-				default:
-				}
-			}
-			srvTimer.Reset(d)
-		}
+		// Sleep-poll only. The runtime time.NewTimer/Stop/Reset machinery
+		// races the runtime's own timer list across scheduling bubbles and
+		// corrupts it (downstream: bogus timer wakes, "Stop called on
+		// uninitialized Timer", garbage goroutines pushed into the run
+		// queue). time.Sleep is tick-driven on baremetal and touches none
+		// of that; the poll slice bounds timer latency instead of a
+		// deadline-armed park.
 		select {
 		case <-timerSrv:
-		case <-srvTimer.C:
+		default:
 		}
+		time.Sleep(d)
 	}
 }
 
-// srvTimer is the timer service goroutine's private park timer (single
-// goroutine owns it; reset per park instead of reallocated).
-var srvTimer *time.Timer
-
 var armMsCount, armUsCount uint32
+
+var timerNilFnCount uint32
 
 // timerArmRing keeps the last 8 arm calls so a stall (state machine armed a
 // dwell timer that never fired, or never armed at all) shows up in BlkStats.

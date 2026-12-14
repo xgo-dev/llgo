@@ -465,6 +465,20 @@ __attribute__((used)) void llgo_osal_nullcall_report(uintptr_t sp) {
     int n = snprintf(b, sizeof b, "wifi-raw: NULL-call trap; stack=%x ra=%x a0=%x a5=%x\n",
                      (unsigned)sp, (unsigned)regs[0], (unsigned)regs[1], (unsigned)regs[6]);
     write(1, b, (size_t)n);
+    /* The dispatch is osi_thread_run's `a1=item.fn; a0=item.param` call: a1
+     * (saved at regs[0]... no - a1 sits in the frame) is NULL by definition;
+     * a0 = the item's param pointer. Dump the param's first 8 words - for a
+     * message item that names the type and the context. */
+    {
+        uintptr_t param = regs[1];
+        if (param >= 0x2f000000u && param < 0x2f080000u) {
+            for (int w = 0; w < 8; w++) {
+                uintptr_t v = ((uintptr_t *)param)[w];
+                n = snprintf(b, sizeof b, "wifi-raw:  param[%d]=%x\n", w, (unsigned)v);
+                write(1, b, (size_t)n);
+            }
+        }
+    }
     for (int i = 0; i < 64; i++) {
         uintptr_t v = ((uintptr_t *)sp)[i];
         if (((v >= 0x40000000u && v < 0x40200000u) || (v >= 0x2f800000u && v < 0x2f900000u)) && (v & 1) == 0) {
@@ -888,6 +902,12 @@ void llgo_osal_clic_dispatch(uint32_t raw_mcause) {
 void llgo_osal_set_isr(int32_t n, void *f, void *arg) {
     if (n < 0 || (uint32_t)n >= OSAL_INT_COUNT) {
         return;
+    }
+    {
+        char b[96];
+        int m = snprintf(b, sizeof b, "isr-reg: n=%d fn=%x arg=%x\n",
+                         (int)n, (unsigned)(uintptr_t)f, (unsigned)(uintptr_t)arg);
+        write(1, b, (size_t)m);
     }
     s_rom_slots[n].fn = (osal_isr_fn)f;
     s_rom_slots[n].arg = arg;
