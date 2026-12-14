@@ -226,3 +226,26 @@ void llgo_bt_clock_dump(void)
     printf("[clkdump] hps+40 %08x hps+180 %08x hps+1e0 %08x hps+68 %08x\n",
            hps[0x40/4], hps[0x180/4], hps[0x1e0/4], hps[0x68/4]);
 }
+
+/* ---- interrupt-path diagnosis for the silent radio ----
+ * The BT radio lines (MAC src 124 -> CLIC line 3, BB src 133 -> line 4)
+ * showed zero deliveries while the SPP server idled. Distinguish "the
+ * hardware never asserts" from "the assert never reaches the CPU":
+ * dump the interrupt-matrix map/level registers and the CLIC CSR state
+ * (mtvt, mintie, mintip, mintstatus) as seen by the CPU. */
+void llgo_bt_intr_diag(void)
+{
+    extern int printf(const char *, ...);
+    volatile uint32_t *im = (volatile uint32_t *)(uintptr_t)0x20585000u; /* INTR0 */
+    uint32_t mtvec, mtvt, mintstatus, mintthresh;
+    __asm__ volatile("csrr %0, mtvec" : "=r"(mtvec));
+    __asm__ volatile("csrr %0, 0x307" : "=r"(mtvt));
+    __asm__ volatile("csrr %0, 0xfb1" : "=r"(mintstatus));
+    __asm__ volatile("csrr %0, 0x347" : "=r"(mintthresh));
+    /* matrix is indexed by source: src124 (BT MAC) at +124*4=0x1f0,
+     * src133 (BT BB) at +133*4=0x214, src125 at +0x1f4 for contrast. */
+    printf("[intrdiag] src124=%08x src125=%08x src133=%08x src134=%08x\n",
+           im[124u], im[125u], im[133u], im[134u]);
+    printf("[intrdiag] mtvec=%08x mtvt=%08x mintstatus=%08x mintthresh=%08x\n",
+           mtvec, mtvt, mintstatus, mintthresh);
+}

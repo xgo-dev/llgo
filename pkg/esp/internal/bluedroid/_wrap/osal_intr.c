@@ -138,6 +138,17 @@ volatile uint32_t llgo_osal_isr_nest;
  * most recent mcause, and a small ring of the last 8 causes. Pure counters,
  * no printing (trap-safe). */
 volatile uint32_t llgo_osal_trap_count;
+
+extern volatile uint32_t llgo_osal_trap_count;
+extern volatile uint32_t llgo_osal_trap_last_cause;
+extern volatile uint32_t llgo_osal_yield_from_isr_count;
+extern volatile uint32_t llgo_osal_isr_pc[];
+extern volatile uint32_t llgo_osal_isr_pc_n;
+
+uint32_t llgo_osal_trap_count_get(void) { return llgo_osal_trap_count; }
+uint32_t llgo_osal_trap_last_get(void) { return llgo_osal_trap_last_cause; }
+uint32_t llgo_osal_isr_yield_get(void) { return llgo_osal_yield_from_isr_count; }
+uint32_t llgo_osal_isr_pc_last_get(void) { return llgo_osal_isr_pc_n ? llgo_osal_isr_pc[(llgo_osal_isr_pc_n - 1) % 8] : 0; }
 volatile uint32_t llgo_osal_trap_last_cause;
 volatile uint32_t llgo_osal_trap_ring[8];
 volatile uint32_t llgo_osal_trap_ring_idx;

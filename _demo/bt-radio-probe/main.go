@@ -26,6 +26,18 @@ import (
 //go:linkname btClockDump C.llgo_bt_clock_dump
 func btClockDump()
 
+//go:linkname trapCountGet C.llgo_osal_trap_count_get
+func trapCountGet() uint32
+
+//go:linkname isrYieldGet C.llgo_osal_isr_yield_get
+func isrYieldGet() uint32
+
+//go:linkname isrPcLastGet C.llgo_osal_isr_pc_last_get
+func isrPcLastGet() uint32
+
+//go:linkname btIntrDiag C.llgo_bt_intr_diag
+func btIntrDiag()
+
 func main() {
 	println("=== bt-radio-probe: classic + BLE side by side ===")
 
@@ -35,15 +47,21 @@ func main() {
 	}
 	println("B1 PASS bt.Init ready=", bt.Ready())
 
-	if err := ble.Init(); err != nil {
-		println("WARN ble.Init:", err.Error())
-	} else {
-		btClockDump()
-		op, err := ble.StartAdvertising(ble.AdvParams{Name: "s31-radioprobe"})
-		if err != nil {
-			println("FAIL StartAdvertising:", err.Error())
+	// BLE advertising asserts inside the controller firmware (id 711) and is
+	// disabled for the classic-radio verdict; re-enable for the BLE verdict
+	// once the scheduler issue is closed.
+	const bleAdv = false
+	if bleAdv {
+		if err := ble.Init(); err != nil {
+			println("WARN ble.Init:", err.Error())
 		} else {
-			println("adv submitted op=", int(op))
+			btClockDump()
+			op, err := ble.StartAdvertising(ble.AdvParams{Name: "s31-radioprobe"})
+			if err != nil {
+				println("FAIL StartAdvertising:", err.Error())
+			} else {
+				println("adv submitted op=", int(op))
+			}
 		}
 	}
 
@@ -57,10 +75,89 @@ func main() {
 		println("FAIL SPPListen:", err.Error())
 		return
 	}
-	println("SPP listening SCN=1; scanning window open (classic + BLE)")
+	println("SPP listening SCN=1; resident accept loop - board is discoverable now")
 
-	for i := 0; i < 90; i++ {
+	// Interrupt-delivery verdict: does the BT radio interrupt actually reach
+	// the OSAL dispatcher while the server idles? Rising trap count = the
+	// line fires and something consumes it; flat count with a growing
+	// yield count = unregistered lines; both flat = the interrupt never
+	// arrives.
+	for i := 0; i < 5; i++ {
+		if i == 1 {
+			btIntrDiag()
+		}
+		c0, y0 := trapCountGet(), isrYieldGet()
 		time.Sleep(2 * time.Second)
-		println("alive", i)
+		println("irq probe", i, "trap", int(trapCountGet()-c0), "yield", int(isrYieldGet()-y0), "pc=0x", pcHex(isrPcLastGet()))
 	}
+
+	// Resident accept loop: the board stays discoverable and accept-waiting
+	// indefinitely, so the peer can run inquiry/l2ping/rfcomm at leisure.
+	round := 0
+	for {
+		round++
+		conn, err := bt.SPPAccept(60000)
+		if err != nil {
+			if err == bt.ErrBusy {
+				time.Sleep(1 * time.Second)
+				continue
+			}
+			println("accept round", round, "err:", err.Error())
+			continue
+		}
+		println("round", round, "CONNECTED handle=", int(conn.Handle()), "addr=", conn.AddrString())
+
+		// B4 data exchange: 25 x 512 B frames (0x30+seq), then a 1 KiB marker back.
+		const wantFrames = 25
+		const frameLen = 512
+		buf := make([]byte, frameLen)
+		rxTotal, bad := 0, 0
+		for frame := 0; frame < wantFrames; frame++ {
+			got := 0
+			for got < frameLen {
+				n, rerr := conn.Read(buf[got:], 5000)
+				if rerr != nil || n <= 0 {
+					break
+				}
+				got += n
+			}
+			if got != frameLen {
+				println("short frame", frame, "got", got)
+				bad++
+				break
+			}
+			ok := true
+			for i := 0; i < frameLen; i++ {
+				if buf[i] != byte(0x30+frame+i) {
+					ok = false
+					break
+				}
+			}
+			if !ok {
+				bad++
+				println("bad frame", frame)
+			}
+			rxTotal += got
+		}
+		println("rx=", rxTotal, "bad=", bad)
+
+		marker := make([]byte, 1024)
+		for i := 0; i < len(marker); i++ {
+			marker[i] = byte(0x40 + i)
+		}
+		sent, werr := conn.Write(marker, 5000)
+		println("markerSent=", sent == len(marker), "sent=", sent, "err=", werr == nil)
+
+		conn.Close()
+		println("round", round, "done; back to accept")
+	}
+}
+
+func pcHex(v uint32) string {
+	const digits = "0123456789abcdef"
+	buf := make([]byte, 8)
+	for i := 0; i < 8; i++ {
+		buf[7-i] = digits[(v>>(uint(i)*4))&0xf]
+	}
+	return string(buf)
 }
