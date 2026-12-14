@@ -148,6 +148,24 @@ typedef struct {
 
 #define OSAL_ISR_RING_MAX 16
 static osal_isr_ring_t *s_isr_rings[OSAL_ISR_RING_MAX];
+/* Create-time item sizes, mirrored from the Go queue registry at
+ * llgo_osal_queue_create - plain stores so ISR-context reads never touch
+ * Go (a sync.Mutex call from an ISR wedges the single-hart scheduler). */
+static uint32_t s_isr_ring_size[OSAL_ISR_RING_MAX + 1];
+
+uint32_t llgo_osal_isr_ring_size_hint(uint32_t handle) {
+    if (handle == 0 || handle > OSAL_ISR_RING_MAX) {
+        return 0;
+    }
+    return s_isr_ring_size[handle];
+}
+
+void llgo_osal_isr_ring_register_size(uint32_t handle, uint32_t size) {
+    if (handle == 0 || handle > OSAL_ISR_RING_MAX) {
+        return;
+    }
+    s_isr_ring_size[handle] = size;
+}
 
 /* Task-side helpers shared with queue_recv (called from Go via linkname). */
 /* Diagnostic: total ISR-staged posts since boot (timing-window forensics;
@@ -173,7 +191,17 @@ int32_t llgo_osal_isr_ring_put(uint32_t handle, void *item, uint32_t item_size) 
             return 0;
         }
         memset(r, 0, sizeof(*r));
-        r->item_size = item_size > 64 ? 64 : (uint32_t)item_size;
+        {
+            /* queue_send_from_isr passes item_size=0 (FreeRTOS keeps the
+             * size in the queue): take it from the C-side mirror the queue
+             * create fills - never call into Go here, this runs in true
+             * ISR context. */
+            uint32_t sz = item_size;
+            if (sz == 0) {
+                sz = llgo_osal_isr_ring_size_hint(handle);
+            }
+            r->item_size = sz > 64 ? 64 : sz;
+        }
         s_isr_rings[handle - 1] = r;
     }
     /* Same-hart producer/consumer: the mask only guards against re-entrant
@@ -1835,6 +1863,66 @@ int llgo_osal_coex_schm_flexible_period_set(uint8_t period) { return coex_schm_f
 uint8_t llgo_osal_coex_schm_flexible_period_get(void) { return coex_schm_flexible_period_get(); }
 void *llgo_osal_coex_schm_get_phase_by_idx(int idx) { return coex_schm_get_phase_by_idx(idx); }
 int llgo_osal_coex_configure_preemption_end_cb(bool is_register, int (*cb)(uint32_t)) { return coex_configure_preemption_end_cb(is_register, cb); }
+
+/* ---- counting semaphores over plain counters ----
+ * The channel-based Go semaphore path (select with one case per give/take)
+ * sits on the panic site of the B4 tear family; these C counters keep the
+ * OSI semaphore surface allocation-free and channel-free. Single hart:
+ * give (fiber or ISR) and take (fiber) interleave only through the IRQ
+ * mask, which is what the RMW below provides. */
+#define OSAL_CSEM_MAX 256
+static volatile uint32_t s_csem_val[OSAL_CSEM_MAX];
+static volatile uint32_t s_csem_max[OSAL_CSEM_MAX];
+
+static inline uint32_t osal_csem_idx(uintptr_t h) {
+    return h ? (uint32_t)((h - 1) % OSAL_CSEM_MAX) : 0;
+}
+
+static inline uint32_t osal_csem_take(uint32_t idx) {
+    uint32_t saved;
+    __asm__ volatile("csrrci %0, mstatus, 8" : "=r"(saved) :: "memory");
+    uint32_t old = s_csem_val[idx];
+    if (old > 0) {
+        s_csem_val[idx] = old - 1;
+    }
+    __asm__ volatile("csrsi mstatus, 8" ::: "memory");
+    return old;
+}
+
+/* Give caps at the create-time max and reports the drop (the old channel
+ * semaphore returned false on a full one - FreeRTOS gives on a full
+ * counting semaphore fail the same way). */
+uint32_t llgo_osal_csem_give(uintptr_t h) {
+    uint32_t idx = osal_csem_idx(h);
+    uint32_t saved;
+    __asm__ volatile("csrrci %0, mstatus, 8" : "=r"(saved) :: "memory");
+    uint32_t old = s_csem_val[idx];
+    if (old < s_csem_max[idx]) {
+        s_csem_val[idx] = old + 1;
+    }
+    __asm__ volatile("csrsi mstatus, 8" ::: "memory");
+    return old;
+}
+
+uint32_t llgo_osal_csem_take(uintptr_t h) {
+    uint32_t idx = osal_csem_idx(h);
+    return osal_csem_take(idx) > 0 ? 1u : 0u;
+}
+
+uint32_t llgo_osal_csem_count(uintptr_t h) {
+    uint32_t idx = osal_csem_idx(h);
+    uint32_t saved;
+    __asm__ volatile("csrrci %0, mstatus, 8" : "=r"(saved) :: "memory");
+    uint32_t v = s_csem_val[idx];
+    __asm__ volatile("csrsi mstatus, 8" ::: "memory");
+    return v;
+}
+
+void llgo_osal_csem_init(uintptr_t h, uint32_t max, uint32_t init) {
+    uint32_t idx = osal_csem_idx(h);
+    s_csem_max[idx] = max ? max : 1u;
+    s_csem_val[idx] = init > s_csem_max[idx] ? s_csem_max[idx] : init;
+}
 
 /* ---- sleep retention (S31 REGDMA): modem power management; P1 keeps the
  * modem always on, so every attach/detach reports "skipped" (the IDF

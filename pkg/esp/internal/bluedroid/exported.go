@@ -252,9 +252,16 @@ func osalMutexUnlock(h uintptr) int32 {
 
 // ---- queues ----
 
+//go:linkname cIsrRingRegisterSize C.llgo_osal_isr_ring_register_size
+func cIsrRingRegisterSize(h uintptr, size uint32)
+
 //export llgo_osal_queue_create
 func osalQueueCreate(len_, itemSize uint32) uintptr {
-	return allocQueue(len_, itemSize)
+	h := allocQueue(len_, itemSize)
+	// Mirror the item size for the C-side ISR ring (plain store; the ring
+	// must never call into Go from true ISR context).
+	cIsrRingRegisterSize(h, itemSize)
+	return h
 }
 
 //export llgo_osal_queue_delete

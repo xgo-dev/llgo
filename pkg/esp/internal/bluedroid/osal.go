@@ -208,7 +208,7 @@ func critExit() {
 // ---------------------------------------------------------------------------
 
 type semaphore struct {
-	ch chan struct{}
+	_ [0]byte // counter lives in the C-side table
 }
 
 var (
@@ -224,17 +224,27 @@ func allocSem(max, init uint32) uintptr {
 	if max == 0 {
 		max = 1
 	}
-	s := &semaphore{ch: make(chan struct{}, max)}
-	for i := uint32(0); i < init && i < max; i++ {
-		s.ch <- struct{}{}
-	}
+	s := &semaphore{}
 	sems = append(sems, s)
+	cSemInit(uintptr(len(sems)), max, init)
 	h := uintptr(len(sems))
 	blkMu.Lock()
 	semOwner[h] = owner
 	blkMu.Unlock()
 	return h
 }
+
+//go:linkname cSemInit C.llgo_osal_csem_init
+func cSemInit(h uintptr, max uint32, init uint32)
+
+//go:linkname cSemGive C.llgo_osal_csem_give
+func cSemGive(h uintptr) uint32
+
+//go:linkname cSemTake C.llgo_osal_csem_take
+func cSemTake(h uintptr) uint32
+
+//go:linkname cSemCount C.llgo_osal_csem_count
+func cSemCount(h uintptr) uint32
 
 func semByHandle(h uintptr) *semaphore {
 	semMu.Lock()
@@ -257,15 +267,12 @@ func freeSem(h uintptr) {
 // the restore.
 func semTake(h uintptr, tickMs uint32) (ok bool) {
 	cSpNote()
-	s := semByHandle(h)
-	if s == nil {
+	if semByHandle(h) == nil {
 		return false
 	}
 	// Zero-allocation fast path when semaphore is already available.
-	select {
-	case <-s.ch:
+	if cSemTake(h) != 0 {
 		return true
-	default:
 	}
 	if tickMs == 0 {
 		return false
@@ -273,17 +280,13 @@ func semTake(h uintptr, tickMs uint32) (ok bool) {
 	prev := curTaskValue()
 	if tickMs == timeBlocking {
 		// Sleep-poll, not channels or Go timers: the runtime's timer
-		// goroutine lives outside every scheduling bubble, so any
-		// time.NewTimer/time.After channel fired from it panics with
-		// "channel operation from outside synctest bubble". The fiber
+		// goroutine lives outside every scheduling bubble. The fiber
 		// sleep is WFI-based and legal from any goroutine.
 		for {
 			parkIdle()
-			select {
-			case <-s.ch:
+			if cSemTake(h) != 0 {
 				slotSet(prev)
 				return true
-			default:
 			}
 			time.Sleep(queuePollSlice)
 		}
@@ -295,11 +298,9 @@ func semTake(h uintptr, tickMs uint32) (ok bool) {
 	// pointers in registers).
 	deadline := time.Now().Add(time.Duration(tickMs) * time.Millisecond)
 	for {
-		select {
-		case <-s.ch:
+		if cSemTake(h) != 0 {
 			slotSet(prev)
 			return true
-		default:
 		}
 		if !time.Now().Before(deadline) {
 			slotSet(prev)
@@ -311,17 +312,10 @@ func semTake(h uintptr, tickMs uint32) (ok bool) {
 }
 
 func semGive(h uintptr) bool {
-	s := semByHandle(h)
-	if s == nil {
+	if semByHandle(h) == nil {
 		return false
 	}
-	select {
-	case s.ch <- struct{}{}:
-		return true
-	default:
-		// FreeRTOS xSemaphoreGive on a full counting semaphore fails.
-		return false
-	}
+	return cSemGive(h) != 0xffffffff
 }
 
 // ---------------------------------------------------------------------------

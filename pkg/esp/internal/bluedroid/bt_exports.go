@@ -29,11 +29,10 @@ func osalEspTimerMs() uint32 { return uint32(cEspTimerUs() / 1000) }
 
 //export llgo_osal_sem_count
 func osalSemCount(h uintptr) int32 {
-	s := semByHandle(h)
-	if s == nil {
+	if semByHandle(h) == nil {
 		return 0
 	}
-	return int32(len(s.ch))
+	return int32(cSemCount(h))
 }
 
 // ---- self-allocated timer handles ----
