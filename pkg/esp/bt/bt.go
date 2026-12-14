@@ -541,6 +541,11 @@ func Deinit() error {
 // Ready reports whether Init has completed and GAP control calls are legal.
 func Ready() bool { return readyBT() == 1 }
 
+// DebugEMS prints the controller's orca EMS pool table and tlsf heap map
+// (the same dump the firmware prints on its allocation-failure asserts).
+// Bare-metal diagnostics only; a no-op return value elsewhere.
+func DebugEMS() { diagDump() }
+
 // Backend names the BT host stack this firmware runs, for logs and
 // diagnostics: "bluedroid" for the classic build, "none" when the build
 // carries no host. The glue selects the backend; a program's own code never

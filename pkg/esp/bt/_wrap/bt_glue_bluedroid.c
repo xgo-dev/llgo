@@ -365,6 +365,16 @@ int32_t llgo_bt_ready(void)
     return s_ready;
 }
 
+/* Assert-time diagnostic dump (orca EMS pools + tlsf heap map), callable
+ * on demand - the same dump the compressed-assert handler prints. */
+void llgo_bt_assert_diag(unsigned int id, unsigned int p1, unsigned int p2);
+
+int32_t llgo_bt_diag_dump(void)
+{
+    llgo_bt_assert_diag(0, 0, 0);
+    return 0;
+}
+
 int32_t llgo_bt_init(void)
 {
     if (s_ready) {

@@ -107,6 +107,107 @@ if needle not in src:
 open(sys.argv[2], "w").write(src.replace(needle, patch, 1))
 PY
 
+# Patch btdm_log.c: dump the orca EMS pool table + tlsf heap map from the
+# compressed-assert handler. The controller firmware dies with a compressed
+# assert on allocation failure (e.g. id 711 = orca EMS calloc fail), and the
+# pool/heap state at that instant is the only reliable evidence of what
+# exhausted the orca mempool - dead code otherwise, one print per dead path.
+python3 - "$BT/porting_btdm/controller/btdm_common/src/btdm_log.c" "$WORK/patched/btdm_log.c" <<'INNERPY'
+import sys
+src = open(sys.argv[1]).read()
+
+diag = r"""
+/* ---- llgo: assert-time orca EMS pool + tlsf heap dump (diagnostics only) ---- */
+#include <stddef.h>
+extern uint32_t btdm_stat_malloc_total;
+extern uint32_t btdm_stat_malloc_fail;
+extern uint32_t btdm_stat_free_total;
+extern void *g_orca_mempool_env;
+extern unsigned int r_orca_ems_get_allocated_num(unsigned char id);
+extern unsigned int r_orca_ems_get_pool_free_num(unsigned char id);
+extern void r_orca_ems_get_pool_info(unsigned char id, void *out);
+extern unsigned int tlsf_size(void);
+extern void tlsf_walk_pool(void *pool, bool (*walker)(void *, size_t, int, void *), void *user);
+
+static bool llgo_tlsf_blk_walker(void *ptr, size_t size, int used, void *user)
+{
+    int *n = (int *)user;
+    if (*n < 96) {
+        esp_rom_printf("[emsdiag] blk %p size=%u used=%d\n", ptr, (unsigned)size, used);
+    }
+    (*n)++;
+    return true;
+}
+
+void llgo_bt_assert_diag(unsigned int id, unsigned int p1, unsigned int p2)
+{
+    unsigned char info[8];
+    esp_rom_printf("[emsdiag] assert id=%u p1=0x%x p2=0x%x\n", id, p1, p2);
+    esp_rom_printf("[emsdiag] osal malloc total=%u fail=%u free=%u\n",
+                   btdm_stat_malloc_total, btdm_stat_malloc_fail, btdm_stat_free_total);
+    extern unsigned char *llgo_ems_pool_raw(unsigned char id);
+    for (int i = 0; i < 14; i++) {
+        r_orca_ems_get_pool_info((unsigned char)i, info);
+        r_orca_ems_get_pool_info((unsigned char)(i | 0x80), info + 4);
+        esp_rom_printf("[emsdiag] ems[%02d] quota=%u lim=%u alloc=%u free=%u | sh quota=%u lim=%u alloc=%u free=%u\n",
+                       i,
+                       info[0] | (info[1] << 8),
+                       info[2] | (info[3] << 8),
+                       r_orca_ems_get_allocated_num((unsigned char)i),
+                       r_orca_ems_get_pool_free_num((unsigned char)i),
+                       info[4] | (info[5] << 8),
+                       info[6] | (info[7] << 8),
+                       r_orca_ems_get_allocated_num((unsigned char)(i | 0x80)),
+                       r_orca_ems_get_pool_free_num((unsigned char)(i | 0x80)));
+    }
+    /* raw pool structs: pool stride is 32 B, base ptr at +0x10; the anchor
+     * holds {+0: pool array A, +8: shadow array B (ids |0x80)} */
+    {
+        extern void *g_orca_ems_env;
+        void **anchor = &g_orca_ems_env;
+        unsigned int *envblk = (unsigned int *)anchor[0];
+        unsigned int *shadow = (unsigned int *)anchor[2];
+        esp_rom_printf("[emsdiag] anchor=%p envblk=%p shadow=%p\n", (void *)anchor, (void *)envblk, (void *)shadow);
+        for (int i = 0; i < 14; i++) {
+            unsigned int *pa = envblk + (i * 8);
+            unsigned int *pb = shadow + (i * 8);
+            esp_rom_printf("[emsdiag] p%02d A=[%08x %08x %08x %08x] B=[%08x %08x %08x %08x]\n",
+                           i, pa[0], pa[1], pa[2], pa[3], pb[0], pb[1], pb[2], pb[3]);
+        }
+    }
+    void **env = (void **)g_orca_mempool_env;
+    if (env != NULL && env[0] != NULL) {
+        esp_rom_printf("[emsdiag] orca env=%p tlsf=%p mem=%p bytes=%u\n",
+                       (void *)env, env[0], env[2], (unsigned)(unsigned int)env[3]);
+        int n = 0;
+        tlsf_walk_pool((char *)env[2] + tlsf_size(), llgo_tlsf_blk_walker, &n);
+        esp_rom_printf("[emsdiag] blocks=%d\n", n);
+    } else {
+        esp_rom_printf("[emsdiag] orca env=%p tlsf not created\n", (void *)env);
+    }
+}
+"""
+
+anchors = [
+    ("wr_btdm_compressed_assert_x2(uint32_t id, uint32_t p1, uint32_t p2)\n{\n    btdm_log_exception_dump();",
+     "wr_btdm_compressed_assert_x2(uint32_t id, uint32_t p1, uint32_t p2)\n{\n    llgo_bt_assert_diag(id, p1, p2);\n    btdm_log_exception_dump();"),
+    ("wr_btdm_compressed_assert_x1(uint32_t id, uint32_t p1)\n{\n    btdm_log_exception_dump();",
+     "wr_btdm_compressed_assert_x1(uint32_t id, uint32_t p1)\n{\n    llgo_bt_assert_diag(id, p1, 0);\n    btdm_log_exception_dump();"),
+    ("wr_btdm_compressed_assert_x0(uint32_t id)\n{\n    btdm_log_exception_dump();",
+     "wr_btdm_compressed_assert_x0(uint32_t id)\n{\n    llgo_bt_assert_diag(id, 0, 0);\n    btdm_log_exception_dump();"),
+    ("void IRAM_ATTR\nwr_btdm_assert(const char *file, int line, int p0, int p1)",
+     "void llgo_bt_assert_diag(unsigned int id, unsigned int p1, unsigned int p2);\n\nvoid IRAM_ATTR\nwr_btdm_assert(const char *file, int line, int p0, int p1)"),
+    ("wr_btdm_assert(const char *file, int line, int p0, int p1)\n{\n    btdm_log_exception_dump();",
+     "wr_btdm_assert(const char *file, int line, int p0, int p1)\n{\n    llgo_bt_assert_diag((unsigned int)line, (unsigned int)p0, (unsigned int)p1);\n    btdm_log_exception_dump();"),
+]
+for needle, repl in anchors:
+    if needle not in src:
+        sys.stderr.write("error: btdm_log.c assert anchor not found: %s\n" % needle.split("(")[0])
+        sys.exit(1)
+    src = src.replace(needle, repl, 1)
+open(sys.argv[2], "w").write(src + diag)
+INNERPY
+
 # Assemble clang response file
 RSP="$WORK/cflags.rsp"
 {
@@ -226,6 +327,8 @@ while IFS= read -r line; do
         ''|\#*) continue ;;
         porting_btdm/transport/src/hci_cmd_proc)
             SRCS+=("$WORK/patched/hci_cmd_proc.c") ;;
+        porting_btdm/controller/btdm_common/src/btdm_log)
+            SRCS+=("$WORK/patched/btdm_log.c") ;;
         host/bluedroid/btc/profile/std/spp/btc_spp)
             SRCS+=("$WORK/patched/btc_spp.c") ;;
         *)

@@ -26,6 +26,9 @@ func deinitBT() int32
 //go:linkname readyBT C.llgo_bt_ready
 func readyBT() int32
 
+//go:linkname diagDump C.llgo_bt_diag_dump
+func diagDump() int32
+
 //go:linkname backendName C.llgo_bt_backend_name
 func backendName(buf *uint8, n int32) int32
 
