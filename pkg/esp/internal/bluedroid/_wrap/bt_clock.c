@@ -194,3 +194,26 @@ void modem_clock_select_lp_clock_source(shared_periph_module_t module,
 void modem_clock_deselect_lp_clock_source(shared_periph_module_t module) {
     (void)module; /* symmetric stub: this build never deselects */
 }
+
+/* ---- radio bring-up diagnosis: dump the modem clock windows ----
+ * Compare against what hp_sys_clkrst_modem_on()/modem_clock_module_enable()
+ * wrote; a bit that reads back clear is a write that never took effect. */
+static int s_clkdump_n;
+void llgo_bt_clock_dump(void)
+{
+    extern int printf(const char *, ...);
+    volatile uint32_t *sys = (volatile uint32_t *)(uintptr_t)0x20109C00u;
+    volatile uint32_t *lpc = (volatile uint32_t *)(uintptr_t)0x2010F000u;
+    volatile uint32_t *hps = (volatile uint32_t *)(uintptr_t)0x20587000u;
+    printf("[clkdump] seq=%d\n", s_clkdump_n++);
+    for (int w = 0; w < 16; w += 4) {
+        printf("[clkdump] sys+%02x %08x %08x %08x %08x\n", w * 4,
+               sys[w], sys[w+1], sys[w+2], sys[w+3]);
+    }
+    for (int w = 0; w < 16; w += 4) {
+        printf("[clkdump] lpc+%02x %08x %08x %08x %08x\n", w * 4,
+               lpc[w], lpc[w+1], lpc[w+2], lpc[w+3]);
+    }
+    printf("[clkdump] hps+40 %08x hps+180 %08x hps+1e0 %08x hps+68 %08x\n",
+           hps[0x40/4], hps[0x180/4], hps[0x1e0/4], hps[0x68/4]);
+}

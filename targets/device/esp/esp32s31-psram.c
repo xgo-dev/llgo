@@ -36,6 +36,7 @@
  * _write is provided by targets/device/esp/esp32s31.c (USB-Serial/JTAG).
  */
 extern ssize_t _write(int fd, const void *buf, size_t count);
+extern int printf(const char *, ...);
 
 static unsigned strlen_(const char *s) { unsigned n = 0; while (s[n]) n++; return n; }
 
@@ -290,14 +291,10 @@ static void modem_domain_on(void) {
     v |= (1u << 2);       /* modem core clk en */
     v |= (1u << 4);       /* modem pll clk en */
     v &= ~(1u << 1);      /* deassert modem rst */
-    v &= ~(1u << 5);      /* modem xtal off */
-    *modem_conf = v;
-    v = *modem_conf;
+    v |= (1u << 5);       /* keep modem_xtal_clk_en on (BT BB's reference) */
     v |= (1u << 3);       /* modem_clk_source_sel = pll */
     *modem_conf = v;
-    v = *modem_conf;
-    v |= (1u << 5);       /* re-enable modem_xtal_clk_en */
-    *modem_conf = v;
+    printf("[psram] modem_conf now=0x%08x (bit5 xtal must be 1)\n", *modem_conf);
 
     /* ICG bitmaps: cover all four PMU states so nothing gates the domain in
      * HP_ACTIVE. SYSCON power_st (+0xc): fe[15:12] bt[19:16] wifi[23:20]

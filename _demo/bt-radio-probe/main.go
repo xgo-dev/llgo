@@ -17,10 +17,14 @@ package main
 
 import (
 	"time"
+	_ "unsafe"
 
 	"github.com/xgo-dev/llgo/pkg/esp/ble"
 	"github.com/xgo-dev/llgo/pkg/esp/bt"
 )
+
+//go:linkname btClockDump C.llgo_bt_clock_dump
+func btClockDump()
 
 func main() {
 	println("=== bt-radio-probe: classic + BLE side by side ===")
@@ -34,6 +38,7 @@ func main() {
 	if err := ble.Init(); err != nil {
 		println("WARN ble.Init:", err.Error())
 	} else {
+		btClockDump()
 		op, err := ble.StartAdvertising(ble.AdvParams{Name: "s31-radioprobe"})
 		if err != nil {
 			println("FAIL StartAdvertising:", err.Error())
