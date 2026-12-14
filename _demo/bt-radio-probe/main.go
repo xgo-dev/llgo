@@ -38,6 +38,9 @@ func isrPcLastGet() uint32
 //go:linkname btIntrDiag C.llgo_bt_intr_diag
 func btIntrDiag()
 
+//go:linkname btEmsDump C.llgo_bt_ems_dump
+func btEmsDump()
+
 func main() {
 	println("=== bt-radio-probe: classic + BLE side by side ===")
 
@@ -50,12 +53,12 @@ func main() {
 	// BLE advertising asserts inside the controller firmware (id 711) and is
 	// disabled for the classic-radio verdict; re-enable for the BLE verdict
 	// once the scheduler issue is closed.
-	const bleAdv = false
+	const bleAdv = true
 	if bleAdv {
 		if err := ble.Init(); err != nil {
 			println("WARN ble.Init:", err.Error())
 		} else {
-			btClockDump()
+			btEmsDump()
 			op, err := ble.StartAdvertising(ble.AdvParams{Name: "s31-radioprobe"})
 			if err != nil {
 				println("FAIL StartAdvertising:", err.Error())

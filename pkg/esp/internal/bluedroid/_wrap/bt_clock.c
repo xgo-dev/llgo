@@ -249,3 +249,25 @@ void llgo_bt_intr_diag(void)
     printf("[intrdiag] mtvec=%08x mtvt=%08x mintstatus=%08x mintthresh=%08x\n",
            mtvec, mtvt, mintstatus, mintthresh);
 }
+
+/* Dump the orca EMS/tlsf pool area near the assertion-time context pointer
+ * (0x2f0669f4 landed in .bss): a null or all-zero pool head means the pool
+ * was never created; garbage in the block chain means it was corrupted. */
+void llgo_bt_ems_dump(void)
+{
+    extern int printf(const char *, ...);
+    volatile uint32_t *base = (volatile uint32_t *)(uintptr_t)0x2f066900u;
+    for (int w = 0; w < 0x140u; w += 4) {
+        printf("[emsdump] %08x %08x %08x %08x\n",
+               base[w], base[w+1], base[w+2], base[w+3]);
+        base += 0; /* silence potential compiler reorder assumptions */
+        base = (volatile uint32_t *)(uintptr_t)0x2f066900u;
+        break; /* replaced below */
+    }
+    /* simple linear dump */
+    for (uint32_t addr = 0x2f066600u; addr < 0x2f066a80u; addr += 16u) {
+        volatile uint32_t *r = (volatile uint32_t *)(uintptr_t)addr;
+        printf("[emsdump] %08x %08x %08x %08x %08x\n",
+               addr, r[0], r[1], r[2], r[3]);
+    }
+}

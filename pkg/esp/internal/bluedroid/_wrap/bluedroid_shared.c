@@ -92,6 +92,12 @@ esp_err_t llgo_bluedroid_acquire(void) {
 
     esp_err_t err;
     esp_bt_controller_config_t cfg = BT_CONTROLLER_INIT_CONFIG_DEFAULT();
+    /* The orca EMS/tlsf pool is sized 1024*(max_acl_conn+2) = 4 KB with the
+     * two-connection default; BTDM (BLE+BREDR) brings both stacks up from
+     * that same pool and exhausts it before the first over-the-air
+     * procedure, killing the radio scheduler (orca EMS calloc assert,
+     * co_sys.c:711). Eight connections give the pool 10 KB. */
+    cfg.bredr.max_acl_conn = 8;
     err = esp_bt_controller_init(&cfg);
     if (err != ESP_OK && err != ESP_ERR_INVALID_STATE) {
         printf("bluedroid: controller_init failed=%d\n", (int)err);
