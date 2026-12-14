@@ -1029,22 +1029,40 @@ uint32_t llgo_osal_get_free_heap_size(void) {
  * hit it at least once per wrap period - the blob calls it at timer and
  * poll granularity, far above that. (A call exactly between the wrap and the
  * next observation would be off by one wrap; accepted for P1.) */
+/* Cycle-CSR-to-microsecond factor, calibrated once against the ROM's
+ * ets_delay_us. The old build hardcoded 240 MHz (the esp-emu model); on
+ * real silicon the CPU runs from the 40 MHz XTAL (no CPU-PLL bring-up),
+ * which made every blob timer/scheduler deadline run 6x slow - the BT
+ * radio scheduler never came up over the wire. */
+static uint32_t s_cycles_per_us = 240; /* emu default until calibrated */
+static int s_cyc_calibrated;
+
+static void osal_cycles_calibrate(void) {
+    extern void ets_delay_us(uint32_t us);
+    uint32_t c0, c1;
+    __asm__ volatile("csrr %0, cycle" : "=r"(c0));
+    ets_delay_us(2000);
+    __asm__ volatile("csrr %0, cycle" : "=r"(c1));
+    uint32_t delta = c1 - c0; /* ~2 ms worth of cycles */
+    if (delta > 20000u) {     /* sanity: at least 10 cycles/us */
+        s_cycles_per_us = delta / 2000u;
+    }
+    s_cyc_calibrated = 1;
+}
+
 int64_t llgo_osal_esp_timer_get_time(void) {
-    /* The cycle CSR advances at the HP core frequency, 240 MHz on this
-     * target (runtime's baremetalCpuMHz). Converting with *100/24 produced
-     * microseconds a thousand times too small an interval - i.e. a clock
-     * running 1000x fast, which made every blob timer deadline expire
-     * instantly and drove the timer task into dispatching half-initialized
-     * entries (the jump-to-zero at the scan boundary). */
     static uint32_t s_last_lo;
     static int64_t s_base_us;
-    uint32_t lo;
+    if (!s_cyc_calibrated) {
+        osal_cycles_calibrate();
+    }
+    uint32_t lo, cpu = s_cycles_per_us;
     __asm__ volatile ("csrr %0, cycle" : "=r"(lo));
     if (lo < s_last_lo) {
-        s_base_us += (int64_t)4294967296u / 240;
+        s_base_us += (int64_t)4294967296u / cpu;
     }
     s_last_lo = lo;
-    return s_base_us + (int64_t)lo / 240; /* 240 MHz -> us */
+    return s_base_us + (int64_t)lo / cpu;
 }
 
 /* _get_time: wall-clock seconds; no RTC on the baremetal target, so 0. The
