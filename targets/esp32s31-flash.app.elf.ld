@@ -18,7 +18,7 @@
 # maps linearly inside its page pair. The offsets chain from SIZEOF, which is
 # exactly the byte count the writer stores per section.
 
-STACK_SIZE = 16K;
+STACK_SIZE = 8K;
 
 /* Default entry point */
 ENTRY(_start)

@@ -148,6 +148,65 @@ func gcPanic(s *c.Char) {
 	c.Exit(2)
 }
 
+// size-class histogram counters (see Alloc)
+var oomHist [7]uint64
+var oomHistBytes [7]uint64
+
+// gcOOMDiag prints the failing request and the fixed-window heap state.
+// Baremetal heaps cannot grow, so an exhaustion here is a budget problem:
+// the console line answers "who asked, and how full was the window" without
+// a debugger. Plain console writes (no Go allocations) - this runs inside
+// the allocator with the world stopped.
+//go:linkname arenaUsedGet C.llgo_osal_arena_used_get
+func arenaUsedGet() uint32
+
+func gcOOMDiag(neededBytes uintptr) {
+	var buf [256]byte
+	// manual formatting: request, window, live blocks, total allocs
+	p := buf[:0]
+	p = append(p, "\n[gc] oom need="...)
+	p = appendUint(p, uint64(neededBytes))
+	p = append(p, " window="...)
+	p = appendUint(p, uint64(heapEnd-heapStart))
+	if au := arenaUsedGet(); au != 0xffffffff {
+		p = append(p, " arenaUsed="...)
+		p = appendUint(p, uint64(au))
+	}
+	p = append(p, " liveBlocks="...)
+	p = appendUint(p, uint64(gcTotalBlocks-gcFreedBlocks))
+	p = append(p, " mallocs="...)
+	p = appendUint(p, gcMallocs)
+	p = append(p, ']')
+	// per-bucket: <count>x<bytes> for >64B classes
+	for i := 2; i < len(oomHist); i++ {
+		if oomHist[i] == 0 {
+			continue
+		}
+		p = append(p, ' ', 'b')
+		p = append(p, '0'+byte(i-2))
+		p = append(p, '=')
+		p = appendUint(p, oomHist[i])
+		p = append(p, '/')
+		p = appendUint(p, oomHistBytes[i])
+	}
+	p = append(p, '\n')
+	c.Fputs((*c.Char)(unsafe.Pointer(&buf[0])), c.Stdout)
+}
+
+func appendUint(p []byte, v uint64) []byte {
+	var tmp [20]byte
+	i := len(tmp)
+	for {
+		i--
+		tmp[i] = byte('0' + v%10)
+		v /= 10
+		if v == 0 {
+			break
+		}
+	}
+	return append(p, tmp[i:]...)
+}
+
 // blockFromAddr returns a block given an address somewhere in the heap (which
 // might not be heap-aligned).
 func blockFromAddr(addr uintptr) uintptr {
@@ -363,6 +422,21 @@ func Alloc(size uintptr) unsafe.Pointer {
 
 	gcTotalAlloc += uint64(size)
 	gcMallocs++
+	// size-class histogram for the OOM diagnostic (bucket boundaries in
+	// bytes; last bucket is open-ended)
+	{
+		b := 0
+		switch {
+		case size > 16384: b = 6
+		case size > 4096: b = 5
+		case size > 1024: b = 4
+		case size > 256: b = 3
+		case size > 64: b = 2
+		case size > 16: b = 1
+		}
+		oomHist[b]++
+		oomHistBytes[b] += uint64(size)
+	}
 
 	neededBlocks := (size + (bytesPerBlock - 1)) / bytesPerBlock
 	gcTotalBlocks += uint64(neededBlocks)
@@ -403,6 +477,10 @@ func Alloc(size uintptr) unsafe.Pointer {
 					// Unfortunately the heap could not be increased. This
 					// happens on baremetal systems for example (where all
 					// available RAM has already been dedicated to the heap).
+					// Diagnostic: report the request and the fixed-window heap
+					// state so an exhaustion root cause is visible on the
+					// console (baremetal has no other heap-growth source).
+					gcOOMDiag(neededBlocks * bytesPerBlock)
 					gcPanic(c.Str("out of memory"))
 				}
 			}

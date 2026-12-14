@@ -309,16 +309,28 @@ void llgo_btdm_broker_step(const char *name) {
 }
 
 /* bt_osi_mem_* (porting/mem/bt_osi_mem.c in upstream): plain heap wrappers;
- * the internal variants use the same single SRAM heap in this build. */
+ * the internal variants use the same single SRAM heap in this build.
+ *
+ * These MUST NOT ride the bare-metal malloc(): llgo --wrap=malloc routes it
+ * to the Go GC heap, and the Bluedroid host's init-time allocation wave
+ * (BTC/BTU queues, BT_HDR pools, GATT caches - IDF measures ~70 KiB for the
+ * SPP stack alone) exhausts the SRAM GC window and dies as a Go "out of
+ * memory" panic. Route them through the GC-invisible OSAL arena instead,
+ * same boundary-tag pool the WiFi/coex blobs already share (llgo_osal_*
+ * are the OSI-table entries into osal_arena_malloc). */
 #include <stdlib.h>
 #include <string.h>
-void *bt_osi_mem_malloc(size_t size) { return malloc(size); }
-void *bt_osi_mem_calloc(size_t n, size_t size) { return calloc(n, size); }
-void bt_osi_mem_free(void *ptr) { free(ptr); }
-void *bt_osi_mem_realloc(void *ptr, size_t size) { return realloc(ptr, size); }
-void *bt_osi_mem_malloc_internal(size_t size) { return malloc(size); }
-void *bt_osi_mem_calloc_internal(size_t n, size_t size) { return calloc(n, size); }
-void bt_osi_mem_free_internal(void *ptr) { free(ptr); }
+extern void *llgo_osal_malloc(size_t size);
+extern void *llgo_osal_wifi_calloc(size_t n, size_t size);
+extern void llgo_osal_free(void *p);
+extern void *llgo_osal_wifi_realloc(void *p, size_t size);
+void *bt_osi_mem_malloc(size_t size) { return llgo_osal_malloc(size); }
+void *bt_osi_mem_calloc(size_t n, size_t size) { return llgo_osal_wifi_calloc(n, size); }
+void bt_osi_mem_free(void *ptr) { llgo_osal_free(ptr); }
+void *bt_osi_mem_realloc(void *ptr, size_t size) { return llgo_osal_wifi_realloc(ptr, size); }
+void *bt_osi_mem_malloc_internal(size_t size) { return llgo_osal_malloc(size); }
+void *bt_osi_mem_calloc_internal(size_t n, size_t size) { return llgo_osal_wifi_calloc(n, size); }
+void bt_osi_mem_free_internal(void *ptr) { llgo_osal_free(ptr); }
 
 /* esp_security crypto lock API (esp_crypto_lock.c): one global recursive
  * lock is the upstream shape; the periph clock enable is a no-op because the
@@ -378,18 +390,12 @@ __attribute__((weak)) int bt_prf_task_deinit(void) { return 0; }
 __attribute__((weak)) int bt_prf_task_post(uintptr_t fn, uintptr_t arg) { (void)fn; (void)arg; return -1; }
 
 /* ==========================================================================
- * C heap pool: newlib's _sbrk grows from _end upward - the same region the
- * llgo GC (tinygogc) carves its blocks from (its design reserves a 2 KiB
- * bottom sliver for libc, but nothing enforces that on the malloc side). The
- * classic stack is the first build whose C-heap appetite is large enough
- * (Bluedroid pools + BT_HDRs + osi queues) to march into GC blocks, which
- * surfaced as a mid-run "out of memory" panic from the Go allocator.
- *
- * Bound the C heap to its own static pool: _sbrk hands out memory from here
- * only, the linker places the pool in .bss, and the GC window (_heapStart =
- * _end) starts above it. 192 KiB covers the classic stack's budget with
- * headroom (IDF measured ~70 KiB for the SPP stack's internal allocations);
- * a request beyond the pool fails loudly with the running total.
+ * C heap guard pool: newlib's _sbrk would grow from _end upward - the same
+ * region the llgo GC (tinygogc) carves its blocks from. Bare-metal malloc is
+ * wrapped to the Go allocator (--wrap=malloc), so the only _sbrk customer
+ * left is newlib stdio metadata; bound it to a small static pool so a stray
+ * _sbrk customer can never march into GC blocks. (The Bluedroid allocations
+ * that once exhausted the GC window are routed to the OSAL arena above.)
  * ========================================================================== */
 /* With llgo's --wrap=malloc routing malloc/calloc/free to the Go allocator,
  * newlib _sbrk is only touched by tiny stdio metadata. Keep a small 4 KiB

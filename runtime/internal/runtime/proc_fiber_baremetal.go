@@ -297,6 +297,15 @@ func RunMain() {
 			c.Exit(2)
 		}
 		swapToBaremetalG(gp)
+		// A fiber that swapped away with _Gdead has run goexitBackend: its
+		// stack and context must be reaped here, on the bootstrap stack (a
+		// fiber cannot free the stack it is executing on). Without this reap
+		// every goroutine exit leaks its whole fiber stack - a radio stack
+		// that spawns short-lived fibers per timer fire drains any pool or
+		// heap window in seconds.
+		if readgstatus(gp) == _Gdead {
+			freeBaremetalFiber(gp)
+		}
 	}
 }
 

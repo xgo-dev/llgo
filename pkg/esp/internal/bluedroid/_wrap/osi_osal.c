@@ -621,7 +621,7 @@ volatile uint32_t llgo_osal_alloc_max;
  * reclaimed and zeroed mid-session. Serve all OSAL C allocations from a
  * static .bss arena invisible to the Go GC.
  */
-#define OSAL_ARENA_SIZE   (144 * 1024)
+#define OSAL_ARENA_SIZE   (96 * 1024)
 #define OSAL_ARENA_ALIGN  8u
 #define OSAL_BLK_HDR      sizeof(size_t)
 #define OSAL_BLK_FTR      sizeof(size_t)
@@ -1009,6 +1009,12 @@ void *llgo_osal_wifi_zalloc(size_t size) {
 }
 
 /* _get_free_heap_size: non-GC arena free bytes (blob uses it for flow control). */
+void llgo_osal_arena_stats(uint32_t *used, uint32_t *total) {
+    osal_arena_ensure_init();
+    if (used) *used = (uint32_t)s_osal_arena_used;
+    if (total) *total = (uint32_t)OSAL_ARENA_SIZE;
+}
+
 uint32_t llgo_osal_get_free_heap_size(void) {
     if (s_osal_arena_used >= OSAL_ARENA_SIZE) return 0;
     return (uint32_t)(OSAL_ARENA_SIZE - s_osal_arena_used);
