@@ -1500,14 +1500,20 @@ void llgo_osal_wifi_clock_enable(void) {
     conf |= (1u << 5);                         /* re-enable modem_xtal_clk_en */
     OSAL_REG32(0x20587000u + 0x1e0u) = conf;
 
-    /* 3. Ungate all modem/wifi/fe/coex clocks and ICG bitmaps across PMU codes 0..3 */
+    /* The blob calls this around every radio window. The POWER_ST registers
+     * (+0x0c / +0x20) carry the per-PMU-state ICG maps the BT bring-up
+     * programmed (bt/fe 0x4, other domains 0x6 - the IDF working state), and
+     * the old direct all-F stores here re-gated modem domains mid-window:
+     * half-gated APB writes during active radio windows tore heap objects
+     * byte-shifted (the "index out of range" family, B4-FAULT-REPORT
+     * round 14). Full-power policy: root clocks stay on, POWER_ST stays
+     * exactly as the bring-up left it, per-window clock enable/disable are
+     * no-ops. The OR-writes below only ever set already-set bits. */
     OSAL_REG32(OSAL_MODEMSYS_BASE + 0x04u) |= 0x3E001001u;
     OSAL_REG32(OSAL_MODEMSYS_BASE + 0x08u) |= 0x700000FFu;
-    OSAL_REG32(OSAL_MODEMSYS_BASE + 0x0cu) = 0xFFFFFF00u;
     OSAL_REG32(OSAL_MODEMSYS_BASE + 0x14u) |= 0x003FFFFFu;
     OSAL_REG32(OSAL_MODEM_LPCON_BASE + 0x18u) |= 0x0000000Fu;
     OSAL_REG32(OSAL_MODEM_LPCON_BASE + 0x1cu) |= 0x0000001Fu;
-    OSAL_REG32(OSAL_MODEM_LPCON_BASE + 0x20u) = 0xFFFF0000u;
 }
 
 /* wifi_reset_mac, same reference: pulse MODEM_SYSCON.modem_rst_conf
@@ -1520,10 +1526,9 @@ void llgo_osal_wifi_reset_mac_impl(void) {
 }
 
 void llgo_osal_wifi_clock_disable(void) {
-    /* Mirror of enable (esp-radio enable_wifi(false)); no refcount yet - the
-     * blob's enable/disable pairing is balanced in the paths we exercise. */
-    OSAL_REG32(OSAL_MODEMSYS_BASE + 0x14u) &= ~0x000007ffu;
-    OSAL_REG32(OSAL_MODEM_LPCON_BASE + 0x18u) &= ~(1u << 1);
+    /* Full-power policy (see enable): never gate modem clocks per window.
+     * The old partial clears switched the BB's APB/core clocks off under a
+     * running controller during scan windows. */
 }
 
 void llgo_osal_wifi_rtc_enable_iso(void) {
