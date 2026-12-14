@@ -721,7 +721,7 @@ func buildInvocation(inv Invocation, plan *initialBuildPlan) (result []Package, 
 		return nil, fmt.Errorf("failed to setup crosscompile: %w", err)
 	}
 	if conf.llvmProfile != nil {
-		if err := validatePGOClang(commands, &export, conf.llvmProfile.Generate); err != nil {
+		if err := configurePGOClang(commands, &export, conf.llvmProfile.Generate); err != nil {
 			return nil, err
 		}
 	}

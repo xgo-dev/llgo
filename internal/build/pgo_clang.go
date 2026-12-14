@@ -20,7 +20,10 @@ import (
 
 var pgoClangVersion = regexp.MustCompile(`\bclang version ([0-9]+)\.`)
 
-func validatePGOClang(commands commandEnv, export *crosscompile.Export, generate bool) error {
+// Only the native 64-bit Linux ABIs can supply this build's profile runtime.
+var pgoLinuxDriverTarget = regexp.MustCompile(`(?m)^Target: (x86_64-[a-zA-Z0-9_]+-linux-(?:gnu|musl))\r?$`)
+
+func configurePGOClang(commands commandEnv, export *crosscompile.Export, generate bool) error {
 	// Clang and its profile runtime must agree with the LLVM version writing
 	// the Go counters and reading the indexed profile. Probe wrappers too.
 	type driver struct {
@@ -32,6 +35,7 @@ func validatePGOClang(commands commandEnv, export *crosscompile.Export, generate
 		drivers = append(drivers, driver{export.Linker, export.LinkerArgs})
 	}
 	major, _, _ := strings.Cut(llvm.Version, ".")
+	var version []byte
 	for _, d := range drivers {
 		if d.program == "" {
 			continue
@@ -45,6 +49,16 @@ func validatePGOClang(commands commandEnv, export *crosscompile.Export, generate
 		if len(match) == 0 || match[1] != major {
 			first, _, _ := strings.Cut(strings.TrimSpace(string(out)), "\n")
 			return fmt.Errorf("-llvmpgo requires a Clang %s driver; %q reported %q", major, d.program, first)
+		}
+		version = out
+	}
+	// The last configured driver above is the training linker (-extld, CXX,
+	// then CC in order of precedence). For a native x86_64 Linux link, use
+	// its target when locating compiler-rt. Fedora installs the profile archive
+	// under x86_64-redhat-linux-gnu. Keep any later user-supplied target flags.
+	if generate && len(export.LDFLAGS) >= 2 && export.LDFLAGS[0] == "-target" && export.LDFLAGS[1] == "x86_64-unknown-linux-gnu" {
+		if target := pgoLinuxDriverTarget.FindSubmatch(version); target != nil {
+			export.LDFLAGS[1] = string(target[1])
 		}
 	}
 	return nil

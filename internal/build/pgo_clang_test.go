@@ -141,10 +141,10 @@ func TestPGOClangDriverValidation(t *testing.T) {
 		t.Fatal(err)
 	}
 	cfg := &crosscompile.Export{Linker: driver}
-	if err := validatePGOClang(commandEnv{}, cfg, true); err == nil || !strings.Contains(err.Error(), "Clang") {
+	if err := configurePGOClang(commandEnv{}, cfg, true); err == nil || !strings.Contains(err.Error(), "Clang") {
 		t.Fatalf("training link via raw GNU ld: %v", err)
 	}
-	if err := validatePGOClang(commandEnv{}, cfg, false); err != nil {
+	if err := configurePGOClang(commandEnv{}, cfg, false); err != nil {
 		t.Fatal(err)
 	}
 }
