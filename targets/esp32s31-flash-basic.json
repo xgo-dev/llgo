@@ -2,6 +2,11 @@
 	"inherits": [
 		"esp32s31-basic"
 	],
+	"build-tags": [
+		"esp32s31",
+		"esp",
+		"esp32s31.flash"
+	],
 	"extra-files": [
 		"targets/device/esp/esp32s31-flash-appdesc.c"
 	],
