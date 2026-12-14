@@ -65,11 +65,55 @@ func BaremetalSleep(ns int64) {
 	if ns <= 0 {
 		return
 	}
-	s := baremetalSleeper{gp: getg(), deadline: baremetalSleepDeadline(ns)}
-	baremetalInsertSleeper(&s)
+	s := sleepNodeGet()
+	if s == nil {
+		// Pool exhausted: busy-wait out the deadline instead of allocating
+		// (same burn profile as the scheduler's own baremetalSleepWait).
+		deadline := baremetalSleepDeadline(ns)
+		for int32(deadline-riscv32Cycle()) > 0 {
+		}
+		return
+	}
+	s.gp = getg()
+	s.deadline = baremetalSleepDeadline(ns)
+	baremetalInsertSleeper(s)
 	gopark()
 	// Resumed by baremetalWakeSleepers, which has already unlinked the
-	// expired record; the frame copy is dead from here on.
+	// expired record and recycled it; the local copy is dead from here on.
+}
+
+// sleepNodes: a fixed record pool. BaremetalSleep must not allocate - the
+// linked record escapes into the global list, so a frame-local one
+// heap-allocates on every Sleep, and a Sleep from a parked library fiber
+// (the BT OSAL bridges) then allocates inside the collector's world-stop
+// windows and tears heap metadata. Insert and unlink never interleave on
+// this single-hart scheduler, so a plain free list is safe.
+const sleepNodeCount = 16
+
+var (
+	sleepNodes    [sleepNodeCount]baremetalSleeper
+	sleepNodeFree *baremetalSleeper
+	sleepNodeNew  int = sleepNodeCount // unlinked nodes, taken from the tail
+)
+
+func sleepNodeGet() *baremetalSleeper {
+	if sleepNodeFree != nil {
+		n := sleepNodeFree
+		sleepNodeFree = n.next
+		n.next = nil
+		return n
+	}
+	if sleepNodeNew > 0 {
+		sleepNodeNew--
+		return &sleepNodes[sleepNodeNew]
+	}
+	return nil
+}
+
+func sleepNodePut(s *baremetalSleeper) {
+	s.gp = nil
+	s.next = sleepNodeFree
+	sleepNodeFree = s
 }
 
 // baremetalSleepDeadline converts ns into a cycle-domain deadline,
@@ -128,7 +172,9 @@ func baremetalWakeSleepers() bool {
 				prev.next = next
 			}
 			s.next = nil
-			goready(s.gp)
+			gp := s.gp
+			sleepNodePut(s)
+			goready(gp)
 			woken = true
 		} else {
 			prev = s

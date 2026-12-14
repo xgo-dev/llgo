@@ -46,16 +46,17 @@ func main() {
 	}
 	println("B3 PASS SPP server listening on SCN 1")
 
-	// Diagnostic split: prove whether the wait-phase fault needs SPPAccept
-	// or fires on its own after SPPListen.
-	for i := 0; i < 3; i++ {
-		time.Sleep(2 * time.Second)
+	// Soak: discoverable with the SPP server listening, one heartbeat line
+	// every 5 s for 10 minutes - the peer (pi4) watches presence and the
+	// serial log must stay panic-free for the whole window.
+	for i := 0; i < 120; i++ {
+		time.Sleep(5 * time.Second)
 		println("idle", i)
 	}
 
-	// Gate B4: Accept peer connection (bumble_spp_peer.py), verify 25 x 512 B
-	// stream, write 1 KiB marker back, and close cleanly.
-	conn, err := bt.SPPAccept(20000)
+	// Gate B4: Accept peer connection (bt-spp-peer on the pi4), verify
+	// 25 x 512 B stream, write 1 KiB marker back, and close cleanly.
+	conn, err := bt.SPPAccept(180000)
 	if err != nil {
 		println("B4 FAIL SPPAccept:", err.Error())
 		return

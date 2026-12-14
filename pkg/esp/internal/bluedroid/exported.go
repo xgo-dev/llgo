@@ -104,10 +104,17 @@ type taskTCB struct {
 // FIFO address (a7=0x2f003000, the console push register) into rodata.
 // C stacks cannot grow on demand, so double the request with a floor.
 func backingStack(depth uint32) (stack []byte, top uintptr) {
-	_ = depth
-	// Goroutines run on the fiber stack; the TCB only needs a valid address
-	// if the blob probes pxTopOfStack. Keep it compact.
-	stack = make([]byte, 256)
+	// Goroutines run on the fiber stack, but the blob DOES switch stacks for
+	// some callbacks (the coex schm path reads pxTopOfStack and runs C code
+	// on it). A compact 256-byte slice overflowed under that context switch
+	// and stomped neighboring heap blocks (nil queue items feeding ROM
+	// memmove, random pointers in registers). Back the TCB with the
+	// requested budget doubled, same floor rule as the wifi-side stack.
+	n := uintptr(depth) * 2
+	if n < 2048 {
+		n = 2048
+	}
+	stack = make([]byte, n)
 	top = uintptr(unsafe.Pointer(&stack[len(stack)-32]))
 	return stack, top
 }

@@ -288,16 +288,25 @@ func semTake(h uintptr, tickMs uint32) (ok bool) {
 			time.Sleep(queuePollSlice)
 		}
 	}
-	parkIdle()
-	timer := time.NewTimer(time.Duration(tickMs) * time.Millisecond)
-	select {
-	case <-s.ch:
-		timer.Stop()
-		slotSet(prev)
-		return true
-	case <-timer.C:
-		slotSet(prev)
-		return false
+	// Bounded wait, same zero-allocation discipline as the blocking path:
+	// this runs on a blob-task fiber, and a NewTimer/After channel would
+	// allocate inside the GC's critical window (the concurrent allocation
+	// that tore heap metadata - nil queue items, Alloc panics, random
+	// pointers in registers).
+	deadline := time.Now().Add(time.Duration(tickMs) * time.Millisecond)
+	for {
+		select {
+		case <-s.ch:
+			slotSet(prev)
+			return true
+		default:
+		}
+		if !time.Now().Before(deadline) {
+			slotSet(prev)
+			return false
+		}
+		parkIdle()
+		time.Sleep(queuePollSlice)
 	}
 }
 
@@ -446,6 +455,8 @@ func allocQueue(len_, itemSize uint32) uintptr {
 		wake:     make(chan struct{}),
 	}
 	queues = append(queues, q)
+	println("osal: qcreate h=", len(queues), "itemSize=", int(itemSize),
+		"q=", int(uintptr(unsafe.Pointer(q))))
 	return uintptr(len(queues))
 }
 
@@ -511,6 +522,10 @@ func queueSendInner(h uintptr, item uintptr, tickMs uint32, front bool) bool {
 		q.mu.Lock()
 		full := len(q.items) >= q.cap
 		if !full {
+			if len(buf) != q.itemSize {
+				println("osal: qsend BAD buf h=", int(h), "itemSize=", q.itemSize,
+					"len=", len(buf), "cap=", cap(buf))
+			}
 			if front {
 				q.items = append([][]byte{buf}, q.items...)
 			} else {
@@ -522,7 +537,6 @@ func queueSendInner(h uintptr, item uintptr, tickMs uint32, front bool) bool {
 			q.mu.Unlock()
 			return true
 		}
-		wake := q.wake
 		q.mu.Unlock()
 
 		if tickMs == 0 {
@@ -531,24 +545,8 @@ func queueSendInner(h uintptr, item uintptr, tickMs uint32, front bool) bool {
 		if tickMs != timeBlocking && !time.Now().Before(deadline) {
 			return false
 		}
-		parkIdle()
-		var wait <-chan time.Time
-		var timer *time.Timer
-		if tickMs != timeBlocking {
-			d := time.Until(deadline)
-			if d <= 0 {
-				return false
-			}
-			timer = time.NewTimer(d)
-			wait = timer.C
-		}
-		select {
-		case <-wake:
-		case <-wait:
-		}
-		if timer != nil {
-			timer.Stop()
-		}
+		// Zero-allocation sleep-poll (blob-task fiber - see semTake).
+		time.Sleep(queuePollSlice)
 	}
 }
 
@@ -632,6 +630,23 @@ func queueRecv(h uintptr, item uintptr, tickMs uint32) bool {
 			close(q.wake)
 			q.wake = make(chan struct{})
 			q.mu.Unlock()
+			// A nil or short buffer would send cMemmove (ROM memmove) to a
+			// NULL source with the caller's stack as destination - the
+			// 0x2f80d3fa load-fault family. Name the queue and drop instead.
+			if len(buf) < q.itemSize {
+				qrNilDrops++
+				println("osal: qrecv BAD buf h=", int(h), "itemSize=", q.itemSize,
+					"len=", len(buf), "cap=", cap(buf), "drops=", int(qrNilDrops),
+					"backlog=", len(q.items), "q=", int(uintptr(unsafe.Pointer(q))),
+					"slot=", int(uintptr(unsafe.Pointer(&q.items[0]))))
+				for i, b := range q.items {
+					if i >= 8 {
+						break
+					}
+					println("osal:  item", i, "len=", len(b), "cap=", cap(b))
+				}
+				return false
+			}
 			queueCopy(item, uintptr(unsafe0(buf)), uintptr(q.itemSize))
 			queueBufPut(buf)
 			qrOK++
@@ -639,7 +654,6 @@ func queueRecv(h uintptr, item uintptr, tickMs uint32) bool {
 			qrLastQ = h
 			return true
 		}
-		wake := q.wake
 		q.mu.Unlock()
 
 		if tickMs == 0 {
@@ -648,21 +662,9 @@ func queueRecv(h uintptr, item uintptr, tickMs uint32) bool {
 		if tickMs != timeBlocking && !time.Now().Before(deadline) {
 			return false
 		}
-		d := queuePollSlice
-		if tickMs != timeBlocking {
-			if r := time.Until(deadline); r < d {
-				d = r
-			}
-		}
-		parkIdle()
-		// time.After per slice, not a NewTimer+Stop+Reset cycle - the
-		// runtime's Reset breaks the internal timer entry on this sequence
-		// (same live panic as semTake). Slices are 10ms; the churn is
-		// per-slice on the Go heap and stays trivial post-arena.
-		select {
-		case <-wake:
-		case <-time.After(d):
-		}
+		// Zero-allocation sleep-poll (blob-task fiber - see semTake). The
+		// wake channel stays for senders to close; receivers just poll.
+		time.Sleep(queuePollSlice)
 	}
 }
 
@@ -746,11 +748,6 @@ func egWaitBits(h uintptr, bitsToWait uint32, clear bool, all bool, tickMs uint3
 	prev := curTaskValue()
 	defer func() { slotSet(prev) }()
 	deadline := time.Now().Add(time.Duration(tickMs) * time.Millisecond)
-	// one timer per wait (BTC task and Go main both arbitrate SPP TX slots
-	// through event groups; the timer cannot be shared), reset per park so a
-	// long wait does not churn timers
-	egTimer := time.NewTimer(time.Second)
-	defer egTimer.Stop()
 	for {
 		eg.mu.Lock()
 		satisfied := eg.bits&bitsToWait != 0
@@ -765,7 +762,6 @@ func egWaitBits(h uintptr, bitsToWait uint32, clear bool, all bool, tickMs uint3
 			eg.mu.Unlock()
 			return got
 		}
-		wake := eg.wake
 		eg.mu.Unlock()
 
 		if tickMs == 0 {
@@ -774,26 +770,8 @@ func egWaitBits(h uintptr, bitsToWait uint32, clear bool, all bool, tickMs uint3
 		if tickMs != timeBlocking && !time.Now().Before(deadline) {
 			return 0
 		}
-		parkIdle()
-		if !egTimer.Stop() {
-			select {
-			case <-egTimer.C:
-			default:
-			}
-		}
-		var wait <-chan time.Time
-		if tickMs != timeBlocking {
-			d := time.Until(deadline)
-			if d <= 0 {
-				return 0
-			}
-			egTimer.Reset(d)
-			wait = egTimer.C
-		}
-		select {
-		case <-wake:
-		case <-wait:
-		}
+		// Zero-allocation sleep-poll (blob-task fiber - see semTake).
+		time.Sleep(queuePollSlice)
 	}
 }
 
@@ -1071,8 +1049,11 @@ func qRecord(qh, item uintptr, ret int32) {
 var (
 	qrCount uint32
 	qrOK    uint32
-	qrSig   uintptr
-	qrLastQ uintptr
+	// Buffers popped from a queue whose length cannot satisfy the copy -
+	// dropped (with a log line) instead of sending cMemmove to a NULL source.
+	qrNilDrops uint32
+	qrSig      uintptr
+	qrLastQ    uintptr
 	// queueRecv phase probe: what the last in-flight call is doing, and how
 	// many park/wake cycles it has completed. Plain variables: the reader
 	// only needs an approximate snapshot at gate-fail time.
