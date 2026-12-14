@@ -157,6 +157,7 @@ var oomHistBytes [7]uint64
 // the console line answers "who asked, and how full was the window" without
 // a debugger. Plain console writes (no Go allocations) - this runs inside
 // the allocator with the world stopped.
+//
 //go:linkname arenaUsedGet C.llgo_osal_arena_used_get
 func arenaUsedGet() uint32
 
@@ -422,7 +423,15 @@ func isPointer(ptr uintptr) bool {
 // alloc tries to find some free space on the heap, possibly doing a garbage
 // collection cycle if needed. If no space is free, it panics.
 //
+// growTrace prints one grow/alloc-path breadcrumb; the panic-park freezes
+// the machine, so the last lines name the failing branch.
+//
 //go:noinline
+func growTrace(tag string, a, b, cc uintptr) {
+	// println takes ints directly and allocates nothing.
+	println("[gt]", tag, int(a), int(b), int(cc))
+}
+
 func Alloc(size uintptr) unsafe.Pointer {
 	if size == 0 {
 		return unsafe.Pointer(&zeroSizedAlloc)
@@ -437,12 +446,18 @@ func Alloc(size uintptr) unsafe.Pointer {
 	{
 		b := 0
 		switch {
-		case size > 16384: b = 6
-		case size > 4096: b = 5
-		case size > 1024: b = 4
-		case size > 256: b = 3
-		case size > 64: b = 2
-		case size > 16: b = 1
+		case size > 16384:
+			b = 6
+		case size > 4096:
+			b = 5
+		case size > 1024:
+			b = 4
+		case size > 256:
+			b = 3
+		case size > 64:
+			b = 2
+		case size > 16:
+			b = 1
 		}
 		oomHist[b]++
 		oomHistBytes[b] += uint64(size)

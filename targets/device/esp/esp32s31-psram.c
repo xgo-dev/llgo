@@ -612,8 +612,16 @@ static int psram_bringup(void) {
 
 /* ------------------------------------------------------------- GC hook pair
  * tinygogc's esp32s31.flash segment file calls these from newHeapSegment on
- * the first heap growth. Everything runs with the world stopped: bounded
- * polling only, no interrupt or second-core dependencies.
+ * the first heap growth.
+ *
+ * bluedroid.EnsureBoot runs this eagerly (psramHeapStartEarly) BEFORE any
+ * BT bring-up: the lazy first call otherwise happens inside the collector
+ * lock on a blob-task fiber, minutes into BT operation - and the sequence
+ * re-touches the modem clock domains (BBPLL power, modem_conf, POWER_ST
+ * i2c_mst bits) that the running BT controller owns. During scan windows
+ * that race tore heap objects byte-shifted (B4-FAULT-REPORT rounds 11-14).
+ * At EnsureBoot time the console/OSAL are up and the radio is not started,
+ * so the modem clock touches are uncontended.
  */
 
 static int s_psram_state; /* 0 = uninitialized, 1 = ok, -1 = failed */

@@ -23,9 +23,18 @@ var bootOnce sync.Once
 // EnsureBoot initializes the baremetal Bluedroid OSAL maps and starts a
 // lightweight background GC pacer once. Safe to call from both pkg/esp/bt and
 // pkg/esp/ble in any order.
+//go:linkname psramHeapStartEarly C.llgo_psram_heap_start
+func psramHeapStartEarly() uintptr
+
 func EnsureBoot() {
 	bootOnce.Do(func() {
 		Boot()
+		// Bring the PSRAM chip up before any BT bring-up: the lazy first
+		// call would otherwise run the full modem-clock-touching sequence
+		// inside the collector lock while the radio is scanning (the B4
+		// tear family). At this point the OSAL/console are up and the
+		// controller has not started, so nothing contends with it.
+		psramHeapStartEarly()
 		// Baremetal GC only collects on exhaustion; proactive periodic sweep
 		// prevents Bluedroid churn from stalling allocations mid-connection.
 		go func() {
