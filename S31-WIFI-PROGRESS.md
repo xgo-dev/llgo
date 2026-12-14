@@ -30,12 +30,24 @@ WiFi 密码只进 gitignored 的 `creds_local.go`，不入库。
    DHCP 永不启动）；`Start()` 尾部补 settle + `cNetifSetTxEnabled(1)`（否则 DHCP
    DISCOVER 被 `espradio_netif_tx` 的门静默丢弃）。
 
-## S31 BT 残余问题
+## S31 BT 进展（2026-12-14）
 
-`bt.Init()` 在真机：控制器初始化已过（Gemini 的 BBPLL/ICG/PHY 修复生效，MAC 已是真实
-efuse 值），但 host 栈初始化中 `NVS not initialized` → `BT_OSI config_save err 0x2` →
-`out of memory` 退出。两个方向：初始化前接 NVS（`pkg/esp/nvs` 已有裸机实现）；排查
-OOM 来源（Go GC 堆窗口 vs BT arena vs blob malloc）。
+`bt.Init()`/`ble.Init()` 已真机通过（B1/B2 PASS）——三个修复叠加：
+1. runtime：goroutine 退出不再泄漏 fiber 栈（调度循环回收死 G 的栈，此前每个
+   goroutine 退出漏 6-8KB，radio 栈的短命 fiber 几秒内耗尽任何窗口）
+2. runtime：esp32s31-flash 增加 144KB fiber 栈池（C3 同款机制），栈不再挤占 GC 堆
+3. bluedroid：bt_osi_mem_* 改走 GC 不可见的 OSAL arena
+
+残余：B3（SPPListen）需要 ~10KB 连续 GC 堆块，512KB SRAM 配平后仍差一步——
+碎片化+无压缩是本质限制。**正解 = PSRAM 堆段**（16MB，tinygogc 分段堆），专项
+agent 进行中（PSRAM-HEAP-REPORT.md）。NVS 未初始化的 config_save 警告已被
+weak stub 优雅处理（内存态 config），功能无碍；接真实 NVS 见 backlog。
+
+## 串口调试姿势（S31 USJ 控制台）
+
+复位后 CDC 枚举需几百 ms：**必须先打开串口再复位**（DTR/RTS 翻转），否则错过
+全部输出得到 0 字节。已验证序列：pyserial 打开 → dtr/rts 高 → 50ms → dtr 低 →
+50ms → rts 低 → 50ms → dtr 高 → 50ms → dtr 低 → 循环读。
 
 ## 构建/烧录
 
