@@ -513,7 +513,7 @@ func (p *context) importInlineBody(original *ssa.Function) {
 		budget = inlineBodyBudget
 	}
 	moduleCost := cost
-	// At O2/O3, fixed-width Len and full Load bodies use only the individual
+	// At O2/O3, fixed-width Len, full Load and arithmetic forwarders use the individual
 	// function budget. Classify the body selected by patch resolution.
 	if speed && prioritySIMDInline(fn) {
 		moduleCost = 0

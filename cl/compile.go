@@ -1884,15 +1884,23 @@ func (p *context) compilePhis(b llssa.Builder, block *ssa.BasicBlock) int {
 			for n < ninstr && isPhi(block.Instrs[n]) {
 				n++
 			}
-			rets := make([]llssa.Expr, n) // TODO(xsw): check to remove this
+			rets := make([]struct {
+				value   llssa.Expr
+				storage llssa.Type
+			}, n)
 			for i := 0; i < n; i++ {
 				iv := block.Instrs[i].(*ssa.Phi)
-				rets[i] = p.compilePhi(b, iv)
+				rets[i].value, rets[i].storage = p.compilePhi(b, iv)
 			}
 			for i := 0; i < n; i++ {
 				iv := block.Instrs[i].(*ssa.Phi)
-				p.bvals[iv] = rets[i]
-				p.publishGCRoot(b, iv, rets[i])
+				value := rets[i].value
+				if storage := rets[i].storage; storage != nil {
+					// Conversions must follow all PHIs in the destination block.
+					value = b.ChangeType(storage, value)
+				}
+				p.bvals[iv] = value
+				p.publishGCRoot(b, iv, value)
 			}
 			return n
 		}
@@ -1900,9 +1908,13 @@ func (p *context) compilePhis(b llssa.Builder, block *ssa.BasicBlock) int {
 	return 0
 }
 
-func (p *context) compilePhi(b llssa.Builder, v *ssa.Phi) (ret llssa.Expr) {
-	phi := b.Phi(p.type_(v.Type(), llssa.GoDecl))
-	ret = phi.Expr
+func (p *context) compilePhi(b llssa.Builder, v *ssa.Phi) (llssa.Expr, llssa.Type) {
+	typ := p.type_(v.Type(), llssa.GoDecl)
+	var storage llssa.Type
+	if vector := simdLoopPhiType(v, p.prog.Target().OptLevel); vector != nil {
+		storage, typ = typ, p.type_(vector, llssa.GoDecl)
+	}
+	phi := b.Phi(typ)
 	p.phis = append(p.phis, func() {
 		preds := v.Block().Preds
 		bblks := make([]llssa.BasicBlock, len(preds))
@@ -1912,10 +1924,14 @@ func (p *context) compilePhi(b llssa.Builder, v *ssa.Phi) (ret llssa.Expr) {
 		edges := v.Edges
 		phi.AddIncoming(b, bblks, func(i int, blk llssa.BasicBlock) llssa.Expr {
 			b.SetBlockEx(blk, llssa.BeforeLast, false)
-			return p.compileValue(b, edges[i])
+			edge := p.compileValue(b, edges[i])
+			if storage != nil {
+				edge = b.ChangeType(typ, edge)
+			}
+			return edge
 		})
 	})
-	return
+	return phi.Expr, storage
 }
 
 func (p *context) compileInstrOrValue(b llssa.Builder, iv instrOrValue, asValue bool) (ret llssa.Expr) {
