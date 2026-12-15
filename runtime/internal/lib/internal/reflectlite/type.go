@@ -180,7 +180,7 @@ func (t rtype) PkgPath() string {
 	if ut == nil {
 		return ""
 	}
-	return ut.PkgPath_
+	return ut.PkgPath()
 }
 
 func (t rtype) Name() string {
@@ -427,7 +427,7 @@ func haveIdenticalUnderlyingType(T, V *abi.Type, cmpTags bool) bool {
 		if len(t.Fields) != len(v.Fields) {
 			return false
 		}
-		if t.PkgPath_ != v.PkgPath_ {
+		if !abi.NameEqual(t.PkgPath_, v.PkgPath_) {
 			return false
 		}
 		for i := range t.Fields {

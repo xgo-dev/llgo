@@ -1,9 +1,12 @@
 # LLGo debugger contract
 
 `schema_v1.json` is shared by LLDB, GDB, and portable debugger frontends. Schema
-version 1 describes the 16-byte record; runtime layout version 2 describes the
-current runtime. Runtime layout changes require a new version even when the
-record encoding stays unchanged.
+version 1 describes the 16-byte record; runtime layout version 3 describes the
+current runtime (encoding `abi.Type.Str_` and `abi.UncommonType.PkgPath_` as
+uvarint-length-prefixed `*byte` pointers, `nil` for empty, marked by
+`runtime_type.name_encoding: "uvarint_ptr"`, while retaining version 2 for older
+binaries with two-word Go `string` fields). Runtime layout changes require a new
+version even when the record encoding stays unchanged.
 
 Native debug builds retain `__llgo_debugger_abi_v1` and the original
 `__llgo_debugger_marker_v1`. A marker by itself cannot identify current runtime

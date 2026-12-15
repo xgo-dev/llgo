@@ -95,9 +95,12 @@ func TestSchemaV1Contract(t *testing.T) {
 	if len(schema.Record.Fields) != 8 {
 		t.Fatalf("record fields = %d, want 8", len(schema.Record.Fields))
 	}
-	layout, ok := schema.RuntimeLayouts["2"]
+	if _, ok := schema.RuntimeLayouts["2"]; !ok {
+		t.Fatal("legacy runtime layout v2 is missing")
+	}
+	layout, ok := schema.RuntimeLayouts["3"]
 	if !ok {
-		t.Fatal("runtime layout v2 is missing")
+		t.Fatal("runtime layout v3 is missing")
 	}
 	var categories map[string]json.RawMessage
 	if err := json.Unmarshal(layout, &categories); err != nil {
@@ -138,6 +141,7 @@ func TestSchemaV1Contract(t *testing.T) {
 	}
 
 	var runtimeType struct {
+		NameEncoding        string              `json:"name_encoding"`
 		Kind                string              `json:"kind"`
 		DirectInterfaceFlag int                 `json:"direct_interface_flag"`
 		UncommonFlag        int                 `json:"uncommon_flag"`
@@ -148,6 +152,9 @@ func TestSchemaV1Contract(t *testing.T) {
 	}
 	if err := json.Unmarshal(categories["runtime_type"], &runtimeType); err != nil {
 		t.Fatal(err)
+	}
+	if runtimeType.NameEncoding != "uvarint_ptr" {
+		t.Fatalf("runtime_type.name_encoding = %q, want uvarint_ptr", runtimeType.NameEncoding)
 	}
 	if runtimeType.Kind != "Kind_" || runtimeType.DirectInterfaceFlag != 32 {
 		t.Fatalf("direct interface contract = %+v", runtimeType)

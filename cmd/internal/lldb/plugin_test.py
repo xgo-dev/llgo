@@ -76,7 +76,7 @@ class TargetCacheTests(unittest.TestCase):
         self.module.GetFileSpec.return_value = "/same/path/program"
         self.target.GetNumModules.return_value = 1
         self.target.GetModuleAtIndex.return_value = self.module
-        self.record = b"LLGODBG\0" + bytes([1, 1, 2, 1, 0, 8, 1, 0])
+        self.record = b"LLGODBG\0" + bytes([1, 1, 3, 1, 0, 8, 1, 0])
         self.markers = patch.object(plugin, "_marker_versions", return_value=(1,))
         self.reader = patch.object(plugin, "_read_debugger_record", return_value=self.record)
         self.markers.start()
@@ -255,6 +255,76 @@ class WindowsCodeAddressTests(unittest.TestCase):
             self.assertTrue(hook.handle_stop(context, None))
             configure.assert_called_with(self.target, self.process)
 
+    def test_read_abi_name_decodes_compact_and_legacy_forms(self):
+        layout = plugin.LLGO_RUNTIME_LAYOUTS[3]
+
+        def encode(text):
+            raw = text.encode("utf-8")
+            hdr = bytearray()
+            rem = len(raw)
+            while rem >= 0x80:
+                hdr.append((rem & 0x7F) | 0x80)
+                rem >>= 7
+            hdr.append(rem)
+            return bytes(hdr) + raw
+
+        mem = bytearray(4096)
+        short_bytes = encode("main.Widget")
+        mem[0x100:0x100 + len(short_bytes)] = short_bytes
+        long_text = "pkg." + ("X" * 140)
+        long_bytes = encode(long_text)
+        mem[0x200:0x200 + len(long_bytes)] = long_bytes
+        mem[0x400:0x40A] = bytes([0x80] * 10)  # 10-byte uvarint overflow
+        oversized = encode("Y" * (plugin.LLGO_MAX_TYPE_NAME_BYTES + 1))[:16]
+        mem[0x500:0x500 + len(oversized)] = oversized
+        legacy_bytes = b"legacy.Type"
+        mem[0x600:0x600 + len(legacy_bytes)] = legacy_bytes
+        tail = encode("ok")
+        tail_addr = len(mem) - len(tail)
+        mem[tail_addr:] = tail
+
+        class FakeError:
+            def __init__(self):
+                self.ok = True
+            def Success(self):
+                return self.ok
+
+        def read_memory(addr, size, error):
+            if addr + size > len(mem):
+                error.ok = False
+                return None
+            error.ok = True
+            return bytes(mem[addr:addr + size])
+
+        process = SimpleNamespace(ReadMemory=Mock(side_effect=read_memory))
+
+        def make_ptr_val(addr):
+            v = Mock()
+            v.IsValid.return_value = True
+            v.GetNonSyntheticValue.return_value = v
+            t = v.GetType.return_value
+            t.IsValid.return_value = True
+            t.IsTypedefType.return_value = False
+            t.GetName.return_value = "*uint8"
+            t.GetCanonicalType.return_value.IsPointerType.return_value = True
+            t.GetCanonicalType.return_value.GetName.return_value = "*uint8"
+            v.GetValue.return_value = hex(addr)
+            v.GetValueAsUnsigned.return_value = addr
+            v.GetValueAsSigned.return_value = addr
+            v.GetError.return_value.Success.return_value = True
+            v.GetError.return_value.Fail.return_value = False
+            return v
+
+        with patch.object(lldb, "SBError", side_effect=FakeError):
+            self.assertEqual(plugin._read_abi_name(make_ptr_val(0x100), process, layout), "main.Widget")
+            self.assertEqual(plugin._read_abi_name(make_ptr_val(0x200), process, layout), long_text)
+            self.assertEqual(plugin._read_abi_name(make_ptr_val(0), process, layout), "")
+            self.assertIsNone(plugin._read_abi_name(make_ptr_val(0x400), process, layout))
+            self.assertIsNone(plugin._read_abi_name(make_ptr_val(0x500), process, layout))
+            self.assertEqual(plugin._read_abi_name(make_ptr_val(tail_addr), process, layout), "ok")
+            with patch.object(plugin, "_string_fields", return_value=(make_ptr_val(0x600), len(legacy_bytes))):
+                self.assertEqual(plugin._read_abi_name(Mock(), process, layout), "legacy.Type")
+
 
 class CollectorSignalTests(unittest.TestCase):
     def test_launch_can_refine_triple_but_cannot_change_runtime_contract(self):
@@ -265,7 +335,7 @@ class CollectorSignalTests(unittest.TestCase):
         fixture_spec.loader.exec_module(fixture)
         debugger = fixture.LLDBDebugger.__new__(fixture.LLDBDebugger)
         before = debugger.target_info = plugin.LLGoTargetInfo(
-            marker_versions=(1,), schema_version=1, runtime_layout_version=2,
+            marker_versions=(1,), schema_version=1, runtime_layout_version=3,
             triple="x86_64--linux", pointer_size=8, byte_order="little",
             record_version=1, llgo_abi_version=1)
         after = replace(before, triple="x86_64-pc-linux-gnu")
@@ -276,7 +346,7 @@ class CollectorSignalTests(unittest.TestCase):
         # failure; accepting triple refinement must not hide ABI corruption.
         for name, value in (
             ("marker_versions", (2,)), ("schema_version", 2),
-            ("runtime_layout_version", 3), ("record_version", 2),
+            ("runtime_layout_version", 4), ("record_version", 2),
             ("llgo_abi_version", 2), ("pointer_size", 4),
             ("byte_order", "big"), ("compatibility_error", "bad record"),
         ):

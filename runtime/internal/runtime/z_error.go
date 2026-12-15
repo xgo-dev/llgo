@@ -145,19 +145,19 @@ func printany(i any) {
 	case abi.String:
 		s := *(*string)(e.data)
 		if named {
-			print(typ.Str_, `("`, s, `")`)
+			print(typ.RawStr(), `("`, s, `")`)
 		} else {
 			print(s)
 		}
 		return
 	case abi.Complex64:
 		if interfaceKindUsed(abi.Complex64) {
-			println(typ.Str_, *(*complex64)(e.data))
+			println(typ.RawStr(), *(*complex64)(e.data))
 		}
 		return
 	case abi.Complex128:
 		if interfaceKindUsed(abi.Complex128) {
-			println(typ.Str_, *(*complex128)(e.data))
+			println(typ.RawStr(), *(*complex128)(e.data))
 		}
 		return
 	default:
@@ -169,7 +169,7 @@ func printany(i any) {
 
 	if named {
 		// Scalar descriptors never use the abbreviated name for pointers.
-		print(typ.Str_, "(")
+		print(typ.RawStr(), "(")
 	}
 	switch kind {
 	case abi.Bool:

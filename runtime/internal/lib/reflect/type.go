@@ -356,7 +356,7 @@ func (t *rtype) PkgPath() string {
 		}
 		return ""
 	}
-	return ut.PkgPath_
+	return ut.PkgPath()
 }
 
 func pkgPathFor(t *abi.Type) string {
@@ -691,7 +691,7 @@ func (t *structType) field(i int) (f StructField) {
 	f.Name = p.Name()
 	f.Anonymous = p.Embedded()
 	if !p.Exported() {
-		f.PkgPath = t.PkgPath_
+		f.PkgPath = t.PkgPath()
 	}
 	if tag := p.Tag(); tag != "" {
 		f.Tag = StructTag(tag)
@@ -950,7 +950,7 @@ func toClosureType(typ *abi.FuncType) *abi.StructType {
 	t.GCData = ftyp.GCData
 	t.Str_ = typ.Str_
 	t.Fields = closureFields(ftyp)
-	t.PkgPath_ = ""
+	t.PkgPath_ = nil
 	if typ.TFlag&abi.TFlagExtraStar != 0 {
 		t.TFlag |= abi.TFlagExtraStar
 	}
@@ -1053,7 +1053,7 @@ func (t *rtype) ptrTo() *abi.Type {
 	prototype := *(**ptrType)(unsafe.Pointer(&iptr))
 	pp := *prototype
 	if at.TFlag&abi.TFlagExtraStar != 0 {
-		pp.Str_ = "**" + at.Str_
+		pp.Str_ = abi.NewName("**" + at.RawStr())
 		pp.TFlag &= ^abi.TFlagExtraStar
 	} else {
 		pp.Str_ = at.Str_
@@ -1250,7 +1250,7 @@ func haveIdenticalUnderlyingType(T, V *abi.Type, cmpTags bool) bool {
 		if len(t.Fields) != len(v.Fields) {
 			return false
 		}
-		if t.PkgPath_ != v.PkgPath_ {
+		if !abi.NameEqual(t.PkgPath_, v.PkgPath_) {
 			return false
 		}
 		for i := range t.Fields {
@@ -1302,7 +1302,7 @@ func SliceOf(t Type) Type {
 	prototype := *(**sliceType)(unsafe.Pointer(&islice))
 	slice := *prototype
 	slice.TFlag = 0
-	slice.Str_ = s
+	slice.Str_ = abi.NewName(s)
 	slice.Hash = fnv1(publicElem.Hash, '[')
 	slice.Elem = typ
 	slice.PtrToThis_ = nil
@@ -1365,7 +1365,7 @@ func ChanOf(dir ChanDir, t Type) Type {
 	ch := *prototype
 	ch.TFlag = abi.TFlagRegularMemory
 	ch.Dir = abi.ChanDir(dir)
-	ch.Str_ = s
+	ch.Str_ = abi.NewName(s)
 	ch.Hash = fnv1(typ.Hash, 'c', byte(dir))
 	ch.Elem = typ
 	ch.PtrToThis_ = nil
@@ -1491,7 +1491,7 @@ func FuncOf(in, out []Type, variadic bool) Type {
 	}
 
 	// Populate the remaining fields of ft and store in cache.
-	ft.Str_ = str
+	ft.Str_ = abi.NewName(str)
 	ft.PtrToThis_ = nil
 	return addToCache(&ft.Type)
 }
@@ -1569,7 +1569,7 @@ func MapOf(key, elem Type) Type {
 	// in ../cmd/compile/internal/reflectdata/reflect.go:writeType.
 	var imap any = (map[unsafe.Pointer]unsafe.Pointer)(nil)
 	mt := **(**mapType)(unsafe.Pointer(&imap))
-	mt.Str_ = s
+	mt.Str_ = abi.NewName(s)
 	mt.TFlag = 0
 	mt.Hash = fnv1(publicElem.Hash, 'm', byte(ktyp.Hash>>24), byte(ktyp.Hash>>16), byte(ktyp.Hash>>8), byte(ktyp.Hash))
 	mt.Key = ktyp
@@ -1747,7 +1747,7 @@ func bucketOf(ktyp, etyp *abi.Type) *abi.Type {
 		PtrBytes: ptrdata,
 		GCData:   gcdata,
 	}
-	b.Str_ = "bucket(" + stringFor(ktyp) + "," + stringFor(etyp) + ")"
+	b.Str_ = abi.NewName("bucket(" + stringFor(ktyp) + "," + stringFor(etyp) + ")")
 	return b
 }
 
@@ -1805,7 +1805,7 @@ func ArrayOf(length int, elem Type) Type {
 	prototype := *(**arrayType)(unsafe.Pointer(&iarray))
 	array := *prototype
 	array.TFlag = typ.TFlag & abi.TFlagRegularMemory
-	array.Str_ = s
+	array.Str_ = abi.NewName(s)
 	array.Hash = fnv1(publicElem.Hash, '[')
 	for n := uint32(length); n > 0; n >>= 8 {
 		array.Hash = fnv1(array.Hash, byte(n))
@@ -2048,7 +2048,7 @@ func StructOf(fields []StructField) Type {
 
 					fnStub := clite.Func(embeddedIfaceMethStub)
 					methods = append(methods, abi.Method{
-						Name_: m.Name(),
+						Name_: m.Name_,
 						Mtyp_: m.Typ_,
 						Ifn_:  fnStub,
 						Tfn_:  fnStub,
@@ -2072,7 +2072,7 @@ func StructOf(fields []StructField) Type {
 							panic("reflect: embedded interface with unexported method(s) not implemented")
 						}
 						methods = append(methods, abi.Method{
-							Name_: m.Name(),
+							Name_: m.Name_,
 							Mtyp_: m.Mtyp_,
 							Ifn_:  m.Ifn_,
 							Tfn_:  m.Tfn_,
@@ -2088,7 +2088,7 @@ func StructOf(fields []StructField) Type {
 							panic("reflect: embedded interface with unexported method(s) not implemented")
 						}
 						methods = append(methods, abi.Method{
-							Name_: m.Name(),
+							Name_: m.Name_,
 							Mtyp_: m.Mtyp_,
 							Ifn_:  m.Ifn_,
 							Tfn_:  m.Tfn_,
@@ -2112,7 +2112,7 @@ func StructOf(fields []StructField) Type {
 							panic("reflect: embedded interface with unexported method(s) not implemented")
 						}
 						methods = append(methods, abi.Method{
-							Name_: m.Name(),
+							Name_: m.Name_,
 							Mtyp_: m.Mtyp_,
 							Ifn_:  m.Ifn_,
 							Tfn_:  m.Tfn_,
@@ -2229,7 +2229,7 @@ func StructOf(fields []StructField) Type {
 	*typ = *prototype
 	typ.Fields = fs
 	if pkgpath != "" {
-		typ.PkgPath_ = pkgpath
+		typ.PkgPath_ = abi.NewName(pkgpath)
 	}
 
 	// Look in cache.
@@ -2273,7 +2273,7 @@ func StructOf(fields []StructField) Type {
 		}
 	}
 
-	typ.Str_ = str
+	typ.Str_ = abi.NewName(str)
 	if isRegularMemory(toType(&typ.Type)) {
 		typ.TFlag = abi.TFlagRegularMemory
 	} else {
@@ -2362,7 +2362,7 @@ func closureOf(ftyp *abi.FuncType) *abi.Type {
 			Type: abi.Type{
 				Size_:       2 * pointerSize,
 				Kind_:       uint8(abi.Struct),
-				Str_:        str,
+				Str_:        abi.NewName(str),
 				TFlag:       abi.TFlagClosure,
 				PtrBytes:    2 * pointerSize,
 				Align_:      pointerAlign,
@@ -2530,10 +2530,10 @@ func typesByString(s string) (typs []*abi.Type) {
 		// allocation for every pointer type in this whole-program lookup: a
 		// concurrent forced GC can otherwise stop the scan at each allocation.
 		if t.TFlag&abi.TFlagExtraStar != 0 {
-			if len(s) == 0 || s[0] != '*' || t.Str_ != s[1:] {
+			if len(s) == 0 || s[0] != '*' || t.RawStr() != s[1:] {
 				continue
 			}
-		} else if t.Str_ != s {
+		} else if t.RawStr() != s {
 			continue
 		}
 		typs = append(typs, t)
@@ -2563,7 +2563,7 @@ func lookupCompositeType(s string, key, wantElem *abi.Type) *abi.Type {
 func findNamed(pkgPath string, name string) *abi.Type {
 	for _, typ := range typelist {
 		if typ.TFlag&(abi.TFlagNamed|abi.TFlagUncommon) != 0 &&
-			typ.Str_ == name && typ.Uncommon().PkgPath_ == pkgPath {
+			typ.RawStr() == name && typ.Uncommon().PkgPath() == pkgPath {
 			return typ
 		}
 	}
@@ -2618,7 +2618,7 @@ func eqFields(s1, s2 []abi.StructField) bool {
 func findStruct(pkgPath string, size uintptr, fields []abi.StructField) *abi.Type {
 	for _, typ := range typelist {
 		if typ.Kind() == abi.Struct && typ.Size() == size {
-			if st := typ.StructType(); (st.PkgPath_ == pkgPath) && eqFields(st.Fields, fields) {
+			if st := typ.StructType(); (st.PkgPath() == pkgPath) && eqFields(st.Fields, fields) {
 				return typ
 			}
 		}
@@ -2633,7 +2633,7 @@ func eqImethods(s1, s2 []abi.Imethod) bool {
 	}
 	for i := 0; i < n; i++ {
 		f1, f2 := s1[i], s2[i]
-		if f1.Name_ != f2.Name_ || f1.Typ_ != f2.Typ_ {
+		if !abi.NameEqual(f1.Name_, f2.Name_) || f1.Typ_ != f2.Typ_ {
 			return false
 		}
 	}
@@ -2643,7 +2643,7 @@ func eqImethods(s1, s2 []abi.Imethod) bool {
 func findInterface(pkgPath string, methods []abi.Imethod) *abi.InterfaceType {
 	for _, typ := range typelist {
 		if typ.Kind() == abi.Interface {
-			if it := typ.InterfaceType(); (it.PkgPath_ == pkgPath) && eqImethods(it.Methods, methods) {
+			if it := typ.InterfaceType(); (it.PkgPath() == pkgPath) && eqImethods(it.Methods, methods) {
 				return it
 			}
 		}

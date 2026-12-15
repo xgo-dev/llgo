@@ -240,14 +240,15 @@ func (e *overrideEmitter) emitTypeOverride(srcType, dstType, methodsVal llvm.Val
 		if verbose {
 			fmt.Fprintf(os.Stderr, "[dce] drop method %s[%d] ifn=%s tfn=%s\n", srcType.Name(), i, methodPointerName(orig.Operand(2)), methodPointerName(orig.Operand(3)))
 		}
-		name := e.cloneConst(orig.Operand(0))
-		mtype := e.cloneConst(orig.Operand(1))
-		methods[i] = llvm.ConstNamedStruct(dstElemTy, []llvm.Value{
-			name,
-			mtype,
-			methodPointerConstant(methodFields[2], unreachableMethod),
-			methodPointerConstant(methodFields[3], unreachableMethod),
-		})
+		elems := make([]llvm.Value, len(methodFields))
+		elems[0] = e.cloneConst(orig.Operand(0))
+		elems[1] = e.cloneConst(orig.Operand(1))
+		elems[2] = methodPointerConstant(methodFields[2], unreachableMethod)
+		elems[3] = methodPointerConstant(methodFields[3], unreachableMethod)
+		for j := 4; j < len(methodFields); j++ {
+			elems[j] = llvm.ConstNull(methodFields[j])
+		}
+		methods[i] = llvm.ConstNamedStruct(dstElemTy, elems)
 	}
 	fields[fieldCount-1] = llvm.ConstArray(dstElemTy, methods)
 
@@ -480,10 +481,24 @@ func (e *overrideEmitter) cloneGlobalVariable(src llvm.Value) llvm.Value {
 	copyGlobalAttrs(dst, src)
 	dst.SetLinkage(src.Linkage())
 	dst.SetGlobalConstant(src.IsGlobalConstant())
+	if src.IsGlobalConstant() && isByteArrayType(src.GlobalValueType()) {
+		// Cloned private constant byte/string payloads (ABI names, struct field
+		// tags) do not rely on address identity; preserve unnamed_addr so LTO
+		// ConstantMerge and string pooling can deduplicate them across modules.
+		dst.SetUnnamedAddr(true)
+	}
 	if init := src.Initializer(); !init.IsNil() {
 		dst.SetInitializer(e.cloneConst(init))
 	}
 	return dst
+}
+
+func isByteArrayType(typ llvm.Type) bool {
+	if typ.TypeKind() != llvm.ArrayTypeKind {
+		return false
+	}
+	elem := typ.ElementType()
+	return elem.TypeKind() == llvm.IntegerTypeKind && elem.IntTypeWidth() == 8
 }
 
 func methodArray(init llvm.Value) (llvm.Value, llvm.Type, bool) {
@@ -495,13 +510,24 @@ func methodArray(init llvm.Value) (llvm.Value, llvm.Type, bool) {
 		return llvm.Value{}, llvm.Type{}, false
 	}
 	elemTy := methodsVal.Type().ElementType()
-	if elemTy.TypeKind() != llvm.StructTypeKind || elemTy.StructElementTypesCount() != 4 {
-		return llvm.Value{}, llvm.Type{}, false
-	}
-	if elemTy.StructName() != abiMethodTypeName {
+	if !isABIMethodType(elemTy) {
 		return llvm.Value{}, llvm.Type{}, false
 	}
 	return methodsVal, elemTy, true
+}
+
+func isABIMethodType(elemTy llvm.Type) bool {
+	if elemTy.TypeKind() != llvm.StructTypeKind || elemTy.StructName() != abiMethodTypeName {
+		return false
+	}
+	fields := elemTy.StructElementTypes()
+	if len(fields) == 4 {
+		return true
+	}
+	// On wasm32, structs whose fields are all 32-bit pointers/ints carry a
+	// trailing zero-length [0 x i64] alignment anchor to preserve Go's 8-byte
+	// struct alignment.
+	return len(fields) == 5 && fields[4].TypeKind() == llvm.ArrayTypeKind && fields[4].ArrayLength() == 0
 }
 
 func liveSlotSet(slots []int) map[int]bool {

@@ -17,6 +17,8 @@ gdb.GdbError = RuntimeError
 gdb.Command = type("Command", (), {"__init__": lambda *args, **kwargs: None})
 gdb.COMMAND_USER = gdb.COMMAND_STATUS = gdb.COMMAND_DATA = 0
 gdb.COMMAND_STACK = gdb.COMPLETE_EXPRESSION = 0
+gdb.TYPE_CODE_PTR = 1
+gdb.TYPE_CODE_STRUCT = 2
 gdb.pretty_printers = []
 gdb.events = SimpleNamespace(**{
     name: SimpleNamespace(connect=Mock())
@@ -44,7 +46,7 @@ class PluginTests(unittest.TestCase):
         self.inferior = SimpleNamespace(
             num=1, pid=2, architecture=lambda: SimpleNamespace(name=lambda: "aarch64"),
             read_memory=Mock(return_value=memoryview(
-                b"LLGODBG\0" + bytes([1, 1, 2, 1, 0, 8, 1, 0]))),
+                b"LLGODBG\0" + bytes([1, 1, 3, 1, 0, 8, 1, 0]))),
             threads=Mock(return_value=[]),
         )
         gdb.selected_inferior.return_value = self.inferior
@@ -115,7 +117,7 @@ class PluginTests(unittest.TestCase):
             lookup.assert_not_called()
 
     def test_goroutine_snapshot_is_reused_and_invalidated(self):
-        info = SimpleNamespace(runtime_layout_version=2, pointer_size=8, byte_order="little")
+        info = SimpleNamespace(runtime_layout_version=3, pointer_size=8, byte_order="little")
         node = {"state": 1, "goid": 1, "parent_goid": 0, "debugger_thread_id": 42, "next": 0}
         layout = {
             "head_symbol": "registry", "goroutine_type": "node",
@@ -144,6 +146,68 @@ class PluginTests(unittest.TestCase):
                 event.connect.call_args.args[0](None)
                 self.assertIsNot(plugin._goroutines(), first)
             self.assertEqual(plugin._read_pointer.call_count, 5)
+
+    def test_read_abi_name_decodes_compact_and_legacy_forms(self):
+        layout = plugin.LLGO_RUNTIME_LAYOUTS[3]
+
+        def encode(text):
+            raw = text.encode("utf-8")
+            hdr = bytearray()
+            rem = len(raw)
+            while rem >= 0x80:
+                hdr.append((rem & 0x7F) | 0x80)
+                rem >>= 7
+            hdr.append(rem)
+            return bytes(hdr) + raw
+
+        mem = bytearray(4096)
+        short_bytes = encode("main.Widget")
+        mem[0x100:0x100 + len(short_bytes)] = short_bytes
+        long_text = "pkg." + ("X" * 140)
+        long_bytes = encode(long_text)
+        mem[0x200:0x200 + len(long_bytes)] = long_bytes
+        mem[0x400:0x40A] = bytes([0x80] * 10)  # 10-byte uvarint overflow
+        oversized = encode("Y" * (plugin.LLGO_MAX_TYPE_NAME_BYTES + 1))[:16]
+        mem[0x500:0x500 + len(oversized)] = oversized
+
+        def read_memory(addr, size):
+            if addr + size > len(mem):
+                raise gdb.error("out of bounds")
+            return memoryview(mem[addr:addr + size])
+
+        self.inferior.read_memory.side_effect = read_memory
+
+        class PtrVal:
+            def __init__(self, addr, code=gdb.TYPE_CODE_PTR, broken_type=False):
+                self._addr = addr
+                if broken_type:
+                    self.type = SimpleNamespace(strip_typedefs=Mock(side_effect=gdb.error("bad type")))
+                else:
+                    self.type = SimpleNamespace(
+                        name="*uint8",
+                        code=code,
+                        strip_typedefs=lambda: SimpleNamespace(name="*uint8", code=code),
+                    )
+            def __int__(self):
+                return self._addr
+
+        self.assertEqual(plugin._read_abi_name(PtrVal(0x100), layout), "main.Widget")
+        self.assertEqual(plugin._read_abi_name(PtrVal(0x200), layout), long_text)
+        self.assertEqual(plugin._read_abi_name(PtrVal(0), layout), "")
+        self.assertIsNone(plugin._read_abi_name(PtrVal(0x400), layout))
+        self.assertIsNone(plugin._read_abi_name(PtrVal(0x500), layout))
+        self.assertIsNone(plugin._read_abi_name(PtrVal(0x100, broken_type=True), layout))
+
+        # Verify 1-byte fallback when a 10-byte read crosses end of region.
+        tail = encode("ok")
+        tail_addr = len(mem) - len(tail)
+        mem[tail_addr:] = tail
+        self.assertEqual(plugin._read_abi_name(PtrVal(tail_addr), layout), "ok")
+
+        # Verify legacy Go string fallback.
+        legacy_data = SimpleNamespace(string=Mock(return_value="legacy.Type"))
+        with patch.object(plugin, "_string_fields", return_value=(legacy_data, 11)):
+            self.assertEqual(plugin._read_abi_name(object(), layout), "legacy.Type")
 
 
 if __name__ == "__main__":

@@ -3,8 +3,8 @@
 package main
 
 // CHECK: {{^}}@[[GLOB0:[0-9]+]] = private unnamed_addr constant [7 x i8] c"foo.txt", align 1{{$}}
-// CHECK: {{^}}@[[GLOB7:[0-9]+]] = private unnamed_addr constant [3 x i8] c"Get", align 1{{$}}
 // CHECK: {{^}}@[[GLOB16:[0-9]+]] = private unnamed_addr constant [56 x i8] c"{{.*}}/cl/_testrt/tpmethod.Tuple[error]", align 1{{$}}
+// CHECK: {{^}}@[[GLOB7:[0-9]+]] = private unnamed_addr constant [3 x i8] c"Get", align 1{{$}}
 
 type Tuple[T any] struct {
 	v T

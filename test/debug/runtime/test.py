@@ -435,7 +435,7 @@ class LLDBDebugger:
                 llgo_plugin.inspect_target(self.target) is target_info):
             raise LLDBTestException("Offline LLGo target inspection was cached")
         if (target_info.schema_version != 1 or
-                target_info.runtime_layout_version != 2 or
+                target_info.runtime_layout_version != 3 or
                 target_info.record_version != 1 or
                 target_info.llgo_abi_version != 1):
             raise LLDBTestException(
