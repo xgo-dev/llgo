@@ -17,6 +17,7 @@
 package ssa
 
 import (
+	"strings"
 	"crypto/sha256"
 	"fmt"
 	"go/token"
@@ -1094,7 +1095,25 @@ func (p Package) MaterializePreserveSyms() {
 
 func (p Package) rtFunc(fnName string) Expr {
 	p.NeedRuntime = true
-	fn := p.Prog.runtime().Scope().Lookup(fnName).(*types.Func)
+	rtPkg := p.Prog.runtime()
+	var fnObj types.Object
+	if rtPkg != nil && rtPkg.Scope() != nil {
+		fnObj = rtPkg.Scope().Lookup(fnName)
+	}
+	if fnObj == nil {
+		names := 0
+		var sample []string
+		if rtPkg != nil && rtPkg.Scope() != nil {
+			for _, n := range rtPkg.Scope().Names() {
+				names++
+				if strings.Contains(n, "Panic") && len(sample) < 12 {
+					sample = append(sample, n)
+				}
+			}
+		}
+		panic(fmt.Sprintf("rtFunc: runtime scope has no %s (rt=%v names=%d panicNames=%v)", fnName, rtPkg != nil, names, sample))
+	}
+	fn := fnObj.(*types.Func)
 	name := FullName(fn.Pkg(), fnName)
 	if p.fnlink != nil {
 		name = p.fnlink(name)

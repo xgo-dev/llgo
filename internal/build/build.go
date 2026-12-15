@@ -1154,6 +1154,17 @@ func buildInvocation(inv Invocation, plan *initialBuildPlan) (result []Package, 
 		return nil, fmt.Errorf("runtime packages %s: no packages loaded (build tags %q)",
 			strings.Join(altPkgPaths, " "), conf.Tags)
 	}
+	for _, f := range altPkgs[0].Syntax {
+		fn := altPkgs[0].Fset.Position(f.Pos()).Filename
+		if strings.Contains(fn, "z_error") {
+			fmt.Printf("[rtload] z_error in syntax: %s\n", fn)
+		}
+	}
+	for _, n := range altPkgs[0].Types.Scope().Names() {
+		if strings.Contains(n, "PanicIndex") {
+			fmt.Printf("[rtload] scope name: %s\n", n)
+		}
+	}
 	prog.SetRuntime(altPkgs[0].Types)
 	var pythonPackage *types.Package
 	if python := dedup.Check(llssa.PkgPython); python != nil {
