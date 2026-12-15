@@ -1403,18 +1403,24 @@ extern void set_bb_wdg(bool busy_chk, bool srch_chk, uint16_t max_busy,
                        uint16_t max_srch, bool rst_en, bool int_en, bool clr);
 
 void llgo_osal_phy_enable(void) {
-    /* Disable the watchdogs on the die for the RF bring-up window (the
-     * blob's ROM enable path re-arms the HP watchdog mid-enable; the wedge
-     * used to reset the core before any diagnostic could land). TIMG0/TIMG1
-     * MWDTs and the RTC(HP) WDT; no LP watchdog exists on this die (no
-     * LP_WDT registers defined). */
+    /* RF-window watchdog policy: the blob's ROM enable path re-arms the
+     * HP watchdog mid-enable (observed: the old cold-boot wedge reset the
+     * core before any diagnostic could land). Save the three WDT_EN bits,
+     * clear them for the window, and restore them at window exit - outside
+     * the window every watchdog keeps exactly the configuration its owner
+     * gave it (an app's pkg/esp/wdt setup survives the BT boot). TIMG0 and
+     * TIMG1 MWDTs plus the RTC(HP) WDT; no LP watchdog exists on this die
+     * (no LP_WDT registers defined). */
     volatile uint32_t *w;
+    uint32_t wdt_en[3];
     for (int tg = 0; tg < 2; tg++) {
         w = (volatile uint32_t *)(0x20580000u + (uint32_t)tg * 0x1000u);
+        wdt_en[tg] = w[0x48u / 4u] & (1u << 31);
         w[0x64u / 4u] = 0xFFFFFFFFu;          /* WKEY unlock */
         w[0x48u / 4u] &= ~(1u << 31);         /* WDT_EN=0 */
     }
     w = (volatile uint32_t *)0x20801000u;
+    wdt_en[2] = w[0x00u / 4u] & (1u << 31);
     w[0x18u / 4u] = 0xFFFFFFFFu;              /* WKEY */
     w[0x00u / 4u] &= ~(1u << 31);             /* WDT_EN=0 */
     /* The ROM's uart_rx_readbuff (the wedge frame's ra) only serves USB-OTG
@@ -1524,6 +1530,18 @@ void llgo_osal_phy_enable(void) {
     OSAL_REG32(0x20109C00u + 0x0cu) = 0x64646400u;  /* MODEM_SYSCON CLK_CONF_POWER_ST: IDF ICG maps */
     OSAL_REG32(0x2010F000u + 0x1cu) = 0x00000004u;  /* MODEM_LPCON CLK_CONF_FORCE_ON: I2C_MST only */
     OSAL_REG32(0x2010F000u + 0x20u) = 0x66660000u;  /* MODEM_LPCON CLK_CONF_POWER_ST: IDF ICG maps */
+
+    /* RF window over: put every watchdog back the way the window found it.
+     * The MWDT restore carries the CONF_UPDATE latch bit so a re-armed
+     * timer watchdog re-latches its stages. */
+    for (int tg = 0; tg < 2; tg++) {
+        w = (volatile uint32_t *)(0x20580000u + (uint32_t)tg * 0x1000u);
+        w[0x64u / 4u] = 0xFFFFFFFFu;                              /* WKEY unlock */
+        w[0x48u / 4u] = (w[0x48u / 4u] & ~(1u << 31)) | wdt_en[tg] | (1u << 22);
+    }
+    w = (volatile uint32_t *)0x20801000u;
+    w[0x18u / 4u] = 0xFFFFFFFFu;                                  /* WKEY */
+    w[0x00u / 4u] = (w[0x00u / 4u] & ~(1u << 31)) | wdt_en[2];
 }
 
 void llgo_osal_phy_disable(void) {
