@@ -406,6 +406,30 @@ func simdLoopPhiType(v *ssa.Phi, level optlevel.Level) types.Type {
 	return nil
 }
 
+func simdMethodKey(name string, recv types.Type) (simdKey, bool) {
+	if _, ok := llssa.SIMDNumericShape(recv); ok {
+		return simdKey{"numeric", name}, true
+	}
+	if _, ok := llssa.SIMDMaskShape(recv); ok {
+		return simdKey{"mask", name}, true
+	}
+	return simdKey{}, false
+}
+
+// All SIMD targets lower these methods to a same-width LLVM bitcast.
+// ToBits, for example, packs a mask but reinterprets a numeric vector.
+func isSIMDBitcast(fn *ssa.Function) bool {
+	obj, ok := fn.Object().(*types.Func)
+	if !ok || obj.Pkg() == nil || obj.Pkg().Path() != "simd/archsimd" ||
+		fn.Signature.Recv() == nil || !types.Identical(fn.Signature, obj.Type()) {
+		return false
+	}
+	recv := fn.Signature.Recv().Type()
+	key, ok := simdMethodKey(obj.Name(), recv)
+	op := simdOperations[key]
+	return ok && op.op == llssa.SIMDBitcast && op.matches(fn.Signature, recv)
+}
+
 // Resolve only declared official operations, never synthetic wrapper names.
 // Direct calls and calls inside the existing SSA wrappers use this same path.
 func lookupSIMD(fn *ssa.Function, arch string) (simdOperation, bool) {
@@ -444,11 +468,8 @@ func lookupSIMD(fn *ssa.Function, arch string) (simdOperation, bool) {
 	var vector types.Type
 	if recv := sig.Recv(); recv != nil {
 		vector = recv.Type()
-		if _, ok := llssa.SIMDNumericShape(vector); ok {
-			key.receiver = "numeric"
-		} else if _, ok := llssa.SIMDMaskShape(vector); ok {
-			key.receiver = "mask"
-		} else {
+		key, ok = simdMethodKey(obj.Name(), vector)
+		if !ok {
 			return fallback()
 		}
 	} else if sig.Results().Len() == 1 {

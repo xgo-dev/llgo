@@ -11,6 +11,36 @@ import (
 	"golang.org/x/tools/go/ssa"
 )
 
+func TestSIMDBitcastInlineCost(t *testing.T) {
+	arch, caller := buildCallerFrameSSAProgram(t, "simd/archsimd", `package archsimd
+type v128 struct { _ [0]func() }
+type Int32x4 struct { tag v128; vals [4]int32 }
+type Uint32x4 struct { tag v128; vals [4]uint32 }
+type Mask32x4 struct { tag v128; vals [4]int32 }
+func (x Int32x4) ToBits() Uint32x4
+func (x Mask32x4) ToBits() uint8
+func (x Int32x4) ConvertToUint32() Uint32x4
+//go:noinline
+func (x Uint32x4) BitsToInt32() Int32x4 { return Int32x4{} }
+func Cast(x Int32x4) Uint32x4 { return x.ToBits() }
+func Pack(x Mask32x4) uint8 { return x.ToBits() }
+func Convert(x Int32x4) Uint32x4 { return x.ConvertToUint32() }
+func Body(x Uint32x4) Int32x4 { return x.BitsToInt32() }
+`, "example.com/caller", `package caller
+import "simd/archsimd"
+func External(x archsimd.Int32x4) archsimd.Uint32x4 { return x.ToBits() }
+`)
+	facts := newInlineFacts()
+	if got := facts.cost(arch.Func("Cast")); got != 2 {
+		t.Errorf("bitcast and return cost %d, want 2", got)
+	}
+	for _, fn := range []*ssa.Function{arch.Func("Pack"), arch.Func("Convert"), arch.Func("Body"), caller.Func("External")} {
+		if got := facts.cost(fn); got != inlineCallCost+2 {
+			t.Errorf("%s cost %d, want %d", fn, got, inlineCallCost+2)
+		}
+	}
+}
+
 func TestFixedSIMDInlineModuleBudget(t *testing.T) {
 	arch, bridge := buildCallerFrameSSAProgram(t, "simd/archsimd", `package archsimd
 type v128 struct { _ [0]func() }
