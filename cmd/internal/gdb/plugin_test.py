@@ -145,6 +145,66 @@ class PluginTests(unittest.TestCase):
                 self.assertIsNot(plugin._goroutines(), first)
             self.assertEqual(plugin._read_pointer.call_count, 5)
 
+    def test_runtime_type_name_synthesizes_empty_str_composites(self):
+        layout = plugin.LLGO_RUNTIME_LAYOUTS[2]
+
+        class PtrSeq:
+            def __init__(self, items, offset=0):
+                self._items = items
+                self._offset = offset
+            def __add__(self, delta):
+                return PtrSeq(self._items, self._offset + delta)
+            def __int__(self):
+                return 0x9000 + self._offset
+            def dereference(self):
+                return self._items[self._offset]
+
+        nodes = {
+            0x100: {"Str_": "main.Item", "TFlag": 0, "Kind_": 25},
+            0x110: {"Str_": "int", "TFlag": 0, "Kind_": 2},
+            0x200: {"Str_": "", "TFlag": 0, "Kind_": 22 | 32, "Elem": 0x100},
+            0x300: {"Str_": "", "TFlag": 0, "Kind_": 23, "Elem": 0x200},
+            0x400: {"Str_": "", "TFlag": 0, "Kind_": 17, "Elem": 0x100, "Len": 4},
+            0x500: {"Str_": "", "TFlag": 0, "Kind_": 18, "Elem": 0x100, "Dir": 1},
+            0x600: {"Str_": "", "TFlag": 0, "Kind_": 21, "Key": 0x100, "Elem": 0x200},
+            0x700: {"Str_": "", "TFlag": 0, "Kind_": 22, "Elem": 0x700},  # ptr cycle
+            0x710: {"Str_": "", "TFlag": 0, "Kind_": 21, "Key": 0x710, "Elem": 0x710},  # map cycle
+            0x800: {"Str_": "", "TFlag": 0, "Kind_": 25, "Fields": {"len": 0, "data": 0}},
+            0x810: {"Str_": "", "TFlag": 0, "Kind_": 20, "Methods": {"len": 0, "data": 0}},
+            0x820: {"Str_": "", "TFlag": 16, "Kind_": 19, "InCount": 2, "OutCount": 1,
+                    "Types": PtrSeq([0x110, 0x300, 0x100])},
+            0x830: {"Str_": "", "TFlag": 0, "Kind_": 20,
+                    "Methods": {"len": 1, "data": PtrSeq([{"Name_": "Read", "Typ_": 0x820}])}},
+            0x840: {"Str_": "", "TFlag": 32, "Kind_": 25,
+                    "Fields": {"len": 2, "data": PtrSeq([{"Typ": 0x820}, {"Typ": 0x110}])}},
+        }
+
+        def make_val(addr):
+            v = Mock()
+            v.cast.return_value.dereference.return_value = nodes[addr]
+            return v
+
+        with patch.multiple(plugin,
+                            _lookup_type=Mock(return_value=SimpleNamespace(pointer=lambda: object())),
+                            _read_string=lambda value, _layout, _limit=0: value,
+                            _field=lambda value, name: value.get(name),
+                            _value_as_int=lambda value: int(value) if isinstance(value, (int, PtrSeq)) else None), \
+                patch.object(gdb, "Value", side_effect=make_val):
+            self.assertEqual(plugin._runtime_type_name(None, 0x200, layout), "*main.Item")
+            self.assertEqual(plugin._runtime_type_name(None, 0x300, layout), "[]*main.Item")
+            self.assertEqual(plugin._runtime_type_name(None, 0x400, layout), "[4]main.Item")
+            self.assertEqual(plugin._runtime_type_name(None, 0x500, layout), "<-chan main.Item")
+            self.assertEqual(plugin._runtime_type_name(None, 0x600, layout), "map[main.Item]*main.Item")
+            self.assertEqual(plugin._runtime_type_name(None, 0x800, layout), "struct {}")
+            self.assertEqual(plugin._runtime_type_name(None, 0x810, layout), "interface {}")
+            self.assertEqual(plugin._runtime_type_name(None, 0x820, layout), "func(int, ...*main.Item) main.Item")
+            self.assertEqual(plugin._runtime_type_name(None, 0x830, layout), "interface { Read(int, ...*main.Item) main.Item }")
+            self.assertEqual(plugin._runtime_type_name(None, 0x840, layout), "func(int, ...*main.Item) main.Item")
+            self.assertIsNone(plugin._runtime_type_name(None, 0x700, layout))
+            budget = [64]
+            self.assertIsNone(plugin._runtime_type_name(None, 0x710, layout, budget=budget))
+            self.assertGreaterEqual(budget[0], 0)
+
 
 if __name__ == "__main__":
     unittest.main()

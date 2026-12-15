@@ -255,6 +255,96 @@ class WindowsCodeAddressTests(unittest.TestCase):
             self.assertTrue(hook.handle_stop(context, None))
             configure.assert_called_with(self.target, self.process)
 
+    def test_runtime_type_name_synthesizes_empty_str_composites(self):
+        layout = plugin.LLGO_RUNTIME_LAYOUTS[2]
+        lldb.eByteOrderBig = 2
+        self.target.GetByteOrder.return_value = lldb.eByteOrderLittle
+        self.target.GetAddressByteSize.return_value = 8
+        func_types_mem = (0x110).to_bytes(8, "little") + (0x300).to_bytes(8, "little") + (0x100).to_bytes(8, "little")
+
+        class FakeField:
+            def __init__(self, val, items=None):
+                self._val = val
+                self._items = items
+            def IsValid(self):
+                return self._val is not None or self._items is not None
+            def GetValue(self):
+                return str(self._val) if isinstance(self._val, int) else None
+            def GetValueAsUnsigned(self, default=0):
+                return self._val if isinstance(self._val, int) else default
+            def GetChildMemberWithName(self, name):
+                if isinstance(self._val, dict):
+                    v = self._val.get(name)
+                    return v if isinstance(v, FakeField) else FakeField(v)
+                return FakeField(None)
+            def Dereference(self):
+                return FakeField(self._items[0]) if self._items else FakeField(None)
+            def GetType(self):
+                t = Mock()
+                t.GetPointeeType.return_value.IsValid.return_value = True
+                t.GetPointeeType.return_value.GetByteSize.return_value = 24
+                return t
+            def CreateChildAtOffset(self, _name, offset, _elem_type):
+                return FakeField(self._items[offset // 24])
+
+        nodes = {
+            0x100: {"Str_": b"main.Item", "TFlag": 0, "Kind_": 25},
+            0x110: {"Str_": b"int", "TFlag": 0, "Kind_": 2},
+            0x200: {"Str_": b"", "TFlag": 0, "Kind_": 22 | 32, "Elem": 0x100},
+            0x300: {"Str_": b"", "TFlag": 0, "Kind_": 23, "Elem": 0x200},
+            0x400: {"Str_": b"", "TFlag": 0, "Kind_": 17, "Elem": 0x100, "Len": 4},
+            0x500: {"Str_": b"", "TFlag": 0, "Kind_": 18, "Elem": 0x100, "Dir": 2},
+            0x600: {"Str_": b"", "TFlag": 0, "Kind_": 21, "Key": 0x100, "Elem": 0x200},
+            0x700: {"Str_": b"", "TFlag": 0, "Kind_": 22, "Elem": 0x700},  # ptr cycle
+            0x710: {"Str_": b"", "TFlag": 0, "Kind_": 21, "Key": 0x710, "Elem": 0x710},  # map cycle
+            0x800: {"Str_": b"", "TFlag": 0, "Kind_": 25, "Fields": {"len": 0, "data": 0}},
+            0x810: {"Str_": b"", "TFlag": 0, "Kind_": 20, "Methods": {"len": 0, "data": 0}},
+            0x820: {"Str_": b"", "TFlag": 16, "Kind_": 19, "InCount": 2, "OutCount": 1, "Types": 0x9000},
+            0x830: {"Str_": b"", "TFlag": 0, "Kind_": 20,
+                    "Methods": {"len": 1, "data": FakeField(0x9100, items=[{"Name_": b"Read", "Typ_": 0x820}])}},
+            0x840: {"Str_": b"", "TFlag": 32, "Kind_": 25,
+                    "Fields": {"len": 2, "data": FakeField(0x9200, items=[{"Typ": 0x820}, {"Typ": 0x110}])}},
+        }
+
+        class FakeError:
+            def Success(self):
+                return True
+
+        str_blobs = {0xA000: b"main.Item", 0xA010: b"int", 0xA020: b"Read"}
+
+        def read_mem(addr, length, _err):
+            if addr == 0x9000:
+                return func_types_mem[:length]
+            return str_blobs[addr][:length]
+
+        val = Mock()
+        val.GetTarget.return_value = self.target
+        val.GetProcess.return_value = SimpleNamespace(IsValid=lambda: True, ReadMemory=read_mem)
+
+        blob_addr = {v: k for k, v in str_blobs.items()}
+
+        def string_fields(name_val, _layout):
+            raw = name_val._val
+            return (FakeField(blob_addr[raw] if raw else 0), len(raw))
+
+        with patch.object(plugin, "_value_from_address", side_effect=lambda _t, _n, addr, _ty: FakeField(nodes[addr])), \
+                patch.object(plugin, "_string_fields", side_effect=string_fields), \
+                patch.object(lldb, "SBError", side_effect=FakeError):
+            self.assertEqual(plugin._runtime_type_name(val, 0x200, layout), "*main.Item")
+            self.assertEqual(plugin._runtime_type_name(val, 0x300, layout), "[]*main.Item")
+            self.assertEqual(plugin._runtime_type_name(val, 0x400, layout), "[4]main.Item")
+            self.assertEqual(plugin._runtime_type_name(val, 0x500, layout), "chan<- main.Item")
+            self.assertEqual(plugin._runtime_type_name(val, 0x600, layout), "map[main.Item]*main.Item")
+            self.assertEqual(plugin._runtime_type_name(val, 0x800, layout), "struct {}")
+            self.assertEqual(plugin._runtime_type_name(val, 0x810, layout), "interface {}")
+            self.assertEqual(plugin._runtime_type_name(val, 0x820, layout), "func(int, ...*main.Item) main.Item")
+            self.assertEqual(plugin._runtime_type_name(val, 0x830, layout), "interface { Read(int, ...*main.Item) main.Item }")
+            self.assertEqual(plugin._runtime_type_name(val, 0x840, layout), "func(int, ...*main.Item) main.Item")
+            self.assertIsNone(plugin._runtime_type_name(val, 0x700, layout))
+            budget = [64]
+            self.assertIsNone(plugin._runtime_type_name(val, 0x710, layout, budget=budget))
+            self.assertGreaterEqual(budget[0], 0)
+
 
 class CollectorSignalTests(unittest.TestCase):
     def test_launch_can_refine_triple_but_cannot_change_runtime_contract(self):

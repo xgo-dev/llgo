@@ -484,7 +484,161 @@ class SlicePrinter:
                 return
 
 
-def _runtime_type_name(value, address, layout):
+def _synthesize_func_sig(value, concrete_value, tflag, layout, depth, budget):
+    runtime = layout["runtime_type"]
+    in_count = _value_as_int(_field(concrete_value, "InCount"))
+    out_count = _value_as_int(_field(concrete_value, "OutCount"))
+    types_ptr = _field(concrete_value, "Types")
+    if in_count is None or out_count is None or in_count < 0 or out_count < 0:
+        return None
+    total = in_count + out_count
+    if total > 64:
+        return None
+    types_addr = _value_as_int(types_ptr) if total > 0 else 0
+    if total > 0 and not types_addr:
+        return None
+    variadic = tflag is not None and bool(tflag & int(runtime.get("variadic_flag", 16)))
+    params = []
+    for index in range(in_count):
+        try:
+            pt_addr = _value_as_int((types_ptr + index).dereference())
+        except (gdb.error, TypeError):
+            return None
+        if not pt_addr:
+            return None
+        pt_name = _runtime_type_name(value, pt_addr, layout, depth + 1, budget)
+        if not pt_name:
+            return None
+        if variadic and index == in_count - 1 and pt_name.startswith("[]"):
+            pt_name = "..." + pt_name[2:]
+        params.append(pt_name)
+    results = []
+    for index in range(out_count):
+        try:
+            rt_addr = _value_as_int((types_ptr + in_count + index).dereference())
+        except (gdb.error, TypeError):
+            return None
+        if not rt_addr:
+            return None
+        rt_name = _runtime_type_name(value, rt_addr, layout, depth + 1, budget)
+        if not rt_name:
+            return None
+        results.append(rt_name)
+    sig = f"({', '.join(params)})"
+    if len(results) == 1:
+        sig += " " + results[0]
+    elif len(results) > 1:
+        sig += f" ({', '.join(results)})"
+    return sig
+
+
+def _synthesize_runtime_type_name(value, address, runtime_value, layout, depth, budget):
+    runtime = layout["runtime_type"]
+    kind_types = runtime.get("kind_types") or {}
+    kinds = runtime.get("kinds") or {}
+    raw_kind = _value_as_int(_field(runtime_value, runtime.get("kind", "Kind_")))
+    if raw_kind is None:
+        return None
+    kind = raw_kind & int(runtime.get("kind_mask", 31))
+    kind_type_name = kind_types.get(str(kind))
+    if not kind_type_name:
+        return None
+    concrete_type = _lookup_type(kind_type_name)
+    if concrete_type is None:
+        return None
+    try:
+        concrete_value = gdb.Value(address).cast(
+            concrete_type.pointer()).dereference()
+    except gdb.error:
+        return None
+    if kind == int(kinds.get("pointer", runtime.get("pointer_kind", 22))):
+        elem_addr = _value_as_int(
+            _field(concrete_value, runtime.get("pointer_element", "Elem")))
+        if not elem_addr:
+            return None
+        elem_name = _runtime_type_name(value, elem_addr, layout, depth + 1, budget)
+        return ("*" + elem_name) if elem_name else None
+    if kind == int(kinds.get("slice", 23)):
+        elem_addr = _value_as_int(_field(concrete_value, "Elem"))
+        if not elem_addr:
+            return None
+        elem_name = _runtime_type_name(value, elem_addr, layout, depth + 1, budget)
+        return ("[]" + elem_name) if elem_name else None
+    if kind == int(kinds.get("array", 17)):
+        elem_addr = _value_as_int(_field(concrete_value, "Elem"))
+        length = _value_as_int(_field(concrete_value, "Len"))
+        if not elem_addr or length is None or length < 0:
+            return None
+        elem_name = _runtime_type_name(value, elem_addr, layout, depth + 1, budget)
+        return f"[{length}]{elem_name}" if elem_name else None
+    if kind == int(kinds.get("chan", 18)):
+        elem_addr = _value_as_int(_field(concrete_value, "Elem"))
+        direction = _value_as_int(_field(concrete_value, "Dir"))
+        if not elem_addr or direction is None:
+            return None
+        elem_name = _runtime_type_name(value, elem_addr, layout, depth + 1, budget)
+        if not elem_name:
+            return None
+        prefix = "<-chan " if direction == 1 else ("chan<- " if direction == 2 else "chan ")
+        return prefix + elem_name
+    if kind == int(kinds.get("map", 21)):
+        key_addr = _value_as_int(_field(concrete_value, "Key"))
+        elem_addr = _value_as_int(_field(concrete_value, "Elem"))
+        if not key_addr or not elem_addr:
+            return None
+        key_name = _runtime_type_name(value, key_addr, layout, depth + 1, budget)
+        elem_name = _runtime_type_name(value, elem_addr, layout, depth + 1, budget)
+        return f"map[{key_name}]{elem_name}" if key_name and elem_name else None
+    if kind == int(kinds.get("func", 19)):
+        tflag = _value_as_int(_field(runtime_value, runtime["tflag"]))
+        sig = _synthesize_func_sig(value, concrete_value, tflag, layout, depth, budget)
+        return ("func" + sig) if sig is not None else None
+    if kind == int(kinds.get("struct", 25)):
+        fields = _field(concrete_value, "Fields")
+        length = _value_as_int(_field(fields, layout["slice"]["length"])) if fields is not None else None
+        tflag = _value_as_int(_field(runtime_value, runtime["tflag"]))
+        if tflag is not None and (tflag & int(runtime.get("closure_flag", 32))) and length and length > 0:
+            data = _field(fields, layout["slice"]["data"])
+            try:
+                fn_addr = _value_as_int(_field(data.dereference(), "Typ"))
+            except (gdb.error, AttributeError):
+                return None
+            return _runtime_type_name(value, fn_addr, layout, depth + 1, budget) if fn_addr else None
+        return "struct {}" if length == 0 else None
+    if kind == int(kinds.get("interface", 20)):
+        methods = _field(concrete_value, "Methods")
+        length = _value_as_int(_field(methods, layout["slice"]["length"])) if methods is not None else None
+        if length is None or length < 0 or length > 64:
+            return None
+        if length == 0:
+            return "interface {}"
+        data = _field(methods, layout["slice"]["data"])
+        if data is None or not _value_as_int(data):
+            return None
+        parts = []
+        for index in range(length):
+            try:
+                entry = (data + index).dereference()
+            except (gdb.error, TypeError):
+                return None
+            mname = _read_string(_field(entry, "Name_"), layout, LLGO_MAX_TYPE_NAME_BYTES)
+            mtyp_addr = _value_as_int(_field(entry, "Typ_"))
+            if not mname or not mtyp_addr:
+                return None
+            fn_name = _runtime_type_name(value, mtyp_addr, layout, depth + 1, budget)
+            if not fn_name or not fn_name.startswith("func"):
+                return None
+            parts.append(mname + fn_name[4:])
+        return "interface { " + "; ".join(parts) + " }"
+    return None
+
+
+def _runtime_type_name(value, address, layout, depth=0, budget=None):
+    if budget is None:
+        budget = [64]
+    if depth >= 16 or budget[0] <= 0:
+        return None
+    budget[0] -= 1
     runtime = layout["runtime_type"]
     runtime_type = _lookup_type(runtime["type_name"])
     if runtime_type is None:
@@ -498,6 +652,8 @@ def _runtime_type_name(value, address, layout):
                         layout, LLGO_MAX_TYPE_NAME_BYTES)
     if name is None:
         return None
+    if name == "":
+        return _synthesize_runtime_type_name(value, address, runtime_value, layout, depth, budget)
     tflag = _value_as_int(_field(runtime_value, runtime["tflag"]))
     if tflag is not None and tflag & int(runtime["extra_star_flag"]):
         name = "*" + name

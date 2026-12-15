@@ -45,6 +45,36 @@ func PublicType(t types.Type) types.Type {
 	return t
 }
 
+// CanSynthesizeStr reports whether runtime abi.Type.String can reconstruct t's
+// exact Go type string on demand from the abi.Type descriptor graph, allowing
+// the compiler to omit the static Str_ string constant.
+func (b *Builder) CanSynthesizeStr(t types.Type) bool {
+	if _, isNamed := types.Unalias(t).(*types.Named); isNamed {
+		return false
+	}
+	t = PublicType(t)
+	switch t := types.Unalias(t).(type) {
+	case *types.Pointer, *types.Slice, *types.Array, *types.Chan, *types.Map, *types.Signature:
+		return true
+	case *types.Struct:
+		// Synthesize empty structs and unnamed closure structs. Non-empty
+		// non-closure structs keep static Str_ so dead-code-dropped regular-memory
+		// structs and debugger readers always have the full struct spelling.
+		return t.NumFields() == 0 || IsClosure(t)
+	case *types.Interface:
+		// Unexported interface methods store full package paths in Imethod.Name_
+		// whereas Type.String uses the package's short Name(). Only synthesize
+		// unnamed interfaces whose methods are all exported (including any).
+		for i := 0; i < t.NumMethods(); i++ {
+			if !t.Method(i).Exported() {
+				return false
+			}
+		}
+		return true
+	}
+	return false
+}
+
 func (b *Builder) Str(t types.Type) string {
 	t = PublicType(t)
 	switch t := types.Unalias(t).(type) {
@@ -73,7 +103,7 @@ func (b *Builder) Str(t types.Type) string {
 	case *types.Struct:
 		return b.structStr(t)
 	case *types.Map:
-		return "map[" + b.Str(t.Key()) + "]" + b.realStr(t.Elem())
+		return "map[" + b.realStr(t.Key()) + "]" + b.realStr(t.Elem())
 	case *types.Array:
 		return "[" + strconv.Itoa(int(t.Len())) + "]" + b.realStr(t.Elem())
 	case *types.Chan:

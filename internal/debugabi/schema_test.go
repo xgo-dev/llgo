@@ -142,8 +142,11 @@ func TestSchemaV1Contract(t *testing.T) {
 		DirectInterfaceFlag int                 `json:"direct_interface_flag"`
 		UncommonFlag        int                 `json:"uncommon_flag"`
 		NamedFlag           int                 `json:"named_flag"`
+		VariadicFlag        int                 `json:"variadic_flag"`
+		ClosureFlag         int                 `json:"closure_flag"`
 		KindMask            int                 `json:"kind_mask"`
 		PointerKind         int                 `json:"pointer_kind"`
+		Kinds               map[string]int      `json:"kinds"`
 		KindTypes           map[abi.Kind]string `json:"kind_types"`
 	}
 	if err := json.Unmarshal(categories["runtime_type"], &runtimeType); err != nil {
@@ -153,8 +156,17 @@ func TestSchemaV1Contract(t *testing.T) {
 		t.Fatalf("direct interface contract = %+v", runtimeType)
 	}
 	if runtimeType.UncommonFlag != int(abi.TFlagUncommon) || runtimeType.NamedFlag != int(abi.TFlagNamed) ||
+		runtimeType.VariadicFlag != int(abi.TFlagVariadic) || runtimeType.ClosureFlag != int(abi.TFlagClosure) ||
 		runtimeType.KindMask != abi.KindMask || runtimeType.PointerKind != int(abi.Pointer) {
 		t.Fatalf("runtime type identity contract = %+v", runtimeType)
+	}
+	for name, want := range map[string]abi.Kind{
+		"array": abi.Array, "chan": abi.Chan, "func": abi.Func, "interface": abi.Interface,
+		"map": abi.Map, "pointer": abi.Pointer, "slice": abi.Slice, "struct": abi.Struct,
+	} {
+		if got := runtimeType.Kinds[name]; got != int(want) {
+			t.Errorf("runtime kind %q = %d, want %d", name, got, want)
+		}
 	}
 	for kind, name := range map[abi.Kind]string{
 		abi.Array: "ArrayType", abi.Chan: "ChanType", abi.Func: "FuncType", abi.Interface: "InterfaceType",

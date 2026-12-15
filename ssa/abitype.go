@@ -125,6 +125,10 @@ func (b Builder) abiCommonFieldsFor(t, closure types.Type, name string, hasUncom
 			tflag |= abi.TFlagDirectGoCallback
 		}
 	}
+	synthStr := closure == nil && tflag&abi.TFlagNative == 0 && ab.CanSynthesizeStr(display)
+	if synthStr {
+		tflag &^= rabi.TFlagExtraStar
+	}
 	fields = append(fields, prog.IntVal(uint64(tflag), prog.Byte()).impl)
 	// Align uint8
 	align := prog.IntVal(uint64(ab.Align(t)), prog.Byte()).impl
@@ -180,7 +184,11 @@ func (b Builder) abiCommonFieldsFor(t, closure types.Type, name string, hasUncom
 	// GCData     *byte
 	fields = append(fields, prog.Nil(prog.Pointer(prog.Byte())).impl)
 	// Str_       string
-	fields = append(fields, b.Str(ab.Str(display)).impl)
+	if synthStr {
+		fields = append(fields, llvm.ConstNull(prog.String().ll))
+	} else {
+		fields = append(fields, b.Str(ab.Str(display)).impl)
+	}
 	// PtrToThis_ *Type
 	ptr, static := staticPtrToThis(t)
 	if !static {
