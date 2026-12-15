@@ -1403,38 +1403,7 @@ extern void set_bb_wdg(bool busy_chk, bool srch_chk, uint16_t max_busy,
                        uint16_t max_srch, bool rst_en, bool int_en, bool clr);
 
 void llgo_osal_phy_enable(void) {
-    /* WDT snapshot probe: print the trap snapshot from the previous run,
-     * then pin OUR trap vector so the HP WDT interrupt lands in the OSAL
-     * dispatch (the ROM helper re-points mtvec at its own table and the
-     * wedge below happens under that vector - the snapshot never fires). */
     {
-        volatile uint32_t *snap = (volatile uint32_t *)0x2F015000u;
-        if (snap[0] != 0u) {
-            llgo_bt_ets_printf("wdt-snap: n=%x pc=%x line=%x\n", snap[0], snap[1], snap[2]);
-            snap[0] = 0u;
-        }
-        /* PC sampler report: the top-8 buckets of the previous run. */
-        {
-            extern volatile uint32_t llgo_osal_pc_hist[64];
-            extern volatile uint32_t llgo_osal_pc_samples;
-            extern volatile uint32_t llgo_osal_pc_max;
-            if (llgo_osal_pc_samples != 0u) {
-                llgo_bt_ets_printf("pc-samples: total=%u max=%u top:", llgo_osal_pc_samples, llgo_osal_pc_max);
-                for (int k = 0; k < 8; k++) {
-                    int best = -1;
-                    uint32_t bestv = 0;
-                    for (int b = 0; b < 64; b++) {
-                        if (llgo_osal_pc_hist[b] > bestv) { bestv = llgo_osal_pc_hist[b]; best = b; }
-                    }
-                    if (best < 0 || bestv == 0u) break;
-                    llgo_bt_ets_printf(" %x*%u", (unsigned)(best * 64), (unsigned)bestv);
-                    llgo_osal_pc_hist[best] = 0u;
-                }
-                llgo_bt_ets_printf("\n");
-                llgo_osal_pc_samples = 0u;
-                llgo_osal_pc_max = 0u;
-            }
-        }
         extern void llgo_osal_mtvec_pin_pub(void);
         llgo_osal_mtvec_pin_pub();
         /* Disable the HP watchdog for the RF bring-up window. The blob's

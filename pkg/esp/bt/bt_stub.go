@@ -32,8 +32,6 @@ func setName(name *uint8, n int32) int32 {
 func setScanMode(discoverable int32) int32 { _ = discoverable; return codeUnsupport }
 
 func sppInit() int32 { return codeUnsupport }
-
-func pcSampleReport() {}
 func sppStartSrv(scn int32, name *uint8, nameLen int32) int32 {
 	_, _, _ = scn, name, nameLen
 	return codeUnsupport

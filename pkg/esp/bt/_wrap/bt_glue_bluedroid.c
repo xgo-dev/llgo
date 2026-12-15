@@ -560,32 +560,6 @@ int32_t llgo_bt_spp_start_srv(int32_t scn, const uint8_t *name, int32_t len)
     return err;
 }
 
-void llgo_bt_pc_sample_report(void)
-{
-    extern volatile uint32_t llgo_osal_pc_hist[64];
-    extern volatile uint32_t llgo_osal_pc_samples;
-    extern volatile uint32_t llgo_osal_pc_max;
-    extern int printf(const char *, ...);
-    if (llgo_osal_pc_samples == 0u) {
-        printf("pc-samples: none\n");
-        return;
-    }
-    printf("pc-samples: total=%u max=%u top:", llgo_osal_pc_samples, llgo_osal_pc_max);
-    for (int k = 0; k < 8; k++) {
-        int best = -1;
-        uint32_t bestv = 0;
-        for (int b = 0; b < 64; b++) {
-            if (llgo_osal_pc_hist[b] > bestv) { bestv = llgo_osal_pc_hist[b]; best = b; }
-        }
-        if (best < 0 || bestv == 0u) break;
-        printf(" %x*%u", (unsigned)(best * 64), (unsigned)bestv);
-        llgo_osal_pc_hist[best] = 0u;
-    }
-    printf("\n");
-    llgo_osal_pc_samples = 0u;
-    llgo_osal_pc_max = 0u;
-}
-
 int32_t llgo_bt_spp_connect(int32_t scn, const uint8_t *addr)
 {
     if (!s_ready) {

@@ -165,15 +165,6 @@ uint32_t llgo_osal_isr_yield_get(void) { return llgo_osal_yield_from_isr_count; 
 uint32_t llgo_osal_isr_pc_last_get(void) { return llgo_osal_isr_pc_n ? llgo_osal_isr_pc[(llgo_osal_isr_pc_n - 1) % 8] : 0; }
 volatile uint32_t llgo_osal_trap_last_cause;
 volatile uint32_t llgo_osal_trap_ring[8];
-/* Software PC sampler: every interrupt records the interrupted mepc
- * into a coarse histogram (64 buckets, 64-byte pc granularity). ISR
- * writes are single-writer by construction; the boot probe prints the
- * top entries so the parked CPU's residency shows up without a JTAG. */
-volatile uint32_t llgo_osal_pc_hist[64];
-/* defined at file scope below; called from the dispatch ISR */
-void llgo_osal_isr_pc_report(uint32_t pc, uint32_t n);
-volatile uint32_t llgo_osal_pc_samples;
-volatile uint32_t llgo_osal_pc_max;
 volatile uint32_t llgo_osal_trap_ring_idx;
 
 /* Critical-section accounting (plain increments: readable from any context). */
@@ -527,8 +518,6 @@ __attribute__((used)) void llgo_osal_nullcall_report(uintptr_t sp) {
     }
 }
 
-void llgo_osal_isr_pc_report(uint32_t pc, uint32_t n);
-
 __attribute__((used)) void llgo_osal_trap_dispatch(uint32_t mcause) {
     if ((int32_t)mcause >= 0) {
         /* Exception: chain to the boot trap handler (preserves the EBREAK
@@ -538,36 +527,6 @@ __attribute__((used)) void llgo_osal_trap_dispatch(uint32_t mcause) {
     uint32_t line = mcause & 0x7fffffffu;
     llgo_osal_trap_count++;
     llgo_osal_trap_last_cause = mcause;
-    /* WDT snapshot: the first interrupt to land here writes the faulted
-     * PC (mepc survives the interrupt frame) plus a marker to a fixed
-     * SRAM word outside every heap window; survives reset, readable by
-     * JTAG or the next boot's probe. */
-    {
-        volatile uint32_t *snap = (volatile uint32_t *)0x2F015000u;
-        uint32_t cnt = ++snap[0];
-        if (cnt == 1u) {
-            uint32_t pc;
-            __asm__ volatile ("csrr %0, mepc" : "=r"(pc));
-            snap[1] = pc;
-            snap[2] = line;
-        }
-        /* the sampler: bucket the interrupted PC */
-        uint32_t spc;
-        __asm__ volatile ("csrr %0, mepc" : "=r"(spc));
-        uint32_t b = (spc >> 6) & 63u;
-        uint32_t c = ++llgo_osal_pc_hist[b];
-        if (c > llgo_osal_pc_max) {
-            llgo_osal_pc_max = c;
-        }
-        uint32_t n = ++llgo_osal_pc_samples;
-        /* From the ISR itself: every ~256th interrupt prints the top
-         * bucket. If the parked CPU keeps servicing interrupts these
-         * lines stream out and name the residency; if they never come,
-         * the CPU parked with interrupts masked. */
-        if ((n & 0xFFu) == 0u) {
-            llgo_osal_isr_pc_report(spc, n);
-        }
-    }
     llgo_osal_trap_ring[llgo_osal_trap_ring_idx & 7u] = mcause;
     llgo_osal_trap_ring_idx++;
     if (line >= OSAL_INT_OFFSET && line - OSAL_INT_OFFSET < OSAL_INT_COUNT) {
@@ -875,12 +834,6 @@ void llgo_osal_intr_init(void) {
 void llgo_osal_mtvec_reinstall(void) {
     osal_mtvec_table_init(); /* slot contents are build-stable; re-arm cheap */
     osal_mtvec_pin();
-}
-
-/* ISR-side report: early writer only (trap-safe), one line, top bucket. */
-void llgo_osal_isr_pc_report(uint32_t pc, uint32_t n) {
-    extern int llgo_bt_ets_printf(const char *fmt, ...);
-    llgo_bt_ets_printf("isr-sample: pc=%x n=%u\n", pc, n);
 }
 
 /* ---- the OSI interrupt entries ---- */
