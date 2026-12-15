@@ -53,6 +53,9 @@ func sppInit() int32
 //go:linkname sppStartSrv C.llgo_bt_spp_start_srv
 func sppStartSrv(scn int32, name *uint8, nameLen int32) int32
 
+//go:linkname sppConnect C.llgo_bt_spp_connect
+func sppConnect(scn int32, addr *uint8) int32
+
 //go:linkname sppDisconnect C.llgo_bt_spp_disconnect
 func sppDisconnect(handle uint32) int32
 

@@ -263,6 +263,10 @@ const (
 	// the connection handle, Addr the peer's BD address. SPPAccept waits
 	// for it internally.
 	EvSPPConnOpen EventKind = 3
+	// EvSPPConnect reports the SPP client connection opened (or failed:
+	// Status): Handle is the connection handle, Addr the server's BD
+	// address. SPPConnect waits for it internally.
+	EvSPPConnect EventKind = 8
 	// EvSPPConnClose reports an SPP connection closed: Handle is the
 	// connection, Aux is 1 when the peer initiated the close (SPPRead
 	// then reports esperr.ErrEOF) and 0 when the local side did
@@ -712,6 +716,52 @@ func SPPAccept(timeoutMs int32) (*SPPConn, error) {
 	}
 	if ev.Kind != int32(EvSPPConnOpen) {
 		return nil, esperr.Wrap("bt: accept", errOf(0x103))
+	}
+	c := &SPPConn{
+		handle:   ev.Handle,
+		addr:     ev.Addr,
+		closeSub: Subscribe(EvSPPConnClose),
+	}
+	c.closeSub.closeHandle = ev.Handle
+	conns = append(conns, c)
+	return c, nil
+}
+
+// SPPConnect opens an SPP client connection to the server at addr (6 raw
+// BD-address bytes, MSB first) on its RFCOMM channel scn. The profile must
+// already be up: call SPPListen once first (it drives the enhanced-init
+// that a client connection also rides on) - the listen itself can stay
+// idle, SPPListen does not have to accept anyone. timeoutMs bounds the
+// wait for the stack's OPEN confirmation. Returns the connection, ready
+// for Write/Read like an accepted server side.
+func SPPConnect(addr [6]uint8, scn int, timeoutMs int32) (*SPPConn, error) {
+	if !Ready() {
+		return nil, ErrNotReady
+	}
+	if scn <= 0 || scn > 30 {
+		return nil, esperr.Wrap("bt: connect", errOf(0x102))
+	}
+	sub := Subscribe(EvSPPConnect)
+	defer sub.Close()
+	if err := errOf(sppConnect(int32(scn), &addr[0])); err != nil {
+		return nil, err
+	}
+	var ev Event
+	var err error
+	for {
+		ev, err = nextBounded(sub, timeoutMs)
+		if err != nil || ev.Kind != int32(EvOverflow) {
+			break
+		}
+	}
+	if err != nil {
+		return nil, err
+	}
+	if ev.Kind != int32(EvSPPConnect) {
+		return nil, esperr.Wrap("bt: connect", errOf(0x103))
+	}
+	if ev.Status != 0 {
+		return nil, errOf(ev.Status)
 	}
 	c := &SPPConn{
 		handle:   ev.Handle,

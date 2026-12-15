@@ -221,6 +221,10 @@ static void spp_cb(esp_spp_cb_event_t event, esp_spp_cb_param_t *param)
         ctrl_push(3, (int32_t)param->srv_open.status, param->srv_open.handle,
                   0, param->srv_open.rem_bda);
         break;
+    case ESP_SPP_OPEN_EVT: /* client connection open: peer address attached */
+        ctrl_push(8, (int32_t)param->open.status, param->open.handle,
+                  0, param->open.rem_bda);
+        break;
     case ESP_SPP_CLOSE_EVT: /* aux 1 = peer initiated (async FALSE is local) */
         ctrl_push(4, (int32_t)param->close.status, param->close.handle,
                   param->close.async ? 1 : 0, NULL);
@@ -554,6 +558,18 @@ int32_t llgo_bt_spp_start_srv(int32_t scn, const uint8_t *name, int32_t len)
         llgo_osal_mtvec_reinstall();
     }
     return err;
+}
+
+int32_t llgo_bt_spp_connect(int32_t scn, const uint8_t *addr)
+{
+    if (!s_ready) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    /* mirroring esp_spp_start_srv's args: no security, client role */
+    esp_bd_addr_t peer;
+    memcpy(peer, addr, 6);
+    return esp_spp_connect(ESP_SPP_SEC_NONE, ESP_SPP_ROLE_MASTER,
+                           (uint8_t)scn, peer);
 }
 
 int32_t llgo_bt_spp_disconnect(uint32_t handle)
