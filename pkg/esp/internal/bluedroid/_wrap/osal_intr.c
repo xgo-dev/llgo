@@ -527,6 +527,20 @@ __attribute__((used)) void llgo_osal_trap_dispatch(uint32_t mcause) {
     uint32_t line = mcause & 0x7fffffffu;
     llgo_osal_trap_count++;
     llgo_osal_trap_last_cause = mcause;
+    /* WDT snapshot: the first interrupt to land here writes the faulted
+     * PC (mepc survives the interrupt frame) plus a marker to a fixed
+     * SRAM word outside every heap window; survives reset, readable by
+     * JTAG or the next boot's probe. */
+    {
+        volatile uint32_t *snap = (volatile uint32_t *)0x2F015000u;
+        uint32_t cnt = ++snap[0];
+        if (cnt == 1u) {
+            uint32_t pc;
+            __asm__ volatile ("csrr %0, mepc" : "=r"(pc));
+            snap[1] = pc;
+            snap[2] = line;
+        }
+    }
     llgo_osal_trap_ring[llgo_osal_trap_ring_idx & 7u] = mcause;
     llgo_osal_trap_ring_idx++;
     if (line >= OSAL_INT_OFFSET && line - OSAL_INT_OFFSET < OSAL_INT_COUNT) {

@@ -1403,6 +1403,56 @@ extern void set_bb_wdg(bool busy_chk, bool srch_chk, uint16_t max_busy,
                        uint16_t max_srch, bool rst_en, bool int_en, bool clr);
 
 void llgo_osal_phy_enable(void) {
+    /* WDT snapshot probe: print the trap snapshot from the previous run,
+     * then pin OUR trap vector so the HP WDT interrupt lands in the OSAL
+     * dispatch (the ROM helper re-points mtvec at its own table and the
+     * wedge below happens under that vector - the snapshot never fires). */
+    {
+        volatile uint32_t *snap = (volatile uint32_t *)0x2F015000u;
+        if (snap[0] != 0u) {
+            llgo_bt_ets_printf("wdt-snap: n=%x pc=%x line=%x\n", snap[0], snap[1], snap[2]);
+            snap[0] = 0u;
+        }
+        extern void llgo_osal_mtvec_pin_pub(void);
+        llgo_osal_mtvec_pin_pub();
+        /* Disable the HP watchdog for the RF bring-up window. The blob's
+         * esp_disable_hp_wdt already ran by now, but the wedge sits INSIDE
+         * the ROM's enable path where the watchdog re-arms and resets the
+         * core before any diagnostic can land. With the WDT off, the wedge
+         * state stays parked for JTAG instead of resetting in a loop. */
+        /* Disable every watchdog on the die for the RF bring-up window
+         * (bring-up period is watchdog-free by policy, like the IDF
+         * bootloader): TIMG0/TIMG1 MWDTs, the RTC(HP) WDT, and the LP
+         * WDT. With them off the wedge parks instead of resetting. */
+        volatile uint32_t *w;
+        for (int tg = 0; tg < 2; tg++) {
+            w = (volatile uint32_t *)(0x20580000u + (uint32_t)tg * 0x1000u);
+            w[0x64u / 4u] = 0xFFFFFFFFu;          /* WKEY unlock */
+            w[0x48u / 4u] &= ~(1u << 31);         /* WDT_EN=0 */
+        }
+        w = (volatile uint32_t *)0x20801000u;
+        w[0x18u / 4u] = 0xFFFFFFFFu;              /* WKEY */
+        w[0x00u / 4u] &= ~(1u << 31);             /* WDT_EN=0 */
+        /* no LP watchdog exists on this die (no LP_WDT registers defined) */
+        /* IPC/INTR snapshot before the RF enable: the matrix routing for
+         * the BT sources and the OSAL ISR dispatch counters. The cold wedge
+         * hypothesis: CPU0 parks in the blob RF sequence waiting for a
+         * controller event that never crosses. */
+        {
+            volatile uint32_t *im = (volatile uint32_t *)0x20585000u;
+            extern volatile uint32_t llgo_osal_trap_count;
+            /* Unconditional routing: the BT MAC (125) and BT BB (126)
+             * matrix entries must exist before the RF enable regardless
+             * of anything the blob asked for - the cold boot wedges when
+             * they were never routed. (S31 source enum: 124=WIFI_BB,
+             * 125=BT_MAC, 126=BT_BB, 127=BT_BB_NMI.) CLIC line 2/3 use
+             * the OSAL offset mapping (+0x10) from llgo_bt_intr_alloc. */
+            im[125u] = 2u + 16u;   /* OSAL line 2 -> CLIC num 18 */
+            im[126u] = 3u + 16u;   /* OSAL line 3 -> CLIC num 19 */
+            llgo_bt_ets_printf("ipc-pre: src125=%08x src126=%08x traps=%u\n",
+                               im[125u], im[126u], llgo_osal_trap_count);
+        }
+    }
     /* Release analog peripheral regi2c reset (PMU_ANA_PERI_PWR_CTRL_REG:
      * RSTB_PERIF_I2C=bit31 defaults to 0/reset when pmu_init() is skipped). */
     extern void ets_delay_us(uint32_t us);
@@ -1463,16 +1513,38 @@ void llgo_osal_phy_enable(void) {
      * out of the calibration window gated by the IDF ICG maps, and the
      * blob's RF bring-up hangs on its first FE register access (warm boots
      * never show this - the analog state survives from previous enables). */
+    /* modem_clock_module_enable(PERIPH_PHY_MODULE) equivalent (IDF
+     * modem_clock.c): OR the per-domain ICG defaults into the live
+     * registers, then enable the PHY device deps. Bit map (S31 enum):
+     * b0=ADC_FE b1=PRIVATE_FE b2=SOC_PLL_CG b3=COEX b4=I2C_MST
+     * b5=WIFI_APB b6=WIFI_BB_44M b7=WIFI_MAC b8=WIFI_BB b9=WIFI_BB_80X1
+     * b10=ETM b11=BT_MAC b12=BT_PERIPH b13=BT_APB b14=BT_I154_BB */
+    volatile uint32_t *syscon = (volatile uint32_t *)0x20109C00u;
+    volatile uint32_t *lpcon = (volatile uint32_t *)0x2010F000u;
+    /* MODEM_SYSCON CLK_CONF (0x00): the device clock enables, OR-merge */
+    syscon[0] |= 0x3E001000u;   /* i2c_mst_160m | modem_sec (PHY deps) */
+    /* MODEM_LPCON CLK_CONF (0x04): I2C master + wifipwr/coex/lp_timer */
+    lpcon[1] |= 0x0000000Fu;
     phy_wifi_enable_set(1);
+    {
+        volatile uint32_t *im = (volatile uint32_t *)0x20585000u;
+        extern volatile uint32_t llgo_osal_trap_count;
+        llgo_bt_ets_printf("ipc-post: src124=%08x src133=%08x traps=%u\n",
+                           im[124u], im[133u], llgo_osal_trap_count);
+    }
     extern void phy_param_track_tot(bool en_wifi, bool en_ble_154);
+    llgo_bt_ets_printf("trk-pre\n");
     phy_param_track_tot(true, false);
+    llgo_bt_ets_printf("trk-post\n");
     /* BB watchdog diagnostic run: IDF arms it (busy_chk 0x18/0xaa) to catch
      * RX/TX panics under coex, and its radio never sits idle enough to fill
      * the counter. The baremetal radio idles hard, the decay-to-wedge shape
      * (radio alive for the first ~12s, then scans go quiet, firmware frozen
      * by ~23s) tracks a counter filling to 0x18, so this build runs with the
      * watchdog cleared until the page-scan path is proven. */
+    llgo_bt_ets_printf("bbw-pre\n");
     set_bb_wdg(false, false, 0, 0, false, false, true);
+    llgo_bt_ets_printf("bbw-post\n");
     /* Steady-state cleanup (see the deferred comment above). */
     OSAL_REG32(0x20109C00u + 0x08u) = 0x00000000u;  /* MODEM_SYSCON CLK_CONF_FORCE_ON: none */
     OSAL_REG32(0x20109C00u + 0x0cu) = 0x64646400u;  /* MODEM_SYSCON CLK_CONF_POWER_ST: IDF ICG maps */
