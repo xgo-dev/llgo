@@ -289,6 +289,13 @@ func earlyDumpParkedGs(skip *g) {
 	}
 }
 
+// panicParksForJTAG selects the terminal panic policy for the ESP
+// baremetal targets: true parks forever after the early report (the state
+// a JTAG attach needs stays pristine - TinyGo's own fatal path hangs the
+// same way), false returns into the stdio-backed fatal path and its exit
+// semantics.
+const panicParksForJTAG = true
+
 // earlyPanicReport is the front of the baremetal panic path: it prints the
 // banner, the goroutine summary and the scanned chain before the stdio
 // path gets a chance to fail. It returns so the usual TracePanic/fatal
@@ -310,6 +317,10 @@ func earlyPanicReport(arg any) {
 	}
 	earlyScanChain(ep, earlyStackHiFor(gp))
 	earlyDumpParkedGs(gp)
+	if !panicParksForJTAG {
+		earlyReporting = false
+		return
+	}
 	// Park instead of returning into the fatal path: the exit sequence
 	// churns the panicking goroutine's stack, destroying the very tear
 	// evidence a JTAG attach would want. Everything above stays pristine.
