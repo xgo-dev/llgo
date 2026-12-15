@@ -103,6 +103,10 @@ func earlyPuts(s string) {
 		return
 	}
 	earlyWrite(hdr.data, uint32(hdr.len))
+	// The ep1 FIFO holds only 64 bytes; a full panic report overflows it
+	// and everything past the first window is lost. Flush per call so the
+	// report streams out line by line.
+	*(*uint32)(unsafe.Pointer(uintptr(0x20391004))) = 1
 }
 
 func earlyPutUint(v uint64) {
@@ -311,6 +315,10 @@ func earlyPanicReport(arg any) {
 	// evidence a JTAG attach would want. Everything above stays pristine.
 	earlyReporting = false
 	earlyPuts("\n[panic-park] state frozen for JTAG attach\n")
+	// llgo_early_write only fills the USB-Serial/JTAG ep1 FIFO; without
+	// this wr_done kick the whole report sits in the FIFO and the panic is
+	// silent on the host console (the trap path flushes its own reports).
+	*(*uint32)(unsafe.Pointer(uintptr(0x20391004))) = 1
 	for {
 	}
 }

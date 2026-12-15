@@ -41,14 +41,17 @@ func main() {
 	}
 
 	// Gate B3: Classic GAP device name + discoverable + SPP server listen (SCN 1)
+	println("B3 pre SetName")
 	if err := bt.SetName("llgo-classic"); err != nil {
 		println("B3 FAIL SetName:", err.Error())
 		return
 	}
+	println("B3 pre SetDiscoverable")
 	if err := bt.SetDiscoverable(true); err != nil {
 		println("B3 FAIL SetDiscoverable:", err.Error())
 		return
 	}
+	println("B3 pre SPPListen")
 	if err := bt.SPPListen(bt.SPPOptions{SCN: 1, Name: "llgo-classic-spp"}); err != nil {
 		println("B3 FAIL SPPListen:", err.Error())
 		return
