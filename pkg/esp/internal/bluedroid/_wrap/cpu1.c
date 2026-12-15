@@ -35,8 +35,12 @@ extern void ets_set_appcpu_boot_addr(uint32_t addr);
 
 void cpu1_entry(void);
 
-/* Core 1 parks here with interrupts masked: the radio model runs its
- * controller code in this core's idle context. */
+/* Core 1 parks here waiting for events: the radio model runs its
+ * controller code in this core's idle context. Interrupts stay ENABLED
+ * - the controller's wakeups (radio events, IPIs) land as CLIC lines
+ * on this core, and a masked park would deafen the controller half
+ * exactly like the cold-boot wedge (CPU0 waits for a controller event
+ * CPU1 can never deliver). */
 uint32_t s_cpu1_stack[1024] __attribute__((aligned(16), section(".data")));
 
 __asm__(
@@ -47,7 +51,7 @@ __asm__(
     "  la sp, s_cpu1_stack\n"
     "  li t0, 4096\n"
     "  add sp, sp, t0\n"
-    "  csrci mstatus, 8\n"
+    "  csrsi mstatus, 8\n"
     "1:\n"
     "  wfi\n"
     "  j 1b\n"
