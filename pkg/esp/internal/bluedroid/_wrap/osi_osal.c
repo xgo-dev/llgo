@@ -1375,6 +1375,12 @@ extern int register_chipv7_phy(const esp_phy_init_data_t *init_data,
                                esp_phy_calibration_data_t *cal_data,
                                esp_phy_calibration_mode_t mode);
 extern void phy_wakeup_init(void);
+/* IDF esp_phy_enable runs the RF PLL temperature trackers right after
+ * calibration (phy_init_esp32hxx.c: "Immediately track pll when phy
+ * enabled"). Without them the RF front end comes up on an untracked PLL
+ * and phy_wifi_enable_set wedges on cold boots. */
+extern void phy_track_pll_init(void);
+extern void phy_track_pll(void);
 
 static bool s_phy_calibrated;
 
@@ -1460,6 +1466,7 @@ void llgo_osal_phy_enable(void) {
     phy_wifi_enable_set(1);
     extern void phy_param_track_tot(bool en_wifi, bool en_ble_154);
     phy_param_track_tot(true, false);
+    phy_track_pll();
     /* BB watchdog diagnostic run: IDF arms it (busy_chk 0x18/0xaa) to catch
      * RX/TX panics under coex, and its radio never sits idle enough to fill
      * the counter. The baremetal radio idles hard, the decay-to-wedge shape
