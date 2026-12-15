@@ -630,10 +630,6 @@ func queueRecv(h uintptr, item uintptr, tickMs uint32) bool {
 		q.mu.Lock()
 		if len(q.items) > 0 {
 			buf := q.items[0]
-			// Capture the head-slot address under the lock: another receiver
-			// may drain q.items to empty between the unlock below and the
-			// diagnostic print, and &q.items[0] on an empty slice panics.
-			slotAddr := uintptr(unsafe.Pointer(&q.items[0]))
 			q.items = q.items[1:]
 			// Broadcast a free slot: close wakes every blocked sender, each
 			// re-checks capacity on its own next pass, so none are lost when
@@ -643,17 +639,10 @@ func queueRecv(h uintptr, item uintptr, tickMs uint32) bool {
 			// NULL source with the caller's stack as destination - the
 			// 0x2f80d3fa load-fault family. Name the queue and drop instead.
 			if len(buf) < q.itemSize {
+				// Dropped: cMemmove to a NULL/short source would fault with
+				// the caller's stack as destination. Counted, surfaced via
+				// QueueStats.
 				qrNilDrops++
-				println("osal: qrecv BAD buf h=", int(h), "itemSize=", q.itemSize,
-					"len=", len(buf), "cap=", cap(buf), "drops=", int(qrNilDrops),
-					"backlog=", len(q.items), "q=", int(uintptr(unsafe.Pointer(q))),
-					"slot=", int(slotAddr))
-				for i, b := range q.items {
-					if i >= 8 {
-						break
-					}
-					println("osal:  item", i, "len=", len(b), "cap=", cap(b))
-				}
 				return false
 			}
 			queueCopy(item, uintptr(unsafe0(buf)), uintptr(q.itemSize))
@@ -886,8 +875,6 @@ var cMinternLast uint32
 
 //
 //go:linkname cCritIn C.llgo_osal_crit_in
-//go:linkname cMtvecPin C.llgo_osal_mtvec_pin_pub
-func cMtvecPin()
 
 //
 //go:linkname cSpNote C.llgo_osal_sp_note
@@ -942,7 +929,6 @@ var cAllocMax uint32
 var cAllocBytes uint32
 
 func BlkStats() {
-	cMtvecPin()
 	hexp := func(v uint32) string {
 		const d = "0123456789abcdef"
 		s := make([]byte, 8)

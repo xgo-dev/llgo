@@ -964,8 +964,6 @@ static void osal_mtvec_table_init(void) {
     }
 }
 
-void llgo_osal_mtvec_pin_pub(void);
-void llgo_osal_mtvec_pin_pub(void) { osal_mtvec_pin(); }
 
 static void osal_mtvec_pin(void) {
     /* No-op: copying code into a .bss buffer without L1 D/I-cache sync faults

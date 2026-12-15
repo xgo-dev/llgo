@@ -308,10 +308,6 @@ int esp_unregister_shutdown_handler(shutdown_handler_t fn) {
     return 0;
 }
 
-void llgo_btdm_broker_step(const char *name) {
-    llgo_bt_ets_printf("btdm: broker selfcheck %s\n", name);
-}
-
 /* bt_osi_mem_* (porting/mem/bt_osi_mem.c in upstream): plain heap wrappers;
  * the internal variants use the same single SRAM heap in this build.
  *

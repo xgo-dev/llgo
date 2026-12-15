@@ -1251,42 +1251,28 @@ uint32_t llgo_osal_get_free_heap_size(void) {
 
 /* ---- time ---- */
 
-/* _esp_timer_get_time: 64-bit microseconds from the cycle CSR (240 MHz, the
- * same nominal frequency the llgo esp32s31 clock gate assumes). The 32-bit
- * cycle counter wraps every ~17.9 s; the wrap folds into a base accumulator
- * whenever this function observes the counter go backwards, so callers must
- * hit it at least once per wrap period - the blob calls it at timer and
- * poll granularity, far above that. (A call exactly between the wrap and the
- * next observation would be off by one wrap; accepted for P1.) */
-/* Cycle-CSR-to-microsecond factor, calibrated once against the ROM's
- * ets_delay_us. The old build hardcoded 240 MHz (the esp-emu model); on
- * real silicon the CPU runs from the 40 MHz XTAL (no CPU-PLL bring-up),
- * which made every blob timer/scheduler deadline run 6x slow - the BT
- * radio scheduler never came up over the wire. */
-static uint32_t s_cycles_per_us = 240; /* emu default until calibrated */
-static int s_cyc_calibrated;
-
-static void osal_cycles_calibrate(void) {
-    extern void ets_delay_us(uint32_t us);
-    uint32_t c0, c1;
-    __asm__ volatile("csrr %0, cycle" : "=r"(c0));
-    ets_delay_us(2000);
-    __asm__ volatile("csrr %0, cycle" : "=r"(c1));
-    uint32_t delta = c1 - c0; /* ~2 ms worth of cycles */
-    if (delta > 20000u) {     /* sanity: at least 10 cycles/us */
-        s_cycles_per_us = delta / 2000u;
-    }
-    s_cyc_calibrated = 1;
-}
+/* _esp_timer_get_time: 64-bit microseconds from the runtime's calibrated
+ * clock - the same reader (llgoRiscv32Cycle) and the same tick rate
+ * (llgoTimeTicksPerUs, measured once at boot against the ROM's
+ * ets_delay_us) that Go's BaremetalNanoTime converts with, so the blob's
+ * esp_timer and Go's time.Now cannot drift apart. On the S31 the reader is
+ * the SYSTIMER (XTAL-derived, immune to both CPU-PLL switches and the
+ * blob's mcountinhibit programming); the C3 family reads its own SYSTIMER.
+ *
+ * The 32-bit counter wraps (134 s at 16 MHz, ~17.9 s at a 240 MHz cycle
+ * CSR); the wrap folds into a base accumulator whenever this function
+ * observes the counter go backwards, so callers must hit it at least once
+ * per wrap period - the blob calls it at timer and poll granularity, far
+ * above that. (A call exactly between the wrap and the next observation
+ * would be off by one wrap; accepted for P1.) */
+extern unsigned int llgoRiscv32Cycle(void);
+extern unsigned int llgoTimeTicksPerUs(void);
 
 int64_t llgo_osal_esp_timer_get_time(void) {
     static uint32_t s_last_lo;
     static int64_t s_base_us;
-    if (!s_cyc_calibrated) {
-        osal_cycles_calibrate();
-    }
-    uint32_t lo, cpu = s_cycles_per_us;
-    __asm__ volatile ("csrr %0, cycle" : "=r"(lo));
+    uint32_t lo = llgoRiscv32Cycle();
+    uint32_t cpu = llgoTimeTicksPerUs(); /* calibrated; never 0 */
     if (lo < s_last_lo) {
         s_base_us += (int64_t)4294967296u / cpu;
     }
