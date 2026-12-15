@@ -1375,10 +1375,12 @@ extern int register_chipv7_phy(const esp_phy_init_data_t *init_data,
                                esp_phy_calibration_data_t *cal_data,
                                esp_phy_calibration_mode_t mode);
 extern void phy_wakeup_init(void);
-/* IDF esp_phy_enable also runs phy_track_pll_init/phy_track_pll after
- * calibration, but the prebuilt esp32s31 libphy is built with the PLL
- * tracker disabled (no phy_track_pll symbol in the archive), so the
- * equivalent steps here are the deferred force-on cleanup below. */
+/* IDF esp_phy_enable runs the RF PLL temperature trackers right after
+ * calibration (phy_init_esp32hxx.c: "Immediately track pll when phy
+ * enabled"). Without them the RF front end comes up on an untracked PLL
+ * and phy_wifi_enable_set wedges on cold boots. */
+extern void phy_track_pll_init(void);
+extern void phy_track_pll(void);
 
 static bool s_phy_calibrated;
 
@@ -1471,13 +1473,11 @@ void llgo_osal_phy_enable(void) {
      * by ~23s) tracks a counter filling to 0x18, so this build runs with the
      * watchdog cleared until the page-scan path is proven. */
     set_bb_wdg(false, false, 0, 0, false, false, true);
-    /* COLD-BOOT EXPERIMENT 2: the force-on cleanup is dropped entirely.
-     * The BT controller runs on core 1 (cpu1_entry WFI park); its radio
-     * interrupts only fire while the BT/FE clocks are forced on. With the
-     * IDF-reference cleanup in place the enable waits for a controller
-     * that never wakes (CPU0 wedges in phy_wifi_enable_set, WDT reset).
-     * If this passes, replace with the exact per-PMU-state ICG maps the
-     * real silicon needs instead of blanket force-ons. */
+    /* Steady-state cleanup (see the deferred comment above). */
+    OSAL_REG32(0x20109C00u + 0x08u) = 0x00000000u;  /* MODEM_SYSCON CLK_CONF_FORCE_ON: none */
+    OSAL_REG32(0x20109C00u + 0x0cu) = 0x64646400u;  /* MODEM_SYSCON CLK_CONF_POWER_ST: IDF ICG maps */
+    OSAL_REG32(0x2010F000u + 0x1cu) = 0x00000004u;  /* MODEM_LPCON CLK_CONF_FORCE_ON: I2C_MST only */
+    OSAL_REG32(0x2010F000u + 0x20u) = 0x66660000u;  /* MODEM_LPCON CLK_CONF_POWER_ST: IDF ICG maps */
 }
 
 void llgo_osal_phy_disable(void) {
