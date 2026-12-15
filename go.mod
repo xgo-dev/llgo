@@ -7,7 +7,7 @@ require (
 	github.com/google/pprof v0.0.0-20260709232956-b9395ee17fa0
 	github.com/goplus/cobra v1.9.12 //xgo:class
 	github.com/goplus/gogen v1.26.7
-	github.com/goplus/lib v0.7.1
+	github.com/goplus/lib v0.7.2
 	github.com/goplus/mod v0.22.1
 	github.com/mattn/go-tty v0.0.8
 	github.com/qiniu/x v1.19.3
