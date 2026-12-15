@@ -157,6 +157,9 @@ type Error struct {
 // producer's ErrName table, "esp error CODE" without. The decimal
 // formatting is this package's own itoa - no strconv (the import rule).
 func (e *Error) Error() string {
+	if e == nil {
+		return "<nil esperr.Error>"
+	}
 	if e.text != "" {
 		if e.Code != 0 {
 			return e.text + " (code " + itoa(e.Code) + ")"
@@ -236,7 +239,12 @@ type opError struct {
 	next error
 }
 
-func (e *opError) Error() string { return e.op + ": " + e.next.Error() }
+func (e *opError) Error() string {
+	if e.next == nil {
+		return e.op
+	}
+	return e.op + ": " + e.next.Error()
+}
 
 func (e *opError) Unwrap() error { return e.next }
 
