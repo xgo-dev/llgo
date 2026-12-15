@@ -18,9 +18,15 @@
 
 package runtime
 
-// Nominal ESP32-S31 HP core frequency (the ESP-IDF default). esp-emu's
-// esp32s31 model advances the cycle CSR, so the emulation suite exercises
-// the clock and the mutex starvation feed is live.
+// Cycle-CSR fallback rate for the ESP32-S31: the esp-emu model advances
+// the cycle CSR at the simulated 240 MHz, and a PLL clock bring-up on real
+// silicon lands within a few percent of it. The primary clock source is
+// the SYSTIMER (see z_clock_files_fiber_s31.go), whose tick rate the boot
+// code calibrates, so this constant only seeds the conversion until the
+// first calibrated reading and covers the emu fallback path, whose rate
+// really is 240 MHz. esp-emu's esp32s31 model advances the cycle CSR, so
+// the emulation suite exercises the clock and the mutex starvation feed is
+// live.
 const (
 	baremetalCpuMHz     = 240
 	BaremetalCycleClock = true

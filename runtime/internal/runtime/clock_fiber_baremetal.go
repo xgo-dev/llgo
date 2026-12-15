@@ -28,13 +28,33 @@ import _ "unsafe" // for go:linkname
 // difference is true forward progress on this single-hart runtime (the
 // counter never runs backwards between two cooperative reads), and it stays
 // exact as long as consecutive reads land within one full window (2^32
-// cycles, ~17.9 s at 240 MHz) of each other. baremetalWakeSleepers feeds its
+// ticks - 17.9 s at a 240 MHz cycle CSR, 134 s at a 16 MHz SYSTIMER) of
+// each other. baremetalWakeSleepers feeds its
 // raw reading back into the extension while sleepers are parked, which is
 // what keeps the bound under long sleeps: the deadline spin itself reads
 // the bare CSR without refreshing it.
 
 //go:linkname riscv32Cycle C.llgoRiscv32Cycle
 func riscv32Cycle() uint32
+
+//go:linkname riscv32TicksPerUs C.llgoTimeTicksPerUs
+func riscv32TicksPerUs() uint32
+
+// baremetalTicksPerUs converts between the clock domain and nanoseconds:
+// ns = ticks * 1000 / rate, cycles = ns * rate / 1000. It starts at the
+// target's nominal frequency and converges to the boot calibration as soon
+// as the C clock reports one (every conversion re-reads it - a plain
+// static getter on the C side). Targets whose clock file calibrates (the
+// ESP32 C3/S31 SYSTIMER sources) make every duration exact; the generic
+// RV32 clock keeps reporting zero and the nominal stays.
+var baremetalTicksPerUs = uint64(baremetalCpuMHz)
+
+func baremetalClockRate() uint64 {
+	if t := riscv32TicksPerUs(); t != 0 {
+		baremetalTicksPerUs = uint64(t)
+	}
+	return baremetalTicksPerUs
+}
 
 var baremetalClock struct {
 	last uint32
@@ -61,11 +81,12 @@ func baremetalCycles() uint64 {
 	return baremetalExtend(riscv32Cycle())
 }
 
-// BaremetalNanoTime reports the monotonic clock in nanoseconds. Only
-// relative durations are guaranteed: the conversion divides by the nominal
-// core frequency (see z_clock_freq_*.go), which matches real silicon but not
-// esp-emu's instruction-rate cycle advance, so absolute wall-clock duration
-// is stretched under emulation while ordering and ratios stay exact.
+// BaremetalNanoTime reports the monotonic clock in nanoseconds. The
+// conversion divides by the clock file's calibrated tick rate (see
+// baremetalTicksPerUs): targets whose boot code measures the real counter
+// rate report exact durations, the rest divide by the nominal core
+// frequency (see z_clock_freq_*.go) - ordering and ratios stay exact there,
+// absolute durations are as good as the nominal assumption.
 //
 // It feeds every monotonic consumer: time.Now's monotonic segment,
 // time.Since, timer deadline arithmetic, fips mono and the mutex starvation
@@ -74,7 +95,7 @@ func baremetalCycles() uint64 {
 // deadlines and never calls this. See runtimeNano in lib/runtime for the
 // per-target gate.
 func BaremetalNanoTime() int64 {
-	return int64(baremetalCycles() * 1000 / uint64(baremetalCpuMHz))
+	return int64(baremetalCycles() * 1000 / baremetalClockRate())
 }
 
 // baremetalWallBase anchors the wall clock: the Unix-nanosecond reading the

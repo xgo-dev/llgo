@@ -18,3 +18,12 @@ __attribute__((weak)) unsigned int llgoRiscv32Cycle(void)
     __asm__ volatile ("csrr %0, cycle" : "=r"(cycles));
     return cycles;
 }
+
+/* No calibration source is pinned for the generic RV32 targets: the rate
+ * getter reports "uncalibrated" and every consumer keeps the compile-time
+ * nominal (see the Go side's baremetalTicksPerUs). The ESP32 C3/S31 clock
+ * files provide the calibrated counterpart. */
+unsigned int llgoTimeTicksPerUs(void)
+{
+    return 0;
+}

@@ -24,6 +24,47 @@
  * register pokes: safe from trap context. The symbol is weak: a device
  * file that owns a counter can still override it.
  */
+#include <stdint.h>
+
+/* ROM ets_delay_us, called at its fixed address (pinned esp32c3.rom.ld) so
+ * the runtime clock keeps linking without any blob package's rom.ld on the
+ * command line. A failed call (stale address) simply yields a zero-length
+ * window and the calibration falls back to the nominal rate below. */
+#define C3_ROM_ETS_DELAY_US 0x40000050u
+
+/* Nominal counter rate when the calibration cannot run: 16 MHz, the
+ * esp-emu model (and the XTAL/2.5 divider the register docs describe).
+ * Real silicon measures ~40 MHz with CLK_FO forced - the calibration is
+ * what tells the two regimes apart, so a build that skips it degrades to
+ * the emu rate, never to a wrong-but-confident value. */
+#define C3_SYSTIMER_NOMINAL_HZ 16000000u
+
+unsigned int llgoRiscv32Cycle(void); /* defined below (weak) */
+
+/* The counter's real tick rate, calibrated once at the first read against
+ * a ~2 ms ROM delay window. This is the single conversion factor every
+ * consumer shares - the Go runtime's BaremetalNanoTime and the C-side
+ * OSAL esp_timer both call llgoTimeTicksPerUs, so no hardcoded 40/16 MHz
+ * split can survive a chip or emulator whose model differs. Sanity band
+ * 5..100 ticks/us covers the 16 MHz emu model and the ~40 MHz real
+ * measurement; outside it, keep the nominal. */
+static uint32_t s_ticks_per_us; /* calibrated ticks/us; 0 = not calibrated */
+
+unsigned int llgoTimeTicksPerUs(void)
+{
+    if (s_ticks_per_us == 0) {
+        uint32_t t0 = llgoRiscv32Cycle();
+        ((void (*)(uint32_t))C3_ROM_ETS_DELAY_US)(2000); /* ~2 ms window */
+        uint32_t t1 = llgoRiscv32Cycle();
+        uint32_t per_us = (t1 - t0) / 2000u;
+        if (per_us < 5u || per_us > 100u) {
+            per_us = C3_SYSTIMER_NOMINAL_HZ / 1000000u;
+        }
+        s_ticks_per_us = per_us;
+    }
+    return s_ticks_per_us;
+}
+
 __attribute__((weak)) unsigned int llgoRiscv32Cycle(void)
 {
     static unsigned int last;

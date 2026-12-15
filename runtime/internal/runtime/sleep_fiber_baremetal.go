@@ -22,8 +22,10 @@ package runtime
 // baremetal targets. Sleep records the goroutine with a cycle-domain
 // deadline on its own stack (parked stacks are collector roots through the
 // StackRootsHook), parks, and the scheduler loop wakes expired sleepers
-// whenever it picks work. Deadlines compare wrap-safely in the 32-bit cycle
-// domain: int32(deadline-now) <= 0 reads as "due", exact for deadlines up
+// whenever it picks work. Deadlines live in the clock file's tick domain -
+// the same counter BaremetalNanoTime converts, at its calibrated rate - and
+// compare wrap-safely: int32(deadline-now) <= 0 reads as "due", exact for
+// deadlines up
 // to half a wrap window (maxSleepCycles) late. Each duration saturates at
 // maxSleepCycles, but the comparison never relies on pairwise deadline
 // spread — a sleeper that sat expired through a scheduler stall can share
@@ -48,14 +50,9 @@ var baremetalSleepers *baremetalSleeper
 // further out would alias an already-due one under the int32 comparison.
 const maxSleepCycles = 1<<31 - 1
 
-// maxSleepNs is maxSleepCycles expressed in nanoseconds at the nominal core
-// frequency, the inverse of the nanotime conversion cycles*1000/MHz (~8.9 s
-// at 240 MHz, ~13.4 s at 160 MHz).
-var maxSleepNs = int64(maxSleepCycles) * 1000 / int64(baremetalCpuMHz)
-
 // BaremetalSleep parks the current G for at least ns, silently clamping
-// durations longer than maxSleepNs to that bound (a duration beyond half a
-// wrap window cannot be expressed in the 32-bit deadline domain; TODO: loop
+// durations beyond half a wrap window to that bound (such a duration cannot
+// be expressed in the 32-bit deadline domain; TODO: loop
 // segment sleeps if durations that long ever matter). The final stretch is
 // a scheduler busy-poll: the single hart has no timer interrupt to sleep
 // on, so RunMain spins between deadline checks. With other goroutines
@@ -116,16 +113,25 @@ func sleepNodePut(s *baremetalSleeper) {
 	sleepNodeFree = s
 }
 
-// baremetalSleepDeadline converts ns into a cycle-domain deadline,
-// saturating at maxSleepCycles.
+// baremetalSleepDeadline converts ns into a tick-domain deadline at the
+// clock's calibrated rate, saturating at maxSleepCycles (half a 32-bit wrap
+// window - ~8.9 s at a 240 MHz cycle CSR, ~134 s at a 16 MHz SYSTIMER).
 func baremetalSleepDeadline(ns int64) uint32 {
-	if ns > maxSleepNs {
-		ns = maxSleepNs
+	rate := baremetalClockRate()
+	if ns > maxSleepNsAt(rate) {
+		ns = maxSleepNsAt(rate)
 	}
-	// cycles = ns * MHz / 1000, the inverse of BaremetalNanoTime's
-	// cycles * 1000 / MHz. The product fits: ns is at most maxSleepNs,
-	// defined so this conversion saturates exactly at maxSleepCycles.
-	return riscv32Cycle() + uint32(uint64(ns)*uint64(baremetalCpuMHz)/1000)
+	// ticks = ns * rate / 1000, the inverse of BaremetalNanoTime's
+	// ticks * 1000 / rate. The product fits: ns is at most
+	// maxSleepNsAt(rate), defined so this conversion saturates exactly at
+	// maxSleepCycles.
+	return riscv32Cycle() + uint32(uint64(ns)*rate/1000)
+}
+
+// maxSleepNsAt expresses maxSleepCycles in nanoseconds at the given tick
+// rate - the inverse of the nanotime conversion ticks*1000/rate.
+func maxSleepNsAt(rate uint64) int64 {
+	return int64(maxSleepCycles) * 1000 / int64(rate)
 }
 
 // baremetalInsertSleeper links s into the deadline-ordered list. The order
