@@ -554,25 +554,38 @@ const queuePollSlice = time.Millisecond
 // fragmented free runs until no contiguous run fits the next allocation. The
 // buffers recycle per queue shape instead (itemSize is a small bounded set:
 // 4/8/16/... bytes per bluedroid's work queues).
-// queueBufPools is rebuilt by Boot (see boot.go: the dead-global-init pass
-// prunes writers only reachable through C //export trampolines).
+//
+// Static free list instead of sync.Pool: pooled buffers kept coming back
+// with zeroed slice headers (qrNilDrops), which silently drops blob events
+// and leaves the blob's event loop reading stale queue slots. Every live
+// buffer stays reachable from a global at all times here.
+const queueBufSlots = 32
+
+// One flat free list stored as parallel pointer/capacity arrays (slice
+// headers do not survive the global-variable lowering): any queued buffer
+// serves any request with a small enough itemSize.
 var (
 	queueBufMu    sync.Mutex
-	queueBufPools map[int]*sync.Pool
+	queueBufPtrs  [queueBufSlots]*byte
+	queueBufCaps  [queueBufSlots]int
+	queueBufLen   int
 	queueBufAlloc int64
 )
 
 func queueBufGet(itemSize int) []byte {
 	queueBufMu.Lock()
-	p := queueBufPools[itemSize]
-	if p == nil {
-		p = &sync.Pool{}
-		queueBufPools[itemSize] = p
+	for i := 0; i < queueBufLen; i++ {
+		if queueBufCaps[i] >= itemSize {
+			b := unsafe.Slice(queueBufPtrs[i], itemSize)
+			queueBufLen--
+			queueBufPtrs[i] = queueBufPtrs[queueBufLen]
+			queueBufCaps[i] = queueBufCaps[queueBufLen]
+			queueBufPtrs[queueBufLen] = nil
+			queueBufMu.Unlock()
+			return b
+		}
 	}
 	queueBufMu.Unlock()
-	if b, ok := p.Get().([]byte); ok && cap(b) >= itemSize {
-		return b[:itemSize]
-	}
 	queueBufAlloc++
 	return make([]byte, itemSize)
 }
@@ -582,13 +595,12 @@ func queueBufPut(b []byte) {
 		return
 	}
 	queueBufMu.Lock()
-	p := queueBufPools[len(b)]
-	if p == nil {
-		p = &sync.Pool{}
-		queueBufPools[len(b)] = p
+	if queueBufLen < queueBufSlots {
+		queueBufPtrs[queueBufLen] = &b[0]
+		queueBufCaps[queueBufLen] = cap(b)
+		queueBufLen++
 	}
 	queueBufMu.Unlock()
-	p.Put(b[:len(b)])
 }
 
 // timerPollSlice bounds one park of the timer service goroutine.
@@ -618,6 +630,10 @@ func queueRecv(h uintptr, item uintptr, tickMs uint32) bool {
 		q.mu.Lock()
 		if len(q.items) > 0 {
 			buf := q.items[0]
+			// Capture the head-slot address under the lock: another receiver
+			// may drain q.items to empty between the unlock below and the
+			// diagnostic print, and &q.items[0] on an empty slice panics.
+			slotAddr := uintptr(unsafe.Pointer(&q.items[0]))
 			q.items = q.items[1:]
 			// Broadcast a free slot: close wakes every blocked sender, each
 			// re-checks capacity on its own next pass, so none are lost when
@@ -631,7 +647,7 @@ func queueRecv(h uintptr, item uintptr, tickMs uint32) bool {
 				println("osal: qrecv BAD buf h=", int(h), "itemSize=", q.itemSize,
 					"len=", len(buf), "cap=", cap(buf), "drops=", int(qrNilDrops),
 					"backlog=", len(q.items), "q=", int(uintptr(unsafe.Pointer(q))),
-					"slot=", int(uintptr(unsafe.Pointer(&q.items[0]))))
+					"slot=", int(slotAddr))
 				for i, b := range q.items {
 					if i >= 8 {
 						break
@@ -778,6 +794,7 @@ func egWaitBits(h uintptr, bitsToWait uint32, clear bool, all bool, tickMs uint3
 // timer_done.
 type timerState struct {
 	dead     bool
+	alloc    bool
 	fn       uintptr
 	arg      uintptr
 	armed    bool
@@ -785,6 +802,19 @@ type timerState struct {
 	period   time.Duration
 	repeat   bool
 }
+
+// The timer table lives in .bss (SRAM). PSRAM-resident timer state went
+// stale during BT scan windows: timerArmUs's writes were invisible to the
+// service goroutine's scans, so blob soft timers never fired and the
+// controller's page scan (which depends on them) stayed dead. Slot 0 is
+// reserved; handles are slot indexes.
+var (
+	timerTable    [64]timerState
+	timerFree     [63]uintptr
+	timerFreeN    int
+	timerFreeInit bool
+	timerTLock    sync.Mutex
+)
 
 // Blocking-primitive accounting: which OSI calls go in but never come out.
 var (
@@ -1132,6 +1162,7 @@ func timerKick() {
 // contract), which the single service goroutine serializes by construction.
 func timerService() {
 	for {
+		tsvcLoops++
 		now := time.Now()
 		var next time.Time
 		haveNext := false
@@ -1203,6 +1234,10 @@ func timerService() {
 }
 
 var armMsCount, armUsCount uint32
+
+// tsvcLoops counts timerService scan passes; read via JTAG to tell a dead
+// service goroutine (0) from one that runs but never fires (advancing).
+var tsvcLoops uint32
 
 var timerNilFnCount uint32
 

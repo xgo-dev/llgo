@@ -91,6 +91,7 @@ uint32_t btdm_stat_evq_put_isr_fail;
 uint32_t btdm_stat_sem_pend_isr_fail;
 uint32_t btdm_stat_task_creates;
 uint32_t btdm_stat_callout_fires;
+uint32_t btdm_stat_callout_arms;
 uint32_t btdm_stat_malloc_total;
 uint32_t btdm_stat_malloc_fail;
 uint32_t btdm_stat_free_total;
@@ -427,6 +428,7 @@ btdm_osal_error_t wr_btdm_osal_callout_reset(struct btdm_osal_callout *co, btdm_
         wr_btdm_osal_eventq_remove(c->evq, &c->ev);
     }
     if (ticks == 0) ticks = 1; /* upstream xTimer path does the same */
+    btdm_stat_callout_arms++;
     llgo_osal_timer_arm_us(c->timer, ticks * 1000, 0);
     return BTDM_OSAL_OK;
 }

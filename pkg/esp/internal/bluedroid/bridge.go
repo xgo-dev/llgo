@@ -68,6 +68,12 @@ func cMalloc(n uintptr) uintptr
 //go:linkname cFree C.free
 func cFree(p uintptr)
 
+// gcDefer turns off collector cycles (see tinygogc gc_link.go: radio-open
+// fault-resume inside the mark phase zeroes live objects).
+//
+//go:linkname gcDefer C.llgo_gc_set_deferred
+func gcDefer(deferred bool)
+
 // callVoidPtr calls a C function through a raw function pointer: the ets
 // timer callback shape void (*)(void *arg).
 //

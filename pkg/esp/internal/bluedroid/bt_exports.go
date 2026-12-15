@@ -13,6 +13,8 @@ import (
 	"unsafe"
 )
 
+var _ = unsafe.Pointer(nil)
+
 // llgo_osal_esp_timer_us: the OSAL's cycle-CSR microsecond clock (C side,
 // shared with the wifi table's _esp_timer_get_time).
 //

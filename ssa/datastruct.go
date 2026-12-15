@@ -322,7 +322,10 @@ func (b Builder) checkIndex(idx Expr, max Expr) Expr {
 			// third argument: the runtime prints it verbatim, which pins
 			// the exact bounds check without any traceback support.
 			siteFn := b.Pkg.rtFunc(RuntimeSymbol("PanicIndexSite", "PanicIndexSite"))
-			pcExpr := Expr{llvm.ConstInt(prog.Uint().ll, 0, false), prog.Uint()} // EXPERIMENT
+			// BlockAddress constant, resolved by LLVM after layout: reading
+			// blks[1].first here would yield 0 for fail blocks that get laid
+			// out after this call site.
+			pcExpr := Expr{llvm.CreatePtrToInt(b.impl, blks[1].Addr().impl, prog.Uint().ll), prog.Uint()}
 			b.InlineCall(siteFn, nativeIdx, max, pcExpr)
 			// The site call never returns (it panics), so the fail block
 			// ends in unreachable instead of the post-call self jump the

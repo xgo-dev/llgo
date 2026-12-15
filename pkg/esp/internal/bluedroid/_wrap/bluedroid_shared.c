@@ -102,6 +102,11 @@ esp_err_t llgo_bluedroid_acquire(void) {
      * procedure, killing the radio scheduler (orca EMS calloc assert,
      * co_sys.c:711). Eight connections give the pool 10 KB. */
     cfg.bredr.max_acl_conn = 8;
+    /* Controller sleep is off: the first modem-sleep entry (~55 s into a
+       scan window) kills both the BT radio and the USB-Serial-JTAG PHY in
+       the same power-domain transition - the console goes silent and the
+       peer loses the device while the Go scheduler keeps spinning. */
+    cfg.btdm.sleep_en = 0;
     err = esp_bt_controller_init(&cfg);
     if (err != ESP_OK && err != ESP_ERR_INVALID_STATE) {
         printf("bluedroid: controller_init failed=%d\n", (int)err);
@@ -116,7 +121,7 @@ esp_err_t llgo_bluedroid_acquire(void) {
     }
     llgo_bt_stage_probe(4); /* intr matrix wired */
 
-    err = esp_bt_controller_enable(ESP_BT_MODE_BTDM);
+    err = esp_bt_controller_enable(ESP_BT_MODE_CLASSIC_BT);
     if (err != ESP_OK && err != ESP_ERR_INVALID_STATE) {
         printf("bluedroid: controller_enable(BTDM) failed=%d\n", (int)err);
         esp_bt_controller_deinit();

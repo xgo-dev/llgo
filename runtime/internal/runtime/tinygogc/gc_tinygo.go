@@ -657,6 +657,9 @@ func GC() uintptr {
 // of the runtime.GC() function. The difference is that it returns the number of
 // free bytes in the heap after the GC is finished.
 func gc() (freeBytes uintptr) {
+	if gcDeferred {
+		return 0
+	}
 	lazyInit()
 	if !gcStopWorld() {
 		// In WASI threads, a pthread may be blocked in uninstrumented C code.

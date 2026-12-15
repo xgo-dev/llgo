@@ -63,6 +63,19 @@ func gcWorldSuspend() {
 func gcWorldResume() {
 }
 
+// gcDeferred disables collection cycles. On ESP32-S31 the CLIC fault-resume
+// machinery silently skips PSRAM load faults that the radio opens during BT
+// scan windows; a fault inside the mark phase drops pointer loads, live
+// objects go unreached and the sweep zeroes them. The baremetal BT app's
+// heap outlasts a soak without any collection, so deferring the collector
+// for the radio-on lifetime is the safe posture.
+var gcDeferred bool
+
+//export llgo_gc_set_deferred
+func llgo_gc_set_deferred(deferred bool) {
+	gcDeferred = deferred
+}
+
 //export llgo_gc_set_alloc_hooks
 func llgo_gc_set_alloc_hooks(mallocFn, callocFn, reallocFn, freeFn unsafe.Pointer) {
 	cMallocPtr = mallocFn

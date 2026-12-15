@@ -2,8 +2,6 @@
 
 package bluedroid
 
-import "sync"
-
 // Boot initializes the package state the llgo dead-global-init pass prunes:
 // every Go-side writer of the package maps is reached only through C
 // //export trampolines (the blob's callbacks), which the Go liveness
@@ -16,6 +14,9 @@ import "sync"
 
 // Boot re-creates the pruned package variables.
 func Boot() {
+	// Radio windows corrupt the mark phase (see gcDefer), and the BT
+	// heap outlasts any soak without collecting.
+	gcDefer(true)
 	// Every map is pre-sized here: a map that outgrows its buckets calls
 	// GrowSliceAligned -> AllocU -> growHeap from inside the OSAL bridges,
 	// and that growth path is the scan-window panic site. With the hints
@@ -34,6 +35,5 @@ func Boot() {
 	blkOut = make(map[string]int, 32)
 	semParked = make(map[uintptr]int, 64)
 	semOwner = make(map[uintptr]uintptr, 64)
-	queueBufPools = make(map[int]*sync.Pool, 16)
 	bootInstall()
 }
