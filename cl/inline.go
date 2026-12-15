@@ -200,7 +200,7 @@ func isCheapInlineIntrinsic(caller, fn *ssa.Function) bool {
 	if decl == nil {
 		return false
 	}
-	if decl.Body == nil && caller.Pkg == fn.Pkg && isSIMDBitcast(fn) {
+	if decl.Body == nil && caller.Pkg == fn.Pkg && isCheapSIMDIntrinsic(fn) {
 		return true
 	}
 	for _, d := range directive.ParseGroup(decl.Doc) {

@@ -11,18 +11,25 @@ import (
 	"golang.org/x/tools/go/ssa"
 )
 
-func TestSIMDBitcastInlineCost(t *testing.T) {
+func TestSIMDIntrinsicInlineCost(t *testing.T) {
 	arch, caller := buildCallerFrameSSAProgram(t, "simd/archsimd", `package archsimd
 type v128 struct { _ [0]func() }
 type Int32x4 struct { tag v128; vals [4]int32 }
 type Uint32x4 struct { tag v128; vals [4]uint32 }
 type Mask32x4 struct { tag v128; vals [4]int32 }
+func LoadInt32x4Array(p *[4]int32) Int32x4
+func (x Int32x4) StoreArray(p *[4]int32)
 func (x Int32x4) ToBits() Uint32x4
+func (x Int32x4) ShiftAllLeft(n uint64) Int32x4
+func (x Int32x4) Xor(y Int32x4) Int32x4
+func (x Int32x4) Greater(y Int32x4) Mask32x4
 func (x Mask32x4) ToBits() uint8
 func (x Int32x4) ConvertToUint32() Uint32x4
 //go:noinline
 func (x Uint32x4) BitsToInt32() Int32x4 { return Int32x4{} }
 func Cast(x Int32x4) Uint32x4 { return x.ToBits() }
+func Copy(dst, src *[4]int32) { LoadInt32x4Array(src).StoreArray(dst) }
+func Compare(x, y Int32x4) Mask32x4 { return x.Xor(y.ShiftAllLeft(31)).Greater(y) }
 func Pack(x Mask32x4) uint8 { return x.ToBits() }
 func Convert(x Int32x4) Uint32x4 { return x.ConvertToUint32() }
 func Body(x Uint32x4) Int32x4 { return x.BitsToInt32() }
@@ -33,6 +40,12 @@ func External(x archsimd.Int32x4) archsimd.Uint32x4 { return x.ToBits() }
 	facts := newInlineFacts()
 	if got := facts.cost(arch.Func("Cast")); got != 2 {
 		t.Errorf("bitcast and return cost %d, want 2", got)
+	}
+	if got := facts.cost(arch.Func("Copy")); got != 3 {
+		t.Errorf("load, store and return cost %d, want 3", got)
+	}
+	if got := facts.cost(arch.Func("Compare")); got != 4 {
+		t.Errorf("shift, xor, comparison and return cost %d, want 4", got)
 	}
 	for _, fn := range []*ssa.Function{arch.Func("Pack"), arch.Func("Convert"), arch.Func("Body"), caller.Func("External")} {
 		if got := facts.cost(fn); got != inlineCallCost+2 {

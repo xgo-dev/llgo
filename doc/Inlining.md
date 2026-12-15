@@ -83,10 +83,11 @@ loop-free hot bodies can use a budget of 512 units. Bodies containing a loop
 still have a budget of 80 units. The module budget is 4096 with a profile and
 1024 without one. A call to another candidate includes its body cost. These
 frontend costs are independent of LLVM's call-site inlining decisions.
-Inside `simd/archsimd`, a direct intrinsic call that reinterprets a vector
-with an LLVM bitcast costs one SSA instruction. This lets small selection
-helpers such as `Uint32x4.IfElse` fit the ordinary body budget even when
-they change lane types several times.
+Inside `simd/archsimd`, direct intrinsic calls for unmasked array loads and
+stores, bitcasts, comparisons, bitwise logic, uniform shifts and selection
+cost one SSA instruction each.
+These operations lower directly to vector IR. The ordinary body budget still
+applies to both the Go helper and its portable bridge wrapper.
 Each candidate's decision is cached once per compilation. Nested depth and
 cycle analysis remains local to that candidate, so cache warmup order does not
 change import decisions. Different candidates can be analyzed concurrently;

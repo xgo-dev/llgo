@@ -406,28 +406,41 @@ func simdLoopPhiType(v *ssa.Phi, level optlevel.Level) types.Type {
 	return nil
 }
 
-func simdMethodKey(name string, recv types.Type) (simdKey, bool) {
-	if _, ok := llssa.SIMDNumericShape(recv); ok {
-		return simdKey{"numeric", name}, true
+func simdOperationKey(name string, sig *types.Signature) (simdKey, types.Type) {
+	if recv := sig.Recv(); recv != nil {
+		if _, ok := llssa.SIMDNumericShape(recv.Type()); ok {
+			return simdKey{"numeric", name}, recv.Type()
+		}
+		if _, ok := llssa.SIMDMaskShape(recv.Type()); ok {
+			return simdKey{"mask", name}, recv.Type()
+		}
+	} else if sig.Results().Len() == 1 {
+		return simdKey{name: name}, sig.Results().At(0).Type()
 	}
-	if _, ok := llssa.SIMDMaskShape(recv); ok {
-		return simdKey{"mask", name}, true
-	}
-	return simdKey{}, false
+	return simdKey{}, nil
 }
 
-// All SIMD targets lower these methods to a same-width LLVM bitcast.
-// ToBits, for example, packs a mask but reinterprets a numeric vector.
-func isSIMDBitcast(fn *ssa.Function) bool {
+// These operations lower directly to vector IR on all SIMD targets. Use the
+// resolved operation because ToBits reinterprets a vector but packs a mask.
+func isCheapSIMDIntrinsic(fn *ssa.Function) bool {
 	obj, ok := fn.Object().(*types.Func)
-	if !ok || obj.Pkg() == nil || obj.Pkg().Path() != "simd/archsimd" ||
-		fn.Signature.Recv() == nil || !types.Identical(fn.Signature, obj.Type()) {
+	if !ok || obj.Pkg() == nil || obj.Pkg().Path() != "simd/archsimd" || !types.Identical(fn.Signature, obj.Type()) {
 		return false
 	}
-	recv := fn.Signature.Recv().Type()
-	key, ok := simdMethodKey(obj.Name(), recv)
-	op := simdOperations[key]
-	return ok && op.op == llssa.SIMDBitcast && op.matches(fn.Signature, recv)
+	key, vector := simdOperationKey(obj.Name(), fn.Signature)
+	op, ok := simdOperations[key]
+	if !ok {
+		return false
+	}
+	switch op.op {
+	case llssa.SIMDLoad, llssa.SIMDStore, llssa.SIMDBitcast,
+		llssa.SIMDBlend, llssa.SIMDBitSelect, llssa.SIMDBitSelectNot,
+		llssa.SIMDShiftAllLeft, llssa.SIMDShiftAllRight,
+		llssa.SIMDEqual, llssa.SIMDNotEqual, llssa.SIMDLess, llssa.SIMDLessEqual, llssa.SIMDGreater, llssa.SIMDGreaterEqual,
+		llssa.SIMDAnd, llssa.SIMDOr, llssa.SIMDXor, llssa.SIMDAndNot, llssa.SIMDOrNot, llssa.SIMDNot:
+		return op.matches(fn.Signature, vector)
+	}
+	return false
 }
 
 // Resolve only declared official operations, never synthetic wrapper names.
@@ -464,17 +477,7 @@ func lookupSIMD(fn *ssa.Function, arch string) (simdOperation, bool) {
 		}
 		return fallback()
 	}
-	key := simdKey{name: obj.Name()}
-	var vector types.Type
-	if recv := sig.Recv(); recv != nil {
-		vector = recv.Type()
-		key, ok = simdMethodKey(obj.Name(), vector)
-		if !ok {
-			return fallback()
-		}
-	} else if sig.Results().Len() == 1 {
-		vector = sig.Results().At(0).Type()
-	}
+	key, vector := simdOperationKey(obj.Name(), sig)
 	desc, ok := simdOperations[key]
 	if arch == "arm64" && key == (simdKey{"numeric", "MulAdd"}) {
 		lanes, _ := llssa.SIMDNumericShape(vector)
