@@ -41,9 +41,10 @@
 //
 // TLSDial(ip, port, timeoutMs, caPEM) is the pre-Config form, kept as a
 // deprecated alias: its caPEM==nil behavior is VERIFY_NONE and its
-// caPEM!=nil behavior verifies the chain and validity dates but NOT the
-// host name (no SNI, no CN/SAN match) - the caller's identity check is its
-// trust in the CA. New code should use Dial.
+// caPEM!=nil behavior verifies the certificate chain against that CA but
+// NOT the validity dates (bare-metal targets have no wall clock) and NOT
+// the host name (no SNI, no CN/SAN match) - the caller's identity check
+// is its trust in the CA. New code should use Dial.
 //
 // # The bounded-quantum model (inherited from net)
 //
