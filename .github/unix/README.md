@@ -14,12 +14,10 @@ only generates the Linux system LLVM target-list overlays. LLGo is still built
 with the separately pinned complete SDK in `.sysroot`; staging never prunes or
 replaces that SDK.
 
-The macOS/arm64 and Linux/amd64 archives also include the native compiler-rt
+The macOS/arm64 and Linux/amd64 ESP payloads include the native compiler-rt
 profile library for instrumentation PGO. CI trains and rebuilds a Go program
 with ThinLTO using the installed LLGo and its matching llvm-profdata for both
-archives and Linux distribution packages. For the 23.1.6_20261118.3 payload,
-release staging supplies the missing library and license from the SHA-256-pinned
-LLVM 23.1.7 conda-forge package in `dev/pixi.lock`.
+archives and Linux distribution packages.
 
 DEB/RPM include LLGo, runtime sources, targets, licenses and the original ESP
 runtime archive. The first embedded build verifies and unpacks that archive
