@@ -47,7 +47,7 @@ func main()   { go worker() }
 // CHECK: call void @llvm.sideeffect() [ "llgo.coro.result"(i32 %coro.result) ]
 // CHECK: store ptr @panic_marker
 
-// BODY-LABEL: define i32 @main.mixed(
+// BODY-LABEL: define i32 @"main.mixed$coro"(
 // BODY-NOT: call ptr @llvm.coro.begin(
 // BODY: [[HANDLE:%[^ ]+]] = call ptr @llvm.coro.begin(
 // BODY-NOT: call ptr @llvm.coro.begin(

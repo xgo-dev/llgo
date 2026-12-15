@@ -26,7 +26,7 @@ func TestParkPaths(t *testing.T) {
 			dp := deferPanicPass{fn: fn}
 			dp.runPass()
 		}
-		blocks, _ := analyzeMixedBlocks(fn)
+		blocks, _, hasFastReturn := analyzeMixedBlocks(fn, coloring.Function{})
 		if name == "unreachablePark" {
 			dead := 0
 			for _, bb := range fn.BasicBlocks() {
@@ -43,7 +43,7 @@ func TestParkPaths(t *testing.T) {
 		}
 		_, values, edges := genMixedPaths(fn, blocks)
 		rebuildSSA(fn, values)
-		fmt.Fprintf(&dump, "@%s init edges = %d\n", fn.Name(), len(edges))
+		fmt.Fprintf(&dump, "@%s init edges = %d, fast return = %t\n", fn.Name(), len(edges), hasFastReturn)
 		var copies []string
 		for _, bb := range fn.BasicBlocks() {
 			block := bb.AsValue().Name()
@@ -91,7 +91,7 @@ func TestParkPaths(t *testing.T) {
 		}
 		fn := mod.NamedFunction("main.parallelSwitch")
 		before := fn.String()
-		blocks, _ := analyzeMixedBlocks(fn)
+		blocks, _, _ := analyzeMixedBlocks(fn, coloring.Function{})
 		_, copies, _ := genMixedPaths(fn, blocks)
 		rebuildSSA(fn, copies)
 		if err := llvm.VerifyModule(mod, llvm.ReturnStatusAction); err != nil {
@@ -109,11 +109,24 @@ func TestParkPaths(t *testing.T) {
 
 func TestMixedReturns(t *testing.T) {
 	mod, spec := compileGoFixture(t, "returns")
-	fn := mod.NamedFunction("main.mixed")
+	source := mod.NamedFunction("main.mixed")
+	fn := source.CloneFunction()
+	fn.SetName("main.mixed$coro")
+	original := source.String()
 	dp := deferPanicPass{fn: fn}
 	dp.runPass()
-	exit := rewriteHalfColoredBody(fn, dp.panicOut)
-	parkPass{mod: mod, exits: []bodyExit{exit}}.runPass()
+	p := rewriteBodyPass{fn: fn}
+	p.runPass()
+	ret := rewriteRetPass{body: p.result, panicOut: dp.panicOut}
+	ret.runPass()
+	rebuildSSA(fn, p.result.copies)
+	parkPass{mod: mod, exits: []bodyExit{ret.exit}}.runPass()
+	if !p.result.hasFastReturn {
+		t.Fatal("mixed$coro lost its fast return")
+	}
+	if source.String() != original {
+		t.Fatal("rewriting mixed$coro changed mixed")
+	}
 	if err := llvm.VerifyModule(mod, llvm.ReturnStatusAction); err != nil {
 		t.Fatal(err)
 	}
@@ -126,9 +139,17 @@ func TestMixedReturns(t *testing.T) {
 // before running LLVM so a redundant block in "if a { park() }" is visible.
 func TestMixedInitialEdges(t *testing.T) {
 	mod, spec := compileGoFixture(t, "parkpaths")
-	for _, name := range []string{"mixed", "distinct"} {
-		p := rewriteBodyPass{fn: mod.NamedFunction("main." + name), color: coloring.HalfColored}
+	for _, name := range []string{"mixed", "distinct", "tick"} {
+		fn := mod.NamedFunction("main." + name)
+		p := rewriteBodyPass{fn: fn}
 		p.runPass()
+		ret := rewriteRetPass{body: p.result}
+		ret.runPass()
+		rebuildSSA(fn, p.result.copies)
+		// tick: entry → ret, with no init site → full-body lowering at entry.
+		if name == "tick" && p.result.hasFastReturn {
+			t.Fatal("entry-initialized tick retained a fast return")
+		}
 	}
 	if err := llvm.VerifyModule(mod, llvm.ReturnStatusAction); err != nil {
 		t.Fatal(err)

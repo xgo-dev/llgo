@@ -1,24 +1,19 @@
 package coro
 
-import "github.com/xgo-dev/llvm"
+import (
+	"github.com/xgo-dev/llgo/internal/coro/coloring"
+	"github.com/xgo-dev/llvm"
+)
 
-func rewriteHalfColoredBody(fn llvm.Value, panicOut llvm.BasicBlock) bodyExit {
-	blocks, returns := analyzeMixedBlocks(fn)
+func rewriteHalfColoredBody(fn llvm.Value, paths coloring.Function) rewrittenBody {
+	blocks, returns, hasFastReturn := analyzeMixedBlocks(fn, paths)
 	handle, copies, _ := genMixedPaths(fn, blocks)
-	var slow, exceptional []llvm.Value
 	if !handle.IsNil() {
-		slow, exceptional = splitMixedReturns(fn, panicOut, blocks, returns, copies)
+		return rewrittenBody{handle: handle, blocks: blocks, returns: returns, copies: copies, hasFastReturn: hasFastReturn}
 	}
-	// P.first → K.fast, P → K: resolve uses after both paths have their final edges.
-	rebuildSSA(fn, copies)
 	// entry -> ordinary() -> panic.out: no park edge creates a frame,
 	// but the exceptional exit still needs one to publish the panic marker.
-	if handle.IsNil() {
-		return rewriteBody(fn, panicOut)
-	}
-	b := fn.Type().Context().NewBuilder()
-	defer b.Dispose()
-	return emitCoroExit(b, handle, slow, exceptional)
+	return rewrittenBody{handle: rewriteBody(fn), copies: copies}
 }
 
 // One logical variable may have a definition in each copy of a block.

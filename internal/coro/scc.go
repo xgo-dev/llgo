@@ -1,4 +1,4 @@
-package coloring
+package coro
 
 import "github.com/xgo-dev/llgo/internal/callgraph"
 

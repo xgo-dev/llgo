@@ -1,12 +1,12 @@
 ; CHECK: functions = 9{{$}}
 
-; CHECK-DAG: {{^}}llgo.park Colored{{$}}
+; CHECK-DAG: {{^}}llgo.park declaration{{$}}
 declare void @llgo.park(ptr)
 
-; CHECK-DAG: {{^}}personality Unknown{{$}}
+; CHECK-DAG: {{^}}personality declaration{{$}}
 declare i32 @personality(...)
 
-; CHECK-DAG: {{^}}loop Colored{{$}}
+; CHECK-DAG: {{^}}loop entry=before wait=after{{$}}
 define void @loop() {
   br label %wait
 wait:
@@ -14,7 +14,7 @@ wait:
   br label %wait
 }
 
-; CHECK-DAG: {{^}}loopOrExit Colored{{$}}
+; CHECK-DAG: {{^}}loopOrExit entry=before head=mixed body=after exit=mixed{{$}}
 define void @loopOrExit(ptr %p) {
   br label %head
 head:
@@ -27,7 +27,7 @@ exit:
   ret void
 }
 
-; CHECK-DAG: {{^}}deadBlocks HalfColored{{$}}
+; CHECK-DAG: {{^}}deadBlocks entry=before opaque=after orphan=unreachable ret=before{{$}}
 define void @deadBlocks(ptr %fn) {
   br i1 false, label %opaque, label %ret
 opaque:
@@ -40,7 +40,7 @@ ret:
   ret void
 }
 
-; CHECK-DAG: {{^}}constantCase Colored{{$}}
+; CHECK-DAG: {{^}}constantCase entry=before wait=after exit=before{{$}}
 define void @constantCase() {
   switch i8 2, label %exit [i8 1, label %exit
                             i8 2, label %wait]
@@ -51,7 +51,7 @@ exit:
   ret void
 }
 
-; CHECK-DAG: {{^}}constantDefault Colored{{$}}
+; CHECK-DAG: {{^}}constantDefault entry=before wait=after exit=before{{$}}
 define void @constantDefault() {
   switch i8 9, label %exit [i8 1, label %wait]
 wait:
@@ -61,7 +61,7 @@ exit:
   ret void
 }
 
-; CHECK-DAG: {{^}}dispatch Colored{{$}}
+; CHECK-DAG: {{^}}dispatch entry=before wait=after exit=before{{$}}
 define void @dispatch(i32 %key) {
   switch i32 %key, label %exit [i32 1, label %wait]
 wait:
@@ -71,7 +71,7 @@ exit:
   ret void
 }
 
-; CHECK-DAG: {{^}}invoked Colored{{$}}
+; CHECK-DAG: {{^}}invoked entry=after exit=after cleanup=after{{$}}
 define void @invoked() personality ptr @personality {
   invoke void @loop() to label %exit unwind label %cleanup
 exit:

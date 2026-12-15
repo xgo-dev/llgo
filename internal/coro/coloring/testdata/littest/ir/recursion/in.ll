@@ -1,9 +1,9 @@
 ; CHECK: functions = 7{{$}}
 
-; CHECK-DAG: {{^}}llgo.park Colored{{$}}
+; CHECK-DAG: {{^}}llgo.park declaration{{$}}
 declare void @llgo.park(ptr)
 
-; CHECK-DAG: {{^}}A Colored{{$}}
+; CHECK-DAG: {{^}}A entry=before recur=after exit=mixed{{$}}
 define void @A(i32 %n) {
   %zero = icmp eq i32 %n, 0
   br i1 %zero, label %exit, label %recur
@@ -15,14 +15,14 @@ exit:
   ret void
 }
 
-; CHECK-DAG: {{^}}B Colored{{$}}
+; CHECK-DAG: {{^}}B entry=after{{$}}
 define void @B(i32 %n) {
   call void @llgo.park(ptr null)
   call void @A(i32 %n)
   ret void
 }
 
-; CHECK-DAG: {{^}}self Colored{{$}}
+; CHECK-DAG: {{^}}self entry=before again=after exit=mixed{{$}}
 define void @self(i32 %n) {
   %zero = icmp eq i32 %n, 0
   br i1 %zero, label %exit, label %again
@@ -35,7 +35,7 @@ exit:
   ret void
 }
 
-; CHECK-DAG: {{^}}plainA Uncolored{{$}}
+; CHECK-DAG: {{^}}plainA entry=before again=before exit=before{{$}}
 define void @plainA(i1 %stop) {
   br i1 %stop, label %exit, label %again
 again:
@@ -45,13 +45,13 @@ exit:
   ret void
 }
 
-; CHECK-DAG: {{^}}plainB Uncolored{{$}}
+; CHECK-DAG: {{^}}plainB entry=before{{$}}
 define void @plainB() {
   call void @plainA(i1 true)
   ret void
 }
 
-; CHECK-DAG: {{^}}root HalfColored{{$}}
+; CHECK-DAG: {{^}}root entry=after{{$}}
 define void @root(i32 %n) {
   call void @plainB()
   call void @A(i32 %n)

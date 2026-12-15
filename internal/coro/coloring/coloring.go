@@ -1,80 +1,141 @@
-// Package coloring classifies functions by the callees in their call graph.
+// Package coloring tracks coroutine initialization along LLVM control flow.
 package coloring
 
 import (
 	"github.com/xgo-dev/llgo/internal/callgraph"
-	"github.com/xgo-dev/llgo/internal/env"
+	"github.com/xgo-dev/llvm"
 )
 
-// Color records which kinds of callees are present. A plain call and a park
-// contribute both bits whether they are sequential or on separate branches.
+// Color describes the paths reaching the end of a basic block.
 type Color uint8
 
 const (
-	Unknown     Color = 0b00
-	Uncolored   Color = 0b01
-	Colored     Color = 0b10
-	HalfColored Color = Uncolored | Colored
+	Unreachable Color = 0b00
+	BeforeInit  Color = 0b01
+	AfterInit   Color = 0b10
+	Mixed       Color = 0b11
 )
 
-// Analyze visits callees before callers and solves each recursive group to a
-// fixed point before propagating its colors to callers.
-func Analyze(g *callgraph.Graph) map[*callgraph.Node]Color {
-	colors := make(map[*callgraph.Node]Color, len(g.Nodes))
-	visitSCCs(g, func(nodes []*callgraph.Node) {
-		for {
-			changed := false
-			for _, n := range nodes {
-				next := functionColor(n, colors)
-				if next != colors[n] {
-					changed = true
-				}
-				colors[n] = next
-			}
-			if !changed {
-				// A → B → A with no colored or opaque callee is ordinary.
-				// Adding this bit before convergence would turn a group
-				// that only reaches park into HalfColored.
-				for _, n := range nodes {
-					if colors[n] == Unknown && !n.Func.IsDeclaration() {
-						colors[n] = Uncolored
-					}
-				}
-				return
-			}
-		}
-	})
-	return colors
+type Block struct {
+	Value llvm.Value
+	Preds []*Block
+	Succs []*Block
+	Color Color
+
+	// HasInit records whether an instruction in this block matched needInits.
+	//
+	//	entry -> A(park) -> B(ret)
+	//	A.HasInit = true, B.HasInit = false, both exit AfterInit.
+	HasInit bool
 }
 
-const runtimePrefix = env.LLGoRuntimePkg + "/internal/runtime."
+// Function retains the block order of its LLVM definition.
+type Function struct {
+	Value  llvm.Value
+	Blocks []*Block
+}
 
-func functionColor(n *callgraph.Node, colors map[*callgraph.Node]Color) Color {
-	fn := n.Func
-	switch fn.Name() {
-	case "llgo.park", "llgo.await", runtimePrefix + "gopark", runtimePrefix + "Panic",
-		runtimePrefix + "PanicIndex", runtimePrefix + "PanicIndexU",
-		runtimePrefix + "PanicExtendIndex", runtimePrefix + "PanicExtendIndexU":
-		return Colored
-	case "llgo.ready":
-		return Uncolored
-	}
-	if fn.IsDeclaration() {
-		return Unknown
+// Analyze computes the exit color of each block. On a block's first visit it
+// evaluates needInits in instruction order through the first match.
+//
+//	entry -> A(park) -> K <- H <- entry
+//	A = AfterInit, H = BeforeInit, K = Mixed. An orphan stays Unreachable.
+func Analyze(fn llvm.Value, needInits func(llvm.Value) bool) Function {
+	result := Function{Value: fn}
+	if fn.FirstBasicBlock().IsNil() {
+		return result
 	}
 
-	if len(n.Unresolved) != 0 {
-		return HalfColored
+	// entry -> K <- orphan: all three blocks keep their LLVM positions.
+	// Only entry reaches K in the worklist, so K.Preds = [entry].
+	basicBlocks := fn.BasicBlocks()
+	result.Blocks = make([]*Block, len(basicBlocks))
+	blocks := make(map[llvm.BasicBlock]*Block, len(basicBlocks))
+	for i, bb := range basicBlocks {
+		block := &Block{Value: bb.AsValue()}
+		result.Blocks[i] = block
+		blocks[bb] = block
 	}
-	var result Color
-	for _, e := range n.Out {
-		c := colors[e.Callee]
-		// An opaque target may do either. A recursive definition at bottom
-		// gains bits only from evidence found in this SCC.
-		if c == Unknown && e.Callee.Func.IsDeclaration() {
-			return HalfColored
+
+	entry := result.Blocks[0]
+	in := make(map[*Block]Color, len(basicBlocks))
+	in[entry] = BeforeInit
+	work := []*Block{entry}
+	for len(work) > 0 {
+		block := work[len(work)-1]
+		work = work[:len(work)-1]
+		if block.Color == Unreachable {
+			bb := block.Value.AsBasicBlock()
+			if needInits != nil {
+				for inst := bb.FirstInstruction(); !inst.IsNil(); inst = llvm.NextInstruction(inst) {
+					if needInits(inst) {
+						block.HasInit = true
+						break
+					}
+				}
+			}
+			term := bb.LastInstruction()
+			for i := range term.SuccessorsCount() {
+				succ := blocks[term.Successor(i)]
+				block.Succs = append(block.Succs, succ)
+				succ.Preds = append(succ.Preds, block)
+			}
 		}
-		result |= c
+
+		// entry -> H -> A(park) -> H: IN[H] grows from 01 to 11.
+		// OUT[A] stays 10 because A contains an init site.
+		out := in[block]
+		if block.HasInit {
+			out = AfterInit
+		}
+		if out == block.Color {
+			continue
+		}
+		block.Color = out
+		for _, succ := range block.Succs {
+			prev := in[succ]
+			if prev|out != prev {
+				in[succ] = prev | out
+				work = append(work, succ)
+			}
+		}
 	}
 	return result
+}
+
+// Analysis keeps the latest results for callers to consult in callee-first order.
+type Analysis struct {
+	functions map[llvm.Value]Function
+}
+
+// Analyze evaluates the caller with this invocation's predicate and the
+// previously analyzed callees.
+//
+//	A -> B -> park
+//	Once B has been analyzed, call @B is an init site in A.
+func (a *Analysis) Analyze(caller *callgraph.Node, needInits func(llvm.Value) bool) Function {
+	if a.functions == nil {
+		a.functions = make(map[llvm.Value]Function)
+	}
+
+	sites := make(map[llvm.Value]bool)
+	for _, edge := range caller.Out {
+		if a.functions[edge.Callee.Func].reachesInit() {
+			sites[edge.Site] = true
+		}
+	}
+	f := Analyze(caller.Func, func(inst llvm.Value) bool {
+		return sites[inst] || (needInits != nil && needInits(inst))
+	})
+	a.functions[caller.Func] = f
+	return f
+}
+
+func (f Function) reachesInit() bool {
+	for _, block := range f.Blocks {
+		if block.Color&AfterInit != 0 {
+			return true
+		}
+	}
+	return false
 }

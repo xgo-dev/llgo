@@ -14,39 +14,27 @@ type rewrittenBody struct {
 }
 
 type rewriteBodyPass struct {
-	fn       llvm.Value
-	color    coloring.Color
-	panicOut llvm.BasicBlock
-	exit     bodyExit
+	fn          llvm.Value
+	paths       coloring.Function
+	handwritten bool
+	result      rewrittenBody
 }
 
 func (p *rewriteBodyPass) runPass() {
-	switch p.color {
-	case coloring.Colored:
-		p.exit = rewriteBody(p.fn, p.panicOut)
-	case coloring.HalfColored:
-		p.exit = rewriteHalfColoredBody(p.fn, p.panicOut)
+	if p.handwritten {
+		p.result.handle = rewriteBody(p.fn)
+		return
 	}
+	p.result = rewriteHalfColoredBody(p.fn, p.paths)
 }
 
-func rewriteBody(fn llvm.Value, panicOut llvm.BasicBlock) bodyExit {
+func rewriteBody(fn llvm.Value) llvm.Value {
 	ctx := fn.Type().Context()
 	b := ctx.NewBuilder()
 	defer b.Dispose()
-	var slow, exceptional []llvm.Value
-	for _, bb := range fn.BasicBlocks() {
-		if term := bb.LastInstruction(); term.InstructionOpcode() == llvm.Ret {
-			if bb == panicOut {
-				exceptional = append(exceptional, term)
-			} else {
-				slow = append(slow, term)
-			}
-		}
-	}
 	body := fn.EntryBasicBlock()
 	entry := ctx.InsertBasicBlock(body, "coro.entry")
-	handle := emitCoroBegin(b, entry, body)
-	return emitCoroExit(b, handle, slow, exceptional)
+	return emitCoroBegin(b, entry, body)
 }
 
 func emitCoroBegin(b llvm.Builder, entry, body llvm.BasicBlock) llvm.Value {

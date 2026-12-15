@@ -56,14 +56,14 @@ func main() {
 }
 
 // ROOTS: roots = 3{{$}}
-// ROOTS: @main.optimized root=true
+// ROOTS: @main.optimized root=true color=01
 // ROOTS-NEXT: in={{[0-9]+}} out=1 unresolved=0
 // ROOTS-NEXT: -> main.sleeper
 // ROOTS: @main.ordinary root=false
 // ROOTS-NEXT: in=1 out=0 unresolved=0
 // ROOTS: @main.otherAsm root=false
 // ROOTS-NEXT: in=0 out=0 unresolved=1
-// ROOTS: @main.overlap root=true
+// ROOTS: @main.overlap root=true color=10
 // ROOTS-NEXT: in=0 out=0 unresolved=1
 // ROOTS: @main.sleeper root=false
 // ROOTS-NEXT: in=1 out=0 unresolved=0

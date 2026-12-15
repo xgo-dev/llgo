@@ -1,6 +1,10 @@
 package coro
 
-import "github.com/xgo-dev/llvm"
+import (
+	"slices"
+
+	"github.com/xgo-dev/llvm"
+)
 
 // A: Panic$coro -> B: park. A needs the frame before recording the panic;
 // B inherits the initialized state.
@@ -18,12 +22,12 @@ const (
 	mixedBoth = mixedFirst | mixedResumed
 )
 
-func analyzeMixedBlocks(fn llvm.Value) (map[llvm.BasicBlock]*mixedBlock, []llvm.Value) {
+func analyzeBody(fn llvm.Value) (map[llvm.BasicBlock]*mixedBlock, []llvm.Value, bool) {
 	blocks := make(map[llvm.BasicBlock]*mixedBlock)
 	var returns []llvm.Value
 	entry := fn.FirstBasicBlock()
 	if entry.IsNil() {
-		return blocks, returns
+		return blocks, returns, false
 	}
 	needsFrame := needInits(fn)
 	blocks[entry] = &mixedBlock{in: mixedFirst}
@@ -72,6 +76,12 @@ func analyzeMixedBlocks(fn llvm.Value) (map[llvm.BasicBlock]*mixedBlock, []llvm.
 		}
 	}
 
+	// entry → park → K(ret), entry → K: K.out = mixedBoth.
+	// K can return without entering the coroutine frame.
+	hasFastReturn := slices.ContainsFunc(returns, func(ret llvm.Value) bool {
+		return blocks[ret.InstructionParent()].out&mixedFirst != 0
+	})
+
 	for _, info := range blocks {
 		if info.firstOp.IsNil() || info.in != mixedBoth {
 			continue
@@ -116,7 +126,7 @@ func analyzeMixedBlocks(fn llvm.Value) (map[llvm.BasicBlock]*mixedBlock, []llvm.
 			break
 		}
 	}
-	return blocks, returns
+	return blocks, returns, hasFastReturn
 }
 
 // A -> B: store &n -> park

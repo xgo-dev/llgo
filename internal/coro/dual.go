@@ -22,21 +22,28 @@ const (
 func (c Call) IsDual() bool { return c == bothCalls }
 
 type bodyTarget struct {
-	value llvm.Value
-	call  Call
+	value         llvm.Value
+	call          Call
+	paths         coloring.Function
+	handwritten   bool
+	hasFastReturn bool // A reachable return in this body can bypass coro.begin.
 }
 
 type dualPass struct {
-	graph   *callgraph.Graph
-	roots   []*callgraph.Node
-	colors  map[*callgraph.Node]coloring.Color
-	targets map[llvm.Value]bodyTarget
+	graph    *callgraph.Graph
+	roots    []*callgraph.Node
+	analysis *coloring.Analysis
+	targets  map[llvm.Value]bodyTarget
 }
 
 // Only an operation in this definition establishes a local suspension point.
 // Calling leaf(), even if leaf contains a panic, leaves the caller to rewriteCall.
-func hasBodyOperation(fn llvm.Value) bool {
-	for bb := fn.FirstBasicBlock(); !bb.IsNil(); bb = llvm.NextBasicBlock(bb) {
+func hasBodyOperation(paths coloring.Function) bool {
+	for _, block := range paths.Blocks {
+		if block.Color&coloring.AfterInit == 0 {
+			continue
+		}
+		bb := block.Value.AsBasicBlock()
 		for inst := bb.FirstInstruction(); !inst.IsNil(); inst = llvm.NextInstruction(inst) {
 			if isBodyOperation(inst) {
 				return true
@@ -129,12 +136,17 @@ func (p dualPass) runPass() {
 			!fn.GetStringAttributeAtIndex(-1, "llgo.nocoro").IsNil() {
 			continue
 		}
-		target := bodyTarget{value: fn, call: coroutineCall}
+		target := bodyTarget{value: fn, call: coroutineCall, handwritten: handwritten[node]}
 		if used[entry{node, false}] {
 			target.call |= normalCall
 		}
-		if !handwritten[node] {
-			if p.colors[node]&coloring.Colored == 0 || !hasBodyOperation(fn) {
+		if !target.handwritten {
+			if node.Func == fn {
+				target.paths = p.analysis.Analyze(node, callNeedsInit(node))
+			} else {
+				target.paths = coloring.Analyze(fn, needInits(fn))
+			}
+			if !hasBodyOperation(target.paths) {
 				continue
 			}
 			if target.call.IsDual() {

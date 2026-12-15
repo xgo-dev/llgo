@@ -16,8 +16,6 @@ type pass interface {
 
 // Coro collects the post-CABI modules of one program.
 type Coro struct {
-	Colors map[llvm.Value]coloring.Color
-
 	mu   sync.Mutex
 	mods []llvm.Module
 }
@@ -39,26 +37,28 @@ func (c *Coro) Collect(mod llvm.Module) {
 func (c *Coro) Transform() error {
 	graph := callgraph.Build(c.mods)
 	roots := goroutineRoots(graph)
-	colors := coloring.Analyze(graph)
+	var analysis coloring.Analysis
+	var order []*callgraph.Node
+	visitSCCs(graph, func(nodes []*callgraph.Node) {
+		for _, node := range nodes {
+			analysis.Analyze(node, callNeedsInit(node))
+		}
+		order = append(order, nodes...)
+	})
 	targets := make(map[llvm.Value]bodyTarget)
-	dualPass{graph: graph, roots: roots, colors: colors, targets: targets}.runPass()
+	dualPass{graph: graph, roots: roots, analysis: &analysis, targets: targets}.runPass()
 
-	// Transform visits the actual definition in each module. For example,
-	// p.F and an available_externally copy in q share a graph node.
-	c.Colors = make(map[llvm.Value]coloring.Color, len(graph.Nodes))
-	for fn, node := range graph.Nodes {
-		c.Colors[fn] = colors[node]
+	// p.F and an available_externally definition in q share a node. Lower
+	// each selected body in that node's turn, using its own LLVM context.
+	definitions := make(map[*callgraph.Node][]llvm.Value)
+	for fn := range targets {
+		node := graph.Nodes[fn]
+		definitions[node] = append(definitions[node], fn)
 	}
-
-	opts := llvm.NewPassBuilderOptions()
-	defer opts.Dispose()
-	for _, mod := range c.mods {
-		var exits []bodyExit
-		for fn, target := range targets {
-			color := c.Colors[fn]
-			if fn.GlobalParent() != mod || color&coloring.Colored == 0 {
-				continue
-			}
+	exits := make(map[llvm.Module][]bodyExit)
+	for _, node := range order {
+		for _, fn := range definitions[node] {
+			target := targets[fn]
 			// ordinary caller → f        coroutine caller → f$coro
 			// Materialize f$coro before either pass rewrites the selected body.
 			if target.value.IsDeclaration() {
@@ -78,15 +78,30 @@ func (c *Coro) Transform() error {
 			}
 			dp := deferPanicPass{fn: target.value}
 			dp.runPass()
-			body := rewriteBodyPass{fn: target.value, color: color, panicOut: dp.panicOut}
-			body.runPass()
-			if !body.exit.block.IsNil() {
-				exits = append(exits, body.exit)
+			paths := target.paths
+			if !dp.panicOut.IsNil() || paths.Value != target.value {
+				// A newly created panic.out or a cloned body has its own CFG.
+				paths = coloring.Function{}
 			}
+			body := rewriteBodyPass{fn: target.value, paths: paths, handwritten: target.handwritten}
+			body.runPass()
+			target.hasFastReturn = body.result.hasFastReturn
+			targets[fn] = target
+			ret := rewriteRetPass{body: body.result, panicOut: dp.panicOut}
+			ret.runPass()
+			// K.fast: ret %v | K -> final: phi [%v, K]. Repair both uses on the final CFG.
+			rebuildSSA(target.value, body.result.copies)
+			mod := fn.GlobalParent()
+			exits[mod] = append(exits[mod], ret.exit)
 		}
+	}
+
+	opts := llvm.NewPassBuilderOptions()
+	defer opts.Dispose()
+	for _, mod := range c.mods {
 		// TODO: rewriteCall should expand calls before splitting. For example,
 		// a coroutine caller must await a child that hands back a handle.
-		parkPass{mod: mod, exits: exits}.runPass()
+		parkPass{mod: mod, exits: exits[mod]}.runPass()
 		if err := mod.RunPasses("coro-early,function(simplifycfg,instcombine<no-verify-fixpoint>),cgscc(coro-split)", llvm.TargetMachine{}, opts); err != nil {
 			return fmt.Errorf("split coroutines: %w", err)
 		}
@@ -96,6 +111,22 @@ func (c *Coro) Transform() error {
 		}
 	}
 	return nil
+}
+
+// A -> call %f -> {B, unknown}
+// The unknown target makes the call a candidate even when B is ordinary.
+func callNeedsInit(node *callgraph.Node) func(llvm.Value) bool {
+	sites := make(map[llvm.Value]bool)
+	for _, edge := range node.Unresolved {
+		sites[edge.Site] = true
+	}
+	for _, edge := range node.Out {
+		fn := edge.Callee.Func
+		if isBodyCallee(fn) || (fn.IsDeclaration() && fn.Name() != "llgo.ready") {
+			sites[edge.Site] = true
+		}
+	}
+	return func(inst llvm.Value) bool { return sites[inst] }
 }
 
 // A musttail call owns its ret. Both passes must skip that body until tail

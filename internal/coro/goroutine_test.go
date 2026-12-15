@@ -19,7 +19,12 @@ func TestStartupEdge(t *testing.T) {
 	before := mod.String()
 	g := callgraph.Build([]llvm.Module{mod})
 	roots := goroutineRoots(g)
-	colors := coloring.Analyze(g)
+	var analysis coloring.Analysis
+	visitSCCs(g, func(nodes []*callgraph.Node) {
+		for _, node := range nodes {
+			analysis.Analyze(node, callNeedsInit(node))
+		}
+	})
 	var result strings.Builder
 	fmt.Fprintf(&result, "roots = %d\n", len(roots))
 	for fn := mod.FirstFunction(); !fn.IsNil(); fn = llvm.NextFunction(fn) {
@@ -27,7 +32,8 @@ func TestStartupEdge(t *testing.T) {
 			continue
 		}
 		node := g.Nodes[fn]
-		fmt.Fprintf(&result, "@%s root=%t color=%02b\n", fn.Name(), slices.Contains(roots, node), colors[node])
+		paths := analysis.Analyze(node, callNeedsInit(node))
+		fmt.Fprintf(&result, "@%s root=%t color=%02b\n", fn.Name(), slices.Contains(roots, node), paths.Blocks[0].Color)
 		fmt.Fprintf(&result, "in=%d out=%d unresolved=%d\n", len(node.In), len(node.Out), len(node.Unresolved))
 		for _, edge := range node.Out {
 			if !slices.Contains(edge.Callee.In, edge) {

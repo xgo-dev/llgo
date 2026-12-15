@@ -23,39 +23,110 @@ func TestAnalyze(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.Name(), func(t *testing.T) {
 			path := filepath.Join(root, tc.Name(), "in.ll")
-			ctx := llvm.NewContext()
-			defer ctx.Dispose()
-			buf, err := llvm.NewMemoryBufferFromFile(path)
-			if err != nil {
-				t.Fatal(err)
-			}
-			mod, err := ctx.ParseIR(buf)
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer mod.Dispose()
-			if err := llvm.VerifyModule(mod, llvm.ReturnStatusAction); err != nil {
-				t.Fatal(err)
-			}
+			mod := loadModule(t, path)
 			g := callgraph.Build([]llvm.Module{mod})
-			colors := coloring.Analyze(g)
-			if len(colors) != len(g.Nodes) {
-				t.Fatalf("got %d colors for %d nodes", len(colors), len(g.Nodes))
-			}
-			names := [...]string{"Unknown", "Uncolored", "Colored", "HalfColored"}
-			var rows []string
-			for fn, n := range g.Nodes {
-				color, ok := colors[n]
-				if !ok || int(color) >= len(names) {
-					t.Fatalf("%s: missing or invalid color %d", fn.Name(), color)
+			localSites := make(map[llvm.Value]bool)
+			for _, node := range g.Nodes {
+				for _, edge := range node.Unresolved {
+					localSites[edge.Site] = true
 				}
-				rows = append(rows, fn.Name()+" "+names[color])
+				for _, edge := range node.Out {
+					target := edge.Callee.Func
+					if target.Name() == "llgo.park" || (target.IsDeclaration() && target.Name() != "llgo.ready") {
+						localSites[edge.Site] = true
+					}
+				}
 			}
-			slices.Sort(rows)
-			result := fmt.Sprintf("functions = %d\n%s\n", len(rows), strings.Join(rows, "\n"))
+			needInits := func(inst llvm.Value) bool {
+				return localSites[inst] || inst.Name() == "test.init"
+			}
+			var analysis coloring.Analysis
+			var functions []coloring.Function
+			for fn := mod.FirstFunction(); !fn.IsNil(); fn = llvm.NextFunction(fn) {
+				functions = append(functions, analysis.Analyze(g.Nodes[fn], needInits))
+			}
+			var out strings.Builder
+			fmt.Fprintf(&out, "functions = %d\n", len(functions))
+			names := [...]string{"unreachable", "before", "after", "mixed"}
+			for _, fn := range functions {
+				out.WriteString(fn.Value.Name())
+				if len(fn.Blocks) == 0 {
+					out.WriteString(" declaration")
+				}
+				preds := make(map[*coloring.Block][]*coloring.Block)
+				for _, block := range fn.Blocks {
+					name := block.Value.Name()
+					if name == "" {
+						name = "entry"
+					}
+					fmt.Fprintf(&out, " %s=%s", name, names[block.Color])
+					bb := block.Value.AsBasicBlock()
+					term := bb.LastInstruction()
+					if len(block.Succs) != term.SuccessorsCount() {
+						t.Fatalf("%s: missing successor edge", name)
+					}
+					for i, succ := range block.Succs {
+						if succ.Value != term.Successor(i).AsValue() {
+							t.Fatalf("%s: incorrect successor %d", name, i)
+						}
+						preds[succ] = append(preds[succ], block)
+					}
+				}
+				for _, block := range fn.Blocks {
+					if !slices.Equal(block.Preds, preds[block]) {
+						t.Fatalf("%s: incorrect predecessors for %s", fn.Value.Name(), block.Value.Name())
+					}
+				}
+				out.WriteByte('\n')
+			}
+			result := out.String()
 			if err := littest.Check(littest.Spec{Path: path}, result); err != nil {
 				t.Fatal(err)
 			}
 		})
 	}
+}
+
+func TestFramePlacement(t *testing.T) {
+	mod := loadModule(t, "testdata/littest/ir/park_paths/in.ll")
+	fn := mod.NamedFunction("publish")
+	loop := llvm.NextBasicBlock(fn.FirstBasicBlock())
+	store := loop.FirstInstruction()
+	park := llvm.NextInstruction(store)
+
+	// entry -> loop(store &n, park) -> loop or exit
+	// firstOp[loop] = store, even on the backedge. The later park is not queried.
+	var matches []llvm.Value
+	paths := coloring.Analyze(fn, func(inst llvm.Value) bool {
+		if inst == store || inst == park {
+			matches = append(matches, inst)
+			return true
+		}
+		return false
+	})
+	if len(matches) != 1 || matches[0] != store {
+		t.Fatalf("expected only the store to match, found %v", matches)
+	}
+	if paths.Blocks[1].Value != loop.AsValue() || paths.Blocks[1].Color != coloring.AfterInit {
+		t.Fatal("expected the store's block to exit AfterInit")
+	}
+}
+
+func loadModule(t *testing.T, path string) llvm.Module {
+	t.Helper()
+	ctx := llvm.NewContext()
+	t.Cleanup(ctx.Dispose)
+	buf, err := llvm.NewMemoryBufferFromFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mod, err := ctx.ParseIR(buf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(mod.Dispose)
+	if err := llvm.VerifyModule(mod, llvm.ReturnStatusAction); err != nil {
+		t.Fatal(err)
+	}
+	return mod
 }
