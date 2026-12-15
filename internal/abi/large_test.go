@@ -876,12 +876,16 @@ entry:
 	if got := LowerAggregateCopies(td, mod, AggregateLoweringConfig{GoWordSize: 8}); got < 1 {
 		t.Fatalf("lowered %d copies, want at least 1:\n%s", got, mod.String())
 	}
-	ir := mod.String()
-	if !strings.Contains(ir, "AllocUAligned") {
-		t.Fatalf("over-aligned heap snapshot used unaligned AllocU:\n%s", ir)
+	fn := mod.NamedFunction(runtimeAllocUAligned)
+	if fn.IsNil() || fn.FirstUse().IsNil() || fn.GetEnumAttributeAtIndex(0, llvm.AttributeKindID("nonnull")).IsNil() {
+		t.Fatalf("missing aligned allocator contract:\n%s", mod.String())
 	}
-	if strings.Contains(ir, "runtime.AllocU(") && !strings.Contains(ir, "AllocUAligned") {
-		t.Fatalf("unaligned AllocU without AllocUAligned:\n%s", ir)
+	call := fn.FirstUse().User()
+	extent := call.GetCallSiteEnumAttribute(0, llvm.AttributeKindID("dereferenceable"))
+	if extent.IsNil() || extent.GetEnumValue() != 4096 ||
+		call.GetCallSiteEnumAttribute(0, llvm.AttributeKindID("noalias")).IsNil() ||
+		!call.GetCallSiteEnumAttribute(-1, llvm.AttributeKindID("allockind")).IsNil() {
+		t.Fatalf("wrong over-aligned snapshot contract: %s", call.String())
 	}
 }
 

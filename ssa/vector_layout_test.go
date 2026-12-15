@@ -253,6 +253,14 @@ func TestAlignedStorageHelpers(t *testing.T) {
 					t.Fatalf("missing %s call:\n%s", helper, ir)
 				}
 			}
+			alloc := pkg.Module().NamedFunction(PkgRuntime + ".AllocAtomicUAligned")
+			call := alloc.FirstUse().User()
+			extent := call.GetCallSiteEnumAttribute(0, llvm.AttributeKindID("dereferenceable"))
+			if extent.IsNil() || extent.GetEnumValue() != prog.SizeOf(typ) ||
+				call.GetCallSiteEnumAttribute(0, llvm.AttributeKindID("noalias")).IsNil() ||
+				!call.GetCallSiteEnumAttribute(-1, llvm.AttributeKindID("allockind")).IsNil() {
+				t.Fatalf("wrong aligned vector allocation contract: %s", call.String())
+			}
 			if target.GOARCH == "386" {
 				for _, helper := range []string{"MakeSlice64Aligned", "NewChan64Aligned"} {
 					if !strings.Contains(ir, PkgRuntime+"."+helper) {

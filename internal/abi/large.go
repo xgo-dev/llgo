@@ -910,26 +910,22 @@ func (l *largeAggregateLowerer) allocResult(m llvm.Module, ctx llvm.Context, b l
 		}
 	}
 	align := uint64(l.td.ABITypeAlignment(typ))
-	var result llvm.Value
+	name := runtimeAllocU
+	args := []llvm.Value{size}
+	params := []llvm.Type{intType}
 	if align > uint64(l.goWordSize) {
-		// The aligned fallback may return an interior pointer; do not attach
-		// allocation-base contracts used by heap-to-stack analysis.
-		fnType := llvm.FunctionType(ptrType, []llvm.Type{intType, intType}, false)
-		fn := m.NamedFunction(runtimeAllocUAligned)
-		if fn.IsNil() {
-			fn = llvm.AddFunction(m, runtimeAllocUAligned, fnType)
-		}
-		result = b.CreateCall(fnType, fn, []llvm.Value{size, llvm.ConstInt(intType, align, false)}, "")
-	} else {
-		fnType := llvm.FunctionType(ptrType, []llvm.Type{intType}, false)
-		fn := m.NamedFunction(runtimeAllocU)
-		if fn.IsNil() {
-			fn = llvm.AddFunction(m, runtimeAllocU, fnType)
-		}
-		llvmattr.ApplyAllocatorFunction(ctx, fn)
-		result = b.CreateCall(fnType, fn, []llvm.Value{size}, "")
-		llvmattr.ApplyAllocatorCall(ctx, result, fn, []llvm.Value{size}, l.roots)
+		name = runtimeAllocUAligned
+		args = append(args, llvm.ConstInt(intType, align, false))
+		params = append(params, intType)
 	}
+	fnType := llvm.FunctionType(ptrType, params, false)
+	allocator := m.NamedFunction(name)
+	if allocator.IsNil() {
+		allocator = llvm.AddFunction(m, name, fnType)
+	}
+	llvmattr.ApplyAllocatorFunction(ctx, allocator)
+	result := b.CreateCall(fnType, allocator, args, "")
+	llvmattr.ApplyAllocatorCall(ctx, result, allocator, args, l.roots)
 	if !synthetic {
 		result.InstructionSetDebugLoc(loc)
 	} else {

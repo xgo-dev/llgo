@@ -21,10 +21,15 @@ func TestAllocatorContracts(t *testing.T) {
 				intType := ctx.IntType(bits)
 				ptrType := llvm.PointerType(ctx.Int8Type(), 0)
 				fnType := llvm.FunctionType(ptrType, []llvm.Type{intType}, false)
-				for _, name := range []string{"AllocU", "AllocZ", "AllocAtomicU", "AllocAtomicZ", "AllocRoot", "AllocUAligned", "unknown"} {
-					fn := llvm.AddFunction(mod, runtimePrefix+name, fnType)
+				for _, name := range []string{"AllocU", "AllocZ", "AllocAtomicU", "AllocAtomicZ", "AllocRoot", "AllocUAligned", "AllocZAligned", "AllocAtomicUAligned", "AllocAtomicZAligned", "unknown"} {
+					aligned := strings.HasSuffix(name, "Aligned")
+					allocatorType := fnType
+					if aligned {
+						allocatorType = llvm.FunctionType(ptrType, []llvm.Type{intType, intType}, false)
+					}
+					fn := llvm.AddFunction(mod, runtimePrefix+name, allocatorType)
 					ApplyAllocatorFunction(ctx, fn)
-					wantNonNull := name == "AllocU" || name == "AllocZ" || name == "AllocAtomicU" || name == "AllocAtomicZ" || name == "AllocRoot"
+					wantNonNull := name != "unknown"
 					if got := !fn.GetEnumAttributeAtIndex(0, llvm.AttributeKindID("nonnull")).IsNil(); got != wantNonNull {
 						t.Fatalf("%s: nonnull = %v", name, got)
 					}
@@ -44,10 +49,22 @@ func TestAllocatorContracts(t *testing.T) {
 						llvm.ConstInt(intType, uint64(1)<<(bits-1), false),
 					} {
 						args := []llvm.Value{size}
-						call := b.CreateCall(fnType, fn, args, "")
+						if aligned {
+							args = append(args, llvm.ConstInt(intType, 32, false))
+						}
+						call := b.CreateCall(allocatorType, fn, args, "")
 						ApplyAllocatorCall(ctx, call, fn, args, roots)
+						positive := i == 2 && bits >= 2 && bits <= 64
+						extent := call.GetCallSiteEnumAttribute(0, llvm.AttributeKindID("dereferenceable"))
+						if !extent.IsNil() != (positive && wantNonNull) || (!extent.IsNil() && extent.GetEnumValue() != 16) {
+							t.Fatalf("wrong allocation extent: %s", call.String())
+						}
+						fresh := call.GetCallSiteEnumAttribute(0, llvm.AttributeKindID("noalias"))
+						if !fresh.IsNil() != (positive && name != "AllocRoot" && wantNonNull) {
+							t.Fatalf("wrong allocation freshness: %s", call.String())
+						}
 						attr := call.GetCallSiteEnumAttribute(-1, llvm.AttributeKindID("allockind"))
-						wantKind := wantSize && !roots && i == 2 && bits >= 2 && bits <= 64
+						wantKind := wantSize && !roots && positive
 						if got := !attr.IsNil(); got != wantKind {
 							t.Fatalf("%s size %s: allockind = %v", name, size.String(), got)
 						}

@@ -60,19 +60,19 @@ var runtimeFunctionModels = func() map[string]runtimeFunctionModel {
 	// These helpers always allocate a nonzero object, even for empty strings,
 	// maps, and unbuffered channels. makemap itself may reuse a supplied header
 	// and must not inherit the stronger contract of MakeMap's nil-header call.
-	add([]string{"CStrDup", "NewStringIter", "NewMapIter", "MakeSmallMap", "MakeMap", "makemap_small", "NewChan", "NewChan64"},
+	add([]string{"CStrDup", "NewStringIter", "NewMapIter", "MakeSmallMap", "MakeMap", "makemap_small", "NewChan", "NewChan64", "NewChanAligned", "NewChan64Aligned"},
 		runtimeFunctionModel{result: attr("noalias", "nonnull", "noundef")})
 	// A nil input must still enter the recoverable panic path. Only the returned
 	// pointer is nonnull; putting nonnull on the parameter would erase the check.
 	models["AssertNilDerefPtr"] = runtimeFunctionModel{
 		result: attr("nonnull", "noundef"), params: map[int][]runtimeAttribute{1: attr("returned")},
 	}
-	// Assert*/PanicWrapNilPointer have returning paths. throw is currently a
-	// printing stub. Do not infer noreturn from a name prefix.
+	// Conditional checks such as PanicWrapNilPointerText can return normally.
 	add([]string{"Panic", "Goexit", "PanicErrorString", "PanicIndex", "PanicIndexU",
 		"PanicExtendIndex", "PanicExtendIndexU", "PanicSliceConvert", "PanicTypeAssert",
-		"PanicTypeAssertionError", "PanicSIMDImmediate", "PanicSIMDUnimplemented",
-		"PanicSignal", "panicBounds", "panicMakeChanSize", "panicSendOnClosedChan",
+		"PanicTypeAssertionError", "PanicSIMDImmediate", "PanicSIMDUnimplemented", "PanicSIMDX86Feature",
+		"PanicSignal", "PanicSignalAddr", "panicBounds", "panicMakeChanSize", "panicSendOnClosedChan",
+		"throw", "fatal", "exitPanic", "chanBlockForever", "panicStringConcatLength",
 		"panicmakeslicelen", "panicmakeslicecap", "panicgrowslicelen"},
 		runtimeFunctionModel{function: attr("noreturn")})
 	// These operations neither allocate nor invoke user code. In contrast,
@@ -83,7 +83,7 @@ var runtimeFunctionModels = func() map[string]runtimeFunctionModel {
 		function:       append(attr("nofree", "nosync", "nounwind", "willreturn"), runtimeAttribute{"memory", MemoryRead}),
 		uninstrumented: true,
 	}
-	add([]string{"StringEqual", "StringLess", "Complex128Div"}, read)
+	add([]string{"StringEqual", "StringLess", "Complex128Div", "SIMDHasAVX"}, read)
 	readOne := read
 	readOne.params = map[int][]runtimeAttribute{1: attr("readonly")}
 	add([]string{"ChanCap", "MapLen", "memhash", "Memhash", "memhash32", "Memhash32", "memhash64", "Memhash64",
@@ -99,6 +99,9 @@ var runtimeFunctionModels = func() map[string]runtimeFunctionModel {
 	// The destination escapes through the return value, so no captures(none).
 	// Its pointee is written, while the String parameter is an aggregate value.
 	models["CStrCopy"] = runtimeFunctionModel{params: map[int][]runtimeAttribute{1: attr("returned", "writeonly")}, uninstrumented: true}
+	// The bytealg shim passes a type descriptor; the callee reads its size.
+	models["equalityTypeSize"] = runtimeFunctionModel{params: map[int][]runtimeAttribute{1: attr("readonly")}, uninstrumented: true}
+	models["MemclrNoHeapPointers"] = runtimeFunctionModel{params: map[int][]runtimeAttribute{1: attr("writeonly")}, uninstrumented: true}
 	models["StringFrom"] = runtimeFunctionModel{params: map[int][]runtimeAttribute{1: attr("readonly")}, uninstrumented: true}
 	return models
 }()

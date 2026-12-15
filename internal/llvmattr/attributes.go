@@ -1,6 +1,6 @@
 // Package llvmattr defines LLVM attribute encodings and audited runtime contracts.
 // Keep ABI transport and semantic models on the same encoding. The definitions
-// follow LLVM 22's llvm/Support/ModRef.h and llvm/lib/IR/Attributes.cpp; the tests
+// follow LLVM's llvm/Support/ModRef.h and llvm/lib/IR/Attributes.cpp; the tests
 // check them against the linked LLVM IR parser rather than duplicating the math.
 package llvmattr
 
