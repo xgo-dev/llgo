@@ -50,13 +50,18 @@ func isBodyOperation(inst llvm.Value) bool {
 	switch inst.InstructionOpcode() {
 	case llvm.Call, llvm.Invoke, llvm.CallBr:
 		if callee := inst.CalledValue().IsAFunction(); !callee.IsNil() {
-			switch callee.Name() {
-			case "llgo.await", "llgo.park", runtimePrefix + "gopark", runtimePrefix + "Panic", runtimePrefix + "Panic$coro",
-				runtimePrefix + "PanicIndex", runtimePrefix + "PanicIndexU",
-				runtimePrefix + "PanicExtendIndex", runtimePrefix + "PanicExtendIndexU":
-				return true
-			}
+			return isBodyCallee(callee)
 		}
+	}
+	return false
+}
+
+func isBodyCallee(callee llvm.Value) bool {
+	switch callee.Name() {
+	case "llgo.await", "llgo.park", runtimePrefix + "gopark", runtimePrefix + "Panic", runtimePrefix + "Panic$coro",
+		runtimePrefix + "PanicIndex", runtimePrefix + "PanicIndexU",
+		runtimePrefix + "PanicExtendIndex", runtimePrefix + "PanicExtendIndexU":
+		return true
 	}
 	return false
 }

@@ -25,7 +25,7 @@ func analyzeMixedBlocks(fn llvm.Value) (map[llvm.BasicBlock]*mixedBlock, []llvm.
 	if entry.IsNil() {
 		return blocks, returns
 	}
-	initStores := stackAddressStores(fn)
+	needsFrame := needInits(fn)
 	blocks[entry] = &mixedBlock{in: mixedFirst}
 	work := []llvm.BasicBlock{entry}
 	for len(work) > 0 {
@@ -34,7 +34,7 @@ func analyzeMixedBlocks(fn llvm.Value) (map[llvm.BasicBlock]*mixedBlock, []llvm.
 		info := blocks[bb]
 		if info.out == 0 {
 			for inst := bb.FirstInstruction(); !inst.IsNil(); inst = llvm.NextInstruction(inst) {
-				if isBodyOperation(inst) || initStores[inst] {
+				if needsFrame(inst) {
 					info.firstOp = inst
 					break
 				}
@@ -117,6 +117,15 @@ func analyzeMixedBlocks(fn llvm.Value) (map[llvm.BasicBlock]*mixedBlock, []llvm.
 		}
 	}
 	return blocks, returns
+}
+
+// A -> B: store &n -> park
+// B needs a frame at the store. Only the park can suspend A.
+func needInits(fn llvm.Value) func(llvm.Value) bool {
+	stores := stackAddressStores(fn)
+	return func(inst llvm.Value) bool {
+		return isBodyOperation(inst) || stores[inst]
+	}
 }
 
 // entry: %n = alloca → B: store ptr %n, ptr %slot → park
