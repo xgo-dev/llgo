@@ -272,7 +272,9 @@ func rewriteEmbeddedPCLNIR(path string, data pclnmap.Data) error {
 	}
 	defer mod.Dispose()
 	layout := mod.NamedGlobal(funcInfoLayoutSymbol)
-	recordData, offsetType, layoutFlags := encodeEmbeddedFuncInfo(lc, data.Table, !layout.IsNil())
+	recordData, layoutFlags := encodeEmbeddedFuncInfo(lc, data.Table, !layout.IsNil())
+	stringsBytes, stringOffsets, offsetType, stringLayoutFlags := encodeEmbeddedFuncInfoStrings(lc, data.Table, !layout.IsNil())
+	layoutFlags |= stringLayoutFlags
 	prebuiltOnly := false
 	if !layout.IsNil() {
 		if init := layout.Initializer(); !init.IsNil() && !init.IsAConstantInt().IsNil() {
@@ -323,13 +325,13 @@ func rewriteEmbeddedPCLNIR(path string, data pclnmap.Data) error {
 			return
 		}},
 		{funcInfoStringsDataSymbol, llvm.Type{}, func(t llvm.Type) (v []llvm.Value) {
-			for _, b := range data.Table.Strings {
+			for _, b := range stringsBytes {
 				v = append(v, llvm.ConstInt(t, uint64(b), false))
 			}
 			return
 		}},
 		{funcInfoStringOffsetsDataSymbol, offsetType, func(t llvm.Type) (v []llvm.Value) {
-			for _, b := range data.Table.StringOffsets {
+			for _, b := range stringOffsets {
 				v = append(v, llvm.ConstInt(t, uint64(b), false))
 			}
 			return

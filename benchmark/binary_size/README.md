@@ -37,7 +37,8 @@ entry object's metadata and relinks, then verifies the live set against the
 original catalog. This reclaims the bytes reserved for dead entries and adds
 one link when pruning is needed. Size builds can also use the compact runtime
 funcinfo layout, which packs record fields, deduplicates file and name pairs,
-and uses 16-bit symbol indexes when they fit. Builds without entry sites,
+front-codes the string table in 16-entry blocks, and uses 16-bit symbol indexes
+when they fit. Builds without entry sites,
 library modes and named targets retain their existing policy.
 
 This initial matrix applies to native Darwin/Linux executable builds;

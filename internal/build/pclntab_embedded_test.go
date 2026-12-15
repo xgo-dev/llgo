@@ -2,16 +2,20 @@ package build
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 
 	buildfuncinfo "github.com/xgo-dev/llgo/internal/build/funcinfo"
 	"github.com/xgo-dev/llgo/internal/crosscompile"
 	"github.com/xgo-dev/llgo/internal/lto"
+	"github.com/xgo-dev/llgo/internal/optlevel"
 	"github.com/xgo-dev/llgo/internal/pclnmap"
 	"github.com/xgo-dev/llgo/internal/pclnpost"
 	llssa "github.com/xgo-dev/llgo/ssa"
@@ -291,23 +295,20 @@ func TestEmbeddedFuncInfoTypes(t *testing.T) {
 		name    string
 		compact bool
 		ids     int
-		bytes   int
 		want    uint8
 	}{
-		{"wide profile", false, 1, 1, 0},
-		{"compact at limit", true, 1 << 16, 1 << 16, funcInfoShortIDs | funcInfoShortOffsets},
-		{"large string table", true, 1, 1<<16 + 1, funcInfoShortIDs},
-		{"many string IDs", true, 1<<16 + 1, 1, funcInfoShortOffsets},
+		{"wide profile", false, 1, 0},
+		{"compact at limit", true, 1 << 16, funcInfoShortIDs},
+		{"many string IDs", true, 1<<16 + 1, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			table := buildfuncinfo.Table{StringOffsets: make([]uint32, tc.ids), Strings: make([]byte, tc.bytes)}
-			record, offsets, layout := embeddedFuncInfoTypes(ctx, table, tc.compact)
+			table := buildfuncinfo.Table{StringOffsets: make([]uint32, tc.ids)}
+			record, layout := embeddedFuncInfoTypes(ctx, table, tc.compact)
 			if layout != tc.want {
 				t.Fatalf("layout = %d, want %d", layout, tc.want)
 			}
 			fields := record.StructElementTypes()
-			if fields[6] != ctx.Int32Type() || (fields[0] == ctx.Int16Type()) != (layout&funcInfoShortIDs != 0) ||
-				(offsets == ctx.Int16Type()) != (layout&funcInfoShortOffsets != 0) {
+			if fields[6] != ctx.Int32Type() || (fields[0] == ctx.Int16Type()) != (layout&funcInfoShortIDs != 0) {
 				t.Fatalf("wrong field widths for layout %d", layout)
 			}
 		})
@@ -323,7 +324,7 @@ func TestEncodePackedFuncInfo(t *testing.T) {
 		StringOffsets: make([]uint32, 5),
 	}
 	table.Records[1].NameName = 0 // a display-name override
-	packed, _, layout := encodeEmbeddedFuncInfo(ctx, table, true)
+	packed, layout := encodeEmbeddedFuncInfo(ctx, table, true)
 	if layout&funcInfoPackedRecords == 0 {
 		t.Fatal("repeated file paths did not use the packed layout")
 	}
@@ -339,7 +340,7 @@ func TestEncodePackedFuncInfo(t *testing.T) {
 		}
 	}
 	table.Records[0].Line = 1 << 15
-	if _, _, layout := encodeEmbeddedFuncInfo(ctx, table, true); layout&funcInfoPackedRecords != 0 {
+	if _, layout := encodeEmbeddedFuncInfo(ctx, table, true); layout&funcInfoPackedRecords != 0 {
 		t.Fatal("packed layout accepted a source line that would truncate")
 	}
 }
@@ -360,12 +361,169 @@ func TestRewriteEmbeddedPCLNIRCompactsFinalWidths(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	out := string(raw)
+	m := regexp.MustCompile(`@__llgo_funcinfo_layout = hidden constant i8 (\d+)`).FindStringSubmatch(out)
+	if m == nil {
+		t.Fatalf("pruned pclntab is missing @__llgo_funcinfo_layout:\n%s", out)
+	}
+	gotFlags, err := strconv.ParseUint(m[1], 10, 8)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantMask := uint64(funcInfoShortIDs | funcInfoShortOffsets | funcInfoFrontCodedStrings)
+	if gotFlags&wantMask != wantMask {
+		t.Fatalf("layout flags = %#x, want bits %#x set", gotFlags, wantMask)
+	}
+	strCount := len(data.Table.StringOffsets)
+	wantBlocks := (strCount + buildfuncinfo.FrontCodeBlockSize - 1) / buildfuncinfo.FrontCodeBlockSize
 	for _, want := range []string{
-		"@__llgo_funcinfo_layout = hidden constant i8 3",
 		"{ i16, i16, i16, i16, i16, i16, i32 }",
+		fmt.Sprintf("@__llgo_funcinfo_string_count = global i64 %d", strCount),
+		fmt.Sprintf(`@"__llgo_funcinfo_string_offsets$data" = private unnamed_addr constant [%d x i16]`, wantBlocks),
 	} {
-		if !strings.Contains(string(raw), want) {
-			t.Fatalf("pruned pclntab is missing %s", want)
+		if !strings.Contains(out, want) {
+			t.Fatalf("pruned pclntab is missing %q:\n%s", want, out)
 		}
+	}
+}
+
+func TestEncodeEmbeddedFuncInfoStringsFrontCoding(t *testing.T) {
+	ctx := llvm.NewContext()
+	defer ctx.Dispose()
+	var records []buildfuncinfo.Record
+	for i := 0; i < 32; i++ {
+		records = append(records, buildfuncinfo.Record{
+			Symbol: fmt.Sprintf("github.com/xgo-dev/llgo/pkg/subpkg.(*Widget).Handle%02d", i),
+			Name:   fmt.Sprintf("github.com/xgo-dev/llgo/pkg/subpkg.(*Widget).Handle%02d", i),
+			File:   fmt.Sprintf("/repo/pkg/subpkg/widget_%02d.go", i%4),
+			Line:   uint32(i + 1),
+		})
+	}
+	table, err := buildfuncinfo.Encode(records)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fcBytes, blockOffs, offType, layout := encodeEmbeddedFuncInfoStrings(ctx, table, true)
+	if layout&funcInfoFrontCodedStrings == 0 {
+		t.Fatalf("expected front-coded strings to be selected, layout=%#x", layout)
+	}
+	if layout&funcInfoShortOffsets == 0 || offType != ctx.Int16Type() {
+		t.Fatalf("expected short offsets for compact front-coded table, layout=%#x", layout)
+	}
+	if len(blockOffs) != (len(table.StringOffsets)+buildfuncinfo.FrontCodeBlockSize-1)/buildfuncinfo.FrontCodeBlockSize {
+		t.Fatalf("unexpected block offset count: %d", len(blockOffs))
+	}
+	for id := uint32(0); id < uint32(len(table.StringOffsets)); id++ {
+		if got, want := buildfuncinfo.DecodeFrontCodedString(fcBytes, blockOffs, uint32(len(table.StringOffsets)), id), table.String(id); got != want {
+			t.Fatalf("id %d: got %q, want %q", id, got, want)
+		}
+	}
+	rawBytes, rawOffs, wideOffType, wideLayout := encodeEmbeddedFuncInfoStrings(ctx, table, false)
+	if wideLayout != 0 || wideOffType != ctx.Int32Type() || len(rawBytes) != len(table.Strings) || len(rawOffs) != len(table.StringOffsets) {
+		t.Fatalf("wide mode unexpectedly altered string table: layout=%#x", wideLayout)
+	}
+	// Table where front-coding overhead exceeds raw NUL-terminated bytes must fall back to raw.
+	tiny := buildfuncinfo.Table{
+		Strings:       []byte{0},
+		StringOffsets: []uint32{0},
+	}
+	tinyBytes, tinyOffs, tinyOffType, tinyLayout := encodeEmbeddedFuncInfoStrings(ctx, tiny, true)
+	if tinyLayout&funcInfoFrontCodedStrings != 0 || tinyLayout&funcInfoShortOffsets == 0 || tinyOffType != ctx.Int16Type() {
+		t.Fatalf("tiny table did not fall back to short-offset raw strings: layout=%#x", tinyLayout)
+	}
+	if len(tinyBytes) != len(tiny.Strings) || len(tinyOffs) != len(tiny.StringOffsets) {
+		t.Fatalf("tiny fallback changed payload/offsets: got %d/%d, want %d/%d", len(tinyBytes), len(tinyOffs), len(tiny.Strings), len(tiny.StringOffsets))
+	}
+	// Large table (> 64 KiB payload) falls back to 32-bit offsets.
+	bigStr := make([]byte, 1<<16+3)
+	for i := 1; i < len(bigStr)-1; i++ {
+		bigStr[i] = 'a'
+	}
+	bigTable := buildfuncinfo.Table{
+		Strings:       bigStr,
+		StringOffsets: []uint32{0, 1},
+	}
+	_, _, bigOffType, bigLayout := encodeEmbeddedFuncInfoStrings(ctx, bigTable, true)
+	if bigLayout&funcInfoShortOffsets != 0 || bigOffType != ctx.Int32Type() {
+		t.Fatalf("oversized string table unexpectedly chose short offsets: layout=%#x", bigLayout)
+	}
+}
+
+func TestCompactEmbeddedPCLNFrontCodedRuntimeSymbolization(t *testing.T) {
+	if (runtime.GOOS != "darwin" && runtime.GOOS != "linux") || (runtime.GOARCH != "amd64" && runtime.GOARCH != "arm64") {
+		t.Skip("hosted compact PCLN profile applies to native linux/darwin amd64/arm64")
+	}
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "go.mod"), []byte("module pclnfrontcode\n\ngo 1.24\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	const src = `package main
+
+import (
+	"fmt"
+	"runtime"
+	"strings"
+)
+
+//go:noinline
+func alphaTargetFrame() (string, string, int) {
+	pc, file, line, ok := runtime.Caller(0)
+	if !ok {
+		panic("Caller failed")
+	}
+	fn := runtime.FuncForPC(pc)
+	if fn == nil {
+		panic("FuncForPC nil")
+	}
+	var pcs [8]uintptr
+	n := runtime.Callers(1, pcs[:])
+	frames := runtime.CallersFrames(pcs[:n])
+	fr, _ := frames.Next()
+	if fr.Function != fn.Name() {
+		panic("CallersFrames mismatch: " + fr.Function + " != " + fn.Name())
+	}
+	return fn.Name(), file, line
+}
+
+//go:noinline
+func betaCallerFrame() (string, string, int) { return alphaTargetFrame() }
+
+func main() {
+	name, file, line := betaCallerFrame()
+	if name != "main.alphaTargetFrame" {
+		panic("unexpected name: " + name)
+	}
+	if !strings.HasSuffix(file, "main.go") || line <= 0 {
+		panic(fmt.Sprintf("unexpected loc: %s:%d", file, line))
+	}
+	fmt.Println("FRONT_CODE_OK", name)
+}
+`
+	if err := os.WriteFile(filepath.Join(dir, "main.go"), []byte(src), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	outPath := filepath.Join(dir, "pclnfrontcode")
+	conf := NewDefaultConf(ModeBuild)
+	conf.OptLevel = optlevel.Oz
+	conf.LTO = lto.Full
+	conf.PCLNMode = PCLNEmbedded
+	conf.DebugArtifactMode = DebugArtifactNone
+	conf.OutFile = outPath
+	if !hostedCompactPCLNProfile(conf) {
+		t.Fatal("test config did not activate hostedCompactPCLNProfile")
+	}
+	prevDir, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chdir(dir); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = os.Chdir(prevDir) }()
+	if _, err := Do([]string{"."}, conf); err != nil {
+		t.Fatalf("build compact PCLN executable: %v", err)
+	}
+	if got := strings.TrimSpace(runBinary(t, outPath)); got != "FRONT_CODE_OK main.alphaTargetFrame" {
+		t.Fatalf("runtime symbolization output = %q", got)
 	}
 }
