@@ -587,7 +587,9 @@ static uint32_t psram_detect_size_mb(void) {
 }
 
 static int psram_bringup(void) {
+    psram_log("[psram] stage: enter\n");
     modem_domain_on();
+    psram_log("[psram] stage: modem_domain_on done\n");
     if (!mpll_start_400()) {
         return 0;
     }
