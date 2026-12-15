@@ -195,6 +195,14 @@ func (b Builder) itabFunEntry(concrete types.Type, m *types.Selection, ifn, tfn 
 		// class can mismatch between call site and entry.
 		return tfn
 	}
+	if HasNameValist(m.Type().(*types.Signature)) {
+		// A C-variadic method's valist slot is not a forwardable value: the
+		// boxed-receiver $dfn cannot re-emit it (newFunc drops it from the
+		// logical parameter list). Keep the pointer-receiver entry, whose
+		// shape the boxed data word satisfies; whether that forwarding is
+		// supported at all is the cvariadic wrapper validation's verdict.
+		return ifn
+	}
 	// Boxed concrete values: MakeInterface always allocates the box, so a
 	// dedicated entry may load through the data word without a nil check and
 	// keep its hot path a tail call.
