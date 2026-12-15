@@ -4,7 +4,9 @@
 # ESP32-C3 variant: .eh_frame is discarded (baremetal builds stub out every
 # unwinding consumer, so the unwind tables would only waste ~63 KiB of SRAM)
 # and the stack sits ahead of the writable data, keeping the whole footprint
-# inside the 512 KiB DIRAM (esp32s31.memory.ld).
+# inside whichever DIRAM window the target's memory script selects
+# (targets/esp32s31-sram.memory.ld whole-DIRAM, or the blob-reserve-pinned
+# targets/esp32s31.memory.ld).
 
 _heapEnd = ORIGIN(dram_seg) + LENGTH(dram_seg);
 

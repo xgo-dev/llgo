@@ -1,9 +1,10 @@
 {
-	"inherits": [
-		"esp32s31-f-basic"
-	],
-	"extra-files": [
-		"targets/device/esp/esp32s31.c",
-		"targets/device/esp/esp32s31-f.c"
-	]
+ "inherits": [
+  "esp32s31-f-basic"
+ ],
+ "extra-files": [
+  "targets/device/esp/esp32s31.c",
+  "targets/device/esp/esp32s31-f.c"
+ ],
+ "linkerscript": "targets/esp32s31.memory.ld"
 }
