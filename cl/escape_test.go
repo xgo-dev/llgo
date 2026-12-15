@@ -76,6 +76,109 @@ func called(x int) {callback(func(){sink=unsafe.Pointer(&x)})}
 	}
 }
 
+func TestSIMDArrayEscape(t *testing.T) {
+	_, bridge := buildCallerFrameSSAProgram(t, "simd/archsimd", `package archsimd
+type v128 struct { _ [0]func() }
+type Float32x4 struct { tag v128; vals [4]float32 }
+//go:noescape
+func LoadFloat32x4Array(s *[4]float32) Float32x4
+//go:noescape
+func (x Float32x4) StoreArray(s *[4]float32)
+func (x Float32x4) Store(s []float32) { x.StoreArray((*[4]float32)(s)) }
+type Int32x4 struct { tag v128; vals [4]int32 }
+func (x Int32x4) StoreArray(s *[4]int32)
+`, "simd/internal/bridge", `package bridge
+import "simd/archsimd"
+type Float32x4 archsimd.Float32x4
+func (x Float32x4) Store(s []float32) { archsimd.Float32x4(x).Store(s) }
+func Local(x Float32x4, n int) float32 {
+	s := make([]float32, n)
+	x.Store(s)
+	return s[0]
+}
+func Load(n int) archsimd.Float32x4 {
+	s := make([]float32, n)
+	return archsimd.LoadFloat32x4Array((*[4]float32)(s))
+}
+func Returned(x Float32x4, n int) []float32 {
+	s := make([]float32, n)
+	x.Store(s)
+	return s
+}
+func Unannotated(x archsimd.Int32x4, n int) {
+	s := make([]int32, n)
+	x.StoreArray((*[4]int32)(s))
+}
+`)
+	store := bridge.Prog.LookupMethod(bridge.Type("Float32x4").Type(), bridge.Pkg, "Store")
+	for _, target := range []llssa.Target{
+		{GOOS: "linux", GOARCH: "amd64"},
+		{GOOS: "darwin", GOARCH: "arm64"},
+		{GOOS: "wasip1", GOARCH: "wasm"},
+	} {
+		t.Run(target.GOARCH, func(t *testing.T) {
+			prog := newLLSSAProgForTarget(t, &target)
+			defer prog.Dispose()
+			facts := PrepareEscapeAnalysis(prog, bridge.Prog, nil)
+			if summary, ok := facts.Summary(store); !ok || len(summary.Parameters) != 2 || summary.Parameters[1].Mutator != 1 {
+				t.Errorf("Store lost its destination write: %+v", summary)
+			}
+			for name, heap := range map[string]bool{"Local": false, "Load": false, "Returned": true, "Unannotated": true} {
+				site := findFirstInstr[*ssa.MakeSlice](t, bridge.Func(name))
+				if d, ok := facts.LookupDecision(site); !ok || d.Heap != heap {
+					t.Errorf("%s: got %+v, want heap=%v", name, d, heap)
+				}
+			}
+		})
+	}
+}
+
+func TestSIMDSliceStackCapacity(t *testing.T) {
+	_, bridge := buildCallerFrameSSAProgram(t, "simd/archsimd", `package archsimd
+type v512 struct { _ [0]func() }
+type Float32x16 struct { tag v512; vals [16]float32 }
+func (Float32x16) Len() int { return 16 }
+//go:noescape
+func (x Float32x16) StoreArray(s *[16]float32)
+func (x Float32x16) Store(s []float32) { x.StoreArray((*[16]float32)(s)) }
+`, "simd/internal/bridge", `package bridge
+import "simd/archsimd"
+type Float32x16 archsimd.Float32x16
+func (x Float32x16) Len() int { return archsimd.Float32x16(x).Len() }
+func Wide(x Float32x16) float32 {
+	s := make([]float32, x.Len())
+	archsimd.Float32x16(x).Store(s)
+	return s[0]
+}
+func Direct(x archsimd.Float32x16, n int) int { return len(make([]float32, n, x.Len())) }
+func Mismatch(x Float32x16) int { return len(make([]float64, x.Len())) }
+func reserve(p *[65500]byte) byte { return p[0] }
+func Budget(x Float32x16) int {
+	a := new([65500]byte)
+	n := reserve(a)
+	return len(make([]float32, x.Len())) + int(n)
+}
+func Escape(x Float32x16) []float32 { return make([]float32, x.Len()) }
+`)
+	prog := newLLSSAProgForTarget(t, &llssa.Target{GOOS: "linux", GOARCH: "amd64"})
+	defer prog.Dispose()
+	opts := Options{EscapeAnalysis: PrepareEscapeAnalysis(prog, bridge.Prog, nil)}
+	pkg, _, err := NewPackageExWithEmbedMetaOptions(prog, nil, nil, nil, bridge, nil, nil, false, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pkg.Module().Dispose()
+	for name, want := range map[string]string{
+		"Wide": "alloca [16 x float]", "Direct": "alloca [16 x float]", "Mismatch": "alloca [4 x double]",
+		"Budget": `runtime.MakeSlice"(`, "Escape": `runtime.MakeSlice"(`,
+	} {
+		body := mustNamedFunction(t, pkg.Module(), "simd/internal/bridge."+name).String()
+		if !strings.Contains(body, want) {
+			t.Errorf("%s missing %q:\n%s", name, want, body)
+		}
+	}
+}
+
 func TestMissingEscapeFactsAreConservative(t *testing.T) {
 	var result *goescape.Result
 	if decision := result.Decision(&ssa.Alloc{}); !decision.Heap || decision.Reason == "" {
