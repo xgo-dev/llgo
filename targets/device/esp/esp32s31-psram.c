@@ -313,12 +313,39 @@ static void modem_domain_on(void) {
 
 /* ------------------------------------------------------- analog I2C (MPLL) */
 
+/* Analog-domain I2C reset release (PMU_ANA_PERI_PWR_CTRL_REG): on a true
+ * cold boot the peri-I2C block sits in reset, every BUSY bit reads stuck,
+ * and the unguarded polls below hang the hart until the WDT fires. This is
+ * the same release the BT phy_enable path runs before its own regi2c
+ * traffic; the PSRAM/MPLL bring-up needs it equally. */
+static void regi2c_release_rstb(void) {
+    volatile uint32_t *ana = (volatile uint32_t *)(uintptr_t)(PMU_BASE + 0x208u);
+    *ana &= ~(1u << 31); /* RSTB_PERIF_I2C: release reset */
+    delay_us(2);
+    *ana |= (1u << 30);
+    *ana |= (1u << 31);
+    delay_us(2);
+}
+
+/* Bounded wait: cold silicon can leave BUSY set for a while, and a dead
+ * analog domain would spin forever. Returns 0 on timeout. */
+static int regi2c_wait_idle(volatile uint32_t *ctrl) {
+    uint32_t guard = 100000;
+    while (*ctrl & REGI2C_RTC_BUSY) {
+        if (--guard == 0) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
 static void regi2c_enable_block(void) {
     /* esp-hal regi2c_enable_block: disconnect every other slave of the
      * shared ana_conf1 bus and keep the MPLL one connected. ana_conf2
      * reports which physical master (I2C0/I2C1) owns the block after the
      * switch; both masters share the same control-register shape, and the
      * esp-hal reference simply uses master 0's control register. */
+    regi2c_release_rstb();
     uint32_t conf2 = REG32(I2C_ANA_MST_ANA_CONF2);
     uint32_t master = (conf2 & (REGI2C_MPLL_MASK << 4)) ? 0u : 1u;
     REG32(I2C_ANA_MST_ANA_CONF1) = (~(REGI2C_MPLL_MASK << 2)) & 0x00ffffffu;
@@ -328,10 +355,12 @@ static void regi2c_enable_block(void) {
 static uint8_t regi2c_read(uint8_t reg_add) {
     regi2c_enable_block();
     volatile uint32_t *ctrl = (volatile uint32_t *)I2C_ANA_MST_I2C0_CTRL;
-    while (*ctrl & REGI2C_RTC_BUSY) {
+    if (!regi2c_wait_idle(ctrl)) {
+        return 0;
     }
     *ctrl = ((uint32_t)REGI2C_MPLL_SLAVE) | ((uint32_t)reg_add << REGI2C_RTC_ADDR_S);
-    while (*ctrl & REGI2C_RTC_BUSY) {
+    if (!regi2c_wait_idle(ctrl)) {
+        return 0;
     }
     return (*ctrl >> REGI2C_RTC_DATA_S) & 0xff;
 }
@@ -339,11 +368,13 @@ static uint8_t regi2c_read(uint8_t reg_add) {
 static void regi2c_write(uint8_t reg_add, uint8_t data) {
     regi2c_enable_block();
     volatile uint32_t *ctrl = (volatile uint32_t *)I2C_ANA_MST_I2C0_CTRL;
-    while (*ctrl & REGI2C_RTC_BUSY) {
+    if (!regi2c_wait_idle(ctrl)) {
+        return;
     }
     *ctrl = ((uint32_t)REGI2C_MPLL_SLAVE) | ((uint32_t)reg_add << REGI2C_RTC_ADDR_S) |
             REGI2C_RTC_WR_CNTL | ((uint32_t)data << REGI2C_RTC_DATA_S);
-    while (*ctrl & REGI2C_RTC_BUSY) {
+    if (!regi2c_wait_idle(ctrl)) {
+        return;
     }
 }
 

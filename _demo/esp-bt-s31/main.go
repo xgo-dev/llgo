@@ -31,6 +31,15 @@ func main() {
 	}
 	println("B2 PASS ble.Init backend=", ble.Backend(), "ready=", ble.Ready())
 
+	// Radio-TX discriminator: BLE advertising exercises the same radio
+	// silicon as classic inquiry responses. If the pi4 lescan sees this,
+	// the radio is alive and the classic-only path is the problem.
+	if _, err := ble.StartAdvertising(ble.AdvParams{Name: "llgo-ble-probe"}); err != nil {
+		println("B2 FAIL adv:", err.Error())
+	} else {
+		println("B2 adv started")
+	}
+
 	// Gate B3: Classic GAP device name + discoverable + SPP server listen (SCN 1)
 	if err := bt.SetName("llgo-classic"); err != nil {
 		println("B3 FAIL SetName:", err.Error())
