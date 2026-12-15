@@ -485,16 +485,12 @@ func llgoCurrentTask() unsafe.Pointer {
 
 func goready(gp *g) {
 	if gp == nil {
-		// BISECT: drop instead of abort - observe the offending wake path
-		// live. A dropped wake parks the target forever (bounded leak).
-		print("[goready: nil-drop]\n")
+		// A bogus wake source (e.g. a freed timer) can hand us a nil G.
+		// Drop the wake: parking that G forever is a bounded leak, while
+		// aborting takes down the whole board from interrupt context.
 		return
 	}
-	if gp.atomicstatus != _Gwaiting {
-		print("[goready: badstatus-drop]\n")
-		return
-	}
-	gp.atomicstatus = _Grunnable
+	casgstatus(gp, _Gwaiting, _Grunnable)
 	if !baremetalSched.runq.Push(gp) {
 		fatal("runtime: readied goroutine is already in baremetal run queue")
 	}
