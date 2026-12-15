@@ -1,4 +1,4 @@
-//go:build llgo && baremetal && tinygo.riscv32 && !nogc && esp32s31
+//go:build llgo && baremetal && tinygo.riscv32 && !nogc && esp32s31.flash
 
 package runtime
 
@@ -8,8 +8,11 @@ import (
 	c "github.com/xgo-dev/llgo/runtime/internal/clite"
 )
 
-// A fiber stack pool for the ESP32-S31 bare-metal target, carved from a
-// static .bss array. Without a pool every goroutine stack allocates from the
+// A fiber stack pool for the ESP32-S31 flash (XIP) targets, carved from a
+// static .bss array. The esp32s31.flash gate keeps it out of the SRAM-layout
+// targets (esp32s31-basic, esp32s31, esp32s31-f): their 512 KiB DRAM window
+// has no room for the pool, and their fibers allocate from the collector
+// heap as they always did. Without a pool every goroutine stack allocates from the
 // collector heap (allocFiberStack's fallback); the Bluedroid radio stacks run
 // a dozen-plus concurrent goroutines (BTC/BTU/controller/HCI tasks, OSI timer
 // and work threads, scheduler helpers, the app), and that stack wave plus the
