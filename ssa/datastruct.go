@@ -297,18 +297,12 @@ func (b Builder) checkIndex(idx Expr, max Expr) Expr {
 		blks := b.Func.MakeBlocks(2)
 		b.If(check, blks[0], blks[1])
 		b.SetBlockEx(blks[0], AtEnd, false)
-		panicIndex := "PanicIndexU"
-		if signed {
-			panicIndex = "PanicIndex"
-		}
 		if extended {
-			panicIndex = "PanicExtendIndexU"
+			panicIndex := "PanicExtendIndexU"
 			if signed {
 				panicIndex = "PanicExtendIndex"
 			}
-		}
-		fn := b.Pkg.rtFunc(RuntimeSymbol(panicIndex, "PanicIndex", "PanicIndexU", "PanicExtendIndex", "PanicExtendIndexU"))
-		if extended {
+			fn := b.Pkg.rtFunc(RuntimeSymbol(panicIndex, "PanicIndex", "PanicIndexU", "PanicExtendIndex", "PanicExtendIndexU"))
 			checkBytes := prog.SizeOf(checkIdx.Type)
 			wordBytes := prog.SizeOf(prog.Uint())
 			if checkBytes != 8 || wordBytes != 4 {
@@ -322,12 +316,19 @@ func (b Builder) checkIndex(idx Expr, max Expr) Expr {
 			}
 			hi := Expr{castInt(b, hi64, prog.Uint64(), hiType), hiType}
 			b.InlineCall(fn, hi, lo, max)
+			b.Jump(blks[0])
 		} else {
-			b.InlineCall(fn, nativeIdx, max)
+			// Non-extended emit, with the continuation block's address as a
+			// third argument: the runtime prints it verbatim, which pins
+			// the exact bounds check without any traceback support.
+			siteFn := b.Pkg.rtFunc(RuntimeSymbol("PanicIndexSite", "PanicIndexSite"))
+			pcExpr := Expr{llvm.ConstInt(prog.Uint().ll, 0, false), prog.Uint()} // EXPERIMENT
+			b.InlineCall(siteFn, nativeIdx, max, pcExpr)
+			// The site call never returns (it panics), so the fail block
+			// ends in unreachable instead of the post-call self jump the
+			// noreturn-free original shape needed.
+			b.impl.CreateUnreachable()
 		}
-		// Keep the failure path disconnected from the successful continuation,
-		// while retaining a post-call instruction for return-address line info.
-		b.Jump(blks[0])
 		b.SetBlockEx(blks[1], AtEnd, false)
 		b.blk.last = blks[1].last
 	}

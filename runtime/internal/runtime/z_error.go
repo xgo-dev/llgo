@@ -74,6 +74,18 @@ func PanicIndexU(x uint, y int) {
 	panic(boundsError{x: int64(x), signed: false, y: y, code: boundsIndex})
 }
 
+// BoundsSitePC holds the fail block's address of the last bounds check that
+// went through PanicIndexSite. Console writes from the crashing fiber are
+// unreliable, so the value is read out via JTAG instead of printed.
+var BoundsSitePC uintptr
+
+// PanicIndexSite is the bounds-fail entry the compiler emits for 32-bit
+// targets: same payload as PanicIndex plus the fail block's own address.
+func PanicIndexSite(x int, y int, pc uintptr) {
+	BoundsSitePC = pc
+	panic(boundsError{x: int64(x), signed: true, y: y, code: boundsIndex})
+}
+
 func AssertDivideByZero(b bool) {
 	if b {
 		panic(errorString("integer divide by zero"))

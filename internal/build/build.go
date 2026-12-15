@@ -4242,6 +4242,9 @@ func optimizeLLVMModule(ctx *context, pkgPath string, mod gllvm.Module) error {
 	pbo := gllvm.NewPassBuilderOptions()
 	defer pbo.Dispose()
 	if err := gllvm.VerifyModule(mod, gllvm.ReturnStatusAction); err != nil {
+		if os.Getenv("LLGO_DUMP_BAD_IR") != "" {
+			_ = os.WriteFile("/tmp/llgo-bad-ir.ll", []byte(mod.String()), 0o644)
+		}
 		return fmt.Errorf("verify LLVM module for %v failed: %w", pkgPath, err)
 	}
 	if err := mod.RunPasses(llvmPassPipeline(ctx.buildConf.OptLevel, ctx.buildConf.ltoMode()), ctx.prog.TargetMachine(), pbo); err != nil {
