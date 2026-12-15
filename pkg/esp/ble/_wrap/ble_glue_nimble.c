@@ -106,6 +106,12 @@
 #error "glue/ble_glue_nimble.c is the NimBLE backend, but this build enables a different BT host stack (Bluedroid?). Sync glue/ble_glue_bluedroid.c into main/ instead."
 #elif defined(CONFIG_BT_ENABLED) && defined(CONFIG_BT_NIMBLE_ENABLED)
 
+/* Supplemental msys pool: 24 small mbufs is enough for one concurrent GATT
+ * client procedure (a 247-byte ATT exchange reassembles into at most two
+ * 128-byte blocks) plus host slack. */
+#define BW_SUPP_MBUF_COUNT 24
+#define BW_SUPP_MBUF_SIZE 128
+
 #include "nimble/nimble_port.h"
 #include "nimble/nimble_port_freertos.h"
 #include "nimble/nimble_npl.h"
@@ -115,6 +121,8 @@
 #include "host/ble_att.h"
 #include "host/ble_gatt.h"
 #include "host/util/util.h"
+#include "os/os_mbuf.h"
+#include "os/os_mempool.h"
 
 /* ble_hs_evq_get() returns the host's default event queue. NimBLE declares it
  * in its private ble_hs_priv.h, which a component cannot include; the symbol
@@ -1013,12 +1021,11 @@ static int bw_on_gap(struct ble_gap_event *ev, void *arg)
                 bw_ctrl_push(EV_CONNECT, op, 0, BLE_HS_ENOMEM);
             } else {
                 bw_ctrl_push(EV_CONNECT, op, id, 0);
-                /* Ask for the ATT MTU exchange right away: on the central side the
-                 * host does not do it by itself, and both the notification payload
-                 * size and the largest single read depend on the result. This runs
-                 * on the host task, which owns the procedure table, and the value
-                 * arrives as BLE_GAP_EVENT_MTU. */
-                ble_gattc_exchange_mtu(ev->connect.conn_handle, NULL, NULL);
+                /* No automatic ATT MTU exchange here: ble_gattc_exchange_mtu
+                 * claims one of the prebuilt host blob's GATT client procedure
+                 * slots and the small pool cannot fund another one, so every
+                 * later gattc operation would fail with BLE_HS_ENOMEM. The
+                 * default ATT MTU of 23 covers the interop reads and writes. */
             }
         } else if (op != 0) {
             bw_ctrl_push(EV_CONNECT, op, 0, ev->connect.status);
@@ -1572,6 +1579,31 @@ int32_t llgo_ble_init(void)
     e = nimble_port_init();
     if (e != ESP_OK) {
         return e;
+    }
+
+    /* The prebuilt host blob sizes its msys mbuf pools for IDF's wifi+BT
+     * memory budget and allocates their storage from the ESP heap, which a
+     * bare-metal llgo firmware cannot spare (~7 KiB free at glue init): the
+     * pools are born drained, os_msys_num_free() reads 0 right after sync,
+     * and every GATT client operation dies with BLE_HS_ENOMEM. GAP and the
+     * GATT server never touch msys, which is why scan and advertise still
+     * work. Register a supplemental pool from static storage: mbuf
+     * allocation walks every registered mbuf pool, so the host draws from
+     * this one whenever the blob's own are empty. */
+    {
+        static os_membuf_t s_msys_supp_mem[OS_MEMPOOL_BYTES(BW_SUPP_MBUF_COUNT, BW_SUPP_MBUF_SIZE)];
+        static struct os_mempool s_msys_supp_mempool;
+        static struct os_mbuf_pool s_msys_supp_mbufpool;
+        int rc = os_mempool_init(&s_msys_supp_mempool, BW_SUPP_MBUF_COUNT,
+                                 BW_SUPP_MBUF_SIZE, s_msys_supp_mem, "llgo_ms");
+        if (rc == 0) {
+            rc = os_mbuf_pool_init(&s_msys_supp_mbufpool, &s_msys_supp_mempool,
+                                   BW_SUPP_MBUF_SIZE, BW_SUPP_MBUF_COUNT);
+        }
+        if (rc == 0) {
+            rc = os_msys_register(&s_msys_supp_mbufpool);
+        }
+        printf("[c] supplemental msys rc=%d\n", rc);
     }
 
     ble_hs_cfg.sync_cb = bw_on_sync;
