@@ -170,6 +170,8 @@ volatile uint32_t llgo_osal_trap_ring[8];
  * writes are single-writer by construction; the boot probe prints the
  * top entries so the parked CPU's residency shows up without a JTAG. */
 volatile uint32_t llgo_osal_pc_hist[64];
+/* defined at file scope below; called from the dispatch ISR */
+void llgo_osal_isr_pc_report(uint32_t pc, uint32_t n);
 volatile uint32_t llgo_osal_pc_samples;
 volatile uint32_t llgo_osal_pc_max;
 volatile uint32_t llgo_osal_trap_ring_idx;
@@ -525,6 +527,8 @@ __attribute__((used)) void llgo_osal_nullcall_report(uintptr_t sp) {
     }
 }
 
+void llgo_osal_isr_pc_report(uint32_t pc, uint32_t n);
+
 __attribute__((used)) void llgo_osal_trap_dispatch(uint32_t mcause) {
     if ((int32_t)mcause >= 0) {
         /* Exception: chain to the boot trap handler (preserves the EBREAK
@@ -555,7 +559,14 @@ __attribute__((used)) void llgo_osal_trap_dispatch(uint32_t mcause) {
         if (c > llgo_osal_pc_max) {
             llgo_osal_pc_max = c;
         }
-        llgo_osal_pc_samples++;
+        uint32_t n = ++llgo_osal_pc_samples;
+        /* From the ISR itself: every ~256th interrupt prints the top
+         * bucket. If the parked CPU keeps servicing interrupts these
+         * lines stream out and name the residency; if they never come,
+         * the CPU parked with interrupts masked. */
+        if ((n & 0xFFu) == 0u) {
+            llgo_osal_isr_pc_report(spc, n);
+        }
     }
     llgo_osal_trap_ring[llgo_osal_trap_ring_idx & 7u] = mcause;
     llgo_osal_trap_ring_idx++;
@@ -864,6 +875,12 @@ void llgo_osal_intr_init(void) {
 void llgo_osal_mtvec_reinstall(void) {
     osal_mtvec_table_init(); /* slot contents are build-stable; re-arm cheap */
     osal_mtvec_pin();
+}
+
+/* ISR-side report: early writer only (trap-safe), one line, top bucket. */
+void llgo_osal_isr_pc_report(uint32_t pc, uint32_t n) {
+    extern int llgo_bt_ets_printf(const char *fmt, ...);
+    llgo_bt_ets_printf("isr-sample: pc=%x n=%u\n", pc, n);
 }
 
 /* ---- the OSI interrupt entries ---- */
