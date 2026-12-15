@@ -21,6 +21,6 @@ llgo build -target esp32s31-flash -goroutine-stack-size 6144 -obin -o app .
 | `_demo/esp-nvs-c3` | ESP32-C3 | Pure bare-metal ESP-IDF NVS v2 flash persistence across reset |
 | `_demo/esp-bt-s31` | ESP32-S31 | Shared Bluedroid BTDM Classic SPP + BLE dual-mode (`esp-emu` + `bumble_spp_peer.py`) |
 | `_demo/esp-baremetal-periph` | ESP32-S31 | Bare-metal MMIO peripheral probes (GPIO, I2C, UART, SPI, I2S, ADC, Temp, Touch) |
-| `_demo/sram-baseline` | ESP32-S31 | Bare-metal SRAM runtime & GC baseline probe |
+| `_demo/diagnostics/sram-baseline` | ESP32-S31 | Bare-metal SRAM runtime & GC baseline probe (bring-up diagnostics) |
 
 For demos that connect to a WiFi AP, copy `creds_local.go.example` to `creds_local.go` (gitignored) and set `wifiSSID` / `wifiPassword`.

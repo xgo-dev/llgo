@@ -60,7 +60,7 @@ The emulator wants a merged 4 MiB flash dump, which the SRAM-baseline demo's
 script produces from the linked ELF:
 
 ```
-python3 ../sram-baseline/build_flash.py app.elf flash.bin
+python3 ../diagnostics/sram-baseline/build_flash.py app.elf flash.bin
 while ! mkdir /tmp/esp-emu.lock; do sleep 5; done
 ~/.local/bin/esp-emu --chip esp32s31 --firmware flash.bin \
     --console usb-jtag --timeout 90s
