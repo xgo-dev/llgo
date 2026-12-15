@@ -29,7 +29,12 @@ linker.
 
 The plugin registers `llgo-lto-pre-globaldce` and also inserts that pass through
 LLVM's full LTO early extension point, so loading the plugin is enough for the
-pass to run before the normal full LTO optimization pipeline proceeds.
+pass to run before the normal full LTO optimization pipeline proceeds. It also
+registers `llgo-string-pool` by name and inserts it at LLVM's full LTO last
+extension point to merge duplicate and substring-contained read-only string
+globals into existing longer root atoms. Setting `LLGO_LTO_STRING_POOL=0`
+disables the automatic full LTO insertion (an explicit `-passes=llgo-string-pool`
+always runs).
 
 LLGo forwards the plugin path through lld's `--load-pass-plugin` option using
 Clang's `-Xlinker` forwarding, including paths containing spaces or commas.
