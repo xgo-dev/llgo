@@ -33,10 +33,10 @@ func TestBoundsCheckModesIR(t *testing.T) {
 	if !strings.Contains(unchecked, "AssertNilDeref") {
 		t.Error("unchecked *array slice lost its nil check")
 	}
-	panicPath := regexp.MustCompile(`(?m)^[ \t]+br i1 %[0-9]+, label %(_llgo_[0-9]+), label %_llgo_[0-9]+\n\n(_llgo_[0-9]+):.*\n[ \t]+call void @"[^"]*PanicIndex"\([^\n]*\)\n[ \t]+br label %(_llgo_[0-9]+)$`)
+	panicPath := regexp.MustCompile(`(?m)^[ \t]+br i1 %[0-9]+, label %(_llgo_[0-9]+), label %_llgo_[0-9]+\n\n(_llgo_[0-9]+):.*\n[ \t]+call void @"[^"]*PanicIndex(?:Site)?"\([^\n]*\)\n[ \t]+unreachable$`)
 	match := panicPath.FindStringSubmatch(checked)
-	if len(match) == 0 || match[1] != match[2] || match[2] != match[3] {
-		t.Error("checked IR does not isolate PanicIndex in a non-returning failure branch")
+	if len(match) == 0 || match[1] != match[2] {
+		t.Error("checked IR does not isolate PanicIndexSite in a non-returning failure branch")
 	}
 	if got := strings.Count(unchecked, "select i1"); got < 4 {
 		t.Errorf("unchecked IR contains %d select operations, want at least 4", got)
@@ -203,11 +203,10 @@ func TestSignedIndexUsesUnsignedCompare(t *testing.T) {
 	if got := strings.Count(ir, "icmp uge"); got != 3 {
 		t.Errorf("signed/unsigned index IR contains %d icmp uge, want 3:\n%s", got, ir)
 	}
-	if !strings.Contains(ir, "PanicIndex\"") {
-		t.Errorf("signed index IR does not call PanicIndex:\n%s", ir)
-	}
-	if !strings.Contains(ir, "PanicIndexU\"") {
-		t.Errorf("unsigned index IR does not call PanicIndexU:\n%s", ir)
+	// Both the signed and the unsigned site carry the fail block's address
+	// through PanicIndexSite (see checkIndex's non-extended emit).
+	if !strings.Contains(ir, "PanicIndexSite\"") {
+		t.Errorf("index IR does not call PanicIndexSite:\n%s", ir)
 	}
 }
 
