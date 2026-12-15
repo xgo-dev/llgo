@@ -1450,11 +1450,13 @@ void llgo_osal_phy_enable(void) {
      * no FORCE_ON bits anywhere - the BB manages its own gating through the
      * per-domain ICG maps (bt/fe=0x4, other modem domains=0x6) - so the
      * radio runs under the same clock discipline as the reference. The
-     * calibration window above needed the force-ons; runtime must not. */
-    OSAL_REG32(0x20109C00u + 0x08u) = 0x00000000u;  /* MODEM_SYSCON CLK_CONF_FORCE_ON: none */
-    OSAL_REG32(0x20109C00u + 0x0cu) = 0x64646400u;  /* MODEM_SYSCON CLK_CONF_POWER_ST: IDF ICG maps */
-    OSAL_REG32(0x2010F000u + 0x1cu) = 0x00000004u;  /* MODEM_LPCON CLK_CONF_FORCE_ON: I2C_MST only */
-    OSAL_REG32(0x2010F000u + 0x20u) = 0x66660000u;  /* MODEM_LPCON CLK_CONF_POWER_ST: IDF ICG maps */
+     * calibration window above needed the force-ons; runtime must not.
+     *
+     * COLD-BOOT EXPERIMENT: the cleanup is deferred until after the RF
+     * bring-up calls below. On a power-cycled board the FE/RF clocks come
+     * out of the calibration window gated by the IDF ICG maps, and the
+     * blob's RF bring-up hangs on its first FE register access (warm boots
+     * never show this - the analog state survives from previous enables). */
     phy_wifi_enable_set(1);
     extern void phy_param_track_tot(bool en_wifi, bool en_ble_154);
     phy_param_track_tot(true, false);
@@ -1465,6 +1467,11 @@ void llgo_osal_phy_enable(void) {
      * by ~23s) tracks a counter filling to 0x18, so this build runs with the
      * watchdog cleared until the page-scan path is proven. */
     set_bb_wdg(false, false, 0, 0, false, false, true);
+    /* Steady-state cleanup (see the deferred comment above). */
+    OSAL_REG32(0x20109C00u + 0x08u) = 0x00000000u;  /* MODEM_SYSCON CLK_CONF_FORCE_ON: none */
+    OSAL_REG32(0x20109C00u + 0x0cu) = 0x64646400u;  /* MODEM_SYSCON CLK_CONF_POWER_ST: IDF ICG maps */
+    OSAL_REG32(0x2010F000u + 0x1cu) = 0x00000004u;  /* MODEM_LPCON CLK_CONF_FORCE_ON: I2C_MST only */
+    OSAL_REG32(0x2010F000u + 0x20u) = 0x66660000u;  /* MODEM_LPCON CLK_CONF_POWER_ST: IDF ICG maps */
 }
 
 void llgo_osal_phy_disable(void) {
