@@ -256,6 +256,11 @@ typedef struct {
 #define ROM_SPI_SET_OP_MODE       ((void (*)(int32_t, uint32_t))0x2f800124u)
 #define ROM_SPI_CMD_CONFIG        ((void (*)(int32_t, rom_spi_cmd_t *))0x2f80011cu)
 #define ROM_CACHE_INVALIDATE_ADDR ((void (*)(uint32_t, uint32_t, uint32_t))0x2f8005e8u)
+/* Write-back + invalidate the whole DCACHE: on a true cold boot the
+ * mapping invalidate used to drop SRAM-window dirty lines the same way
+ * the flash-window invalidate did (bf8125924), faulting the first load
+ * from a line that never got re-filled with live data. */
+#define ROM_CACHE_WB_INV_ALL ((int (*)(uint32_t))0x2f800604u)
 
 #define ROM_SPI_NUM_PSRAM         3
 #define ROM_SPI_MODE_OPI_DTR      7
@@ -637,7 +642,7 @@ static int psram_bringup(void) {
         REG32(MSPI0_MMU_ITEM_INDEX) = page;
         REG32(MSPI0_MMU_ITEM_CONTENT) = page | MMU_ACCESS_PSRAM | MMU_PSRAM_VALID;
     }
-    ROM_CACHE_INVALIDATE_ADDR(1u << 4, PSRAM_VADDR_BASE, mb * 1024u * 1024u);
+    ROM_CACHE_WB_INV_ALL(1u << 4); /* DCACHE only: write back SRAM dirty lines, then invalidate */
 
     psram_log("[psram] mapped + cache invalidate ok\n");
     return 1;
