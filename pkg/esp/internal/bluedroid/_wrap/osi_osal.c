@@ -1378,6 +1378,13 @@ extern void phy_wakeup_init(void);
 
 static bool s_phy_calibrated;
 
+/* The calibration record stays allocated for the radio's whole lifetime:
+ * the PHY re-reads parts of it at runtime (coex events, RF off/on cycles).
+ * Returning it to the arena after register_chipv7_phy made every boot a
+ * coin flip on whether the freed bytes got reused before the blob touched
+ * them - the visible/invisible radio nondeterminism. */
+static bool s_cal_reserved;
+
 /* IDF's esp_phy_enable_wrapper (pinned esp32s31/esp_adapter.c) is
  *   esp_phy_enable(PHY_MODEM_WIFI);
  *   phy_wifi_enable_set(1);
@@ -1427,11 +1434,12 @@ void llgo_osal_phy_enable(void) {
          * persisted; every boot recalibrates. */
         esp_phy_calibration_data_t *cal = osal_arena_calloc(1, sizeof(esp_phy_calibration_data_t));
         if (cal != 0) {
+            /* Leaked deliberately: see the comment above. */
+            s_cal_reserved = true;
             llgo_osal_read_mac(cal->mac, 0);
             (void)register_chipv7_phy(&phy_init_data, cal, PHY_RF_CAL_FULL);
             extern void phy_version_print(void);
             phy_version_print();
-            osal_arena_free(cal);
         }
         s_phy_calibrated = true;
     } else {
