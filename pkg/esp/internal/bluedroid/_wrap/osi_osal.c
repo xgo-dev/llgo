@@ -1577,6 +1577,21 @@ void llgo_osal_phy_enable(void) {
      * by ~23s) tracks a counter filling to 0x18, so this build runs with the
      * watchdog cleared until the page-scan path is proven. */
     llgo_bt_ets_printf("bbw-pre\n");
+    /* Bus-alive probe: read one word from each modem register window
+     * BEFORE the blob's RF sequence runs. A read that never completes
+     * hangs right here (printed nothing) - that names the dead bus. */
+    {
+        volatile uint32_t *bb = (volatile uint32_t *)0x20102000u;
+        volatile uint32_t *fe = (volatile uint32_t *)0x20100000u;
+        volatile uint32_t *mac = (volatile uint32_t *)0x20104000u;
+        llgo_bt_ets_printf("bus-probe: fe\n");
+        uint32_t fe0 = fe[0];
+        llgo_bt_ets_printf("bus-probe: fe=%08x bb\n", fe0);
+        uint32_t bb0 = bb[0];
+        llgo_bt_ets_printf("bus-probe: bb=%08x mac\n", bb0);
+        uint32_t mac0 = mac[0];
+        llgo_bt_ets_printf("bus-probe: mac=%08x\n", mac0);
+    }
     /* BT BB register snapshot at the wedge neighborhood: the Saved-PC
      * evidence (bt_bb_v2_tx_set) touched 0x20102170/0x200c/0x20f0. */
     {
