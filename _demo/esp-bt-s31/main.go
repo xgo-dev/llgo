@@ -61,9 +61,13 @@ func main() {
 	// Soak: discoverable with the SPP server listening, one heartbeat line
 	// every 5 s for 10 minutes - the peer (pi4) watches presence and the
 	// serial log must stay panic-free for the whole window.
+	bt.PCSampleReport()
 	for i := 0; i < 24; i++ {
 		time.Sleep(5 * time.Second)
 		println("idle", i)
+		if i%2 == 1 {
+			bt.PCSampleReport()
+		}
 	}
 
 	// Gate B4: Accept peer connection (bt-spp-peer on the pi4), verify

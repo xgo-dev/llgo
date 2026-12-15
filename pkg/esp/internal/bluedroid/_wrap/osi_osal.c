@@ -1413,6 +1413,28 @@ void llgo_osal_phy_enable(void) {
             llgo_bt_ets_printf("wdt-snap: n=%x pc=%x line=%x\n", snap[0], snap[1], snap[2]);
             snap[0] = 0u;
         }
+        /* PC sampler report: the top-8 buckets of the previous run. */
+        {
+            extern volatile uint32_t llgo_osal_pc_hist[64];
+            extern volatile uint32_t llgo_osal_pc_samples;
+            extern volatile uint32_t llgo_osal_pc_max;
+            if (llgo_osal_pc_samples != 0u) {
+                llgo_bt_ets_printf("pc-samples: total=%u max=%u top:", llgo_osal_pc_samples, llgo_osal_pc_max);
+                for (int k = 0; k < 8; k++) {
+                    int best = -1;
+                    uint32_t bestv = 0;
+                    for (int b = 0; b < 64; b++) {
+                        if (llgo_osal_pc_hist[b] > bestv) { bestv = llgo_osal_pc_hist[b]; best = b; }
+                    }
+                    if (best < 0 || bestv == 0u) break;
+                    llgo_bt_ets_printf(" %x*%u", (unsigned)(best * 64), (unsigned)bestv);
+                    llgo_osal_pc_hist[best] = 0u;
+                }
+                llgo_bt_ets_printf("\n");
+                llgo_osal_pc_samples = 0u;
+                llgo_osal_pc_max = 0u;
+            }
+        }
         extern void llgo_osal_mtvec_pin_pub(void);
         llgo_osal_mtvec_pin_pub();
         /* Disable the HP watchdog for the RF bring-up window. The blob's
@@ -1446,7 +1468,11 @@ void llgo_osal_phy_enable(void) {
              * on a power cycle. Reset it to EMPTY so no ROM path can sit
              * in the RX pump while the RF enable runs. */
             volatile uint8_t *uartdev = (volatile uint8_t *)0x2f07f470u;
-            uartdev[0x18u] = 0u; /* RcvMsgBuffState: EMPTY */
+            uartdev[0x18u] = 0u; /* RcvMsgBuffState: EMPTY - clears BOTH
+                                  * usb branches: rcv_state==4 routes to
+                                  * usb_serial_otg_rx_one_char and ==5 to
+                                  * usb_serial_device_rx_one_char (the two
+                                  * Saved-PC evidence points) */
             volatile uint32_t *im = (volatile uint32_t *)0x20585000u;
             extern volatile uint32_t llgo_osal_trap_count;
             /* Unconditional routing: the BT MAC (125) and BT BB (126)
@@ -1551,6 +1577,13 @@ void llgo_osal_phy_enable(void) {
      * by ~23s) tracks a counter filling to 0x18, so this build runs with the
      * watchdog cleared until the page-scan path is proven. */
     llgo_bt_ets_printf("bbw-pre\n");
+    /* BT BB register snapshot at the wedge neighborhood: the Saved-PC
+     * evidence (bt_bb_v2_tx_set) touched 0x20102170/0x200c/0x20f0. */
+    {
+        volatile uint32_t *bb = (volatile uint32_t *)0x20102000u;
+        llgo_bt_ets_printf("bb-dbg: 0c=%08x 170=%08x f0=%08x\n",
+                           bb[0x0cu / 4u], bb[0x170u / 4u], bb[0xf0u / 4u]);
+    }
     set_bb_wdg(false, false, 0, 0, false, false, true);
     llgo_bt_ets_printf("bbw-post\n");
     /* Steady-state cleanup (see the deferred comment above). */

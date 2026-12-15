@@ -165,6 +165,13 @@ uint32_t llgo_osal_isr_yield_get(void) { return llgo_osal_yield_from_isr_count; 
 uint32_t llgo_osal_isr_pc_last_get(void) { return llgo_osal_isr_pc_n ? llgo_osal_isr_pc[(llgo_osal_isr_pc_n - 1) % 8] : 0; }
 volatile uint32_t llgo_osal_trap_last_cause;
 volatile uint32_t llgo_osal_trap_ring[8];
+/* Software PC sampler: every interrupt records the interrupted mepc
+ * into a coarse histogram (64 buckets, 64-byte pc granularity). ISR
+ * writes are single-writer by construction; the boot probe prints the
+ * top entries so the parked CPU's residency shows up without a JTAG. */
+volatile uint32_t llgo_osal_pc_hist[64];
+volatile uint32_t llgo_osal_pc_samples;
+volatile uint32_t llgo_osal_pc_max;
 volatile uint32_t llgo_osal_trap_ring_idx;
 
 /* Critical-section accounting (plain increments: readable from any context). */
@@ -540,6 +547,15 @@ __attribute__((used)) void llgo_osal_trap_dispatch(uint32_t mcause) {
             snap[1] = pc;
             snap[2] = line;
         }
+        /* the sampler: bucket the interrupted PC */
+        uint32_t spc;
+        __asm__ volatile ("csrr %0, mepc" : "=r"(spc));
+        uint32_t b = (spc >> 6) & 63u;
+        uint32_t c = ++llgo_osal_pc_hist[b];
+        if (c > llgo_osal_pc_max) {
+            llgo_osal_pc_max = c;
+        }
+        llgo_osal_pc_samples++;
     }
     llgo_osal_trap_ring[llgo_osal_trap_ring_idx & 7u] = mcause;
     llgo_osal_trap_ring_idx++;

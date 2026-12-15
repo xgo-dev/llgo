@@ -727,6 +727,13 @@ func SPPAccept(timeoutMs int32) (*SPPConn, error) {
 	return c, nil
 }
 
+// PCSampleReport prints the interrupt-time PC histogram top entries and
+// resets it - the wedge profiler's live readout (called from a heartbeat
+// loop it shows where the parked CPU actually sits).
+func PCSampleReport() {
+	pcSampleReport()
+}
+
 // SPPConnect opens an SPP client connection to the server at addr (6 raw
 // BD-address bytes, MSB first) on its RFCOMM channel scn. The profile must
 // already be up: call SPPListen once first (it drives the enhanced-init
