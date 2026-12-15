@@ -1439,6 +1439,14 @@ void llgo_osal_phy_enable(void) {
          * hypothesis: CPU0 parks in the blob RF sequence waiting for a
          * controller event that never crosses. */
         {
+            /* The ROM's uart_rx_readbuff (the wedge frame's ra) only
+             * serves USB-OTG console reads when UartDev.rcv_state
+             * (UartDev+0x18, the download-protocol state machine) equals
+             * RCV_ESC_CHAR(4) - a leftover from the ROM download monitor
+             * on a power cycle. Reset it to EMPTY so no ROM path can sit
+             * in the RX pump while the RF enable runs. */
+            volatile uint8_t *uartdev = (volatile uint8_t *)0x2f07f470u;
+            uartdev[0x18u] = 0u; /* RcvMsgBuffState: EMPTY */
             volatile uint32_t *im = (volatile uint32_t *)0x20585000u;
             extern volatile uint32_t llgo_osal_trap_count;
             /* Unconditional routing: the BT MAC (125) and BT BB (126)
