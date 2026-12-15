@@ -36,8 +36,9 @@ func genMixedPaths(fn llvm.Value, blocks map[llvm.BasicBlock]*mixedBlock) (llvm.
 		}
 	}
 
-	// H: x = tick() -> B: park -> use(x). Query H -> B while the
-	// definitions still dominate their uses, including a newly split prefix.
+	// H: %x = tick() -> B: park -> use(%x). After splitting, H -> B
+	// carries %x. Solve all sites on this CFG before cloning or redirecting.
+	live := analyzeLiveness(sites...)
 	type edgeKey struct{ from, to llvm.BasicBlock }
 	inputs := make(map[edgeKey][]llvm.Value)
 	for _, site := range sites {
@@ -48,7 +49,7 @@ func genMixedPaths(fn llvm.Value, blocks map[llvm.BasicBlock]*mixedBlock) (llvm.
 		for _, pred := range preds {
 			key := edgeKey{pred, site}
 			if _, seen := inputs[key]; !seen && blocks[pred].out&mixedFirst != 0 {
-				inputs[key] = liveOnEdge(pred, site)
+				inputs[key] = live.onEdge(pred, site)
 			}
 		}
 	}
