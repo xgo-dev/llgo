@@ -5,3 +5,11 @@
 __attribute__((weak)) unsigned int llgo_osal_arena_used_get(void) {
     return 0xffffffffu; /* sentinel: no arena in this link */
 }
+
+/* Weak ISR-nest depth probe for the GC failure diagnostics. Targets whose
+ * interrupt dispatch tracks a nest counter (the ESP bluedroid OSAL) provide
+ * the strong definition; elsewhere 0 is the honest answer - no ISR layer to
+ * report. */
+__attribute__((weak)) unsigned int llgo_osal_isr_nest_get(void) {
+    return 0;
+}
