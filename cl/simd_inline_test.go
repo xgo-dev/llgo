@@ -25,6 +25,7 @@ func (x Int32x4) Xor(y Int32x4) Int32x4
 func (x Int32x4) Greater(y Int32x4) Mask32x4
 func (x Mask32x4) ToBits() uint8
 func (x Int32x4) ConvertToUint32() Uint32x4
+func ClearAVXUpperBits()
 //go:noinline
 func (x Uint32x4) BitsToInt32() Int32x4 { return Int32x4{} }
 func Cast(x Int32x4) Uint32x4 { return x.ToBits() }
@@ -32,6 +33,7 @@ func Copy(dst, src *[4]int32) { LoadInt32x4Array(src).StoreArray(dst) }
 func Compare(x, y Int32x4) Mask32x4 { return x.Xor(y.ShiftAllLeft(31)).Greater(y) }
 func Pack(x Mask32x4) uint8 { return x.ToBits() }
 func Convert(x Int32x4) Uint32x4 { return x.ConvertToUint32() }
+func Clear() { ClearAVXUpperBits() }
 func Body(x Uint32x4) Int32x4 { return x.BitsToInt32() }
 `, "example.com/caller", `package caller
 import "simd/archsimd"
@@ -47,7 +49,10 @@ func External(x archsimd.Int32x4) archsimd.Uint32x4 { return x.ToBits() }
 	if got := facts.cost(arch.Func("Compare")); got != 4 {
 		t.Errorf("shift, xor, comparison and return cost %d, want 4", got)
 	}
-	for _, fn := range []*ssa.Function{arch.Func("Pack"), arch.Func("Convert"), arch.Func("Body"), caller.Func("External")} {
+	for _, fn := range []*ssa.Function{
+		arch.Func("Pack"), arch.Func("Convert"), arch.Func("Clear"),
+		arch.Func("Body"), caller.Func("External"),
+	} {
 		if got := facts.cost(fn); got != inlineCallCost+2 {
 			t.Errorf("%s cost %d, want %d", fn, got, inlineCallCost+2)
 		}
