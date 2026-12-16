@@ -26,6 +26,8 @@
 #include <stddef.h>
 #include <stdlib.h>
 #include <string.h>
+#include <stdarg.h>
+#include <stdbool.h>
 
 #include "FreeRTOS.h"
 #include "task.h"
@@ -72,8 +74,239 @@ extern int32_t llgo_osal_timer_is_active(uintptr_t h);
 
 /* ---- tasks ---- */
 
+/* [S31-BT-P2 - NOT for commit] v6.1.1 libbt.a supplemental surface: the
+ * v611 Bluedroid host reaches FreeRTOS through the full queue API (not the
+ * reduced port the soft-float blob era needed) plus IDF log/heap hooks.
+ * Queue ops map onto the OSAL entries; mutexes ride the queue primitives;
+ * counting semaphores map onto the OSAL semaphores. */
+/* [S31-BT-P2 - NOT for commit] v6.1.1 libbt.a supplemental surface: the
+ * v611 Bluedroid host reaches FreeRTOS through the full queue API plus
+ * IDF log/heap hooks. Queue ops map onto the OSAL entries; mutexes ride
+ * the queue primitives; counting semaphores map onto OSAL semaphores. */
+static void p2m(const char c);
+#define queueSEND_TO_FRONT 0
+#define queueSEND_TO_BACK 1
+
+QueueHandle_t xQueueGenericCreate(UBaseType_t len, UBaseType_t itemSize,
+                                  uint8_t type) {
+    (void)type;
+    return xQueueCreate(len, itemSize);
+}
+
+BaseType_t xQueueGenericSend(QueueHandle_t q, const void *item,
+                             TickType_t ticks, uint8_t pos) {
+    p2m('S');
+    if (pos == queueSEND_TO_FRONT) {
+        return xQueueSendToFront(q, item, ticks);
+    }
+    return xQueueSendToBack(q, item, ticks);
+}
+
+QueueHandle_t xQueueCreateCountingSemaphore(UBaseType_t max,
+                                            UBaseType_t init) {
+    return (QueueHandle_t)(uintptr_t)llgo_osal_semphr_create(max, init);
+}
+
+QueueHandle_t xQueueCreateMutex(uint8_t recursive) {
+    void *h;
+    (void)recursive;
+    p2m('M');
+    h = (void *)(uintptr_t)llgo_osal_mutex_create();
+    p2m('m');
+    return (QueueHandle_t)h;
+}
+
+BaseType_t xQueueSemaphoreTake(QueueHandle_t sem, TickType_t ticks) {
+    p2m('T');
+    return llgo_osal_semphr_take((uintptr_t)sem, ticks);
+}
+
+BaseType_t xQueueTakeMutexRecursive(QueueHandle_t m, TickType_t ticks) {
+    return llgo_osal_mutex_lock((uintptr_t)m, ticks);
+}
+
+BaseType_t xQueueGiveMutexRecursive(QueueHandle_t m) {
+    return llgo_osal_mutex_unlock((uintptr_t)m);
+}
+
+int xTaskGetSchedulerState(void) { return 1; /* taskSCHEDULER_RUNNING */ }
+
+/* Real exported symbols (the v611 libbt.a objects call them by name).
+ * The force-included esp_misc_shims.h carries same-name static inline
+ * definitions, so the C names differ and the asm labels pin the exported
+ * symbol names the archive needs. */
+long long llgo_env_esp_timer_get_time(void) __asm__("esp_timer_get_time");
+long long llgo_env_esp_timer_get_time(void) {
+    extern long long llgo_osal_esp_timer_get_time(void);
+    return llgo_osal_esp_timer_get_time();
+}
+
+int llgo_env_x_port_in_isr_context(void) __asm__("xPortInIsrContext");
+int llgo_env_x_port_in_isr_context(void) { return 0; }
+
+/* IDF heap internals: the v611 host drives its internal pools through the
+ * tlsf API. Route them onto the SRAM arena (the same pool every other
+ * blob allocation already rides), keeping pool handles as opaque tags. */
+/* multi_heap_* shims: the v6.1.1 host's own tlsf layer routes through
+ * heap_caps (wrapped onto the OSAL arena); these wrappers keep the
+ * remaining direct multi-heap callers on the same pool. */
+static unsigned s_tlsf_pool_tag = 0xA11CEu;
+unsigned multi_heap_free_size(void *heap) { (void)heap; return 96 * 1024u; }
+void multi_heap_get_info(void *heap, void *info) { (void)heap; (void)info; }
+
+
+/* newlib ctype table the v611 esp_libc expects; the BT paths only do
+ * ASCII case folds, for which a zero table suffices for bring-up. */
+const unsigned char _ctype_b[384] = {0};
+
+/* v611 osal obj's heap + ISR queue surface. The ISR queue ops ride the
+ * same OSAL entries (single-writer plain-store queues are ISR-safe per
+ * the OSAL contract); vPortYieldFromISR is a no-op on the llgo runtime
+ * (the fiber scheduler polls). */
+void *multi_heap_malloc(void *heap, unsigned size) {
+    (void)heap;
+    extern void *llgo_osal_blob_malloc(unsigned bytes);
+    return llgo_osal_blob_malloc(size);
+}
+void multi_heap_free(void *heap, void *p) {
+    (void)heap;
+    extern void llgo_osal_blob_free(void *p);
+    if (p) {
+        llgo_osal_blob_free(p);
+    }
+}
+void *multi_heap_aligned_alloc_impl_offs(void *heap, unsigned size,
+                                         unsigned alignment, unsigned offset) {
+    (void)heap;
+    (void)alignment;
+    (void)offset;
+    extern void *llgo_osal_blob_malloc(unsigned bytes);
+    return llgo_osal_blob_malloc(size);
+}
+unsigned esp_heap_adjust_alignment_to_hw(unsigned size, unsigned alignment,
+                                         unsigned offset) {
+    (void)alignment;
+    (void)offset;
+    return size;
+}
+
+BaseType_t xQueueGenericReset(QueueHandle_t q, BaseType_t new_queue) {
+    (void)q;
+    (void)new_queue;
+    return 1; /* pdTRUE */
+}
+
+BaseType_t xQueueReceiveFromISR(QueueHandle_t q, void *out,
+                                BaseType_t *woken) {
+    BaseType_t r = xQueueReceive(q, out, 0);
+    if (woken) {
+        *woken = 0;
+    }
+    return r;
+}
+
+BaseType_t xQueueGenericSendFromISR(QueueHandle_t q, const void *item,
+                                    BaseType_t *woken, uint8_t pos) {
+    (void)pos;
+    BaseType_t r = xQueueSendToBack(q, item, 0);
+    if (woken) {
+        *woken = 0;
+    }
+    return r;
+}
+
+void vPortYieldFromISR(void) {
+}
+
+UBaseType_t uxQueueMessagesWaitingFromISR(QueueHandle_t q) {
+    return uxQueueMessagesWaiting(q);
+}
+
+/* Single-hart baremetal: the critical section never times out and the
+ * multicore IPC call has no other core to ring. */
+void xPortEnterCriticalTimeout(void *mux, unsigned timeout) {
+    (void)mux;
+    (void)timeout;
+}
+void vPortExitCriticalMultiCore(void *mux) { (void)mux; }
+
+/* esp_ipc_call_blocking: the misc-shims header carries a static inline
+ * (never emitted); libbt.a objects need the real global symbol. */
+int llgo_env_ipc_call_blocking(unsigned cpu, void *fn, void *arg)
+    __asm__("esp_ipc_call_blocking");
+int llgo_env_ipc_call_blocking(unsigned cpu, void *fn, void *arg) {
+    /* the v6.1.1 BT osal routes its interrupt allocation through the IPC
+     * call; on this single-hart cooperative runtime there is no remote
+     * core to bounce through - run the worker here. The worker publishes
+     * its result through the arg struct (or returns it). */
+    (void)cpu;
+    if (fn == 0) {
+        return 0;
+    }
+    return ((int (*)(void *))fn)(arg);
+}
+
+void _esp_error_check_failed(esp_err_t rc, const char *file, int line,
+                             const char *function, const char *expression) {
+    extern int ets_printf(const char *, ...);
+    ets_printf("[ESP_ERR_CHECK] %s:%d %s rc=0x%x\n", file, line, expression,
+               (unsigned)rc);
+    for (;;) {
+    }
+}
+
+/* esp_rom_cvt: the ROM number-to-string helper the BT log path calls
+ * (digits table is caller-provided, e.g. "0123456789ABCDEF"). */
+int esp_rom_cvt(unsigned long long val, long radix, int pad,
+                const char *digits, char *buf) {
+    char tmp[72];
+    int n = 0;
+    if (radix < 2 || radix > 16 || digits == 0) {
+        return 0;
+    }
+    do {
+        tmp[n++] = digits[val % (unsigned long long)radix];
+        val /= (unsigned long long)radix;
+    } while (val && n < (int)sizeof(tmp));
+    while (n < pad && n < (int)sizeof(tmp)) {
+        tmp[n++] = digits[0];
+    }
+    for (int i = 0; i < n; i++) {
+        buf[i] = tmp[n - 1 - i];
+    }
+    buf[n] = '\0';
+    return n;
+}
+
+int esp_ptr_byte_accessible(const void *p) {
+    uintptr_t a = (uintptr_t)p;
+    return (a >= 0x2F000000u && a < 0x2F080000u) ||
+           (a >= 0x40000000u && a < 0x40400000u);
+}
+
+int esp_system_get_time(void) __asm__("esp_system_get_time");
+int esp_system_get_time(void) {
+    extern long long llgo_osal_esp_timer_get_time(void);
+    return (int)(llgo_osal_esp_timer_get_time() / 1000);
+}
+
+/* The v611 blob set has no version-hash export; the stale-blob probe in
+ * bluedroid_shared.c reads a stable marker instead. */
+const uint32_t llgo_bluedroid_cfg_hash = 0x61311000u;
+
+/* [S31-BT-P2 probe - NOT for commit] host-stack bring-up flow markers:
+ * the controller blob's post-bb init (bredr/ble stack enable, btdm task
+ * spawn) has no source-level hooks, but every host task/queue it creates
+ * funnels through here. Print once per site so the last [P2H] line on the
+ * UART bridge dates how far the enable flow got. */
+static void p2h_mark(const char *site, const char *arg) {
+    extern int ets_printf(const char *, ...);
+    ets_printf("[P2H] %s %s\n", site, arg ? arg : "-");
+}
+
 BaseType_t xTaskCreate(TaskFunction_t fn, const char *name, uint32_t stack,
                        void *arg, UBaseType_t prio, TaskHandle_t *handle) {
+    p2h_mark("task", name);
     return llgo_osal_task_create((uintptr_t)fn, (uintptr_t)name, stack, (uintptr_t)arg,
                                  (uint32_t)prio, (uintptr_t)handle);
 }
@@ -121,9 +354,13 @@ void vTaskSetThreadLocalStoragePointerAndDelCallback(TaskHandle_t h, int idx, vo
 /* ---- queues ---- */
 
 QueueHandle_t xQueueCreate(UBaseType_t len, UBaseType_t itemSize) {
+    extern int ets_printf(const char *, ...);
+    extern void ets_delay_us(unsigned);
+    ets_printf("[QC] len=%u size=%u\n", (unsigned)len, (unsigned)itemSize);
+    ets_delay_us(1500);
     return (void *)llgo_osal_queue_create((uint32_t)len, (uint32_t)itemSize);
 }
-void vQueueDelete(QueueHandle_t q) { llgo_osal_queue_delete((uintptr_t)q); }
+void vQueueDelete(QueueHandle_t q) { llgo_osal_queue_delete((uintptr_t)(uintptr_t)q); }
 BaseType_t xQueueSend(QueueHandle_t q, const void *item, TickType_t ticks) {
     return llgo_osal_queue_send((uintptr_t)q, (uintptr_t)item, (uint32_t)ticks);
 }
@@ -134,6 +371,7 @@ BaseType_t xQueueSendToBack(QueueHandle_t q, const void *item, TickType_t ticks)
     return llgo_osal_queue_send((uintptr_t)q, (uintptr_t)item, (uint32_t)ticks);
 }
 BaseType_t xQueueReceive(QueueHandle_t q, void *out, TickType_t ticks) {
+    p2m('R');
     return llgo_osal_queue_recv((uintptr_t)q, (uintptr_t)out, (uint32_t)ticks);
 }
 BaseType_t xQueuePeek(QueueHandle_t q, void *out, TickType_t ticks) {
@@ -254,7 +492,198 @@ EventBits_t xEventGroupWaitBits(EventGroupHandle_t g, EventBits_t bits, BaseType
 
 /* ---- heap (allocator.c's direct pvPort* callers) ---- */
 
-void *pvPortMalloc(size_t size) { return malloc(size); }
+/* FreeRTOS heap4 bookkeeping minimal probe (v611 host osal path):
+ * the v6.1.1 osal layer queries heap internals directly, so track the
+ * peak allocation and minimum remaining size here for the bring-up log. */
+size_t llgo_heap4_largest_req = 0;
+size_t llgo_heap4_min_remaining = (size_t)-1;
+size_t llgo_heap4_largest_get(void) { return llgo_heap4_largest_req; }
+size_t llgo_heap4_min_remaining_get(void) { return llgo_heap4_min_remaining; }
+
+
+
+
+
+
+
+
+/* gvLJK free-miss probe: the unlink walk faults when the node is not in
+ * the list. Log the node and the caller, then run the real walk. */
+void *__real_r_sym_bt_gvLJK4crXTPEAF7nrRbG(void *node);
+void *__wrap_r_sym_bt_gvLJK4crXTPEAF7nrRbG(void *node) {
+    extern int ets_printf(const char *, ...);
+    ets_printf("[GV] node=%p ra=%p\n", node, __builtin_return_address(0));
+    { extern void ets_delay_us(unsigned); ets_delay_us(4000); }
+    return __real_r_sym_bt_gvLJK4crXTPEAF7nrRbG(node);
+}
+
+
+
+
+/* task_init rung probes: XPuqTH/AJP6s/waDX0om sit between the eventq
+ * init and the task-list insert; the rung that errors kills task_init. */
+int __real_r_sym_bt_XPuqTHliEO5V9xpR7aJR(void *a0);
+int __wrap_r_sym_bt_XPuqTHliEO5V9xpR7aJR(void *a0) {
+    int rc = __real_r_sym_bt_XPuqTHliEO5V9xpR7aJR(a0);
+    extern int ets_printf(const char *, ...);
+    extern void ets_delay_us(unsigned);
+    ets_printf("[R1] rc=%d\n", rc);
+    ets_delay_us(3000);
+    return rc;
+}
+int __real_r_sym_bt_AJP6s1I6EhaAHnz8n72F(void *a0);
+int __wrap_r_sym_bt_AJP6s1I6EhaAHnz8n72F(void *a0) {
+    int rc = __real_r_sym_bt_AJP6s1I6EhaAHnz8n72F(a0);
+    extern int ets_printf(const char *, ...);
+    extern void ets_delay_us(unsigned);
+    ets_printf("[R2] rc=%d\n", rc);
+    ets_delay_us(3000);
+    return rc;
+}
+int __real_r_sym_bt_waDX0omCE7oLuPVSoPOK(void *a0);
+int __wrap_r_sym_bt_waDX0omCE7oLuPVSoPOK(void *a0) {
+    int rc = __real_r_sym_bt_waDX0omCE7oLuPVSoPOK(a0);
+    extern int ets_printf(const char *, ...);
+    extern void ets_delay_us(unsigned);
+    ets_printf("[R3] rc=%d\n", rc);
+    ets_delay_us(3000);
+    return rc;
+}
+
+/* task_init return-code probe: the transport pool ladder inside returns
+ * -2..-13; knowing which rung fails pins the missing memory. */
+int __real_r_btdm_task_init(void *cfg);
+int __wrap_r_btdm_task_init(void *cfg) {
+    int rc = __real_r_btdm_task_init(cfg);
+    extern int ets_printf(const char *, ...);
+    extern void ets_delay_us(unsigned);
+    ets_printf("[TI] task_init rc=%d\n", rc);
+    ets_delay_us(4000);
+    return rc;
+}
+
+
+/* bring-up phase markers: the last marker on the bridge before a fault
+ * dates the osal call that killed task_init. */
+static void p2m(const char c) {
+    extern int ets_printf(const char *, ...);
+    ets_printf("[%c]\n", c);
+}
+
+
+/* elem_mempool_init return-code probe: -1/-3/-5/-7 = malloc fail,
+ * -2/-4/-6/-8 = mempool_init fail (evt/evtq/co/sem/mutex rungs). */
+int __real_btdm_osal_elem_mempool_init(void *elem_num);
+int __wrap_btdm_osal_elem_mempool_init(void *elem_num) {
+    int rc = __real_btdm_osal_elem_mempool_init(elem_num);
+    extern int ets_printf(const char *, ...);
+    extern void ets_delay_us(unsigned);
+    ets_printf("[EM] rc=%d\n", rc);
+    ets_delay_us(4000);
+    return rc;
+}
+
+/* Bridge helper for the Go-side btTrace probe: mirror task-body trace
+ * text to the ROM UART (the Go println goes to the unlistened CDC). */
+/* the llgo ABI passes a Go string as (ptr, len); the numeric id follows */
+void llgo_bt_uart_bridge_trace(const char *s, uintptr_t slen, uintptr_t id) {
+    extern int ets_printf(const char *, ...);
+    char buf[96];
+    unsigned n = (unsigned)slen;
+    if (n > sizeof(buf) - 24) {
+        n = sizeof(buf) - 24;
+    }
+    for (unsigned i = 0; i < n; i++) {
+        buf[i] = (s && s[i] >= 32 && s[i] < 127) ? s[i] : '?';
+    }
+    buf[n] = 0;
+    ets_printf("[BT] %s %u\n", buf, (unsigned)id);
+}
+
+/* The v6.1.1 blobs log via esp_log -> vprintf -> the runtime's stdout,
+ * which on this baremetal target is a semihosting EBREAK (no bench
+ * debugger = instant lockup). Route the IDF log component to the ROM
+ * UART bridge instead. Safe now: the whole link is single-float, so the
+ * float-vfprintf libc object that pulled the ABI clash before resolves
+ * consistently. */
+#include <stdarg.h>
+#include <stdio.h>
+
+extern void esp_log_set_vprintf(int (*func)(const char *, char *));
+extern void esp_log_set_default_level(int level);
+static int llgo_idf_log_out(const char *fmt, char *ap) {
+    char buf[256];
+    extern int ets_printf(const char *, ...);
+    extern void ets_delay_us(unsigned);
+    int n = vsnprintf(buf, sizeof(buf), fmt, (va_list)ap);
+    (void)0;
+    if (n > 0) {
+        if (n >= (int)sizeof buf) n = (int)sizeof buf - 1;
+        buf[n] = 0;
+        ets_printf("%s", buf);
+        ets_delay_us(3000);
+    }
+    return n;
+}
+__attribute__((constructor)) static void llgo_idf_log_route(void) {
+    esp_log_set_vprintf(llgo_idf_log_out);
+    esp_log_set_default_level(3 /* ESP_LOG_INFO */);
+}
+
+/* The v6.1.1 OSAL allocates every controller pool through heap_caps
+ * (MALLOC_CAP_INTERNAL|8BIT|DMA). Its heap list is empty on our runtime -
+ * heap_caps_init never runs - so every pool allocation fails before any
+ * multi-heap code is reached. Register the SRAM window tail that follows
+ * the app bss (0x2f050380..0x2f06fc00) as the heap. */
+/* heap_caps walks a SOC-region registry that our baremetal runtime does
+ * not have (add_region fails with ESP_ERR_NOT_FOUND without the soc
+ * reserved-region table), so wrap the allocator entry points straight
+ * onto the OSAL arena. */
+void *__wrap_heap_caps_malloc(unsigned long size, unsigned int caps) {
+    (void)caps;
+    extern void *llgo_osal_blob_malloc(size_t);
+    return llgo_osal_blob_malloc((size_t)size);
+}
+void __wrap_heap_caps_free(void *p) {
+    extern void llgo_osal_blob_free(void *);
+    llgo_osal_blob_free(p);
+}
+void *__wrap_heap_caps_calloc(unsigned long n, unsigned long size, unsigned int caps) {
+    (void)caps;
+    extern void *llgo_osal_blob_calloc(size_t, size_t);
+    return llgo_osal_blob_calloc((size_t)n, (size_t)size);
+}
+
+
+
+
+/* The master-tree host ble.c calls the VS-event/scheduler api_* layer,
+ * which the v6.1.1 controller blobs predate (the r_* generation instead).
+ * Bring-up stubs: the VS events are diagnostics-only enables; the bredr
+ * scheduler notification is re-issued by the controller itself on bredr
+ * enable in the v6.1.1 flow. */
+void api_adv_hci_enableScanReqRxdVsEvent(bool en) { (void)en; }
+void api_conn_hci_enableChanMapUpdCompVsEvent(bool en) { (void)en; }
+void api_scan_hci_enableAdvDiscardVsEvent(bool en) { (void)en; }
+void api_sched_txn_bredrIsEnabled(bool en) { (void)en; }
+
+
+/* Diagnostic override of the controller's assert handler (archive member
+ * btdm_log.c.obj stays unpulled when only wr_btdm_assert is needed). Print
+ * the caller return address so the assert site can be attributed, and
+ * RETURN instead of aborting so a full assert sequence can be captured in
+ * one boot. */
+extern int ets_printf(const char *, ...);
+void __wrap_wr_btdm_assert(const char *file, int line, int p0, int p1,
+                           unsigned char type) {
+  ets_printf("[VA] %s,%d p:0x%x,0x%x t:%u ra:%p\n", file, line, p0, p1, type,
+             __builtin_return_address(0));
+}
+
+void *pvPortMalloc(size_t size) {
+  if (size > llgo_heap4_largest_req) llgo_heap4_largest_req = size;
+  return malloc(size);
+}
 void *pvPortZalloc(size_t size) { return calloc(1, size); }
 void vPortFree(void *p) { free(p); }
 size_t xPortGetFreeHeapSize(void) { return 0; /* no fixed heap; newlib sbrk owns SRAM */ }

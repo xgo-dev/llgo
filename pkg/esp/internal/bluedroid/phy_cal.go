@@ -52,5 +52,11 @@ func phyCalFlashWrite(off uint32, src *uint8, length int32) int32 {
 }
 
 func unsafeSlice(p *uint8, n int32) []byte {
+	/* the blob passes caller-controlled lengths; a bad one must not panic
+	 * (a panic kills the task goroutine and hangs bluedroid_init) */
+	if n <= 0 || int(n) > 65536 {
+		println("phy: unsafeSlice bad n, pnil=", p == nil)
+		return nil
+	}
 	return unsafe.Slice(p, int(n))
 }

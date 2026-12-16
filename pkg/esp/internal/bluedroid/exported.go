@@ -258,6 +258,11 @@ func cIsrRingRegisterSize(h uintptr, size uint32)
 //export llgo_osal_queue_create
 func osalQueueCreate(len_, itemSize uint32) uintptr {
 	h := allocQueue(len_, itemSize)
+	if h == 0 {
+		// bring-up probe: a failed queue create here cascades into
+		// r_btdm_task_init's error path and the deinit walk fault
+		btTrace("queue create FAILED", 0)
+	}
 	// Mirror the item size for the C-side ISR ring (plain store; the ring
 	// must never call into Go from true ISR context).
 	cIsrRingRegisterSize(h, itemSize)

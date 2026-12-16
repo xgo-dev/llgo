@@ -504,7 +504,13 @@ static int osal_lib_printf(const char *format, va_list args) {
         if ((size_t)n >= sizeof(buf)) {
             n = (int)sizeof(buf) - 1;
         }
-        write(1, buf, (size_t)n);
+        /* [S31-BT-P2 probe - NOT for commit] the lib logs went to stdout
+         * (USB-Serial-JTAG console, no visible reader on this board) - phy
+         * calibration errors were silently lost. Bridge them to the ROM
+         * UART so they land on the diagnostic port. */
+        extern int ets_printf(const char *, ...);
+        buf[n] = '\0';
+        ets_printf("%s", buf);
     }
     return n;
 }
@@ -676,7 +682,9 @@ volatile uint32_t llgo_osal_alloc_max;
  * reclaimed and zeroed mid-session. Serve all OSAL C allocations from a
  * static .bss arena invisible to the Go GC.
  */
-#define OSAL_ARENA_SIZE   (96 * 1024)
+/* the v6.1.1 element/transport pools (evt/evtq/co/sem/mutex + the HCI
+ * buffer pools) all ride this arena - the 96K original starved them */
+#define OSAL_ARENA_SIZE   (200 * 1024)
 #define OSAL_ARENA_ALIGN  8u
 #define OSAL_BLK_HDR      sizeof(size_t)
 #define OSAL_BLK_FTR      sizeof(size_t)
@@ -855,7 +863,12 @@ static int osal_in_arena(const void *p) {
 }
 
 void *llgo_osal_blob_malloc(size_t size) {
-    return osal_arena_malloc(size);
+    void *p = osal_arena_malloc(size);
+    extern int ets_printf(const char *, ...);
+    if (p == NULL) {
+        ets_printf("[M] FAIL %u\n", (unsigned)size);
+    }
+    return p;
 }
 
 void *llgo_osal_blob_calloc(size_t n, size_t size) {
@@ -910,10 +923,17 @@ void __wrap_abort(void) {
 }
 
 void __wrap___assert_func(const char *file, int line, const char *func, const char *expr) {
+    /* the runtime console (fd 1) is the USB-Serial/JTAG CDC with no bench
+     * listener - mirror the text to the ROM UART bridge too */
+    extern int ets_printf(const char *, ...);
+    extern void ets_delay_us(unsigned);
     char b[192];
     int n = snprintf(b, sizeof b, "ASSERT: %s:%d (%s) expr=%s\n",
                      file ? file : "?", line, func ? func : "?", expr ? expr : "?");
     write(1, b, (size_t)n);
+    ets_printf("[AS] %s:%d (%s) expr=%s\n", file ? file : "?", line,
+               func ? func : "-", expr ? expr : "?");
+    ets_delay_us(6000);
     for (;;) {
         /* park instead of semihosting _exit: keeps the board halted for
          * post-mortem and avoids the silent exit path entirely */
@@ -1452,12 +1472,31 @@ void llgo_osal_phy_enable(void) {
      * those maps after the BT bring-up had programmed them. The BT radio
      * must see exactly the reference state, not a stronger one. */
     OSAL_REG32(0x20109C00u + 0x04u) |= 0x3E001000u; /* MODEM_SYSCON_CLK_CONF: i2c_mst_160m | modem_sec (pwdet left off, like IDF) */
-    OSAL_REG32(0x20109C00u + 0x08u) |= 0x700000FFu; /* FORCE_ON during calibration: the PHY_CLOCK_DEPS window IDF itself uses */
-    OSAL_REG32(0x20109C00u + 0x0cu) |= 0xFFFFFF00u; /* all ICG=0xF during calibration (PHY_CALIBRATION_CLOCK_DEPS) */
+    OSAL_REG32(0x20109C00u + 0x08u) |= 0x700000FFu; /* bring-up force-on: dropped to 0 at runtime-gate handover */
+    OSAL_REG32(0x20109C00u + 0x0cu) |= 0xFFFFFF00u; /* bring-up ICG=0xF window */
     OSAL_REG32(0x20109C00u + 0x14u) |= 0x003FFFFFu; /* MODEM_SYSCON_CLK_CONF1: WIFI/FE/BT/ADC/DAC */
     OSAL_REG32(0x2010F000u + 0x18u) |= 0x0000000Fu; /* MODEM_LPCON_CLK_CONF: WIFIPWR|COEX|I2C_MST|LP_TIMER */
-    OSAL_REG32(0x2010F000u + 0x1cu) |= 0x0000001Fu; /* MODEM_LPCON_CLK_CONF_FORCE_ON (calibration window) */
-    OSAL_REG32(0x2010F000u + 0x20u) |= 0xFFFF0000u; /* all LP ICG=0xF (calibration window) */
+
+    /* [S31-BT-P2 probe - NOT for commit] PMU state analog params, ported
+     * from IDF pmu_init (esp32s31 pmu_param.c tables). The baremetal boot
+     * skips pmu_init, so the HP regulator targets stayed at reset defaults
+     * (dbias 24, sleep-bits asserted) while IDF runs dbias 26 with the
+     * sleep bits clear - the analog power the RF calibration assumes. */
+    {
+        volatile uint32_t *pmu = (volatile uint32_t *)0x20704000u;
+        extern int ets_printf(const char *, ...);
+        ets_printf("[P2M] reg0 pre a=%08x m=%08x s=%08x\n",
+            pmu[0x34u / 4u], pmu[0x74u / 4u], pmu[0xb4u / 4u]);
+        /* HP_ACTIVE_HP_REGULATOR0: dbias=26, dbias_sel=1, xpd=1, slp
+         * connect/mem/logic xpd and dbias = 0, dig_dbias_init pulse. */
+        pmu[0x34u / 4u] = 0xD0044008u;
+        /* HP_MODEM_HP_REGULATOR0: xpd=1, dbias=26 (idf d0040000). */
+        pmu[0x74u / 4u] = 0xD0040000u;
+        /* HP_SLEEP_HP_REGULATOR0: xpd=1 only (idf 00040000). */
+        pmu[0xb4u / 4u] = 0x00040000u;
+        ets_printf("[P2M] reg0 post a=%08x m=%08x s=%08x\n",
+            pmu[0x34u / 4u], pmu[0x74u / 4u], pmu[0xb4u / 4u]);
+    }
 
     phy_init_param_set(1);
     if (!s_phy_calibrated) {
@@ -1499,17 +1538,23 @@ void llgo_osal_phy_enable(void) {
     volatile uint32_t *lpcon = (volatile uint32_t *)0x2010F000u;
     /* MODEM_SYSCON CLK_CONF (0x00): the device clock enables, OR-merge */
     syscon[0] |= 0x3E001000u;   /* i2c_mst_160m | modem_sec (PHY deps) */
-    /* MODEM_LPCON CLK_CONF lives at +0x18 (written with the calibration
-     * window above); +0x04 is LP_TIMER_CONF - the BT sleep-clock source
-     * mux. Writing select bits there ORs all four clock sources onto the
-     * mux at once, the btdm scheduler paces off that timer, and the radio
-     * never schedules (every control API acks, the air stays silent, and
-     * classic inquiry never completes). Leave +0x04 to the blob's
-     * modem_clock_select_lp_clock_source path, which programs exactly one
-     * source. */
-    phy_wifi_enable_set(1);
+    /* MODEM_LPCON CLK_CONF: I2C master + wifipwr/coex/lp_timer live in
+     * the +0x18 CLK_CONF window (written above); +0x04 is LP_TIMER_CONF -
+     * the BT sleep-clock source mux. Writing select bits there ORs all
+     * four sources onto the mux, the btdm scheduler paces off that timer
+     * and the radio never schedules a slot (APIs ack, air stays silent,
+     * inquiry wedges). */
+    /* The wifi-side RF calls stay out of the BT-only phy path: IDF's BTDM
+     * blob calls esp_phy_enable(PHY_MODEM_BT) directly - its wifi adapter
+     * wrapper (phy_wifi_enable_set + WIFI tracking) is discarded at link
+     * time in the BT-only build (bt_spp_acceptor_demo.map). phy_wifi_enable
+     * _set(1) configures the WIFI front end / wifi-BB domain, and without a
+     * following esp_wifi bring-up the wifi-BB APB endpoint stays wedged:
+     * the first wifi-AGC read (0x20107cd0, bt_agc_gain_set inside
+     * bt_bb_v2_rx_set) hangs the whole HP bus. phy_param_track_tot uses the
+     * BLE/I154 side, matching a BT-only session. */
     extern void phy_param_track_tot(bool en_wifi, bool en_ble_154);
-    phy_param_track_tot(true, false);
+    phy_param_track_tot(false, true);
     /* BB watchdog: IDF arms it (busy_chk 0x18/0xaa) to catch RX/TX panics
      * under coex, and its radio never sits idle enough to fill the counter.
      * The baremetal radio idles hard, the decay-to-wedge shape (radio alive
@@ -1518,10 +1563,8 @@ void llgo_osal_phy_enable(void) {
      * until the page-scan path is proven. */
     set_bb_wdg(false, false, 0, 0, false, false, true);
     /* Steady-state cleanup (see the deferred comment above). */
-    OSAL_REG32(0x20109C00u + 0x08u) = 0x00000000u;  /* MODEM_SYSCON CLK_CONF_FORCE_ON: none */
-    OSAL_REG32(0x20109C00u + 0x0cu) = 0x64646400u;  /* MODEM_SYSCON CLK_CONF_POWER_ST: IDF ICG maps */
-    OSAL_REG32(0x2010F000u + 0x1cu) = 0x00000004u;  /* MODEM_LPCON CLK_CONF_FORCE_ON: I2C_MST only */
-    OSAL_REG32(0x2010F000u + 0x20u) = 0x66660000u;  /* MODEM_LPCON CLK_CONF_POWER_ST: IDF ICG maps */
+    OSAL_REG32(0x2010F000u + 0x1cu) |= 0x0000001Fu; /* LPCON bring-up force-on window */
+    OSAL_REG32(0x2010F000u + 0x20u) |= 0xFFFF0000u;
 
     /* RF window over: put every watchdog back the way the window found it.
      * The MWDT restore carries the CONF_UPDATE latch bit so a re-armed

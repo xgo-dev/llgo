@@ -95,19 +95,33 @@ esp_err_t llgo_bluedroid_acquire(void) {
     llgo_bt_stage_probe(2); /* coex armed */
 
     esp_err_t err;
-    esp_bt_controller_config_t cfg = BT_CONTROLLER_INIT_CONFIG_DEFAULT();
-    /* The orca EMS/tlsf pool is sized 1024*(max_acl_conn+2) = 4 KB with the
-     * two-connection default; BTDM (BLE+BREDR) brings both stacks up from
-     * that same pool and exhausts it before the first over-the-air
-     * procedure, killing the radio scheduler (orca EMS calloc assert,
-     * co_sys.c:711). Eight connections give the pool 10 KB. */
-    cfg.bredr.max_acl_conn = 8;
-    /* Controller sleep is off: the first modem-sleep entry (~55 s into a
-       scan window) kills both the BT radio and the USB-Serial-JTAG PHY in
-       the same power-domain transition - the console goes silent and the
-       peer loses the device while the Go scheduler keeps spinning. */
-    cfg.btdm.sleep_en = 0;
-    err = esp_bt_controller_init(&cfg);
+    /* v6.1.1 closed-controller config: the exact BT_CONTROLLER_INIT_CONFIG_DEFAULT()
+     * bytes the IDF SPP reference build runs with (BTDM + BLE + 8 ACL conn),
+     * resolved with the reference sdkconfig. The v6.1.1 controller validates
+     * magic words and reads mempool sizes from this structure, so the
+     * master-tree esp_bt.h shape cannot be used to build it here. */
+    /* NOT const: the controller treats the config as read-write (it patches
+ * fields during init); const would place it in the flash-mapped rodata
+ * and fault on the first store. */
+static unsigned char llgo_v611_ctrl_cfg[192] = {
+        0x29, 0x10, 0x24, 0x20, 0x04, 0x00, 0x1e, 0x00, 0x08, 0x00, 0x05, 0x01,
+        0x14, 0x00, 0x14, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x7d, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x3c, 0x00, 0x02, 0x00,
+        0xb8, 0x0b, 0x10, 0x00, 0x78, 0x01, 0xf6, 0x01, 0x54, 0x03, 0x72, 0x06,
+        0x01, 0x00, 0x00, 0x00, 0x40, 0x9c, 0x00, 0x00, 0x03, 0x00, 0x0c, 0x00,
+        0x05, 0x02, 0x0a, 0x00, 0x01, 0x01, 0x01, 0x00, 0x72, 0x06, 0x00, 0x10,
+        0x17, 0x00, 0x00, 0x00, 0x00, 0xce, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00,
+        0x28, 0x00, 0x00, 0x01, 0x00, 0x9c, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0xa5, 0xa5, 0x5a, 0x5a, 0x27, 0x03, 0x25, 0x20, 0x00, 0x00, 0x00, 0xce,
+        0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xf3, 0x04, 0x00, 0x04,
+        0x04, 0x04, 0x00, 0x00, 0x00, 0x04, 0x00, 0x06, 0x00, 0x00, 0x20, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xa5, 0xa5, 0x5a, 0x5a,
+        0x27, 0x01, 0x26, 0x20, 0x00, 0x10, 0x17, 0x00, 0x05, 0x05, 0x00, 0x00,
+        0x03, 0x00, 0x00, 0x00, 0xa5, 0xa5, 0x5a, 0x5a, 0x00, 0x00, 0x00, 0x00,
+    };
+    err = esp_bt_controller_init((esp_bt_controller_config_t *)llgo_v611_ctrl_cfg);
     if (err != ESP_OK && err != ESP_ERR_INVALID_STATE) {
         printf("bluedroid: controller_init failed=%d\n", (int)err);
         bd_unlock();
@@ -133,7 +147,11 @@ esp_err_t llgo_bluedroid_acquire(void) {
         return err;
     }
     llgo_bt_stage_probe(5); /* controller_enable(BTDM) done */
+    { extern int ets_printf(const char *, ...);
+      ets_printf("[P2G] broid_init enter\n"); }
     err = esp_bluedroid_init();
+    { extern int ets_printf(const char *, ...);
+      ets_printf("[P2G] broid_init done rc=0x%x\n", (unsigned)err); }
     if (err != ESP_OK && err != ESP_ERR_INVALID_STATE) {
         printf("bluedroid: esp_bluedroid_init failed=%d\n", (int)err);
         esp_bt_controller_disable();
@@ -143,7 +161,12 @@ esp_err_t llgo_bluedroid_acquire(void) {
     }
 
     llgo_bt_stage_probe(6); /* bluedroid_init done */
+    { extern int ets_printf(const char *, ...);
+      ets_printf("[P2G] broid_enable enter\n"); }
     err = esp_bluedroid_enable();
+    { extern int ets_printf(const char *, ...);
+      ets_printf("[P2G] broid_enable done rc=0x%x\n", (unsigned)err); }
+
     if (err != ESP_OK && err != ESP_ERR_INVALID_STATE) {
         printf("bluedroid: esp_bluedroid_enable failed=%d\n", (int)err);
         esp_bluedroid_deinit();

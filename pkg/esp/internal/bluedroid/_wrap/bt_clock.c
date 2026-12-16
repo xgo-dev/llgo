@@ -56,7 +56,8 @@ static modem_lpcon_dev_t *const LPCON = (modem_lpcon_dev_t *)(uintptr_t)MODEM_LP
                            * rests in: without pm state management the HP core
                            * stays in state 1, and a state-2-only map (0x4)
                            * gates BT off outside rf windows */
-#define ICG_MAP_FE 0x4u
+#define ICG_MAP_FE 0x4u /* same as the other domains: the baremetal core rests in
+                     * PMU state 1, and a state-2-only map gates the domain shut */
 #define ICG_MAP_STD 0x6u
 
 static bool bt_clk_on;
@@ -100,8 +101,19 @@ static void hp_sys_clkrst_modem_on(void) {
     *(volatile uint32_t *)(uintptr_t)(MODEM_LPCON_BASE + 0x18u) |= (1u << 3) | (1u << 1);
 }
 
+static unsigned btclk_crit(void) {
+    unsigned prev;
+    __asm__ volatile ("csrrc %0, mstatus, %1" : "=r"(prev) : "r"(1u << 3));
+    return prev;
+}
+static void btclk_uncrit(unsigned prev) {
+    __asm__ volatile ("csrs mstatus, %0" :: "r"(prev & (1u << 3)));
+}
+
 void modem_clock_module_enable(shared_periph_module_t module) {
-    llgo_osal_crit_enter();
+    extern int ets_printf(const char *, ...);
+    unsigned btck = btclk_crit();
+    { extern int ets_printf(const char *, ...); ets_printf("[LP] a\n"); }
     switch (module) {
     case PERIPH_BT_MODULE:
         /* BLE_CLOCK_DEPS: SOC_PLL_SOURCE_CG, COEXIST, ETM, BT_MAC,
@@ -117,6 +129,7 @@ void modem_clock_module_enable(shared_periph_module_t module) {
             modem_syscon_ll_set_modem_apb_icg_bitmap(SYSCON, ICG_MAP_STD);
             modem_lpcon_ll_set_coex_icg_bitmap(LPCON, ICG_MAP_STD);
             modem_lpcon_ll_set_i2c_master_icg_bitmap(LPCON, ICG_MAP_STD);
+            { extern int ets_printf(const char *, ...); ets_printf("[LP] b\n"); }
             /* SOC_PLL_SOURCE_CG: the PLL gate is the modem_conf.pll_clk_en
              * bit hp_sys_clkrst_modem_on() already set (the upstream
              * modem_clock_ll_enable_pll_clock_source does the same bit
@@ -130,13 +143,31 @@ void modem_clock_module_enable(shared_periph_module_t module) {
             modem_syscon_ll_enable_ble_timer_clock(SYSCON, true);
             modem_syscon_ll_enable_etm_clock(SYSCON, true);
             modem_syscon_ll_enable_wifibb_80x1_clock(SYSCON, true);
+            /* PHY_CALIBRATION_CLOCK_DEPS shape from the pinned
+             * modem_clock_impl.c: the full esp_phy_enable acquires the
+             * WIFI-BB clocks - reset pulse, main configure, 44M, APB -
+             * before calibration, and the BT-only IDF boot still has them
+             * on when bt_bb_v2_init_cmplx reads the wifi-AGC registers
+             * (0x20107cd0 via bt_agc_gain_set). The reduced phy path here
+             * skips that acquisition, so without it the WIFI-BB APB
+             * endpoint stays clockless and the first blob access wedges
+             * the whole HP bus. */
+            modem_syscon_ll_reset_wifibb(SYSCON);
+            modem_syscon_ll_clk_wifibb_configure(SYSCON, true);
+            modem_syscon_ll_enable_wifibb_44m_clock(SYSCON, true);
+            modem_syscon_ll_enable_wifi_apb_clock(SYSCON, true);
             modem_lpcon_ll_enable_coex_clock(LPCON, true);
+            { extern int ets_printf(const char *, ...); ets_printf("[LP] c\n"); }
             bt_clk_on = true;
+            {
+                extern int ets_printf(const char *, ...);
+                ets_printf("[P2L] c post bt_enable (no read)\n");
+            }
         }
         break;
     case PERIPH_BT_APB_MODULE:
         /* BT_APB_CLOCK_DEPS: BT_APB, ETM, SOC_PLL_SOURCE_CG, BT_MAC */
-        modem_syscon_ll_enable_bt_apb_clock(SYSCON, true);
+        { extern int ets_printf(const char *, ...); ets_printf("[P2F] apb_en\n"); } modem_syscon_ll_enable_bt_apb_clock(SYSCON, true);
         modem_syscon_ll_enable_modem_sec_apb_clock(SYSCON, true);
         break;
     case PERIPH_PHY_MODULE:
@@ -152,11 +183,11 @@ void modem_clock_module_enable(shared_periph_module_t module) {
     default:
         break;
     }
-    llgo_osal_crit_exit();
+    btclk_uncrit(btck);
 }
 
 void modem_clock_module_disable(shared_periph_module_t module) {
-    llgo_osal_crit_enter();
+    unsigned btck = btclk_crit();
     switch (module) {
     case PERIPH_BT_APB_MODULE:
         /* PERIPH_BT_MODULE holds a BLE_CLOCK_DEPS reference on BT_APB; do not
@@ -172,19 +203,21 @@ void modem_clock_module_disable(shared_periph_module_t module) {
     default:
         break;
     }
-    llgo_osal_crit_exit();
+    btclk_uncrit(btck);
 }
 
 void modem_clock_module_mac_reset(shared_periph_module_t module) {
     if (module != PERIPH_BT_MODULE) {
         return;
     }
-    llgo_osal_crit_enter();
+    { extern int ets_printf(const char *, ...);
+      ets_printf("[P2F] mac_reset enter\n"); }
+    unsigned btck = btclk_crit();
     modem_syscon_ll_reset_btmac(SYSCON);
     modem_syscon_ll_reset_btmac_apb(SYSCON);
     modem_syscon_ll_reset_ble_timer(SYSCON);
     modem_syscon_ll_reset_modem_sec(SYSCON);
-    llgo_osal_crit_exit();
+    btclk_uncrit(btck);
 }
 
 void modem_clock_select_lp_clock_source(shared_periph_module_t module,
@@ -192,7 +225,7 @@ void modem_clock_select_lp_clock_source(shared_periph_module_t module,
     if (module != PERIPH_BT_MODULE) {
         return;
     }
-    llgo_osal_crit_enter();
+    unsigned btck = btclk_crit();
     /* modem_clock_hal_select_ble_rtc_timer_lpclk_source shape: one source
      * enabled; this build's cfg selects main XTAL (btdm_lp default path). */
     modem_lpcon_ll_enable_ble_rtc_timer_slow_osc(LPCON, src == MODEM_CLOCK_LPCLK_SRC_RC_SLOW);
@@ -200,7 +233,48 @@ void modem_clock_select_lp_clock_source(shared_periph_module_t module,
     modem_lpcon_ll_enable_ble_rtc_timer_main_xtal(LPCON, src == MODEM_CLOCK_LPCLK_SRC_MAIN_XTAL);
     modem_lpcon_ll_enable_ble_rtc_timer_32k_xtal(LPCON, src == MODEM_CLOCK_LPCLK_SRC_XTAL32K);
     modem_lpcon_ll_set_ble_rtc_timer_divisor_value(LPCON, divider);
+    { extern int ets_printf(const char *, ...);
+      ets_printf("[P2F] lp_clk_sel src=%d div=%u conf=%08x\n", (int)src,
+          (unsigned)divider, LPCON->lp_timer_conf.val); }
+    btclk_uncrit(btck);
+}
+
+/* [S31-BT-P2 probe - NOT for commit] runtime gate handover, instrumented.
+ * Every previous handover variant clamped the FE domain map back to 0x4
+ * (IDF snapshot or ICG_MAP_FE); this one is the first true all-0x6 +
+ * FORCE_ON=0 handover. The PMU MAIN_STATE read dates which state the core
+ * actually rests in (its ICG code decides whether map bit1 or bit2 gates). */
+void llgo_bt_runtime_gate_handover(void) {
+    extern int ets_printf(const char *, ...);
+    volatile uint32_t *pmu = (volatile uint32_t *)0x20704000u;
+    uint32_t ms = pmu[0x1c0u / 4u];
+    ets_printf("[P2G] enter pmu_state cur=%u tar=%u last=%u\n",
+        (unsigned)((ms >> 25) & 0x7fu), (unsigned)((ms >> 18) & 0x7fu),
+        (unsigned)((ms >> 11) & 0x7fu));
+    llgo_osal_crit_enter();
+    SYSCON->clk_conf_force_on.val = 0u;
+    ets_printf("[P2G] force_on cleared\n");
+    modem_syscon_ll_set_bt_icg_bitmap(SYSCON, 0x6u);
+    modem_syscon_ll_set_modem_periph_icg_bitmap(SYSCON, 0x6u);
+    modem_syscon_ll_set_fe_icg_bitmap(SYSCON, 0x6u);
+    modem_syscon_ll_set_ieee802154_icg_bitmap(SYSCON, 0x6u);
+    modem_syscon_ll_set_wifi_icg_bitmap(SYSCON, 0x6u);
+    modem_syscon_ll_set_modem_apb_icg_bitmap(SYSCON, 0x6u);
+    modem_lpcon_ll_set_coex_icg_bitmap(LPCON, 0x6u);
+    modem_lpcon_ll_set_i2c_master_icg_bitmap(LPCON, 0x6u);
+    ets_printf("[P2G] maps all 0x6\n");
+    /* The per-domain st_map fields are latched: IDF's PMU driver pulses
+     * PMU_UPDATE_DIG_ICG_SWITCH (PMU+0xf8 bit28, write-trigger) after
+     * programming them. Without the pulse the maps stay at reset - every
+     * unforced modem access wedges (the Phase-2 agccd0 shape). */
+    { volatile uint32_t *sysclk = (volatile uint32_t *)0x20704000u;
+      sysclk[0xf8u / 4u] = (1u << 28);   /* PMU_IMM_SLEEP_SYSCLK.UPDATE_DIG_ICG_SWITCH */
+      sysclk[0x104u / 4u] = (1u << 31);  /* PMU_IMM_MODEM_ICG.UPDATE_DIG_ICG_MODEM_EN */ }
+    LPCON->clk_conf_force_on.val = 0x00000004u; /* I2C_MST only (IDF steady) */
+    LPCON->clk_conf_power_st.val = 0x66660000u;
+    ets_printf("[P2G] lpcon done\n");
     llgo_osal_crit_exit();
+    ets_printf("[P2G] handover done\n");
 }
 
 void modem_clock_deselect_lp_clock_source(shared_periph_module_t module) {

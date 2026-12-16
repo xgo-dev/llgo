@@ -87,6 +87,9 @@ func backendName(buf *uint8, n int32) int32 {
 	if n <= 0 {
 		return 0
 	}
+	if int(n) > 1<<20 {
+		return 0
+	}
 	dst := unsafe.Slice(buf, int(n))
 	copied := copy(dst[:len(dst)-1], name)
 	return int32(copied)

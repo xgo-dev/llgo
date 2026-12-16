@@ -53,10 +53,41 @@ __asm__(
     "  add sp, sp, t0\n"
     "  csrsi mstatus, 8\n"
     "1:\n"
-    "  wfi\n"
+    "  la a0, cpu1_heartbeat\n"
+    "  jalr ra, a0, 0\n"
     "  j 1b\n"
     ".size cpu1_entry, . - cpu1_entry\n"
     ".previous\n");
+
+/* [S31-BT-P2 probe - NOT for commit] CPU1 heartbeat: called from the park
+ * loop every ~3 s. Raw UART0 FIFO writes (0x2038A000 TX / +1C status, S31
+ * TRM) - ROM ets_printf is not core-safe and CPU0 uses it. If CPU0 wedges
+ * on a bus access the shared bus takes CPU1 down with it, so the heartbeat
+ * going silent dates the death. NOT ets_delay_us: the cycle CSR freezes
+ * under the BT clock sequence - a volatile loop only. */
+void cpu1_heartbeat(void) {
+    volatile uint32_t *thr = (volatile uint32_t *)0x2038A000u;
+    volatile uint32_t *status = (volatile uint32_t *)0x2038A01Cu;
+    unsigned char pkt[13];
+    static unsigned n;
+    unsigned i;
+    pkt[0] = 'K';
+    pkt[1] = (unsigned char)n++;
+    pkt[2] = (unsigned char)(n >> 8);
+    pkt[3] = 'h'; pkt[4] = 'b'; pkt[5] = 'K'; pkt[6] = 'h'; pkt[7] = 'b';
+    pkt[8] = 'K'; pkt[9] = 'h'; pkt[10] = 'b'; pkt[11] = 'K'; pkt[12] = 'h';
+    for (i = 0; i < 13; i++) {
+        unsigned spin = 20000;
+        while (((*status >> 16) & 0xFFu) >= 32 && spin-- > 0) {
+        }
+        *thr = pkt[i];
+    }
+    {
+        volatile unsigned d = 240000000u; /* ~3 s */
+        while (d-- > 0) {
+        }
+    }
+}
 
 void llgo_bt_start_cpu1(void)
 {

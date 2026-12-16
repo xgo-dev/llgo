@@ -99,7 +99,14 @@ const timeBlocking = uint32(0xffffffff)
 // corrupt state" condition.
 // btTrace is the bring-up trace hook (plain println: it goes straight to
 // the USB-serial console without touching the OSAL primitives).
-func btTrace(a string, id uintptr) { _, _ = a, id }
+func btTrace(a string, id uintptr) {
+	// bring-up probe: the freertos_shim bridge helper mirrors the text to
+	// the ROM UART bridge (ets_printf), where the bench capture listens.
+	llgoBtUartBridgeWrite(a, id)
+}
+
+//go:linkname llgoBtUartBridgeWrite C.llgo_bt_uart_bridge_trace
+func llgoBtUartBridgeWrite(a string, id uintptr)
 
 // parkIdle idles the core for one interrupt interval. Every blocking OSAL
 // primitive calls it before parking: the controller half of the stack is
@@ -265,7 +272,13 @@ func freeSem(h uintptr) {
 // identity discipline from the package comment: another goroutine runs while
 // we park and may overwrite the package variable, so the parked frame owns
 // the restore.
+var semProbeCount [64]int
+
 func semTake(h uintptr, tickMs uint32) (ok bool) {
+	if h > 0 && h < 64 && semProbeCount[h] < 3 {
+		semProbeCount[h]++
+		btTrace("semTake h=", h)
+	}
 	cSpNote()
 	if semByHandle(h) == nil {
 		return false
@@ -312,6 +325,10 @@ func semTake(h uintptr, tickMs uint32) (ok bool) {
 }
 
 func semGive(h uintptr) bool {
+	if h > 0 && h < 64 && semProbeCount[h] < 6 {
+		semProbeCount[h]++
+		btTrace("semGive h=", h)
+	}
 	if semByHandle(h) == nil {
 		return false
 	}
@@ -506,7 +523,11 @@ func queueSend(h uintptr, item uintptr, tickMs uint32, front bool) bool {
 }
 
 func queueSendInner(h uintptr, item uintptr, tickMs uint32, front bool) bool {
+	btTrace("qsend h=", h)
 	q := queueByHandle(h)
+	if q == nil {
+		btTrace("qsend nil q h=", h)
+	}
 	prev := curTaskValue()
 	defer func() { slotSet(prev) }()
 	buf := queueBufGet(q.itemSize)
@@ -573,9 +594,15 @@ var (
 )
 
 func queueBufGet(itemSize int) []byte {
+	/* defensive: a corrupt/negative itemSize must not reach unsafe.Slice
+	 * (panics kill the blob's task goroutines and hang bluedroid_init) */
+	if itemSize <= 0 || itemSize > 256 {
+		btTrace("qclamp itemSize=", uintptr(itemSize))
+		return make([]byte, 64)
+	}
 	queueBufMu.Lock()
 	for i := 0; i < queueBufLen; i++ {
-		if queueBufCaps[i] >= itemSize {
+		if queueBufCaps[i] >= itemSize && queueBufPtrs[i] != nil {
 			b := unsafe.Slice(queueBufPtrs[i], itemSize)
 			queueBufLen--
 			queueBufPtrs[i] = queueBufPtrs[queueBufLen]
@@ -607,6 +634,7 @@ func queueBufPut(b []byte) {
 const timerPollSlice = time.Millisecond
 
 func queueRecv(h uintptr, item uintptr, tickMs uint32) bool {
+	btTrace("qrecv h=", h)
 	blkEnter("qrecv")
 	defer blkLeave("qrecv")
 	qrCount++
