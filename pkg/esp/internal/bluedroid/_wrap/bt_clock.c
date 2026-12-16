@@ -52,7 +52,10 @@ static modem_lpcon_dev_t *const LPCON = (modem_lpcon_dev_t *)(uintptr_t)MODEM_LP
  * "0x6 gates the clocks off in HP_ACTIVE"; on the S31 the IDF stack runs
  * the radio fine with exactly these values, and the previous 0xF state
  * correlated with a dead radio. Match IDF bit-for-bit. */
-#define ICG_MAP_BT 0x4u
+#define ICG_MAP_BT 0x6u /* covers the PMU state the baremetal core actually
+                           * rests in: without pm state management the HP core
+                           * stays in state 1, and a state-2-only map (0x4)
+                           * gates BT off outside rf windows */
 #define ICG_MAP_FE 0x4u
 #define ICG_MAP_STD 0x6u
 

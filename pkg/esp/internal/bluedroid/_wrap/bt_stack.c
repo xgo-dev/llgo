@@ -285,6 +285,16 @@ void esp_phy_enable(int module) {
     (void)module;
     if (!llgo_wifi_phy_is_enabled_var) {
         llgo_osal_phy_enable();
+        /* llgo_osal_phy_enable ends its calibration window by zeroing
+         * CLK_CONF_FORCE_ON and restoring the IDF ICG maps. The IDF state
+         * works because IDF's power management moves the HP core into the
+         * ICG-covered states while the radio runs; this baremetal build has
+         * no such management, so the BT clocks programmed above would be
+         * gated again by the time the blob's first BB access lands (reads
+         * to 0x20102xxx then hang the whole HP bus, CPU0 and CPU1 with it).
+         * Keep the BT-domain clocks forced on for the life of the radio. */
+        *(volatile uint32_t *)0x20109C08u |=
+            (1u << 30) | (1u << 29) | (1u << 28) | (1u << 7) | (1u << 6) | (1u << 5);
         llgo_wifi_phy_is_enabled_var = 1;
     }
 }
