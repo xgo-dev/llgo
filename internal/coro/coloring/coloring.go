@@ -21,18 +21,12 @@ type Block struct {
 	Preds []*Block
 	Succs []*Block
 	Color Color
-
-	// HasInit records whether an instruction in this block matched needInits.
-	//
-	//	entry -> A(park) -> B(ret)
-	//	A.HasInit = true, B.HasInit = false, both exit AfterInit.
-	HasInit bool
 }
 
-// Function retains the block order of its LLVM definition.
+// Function indexes the colors and CFG edges observed during analysis.
 type Function struct {
 	Value  llvm.Value
-	Blocks []*Block
+	Blocks map[llvm.BasicBlock]*Block
 }
 
 // Analyze computes the exit color of each block. On a block's first visit it
@@ -46,55 +40,52 @@ func Analyze(fn llvm.Value, needInits func(llvm.Value) bool) Function {
 		return result
 	}
 
-	// entry -> K <- orphan: all three blocks keep their LLVM positions.
-	// Only entry reaches K in the worklist, so K.Preds = [entry].
-	basicBlocks := fn.BasicBlocks()
-	result.Blocks = make([]*Block, len(basicBlocks))
-	blocks := make(map[llvm.BasicBlock]*Block, len(basicBlocks))
-	for i, bb := range basicBlocks {
+	// entry -> K <- orphan: Blocks[orphan].Color = Unreachable, K.Preds = [entry].
+	result.Blocks = make(map[llvm.BasicBlock]*Block)
+	in := make(map[*Block]Color)
+	for bb := fn.FirstBasicBlock(); !bb.IsNil(); bb = llvm.NextBasicBlock(bb) {
 		block := &Block{Value: bb.AsValue()}
-		result.Blocks[i] = block
-		blocks[bb] = block
+		result.Blocks[bb] = block
+		in[block] = Unreachable
 	}
 
-	entry := result.Blocks[0]
-	in := make(map[*Block]Color, len(basicBlocks))
+	entry := result.Blocks[fn.EntryBasicBlock()]
 	in[entry] = BeforeInit
 	work := []*Block{entry}
 	for len(work) > 0 {
 		block := work[len(work)-1]
 		work = work[:len(work)-1]
+		out, tracksInput := in[block]
+		if !tracksInput {
+			continue
+		}
 		if block.Color == Unreachable {
 			bb := block.Value.AsBasicBlock()
 			if needInits != nil {
 				for inst := bb.FirstInstruction(); !inst.IsNil(); inst = llvm.NextInstruction(inst) {
 					if needInits(inst) {
-						block.HasInit = true
+						// H -> B(park) -> H: OUT[B] stays 10 for every
+						// input, including arrivals already on the worklist.
+						out = AfterInit
+						delete(in, block)
 						break
 					}
 				}
 			}
 			term := bb.LastInstruction()
 			for i := range term.SuccessorsCount() {
-				succ := blocks[term.Successor(i)]
+				succ := result.Blocks[term.Successor(i)]
 				block.Succs = append(block.Succs, succ)
 				succ.Preds = append(succ.Preds, block)
 			}
 		}
 
-		// entry -> H -> A(park) -> H: IN[H] grows from 01 to 11.
-		// OUT[A] stays 10 because A contains an init site.
-		out := in[block]
-		if block.HasInit {
-			out = AfterInit
-		}
 		if out == block.Color {
 			continue
 		}
 		block.Color = out
 		for _, succ := range block.Succs {
-			prev := in[succ]
-			if prev|out != prev {
+			if prev, tracksInput := in[succ]; tracksInput && prev|out != prev {
 				in[succ] = prev | out
 				work = append(work, succ)
 			}

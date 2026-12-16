@@ -1,132 +1,103 @@
 package coro
 
 import (
-	"slices"
-
+	"github.com/xgo-dev/llgo/internal/coro/coloring"
 	"github.com/xgo-dev/llvm"
 )
 
-// A: Panic$coro -> B: park. A needs the frame before recording the panic;
-// B inherits the initialized state.
-type mixedBlock struct {
-	firstOp    llvm.Value
-	preds      []llvm.BasicBlock
-	successors []llvm.BasicBlock
-	in, out    uint8
+type blockRewrite struct {
 	copyPrefix bool
+	initAt     llvm.Value
 }
 
-const (
-	mixedFirst uint8 = 1 << iota
-	mixedResumed
-	mixedBoth = mixedFirst | mixedResumed
-)
-
-func analyzeBody(fn llvm.Value) (map[llvm.BasicBlock]*mixedBlock, []llvm.Value, bool) {
-	blocks := make(map[llvm.BasicBlock]*mixedBlock)
+// A(park)/H -> K(ret): K is Mixed, so H can return without a frame.
+// A(park) -> K(ret) alone leaves K AfterInit and hasFastReturn false.
+func analyzeMixedBlocks(paths coloring.Function, needInits func(llvm.Value) bool) (map[*coloring.Block]blockRewrite, []llvm.Value, bool) {
+	rewrites := make(map[*coloring.Block]blockRewrite)
+	var work []*coloring.Block
 	var returns []llvm.Value
-	entry := fn.FirstBasicBlock()
-	if entry.IsNil() {
-		return blocks, returns, false
-	}
-	needsFrame := needInits(fn)
-	blocks[entry] = &mixedBlock{in: mixedFirst}
-	work := []llvm.BasicBlock{entry}
-	for len(work) > 0 {
-		bb := work[len(work)-1]
-		work = work[:len(work)-1]
-		info := blocks[bb]
-		if info.out == 0 {
-			for inst := bb.FirstInstruction(); !inst.IsNil(); inst = llvm.NextInstruction(inst) {
-				if needsFrame(inst) {
-					info.firstOp = inst
-					break
-				}
-			}
-			term := bb.LastInstruction()
-			if term.InstructionOpcode() == llvm.Ret {
-				returns = append(returns, term)
-			}
-			for i := range term.SuccessorsCount() {
-				next := term.Successor(i)
-				if blocks[next] == nil {
-					blocks[next] = new(mixedBlock)
-				}
-				info.successors = append(info.successors, next)
-				blocks[next].preds = append(blocks[next].preds, bb)
-			}
-		}
-
-		// Backedge: entry -> H -> B(park) -> H.
-		// H.in grows from first to mixed; B.out stays resumed.
-		out := info.in
-		if !info.firstOp.IsNil() {
-			out = mixedResumed
-		}
-		if info.out == out {
+	var hasFastReturn bool
+	entry := paths.Value.EntryBasicBlock()
+	for bb := entry; !bb.IsNil(); bb = llvm.NextBasicBlock(bb) {
+		block := paths.Blocks[bb]
+		if block != nil && block.Color == coloring.Unreachable {
 			continue
 		}
-		info.out = out
-		for _, next := range info.successors {
-			succ := blocks[next]
-			if succ.in|out != succ.in {
-				succ.in |= out
-				work = append(work, next)
-			}
+		term := bb.LastInstruction()
+		if term.InstructionOpcode() == llvm.Ret {
+			returns = append(returns, term)
+			hasFastReturn = hasFastReturn || (block != nil && block.Color&coloring.BeforeInit != 0)
 		}
-	}
 
-	// entry → park → K(ret), entry → K: K.out = mixedBoth.
-	// K can return without entering the coroutine frame.
-	hasFastReturn := slices.ContainsFunc(returns, func(ret llvm.Value) bool {
-		return blocks[ret.InstructionParent()].out&mixedFirst != 0
-	})
-
-	for _, info := range blocks {
-		if info.firstOp.IsNil() || info.in != mixedBoth {
+		// A(park)/H -> P -> B(park): IN[B] = OUT[P] = 11, OUT[B] = 10.
+		// Entry always starts BeforeInit.
+		if block == nil || block.Color != coloring.AfterInit {
 			continue
 		}
-		// P: work; park -> use. Keep the park and use shared, copy work.
-		// Leading PHIs alone can be rewired on the park's incoming edges.
-		for inst := info.firstOp.InstructionParent().FirstInstruction(); inst != info.firstOp; inst = llvm.NextInstruction(inst) {
-			if inst.InstructionOpcode() != llvm.PHI {
-				info.copyPrefix = true
+		var in coloring.Color
+		if bb == entry {
+			in = coloring.BeforeInit
+		}
+		for _, pred := range block.Preds {
+			in |= pred.Color
+			if in == coloring.Mixed {
 				break
 			}
 		}
+		if in&coloring.BeforeInit == 0 {
+			continue
+		}
+		// entry: park -> {initAt: park}. A(park)/H -> B: tick, park
+		// -> B gets {copyPrefix: true, initAt: park}. Leading PHIs can be rewired.
+		var rewrite blockRewrite
+		for inst := bb.FirstInstruction(); !inst.IsNil(); inst = llvm.NextInstruction(inst) {
+			if needInits(inst) {
+				rewrite.initAt = inst
+				rewrites[block] = rewrite
+				break
+			}
+			if in == coloring.Mixed && inst.InstructionOpcode() != llvm.PHI {
+				rewrite.copyPrefix = true
+			}
+		}
+		if in != coloring.Mixed {
+			continue
+		}
 		// Direct: A(park) -> B, H -> B. Neither predecessor needs copying.
 		// Parallel: A -> P/Q, H -> P. Only the mixed arm P enters the worklist.
-		for _, pred := range info.preds {
-			if blocks[pred].out == mixedBoth {
+		for _, pred := range block.Preds {
+			if pred.Color == coloring.Mixed {
 				work = append(work, pred)
 			}
 		}
 	}
+
 	for len(work) > 0 {
-		bb := work[len(work)-1]
+		block := work[len(work)-1]
 		work = work[:len(work)-1]
 		for {
-			info := blocks[bb]
-			if info.copyPrefix {
+			rewrite := rewrites[block]
+			if rewrite.copyPrefix {
 				break
 			}
-			info.copyPrefix = true
+			rewrite.copyPrefix = true
+			rewrites[block] = rewrite
 			// Chain: A/H -> P -> Q -> B. Walk Q, P without branching.
-			if len(info.preds) == 1 && blocks[info.preds[0]].out == mixedBoth {
-				bb = info.preds[0]
+			if len(block.Preds) == 1 && block.Preds[0].Color == coloring.Mixed {
+				block = block.Preds[0]
 				continue
 			}
 			// Join: P(mixed), Q(resumed) -> R -> B. Copy R and follow P.
 			// A previously marked predecessor ends a cycle or a shared arm.
-			for _, pred := range info.preds {
-				if blocks[pred].out == mixedBoth && !blocks[pred].copyPrefix {
+			for _, pred := range block.Preds {
+				if pred.Color == coloring.Mixed && !rewrites[pred].copyPrefix {
 					work = append(work, pred)
 				}
 			}
 			break
 		}
 	}
-	return blocks, returns, hasFastReturn
+	return rewrites, returns, hasFastReturn
 }
 
 // A -> B: store &n -> park
@@ -149,7 +120,9 @@ func stackAddressStores(fn llvm.Value) map[llvm.Value]bool {
 		}
 		switch inst.InstructionOpcode() {
 		case llvm.Store:
-			if use == inst.OperandUse(0) {
+			// entry: alloca -> __llgo_defer_init: store &jmpbuf -> body
+			// Defer lowering clears this address, so the store needs no frame.
+			if use == inst.OperandUse(0) && inst.InstructionParent().AsValue().Name() != "__llgo_defer_init" {
 				stores[inst] = true
 			}
 		case llvm.GetElementPtr, llvm.PHI, llvm.Select:

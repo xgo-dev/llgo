@@ -1,6 +1,9 @@
 package coro
 
-import "github.com/xgo-dev/llvm"
+import (
+	"github.com/xgo-dev/llgo/internal/coro/coloring"
+	"github.com/xgo-dev/llvm"
+)
 
 type mixedParkEdge struct {
 	term llvm.Value
@@ -10,16 +13,24 @@ type mixedParkEdge struct {
 }
 
 // A(park)/H -> P -> B: H -> P.first -> init -> B, A -> P -> B.
-func genMixedPaths(fn llvm.Value, blocks map[llvm.BasicBlock]*mixedBlock) (llvm.Value, map[llvm.Value][]llvm.Value, []mixedParkEdge) {
+func genMixedPaths(paths coloring.Function, rewrites map[*coloring.Block]blockRewrite) (rewrittenBody, []mixedParkEdge) {
+	fn := paths.Value
 	ctx := fn.Type().Context()
 	b := ctx.NewBuilder()
 	defer b.Dispose()
-	order := fn.BasicBlocks()
+	outColors := make(map[llvm.BasicBlock]coloring.Color, len(paths.Blocks))
 	var sites []llvm.BasicBlock
 	prefixes := make(map[llvm.BasicBlock]llvm.BasicBlock)
-	for _, bb := range order {
-		info := blocks[bb]
-		if info == nil || info.firstOp.IsNil() || info.in&mixedFirst == 0 {
+	type edgeKey struct{ from, to llvm.BasicBlock }
+	inputs := make(map[edgeKey][]llvm.Value)
+	entry := fn.EntryBasicBlock()
+	for bb := entry; !bb.IsNil(); bb = llvm.NextBasicBlock(bb) {
+		block := paths.Blocks[bb]
+		if block != nil {
+			outColors[bb] = block.Color
+		}
+		initAt := rewrites[block].initAt
+		if initAt.IsNil() {
 			continue
 		}
 		sites = append(sites, bb)
@@ -27,59 +38,64 @@ func genMixedPaths(fn llvm.Value, blocks map[llvm.BasicBlock]*mixedBlock) (llvm.
 		for start.InstructionOpcode() == llvm.PHI {
 			start = llvm.NextInstruction(start)
 		}
-		if start != info.firstOp || bb == fn.EntryBasicBlock() {
-			prefix := splitBeforePark(b, info.firstOp)
+		if start != initAt || bb == entry {
+			prefix := splitBeforePark(b, initAt)
 			b.SetInsertPointAtEnd(prefix)
 			b.CreateBr(bb)
 			prefixes[bb] = prefix
-			blocks[prefix] = &mixedBlock{out: info.in}
+			// H(01)/A(10) -> prefix -> B(park): prefix inherits IN[B] = 11.
+			if bb == entry {
+				outColors[prefix] = coloring.BeforeInit
+			}
+			for _, pred := range block.Preds {
+				outColors[prefix] |= pred.Color
+			}
+			inputs[edgeKey{prefix, bb}] = nil
+		} else {
+			for _, pred := range block.Preds {
+				if pred.Color&coloring.BeforeInit != 0 {
+					inputs[edgeKey{pred.Value.AsBasicBlock(), bb}] = nil
+				}
+			}
 		}
 	}
 
 	// H: %x = tick() -> B: park -> use(%x). After splitting, H -> B
 	// carries %x. Solve all sites on this CFG before cloning or redirecting.
 	live := analyzeLiveness(sites...)
-	type edgeKey struct{ from, to llvm.BasicBlock }
-	inputs := make(map[edgeKey][]llvm.Value)
-	for _, site := range sites {
-		preds := blocks[site].preds
-		if prefix := prefixes[site]; !prefix.IsNil() {
-			preds = []llvm.BasicBlock{prefix}
-		}
-		for _, pred := range preds {
-			key := edgeKey{pred, site}
-			if _, seen := inputs[key]; !seen && blocks[pred].out&mixedFirst != 0 {
-				inputs[key] = live.onEdge(pred, site)
-			}
-		}
+	for key := range inputs {
+		inputs[key] = live.onEdge(key.from, key.to)
 	}
 	first := make(map[llvm.BasicBlock]llvm.BasicBlock)
 	original := make(map[llvm.BasicBlock]llvm.BasicBlock)
-	for _, bb := range order {
-		info := blocks[bb]
-		if info == nil {
+	vmap := llvm.NewValueToValueMap()
+	defer vmap.Dispose()
+	var clones []llvm.BasicBlock
+	for bb := fn.FirstBasicBlock(); !bb.IsNil(); bb = llvm.NextBasicBlock(bb) {
+		block := paths.Blocks[bb]
+		if !rewrites[block].copyPrefix {
 			continue
 		}
 		prefix := bb
 		if split := prefixes[bb]; !split.IsNil() {
 			prefix = split
 		}
-		if !info.copyPrefix {
-			continue
-		}
-		clone := prefix.CloneBasicBlock(".first")
+		clone := prefix.CloneBasicBlock(vmap, ".first")
+		vmap.Set(prefix.AsValue(), clone.AsValue())
+		clones = append(clones, clone)
 		clone.MoveBefore(prefix)
 		first[prefix], original[clone] = clone, prefix
-		blocks[prefix].out = mixedResumed
-		blocks[clone] = &mixedBlock{out: mixedFirst}
+		outColors[prefix] = coloring.AfterInit
+		outColors[clone] = coloring.BeforeInit
 
 		// A(park)/H -> P: H enters P.first; A keeps its edge to P.
 		// If a predecessor already has a first copy, wire that copy.
-		for _, pred := range info.preds {
+		for _, incoming := range block.Preds {
+			pred := incoming.Value.AsBasicBlock()
 			if copy := first[pred]; !copy.IsNil() {
 				pred = copy
 			}
-			if blocks[pred].out != mixedFirst {
+			if outColors[pred] != coloring.BeforeInit {
 				continue
 			}
 			term := pred.LastInstruction()
@@ -159,6 +175,9 @@ func genMixedPaths(fn llvm.Value, blocks map[llvm.BasicBlock]*mixedBlock) (llvm.
 			copyInst = llvm.NextInstruction(copyInst)
 		}
 	}
+	// P -> Q, P.first -> Q.first: repair PHIs using their original predecessor
+	// names first, then remap the copies' values and embedded block addresses.
+	llvm.RemapInstructionsInBlocks(clones, vmap)
 
 	for _, values := range inputs {
 		for i, v := range values {
@@ -175,7 +194,7 @@ func genMixedPaths(fn llvm.Value, blocks map[llvm.BasicBlock]*mixedBlock) (llvm.
 				continue
 			}
 			pred := term.InstructionParent()
-			if info := blocks[pred]; info == nil || info.out != mixedFirst {
+			if outColors[pred] != coloring.BeforeInit {
 				continue
 			}
 			if source := original[pred]; !source.IsNil() {
@@ -190,7 +209,7 @@ func genMixedPaths(fn llvm.Value, blocks map[llvm.BasicBlock]*mixedBlock) (llvm.
 		}
 	}
 	if len(edges) == 0 {
-		return llvm.Value{}, copies, edges
+		return rewrittenBody{copies: copies}, edges
 	}
 
 	init := ctx.AddBasicBlock(fn, "coro.entry")
@@ -236,7 +255,7 @@ func genMixedPaths(fn llvm.Value, blocks map[llvm.BasicBlock]*mixedBlock) (llvm.
 			var preds []llvm.BasicBlock
 			for i := range phi.IncomingCount() {
 				pred, v := phi.IncomingBlock(i), phi.IncomingValue(i)
-				if info := blocks[pred]; info != nil && info.out == mixedFirst {
+				if outColors[pred] == coloring.BeforeInit {
 					old[pred] = v
 				} else {
 					kept, preds = append(kept, v), append(preds, pred)
@@ -267,7 +286,7 @@ func genMixedPaths(fn llvm.Value, blocks map[llvm.BasicBlock]*mixedBlock) (llvm.
 			phi = next
 		}
 	}
-	return handle, copies, edges
+	return rewrittenBody{handle: handle, outColors: outColors, copies: copies}, edges
 }
 
 // entry -> init <- Q.first: v.in = phi [undef, entry], [v.first, Q.first].

@@ -2,9 +2,9 @@ package coro
 
 import "github.com/xgo-dev/llgo/internal/callgraph"
 
-// visitSCCs uses Tarjan's postorder over caller → callee edges. Popping B's
-// group before visiting A → B's caller lets A use B's finished colors.
-func visitSCCs(g *callgraph.Graph, visit func([]*callgraph.Node)) {
+// visitSCCs visits each node once as its component is popped.
+// A -> B <-> C: visit B and C in stack order before their caller A.
+func visitSCCs(g *callgraph.Graph, visit func(*callgraph.Node)) {
 	// Positive indices identify active nodes, zero is unseen, and -1 is done.
 	index := make(map[*callgraph.Node]int, len(g.Nodes))
 	var stack []*callgraph.Node
@@ -25,11 +25,10 @@ func visitSCCs(g *callgraph.Graph, visit func([]*callgraph.Node)) {
 			}
 		}
 		if low == id {
-			members := stack[start:]
-			for _, member := range members {
+			for _, member := range stack[start:] {
 				index[member] = -1
+				visit(member)
 			}
-			visit(members)
 			stack = stack[:start]
 		}
 		return low

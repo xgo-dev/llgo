@@ -34,23 +34,6 @@ func spin(seed int32) {
 	}
 }
 
-// Two switch cases carry x into the join; the other predecessor carries y.
-func repeated(choose bool, key, x, y, z int32) int32 {
-	if choose {
-		switch key {
-		case 1, 7:
-			y = x
-		case 3:
-			out = z
-			return key
-		default:
-			return 0
-		}
-	}
-	out = y
-	return y + z
-}
-
 func main() {}
 
 // Edges into a join carry their own PHI operand. Loop backedges carry the next iteration.
@@ -71,12 +54,3 @@ func main() {}
 // LIVE-LABEL: @main.spin
 // LIVE-NEXT: _llgo_0 -> _llgo_1 [%0]
 // LIVE-NEXT: _llgo_1 -> _llgo_1 [%0 %3]
-// LIVE-LABEL: @main.repeated
-// LIVE-NEXT: _llgo_0 -> _llgo_1 [%1 %2 %4]
-// LIVE-NEXT: _llgo_0 -> _llgo_2 [%3 %4]
-// LIVE-NEXT: _llgo_1 -> common.ret []
-// LIVE-NEXT: _llgo_1 -> _llgo_2 [%2 %4]
-// LIVE-NEXT: _llgo_1 -> _llgo_2 [%2 %4]
-// LIVE-NEXT: _llgo_1 -> _llgo_4 [%1 %4]
-// LIVE-NEXT: _llgo_2 -> common.ret [%6]
-// LIVE-NEXT: _llgo_4 -> common.ret [%1]

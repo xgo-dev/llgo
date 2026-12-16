@@ -32,69 +32,75 @@ func (c *Coro) Collect(mod llvm.Module) {
 	c.mu.Unlock()
 }
 
-// Transform analyzes the collected modules together before lowering any body.
+// Transform visits functions in call graph order across the collected modules.
 // For example, a go statement in q can reach p.F in another LLVM context.
 func (c *Coro) Transform() error {
 	graph := callgraph.Build(c.mods)
-	roots := goroutineRoots(graph)
-	var analysis coloring.Analysis
-	var order []*callgraph.Node
-	visitSCCs(graph, func(nodes []*callgraph.Node) {
-		for _, node := range nodes {
-			analysis.Analyze(node, callNeedsInit(node))
-		}
-		order = append(order, nodes...)
-	})
-	targets := make(map[llvm.Value]bodyTarget)
-	dualPass{graph: graph, roots: roots, analysis: &analysis, targets: targets}.runPass()
+	dual := dualPass{graph: graph, goRoots: goroutineRoots(graph)}
+	targets := dual.runPass()
 
-	// p.F and an available_externally definition in q share a node. Lower
-	// each selected body in that node's turn, using its own LLVM context.
+	// p.F and its available_externally copy share a node. Each definition
+	// supplies the prototype in its own LLVM module.
 	definitions := make(map[*callgraph.Node][]llvm.Value)
-	for fn := range targets {
-		node := graph.Nodes[fn]
-		definitions[node] = append(definitions[node], fn)
+	for fn, node := range graph.Nodes {
+		if !fn.IsDeclaration() {
+			definitions[node] = append(definitions[node], fn)
+		}
 	}
 	exits := make(map[llvm.Module][]bodyExit)
-	for _, node := range order {
-		for _, fn := range definitions[node] {
-			target := targets[fn]
-			// ordinary caller → f        coroutine caller → f$coro
-			// Materialize f$coro before either pass rewrites the selected body.
-			if target.value.IsDeclaration() {
-				name := target.value.Name()
-				clone := fn.CloneFunction()
-				target.value.ReplaceAllUsesWith(clone)
-				target.value.EraseFromParentAsFunction()
-				clone.SetName(name)
-				if sp := clone.Subprogram(); !sp.IsNil() && sp != fn.Subprogram() {
-					sp.SetSubprogramLinkageName(name)
-				}
-				target.value = clone
-				targets[fn] = target
-			}
-			if hasMustTailCall(target.value) {
+	seen := make(map[bodyTarget]bool)
+	visitSCCs(graph, func(node *callgraph.Node) {
+		target, ok := targets[node]
+		if !ok || seen[target] {
+			return
+		}
+		// A call to Read and a direct call to Read$coro can select the same body.
+		seen[target] = true
+		for _, source := range definitions[target.source] {
+			if hasMustTailCall(source) {
 				continue
 			}
-			dp := deferPanicPass{fn: target.value}
-			dp.runPass()
-			paths := target.paths
-			if !dp.panicOut.IsNil() || paths.Value != target.value {
-				// A newly created panic.out or a cloned body has its own CFG.
-				paths = coloring.Function{}
+			fn := source
+			mod := source.GlobalParent()
+			if source.Name() != target.symbol {
+				fn = source.CloneFunction()
+				if decl := mod.NamedFunction(target.symbol); !decl.IsNil() && decl.IsDeclaration() {
+					decl.ReplaceAllUsesWith(fn)
+					decl.EraseFromParentAsFunction()
+				}
+				fn.SetName(target.symbol)
+				if sp := fn.Subprogram(); !sp.IsNil() && sp != source.Subprogram() {
+					sp.SetSubprogramLinkageName(target.symbol)
+				}
 			}
-			body := rewriteBodyPass{fn: target.value, paths: paths, handwritten: target.handwritten}
+
+			needsInit := needInits(fn)
+			paths := coloring.Analyze(fn, needsInit)
+			// entry(01) -> return(01), orphan(00): the body can stay ordinary.
+			var color coloring.Color
+			for _, block := range paths.Blocks {
+				color |= block.Color
+			}
+			if color == coloring.BeforeInit {
+				continue
+			}
+
+			dp := deferPanicPass{fn: fn}
+			dp.runPass()
+			// park/bypass -> rethrow -> panic.out: the new exit inherits Mixed.
+			if !dp.panicOut.IsNil() {
+				needsInit = needInits(fn)
+				paths = coloring.Analyze(fn, needsInit)
+			}
+			body := rewriteBodyPass{paths: paths, needsInit: needsInit}
 			body.runPass()
-			target.hasFastReturn = body.result.hasFastReturn
-			targets[fn] = target
-			ret := rewriteRetPass{body: body.result, panicOut: dp.panicOut}
+			ret := rewriteRetPass{body: body.result}
 			ret.runPass()
-			// K.fast: ret %v | K -> final: phi [%v, K]. Repair both uses on the final CFG.
-			rebuildSSA(target.value, body.result.copies)
-			mod := fn.GlobalParent()
+			dp.publishPanicMarker(body.result.handle, ret.exit)
+			rebuildSSA(fn, body.result.copies)
 			exits[mod] = append(exits[mod], ret.exit)
 		}
-	}
+	})
 
 	opts := llvm.NewPassBuilderOptions()
 	defer opts.Dispose()
@@ -102,7 +108,7 @@ func (c *Coro) Transform() error {
 		// TODO: rewriteCall should expand calls before splitting. For example,
 		// a coroutine caller must await a child that hands back a handle.
 		parkPass{mod: mod, exits: exits[mod]}.runPass()
-		if err := mod.RunPasses("coro-early,function(simplifycfg,instcombine<no-verify-fixpoint>),cgscc(coro-split)", llvm.TargetMachine{}, opts); err != nil {
+		if err := mod.RunPasses("coro-early,cgscc(coro-split)", llvm.TargetMachine{}, opts); err != nil {
 			return fmt.Errorf("split coroutines: %w", err)
 		}
 		rewriteResumes(mod)
@@ -111,22 +117,6 @@ func (c *Coro) Transform() error {
 		}
 	}
 	return nil
-}
-
-// A -> call %f -> {B, unknown}
-// The unknown target makes the call a candidate even when B is ordinary.
-func callNeedsInit(node *callgraph.Node) func(llvm.Value) bool {
-	sites := make(map[llvm.Value]bool)
-	for _, edge := range node.Unresolved {
-		sites[edge.Site] = true
-	}
-	for _, edge := range node.Out {
-		fn := edge.Callee.Func
-		if isBodyCallee(fn) || (fn.IsDeclaration() && fn.Name() != "llgo.ready") {
-			sites[edge.Site] = true
-		}
-	}
-	return func(inst llvm.Value) bool { return sites[inst] }
 }
 
 // A musttail call owns its ret. Both passes must skip that body until tail

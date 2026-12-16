@@ -1,6 +1,9 @@
 package coro
 
-import "github.com/xgo-dev/llvm"
+import (
+	"github.com/xgo-dev/llgo/internal/coro/coloring"
+	"github.com/xgo-dev/llvm"
+)
 
 type bodyExit struct {
 	block  llvm.BasicBlock
@@ -8,58 +11,57 @@ type bodyExit struct {
 }
 
 type rewriteRetPass struct {
-	body     rewrittenBody
-	panicOut llvm.BasicBlock
-	exit     bodyExit
+	body rewrittenBody
+	exit bodyExit
 }
 
 func (p *rewriteRetPass) runPass() {
 	body := p.body
 	fn := body.handle.InstructionParent().Parent()
-	var slow, exceptional []llvm.Value
-	if body.blocks != nil {
-		slow, exceptional = splitMixedReturns(fn, p.panicOut, body.blocks, body.returns, body.copies)
-	} else {
-		// entry(begin) → L or panic.out: every return is frame-owned.
-		for _, bb := range fn.BasicBlocks() {
-			if term := bb.LastInstruction(); term.InstructionOpcode() == llvm.Ret {
-				if bb == p.panicOut {
-					exceptional = append(exceptional, term)
-				} else {
-					slow = append(slow, term)
-				}
-			}
-		}
-	}
+	returns := splitMixedReturns(fn, body.outColors, body.copies)
 	b := fn.Type().Context().NewBuilder()
 	defer b.Dispose()
-	p.exit = emitCoroExit(b, body.handle, slow, exceptional)
+	p.exit = emitCoroExit(b, body.handle, returns)
 }
 
 // Separate the shared suffix so coro.begin dominates each frame-owned return.
 //
 //	entry ──────────┐           entry ─────→ P.fast → K.fast: ret
 //	      ↳ begin ──┴→ P → K            ↳ begin → P → K: slow
-func splitMixedReturns(fn llvm.Value, panicOut llvm.BasicBlock, blocks map[llvm.BasicBlock]*mixedBlock, returns []llvm.Value, copies map[llvm.Value][]llvm.Value) (slow, exceptional []llvm.Value) {
+func splitMixedReturns(fn llvm.Value, outColors map[llvm.BasicBlock]coloring.Color, copies map[llvm.Value][]llvm.Value) []llvm.Value {
+	var returns []llvm.Value
 	var region []llvm.BasicBlock
 	fast := make(map[llvm.BasicBlock]llvm.BasicBlock)
-	for _, ret := range returns {
-		bb := ret.InstructionParent()
-		switch blocks[bb].out {
-		case mixedFirst:
+	// entry -> Panic$coro -> panic.out(ret): the new exit has no old color.
+	// Follow the current LLVM edges to find it and to exclude disconnected exits.
+	entry := fn.EntryBasicBlock()
+	seen := map[llvm.BasicBlock]bool{entry: true}
+	work := []llvm.BasicBlock{entry}
+	for len(work) > 0 {
+		bb := work[len(work)-1]
+		work = work[:len(work)-1]
+		term := bb.LastInstruction()
+		for i := range term.SuccessorsCount() {
+			succ := term.Successor(i)
+			if !seen[succ] {
+				seen[succ] = true
+				work = append(work, succ)
+			}
+		}
+		if term.InstructionOpcode() != llvm.Ret {
 			continue
-		case mixedBoth:
+		}
+		switch outColors[bb] {
+		case coloring.BeforeInit:
+			continue
+		case coloring.Mixed:
 			region = append(region, bb)
 			fast[bb] = llvm.BasicBlock{}
 		}
-		if bb == panicOut {
-			exceptional = append(exceptional, ret)
-		} else {
-			slow = append(slow, ret)
-		}
+		returns = append(returns, term)
 	}
 	if len(region) == 0 {
-		return
+		return returns
 	}
 
 	// H/A → P → K1,K2: both returns reach P. Mark it once on the original CFG.
@@ -71,7 +73,7 @@ func splitMixedReturns(fn llvm.Value, panicOut llvm.BasicBlock, blocks map[llvm.
 				continue
 			}
 			pred := term.InstructionParent()
-			if _, seen := fast[pred]; !seen && blocks[pred] != nil && blocks[pred].out == mixedBoth {
+			if _, seen := fast[pred]; !seen && outColors[pred] == coloring.Mixed {
 				fast[pred] = llvm.BasicBlock{}
 				region = append(region, pred)
 			}
@@ -84,8 +86,13 @@ func splitMixedReturns(fn llvm.Value, panicOut llvm.BasicBlock, blocks map[llvm.
 	}
 	inputs := make(map[llvm.BasicBlock]*phiInputs)
 	order := fn.BasicBlocks()
+	vmap := llvm.NewValueToValueMap()
+	defer vmap.Dispose()
+	clones := make([]llvm.BasicBlock, 0, len(region))
 	for _, bb := range region {
-		clone := bb.CloneBasicBlock(".fast")
+		clone := bb.CloneBasicBlock(vmap, ".fast")
+		vmap.Set(bb.AsValue(), clone.AsValue())
+		clones = append(clones, clone)
 		clone.MoveBefore(bb)
 		fast[bb] = clone
 		if bb.FirstInstruction().InstructionOpcode() == llvm.PHI {
@@ -101,7 +108,7 @@ func splitMixedReturns(fn llvm.Value, panicOut llvm.BasicBlock, blocks map[llvm.
 				continue
 			}
 			term := pred.LastInstruction()
-			if info := blocks[bb]; pred != bb || (info != nil && info.out == mixedFirst) {
+			if pred != bb || outColors[bb] == coloring.BeforeInit {
 				for i := range term.OperandsCount() {
 					dest := term.Operand(i)
 					if dest.IsBasicBlock() {
@@ -175,10 +182,13 @@ func splitMixedReturns(fn llvm.Value, panicOut llvm.BasicBlock, blocks map[llvm.
 			alt = llvm.NextInstruction(alt)
 		}
 	}
-	return
+	// P.fast -> K.fast: the store in P.fast must save blockaddress(@f, %K.fast)
+	// as well as listing K.fast in the indirectbr.
+	llvm.RemapInstructionsInBlocks(clones, vmap)
+	return returns
 }
 
-func emitCoroExit(b llvm.Builder, handle llvm.Value, slow, exceptional []llvm.Value) bodyExit {
+func emitCoroExit(b llvm.Builder, handle llvm.Value, returns []llvm.Value) bodyExit {
 	fn := handle.InstructionParent().Parent()
 	mod := fn.GlobalParent()
 	ctx := mod.Context()
@@ -192,7 +202,7 @@ func emitCoroExit(b llvm.Builder, handle llvm.Value, slow, exceptional []llvm.Va
 	suspend := intrinsic("llvm.coro.suspend")
 	retType := fn.GlobalValueType().ReturnType()
 	directResult := retType.TypeKind() != llvm.VoidTypeKind
-	var final, publish llvm.BasicBlock
+	var final llvm.BasicBlock
 	var result llvm.Value
 	// Two native returns feed one final suspend:
 	//
@@ -202,30 +212,18 @@ func emitCoroExit(b llvm.Builder, handle llvm.Value, slow, exceptional []llvm.Va
 	//
 	// At coro.end, coro.out takes %result from coro.final. parkPass adds
 	// the zero input for each ordinary suspension of this value-returning body.
-	if len(slow)+len(exceptional) != 0 {
+	if len(returns) != 0 {
 		final = ctx.InsertBasicBlock(end, "coro.final")
 		b.SetInsertPointAtEnd(final)
-		var panicked llvm.Value
-		if len(slow) != 0 && len(exceptional) != 0 {
-			panicked = b.CreatePHI(ctx.Int1Type(), "coro.panicked")
-			for _, ret := range slow {
-				panicked.AddIncoming([]llvm.Value{no}, []llvm.BasicBlock{ret.InstructionParent()})
-			}
-		}
-		if directResult && len(slow) != 0 {
+		if directResult {
 			result = b.CreatePHI(retType, "coro.result")
 			// ret %v → final(%result) → suspend. The bundle keeps the complete
 			// return operand, including a tuple, available after CoroSplit.
 			b.CreateSideEffect("llgo.coro.result", []llvm.Value{result})
 		}
-		state := b.CreateCall(suspend.GlobalValueType(), suspend, []llvm.Value{none, yes}, "")
-		if len(exceptional) == 0 {
-			b.CreateBr(end)
-		}
-		redirectReturns(b, final, result, slow)
-		if len(exceptional) != 0 {
-			publish = rewriteDeferReturns(b, exceptional, end, handle, state, result, panicked)
-		}
+		b.CreateCall(suspend.GlobalValueType(), suspend, []llvm.Value{none, yes}, "")
+		b.CreateBr(end)
+		redirectReturns(b, final, result, returns)
 	}
 
 	b.SetInsertPointAtEnd(end)
@@ -233,9 +231,6 @@ func emitCoroExit(b llvm.Builder, handle llvm.Value, slow, exceptional []llvm.Va
 	if !result.IsNil() {
 		exit.result = b.CreatePHI(retType, "coro.out")
 		exit.result.AddIncoming([]llvm.Value{result}, []llvm.BasicBlock{final})
-		if !publish.IsNil() {
-			exit.result.AddIncoming([]llvm.Value{llvm.ConstNull(retType)}, []llvm.BasicBlock{publish})
-		}
 	}
 	coroEnd := intrinsic("llvm.coro.end")
 	b.CreateCall(coroEnd.GlobalValueType(), coroEnd, []llvm.Value{handle, no, none}, "")
@@ -261,37 +256,4 @@ func redirectReturns(b llvm.Builder, final llvm.BasicBlock, result llvm.Value, r
 		b.CreateBr(final)
 		ret.EraseFromParentAsInstruction()
 	}
-}
-
-// recover.return ─┬→ final suspend → end
-// panic.out ──────┘                ↳ publish → end
-// Final suspend clears the resume slot. Only an escaping panic replaces it
-// with the marker on the outward (-1) edge.
-func rewriteDeferReturns(b llvm.Builder, exceptional []llvm.Value, end llvm.BasicBlock, handle, state, result, panicked llvm.Value) llvm.BasicBlock {
-	mod := end.Parent().GlobalParent()
-	ctx := mod.Context()
-	final := state.InstructionParent()
-	yes := llvm.ConstInt(ctx.Int1Type(), 1, false)
-	if panicked.IsNil() {
-		panicked = yes
-	} else {
-		for _, ret := range exceptional {
-			panicked.AddIncoming([]llvm.Value{yes}, []llvm.BasicBlock{ret.InstructionParent()})
-		}
-	}
-	publish := ctx.InsertBasicBlock(end, "coro.publish.panic")
-	b.SetInsertPointAtEnd(final)
-	outward := b.CreateICmp(llvm.IntEQ, state, llvm.ConstInt(ctx.Int8Type(), 255, false), "coro.final.out")
-	b.CreateCondBr(b.CreateAnd(outward, panicked, ""), publish, end)
-	b.SetInsertPointAtEnd(publish)
-	marker := mod.NamedGlobal("panic_marker")
-	if marker.IsNil() {
-		marker = llvm.AddGlobal(mod, ctx.Int8Type(), "panic_marker")
-		marker.SetInitializer(llvm.ConstNull(ctx.Int8Type()))
-		marker.SetLinkage(llvm.LinkOnceODRLinkage)
-	}
-	b.CreateStore(marker, handle)
-	b.CreateBr(end)
-	redirectReturns(b, final, result, exceptional)
-	return publish
 }

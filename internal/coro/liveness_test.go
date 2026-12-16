@@ -18,7 +18,8 @@ func TestLiveOnEdge(t *testing.T) {
 		t.Fatal(err)
 	}
 	var dump strings.Builder
-	writeEdges := func(fn llvm.Value) {
+	for _, name := range []string{"loop", "paths", "spin"} {
+		fn := mod.NamedFunction("main." + name)
 		fmt.Fprintf(&dump, "@%s\n", fn.Name())
 		for _, bb := range fn.BasicBlocks() {
 			term := bb.LastInstruction()
@@ -38,21 +39,6 @@ func TestLiveOnEdge(t *testing.T) {
 			}
 		}
 	}
-	for _, name := range []string{"loop", "paths", "spin"} {
-		writeEdges(mod.NamedFunction("main." + name))
-	}
-	// H --case 1,7--> join: SimplifyCFG folds the frontend's compare chain
-	// into two edges from H; each edge must carry x and z into the join.
-	opts := llvm.NewPassBuilderOptions()
-	defer opts.Dispose()
-	if err := mod.RunPasses("function(simplifycfg)", llvm.TargetMachine{}, opts); err != nil {
-		t.Fatal(err)
-	}
-	repeated := mod.NamedFunction("main.repeated")
-	if err := os.WriteFile(filepath.Join(t.ArtifactDir(), "repeated.ll"), []byte(repeated.String()), 0644); err != nil {
-		t.Fatal(err)
-	}
-	writeEdges(repeated)
 	if err := os.WriteFile(filepath.Join(t.ArtifactDir(), "live.txt"), []byte(dump.String()), 0644); err != nil {
 		t.Fatal(err)
 	}

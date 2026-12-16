@@ -2,16 +2,36 @@ package coro_test
 
 import (
 	"os"
+	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/xgo-dev/llgo/internal/build"
 	"github.com/xgo-dev/llgo/internal/littest"
+	"github.com/xgo-dev/llgo/internal/optlevel"
 	"github.com/xgo-dev/llvm"
 )
 
 func TestPark(t *testing.T) {
 	testGoCoroIR(t, "park")
+}
+
+func TestFastDeferPanic(t *testing.T) {
+	conf := build.NewDefaultConf(build.ModeBuild)
+	conf.Tags = "coro"
+	conf.OptLevel = optlevel.O0
+	conf.OutFile = filepath.Join(t.TempDir(), "fast-defer-panic")
+	if _, err := build.Do([]string{"./testdata/littest/go/fast-defer-panic"}, conf); err != nil {
+		t.Fatal(err)
+	}
+	out, err := exec.CommandContext(t.Context(), conf.OutFile).CombinedOutput()
+	if err != nil {
+		t.Fatalf("run fast-defer-panic: %v\n%s", err, out)
+	}
+	if got := strings.TrimSpace(string(out)); got != "1 73 false" {
+		t.Fatalf("deferred calls, recovered value, continued after call: got %q, want %q", got, "1 73 false")
+	}
 }
 
 func TestFinalIR(t *testing.T) {

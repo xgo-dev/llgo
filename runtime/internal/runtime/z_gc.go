@@ -26,7 +26,7 @@ import (
 	"github.com/xgo-dev/llgo/runtime/internal/sync/atomic"
 )
 
-// AllocU allocates uninitialized memory and returns a non-nil pointer or panics.
+// AllocU allocates uninitialized memory and returns a non-nil pointer.
 // Zero-byte requests return the shared zerobase without allocating.
 func AllocU(size uintptr) unsafe.Pointer {
 	if size == 0 {
@@ -36,7 +36,7 @@ func AllocU(size uintptr) unsafe.Pointer {
 	if ret == nil {
 		ret = bdwgc.Malloc(size)
 		if ret == nil {
-			panic("out of memory")
+			allocOutOfMemory()
 		}
 	}
 	// Profiles count requested bytes. The medium cache rounds requests up to
@@ -46,14 +46,14 @@ func AllocU(size uintptr) unsafe.Pointer {
 }
 
 // AllocAtomicU allocates uninitialized memory that must never contain pointers.
-// It returns a non-nil pointer or panics, sharing AllocU's zero-size sentinel.
+// It returns a non-nil pointer, sharing AllocU's zero-size sentinel.
 func AllocAtomicU(size uintptr) unsafe.Pointer {
 	if size == 0 {
 		return unsafe.Pointer(&zerobase)
 	}
 	ret := bdwgc.MallocAtomic(size)
 	if ret == nil {
-		panic("out of memory")
+		allocOutOfMemory()
 	}
 	recordMemProfileAlloc(size)
 	return ret

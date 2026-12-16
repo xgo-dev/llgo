@@ -229,6 +229,63 @@ func rewriteDeferRethrow(b llvm.Builder, call, slot llvm.Value, panicOut llvm.Ba
 	term.EraseFromParentAsInstruction()
 }
 
+// Normal and recovered returns keep the resume slot cleared by final suspend.
+//
+//	K, recover.return ─┬→ final suspend → end
+//	panic.out ─────────┘                ↳ publish → end
+//
+// Only panic.out contributes true to %coro.panicked on the outward edge.
+func (p *deferPanicPass) publishPanicMarker(handle llvm.Value, exit bodyExit) {
+	if p.panicOut.IsNil() {
+		return
+	}
+	toFinal := p.panicOut.LastInstruction()
+	if toFinal.InstructionOpcode() == llvm.Ret {
+		return // An exit outside the rewritten returns has no final suspend.
+	}
+	final := toFinal.Successor(0)
+	toEnd := final.LastInstruction()
+	state := llvm.PrevInstruction(toEnd)
+	mod := p.fn.GlobalParent()
+	ctx := mod.Context()
+	b := ctx.NewBuilder()
+	defer b.Dispose()
+
+	yes := llvm.ConstInt(ctx.Int1Type(), 1, false)
+	panicked := yes
+	pred := final.AsValue().FirstUse()
+	if !pred.NextUse().IsNil() {
+		b.SetInsertPointBefore(final.FirstInstruction())
+		panicked = b.CreatePHI(ctx.Int1Type(), "coro.panicked")
+		for ; !pred.IsNil(); pred = pred.NextUse() {
+			branch := pred.User()
+			value := llvm.ConstNull(ctx.Int1Type())
+			if branch == toFinal {
+				value = yes
+			}
+			panicked.AddIncoming([]llvm.Value{value}, []llvm.BasicBlock{branch.InstructionParent()})
+		}
+	}
+
+	publish := ctx.InsertBasicBlock(exit.block, "coro.publish.panic")
+	b.SetInsertPointBefore(toEnd)
+	outward := b.CreateICmp(llvm.IntEQ, state, llvm.ConstInt(ctx.Int8Type(), 255, false), "coro.final.out")
+	b.CreateCondBr(b.CreateAnd(outward, panicked, ""), publish, exit.block)
+	toEnd.EraseFromParentAsInstruction()
+	b.SetInsertPointAtEnd(publish)
+	marker := mod.NamedGlobal("panic_marker")
+	if marker.IsNil() {
+		marker = llvm.AddGlobal(mod, ctx.Int8Type(), "panic_marker")
+		marker.SetInitializer(llvm.ConstNull(ctx.Int8Type()))
+		marker.SetLinkage(llvm.LinkOnceODRLinkage)
+	}
+	b.CreateStore(marker, handle)
+	b.CreateBr(exit.block)
+	if !exit.result.IsNil() {
+		exit.result.AddIncoming([]llvm.Value{llvm.ConstNull(exit.result.Type())}, []llvm.BasicBlock{publish})
+	}
+}
+
 // The frontend publishes the logical Defer and uses a private buffer for
 // nonlocal native control flow. Only the latter disappears in a coroutine.
 //

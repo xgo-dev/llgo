@@ -54,13 +54,13 @@ func TestAnalyze(t *testing.T) {
 					out.WriteString(" declaration")
 				}
 				preds := make(map[*coloring.Block][]*coloring.Block)
-				for _, block := range fn.Blocks {
+				for bb := fn.Value.FirstBasicBlock(); !bb.IsNil(); bb = llvm.NextBasicBlock(bb) {
+					block := fn.Blocks[bb]
 					name := block.Value.Name()
 					if name == "" {
 						name = "entry"
 					}
 					fmt.Fprintf(&out, " %s=%s", name, names[block.Color])
-					bb := block.Value.AsBasicBlock()
 					term := bb.LastInstruction()
 					if len(block.Succs) != term.SuccessorsCount() {
 						t.Fatalf("%s: missing successor edge", name)
@@ -107,7 +107,7 @@ func TestFramePlacement(t *testing.T) {
 	if len(matches) != 1 || matches[0] != store {
 		t.Fatalf("expected only the store to match, found %v", matches)
 	}
-	if paths.Blocks[1].Value != loop.AsValue() || paths.Blocks[1].Color != coloring.AfterInit {
+	if paths.Blocks[loop].Value != loop.AsValue() || paths.Blocks[loop].Color != coloring.AfterInit {
 		t.Fatal("expected the store's block to exit AfterInit")
 	}
 }

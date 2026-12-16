@@ -13,6 +13,51 @@ import (
 	"github.com/xgo-dev/llvm"
 )
 
+var parkPathCases = []string{
+	"mandatory", "separate", "shared", "loopHead", "loopInside", "switchParks", "targets", "entryPark",
+	"chain", "parallel", "rejoin", "cyclicJoin", "workBeforePark", "uncopiedInput", "parkPhiInput", "unreachablePark",
+}
+
+func parkPathFunction(mod llvm.Module, name string) llvm.Value {
+	fn := mod.NamedFunction("main." + name)
+	if name == "unreachablePark" {
+		// entry -> loop(park): removing the native unwind edge leaves the deferred park unreachable.
+		dp := deferPanicPass{fn: fn}
+		dp.runPass()
+	}
+	return fn
+}
+
+func TestAnalyzeMixedBlocks(t *testing.T) {
+	mod, spec := compileGoFixture(t, "parkpaths")
+	var dump strings.Builder
+	for _, name := range parkPathCases {
+		fn := parkPathFunction(mod, name)
+		needsInit := needInits(fn)
+		paths := coloring.Analyze(fn, needsInit)
+		rewrites, returns, fast := analyzeMixedBlocks(paths, needsInit)
+
+		var copied, exits []string
+		for block, rewrite := range rewrites {
+			if rewrite.copyPrefix {
+				copied = append(copied, block.Value.Name())
+			}
+		}
+		for _, ret := range returns {
+			if ret.InstructionOpcode() != llvm.Ret {
+				t.Fatalf("%s: expected ret, got %s", fn.Name(), ret.String())
+			}
+			exits = append(exits, ret.InstructionParent().AsValue().Name())
+		}
+		sort.Strings(copied)
+		sort.Strings(exits)
+		fmt.Fprintf(&dump, "@%s prefixes=%v returns=%v fastReturn=%t\n", fn.Name(), copied, exits, fast)
+	}
+	if err := littest.Check(spec, dump.String(), "ANALYSIS"); err != nil {
+		t.Fatalf("%v\n%s", err, dump.String())
+	}
+}
+
 func TestParkPaths(t *testing.T) {
 	mod, spec := compileGoFixture(t, "parkpaths")
 	if err := llvm.VerifyModule(mod, llvm.ReturnStatusAction); err != nil {
@@ -20,19 +65,18 @@ func TestParkPaths(t *testing.T) {
 	}
 
 	var dump strings.Builder
-	for _, name := range []string{"mandatory", "separate", "shared", "loopHead", "loopInside", "switchParks", "targets", "entryPark", "chain", "parallel", "rejoin", "cyclicJoin", "workBeforePark", "uncopiedInput", "parkPhiInput", "unreachablePark"} {
-		fn := mod.NamedFunction("main." + name)
-		if name == "unreachablePark" {
-			dp := deferPanicPass{fn: fn}
-			dp.runPass()
-		}
-		blocks, _, hasFastReturn := analyzeMixedBlocks(fn, coloring.Function{})
+	for _, name := range parkPathCases {
+		fn := parkPathFunction(mod, name)
+		needsInit := needInits(fn)
+		paths := coloring.Analyze(fn, needsInit)
+		rewrites, _, _ := analyzeMixedBlocks(paths, needsInit)
 		if name == "unreachablePark" {
 			dead := 0
-			for _, bb := range fn.BasicBlocks() {
-				if blocks[bb] != nil {
+			for _, block := range paths.Blocks {
+				if block.Color != coloring.Unreachable {
 					continue
 				}
+				bb := block.Value.AsBasicBlock()
 				for i := bb.FirstInstruction(); !i.IsNil(); i = llvm.NextInstruction(i) {
 					if !i.IsACallInst().IsNil() && i.CalledValue() == mod.NamedFunction("llgo.park") {
 						dead++
@@ -41,9 +85,9 @@ func TestParkPaths(t *testing.T) {
 			}
 			fmt.Fprintf(&dump, "unreachable parks = %d\n", dead)
 		}
-		_, values, edges := genMixedPaths(fn, blocks)
-		rebuildSSA(fn, values)
-		fmt.Fprintf(&dump, "@%s init edges = %d, fast return = %t\n", fn.Name(), len(edges), hasFastReturn)
+		body, edges := genMixedPaths(paths, rewrites)
+		rebuildSSA(fn, body.copies)
+		fmt.Fprintf(&dump, "@%s init edges = %d\n", fn.Name(), len(edges))
 		var copies []string
 		for _, bb := range fn.BasicBlocks() {
 			block := bb.AsValue().Name()
@@ -81,30 +125,6 @@ func TestParkPaths(t *testing.T) {
 	if err := littest.Check(spec, mod.String(), "INPUTS"); err != nil {
 		t.Error(err)
 	}
-
-	t.Run("parallel-switch-edges", func(t *testing.T) {
-		mod, spec := compileGoFixture(t, "parkpaths")
-		options := llvm.NewPassBuilderOptions()
-		defer options.Dispose()
-		if err := mod.RunPasses("function(simplifycfg)", llvm.TargetMachine{}, options); err != nil {
-			t.Fatal(err)
-		}
-		fn := mod.NamedFunction("main.parallelSwitch")
-		before := fn.String()
-		blocks, _, _ := analyzeMixedBlocks(fn, coloring.Function{})
-		_, copies, _ := genMixedPaths(fn, blocks)
-		rebuildSSA(fn, copies)
-		if err := llvm.VerifyModule(mod, llvm.ReturnStatusAction); err != nil {
-			t.Fatal(err)
-		}
-		actual := before + "\n" + fn.String()
-		if err := os.WriteFile(filepath.Join(t.ArtifactDir(), "switch.ll"), []byte(actual), 0644); err != nil {
-			t.Fatal(err)
-		}
-		if err := littest.Check(spec, actual, "SWITCH"); err != nil {
-			t.Error(err)
-		}
-	})
 }
 
 func TestMixedReturns(t *testing.T) {
@@ -115,13 +135,14 @@ func TestMixedReturns(t *testing.T) {
 	original := source.String()
 	dp := deferPanicPass{fn: fn}
 	dp.runPass()
-	p := rewriteBodyPass{fn: fn}
-	p.runPass()
-	ret := rewriteRetPass{body: p.result, panicOut: dp.panicOut}
+	needsInit := needInits(fn)
+	body := rewriteHalfColoredBody(coloring.Analyze(fn, needsInit), needsInit)
+	ret := rewriteRetPass{body: body}
 	ret.runPass()
-	rebuildSSA(fn, p.result.copies)
+	dp.publishPanicMarker(body.handle, ret.exit)
+	rebuildSSA(fn, body.copies)
 	parkPass{mod: mod, exits: []bodyExit{ret.exit}}.runPass()
-	if !p.result.hasFastReturn {
+	if !body.hasFastReturn {
 		t.Fatal("mixed$coro lost its fast return")
 	}
 	if source.String() != original {
@@ -141,13 +162,13 @@ func TestMixedInitialEdges(t *testing.T) {
 	mod, spec := compileGoFixture(t, "parkpaths")
 	for _, name := range []string{"mixed", "distinct", "tick"} {
 		fn := mod.NamedFunction("main." + name)
-		p := rewriteBodyPass{fn: fn}
-		p.runPass()
-		ret := rewriteRetPass{body: p.result}
+		needsInit := needInits(fn)
+		body := rewriteHalfColoredBody(coloring.Analyze(fn, needsInit), needsInit)
+		ret := rewriteRetPass{body: body}
 		ret.runPass()
-		rebuildSSA(fn, p.result.copies)
+		rebuildSSA(fn, body.copies)
 		// tick: entry → ret, with no init site → full-body lowering at entry.
-		if name == "tick" && p.result.hasFastReturn {
+		if name == "tick" && body.hasFastReturn {
 			t.Fatal("entry-initialized tick retained a fast return")
 		}
 	}

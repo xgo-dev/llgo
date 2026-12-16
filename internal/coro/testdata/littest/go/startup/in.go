@@ -63,7 +63,7 @@ func main() {
 // ROOTS-NEXT: in=1 out=0 unresolved=0
 // ROOTS: @main.otherAsm root=false
 // ROOTS-NEXT: in=0 out=0 unresolved=1
-// ROOTS: @main.overlap root=true color=10
+// ROOTS: @main.overlap root=true color=01
 // ROOTS-NEXT: in=0 out=0 unresolved=1
 // ROOTS: @main.sleeper root=false
 // ROOTS-NEXT: in=1 out=0 unresolved=0

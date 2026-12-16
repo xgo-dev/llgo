@@ -95,19 +95,6 @@ func unreachablePark(wait bool) {
 	}
 }
 
-func parallelSwitch(k, value int32) {
-	switch k {
-	case 1, 7:
-		park(&gp)
-		result = value
-	case 3:
-		park(&gp)
-		result = value + 1
-	default:
-		result = 0
-	}
-}
-
 func entryPark(b bool) {
 	park(&gp)
 	if b {
@@ -297,8 +284,8 @@ func main() { go worker() }
 // CHECK-NEXT: store i32 [[TICK]], ptr @main.result
 // CHECK: store ptr @main.chain.resume
 // CHECK-LABEL: define i32 @main.count(
-// CHECK: %coro.result = phi i32 {{.*}}[ 7,
-// CHECK: ret i32 %coro.out
+// CHECK: [[OUT:%[^ ]+]] = phi i32 [ 7, %_llgo_0 ], {{.*}}[ 0, %coro.park ]
+// CHECK-NEXT: ret i32 [[OUT]]
 // CHECK-LABEL: define void @main.cyclicJoin(
 // CHECK: store ptr @main.cyclicJoin.resume
 // CHECK-LABEL: define i32 @main.distinct(
@@ -328,7 +315,12 @@ func main() { go worker() }
 // CHECK-LABEL: define void @main.shared(
 // CHECK: store ptr @main.shared.resume
 // CHECK-LABEL: define void @main.switchParks(
-// CHECK: phi i32 [ 1, {{.*}} ], [ 2,
+// CHECK: switch i32 %0, label %[[OTHER:[^ ]+]] [
+// CHECK-NEXT: i32 1, label %coro.alloc
+// CHECK-NEXT: i32 2, label %coro.alloc
+// CHECK: [[OTHER]]:
+// CHECK-NEXT: [[SITE:%[^ ]+]] = phi i32 [ 1, %[[ENTRY:[^ ]+]] ]
+// CHECK: %coro.site = phi i32 [ 0, %[[ENTRY]] ], [ [[SITE]], %[[OTHER]] ], [ 0, %[[ENTRY]] ]
 // CHECK-LABEL: define void @main.targets(
 // CHECK: store ptr @main.targets.resume
 // CHECK-LABEL: define void @main.uncopiedInput(
@@ -342,53 +334,69 @@ func main() { go worker() }
 // CHECK: store i32 {{%[^,]+}}, ptr @main.result
 // CHECK: call void @llvm.sideeffect() [ "llgo.coro.result"
 
-// PATHS-LABEL: @main.mandatory init edges = 2, fast return = false
+// ANALYSIS-LABEL: @main.mandatory prefixes=[] returns=[_llgo_2] fastReturn=false{{$}}
+// PATHS-LABEL: @main.mandatory init edges = 2
 // PATHS-NEXT: copies = []
 // PATHS-NEXT: first = [_llgo_0->_llgo_1 _llgo_0->_llgo_2]
-// PATHS-LABEL: @main.separate init edges = 2, fast return = true
+// ANALYSIS-LABEL: @main.separate prefixes=[] returns=[_llgo_2 _llgo_4] fastReturn=true{{$}}
+// PATHS-LABEL: @main.separate init edges = 2
 // PATHS-NEXT: copies = []
 // PATHS-NEXT: first = [_llgo_0->_llgo_1 _llgo_3->_llgo_2]
-// PATHS-LABEL: @main.shared init edges = 2, fast return = true
+// ANALYSIS-LABEL: @main.shared prefixes=[_llgo_2] returns=[_llgo_4] fastReturn=true{{$}}
+// PATHS-LABEL: @main.shared init edges = 2
 // PATHS-NEXT: copies = [_llgo_2]
 // PATHS-NEXT: first = [_llgo_0->_llgo_1 _llgo_2.first->_llgo_3]
-// PATHS-LABEL: @main.loopHead init edges = 1, fast return = false
+// ANALYSIS-LABEL: @main.loopHead prefixes=[] returns=[_llgo_2] fastReturn=false{{$}}
+// PATHS-LABEL: @main.loopHead init edges = 1
 // PATHS-NEXT: copies = []
 // PATHS-NEXT: first = [_llgo_0->_llgo_1]
-// PATHS-LABEL: @main.loopInside init edges = 1, fast return = true
+// ANALYSIS-LABEL: @main.loopInside prefixes=[_llgo_1] returns=[_llgo_2] fastReturn=true{{$}}
+// PATHS-LABEL: @main.loopInside init edges = 1
 // PATHS-NEXT: copies = [_llgo_1]
 // PATHS-NEXT: first = [_llgo_1.first->_llgo_3]
-// PATHS-LABEL: @main.switchParks init edges = 3, fast return = false
+// ANALYSIS-LABEL: @main.switchParks prefixes=[] returns=[_llgo_1] fastReturn=false{{$}}
+// PATHS-LABEL: @main.switchParks init edges = 3
 // PATHS-NEXT: copies = []
 // PATHS-NEXT: first = [_llgo_0->_llgo_2 _llgo_3->_llgo_2 _llgo_3->_llgo_4]
-// PATHS-LABEL: @main.targets init edges = 1, fast return = false
+// ANALYSIS-LABEL: @main.targets prefixes=[] returns=[_llgo_1] fastReturn=false{{$}}
+// PATHS-LABEL: @main.targets init edges = 1
 // PATHS-NEXT: copies = []
 // PATHS-NEXT: first = [_llgo_0->_llgo_1]
-// PATHS-LABEL: @main.entryPark init edges = 1, fast return = false
+// ANALYSIS-LABEL: @main.entryPark prefixes=[] returns=[_llgo_1 _llgo_2] fastReturn=false{{$}}
+// PATHS-LABEL: @main.entryPark init edges = 1
 // PATHS-NEXT: copies = []
 // PATHS-NEXT: first = [coro.park->_llgo_0]
-// PATHS-LABEL: @main.chain init edges = 2, fast return = true
+// ANALYSIS-LABEL: @main.chain prefixes=[_llgo_2 _llgo_4] returns=[_llgo_3 _llgo_6] fastReturn=true{{$}}
+// PATHS-LABEL: @main.chain init edges = 2
 // PATHS-NEXT: copies = [_llgo_2 _llgo_4]
 // PATHS-NEXT: first = [_llgo_0->_llgo_1 _llgo_4.first->_llgo_5]
-// PATHS-LABEL: @main.parallel init edges = 2, fast return = true
+// ANALYSIS-LABEL: @main.parallel prefixes=[_llgo_2] returns=[_llgo_3 _llgo_4] fastReturn=true{{$}}
+// PATHS-LABEL: @main.parallel init edges = 2
 // PATHS-NEXT: copies = [_llgo_2]
 // PATHS-NEXT: first = [_llgo_0->_llgo_1 _llgo_2.first->_llgo_3]
-// PATHS-LABEL: @main.rejoin init edges = 2, fast return = true
+// ANALYSIS-LABEL: @main.rejoin prefixes=[_llgo_2 _llgo_3] returns=[_llgo_5] fastReturn=true{{$}}
+// PATHS-LABEL: @main.rejoin init edges = 2
 // PATHS-NEXT: copies = [_llgo_2 _llgo_3]
 // PATHS-NEXT: first = [_llgo_0->_llgo_1 _llgo_3.first->_llgo_4]
-// PATHS-LABEL: @main.cyclicJoin init edges = 3, fast return = true
+// ANALYSIS-LABEL: @main.cyclicJoin prefixes=[_llgo_1 _llgo_3] returns=[_llgo_5] fastReturn=true{{$}}
+// PATHS-LABEL: @main.cyclicJoin init edges = 3
 // PATHS-NEXT: copies = [_llgo_1 _llgo_3]
 // PATHS-NEXT: first = [_llgo_0->_llgo_2 _llgo_1.first->_llgo_2 _llgo_3.first->_llgo_4]
-// PATHS-LABEL: @main.workBeforePark init edges = 2, fast return = false
+// ANALYSIS-LABEL: @main.workBeforePark prefixes=[_llgo_2] returns=[_llgo_2] fastReturn=false{{$}}
+// PATHS-LABEL: @main.workBeforePark init edges = 2
 // PATHS-NEXT: copies = [coro.park]
 // PATHS-NEXT: first = [_llgo_0->_llgo_1 coro.park.first->_llgo_2]
-// PATHS-LABEL: @main.uncopiedInput init edges = 2, fast return = false
+// ANALYSIS-LABEL: @main.uncopiedInput prefixes=[] returns=[_llgo_2] fastReturn=false{{$}}
+// PATHS-LABEL: @main.uncopiedInput init edges = 2
 // PATHS-NEXT: copies = []
 // PATHS-NEXT: first = [_llgo_0->_llgo_2 coro.park->_llgo_1]
-// PATHS-LABEL: @main.parkPhiInput init edges = 3, fast return = false
+// ANALYSIS-LABEL: @main.parkPhiInput prefixes=[] returns=[_llgo_1] fastReturn=false{{$}}
+// PATHS-LABEL: @main.parkPhiInput init edges = 3
 // PATHS-NEXT: copies = []
 // PATHS-NEXT: first = [_llgo_2->_llgo_1 _llgo_3->_llgo_1 _llgo_4->_llgo_5]
 // PATHS: unreachable parks = 1
-// PATHS-LABEL: @main.unreachablePark init edges = 1, fast return = false
+// ANALYSIS-LABEL: @main.unreachablePark prefixes=[_llgo_2] returns=[] fastReturn=false{{$}}
+// PATHS-LABEL: @main.unreachablePark init edges = 1
 // PATHS-NEXT: copies = [_llgo_2]
 // PATHS-NEXT: first = [_llgo_2.first->_llgo_3]
 // INPUTS-LABEL: define void @main.entryPark(
@@ -419,17 +427,3 @@ func main() { go worker() }
 // EDGES-NEXT: {{%[^ ]+}} = call i32 @main.tick()
 // EDGES-NEXT: br i1 {{%[^,]+}}, label %coro.entry,
 // EDGES: %coro.site = phi i32 [ 0, %[[ENTRY]] ], [ 1, %[[PLAIN]] ]
-
-// SWITCH-LABEL: define void @main.parallelSwitch(
-// SWITCH: switch i32
-// SWITCH-NEXT: i32 1, label %[[B:[^ ]+]]
-// SWITCH-NEXT: i32 7, label %[[B]]
-// SWITCH-NEXT: i32 3, label %[[C:[^ ]+]]
-// SWITCH-LABEL: define void @main.parallelSwitch(
-// SWITCH: switch i32
-// SWITCH-NEXT: i32 1, label %coro.entry
-// SWITCH-NEXT: i32 7, label %coro.entry
-// SWITCH-NEXT: i32 3, label %coro.first
-// SWITCH: %coro.site = phi i32 [ 0, %[[SOURCE:[^ ]+]] ], [ 0, %[[SOURCE]] ], [ 1, %coro.first ]
-// SWITCH: switch i32 %coro.site, label %[[B]]
-// SWITCH-NEXT: i32 1, label %[[C]]

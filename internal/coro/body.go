@@ -7,25 +7,19 @@ import (
 
 type rewrittenBody struct {
 	handle        llvm.Value
-	blocks        map[llvm.BasicBlock]*mixedBlock // Mixed paths only.
-	returns       []llvm.Value
+	outColors     map[llvm.BasicBlock]coloring.Color // Block exits after mixed-path rewriting.
 	copies        map[llvm.Value][]llvm.Value
 	hasFastReturn bool
 }
 
 type rewriteBodyPass struct {
-	fn          llvm.Value
-	paths       coloring.Function
-	handwritten bool
-	result      rewrittenBody
+	paths     coloring.Function
+	needsInit func(llvm.Value) bool
+	result    rewrittenBody
 }
 
 func (p *rewriteBodyPass) runPass() {
-	if p.handwritten {
-		p.result.handle = rewriteBody(p.fn)
-		return
-	}
-	p.result = rewriteHalfColoredBody(p.fn, p.paths)
+	p.result = rewriteHalfColoredBody(p.paths, p.needsInit)
 }
 
 func rewriteBody(fn llvm.Value) llvm.Value {

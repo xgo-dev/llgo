@@ -5,15 +5,17 @@ import (
 	"github.com/xgo-dev/llvm"
 )
 
-func rewriteHalfColoredBody(fn llvm.Value, paths coloring.Function) rewrittenBody {
-	blocks, returns, hasFastReturn := analyzeMixedBlocks(fn, paths)
-	handle, copies, _ := genMixedPaths(fn, blocks)
-	if !handle.IsNil() {
-		return rewrittenBody{handle: handle, blocks: blocks, returns: returns, copies: copies, hasFastReturn: hasFastReturn}
+func rewriteHalfColoredBody(paths coloring.Function, needsInit func(llvm.Value) bool) rewrittenBody {
+	rewrites, _, hasFastReturn := analyzeMixedBlocks(paths, needsInit)
+	body, _ := genMixedPaths(paths, rewrites)
+	if !body.handle.IsNil() {
+		body.hasFastReturn = hasFastReturn
+		return body
 	}
 	// entry -> ordinary() -> panic.out: no park edge creates a frame,
 	// but the exceptional exit still needs one to publish the panic marker.
-	return rewrittenBody{handle: rewriteBody(fn), copies: copies}
+	body.handle = rewriteBody(paths.Value)
+	return body
 }
 
 // One logical variable may have a definition in each copy of a block.

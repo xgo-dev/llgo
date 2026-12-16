@@ -34,13 +34,16 @@ func main()   { go worker() }
 // FRONTEND: ret i32 7
 
 // CHECK-LABEL: define i32 @main.mixed(
-// CHECK: store ptr @main.mixed.resume
-// CHECK: select i1 {{%[^,]+}}, i32 3, i32 7
+// CHECK: [[FAST:%[^ ]+]] = select i1 {{%[^,]+}}, i32 3, i32 7
+// CHECK: br i1 {{%[^,]+}}, label %common.ret, label %coro.alloc
+// CHECK: [[OUT:%[^ ]+]] = phi i32 {{.*}}[ [[FAST]], %_llgo_0 ], [ [[SLOW:%[^,]+]], {{[^]]+}} ], [ 0, %coro.publish.panic ]
+// CHECK-NEXT: ret i32 [[OUT]]
 // CHECK: call void @"github.com/xgo-dev/llgo/runtime/internal/runtime.Panic$coro"
-// CHECK: %coro.result = phi i32 [ 0,
+// CHECK: store ptr @main.mixed.resume
+// CHECK: %coro.result = phi i32 [ 0, {{[^]]+}} ], [ 7,
 // CHECK: call void @llvm.sideeffect() [ "llgo.coro.result"(i32 %coro.result) ]
+// CHECK: [[SLOW]] = load i32, ptr %coro.result.reload.addr
 // CHECK: store ptr @panic_marker
-// CHECK: ret i32 %coro.out
 // CHECK-LABEL: define internal fastcc void @main.mixed.resume(
 // CHECK: phi i32 [ 7,
 // CHECK: call void @"github.com/xgo-dev/llgo/runtime/internal/runtime.Panic$coro"

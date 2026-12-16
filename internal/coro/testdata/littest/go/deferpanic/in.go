@@ -53,18 +53,8 @@ func main() {
 
 // Both paths reach the same panic. Only the registration path contributes a frame.
 // CHECK-LABEL: define void @main.lazy(
-// CHECK: br i1 %0, label %__llgo_defer_init, label %[[BYPASS:[a-zA-Z_0-9.]+]]
-// CHECK: [[BYPASS]]:
-// CHECK: br i1 %1, label %common.ret, label %coro.alloc
-// CHECK: __llgo_defer_init:
-// CHECK: [[SLOT:%[0-9]+]] = call ptr @"github.com/xgo-dev/llgo/runtime/internal/runtime.ThreadDeferSlot"()
-// CHECK: [[FRAME:%[0-9]+]] = call dereferenceable(48) ptr @"github.com/xgo-dev/llgo/runtime/internal/runtime.AllocU"(i64 48)
-// CHECK: store ptr [[FRAME]], ptr [[SLOT]]
-// CHECK: %defer.frame = load ptr, ptr [[SLOT]]
-// CHECK: call void @main.cleanup(
-// CHECK: coro.alloc:
-// CHECK: [[MINE:%[^ ]+]] = phi ptr [ %defer.frame, %__llgo_defer_init ], [ null, %[[BYPASS]] ]
-// CHECK: store ptr @main.lazy.resume
+// CHECK: br i1 %0, label %[[REGISTER:[^, ]+]], label %[[BYPASS:[^ ]+]]
+// CHECK: [[MINE:%[^ ]+]] = phi ptr [ %defer.frame, %__llgo_defer_init ], [ [[BYPASS_OWNER:%[^,]+]], %coro.alloc ]
 // CHECK: call void @"github.com/xgo-dev/llgo/runtime/internal/runtime.Panic$coro"
 // CHECK-NEXT: %defer.slot = call ptr @"github.com/xgo-dev/llgo/runtime/internal/runtime.ThreadDeferSlot"()
 // CHECK-NEXT: %defer.head = load ptr, ptr %defer.slot
@@ -72,6 +62,23 @@ func main() {
 // CHECK-NEXT: %defer.owns = icmp eq ptr %defer.head, [[MINE]]
 // CHECK-NEXT: %defer.active = and i1 %defer.registered, %defer.owns
 // CHECK-NEXT: br i1 %defer.active, label %__llgo_defer_unwind, label %coro.final
+// CHECK: [[BYPASS]]:
+// CHECK-NEXT: br i1 %1, label %common.ret, label %[[UNREGISTERED:[^ ]+]]
+// CHECK: common.ret:
+// CHECK-NEXT: ret void
+// CHECK: [[REGISTER]]:
+// CHECK: [[SLOT:%[^ ]+]] = call ptr @"github.com/xgo-dev/llgo/runtime/internal/runtime.ThreadDeferSlot"()
+// CHECK: [[FRAME:%[^ ]+]] = call ptr @"github.com/xgo-dev/llgo/runtime/internal/runtime.AllocU"(i64 48)
+// CHECK: __llgo_defer_init:
+// CHECK: store ptr blockaddress(@main.lazy,
+// CHECK-NEXT: store ptr [[FRAME_IN:%[^,]+]], ptr [[SLOT_IN:%[^,]+]],
+// CHECK: %defer.frame = load ptr, ptr [[SLOT_IN]],
+// CHECK: call void @main.cleanup(
+// CHECK: coro.alloc:
+// CHECK: [[BYPASS_OWNER]] = phi ptr [ null, %[[UNREGISTERED]] ], [ undef, %[[REGISTER]] ]
+// CHECK: [[FRAME_IN]] = phi ptr [ undef, %[[UNREGISTERED]] ], [ [[FRAME]], %[[REGISTER]] ]
+// CHECK: [[SLOT_IN]] = phi ptr [ undef, %[[UNREGISTERED]] ], [ [[SLOT]], %[[REGISTER]] ]
+// CHECK: store ptr @main.lazy.resume
 // CHECK: coro.publish.panic:
 // CHECK-NEXT: store ptr @panic_marker
 
@@ -80,10 +87,10 @@ func main() {
 // CHECK-NOT: ThreadDeferSlot
 // CHECK: store ptr @panic_marker
 // CHECK-LABEL: define i32 @main.local(
-// CHECK: [[NODE:%[^ ]+]] = call dereferenceable(24) ptr @"github.com/xgo-dev/llgo/runtime/internal/runtime.AllocU"(i64 24)
-// CHECK: [[ARG:%[^ ]+]] = getelementptr inbounds nuw i8, ptr [[NODE]], i64 16
 // CHECK: store ptr @main.local.resume
-// CHECK: store ptr [[RESULT:%[^,]+]], ptr [[ARG]]
+// CHECK: [[NODE:%[^ ]+]] = call ptr @"github.com/xgo-dev/llgo/runtime/internal/runtime.AllocU"(i64 24)
+// CHECK: [[ARG:%[^ ]+]] = getelementptr inbounds nuw { ptr, i64, ptr }, ptr [[NODE]], i32 0, i32 2
+// CHECK-NEXT: store ptr [[RESULT:%[^,]+]], ptr [[ARG]]
 // CHECK: call void @"github.com/xgo-dev/llgo/runtime/internal/runtime.Panic$coro"
 // CHECK: br i1 %defer.active, label %__llgo_defer_unwind, label %coro.final
 // Recovery reads the named result that was passed to cleanup.

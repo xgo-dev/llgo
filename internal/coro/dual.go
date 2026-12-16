@@ -4,11 +4,10 @@ import (
 	"strings"
 
 	"github.com/xgo-dev/llgo/internal/callgraph"
-	"github.com/xgo-dev/llgo/internal/coro/coloring"
 	"github.com/xgo-dev/llvm"
 )
 
-// Call records the calling environments that can reach a function.
+// Call is a bit set of ordinary and coroutine calling environments.
 type Call uint8
 
 const (
@@ -18,39 +17,146 @@ const (
 	bothCalls          = normalCall | coroutineCall
 )
 
-// IsDual reports whether both environments reach the function, as in f(); go f().
+// IsDual reports whether both environment bits are set.
 func (c Call) IsDual() bool { return c == bothCalls }
 
-type bodyTarget struct {
-	value         llvm.Value
-	call          Call
-	paths         coloring.Function
-	handwritten   bool
-	hasFastReturn bool // A reachable return in this body can bypass coro.begin.
-}
-
 type dualPass struct {
-	graph    *callgraph.Graph
-	roots    []*callgraph.Node
-	analysis *coloring.Analysis
-	targets  map[llvm.Value]bodyTarget
+	graph   *callgraph.Graph
+	goRoots []*callgraph.Node
 }
 
-// Only an operation in this definition establishes a local suspension point.
-// Calling leaf(), even if leaf contains a panic, leaves the caller to rewriteCall.
-func hasBodyOperation(paths coloring.Function) bool {
-	for _, block := range paths.Blocks {
-		if block.Color&coloring.AfterInit == 0 {
+// Keys are callees in the input graph. For go W -> B, targets[B] gives
+// the source definition and output symbol; an ordinary-only F has no entry.
+func (p *dualPass) runPass() map[*callgraph.Node]bodyTarget {
+	reached, targets := p.selectImplementations()
+	collectDualTargets(reached, targets)
+	return targets
+}
+
+// main -> read | go W -> read: walk read for main and read$coro for W.
+// targets[read].source = read$coro; W.Out still describes its original IR.
+func (p *dualPass) selectImplementations() (map[*callgraph.Node]Call, map[*callgraph.Node]bodyTarget) {
+	written := make(map[*callgraph.Node]*callgraph.Node)
+	supplied := make(map[string]*callgraph.Node)
+	for fn, node := range p.graph.Nodes {
+		name, ok := strings.CutSuffix(fn.Name(), "$coro")
+		if !ok || fn != node.Func || fn.IsDeclaration() {
 			continue
 		}
-		bb := block.Value.AsBasicBlock()
-		for inst := bb.FirstInstruction(); !inst.IsNil(); inst = llvm.NextInstruction(inst) {
-			if isBodyOperation(inst) {
-				return true
+		if source := p.graph.Nodes[fn.GlobalParent().NamedFunction(name)]; source != nil {
+			written[source] = node
+		} else if fn.Linkage() != llvm.InternalLinkage && fn.Linkage() != llvm.PrivateLinkage {
+			supplied[name] = node
+		}
+	}
+	for fn, node := range p.graph.Nodes {
+		if impl := supplied[fn.Name()]; impl != nil && fn == node.Func &&
+			fn.Linkage() != llvm.InternalLinkage && fn.Linkage() != llvm.PrivateLinkage {
+			written[node] = impl
+		}
+	}
+
+	// main -> B -> D -> read         go W -> B -> D -> read$coro
+	// Both visits must pass B: the first different target is inside D.
+	type visit struct {
+		node *callgraph.Node
+		call Call
+	}
+	var work []visit
+	entries := make(map[*callgraph.Node]bool)
+	for _, root := range p.goRoots {
+		entries[root] = true
+		work = append(work, visit{root, coroutineCall})
+	}
+	for _, impl := range written {
+		entries[impl] = true
+	}
+	for fn, n := range p.graph.Nodes {
+		if fn == n.Func && !fn.IsDeclaration() && len(n.In) == 0 && !entries[n] {
+			work = append(work, visit{n, normalCall})
+		}
+	}
+	reached := make(map[*callgraph.Node]Call)
+	targets := make(map[*callgraph.Node]bodyTarget)
+	for len(work) > 0 {
+		v := work[len(work)-1]
+		work = work[:len(work)-1]
+		if v.call == coroutineCall {
+			callee := v.node
+			if impl := written[v.node]; impl != nil {
+				v.node = impl
+			}
+			if !v.node.Func.GetStringAttributeAtIndex(-1, "llgo.nocoro").IsNil() {
+				v.call = normalCall
+			} else if !v.node.Func.IsDeclaration() {
+				targets[callee] = bodyTarget{source: v.node, symbol: v.node.Func.Name()}
+			}
+		}
+		if reached[v.node]&v.call != 0 {
+			continue
+		}
+		reached[v.node] |= v.call
+		for _, edge := range v.node.Out {
+			if edge.Callee.Func.Name() != newProc {
+				work = append(work, visit{edge.Callee, v.call})
 			}
 		}
 	}
-	return false
+
+	return reached, targets
+}
+
+// B -> D -> read: a handwritten read$coro makes dual callers D and B
+// select different callees. Their derived targets refer back to D and B.
+func collectDualTargets(reached map[*callgraph.Node]Call, targets map[*callgraph.Node]bodyTarget) {
+	dual := make(map[*callgraph.Node]bool)
+	var different []*callgraph.Node
+	for callee, target := range targets {
+		if target.source != callee {
+			different = append(different, callee)
+		}
+	}
+	for len(different) > 0 {
+		n := different[len(different)-1]
+		different = different[:len(different)-1]
+		if n.Func.Name() == newProc {
+			continue
+		}
+		for _, edge := range n.In {
+			caller := edge.Caller
+			if reached[caller].IsDual() && !dual[caller] {
+				dual[caller] = true
+				different = append(different, caller)
+			}
+		}
+	}
+
+	// X -> B -> C, go W -> B: only X -> B crosses into shared code.
+	// An independent X -> C also makes C a boundary candidate.
+	for n, call := range reached {
+		if call != normalCall {
+			continue
+		}
+		for _, edge := range n.Out {
+			to := edge.Callee
+			if reached[to].IsDual() && !to.Func.IsDeclaration() {
+				dual[to] = true
+			}
+		}
+	}
+	for source := range dual {
+		target := targets[source]
+		if target.source != source {
+			continue
+		}
+		target.symbol = source.Func.Name() + "$coro"
+		targets[source] = target
+	}
+}
+
+type bodyTarget struct {
+	source *callgraph.Node // Definition supplying the body and post-CABI prototype.
+	symbol string          // Output symbol in that definition's module.
 }
 
 func isBodyOperation(inst llvm.Value) bool {
@@ -71,99 +177,4 @@ func isBodyCallee(callee llvm.Value) bool {
 		return true
 	}
 	return false
-}
-
-func (p dualPass) runPass() {
-	const suffix = "$coro"
-	type entry struct {
-		fn   *callgraph.Node
-		coro bool
-	}
-	var work []entry
-	for _, root := range p.roots {
-		work = append(work, entry{root, true})
-	}
-	replacements := make(map[*callgraph.Node]*callgraph.Node)
-	handwritten := make(map[*callgraph.Node]bool)
-	for value, fn := range p.graph.Nodes {
-		mod := value.GlobalParent()
-		if name, ok := strings.CutSuffix(value.Name(), suffix); ok && !fn.Func.IsDeclaration() {
-			if original := p.graph.Nodes[mod.NamedFunction(name)]; original != nil {
-				replacements[original] = fn
-				handwritten[fn] = true
-				work = append(work, entry{fn, true})
-			}
-		}
-		if value == fn.Func && (value.Name() == "main.main" || value.Name() == "main.init") {
-			work = append(work, entry{fn, false})
-		}
-	}
-
-	// With a supplied read$coro, the two roots visit different definitions:
-	//
-	//     main.main → read      → wait     used[{wait, false}]
-	//     go worker → read$coro → park     used[{park, true}]
-	used := make(map[entry]bool)
-	for len(work) > 0 {
-		i := len(work) - 1
-		e := work[i]
-		work = work[:i]
-		if replacement := replacements[e.fn]; e.coro && replacement != nil {
-			e.fn = replacement
-		}
-		if !e.fn.Func.GetStringAttributeAtIndex(-1, "llgo.nocoro").IsNil() {
-			e.coro = false
-		}
-		if used[e] {
-			continue
-		}
-		used[e] = true
-		for _, call := range e.fn.Out {
-			if call.Callee.Func.Name() != newProc {
-				work = append(work, entry{call.Callee, e.coro})
-			}
-		}
-	}
-
-	// For f with a local park and no supplied f$coro, the visits select a body:
-	//
-	//     go worker → f                   targets[f] = {f,      coroutineCall}
-	//     go worker → f AND main.main → f  targets[f] = {f$coro, bothCalls}
-	//
-	// Transform fills the declaration before running the per-function passes.
-	for fn, node := range p.graph.Nodes {
-		if fn.IsDeclaration() || !used[entry{node, true}] || replacements[node] != nil ||
-			!fn.GetStringAttributeAtIndex(-1, "llgo.nocoro").IsNil() {
-			continue
-		}
-		target := bodyTarget{value: fn, call: coroutineCall, handwritten: handwritten[node]}
-		if used[entry{node, false}] {
-			target.call |= normalCall
-		}
-		if !target.handwritten {
-			if node.Func == fn {
-				target.paths = p.analysis.Analyze(node, callNeedsInit(node))
-			} else {
-				target.paths = coloring.Analyze(fn, needInits(fn))
-			}
-			if !hasBodyOperation(target.paths) {
-				continue
-			}
-			if target.call.IsDual() {
-				mod := fn.GlobalParent()
-				dest := mod.NamedFunction(fn.Name() + suffix)
-				if dest.IsNil() {
-					dest = llvm.AddFunction(mod, fn.Name()+suffix, fn.GlobalValueType())
-					dest.SetFunctionCallConv(fn.FunctionCallConv())
-					for index := range fn.ParamsCount() + 1 {
-						for _, attr := range fn.GetAttributesAtIndex(index) {
-							dest.AddAttributeAtIndex(index, attr)
-						}
-					}
-				}
-				target.value = dest
-			}
-		}
-		p.targets[fn] = target
-	}
 }
