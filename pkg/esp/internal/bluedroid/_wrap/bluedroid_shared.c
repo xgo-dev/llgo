@@ -70,6 +70,10 @@ esp_err_t llgo_bluedroid_acquire(void) {
     (void)cfg_hash;
 
     llgo_bt_stage_probe(0); /* acquire entry */
+    /* REGULATOR0 raw writes are a proven wedge in BOTH positions tried
+     * (mid-radio t37/t38, pre-phy t45): the dig_dbias_init pulse needs
+     * the full pmu_init context (bias/icg/sleep sequence) around it. The
+     * regulator port must go through a complete pmu_init port. */
     if (!s_cpu1_started) {
         llgo_bt_start_cpu1();
         s_cpu1_started = 1;
