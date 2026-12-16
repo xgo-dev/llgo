@@ -35,6 +35,9 @@ const esp_app_desc_t llgo_app_desc = {
     .idf_ver = "llgo-baremetal",
     .min_efuse_blk_rev_full = 0,
     .max_efuse_blk_rev_full = 0xFFFF,
-    .mmu_page_size = 5, /* log2(32 KiB MMU pages), IDF default */
+    .mmu_page_size = 15, /* log2(MMU page) = log2(32 KiB) = 15: the
+                          * bootloader expands this as 1 << value, so 5 here
+                          * declared 32-BYTE pages and v6.1 bootloaders
+                          * rejected/mismapped the image (boot loop). */
     .spi_flash_mode = 2, /* DIO, matching the image header */
 };
