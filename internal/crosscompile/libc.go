@@ -73,7 +73,17 @@ func compiledLibraryDir(baseDir string, library compile.LibConfig, compilerKey s
 
 // getLibcCompileConfigByName retrieves libc compilation configuration by name
 // Returns the actual libc output dir, compilation config and err
-func getLibcCompileConfigByName(baseDir, libcName, target, mcpu, compiledLibraryKey string) (outputDir string, cfg compile.CompileConfig, err error) {
+
+// ilp32f marks every compile group with the hard-float ABI; without it the
+// libc/rt objects come out soft-float and the linker rejects them against
+// single-float-ABI prebuilt blobs (IDF v6.1.1 S31 set).
+func markGroupsIlp32f(cfg *compile.CompileConfig) {
+	for gi := range cfg.Groups {
+		cfg.Groups[gi].CFlags = append(cfg.Groups[gi].CFlags, "-mabi=ilp32f")
+	}
+}
+
+func getLibcCompileConfigByName(baseDir, libcName, target, mcpu, compiledLibraryKey, targetABI string) (outputDir string, cfg compile.CompileConfig, err error) {
 	if libcName == "" {
 		err = fmt.Errorf("libc name cannot be empty")
 		return
@@ -87,10 +97,16 @@ func getLibcCompileConfigByName(baseDir, libcName, target, mcpu, compiledLibrary
 		config = libc.GetPicolibcConfig()
 		sourceDir = filepath.Join(baseDir, config.String())
 		compileConfig = libc.GetPicolibcCompileConfig(sourceDir, target)
+		if targetABI == "ilp32f" {
+			markGroupsIlp32f(&compileConfig)
+		}
 	case "newlib-esp32":
 		config = libc.GetNewlibESP32Config()
 		sourceDir = filepath.Join(baseDir, config.String())
 		compileConfig = libc.GetNewlibESP32CompileConfig(sourceDir, target, mcpu)
+		if targetABI == "ilp32f" {
+			markGroupsIlp32f(&compileConfig)
+		}
 	default:
 		err = fmt.Errorf("unsupported libc: %s", libcName)
 		return
@@ -119,12 +135,15 @@ func getLibcCompileConfigByName(baseDir, libcName, target, mcpu, compiledLibrary
 
 // rtCompileConfigByName builds the rtlib compile configuration by name.
 // Pure path construction: it never downloads or compiles.
-func rtCompileConfigByName(baseDir, rtName, target string) (config compile.LibConfig, compileConfig compile.CompileConfig, err error) {
+func rtCompileConfigByName(baseDir, rtName, target, targetABI string) (config compile.LibConfig, compileConfig compile.CompileConfig, err error) {
 	switch rtName {
 	case "compiler-rt":
 		config = rtlib.GetCompilerRTConfig()
 		sourceDir := filepath.Join(baseDir, config.String())
 		compileConfig = rtlib.GetCompilerRTCompileConfig(sourceDir, target)
+	if targetABI == "ilp32f" {
+		markGroupsIlp32f(&compileConfig)
+	}
 	default:
 		err = fmt.Errorf("unsupported rt: %s", rtName)
 	}
@@ -136,8 +155,8 @@ func rtCompileConfigByName(baseDir, rtName, target string) (config compile.LibCo
 // contents of repo-vendored sources (unlike the version-pinned downloads,
 // those can change between builds): the compile step only stats the archive,
 // so a changed list or file would otherwise keep serving a stale archive.
-func rtlibCacheKeyGroups(baseDir, rtName, target string) ([][]string, error) {
-	_, compileConfig, err := rtCompileConfigByName(baseDir, rtName, target)
+func rtlibCacheKeyGroups(baseDir, rtName, target, targetABI string) ([][]string, error) {
+	_, compileConfig, err := rtCompileConfigByName(baseDir, rtName, target, targetABI)
 	if err != nil {
 		return nil, err
 	}
@@ -163,12 +182,12 @@ func rtlibCacheKeyGroups(baseDir, rtName, target string) ([][]string, error) {
 
 // getRTCompileConfigByName retrieves runtime library compilation configuration by name
 // Returns the actual libc output dir, compilation config and err
-func getRTCompileConfigByName(baseDir, rtName, target, compiledLibraryKey string) (outputDir string, compileConfig compile.CompileConfig, err error) {
+func getRTCompileConfigByName(baseDir, rtName, target, compiledLibraryKey, targetABI string) (outputDir string, compileConfig compile.CompileConfig, err error) {
 	if rtName == "" {
 		err = fmt.Errorf("rt name cannot be empty")
 		return
 	}
-	config, compileConfig, err := rtCompileConfigByName(baseDir, rtName, target)
+	config, compileConfig, err := rtCompileConfigByName(baseDir, rtName, target, targetABI)
 	if err != nil {
 		return
 	}

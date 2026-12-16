@@ -133,21 +133,21 @@ func TestGetLibcCompileConfigByName(t *testing.T) {
 
 	needSkipDownload = true
 	t.Run("EmptyName", func(t *testing.T) {
-		_, _, err := getLibcCompileConfigByName(baseDir, "", target, mcpu, testCompilerKey)
+		_, _, err := getLibcCompileConfigByName(baseDir, "", target, mcpu, testCompilerKey, "")
 		if err == nil || err.Error() != "libc name cannot be empty" {
 			t.Errorf("Expected empty name error, got: %v", err)
 		}
 	})
 
 	t.Run("UnsupportedLibc", func(t *testing.T) {
-		_, _, err := getLibcCompileConfigByName(baseDir, "invalid", target, mcpu, testCompilerKey)
+		_, _, err := getLibcCompileConfigByName(baseDir, "invalid", target, mcpu, testCompilerKey, "")
 		if err == nil || err.Error() != "unsupported libc: invalid" {
 			t.Errorf("Expected unsupported libc error, got: %v", err)
 		}
 	})
 
 	t.Run("Picolibc", func(t *testing.T) {
-		outputDir, cfg, err := getLibcCompileConfigByName(baseDir, "picolibc", target, mcpu, testCompilerKey)
+		outputDir, cfg, err := getLibcCompileConfigByName(baseDir, "picolibc", target, mcpu, testCompilerKey, "")
 		if err != nil {
 			t.Fatalf("Unexpected error: %v", err)
 		}

@@ -1126,6 +1126,12 @@ func useTarget(targetName string, level optlevel.Level, ltoMode lto.Mode,
 			}
 		}
 		ccflags = append(ccflags, "-march="+march)
+		// Hard-float targets name their ABI explicitly; without -mabi the
+		// libc/rt objects come out soft-float and the linker rejects them
+		// against single-float-ABI prebuilt blobs (IDF v6.1.1 S31 set).
+		if config.TargetABI == "ilp32f" {
+			ccflags = append(ccflags, "-mabi=ilp32f")
+		}
 		ccflags = append(ccflags, "-fforce-enable-int128")
 	case "riscv64":
 		ccflags = append(ccflags, "-march=rv64gc")
@@ -1206,7 +1212,7 @@ func useTarget(targetName string, level optlevel.Level, ltoMode lto.Mode,
 			// the compile step only stats the archive, so a changed file
 			// list would otherwise keep serving a stale archive.
 			var rtGroups [][]string
-			rtGroups, err = rtlibCacheKeyGroups(cacheDir(), config.RTLib, target)
+			rtGroups, err = rtlibCacheKeyGroups(cacheDir(), config.RTLib, target, config.TargetABI)
 			if err != nil {
 				return
 			}
@@ -1235,7 +1241,7 @@ func useTarget(targetName string, level optlevel.Level, ltoMode lto.Mode,
 		var compileConfig compile.CompileConfig
 		baseDir := filepath.Join(cacheRoot(), "crosscompile")
 
-		outputDir, compileConfig, err = getLibcCompileConfigByName(baseDir, config.Libc, config.LLVMTarget, config.CPU, compiledLibraryKey)
+		outputDir, compileConfig, err = getLibcCompileConfigByName(baseDir, config.Libc, config.LLVMTarget, config.CPU, compiledLibraryKey, config.TargetABI)
 		if err != nil {
 			return
 		}
@@ -1265,7 +1271,7 @@ func useTarget(targetName string, level optlevel.Level, ltoMode lto.Mode,
 		// identity must also cover the rtlib source list (see rtlibCacheKeyGroups),
 		// so both feed the cache key.
 		rtKey := compiledLibraryCacheKey(rtLibraryKey, libcIncludeDir)
-		outputDir, compileConfig, err = getRTCompileConfigByName(baseDir, config.RTLib, target, rtKey)
+		outputDir, compileConfig, err = getRTCompileConfigByName(baseDir, config.RTLib, target, rtKey, config.TargetABI)
 		if err != nil {
 			return
 		}
