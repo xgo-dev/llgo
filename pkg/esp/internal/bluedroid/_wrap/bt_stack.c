@@ -295,6 +295,22 @@ void esp_phy_enable(int module) {
          * Keep the BT-domain clocks forced on for the life of the radio. */
         *(volatile uint32_t *)0x20109C08u |=
             (1u << 30) | (1u << 29) | (1u << 28) | (1u << 7) | (1u << 6) | (1u << 5);
+        /* PMU HP_ACTIVE state config, exactly what IDF's pmu_init() programs
+         * at boot (this build has no pmu_init). Without it the PMU ICG code
+         * stays 0 - the HP_SLEEP code - so every modem domain whose st_map
+         * lacks bit 0 (all of ours: bt/peri/zb 0x4, fe/wifi/apb 0x6) is
+         * gated at the PMU level no matter what the MODEM_SYSCON maps say;
+         * the FORCE_ON bits above only ungate the MODEM_SYSCON-level gates,
+         * and the first unforced modem-domain access (the blob's LP/regi2c
+         * windows inside bt_bb_v2_init_cmplx) wedges the whole HP bus.
+         * All five fields are plain R/W (soc/pmu_reg.h), or-mask only:
+         * HP_ACTIVE_DIG_ICG_MODEM_CODE=ACTIVE(2), HP_MODEM_...=MODEM(1),
+         * HP_ACTIVE_C_CHANNEL, HP_ACTIVE_XPD_BIAS, HP_ACTIVE_ICG_SYS_CLOCK_EN. */
+        *(volatile uint32_t *)0x20704014u |= 2u << 30; /* HP_ACTIVE icg code = ACTIVE */
+        *(volatile uint32_t *)0x20704054u |= 1u << 30; /* HP_MODEM icg code = MODEM */
+        *(volatile uint32_t *)0x20704018u |= 1u << 23; /* HP_ACTIVE c_channel */
+        *(volatile uint32_t *)0x20704020u |= 1u << 25; /* HP_ACTIVE xpd_bias */
+        *(volatile uint32_t *)0x20704030u |= 1u << 27; /* HP_ACTIVE icg_sysclk_en */
         llgo_wifi_phy_is_enabled_var = 1;
     }
 }
