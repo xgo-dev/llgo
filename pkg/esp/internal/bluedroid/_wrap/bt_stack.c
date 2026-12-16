@@ -297,6 +297,11 @@ static void bt_p2_regs_dump(void) {
         { "HP_SYS_CLKRST", 0x20587000u, 0x1b0 / 4 },
         { "PMU",           0x20704000u, 0x210 / 4 },
         { "LP_I2C_ANA_MST", 0x20813000u, 16 },
+        { "FE_BASE",       0x20100000u, 0x200 / 4 },
+        { "FE_AGC",        0x20100800u, 0x100 / 4 },
+        { "BTBB",          0x20102c00u, 0x100 / 4 },
+        { "AGC_C0",        0x20107c00u, 0x100 / 4 },
+        { "BTMAC",         0x2010b000u, 0x100 / 4 },
     };
     for (unsigned w = 0; w < sizeof(win) / sizeof(win[0]); w++) {
         ets_printf("[REG] %s @ %08x\n", win[w].name, win[w].base);
@@ -340,9 +345,19 @@ void esp_btbb_enable(void) {
     ets_printf("[P2F] btbb_enable enter\n");
     llgo_osal_crit_enter();
     if (s_btbb_ref == 0) {
-        /* [S31-P3 finding: PMU +0x1C/+0x34 are RO measured-value readback;
-         * direct writes are ignored, so the analog margin must be set via
-         * the pmu_init param path (dig_dbias_init pulse), not raw stores. */
+        /* [S31-P4 probe: pmu_init param transplant - NOT for commit]
+         * The working IDF carries these R/W pmu params set by
+         * esp_hw_support pmu_init(); our bare-metal boot leaves them at
+         * reset defaults. ICG_MODEM=0 means the modem clock domain is
+         * gated in HP_ACTIVE - the RF never gets its clock. RO readback
+         * registers (+0x34) and W1S/W1C cells are deliberately left
+         * alone. Values are verbatim from the p4-idf3 reference dump. */
+        *(volatile uint32_t *)0x20704014u = 0x80000000u; /* ICG_MODEM */
+        *(volatile uint32_t *)0x20704018u = 0x00800000u; /* HP_SYS_CNTL */
+        *(volatile uint32_t *)0x2070401Cu = 0x19c00000u; /* HP_CK_POWER */
+        *(volatile uint32_t *)0x20704020u = 0x02000000u; /* BIAS */
+        *(volatile uint32_t *)0x20704024u = 0x010000a0u; /* BACKUP */
+        *(volatile uint32_t *)0x20704030u = 0x08000000u;
         bt_p2_regs_dump(); /* [S31-BT-P2 forensic probe - NOT for commit] */
         bt_bb_v2_init_cmplx(BTBB_ENABLE_VERSION_PRINT);
         ets_printf("[P2] bb_v2_init_cmplx done\n");
