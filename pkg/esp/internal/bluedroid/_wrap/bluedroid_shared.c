@@ -121,14 +121,17 @@ esp_err_t llgo_bluedroid_acquire(void) {
     }
     llgo_bt_stage_probe(4); /* intr matrix wired */
 
-    err = esp_bt_controller_enable(ESP_BT_MODE_CLASSIC_BT);
+    /* ESP_BT_MODE_BTDM: the S31 Bluedroid stack is dual-mode (Classic SPP +
+ * BLE share one BTDM controller). Enabling CLASSIC_BT only leaves the BLE
+ * host commanding a controller that never schedules LE - adv start acks
+ * never come back. The blob's BTDM_CONTROLLER_MODE_EFF is BTDM. */
+    err = esp_bt_controller_enable(ESP_BT_MODE_BTDM);
     if (err != ESP_OK && err != ESP_ERR_INVALID_STATE) {
         printf("bluedroid: controller_enable(BTDM) failed=%d\n", (int)err);
         esp_bt_controller_deinit();
         bd_unlock();
         return err;
     }
-
     llgo_bt_stage_probe(5); /* controller_enable(BTDM) done */
     err = esp_bluedroid_init();
     if (err != ESP_OK && err != ESP_ERR_INVALID_STATE) {
