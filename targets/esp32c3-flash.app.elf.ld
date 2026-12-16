@@ -82,11 +82,16 @@ SECTIONS
     . = ALIGN(16);
   } > sram_seg
 
+  /* .wifiiram only occupies a stored segment when it has content: the
+     image writer skips zero-sized sections, so its 8-byte segment header
+     may only be counted when the section is non-empty (a blob-less app
+     links no .wifiiram content at all, and the unconditional term left an
+     8-byte gap between the .text VMA and its actual image file offset -
+     the mapped-segment page check then rejects the app at boot). */
   _text_off = _data_off
             + SIZEOF(.data)
             + 8
-            + SIZEOF(.wifiiram)
-            + 8;
+            + (SIZEOF(.wifiiram) > 0 ? (SIZEOF(.wifiiram) + 8) : 0);
 
   /* WiFi blob instruction RAM (see esp32c3-flash.memory.ld for the SRAM
    * aliasing rationale). Declared BEFORE .text so the .text.wifi_blob*
