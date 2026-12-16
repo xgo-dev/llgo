@@ -1729,6 +1729,18 @@ static void bw_gap_cb(esp_gap_ble_cb_event_t event, esp_ble_gap_cb_param_t *para
                 extern void llgo_bt_fe_tx_force(void);
                 llgo_bt_fe_tx_force(); /* [S31-P4 probe - NOT for commit] */
             }
+            {
+                /* [S31-P4 probe: DTM continuous TX - NOT for commit] fires
+                 * the controller's own direct-test-mode transmitter on
+                 * channel 0 (2402 MHz), payload PRBS9 len 37. The pi4
+                 * scanner either floods with reports (TX alive) or stays
+                 * silent (TX hard-dead). */
+                extern int ets_printf(const char *, ...);
+                const esp_ble_dtm_tx_t dtm = { .tx_channel = 0x00u, .len_of_data = 0x25u, .pkt_payload = 0x00u };
+                int dtm_rc = (int)esp_ble_dtm_tx_start(&dtm);
+                ets_printf("[DTM] tx_start rc=%d\n", dtm_rc);
+                ets_delay_us(3000);
+            }
         }
         {
             uint32_t op = s_adv_op;
