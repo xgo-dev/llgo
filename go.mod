@@ -17,9 +17,9 @@ require (
 	github.com/xgo-dev/plan9asm v0.7.0
 	go.bug.st/serial v1.6.4
 	go.yaml.in/yaml/v3 v3.0.6
-	golang.org/x/mod v0.43.0
+	golang.org/x/mod v0.44.0
 	golang.org/x/sys v0.48.0
-	golang.org/x/tools v0.52.0
+	golang.org/x/tools v0.53.0
 )
 
 require (
