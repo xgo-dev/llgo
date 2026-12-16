@@ -1724,6 +1724,11 @@ static void bw_gap_cb(esp_gap_ble_cb_event_t event, esp_ble_gap_cb_param_t *para
             llgo_bt_p2_regs_dump(); /* [S31-P3 probe: live radio-state snapshot - NOT for commit] */
             ets_delay_us(2000);
             llgo_bt_regi2c_dump(); /* [S31-P4 probe: RFPLL/TXRF/BB analog read - NOT for commit] */
+            ets_delay_us(2000);
+            {
+                extern void llgo_bt_fe_tx_force(void);
+                llgo_bt_fe_tx_force(); /* [S31-P4 probe - NOT for commit] */
+            }
         }
         {
             uint32_t op = s_adv_op;

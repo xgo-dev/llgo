@@ -316,6 +316,21 @@ static unsigned r2c_read(unsigned block, unsigned reg) {
     return (*ctrl >> 16) & 0xFFu;
 }
 
+extern void ets_delay_us(unsigned);
+void llgo_bt_fe_tx_force(void);
+void llgo_bt_fe_tx_force(void) {
+    /* [S31-P4 probe: TX-bits experiment - NOT for commit] The working
+     * reference carries bits our FE state lacks (p4-diff.txt):
+     * FE_AGC +0x4c bits 8,9 and +0x98 bits 0,2,4. Set them post-adv and
+     * re-dump to see whether the TX path wakes. Read-modify-write only. */
+    volatile uint32_t *fe = (volatile uint32_t *)0x20100800u;
+    ets_printf("[TXF] pre 4c=%08x 98=%08x\n", fe[0x4cu / 4u], fe[0x98u / 4u]);
+    fe[0x4cu / 4u] |= 0x00000300u;
+    fe[0x98u / 4u] |= 0x00000035u;
+    ets_printf("[TXF] post 4c=%08x 98=%08x\n", fe[0x4cu / 4u], fe[0x98u / 4u]);
+    ets_delay_us(3000);
+}
+
 void llgo_bt_regi2c_dump(void);
 void llgo_bt_regi2c_dump(void) {
     extern int ets_printf(const char *, ...);
