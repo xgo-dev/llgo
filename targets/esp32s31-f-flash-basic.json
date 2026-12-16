@@ -1,0 +1,13 @@
+{
+	"inherits": [
+		"esp32s31-f-basic"
+	],
+	"build-tags": [
+		"esp32s31",
+		"esp",
+		"esp32s31.f",
+		"esp32s31.flash"
+	],
+	"linkerscript": "targets/esp32s31-flash.memory.ld",
+	"flash-command": "esptool.py --chip=esp32s31 --port {port} write_flash 0x10000 {bin}"
+}
