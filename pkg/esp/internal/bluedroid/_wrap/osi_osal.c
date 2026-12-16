@@ -1499,8 +1499,14 @@ void llgo_osal_phy_enable(void) {
     volatile uint32_t *lpcon = (volatile uint32_t *)0x2010F000u;
     /* MODEM_SYSCON CLK_CONF (0x00): the device clock enables, OR-merge */
     syscon[0] |= 0x3E001000u;   /* i2c_mst_160m | modem_sec (PHY deps) */
-    /* MODEM_LPCON CLK_CONF (0x04): I2C master + wifipwr/coex/lp_timer */
-    lpcon[1] |= 0x0000000Fu;
+    /* MODEM_LPCON CLK_CONF lives at +0x18 (written with the calibration
+     * window above); +0x04 is LP_TIMER_CONF - the BT sleep-clock source
+     * mux. Writing select bits there ORs all four clock sources onto the
+     * mux at once, the btdm scheduler paces off that timer, and the radio
+     * never schedules (every control API acks, the air stays silent, and
+     * classic inquiry never completes). Leave +0x04 to the blob's
+     * modem_clock_select_lp_clock_source path, which programs exactly one
+     * source. */
     phy_wifi_enable_set(1);
     extern void phy_param_track_tot(bool en_wifi, bool en_ble_154);
     phy_param_track_tot(true, false);
