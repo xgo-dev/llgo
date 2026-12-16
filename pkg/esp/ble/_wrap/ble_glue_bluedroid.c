@@ -175,9 +175,13 @@
 
 /* [S31-BT-P2 probe - NOT for commit] BLE bring-up flow markers on the ROM
  * UART bridge; Go println has no visible console on this board. */
+extern int ets_printf(const char *, ...);
 static void p2b_mark(const char *site, long v) {
-    extern int ets_printf(const char *, ...);
     ets_printf("[P2B] %s rc=0x%lx\n", site, v);
+}
+void llgo_ble_uart_trace(const char *s, int v);
+void llgo_ble_uart_trace(const char *s, int v) {
+    ets_printf("[RXB] %s %d\n", s ? s : "?", v);
 }
 #include <stdio.h>
 
@@ -1639,6 +1643,17 @@ static void bw_gap_cb(esp_gap_ble_cb_event_t event, esp_ble_gap_cb_param_t *para
             bw_addr_swap(addr, param->scan_rst.bda);
             bw_adv_push(addr, param->scan_rst.ble_addr_type,
                         (int8_t)param->scan_rst.rssi, data, len);
+            {
+                /* [S31-P4 probe: RX reverse check - NOT for commit] one
+                 * line per report: OUI bytes + RSSI + payload len */
+                static int s_rxb_cnt;
+                if (s_rxb_cnt < 12) {
+                    s_rxb_cnt++;
+                    ets_printf("[RXB] c=%d a=%02x:%02x:%02x rssi=%d len=%d\n",
+                        s_rxb_cnt, addr[5], addr[4], addr[3],
+                        (int)(int8_t)param->scan_rst.rssi, (int)len);
+                }
+            }
         } else if (param->scan_rst.search_evt == ESP_GAP_SEARCH_INQ_CMPL_EVT) {
             bw_on_scan_done(); /* the scan's duration ran out */
         }

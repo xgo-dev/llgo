@@ -40,6 +40,31 @@ func main() {
 		println("B2 adv started")
 	}
 
+	// RX reverse-verification: the pi4 advertises, the board scans. If the
+	// pi4's adv lands here the RX path lives and the carrier silence is a
+	// TX-only problem; if nothing is heard the whole RF chain is dead.
+	sub := ble.Subscribe(ble.EvAdv, ble.EvScanDone)
+	if _, err := ble.StartScan(ble.ScanOptions{DurationMs: 15000}); err != nil {
+		println("RX FAIL StartScan:", err.Error())
+	} else {
+		println("RX scanning 15s for pi4 adv")
+		seen := 0
+		for i := 0; i < 20; i++ {
+			ev, err := sub.Next(1200)
+			if err != nil {
+				break
+			}
+			if ev.Kind == ble.EvScanDone {
+				println("RX scan done")
+				break
+			}
+			if ev.Kind == ble.EvAdv {
+				seen++
+			}
+		}
+		println("RX scan devices=", seen)
+	}
+
 	// Gate B3: Classic GAP device name + discoverable + SPP server listen (SCN 1)
 	println("B3 pre SetName")
 	if err := bt.SetName("llgo-classic"); err != nil {
