@@ -1703,9 +1703,12 @@ static void bw_gap_cb(esp_gap_ble_cb_event_t event, esp_ble_gap_cb_param_t *para
             p2b_mark("adv_cmpl_evt", (long)param->adv_start_cmpl.status);
         if (param->adv_start_cmpl.status == ESP_BT_STATUS_SUCCESS) {
             extern void llgo_bt_p2_regs_dump(void);
+            extern void llgo_bt_regi2c_dump(void);
             extern void ets_delay_us(unsigned);
             ets_delay_us(4000);
             llgo_bt_p2_regs_dump(); /* [S31-P3 probe: live radio-state snapshot - NOT for commit] */
+            ets_delay_us(2000);
+            llgo_bt_regi2c_dump(); /* [S31-P4 probe: RFPLL/TXRF/BB analog read - NOT for commit] */
         }
         {
             uint32_t op = s_adv_op;

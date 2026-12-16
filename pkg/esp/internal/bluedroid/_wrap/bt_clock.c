@@ -262,6 +262,14 @@ void llgo_bt_runtime_gate_handover(void) {
     modem_syscon_ll_set_modem_apb_icg_bitmap(SYSCON, 0x6u);
     modem_lpcon_ll_set_coex_icg_bitmap(LPCON, 0x6u);
     modem_lpcon_ll_set_i2c_master_icg_bitmap(LPCON, 0x6u);
+    /* CLK_CONF_POWER_ST (+0x0c) and CLK_CONF1 (+0x14) to the reference
+     * working values verbatim: bring-up left superset values (0xffffff00 /
+     * 0x003fffff) and the working reference runs 0x64646400 / 0x003fe080.
+     * CLK_CONF (+0x04) is already reference-equal and is NOT touched - the
+     * per-domain ICG map fields live there and a blind 0x6 rewrite would
+     * move them off the proven working state. */
+    SYSCON->clk_conf_power_st.val = 0x64646400u;
+    *(volatile uint32_t *)0x20109C14u = 0x003fe080u;
     ets_printf("[P2G] maps all 0x6\n");
     /* The per-domain st_map fields are latched: IDF's PMU driver pulses
      * PMU_UPDATE_DIG_ICG_SWITCH (PMU+0xf8 bit28, write-trigger) after

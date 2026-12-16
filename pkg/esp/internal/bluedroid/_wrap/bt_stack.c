@@ -290,6 +290,60 @@ extern void zb_rx_v0_0_set(void);
 static void bt_p2_regs_dump(void);
 void llgo_bt_p2_regs_dump(void);
 void llgo_bt_p2_regs_dump(void) { bt_p2_regs_dump(); }
+
+/* [S31-P4 probe: analog-I2C bridge dump - NOT for commit] Same cycle as
+ * esp_hal_regi2c/esp32s31 regi2c_impl.c: ANA_MST base 0x2010F800, CONF1
+ * +0x1c (slave enable, sel shift 2), CONF2 +0x20 (controller ownership,
+ * sel shift 4), CTRL word busy=b25 wr=b24 data=b16 addr=b8 slave=b0. */
+static unsigned r2c_read(unsigned block, unsigned reg) {
+    unsigned maskbit;
+    switch (block) {
+    case 0x67u: maskbit = 1u << 0; break;
+    case 0x6Bu: maskbit = 1u << 1; break;
+    case 0x62u: maskbit = 1u << 3; break;
+    case 0x66u: maskbit = 1u << 5; break;
+    default:    maskbit = 1u << 0; break;
+    }
+    volatile uint32_t *mst = (volatile uint32_t *)0x2010F800u;
+    unsigned sel = (mst[0x20u / 4u] & (maskbit << 4)) ? 0u : 1u;
+    mst[0x1Cu / 4u] = ~(maskbit << 2) & 0xFFFFFFu;
+    volatile uint32_t *ctrl = mst + sel;
+    for (int i = 0; i < 20000 && (*ctrl & (1u << 25)); i++) {
+    }
+    *ctrl = (block & 0xFFu) | ((reg & 0xFFu) << 8);
+    for (int i = 0; i < 20000 && (*ctrl & (1u << 25)); i++) {
+    }
+    return (*ctrl >> 16) & 0xFFu;
+}
+
+void llgo_bt_regi2c_dump(void);
+void llgo_bt_regi2c_dump(void) {
+    extern int ets_printf(const char *, ...);
+    extern void ets_delay_us(unsigned);
+    static const struct { unsigned blk; const char *name; int regs; } blk[] = {
+        { 0x62u, "RFPLL", 16 }, { 0x6Bu, "TXRF", 16 }, { 0x67u, "BB", 16 },
+    };
+    for (unsigned b = 0; b < 3u; b++) {
+        for (int r = 0; r < blk[b].regs; r += 4) {
+            ets_printf("[REG2] %s r=%02x %02x %02x %02x %02x\n", blk[b].name, r,
+                r2c_read(blk[b].blk, (unsigned)r), r2c_read(blk[b].blk, (unsigned)r + 1u),
+                r2c_read(blk[b].blk, (unsigned)r + 2u), r2c_read(blk[b].blk, (unsigned)r + 3u));
+            ets_delay_us(2000);
+        }
+    }
+    for (int r = 0; r < 11; r += 4) {
+        ets_printf("[REG2] BBPLL r=%02x %02x %02x %02x %02x\n", r,
+            r2c_read(0x66u, (unsigned)r), r2c_read(0x66u, (unsigned)r + 1u),
+            r2c_read(0x66u, (unsigned)r + 2u), r2c_read(0x66u, (unsigned)r + 3u));
+        ets_delay_us(2000);
+    }
+    for (int r = 0; r < 8; r += 4) {
+        ets_printf("[REG2] SDM r=%02x %02x %02x %02x %02x\n", r,
+            r2c_read(0x63u, (unsigned)r), r2c_read(0x63u, (unsigned)r + 1u),
+            r2c_read(0x63u, (unsigned)r + 2u), r2c_read(0x63u, (unsigned)r + 3u));
+        ets_delay_us(2000);
+    }
+}
 static void bt_p2_regs_dump(void) {
     static const struct { const char *name; unsigned base; int words; } win[] = {
         { "MODEM_SYSCON",  0x20109C00u, 0x100 / 4 },
@@ -358,6 +412,11 @@ void esp_btbb_enable(void) {
         *(volatile uint32_t *)0x20704020u = 0x02000000u; /* BIAS */
         *(volatile uint32_t *)0x20704024u = 0x010000a0u; /* BACKUP */
         *(volatile uint32_t *)0x20704030u = 0x08000000u;
+        /* REGULATOR0 (+0x34) NOT written here: a raw param-layout write
+         * with the dig_dbias_init pulse (0x1A008F9B, p4-t37/t38) hangs the
+         * boot inside phy init - the pulse needs the full pmu_init ramp
+         * sequence around it. The measured dbias stays 24 vs the
+         * reference 26; open item for the pmu_init port. */
         bt_p2_regs_dump(); /* [S31-BT-P2 forensic probe - NOT for commit] */
         bt_bb_v2_init_cmplx(BTBB_ENABLE_VERSION_PRINT);
         ets_printf("[P2] bb_v2_init_cmplx done\n");
