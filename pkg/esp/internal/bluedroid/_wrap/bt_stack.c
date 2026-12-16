@@ -287,6 +287,9 @@ extern void bt_bb_cca_config(void);
 extern void bt_bb_v2_version(void);
 extern void zb_rx_v0_0_set(void);
 
+static void bt_p2_regs_dump(void);
+void llgo_bt_p2_regs_dump(void);
+void llgo_bt_p2_regs_dump(void) { bt_p2_regs_dump(); }
 static void bt_p2_regs_dump(void) {
     static const struct { const char *name; unsigned base; int words; } win[] = {
         { "MODEM_SYSCON",  0x20109C00u, 0x100 / 4 },
@@ -337,6 +340,9 @@ void esp_btbb_enable(void) {
     ets_printf("[P2F] btbb_enable enter\n");
     llgo_osal_crit_enter();
     if (s_btbb_ref == 0) {
+        /* [S31-P3 finding: PMU +0x1C/+0x34 are RO measured-value readback;
+         * direct writes are ignored, so the analog margin must be set via
+         * the pmu_init param path (dig_dbias_init pulse), not raw stores. */
         bt_p2_regs_dump(); /* [S31-BT-P2 forensic probe - NOT for commit] */
         bt_bb_v2_init_cmplx(BTBB_ENABLE_VERSION_PRINT);
         ets_printf("[P2] bb_v2_init_cmplx done\n");

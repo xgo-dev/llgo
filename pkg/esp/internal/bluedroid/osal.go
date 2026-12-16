@@ -234,7 +234,8 @@ func allocSem(max, init uint32) uintptr {
 	s := &semaphore{}
 	sems = append(sems, s)
 	cSemInit(uintptr(len(sems)), max, init)
-	h := uintptr(len(sems))
+	h := uintptr(len(sems)) | handleTagS
+	btTrace("semnew h=", h)
 	blkMu.Lock()
 	semOwner[h] = owner
 	blkMu.Unlock()
@@ -256,6 +257,10 @@ func cSemCount(h uintptr) uint32
 func semByHandle(h uintptr) *semaphore {
 	semMu.Lock()
 	defer semMu.Unlock()
+	if h&handleTagS == 0 {
+		return nil
+	}
+	h = h & handleIdx
 	if h == 0 || int(h) > len(sems) || semDead[h] {
 		return nil
 	}
@@ -355,12 +360,16 @@ func allocMutex() uintptr {
 	mutexMu.Lock()
 	defer mutexMu.Unlock()
 	mutexes = append(mutexes, &mutex{})
-	return uintptr(len(mutexes))
+	return uintptr(len(mutexes)) | handleTagM
 }
 
 func mutexByHandle(h uintptr) *mutex {
 	mutexMu.Lock()
 	defer mutexMu.Unlock()
+	if h&handleTagM == 0 {
+		return nil
+	}
+	h = h & handleIdx
 	if h == 0 || int(h) > len(mutexes) || mutexDead[h] {
 		return nil
 	}
@@ -449,6 +458,20 @@ var (
 	queueDead = make(map[uintptr]bool, 64)
 )
 
+/* Handle-space tags: the v6.1.1 host FreeRTOS API layers queue and
+ * semaphore handles through the SAME macros (xSemaphoreGive is compiled
+ * down to xQueueGenericSend, xSemaphoreCreateCounting to
+ * xQueueCreateCountingSemaphore), so blob-supplied handles must carry an
+ * explicit type tag or a semaphore give would be indistinguishable from a
+ * queue send with a colliding index. The blob treats handles as opaque,
+ * so the encoding is free for us to choose. */
+const (
+	handleTagQ = 0x10000000
+	handleTagS = 0x20000000
+	handleTagM = 0x30000000
+	handleIdx  = 0x0FFFFFFF
+)
+
 func allocQueue(len_, itemSize uint32) uintptr {
 	queueMu.Lock()
 	defer queueMu.Unlock()
@@ -466,14 +489,19 @@ func allocQueue(len_, itemSize uint32) uintptr {
 		wake:     make(chan struct{}),
 	}
 	queues = append(queues, q)
+	btTrace("qnew h=", uintptr(len(queues))|handleTagQ)
 	println("osal: qcreate h=", len(queues), "itemSize=", int(itemSize),
 		"q=", int(uintptr(unsafe.Pointer(q))))
-	return uintptr(len(queues))
+	return uintptr(len(queues)) | handleTagQ
 }
 
 func queueByHandle(h uintptr) *queue {
 	queueMu.Lock()
 	defer queueMu.Unlock()
+	if h&handleTagQ == 0 {
+		return nil
+	}
+	h = h & handleIdx
 	if h == 0 || int(h) > len(queues) || queueDead[h] {
 		return nil
 	}
@@ -500,8 +528,10 @@ var qsNullDrops uint32
 func queueSend(h uintptr, item uintptr, tickMs uint32, front bool) bool {
 	blkEnter("qsend")
 	defer blkLeave("qsend")
+	btTrace("qsendA h=", h)
 	q := queueByHandle(h)
 	if q == nil || item == 0 {
+		btTrace("qsend badq h=", h)
 		return false
 	}
 	// Work-item NULL-fn filter: the blob's osi_thread_run dispatches the
@@ -511,6 +541,7 @@ func queueSend(h uintptr, item uintptr, tickMs uint32, front bool) bool {
 	// loop (B4-FAULT-REPORT round 12).
 	if q.itemSize == 8 && *(*uint32)(unsafe.Pointer(item)) == 0 {
 		qsNullDrops++
+		btTrace("qsend NULLfn drop h=", h)
 		return true
 	}
 	ret := queueSendInner(h, item, tickMs, front)

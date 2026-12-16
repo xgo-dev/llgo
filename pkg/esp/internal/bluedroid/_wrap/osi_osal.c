@@ -154,6 +154,7 @@ static osal_isr_ring_t *s_isr_rings[OSAL_ISR_RING_MAX];
 static uint32_t s_isr_ring_size[OSAL_ISR_RING_MAX + 1];
 
 uint32_t llgo_osal_isr_ring_size_hint(uint32_t handle) {
+    handle = handle & 0x0FFFFFFFu;
     if (handle == 0 || handle > OSAL_ISR_RING_MAX) {
         return 0;
     }
@@ -161,6 +162,7 @@ uint32_t llgo_osal_isr_ring_size_hint(uint32_t handle) {
 }
 
 void llgo_osal_isr_ring_register_size(uint32_t handle, uint32_t size) {
+    handle = handle & 0x0FFFFFFFu;
     if (handle == 0 || handle > OSAL_ISR_RING_MAX) {
         return;
     }
@@ -177,6 +179,7 @@ static void *osal_arena_malloc(size_t req);
 
 int32_t llgo_osal_isr_ring_put(uint32_t handle, void *item, uint32_t item_size) {
     llgo_osal_isr_put_count++;
+    handle = handle & 0x0FFFFFFFu;
     if (handle == 0 || handle > OSAL_ISR_RING_MAX) {
         return 0;
     }
@@ -257,10 +260,11 @@ static void osal_arena_free(void *ptr);
 
 void *llgo_osal_wifi_create_queue(int queue_len, int item_size) {
     uintptr_t h = (uintptr_t)llgo_osal_queue_create((uint32_t)queue_len, (uint32_t)item_size);
-    if (h == 0 || h > OSAL_ISR_RING_MAX) {
+    uint32_t raw = (uint32_t)(h & 0x0FFFFFFFu);
+    if (raw == 0 || raw > OSAL_ISR_RING_MAX) {
         return 0;
     }
-    uint32_t ring_slot = (uint32_t)h - 1;
+    uint32_t ring_slot = raw - 1;
     if (s_isr_rings[ring_slot] == 0) {
         osal_isr_ring_t *r = osal_arena_malloc(sizeof(osal_isr_ring_t));
         if (r != 0) {
@@ -1995,7 +1999,9 @@ static volatile uint32_t s_csem_val[OSAL_CSEM_MAX];
 static volatile uint32_t s_csem_max[OSAL_CSEM_MAX];
 
 static inline uint32_t osal_csem_idx(uintptr_t h) {
-    return h ? (uint32_t)((h - 1) % OSAL_CSEM_MAX) : 0;
+    /* handles carry a type tag in the top nibble (see osal.go) */
+    uint32_t i = (uint32_t)(h & 0x0FFFFFFFu);
+    return i ? (i - 1u) % OSAL_CSEM_MAX : 0;
 }
 
 static inline uint32_t osal_csem_take(uint32_t idx) {

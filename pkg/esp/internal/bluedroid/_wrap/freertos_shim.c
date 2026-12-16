@@ -95,6 +95,21 @@ QueueHandle_t xQueueGenericCreate(UBaseType_t len, UBaseType_t itemSize,
 
 BaseType_t xQueueGenericSend(QueueHandle_t q, const void *item,
                              TickType_t ticks, uint8_t pos) {
+    /* the v6.1.1 headers compile xSemaphoreGive down to this function
+     * (xQueueGenericSend(sem, NULL, 0, queueSEND_TO_BACK)); route by the
+     * handle tag instead of assuming a queue. */
+    extern int32_t llgo_osal_semphr_give(uintptr_t);
+    extern int32_t llgo_osal_mutex_unlock(uintptr_t);
+    switch ((uintptr_t)q & 0xF0000000u) {
+    case 0x20000000u:
+        return llgo_osal_semphr_give((uintptr_t)q) ? pdTRUE : pdFALSE;
+    case 0x30000000u:
+        return llgo_osal_mutex_unlock((uintptr_t)q) ? pdTRUE : pdFALSE;
+    case 0x10000000u:
+        break; /* genuine queue: fall through */
+    default:
+        return pdFALSE;
+    }
     p2m('S');
     if (pos == queueSEND_TO_FRONT) {
         return xQueueSendToFront(q, item, ticks);
@@ -117,8 +132,19 @@ QueueHandle_t xQueueCreateMutex(uint8_t recursive) {
 }
 
 BaseType_t xQueueSemaphoreTake(QueueHandle_t sem, TickType_t ticks) {
-    p2m('T');
-    return llgo_osal_semphr_take((uintptr_t)sem, ticks);
+    /* xSemaphoreTake compiles to xQueueSemaphoreTake and may carry a
+     * mutex or semaphore handle - dispatch on the tag */
+    extern int32_t llgo_osal_semphr_take(uintptr_t, uint32_t);
+    extern int32_t llgo_osal_mutex_lock(uintptr_t, uint32_t);
+    switch ((uintptr_t)sem & 0xF0000000u) {
+    case 0x20000000u:
+        return llgo_osal_semphr_take((uintptr_t)sem, (uint32_t)ticks) ? pdTRUE : pdFALSE;
+    case 0x30000000u:
+        return llgo_osal_mutex_lock((uintptr_t)sem, (uint32_t)ticks) ? pdTRUE : pdFALSE;
+    default:
+        p2m('T');
+        return llgo_osal_semphr_take((uintptr_t)sem, (uint32_t)ticks) ? pdTRUE : pdFALSE;
+    }
 }
 
 BaseType_t xQueueTakeMutexRecursive(QueueHandle_t m, TickType_t ticks) {
