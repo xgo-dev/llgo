@@ -29,6 +29,9 @@ SECTIONS
   .data :
   {
     KEEP(*(.appdesc))
+    /* v6.1.1 BT sources place LP-clock variables in .dram1.N sections
+     * (link-time assigned unlike the master blob's pinned image). */
+    *(.dram1 .dram1.*)
     *(.iram1 .iram1.*)
     _data_start = .;
     *(.data .data.* .gnu.linkonce.d.*)
@@ -104,6 +107,16 @@ SECTIONS
     KEEP(*(.text._start))
     KEEP (*(SORT_NONE(.init)))
     *(.text .stub .text.* .gnu.linkonce.t.*)
+    *(.iram_sleep .iram_sleep.*)
+    *(.iram_btslp .iram_btslp.*)
+    *(.iram1 .iram1.*)
+    *(.coexiram .coexiram.*)
+    *(.iram_sleep .iram_sleep.*)
+    *(.iram_sleep_adv .iram_sleep_adv.*)
+    *(.iram_sleep_conn .iram_sleep_conn.*)
+    *(.iram_single_sleep .iram_single_sleep.*)
+    *(.iram_btslp .iram_btslp.*)
+    *(.iram_tcm .iram_tcm.*)
     /* .gnu.warning sections are handled specially by elf32.em.  */
     *(.gnu.warning)
     KEEP (*(SORT_NONE(.fini)))
@@ -126,6 +139,7 @@ SECTIONS
 
     . = ALIGN(32 / 8);
     . = ALIGN(32 / 8);
+    . = ALIGN(4);
     _end = .; PROVIDE (end = .);
   } > sram_seg
 

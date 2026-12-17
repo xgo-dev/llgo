@@ -42,3 +42,8 @@ static void esp32s31_f_fpu_enable(void) {
 __attribute__((constructor)) static void esp32s31_f_boot_fpu(void) {
   esp32s31_f_fpu_enable();
 }
+
+/* Pre-init-array: runs before every C constructor — under a
+ * second-stage bootloader the F state at app entry is not guaranteed,
+ * and any ilp32f F instruction before this point traps with FS=Off. */
+__attribute__((used, section(".preinit_array"))) static void (*esp32s31_f_preinit_fpu)(void) = esp32s31_f_boot_fpu;
