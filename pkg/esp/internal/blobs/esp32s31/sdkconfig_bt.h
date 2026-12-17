@@ -61,6 +61,8 @@
 #define CONFIG_SOC_ECC_SUPPORTED 1
 #define CONFIG_SOC_ECC_EXTENDED_MODES_SUPPORTED 1
 #define CONFIG_SOC_RTC_FAST_MEM_SUPPORTED 1
+/* BT low-power clock source: main XTAL, no esp_clk_tree dependency */
+#define CONFIG_BT_CTRL_LP_CLK_SRC_MAIN_XTAL 1
 
 /* ---- Bluedroid Host (Dual-Mode BTDM: Classic SPP + BLE) ---- */
 #define CONFIG_BT_ENABLED 1
@@ -234,7 +236,9 @@
 #define CONFIG_BT_LE_DFT_TX_POWER_LEVEL_P9 1
 #define CONFIG_BT_LE_DFT_TX_POWER_LEVEL_DBM_EFF 9
 #define CONFIG_BT_CTRL_LE_VS_CMD_EVT_ENABLED 1
-#define CONFIG_BT_CTRL_MULTI_LINK_ENABLED 1
+/* master-tree ble.c gates api_sched_txn_* on this; the v6.1.1
+ * controller blobs predate the api layer - keep the gate off */
+#define CONFIG_BT_CTRL_MULTI_LINK_ENABLED 0
 #define CONFIG_BT_CTRL_LE_SUPPORT_MEM_RES 1
 
 /* LE Audio defaults (features off, macro constants still referenced by headers) */
