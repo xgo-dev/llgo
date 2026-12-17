@@ -47,6 +47,34 @@ static uint8_t *arena_base;
 static size_t   arena_cap;
 static uint8_t *free_list;   /* singly-linked list of free blocks */
 
+/* The allocator mutates a single free list from both CPU0 fibers and CPU1
+ * blob threads (and from interrupt context preempting either), so plain
+ * code runs interleaved on two harts. Gate every list mutation with a
+ * hardware amoswap spinlock: hart-local interrupt masking cannot order
+ * the other core. */
+static volatile unsigned int arena_core_lock;
+
+static uint32_t arena_spin_lock(void) {
+    unsigned int w;
+    uint32_t mstatus;
+    /* Mask local interrupts before the spin: an interrupt handler that
+     * allocates would spin forever against the interrupted holder on the
+     * same hart. The other hart is ordered by the amoswap itself. */
+    __asm__ volatile("csrrci %0, mstatus, 8" : "=r"(mstatus));
+    do {
+        w = 1u;
+        __asm__ volatile("amoswap.w.aq %0, %0, (%1)"
+                         : "+r"(w) : "r"(&arena_core_lock) : "memory");
+    } while (w != 0u);
+    return mstatus;
+}
+
+static void arena_spin_unlock(uint32_t mstatus_g) {
+    __asm__ volatile("amoswap.w.rl zero, zero, (%0)"
+                     :: "r"(&arena_core_lock) : "memory");
+    __asm__ volatile("csrw mstatus, %0" :: "r"(mstatus_g));
+}
+
 #if 0
 #define ARENA_DBG(...) printf(__VA_ARGS__)
 #else
@@ -79,6 +107,13 @@ void espradio_arena_init(uint8_t *base, size_t cap) {
 }
 
 static void *arena_alloc(size_t size) {
+    uint32_t m = arena_spin_lock();
+    void *p = arena_alloc_locked(size);
+    arena_spin_unlock(m);
+    return p;
+}
+
+static void *arena_alloc_locked(size_t size) {
     if (size == 0) size = 1;
     if (size > arena_cap) return NULL;
     /* Round payload up to alignment */
@@ -129,7 +164,7 @@ static void *arena_calloc(size_t n, size_t size) {
     return p;
 }
 
-static void arena_free(void *p) {
+static void arena_free_locked(void *p) {
     if (!p) return;
     uint8_t *blk = PAYLOAD_BLK(p);
 
@@ -261,6 +296,13 @@ static void arena_ensure_init(void) {
     if (!arena_base) {
         espradio_arena_init(s_static_wifi_arena, sizeof(s_static_wifi_arena));
     }
+}
+
+static void arena_free(void *p) {
+    if (!p) return;
+    uint32_t m = arena_spin_lock();
+    arena_free_locked(p);
+    arena_spin_unlock(m);
 }
 
 void *espradio_arena_alloc(size_t size) {

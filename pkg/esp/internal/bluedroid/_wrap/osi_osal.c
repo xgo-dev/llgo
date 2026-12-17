@@ -710,13 +710,37 @@ static uint8_t *s_osal_free_list;
 static size_t s_osal_arena_used;
 static int s_osal_arena_ready;
 
+/* mstatus-IE masking alone is per-hart: the CPU1 blob thread allocates
+ * from the same list in true parallel. Order the two harts with a
+ * hardware amoswap spinlock taken under the local mask (the mask also
+ * keeps a same-hart interrupt handler from spinning against the
+ * interrupted holder). */
+static volatile unsigned int osal_arena_core_lock;
+
+static inline unsigned int osal_arena_core_spin(void) {
+    unsigned int w;
+    do {
+        w = 1u;
+        __asm__ volatile("amoswap.w.aq %0, %0, (%1)"
+                         : "+r"(w) : "r"(&osal_arena_core_lock) : "memory");
+    } while (w != 0u);
+    return 1u;
+}
+
+static inline void osal_arena_core_unspin(void) {
+    __asm__ volatile("amoswap.w.rl zero, zero, (%0)"
+                     :: "r"(&osal_arena_core_lock) : "memory");
+}
+
 static inline uint32_t osal_arena_irq_lock(void) {
     uint32_t mstatus;
     __asm__ volatile("csrrci %0, mstatus, 8" : "=r"(mstatus));
+    (void)osal_arena_core_spin();
     return mstatus;
 }
 
 static inline void osal_arena_irq_unlock(uint32_t mstatus) {
+    osal_arena_core_unspin();
     __asm__ volatile("csrw mstatus, %0" :: "r"(mstatus));
 }
 
@@ -866,11 +890,26 @@ static int osal_in_arena(const void *p) {
            (const uint8_t *)p < s_osal_arena + OSAL_ARENA_SIZE;
 }
 
+/* Task backing stacks: permanent-lifetime allocations, so they live in
+ * the arena instead of the Go GC heap - the flash-target SRAM window
+ * leaves the GC heap only the tail between bss end and the stack guard
+ * (a few KB), and four host tasks double their requested depth, which
+ * exhausted it at the fourth task creation (llgo panic p=0x2f059700).
+ * Arena blocks are never freed, matching the library task lifecycle. */
+extern void ets_delay_us(unsigned);
+void *llgo_osal_task_stack_alloc(unsigned long size) {
+    void *p = osal_arena_malloc((size_t)size);
+    extern int ets_printf(const char *, ...);
+    ets_printf("[ARN] stack req=%u p=%p\n", (unsigned)size, p);
+    return p;
+}
+
 void *llgo_osal_blob_malloc(size_t size) {
     void *p = osal_arena_malloc(size);
     extern int ets_printf(const char *, ...);
     if (p == NULL) {
         ets_printf("[M] FAIL %u\n", (unsigned)size);
+        ets_delay_us(3000);
     }
     return p;
 }
@@ -930,7 +969,6 @@ void __wrap___assert_func(const char *file, int line, const char *func, const ch
     /* the runtime console (fd 1) is the USB-Serial/JTAG CDC with no bench
      * listener - mirror the text to the ROM UART bridge too */
     extern int ets_printf(const char *, ...);
-    extern void ets_delay_us(unsigned);
     char b[192];
     int n = snprintf(b, sizeof b, "ASSERT: %s:%d (%s) expr=%s\n",
                      file ? file : "?", line, func ? func : "?", expr ? expr : "?");
@@ -1512,7 +1550,69 @@ void llgo_osal_phy_enable(void) {
             /* Leaked deliberately: see the comment above. */
             s_cal_reserved = true;
             llgo_osal_read_mac(cal->mac, 0);
-            (void)register_chipv7_phy(&phy_init_data, cal, PHY_RF_CAL_FULL);
+            int cal_rc = register_chipv7_phy(&phy_init_data, cal, PHY_RF_CAL_FULL);
+            /* [S31-PHYCAL probe - NOT for commit] calibration verdict + the
+             * phy SRAM tables the TX path consumes: rc, the cal record's
+             * head (checksum+rf results) and phy_param's head (TX power
+             * tables). */
+            {
+                extern int ets_printf(const char *, ...);
+                extern const unsigned char phy_param[];
+                ets_printf("[PHYCAL] rc=%d\n", cal_rc);
+                const unsigned char *c = (const unsigned char *)cal;
+                for (int i = 0; i < 64; i += 16) {
+                    ets_printf("[PHYCAL] cal+%02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x\n", i,
+                        c[i], c[i+1], c[i+2], c[i+3], c[i+4], c[i+5], c[i+6], c[i+7],
+                        c[i+8], c[i+9], c[i+10], c[i+11], c[i+12], c[i+13], c[i+14], c[i+15]);
+                }
+                for (int i = 0; i < 128; i += 16) {
+                    ets_printf("[PHYCAL] pp+%02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x\n", i,
+                        phy_param[i], phy_param[i+1], phy_param[i+2], phy_param[i+3],
+                        phy_param[i+4], phy_param[i+5], phy_param[i+6], phy_param[i+7],
+                        phy_param[i+8], phy_param[i+9], phy_param[i+10], phy_param[i+11],
+                        phy_param[i+12], phy_param[i+13], phy_param[i+14], phy_param[i+15]);
+                }
+                /* [S31-LPCLK probe - NOT for commit] the BT scheduler paces
+                 * off the LP main timer; a frozen timer hangs ble.Init's
+                 * EvSync wait and silences every scheduled TX slot. */
+                {
+                    volatile uint32_t *rt = (volatile uint32_t *)0x20800000u;
+                    rt[0x10u / 4u] = 1u << 27; /* main_timer_update */
+                    unsigned l0 = rt[0x14u / 4u], h0 = rt[0x18u / 4u];
+                    ets_delay_us(600000u);
+                    rt[0x10u / 4u] = 1u << 27;
+                    unsigned l1 = rt[0x14u / 4u], h1 = rt[0x18u / 4u];
+                    ets_printf("[LPCLK] t0=%08x%08x t1=%08x%08x %s\n",
+                        h0, l0, h1, l1,
+                        (l1 != l0 || h1 != h0) ? "ADVANCES" : "FROZEN");
+                }
+                /* [S31-SYSCLK probe - NOT for commit] the SYSTIMER (XTAL/2.5
+                 * = 16 MHz nominal) paces ble.Init's event waits via the
+                 * runtime clock. Measure the actual rate against the
+                 * CPU-referenced ets_delay_us second. */
+                {
+                    volatile uint32_t *clkrst = (volatile uint32_t *)0x20587120u;
+                    volatile uint32_t *conf = (volatile uint32_t *)0x20399000u;
+                    volatile uint32_t *op = (volatile uint32_t *)0x20399004u;
+                    volatile uint32_t *lo = (volatile uint32_t *)0x20399044u;
+                    uint32_t v = *clkrst;
+                    v &= ~(1u << 3);
+                    v |= (1u << 0) | (1u << 4);
+                    *clkrst = v;
+                    *conf |= (1u << 30) | (1u << 31);
+                    *op = 1u << 30;
+                    for (unsigned g = 0; g < 4096u && !((*op >> 29) & 1u); g++) {
+                    }
+                    unsigned s0 = *lo;
+                    ets_delay_us(1000000u);
+                    *op = 1u << 30;
+                    for (unsigned g = 0; g < 4096u && !((*op >> 29) & 1u); g++) {
+                    }
+                    unsigned s1 = *lo;
+                    ets_printf("[SYSCLK] 1s=%u ticks (16M nominal, delta=%d)\n",
+                        s1 - s0, (int)(s1 - s0) - 16000000);
+                }
+            }
             extern void phy_version_print(void);
             phy_version_print();
         }
