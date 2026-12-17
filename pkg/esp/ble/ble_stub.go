@@ -29,6 +29,8 @@ func nowMs() uint32 {
 	// instead; this stub is host-only.
 	return uint32(time.Now().UnixMilli())
 }
+func dtmRc() int32 { return -32768 }
+
 func scanStart(itvlMs, windowMs, passive, filterDup, durationMs int32, opID uint32) int32 {
 	_, _, _, _, _, _ = itvlMs, windowMs, passive, filterDup, durationMs, opID
 	return errUnsupported

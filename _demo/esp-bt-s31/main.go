@@ -39,6 +39,8 @@ func main() {
 	} else {
 		println("B2 adv started")
 	}
+	time.Sleep(2 * time.Second)
+	println("DTM rc=", ble.DtmRc())
 
 	// RX reverse-verification: the pi4 advertises, the board scans. If the
 	// pi4's adv lands here the RX path lives and the carrier silence is a

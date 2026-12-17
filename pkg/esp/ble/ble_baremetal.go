@@ -81,6 +81,9 @@ func mtuGet(connID uint32, out *int32) int32
 
 // ---- peripheral ----
 
+//go:linkname dtmRc C.llgo_ble_dtm_rc
+func dtmRc() int32
+
 //go:linkname advStart C.llgo_ble_adv_start
 func advStart(adv *uint8, advLen int32, rsp *uint8, rspLen, itvlMs, connectable int32, opID uint32) int32
 

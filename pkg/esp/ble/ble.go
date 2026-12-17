@@ -1076,6 +1076,11 @@ func Deinit() error {
 // boundary).
 func PrintVersion() error { return espErr(printVersion()) }
 
+// DtmRc returns the rc the glue captured when it armed the DTM
+// transmitter at the adv-start-complete probe (-32768 = not reached;
+// 0 = armed, else the esp_ble_dtm_tx_start error).
+func DtmRc() int32 { return dtmRc() }
+
 // StartScan submits a discovery procedure and returns its OpID. Scan results
 // arrive as EvAdv; the procedure's own end arrives as EvScanDone unless it is
 // stopped by request. A command the glue could not carry out (a discovery

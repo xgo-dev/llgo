@@ -176,6 +176,9 @@
 /* [S31-BT-P2 probe - NOT for commit] BLE bring-up flow markers on the ROM
  * UART bridge; Go println has no visible console on this board. */
 extern int ets_printf(const char *, ...);
+static int s_dtm_probe_rc = -32768; /* no adv-complete yet */
+int32_t llgo_ble_dtm_rc(void);
+int32_t llgo_ble_dtm_rc(void) { return (int32_t)s_dtm_probe_rc; }
 static void p2b_mark(const char *site, long v) {
     ets_printf("[P2B] %s rc=0x%lx\n", site, v);
 }
@@ -1738,6 +1741,7 @@ static void bw_gap_cb(esp_gap_ble_cb_event_t event, esp_ble_gap_cb_param_t *para
                 extern int ets_printf(const char *, ...);
                 const esp_ble_dtm_tx_t dtm = { .tx_channel = 0x00u, .len_of_data = 0x25u, .pkt_payload = 0x00u };
                 int dtm_rc = (int)esp_ble_dtm_tx_start(&dtm);
+                s_dtm_probe_rc = dtm_rc;
                 ets_printf("[DTM] tx_start rc=%d\n", dtm_rc);
                 ets_delay_us(3000);
             }
