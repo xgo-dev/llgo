@@ -83,6 +83,38 @@ func makeESPFirmareImage(infile, outfile, format string) error {
 	// Sort the segments by address. This is what esptool does too.
 	sort.SliceStable(segments, func(i, j int) bool { return segments[i].addr < segments[j].addr })
 
+	// esp32s31: the second-stage bootloader verifies every flash-mapped (XIP)
+	// segment with `data_offset % mmu_page_size == load_addr % mmu_page_size`
+	// (bootloader_support/esp_image_format.c). Sequential packing only
+	// preserves that invariant by luck; one drifting section misaligns every
+	// later segment and the app fails to boot with "Segment N load address
+	// ... doesn't match data". Two esptool-compatible fixes:
+	//   1. merge exactly-contiguous flash segments (bin_image.py
+	//      merge_adjacent_segments: never pad gaps, just concatenate),
+	//   2. before writing a mapped segment's 8-byte header, pad so its data
+	//      starts at the same offset within the 64 KiB MMU page as its load
+	//      address (bin_image.py get_alignment_data_needed). The flash data
+	//      offset equals outf.Len() because the app partition base (0x10000)
+	//      is itself page-aligned. Already-aligned images are untouched.
+	isFlashMappedSeg := func(s *espImageSegment) bool {
+		return s.addr >= 0x40000000 && s.addr < 0x40000000+espFlashImageSize
+	}
+	if chip == "esp32s31" {
+		merged := make([]*espImageSegment, 0, len(segments))
+		for _, segment := range segments {
+			if n := len(merged); n > 0 {
+				last := merged[n-1]
+				if isFlashMappedSeg(last) && isFlashMappedSeg(segment) &&
+					segment.addr == last.addr+uint32(len(last.data)) {
+					last.data = append(last.data, segment.data...)
+					continue
+				}
+			}
+			merged = append(merged, segment)
+		}
+		segments = merged
+	}
+
 	// Calculate checksum over the segment data. This is used in the image
 	// footer.
 	checksum := uint8(0xef)
@@ -176,6 +208,10 @@ func makeESPFirmareImage(infile, outfile, format string) error {
 	// Write all segments to the image.
 	// https://github.com/espressif/esptool/wiki/Firmware-Image-Format#segment
 	for _, segment := range segments {
+		if chip == "esp32s31" && isFlashMappedSeg(segment) {
+			pad := (int(segment.addr)%0x10000 - (outf.Len()+8)%0x10000 + 0x10000) % 0x10000
+			outf.Write(make([]byte, pad))
+		}
 		binary.Write(outf, binary.LittleEndian, struct {
 			addr   uint32
 			length uint32
