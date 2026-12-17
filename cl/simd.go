@@ -406,6 +406,43 @@ func simdLoopPhiType(v *ssa.Phi, level optlevel.Level) types.Type {
 	return nil
 }
 
+func simdOperationKey(name string, sig *types.Signature) (simdKey, types.Type) {
+	if recv := sig.Recv(); recv != nil {
+		if _, ok := llssa.SIMDNumericShape(recv.Type()); ok {
+			return simdKey{"numeric", name}, recv.Type()
+		}
+		if _, ok := llssa.SIMDMaskShape(recv.Type()); ok {
+			return simdKey{"mask", name}, recv.Type()
+		}
+	} else if sig.Results().Len() == 1 {
+		return simdKey{name: name}, sig.Results().At(0).Type()
+	}
+	return simdKey{}, nil
+}
+
+// These operations lower directly to vector IR on all SIMD targets. Use the
+// resolved operation because ToBits reinterprets a vector but packs a mask.
+func isCheapSIMDIntrinsic(fn *ssa.Function) bool {
+	obj, ok := fn.Object().(*types.Func)
+	if !ok || obj.Pkg() == nil || obj.Pkg().Path() != "simd/archsimd" || !types.Identical(fn.Signature, obj.Type()) {
+		return false
+	}
+	key, vector := simdOperationKey(obj.Name(), fn.Signature)
+	op, ok := simdOperations[key]
+	if !ok {
+		return false
+	}
+	switch op.op {
+	case llssa.SIMDLoad, llssa.SIMDStore, llssa.SIMDBitcast,
+		llssa.SIMDBlend, llssa.SIMDBitSelect, llssa.SIMDBitSelectNot,
+		llssa.SIMDShiftAllLeft, llssa.SIMDShiftAllRight,
+		llssa.SIMDEqual, llssa.SIMDNotEqual, llssa.SIMDLess, llssa.SIMDLessEqual, llssa.SIMDGreater, llssa.SIMDGreaterEqual,
+		llssa.SIMDAnd, llssa.SIMDOr, llssa.SIMDXor, llssa.SIMDAndNot, llssa.SIMDOrNot, llssa.SIMDNot:
+		return op.matches(fn.Signature, vector)
+	}
+	return false
+}
+
 // Resolve only declared official operations, never synthetic wrapper names.
 // Direct calls and calls inside the existing SSA wrappers use this same path.
 func lookupSIMD(fn *ssa.Function, arch string) (simdOperation, bool) {
@@ -440,20 +477,7 @@ func lookupSIMD(fn *ssa.Function, arch string) (simdOperation, bool) {
 		}
 		return fallback()
 	}
-	key := simdKey{name: obj.Name()}
-	var vector types.Type
-	if recv := sig.Recv(); recv != nil {
-		vector = recv.Type()
-		if _, ok := llssa.SIMDNumericShape(vector); ok {
-			key.receiver = "numeric"
-		} else if _, ok := llssa.SIMDMaskShape(vector); ok {
-			key.receiver = "mask"
-		} else {
-			return fallback()
-		}
-	} else if sig.Results().Len() == 1 {
-		vector = sig.Results().At(0).Type()
-	}
+	key, vector := simdOperationKey(obj.Name(), sig)
 	desc, ok := simdOperations[key]
 	if arch == "arm64" && key == (simdKey{"numeric", "MulAdd"}) {
 		lanes, _ := llssa.SIMDNumericShape(vector)

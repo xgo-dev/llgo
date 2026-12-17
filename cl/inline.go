@@ -147,8 +147,7 @@ func analyzeInlineCost(fn *ssa.Function, costs map[*ssa.Function]inlineCost, act
 					if builtin.Name() == "recover" {
 						return reject
 					}
-				} else if !isCheapLinkedIntrinsic(v.Call.StaticCallee()) {
-					calleeFn := v.Call.StaticCallee()
+				} else if calleeFn := v.Call.StaticCallee(); !isCheapInlineIntrinsic(fn, calleeFn) {
 					callee := analyzeInlineCost(calleeFn, costs, active)
 					if callee.recursive || callee.limited {
 						result = callee
@@ -189,9 +188,8 @@ func analyzeInlineCost(fn *ssa.Function, costs map[*ssa.Function]inlineCost, act
 	return result
 }
 
-// isCheapLinkedIntrinsic reports whether fn is an llgo:link function whose
-// target is a compiler intrinsic (llgo.*), rather than a C or runtime call.
-func isCheapLinkedIntrinsic(fn *ssa.Function) bool {
+// A cheap intrinsic pays the normal SSA instruction cost without a call penalty.
+func isCheapInlineIntrinsic(caller, fn *ssa.Function) bool {
 	if fn == nil {
 		return false
 	}
@@ -201,6 +199,9 @@ func isCheapLinkedIntrinsic(fn *ssa.Function) bool {
 	decl, _ := fn.Syntax().(*ast.FuncDecl)
 	if decl == nil {
 		return false
+	}
+	if decl.Body == nil && caller.Pkg == fn.Pkg && isCheapSIMDIntrinsic(fn) {
+		return true
 	}
 	for _, d := range directive.ParseGroup(decl.Doc) {
 		if d.Name != "llgo:link" {

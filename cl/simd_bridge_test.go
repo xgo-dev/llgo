@@ -39,6 +39,21 @@ func TestSIMDPortableBridgeClosure(t *testing.T) {
 			}
 			prog, roots := ssautil.AllPackages(pkgs, ssa.InstantiateGenerics)
 			prog.Build()
+			// A portable comparison and selection have two layers of Go
+			// wrappers. Both must fit the normal body budget individually.
+			typ := fmt.Sprintf("Uint32x%d", target.bits/32)
+			facts := newInlineFacts()
+			for _, pkg := range []*ssa.Package{roots[0], prog.ImportedPackage("simd/archsimd")} {
+				for _, name := range []string{"Greater", "IfElse"} {
+					fn := prog.LookupMethod(pkg.Type(typ).Type(), pkg.Pkg, name)
+					if len(fn.Blocks) == 0 {
+						continue // Intrinsics have no Go body to import.
+					}
+					if cost := facts.cost(fn); cost > inlineBodyBudget {
+						t.Errorf("%s import cost %d exceeds budget %d", fn, cost, inlineBodyBudget)
+					}
+				}
+			}
 			var queue []*ssa.Function
 			for fn := range ssautil.AllFunctions(prog) {
 				if fn.Pkg == roots[0] && bridgeWidthSignature(fn.Signature, pkgs[0].TypesSizes, target.bits) {
