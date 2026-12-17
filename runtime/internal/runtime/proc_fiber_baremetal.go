@@ -281,11 +281,15 @@ func RunMain() {
 		// ahead of that pick.
 		baremetalWakeSleepers()
 		baremetalWakeTimers()
+		fiberRunqLock()
 		gp = baremetalSched.runq.Pop()
+		fiberRunqUnlock()
 		if gp == nil && baremetalSleepWait() {
 			// The wait woke at least one sleeper, and goready queued it
 			// before any other G could run: the queue is non-empty again.
+			fiberRunqLock()
 			gp = baremetalSched.runq.Pop()
+			fiberRunqUnlock()
 		}
 		if gp == nil {
 			_, mainExited := gState()
@@ -457,15 +461,31 @@ func newprocBackend(fn goroutineFunc, arg unsafe.Pointer, stackSize uintptr, cal
 		panic("runtime: failed to allocate baremetal goroutine stack")
 	}
 	addBaremetalAll(gp)
-	if !baremetalSched.runq.Push(gp) {
+	fiberRunqLock()
+	ok := baremetalSched.runq.Push(gp)
+	fiberRunqUnlock()
+	if !ok {
 		fatal("runtime: duplicate new goroutine in baremetal run queue")
 	}
 }
 
+// The blob's host-side tasks ready fibers from the second hart, so every
+// run-queue mutation is cross-core; the intrusive FIFO itself has no
+// synchronization, so each push/pop takes the hardware spinlock.
+//
+//go:linkname fiberRunqLock C.llgo_fiber_runq_lock
+func fiberRunqLock()
+
+//go:linkname fiberRunqUnlock C.llgo_fiber_runq_unlock
+func fiberRunqUnlock()
+
 func goschedBackend() {
 	gp := getg()
 	casgstatus(gp, _Grunning, _Grunnable)
-	if !baremetalSched.runq.Push(gp) {
+	fiberRunqLock()
+	ok := baremetalSched.runq.Push(gp)
+	fiberRunqUnlock()
+	if !ok {
 		fatal("runtime: current goroutine is already in baremetal run queue")
 		return
 	}
@@ -491,7 +511,10 @@ func goready(gp *g) {
 		return
 	}
 	casgstatus(gp, _Gwaiting, _Grunnable)
-	if !baremetalSched.runq.Push(gp) {
+	fiberRunqLock()
+	ok := baremetalSched.runq.Push(gp)
+	fiberRunqUnlock()
+	if !ok {
 		fatal("runtime: readied goroutine is already in baremetal run queue")
 	}
 }

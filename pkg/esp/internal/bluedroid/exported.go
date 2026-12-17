@@ -114,10 +114,22 @@ func backingStack(depth uint32) (stack []byte, top uintptr) {
 	if n < 2048 {
 		n = 2048
 	}
-	stack = make([]byte, n)
-	top = uintptr(unsafe.Pointer(&stack[len(stack)-32]))
+	// Arena-backed: the GC heap on the flash target is only the SRAM tail
+	// past bss (a few KB), and four permanent task stacks blew it (the
+	// tinygogc.Alloc panic at the fourth task). The stacks live for the
+	// library session and never free, so the arena is the right owner;
+	// they also drop out of the GC scan set entirely.
+	p := cTaskStackAlloc(uint32(n))
+	if p == 0 {
+		cfatal("task stack arena exhausted")
+	}
+	stack = unsafe.Slice((*byte)(unsafe.Pointer(p)), int(n))
+	top = p + n - 32
 	return stack, top
 }
+
+//go:linkname cTaskStackAlloc C.llgo_osal_task_stack_alloc
+func cTaskStackAlloc(n uint32) uintptr
 
 func osalTaskCreateCommon(fn, name, param, handleOut uintptr, depth uint32) int32 {
 	if fn == 0 || handleOut == 0 {

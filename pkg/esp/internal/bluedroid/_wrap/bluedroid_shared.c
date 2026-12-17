@@ -56,6 +56,52 @@ void llgo_bluedroid_idle(void) {
     }
 }
 
+/* Scheduler run-queue lock: the blob's host-side tasks run on the second
+ * hart and ready parked fibers through osal sem/mutex/queue primitives
+ * (the crash dumps show llgo_osal_semphr_give executing there), which
+ * pushes to the fiber run queue concurrently with CPU0's scheduler. The
+ * intrusive FIFO has no synchronization of its own, so every push/pop
+ * takes this hardware spinlock. Masking the local interrupt keeps a
+ * same-hart ISR from spinning against the interrupted holder; the aq/rl
+ * bits order the two harts. */
+static volatile uint32_t s_fiber_runq_lock;
+static inline uint32_t fiber_runq_hart(void)
+{
+    uintptr_t m;
+    __asm__ volatile("csrr %0, mhartid" : "=r"(m) :: "memory");
+    return (uint32_t)m;
+}
+
+void llgo_fiber_runq_lock(void)
+{
+    uint32_t hart = fiber_runq_hart();
+    uint32_t old;
+    __asm__ volatile("csrrci %0, mstatus, 8" : "=r"(old) :: "memory");
+    for (;;) {
+        uint32_t got;
+        __asm__ volatile("amoswap.w.aq %0, %1, (%2)"
+                         : "=r"(got)
+                         : "r"(hart), "r"(&s_fiber_runq_lock)
+                         : "memory");
+        if (got == 0) {
+            return;
+        }
+    }
+}
+
+void llgo_fiber_runq_unlock(void)
+{
+    __asm__ volatile("amoswap.w.rl zero, zero, (%0)"
+                     :: "r"(&s_fiber_runq_lock)
+                     : "memory");
+    __asm__ volatile("csrsi mstatus, 8" ::: "memory");
+}
+
+uint32_t llgo_osal_current_hart(void)
+{
+    return fiber_runq_hart();
+}
+
 esp_err_t llgo_bluedroid_acquire(void) {
     bd_lock();
     if (s_bd_refcount > 0) {

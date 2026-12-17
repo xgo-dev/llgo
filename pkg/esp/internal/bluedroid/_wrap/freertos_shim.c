@@ -87,6 +87,59 @@ static void p2m(const char c);
 #define queueSEND_TO_FRONT 0
 #define queueSEND_TO_BACK 1
 
+/* ---- [S31-BT-BUSLOCK v2] cross-core dispatch ----
+ * The BTDM blob reaches every OSAL primitive through these FreeRTOS-name
+ * shims, from CPU0 fibers, CPU0 interrupts and the CPU1 controller. Go may
+ * only run from CPU0 task context; every other context resolves here
+ * against the C-side state (csem mirror, cmut mirror, isr rings) so the
+ * two harts share one storage without entering the Go runtime. */
+extern volatile uint32_t llgo_osal_isr_nest;
+extern uint32_t llgo_osal_csem_give_r(uintptr_t h);
+extern uint32_t llgo_osal_csem_take(uintptr_t h);
+extern uint32_t llgo_osal_csem_count(uintptr_t h);
+extern void llgo_osal_cmut_unlock(uintptr_t h, uint32_t owner);
+extern uint32_t llgo_osal_cmut_lock(uintptr_t h, uint32_t owner);
+extern int32_t llgo_osal_isr_ring_put(uint32_t handle, void *item, uint32_t item_size);
+extern int32_t llgo_osal_isr_ring_get(uint32_t handle, void *out);
+extern uint32_t llgo_osal_isr_ring_count(uint32_t handle);
+
+#define SHIM_CPU1_OWNER 0xC01D0001u
+
+static inline uint32_t shim_hart(void) {
+    uintptr_t m;
+    __asm__ volatile("csrr %0, mhartid" : "=r"(m) :: "memory");
+    return (uint32_t)m;
+}
+
+/* true where Go code may not run: CPU1 always, CPU0 inside interrupts */
+static inline int shim_no_go(void) {
+    return shim_hart() == 1u || llgo_osal_isr_nest != 0u;
+}
+
+/* Queue-tagged primitives resolve straight to the C ring (the unified
+ * storage both harts see); sem/mutex tags resolve to their C mirrors. */
+static inline BaseType_t shim_send_dispatch(QueueHandle_t q, const void *item, uint8_t pos) {
+    (void)pos;
+    switch ((uintptr_t)q & 0xF0000000u) {
+    case 0x20000000u:
+        return llgo_osal_csem_give_r((uintptr_t)q) ? pdTRUE : pdFALSE;
+    case 0x30000000u:
+        llgo_osal_cmut_unlock((uintptr_t)q, SHIM_CPU1_OWNER);
+        return pdTRUE;
+    default:
+        return llgo_osal_isr_ring_put((uint32_t)(uintptr_t)q, (void *)item, 0) ? pdTRUE : pdFALSE;
+    }
+}
+
+static inline BaseType_t shim_take_dispatch(QueueHandle_t q) {
+    switch ((uintptr_t)q & 0xF0000000u) {
+    case 0x30000000u:
+        return llgo_osal_cmut_lock((uintptr_t)q, SHIM_CPU1_OWNER) ? pdTRUE : pdFALSE;
+    default:
+        return llgo_osal_csem_take((uintptr_t)q) ? pdTRUE : pdFALSE;
+    }
+}
+
 QueueHandle_t xQueueGenericCreate(UBaseType_t len, UBaseType_t itemSize,
                                   uint8_t type) {
     (void)type;
@@ -100,6 +153,9 @@ BaseType_t xQueueGenericSend(QueueHandle_t q, const void *item,
      * handle tag instead of assuming a queue. */
     extern int32_t llgo_osal_semphr_give(uintptr_t);
     extern int32_t llgo_osal_mutex_unlock(uintptr_t);
+    if (shim_no_go()) {
+        return shim_send_dispatch(q, item, pos);
+    }
     switch ((uintptr_t)q & 0xF0000000u) {
     case 0x20000000u:
         return llgo_osal_semphr_give((uintptr_t)q) ? pdTRUE : pdFALSE;
@@ -111,10 +167,9 @@ BaseType_t xQueueGenericSend(QueueHandle_t q, const void *item,
         return pdFALSE;
     }
     p2m('S');
-    if (pos == queueSEND_TO_FRONT) {
-        return xQueueSendToFront(q, item, ticks);
-    }
-    return xQueueSendToBack(q, item, ticks);
+    /* the C ring is the unified queue storage (single copy both harts
+     * see); the CPU0 consumer drains it at the top of queue_recv */
+    return llgo_osal_isr_ring_put((uint32_t)(uintptr_t)q, (void *)item, 0) ? pdTRUE : pdFALSE;
 }
 
 QueueHandle_t xQueueCreateCountingSemaphore(UBaseType_t max,
@@ -136,6 +191,9 @@ BaseType_t xQueueSemaphoreTake(QueueHandle_t sem, TickType_t ticks) {
      * mutex or semaphore handle - dispatch on the tag */
     extern int32_t llgo_osal_semphr_take(uintptr_t, uint32_t);
     extern int32_t llgo_osal_mutex_lock(uintptr_t, uint32_t);
+    if (shim_no_go()) {
+        return shim_take_dispatch(sem);
+    }
     switch ((uintptr_t)sem & 0xF0000000u) {
     case 0x20000000u:
         return llgo_osal_semphr_take((uintptr_t)sem, (uint32_t)ticks) ? pdTRUE : pdFALSE;
@@ -148,10 +206,17 @@ BaseType_t xQueueSemaphoreTake(QueueHandle_t sem, TickType_t ticks) {
 }
 
 BaseType_t xQueueTakeMutexRecursive(QueueHandle_t m, TickType_t ticks) {
+    if (shim_no_go()) {
+        return llgo_osal_cmut_lock((uintptr_t)m, SHIM_CPU1_OWNER) ? pdTRUE : pdFALSE;
+    }
     return llgo_osal_mutex_lock((uintptr_t)m, ticks);
 }
 
 BaseType_t xQueueGiveMutexRecursive(QueueHandle_t m) {
+    if (shim_no_go()) {
+        llgo_osal_cmut_unlock((uintptr_t)m, SHIM_CPU1_OWNER);
+        return pdTRUE;
+    }
     return llgo_osal_mutex_unlock((uintptr_t)m);
 }
 
@@ -168,7 +233,11 @@ long long llgo_env_esp_timer_get_time(void) {
 }
 
 int llgo_env_x_port_in_isr_context(void) __asm__("xPortInIsrContext");
-int llgo_env_x_port_in_isr_context(void) { return 0; }
+int llgo_env_x_port_in_isr_context(void) {
+    /* the blob branches task/ISR paths on this; reporting truth keeps the
+     * controller on its non-blocking paths instead of Go-blocking ones */
+    return shim_no_go();
+}
 
 /* IDF heap internals: the v611 host drives its internal pools through the
  * tlsf API. Route them onto the SRAM arena (the same pool every other
@@ -224,7 +293,7 @@ BaseType_t xQueueGenericReset(QueueHandle_t q, BaseType_t new_queue) {
 
 BaseType_t xQueueReceiveFromISR(QueueHandle_t q, void *out,
                                 BaseType_t *woken) {
-    BaseType_t r = xQueueReceive(q, out, 0);
+    BaseType_t r = llgo_osal_isr_ring_get((uint32_t)(uintptr_t)q, out) ? pdTRUE : pdFALSE;
     if (woken) {
         *woken = 0;
     }
@@ -233,8 +302,7 @@ BaseType_t xQueueReceiveFromISR(QueueHandle_t q, void *out,
 
 BaseType_t xQueueGenericSendFromISR(QueueHandle_t q, const void *item,
                                     BaseType_t *woken, uint8_t pos) {
-    (void)pos;
-    BaseType_t r = xQueueSendToBack(q, item, 0);
+    BaseType_t r = shim_send_dispatch(q, item, pos);
     if (woken) {
         *woken = 0;
     }
@@ -245,16 +313,34 @@ void vPortYieldFromISR(void) {
 }
 
 UBaseType_t uxQueueMessagesWaitingFromISR(QueueHandle_t q) {
+    if (shim_no_go()) {
+        return (UBaseType_t)llgo_osal_isr_ring_count((uint32_t)(uintptr_t)q);
+    }
     return uxQueueMessagesWaiting(q);
 }
 
-/* Single-hart baremetal: the critical section never times out and the
- * multicore IPC call has no other core to ring. */
+/* The blob's hw-critical pairs arrive here from both harts: CPU0 task
+ * context keeps the Go-side crit discipline, every other context masks its
+ * local interrupts (a spinlock against the other hart would need an IRQ
+ * -safe shared cell; the controller state the pair guards is hart-local). */
 void xPortEnterCriticalTimeout(void *mux, unsigned timeout) {
     (void)mux;
     (void)timeout;
+    uint32_t old;
+    if (shim_no_go()) {
+        __asm__ volatile("csrrci %0, mstatus, 8" : "=r"(old) :: "memory");
+        return;
+    }
+    llgo_osal_crit_enter();
 }
-void vPortExitCriticalMultiCore(void *mux) { (void)mux; }
+void vPortExitCriticalMultiCore(void *mux) {
+    (void)mux;
+    if (shim_no_go()) {
+        __asm__ volatile("csrsi mstatus, 8" ::: "memory");
+        return;
+    }
+    llgo_osal_crit_exit();
+}
 
 /* esp_ipc_call_blocking: the misc-shims header carries a static inline
  * (never emitted); libbt.a objects need the real global symbol. */
@@ -411,6 +497,9 @@ UBaseType_t uxQueueMessagesWaiting(QueueHandle_t q) {
     return (UBaseType_t)llgo_osal_queue_msg_waiting((uintptr_t)q);
 }
 BaseType_t xQueueIsQueueEmptyFromISR(QueueHandle_t q) {
+    if (shim_no_go()) {
+        return llgo_osal_isr_ring_count((uint32_t)(uintptr_t)q) == 0;
+    }
     return llgo_osal_queue_msg_waiting((uintptr_t)q) == 0;
 }
 
@@ -728,19 +817,30 @@ int esp_timer_create(const esp_timer_create_args_t *args, esp_timer_handle_t *ou
     return 0;
 }
 
+extern uint32_t llgo_osal_timer_arm_remote(uintptr_t h, uint32_t us, int32_t repeat);
+
 int esp_timer_start_once(esp_timer_handle_t h, uint64_t timeout_us) {
+    if (shim_no_go()) {
+        return llgo_osal_timer_arm_remote((uintptr_t)h, (uint32_t)timeout_us, 0) ? 0 : -1;
+    }
     llgo_osal_timer_disarm((uintptr_t)h);
     llgo_osal_timer_arm_us((uintptr_t)h, (uint32_t)timeout_us, 0);
     return 0;
 }
 
 int esp_timer_start_periodic(esp_timer_handle_t h, uint64_t period_us) {
+    if (shim_no_go()) {
+        return llgo_osal_timer_arm_remote((uintptr_t)h, (uint32_t)period_us, 1) ? 0 : -1;
+    }
     llgo_osal_timer_disarm((uintptr_t)h);
     llgo_osal_timer_arm_us((uintptr_t)h, (uint32_t)period_us, 1);
     return 0;
 }
 
 int esp_timer_stop(esp_timer_handle_t h) {
+    if (shim_no_go()) {
+        return llgo_osal_timer_arm_remote((uintptr_t)h, 0, -1) ? 0 : -1;
+    }
     llgo_osal_timer_disarm((uintptr_t)h);
     return 0;
 }

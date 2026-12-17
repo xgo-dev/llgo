@@ -136,13 +136,44 @@ extern void llgo_osal_task_yield_from_isr(void);
  * producer (MAC ISR posts pp events) with slack. A full ring drops and
  * counts - the same observable failure shape as espradio's QueueSendFull.
  */
-#define OSAL_ISR_RING_SLOTS 8
+#define OSAL_ISR_RING_SLOTS 16
+
+/* [S31-BT-BUSLOCK v2 - cross-core state] amoswap spinlock with local IRQ
+ * mask: value = holder hart, 0 = free. The aq/rl bits order the two harts;
+ * the mask keeps a same-hart handler from spinning against the interrupted
+ * holder. Every shared osal state below (csem mirror, isr rings, cmut
+ * mirror) takes this around its count/index mutations so CPU0 fibers and
+ * CPU1 blob code stay coherent. */
+typedef struct { volatile uint32_t v; } osal_xlock_t;
+
+static inline void osal_xlock_init(osal_xlock_t *l) { l->v = 0; }
+
+static inline void osal_xlock_lock(osal_xlock_t *l) {
+    uint32_t hart, old;
+    __asm__ volatile("csrr %0, mhartid" : "=r"(hart) :: "memory");
+    __asm__ volatile("csrrci %0, mstatus, 8" : "=r"(old) :: "memory");
+    for (;;) {
+        __asm__ volatile("amoswap.w.aq %0, %1, (%2)"
+                         : "=r"(old) : "r"(hart), "r"(&l->v) : "memory");
+        if (old == 0) {
+            return;
+        }
+    }
+}
+
+static inline void osal_xlock_unlock(osal_xlock_t *l) {
+    uint32_t old;
+    __asm__ volatile("amoswap.w.rl zero, zero, (%0)"
+                     :: "r"(&l->v) : "memory");
+    __asm__ volatile("csrsi mstatus, 8" ::: "memory");
+}
 
 typedef struct {
     uint32_t item_size;
     volatile uint32_t head; /* writer index (ISR side) */
     volatile uint32_t tail; /* reader index (task side) */
     uint32_t drops;
+    osal_xlock_t lock; /* cross-hart MPSC producer guard */
     uint8_t slots[OSAL_ISR_RING_SLOTS][64];
 } osal_isr_ring_t;
 
@@ -207,31 +238,61 @@ int32_t llgo_osal_isr_ring_put(uint32_t handle, void *item, uint32_t item_size) 
         }
         s_isr_rings[handle - 1] = r;
     }
-    /* Same-hart producer/consumer: the mask only guards against re-entrant
-     * pushes from nested interrupts. */
+    /* Cross-hart MPSC: producers live on both harts (CPU0 fibers/ISRs and
+     * the CPU1 controller), so the index mutation takes the ring spinlock;
+     * the local IRQ mask inside it keeps a same-hart handler safe. */
+    osal_xlock_lock(&r->lock);
     uint32_t head = r->head;
     uint32_t next = (head + 1u) % OSAL_ISR_RING_SLOTS;
-    if (next == r->tail) {
+    int32_t ok = 0;
+    if (next != r->tail) {
+        memcpy(r->slots[head], item, r->item_size);
+        r->head = next;
+        ok = 1;
+    } else {
         r->drops++;
-        return 0;
     }
-    memcpy(r->slots[head], item, r->item_size);
+    osal_xlock_unlock(&r->lock);
     (void)item_size;
-    r->head = next;
-    return 1;
+    return ok;
 }
 
 int32_t llgo_osal_isr_ring_get(uint32_t handle, void *out) {
+    /* tagged handles arrive raw from the Go recv path - mask like put does
+     * (the missing mask here starved every staged item pre-v2) */
+    handle = handle & 0x0FFFFFFFu;
     if (handle == 0 || handle > OSAL_ISR_RING_MAX) {
         return 0;
     }
     osal_isr_ring_t *r = s_isr_rings[handle - 1];
-    if (r == 0 || r->tail == r->head) {
+    if (r == 0) {
         return 0;
     }
-    memcpy(out, r->slots[r->tail], r->item_size);
-    r->tail = (r->tail + 1u) % OSAL_ISR_RING_SLOTS;
-    return 1;
+    osal_xlock_lock(&r->lock);
+    int32_t ok = 0;
+    if (r->tail != r->head) {
+        memcpy(out, r->slots[r->tail], r->item_size);
+        r->tail = (r->tail + 1u) % OSAL_ISR_RING_SLOTS;
+        ok = 1;
+    }
+    osal_xlock_unlock(&r->lock);
+    return ok;
+}
+
+/* Count of staged items (CPU1 is-empty checks; tagged handle, no Go). */
+uint32_t llgo_osal_isr_ring_count(uint32_t handle) {
+    handle = handle & 0x0FFFFFFFu;
+    if (handle == 0 || handle > OSAL_ISR_RING_MAX) {
+        return 0;
+    }
+    osal_isr_ring_t *r = s_isr_rings[handle - 1];
+    if (r == 0) {
+        return 0;
+    }
+    osal_xlock_lock(&r->lock);
+    uint32_t n = (r->head + OSAL_ISR_RING_SLOTS - r->tail) % OSAL_ISR_RING_SLOTS;
+    osal_xlock_unlock(&r->lock);
+    return n;
 }
 
 /* _queue_send_from_isr: stage into the C ring, never touch Go state. */
@@ -2104,43 +2165,57 @@ static inline uint32_t osal_csem_idx(uintptr_t h) {
     return i ? (i - 1u) % OSAL_CSEM_MAX : 0;
 }
 
-static inline uint32_t osal_csem_take(uint32_t idx) {
-    uint32_t saved;
-    __asm__ volatile("csrrci %0, mstatus, 8" : "=r"(saved) :: "memory");
-    uint32_t old = s_csem_val[idx];
-    if (old > 0) {
-        s_csem_val[idx] = old - 1;
-    }
-    __asm__ volatile("csrsi mstatus, 8" ::: "memory");
-    return old;
-}
-
 /* Give caps at the create-time max and reports the drop (the old channel
  * semaphore returned false on a full one - FreeRTOS gives on a full
  * counting semaphore fail the same way). */
+static osal_xlock_t s_csem_lock[OSAL_CSEM_MAX];
+
 uint32_t llgo_osal_csem_give(uintptr_t h) {
     uint32_t idx = osal_csem_idx(h);
-    uint32_t saved;
-    __asm__ volatile("csrrci %0, mstatus, 8" : "=r"(saved) :: "memory");
-    uint32_t old = s_csem_val[idx];
+    uint32_t old;
+    osal_xlock_lock(&s_csem_lock[idx]);
+    old = s_csem_val[idx];
     if (old < s_csem_max[idx]) {
         s_csem_val[idx] = old + 1;
     }
-    __asm__ volatile("csrsi mstatus, 8" ::: "memory");
+    osal_xlock_unlock(&s_csem_lock[idx]);
     return old;
+}
+
+/* 1 = a unit was added, 0 = the semaphore was full (shim dispatch reports
+ * the FreeRTOS give-failure shape). */
+uint32_t llgo_osal_csem_give_r(uintptr_t h) {
+    uint32_t idx = osal_csem_idx(h);
+    uint32_t ok = 0;
+    osal_xlock_lock(&s_csem_lock[idx]);
+    uint32_t old = s_csem_val[idx];
+    if (old < s_csem_max[idx]) {
+        s_csem_val[idx] = old + 1;
+        ok = 1;
+    }
+    osal_xlock_unlock(&s_csem_lock[idx]);
+    return ok;
 }
 
 uint32_t llgo_osal_csem_take(uintptr_t h) {
     uint32_t idx = osal_csem_idx(h);
-    return osal_csem_take(idx) > 0 ? 1u : 0u;
+    uint32_t old, got = 0;
+    osal_xlock_lock(&s_csem_lock[idx]);
+    old = s_csem_val[idx];
+    if (old > 0) {
+        s_csem_val[idx] = old - 1;
+        got = 1;
+    }
+    osal_xlock_unlock(&s_csem_lock[idx]);
+    return got;
 }
 
 uint32_t llgo_osal_csem_count(uintptr_t h) {
     uint32_t idx = osal_csem_idx(h);
-    uint32_t saved;
-    __asm__ volatile("csrrci %0, mstatus, 8" : "=r"(saved) :: "memory");
-    uint32_t v = s_csem_val[idx];
-    __asm__ volatile("csrsi mstatus, 8" ::: "memory");
+    uint32_t v;
+    osal_xlock_lock(&s_csem_lock[idx]);
+    v = s_csem_val[idx];
+    osal_xlock_unlock(&s_csem_lock[idx]);
     return v;
 }
 
@@ -2148,6 +2223,166 @@ void llgo_osal_csem_init(uintptr_t h, uint32_t max, uint32_t init) {
     uint32_t idx = osal_csem_idx(h);
     s_csem_max[idx] = max ? max : 1u;
     s_csem_val[idx] = init > s_csem_max[idx] ? s_csem_max[idx] : init;
+}
+
+/* ---- cross-core mutex mirror (recursive) ----
+ * The blob's host mutexes used to be Go sync.Mutex objects, which CPU1
+ * cannot touch. One C-side state serves both harts: CPU0's Go lock/unlock
+ * and CPU1's blob mutex_pend/release meet in these amoswap-locked cells.
+ * owner is the caller's task identity (Go curTask id or the blob's own
+ * task id); count gives the recursion. */
+typedef struct {
+    volatile uint32_t used;
+    osal_xlock_t lock;
+    volatile uint32_t owner;
+    volatile uint32_t count;
+} osal_cmut_t;
+
+static osal_cmut_t s_cmut[OSAL_CSEM_MAX];
+
+void llgo_osal_cmut_init(uintptr_t h) {
+    uint32_t idx = osal_csem_idx(h);
+    if (idx >= OSAL_CSEM_MAX) return;
+    osal_xlock_init(&s_cmut[idx].lock);
+    s_cmut[idx].owner = 0;
+    s_cmut[idx].count = 0;
+    s_cmut[idx].used = 1;
+}
+
+void llgo_osal_cmut_destroy(uintptr_t h) {
+    uint32_t idx = osal_csem_idx(h);
+    if (idx >= OSAL_CSEM_MAX) return;
+    s_cmut[idx].used = 0;
+}
+
+/* 1 = acquired (or re-entered), 0 = held elsewhere. */
+uint32_t llgo_osal_cmut_lock(uintptr_t h, uint32_t owner) {
+    uint32_t idx = osal_csem_idx(h);
+    if (idx >= OSAL_CSEM_MAX || !s_cmut[idx].used) return 0;
+    osal_xlock_lock(&s_cmut[idx].lock);
+    uint32_t ok = 0;
+    if (s_cmut[idx].count == 0 || s_cmut[idx].owner == owner) {
+        s_cmut[idx].owner = owner;
+        s_cmut[idx].count++;
+        ok = 1;
+    }
+    osal_xlock_unlock(&s_cmut[idx].lock);
+    return ok;
+}
+
+void llgo_osal_cmut_unlock(uintptr_t h, uint32_t owner) {
+    uint32_t idx = osal_csem_idx(h);
+    if (idx >= OSAL_CSEM_MAX || !s_cmut[idx].used) return;
+    osal_xlock_lock(&s_cmut[idx].lock);
+    if (s_cmut[idx].owner == owner && s_cmut[idx].count > 0) {
+        s_cmut[idx].count--;
+        if (s_cmut[idx].count == 0) {
+            s_cmut[idx].owner = 0;
+        }
+    }
+    osal_xlock_unlock(&s_cmut[idx].lock);
+}
+
+/* ---- remote timer arm ring (CPU1 -> CPU0 timer goroutine) ----
+ * esp_timer arm/stop from the CPU1 controller must not enter the Go timer
+ * registry; requests stage here and the CPU0 timer service drains them on
+ * every scan pass. repeat: 0 = once, 1 = periodic, -1 = stop. */
+typedef struct {
+    uintptr_t h;
+    uint32_t us;
+    int32_t repeat;
+} osal_arm_req_t;
+
+#define OSAL_ARM_RING_SLOTS 32
+static osal_arm_req_t s_arm_ring[OSAL_ARM_RING_SLOTS];
+static osal_xlock_t s_arm_lock;
+static volatile uint32_t s_arm_head, s_arm_tail;
+static int s_arm_lock_init;
+
+static void arm_ring_lock(void) {
+    if (!s_arm_lock_init) {
+        osal_xlock_init(&s_arm_lock);
+        s_arm_lock_init = 1;
+    }
+    osal_xlock_lock(&s_arm_lock);
+}
+
+uint32_t llgo_osal_timer_arm_remote(uintptr_t h, uint32_t us, int32_t repeat) {
+    arm_ring_lock();
+    uint32_t next = (s_arm_head + 1u) % OSAL_ARM_RING_SLOTS;
+    uint32_t ok = 0;
+    if (next != s_arm_tail) {
+        s_arm_ring[s_arm_head].h = h;
+        s_arm_ring[s_arm_head].us = us;
+        s_arm_ring[s_arm_head].repeat = repeat;
+        s_arm_head = next;
+        ok = 1;
+    }
+    osal_xlock_unlock(&s_arm_lock);
+    return ok;
+}
+
+/* Pop one request into out (12 bytes: h, us, repeat); 0 when empty. */
+uint32_t llgo_osal_timer_arm_pop(void *out) {
+    if (!s_arm_lock_init) {
+        return 0;
+    }
+    osal_xlock_lock(&s_arm_lock);
+    uint32_t ok = 0;
+    if (s_arm_tail != s_arm_head) {
+        osal_arm_req_t *r = (osal_arm_req_t *)out;
+        *r = s_arm_ring[s_arm_tail];
+        s_arm_tail = (s_arm_tail + 1u) % OSAL_ARM_RING_SLOTS;
+        ok = 1;
+    }
+    osal_xlock_unlock(&s_arm_lock);
+    return ok;
+}
+
+/* Hart-dispatch entries for the cross-core surface: the S31 ROM's BLE
+ * controller half calls these from hart 1 (interrupt/idle context), and
+ * hart 1 must never execute Go (the fiber runtime, GC and run queue are
+ * single-hart). Semaphore state is already a C-side mirror array, so a
+ * give from hart 1 goes straight to it; queue sends from hart 1 stage
+ * into the C ISR rings the CPU0 recv already drains. */
+static uint32_t c_osal_hart(void)
+{
+    uintptr_t m;
+    __asm__ volatile("csrr %0, mhartid" : "=r"(m) :: "memory");
+    return (uint32_t)m;
+}
+
+int32_t llgo_osal_semphr_give_h(void *sem)
+{
+    llgo_osal_csem_give((uintptr_t)sem);
+    return 1;
+}
+
+int32_t llgo_osal_queue_send_h(void *q, void *item, uint32_t tick)
+{
+    (void)tick;
+    if (c_osal_hart() == 1u) {
+        extern int32_t llgo_osal_isr_ring_put(uint32_t handle, void *item, uint32_t item_size);
+        return llgo_osal_isr_ring_put((uint32_t)(uintptr_t)q, item, 0);
+    }
+    return llgo_osal_queue_send(q, item, tick);
+}
+
+int32_t llgo_osal_queue_send_to_back_h(void *q, void *item, uint32_t tick)
+{
+    return llgo_osal_queue_send_h(q, item, tick);
+}
+
+int32_t llgo_osal_queue_send_to_front_h(void *q, void *item, uint32_t tick)
+{
+    (void)tick;
+    if (c_osal_hart() == 1u) {
+        /* front-of-queue order is not preserved by the staging ring; the
+         * ROM controller only uses plain sends, so treat this as plain */
+        extern int32_t llgo_osal_isr_ring_put(uint32_t handle, void *item, uint32_t item_size);
+        return llgo_osal_isr_ring_put((uint32_t)(uintptr_t)q, item, 0);
+    }
+    return llgo_osal_queue_send_to_front(q, item, tick);
 }
 
 /* ---- sleep retention (S31 REGDMA): modem power management; P1 keeps the
@@ -2189,7 +2424,7 @@ wifi_osi_funcs_t g_wifi_osi_funcs = {
     ._semphr_create = (void *(*)(uint32_t, uint32_t))llgo_osal_semphr_create,
     ._semphr_delete = llgo_osal_semphr_delete,
     ._semphr_take = llgo_osal_semphr_take,
-    ._semphr_give = llgo_osal_semphr_give,
+    ._semphr_give = llgo_osal_semphr_give_h,
     ._wifi_thread_semphr_get = (void *(*)(void))llgo_osal_wifi_thread_semphr_get,
     ._mutex_create = (void *(*)(void))llgo_osal_mutex_create,
     ._recursive_mutex_create = (void *(*)(void))llgo_osal_recursive_mutex_create,
@@ -2198,10 +2433,10 @@ wifi_osi_funcs_t g_wifi_osi_funcs = {
     ._mutex_unlock = osal_mutex_unlock_c,
     ._queue_create = (void *(*)(uint32_t, uint32_t))llgo_osal_queue_create,
     ._queue_delete = llgo_osal_queue_delete,
-    ._queue_send = llgo_osal_queue_send,
+    ._queue_send = llgo_osal_queue_send_h,
     ._queue_send_from_isr = llgo_osal_queue_send_from_isr,
-    ._queue_send_to_back = llgo_osal_queue_send_to_back,
-    ._queue_send_to_front = llgo_osal_queue_send_to_front,
+    ._queue_send_to_back = llgo_osal_queue_send_to_back_h,
+    ._queue_send_to_front = llgo_osal_queue_send_to_front_h,
     ._queue_recv = llgo_osal_queue_recv_wrap,
     ._queue_msg_waiting = llgo_osal_queue_msg_waiting,
     ._event_group_create = (void *(*)(void))llgo_osal_event_group_create,

@@ -254,6 +254,37 @@ func cSemTake(h uintptr) uint32
 //go:linkname cSemCount C.llgo_osal_csem_count
 func cSemCount(h uintptr) uint32
 
+// Cross-core mutex mirror: the CPU1 controller takes the same cells from
+// the shim dispatch, so the Go side uses them as its lock state too.
+//
+//go:linkname cMutInit C.llgo_osal_cmut_init
+func cMutInit(h uintptr)
+
+//go:linkname cMutLock C.llgo_osal_cmut_lock
+func cMutLock(h uintptr, owner uint32) uint32
+
+//go:linkname cMutUnlock C.llgo_osal_cmut_unlock
+func cMutUnlock(h uintptr, owner uint32)
+
+// C ring helpers for the unified queue storage.
+//
+//go:linkname cRingPut C.llgo_osal_isr_ring_put
+func cRingPut(h uintptr, item unsafe.Pointer, size uint32) int32
+
+//go:linkname cRingCount C.llgo_osal_isr_ring_count
+func cRingCount(h uintptr) uint32
+
+// CPU1-staged timer arm requests, drained by the timer service goroutine.
+//
+//go:linkname cTimerArmPop C.llgo_osal_timer_arm_pop
+func cTimerArmPop(out *armReq) uint32
+
+type armReq struct {
+	h      uintptr
+	us     uint32
+	repeat int32
+}
+
 func semByHandle(h uintptr) *semaphore {
 	semMu.Lock()
 	defer semMu.Unlock()
@@ -360,7 +391,9 @@ func allocMutex() uintptr {
 	mutexMu.Lock()
 	defer mutexMu.Unlock()
 	mutexes = append(mutexes, &mutex{})
-	return uintptr(len(mutexes)) | handleTagM
+	h := uintptr(len(mutexes)) | handleTagM
+	cMutInit(h)
+	return h
 }
 
 func mutexByHandle(h uintptr) *mutex {
@@ -396,26 +429,29 @@ func mutexLock(h uintptr, tickMs uint32) bool {
 	if self == 0 {
 		self = curTaskValue()
 	}
-	if m.count > 0 && m.owner == self {
-		// Recursive re-entry by the exact same goroutine never blocks.
-		m.count++
-		return true
-	}
 	if critDepth > 0 {
 		cfatal("mutex_lock would block inside critical section")
 	}
+	if cMutLock(h, uint32(self)) != 0 {
+		return true
+	}
 	if tickMs == 0 {
-		if !m.mu.TryLock() {
+		return false
+	}
+	// Bounded sleep-poll on the shared mirror (see semTake): the CPU1
+	// controller holds these cells across hart boundaries, so the wait is
+	// poll-based, never a Go channel.
+	deadline := time.Now().Add(time.Duration(tickMs) * time.Millisecond)
+	for {
+		parkIdle()
+		if cMutLock(h, uint32(self)) != 0 {
+			return true
+		}
+		if tickMs != timeBlocking && !time.Now().Before(deadline) {
 			return false
 		}
-	} else {
-		if !m.mu.TryLock() {
-			m.mu.Lock()
-		}
+		time.Sleep(queuePollSlice)
 	}
-	m.owner = self
-	m.count = 1
-	return true
 }
 
 func mutexUnlock(h uintptr) bool {
@@ -427,16 +463,10 @@ func mutexUnlock(h uintptr) bool {
 	if self == 0 {
 		self = curTaskValue()
 	}
-	if m.owner != self || m.count == 0 {
-		return false
-	}
-	m.count--
-	if m.count == 0 {
-		m.owner = 0
-		m.mu.Unlock()
-	}
+	cMutUnlock(h, uint32(self))
 	return true
 }
+
 
 // ---------------------------------------------------------------------------
 // queues
@@ -561,41 +591,28 @@ func queueSendInner(h uintptr, item uintptr, tickMs uint32, front bool) bool {
 	}
 	prev := curTaskValue()
 	defer func() { slotSet(prev) }()
-	buf := queueBufGet(q.itemSize)
-	queueCopy(uintptr(unsafe0(buf)), item, uintptr(q.itemSize))
+	// The C ring is the unified storage: CPU1's controller drains these
+	// queues directly (shim dispatch), so every CPU0 send lands there too -
+	// two storages would strand items on the wrong hart. Front-insertion is
+	// not representable in the ring; the blob's controller paths only use
+	// plain sends (documented in the osi_osal.c hart-dispatch block).
 	deadline := time.Now().Add(time.Duration(tickMs) * time.Millisecond)
 	for {
-		q.mu.Lock()
-		full := len(q.items) >= q.cap
-		if !full {
-			if len(buf) != q.itemSize {
-				println("osal: qsend BAD buf h=", int(h), "itemSize=", q.itemSize,
-					"len=", len(buf), "cap=", cap(buf))
-			}
-			if front {
-				q.items = append([][]byte{buf}, q.items...)
-			} else {
-				q.items = append(q.items, buf)
-			}
+		if cRingPut(h, unsafe.Pointer(item), 0) != 0 {
 			qsAppends++
-			// No wake channel swap: every waiter polls (the close-and-
-			// replace broadcast allocated a channel per message on the
-			// blob-task fibers).
-			q.mu.Unlock()
 			return true
 		}
-		q.mu.Unlock()
-
 		if tickMs == 0 {
 			return false
 		}
 		if tickMs != timeBlocking && !time.Now().Before(deadline) {
 			return false
 		}
-		// Zero-allocation sleep-poll (blob-task fiber - see semTake).
+		parkIdle()
 		time.Sleep(queuePollSlice)
 	}
 }
+
 
 // queuePollSlice bounds one park while waiting for ISR-posted items (see
 // the package comment).
@@ -726,13 +743,16 @@ func queueRecv(h uintptr, item uintptr, tickMs uint32) bool {
 }
 
 func queueMsgWaiting(h uintptr) uint32 {
+	// The C ring is the live storage for blob traffic; the Go-side items
+	// slice only holds pre-migration leftovers, so report both.
+	n := uint32(cRingCount(h))
 	q := queueByHandle(h)
 	if q == nil {
-		return 0
+		return n
 	}
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	return uint32(len(q.items))
+	return n + uint32(len(q.items))
 }
 
 // ---------------------------------------------------------------------------
@@ -1245,6 +1265,21 @@ func timerService() {
 			}
 			timerFireCount++
 			callVoidPtr(fire[i].fn, fire[i].arg)
+		}
+
+		// Drain CPU1-staged arm/stop requests (remote callout ring): the
+		// controller arms its own callouts from hart 1 and must not enter
+		// the Go timer registry from there.
+		for {
+			var req armReq
+			if cTimerArmPop(&req) == 0 {
+				break
+			}
+			if req.repeat < 0 {
+				timerDisarm(req.h)
+				continue
+			}
+			timerArmUs(req.h, req.us, req.repeat == 1)
 		}
 
 		// Park at most timerPollSlice so a deadline is always consumed even
