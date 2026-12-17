@@ -65,6 +65,8 @@
 static unsigned int s_systimer_last;
 static unsigned int s_source;   /* 0 = SYSTIMER, 1 = cycle CSR */
 static uint32_t s_ticks_per_us; /* calibrated ticks/us; 0 = not picked yet */
+static unsigned int s_stalls, s_stalls_recovered;
+extern int ets_printf(const char *, ...);
 
 static unsigned int systimer_read(void)
 {
@@ -85,6 +87,29 @@ static unsigned int systimer_read(void)
             s_systimer_last = *lo;
             return s_systimer_last;
         }
+    }
+    /* The update handshake stalled. A stale return here freezes the clock:
+     * Sleep parks on deadline-now over the raw counter, so every Go timer
+     * spins forever - the BT bring-up's clock dance intermittently gates
+     * the unit out from under us exactly that way. Re-arm the unit and
+     * retry once; rate-limited prints keep the stall visible without
+     * flooding the bridge. */
+    s_stalls++;
+    v = *clkrst;
+    v |= (1u << 0) | (1u << 4);
+    *clkrst = v;
+    *conf |= (1u << 30) | (1u << 31);
+    *op = 1u << 30;
+    for (unsigned int guard = 0; guard < 64u; guard++) {
+        if ((*op >> 29) & 1u) {
+            s_stalls_recovered++;
+            s_systimer_last = *lo;
+            return s_systimer_last;
+        }
+    }
+    if ((s_stalls & (s_stalls - 1)) == 0) {
+        ets_printf("[CLK] stall n=%u rec=%u last=%08x\n", s_stalls,
+                   s_stalls_recovered, s_systimer_last);
     }
     return s_systimer_last;
 }

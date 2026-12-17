@@ -68,6 +68,7 @@ unsigned int llgoTimeTicksPerUs(void)
 __attribute__((weak)) unsigned int llgoRiscv32Cycle(void)
 {
     static unsigned int last;
+    static unsigned int stalls, stalls_recovered;
     volatile unsigned int *conf = (volatile unsigned int *)0x60023000u;
     volatile unsigned int *op = (volatile unsigned int *)0x60023004u;
     volatile unsigned int *lo = (volatile unsigned int *)0x60023044u;
@@ -84,6 +85,25 @@ __attribute__((weak)) unsigned int llgoRiscv32Cycle(void)
             last = *lo;
             return last;
         }
+    }
+    /* Same stall-recovery contract as the S31 clock: a stale return would
+     * freeze every Go timer behind a deadline-now spin (the S31 BT bring-up
+     * documents the failure shape); the C3 radio blobs can gate the unit
+     * the same way. Re-arm and retry once, count, print sparsely. */
+    stalls++;
+    *conf |= (1u << 0) | (1u << 30);
+    *op = 1u << 30;
+    for (unsigned int guard = 0; guard < 64u; guard++) {
+        if ((*op >> 29) & 1u) {
+            stalls_recovered++;
+            last = *lo;
+            return last;
+        }
+    }
+    if ((stalls & (stalls - 1)) == 0) {
+        extern int ets_printf(const char *, ...);
+        ets_printf("[CLK] stall n=%u rec=%u last=%08x\n", stalls,
+                   stalls_recovered, last);
     }
     return last;
 }
