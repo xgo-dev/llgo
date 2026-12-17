@@ -88,15 +88,14 @@ func (c *Coro) Transform() error {
 			dp := deferPanicPass{fn: fn}
 			dp.runPass()
 			// park/bypass -> rethrow -> panic.out: the new exit inherits Mixed.
-			if !dp.panicOut.IsNil() {
+			if dp.needRecolor {
 				needsInit = needInits(fn)
 				paths = coloring.Analyze(fn, needsInit)
 			}
 			body := rewriteBodyPass{paths: paths, needsInit: needsInit}
 			body.runPass()
-			ret := rewriteRetPass{body: body.result}
+			ret := rewriteRetPass{body: body.result, panicReturn: dp.panicReturn}
 			ret.runPass()
-			dp.publishPanicMarker(body.result.handle, ret.exit)
 			rebuildSSA(fn, body.result.copies)
 			exits[mod] = append(exits[mod], ret.exit)
 		}

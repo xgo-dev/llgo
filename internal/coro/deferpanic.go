@@ -7,8 +7,9 @@ import (
 )
 
 type deferPanicPass struct {
-	fn       llvm.Value
-	panicOut llvm.BasicBlock
+	fn          llvm.Value
+	panicReturn llvm.Value
+	needRecolor bool
 }
 
 func (p *deferPanicPass) runPass() {
@@ -38,20 +39,20 @@ func (p *deferPanicPass) runPass() {
 			sites = append(sites, site)
 		}
 	}
-	if len(sites) == 0 && init.IsNil() {
-		return
-	}
-	p.panicOut = ctx.AddBasicBlock(fn, "panic.out")
-	b.SetInsertPointAtEnd(p.panicOut)
-	ret := fn.GlobalValueType().ReturnType()
-	if ret.TypeKind() == llvm.VoidTypeKind {
-		b.CreateRetVoid()
+	out := ctx.AddBasicBlock(fn, "panic.out")
+	b.SetInsertPointAtEnd(out)
+	retType := fn.GlobalValueType().ReturnType()
+	if retType.TypeKind() == llvm.VoidTypeKind {
+		p.panicReturn = b.CreateRetVoid()
 	} else {
-		b.CreateRet(llvm.ConstNull(ret))
+		p.panicReturn = b.CreateRet(llvm.ConstNull(retType))
 	}
+	// park -> ret, isolated panic.out: the existing colors still apply.
+	// Panic$coro -> panic.out: the new edge carries the panic site's color.
+	p.needRecolor = len(sites) != 0
 	if init.IsNil() {
 		for _, site := range sites {
-			rewriteExplicitPanic(b, site, p.panicOut)
+			rewriteExplicitPanic(b, site, out)
 		}
 		return
 	}
@@ -66,17 +67,20 @@ func (p *deferPanicPass) runPass() {
 	if !rethrow.IsNil() {
 		call := llvm.PrevInstruction(rethrow.LastInstruction())
 		if !call.IsNil() && !call.IsACallInst().IsNil() && call.CalledValue() == mod.NamedFunction(runtimePrefix+"Rethrow") {
-			rewriteDeferRethrow(b, call, slot, p.panicOut)
+			rewriteDeferRethrow(b, call, slot, out)
+			p.needRecolor = true
 		}
 	}
 	if len(sites) != 0 && !unwind.IsNil() {
-		rewriteOwnedPanic(b, init, unwind, slot, sites, p.panicOut)
+		rewriteOwnedPanic(b, init, unwind, slot, sites, out)
 	} else {
 		for _, site := range sites {
-			rewriteExplicitPanic(b, site, p.panicOut)
+			rewriteExplicitPanic(b, site, out)
 		}
 	}
-	rewriteDeferInit(init)
+	if rewriteDeferInit(init) {
+		p.needRecolor = true
+	}
 }
 
 // Only an invocation whose published Defer is still at the head may unwind.
@@ -229,79 +233,22 @@ func rewriteDeferRethrow(b llvm.Builder, call, slot llvm.Value, panicOut llvm.Ba
 	term.EraseFromParentAsInstruction()
 }
 
-// Normal and recovered returns keep the resume slot cleared by final suspend.
-//
-//	K, recover.return ─┬→ final suspend → end
-//	panic.out ─────────┘                ↳ publish → end
-//
-// Only panic.out contributes true to %coro.panicked on the outward edge.
-func (p *deferPanicPass) publishPanicMarker(handle llvm.Value, exit bodyExit) {
-	if p.panicOut.IsNil() {
-		return
-	}
-	toFinal := p.panicOut.LastInstruction()
-	if toFinal.InstructionOpcode() == llvm.Ret {
-		return // An exit outside the rewritten returns has no final suspend.
-	}
-	final := toFinal.Successor(0)
-	toEnd := final.LastInstruction()
-	state := llvm.PrevInstruction(toEnd)
-	mod := p.fn.GlobalParent()
-	ctx := mod.Context()
-	b := ctx.NewBuilder()
-	defer b.Dispose()
-
-	yes := llvm.ConstInt(ctx.Int1Type(), 1, false)
-	panicked := yes
-	pred := final.AsValue().FirstUse()
-	if !pred.NextUse().IsNil() {
-		b.SetInsertPointBefore(final.FirstInstruction())
-		panicked = b.CreatePHI(ctx.Int1Type(), "coro.panicked")
-		for ; !pred.IsNil(); pred = pred.NextUse() {
-			branch := pred.User()
-			value := llvm.ConstNull(ctx.Int1Type())
-			if branch == toFinal {
-				value = yes
-			}
-			panicked.AddIncoming([]llvm.Value{value}, []llvm.BasicBlock{branch.InstructionParent()})
-		}
-	}
-
-	publish := ctx.InsertBasicBlock(exit.block, "coro.publish.panic")
-	b.SetInsertPointBefore(toEnd)
-	outward := b.CreateICmp(llvm.IntEQ, state, llvm.ConstInt(ctx.Int8Type(), 255, false), "coro.final.out")
-	b.CreateCondBr(b.CreateAnd(outward, panicked, ""), publish, exit.block)
-	toEnd.EraseFromParentAsInstruction()
-	b.SetInsertPointAtEnd(publish)
-	marker := mod.NamedGlobal("panic_marker")
-	if marker.IsNil() {
-		marker = llvm.AddGlobal(mod, ctx.Int8Type(), "panic_marker")
-		marker.SetInitializer(llvm.ConstNull(ctx.Int8Type()))
-		marker.SetLinkage(llvm.LinkOnceODRLinkage)
-	}
-	b.CreateStore(marker, handle)
-	b.CreateBr(exit.block)
-	if !exit.result.IsNil() {
-		exit.result.AddIncoming([]llvm.Value{llvm.ConstNull(exit.result.Type())}, []llvm.BasicBlock{publish})
-	}
-}
-
 // The frontend publishes the logical Defer and uses a private buffer for
 // nonlocal native control flow. Only the latter disappears in a coroutine.
 //
 //	init: Defer.Addr = buf; setjmp(buf) == 0 ? body : unwind
 //	  ->  Defer.Addr = null; br body
-func rewriteDeferInit(init llvm.BasicBlock) {
+func rewriteDeferInit(init llvm.BasicBlock) bool {
 	if init.AsValue().Name() != "__llgo_defer_init" {
-		return
+		return false
 	}
 	term := init.LastInstruction()
 	if term.InstructionOpcode() != llvm.Br || term.SuccessorsCount() != 2 {
-		return
+		return false
 	}
 	cmp := term.Operand(0).IsAICmpInst()
 	if cmp.IsNil() || !cmp.Operand(1).IsNull() {
-		return
+		return false
 	}
 	var unwind int
 	switch cmp.IntPredicate() {
@@ -310,18 +257,18 @@ func rewriteDeferInit(init llvm.BasicBlock) {
 	case llvm.IntNE:
 		unwind = 0
 	default:
-		return
+		return false
 	}
 	if term.Successor(unwind).AsValue().Name() != "__llgo_defer_unwind" {
-		return
+		return false
 	}
 	jmp := cmp.Operand(0).IsACallInst()
 	if jmp.IsNil() || jmp.InstructionParent() != init || jmp.ArgOperandsCount() == 0 {
-		return
+		return false
 	}
 	f := jmp.CalledValue().IsAFunction()
 	if f.IsNil() || f.GetEnumFunctionAttribute(llvm.AttributeKindID("returns_twice")).IsNil() {
-		return
+		return false
 	}
 	buf := jmp.Operand(0)
 	for use := buf.FirstUse(); !use.IsNil(); {
@@ -341,7 +288,7 @@ func rewriteDeferInit(init llvm.BasicBlock) {
 	// successor PHIs when removing init -> unwind.
 	cmp.ReplaceAllUsesWith(llvm.ConstInt(cmp.Type(), uint64(unwind), false))
 	cmp.EraseFromParentAsInstruction()
-	init.ConstantFoldTerminator(true)
+	return init.ConstantFoldTerminator(true)
 }
 
 // The unwind destination belongs to the raising invocation:

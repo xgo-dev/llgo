@@ -135,11 +135,13 @@ func TestMixedReturns(t *testing.T) {
 	original := source.String()
 	dp := deferPanicPass{fn: fn}
 	dp.runPass()
+	if !dp.needRecolor {
+		t.Fatal("rewriting an explicit panic must invalidate the original colors")
+	}
 	needsInit := needInits(fn)
 	body := rewriteHalfColoredBody(coloring.Analyze(fn, needsInit), needsInit)
-	ret := rewriteRetPass{body: body}
+	ret := rewriteRetPass{body: body, panicReturn: dp.panicReturn}
 	ret.runPass()
-	dp.publishPanicMarker(body.handle, ret.exit)
 	rebuildSSA(fn, body.copies)
 	parkPass{mod: mod, exits: []bodyExit{ret.exit}}.runPass()
 	if !body.hasFastReturn {
@@ -163,9 +165,19 @@ func TestMixedInitialEdges(t *testing.T) {
 	for _, name := range []string{"mixed", "distinct", "tick"} {
 		fn := mod.NamedFunction("main." + name)
 		needsInit := needInits(fn)
-		body := rewriteHalfColoredBody(coloring.Analyze(fn, needsInit), needsInit)
-		ret := rewriteRetPass{body: body}
+		paths := coloring.Analyze(fn, needsInit)
+		dp := deferPanicPass{fn: fn}
+		dp.runPass()
+		if dp.panicReturn.IsNil() || dp.needRecolor {
+			t.Fatalf("%s: expected a reserved panic.out with the original colors", name)
+		}
+		out := dp.panicReturn.InstructionParent()
+		body := rewriteHalfColoredBody(paths, needsInit)
+		ret := rewriteRetPass{body: body, panicReturn: dp.panicReturn}
 		ret.runPass()
+		if ret.exit.panicOut != out {
+			t.Fatalf("%s: return lowering did not reuse the reserved panic.out", name)
+		}
 		rebuildSSA(fn, body.copies)
 		// tick: entry → ret, with no init site → full-body lowering at entry.
 		if name == "tick" && body.hasFastReturn {
