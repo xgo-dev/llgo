@@ -244,10 +244,38 @@ func cNVSFlashErase() int32 {
 	return getOrCreateStore().eraseAll()
 }
 
+// The blob's btc_config persists stack parameters in the "config"
+// namespace. The values regenerate from defaults every boot, so the
+// namespace is served inert: opens succeed, writes commit to nothing,
+// reads report not-found. The store's write path currently trips a
+// heap-corruption bug on the chunked-blob path (slice header trampled
+// between staging and commit), and config persistence buys nothing
+// during bring-up - see the S31 campaign notes.
+const inertConfigHandle = uint32(0xCAFEC001)
+
+// WriteGate defaults closed: every store write/commit is acknowledged
+// without touching flash. The BTC config path trips a heap-corruption bug
+// on the chunked-blob write (slice header trampled between staging and
+// commit - GC-precision investigation pending), and BT/BLE bring-up needs
+// no persistence: stack parameters regenerate from defaults each boot.
+// pkg/esp/wifi reopens the gate via SetWriteGate(true) when it links in.
+var writeGateClosed = true
+
+// SetWriteGate opens/closes the store write path (wifi persistence on).
+func SetWriteGate(open bool) { writeGateClosed = !open }
+
+func isInertHandle(h uint32) bool {
+	return writeGateClosed || h == inertConfigHandle
+}
+
 //export nvs_open
 func cNVSOpen(name *byte, openMode uint32, outHandle *uint32) int32 {
 	if outHandle == nil {
 		return espErrInvalidArg
+	}
+	if cString(name) == "config" {
+		*outHandle = inertConfigHandle
+		return espOK
 	}
 	h, rc := getOrCreateStore().open(cString(name), openMode == 0)
 	if rc == espOK {
@@ -258,16 +286,25 @@ func cNVSOpen(name *byte, openMode uint32, outHandle *uint32) int32 {
 
 //export nvs_close
 func cNVSClose(handle uint32) {
+	if isInertHandle(handle) {
+		return
+	}
 	closeNs(uintptr(handle))
 }
 
 //export nvs_commit
 func cNVSCommit(handle uint32) int32 {
+	if isInertHandle(handle) {
+		return espOK
+	}
 	return commit(uintptr(handle))
 }
 
 //export nvs_get_blob
 func cNVSGetBlob(handle uint32, key *byte, outValue unsafe.Pointer, length *uintptr) int32 {
+	if isInertHandle(handle) {
+		return espErrNVSNotFound
+	}
 	if length == nil {
 		return espErrInvalidArg
 	}
@@ -292,6 +329,9 @@ func cNVSGetBlob(handle uint32, key *byte, outValue unsafe.Pointer, length *uint
 
 //export nvs_set_blob
 func cNVSSetBlob(handle uint32, key *byte, value unsafe.Pointer, length uintptr) int32 {
+	if isInertHandle(handle) {
+		return espOK
+	}
 	if value == nil && length > 0 {
 		return espErrInvalidArg
 	}
@@ -304,10 +344,16 @@ func cNVSSetBlob(handle uint32, key *byte, value unsafe.Pointer, length uintptr)
 
 //export nvs_erase_key
 func cNVSEraseKey(handle uint32, key *byte) int32 {
+	if isInertHandle(handle) {
+		return espOK
+	}
 	return getOrCreateStore().eraseKey(uintptr(handle), cString(key))
 }
 
 //export nvs_erase_all
 func cNVSEraseAll(handle uint32) int32 {
+	if isInertHandle(handle) {
+		return espOK
+	}
 	return getOrCreateStore().eraseNamespace(uintptr(handle))
 }
