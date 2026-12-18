@@ -44,6 +44,14 @@ func EnsureBoot() {
 	// gc-disable: llgo_gc_disable is exported by the runtime (see below)
 	gcDisable()
 		psramHeapStartEarly()
+		// The blob's classic-BT timers arm through esp_timer (the shim maps
+		// it onto this package's timer registry). CPU1-side arms take the
+		// remote staging ring, which only this package's timer service
+		// drains - and the service historically only started on the first
+		// Go-side arm, so a boot whose arms all arrived from hart 1 left
+		// every classic-stack timer dead (silent PSM3 accepts, missing
+		// L2CAP config requests). Start it unconditionally at bring-up.
+		timerKick()
 		// [GC PACER PROBE - NOT for commit] the 250 ms runtime.GC() pacer
 		// ran conservative collections mid-BT-operation; the blob's C-held
 		// references to Go heap objects are invisible to the stack scan, so
