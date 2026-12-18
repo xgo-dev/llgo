@@ -257,9 +257,31 @@ int32_t llgo_osal_isr_ring_put(uint32_t handle, void *item, uint32_t item_size) 
     return ok;
 }
 
+/* Per-queue consumer-hart tracking: the first receive on a queue pins the
+ * consuming hart (0 unknown, 1 CPU0, 2 CPU1). Producers consult it to pick
+ * the storage - CPU1 consumers can only see the C ring, CPU0 consumers only
+ * the full-depth Go storage; guessing wrong strands items cross-core. */
+volatile uint8_t s_q_cons[OSAL_ISR_RING_MAX + 1];
+
+uint32_t llgo_osal_q_consumer(uint32_t handle) {
+    handle = handle & 0x0FFFFFFFu;
+    if (handle == 0 || handle > OSAL_ISR_RING_MAX) {
+        return 0;
+    }
+    return s_q_cons[handle];
+}
+
 int32_t llgo_osal_isr_ring_get(uint32_t handle, void *out) {
     /* tagged handles arrive raw from the Go recv path - mask like put does
      * (the missing mask here starved every staged item pre-v2) */
+    {
+        uint32_t raw = handle & 0x0FFFFFFFu;
+        uint32_t hart;
+        __asm__ volatile("csrr %0, mhartid" : "=r"(hart) :: "memory");
+        if (raw != 0 && raw <= OSAL_ISR_RING_MAX && s_q_cons[raw] == 0) {
+            s_q_cons[raw] = (uint8_t)(hart + 1u);
+        }
+    }
     handle = handle & 0x0FFFFFFFu;
     if (handle == 0 || handle > OSAL_ISR_RING_MAX) {
         return 0;

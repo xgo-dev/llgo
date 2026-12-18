@@ -167,9 +167,20 @@ BaseType_t xQueueGenericSend(QueueHandle_t q, const void *item,
         return pdFALSE;
     }
     p2m('S');
-    /* the C ring is the unified queue storage (single copy both harts
-     * see); the CPU0 consumer drains it at the top of queue_recv */
-    return llgo_osal_isr_ring_put((uint32_t)(uintptr_t)q, (void *)item, 0) ? pdTRUE : pdFALSE;
+    /* Producer storage follows the consuming hart: a CPU1 consumer only
+     * sees the C ring, a CPU0 consumer only the full-depth Go storage
+     * (the HCI command pool alone is 183 deep - the 16-slot ring would
+     * strand its init fill). The consuming hart is pinned by the first
+     * receive on the queue; before that pin, items go to the Go storage,
+     * which is the safe default for the init-fill producers. */
+    extern uint32_t llgo_osal_q_consumer(uint32_t handle);
+    if (llgo_osal_q_consumer((uint32_t)(uintptr_t)q) == 2u) {
+        return llgo_osal_isr_ring_put((uint32_t)(uintptr_t)q, (void *)item, 0) ? pdTRUE : pdFALSE;
+    }
+    if (pos == queueSEND_TO_FRONT) {
+        return xQueueSendToFront(q, item, ticks);
+    }
+    return xQueueSendToBack(q, item, ticks);
 }
 
 QueueHandle_t xQueueCreateCountingSemaphore(UBaseType_t max,
@@ -484,6 +495,12 @@ BaseType_t xQueueSendToBack(QueueHandle_t q, const void *item, TickType_t ticks)
 }
 BaseType_t xQueueReceive(QueueHandle_t q, void *out, TickType_t ticks) {
     p2m('R');
+    /* CPU1 consumers (the controller's event/command pumps) receive
+     * straight from the C ring - Go queue_recv from that hart corrupts the
+     * runtime (heap pops and mutexes are CPU0-only). */
+    if (shim_no_go()) {
+        return llgo_osal_isr_ring_get((uint32_t)(uintptr_t)q, out) ? pdTRUE : pdFALSE;
+    }
     return llgo_osal_queue_recv((uintptr_t)q, (uintptr_t)out, (uint32_t)ticks);
 }
 BaseType_t xQueuePeek(QueueHandle_t q, void *out, TickType_t ticks) {

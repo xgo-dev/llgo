@@ -274,6 +274,9 @@ func cRingPut(h uintptr, item unsafe.Pointer, size uint32) int32
 //go:linkname cRingCount C.llgo_osal_isr_ring_count
 func cRingCount(h uintptr) uint32
 
+//go:linkname cQConsumer C.llgo_osal_q_consumer
+func cQConsumer(h uintptr) uint32
+
 // CPU1-staged timer arm requests, drained by the timer service goroutine.
 //
 //go:linkname cTimerArmPop C.llgo_osal_timer_arm_pop
@@ -591,17 +594,37 @@ func queueSendInner(h uintptr, item uintptr, tickMs uint32, front bool) bool {
 	}
 	prev := curTaskValue()
 	defer func() { slotSet(prev) }()
-	// The C ring is the unified storage: CPU1's controller drains these
-	// queues directly (shim dispatch), so every CPU0 send lands there too -
-	// two storages would strand items on the wrong hart. Front-insertion is
-	// not representable in the ring; the blob's controller paths only use
-	// plain sends (documented in the osi_osal.c hart-dispatch block).
-	deadline := time.Now().Add(time.Duration(tickMs) * time.Millisecond)
-	for {
+	// Producer storage follows the consuming hart: CPU1 consumers only see
+	// the C ring, CPU0 consumers only this full-depth slice (the free-buffer
+	// pools rely on the depth - the HCI cmd pool alone is 183). The consumer
+	// hart pins on the first receive; before that, items land here.
+	if cQConsumer(h) == 2 {
 		if cRingPut(h, unsafe.Pointer(item), 0) != 0 {
 			qsAppends++
 			return true
 		}
+		return false
+	}
+	buf := queueBufGet(q.itemSize)
+	queueCopy(uintptr(unsafe0(buf)), item, uintptr(q.itemSize))
+	deadline := time.Now().Add(time.Duration(tickMs) * time.Millisecond)
+	for {
+		q.mu.Lock()
+		if len(q.items) < q.cap {
+			if len(buf) != q.itemSize {
+				println("osal: qsend BAD buf h=", int(h), "itemSize=", q.itemSize,
+					"len=", len(buf), "cap=", cap(buf))
+			}
+			if front {
+				q.items = append([][]byte{buf}, q.items...)
+			} else {
+				q.items = append(q.items, buf)
+			}
+			qsAppends++
+			q.mu.Unlock()
+			return true
+		}
+		q.mu.Unlock()
 		if tickMs == 0 {
 			return false
 		}

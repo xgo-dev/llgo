@@ -3,9 +3,7 @@
 package bluedroid
 
 import (
-	"runtime"
 	"sync"
-	"time"
 	_ "unsafe"
 )
 
@@ -36,14 +34,13 @@ func EnsureBoot() {
 		// tear family). At this point the OSAL/console are up and the
 		// controller has not started, so nothing contends with it.
 		psramHeapStartEarly()
-		// Baremetal GC only collects on exhaustion; proactive periodic sweep
-		// prevents Bluedroid churn from stalling allocations mid-connection.
-		go func() {
-			for {
-				time.Sleep(250 * time.Millisecond)
-				runtime.GC()
-			}
-		}()
+		// [GC PACER PROBE - NOT for commit] the 250 ms runtime.GC() pacer
+		// ran conservative collections mid-BT-operation; the blob's C-held
+		// references to Go heap objects are invisible to the stack scan, so
+		// live objects were freed and their memory zeroed on reuse (map
+		// iterators spinning on wiped buckets, staged slice headers trampled
+		// - the nvs write-gate wedge family). Baremetal GC falls back to
+		// collect-on-exhaustion while the pacer is off. 
 	})
 }
 
