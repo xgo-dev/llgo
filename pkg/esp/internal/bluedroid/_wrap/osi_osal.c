@@ -170,11 +170,12 @@ static inline void osal_xlock_unlock(osal_xlock_t *l) {
 
 typedef struct {
     uint32_t item_size;
-    volatile uint32_t head; /* writer index (ISR side) */
-    volatile uint32_t tail; /* reader index (task side) */
+    volatile uint32_t head;
+    volatile uint32_t tail;
+    uint32_t cap;      /* slot count (registered queue depth) */
     uint32_t drops;
     osal_xlock_t lock; /* cross-hart MPSC producer guard */
-    uint8_t slots[OSAL_ISR_RING_SLOTS][64];
+    uint8_t slots[][64];
 } osal_isr_ring_t;
 
 #define OSAL_ISR_RING_MAX 16
@@ -220,22 +221,24 @@ int32_t llgo_osal_isr_ring_put(uint32_t handle, void *item, uint32_t item_size) 
          * callout path posts event pointers here from the runtime's timer
          * goroutine, which cannot touch Go channels). Item size comes from
          * the first post. */
-        r = osal_arena_malloc(sizeof(osal_isr_ring_t));
+        uint32_t sz = item_size;
+        if (sz == 0) {
+            sz = llgo_osal_isr_ring_size_hint(handle);
+        }
+        if (sz == 0) {
+            sz = 4;
+        }
+        if (sz > 64) {
+            sz = 64;
+        }
+        uint32_t cap = OSAL_ISR_RING_SLOTS;
+        r = osal_arena_malloc(sizeof(osal_isr_ring_t) + cap * 64u);
         if (r == 0) {
             return 0;
         }
-        memset(r, 0, sizeof(*r));
-        {
-            /* queue_send_from_isr passes item_size=0 (FreeRTOS keeps the
-             * size in the queue): take it from the C-side mirror the queue
-             * create fills - never call into Go here, this runs in true
-             * ISR context. */
-            uint32_t sz = item_size;
-            if (sz == 0) {
-                sz = llgo_osal_isr_ring_size_hint(handle);
-            }
-            r->item_size = sz > 64 ? 64 : sz;
-        }
+        memset(r, 0, sizeof(osal_isr_ring_t) + cap * 64u);
+        r->item_size = sz;
+        r->cap = cap;
         s_isr_rings[handle - 1] = r;
     }
     /* Cross-hart MPSC: producers live on both harts (CPU0 fibers/ISRs and
@@ -243,7 +246,7 @@ int32_t llgo_osal_isr_ring_put(uint32_t handle, void *item, uint32_t item_size) 
      * the local IRQ mask inside it keeps a same-hart handler safe. */
     osal_xlock_lock(&r->lock);
     uint32_t head = r->head;
-    uint32_t next = (head + 1u) % OSAL_ISR_RING_SLOTS;
+    uint32_t next = (head + 1u) % r->cap;
     int32_t ok = 0;
     if (next != r->tail) {
         memcpy(r->slots[head], item, r->item_size);
@@ -294,7 +297,7 @@ int32_t llgo_osal_isr_ring_get(uint32_t handle, void *out) {
     int32_t ok = 0;
     if (r->tail != r->head) {
         memcpy(out, r->slots[r->tail], r->item_size);
-        r->tail = (r->tail + 1u) % OSAL_ISR_RING_SLOTS;
+        r->tail = (r->tail + 1u) % r->cap;
         ok = 1;
     }
     osal_xlock_unlock(&r->lock);
@@ -312,9 +315,37 @@ uint32_t llgo_osal_isr_ring_count(uint32_t handle) {
         return 0;
     }
     osal_xlock_lock(&r->lock);
-    uint32_t n = (r->head + OSAL_ISR_RING_SLOTS - r->tail) % OSAL_ISR_RING_SLOTS;
+    uint32_t n = (r->head + r->cap - r->tail) % r->cap;
     osal_xlock_unlock(&r->lock);
     return n;
+}
+
+/* Eager ring at queue create: cap = the registered queue depth, so
+ * free-buffer pools (183 deep) hold their whole init fill in C storage
+ * both harts can serve. */
+void llgo_osal_q_create_ring(uint32_t handle, uint32_t cap, uint32_t item_size) {
+    handle = handle & 0x0FFFFFFFu;
+    if (handle == 0 || handle > OSAL_ISR_RING_MAX || s_isr_rings[handle - 1] != 0) {
+        return;
+    }
+    if (cap == 0) {
+        cap = OSAL_ISR_RING_SLOTS;
+    }
+    if (cap > 512) {
+        cap = 512;
+    }
+    if (item_size == 0 || item_size > 64) {
+        item_size = 64;
+    }
+    osal_isr_ring_t *r = osal_arena_malloc(sizeof(osal_isr_ring_t) + cap * 64u);
+    if (r == 0) {
+        return;
+    }
+    memset(r, 0, sizeof(osal_isr_ring_t) + cap * 64u);
+    r->item_size = item_size;
+    r->cap = cap;
+    osal_xlock_init(&r->lock);
+    s_isr_rings[handle - 1] = r;
 }
 
 /* _queue_send_from_isr: stage into the C ring, never touch Go state. */
