@@ -1,10 +1,62 @@
 package gotest
 
-import "testing"
+import (
+	"reflect"
+	"testing"
+	"unsafe"
+)
 
 func mapIterClearNaN() float64 {
 	var x, y float64
 	return x / y
+}
+
+func TestReflectMapIterSize(t *testing.T) {
+	var it [2]reflect.MapIter
+	size := unsafe.Sizeof(it[0])
+	stride := uintptr(unsafe.Pointer(&it[1])) - uintptr(unsafe.Pointer(&it[0]))
+	if got := reflect.TypeOf(it[0]).Size(); got != size || stride != size {
+		t.Fatalf("MapIter size %d, array stride %d, unsafe.Sizeof %d", got, stride, size)
+	}
+}
+
+func TestMapIterClearAndRefillAfterGrow(t *testing.T) {
+	m := make(map[float64]int)
+	for i := range 8 {
+		m[mapIterClearNaN()] = i + 1
+	}
+	var it reflect.MapIter
+	it.Reset(reflect.ValueOf(m))
+	if !it.Next() {
+		t.Fatal("reflect iterator did not start")
+	}
+
+	var k float64
+	var v, visits int
+	for k, v = range m {
+		visits++
+		if visits > 1 {
+			continue
+		}
+		// Finish growing before clear so both iterators still hold a table
+		// that the map can no longer reach. NaN keys cannot be looked up.
+		for i := range 256 {
+			m[float64(i)] = i
+		}
+		clear(m)
+		m[1] = -1
+	}
+	// Each iterator may stop immediately or visit just the reinserted entry.
+	if visits != 1 && (visits != 2 || k != 1 || v != -1) {
+		t.Fatalf("range visited %d entries, last %v => %v", visits, k, v)
+	}
+	if it.Next() && (it.Key().Float() != 1 || it.Value().Int() != -1 || it.Next()) {
+		t.Fatal("reflect iterator returned an unexpected entry after clear")
+	}
+	it.Reset(reflect.ValueOf(m))
+	if !it.Next() || it.Key().Float() != 1 || it.Value().Int() != -1 || it.Next() {
+		t.Fatal("fresh iterator did not see exactly the reinserted entry")
+	}
 }
 
 func TestMapIterClearAfterGrowStops(t *testing.T) {

@@ -174,6 +174,13 @@ func integrationBuildFixture(t *testing.T) (gdbPath, fixtureDir, executable stri
 	if output, err := build.CombinedOutput(); err != nil {
 		t.Fatalf("build GDB fixture: %v\n%s", err, output)
 	}
+	if runtime.GOOS == "darwin" {
+		// After -dead_strip, GDB can map a caller's PC to an unrelated
+		// function in an object file. Give it the linked addresses in a dSYM.
+		if output, err := exec.Command("dsymutil", executable).CombinedOutput(); err != nil {
+			t.Fatalf("generate GDB fixture dSYM: %v\n%s", err, output)
+		}
+	}
 
 	return gdbPath, fixtureDir, executable
 }
