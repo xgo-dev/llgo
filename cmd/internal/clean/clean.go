@@ -28,7 +28,9 @@ import (
 	"github.com/xgo-dev/llgo/internal/mockable"
 )
 
-// llgo build
+var cleanCache bool
+
+// llgo clean
 var Cmd = &base.Command{
 	UsageLine: "llgo clean [clean flags] [build flags] [packages]",
 	Short:     "Remove object files and cached files",
@@ -38,6 +40,7 @@ func init() {
 	Cmd.Run = runCmd
 	flags.AddCommonFlags(&Cmd.Flag)
 	Cmd.Flag.StringVar(&flags.Tags, "tags", "", "Build tags for packages to clean")
+	Cmd.Flag.BoolVar(&cleanCache, "cache", false, "Remove the shared LLGo build cache")
 	flags.FinalizeNativeFlags("clean", &Cmd.Flag)
 }
 
@@ -50,12 +53,23 @@ func runCmd(cmd *base.Command, args []string) {
 		return
 	}
 
+	args = cmd.Flag.Args()
+	if cleanCache {
+		if err := build.CleanBuildCache(flags.Verbose); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			mockable.Exit(1)
+			return
+		}
+		if len(args) == 0 {
+			return
+		}
+	}
+
 	conf := build.NewDefaultConf(0)
 	conf.Tags = flags.Tags
 	conf.Verbose = flags.Verbose
 	conf.GoFlagsParsed = true
 
-	args = cmd.Flag.Args()
 	if err := build.Clean(args, conf); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		mockable.Exit(1)

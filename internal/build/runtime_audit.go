@@ -135,7 +135,7 @@ func AuditRuntimeSources(conf RuntimeAuditConfig) (*RuntimeOwnership, error) {
 	sourceReleaseGoVersion := source.releaseVersion()
 	report, err := auditRuntimeSources(conf.RuntimeDir, source.GOROOT, sourcePatchBuildContext{
 		goos: conf.GOOS, goarch: conf.GOARCH, goversion: sourceReleaseGoVersion,
-		buildFlags: flags, toolTags: source.toolTags, cgoEnabled: &cgoEnabled})
+		buildFlags: flags, targetTags: source.patchTargetTags(nil), toolTags: source.toolTags, cgoEnabled: &cgoEnabled})
 	if err != nil {
 		return nil, err
 	}

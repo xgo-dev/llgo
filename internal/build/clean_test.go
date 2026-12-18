@@ -143,3 +143,27 @@ func TestCleanMainAndDriverFailures(t *testing.T) {
 		t.Fatal("did not report driver failure")
 	}
 }
+
+func TestCleanBuildCacheRemovesThinLTOObjects(t *testing.T) {
+	root := t.TempDir()
+	old := cacheRootFunc
+	cacheRootFunc = func() string { return root }
+	t.Cleanup(func() { cacheRootFunc = old })
+	cache := buildCacheRootDir()
+	thinLTO := filepath.Join(cache, "thinlto", "amd64-linux")
+	if err := os.MkdirAll(thinLTO, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(thinLTO, "llvmcache-object"), nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := CleanBuildCache(false); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(cache); !os.IsNotExist(err) {
+		t.Fatalf("cache still present or inaccessible: %v", err)
+	}
+	if _, err := os.Stat(root); err != nil {
+		t.Fatalf("parent cache directory was removed: %v", err)
+	}
+}
