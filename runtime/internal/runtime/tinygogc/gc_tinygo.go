@@ -426,6 +426,18 @@ func isPointer(ptr uintptr) bool {
 // growTrace prints one grow/alloc-path breadcrumb; the panic-park freezes
 // the machine, so the last lines name the failing branch.
 //
+// GCDisabled turns collections off for the whole session: baremetal
+// BT sessions run with the radio holding Go-heap references from C
+// contexts the conservative stack scan cannot see, so a mid-session
+// collection frees live objects (heap torn, map iterators spinning).
+// The heap window (SRAM + the whole PSRAM chip) is sized for the
+// session's allocations; exhaustion still reports OOM honestly.
+var GCDisabled bool
+
+func SetDisabled(v bool) {
+	GCDisabled = v
+}
+
 //go:noinline
 func growTrace(tag string, a, b, cc uintptr) {
 	// println takes ints directly and allocates nothing.
@@ -481,7 +493,10 @@ func Alloc(size uintptr) unsafe.Pointer {
 				// could be found. Run a garbage collection cycle to reclaim
 				// free memory and try again.
 				heapScanCount = 2
-				freeBytes := gc()
+				var freeBytes uintptr
+				if !GCDisabled {
+					freeBytes = gc()
+				}
 				heapSize := heapUsableSize()
 				if freeBytes < heapSize/3 {
 					// Ensure there is at least 33% headroom.

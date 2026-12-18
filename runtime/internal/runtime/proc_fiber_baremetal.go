@@ -469,6 +469,21 @@ func newprocBackend(fn goroutineFunc, arg unsafe.Pointer, stackSize uintptr, cal
 	}
 }
 
+// llgo_gc_disable: C-callable export so out-of-tree packages (pkg/esp)
+// can switch collections off for the whole session.
+//
+//export llgo_gc_disable
+func llgo_gc_disable() {
+	tinygogc.SetDisabled(true)
+}
+
+// GcSetDisabled turns heap collections off for the rest of the session
+// (BT radio sessions hold Go-heap references from C contexts the scan
+// cannot see; see tinygogc.GCDisabled).
+func GcSetDisabled() {
+	tinygogc.SetDisabled(true)
+}
+
 // The blob's host-side tasks ready fibers from the second hart, so every
 // run-queue mutation is cross-core; the intrusive FIFO itself has no
 // synchronization, so each push/pop takes the hardware spinlock.

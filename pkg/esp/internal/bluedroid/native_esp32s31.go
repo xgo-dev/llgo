@@ -4,6 +4,7 @@ package bluedroid
 
 import (
 	"sync"
+
 	_ "unsafe"
 )
 
@@ -25,6 +26,9 @@ var bootOnce sync.Once
 //go:linkname psramHeapStartEarly C.llgo_psram_heap_start
 func psramHeapStartEarly() uintptr
 
+//go:linkname gcDisable C.llgo_gc_disable
+func gcDisable()
+
 func EnsureBoot() {
 	bootOnce.Do(func() {
 		Boot()
@@ -33,6 +37,12 @@ func EnsureBoot() {
 		// inside the collector lock while the radio is scanning (the B4
 		// tear family). At this point the OSAL/console are up and the
 		// controller has not started, so nothing contends with it.
+		// No collections for the whole BT session: the radio's C-side
+		// references into the Go heap are invisible to the conservative
+		// scan (see tinygogc.GCDisabled). The SRAM window plus the whole
+		// PSRAM chip covers the session without reclaim.
+	// gc-disable: llgo_gc_disable is exported by the runtime (see below)
+	gcDisable()
 		psramHeapStartEarly()
 		// [GC PACER PROBE - NOT for commit] the 250 ms runtime.GC() pacer
 		// ran conservative collections mid-BT-operation; the blob's C-held
