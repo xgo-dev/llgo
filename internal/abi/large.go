@@ -586,6 +586,12 @@ func (l *largeAggregateLowerer) transformCall(m llvm.Module, call llvm.Value) {
 	call.EraseFromParentAsInstruction()
 }
 
+var (
+	largeAllocSizeKind    = int(llvm.AttributeKindID("allocsize"))
+	largeMemoryKind       = int(llvm.AttributeKindID("memory"))
+	largeSpeculatableKind = int(llvm.AttributeKindID("speculatable"))
+)
+
 func (l *largeAggregateLowerer) transformFunc(m llvm.Module, fn llvm.Value) {
 	ctx := m.Context()
 	oldType := fn.GlobalValueType()
@@ -597,10 +603,22 @@ func (l *largeAggregateLowerer) transformFunc(m llvm.Module, fn llvm.Value) {
 	nfn.CopyFunctionProperties(fn)
 	nfn.AddAttributeAtIndex(1, sretAttribute(ctx, retType))
 	for _, attr := range fn.GetFunctionAttributes() {
+		// The new sret store is observable, and large snapshots can add
+		// allocations and GC-root writes. Let LLVM infer the lowered effects.
+		// allocsize describes a returned allocation; the new function returns void.
+		if attr.IsEnum() {
+			switch attr.GetEnumKind() {
+			case largeAllocSizeKind, largeMemoryKind, largeSpeculatableKind:
+				continue
+			}
+		}
 		nfn.AddFunctionAttr(attr)
 	}
 	for i := 0; i < oldType.ParamTypesCount(); i++ {
 		for _, attr := range fn.GetAttributesAtIndex(i + 1) {
+			if !llvmattr.ValidOnSRetParameter(attr) {
+				continue
+			}
 			nfn.AddAttributeAtIndex(i+2, attr)
 		}
 	}
@@ -892,26 +910,22 @@ func (l *largeAggregateLowerer) allocResult(m llvm.Module, ctx llvm.Context, b l
 		}
 	}
 	align := uint64(l.td.ABITypeAlignment(typ))
-	var result llvm.Value
+	name := runtimeAllocU
+	args := []llvm.Value{size}
+	params := []llvm.Type{intType}
 	if align > uint64(l.goWordSize) {
-		// The aligned fallback may return an interior pointer; do not attach
-		// allocation-base contracts used by heap-to-stack analysis.
-		fnType := llvm.FunctionType(ptrType, []llvm.Type{intType, intType}, false)
-		fn := m.NamedFunction(runtimeAllocUAligned)
-		if fn.IsNil() {
-			fn = llvm.AddFunction(m, runtimeAllocUAligned, fnType)
-		}
-		result = b.CreateCall(fnType, fn, []llvm.Value{size, llvm.ConstInt(intType, align, false)}, "")
-	} else {
-		fnType := llvm.FunctionType(ptrType, []llvm.Type{intType}, false)
-		fn := m.NamedFunction(runtimeAllocU)
-		if fn.IsNil() {
-			fn = llvm.AddFunction(m, runtimeAllocU, fnType)
-		}
-		llvmattr.ApplyAllocatorFunction(ctx, fn)
-		result = b.CreateCall(fnType, fn, []llvm.Value{size}, "")
-		llvmattr.ApplyAllocatorCall(ctx, result, fn, []llvm.Value{size}, l.roots)
+		name = runtimeAllocUAligned
+		args = append(args, llvm.ConstInt(intType, align, false))
+		params = append(params, intType)
 	}
+	fnType := llvm.FunctionType(ptrType, params, false)
+	allocator := m.NamedFunction(name)
+	if allocator.IsNil() {
+		allocator = llvm.AddFunction(m, name, fnType)
+	}
+	llvmattr.ApplyAllocatorFunction(ctx, allocator)
+	result := b.CreateCall(fnType, allocator, args, "")
+	llvmattr.ApplyAllocatorCall(ctx, result, allocator, args, l.roots)
 	if !synthetic {
 		result.InstructionSetDebugLoc(loc)
 	} else {

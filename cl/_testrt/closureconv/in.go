@@ -29,7 +29,7 @@ func add(a int, b int) int {
 }
 
 // CHECK-LABEL: define %main.Func @main.demo1(i64 %0){{.*}} {
-// CHECK: [[DEMO1_CALL:%.*]] = call ptr @"{{.*}}/runtime/internal/runtime.AllocZ"(i64 24)
+// CHECK: [[DEMO1_CALL:%.*]] = call noalias dereferenceable(24) ptr @"{{.*}}/runtime/internal/runtime.AllocZ"(i64 24)
 // CHECK: [[DEMO1_N:%.*]] = getelementptr inbounds nuw %main.Call, ptr [[DEMO1_CALL]], i32 0, i32 1
 // CHECK: store i64 %0, ptr [[DEMO1_N]]
 // CHECK: [[DEMO1_NIL:%.*]] = icmp eq ptr [[DEMO1_CALL]], null
@@ -49,7 +49,7 @@ func demo1(n int) Func {
 }
 
 // CHECK-LABEL: define %main.Func @main.demo2(){{.*}} {
-// CHECK: [[DEMO2_CALL:%.*]] = call ptr @"{{.*}}/runtime/internal/runtime.AllocZ"(i64 24)
+// CHECK: [[DEMO2_CALL:%.*]] = call noalias dereferenceable(24) ptr @"{{.*}}/runtime/internal/runtime.AllocZ"(i64 24)
 // CHECK: [[DEMO2_NIL:%.*]] = icmp eq ptr [[DEMO2_CALL]], null
 // CHECK-NEXT: [[DEMO2_ENV:%.*]] = select i1 [[DEMO2_NIL]], ptr @"__llgo.directClosureNilEnv$", ptr [[DEMO2_CALL]]
 // CHECK-NEXT: [[DEMO2_BOUND:%.*]] = insertvalue { ptr, ptr } { ptr @"main.(*Call).add$bound", ptr undef }, ptr [[DEMO2_ENV]], 1
@@ -83,7 +83,7 @@ func demo4() Func {
 // CHECK: [[DEMO5_CAPTURE:%.*]] = alloca i64
 // CHECK: store i64 %0, ptr [[DEMO5_CAPTURE]]
 // CHECK: [[DEMO5_COPY:%.*]] = load i64, ptr [[DEMO5_CAPTURE]]
-// CHECK: [[DEMO5_ENV:%.*]] = call ptr @"{{.*}}/runtime/internal/runtime.AllocAtomicU"(i64 8)
+// CHECK: [[DEMO5_ENV:%.*]] = call noalias dereferenceable(8) ptr @"{{.*}}/runtime/internal/runtime.AllocAtomicU"(i64 8)
 // CHECK: [[DEMO5_ENV_SLOT:%.*]] = getelementptr inbounds nuw { i64 }, ptr [[DEMO5_ENV]], i32 0, i32 0
 // CHECK: store i64 [[DEMO5_COPY]], ptr [[DEMO5_ENV_SLOT]]
 // CHECK: [[DEMO5_FN:%.*]] = insertvalue { ptr, ptr } { ptr @"main.demo5$1", ptr undef }, ptr [[DEMO5_ENV]], 1
