@@ -19,13 +19,13 @@ func TestStartupEdge(t *testing.T) {
 	before := mod.String()
 	g := callgraph.Build([]llvm.Module{mod})
 	roots := goroutineRoots(g)
-	var analysis coloring.Analysis
+	analysis := coloring.Analysis{Graph: g}
 	pathsByNode := make(map[*callgraph.Node]coloring.Function)
 	visitSCCs(g, func(node *callgraph.Node) {
 		if node.Func.IsDeclaration() {
 			return
 		}
-		pathsByNode[node] = analysis.Analyze(node, needInits(node.Func))
+		pathsByNode[node] = analysis.Analyze(node, node.Func, needInits(node.Func))
 	})
 	var result strings.Builder
 	fmt.Fprintf(&result, "roots = %d\n", len(roots))

@@ -1251,6 +1251,7 @@ func buildInvocation(inv Invocation, plan *initialBuildPlan) (result []Package, 
 	}
 	if coroTag && len(initial) == 1 {
 		conf.coroutines = coro.New()
+		conf.coroutines.TargetABI = ctx.crossCompile.TargetABI
 		if mode != ModeGen {
 			// A cgo .o may already exist when another package fails before Transform.
 			for _, pkg := range allPkgs {

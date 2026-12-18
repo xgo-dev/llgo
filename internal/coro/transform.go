@@ -16,8 +16,9 @@ type pass interface {
 
 // Coro collects the post-CABI modules of one program.
 type Coro struct {
-	mu   sync.Mutex
-	mods []llvm.Module
+	TargetABI string // For example, riscv32 with ilp32e uses x6 for the handoff.
+	mu        sync.Mutex
+	mods      []llvm.Module
 }
 
 // New creates a coroutine pipeline for one program.
@@ -42,16 +43,22 @@ func (c *Coro) Transform() error {
 	// p.F and its available_externally copy share a node. Each definition
 	// supplies the prototype in its own LLVM module.
 	definitions := make(map[*callgraph.Node][]llvm.Value)
+	symbols := make(map[llvm.Value]string)
 	for fn, node := range graph.Nodes {
+		if target, ok := targets[node]; ok && target.symbol != fn.Name() {
+			symbols[fn] = target.symbol
+		}
 		if !fn.IsDeclaration() {
 			definitions[node] = append(definitions[node], fn)
 		}
 	}
 	exits := make(map[llvm.Module][]bodyExit)
+	var rewriteErr error
+	analysis := coloring.Analysis{Graph: graph}
 	seen := make(map[bodyTarget]bool)
 	visitSCCs(graph, func(node *callgraph.Node) {
 		target, ok := targets[node]
-		if !ok || seen[target] {
+		if !ok || seen[target] || rewriteErr != nil {
 			return
 		}
 		// A call to Read and a direct call to Read$coro can select the same body.
@@ -74,8 +81,11 @@ func (c *Coro) Transform() error {
 				}
 			}
 
-			needsInit := needInits(fn)
-			paths := coloring.Analyze(fn, needsInit)
+			localInit := needInits(fn)
+			paths := analysis.Analyze(node, fn, localInit)
+			calls := paths.Calls
+			isAwaitCall := func(inst llvm.Value) bool { return calls[inst] }
+			needsInit := func(inst llvm.Value) bool { return isAwaitCall(inst) || localInit(inst) }
 			// entry(01) -> return(01), orphan(00): the body can stay ordinary.
 			var color coloring.Color
 			for _, block := range paths.Blocks {
@@ -85,27 +95,37 @@ func (c *Coro) Transform() error {
 				continue
 			}
 
-			dp := deferPanicPass{fn: fn}
+			dp := deferPanicPass{fn: fn, isAwaitCall: isAwaitCall}
 			dp.runPass()
 			// park/bypass -> rethrow -> panic.out: the new exit inherits Mixed.
 			if dp.needRecolor {
-				needsInit = needInits(fn)
-				paths = coloring.Analyze(fn, needsInit)
+				localInit = needInits(fn)
+				paths = analysis.Analyze(node, fn, localInit)
+				calls = paths.Calls
 			}
 			body := rewriteBodyPass{paths: paths, needsInit: needsInit}
 			body.runPass()
 			ret := rewriteRetPass{body: body.result, panicReturn: dp.panicReturn}
 			ret.runPass()
 			rebuildSSA(fn, body.result.copies)
+			rc := rewriteCallPass{
+				fn: fn, exit: ret.exit, isAwaitCall: isAwaitCall,
+				hasAwaitEdges: dp.hasAwaitEdges, symbols: symbols, abi: c.TargetABI,
+			}
+			if err := rc.runPass(); err != nil {
+				rewriteErr = fmt.Errorf("rewrite calls in %s: %w", fn.Name(), err)
+				return
+			}
 			exits[mod] = append(exits[mod], ret.exit)
 		}
 	})
+	if rewriteErr != nil {
+		return rewriteErr
+	}
 
 	opts := llvm.NewPassBuilderOptions()
 	defer opts.Dispose()
 	for _, mod := range c.mods {
-		// TODO: rewriteCall should expand calls before splitting. For example,
-		// a coroutine caller must await a child that hands back a handle.
 		parkPass{mod: mod, exits: exits[mod]}.runPass()
 		if err := mod.RunPasses("coro-early,cgscc(coro-split)", llvm.TargetMachine{}, opts); err != nil {
 			return fmt.Errorf("split coroutines: %w", err)

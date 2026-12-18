@@ -22,3 +22,22 @@ func PanicCoro(v any) {
 	node.defer_ = gp.defer_
 	gp.panic_ = unsafe.Pointer(node)
 }
+
+// A panic in the last defer jumps from defer_unwind straight to rethrow,
+// skipping defer_exit. Advance the panic and g.defer_ to link without longjmp.
+//
+//	outer: defer catch(); f() -> f: defer raise() -> Rethrow$coro(outer_defer)
+//	g.defer_: f_defer -> outer_defer
+//
+//llgo:coro Rethrow
+func RethrowCoro(link *Defer) {
+	gp := getg()
+	if ptr := gp.panic_; ptr != nil {
+		if gp.panicIsSuspended(ptr) {
+			return
+		}
+		gp.movePanicToDefer((*panicNode)(ptr), link)
+	} else if gp.goexit {
+		// TODO: coroutine Goexit unwinding.
+	}
+}

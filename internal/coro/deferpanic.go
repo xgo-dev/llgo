@@ -7,9 +7,11 @@ import (
 )
 
 type deferPanicPass struct {
-	fn          llvm.Value
-	panicReturn llvm.Value
-	needRecolor bool
+	fn            llvm.Value
+	panicReturn   llvm.Value
+	needRecolor   bool
+	isAwaitCall   func(llvm.Value) bool
+	hasAwaitEdges bool
 }
 
 func (p *deferPanicPass) runPass() {
@@ -71,8 +73,11 @@ func (p *deferPanicPass) runPass() {
 			p.needRecolor = true
 		}
 	}
-	if len(sites) != 0 && !unwind.IsNil() {
-		rewriteOwnedPanic(b, init, unwind, slot, sites, out)
+	if !unwind.IsNil() {
+		p.hasAwaitEdges = rewriteOwnedPanic(b, init, unwind, slot, sites, out, p.isAwaitCall)
+		if p.hasAwaitEdges {
+			p.needRecolor = true
+		}
 	} else {
 		for _, site := range sites {
 			rewriteExplicitPanic(b, site, out)
@@ -90,7 +95,7 @@ func (p *deferPanicPass) runPass() {
 //
 // At bad, mine = phi [null, entry], [frame, init]. The same edges carry the
 // values that native unwinding originally received from init.
-func rewriteOwnedPanic(b llvm.Builder, init, unwind llvm.BasicBlock, slot llvm.Value, sites []llvm.Value, out llvm.BasicBlock) {
+func rewriteOwnedPanic(b llvm.Builder, init, unwind llvm.BasicBlock, slot llvm.Value, sites []llvm.Value, out llvm.BasicBlock, isAwaitCall func(llvm.Value) bool) bool {
 	fn := init.Parent()
 	ctx := fn.GlobalParent().Context()
 	ptr := slot.Type()
@@ -99,91 +104,19 @@ func rewriteOwnedPanic(b llvm.Builder, init, unwind llvm.BasicBlock, slot llvm.V
 	// frame itself was allocated before init.
 	b.SetInsertPointBefore(init.LastInstruction())
 	frame := b.CreateLoad(ptr, slot, "defer.frame")
-	inputs := liveOnEdge(init, unwind)
-
-	preds := make(map[llvm.BasicBlock][]llvm.BasicBlock)
 	blocks := fn.BasicBlocks()
-	for _, bb := range blocks {
-		term := bb.LastInstruction()
-		for i := range term.SuccessorsCount() {
-			succ := term.Successor(i)
-			preds[succ] = append(preds[succ], bb)
-		}
-	}
-	// A disconnected component can feed a PHI without ever passing init.
-	reachable := map[llvm.BasicBlock]bool{init: true}
-	work := []llvm.BasicBlock{init}
-	for len(work) > 0 {
-		bb := work[len(work)-1]
-		work = work[:len(work)-1]
-		term := bb.LastInstruction()
-		for i := range term.SuccessorsCount() {
-			succ := term.Successor(i)
-			if !reachable[succ] {
-				reachable[succ] = true
-				work = append(work, succ)
-			}
-		}
-	}
 	check := ctx.InsertBasicBlock(out, "panic.check")
-	from := make([]llvm.BasicBlock, len(sites))
-	for i, site := range sites {
-		from[i] = site.InstructionParent()
+	for _, site := range sites {
 		rewriteExplicitPanic(b, site, check)
 	}
 
-	// init: prev -> L --+
-	// bypass ------> L  +-> check -> unwind: use(prev)
-	// L supplies phi [prev, init], [undef, bypass]. Only the owned edge
-	// uses prev. A definition in check also covers multiple panic sites.
-	carry := func(value, missing llvm.Value) llvm.Value {
-		v := ssaVariable{
-			typ:  value.Type(),
-			defs: map[llvm.BasicBlock][]ssaDefinition{init: {{value: value}}},
-			top:  make(map[llvm.BasicBlock]llvm.Value),
-		}
-		for _, bb := range blocks {
-			if !reachable[bb] {
-				v.top[bb] = missing
-			}
-		}
-		incoming := make([]llvm.Value, len(from))
-		allDefined := true
-		for i, bb := range from {
-			incoming[i] = value
-			if bb != init {
-				incoming[i] = findDefFromTop(b, bb, preds, &v)
-			}
-			if incoming[i] != value {
-				allDefined = false
-			}
-		}
-		if allDefined {
-			return value
-		}
-		b.SetInsertPointAtEnd(check)
-		phi := b.CreatePHI(v.typ, "defer.in")
-		phi.AddIncoming(incoming, from)
-		return phi
-	}
-
-	mine := carry(frame, null)
-	copies := make(map[llvm.Value][]llvm.Value)
-	for _, value := range inputs {
-		if value.IsAInstruction().IsNil() || value.InstructionParent() == fn.EntryBasicBlock() {
-			continue
-		}
-		if carried := carry(value, llvm.Undef(value.Type())); carried != value {
-			copies[value] = []llvm.Value{carried}
-		}
-	}
 	b.SetInsertPointAtEnd(check)
 	getSlot := slot.CalledValue()
 	currentSlot := b.CreateCall(getSlot.GlobalValueType(), getSlot, nil, "defer.slot")
 	currentSlot.SetInstructionCallConv(slot.InstructionCallConv())
 	head := b.CreateLoad(ptr, currentSlot, "defer.head")
-	registered := b.CreateICmp(llvm.IntNE, mine, null, "defer.registered")
-	owns := b.CreateICmp(llvm.IntEQ, head, mine, "defer.owns")
+	registered := b.CreateICmp(llvm.IntNE, frame, null, "defer.registered")
+	owns := b.CreateICmp(llvm.IntEQ, head, frame, "defer.owns")
 	b.CreateCondBr(b.CreateAnd(registered, owns, "defer.active"), unwind, out)
 	for phi := unwind.FirstInstruction(); phi.InstructionOpcode() == llvm.PHI; phi = llvm.NextInstruction(phi) {
 		for i := range phi.IncomingCount() {
@@ -193,7 +126,112 @@ func rewriteOwnedPanic(b llvm.Builder, init, unwind llvm.BasicBlock, slot llvm.V
 			}
 		}
 	}
-	rebuildSSA(fn, copies)
+	// L: call -> {await.panic, next}. Collect before splitting L so the
+	// new exception edges are all present when we repair the uses below.
+	var awaits []llvm.Value
+	if isAwaitCall != nil {
+		for _, bb := range blocks {
+			for inst := bb.FirstInstruction(); !inst.IsNil(); inst = llvm.NextInstruction(inst) {
+				if isAwaitCall(inst) {
+					awaits = append(awaits, inst)
+				}
+			}
+		}
+	}
+	for _, site := range awaits {
+		propagate := ctx.InsertBasicBlock(check, "await.panic")
+		b.SetInsertPointAtEnd(propagate)
+		b.CreateBr(check)
+		next := site.InstructionParent()
+		prefix := splitBeforePark(b, llvm.NextInstruction(site))
+		b.SetInsertPointAtEnd(prefix)
+		b.CreateCondBr(llvm.ConstNull(ctx.Int1Type()), propagate, next)
+	}
+	repairDeferUses(b, init, frame)
+	return len(awaits) != 0
+}
+
+// As in StructurizeCFG::rebuildSSA, only repair uses that lost dominance.
+// A path from entry that skips init proves init does not dominate the use.
+//
+//	entry -> init -> A -> K -> check
+//	  +-----> H ---------^
+//
+// A keeps frame. Both uses in check read K's phi [frame, A], [null, H].
+func repairDeferUses(b llvm.Builder, init llvm.BasicBlock, frame llvm.Value) {
+	fn := init.Parent()
+	entry := fn.EntryBasicBlock()
+	bypass := make(map[llvm.BasicBlock]bool)
+	work := []llvm.BasicBlock{entry}
+	for len(work) > 0 {
+		bb := work[len(work)-1]
+		work = work[:len(work)-1]
+		if bb == init || bypass[bb] {
+			continue
+		}
+		bypass[bb] = true
+		term := bb.LastInstruction()
+		for i := range term.SuccessorsCount() {
+			work = append(work, term.Successor(i))
+		}
+	}
+
+	// Snapshot direct uses before inserting PHIs. In K, phi [v, A], [v, H]
+	// reads v on each incoming edge. Only the H operand needs repair.
+	type operand struct {
+		inst  llvm.Value
+		index int
+		block llvm.BasicBlock
+		v     *ssaVariable
+	}
+	var uses []operand
+	for def := init.FirstInstruction(); !def.IsNil(); def = llvm.NextInstruction(def) {
+		var v *ssaVariable
+		checkForAllUses(def, func(use llvm.Use, _ *bool) bool {
+			user := use.User()
+			bb := user.InstructionParent()
+			if !bypass[bb] {
+				return true
+			}
+			index := 0
+			for user.OperandUse(index) != use {
+				index++
+			}
+			if user.InstructionOpcode() == llvm.PHI {
+				bb = user.IncomingBlock(index)
+				if !bypass[bb] {
+					return true
+				}
+			}
+			if v == nil {
+				missing := llvm.Undef(def.Type())
+				if def == frame {
+					missing = llvm.ConstNull(def.Type())
+				}
+				v = &ssaVariable{
+					typ:  def.Type(),
+					defs: map[llvm.BasicBlock][]ssaDefinition{init: {{value: def}}},
+					top:  map[llvm.BasicBlock]llvm.Value{entry: missing},
+				}
+			}
+			uses = append(uses, operand{user, index, bb, v})
+			return true
+		}, nil)
+	}
+
+	// check <- K <- {A, H}: search back to init and entry even if K has
+	// no direct use. The second use reuses the cached Top(check).
+	preds := make(map[llvm.BasicBlock][]llvm.BasicBlock)
+	for _, bb := range fn.BasicBlocks() {
+		term := bb.LastInstruction()
+		for i := range term.SuccessorsCount() {
+			succ := term.Successor(i)
+			preds[succ] = append(preds[succ], bb)
+		}
+	}
+	for _, use := range uses {
+		use.inst.SetOperand(use.index, findDefFromTop(b, use.block, preds, use.v))
+	}
 }
 
 func explicitPanicSite(bb llvm.BasicBlock, native llvm.Value) llvm.Value {
@@ -208,15 +246,43 @@ func explicitPanicSite(bb llvm.BasicBlock, native llvm.Value) llvm.Value {
 }
 
 // At this point EndRecoverFrame has restored the enclosing defer's scope.
+// If the last defer panicked, defer_unwind bypassed defer_exit, so Rethrow$coro
+// advances g.defer_ to link before this frame returns @panic_marker.
 //
-//	rethrow: top == outer == eligible -> recover.return
+//	rethrow: Rethrow$coro(link)
+//	         top == outer == eligible -> recover.return
 //	         top == inner != eligible -> panic.out
 func rewriteDeferRethrow(b llvm.Builder, call, slot llvm.Value, panicOut llvm.BasicBlock) {
+	native := call.CalledValue().IsAFunction()
+	mod := native.GlobalParent()
+	name := runtimePrefix + "Rethrow$coro"
+	rethrow := mod.NamedFunction(name)
+	if rethrow.IsNil() {
+		rethrow = llvm.AddFunction(mod, name, native.GlobalValueType())
+		rethrow.SetFunctionCallConv(native.FunctionCallConv())
+		for index := range native.ParamsCount() + 1 {
+			for _, attr := range native.GetAttributesAtIndex(index) {
+				rethrow.AddAttributeAtIndex(index, attr)
+			}
+		}
+	}
+	args := make([]llvm.Value, call.ArgOperandsCount())
+	for i := range args {
+		args[i] = call.Operand(i)
+	}
 	term := call.InstructionParent().LastInstruction()
 	recovered := term.Successor(0)
 	ctx := slot.Type().Context()
 	ptr := slot.Type()
 	b.SetInsertPointBefore(call)
+	rethrowCall := b.CreateCall(call.CalledFunctionType(), rethrow, args, "")
+	rethrowCall.SetInstructionCallConv(call.InstructionCallConv())
+	for index := range native.ParamsCount() + 1 {
+		for _, attr := range rethrow.GetAttributesAtIndex(index) {
+			rethrowCall.AddCallSiteAttribute(index, attr)
+		}
+	}
+	rethrowCall.InstructionSetDebugLoc(call.InstructionDebugLoc())
 	// ThreadDeferSlot points into runtime.g. These four consecutive fields
 	// are pointers on every native target:
 	//     slot -> [defer_, panic_, recoverFrame, recoverPanic]

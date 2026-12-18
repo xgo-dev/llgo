@@ -40,10 +40,10 @@ func TestAnalyze(t *testing.T) {
 			needInits := func(inst llvm.Value) bool {
 				return localSites[inst] || inst.Name() == "test.init"
 			}
-			var analysis coloring.Analysis
+			analysis := coloring.Analysis{Graph: g}
 			var functions []coloring.Function
 			for fn := mod.FirstFunction(); !fn.IsNil(); fn = llvm.NextFunction(fn) {
-				functions = append(functions, analysis.Analyze(g.Nodes[fn], needInits))
+				functions = append(functions, analysis.Analyze(g.Nodes[fn], fn, needInits))
 			}
 			var out strings.Builder
 			fmt.Fprintf(&out, "functions = %d\n", len(functions))

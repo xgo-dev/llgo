@@ -193,14 +193,15 @@ func TestConditionalDeferIR(t *testing.T) {
 
 func TestDeferContinuationDispatch(t *testing.T) {
 	tests := []struct {
-		name        string
-		target      *ssa.Target
-		switchWidth string
-		wasm        bool
+		name           string
+		target         *ssa.Target
+		switchWidth    string
+		selectorSwitch bool
 	}{
 		{name: "linux-amd64", target: &ssa.Target{GOOS: "linux", GOARCH: "amd64"}, switchWidth: "i64"},
 		{name: "darwin-arm64", target: &ssa.Target{GOOS: "darwin", GOARCH: "arm64"}, switchWidth: "i64"},
-		{name: "wasip1-wasm", target: &ssa.Target{GOOS: "wasip1", GOARCH: "wasm"}, switchWidth: "i32", wasm: true},
+		{name: "wasip1-wasm", target: &ssa.Target{GOOS: "wasip1", GOARCH: "wasm"}, switchWidth: "i32", selectorSwitch: true},
+		{name: "linux-amd64-coro", target: &ssa.Target{GOOS: "linux", GOARCH: "amd64", CoroDeferBlocks: true}, switchWidth: "i64", selectorSwitch: true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -228,15 +229,15 @@ func TestDeferContinuationDispatch(t *testing.T) {
 			b.EndBuild()
 
 			ir := pkg.Module().String()
-			if tt.wasm {
+			if tt.selectorSwitch {
 				if strings.Contains(ir, "blockaddress") || strings.Contains(ir, "indirectbr") {
-					t.Fatalf("wasm defer continuations must not expose block addresses:\n%s", ir)
+					t.Fatalf("selector-switch defer continuations must not expose block addresses:\n%s", ir)
 				}
 				if got := strings.Count(ir, "switch "+tt.switchWidth); got != 2 {
-					t.Fatalf("got %d %s switches, want wasm RunDefers and Rethrow dispatch:\n%s", got, tt.switchWidth, ir)
+					t.Fatalf("got %d %s switches, want selector RunDefers and Rethrow dispatch:\n%s", got, tt.switchWidth, ir)
 				}
 				if got := strings.Count(ir, "unreachable"); got < 2 {
-					t.Fatalf("got %d unreachable defaults, want one per wasm defer dispatch:\n%s", got, ir)
+					t.Fatalf("got %d unreachable defaults, want one per selector defer dispatch:\n%s", got, ir)
 				}
 			} else {
 				if !strings.Contains(ir, "blockaddress") {

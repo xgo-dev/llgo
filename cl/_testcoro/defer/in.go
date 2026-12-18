@@ -20,14 +20,18 @@ func conditional(ok bool) {
 // CHECK: call void @"{{.*}}.Rethrow"(
 // CHECK: __llgo_defer_init:
 // CHECK: [[SLOT:%[0-9]+]] = call ptr @"{{.*}}.ThreadDeferSlot"()
-// CHECK: store ptr blockaddress(@foo.conditional, %[[RUN]])
+// CHECK: store ptr null,
 // CHECK: [[JMP:%[0-9]+]] = call i32 @"{{.*}}.Sigsetjmp"(
 // CHECK-NEXT: [[NORMAL:%[0-9]+]] = icmp eq i32 [[JMP]], 0
 // CHECK-NEXT: br i1 [[NORMAL]], label %{{_llgo_[0-9]+}}, label %__llgo_defer_unwind
 // CHECK: __llgo_defer_unwind:
-// CHECK-NEXT: store ptr blockaddress(@foo.conditional, %__llgo_defer_unwind.rethrow), ptr [[RUND:%[0-9]+]]
+// CHECK-NEXT: store ptr null, ptr [[RUND:%[0-9]+]]
 // CHECK-NEXT: [[RETH:%[0-9]+]] = load ptr,
-// CHECK-NEXT: indirectbr ptr [[RETH]], [label %__llgo_defer_unwind.rethrow, label %[[RUN]]]
+// CHECK-NEXT: [[RETH_SEL:%[0-9]+]] = ptrtoint ptr [[RETH]] to i64
+// CHECK-NEXT: switch i64 [[RETH_SEL]], label %{{_llgo_[0-9]+}} [
+// CHECK-NEXT:   i64 1, label %__llgo_defer_unwind.rethrow
+// CHECK-NEXT:   i64 0, label %[[RUN]]
+// CHECK-NEXT: ]
 // CHECK: __llgo_defer_setup.0:
 // CHECK-NEXT: [[BITS:%[0-9]+]] = load i64, ptr [[FLAGS:%[0-9]+]]
 // CHECK-NEXT: [[SET:%[0-9]+]] = or i64 [[BITS]], 1
@@ -41,7 +45,8 @@ func conditional(ok bool) {
 // CHECK: [[PREV:%[0-9]+]] = extractvalue %"{{.*}}.Defer" {{%[0-9]+}}, 2
 // CHECK-NEXT: store ptr [[PREV]], ptr [[SLOT]]
 // CHECK-NEXT: [[CONT:%[0-9]+]] = load ptr, ptr [[RUND]]
-// CHECK-NEXT: indirectbr ptr [[CONT]],
+// CHECK-NEXT: [[CONT_SEL:%[0-9]+]] = ptrtoint ptr [[CONT]] to i64
+// CHECK-NEXT: switch i64 [[CONT_SEL]],
 
 func loop(n int) {
 	for i := 0; i < n; i++ {
@@ -55,7 +60,7 @@ func loop(n int) {
 // CHECK: __llgo_defer_init:
 // CHECK: call i32 @"{{.*}}.Sigsetjmp"(
 // CHECK: __llgo_defer_unwind:
-// CHECK: indirectbr ptr
+// CHECK: switch i64
 // CHECK: __llgo_defer_setup.0:
 // CHECK-NEXT: [[OLD:%[0-9]+]] = load ptr, ptr [[HEAD:%[0-9]+]]
 // CHECK-NEXT: [[NODE:%[0-9]+]] = call ptr @"{{.*}}.AllocU"(i64 24)
@@ -73,7 +78,7 @@ func loop(n int) {
 // CHECK-NEXT: call void @"{{.*}}.FreeDeferNode"(ptr [[ITEM]])
 // CHECK: call void @foo.save(i64 [[ARG]])
 // CHECK: __llgo_defer_exit:
-// CHECK: indirectbr ptr
+// CHECK: switch i64
 
 func seq(yield func(int) bool) { yield(1) }
 func ranged() {
@@ -90,7 +95,7 @@ func ranged() {
 // CHECK: __llgo_defer_unwind.rethrow:
 // CHECK: call void @"{{.*}}.Rethrow"(
 // CHECK: __llgo_defer_unwind:
-// CHECK: indirectbr ptr
+// CHECK: switch i64
 // CHECK: __llgo_defer_init:
 // CHECK: call i32 @"{{.*}}.Sigsetjmp"(
 // CHECK: br i1 {{%[0-9]+}}, label %[[RANGE_POP:__llgo_defer[0-9]+\.run\.0]], label %__llgo_defer{{[0-9]+}}.run.0
@@ -98,7 +103,7 @@ func ranged() {
 // CHECK: call void @"{{.*}}.FreeDeferNode"(
 // CHECK: call void @foo.save(i64
 // CHECK: __llgo_defer_exit:
-// CHECK: indirectbr ptr
+// CHECK: switch i64
 // CHECK-LABEL: define i1 @"foo.ranged$1"(
 // CHECK: __llgo_defer_setup.0:
 // CHECK-NEXT: [[PREVIOUS:%[0-9]+]] = load ptr, ptr [[OWNER_HEAD:%[0-9]+]]
@@ -130,7 +135,7 @@ func separated(n int) {
 // CHECK: __llgo_defer_init:
 // CHECK: call i32 @"{{.*}}.Sigsetjmp"(
 // CHECK: __llgo_defer_unwind:
-// CHECK: indirectbr ptr
+// CHECK: switch i64
 // CHECK: __llgo_defer_setup.0:
 // CHECK: store i64 0,
 // CHECK: __llgo_defer_setup.1:
@@ -158,7 +163,7 @@ func separated(n int) {
 // CHECK-NOT: {{^[^ ;].*:}}
 // CHECK: call void @foo.later(i64
 // CHECK: __llgo_defer_exit:
-// CHECK: indirectbr ptr
+// CHECK: switch i64
 
 func withEarlyReturn(skip bool) (int, int) {
 	if skip {
@@ -180,7 +185,7 @@ func withEarlyReturn(skip bool) (int, int) {
 // CHECK: __llgo_defer_unwind.rethrow:
 // CHECK: call void @"{{.*}}.Rethrow"(
 // CHECK: __llgo_defer_unwind:
-// CHECK: indirectbr ptr
+// CHECK: switch i64
 // CHECK: __llgo_defer_init:
 // CHECK: call i32 @"{{.*}}.Sigsetjmp"(
 // CHECK: __llgo_defer_setup.0:
@@ -192,7 +197,7 @@ func withEarlyReturn(skip bool) (int, int) {
 // CHECK: [[SAVE]]:
 // CHECK: call void @foo.save(i64
 // CHECK: __llgo_defer_exit:
-// CHECK: indirectbr ptr
+// CHECK: switch i64
 // SITES-LABEL: define {{.*}} @foo.withEarlyReturn(
 // SITES: __llgo_defer_setup.0:
 // SITES-NOT: call {{.*}} @foo.{{(value|work)}}(

@@ -18,19 +18,29 @@ func TestPark(t *testing.T) {
 }
 
 func TestFastDeferPanic(t *testing.T) {
-	conf := build.NewDefaultConf(build.ModeBuild)
-	conf.Tags = "coro"
-	conf.OptLevel = optlevel.O0
-	conf.OutFile = filepath.Join(t.TempDir(), "fast-defer-panic")
-	if _, err := build.Do([]string{"./testdata/littest/go/fast-defer-panic"}, conf); err != nil {
-		t.Fatal(err)
-	}
-	out, err := exec.CommandContext(t.Context(), conf.OutFile).CombinedOutput()
-	if err != nil {
-		t.Fatalf("run fast-defer-panic: %v\n%s", err, out)
-	}
-	if got := strings.TrimSpace(string(out)); got != "1 73 false" {
-		t.Fatalf("deferred calls, recovered value, continued after call: got %q, want %q", got, "1 73 false")
+	for _, tc := range []struct {
+		name string
+		opt  optlevel.Level
+	}{
+		{"O0", optlevel.O0},
+		{"O2", optlevel.O2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			conf := build.NewDefaultConf(build.ModeBuild)
+			conf.Tags = "coro"
+			conf.OptLevel = tc.opt
+			conf.OutFile = filepath.Join(t.TempDir(), "fast-defer-panic")
+			if _, err := build.Do([]string{"./testdata/littest/go/fast-defer-panic"}, conf); err != nil {
+				t.Fatal(err)
+			}
+			out, err := exec.CommandContext(t.Context(), conf.OutFile).CombinedOutput()
+			if err != nil {
+				t.Fatalf("run fast-defer-panic: %v\n%s", err, out)
+			}
+			if got := strings.TrimSpace(string(out)); got != "1 73 false" {
+				t.Fatalf("deferred calls, recovered value, continued after call: got %q, want %q", got, "1 73 false")
+			}
+		})
 	}
 }
 

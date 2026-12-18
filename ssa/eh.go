@@ -522,7 +522,7 @@ func (b Builder) initDeferState(procBlk, rethrowBlk BasicBlock) (*aDefer, Expr, 
 	rethPtr := b.FieldAddr(deferData, deferRethrow)
 	rundPtr := b.FieldAddr(deferData, deferRunDefers)
 	argsPtr := b.FieldAddr(deferData, deferArgs)
-	if prog.target.GOARCH == "wasm" {
+	if prog.target.GOARCH == "wasm" || prog.target.CoroDeferBlocks {
 		b.storeDeferTarget(rundPtr, deferTarget{index: 0, block: rethrowBlk})
 	}
 	// Initialize the args list so later guards (e.g. DeferAlways/DeferInLoop)
@@ -967,7 +967,7 @@ func (b Builder) storeDeferTarget(ptr Expr, target deferTarget) {
 }
 
 func (b Builder) deferTargetValue(target deferTarget) Expr {
-	if b.Prog.target.GOARCH == "wasm" {
+	if b.Prog.target.GOARCH == "wasm" || b.Prog.target.CoroDeferBlocks {
 		return b.PtrCast(b.Prog.VoidPtr(), b.Prog.Val(uintptr(target.index)))
 	}
 	return target.block.Addr()
@@ -975,7 +975,7 @@ func (b Builder) deferTargetValue(target deferTarget) Expr {
 
 func (b Builder) jumpDeferTarget(ptr Expr, targets []deferTarget) {
 	loaded := b.Load(ptr)
-	if b.Prog.target.GOARCH != "wasm" {
+	if b.Prog.target.GOARCH != "wasm" && !b.Prog.target.CoroDeferBlocks {
 		blocks := make([]BasicBlock, len(targets))
 		for i, target := range targets {
 			blocks[i] = target.block

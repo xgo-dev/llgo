@@ -70,7 +70,7 @@ func main() {
 // CHECK: [[SLOT:%[^ ]+]] = call ptr @"github.com/xgo-dev/llgo/runtime/internal/runtime.ThreadDeferSlot"()
 // CHECK: [[FRAME:%[^ ]+]] = call ptr @"github.com/xgo-dev/llgo/runtime/internal/runtime.AllocU"(i64 48)
 // CHECK: __llgo_defer_init:
-// CHECK: store ptr blockaddress(@main.lazy,
+// CHECK: store ptr null,
 // CHECK-NEXT: store ptr [[FRAME_IN:%[^,]+]], ptr [[SLOT_IN:%[^,]+]],
 // CHECK: %defer.frame = load ptr, ptr [[SLOT_IN]],
 // CHECK: call void @main.cleanup(
@@ -109,6 +109,7 @@ func main() {
 // LOCAL: [[RESULT:%[^ ]+]] = load volatile i32
 // LOCAL-NEXT: ret i32 [[RESULT]]
 // LOCAL: __llgo_defer_unwind.rethrow:
+// LOCAL: call void @"{{.*}}.Rethrow$coro"(
 // LOCAL: %panic.top = load ptr, ptr %g.panic.addr
 // LOCAL-NEXT: %panic.eligible = load ptr, ptr %g.recoverPanic.addr
 // LOCAL-NEXT: %panic.active = icmp ne ptr %panic.top, null
@@ -137,15 +138,14 @@ func main() {
 // LEAF-NEXT: br label %panic.out
 // LAZY-LABEL: define void @main.lazy(
 // LAZY: [[OWNER:%[^ ]+]] = phi ptr [ null, {{%[^ ]+}} ], [ %defer.frame,
-// LAZY-NEXT: call void @"{{.*}}.Panic$coro"(
+// LAZY: call void @"{{.*}}.Panic$coro"(
 // LAZY-NEXT: br label %panic.check
 // LAZY: %defer.frame = load ptr
 // LAZY: call void @main.cleanup(
 // LAZY: panic.check:
-// LAZY: [[MINE:%[^ ]+]] = phi ptr [ [[OWNER]],
 // LAZY: %defer.slot = call ptr @"{{.*}}.ThreadDeferSlot"()
 // LAZY-NEXT: %defer.head = load ptr
-// LAZY-NEXT: %defer.registered = icmp ne ptr [[MINE]], null
-// LAZY-NEXT: %defer.owns = icmp eq ptr %defer.head, [[MINE]]
+// LAZY-NEXT: %defer.registered = icmp ne ptr [[OWNER]], null
+// LAZY-NEXT: %defer.owns = icmp eq ptr %defer.head, [[OWNER]]
 // LAZY-NEXT: %defer.active = and i1 %defer.registered, %defer.owns
 // LAZY-NEXT: br i1 %defer.active, label %__llgo_defer_unwind, label %panic.out
