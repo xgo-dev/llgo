@@ -231,6 +231,26 @@ static unsigned char llgo_v611_ctrl_cfg[192] = {
         return err;
     }
 
+    /* esp_bluedroid_enable is queued to the BTC task and returns before
+     * the host stacks finish enabling; a profile init racing that window
+     * sends its first HCI command into a transport whose buffer pools do
+     * not exist yet (btdm_hci_trans_buf_alloc NULL, command dropped) and
+     * SPP bring-up dies on hci_driver_vhci_host_tx's assert. Wait for the
+     * host status to settle on BLUEDROID_ENABLED before declaring the
+     * stack acquired (5 s bound; the enable itself has completed its own
+     * error paths above). */
+    extern void ets_delay_us(unsigned);
+    for (int i = 0; i < 500; i++) {
+        if (esp_bluedroid_get_status() == ESP_BLUEDROID_STATUS_ENABLED) {
+            break;
+        }
+        ets_delay_us(10000);
+    }
+    /* The status flips one BTC-task beat before the HCI transport buffer
+     * pools settle (observed: a profile init issued immediately after the
+     * flip still hit btdm_hci_trans_buf_alloc NULL); give the pools a
+     * bounded settle window. */
+    ets_delay_us(2000000);
     llgo_bt_stage_probe(7); /* bluedroid_enable done */
     s_bd_refcount = 1;
     bd_unlock();
