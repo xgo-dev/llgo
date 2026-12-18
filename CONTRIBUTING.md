@@ -165,6 +165,9 @@ sudo install -m 0644 "$llvm_key" /usr/share/keyrings/llvm-snapshot.asc
 echo "deb [signed-by=/usr/share/keyrings/llvm-snapshot.asc] https://apt.llvm.org/$(lsb_release -cs)/ llvm-toolchain-$(lsb_release -cs)-23 main" | sudo tee /etc/apt/sources.list.d/llvm.list
 sudo apt-get update
 sudo apt-get install -y llvm-23-dev clang-23 libclang-23-dev lld-23 lldb-23 libunwind-23-dev libc++-23-dev pkg-config libgc-dev libssl-dev zlib1g-dev libffi-dev libcjson-dev libsqlite3-dev libuv1-dev
+if [ "$(dpkg --print-architecture)" = amd64 ]; then
+    sudo apt-get install -y libclang-rt-23-dev # LLVM instrumentation PGO runtime
+fi
 sudo apt-get install -y python3-dev # optional
 ./install.sh
 
@@ -174,6 +177,7 @@ sudo apt-get install -y python3-dev # optional
 
 ```sh
 apk add go llvm23-dev clang23-dev lld23 lldb pkgconf gc-dev libunwind-dev openssl-dev zlib-dev libffi-dev cjson-dev sqlite-dev libuv-dev
+if [ "$(apk --print-arch)" = x86_64 ]; then apk add clang23-rtlib; fi # LLVM instrumentation PGO runtime
 apk add python3-dev # optional
 apk add g++ # build only
 export LLVM_CONFIG=/usr/lib/llvm23/bin/llvm-config
@@ -191,6 +195,7 @@ Fedora 45 provides LLVM 23.
 sudo dnf install -y llvm-devel clang-devel lld lldb libcxx-devel llvm-libunwind-devel \
   pkgconf-pkg-config gc-devel openssl-devel libffi-devel libuv-devel \
   cjson-devel sqlite-devel zlib-ng-compat-devel
+if [ "$(uname -m)" = x86_64 ]; then sudo dnf install -y compiler-rt; fi # LLVM instrumentation PGO runtime
 llvm-config --version # must report 23.x
 ./install.sh
 ```

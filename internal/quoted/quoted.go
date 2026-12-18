@@ -20,6 +20,34 @@ func isSpaceByte(c byte) bool {
 // unescaped and quotes appearing after the beginning of a field are literal.
 func Split(s string) ([]string, error) {
 	var fields []string
+	err := scan(s, func(raw, field string) {
+		fields = append(fields, field)
+	})
+	if err != nil {
+		return nil, err
+	}
+	return fields, nil
+}
+
+// Filter removes fields rejected by keep, preserving the original quoting of
+// each retained field. It returns s unchanged when every field is retained.
+func Filter(s string, keep func(string) bool) (string, error) {
+	var fields []string
+	var removed bool
+	err := scan(s, func(raw, field string) {
+		if keep(field) {
+			fields = append(fields, raw)
+		} else {
+			removed = true
+		}
+	})
+	if err != nil || !removed {
+		return s, err
+	}
+	return strings.Join(fields, " "), nil
+}
+
+func scan(s string, yield func(raw, field string)) error {
 	for len(s) > 0 {
 		for len(s) > 0 && isSpaceByte(s[0]) {
 			s = s[1:]
@@ -29,26 +57,22 @@ func Split(s string) ([]string, error) {
 		}
 		if s[0] == '\'' || s[0] == '"' {
 			quote := s[0]
-			s = s[1:]
-			i := 0
-			for i < len(s) && s[i] != quote {
-				i++
+			end := strings.IndexByte(s[1:], quote)
+			if end < 0 {
+				return fmt.Errorf("unterminated %c string", quote)
 			}
-			if i >= len(s) {
-				return nil, fmt.Errorf("unterminated %c string", quote)
-			}
-			fields = append(fields, s[:i])
-			s = s[i+1:]
+			yield(s[:end+2], s[1:end+1])
+			s = s[end+2:]
 			continue
 		}
 		i := 0
 		for i < len(s) && !isSpaceByte(s[i]) {
 			i++
 		}
-		fields = append(fields, s[:i])
+		yield(s[:i], s[:i])
 		s = s[i:]
 	}
-	return fields, nil
+	return nil
 }
 
 // SplitShell splits an argument list with shell-style quoting and escaping.

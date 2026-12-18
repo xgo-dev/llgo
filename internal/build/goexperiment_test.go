@@ -22,7 +22,7 @@ func experimentCommands(t *testing.T, experiment string) commandEnv {
 
 func mustResolveSourceGo(t *testing.T, commands commandEnv, override string) sourceGoConfig {
 	t.Helper()
-	cfg, err := resolveSourceGoConfig(commands, override)
+	cfg, err := resolveSourceGoConfig(commands, override, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -68,7 +68,7 @@ func TestResolveGOEXPERIMENT(t *testing.T) {
 }
 
 func TestGOEXPERIMENTRejectsUnknown(t *testing.T) {
-	_, err := resolveSourceGoConfig(experimentCommands(t, "llgo_unknown_experiment"), "")
+	_, err := resolveSourceGoConfig(experimentCommands(t, "llgo_unknown_experiment"), "", false)
 	if err == nil || !strings.Contains(err.Error(), "unknown GOEXPERIMENT") {
 		t.Fatalf("unexpected invalid-experiment result: %v", err)
 	}
@@ -259,7 +259,7 @@ func TestResolveSourceGoUsesInvocationDir(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(commands.dir, "go.mod"), []byte("module example.org/future\n\ngo 1.999\n"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := resolveSourceGoConfig(commands, ""); err == nil || !strings.Contains(err.Error(), "go1.999") {
+	if _, err := resolveSourceGoConfig(commands, "", false); err == nil || !strings.Contains(err.Error(), "go1.999") {
 		t.Fatalf("source configuration did not use invocation module: %v", err)
 	}
 }
@@ -292,7 +292,7 @@ func TestSourceGoToolTagsInheritBuildEnvironment(t *testing.T) {
 				// settings must report that conflict instead of hiding it.
 				commands.environ = withEnv(commands.environ, "GOWORK="+filepath.Join(commands.dir, "go.work"), "GOFLAGS=-mod=mod")
 			}
-			cfg, err := resolveSourceGoConfig(commands, "", flags...)
+			cfg, err := resolveSourceGoConfig(commands, "", false, flags...)
 			if mode == "module-on" {
 				if err == nil || !strings.Contains(err.Error(), "1.999") {
 					t.Fatalf("module minimum was ignored: %v", err)
@@ -524,7 +524,7 @@ func TestSourceGoConfigErrors(t *testing.T) {
 			commands := experimentCommands(t, "")
 			commands.environ = withEnv(commands.environ, "LLGO_TEST_GO_CONFIG_HELPER="+tc.mode,
 				"LLGO_TEST_SOURCE_GOROOT="+filepath.Dir(bin))
-			_, err := resolveSourceGoConfig(commands, "")
+			_, err := resolveSourceGoConfig(commands, "", false)
 			if err == nil || !strings.Contains(err.Error(), tc.want) {
 				t.Fatalf("resolveSourceGoConfig() error = %v, want %q", err, tc.want)
 			}
@@ -539,7 +539,7 @@ func TestSourceGoConfigErrors(t *testing.T) {
 	t.Run("start-failure", func(t *testing.T) {
 		commands := experimentCommands(t, "")
 		commands.dir = filepath.Join(commands.dir, "missing")
-		_, err := resolveSourceGoConfig(commands, "")
+		_, err := resolveSourceGoConfig(commands, "", false)
 		if err == nil || !strings.Contains(err.Error(), "resolve Go source configuration:") || !errors.Is(err, os.ErrNotExist) {
 			t.Fatalf("expected source configuration error preserving missing-directory cause, got %v", err)
 		}

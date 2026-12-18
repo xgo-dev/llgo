@@ -138,6 +138,7 @@ func (o *ltoFlag) Set(v string) error {
 var PGO string
 var LTO ltoFlag
 var LTOPluginPath string
+var llvmPGO string
 
 func AddLTOFlag(fs *flag.FlagSet) {
 	LTO = ltoFlag{Mode: lto.Off}
@@ -224,6 +225,14 @@ func AddBuildFlags(fs *flag.FlagSet) {
 	}
 	AddOptLevelFlags(fs)
 	AddLTOFlag(fs)
+	llvmPGO = ""
+	fs.Func("llvmpgo", "LLVM IR profile-guided optimization: off, generate, or indexed profile path", func(value string) error {
+		if value == "" {
+			return fmt.Errorf("-llvmpgo requires off, generate, or an indexed profile path")
+		}
+		llvmPGO = value
+		return nil
+	})
 	fs.StringVar(&LTOPluginPath, "lto-pass-plugin", "", "Load an LLVM LTO pass plugin during full LTO (ELF lld or Mach-O ld64.lld)")
 	AddGlobalDCEFlag(fs)
 	addPCLNFlag(fs)
@@ -429,6 +438,9 @@ func UpdateConfig(conf *build.Config) error {
 	}
 	if LTO.Specified {
 		conf.LTO = LTO.Mode
+	}
+	if llvmPGO != "" {
+		conf.LLVMPGO = llvmPGO
 	}
 	if WasmStrip != "" {
 		conf.WasmStrip = build.WasmStripMode(WasmStrip)

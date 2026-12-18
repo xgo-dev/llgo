@@ -39,6 +39,7 @@ type depEntry struct {
 
 // manifestMetadata stores metadata produced during build but not part of the fingerprint.
 type manifestMetadata struct {
+	PGOMatched int      `yaml:"pgo_matched,omitempty"`
 	LinkArgs   []string `yaml:"link_args,omitempty"`
 	NeedRt     bool     `yaml:"need_rt,omitempty"`
 	NeedPyInit bool     `yaml:"need_py_init,omitempty"`
@@ -123,6 +124,8 @@ func (s *envSection) empty() bool {
 type commonSection struct {
 	DispatchInlineBudget bool   `yaml:"DISPATCH_INLINE_BUDGET,omitempty"`
 	PGOProfileHash       string `yaml:"PGO_PROFILE_HASH,omitempty"`
+	PGOClangRoot         string `yaml:"LLVM_PGO_CLANG_ROOT,omitempty"`
+	LLVMPGO              string `yaml:"LLVM_PGO,omitempty"`
 
 	EscapeAnalysisVersion int `yaml:"GO_ESCAPE_VERSION,omitempty"`
 
@@ -170,7 +173,7 @@ type commonSection struct {
 }
 
 func (s *commonSection) empty() bool {
-	return !s.DispatchInlineBudget && s.PGOProfileHash == "" && s.EscapeAnalysisVersion == 0 && len(s.BuildTags) == 0 && s.Target == "" && s.TargetABI == "" && s.WasmProfile == "" && s.WasmProvider == "" &&
+	return s.PGOClangRoot == "" && s.LLVMPGO == "" && !s.DispatchInlineBudget && s.PGOProfileHash == "" && s.EscapeAnalysisVersion == 0 && len(s.BuildTags) == 0 && s.Target == "" && s.TargetABI == "" && s.WasmProfile == "" && s.WasmProvider == "" &&
 		!s.WasmReflectBridges && !s.WasmFuncInfoEntries && !s.WasmRuntimeFree && s.PlatformABI == "" && s.ObjectFormat == "" && s.DriverFlavor == "" && s.LinkerFlavor == "" &&
 		s.TargetTriple == "" && s.CRTFlavor == "" && s.CXXRuntime == "" &&
 		s.SDKVersion == "" && s.CRTVersion == "" && s.ToolsetVersion == "" &&
@@ -183,6 +186,7 @@ func (s *commonSection) empty() bool {
 }
 
 type packageSection struct {
+	CgoProfileMacro       string            `yaml:"cgo_profile_macro,omitempty"`
 	GoVersion             string            `yaml:"go_language_version,omitempty"`
 	FrontendInputs        string            `yaml:"frontend_inputs,omitempty"`
 	DeadInits             []string          `yaml:"unused_global_inits,omitempty"`
@@ -210,7 +214,7 @@ type packageSection struct {
 }
 
 func (s *packageSection) empty() bool {
-	return s.GoVersion == "" && s.FrontendInputs == "" && len(s.DeadInits) == 0 && len(s.InitializerGuards) == 0 && !s.EmscriptenRuntimeFree && !s.GeneratedValueFormat && !s.SpecializeValueFormat && s.StdoutWriter == "" && !s.BinaryCodecAccessor && !s.SpecializeBinary && len(s.CodecInitDrops) == 0 && !s.SpecializeJSON && s.PkgPath == "" && s.PkgID == "" && len(s.GoFiles) == 0 && len(s.AltGoFiles) == 0 &&
+	return s.CgoProfileMacro == "" && s.GoVersion == "" && s.FrontendInputs == "" && len(s.DeadInits) == 0 && len(s.InitializerGuards) == 0 && !s.EmscriptenRuntimeFree && !s.GeneratedValueFormat && !s.SpecializeValueFormat && s.StdoutWriter == "" && !s.BinaryCodecAccessor && !s.SpecializeBinary && len(s.CodecInitDrops) == 0 && !s.SpecializeJSON && s.PkgPath == "" && s.PkgID == "" && len(s.GoFiles) == 0 && len(s.AltGoFiles) == 0 &&
 		len(s.EmbedFiles) == 0 && len(s.AltEmbedFiles) == 0 &&
 		len(s.OtherFiles) == 0 && len(s.Plan9AsmFiles) == 0 && len(s.LLGoFiles) == 0 && len(s.CgoEnvFlags) == 0 && len(s.RewriteVars) == 0 && s.PthreadStackSize == 0
 }
@@ -380,7 +384,7 @@ func digestLLGoFileInputs(ctx *context, inputs []llgoFileInput, overlay map[stri
 	}
 	digests := make([]llgoFileDigest, 0, len(inputs))
 	for _, input := range inputs {
-		compilerArgs := llgoFileCompilerArgs(ctx, input.compilerArgs, input.path)
+		compilerArgs := llgoFileCompilerArgs(ctx, input.compilerArgs, input.path, "")
 		cacheKey := llgoFileHashKey{
 			path:         input.path,
 			compilerArgs: strings.Join(compilerArgs, "\x00"),

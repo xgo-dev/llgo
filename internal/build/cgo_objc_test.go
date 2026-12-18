@@ -29,7 +29,7 @@ func TestLLGoFileCompilerLanguage(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			before := slices.Clone(tc.args)
-			got := llgoFileCompilerArgs(ctx, tc.args, tc.file)
+			got := llgoFileCompilerArgs(ctx, tc.args, tc.file, "")
 			want := append(slices.Clone(tc.want), debugInfoCompilerArgs(ctx.buildConf, &ctx.crossCompile)...)
 			if !slices.Equal(got, want) {
 				t.Fatalf("compiler arguments = %q, want %q", got, want)

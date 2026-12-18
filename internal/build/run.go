@@ -167,6 +167,9 @@ func runnerPhase(mode Mode) string {
 }
 
 func runNativeTest(commands commandEnv, program testProgram, conf *Config, stdout, stderr io.Writer) error {
+	if conf.llvmProfile != nil && conf.llvmProfile.testOutput != "" {
+		commands.environ = withEnv(commands.environ, "LLVM_PROFILE_FILE="+conf.llvmProfile.testOutput)
+	}
 	if conf.TestJSON {
 		copyConf := *conf
 		copyConf.RunArgs = testJSONArgs(conf.RunArgs)
@@ -391,7 +394,7 @@ func runNative(ctx *context, app, pkgDir, pkgName string, conf *Config, mode Mod
 		}
 		return runRunnerCommand(ctx.commands, app, args, details, os.Stdout, os.Stderr)
 	case ModeCmpTest:
-		cmpTest(ctx.commands, pkgDir, pkgName, app, conf.GenExpect, conf.RunArgs)
+		cmpTest(ctx.commands, pkgDir, pkgName, app, conf)
 	}
 	return nil
 }
@@ -422,7 +425,7 @@ func runInEmulator(commands commandEnv, emulator, profile string, envMap map[str
 	case ModeRun, ModeTest:
 		return runEmuCmd(commands, envMap, emulator, conf.RunArgs, verbose, conf.PrintCommands, details)
 	case ModeCmpTest:
-		cmpTest(commands, pkgDir, pkgName, envMap["out"], conf.GenExpect, conf.RunArgs)
+		cmpTest(commands, pkgDir, pkgName, envMap["out"], conf)
 		return nil
 	}
 	return nil

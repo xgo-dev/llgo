@@ -71,7 +71,7 @@ func TestTailAllocationGo(t *testing.T) {
 	defer pkg.Prog.Dispose()
 	mod := pkg.Module()
 	ctx := &context{prog: pkg.Prog, buildConf: conf, passOpt: true}
-	if err := optimizeLLVMModule(ctx, pkg.Path(), mod); err != nil {
+	if _, err := optimizeLLVMModule(ctx, pkg.Path(), mod); err != nil {
 		t.Fatal(err)
 	}
 	if err := llvm.VerifyModule(mod, llvm.ReturnStatusAction); err != nil {

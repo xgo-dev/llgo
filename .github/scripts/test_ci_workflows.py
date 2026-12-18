@@ -121,19 +121,31 @@ class WorkflowContractTests(unittest.TestCase):
         toolchain = config['archives'][0]['files'][-1]
         self.assertEqual(toolchain['src'], '.release-toolchains/{{.Os}}/{{.Arch}}')
         self.assertEqual(toolchain['dst'], 'crosscompile/clang')
-        package = config['nfpms'][0]
-        self.assertEqual(package['ids'], ['llgo-linux-amd64-system', 'llgo-linux-arm64-system'])
-        self.assertFalse(set(package['ids']) & set(config['archives'][0]['ids']))
+        packages = {p['id']: p for p in config['nfpms']}
+        self.assertEqual(set(packages), set(config['dockers_v2'][0]['ids']))
+        for arch in ('amd64', 'arm64'):
+            package = packages[f'llgo-{arch}']
+            self.assertEqual(package['ids'], [f'llgo-linux-{arch}-system'])
+            self.assertFalse(set(package['ids']) & set(config['archives'][0]['ids']))
+        package = packages['llgo-amd64']
+        self.assertEqual(package['contents'], packages['llgo-arm64']['contents'])
         embedded = next(item for item in package['contents'] if item['dst'] == '/usr/lib/llgo/crosscompile')
         self.assertEqual(embedded['src'], '.release-toolchains/payloads/linux/{{.Arch}}/')
         self.assertEqual(embedded['type'], 'tree')
         license_file = 'LICENSES/XGo-LLVM-Apache-2.0-WITH-LLVM-exception.txt'
         license = next(item for item in package['contents'] if item['dst'] == '/usr/lib/llgo/' + license_file)
         self.assertEqual(license['src'], license_file)
-        for dependency in ('libllvm23 (>= 1:23.1)', 'llvm-23', 'clang-23', 'lld-23'):
+        for dependency in ('libllvm23 (>= 1:23.1)', 'llvm-23', 'clang-23', 'libclang-rt-23-dev', 'lld-23'):
             self.assertIn(dependency, package['overrides']['deb']['dependencies'])
-        for dependency in ('llvm-libs >= 23.1', 'llvm < 24', 'clang < 24', 'lld < 24'):
+        for dependency in ('llvm-libs >= 23.1', 'llvm < 24', 'clang < 24',
+                           'compiler-rt >= 23.1', 'compiler-rt < 24', 'lld < 24'):
             self.assertIn(dependency, package['overrides']['rpm']['dependencies'])
+        for fmt, profile_deps in (('deb', {'libclang-rt-23-dev'}),
+                                  ('rpm', {'compiler-rt >= 23.1', 'compiler-rt < 24'})):
+            amd64 = set(package['overrides'][fmt]['dependencies'])
+            arm64 = set(packages['llgo-arm64']['overrides'][fmt]['dependencies'])
+            self.assertEqual(amd64 - arm64, profile_deps)
+            self.assertTrue(arm64 <= amd64)
         for build in config['builds']:
             if build['id'].startswith('llgo-linux-'):
                 self.assertIn('-X github.com/xgo-dev/llgo/xtool/env/llvm.ldLLVMConfigBin=/usr/bin/llvm-config-23', build['ldflags'])
