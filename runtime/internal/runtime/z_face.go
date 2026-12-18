@@ -304,7 +304,7 @@ func newItabSlow(inter *InterfaceType, typ *Type) *Itab {
 				}
 				cand := &mthds[entry-1]
 				if cand.Name_ == imName && cand.Mtyp_ == m.Typ_ {
-					fn = cand.Ifn_
+					fn = itabFunEntry(typ, cand)
 					matched = true
 					break
 				}
@@ -314,7 +314,7 @@ func newItabSlow(inter *InterfaceType, typ *Type) *Itab {
 			start := j
 			for ; j < len(mthds); j++ {
 				if mthds[j].Name_ == imName && mthds[j].Mtyp_ == m.Typ_ {
-					fn = mthds[j].Ifn_
+					fn = itabFunEntry(typ, &mthds[j])
 					matched = true
 					j++
 					break
@@ -323,7 +323,7 @@ func newItabSlow(inter *InterfaceType, typ *Type) *Itab {
 			if !matched {
 				for k := 0; k < start; k++ {
 					if mthds[k].Name_ == imName && mthds[k].Mtyp_ == m.Typ_ {
-						fn = mthds[k].Ifn_
+						fn = itabFunEntry(typ, &mthds[k])
 						matched = true
 						j = k + 1
 						if i+1 < len(inter.Methods) {
@@ -366,31 +366,17 @@ func IfaceType(i iface) *abi.Type {
 	return i.tab._type
 }
 
-func IfacePtrData(i iface) unsafe.Pointer {
-	if i.tab == nil {
-		panic(errorString("invalid memory address or nil pointer dereference"))
+// itabFunEntry mirrors the static itab selection in ssa.itabFunEntry: fun
+// entries take the raw data word as their receiver argument. For direct
+// non-pointer types the word is a pointer-class value that fills the
+// method's own receiver slot, so the method itself (Tfn) is the entry;
+// everything else keeps the one-word-receiver wrapper.
+func itabFunEntry(typ *abi.Type, m *abi.Method) abi.Text {
+	fn := m.Ifn_
+	if DirectIfaceData(typ) {
+		fn = m.Tfn_
 	}
-	if DirectIfaceData(i.tab._type) {
-		// For direct-iface values, i.data holds the value bits (not a stable
-		// pointer). Interface method calls use the "one-word receiver" ABI which
-		// expects a pointer to the receiver value. We must return a stable
-		// address, not the address of a stack copy of i.
-		p := AllocU(pointerSize)
-		*(*unsafe.Pointer)(p) = i.data
-		return p
-	}
-	return i.data
-}
-
-func IfacePtrDataBuffer(i iface, buffer *unsafe.Pointer) unsafe.Pointer {
-	if i.tab == nil {
-		panic(errorString("invalid memory address or nil pointer dereference"))
-	}
-	if DirectIfaceData(i.tab._type) {
-		*buffer = i.data
-		return unsafe.Pointer(buffer)
-	}
-	return i.data
+	return fn
 }
 
 func DirectIfaceData(typ *abi.Type) bool {

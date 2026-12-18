@@ -88,6 +88,7 @@ func main() {
 	functionConversion()
 	functionPointers()
 	nanConversion()
+	println("reflectconv ok")
 }
 
 // Numeric conversion exercises signed-to-unsigned overflow and floating-point

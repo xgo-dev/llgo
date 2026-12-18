@@ -1,0 +1,578 @@
+/* Bare-metal ESP32-S31 WiFi 6 driver glue and lwIP OSAL bridge.
+ *
+ * Reuses the shared S31 OSAL / CLIC interrupt / PHY / Coex foundation in
+ * pkg/esp/internal/bluedroid so WiFi 6, Classic BT, and BLE coexist on the
+ * same chip with zero duplicate symbols.
+ */
+#include <stdint.h>
+#include <stddef.h>
+#include <stdbool.h>
+#include <string.h>
+#include <stdio.h>
+#include <stdlib.h>
+
+#ifndef CONFIG_ESP_WIFI_STATIC_RX_BUFFER_NUM
+#define CONFIG_ESP_WIFI_STATIC_RX_BUFFER_NUM 8
+#endif
+#ifndef CONFIG_ESP_WIFI_DYNAMIC_RX_BUFFER_NUM
+#define CONFIG_ESP_WIFI_DYNAMIC_RX_BUFFER_NUM 16
+#endif
+#ifndef CONFIG_ESP_WIFI_TX_BUFFER_TYPE
+#define CONFIG_ESP_WIFI_TX_BUFFER_TYPE 1
+#endif
+#ifndef CONFIG_ESP_WIFI_DYNAMIC_TX_BUFFER_NUM
+#define CONFIG_ESP_WIFI_DYNAMIC_TX_BUFFER_NUM 16
+#endif
+#ifndef CONFIG_ESP_WIFI_DYNAMIC_RX_MGMT_BUF
+#define CONFIG_ESP_WIFI_DYNAMIC_RX_MGMT_BUF 0
+#endif
+#ifndef CONFIG_ESP_WIFI_RX_MGMT_BUF_NUM_DEF
+#define CONFIG_ESP_WIFI_RX_MGMT_BUF_NUM_DEF 5
+#endif
+#ifndef CONFIG_ESP_WIFI_ESPNOW_MAX_ENCRYPT_NUM
+#define CONFIG_ESP_WIFI_ESPNOW_MAX_ENCRYPT_NUM 7
+#endif
+
+#include "esp_err.h"
+#include "esp_wifi.h"
+#include "esp_wifi_types.h"
+#include "esp_private/wifi.h"
+#include "esp_private/wifi_os_adapter.h"
+#include "private/esp_coexist_internal.h"
+
+extern esp_err_t esp_supplicant_init(void);
+
+/* ---- Shared S31 OSAL / Coex / Interrupt symbols from pkg/esp/internal/bluedroid ---- */
+extern wifi_osi_funcs_t g_wifi_osi_funcs;
+extern coex_adapter_funcs_t g_coex_adapter_funcs;
+extern const wpa_crypto_funcs_t g_wifi_default_wpa_crypto_funcs;
+
+extern void llgo_osal_intr_init(void);
+extern void llgo_osal_wifi_clock_enable(void);
+extern void llgo_osal_wifi_reset_mac(void);
+extern void llgo_osal_phy_enable(void);
+extern void llgo_osal_yield(void);
+extern int64_t llgo_osal_esp_timer_get_time(void);
+
+extern void *llgo_osal_semphr_create(uint32_t max, uint32_t init);
+extern void llgo_osal_semphr_delete(void *sem);
+extern int32_t llgo_osal_semphr_take(void *sem, uint32_t tick);
+extern int32_t llgo_osal_semphr_give(void *sem);
+extern void *llgo_osal_recursive_mutex_create(void);
+extern void llgo_osal_mutex_delete(void *m);
+extern int32_t llgo_osal_mutex_lock(void *m, uint32_t tick);
+extern int32_t llgo_osal_mutex_unlock(void *m);
+extern void *llgo_osal_queue_create(uint32_t len, uint32_t item_size);
+extern void llgo_osal_queue_delete(void *q);
+extern int32_t llgo_osal_queue_send(void *q, void *item, uint32_t tick);
+extern int32_t llgo_osal_queue_recv(void *q, void *item, uint32_t tick);
+extern int32_t llgo_osal_task_create_pinned_to_core(void *fn, const char *name,
+                                                   uint32_t stack, void *param,
+                                                   uint32_t prio, void *handle_out,
+                                                   uint32_t core);
+extern uint32_t llgo_osal_wifi_int_disable(void *mux);
+extern void llgo_osal_wifi_int_restore(void *mux, uint32_t prev);
+
+/* ---- 1. lwIP sys_arch.c OSAL bridge (espradio_* -> llgo_osal_*) ---- */
+
+uint64_t espradio_time_us_now(void) {
+    return (uint64_t)llgo_osal_esp_timer_get_time();
+}
+
+void espradio_task_yield_go(void) {
+    llgo_osal_yield();
+}
+
+void *espradio_semphr_create(uint32_t max_count, uint32_t init_count) {
+    return llgo_osal_semphr_create(max_count, init_count);
+}
+
+void espradio_semphr_delete(void *semphr) {
+    llgo_osal_semphr_delete(semphr);
+}
+
+int32_t espradio_semphr_take(void *semphr, uint32_t block_time_tick) {
+    return llgo_osal_semphr_take(semphr, block_time_tick);
+}
+
+int32_t espradio_semphr_give(void *semphr) {
+    return llgo_osal_semphr_give(semphr);
+}
+
+void *espradio_recursive_mutex_create(void) {
+    return llgo_osal_recursive_mutex_create();
+}
+
+void espradio_mutex_delete(void *mutex) {
+    llgo_osal_mutex_delete(mutex);
+}
+
+int32_t espradio_mutex_lock(void *mutex) {
+    return llgo_osal_mutex_lock(mutex, OSI_FUNCS_TIME_BLOCKING);
+}
+
+int32_t espradio_mutex_unlock(void *mutex) {
+    return llgo_osal_mutex_unlock(mutex);
+}
+
+void *espradio_generic_queue_create(uint32_t queue_len, uint32_t item_size) {
+    return llgo_osal_queue_create(queue_len, item_size);
+}
+
+void espradio_generic_queue_delete(void *queue) {
+    llgo_osal_queue_delete(queue);
+}
+
+int32_t espradio_queue_send(void *queue, void *item, uint32_t block_time_tick) {
+    return llgo_osal_queue_send(queue, item, block_time_tick);
+}
+
+int32_t espradio_queue_recv(void *queue, void *item, uint32_t block_time_tick) {
+    return llgo_osal_queue_recv(queue, item, block_time_tick);
+}
+
+int32_t espradio_task_create_pinned_to_core(void *task_func, const char *name,
+                                            uint32_t stack_depth, void *param,
+                                            uint32_t prio, void *task_handle,
+                                            uint32_t core_id) {
+    return llgo_osal_task_create_pinned_to_core(task_func, name, stack_depth,
+                                                param, prio, task_handle, core_id);
+}
+
+uint32_t espradio_wifi_int_disable(void *mux) {
+    return llgo_osal_wifi_int_disable(mux);
+}
+
+void espradio_wifi_int_restore(void *mux, uint32_t prev) {
+    llgo_osal_wifi_int_restore(mux, prev);
+}
+
+/* ---- 2. Netif RX/TX bridge (lwIP netif_wifi.c <-> esp_wifi_internal_*) ---- */
+
+typedef void (*espradio_rx_hook_t)(const void *buf, uint16_t len);
+static espradio_rx_hook_t s_sta_rx_hook;
+static espradio_rx_hook_t s_ap_rx_hook;
+static volatile int s_sta_connected;
+static volatile int s_tx_enabled;
+
+static void netstack_buf_ref_noop(void *buf) { (void)buf; }
+static void netstack_buf_free_noop(void *buf) { (void)buf; }
+static void s31_tx_done_noop(uint8_t ifidx, uint8_t *data, uint16_t *data_len, bool tx_status) {
+    (void)ifidx; (void)data; (void)data_len; (void)tx_status;
+}
+
+static esp_err_t s31_sta_rxcb(void *buffer, uint16_t len, void *eb) {
+    espradio_rx_hook_t hook = s_sta_rx_hook;
+    if (hook && buffer && len > 0) {
+        hook(buffer, len);
+    }
+    if (eb) {
+        esp_wifi_internal_free_rx_buffer(eb);
+    }
+    return ESP_OK;
+}
+
+static esp_err_t s31_ap_rxcb(void *buffer, uint16_t len, void *eb) {
+    espradio_rx_hook_t hook = s_ap_rx_hook;
+    if (hook && buffer && len > 0) {
+        hook(buffer, len);
+    }
+    if (eb) {
+        esp_wifi_internal_free_rx_buffer(eb);
+    }
+    return ESP_OK;
+}
+
+void espradio_netif_set_rx_hook(espradio_rx_hook_t cb) {
+    s_sta_rx_hook = cb;
+}
+
+void espradio_netif_set_ap_rx_hook(espradio_rx_hook_t cb) {
+    s_ap_rx_hook = cb;
+}
+
+int espradio_netif_tx(void *buf, uint16_t len) {
+    if (!s_tx_enabled || !buf || len == 0) {
+        return -1;
+    }
+    return esp_wifi_internal_tx(WIFI_IF_STA, buf, len);
+}
+
+int espradio_netif_ap_tx(void *buf, uint16_t len) {
+    if (!buf || len == 0) {
+        return -1;
+    }
+    return esp_wifi_internal_tx(WIFI_IF_AP, buf, len);
+}
+
+void espradio_netif_init_netstack_cb(void) {
+    esp_wifi_internal_reg_netstack_buf_cb(netstack_buf_ref_noop, netstack_buf_free_noop);
+    esp_wifi_set_tx_done_cb(s31_tx_done_noop);
+    esp_wifi_internal_reg_rxcb(WIFI_IF_STA, s31_sta_rxcb);
+    esp_wifi_internal_reg_rxcb(WIFI_IF_AP, s31_ap_rxcb);
+}
+
+int32_t espradio_netif_start_rx(int32_t ap_mode) {
+    if (ap_mode) {
+        return (int32_t)esp_wifi_internal_reg_rxcb(WIFI_IF_AP, s31_ap_rxcb);
+    }
+    return (int32_t)esp_wifi_internal_reg_rxcb(WIFI_IF_STA, s31_sta_rxcb);
+}
+
+void espradio_netif_set_connected(int32_t connected) {
+    s_sta_connected = connected ? 1 : 0;
+}
+
+int32_t espradio_netif_connected(void) {
+    return s_sta_connected;
+}
+
+void espradio_netif_set_tx_enabled(int32_t enabled) {
+    s_tx_enabled = enabled ? 1 : 0;
+}
+
+int32_t espradio_netif_get_mac(uint8_t *mac) {
+    if (!mac) return -1;
+    return (int32_t)esp_wifi_get_mac(WIFI_IF_STA, mac);
+}
+
+int32_t espradio_netif_get_ap_mac(uint8_t *mac) {
+    if (!mac) return -1;
+    return (int32_t)esp_wifi_get_mac(WIFI_IF_AP, mac);
+}
+
+/* ---- 3. WiFi 6 driver control wrappers (consumed by wifi_glue_esp32c3.go) ---- */
+
+static bool s_coex_ready;
+
+int32_t espradio_s31_wifi_init(void) {
+    /* Bring up BBPLL, modem clocks, ICG=0xF, CLIC interrupts, and coex once. */
+    llgo_osal_wifi_clock_enable();
+    llgo_osal_intr_init();
+    if (!s_coex_ready) {
+        (void)esp_coex_adapter_register(&g_coex_adapter_funcs);
+        (void)coex_pre_init();
+        (void)coex_init();
+        s_coex_ready = true;
+    }
+
+    wifi_init_config_t cfg = WIFI_INIT_CONFIG_DEFAULT();
+    cfg.osi_funcs = &g_wifi_osi_funcs;
+    cfg.wpa_crypto_funcs = g_wifi_default_wpa_crypto_funcs;
+    {
+        extern int aes_wrap(const unsigned char *kek, size_t kek_len, int n,
+                            const unsigned char *plain, unsigned char *cipher);
+        extern int aes_unwrap(const unsigned char *kek, size_t kek_len, int n,
+                              const unsigned char *cipher, unsigned char *plain);
+        cfg.wpa_crypto_funcs.size = sizeof(wpa_crypto_funcs_t);
+        cfg.wpa_crypto_funcs.version = ESP_WIFI_CRYPTO_VERSION;
+        cfg.wpa_crypto_funcs.aes_wrap = (esp_aes_wrap_t)aes_wrap;
+        cfg.wpa_crypto_funcs.aes_unwrap = (esp_aes_unwrap_t)aes_unwrap;
+    }
+    cfg.static_rx_buf_num = 8;
+    cfg.dynamic_rx_buf_num = 16;
+    cfg.tx_buf_type = 1; /* dynamic TX */
+    cfg.static_tx_buf_num = 0;
+    cfg.dynamic_tx_buf_num = 16;
+    cfg.ampdu_rx_enable = 1;
+    cfg.ampdu_tx_enable = 1;
+    cfg.amsdu_tx_enable = 0;
+    cfg.nvs_enable = 0;
+    cfg.rx_ba_win = 6;
+    cfg.wifi_task_core_id = 0;
+
+    esp_err_t rc = esp_wifi_init_internal(&cfg);
+    if (rc != ESP_OK) {
+        printf("s31-wifi: esp_wifi_init_internal failed=%d\n", (int)rc);
+        return (int32_t)rc;
+    }
+    (void)esp_wifi_internal_set_log_level(WIFI_LOG_INFO);
+    (void)esp_wifi_internal_set_log_mod(WIFI_LOG_MODULE_WIFI, WIFI_LOG_SUBMODULE_INIT | WIFI_LOG_SUBMODULE_CONN, true);
+    rc = esp_supplicant_init();
+    if (rc != ESP_OK) {
+        printf("s31-wifi: esp_supplicant_init failed=%d\n", (int)rc);
+        return (int32_t)rc;
+    }
+    /* IDF v6.1.1 libnet80211.a reads slot 27 (offset 0x6c: wpa_parse_wpa_ie_scan_only)
+     * from struct wpa_funcs, whereas prebuilt libwpa_supplicant.a allocates 27 slots.
+     * Re-allocate a 28-slot copy with slot 27 zeroed so libnet80211 falls back cleanly. */
+    {
+        extern void *wpa_cb;
+        extern int esp_wifi_register_wpa_cb_internal(void *cb);
+        extern void *llgo_osal_calloc_internal(size_t n, size_t size);
+        extern void llgo_osal_free(void *p);
+        if (wpa_cb != NULL) {
+            void **grown = (void **)llgo_osal_calloc_internal(28, sizeof(void *));
+            if (grown != NULL) {
+                memcpy(grown, wpa_cb, 27 * sizeof(void *));
+                grown[27] = NULL;
+                void *old = wpa_cb;
+                wpa_cb = grown;
+                esp_wifi_register_wpa_cb_internal(grown);
+                llgo_osal_free(old);
+            }
+        }
+    }
+    espradio_netif_init_netstack_cb();
+    return 0;
+}
+
+int32_t espradio_c3_wifi_start_sta_mode(void) {
+    return (int32_t)esp_wifi_set_mode(WIFI_MODE_STA);
+}
+
+int32_t espradio_esp_wifi_start(void) {
+    esp_err_t rc = esp_wifi_start();
+    if (rc == ESP_OK) {
+        espradio_netif_init_netstack_cb();
+        esp_wifi_set_ps(WIFI_PS_NONE);
+    }
+    return (int32_t)rc;
+}
+
+int32_t espradio_c3_wifi_set_ps_none(void) {
+    return (int32_t)esp_wifi_set_ps(WIFI_PS_NONE);
+}
+
+int32_t espradio_c3_wifi_stop(void) {
+    s_sta_connected = 0;
+    s_tx_enabled = 0;
+    return (int32_t)esp_wifi_stop();
+}
+
+int32_t espradio_c3_wifi_disconnect(void) {
+    return (int32_t)esp_wifi_disconnect();
+}
+
+int32_t espradio_set_mode(int32_t mode) {
+    return (int32_t)esp_wifi_set_mode((wifi_mode_t)mode);
+}
+
+int32_t espradio_set_country_eu_manual(void) {
+    wifi_country_t c = {
+        .cc = "CN",
+        .schan = 1,
+        .nchan = 13,
+        .max_tx_power = 20,
+        .policy = WIFI_COUNTRY_POLICY_MANUAL,
+    };
+    return (int32_t)esp_wifi_set_country(&c);
+}
+
+int32_t espradio_sta_set_config(const uint8_t *ssid, int32_t ssid_len,
+                                const uint8_t *pwd, int32_t pwd_len) {
+    wifi_config_t cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    if (ssid && ssid_len > 0) {
+        if (ssid_len > 32) ssid_len = 32;
+        memcpy(cfg.sta.ssid, ssid, (size_t)ssid_len);
+    }
+    if (pwd && pwd_len > 0) {
+        if (pwd_len > 63) pwd_len = 63;
+        memcpy(cfg.sta.password, pwd, (size_t)pwd_len);
+        cfg.sta.threshold.authmode = WIFI_AUTH_WPA2_PSK;
+    } else {
+        cfg.sta.threshold.authmode = WIFI_AUTH_OPEN;
+    }
+    cfg.sta.pmf_cfg.capable = true;
+    cfg.sta.pmf_cfg.required = false;
+    return (int32_t)esp_wifi_set_config(WIFI_IF_STA, &cfg);
+}
+
+typedef struct {
+    uint8_t ssid[33];
+    uint8_t bssid[6];
+    uint8_t channel;
+    int8_t  rssi;
+    uint8_t authmode;
+} s31_ap_summary_t;
+
+int32_t espradio_c3_scan_start(int32_t blocking) {
+    wifi_scan_config_t sc;
+    memset(&sc, 0, sizeof(sc));
+    sc.show_hidden = true;
+    return (int32_t)esp_wifi_scan_start(&sc, blocking != 0);
+}
+
+int32_t espradio_c3_scan_fetch(void *out, int32_t max_out, int32_t *out_count) {
+    if (out_count) *out_count = 0;
+    uint16_t num = 0;
+    esp_err_t rc = esp_wifi_scan_get_ap_num(&num);
+    if (rc != ESP_OK) return (int32_t)rc;
+    if (num == 0 || !out || max_out <= 0) return 0;
+    if ((int32_t)num > max_out) num = (uint16_t)max_out;
+    wifi_ap_record_t *recs = (wifi_ap_record_t *)calloc(num, sizeof(wifi_ap_record_t));
+    if (!recs) return ESP_ERR_NO_MEM;
+    rc = esp_wifi_scan_get_ap_records(&num, recs);
+    if (rc == ESP_OK) {
+        s31_ap_summary_t *dst = (s31_ap_summary_t *)out;
+        for (uint16_t i = 0; i < num; i++) {
+            memset(&dst[i], 0, sizeof(dst[i]));
+            memcpy(dst[i].ssid, recs[i].ssid, 32);
+            dst[i].ssid[32] = 0;
+            memcpy(dst[i].bssid, recs[i].bssid, 6);
+            dst[i].channel = recs[i].primary;
+            dst[i].rssi = recs[i].rssi;
+            dst[i].authmode = (uint8_t)recs[i].authmode;
+        }
+        if (out_count) *out_count = (int32_t)num;
+    }
+    free(recs);
+    return (int32_t)rc;
+}
+
+uint8_t espradio_c3_parse_disconnected_reason(const void *data) {
+    if (!data) return 0;
+    const wifi_event_sta_disconnected_t *ev = (const wifi_event_sta_disconnected_t *)data;
+    return ev->reason;
+}
+
+int32_t espradio_ap_set_config_ext(const uint8_t *ssid, int32_t ssid_len,
+                                   const uint8_t *pwd, int32_t pwd_len,
+                                   int32_t channel, int32_t hidden,
+                                   int32_t max_sta, int32_t auth_mode) {
+    wifi_config_t cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    if (ssid && ssid_len > 0) {
+        if (ssid_len > 32) ssid_len = 32;
+        memcpy(cfg.ap.ssid, ssid, (size_t)ssid_len);
+        cfg.ap.ssid_len = (uint8_t)ssid_len;
+    }
+    if (pwd && pwd_len > 0) {
+        if (pwd_len > 63) pwd_len = 63;
+        memcpy(cfg.ap.password, pwd, (size_t)pwd_len);
+    }
+    cfg.ap.channel = (uint8_t)(channel > 0 ? channel : 1);
+    cfg.ap.ssid_hidden = (uint8_t)(hidden ? 1 : 0);
+    cfg.ap.max_connection = (uint8_t)(max_sta > 0 ? max_sta : 4);
+    cfg.ap.authmode = (wifi_auth_mode_t)auth_mode;
+    return (int32_t)esp_wifi_set_config(WIFI_IF_AP, &cfg);
+}
+
+int32_t espradio_ap_get_config(uint8_t *ssid, int32_t ssid_max, int32_t *ssid_len,
+                               int32_t *channel, int32_t *hidden,
+                               int32_t *max_sta, int32_t *auth_mode) {
+    wifi_config_t cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    esp_err_t rc = esp_wifi_get_config(WIFI_IF_AP, &cfg);
+    if (rc != ESP_OK) return (int32_t)rc;
+    int32_t n = (int32_t)cfg.ap.ssid_len;
+    if (n == 0) n = (int32_t)strnlen((const char *)cfg.ap.ssid, 32);
+    if (ssid && ssid_max > 0) {
+        int32_t cp = n < ssid_max ? n : ssid_max;
+        memcpy(ssid, cfg.ap.ssid, (size_t)cp);
+    }
+    if (ssid_len) *ssid_len = n;
+    if (channel) *channel = cfg.ap.channel;
+    if (hidden) *hidden = cfg.ap.ssid_hidden;
+    if (max_sta) *max_sta = cfg.ap.max_connection;
+    if (auth_mode) *auth_mode = (int32_t)cfg.ap.authmode;
+    return 0;
+}
+
+typedef struct {
+    uint8_t mac[6];
+    int8_t  rssi;
+    uint8_t pad;
+} s31_ap_sta_item_t;
+
+int32_t espradio_ap_get_sta_list(void *out, int32_t max, int32_t *out_count) {
+    if (out_count) *out_count = 0;
+    wifi_sta_list_t list;
+    memset(&list, 0, sizeof(list));
+    esp_err_t rc = esp_wifi_ap_get_sta_list(&list);
+    if (rc != ESP_OK) return (int32_t)rc;
+    int32_t n = list.num;
+    if (n > max) n = max;
+    if (out && n > 0) {
+        s31_ap_sta_item_t *dst = (s31_ap_sta_item_t *)out;
+        for (int32_t i = 0; i < n; i++) {
+            memcpy(dst[i].mac, list.sta[i].mac, 6);
+            dst[i].rssi = list.sta[i].rssi;
+            dst[i].pad = 0;
+        }
+    }
+    if (out_count) *out_count = n;
+    return 0;
+}
+
+int32_t espradio_ap_deauth_sta(const uint8_t *mac) {
+    if (!mac) return ESP_ERR_INVALID_ARG;
+    uint16_t aid = 0;
+    esp_err_t rc = esp_wifi_ap_get_sta_aid(mac, &aid);
+    if (rc != ESP_OK) return (int32_t)rc;
+    return (int32_t)esp_wifi_deauth_sta(aid);
+}
+
+void espradio_parse_ap_sta_event(const void *data, uint8_t *mac_out,
+                                 uint16_t *aid_out, int32_t *reason_out) {
+    if (!data) return;
+    const wifi_event_ap_stadisconnected_t *ev = (const wifi_event_ap_stadisconnected_t *)data;
+    if (mac_out) memcpy(mac_out, ev->mac, 6);
+    if (aid_out) *aid_out = ev->aid;
+    if (reason_out) *reason_out = (int32_t)ev->reason;
+}
+
+/* C3-only DMA/arena compatibility no-ops on S31 */
+void espradio_ensure_osi_ptr(void) {}
+void espradio_save_rom_ptrs(void) {}
+int32_t espradio_rom_ptrs_ready(void) { return 1; }
+void espradio_c3_flush_stdout(void) {}
+void espradio_arena_stats(uint32_t *used, uint32_t *total) {
+    if (used) *used = 0;
+    if (total) *total = 0;
+}
+
+/* ---- 4. IDF v6.1.1 libnet80211 / libwpa_supplicant data & compatibility shims ---- */
+esp_event_base_t const WIFI_EVENT = "WIFI_EVENT";
+int mesh_sta_auth_expire_time = 10;
+
+uint32_t est_PHY_INIT_FTM_COMP_20_20U_MHZ     = 449;
+uint32_t est_PHY_INIT_FTM_COMP_20_20U_MHZ_DIS = 448;
+uint32_t est_PHY_INIT_FTM_COMP_20_20D_MHZ     = 450;
+uint32_t est_PHY_INIT_FTM_COMP_20_20D_MHZ_DIS = 452;
+uint32_t est_PHY_RESP_FTM_COMP_20_20U_MHZ     = 441;
+uint32_t est_PHY_RESP_FTM_COMP_20_20U_MHZ_DIS = 441;
+uint32_t est_PHY_RESP_FTM_COMP_20_20D_MHZ     = 433;
+uint32_t est_PHY_RESP_FTM_COMP_20_20D_MHZ_DIS = 433;
+uint32_t est_PHY_INIT_FTM_COMP_20_40U_MHZ     = 267;
+uint32_t est_PHY_INIT_FTM_COMP_20_40U_MHZ_DIS = 267;
+uint32_t est_PHY_INIT_FTM_COMP_20_40D_MHZ     = 270;
+uint32_t est_PHY_INIT_FTM_COMP_20_40D_MHZ_DIS = 270;
+uint32_t est_PHY_RESP_FTM_COMP_20_40U_MHZ     = 260;
+uint32_t est_PHY_RESP_FTM_COMP_20_40U_MHZ_DIS = 260;
+uint32_t est_PHY_RESP_FTM_COMP_20_40D_MHZ     = 255;
+uint32_t est_PHY_RESP_FTM_COMP_20_40D_MHZ_DIS = 253;
+uint32_t est_PHY_INIT_FTM_COMP_40_40U_MHZ     = 437;
+uint32_t est_PHY_INIT_FTM_COMP_40_40U_MHZ_DIS = 437;
+uint32_t est_PHY_INIT_FTM_COMP_40_40D_MHZ     = 438;
+uint32_t est_PHY_INIT_FTM_COMP_40_40D_MHZ_DIS = 438;
+uint32_t est_PHY_RESP_FTM_COMP_40_40U_MHZ     = 86;
+uint32_t est_PHY_RESP_FTM_COMP_40_40U_MHZ_DIS = 86;
+uint32_t est_PHY_RESP_FTM_COMP_40_40D_MHZ     = 83;
+uint32_t est_PHY_RESP_FTM_COMP_40_40D_MHZ_DIS = 83;
+
+bool esp_wifi_skip_supp_pmkcaching(void) { return false; }
+uint8_t *esp_wifi_sta_get_rsnxe(uint8_t *bssid) { (void)bssid; return NULL; }
+
+extern uint32_t esp_random(void);
+extern int32_t llgo_osal_event_post(const char *base, int32_t id, void *data, size_t size, uint32_t tick);
+
+void esp_fill_random(void *buf, size_t len) {
+    uint8_t *p = (uint8_t *)buf;
+    while (len > 0) {
+        uint32_t r = esp_random();
+        size_t n = len < 4 ? len : 4;
+        memcpy(p, &r, n);
+        p += n;
+        len -= n;
+    }
+}
+
+esp_err_t esp_event_post(esp_event_base_t event_base, int32_t event_id,
+                         const void *event_data, size_t event_data_size,
+                         uint32_t ticks_to_wait) {
+    return (esp_err_t)llgo_osal_event_post((const char *)event_base, event_id,
+                                           (void *)event_data, event_data_size,
+                                           ticks_to_wait);
+}
