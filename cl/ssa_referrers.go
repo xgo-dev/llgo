@@ -49,3 +49,43 @@ func nonDebugUseCount(v ssa.Value) (ssa.Instruction, int) {
 	}
 	return nil, 0
 }
+
+// Index a block once when one of its definitions needs a snapshot or release point.
+type instructionPositions map[ssa.Instruction]int
+
+func (p *instructionPositions) index(instr ssa.Instruction) int {
+	if i, ok := (*p)[instr]; ok {
+		return i
+	}
+	block := instr.Block()
+	if block != nil {
+		if *p == nil {
+			*p = make(instructionPositions, len(block.Instrs))
+		}
+		for i, in := range block.Instrs {
+			(*p)[in] = i
+		}
+		if i, ok := (*p)[instr]; ok {
+			return i
+		}
+	}
+	return -1
+}
+
+// immediatelyPrecedes reports whether the consumer can still read the bytes
+// at the producer's address, with no intervening executable instruction.
+func (p *instructionPositions) immediatelyPrecedes(producer, consumer ssa.Instruction) bool {
+	if producer.Block() != consumer.Block() {
+		return false
+	}
+	i := p.index(producer)
+	if i < 0 {
+		return false
+	}
+	for _, instr := range producer.Block().Instrs[i+1:] {
+		if _, debug := instr.(*ssa.DebugRef); !debug {
+			return instr == consumer
+		}
+	}
+	return false
+}

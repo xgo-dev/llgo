@@ -186,10 +186,8 @@ func (p *context) isProvablyPanicFreeAfterDefer(instr ssa.Instruction, facts def
 		*ssa.ChangeInterface:
 		return true
 	case *ssa.MakeInterface:
-		// Lowering elides large non-pointer *ssa.UnOp loads and defers the
-		// pointer dereference/nil-check to MakeInterfaceFromPtr here.
-		if load, ok := v.X.(*ssa.UnOp); ok && load.Op == token.MUL &&
-			p.classifyUnOpDeref(load) == unOpDerefElideLargeMakeInterface {
+		// Boxing from the pointer moves the dereference and its nil check here.
+		if load, ok := v.X.(*ssa.UnOp); ok && load.Op == token.MUL && p.classifyUnOpDeref(load) == unOpDerefBoxFromPtr {
 			return isKnownNonNilAddr(load.X)
 		}
 		return true

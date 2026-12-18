@@ -64,7 +64,7 @@ func (p *context) callLLVMIntrinsic(b llssa.Builder, act llssa.DoAction, fn *ssa
 		case *ssa.Const:
 			known = tail.Value == nil
 		case *ssa.Slice:
-			_, known = p.isVArgs(tail.X)
+			known = p.cVarargs(tail.X) != nil
 		}
 		if !known {
 			p.llvmIntrinsicError(call.Pos(), fn, fmt.Errorf("LLVM intrinsic variadic arguments must be statically known"))
