@@ -33,13 +33,14 @@ type frontendFunction struct {
 // be read before whole-program feature selection; archive contracts may only
 // be used after the final archive fingerprint matches Archive.
 type frontendExport struct {
-	Version      int
-	Input        string
-	Archive      string
-	Functions    []frontendFunction
-	Types        frontcache.TypeGraph
-	RuntimeTypes []int
-	Link         *frontendLinkExport `json:",omitempty"`
+	Version            int
+	Input              string
+	Archive            string
+	MemProfileConsumer string `json:",omitempty"`
+	Functions          []frontendFunction
+	Types              frontcache.TypeGraph
+	RuntimeTypes       []int
+	Link               *frontendLinkExport `json:",omitempty"`
 }
 
 type frontendEnvelope struct {
@@ -130,6 +131,10 @@ func (f *frontendCache) inputKey(pkg Package) (string, error) {
 				return err
 			}
 			m.pkg.DeadInits, m.pkg.FrontendInputs = nil, ""
+			// Discover source features independently of profiling mode. The
+			// archive fingerprint checked before importing any lowering facts
+			// includes the final profiling decision.
+			m.pkg.MemoryProfiling = false
 			local = m.Fingerprint()
 			f.locals[current.ID] = local
 		}

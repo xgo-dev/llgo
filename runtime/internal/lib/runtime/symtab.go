@@ -2257,6 +2257,19 @@ func frameSymbolUncached(pc uintptr) pcSymbol {
 	return sym
 }
 
+// elideWrapperCalling mirrors Go's runtime.elideWrapperCalling. A generated
+// wrapper normally has no logical stack frame, but must remain visible when
+// its own receiver/conversion check called a panic helper instead of the
+// wrapped method.
+func elideWrapperCalling(callee string) bool {
+	switch callee {
+	case "runtime.gopanic", "runtime.sigpanic", "runtime.panicwrap",
+		"github.com/xgo-dev/llgo/runtime/internal/runtime.PanicWrapNilPointer":
+		return false
+	}
+	return true
+}
+
 func (ci *Frames) Next() (frame Frame, more bool) {
 	ensureRuntimePCLN()
 	for len(ci.frames) < 2 {

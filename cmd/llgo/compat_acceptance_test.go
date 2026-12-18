@@ -175,7 +175,9 @@ func TestProfile(t *testing.T) {
 		}
 		args := []string{"test", "./pkg", "-cpuprofile=cpu.prof", "-memprofile=mem.prof", "-outputdir=" + filepath.Base(profileDir)}
 		binary := filepath.Join(dir, "pkg.test")
+		period := 512 * 1024
 		if output != "" {
+			period = 1
 			args = append(args, "-test.memprofilerate=1")
 			binary = filepath.Join(dir, output)
 			if runtime.GOOS == "windows" {
@@ -199,8 +201,8 @@ func TestProfile(t *testing.T) {
 			if err != nil {
 				t.Fatalf("invalid %s: %v\n%s", name, err, data)
 			}
-			if name == "mem.prof" && !bytes.Contains(data, []byte("Period: 1\n")) {
-				t.Fatalf("full allocation counts were rescaled: %s", data)
+			if name == "mem.prof" && !bytes.Contains(data, fmt.Appendf(nil, "Period: %d\n", period)) {
+				t.Fatalf("heap profile sampling period, want %d: %s", period, data)
 			}
 		}
 	}
@@ -211,6 +213,74 @@ func TestProfile(t *testing.T) {
 	out, code := nativeCommand(t, dir, nil, "test", "./...", "-memprofile=multiple.prof")
 	if code == 0 || !strings.Contains(out, "multiple test packages") {
 		t.Fatalf("multi-package profile: exit=%d output=%s", code, out)
+	}
+}
+
+func TestNativeHeapProfileAllocationStacks(t *testing.T) {
+	dir := t.TempDir()
+	nativeFile(t, filepath.Join(dir, "go.mod"), "module example.com/profileframes\n\ngo 1.27.0\n")
+	nativeFile(t, filepath.Join(dir, "profile_test.go"), `package fixture
+
+import (
+	"strings"
+	"testing"
+)
+
+var heapProfileTestSink [][]byte
+
+//go:noinline
+func allocateProfileSample() {
+	for i := 0; i < 16; i++ {
+		heapProfileTestSink = append(heapProfileTestSink, make([]byte, 1<<20))
+	}
+}
+
+type profileLabel string
+
+var heapProfileLabelSink [16]profileLabel
+
+func concatProfileLabel(a, b profileLabel) profileLabel { return a + b }
+
+func TestProfile(t *testing.T) {
+	allocateProfileSample()
+	a := profileLabel(strings.Repeat("a", 1600))
+	b := profileLabel(strings.Repeat("b", 1700))
+	for i := range heapProfileLabelSink {
+		heapProfileLabelSink[i] = concatProfileLabel(a, b)
+	}
+}
+`)
+	for _, tt := range []struct {
+		name string
+		args []string
+	}{
+		{"split", []string{"-args", "-test.memprofilerate", "1", "-test.memprofile", "split.out"}},
+		{"external", []string{"-pclntab=external", "-memprofilerate=1", "-memprofile=external.out"}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			if tt.name == "external" {
+				if runtime.GOOS != "darwin" && runtime.GOOS != "linux" {
+					t.Skip("external native PCLN sidecars require Mach-O or ELF")
+				}
+				if runtime.GOARCH != "amd64" && runtime.GOARCH != "arm64" {
+					t.Skip("external native PCLN sidecars require amd64 or arm64")
+				}
+			}
+			output, code := nativeCommand(t, dir, nil, append([]string{"test", "-O2", "."}, tt.args...)...)
+			if code != 0 {
+				t.Fatalf("profile execution: exit=%d output=%s", code, output)
+			}
+			cmd := exec.Command("go", "tool", "pprof", "-raw", filepath.Join(dir, tt.name+".out"))
+			data, err := cmd.CombinedOutput()
+			if err != nil {
+				t.Fatalf("read profile: %v\n%s", err, data)
+			}
+			for _, name := range []string{".allocateProfileSample", ".concatProfileLabel"} {
+				if !bytes.Contains(data, []byte(name)) {
+					t.Fatalf("profile lost %s allocation stack:\n%s", name, data)
+				}
+			}
+		})
 	}
 }
 

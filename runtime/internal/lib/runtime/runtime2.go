@@ -183,6 +183,7 @@ func SetMutexProfileFraction(rate int) int {
 func SetBlockProfileRate(rate int) {
 }
 
-// LLGo counts every allocation by size class. A period of one keeps pprof
-// writers from applying Go's probabilistic-sampling correction to exact counts.
+// MemProfileRate is the mean number of bytes between allocation samples.
+// Stack profiling initializes it to 512 KiB. The size-class fallback uses
+// a rate of one to report exact counts without pprof rescaling.
 var MemProfileRate int = 1

@@ -49,7 +49,42 @@ type BlockProfileRecord struct {
 	Stack  []uintptr
 }
 
+// trimMemProfileStack drops the allocator/runtime plumbing the physical
+// capture recorded above the allocation site (AllocZ, the capture path
+// itself) so record stacks start at user code like gc's.
+func trimMemProfileStack(stk [32]uintptr) [32]uintptr {
+	var out [32]uintptr
+	n := 0
+	var callee string
+	for _, pc := range stk {
+		if pc == 0 {
+			break
+		}
+		sym := frameSymbol(pc - 1)
+		elide := uint32(sym.startLine)&runtimeFuncInfoLineWrapper != 0 && elideWrapperCalling(callee)
+		callee = sym.function
+		if n == 0 && (hasPrefix(sym.function, "github.com/xgo-dev/llgo/runtime/internal/") ||
+			sym.function == "runtime.captureMemProfileStack") {
+			continue
+		}
+		if elide {
+			continue
+		}
+		out[n] = pc
+		n++
+	}
+	return out
+}
+
+// MemProfile reports cumulative allocation records. LLGo does not currently
+// track frees in these records, so the in-use values are allocation totals.
 func MemProfile(p []MemProfileRecord, inuseZero bool) (n int, ok bool) {
+	previous := llrt.MemProfilePause()
+	defer llrt.MemProfileResume(previous)
+	return memProfile(p, inuseZero)
+}
+
+func memProfile(p []MemProfileRecord, inuseZero bool) (n int, ok bool) {
 	n, _ = llrt.MemProfile(nil, inuseZero)
 	if len(p) < n {
 		return n, false
@@ -57,19 +92,24 @@ func MemProfile(p []MemProfileRecord, inuseZero bool) (n int, ok bool) {
 	if n == 0 {
 		return 0, true
 	}
-	var records [64]llrt.MemProfileRecord
-	if n > len(records) {
-		return n, false
+	// The internal record also carries ObjectSize for Go 1.27's pprof API.
+	// Sampling is paused by MemProfile, so this temporary buffer is safe.
+	records := make([]llrt.MemProfileRecord, n+n/4+16)
+	for attempt := 0; attempt < 4; attempt++ {
+		n, ok = llrt.MemProfile(records, inuseZero)
+		if ok {
+			break
+		}
+		records = make([]llrt.MemProfileRecord, n+n/4+16)
 	}
-	n, ok = llrt.MemProfile(records[:n], inuseZero)
-	if !ok {
+	if !ok || len(p) < n {
 		return n, false
 	}
 	for i := 0; i < n; i++ {
 		p[i] = MemProfileRecord{
 			AllocBytes: records[i].AllocBytes, FreeBytes: records[i].FreeBytes,
 			AllocObjects: records[i].AllocObjects, FreeObjects: records[i].FreeObjects,
-			Stack0: records[i].Stack0,
+			Stack0: trimMemProfileStack(records[i].Stack0),
 		}
 	}
 	return n, true
