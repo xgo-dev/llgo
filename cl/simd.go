@@ -382,13 +382,21 @@ func simdLoopPhiType(v *ssa.Phi, level optlevel.Level) types.Type {
 	if level != optlevel.O2 && level != optlevel.O3 {
 		return nil
 	}
-	named, ok := types.Unalias(v.Type()).(*types.Named)
-	if !ok || named.Obj().Pkg() == nil || named.Obj().Pkg().Path() != "simd/internal/bridge" {
+	vector := bridgeNumericVector(v.Type())
+	if vector == nil {
 		return nil
 	}
 	block := v.Block()
 	// An incoming edge is a back edge when this block dominates its predecessor.
 	if !slices.ContainsFunc(block.Preds, block.Dominates) {
+		return nil
+	}
+	return vector
+}
+
+func bridgeNumericVector(typ types.Type) types.Type {
+	named, ok := types.Unalias(typ).(*types.Named)
+	if !ok || named.Obj().Pkg() == nil || named.Obj().Pkg().Path() != "simd/internal/bridge" {
 		return nil
 	}
 	for _, pkg := range named.Obj().Pkg().Imports() {
@@ -404,6 +412,28 @@ func simdLoopPhiType(v *ssa.Phi, level optlevel.Level) types.Type {
 		}
 	}
 	return nil
+}
+
+// Size the temporary from the fixed-width receiver even if the body of Len
+// comes from a cached dependency. The call still supplies the actual capacity.
+func simdSliceLanes(capacity ssa.Value) *types.Array {
+	call, ok := capacity.(*ssa.Call)
+	if !ok {
+		return nil
+	}
+	fn := call.Call.StaticCallee()
+	if fn == nil || fn.Name() != "Len" || fn.Signature.Recv() == nil || fn.Signature.Params().Len() != 0 {
+		return nil
+	}
+	recv := fn.Signature.Recv().Type()
+	if vector := bridgeNumericVector(recv); vector != nil {
+		recv = vector
+	}
+	lanes, ok := llssa.SIMDNumericShape(recv)
+	if !ok {
+		return nil
+	}
+	return lanes
 }
 
 func simdOperationKey(name string, sig *types.Signature) (simdKey, types.Type) {

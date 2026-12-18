@@ -2296,7 +2296,13 @@ func (p *context) compileInstrOrValue(b llssa.Builder, iv instrOrValue, asValue 
 			break
 		}
 		nCap := p.compileValue(b, v.Cap)
-		ret = b.MakeSliceEx(t, nLen, nCap, !p.stackStorage(v))
+		if p.stackStorage(v) {
+			if buffer := p.sliceStackBuffer(v); buffer != nil {
+				ret = b.MakeSliceStackCapacity(t, nLen, nCap, buffer.Len())
+				break
+			}
+		}
+		ret = b.MakeSlice(t, nLen, nCap)
 	case *ssa.MakeMap:
 		var nReserve llssa.Expr
 		t := p.type_(v.Type(), llssa.GoDecl)
