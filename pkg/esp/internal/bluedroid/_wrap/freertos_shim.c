@@ -335,6 +335,21 @@ BaseType_t xQueueGenericSendFromISR(QueueHandle_t q, const void *item,
     return r;
 }
 
+BaseType_t xQueueSendToBackFromISR(QueueHandle_t q, const void *item,
+                                   BaseType_t *woken) {
+    return xQueueGenericSendFromISR(q, item, woken, 0);
+}
+
+BaseType_t xQueueSendToFrontFromISR(QueueHandle_t q, const void *item,
+                                    BaseType_t *woken) {
+    return xQueueGenericSendFromISR(q, item, woken, 1);
+}
+
+BaseType_t xQueueReset(QueueHandle_t q) {
+    /* nothing to drain: consumers own their buffers */
+    return pdPASS;
+}
+
 void vPortYieldFromISR(void) {
 }
 

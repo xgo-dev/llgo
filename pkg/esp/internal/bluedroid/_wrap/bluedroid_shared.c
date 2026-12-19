@@ -20,6 +20,21 @@
 extern void llgo_osal_intr_init(void);
 extern void llgo_bt_start_cpu1(void);
 extern void llgo_bt_stage_probe(int stage); /* BT bring-up PSRAM probe hook */
+
+/* SRAM-profile fallbacks. llgo_psram_heap_start and llgo_bt_stage_probe are
+ * defined strong in targets/device/esp/esp32s31-psram.c, an extra-file only
+ * the flash/PSRAM targets carry; the SRAM profiles (esp32s31-f-basic, the
+ * BT emulator profile) link the BT packages without that file. The weak
+ * definitions keep those links whole: the PSRAM heap start reads 0 (no
+ * PSRAM heap exists on an SRAM profile), and the stage probe idles - the
+ * same shape as its strong definition whenever no probe buffer is armed. */
+__attribute__((weak)) uintptr_t llgo_psram_heap_start(void) {
+    return 0;
+}
+
+__attribute__((weak)) void llgo_bt_stage_probe(int stage) {
+    (void)stage;
+}
 extern coex_adapter_funcs_t g_coex_adapter_funcs;
 extern const uint32_t llgo_bluedroid_cfg_hash;
 
