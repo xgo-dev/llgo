@@ -15,7 +15,7 @@ import (
 // pay zero Flash and zero SRAM overhead.
 const LLGoFiles = "-Os -I${LLGO_PKG_DIR}/_inc -I${LLGO_PKG_DIR}/_inc/freertos -I${LLGO_PKG_DIR}/../blobs/esp32s31/_include -include string.h -include stdlib.h -include esp_misc_shims.h -include esp_compiler.h -Wno-macro-redefined -Wno-unused-function -Wno-unused-variable -Wno-deprecated-declarations: _wrap/osi_osal.c; _wrap/osal_intr.c; _wrap/phy_init_data.c; _wrap/btdm_osal_llgo.c; _wrap/freertos_shim.c; _wrap/bt_stack.c; _wrap/bt_clock.c; _wrap/cpu1.c; _wrap/bluedroid_shared.c"
 
-const LLGoPackage = "link: --start-group ${LLGO_PKG_DIR}/../blobs/esp32s31/_lib/libbluedroid_btdm.a ${LLGO_PKG_DIR}/../blobs/esp32s31/_lib/libbtdm_common.a ${LLGO_PKG_DIR}/../blobs/esp32s31/_lib/libbtbb.a ${LLGO_PKG_DIR}/../blobs/esp32s31/_lib/libbredr_app.a ${LLGO_PKG_DIR}/../blobs/esp32s31/_lib/libble_app.a ${LLGO_PKG_DIR}/../blobs/esp32s31/_lib/libphy.a ${LLGO_PKG_DIR}/../blobs/esp32s31/_lib/libcoexist.a ${LLGO_PKG_DIR}/../blobs/esp32s31/_lib/libidf_heap.a ${LLGO_PKG_DIR}/../blobs/esp32s31/_lib/libidf_log.a ${LLGO_PKG_DIR}/../blobs/esp32s31/_lib/libidf_libc.a ${LLGO_PKG_DIR}/../blobs/esp32s31/_lib/libidf_soc.a --wrap=_sbrk --wrap=wr_btdm_assert --wrap=heap_caps_malloc --wrap=heap_caps_free --wrap=heap_caps_calloc --wrap=__assert_func --wrap=r_sym_bt_gvLJK4crXTPEAF7nrRbG --wrap=r_btdm_task_init --wrap=btdm_osal_elem_mempool_init --wrap=r_sym_bt_XPuqTHliEO5V9xpR7aJR --wrap=r_sym_bt_AJP6s1I6EhaAHnz8n72F --wrap=r_sym_bt_waDX0omCE7oLuPVSoPOK --end-group -T ${LLGO_PKG_DIR}/../blobs/esp32s31/_rom/esp32s31.rom.api.ld -T ${LLGO_PKG_DIR}/../blobs/esp32s31/_rom/esp32s31.rom.coexist.ld -T ${LLGO_PKG_DIR}/../blobs/esp32s31/_rom/esp32s31.rom.ld -T ${LLGO_PKG_DIR}/../blobs/esp32s31/_rom/esp32s31.rom.libc.ld -T ${LLGO_PKG_DIR}/../blobs/esp32s31/_rom/esp32s31.rom.heap.ld -T ${LLGO_PKG_DIR}/../blobs/esp32s31/_rom/esp32s31.rom.libgcc.ld -T ${LLGO_PKG_DIR}/../blobs/esp32s31/_rom/esp32s31.rom.net80211.ld -T ${LLGO_PKG_DIR}/../blobs/esp32s31/_rom/esp32s31.rom.newlib-nano.ld -T ${LLGO_PKG_DIR}/../blobs/esp32s31/_rom/esp32s31.rom.newlib.ld -T ${LLGO_PKG_DIR}/../blobs/esp32s31/_rom/esp32s31.rom.phy.ld -T ${LLGO_PKG_DIR}/../blobs/esp32s31/_rom/esp32s31.rom.pp.ld -T ${LLGO_PKG_DIR}/../blobs/esp32s31/_rom/esp32s31.rom.rvfp.ld -T ${LLGO_PKG_DIR}/../blobs/esp32s31/_rom/esp32s31.rom.spiflash.ld -T ${LLGO_PKG_DIR}/../blobs/esp32s31/_rom/esp32s31.rom.version.ld"
+const LLGoPackage = "link: --start-group ${LLGO_PKG_DIR}/../blobs/esp32s31/_lib/libbluedroid_btdm.a ${LLGO_PKG_DIR}/../blobs/esp32s31/_lib/libbtdm_common.a ${LLGO_PKG_DIR}/../blobs/esp32s31/_lib/libbtbb.a ${LLGO_PKG_DIR}/../blobs/esp32s31/_lib/libbredr_app.a ${LLGO_PKG_DIR}/../blobs/esp32s31/_lib/libble_app.a ${LLGO_PKG_DIR}/../blobs/esp32s31/_lib/libphy.a ${LLGO_PKG_DIR}/../blobs/esp32s31/_lib/libcoexist.a ${LLGO_PKG_DIR}/../blobs/esp32s31/_lib/libidf_heap.a ${LLGO_PKG_DIR}/../blobs/esp32s31/_lib/libidf_log.a ${LLGO_PKG_DIR}/../blobs/esp32s31/_lib/libidf_libc.a ${LLGO_PKG_DIR}/../blobs/esp32s31/_lib/libidf_soc.a --wrap=_sbrk --wrap=wr_btdm_assert --wrap=heap_caps_malloc --wrap=heap_caps_free --wrap=heap_caps_calloc --wrap=__assert_func --end-group -T ${LLGO_PKG_DIR}/../blobs/esp32s31/_rom/esp32s31.rom.api.ld -T ${LLGO_PKG_DIR}/../blobs/esp32s31/_rom/esp32s31.rom.coexist.ld -T ${LLGO_PKG_DIR}/../blobs/esp32s31/_rom/esp32s31.rom.ld -T ${LLGO_PKG_DIR}/../blobs/esp32s31/_rom/esp32s31.rom.libc.ld -T ${LLGO_PKG_DIR}/../blobs/esp32s31/_rom/esp32s31.rom.heap.ld -T ${LLGO_PKG_DIR}/../blobs/esp32s31/_rom/esp32s31.rom.libgcc.ld -T ${LLGO_PKG_DIR}/../blobs/esp32s31/_rom/esp32s31.rom.net80211.ld -T ${LLGO_PKG_DIR}/../blobs/esp32s31/_rom/esp32s31.rom.newlib-nano.ld -T ${LLGO_PKG_DIR}/../blobs/esp32s31/_rom/esp32s31.rom.newlib.ld -T ${LLGO_PKG_DIR}/../blobs/esp32s31/_rom/esp32s31.rom.phy.ld -T ${LLGO_PKG_DIR}/../blobs/esp32s31/_rom/esp32s31.rom.pp.ld -T ${LLGO_PKG_DIR}/../blobs/esp32s31/_rom/esp32s31.rom.rvfp.ld -T ${LLGO_PKG_DIR}/../blobs/esp32s31/_rom/esp32s31.rom.spiflash.ld -T ${LLGO_PKG_DIR}/../blobs/esp32s31/_rom/esp32s31.rom.version.ld"
 
 var bootOnce sync.Once
 
@@ -41,8 +41,8 @@ func EnsureBoot() {
 		// references into the Go heap are invisible to the conservative
 		// scan (see tinygogc.GCDisabled). The SRAM window plus the whole
 		// PSRAM chip covers the session without reclaim.
-	// gc-disable: llgo_gc_disable is exported by the runtime (see below)
-	gcDisable()
+		// gc-disable: llgo_gc_disable is exported by the runtime (see below)
+		gcDisable()
 		psramHeapStartEarly()
 		// The blob's classic-BT timers arm through esp_timer (the shim maps
 		// it onto this package's timer registry). CPU1-side arms take the
@@ -52,13 +52,13 @@ func EnsureBoot() {
 		// every classic-stack timer dead (silent PSM3 accepts, missing
 		// L2CAP config requests). Start it unconditionally at bring-up.
 		timerKick()
-		// [GC PACER PROBE - NOT for commit] the 250 ms runtime.GC() pacer
-		// ran conservative collections mid-BT-operation; the blob's C-held
-		// references to Go heap objects are invisible to the stack scan, so
-		// live objects were freed and their memory zeroed on reuse (map
-		// iterators spinning on wiped buckets, staged slice headers trampled
-		// - the nvs write-gate wedge family). Baremetal GC falls back to
-		// collect-on-exhaustion while the pacer is off. 
+		// No collections for the whole BT session (see gcDisable above):
+		// a concurrent collector frees objects the blob still holds - its
+		// C-side references into the Go heap are invisible to the stack
+		// scan, so live objects were reclaimed and their memory zeroed on
+		// reuse (map iterators spinning on wiped buckets, staged slice
+		// headers trampled - the nvs write-gate wedge family). Baremetal
+		// GC falls back to collect-on-exhaustion while the pacer is off.
 	})
 }
 

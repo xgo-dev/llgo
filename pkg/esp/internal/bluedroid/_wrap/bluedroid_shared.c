@@ -197,16 +197,12 @@ static unsigned char llgo_v611_ctrl_cfg[192] = {
         return err;
     }
     llgo_bt_stage_probe(5); /* controller_enable(BTDM) done */
-    /* NOTE: llgo_bt_runtime_gate_handover (force_on=0 + POWER_ST/CONF1 to
-     * the reference values) regresses the enable path - with it wired the
-     * esp_bluedroid_enable future never completes; unwired (bring-up gate
-     * superset stays) the full chain runs through adv rc=0. Kept for the
-     * post-adv experiments. */
-    { extern int ets_printf(const char *, ...);
-      ets_printf("[P2G] broid_init enter\n"); }
+    /* NOTE: rewiring the runtime gate handover (force_on=0 + POWER_ST/
+     * CONF1 to the reference values) here regresses the enable path - with
+     * it wired the esp_bluedroid_enable future never completes; the
+     * bring-up gate superset stays and the full chain runs through adv
+     * rc=0. */
     err = esp_bluedroid_init();
-    { extern int ets_printf(const char *, ...);
-      ets_printf("[P2G] broid_init done rc=0x%x\n", (unsigned)err); }
     if (err != ESP_OK && err != ESP_ERR_INVALID_STATE) {
         printf("bluedroid: esp_bluedroid_init failed=%d\n", (int)err);
         esp_bt_controller_disable();
@@ -216,11 +212,7 @@ static unsigned char llgo_v611_ctrl_cfg[192] = {
     }
 
     llgo_bt_stage_probe(6); /* bluedroid_init done */
-    { extern int ets_printf(const char *, ...);
-      ets_printf("[P2G] broid_enable enter\n"); }
     err = esp_bluedroid_enable();
-    { extern int ets_printf(const char *, ...);
-      ets_printf("[P2G] broid_enable done rc=0x%x\n", (unsigned)err); }
 
     if (err != ESP_OK && err != ESP_ERR_INVALID_STATE) {
         printf("bluedroid: esp_bluedroid_enable failed=%d\n", (int)err);

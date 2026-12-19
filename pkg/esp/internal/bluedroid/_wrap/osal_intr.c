@@ -917,12 +917,6 @@ void llgo_osal_set_isr(int32_t n, void *f, void *arg) {
     if (n < 0 || (uint32_t)n >= OSAL_INT_COUNT) {
         return;
     }
-    {
-        char b[96];
-        int m = snprintf(b, sizeof b, "isr-reg: n=%d fn=%x arg=%x\n",
-                         (int)n, (unsigned)(uintptr_t)f, (unsigned)(uintptr_t)arg);
-        write(1, b, (size_t)m);
-    }
     s_rom_slots[n].fn = (osal_isr_fn)f;
     s_rom_slots[n].arg = arg;
     intr_handler_set((uint32_t)n, (void *)osal_rom_isr_thunk, &s_rom_slots[n]);

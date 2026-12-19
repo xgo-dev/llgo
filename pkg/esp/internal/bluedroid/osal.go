@@ -97,16 +97,6 @@ const timeBlocking = uint32(0xffffffff)
 // the message on the console (the emu/serial capture shows it). A hang, not
 // a silent continue: every current caller is a "this would deadlock or
 // corrupt state" condition.
-// btTrace is the bring-up trace hook (plain println: it goes straight to
-// the USB-serial console without touching the OSAL primitives).
-func btTrace(a string, id uintptr) {
-	// bring-up probe: the freertos_shim bridge helper mirrors the text to
-	// the ROM UART bridge (ets_printf), where the bench capture listens.
-	llgoBtUartBridgeWrite(a, id)
-}
-
-//go:linkname llgoBtUartBridgeWrite C.llgo_bt_uart_bridge_trace
-func llgoBtUartBridgeWrite(a string, id uintptr)
 
 // parkIdle idles the core for one interrupt interval. Every blocking OSAL
 // primitive calls it before parking: the controller half of the stack is
@@ -235,7 +225,6 @@ func allocSem(max, init uint32) uintptr {
 	sems = append(sems, s)
 	cSemInit(uintptr(len(sems)), max, init)
 	h := uintptr(len(sems)) | handleTagS
-	btTrace("semnew h=", h)
 	blkMu.Lock()
 	semOwner[h] = owner
 	blkMu.Unlock()
@@ -319,7 +308,6 @@ var semProbeCount [64]int
 func semTake(h uintptr, tickMs uint32) (ok bool) {
 	if h > 0 && h < 64 && semProbeCount[h] < 3 {
 		semProbeCount[h]++
-		btTrace("semTake h=", h)
 	}
 	cSpNote()
 	if semByHandle(h) == nil {
@@ -369,7 +357,6 @@ func semTake(h uintptr, tickMs uint32) (ok bool) {
 func semGive(h uintptr) bool {
 	if h > 0 && h < 64 && semProbeCount[h] < 6 {
 		semProbeCount[h]++
-		btTrace("semGive h=", h)
 	}
 	if semByHandle(h) == nil {
 		return false
@@ -473,7 +460,6 @@ func mutexUnlock(h uintptr) bool {
 	return true
 }
 
-
 // ---------------------------------------------------------------------------
 // queues
 // ---------------------------------------------------------------------------
@@ -525,7 +511,6 @@ func allocQueue(len_, itemSize uint32) uintptr {
 		wake:     make(chan struct{}),
 	}
 	queues = append(queues, q)
-	btTrace("qnew h=", uintptr(len(queues))|handleTagQ)
 	println("osal: qcreate h=", len(queues), "itemSize=", int(itemSize),
 		"q=", int(uintptr(unsafe.Pointer(q))))
 	return uintptr(len(queues)) | handleTagQ
@@ -564,10 +549,8 @@ var qsNullDrops uint32
 func queueSend(h uintptr, item uintptr, tickMs uint32, front bool) bool {
 	blkEnter("qsend")
 	defer blkLeave("qsend")
-	btTrace("qsendA h=", h)
 	q := queueByHandle(h)
 	if q == nil || item == 0 {
-		btTrace("qsend badq h=", h)
 		return false
 	}
 	// Work-item NULL-fn filter: the blob's osi_thread_run dispatches the
@@ -577,7 +560,6 @@ func queueSend(h uintptr, item uintptr, tickMs uint32, front bool) bool {
 	// loop (B4-FAULT-REPORT round 12).
 	if q.itemSize == 8 && *(*uint32)(unsafe.Pointer(item)) == 0 {
 		qsNullDrops++
-		btTrace("qsend NULLfn drop h=", h)
 		return true
 	}
 	ret := queueSendInner(h, item, tickMs, front)
@@ -590,10 +572,8 @@ func queueSend(h uintptr, item uintptr, tickMs uint32, front bool) bool {
 }
 
 func queueSendInner(h uintptr, item uintptr, tickMs uint32, front bool) bool {
-	btTrace("qsend h=", h)
 	q := queueByHandle(h)
 	if q == nil {
-		btTrace("qsend nil q h=", h)
 	}
 	prev := curTaskValue()
 	defer func() { slotSet(prev) }()
@@ -643,7 +623,6 @@ func queueSendInner(h uintptr, item uintptr, tickMs uint32, front bool) bool {
 	}
 }
 
-
 // queuePollSlice bounds one park while waiting for ISR-posted items (see
 // the package comment).
 const queuePollSlice = time.Millisecond
@@ -675,7 +654,6 @@ func queueBufGet(itemSize int) []byte {
 	/* defensive: a corrupt/negative itemSize must not reach unsafe.Slice
 	 * (panics kill the blob's task goroutines and hang bluedroid_init) */
 	if itemSize <= 0 || itemSize > 256 {
-		btTrace("qclamp itemSize=", uintptr(itemSize))
 		return make([]byte, 64)
 	}
 	queueBufMu.Lock()
@@ -712,7 +690,6 @@ func queueBufPut(b []byte) {
 const timerPollSlice = time.Millisecond
 
 func queueRecv(h uintptr, item uintptr, tickMs uint32) bool {
-	btTrace("qrecv h=", h)
 	blkEnter("qrecv")
 	defer blkLeave("qrecv")
 	qrCount++

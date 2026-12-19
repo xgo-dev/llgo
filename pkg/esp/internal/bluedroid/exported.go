@@ -142,9 +142,7 @@ func osalTaskCreateCommon(fn, name, param, handleOut uintptr, depth uint32) int3
 	go func() {
 		prev := setCurTask(t.id)
 		close(t.started) // creator may proceed once identity is installed
-		btTrace("task body enter id=", t.id)
 		runTask(t.fn, t.arg)
-		btTrace("task body returned id=", t.id)
 		setCurTask(prev)
 		// Library task body exited (e.g. osi_thread_run after osi_thread_stop).
 		// Return so the goroutine exits cleanly and its fiber stack can be
@@ -152,7 +150,6 @@ func osalTaskCreateCommon(fn, name, param, handleOut uintptr, depth uint32) int3
 		tombstone(t)
 	}()
 	<-t.started
-	btTrace("task create handed off id=", t.id)
 	storeHandle(handleOut, uintptr(unsafe.Pointer(t.tcb)))
 	return 1 // true, matching IDF's adapter return convention
 }
@@ -273,7 +270,6 @@ func osalQueueCreate(len_, itemSize uint32) uintptr {
 	if h == 0 {
 		// bring-up probe: a failed queue create here cascades into
 		// r_btdm_task_init's error path and the deinit walk fault
-		btTrace("queue create FAILED", 0)
 	}
 	// Mirror the item size for the C-side ISR ring (plain store; the ring
 	// must never call into Go from true ISR context).

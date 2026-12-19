@@ -173,19 +173,12 @@
 
 #include <string.h>
 
-/* [S31-BT-P2 probe - NOT for commit] BLE bring-up flow markers on the ROM
- * UART bridge; Go println has no visible console on this board. */
-extern int ets_printf(const char *, ...);
-static int s_dtm_probe_rc = -32768; /* no adv-complete yet */
+/* llgo_ble_dtm_rc backs the public ble.DtmRc diagnostic: the last rc the
+ * glue captured from a direct-test-mode transmitter arm. Nothing arms DTM
+ * in the current build, so the value stays at the no-capture sentinel. */
+static int s_dtm_probe_rc = -32768; /* no capture yet */
 int32_t llgo_ble_dtm_rc(void);
 int32_t llgo_ble_dtm_rc(void) { return (int32_t)s_dtm_probe_rc; }
-static void p2b_mark(const char *site, long v) {
-    ets_printf("[P2B] %s rc=0x%lx\n", site, v);
-}
-void llgo_ble_uart_trace(const char *s, int v);
-void llgo_ble_uart_trace(const char *s, int v) {
-    ets_printf("[RXB] %s %d\n", s ? s : "?", v);
-}
 #include <stdio.h>
 
 #include "sdkconfig.h"
@@ -1337,7 +1330,6 @@ static void bw_adv_start_now(void)
     s_adv_params.channel_map = ADV_CHNL_ALL;
     s_adv_params.adv_filter_policy = ADV_FILTER_ALLOW_SCAN_ANY_CON_ANY;
     esp_err_t e = esp_ble_gap_start_advertising(&s_adv_params);
-    p2b_mark("adv_start", (long)e);
     if (e != ESP_OK) {
         uint32_t op = s_adv_op;
         s_adv_op = 0;
@@ -1646,17 +1638,6 @@ static void bw_gap_cb(esp_gap_ble_cb_event_t event, esp_ble_gap_cb_param_t *para
             bw_addr_swap(addr, param->scan_rst.bda);
             bw_adv_push(addr, param->scan_rst.ble_addr_type,
                         (int8_t)param->scan_rst.rssi, data, len);
-            {
-                /* [S31-P4 probe: RX reverse check - NOT for commit] one
-                 * line per report: OUI bytes + RSSI + payload len */
-                static int s_rxb_cnt;
-                if (s_rxb_cnt < 12) {
-                    s_rxb_cnt++;
-                    ets_printf("[RXB] c=%d a=%02x:%02x:%02x rssi=%d len=%d\n",
-                        s_rxb_cnt, addr[5], addr[4], addr[3],
-                        (int)(int8_t)param->scan_rst.rssi, (int)len);
-                }
-            }
         } else if (param->scan_rst.search_evt == ESP_GAP_SEARCH_INQ_CMPL_EVT) {
             bw_on_scan_done(); /* the scan's duration ran out */
         }
@@ -1718,34 +1699,6 @@ static void bw_gap_cb(esp_gap_ble_cb_event_t event, esp_ble_gap_cb_param_t *para
         bw_adv_start_now();
         break;
     case ESP_GAP_BLE_ADV_START_COMPLETE_EVT:
-            p2b_mark("adv_cmpl_evt", (long)param->adv_start_cmpl.status);
-        if (param->adv_start_cmpl.status == ESP_BT_STATUS_SUCCESS) {
-            extern void llgo_bt_p2_regs_dump(void);
-            extern void llgo_bt_regi2c_dump(void);
-            extern void ets_delay_us(unsigned);
-            ets_delay_us(4000);
-            llgo_bt_p2_regs_dump(); /* [S31-P3 probe: live radio-state snapshot - NOT for commit] */
-            ets_delay_us(2000);
-            llgo_bt_regi2c_dump(); /* [S31-P4 probe: RFPLL/TXRF/BB analog read - NOT for commit] */
-            ets_delay_us(2000);
-            {
-                extern void llgo_bt_fe_tx_force(void);
-                llgo_bt_fe_tx_force(); /* [S31-P4 probe - NOT for commit] */
-            }
-            {
-                /* [S31-P4 probe: DTM continuous TX - NOT for commit] fires
-                 * the controller's own direct-test-mode transmitter on
-                 * channel 0 (2402 MHz), payload PRBS9 len 37. The pi4
-                 * scanner either floods with reports (TX alive) or stays
-                 * silent (TX hard-dead). */
-                extern int ets_printf(const char *, ...);
-                const esp_ble_dtm_tx_t dtm = { .tx_channel = 0x00u, .len_of_data = 0x25u, .pkt_payload = 0x00u };
-                int dtm_rc = (int)esp_ble_dtm_tx_start(&dtm);
-                s_dtm_probe_rc = dtm_rc;
-                ets_printf("[DTM] tx_start rc=%d\n", dtm_rc);
-                ets_delay_us(3000);
-            }
-        }
         {
             uint32_t op = s_adv_op;
             s_adv_op = 0;

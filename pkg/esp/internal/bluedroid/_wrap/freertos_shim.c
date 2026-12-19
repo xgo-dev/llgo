@@ -74,16 +74,11 @@ extern int32_t llgo_osal_timer_is_active(uintptr_t h);
 
 /* ---- tasks ---- */
 
-/* [S31-BT-P2 - NOT for commit] v6.1.1 libbt.a supplemental surface: the
- * v611 Bluedroid host reaches FreeRTOS through the full queue API (not the
- * reduced port the soft-float blob era needed) plus IDF log/heap hooks.
- * Queue ops map onto the OSAL entries; mutexes ride the queue primitives;
- * counting semaphores map onto the OSAL semaphores. */
-/* [S31-BT-P2 - NOT for commit] v6.1.1 libbt.a supplemental surface: the
- * v611 Bluedroid host reaches FreeRTOS through the full queue API plus
- * IDF log/heap hooks. Queue ops map onto the OSAL entries; mutexes ride
- * the queue primitives; counting semaphores map onto OSAL semaphores. */
-static void p2m(const char c);
+/* v6.1.1 libbt.a supplemental surface: the v611 Bluedroid host reaches
+ * FreeRTOS through the full queue API (not the reduced port the soft-float
+ * blob era needed) plus IDF log/heap hooks. Queue ops map onto the OSAL
+ * entries; mutexes ride the queue primitives; counting semaphores map onto
+ * the OSAL semaphores. */
 #define queueSEND_TO_FRONT 0
 #define queueSEND_TO_BACK 1
 
@@ -190,7 +185,6 @@ BaseType_t xQueueGenericSend(QueueHandle_t q, const void *item,
     default:
         return pdFALSE;
     }
-    p2m('S');
     /* Producer storage follows the consuming hart: a CPU1 consumer only
      * sees the C ring, a CPU0 consumer only the full-depth Go storage
      * (the HCI command pool alone is 183 deep - the 16-slot ring would
@@ -215,9 +209,7 @@ QueueHandle_t xQueueCreateCountingSemaphore(UBaseType_t max,
 QueueHandle_t xQueueCreateMutex(uint8_t recursive) {
     void *h;
     (void)recursive;
-    p2m('M');
     h = (void *)(uintptr_t)llgo_osal_mutex_create();
-    p2m('m');
     return (QueueHandle_t)h;
 }
 
@@ -235,7 +227,6 @@ BaseType_t xQueueSemaphoreTake(QueueHandle_t sem, TickType_t ticks) {
     case 0x30000000u:
         return llgo_osal_mutex_lock((uintptr_t)sem, (uint32_t)ticks) ? pdTRUE : pdFALSE;
     default:
-        p2m('T');
         return llgo_osal_semphr_take((uintptr_t)sem, (uint32_t)ticks) ? pdTRUE : pdFALSE;
     }
 }
@@ -441,19 +432,8 @@ int esp_system_get_time(void) {
  * bluedroid_shared.c reads a stable marker instead. */
 const uint32_t llgo_bluedroid_cfg_hash = 0x61311000u;
 
-/* [S31-BT-P2 probe - NOT for commit] host-stack bring-up flow markers:
- * the controller blob's post-bb init (bredr/ble stack enable, btdm task
- * spawn) has no source-level hooks, but every host task/queue it creates
- * funnels through here. Print once per site so the last [P2H] line on the
- * UART bridge dates how far the enable flow got. */
-static void p2h_mark(const char *site, const char *arg) {
-    extern int ets_printf(const char *, ...);
-    ets_printf("[P2H] %s %s\n", site, arg ? arg : "-");
-}
-
 BaseType_t xTaskCreate(TaskFunction_t fn, const char *name, uint32_t stack,
                        void *arg, UBaseType_t prio, TaskHandle_t *handle) {
-    p2h_mark("task", name);
     return llgo_osal_task_create((uintptr_t)fn, (uintptr_t)name, stack, (uintptr_t)arg,
                                  (uint32_t)prio, (uintptr_t)handle);
 }
@@ -501,10 +481,6 @@ void vTaskSetThreadLocalStoragePointerAndDelCallback(TaskHandle_t h, int idx, vo
 /* ---- queues ---- */
 
 QueueHandle_t xQueueCreate(UBaseType_t len, UBaseType_t itemSize) {
-    extern int ets_printf(const char *, ...);
-    extern void ets_delay_us(unsigned);
-    ets_printf("[QC] len=%u size=%u\n", (unsigned)len, (unsigned)itemSize);
-    ets_delay_us(1500);
     return (void *)llgo_osal_queue_create((uint32_t)len, (uint32_t)itemSize);
 }
 void vQueueDelete(QueueHandle_t q) { llgo_osal_queue_delete((uintptr_t)(uintptr_t)q); }
@@ -518,7 +494,6 @@ BaseType_t xQueueSendToBack(QueueHandle_t q, const void *item, TickType_t ticks)
     return llgo_osal_queue_send((uintptr_t)q, (uintptr_t)item, (uint32_t)ticks);
 }
 BaseType_t xQueueReceive(QueueHandle_t q, void *out, TickType_t ticks) {
-    p2m('R');
     /* CPU1 consumers (the controller's event/command pumps) receive
      * straight from the C ring - Go queue_recv from that hart corrupts the
      * runtime (heap pops and mutexes are CPU0-only). */
@@ -657,105 +632,6 @@ size_t llgo_heap4_largest_get(void) { return llgo_heap4_largest_req; }
 size_t llgo_heap4_min_remaining_get(void) { return llgo_heap4_min_remaining; }
 
 
-
-
-
-
-
-
-/* gvLJK free-miss probe: the unlink walk faults when the node is not in
- * the list. Log the node and the caller, then run the real walk. */
-void *__real_r_sym_bt_gvLJK4crXTPEAF7nrRbG(void *node);
-void *__wrap_r_sym_bt_gvLJK4crXTPEAF7nrRbG(void *node) {
-    extern int ets_printf(const char *, ...);
-    ets_printf("[GV] node=%p ra=%p\n", node, __builtin_return_address(0));
-    { extern void ets_delay_us(unsigned); ets_delay_us(4000); }
-    return __real_r_sym_bt_gvLJK4crXTPEAF7nrRbG(node);
-}
-
-
-
-
-/* task_init rung probes: XPuqTH/AJP6s/waDX0om sit between the eventq
- * init and the task-list insert; the rung that errors kills task_init. */
-int __real_r_sym_bt_XPuqTHliEO5V9xpR7aJR(void *a0);
-int __wrap_r_sym_bt_XPuqTHliEO5V9xpR7aJR(void *a0) {
-    int rc = __real_r_sym_bt_XPuqTHliEO5V9xpR7aJR(a0);
-    extern int ets_printf(const char *, ...);
-    extern void ets_delay_us(unsigned);
-    ets_printf("[R1] rc=%d\n", rc);
-    ets_delay_us(3000);
-    return rc;
-}
-int __real_r_sym_bt_AJP6s1I6EhaAHnz8n72F(void *a0);
-int __wrap_r_sym_bt_AJP6s1I6EhaAHnz8n72F(void *a0) {
-    int rc = __real_r_sym_bt_AJP6s1I6EhaAHnz8n72F(a0);
-    extern int ets_printf(const char *, ...);
-    extern void ets_delay_us(unsigned);
-    ets_printf("[R2] rc=%d\n", rc);
-    ets_delay_us(3000);
-    return rc;
-}
-int __real_r_sym_bt_waDX0omCE7oLuPVSoPOK(void *a0);
-int __wrap_r_sym_bt_waDX0omCE7oLuPVSoPOK(void *a0) {
-    int rc = __real_r_sym_bt_waDX0omCE7oLuPVSoPOK(a0);
-    extern int ets_printf(const char *, ...);
-    extern void ets_delay_us(unsigned);
-    ets_printf("[R3] rc=%d\n", rc);
-    ets_delay_us(3000);
-    return rc;
-}
-
-/* task_init return-code probe: the transport pool ladder inside returns
- * -2..-13; knowing which rung fails pins the missing memory. */
-int __real_r_btdm_task_init(void *cfg);
-int __wrap_r_btdm_task_init(void *cfg) {
-    int rc = __real_r_btdm_task_init(cfg);
-    extern int ets_printf(const char *, ...);
-    extern void ets_delay_us(unsigned);
-    ets_printf("[TI] task_init rc=%d\n", rc);
-    ets_delay_us(4000);
-    return rc;
-}
-
-
-/* bring-up phase markers: the last marker on the bridge before a fault
- * dates the osal call that killed task_init. */
-static void p2m(const char c) {
-    extern int ets_printf(const char *, ...);
-    ets_printf("[%c]\n", c);
-}
-
-
-/* elem_mempool_init return-code probe: -1/-3/-5/-7 = malloc fail,
- * -2/-4/-6/-8 = mempool_init fail (evt/evtq/co/sem/mutex rungs). */
-int __real_btdm_osal_elem_mempool_init(void *elem_num);
-int __wrap_btdm_osal_elem_mempool_init(void *elem_num) {
-    int rc = __real_btdm_osal_elem_mempool_init(elem_num);
-    extern int ets_printf(const char *, ...);
-    extern void ets_delay_us(unsigned);
-    ets_printf("[EM] rc=%d\n", rc);
-    ets_delay_us(4000);
-    return rc;
-}
-
-/* Bridge helper for the Go-side btTrace probe: mirror task-body trace
- * text to the ROM UART (the Go println goes to the unlistened CDC). */
-/* the llgo ABI passes a Go string as (ptr, len); the numeric id follows */
-void llgo_bt_uart_bridge_trace(const char *s, uintptr_t slen, uintptr_t id) {
-    extern int ets_printf(const char *, ...);
-    char buf[96];
-    unsigned n = (unsigned)slen;
-    if (n > sizeof(buf) - 24) {
-        n = sizeof(buf) - 24;
-    }
-    for (unsigned i = 0; i < n; i++) {
-        buf[i] = (s && s[i] >= 32 && s[i] < 127) ? s[i] : '?';
-    }
-    buf[n] = 0;
-    ets_printf("[BT] %s %u\n", buf, (unsigned)id);
-}
-
 /* The v6.1.1 blobs log via esp_log -> vprintf -> the runtime's stdout,
  * which on this baremetal target is a semihosting EBREAK (no bench
  * debugger = instant lockup). Route the IDF log component to the ROM
@@ -809,8 +685,6 @@ void *__wrap_heap_caps_calloc(unsigned long n, unsigned long size, unsigned int 
     extern void *llgo_osal_blob_calloc(size_t, size_t);
     return llgo_osal_blob_calloc((size_t)n, (size_t)size);
 }
-
-
 
 
 /* The master-tree host ble.c calls the VS-event/scheduler api_* layer,

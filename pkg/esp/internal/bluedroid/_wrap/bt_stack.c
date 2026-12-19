@@ -95,13 +95,6 @@ int llgo_bt_intr_alloc(int src, int flags, bt_intr_fn fn, void *arg, void **hand
 
 int llgo_bt_intr_alloc(int src, int flags, bt_intr_fn fn, void *arg, void **handle_out) {
     (void)flags;
-    extern int ets_printf(const char *, ...);
-    extern void ets_delay_us(unsigned);
-    ets_printf("[IA] src=%d fn=%p out=%p used=%d%d%d%d%d%d%d%d\n", src,
-               (void *)fn, (void *)handle_out, btdm_line_used[2], btdm_line_used[3],
-               btdm_line_used[4], btdm_line_used[5], btdm_line_used[6],
-               btdm_line_used[7], btdm_line_used[8], btdm_line_used[9]);
-    ets_delay_us(3000);
     if (!handle_out) {
         return -1;
     }
@@ -113,7 +106,6 @@ int llgo_bt_intr_alloc(int src, int flags, bt_intr_fn fn, void *arg, void **hand
         llgo_osal_set_isr(line, (void *)fn, arg);
         llgo_osal_ints_on(1u << line);
         *handle_out = (void *)(uintptr_t)line;
-        llgo_bt_ets_printf("btdm: intr src=%d -> line %d\n", src, line);
         return 0;
     }
     return -1;
@@ -268,159 +260,16 @@ extern void bt_bb_v2_init_cmplx(int version_print);
 #define BTBB_ENABLE_VERSION_PRINT 1
 static uint8_t s_btbb_ref;
 
-/* [S31-BT-P2 forensic probe - NOT for commit] register-window dump right
- * before the blob's bt_bb_v2_init_cmplx, in the IDF-BT-DIFF.md format so the
- * working-state snapshot can be diffed bit by bit. Read-only: never writes
- * these windows (PMU holds R/W1S-type registers). ets_printf is the ROM's
- * polled UART0 writer, safe under the held critical section. */
-extern int ets_printf(const char *fmt, ...);
-/* [P2S probe] init_cmplx internal callees, all exported by libbtbb.a */
-extern void bt_bb_v2_tx_set(unsigned arg);
-extern void bt_bb_v2_rx_set(unsigned arg);
-extern void set_gauss_coeff_1m(void);
-extern void set_gauss_coeff_2m(void);
-extern void bt_bb_set_le_tx_on_delay(unsigned arg);
-extern void bt_bb_tx_cca_period(unsigned a, unsigned b);
-extern void bt_bb_set_zb_tx_on_delay(unsigned arg);
-extern void bt_bb_coex_config(void);
-extern void bt_bb_cca_config(void);
-extern void bt_bb_v2_version(void);
-extern void zb_rx_v0_0_set(void);
-
-static void bt_p2_regs_dump(void);
-void llgo_bt_p2_regs_dump(void);
-void llgo_bt_p2_regs_dump(void) { bt_p2_regs_dump(); }
-
-/* [S31-P4 probe: analog-I2C bridge dump - NOT for commit] Same cycle as
- * esp_hal_regi2c/esp32s31 regi2c_impl.c: ANA_MST base 0x2010F800, CONF1
- * +0x1c (slave enable, sel shift 2), CONF2 +0x20 (controller ownership,
- * sel shift 4), CTRL word busy=b25 wr=b24 data=b16 addr=b8 slave=b0. */
-static unsigned r2c_read(unsigned block, unsigned reg) {
-    unsigned maskbit;
-    switch (block) {
-    case 0x67u: maskbit = 1u << 0; break;
-    case 0x6Bu: maskbit = 1u << 1; break;
-    case 0x62u: maskbit = 1u << 3; break;
-    case 0x66u: maskbit = 1u << 5; break;
-    default:    maskbit = 1u << 0; break;
-    }
-    volatile uint32_t *mst = (volatile uint32_t *)0x2010F800u;
-    unsigned sel = (mst[0x20u / 4u] & (maskbit << 4)) ? 0u : 1u;
-    mst[0x1Cu / 4u] = ~(maskbit << 2) & 0xFFFFFFu;
-    volatile uint32_t *ctrl = mst + sel;
-    for (int i = 0; i < 20000 && (*ctrl & (1u << 25)); i++) {
-    }
-    *ctrl = (block & 0xFFu) | ((reg & 0xFFu) << 8);
-    for (int i = 0; i < 20000 && (*ctrl & (1u << 25)); i++) {
-    }
-    return (*ctrl >> 16) & 0xFFu;
-}
-
-extern void ets_delay_us(unsigned);
-void llgo_bt_fe_tx_force(void);
-void llgo_bt_fe_tx_force(void) {
-    /* [S31-P4 probe: TX-bits experiment - NOT for commit] The working
-     * reference carries bits our FE state lacks (p4-diff.txt):
-     * FE_AGC +0x4c bits 8,9 and +0x98 bits 0,2,4. Set them post-adv and
-     * re-dump to see whether the TX path wakes. Read-modify-write only. */
-    volatile uint32_t *fe = (volatile uint32_t *)0x20100800u;
-    ets_printf("[TXF] pre 4c=%08x 98=%08x\n", fe[0x4cu / 4u], fe[0x98u / 4u]);
-    fe[0x4cu / 4u] |= 0x00000300u;
-    fe[0x98u / 4u] |= 0x00000035u;
-    ets_printf("[TXF] post 4c=%08x 98=%08x\n", fe[0x4cu / 4u], fe[0x98u / 4u]);
-    ets_delay_us(3000);
-}
-
-void llgo_bt_regi2c_dump(void);
-void llgo_bt_regi2c_dump(void) {
-    extern int ets_printf(const char *, ...);
-    extern void ets_delay_us(unsigned);
-    static const struct { unsigned blk; const char *name; int regs; } blk[] = {
-        { 0x62u, "RFPLL", 16 }, { 0x6Bu, "TXRF", 16 }, { 0x67u, "BB", 16 },
-    };
-    for (unsigned b = 0; b < 3u; b++) {
-        for (int r = 0; r < blk[b].regs; r += 4) {
-            ets_printf("[REG2] %s r=%02x %02x %02x %02x %02x\n", blk[b].name, r,
-                r2c_read(blk[b].blk, (unsigned)r), r2c_read(blk[b].blk, (unsigned)r + 1u),
-                r2c_read(blk[b].blk, (unsigned)r + 2u), r2c_read(blk[b].blk, (unsigned)r + 3u));
-            ets_delay_us(2000);
-        }
-    }
-    for (int r = 0; r < 11; r += 4) {
-        ets_printf("[REG2] BBPLL r=%02x %02x %02x %02x %02x\n", r,
-            r2c_read(0x66u, (unsigned)r), r2c_read(0x66u, (unsigned)r + 1u),
-            r2c_read(0x66u, (unsigned)r + 2u), r2c_read(0x66u, (unsigned)r + 3u));
-        ets_delay_us(2000);
-    }
-    for (int r = 0; r < 8; r += 4) {
-        ets_printf("[REG2] SDM r=%02x %02x %02x %02x %02x\n", r,
-            r2c_read(0x63u, (unsigned)r), r2c_read(0x63u, (unsigned)r + 1u),
-            r2c_read(0x63u, (unsigned)r + 2u), r2c_read(0x63u, (unsigned)r + 3u));
-        ets_delay_us(2000);
-    }
-}
-static void bt_p2_regs_dump(void) {
-    static const struct { const char *name; unsigned base; int words; } win[] = {
-        { "MODEM_SYSCON",  0x20109C00u, 0x100 / 4 },
-        { "MODEM_LPCON",   0x2010F000u, 16 },
-        { "HP_SYS_CLKRST", 0x20587000u, 0x1b0 / 4 },
-        { "PMU",           0x20704000u, 0x210 / 4 },
-        { "LP_I2C_ANA_MST", 0x20813000u, 16 },
-        { "FE_BASE",       0x20100000u, 0x200 / 4 },
-        { "FE_AGC",        0x20100800u, 0x100 / 4 },
-        { "BTBB",          0x20102c00u, 0x100 / 4 },
-        { "AGC_C0",        0x20107c00u, 0x100 / 4 },
-        { "BTMAC",         0x2010b000u, 0x100 / 4 },
-    };
-    for (unsigned w = 0; w < sizeof(win) / sizeof(win[0]); w++) {
-        ets_printf("[REG] %s @ %08x\n", win[w].name, win[w].base);
-        for (int i = 0; i < win[w].words; i += 4) {
-            ets_printf("+%02x: %08x %08x %08x %08x\n", (unsigned)(i * 4),
-                *(volatile uint32_t *)(uintptr_t)(win[w].base + (unsigned)(i + 0) * 4u),
-                *(volatile uint32_t *)(uintptr_t)(win[w].base + (unsigned)(i + 1) * 4u),
-                *(volatile uint32_t *)(uintptr_t)(win[w].base + (unsigned)(i + 2) * 4u),
-                *(volatile uint32_t *)(uintptr_t)(win[w].base + (unsigned)(i + 3) * 4u));
-        }
-    }
-    ets_printf("[REG] dump done\n");
-    /* [S31-BT-P2 probe] blind-zone extension: the windows below were never
-     * compared against IDF. Read-only. */
-    volatile uint32_t *pu = (volatile uint32_t *)0x20704000u;
-    for (int i = 0x120 / 4; i < 0x148 / 4; i += 4) {
-        ets_printf("[REGX] pu+%02x: %08x %08x %08x %08x\n", (unsigned)(i * 4),
-            pu[i], pu[i + 1], pu[i + 2], pu[i + 3]);
-    }
-    ets_printf("[REGX] pu+208: %08x\n", pu[0x208u / 4u]); /* ANA_PERI_PWR_CTRL: XPD/RSTB_PERIF_I2C b30/31 */
-    volatile uint32_t *hp = (volatile uint32_t *)0x20587000u;
-    static const unsigned hpo[] = { 0x168, 0x174, 0x178, 0x17c, 0x180,
-        0x184, 0x188, 0x18c, 0x190, 0x194, 0x198, 0x19c, 0x1a0, 0x1e0,
-        0x1f8, 0x1fc };
-    for (unsigned k = 0; k < sizeof(hpo) / sizeof(hpo[0]); k += 4) {
-        ets_printf("[REGX] hp+%03x: %08x %08x %08x %08x\n", hpo[k],
-            hp[hpo[k] / 4], hp[hpo[k + 1] / 4], hp[hpo[k + 2] / 4], hp[hpo[k + 3] / 4]);
-    }
-    /* [S31-BT-P2 probe] domain probes: one read per modem sub-block, print
-     * BEFORE each read - the last line before silence names the dead block.
-     * LAST: 0x20107cd0, the wifi-AGC address bt_agc_gain_set reads. */
-    ets_printf("[P2] dom fe000 =%08x\n", *(volatile uint32_t *)0x20100000u);
-    ets_printf("[P2] dom fe870 =%08x\n", *(volatile uint32_t *)0x20100870u);
-    ets_printf("[P2] dom bbc00 =%08x\n", *(volatile uint32_t *)0x20102c00u);
-    ets_printf("[P2] dom btb000 =%08x\n", *(volatile uint32_t *)0x2010b000u);
-    ets_printf("[P2] dom agccd0 pre\n");
-    ets_printf("[P2] dom agccd0 =%08x\n", *(volatile uint32_t *)0x20107cd0u);
-}
-
 void esp_btbb_enable(void) {
-    ets_printf("[P2F] btbb_enable enter\n");
     llgo_osal_crit_enter();
     if (s_btbb_ref == 0) {
-        /* [S31-P4 probe: pmu_init param transplant - NOT for commit]
-         * The working IDF carries these R/W pmu params set by
-         * esp_hw_support pmu_init(); our bare-metal boot leaves them at
-         * reset defaults. ICG_MODEM=0 means the modem clock domain is
-         * gated in HP_ACTIVE - the RF never gets its clock. RO readback
-         * registers (+0x34) and W1S/W1C cells are deliberately left
-         * alone. Values are verbatim from the p4-idf3 reference dump. */
+        /* pmu_init state transplant: the bare-metal boot skips esp_hw_support
+         * pmu_init(), so the HP regulator/ICG targets stay at reset defaults
+         * (dbias 24, ICG_MODEM=0) while IDF runs dbias 26 with the modem
+         * clock un-gated - ICG_MODEM=0 gates the modem clock domain off in
+         * HP_ACTIVE and the RF never gets its clock. RO readback registers
+         * (+0x34) and W1S/W1C cells are deliberately left alone. Values are
+         * verbatim from the working IDF reference dump. */
         *(volatile uint32_t *)0x20704014u = 0x80000000u; /* ICG_MODEM */
         *(volatile uint32_t *)0x20704018u = 0x00800000u; /* HP_SYS_CNTL */
         *(volatile uint32_t *)0x2070401Cu = 0x19c00000u; /* HP_CK_POWER */
@@ -432,9 +281,7 @@ void esp_btbb_enable(void) {
          * boot inside phy init - the pulse needs the full pmu_init ramp
          * sequence around it. The measured dbias stays 24 vs the
          * reference 26; open item for the pmu_init port. */
-        bt_p2_regs_dump(); /* [S31-BT-P2 forensic probe - NOT for commit] */
         bt_bb_v2_init_cmplx(BTBB_ENABLE_VERSION_PRINT);
-        ets_printf("[P2] bb_v2_init_cmplx done\n");
             }
     s_btbb_ref++;
     llgo_osal_crit_exit();
@@ -463,7 +310,7 @@ void esp_phy_enable(int module) {
          * gated again by the time the blob's first BB access lands (reads
          * to 0x20102xxx then hang the whole HP bus, CPU0 and CPU1 with it).
          * Keep the BT-domain clocks forced on for the life of the radio. */
-        /* [P2 bring-up gates] keep the BT+wifi domain clocks forced on
+        /* Bring-up gates: keep the BT+wifi domain clocks forced on
          * through the bring-up; bluedroid_shared drops to the IDF runtime
          * gate state once esp_bt_controller_enable has returned (the
          * old-tree campaign proved a PERSISTENT force-on kills the radio,

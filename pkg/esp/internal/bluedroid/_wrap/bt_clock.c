@@ -167,7 +167,7 @@ void modem_clock_module_enable(shared_periph_module_t module) {
         break;
     case PERIPH_BT_APB_MODULE:
         /* BT_APB_CLOCK_DEPS: BT_APB, ETM, SOC_PLL_SOURCE_CG, BT_MAC */
-        { extern int ets_printf(const char *, ...); ets_printf("[P2F] apb_en\n"); } modem_syscon_ll_enable_bt_apb_clock(SYSCON, true);
+        modem_syscon_ll_enable_bt_apb_clock(SYSCON, true);
         modem_syscon_ll_enable_modem_sec_apb_clock(SYSCON, true);
         break;
     case PERIPH_PHY_MODULE:
@@ -210,8 +210,6 @@ void modem_clock_module_mac_reset(shared_periph_module_t module) {
     if (module != PERIPH_BT_MODULE) {
         return;
     }
-    { extern int ets_printf(const char *, ...);
-      ets_printf("[P2F] mac_reset enter\n"); }
     unsigned btck = btclk_crit();
     modem_syscon_ll_reset_btmac(SYSCON);
     modem_syscon_ll_reset_btmac_apb(SYSCON);
@@ -233,56 +231,7 @@ void modem_clock_select_lp_clock_source(shared_periph_module_t module,
     modem_lpcon_ll_enable_ble_rtc_timer_main_xtal(LPCON, src == MODEM_CLOCK_LPCLK_SRC_MAIN_XTAL);
     modem_lpcon_ll_enable_ble_rtc_timer_32k_xtal(LPCON, src == MODEM_CLOCK_LPCLK_SRC_XTAL32K);
     modem_lpcon_ll_set_ble_rtc_timer_divisor_value(LPCON, divider);
-    { extern int ets_printf(const char *, ...);
-      ets_printf("[P2F] lp_clk_sel src=%d div=%u conf=%08x\n", (int)src,
-          (unsigned)divider, LPCON->lp_timer_conf.val); }
     btclk_uncrit(btck);
-}
-
-/* [S31-BT-P2 probe - NOT for commit] runtime gate handover, instrumented.
- * Every previous handover variant clamped the FE domain map back to 0x4
- * (IDF snapshot or ICG_MAP_FE); this one is the first true all-0x6 +
- * FORCE_ON=0 handover. The PMU MAIN_STATE read dates which state the core
- * actually rests in (its ICG code decides whether map bit1 or bit2 gates). */
-void llgo_bt_runtime_gate_handover(void) {
-    extern int ets_printf(const char *, ...);
-    volatile uint32_t *pmu = (volatile uint32_t *)0x20704000u;
-    uint32_t ms = pmu[0x1c0u / 4u];
-    ets_printf("[P2G] enter pmu_state cur=%u tar=%u last=%u\n",
-        (unsigned)((ms >> 25) & 0x7fu), (unsigned)((ms >> 18) & 0x7fu),
-        (unsigned)((ms >> 11) & 0x7fu));
-    llgo_osal_crit_enter();
-    SYSCON->clk_conf_force_on.val = 0u;
-    ets_printf("[P2G] force_on cleared\n");
-    modem_syscon_ll_set_bt_icg_bitmap(SYSCON, 0x6u);
-    modem_syscon_ll_set_modem_periph_icg_bitmap(SYSCON, 0x6u);
-    modem_syscon_ll_set_fe_icg_bitmap(SYSCON, 0x6u);
-    modem_syscon_ll_set_ieee802154_icg_bitmap(SYSCON, 0x6u);
-    modem_syscon_ll_set_wifi_icg_bitmap(SYSCON, 0x6u);
-    modem_syscon_ll_set_modem_apb_icg_bitmap(SYSCON, 0x6u);
-    modem_lpcon_ll_set_coex_icg_bitmap(LPCON, 0x6u);
-    modem_lpcon_ll_set_i2c_master_icg_bitmap(LPCON, 0x6u);
-    /* CLK_CONF_POWER_ST (+0x0c) and CLK_CONF1 (+0x14) to the reference
-     * working values verbatim: bring-up left superset values (0xffffff00 /
-     * 0x003fffff) and the working reference runs 0x64646400 / 0x003fe080.
-     * CLK_CONF (+0x04) is already reference-equal and is NOT touched - the
-     * per-domain ICG map fields live there and a blind 0x6 rewrite would
-     * move them off the proven working state. */
-    SYSCON->clk_conf_power_st.val = 0x64646400u;
-    *(volatile uint32_t *)0x20109C14u = 0x003fe080u;
-    ets_printf("[P2G] maps all 0x6\n");
-    /* The per-domain st_map fields are latched: IDF's PMU driver pulses
-     * PMU_UPDATE_DIG_ICG_SWITCH (PMU+0xf8 bit28, write-trigger) after
-     * programming them. Without the pulse the maps stay at reset - every
-     * unforced modem access wedges (the Phase-2 agccd0 shape). */
-    { volatile uint32_t *sysclk = (volatile uint32_t *)0x20704000u;
-      sysclk[0xf8u / 4u] = (1u << 28);   /* PMU_IMM_SLEEP_SYSCLK.UPDATE_DIG_ICG_SWITCH */
-      sysclk[0x104u / 4u] = (1u << 31);  /* PMU_IMM_MODEM_ICG.UPDATE_DIG_ICG_MODEM_EN */ }
-    LPCON->clk_conf_force_on.val = 0x00000004u; /* I2C_MST only (IDF steady) */
-    LPCON->clk_conf_power_st.val = 0x66660000u;
-    ets_printf("[P2G] lpcon done\n");
-    llgo_osal_crit_exit();
-    ets_printf("[P2G] handover done\n");
 }
 
 void modem_clock_deselect_lp_clock_source(shared_periph_module_t module) {
