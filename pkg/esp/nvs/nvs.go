@@ -116,7 +116,7 @@ const (
 // and Error.Name as the diagnostic annotation, so code-style checks against
 // 0x102 keep working. The guard call sites wrap it with esperr.Wrap to name
 // the operation that hit it.
-var ErrInvalidArg = newSentinel("esp/nvs: invalid argument", errInvalidArg, "ESP_ERR_INVALID_ARG")
+var ErrInvalidArg *esperr.Error
 
 // The binding's own sentinels, the 0x75xx segment.
 var (
@@ -124,11 +124,11 @@ var (
 	// value buffer cannot carry (see MaxValue). The value stays intact in
 	// NVS; store it under a shape the binding reads (SplitBlob-like
 	// chunking is the caller's choice).
-	ErrTooLong = newSentinel("esp/nvs: value too long", errTooLong, "NVS_ERR_TOO_LONG")
+	ErrTooLong *esperr.Error
 	// ErrTooManyKeys reports a namespace with more keys than the glue's
 	// key table holds (see MaxKeys). Keys() refuses instead of returning a
 	// silent prefix.
-	ErrTooManyKeys = newSentinel("esp/nvs: too many keys", errTooManyKeys, "NVS_ERR_TOO_MANY_KEYS")
+	ErrTooManyKeys *esperr.Error
 )
 
 // newSentinel declares a semantic sentinel that keeps its historical
@@ -136,6 +136,17 @@ var (
 // (esperr.New is text-only; the glue still reports the code, the README
 // segment table pins it, and the demo's codeOf helper reads the fields off
 // the bare value).
+// initSentinels builds the sentinel block. It runs from Init, not from
+// package init: llgo never invokes this package's init, and the llgo
+// var-initializer context does not execute the cross-package call that
+// constructs an esperr value (both leave every sentinel nil, and every
+// key-value operation sits behind Init).
+func initSentinels() {
+	ErrInvalidArg = newSentinel("esp/nvs: invalid argument", errInvalidArg, "ESP_ERR_INVALID_ARG")
+	ErrTooLong = newSentinel("esp/nvs: value too long", errTooLong, "NVS_ERR_TOO_LONG")
+	ErrTooManyKeys = newSentinel("esp/nvs: too many keys", errTooManyKeys, "NVS_ERR_TOO_MANY_KEYS")
+}
+
 func newSentinel(text string, code int32, name string) *esperr.Error {
 	return esperr.NewSentinel(text, code, name)
 }
@@ -223,6 +234,7 @@ func hex6(v uint32) string {
 // recovery recipe, nvs_flash_erase followed by another init. That erase
 // WIPES EVERY NAMESPACE and runs only when nothing is readable anyway.
 func Init() error {
+	initSentinels()
 	return errOf(flashInit())
 }
 

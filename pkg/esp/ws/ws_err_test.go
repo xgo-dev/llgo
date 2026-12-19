@@ -17,6 +17,7 @@ import (
 // rendering with the code annotation, the code and ErrName fields, and
 // code-era matching against a raw 0x7Dxx literal.
 func TestSentinelCatalog(t *testing.T) {
+	initSentinels()
 	cases := []struct {
 		err  *esperr.Error
 		text string

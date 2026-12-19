@@ -136,6 +136,7 @@ func TestChanValidation(t *testing.T) {
 // raw-code Error (by code), and the rendering is the human text with the
 // code annotation.
 func TestErrorSegment(t *testing.T) {
+	initSentinels()
 	if esperr.Code(ErrNotInit) != 0x7301 {
 		t.Fatalf("ErrNotInit carries code 0x%X, want the touch segment value 0x7301", esperr.Code(ErrNotInit))
 	}

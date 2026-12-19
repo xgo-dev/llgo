@@ -186,65 +186,84 @@ var (
 	// match it with errors.Is - and keeps the 0x7B01 segment code on Error.Code
 	// as the diagnostic annotation, so code-style checks against the segment
 	// value keep working.
-	ErrTimeout = newSentinel("esp/ble: timeout", codeTimeout)
+	ErrTimeout *esperr.Error
 
 	// ErrNotReady reports a control call made before Init completed (or after
 	// Deinit): the host stack has no sync yet, so no GAP procedure can start.
 	// A semantic sentinel carrying the 0x7B02 segment code as its annotation.
-	ErrNotReady = newSentinel("esp/ble: not ready", codeNotReady)
+	ErrNotReady *esperr.Error
 
 	// ErrUnsupported reports that this firmware (or build) has no BLE at all: a
 	// host build, or an ESP-IDF firmware compiled without the NimBLE host. The
 	// glue reports ESP_ERR_NOT_SUPPORTED and the package renders it in this
 	// package's code space, where it can never be mistaken for a real status.
 	// A semantic sentinel carrying the 0x7F00 stub-tag code as its annotation.
-	ErrUnsupported = newSentinel("esp/ble: unsupported", codeUnsupported)
+	ErrUnsupported *esperr.Error
 
 	// ErrBadUUID reports a UUID value this package cannot use: a text form that is
 	// neither four hex digits nor the 36-character 128-bit form, or a zero UUID
 	// where a service or characteristic UUID is required. Argument-refusal
 	// sentinels ride under the operation's esperr.Wrap prefix.
-	ErrBadUUID = newSentinel("esp/ble: bad uuid", codeBadUUID)
+	ErrBadUUID *esperr.Error
 
 	// ErrBadValue reports a caller-side argument this package refuses before
 	// submitting anything: a zero value handle in a Characteristic, or a nil
 	// Subscription. It rides under the operation's esperr.Wrap prefix.
-	ErrBadValue = newSentinel("esp/ble: bad value", codeBadValue)
+	ErrBadValue *esperr.Error
 
 	// ErrBusy reports that another GATT procedure is still in flight. The ATT
 	// bearer carries one outstanding request per connection, and this package's
 	// result slots are single, so a second procedure is refused instead of being
 	// queued behind the first. A semantic sentinel with the 0x7B05 annotation.
-	ErrBusy = newSentinel("esp/ble: busy", codeBusy)
+	ErrBusy *esperr.Error
 
 	// ErrBadProperty reports a characteristic whose properties do not allow the
 	// requested operation: write on a characteristic that declares neither write
 	// nor write-without-response, or a subscription on one that declares neither
 	// notify nor indicate. It rides under the operation's esperr.Wrap prefix.
-	ErrBadProperty = newSentinel("esp/ble: bad property", codeBadProperty)
+	ErrBadProperty *esperr.Error
 
 	// ErrNotFound reports a service that the last discovery did not report: a
 	// Characteristics call takes a UUID that Services returned for that same
 	// connection. A lookup miss, returned bare like the state sentinels.
-	ErrNotFound = newSentinel("esp/ble: not found", codeNotFound)
+	ErrNotFound *esperr.Error
 
 	// ErrTooLong reports a payload larger than one event or one ATT write carries
 	// (MaxData bytes). The value is refused rather than truncated. It rides
 	// under the operation's esperr.Wrap prefix.
-	ErrTooLong = newSentinel("esp/ble: too long", codeTooLong)
+	ErrTooLong *esperr.Error
 
 	// ErrTooMany reports a registry or argument count beyond what this package
 	// holds statically: more than MaxLocalServices services, MaxLocalChars
 	// characteristics, or an advertising payload that does not fit one legacy
 	// advertising packet even with the name moved to the scan response. It
 	// rides under the operation's esperr.Wrap prefix.
-	ErrTooMany = newSentinel("esp/ble: too many", codeTooMany)
+	ErrTooMany *esperr.Error
 )
 
 // newSentinel declares a semantic sentinel that keeps its historical segment
 // code on Error.Code as the annotation (esperr.New is text-only; the glue's
 // error-model doc pins the segment table, and code-era checks against the
 // segment values keep working through it).
+// initSentinels builds the sentinel block. It runs from Init, not from
+// package init: llgo never invokes this package's init, and the llgo
+// var-initializer context does not execute the cross-package call that
+// constructs an esperr value (both leave every sentinel nil, and Init's
+// own sync wait is the first consumer). ParseUUID needs no stack, so it
+// runs initSentinels itself before its ErrBadUUID refusals.
+func initSentinels() {
+	ErrTimeout = newSentinel("esp/ble: timeout", codeTimeout)
+	ErrNotReady = newSentinel("esp/ble: not ready", codeNotReady)
+	ErrUnsupported = newSentinel("esp/ble: unsupported", codeUnsupported)
+	ErrBadUUID = newSentinel("esp/ble: bad uuid", codeBadUUID)
+	ErrBadValue = newSentinel("esp/ble: bad value", codeBadValue)
+	ErrBusy = newSentinel("esp/ble: busy", codeBusy)
+	ErrBadProperty = newSentinel("esp/ble: bad property", codeBadProperty)
+	ErrNotFound = newSentinel("esp/ble: not found", codeNotFound)
+	ErrTooLong = newSentinel("esp/ble: too long", codeTooLong)
+	ErrTooMany = newSentinel("esp/ble: too many", codeTooMany)
+}
+
 func newSentinel(text string, code int32) *esperr.Error {
 	return esperr.NewSentinel(text, code, "")
 }
@@ -698,6 +717,7 @@ func (u UUID) String() string {
 // undashed) for a 128-bit one. Case does not matter, and a Bluetooth base-form
 // 128-bit UUID parses to its 16-bit alias. Anything else is ErrBadUUID.
 func ParseUUID(s string) (UUID, error) {
+	initSentinels()
 	if len(s) >= 2 && s[0] == '0' && (s[1] == 'x' || s[1] == 'X') {
 		s = s[2:]
 	}
@@ -1014,6 +1034,7 @@ func (s *Subscription) delivers(ev *Event) bool {
 // controller status when the sync's own address inference failed. A host reset
 // while Init waits is reported as BLE_HS_ECONTROLLER: nothing usable came up.
 func Init() error {
+	initSentinels()
 	sub := Subscribe(EvSync, EvReset)
 	defer sub.Close()
 	if err := espErr(initHost()); err != nil {

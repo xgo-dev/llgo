@@ -179,7 +179,7 @@ const errUnsupported = 0x7F00
 // behavior. It is the package's semantic sentinel - match it with
 // errors.Is - and it keeps the 0x7401 segment code on Error.Code as the
 // diagnostic annotation.
-var ErrGlueABI = newSentinel("esp/espnow: glue ABI mismatch", 0x7401, "LLGO_ERR_GLUE_ABI")
+var ErrGlueABI *esperr.Error
 
 // ErrTimeout reports a bounded wait that found nothing - a SendResult.Wait
 // whose bound passed with no send confirmation: ESP_ERR_TIMEOUT (0x107),
@@ -187,12 +187,22 @@ var ErrGlueABI = newSentinel("esp/espnow: glue ABI mismatch", 0x7401, "LLGO_ERR_
 // wifi.ErrTimeout carries; errors.Is matches them both). It is the
 // package's semantic sentinel - match it with errors.Is - and it keeps the
 // esp_err value on Error.Code and Error.Name as the diagnostic annotation.
-var ErrTimeout = newSentinel("esp/espnow: timeout", 0x107, "ESP_ERR_TIMEOUT")
+var ErrTimeout *esperr.Error
 
 // newSentinel declares a semantic sentinel that keeps its historical
 // pipeline code and ErrName name on Error.Code/Error.Name as the annotation
 // (esperr.New is text-only; the driver still reports the code, and the
 // demo's errText helper reads the fields off the bare value).
+// initSentinels builds the sentinel block. It runs from Init, not from
+// package init: llgo never invokes this package's init, and the llgo
+// var-initializer context does not execute the cross-package call that
+// constructs an esperr value (both leave every sentinel nil, and Init's own guard
+// is the first consumer).
+func initSentinels() {
+	ErrGlueABI = newSentinel("esp/espnow: glue ABI mismatch", 0x7401, "LLGO_ERR_GLUE_ABI")
+	ErrTimeout = newSentinel("esp/espnow: timeout", 0x107, "ESP_ERR_TIMEOUT")
+}
+
 func newSentinel(text string, code int32, name string) *esperr.Error {
 	return esperr.NewSentinel(text, code, name)
 }
@@ -373,6 +383,7 @@ func SetRecvHandler(fn func(from [6]uint8, data []byte)) {
 // (ESP_ERR_ESPNOW_INTERNAL when the WiFi task state is wrong, e.g. the
 // driver never started).
 func Init() error {
+	initSentinels()
 	if v := glueABI(); v != glueABIVersion {
 		return esperr.Wrap("espnow: init", ErrGlueABI)
 	}

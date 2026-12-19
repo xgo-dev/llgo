@@ -33,6 +33,7 @@ func TestDefaults(t *testing.T) {
 // identity) and against a raw-code Error (by code), and the rendering is the
 // human text with the code annotation.
 func TestErrorSegment(t *testing.T) {
+	initSentinels()
 	if got, want := ErrConsoleReserved.Error(), "esp/uart: console reserved (code 30721)"; got != want {
 		t.Fatalf("ErrConsoleReserved.Error() = %q, want %q", got, want)
 	}

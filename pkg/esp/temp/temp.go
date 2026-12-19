@@ -62,11 +62,20 @@ const errNotInstalled = 0x7201
 // glue's 0x7201 segment code on Error.Code as the diagnostic annotation, so
 // errors.As and esperr.Code still expose the number the C pipeline reported
 // and code-style checks against the segment value keep working.
-var ErrNotInstalled = newSentinel("esp/temp: not installed", errNotInstalled)
+var ErrNotInstalled *esperr.Error
 
 // newSentinel declares a semantic sentinel that keeps its historical
 // segment code on Error.Code as the annotation (esperr.New is text-only;
 // the glue still reports the code, and the README segment table pins it).
+// initSentinels builds the sentinel block. It runs from Start, not from
+// package init: llgo never invokes this package's init, and the llgo
+// var-initializer context does not execute the cross-package call that
+// constructs an esperr value (both leave every sentinel nil, and Start
+// is the package's only entry).
+func initSentinels() {
+	ErrNotInstalled = newSentinel("esp/temp: not installed", errNotInstalled)
+}
+
 func newSentinel(text string, code int32) *esperr.Error {
 	return esperr.NewSentinel(text, code, "")
 }
@@ -125,6 +134,7 @@ func Install(opts Opts) error {
 // an already-running sensor reports the driver's ESP_ERR_INVALID_STATE;
 // before Install, the glue reports ErrNotInstalled (0x7201).
 func Start() error {
+	initSentinels()
 	return errOf(start())
 }
 

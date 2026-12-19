@@ -1007,6 +1007,10 @@ func TestErrName(t *testing.T) {
 // match by pipeline code through errors.Is, and esperr.Code extracts the
 // code a value carries (including from a sibling package's sentinel).
 func TestSentinelErrors(t *testing.T) {
+	// Dial builds the tls sentinel block before its ErrNoRootCAs refusal
+	// (a nil Config never touches the network); the tls checks below need
+	// the block constructed.
+	_, _ = tls.Dial("127.0.0.1:65535", 1, nil)
 	// A plain esperr.Error built from the raw errno satisfies errors.Is
 	// against the sentinel that carries the same code.
 	if !errors.Is(&esperr.Error{Code: eagain, Name: "EAGAIN"}, ErrWouldBlock) {

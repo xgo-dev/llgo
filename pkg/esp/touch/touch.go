@@ -89,11 +89,20 @@ const errNotInit = 0x7301
 // 0x7301 segment code on Error.Code as the diagnostic annotation, so
 // errors.As and esperr.Code still expose the number the C pipeline
 // reported and code-style checks against the segment value keep working.
-var ErrNotInit = newSentinel("esp/touch: not initialized", errNotInit)
+var ErrNotInit *esperr.Error
 
 // newSentinel declares a semantic sentinel that keeps its historical
 // segment code on Error.Code as the annotation (esperr.New is text-only;
 // the glue still reports the code, and the README segment table pins it).
+// initSentinels builds the sentinel block. It runs from Init, not from
+// package init: llgo never invokes this package's init, and the llgo
+// var-initializer context does not execute the cross-package call that
+// constructs an esperr value (both leave every sentinel nil, and the
+// Init path is the first consumer).
+func initSentinels() {
+	ErrNotInit = newSentinel("esp/touch: not initialized", errNotInit)
+}
+
 func newSentinel(text string, code int32) *esperr.Error {
 	return esperr.NewSentinel(text, code, "")
 }
@@ -296,6 +305,7 @@ type ChanOpts struct {
 // (0x102) for an impossible configuration, ESP_ERR_INVALID_STATE (0x103)
 // when the controller is already allocated - Deinit first to re-init.
 func Init(opts Opts) error {
+	initSentinels()
 	return errOf(init_(int32(opts.ChargeTimes), int32(opts.DivNum),
 		int32(opts.PowerOnWaitUs), int32(opts.MeasIntervalUs),
 		int32(opts.MaxMeasTimeUs), int32(opts.OutMode)))

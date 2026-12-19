@@ -141,40 +141,54 @@ const (
 // sentinel - match it with errors.Is - and it keeps the glue's 0x7001
 // segment code on Error.Code as the diagnostic annotation, so errors.As
 // and esperr.Code still expose the number the C pipeline reported.
-var ErrNotInit = newSentinel("esp/adc: not initialized", errNotInit)
+var ErrNotInit *esperr.Error
 
 // ErrBadUnit reports a Unit outside the chip's two units (Unit1/Unit2).
 // The Go guard rejects the call before anything crosses into C; the glue
 // repeats the same segment value defensively.
-var ErrBadUnit = newSentinel("esp/adc: bad unit", errBadUnit)
+var ErrBadUnit *esperr.Error
 
 // ErrBadPin reports a pin that is not one of the S31's analog input pads
 // (GPIO42..57, see the package doc). The Go guard rejects the call before
 // anything crosses into C; the glue repeats the same segment value
 // defensively.
-var ErrBadPin = newSentinel("esp/adc: not an adc pin", errBadPin)
+var ErrBadPin *esperr.Error
 
 // ErrBadAtten reports an attenuation the S31 does not have. The converter
 // supports exactly one attenuation (Atten0dB); anything else is refused by
 // the Go guard, and the glue repeats the same segment value defensively.
-var ErrBadAtten = newSentinel("esp/adc: bad attenuation", errBadAtten)
+var ErrBadAtten *esperr.Error
 
 // ErrBadBitwidth reports a conversion width the S31 does not support. The
 // converter produces 17-bit results; Opts{Bitwidth} accepts Bitwidth17 and
 // BitwidthDefault (0, which the driver expands to 17), and refuses the
 // rest Go-side with the glue repeating the same segment value.
-var ErrBadBitwidth = newSentinel("esp/adc: bad bitwidth", errBadBitwidth)
+var ErrBadBitwidth *esperr.Error
 
 // ErrCaliUnavailable reports that ReadMillivolts could not obtain the
 // calibration handle the millivolt conversion needs (the line-fitting
 // scheme creation failed - in practice the driver's ESP_ERR_NO_MEM). The
 // binding never substitutes a nominal number for a failed calibration
 // read: the call fails instead.
-var ErrCaliUnavailable = newSentinel("esp/adc: calibration unavailable", errCaliUnavailable)
+var ErrCaliUnavailable *esperr.Error
 
 // newSentinel declares a semantic sentinel that keeps its historical
 // segment code on Error.Code as the annotation (esperr.New is text-only;
 // the glue still reports the code, and the README segment table pins it).
+// initSentinels builds the sentinel block. It runs from Init, not from
+// package init: llgo never invokes this package's init, and the llgo
+// var-initializer context does not execute the cross-package call that
+// constructs an esperr value (both leave every sentinel nil, and Init's own guard
+// is the first consumer).
+func initSentinels() {
+	ErrNotInit = newSentinel("esp/adc: not initialized", errNotInit)
+	ErrBadUnit = newSentinel("esp/adc: bad unit", errBadUnit)
+	ErrBadPin = newSentinel("esp/adc: not an adc pin", errBadPin)
+	ErrBadAtten = newSentinel("esp/adc: bad attenuation", errBadAtten)
+	ErrBadBitwidth = newSentinel("esp/adc: bad bitwidth", errBadBitwidth)
+	ErrCaliUnavailable = newSentinel("esp/adc: calibration unavailable", errCaliUnavailable)
+}
+
 func newSentinel(text string, code int32) *esperr.Error {
 	return esperr.NewSentinel(text, code, "")
 }
@@ -292,6 +306,7 @@ func DefaultOpts() Opts { return Opts{Bitwidth: Bitwidth17} }
 // driver can also report ESP_ERR_NO_MEM (0x101) for its handle
 // allocation.
 func Init(u Unit, opts Opts) error {
+	initSentinels()
 	if u != Unit1 && u != Unit2 {
 		return errOf(errBadUnit)
 	}

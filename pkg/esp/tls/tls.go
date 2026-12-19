@@ -265,31 +265,31 @@ var (
 	// ErrHandshakeTimeout: the handshake was still only making WANT progress
 	// when the dial's total budget (timeoutMs) ran out. The TCP layer was
 	// fine; the peer was too slow or the network too lossy.
-	ErrHandshakeTimeout = newSentinel("tls: handshake timeout", tlsHandshakeTimeout)
+	ErrHandshakeTimeout *esperr.Error
 	// ErrCertVerifyFailed: VERIFY_REQUIRED and the server failed
 	// verification: the chain does not verify against the CA (validity
 	// included), or the ServerName does not match the certificate's CN/SAN
 	// entries.
-	ErrCertVerifyFailed = newSentinel("tls: certificate verify failed", tlsCertVerifyFailed)
+	ErrCertVerifyFailed *esperr.Error
 	// ErrCaParseFailed: the CA PEM did not yield a usable certificate (hard
 	// parse error, or mbedtls reported a failed member in the PEM - any
 	// failed member rejects the whole parameter).
-	ErrCaParseFailed = newSentinel("tls: CA parse failed", tlsCaParseFailed)
+	ErrCaParseFailed *esperr.Error
 	// ErrWantPollExhausted: Close's bounded close_notify wait ended before
 	// the peer exchange completed. The fd and the context are released
 	// regardless - Close never fails to clean up; the error only reports
 	// that the graceful part did not finish.
-	ErrWantPollExhausted = newSentinel("tls: close notify wait exhausted", tlsWantPollExhausted)
+	ErrWantPollExhausted *esperr.Error
 	// ErrHandshake: any other fatal mbedtls error during the handshake
 	// (protocol failure, alert from the peer, out of memory) - the dial
 	// loop maps codes its table does not act on to this one. The setup
 	// phase never produces it: there the raw negative mbedtls code is
 	// passed through (see the error-model section above).
-	ErrHandshake = newSentinel("tls: handshake failed", tlsHandshakeFailure)
+	ErrHandshake *esperr.Error
 	// ErrPsaInitFailed: the glue's defensive psa_crypto_init call failed -
 	// the handshake has no random source. IDF initializes PSA at boot, so
 	// reaching this means the crypto subsystem itself is broken.
-	ErrPsaInitFailed = newSentinel("tls: PSA crypto init failed", tlsPsaInitFailed)
+	ErrPsaInitFailed *esperr.Error
 	// ErrNoRootCAs: the fail-closed dial. RootCAs was nil and
 	// InsecureSkipVerify false, so there is no way to authenticate the
 	// peer's identity - a bare-metal target has no system trust store to
@@ -297,12 +297,12 @@ var (
 	// exactly the hole a MITM with any certificate of the pinned CA would
 	// walk through. Raised before the dial touches the network; the glue
 	// carries the same refusal as a defense-in-depth check.
-	ErrNoRootCAs = newSentinel("tls: no root CAs", tlsNoRootCAs)
+	ErrNoRootCAs *esperr.Error
 	// ErrNoPeerCert: State() on a session that carries no peer certificate
 	// - the handshake is not over (or the conn is already closed), or the
 	// peer never sent one. (State reports the zero ConnectionState rather
 	// than the error; the sentinel exists so the code stays nameable.)
-	ErrNoPeerCert = newSentinel("tls: no peer certificate", tlsNoPeerCert)
+	ErrNoPeerCert *esperr.Error
 )
 
 // newSentinel declares a semantic sentinel that keeps its historical
@@ -310,6 +310,23 @@ var (
 // the diagnostic annotation (esperr.New is text-only; the glue still
 // reports the code, ErrName's table names it, and the code-field
 // diagnostics the demo probes print read the fields directly).
+// initSentinels builds the sentinel block. It runs from Dial (and the
+// deprecated TLSDial), not from package init: llgo never invokes this
+// package's init, and the llgo var-initializer context does not execute
+// the cross-package call that constructs an esperr value (both leave
+// every sentinel nil, and Dial's ErrNoRootCAs guard is the first
+// consumer).
+func initSentinels() {
+	ErrHandshakeTimeout = newSentinel("tls: handshake timeout", tlsHandshakeTimeout)
+	ErrCertVerifyFailed = newSentinel("tls: certificate verify failed", tlsCertVerifyFailed)
+	ErrCaParseFailed = newSentinel("tls: CA parse failed", tlsCaParseFailed)
+	ErrWantPollExhausted = newSentinel("tls: close notify wait exhausted", tlsWantPollExhausted)
+	ErrHandshake = newSentinel("tls: handshake failed", tlsHandshakeFailure)
+	ErrPsaInitFailed = newSentinel("tls: PSA crypto init failed", tlsPsaInitFailed)
+	ErrNoRootCAs = newSentinel("tls: no root CAs", tlsNoRootCAs)
+	ErrNoPeerCert = newSentinel("tls: no peer certificate", tlsNoPeerCert)
+}
+
 func newSentinel(text string, code int32) *esperr.Error {
 	return esperr.NewSentinel(text, code, ErrName(code))
 }
@@ -463,6 +480,7 @@ const closeBudgetMs = 500
 // one of the 0x7E00-class sentinels from the phases above, or
 // ErrHandshake for unmapped mbedtls failures.
 func Dial(addr string, timeoutMs int32, cfg *Config) (*TLSConn, error) {
+	initSentinels()
 	if timeoutMs <= 0 {
 		return nil, errOf(einval)
 	}
@@ -513,6 +531,7 @@ func Dial(addr string, timeoutMs int32, cfg *Config) (*TLSConn, error) {
 // Deprecated: use Dial with a Config (ServerName + RootCAs, or
 // InsecureSkipVerify for the VERIFY_NONE shape).
 func TLSDial(ip uint32, port uint16, timeoutMs int32, caPEM []byte) (*TLSConn, error) {
+	initSentinels()
 	if timeoutMs <= 0 {
 		return nil, errOf(einval)
 	}

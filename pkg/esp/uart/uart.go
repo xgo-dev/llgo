@@ -97,22 +97,34 @@ var (
 	// ErrConsoleReserved reports an Init on port 0, the console UART. The
 	// boot ROM and the IDF console own that port; the binding refuses it
 	// before the driver is touched. Use UART1+ for application traffic.
-	ErrConsoleReserved = newSentinel("esp/uart: console reserved", errConsoleReserved, "")
+	ErrConsoleReserved *esperr.Error
 	// ErrNotInit reports a call on a port the glue has not brought up
 	// (before Init, or after Deinit).
-	ErrNotInit = newSentinel("esp/uart: not initialized", errNotInit, "")
+	ErrNotInit *esperr.Error
 	// ErrTimeout reports a Read budget that elapsed with no byte received
 	// (the ESP_ERR_TIMEOUT domain, code 0x107).
-	ErrTimeout = newSentinel("esp/uart: timeout", 0x107, "ESP_ERR_TIMEOUT")
+	ErrTimeout *esperr.Error
 	// ErrBadValue reports an argument this side refuses before the glue
 	// runs (a negative timeout budget).
-	ErrBadValue = newSentinel("esp/uart: bad value", errBadValue, "")
+	ErrBadValue *esperr.Error
 )
 
 // newSentinel declares a semantic sentinel that keeps its segment code (and,
 // where the code belongs to the shared esp_err family, its ErrName-style
 // name) on the Error as the diagnostic annotation. esperr.New is text-only;
 // the glue still reports the code, and the README segment table pins it.
+// initSentinels builds the sentinel block. It runs from Init, not from
+// package init: llgo never invokes this package's init, and the llgo
+// var-initializer context does not execute the cross-package call that
+// constructs an esperr value (both leave every sentinel nil, and Init's own guard
+// is the first consumer).
+func initSentinels() {
+	ErrConsoleReserved = newSentinel("esp/uart: console reserved", errConsoleReserved, "")
+	ErrNotInit = newSentinel("esp/uart: not initialized", errNotInit, "")
+	ErrTimeout = newSentinel("esp/uart: timeout", 0x107, "ESP_ERR_TIMEOUT")
+	ErrBadValue = newSentinel("esp/uart: bad value", errBadValue, "")
+}
+
 func newSentinel(text string, code int32, name string) *esperr.Error {
 	return esperr.NewSentinel(text, code, name)
 }
@@ -214,6 +226,7 @@ func DefaultConfig() Config {
 // (0x102); a port already installed reports the driver's
 // ESP_ERR_INVALID_STATE (0x103) - Deinit first to re-install.
 func Init(p Port, txPin, rxPin int32, baud int32) error {
+	initSentinels()
 	if p == UART0 {
 		return esperr.Wrap("uart: init", ErrConsoleReserved)
 	}

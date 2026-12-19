@@ -123,7 +123,7 @@ import "github.com/xgo-dev/llgo/pkg/esp/esperr"
 // to name the operation that timed out. (The esp_err family keeps its own
 // code for the condition; the transports' ErrTimeout carries the lwip
 // ETIMEDOUT value instead.)
-var ErrTimeout = newSentinel("esp/wifi: timeout", 0x107, "ESP_ERR_TIMEOUT")
+var ErrTimeout *esperr.Error
 
 // ErrGlueABI reports a glue/binding contract mismatch: the wifi_glue.c a
 // firmware links was written for a different version of this package. The C
@@ -134,12 +134,22 @@ var ErrTimeout = newSentinel("esp/wifi: timeout", 0x107, "ESP_ERR_TIMEOUT")
 // arrives as one named error instead of as empty data minutes later. It is the
 // package's semantic sentinel - match it with errors.Is - and it keeps the
 // glue's 0x7F01 stub-segment code on Error.Code as the diagnostic annotation.
-var ErrGlueABI = newSentinel("esp/wifi: glue ABI mismatch", 0x7F01, "LLGO_ERR_GLUE_ABI")
+var ErrGlueABI *esperr.Error
 
 // newSentinel declares a semantic sentinel that keeps its historical
 // pipeline code and ErrName name on Error.Code/Error.Name as the annotation
 // (esperr.New is text-only; the driver still reports the code, and the
 // demos' errText helpers read the fields off the bare value).
+// initSentinels builds the sentinel block. It runs from Setup, not from
+// package init: llgo never invokes this package's init, and the llgo
+// var-initializer context does not execute the cross-package call that
+// constructs an esperr value (both leave every sentinel nil, and Setup's own guard
+// is the first consumer).
+func initSentinels() {
+	ErrTimeout = newSentinel("esp/wifi: timeout", 0x107, "ESP_ERR_TIMEOUT")
+	ErrGlueABI = newSentinel("esp/wifi: glue ABI mismatch", 0x7F01, "LLGO_ERR_GLUE_ABI")
+}
+
 func newSentinel(text string, code int32, name string) *esperr.Error {
 	return esperr.NewSentinel(text, code, name)
 }
@@ -404,6 +414,7 @@ const glueABIVersion = 2
 // thing it checks is that the glue speaks this package's contract - a mismatch
 // is ErrGlueABI and nothing else runs.
 func Setup() error {
+	initSentinels()
 	if v := glueABI(); v != glueABIVersion {
 		return esperr.Wrap("wifi: setup", ErrGlueABI)
 	}

@@ -20,6 +20,7 @@ import (
 // pass-through carrying the NVS family and the generic codes unnamed-shape
 // (named by ErrName, code stable).
 func TestErrorSegments(t *testing.T) {
+	initSentinels()
 	for _, c := range []struct {
 		err  error
 		code int32

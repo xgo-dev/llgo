@@ -21,6 +21,7 @@ import (
 // and ErrName fields the code-era diagnostics read, code-era matching
 // against a raw segment literal, and errOf's identity mapping.
 func TestSentinelCatalog(t *testing.T) {
+	initSentinels()
 	cases := []struct {
 		err  *esperr.Error
 		text string

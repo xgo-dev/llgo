@@ -247,6 +247,7 @@ func TestErrOfPinsErrorContract(t *testing.T) {
 // annotation reachable through errors.As and esperr.Code, matching both by
 // identity and by code, and isolation from unrelated sentinels.
 func TestSentinels(t *testing.T) {
+	initSentinels()
 	if got, want := ErrGlueABI.Error(), "esp/espnow: glue ABI mismatch (code 29697)"; got != want {
 		t.Fatalf("ErrGlueABI.Error() = %q, want %q", got, want)
 	}
@@ -262,6 +263,10 @@ func TestSentinels(t *testing.T) {
 			t.Fatalf("%v lost its ErrName annotation", s)
 		}
 	}
+	// Setup builds wifi's sentinel block on a host (the stub glue reports
+	// errUnsupported right after); the cross-package match below needs both
+	// blocks constructed.
+	_ = wifi.Setup()
 	if !errors.Is(ErrTimeout, wifi.ErrTimeout) || !errors.Is(wifi.ErrTimeout, ErrTimeout) {
 		t.Fatal("the 0x107 sentinels no longer match each other across packages")
 	}

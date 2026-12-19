@@ -39,6 +39,7 @@ func newTestSub(t *testing.T, kinds ...EventKind) *Subscription {
 // audio profiles), the esp domain where it overlaps (ESP_ERR_TIMEOUT), and
 // the stub tag above everything.
 func TestErrorSegments(t *testing.T) {
+	initSentinels()
 	for _, c := range []struct {
 		err  error
 		code int32

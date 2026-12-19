@@ -43,8 +43,17 @@ const (
 
 var (
 	// ErrInvalidTimeout reports a timeout outside [MinTimeoutMs, MaxTimeoutMs].
-	ErrInvalidTimeout = esperr.New("esp/wdt: invalid timeout")
+	ErrInvalidTimeout error
 )
+
+// initSentinels builds the sentinel block. It runs from Enable, not from
+// package init: llgo never invokes this package's init, and the llgo
+// var-initializer context does not execute the cross-package call that
+// constructs an esperr value (both leave every sentinel nil, and Enable's
+// own guard is the first consumer).
+func initSentinels() {
+	ErrInvalidTimeout = esperr.New("esp/wdt: invalid timeout")
+}
 
 func encodeConfig0(enable bool, extraFlags uint32) uint32 {
 	if !enable {
@@ -70,6 +79,7 @@ func timeoutTicks(timeoutMs uint32) uint32 {
 // Enable starts TIMG0 MWDT0 with a Stage 0 system-reset timeout of timeoutMs
 // milliseconds and immediately feeds the counter.
 func Enable(timeoutMs uint32) error {
+	initSentinels()
 	if timeoutMs < MinTimeoutMs || timeoutMs > MaxTimeoutMs {
 		return esperr.Wrap("wdt: enable", ErrInvalidTimeout)
 	}

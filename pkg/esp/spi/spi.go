@@ -131,24 +131,35 @@ const (
 // 0x7101 segment code on Error.Code as the diagnostic annotation, so
 // errors.As and esperr.Code still expose the number the C pipeline
 // reported and code-style checks against the segment value keep working.
-var ErrNotInit = newSentinel("esp/spi: not initialized", errNotInit)
+var ErrNotInit *esperr.Error
 
 // ErrBadFrequency reports a frequency outside the four exact rates the
 // binding accepts (Freq10MHz .. Freq80MHz). The Go guard rejects the call
 // before anything crosses into C; the glue repeats the same segment value
 // defensively. Like ErrNotInit it keeps the segment code on Error.Code.
-var ErrBadFrequency = newSentinel("esp/spi: bad frequency", errBadFrequency)
+var ErrBadFrequency *esperr.Error
 
 // ErrBusy reports the bus transaction lock in a state the call cannot
 // proceed from: AcquireBus on an already-held bus, ReleaseBus without a
 // held bus, or SetFrequency while the bus is held (the rebind must not
 // happen under a device that has the bus pinned). It keeps the glue's
 // 0x7103 segment code on Error.Code.
-var ErrBusy = newSentinel("esp/spi: bus busy", errBusy)
+var ErrBusy *esperr.Error
 
 // newSentinel declares a semantic sentinel that keeps its historical
 // segment code on Error.Code as the annotation (esperr.New is text-only;
 // the glue still reports the code, and the README segment table pins it).
+// initSentinels builds the sentinel block. It runs from Init, not from
+// package init: llgo never invokes this package's init, and the llgo
+// var-initializer context does not execute the cross-package call that
+// constructs an esperr value (both leave every sentinel nil, and Init's
+// own frequency and pin guards are the first consumers).
+func initSentinels() {
+	ErrNotInit = newSentinel("esp/spi: not initialized", errNotInit)
+	ErrBadFrequency = newSentinel("esp/spi: bad frequency", errBadFrequency)
+	ErrBusy = newSentinel("esp/spi: bus busy", errBusy)
+}
+
 func newSentinel(text string, code int32) *esperr.Error {
 	return esperr.NewSentinel(text, code, "")
 }
@@ -222,6 +233,7 @@ func validPin(p Pin) bool { return p >= 0 && p < 64 }
 // pins it cannot route, and ESP_ERR_NOT_FOUND (0x105) if its CS slots are
 // exhausted (never with one device).
 func Init(mosi, miso, sclk, cs Pin, hz uint32) error {
+	initSentinels()
 	if !validFreq(hz) {
 		return errOf(errBadFrequency)
 	}

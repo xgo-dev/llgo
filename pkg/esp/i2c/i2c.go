@@ -59,7 +59,7 @@ const errInvalidArg = 0x102
 // ESP_ERR_INVALID_ARG value (0x102) on Error.Code as the diagnostic
 // annotation, so code-style checks against 0x102 keep working. The guard
 // call sites wrap it with esperr.Wrap to name the operation that hit it.
-var ErrInvalidArg = newSentinel("esp/i2c: invalid argument", errInvalidArg)
+var ErrInvalidArg *esperr.Error
 
 // Other esp_err codes the package reports as sentinels, so a caller can name
 // the condition instead of the number. Each keeps its ESP code on Error.Code,
@@ -75,21 +75,33 @@ const (
 // a bus with no pull-ups. It carries ESP_ERR_TIMEOUT (0x107); the transport
 // family's esperr.ErrTimeout carries the lwip ETIMEDOUT (116) instead, because
 // they are different layers' idioms for the same condition.
-var ErrTimeout = newSentinel("esp/i2c: transfer timeout", errTimeout)
+var ErrTimeout *esperr.Error
 
 // ErrNotFound reports a NACK: the address byte reached the bus and no device
 // acknowledged it. That is the answer a scan records for an empty address, and
 // the code the ESP-IDF driver reports for the same condition
 // (ESP_ERR_NOT_FOUND, 0x105).
-var ErrNotFound = newSentinel("esp/i2c: address not acknowledged", errNotFound)
+var ErrNotFound *esperr.Error
 
 // errBusy is the watchdog refusal: another transfer still owns the bus.
-var errBusy = newSentinel("esp/i2c: bus busy", errInvalidState)
+var errBusy *esperr.Error
 
 // newSentinel declares a semantic sentinel that keeps its historical
 // pipeline code on Error.Code as the annotation (esperr.New is text-only;
 // the number stays inspectable for the drivers' own copies of the same
 // condition).
+// initSentinels builds the sentinel block. It runs from NewBus, not from
+// package init: llgo never invokes this package's init, and the llgo
+// var-initializer context does not execute the cross-package call that
+// constructs an esperr value (both leave every sentinel nil, and NewBus
+// is the package's only error entry).
+func initSentinels() {
+	ErrInvalidArg = newSentinel("esp/i2c: invalid argument", errInvalidArg)
+	ErrTimeout = newSentinel("esp/i2c: transfer timeout", errTimeout)
+	ErrNotFound = newSentinel("esp/i2c: address not acknowledged", errNotFound)
+	errBusy = newSentinel("esp/i2c: bus busy", errInvalidState)
+}
+
 func newSentinel(text string, code int32) *esperr.Error {
 	return esperr.NewSentinel(text, code, "")
 }
@@ -137,6 +149,7 @@ type Device struct {
 // reset values.
 // On error the Bus is nil and the error carries the esp_err code.
 func NewBus(sda, scl Pin) (*Bus, error) {
+	initSentinels()
 	var b Bus
 	if e := newBus(&b.handle, int32(sda), int32(scl)); e != 0 {
 		return nil, errOf(e)

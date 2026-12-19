@@ -188,20 +188,20 @@ var (
 	// response - malformed status line, a header bigger than the 512-byte
 	// response window, garbage after the header, or a missing required
 	// header. (A 101 with wrong Upgrade/Connection headers is ErrNotWS.)
-	ErrHandshake = newSentinel("ws: malformed handshake response", wsErrHandshake)
+	ErrHandshake *esperr.Error
 	// ErrNotWS: the response is HTTP but not a WebSocket upgrade - the
 	// status is not "101", or Upgrade/Connection do not carry the required
 	// tokens (websocket / upgrade). The classic shape when the far end is
 	// not a WebSocket server (a plain echo, a proxy, an error page).
-	ErrNotWS = newSentinel("ws: not a websocket upgrade", wsErrNotWS)
+	ErrNotWS *esperr.Error
 	// ErrAcceptKey: Sec-WebSocket-Accept did not equal
 	// base64(SHA-1(key + GUID)) for the key we sent - either the peer is
 	// broken or something in between answered.
-	ErrAcceptKey = newSentinel("ws: accept key mismatch", wsErrAcceptKey)
+	ErrAcceptKey *esperr.Error
 	// ErrTooBig: a data frame did not fit the caller's ReadMessage buffer.
 	// The frame was drained, so the connection stays usable; the message
 	// content is lost.
-	ErrTooBig = newSentinel("ws: frame too large", wsErrTooBig)
+	ErrTooBig *esperr.Error
 	// ErrProtocol: the peer violated the framing rules - a masked
 	// server-to-client frame, RSV bits set (an extension we did not
 	// negotiate), a fragmented or oversize control frame, an unknown
@@ -212,21 +212,21 @@ var (
 	// RFC 6455 section 7.1.7 SHOULD to answer a protocol error with a 1002
 	// close: a misaligned stream cannot promise a well-formed closing
 	// exchange.
-	ErrProtocol = newSentinel("ws: protocol error", wsErrProtocol)
+	ErrProtocol *esperr.Error
 	// ErrPeerClosed: the orderly end of a session, not a failure - the
 	// peer sent a close frame, we echoed it, the transport is closed.
 	// CloseCode carries the peer's code (1000 normal, 1001 going away,
 	// ...). Close() reports nil for this same event when WE initiated.
-	ErrPeerClosed = newSentinel("ws: peer closed", wsErrPeerClosed)
+	ErrPeerClosed *esperr.Error
 	// ErrConnDead: the underlying transport closed (or failed) without a
 	// WebSocket close frame - the RFC's abnormal closure. The transport is
 	// already gone; just stop using the WSConn.
-	ErrConnDead = newSentinel("ws: connection dead", wsErrConnDead)
+	ErrConnDead *esperr.Error
 	// ErrNoDeadline: the transport has no SetDeadline method, so the
 	// bounded-wait model cannot be honored - HandshakeURL refuses to run
 	// unbounded (its timeoutMs cannot be enforced) and WSConn.SetDeadline
 	// has nothing to forward to.
-	ErrNoDeadline = newSentinel("ws: no deadline support", wsErrNoDeadline)
+	ErrNoDeadline *esperr.Error
 )
 
 // newSentinel declares a semantic sentinel that keeps its historical
@@ -234,6 +234,23 @@ var (
 // the diagnostic annotation (esperr.New is text-only; the number stays
 // inspectable, and code-era matching and the code-field diagnostics keep
 // working).
+// initSentinels builds the sentinel block. It runs from
+// HandshakeURLHeaders (HandshakeURL forwards to it), not from package
+// init: llgo never invokes this package's init, and the llgo
+// var-initializer context does not execute the cross-package call that
+// constructs an esperr value (both leave every sentinel nil, and its
+// ErrClosed and ErrNoDeadline guards are the first consumers).
+func initSentinels() {
+	ErrHandshake = newSentinel("ws: malformed handshake response", wsErrHandshake)
+	ErrNotWS = newSentinel("ws: not a websocket upgrade", wsErrNotWS)
+	ErrAcceptKey = newSentinel("ws: accept key mismatch", wsErrAcceptKey)
+	ErrTooBig = newSentinel("ws: frame too large", wsErrTooBig)
+	ErrProtocol = newSentinel("ws: protocol error", wsErrProtocol)
+	ErrPeerClosed = newSentinel("ws: peer closed", wsErrPeerClosed)
+	ErrConnDead = newSentinel("ws: connection dead", wsErrConnDead)
+	ErrNoDeadline = newSentinel("ws: no deadline support", wsErrNoDeadline)
+}
+
 func newSentinel(text string, code int32) *esperr.Error {
 	return esperr.NewSentinel(text, code, ErrName(code))
 }
@@ -421,6 +438,7 @@ func HandshakeURL(c Conn, host, path string, timeoutMs int32) (*WSConn, error) {
 // endpoint issued, carried as "Authorization: Bearer <token>"; a local peer
 // passes "" and gets exactly HandshakeURL's request.
 func HandshakeURLHeaders(c Conn, host, path, extra string, timeoutMs int32) (*WSConn, error) {
+	initSentinels()
 	if c == nil {
 		return nil, ErrClosed
 	}
