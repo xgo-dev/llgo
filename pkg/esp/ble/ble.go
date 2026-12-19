@@ -246,9 +246,7 @@ var (
 // error-model doc pins the segment table, and code-era checks against the
 // segment values keep working through it).
 func newSentinel(text string, code int32) *esperr.Error {
-	e, _ := esperr.New(text).(*esperr.Error)
-	e.Code = code
-	return e
+	return esperr.NewSentinel(text, code, "")
 }
 
 // espErr turns one raw esp_err code into the error this package returns

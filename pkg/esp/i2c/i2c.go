@@ -91,9 +91,7 @@ var errBusy = newSentinel("esp/i2c: bus busy", errInvalidState)
 // the number stays inspectable for the drivers' own copies of the same
 // condition).
 func newSentinel(text string, code int32) *esperr.Error {
-	e, _ := esperr.New(text).(*esperr.Error)
-	e.Code = code
-	return e
+	return esperr.NewSentinel(text, code, "")
 }
 
 // errOf turns one backend result into the error this package returns (nil for

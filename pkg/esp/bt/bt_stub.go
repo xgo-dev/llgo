@@ -12,6 +12,9 @@ import (
 	"unsafe"
 )
 
+// cConsoleTrace stub: no UART bridge on non-baremetal targets.
+func cConsoleTrace(s string, v uintptr) { _ = s; _ = v }
+
 func glueABI() int32  { return glueABIVersion } // no contract on a host: let the stack check speak
 func initBT() int32   { return codeUnsupport }
 func deinitBT() int32 { return codeUnsupport }

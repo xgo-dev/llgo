@@ -194,10 +194,7 @@ var ErrTimeout = newSentinel("esp/espnow: timeout", 0x107, "ESP_ERR_TIMEOUT")
 // (esperr.New is text-only; the driver still reports the code, and the
 // demo's errText helper reads the fields off the bare value).
 func newSentinel(text string, code int32, name string) *esperr.Error {
-	e, _ := esperr.New(text).(*esperr.Error)
-	e.Code = code
-	e.Name = name
-	return e
+	return esperr.NewSentinel(text, code, name)
 }
 
 // Package-level bounds, straight from esp_now.h. They are pinned by the

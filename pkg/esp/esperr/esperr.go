@@ -210,6 +210,17 @@ func New(text string) error {
 	return e
 }
 
+// NewSentinel is New plus the historical pipeline-code annotations: a
+// package-level sentinel keeps its segment code (and ErrName-style name)
+// on the value the same way this package's own sentinels do. The pointer
+// return lets a package build its sentinel block from one helper, without
+// the error-interface assertion round-trip New would need.
+func NewSentinel(text string, code int32, name string) *Error {
+	e := &Error{Code: code, Name: name, text: text}
+	e.sentinel = e
+	return e
+}
+
 // Coded forwards a raw pipeline code (lwip errno, esp_err, negative
 // mbedtls code, h_errno) as the error value a binding returns (nil is the
 // caller's job: a zero code means ESP_OK/success and never becomes an

@@ -176,9 +176,7 @@ var ErrCaliUnavailable = newSentinel("esp/adc: calibration unavailable", errCali
 // segment code on Error.Code as the annotation (esperr.New is text-only;
 // the glue still reports the code, and the README segment table pins it).
 func newSentinel(text string, code int32) *esperr.Error {
-	e, _ := esperr.New(text).(*esperr.Error)
-	e.Code = code
-	return e
+	return esperr.NewSentinel(text, code, "")
 }
 
 // errOf turns one glue result into the error this package returns (nil for

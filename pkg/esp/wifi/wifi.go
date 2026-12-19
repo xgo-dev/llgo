@@ -141,10 +141,7 @@ var ErrGlueABI = newSentinel("esp/wifi: glue ABI mismatch", 0x7F01, "LLGO_ERR_GL
 // (esperr.New is text-only; the driver still reports the code, and the
 // demos' errText helpers read the fields off the bare value).
 func newSentinel(text string, code int32, name string) *esperr.Error {
-	e, _ := esperr.New(text).(*esperr.Error)
-	e.Code = code
-	e.Name = name
-	return e
+	return esperr.NewSentinel(text, code, name)
 }
 
 // errOf turns one glue result into the error this package returns (nil for

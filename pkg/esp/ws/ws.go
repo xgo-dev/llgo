@@ -235,10 +235,7 @@ var (
 // inspectable, and code-era matching and the code-field diagnostics keep
 // working).
 func newSentinel(text string, code int32) *esperr.Error {
-	e, _ := esperr.New(text).(*esperr.Error)
-	e.Code = code
-	e.Name = ErrName(code)
-	return e
+	return esperr.NewSentinel(text, code, ErrName(code))
 }
 
 // The transport error sentinels, re-exported from the shared esperr base

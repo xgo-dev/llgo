@@ -135,33 +135,44 @@ var (
 	// package's: the firmware's bt_glue.c copy and the Go package were not
 	// built from the same source. A semantic sentinel carrying the 0x7601
 	// segment code on Error.Code as the diagnostic annotation.
-	ErrGlueABI = newSentinel("esp/bt: glue abi mismatch", codeGlueABI)
+	ErrGlueABI *esperr.Error
 	// ErrNotReady reports a control call made before Init completed (or
 	// after Deinit): the controller is down, no SPP operation can start.
 	// A semantic sentinel with the 0x7602 segment annotation.
-	ErrNotReady = newSentinel("esp/bt: not ready", codeNotReady)
+	ErrNotReady *esperr.Error
 	// ErrBusy reports a concurrency guard: a second SPPAccept while one is
 	// already waiting (the MVP serves one connection at a time). A semantic
 	// sentinel with the 0x7603 segment annotation.
-	ErrBusy = newSentinel("esp/bt: busy", codeBusy)
+	ErrBusy *esperr.Error
 	// ErrTimeout reports a deadline that passed with the operation
 	// unfinished (ESP_ERR_TIMEOUT). A semantic sentinel that keeps the
 	// esp_err value (0x107) on Error.Code as the annotation.
-	ErrTimeout = newSentinel("esp/bt: timeout", codeTimeout)
+	ErrTimeout *esperr.Error
 	// ErrUnsupported is what a host build reports for every call: the
 	// value the stub bindings return, named above the esperr/ws/tls meta
 	// segments so it can never be mistaken for a real code. A semantic
 	// sentinel with the 0x7F00 stub-tag annotation.
-	ErrUnsupported = newSentinel("esp/bt: unsupported", codeUnsupport)
+	ErrUnsupported *esperr.Error
 )
+
+// initSentinels builds the sentinel block. It runs from Init, not from
+// package init: llgo never invokes this package's init, and the llgo
+// var-initializer context does not execute the cross-package call that
+// constructs an esperr value (both leave every sentinel nil, and Init's
+// own guard is the first consumer).
+func initSentinels() {
+	ErrGlueABI = newSentinel("esp/bt: glue abi mismatch", codeGlueABI)
+	ErrNotReady = newSentinel("esp/bt: not ready", codeNotReady)
+	ErrBusy = newSentinel("esp/bt: busy", codeBusy)
+	ErrTimeout = newSentinel("esp/bt: timeout", codeTimeout)
+	ErrUnsupported = newSentinel("esp/bt: unsupported", codeUnsupport)
+}
 
 // newSentinel declares a semantic sentinel that keeps its historical segment
 // code on Error.Code as the annotation (esperr.New is text-only; the glue
 // still reports the code, and the ErrName table pins the segment values).
 func newSentinel(text string, code int32) *esperr.Error {
-	e, _ := esperr.New(text).(*esperr.Error)
-	e.Code = code
-	return e
+	return esperr.NewSentinel(text, code, "")
 }
 
 // errOf turns one raw pipeline code into the error this package returns (nil
@@ -522,6 +533,7 @@ func (s *Subscription) delivers(ev *Event) bool {
 // that only uses GAP pays neither the profile's memory nor its mailbox
 // traffic.
 func Init() error {
+	initSentinels()
 	if glueABI() != glueABIVersion {
 		return ErrGlueABI
 	}

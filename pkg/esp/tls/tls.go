@@ -311,10 +311,7 @@ var (
 // reports the code, ErrName's table names it, and the code-field
 // diagnostics the demo probes print read the fields directly).
 func newSentinel(text string, code int32) *esperr.Error {
-	e, _ := esperr.New(text).(*esperr.Error)
-	e.Code = code
-	e.Name = ErrName(code)
-	return e
+	return esperr.NewSentinel(text, code, ErrName(code))
 }
 
 // The transport error sentinels, re-exported from the shared esperr base

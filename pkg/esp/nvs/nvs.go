@@ -137,10 +137,7 @@ var (
 // segment table pins it, and the demo's codeOf helper reads the fields off
 // the bare value).
 func newSentinel(text string, code int32, name string) *esperr.Error {
-	e, _ := esperr.New(text).(*esperr.Error)
-	e.Code = code
-	e.Name = name
-	return e
+	return esperr.NewSentinel(text, code, name)
 }
 
 // errOf turns one glue result into the error this package returns (nil for
