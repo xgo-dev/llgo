@@ -72,6 +72,14 @@ sed -e 's/^\( *case HCI_CMD_SP_OCF_READ_RSSI:\)$/\1 ;/' \
     -e 's/^\( *default:\)$/\1 ;/' \
     "$BT/porting_btdm/transport/src/hci_cmd_proc.c" > "$WORK/patched/hci_cmd_proc.c" 2>/dev/null || true
 
+# Patch fixed_queue.c for cross-hart list mutation safety (see the patch
+# script's docstring): the enqueue/dequeue list runs on both harts and the
+# recursive-mutex mirror cannot guarantee the critical section from CPU1,
+# so the mutation moves onto a hardware amoswap spinlock with the dequeue
+# credit issued under the same lock. Requires _zaamo on the blob march
+# (the S31 core implements the A extension). Idempotent.
+python3 "$DIR/patch_fixed_queue_xlock.py" "$BT/common/osi/fixed_queue.c"
+
 # Patch btc_spp.c: drain rx queue before freeing slot on CB-mode close (BTA_JV_RFCOMM_CLOSE_EVT)
 python3 - "$BD/btc/profile/std/spp/btc_spp.c" "$WORK/patched/btc_spp.c" <<'PY'
 import sys
@@ -210,7 +218,7 @@ fi
 RSP="$WORK/cflags.rsp"
 {
     printf -- '--target=riscv32-esp-elf\n'
-    printf -- '-march=rv32imc_zicsr\n'
+    printf -- '-march=rv32imc_zicsr_zaamo\n'
     printf -- '-mabi=ilp32\n'
     printf -- '-Os\n'
     printf -- '-ffunction-sections\n'

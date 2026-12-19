@@ -131,10 +131,34 @@ static inline BaseType_t shim_send_dispatch(QueueHandle_t q, const void *item, u
     }
 }
 
+/* A blob mutex take from CPU1 must block per the FreeRTOS contract: the
+ * fixed_queue/osi_event critical sections that file every RX frame assume
+ * the lock was held, and every osi_mutex_lock caller ignores the return,
+ * so a failed trylock silently runs those sections unlocked against
+ * concurrent CPU0 list updates. CPU0 holders never park inside a blob
+ * mutex section (the cooperative scheduler cannot preempt a holder that
+ * does not yield), so a bounded spin closes the wait. The bound only caps
+ * a pathological wedge; retries keep the CPU1 interrupt state untouched
+ * (the cell RMW inside cmut_lock masks its own IRQs only for the amoswap),
+ * so controller ISRs keep running while the take waits. On timeout the
+ * take reports failure, the same shape as the failed trylock it replaces. */
+#define SHIM_CMUT_SPIN_MAX 200000u
+
+static inline BaseType_t shim_cmut_take(QueueHandle_t q) {
+    for (unsigned spin = 0; spin < SHIM_CMUT_SPIN_MAX; spin++) {
+        if (llgo_osal_cmut_lock((uintptr_t)q, SHIM_CPU1_OWNER)) {
+            return pdTRUE;
+        }
+        for (volatile unsigned d = 0; d < 64u; d++) {
+        }
+    }
+    return pdFALSE;
+}
+
 static inline BaseType_t shim_take_dispatch(QueueHandle_t q) {
     switch ((uintptr_t)q & 0xF0000000u) {
     case 0x30000000u:
-        return llgo_osal_cmut_lock((uintptr_t)q, SHIM_CPU1_OWNER) ? pdTRUE : pdFALSE;
+        return shim_cmut_take(q);
     default:
         return llgo_osal_csem_take((uintptr_t)q) ? pdTRUE : pdFALSE;
     }
@@ -218,7 +242,7 @@ BaseType_t xQueueSemaphoreTake(QueueHandle_t sem, TickType_t ticks) {
 
 BaseType_t xQueueTakeMutexRecursive(QueueHandle_t m, TickType_t ticks) {
     if (shim_no_go()) {
-        return llgo_osal_cmut_lock((uintptr_t)m, SHIM_CPU1_OWNER) ? pdTRUE : pdFALSE;
+        return shim_cmut_take(m);
     }
     return llgo_osal_mutex_lock((uintptr_t)m, ticks);
 }

@@ -277,6 +277,9 @@ func cRingCount(h uintptr) uint32
 //go:linkname cQConsumer C.llgo_osal_q_consumer
 func cQConsumer(h uintptr) uint32
 
+//go:linkname cRingSizeHint C.llgo_osal_isr_ring_size_hint
+func cRingSizeHint(h uintptr) uint32
+
 // CPU1-staged timer arm requests, drained by the timer service goroutine.
 //
 //go:linkname cTimerArmPop C.llgo_osal_timer_arm_pop
@@ -594,11 +597,15 @@ func queueSendInner(h uintptr, item uintptr, tickMs uint32, front bool) bool {
 	}
 	prev := curTaskValue()
 	defer func() { slotSet(prev) }()
-	// Producer storage follows the consuming hart: CPU1 consumers only see
-	// the C ring, CPU0 consumers only this full-depth slice (the free-buffer
-	// pools rely on the depth - the HCI cmd pool alone is 183). The consumer
-	// hart pins on the first receive; before that, items land here.
-	if cQConsumer(h) == 2 {
+	// Ring-backed queues (every bluedroid queue: the eager C ring matches
+	// the full queue depth) use the ring as the SINGLE storage both harts
+	// consume. The former consumer-hart split - Go slice vs C ring by pin
+	// state - strands items when the first receive pins the other hart
+	// mid-fill: a CPU1 consumer reads the ring only, so the fill already
+	// sitting in the slice becomes invisible to it (observed as an
+	// HCI-command pool that ran empty at boot). Front-sends keep the slice:
+	// the ring is FIFO-only, and every front-posted queue is CPU0-consumed.
+	if cRingSizeHint(h) != 0 && !front {
 		if cRingPut(h, unsafe.Pointer(item), 0) != 0 {
 			qsAppends++
 			return true
