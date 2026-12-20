@@ -1,4 +1,4 @@
-//go:build windows
+//go:build windows && (!llgo || !coro || baremetal)
 
 /*
  * Copyright (c) 2026 The XGo Authors (xgo.dev). All rights reserved.

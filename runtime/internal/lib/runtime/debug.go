@@ -2,6 +2,10 @@ package runtime
 
 import llruntime "github.com/xgo-dev/llgo/runtime/internal/runtime"
 
+func gomaxprocsDefault() int {
+	return llruntime.CPUCount()
+}
+
 func NumCPU() int {
 	return gomaxprocsDefault()
 }

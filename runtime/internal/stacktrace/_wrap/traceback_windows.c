@@ -100,7 +100,20 @@ uintptr_t *llgo_traceback_thread_creator(void *raw, uintptr_t *count)
 void llgo_traceback_attach(void *raw)
 {
     thread_node *n = raw;
-    if (!n || current == n) return;
+    if (current == n) return;
+    if (!n) {
+#ifdef LLGO_CORO
+        /* A parked G may resume on a different worker. */
+        AcquireSRWLockExclusive(&registry_lock);
+        HANDLE old = current->thread;
+        current->thread = 0;
+        current->state = 4;
+        current = 0;
+        ReleaseSRWLockExclusive(&registry_lock);
+        if (old) CloseHandle(old);
+#endif
+        return;
+    }
     int reused = attached_once;
     attached_once = 1;
     if (!fault_buffer)

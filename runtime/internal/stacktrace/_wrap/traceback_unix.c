@@ -273,8 +273,22 @@ uintptr_t *llgo_traceback_thread_creator(void *raw, uintptr_t *count)
 void llgo_traceback_attach(void *raw)
 {
     thread_node *node = raw;
-    if (!node || current == node)
+    if (current == node)
         return;
+    if (!node) {
+#ifdef LLGO_CORO
+        /* G1 parks on M1. Its saved frames no longer belong to M1's stack. */
+        pthread_mutex_lock(&registry_lock);
+        current->attached = 0;
+        current->state = 4;
+        current = 0;
+        pthread_mutex_unlock(&registry_lock);
+#endif
+        return;
+    }
+#ifdef LLGO_CORO
+    int resumed = node->state == 4;
+#endif
     int reused = cached_thread_info;
     if (!reused) {
         pthread_once(&handler_once, install_handler);
@@ -315,11 +329,16 @@ void llgo_traceback_attach(void *raw)
     node->state = 2;
     current = node;
     pthread_mutex_unlock(&registry_lock);
-    /* Always ensure SIGURG is unblocked: a prior goroutine or C call on a
-     * pooled thread may have modified the thread signal mask. */
-    sigset_t mask;
-    sigemptyset(&mask); sigaddset(&mask, SIGURG);
-    pthread_sigmask(SIG_UNBLOCK, &mask, 0);
+    /* A fresh entry may inherit a blocked SIGURG from a prior C call.
+     * Resuming a parked G on an initialized worker keeps its current mask. */
+#ifdef LLGO_CORO
+    if (!reused || !resumed)
+#endif
+    {
+        sigset_t mask;
+        sigemptyset(&mask); sigaddset(&mask, SIGURG);
+        pthread_sigmask(SIG_UNBLOCK, &mask, 0);
+    }
     /* A reused pooled thread must start each new goroutine with errno == 0,
      * matching a freshly spawned OS thread (e.g. for cgo errno checks). */
     if (reused)

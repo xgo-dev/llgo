@@ -84,7 +84,7 @@ func wakeTimerSchedulerLocked(when int64) {
 		// A pending wake will recheck all mutations made before it reacquires
 		// the lock. Avoid further notifications until the next wait begins.
 		timerSchedulerWait = timerNotWaiting
-		timerSchedulerSignalLocked()
+		wakeTimerG()
 	}
 }
 
@@ -176,8 +176,7 @@ func timerSchedulerLoop() {
 	for {
 		if len(timerSchedulerHeap) == 0 {
 			timerSchedulerWait = timerWaitIndefinitely
-			timerSchedulerWaitIndefinitely()
-			timerSchedulerWait = timerNotWaiting
+			timerSchedulerSleep(0)
 			continue
 		}
 
@@ -186,8 +185,7 @@ func timerSchedulerLoop() {
 		if wait := timerSchedulerWaitDuration(st.r.when, now); wait > 0 {
 			timerSchedulerWait = timerWaitUntil
 			timerSchedulerWakeAt = now + wait
-			timerSchedulerWaitTimed(wait)
-			timerSchedulerWait = timerNotWaiting
+			timerSchedulerSleep(wait)
 			continue
 		}
 

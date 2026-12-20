@@ -90,13 +90,20 @@ func semaAcquire(addr *uint32) {
 			if value != 0 && latomic.CompareAndSwapUint32(addr, value, value-1) {
 				return
 			}
+			if handoffPOnWait {
+				entersyscall()
+			}
 			if err := psync.WaitUint32(addr, 0); err != 0 && !psync.WaitErrnoRetryable(err) {
 				// Avoid pinning a core in a tight spin if the kernel wait
 				// fails persistently (e.g. ENOMEM/EFAULT).
 				c.Usleep(100)
 			}
+			if handoffPOnWait {
+				exitsyscall()
+			}
 		}
 	}
+
 	for {
 		v := latomic.LoadUint32(addr)
 		if v != 0 && latomic.CompareAndSwapUint32(addr, v, v-1) {
@@ -104,17 +111,25 @@ func semaAcquire(addr *uint32) {
 		}
 		st := getSemaState(addr, true)
 		st.mu.Lock()
+		waited := false
 		for {
 			v = latomic.LoadUint32(addr)
 			if v != 0 {
 				if latomic.CompareAndSwapUint32(addr, v, v-1) {
 					st.mu.Unlock()
 					releaseSemaState(addr, st)
+					if handoffPOnWait && waited {
+						exitsyscall()
+					}
 					return
 				}
 				// Fast-path acquirers can change the count without st.mu. A
 				// failed CAS does not mean it is zero: recheck before sleeping.
 				continue
+			}
+			if handoffPOnWait && !waited {
+				entersyscall()
+				waited = true
 			}
 			st.waiters++
 			st.cond.Wait(&st.mu)
