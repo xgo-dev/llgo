@@ -858,6 +858,12 @@ func (p Function) DisableTailCalls() {
 	p.impl.AddFunctionAttr(attr)
 }
 
+// SetNoCoro marks this function body to keep its ordinary implementation.
+func (p Function) SetNoCoro() {
+	attr := p.Pkg.mod.Context().CreateStringAttribute("llgo.nocoro", "")
+	p.impl.AddFunctionAttr(attr)
+}
+
 // SetWasmImport maps an external function declaration to a WebAssembly host
 // import. LLVM preserves these attributes through the final wasm link.
 func (p Function) SetWasmImport(module, name string) {

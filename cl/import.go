@@ -388,6 +388,11 @@ func parenthesizedMethodName(name string) string {
 // collectPackageLinknames follows cmd/compile's package-scoped go:linkname
 // behavior and diagnoses method names that would otherwise be silently ignored.
 func collectPackageLinknames(prog llssa.Program, fset *token.FileSet, files []*ast.File, syms map[string]string, linkDocs map[*ast.CommentGroup]bool) error {
+	type coroLink struct {
+		impl, target string
+		pos          token.Pos
+	}
+	var coroLinks []coroLink
 	for _, file := range files {
 		importsUnsafe := false
 		for _, imp := range file.Imports {
@@ -396,8 +401,48 @@ func collectPackageLinknames(prog llssa.Program, fset *token.FileSet, files []*a
 				break
 			}
 		}
+		decls := file.Decls
 		for _, group := range file.Comments {
 			for _, item := range directive.ParseGroup(group) {
+				if item.Name == "llgo:coro" || item.Name == "llgo:nocoro" {
+					// Both lists are in source order. For "//llgo:coro read" the
+					// following declaration supplies the omitted implementation name.
+					for len(decls) > 0 && decls[0].Pos() < group.End() {
+						decls = decls[1:]
+					}
+					var fn *ast.FuncDecl
+					if len(decls) > 0 {
+						fn, _ = decls[0].(*ast.FuncDecl)
+					}
+					if fn == nil || fn.Doc != group {
+						return fmt.Errorf("%s: //%s must be attached to a function declaration", fset.Position(item.Pos), item.Name)
+					}
+					if item.Name == "llgo:nocoro" {
+						if item.Args != "" {
+							return fmt.Errorf("%s: //llgo:nocoro takes no arguments", fset.Position(item.Pos))
+						}
+						if fn.Body == nil {
+							return fmt.Errorf("%s: //llgo:nocoro requires a function body", fset.Position(item.Pos))
+						}
+						continue
+					}
+					args := strings.Fields(item.Args)
+					if len(args) == 0 || len(args) > 2 || !token.IsIdentifier(args[0]) || args[0] == "_" || args[0] == "init" {
+						return fmt.Errorf("%s: expected //llgo:coro target [implementation] with a same-package function name", fset.Position(item.Pos))
+					}
+					impl := fn.Name.Name
+					if len(args) == 2 && args[1] != impl {
+						return fmt.Errorf("%s: //llgo:coro implementation %s does not match declaration %s", fset.Position(item.Pos), args[1], impl)
+					}
+					if fn.Recv != nil || fn.Type.TypeParams != nil || fn.Body == nil || impl == "_" || impl == "init" || impl == args[0] {
+						return fmt.Errorf("%s: //llgo:coro implementation must be a separate non-generic top-level function with a body", fset.Position(item.Pos))
+					}
+					if _, ok := syms[args[0]]; !ok {
+						return fmt.Errorf("%s: //llgo:coro target %s not found", fset.Position(item.Pos), args[0])
+					}
+					coroLinks = append(coroLinks, coroLink{impl, args[0], item.Pos})
+					continue
+				}
 				if item.Name != "llgo:link" && (item.Name != "go:linkname" || !importsUnsafe) {
 					continue
 				}
@@ -423,6 +468,25 @@ func collectPackageLinknames(prog llssa.Program, fset *token.FileSet, files []*a
 				}
 			}
 		}
+	}
+	// A later go:linkname can rename read to p.ioRead. Its paired
+	// implementation then gets p.ioRead$coro, including across source files.
+	seen := make(map[string]bool)
+	for _, link := range coroLinks {
+		target := syms[link.target]
+		if name, ok := prog.Linkname(target); ok {
+			target = name
+		}
+		if seen[target] {
+			return fmt.Errorf("%s: //llgo:coro target %s already has an implementation", fset.Position(link.pos), link.target)
+		}
+		seen[target] = true
+		impl := syms[link.impl]
+		target += "$coro"
+		if name, ok := prog.Linkname(impl); ok && name != target {
+			return fmt.Errorf("%s: //llgo:coro implementation %s already linked to %s", fset.Position(link.pos), link.impl, name)
+		}
+		prog.SetLinkname(impl, target)
 	}
 	return nil
 }
@@ -804,6 +868,7 @@ const (
 	llgoKeepAlive            = llgoInstrBase + 0x54
 	llgoNoEscape             = llgoInstrBase + 0x55
 	llgoAtomicAddRelaxed     = llgoInstrBase + 0x56
+	llgoPark                 = llgoInstrBase + 0x57
 
 	llgoAtomicOpLast = llgoAtomicOpBase + int(llssa.OpUMin)
 )
