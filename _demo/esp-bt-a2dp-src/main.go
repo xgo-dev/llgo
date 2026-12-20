@@ -22,8 +22,9 @@ import (
 )
 
 // peerMAC is the sink's BD address, MSB first (the bt package's storage
-// order). EDIT ME: the demo connects to exactly this device.
-var peerMAC = [6]uint8{0x00, 0x11, 0x22, 0x33, 0x44, 0x55}
+// order). EDIT ME: the demo connects to exactly this device. The bench
+// peer is the pi4's hci0 (BlueZ + pulseaudio A2DP sink).
+var peerMAC = [6]uint8{0xDC, 0xA6, 0x32, 0x39, 0xEB, 0x43}
 
 const (
 	sampleRate = 44100 // SetConfig's rate; the sine generator matches it
@@ -57,10 +58,15 @@ func main() {
 	println("=== esp32s31 baremetal A2DP source (pkg/esp/bt/a2dpsrc) ===")
 	println("peer will be: aa:bb:cc:dd:ee:ff - edit peerMAC in main.go")
 
+	a0, t0 := a2dpsrc.ArenaStats()
+	println("arena pre-Init: ", int(a0), "/", int(t0))
 	if err := bt.Init(); err != nil {
-		println("FAIL bt.Init:", err.Error())
+		a1, t1 := a2dpsrc.ArenaStats()
+		println("FAIL bt.Init:", err.Error(), "arena at fail:", int(a1), "/", int(t1))
 		return
 	}
+	a1, t1 := a2dpsrc.ArenaStats()
+	println("arena post-Init:", int(a1), "/", int(t1))
 	if err := bt.SetName("llgo-a2dp-src"); err != nil {
 		println("FAIL SetName:", err.Error())
 		return

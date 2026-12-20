@@ -817,8 +817,14 @@ volatile uint32_t llgo_osal_alloc_max;
  * static .bss arena invisible to the Go GC.
  */
 /* the v6.1.1 element/transport pools (evt/evtq/co/sem/mutex + the HCI
- * buffer pools) all ride this arena - the 96K original starved them */
-#define OSAL_ARENA_SIZE   (190 * 1024)
+ * buffer pools) all ride this arena - the 96K original starved them. 160K
+ * is the coordinated SRAM budget: the gate-era peak measured 148K, the
+ * A2DP source adds its media-task/AVDTP allocations on top, and the Go
+ * heap segment (which must stay in SRAM for the BT session) lives between
+ * the arena's end and the stack floor - a2dpsrc.ArenaStats() streams the
+ * live usage so starvation (compressed assert 711) is evidence-backed and
+ * the size can be revisited with real numbers. */
+#define OSAL_ARENA_SIZE   (168 * 1024)
 #define OSAL_ARENA_ALIGN  8u
 #define OSAL_BLK_HDR      sizeof(size_t)
 #define OSAL_BLK_FTR      sizeof(size_t)
