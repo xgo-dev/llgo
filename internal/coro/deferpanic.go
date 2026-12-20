@@ -317,7 +317,7 @@ func rewriteDeferInit(init llvm.BasicBlock) bool {
 		return false
 	}
 	term := init.LastInstruction()
-	if term.InstructionOpcode() != llvm.Br || term.SuccessorsCount() != 2 {
+	if term.InstructionOpcode() != llvm.CondBr || term.SuccessorsCount() != 2 {
 		return false
 	}
 	cmp := term.Operand(0).IsAICmpInst()
