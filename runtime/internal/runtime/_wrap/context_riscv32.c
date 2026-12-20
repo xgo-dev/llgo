@@ -152,6 +152,21 @@ void *llgoFiberGStartAddr(void)
     return (void *)llgoFiberGoStart;
 }
 
+/* Park the hart forever with global interrupts masked. RunMain calls this
+ * once main.main has returned: the C exit chain would otherwise end in the
+ * semihosting EBREAK, whose breakpoint fault wedges the core and trips the
+ * chip's lockup reset, and a plain WFI park would not stick either - the
+ * ISR world (which runs Go work through the OSAL bridge) re-feeds the
+ * scheduler and wakes the core. Clearing mstatus.MIE first stops every
+ * maskable interrupt from firing, so the WFI below sleeps for good. */
+__attribute__((noreturn)) void llgo_rt_halt(void)
+{
+    __asm__ volatile("csrci 0x300, 8"); /* mstatus.MIE = 0 */
+    for (;;) {
+        __asm__ volatile("wfi");
+    }
+}
+
 void *llgoFiberMainStartAddr(void)
 {
     return (void *)llgoFiberMainStart;

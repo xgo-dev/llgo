@@ -176,6 +176,9 @@ func fiberGStartAddr() unsafe.Pointer
 //go:linkname fiberMainStartAddr C.llgoFiberMainStartAddr
 func fiberMainStartAddr() unsafe.Pointer
 
+//go:linkname rtHalt C.llgo_rt_halt
+func rtHalt()
+
 // baremetalMainTask is the compiler-generated __llgo_baremetal_main task. It
 // performs package initialization and calls main.main on the main G's fiber.
 //
@@ -269,8 +272,15 @@ func RunMain() {
 			if isMain {
 				if _, mainExited := gState(); !mainExited {
 					// main.main returned: Go exits the program even when
-					// other goroutines remain.
-					return
+					// other goroutines remain. On baremetal there is no
+					// destination to return to - the C exit chain ends in
+					// the semihosting EBREAK, whose breakpoint fault wedges
+					// the core and trips the chip's lockup reset, and the
+					// ISR world would wake any plain WFI park by injecting
+					// Go work back into the scheduler. Park the hart forever
+					// with global interrupts masked (mstatus.MIE cleared) so
+					// nothing can repopulate the run queue behind it.
+					rtHalt()
 				}
 			}
 		}
