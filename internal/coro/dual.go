@@ -26,6 +26,19 @@ type dualPass struct {
 	interfaceRoots map[*callgraph.Node]bool
 }
 
+// queue <- {F, env} ... worker -> fn(env) -> Read
+// The queue hides the edge to F. LLGo marks its environment parameter
+// (possibly after sret), unlike a raw C callback with a pointer argument.
+func closureEntry(fn llvm.Value) bool {
+	for i := 1; i <= min(fn.ParamsCount(), 2); i++ {
+		if !fn.GetEnumAttributeAtIndex(i, llvm.AttributeKindID("swiftself")).IsNil() ||
+			!fn.GetEnumAttributeAtIndex(i, llvm.AttributeKindID("nest")).IsNil() {
+			return true
+		}
+	}
+	return false
+}
+
 // Keys are callees in the input graph. For go W -> B, targets[B] gives
 // the source definition and output symbol; an ordinary-only F has no entry.
 func (p *dualPass) runPass() map[*callgraph.Node]bodyTarget {
@@ -78,7 +91,15 @@ func (p *dualPass) selectImplementations() (map[*callgraph.Node]Call, map[*callg
 		entries[impl] = true
 	}
 	for fn, n := range p.graph.Nodes {
-		if fn == n.Func && !fn.IsDeclaration() && len(n.In) == 0 && !entries[n] {
+		if fn != n.Func || fn.IsDeclaration() || entries[n] {
+			continue
+		}
+		// queue -> F(env) and an ordinary entry can reach the same F.
+		// A missing incoming edge must not erase either calling environment.
+		if closureEntry(fn) {
+			work = append(work, visit{n, coroutineCall})
+		}
+		if len(n.In) == 0 {
 			work = append(work, visit{n, normalCall})
 		}
 	}
@@ -138,9 +159,11 @@ func collectDualTargets(reached map[*callgraph.Node]Call, targets map[*callgraph
 	}
 
 	// X -> B -> C, go W -> B: only X -> B crosses into shared code.
-	// An independent X -> C also makes C a boundary candidate.
+	// If X also escapes as {X, env}, X -> B is still an ordinary root
+	// edge. Keep that boundary without splitting every edge below B.
 	for n, call := range reached {
-		if call != normalCall {
+		ordinaryClosureRoot := call.IsDual() && len(n.In) == 0 && closureEntry(n.Func)
+		if call != normalCall && !ordinaryClosureRoot {
 			continue
 		}
 		for _, edge := range n.Out {

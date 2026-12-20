@@ -84,6 +84,18 @@ func (p *targetCallPass) runPass() {
 					continue
 				}
 				callee := inst.CalledValue()
+				// defer F -> StartRecoverFrame(F) -> F -> BindRecoverFrame(F).
+				// The token and the callee must both identify F$coro.
+				switch callee.Name() {
+				case runtimePrefix + "StartRecoverFrame", runtimePrefix + "BindRecoverFrame", runtimePrefix + "StartRecoverFrameAlias":
+					for i := range inst.ArgOperandsCount() {
+						arg := inst.Operand(i)
+						if name, ok := symbols[p.graph.Nodes[arg]]; ok {
+							inst.SetOperand(i, targetEntry(arg, name))
+							p.changed = true
+						}
+					}
+				}
 				name, ok := symbols[p.graph.Nodes[callee]]
 				if !ok || callee.Name() == name {
 					continue
@@ -98,6 +110,54 @@ func (p *targetCallPass) runPass() {
 			p.changed = true
 		}
 	}
+	for _, mod := range p.mods {
+		for fn := mod.FirstFunction(); !fn.IsNil(); fn = llvm.NextFunction(fn) {
+			node := p.graph.Nodes[fn]
+			if name, ok := symbols[node]; ok && closureEntry(node.Func) {
+				if rewriteClosureEntries(fn, name) {
+					p.changed = true
+				}
+			}
+		}
+	}
+}
+
+// F -> {F, undef} -> insertvalue env, 1 -> queue -> indirect call
+// Change only the code slot in a Go function value. Direct calls and raw
+// addresses keep their own entry. Constants are shared across cloned bodies.
+func rewriteClosureEntries(fn llvm.Value, name string) bool {
+	var slots []llvm.Value
+	for use := fn.FirstUse(); !use.IsNil(); use = use.NextUse() {
+		user := use.User()
+		switch {
+		case !user.IsAConstantStruct().IsNil():
+			if user.OperandsCount() == 2 && use == user.OperandUse(0) && user.Operand(1).Type() == fn.Type() {
+				slots = append(slots, user)
+			}
+		case !user.IsAInsertValueInst().IsNil():
+			if indices := user.Indices(); len(indices) == 1 && indices[0] == 0 && user.Type().TypeKind() == llvm.StructTypeKind &&
+				user.Type().StructElementTypesCount() == 2 && user.Type().StructElementTypes()[1] == fn.Type() {
+				slots = append(slots, user)
+			}
+		case closureCodeInput(user) == fn:
+			slots = append(slots, user)
+		}
+	}
+	if len(slots) == 0 {
+		return false
+	}
+	entry := targetEntry(fn, name)
+	for _, slot := range slots {
+		switch {
+		case !slot.IsAConstantStruct().IsNil():
+			slot.ReplaceAllUsesWith(llvm.ConstNamedStruct(slot.Type(), []llvm.Value{entry, slot.Operand(1)}))
+		case !slot.IsAInsertValueInst().IsNil():
+			slot.SetOperand(1, entry)
+		default:
+			slot.SetOperand(0, entry)
+		}
+	}
+	return true
 }
 
 // q -> p.Read or q.itab -> p.Read: declare p.Read$coro with q's local ABI.

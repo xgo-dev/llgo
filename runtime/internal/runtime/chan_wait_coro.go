@@ -14,6 +14,12 @@ type chanWaitSignal struct {
 	mu chanMutex
 }
 
+// Synctest binds its controller once. A channel rebinds on each reuse.
+func (s *chanWaitSignal) init() {
+	s.initFast()
+	s.resetFast()
+}
+
 func (s *chanWaitSignal) initFast()        { s.mu.init() }
 func (s *chanWaitSignal) useFast() bool    { return true }
 func (s *chanWaitSignal) resetFast()       { s.gp = getg() }

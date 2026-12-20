@@ -149,6 +149,13 @@ func acquireP(mp *m) {
 
 func releaseP(mp *m) {
 	pp := (*coroP)(unsafe.Pointer(mp.p))
+	// P1 has work but a returning M needs its slot. That M may acquire
+	// P2 instead, so publish P1's work before putting P1 on the free list.
+	if gmp.active+gmp.returning > gmp.limit {
+		for gp := runqget(pp); gp != nil; gp = runqget(pp) {
+			globrunqput(gp)
+		}
+	}
 	setpstatus(mp.p, _Pidle)
 	mp.p, pp.m = nil, nil
 	pp.next, gmp.free = gmp.free, pp
@@ -158,7 +165,7 @@ func releaseP(mp *m) {
 	}
 }
 
-// A native waiter gives its P away with its queue intact. With one P,
+// A native waiter gives its P to another M. With one P,
 // main waiting in C must make the sender runnable on an idle or new M.
 func handoffP(mp *m) {
 	pp := (*coroP)(unsafe.Pointer(mp.p))
@@ -421,7 +428,8 @@ func schedule(mp *coroM) {
 			return
 		}
 		var gp *g
-		if mp.p != nil && gmp.returning == 0 && gmp.active <= gmp.limit {
+		// Four Ps, one returning M: only one worker must give up its P.
+		if mp.p != nil && gmp.active+gmp.returning <= gmp.limit {
 			gp = findRunnable((*coroP)(unsafe.Pointer(mp.p)))
 		}
 		if mp.spinning {

@@ -59,7 +59,7 @@ func requestExplicitGC() {
 	request := explicitGC.requested
 	explicitGC.work.Signal()
 	for explicitGC.completed < request {
-		explicitGC.done.Wait(&explicitGC.mu)
+		waitExplicitGC(&explicitGC.done)
 	}
 	explicitGC.mu.Unlock()
 }
@@ -70,7 +70,7 @@ func runExplicitGC() {
 	for {
 		explicitGC.mu.Lock()
 		for explicitGC.completed == explicitGC.requested {
-			explicitGC.work.Wait(&explicitGC.mu)
+			waitExplicitGC(&explicitGC.work)
 		}
 		request := explicitGC.requested
 		explicitGC.mu.Unlock()
@@ -80,5 +80,19 @@ func runExplicitGC() {
 		explicitGC.busy = false
 		explicitGC.done.Broadcast()
 		explicitGC.mu.Unlock()
+	}
+}
+
+// With one P the requester and collector must be able to wake each other.
+// Drop mu before reacquiring P, then recheck the generation under mu.
+func waitExplicitGC(cond *psync.Cond) {
+	if handoffPOnWait {
+		entersyscall()
+	}
+	cond.Wait(&explicitGC.mu)
+	if handoffPOnWait {
+		explicitGC.mu.Unlock()
+		exitsyscall()
+		explicitGC.mu.Lock()
 	}
 }

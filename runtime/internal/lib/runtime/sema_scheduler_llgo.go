@@ -1,4 +1,4 @@
-//go:build llgo && wasm && !(wasip1 && llgo.wasi_threads)
+//go:build llgo && ((wasm && !(wasip1 && llgo.wasi_threads)) || (coro && !baremetal && !wasm && (darwin || linux || windows)))
 
 package runtime
 
@@ -10,29 +10,29 @@ import (
 	"github.com/xgo-dev/llgo/runtime/internal/wordmap"
 )
 
-type wasmWaiter struct {
+type semaWaiter struct {
 	synctest *llruntime.SynctestWaiter
-	next     *wasmWaiter
+	next     *semaWaiter
 	waiter   llruntime.SchedulerWaiter
 	ticket   uint32
 }
 
-type wasmWaitQueue struct {
-	head *wasmWaiter
-	tail *wasmWaiter
+type semaWaitQueue struct {
+	head *semaWaiter
+	tail *semaWaiter
 }
 
 // Reuse waiter records after their G resumes, matching the role of the native
 // runtime's sudog cache. The multi-worker implementation protects this list
 // with the corresponding wait-queue lock.
-var wasmWaiterFree *wasmWaiter
+var semaWaiterFree *semaWaiter
 
-func acquireWasmWaiter(ticket uint32) *wasmWaiter {
-	w := wasmWaiterFree
+func acquireSemaWaiter(ticket uint32) *semaWaiter {
+	w := semaWaiterFree
 	if w == nil {
-		w = new(wasmWaiter)
+		w = new(semaWaiter)
 	} else {
-		wasmWaiterFree = w.next
+		semaWaiterFree = w.next
 	}
 	w.next = nil
 	w.waiter = llruntime.CurrentSchedulerWaiter()
@@ -40,15 +40,15 @@ func acquireWasmWaiter(ticket uint32) *wasmWaiter {
 	return w
 }
 
-func releaseWasmWaiter(w *wasmWaiter) {
+func releaseSemaWaiter(w *semaWaiter) {
 	w.synctest = nil
 	w.waiter = llruntime.SchedulerWaiter{}
 	w.ticket = 0
-	w.next = wasmWaiterFree
-	wasmWaiterFree = w
+	w.next = semaWaiterFree
+	semaWaiterFree = w
 }
 
-func (q *wasmWaitQueue) push(w *wasmWaiter, lifo bool) {
+func (q *semaWaitQueue) push(w *semaWaiter, lifo bool) {
 	if lifo {
 		w.next = q.head
 		q.head = w
@@ -65,7 +65,7 @@ func (q *wasmWaitQueue) push(w *wasmWaiter, lifo bool) {
 	q.tail = w
 }
 
-func (q *wasmWaitQueue) pop() *wasmWaiter {
+func (q *semaWaitQueue) pop() *semaWaiter {
 	w := q.head
 	if w == nil {
 		return nil
@@ -79,8 +79,8 @@ func (q *wasmWaitQueue) pop() *wasmWaiter {
 	return w
 }
 
-func (q *wasmWaitQueue) removeTicket(ticket uint32) *wasmWaiter {
-	var prev *wasmWaiter
+func (q *semaWaitQueue) removeTicket(ticket uint32) *semaWaiter {
+	var prev *semaWaiter
 	for w := q.head; w != nil; w = w.next {
 		if w.ticket == ticket {
 			w.synctest.CheckWake()
@@ -100,7 +100,7 @@ func (q *wasmWaitQueue) removeTicket(ticket uint32) *wasmWaiter {
 	return nil
 }
 
-func (q *wasmWaitQueue) checkWake() {
+func (q *semaWaitQueue) checkWake() {
 	if q != nil {
 		for w := q.head; w != nil; w = w.next {
 			w.synctest.CheckWake()
@@ -108,13 +108,13 @@ func (q *wasmWaitQueue) checkWake() {
 	}
 }
 
-var semaQueues wordmap.Map[uintptr, *wasmWaitQueue]
+var semaQueues wordmap.Map[uintptr, *semaWaitQueue]
 
-func semaQueue(addr *uint32) *wasmWaitQueue {
+func semaQueue(addr *uint32) *semaWaitQueue {
 	key := uintptr(unsafe.Pointer(addr))
 	q := semaQueues.Get(key)
 	if q == nil {
-		q = new(wasmWaitQueue)
+		q = new(semaWaitQueue)
 		semaQueues.Set(key, q)
 	}
 	return q
@@ -213,13 +213,13 @@ type notifyList struct {
 	tail   unsafe.Pointer
 }
 
-var notifyQueues wordmap.Map[uintptr, *wasmWaitQueue]
+var notifyQueues wordmap.Map[uintptr, *semaWaitQueue]
 
-func notifyQueue(l *notifyList) *wasmWaitQueue {
+func notifyQueue(l *notifyList) *semaWaitQueue {
 	key := uintptr(unsafe.Pointer(l))
 	q := notifyQueues.Get(key)
 	if q == nil {
-		q = new(wasmWaitQueue)
+		q = new(semaWaitQueue)
 		notifyQueues.Set(key, q)
 	}
 	return q
@@ -239,11 +239,4 @@ func sync_runtime_notifyListCheck(size uintptr) {
 	if size != unsafe.Sizeof(notifyList{}) {
 		panic("sync.notifyList size mismatch")
 	}
-}
-
-var poolCleanup func()
-
-//go:linkname sync_runtime_registerPoolCleanup sync.runtime_registerPoolCleanup
-func sync_runtime_registerPoolCleanup(cleanup func()) {
-	poolCleanup = cleanup
 }

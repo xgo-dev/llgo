@@ -114,7 +114,7 @@ func (c *Coro) Transform() error {
 	}
 	var analysis coloring.Analysis
 	pathsByNode := make(map[*callgraph.Node]coloring.Function)
-	unresolvedByNode := make(map[*callgraph.Node]map[llvm.Value]bool)
+	awaitsByFunc := make(map[llvm.Value]map[llvm.Value]bool)
 	colored := make(map[*callgraph.Node]bool)
 	analyze := func(node *callgraph.Node) {
 		nodePaths, unresolved := analyzeCoroNode(&analysis, node)
@@ -128,7 +128,18 @@ func (c *Coro) Transform() error {
 		}
 		colored[node] = true
 		pathsByNode[node] = nodePaths
-		unresolvedByNode[node] = unresolved
+		// p.F -> panicBounds, q's copy of p.F -> panicBounds.
+		// Rewriting p.F may free a call whose address q reuses for coro.id.
+		// Partition live sites by definition before rewriting either body.
+		for _, sites := range []map[llvm.Value]bool{nodePaths.Calls, unresolved} {
+			for site := range sites {
+				fn := site.InstructionParent().Parent()
+				if awaitsByFunc[fn] == nil {
+					awaitsByFunc[fn] = make(map[llvm.Value]bool)
+				}
+				awaitsByFunc[fn][site] = true
+			}
+		}
 	}
 	var order, remaining []*callgraph.Node
 	visitSCCs(graph, func(node *callgraph.Node) {
@@ -153,15 +164,14 @@ func (c *Coro) Transform() error {
 	exits := make(map[llvm.Module][]bodyExit)
 	rewrite := func(node *callgraph.Node) {
 		nodePaths := pathsByNode[node]
-		unresolved := unresolvedByNode[node]
-		calls := nodePaths.Calls
 		for _, fn := range definitions[node] {
 			mod := fn.GlobalParent()
+			calls := awaitsByFunc[fn]
 			// ffi -> llgo.await(H) -> unpack: the marker is a declaration,
 			// so it has no colored callee to put it in Calls.
 			await := mod.NamedFunction("llgo.await")
 			isAwaitCall := func(inst llvm.Value) bool {
-				return calls[inst] || unresolved[inst] ||
+				return calls[inst] ||
 					(inst.InstructionOpcode() == llvm.Call && inst.CalledValue() == await)
 			}
 			isSuspend := func(inst llvm.Value) bool { return isAwaitCall(inst) || isBodyOperation(inst) }

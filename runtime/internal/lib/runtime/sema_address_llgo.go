@@ -1,4 +1,4 @@
-//go:build windows || (linux && !baremetal) || (llgo && wasip1 && wasm && llgo.wasi_threads)
+//go:build (windows || (linux && !baremetal) || (llgo && wasip1 && wasm && llgo.wasi_threads)) && (!llgo || !coro || wasm || baremetal)
 
 package runtime
 

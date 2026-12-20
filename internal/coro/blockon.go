@@ -10,6 +10,7 @@ import (
 func rewriteBlockingCalls(mods []llvm.Module, graph *callgraph.Graph, colored map[*callgraph.Node]bool) {
 	for _, mod := range mods {
 		var sites []llvm.Value
+		await := mod.NamedFunction("llgo.await")
 		for fn := mod.FirstFunction(); !fn.IsNil(); fn = llvm.NextFunction(fn) {
 			node := graph.Nodes[fn]
 			// runCoroG -> startfn -> coroStep: the worker consumes H itself.
@@ -26,7 +27,7 @@ func rewriteBlockingCalls(mods []llvm.Module, graph *callgraph.Graph, colored ma
 			}
 			for _, bb := range fn.BasicBlocks() {
 				for inst := bb.FirstInstruction(); !inst.IsNil(); inst = llvm.NextInstruction(inst) {
-					if inst.InstructionOpcode() == llvm.Call && calls[inst] {
+					if inst.InstructionOpcode() == llvm.Call && (calls[inst] || inst.CalledValue() == await) {
 						sites = append(sites, inst)
 					}
 				}
@@ -76,7 +77,16 @@ func emitBlockOn(call llvm.Value) {
 	wait := ctx.InsertBasicBlock(next, "block.wait")
 	done := ctx.InsertBasicBlock(next, "block.done")
 	failed := ctx.InsertBasicBlock(next, "block.panic")
-	h := takeHandoff(b, call, "block.root")
+	// The synchronous copy of reflect.callProvider already captured H
+	// at the native return: ffi -> llgo.await(H, sig, ret) -> unpack.
+	explicit := call.CalledValue() == mod.NamedFunction("llgo.await")
+	var h llvm.Value
+	if explicit {
+		h = call.Operand(0)
+		b.SetInsertPointAtEnd(first)
+	} else {
+		h = takeHandoff(b, call, "block.root")
+	}
 	b.CreateCondBr(b.CreateICmp(llvm.IntEQ, h, null, ""), next, check)
 	b.SetInsertPointAtEnd(check)
 	fn := b.CreateLoad(ptr, h, "block.fn")
@@ -86,8 +96,13 @@ func emitBlockOn(call llvm.Value) {
 	sleep := runtimeCall(mod, "coroBlockOn", ctx.VoidType())
 	park := b.CreateCall(sleep.GlobalValueType(), sleep, nil, "")
 	park.InstructionSetDebugLoc(call.InstructionDebugLoc())
-	resumed := emitTypedResume(b, h, call.Type(), call)
-	resumed.InstructionSetDebugLoc(call.InstructionDebugLoc())
+	var resumed llvm.Value
+	if explicit && call.ArgOperandsCount() == 3 {
+		emitReflectResume(b, h, call.Operand(1), call.Operand(2))
+	} else {
+		resumed = emitTypedResume(b, h, call.Type(), call)
+		resumed.InstructionSetDebugLoc(call.InstructionDebugLoc())
+	}
 	b.CreateCondBr(b.CreateICmp(llvm.IntEQ, b.CreateLoad(ptr, h, ""), null, ""), done, check)
 
 	destroy := mod.IntrinsicDeclaration(llvm.LookupIntrinsicID("llvm.coro.destroy"), nil)
@@ -111,6 +126,9 @@ func emitBlockOn(call llvm.Value) {
 	r := b.CreateCall(rethrow.GlobalValueType(), rethrow, []llvm.Value{b.CreateLoad(ptr, head, "")}, "")
 	r.InstructionSetDebugLoc(call.InstructionDebugLoc())
 	b.CreateUnreachable()
+	if explicit {
+		call.EraseFromParentAsInstruction()
+	}
 }
 
 // The worker calls the startup wrapper once, then resumes the root on wake.

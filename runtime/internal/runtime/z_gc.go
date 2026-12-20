@@ -185,7 +185,7 @@ func runCleanups(started chan struct{}) {
 	for {
 		cleanupQueue.mu.Lock()
 		for cleanupQueue.head == nil {
-			cleanupQueue.ready.Wait(&cleanupQueue.mu)
+			waitForCleanup()
 		}
 		head := cleanupQueue.head
 		cleanupQueue.head = nil

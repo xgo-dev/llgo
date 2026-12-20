@@ -23,7 +23,7 @@ type windowsSignalState struct {
 var (
 	windowsSignalInitState uint32
 	windowsSignalMu        psync.Mutex
-	windowsSignalCond      psync.Cond
+	windowsSignalCond      signalCond
 	windowsSignalStates    [windowsSignalCount]windowsSignalState
 	windowsSignalPending   [(windowsSignalCount + 31) / 32]uint32
 	windowsSignalReceiving bool
@@ -45,7 +45,7 @@ func ensureSignalInit() {
 		case windowsSignalUninitialized:
 			if latomic.CompareAndSwapUint32(&windowsSignalInitState, windowsSignalUninitialized, windowsSignalInitializing) {
 				windowsSignalMu.Init(nil)
-				windowsSignalCond.Init(nil)
+				windowsSignalCond.init()
 				if c_windowsSignalInit() == 0 {
 					throw("SetConsoleCtrlHandler failed")
 				}
@@ -70,7 +70,7 @@ func llgo_runtime_windowsSignalCallback(signum c.Uint) c.Int {
 		return 0
 	}
 	windowsSignalPending[sig/32] |= uint32(1) << (sig & 31)
-	windowsSignalCond.Signal()
+	windowsSignalCond.broadcast()
 	windowsSignalMu.Unlock()
 	return 1
 }
@@ -135,7 +135,10 @@ func signal_recv() uint32 {
 		// that the os/signal loop finished processing the previously dequeued
 		// signal, not merely that the pending bit has been cleared.
 		windowsSignalReceiving = true
-		windowsSignalCond.Wait(&windowsSignalMu)
+		if handoffPOnWait {
+			windowsSignalCond.broadcast()
+		}
+		windowsSignalCond.wait(&windowsSignalMu)
 		windowsSignalReceiving = false
 	}
 }
@@ -149,10 +152,16 @@ func signalWaitUntilIdle() {
 			pending = pending || word != 0
 		}
 		idle := !pending && windowsSignalReceiving
-		windowsSignalMu.Unlock()
 		if idle {
+			windowsSignalMu.Unlock()
 			return
 		}
-		c.Usleep(1)
+		if handoffPOnWait {
+			windowsSignalCond.wait(&windowsSignalMu)
+			windowsSignalMu.Unlock()
+		} else {
+			windowsSignalMu.Unlock()
+			c.Usleep(1)
+		}
 	}
 }

@@ -1,4 +1,4 @@
-//go:build darwin
+//go:build darwin && (!llgo || !coro || wasm || baremetal)
 
 package runtime
 
