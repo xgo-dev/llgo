@@ -207,6 +207,15 @@ static void data_push(uint32_t handle, int len, const uint8_t *data)
  * OS-semaphore park inside esp_bluedroid_enable/disable themselves. */
 static SemaphoreHandle_t s_uninit_sem;
 
+extern int ets_printf(const char *, ...);
+
+/* ACL handle of the live link (from the ACL connect-complete event):
+ * lets SPPDisconnect tear the ACL down with the session (see
+ * llgo_bt_spp_disconnect). */
+static volatile uint16_t s_acl_handle;
+static uint8_t s_last_peer[6];
+static volatile int32_t s_last_peer_valid;
+
 static void spp_cb(esp_spp_cb_event_t event, esp_spp_cb_param_t *param)
 {
     switch (event) {
@@ -218,14 +227,27 @@ static void spp_cb(esp_spp_cb_event_t event, esp_spp_cb_param_t *param)
                   (int32_t)param->start.scn, NULL);
         break;
     case ESP_SPP_SRV_OPEN_EVT: /* peer connected: peer address attached */
+        ets_printf("[SPP3] st=%d hdl=%d\n", (int)param->srv_open.status,
+                   (int)param->srv_open.handle);
+        memcpy(s_last_peer, param->srv_open.rem_bda, 6);
+        s_last_peer_valid = 1;
         ctrl_push(3, (int32_t)param->srv_open.status, param->srv_open.handle,
                   0, param->srv_open.rem_bda);
         break;
     case ESP_SPP_OPEN_EVT: /* client connection open: peer address attached */
+        ets_printf("[SPP8] st=%d hdl=%d\n", (int)param->open.status,
+                   (int)param->open.handle);
+        memcpy(s_last_peer, param->open.rem_bda, 6);
+        s_last_peer_valid = 1;
         ctrl_push(8, (int32_t)param->open.status, param->open.handle,
                   0, param->open.rem_bda);
         break;
+    case ESP_SPP_CL_INIT_EVT:
+        ets_printf("[SPPCLI] st=%d hdl=%d\n", (int)param->cl_init.status, (int)param->cl_init.handle);
+        ctrl_push(9, (int32_t)param->cl_init.status, param->cl_init.handle, 0, NULL);
+        break;
     case ESP_SPP_CLOSE_EVT: /* aux 1 = peer initiated (async FALSE is local) */
+        ets_printf("[SPP4] hdl=%d async=%d st=%d\n", (int)param->close.handle, (int)param->close.async, (int)param->close.status);
         ctrl_push(4, (int32_t)param->close.status, param->close.handle,
                   param->close.async ? 1 : 0, NULL);
         break;
@@ -264,12 +286,36 @@ static void spp_cb(esp_spp_cb_event_t event, esp_spp_cb_param_t *param)
  * nothing else. */
 static volatile int32_t s_acl_links;
 
+
+
+/* [S31-BT-P2 probe - NOT for commit] classic bring-up markers */
+static void p2c_mark(const char *site, long v) {
+    extern int ets_printf(const char *, ...);
+    ets_printf("[P2C] %s rc=0x%lx\n", site, v);
+}
+void llgo_bt_console_trace(const char *s, uintptr_t slen, uintptr_t v);
+void llgo_bt_console_trace(const char *s, uintptr_t slen, uintptr_t v) {
+    /* (ptr,len,id) - the llgo string ABI; bounded print to the ROM UART
+     * bridge so the bench harness sees the Go-side milestones. */
+    char buf[64];
+    unsigned n = (unsigned)slen;
+    if (n > sizeof(buf) - 24) {
+        n = sizeof(buf) - 24;
+    }
+    for (unsigned i = 0; i < n; i++) {
+        buf[i] = (s && s[i] >= 32 && s[i] < 127) ? s[i] : '?';
+    }
+    buf[n] = 0;
+    ets_printf("[BTT] %s %u\n", buf, (unsigned)v);
+}
+
 static void gap_cb(esp_bt_gap_cb_event_t event, esp_bt_gap_cb_param_t *param)
 {
     switch (event) {
     case ESP_BT_GAP_ACL_CONN_CMPL_STAT_EVT:
         if (param->acl_conn_cmpl_stat.stat == ESP_BT_STATUS_SUCCESS) {
             s_acl_links++;
+            s_acl_handle = param->acl_conn_cmpl_stat.handle;
         }
         break;
     case ESP_BT_GAP_ACL_DISCONN_CMPL_STAT_EVT:
@@ -511,7 +557,9 @@ int32_t llgo_bt_set_name(const uint8_t *name, int32_t len)
     }
     memcpy(s_dev_name, name, (size_t)len);
     s_dev_name[len] = '\0';
-    return esp_bt_gap_set_device_name(s_dev_name);
+    esp_err_t dn_rc = esp_bt_gap_set_device_name(s_dev_name);
+    p2c_mark("set_name", (long)dn_rc);
+    return dn_rc;
 }
 
 int32_t llgo_bt_set_scan_mode(int32_t discoverable)
@@ -520,11 +568,17 @@ int32_t llgo_bt_set_scan_mode(int32_t discoverable)
         return ESP_ERR_INVALID_STATE;
     }
     if (discoverable) {
-        return esp_bt_gap_set_scan_mode(ESP_BT_CONNECTABLE,
-                                        ESP_BT_GENERAL_DISCOVERABLE);
+        }
+    esp_err_t sm_rc;
+    if (discoverable) {
+        sm_rc = esp_bt_gap_set_scan_mode(ESP_BT_CONNECTABLE,
+                                         ESP_BT_GENERAL_DISCOVERABLE);
+    } else {
+        sm_rc = esp_bt_gap_set_scan_mode(ESP_BT_NON_CONNECTABLE,
+                                         ESP_BT_NON_DISCOVERABLE);
     }
-    return esp_bt_gap_set_scan_mode(ESP_BT_NON_CONNECTABLE,
-                                    ESP_BT_NON_DISCOVERABLE);
+    p2c_mark("scan_mode", (long)sm_rc);
+    return sm_rc;
 }
 
 /* ---- SPP ---- */
@@ -570,6 +624,16 @@ int32_t llgo_bt_spp_start_srv(int32_t scn, const uint8_t *name, int32_t len)
     s_srv_name[len] = '\0';
     esp_err_t err = esp_spp_start_srv(ESP_SPP_SEC_NONE, ESP_SPP_ROLE_SLAVE, scn,
                                       s_srv_name);
+    p2c_mark("spp_start_srv", (long)err);
+    { volatile uint32_t *lc = (volatile uint32_t *)0x2010F000u;
+      extern int ets_printf(const char *, ...);
+      ets_printf("[P2C] lp_timer_conf=%08x clk_conf=%08x\n", lc[1], lc[6]); }
+    /* [S31-BT-P2 probe - NOT for commit] reverse radio test: inquiry-scan
+     * the neighbours; gap_cb prints every result. No results while the air
+     * is busy = the RF front end is dead even though every control API
+     * acks. */
+    p2c_mark("disc_start",
+        (long)esp_bt_gap_start_discovery(ESP_BT_INQ_MODE_GENERAL_INQUIRY, 8, 0));
     if (err == ESP_OK) {
         /* Later ROM calls re-point mtvec at the ROM vectored table, which
          * buries synchronous faults in ROM handler frames; route them back
@@ -616,7 +680,21 @@ int32_t llgo_bt_spp_connect(int32_t scn, const uint8_t *addr)
 
 int32_t llgo_bt_spp_disconnect(uint32_t handle)
 {
-    return esp_spp_disconnect(handle);
+    esp_err_t rc = esp_spp_disconnect(handle);
+    /* Last SPP link on the air: tear the ACL down with it. Repeated
+     * open/close cycles over one persistent ACL wedge the peer-side
+     * JV/PM bookkeeping (observed on the stock SPP acceptor after ~10
+     * rapid cycles); a fresh page per session keeps both ends' link
+     * state clean, and every SPP session then exercises a genuinely new
+     * ACL. Runs after the RFCOMM close so the DLC always sees a proper
+     * close path; the ACL disconnect aborts whatever lingers. Reason
+     * 0x13 = remote-user-terminated, the code a host-side disconnect
+     * carries. */
+    if (rc == ESP_OK && s_acl_links <= 1 && s_acl_handle != 0) {
+        extern int btsnd_hcic_disconnect(uint16_t handle, uint8_t reason);
+        btsnd_hcic_disconnect(s_acl_handle, 0x13);
+    }
+    return rc;
 }
 
 /* v6.3 esp_spp_write copies the whole buffer into the profile's TX
