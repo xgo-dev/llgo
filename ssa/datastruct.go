@@ -1177,6 +1177,27 @@ func (b Builder) MakeChan(t Type, size Expr) (ret Expr) {
 	return
 }
 
+// A suspended receive can resume on another M. Only the native path may
+// restore the SP saved before the call.
+//
+//	native: save → ChanRecv → load → restore
+//	coro:   entry(%buf) → ChanRecv → suspend → resume → load %buf
+//
+// Send and receive use entry slots. selectOpsSlice reserves its array
+// there too for coro, so a loop never allocates another copy per iteration.
+func (b Builder) beginChanOp() Expr {
+	if b.Prog.target.CoroDeferBlocks {
+		return Nil
+	}
+	return b.StackSave()
+}
+
+func (b Builder) endChanOp(sp Expr) {
+	if !sp.IsNil() {
+		b.StackRestore(sp)
+	}
+}
+
 // The Send instruction sends X on channel Chan.
 //
 // Pos() returns the ast.SendStmt.Arrow, if explicit in the source.
@@ -1188,9 +1209,9 @@ func (b Builder) Send(ch Expr, x Expr) (ret Expr) {
 	dbgInstrf("Send %v, %v\n", ch.impl, x.impl)
 	prog := b.Prog
 	eltSize := prog.IntVal(prog.SizeOf(prog.Elem(ch.Type)), prog.Int())
-	sp := b.StackSave()
+	sp := b.beginChanOp()
 	ret = b.InlineCall(b.Pkg.rtFunc("ChanSend"), ch, b.toPtr(x), eltSize)
-	b.StackRestore(sp)
+	b.endChanOp(sp)
 	return
 }
 
@@ -1207,7 +1228,7 @@ func (b Builder) Recv(ch Expr, commaOk bool) (ret Expr) {
 	prog := b.Prog
 	eltSize := prog.IntVal(prog.SizeOf(prog.Elem(ch.Type)), prog.Int())
 	etyp := prog.Elem(ch.Type)
-	sp := b.StackSave()
+	sp := b.beginChanOp()
 	ptr := b.Alloc(etyp, false)
 	ok := b.InlineCall(b.Pkg.rtFunc("ChanRecv"), ch, ptr, eltSize)
 	// Receive buffers use function-entry slots and remain valid across
@@ -1217,7 +1238,7 @@ func (b Builder) Recv(ch Expr, commaOk bool) (ret Expr) {
 	if prog.SizeOf(etyp) != 0 { // Zero-sized Load returns a constant, not an instruction.
 		val.SetVolatile(true)
 	}
-	b.StackRestore(sp)
+	b.endChanOp(sp)
 	if commaOk {
 		t := prog.Struct(etyp, prog.Bool())
 		return b.aggregateValue(t, val.impl, ok.impl)
@@ -1270,7 +1291,7 @@ type SelectState struct {
 //	t3 = select nonblocking [<-t0, t1<-t2]
 //	t4 = select blocking []
 func (b Builder) Select(states []*SelectState, blocking bool) (ret Expr) {
-	sp := b.StackSave()
+	sp := b.beginChanOp()
 	ops := make([]Expr, len(states))
 	for i, s := range states {
 		ops[i] = b.chanOp(s)
@@ -1311,15 +1332,21 @@ func (b Builder) Select(states []*SelectState, blocking bool) (ret Expr) {
 			results = append(results, r.impl)
 		}
 	}
-	b.StackRestore(sp)
+	b.endChanOp(sp)
 	return b.aggregateValue(b.Prog.Struct(typs...), results...)
 }
 
 func (b Builder) selectOpsSlice(t Type, ops []Expr) Expr {
 	prog := b.Prog
 	telem := prog.Index(t)
-	size := SizeOf(prog, telem, int64(len(ops)))
-	opPtr := Expr{b.Alloca(size).impl, prog.Pointer(telem)}
+	var opPtr Expr
+	if prog.target.CoroDeferBlocks {
+		table := prog.Type(types.NewArray(telem.RawType(), int64(len(ops))), GoDecl)
+		opPtr = b.uninitializedStackSlot(table)
+	} else {
+		opPtr = b.Alloca(SizeOf(prog, telem, int64(len(ops))))
+	}
+	opPtr.Type = prog.Pointer(telem)
 	for i, op := range ops {
 		b.Store(b.Advance(opPtr, prog.Val(i)), op)
 	}
