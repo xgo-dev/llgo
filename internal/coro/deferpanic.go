@@ -23,23 +23,37 @@ func (p *deferPanicPass) runPass() {
 	ctx := mod.Context()
 	b := ctx.NewBuilder()
 	defer b.Dispose()
-	var init, unwind, rethrow llvm.BasicBlock
+	var init, unwind llvm.BasicBlock
+	native := mod.NamedFunction(runtimePrefix + "Panic")
+	var sites []llvm.Value
 	for _, bb := range fn.BasicBlocks() {
 		switch bb.AsValue().Name() {
 		case "__llgo_defer_init":
 			init = bb
 		case "__llgo_defer_unwind":
 			unwind = bb
-		case "__llgo_defer_unwind.rethrow":
-			rethrow = bb
 		}
-	}
-	native := mod.NamedFunction(runtimePrefix + "Panic")
-	var sites []llvm.Value
-	for _, bb := range fn.BasicBlocks() {
 		if site := explicitPanicSite(bb, native); !site.IsNil() {
 			sites = append(sites, site)
 		}
+	}
+	var awaits []llvm.Value
+	if !init.IsNil() && !unwind.IsNil() && p.isAwaitCall != nil {
+		for _, bb := range fn.BasicBlocks() {
+			for inst := bb.FirstInstruction(); !inst.IsNil(); inst = llvm.NextInstruction(inst) {
+				if p.isAwaitCall(inst) {
+					awaits = append(awaits, inst)
+				}
+			}
+		}
+	}
+	// init -> body, init -> unwind -> run. With no panic or await edge,
+	// folding init leaves unwind unreachable. Prune it before reserving panic.out.
+	p.needRecolor = len(sites) != 0
+	check := !unwind.IsNil() && (len(sites) != 0 || len(awaits) != 0)
+	if !init.IsNil() && !check && rewriteDeferInit(init) {
+		fn.RemoveUnreachableBlocks()
+		p.needRecolor = true
 	}
 	out := ctx.AddBasicBlock(fn, "panic.out")
 	b.SetInsertPointAtEnd(out)
@@ -51,7 +65,6 @@ func (p *deferPanicPass) runPass() {
 	}
 	// park -> ret, isolated panic.out: the existing colors still apply.
 	// Panic$coro -> panic.out: the new edge carries the panic site's color.
-	p.needRecolor = len(sites) != 0
 	if init.IsNil() {
 		for _, site := range sites {
 			rewriteExplicitPanic(b, site, out)
@@ -66,25 +79,26 @@ func (p *deferPanicPass) runPass() {
 			break
 		}
 	}
-	if !rethrow.IsNil() {
+	for _, rethrow := range fn.BasicBlocks() {
+		if rethrow.AsValue().Name() != "__llgo_defer_unwind.rethrow" {
+			continue
+		}
 		call := llvm.PrevInstruction(rethrow.LastInstruction())
 		if !call.IsNil() && !call.IsACallInst().IsNil() && call.CalledValue() == mod.NamedFunction(runtimePrefix+"Rethrow") {
 			rewriteDeferRethrow(b, call, slot, out)
 			p.needRecolor = true
 		}
+		break
 	}
-	if !unwind.IsNil() {
-		p.hasAwaitEdges = rewriteOwnedPanic(b, init, unwind, slot, sites, out, p.isAwaitCall)
-		if p.hasAwaitEdges {
-			p.needRecolor = true
-		}
+	if check {
+		rewriteOwnedPanic(b, init, unwind, slot, sites, awaits, out)
+		p.hasAwaitEdges = len(awaits) != 0
+		rewriteDeferInit(init)
+		p.needRecolor = true
 	} else {
 		for _, site := range sites {
 			rewriteExplicitPanic(b, site, out)
 		}
-	}
-	if rewriteDeferInit(init) {
-		p.needRecolor = true
 	}
 }
 
@@ -95,7 +109,7 @@ func (p *deferPanicPass) runPass() {
 //
 // At bad, mine = phi [null, entry], [frame, init]. The same edges carry the
 // values that native unwinding originally received from init.
-func rewriteOwnedPanic(b llvm.Builder, init, unwind llvm.BasicBlock, slot llvm.Value, sites []llvm.Value, out llvm.BasicBlock, isAwaitCall func(llvm.Value) bool) bool {
+func rewriteOwnedPanic(b llvm.Builder, init, unwind llvm.BasicBlock, slot llvm.Value, sites, awaits []llvm.Value, out llvm.BasicBlock) {
 	fn := init.Parent()
 	ctx := fn.GlobalParent().Context()
 	ptr := slot.Type()
@@ -104,7 +118,6 @@ func rewriteOwnedPanic(b llvm.Builder, init, unwind llvm.BasicBlock, slot llvm.V
 	// frame itself was allocated before init.
 	b.SetInsertPointBefore(init.LastInstruction())
 	frame := b.CreateLoad(ptr, slot, "defer.frame")
-	blocks := fn.BasicBlocks()
 	check := ctx.InsertBasicBlock(out, "panic.check")
 	for _, site := range sites {
 		rewriteExplicitPanic(b, site, check)
@@ -128,16 +141,6 @@ func rewriteOwnedPanic(b llvm.Builder, init, unwind llvm.BasicBlock, slot llvm.V
 	}
 	// L: call -> {await.panic, next}. Collect before splitting L so the
 	// new exception edges are all present when we repair the uses below.
-	var awaits []llvm.Value
-	if isAwaitCall != nil {
-		for _, bb := range blocks {
-			for inst := bb.FirstInstruction(); !inst.IsNil(); inst = llvm.NextInstruction(inst) {
-				if isAwaitCall(inst) {
-					awaits = append(awaits, inst)
-				}
-			}
-		}
-	}
 	for _, site := range awaits {
 		propagate := ctx.InsertBasicBlock(check, "await.panic")
 		b.SetInsertPointAtEnd(propagate)
@@ -161,7 +164,6 @@ func rewriteOwnedPanic(b llvm.Builder, init, unwind llvm.BasicBlock, slot llvm.V
 		}, nil)
 	}
 	repairUses(b, fn, uses)
-	return len(awaits) != 0
 }
 
 type repairUse struct {
