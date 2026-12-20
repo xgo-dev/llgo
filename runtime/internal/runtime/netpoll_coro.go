@@ -273,6 +273,15 @@ func pollRuntimeSetDeadline(ctx uintptr, d int64, mode int) {
 func (s *pollSlot) setDeadline(when int64) {
 	s.deadline = when
 	if s.gp != nil && !s.canceled {
+		// HTTP aborts a pending read with a deadline in the past.
+		// Wake that reader now instead of scanning every fd in netpollExpire.
+		if when < 0 {
+			s.wake()
+			if poller.owner != nil && poller.waiters == 0 {
+				netpollBreak()
+			}
+			return
+		}
 		netpollEarlier(when)
 	}
 }
