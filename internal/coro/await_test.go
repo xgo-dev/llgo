@@ -16,8 +16,8 @@ func TestEmitAwait(t *testing.T) {
 	fn := mod.NamedFunction("main.caller")
 	dp := deferPanicPass{fn: fn}
 	dp.runPass()
-	needsInit := needInits(fn)
-	body := rewriteHalfColoredBody(coloring.Analyze(fn, needsInit), needsInit)
+	paths, needsInit := recolorBody(fn, coloring.Function{}, true, isBodyOperation)
+	body := rewriteHalfColoredBody(paths, needsInit)
 	ret := rewriteRetPass{body: body, panicReturn: dp.panicReturn}
 	ret.runPass()
 	rebuildSSA(fn, body.copies)
@@ -50,41 +50,39 @@ func TestEmitAwait(t *testing.T) {
 
 func TestExpandAwaitCall(t *testing.T) {
 	mod, spec := compileGoFixture(t, "await")
-	graph := callgraph.Build([]llvm.Module{mod})
 	source := mod.NamedFunction("main.indirect")
 	indirect := source.CloneFunction()
 	indirect.SetName("main.indirect$coro")
-	analysis := coloring.Analysis{Graph: graph}
+	graph := callgraph.Build([]llvm.Module{mod})
+	var analysis coloring.Analysis
 	child := mod.NamedFunction("main.B")
-	analysis.Analyze(graph.Nodes[child], child, needInits(child))
+	analysis.Analyze(graph.Nodes[child], isBodyOperation)
 	for _, tt := range []struct{ name, prefix string }{{"callB", "CALL"}, {"conditional", "CONDITIONAL"}, {"indirect$coro", "INDIRECT"}} {
 		t.Run(tt.name, func(t *testing.T) {
 			fn := mod.NamedFunction("main." + tt.name)
-			local := needInits(fn)
 			caller := graph.Nodes[fn]
-			if fn == indirect {
-				caller = graph.Nodes[source]
+			unresolved := make(map[llvm.Value]bool)
+			for _, edge := range caller.Unresolved {
+				if edge.Site.CalledValue().IsAInlineAsm().IsNil() {
+					unresolved[edge.Site] = true
+				}
 			}
-			paths := analysis.Analyze(caller, fn, local)
+			paths := analysis.Analyze(caller, func(inst llvm.Value) bool {
+				return unresolved[inst] || isBodyOperation(inst)
+			})
 			inherited := paths.Calls
-			isAwaitCall := func(inst llvm.Value) bool { return inherited[inst] }
+			isAwaitCall := func(inst llvm.Value) bool { return inherited[inst] || unresolved[inst] }
+			isSuspend := func(inst llvm.Value) bool { return isAwaitCall(inst) || isBodyOperation(inst) }
 			dp := deferPanicPass{fn: fn, isAwaitCall: isAwaitCall}
 			dp.runPass()
-			needsInit := func(inst llvm.Value) bool { return inherited[inst] || local(inst) }
-			if dp.needRecolor {
-				local = needInits(fn)
-				paths = analysis.Analyze(caller, fn, local)
-				inherited = paths.Calls
-			}
+			paths, needsInit := recolorBody(fn, paths, dp.needRecolor, isSuspend)
 			body := rewriteHalfColoredBody(paths, needsInit)
 			ret := rewriteRetPass{body: body, panicReturn: dp.panicReturn}
 			ret.runPass()
 			rebuildSSA(fn, body.copies)
 
 			calls := rewriteCallPass{fn: fn, exit: ret.exit, isAwaitCall: isAwaitCall, hasAwaitEdges: dp.hasAwaitEdges}
-			if err := calls.runPass(); err != nil {
-				t.Fatal(err)
-			}
+			calls.runPass()
 			if err := llvm.VerifyModule(mod, llvm.ReturnStatusAction); err != nil {
 				t.Fatal(err)
 			}

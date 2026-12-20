@@ -744,7 +744,7 @@ func buildInvocation(inv Invocation, plan *initialBuildPlan) (result []Package, 
 		LLVMTarget:           export.LLVMTarget,
 		WasmProfile:          string(export.WasmProfile),
 		WasmProvider:         string(export.WasmProvider),
-		CoroDeferBlocks:      conf.Goarch != "wasm" && slices.Contains(splitSourcePatchBuildTags(conf.Tags), "coro"),
+		CoroDeferBlocks:      conf.Goarch != "wasm" && coroTag,
 		OptLevel:             conf.OptLevel,
 		SaturatingFloatToInt: conf.SaturatingFloatToInt,
 	}
@@ -1249,9 +1249,8 @@ func buildInvocation(inv Invocation, plan *initialBuildPlan) (result []Package, 
 		}
 		return allPkgs, errors.Join(errs...)
 	}
-	if coroTag && len(initial) == 1 {
+	if target.CoroDeferBlocks && len(initial) == 1 {
 		conf.coroutines = coro.New()
-		conf.coroutines.TargetABI = ctx.crossCompile.TargetABI
 		if mode != ModeGen {
 			// A cgo .o may already exist when another package fails before Transform.
 			for _, pkg := range allPkgs {

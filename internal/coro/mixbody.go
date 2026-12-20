@@ -176,7 +176,7 @@ func genMixedPaths(paths coloring.Function, rewrites map[*coloring.Block]blockRe
 		}
 	}
 	// P -> Q, P.first -> Q.first: repair PHIs using their original predecessor
-	// names first, then remap the copies' values and embedded block addresses.
+	// names first, then remap operands inside the .first clones.
 	llvm.RemapInstructionsInBlocks(clones, vmap)
 
 	for _, values := range inputs {

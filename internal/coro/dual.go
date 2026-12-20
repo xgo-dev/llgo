@@ -40,7 +40,7 @@ func (p *dualPass) selectImplementations() (map[*callgraph.Node]Call, map[*callg
 	supplied := make(map[string]*callgraph.Node)
 	for fn, node := range p.graph.Nodes {
 		name, ok := strings.CutSuffix(fn.Name(), "$coro")
-		if !ok || fn != node.Func || fn.IsDeclaration() {
+		if !ok || fn != node.Func || fn.IsDeclaration() || isDeferPanicTarget(name) {
 			continue
 		}
 		if source := p.graph.Nodes[fn.GlobalParent().NamedFunction(name)]; source != nil {
@@ -86,7 +86,7 @@ func (p *dualPass) selectImplementations() (map[*callgraph.Node]Call, map[*callg
 			if impl := written[v.node]; impl != nil {
 				v.node = impl
 			}
-			if !v.node.Func.GetStringAttributeAtIndex(-1, "llgo.nocoro").IsNil() {
+			if isDeferPanicTarget(callee.Func.Name()) || !v.node.Func.GetStringAttributeAtIndex(-1, "llgo.nocoro").IsNil() {
 				v.call = normalCall
 			} else if !v.node.Func.IsDeclaration() {
 				targets[callee] = bodyTarget{source: v.node, symbol: v.node.Func.Name()}
@@ -157,6 +157,10 @@ func collectDualTargets(reached map[*callgraph.Node]Call, targets map[*callgraph
 type bodyTarget struct {
 	source *callgraph.Node // Definition supplying the body and post-CABI prototype.
 	symbol string          // Output symbol in that definition's module.
+}
+
+func isDeferPanicTarget(name string) bool {
+	return name == runtimePrefix+"Panic" || name == runtimePrefix+"Rethrow"
 }
 
 func isBodyOperation(inst llvm.Value) bool {

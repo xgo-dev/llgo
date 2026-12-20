@@ -47,13 +47,14 @@ func main()   { go worker() }
 // CHECK: [[PLAIN]]:
 // CHECK-NEXT: [[V:%[0-9]+]] = call i32 @main.tick()
 // CHECK-NEXT: br i1 %1, label %coro.alloc, label %common.ret
-// CHECK: %common.ret.op = phi i32 [ [[V]], %[[PLAIN]] ]
+// CHECK: %common.ret.op = phi i32 [ %coro.out, %AfterCoroEnd ], [ [[V]], %[[PLAIN]] ]
 // CHECK-NEXT: ret i32 %common.ret.op
 // CHECK: store ptr @main.mixed.resume
-// CHECK-LABEL: define internal fastcc void @main.mixed.resume(
+// CHECK-LABEL: define internal fastcc i32 @main.mixed.resume(
 // CHECK: switch i2 %index
 // CHECK: call i32 @main.tick()
 // CHECK: call void @"github.com/xgo-dev/llgo/runtime/internal/runtime.Panic$coro"
 // CHECK: add i32 {{%[^,]+}}, 7
-// CHECK: call void @llvm.sideeffect() [ "llgo.coro.result"(i32 %coro.result) ]
+// CHECK: %coro.result = phi i32
 // CHECK: store ptr @panic_marker
+// CHECK: ret i32 %coro.out

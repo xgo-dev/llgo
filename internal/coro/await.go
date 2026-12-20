@@ -62,27 +62,6 @@ func emitAwait(b llvm.Builder, child llvm.Value, exit bodyExit, next, propagate 
 	b.CreateBr(next)
 
 	b.SetInsertPointBefore(propagate.LastInstruction())
-	// Child defer.exit -> restore parent head -> await.panic. ThreadDeferSlot
-	// addresses g.defer_; the next pointer is g.panic_, as in rewriteDeferRethrow.
-	runtimeFn := func(name string, typ llvm.Type) llvm.Value {
-		f := mod.NamedFunction(runtimePrefix + name)
-		if f.IsNil() {
-			f = llvm.AddFunction(mod, runtimePrefix+name, typ)
-		}
-		return f
-	}
-	getPtr := llvm.FunctionType(ptr, nil, false)
-	getg := runtimeFn("getg", getPtr)
-	gp := b.CreateCall(getPtr, getg, nil, "await.g")
-	gp.SetInstructionCallConv(getg.FunctionCallConv())
-	getSlot := runtimeFn("ThreadDeferSlot", getPtr)
-	slot := b.CreateCall(getPtr, getSlot, nil, "await.defer.slot")
-	slot.SetInstructionCallConv(getSlot.FunctionCallConv())
-	link := b.CreateLoad(ptr, slot, "await.defer")
-	panicAddr := b.CreateGEP(ptr, slot, []llvm.Value{llvm.ConstInt(ctx.Int32Type(), 1, false)}, "await.panic.addr")
-	top := b.CreateLoad(ptr, panicAddr, "await.top")
-	move := runtimeFn("(*g).movePanicToDefer", llvm.FunctionType(ctx.VoidType(), []llvm.Type{ptr, ptr, ptr}, false))
-	b.CreateCall(move.GlobalValueType(), move, []llvm.Value{gp, top, link}, "").SetInstructionCallConv(move.FunctionCallConv())
 	b.CreateStore(null, child)
 	b.CreateCall(destroyer.GlobalValueType(), destroyer, []llvm.Value{child}, "")
 	return resume, destroy

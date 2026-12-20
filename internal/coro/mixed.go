@@ -65,6 +65,8 @@ func rebuildSSA(fn llvm.Value, copies map[llvm.Value][]llvm.Value) {
 	}
 	var uses []operand
 	preds := make(map[llvm.BasicBlock][]llvm.BasicBlock)
+	lifetimeStart := llvm.LookupIntrinsicID("llvm.lifetime.start")
+	lifetimeEnd := llvm.LookupIntrinsicID("llvm.lifetime.end")
 	for _, bb := range fn.BasicBlocks() {
 		pos := 0
 		for inst := bb.FirstInstruction(); !inst.IsNil(); inst = llvm.NextInstruction(inst) {
@@ -73,6 +75,14 @@ func rebuildSSA(fn llvm.Value, copies map[llvm.Value][]llvm.Value) {
 			}
 			for i := range inst.OperandsCount() {
 				if v := variables[inst.Operand(i)]; v != nil {
+					// entry: %x = alloca -> {A, B} -> init: %p = phi [%x, A], [undef, B]
+					// memcpy may use %p, but lifetime.start/end must keep the alloca %x.
+					if !inst.IsAIntrinsicInst().IsNil() {
+						switch inst.CalledValue().IntrinsicID() {
+						case lifetimeStart, lifetimeEnd:
+							continue
+						}
+					}
 					uses = append(uses, operand{inst, i, pos, v})
 				}
 			}

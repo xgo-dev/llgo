@@ -75,9 +75,13 @@ func main() {
 // CHECK: call void @main.start(i32 1){{$}}
 // CHECK-LABEL: define i32 @main.mixed(
 // CHECK: [[X:%[0-9]+]] = call i32 @main.plain(i32 {{%[0-9]+}}){{$}}
-// CHECK-NEXT: [[V:%[0-9]+]] = call i32 @main.leaf(i32 [[X]]){{$}}
-// CHECK-NEXT: [[SUM:%[0-9]+]] = add i32 [[V]], 1
-// CHECK-NEXT: ret i32 [[SUM]]
+// CHECK: [[V:%[0-9]+]] = call i32 @"main.leaf$coro"(i32 [[X]])
+// CHECK-NEXT: %await.child.word = load i64, ptr @"{{.*}}.coroHandoff"
+// CHECK: [[RESUMED:%[0-9]+]] = call fastcc i32 %await.resume.fn(
+// CHECK: %await.result = phi i32 [ [[RESUMED]], %await.done ], [ [[V]], %coro.park ]
+// CHECK-NEXT: [[SUM:%[0-9]+]] = add i32 %await.result, 1
+// CHECK: %coro.result = phi i32 [ [[SUM]],
+// CHECK: ret i32 %coro.out
 
 // NewProc starts a new G. Only its entry and descendants participate.
 // CHECK-LABEL: define void @main.start(
@@ -92,26 +96,27 @@ func main() {
 // second startup record contains a statically known, colored function body.
 // CHECK-LABEL: define ptr @"main._llgo_routine$1"(
 // CHECK: [[DYNAMIC:%[^ ]+]] = call ptr asm "", "=r,0"(ptr {{%[^ )]+}}){{( #[0-9]+)?$}}
-// CHECK-NEXT: {{%[0-9]+}} = call i32 [[DYNAMIC]](ptr nest {{%[0-9]+}}, i32 {{%[0-9]+}}){{$}}
+// CHECK: {{%[0-9]+}} = call i32 [[DYNAMIC]](ptr nest {{%[0-9]+}}, i32 {{%[0-9]+}}){{$}}
 // CHECK: define ptr @"[[ENTRY]]"(
 // CHECK: [[CODE:%[^ ]+]] = call ptr asm "", "=r,0"(ptr {{%[^ )]+}}){{( #[0-9]+)?$}}
-// CHECK-NEXT: call void [[CODE]](ptr nest {{%[^ )]+}}){{$}}
+// CHECK: call void [[CODE]](ptr nest {{%[^ )]+}}){{$}}
 
 // forward(x) → triple(slot, x): copy all three fields from slot into forward's destination.
 // CHECK-LABEL: define void @main.forward(
 // CHECK-SAME: ptr sret({ i64, i64, i64 }) [[OUT:%[^,]+]], i32 [[N:%[^)]+]])
-// CHECK: [[SLOT:%[^ ]+]] = alloca { i64, i64, i64 }
-// CHECK: call void @main.triple(ptr {{(nonnull )?}}sret({ i64, i64, i64 }) [[SLOT]], i32 [[N]]){{$}}
-// CHECK: [[A:%[^ ]+]] = load i64, ptr [[SLOT]],
-// CHECK: [[SRC_B:%[^ ]+]] = getelementptr{{( inbounds)?( nuw)?}} i8, ptr [[SLOT]], i64 8{{$}}
-// CHECK: [[B:%[^ ]+]] = load i64, ptr [[SRC_B]],
-// CHECK: [[SRC_C:%[^ ]+]] = getelementptr{{( inbounds)?( nuw)?}} i8, ptr [[SLOT]], i64 16{{$}}
-// CHECK: [[C:%[^ ]+]] = load i64, ptr [[SRC_C]],
-// CHECK: store i64 [[A]], ptr [[OUT]],
-// CHECK: [[DST_B:%[^ ]+]] = getelementptr{{( inbounds)?( nuw)?}} i8, ptr [[OUT]], i64 8{{$}}
-// CHECK: store i64 [[B]], ptr [[DST_B]],
-// CHECK: [[DST_C:%[^ ]+]] = getelementptr{{( inbounds)?( nuw)?}} i8, ptr [[OUT]], i64 16{{$}}
-// CHECK: store i64 [[C]], ptr [[DST_C]],
+// CHECK: [[SLOT:%[^ ]+]] = getelementptr inbounds %main.forward.Frame, ptr {{%[^,]+}}, i32 0, i32 2
+// CHECK: store ptr [[OUT]], ptr
+// CHECK: call void @main.triple(ptr sret({ i64, i64, i64 }) [[SLOT]], i32 [[N]])
+// CHECK: call fastcc void {{%[^(]+}}(ptr %await.child{{[0-9]+}})
+// CHECK: [[DST:%[^ ]+]] = load ptr, ptr %.reload.addr,
+// CHECK: [[VALUES:%[^ ]+]] = load { i64, i64, i64 }, ptr [[SLOT]],
+// CHECK: [[A:%[^ ]+]] = extractvalue { i64, i64, i64 } [[VALUES]], 0
+// CHECK: [[B:%[^ ]+]] = extractvalue { i64, i64, i64 } [[VALUES]], 1
+// CHECK: [[C:%[^ ]+]] = extractvalue { i64, i64, i64 } [[VALUES]], 2
+// CHECK: [[A1:%[^ ]+]] = insertvalue { i64, i64, i64 } undef, i64 [[A]], 0
+// CHECK: [[B1:%[^ ]+]] = insertvalue { i64, i64, i64 } [[A1]], i64 [[B]], 1
+// CHECK: [[C1:%[^ ]+]] = insertvalue { i64, i64, i64 } [[B1]], i64 [[C]], 2
+// CHECK: store { i64, i64, i64 } [[C1]], ptr [[DST]],
 // CHECK: ret void
 
 // The foreign declaration and the function value have unresolved target colors.

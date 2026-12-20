@@ -284,8 +284,11 @@ func main() { go worker() }
 // CHECK-NEXT: store i32 [[TICK]], ptr @main.result
 // CHECK: store ptr @main.chain.resume
 // CHECK-LABEL: define i32 @main.count(
-// CHECK: [[OUT:%[^ ]+]] = phi i32 [ 7, %_llgo_0 ], {{.*}}[ 0, %coro.park ]
+// CHECK: [[OUT:%[^ ]+]] = phi i32 [ %coro.out, %AfterCoroEnd ], {{.*}}[ 7, %_llgo_0 ]
 // CHECK-NEXT: ret i32 [[OUT]]
+// CHECK: %coro.out = phi i32 {{.*}}[ 0, %coro.park ]
+// CHECK: %coro.handoff.word = ptrtoint ptr %coro.handoff to i64
+// CHECK-NEXT: store i64 %coro.handoff.word, ptr @"{{.*}}.coroHandoff"
 // CHECK-LABEL: define void @main.cyclicJoin(
 // CHECK: store ptr @main.cyclicJoin.resume
 // CHECK-LABEL: define i32 @main.distinct(
@@ -329,10 +332,10 @@ func main() { go worker() }
 // CHECK-LABEL: define void @main.workBeforePark(
 // CHECK: call i32 @main.tick()
 // CHECK: store ptr @main.workBeforePark.resume
-// CHECK-LABEL: define internal fastcc void @main.count.resume(
+// CHECK-LABEL: define internal fastcc i32 @main.count.resume(
 // CHECK: switch i2 %index
 // CHECK: store i32 {{%[^,]+}}, ptr @main.result
-// CHECK: call void @llvm.sideeffect() [ "llgo.coro.result"
+// CHECK: ret i32 %coro.out
 
 // ANALYSIS-LABEL: @main.mandatory prefixes=[] returns=[_llgo_2] fastReturn=false{{$}}
 // PATHS-LABEL: @main.mandatory init edges = 2

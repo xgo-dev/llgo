@@ -63,7 +63,7 @@ func splitBeforePark(b llvm.Builder, park llvm.Value) llvm.BasicBlock {
 		inst.RemoveFromParentAsInstruction()
 		b.InsertWithName(inst, name)
 	}
-	// Redirect entries (including blockaddress) to the prefix. Detaching the
+	// Redirect predecessors of resume to the prefix. Detaching the
 	// terminator keeps RAUW from also renaming its successors' PHI inputs.
 	term := resume.LastInstruction()
 	name := term.Name()

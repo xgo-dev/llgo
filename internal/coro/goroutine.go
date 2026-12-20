@@ -29,9 +29,16 @@ func closureCodeInput(v llvm.Value) llvm.Value {
 
 func goroutineRoots(g *callgraph.Graph) []*callgraph.Node {
 	var spawn, alloc *callgraph.Node
+	var roots []*callgraph.Node
 	for fn, node := range g.Nodes {
 		if fn == node.Func {
 			switch fn.Name() {
+			case runtimePrefix + "mainStart":
+				// runtime.main → mainStart → main.init → main.main
+				// The first G has no source-level go statement.
+				if !fn.IsDeclaration() {
+					roots = append(roots, node)
+				}
 			case newProc:
 				spawn = node
 			case runtimePrefix + "AllocRoot":
@@ -40,7 +47,7 @@ func goroutineRoots(g *callgraph.Graph) []*callgraph.Node {
 		}
 	}
 	if spawn == nil || len(spawn.In) == 0 {
-		return nil
+		return roots
 	}
 	for fn, node := range g.Nodes {
 		if node.Func != fn {
@@ -50,7 +57,6 @@ func goroutineRoots(g *callgraph.Graph) []*callgraph.Node {
 			return !closureCodeInput(edge.Site).IsNil()
 		})
 	}
-	var roots []*callgraph.Node
 	starts := make(map[llvm.Value]*callgraph.Node)
 	for _, edge := range spawn.In {
 		site := edge.Site

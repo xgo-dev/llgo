@@ -45,8 +45,28 @@ func TestFastDeferPanic(t *testing.T) {
 }
 
 func TestFinalIR(t *testing.T) {
-	for _, name := range []string{"deferpanic", "returns", "mixed-panic", "parkpaths", "coro-split"} {
+	for _, name := range []string{"deferpanic", "returns", "mixed-panic", "parkpaths", "coro-split", "handoff"} {
 		t.Run(name, func(t *testing.T) { testGoCoroIR(t, name) })
+	}
+}
+
+func TestHandoff(t *testing.T) {
+	for _, opt := range []optlevel.Level{optlevel.O0, optlevel.O2} {
+		conf := build.NewDefaultConf(build.ModeBuild)
+		conf.Tags = "coro"
+		conf.OptLevel = opt
+		conf.OutFile = filepath.Join(t.TempDir(), "handoff")
+		if _, err := build.Do([]string{"./testdata/littest/go/handoff"}, conf); err != nil {
+			t.Fatal(err)
+		}
+		for _, p := range []string{"1", "2"} {
+			cmd := exec.CommandContext(t.Context(), conf.OutFile)
+			cmd.Env = append(os.Environ(), "GOMAXPROCS="+p)
+			out, err := cmd.CombinedOutput()
+			if err != nil || strings.TrimSpace(string(out)) != "420\n420\n7\n13\n86\n86" {
+				t.Fatalf("opt=%v GOMAXPROCS=%s: worker, block_on, select, recover: got %q, err=%v", opt, p, out, err)
+			}
+		}
 	}
 }
 

@@ -147,80 +147,36 @@ func rewriteOwnedPanic(b llvm.Builder, init, unwind llvm.BasicBlock, slot llvm.V
 		b.SetInsertPointAtEnd(prefix)
 		b.CreateCondBr(llvm.ConstNull(ctx.Int1Type()), propagate, next)
 	}
-	repairDeferUses(b, init, frame)
-	return len(awaits) != 0
-}
-
-// As in StructurizeCFG::rebuildSSA, only repair uses that lost dominance.
-// A path from entry that skips init proves init does not dominate the use.
-//
-//	entry -> init -> A -> K -> check
-//	  +-----> H ---------^
-//
-// A keeps frame. Both uses in check read K's phi [frame, A], [null, H].
-func repairDeferUses(b llvm.Builder, init llvm.BasicBlock, frame llvm.Value) {
-	fn := init.Parent()
-	entry := fn.EntryBasicBlock()
-	bypass := make(map[llvm.BasicBlock]bool)
-	work := []llvm.BasicBlock{entry}
-	for len(work) > 0 {
-		bb := work[len(work)-1]
-		work = work[:len(work)-1]
-		if bb == init || bypass[bb] {
-			continue
-		}
-		bypass[bb] = true
-		term := bb.LastInstruction()
-		for i := range term.SuccessorsCount() {
-			work = append(work, term.Successor(i))
-		}
-	}
-
-	// Snapshot direct uses before inserting PHIs. In K, phi [v, A], [v, H]
-	// reads v on each incoming edge. Only the H operand needs repair.
-	type operand struct {
-		inst  llvm.Value
-		index int
-		block llvm.BasicBlock
-		v     *ssaVariable
-	}
-	var uses []operand
+	// init -> check <- bypass: a missing defer frame means unregistered.
+	// Other values from init are unused on the bypass path.
+	var uses []repairUse
 	for def := init.FirstInstruction(); !def.IsNil(); def = llvm.NextInstruction(def) {
-		var v *ssaVariable
 		checkForAllUses(def, func(use llvm.Use, _ *bool) bool {
-			user := use.User()
-			bb := user.InstructionParent()
-			if !bypass[bb] {
-				return true
+			missing := llvm.Undef(def.Type())
+			if def == frame {
+				missing = llvm.ConstNull(def.Type())
 			}
-			index := 0
-			for user.OperandUse(index) != use {
-				index++
-			}
-			if user.InstructionOpcode() == llvm.PHI {
-				bb = user.IncomingBlock(index)
-				if !bypass[bb] {
-					return true
-				}
-			}
-			if v == nil {
-				missing := llvm.Undef(def.Type())
-				if def == frame {
-					missing = llvm.ConstNull(def.Type())
-				}
-				v = &ssaVariable{
-					typ:  def.Type(),
-					defs: map[llvm.BasicBlock][]ssaDefinition{init: {{value: def}}},
-					top:  map[llvm.BasicBlock]llvm.Value{entry: missing},
-				}
-			}
-			uses = append(uses, operand{user, index, bb, v})
+			uses = append(uses, repairUse{use, missing})
 			return true
 		}, nil)
 	}
+	repairUses(b, fn, uses)
+	return len(awaits) != 0
+}
 
-	// check <- K <- {A, H}: search back to init and entry even if K has
-	// no direct use. The second use reuses the cached Top(check).
+type repairUse struct {
+	operand llvm.Use
+	missing llvm.Value
+}
+
+// As in StructurizeCFG::rebuildSSA, only repair uses that lost dominance.
+//
+//	entry -> def -> A -> K -> use
+//	  +-----> H --------^
+//
+// A keeps the original value. K gets phi [value, A], [missing, H].
+func repairUses(b llvm.Builder, fn llvm.Value, uses []repairUse) {
+	entry := fn.EntryBasicBlock()
 	preds := make(map[llvm.BasicBlock][]llvm.BasicBlock)
 	for _, bb := range fn.BasicBlocks() {
 		term := bb.LastInstruction()
@@ -229,8 +185,60 @@ func repairDeferUses(b llvm.Builder, init llvm.BasicBlock, frame llvm.Value) {
 			preds[succ] = append(preds[succ], bb)
 		}
 	}
+
+	// A path from entry that skips the defining block proves non-dominance.
+	// All values from the same block share that reachability result.
+	bypasses := make(map[llvm.BasicBlock]map[llvm.BasicBlock]bool)
+	variables := make(map[llvm.Value]*ssaVariable)
 	for _, use := range uses {
-		use.inst.SetOperand(use.index, findDefFromTop(b, use.block, preds, use.v))
+		def := use.operand.UsedValue()
+		init := def.InstructionParent()
+		bypass := bypasses[init]
+		if bypass == nil {
+			bypass = make(map[llvm.BasicBlock]bool)
+			bypasses[init] = bypass
+			work := []llvm.BasicBlock{entry}
+			for len(work) > 0 {
+				bb := work[len(work)-1]
+				work = work[:len(work)-1]
+				if bb == init || bypass[bb] {
+					continue
+				}
+				bypass[bb] = true
+				term := bb.LastInstruction()
+				for i := range term.SuccessorsCount() {
+					work = append(work, term.Successor(i))
+				}
+			}
+		}
+
+		// K: phi [v, A], [v, H] reads v on the incoming edges.
+		// Only the H operand needs repair.
+		user := use.operand.User()
+		bb := user.InstructionParent()
+		if !bypass[bb] {
+			continue
+		}
+		index := 0
+		for user.OperandUse(index) != use.operand {
+			index++
+		}
+		if user.InstructionOpcode() == llvm.PHI {
+			bb = user.IncomingBlock(index)
+			if !bypass[bb] {
+				continue
+			}
+		}
+		v := variables[def]
+		if v == nil {
+			v = &ssaVariable{
+				typ:  def.Type(),
+				defs: map[llvm.BasicBlock][]ssaDefinition{init: {{value: def}}},
+				top:  map[llvm.BasicBlock]llvm.Value{entry: use.missing},
+			}
+			variables[def] = v
+		}
+		user.SetOperand(index, findDefFromTop(b, bb, preds, v))
 	}
 }
 

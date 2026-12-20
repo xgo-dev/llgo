@@ -33,22 +33,35 @@ func main()   { go worker() }
 // FRONTEND: call void @llgo.park(
 // FRONTEND: ret i32 7
 
+// CHECK: [[TLS:@"[^"]+.coroHandoff"]] = external thread_local global i64
 // CHECK-LABEL: define i32 @main.mixed(
 // CHECK: [[FAST:%[^ ]+]] = select i1 {{%[^,]+}}, i32 3, i32 7
 // CHECK: br i1 {{%[^,]+}}, label %common.ret, label %coro.alloc
-// CHECK: [[OUT:%[^ ]+]] = phi i32 {{.*}}[ [[FAST]], %_llgo_0 ], [ [[SLOW:%[^,]+]], {{[^]]+}} ], [ 0, %coro.publish.panic ]
+// CHECK: [[OUT:%[^ ]+]] = phi i32 [ %coro.out, %AfterCoroEnd ], [ [[FAST]], %_llgo_0 ]
 // CHECK-NEXT: ret i32 [[OUT]]
 // CHECK: call void @"github.com/xgo-dev/llgo/runtime/internal/runtime.Panic$coro"
 // CHECK: store ptr @main.mixed.resume
 // CHECK: %coro.result = phi i32 [ 0, {{[^]]+}} ], [ 7,
-// CHECK: call void @llvm.sideeffect() [ "llgo.coro.result"(i32 %coro.result) ]
-// CHECK: [[SLOW]] = load i32, ptr %coro.result.reload.addr
+// CHECK: [[SLOW:%[^ ]+]] = load i32, ptr %coro.result.reload.addr
 // CHECK: store ptr @panic_marker
-// CHECK-LABEL: define internal fastcc void @main.mixed.resume(
+// CHECK: %coro.out = phi i32 [ [[SLOW]], {{[^]]+}} ], [ 0, %coro.publish.panic ], [ 0, %coro.alloc ]
+// CHECK-NEXT: %coro.handoff.word = ptrtoint ptr %coro.handoff to i64
+// CHECK-NEXT: store i64 %coro.handoff.word, ptr [[TLS]]
+// CHECK-LABEL: define void @main.worker(
+// CHECK: store i64 0, ptr [[TLS]]
+// CHECK-NEXT: [[EAGER:%[^ ]+]] = call i32 @main.mixed(
+// CHECK-NEXT: %await.child.word = load i64, ptr [[TLS]]
+// CHECK: store i64 0, ptr [[TLS]]
+// CHECK: [[LATE:%[^ ]+]] = call fastcc i32 %await.resume.fn(
+// CHECK: %await.result = phi i32 [ [[LATE]], %await.done ], [ [[EAGER]], %coro.park ]
+// CHECK-NEXT: store i32 %await.result, ptr @main.result
+// CHECK-LABEL: define internal fastcc i32 @main.mixed.resume(
 // CHECK: phi i32 [ 7,
 // CHECK: call void @"github.com/xgo-dev/llgo/runtime/internal/runtime.Panic$coro"
-// CHECK: call void @llvm.sideeffect() [ "llgo.coro.result"(i32 %coro.result) ]
 // CHECK: store ptr @panic_marker
+// CHECK: %coro.out = phi i32
+// CHECK-NOT: llgo.coro.result
+// CHECK: ret i32 %coro.out
 
 // BODY-LABEL: define i32 @"main.mixed$coro"(
 // BODY-NOT: call ptr @llvm.coro.begin(

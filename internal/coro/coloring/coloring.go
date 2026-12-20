@@ -97,7 +97,6 @@ func Analyze(fn llvm.Value, needInits func(llvm.Value) bool) Function {
 
 // Analysis keeps the latest results for callers to consult in callee-first order.
 type Analysis struct {
-	Graph     *callgraph.Graph
 	functions map[llvm.Value]Function
 }
 
@@ -106,48 +105,18 @@ type Analysis struct {
 //
 //	A -> B -> park
 //	Once B has been analyzed, call @B is an init site in A.
-func (a *Analysis) Analyze(caller *callgraph.Node, fn llvm.Value, needInits func(llvm.Value) bool) Function {
+func (a *Analysis) Analyze(caller *callgraph.Node, needInits func(llvm.Value) bool) Function {
 	if a.functions == nil {
 		a.functions = make(map[llvm.Value]Function)
 	}
 
-	// L: select(plain, f) -> call %target -> K. An unresolved arm makes L
-	// AfterInit even if the other arm is known to complete synchronously.
-	indirect := make(map[llvm.Value]bool)
-	if body := a.Graph.Nodes[fn]; body != nil {
-		for _, edge := range body.Out {
-			indirect[edge.Site] = indirect[edge.Site] || a.functions[edge.Callee.Func].reachesInit()
-		}
-		for _, edge := range body.Unresolved {
-			indirect[edge.Site] = true
-		}
-	}
-
-	// D$coro: call @B -> call %f. Resolve B by its symbol; an indirect
-	// call absent from the input graph is unknown. Record D$coro's own sites.
 	sites := make(map[llvm.Value]bool)
-	for _, bb := range fn.BasicBlocks() {
-		for inst := bb.FirstInstruction(); !inst.IsNil(); inst = llvm.NextInstruction(inst) {
-			switch inst.InstructionOpcode() {
-			case llvm.Call, llvm.Invoke, llvm.CallBr:
-				callee := inst.CalledValue()
-				if !callee.IsAInlineAsm().IsNil() {
-					continue
-				}
-				if direct := a.Graph.Nodes[callee]; direct != nil {
-					if a.functions[direct.Func].reachesInit() {
-						sites[inst] = true
-					}
-				} else if callee.IsAFunction().IsNil() {
-					if maySuspend, resolved := indirect[inst]; !resolved || maySuspend {
-						sites[inst] = true
-					}
-				}
-			}
+	for _, edge := range caller.Out {
+		if a.functions[edge.Callee.Func].reachesInit() {
+			sites[edge.Site] = true
 		}
 	}
-
-	f := Analyze(fn, func(inst llvm.Value) bool {
+	f := Analyze(caller.Func, func(inst llvm.Value) bool {
 		return sites[inst] || (needInits != nil && needInits(inst))
 	})
 	f.Calls = sites

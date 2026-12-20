@@ -1,76 +1,272 @@
 package coro
 
 import (
-	"fmt"
-	"strings"
-
+	"github.com/xgo-dev/llgo/internal/callgraph"
 	"github.com/xgo-dev/llvm"
 )
+
+// targetCallPass materializes $coro clones from go-reachable path analysis and
+// rewrites direct calls inside coroutine bodies before rebuilding the call graph.
+//
+//	go W -> D -> Read (llgo:coro Read$coro), main -> D -> Read
+//	D clones to D$coro; W calls D$coro; D$coro calls Read$coro.
+type targetCallPass struct {
+	mods        []llvm.Module
+	graph       *callgraph.Graph
+	targets     map[*callgraph.Node]bodyTarget
+	coroFuncs   map[llvm.Value]bool
+	clones      map[string]string
+	handwritten map[string]bool
+	changed     bool
+}
+
+func (p *targetCallPass) runPass() {
+	definitions := make(map[*callgraph.Node][]llvm.Value)
+	for _, mod := range p.mods {
+		for fn := mod.FirstFunction(); !fn.IsNil(); fn = llvm.NextFunction(fn) {
+			if node := p.graph.Nodes[fn]; node != nil && !fn.IsDeclaration() {
+				definitions[node] = append(definitions[node], fn)
+			}
+		}
+	}
+
+	p.coroFuncs = make(map[llvm.Value]bool)
+	p.clones = make(map[string]string)
+	p.handwritten = make(map[string]bool)
+	var bodies []llvm.Value
+	symbols := make(map[*callgraph.Node]string)
+	ready := make(map[bodyTarget]bool)
+	seen := make(map[bodyTarget]bool)
+	visitSCCs(p.graph, func(node *callgraph.Node) {
+		target, ok := p.targets[node]
+		if !ok {
+			return
+		}
+		if target.source != node {
+			p.handwritten[target.symbol] = true
+		}
+		if !seen[target] {
+			seen[target] = true
+			for _, source := range definitions[target.source] {
+				if hasMustTailCall(source) {
+					continue
+				}
+				fn := source
+				if source.Name() != target.symbol {
+					mod := source.GlobalParent()
+					fn = source.CloneFunction()
+					if decl := mod.NamedFunction(target.symbol); !decl.IsNil() && decl.IsDeclaration() {
+						decl.ReplaceAllUsesWith(fn)
+						decl.EraseFromParentAsFunction()
+					}
+					fn.SetName(target.symbol)
+					if sp := fn.Subprogram(); !sp.IsNil() && sp != source.Subprogram() {
+						sp.SetSubprogramLinkageName(target.symbol)
+					}
+					p.clones[target.symbol] = source.Name()
+					p.changed = true
+				}
+				p.coroFuncs[fn] = true
+				bodies = append(bodies, fn)
+				ready[target] = true
+			}
+		}
+		if ready[target] && target.symbol != node.Func.Name() {
+			symbols[node] = target.symbol
+		}
+	})
+
+	for _, fn := range bodies {
+		mod := fn.GlobalParent()
+		for bb := fn.FirstBasicBlock(); !bb.IsNil(); bb = llvm.NextBasicBlock(bb) {
+			for inst := bb.FirstInstruction(); !inst.IsNil(); inst = llvm.NextInstruction(inst) {
+				if inst.IsACallInst().IsNil() {
+					continue
+				}
+				callee := inst.CalledValue()
+				name, ok := symbols[p.graph.Nodes[callee]]
+				if !ok || callee.Name() == name {
+					continue
+				}
+				entry := mod.NamedFunction(name)
+				if entry.IsNil() {
+					entry = llvm.AddFunction(mod, name, callee.GlobalValueType())
+					entry.SetFunctionCallConv(callee.FunctionCallConv())
+					for index := range callee.ParamsCount() + 1 {
+						for _, attr := range callee.GetAttributesAtIndex(index) {
+							entry.AddAttributeAtIndex(index, attr)
+						}
+					}
+				}
+				inst.SetOperand(inst.OperandsCount()-1, entry)
+				p.changed = true
+			}
+		}
+	}
+}
+
+// pruneClonePass reverts tentative $coro clones whose post-replacement chains
+// neither suspend nor reach a handwritten //llgo:coro implementation.
+//
+//	go W -> Add$coro (BeforeInit): revert W to Add and erase Add$coro.
+//	go W -> D$coro -> Read$coro (BeforeInit, handwritten): keep D$coro.
+type pruneClonePass struct {
+	mods        []llvm.Module
+	graph       *callgraph.Graph
+	clones      map[string]string
+	handwritten map[string]bool
+	colored     map[*callgraph.Node]bool
+}
+
+func (p pruneClonePass) runPass() {
+	if len(p.clones) == 0 {
+		return
+	}
+	keep := make(map[*callgraph.Node]bool)
+	var work []*callgraph.Node
+	for fn, node := range p.graph.Nodes {
+		if fn != node.Func {
+			continue
+		}
+		if p.colored[node] || p.handwritten[fn.Name()] {
+			keep[node] = true
+			work = append(work, node)
+		}
+	}
+	for len(work) > 0 {
+		n := work[len(work)-1]
+		work = work[:len(work)-1]
+		if n.Func.Name() == newProc {
+			continue
+		}
+		for _, edge := range n.In {
+			caller := edge.Caller
+			if !keep[caller] {
+				keep[caller] = true
+				work = append(work, caller)
+			}
+		}
+	}
+	keepNames := make(map[string]bool, len(keep))
+	for node := range keep {
+		keepNames[node.Func.Name()] = true
+	}
+	for clone, orig := range p.clones {
+		if keepNames[clone] {
+			continue
+		}
+		for _, mod := range p.mods {
+			fn := mod.NamedFunction(clone)
+			if fn.IsNil() {
+				continue
+			}
+			fn.ReplaceAllUsesWith(mod.NamedFunction(orig))
+			fn.EraseFromParentAsFunction()
+		}
+	}
+}
 
 type rewriteCallPass struct {
 	fn            llvm.Value
 	exit          bodyExit
 	isAwaitCall   func(llvm.Value) bool
 	hasAwaitEdges bool
-	symbols       map[llvm.Value]string
-	abi           string
 }
 
-// entry: plain -> B -> C -> ret, Calls = {B, C}.
-// Expand in IR order. Splitting after B leaves C in the original block.
-func (p rewriteCallPass) runPass() error {
-	b := p.fn.Type().Context().NewBuilder()
-	defer b.Dispose()
-	for _, bb := range p.fn.BasicBlocks() {
+// LLGo emits each channel temporary scope in one block, before splitting:
+//
+//	save → ChanRecv → load → restore      (ordinary call)
+//	save → ChanRecv → park → resume → load (different native stack)
+//
+// The frame owns the fixed-size slots in the latter case. Restoring the
+// ramp's SP on a wake would also restore a stale return address.
+func removeSuspendedStackRestores(fn llvm.Value, await func(llvm.Value) bool) {
+	saveID := llvm.LookupIntrinsicID("llvm.stacksave")
+	restoreID := llvm.LookupIntrinsicID("llvm.stackrestore")
+	for _, bb := range fn.BasicBlocks() {
+		var save llvm.Value
+		var suspends bool
 		for inst := bb.FirstInstruction(); !inst.IsNil(); {
 			next := llvm.NextInstruction(inst)
-			if p.isAwaitCall(inst) {
-				callee := inst.CalledValue()
-				if name, paired := p.symbols[callee]; paired {
-					mod := p.fn.GlobalParent()
-					entry := mod.NamedFunction(name)
-					if entry.IsNil() {
-						entry = llvm.AddFunction(mod, name, callee.GlobalValueType())
-						entry.SetFunctionCallConv(callee.FunctionCallConv())
-						for index := range callee.ParamsCount() + 1 {
-							for _, attr := range callee.GetAttributesAtIndex(index) {
-								entry.AddAttributeAtIndex(index, attr)
-							}
+			if !inst.IsAIntrinsicInst().IsNil() {
+				switch inst.CalledValue().IntrinsicID() {
+				case saveID:
+					save, suspends = inst, false
+				case restoreID:
+					if suspends && inst.Operand(0) == save {
+						inst.EraseFromParentAsInstruction()
+						if save.FirstUse().IsNil() {
+							save.EraseFromParentAsInstruction()
 						}
 					}
-					inst.SetOperand(inst.OperandsCount()-1, entry)
+					save, suspends = llvm.Value{}, false
 				}
-				var propagate llvm.BasicBlock
-				if p.hasAwaitEdges {
-					propagate = inst.InstructionParent().LastInstruction().Successor(0)
-				}
-				if _, _, err := expandAwaitCall(b, inst, p.exit, propagate, p.abi); err != nil {
-					return err
-				}
+			} else if !save.IsNil() && await(inst) {
+				suspends = true
 			}
 			inst = next
 		}
 	}
-	return nil
+}
+
+// entry: plain -> B -> C -> ret, Calls = {B, C}.
+// Snapshot await sites first so block splitting or terminator erasure in
+// expandAwaitCall cannot invalidate the instruction cursor.
+func (p rewriteCallPass) runPass() {
+	var sites []llvm.Value
+	for bb := p.fn.FirstBasicBlock(); !bb.IsNil(); bb = llvm.NextBasicBlock(bb) {
+		for inst := bb.FirstInstruction(); !inst.IsNil(); inst = llvm.NextInstruction(inst) {
+			if p.isAwaitCall(inst) {
+				sites = append(sites, inst)
+			}
+		}
+	}
+	if len(sites) == 0 {
+		return
+	}
+	b := p.fn.Type().Context().NewBuilder()
+	defer b.Dispose()
+	for _, inst := range sites {
+		var propagate llvm.BasicBlock
+		if p.hasAwaitEdges {
+			propagate = inst.InstructionParent().LastInstruction().Successor(0)
+		}
+		expandAwaitCall(b, inst, p.exit, propagate)
+	}
 }
 
 // expandAwaitCall expands an eager call whose callee implements the handoff ABI.
 //
 //	B(args); use(v) -> B(args); capture H -> await(H) -> use(v)
 //
-// abi is the resolved target ABI (e.g. ilp32e or Xtensa windowed).
 // Keep the call and capture in the same block. The physical return value and
 // sret arguments stay on B; emitAwait returns the sites for resumed results.
-func expandAwaitCall(b llvm.Builder, call llvm.Value, exit bodyExit, propagate llvm.BasicBlock, abi string) (resume, destroy llvm.Value, err error) {
+func expandAwaitCall(b llvm.Builder, call llvm.Value, exit bodyExit, propagate llvm.BasicBlock) {
 	mod := call.InstructionParent().Parent().GlobalParent()
-	explicit := call.CalledValue() == mod.NamedFunction("llgo.await")
-	var reg string
-	if !explicit {
-		reg = callerHandleRegister(mod.Target(), abi)
-		if reg == "" {
-			return resume, destroy, fmt.Errorf("no coroutine handoff register for %s ABI %q", mod.Target(), abi)
+	// A call to panic-only B may itself carry noreturn after inlining.
+	// B → ret H now reaches inspect, so keep the ABI but drop noreturn.
+	if !call.GetCallSiteEnumAttribute(-1, llvm.AttributeKindID("noreturn")).IsNil() {
+		args := make([]llvm.Value, call.ArgOperandsCount())
+		for i := range args {
+			args[i] = call.Operand(i)
 		}
+		b.SetInsertPointBeforeInstrAndDbgRecords(call)
+		callee := call.CalledValue()
+		replacement := b.CreateCall(call.CalledFunctionType(), callee, args, "")
+		replacement.InstructionSetDebugLoc(call.InstructionDebugLoc())
+		replacement.SetInstructionCallConv(call.InstructionCallConv())
+		if !callee.IsAFunction().IsNil() {
+			for i := range callee.ParamsCount() + 1 {
+				for _, attr := range callee.GetAttributesAtIndex(i) {
+					replacement.AddCallSiteAttribute(i, attr)
+				}
+			}
+		}
+		call.ReplaceAllUsesWith(replacement)
+		call.EraseFromParentAsInstruction()
+		call = replacement
 	}
+	explicit := call.CalledValue() == mod.NamedFunction("llgo.await")
 	next := call.InstructionParent()
 	var first llvm.BasicBlock
 	if propagate.IsNil() {
@@ -90,50 +286,21 @@ func expandAwaitCall(b llvm.Builder, call llvm.Value, exit bodyExit, propagate l
 		child = call.Operand(0)
 		call.EraseFromParentAsInstruction()
 	} else {
-		ptr := llvm.PointerType(mod.Context().Int8Type(), 0)
-		typ := llvm.FunctionType(ptr, nil, false)
-		capture := llvm.InlineAsm(typ, "", "={"+reg+"}", true, false, llvm.InlineAsmDialectATT, false)
-		child = b.CreateCall(typ, capture, nil, "await.child")
+		child = takeHandoff(b, call, "await.child")
 	}
-	resume, destroy = emitAwait(b, child, exit, next, propagate)
-	return resume, destroy, nil
-}
-
-func callerHandleRegister(triple, abi string) string {
-	arch, _, _ := strings.Cut(triple, "-")
-	switch arch {
-	case "x86_64", "x86_64h", "amd64":
-		return "r11"
-	case "i386", "i486", "i586", "i686", "x86":
-		return "ecx"
-	case "aarch64", "aarch64_be", "arm64", "arm64e":
-		return "x12"
-	case "riscv32", "riscv64":
-		if abi == "ilp32e" {
-			return "x6"
-		}
-		return "x28"
-	case "avr":
-		return "R27R26"
-	case "xtensa":
-		// call8 rotates the callee's a6 into a14 in the caller's window.
-		switch abi {
-		case "windowed":
-			return "a14"
-		case "call0":
-			return "a9"
-		}
-	case "mips", "mipsel", "mips64", "mips64el":
-		return "$15"
-	case "powerpc64", "powerpc64le", "ppc64", "ppc64le":
-		return "r11"
-	case "s390x":
-		return "r1"
-	case "loongarch64":
-		return "r16"
+	resume, destroy := emitAwait(b, child, exit, next, propagate)
+	if !explicit && call.Type().TypeKind() != llvm.VoidTypeKind {
+		// first(%v) ──────────┐
+		// wake(%r) → done ────┴→ next: phi [%v,first], [%r,done]
+		// Build this join before splitting so the first placeholder never
+		// becomes the resumed result, even across a second suspension.
+		b.SetInsertPointBefore(resume)
+		typed := emitTypedResume(b, child, call.Type())
+		typed.InstructionSetDebugLoc(call.InstructionDebugLoc())
+		resume.EraseFromParentAsInstruction()
+		b.SetInsertPointBeforeInstrAndDbgRecords(next.FirstInstruction())
+		merged := b.CreatePHI(call.Type(), "await.result")
+		call.ReplaceAllUsesWith(merged)
+		merged.AddIncoming([]llvm.Value{call, typed}, []llvm.BasicBlock{first, destroy.InstructionParent()})
 	}
-	if arch == "arm" || arch == "armeb" || strings.HasPrefix(arch, "armv") || strings.HasPrefix(arch, "thumb") {
-		return "r12"
-	}
-	return ""
 }

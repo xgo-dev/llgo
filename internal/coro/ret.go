@@ -8,6 +8,8 @@ import (
 type bodyExit struct {
 	block    llvm.BasicBlock
 	result   llvm.Value
+	final    llvm.BasicBlock
+	handle   llvm.Value
 	panicOut llvm.BasicBlock // Entry to final suspend for an escaping panic.
 }
 
@@ -188,8 +190,8 @@ func splitMixedReturns(fn llvm.Value, outColors map[llvm.BasicBlock]coloring.Col
 			alt = llvm.NextInstruction(alt)
 		}
 	}
-	// P.fast -> K.fast: the store in P.fast must save blockaddress(@f, %K.fast)
-	// as well as listing K.fast in the indirectbr.
+	// P.fast: %y.fast = add %x, 1 -> K.fast: ret %y.fast.
+	// Remap operands inside the fast clones to their .fast definitions.
 	llvm.RemapInstructionsInBlocks(clones, vmap)
 	return returns
 }
@@ -239,10 +241,13 @@ func emitCoroExit(b llvm.Builder, handle llvm.Value, returns []llvm.Value, panic
 			}
 		}
 		if directResult {
-			result = b.CreatePHI(retType, "coro.result")
-			// ret %v → final(%result) → suspend. The bundle keeps the complete
-			// return operand, including a tuple, available after CoroSplit.
-			b.CreateSideEffect("llgo.coro.result", []llvm.Value{result})
+			// ret %empty {} -> final -> end: keep the return type, but
+			// there are no bytes for CoroSplit to spill and reload.
+			layout := llvm.NewTargetData(mod.DataLayout())
+			if layout.TypeAllocSize(retType) != 0 {
+				result = b.CreatePHI(retType, "coro.result")
+			}
+			layout.Dispose()
 		}
 		state := b.CreateCall(suspend.GlobalValueType(), suspend, []llvm.Value{none, yes}, "")
 		if !panicOut.IsNil() {
@@ -250,26 +255,26 @@ func emitCoroExit(b llvm.Builder, handle llvm.Value, returns []llvm.Value, panic
 			outward := b.CreateICmp(llvm.IntEQ, state, llvm.ConstInt(ctx.Int8Type(), 255, false), "coro.final.out")
 			b.CreateCondBr(b.CreateAnd(outward, panicked, ""), publish, end)
 			b.SetInsertPointAtEnd(publish)
-			marker := mod.NamedGlobal("panic_marker")
-			if marker.IsNil() {
-				marker = llvm.AddGlobal(mod, ctx.Int8Type(), "panic_marker")
-				marker.SetInitializer(llvm.ConstNull(ctx.Int8Type()))
-				marker.SetLinkage(llvm.LinkOnceODRLinkage)
-			}
-			b.CreateStore(marker, handle)
+			b.CreateStore(panicMarker(mod), handle)
 		}
 		b.CreateBr(end)
 		redirectReturns(b, final, result, returns)
 	}
 
 	b.SetInsertPointAtEnd(end)
-	exit := bodyExit{block: end, panicOut: panicOut}
+	exit := bodyExit{block: end, panicOut: panicOut, final: final, handle: handle}
 	if !result.IsNil() {
 		exit.result = b.CreatePHI(retType, "coro.out")
 		exit.result.AddIncoming([]llvm.Value{result}, []llvm.BasicBlock{final})
 		if !publish.IsNil() {
 			exit.result.AddIncoming([]llvm.Value{llvm.ConstNull(retType)}, []llvm.BasicBlock{publish})
 		}
+		// final(%v) ─┐
+		// park(0) ───┴→ end(%out) → ret %out
+		// CoroSplit drops the ret operand in .resume. Keep its merged value
+		// live even when the result is an aggregate or this wake parks again.
+		mark := b.CreateSideEffect("llgo.coro.result", []llvm.Value{exit.result})
+		mark.SetMetadata(ctx.MDKindID("llgo.coro.result"), ctx.MDNode(nil))
 	}
 	coroEnd := intrinsic("llvm.coro.end")
 	b.CreateCall(coroEnd.GlobalValueType(), coroEnd, []llvm.Value{handle, no, none}, "")
@@ -277,8 +282,7 @@ func emitCoroExit(b llvm.Builder, handle llvm.Value, returns []llvm.Value, panic
 	case !directResult:
 		b.CreateRetVoid()
 	case exit.result.IsNil():
-		// An infinite path such as for { park(g) } reaches this exit
-		// only on suspension, which returns the zero placeholder.
+		// A zero-sized result and a park-only path both return a typed zero.
 		b.CreateRet(llvm.ConstNull(retType))
 	default:
 		b.CreateRet(exit.result)

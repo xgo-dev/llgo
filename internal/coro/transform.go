@@ -3,6 +3,7 @@ package coro
 
 import (
 	"fmt"
+	"strings"
 	"sync"
 
 	"github.com/xgo-dev/llgo/internal/callgraph"
@@ -16,9 +17,8 @@ type pass interface {
 
 // Coro collects the post-CABI modules of one program.
 type Coro struct {
-	TargetABI string // For example, riscv32 with ilp32e uses x6 for the handoff.
-	mu        sync.Mutex
-	mods      []llvm.Module
+	mu   sync.Mutex
+	mods []llvm.Module
 }
 
 // New creates a coroutine pipeline for one program.
@@ -33,76 +33,134 @@ func (c *Coro) Collect(mod llvm.Module) {
 	c.mu.Unlock()
 }
 
+type selectedTargets struct {
+	graph       *callgraph.Graph
+	coroFuncs   map[llvm.Value]bool
+	clones      map[string]string
+	handwritten map[string]bool
+}
+
+// f = phi [plain, L], [unknown, R] -> f(): the R edge alone requires
+// checking the handoff, both for await and for block_on.
+func unresolvedCalls(node *callgraph.Node) map[llvm.Value]bool {
+	unresolved := make(map[llvm.Value]bool)
+	for _, edge := range node.Unresolved {
+		if edge.Site.CalledValue().IsAInlineAsm().IsNil() {
+			unresolved[edge.Site] = true
+		}
+	}
+	return unresolved
+}
+
+func analyzeCoroNode(analysis *coloring.Analysis, node *callgraph.Node) (coloring.Function, map[llvm.Value]bool) {
+	unresolved := unresolvedCalls(node)
+	paths := analysis.Analyze(node, func(inst llvm.Value) bool {
+		return unresolved[inst] || isBodyOperation(inst)
+	})
+	return paths, unresolved
+}
+
+func (c *Coro) selectTargets() selectedTargets {
+	graph := callgraph.Build(c.mods)
+	dual := dualPass{graph: graph, goRoots: goroutineRoots(graph)}
+	tc := targetCallPass{
+		mods:    c.mods,
+		graph:   graph,
+		targets: dual.runPass(),
+	}
+	tc.runPass()
+	if tc.changed {
+		graph = callgraph.Build(c.mods)
+		goroutineRoots(graph)
+	}
+	return selectedTargets{
+		graph:       graph,
+		coroFuncs:   tc.coroFuncs,
+		clones:      tc.clones,
+		handwritten: tc.handwritten,
+	}
+}
+
 // Transform visits functions in call graph order across the collected modules.
 // For example, a go statement in q can reach p.F in another LLVM context.
 func (c *Coro) Transform() error {
-	graph := callgraph.Build(c.mods)
-	dual := dualPass{graph: graph, goRoots: goroutineRoots(graph)}
-	targets := dual.runPass()
-
-	// p.F and its available_externally copy share a node. Each definition
-	// supplies the prototype in its own LLVM module.
-	definitions := make(map[*callgraph.Node][]llvm.Value)
-	symbols := make(map[llvm.Value]string)
-	for fn, node := range graph.Nodes {
-		if target, ok := targets[node]; ok && target.symbol != fn.Name() {
-			symbols[fn] = target.symbol
-		}
-		if !fn.IsDeclaration() {
-			definitions[node] = append(definitions[node], fn)
+	opts := llvm.NewPassBuilderOptions()
+	defer opts.Dispose()
+	// entry -> body, orphan -> AssertNilDeref: drop the orphan before
+	// building call edges. Keep named blocks such as __llgo_defer_init.
+	for _, mod := range c.mods {
+		if err := mod.RunPasses("function(unreachableblockelim)", llvm.TargetMachine{}, opts); err != nil {
+			return fmt.Errorf("remove unreachable blocks before coroutine analysis: %w", err)
 		}
 	}
-	exits := make(map[llvm.Module][]bodyExit)
-	var rewriteErr error
-	analysis := coloring.Analysis{Graph: graph}
-	seen := make(map[bodyTarget]bool)
-	visitSCCs(graph, func(node *callgraph.Node) {
-		target, ok := targets[node]
-		if !ok || seen[target] || rewriteErr != nil {
+
+	selected := c.selectTargets()
+	graph := selected.graph
+
+	// p.F$coro and its available_externally copy share a node. Each definition
+	// supplies the prototype in its own LLVM module.
+	definitions := make(map[*callgraph.Node][]llvm.Value)
+	for _, mod := range c.mods {
+		for fn := mod.FirstFunction(); !fn.IsNil(); fn = llvm.NextFunction(fn) {
+			if selected.coroFuncs[fn] {
+				if node := graph.Nodes[fn]; node != nil {
+					definitions[node] = append(definitions[node], fn)
+				}
+			}
+		}
+	}
+	var analysis coloring.Analysis
+	pathsByNode := make(map[*callgraph.Node]coloring.Function)
+	unresolvedByNode := make(map[*callgraph.Node]map[llvm.Value]bool)
+	colored := make(map[*callgraph.Node]bool)
+	analyze := func(node *callgraph.Node) {
+		nodePaths, unresolved := analyzeCoroNode(&analysis, node)
+		// entry(01) -> return(01), orphan(00): the body can stay ordinary.
+		var color coloring.Color
+		for _, block := range nodePaths.Blocks {
+			color |= block.Color
+		}
+		if color == coloring.BeforeInit {
 			return
 		}
-		// A call to Read and a direct call to Read$coro can select the same body.
-		seen[target] = true
-		for _, source := range definitions[target.source] {
-			if hasMustTailCall(source) {
-				continue
-			}
-			fn := source
-			mod := source.GlobalParent()
-			if source.Name() != target.symbol {
-				fn = source.CloneFunction()
-				if decl := mod.NamedFunction(target.symbol); !decl.IsNil() && decl.IsDeclaration() {
-					decl.ReplaceAllUsesWith(fn)
-					decl.EraseFromParentAsFunction()
-				}
-				fn.SetName(target.symbol)
-				if sp := fn.Subprogram(); !sp.IsNil() && sp != source.Subprogram() {
-					sp.SetSubprogramLinkageName(target.symbol)
-				}
-			}
+		colored[node] = true
+		pathsByNode[node] = nodePaths
+		unresolvedByNode[node] = unresolved
+	}
+	var order, remaining []*callgraph.Node
+	visitSCCs(graph, func(node *callgraph.Node) {
+		if len(definitions[node]) == 0 {
+			remaining = append(remaining, node)
+			return
+		}
+		analyze(node)
+		if colored[node] {
+			order = append(order, node)
+		}
+	})
 
-			localInit := needInits(fn)
-			paths := analysis.Analyze(node, fn, localInit)
-			calls := paths.Calls
-			isAwaitCall := func(inst llvm.Value) bool { return calls[inst] }
-			needsInit := func(inst llvm.Value) bool { return isAwaitCall(inst) || localInit(inst) }
-			// entry(01) -> return(01), orphan(00): the body can stay ordinary.
-			var color coloring.Color
-			for _, block := range paths.Blocks {
-				color |= block.Color
-			}
-			if color == coloring.BeforeInit {
-				continue
-			}
+	pruneClonePass{
+		mods:        c.mods,
+		graph:       graph,
+		clones:      selected.clones,
+		handwritten: selected.handwritten,
+		colored:     colored,
+	}.runPass()
 
+	exits := make(map[llvm.Module][]bodyExit)
+	rewrite := func(node *callgraph.Node) {
+		nodePaths := pathsByNode[node]
+		unresolved := unresolvedByNode[node]
+		calls := nodePaths.Calls
+		for _, fn := range definitions[node] {
+			mod := fn.GlobalParent()
+			isAwaitCall := func(inst llvm.Value) bool { return calls[inst] || unresolved[inst] }
+			isSuspend := func(inst llvm.Value) bool { return isAwaitCall(inst) || isBodyOperation(inst) }
+			removeSuspendedStackRestores(fn, isAwaitCall)
 			dp := deferPanicPass{fn: fn, isAwaitCall: isAwaitCall}
 			dp.runPass()
 			// park/bypass -> rethrow -> panic.out: the new exit inherits Mixed.
-			if dp.needRecolor {
-				localInit = needInits(fn)
-				paths = analysis.Analyze(node, fn, localInit)
-				calls = paths.Calls
-			}
+			paths, needsInit := recolorBody(fn, nodePaths, fn != node.Func || dp.needRecolor, isSuspend)
 			body := rewriteBodyPass{paths: paths, needsInit: needsInit}
 			body.runPass()
 			ret := rewriteRetPass{body: body.result, panicReturn: dp.panicReturn}
@@ -110,27 +168,63 @@ func (c *Coro) Transform() error {
 			rebuildSSA(fn, body.result.copies)
 			rc := rewriteCallPass{
 				fn: fn, exit: ret.exit, isAwaitCall: isAwaitCall,
-				hasAwaitEdges: dp.hasAwaitEdges, symbols: symbols, abi: c.TargetABI,
+				hasAwaitEdges: dp.hasAwaitEdges,
 			}
-			if err := rc.runPass(); err != nil {
-				rewriteErr = fmt.Errorf("rewrite calls in %s: %w", fn.Name(), err)
-				return
-			}
+			rc.runPass()
 			exits[mod] = append(exits[mod], ret.exit)
 		}
-	})
-	if rewriteErr != nil {
-		return rewriteErr
 	}
 
-	opts := llvm.NewPassBuilderOptions()
-	defer opts.Dispose()
+	for _, node := range order {
+		rewrite(node)
+	}
+
+	// tRunner -> fn(t) ... F -> G -> park: the indirect edge can be
+	// missing. Process G before F, without reanalyzing the first batch.
+	for _, mod := range c.mods {
+		for fn := mod.FirstFunction(); !fn.IsNil(); fn = llvm.NextFunction(fn) {
+			if fn.IsDeclaration() || selected.coroFuncs[fn] {
+				continue
+			}
+			name := fn.Name()
+			// Ordinary D must keep its body when dualPass selected D$coro.
+			if _, dual := selected.clones[name+"$coro"]; dual || selected.handwritten[name+"$coro"] {
+				continue
+			}
+			if name == runtimePrefix+"runCoroG" || isDeferPanicTarget(strings.TrimSuffix(name, "$coro")) ||
+				!fn.GetStringAttributeAtIndex(-1, "llgo.nocoro").IsNil() || hasMustTailCall(fn) {
+				continue
+			}
+			node := graph.Nodes[fn]
+			definitions[node] = append(definitions[node], fn)
+		}
+	}
+	for _, node := range remaining {
+		if len(definitions[node]) == 0 {
+			continue
+		}
+		analyze(node)
+		if colored[node] {
+			rewrite(node)
+		}
+	}
+	rewriteBlockingCalls(c.mods, graph, colored)
+
 	for _, mod := range c.mods {
 		parkPass{mod: mod, exits: exits[mod]}.runPass()
+		lowerScheduler(mod)
+		ramps := make([]llvm.Value, 0, len(exits[mod]))
+		for _, exit := range exits[mod] {
+			fn := exit.block.Parent()
+			ramps = append(ramps, fn)
+			emitHandoff(exit)
+		}
 		if err := mod.RunPasses("coro-early,cgscc(coro-split)", llvm.TargetMachine{}, opts); err != nil {
 			return fmt.Errorf("split coroutines: %w", err)
 		}
-		rewriteResumes(mod)
+		if err := rewriteResumes(mod, ramps, opts); err != nil {
+			return fmt.Errorf("remove unreachable blocks after resume rewriting: %w", err)
+		}
 		if err := mod.RunPasses("function(coro-elide),coro-cleanup", llvm.TargetMachine{}, opts); err != nil {
 			return fmt.Errorf("clean up coroutines: %w", err)
 		}
@@ -149,9 +243,4 @@ func hasMustTailCall(fn llvm.Value) bool {
 		}
 	}
 	return false
-}
-
-func rewriteResumes(mod llvm.Module) {
-	// TODO: Use each cloned result marker to type the resume and its callers.
-	// For example, an sret result already has a destination and keeps its void resume.
 }

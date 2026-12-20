@@ -63,7 +63,6 @@ func main() {}
 // AWAIT-NEXT: call void @llvm.coro.destroy(ptr [[H]])
 // AWAIT-NEXT: br label %[[NEXT]]
 // AWAIT: await.panic:
-// AWAIT: call void @"{{.*}}.(*g).movePanicToDefer"(ptr %await.g, ptr %await.top, ptr %await.defer)
 // AWAIT-NEXT: store ptr null, ptr [[H]]
 // AWAIT-NEXT: call void @llvm.coro.destroy(ptr [[H]])
 // AWAIT-NEXT: br label %panic.out
@@ -72,19 +71,28 @@ func main() {}
 // CALL-LABEL: define void @main.callB(
 // CALL: call void @main.plain()
 // CALL-NOT: asm sideeffect
-// CALL: call void @main.B()
-// CALL-NEXT: %await.child = call ptr asm sideeffect "", "={r11}"()
+// CALL: store i64 0, ptr [[TLS:@"[^"]+.coroHandoff"]]
+// CALL-NEXT: call void @main.B()
+// CALL-NEXT: %await.child.word = load i64, ptr [[TLS]]
+// CALL-NEXT: store i64 0, ptr [[TLS]]
+// CALL-NEXT: %await.child = inttoptr i64 %await.child.word to ptr
 // CALL-NEXT: %await.handoff = icmp ne ptr %await.child, null
 // CALL: %await.first.fn = load ptr, ptr %await.child
 // CALL: call void @llvm.coro.resume(ptr %await.child)
 // CALL: call void @llvm.coro.destroy(ptr %await.child)
-// CALL: call void @main.B()
-// CALL-NEXT: [[SECOND:%[^ ]+]] = call ptr asm sideeffect "", "={r11}"()
+// CALL: store i64 0, ptr [[TLS]]
+// CALL-NEXT: call void @main.B()
+// CALL-NEXT: [[WORD:%[^ ]+]] = load i64, ptr [[TLS]]
+// CALL-NEXT: store i64 0, ptr [[TLS]]
+// CALL-NEXT: [[SECOND:%[^ ]+]] = inttoptr i64 [[WORD]] to ptr
 // CALL-NEXT: {{%[^ ]+}} = icmp ne ptr [[SECOND]], null
 
 // INDIRECT-LABEL: define void @"main.indirect$coro"(
-// INDIRECT: call void %{{[^ (]+}}(ptr nest
-// INDIRECT-NEXT: [[H:%[^ ]+]] = call ptr asm sideeffect "", "={r11}"()
+// INDIRECT: store i64 0, ptr [[TLS:@"[^"]+.coroHandoff"]]
+// INDIRECT-NEXT: call void %{{[^ (]+}}(ptr nest
+// INDIRECT-NEXT: [[WORD:%[^ ]+]] = load i64, ptr [[TLS]]
+// INDIRECT-NEXT: store i64 0, ptr [[TLS]]
+// INDIRECT-NEXT: [[H:%[^ ]+]] = inttoptr i64 [[WORD]] to ptr
 // INDIRECT-NEXT: [[HANDOFF:%[^ ]+]] = icmp ne ptr [[H]], null
 // INDIRECT-NEXT: br i1 [[HANDOFF]], label %await.first, label %{{[^, ]+}}
 
@@ -96,6 +104,6 @@ func main() {}
 // CONDITIONAL: call void @llvm.coro.destroy(
 // CONDITIONAL-NEXT: br label %panic.check
 // CONDITIONAL: panic.check:
-// CONDITIONAL: [[MINE:%[^ ]+]] = phi ptr {{(\[ null, %await\.panic[0-9]* \], \[ %defer\.frame, %await\.panic[0-9]* \]|\[ %defer\.frame, %await\.panic[0-9]* \], \[ null, %await\.panic[0-9]* \])}}
+// CONDITIONAL: [[MINE:%[^ ]+]] = phi ptr {{(\[ null, %await\.panic[0-9]* \], \[ %defer\.frame\.in, %await\.panic[0-9]* \]|\[ %defer\.frame\.in, %await\.panic[0-9]* \], \[ null, %await\.panic[0-9]* \])}}
 // CONDITIONAL: %defer.registered = icmp ne ptr [[MINE]], null
 // CONDITIONAL-NEXT: %defer.owns = icmp eq ptr %defer.head, [[MINE]]

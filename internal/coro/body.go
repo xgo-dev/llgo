@@ -46,6 +46,9 @@ func emitCoroBegin(b llvm.Builder, entry, body llvm.BasicBlock) llvm.Value {
 	word := ctx.IntType(8 * layout.PointerSize())
 	ptr := llvm.PointerType(ctx.Int8Type(), 0)
 	null := llvm.ConstNull(ptr)
+	// panic → unreachable becomes panic → final → ret H. The native
+	// noreturn contract would let the optimizer delete the caller's await.
+	fn.RemoveEnumFunctionAttribute(llvm.AttributeKindID("noreturn"))
 	fn.AddFunctionAttr(ctx.CreateEnumAttribute(llvm.AttributeKindID("presplitcoroutine"), 0))
 
 	// entry ── needs storage ─→ coro.alloc: %p = AllocZAligned(size, align) ─┐

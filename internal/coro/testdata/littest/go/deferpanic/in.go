@@ -54,31 +54,29 @@ func main() {
 // Both paths reach the same panic. Only the registration path contributes a frame.
 // CHECK-LABEL: define void @main.lazy(
 // CHECK: br i1 %0, label %[[REGISTER:[^, ]+]], label %[[BYPASS:[^ ]+]]
-// CHECK: [[MINE:%[^ ]+]] = phi ptr [ %defer.frame, %__llgo_defer_init ], [ [[BYPASS_OWNER:%[^,]+]], %coro.alloc ]
+// CHECK: [[PANIC:coro.park[0-9]*]]:
+// CHECK: [[OWNER:%[^ ]+]] = phi ptr [ %defer.frame, %[[REGISTER]] ], [ null, %[[BYPASS]] ]
+// CHECK: store ptr @main.lazy.resume
 // CHECK: call void @"github.com/xgo-dev/llgo/runtime/internal/runtime.Panic$coro"
-// CHECK-NEXT: %defer.slot = call ptr @"github.com/xgo-dev/llgo/runtime/internal/runtime.ThreadDeferSlot"()
-// CHECK-NEXT: %defer.head = load ptr, ptr %defer.slot
-// CHECK-NEXT: %defer.registered = icmp ne ptr [[MINE]], null
-// CHECK-NEXT: %defer.owns = icmp eq ptr %defer.head, [[MINE]]
-// CHECK-NEXT: %defer.active = and i1 %defer.registered, %defer.owns
-// CHECK-NEXT: br i1 %defer.active, label %__llgo_defer_unwind, label %coro.final
 // CHECK: [[BYPASS]]:
-// CHECK-NEXT: br i1 %1, label %common.ret, label %[[UNREGISTERED:[^ ]+]]
+// CHECK-NEXT: br i1 %1, label %common.ret, label %[[PANIC]]
 // CHECK: common.ret:
 // CHECK-NEXT: ret void
 // CHECK: [[REGISTER]]:
 // CHECK: [[SLOT:%[^ ]+]] = call ptr @"github.com/xgo-dev/llgo/runtime/internal/runtime.ThreadDeferSlot"()
 // CHECK: [[FRAME:%[^ ]+]] = call ptr @"github.com/xgo-dev/llgo/runtime/internal/runtime.AllocU"(i64 48)
-// CHECK: __llgo_defer_init:
 // CHECK: store ptr null,
-// CHECK-NEXT: store ptr [[FRAME_IN:%[^,]+]], ptr [[SLOT_IN:%[^,]+]],
-// CHECK: %defer.frame = load ptr, ptr [[SLOT_IN]],
+// CHECK: store ptr [[FRAME]], ptr [[SLOT]],
+// CHECK: %defer.frame = load ptr, ptr [[SLOT]],
 // CHECK: call void @main.cleanup(
-// CHECK: coro.alloc:
-// CHECK: [[BYPASS_OWNER]] = phi ptr [ null, %[[UNREGISTERED]] ], [ undef, %[[REGISTER]] ]
-// CHECK: [[FRAME_IN]] = phi ptr [ undef, %[[UNREGISTERED]] ], [ [[FRAME]], %[[REGISTER]] ]
-// CHECK: [[SLOT_IN]] = phi ptr [ undef, %[[UNREGISTERED]] ], [ [[SLOT]], %[[REGISTER]] ]
-// CHECK: store ptr @main.lazy.resume
+// CHECK: panic.check:
+// CHECK: [[MINE:%[^ ]+]] = phi ptr [ [[OWNER]], %[[PANIC]] ], {{.*}}%await.panic
+// CHECK: %defer.slot = call ptr @"github.com/xgo-dev/llgo/runtime/internal/runtime.ThreadDeferSlot"()
+// CHECK-NEXT: %defer.head = load ptr, ptr %defer.slot
+// CHECK-NEXT: %defer.registered = icmp ne ptr [[MINE]], null
+// CHECK-NEXT: %defer.owns = icmp eq ptr %defer.head, [[MINE]]
+// CHECK-NEXT: %defer.active = and i1 %defer.registered, %defer.owns
+// CHECK-NEXT: br i1 %defer.active, label %__llgo_defer_unwind, label %coro.final
 // CHECK: coro.publish.panic:
 // CHECK-NEXT: store ptr @panic_marker
 
@@ -87,21 +85,22 @@ func main() {
 // CHECK-NOT: ThreadDeferSlot
 // CHECK: store ptr @panic_marker
 // CHECK-LABEL: define i32 @main.local(
-// CHECK: store ptr @main.local.resume
 // CHECK: [[NODE:%[^ ]+]] = call ptr @"github.com/xgo-dev/llgo/runtime/internal/runtime.AllocU"(i64 24)
 // CHECK: [[ARG:%[^ ]+]] = getelementptr inbounds nuw { ptr, i64, ptr }, ptr [[NODE]], i32 0, i32 2
-// CHECK-NEXT: store ptr [[RESULT:%[^,]+]], ptr [[ARG]]
+// CHECK: store ptr @main.local.resume
+// CHECK: store ptr [[RESULT:%[^,]+]], ptr [[ARG]]
 // CHECK: call void @"github.com/xgo-dev/llgo/runtime/internal/runtime.Panic$coro"
-// CHECK: br i1 %defer.active, label %__llgo_defer_unwind, label %coro.final
 // Recovery reads the named result that was passed to cleanup.
 // CHECK: [[RECOVERED:%[^ ]+]] = load volatile i32, ptr [[RESULT]],
 // CHECK: %panic.escapes = and i1 %panic.active, %panic.different
 // CHECK: call void @main.cleanup(
+// CHECK: br i1 %defer.active, label %__llgo_defer_unwind, label %coro.final
 // CHECK: %coro.result = phi i32 [ [[RECOVERED]],
-// CHECK: call void @llvm.sideeffect() [ "llgo.coro.result"(i32 %coro.result) ]
+// CHECK: %coro.handoff.word = ptrtoint ptr %coro.handoff to i64
+// CHECK-NEXT: store i64 %coro.handoff.word, ptr @"{{.*}}.coroHandoff"
 // CHECK: ret i32 %coro.out
 // CHECK-LABEL: define internal fastcc void @main.cleanup.resume(
-// CHECK: .Recover"
+// CHECK: .Recover$coro"
 // CHECK: store i32 7, ptr
 
 // LOCAL-LABEL: define i32 @main.local(
