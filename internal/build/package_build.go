@@ -201,7 +201,10 @@ func tracePackageBuild(ctx *context, task *packageBuildTask, verbose, isolated, 
 }
 
 func buildPackage(ctx *context, task *packageBuildTask, verbose, isolated bool) error {
-	defer task.pkg.cleanupTemporaryObjFiles()
+	deferOutput := ctx.buildConf.coroutines != nil && ctx.mode != ModeGen
+	if !deferOutput {
+		defer task.pkg.cleanupTemporaryObjFiles()
+	}
 	var err error
 	if isolated {
 		err = ctx.executeIsolatedPackage(task, verbose)
@@ -211,6 +214,13 @@ func buildPackage(ctx *context, task *packageBuildTask, verbose, isolated bool) 
 	if err != nil {
 		return err
 	}
+	if deferOutput && task.pkg.LPkg != nil && !task.pkg.CacheHit {
+		return nil
+	}
+	return finishBuiltPackage(ctx, task, verbose, isolated)
+}
+
+func finishBuiltPackage(ctx *context, task *packageBuildTask, verbose, isolated bool) error {
 	if err := finalizePackageBuild(ctx, task, verbose); err != nil {
 		return err
 	}
@@ -228,9 +238,51 @@ func buildPackage(ctx *context, task *packageBuildTask, verbose, isolated bool) 
 	if isolated && !ctx.buildConf.deadcodeDropEnabled() &&
 		(ctx.mode == ModeBuild || ctx.mode == ModeTest && len(ctx.initial) == 1) {
 		ctx.snapshotBackendPackage(task.pkg)
-		ctx.disposeBackendPackage(task.pkg)
+		if ctx.buildConf.coroutines == nil {
+			ctx.disposeBackendPackage(task.pkg)
+		}
 	}
 	return nil
+}
+
+func finishCoroPackages(ctx *context, pkgs []*aPackage, verbose bool) error {
+	tasks := make([]*packageBuildTask, len(pkgs))
+	finish := func(i int) error {
+		task := tasks[i]
+		backend := ctx
+		if task.isolated {
+			backend = ctx.newBackendTask(backendSession{prog: task.pkg.LPkg.Prog})
+		}
+		if err := finishPackageIR(backend, task.pkg); err != nil {
+			return err
+		}
+		if ctx.mode == ModeGen {
+			return nil
+		}
+		if err := emitPackageObject(ctx, task.pkg, verbose); err != nil {
+			return err
+		}
+		return finishBuiltPackage(ctx, task, verbose, task.isolated)
+	}
+
+	var isolated []int
+	for i, pkg := range pkgs {
+		if pkg.LPkg == nil || pkg.CacheHit {
+			continue
+		}
+		task := newPackageBuildTask(pkg)
+		tasks[i] = task
+		task.isolated = pkg.LPkg.Prog != ctx.prog
+		// Packages such as those with Plan 9 assembly share the coordinator's
+		// LLVM context. Only independently owned Programs can run passes concurrently.
+		if task.isolated {
+			isolated = append(isolated, i)
+		} else if err := finish(i); err != nil {
+			return err
+		}
+	}
+	sortPackageIndexesByEstimatedCost(tasks, isolated)
+	return runBoundedPackageJobs(ctx.buildConf.parallelism(), isolated, finish)
 }
 
 func runBoundedPackageJobs(parallelism int, indexes []int, run func(index int) error) error {
