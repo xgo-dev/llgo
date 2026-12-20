@@ -56,6 +56,12 @@ func sppStartSrv(scn int32, name *uint8, nameLen int32) int32
 //go:linkname sppConnect C.llgo_bt_spp_connect
 func sppConnect(scn int32, addr *uint8) int32
 
+//go:linkname gapStartDiscovery C.llgo_bt_gap_start_discovery
+func gapStartDiscovery(numResults, durationS int32) int32
+
+//go:linkname gapCancelDiscovery C.llgo_bt_gap_cancel_discovery
+func gapCancelDiscovery() int32
+
 //go:linkname sppDisconnect C.llgo_bt_spp_disconnect
 func sppDisconnect(handle uint32) int32
 
@@ -86,6 +92,13 @@ func poll(kind *int32, status *int32, handle *uint32, aux *int32, addr *uint8) i
 
 //go:linkname nowMs C.llgo_bt_now_ms
 func nowMs() uint32
+
+//go:linkname cConsoleTrace C.llgo_bt_console_trace
+func cConsoleTrace(s string, v uintptr)
+
+// BridgeTrace writes one bounded milestone line to the UART0 bridge for
+// the bench harness. No-op outside baremetal builds (bt_stub.go).
+func BridgeTrace(note string, v uintptr) { cConsoleTrace(note, v) }
 
 //go:linkname cVTaskDelay C.vTaskDelay
 func cVTaskDelay(ms uint32)

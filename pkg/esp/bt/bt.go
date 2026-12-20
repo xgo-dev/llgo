@@ -316,6 +316,14 @@ const (
 	// the analog path now runs (A2DP has no get-config API - this event is
 	// the only source).
 	EvA2DPAudioCfg EventKind = 11
+	// EvGapDiscResult reports one classic-BT peer answering the running
+	// GAP inquiry: Addr is the peer, Aux the RSSI. Results stream in as
+	// the inquiry window scans; peers answer once per window.
+	EvGapDiscResult EventKind = 13
+	// EvGapDiscState reports the inquiry state transition: Aux is the
+	// stack's ESP_BT_GAP_DISC_STATE value (1 = inquiring, 0 = idle, i.e.
+	// the window finished or the discovery was cancelled).
+	EvGapDiscState EventKind = 14
 	// EvA2DPVolume reports a volume in Aux (0..127): either the phone's
 	// absolute-volume command arrived (AVRCP TG side) or the peer confirmed
 	// our own A2DPSetVolume (CT response).
@@ -737,6 +745,32 @@ func SPPAccept(timeoutMs int32) (*SPPConn, error) {
 	c.closeSub.closeHandle = ev.Handle
 	conns = append(conns, c)
 	return c, nil
+}
+
+// GapDiscovery starts a classic-BT general inquiry: durationS is the
+// window length in seconds (1..0x30) and numResults caps how many peers
+// answer before it ends early. The call is asynchronous and returns once
+// the stack accepted it; peers stream in as EvGapDiscResult records and
+// EvGapDiscState reports the window's end. Watch both kinds through
+// Subscribe.
+func GapDiscovery(durationS, numResults int) error {
+	if !Ready() {
+		return ErrNotReady
+	}
+	if durationS <= 0 || durationS > 0x30 || numResults <= 0 {
+		return esperr.Wrap("bt: discovery", errOf(0x102))
+	}
+	return errOf(gapStartDiscovery(int32(numResults), int32(durationS)))
+}
+
+// GapDiscoveryCancel stops a running inquiry early. Stopping an
+// already-finished (or never-started) discovery reports the stack's
+// invalid-state error.
+func GapDiscoveryCancel() error {
+	if !Ready() {
+		return ErrNotReady
+	}
+	return errOf(gapCancelDiscovery())
 }
 
 // SPPConnect opens an SPP client connection to the server at addr (6 raw

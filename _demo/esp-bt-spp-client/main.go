@@ -18,6 +18,40 @@ import (
 // address at boot so the two boards' roles can be told apart on the bench.
 var peerMAC = [6]uint8{0x1c, 0x29, 0x04, 0xd1, 0xf9, 0xfd}
 
+// gatePeer runs GAP inquiry windows until the peer answers one (or the
+// cap runs out - the connect is attempted regardless, fail-soft). Returns
+// nothing; the caller times the whole gate.
+func gatePeer(addr [6]uint8, cap time.Duration) {
+	sub := bt.Subscribe(bt.EvGapDiscResult, bt.EvGapDiscState)
+	defer sub.Close()
+	deadline := time.Now().Add(cap)
+	for time.Now().Before(deadline) {
+		if err := bt.GapDiscovery(8, 8); err != nil {
+			println("gate: discovery err:", err.Error())
+			time.Sleep(time.Second)
+			continue
+		}
+	scan:
+		for {
+			ev, err := sub.Next(9000)
+			if err != nil {
+				break scan
+			}
+			switch bt.EventKind(ev.Kind) {
+			case bt.EvGapDiscResult:
+				if ev.Addr == addr {
+					bt.GapDiscoveryCancel()
+					return
+				}
+			case bt.EvGapDiscState:
+				if ev.Aux == 0 {
+					break scan // the window finished without the peer
+				}
+			}
+		}
+	}
+}
+
 func main() {
 	println("=== esp32s31 baremetal SPP client ===")
 
@@ -37,7 +71,16 @@ func main() {
 		println("FAIL SPPListen:", err.Error())
 		return
 	}
-	println("PASS profile up, connecting to peer")
+	println("PASS profile up, gating on the peer's inquiry answer")
+
+	// Cold-boot gate: a freshly reset radio drops the first ACL session's
+	// earliest frames until its RF front end settles (measured 20-90 s,
+	// board-level, stock stacks included). The peer's inquiry response is
+	// the positive signal that the air path carries traffic; wait for it
+	// before paging, then connect.
+	gateStart := time.Now()
+	gatePeer(peerMAC, 90*time.Second)
+	println("gate open after", int(time.Since(gateStart).Milliseconds()), "ms")
 
 	conn, err := bt.SPPConnect(peerMAC, 1, 30000)
 	if err != nil {

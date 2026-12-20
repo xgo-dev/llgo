@@ -280,6 +280,26 @@ static void gap_cb(esp_bt_gap_cb_event_t event, esp_bt_gap_cb_param_t *param)
                   (uint32_t)param->acl_disconn_cmpl_stat.handle, 0,
                   param->acl_disconn_cmpl_stat.bda);
         break;
+    case ESP_BT_GAP_DISC_RES_EVT:
+        /* one record per discovered peer; Aux carries the RSSI when the
+         * responder's EIR includes it. Peers answer once per inquiry
+         * window, so a client gating a connect on its peer's address sees
+         * the positive signal here. */
+        {
+            int32_t rssi = 0;
+            for (int i = 0; i < param->disc_res.num_prop; i++) {
+                if (param->disc_res.prop[i].type == ESP_BT_GAP_DEV_PROP_RSSI &&
+                    param->disc_res.prop[i].val) {
+                    rssi = (int32_t)(int8_t)*(uint8_t *)param->disc_res.prop[i].val;
+                }
+            }
+            ctrl_push(13, 0, 0, rssi, param->disc_res.bda);
+        }
+        break;
+    case ESP_BT_GAP_DISC_STATE_CHANGED_EVT:
+        /* Aux: 1 = inquiry running, 0 = finished (or cancelled) */
+        ctrl_push(14, 0, 0, (int32_t)param->disc_st_chg.state, NULL);
+        break;
     default:
         break;
     }
@@ -558,6 +578,28 @@ int32_t llgo_bt_spp_start_srv(int32_t scn, const uint8_t *name, int32_t len)
         llgo_osal_mtvec_reinstall();
     }
     return err;
+}
+
+/* GAP inquiry: run a general inquiry for duration seconds collecting at
+ * most num_results peers; results stream out as EvGapDiscResult records.
+ * Async - the inquiry proceeds on the stack's own task and the events
+ * arrive through the mailbox. */
+int32_t llgo_bt_gap_start_discovery(int32_t num_results, int32_t duration_s)
+{
+    if (!s_ready) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    /* esp_bt_gap_start_discovery(mode, inq_len seconds, num_rsps) */
+    return esp_bt_gap_start_discovery(ESP_BT_INQ_MODE_GENERAL_INQUIRY,
+                                      (uint8_t)duration_s, (uint8_t)num_results);
+}
+
+int32_t llgo_bt_gap_cancel_discovery(void)
+{
+    if (!s_ready) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    return esp_bt_gap_cancel_discovery();
 }
 
 int32_t llgo_bt_spp_connect(int32_t scn, const uint8_t *addr)
