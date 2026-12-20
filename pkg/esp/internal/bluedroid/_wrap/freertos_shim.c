@@ -345,6 +345,31 @@ BaseType_t xQueueSendToFrontFromISR(QueueHandle_t q, const void *item,
     return xQueueGenericSendFromISR(q, item, woken, 1);
 }
 
+/* Semaphore ISR forms: the v611 btdm_osal_freertos.o releases and takes
+ * the host's semaphores from timer/timeout contexts (wr_btdm_osal_sem_release
+ * compiles to xSemaphoreGiveFromISR). FreeRTOS spells them as the queue
+ * ISR pair over a semaphore handle; the shim routes the handle straight to
+ * the OSAL semaphore entry (non-blocking: an ISR give always lands, a take
+ * succeeds only while the count is up). woken stays a no-op - the fiber
+ * scheduler polls, no task wakes here. */
+BaseType_t xSemaphoreGiveFromISR(SemaphoreHandle_t sem, BaseType_t *woken) {
+    extern int32_t llgo_osal_semphr_give(uintptr_t);
+    BaseType_t r = llgo_osal_semphr_give((uintptr_t)sem) ? pdTRUE : pdFALSE;
+    if (woken) {
+        *woken = 0;
+    }
+    return r;
+}
+
+BaseType_t xSemaphoreTakeFromISR(SemaphoreHandle_t sem, BaseType_t *woken) {
+    extern int32_t llgo_osal_semphr_take(uintptr_t, uint32_t);
+    BaseType_t r = llgo_osal_semphr_take((uintptr_t)sem, 0) ? pdTRUE : pdFALSE;
+    if (woken) {
+        *woken = 0;
+    }
+    return r;
+}
+
 BaseType_t xQueueReset(QueueHandle_t q) {
     /* nothing to drain: consumers own their buffers */
     return pdPASS;

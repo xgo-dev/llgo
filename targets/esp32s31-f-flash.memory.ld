@@ -51,6 +51,22 @@ MEMORY
 {
   sram_seg  (RWX) : org = SRAM_START_ADDRESS, len = SRAM_LEN
   flash_seg (RX)  : org = FLASH_BASE_ADDRESS, len = FLASH_LEN
+  /* The PSRAM chip's top 32 KiB, claimed for .psram_bss sections. The
+   * chip is 16 MiB at 0x50000000 and the GC's growth segment starts at
+   * its base, so anything parked here is only reachable by a heap that
+   * grew ~16 MB - no BT session gets near it. NOLOAD: crt0 zeroes only
+   * the SRAM .bss, so .psram_bss data must initialize itself explicitly
+   * (the a2dpsrc PCM ring resets its state at Enable). */
+  psram_seg (RWX) : org = 0x50FF8000, len = 0x8000
+}
+
+/* Out-of-SRAM static storage for drivers that buffer in external memory.
+   Its own SECTIONS block: ld merges multiple SECTIONS commands across the
+   INCLUDE'd scripts, and the image writer sorts segments by VMA, so the
+   PSRAM section's placement in script order does not matter. */
+SECTIONS
+{
+  .psram_bss (NOLOAD) : { *(.psram_bss*) } > psram_seg
 }
 
 REGION_ALIAS("iram_seg", flash_seg);

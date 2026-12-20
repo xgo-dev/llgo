@@ -76,7 +76,18 @@ extern volatile int32_t s_ready;
 
 #define A2DSP_PCM_RING_SIZE (32 * 1024)
 
-static uint8_t s_pcm_ring[A2DSP_PCM_RING_SIZE];
+/* The ring rides the PSRAM chip: a .psram_bss NOLOAD section the f-flash
+ * layout reserves at the top of the 16 MiB external memory (see
+ * targets/esp32s31-f-flash.memory.ld). SRAM is the blob's budget and audio
+ * buffering is exactly the passenger that should sit in external RAM. The
+ * chip comes up at bt.Init (psram bring-up runs inside the bluedroid
+ * boot), the first touch happens at Enable, and Enable resets head/tail
+ * and the counters - so the NOLOAD garbage-start is never observed. All
+ * accessors run in CPU0 fiber context (the Go producer and the stack's
+ * media task, which the OSAL hosts as a goroutine), i.e. one cache
+ * domain. */
+static uint8_t s_pcm_ring[A2DSP_PCM_RING_SIZE]
+    __attribute__((section(".psram_bss.a2dpsrc_ring")));
 static volatile uint32_t s_pcm_head; /* producer side: Go write calls only */
 static volatile uint32_t s_pcm_tail; /* consumer side: media task only */
 
