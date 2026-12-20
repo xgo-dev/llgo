@@ -107,7 +107,7 @@ func (c *context) disablePackageCache(pkgs map[string]bool) {
 
 func (c *context) packageCacheDisabled(id string) bool {
 	_, disabled := c.cacheDisabled[id]
-	return disabled
+	return disabled || (c.buildConf != nil && slices.Contains(splitSourcePatchBuildTags(c.buildConf.Tags), "coro"))
 }
 
 // collectEnvInputs collects environment-related inputs.

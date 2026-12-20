@@ -26,6 +26,7 @@ import (
 	"unsafe"
 
 	"github.com/xgo-dev/llgo/runtime/abi"
+	native "github.com/xgo-dev/llgo/runtime/internal/clite/ffi"
 	"github.com/xgo-dev/llgo/runtime/internal/ffi"
 	"github.com/xgo-dev/llgo/runtime/internal/runtime"
 )
@@ -175,6 +176,14 @@ func toFFIRetType(tout []*abi.Type) *ffi.Type {
 	}
 }
 
+// The coroutine pass supplies the TLS handoff as the first operand.
+//
+//go:linkname awaitFFI C.llgo.await
+func awaitFFI(h unsafe.Pointer, resume *ffi.Signature, ret unsafe.Pointer)
+
+//go:linkname keepFFIAlive llgo.keepAlive
+func keepFFIAlive(x any)
+
 func callProvider(ft *abi.FuncType, fn, env unsafe.Pointer, receiverType *abi.Type, receiver *unsafe.Pointer, _ bool, in []Value) (out []Value) {
 	ffiArgs := make([]*ffi.Type, 0, len(in)+4)
 	var args []unsafe.Pointer
@@ -205,13 +214,43 @@ func callProvider(ft *abi.FuncType, fn, env unsafe.Pointer, receiverType *abi.Ty
 	if err != nil {
 		panic(err)
 	}
+	var resumeSig *ffi.Signature
+	if coroReflect {
+		// F(receiver, args...) -> R and F.resume(handle) -> R use the same
+		// result buffer. Prepare both before the child can park.
+		resumeSig, err = ffi.NewSignature(sig.ReturnType(), ffi.TypePointer)
+		if err != nil {
+			panic(err)
+		}
+	}
 	var ret unsafe.Pointer
 	if sig.ReturnType() != ffi.TypeVoid {
-		// libffi expects rvalue to point to the return value storage.
-		ret = runtime.AllocZAligned(sig.ReturnType().ByteSize(), uintptr(sig.ReturnType().Alignment))
+		size, align := sig.ReturnType().ByteSize(), uintptr(sig.ReturnType().Alignment)
+		if coroReflect {
+			// libffi can widen a narrow integer result to ffi_arg.
+			if word := ffi.TypeUintptr.ByteSize(); word > size {
+				size = word
+			}
+			if wordAlign := uintptr(ffi.TypeUintptr.Alignment); wordAlign > align {
+				align = wordAlign
+			}
+		}
+		ret = runtime.AllocZAligned(size, align)
 	}
 
-	ffi.CallWithEnv(sig, fn, env, ret, args...)
+	if coroReflect {
+		// native call -> capture H -> await. A Go wrapper can publish its
+		// own nil handoff over the target's H before returning to reflect.
+		if ffi.ClosureEnvExplicit {
+			native.Call(sig, fn, ret, unsafe.SliceData(args))
+		} else {
+			native.CallWithEnv(sig, fn, ret, unsafe.SliceData(args), env)
+		}
+		awaitFFI(nil, resumeSig, ret)
+		keepFFIAlive(args)
+	} else {
+		ffi.CallWithEnv(sig, fn, env, ret, args...)
+	}
 	tout := toRuntimeTypes(ft.Out())
 	switch n := len(tout); n {
 	case 0:

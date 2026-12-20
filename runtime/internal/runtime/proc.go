@@ -86,7 +86,7 @@ func allocRuntimeContext() *runtimeContext {
 	size := runtimeContextAllocSize()
 	root := AllocRoot(size)
 	if root == nil {
-		panic("runtime: failed to allocate goroutine context")
+		failGInit("runtime: failed to allocate goroutine context")
 	}
 	c.Memset(root, 0, size)
 	ctx := (*runtimeContext)(root)

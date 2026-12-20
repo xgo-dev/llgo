@@ -1,4 +1,4 @@
-//go:build darwin
+//go:build darwin && (!llgo || !coro || wasm || baremetal)
 
 package runtime
 
@@ -118,6 +118,9 @@ func semaAcquire(addr *uint32) {
 				latomic.AddUint32(slot, ^uint32(0))
 				continue
 			}
+			if handoffPOnWait {
+				entersyscall()
+			}
 			err := psync.WaitUint32(addr, 0)
 			latomic.AddUint32(slot, ^uint32(0))
 			if err != 0 && !psync.WaitErrnoRetryable(err) {
@@ -125,8 +128,12 @@ func semaAcquire(addr *uint32) {
 				// fails persistently (e.g. ENOMEM/EFAULT).
 				c.Usleep(100)
 			}
+			if handoffPOnWait {
+				exitsyscall()
+			}
 		}
 	}
+
 	for {
 		v := latomic.LoadUint32(addr)
 		if v != 0 && latomic.CompareAndSwapUint32(addr, v, v-1) {
@@ -134,17 +141,25 @@ func semaAcquire(addr *uint32) {
 		}
 		st := getSemaState(addr, true)
 		st.mu.Lock()
+		waited := false
 		for {
 			v = latomic.LoadUint32(addr)
 			if v != 0 {
 				if latomic.CompareAndSwapUint32(addr, v, v-1) {
 					st.mu.Unlock()
 					releaseSemaState(addr, st)
+					if handoffPOnWait && waited {
+						exitsyscall()
+					}
 					return
 				}
 				// Fast-path acquirers can change the count without st.mu. A
 				// failed CAS does not mean it is zero: recheck before sleeping.
 				continue
+			}
+			if handoffPOnWait && !waited {
+				entersyscall()
+				waited = true
 			}
 			st.waiters++
 			st.cond.Wait(&st.mu)

@@ -40,8 +40,8 @@ var (
 	sigPipeInheritedIgnored bool
 
 	sigMu     psync.Mutex
-	sigCond   psync.Cond
-	sigWaitMu psync.Mutex
+	sigCond   signalCond
+	sigWaitMu signalBarrierLock
 	sigQueue  [signalWords]uint32
 	sigRecv   [signalWords]uint32
 	sigStates map[uint32]*sigState
@@ -143,8 +143,8 @@ func ensureSignalInit() {
 		case sigInitUninit:
 			if latomic.CompareAndSwapUint32(&sigInitState, sigInitUninit, sigInitBusy) {
 				sigMu.Init(nil)
-				sigCond.Init(nil)
-				sigWaitMu.Init(nil)
+				sigCond.init()
+				sigWaitMu.init()
 				sigStates = make(map[uint32]*sigState)
 				sigReadFD = c_signalInit()
 				if sigReadFD < 0 {
@@ -162,13 +162,17 @@ func ensureSignalInit() {
 func signalReadLoop() {
 	for {
 		var value c.Int
-		if c_signalRecv(sigReadFD, &value) != 0 {
+		// The pipe reader sleeps in read(2). Leave P for signal_recv.
+		entersyscall()
+		err := c_signalRecv(sigReadFD, &value)
+		exitsyscall()
+		if err != 0 {
 			panic("runtime: failed to read signal pipe")
 		}
 		if value == 0 {
 			sigMu.Lock()
 			sigBarrierAck++
-			sigCond.Broadcast()
+			sigCond.broadcast()
 			sigMu.Unlock()
 			continue
 		}
@@ -186,7 +190,7 @@ func signalCallback(sig uint32) {
 	// Stop has since changed sigStates; os/signal keeps stopping channels
 	// registered until signalWaitUntilIdle observes the barrier below.
 	sigQueue[sig/32] |= 1 << (sig & 31)
-	sigCond.Broadcast()
+	sigCond.broadcast()
 	sigMu.Unlock()
 }
 
@@ -310,8 +314,8 @@ func signal_recv() uint32 {
 
 		for signalBitsEmpty(&sigQueue) {
 			sigReceiving = true
-			sigCond.Broadcast()
-			sigCond.Wait(&sigMu)
+			sigCond.broadcast()
+			sigCond.wait(&sigMu)
 		}
 		sigReceiving = false
 		sigRecv = sigQueue
@@ -325,20 +329,24 @@ func signalWaitUntilIdle() {
 	// os/signal documents this as single-caller runtime machinery, but keep
 	// the LLGo implementation serialized so concurrent Stop calls cannot
 	// mistake another caller's pipe marker for their own.
-	sigWaitMu.Lock()
-	defer sigWaitMu.Unlock()
+	sigWaitMu.lock()
+	defer sigWaitMu.unlock()
 
 	sigMu.Lock()
 	wantAck := sigBarrierAck + 1
 	sigMu.Unlock()
-	if c_signalBarrier() != 0 {
+	// A full pipe needs the reader to run before the marker fits.
+	entersyscall()
+	err := c_signalBarrier()
+	exitsyscall()
+	if err != 0 {
 		panic("runtime: failed to synchronize signal pipe")
 	}
 
 	sigMu.Lock()
 	for sigBarrierAck < wantAck || !signalBitsEmpty(&sigQueue) ||
 		!signalBitsEmpty(&sigRecv) || !sigReceiving {
-		sigCond.Wait(&sigMu)
+		sigCond.wait(&sigMu)
 	}
 	sigMu.Unlock()
 }

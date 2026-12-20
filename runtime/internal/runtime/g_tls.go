@@ -70,6 +70,7 @@ func ensureGLifecycleKey() {
 	}
 }
 
+//llgo:nocoro
 func getg() *g {
 	if gp := (*g)(unsafe.Pointer(currentG)); gp != nil {
 		return gp
@@ -96,7 +97,7 @@ func initForeignG() *g {
 	if ret := setAutoG(gp); ret != 0 {
 		destroyG(c.Pointer(unsafe.Pointer(gp)))
 		diagnostic.Error("runtime: thread-local value installation failed ", ret)
-		panic("runtime: failed to install g")
+		failGInit("runtime: failed to install g")
 	}
 	return gp
 }
@@ -146,6 +147,7 @@ func destroyG(ptr c.Pointer) {
 	if gp == nil {
 		return
 	}
+	releaseForeignP(gp)
 	if !gp.context.platform.systemG {
 		releaseGAndCheckDeadlock()
 	}

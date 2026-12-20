@@ -24,7 +24,7 @@ import (
 	c "github.com/xgo-dev/llgo/runtime/internal/clite"
 )
 
-// AllocU allocates uninitialized memory and returns a non-nil pointer or panics.
+// AllocU allocates uninitialized memory and returns a non-nil pointer.
 // Zero-byte requests return the shared zerobase without allocating.
 func AllocU(size uintptr) unsafe.Pointer {
 	if size == 0 {
@@ -32,7 +32,7 @@ func AllocU(size uintptr) unsafe.Pointer {
 	}
 	ret := c.Malloc(size)
 	if ret == nil {
-		panic("out of memory")
+		allocOutOfMemory()
 	}
 	recordMemProfileAlloc(size)
 	return ret

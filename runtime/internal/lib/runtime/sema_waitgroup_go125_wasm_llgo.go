@@ -1,4 +1,4 @@
-//go:build llgo && wasm && go1.25 && !(wasip1 && llgo.wasi_threads)
+//go:build llgo && go1.25 && ((wasm && !(wasip1 && llgo.wasi_threads)) || (coro && !baremetal && !wasm && (darwin || linux || windows)))
 
 package runtime
 

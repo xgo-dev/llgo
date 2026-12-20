@@ -49,6 +49,7 @@ import (
 	"github.com/xgo-dev/llgo/internal/cabi"
 	"github.com/xgo-dev/llgo/internal/clang"
 	"github.com/xgo-dev/llgo/internal/compilerhash"
+	"github.com/xgo-dev/llgo/internal/coro"
 	"github.com/xgo-dev/llgo/internal/crosscompile"
 	"github.com/xgo-dev/llgo/internal/dcepass"
 	"github.com/xgo-dev/llgo/internal/deadcode"
@@ -296,6 +297,9 @@ type Config struct {
 	Coverage                   *CoverageConfig
 	coverage                   *coverageBuild
 	coverageProfileInitialized bool
+
+	// Shared by the package workers compiling one program, e.g. main and its imports.
+	coroutines *coro.Coro
 
 	// Resolved once per invocation, independently of the Go version that built LLGo.
 	sourceGoVersion    string
@@ -661,6 +665,10 @@ func buildInvocation(inv Invocation, plan *initialBuildPlan) (result []Package, 
 		}
 		conf.llvmProfile = plan.llvmProfile
 	}
+	coroTag := slices.Contains(splitSourcePatchBuildTags(conf.Tags), "coro")
+	if coroTag {
+		conf.ForceRebuild = true
+	}
 	// Keep child Go invocations (notably cmptest's baseline) on the same
 	// architecture level as the LLVM build. GOOS/GOARCH retain their existing
 	// per-command handling.
@@ -802,6 +810,7 @@ func buildInvocation(inv Invocation, plan *initialBuildPlan) (result []Package, 
 		LLVMTarget:           export.LLVMTarget,
 		WasmProfile:          string(export.WasmProfile),
 		WasmProvider:         string(export.WasmProvider),
+		CoroDeferBlocks:      conf.Goarch != "wasm" && coroTag,
 		OptLevel:             conf.OptLevel,
 		SaturatingFloatToInt: conf.SaturatingFloatToInt,
 	}
@@ -1412,9 +1421,27 @@ func buildInvocation(inv Invocation, plan *initialBuildPlan) (result []Package, 
 		}
 		return allPkgs, errors.Join(errs...)
 	}
+	if target.CoroDeferBlocks && len(initial) == 1 {
+		conf.coroutines = coro.New()
+		if mode != ModeGen {
+			// A cgo .o may already exist when another package fails before Transform.
+			for _, pkg := range allPkgs {
+				defer pkg.cleanupTemporaryObjFiles()
+			}
+		}
+	}
 	allPkgs, err = buildAllPkgs(ctx, allPkgs, verbose)
 	if err != nil {
 		return nil, err
+	}
+	if conf.coroutines != nil {
+		if err := conf.coroutines.Transform(); err != nil {
+			return nil, err
+		}
+		if err := finishCoroPackages(ctx, allPkgs, verbose); err != nil {
+			return nil, err
+		}
+		conf.coroutines = nil
 	}
 	if conf.coverage != nil {
 		if err := conf.coverage.reportNoTests(conf); err != nil {
@@ -4205,6 +4232,29 @@ func optimizeLLVMModule(ctx *context, pkgPath string, mod gllvm.Module) (int, er
 	return 0, nil
 }
 
+// Keep the defer blocks visible to Transform before O2 merges them into entry.
+//
+//	plain: CABI → O2 → post-inline passes
+//	coro:  CABI → Collect → Transform → O2 → post-inline passes
+func finishPackageIR(ctx *context, pkg *aPackage) error {
+	mod := pkg.LPkg.Module()
+	matched, err := optimizeLLVMModule(ctx, pkg.PkgPath, mod)
+	if err != nil {
+		return err
+	}
+	pkg.pgoMatched = matched
+	if err := optimizePostInlineHeapAllocations(ctx, pkg.PkgPath, mod); err != nil {
+		return err
+	}
+	applyPackageDispatchInlineBudget(ctx, pkg, mod)
+	lowerEmscriptenSIMDCalls(ctx, mod)
+	localizeWasmStackAddresses(ctx.buildConf.Goarch, mod)
+	dropUnusedWindowsTestMain(ctx, pkg, mod)
+	emitFuncInfoEntrySites(ctx, pkg.LPkg)
+	pkg.LPkg.ApplyTargetBaseline()
+	return nil
+}
+
 // compilePackageModule applies LLVM transforms and emits package objects.
 func compilePackageModule(ctx *context, aPkg *aPackage, externs []string, verbose bool) error {
 	pkg := aPkg.Package
@@ -4257,21 +4307,11 @@ func compilePackageModule(ctx *context, aPkg *aPackage, externs []string, verbos
 		}
 	}
 
-	// Run the default LLVM optimization pipeline selected by the requested -O level.
-	matched, err := optimizeLLVMModule(ctx, pkgPath, ret.Module())
-	if err != nil {
+	if c := ctx.buildConf.coroutines; c != nil {
+		c.Collect(ret.Module())
+	} else if err := finishPackageIR(ctx, aPkg); err != nil {
 		return err
 	}
-	aPkg.pgoMatched = matched
-	if err := optimizePostInlineHeapAllocations(ctx, pkgPath, ret.Module()); err != nil {
-		return err
-	}
-	applyPackageDispatchInlineBudget(ctx, aPkg, ret.Module())
-	lowerEmscriptenSIMDCalls(ctx, ret.Module())
-	localizeWasmStackAddresses(ctx.buildConf.Goarch, ret.Module())
-	dropUnusedWindowsTestMain(ctx, aPkg, ret.Module())
-	emitFuncInfoEntrySites(ctx, ret)
-	ret.ApplyTargetBaseline()
 	// ModeGen callers consume the in-memory LLVM module directly. They do not
 	// need cgo/link objects or a package archive for a later link step.
 	if ctx.mode == ModeGen {
@@ -4322,10 +4362,17 @@ func compilePackageModule(ctx *context, aPkg *aPackage, externs []string, verbos
 		}
 		aPkg.LinkArgs = append(aPkg.LinkArgs, pragmaLdflags...)
 	}
-	if pkg.ExportFile != "" {
-		exportFile, exportBuffer, err := exportPackageObject(ctx, pkg.PkgPath, pkg.ExportFile, ret)
+	if ctx.buildConf.coroutines != nil {
+		return nil
+	}
+	return emitPackageObject(ctx, aPkg, verbose)
+}
+
+func emitPackageObject(ctx *context, aPkg *aPackage, verbose bool) error {
+	if aPkg.ExportFile != "" {
+		exportFile, exportBuffer, err := exportPackageObject(ctx, aPkg.PkgPath, aPkg.ExportFile, aPkg.LPkg)
 		if err != nil {
-			return fmt.Errorf("export object of %v failed: %v", pkgPath, err)
+			return fmt.Errorf("export object of %v failed: %v", aPkg.PkgPath, err)
 		}
 		if exportFile != "" {
 			aPkg.ObjFiles = append(aPkg.ObjFiles, exportFile)
@@ -4333,7 +4380,7 @@ func compilePackageModule(ctx *context, aPkg *aPackage, externs []string, verbos
 			aPkg.ObjBuffers = append(aPkg.ObjBuffers, exportBuffer)
 		}
 		if debugBuild || verbose {
-			fmt.Fprintf(os.Stderr, "==> Export %s: %s\n", aPkg.PkgPath, pkg.ExportFile)
+			fmt.Fprintf(os.Stderr, "==> Export %s: %s\n", aPkg.PkgPath, aPkg.ExportFile)
 		}
 	}
 	return emitPackagePCLN(ctx, aPkg)
@@ -4400,7 +4447,7 @@ func exportPackageObject(ctx *context, pkgPath string, exportFile string, pkg ll
 			return "", packageArchiveBuffer{}, err
 		}
 	}
-	buf, kind, err := emitObjectToMemoryBuffer(ctx.buildConf, ctx.prog, pkg.Module())
+	buf, kind, err := emitObjectToMemoryBuffer(ctx.buildConf, pkg.Prog, pkg.Module())
 	if err != nil {
 		return "", packageArchiveBuffer{}, err
 	}

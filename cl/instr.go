@@ -669,6 +669,7 @@ var llgoInstrs = map[string]int{
 	"funcAddr":          llgoFuncAddr,
 	"funcPCABI0":        llgoFuncPCABI0,
 	"keepAlive":         llgoKeepAlive,
+	"park":              llgoPark,
 	"skip":              llgoSkip,
 	"noescape":          llgoNoEscape,
 	"syscall":           llgoSyscall,
@@ -2946,6 +2947,20 @@ func (p *context) callEx(b llssa.Builder, act llssa.DoAction, call *ssa.CallComm
 			ret = b.AllocaSigjmpBuf()
 		case llgoDeferData: // func deferData() *Defer
 			ret = b.DeferData()
+		case llgoPark:
+			sig := call.Signature()
+			if sig.Recv() != nil || sig.Params().Len() != 1 || sig.Results().Len() != 0 {
+				panic("llgo.park requires one pointer parameter and no results")
+			}
+			param := sig.Params().At(0).Type()
+			if !isPointerGoType(param) && basicKind(param) != types.UnsafePointer {
+				panic("llgo.park requires a pointer to the current G")
+			}
+			// Keep park(gp) visible as a direct call for the coroutine pass.
+			marker := b.Pkg.NewFunc("llgo.park", p.patchType(sig).(*types.Signature), llssa.GoDecl)
+			ret = p.emitDo(b, act, call, ds, false, llssa.Nil, func(b llssa.Builder, _ llssa.Expr, args ...llssa.Expr) llssa.Expr {
+				return b.Call(marker.Expr, args...)
+			}, p.compileValue(b, args[0]))
 		case llgoFuncAddr:
 			ret = p.funcAddr(b, args)
 		case llgoFuncPCABI0:

@@ -24,6 +24,8 @@ import "unsafe"
 // On all builds covered by this file (g_tls.go, g_wasm.go, g_global.go),
 // getg() always initializes and returns a non-nil *g, so unsafe.Add avoids a
 // redundant nil-dereference branch on every defer activation.
+//
+//llgo:nocoro
 func ThreadDeferSlot() **Defer {
 	return (**Defer)(unsafe.Add(unsafe.Pointer(getg()), unsafe.Offsetof(g{}.defer_)))
 }

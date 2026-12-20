@@ -277,7 +277,16 @@ func runFinalizers(started chan struct{}) {
 	for {
 		finalizerState.queueMu.Lock()
 		for finalizerState.head == nil {
+			if handoffPOnWait {
+				entersyscall()
+			}
 			finalizerState.ready.Wait(&finalizerState.queueMu)
+			if handoffPOnWait {
+				// A producer holding the only P needs queueMu to enqueue.
+				finalizerState.queueMu.Unlock()
+				exitsyscall()
+				finalizerState.queueMu.Lock()
+			}
 		}
 		entry := finalizerState.head
 		finalizerState.head = entry.next

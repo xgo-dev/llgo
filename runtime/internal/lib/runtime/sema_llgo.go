@@ -1,4 +1,4 @@
-//go:build darwin || linux || windows || (llgo && wasip1 && wasm && llgo.wasi_threads)
+//go:build (darwin || linux || windows || (llgo && wasip1 && wasm && llgo.wasi_threads)) && (!llgo || !coro || wasm || baremetal)
 
 package runtime
 
@@ -216,22 +216,33 @@ func sync_runtime_notifyListWait(l *notifyList, t uint32) {
 	st := getNotifyState(l)
 	defer releaseNotifyState(l, st)
 	st.mu.Lock()
-	var waiter *rt.SynctestWaiter
-	if int32(t-latomic.LoadUint32(&l.notify)) >= 0 {
-		waiter = rt.NewSynctestWaiter()
+	// Signal and Broadcast take st.mu. A pending ticket can only advance
+	// once Wait releases the lock, so registration and P handoff agree.
+	waited := int32(t-latomic.LoadUint32(&l.notify)) >= 0
+	if waited {
+		waiter := rt.NewSynctestWaiter()
 		if waiter != nil {
 			if st.waiters == nil {
 				st.waiters = make(map[uint32]*rt.SynctestWaiter)
 			}
 			st.waiters[t] = waiter
 		}
+		if handoffPOnWait {
+			entersyscall()
+		}
+		for {
+			waiter.Block()
+			st.cond.Wait(&st.mu)
+			if int32(t-latomic.LoadUint32(&l.notify)) < 0 {
+				break
+			}
+		}
+		delete(st.waiters, t)
 	}
-	for int32(t-latomic.LoadUint32(&l.notify)) >= 0 {
-		waiter.Block()
-		st.cond.Wait(&st.mu)
-	}
-	delete(st.waiters, t)
 	st.mu.Unlock()
+	if handoffPOnWait && waited {
+		exitsyscall()
+	}
 }
 
 //go:linkname sync_runtime_notifyListNotifyAll sync.runtime_notifyListNotifyAll

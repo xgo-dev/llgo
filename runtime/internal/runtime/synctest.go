@@ -19,7 +19,7 @@ func SynctestActive() bool { return atomic.Load(&synctestRunning) != 0 }
 // own lock, so fake time cannot advance between a wake and its G resuming.
 type SynctestBubble struct {
 	parked                bool
-	event                 chanSignal // single controller, with a portable lock/wait backend
+	event                 chanWaitSignal // single controller, same wait backend as a channel
 	total, running        int
 	main                  *g
 	done, closed, waiting bool
@@ -30,7 +30,7 @@ type SynctestBubble struct {
 }
 
 type synctestWait struct {
-	signal chanSignal
+	signal chanWaitSignal
 	gp     *g
 	ready  bool
 }

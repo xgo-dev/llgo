@@ -4,7 +4,7 @@ package stacktrace
 
 import _ "unsafe"
 
-const LLGoFiles = "_wrap/traceback_unix.c; _wrap/traceback_accessors.c"
+const tracebackPlatform = "unix"
 
 //go:noescape
 //go:linkname Bounds C.llgo_traceback_bounds

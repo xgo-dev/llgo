@@ -19,6 +19,7 @@ package ssa
 import (
 	"go/token"
 	"go/types"
+	"strconv"
 	"strings"
 
 	"github.com/xgo-dev/llvm"
@@ -472,10 +473,61 @@ func (b Builder) getDeferInCurrentBlock() *aDefer {
 	return self.defer_
 }
 
+func (b Builder) enterDeferBlock(name string) {
+	blk := b.Func.MakeBlock()
+	blk.first.AsValue().SetName(name)
+	b.Jump(blk)
+	b.SetBlockEx(blk, AtEnd, false)
+}
+
+func (b Builder) beginDeferSetup(id Expr) {
+	if !b.Prog.target.CoroDeferBlocks {
+		return
+	}
+	b.enterDeferBlock("__llgo_defer_setup." + strconv.FormatUint(id.impl.ZExtValue(), 10))
+}
+
+func (b Builder) endDeferSetup() {
+	if !b.Prog.target.CoroDeferBlocks {
+		return
+	}
+	// For defer f(x); g(), g belongs to the original Go block's continuation.
+	next := b.Func.MakeBlock()
+	b.Jump(next)
+	b.ContinueAt(next)
+}
+
+// Two drain loops can both call the same defer: __llgo_defer12.run.0 and
+// __llgo_defer27.run.0 identify different physical blocks for site 0.
+func nameDeferRunSite(entry BasicBlock, added []BasicBlock, id Expr) {
+	suffix := ".run." + strconv.FormatUint(id.impl.ZExtValue(), 10)
+	name := func(blk BasicBlock) {
+		blk.first.AsValue().SetName("__llgo_defer" + strconv.Itoa(blk.idx) + suffix)
+	}
+	name(entry)
+	for _, blk := range added {
+		name(blk)
+	}
+}
+
+func nameDeferRunParts(entry BasicBlock, added []BasicBlock) {
+	name := entry.first.AsValue().Name()
+	for i, blk := range added {
+		v := blk.first.AsValue()
+		if strings.HasPrefix(v.Name(), "_llgo_") {
+			v.SetName(name + ".part." + strconv.Itoa(i))
+		}
+	}
+}
+
 func (b Builder) initDeferState(procBlk, rethrowBlk BasicBlock) (*aDefer, Expr, Expr) {
 	self := b.Func
 	prog := b.Prog
 	zero := prog.Val(uintptr(0))
+	if prog.target.CoroDeferBlocks {
+		b.enterDeferBlock("__llgo_defer_init")
+		rethrowBlk.first.AsValue().SetName("__llgo_defer_unwind.rethrow")
+	}
 	slot := b.Call(b.Pkg.rtFunc("ThreadDeferSlot"))
 	link := b.Load(slot)
 	hoistSlot := b.impl.GetInsertBlock() != self.impl.FirstBasicBlock()
@@ -485,7 +537,10 @@ func (b Builder) initDeferState(procBlk, rethrowBlk BasicBlock) (*aDefer, Expr, 
 	initialReth := deferTarget{index: 0, block: procBlk}
 	fields := []llvm.Value{jb.impl, zero.impl, link.impl, b.deferTargetValue(initialReth).impl}
 	var ptr llvm.Value
-	if !self.reserveEscapeStack(prog.Defer()) {
+	// A Defer linked on the G needs a stable address across suspension.
+	// defer.init → coro.begin → park: CoroSplit can copy a stack Defer into
+	// the coroutine frame while g.defer_ still points to the original.
+	if prog.target.CoroDeferBlocks || !self.reserveEscapeStack(prog.Defer()) {
 		ptr = b.aggregateAllocU(prog.Defer(), fields...)
 	} else {
 		// The thread chain borrows this frame until endDefer unlinks it.
@@ -506,7 +561,7 @@ func (b Builder) initDeferState(procBlk, rethrowBlk BasicBlock) (*aDefer, Expr, 
 	rethPtr := b.FieldAddr(deferData, deferRethrow)
 	rundPtr := b.FieldAddr(deferData, deferRunDefers)
 	argsPtr := b.FieldAddr(deferData, deferArgs)
-	if prog.target.GOARCH == "wasm" {
+	if prog.target.GOARCH == "wasm" || prog.target.CoroDeferBlocks {
 		b.storeDeferTarget(rundPtr, deferTarget{index: 0, block: rethrowBlk})
 	}
 	// Initialize the args list so later guards (e.g. DeferAlways/DeferInLoop)
@@ -611,6 +666,7 @@ func (b Builder) DeferRecover(kind DoAction, mayRecover bool, fn Expr, buildCall
 	}
 	id := b.Prog.Val(b.Func.nextDeferID)
 	b.Func.nextDeferID++
+	b.beginDeferSetup(id)
 	switch kind {
 	case DeferInCond:
 		prog = b.Prog
@@ -631,14 +687,17 @@ func (b Builder) DeferRecover(kind DoAction, mayRecover bool, fn Expr, buildCall
 		// Loop defers rely on a dedicated drain loop inserted below.
 	}
 	var typ *deferArgsStorage
-	if kind == DeferInLoop {
+	if kind == DeferInLoop || b.Prog.target.CoroDeferBlocks {
 		typ = b.saveDeferArgsTo(self.argsPtr, repeated, id, fn, args)
-		loopCase := loopDeferCase{id: id, typ: typ, mayRecover: mayRecover, fn: fn, args: args, buildCall: buildCall}
-		self.loopCases = append(self.loopCases, loopCase)
 	} else {
 		typ = b.saveDirectDeferArgs(self, fn, args)
 	}
-	b.appendDeferStmt(self, kind, typ, mayRecover, buildCall, fn, args, nextbit)
+	b.endDeferSetup()
+	if kind == DeferInLoop {
+		loopCase := loopDeferCase{id: id, typ: typ, mayRecover: mayRecover, fn: fn, args: args, buildCall: buildCall}
+		self.loopCases = append(self.loopCases, loopCase)
+	}
+	b.appendDeferStmt(self, kind, id, typ, mayRecover, buildCall, fn, args, nextbit)
 }
 
 // DeferTo emits a defer instruction into an explicit runtime defer stack.
@@ -662,8 +721,10 @@ func (b Builder) DeferToRecover(owner Function, stack Expr, mayRecover bool, fn 
 	self := owner.defer_
 	id := b.Prog.Val(owner.nextDeferID)
 	owner.nextDeferID++
+	b.beginDeferSetup(id)
 	argsPtr := b.PtrCast(b.Prog.Pointer(b.Prog.VoidPtr()), stack)
 	typ := b.saveDeferArgsTo(argsPtr, true, id, fn, args)
+	b.endDeferSetup()
 	loopCase := loopDeferCase{
 		id:         id,
 		typ:        typ,
@@ -680,8 +741,9 @@ func (b Builder) DeferToRecover(owner Function, stack Expr, mayRecover bool, fn 
 	self.loopCases = append(self.loopCases, loopCase)
 }
 
-func (b Builder) appendDeferStmt(self *aDefer, kind DoAction, typ *deferArgsStorage, mayRecover bool, buildCall func(Builder, Expr, ...Expr) Expr, fn Expr, args []Expr, nextbit Expr) {
+func (b Builder) appendDeferStmt(self *aDefer, kind DoAction, id Expr, typ *deferArgsStorage, mayRecover bool, buildCall func(Builder, Expr, ...Expr) Expr, fn Expr, args []Expr, nextbit Expr) {
 	self.stmts = append(self.stmts, func(bits Expr, resume deferTarget) {
+		start := len(b.Func.blks)
 		switch kind {
 		case DeferInCond:
 			// Leaving a run of loop defers; allow the next loop-defer statement
@@ -700,6 +762,10 @@ func (b Builder) appendDeferStmt(self *aDefer, kind DoAction, typ *deferArgsStor
 			b.callDefer(self, typ, mayRecover, buildCall, fn, args)
 		case DeferInLoop:
 			b.loopDeferDrainer(self, resume)
+			return
+		}
+		if b.Prog.target.CoroDeferBlocks {
+			nameDeferRunSite(resume.block, b.Func.blks[start:], id)
 		}
 	})
 }
@@ -753,8 +819,12 @@ func (b Builder) loopDeferDrainer(self *aDefer, resume deferTarget) {
 		b.If(match, caseBlks[i], nextBlk)
 
 		b.SetBlockEx(caseBlks[i], AtEnd, true)
+		start := len(b.Func.blks)
 		b.storeDeferTarget(self.rethPtr, resume)
 		b.callDefer(self, c.typ, c.mayRecover, c.buildCall, c.fn, c.args)
+		if prog.target.CoroDeferBlocks {
+			nameDeferRunSite(caseBlks[i], b.Func.blks[start:], c.id)
+		}
 		b.Jump(condBlk)
 	}
 
@@ -853,7 +923,8 @@ func (b Builder) saveDeferArgsTo(argsPtr Expr, repeated bool, id Expr, fn Expr, 
 	}
 	typ := prog.Struct(typs...)
 	var storage llvm.Value
-	heap := repeated || !b.Func.reserveEscapeStack(typ)
+	// defer f(n) → park → resume: Defer.Args must still point to the node holding n.
+	heap := prog.target.CoroDeferBlocks || repeated || !b.Func.reserveEscapeStack(typ)
 	if !heap {
 		// Each non-loop site runs at most once per invocation. Keep its slot
 		// in entry but capture arguments at the original defer statement.
@@ -1083,7 +1154,7 @@ func (b Builder) storeDeferTarget(ptr Expr, target deferTarget) {
 }
 
 func (b Builder) deferTargetValue(target deferTarget) Expr {
-	if b.Prog.target.GOARCH == "wasm" {
+	if b.Prog.target.GOARCH == "wasm" || b.Prog.target.CoroDeferBlocks {
 		return b.PtrCast(b.Prog.VoidPtr(), b.Prog.Val(uintptr(target.index)))
 	}
 	return target.block.Addr()
@@ -1091,7 +1162,7 @@ func (b Builder) deferTargetValue(target deferTarget) Expr {
 
 func (b Builder) jumpDeferTarget(ptr Expr, targets []deferTarget) {
 	loaded := b.Load(ptr)
-	if b.Prog.target.GOARCH != "wasm" {
+	if b.Prog.target.GOARCH != "wasm" && !b.Prog.target.CoroDeferBlocks {
 		blocks := make([]BasicBlock, len(targets))
 		for i, target := range targets {
 			blocks[i] = target.block
@@ -1190,14 +1261,30 @@ func (p Function) endDefer(b Builder) {
 		rethNext := rethTargets[i]
 		resume := rethTargets[i+1]
 		b.SetBlockEx(resume.block, AtEnd, true)
+		start := len(p.blks)
+		if p.Prog.target.CoroDeferBlocks {
+			resume.block.first.AsValue().SetName("__llgo_defer_run.drain." + strconv.Itoa(i))
+		}
 		b.storeDeferTarget(rethPtr, rethNext)
 		stmts[i](b.Load(bitsPtr), resume)
+		if p.Prog.target.CoroDeferBlocks {
+			nameDeferRunParts(resume.block, p.blks[start:])
+		}
 		fallsThrough = !isTerminatorInst(b.impl.GetInsertBlock().LastInstruction())
 		if i != 0 && fallsThrough {
 			b.Jump(rethNext.block)
 		}
 	}
+	if p.Prog.target.CoroDeferBlocks {
+		panicBlk.first.AsValue().SetName("__llgo_defer_unwind")
+	}
 	if fallsThrough {
+		if p.Prog.target.CoroDeferBlocks {
+			if n == 0 {
+				b.SetBlockEx(procBlk, AtEnd, true)
+			}
+			b.enterDeferBlock("__llgo_defer_exit")
+		}
 		link := b.getField(b.Load(self.data), deferLink)
 		b.Store(self.slot, link)
 		b.jumpDeferTarget(rundPtr, rundTargets)

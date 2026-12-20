@@ -239,6 +239,12 @@ func genMainModule(ctx *context, rtPkgPath string, pkg *packages.Package, cfg *g
 		}
 		defineCExportWrappers(mainPkg, cfg.cExports, nil)
 	}
+	var coroMain llssa.Function
+	// M0 runs runtime and dependency initialization before dispatching its
+	// main G. runtime.main calls main.init and main.main on that same G.
+	if prog.Target().CoroDeferBlocks && cfg.rtInit && !wasmRuntimeScheduler {
+		coroMain = declareNoArgFunc(mainPkg, runtimeMainSymbol)
+	}
 	var wasmRunMain llssa.Function
 	var startPCLN llssa.Function
 	if ctx.buildConf.PCLNLoad.startsAtEntry() {
@@ -267,6 +273,7 @@ func genMainModule(ctx *context, rtPkgPath string, pkg *packages.Package, cfg *g
 		mainInit:     mainInit,
 		mainMain:     mainMain,
 		wasmRunMain:  wasmRunMain,
+		coroMain:     coroMain,
 		startPCLN:    startPCLN,
 		pyInit:       pyInit,
 		pyFinalize:   pyFinalize,
@@ -498,6 +505,7 @@ type entryFunctions struct {
 	mainInit     llssa.Function
 	mainMain     llssa.Function
 	wasmRunMain  llssa.Function
+	coroMain     llssa.Function
 	startPCLN    llssa.Function
 	pyInit       llssa.Function
 	pyFinalize   llssa.Function
@@ -572,7 +580,7 @@ func defineEntryFunction(ctx *context, pkg llssa.Package, argcVar, argvVar llssa
 	if IsStdioNobuf() {
 		emitStdioNobuf(b, pkg, ctx.buildConf.Goos)
 	}
-	if needsRuntimeMainFrame(ctx) {
+	if needsRuntimeMainFrame(ctx) && fns.coroMain == nil {
 		runtimeMain := defineRuntimeMainFunction(pkg, fns)
 		b.Call(runtimeMain.Expr)
 	} else {
@@ -627,8 +635,12 @@ func emitRuntimeMainBody(b llssa.Builder, fns entryFunctions) {
 		for _, init := range fns.packageInits {
 			b.Call(init.Expr)
 		}
-		b.Call(fns.mainInit.Expr)
-		b.Call(fns.mainMain.Expr)
+		if fns.coroMain != nil {
+			b.Call(fns.coroMain.Expr)
+		} else {
+			b.Call(fns.mainInit.Expr)
+			b.Call(fns.mainMain.Expr)
+		}
 	}
 	if fns.pyFinalize != nil {
 		b.Call(fns.pyFinalize.Expr)

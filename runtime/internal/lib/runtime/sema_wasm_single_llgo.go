@@ -16,14 +16,14 @@ func semaAcquireInternal(addr *uint32, lifo, durable bool) {
 	if value != 0 && atomic.CompareAndSwapUint32(addr, value, value-1) {
 		return
 	}
-	w := acquireWasmWaiter(0)
+	w := acquireSemaWaiter(0)
 	if durable {
 		w.synctest = llruntime.NewSynctestWaiter()
 	}
 	semaQueue(addr).push(w, lifo)
 	w.synctest.Block()
 	w.waiter.Park()
-	releaseWasmWaiter(w)
+	releaseSemaWaiter(w)
 }
 
 func semaRelease(addr *uint32, handoff bool) {
@@ -49,12 +49,12 @@ func sync_runtime_notifyListWait(l *notifyList, ticket uint32) {
 	if ticketLess(ticket, atomic.LoadUint32(&l.notify)) {
 		return
 	}
-	w := acquireWasmWaiter(ticket)
+	w := acquireSemaWaiter(ticket)
 	w.synctest = llruntime.NewSynctestWaiter()
 	notifyQueue(l).push(w, false)
 	w.synctest.Block()
 	w.waiter.Park()
-	releaseWasmWaiter(w)
+	releaseSemaWaiter(w)
 }
 
 //go:linkname sync_runtime_notifyListNotifyAll sync.runtime_notifyListNotifyAll
