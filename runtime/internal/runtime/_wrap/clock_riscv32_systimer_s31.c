@@ -66,7 +66,15 @@ static unsigned int s_systimer_last;
 static unsigned int s_source;   /* 0 = SYSTIMER, 1 = cycle CSR */
 static uint32_t s_ticks_per_us; /* calibrated ticks/us; 0 = not picked yet */
 static unsigned int s_stalls, s_stalls_recovered;
-extern int ets_printf(const char *, ...);
+/* The stall diagnostic goes through libc stderr - the same console PrintString
+ * uses when the target has no direct builtin console. It must not reach for
+ * ets_printf: the ROM symbol only links when a BT package drags the rom
+ * linker script in, which would break every plain baremetal app. */
+#include <stdio.h>
+static void clock_console(const char *s)
+{
+    fprintf(stderr, "%s", s);
+}
 
 static unsigned int systimer_read(void)
 {
@@ -108,8 +116,7 @@ static unsigned int systimer_read(void)
         }
     }
     if ((s_stalls & (s_stalls - 1)) == 0) {
-        ets_printf("[CLK] stall n=%u rec=%u last=%08x\n", s_stalls,
-                   s_stalls_recovered, s_systimer_last);
+        clock_console("[CLK] systimer handshake stall\n");
     }
     return s_systimer_last;
 }
