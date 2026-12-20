@@ -147,7 +147,7 @@ func rewriteResumes(mod llvm.Module, ramps []llvm.Value, opts llvm.PassBuilderOp
 	// CoroSplit copies a pre-begin alloca into its frame slot before dispatch.
 	//
 	//	entry -> A -----------+
-	//	      -> B: %x = alloca -> begin -> load %x -> store to %slot
+	//	      -> B: %x = alloca -> begin -> copy %x to %slot
 	//
 	// %p = phi [null, A], [%x, B]. Read %slot on A, where %x never existed.
 	begin := mod.NamedFunction("llvm.coro.begin")
@@ -163,24 +163,38 @@ func rewriteResumes(mod llvm.Module, ramps []llvm.Value, opts llvm.PassBuilderOp
 		}
 		entry := fn.EntryBasicBlock()
 		var uses []repairUse
-		for load := llvm.NextInstruction(frame); !load.IsNil(); load = llvm.NextInstruction(load) {
-			if load.InstructionOpcode() != llvm.Load || load.IsVolatile() || load.Ordering() != llvm.AtomicOrderingNotAtomic {
+		for inst := llvm.NextInstruction(frame); !inst.IsNil(); inst = llvm.NextInstruction(inst) {
+			var source llvm.Use
+			var dst llvm.Value
+			switch inst.InstructionOpcode() {
+			case llvm.Load:
+				if inst.IsVolatile() || inst.Ordering() != llvm.AtomicOrderingNotAtomic {
+					continue
+				}
+				store := llvm.NextInstruction(inst)
+				if store.InstructionOpcode() != llvm.Store || store.Operand(0) != inst ||
+					store.IsVolatile() || store.Ordering() != llvm.AtomicOrderingNotAtomic || store.Alignment() < inst.Alignment() {
+					continue
+				}
+				source, dst = inst.OperandUse(0), store.Operand(1)
+			case llvm.Call:
+				// LLVM 23 emits memcpy(%slot, %x, size, false) for the same copy.
+				if inst.IsAMemCpyInst().IsNil() || !inst.Operand(3).IsNull() {
+					continue
+				}
+				source, dst = inst.OperandUse(1), inst.Operand(0)
+			default:
 				continue
 			}
-			src := load.Operand(0).IsAAllocaInst()
+			src := source.UsedValue().IsAAllocaInst()
 			if src.IsNil() || src.InstructionParent() == entry || src.InstructionParent() == bb {
 				continue
 			}
-			store := llvm.NextInstruction(load)
-			if store.InstructionOpcode() != llvm.Store || store.Operand(0) != load ||
-				store.IsVolatile() || store.Ordering() != llvm.AtomicOrderingNotAtomic || store.Alignment() < load.Alignment() {
-				continue
-			}
-			slot := store.Operand(1).IsAGetElementPtrInst()
+			slot := dst.IsAGetElementPtrInst()
 			if slot.IsNil() || slot.Operand(0) != frame || slot.Type() != src.Type() {
 				continue
 			}
-			uses = append(uses, repairUse{load.OperandUse(0), llvm.ConstNull(src.Type())})
+			uses = append(uses, repairUse{source, llvm.ConstNull(src.Type())})
 		}
 		if len(uses) == 0 {
 			continue
@@ -191,11 +205,17 @@ func rewriteResumes(mod llvm.Module, ramps []llvm.Value, opts llvm.PassBuilderOp
 			if !ptr.IsAAllocaInst().IsNil() {
 				continue
 			}
-			load := use.operand.User()
-			slot := llvm.NextInstruction(load).Operand(1)
-			b.SetInsertPointBefore(load)
+			inst := use.operand.User()
+			var slot llvm.Value
+			var index int
+			if inst.InstructionOpcode() == llvm.Load {
+				slot = llvm.NextInstruction(inst).Operand(1)
+			} else {
+				slot, index = inst.Operand(0), 1
+			}
+			b.SetInsertPointBefore(inst)
 			present := b.CreateIsNotNull(ptr, "coro.copy.present")
-			load.SetOperand(0, b.CreateSelect(present, ptr, slot, "coro.copy.src"))
+			inst.SetOperand(index, b.CreateSelect(present, ptr, slot, "coro.copy.src"))
 		}
 	}
 	return nil

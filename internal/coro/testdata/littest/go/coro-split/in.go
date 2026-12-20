@@ -21,6 +21,6 @@ func main() {
 // FRONTEND: call void @llgo.park(
 // CHECK-LABEL: define void @main.pause(
 // CHECK: store ptr @main.pause.resume
-// CHECK-LABEL: define internal fastcc void @main.pause.resume(
+// CHECK-LABEL: define internal void @main.pause.resume(
 // CHECK: store i32 1, ptr @main.resumed
-// CHECK-LABEL: define internal fastcc void @main.pause.destroy(
+// CHECK-LABEL: define internal void @main.pause.destroy(

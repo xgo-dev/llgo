@@ -52,10 +52,10 @@ func main()   { go worker() }
 // CHECK-NEXT: [[EAGER:%[^ ]+]] = call i32 @main.mixed(
 // CHECK-NEXT: %await.child.word = load i64, ptr [[TLS]]
 // CHECK: store i64 0, ptr [[TLS]]
-// CHECK: [[LATE:%[^ ]+]] = call fastcc i32 %await.resume.fn(
+// CHECK: [[LATE:%[^ ]+]] = call i32 %await.resume.fn(
 // CHECK: %await.result = phi i32 [ [[LATE]], %await.done ], [ [[EAGER]], %coro.park ]
 // CHECK-NEXT: store i32 %await.result, ptr @main.result
-// CHECK-LABEL: define internal fastcc i32 @main.mixed.resume(
+// CHECK-LABEL: define internal i32 @main.mixed.resume(
 // CHECK: phi i32 [ 7,
 // CHECK: call void @"github.com/xgo-dev/llgo/runtime/internal/runtime.Panic$coro"
 // CHECK: store ptr @panic_marker

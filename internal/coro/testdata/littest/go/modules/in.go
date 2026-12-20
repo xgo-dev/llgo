@@ -51,5 +51,5 @@ func main() {
 // DEP: call void %__llgo_funcval_code(ptr nest
 // DEP-LABEL: define void @"github.com/xgo-dev/llgo/internal/coro/testdata/littest/go/modules/dep.F$coro"(
 // DEP: store ptr @"github.com/xgo-dev/llgo/internal/coro/testdata/littest/go/modules/dep.F$coro.resume"
-// DEP-LABEL: define internal fastcc void @"github.com/xgo-dev/llgo/internal/coro/testdata/littest/go/modules/dep.Read$coro.resume"(
+// DEP-LABEL: define internal void @"github.com/xgo-dev/llgo/internal/coro/testdata/littest/go/modules/dep.Read$coro.resume"(
 // DEP: store i32 2, ptr @"github.com/xgo-dev/llgo/internal/coro/testdata/littest/go/modules/dep.Result"

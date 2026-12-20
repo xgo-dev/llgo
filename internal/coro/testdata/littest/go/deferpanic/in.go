@@ -99,7 +99,7 @@ func main() {
 // CHECK: %coro.handoff.word = ptrtoint ptr %coro.handoff to i64
 // CHECK-NEXT: store i64 %coro.handoff.word, ptr @"{{.*}}.coroHandoff"
 // CHECK: ret i32 %coro.out
-// CHECK-LABEL: define internal fastcc void @main.cleanup.resume(
+// CHECK-LABEL: define internal void @main.cleanup.resume(
 // CHECK: .Recover$coro"
 // CHECK: store i32 7, ptr
 

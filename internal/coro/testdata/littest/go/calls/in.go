@@ -77,7 +77,7 @@ func main() {
 // CHECK: [[X:%[0-9]+]] = call i32 @main.plain(i32 {{%[0-9]+}}){{$}}
 // CHECK: [[V:%[0-9]+]] = call i32 @"main.leaf$coro"(i32 [[X]])
 // CHECK-NEXT: %await.child.word = load i64, ptr @"{{.*}}.coroHandoff"
-// CHECK: [[RESUMED:%[0-9]+]] = call fastcc i32 %await.resume.fn(
+// CHECK: [[RESUMED:%[0-9]+]] = call i32 %await.resume.fn(
 // CHECK: %await.result = phi i32 [ [[RESUMED]], %await.done ], [ [[V]], %coro.park ]
 // CHECK-NEXT: [[SUM:%[0-9]+]] = add i32 %await.result, 1
 // CHECK: %coro.result = phi i32 [ [[SUM]],
@@ -107,7 +107,7 @@ func main() {
 // CHECK: [[SLOT:%[^ ]+]] = getelementptr inbounds %main.forward.Frame, ptr {{%[^,]+}}, i32 0, i32 2
 // CHECK: store ptr [[OUT]], ptr
 // CHECK: call void @main.triple(ptr sret({ i64, i64, i64 }) [[SLOT]], i32 [[N]])
-// CHECK: call fastcc void {{%[^(]+}}(ptr %await.child{{[0-9]+}})
+// CHECK: call void {{%[^(]+}}(ptr %await.child{{[0-9]+}})
 // CHECK: [[DST:%[^ ]+]] = load ptr, ptr %.reload.addr,
 // CHECK: [[VALUES:%[^ ]+]] = load { i64, i64, i64 }, ptr [[SLOT]],
 // CHECK: [[A:%[^ ]+]] = extractvalue { i64, i64, i64 } [[VALUES]], 0

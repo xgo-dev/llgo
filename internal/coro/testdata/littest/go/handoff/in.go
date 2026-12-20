@@ -96,12 +96,12 @@ func main() {
 // CHECK-NEXT: %block.root = inttoptr i64 %block.root.word to ptr
 // CHECK: block.wait:
 // CHECK: call void @"{{.*}}runtime.coroBlockOn"()
-// CHECK: call fastcc i64 %await.resume.fn(ptr %block.root)
+// CHECK: call i64 %await.resume.fn(ptr %block.root)
 // CHECK: %block.result = phi i64
 // CHECK-LABEL: define void @main.triple(ptr sret({ i64, i64, i64 })
 // CHECK: call { i64, i64 } @main.pair(
-// CHECK: call fastcc { i64, i64 } %await.resume.fn(
+// CHECK: call { i64, i64 } %await.resume.fn(
 // CHECK: %await.result = phi { i64, i64 }
-// CHECK-DAG: define internal fastcc void @main.triple.resume(
-// CHECK-DAG: define internal fastcc { i64, i64 } @main.pair.resume(
-// CHECK-DAG: define internal fastcc i64 @main.child.resume(
+// CHECK-DAG: define internal void @main.triple.resume(
+// CHECK-DAG: define internal { i64, i64 } @main.pair.resume(
+// CHECK-DAG: define internal i64 @main.child.resume(

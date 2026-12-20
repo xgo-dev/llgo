@@ -41,7 +41,7 @@ func main() {
 // CHECK: store ptr @main.sleeper.resume,
 // CHECK-NOT: call void @llgo.park(
 // CHECK: ret void
-// CHECK-LABEL: define internal fastcc void @main.sleeper.resume(
+// CHECK-LABEL: define internal void @main.sleeper.resume(
 // CHECK: store i32 1, ptr @main.resumed
 // CHECK: store ptr null,
 // CHECK: ret void

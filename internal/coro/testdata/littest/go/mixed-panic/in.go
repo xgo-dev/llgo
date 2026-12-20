@@ -50,7 +50,7 @@ func main()   { go worker() }
 // CHECK: %common.ret.op = phi i32 [ %coro.out, %AfterCoroEnd ], [ [[V]], %[[PLAIN]] ]
 // CHECK-NEXT: ret i32 %common.ret.op
 // CHECK: store ptr @main.mixed.resume
-// CHECK-LABEL: define internal fastcc i32 @main.mixed.resume(
+// CHECK-LABEL: define internal i32 @main.mixed.resume(
 // CHECK: switch i2 %index
 // CHECK: call i32 @main.tick()
 // CHECK: call void @"github.com/xgo-dev/llgo/runtime/internal/runtime.Panic$coro"

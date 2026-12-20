@@ -113,8 +113,8 @@ func emitBlockOn(call llvm.Value) {
 	b.CreateUnreachable()
 }
 
-// A worker runs the startup wrapper once. Later dispatches resume the root
-// with fastcc; a callable slot after a wake means another real suspension.
+// The worker calls the startup wrapper once, then resumes the root on wake.
+// A callable slot after a wake means another suspension.
 //
 // start ─┬→ inspect → parked(1)
 // wake ──┘      └──→ destroy → complete(0) or panic(2)

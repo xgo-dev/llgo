@@ -332,7 +332,7 @@ func main() { go worker() }
 // CHECK-LABEL: define void @main.workBeforePark(
 // CHECK: call i32 @main.tick()
 // CHECK: store ptr @main.workBeforePark.resume
-// CHECK-LABEL: define internal fastcc i32 @main.count.resume(
+// CHECK-LABEL: define internal i32 @main.count.resume(
 // CHECK: switch i2 %index
 // CHECK: store i32 {{%[^,]+}}, ptr @main.result
 // CHECK: ret i32 %coro.out
