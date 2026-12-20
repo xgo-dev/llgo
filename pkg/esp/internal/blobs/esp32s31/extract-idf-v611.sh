@@ -57,7 +57,10 @@ with open(p, 'r+b') as f:
     hdr = f.read(40)
     if len(hdr) >= 40 and hdr[:4] == b'\x7fELF':
         flags = struct.unpack_from('<I', hdr, 36)[0]
-        flags &= ~0x6  # clear EF_RISCV_FLOAT_ABI (ilp32f -> ilp32)
+        # pin single-float ABI: the blob era compiles ilp32f
+        # (targets/esp32s31-f*), and ld.lld refuses to mix float-ABI
+        # flavors, so every member carries the ilp32f marker.
+        flags = (flags & ~0x6) | 0x2  # EF_RISCV_FLOAT_ABI_SINGLE
         f.seek(36)
         f.write(struct.pack('<I', flags))
 PY
@@ -91,7 +94,10 @@ normalize_archive "$WIFI_LIB/libcore.a"      "libcore.a"        0
 normalize_archive "$WIFI_LIB/libespnow.a"    "libespnow.a"      0
 
 # ---- 2. ROM linker scripts ----
-rm -f "$DIR/_rom/"*.ld
+# Overlay IDF's scripts without wiping the directory: the link also consumes
+# esp32s31.rom.heap.ld, which predates the v6.1.1 ld split and is not in the
+# IDF tree's ld/ directory - deleting it here would break every bluedroid
+# link.
 cp "$IDF_PATH/components/esp_rom/esp32s31/ld/"*.ld "$DIR/_rom/"
 echo "copied ROM scripts: $(ls "$DIR/_rom/"*.ld | wc -l | tr -d ' ')"
 
