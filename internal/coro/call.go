@@ -14,6 +14,7 @@ type targetCallPass struct {
 	mods        []llvm.Module
 	graph       *callgraph.Graph
 	targets     map[*callgraph.Node]bodyTarget
+	tables      []interfaceTable
 	coroFuncs   map[llvm.Value]bool
 	clones      map[string]string
 	handwritten map[string]bool
@@ -77,7 +78,6 @@ func (p *targetCallPass) runPass() {
 	})
 
 	for _, fn := range bodies {
-		mod := fn.GlobalParent()
 		for bb := fn.FirstBasicBlock(); !bb.IsNil(); bb = llvm.NextBasicBlock(bb) {
 			for inst := bb.FirstInstruction(); !inst.IsNil(); inst = llvm.NextInstruction(inst) {
 				if inst.IsACallInst().IsNil() {
@@ -88,21 +88,32 @@ func (p *targetCallPass) runPass() {
 				if !ok || callee.Name() == name {
 					continue
 				}
-				entry := mod.NamedFunction(name)
-				if entry.IsNil() {
-					entry = llvm.AddFunction(mod, name, callee.GlobalValueType())
-					entry.SetFunctionCallConv(callee.FunctionCallConv())
-					for index := range callee.ParamsCount() + 1 {
-						for _, attr := range callee.GetAttributesAtIndex(index) {
-							entry.AddAttributeAtIndex(index, attr)
-						}
-					}
-				}
-				inst.SetOperand(inst.OperandsCount()-1, entry)
+				inst.SetOperand(inst.OperandsCount()-1, targetEntry(callee, name))
 				p.changed = true
 			}
 		}
 	}
+	for _, table := range p.tables {
+		if table.rewrite(p.graph, symbols) {
+			p.changed = true
+		}
+	}
+}
+
+// q -> p.Read or q.itab -> p.Read: declare p.Read$coro with q's local ABI.
+func targetEntry(callee llvm.Value, name string) llvm.Value {
+	mod := callee.GlobalParent()
+	entry := mod.NamedFunction(name)
+	if entry.IsNil() {
+		entry = llvm.AddFunction(mod, name, callee.GlobalValueType())
+		entry.SetFunctionCallConv(callee.FunctionCallConv())
+		for index := range callee.ParamsCount() + 1 {
+			for _, attr := range callee.GetAttributesAtIndex(index) {
+				entry.AddAttributeAtIndex(index, attr)
+			}
+		}
+	}
+	return entry
 }
 
 // pruneClonePass reverts tentative $coro clones whose post-replacement chains
@@ -281,21 +292,35 @@ func expandAwaitCall(b llvm.Builder, call llvm.Value, exit bodyExit, propagate l
 	}
 	first.AsValue().SetName("await.call")
 	b.SetInsertPointAtEnd(first)
-	var child llvm.Value
+	var child, resumeSig, resultBuffer llvm.Value
 	if explicit {
 		child = call.Operand(0)
+		if call.ArgOperandsCount() == 3 {
+			resumeSig, resultBuffer = call.Operand(1), call.Operand(2)
+		}
 		call.EraseFromParentAsInstruction()
 	} else {
 		child = takeHandoff(b, call, "await.child")
 	}
 	resume, destroy := emitAwait(b, child, exit, next, propagate)
-	if !explicit && call.Type().TypeKind() != llvm.VoidTypeKind {
+	if !resumeSig.IsNil() {
+		b.SetInsertPointBefore(resume)
+		emitReflectResume(b, child, resumeSig, resultBuffer)
+		resume.EraseFromParentAsInstruction()
+	} else if !explicit && call.Type().TypeKind() == llvm.VoidTypeKind {
+		if call.ArgOperandsCount() != 0 && !call.GetCallSiteEnumAttribute(1, llvm.AttributeKindID("sret")).IsNil() {
+			b.SetInsertPointBefore(resume)
+			typed := emitTypedResume(b, child, call.Type(), call)
+			typed.InstructionSetDebugLoc(call.InstructionDebugLoc())
+			resume.EraseFromParentAsInstruction()
+		}
+	} else if !explicit {
 		// first(%v) ──────────┐
 		// wake(%r) → done ────┴→ next: phi [%v,first], [%r,done]
 		// Build this join before splitting so the first placeholder never
 		// becomes the resumed result, even across a second suspension.
 		b.SetInsertPointBefore(resume)
-		typed := emitTypedResume(b, child, call.Type())
+		typed := emitTypedResume(b, child, call.Type(), call)
 		typed.InstructionSetDebugLoc(call.InstructionDebugLoc())
 		resume.EraseFromParentAsInstruction()
 		b.SetInsertPointBeforeInstrAndDbgRecords(next.FirstInstruction())
@@ -303,4 +328,21 @@ func expandAwaitCall(b llvm.Builder, call llvm.Value, exit bodyExit, propagate l
 		call.ReplaceAllUsesWith(merged)
 		merged.AddIncoming([]llvm.Value{call, typed}, []llvm.BasicBlock{first, destroy.InstructionParent()})
 	}
+}
+
+// await.resume -> ffi_call(sig, *h, ret, [&h]) -> await.inspect / await.done
+// The single resume argument has no receiver or closure environment.
+func emitReflectResume(b llvm.Builder, child, sig, ret llvm.Value) {
+	mod := b.GetInsertBlock().Parent().GlobalParent()
+	ptr := child.Type()
+	call := mod.NamedFunction("ffi_call")
+	if call.IsNil() {
+		call = llvm.AddFunction(mod, "ffi_call", llvm.FunctionType(mod.Context().VoidType(), []llvm.Type{ptr, ptr, ptr, ptr}, false))
+	}
+	fn := b.CreateLoad(ptr, child, "await.resume.fn")
+	arg := b.CreateAlloca(ptr, "await.handle")
+	args := b.CreateAlloca(ptr, "await.args")
+	b.CreateStore(child, arg)
+	b.CreateStore(arg, args)
+	b.CreateCall(call.GlobalValueType(), call, []llvm.Value{sig, fn, ret, args}, "")
 }

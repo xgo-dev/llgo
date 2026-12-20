@@ -21,8 +21,9 @@ const (
 func (c Call) IsDual() bool { return c == bothCalls }
 
 type dualPass struct {
-	graph   *callgraph.Graph
-	goRoots []*callgraph.Node
+	graph          *callgraph.Graph
+	goRoots        []*callgraph.Node
+	interfaceRoots map[*callgraph.Node]bool
 }
 
 // Keys are callees in the input graph. For go W -> B, targets[B] gives
@@ -67,6 +68,11 @@ func (p *dualPass) selectImplementations() (map[*callgraph.Node]Call, map[*callg
 	for _, root := range p.goRoots {
 		entries[root] = true
 		work = append(work, visit{root, coroutineCall})
+	}
+	// go W -> itab[i] ... Read -> wait. The missing edge starts a
+	// coroutine visit at Read, which can still be an ordinary root.
+	for method := range p.interfaceRoots {
+		work = append(work, visit{method, coroutineCall})
 	}
 	for _, impl := range written {
 		entries[impl] = true

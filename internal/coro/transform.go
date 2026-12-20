@@ -62,11 +62,13 @@ func analyzeCoroNode(analysis *coloring.Analysis, node *callgraph.Node) (colorin
 
 func (c *Coro) selectTargets() selectedTargets {
 	graph := callgraph.Build(c.mods)
-	dual := dualPass{graph: graph, goRoots: goroutineRoots(graph)}
+	tables, methods := collectInterfaceTables(c.mods, graph)
+	dual := dualPass{graph: graph, goRoots: goroutineRoots(graph), interfaceRoots: methods}
 	tc := targetCallPass{
 		mods:    c.mods,
 		graph:   graph,
 		targets: dual.runPass(),
+		tables:  tables,
 	}
 	tc.runPass()
 	if tc.changed {
@@ -92,6 +94,7 @@ func (c *Coro) Transform() error {
 		if err := mod.RunPasses("function(unreachableblockelim)", llvm.TargetMachine{}, opts); err != nil {
 			return fmt.Errorf("remove unreachable blocks before coroutine analysis: %w", err)
 		}
+		captureReflectHandoffs(mod)
 	}
 
 	selected := c.selectTargets()
@@ -154,7 +157,13 @@ func (c *Coro) Transform() error {
 		calls := nodePaths.Calls
 		for _, fn := range definitions[node] {
 			mod := fn.GlobalParent()
-			isAwaitCall := func(inst llvm.Value) bool { return calls[inst] || unresolved[inst] }
+			// ffi -> llgo.await(H) -> unpack: the marker is a declaration,
+			// so it has no colored callee to put it in Calls.
+			await := mod.NamedFunction("llgo.await")
+			isAwaitCall := func(inst llvm.Value) bool {
+				return calls[inst] || unresolved[inst] ||
+					(inst.InstructionOpcode() == llvm.Call && inst.CalledValue() == await)
+			}
 			isSuspend := func(inst llvm.Value) bool { return isAwaitCall(inst) || isBodyOperation(inst) }
 			removeSuspendedStackRestores(fn, isAwaitCall)
 			dp := deferPanicPass{fn: fn, isAwaitCall: isAwaitCall}

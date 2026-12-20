@@ -86,7 +86,7 @@ func emitBlockOn(call llvm.Value) {
 	sleep := runtimeCall(mod, "coroBlockOn", ctx.VoidType())
 	park := b.CreateCall(sleep.GlobalValueType(), sleep, nil, "")
 	park.InstructionSetDebugLoc(call.InstructionDebugLoc())
-	resumed := emitTypedResume(b, h, call.Type())
+	resumed := emitTypedResume(b, h, call.Type(), call)
 	resumed.InstructionSetDebugLoc(call.InstructionDebugLoc())
 	b.CreateCondBr(b.CreateICmp(llvm.IntEQ, b.CreateLoad(ptr, h, ""), null, ""), done, check)
 
@@ -149,7 +149,7 @@ func lowerScheduler(mod llvm.Module) {
 	b.SetInsertPointAtEnd(entry)
 	b.CreateCondBr(step.Param(1), wake, check)
 	b.SetInsertPointAtEnd(wake)
-	emitTypedResume(b, h, h.Type())
+	emitTypedResume(b, h, h.Type(), llvm.Value{})
 	b.CreateBr(check)
 	b.SetInsertPointAtEnd(check)
 	fn := b.CreateLoad(h.Type(), h, "")

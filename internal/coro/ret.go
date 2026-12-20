@@ -25,6 +25,7 @@ func (p *rewriteRetPass) runPass() {
 	returns := splitMixedReturns(fn, body.outColors, body.copies, p.panicReturn)
 	b := fn.Type().Context().NewBuilder()
 	defer b.Dispose()
+	markSretReturns(b, fn, p.panicReturn)
 	p.exit = emitCoroExit(b, body.handle, returns, p.panicReturn)
 }
 
