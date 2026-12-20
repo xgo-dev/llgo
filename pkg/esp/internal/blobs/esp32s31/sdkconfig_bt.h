@@ -89,6 +89,21 @@
 #define CONFIG_BT_SDP_PAD_LEN 300
 #define CONFIG_BT_SDP_ATTR_LEN 300
 
+/* A2DP source (AVDTP stream out to a speaker/headset) + AVRCP CT for the
+ * absolute-volume control. IDF's Kconfig selects AVRCP with A2DP, so both
+ * land here together; USE_EXTERNAL_CODEC stays off (the stack's own SBC
+ * encoder in external/sbc/encoder feeds the AVDTP stream). */
+#define CONFIG_BT_A2DP_ENABLE 1
+#define CONFIG_BT_AVRCP_ENABLED 1
+/* Peer-SEP discovery cap = local stream table size (AVDT_NUM_SEPS sizes both).
+ * The bluedroid_user_config default is 1, which truncates the AVDTP DISCOVER
+ * response to the peer's first SEP record - against sinks whose first SEP is
+ * a source (e.g. BlueZ), the source role then finds no usable sink SEP and
+ * the open fails. 8 covers every realistic peer layout (the first sink SEP of
+ * a BlueZ sink sits at record 4) and stays far below BTA_AV_NUM_SEPS=32, so
+ * bta_av's sep_info memcpy remains in bounds. */
+#define CONFIG_BT_A2DP_SEP_NUM_MAX 8
+
 /* BLE (shared Bluedroid Host — zero NimBLE needed when coexisting with Classic) */
 #define CONFIG_BT_BLE_ENABLED 1
 #define CONFIG_BT_GATTS_ENABLE 1
@@ -124,10 +139,12 @@
 #define CONFIG_BT_LOG_HCI_TRACE_LEVEL 2
 #define CONFIG_BT_LOG_BTM_TRACE_LEVEL_WARNING 1
 #define CONFIG_BT_LOG_BTM_TRACE_LEVEL 2
-#define CONFIG_BT_LOG_L2CAP_TRACE_LEVEL_WARNING 1
-#define CONFIG_BT_LOG_L2CAP_TRACE_LEVEL 2
-#define CONFIG_BT_LOG_RFCOMM_TRACE_LEVEL_WARNING 1
-#define CONFIG_BT_LOG_RFCOMM_TRACE_LEVEL 2
+#define CONFIG_BT_LOG_L2CAP_TRACE_LEVEL_WARNING 0
+#define CONFIG_BT_LOG_L2CAP_TRACE_LEVEL_DEBUG 1
+#define CONFIG_BT_LOG_L2CAP_TRACE_LEVEL 5
+#define CONFIG_BT_LOG_RFCOMM_TRACE_LEVEL_WARNING 0
+#define CONFIG_BT_LOG_RFCOMM_TRACE_LEVEL_DEBUG 1
+#define CONFIG_BT_LOG_RFCOMM_TRACE_LEVEL 5
 #define CONFIG_BT_LOG_SDP_TRACE_LEVEL_WARNING 1
 #define CONFIG_BT_LOG_SDP_TRACE_LEVEL 2
 #define CONFIG_BT_LOG_GAP_TRACE_LEVEL_WARNING 1
@@ -150,16 +167,19 @@
 #define CONFIG_BT_LOG_MCA_TRACE_LEVEL 2
 #define CONFIG_BT_LOG_HID_TRACE_LEVEL_WARNING 1
 #define CONFIG_BT_LOG_HID_TRACE_LEVEL 2
-#define CONFIG_BT_LOG_APPL_TRACE_LEVEL_WARNING 1
-#define CONFIG_BT_LOG_APPL_TRACE_LEVEL 2
+#define CONFIG_BT_LOG_APPL_TRACE_LEVEL_WARNING 0
+#define CONFIG_BT_LOG_APPL_TRACE_LEVEL_DEBUG 1
+#define CONFIG_BT_LOG_APPL_TRACE_LEVEL 5
 #define CONFIG_BT_LOG_GATT_TRACE_LEVEL_WARNING 1
 #define CONFIG_BT_LOG_GATT_TRACE_LEVEL 2
 #define CONFIG_BT_LOG_SMP_TRACE_LEVEL_WARNING 1
 #define CONFIG_BT_LOG_SMP_TRACE_LEVEL 2
-#define CONFIG_BT_LOG_BTIF_TRACE_LEVEL_WARNING 1
-#define CONFIG_BT_LOG_BTIF_TRACE_LEVEL 2
-#define CONFIG_BT_LOG_BTC_TRACE_LEVEL_WARNING 1
-#define CONFIG_BT_LOG_BTC_TRACE_LEVEL 2
+#define CONFIG_BT_LOG_BTIF_TRACE_LEVEL_WARNING 0
+#define CONFIG_BT_LOG_BTIF_TRACE_LEVEL_DEBUG 1
+#define CONFIG_BT_LOG_BTIF_TRACE_LEVEL 5
+#define CONFIG_BT_LOG_BTC_TRACE_LEVEL_WARNING 0
+#define CONFIG_BT_LOG_BTC_TRACE_LEVEL_DEBUG 1
+#define CONFIG_BT_LOG_BTC_TRACE_LEVEL 5
 #define CONFIG_BT_LOG_OSI_TRACE_LEVEL_WARNING 1
 #define CONFIG_BT_LOG_OSI_TRACE_LEVEL 2
 #define CONFIG_BT_LOG_BLUFI_TRACE_LEVEL_WARNING 1
@@ -269,4 +289,21 @@
 #define CONFIG_BTM_TRACE_LEVEL_WARNING CONFIG_BT_LOG_BTM_TRACE_LEVEL_WARNING
 #define CONFIG_BTU_TASK_STACK_SIZE CONFIG_BT_BTU_TASK_STACK_SIZE
 
+#endif
+
+/* btdm_osal_freertos.c version gates (the = the = v6.1.1+ paths) */
+#ifndef ESP_IDF_VERSION_MAJOR
+#define ESP_IDF_VERSION_MAJOR 6
+#endif
+#ifndef ESP_IDF_VERSION_MINOR
+#define ESP_IDF_VERSION_MINOR 1
+#endif
+#ifndef ESP_IDF_VERSION_PATCH
+#define ESP_IDF_VERSION_PATCH 1
+#endif
+#ifndef ESP_IDF_VERSION_VAL
+#define ESP_IDF_VERSION_VAL(m, n, p) ((m << 16) | (n << 8) | (p))
+#endif
+#ifndef ESP_IDF_VERSION
+#define ESP_IDF_VERSION ESP_IDF_VERSION_VAL(ESP_IDF_VERSION_MAJOR, ESP_IDF_VERSION_MINOR, ESP_IDF_VERSION_PATCH)
 #endif

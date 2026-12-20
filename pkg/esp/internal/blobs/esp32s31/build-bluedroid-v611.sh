@@ -7,11 +7,23 @@
 #
 # Usage:
 #   go generate ./pkg/esp/internal/blobs/esp32s31
-#   FORCE=1 IDF_PATH=~/esp/esp-idf bash ./build-bluedroid-v611.sh
+#   FORCE=1 IDF_PATH=~/esp/idf-v611 bash ./build-bluedroid-v611.sh
+#
+# Like the closed-lib extract, this build is pinned to the v6.1.1 vintage:
+# the host sources compile against the v6.1.1 bluedroid ABI the closed
+# controller libs and the frozen controller config expect. A v6.3-master
+# build links fine but fails at boot inside the controller task init.
 set -euo pipefail
 
 DIR="$(cd "$(dirname "$0")" && pwd)"
-IDF_PATH="${IDF_PATH:-$HOME/esp/esp-idf}"
+IDF_PATH="${IDF_PATH:-$HOME/esp/idf-v611}"
+
+BT_H="$IDF_PATH/components/bt/include/esp32s31/include/esp_bt.h"
+if [ ! -f "$BT_H" ] || ! grep -q "esp_btdm_controller_config_t" "$BT_H"; then
+    echo "error: IDF_PATH=$IDF_PATH is not the v6.1.1 BT tree" >&2
+    echo "       (esp_btdm_controller_config_t missing from esp_bt.h)" >&2
+    exit 1
+fi
 SHIM_DIR="$(cd "$DIR/../../bluedroid/_inc" && pwd)"
 OUT_LIB="$DIR/_lib/libbluedroid_btdm.a"
 STAMP="$DIR/_lib/.libbluedroid_btdm.stamp"

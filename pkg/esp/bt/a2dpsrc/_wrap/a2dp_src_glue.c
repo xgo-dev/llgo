@@ -107,6 +107,17 @@ static volatile int32_t s_src_on;
 static volatile esp_a2d_conn_hdl_t s_conn;
 static volatile int32_t s_conn_valid;
 static uint8_t s_vol_tl; /* AVRCP transaction label, 4-bit field */
+/* The stack's public control surface is single-connection (the v6.1.1
+ * source APIs address the peer by Bluetooth address, not handle), so the
+ * address is captured at CONNECTED and reused by disconnect. */
+static esp_bd_addr_t s_peer_bda;
+
+/* The sink's SBC bitpool range from the latest caps report. A preferred
+ * config outside the peer's reported range is rejected outright by
+ * bta_av_co (the open-time intersection picks e.g. 2-53 for BlueZ sinks),
+ * so the pref request is clamped into it. 0/0 = no caps seen yet. */
+static volatile uint8_t s_snk_min_bp;
+static volatile uint8_t s_snk_max_bp;
 
 /* Copy out of the ring: up to two spans across the wrap point. Media-task
  * context (never blocks, never waits). */
@@ -219,6 +230,7 @@ static void a2d_cb(esp_a2d_cb_event_t event, esp_a2d_cb_param_t *param)
     case ESP_A2D_CONNECTION_STATE_EVT:
         if (param->conn_stat.state == ESP_A2D_CONNECTION_STATE_CONNECTED) {
             s_conn = param->conn_stat.conn_hdl;
+            memcpy(s_peer_bda, param->conn_stat.remote_bda, 6);
             s_conn_valid = 1;
             ctrl_push(16, 0, (uint32_t)param->conn_stat.conn_hdl, 0,
                       param->conn_stat.remote_bda);
@@ -247,6 +259,10 @@ static void a2d_cb(esp_a2d_cb_event_t event, esp_a2d_cb_param_t *param)
             chans = sbc_channels_from_cie(cie->ch_mode);
             min_bp = cie->min_bitpool;
             max_bp = cie->max_bitpool;
+            if (min_bp > 0 && max_bp >= min_bp) {
+                s_snk_min_bp = (uint8_t)min_bp;
+                s_snk_max_bp = (uint8_t)max_bp;
+            }
         }
         /* The caps report carries no peer address - publish NULL. */
         ctrl_push(19, min_bp | (max_bp << 8) | (chans << 16),
@@ -381,7 +397,10 @@ int32_t llgo_a2dpsrc_disconnect(uint32_t conn_hdl)
     if (!s_ready || !s_src_on) {
         return ESP_ERR_INVALID_STATE;
     }
-    return esp_a2d_source_disconnect_by_handle((esp_a2d_conn_hdl_t)conn_hdl);
+    (void)conn_hdl;
+    /* v6.1.1 form: the source disconnect addresses the peer by Bluetooth
+     * address; the single live connection is the one s_peer_bda captured. */
+    return esp_a2d_source_disconnect(s_peer_bda);
 }
 
 /* Media control: 1 = CHECK_SRC_RDY, 2 = START, 3 = SUSPEND (the
@@ -392,8 +411,10 @@ int32_t llgo_a2dpsrc_media_ctrl(uint32_t conn_hdl, int32_t ctrl)
     if (!s_ready || !s_src_on) {
         return ESP_ERR_INVALID_STATE;
     }
-    return esp_a2d_media_ctrl_by_handle((esp_a2d_conn_hdl_t)conn_hdl,
-                                        (esp_a2d_media_ctrl_t)ctrl);
+    (void)conn_hdl;
+    /* v6.1.1 form: media control addresses the single AV stream, no
+     * connection handle parameter. */
+    return esp_a2d_media_ctrl((esp_a2d_media_ctrl_t)ctrl);
 }
 
 /* Preferred codec configuration. The glue builds the SBC CIE record (bit
@@ -433,11 +454,19 @@ int32_t llgo_a2dpsrc_set_pref_mcc(uint32_t conn_hdl, int32_t rate,
     mcc.cie.sbc_info.block_len = ESP_A2D_SBC_CIE_BLOCK_LEN_16;
     mcc.cie.sbc_info.num_subbands = ESP_A2D_SBC_CIE_NUM_SUBBANDS_8;
     mcc.cie.sbc_info.alloc_mthd = ESP_A2D_SBC_CIE_ALLOC_MTHD_LOUDNESS;
-    if (min_bp < 2) {
-        min_bp = 2;
-    }
-    if (max_bp > 250) {
-        max_bp = 250;
+    /* The peer's caps rule: bta_av_co rejects a pref config whose bitpool
+     * range escapes the reported sink caps (SBC mandatory range 2-53 is the
+     * fallback before any caps report arrived). */
+    if (s_snk_min_bp > 0 && s_snk_max_bp >= s_snk_min_bp) {
+        min_bp = s_snk_min_bp;
+        max_bp = s_snk_max_bp;
+    } else {
+        if (min_bp < 2) {
+            min_bp = 2;
+        }
+        if (max_bp > 53) {
+            max_bp = 53;
+        }
     }
     if (min_bp > max_bp) {
         min_bp = max_bp;
@@ -516,8 +545,9 @@ int32_t llgo_a2dpsrc_volume_set(int32_t volume)
     }
     uint8_t tl = s_vol_tl;
     s_vol_tl = (s_vol_tl + 1) & 0x0F;
-    return esp_avrc_ct_send_set_absolute_volume_cmd_by_handle(s_conn, tl,
-                                                              (uint8_t)volume);
+    (void)s_conn;
+    /* v6.1.1 form: one AVRCP CT connection, addressed by the stack. */
+    return esp_avrc_ct_send_set_absolute_volume_cmd(tl, (uint8_t)volume);
 }
 
 #else /* !ESP_PLATFORM */

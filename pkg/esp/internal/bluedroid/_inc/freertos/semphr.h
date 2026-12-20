@@ -22,4 +22,8 @@ BaseType_t xSemaphoreGive(SemaphoreHandle_t sh);
 BaseType_t xSemaphoreTakeRecursive(SemaphoreHandle_t sh, TickType_t ticks);
 BaseType_t xSemaphoreGiveRecursive(SemaphoreHandle_t sh);
 
+UBaseType_t uxSemaphoreGetCount(SemaphoreHandle_t s);
+BaseType_t xSemaphoreGiveFromISR(SemaphoreHandle_t s, BaseType_t *woken);
+BaseType_t xSemaphoreTakeFromISR(SemaphoreHandle_t s, BaseType_t *woken);
+
 #endif

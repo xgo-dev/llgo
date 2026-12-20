@@ -109,6 +109,16 @@ func main() {
 	// chunk and shows up in Stats.pushDrop, never in the stream timing.
 	pcm := make([]byte, chunkFrames*4)
 	phase := 0.0
+	// Pre-fill the ring (about 180 ms of audio) so the media task starts
+	// against a full buffer: the 50 ms producer cadence then rides the
+	// buffer's slack instead of racing it, and the stream carries no
+	// silence gaps.
+	for {
+		phase = genChunk(pcm, phase)
+		if n := a2dpsrc.Write(pcm); n != len(pcm) {
+			break
+		}
+	}
 	deadline := time.Now().Add(streamSeconds * time.Second)
 	lastLog := time.Now()
 	chunks := 0

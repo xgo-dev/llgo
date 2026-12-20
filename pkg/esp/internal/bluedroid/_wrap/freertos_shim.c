@@ -28,6 +28,7 @@
 #include <string.h>
 #include <stdarg.h>
 #include <stdbool.h>
+#include <time.h>
 
 #include "FreeRTOS.h"
 #include "task.h"
@@ -466,6 +467,36 @@ int esp_system_get_time(void) __asm__("esp_system_get_time");
 int esp_system_get_time(void) {
     extern long long llgo_osal_esp_timer_get_time(void);
     return (int)(llgo_osal_esp_timer_get_time() / 1000);
+}
+
+/* POSIX clocks for the blob's media pacing: btc_a2dp_source's SBC frame
+ * accounting reads clock_gettime(CLOCK_MONOTONIC) every 30 ms tick, and the
+ * baremetal newlib default returns zeros - the encoder then computes zero
+ * frames per tick and stops pulling PCM after its first buffer. Back both
+ * clocks with the OSAL esp-timer read (the boot-calibrated SYSTIMER source
+ * the whole runtime time base uses). */
+int clock_gettime(clockid_t clk_id, struct timespec *tp) {
+    extern long long llgo_osal_esp_timer_get_time(void);
+    (void)clk_id;
+    if (tp == NULL) {
+        return -1;
+    }
+    long long us = llgo_osal_esp_timer_get_time();
+    tp->tv_sec = (time_t)(us / 1000000);
+    tp->tv_nsec = (long)((us % 1000000) * 1000);
+    return 0;
+}
+
+int gettimeofday(struct timeval *tv, void *tz) {
+    extern long long llgo_osal_esp_timer_get_time(void);
+    (void)tz;
+    if (tv == NULL) {
+        return -1;
+    }
+    long long us = llgo_osal_esp_timer_get_time();
+    tv->tv_sec = (long)(us / 1000000);
+    tv->tv_usec = (long)(us % 1000000);
+    return 0;
 }
 
 /* The v611 blob set has no version-hash export; the stale-blob probe in

@@ -16,5 +16,13 @@ BaseType_t xQueuePeek(QueueHandle_t q, void *out, TickType_t ticks);
 UBaseType_t uxQueueMessagesWaiting(QueueHandle_t q);
 BaseType_t xQueueIsQueueEmptyFromISR(QueueHandle_t q);
 UBaseType_t uxQueueSpacesAvailable(QueueHandle_t q);
+BaseType_t xQueueSendToBackFromISR(QueueHandle_t q, const void *item, BaseType_t *woken);
+BaseType_t xQueueReceiveFromISR(QueueHandle_t q, void *out, BaseType_t *woken);
+UBaseType_t uxQueueMessagesWaitingFromISR(QueueHandle_t q);
+BaseType_t xQueueReset(QueueHandle_t q);
+BaseType_t xQueueSendToFrontFromISR(QueueHandle_t q, const void *item, BaseType_t *woken);
+#ifndef errQUEUE_EMPTY
+#define errQUEUE_EMPTY ((BaseType_t)0)
+#endif
 
 #endif

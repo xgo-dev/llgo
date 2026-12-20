@@ -3,11 +3,26 @@
 # linker scripts, and public headers from a local ESP-IDF v6.1.1 checkout.
 #
 # Usage:
-#   IDF_PATH=~/esp/esp-idf bash ./extract-idf-v611.sh
+#   IDF_PATH=~/esp/idf-v611 bash ./extract-idf-v611.sh
+#
+# The blob world is pinned to the v6.1.1 vintage: the closed libs' controller
+# ABI drifts across IDF versions (v6.3 master moved the btdm config section
+# 16 bytes and renamed the config structs), while the frozen 192-byte
+# controller config in bluedroid_shared.c is byte-exact v6.1.1. A wrong-tree
+# extract silently bakes a blob that boots to
+# `r_btdm_task_init failed: -2`; the guard below fails loudly instead.
 set -euo pipefail
 
 DIR="$(cd "$(dirname "$0")" && pwd)"
-IDF_PATH="${IDF_PATH:-$HOME/esp/esp-idf}"
+IDF_PATH="${IDF_PATH:-$HOME/esp/idf-v611}"
+
+BT_H="$IDF_PATH/components/bt/include/esp32s31/include/esp_bt.h"
+if [ ! -f "$BT_H" ] || ! grep -q "esp_btdm_controller_config_t" "$BT_H"; then
+    echo "error: IDF_PATH=$IDF_PATH is not the v6.1.1 BT tree" >&2
+    echo "       (esp_btdm_controller_config_t missing from esp_bt.h)" >&2
+    echo "       closed libs must come from the v6.1.1 vintage - see above" >&2
+    exit 1
+fi
 
 if [ ! -d "$IDF_PATH/components/bt/controller/lib_esp32s31/esp32s31-bt-lib" ]; then
     echo "error: ESP-IDF v6.1.1 esp32s31 BT libs not found under IDF_PATH=$IDF_PATH" >&2

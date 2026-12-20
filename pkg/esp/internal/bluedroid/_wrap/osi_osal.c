@@ -175,8 +175,17 @@ typedef struct {
     uint32_t cap;      /* slot count (registered queue depth) */
     uint32_t drops;
     osal_xlock_t lock; /* cross-hart MPSC producer guard */
-    uint8_t slots[][64];
+    uint32_t stride;   /* per-slot bytes: align4(item_size), 4..64 */
+    uint8_t slots[][64]; /* stride-strided; the [][64] is decl-only */
 } osal_isr_ring_t;
+
+/* Slot addressing goes through the stride, so an 8-byte-item ring costs
+ * cap*8 bytes instead of cap*64 - a lazy 128-slot ring is 1 KB, not the
+ * 8 KB that fragmented the OSAL arena late in bring-up (the BTC media
+ * queue's ring could then never allocate and every event post to it
+ * failed silently). */
+#define RING_SLOT(r, i) ((uint8_t *)(r)->slots + (size_t)(i) * (r)->stride)
+#define RING_STRIDE(item_size) ((uint32_t)(((item_size) + 3u) & ~3u))
 
 #define OSAL_ISR_RING_MAX 16
 static osal_isr_ring_t *s_isr_rings[OSAL_ISR_RING_MAX];
@@ -242,13 +251,18 @@ int32_t llgo_osal_isr_ring_put(uint32_t handle, void *item, uint32_t item_size) 
             sz = 64;
         }
         uint32_t cap = OSAL_ISR_RING_SLOTS;
-        r = osal_arena_malloc(sizeof(osal_isr_ring_t) + cap * 64u);
+        uint32_t stride = RING_STRIDE(sz);
+        r = osal_arena_malloc(sizeof(osal_isr_ring_t) + cap * stride);
         if (r == 0) {
+            extern int ets_printf(const char *, ...);
+            ets_printf("[RINGM] h=%u need=%u\n", handle,
+                       (unsigned)(sizeof(osal_isr_ring_t) + cap * stride));
             return 0;
         }
-        memset(r, 0, sizeof(osal_isr_ring_t) + cap * 64u);
+        memset(r, 0, sizeof(osal_isr_ring_t) + cap * stride);
         r->item_size = sz;
         r->cap = cap;
+        r->stride = stride;
         s_isr_rings[handle - 1] = r;
     }
     /* Cross-hart MPSC: producers live on both harts (CPU0 fibers/ISRs and
@@ -259,7 +273,7 @@ int32_t llgo_osal_isr_ring_put(uint32_t handle, void *item, uint32_t item_size) 
     uint32_t next = (head + 1u) % r->cap;
     int32_t ok = 0;
     if (next != r->tail) {
-        memcpy(r->slots[head], item, r->item_size);
+        memcpy(RING_SLOT(r, head), item, r->item_size);
         r->head = next;
         ok = 1;
     } else {
@@ -312,7 +326,7 @@ int32_t llgo_osal_isr_ring_get(uint32_t handle, void *out) {
     osal_xlock_lock(&r->lock);
     int32_t ok = 0;
     if (r->tail != r->head) {
-        memcpy(out, r->slots[r->tail], r->item_size);
+        memcpy(out, RING_SLOT(r, r->tail), r->item_size);
         r->tail = (r->tail + 1u) % r->cap;
         ok = 1;
     }
@@ -353,13 +367,15 @@ void llgo_osal_q_create_ring(uint32_t handle, uint32_t cap, uint32_t item_size) 
     if (item_size == 0 || item_size > 64) {
         item_size = 64;
     }
-    osal_isr_ring_t *r = osal_arena_malloc(sizeof(osal_isr_ring_t) + cap * 64u);
+    uint32_t stride = RING_STRIDE(item_size);
+    osal_isr_ring_t *r = osal_arena_malloc(sizeof(osal_isr_ring_t) + cap * stride);
     if (r == 0) {
         return;
     }
-    memset(r, 0, sizeof(osal_isr_ring_t) + cap * 64u);
+    memset(r, 0, sizeof(osal_isr_ring_t) + cap * stride);
     r->item_size = item_size;
     r->cap = cap;
+    r->stride = stride;
     osal_xlock_init(&r->lock);
     s_isr_rings[handle - 1] = r;
 }

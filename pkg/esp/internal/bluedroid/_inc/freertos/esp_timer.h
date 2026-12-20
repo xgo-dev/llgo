@@ -32,4 +32,6 @@ int esp_timer_delete(esp_timer_handle_t h);
 int esp_timer_is_active(esp_timer_handle_t h);
 int64_t esp_timer_get_time(void);
 
+esp_err_t esp_timer_get_expiry_time(esp_timer_handle_t timer, uint64_t *expiry);
+
 #endif
