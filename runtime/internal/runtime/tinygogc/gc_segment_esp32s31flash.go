@@ -19,7 +19,28 @@ func psramHeapStart() uintptr
 //go:linkname psramHeapEnd C.llgo_psram_heap_end
 func psramHeapEnd() uintptr
 
+// PsramSegmentBlocked closes the PSRAM growth segment. The radio's scan
+// windows open PSRAM load faults the CLIC fault-resume machinery silently
+// skips (see gc_link.go's gcDeferred note), so heap data that crosses into
+// the PSRAM segment mid-session reads back as garbage on the affected
+// windows. Radio-bearing applications block the segment at boot: heap
+// exhaustion then takes the honest OOM path instead of silent corruption.
+var PsramSegmentBlocked bool
+
+// BlockPsramSegment closes the PSRAM growth segment for the session.
+func BlockPsramSegment() {
+	PsramSegmentBlocked = true
+}
+
+// AllowPsramSegment reopens the PSRAM growth segment.
+func AllowPsramSegment() {
+	PsramSegmentBlocked = false
+}
+
 func newHeapSegment(minimum uintptr) (uintptr, uintptr) {
+	if PsramSegmentBlocked {
+		return 0, 0
+	}
 	start, end := psramHeapStart(), psramHeapEnd()
 	if start == 0 || end <= start {
 		return 0, 0

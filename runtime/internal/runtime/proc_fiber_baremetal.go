@@ -477,6 +477,20 @@ func llgo_gc_disable() {
 	tinygogc.SetDisabled(true)
 }
 
+// llgo_gc_psram_block: C-callable export so out-of-tree packages (pkg/esp)
+// can close the PSRAM heap-growth segment for the session (radio scan
+// windows silently fault PSRAM loads; see tinygogc.PsramSegmentBlocked).
+//
+//export llgo_gc_psram_block
+func llgo_gc_psram_block() {
+	tinygogc.BlockPsramSegment()
+}
+
+//export llgo_gc_psram_allow
+func llgo_gc_psram_allow() {
+	tinygogc.AllowPsramSegment()
+}
+
 // GcSetDisabled turns heap collections off for the rest of the session
 // (BT radio sessions hold Go-heap references from C contexts the scan
 // cannot see; see tinygogc.GCDisabled).
