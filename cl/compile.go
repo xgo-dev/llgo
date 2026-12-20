@@ -1040,7 +1040,7 @@ func (p *context) compileFuncDecl(pkg llssa.Package, f *ssa.Function) (llssa.Fun
 			blkInfos := blocks.Infos(f.Blocks)
 			p.blkInfos = blkInfos
 			if !isCgo {
-				if p.canElideDeferSetjmp(f) {
+				if !p.prog.Target().CoroDeferBlocks && p.canElideDeferSetjmp(f) {
 					p.fn.SetDeferNoSetjmp(true)
 					p.recoverSlots = nil
 				}

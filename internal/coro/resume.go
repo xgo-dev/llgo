@@ -63,7 +63,6 @@ func emitTypedResume(b llvm.Builder, child llvm.Value, result llvm.Type) llvm.Va
 	fn := b.CreateLoad(child.Type(), child, "await.resume.fn")
 	typ := llvm.FunctionType(result, []llvm.Type{child.Type()}, false)
 	call := b.CreateCall(typ, fn, []llvm.Value{child}, "")
-	call.SetInstructionCallConv(llvm.FastCallConv)
 	return call
 }
 
