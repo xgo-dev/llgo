@@ -116,16 +116,20 @@ func main() {
 		}
 		if time.Since(lastLog) >= 5*time.Second {
 			req, del, sil, drop := a2dpsrc.Stats()
+			aused, atot := a2dpsrc.ArenaStats()
 			println("stats: req=", int(req), "del=", int(del),
 				"sil=", int(sil), "pushDrop=", int(drop),
-				"chunks=", chunks, "retries=", retries)
+				"chunks=", chunks, "retries=", retries,
+				"arena=", int(aused), "/", int(atot))
 			lastLog = time.Now()
 		}
 		time.Sleep(50 * time.Millisecond)
 	}
 	req, del, sil, drop := a2dpsrc.Stats()
+	aused, atot := a2dpsrc.ArenaStats()
 	println("stream done: req=", int(req), "del=", int(del),
-		"sil=", int(sil), "pushDrop=", int(drop))
+		"sil=", int(sil), "pushDrop=", int(drop),
+		"arena=", int(aused), "/", int(atot))
 
 	// Volume round trip: the confirmed value comes back as an EvVolume
 	// event; drain what arrived within a second.

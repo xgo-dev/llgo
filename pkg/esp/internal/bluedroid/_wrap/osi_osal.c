@@ -136,7 +136,7 @@ extern void llgo_osal_task_yield_from_isr(void);
  * producer (MAC ISR posts pp events) with slack. A full ring drops and
  * counts - the same observable failure shape as espradio's QueueSendFull.
  */
-#define OSAL_ISR_RING_SLOTS 16
+#define OSAL_ISR_RING_SLOTS 128
 
 /* [S31-BT-BUSLOCK v2 - cross-core state] amoswap spinlock with local IRQ
  * mask: value = holder hart, 0 = free. The aq/rl bits order the two harts;
@@ -209,10 +209,20 @@ volatile uint32_t llgo_osal_isr_put_last_line;
 
 static void *osal_arena_malloc(size_t req);
 
+/* [S31-RX1 probe - NOT for commit] silent ring put failures: overflow and
+ * out-of-range handles both drop items with no other trace. */
+volatile uint32_t llgo_osal_ring_put_fail;
+volatile uint32_t llgo_osal_ring_put_oor;
+
 int32_t llgo_osal_isr_ring_put(uint32_t handle, void *item, uint32_t item_size) {
     llgo_osal_isr_put_count++;
     handle = handle & 0x0FFFFFFFu;
     if (handle == 0 || handle > OSAL_ISR_RING_MAX) {
+        llgo_osal_ring_put_oor++;
+        if (llgo_osal_ring_put_oor <= 10 || llgo_osal_ring_put_oor % 32 == 0) {
+            extern int ets_printf(const char *, ...);
+            ets_printf("[RINGO] h=%u n=%u\n", handle, llgo_osal_ring_put_oor);
+        }
         return 0;
     }
     osal_isr_ring_t *r = s_isr_rings[handle - 1];
@@ -254,6 +264,12 @@ int32_t llgo_osal_isr_ring_put(uint32_t handle, void *item, uint32_t item_size) 
         ok = 1;
     } else {
         r->drops++;
+        llgo_osal_ring_put_fail++;
+        if (llgo_osal_ring_put_fail <= 10 || llgo_osal_ring_put_fail % 32 == 0) {
+            extern int ets_printf(const char *, ...);
+            ets_printf("[RINGF] h=%u cap=%u n=%u\n", handle, r->cap,
+                       llgo_osal_ring_put_fail);
+        }
     }
     osal_xlock_unlock(&r->lock);
     (void)item_size;
@@ -622,9 +638,10 @@ static int osal_lib_printf(const char *format, va_list args) {
         if ((size_t)n >= sizeof(buf)) {
             n = (int)sizeof(buf) - 1;
         }
-        /* The lib logs went to stdout (USB-Serial-JTAG console, no reader
-         * on this board) and phy calibration errors were silently lost;
-         * bridge them to the ROM UART diagnostic port. */
+        /* [S31-BT-P2 probe - NOT for commit] the lib logs went to stdout
+         * (USB-Serial-JTAG console, no visible reader on this board) - phy
+         * calibration errors were silently lost. Bridge them to the ROM
+         * UART so they land on the diagnostic port. */
         extern int ets_printf(const char *, ...);
         buf[n] = '\0';
         ets_printf("%s", buf);
@@ -801,7 +818,7 @@ volatile uint32_t llgo_osal_alloc_max;
  */
 /* the v6.1.1 element/transport pools (evt/evtq/co/sem/mutex + the HCI
  * buffer pools) all ride this arena - the 96K original starved them */
-#define OSAL_ARENA_SIZE   (200 * 1024)
+#define OSAL_ARENA_SIZE   (190 * 1024)
 #define OSAL_ARENA_ALIGN  8u
 #define OSAL_BLK_HDR      sizeof(size_t)
 #define OSAL_BLK_FTR      sizeof(size_t)
@@ -1632,13 +1649,16 @@ void llgo_osal_phy_enable(void) {
     OSAL_REG32(0x20109C00u + 0x14u) |= 0x003FFFFFu; /* MODEM_SYSCON_CLK_CONF1: WIFI/FE/BT/ADC/DAC */
     OSAL_REG32(0x2010F000u + 0x18u) |= 0x0000000Fu; /* MODEM_LPCON_CLK_CONF: WIFIPWR|COEX|I2C_MST|LP_TIMER */
 
-    /* PMU state analog params, ported from IDF pmu_init (esp32s31
-     * pmu_param.c tables). The baremetal boot skips pmu_init, so the HP
-     * regulator targets stay at reset defaults (dbias 24, sleep-bits
-     * asserted) while IDF runs dbias 26 with the sleep bits clear - the
-     * analog power the RF calibration assumes. */
+    /* [S31-BT-P2 probe - NOT for commit] PMU state analog params, ported
+     * from IDF pmu_init (esp32s31 pmu_param.c tables). The baremetal boot
+     * skips pmu_init, so the HP regulator targets stayed at reset defaults
+     * (dbias 24, sleep-bits asserted) while IDF runs dbias 26 with the
+     * sleep bits clear - the analog power the RF calibration assumes. */
     {
         volatile uint32_t *pmu = (volatile uint32_t *)0x20704000u;
+        extern int ets_printf(const char *, ...);
+        ets_printf("[P2M] reg0 pre a=%08x m=%08x s=%08x\n",
+            pmu[0x34u / 4u], pmu[0x74u / 4u], pmu[0xb4u / 4u]);
         /* HP_ACTIVE_HP_REGULATOR0: dbias=26, dbias_sel=1, xpd=1, slp
          * connect/mem/logic xpd and dbias = 0, dig_dbias_init pulse. */
         pmu[0x34u / 4u] = 0xD0044008u;
@@ -1646,6 +1666,8 @@ void llgo_osal_phy_enable(void) {
         pmu[0x74u / 4u] = 0xD0040000u;
         /* HP_SLEEP_HP_REGULATOR0: xpd=1 only (idf 00040000). */
         pmu[0xb4u / 4u] = 0x00040000u;
+        ets_printf("[P2M] reg0 post a=%08x m=%08x s=%08x\n",
+            pmu[0x34u / 4u], pmu[0x74u / 4u], pmu[0xb4u / 4u]);
     }
 
     phy_init_param_set(1);
@@ -1659,7 +1681,68 @@ void llgo_osal_phy_enable(void) {
             s_cal_reserved = true;
             llgo_osal_read_mac(cal->mac, 0);
             int cal_rc = register_chipv7_phy(&phy_init_data, cal, PHY_RF_CAL_FULL);
-            (void)cal_rc;
+            /* [S31-PHYCAL probe - NOT for commit] calibration verdict + the
+             * phy SRAM tables the TX path consumes: rc, the cal record's
+             * head (checksum+rf results) and phy_param's head (TX power
+             * tables). */
+            {
+                extern int ets_printf(const char *, ...);
+                extern const unsigned char phy_param[];
+                ets_printf("[PHYCAL] rc=%d\n", cal_rc);
+                const unsigned char *c = (const unsigned char *)cal;
+                for (int i = 0; i < 64; i += 16) {
+                    ets_printf("[PHYCAL] cal+%02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x\n", i,
+                        c[i], c[i+1], c[i+2], c[i+3], c[i+4], c[i+5], c[i+6], c[i+7],
+                        c[i+8], c[i+9], c[i+10], c[i+11], c[i+12], c[i+13], c[i+14], c[i+15]);
+                }
+                for (int i = 0; i < 128; i += 16) {
+                    ets_printf("[PHYCAL] pp+%02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x\n", i,
+                        phy_param[i], phy_param[i+1], phy_param[i+2], phy_param[i+3],
+                        phy_param[i+4], phy_param[i+5], phy_param[i+6], phy_param[i+7],
+                        phy_param[i+8], phy_param[i+9], phy_param[i+10], phy_param[i+11],
+                        phy_param[i+12], phy_param[i+13], phy_param[i+14], phy_param[i+15]);
+                }
+                /* [S31-LPCLK probe - NOT for commit] the BT scheduler paces
+                 * off the LP main timer; a frozen timer hangs ble.Init's
+                 * EvSync wait and silences every scheduled TX slot. */
+                {
+                    volatile uint32_t *rt = (volatile uint32_t *)0x20800000u;
+                    rt[0x10u / 4u] = 1u << 27; /* main_timer_update */
+                    unsigned l0 = rt[0x14u / 4u], h0 = rt[0x18u / 4u];
+                    ets_delay_us(600000u);
+                    rt[0x10u / 4u] = 1u << 27;
+                    unsigned l1 = rt[0x14u / 4u], h1 = rt[0x18u / 4u];
+                    ets_printf("[LPCLK] t0=%08x%08x t1=%08x%08x %s\n",
+                        h0, l0, h1, l1,
+                        (l1 != l0 || h1 != h0) ? "ADVANCES" : "FROZEN");
+                }
+                /* [S31-SYSCLK probe - NOT for commit] the SYSTIMER (XTAL/2.5
+                 * = 16 MHz nominal) paces ble.Init's event waits via the
+                 * runtime clock. Measure the actual rate against the
+                 * CPU-referenced ets_delay_us second. */
+                {
+                    volatile uint32_t *clkrst = (volatile uint32_t *)0x20587120u;
+                    volatile uint32_t *conf = (volatile uint32_t *)0x20399000u;
+                    volatile uint32_t *op = (volatile uint32_t *)0x20399004u;
+                    volatile uint32_t *lo = (volatile uint32_t *)0x20399044u;
+                    uint32_t v = *clkrst;
+                    v &= ~(1u << 3);
+                    v |= (1u << 0) | (1u << 4);
+                    *clkrst = v;
+                    *conf |= (1u << 30) | (1u << 31);
+                    *op = 1u << 30;
+                    for (unsigned g = 0; g < 4096u && !((*op >> 29) & 1u); g++) {
+                    }
+                    unsigned s0 = *lo;
+                    ets_delay_us(1000000u);
+                    *op = 1u << 30;
+                    for (unsigned g = 0; g < 4096u && !((*op >> 29) & 1u); g++) {
+                    }
+                    unsigned s1 = *lo;
+                    ets_printf("[SYSCLK] 1s=%u ticks (16M nominal, delta=%d)\n",
+                        s1 - s0, (int)(s1 - s0) - 16000000);
+                }
+            }
             extern void phy_version_print(void);
             phy_version_print();
         }

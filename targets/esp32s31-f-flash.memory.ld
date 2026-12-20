@@ -57,7 +57,7 @@ MEMORY
    * grew ~16 MB - no BT session gets near it. NOLOAD: crt0 zeroes only
    * the SRAM .bss, so .psram_bss data must initialize itself explicitly
    * (the a2dpsrc PCM ring resets its state at Enable). */
-  psram_seg (RWX) : org = 0x50FF8000, len = 0x8000
+  psram_seg (RWX) : org = 0x50FF0000, len = 0x10000
 }
 
 /* Out-of-SRAM static storage for drivers that buffer in external memory.

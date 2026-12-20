@@ -73,11 +73,7 @@ sed -e 's/^\( *case HCI_CMD_SP_OCF_READ_RSSI:\)$/\1 ;/' \
     "$BT/porting_btdm/transport/src/hci_cmd_proc.c" > "$WORK/patched/hci_cmd_proc.c" 2>/dev/null || true
 
 # Patch fixed_queue.c for cross-hart list mutation safety (see the patch
-# script's docstring): the enqueue/dequeue list runs on both harts and the
-# recursive-mutex mirror cannot guarantee the critical section from CPU1,
-# so the mutation moves onto a hardware amoswap spinlock with the dequeue
-# credit issued under the same lock. Requires _zaamo on the blob march
-# (the S31 core implements the A extension). Idempotent.
+# script's docstring): idempotent, skipped when already applied.
 python3 "$DIR/patch_fixed_queue_xlock.py" "$BT/common/osi/fixed_queue.c"
 
 # Patch btc_spp.c: drain rx queue before freeing slot on CB-mode close (BTA_JV_RFCOMM_CLOSE_EVT)
@@ -116,6 +112,25 @@ if needle not in src:
     sys.exit(0)
 open(sys.argv[2], "w").write(src.replace(needle, patch, 1))
 PY
+
+# Patch btc_a2dp_sink.c: move the sink's static control block into the
+# .psram_bss NOLOAD section. In a source-role firmware the sink object is
+# pulled only through the shared AV dispatch tables and none of its paths
+# run, so the block is dead data; parking it in external memory hands
+# 9.7 KB of SRAM back (see targets/esp32s31-f-flash.memory.ld for the
+# section's placement and its NOLOAD contract). Idempotent.
+python3 - "$BD/btc/profile/std/a2dp/btc_a2dp_sink.c" "$WORK/patched/btc_a2dp_sink.c" <<'PYSINK'
+import sys
+src = open(sys.argv[1]).read()
+needle = "static a2dp_sink_local_param_t a2dp_sink_local_param;"
+patch = ("static a2dp_sink_local_param_t a2dp_sink_local_param\n"
+         "    __attribute__((section(\".psram_bss.a2dp_sink_param\")));")
+if patch.split("\n")[1] in src:
+    open(sys.argv[2], "w").write(src)  # already applied
+else:
+    assert needle in src, "btc_a2dp_sink static param anchor not found"
+    open(sys.argv[2], "w").write(src.replace(needle, patch, 1))
+PYSINK
 
 # Patch btdm_log.c: dump the orca EMS pool table + tlsf heap map from the
 # compressed-assert handler. The controller firmware dies with a compressed
@@ -209,8 +224,13 @@ INNERPY
 
 # Stage ble.c with the cmac include the v6.1.1 ble.c omits (the IDF build
 # gets it transitively; our include set does not)
-if [ -f "$BT/porting_btdm/controller/ble/src/ble.c" ] && ! grep -q "cmac_mode.h" "$BT/porting_btdm/controller/ble/src/ble.c"; then
-    sed 's|#include "tinycrypt/aes.h"|#include "tinycrypt/aes.h"\n#include "tinycrypt/cmac_mode.h"\n#include "tinycrypt/ecc.h"\n#include "esp_heap_caps.h"|' \
+# Always stage: the shared IDF tree may carry a half-patch (cmac yes, ecc
+# no) - the include set here is idempotent under include guards.
+# Stage ble.c with the uECC/heap_caps declarations force-included at the top
+# (v6.1.1 guards its tinycrypt includes behind CONFIG_BT_NIMBLE_ENABLED which
+# the classic bake compiles out; both trees tolerate the extra includes).
+if [ -f "$BT/porting_btdm/controller/ble/src/ble.c" ]; then
+    sed 's|#include <stdio.h>|#include <stdio.h>\n#include "tinycrypt/ecc.h"\n#include "tinycrypt/ecc_dh.h"\n#include "tinycrypt/cmac_mode.h"\n#include "esp_heap_caps.h"\n#include "esp_heap_caps_init.h"|' \
         "$BT/porting_btdm/controller/ble/src/ble.c" > "$WORK/patched/ble.c"
 fi
 
@@ -218,8 +238,8 @@ fi
 RSP="$WORK/cflags.rsp"
 {
     printf -- '--target=riscv32-esp-elf\n'
-    printf -- '-march=rv32imc_zicsr_zaamo\n'
-    printf -- '-mabi=ilp32\n'
+    printf -- '-march=rv32imfc_zicsr_zaamo\n'
+    printf -- '-mabi=ilp32f\n'
     printf -- '-Os\n'
     printf -- '-ffunction-sections\n'
     printf -- '-fdata-sections\n'
@@ -264,7 +284,9 @@ RSP="$WORK/cflags.rsp"
         stack/hid/include stack/l2cap/include stack/sdp/include stack/smp/include \
         stack/avct/include stack/avrc/include stack/avdt/include stack/a2dp/include \
         stack/rfcomm/include stack/obex/include stack/goep/include stack/bnep/include \
-        stack/pan/include stack/include common/include config/include; do
+        stack/pan/include stack/include common/include config/include \
+        external/sbc/decoder/include external/sbc/encoder/include \
+        external/sbc/plc/include; do
         printf -- '-I%s\n' "$BD/$d"
     done
     # ESP32-S31 chip/HAL/system headers straight from IDF v6.1.1
@@ -325,14 +347,13 @@ RSP="$WORK/cflags.rsp"
 
 # Collect full source list (modem_clock* and btbb_init are replaced by baremetal bt_clock.c / bt_stack.c)
 SRCS=("$WORK/patched/llgo_bluedroid_cfg_hash.c"
-      "$C/heap/tlsf/tlsf.c"
       "$C/esp_hal_security/ecc_hal.c")
 
 while IFS= read -r line; do
     case "$line" in
         ''|\#*) continue ;;
         porting_btdm/controller/ble/src/ble)
-            if [ -f "$WORK/patched/ble.c" ]; then SRCS+=("$WORK/patched/ble.c"); else SRCS+=("$BT/$line.c"); fi ;;
+            SRCS+=("$WORK/patched/ble.c") ;;
         porting_btdm/transport/src/hci_cmd_proc)
             [ -f "$WORK/patched/hci_cmd_proc.c" ] && SRCS+=("$WORK/patched/hci_cmd_proc.c")
             [ -f "$BT/porting_btdm/transport/src/hci_cmd_proc.c" ] && SRCS+=("$BT/porting_btdm/transport/src/hci_cmd_proc.c") ;;
@@ -340,8 +361,10 @@ while IFS= read -r line; do
             SRCS+=("$WORK/patched/btdm_log.c") ;;
         host/bluedroid/btc/profile/std/spp/btc_spp)
             SRCS+=("$WORK/patched/btc_spp.c") ;;
+        host/bluedroid/btc/profile/std/a2dp/btc_a2dp_sink)
+            SRCS+=("$WORK/patched/btc_a2dp_sink.c") ;;
         *)
-            SRCS+=("$BT/$line.c") ;;
+            [ -f "$BT/$line.c" ] && SRCS+=("$BT/$line.c") ;;
     esac
 done < "$DIR/bluedroid-srcs.txt"
 
@@ -350,7 +373,7 @@ NPROC="$(sysctl -n hw.ncpu 2>/dev/null || nproc 2>/dev/null || echo 4)"
 
 # Parallel compile (fail immediately on any error)
 export CC RSP WORK OBJCOPY
-printf '%s\n' "${SRCS[@]}" | nl -ba | xargs -P "$NPROC" -n 2 bash -c '
+printf '%s\n' "${SRCS[@]}" | awk '{print NR; print $0}' | xargs -P "$NPROC" -n 2 bash -c '
     set -euo pipefail
     idx="$1"; src="$2"
     base="$(basename "$src" .c)"

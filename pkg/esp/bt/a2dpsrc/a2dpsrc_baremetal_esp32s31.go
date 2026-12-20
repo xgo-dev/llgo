@@ -55,6 +55,9 @@ func stats(requested, delivered, silence, pushDrop *uint32) int32
 //go:linkname volumeSet C.llgo_a2dpsrc_volume_set
 func volumeSet(volume int32) int32
 
+//go:linkname arenaStats C.llgo_a2dpsrc_arena_stats
+func arenaStats(used, total *uint32) int32
+
 //go:linkname nowMs C.llgo_bt_now_ms
 func nowMs() int32
 

@@ -489,6 +489,17 @@ int32_t llgo_a2dpsrc_stats(uint32_t *requested, uint32_t *delivered,
     return ESP_OK;
 }
 
+/* Live OSAL arena usage, for the run telemetry: the profile's media-task
+ * and AVDTP allocations land in the blob arena, and the session's peak is
+ * the evidence the SRAM sizing decisions ride on. Reads the OSAL's own
+ * counter (single-writer, arena side). */
+extern void llgo_osal_arena_stats(uint32_t *used, uint32_t *total);
+int32_t llgo_a2dpsrc_arena_stats(uint32_t *used, uint32_t *total)
+{
+    llgo_osal_arena_stats(used, total);
+    return ESP_OK;
+}
+
 /* Absolute volume to the connected sink's AVRCP controller. Fire and
  * forget: the peer's answer arrives as kind 21. Reports INVALID_STATE
  * while no A2DP connection is up (the AVRCP channel rides it). */

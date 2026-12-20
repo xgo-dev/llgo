@@ -446,6 +446,18 @@ func Stats() (requested, delivered, silence, pushDrop uint32) {
 	return requested, delivered, silence, pushDrop
 }
 
+// ---- arena telemetry ----
+
+// ArenaStats reports the blob arena's live usage: the profile's media-task
+// and AVDTP allocations land in the OSAL's static arena, and the session's
+// usage level is the evidence the SRAM sizing decisions ride on. Intended
+// for run telemetry (the demo prints it alongside Stats), not for control.
+func ArenaStats() (used, total uint32) {
+	initSentinels()
+	arenaStats(&used, &total)
+	return used, total
+}
+
 // ---- volume ----
 
 // SetVolume pushes an absolute volume (0..127) to the connected sink's
