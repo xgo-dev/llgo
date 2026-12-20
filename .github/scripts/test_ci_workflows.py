@@ -60,6 +60,45 @@ def matrix_size(job):
 
 
 class WorkflowContractTests(unittest.TestCase):
+    def test_benchmark_base_uses_its_own_dependency_actions(self):
+        script = WORKFLOWS.parent / "scripts/prepare_benchmark_base.py"
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            base = root / ".benchmark/base-source"
+            action = base / ".github/actions/setup-deps/action.yml"
+            action.parent.mkdir(parents=True)
+            action.write_text("uses: ./.github/actions/nested\nrun: bash .github/scripts/setup.sh\n"
+                              'script: .github\\windows\\setup.ps1\n'
+                              'temp: $env:RUNNER_TEMP\n')
+            module = base / "go.mod"
+            module.write_text("module example.test/base\n")
+            environment = root / "github-env"
+            result = subprocess.run([sys.executable, str(script), ".benchmark/base-source"],
+                                    cwd=root, capture_output=True, text=True,
+                                    env={**os.environ, "GITHUB_ENV": str(environment),
+                                         "RUNNER_TEMP": str(root / "temp")})
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(action.read_text(),
+                             "uses: ./.benchmark/base-source/.github/actions/nested\n"
+                             "run: bash .benchmark/base-source/.github/scripts/setup.sh\n"
+                             'script: .benchmark/base-source/.github\\windows\\setup.ps1\n'
+                             'temp: $env:LLGO_BENCHMARK_BASE_TEMP\n')
+            self.assertEqual(module.read_text(), "module example.test/base\n")
+            temporary = root / "temp/llgo-benchmark-base"
+            self.assertTrue(temporary.is_dir())
+            self.assertEqual(environment.read_text(), f"LLGO_BENCHMARK_BASE_TEMP={temporary}\n")
+        jobs = load("benchmark.yml")["jobs"]
+        for name in ("benchmark", "wasm-benchmark"):
+            job = jobs[name]
+            self.assertNotIn("GOFLAGS", job["env"])
+            steps = job["steps"]
+            names = [step.get("name") for step in steps]
+            self.assertLess(names.index("Install base dependencies"), names.index("Measure pull request base"))
+            self.assertLess(names.index("Measure pull request base"), names.index("Install dependencies"))
+            self.assertLess(names.index("Install dependencies"), names.index("Measure current revision"))
+            head = steps[names.index("Install dependencies")]
+            self.assertEqual(head["with"]["llvm-version"], "23")
+
     def test_macos_codecov_preserves_later_demo_environment(self):
         steps = load('llgo.yml')['jobs']['llgo']['steps']
         demo = next(i for i, step in enumerate(steps) if step.get('name') == 'Test demos')
@@ -82,22 +121,34 @@ class WorkflowContractTests(unittest.TestCase):
         toolchain = config['archives'][0]['files'][-1]
         self.assertEqual(toolchain['src'], '.release-toolchains/{{.Os}}/{{.Arch}}')
         self.assertEqual(toolchain['dst'], 'crosscompile/clang')
-        package = config['nfpms'][0]
-        self.assertEqual(package['ids'], ['llgo-linux-amd64-system', 'llgo-linux-arm64-system'])
-        self.assertFalse(set(package['ids']) & set(config['archives'][0]['ids']))
+        packages = {p['id']: p for p in config['nfpms']}
+        self.assertEqual(set(packages), set(config['dockers_v2'][0]['ids']))
+        for arch in ('amd64', 'arm64'):
+            package = packages[f'llgo-{arch}']
+            self.assertEqual(package['ids'], [f'llgo-linux-{arch}-system'])
+            self.assertFalse(set(package['ids']) & set(config['archives'][0]['ids']))
+        package = packages['llgo-amd64']
+        self.assertEqual(package['contents'], packages['llgo-arm64']['contents'])
         embedded = next(item for item in package['contents'] if item['dst'] == '/usr/lib/llgo/crosscompile')
         self.assertEqual(embedded['src'], '.release-toolchains/payloads/linux/{{.Arch}}/')
         self.assertEqual(embedded['type'], 'tree')
         license_file = 'LICENSES/XGo-LLVM-Apache-2.0-WITH-LLVM-exception.txt'
         license = next(item for item in package['contents'] if item['dst'] == '/usr/lib/llgo/' + license_file)
         self.assertEqual(license['src'], license_file)
-        for dependency in ('libllvm22 (>= 1:22.1)', 'llvm-22', 'clang-22', 'lld-22'):
+        for dependency in ('libllvm23 (>= 1:23.1)', 'llvm-23', 'clang-23', 'libclang-rt-23-dev', 'lld-23'):
             self.assertIn(dependency, package['overrides']['deb']['dependencies'])
-        for dependency in ('llvm-libs >= 22.1', 'llvm < 23', 'clang < 23', 'lld < 23'):
+        for dependency in ('llvm-libs >= 23.1', 'llvm < 24', 'clang < 24',
+                           'compiler-rt >= 23.1', 'compiler-rt < 24', 'lld < 24'):
             self.assertIn(dependency, package['overrides']['rpm']['dependencies'])
+        for fmt, profile_deps in (('deb', {'libclang-rt-23-dev'}),
+                                  ('rpm', {'compiler-rt >= 23.1', 'compiler-rt < 24'})):
+            amd64 = set(package['overrides'][fmt]['dependencies'])
+            arm64 = set(packages['llgo-arm64']['overrides'][fmt]['dependencies'])
+            self.assertEqual(amd64 - arm64, profile_deps)
+            self.assertTrue(arm64 <= amd64)
         for build in config['builds']:
             if build['id'].startswith('llgo-linux-'):
-                self.assertIn('-X github.com/xgo-dev/llgo/xtool/env/llvm.ldLLVMConfigBin=/usr/bin/llvm-config-22', build['ldflags'])
+                self.assertIn('-X github.com/xgo-dev/llgo/xtool/env/llvm.ldLLVMConfigBin=/usr/bin/llvm-config-23', build['ldflags'])
         job = load('release-build.yml')['jobs']['test-artifacts']
         smoke = next(step for step in job['steps'] if step.get('name') == 'Test Hello World')
         self.assertEqual(smoke['env']['LLGO_BUILD_CACHE'], '0')
@@ -202,6 +253,14 @@ class WorkflowContractTests(unittest.TestCase):
                      if step.get("name") == "GDB values, registry and complete worker unwind (Linux)")
         self.assertIn("go test ./cmd/internal/gdb", linux["run"])
         self.assertNotIn("-run", linux["run"])
+
+    def test_windows_mingw_386_keeps_extended_qualification_timeout(self):
+        job = load("llgo.yml")["jobs"]["llgo"]
+        self.assertEqual(job["timeout-minutes"], "${{ matrix.job_timeout || 60 }}")
+        entries = job["strategy"]["matrix"]["include"]
+        mingw_386 = next(entry for entry in entries
+                         if entry.get("windows_abi") == "mingw" and entry.get("windows_arch") == "386")
+        self.assertEqual(mingw_386["job_timeout"], "90")
 
     def test_intel_macos_runs_both_native_debuggers(self):
         job = load("llgo.yml")["jobs"]["native-debuggers-intel"]
@@ -439,6 +498,19 @@ sys.exit(subprocess.call(command + ['./internal/build']))
         self.assertEqual(steps["Set up Chrome for browser acceptance"]["if"],
                          "matrix.suite == 'runtime' || matrix.suite == 'workers' || matrix.suite == 'optimization'")
 
+    def test_go_js_wasm_runner_filters_large_host_environment(self):
+        runner = WORKFLOWS.parents[1] / "dev/run_go_js_wasm.sh"
+        settings = {"PATH": os.environ["PATH"], "TMPDIR": "/tmp/guest files", "GOMAXPROCS": "1"}
+        env = {**settings, "CI_METADATA": "x" * 16384}
+        result = subprocess.run(
+            [runner, sys.executable, "-c", "import json, os; print(json.dumps(dict(os.environ)))"],
+            env=env, check=True, capture_output=True, text=True,
+        )
+        guest = json.loads(result.stdout)
+        self.assertNotIn("CI_METADATA", guest)
+        for key, value in settings.items():
+            self.assertEqual(guest[key], value)
+
     def test_benchmark_runtime_manifest_keeps_versions_and_full_demo_dependencies(self):
         root = WORKFLOWS.parents[1]
         full = json.loads((root / ".github/windows/vcpkg/vcpkg.json").read_text())
@@ -611,15 +683,15 @@ sys.exit(subprocess.call(command + ['./internal/build']))
         self.assertNotIn("build-windows-x86-toolchains", jobs)
         self.assertFalse((WORKFLOWS.parent / "windows/build-x86-toolchains.sh").exists())
         pins = json.loads((WORKFLOWS.parents[1] / "internal/crosscompile/espressif.json").read_text())
-        self.assertRegex(pins["release"], r"^22\.1\.4_\d{8}$")
+        self.assertRegex(pins["release"], r"^23\.1\.6_\d{8}(?:\.\d+)?$")
         self.assertRegex(pins["producer_commit"], r"^[0-9a-f]{40}$")
-        self.assertRegex(pins["sdk"]["release"], r"^22\.1\.4_\d{8}$")
+        self.assertRegex(pins["sdk"]["release"], r"^23\.1\.6_\d{8}(?:\.\d+)?$")
         self.assertRegex(pins["sdk"]["producer_commit"], r"^[0-9a-f]{40}$")
-        self.assertEqual(pins["sdk"]["version"], "22.1.8")
-        self.assertEqual(pins["sdk"]["asset"], "llvm-sdk-22.1.8-i686-w64-mingw32.tar.xz")
+        self.assertEqual(pins["sdk"]["version"], "23.1.6")
+        self.assertEqual(pins["sdk"]["asset"], "llvm-sdk-23.1.6-i686-w64-mingw32.tar.xz")
         self.assertRegex(pins["sdk"]["sha256"], r"^[0-9a-f]{64}$")
         self.assertEqual(pins['sdk']['repository'], 'xgo-dev/espressif-llvm-project-prebuilt')
-        self.assertEqual(pins['llvm_version'], '22.1.4')
+        self.assertEqual(pins['llvm_version'], '23.1.6')
         self.assertEqual(set(pins["payloads"]), {
             'i686-w64-mingw32', 'x86_64-w64-mingw32', 'aarch64-w64-mingw32',
             'x86_64-apple-darwin', 'aarch64-apple-darwin', 'x86_64-linux-gnu', 'aarch64-linux-gnu'})

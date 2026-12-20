@@ -22,10 +22,20 @@ func x86ABIFor(mod llvm.Module) x86ABI {
 	return x86SysV
 }
 
+func checkedQuery(fn llvm.Value) string {
+	return checkedQueryFor(fn, func(t llvm.Type) bool { return x86ABIFor(fn.GlobalParent()).queryReceiver(t) })
+}
+
 func (abi x86ABI) queryReceiver(param llvm.Type) bool {
 	// An empty Go receiver can survive as {} or be lowered to i32 on Win64.
-	return (param.TypeKind() == llvm.StructTypeKind && param.StructElementTypesCount() == 0) ||
+	return emptyReceiver(param) ||
 		(abi == x86Win64 && param.TypeKind() == llvm.IntegerTypeKind && param.IntTypeWidth() == 32)
+}
+
+// The ordinary Win64 Go ABI can pass an XMM value by pointer to a caller
+// copy. A direct replacement reads that existing value at the original call.
+func (abi x86ABI) matchesVectorArg(physical, vector llvm.Type, data llvm.TargetData) bool {
+	return physical == vector || abi == x86Win64 && physical.TypeKind() == llvm.PointerTypeKind && data.TypeSizeInBits(vector) == 128
 }
 
 // SetX86VectorCallConvention gives a compiler-generated vector instruction

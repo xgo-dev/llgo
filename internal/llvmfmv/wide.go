@@ -10,12 +10,13 @@ import (
 // definitions and calls, including calls through a Go function value. Ordinary
 // aggregate ABI lowering has already handled stack and indirect arguments.
 type wideABI struct {
-	mod      llvm.Module
-	widths   map[llvm.Type]int
-	outlines map[outlineKey]llvm.Value
-	adapters map[adapterKey]llvm.Value
-	data     llvm.TargetData
-	abi      x86ABI
+	mod            llvm.Module
+	widths         map[llvm.Type]int
+	outlines       map[outlineKey]llvm.Value
+	adapters       map[adapterKey]llvm.Value
+	guardedMethods map[llvm.Value]x86GuardedMethod
+	data           llvm.TargetData
+	abi            x86ABI
 }
 
 func (a *wideABI) signature(ft llvm.Type) int {

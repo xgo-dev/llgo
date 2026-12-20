@@ -27,7 +27,7 @@ func TestDebugRuntimeContainerFieldContract(t *testing.T) {
 			"Chan":      {"sendq": "chanWaitq", "recvq": "chanWaitq"},
 			"chanWaitq": {"first": "*chanWaiter", "last": "*chanWaiter"},
 			"chanWaiter": {
-				"prev": "*chanWaiter", "next": "*chanWaiter", "all": "*chanWaiter",
+				"prev": "*chanWaiter", "next": "*chanWaiter",
 				"ch": "*Chan", "elem": "unsafe.Pointer",
 			},
 		}},
@@ -616,7 +616,6 @@ func newDebugRuntimePackage() *types.Package {
 	waiter.SetUnderlying(types.NewStruct([]*types.Var{
 		types.NewField(token.NoPos, pkg, "prev", waiterPtr, false),
 		types.NewField(token.NoPos, pkg, "next", waiterPtr, false),
-		types.NewField(token.NoPos, pkg, "all", waiterPtr, false),
 		types.NewField(token.NoPos, pkg, "ch", types.NewPointer(channel), false),
 		types.NewField(token.NoPos, pkg, "elem", unsafePointer, false),
 	}, nil))

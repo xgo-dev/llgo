@@ -121,15 +121,17 @@ func spliceCallers(cur []uintptr) []uintptr {
 	// resume site.
 	// Both chains can now be thousands of frames deep. Index distinct
 	// functions once instead of re-symbolizing the snapshot for every live
-	// frame; recursive activations need only one map entry.
-	entries := make(map[uintptr]bool)
+	// frame, without introducing a Go map dependency into map-free binaries.
+	var smallEntries [64]uintptr
+	entries := smallEntries[:0]
 	for _, pc := range snap {
 		if entry := frameSymbol(pc - 1).entry; entry != 0 {
-			entries[entry] = true
+			entries = append(entries, entry)
 		}
 	}
+	sortUintptrs(entries)
 	for i, pc := range cur {
-		if entries[frameSymbol(pc-1).entry] {
+		if containsSortedUintptr(entries, frameSymbol(pc-1).entry) {
 			out := make([]uintptr, 0, i+len(snap))
 			out = append(out, cur[:i]...)
 			out = append(out, snap...)
@@ -137,6 +139,53 @@ func spliceCallers(cur []uintptr) []uintptr {
 		}
 	}
 	return cur
+}
+
+func sortUintptrs(s []uintptr) {
+	n := len(s)
+	if n < 2 {
+		return
+	}
+	for i := n/2 - 1; i >= 0; i-- {
+		siftDownUintptr(s, i, n)
+	}
+	for i := n - 1; i > 0; i-- {
+		s[0], s[i] = s[i], s[0]
+		siftDownUintptr(s, 0, i)
+	}
+}
+
+func siftDownUintptr(s []uintptr, root, end int) {
+	for {
+		child := root*2 + 1
+		if child >= end {
+			return
+		}
+		if child+1 < end && s[child] < s[child+1] {
+			child++
+		}
+		if s[root] >= s[child] {
+			return
+		}
+		s[root], s[child] = s[child], s[root]
+		root = child
+	}
+}
+
+func containsSortedUintptr(s []uintptr, target uintptr) bool {
+	if target == 0 || len(s) == 0 {
+		return false
+	}
+	lo, hi := 0, len(s)
+	for lo < hi {
+		mid := int(uint(lo+hi) >> 1)
+		if s[mid] < target {
+			lo = mid + 1
+		} else {
+			hi = mid
+		}
+	}
+	return lo < len(s) && s[lo] == target
 }
 
 // callersWithPanicSplice is Callers with panic-frame splicing. With no

@@ -13,7 +13,7 @@ func init() {
 	llgoPrepareCPU()
 	widths := llgoInitializeCPU(llgoCPUEnvironment())
 	// Publish once, after the official detector has applied GODEBUG. Bit zero
-	// distinguishes initialization from an initialized CPU with AVX2 disabled.
+	// distinguishes initialization from an initialized CPU with no features set.
 	// Keep this layout in sync with internal/llvmfmv's feature bits.
 	features := widths | 1
 	if X86.HasAVX2 {

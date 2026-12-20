@@ -37,63 +37,43 @@ func main() {
 	// CHECK-NEXT: [[FIRST_ENTRY:%[0-9]+]] = icmp eq i32 [[SETJMP_RESULT]], 0
 	// CHECK-NEXT: br i1 [[FIRST_ENTRY]], label %{{.*}}, label %{{.*}}
 
-	// CHECK: [[OUTER_RESUME]]:
-	// CHECK-NEXT: store ptr blockaddress(@main.main, %[[DEFER2_BLOCK:[A-Za-z0-9_]+]]), ptr [[DEFER_RESUME_FIELD]]
 	// CHECK: call void @"{{.*}}.Rethrow"(ptr [[OUTER_DEFER]])
 
-	// Plain println defers are registered as linked nodes.  Their state and
-	// payload identify A as the outer defer and B as the inner one.
-	// CHECK: getelementptr inbounds nuw { ptr, i64, %"{{.*}}String" }, ptr [[DEFER_A_NODE:%[0-9]+]], i32 0, i32 0
-	// CHECK: [[DEFER_A_STATE:%[0-9]+]] = getelementptr inbounds nuw { ptr, i64, %"{{.*}}.String" }, ptr [[DEFER_A_NODE]], i32 0, i32 1
-	// CHECK-NEXT: store i64 0, ptr [[DEFER_A_STATE]]
-	// CHECK-NEXT: [[DEFER_A_ARG:%[0-9]+]] = getelementptr inbounds nuw { ptr, i64, %"{{.*}}.String" }, ptr [[DEFER_A_NODE]], i32 0, i32 2
-	// CHECK-NEXT: store %"{{.*}}.String" { ptr [[DEFER_A]], i64 1 }, ptr [[DEFER_A_ARG]]
-	// CHECK-NEXT: store ptr [[DEFER_A_NODE]], ptr [[DEFER_HEAD_FIELD]]
-	// CHECK: getelementptr inbounds nuw { ptr, i64, %"{{.*}}String" }, ptr [[DEFER_B_NODE:%[0-9]+]], i32 0, i32 0
-	// CHECK: [[DEFER_B_STATE:%[0-9]+]] = getelementptr inbounds nuw { ptr, i64, %"{{.*}}.String" }, ptr [[DEFER_B_NODE]], i32 0, i32 1
-	// CHECK-NEXT: store i64 3, ptr [[DEFER_B_STATE]]
-	// CHECK-NEXT: [[DEFER_B_ARG:%[0-9]+]] = getelementptr inbounds nuw { ptr, i64, %"{{.*}}.String" }, ptr [[DEFER_B_NODE]], i32 0, i32 2
-	// CHECK-NEXT: store %"{{.*}}.String" { ptr [[DEFER_B]], i64 1 }, ptr [[DEFER_B_ARG]]
-	// CHECK-NEXT: store ptr [[DEFER_B_NODE]], ptr [[DEFER_HEAD_FIELD]]
+	// Plain println defers store their payloads in direct per-site stack slots.
+	// Subsequent defers in the same block also set deferBits so an intervening
+	// panic cannot invoke an unreached defer.
+	// CHECK: getelementptr inbounds nuw { %"{{.*}}String" }, ptr [[DEFER_A_SLOT:%[0-9]+]], i32 0, i32 0
+	// CHECK-NEXT: store volatile %"{{.*}}.String" { ptr [[DEFER_A]], i64 1 }, ptr %{{[0-9]+}}
+	// CHECK: getelementptr inbounds nuw { %"{{.*}}String" }, ptr [[DEFER_B_SLOT:%[0-9]+]], i32 0, i32 0
+	// CHECK-NEXT: store volatile %"{{.*}}.String" { ptr [[DEFER_B]], i64 1 }, ptr %{{[0-9]+}}
 	// CHECK: call void @"{{.*}}.Panic"(%"{{.*}}.eface" { ptr @_llgo_string, ptr @"_llgo_ifacebox${{.*}}" })
 
-	// The state machine invokes defer 2 first, then enters a recover frame for
-	// defer 1.  Capturing block labels keeps the relation without pinning their
-	// generated numbers.
+	// The state machine runs B (innermost), then defer 2, then enters a recover
+	// frame for defer 1, then runs A (outermost) and restores the previous frame.
 	// CHECK: [[LANDING_BLOCK:[A-Za-z0-9_]+]]:
 	// CHECK-NEXT: store ptr blockaddress(@main.main, %[[RETHROW_BLOCK:[A-Za-z0-9_]+]]), ptr [[DEFER_RETHROW_FIELD]]
-	// CHECK: indirectbr ptr %{{[0-9]+}}, [{{.*}}label %[[DEFER2_BLOCK]]{{.*}}]
+	// CHECK: indirectbr ptr %{{[0-9]+}}, [{{.*}}label %[[OUTER_RESUME]]{{.*}}]
+	// CHECK: [[OUTER_RESUME]]:
+	// CHECK-NEXT: store ptr blockaddress(@main.main, %[[DEFER2_BLOCK:[A-Za-z0-9_]+]]), ptr [[DEFER_RESUME_FIELD]]
 	// CHECK: [[AFTER_RECOVER:[A-Za-z0-9_]+]]:
 	// CHECK-NEXT: store ptr blockaddress(@main.main, %[[RETHROW_BLOCK]]), ptr [[DEFER_RESUME_FIELD]]
-	// CHECK: [[RECOVER_BLOCK:[A-Za-z0-9_]+]]:
-	// CHECK-NEXT: store ptr blockaddress(@main.main, %[[AFTER_RECOVER]]), ptr [[DEFER_RESUME_FIELD]]
-	// CHECK: [[RECOVER_STATE:%[0-9]+]] = call %"{{.*}}.recoverState" @"{{.*}}.StartRecoverFrame"(ptr @"main.main$1")
-	// CHECK-NEXT: call void @"main.main$1"()
-	// CHECK-NEXT: call void @"{{.*}}.EndRecoverFrame"(%"{{.*}}.recoverState" [[RECOVER_STATE]])
-	// CHECK: [[DEFER2_BLOCK]]:
-	// CHECK-NEXT: store ptr blockaddress(@main.main, %[[RECOVER_BLOCK]]), ptr [[DEFER_RESUME_FIELD]]
-	// CHECK: call void @"main.main$2"()
-	// CHECK-NEXT: br label %[[RECOVER_BLOCK]]
-
-	// Both linked println nodes are popped and printed through the
-	// values read from the same defer-head field.
-	// CHECK: [[POP1:%[0-9]+]] = load ptr, ptr [[DEFER_HEAD_FIELD]]
-	// CHECK-NEXT: [[POP1_RECORD:%[0-9]+]] = load { ptr, i64, %"{{.*}}.String" }, ptr [[POP1]]
-	// CHECK-NEXT: [[POP1_PREV:%[0-9]+]] = extractvalue { ptr, i64, %"{{.*}}.String" } [[POP1_RECORD]], 0
-	// CHECK-NEXT: store ptr [[POP1_PREV]], ptr [[DEFER_HEAD_FIELD]]
-	// CHECK-NEXT: [[POP1_TEXT:%[0-9]+]] = extractvalue { ptr, i64, %"{{.*}}.String" } [[POP1_RECORD]], 2
+	// CHECK: [[POP_A_TEXT:%[0-9]+]] = load volatile %"{{.*}}.String", ptr %{{[0-9]+}}
 	// CHECK-NOT: FreeDeferNode
-	// CHECK-NEXT: call void @"{{.*}}.PrintString"(%"{{.*}}.String" [[POP1_TEXT]])
-	// CHECK: [[POP2:%[0-9]+]] = load ptr, ptr [[DEFER_HEAD_FIELD]]
-	// CHECK-NEXT: [[POP2_RECORD:%[0-9]+]] = load { ptr, i64, %"{{.*}}.String" }, ptr [[POP2]]
-	// CHECK-NEXT: [[POP2_PREV:%[0-9]+]] = extractvalue { ptr, i64, %"{{.*}}.String" } [[POP2_RECORD]], 0
-	// CHECK-NEXT: store ptr [[POP2_PREV]], ptr [[DEFER_HEAD_FIELD]]
-	// CHECK-NEXT: [[POP2_TEXT:%[0-9]+]] = extractvalue { ptr, i64, %"{{.*}}.String" } [[POP2_RECORD]], 2
-	// CHECK-NOT: FreeDeferNode
-	// CHECK-NEXT: call void @"{{.*}}.PrintString"(%"{{.*}}.String" [[POP2_TEXT]])
+	// CHECK-NEXT: call void @"{{.*}}.PrintString"(%"{{.*}}.String" [[POP_A_TEXT]])
 	// CHECK: [[DEFER_FRAME_VALUE:%[0-9]+]] = load %"{{.*}}.Defer", ptr [[DEFER_FRAME]]
 	// CHECK-NEXT: [[PREVIOUS_DEFER:%[0-9]+]] = extractvalue %"{{.*}}.Defer" [[DEFER_FRAME_VALUE]], 2
 	// CHECK-NEXT: store ptr [[PREVIOUS_DEFER]], ptr [[DEFER_SLOT]]
+	// CHECK: [[RECOVER_BLOCK:[A-Za-z0-9_]+]]:
+	// CHECK-NEXT: store ptr blockaddress(@main.main, %[[AFTER_RECOVER]]), ptr [[DEFER_RESUME_FIELD]]
+	// CHECK: [[DEFER2_BLOCK]]:
+	// CHECK-NEXT: store ptr blockaddress(@main.main, %[[RECOVER_BLOCK]]), ptr [[DEFER_RESUME_FIELD]]
+	// CHECK: [[POP_B_TEXT:%[0-9]+]] = load volatile %"{{.*}}.String", ptr %{{[0-9]+}}
+	// CHECK-NOT: FreeDeferNode
+	// CHECK-NEXT: call void @"{{.*}}.PrintString"(%"{{.*}}.String" [[POP_B_TEXT]])
+	// CHECK: call void @"main.main$2"()
+	// CHECK: [[RECOVER_STATE:%[0-9]+]] = call %"{{.*}}.recoverState" @"{{.*}}.StartRecoverFrame"(ptr @"main.main$1")
+	// CHECK-NEXT: call void @"main.main$1"()
+	// CHECK-NEXT: call void @"{{.*}}.EndRecoverFrame"(%"{{.*}}.recoverState" [[RECOVER_STATE]])
 	defer println("A")
 	defer func() {
 		if e := recover(); e != nil {

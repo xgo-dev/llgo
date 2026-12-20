@@ -37,6 +37,7 @@ import (
 	"github.com/xgo-dev/llgo/internal/goembed"
 	"github.com/xgo-dev/llgo/internal/goescape"
 	"github.com/xgo-dev/llgo/internal/optlevel"
+	"github.com/xgo-dev/llgo/internal/pgo"
 	"github.com/xgo-dev/llgo/internal/typepatch"
 	"golang.org/x/tools/go/ssa"
 
@@ -62,6 +63,9 @@ var (
 
 // Options contains frontend behavior for one package compilation.
 type Options struct {
+	// GuardPackageInitCalls lists package initializers with a weak enabled
+	// default. A closed final link may override the default.
+	GuardPackageInitCalls []string
 	// GuardedInitializers emits weak defaults for selected package variables.
 	// The final link can override a default after proving the variable unused.
 	GuardedInitializers map[*ssa.BasicBlock][]OptionalInitializer
@@ -88,10 +92,14 @@ type Options struct {
 	// It does not apply to package C, which defines its exports directly.
 	CExportWrappers        bool
 	ShadowStack            bool
+	DisableSafepoints      bool
 	CompactCallerLocations bool
 	// DebuggerFrames retains logical stacks for every eligible function in
 	// opt-in Wasm debugger builds, including parked goroutines.
 	DebuggerFrames bool
+	// PGO supplies profile-guided hotness for inline-body imports and
+	// alwaysinline hints.
+	PGO *pgo.Profile
 	// DisableInlineBodyImports leaves cross-package inlining to the linker.
 	DisableInlineBodyImports bool
 	// PreloadedSyntax means all Program-side source metadata was collected
@@ -219,19 +227,22 @@ type context struct {
 	inlineChecked        map[*ssa.Function]bool
 	inlineImports        map[*ssa.Function]int
 	inlineCost           int
-	debugDIVars          map[*types.Var]llssa.DIVar
-	debugAllocVars       map[*ssa.Alloc]*types.Var
-	debugAllocObjects    map[*types.Var]bool
-	debugStableParams    map[*types.Var]debugStableParam
-	runtimeCallerFuncs   map[*ssa.Function]bool
-	panicSiteFuncs       map[*ssa.Function]bool
-	gcRoots              map[ssa.Value][]llssa.Expr
-	gcClosureRoot        llssa.Expr
-	safepointEntry       bool
-	safepoints           map[ssa.Instruction]struct{}
-	pcLineSeq            uint64
-	pcLineIDs            map[pcLinePosition]uint64
-	panicSitePos         token.Pos
+
+	runtimeInlinePkg   *ssa.Package
+	runtimeInlineFns   map[string]*ssa.Function
+	debugDIVars        map[*types.Var]llssa.DIVar
+	debugAllocVars     map[*ssa.Alloc]*types.Var
+	debugAllocObjects  map[*types.Var]bool
+	debugStableParams  map[*types.Var]debugStableParam
+	runtimeCallerFuncs map[*ssa.Function]bool
+	panicSiteFuncs     map[*ssa.Function]bool
+	gcRoots            map[ssa.Value][]llssa.Expr
+	gcClosureRoot      llssa.Expr
+	safepointEntry     bool
+	safepoints         map[ssa.Instruction]struct{}
+	pcLineSeq          uint64
+	pcLineIDs          map[pcLinePosition]uint64
+	panicSitePos       token.Pos
 	// The runtime PC-line table stores file and line, but not column. Keep the
 	// last emitted position within one SSA basic block so repeated checks for a
 	// single source line can share an anchor.
@@ -913,28 +924,7 @@ func (p *context) compileFuncDecl(pkg llssa.Package, f *ssa.Function) (llssa.Fun
 		// Keep the defining entry visible to external linkname aliases, while
 		// allowing it to share a COFF group with imported function-value entries.
 		fn.Coalesce()
-		b := fn.MakeBody(1)
-		if simd.op == llssa.SIMDUnimplemented {
-			b.SIMD(simd.op, p.prog.Void(), b.Str(name))
-			b.Unreachable()
-		} else {
-			n := sig.Params().Len()
-			if sig.Recv() != nil {
-				n++
-			}
-			args := make([]llssa.Expr, n)
-			for i := range args {
-				args[i] = fn.Param(i)
-			}
-			result := b.SIMD(simd.op, p.simdResultType(f.Signature), args...)
-			if sig.Results().Len() == 0 {
-				b.Return()
-			} else {
-				b.Return(result)
-			}
-		}
-		b.EndBuild()
-		b.Dispose()
+		p.buildSIMDMethodBody(fn, f, simd)
 		return fn, nil, goFunc
 	}
 	if len(f.Blocks) != 0 {
@@ -1018,6 +1008,9 @@ func (p *context) compileFuncDecl(pkg llssa.Package, f *ssa.Function) (llssa.Fun
 			dbgGoSSADump(f)
 			dbgInstrln("==> FuncBody", name)
 			b := fn.NewBuilder()
+			if p.inlineBodiesEnabled() {
+				b.InlineCallHook = p.tryImportRuntimeInlineBody
+			}
 			if dbgEnabled {
 				pos := p.goProg.Fset.Position(f.Pos())
 				bodyPos := p.getFuncBodyPos(f)
@@ -1043,8 +1036,14 @@ func (p *context) compileFuncDecl(pkg llssa.Package, f *ssa.Function) (llssa.Fun
 					off[i] = p.compilePhis(b, block)
 				}
 			}
-			p.blkInfos = blocks.Infos(f.Blocks)
+			// Child initializers can replace p.blkInfos before the inline decision.
+			blkInfos := blocks.Infos(f.Blocks)
+			p.blkInfos = blkInfos
 			if !isCgo {
+				if p.canElideDeferSetjmp(f) {
+					p.fn.SetDeferNoSetjmp(true)
+					p.recoverSlots = nil
+				}
 				p.prepareLazyDeferInit(f)
 			}
 			i := 0
@@ -1068,6 +1067,16 @@ func (p *context) compileFuncDecl(pkg llssa.Package, f *ssa.Function) (llssa.Fun
 			}
 			p.panicSitePos = token.NoPos
 			b.EndBuild()
+			if !disableInline && !noInlineDirective && !runtimeStackNoInline &&
+				!pcLineNoInline && !usesRecover && !p.runtimeCallerFuncs[f] {
+				if p.inlineImports[f] != 0 && p.forceInlineBody(f) {
+					fn.Inline(llssa.AlwaysInline)
+				} else if p.inlineImports[f] == 0 && !isCgo && p.options.PGO == nil &&
+					p.prog.Target().OptLevel == optlevel.Os && p.inlineBodyImportsEnabled() && smallCheckedLeaf(f, blkInfos) {
+					// Keep the owner's real entry. LLVM still prices each call site.
+					fn.Inline(llssa.InlineHint)
+				}
+			}
 		})
 	}
 	return fn, nil, goFunc
@@ -1608,6 +1617,62 @@ func intVal(v ssa.Value) int64 {
 	panic("intVal: ssa.Value is not a const int")
 }
 
+type unOpDerefAction uint8
+
+const (
+	unOpDerefLoad unOpDerefAction = iota
+	unOpDerefSkipDirectFreeVar
+	unOpDerefChecked
+	unOpDerefElideCompare
+	unOpDerefUnusedSkip
+	unOpDerefUnusedAssert
+	unOpDerefElideLargeMakeInterface
+	unOpDerefTrampoline
+)
+
+// classifyUnOpDeref is the single source of truth for how *ssa.UnOp{Op: MUL}
+// lowers pointer dereferences. Both compileInstrOrValue and defer setjmp
+// elision's non-nil proofs consult this helper so elided derefs are never
+// mistaken for executed runtime nil checks.
+func (p *context) classifyUnOpDeref(v *ssa.UnOp) unOpDerefAction {
+	if fv, ok := v.X.(*ssa.FreeVar); ok && p.isDirectCaptureByValueFreeVar(fv) {
+		return unOpDerefSkipDirectFreeVar
+	}
+	if _, ok := p.recvNilDerefChecks[v]; ok {
+		return unOpDerefChecked
+	}
+	if _, ok := p.methodNilDerefChecks[v]; ok {
+		return unOpDerefChecked
+	}
+	if canElideArrayCompareLoad(v) || p.canElideStructZeroCompareLoad(v) {
+		return unOpDerefElideCompare
+	}
+	if first, count := nonDebugUseCount(v); count == 0 {
+		if skipUnusedArrayDeref(v) && !isEffectfulArrayPointerDeref(v) {
+			return unOpDerefUnusedSkip
+		}
+		return unOpDerefUnusedAssert
+	} else if count == 1 {
+		if _, ok := first.(*ssa.MakeInterface); ok {
+			if t := p.type_(v.Type(), llssa.GoDecl); t.RawType() != nil && p.isLargeNonPointerValue(t) {
+				return unOpDerefElideLargeMakeInterface
+			}
+		}
+	}
+	if trampolineCName(v.X.Name()) != "" {
+		return unOpDerefTrampoline
+	}
+	return unOpDerefLoad
+}
+
+func trampolineCName(name string) string {
+	prefix, ok := strings.CutSuffix(name, "_trampoline_addr")
+	if !ok {
+		return ""
+	}
+	return strings.TrimPrefix(prefix, "libc_")
+}
+
 func skipUnusedArrayDeref(v *ssa.UnOp) bool {
 	if v.Op != token.MUL {
 		return false
@@ -1830,15 +1895,23 @@ func (p *context) compilePhis(b llssa.Builder, block *ssa.BasicBlock) int {
 			for n < ninstr && isPhi(block.Instrs[n]) {
 				n++
 			}
-			rets := make([]llssa.Expr, n) // TODO(xsw): check to remove this
+			rets := make([]struct {
+				value   llssa.Expr
+				storage llssa.Type
+			}, n)
 			for i := 0; i < n; i++ {
 				iv := block.Instrs[i].(*ssa.Phi)
-				rets[i] = p.compilePhi(b, iv)
+				rets[i].value, rets[i].storage = p.compilePhi(b, iv)
 			}
 			for i := 0; i < n; i++ {
 				iv := block.Instrs[i].(*ssa.Phi)
-				p.bvals[iv] = rets[i]
-				p.publishGCRoot(b, iv, rets[i])
+				value := rets[i].value
+				if storage := rets[i].storage; storage != nil {
+					// Conversions must follow all PHIs in the destination block.
+					value = b.ChangeType(storage, value)
+				}
+				p.bvals[iv] = value
+				p.publishGCRoot(b, iv, value)
 			}
 			return n
 		}
@@ -1846,9 +1919,13 @@ func (p *context) compilePhis(b llssa.Builder, block *ssa.BasicBlock) int {
 	return 0
 }
 
-func (p *context) compilePhi(b llssa.Builder, v *ssa.Phi) (ret llssa.Expr) {
-	phi := b.Phi(p.type_(v.Type(), llssa.GoDecl))
-	ret = phi.Expr
+func (p *context) compilePhi(b llssa.Builder, v *ssa.Phi) (llssa.Expr, llssa.Type) {
+	typ := p.type_(v.Type(), llssa.GoDecl)
+	var storage llssa.Type
+	if vector := simdLoopPhiType(v, p.prog.Target().OptLevel); vector != nil {
+		storage, typ = typ, p.type_(vector, llssa.GoDecl)
+	}
+	phi := b.Phi(typ)
 	p.phis = append(p.phis, func() {
 		preds := v.Block().Preds
 		bblks := make([]llssa.BasicBlock, len(preds))
@@ -1858,10 +1935,14 @@ func (p *context) compilePhi(b llssa.Builder, v *ssa.Phi) (ret llssa.Expr) {
 		edges := v.Edges
 		phi.AddIncoming(b, bblks, func(i int, blk llssa.BasicBlock) llssa.Expr {
 			b.SetBlockEx(blk, llssa.BeforeLast, false)
-			return p.compileValue(b, edges[i])
+			edge := p.compileValue(b, edges[i])
+			if storage != nil {
+				edge = b.ChangeType(typ, edge)
+			}
+			return edge
 		})
 	})
-	return
+	return phi.Expr, storage
 }
 
 func (p *context) compileInstrOrValue(b llssa.Builder, iv instrOrValue, asValue bool) (ret llssa.Expr) {
@@ -1893,6 +1974,9 @@ func (p *context) compileInstrOrValue(b llssa.Builder, iv instrOrValue, asValue 
 	}
 	switch v := iv.(type) {
 	case *ssa.Call:
+		if len(p.options.GuardPackageInitCalls) != 0 && p.compileGuardedPackageInit(b, v) {
+			return
+		}
 		if concrete := p.directReflectTypeFactory(v); concrete != nil {
 			ret = p.emitDirectReflectTypeFactory(b, v, concrete)
 			break
@@ -1974,65 +2058,49 @@ func (p *context) compileInstrOrValue(b llssa.Builder, iv instrOrValue, asValue 
 	case *ssa.UnOp:
 		pointerNilChecked := false
 		if v.Op == token.MUL {
-			if fv, ok := v.X.(*ssa.FreeVar); ok && p.isDirectCaptureByValueFreeVar(fv) {
+			switch p.classifyUnOpDeref(v) {
+			case unOpDerefSkipDirectFreeVar:
 				ret = p.fn.DirectEnvValue(b)
-				break
-			}
-			if pos, ok := p.recvNilDerefChecks[v]; ok {
-				p.recordPanicSite(b, pos)
+				p.bvals[iv] = ret
+				return ret
+			case unOpDerefChecked:
+				if pos, ok := p.recvNilDerefChecks[v]; ok {
+					p.recordPanicSite(b, pos)
+				}
 				return p.compileCheckedDeref(b, v)
-			}
-			if _, ok := p.methodNilDerefChecks[v]; ok {
-				return p.compileCheckedDeref(b, v)
-			}
-			if canElideArrayCompareLoad(v) || p.canElideStructZeroCompareLoad(v) {
+			case unOpDerefElideCompare:
 				return
-			}
-			effectfulArrayDeref := isEffectfulArrayPointerDeref(v)
-			if refs, ok := nonDebugReferrers(v); ok && len(refs) == 0 {
-				if skipUnusedArrayDeref(v) {
+			case unOpDerefUnusedSkip:
+				_ = p.compileValue(b, v.X)
+				return
+			case unOpDerefUnusedAssert:
+				x := p.compileValue(b, v.X)
+				p.recordPanicSite(b, v.Pos())
+				if !skipUnusedArrayDeref(v) {
+					// Elide the unused load, but keep an explicit nil check so the
+					// Go dereference still panics instead of relying on a trapping load.
+					p.assertNilDerefBase(b, v.X)
+				}
+				b.AssertNilDeref(x)
+				return
+			case unOpDerefElideLargeMakeInterface:
+				// Skip the load: the MakeInterface handler below copies
+				// from the original pointer and preserves the nil check.
+				return
+			case unOpDerefTrampoline:
+				// "libc_XXX_trampoline_addr" -> "XXX"
+				cname := p.remapTrampolineCName(trampolineCName(v.X.Name()))
+				fnSig := p.syscallFnSig(0)
+				cfn := b.Pkg.NewFunc(cname, fnSig, llssa.CDecl)
+				ret = b.Convert(p.type_(types.Typ[types.Uintptr], llssa.GoDecl), cfn.Expr)
+				p.bvals[iv] = ret
+				return ret
+			case unOpDerefLoad:
+				if isEffectfulArrayPointerDeref(v) {
 					x := p.compileValue(b, v.X)
-					if effectfulArrayDeref {
-						p.recordPanicSite(b, v.Pos())
-						b.AssertNilDeref(x)
-					}
-					return
-				}
-				// Elide the unused load, but keep an explicit nil check so the
-				// Go dereference still panics instead of relying on a trapping load.
-				x := p.compileValue(b, v.X)
-				p.recordPanicSite(b, v.Pos())
-				p.assertNilDerefBase(b, v.X)
-				b.AssertNilDeref(x)
-				return
-			}
-			if effectfulArrayDeref {
-				x := p.compileValue(b, v.X)
-				p.recordPanicSite(b, v.Pos())
-				b.AssertNilDeref(x)
-				pointerNilChecked = true
-			}
-			if refs, ok := nonDebugReferrers(v); ok && len(refs) == 1 {
-				if _, ok := refs[0].(*ssa.MakeInterface); ok {
-					if t := p.type_(v.Type(), llssa.GoDecl); t.RawType() != nil {
-						if p.isLargeNonPointerValue(t) {
-							// Skip the load: the MakeInterface handler below copies
-							// from the original pointer and preserves the nil check.
-							return
-						}
-					}
-				}
-			}
-			// "libc_XXX_trampoline_addr" -> "XXX"
-			if strings.HasSuffix(v.X.Name(), "_trampoline_addr") {
-				name := v.X.Name()
-				if cname := strings.TrimPrefix(name[:len(name)-16], "libc_"); cname != "" {
-					cname = p.remapTrampolineCName(cname)
-					fnSig := p.syscallFnSig(0)
-					cfn := b.Pkg.NewFunc(cname, fnSig, llssa.CDecl)
-					ret = b.Convert(p.type_(types.Typ[types.Uintptr], llssa.GoDecl), cfn.Expr)
-					p.bvals[iv] = ret
-					return ret
+					p.recordPanicSite(b, v.Pos())
+					b.AssertNilDeref(x)
+					pointerNilChecked = true
 				}
 			}
 		}
@@ -2239,7 +2307,13 @@ func (p *context) compileInstrOrValue(b llssa.Builder, iv instrOrValue, asValue 
 			break
 		}
 		nCap := p.compileValue(b, v.Cap)
-		ret = b.MakeSliceEx(t, nLen, nCap, !p.stackStorage(v))
+		if p.stackStorage(v) {
+			if buffer := p.sliceStackBuffer(v); buffer != nil {
+				ret = b.MakeSliceStackCapacity(t, nLen, nCap, buffer.Len())
+				break
+			}
+		}
+		ret = b.MakeSlice(t, nLen, nCap)
 	case *ssa.MakeMap:
 		var nReserve llssa.Expr
 		t := p.type_(v.Type(), llssa.GoDecl)
@@ -2464,11 +2538,7 @@ func (p *context) canElideStructZeroCompareLoad(load *ssa.UnOp) bool {
 	if load == nil {
 		return false
 	}
-	refs, ok := nonDebugReferrers(load)
-	if !ok || len(refs) != 1 {
-		return false
-	}
-	comparison, ok := refs[0].(*ssa.BinOp)
+	comparison, ok := singleNonDebugReferrer(load).(*ssa.BinOp)
 	if !ok || (comparison.Op != token.EQL && comparison.Op != token.NEQ) {
 		return false
 	}

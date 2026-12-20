@@ -318,7 +318,7 @@ func reflect_typedslicecopy(elemType *_type, dst, src slice) int {
 // typedmemclr clears the typed memory at ptr with type typ. The
 // memory at ptr must already be initialized (and hence in type-safe
 // state). If the memory is being initialized for the first time, see
-// memclrNoHeapPointers.
+// MemclrNoHeapPointers.
 //
 // If the caller knows that typ has pointers, it can alternatively
 // call memclrHasPointers.

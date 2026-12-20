@@ -94,28 +94,32 @@ func receiverNeedsAddressCheck(sel *types.Selection) bool {
 	return !isPointerGoType(typ)
 }
 
-func (p *context) checkMethodCallReceiver(b llssa.Builder, call *ssa.CallCommon) {
-	if len(call.Args) == 0 {
-		return
+func (p *context) methodCallReceiverNilCheck(call *ssa.CallCommon) (receiverNilCheck, bool) {
+	if call == nil || len(call.Args) == 0 {
+		return receiverNilCheck{}, false
 	}
+	if isPointerMethodWrapperCall(p.goFn, call) {
+		return receiverNilCheck{pos: p.goFn.Pos()}, true
+	}
+	checks := p.options.ReceiverNilChecks
+	if checks == nil {
+		return receiverNilCheck{}, false
+	}
+	check, ok := checks.calls[call.Pos()]
+	return check, ok
+}
+
+func (p *context) checkMethodCallReceiver(b llssa.Builder, call *ssa.CallCommon) {
 	// Promoted method expressions and interface adapters also contain
 	// implicit field-address arithmetic, but have no source selector or call
 	// position. Keep the required base checks in the generated wrapper itself
 	// so storing (*Outer).M in a function value cannot bypass them. The final
 	// declared pointer receiver may still legally be nil.
-	if isPointerMethodWrapperCall(p.goFn, call) {
-		p.checkAddressedMethodReceiver(b, call.Args[0], receiverNilCheck{pos: p.goFn.Pos()})
-		return
-	}
-	checks := p.options.ReceiverNilChecks
-	if checks == nil {
-		return
-	}
-	if check, ok := checks.calls[call.Pos()]; ok {
-		// SSA has evaluated the argument expressions by this instruction.
-		// Checking while compiling FieldAddr would move the panic before
-		// those side effects. The saved receiver also avoids re-reading a
-		// variable that an argument expression may have reassigned.
+	//
+	// For ordinary source calls, SSA has evaluated the argument expressions by
+	// this instruction. Checking while compiling FieldAddr would move the panic
+	// before those side effects.
+	if check, ok := p.methodCallReceiverNilCheck(call); ok {
 		p.checkAddressedMethodReceiver(b, call.Args[0], check)
 	}
 }
@@ -144,16 +148,20 @@ func (p *context) checkBoundMethodReceiver(b llssa.Builder, closure *ssa.MakeClo
 	}
 }
 
-func (p *context) checkAddressedMethodReceiver(b llssa.Builder, receiver ssa.Value, check receiverNilCheck) {
+func (p *context) addressedReceiverNeedsCheck(receiver ssa.Value, check receiverNilCheck) bool {
 	if isKnownNonNilAddr(receiver) || isWrapNilCheckCall(receiver) {
-		return
+		return false
 	}
 	if load, ok := receiver.(*ssa.UnOp); ok && !check.address {
 		if _, protected := p.recvNilDerefChecks[load]; protected {
-			return
+			return false
 		}
 	}
-	if !check.address && !methodReceiverHasUncheckedBase(receiver) {
+	return check.address || methodReceiverHasUncheckedBase(receiver)
+}
+
+func (p *context) checkAddressedMethodReceiver(b llssa.Builder, receiver ssa.Value, check receiverNilCheck) {
+	if !p.addressedReceiverNeedsCheck(receiver, check) {
 		return
 	}
 	p.recordPanicSite(b, check.pos)

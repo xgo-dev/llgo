@@ -5,7 +5,7 @@ import (
 	"go/token"
 
 	"github.com/xgo-dev/llgo/cl"
-
+	"golang.org/x/tools/go/callgraph/rta"
 	"golang.org/x/tools/go/ssa"
 )
 
@@ -93,4 +93,90 @@ func isDescriptorNumber(value ssa.Value, want int64) bool {
 	}
 	number, ok := constant.Int64Val(fd.Value)
 	return ok && number == want
+}
+
+// fixedStdoutDescriptor proves that the variable captured by os.init
+// receives only the normal descriptor and its address cannot escape.
+func fixedStdoutDescriptor(group cl.OptionalInitializer, reachable *rta.Result, isSymbolRoot func(string) bool) bool {
+	load, usesVariable := group.First.(*ssa.UnOp)
+	if !usesVariable {
+		return true
+	}
+	fd := load.X.(*ssa.Global)
+	if isSymbolRoot("syscall.Stdout") {
+		return false
+	}
+	init := fd.Pkg.Func("init")
+	found := false
+	var operands [8]*ssa.Value
+	for fn := range reachable.Reachable {
+		for _, block := range fn.Blocks {
+			for _, instr := range block.Instrs {
+				switch instr := instr.(type) {
+				case *ssa.DebugRef:
+					continue
+				case *ssa.UnOp:
+					if instr.Op == token.MUL {
+						continue
+					}
+				case *ssa.Store:
+					if instr.Addr == fd && fn == init && isDescriptorNumber(instr.Val, 1) && !found {
+						found = true
+						continue
+					}
+				}
+				for _, operand := range instr.Operands(operands[:0]) {
+					if operand != nil && *operand == fd {
+						return false
+					}
+				}
+			}
+		}
+	}
+	return found
+}
+
+// emscriptenStdoutUnobserved proves that syscall.files is never accessed
+// outside syscall.init after omitted standard-file initializers are removed,
+// so descriptor 1 in syscall's table cannot be closed or replaced and the
+// direct Emscripten stdout writer preserves stdout semantics.
+func emscriptenStdoutUnobserved(prog *ssa.Program, roots []*ssa.Function, omitted []cl.OptionalInitializer, mayReflect bool, isSymbolRoot func(string) bool) bool {
+	if prog == nil || isSymbolRoot("syscall.files") {
+		return false
+	}
+	syscallPkg := prog.ImportedPackage("syscall")
+	if syscallPkg == nil {
+		return false
+	}
+	files, ok := syscallPkg.Members["files"].(*ssa.Global)
+	if !ok {
+		return false
+	}
+	restore := omitInitializerEdges(omitted)
+	defer restore()
+	reachable, roots := initializerReachability(roots, !mayReflect)
+	if reachable == nil {
+		return false
+	}
+	paths := initializerCallPaths(reachable.CallGraph, roots, nil)
+	init := syscallPkg.Func("init")
+	var operands [8]*ssa.Value
+	for fn := range reachable.Reachable {
+		if fn == init || !mayReflect && !paths[fn] {
+			continue
+		}
+		for _, block := range fn.Blocks {
+			for _, instr := range block.Instrs {
+				if _, debug := instr.(*ssa.DebugRef); debug {
+					continue
+				}
+				for _, operand := range instr.Operands(operands[:0]) {
+					if operand != nil && *operand == files {
+						return false
+					}
+				}
+			}
+		}
+	}
+	return true
 }

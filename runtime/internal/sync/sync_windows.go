@@ -144,6 +144,9 @@ func winWaitUint32Inactive(addr *uint32, value uint32) c.Int
 //go:linkname wakeByAddressSingle stdcall.WakeByAddressSingle
 func wakeByAddressSingle(addr *uint32)
 
+//go:linkname wakeByAddressAll stdcall.WakeByAddressAll
+func wakeByAddressAll(addr *uint32)
+
 // WaitUint32 blocks while addr still contains value. Callers must recheck the
 // value after it returns because Windows permits spurious wakeups.
 func WaitUint32(addr *uint32, value uint32) c.Int {
@@ -160,4 +163,9 @@ func WaitUint32Inactive(addr *uint32, value uint32) c.Int {
 // WakeUint32 wakes one thread waiting for addr.
 func WakeUint32(addr *uint32) {
 	wakeByAddressSingle(addr)
+}
+
+// WakeUint32All wakes all threads waiting for addr.
+func WakeUint32All(addr *uint32) {
+	wakeByAddressAll(addr)
 }

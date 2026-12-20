@@ -111,7 +111,7 @@ func optimizePolicyModule(t *testing.T, mod llvm.Module, pipeline string) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	tm := target.CreateTargetMachine(mod.Target(), "x86-64", "", llvm.CodeGenLevelDefault, llvm.RelocDefault, llvm.CodeModelDefault)
+	tm := target.CreateTargetMachine(mod.Target(), "generic", "", llvm.CodeGenLevelDefault, llvm.RelocDefault, llvm.CodeModelDefault)
 	defer tm.Dispose()
 	options := llvm.NewPassBuilderOptions()
 	defer options.Dispose()

@@ -52,7 +52,15 @@ func carrylessReference(x, y uint64) (lo, hi uint64) {
 	return
 }
 
+func requireARM64PMULL(t *testing.T) {
+	t.Helper()
+	if runtime.GOARCH == "arm64" && !archsimd.ARM64.PMULL() {
+		t.Skip("requires ARM64 PMULL")
+	}
+}
+
 func TestSIMDBridgeCarrylessMultiply(t *testing.T) {
+	requireARM64PMULL(t)
 	values := []uint64{0, 1, 3, ^uint64(0), 0x8000000000000000, 0x0123456789abcdef, 0xfedcba9876543210}
 	for i := uint(0); i < 64; i++ {
 		values = append(values, 1<<i)
@@ -62,7 +70,6 @@ func TestSIMDBridgeCarrylessMultiply(t *testing.T) {
 		x := archsimd.LoadUint64x2Array(&[2]uint64{a, ^a})
 		y := archsimd.LoadUint64x2Array(&[2]uint64{b, ^b})
 		checkCarryless(t, x.CarrylessMultiplyEven(y), a, b)
-
 	}
 }
 

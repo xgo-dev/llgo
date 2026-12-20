@@ -10,6 +10,20 @@ if [[ "$LLGO" == */* && "$LLGO" != /* ]]; then
 fi
 export GOEXPERIMENT=simd
 
+# A portable vector's size depends on the selected variant. Both compilers
+# must reject the upstream fixture that uses its size as an array length.
+fixture="$(go env GOROOT)/src/simd/testdata/errors_test.go"
+for compiler in go "$LLGO"; do
+  if diagnostic=$("$compiler" test -run '^$' "$fixture" 2>&1); then
+    echo "$compiler accepted $fixture" >&2
+    exit 1
+  fi
+  if [[ "$diagnostic" != *'array length unsafe.Sizeof(v_from_simd) (value of type uintptr) must be constant'* ]]; then
+    echo "$diagnostic" >&2
+    exit 1
+  fi
+done
+
 # The runtime is a separate module. Exercise the software FMA implementation
 # against the host Go and high-precision references through LLGo as well.
 (cd runtime && "$LLGO" test -O2 -count=1 -timeout=2m ./internal/runtime/math)
@@ -18,10 +32,15 @@ export GOEXPERIMENT=simd
 # per-architecture lists of the cases qualified for LLGo.
 LLGO="$LLGO" bash dev/test_upstream_archsimd.sh
 
-if [[ "$(go env GOARCH)" != amd64 ]]; then
+arch=$(go env GOARCH)
+if [[ "$arch" != amd64 ]]; then
   "$LLGO" test -O0 -count=1 -timeout=2m ./test/simd/... ./test/std/simd
   "$LLGO" test -O2 -count=1 -timeout=2m ./test/simd/... ./test/std/simd
   GODEBUG=simd=0 "$LLGO" test -O2 -count=1 -timeout=2m ./test/simd/portable ./test/std/simd
+  if [[ "$arch" == arm64 ]]; then
+    GODEBUG=cpu.pmull=off "$LLGO" test -O2 -count=1 -timeout=2m \
+      -run '^(TestSIMDGuardedPMULL|TestPortableSelection|TestPortableBridgeCarryless)$' ./test/simd ./test/simd/portable
+  fi
   exit
 fi
 

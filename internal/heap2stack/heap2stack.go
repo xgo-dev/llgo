@@ -54,10 +54,10 @@ func (entry skippedFunction) restore() {
 	}
 }
 
-// Run preserves heap storage in oversized functions, for tail-call inputs,
-// and for repeated allocations whose instances cannot be proven disjoint,
-// clears stale tail hints on memory intrinsics touching newly promoted allocas,
-// and moves new fixed slots to entry.
+// Run preserves heap storage in oversized functions, in functions containing
+// returns-twice calls, for tail-call inputs, and for repeated allocations whose
+// instances cannot be proven disjoint. It clears stale tail hints on memory
+// intrinsics touching newly promoted allocas and moves new fixed slots to entry.
 // Initialization stays at the original allocation site. No lifetime markers
 // are needed for this placement, and pre-existing allocas are left alone.
 func Run(mod llvm.Module, tm llvm.TargetMachine) error {
@@ -113,6 +113,7 @@ func run(mod llvm.Module, tm llvm.TargetMachine, onlyAllocFuncs bool) ([]llvm.Va
 	existing := make(map[llvm.Value]bool)
 	optnone := llvm.AttributeKindID("optnone")
 	allocKind := llvm.AttributeKindID("allockind")
+	returnsTwice := llvm.AttributeKindID("returns_twice")
 	var skipped []skippedFunction
 	defer func() {
 		for _, entry := range skipped {
@@ -130,6 +131,7 @@ func run(mod llvm.Module, tm llvm.TargetMachine, onlyAllocFuncs bool) ([]llvm.Va
 			continue
 		}
 		functions = append(functions, fn)
+		preserveAllocations := callsReturnsTwice(fn, returnsTwice)
 		cycles := cyclicBlocks(fn.EntryBasicBlock())
 		tailInputs := tailCallInputs(fn)
 		for bb := fn.FirstBasicBlock(); !bb.IsNil(); bb = llvm.NextBasicBlock(bb) {
@@ -149,7 +151,7 @@ func run(mod llvm.Module, tm llvm.TargetMachine, onlyAllocFuncs bool) ([]llvm.Va
 				if !isCall(i) || i.Type().TypeKind() != llvm.PointerTypeKind {
 					continue
 				}
-				if tailInputs[i] {
+				if preserveAllocations || tailInputs[i] {
 					excluded = append(excluded, i)
 					continue
 				}
@@ -205,7 +207,7 @@ func hasConstantAllocCall(fn llvm.Value, allocKind uint) bool {
 			if !isCall(i) || i.Type().TypeKind() != llvm.PointerTypeKind {
 				continue
 			}
-			if !isAllocatorFamilyCall(i, allocKind) {
+			if !hasCallAttribute(i, allocKind) {
 				continue
 			}
 			if _, known := i.ConstantAllocationSize(); known {
@@ -239,6 +241,20 @@ func exceedsAnalysisBudget(fn llvm.Value) bool {
 					return true
 				}
 				depth++
+			}
+		}
+	}
+	return false
+}
+
+// callsReturnsTwice detects nonlocal continuations, where a recover path can
+// observe heap mutations across longjmp. Exclude allocation calls in this
+// function while still letting Attributor analyze its effects on callers.
+func callsReturnsTwice(fn llvm.Value, kind uint) bool {
+	for bb := fn.FirstBasicBlock(); !bb.IsNil(); bb = llvm.NextBasicBlock(bb) {
+		for i := bb.FirstInstruction(); !i.IsNil(); i = llvm.NextInstruction(i) {
+			if isCall(i) && hasCallAttribute(i, kind) {
+				return true
 			}
 		}
 	}
@@ -413,7 +429,7 @@ func canReuseAllocation(call llvm.Value, allocBB llvm.BasicBlock, order map[llvm
 				if !argument {
 					return false
 				}
-				if userBB != allocBB && isAllocatorFamilyCall(user, allocKind) {
+				if userBB != allocBB && hasCallAttribute(user, allocKind) {
 					return false
 				}
 			default:
@@ -450,12 +466,12 @@ func canReuseAllocation(call llvm.Value, allocBB llvm.BasicBlock, order map[llvm
 	return true
 }
 
-func isAllocatorFamilyCall(call llvm.Value, allocKind uint) bool {
-	if !call.GetCallSiteEnumAttribute(-1, allocKind).IsNil() {
+func hasCallAttribute(call llvm.Value, kind uint) bool {
+	if !call.GetCallSiteEnumAttribute(-1, kind).IsNil() {
 		return true
 	}
 	if callee := call.CalledValue().IsAFunction(); !callee.IsNil() {
-		if !callee.GetEnumFunctionAttribute(allocKind).IsNil() {
+		if !callee.GetEnumFunctionAttribute(kind).IsNil() {
 			return true
 		}
 	}

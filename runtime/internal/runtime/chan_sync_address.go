@@ -6,20 +6,22 @@
 package runtime
 
 import (
+	"unsafe"
+
 	c "github.com/xgo-dev/llgo/runtime/internal/clite"
 	"github.com/xgo-dev/llgo/runtime/internal/sync"
 	"github.com/xgo-dev/llgo/runtime/internal/sync/atomic"
 )
 
-// Lock-free 4-state word for OS address-wait fast paths (Darwin
+// Lock-free 5-state word for OS address-wait fast paths (Darwin
 // os_sync_wait_on_address, Linux FUTEX_WAIT_PRIVATE, Windows WaitOnAddress).
-// sigSleeping == 0 matches Darwin's llgo_channel_address_wait expected-zero
-// contract and the zero-initial value used by waitOnAddress.
+// sigSleeping == 0 matches the zero-initial value used by waitOnAddress.
 const (
-	sigSleeping uint32 = 0 // waiter committed to OS address wait on &notified == 0
-	sigPending  uint32 = 1 // waiter spinning or not yet parked
-	sigWaking   uint32 = 2 // notifier claimed wake; may be calling OS address wake
-	sigDone     uint32 = 3 // notifier done touching chanSignal; safe to reuse/destroy
+	sigSleeping    uint32 = 0 // waiter committed to OS address wait on &notified == 0
+	sigPending     uint32 = 1 // waiter spinning or not yet parked
+	sigWaking      uint32 = 2 // notifier claimed wake; OS address wake in flight
+	sigWaitingDone uint32 = 3 // waiter observed sigWaking and parked on chanDoneBuckets
+	sigDone        uint32 = 4 // notifier done touching chanSignal; safe to reuse/destroy
 )
 
 type chanSignal struct {
@@ -31,8 +33,60 @@ type chanSignal struct {
 	mutexInit bool
 }
 
-var chanMaxSpinners uint32
-var chanActiveSpinners uint32
+const chanCacheLinePad = 128
+
+// Keep read-only spin config and write-hot active spinner counter on separate
+// 128-byte Apple Silicon cache lines (and isolated from neighboring globals).
+var chanSpinBudget struct {
+	_              [chanCacheLinePad]byte
+	maxSpinners    uint32
+	_              [chanCacheLinePad - 4]byte
+	activeSpinners uint32
+	_              [chanCacheLinePad - 4]byte
+}
+
+// Static wait buckets for the notifier-completion path in waitFastDone.
+// Waiting on a static bucket instead of &s.notified ensures
+// readyFast never touches s after publishing sigDone, while avoiding any
+// timer-slop c.Usleep(1) cliff.
+const chanDoneBucketCount = 64
+
+var chanDoneBuckets [chanDoneBucketCount]uint32
+
+func chanDoneBucket(s *chanSignal) *uint32 {
+	h := uintptr(unsafe.Pointer(s))
+	h ^= h >> 16
+	return &chanDoneBuckets[(h>>6)&(chanDoneBucketCount-1)]
+}
+
+var chanSyncInitState uint32
+
+// Initialize platform address-wait support and spin caps lazily on first
+// channel or spin-slot synchronization so channel-free executables avoid
+// startup lookups and dead-strip the wait backend.
+func ensureChanSyncInit() {
+	if atomic.Load(&chanSyncInitState) == 2 {
+		return
+	}
+	if _, won := atomic.CompareAndExchange(&chanSyncInitState, 0, 1); won {
+		chanAddressWaitInit()
+		// Cap extended spinners conservatively (up to 6 on >=12-core hosts) so
+		// spinning queue-head waiters never saturate cores or starve workers/GC.
+		maxSpin := CPUCount() / 2
+		if maxSpin < 1 {
+			maxSpin = 1
+		}
+		if maxSpin > 6 {
+			maxSpin = 6
+		}
+		atomic.Store(&chanSpinBudget.maxSpinners, uint32(maxSpin))
+		atomic.Store(&chanSyncInitState, 2)
+		return
+	}
+	for atomic.Load(&chanSyncInitState) != 2 {
+		c.Usleep(1)
+	}
+}
 
 // TryAcquireSpinSlot reserves one slot from the shared core-bounded spin budget
 // (exported for runtime subpackages such as platform netpollers).
@@ -40,41 +94,29 @@ var chanActiveSpinners uint32
 // concurrent extended spinners. Callers must pair every true return with
 // ReleaseSpinSlot.
 func TryAcquireSpinSlot() bool {
-	maxSpin := atomic.Load(&chanMaxSpinners)
-	if maxSpin == 0 || atomic.Load(&chanActiveSpinners) >= maxSpin {
+	ensureChanSyncInit()
+	maxSpin := atomic.Load(&chanSpinBudget.maxSpinners)
+	if maxSpin == 0 || atomic.Load(&chanSpinBudget.activeSpinners) >= maxSpin {
 		return false
 	}
-	if atomic.Add(&chanActiveSpinners, uint32(1)) < maxSpin {
+	if atomic.Add(&chanSpinBudget.activeSpinners, uint32(1)) < maxSpin {
 		return true
 	}
-	atomic.Sub(&chanActiveSpinners, uint32(1))
+	atomic.Sub(&chanSpinBudget.activeSpinners, uint32(1))
 	return false
 }
 
 // ReleaseSpinSlot releases a slot acquired via TryAcquireSpinSlot.
 func ReleaseSpinSlot() {
-	atomic.Sub(&chanActiveSpinners, uint32(1))
-}
-
-func init() {
-	chanAddressWaitInit()
-	// Cap extended spinners conservatively (up to 6 on >=12-core hosts) so
-	// spinning queue-head waiters never saturate cores or starve workers/GC.
-	maxSpin := CPUCount() / 2
-	if maxSpin < 1 {
-		maxSpin = 1
-	}
-	if maxSpin > 6 {
-		maxSpin = 6
-	}
-	atomic.Store(&chanMaxSpinners, uint32(maxSpin))
+	atomic.Sub(&chanSpinBudget.activeSpinners, uint32(1))
 }
 
 func (s *chanSignal) init() {
+	ensureChanSyncInit()
 	s.mutex.Init(nil)
 	s.mutexInit = true
-	// Retain the backend chosen at initialization. On Darwin, early signals
-	// use the condition variable while the address-wait symbols are resolved.
+	// Keep the chosen backend for the lifetime of the signal. The condition
+	// variable is the fallback when OS address waits are unavailable.
 	s.address = chanAddressWaitAvailable()
 	if !s.address {
 		s.cond.Init(nil)
@@ -84,6 +126,7 @@ func (s *chanSignal) init() {
 // initFast initializes a waiter signal without creating a mutex when the
 // lock-free address-wait path is available.
 func (s *chanSignal) initFast() {
+	ensureChanSyncInit()
 	s.address = chanAddressWaitAvailable()
 	if s.address {
 		atomic.Store(&s.notified, sigPending)
@@ -119,22 +162,42 @@ func (s *chanSignal) unlock() { s.mutex.Unlock() }
 
 // waitFastDone waits until readyFast finishes its OS address-wake call and
 // publishes sigDone, guaranteeing the waiter never reuses or destroys
-// s.notified while a kernel wake is still referencing it. Because Darwin's
-// chanAddressWait expects sigSleeping (0), not sigWaking (2), the rare
-// preempted-notifier case falls back to a short c.Usleep(1) after 256 spins.
+// s.notified while a kernel wake is still referencing it. If the wake hasn't
+// completed after the bounded spin, the waiter transitions sigWaking to
+// sigWaitingDone and waits on a static done bucket.
 func (s *chanSignal) waitFastDone() {
-	for i := 0; atomic.Load(&s.notified) != sigDone; i++ {
-		if i < 256 {
-			chanSignalSpinHint()
-		} else {
-			c.Usleep(1)
+	if atomic.Load(&s.notified) == sigDone {
+		return
+	}
+	// Give the notifier a short window to finish the wake syscall before
+	// parking on the completion bucket. The handoff spin has its own budget.
+	const spinLimit = 256
+	for i := 0; i < spinLimit; i++ {
+		chanSignalSpinHint()
+		if atomic.Load(&s.notified) == sigDone {
+			return
 		}
+	}
+	bucket := chanDoneBucket(s)
+	for {
+		seq := atomic.Load(bucket)
+		st := atomic.Load(&s.notified)
+		if st == sigDone {
+			return
+		}
+		if st == sigWaking {
+			if _, ok := atomic.CompareAndExchange(&s.notified, sigWaking, sigWaitingDone); !ok {
+				continue
+			}
+		}
+		chanAddressWaitVal(bucket, seq)
 	}
 }
 
 // parkFast waits for readyFast without any mutex lock/unlock/init/destroy.
 //
-// spinCooldown packs exponential-backoff state into one lock-free uint32:
+// spinCooldown packs exponential-backoff state into one lock-free uint32
+// (per-channel for single-channel waits, per-selectCache for Select):
 //   - 0: hot — extended spinning allowed for queue-head waiters when a spare
 //     spinner slot is available (not written while already 0; cleared back to 0
 //     on a spin hit after a prior cold backoff).
@@ -144,16 +207,16 @@ func (s *chanSignal) waitFastDone() {
 //
 // For single-channel ops, only queue-head waiters (isHead == true) consume
 // extended spin slots so waiters queued behind another waiter sleep promptly.
-// For Select, the caller passes isHead = true if any selected case is at its
-// channel's queue head.
+// For Select, the caller passes isHead = true only when all non-nil cases are
+// at their channel's queue head.
 func (s *chanSignal) parkFast(spinCooldown *uint32, isHead bool) {
 	if st := atomic.Load(&s.notified); st >= sigWaking {
-		if st == sigWaking {
+		if st != sigDone {
 			s.waitFastDone()
 		}
 		return
 	}
-	const fastSpin = 32
+	const fastSpin = 64
 	firstLimit := chanSignalSpinLimit
 	if firstLimit > fastSpin {
 		firstLimit = fastSpin
@@ -166,7 +229,7 @@ func (s *chanSignal) parkFast(spinCooldown *uint32, isHead bool) {
 			if spinCooldown != nil && atomic.Load(spinCooldown) != 0 {
 				atomic.Store(spinCooldown, uint32(0))
 			}
-			if st == sigWaking {
+			if st != sigDone {
 				s.waitFastDone()
 			}
 			return
@@ -187,7 +250,7 @@ func (s *chanSignal) parkFast(spinCooldown *uint32, isHead bool) {
 					if spinCooldown != nil && cd != 0 {
 						atomic.Store(spinCooldown, uint32(0))
 					}
-					if st == sigWaking {
+					if st != sigDone {
 						s.waitFastDone()
 					}
 					return
@@ -219,16 +282,26 @@ func (s *chanSignal) parkFast(spinCooldown *uint32, isHead bool) {
 }
 
 func (s *chanSignal) readyFast() {
-	prev := atomic.Exchange(&s.notified, sigWaking)
-	if prev == sigSleeping {
-		chanAddressNotify(&s.notified)
+	// Fast path: waiter has not committed to OS sleep yet. Transition directly
+	// to sigDone with a single CAS so no kernel wake is issued and the waiter
+	// never enters waitFastDone.
+	if _, ok := atomic.CompareAndExchange(&s.notified, sigPending, sigDone); ok {
+		return
 	}
-	atomic.Store(&s.notified, sigDone)
+	// Waiter committed sigPending -> sigSleeping. Capture the static done
+	// bucket before publishing sigDone so s is never touched after sigDone.
+	bucket := chanDoneBucket(s)
+	atomic.Store(&s.notified, sigWaking)
+	chanAddressNotify(&s.notified)
+	if atomic.Exchange(&s.notified, sigDone) == sigWaitingDone {
+		atomic.Add(bucket, uint32(1))
+		chanAddressNotifyAll(bucket)
+	}
 }
 
 func (s *chanSignal) parkIdleFast() {
 	if st := atomic.Load(&s.notified); st >= sigWaking {
-		if st == sigWaking {
+		if st != sigDone {
 			s.waitFastDone()
 		}
 		return
@@ -240,7 +313,7 @@ func (s *chanSignal) parkIdleFast() {
 	}
 	for i := 0; i < spinLimit; i++ {
 		if st := atomic.Load(&s.notified); st >= sigWaking {
-			if st == sigWaking {
+			if st != sigDone {
 				s.waitFastDone()
 			}
 			return

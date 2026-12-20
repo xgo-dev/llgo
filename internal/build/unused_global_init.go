@@ -77,6 +77,7 @@ func configureUnusedGlobalInits(ctx *context, asmRoots *linkPruningInputs) {
 		slices.Sort(asmRoots.roots)
 		ctx.sizePruningRoots = slices.Compact(asmRoots.roots)
 	}
+	configureValueFormats(ctx, asmRoots)
 	addLinknameRoots(ctx.prog, exported)
 	ctx.frontendOptions.UnusedGlobalInits = cl.FindUnusedGlobalInits(ctx.progSSA, globalInitVisibility(ctx, exported))
 	if ctx.buildConf.Verbose || ctx.buildConf.PrintCommands {
@@ -254,11 +255,13 @@ func collectAsmGlobalInitReferences(ctx *context, pkg *packages.Package, exporte
 // skipped by the Plan 9 assembly compiler.
 func translatePruningAssembly(ctx *context, pkg *packages.Package, path string) (gllvm.Module, error) {
 	conf := ctx.buildConf
-	src, err := llplan9asm.ReadFileWithOverlay(conf.Overlay, path)
+	opt := plan9asmTranslateOptions(ctx)
+	src, err := preprocessPlan9AsmForPkg(ctx, pkg, path, opt)
 	if err != nil {
 		return gllvm.Module{}, err
 	}
-	tr, err := llplan9asm.TranslateSourceModuleForPkgWithOptions(pkg, path, src, conf.Goos, conf.Goarch, plan9asmTranslateOptions(conf, ctx.crossCompile.BuildTags))
+	opt.SourcePreprocessed = true
+	tr, err := llplan9asm.TranslateSourceModuleForPkgWithOptions(pkg, path, src, conf.Goos, conf.Goarch, opt)
 	if err != nil {
 		if strings.Contains(err.Error(), "no TEXT directive found") {
 			return gllvm.Module{}, nil

@@ -135,8 +135,10 @@ func (o *ltoFlag) Set(v string) error {
 	return nil
 }
 
+var PGO string
 var LTO ltoFlag
 var LTOPluginPath string
+var llvmPGO string
 
 func AddLTOFlag(fs *flag.FlagSet) {
 	LTO = ltoFlag{Mode: lto.Off}
@@ -214,6 +216,7 @@ func AddOptLevelFlags(fs *flag.FlagSet) {
 
 func AddBuildFlags(fs *flag.FlagSet) {
 	DeadcodeDrop = false
+	PGO = ""
 	PthreadStackSize = byteSizeFlag{}
 	fs.BoolVar(&ForceRebuild, "a", false, "Force rebuilding of packages that are already up-to-date")
 	fs.BoolVar(&PrintCommands, "x", false, "Print the commands")
@@ -222,12 +225,21 @@ func AddBuildFlags(fs *flag.FlagSet) {
 	}
 	AddOptLevelFlags(fs)
 	AddLTOFlag(fs)
+	llvmPGO = ""
+	fs.Func("llvmpgo", "LLVM IR profile-guided optimization: off, generate, or indexed profile path", func(value string) error {
+		if value == "" {
+			return fmt.Errorf("-llvmpgo requires off, generate, or an indexed profile path")
+		}
+		llvmPGO = value
+		return nil
+	})
 	fs.StringVar(&LTOPluginPath, "lto-pass-plugin", "", "Load an LLVM LTO pass plugin during full LTO (ELF lld or Mach-O ld64.lld)")
 	AddGlobalDCEFlag(fs)
 	addPCLNFlag(fs)
 	addWasmFinalFlags(fs)
 	addDebugArtifactFlag(fs)
 	fs.StringVar(&Tags, "tags", "", "Build tags")
+	fs.StringVar(&PGO, "pgo", "", "Profile-guided inlining: path to a pprof CPU profile, auto, or off")
 	fs.Var(&PthreadStackSize, "goroutine-stack-size", "Stack size for native threads and WebAssembly goroutines, e.g. 2MB (0 uses the platform default)")
 	fs.Var(&PthreadStackSize, "pthread-stack-size", "Alias for -goroutine-stack-size")
 	if buildenv.Dev {
@@ -398,6 +410,7 @@ func AddCmpTestFlags(fs *flag.FlagSet) {
 func UpdateConfig(conf *build.Config) error {
 	conf.CompilerHash = compilerhash.Value()
 	conf.Tags = Tags
+	conf.PGOProfile = PGO
 	conf.Verbose = Verbose
 	conf.PrintPackages = false
 	switch conf.Mode {
@@ -426,8 +439,14 @@ func UpdateConfig(conf *build.Config) error {
 	if LTO.Specified {
 		conf.LTO = LTO.Mode
 	}
+	if llvmPGO != "" {
+		conf.LLVMPGO = llvmPGO
+	}
 	if WasmStrip != "" {
 		conf.WasmStrip = build.WasmStripMode(WasmStrip)
+	}
+	if WasmFS != "" {
+		conf.WasmFS = build.WasmFSMode(WasmFS)
 	}
 	if PCLN.Specified {
 		conf.PCLNMode = PCLN.Mode

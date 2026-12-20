@@ -70,14 +70,10 @@ func check() int {
 					t.Fatal(err)
 				}
 				mod := pkg.Module()
-				mod.SetDataLayout(prog.DataLayout())
-				mod.SetTarget(target.triple)
-				options := llvm.NewPassBuilderOptions()
-				defer options.Dispose()
-				options.SetVerifyEach(true)
-				if err := mod.RunPasses("default<"+level.String()+">", prog.TargetMachine(), options); err != nil {
-					t.Fatal(err)
+				if level == optlevel.Os {
+					addTestOptSizeAttr(mod)
 				}
+				runModulePasses(t, prog, mod, "default<"+level.PipelineName()+">")
 				object, err := prog.TargetMachine().EmitToMemoryBuffer(mod, llvm.ObjectFile)
 				if err != nil {
 					t.Fatal(err)

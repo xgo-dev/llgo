@@ -6,7 +6,6 @@ import (
 	_ "unsafe"
 
 	llruntime "github.com/xgo-dev/llgo/runtime/internal/runtime"
-	"github.com/xgo-dev/llgo/runtime/internal/runtime/math"
 )
 
 // Keep the compatibility wrappers in this Windows-selected file parallel with
@@ -18,10 +17,7 @@ func fastrand() uint32 {
 }
 
 func rand() uint64 {
-	n := uint64(fastrand())
-	n += 0xa0761d6478bd642f
-	hi, lo := math.Mul64(n, n^0xe7037ed1a0b428db)
-	return hi ^ lo
+	return llruntime.Fastrand64()
 }
 
 // randn is a fast reduction of rand() to [0, n).

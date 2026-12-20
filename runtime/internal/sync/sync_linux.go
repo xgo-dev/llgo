@@ -19,6 +19,9 @@ func linuxWaitUint32Timeout(addr *uint32, value uint32, timeoutNs uint64) c.Int
 //go:linkname linuxWakeUint32 C.llgo_linux_wake_uint32
 func linuxWakeUint32(addr *uint32)
 
+//go:linkname linuxWakeUint32All C.llgo_linux_wake_uint32_all
+func linuxWakeUint32All(addr *uint32)
+
 //go:linkname linuxWaitErrnoRetryable C.llgo_linux_wait_errno_retryable
 func linuxWaitErrnoRetryable(err c.Int) c.Int
 
@@ -40,6 +43,11 @@ func WaitUint32Timeout(addr *uint32, value uint32, timeoutNs uint64) c.Int {
 // WakeUint32 wakes one thread waiting for addr.
 func WakeUint32(addr *uint32) {
 	linuxWakeUint32(addr)
+}
+
+// WakeUint32All wakes all threads waiting for addr.
+func WakeUint32All(addr *uint32) {
+	linuxWakeUint32All(addr)
 }
 
 // WaitErrnoRetryable reports whether err is a benign WaitUint32 /

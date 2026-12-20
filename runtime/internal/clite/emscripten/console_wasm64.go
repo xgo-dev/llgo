@@ -19,13 +19,18 @@ type wasiCIovec struct {
 //go:wasmimport wasi_snapshot_preview1 fd_write
 func wasiFDWrite(fd uint32, iov, count, written uint64) uint32
 
-func writeStderr(data c.Pointer, size uintptr) {
+func writeFD(fd uint32, data c.Pointer, size uintptr) (uintptr, uint32) {
 	iov := wasiCIovec{data: uint64(uintptr(data)), size: uint64(size)}
 	var written uint64
-	wasiFDWrite(
-		2,
+	errno := wasiFDWrite(
+		fd,
 		uint64(uintptr(unsafe.Pointer(&iov))),
 		1,
 		uint64(uintptr(unsafe.Pointer(&written))),
 	)
+	return uintptr(written), errno
+}
+
+func writeStderr(data c.Pointer, size uintptr) {
+	writeFD(2, data, size)
 }

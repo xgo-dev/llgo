@@ -374,6 +374,7 @@ type aFunction struct {
 
 	defer_           *aDefer
 	deferInitBlk     BasicBlock
+	deferNoSetjmp    bool
 	recoverToken     Expr
 	pendingLoopCases []loopDeferCase
 	nextDeferID      uintptr
@@ -831,6 +832,13 @@ func (p Function) SetRecover(blk BasicBlock) {
 // initialization is anchored instead of the function entry block.
 func (p Function) SetDeferInitBlock(blk BasicBlock) {
 	p.deferInitBlk = blk
+}
+
+// SetDeferNoSetjmp marks that no panic can reach any active defer in this
+// function, allowing open-coded defer lowering without sigsetjmp or runtime
+// defer-chain registration.
+func (p Function) SetDeferNoSetjmp(v bool) {
+	p.deferNoSetjmp = v
 }
 
 // -----------------------------------------------------------------------------

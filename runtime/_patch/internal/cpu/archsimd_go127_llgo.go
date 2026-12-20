@@ -1,4 +1,4 @@
-//go:build (amd64 || 386 || arm64) && !baremetal && go1.27
+//go:build (amd64 || 386) && !baremetal && go1.27
 
 package cpu
 
@@ -28,6 +28,10 @@ func llgoArchSIMDFeatures() uint64 {
 	}
 	if X86.HasAVX512VPOPCNTDQ {
 		features |= 1 << 15
+	}
+	// A VEX.128 carryless multiply needs PCLMULQDQ independently of the Go query.
+	if X86.HasPCLMULQDQ {
+		features |= 1 << 20
 	}
 	if X86.HasAVX512VPCLMULQDQ {
 		features |= 1 << 14

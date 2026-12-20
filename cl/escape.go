@@ -112,15 +112,27 @@ func (p *context) analyzeEscapeCached(cache *goescape.Cache) *goescape.Result {
 	})
 }
 
+// Use the same backing array for escape budgets and for make lowering.
+func (p *context) sliceStackBuffer(v *ssa.MakeSlice) *types.Array {
+	elem := v.Type().Underlying().(*types.Slice).Elem()
+	if lanes := simdSliceLanes(v.Cap); lanes != nil && types.Identical(elem, lanes.Elem()) {
+		return lanes
+	}
+	size := p.prog.SizeOf(p.type_(elem, llssa.GoDecl))
+	if size == 0 || size > llabi.SmallStackBufferSize {
+		return nil
+	}
+	return types.NewArray(elem, int64(llabi.SmallStackBufferSize/size))
+}
+
 func (p *context) escapeStackLayout(site ssa.Instruction, typ types.Type) (size, alignment uint64) {
 	switch v := site.(type) {
 	case *ssa.MakeSlice:
-		elem := typ.Underlying().(*types.Slice).Elem()
-		n := p.prog.SizeOf(p.type_(elem, llssa.GoDecl))
-		if n == 0 || n > llabi.SmallStackBufferSize {
+		buffer := p.sliceStackBuffer(v)
+		if buffer == nil {
 			return 0, 1
 		}
-		typ = types.NewArray(elem, int64(llabi.SmallStackBufferSize/n))
+		typ = buffer
 	case *ssa.Convert, *ssa.BinOp:
 		elem := types.Typ[types.Byte]
 		if _, conversion := site.(*ssa.Convert); conversion {
@@ -149,9 +161,11 @@ func (p *context) escapeStackLayout(site ssa.Instruction, typ types.Type) (size,
 func (p *context) escapeCallContract(fn *ssa.Function) (goescape.Summary, bool) {
 	_, name, kind := p.funcName(fn)
 	if kind == llgoInstr {
-		// Use the resolved instruction ID shared with call lowering. A visible
-		// Go body with a linkname is deliberately not consulted here.
-		return instructionEscapeContract(llgoInstrs[name], fn.Signature)
+		// The archsimd array intrinsics carry their borrowing contract on
+		// the declaration. Honor it below just as for assembly functions.
+		if id := llgoInstrs[name]; id != llgoSIMD {
+			return instructionEscapeContract(id, fn.Signature)
+		}
 	}
 	if len(fn.Blocks) == 0 && hasFuncDirective(fn, "go:noescape") {
 		summary := signatureEscapeSummary(fn.Signature)
@@ -197,14 +211,13 @@ func (p *context) forceEscapeHeap(site ssa.Instruction, typ types.Type) string {
 	if value, ok := site.(ssa.Value); ok && freshNilAppendAllocation(value) {
 		return "fresh append result storage"
 	}
-	switch site.(type) {
+	switch v := site.(type) {
 	case *ssa.MakeSlice:
-		elem := typ.Underlying().(*types.Slice).Elem()
-		size := p.prog.SizeOf(p.type_(elem, llssa.GoDecl))
-		if size == 0 || size > llabi.SmallStackBufferSize {
+		buffer := p.sliceStackBuffer(v)
+		if buffer == nil {
 			return "no small slice stack buffer"
 		}
-		typ = types.NewArray(elem, int64(llabi.SmallStackBufferSize/size))
+		typ = buffer
 	case *ssa.Convert, *ssa.BinOp:
 		// These implicit allocations contain scalar characters, not the
 		// pointer-bearing string/slice header used to describe the result.

@@ -5,6 +5,7 @@ package runtime
 import (
 	"github.com/xgo-dev/llgo/runtime/internal/pollbudget"
 	"github.com/xgo-dev/llgo/runtime/internal/sync/atomic"
+	"github.com/xgo-dev/llgo/runtime/internal/wasmsync"
 	"github.com/xgo-dev/llgo/runtime/internal/wasmworkers"
 )
 
@@ -13,6 +14,30 @@ import (
 // exhausted budget must not reenter Gosched, and a concurrent GC must stop
 // the caller in place until it has actually been inserted into the queue.
 func ExerciseWasmRunqueueTransitionForTesting(collect func()) {
+	exerciseWasmLockForTesting(&currentWasmWorker().lock, collect, goschedBackend)
+}
+
+// WasmSelectPolledTimersForTesting observes timer dispatch on worker zero
+// while a select is waiting for its second channel lock.
+func WasmSelectPolledTimersForTesting(collect func()) bool {
+	a, b := NewChan(0, 0), NewChan(0, 0)
+	if a.sortKey() > b.sortKey() {
+		a, b = b, a
+	}
+	polled := false
+	exerciseWasmLockForTesting(&b.mutex.mutex, collect, func() {
+		hooks := loadWasmEventHooks()
+		RegisterWasmTimerHooks(func() {
+			polled = true
+			hooks.pollTimerEvents()
+		}, hooks.timerWait)
+		TrySelect(ChanOp{C: a}, ChanOp{C: b})
+		RegisterWasmTimerHooks(hooks.pollTimers, hooks.timerWait)
+	})
+	return polled
+}
+
+func exerciseWasmLockForTesting(lock *wasmsync.Mutex, collect, operation func()) {
 	gp := getg()
 	worker := currentWasmWorker()
 	var held uint32
@@ -21,13 +46,16 @@ func ExerciseWasmRunqueueTransitionForTesting(collect func()) {
 	go func() {}() // leave runnable work to trigger the preemptive slow path
 	gp.context.platform.spawnWorker = &wasmMultiSched.workers[1]
 	go func() {
-		worker.lock.Lock(nil)
+		lock.Lock(nil)
 		atomic.Store(&held, uint32(1))
 		wasmworkers.Wake(&held)
-		// Give the caller time to reach its contended enqueue before GC.
+		for !lock.Contended() {
+			wasmworkers.Wait(&held, 1, 1_000_000)
+		}
+		// Allow an ordinary contention poll before requesting a GC stop.
 		wasmworkers.Wait(&held, 1, 50_000_000)
 		collect()
-		worker.lock.Unlock()
+		lock.Unlock()
 	}()
 	gp.context.platform.spawnWorker = previous
 	for atomic.Load(&held) == 0 {
@@ -35,6 +63,6 @@ func ExerciseWasmRunqueueTransitionForTesting(collect func()) {
 	}
 	budget := worker.safepointBudget
 	worker.safepointBudget = pollbudget.New(1)
-	goschedBackend()
+	operation()
 	worker.safepointBudget = budget
 }

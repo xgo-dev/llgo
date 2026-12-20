@@ -65,6 +65,8 @@ executables; development- and test-only modules are not included.
 | `github.com/goplus/cobra` | [Apache-2.0](LICENSES/Cobra-Apache-2.0.txt); compiled `pflag` package: [BSD-3-Clause](LICENSES/Cobra-pflag-BSD-3-Clause.txt) |
 | `github.com/mattn/go-tty` | [MIT](LICENSES/GoTTY-MIT.txt) |
 | `github.com/qiniu/x` | [Apache-2.0](LICENSES/Qiniu-X-Apache-2.0.txt) |
+| `github.com/tdewolff/minify/v2` | [MIT](LICENSES/Minify-MIT.txt) |
+| `github.com/tdewolff/parse/v2` | [MIT](LICENSES/Parse-MIT.txt) |
 | `github.com/xgo-dev/llvm` | [Apache-2.0 WITH LLVM-exception](LICENSES/XGo-LLVM-Apache-2.0-WITH-LLVM-exception.txt) |
 | `github.com/xgo-dev/plan9asm` | [Apache-2.0](LICENSES/XGo-Plan9Asm-Apache-2.0.txt) |
 | `go.bug.st/serial` | [BSD-3-Clause](LICENSES/Go-Serial-BSD-3-Clause.txt) |
@@ -73,17 +75,22 @@ executables; development- and test-only modules are not included.
 
 ## LLVM/Clang
 
-LLGo can download the Espressif-maintained ESP LLVM/Clang 22 toolchain
-[`22.1.4_20260905`](https://github.com/goplus/espressif-llvm-project-prebuilt/releases/tag/22.1.4_20260905).
+LLGo can download the Espressif-maintained ESP LLVM/Clang 23 toolchain
+[`23.1.6_20261118.4`](https://github.com/xgo-dev/espressif-llvm-project-prebuilt/releases/tag/23.1.6_20261118.4).
 
-Current LLGo release archives use the LLVM 22 payload and include it under
+Current LLGo release archives use the LLVM 23 payload and include it under
 `crosscompile/clang`. Darwin and Linux executables dynamically link its LLVM
-library. Windows MSVC executables statically link the official LLVM 22.1.8
-development libraries; Windows MinGW executables carry their MSYS2 LLVM and
-transitive runtime DLLs in `bin`, with the component licenses preserved under
-`LICENSES/windows-runtime`. Each ESP payload includes `THIRD-PARTY-LICENSES.txt`
+library. Windows executables statically link LLVM 23.1.6 development libraries:
+the official SDK for amd64/arm64, and the separately built i686 SDK for 386.
+The same host compiler serves both native ABI profiles. Bundled runtime DLLs
+carry their component licenses under `LICENSES/windows-runtime`.
+Each ESP payload includes `THIRD-PARTY-LICENSES.txt`
 and the component license texts for LLVM, Clang, LLD, compiler-rt, libc++,
 libc++abi, and libunwind.
+
+The macOS/arm64 and Linux/amd64 ESP payloads include the compiler-rt
+instrumentation profile library. Its license is in
+`crosscompile/clang/third-party-licenses/COMPILER-RT-LICENSE.txt`.
 
 LLVM, Clang, LLD, libc++, libc++abi, libunwind, compiler-rt, and other
 LLVM-project components are licensed under Apache License 2.0 with LLVM
@@ -120,6 +127,14 @@ their own redistribution requirements. Distributors of those outputs should
 retain the applicable license and copyright notices from the cached source;
 in particular, picolibc and ESP newlib use per-file notices collected by their
 upstream `COPYING` files.
+
+## WASI compact allocator
+
+The WASI size link can use emmalloc from the wasi-libc revision
+`574b88da481569b65a237cb80daf9a2d5aeaf82d` bundled with WASI SDK 25.
+LLGo adapts the allocator for the compact single-mutator WASI link. The
+allocator is distributed under the MIT or University of Illinois/NCSA license.
+See `runtime/internal/runtime/tinygogc/_wasi_allocator/LICENSE`.
 
 ## External tools and system libraries
 

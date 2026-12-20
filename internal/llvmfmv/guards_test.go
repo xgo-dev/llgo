@@ -257,8 +257,9 @@ define void @fast() { ret void }
 `)
 				base, fast := m.NamedFunction("base"), m.NamedFunction("fast")
 				emitDispatch(m, newSourceInfo(m), m.NamedFunction("root"), dispatchPlan{
-					baseline: base,
-					choices:  []dispatchChoice{{bits: p.runtimeBit, fn: fast}},
+					forwarding: llvm.TailCallKindMustTail,
+					baseline:   base,
+					choices:    []dispatchChoice{{bits: p.runtimeBit, fn: fast}},
 				})
 				want := base
 				if published&p.runtimeBit != 0 {

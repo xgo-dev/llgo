@@ -195,3 +195,30 @@ func TestSIMD256BridgeCalls(t *testing.T) {
 		}
 	}
 }
+
+func TestSIMD512Average(t *testing.T) {
+	if !archsimd.X86.AVX512() {
+		t.Skip("requires AVX512")
+	}
+	var a, b, words [32]uint16
+	var c, d, bytes [64]uint8
+	bounds := [...]uint16{0, 1, 2, 0x7fff, 0x8000, 0xfffe, 0xffff}
+	for i := range c {
+		c[i], d[i] = uint8(bounds[i%len(bounds)]), uint8(bounds[i/len(bounds)%len(bounds)])
+	}
+	for i := range a {
+		a[i], b[i] = bounds[i%len(bounds)], bounds[(i+i/len(bounds))%len(bounds)]
+	}
+	archsimd.LoadUint8x64Array(&c).Average(archsimd.LoadUint8x64Array(&d)).StoreArray(&bytes)
+	archsimd.LoadUint16x32Array(&a).Average(archsimd.LoadUint16x32Array(&b)).StoreArray(&words)
+	for i, v := range bytes {
+		if want := uint8((uint16(c[i]) + uint16(d[i]) + 1) / 2); v != want {
+			t.Fatalf("byte average(%d,%d) = %d, want %d", c[i], d[i], v, want)
+		}
+	}
+	for i, v := range words {
+		if want := uint16((uint32(a[i]) + uint32(b[i]) + 1) / 2); v != want {
+			t.Fatalf("word average(%d,%d) = %d, want %d", a[i], b[i], v, want)
+		}
+	}
+}

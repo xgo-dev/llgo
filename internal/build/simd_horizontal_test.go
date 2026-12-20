@@ -82,7 +82,7 @@ func guarded(x,y archsimd.Float32x8) archsimd.Float32x8 {
 					if fn.IsNil() {
 						t.Fatalf("missing %s", name)
 					}
-					body := fn.String()
+					body := simdIRWithMethodBodies(fn)
 					op := strings.ToLower(target.operation) + " <"
 					if strings.HasPrefix(typ, "Float") {
 						op = "f" + op

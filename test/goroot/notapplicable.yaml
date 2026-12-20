@@ -17,6 +17,9 @@ not_applicable:
     case: fixedbugs/issue75764.go
     reason: "not applicable: this case asserts cmd/compile's promoted-interface-wrapper tail-call optimization through a wall-clock ratio for 1,000 versus 10,000 wrappers; LLGo delegates optimization to LLVM and does not require gc's constant-time wrapper-chain performance, so this compiler-specific optimization benchmark is outside language compatibility goals"
   - directive: run
+    case: fixedbugs/issue79909.go
+    reason: "not applicable: this case requires gc's exact capacity after four int64 appends; LLGo rounds slice growth to its allocator's size classes, and matching gc's capacity is outside its compatibility goals. TestSliceRangeAfterAppendReallocation checks the same range semantics with an explicit capacity bound."
+  - directive: run
     case: finprofiled.go
     reason: "not applicable: this case requires gc's 16-byte tiny allocator blocks and private MemProfile bookkeeping for finalizer-resurrected subobjects; LLGo uses BDWGC or tinygogc without that allocator/profile mechanism, so reproducing it is not an LLGo compatibility goal"
   - directive: run

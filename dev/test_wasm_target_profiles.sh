@@ -89,7 +89,8 @@ build_wasi wasi wasi
 for goos in js wasip1; do
 	GOOS="${goos}" GOARCH=wasm go build -o "${work_dir}/gc-${goos}.wasm" "${fixture}"
 done
-GOMAXPROCS=1 "${node_cmd}" "$(go env GOROOT)/lib/wasm/wasm_exec_node.js" "${work_dir}/gc-js.wasm"
+GOMAXPROCS=1 "${repo_root}/dev/run_go_js_wasm.sh" \
+    "${node_cmd}" "$(go env GOROOT)/lib/wasm/wasm_exec_node.js" "${work_dir}/gc-js.wasm"
 GOMAXPROCS=1 "${wasmer_cmd}" run "${work_dir}/gc-wasip1.wasm"
 
 raw_wasi="${work_dir}/raw-wasip1.wasm"

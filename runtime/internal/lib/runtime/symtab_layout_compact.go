@@ -11,7 +11,12 @@ const (
 	runtimeFuncInfoShortIDs = 1 << iota
 	runtimeFuncInfoShortOffsets
 	runtimeFuncInfoPackedRecords
+	runtimeFuncInfoPrebuiltOnly
 )
+
+func funcInfoPrebuiltOnly() bool {
+	return runtimeFuncInfoLayout&runtimeFuncInfoPrebuiltOnly != 0
+}
 
 // The synthetic entry object sets these bits for the linked metadata. Runtime
 // archives in this profile can consume either width and share the same cache.

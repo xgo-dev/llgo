@@ -40,7 +40,11 @@ func hasAttribute(fn llvm.Value, name string) bool {
 	return !fn.GetStringAttributeAtIndex(-1, name).IsNil()
 }
 
-func checkedQuery(fn llvm.Value) string {
+func emptyReceiver(t llvm.Type) bool {
+	return t.TypeKind() == llvm.StructTypeKind && t.StructElementTypesCount() == 0
+}
+
+func checkedQueryFor(fn llvm.Value, validReceiver func(llvm.Type) bool) string {
 	if fn.IsNil() || fn.IsAFunction().IsNil() {
 		return ""
 	}
@@ -60,7 +64,7 @@ func checkedQuery(fn llvm.Value) string {
 	if len(params) != 1 {
 		return ""
 	}
-	if x86ABIFor(fn.GlobalParent()).queryReceiver(params[0]) {
+	if validReceiver(params[0]) {
 		return name
 	}
 	return ""
@@ -122,15 +126,21 @@ func supported(fn llvm.Value) bool {
 	return true
 }
 
-// Run folds x86 CPU predicates guaranteed by the resolved GOAMD64 baseline
-// and specializes local SIMD work. It runs after ABI
+// Run specializes local SIMD work for the resolved architecture baseline.
+// It runs after ABI
 // lowering and before target optimization, including in O0 and ModeGen builds.
 // baseline is the resolved compilation target, independent of the host CPU.
-// A successful run marks the module after wide ABI lowering. Later calls
+// A successful run marks the module after specialization. Later calls
 // skip the module, including its generated dispatchers and implementations.
 func Run(mod llvm.Module, baseline string) error {
 	arch, _, _ := strings.Cut(mod.Target(), "-")
-	if arch != "x86_64" && arch != "amd64" && arch != "x86_64h" {
+	var plan func(llvm.Module, string) error
+	switch arch {
+	case "x86_64", "amd64", "x86_64h":
+		plan = planX86
+	case "aarch64", "arm64":
+		plan = planARM64
+	default:
 		return nil
 	}
 	if mod.NamedMetadataNumOperands(moduleDone) != 0 {
@@ -140,6 +150,14 @@ func Run(mod llvm.Module, baseline string) error {
 		(mask.IsAGlobalVariable().IsNil() || mask.GlobalValueType() != mod.Context().Int64Type()) {
 		return fmt.Errorf("SIMD FMV symbol collision: %s", featureSymbol)
 	}
+	if err := plan(mod, baseline); err != nil {
+		return err
+	}
+	mod.AddNamedMetadataOperand(moduleDone, mod.Context().MDNode(nil))
+	return nil
+}
+
+func planX86(mod llvm.Module, baseline string) error {
 	abi := newWideABI(mod)
 	defer abi.data.Dispose()
 	switch baseline {
@@ -147,11 +165,7 @@ func Run(mod llvm.Module, baseline string) error {
 	default:
 		return fmt.Errorf("SIMD FMV invalid GOAMD64 baseline: %s", baseline)
 	}
-	if err := planVersions(abi, baseline); err != nil {
-		return err
-	}
-	mod.AddNamedMetadataOperand(moduleDone, mod.Context().MDNode(nil))
-	return nil
+	return planVersions(abi, baseline)
 }
 
 func simplifyGuards(fn llvm.Value) {
@@ -184,8 +198,9 @@ type dispatchChoice struct {
 }
 
 type dispatchPlan struct {
-	baseline llvm.Value
-	choices  []dispatchChoice
+	baseline   llvm.Value
+	choices    []dispatchChoice
+	forwarding llvm.TailCallKind
 }
 
 func (p dispatchPlan) selectBody(b llvm.Builder, features llvm.Value) llvm.Value {
@@ -252,7 +267,7 @@ func emitDispatch(mod llvm.Module, source *sourceInfo, fn llvm.Value, plan dispa
 	target := b.CreateLoad(fn.Type(), slot, "target")
 	target.SetAlignment(8)
 	target.SetOrdering(llvm.AtomicOrderingMonotonic)
-	tailReturn(b, fn, target)
+	plan.tailReturn(b, fn, target)
 	fn.RemoveUnreachableBlocks()
 
 	old := resolver.EntryBasicBlock()
@@ -275,18 +290,18 @@ func emitDispatch(mod llvm.Module, source *sourceInfo, fn llvm.Value, plan dispa
 	// Do not cache a pre-initialization fallback. Keep only this edge opaque:
 	// the resolver must remain tail-only, while ordinary callers may inline
 	// either implementation when their target features are compatible.
-	call := tailReturn(b, resolver, plan.baseline)
+	call := plan.tailReturn(b, resolver, plan.baseline)
 	call.AddCallSiteAttribute(-1, ctx.CreateEnumAttribute(llvm.AttributeKindID("noinline"), 0))
 	b.SetInsertPointAtEnd(selectImpl)
 	selected := plan.selectBody(b, features)
 	publish := b.CreateStore(selected, slot)
 	publish.SetAlignment(8)
 	publish.SetOrdering(llvm.AtomicOrderingMonotonic)
-	tailReturn(b, resolver, selected)
+	plan.tailReturn(b, resolver, selected)
 	resolver.RemoveUnreachableBlocks()
 }
 
-func tailReturn(b llvm.Builder, fn, target llvm.Value) llvm.Value {
+func (p dispatchPlan) tailReturn(b llvm.Builder, fn, target llvm.Value) llvm.Value {
 	call := b.CreateCall(fn.GlobalValueType(), target, fn.Params(), "")
 	call.SetInstructionCallConv(fn.FunctionCallConv())
 	// Forward parameter/return ABI attributes, not function optimization policy.
@@ -295,11 +310,29 @@ func tailReturn(b llvm.Builder, fn, target llvm.Value) llvm.Value {
 			call.AddCallSiteAttribute(index, attr)
 		}
 	}
-	call.SetTailCallKind(x86ABIFor(fn.GlobalParent()).forwardingKind(fn))
+	call.SetTailCallKind(p.forwarding)
 	if fn.GlobalValueType().ReturnType().TypeKind() == llvm.VoidTypeKind {
 		b.CreateRetVoid()
 	} else {
 		b.CreateRet(call)
 	}
 	return call
+}
+
+func cloneBody(fn llvm.Value, suffix string, source *sourceInfo) llvm.Value {
+	body := fn.CloneFunction()
+	body.SetName(fn.Name() + suffix)
+	body.SetLinkage(llvm.InternalLinkage)
+	body.RemoveStringAttributeAtIndex(-1, InlineEntryAttribute)
+	source.clone(fn, body)
+	return body
+}
+
+func checkVersionSymbols(mod llvm.Module, fn llvm.Value, suffixes []string) error {
+	for _, suffix := range suffixes {
+		if name := fn.Name() + suffix; !mod.NamedValue(name).IsNil() {
+			return fmt.Errorf("SIMD FMV symbol collision: %s", name)
+		}
+	}
+	return nil
 }

@@ -31,7 +31,7 @@ func copyTraceFaultValue(x, y *traceFaultValue) {
 func enterRecoverableFaultTest(t *testing.T) bool {
 	return enterWindowsFaultTest(
 		t, recoverableFaultChildEnv,
-		"^TestRecoverAfterFaultPreservesNamedResult$",
+		"^"+t.Name()+"$",
 	)
 }
 

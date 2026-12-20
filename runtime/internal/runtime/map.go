@@ -378,7 +378,7 @@ func makeBucketArray(t *maptype, b uint8, dirtyalloc unsafe.Pointer) (buckets un
 		if t.Bucket.PtrBytes != 0 {
 			memclrHasPointers(buckets, size)
 		} else {
-			memclrNoHeapPointers(buckets, size)
+			MemclrNoHeapPointers(buckets, size)
 		}
 	}
 
@@ -766,7 +766,7 @@ search:
 			} else if t.Elem.PtrBytes != 0 {
 				memclrHasPointers(e, t.Elem.Size_)
 			} else {
-				memclrNoHeapPointers(e, t.Elem.Size_)
+				MemclrNoHeapPointers(e, t.Elem.Size_)
 			}
 			b.tophash[i] = emptyOne
 			// If the bucket now ends in a bunch of emptyOne states,

@@ -1,0 +1,8 @@
+# Go 1.27.0: tests in simd/archsimd that use export_test.go.
+TestConcatSelectedConstant64
+TestConcatSelectedConstantGrouped64
+TestConcatSelectedConstant32
+TestConcatSelectedConstantGrouped32
+TestTern
+TestSelect2x4x32
+TestSelect2x8x32Grouped

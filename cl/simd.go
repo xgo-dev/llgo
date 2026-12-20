@@ -4,8 +4,10 @@ import (
 	"fmt"
 	"go/ast"
 	"go/types"
+	"slices"
 	"strings"
 
+	"github.com/xgo-dev/llgo/internal/optlevel"
 	llssa "github.com/xgo-dev/llgo/ssa"
 	"golang.org/x/tools/go/ssa"
 )
@@ -308,6 +310,169 @@ func simdPartialLoadType(f *ssa.Function, arch string) types.Type {
 	return result
 }
 
+// A fixed-width bridge wrapper only converts types around a direct call to
+// the same archsimd operation. The emulated representation has its own body.
+func forwardedArchSIMD(fn *ssa.Function) *ssa.Function {
+	if len(fn.Blocks) != 1 {
+		return nil
+	}
+	var target *ssa.Function
+	for _, instr := range fn.Blocks[0].Instrs {
+		switch instr := instr.(type) {
+		case *ssa.Call:
+			callee := instr.Call.StaticCallee()
+			if target != nil || callee == nil || callee.Pkg == nil ||
+				callee.Pkg.Pkg.Path() != "simd/archsimd" || callee.Name() != fn.Name() {
+				return nil
+			}
+			target = callee
+		case *ssa.ChangeType, *ssa.Return, *ssa.DebugRef:
+		default:
+			return nil
+		}
+	}
+	return target
+}
+
+// Expose fixed-width lane counts, checked loads and bridge arithmetic to LLVM
+// even after the caller has exhausted its ordinary body import budget.
+func prioritySIMDInline(fn *ssa.Function) bool {
+	switch fn.Pkg.Pkg.Path() {
+	case "simd/internal/bridge":
+		fn = forwardedArchSIMD(fn)
+		if fn == nil {
+			return false
+		}
+		switch fn.Name() {
+		case "Add", "Sub", "Mul", "Div":
+			if recv := fn.Signature.Recv(); recv != nil {
+				_, numeric := llssa.SIMDNumericShape(recv.Type())
+				return numeric && simdOperations[simdKey{"numeric", fn.Name()}].matches(fn.Signature, recv.Type())
+			}
+			return false
+		}
+	case "simd/archsimd":
+	default:
+		return false
+	}
+	sig := fn.Signature
+	if sig.Results().Len() != 1 {
+		return false
+	}
+	result := sig.Results().At(0).Type()
+	if recv := sig.Recv(); recv != nil {
+		if fn.Name() != "Len" || sig.Params().Len() != 0 || !types.Identical(result, types.Typ[types.Int]) {
+			return false
+		}
+		_, ok := llssa.SIMDVectorShape(recv.Type())
+		return ok
+	}
+	if sig.Params().Len() != 1 {
+		return false
+	}
+	lanes, ok := llssa.SIMDNumericShape(result)
+	return ok && fn.Name() == "Load"+types.Unalias(result).(*types.Named).Obj().Name() &&
+		types.Identical(sig.Params().At(0).Type(), types.NewSlice(lanes.Elem()))
+}
+
+// At O2 and O3, a loop-header PHI of a named simd/internal/bridge type can use
+// the same-named numeric archsimd vector if their underlying types are identical.
+// Bridge function boundaries still use the Go storage type.
+func simdLoopPhiType(v *ssa.Phi, level optlevel.Level) types.Type {
+	if level != optlevel.O2 && level != optlevel.O3 {
+		return nil
+	}
+	vector := bridgeNumericVector(v.Type())
+	if vector == nil {
+		return nil
+	}
+	block := v.Block()
+	// An incoming edge is a back edge when this block dominates its predecessor.
+	if !slices.ContainsFunc(block.Preds, block.Dominates) {
+		return nil
+	}
+	return vector
+}
+
+func bridgeNumericVector(typ types.Type) types.Type {
+	named, ok := types.Unalias(typ).(*types.Named)
+	if !ok || named.Obj().Pkg() == nil || named.Obj().Pkg().Path() != "simd/internal/bridge" {
+		return nil
+	}
+	for _, pkg := range named.Obj().Pkg().Imports() {
+		if pkg.Path() != "simd/archsimd" {
+			continue
+		}
+		obj, ok := pkg.Scope().Lookup(named.Obj().Name()).(*types.TypeName)
+		if !ok || !types.Identical(named.Underlying(), obj.Type().Underlying()) {
+			return nil
+		}
+		if _, ok := llssa.SIMDNumericShape(obj.Type()); ok {
+			return obj.Type()
+		}
+	}
+	return nil
+}
+
+// Size the temporary from the fixed-width receiver even if the body of Len
+// comes from a cached dependency. The call still supplies the actual capacity.
+func simdSliceLanes(capacity ssa.Value) *types.Array {
+	call, ok := capacity.(*ssa.Call)
+	if !ok {
+		return nil
+	}
+	fn := call.Call.StaticCallee()
+	if fn == nil || fn.Name() != "Len" || fn.Signature.Recv() == nil || fn.Signature.Params().Len() != 0 {
+		return nil
+	}
+	recv := fn.Signature.Recv().Type()
+	if vector := bridgeNumericVector(recv); vector != nil {
+		recv = vector
+	}
+	lanes, ok := llssa.SIMDNumericShape(recv)
+	if !ok {
+		return nil
+	}
+	return lanes
+}
+
+func simdOperationKey(name string, sig *types.Signature) (simdKey, types.Type) {
+	if recv := sig.Recv(); recv != nil {
+		if _, ok := llssa.SIMDNumericShape(recv.Type()); ok {
+			return simdKey{"numeric", name}, recv.Type()
+		}
+		if _, ok := llssa.SIMDMaskShape(recv.Type()); ok {
+			return simdKey{"mask", name}, recv.Type()
+		}
+	} else if sig.Results().Len() == 1 {
+		return simdKey{name: name}, sig.Results().At(0).Type()
+	}
+	return simdKey{}, nil
+}
+
+// These operations lower directly to vector IR on all SIMD targets. Use the
+// resolved operation because ToBits reinterprets a vector but packs a mask.
+func isCheapSIMDIntrinsic(fn *ssa.Function) bool {
+	obj, ok := fn.Object().(*types.Func)
+	if !ok || obj.Pkg() == nil || obj.Pkg().Path() != "simd/archsimd" || !types.Identical(fn.Signature, obj.Type()) {
+		return false
+	}
+	key, vector := simdOperationKey(obj.Name(), fn.Signature)
+	op, ok := simdOperations[key]
+	if !ok {
+		return false
+	}
+	switch op.op {
+	case llssa.SIMDLoad, llssa.SIMDStore, llssa.SIMDBitcast,
+		llssa.SIMDBlend, llssa.SIMDBitSelect, llssa.SIMDBitSelectNot,
+		llssa.SIMDShiftAllLeft, llssa.SIMDShiftAllRight,
+		llssa.SIMDEqual, llssa.SIMDNotEqual, llssa.SIMDLess, llssa.SIMDLessEqual, llssa.SIMDGreater, llssa.SIMDGreaterEqual,
+		llssa.SIMDAnd, llssa.SIMDOr, llssa.SIMDXor, llssa.SIMDAndNot, llssa.SIMDOrNot, llssa.SIMDNot:
+		return op.matches(fn.Signature, vector)
+	}
+	return false
+}
+
 // Resolve only declared official operations, never synthetic wrapper names.
 // Direct calls and calls inside the existing SSA wrappers use this same path.
 func lookupSIMD(fn *ssa.Function, arch string) (simdOperation, bool) {
@@ -342,20 +507,7 @@ func lookupSIMD(fn *ssa.Function, arch string) (simdOperation, bool) {
 		}
 		return fallback()
 	}
-	key := simdKey{name: obj.Name()}
-	var vector types.Type
-	if recv := sig.Recv(); recv != nil {
-		vector = recv.Type()
-		if _, ok := llssa.SIMDNumericShape(vector); ok {
-			key.receiver = "numeric"
-		} else if _, ok := llssa.SIMDMaskShape(vector); ok {
-			key.receiver = "mask"
-		} else {
-			return fallback()
-		}
-	} else if sig.Results().Len() == 1 {
-		vector = sig.Results().At(0).Type()
-	}
+	key, vector := simdOperationKey(obj.Name(), sig)
 	desc, ok := simdOperations[key]
 	if arch == "arm64" && key == (simdKey{"numeric", "MulAdd"}) {
 		lanes, _ := llssa.SIMDNumericShape(vector)
@@ -367,7 +519,7 @@ func lookupSIMD(fn *ssa.Function, arch string) (simdOperation, bool) {
 		return fallback()
 	}
 	switch desc.op {
-	case llssa.SIMDShiftSaturated, llssa.SIMDReduceSum, llssa.SIMDReduceMin, llssa.SIMDReduceMax:
+	case llssa.SIMDCarrylessMultiplyLo, llssa.SIMDShiftSaturated, llssa.SIMDReduceSum, llssa.SIMDReduceMin, llssa.SIMDReduceMax:
 		if arch != "arm64" {
 			return fallback()
 		}
@@ -865,17 +1017,54 @@ func (d simdOperation) supportsWide() bool {
 	return false
 }
 
-func (p *context) simdOperation(fn *ssa.Function) (simdOperation, bool) {
-	desc, ok := lookupSIMD(fn, p.prog.Target().GOARCH)
-	return desc, ok && desc.op != llssa.SIMDUnimplemented
+func (p *context) foldTargetSIMDCall(b llssa.Builder, fn *ssa.Function, args []ssa.Value) (llssa.Expr, bool) {
+	if p.prog.Target().GOARCH == "amd64" {
+		return p.foldX86SIMDShuffle(b, fn, args)
+	}
+	return llssa.Expr{}, false
+}
+
+func (p *context) inlineSIMDOperation(fn *ssa.Function) (simdOperation, bool) {
+	target := p.prog.Target()
+	desc, ok := lookupSIMD(fn, target.GOARCH)
+	if !ok || desc.op == llssa.SIMDUnimplemented || desc.op == llssa.SIMDCarrylessMultiplyLo {
+		return desc, false
+	}
+	mark, _ := guardedSIMDMethod(target, fn, desc.op)
+	return desc, mark == nil
 }
 
 func (p *context) simdCall(b llssa.Builder, fn *ssa.Function, args []ssa.Value) llssa.Expr {
-	desc, ok := p.simdOperation(fn)
+	desc, ok := p.inlineSIMDOperation(fn)
 	if !ok {
 		panic("invalid SIMD intrinsic")
 	}
 	return b.SIMD(desc.op, p.simdResultType(fn.Signature), p.compileValues(b, args, fnNormal)...)
+}
+
+func (p *context) buildSIMDMethodBody(fn llssa.Function, f *ssa.Function, simd simdOperation) {
+	b := fn.MakeBody(1)
+	if simd.op == llssa.SIMDUnimplemented {
+		b.SIMD(simd.op, p.prog.Void(), b.Str(fn.Name()))
+		b.Unreachable()
+	} else {
+		n := f.Signature.Params().Len()
+		if f.Signature.Recv() != nil {
+			n++
+		}
+		args := make([]llssa.Expr, n)
+		for i := range args {
+			args[i] = fn.Param(i)
+		}
+		result := b.SIMD(simd.op, p.simdResultType(f.Signature), args...)
+		if f.Signature.Results().Len() == 0 {
+			b.Return()
+		} else {
+			b.Return(result)
+		}
+	}
+	b.EndBuild()
+	b.Dispose()
 }
 
 func (p *context) simdResultType(sig *types.Signature) llssa.Type {

@@ -26,6 +26,7 @@ type initialBuildGroup struct {
 // A plan crosses the analysis lifetime boundary without retaining its graph.
 // Trace ownership moves to Build so its parent span still encloses the children.
 type initialBuildPlan struct {
+	llvmProfile       *llvmProfile // snapshot owned by this invocation, shared with retries and children
 	invocations       []Invocation
 	finishTrace       func()
 	sourceOverlayFile string

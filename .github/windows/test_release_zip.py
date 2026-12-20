@@ -1,3 +1,4 @@
+import shutil
 import tempfile
 from pathlib import Path
 import unittest
@@ -37,6 +38,24 @@ class ReleaseZIPTests(unittest.TestCase):
             self.assertEqual(info.compress_type, zipfile.ZIP_STORED)
             self.assertEqual(info.compress_size, payload.stat().st_size)
             self.assertEqual(archive.read(info), payload.read_bytes())
+
+    def test_strong_compiler_compression_replaces_previous_archive(self):
+        seven_zip = shutil.which('7z') or shutil.which('7zz')
+        if not seven_zip:
+            self.skipTest('7-Zip is unavailable')
+        compiler = self.stage / 'bin/llgo.exe'
+        compiler.write_bytes(b'compressible compiler contents' * 1024)
+        payload = self.stage / 'payload.tar.xz'
+        payload.write_bytes(b'already compressed')
+        with zipfile.ZipFile(self.archive, 'w') as archive:
+            archive.writestr('obsolete', b'previous release')
+        release_zip.create(self.stage, self.archive, seven_zip)
+        with zipfile.ZipFile(self.archive) as archive:
+            self.assertNotIn('obsolete', archive.namelist())
+            self.assertEqual(archive.getinfo('bin/llgo.exe').compress_type, zipfile.ZIP_DEFLATED)
+            self.assertEqual(archive.getinfo(payload.name).compress_type, zipfile.ZIP_STORED)
+            archive.extractall(self.root / 'extracted')
+        release_zip.verify(self.archive, self.root / 'extracted')
 
     def test_deflated_directory_regression(self):
         release_zip.create(self.stage, self.archive)

@@ -19,6 +19,7 @@ package build
 import (
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -27,6 +28,8 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/xgo-dev/llgo/cl"
+	"github.com/xgo-dev/llgo/internal/abi"
 	"github.com/xgo-dev/llgo/internal/env"
 	"github.com/xgo-dev/llgo/internal/goescape"
 	"github.com/xgo-dev/llgo/internal/meta"
@@ -60,12 +63,29 @@ func (c *context) collectFingerprint(pkg *aPackage) error {
 
 	// Common section
 	c.collectCommonInputs(m)
+	// PGO changes package objects. Frontend type and SSA inputs use the
+	// common inputs above without the archive's profiling configuration.
+	if pgo := c.buildConf.llvmProfile; pgo != nil {
+		m.common.LLVMPGO = "generate"
+		if !pgo.Generate {
+			m.common.LLVMPGO = pgo.Digest
+		}
+	}
 
 	// Package section
 	if err := c.collectPackageInputs(m, pkg); err != nil {
 		return err
 	}
 
+	if pgo := c.buildConf.llvmProfile; pgo != nil && pgo.clangRoot != "" {
+		// Native source paths in this root have module-relative static PGO
+		// names. Archives containing only external sources can be shared.
+		inside := pgo.clangRoot + string(filepath.Separator)
+		if slices.ContainsFunc(m.pkg.OtherFiles, func(f fileDigest) bool { return strings.HasPrefix(f.Path, inside) }) ||
+			slices.ContainsFunc(m.pkg.LLGoFiles, func(f llgoFileDigest) bool { return strings.HasPrefix(f.Path, inside) }) {
+			m.common.PGOClangRoot = pgo.clangRoot
+		}
+	}
 	// Dependency section
 	if err := c.collectDependencyInputs(m, pkg); err != nil {
 		return err
@@ -148,6 +168,9 @@ func (c *context) collectCommonInputs(m *manifestBuilder) {
 	// This decision changes cached LLVM call-site attributes, including when
 	// driven by environment or external-linker flags used only at final link.
 	m.common.DispatchInlineBudget = c.dispatchInlineBudgetEnabled()
+	if c.buildConf.PGO != nil {
+		m.common.PGOProfileHash = c.buildConf.PGO.Digest()
+	}
 	m.common.EscapeAnalysisVersion = goescape.Version
 	if c.buildConf.Tags != "" {
 		m.common.BuildTags = strings.Split(c.buildConf.Tags, ",")
@@ -243,6 +266,7 @@ func (c *context) collectPackageInputs(m *manifestBuilder, pkg *aPackage) error 
 
 	m.pkg.PkgPath = p.PkgPath
 	m.pkg.PkgID = p.ID
+	m.pkg.EmscriptenRuntimeFree = isEmscriptenRuntimeFreeEntry(c, p)
 	m.pkg.GoVersion = c.buildConf.GoVersion
 	if m.pkg.GoVersion == "" && p.Module != nil {
 		m.pkg.GoVersion = p.Module.GoVersion
@@ -250,15 +274,33 @@ func (c *context) collectPackageInputs(m *manifestBuilder, pkg *aPackage) error 
 	if c.frontend != nil {
 		m.pkg.FrontendInputs = c.frontend.keys[p.ID]
 	}
+	m.pkg.BinaryCodecAccessor = c.binaryCodecLibrary == p.Types
+	m.pkg.SpecializeBinary = c.binaryCodecPackages[p.Types]
+	m.pkg.SpecializeJSON = c.jsonCodecPackages[p.Types]
+	for _, groups := range pkg.guardedInitializers {
+		for _, group := range groups {
+			m.pkg.InitializerGuards = append(m.pkg.InitializerGuards, cl.InitializerGuardName(group.Global))
+		}
+	}
+	slices.Sort(m.pkg.InitializerGuards)
+	if m.pkg.SpecializeBinary || m.pkg.SpecializeJSON {
+		m.pkg.CodecInitDrops = slices.Sorted(maps.Keys(c.codecInitDrops))
+	}
+	if plan := c.stdout; plan != nil && plan.selected != nil && plan.entry.Pkg == p.Types {
+		m.pkg.StdoutWriter = plan.selected.Name()
+	}
+	m.pkg.GeneratedValueFormat = c.valueFormatFunctions[p.Types] != nil
+	m.pkg.SpecializeValueFormat = c.valueFormatPackages[p.Types] || pkg.AltPkg != nil && c.valueFormatPackages[pkg.AltPkg.Types]
 	m.pkg.DeadInits = slices.Clone(c.frontendOptions.UnusedGlobalInits.CacheKeys(pkg.SSA))
 	if pkg.AltPkg != nil && c.progSSA != nil {
 		m.pkg.DeadInits = append(m.pkg.DeadInits, c.frontendOptions.UnusedGlobalInits.CacheKeys(c.progSSA.Package(pkg.AltPkg.Types))...)
 		slices.Sort(m.pkg.DeadInits)
 	}
-	if p.PkgPath == llssa.PkgRuntime {
-		// Only the runtime embeds this setting; goroutine callers have a
-		// configuration-independent ABI. Match SetPthreadStackSize in Build.
-		m.pkg.PthreadStackSize = max(0, c.buildConf.PthreadStackSize)
+	// The runtime embeds the exact size. Other packages depend on it only
+	// when a small configured stack limits their optional temporaries.
+	stackSize := max(0, c.buildConf.PthreadStackSize)
+	if p.PkgPath == llssa.PkgRuntime || abi.CallerStackBudget(uint64(stackSize)) < abi.MaxEscapeStackBytes {
+		m.pkg.PthreadStackSize = stackSize
 	}
 
 	// Go source files
@@ -303,6 +345,13 @@ func (c *context) collectPackageInputs(m *manifestBuilder, pkg *aPackage) error 
 		}
 		m.pkg.OtherFiles = otherList
 	}
+	if c.mode != ModeGen {
+		asmInputs, err := digestPackagePlan9Asm(c, pkg, sfiles)
+		if err != nil {
+			return fmt.Errorf("digest Plan 9 assembly: %w", err)
+		}
+		m.pkg.Plan9AsmFiles = asmInputs
+	}
 
 	// ModeGen returns the in-memory Go LLVM module before C/C++/assembly
 	// LLGoFiles are compiled or archived, so it must not require the target
@@ -325,6 +374,24 @@ func (c *context) collectPackageInputs(m *manifestBuilder, pkg *aPackage) error 
 			return fmt.Errorf("digest LLGoFiles: %w", err)
 		}
 		m.pkg.LLGoFiles = llgoFiles
+	}
+
+	if !cgoDisabled(c.commands) {
+		usesCgo, err := c.packageUsesOriginalCgo(pkg)
+		if err != nil {
+			return fmt.Errorf("inspect cgo inputs: %w", err)
+		}
+		if usesCgo {
+			// Clang's profile macro can change cgo types exported to importers.
+			if pgo := c.buildConf.llvmProfile; pgo != nil {
+				m.pkg.CgoProfileMacro = pgo.clangMacro()
+			}
+			for _, cgoVar := range cgoFlagNames {
+				if v := c.commands.lookup(cgoVar); v != "" {
+					m.pkg.CgoEnvFlags = m.pkg.CgoEnvFlags.Add(cgoVar, v)
+				}
+			}
+		}
 	}
 
 	// Rewrite vars
@@ -533,6 +600,7 @@ func (c *context) tryLoadFromCache(pkg *aPackage) bool {
 
 	// Use the .a archive directly for linking (no extraction needed)
 	pkg.ArchiveFile = paths.Archive
+	pkg.pgoMatched = meta.PGOMatched
 	pkg.LinkArgs = meta.LinkArgs
 	pkg.NeedRt = meta.NeedRt
 	pkg.NeedPyInit = meta.NeedPyInit
@@ -552,6 +620,7 @@ func parseManifestMetadata(content string) (*cacheArchiveMetadata, error) {
 			meta.LinkArgs = append([]string(nil), data.Metadata.LinkArgs...)
 			meta.NeedRt = data.Metadata.NeedRt
 			meta.NeedPyInit = data.Metadata.NeedPyInit
+			meta.PGOMatched = data.Metadata.PGOMatched
 		}
 		return meta, nil
 	}
@@ -602,6 +671,7 @@ func parseManifestMetadataLegacy(content string, meta *cacheArchiveMetadata) (*c
 
 // cacheArchiveMetadata holds metadata about a cached archive.
 type cacheArchiveMetadata struct {
+	PGOMatched int
 	LinkArgs   []string
 	NeedRt     bool
 	NeedPyInit bool
@@ -635,7 +705,7 @@ func (c *context) saveToCache(pkg *aPackage) error {
 
 	// If ArchiveFile is already set (from normalizeToArchive), copy it to cache
 	if pkg.ArchiveFile != "" {
-		if err := copyFileAtomic(pkg.ArchiveFile, paths.Archive); err != nil {
+		if err := copyCacheArchive(pkg.ArchiveFile, paths.Archive); err != nil {
 			return err
 		}
 	} else if len(pkg.ObjFiles) > 0 {
@@ -665,11 +735,12 @@ func (c *context) saveToCache(pkg *aPackage) error {
 	}
 
 	meta := &manifestMetadata{
+		PGOMatched: pkg.pgoMatched,
 		LinkArgs:   append([]string(nil), pkg.LinkArgs...),
 		NeedRt:     pkg.NeedRt,
 		NeedPyInit: pkg.NeedPyInit,
 	}
-	if len(meta.LinkArgs) == 0 && !meta.NeedRt && !meta.NeedPyInit {
+	if len(meta.LinkArgs) == 0 && !meta.NeedRt && !meta.NeedPyInit && meta.PGOMatched == 0 {
 		data.Metadata = nil
 	} else {
 		data.Metadata = meta
@@ -693,6 +764,16 @@ func (c *context) saveToCache(pkg *aPackage) error {
 
 // copyFileAtomic copies src to dst using a temp file for atomicity.
 func copyFileAtomic(src, dst string) error {
+	return copyFileWithPublish(src, dst, replaceFile)
+}
+
+// Publish cache archives with a single rename. If another compiler holds the
+// destination open, leave it in place and let this build use its staged archive.
+func copyCacheArchive(src, dst string) error {
+	return copyFileWithPublish(src, dst, os.Rename)
+}
+
+func copyFileWithPublish(src, dst string, publish func(string, string) error) error {
 	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
 		return err
 	}
@@ -737,7 +818,7 @@ func copyFileAtomic(src, dst string) error {
 		return err
 	}
 
-	if err := replaceFile(tmpName, dst); err != nil {
+	if err := publish(tmpName, dst); err != nil {
 		return err
 	}
 

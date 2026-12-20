@@ -19,17 +19,22 @@ type wasiCIovec struct {
 //go:wasmimport wasi_snapshot_preview1 fd_write
 func wasiFDWrite(fd, iov, count, written uint32) uint32
 
-func writeStderr(data c.Pointer, size uintptr) {
+func writeFD(fd uint32, data c.Pointer, size uintptr) (uintptr, uint32) {
 	if uintptr(uint32(size)) != size {
 		panic("emscripten: console write exceeds wasm32 size_t")
 	}
 
 	iov := wasiCIovec{data: uint32(uintptr(data)), size: uint32(size)}
 	var written uint32
-	wasiFDWrite(
-		2,
+	errno := wasiFDWrite(
+		fd,
 		uint32(uintptr(unsafe.Pointer(&iov))),
 		1,
 		uint32(uintptr(unsafe.Pointer(&written))),
 	)
+	return uintptr(written), errno
+}
+
+func writeStderr(data c.Pointer, size uintptr) {
+	writeFD(2, data, size)
 }

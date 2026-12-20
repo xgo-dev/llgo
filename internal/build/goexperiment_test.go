@@ -22,7 +22,7 @@ func experimentCommands(t *testing.T, experiment string) commandEnv {
 
 func mustResolveSourceGo(t *testing.T, commands commandEnv, override string) sourceGoConfig {
 	t.Helper()
-	cfg, err := resolveSourceGoConfig(commands, override)
+	cfg, err := resolveSourceGoConfig(commands, override, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -54,6 +54,12 @@ func TestResolveGOEXPERIMENT(t *testing.T) {
 			}
 			commands.environ = cfg.apply(commands.environ)
 			roundTrip := mustResolveSourceGo(t, commands, "")
+			if roundTrip.originalExperiment != cfg.GOEXPERIMENT {
+				t.Fatal("canonical command lost its independently observed experiment spelling")
+			}
+			// Source ownership retains the original spelling independently of
+			// the canonical effective configuration/cache identity below.
+			roundTrip.originalExperiment = cfg.originalExperiment
 			if !reflect.DeepEqual(cfg, roundTrip) {
 				t.Fatalf("effective configuration changed after canonicalization:\n%+v\n%+v", cfg, roundTrip)
 			}
@@ -62,7 +68,7 @@ func TestResolveGOEXPERIMENT(t *testing.T) {
 }
 
 func TestGOEXPERIMENTRejectsUnknown(t *testing.T) {
-	_, err := resolveSourceGoConfig(experimentCommands(t, "llgo_unknown_experiment"), "")
+	_, err := resolveSourceGoConfig(experimentCommands(t, "llgo_unknown_experiment"), "", false)
 	if err == nil || !strings.Contains(err.Error(), "unknown GOEXPERIMENT") {
 		t.Fatalf("unexpected invalid-experiment result: %v", err)
 	}
@@ -151,10 +157,99 @@ func TestGOEXPERIMENTSnapshotFromGOENV(t *testing.T) {
 			}
 			commands.environ = cfg.apply(commands.environ)
 			after := mustResolveSourceGo(t, commands, "")
+			if cfg.originalExperiment != initial || after.originalExperiment != cfg.GOEXPERIMENT {
+				t.Fatal("lost actual GOENV setting or pinned canonical command setting")
+			}
+			after.originalExperiment = cfg.originalExperiment
 			if !reflect.DeepEqual(cfg, after) {
 				t.Fatalf("GOENV mutation changed the pinned source configuration:\n%+v\n%+v", cfg, after)
 			}
 		})
+	}
+}
+
+func TestSourceGoCGOFlagsSnapshotFromGOENV(t *testing.T) {
+	goenv := filepath.Join(t.TempDir(), "env")
+	writeGoenv := func(content string) {
+		t.Helper()
+		if err := os.WriteFile(goenv, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeGoenv("CGO_CPPFLAGS=-DENV_CPP=1\nCGO_CFLAGS=-DREVIEW_VALUE=30\nCGO_CXXFLAGS=-DENV_CXX=2\nCGO_LDFLAGS=-L/env/lib\n")
+
+	// Start with an environment that explicitly omits all CGO_* keys so values
+	// come strictly from the isolated GOENV file.
+	stripCgoEnv := func(env []string) []string {
+		out := make([]string, 0, len(env))
+		for _, kv := range env {
+			if strings.HasPrefix(kv, "CGO_CPPFLAGS=") ||
+				strings.HasPrefix(kv, "CGO_CFLAGS=") ||
+				strings.HasPrefix(kv, "CGO_CXXFLAGS=") ||
+				strings.HasPrefix(kv, "CGO_LDFLAGS=") {
+				continue
+			}
+			out = append(out, kv)
+		}
+		return out
+	}
+
+	commands := experimentCommands(t, "")
+	commands.environ = withEnv(stripCgoEnv(commands.environ), "GOENV="+goenv)
+	cfg := mustResolveSourceGo(t, commands, "")
+	want := []string{"CGO_CPPFLAGS=-DENV_CPP=1", "CGO_CFLAGS=-DREVIEW_VALUE=30", "CGO_CXXFLAGS=-DENV_CXX=2", "CGO_LDFLAGS=-L/env/lib"}
+	if !slices.Equal(cfg.cgoFlags, want) {
+		t.Fatalf("resolved GOENV cgo flags = %q, want %q", cfg.cgoFlags, want)
+	}
+
+	// Non-empty process environment overrides GOENV, while empty process env
+	// falls back to GOENV (matching cmd/go's cfg.Getenv).
+	procOverride := commands
+	procOverride.environ = withEnv(commands.environ, "CGO_CFLAGS=-DREVIEW_VALUE=40", "CGO_CPPFLAGS=")
+	overrideCfg := mustResolveSourceGo(t, procOverride, "")
+	want[1] = "CGO_CFLAGS=-DREVIEW_VALUE=40"
+	if !slices.Equal(overrideCfg.cgoFlags, want) {
+		t.Fatalf("process env override = %q, want %q", overrideCfg.cgoFlags, want)
+	}
+
+	// Mutating GOENV after cfg.apply must not change the pinned cgo flags.
+	writeGoenv("CGO_CPPFLAGS=-DMUTATED=1\nCGO_CFLAGS=-DMUTATED=2\nCGO_CXXFLAGS=-DMUTATED=3\nCGO_LDFLAGS=-DMUTATED=4\n")
+	commands.environ = cfg.apply(commands.environ)
+	after := mustResolveSourceGo(t, commands, "")
+	after.originalExperiment = cfg.originalExperiment
+	after.originalExperiment = cfg.originalExperiment
+	if !reflect.DeepEqual(cfg, after) {
+		t.Fatalf("GOENV mutation changed pinned cgo flags:\n%+v\n%+v", cfg, after)
+	}
+}
+
+func TestSourceGoCGOFlagDefaultsPreserveEmbeddedProfile(t *testing.T) {
+	for _, key := range append(slices.Clone(cgoFlagNames), "LDFLAGS", "CCFLAGS", "CFLAGS") {
+		t.Setenv(key, "")
+	}
+	commands := commandEnv{dir: t.TempDir(), environ: withEnv(os.Environ(), "GOENV=off", "CGO_ENABLED=1")}
+	cfg := mustResolveSourceGo(t, commands, "")
+	applied := commands
+	applied.environ = cfg.apply(commands.environ)
+	if len(cfg.cgoFlags) != 0 || hasEmbeddedNativeFlags(applied) {
+		t.Fatalf("SDK defaults were treated as overrides: %q", cfg.cgoFlags)
+	}
+	cflags, cxxflags, ldflags, err := cgoCompilationFlags(applied, nil, nil, true)
+	if err != nil || len(cflags)+len(cxxflags)+len(ldflags) != 0 {
+		t.Fatalf("SDK defaults override compiler profile: %q %q %q (%v)", cflags, cxxflags, ldflags, err)
+	}
+
+	// An explicit setting equal to cmd/go's default is still an override.
+	goenv := filepath.Join(commands.dir, "go.env")
+	if err := os.WriteFile(goenv, []byte("CGO_CFLAGS=-O2 -g\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	commands.environ = withEnv(commands.environ, "GOENV="+goenv, "CGO_CXXFLAGS=-O2 -g")
+	cfg = mustResolveSourceGo(t, commands, "")
+	applied.environ = cfg.apply(commands.environ)
+	want := []string{"CGO_CFLAGS=-O2 -g", "CGO_CXXFLAGS=-O2 -g"}
+	if !slices.Equal(cfg.cgoFlags, want) || !hasEmbeddedNativeFlags(applied) {
+		t.Fatalf("explicit flags = %q, want %q", cfg.cgoFlags, want)
 	}
 }
 
@@ -164,7 +259,7 @@ func TestResolveSourceGoUsesInvocationDir(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(commands.dir, "go.mod"), []byte("module example.org/future\n\ngo 1.999\n"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := resolveSourceGoConfig(commands, ""); err == nil || !strings.Contains(err.Error(), "go1.999") {
+	if _, err := resolveSourceGoConfig(commands, "", false); err == nil || !strings.Contains(err.Error(), "go1.999") {
 		t.Fatalf("source configuration did not use invocation module: %v", err)
 	}
 }
@@ -197,7 +292,7 @@ func TestSourceGoToolTagsInheritBuildEnvironment(t *testing.T) {
 				// settings must report that conflict instead of hiding it.
 				commands.environ = withEnv(commands.environ, "GOWORK="+filepath.Join(commands.dir, "go.work"), "GOFLAGS=-mod=mod")
 			}
-			cfg, err := resolveSourceGoConfig(commands, "", flags...)
+			cfg, err := resolveSourceGoConfig(commands, "", false, flags...)
 			if mode == "module-on" {
 				if err == nil || !strings.Contains(err.Error(), "1.999") {
 					t.Fatalf("module minimum was ignored: %v", err)
@@ -387,8 +482,20 @@ func runGoConfigHelper(mode string) {
 		fmt.Println(`{"GOROOT":"test-root"}`)
 	case "list-failure":
 		json.NewEncoder(os.Stdout).Encode(sourceGoConfig{GOROOT: os.Getenv("LLGO_TEST_SOURCE_GOROOT"), GOVERSION: "go1.27.0"})
-	case "selected-root", "invalid-goflags":
+	case "selected-root", "invalid-goflags", "distro-experiment", "distro-suffix":
 		cfg := sourceGoConfig{GOROOT: runtime.GOROOT(), GOVERSION: runtime.Version()}
+		// The launcher and the selected source SDK may differ.
+		if mode == "selected-root" {
+			cfg.GOVERSION = "go1.20.14"
+		}
+		if mode == "distro-experiment" {
+			// Distro toolchains (e.g. Fedora) report an X: experiment suffix in
+			// `go env GOVERSION` even when GOROOT/VERSION contains the plain release.
+			cfg.GOVERSION = "go1.26.11 X:strictfipsruntime"
+		}
+		if mode == "distro-suffix" {
+			cfg.GOVERSION = runtime.Version() + "-vendor"
+		}
 		if mode == "invalid-goflags" {
 			cfg.GOFLAGS = "'-modfile=unterminated"
 		}
@@ -397,7 +504,11 @@ func runGoConfigHelper(mode string) {
 }
 
 func TestSourceGoConfigErrors(t *testing.T) {
-	bin := filepath.Join(t.TempDir(), "bin")
+	root := t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, "VERSION"), []byte("go1.20.14\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	bin := filepath.Join(root, "bin")
 	if err := os.MkdirAll(bin, 0755); err != nil {
 		t.Fatal(err)
 	}
@@ -413,7 +524,7 @@ func TestSourceGoConfigErrors(t *testing.T) {
 			commands := experimentCommands(t, "")
 			commands.environ = withEnv(commands.environ, "LLGO_TEST_GO_CONFIG_HELPER="+tc.mode,
 				"LLGO_TEST_SOURCE_GOROOT="+filepath.Dir(bin))
-			_, err := resolveSourceGoConfig(commands, "")
+			_, err := resolveSourceGoConfig(commands, "", false)
 			if err == nil || !strings.Contains(err.Error(), tc.want) {
 				t.Fatalf("resolveSourceGoConfig() error = %v, want %q", err, tc.want)
 			}
@@ -428,7 +539,7 @@ func TestSourceGoConfigErrors(t *testing.T) {
 	t.Run("start-failure", func(t *testing.T) {
 		commands := experimentCommands(t, "")
 		commands.dir = filepath.Join(commands.dir, "missing")
-		_, err := resolveSourceGoConfig(commands, "")
+		_, err := resolveSourceGoConfig(commands, "", false)
 		if err == nil || !strings.Contains(err.Error(), "resolve Go source configuration:") || !errors.Is(err, os.ErrNotExist) {
 			t.Fatalf("expected source configuration error preserving missing-directory cause, got %v", err)
 		}
@@ -444,6 +555,9 @@ func TestSourceGoToolTagsUseResolvedCompiler(t *testing.T) {
 	commands := experimentCommands(t, "")
 	commands.environ = withEnv(commands.environ, "LLGO_TEST_GO_CONFIG_HELPER=selected-root")
 	cfg := mustResolveSourceGo(t, commands, "")
+	if cfg.GOVERSION != runtime.Version() {
+		t.Fatalf("selected SDK version = %q, want %q", cfg.GOVERSION, runtime.Version())
+	}
 	if !slices.Contains(cfg.toolTags, "goexperiment.jsonv2") {
 		t.Fatalf("lost selected Go 1.27 default experiment: %v", cfg.toolTags)
 	}
@@ -455,5 +569,55 @@ func TestSourceGoToolTagsUseResolvedCompiler(t *testing.T) {
 	output, err := commands.configure(exec.Command(filepath.Join(cfg.GOROOT, "bin", goExe), "list", "encoding/json/v2", "encoding/json/jsontext")).CombinedOutput()
 	if err != nil {
 		t.Fatalf("selected JSON packages unavailable: %v\n%s", err, output)
+	}
+}
+
+func TestDevelopmentSDKReleaseSelection(t *testing.T) {
+	for _, tc := range []struct {
+		raw, want     string
+		wantToolchain string
+	}{
+		{"devel go1.27-abcd Mon Nov 28", "go1.27", ""},
+		{"go1.24.0 X:boringcrypto", "go1.24.0", ""},
+		{"go1.27rc1", "go1.27rc1", "go1.27rc1"},
+	} {
+		cfg := sourceGoConfig{GOVERSION: tc.raw}
+		if got := cfg.releaseVersion(); got != tc.want {
+			t.Fatalf("%q => %q, want %q", tc.raw, got, tc.want)
+		}
+		for _, v := range []string{tc.raw, cfg.releaseVersion()} {
+			tags, err := releaseTagsForGoVersion(v)
+			if err != nil || len(tags) < 24 {
+				t.Fatalf("release tags for %q: %v, %v", v, tags, err)
+			}
+		}
+		env := withResolvedGoToolchain(nil, cfg.GOVERSION)
+		gotToolchain := (commandEnv{environ: env}).lookup("GOTOOLCHAIN")
+		if gotToolchain != tc.wantToolchain {
+			t.Fatalf("GOTOOLCHAIN for %q = %q, want %q", tc.raw, gotToolchain, tc.wantToolchain)
+		}
+	}
+}
+
+func TestDistroExperimentLauncherDoesNotForceGOTOOLCHAIN(t *testing.T) {
+	bin := t.TempDir()
+	writeBuildTestTool(t, bin, "go")
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	for _, mode := range []string{"distro-experiment", "distro-suffix"} {
+		t.Run(mode, func(t *testing.T) {
+			commands := experimentCommands(t, "")
+			commands.environ = withEnv(commands.environ, "LLGO_TEST_GO_CONFIG_HELPER="+mode)
+			cfg := mustResolveSourceGo(t, commands, "")
+			if cfg.GOVERSION != runtime.Version() {
+				t.Fatalf("selected SDK version = %q, want %q", cfg.GOVERSION, runtime.Version())
+			}
+			if got := cfg.resolvedToolchainVersion(); got != "" {
+				t.Fatalf("resolvedToolchainVersion() = %q, want empty for non-standard distro launcher", got)
+			}
+			applied := cfg.apply([]string{"PATH=/usr/bin"})
+			if got := (commandEnv{environ: applied}).lookup("GOTOOLCHAIN"); got != "" {
+				t.Fatalf("apply() set GOTOOLCHAIN=%q for non-standard distro launcher, want unset", got)
+			}
+		})
 	}
 }

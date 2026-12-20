@@ -13,8 +13,8 @@ fi
 work_dir="$(mktemp -d "${TMPDIR:-/tmp}/llgo-native-asm.XXXXXX")"
 work_dir="$(cd "${work_dir}" && pwd)"
 trap 'rm -rf "${work_dir}"' EXIT
-lib_dir="${work_dir}/library with spaces"
-app_dir="${work_dir}/app"
+app_dir="${work_dir}/app with spaces"
+lib_dir="${app_dir}/lib"
 mkdir -p "${lib_dir}" "${app_dir}"
 export GOWORK=off
 
@@ -33,7 +33,7 @@ case "$(uname -s)" in
 		;;
 	*) echo "unsupported native assembly test host" >&2; exit 1 ;;
 esac
-clang "${cc_flags[@]}" "${lib_dir}/probe.c" -o "${library}"
+"${CLANG:-clang}" "${cc_flags[@]}" "${lib_dir}/probe.c" -o "${library}"
 
 cat >"${app_dir}/go.mod" <<'EOF'
 module example.com/native-shared-library
@@ -48,7 +48,8 @@ GLOBL ·entry(SB), RODATA, $8
 DATA ·entry(SB)/8, $bridge<>(SB)
 EOF
 
-libraries=("${library}")
+# Use a path accepted by cmd/compile even when the workspace contains spaces.
+libraries=("./lib/${library##*/}")
 if [[ "$(uname -s)" == Linux ]]; then
 	libraries+=(libprobe.so.1)
 fi

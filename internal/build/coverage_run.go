@@ -17,11 +17,11 @@ import (
 )
 
 // ErrTestFailed reports tests whose package results have already been printed.
-// Return it instead of exiting inside Build so temporary coverage files are
+// Return it instead of exiting inside Build so temporary build inputs are
 // cleaned up before the command chooses its exit status and final summary.
 var ErrTestFailed = errors.New("test failed")
 
-func coverageTestFailure(errs []error) error {
+func buildTestFailure(errs []error) error {
 	if err := errors.Join(errs...); err != nil {
 		return err
 	}
