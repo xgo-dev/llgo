@@ -1,3 +1,5 @@
+//go:build !llgo || !coro || wasm || baremetal
+
 package runtime
 
 import (
@@ -31,8 +33,4 @@ func initialGOMAXPROCS() int {
 		return n
 	}
 	return gomaxprocsDefault()
-}
-
-func gomaxprocsDefault() int {
-	return llruntime.CPUCount()
 }

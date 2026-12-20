@@ -73,6 +73,10 @@ func syscall_runtime_envs() []string {
 	return out
 }
 
+// Setenv and Unsetenv use dynamic AllocaCStr buffers. Keep both on the
+// native stack even when a GODEBUG change calls the update callback.
+//
+//llgo:nocoro
 //go:linkname syscall_runtimeSetenv syscall.runtimeSetenv
 func syscall_runtimeSetenv(key, value string) {
 	cliteos.Setenv(c.AllocaCStr(key), c.AllocaCStr(value), 1)
@@ -81,6 +85,7 @@ func syscall_runtimeSetenv(key, value string) {
 	}
 }
 
+//llgo:nocoro
 //go:linkname syscall_runtimeUnsetenv syscall.runtimeUnsetenv
 func syscall_runtimeUnsetenv(key string) {
 	cliteos.Unsetenv(c.AllocaCStr(key))

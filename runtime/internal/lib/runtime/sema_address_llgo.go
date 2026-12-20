@@ -14,7 +14,13 @@ func semaAcquire(addr *uint32) {
 		if value != 0 && latomic.CompareAndSwapUint32(addr, value, value-1) {
 			return
 		}
+		if handoffPOnWait {
+			entersyscall()
+		}
 		psync.WaitUint32(addr, 0)
+		if handoffPOnWait {
+			exitsyscall()
+		}
 	}
 }
 

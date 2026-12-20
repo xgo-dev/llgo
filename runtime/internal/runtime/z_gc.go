@@ -28,6 +28,8 @@ import (
 
 // AllocU allocates uninitialized memory and returns a non-nil pointer.
 // Zero-byte requests return the shared zerobase without allocating.
+//
+//llgo:nocoro
 func AllocU(size uintptr) unsafe.Pointer {
 	if size == 0 {
 		return unsafe.Pointer(&zerobase)
@@ -47,6 +49,8 @@ func AllocU(size uintptr) unsafe.Pointer {
 
 // AllocAtomicU allocates uninitialized memory that must never contain pointers.
 // It returns a non-nil pointer, sharing AllocU's zero-size sentinel.
+//
+//llgo:nocoro
 func AllocAtomicU(size uintptr) unsafe.Pointer {
 	if size == 0 {
 		return unsafe.Pointer(&zerobase)
@@ -88,6 +92,7 @@ func AllocZ(size uintptr) unsafe.Pointer {
 	return AllocU(size)
 }
 
+//llgo:nocoro
 func AllocRoot(size uintptr) unsafe.Pointer {
 	if size == 0 {
 		return unsafe.Pointer(&zerobase)
@@ -97,7 +102,7 @@ func AllocRoot(size uintptr) unsafe.Pointer {
 	}
 	ret := bdwgc.MallocUncollectable(size)
 	if ret == nil {
-		panic("out of memory")
+		allocOutOfMemory()
 	}
 	return ret
 }

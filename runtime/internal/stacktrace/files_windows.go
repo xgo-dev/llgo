@@ -2,6 +2,6 @@
 
 package stacktrace
 
-const LLGoFiles = "_wrap/traceback_windows.c; _wrap/traceback_accessors.c"
+const tracebackPlatform = "windows"
 
 func AllThreadsControlled() bool { return false }

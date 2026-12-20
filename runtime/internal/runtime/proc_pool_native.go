@@ -1,4 +1,4 @@
-//go:build llgo && !wasm && !baremetal
+//go:build llgo && !wasm && !baremetal && !coro
 
 /*
  * Copyright (c) 2026 The XGo Authors (xgo.dev). All rights reserved.
@@ -49,19 +49,6 @@ func mPoolEnabled() bool { return true }
 
 // MPoolIdleForTesting reports the current number of idle pooled worker threads.
 func MPoolIdleForTesting() int { return int(atomic.Load(&mPool.idleCount)) }
-
-func markTouchedLocal() {
-	if gp := (*g)(unsafe.Pointer(currentG)); gp != nil && gp.m != nil {
-		gp.m.touchedLocal = true
-	}
-}
-
-// MarkTouchedLocal records that the current OS thread holds goroutine-scoped
-// host TLS state (such as a runtime/internal/clite/tls slot) and must exit
-// rather than return to the worker pool so native TLS destructors run.
-func MarkTouchedLocal() {
-	markTouchedLocal()
-}
 
 func ensureMPool() {
 	if atomic.Load(&mPool.inited) == 2 {

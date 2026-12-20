@@ -31,6 +31,9 @@ func AllocUAligned(size, alignment uintptr) unsafe.Pointer {
 }
 
 // AllocZAligned is the zero-initialized counterpart of AllocUAligned.
+// coro.begin → AllocZAligned must work before the first frame exists.
+//
+//llgo:nocoro
 func AllocZAligned(size, alignment uintptr) unsafe.Pointer {
 	return allocAligned(size, alignment, true, false)
 }

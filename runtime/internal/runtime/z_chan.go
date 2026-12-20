@@ -75,7 +75,7 @@ type chanWaiter struct {
 
 	// Non-nil for ordinary single-channel waiters; select waiters share
 	// sel.signal so they do not carry unused per-case chanSignal storage.
-	signal *chanSignal
+	signal *chanWaitSignal
 
 	sel       *selectState
 	caseIndex int
@@ -83,13 +83,13 @@ type chanWaiter struct {
 
 type singleChanWaiter struct {
 	waiter      chanWaiter
-	signal      chanSignal
+	signal      chanWaitSignal
 	signalReady bool
 }
 
 type selectState struct {
 	synctest *SynctestWaiter
-	signal   chanSignal
+	signal   chanWaitSignal
 
 	status   uint32
 	chosen   int
@@ -729,10 +729,6 @@ func ChanClose(p *Chan) {
 		w.finish(waitSendClosed)
 		w = next
 	}
-}
-
-func blockForever() {
-	chanBlockForever()
 }
 
 // -----------------------------------------------------------------------------

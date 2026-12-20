@@ -21,6 +21,7 @@ func PanicCoro(v any) {
 	node.arg = v
 	node.defer_ = gp.defer_
 	gp.panic_ = unsafe.Pointer(node)
+	gp.movePanicToDefer(node, gp.defer_)
 }
 
 // A panic in the last defer jumps from defer_unwind straight to rethrow,
