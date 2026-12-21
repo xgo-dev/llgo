@@ -52,9 +52,10 @@ MEMORY
   sram_seg  (RWX) : org = SRAM_START_ADDRESS, len = SRAM_LEN
   flash_seg (RX)  : org = FLASH_BASE_ADDRESS, len = FLASH_LEN
   /* The PSRAM chip's top 256 KiB, claimed for .psram_bss sections. The
-   * chip is 16 MiB at 0x50000000 and the GC's growth segment starts at
-   * its base, so anything parked here is only reachable by a heap that
-   * grew ~16 MB - no BT session gets near it. NOLOAD: crt0 zeroes only
+   * PSRAM heap hook (targets/device/esp/esp32s31-psram.c) ends the
+   * collector's growth segment at this section's first byte, so the
+   * reservation below is honored on both sides of the fence: the linker
+   * parks drivers here, the runtime never claims it. NOLOAD: crt0 zeroes only
    * the SRAM .bss, and PSRAM is not even up at crt0 time, so the
    * bring-up in targets/device/esp/esp32s31-psram.c zeroes the whole
    * section once, right after the chip passes its bring-up - every

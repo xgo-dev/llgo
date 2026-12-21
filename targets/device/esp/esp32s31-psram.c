@@ -692,11 +692,24 @@ static void psram_init_once(void) {
             }
         }
     }
-    /* Window base and whole-MiB size: both ends are naturally aligned, and
-     * the whole detected chip goes to the collector. */
+    /* Window base and end. The end stops at the linker's .psram_bss
+     * section: the top of the chip belongs to that section (the BT blob's
+     * parked control blocks live there), and the collector clears a
+     * segment it claims - handing it the whole chip swept the section
+     * away mid-session (profile state vanished ~2-4 s after BT enable:
+     * the PSRAM write pass across ~15.7 MiB at the 20 MHz bus). The
+     * symbol resolves to 0 on layouts without the section; the whole
+     * chip goes to the collector then, as before. */
     s_psram_state = 1;
     s_psram_start = PSRAM_VADDR_BASE;
     s_psram_end = PSRAM_VADDR_BASE + 16u * 1024u * 1024u;
+    {
+        extern uint8_t __psram_bss_start[] __attribute__((weak));
+        uintptr_t reserved = (uintptr_t)__psram_bss_start;
+        if (reserved != 0 && reserved > s_psram_start && reserved < s_psram_end) {
+            s_psram_end = reserved;
+        }
+    }
 }
 
 uintptr_t llgo_psram_heap_start(void) {
