@@ -40,11 +40,32 @@ const (
 
 // genChunk fills one stereo chunk with the tone at the current phase and
 // returns the advanced phase (so consecutive chunks are continuous).
-func genChunk(pcm []byte, phase float64) float64 {
-	const step = 2 * math.Pi * toneFreq / sampleRate
+// The sine comes from a table built once at boot: the f-flash core has
+// single-precision F but no D, so a float64 math.Sin loop is software-
+// emulated and costs ~40 ms per chunk - the producer fell to ~1/3
+// real-time and the stream ran with silence gaps. Table lookups are
+// hardware-FPU moves and cost microseconds per chunk.
+var sinTable [1024]float32
+
+func init() {
+	for i := range sinTable {
+		sinTable[i] = float32(amplitude * math.Sin(2 * math.Pi * float64(i) / float64(len(sinTable))))
+	}
+}
+
+func genChunk(pcm []byte, phase float32) float32 {
+	const tableSpan = float32(2 * math.Pi * toneFreq / sampleRate)
+	// phase accumulates in radians; the table covers [0, 2*pi).
+	const twoPi = float32(2 * math.Pi)
 	for f := 0; f < chunkFrames; f++ {
-		v := int16(amplitude * math.Sin(phase))
-		phase += step
+		x := phase
+		x = x - twoPi*float32(int(x/twoPi))
+		if x < 0 {
+			x += twoPi
+		}
+		idx := int(x / twoPi * float32(len(sinTable))) % len(sinTable)
+		v := int16(sinTable[idx])
+		phase += tableSpan
 		i := f * 4
 		pcm[i] = byte(v)
 		pcm[i+1] = byte(v >> 8)
@@ -108,7 +129,7 @@ func main() {
 	// side's consumption rate. A full ring (a stalled stack) drops the
 	// chunk and shows up in Stats.pushDrop, never in the stream timing.
 	pcm := make([]byte, chunkFrames*4)
-	phase := 0.0
+	phase := float32(0.0)
 	// Pre-fill the ring (about 180 ms of audio) so the media task starts
 	// against a full buffer: the 50 ms producer cadence then rides the
 	// buffer's slack instead of racing it, and the stream carries no
@@ -120,6 +141,8 @@ func main() {
 		}
 	}
 	deadline := time.Now().Add(streamSeconds * time.Second)
+	sleepMs := 36
+	silPrev, dropPrev := uint32(0), uint32(0)
 	lastLog := time.Now()
 	chunks := 0
 	retries := 0
@@ -139,7 +162,29 @@ func main() {
 				"arena=", int(aused), "/", int(atot))
 			lastLog = time.Now()
 		}
-		time.Sleep(50 * time.Millisecond)
+		// The baremetal sleeper overshoots long parks by ~20 ms (measured:
+		// sleep(50ms) returns at ~71 ms while sleep(1ms) is exact); 36 ms
+		// lands the loop on the 50 ms real-time cadence.
+		// Adaptive pacing: the baremetal sleeper overshoots long parks by
+		// a fudge factor that drifts with system state, so a fixed sleep
+		// either starves the encoder (silence gaps) or overruns the ring
+		// (dropped chunks). Nudge the sleep from the ring's own verdicts:
+		// silence growth means feed faster, drop growth means feed slower.
+		_, _, silNow, dropNow := a2dpsrc.Stats()
+		switch {
+		case silNow > silPrev:
+			sleepMs -= 2
+		case dropNow > dropPrev:
+			sleepMs += 2
+		}
+		silPrev, dropPrev = silNow, dropNow
+		if sleepMs < 20 {
+			sleepMs = 20
+		}
+		if sleepMs > 60 {
+			sleepMs = 60
+		}
+		time.Sleep(time.Duration(sleepMs) * time.Millisecond)
 	}
 	req, del, sil, drop := a2dpsrc.Stats()
 	aused, atot := a2dpsrc.ArenaStats()

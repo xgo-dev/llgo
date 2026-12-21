@@ -52,8 +52,83 @@ func gatePeer(addr [6]uint8, cap time.Duration) {
 	}
 }
 
+// runSession drives one full gate -> connect -> echo-verify -> close
+// cycle. It returns true when the session carried its 25-chunk echo
+// regression byte-for-byte.
+func runSession(attempt int) bool {
+	// Cold-boot gate: a freshly reset radio drops the first ACL session's
+	// earliest frames until its RF front end settles (measured 20-90 s,
+	// board-level, stock stacks included). The peer's inquiry response is
+	// the positive signal that the air path carries traffic; wait for it
+	// before paging, then connect. Later attempts gate too - inquiry is
+	// the free-running rendezvous phase and its answer is the go signal.
+	gateStart := time.Now()
+	gatePeer(peerMAC, 90*time.Second)
+	println("attempt", attempt, "gate open after",
+		int(time.Since(gateStart).Milliseconds()), "ms")
+
+	conn, err := bt.SPPConnect(peerMAC, 1, 30000)
+	if err != nil {
+		println("ATTEMPT", attempt, "FAIL SPPConnect:", err.Error())
+		return false
+	}
+	println("ATTEMPT", attempt, "PASS connected handle=",
+		int(conn.Handle()), "addr=", conn.AddrString())
+
+	// Stream 25 x 512 B and verify the echo byte-for-byte: the session's
+	// short regression.
+	const chunks = 25
+	const chunkSize = 512
+	send := make([]byte, chunkSize)
+	got := make([]byte, chunkSize)
+	ok := 0
+	for i := 0; i < chunks; i++ {
+		for j := range send {
+			send[j] = byte((i + j) & 0xff)
+		}
+		if _, err := conn.Write(send, 5000); err != nil {
+			println("ATTEMPT", attempt, "FAIL write chunk", i, ":", err.Error())
+			conn.Close()
+			return false
+		}
+		total := 0
+		for total < chunkSize {
+			n, err := conn.Read(got[total:], 10000)
+			if err != nil {
+				println("ATTEMPT", attempt, "FAIL read chunk", i, ":", err.Error())
+				conn.Close()
+				return false
+			}
+			total += n
+		}
+		for j := 0; j < chunkSize; j++ {
+			if got[j] != send[j] {
+				println("ATTEMPT", attempt, "FAIL verify chunk", i, "at", j,
+					"got", int(got[j]), "want", int(send[j]))
+				conn.Close()
+				return false
+			}
+		}
+		ok++
+	}
+	conn.Close()
+	println("ATTEMPT", attempt, "PASS echo", ok, "/", chunks, "chunks (",
+		chunks*chunkSize, "bytes )")
+	return true
+}
+
+// randPhase is a tiny LCG: the battery's attempt pacing wants varied
+// phases against the peer's scan windows, and the runtime has no math/rand
+// seeding story on baremetal.
+var randState uint32
+
+func randPhase(mod uint32) uint32 {
+	randState = randState*1664525 + 1013904223
+	return randState % mod
+}
+
 func main() {
-	println("=== esp32s31 baremetal SPP client ===")
+	println("=== esp32s31 baremetal SPP client battery ===")
 
 	if err := bt.Init(); err != nil {
 		println("FAIL bt.Init:", err.Error())
@@ -66,85 +141,25 @@ func main() {
 		return
 	}
 	// The profile must be up before a client connect rides on it; the
-	// server side of this listen stays idle.
+	// server side of this listen stays idle and re-arms per accept.
 	if err := bt.SPPListen(bt.SPPOptions{SCN: 1, Name: "llgo-spp-client"}); err != nil {
 		println("FAIL SPPListen:", err.Error())
 		return
 	}
-	println("PASS profile up, gating on the peer's inquiry answer")
+	println("PASS profile up, running the connect battery")
 
-	// Cold-boot gate: a freshly reset radio drops the first ACL session's
-	// earliest frames until its RF front end settles (measured 20-90 s,
-	// board-level, stock stacks included). The peer's inquiry response is
-	// the positive signal that the air path carries traffic; wait for it
-	// before paging, then connect.
-	gateStart := time.Now()
-	gatePeer(peerMAC, 90*time.Second)
-	println("gate open after", int(time.Since(gateStart).Milliseconds()), "ms")
-
-	conn, err := bt.SPPConnect(peerMAC, 1, 30000)
-	if err != nil {
-		println("FAIL SPPConnect:", err.Error())
-		return
+	const attempts = 20
+	randState = uint32(time.Now().UnixNano()) | 1
+	pass := 0
+	for a := 1; a <= attempts; a++ {
+		// Random phase: the attempt start jitters 2-9 s against the
+		// peer's inquiry/page windows - fixed cadence would synchronise
+		// with the peer and hide phase-dependent failures.
+		time.Sleep(time.Duration(2000+randPhase(7000)) * time.Millisecond)
+		if runSession(a) {
+			pass++
+		}
 	}
-	println("PASS connected handle=", int(conn.Handle()), "addr=", conn.AddrString())
-
-	// Stream 25 x 512 B and verify the echo byte-for-byte.
-	const chunks = 25
-	const chunkSize = 512
-	send := make([]byte, chunkSize)
-	got := make([]byte, chunkSize)
-	ok := 0
-	for i := 0; i < chunks; i++ {
-		for j := range send {
-			send[j] = byte((i + j) & 0xff)
-		}
-		if _, err := conn.Write(send, 5000); err != nil {
-			println("FAIL write chunk", i, ":", err.Error())
-			return
-		}
-		total := 0
-		for total < chunkSize {
-			n, err := conn.Read(got[total:], 10000)
-			if err != nil {
-				println("FAIL read chunk", i, ":", err.Error())
-				return
-			}
-			total += n
-		}
-		for j := 0; j < chunkSize; j++ {
-			if got[j] != send[j] {
-				println("FAIL verify chunk", i, "at", j, "got", int(got[j]), "want", int(send[j]))
-				return
-			}
-		}
-		ok++
-	}
-	println("PASS echo stream", ok, "/", chunks, "chunks (", chunks*chunkSize, "bytes )")
-
-	// 60 s idle-exchange window: one 1 KiB ping every 5 s, echo verified.
-	ping := make([]byte, 1024)
-	for i := 0; i < 12; i++ {
-		time.Sleep(5 * time.Second)
-		for j := range ping {
-			ping[j] = byte(i)
-		}
-		if _, err := conn.Write(ping, 5000); err != nil {
-			println("FAIL ping", i, ":", err.Error())
-			return
-		}
-		total := 0
-		for total < len(ping) {
-			n, err := conn.Read(ping[total:], 10000)
-			if err != nil {
-				println("FAIL pong", i, ":", err.Error())
-				return
-			}
-			total += n
-		}
-		println("ping", i, "ok (", total, "bytes )")
-	}
-	println("PASS 60s exchange complete")
-	conn.Close()
+	println("BATTERY:", pass, "/", attempts, "sessions passed")
 	println("DONE")
 }
