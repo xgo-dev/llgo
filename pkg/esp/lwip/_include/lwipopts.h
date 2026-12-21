@@ -37,6 +37,19 @@
 
 /* ---- memory pools (shared with Go GC heap via wrapped malloc) ---- */
 #define MEM_LIBC_MALLOC                 1
+
+/* Route the stack's C-library allocations through the PSRAM pool
+ * (_wrap/psram_heap.c) via mem.c's #ifndef seams. On targets without
+ * PSRAM the lp_* entry points fall through to the plain allocator, so
+ * this is behavior-neutral on esp32c3flash. lwip never reallocs under
+ * MEM_LIBC_MALLOC (mem_realloc is gone in 2.x), so there is no
+ * mem_clib_realloc seam to cover. */
+void *lp_malloc(size_t size);
+void *lp_calloc(size_t n, size_t size);
+void lp_free(void *ptr);
+#define mem_clib_malloc  lp_malloc
+#define mem_clib_free    lp_free
+#define mem_clib_calloc  lp_calloc
 #define MEM_SIZE                        (10 * 1024)
 #define MEMP_MEM_MALLOC                 1
 #define PBUF_POOL_SIZE                  6

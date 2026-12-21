@@ -18,7 +18,7 @@ const LLGoFiles = "-I${LLGO_PKG_DIR}/_src/include " +
 	"-I${LLGO_PKG_DIR}/_include " +
 	"-include sys/fcntl.h " +
 	"-Wno-unused-but-set-variable -Wno-unused-function -Wno-unused-variable -Wno-address-of-packed-member: " +
-	"_wrap/sys_arch.c; _wrap/dhcps.c; _wrap/netif_wifi.c; _wrap/net_glue.c; _wrap/wrap.c; " +
+	"_wrap/sys_arch.c; _wrap/psram_heap.c; _wrap/dhcps.c; _wrap/netif_wifi.c; _wrap/net_glue.c; _wrap/wrap.c; " +
 	"_src/core/altcp.c; _src/core/altcp_alloc.c; _src/core/altcp_tcp.c; " +
 	"_src/core/def.c; _src/core/dns.c; _src/core/inet_chksum.c; _src/core/init.c; " +
 	"_src/core/ip.c; _src/core/mem.c; _src/core/memp.c; _src/core/netif.c; " +
@@ -43,6 +43,15 @@ func init() {
 //go:linkname cTcpipInit C.llgo_lwip_tcpip_init
 func cTcpipInit()
 
+// Early PSRAM bring-up for the allocation pool (no-op on targets without
+// PSRAM): the pool must exist, or the fallback decided, before tcpip_init's
+// first allocation - after that point the pool/fallback split becomes
+// per-pointer, which lp_free handles but the steady state should not rely
+// on.
+//
+//go:linkname cPsramHeapEnsure C.llgo_lwip_psram_heap_ensure
+func cPsramHeapEnsure()
+
 //go:linkname cStaLinkUp C.llgo_lwip_sta_link_up
 func cStaLinkUp(mac *uint8) int32
 
@@ -63,6 +72,7 @@ func cNetifStats(buf *byte, cap int32) int32
 
 // EnsureInit starts the lwIP tcpip thread once.
 func EnsureInit() {
+	cPsramHeapEnsure()
 	tcpipOnce.Do(func() {
 		cTcpipInit()
 		tcpipStarted.Store(1)
