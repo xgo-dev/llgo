@@ -44,6 +44,11 @@ func sppConnect(scn int32, addr *uint8) int32 {
 	return codeUnsupport
 }
 func sppDisconnect(handle uint32) int32 { _ = handle; return codeUnsupport }
+func gapStartDiscovery(numResults, durationS int32) int32 {
+	_, _ = numResults, durationS
+	return codeUnsupport
+}
+func gapCancelDiscovery() int32 { return codeUnsupport }
 func sppWrite(handle uint32, data *uint8, n int32) int32 {
 	_, _, _ = handle, data, n
 	return codeUnsupport

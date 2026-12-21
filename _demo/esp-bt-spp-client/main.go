@@ -16,7 +16,8 @@ import (
 
 // peerMAC is the SPP server's BD address, MSB first. The log prints our own
 // address at boot so the two boards' roles can be told apart on the bench.
-var peerMAC = [6]uint8{0x1c, 0x29, 0x04, 0xd1, 0xf9, 0xfd}
+// The bench peer is the pi4's hci0 (BlueZ + the dbus SPP echo profile).
+var peerMAC = [6]uint8{0xDC, 0xA6, 0x32, 0x39, 0xEB, 0x43}
 
 // gatePeer runs GAP inquiry windows until the peer answers one (or the
 // cap runs out - the connect is attempted regardless, fail-soft). Returns
