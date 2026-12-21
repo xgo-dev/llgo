@@ -75,5 +75,3 @@ func vTaskDelay(ticks uint32) {
 //go:linkname gosched github.com/xgo-dev/llgo/runtime/internal/runtime.Gosched
 func gosched()
 
-//go:linkname arenaStats C.llgo_osal_arena_stats
-func arenaStats(used, total *uint32)
