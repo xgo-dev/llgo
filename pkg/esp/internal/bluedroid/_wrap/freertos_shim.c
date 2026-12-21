@@ -487,7 +487,14 @@ int clock_gettime(clockid_t clk_id, struct timespec *tp) {
     return 0;
 }
 
-int gettimeofday(struct timeval *tv, void *tz) {
+/* Weak: the WiFi blob set's libidf_log/libidf_libc reference gettimeofday
+ * too, and the newlib archive member that satisfies them carries a strong
+ * definition. A strong def here turns every S31 link that pulls both
+ * archives into a duplicate-symbol error. The BT-only link keeps this
+ * definition: nothing references the symbol there, newlib's member is
+ * never pulled, and this one survives --gc-sections for any future
+ * caller. */
+__attribute__((weak)) int gettimeofday(struct timeval *tv, void *tz) {
     extern long long llgo_osal_esp_timer_get_time(void);
     (void)tz;
     if (tv == NULL) {

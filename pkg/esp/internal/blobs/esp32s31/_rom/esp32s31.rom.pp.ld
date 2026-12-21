@@ -359,6 +359,11 @@ rc11BSchedTbl_ptr = 0x2f07ff04;
 rc11NSchedTbl_ptr = 0x2f07ff00;
 rcLoRaSchedTbl_ptr = 0x2f07fefc;
 Basic11BGSched_ptr = 0x2f07fef8;
+/* The v6.1.1 libpp names the same ROM slot BasicOFDMSched_ptr (wdev_data_init
+ * self-registers &BasicOFDMSched through it); this tree's ROM table calls it
+ * Basic11BGSched_ptr. Both names must resolve or the WiFi link fails with an
+ * undefined BasicOFDMSched_ptr. */
+BasicOFDMSched_ptr = 0x2f07fef8;
 trc_ctl_ptr = 0x2f07fef4;
 g_wifi_menuconfig_ptr = 0x2f07fef0;
 g_pm_cnt_ptr = 0x2f07feec;
