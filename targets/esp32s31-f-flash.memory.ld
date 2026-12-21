@@ -51,13 +51,19 @@ MEMORY
 {
   sram_seg  (RWX) : org = SRAM_START_ADDRESS, len = SRAM_LEN
   flash_seg (RX)  : org = FLASH_BASE_ADDRESS, len = FLASH_LEN
-  /* The PSRAM chip's top 32 KiB, claimed for .psram_bss sections. The
+  /* The PSRAM chip's top 256 KiB, claimed for .psram_bss sections. The
    * chip is 16 MiB at 0x50000000 and the GC's growth segment starts at
    * its base, so anything parked here is only reachable by a heap that
    * grew ~16 MB - no BT session gets near it. NOLOAD: crt0 zeroes only
-   * the SRAM .bss, so .psram_bss data must initialize itself explicitly
-   * (the a2dpsrc PCM ring resets its state at Enable). */
-  psram_seg (RWX) : org = 0x50FF0000, len = 0x10000
+   * the SRAM .bss, and PSRAM is not even up at crt0 time, so the
+   * bring-up in targets/device/esp/esp32s31-psram.c zeroes the whole
+   * section once, right after the chip passes its bring-up - every
+   * .psram_bss passenger therefore observes .bss semantics (zero-start)
+   * as long as its first touch happens after that bring-up, which the
+   * flows guarantee: bluedroid init runs after bluedroid.EnsureBoot
+   * (the eager psramHeapStartEarly call), and the lwip PSRAM pool is
+   * after lwip.EnsureInit's own ensure call. */
+  psram_seg (RWX) : org = 0x50FC0000, len = 0x40000
 }
 
 /* Out-of-SRAM static storage for drivers that buffer in external memory.
@@ -66,7 +72,12 @@ MEMORY
    PSRAM section's placement in script order does not matter. */
 SECTIONS
 {
-  .psram_bss (NOLOAD) : { *(.psram_bss*) } > psram_seg
+  .psram_bss (NOLOAD) :
+  {
+    __psram_bss_start = .;
+    *(.psram_bss*)
+    __psram_bss_end = .;
+  } > psram_seg
 }
 
 REGION_ALIAS("iram_seg", flash_seg);

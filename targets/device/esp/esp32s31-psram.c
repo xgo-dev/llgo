@@ -674,6 +674,24 @@ static void psram_init_once(void) {
         s_psram_end = 0;
         return;
     }
+    /* Zero the .psram_bss window. crt0 zeroes only the SRAM .bss and PSRAM
+     * is not up at reset, so every NOLOAD passenger in the section would
+     * otherwise observe garbage. Doing it here - the single choke point every
+     * first PSRAM touch goes through (bluedroid.EnsureBoot's eager call, the
+     * lwip pool's ensure call, the lazy collector growth) - gives the whole
+     * section .bss semantics once, before any consumer can run. Weak: the
+     * SRAM-window esp32s31-flash layout carries no .psram_bss section, so
+     * the bounds resolve to 0 there and the pass is skipped. */
+    {
+        extern uint8_t __psram_bss_start[] __attribute__((weak));
+        extern uint8_t __psram_bss_end[] __attribute__((weak));
+        uint8_t *z = __psram_bss_start;
+        if (z != NULL) {
+            for (; z < __psram_bss_end; z++) {
+                *z = 0;
+            }
+        }
+    }
     /* Window base and whole-MiB size: both ends are naturally aligned, and
      * the whole detected chip goes to the collector. */
     s_psram_state = 1;
