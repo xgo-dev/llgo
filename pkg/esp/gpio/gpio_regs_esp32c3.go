@@ -25,18 +25,20 @@ const (
 	ioMuxBase uintptr = 0x60009000
 
 	// GPIO register offsets inside gpioBase.
-	gpioRegOut        = 0x04 // GPIO_OUT_REG (gpio_reg.h:50)
-	gpioRegOutW1TS    = 0x08 // GPIO_OUT_W1TS_REG (gpio_reg.h:58)
-	gpioRegOutW1TC    = 0x0C // GPIO_OUT_W1TC_REG (gpio_reg.h:66)
-	gpioRegOut1       = 0x04 // unused on C3 (gpioPinCount == 22)
-	gpioRegOut1W1TS   = 0x08 // unused on C3
-	gpioRegOut1W1TC   = 0x0C // unused on C3
-	gpioRegEnableW1S  = 0x24 // GPIO_ENABLE_W1TS_REG (gpio_reg.h:90)
-	gpioRegEnableW1C  = 0x28 // GPIO_ENABLE_W1TC_REG (gpio_reg.h:98)
-	gpioRegEnable1W1S = 0x24 // unused on C3
-	gpioRegEnable1W1C = 0x28 // unused on C3
-	gpioRegIn         = 0x3C // GPIO_IN_REG (gpio_reg.h:114)
-	gpioRegIn1        = 0x3C // unused on C3
+	gpioRegOut        = 0x04  // GPIO_OUT_REG (gpio_reg.h:50)
+	gpioRegOutW1TS    = 0x08  // GPIO_OUT_W1TS_REG (gpio_reg.h:58)
+	gpioRegOutW1TC    = 0x0C  // GPIO_OUT_W1TC_REG (gpio_reg.h:66)
+	gpioRegOut1       = 0x04  // unused on C3 (gpioPinCount == 22)
+	gpioRegOut1W1TS   = 0x08  // unused on C3
+	gpioRegOut1W1TC   = 0x0C  // unused on C3
+	gpioRegEnableW1S  = 0x24  // GPIO_ENABLE_W1TS_REG (gpio_reg.h:90)
+	gpioRegEnableW1C  = 0x28  // GPIO_ENABLE_W1TC_REG (gpio_reg.h:98)
+	gpioRegEnable1W1S = 0x24  // unused on C3
+	gpioRegEnable1W1C = 0x28  // unused on C3
+	gpioRegIn         = 0x3C  // GPIO_IN_REG (gpio_reg.h:114)
+	gpioRegFuncOutSel = 0x554 // GPIO_FUNC0_OUT_SEL_CFG_REG (gpio_reg.h:3882); per-pin stride 4
+	sigGpioOutIdx     = 128   // SIG_GPIO_OUT_IDX (gpio_sig_map.h:176)
+	gpioRegIn1        = 0x3C  // unused on C3
 
 	// GPIO pins 0..21 exist and all of them are valid digital GPIOs
 	// (soc_caps.h:156,166: SOC_GPIO_PIN_COUNT = 22, valid mask = all 22).

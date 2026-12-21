@@ -38,11 +38,14 @@ const errInvalidPin = 0x102
 // FUN_PD bit 7 (pulldown), FUN_PU bit 8 (pullup), FUN_IE bit 9 (input buffer),
 // FUN_DRV bits [11:10] (drive strength), MCU_SEL bits [14:12] (pad function).
 const (
-	ioMuxFunPD    uint32 = 1 << 7
-	ioMuxFunPU    uint32 = 1 << 8
-	ioMuxFunIE    uint32 = 1 << 9
-	ioMuxMcuSel          = 0x7 << 12
-	ioMuxMcuSelSh        = 12
+	ioMuxFunPD  uint32 = 1 << 7
+	ioMuxFunPU  uint32 = 1 << 8
+	ioMuxFunIE  uint32 = 1 << 9
+	ioMuxMcuSel        = 0x7 << 12
+	// sigGpioOut is SIG_GPIO_OUT: the simple output signal routed into
+	// every pad's OUT_SEL selector below (128 on the C3, 256 on the S31).
+	sigGpioOut    = sigGpioOutIdx
+	ioMuxMcuSelSh = 12
 	// pinFuncGPIO is PIN_FUNC_GPIO: the MCU_SEL value that hands the pad to
 	// the GPIO block (io_mux_reg.h:120 on the C3, :140 on the S31). Both
 	// chips use 1, and every peripheral function on them is either 0 or a
@@ -90,6 +93,16 @@ func setDirection(pin int32, mode int32, pull int32) int32 {
 	default:
 		mmio.Clear32(mux, ioMuxFunPU|ioMuxFunPD)
 	}
+
+	// Route the pad's output through the simple-GPIO signal. The S31's
+	// selector sits at its reset value (which numerically equals
+	// SIG_GPIO_OUT) but the pad output stays disconnected until the write
+	// happens - the register model behind esp-emu answers without it, so
+	// only board runs surfaced this (I2C pads stuck high, drive0 read
+	// back high). Writing it unconditionally (in and out) keeps the pad's
+	// output story in one place; an input pin's output stage is gated by
+	// ENABLE anyway.
+	mmio.Write32(gpioBase+gpioRegFuncOutSel+uintptr(pin)*4, sigGpioOut)
 
 	if Mode(mode) == Output {
 		if pin < 32 {

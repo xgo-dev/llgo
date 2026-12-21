@@ -312,15 +312,26 @@ func routePin(port int32, pin int32, isSDA bool) {
 	mmio.Clear32(mux, i2cIOMuxMcuSel)
 	mmio.Set32(mux, i2cPinFuncGPIO<<i2cMcuSelShiftBy|i2cIOMuxFunIE|i2cIOMuxFunPU)
 
+	// Idle high, then sink-enable: the IDF's i2c_common.c:324-330 drives
+	// the line high first and relies on the open drain + OE to release it,
+	// and OE comes from GPIO_ENABLE itself (the out-signal selector below
+	// routes the driven LEVEL; OE_SEL stays at its reset value 0, which
+	// means "OE from the ENABLE register", not "OE through the matrix").
+	// Pins above 31 live in the second register pair.
+	{
+		bit := uint32(1) << uint(pin&31)
+		outW1ts, enW1ts := gpioOutW1TSPin0, gpioEnW1TSPin0
+		if pin >= 32 {
+			outW1ts, enW1ts = gpioOutW1TSPin1, gpioEnW1TSPin1
+		}
+		mmio.Write32(gpioBaseI2C+uintptr(outW1ts), bit)
+		mmio.Write32(gpioBaseI2C+uintptr(enW1ts), bit)
+	}
+
 	// Open-drain pad: the pad only pulls low, which is what an I2C line
 	// needs from both ends (gpio_od_enable in the IDF pin setup,
 	// esp_driver_i2c/i2c_common.c:328).
 	mmio.Set32(gpioBaseI2C+gpioPinRegBase+uintptr(pin)*4, gpioPinODB)
-	// No GPIO_ENABLE write here. The output selector below keeps OE_SEL
-	// clear (its reset value), which routes the pad's output enable from
-	// the I2C peripheral through the matrix - exactly what the ESP-IDF
-	// driver leaves it at (i2c_common.c: input enable, open drain, func
-	// select, both matrix connections; no output-enable step).
 
 	// Output matrix: the pad drives the port's *_OUT signal.
 	mmio.Write32(gpioBaseI2C+gpioFuncOutSelBase+uintptr(pin)*4, sig&gpioOutSelMask)

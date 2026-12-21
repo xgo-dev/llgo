@@ -299,7 +299,13 @@ static void modem_domain_on(void) {
     v |= (1u << 5);       /* keep modem_xtal_clk_en on (BT BB's reference) */
     v |= (1u << 3);       /* modem_clk_source_sel = pll */
     *modem_conf = v;
-    printf("[psram] modem_conf now=0x%08x (bit5 xtal must be 1)\n", *modem_conf);
+    /* psram_log, not printf: the bring-up runs before the arena/heap world
+     * it feeds is usable (printf's stdio init mallocs; the malloc hooks
+     * route into the .psram_bss arena, which is exactly the memory this
+     * sequence is still bringing up). */
+    psram_log("[psram] modem_conf now=0x");
+    psram_log_u32("", *modem_conf);
+    psram_log(" (bit5 xtal must be 1)\n");
 
     /* ICG bitmaps: this bring-up only needs the analog I2C master alive in
      * every PMU state for the MPLL access below. The MODEM_SYSCON power_st

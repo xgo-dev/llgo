@@ -40,7 +40,10 @@
 // required); see pkg/esp/README.md for the two integration recipes.
 package gpio
 
-import "github.com/xgo-dev/llgo/pkg/esp/esperr"
+import (
+	"github.com/xgo-dev/llgo/pkg/esp/esperr"
+	"github.com/xgo-dev/llgo/pkg/esp/internal/mmio"
+)
 
 // errOf turns one glue result into the error this package returns (nil for
 // ESP_OK): every code forwards as a bare esperr.Coded value - the driver's
@@ -106,4 +109,16 @@ func (p Pin) GetLevel() bool {
 // Toggle inverts an output pin's level.
 func (p Pin) Toggle() error {
 	return errOf(toggle(int32(p)))
+}
+
+// Peek reads one 32-bit register word (board-run debugging aid: bring-up
+// scripts dump raw pad/controller state through it; the host build reads
+// the mmio stub, which returns 0).
+func Peek(addr uintptr) uint32 {
+	return mmio.Read32(addr)
+}
+
+// Poke writes one 32-bit register word (see Peek; the host stub drops it).
+func Poke(addr uintptr, v uint32) {
+	mmio.Write32(addr, v)
 }

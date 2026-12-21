@@ -27,18 +27,20 @@ const (
 	// GPIO register offsets inside gpioBase. The S31 GPIO block moved the
 	// enable and input registers relative to the C3, so these are the S31
 	// values, not a copy of the C3 table.
-	gpioRegOut        = 0x04 // GPIO_OUT_REG (gpio_reg.h:37)
-	gpioRegOutW1TS    = 0x08 // GPIO_OUT_W1TS_REG (gpio_reg.h:53)
-	gpioRegOutW1TC    = 0x0C // GPIO_OUT_W1TC_REG (gpio_reg.h:69)
-	gpioRegOut1       = 0x10 // GPIO_OUT1_REG (gpio_reg.h:86)
-	gpioRegOut1W1TS   = 0x14 // GPIO_OUT1_W1TS_REG (gpio_reg.h:102)
-	gpioRegOut1W1TC   = 0x18 // GPIO_OUT1_W1TC_REG (gpio_reg.h:119)
-	gpioRegEnableW1S  = 0x38 // GPIO_ENABLE_W1TS_REG (gpio_reg.h:201)
-	gpioRegEnableW1C  = 0x3C // GPIO_ENABLE_W1TC_REG (gpio_reg.h:218)
-	gpioRegEnable1W1S = 0x44 // GPIO_ENABLE1_W1TS_REG (gpio_reg.h:250)
-	gpioRegEnable1W1C = 0x48 // GPIO_ENABLE1_W1TC_REG (gpio_reg.h:267)
-	gpioRegIn         = 0x64 // GPIO_IN_REG (gpio_reg.h:333)
-	gpioRegIn1        = 0x68 // GPIO_IN1_REG (gpio_reg.h:348)
+	gpioRegOut        = 0x04  // GPIO_OUT_REG (gpio_reg.h:37)
+	gpioRegOutW1TS    = 0x08  // GPIO_OUT_W1TS_REG (gpio_reg.h:53)
+	gpioRegOutW1TC    = 0x0C  // GPIO_OUT_W1TC_REG (gpio_reg.h:69)
+	gpioRegOut1       = 0x10  // GPIO_OUT1_REG (gpio_reg.h:86)
+	gpioRegOut1W1TS   = 0x14  // GPIO_OUT1_W1TS_REG (gpio_reg.h:102)
+	gpioRegOut1W1TC   = 0x18  // GPIO_OUT1_W1TC_REG (gpio_reg.h:119)
+	gpioRegEnableW1S  = 0x38  // GPIO_ENABLE_W1TS_REG (gpio_reg.h:201)
+	gpioRegEnableW1C  = 0x3C  // GPIO_ENABLE_W1TC_REG (gpio_reg.h:218)
+	gpioRegEnable1W1S = 0x44  // GPIO_ENABLE1_W1TS_REG (gpio_reg.h:250)
+	gpioRegEnable1W1C = 0x48  // GPIO_ENABLE1_W1TC_REG (gpio_reg.h:267)
+	gpioRegFuncOutSel = 0xAF4 // GPIO_FUNC0_OUT_SEL_CFG_REG (gpio_reg.h:15803); per-pin stride 4
+	sigGpioOutIdx     = 256   // SIG_GPIO_OUT_IDX (gpio_sig_map.h:515)
+	gpioRegIn         = 0x64  // GPIO_IN_REG (gpio_reg.h:333)
+	gpioRegIn1        = 0x68  // GPIO_IN1_REG (gpio_reg.h:348)
 
 	// Pads 0..61 are GPIOs; 29 and 41 are holes in the pad map
 	// (soc_caps.h:228 SOC_GPIO_PIN_COUNT = 62, soc_caps.h:242 valid mask

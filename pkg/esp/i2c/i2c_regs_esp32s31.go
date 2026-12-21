@@ -82,6 +82,17 @@ const (
 	// drain (gpio_reg.h:862-868).
 	gpioPinRegBase = 0xf4
 	gpioPinODB     = 1 << 2
+
+	// OUT/ENABLE W1TS for the idle-high + output-enable steps the IDF's
+	// i2c_common.c runs before the routing (gpio_reg.h:37,102,201,250):
+	// GPIO_ENABLE drives the pad's OE directly here (OE_SEL = its reset
+	// value 0 means the matrix does NOT carry OE), and without it the pad
+	// never sinks - the bus reads flat high and every address NACKs (the
+	// esp-emu pad model answers without the OE step, board runs did not).
+	gpioOutW1TSPin0 uint32 = 0x08 // GPIO_OUT_W1TS_REG
+	gpioOutW1TSPin1 uint32 = 0x14 // GPIO_OUT1_W1TS_REG
+	gpioEnW1TSPin0  uint32 = 0x38 // GPIO_ENABLE_W1TS_REG
+	gpioEnW1TSPin1  uint32 = 0x44 // GPIO_ENABLE1_W1TS_REG
 	// I/O MUX: FUN_PU bit 8, FUN_IE bit 9, MCU_SEL [14:12]
 	// (io_mux_reg.h:42-65); PIN_FUNC_GPIO = 1 (io_mux_reg.h:140).
 	i2cIOMuxFunPU    uint32 = 1 << 8

@@ -564,6 +564,18 @@ void llgo_osal_boot_install(void) {
      * mstatus.FS off, so any of those executing traps illegal-instruction.
      * This core has an FPU - turn it on (FS = Initial, bits 14:13 = 01). */
     __asm__ volatile("csrs mstatus, %0" :: "r"(1u << 14) : "memory");
+    /* Bring the PSRAM chip up before any constructor after this one
+     * allocates: the malloc hooks route into the blob arena, and the arena
+     * lives in the linker's .psram_bss window - a store into it before the
+     * MSPI/PHY sequence has run faults on real silicon (the emulator's flat
+     * memory never surfaced this). The entry is the lazy bring-up the Go
+     * side also uses (bluedroid EnsureBoot's eager psramHeapStartEarly),
+     * so this only moves the first call earlier; every later call is a
+     * no-op. */
+    {
+        extern uintptr_t llgo_psram_heap_start(void);
+        llgo_psram_heap_start();
+    }
     write(1, ok, sizeof(ok) - 1);
 }
 
