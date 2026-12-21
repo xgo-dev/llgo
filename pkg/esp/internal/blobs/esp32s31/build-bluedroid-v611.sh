@@ -28,7 +28,7 @@ SHIM_DIR="$(cd "$DIR/../../bluedroid/_inc" && pwd)"
 OUT_LIB="$DIR/_lib/libbluedroid_btdm.a"
 STAMP="$DIR/_lib/.libbluedroid_btdm.stamp"
 
-CFG_SHA="$((cd "$DIR" && shasum -a 256 sdkconfig_bt.h bluedroid-srcs.txt) | shasum -a 256 | awk '{print $1}')"
+CFG_SHA="$((cd "$DIR" && shasum -a 256 sdkconfig_bt.h bluedroid-srcs.txt park-psram-members.txt) | shasum -a 256 | awk '{print $1}')"
 CFG_HASH32="0x${CFG_SHA:0:8}u"
 
 if [ "${FORCE:-0}" != "1" ] && [ -f "$OUT_LIB" ] && [ -f "$STAMP" ] && [ "$(cat "$STAMP")" = "$CFG_SHA" ]; then
@@ -393,6 +393,40 @@ printf '%s\n' "${SRCS[@]}" | awk '{print NR; print $0}' | xargs -P "$NPROC" -n 2
     "$CC" @"$RSP" -c "$src" -o "$obj"
     "$OBJCOPY" --strip-debug --remove-section .riscv.attributes "$obj" 2>/dev/null || true
 ' _
+
+# Park the profile/BLE layer's .bss in the PSRAM NOLOAD section
+# (.psram_bss.prof, captured by the f-flash layout's .psram_bss*
+# wildcard). See park-psram-members.txt for the classification; the
+# bring-up in targets/device/esp/esp32s31-psram.c zeroes the section,
+# giving parked blocks .bss semantics. SRAM is the coexistence budget:
+# this is the only passive SRAM recovery that does not touch the DMA
+# classes or the inquiry-active core.
+# The build compiles with -fdata-sections, so the writable statics live in
+# per-symbol .bss.<symbol> sections rather than one .bss; enumerate them per
+# object and rename each, then require the rename to have matched something
+# so a srcs-list drift fails the bake instead of silently skipping.
+OBJDUMP="$CLANG_DIR/bin/llvm-objdump"
+while IFS= read -r member; do
+    case "$member" in ''|'#'*) continue ;; esac
+    parked=0
+    found=0
+    for obj in "$WORK/obj/"*"_$member.o"; do
+        [ -f "$obj" ] || continue
+        found=1
+        for sec in $("$OBJDUMP" -h "$obj" | awk '$2 ~ /^\.bss(\.|$)/ {print $2}'); do
+            "$OBJCOPY" --rename-section "$sec=.psram_bss.prof" "$obj"
+            parked=$((parked + 1))
+        done
+    done
+    if [ "$found" = 0 ]; then
+        echo "error: park-psram-members.txt lists '$member' but no object matches *_$member.o" >&2
+        exit 1
+    fi
+    # .data stays put (initialized storage would lose its initializers in the
+    # NOLOAD section), so a bss-less member is a no-op, not an error.
+    [ "$parked" = 0 ] &&
+        echo "warn: '$member' has no .bss to park (data-only member)" >&2
+done < "$DIR/park-psram-members.txt"
 
 mkdir -p "$DIR/_lib"
 rm -f "$OUT_LIB"
