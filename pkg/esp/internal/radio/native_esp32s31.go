@@ -15,7 +15,7 @@ const LLGoFiles = "-Os " +
 	"-I${LLGO_PKG_DIR}/../blobs/esp32s31/_include -I${LLGO_PKG_DIR}/../blobs/esp32s31/_include/private " +
 	"-include string.h -include stdlib.h -include esp_misc_shims.h " +
 	"-Wno-macro-redefined -Wno-unused-function -Wno-unused-variable -Wno-deprecated-declarations: " +
-	"_wrap_s31/s31_wifi.c"
+	"_wrap_s31/s31_wifi.c; _wrap_s31/s31_osi_table.c"
 
 // LLGoPackage links ESP-IDF v6.1.1 S31 WiFi 6 closed-source archives plus the
 // pure-software RV32IMC WPA supplicant archive. PHY, Coex, and ROM linker
