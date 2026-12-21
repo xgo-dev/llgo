@@ -291,15 +291,15 @@ func RunMain() {
 		// ahead of that pick.
 		baremetalWakeSleepers()
 		baremetalWakeTimers()
-		fiberRunqLock()
+		runqLock()
 		gp = baremetalSched.runq.Pop()
-		fiberRunqUnlock()
+		runqUnlock()
 		if gp == nil && baremetalSleepWait() {
 			// The wait woke at least one sleeper, and goready queued it
 			// before any other G could run: the queue is non-empty again.
-			fiberRunqLock()
+			runqLock()
 			gp = baremetalSched.runq.Pop()
-			fiberRunqUnlock()
+			runqUnlock()
 		}
 		if gp == nil {
 			_, mainExited := gState()
@@ -471,9 +471,9 @@ func newprocBackend(fn goroutineFunc, arg unsafe.Pointer, stackSize uintptr, cal
 		panic("runtime: failed to allocate baremetal goroutine stack")
 	}
 	addBaremetalAll(gp)
-	fiberRunqLock()
+	runqLock()
 	ok := baremetalSched.runq.Push(gp)
-	fiberRunqUnlock()
+	runqUnlock()
 	if !ok {
 		fatal("runtime: duplicate new goroutine in baremetal run queue")
 	}
@@ -487,20 +487,6 @@ func llgo_gc_disable() {
 	tinygogc.SetDisabled(true)
 }
 
-// llgo_gc_psram_block: C-callable export so out-of-tree packages (pkg/esp)
-// can close the PSRAM heap-growth segment for the session (radio scan
-// windows silently fault PSRAM loads; see tinygogc.PsramSegmentBlocked).
-//
-//export llgo_gc_psram_block
-func llgo_gc_psram_block() {
-	tinygogc.BlockPsramSegment()
-}
-
-//export llgo_gc_psram_allow
-func llgo_gc_psram_allow() {
-	tinygogc.AllowPsramSegment()
-}
-
 // GcSetDisabled turns heap collections off for the rest of the session
 // (BT radio sessions hold Go-heap references from C contexts the scan
 // cannot see; see tinygogc.GCDisabled).
@@ -508,22 +494,12 @@ func GcSetDisabled() {
 	tinygogc.SetDisabled(true)
 }
 
-// The blob's host-side tasks ready fibers from the second hart, so every
-// run-queue mutation is cross-core; the intrusive FIFO itself has no
-// synchronization, so each push/pop takes the hardware spinlock.
-//
-//go:linkname fiberRunqLock C.llgo_fiber_runq_lock
-func fiberRunqLock()
-
-//go:linkname fiberRunqUnlock C.llgo_fiber_runq_unlock
-func fiberRunqUnlock()
-
 func goschedBackend() {
 	gp := getg()
 	casgstatus(gp, _Grunning, _Grunnable)
-	fiberRunqLock()
+	runqLock()
 	ok := baremetalSched.runq.Push(gp)
-	fiberRunqUnlock()
+	runqUnlock()
 	if !ok {
 		fatal("runtime: current goroutine is already in baremetal run queue")
 		return
@@ -550,9 +526,9 @@ func goready(gp *g) {
 		return
 	}
 	casgstatus(gp, _Gwaiting, _Grunnable)
-	fiberRunqLock()
+	runqLock()
 	ok := baremetalSched.runq.Push(gp)
-	fiberRunqUnlock()
+	runqUnlock()
 	if !ok {
 		fatal("runtime: readied goroutine is already in baremetal run queue")
 	}
