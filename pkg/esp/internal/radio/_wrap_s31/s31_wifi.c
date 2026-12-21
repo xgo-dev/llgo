@@ -246,8 +246,10 @@ int32_t espradio_netif_get_ap_mac(uint8_t *mac) {
 static bool s_coex_ready;
 
 int32_t espradio_s31_wifi_init(void) {
+    printf("s31-wifi: init enter\n");
     /* Bring up BBPLL, modem clocks, ICG=0xF, CLIC interrupts, and coex once. */
     llgo_osal_wifi_clock_enable();
+    printf("s31-wifi: clocks on\n");
     llgo_osal_intr_init();
     if (!s_coex_ready) {
         (void)esp_coex_adapter_register(&g_coex_adapter_funcs);
@@ -257,6 +259,16 @@ int32_t espradio_s31_wifi_init(void) {
     }
 
     wifi_init_config_t cfg = WIFI_INIT_CONFIG_DEFAULT();
+    /* FIXME(next session): the blob's wifi_osi_funcs_register demands
+     * osi_funcs[0] == 9 (ESP_WIFI_OS_ADAPTER_VERSION) and answers
+     * ESP_ERR_INVALID_ARG otherwise - verified by disassembly
+     * (ieee80211_api.o: lw a2,0(a0); li a4,9; beq). The {0}-initialized
+     * g_wifi_osi_funcs copy is why the board boot answered 258. The fix is
+     * a complete v9 table for this link: ~50 slots whose bodies are mostly
+     * the bluedroid osi_osal.c implementations already present (alloc /
+     * lock / timer / event), spelled into a wifi_osi_funcs_t initializer
+     * here - the C3 path's _wrap/osi.c cannot be reused verbatim (it
+     * hard-codes C3 coex registers). */
     cfg.osi_funcs = &g_wifi_osi_funcs;
     cfg.wpa_crypto_funcs = g_wifi_default_wpa_crypto_funcs;
     {
@@ -281,7 +293,9 @@ int32_t espradio_s31_wifi_init(void) {
     cfg.rx_ba_win = 6;
     cfg.wifi_task_core_id = 0;
 
+    printf("s31-wifi: calling esp_wifi_init_internal\n");
     esp_err_t rc = esp_wifi_init_internal(&cfg);
+    printf("s31-wifi: init_internal rc=%d\n", (int)rc);
     if (rc != ESP_OK) {
         printf("s31-wifi: esp_wifi_init_internal failed=%d\n", (int)rc);
         return (int32_t)rc;
