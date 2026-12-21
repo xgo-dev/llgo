@@ -99,6 +99,21 @@ func runSession(attempt int) bool {
 		println("ATTEMPT", attempt, "FAIL connect:", err.Error())
 		return false
 	}
+	// The peer's codec capabilities land as EvSinkCaps shortly after the
+	// open; SetConfig before they arrive fails with invalid-arg (the
+	// attempt-1 race every 20-trial run showed). Wait for them, bounded -
+	// the same settle semantics as the enable path's profile-state wait.
+	sub := bt.Subscribe(a2dpsrc.EvSinkCaps)
+	defer sub.Close()
+	for {
+		ev, err := sub.Next(2000)
+		if err != nil {
+			break // caps never landed within the bound: proceed as before
+		}
+		if bt.EventKind(ev.Kind) == a2dpsrc.EvSinkCaps {
+			break
+		}
+	}
 	if err := a2dpsrc.SetConfig(conn, sampleRate, 2); err != nil {
 		println("ATTEMPT", attempt, "FAIL config:", err.Error())
 		a2dpsrc.Disconnect(conn, 5000)
@@ -176,18 +191,21 @@ func main() {
 		println("FAIL a2dpsrc.Enable:", err.Error())
 		return
 	}
-	// Connect rides immediately after Enable: every working session this
-	// campaign has produced connected within ~2 s of profile-up, while a
-	// delayed connect finds btc_av_cb.sm_handle zeroed (asserts in
-	// btc_a2d_src_connect, no deinit event in the mailbox - an out-of-
-	// bounds write into the profile's .bss block is the prime suspect and
-	// is filed for a canary-instrumented rebake). The attempts therefore
-	// run back-to-back with no idle gap.
+	// NOTE: a pre-connect GAP inquiry kills the AV registration on this
+	// blob (btc_a2d_src_connect's sm_handle assert, reproducible) - the
+	// gate's inquiry phase stays out of the attempt loop; phase
+	// randomization rides on the LCG jitter instead.
 	println("PASS profile up, running the connect battery")
 
 	randState = uint32(time.Now().UnixNano()) | 1
 	pass := 0
 	for a := 1; a <= attempts; a++ {
+		// Random phase: the attempt start jitters 2-9 s against the peer's
+		// scan windows - fixed cadence would synchronise with the peer and
+		// hide phase-dependent failures. (The profile-state sweep fix made
+		// the idle gap safe again; the back-to-back form was the sweep-era
+		// workaround.)
+		time.Sleep(time.Duration(2000+randPhase(7000)) * time.Millisecond)
 		if runSession(a) {
 			pass++
 		}
