@@ -144,6 +144,25 @@ else:
     open(sys.argv[2], "w").write(src.replace(needle, patch, 1))
 PYSINK
 
+# Patch bta_dm_act.c: move the discovery EIR staging buffer into the
+# .psram_bss NOLOAD section. The buffer is written only while the device
+# runs discovery as the initiator - a one-shot setup operation in the
+# coexistence shapes - and never during page-scan answering or streaming,
+# so it rides external memory like the rest of the discovery-time class
+# (park-psram-members.txt). SRAM is the coexistence budget. Idempotent.
+python3 - "$BD/bta/dm/bta_dm_act.c" "$WORK/patched/bta_dm_act.c" <<'PYDISC'
+import sys
+src = open(sys.argv[1]).read()
+needle = "UINT8 g_disc_raw_data_buf[MAX_DISC_RAW_DATA_BUF];"
+patch = ("UINT8 g_disc_raw_data_buf[MAX_DISC_RAW_DATA_BUF]\n"
+         "    __attribute__((section(\".psram_bss.disc_raw_data\")));")
+if patch.split("\n")[1] in src:
+    open(sys.argv[2], "w").write(src)  # already applied
+else:
+    assert needle in src, "bta_dm_act disc buffer anchor not found"
+    open(sys.argv[2], "w").write(src.replace(needle, patch, 1))
+PYDISC
+
 # Patch btdm_log.c: dump the orca EMS pool table + tlsf heap map from the
 # compressed-assert handler. The controller firmware dies with a compressed
 # assert on allocation failure (e.g. id 711 = orca EMS calloc fail), and the
@@ -373,6 +392,8 @@ while IFS= read -r line; do
             SRCS+=("$WORK/patched/btdm_log.c") ;;
         host/bluedroid/btc/profile/std/spp/btc_spp)
             SRCS+=("$WORK/patched/btc_spp.c") ;;
+        host/bluedroid/bta/dm/bta_dm_act)
+            SRCS+=("$WORK/patched/bta_dm_act.c") ;;
         host/bluedroid/btc/profile/std/a2dp/btc_a2dp_sink)
             SRCS+=("$WORK/patched/btc_a2dp_sink.c") ;;
         *)

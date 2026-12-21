@@ -14,9 +14,10 @@ Ledgers from `llvm-size -A` on tip builds (Dec 21, blob set = v6.1.1 re-pin):
 |---------------|-------|--------|--------|------------|----------|------------|
 | BT+A2DP (tip) | 69,440| 351,952| 8,192  | 429,584    | 26,992   | 42,448     |
 | WiFi (tip)    | 43,200| 343,856| 8,192  | 395,248    | 61,328   | 0          |
-| coex (naive)  | —     | —      | —      | —          | **−32,000** (link fails) | — |
+| coex (naive)  | —     | —      | —      | —          | **−40,192** (link fails) | — |
 
-The naive coex link overflows the SRAM window by 32,000 B. The overflow is
+The naive coex .bss runs 40,192 B past the stack floor (the ld ASSERT binds
+.bss end against the stack's fixed placement at the SRAM window top). The overflow is
 structural: the OSAL arena (168 K) and the fiber stack pool (112 K) are
 SRAM-resident by design (DMA reachability and inquiry-time correctness), and
 the WiFi blob + lwip add a disjoint ~100 K of .data/.bss on top of the BT
