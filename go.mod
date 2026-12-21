@@ -7,13 +7,13 @@ require (
 	github.com/google/pprof v0.0.0-20260709232956-b9395ee17fa0
 	github.com/goplus/cobra v1.9.12 //xgo:class
 	github.com/goplus/gogen v1.26.7
-	github.com/goplus/lib v0.7.1
+	github.com/goplus/lib v0.7.2
 	github.com/goplus/mod v0.22.1
 	github.com/mattn/go-tty v0.0.8
 	github.com/qiniu/x v1.19.3
 	github.com/tdewolff/minify/v2 v2.24.19
 	github.com/xgo-dev/llgo/runtime v0.0.0-00010101000000-000000000000
-	github.com/xgo-dev/llvm v0.11.0
+	github.com/xgo-dev/llvm v0.11.1
 	github.com/xgo-dev/plan9asm v0.7.0
 	go.bug.st/serial v1.6.4
 	go.yaml.in/yaml/v3 v3.0.6

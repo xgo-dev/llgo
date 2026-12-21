@@ -141,9 +141,10 @@ checksum:
     - glob: '{{ if not .IsSnapshot }}.windows-dist/llgo{{ .Version }}.windows-*.zip{{ end }}'
 
 nfpms:
-  - id: llgo
+  - &llgo_package
+    id: llgo-amd64
     package_name: llgo
-    ids: [llgo-linux-amd64-system, llgo-linux-arm64-system]
+    ids: [llgo-linux-amd64-system]
     vendor: goplus
     homepage: https://github.com/xgo-dev/llgo
     maintainer: Aofei Sheng <aofei@aofeisheng.com>
@@ -166,6 +167,89 @@ nfpms:
       {{.ProjectName}}{{.Version}}.{{.Os}}-{{.Arch}}
       {{- if .Arm}}v{{.Arm}}{{end}}
     bindir: /usr/lib/llgo
+    overrides:
+      deb:
+        dependencies:
+          - golang-go (>= 1.20)
+          - ca-certificates
+          - tar
+          - xz-utils
+          - libc6 (>= 2.36)
+          - libllvm23 (>= 1:23.1)
+          - llvm-23
+          - clang-23
+          - libclang-rt-23-dev
+          - lld-23
+          - libc++-23-dev
+          - build-essential
+          - pkg-config
+          - libgc-dev (>= 1:8.2)
+          - libssl-dev
+          - zlib1g-dev
+          - libffi-dev
+          - libcjson-dev
+          - libsqlite3-dev
+          - libuv1-dev
+      rpm:
+        dependencies:
+          - golang-bin >= 1.20
+          - ca-certificates
+          - tar
+          - xz
+          - glibc >= 2.36
+          - llvm-libs >= 23.1
+          - llvm-libs < 24
+          - llvm >= 23.1
+          - llvm < 24
+          - llvm-devel >= 23.1
+          - llvm-devel < 24
+          - clang >= 23.1
+          - clang < 24
+          - compiler-rt >= 23.1
+          - compiler-rt < 24
+          - lld >= 23.1
+          - lld < 24
+          - libcxx-devel
+          - llvm-libunwind-devel
+          - gcc
+          - gcc-c++
+          - make
+          - pkgconf-pkg-config
+          - gc-devel >= 8.2
+          - openssl-devel
+          - zlib-devel
+          - libffi-devel
+          - cjson-devel
+          - sqlite-devel
+          - libuv-devel
+    contents:
+      - src: LICENSE
+        dst: /usr/share/doc/llgo/LICENSE
+      - src: THIRD_PARTY_NOTICES.md
+        dst: /usr/share/doc/llgo/THIRD_PARTY_NOTICES.md
+      - src: LICENSES/
+        dst: /usr/share/doc/llgo/LICENSES
+        type: tree
+      - src: runtime/
+        dst: /usr/lib/llgo/runtime
+        type: tree
+      - src: targets/
+        dst: /usr/lib/llgo/targets
+        type: tree
+      - src: .release-toolchains/payloads/linux/{{.Arch}}/
+        dst: /usr/lib/llgo/crosscompile
+        type: tree
+      - src: LICENSES/XGo-LLVM-Apache-2.0-WITH-LLVM-exception.txt
+        dst: /usr/lib/llgo/LICENSES/XGo-LLVM-Apache-2.0-WITH-LLVM-exception.txt
+      - src: /usr/lib/llgo/bin/llgo
+        dst: /usr/bin/llgo
+        type: symlink
+
+  # LLVM instrumentation PGO supports Linux/amd64. The arm64 packages
+  # use the same contents with their ordinary system dependencies.
+  - <<: *llgo_package
+    id: llgo-arm64
+    ids: [llgo-linux-arm64-system]
     overrides:
       deb:
         dependencies:
@@ -218,32 +302,10 @@ nfpms:
           - cjson-devel
           - sqlite-devel
           - libuv-devel
-    contents:
-      - src: LICENSE
-        dst: /usr/share/doc/llgo/LICENSE
-      - src: THIRD_PARTY_NOTICES.md
-        dst: /usr/share/doc/llgo/THIRD_PARTY_NOTICES.md
-      - src: LICENSES/
-        dst: /usr/share/doc/llgo/LICENSES
-        type: tree
-      - src: runtime/
-        dst: /usr/lib/llgo/runtime
-        type: tree
-      - src: targets/
-        dst: /usr/lib/llgo/targets
-        type: tree
-      - src: .release-toolchains/payloads/linux/{{.Arch}}/
-        dst: /usr/lib/llgo/crosscompile
-        type: tree
-      - src: LICENSES/XGo-LLVM-Apache-2.0-WITH-LLVM-exception.txt
-        dst: /usr/lib/llgo/LICENSES/XGo-LLVM-Apache-2.0-WITH-LLVM-exception.txt
-      - src: /usr/lib/llgo/bin/llgo
-        dst: /usr/bin/llgo
-        type: symlink
 
 dockers_v2:
   - id: llgo
-    ids: [llgo]
+    ids: [llgo-amd64, llgo-arm64]
     dockerfile: Dockerfile
     images:
       - "{{.Env.DOCKER_IMAGE_REPO}}"

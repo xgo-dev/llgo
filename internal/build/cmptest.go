@@ -25,15 +25,18 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
+
+	"github.com/xgo-dev/llgo/internal/quoted"
 )
 
-func cmpTest(commands commandEnv, dir, pkgPath, llApp string, genExpect bool, runArgs []string, goFiles ...string) {
+func cmpTest(commands commandEnv, dir, pkgPath, llApp string, conf *Config, goFiles ...string) {
 	var llgoOut, llgoErr bytes.Buffer
-	var llgoRunErr = runApp(commands, runArgs, dir, &llgoOut, &llgoErr, llApp)
+	var llgoRunErr = runApp(commands, conf.RunArgs, dir, &llgoOut, &llgoErr, llApp)
 
 	llgoExpect := formatExpect(llgoOut.Bytes(), llgoErr.Bytes(), llgoRunErr)
 	llgoExpectFile := filepath.Join(dir, "llgo.expect")
-	if genExpect {
+	if conf.GenExpect {
 		if _, err := os.Stat(llgoExpectFile); !errors.Is(err, os.ErrNotExist) {
 			fatal(fmt.Errorf("llgo.expect file already exists: %s", llgoExpectFile))
 		}
@@ -65,14 +68,47 @@ func cmpTest(commands commandEnv, dir, pkgPath, llApp string, genExpect bool, ru
 		goArgs = append(goArgs, pkgPath)
 	}
 	var buildOutput bytes.Buffer
-	if err := runApp(commands, nil, dir, &buildOutput, &buildOutput, "go", goArgs...); err != nil {
+	reference, err := cmpTestReferenceEnv(commands, conf.cmpTestGOFLAGS)
+	if err != nil {
+		fatal(err)
+	}
+	if err := runApp(reference, nil, dir, &buildOutput, &buildOutput, "go", goArgs...); err != nil {
 		fatal(fmt.Errorf("build cmptest reference: %w\n%s", err, buildOutput.Bytes()))
 	}
-	goRunErr := runApp(commands, runArgs, dir, &goOut, &goErr, goApp)
+	goRunErr := runApp(commands, conf.RunArgs, dir, &goOut, &goErr, goApp)
 
 	checkEqual("output", llgoOut.Bytes(), goOut.Bytes())
 	checkEqual("stderr", llgoErr.Bytes(), goErr.Bytes())
 	checkEqualRunErr(llgoRunErr, goRunErr)
+}
+
+// Remove LLGo-only flags from the Go reference build. The two programs run
+// with the caller's original environment.
+func cmpTestReferenceEnv(commands commandEnv, value string) (commandEnv, error) {
+	if !strings.Contains(value, "-llvmpgo") && !strings.Contains(value, "-lto") {
+		return commands, nil
+	}
+	filtered, err := quoted.Filter(value, func(field string) bool {
+		name, _, _ := strings.Cut(field, "=")
+		switch name {
+		case "-llvmpgo", "--llvmpgo", "-lto", "--lto", "-lto-pass-plugin", "--lto-pass-plugin":
+			return false
+		}
+		return true
+	})
+	if err != nil {
+		return commands, fmt.Errorf("parse cmptest reference GOFLAGS: %w", err)
+	}
+	if filtered == value {
+		return commands, nil
+	}
+	// A nonempty whitespace value also overrides a persistent GOFLAGS when
+	// all the options were for LLGo.
+	if commands.environ == nil {
+		commands.environ = os.Environ()
+	}
+	commands.environ = withEnv(commands.environ, "GOFLAGS= "+filtered)
+	return commands, nil
 }
 
 func formatExpect(stdout, stderr []byte, runErr error) []byte {

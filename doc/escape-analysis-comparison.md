@@ -15,7 +15,7 @@ The [unified escape-analysis proposal](https://github.com/xgo-dev/llgo/issues/30
 | Known function/interface values | Frontend devirtualization and inlining improve escape precision | Bounded direct/phi target resolution for the analysis; #3003 supplies frontend cross-package body import for LLVM inlining |
 | Callback invocation | Callee effects; additional precision after inlining | Known callback capture effects, including retained callback results; unknown callees remain conservative |
 | Fixed slice backing arrays | Stack when local and within size/alignment limits | Stack with the same lifetime proof, including constant-capacity makes with runtime length checks |
-| Dynamic slice capacity | Small fixed caller buffer with heap fallback | 32-byte caller buffer with heap fallback; pointer elements retain heap lifetime |
+| Dynamic slice capacity | Small fixed caller buffer with heap fallback | 32-byte caller buffer by default, or one vector for a matching fixed-width SIMD `Len()` capacity. Heap fallback preserves pointer element lifetime. |
 | String/byte/rune conversion and concatenation | Small caller buffers, heap fallback, copy-elision rules | Explicit implicit-storage nodes, small caller buffers and original large-result helpers |
 | Temporary byte/string views | No-copy conversion for supported read-only/temporary uses | Read-only `[]byte(string)` and bounded mutation-free `string([]byte)` regions spanning multiple consumers, branches and inspectable read-only helpers; solve again with the actual source alias |
 | Local maps | Caller-owned header and small initial backing storage | Caller-owned header and typed initial bucket, including explicit-root targets; existing growth/overflow allocator |

@@ -110,7 +110,7 @@ func AuditRuntimeSources(conf RuntimeAuditConfig) (*RuntimeOwnership, error) {
 		environ = os.Environ()
 	}
 	environ = withEnv(environ, "GOOS="+conf.GOOS, "GOARCH="+conf.GOARCH)
-	source, err := resolveSourceGoConfig(commandEnv{dir: conf.Dir, environ: environ}, "", flags...)
+	source, err := resolveSourceGoConfig(commandEnv{dir: conf.Dir, environ: environ}, "", false, flags...)
 	if err != nil {
 		return nil, err
 	}

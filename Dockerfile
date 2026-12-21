@@ -22,6 +22,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates
     libllvm23 llvm-23 clang-23 lld-23 libc++-23-dev tar xz-utils \
     build-essential pkg-config libgc-dev libssl-dev zlib1g-dev libffi-dev \
     libcjson-dev libsqlite3-dev libuv1-dev \
+    && if [ "$(dpkg --print-architecture)" = amd64 ]; then apt-get install -y --no-install-recommends libclang-rt-23-dev; fi \
     && rm -rf /var/lib/apt/lists/*
 
 COPY --from=unpack /install/ /

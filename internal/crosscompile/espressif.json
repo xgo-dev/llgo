@@ -1,44 +1,44 @@
 {
   "repository": "xgo-dev/espressif-llvm-project-prebuilt",
-  "release": "23.1.6_20261118.3",
-  "producer_commit": "4676aadf664cd6e7b4acb50ea78060ae24e31714",
+  "release": "23.1.6_20261118.4",
+  "producer_commit": "2c40c5023b4fe2ccec835b1898c2088ca574de1a",
   "llvm_version": "23.1.6",
   "sdk": {
     "repository": "xgo-dev/espressif-llvm-project-prebuilt",
-    "release": "23.1.6_20261118.3",
-    "producer_commit": "4676aadf664cd6e7b4acb50ea78060ae24e31714",
+    "release": "23.1.6_20261118.4",
+    "producer_commit": "2c40c5023b4fe2ccec835b1898c2088ca574de1a",
     "version": "23.1.6",
     "asset": "llvm-sdk-23.1.6-i686-w64-mingw32.tar.xz",
-    "sha256": "c6a947dee086d21dadb6a2d228f8032c5ad8a27a1559b2941166290e2744790e"
+    "sha256": "0187022a272cd0804e75c9fc2eca33ae3498bd44b1aa9935d8b8e6c15ba8960f"
   },
   "payloads": {
     "i686-w64-mingw32": {
-      "asset": "clang-esp-23.1.6_20261118.3-i686-w64-mingw32.tar.xz",
-      "sha256": "cb4cca9cb908120a33afb024bef10cd506e1b59a4270a3bf3107fc5bbc593a58"
+      "asset": "clang-esp-23.1.6_20261118.4-i686-w64-mingw32.tar.xz",
+      "sha256": "890acf732d72e309f9f03718421cd1289efff08832e6b911338dad4702ef7535"
     },
     "x86_64-w64-mingw32": {
-      "asset": "clang-esp-23.1.6_20261118.3-x86_64-w64-mingw32.tar.xz",
-      "sha256": "501068a48db6b0227cc826aa422f319807b39106829e0698a8540b6bf8cbb36d"
+      "asset": "clang-esp-23.1.6_20261118.4-x86_64-w64-mingw32.tar.xz",
+      "sha256": "f2ca2ff9c2943a643ce70176549f33ad84dd52b8643fdfb98908a85d3258f9d9"
     },
     "aarch64-w64-mingw32": {
-      "asset": "clang-esp-23.1.6_20261118.3-aarch64-w64-mingw32.tar.xz",
-      "sha256": "ff734473f7f38d6dabccda6651b2af804095edb8c39c703f921dfbf6729d3fc0"
+      "asset": "clang-esp-23.1.6_20261118.4-aarch64-w64-mingw32.tar.xz",
+      "sha256": "a884cef90e1abbbb1bd5e734a87714734797e7a1bb5832e6da3c2b6fdaa2d4f2"
     },
     "x86_64-apple-darwin": {
-      "asset": "clang-esp-23.1.6_20261118.3-x86_64-apple-darwin.tar.xz",
-      "sha256": "71152bd7d84405f8e61c3bb1eb1778a09ba8e79b016acc967d14ec97d055dfe4"
+      "asset": "clang-esp-23.1.6_20261118.4-x86_64-apple-darwin.tar.xz",
+      "sha256": "fa7c6364144d0a497d1213e703b4fb2f62d0d0dc37df73a5e780b32e2d1c7abe"
     },
     "aarch64-apple-darwin": {
-      "asset": "clang-esp-23.1.6_20261118.3-aarch64-apple-darwin.tar.xz",
-      "sha256": "0a9d2d229e4ae8c126c8861745d1c52b308d1c58e57741316a0062bace23cec0"
+      "asset": "clang-esp-23.1.6_20261118.4-aarch64-apple-darwin.tar.xz",
+      "sha256": "65dcc1900abf8e1902e72ff7c386fd3624e2dd779f2096ff53b7a31313e3c196"
     },
     "x86_64-linux-gnu": {
-      "asset": "clang-esp-23.1.6_20261118.3-x86_64-linux-gnu.tar.xz",
-      "sha256": "2faaae07dbbe324fae5068e45245208342d6700658f7a3692d852ce0bbc74fd9"
+      "asset": "clang-esp-23.1.6_20261118.4-x86_64-linux-gnu.tar.xz",
+      "sha256": "c20e3c692f1723365bbd8389dbb8c6264519ff02a5d742610292920070ef09ca"
     },
     "aarch64-linux-gnu": {
-      "asset": "clang-esp-23.1.6_20261118.3-aarch64-linux-gnu.tar.xz",
-      "sha256": "66f95bab06a7504fd43decc59e7c4f20b6718d1188dbf5d52cd65bd815aac3ef"
+      "asset": "clang-esp-23.1.6_20261118.4-aarch64-linux-gnu.tar.xz",
+      "sha256": "f2ab40a0ab47bbc51975100bcb8b7f7371f0c6e367b9eb086c61ffcd38975465"
     }
   }
 }

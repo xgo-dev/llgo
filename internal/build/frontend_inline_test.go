@@ -244,6 +244,15 @@ func testFrontendInlineExports(loaded []*packages.Package, check func(*ssa.Funct
 
 func frontendTestHotProfile(t *testing.T, name string) *pgo.Profile {
 	t.Helper()
+	hot, err := pgo.Load(writeFrontendTestProfile(t, name))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return hot
+}
+
+func writeFrontendTestProfile(t *testing.T, name string) string {
+	t.Helper()
 	fn := &profile.Function{ID: 1, Name: name}
 	loc := &profile.Location{ID: 1, Line: []profile.Line{{Function: fn}}}
 	p := &profile.Profile{
@@ -261,9 +270,5 @@ func frontendTestHotProfile(t *testing.T, name string) *pgo.Profile {
 	if err := f.Close(); err != nil {
 		t.Fatal(err)
 	}
-	hot, err := pgo.Load(f.Name())
-	if err != nil {
-		t.Fatal(err)
-	}
-	return hot
+	return f.Name()
 }

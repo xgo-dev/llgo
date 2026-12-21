@@ -20,7 +20,7 @@ for format in deb rpm; do
     docker run --rm --platform "linux/$arch" \
         -e DEBIAN_FRONTEND=noninteractive \
         -v "${package[0]}:/packages/llgo.$format:ro" \
-        -v "$tests:/tests:ro" \
+        -v "$tests/..:/tests:ro" \
         "$image" bash -c '
             set -euo pipefail
             if [[ "$1" == deb ]]; then
@@ -34,6 +34,6 @@ for format in deb rpm; do
             else
                 dnf install -y /packages/llgo.rpm
             fi
-            bash /tests/test-installed.sh
+            bash /tests/linux/test-installed.sh
         ' bash "$format"
 done

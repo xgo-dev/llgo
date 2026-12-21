@@ -325,11 +325,11 @@ func TestCoverageFuzzFlags(t *testing.T) {
 }
 
 func TestCoverageFailureResult(t *testing.T) {
-	if err := coverageTestFailure([]error{nil}); err != ErrTestFailed {
+	if err := buildTestFailure([]error{nil}); err != ErrTestFailed {
 		t.Fatalf("test failure = %v", err)
 	}
 	buildErr := errors.New("build failed")
-	if err := coverageTestFailure([]error{nil, buildErr}); !errors.Is(err, buildErr) {
+	if err := buildTestFailure([]error{nil, buildErr}); !errors.Is(err, buildErr) {
 		t.Fatalf("lost build error: %v", err)
 	}
 }

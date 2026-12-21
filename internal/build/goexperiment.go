@@ -38,7 +38,7 @@ type sourceGoConfig struct {
 	toolTags            []string
 }
 
-func resolveSourceGoConfig(commands commandEnv, experiment string, buildFlags ...string) (sourceGoConfig, error) {
+func resolveSourceGoConfig(commands commandEnv, experiment string, flagsParsed bool, buildFlags ...string) (sourceGoConfig, error) {
 	if experiment != "" {
 		commands.environ = withEnv(commands.environ, "GOEXPERIMENT="+experiment)
 	}
@@ -76,6 +76,11 @@ func resolveSourceGoConfig(commands commandEnv, experiment string, buildFlags ..
 	// Query the resolved compiler while preserving the invocation's module,
 	// workspace, and GOFLAGS settings. The launcher on PATH may be a different
 	// Go version, especially when module mode disables toolchain switching.
+	if flagsParsed {
+		// Native defaults have already been applied by the LLGo command. Keep
+		// the original GOFLAGS for cmptest, and exclude them from Go probes.
+		commands.environ = withEnv(commands.environ, "GOFLAGS= ")
+	}
 	goExe := "go"
 	if runtime.GOOS == "windows" {
 		goExe += ".exe"

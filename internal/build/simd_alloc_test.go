@@ -46,9 +46,8 @@ func published(a uint64) { saved = escaped(a) }
 func main() {}
 `
 
-// Exercise heap-to-stack before ABI lowering and the ordinary pipeline: merely
-// tagging the source declarations, or running O2 without Attributor, leaves
-// the local buffers on the heap (issue #2983).
+// The frontend can place all three local buffers on the stack before ABI
+// lowering. The ordinary O2 pipeline should eliminate them entirely (#2983).
 func TestSIMDArrayAllocationsO2(t *testing.T) {
 	dir := t.TempDir()
 	for _, file := range []struct{ name, source string }{
@@ -70,8 +69,9 @@ func TestSIMDArrayAllocationsO2(t *testing.T) {
 					conf.GOAMD64 = "v1"
 				}
 				optimizeTestAllocationsBeforeABI(t, conf, func(mod llvm.Module) {
-					if body := mod.NamedFunction("main.arrayAdd").String(); strings.Count(body, "runtime.AllocAtomicU") != 3 {
-						t.Fatalf("fixture does not exercise three local buffers:\n%s", body)
+					body := mod.NamedFunction("main.arrayAdd").String()
+					if strings.Contains(body, "runtime.Alloc") || strings.Count(body, "alloca [2 x i64]") != 3 {
+						t.Fatalf("expected three stack buffers before LLVM optimization:\n%s", body)
 					}
 				})
 				pkgs, err := Build(Invocation{Args: []string{"."}, Config: conf, Dir: dir})
@@ -82,7 +82,7 @@ func TestSIMDArrayAllocationsO2(t *testing.T) {
 				defer pkg.Prog.Dispose()
 				mod := pkg.Module()
 				ctx := &context{prog: pkg.Prog, buildConf: conf, passOpt: true}
-				if err := optimizeLLVMModule(ctx, pkg.Path(), mod); err != nil {
+				if _, err := optimizeLLVMModule(ctx, pkg.Path(), mod); err != nil {
 					t.Fatal(err)
 				}
 				if err := llvm.VerifyModule(mod, llvm.ReturnStatusAction); err != nil {
@@ -121,22 +121,32 @@ func TestSIMDArrayAllocationsExecution(t *testing.T) {
 	}
 	t.Setenv("LLGO_ROOT", root)
 	dir := t.TempDir()
-	source := strings.Replace(simdArrayAllocSource, `import "simd/archsimd"`, `import ("simd/archsimd"; "runtime"; "fmt")`, 1)
-	source = strings.Replace(source, "func main() {}", `func main() {
+	source := strings.Replace(simdArrayAllocSource, `import "simd/archsimd"`, `import ("simd"; "simd/archsimd"; "runtime"; "fmt")`, 1)
+	source = strings.Replace(source, "func main() {}", `//go:noinline
+func sliceStore(src []uint64) uint64 {
+	x := simd.LoadUint64s(src)
+	out := make([]uint64, x.Len())
+	x.Store(out)
+	return out[0]
+}
+
+func main() {
 	const n uint64 = 100000
+	var src [8]uint64
 	for round := 0; round < 2; round++ {
 		var before, after runtime.MemStats
 		runtime.ReadMemStats(&before)
 		var sum uint64
 		for i := uint64(0); i < n; i++ {
-			sum += arrayAdd(i, 17)
+			src[0] = arrayAdd(i, 17)
+			sum += sliceStore(src[:])
 		}
 		runtime.ReadMemStats(&after)
 		if sum != n*(n-1)/2+17*n {
 			panic("wrong SIMD sum")
 		}
 		// TotalAlloc is approximate under BDWGC. Allow incidental runtime work,
-		// while rejecting the old roughly 9.6 MB per round of local buffers.
+		// while rejecting even one heap allocation per iteration.
 		if bytes := after.TotalAlloc - before.TotalAlloc; bytes > 256*1024 {
 			panic(fmt.Sprintf("local SIMD buffers allocated %d bytes", bytes))
 		}

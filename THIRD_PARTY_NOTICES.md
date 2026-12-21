@@ -76,7 +76,7 @@ executables; development- and test-only modules are not included.
 ## LLVM/Clang
 
 LLGo can download the Espressif-maintained ESP LLVM/Clang 23 toolchain
-[`23.1.6_20261118.3`](https://github.com/xgo-dev/espressif-llvm-project-prebuilt/releases/tag/23.1.6_20261118.3).
+[`23.1.6_20261118.4`](https://github.com/xgo-dev/espressif-llvm-project-prebuilt/releases/tag/23.1.6_20261118.4).
 
 Current LLGo release archives use the LLVM 23 payload and include it under
 `crosscompile/clang`. Darwin and Linux executables dynamically link its LLVM
@@ -87,6 +87,10 @@ carry their component licenses under `LICENSES/windows-runtime`.
 Each ESP payload includes `THIRD-PARTY-LICENSES.txt`
 and the component license texts for LLVM, Clang, LLD, compiler-rt, libc++,
 libc++abi, and libunwind.
+
+The macOS/arm64 and Linux/amd64 ESP payloads include the compiler-rt
+instrumentation profile library. Its license is in
+`crosscompile/clang/third-party-licenses/COMPILER-RT-LICENSE.txt`.
 
 LLVM, Clang, LLD, libc++, libc++abi, libunwind, compiler-rt, and other
 LLVM-project components are licensed under Apache License 2.0 with LLVM
