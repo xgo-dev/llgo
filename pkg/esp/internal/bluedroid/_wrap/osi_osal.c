@@ -852,7 +852,7 @@ volatile uint32_t llgo_osal_alloc_max;
  * the arena's end and the stack floor - a2dpsrc.ArenaStats() streams the
  * live usage so starvation (compressed assert 711) is evidence-backed and
  * the size can be revisited with real numbers. */
-#define OSAL_ARENA_SIZE   (168 * 1024)
+#define OSAL_ARENA_SIZE   (512 * 1024)
 #define OSAL_ARENA_ALIGN  8u
 #define OSAL_BLK_HDR      sizeof(size_t)
 #define OSAL_BLK_FTR      sizeof(size_t)

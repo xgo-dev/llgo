@@ -245,6 +245,8 @@ int32_t espradio_netif_get_ap_mac(uint8_t *mac) {
 
 static bool s_coex_ready;
 
+extern wifi_osi_funcs_t s31_wifi_osi_funcs;
+
 int32_t espradio_s31_wifi_init(void) {
     printf("s31-wifi: init enter\n");
     /* Bring up BBPLL, modem clocks, ICG=0xF, CLIC interrupts, and coex once. */
@@ -268,7 +270,7 @@ int32_t espradio_s31_wifi_init(void) {
     {
         extern wifi_osi_funcs_t s31_wifi_osi_funcs;
         cfg.osi_funcs = &s31_wifi_osi_funcs;
-    printf("s31-wifi: osi=%p ver=%d\n", (void*)cfg.osi_funcs, (int)cfg.osi_funcs->_version);
+    
     }
     cfg.wpa_crypto_funcs = g_wifi_default_wpa_crypto_funcs;
     {
@@ -294,6 +296,19 @@ int32_t espradio_s31_wifi_init(void) {
     cfg.wifi_task_core_id = 0;
 
     printf("s31-wifi: calling esp_wifi_init_internal cfg=%p\n", (void*)&cfg);
+    {
+        extern wifi_osi_funcs_t s31_wifi_osi_funcs;
+        uint32_t *t = (uint32_t *)&s31_wifi_osi_funcs;
+        printf("s31-wifi: tbl=%p [0]=%d [18]=%p [19]=%p [20]=%p [21]=%p [23]=%p\n",
+               (void*)t, (int)t[0], (void*)t[18], (void*)t[19], (void*)t[20],
+               (void*)t[21], (void*)t[23]);
+    }
+    {
+        /* direct probe: hand the table to the register entry alone */
+        extern int32_t wifi_osi_funcs_register(wifi_osi_funcs_t *f);
+        int32_t rrc = wifi_osi_funcs_register(&s31_wifi_osi_funcs);
+        printf("s31-wifi: direct register rc=%d\n", (int)rrc);
+    }
     esp_err_t rc = esp_wifi_init_internal(&cfg);
     printf("s31-wifi: init_internal rc=%d\n", (int)rc);
     if (rc != ESP_OK) {

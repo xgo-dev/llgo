@@ -845,6 +845,7 @@ void llgo_osal_mtvec_reinstall(void) {
  */
 void llgo_osal_set_intr(int32_t cpu_no, uint32_t intr_source, uint32_t intr_num, int32_t intr_prio) {
     (void)cpu_no; /* single-hart scheduler; the matrix write targets core 0 */
+    printf("osal: set_intr src=%u num=%u prio=%d\n", (unsigned)intr_source, (unsigned)intr_num, (int)intr_prio);
     if (intr_num >= OSAL_INT_COUNT) {
         return;
     }
