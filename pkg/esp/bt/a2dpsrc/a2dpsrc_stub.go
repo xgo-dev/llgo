@@ -50,3 +50,8 @@ func vTaskDelay(ticks uint32) {
 }
 
 func gosched() { /* host goroutines schedule themselves */ }
+
+func arenaStats(used, total *uint32) {
+	*used = 0
+	*total = 0
+}
