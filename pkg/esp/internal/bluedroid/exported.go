@@ -374,12 +374,36 @@ func RegisterEventPostHook(fn func(id int32, data uintptr, size uintptr)) {
 	eventPostHook = fn
 }
 
+func hexU(v uintptr) string {
+	const d = "0123456789abcdef"
+	s := make([]byte, 8)
+	for i := 7; i >= 0; i-- {
+		s[i] = d[v&0xf]
+		v >>= 4
+	}
+	return string(s)
+}
+
 //export llgo_osal_event_post
 func osalEventPost(base uintptr, id int32, data uintptr, size uintptr, tickMs uint32) int32 {
 	evHistoMu.Lock()
 	evHisto[id]++
 	evPostCount++
 	evHistoMu.Unlock()
+	if evPostCount <= 30 {
+		println("[ev] post id=", int(id), "size=", int(size), "n=", int(evPostCount))
+		if id == 5 {
+			println("[ev] disc data=0x", hexU(uintptr(data)))
+			if size >= 41 && data != 0 {
+				b := make([]byte, 44)
+				*(*uint32)(unsafe.Pointer(&b[0])) = *(*uint32)(unsafe.Pointer(data))
+				*(*uint32)(unsafe.Pointer(&b[4])) = *(*uint32)(unsafe.Pointer(data + 4))
+				*(*uint32)(unsafe.Pointer(&b[32])) = *(*uint32)(unsafe.Pointer(data + 32))
+				*(*uint32)(unsafe.Pointer(&b[36])) = *(*uint32)(unsafe.Pointer(data + 36))
+				println("[ev] disc ssidlen=", int(b[32]), "reason=", int(b[39]), "rssi=", int32(int8(b[40])))
+			}
+		}
+	}
 	if fn := eventPostHook; fn != nil {
 		fn(id, data, size)
 	}
