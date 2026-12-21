@@ -106,6 +106,17 @@ void * llgo_osal_wifi_realloc(void *ptr, size_t size);
 void * llgo_osal_wifi_calloc(size_t n, size_t size);
 void * llgo_osal_wifi_zalloc(size_t size);
 void * llgo_osal_wifi_create_queue(int queue_len, int item_size);
+
+/* Slots the official s31 adapter fills that have no backing subsystem in
+ * this bare-metal build: sleep retention is absent (return NULL = "no link",
+ * which the blob treats as "don't retain"), and the coex scheduler knobs /
+ * 11ac-ax switch are inert for STA-only operation. They must be non-NULL so
+ * blob-side RAM code that calls them unconditionally does not jump to 0. */
+static void *s31_sleep_retention_find_link_by_id(int32_t id) { (void)id; return (void *)0; }
+static int s31_coex_schm_flexible_period_set(uint8_t period) { (void)period; return 0; }
+static uint8_t s31_coex_schm_flexible_period_get(void) { return 0; }
+static void *s31_coex_schm_get_phase_by_idx(int idx) { (void)idx; return (void *)0; }
+static bool s31_wifi_disable_ac_ax(void) { return true; }
 void llgo_osal_wifi_delete_queue(void * queue);
 int llgo_osal_coex_init(void);
 void llgo_osal_coex_deinit(void);
@@ -249,6 +260,11 @@ wifi_osi_funcs_t s31_wifi_osi_funcs = {
     ._coex_schm_curr_period_get = llgo_osal_coex_schm_curr_period_get,
     ._coex_schm_curr_phase_get = llgo_osal_coex_schm_curr_phase_get,
     ._coex_schm_process_restart = llgo_osal_coex_schm_process_restart,
+    ._sleep_retention_find_link_by_id = s31_sleep_retention_find_link_by_id,
+    ._coex_schm_flexible_period_set = s31_coex_schm_flexible_period_set,
+    ._coex_schm_flexible_period_get = s31_coex_schm_flexible_period_get,
+    ._coex_schm_get_phase_by_idx = s31_coex_schm_get_phase_by_idx,
+    ._wifi_disable_ac_ax = s31_wifi_disable_ac_ax,
     ._coex_schm_register_cb = llgo_osal_coex_schm_register_cb,
     ._coex_register_start_cb = llgo_osal_coex_register_start_cb,
     ._regdma_link_set_write_wait_content = llgo_osal_regdma_link_set_write_wait_content,

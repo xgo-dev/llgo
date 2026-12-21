@@ -122,7 +122,6 @@ typedef struct {
     bool                   dump_hesigb_enable;     /**< enable dump sigb field */
     bool                   privacy_enhancements;   /**< WiFi privacy enhancements (enables random mac, seq number, dialogue token number, vendor seq number cnt). Supported on station interface only; softAP may be added in future */
     uint8_t                rmac_auto_reset_int;    /**< Random MAC auto-reset interval in hours (1-24) while not connected */
-    int                    wifi_task_stack_size;    /**< WIFI task stack size */
     int                    magic;                  /**< WiFi init magic number, it should be the last field */
 } wifi_init_config_t;
 
@@ -384,7 +383,6 @@ extern wifi_osi_funcs_t g_wifi_osi_funcs;
     .dump_hesigb_enable = WIFI_DUMP_HESIGB_ENABLED, \
     .privacy_enhancements = WIFI_PRIVACY_ENHANCEMENTS_ENABLED, \
     .rmac_auto_reset_int = WIFI_RMAC_AUTO_RESET_INTERVAL, \
-    .wifi_task_stack_size = WIFI_TASK_STACK_SIZE, \
     .magic = WIFI_INIT_CONFIG_MAGIC\
 }
 
