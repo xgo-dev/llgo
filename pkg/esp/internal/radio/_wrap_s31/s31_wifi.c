@@ -295,22 +295,8 @@ int32_t espradio_s31_wifi_init(void) {
     cfg.rx_ba_win = 6;
     cfg.wifi_task_core_id = 0;
 
-    printf("s31-wifi: calling esp_wifi_init_internal cfg=%p\n", (void*)&cfg);
-    {
-        extern wifi_osi_funcs_t s31_wifi_osi_funcs;
-        uint32_t *t = (uint32_t *)&s31_wifi_osi_funcs;
-        printf("s31-wifi: tbl=%p [0]=%d [18]=%p [19]=%p [20]=%p [21]=%p [23]=%p\n",
-               (void*)t, (int)t[0], (void*)t[18], (void*)t[19], (void*)t[20],
-               (void*)t[21], (void*)t[23]);
-    }
-    {
-        /* direct probe: hand the table to the register entry alone */
-        extern int32_t wifi_osi_funcs_register(wifi_osi_funcs_t *f);
-        int32_t rrc = wifi_osi_funcs_register(&s31_wifi_osi_funcs);
-        printf("s31-wifi: direct register rc=%d\n", (int)rrc);
-    }
     esp_err_t rc = esp_wifi_init_internal(&cfg);
-    printf("s31-wifi: init_internal rc=%d\n", (int)rc);
+    printf("s31-wifi: esp_wifi_init_internal rc=%d\n", (int)rc);
     if (rc != ESP_OK) {
         printf("s31-wifi: esp_wifi_init_internal failed=%d\n", (int)rc);
         return (int32_t)rc;
@@ -605,3 +591,13 @@ esp_err_t esp_event_post(esp_event_base_t event_base, int32_t event_id,
                                            (void *)event_data, event_data_size,
                                            ticks_to_wait);
 }
+
+/* --wrap sinks: the closed-source wifi blob reports its failures through
+ * puts/printf, which resolve to the ROM console on this link and vanish.
+ * Forward to the real implementations (the console the app already uses)
+ * so blob diagnostics reach the host log verbatim. */
+extern int __real_puts(const char *s);
+int __wrap_puts(const char *s) {
+    return __real_puts(s);
+}
+extern int __wrap_printf(const char *fmt, ...);

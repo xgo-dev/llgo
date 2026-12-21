@@ -15,12 +15,12 @@ const LLGoFiles = "-Os " +
 	"-I${LLGO_PKG_DIR}/../blobs/esp32s31/_include -I${LLGO_PKG_DIR}/../blobs/esp32s31/_include/private " +
 	"-include string.h -include stdlib.h -include esp_misc_shims.h " +
 	"-Wno-macro-redefined -Wno-unused-function -Wno-unused-variable -Wno-deprecated-declarations: " +
-	"_wrap_s31/s31_wifi.c; _wrap_s31/s31_osi_table.c; _wrap_s31/s31_osi_stubs.c"
+	"_wrap_s31/s31_wifi.c; _wrap_s31/s31_osi_table.c; _wrap_s31/s31_osi_stubs.c; _wrap_s31/s31_trace.c"
 
 // LLGoPackage links ESP-IDF v6.1.1 S31 WiFi 6 closed-source archives plus the
 // pure-software RV32IMC WPA supplicant archive. PHY, Coex, and ROM linker
 // scripts are already linked by pkg/esp/internal/bluedroid.
-const LLGoPackage = "link: --start-group " +
+const LLGoPackage = "link: --wrap=puts --wrap=printf --wrap=_printf_float --start-group " +
 	"${LLGO_PKG_DIR}/../blobs/esp32s31/_lib/libnet80211.a " +
 	"${LLGO_PKG_DIR}/../blobs/esp32s31/_lib/libpp.a " +
 	"${LLGO_PKG_DIR}/../blobs/esp32s31/_lib/libcore.a " +
