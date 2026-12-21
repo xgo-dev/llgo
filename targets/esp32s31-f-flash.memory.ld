@@ -51,7 +51,7 @@ MEMORY
 {
   sram_seg  (RWX) : org = SRAM_START_ADDRESS, len = SRAM_LEN
   flash_seg (RX)  : org = FLASH_BASE_ADDRESS, len = FLASH_LEN
-  /* The PSRAM chip's top 256 KiB, claimed for .psram_bss sections. The
+  /* The PSRAM chip's top 512 KiB, claimed for .psram_bss sections. The
    * PSRAM heap hook (targets/device/esp/esp32s31-psram.c) ends the
    * collector's growth segment at this section's first byte, so the
    * reservation below is honored on both sides of the fence: the linker
@@ -64,7 +64,7 @@ MEMORY
    * flows guarantee: bluedroid init runs after bluedroid.EnsureBoot
    * (the eager psramHeapStartEarly call), and the lwip PSRAM pool is
    * after lwip.EnsureInit's own ensure call. */
-  psram_seg (RWX) : org = 0x50FC0000, len = 0x40000
+  psram_seg (RWX) : org = 0x50F80000, len = 0x80000
 }
 
 /* Out-of-SRAM static storage for drivers that buffer in external memory.

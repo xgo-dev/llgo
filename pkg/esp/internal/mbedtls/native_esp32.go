@@ -1,11 +1,13 @@
-//go:build llgo && baremetal && (esp32c3 || esp32s31)
+//go:build llgo && baremetal && esp32s31
 
 package mbedtls
 
 import _ "unsafe"
 
+// esp32s31 links the hard-float (rv32imafc ilp32f) archive: the chip's radio
+// blobs and newlib are hard-float, so the codec must match their ABI.
 const (
-	LLGoPackage = "link: -L${LLGO_PKG_DIR}/_lib -lmbedtls_llgo"
+	LLGoPackage = "link: -L${LLGO_PKG_DIR}/_lib-f -lmbedtls_llgo"
 )
 
 //go:linkname cfgHash C.llgo_mbedtls_cfg_hash

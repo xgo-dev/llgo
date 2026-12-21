@@ -856,7 +856,8 @@ volatile uint32_t llgo_osal_alloc_max;
 #define OSAL_PAYLOAD_BLK(p)    ((uint8_t *)(p) - OSAL_BLK_HDR)
 #define OSAL_FREE_NEXT(b)      (*(uint8_t **)((uint8_t *)(b) + OSAL_BLK_HDR))
 
-static uint8_t s_osal_arena[OSAL_ARENA_SIZE] __attribute__((aligned(8)));
+static uint8_t s_osal_arena[OSAL_ARENA_SIZE]
+    __attribute__((section(".psram_bss"), aligned(8)));
 static uint8_t *s_osal_arena_end;
 static uint8_t *s_osal_free_list;
 static size_t s_osal_arena_used;

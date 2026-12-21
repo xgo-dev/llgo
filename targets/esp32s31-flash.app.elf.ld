@@ -188,7 +188,13 @@ SECTIONS
   .debug_addr     0 : { *(.debug_addr) }
   .gnu.attributes 0 : { KEEP (*(.gnu.attributes)) }
   /DISCARD/ : { *(.note.GNU-stack) *(.gnu_debuglink) *(.gnu.lto_*)
-                *(.eh_frame) *(.eh_frame_hdr) *(.eh_frame_entry) *(.eh_frame.*) }
+                *(.eh_frame) *(.eh_frame_hdr) *(.eh_frame_entry) *(.eh_frame.*)
+                /* -ffunction-sections C++ guests (esp-dl) leave per-function
+                 * LSDA/exception-table fragments; the tree builds
+                 * -fno-exceptions, so the tables are dead weight - and as
+                 * orphan sections they used to fan out into dozens of image
+                 * segments the ESP image writer serialized badly */
+                *(.gcc_except_table .gcc_except_table.*) }
 }
 
 _globals_start = ALIGN(_data_start, 4);
