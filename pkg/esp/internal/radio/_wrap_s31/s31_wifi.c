@@ -513,8 +513,8 @@ int32_t espradio_c3_scan_fetch(void *out, int32_t max_out, int32_t *out_count) {
     if ((int32_t)num > max_out) num = (uint16_t)max_out;
     /* fetch scratch only - no DMA here, so take it from the PSRAM arena
      * instead of squeezing the SRAM wifi pool */
-    extern void *osal_arena_malloc(size_t);
-    wifi_ap_record_t *recs = (wifi_ap_record_t *)osal_arena_malloc(num * sizeof(wifi_ap_record_t));
+    extern void *llgo_osal_arena_malloc_pub(size_t);
+    wifi_ap_record_t *recs = (wifi_ap_record_t *)llgo_osal_arena_malloc_pub(num * sizeof(wifi_ap_record_t));
     if (!recs) return ESP_ERR_NO_MEM;
     rc = esp_wifi_scan_get_ap_records(&num, recs);
     if (rc == ESP_OK) {
@@ -531,8 +531,8 @@ int32_t espradio_c3_scan_fetch(void *out, int32_t max_out, int32_t *out_count) {
         if (out_count) *out_count = (int32_t)num;
     }
     {
-        extern void osal_arena_free(void *);
-        osal_arena_free(recs);
+        extern void llgo_osal_arena_free_pub(void *);
+        llgo_osal_arena_free_pub(recs);
     }
     return (int32_t)rc;
 }
@@ -923,6 +923,22 @@ int32_t llgo_wifi_indicate_gates(void) {
     uint32_t wc = *(volatile uint32_t *)(uintptr_t)0x2f07ff40u;
     if (wc < 0x2f000000u || wc >= 0x2f080000u) return -2;
     uint32_t arg = *(volatile uint32_t *)(uintptr_t)(wc + 4u);
+    /* slots 300-308: tbl[304] (byte 1216) is the ROM's "want this
+     * frame?" gate - its verdict (s9) skips the whole IndicateFrame
+     * delivery and DiscardFrames everything back into the DMA ring */
+    ets_printf("[tbl] 300=%08x 302=%08x 303=%08x 304=%08x 305=%08x 306=%08x 307=%08x 308=%08x\n",
+               (unsigned)*(volatile uint32_t *)(uintptr_t)(tbl + 1200u),
+               (unsigned)*(volatile uint32_t *)(uintptr_t)(tbl + 1208u),
+               (unsigned)*(volatile uint32_t *)(uintptr_t)(tbl + 1212u),
+               (unsigned)*(volatile uint32_t *)(uintptr_t)(tbl + 1216u),
+               (unsigned)*(volatile uint32_t *)(uintptr_t)(tbl + 1220u),
+               (unsigned)*(volatile uint32_t *)(uintptr_t)(tbl + 1224u),
+               (unsigned)*(volatile uint32_t *)(uintptr_t)(tbl + 1228u),
+               (unsigned)*(volatile uint32_t *)(uintptr_t)(tbl + 1232u));
+    /* byte 1216: the s9 gate fn read by ProcessRxSucData 0x2f8397e2
+     * (bnez s9 -> DiscardFrame tail). */
+    ets_printf("[tbl] b1216=%08x\n",
+               (unsigned)*(volatile uint32_t *)(uintptr_t)(tbl + 1216u));
     uint32_t f111 = *(volatile uint32_t *)(uintptr_t)(tbl + 444u);
     int32_t (*fn116)(uint32_t) = (int32_t (*)(uint32_t))(uintptr_t)f116;
     uint32_t len = (uint32_t)fn116(arg);
@@ -961,6 +977,42 @@ int32_t llgo_wifi_lmac_rxdone_gates(void) {
 }
 /* {rx-list head, live pp_sig_cnt[17], ty2 alloc count} packed for the
  * ladder's fail path - printed BEFORE the flood so it survives UART */
+/* wDevCtrl->49 = per-interface enable bitmask consumed by
+ * ic_interface_enabled inside the ROM rx classifier: if the STA iface
+ * bit is clear, every beacon is DiscardFramed back into the DMA ring
+ * (empty BSS table -> reason 201). Probe + optional force-enable. */
+extern volatile uint32_t llgo_osal_1004_allocs;
+extern volatile uint32_t llgo_osal_1004_frees;
+/* The promiscuous/sniffer callback slot (pTxRx value + 1028): the ROM
+ * routes scan-time frames to this callback and its handler posts sig13
+ * to the pp task. If it reads zero during the connect's internal scan,
+ * frames have nowhere to go - exactly the empty-BSS-table symptom. */
+int32_t llgo_wifi_prom_slot(void) {
+    uint32_t ptx = *(volatile uint32_t *)(uintptr_t)0x2f07ff58u;
+    if (ptx < 0x2f000000u || ptx >= 0x2f080000u) return -1;
+    uint32_t v = *(volatile uint32_t *)(uintptr_t)(ptx + 1028u);
+    return (int32_t)(v & 0x7fffffffu);
+}
+int32_t llgo_wifi_scan1004(void) {
+    return (int32_t)((llgo_osal_1004_allocs & 0xffffu) |
+                     ((llgo_osal_1004_frees & 0xffffu) << 16));
+}
+int32_t llgo_wifi_iface_gate(int32_t setbits) {
+    uint32_t wc = *(volatile uint32_t *)(uintptr_t)0x2f07ff40u;
+    if (wc < 0x2f000000u || wc >= 0x2f080000u) return -1;
+    volatile uint8_t *b48 = (volatile uint8_t *)(uintptr_t)(wc + 48u);
+    volatile uint8_t *b49 = (volatile uint8_t *)(uintptr_t)(wc + 49u);
+    uint8_t old48 = *b48, old49 = *b49;
+    if (setbits) {
+        /* byte 48 = the station-active flag the ROM rx classifier
+         * requires for the delivery branch (ProcessRxSucData 0x2f8395fe:
+         * only "b48==1 && desc->3 bit7" reaches IndicateFrame); byte 49
+         * = the per-iface enable bits for ic_interface_enabled. */
+        *b48 = 1u;
+        *b49 = (uint8_t)(old49 | 0x07u);
+    }
+    return (int32_t)((old48 & 0xff) | ((uint32_t)(*b49) << 8));
+}
 int32_t llgo_wifi_rxq_state(void) {
     uint32_t ptx = *(volatile uint32_t *)(uintptr_t)0x2f07ff58u;
     uint32_t pscp = *(volatile uint32_t *)(uintptr_t)0x2f07ff34u;

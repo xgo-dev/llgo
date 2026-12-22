@@ -1013,6 +1013,7 @@ static void *osal_arena_malloc(size_t req) {
     return NULL;
 }
 
+extern volatile uint32_t llgo_osal_1004_frees;
 static void osal_arena_free(void *ptr) {
     if (!ptr) return;
     uint8_t *p = (uint8_t *)ptr;
@@ -1027,6 +1028,7 @@ static void osal_arena_free(void *ptr) {
         return;
     }
     size_t bsz = OSAL_BLK_SIZE(blk);
+    if (bsz >= 1004u && bsz <= 1032u) llgo_osal_1004_frees++;
     s_osal_arena_used -= bsz;
     OSAL_BLK_HDR_OF(blk) = bsz;
     OSAL_BLK_FTR_OF(blk) = bsz;
@@ -1234,10 +1236,16 @@ volatile uint32_t llgo_osal_rec_recycled;
  * records dropped, the scan returning zero BSS, and the whole connect
  * path with it. Route that one size to the PSRAM arena, which has half
  * a megabyte of headroom. */
+volatile uint32_t llgo_osal_1004_allocs;
+volatile uint32_t llgo_osal_1004_frees;
+
 static void *osal_sram_malloc(size_t req) {
     if (req == 1004u) {
         void *ps = osal_arena_malloc(req);
-        if (ps) return ps;
+        if (ps) {
+            llgo_osal_1004_allocs++;
+            return ps;
+        }
     }
     if (req == 0) req = 1;
     if (req <= WIFI_SRAM_SMALL_SZ) {
@@ -1425,6 +1433,35 @@ void llgo_osal_blob_free(void *ptr) {
     }
     osal_arena_free(ptr);
 }
+
+/* Walk the arena and hex-dump the first bytes of every allocated
+ * 1004-ish block (the ROM scan BSS records) - shows whether the
+ * records carry real SSIDs or empty shells. */
+void llgo_osal_dump_1004(void) {
+    uint8_t *b = s_osal_arena;
+    int shown = 0;
+    while (b < s_osal_arena_end && shown < 6) {
+        size_t hdr = OSAL_BLK_HDR_OF(b);
+        size_t sz = hdr & ~(size_t)OSAL_ALLOC_BIT;
+        if (sz < OSAL_BLK_MIN) break;
+        if (OSAL_BLK_IS_ALLOC(b) && sz >= 1004u && sz <= 1032u) {
+            ets_printf("[rec] @%p sz=%u :",
+                       (void *)(b + OSAL_BLK_HDR), (unsigned)sz);
+            for (int i = 0; i < 64; i++) {
+                uint8_t c = b[OSAL_BLK_HDR + i];
+                ets_printf("%02x", (unsigned)c);
+            }
+            ets_printf("\n");
+            shown++;
+        }
+        b += sz;
+    }
+}
+
+/* Public arena shims for the radio glue's scan-fetch buffer routing
+ * (the arena internals are file-local here). */
+void *llgo_osal_arena_malloc_pub(size_t req) { return osal_arena_malloc(req); }
+void llgo_osal_arena_free_pub(void *ptr) { osal_arena_free(ptr); }
 
 /* Strong reentrant newlib entry points. The blob's GOT carries BOTH the
  * plain malloc/free symbols (wrapped onto the arena by the GC allocator

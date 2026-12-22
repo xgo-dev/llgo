@@ -88,6 +88,34 @@ func rxqState() int32
 // RxqState packs {rx-list head (low 21b), live sig17 counter (high 8b)}.
 func RxqState() int32 { return rxqState() }
 
+//go:linkname ifaceGate C.llgo_wifi_iface_gate
+func ifaceGate(setbits int32) int32
+
+// IfaceGate reads {b48, b49<<8}; setbits != 0 ORs 0x07 into b49.
+func IfaceGate(setbits bool) int32 {
+    v := int32(0)
+    if setbits { v = 1 }
+    return ifaceGate(v)
+}
+
+//go:linkname scan1004 C.llgo_wifi_scan1004
+func scan1004() int32
+
+// Scan1004 reports how many 1004-byte BSS records were allocated.
+func Scan1004() int32 { return scan1004() }
+
+//go:linkname promSlot C.llgo_wifi_prom_slot
+func promSlot() int32
+
+// PromSlot reads the sniffer callback slot (pTxRx+1028).
+func PromSlot() int32 { return promSlot() }
+
+//go:linkname dump1004 C.llgo_osal_dump_1004
+func dump1004()
+
+// Dump1004 hex-dumps the allocated scan-record blocks in the arena.
+func Dump1004() { dump1004() }
+
 //go:linkname timerFunc C.llgo_wifi_timer_func
 func timerFunc() int32
 
