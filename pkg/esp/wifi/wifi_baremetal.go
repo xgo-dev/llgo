@@ -213,6 +213,12 @@ func idfDiffFix() int32
 // IdfDiffFix fills tbl[136] and the MAC 0x40a8/0x40ac config.
 func IdfDiffFix() bool { return idfDiffFix() == 0 }
 
+//go:linkname modemGrant C.llgo_wifi_modem_grant
+func modemGrant() int32
+
+// ModemGrant calls pm_mac_try_enable_modem_state directly.
+func ModemGrant() int32 { return modemGrant() }
+
 //go:linkname timerFunc C.llgo_wifi_timer_func
 func timerFunc() int32
 

@@ -835,6 +835,19 @@ int32_t llgo_wifi_force_tx(int32_t q) {
     return lmacTxFrame(eb, q);
 }
 
+/* Brute modem-state grant: call the ROM's
+ * pm_mac_try_enable_modem_state(pm_instance) directly. The working
+ * system reaches it via the pm/coex machinery; our state machine
+ * never transitions, so parked sw-txq frames are never flushed.
+ * a0 = *(g_pm_ptr @2f07fee8). Returns the new state byte657. */
+extern uint8_t pm_mac_try_enable_modem_state(uint32_t inst);
+int32_t llgo_wifi_modem_grant(void) {
+    uint32_t pm = *(volatile uint32_t *)(uintptr_t)0x2f07fee8u;
+    if (pm < 0x2f000000u || pm >= 0x2f080000u) return -1;
+    uint8_t st = pm_mac_try_enable_modem_state(pm);
+    return (int32_t)st;
+}
+
 /* Re-arm the pp sys timer after a scan: the scan dwell re-arms the
  * shared OSAL timer per channel and scan_done disarms it without
  * restoring the tick - the pp task then never services the TX queues
