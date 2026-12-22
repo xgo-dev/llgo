@@ -1,0 +1,112 @@
+# Proposal 06: LLVM Backend Dual-Adapter Design, `plan9asm`, Linking, Wasm/Embedded & Debugging
+
+> **Parent**: [00-architecture-overview.md](./00-architecture-overview.md)  
+> **Depends On**: [02-ir-ssa-opt-lowering.md](./02-ir-ssa-opt-lowering.md), [05-runtime-sys-eh-cfence.md](./05-runtime-sys-eh-cfence.md)  
+> **Pipeline Stage**: Stage 7  
+> **Packages**: `internal/backend/llvm`, `internal/plan9asm`, `internal/linker`, `target/` + `targets/`
+
+---
+
+## 1. Strict Backend Isolation Contract
+
+`internal/backend/llvm` imports **ONLY `internal/lir` and `target`** — it has zero visibility into `types`, `packages`, `internal/goir`, `internal/opt`, `internal/coro`, or `internal/lower`.
+
+```go
+package backend
+
+import "github.com/xgo-dev/llgo/internal/lir"
+
+type Options struct {
+	OptLevel         OptLevel            // O0..O3, Os, Oz
+	EmitBitcode      bool                // true for ThinLTO / FullLTO / C+Go LTO
+	EmitObject       bool
+	EmitIR           bool                // for `llgo ir`
+	DebugInfo        bool
+	Race             bool                // LLVM ThreadSanitizer instrumentation
+	ASan             bool                // LLVM AddressSanitizer instrumentation
+	PGOProfile       string              // Path to indexed .profdata (PGO: auto/off/<path>)
+	PGOGenDir        string              // Directory for .profraw profile generation
+	FloatToUint32Sat bool                // Saturating float->uint conversion (-gcflags -d=converthash=qy)
+	WPDMap           map[string][]string // Closed-world 1-2 target guarded WPD hints
+}
+
+type Backend interface {
+	CompileCGU(cgu *lir.CGU, opts Options) (*CompileOutput, error)
+	Close() error
+}
+```
+
+---
+
+## 2. Dual LLVM Backend Adapters (Side-by-Side Evaluation)
+
+Because all Go semantics and GC lowering finish in pure Go prior to `lir`, the LLVM backend is purely mechanical translation + LLVM PassManager invocation. We retain **two interchangeable implementations** behind `backend.Backend` so Phase 2 can select the default using measured data rather than assumptions:
+
+| Dimension | Adapter A: Pure-Go LLVM Bindings (`xgo-dev/llvm` / C-API) | Adapter B: Thin C++ Shim (~3k LOC + Binary Wire) |
+|---|---|---|
+| **In-Repo C++** | **0 LOC** (pure Go calling LLVM C-API) | **~2.5k–3.5k LOC** (strictly forbidden from hosting any Go semantic or GC passes!) |
+| **CGo Call Granularity** | One CGo call per LLVM IR instruction/value | **1 CGo call per CGU** (serializes `lir.CGU` into a compact zero-copy binary wire buffer) |
+| **LLVM Feature Reach** | Constrained by what LLVM C-API exposes (DWARF `InlTree`, in-process `llvm::lto::LTO`, Guarded WPD pass, fine-grained PassManager tuning may need small upstream C-API additions) | Direct access to LLVM 22/23 C++ PassManager, `llvm::lto::LTO` + `localCache`, full DWARF metadata (`DW_OP_plus_uconst`, `InlTree`), Guarded WPD |
+| **Evaluation Criteria** | Cold/warm compile speed on `net/http` & large repos, peak compiler RSS, generated code quality, ThinLTO latency, maintenance cost across LLVM major upgrades | Same benchmark matrix |
+
+---
+
+## 3. Plan 9 Assembly Integration (`internal/plan9asm`)
+
+- Directly compiles unmodified GOROOT Plan 9 assembly (`crypto/aes`, `crypto/sha256`, `crypto/sha512`, `hash/crc32`, `math/big`, `internal/bytealg`, `runtime/sys` stubs) into native LLVM hardware intrinsics/instructions (evaluating reuse of `xgo-dev/plan9asm` vs. `p9ir` lowering straight into `lir`/LLVM IR).
+- Guarantees hardware-accelerated cryptography (`AES-GCM`, `SHA256`, `CRC32`) out of the box with zero GOROOT patches and full IEEE-754-2019 NaN-propagating `FMAX`/`FMIN` compliance.
+
+---
+
+## 4. Linking, C+Go Joint ThinLTO, WPD, Build Modes & Instrumentation
+
+### 4.1 Fast Platform Direct Linking (`internal/linker`)
+- **macOS (`darwin/{arm64,amd64}`)**: Invokes `/usr/bin/ld` directly with cached macOS SDK path (skipping both `clang` driver overhead and `xcrun` subprocesses) and automatically links extracted `-framework <Name>` entries from `//go:cgo_import_dynamic`, falling back to `clang` only when sanitizers/PGO require clang runtime archives.
+- **Linux (`amd64`, `arm64`, glibc & musl)**: Defaults to `ld.lld` with `--icf=safe`, `-z pack-relative-relocs`, and `--gc-sections`.
+- **Windows (`amd64`, `arm64`, `386`)**: Uses `lld-link` with COFF COMDAT deduplication, `/OPT:REF,ICF`, and automatic **`@response.rsp` response files** to avoid Windows's 32 KiB `CreateProcess` command-line length limit on large package graphs.
+- **Static Archive Unwind-Fence Analysis**: Runs pure-Go `ar`/Mach-O/ELF inspection (Proposal `05`) only when external `.a`/`.o` archives appear in link inputs (0 ms/0 B on pure-Go builds).
+
+### 4.2 C+Go Joint ThinLTO (`-lto=thin|full`) & Guarded WPD
+- Compiles Go CGUs and companion CGo/C `.c` files to LLVM bitcode with **aligned target-cpu / target-features** so LLVM's in-process `llvm::lto::LTO` (or `ld64`/`ld.lld` ThinLTO) inlines C functions directly into hot Go loops (~1.7 ns/call, matching `clang -O2`).
+- Supports `-lto=thin` (default when `-lto` is passed, with persistent `-Wl,-cache_path_lto` / `--thinlto-cache-dir` / `llvm::localCache` disk caching) and `-lto=full` (with optional `-lto-pass-plugin <so>`).
+- **Guarded Whole-Program Devirtualization (WPD)**: Rewrites indirect interface calls carrying closed-world 1-target (monomorphic) or 2-target (bimorphic) hints into a 1-instruction guarded direct call (`if fnPtr == @target { call @target } else { indirect }`, weighted 2000:1 / 2000:1000) — unlocking cross-package inlining while remaining 100% sound under dynamic `reflect` itabs.
+
+### 4.3 Build Modes, Sanitizers, Coverage & PGO
+- **Build Modes**: `-buildmode=exe` (default), `-buildmode=c-archive` (flattening runtime `.a` members + emitting C header), `-buildmode=c-shared`, and Go `plugin` shared objects.
+- **Sanitizers**: `-race` (LLVM ThreadSanitizer + `sync.Pool`/runtime TSan annotations) and `-asan` (LLVM AddressSanitizer), seamlessly pairable with `-coro=pthread` or `-coro=stackless`.
+- **Coverage & PGO**: `-cover` (`-covermode=set|count|atomic`, `-coverpkg`, `GOCOVERDIR`), `-trimpath`, and native LLVM PGO (`-pgo=auto|off|<path>` honoring `default.pgo`, plus `-pgo-gen <dir>`).
+
+---
+
+## 5. Cross-Platform Targets: Wasm & Embedded MCU
+
+All cross-targets share the **exact same Go-first `internal/runtime/overlay` + swappable `internal/runtime/gc`** — zero duplicate `wasm_*.c` runtime trees.
+
+### 5.1 WebAssembly — Four Orthogonal Zero-Asyncify Profiles & `wasmpack`
+Powered by Stage 5 `stackless` coroutines (eliminating Binaryen Asyncify completely) and `gc=linear`:
+1. **`wasi` (`wasip1/wasm`)**: Standard WASI Preview 1 + extended syscalls, linked with `wasm-ld --gc-sections`, supporting `//go:wasmimport` and `//go:wasmexport` (~1.9–14 KB stripped binaries).
+2. **`gojs` (`js/wasm`, Zero-`emcc` / Zero-Binaryen)**: Lightweight standalone JS glue runtime (~11.8 KB vs. >1.8 MB in Stock Go) with a zero-dependency Node.js/browser host runner that refreshes `exports.memory.buffer` views automatically across `memory.grow`.
+3. **`emscripten` (J32)**: Full Emscripten browser/C-interop integration.
+4. **`emscripten-memory64` (J64)**: 64-bit WebAssembly `memory64` profile.
+- **Pure-Go `wasmpack` Post-Processing & Debugging Controls**:
+  - `-pclntab=embedded|external|none`, `-pclntab-load=lazy|required|background|none`, `-wasm-strip=none|debug|all`, `-debug-artifact=embedded|external|host|none`;
+  - Pure-Go Wasm custom-section manipulation (`build_id`, `external_debug_info` verification, `sourceMappingURL`, external DWARF sidecar + **SourceMap v3** generation compatible with Chrome DevTools and `wasmtime`).
+
+### 5.2 Embedded Microcontrollers (`targets/*.json`, Pure-Go Firmware & Flash)
+Powered by `stackless` coroutines and `gc=tiny` (dynamic SRAM 16B bitmap) or `gc=nogc`:
+- **Layer-1 Native Targets**: ARM Cortex-M (`thumbv6m`/`thumbv7em`) and RISC-V (`rv32imac` — ESP32-C3/C6, RP2350, QEMU) compiled via upstream LLVM and linked with `ld.lld` + board linker scripts.
+- **Layer-2 Xtensa IR Handoff**: ESP32 / ESP32-S3 (`xtensa-esp32-elf`) emit clean LLVM IR handed off to `esp-clang` (`LLGO_ESP_CLANG`).
+- **Board Configuration Compatibility**: Full compatibility with `xgo-dev/llgo/targets/*.json` and TinyGo multi-inheritance (`inherits`) board JSON specs (`{root}` token expansion, `extra-files` such as RP2040 boot stage2 `.S`, `rp2040-boot-patch`, `default-stack-size`, `emulator`).
+- **Pure-Go Firmware Packaging**: Built-in emitters for `-obin` (raw `.bin`), `-ohex` (Intel `.hex`), `-ouf2` (`.uf2` with family ID), `-oimg` (4 MiB ESP32 `0xE9` + SHA-256 bootable flash image), and `-ozip` (Nordic DFU `.zip` with legacy init packet + CRC16-CCITT).
+- **Pure-Go Board Flashing, Emulation & Live Serial Symbolization**:
+  - `llgo flash`: supports `command` (template `{bin}`, `{hex}`, `{uf2}`, `{elf}`, `{zip}`, `{port}`, `{root}`), `openocd` (SWD/JTAG), `msd` (USB Mass Storage bootloader auto-copy), and `bmp` (Black Magic Probe via GDB), plus **1200-bps serial bootloader touch reset (`flash-1200-bps-reset`)**;
+  - `-emulator`: runs embedded ELF directly inside the target's configured QEMU emulator;
+  - `llgo monitor`: attaches to serial port (`-port`, `-baudrate`) and **symbolizes device panic addresses live** against the ELF/DWARF image.
+
+---
+
+## 6. Unified Debugging & Binary Inspection Ecosystem
+- **Full DWARF v5**: Accurate line tables, `InlTree` inline call stacks, and coroutine frame variable mapping (`DW_OP_plus_uconst` relative to frame pointer).
+- **External `.pcln` & Stripped Binaries**: Optional detached `.pcln` symbol files for minimal production binaries with post-mortem symbolization (`llgo tool symbolize`).
+- **Unified `llgo debug` Command (4 Debug Backends)**:
+  - Builds with DWARF and auto-dispatches across **Native** (`lldb` 18+ / Apple LLDB or GNU `gdb` 12+ with embedded Python `llgo_debug_plugin.py` providing `goroutines`, `go-bt`, and Go `string`/`slice`/`map`/`iface` pretty-printers), **Embedded** (OpenOCD + GDB remote), **WASI** (`wasmtime` DWARF), and **Browser** (built-in local HTTP server + SourceMap v3 / external DWARF DevTools session), alongside direct `llgo gdb` and `llgo lldb` subcommands.

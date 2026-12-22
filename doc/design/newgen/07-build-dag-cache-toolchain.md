@@ -1,0 +1,103 @@
+# Proposal 07: Toolchain Discovery, Streaming Build/Test DAG, 4-Layer Cache, CGU Sharding & Full CLI Parity
+
+> **Parent**: [00-architecture-overview.md](./00-architecture-overview.md)  
+> **Depends On**: Orchestrates Proposals `01`–`06`  
+> **Packages**: `toolchain/` (public L1), `packages/` (public L2), `build/` (public L3), `internal/dag`, `cmd/llgo`, `cmd/chore`
+
+---
+
+## 1. Goals
+
+Deliver **faster-than-`go` cold and warm builds** on large Go repositories while keeping compiler peak RSS strictly bounded, providing drop-in Go CLI compatibility, supporting seamless cross-compilation toolchains, and maximizing parallelism across `llgo build` and `llgo test ./...`.
+
+---
+
+## 2. First-Class Public `toolchain` Package (`github.com/xgo-dev/llgo/toolchain`)
+
+Consolidates toolchain discovery, version pinning, locked downloading, and cache fingerprinting into one clean public package usable both by `build` and by external ecosystem tools (`xgo`, `llcppg`, IDEs):
+
+### 2.1 Go Toolchain Resolution (Zero `go` Binary Requirement)
+- Resolves `GOROOT` and Go minor version (`>= 1.24`) from:
+  1. Explicit `toolchain.Options.GOROOT` / `GOROOT` env;
+  2. `go.mod` `toolchain go1.X.Y` / `go 1.X` directives combined with `GOTOOLCHAIN` (`local` | `auto` | explicit version);
+  3. Local Go module cache (`$GOMODCACHE/golang.org/toolchain@v0.0.1-go...`) or standard system install paths;
+  4. When `GOTOOLCHAIN=auto` and no local matching GOROOT exists, downloads the official Go toolchain archive with SHA-256 verification and cross-process file locking into the local cache.
+- Locates `pkg/tool/<os>_<arch>/cgo` strictly on demand (only when a package contains non-flag-only `import "C"`).
+
+### 2.2 Native & Cross-Compilation Toolchain Resolution
+- **LLVM / Clang / LLD**: Unified resolution priority `LLGO_LLVM_CONFIG` → `LLVM_CONFIG` → bundled LLGo LLVM prefix → system `PATH` / Homebrew / `/usr/lib/llvm-*`. Records exact binary path, LLVM version, and binary content hash into `Set.Fingerprint`.
+- **Platform SDKs & Sysroots**:
+  - **macOS**: Zero-subprocess `os.Stat` fast path for CLT SDK (`/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk`) with cached fallback to `xcrun --show-sdk-path`.
+  - **Linux**: Native or cross glibc/musl sysroot resolution.
+  - **Windows**: MSVC / Windows SDK / MinGW-w64 discovery.
+- **Wasm & Embedded Toolchains**: Unified discovery and checksum-verified, file-locked auto-fetch for `wasi-sdk`, `emscripten`, `esp-clang` (Xtensa), ARM/RISC-V bare-metal toolchains, and QEMU emulators.
+
+---
+
+## 3. Four-Layer Content-Addressed Cache with Early Cutoff
+
+Every cache key is salted with `CompilerHash + Toolchain.Fingerprint + Target/Opt/Coro/GC/LTO/Sanitizer/LDFlags-X Config + InputHashes` (including sibling C/C++/ObjC `.h` headers and `//go:embed` blobs) so compiler upgrades, LLVM swaps, or flag changes never serve stale artifacts.
+
+| Cache Layer | Artifact Stored | Invalidation & Early-Cutoff Behavior |
+|---|---|---|
+| **L1: Frontend Export Cache** | `ExportData` (`go/types` + LLGo metadata: `CallConv`, `HostLayout`, `LinkSpecs`, `NoEscape`, `NoCallback`) | Keyed by package source/header/embed hashes + upstream L1 `ExportData` hashes. Editing a function body without changing its signature hits L1 for all downstream packages (skips re-parsing & re-typechecking upstream). |
+| **L2: IPA Summary Cache *(Early Cutoff)*** | Frozen `Canonical goir` + `L2 RawSummary` + per-package `ProgramFacts` slice | **Stops rebuild cascades**: When a package body changes but its exported `MaySuspend`, `MaySafepoint`, escape summary, RTA types, and small-inline bodies hash identically, **all downstream packages hit Stage 4–7 cache directly**. |
+| **L3: CGU Object Cache** | Deterministic SSA-sharded `.o` / `.bc` + per-CGU `.pcln.o` | Large packages split at `lir` into deterministic Codegen Units (CGUs) keyed by each CGU's canonical IR hash. Editing 1 function inside a 500-function package recompiles **only 1 CGU**, hitting cache on all other shards. |
+| **L4: Shared Base & Link Cache** | Precompiled `runtime` sharded `.a`, shared GOROOT stdlib cache (`LLGO_SHARED_STD_CACHE`), CGo `.o`, static `.a` cfence metadata `.o`, ThinLTO disk cache | Shared across all projects on the machine (bucketed by `Target+Coro+GC+Opt+GoMinor`), cutting fresh-project cold builds to near-warm speed. |
+
+### Fast Stat-First Warm Dirty Check
+Warm builds check `(mtime, size)` against a lightweight local index before re-hashing unchanged source files, keeping incremental warm rebuilds (1-line edit in `http-json`) under **~150–200 ms**.
+
+---
+
+## 4. Deterministic `lir`-Level SSA CGU Sharding
+
+To maximize multi-core utilization on large packages (`net/http`, `reflect`, `encoding/json`, user monoliths) without sacrificing deterministic builds or L3 cache hits:
+- Sharding occurs at **Stage 7 entry on frozen `lir.Module`** (after `lir.Verify`, cleanly independent of LLVM IR internals).
+- **Deterministic Partitioning**: Functions and their private helpers are assigned to `K` shards (bounded by function/instruction budget) via stable hash of canonical symbol name — adding/editing one function never reshuffles unrelated shards.
+- **Internal Symbol Promotion**: Cross-shard references to package-internal functions/globals are promoted cleanly to `Hidden` linkage with deterministic mangling; COMDAT/LinkOnceODR deduplication handles shared RTTI/thunks across shards without duplicate symbols.
+- **Bounded Small-Package Bypass**: Small packages (`< shard threshold`) remain single-CGU to avoid cross-CGU optimization loss and file I/O overhead.
+
+---
+
+## 5. Streaming `packages.LoadGraph` + Unified Priority Build & Test DAG (`internal/dag`)
+
+All compilation, linking, and test execution tasks run on **one unified priority-heap DAG scheduler** fed by `packages.LoadGraph` (Proposal `01`):
+
+```text
+Node Classes & Priority Order (highest priority first):
+  1. RunTest        (priority 0)         -- executes test binary the instant it links!
+  2. Link           (priority 1)         -- links exe / test bin immediately when deps finish
+  3. CGU Codegen    (priority 2 + depth) -- heavy critical-path shards scheduled earliest
+  4. Package MidEnd (priority 3 + depth) -- Stage 4-6 (opt -> coro -> lower)
+  5. Front + GoIR   (priority 4 + depth) -- Stage 1-2 (parse -> types.Config.Check -> canonical goir -> drop AST/types.Info)
+```
+
+### Key Scheduling, Memory Controls & Build Observability
+1. **Non-Blocking Streaming Memory Release**: Because `packages.Config.LoadGraph` returns only lightweight metadata and file paths (5–20 ms), `internal/dag` runs Stage 1–2 per package in parallel and **immediately drops `*ast.File` and `*gotypes.Info` after Stage 2**, drops `goir` after Stage 6, and drops `lir` CGUs right after Stage 7 emits `.o`.
+2. **Pipelined `llgo test ./...`**: Test packages never wait for every other test package to finish compiling before running. As soon as test binary `pkgA.test` finishes linking, `RunTest(pkgA)` executes concurrently alongside remaining compilations while sharing all pre-compiled non-test dependency `.o`/`.a` artifacts.
+3. **Critical-Path Weighting**: Nodes are prioritized by downstream fan-out and historical/estimated compile weight so heavy bottlenecks (`runtime`, `net/http`, `reflect`) start at `t = 0`, eliminating single-core straggler tails.
+4. **Dual-Tier Concurrency & Memory Backpressure**:
+   - **Light Pool** (`GOMAXPROCS` workers): `packages.LoadGraph`, `parser`, `types.Check`, `goir`, `opt`, `coro`, `lower` (low RAM, high CPU parallelism).
+   - **Heavy Pool** (bounded worker semaphore tuned to `min(Jobs, RAM_Budget / PerCGUBudget)`): LLVM `CompileCGU`, ThinLTO, and heavy links — strictly prevents OOM memory spikes when compiling huge repositories (100+ packages).
+5. **Chrome/Perfetto Build Tracing (`-debug-trace <file.json>`)**: Emits structured Chrome Trace / Perfetto JSON timelines covering every DAG stage, cache hit/miss, CGU shard, link, and test execution for zero-guesswork build-time profiling.
+
+---
+
+## 6. Full Go CLI Parity, Verification Tools & Release Packaging (`cmd/llgo` + `build/` + `cmd/chore`)
+
+### 6.1 Retained & Full-Parity CLI (`cmd/llgo`)
+- **Core build/run/test**: `build`, `run`, `install`, `test`, `ir`, `obj`, `cmptest` (with `-gen` golden `llgo.expect` generation), `size` (`-size`, `-size-format=text|json`, `-size-level=full|module|package`), `clean` (`-cache`, `-testcache`, `-modcache`), `env` (`-json`, `-changed`, `-w`, `-u`, `-target`), `version` (`-C`, `-m`, `-v`, `-json`), `bug` (`-n`).
+- **Device & Debug workflows**: `flash`, `monitor` (live serial panic symbolization), `debug` (4 backends), `gdb`, `lldb`.
+- **Toolchain tools (`llgo tool`)**:
+  - `llgo tool compile` — drop-in `cmd/compile` interface supporting `-o`, `-p`, `-I`, `-lang`, `-e`, `-complete`, `-std`, `-goexperiment`, `-d`, enabling direct execution of **GOROOT `test/errorcheck` compiler diagnostic suites**.
+  - `llgo tool symbolize` — post-mortem symbolization for external `.pcln` and stripped binaries.
+  - Other `llgo tool <name>` commands delegate cleanly to the matched Go toolchain.
+- **Standard `go` Passthrough with Recursion Guard**: `fmt`, `doc`, `mod`, `work`, `fix`, `generate`, `get`, `list`, `vet` delegate cleanly to the real `go` binary with `-target` env propagation and recursion protection (`LLGO_INTERNAL_GO_TOOL=1`).
+- **Standard Go Flag Compatibility**: Full `GOFLAGS` quoted-flag parsing, `-C dir`, `-a`, `-n`, `-x`, `-v`, `-work`, `-p`, `-trimpath`, `-tags`, `-mod=readonly|vendor|mod`, `-modfile`, `-modcacherw`, `-overlay <json>`, `-gover`, `-ldflags` (`-X`, `-k`, `-s`, `-w`, `-extld`, `-extldflags`), `-gcflags` (`-N`, `-l`, `-m`, `-d=converthash=qy`), `-exec <xprog>`, `-timeout`, `-compiler-verbose`/`-cv`, `-goroutine-stack-size`/`-pthread-stack-size`.
+- **Full `llgo test` Flag Suite**: `-c`, `-v`, `-json`, `-run`, `-skip`, `-list`, `-bench`, `-benchtime`, `-benchmem`, `-count`, `-cpu`, `-parallel`, `-failfast`, `-shuffle`, `-timeout`, `-cover`, `-covermode=set|count|atomic`, `-coverpkg`, `-cpuprofile`, `-memprofile`, `-memprofilerate`, `-blockprofile`, `-blockprofilerate`, `-mutexprofile`, `-mutexprofilefraction`, `-trace`, `-fuzz`, `-fuzztime`, `-fuzzminimizetime`, `-fuzzcachedir`, `-vet`, `-args`.
+
+### 6.2 Automated CI Quality Tools (`cmd/chore`) & Release Packaging
+- **`cmd/chore/check_std_symbols`**: Audits all public Go stdlib packages under `test/std` to verify exported symbols are behaviorally exercised (not merely blank-assigned).
+- **`cmd/chore/linkname_audit`**: Verifies 100% GOROOT `//go:linkname ... runtime.*` contract coverage on every target Go minor version (1.24–1.27+).
+- **Self-Contained Multi-Platform Release Packaging**: Automated release bundles for `darwin/{arm64,amd64}`, `linux/{amd64,arm64}`, and `windows/{amd64,arm64}` shipping the `llgo` binary, bundled dynamic libraries (resolved via `@loader_path`/`$ORIGIN` rpath), `targets/`, and embedded runtime overlays so users unpack and run with zero manual library path setup.

@@ -1,0 +1,199 @@
+# Proposal 00: LLGo NewGen (`dev`) Architecture Overview & Public API Boundaries
+
+> **Status**: Draft (Umbrella Specification)  
+> **Target Branch**: `xgo-dev/llgo` `dev`  
+> **Baseline Spec**: [xgo-dev/llgo#3337 (LLGo NewGen Spec)](https://github.com/xgo-dev/llgo/issues/3337)  
+> **Minimum Target GOROOT**: **Go 1.24+** (zero GOROOT source patches; covers Go 1.24–1.27+)
+
+---
+
+## 1. Purpose & Proposal Index
+
+This document defines the top-level architecture, non-negotiable invariants, 7-package public API surface, and delivery milestones for the next-generation `xgo-dev/llgo` implementation on branch `dev`. Detailed designs—including concrete Go type/IR definitions for review—live in seven orthogonal child proposals:
+
+| # | Document | Layer / Subsystem | Depends On |
+|---|---|---|---|
+| **00** | [00-architecture-overview.md](./00-architecture-overview.md) | Umbrella architecture, zero-backtracking invariants, 7 public packages, milestones | — |
+| **01** | [01-frontend-directives-cgo.md](./01-frontend-directives-cgo.md) | Stage 1 Frontend: stdlib `go/ast`+`go/parser`+`go/types`, public `directive`/`types`/`packages` Go API definitions, `#3337`, zero-overhead CGo | 00 |
+| **02** | [02-ir-ssa-opt-lowering.md](./02-ir-ssa-opt-lowering.md) | Stages 2–4 & 6: `ssa`, `goir`, `ipa` (`ProgramFacts`), and `lir` concrete Go type/op definitions, single-pass `opt`, monotonic `lower`, slim `FuncSpec` | 01 |
+| **03** | [03-concurrency-coro-scheduler.md](./03-concurrency-coro-scheduler.md) | Stage 5 Pluggable concurrency (`stackless`/`stackful`/`pthread`), `coro` IR/frame definitions, `iter.Pull`, `cframe`, work-stealing `G/M/P` safeguards | 02 |
+| **04** | [04-precise-gc.md](./04-precise-gc.md) | Standalone testable `internal/runtime/gc` (`precise`/`linear`/`tiny`/`nogc`, optional `bdwgc` & `arena`, RC analysis), `GCModeCaps`, `GOMEMLIMIT`, scavenger, `unique`/`weak`, Poisson `mprof`, `dstack` | 02, 03 |
+| **05** | [05-runtime-sys-eh-cfence.md](./05-runtime-sys-eh-cfence.md) | Minimal 3-package overlay, Go-first zero-libc `sys`, zero-`libffi` `reflect.Call`/`MakeFunc`, DWARF EH, per-site `CFence`, `Stack(all=true)`, `GODEBUG`, `fips140`, O(1) `.pcln`/`InlTree`/`pprof`/`trace` | 01–04 |
+| **06** | [06-backend-llvm-targets-debug.md](./06-backend-llvm-targets-debug.md) | Stage 7 Dual LLVM adapters (Go bindings vs. thin C++ shim), `plan9asm`, linking, ThinLTO/WPD, Wasm 4 profiles & `wasmpack`, Embedded firmware/flash, unified `llgo debug`/GDB/LLDB | 02, 05 |
+| **07** | [07-build-dag-cache-toolchain.md](./07-build-dag-cache-toolchain.md) | Public `toolchain`, `packages.LoadGraph` streaming DAG, `build`, 4-layer Early-Cutoff cache, deterministic CGU sharding, full Go CLI parity, `-debug-trace`, release packaging | 01–06 |
+
+---
+
+## 2. Non-Negotiable Architectural Red Lines
+
+1. **Strictly Forward-Only, Zero-Backtracking Monotonic Pipeline**:
+   - Every stage consumes a **frozen, read-only snapshot** from the preceding stage and emits a canonical, strictly lower-level artifact (`types.Package` → `Canonical goir.Package` → `ipa.ProgramFacts` → `Opt goir.Package` → `Coro goir.Package` → `lir.CGU` → `Object`).
+   - All public APIs and internal IR layers follow an **object-oriented, method-first design** backed by cache-friendly arenas: semantic properties belong directly on the objects that own them (e.g., `typ.HasHostLayout()`, `typ.CallConv()`, `obj.LinkSpec()`, `fn.Verify()`, `fn.DomTree()`, `facts.Func(sym).MaySuspend()`, `cgu.Verify()`) rather than procedural side-table helper functions.
+   - Downstream stages **never mutate upstream type/symbol tables** and **never re-enter upstream optimization passes** (eliminating `lower` → secondary inline → re-run `Prove`/`StripMine` → second `Mem2Reg` oscillation).
+   - **Compile-Time Go `import` DAG Guardrail**: Package imports enforce strict directionality (`internal/lower` cannot import `internal/opt` or `internal/coro`; `internal/backend/llvm` imports **only** `internal/lir` and `target`).
+   - **Monotonically Shrinking Op Dialects**: Each stage boundary executes a mandatory verifier asserting that eliminated high-level operations no longer appear.
+2. **Stdlib Frontend — Zero Forked Compiler Frontends**:
+   - Built directly on standard-library `go/ast`, `go/parser`, and `go/types` (with `types.Config.GoVersion` honoring per-module `go 1.24+` directives). Zero-conversion interoperability with Go's standard ecosystem (`xgo`, `llcppg`, `gopls`/LSP, linters) and zero maintenance of a 30.8k LOC `syntax`/`types2` fork.
+   - Measured on Apple M4 Max (Go 1.27.4, symmetric zero-I/O in-memory importers): `go/parser + go/types` adds only ~7.0 ms on `net/http` (24.9 ms vs. 17.9 ms; < 1.5% of cold build time, < 1 ms warm) with flat heap allocations (~23.3 MB).
+3. **Single Source of Truth in Pure Go**: All Go semantic lowering (RTTI, interfaces, containers, concurrency, C-ABI, defer/EH, C-boundary unwind fence, precise GC shadow stack, SIMD normalization) executes **100% in pure Go**. Backends never implement parallel GC or Go semantic passes.
+4. **Full `#3337` & Standard Go Compatibility**: Standard Go tooling (`go build`, `go vet`, `go list`) accepts all valid LLGo NewGen sources without modification (including `#cgo llgo` inside `import "C"`, `//llgo:cdecl`/`//llgo:stdcall` on named function types, `//llgo:link` with placeholder bodies, `#cgo noescape`/`nocallback`, and `structs.HostLayout`).
+5. **Go-First, Zero-Libc-Preferred Runtime**: Only `runtime`, `plugin`, and minimal compile-stub `runtime/cgo` are overlaid onto unmodified Go 1.24+ GOROOT. Runtime logic lives in Go; OS calls use direct Linux syscalls, macOS `libSystem`, Windows `kernel32`/`ntdll`, or Wasm/bare-metal primitives.
+6. **Pluggable Concurrency & Standalone GC**: Concurrency model (`stackless` | `stackful` | `pthread`) is selected statically at compile time with zero runtime vtable overhead; GC lives in an independent host-testable package (`internal/runtime/gc`) driven by `GCModeCaps`.
+7. **Clean 7-Package Public API Surface (Pure Go, Zero LLVM/CGo Transitive Deps)**: External tools import clean, frozen, read-only public packages; all compiler IR, passes, lowering, DAG execution, and LLVM backends remain strictly `internal/`.
+
+---
+
+## 3. Master Pipeline Flowchart
+
+```mermaid
+flowchart TD
+    CLI["cmd/llgo (CLI)"] --> PUB_BUILD["build (Public API)"]
+    EXT["External Consumers (xgo / llcppg / IDE / CI)"] --> PUB_BUILD
+    EXT --> PUB_FRONT["packages / types / directive / target / toolchain / diag (Public Pure-Go)"]
+
+    PUB_BUILD --> DAG["internal/dag (Priority Action DAG + 4-Layer Cache + Memory Backpressure)"]
+    DAG --> LOAD_GRAPH["packages.LoadGraph (5-20ms Streaming Metadata & File Graph, Zero go Subprocess)"]
+
+    subgraph S1["Stage 1: Front (Package-Parallel -> Frozen types.Package + L1 ExportData)"]
+        PARSER["internal/parser (stdlib go/ast + go/parser + directive + #cgo llgo + embed + asm GLOBL)"]
+        CGO["internal/cgo (Direct C-ABI Rewrite, Zero _cgo_frame, Closure Elision, cgo -binding)"]
+        TYPES["types.Check (stdlib go/types -> Frozen Read-Only types.Package / Type / Object + L1 ExportData)"]
+        PARSER --> CGO
+        PARSER --> TYPES
+    end
+
+    LOAD_GRAPH --> PARSER
+
+    subgraph S2["Stage 2: Canonical GoIR (Package-Parallel -> Frozen Canonical goir + L2 RawSummary; Drops AST/types.Info)"]
+        GOIR_BUILD["internal/goir (Go-Semantic SSA + Monomorph + Base Mem2Reg/DCE + Runtime Policy)"]
+        RT_OV["internal/runtime/overlay + gc + sys (Go-First, Zero-Libc)"]
+        RT_OV --> GOIR_BUILD
+    end
+
+    TYPES --> GOIR_BUILD
+
+    subgraph S3["Stage 3: Pure-Metadata IPA (Whole-Program Fixed-Point -> Frozen ProgramFacts)"]
+        IPA["internal/ipa (Reachability + MaySuspend + MaySafepoint + RTA/Factory Types + Interproc Escape, Zero IR Mutation)"]
+    end
+
+    GOIR_BUILD --> IPA
+
+    subgraph S4["Stage 4: Single-Pass Forward Opt (Package-Parallel, Strict One-Way Order)"]
+        OPT_INL["4.1 Specialize + RTA/Factory Devirt + Single Inline (Intra & Cross-Pkg) + Cleanup"]
+        OPT_ESC["4.2 Single Escape Analysis (64/128KiB Stack Cap / dstack / Stack Map / NoCapture)"]
+        OPT_BCE["4.3 Single Prove (BCE + NilElim) + Intrinsics + CombineBytes + ClosureOpt + CWrapCoalesce + Single StripMining + FMV"]
+        OPT_INL --> OPT_ESC --> OPT_BCE
+    end
+
+    IPA --> OPT_INL
+
+    subgraph S5["Stage 5: Compile-Time Coro Strategy (Package-Parallel, Zero Backtrack)"]
+        CORO["internal/coro (stackless: Compress+Color+cframe+LoopSplit | stackful/pthread: GoSpawn only)"]
+    end
+
+    OPT_BCE --> CORO
+
+    subgraph S6["Stage 6: Monotonic Lowering goir -> lir (Package-Parallel, Strictly Ordered)"]
+        L1["6.1 RTTI / Specialized EqHash / VTable / Interface / SwissMap Fast-Paths / Slice / String / Closure"]
+        L2["6.2 C-ABI (sret/byval) + Per-Site CFence Split (NoCFence Exclusion)"]
+        L3["6.3 Open-Coded Defer + DWARF invoke/landingpad (or SJLJ/SEH)"]
+        L4["6.4 GCModeCaps-Driven Write Barriers + Single GC Shadow Stack (Base-Dedup + Shrink-Wrap)"]
+        L5["6.5 lir.Verify Gate (0 Go Ops, Frozen lir.Module + Slim FuncSpec)"]
+        L1 --> L2 --> L3 --> L4 --> L5
+    end
+
+    CORO --> L1
+
+    subgraph S7["Stage 7: Backend, Link & Pipelined Test (CGU-Parallel -> Link -> Test)"]
+        SHARD["Deterministic SSA CGU Sharder (L3 CGU Cache)"]
+        LLVM["internal/backend/llvm (Imports ONLY lir + target: Go Bindings | Thin C++ Shim + Guarded WPD)"]
+        P9["internal/plan9asm (GOROOT Plan 9 asm -> lir/LLVM)"]
+        LINK["internal/linker (ld64/lld/lld-link/wasm-ld + Static .a CFence + ThinLTO Cache + WasmPack + Firmware)"]
+        OUT["Executable / Library / Wasm / MCU Firmware / Pipelined Test Runner"]
+        SHARD --> LLVM --> LINK --> OUT
+        P9 --> LLVM
+    end
+
+    L5 --> SHARD
+
+    SSA["internal/ssa (Shared Read-Only Graph Lib: CFG / DomTree / LoopInfo / Liveness / Cloner)"]
+    SSA -.-> GOIR_BUILD
+    SSA -.-> OPT_INL
+    SSA -.-> CORO
+    SSA -.-> L4
+```
+
+---
+
+## 4. Public API vs. `internal/` Package Layout
+
+### 4.1 Seven Exported Public Packages (Pure Go, Zero LLVM/CGo Transitive Deps)
+
+Layered strictly by dependency level so downstream tools import only what they need:
+
+| Level | Public Package | Purpose & Immutability Contract | Primary External Callers |
+|---|---|---|---|
+| **L0** | `github.com/xgo-dev/llgo/diag` | Structured diagnostics (`Span`, stable error `Code`, `Severity`, `FixHint`, terminal/JSON formatters) | CLI, IDEs/LSPs, `xgo`, tests |
+| **L0** | `github.com/xgo-dev/llgo/target` | Target `Spec`, canonical `Info`/`Caps`, ABI/data model descriptors, multi-inheritance JSON board loader | `llcppg`, board/SDK authors, build tools |
+| **L0** | `github.com/xgo-dev/llgo/directive` | Single authoritative `#3337` directive, `#cgo llgo`, `#cgo noescape`/`nocallback`, `llgo.*` builtin, and `IsNoCFenceC`/`IsAllowlistedNonBlockingC` catalog | `llcppg`, IDE/LSP servers, linters, `xgo` |
+| **L1** | `github.com/xgo-dev/llgo/toolchain` | Go (`GOROOT`/`GOTOOLCHAIN`) and Native/Cross (LLVM/Clang/LLD/SDK/Wasm/Embedded) discovery, locked fetch, and fingerprinting | `xgo`, `llcppg`, IDEs, CI |
+| **L1** | `github.com/xgo-dev/llgo/types` | Stdlib `go/types` wrapper returning frozen, object-oriented `types.Package`, `types.Type` (`t.HasHostLayout()`, `t.CallConv()`, `t.Layout()`), and `types.Object` (`o.LinkSpec()`, `o.IsNonBlocking()`), plus binary L1 `ExportData` codec | `xgo`, `llcppg`, IDE/LSP, linters, Stage 2 `goir` |
+| **L2** | `github.com/xgo-dev/llgo/packages` | Zero-`go`-subprocess pure-Go workspace/module/vendor/overlay loader exposing **two explicit modes**: (1) `LoadGraph` (5–20 ms metadata/file DAG only, used by `internal/dag` for streaming low-RSS builds); (2) `Load` with granular `LoadMode` flags (`NeedName`, `NeedFiles`, `NeedImports`, `NeedSyntax`, `NeedTypes`, `NeedDirectives`, `NeedEmbed`) for external analysis tools | `xgo`, `llcppg`, IDE/LSP, linters, `internal/dag` |
+| **L3** | `github.com/xgo-dev/llgo/build` | Programmatic build & test driver (`Build`, `Test`, `Session`), in-memory overlay files, `SizeReport`, structured diagnostics (decoupled from concrete LLVM registration so importers don't inherit CGo/LLVM deps) | `xgo`, CI systems, playgrounds, custom drivers |
+
+### 4.2 Repository Directory Blueprint
+
+```text
+xgo-dev/llgo (dev)
+├── cmd/
+│   ├── llgo/                     # Retained full-parity CLI (build/run/test/cmptest/size/flash/monitor/debug/gdb/lldb/tool/...)
+│   └── chore/                    # Maintenance & CI verification tools (check_std_symbols, linkname_audit)
+├── diag/                         # [Public L0] Structured diagnostics
+├── target/                       # [Public L0] Target Spec, Caps & JSON board definitions
+├── directive/                    # [Public L0] Authoritative #3337 & #cgo llgo parser
+├── toolchain/                    # [Public L1] Go & Native/Cross toolchain discovery & fingerprinting
+├── types/                        # [Public L1] go/types wrapper -> frozen OO Package/Type/Object + HostLayout + L1 ExportData
+├── packages/                     # [Public L2] Zero-go loader (LoadGraph streaming DAG + LoadMode API)
+├── build/                        # [Public L3] Programmatic build/test API (zero LLVM transitive dep)
+├── targets/                      # Built-in native, Wasm, and MCU target JSON / linker-script / boot files
+└── internal/
+    ├── parser/                   # Stage 1: stdlib go/parser + directive + #cgo llgo + //go:embed + asm GLOBL
+    ├── cgo/                      # Stage 1: Direct C-ABI rewrite + closure elision + Go 1.28 cgo -binding
+    ├── ssa/                      # Shared read-only CFG/DomTree/LoopInfo/Liveness/Cloner library
+    ├── goir/                     # Stage 2: Layer 1 Go-semantic SSA + L2 RawSummary + compiling-runtime policy
+    ├── ipa/                      # Stage 3: Pure-metadata whole-program fixed-point -> Frozen ProgramFacts
+    ├── opt/                      # Stage 4: Single-pass forward mid-end optimization (+ optional specialize)
+    ├── coro/                     # Stage 5: Pluggable concurrency lowering (stackless/stackful/pthread)
+    ├── lower/                    # Stage 6: Monotonic goir -> lir lowering (RTTI/EqHash/CABI/CFence/EH/GC)
+    ├── lir/                      # Stage 6: Layer 2 backend-agnostic SSA + slim FuncSpec + Verify
+    ├── backend/llvm/             # Stage 7: Dual LLVM adapters (Go bindings vs. ~3k LOC C++ shim + WPD)
+    ├── plan9asm/                 # Stage 7: GOROOT Plan 9 assembly compilation
+    ├── dag/                      # Unified priority Action DAG + 4-layer cache + CGU sharding + backpressure
+    ├── linker/                   # Stage 7: Direct platform linkers + static .a cfence + wasmpack + firmware/flash
+    └── runtime/
+        ├── gc/                   # Standalone pure-Go GC package (precise/linear/tiny/nogc + optional bdwgc/arena)
+        ├── overlay/              # Minimal 3-package Go overlay (runtime, plugin, runtime_cgo)
+        └── sys/                  # Zero-libc-preferred OS/arch layer (syscalls, libSystem, Win32, tiny asm)
+```
+
+---
+
+## 5. Explicitly Excluded Legacy / Experimental Items
+
+To keep the codebase lean and maintainable, the following legacy or experimental items are **explicitly excluded**:
+- **Legacy directives**: `//llgo:export`, `//llgo:skip`, `//llgo:skipall`, `//llgo:env`, `//llgo:type C` / `stdcall`, `LLGoFiles`, `LLGoPackage`.
+- **Deferred language surfaces** (reserved enum slots with clear diagnostics): C++ bindings, Python bindings, generic `llvm.*` intrinsics, `//llgointernal:tls`, `//llgointernal:gls`.
+- **No Go 1.20–1.23 compatibility layer**: Built directly with modern Go targeting Go 1.24+ GOROOT (~650 LOC legacy map/abi/timer boilerplate removed).
+- **No forked `syntax`/`types2` compiler frontend**: Uses stdlib `go/ast` + `go/parser` + `go/types` directly (eliminating ~30.8k LOC of forked frontend maintenance).
+- **No Kova or Pure-Go Tier-0 machine-code backends**: Focuses on LLVM while keeping `lir` 100% backend-agnostic.
+- **No duplicate Wasm/Embedded C runtime (`wasm_*.c`)**: Unified Go-first `internal/runtime/overlay` + swappable `internal/runtime/gc`.
+
+---
+
+## 6. Phased Delivery Milestones
+
+| Phase | Deliverables & Exit Criteria |
+|---|---|
+| **Phase 1: Core Pipeline & Native Parity (P0)** | Proposals `01`–`07` core implementation: 7 public packages + full-parity `cmd/llgo`, strict 7-stage forward pipeline (`goir` → `lir`), LLVM backend, `plan9asm`, Go-first zero-libc `runtime` + standalone `precise` GC (`weak`/`unique`/`mprof`), `stackless` M:N work-stealing `G/M/P` (`iter.Pull`, `cframe`, preemption, anti-blocking, thread-pool caps, `0 Hz` `os/signal`, `BeforeFork`), zero-`libffi` `reflect.Call`/`MakeFunc`, DWARF EH + per-site `CFence` + direct CGo, `GODEBUG`/`fips140`/`Stack(all=true)`, 4-layer Early-Cutoff cache + CGU sharding + streaming `packages.LoadGraph` priority DAG + `llgo tool compile`. Full pass on `darwin/arm64`, `linux/{amd64,arm64}` (glibc + musl), and GOROOT 1.24–1.27 stdlib suites. |
+| **Phase 2: Peak Performance, Debugging & Windows** | Dual LLVM adapter benchmark & default selection; C+Go joint ThinLTO (`-lto=thin\|full` + disk cache) & Guarded WPD; Darwin zero-`dyld` `__unwind_info` fast unwinder; Per-G `dstack` + stack small-SwissMap; `simd/archsimd` + FMV; optional static reflection specialization (`fmt`/`json`/`binary`/`reflect`); full `windows/{amd64,arm64,386}` (`stdcall` 386, IOCP, SJLJ/SEH, `@rsp` response files); `-race`, `-asan`, `-buildmode=c-archive\|c-shared`, `plugin`, `-cover`, `-fuzz`, PGO, `testing/synctest`, `pprof`, `metrics`, `runtime/trace`; coroutine DWARF `DW_OP_plus_uconst`, external `.pcln`, unified `llgo debug` + GDB/LLDB plugins. |
+| **Phase 3: Unified Wasm, Embedded & Optional Concurrency/GC Modes** | Same Go-first runtime + `linear`/`tiny`/`nogc` (plus optional `bdwgc` and `arena`) across Wasm 4 zero-Asyncify profiles (`wasi`, zero-`emcc` `gojs`, `emscripten` J32/J64 + `wasmpack` external DWARF/SourceMap v3/strip) and Embedded MCUs (`Cortex-M`, `RISC-V`, Xtensa Layer-2 IR, `targets/*.json`, pure-Go `.bin`/`.hex`/`.uf2`/ESP `.img`/DFU `.zip` packaging, `flash` 1200-bps/MSD/OpenOCD/BMP, `monitor` live symbolization, `-emulator`); full qualification of `stackful` and `pthread` concurrency modes; self-contained multi-platform release bundles. |
