@@ -614,3 +614,12 @@ int __wrap_puts(const char *s) {
     return __real_puts(s);
 }
 extern int __wrap_printf(const char *fmt, ...);
+
+int32_t llgo_wifi_disconnect(void) {
+    /* The blob's esp_wifi_disconnect is not exported by these archives;
+     * the internal entry is the same path the disconnect event handler
+     * uses. ASSOC_LEAVE (8) is the caller-initiated reason. */
+    extern int esp_wifi_internal_issue_disconnect(unsigned char reason);
+    esp_wifi_internal_issue_disconnect(8);
+    return 0;
+}

@@ -45,6 +45,10 @@ func getAPConfig(ssid *uint8, ssidMax int32, ssidLen *int32,
 	return errUnsupported
 }
 func scanStart(blocking int32) int32 { _ = blocking; return errUnsupported }
+
+// ScratchMark/PoolReset are no-ops on the stub build (no SRAM scratch pool).
+func ScratchMark() uint32  { return 0 }
+func PoolReset(off uint32) { _ = off }
 func scanFetch(out *ApInfo, max int32, count *int32) int32 {
 	_, _, _ = out, max, count
 	return errUnsupported

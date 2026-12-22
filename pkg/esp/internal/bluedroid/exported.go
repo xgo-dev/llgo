@@ -392,6 +392,24 @@ var allocRingN uint32
 //go:linkname chanCalls llgo_chm_chan_calls
 var chanCalls uint32
 
+//go:linkname cBigAllocs C.llgo_wifi_big_allocs
+func cBigAllocs() uint32
+
+//go:linkname cBigFrees C.llgo_wifi_big_frees
+func cBigFrees() uint32
+
+//go:linkname cPoolMark C.llgo_sram_pool_mark
+func cPoolMark() uint32
+
+//go:linkname cPoolReset C.llgo_sram_pool_reset
+func cPoolReset(off uint32)
+
+// PoolMark/PoolReset expose the SRAM scratch watermark: everything the
+// radio allocated before the mark is permanent; the ladder resets to it
+// before each round to reclaim the per-scan buffers the blob abandons.
+func PoolMark() uint32    { return cPoolMark() }
+func PoolReset(off uint32) { cPoolReset(off) }
+
 func hexU(v uintptr) string {
 	const d = "0123456789abcdef"
 	s := make([]byte, 8)
@@ -505,6 +523,7 @@ func osalEventPost(base uintptr, id int32, data uintptr, size uintptr, tickMs ui
 			// native volatile spins) - diffs against idf-ana-full.txt.
 			cAnaDump()
 			println("[chm] total phy_change_channel calls=", int(chanCalls))
+			println("[sram] big allocs=", int(cBigAllocs()), " frees=", int(cBigFrees()))
 			// allocation ring: where the wifi buffer requests actually land
 			// (arena base is in .psram_bss; the MAC DMA reachability question
 			// is whether these pointers ever come out 0x50xxxxxx).

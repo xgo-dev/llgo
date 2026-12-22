@@ -5,7 +5,11 @@
 // firmware (such as the C3 espradio backend). Mirrors pkg/esp/net/net_baremetal.go.
 package wifi
 
-import _ "unsafe" // for go:linkname
+import (
+	_ "unsafe" // for go:linkname
+
+	"github.com/xgo-dev/llgo/pkg/esp/internal/bluedroid"
+)
 
 //go:linkname glueABI C.llgo_wifi_glue_abi
 func glueABI() int32
@@ -56,6 +60,12 @@ func connect() int32
 
 //go:linkname disconnect C.llgo_wifi_disconnect
 func disconnect() int32
+
+// ScratchMark/PoolReset bridge the bluedroid SRAM scratch watermark: the
+// ladder resets to the mark before each round to reclaim the per-scan
+// buffers the blob abandons without freeing.
+func ScratchMark() uint32 { return bluedroid.PoolMark() }
+func PoolReset(off uint32) { bluedroid.PoolReset(off) }
 
 //go:linkname getIP C.llgo_wifi_get_ip
 func getIP() uint32

@@ -1057,29 +1057,61 @@ static void *osal_arena_realloc(void *ptr, size_t size) {
  * buffers as ret-0x300, so _malloc_internal adds a 0x300 prefix and the
  * prefix space absorbs that convention. Freed pool pointers are ignored.
  * Plain .bss placement keeps the pool in the 0x2f000000 SRAM window. */
-#define WIFI_SRAM_SIZE (52u * 1024u)
-#define WIFI_SRAM_SLOTS 16
-#define WIFI_SRAM_SLOT_SZ 1024u
+#define WIFI_SRAM_SIZE (64u * 1024u)
+/* Two slot size classes so tiny objects cannot starve the 1 KiB class the
+ * per-channel scan buffers need: 16 x 256 B for the small control
+ * allocations, 8 x 1 KiB for the scan buffers themselves. Anything larger
+ * goes to the bump region, which never reuses. */
+#define WIFI_SRAM_SMALL_N 16
+#define WIFI_SRAM_SMALL_SZ 256u
+#define WIFI_SRAM_BIG_N 8
+#define WIFI_SRAM_BIG_SZ 1024u
 static uint8_t s_wifi_sram[WIFI_SRAM_SIZE] __attribute__((aligned(8)));
 static uint32_t s_wifi_sram_off;
-/* Tail slot block for the repeated same-size allocations (the 1004-byte
- * per-channel scan buffers): the bump region never reuses, so those would
- * exhaust the pool within one sweep. Slots recycle exactly. */
-static uint8_t s_wifi_slots[WIFI_SRAM_SLOTS][WIFI_SRAM_SLOT_SZ]
+static uint8_t s_wifi_small[WIFI_SRAM_SMALL_N][WIFI_SRAM_SMALL_SZ]
     __attribute__((aligned(8)));
-static uint8_t s_wifi_slot_used[WIFI_SRAM_SLOTS];
+static uint8_t s_wifi_small_used[WIFI_SRAM_SMALL_N];
+static uint8_t s_wifi_big[WIFI_SRAM_BIG_N][WIFI_SRAM_BIG_SZ]
+    __attribute__((aligned(8)));
+static uint8_t s_wifi_big_used[WIFI_SRAM_BIG_N];
+static unsigned s_wifi_big_allocs;
+static unsigned s_wifi_big_frees;
+unsigned llgo_wifi_big_allocs(void) { return s_wifi_big_allocs; }
+unsigned llgo_wifi_big_frees(void) { return s_wifi_big_frees; }
+
+/* Bump-region watermark: everything allocated before the mark is
+ * permanent (RX pool, descriptor rings, wdev structure), everything
+ * after it is per-scan scratch the blob abandons without freeing.
+ * The ladder resets to the mark before each round. */
+uint32_t llgo_sram_pool_mark(void) {
+    return s_wifi_sram_off;
+}
+void llgo_sram_pool_reset(uint32_t off) {
+    if (off <= s_wifi_sram_off) {
+        s_wifi_sram_off = off;
+    }
+}
 
 extern int ets_printf(const char *, ...);
 
 static void *osal_sram_malloc(size_t req) {
     if (req == 0) req = 1;
-    if (req <= WIFI_SRAM_SLOT_SZ) {
-        for (unsigned i = 0; i < WIFI_SRAM_SLOTS; i++) {
-            if (!s_wifi_slot_used[i]) {
-                s_wifi_slot_used[i] = 1;
-                return s_wifi_slots[i];
+    if (req <= WIFI_SRAM_SMALL_SZ) {
+        for (unsigned i = 0; i < WIFI_SRAM_SMALL_N; i++) {
+            if (!s_wifi_small_used[i]) {
+                s_wifi_small_used[i] = 1;
+                return s_wifi_small[i];
             }
         }
+    } else if (req <= WIFI_SRAM_BIG_SZ) {
+        s_wifi_big_allocs++;
+        for (unsigned i = 0; i < WIFI_SRAM_BIG_N; i++) {
+            if (!s_wifi_big_used[i]) {
+                s_wifi_big_used[i] = 1;
+                return s_wifi_big[i];
+            }
+        }
+        ets_printf("[sram] big slots full ra=%p\n", __builtin_return_address(0));
     }
     size_t aligned = (req + OSAL_ARENA_ALIGN - 1u) & ~(OSAL_ARENA_ALIGN - 1u);
     if ((size_t)s_wifi_sram_off + aligned > WIFI_SRAM_SIZE) {
@@ -1093,8 +1125,12 @@ static void *osal_sram_malloc(size_t req) {
 
 static int osal_in_sram_pool(const void *p) {
     const uint8_t *q = (const uint8_t *)p;
-    if (q >= &s_wifi_slots[0][0] &&
-        q < &s_wifi_slots[0][0] + WIFI_SRAM_SLOTS * WIFI_SRAM_SLOT_SZ) {
+    if (q >= &s_wifi_small[0][0] &&
+        q < &s_wifi_small[0][0] + WIFI_SRAM_SMALL_N * WIFI_SRAM_SMALL_SZ) {
+        return 1;
+    }
+    if (q >= &s_wifi_big[0][0] &&
+        q < &s_wifi_big[0][0] + WIFI_SRAM_BIG_N * WIFI_SRAM_BIG_SZ) {
         return 1;
     }
     return q >= s_wifi_sram && q < s_wifi_sram + WIFI_SRAM_SIZE;
@@ -1102,10 +1138,25 @@ static int osal_in_sram_pool(const void *p) {
 
 static void osal_sram_free_hint(void *p) {
     uint8_t *q = (uint8_t *)p;
-    if (q >= &s_wifi_slots[0][0] &&
-        q < &s_wifi_slots[0][0] + WIFI_SRAM_SLOTS * WIFI_SRAM_SLOT_SZ) {
-        unsigned idx = (unsigned)(q - &s_wifi_slots[0][0]) / WIFI_SRAM_SLOT_SZ;
-        s_wifi_slot_used[idx] = 0;
+    if (q >= &s_wifi_big[0][0] &&
+        q < &s_wifi_big[0][0] + WIFI_SRAM_BIG_N * WIFI_SRAM_BIG_SZ) {
+        unsigned idx = (unsigned)(q - &s_wifi_big[0][0]) / WIFI_SRAM_BIG_SZ;
+        if (!s_wifi_big_used[idx]) {
+            ets_printf("[sram] double-free big slot %u\n", idx);
+        }
+        s_wifi_big_used[idx] = 0;
+        s_wifi_big_frees++;
+        return;
+    }
+    if (q >= &s_wifi_small[0][0] &&
+        q < &s_wifi_small[0][0] + WIFI_SRAM_SMALL_N * WIFI_SRAM_SMALL_SZ) {
+        s_wifi_small_used[(unsigned)(q - &s_wifi_small[0][0]) / WIFI_SRAM_SMALL_SZ] = 0;
+        return;
+    }
+    if (q >= &s_wifi_big[0][0] &&
+        q < &s_wifi_big[0][0] + WIFI_SRAM_BIG_N * WIFI_SRAM_BIG_SZ) {
+        s_wifi_big_used[(unsigned)(q - &s_wifi_big[0][0]) / WIFI_SRAM_BIG_SZ] = 0;
+        return;
     }
     /* bump-region pointers: abandoned */
 }
