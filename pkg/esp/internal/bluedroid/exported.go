@@ -374,6 +374,9 @@ func RegisterEventPostHook(fn func(id int32, data uintptr, size uintptr)) {
 	eventPostHook = fn
 }
 
+//go:linkname trapCount llgo_osal_trap_count
+var trapCount uint32
+
 func hexU(v uintptr) string {
 	const d = "0123456789abcdef"
 	s := make([]byte, 8)
@@ -390,10 +393,27 @@ func osalEventPost(base uintptr, id int32, data uintptr, size uintptr, tickMs ui
 	evHisto[id]++
 	evPostCount++
 	evHistoMu.Unlock()
-	if evPostCount <= 30 {
+	if evPostCount <= 40 {
 		println("[ev] post id=", int(id), "size=", int(size), "n=", int(evPostCount))
+		c0 := *(*uint32)(unsafe.Pointer(uintptr(0x10801000) + 16*4))
+		c1 := *(*uint32)(unsafe.Pointer(uintptr(0x10801000) + 17*4))
+		c2 := *(*uint32)(unsafe.Pointer(uintptr(0x10801000) + 18*4))
+		println("[ev] clic 16=", hexU(uintptr(c0)), " 17=", hexU(uintptr(c1)), " 18=", hexU(uintptr(c2)),
+			"trapcount=", int(trapCount))
+		if id == 1 {
+			// MODEM clock gates at SCAN_DONE: MODEM_SYSCON 0x00-0x20 and
+			// MODEM_LPCON 0x18-0x20.
+			for i := uint32(0); i <= 0x20; i += 4 {
+				v := *(*uint32)(unsafe.Pointer(uintptr(0x20109C00) + uintptr(i)))
+				println("[modem] syscon", hexU(uintptr(i)), "=", hexU(uintptr(v)))
+			}
+			for _, off := range []uint32{0x18, 0x1c, 0x20} {
+				v := *(*uint32)(unsafe.Pointer(uintptr(0x2010F000) + uintptr(off)))
+				println("[modem] lpcon", hexU(uintptr(off)), "=", hexU(uintptr(v)))
+			}
+		}
 		if id == 5 {
-			println("[ev] disc data=0x", hexU(uintptr(data)))
+			println("[ev] disc data=0x", hexU(data))
 			if size >= 41 && data != 0 {
 				b := make([]byte, 44)
 				*(*uint32)(unsafe.Pointer(&b[0])) = *(*uint32)(unsafe.Pointer(data))
