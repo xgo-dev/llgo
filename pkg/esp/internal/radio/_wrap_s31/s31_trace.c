@@ -793,3 +793,45 @@ extern bool llgo_osal_wifi_disable_ac_ax(void);
 extern uint8_t llgo_osal_coex_schm_flexible_period_get(void);
 extern void *llgo_osal_coex_schm_get_phase_by_idx(int idx);
 
+
+/* [S31-RX probe] regi2c analog-block sweep at SCAN_DONE: the same eleven
+ * blocks (ids/bits from artifacts/s31-rf/jtag_ana.py) read through the
+ * I2C master control registers, so the output diffs word-for-word against
+ * artifacts/s31-rf/idf-ana-full.txt. The RF analog domain is the one
+ * surface never yet compared in WiFi form. Native C: the readback must
+ * spin volatile so the busy-wait is not optimized away. */
+void s31_ana_dump(void) {
+    static const struct { const char *name; unsigned sid; unsigned bit; } blk[] = {
+        {"bb", 0x67, 0}, {"txrf", 0x6b, 1}, {"sdm", 0x63, 2}, {"rfpll", 0x62, 3},
+        {"bias", 0x6a, 4}, {"bbpll", 0x66, 5}, {"ulp", 0x61, 6}, {"perif", 0x69, 9},
+        {"cpll", 0x0a, 11}, {"mpll", 0x0b, 12}, {"digreg", 0x6d, 13},
+    };
+    volatile uint32_t *mst8 = (volatile uint32_t *)0x2010f820u;
+    volatile uint32_t *wp = (volatile uint32_t *)0x2010f81cu;
+    unsigned mst = *mst8;
+    for (unsigned b = 0; b < sizeof(blk) / sizeof(blk[0]); b++) {
+        unsigned mask = 1u << blk[b].bit;
+        /* jtag_ana.py: sel 0 when the block's sel bit is SET, 1 when clear. */
+        volatile uint32_t *ctrl =
+            (volatile uint32_t *)(0x2010f800u + 4u * ((mst & (mask << 4)) ? 0u : 1u));
+        *wp = ~((mask << 2) & 0xffffffu);
+        ets_printf("[ana] %s:", blk[b].name);
+        for (unsigned addr = 0; addr < 16; addr++) {
+            uint32_t v = 0;
+            for (unsigned t = 0; t < 4; t++) {
+                *ctrl = blk[b].sid | (addr << 8);
+                /* The transaction runs on the dedicated slow clock; the
+                 * JTAG script sleeps 2ms - spin half a millisecond. */
+                for (volatile unsigned d = 0; d < 50000u; d++) {
+                }
+                uint32_t nv = (*ctrl >> 16) & 0xffu;
+                if (t > 0 && nv == v) {
+                    break;
+                }
+                v = nv;
+            }
+            ets_printf(" %02x", v);
+        }
+        ets_printf("\n");
+    }
+}

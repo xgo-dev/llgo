@@ -1686,25 +1686,23 @@ void llgo_osal_phy_enable(void) {
     OSAL_REG32(0x20109C00u + 0x14u) |= 0x003FFFFFu; /* MODEM_SYSCON_CLK_CONF1: WIFI/FE/BT/ADC/DAC */
     OSAL_REG32(0x2010F000u + 0x18u) |= 0x0000000Fu; /* MODEM_LPCON_CLK_CONF: WIFIPWR|COEX|I2C_MST|LP_TIMER */
 
-    /* [S31-BT-P2 probe - NOT for commit] PMU state analog params, ported
-     * from IDF pmu_init (esp32s31 pmu_param.c tables). The baremetal boot
-     * skips pmu_init, so the HP regulator targets stayed at reset defaults
-     * (dbias 24, sleep-bits asserted) while IDF runs dbias 26 with the
-     * sleep bits clear - the analog power the RF calibration assumes. */
+    /* [S31-RX probe] PMU full-window dump: hp_sys[0..2] (active/modem/sleep)
+     * plus the lp block head, so regulator/bias/backup state can be diffed
+     * against the IDF reference state word by word. */
     {
-        volatile uint32_t *pmu = (volatile uint32_t *)0x20704000u;
         extern int ets_printf(const char *, ...);
-        ets_printf("[P2M] reg0 pre a=%08x m=%08x s=%08x\n",
-            pmu[0x34u / 4u], pmu[0x74u / 4u], pmu[0xb4u / 4u]);
-        /* HP_ACTIVE_HP_REGULATOR0: dbias=26, dbias_sel=1, xpd=1, slp
-         * connect/mem/logic xpd and dbias = 0, dig_dbias_init pulse. */
-        pmu[0x34u / 4u] = 0xD0044008u;
-        /* HP_MODEM_HP_REGULATOR0: xpd=1, dbias=26 (idf d0040000). */
-        pmu[0x74u / 4u] = 0xD0040000u;
-        /* HP_SLEEP_HP_REGULATOR0: xpd=1 only (idf 00040000). */
-        pmu[0xb4u / 4u] = 0x00040000u;
-        ets_printf("[P2M] reg0 post a=%08x m=%08x s=%08x\n",
-            pmu[0x34u / 4u], pmu[0x74u / 4u], pmu[0xb4u / 4u]);
+        volatile uint32_t *pmu = (volatile uint32_t *)0x20704000u;
+        for (uint32_t blk = 0; blk < 4; blk++) {
+            uint32_t base = blk * 0x3Cu;
+            const char *nm = blk == 0 ? "PMU-A" : blk == 1 ? "PMU-M" : blk == 2 ? "PMU-S" : "PMU-L";
+            for (uint32_t off = 0; off < 0x3C; off += 16) {
+                ets_printf("%s %03x:", nm, base + off);
+                for (uint32_t k = 0; k < 16; k += 4) {
+                    ets_printf(" %08x", pmu[(base + off + k) / 4u]);
+                }
+                ets_printf("\n");
+            }
+        }
     }
 
     phy_init_param_set(1);

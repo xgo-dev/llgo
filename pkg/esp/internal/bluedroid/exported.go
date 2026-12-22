@@ -377,6 +377,9 @@ func RegisterEventPostHook(fn func(id int32, data uintptr, size uintptr)) {
 //go:linkname trapCount llgo_osal_trap_count
 var trapCount uint32
 
+//go:linkname cAnaDump C.s31_ana_dump
+func cAnaDump()
+
 func hexU(v uintptr) string {
 	const d = "0123456789abcdef"
 	s := make([]byte, 8)
@@ -409,7 +412,14 @@ func osalEventPost(base uintptr, id int32, data uintptr, size uintptr, tickMs ui
 			println("[rxacc] pre a8=", hexU(uintptr(*(*uint32)(p))), " ac=", hexU(uintptr(*(*uint32)(unsafe.Pointer(uintptr(0x201040ac))))))
 			*(*uint32)(p) = 0x6251ffff
 			*(*uint32)(unsafe.Pointer(uintptr(0x201040ac))) = 0xa1000000
-			println("[rxacc] pinned IDF values")
+			// PMU +0x34 is the one word that differs from the IDF reference
+			// state in the full-window dump (d00475a0 vs d0042ff0): the HP
+			// regulator dbias target. Pin the IDF value here, after the blob's
+			// start sequence, and watch whether the RF comes alive.
+			pm34 := unsafe.Pointer(uintptr(0x20704034))
+			println("[pmu34] pre=", hexU(uintptr(*(*uint32)(pm34))))
+			*(*uint32)(pm34) = 0xd0042ff0
+			println("[pmu34] pinned idf value")
 		}
 		if id == 1 {
 			// RF-window dump at SCAN_DONE, rfdump format (8 words/line) for
@@ -428,6 +438,44 @@ func osalEventPost(base uintptr, id int32, data uintptr, size uintptr, tickMs ui
 					println(line)
 				}
 			}
+			// blob wrap-thunk table (flash XIP window): ic_mac_deinit/init
+			// and the pm sleep family all jump through these slots on the
+			// per-channel pm_wake_up path. If a slot is 0/garbage the MAC
+			// never gets re-initialized at channel change.
+			for _, slot := range []struct {
+				name string
+				addr uint32
+			}{{"ic_mac_deinit", 0x2f800d98}, {"ic_mac_init", 0x2f800d9c},
+				{"pm_dslp_dly_tmr", 0x2f800e6c}, {"pm_dream", 0x2f800e70},
+				{"pm_sleep", 0x2f800ed0}, {"pm_disc_wake", 0x2f800ef0},
+				{"pm_is_twt_start", 0x2f800f08}, {"pm_upd_next_bcn", 0x2f800f40}} {
+				v := *(*uint32)(unsafe.Pointer(uintptr(slot.addr)))
+				println("[thunk] ", slot.name, "=0x", hexU(uintptr(v)))
+			}
+			pm := uintptr(0x2f028f28)
+			println("[pm] b0=", hexU(uintptr(*(*uint32)(unsafe.Pointer(pm)))),
+				" b4=", hexU(uintptr(*(*uint32)(unsafe.Pointer(pm + 4)))),
+				" sleep_type=", hexU(uintptr(*(*uint32)(unsafe.Pointer(pm + 36)))),
+				" b14=", hexU(uintptr(*(*uint32)(unsafe.Pointer(pm + 12)))),
+				" wakect=", hexU(uintptr(*(*uint32)(unsafe.Pointer(pm + 292)))))
+			// PMU operating-state snapshot (same 4-block layout as the
+			// phy-enable-time dump in osi_osal.c) for the IDF diff.
+			pmu := uintptr(0x20704000)
+			nms := [4]string{"PMU-A", "PMU-M", "PMU-S", "PMU-L"}
+			for blk := uint32(0); blk < 4; blk++ {
+				base := blk * 0x3C
+				for off := uint32(0); off < 0x3C; off += 16 {
+					line := nms[blk] + " " + hexU(uintptr(base+off)) + ":"
+					for k := uint32(0); k < 16; k += 4 {
+						v := *(*uint32)(unsafe.Pointer(pmu + uintptr(base+off+k)))
+						line += " " + hexU(uintptr(v))
+					}
+					println(line)
+				}
+			}
+			// regi2c analog-block sweep, C-side (s31_ana_dump in s31_trace.c:
+			// native volatile spins) - diffs against idf-ana-full.txt.
+			cAnaDump()
 		}
 		if id == 5 {
 			println("[ev] disc data=0x", hexU(data))
