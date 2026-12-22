@@ -387,10 +387,34 @@ int32_t espradio_set_country_eu_manual(void) {
     return (int32_t)esp_wifi_set_country(&c);
 }
 
+/* BSSID/channel lock: set before Connect to skip the connect-time channel
+ * sweep entirely. The inner scan (type 0x50f) collects zero BSS entries even
+ * while the target beacon is on air, so hand the blob a pinned target and
+ * let the auth frame fly straight. */
+static uint8_t s_bssid_lock_en;
+static uint8_t s_bssid_lock[6];
+static uint8_t s_chan_lock;
+
+int32_t llgo_wifi_lock_bssid(const uint8_t *bssid, int32_t channel) {
+    if (bssid) {
+        memcpy(s_bssid_lock, bssid, 6);
+        s_bssid_lock_en = 1;
+        s_chan_lock = (uint8_t)channel;
+    } else {
+        s_bssid_lock_en = 0;
+    }
+    return 0;
+}
+
 int32_t espradio_sta_set_config(const uint8_t *ssid, int32_t ssid_len,
                                 const uint8_t *pwd, int32_t pwd_len) {
     wifi_config_t cfg;
     memset(&cfg, 0, sizeof(cfg));
+    if (s_bssid_lock_en) {
+        memcpy(cfg.sta.bssid, s_bssid_lock, 6);
+        cfg.sta.bssid_set = true;
+        cfg.sta.channel = s_chan_lock;
+    }
     if (ssid && ssid_len > 0) {
         if (ssid_len > 32) ssid_len = 32;
         memcpy(cfg.sta.ssid, ssid, (size_t)ssid_len);
@@ -419,6 +443,11 @@ int32_t espradio_c3_scan_start(int32_t blocking) {
     wifi_scan_config_t sc;
     memset(&sc, 0, sizeof(sc));
     sc.show_hidden = true;
+    /* default active dwell is max 120ms per channel against a ~102ms beacon
+     * period - one channel hop catches 0-1 beacons and the BSS table comes
+     * back empty on unlucky timing. Long dwell + explicit channel list
+     * makes the collect deterministic; the connect-time inner scan has its
+     * own fixed config, which is the next thing to chase. */
     return (int32_t)esp_wifi_scan_start(&sc, blocking != 0);
 }
 

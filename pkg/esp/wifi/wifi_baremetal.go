@@ -67,6 +67,15 @@ func promProbe(en int32) int32
 //go:linkname txProbe C.llgo_wifi_tx_probe
 func txProbe() int32
 
+//go:linkname lockBSSID C.llgo_wifi_lock_bssid
+func lockBSSID(bssid *uint8, channel int32) int32
+
+// LockBSSID pins the next SetSTA config to a scanned BSSID+channel so the
+// connect path skips its (currently broken) inner channel sweep.
+func LockBSSID(bssid [6]uint8, channel int) {
+	lockBSSID(&bssid[0], int32(channel))
+}
+
 // TxProbe pushes one raw probe request (our MAC, broadcast dst) through
 // the blob's esp_wifi_80211_tx; the AP's unicast answer shows up in the
 // promiscuous tap if the TX engine is alive.

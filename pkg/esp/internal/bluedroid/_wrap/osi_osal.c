@@ -1057,7 +1057,7 @@ static void *osal_arena_realloc(void *ptr, size_t size) {
  * buffers as ret-0x300, so _malloc_internal adds a 0x300 prefix and the
  * prefix space absorbs that convention. Freed pool pointers are ignored.
  * Plain .bss placement keeps the pool in the 0x2f000000 SRAM window. */
-#define WIFI_SRAM_SIZE (80u * 1024u)
+#define WIFI_SRAM_SIZE (64u * 1024u)
 /* Two slot size classes so tiny objects cannot starve the 1 KiB class the
  * per-channel scan buffers need: 16 x 256 B for the small control
  * allocations, 8 x 1 KiB for the scan buffers themselves. Anything larger
