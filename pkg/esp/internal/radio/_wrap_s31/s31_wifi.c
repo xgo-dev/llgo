@@ -746,3 +746,31 @@ int32_t llgo_wifi_tx_probe(void) {
     esp_wifi_80211_tx(WIFI_IF_STA, fr, n, false);
     return n;
 }
+
+/* ---- pp config-cb recon ----
+ * pp_register_config_cb installs a single-slot callback that pp invokes on
+ * its TX path. Signature unknown from the stripped objects, so this recon
+ * callback just prints the raw arguments plus the first bytes at a0: if
+ * a0 is the esf buffer or the tx descriptor, a0[4] should carry the rate
+ * nibble (0x2x for the 5.5M default) and a later revision rewrites it to
+ * 1M DSSS for auth/probe frames. Prints are capped to keep the flood
+ * visible but bounded. */
+static volatile uint32_t s_ratecb_n;
+
+static void s31_rate_config_cb(uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3) {
+    uint32_t n = s_ratecb_n++;
+    if (n < 8) {
+        ets_printf("[ratecb] n=%u a0=%08x a1=%08x a2=%08x m=%02x %02x %02x %02x %02x\n",
+                   (unsigned)n, (unsigned)a0, (unsigned)a1, (unsigned)a2,
+                   *(volatile uint8_t *)a0, *(volatile uint8_t *)(a0 + 1),
+                   *(volatile uint8_t *)(a0 + 4), *(volatile uint8_t *)(a0 + 5),
+                   *(volatile uint8_t *)(a0 + 52));
+    }
+}
+
+extern void pp_register_config_cb(void *cb); /* blob archive symbol */
+
+int32_t llgo_wifi_ratecb_install(void) {
+    pp_register_config_cb((void *)s31_rate_config_cb);
+    return 0;
+}

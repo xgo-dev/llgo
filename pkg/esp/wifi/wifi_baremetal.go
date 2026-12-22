@@ -77,6 +77,12 @@ func setMgmtRate(rate int32) int32
 // (0 = WIFI_PHY_RATE_1M_L, 1 Mbps DSSS long preamble).
 func SetMgmtRate(rate int) error { return errOf(setMgmtRate(int32(rate))) }
 
+//go:linkname ratecbInstall C.llgo_wifi_ratecb_install
+func ratecbInstall() int32
+
+// RateCbInstall registers the pp TX-path recon callback (s31_wifi.c).
+func RateCbInstall() { ratecbInstall() }
+
 // LockBSSID pins the next SetSTA config to a scanned BSSID+channel so the
 // connect path skips its (currently broken) inner channel sweep.
 func LockBSSID(bssid [6]uint8, channel int) {
