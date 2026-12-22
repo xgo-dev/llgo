@@ -810,11 +810,46 @@ static void s31_dump_word(const char *tag, uint32_t a) {
                (unsigned)p[0], (unsigned)p[1], (unsigned)p[2], (unsigned)p[3]);
 }
 
+extern uint32_t llgo_osal_isr_ring_count(uint32_t handle);
+extern volatile uint32_t llgo_osal_ring_put_fail;
+
+/* pp_sig_cnt is the pp_post pending-signal counter array (2f01bfe8).
+ * sig6 saturated at 0xff in the dumps: every further sig6 post (the RX
+ * path) merges into the stuck counter and never reaches the pp task,
+ * which strands every RX eb - the ty2 leak. Expose the byte and a
+ * one-shot clear for the ladder. */
+int32_t llgo_wifi_ppsig6(void) {
+    return (int32_t)*(volatile uint8_t *)(uintptr_t)(0x2f01bfe8u + 6u);
+}
+int32_t llgo_wifi_ppsig_clear(void) {
+    volatile uint8_t *sig = (volatile uint8_t *)(uintptr_t)0x2f01bfe8u;
+    for (int i = 0; i < 36; i++) {
+        sig[i] = 0;
+    }
+    return 0;
+}
+
 int32_t llgo_wifi_txstate_dump(void) {
     extern int ets_printf(const char *, ...);
     extern uint32_t pp_wdev_funcs;   /* 2f07ff48 table ptr */
     extern uint32_t our_wait_eb;     /* 2f07ff50 */
     extern uint32_t our_instances_ptr; /* blob global */
+    /* pp event path: pp_post stages into xphyQueue through the OSAL ring;
+     * ring depth > 0 with a quiet consumer, or put drops, or stuck
+     * pp_post merge-flag bytes all mean events are not reaching the pp
+     * task */
+    uint32_t xq = *(volatile uint32_t *)(uintptr_t)0x2f07ff0cu;
+    uint32_t staged = llgo_osal_isr_ring_count(xq & 0x0FFFFFFFu);
+    ets_printf("[evp] xphyQueue=%08x staged=%u put_fail=%u\n",
+               (unsigned)xq, (unsigned)staged,
+               (unsigned)llgo_osal_ring_put_fail);
+    {
+        volatile uint8_t *sig = (volatile uint8_t *)(uintptr_t)0x2f01bfe8u;
+        ets_printf("[evp] sig region %02x %02x %02x %02x %02x %02x %02x %02x\n",
+                   (unsigned)sig[0], (unsigned)sig[1], (unsigned)sig[2],
+                   (unsigned)sig[3], (unsigned)sig[4], (unsigned)sig[5],
+                   (unsigned)sig[6], (unsigned)sig[7]);
+    }
     uint32_t tbl = pp_wdev_funcs;
     if (tbl < 0x2f000000u || tbl >= 0x2f080000u) {
         ets_printf("[txst] pp_wdev_funcs=%08x BAD\n", (unsigned)tbl);
