@@ -939,6 +939,17 @@ int32_t llgo_wifi_indicate_gates(void) {
      * (bnez s9 -> DiscardFrame tail). */
     ets_printf("[tbl] b1216=%08x\n",
                (unsigned)*(volatile uint32_t *)(uintptr_t)(tbl + 1216u));
+    /* sig13 handler = tbl[92] (byte 368), sig17 = tbl[90] (byte 360) -
+     * the ROM ppTask dispatch jumps through these; dump the neighborhood */
+    ets_printf("[tbl] 88=%08x 89=%08x 90=%08x 91=%08x 92=%08x 93=%08x 94=%08x 95=%08x\n",
+               (unsigned)*(volatile uint32_t *)(uintptr_t)(tbl + 352u),
+               (unsigned)*(volatile uint32_t *)(uintptr_t)(tbl + 356u),
+               (unsigned)*(volatile uint32_t *)(uintptr_t)(tbl + 360u),
+               (unsigned)*(volatile uint32_t *)(uintptr_t)(tbl + 364u),
+               (unsigned)*(volatile uint32_t *)(uintptr_t)(tbl + 368u),
+               (unsigned)*(volatile uint32_t *)(uintptr_t)(tbl + 372u),
+               (unsigned)*(volatile uint32_t *)(uintptr_t)(tbl + 376u),
+               (unsigned)*(volatile uint32_t *)(uintptr_t)(tbl + 380u));
     uint32_t f111 = *(volatile uint32_t *)(uintptr_t)(tbl + 444u);
     int32_t (*fn116)(uint32_t) = (int32_t (*)(uint32_t))(uintptr_t)f116;
     uint32_t len = (uint32_t)fn116(arg);
@@ -987,6 +998,90 @@ extern volatile uint32_t llgo_osal_1004_frees;
  * routes scan-time frames to this callback and its handler posts sig13
  * to the pp task. If it reads zero during the connect's internal scan,
  * frames have nowhere to go - exactly the empty-BSS-table symptom. */
+/* Counting shims over the ROM's rx-path function table: rxdone (the
+ * eb handoff that posts sig17), the pp_post entry itself (count only
+ * sig==17 knocks) and DiscardFrame. Disambiguates where frames die:
+ * patched after wifi init, read from the ladder. */
+volatile uint32_t llgo_rx_rxdone_calls;
+volatile uint32_t llgo_rx_post17_calls;
+volatile uint32_t llgo_rx_discard_calls;
+static uint32_t s_orig_tbl119, s_orig_tbl1, s_orig_tbl115;
+
+static void shim_rxdone(uint32_t eb) {
+    llgo_rx_rxdone_calls++;
+    ((void (*)(uint32_t))(uintptr_t)s_orig_tbl119)(eb);
+}
+static int32_t shim_post(int32_t sig, void *param) {
+    if (sig == 17) llgo_rx_post17_calls++;
+    return ((int32_t (*)(int32_t, void *))(uintptr_t)s_orig_tbl1)(sig, param);
+}
+static int32_t shim_discard(uint32_t desc, int32_t type) {
+    llgo_rx_discard_calls++;
+    return ((int32_t (*)(uint32_t, int32_t))(uintptr_t)s_orig_tbl115)(desc, type);
+}
+
+int32_t llgo_rxpath_arm(void) {
+    uint32_t tbl = *(volatile uint32_t *)(uintptr_t)0x2f07ff48u;
+    if (tbl < 0x2f000000u || tbl >= 0x2f080000u) return -1;
+    s_orig_tbl119 = *(volatile uint32_t *)(uintptr_t)(tbl + 476u);
+    s_orig_tbl1 = *(volatile uint32_t *)(uintptr_t)(tbl + 4u);
+    s_orig_tbl115 = *(volatile uint32_t *)(uintptr_t)(tbl + 460u);
+    if (!s_orig_tbl119 || !s_orig_tbl1 || !s_orig_tbl115) return -2;
+    *(volatile uint32_t *)(uintptr_t)(tbl + 476u) = (uint32_t)(uintptr_t)shim_rxdone;
+    *(volatile uint32_t *)(uintptr_t)(tbl + 4u) = (uint32_t)(uintptr_t)shim_post;
+    *(volatile uint32_t *)(uintptr_t)(tbl + 460u) = (uint32_t)(uintptr_t)shim_discard;
+    return 0;
+}
+
+/* Second-stage counters: ProcessRxSucDataAll entry (sig25 handler),
+ * the FIQ-side record allocator tbl[207] and the IndicateFrame entry
+ * tbl[114]. Zero 207/114 with nonzero All = the frames die silently
+ * between the All loop and the classifier. */
+volatile uint32_t llgo_rx_all_calls;
+volatile uint32_t llgo_rx_207_calls;
+volatile uint32_t llgo_rx_if_calls;
+static uint32_t s_orig_tbl96, s_orig_tbl207, s_orig_tbl114;
+
+static void shim_all(uint32_t p) {
+    llgo_rx_all_calls++;
+    ((void (*)(uint32_t))(uintptr_t)s_orig_tbl96)(p);
+}
+static int32_t shim_207(uint32_t a, uint32_t b, uint32_t c, int32_t d) {
+    llgo_rx_207_calls++;
+    return ((int32_t (*)(uint32_t, uint32_t, uint32_t, int32_t))(uintptr_t)s_orig_tbl207)(a, b, c, d);
+}
+static int32_t shim_if(uint32_t a, uint32_t b, uint32_t c, int32_t d, uint32_t e) {
+    llgo_rx_if_calls++;
+    return ((int32_t (*)(uint32_t, uint32_t, uint32_t, int32_t, uint32_t))(uintptr_t)s_orig_tbl114)(a, b, c, d, e);
+}
+
+int32_t llgo_rxpath_arm2(void) {
+    uint32_t tbl = *(volatile uint32_t *)(uintptr_t)0x2f07ff48u;
+    if (tbl < 0x2f000000u || tbl >= 0x2f080000u) return -1;
+    s_orig_tbl96 = *(volatile uint32_t *)(uintptr_t)(tbl + 384u);
+    s_orig_tbl207 = *(volatile uint32_t *)(uintptr_t)(tbl + 828u);
+    s_orig_tbl114 = *(volatile uint32_t *)(uintptr_t)(tbl + 456u);
+    if (!s_orig_tbl96 || !s_orig_tbl207 || !s_orig_tbl114) return -2;
+    *(volatile uint32_t *)(uintptr_t)(tbl + 384u) = (uint32_t)(uintptr_t)shim_all;
+    *(volatile uint32_t *)(uintptr_t)(tbl + 828u) = (uint32_t)(uintptr_t)shim_207;
+    *(volatile uint32_t *)(uintptr_t)(tbl + 456u) = (uint32_t)(uintptr_t)shim_if;
+    return 0;
+}
+
+int32_t llgo_rxpath_counts2(void) {
+    return (int32_t)(((llgo_rx_all_calls & 0x3ffu) << 20) |
+                     ((llgo_rx_207_calls & 0x3ffu) << 10) |
+                     (llgo_rx_if_calls & 0x3ffu));
+}
+
+int32_t llgo_rxpath_counts(void) {
+    /* rxdone (12b) | post17 (10b) | discard (10b) */
+    uint32_t r = llgo_rx_rxdone_calls & 0xfffu;
+    uint32_t p = llgo_rx_post17_calls & 0x3ffu;
+    uint32_t d = llgo_rx_discard_calls & 0x3ffu;
+    return (int32_t)((r << 20) | (p << 10) | d);
+}
+
 int32_t llgo_wifi_prom_slot(void) {
     uint32_t ptx = *(volatile uint32_t *)(uintptr_t)0x2f07ff58u;
     if (ptx < 0x2f000000u || ptx >= 0x2f080000u) return -1;

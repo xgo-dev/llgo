@@ -116,6 +116,30 @@ func dump1004()
 // Dump1004 hex-dumps the allocated scan-record blocks in the arena.
 func Dump1004() { dump1004() }
 
+//go:linkname rxpathArm C.llgo_rxpath_arm
+func rxpathArm() int32
+
+// RxPathArm installs the counting shims over tbl[119]/tbl[1]/tbl[115].
+func RxPathArm() bool { return rxpathArm() == 0 }
+
+//go:linkname rxpathCounts C.llgo_rxpath_counts
+func rxpathCounts() int32
+
+// RxPathCounts packs {rxdone, post17, discard} call counters.
+func RxPathCounts() int32 { return rxpathCounts() }
+
+//go:linkname rxpathArm2 C.llgo_rxpath_arm2
+func rxpathArm2() int32
+
+// RxPathArm2 installs the stage-two counting shims (tbl96/tbl207/tbl114).
+func RxPathArm2() bool { return rxpathArm2() == 0 }
+
+//go:linkname rxpathCounts2 C.llgo_rxpath_counts2
+func rxpathCounts2() int32
+
+// RxPathCounts2 packs {all, tbl207, indicate} call counters.
+func RxPathCounts2() int32 { return rxpathCounts2() }
+
 //go:linkname timerFunc C.llgo_wifi_timer_func
 func timerFunc() int32
 
