@@ -61,19 +61,44 @@ func (p Profile) Caps() GCModeCaps {
 }
 
 // Coroutine Frame ABI Contract (shared and cross-tested with internal/coro).
-// Both coro frame generation and GC root scanning MUST agree on this fixed 24-byte
-// uniform header and pointer-first slot packing layout.
-const (
-	CoroFrameHeaderSize   = 24 // {Child ptr @0, Resume u64 @8, State i32 @16, Flags u32 @20}
-	CoroFrameChildOffset  = 0  // [GC ptr] pointer to suspended child frame
-	CoroFrameResumeOffset = 8  // [non-GC] resume function address
-	CoroFrameStateOffset  = 16 // [non-GC] 1-based suspend-site state ID
-	CoroFrameFlagsOffset  = 20 // [non-GC] frame flags (e.g. cframe vs heap)
-	CoroFrameAlign        = 8
-)
+// Both coro frame generation and GC root scanning MUST agree on this
+// target-pointer-size-parameterized uniform header and pointer-first slot layout:
+//   - 64-bit (ptrSize=8): 24 bytes {Child @0, Resume @8, State @16, Flags @20, Align=8}
+//   - 32-bit (ptrSize=4): 16 bytes {Child @0, Resume @4, State @8,  Flags @12, Align=4}
+type CoroFrameABI struct {
+	PtrSize      int64
+	HeaderSize   int64
+	ChildOffset  int64
+	ResumeOffset int64
+	StateOffset  int64
+	FlagsOffset  int64
+	Align        int64
+}
+
+// CoroFrameABIForPtrSize returns the canonical coroutine frame header layout for
+// a target with the given pointer width (4 for 32-bit targets, 8 for 64-bit targets).
+func CoroFrameABIForPtrSize(ptrSize int64) CoroFrameABI {
+	if ptrSize != 4 && ptrSize != 8 {
+		panic("gc: unsupported coroutine pointer size (expected 4 or 8)")
+	}
+	return CoroFrameABI{
+		PtrSize:      ptrSize,
+		HeaderSize:   2*ptrSize + 8, // Child(ptrSize) + Resume(ptrSize) + State(4) + Flags(4)
+		ChildOffset:  0,
+		ResumeOffset: ptrSize,
+		StateOffset:  2 * ptrSize,
+		FlagsOffset:  2*ptrSize + 4,
+		Align:        ptrSize,
+	}
+}
+
+// HostCoroFrameABI returns the CoroFrameABI for the currently compiling target architecture.
+func HostCoroFrameABI() CoroFrameABI {
+	return CoroFrameABIForPtrSize(int64(unsafe.Sizeof(uintptr(0))))
+}
 
 // CoroFrameHeader mirrors the exact memory layout at the start of every stackless
-// coroutine frame scanned by RootProvider.ForEachGRoot.
+// coroutine frame scanned by RootProvider.ForEachGRoot on the host target.
 type CoroFrameHeader struct {
 	Child  unsafe.Pointer
 	Resume uintptr

@@ -265,7 +265,7 @@ type Value struct {
 
 func (v *Value) Type() *Type               { return v.fn.pkg.Type(v.TypeID) }
 func (v *Value) NumArgs() int              { return int(v.argLen) }
-func (v *Value) ArgID(i int) ssa.ValueID   { return v.fn.args[v.argOff+uint32(i)] }
+func (v *Value) ArgID(i int) ssa.ValueID   { return v.fn.args[v.argOff : v.argOff+uint32(v.argLen)][i] }
 func (v *Value) Arg(i int) *Value          { return v.fn.Value(v.ArgID(i)) }
 func (v *Value) HasFlag(f ValueFlags) bool { return v.flags&f != 0 }
 func (v *Value) IsPure() bool              { return v.Mem == ssa.NoValue }
@@ -280,19 +280,28 @@ type Block struct {
 	preds    []ssa.BlockID
 	succs    []ssa.BlockID
 	values   []ssa.ValueID
-	Term     TermKind
+	term     TermKind
 	termArgs []ssa.ValueID
-	Targets  []ssa.BlockID
-	Switch   []int64
+	targets  []ssa.BlockID
+	swCases  []int64
 }
 
 var _ ssa.BlockView = (*Block)(nil)
 
-func (b *Block) BlockID() ssa.BlockID    { return b.id }
-func (b *Block) Preds() []ssa.BlockID    { return b.preds }
-func (b *Block) Succs() []ssa.BlockID    { return b.succs }
-func (b *Block) ValueIDs() []ssa.ValueID { return b.values }
-func (b *Block) TermArgs() []ssa.ValueID { return b.termArgs }
+func (b *Block) BlockID() ssa.BlockID      { return b.id }
+func (b *Block) NumPreds() int             { return len(b.preds) }
+func (b *Block) Pred(i int) ssa.BlockID    { return b.preds[i] }
+func (b *Block) NumSuccs() int             { return len(b.succs) }
+func (b *Block) Succ(i int) ssa.BlockID    { return b.succs[i] }
+func (b *Block) NumValues() int            { return len(b.values) }
+func (b *Block) ValueID(i int) ssa.ValueID { return b.values[i] }
+func (b *Block) Term() TermKind            { return b.term }
+func (b *Block) NumTermArgs() int          { return len(b.termArgs) }
+func (b *Block) TermArg(i int) ssa.ValueID { return b.termArgs[i] }
+func (b *Block) NumTargets() int           { return len(b.targets) }
+func (b *Block) Target(i int) ssa.BlockID  { return b.targets[i] }
+func (b *Block) NumSwitchCases() int       { return len(b.swCases) }
+func (b *Block) SwitchCase(i int) int64    { return b.swCases[i] }
 
 type FuncPolicy uint16
 
@@ -325,9 +334,9 @@ func (fn *Func) NumValues() int                         { return len(fn.values) 
 func (fn *Func) EntryBlock() ssa.BlockID                { return 0 }
 func (fn *Func) BlockView(id ssa.BlockID) ssa.BlockView { return &fn.blocks[id] }
 func (fn *Func) ValueBlock(v ssa.ValueID) ssa.BlockID   { return fn.values[v].BlockID }
-func (fn *Func) ValueArgs(v ssa.ValueID) []ssa.ValueID {
-	val := &fn.values[v]
-	return fn.args[val.argOff : val.argOff+uint32(val.argLen)]
+func (fn *Func) NumValueArgs(v ssa.ValueID) int         { return fn.values[v].NumArgs() }
+func (fn *Func) ValueArg(v ssa.ValueID, i int) ssa.ValueID {
+	return fn.values[v].ArgID(i)
 }
 func (fn *Func) ValueMem(v ssa.ValueID) ssa.ValueID { return fn.values[v].Mem }
 func (fn *Func) IsPhi(v ssa.ValueID) bool           { return fn.values[v].Op == OpPhi }
@@ -340,10 +349,41 @@ func (fn *Func) SuppressLoopPreempt() bool   { return fn.policy&PolicyNoLoopPree
 func (fn *Func) SkipCrossPkgInline() bool    { return fn.policy&PolicySkipCrossInl != 0 }
 func (fn *Func) IsExported() bool            { return fn.policy&PolicyExported != 0 }
 
-// Clone returns a deep mutable copy of fn's CFG/SSA arenas (sharing immutable
-// pkg type/symbol tables) for intra-stage transformation passes (opt, coro).
+// Clone returns an isolated deep copy of fn's CFG/SSA arenas (sharing immutable
+// pkg type/symbol tables) so intra-stage transformation passes (opt, coro) can
+// mutate a private copy without ever affecting frozen canonical IR.
 func (fn *Func) Clone() *Func {
-	panic("not implemented")
+	if fn == nil {
+		return nil
+	}
+	cp := &Func{
+		Sym:            fn.Sym,
+		SigID:          fn.SigID,
+		policy:         fn.policy,
+		TargetFeatures: fn.TargetFeatures,
+		blocks:         make([]Block, len(fn.blocks)),
+		values:         make([]Value, len(fn.values)),
+		args:           append([]ssa.ValueID(nil), fn.args...),
+		pkg:            fn.pkg,
+	}
+	for i := range fn.blocks {
+		b := &fn.blocks[i]
+		cp.blocks[i] = Block{
+			id:       b.id,
+			preds:    append([]ssa.BlockID(nil), b.preds...),
+			succs:    append([]ssa.BlockID(nil), b.succs...),
+			values:   append([]ssa.ValueID(nil), b.values...),
+			term:     b.term,
+			termArgs: append([]ssa.ValueID(nil), b.termArgs...),
+			targets:  append([]ssa.BlockID(nil), b.targets...),
+			swCases:  append([]int64(nil), b.swCases...),
+		}
+	}
+	copy(cp.values, fn.values)
+	for i := range cp.values {
+		cp.values[i].fn = cp
+	}
+	return cp
 }
 
 // DomTree, Loops, and Liveness return caller-owned snapshots; callers within a

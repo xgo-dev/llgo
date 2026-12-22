@@ -112,3 +112,53 @@ func TestRawSummaryIndirectFuncCallNotPureLeaf(t *testing.T) {
 		t.Fatalf("indirect function-value call must NOT be classified as pure leaf: %+v", runFn)
 	}
 }
+
+func TestArgIDBoundsCheckAndFuncCloneIsolation(t *testing.T) {
+	orig := &Func{
+		Sym: "demo.twoOps",
+		blocks: []Block{
+			{id: 0, values: []ssa.ValueID{1, 2, 3}, targets: []ssa.BlockID{0}},
+		},
+		args: []ssa.ValueID{1, 2}, // val2 owns args[0:1]={1}, val3 owns args[1:2]={2}
+	}
+	orig.values = []Value{
+		{ID: 0, Op: OpInvalid, fn: orig},
+		{ID: 1, BlockID: 0, Op: OpParam, fn: orig},
+		{ID: 2, BlockID: 0, Op: OpNeg, argOff: 0, argLen: 1, fn: orig},
+		{ID: 3, BlockID: 0, Op: OpNeg, argOff: 1, argLen: 1, fn: orig},
+	}
+
+	// Verify ArgID bounds checking prevents reading into the next instruction's operands.
+	if got := orig.Value(2).ArgID(0); got != 1 {
+		t.Fatalf("val2.ArgID(0) = %d, want 1", got)
+	}
+	assertPanics := func(name string, f func()) {
+		t.Helper()
+		defer func() {
+			if recover() == nil {
+				t.Fatalf("%s: expected out-of-range panic, did not panic", name)
+			}
+		}()
+		f()
+	}
+	assertPanics("val2.ArgID(1)", func() { _ = orig.Value(2).ArgID(1) })
+	assertPanics("val2.ArgID(-1)", func() { _ = orig.Value(2).ArgID(-1) })
+	assertPanics("FuncView.ValueArg(2, 1)", func() {
+		var view ssa.FuncView = orig
+		_ = view.ValueArg(2, 1)
+	})
+
+	// Verify Clone produces a fully isolated mutable copy leaving orig untouched.
+	cloned := orig.Clone()
+	cloned.args[0] = 99
+	cloned.blocks[0].values[0] = 77
+	if got := orig.Value(2).ArgID(0); got != 1 {
+		t.Fatalf("mutating cloned.args affected original: orig.Value(2).ArgID(0) = %d, want 1", got)
+	}
+	if got := orig.Block(0).ValueID(0); got != 1 {
+		t.Fatalf("mutating cloned.blocks affected original: orig.Block(0).ValueID(0) = %d, want 1", got)
+	}
+	if got := cloned.Value(2).ArgID(0); got != 99 {
+		t.Fatalf("cloned.Value(2).ArgID(0) = %d, want 99", got)
+	}
+}

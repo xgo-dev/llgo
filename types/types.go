@@ -72,23 +72,59 @@ type Type struct {
 	pkg        *Package
 }
 
-func (t *Type) GoType() gotypes.Type { return t.raw }
+func (t *Type) GoType() gotypes.Type {
+	if t == nil {
+		return nil
+	}
+	return t.raw
+}
+
 func (t *Type) Underlying() *Type {
 	if t == nil || t.raw == nil {
 		return nil
 	}
 	return t.pkg.Type(t.raw.Underlying())
 }
-func (t *Type) HasHostLayout() bool          { return t.hostLayout }
-func (t *Type) CallConv() directive.CallConv { return t.callConv }
-func (t *Type) IsNativeFunc() bool           { return t.callConv.IsNative() }
-func (t *Type) Layout() LayoutInfo           { return t.layout }
-func (t *Type) Size() int64                  { return t.layout.Size }
-func (t *Type) Align() int64                 { return t.layout.Align }
-func (t *Type) FieldOffset(i int) int64      { return t.layout.FieldOffset(i) }
+
+func (t *Type) HasHostLayout() bool {
+	return t != nil && t.hostLayout
+}
+
+func (t *Type) CallConv() directive.CallConv {
+	if t == nil {
+		return directive.CallConvGo
+	}
+	return t.callConv
+}
+
+func (t *Type) IsNativeFunc() bool { return t != nil && t.callConv.IsNative() }
+
+func (t *Type) Layout() LayoutInfo {
+	if t == nil {
+		return LayoutInfo{}
+	}
+	return t.layout
+}
+
+func (t *Type) Size() int64 {
+	if t == nil {
+		return 0
+	}
+	return t.layout.Size
+}
+
+func (t *Type) Align() int64 {
+	if t == nil {
+		return 0
+	}
+	return t.layout.Align
+}
+
+func (t *Type) FieldOffset(i int) int64 { return t.layout.FieldOffset(i) }
 
 // Object is an immutable, object-oriented handle combining a stdlib go/types.Object
 // with its validated LLGo linkage, storage class, and call-attribute semantics.
+// All getter methods are nil-receiver safe.
 type Object struct {
 	raw         gotypes.Object
 	typ         *Type
@@ -100,16 +136,46 @@ type Object struct {
 	noCallback  bool
 }
 
-func (o *Object) GoObject() gotypes.Object   { return o.raw }
-func (o *Object) Name() string               { return o.raw.Name() }
-func (o *Object) Type() *Type                { return o.typ }
-func (o *Object) LinkSpec() (LinkSpec, bool) { return o.link, o.hasLink }
-func (o *Object) StorageClass() StorageClass { return o.storage }
-func (o *Object) IsTLS() bool                { return o.storage == StorageTLS }
-func (o *Object) IsGLS() bool                { return o.storage == StorageGLS }
-func (o *Object) IsNonBlocking() bool        { return o.nonBlocking }
-func (o *Object) IsNoEscape() bool           { return o.noEscape }
-func (o *Object) IsNoCallback() bool         { return o.noCallback }
+func (o *Object) GoObject() gotypes.Object {
+	if o == nil {
+		return nil
+	}
+	return o.raw
+}
+
+func (o *Object) Name() string {
+	if o == nil || o.raw == nil {
+		return ""
+	}
+	return o.raw.Name()
+}
+
+func (o *Object) Type() *Type {
+	if o == nil {
+		return nil
+	}
+	return o.typ
+}
+
+func (o *Object) LinkSpec() (LinkSpec, bool) {
+	if o == nil {
+		return LinkSpec{}, false
+	}
+	return o.link, o.hasLink
+}
+
+func (o *Object) StorageClass() StorageClass {
+	if o == nil {
+		return StorageDefault
+	}
+	return o.storage
+}
+
+func (o *Object) IsTLS() bool         { return o != nil && o.storage == StorageTLS }
+func (o *Object) IsGLS() bool         { return o != nil && o.storage == StorageGLS }
+func (o *Object) IsNonBlocking() bool { return o != nil && o.nonBlocking }
+func (o *Object) IsNoEscape() bool    { return o != nil && o.noEscape }
+func (o *Object) IsNoCallback() bool  { return o != nil && o.noCallback }
 
 // Config configures stdlib go/types + LLGo semantic validation.
 type Config struct {
@@ -151,8 +217,12 @@ func (p *Package) ExportData() []byte             { return p.exportData }
 func (p *Package) ExportHash() [32]byte           { return p.exportHash }
 func (p *Package) Diagnostics() []diag.Diagnostic { return p.diags }
 
-// Type returns a nil-safe OO query handle for any stdlib go/types.Type.
+// Type returns a read-only OO query handle for any non-nil stdlib go/types.Type.
+// Passing nil returns nil (all *Type query methods are also nil-receiver safe).
 func (p *Package) Type(t gotypes.Type) *Type {
+	if t == nil {
+		return nil
+	}
 	if p != nil {
 		if h, ok := p.typesMap[t]; ok {
 			return h
@@ -161,14 +231,19 @@ func (p *Package) Type(t gotypes.Type) *Type {
 	return &Type{raw: t, pkg: p}
 }
 
-// Object returns a nil-safe OO query handle for any stdlib go/types.Object.
+// Object returns a read-only OO query handle for any non-nil stdlib go/types.Object,
+// preserving obj.Type() via p.Type(obj.Type()) even for unregistered stdlib objects.
+// Passing nil returns nil (all *Object query methods are also nil-receiver safe).
 func (p *Package) Object(obj gotypes.Object) *Object {
+	if obj == nil {
+		return nil
+	}
 	if p != nil {
 		if h, ok := p.objectsMap[obj]; ok {
 			return h
 		}
 	}
-	return &Object{raw: obj}
+	return &Object{raw: obj, typ: p.Type(obj.Type())}
 }
 
 func (p *Package) Lookup(name string) *Object {

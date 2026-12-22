@@ -152,10 +152,17 @@ func (p *ProgramFacts) ComputeSliceHash(pkg *goir.RawSummary, buildConfigSalt [3
 		writeStr(sl)
 		sf := p.IfaceSlot(sl)
 		writeStr(sf.monoTarget)
+		if sf.monoTarget != "" {
+			// Hash full resolved callee facts (MaySuspend/MaySafepoint/Escape) so a
+			// calling-convention or behavior change on a devirtualized target invalidates .o!
+			writeFuncFacts(sf.monoTarget, p.Func(sf.monoTarget))
+		}
 		writeBool(sf.hasBi)
 		if sf.hasBi {
 			writeStr(sf.biTargets[0])
+			writeFuncFacts(sf.biTargets[0], p.Func(sf.biTargets[0]))
 			writeStr(sf.biTargets[1])
+			writeFuncFacts(sf.biTargets[1], p.Func(sf.biTargets[1]))
 		}
 		var buf [24]byte
 		binary.LittleEndian.PutUint64(buf[0:8], sf.escape.noEscapeParamMask)
@@ -166,6 +173,7 @@ func (p *ProgramFacts) ComputeSliceHash(pkg *goir.RawSummary, buildConfigSalt [3
 			if fm, ok := p.FactoryMethod(c, sl); ok {
 				writeStr(c)
 				writeStr(fm)
+				writeFuncFacts(fm, p.Func(fm))
 			}
 		}
 	}

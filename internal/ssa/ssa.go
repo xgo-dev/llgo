@@ -38,25 +38,31 @@ func (b *BitSet) Set(idx uint32) {
 }
 
 // FuncView exposes the minimal read-only CFG/SSA graph needed by shared analyses.
-// Both *goir.Func and *lir.Func implement FuncView with zero allocation.
+// All operand and CFG queries use indexed read-only accessors (never exposing raw
+// mutable backing slices) so frozen canonical IR cannot be mutated through a view.
 type FuncView interface {
 	NumBlocks() int
 	NumValues() int
 	EntryBlock() BlockID
 	BlockView(id BlockID) BlockView
 	ValueBlock(v ValueID) BlockID
-	ValueArgs(v ValueID) []ValueID
+	NumValueArgs(v ValueID) int
+	ValueArg(v ValueID, i int) ValueID
 	ValueMem(v ValueID) ValueID // Incoming memory token (NoValue for pure ops or LIR)
 	IsPhi(v ValueID) bool
 }
 
-// BlockView exposes read-only predecessors, successors, and instruction IDs.
+// BlockView exposes read-only indexed access to predecessors, successors, values, and terminator args.
 type BlockView interface {
 	BlockID() BlockID
-	Preds() []BlockID
-	Succs() []BlockID
-	ValueIDs() []ValueID
-	TermArgs() []ValueID
+	NumPreds() int
+	Pred(i int) BlockID
+	NumSuccs() int
+	Succ(i int) BlockID
+	NumValues() int
+	ValueID(i int) ValueID
+	NumTermArgs() int
+	TermArg(i int) ValueID
 }
 
 // DomTree holds Cooper-Harvey-Kennedy immediate dominators and dominance frontiers.

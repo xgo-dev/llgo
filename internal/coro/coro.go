@@ -61,27 +61,46 @@ type FrameSlot struct {
 func (s *FrameSlot) HasPointers() bool { return s.hasPtr }
 
 // FrameLayout defines the exact heap or Per-G cframe layout for one stackless function.
-// HeaderBytes MUST equal gc.CoroFrameHeaderSize (24 bytes) and pointer slots MUST be
-// packed contiguously right after the header so PtrData covers [0, PtrData).
+// HeaderBytes MUST equal gc.CoroFrameABIForPtrSize(ptrSize).HeaderSize (16B on 32-bit,
+// 24B on 64-bit), PtrBitmap bit 0 marks the Child pointer at offset 0, and additional
+// GC pointer slots are packed contiguously right after the header.
 type FrameLayout struct {
-	HeaderBytes int64 // Must match gc.CoroFrameHeaderSize (24B)
+	ABI         gc.CoroFrameABI
+	HeaderBytes int64 // Matches ABI.HeaderSize (16B on 32-bit, 24B on 64-bit)
 	Size        int64
 	Align       int64
 	PtrData     int64  // Prefix byte length containing GC pointers (includes Child ptr @0)
-	PtrBitmap   []byte // Exact GC pointer bitmap for precise root scanning
+	PtrBitmap   []byte // Exact GC pointer bitmap (1 bit per pointer-sized word; bit 0 = Child)
 	useCFrame   bool
 	Slots       []FrameSlot
 	Sites       []SuspendSite
 }
 
-// NewFrameLayout initializes a FrameLayout anchored to the shared gc coroutine ABI.
-func NewFrameLayout() *FrameLayout {
+// NewFrameLayout initializes a FrameLayout anchored to the target pointer size's
+// shared gc.CoroFrameABI, with PtrBitmap bit 0 set for the Child pointer at offset 0.
+func NewFrameLayout(ptrSize int64) *FrameLayout {
+	abi := gc.CoroFrameABIForPtrSize(ptrSize)
 	return &FrameLayout{
-		HeaderBytes: gc.CoroFrameHeaderSize,
-		Size:        gc.CoroFrameHeaderSize,
-		Align:       gc.CoroFrameAlign,
-		PtrData:     8, // Child pointer at offset 0
+		ABI:         abi,
+		HeaderBytes: abi.HeaderSize,
+		Size:        abi.HeaderSize,
+		Align:       abi.Align,
+		PtrData:     abi.PtrSize,
+		PtrBitmap:   []byte{0x01}, // Word 0 (offset 0) is Child unsafe.Pointer
 	}
+}
+
+// HasPtrAtWord reports whether wordIdx (offset = wordIdx * ABI.PtrSize) is marked
+// as a live GC pointer in PtrBitmap.
+func (fl *FrameLayout) HasPtrAtWord(wordIdx int) bool {
+	if wordIdx < 0 {
+		return false
+	}
+	byteIdx := wordIdx / 8
+	if byteIdx >= len(fl.PtrBitmap) {
+		return false
+	}
+	return fl.PtrBitmap[byteIdx]&(1<<(wordIdx%8)) != 0
 }
 
 func (fl *FrameLayout) UsesCFrame() bool  { return fl.useCFrame }

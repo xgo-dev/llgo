@@ -93,3 +93,82 @@ func TestSliceHashReuseAndDevirtInvalidationAcrossTestBinaries(t *testing.T) {
 		t.Fatalf("expected different SliceHash when whole-program HasCCallback flips (%x)", hashA)
 	}
 }
+
+// TestSliceHashInvalidatesWhenDevirtTargetBehaviorChanges verifies that keeping
+// the devirtualized target symbol name identical (`A.Read`) and keeping the
+// caller already `MaySuspend=true`, while changing `A.Read`'s own MaySuspend or
+// MaySafepoint (calling convention / GC safepoint facts), MUST produce a
+// different SliceHash so stale `.o` artifacts are never reused.
+func TestSliceHashInvalidatesWhenDevirtTargetBehaviorChanges(t *testing.T) {
+	const slotKey = "Read([]u8->int,error,)#0"
+	const monoSym = "(*example.com/a.A).Read"
+	const factorySym = "example.com/a.NewReader"
+	const factoryImpl = "(*example.com/a.FastA).Read"
+
+	pkgP := &goir.RawSummary{
+		PkgPath: "example.com/p",
+		Funcs: []goir.FuncSummary{
+			{
+				Sym:            "example.com/p.ReadAll",
+				DirectCalls:    []string{factorySym},
+				IfaceCallSlots: []string{slotKey},
+				LocalSuspend:   true,
+			},
+		},
+	}
+
+	var salt [32]byte
+	salt[0] = 0x99
+
+	// Case 1: Devirtualized target `A.Read` is non-suspending, pure leaf.
+	factsNonSusp := &ProgramFacts{
+		funcs: map[string]FuncFacts{
+			"example.com/p.ReadAll": {reachable: true, maySuspend: true, maySafepoint: true},
+			factorySym:              {reachable: true, maySafepoint: true},
+			monoSym:                 {reachable: true, maySuspend: false, maySafepoint: false, noNormalSafepoint: true},
+			factoryImpl:             {reachable: true, maySuspend: false, maySafepoint: false},
+		},
+		ifaceSlots: map[string]IfaceSlotFacts{
+			slotKey: {monoTarget: monoSym},
+		},
+		factoryMethods: map[string]string{
+			factorySym + "#" + slotKey: factoryImpl,
+		},
+	}
+
+	// Case 2: Exact same caller facts and exact same target symbol name `A.Read`,
+	// but `A.Read` now suspends and hits safepoints (requiring $coro calling convention!).
+	factsSusp := &ProgramFacts{
+		funcs: map[string]FuncFacts{
+			"example.com/p.ReadAll": {reachable: true, maySuspend: true, maySafepoint: true},
+			factorySym:              {reachable: true, maySafepoint: true},
+			monoSym:                 {reachable: true, maySuspend: true, maySafepoint: true},
+			factoryImpl:             {reachable: true, maySuspend: false, maySafepoint: false},
+		},
+		ifaceSlots:     factsNonSusp.ifaceSlots,
+		factoryMethods: factsNonSusp.factoryMethods,
+	}
+
+	// Case 3: Factory target `FastA.Read` flips MaySuspend while mono target stays unchanged.
+	factsFactorySusp := &ProgramFacts{
+		funcs: map[string]FuncFacts{
+			"example.com/p.ReadAll": {reachable: true, maySuspend: true, maySafepoint: true},
+			factorySym:              {reachable: true, maySafepoint: true},
+			monoSym:                 {reachable: true, maySuspend: false, maySafepoint: false, noNormalSafepoint: true},
+			factoryImpl:             {reachable: true, maySuspend: true, maySafepoint: true},
+		},
+		ifaceSlots:     factsNonSusp.ifaceSlots,
+		factoryMethods: factsNonSusp.factoryMethods,
+	}
+
+	h1 := factsNonSusp.ComputeSliceHash(pkgP, salt)
+	h2 := factsSusp.ComputeSliceHash(pkgP, salt)
+	h3 := factsFactorySusp.ComputeSliceHash(pkgP, salt)
+
+	if h1 == h2 {
+		t.Fatalf("SliceHash MUST change when devirtualized monomorphic target %s flips MaySuspend/MaySafepoint (%x)", monoSym, h1)
+	}
+	if h1 == h3 {
+		t.Fatalf("SliceHash MUST change when factory-devirtualized target %s flips MaySuspend/MaySafepoint (%x)", factoryImpl, h1)
+	}
+}
