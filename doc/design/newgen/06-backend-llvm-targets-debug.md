@@ -40,7 +40,7 @@ type Backend interface {
 
 ## 2. Dual LLVM Backend Adapters (Side-by-Side Evaluation)
 
-Because all Go semantics and GC lowering finish in pure Go prior to `lir`, the LLVM backend is purely mechanical translation + LLVM PassManager invocation. We retain **two interchangeable implementations** behind `backend.Backend` so Phase 2 can select the default using measured data rather than assumptions:
+Because all Go semantics and GC lowering finish in pure Go prior to `lir`, the LLVM backend is purely mechanical translation + LLVM PassManager invocation (including dynamic `lir.OpLLVMIntrinsic` resolution via `llvm::Intrinsic::lookupIntrinsicID` and IIT `immarg` validation, plus OS `TLSModel` emission for `//llgointernal:tls`). We retain **two interchangeable implementations** behind `backend.Backend` so Phase 2 can select the default using measured data rather than assumptions:
 
 | Dimension | Adapter A: Pure-Go LLVM Bindings (`xgo-dev/llvm` / C-API) | Adapter B: Thin C++ Shim (~3k LOC + Binary Wire) |
 |---|---|---|
@@ -66,8 +66,8 @@ Because all Go semantics and GC lowering finish in pure Go prior to `lir`, the L
 - **Windows (`amd64`, `arm64`, `386`)**: Uses `lld-link` with COFF COMDAT deduplication, `/OPT:REF,ICF`, and automatic **`@response.rsp` response files** to avoid Windows's 32 KiB `CreateProcess` command-line length limit on large package graphs.
 - **Static Archive Unwind-Fence Analysis**: Runs pure-Go `ar`/Mach-O/ELF inspection (Proposal `05`) only when external `.a`/`.o` archives appear in link inputs (0 ms/0 B on pure-Go builds).
 
-### 4.2 C+Go Joint ThinLTO (`-lto=thin|full`) & Guarded WPD
-- Compiles Go CGUs and companion CGo/C `.c` files to LLVM bitcode with **aligned target-cpu / target-features** so LLVM's in-process `llvm::lto::LTO` (or `ld64`/`ld.lld` ThinLTO) inlines C functions directly into hot Go loops (~1.7 ns/call, matching `clang -O2`).
+### 4.2 C/C++/Go Joint ThinLTO (`-lto=thin|full`) & Guarded WPD
+- Compiles Go CGUs and companion CGo/C/C++ (`.c`/`.cc`/`.cpp`/`.mm`) files to LLVM bitcode with **aligned target-cpu / target-features** so LLVM's in-process `llvm::lto::LTO` (or `ld64`/`ld.lld` ThinLTO) inlines C/C++ functions directly into hot Go loops (~1.7 ns/call, matching `clang -O2`).
 - Supports `-lto=thin` (default when `-lto` is passed, with persistent `-Wl,-cache_path_lto` / `--thinlto-cache-dir` / `llvm::localCache` disk caching) and `-lto=full` (with optional `-lto-pass-plugin <so>`).
 - **Guarded Whole-Program Devirtualization (WPD)**: Rewrites indirect interface calls carrying closed-world 1-target (monomorphic) or 2-target (bimorphic) hints into a 1-instruction guarded direct call (`if fnPtr == @target { call @target } else { indirect }`, weighted 2000:1 / 2000:1000) — unlocking cross-package inlining while remaining 100% sound under dynamic `reflect` itabs.
 
@@ -80,7 +80,7 @@ Because all Go semantics and GC lowering finish in pure Go prior to `lir`, the L
 
 ## 5. Cross-Platform Targets: Wasm & Embedded MCU
 
-All cross-targets share the **exact same Go-first `internal/runtime/overlay` + swappable `internal/runtime/gc`** — zero duplicate `wasm_*.c` runtime trees.
+All cross-targets share the **exact same Go-first `internal/runtime/overlay` + swappable `internal/runtime/gc`** — zero per-platform duplicate C runtime trees.
 
 ### 5.1 WebAssembly — Four Orthogonal Zero-Asyncify Profiles & `wasmpack`
 Powered by Stage 5 `stackless` coroutines (eliminating Binaryen Asyncify completely) and `gc=linear`:

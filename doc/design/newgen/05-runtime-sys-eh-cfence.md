@@ -16,7 +16,7 @@ LLGo NewGen overlays **strictly three standard-library packages** — zero sourc
 
 All remaining stdlib packages (`net/http`, `os`, `syscall`, `sync`, `reflect`, `encoding/json`, `crypto/*`, `time`, `testing/synctest`, `simd/archsimd`, `unique`, `weak`) compile **unmodified directly from GOROOT**.
 
-Only `internal/runtime/*` and stdlib overlay/patch packages (`ScopeRuntime` / `ScopeStdPatch`) are permitted to use `//llgointernal:*` directives and `llgointernal.*` builtins (see Proposal `01`, Section 4); ordinary user packages (`ScopeUser`) are strictly restricted to the disjoint public `//llgo:*` / `llgo.*` surface.
+Only `internal/runtime/*` and stdlib overlay/patch packages (`ScopeRuntime` / `ScopeStdPatch`) are permitted to use `//llgointernal:*` directives (such as `//llgointernal:tls` for OS thread-local slots and `//llgointernal:gls` for goroutine-local slots on `runtime.g`) and `llgointernal.*` builtins (see Proposal `01`, Section 4); ordinary user packages (`ScopeUser`) are strictly restricted to the disjoint public `//llgo:*` / `llgo.*` surface.
 
 ### 1.2 Go 1.24+ Version-Tag Strategy & Automated Contract Audit
 - Floor is **Go 1.24+**, eliminating legacy pre-SwissMap `hmap`/`bmap`, pre-1.23 `abi.ITab`/`HostLayout`/`timer`, and `runtime/internal/atomic` compatibility layers (~650 LOC removed).

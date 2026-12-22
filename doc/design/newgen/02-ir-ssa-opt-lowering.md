@@ -131,6 +131,7 @@ import (
 
 	"github.com/xgo-dev/llgo/directive"
 	"github.com/xgo-dev/llgo/internal/ssa"
+	"github.com/xgo-dev/llgo/types"
 )
 
 type TypeID uint32
@@ -243,9 +244,9 @@ const (
 	// Go defer, panic & recover (lowered in Stage 6.3)
 	OpDeferPush; OpDeferRun; OpPanic; OpRecover
 
-	// Calls, C interop, atomics, SIMD & intrinsics
-	OpCall; OpCallIndirect; OpForeignCall
-	OpAtomic; OpSIMD; OpIntrinsic; OpKeepAlive
+	// Calls, C/C++/Python interop, atomics, SIMD & intrinsics
+	OpCall; OpCallIndirect; OpForeignCall; OpPyCall
+	OpAtomic; OpSIMD; OpIntrinsic; OpLLVMIntrinsic; OpKeepAlive
 
 	// Stage 5 stackless-only ops (emitted ONLY by internal/coro, lowered in Stage 6.1)
 	OpCoroAllocFrame; OpCoroSuspend
@@ -369,6 +370,15 @@ type PkgPolicy struct {
 func (p PkgPolicy) SuppressLoopPreempt() bool // runtime, internal/runtime/maps, internal/runtime/atomic
 func (p PkgPolicy) SkipCrossPkgInline() bool  // runtime
 func (p PkgPolicy) SeedAllFuncsInReach() bool // runtime
+
+type Global struct {
+	Sym     string
+	TypeID  TypeID
+	Storage types.StorageClass // StorageDefault | StorageTLS (//llgointernal:tls) | StorageGLS (//llgointernal:gls)
+	Const   bool
+	Align   int32
+	Data    []byte
+}
 
 // Package is the frozen Stage 2 output (read-only during Stages 3-6).
 type Package struct {
@@ -495,8 +505,8 @@ Consumes frozen `*goir.Package` + frozen `*ipa.ProgramFacts` (package-parallel) 
 ## 6. Stage 6: Monotonic Lowering (`internal/lower`) → Layer 2 `internal/lir`
 
 ### 6.1 Ordered Lowering Sub-Steps
-- **6.1 Go Data, RTTI & Container Lowering**: Target- & Go-version-accurate RTTI (Go 1.24–1.27+), **compiler-synthesized per-struct `Eq`/`Hash`** (`rtti_eqhash`), **type-specialized SwissMap fast paths** (`fast32`/`fast64`/`faststr`/`fastptr` + `<=128B` direct access), `slice`/`string`/`iface`/`closure` (`swiftself`), `chan`/`select`, uniform `atomic` ops, and `nosuspend` guard sinking.
-- **6.2 C Interop Lowering**: Physical `cabi` classification (`aapcs64`, `sysv_x64`, `win64`, `abi32`) into `sret`/`byval`/register-split signatures; per-site epoch-token `CFence` split for blocking `ForeignCall`s (excluding `IsNoCFenceC`, `IsAllowlistedNonBlockingC`, `#cgo nocallback`); C→Go `$ccb` boundary wrappers.
+- **6.1 Go Data, RTTI, GLS & Interop Lowering**: Target- & Go-version-accurate RTTI (Go 1.24–1.27+), **compiler-synthesized per-struct `Eq`/`Hash`** (`rtti_eqhash`), **type-specialized SwissMap fast paths** (`fast32`/`fast64`/`faststr`/`fastptr` + `<=128B` direct access), `slice`/`string`/`iface`/`closure` (`swiftself`), `chan`/`select`, `//llgointernal:gls` per-goroutine slot lowering, `py.*` CPython C-API bridges, uniform `atomic` ops, and `nosuspend` guard sinking.
+- **6.2 C & C++ Interop Lowering**: Physical `cabi` classification (`aapcs64`, `sysv_x64`, `win64`, `abi32`) into `sret`/`byval`/register-split signatures; `//llgointernal:tls` lowering to `lir.Global.TLSModel`; per-site epoch-token `CFence` split for blocking `ForeignCall`s (excluding `IsNoCFenceC`, `IsAllowlistedNonBlockingC`, `#cgo nocallback`); C/C++→Go `$ccb` boundary wrappers.
 - **6.3 Defer & Exception Lowering**: Open-Coded Defer bitmasks + acyclic DWARF `invoke`/`landingpad` (or SJLJ / Windows SEH on non-DWARF targets).
 - **6.4 `GCModeCaps`-Driven Precise GC Lowering (Single Pass)**:
   - Consults active `GCModeCaps` (skips shadow roots and/or write barriers for `bdwgc`, `nogc`, `arena`).
@@ -506,7 +516,7 @@ Consumes frozen `*goir.Package` + frozen `*ipa.ProgramFacts` (package-parallel) 
 
 ### 6.2 Layer 2: `internal/lir` Concrete OO Definitions (Sole Backend Input)
 
-`internal/lir` contains **ZERO Go-semantic types or ops** and **ZERO coroutine/defer/analysis hacks**. All 40+ mixed fields from earlier prototypes collapse into a slim 10-field `FuncSpec` with clean OO methods:
+`internal/lir` contains **ZERO Go-semantic types or ops** and **ZERO coroutine/defer/analysis hacks**. Function metadata is carried by a slim 10-field `FuncSpec` with clean OO methods:
 
 ```go
 package lir
@@ -675,10 +685,11 @@ const (
 	OpPtrToInt; OpIntToPtr; OpBitCast; OpSelect
 	OpExtractValue; OpInsertValue
 
-	// Hardware atomics, fences & SIMD
+	// Hardware atomics, fences, SIMD & LLVM intrinsics
 	OpAtomicLoad; OpAtomicStore; OpAtomicRMW; OpAtomicCmpXchg; OpFence
-	OpSIMD        // Fixed-vector hardware op (sub-op in AuxInt)
-	OpHWIntrinsic // Portable hardware op (ctpop, ctlz, cttz, bswap, fshl, sqrt, fma, ...)
+	OpSIMD          // Fixed-vector hardware op (sub-op in AuxInt)
+	OpHWIntrinsic   // Portable hardware op (ctpop, ctlz, cttz, bswap, fshl, sqrt, fma, ...)
+	OpLLVMIntrinsic // Dynamic `llvm.<name>` intrinsic (AuxSym holds overload name; immargs validated in Stage 7)
 
 	// Calls, inline asm & DWARF EH
 	OpCall; OpCallIndirect; OpInlineAsm
@@ -753,17 +764,29 @@ type Reloc struct {
 	Kind   uint8 // 1=AbsPtr, 2=Rel32
 }
 
+type TLSModel uint8
+
+const (
+	TLSNone TLSModel = iota
+	TLSGeneralDynamic
+	TLSLocalExec
+	TLSInitialExec
+)
+
 type Global struct {
-	Sym     string
-	TypeID  TypeID
-	Linkage Linkage
-	Vis     Visibility
-	Const   bool
-	Align   int32
-	Section string
-	Data    []byte  // Raw static initializer bytes (nil => zeroinit)
-	Relocs  []Reloc // Static pointer/offset relocations inside Data
+	Sym      string
+	TypeID   TypeID
+	Linkage  Linkage
+	Vis      Visibility
+	TLSModel TLSModel // Non-zero for //llgointernal:tls globals
+	Const    bool
+	Align    int32
+	Section  string
+	Data     []byte  // Raw static initializer bytes (nil => zeroinit)
+	Relocs   []Reloc // Static pointer/offset relocations inside Data
 }
+
+func (g *Global) IsTLS() bool { return g.TLSModel != TLSNone }
 
 // CGU is a deterministic, cache-keyed Codegen Unit handed directly to Stage 7 backends.
 type CGU struct {
