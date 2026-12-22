@@ -416,6 +416,23 @@ static uint8_t s_chan_lock;
  * rate_idx=2 (5.5M) on most branches; the AP may not hear the auth frame
  * at that rate. Force 1 Mbps DSSS (WIFI_PHY_RATE_1M_L = 0x00) and see if
  * the auth response finally comes back. */
+/* keep-awake experiment: force every modem domain out of sleep gating
+ * across the auth window. The working IDF runs FORCE_ON=0, so if this
+ * changes the auth outcome the pm_sleep_lock stub is causal. */
+#define OSAL_REG32(addr) (*(volatile uint32_t *)(uintptr_t)(addr))
+
+extern int ets_printf(const char *, ...);
+
+int32_t llgo_wifi_keepawake(int32_t en) {
+    if (en) {
+        OSAL_REG32(0x20109C00u + 0x08u) |= 0x07FFDB60u; /* SYSCON FORCE_ON wifi/bb/fe/mac bits */
+        OSAL_REG32(0x2010F000u + 0x18u) |= 0x1u;        /* LPCON clk_wifipwr_en */
+        OSAL_REG32(0x2010F000u + 0x1Cu) |= 0x7u;        /* LPCON FORCE_ON */
+        ets_printf("[keepaw] modem force-on applied\n");
+    }
+    return 0;
+}
+
 int32_t llgo_wifi_set_mgmt_rate(int32_t rate) {
     return (int32_t)esp_wifi_config_80211_tx_rate(WIFI_IF_STA, (wifi_phy_rate_t)rate);
 }

@@ -80,6 +80,12 @@ func txdoneCounts() int32
 // completion counters.
 func TxDoneCounts() int { return int(txdoneCounts()) }
 
+//go:linkname keepAwake C.llgo_wifi_keepawake
+func keepAwake(en int32) int32
+
+// KeepAwake forces the modem domains out of sleep gating (experiment).
+func KeepAwake(en bool) { keepAwake(map[bool]int32{false: 0, true: 1}[en]) }
+
 // SetMgmtRate pins the station TX rate for management frames
 // (0 = WIFI_PHY_RATE_1M_L, 1 Mbps DSSS long preamble).
 func SetMgmtRate(rate int) error { return errOf(setMgmtRate(int32(rate))) }
