@@ -401,15 +401,21 @@ func osalEventPost(base uintptr, id int32, data uintptr, size uintptr, tickMs ui
 		println("[ev] clic 16=", hexU(uintptr(c0)), " 17=", hexU(uintptr(c1)), " 18=", hexU(uintptr(c2)),
 			"trapcount=", int(trapCount))
 		if id == 1 {
-			// MODEM clock gates at SCAN_DONE: MODEM_SYSCON 0x00-0x20 and
-			// MODEM_LPCON 0x18-0x20.
-			for i := uint32(0); i <= 0x20; i += 4 {
-				v := *(*uint32)(unsafe.Pointer(uintptr(0x20109C00) + uintptr(i)))
-				println("[modem] syscon", hexU(uintptr(i)), "=", hexU(uintptr(v)))
-			}
-			for _, off := range []uint32{0x18, 0x1c, 0x20} {
-				v := *(*uint32)(unsafe.Pointer(uintptr(0x2010F000) + uintptr(off)))
-				println("[modem] lpcon", hexU(uintptr(off)), "=", hexU(uintptr(v)))
+			// RF-window dump at SCAN_DONE, rfdump format (8 words/line) for
+			// diff against artifacts/s31-rf/idf-rfdump.txt.
+			for _, win := range []struct {
+				name string
+				base uint32
+			}{{"MAC base=20104000", 0x20104000}, {"BB base=20107000", 0x20107000}, {"FE base=20100000", 0x20100000}} {
+				println(win.name)
+				for off := uint32(0); off < 0x100; off += 32 {
+					line := win.name[:3] + " " + hexU(uintptr(win.base+off)) + ":"
+					for k := uint32(0); k < 32; k += 4 {
+						v := *(*uint32)(unsafe.Pointer(uintptr(win.base + off + k)))
+						line += " " + hexU(uintptr(v))
+					}
+					println(line)
+				}
 			}
 		}
 		if id == 5 {

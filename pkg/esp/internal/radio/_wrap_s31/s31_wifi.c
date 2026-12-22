@@ -297,6 +297,13 @@ int32_t espradio_s31_wifi_init(void) {
 
     esp_err_t rc = esp_wifi_init_internal(&cfg);
     printf("s31-wifi: esp_wifi_init_internal rc=%d\n", (int)rc);
+    /* MAC window 0x40a8/0x40ac probe: both read 0 right after init and are
+     * written by the blob itself during start/scan (board-verified), so
+     * they are state-machine outputs, not a config we can pin. */
+    {
+        volatile uint32_t *rxacc = (volatile uint32_t *)0x201040a8u;
+        printf("s31-wifi: rxacc post-init a8=%08x ac=%08x\n", rxacc[0], rxacc[1]);
+    }
     if (rc != ESP_OK) {
         printf("s31-wifi: esp_wifi_init_internal failed=%d\n", (int)rc);
         return (int32_t)rc;

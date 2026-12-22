@@ -1616,6 +1616,8 @@ extern void set_bb_wdg(bool busy_chk, bool srch_chk, uint16_t max_busy,
                        uint16_t max_srch, bool rst_en, bool int_en, bool clr);
 
 void llgo_osal_phy_enable(void) {
+    extern int ets_printf(const char *, ...);
+    ets_printf("[phyen] enter\n");
     /* RF-window watchdog policy: the blob's ROM enable path re-arms the
      * HP watchdog mid-enable (observed: the old cold-boot wedge reset the
      * core before any diagnostic could land). Save the three WDT_EN bits,
@@ -1841,10 +1843,16 @@ void llgo_osal_phy_enable(void) {
      * hears zero APs (board-proven). phy_param_track_tot above tracks the
      * BLE side only for the BT session; the wifi front end needs its own
      * tracker as well. */
-    extern void phy_wifi_enable_set(uint8_t enable);
-    phy_wifi_enable_set(1);
-    phy_param_track_tot(true, true);
-    set_bb_wdg(true, false, 0x18, 0xaa, false, false, false);
+    {
+        extern void phy_wifi_enable_set(uint8_t enable);
+        extern int ets_printf(const char *, ...);
+        phy_wifi_enable_set(1);
+        ets_printf("[phyen] wifi_enable_set done\n");
+        phy_param_track_tot(true, true);
+        ets_printf("[phyen] wifi track done\n");
+        set_bb_wdg(true, false, 0x18, 0xaa, false, false, false);
+        ets_printf("[phyen] wdg done\n");
+    }
     /* BB watchdog: IDF arms it (busy_chk 0x18/0xaa) to catch RX/TX panics
      * under coex, and its radio never sits idle enough to fill the counter.
      * The baremetal radio idles hard, the decay-to-wedge shape (radio alive
@@ -1965,6 +1973,8 @@ void llgo_osal_wifi_clock_enable(void) {
 /* wifi_reset_mac, same reference: pulse MODEM_SYSCON.modem_rst_conf
  * .rst_wifimac (bit 9, reg +0x10). */
 void llgo_osal_wifi_reset_mac_impl(void) {
+    extern int ets_printf(const char *, ...);
+    ets_printf("[macrst] reset_wifi_mac pulse\n");
     OSAL_REG32(OSAL_MODEMSYS_BASE + 0x10u) |= (1u << 9);
     for (volatile int i = 0; i < 100; i++) {
     }
