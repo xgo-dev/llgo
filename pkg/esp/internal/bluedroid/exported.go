@@ -462,13 +462,34 @@ func osalEventPost(base uintptr, id int32, data uintptr, size uintptr, tickMs ui
 			// df000000). 0x40a8 is the rx-accumulate config the response
 			// path reads - force the IDF auth-window values here and see
 			// whether the auth response finally lands.
+			// FE and BB windows across the auth attempt: TX-enable /
+			// power-amp chain state lives in FE (0x20100000), modem
+			// config in BB (0x20107000). 8 words per line, rfdump format.
+			for _, win := range []struct {
+				name string
+				base uint32
+			}{{"FE", 0x20100000}, {"BB", 0x20107000}} {
+				for off := uint32(0); off < 0x60; off += 32 {
+					line := win.name + hexU(uintptr(off)) + ":"
+					for k := uint32(0); k < 32; k += 4 {
+						v := *(*uint32)(unsafe.Pointer(uintptr(win.base + off + k)))
+						line += " " + hexU(uintptr(v))
+					}
+					println("[w43] ", line)
+				}
+			}
 			if id == 43 {
 				s43Count++
-				if s43Count == 2 {
-					*(*uint32)(unsafe.Pointer(uintptr(0x201040a8))) = 0x0240ffff
-					*(*uint32)(unsafe.Pointer(uintptr(0x201040ac))) = 0xdf000000
-					println("[rxacc] auth-window pin 40a8=0240ffff 40ac=df000000")
-				}
+				// BB words that differ from the IDF working dump: 0x704c
+				// reads 01efefef (three 0xef bytes = never-initialized
+				// filler) where IDF has 01000000, and 0x7000 carries extra
+				// bits (0x47 vs 0x00 in byte 2). Both writes are safe
+				// config words; force IDF values before the auth frame.
+				*(*uint32)(unsafe.Pointer(uintptr(0x2010704c))) = 0x01000000
+				v := *(*uint32)(unsafe.Pointer(uintptr(0x20107000)))
+				*(*uint32)(unsafe.Pointer(uintptr(0x20107000))) = v &^ 0x00470000
+				println("[bbpin] 704c=01000000 7000&=~0x470000 ->",
+					hexU(uintptr(*(*uint32)(unsafe.Pointer(uintptr(0x20107000))))))
 			}
 		}
 		if id == 2 {
