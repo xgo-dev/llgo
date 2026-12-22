@@ -70,6 +70,24 @@ func rxpolNow() int32
 // RxPolNow takes one RX-policy register sample (records on change).
 func RxPolNow() { rxpolNow() }
 
+//go:linkname indicateGates C.llgo_wifi_indicate_gates
+func indicateGates() int32
+
+// IndicateGates reads tbl[116]/tbl[119] and the computed frame length.
+func IndicateGates() int32 { return indicateGates() }
+
+//go:linkname indicateLen C.llgo_wifi_indicate_len
+func indicateLen() int32
+
+// IndicateLen samples the current rx descriptor length (tbl[116]).
+func IndicateLen() int32 { return indicateLen() }
+
+//go:linkname rxqState C.llgo_wifi_rxq_state
+func rxqState() int32
+
+// RxqState packs {rx-list head (low 21b), live sig17 counter (high 8b)}.
+func RxqState() int32 { return rxqState() }
+
 //go:linkname timerFunc C.llgo_wifi_timer_func
 func timerFunc() int32
 

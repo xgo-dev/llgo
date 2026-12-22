@@ -912,6 +912,75 @@ int32_t llgo_wifi_config_func(void) {
  * pp_wdev_funcs[89] with the item param - and 13 sig7 items were
  * consumed, exactly the number of RX ebs the scan allocated. A NULL
  * g_timer_func drops every one of them unprocessed. */
+/* wDev_IndicateFrame success path: len = tbl[116](wDevCtrl->4)
+ * (wdev_csi_len_align); len==0 skips the whole frame-copy delivery.
+ * tbl[119](eb) is the final handoff. Probe both live. */
+int32_t llgo_wifi_indicate_gates(void) {
+    uint32_t tbl = *(volatile uint32_t *)(uintptr_t)0x2f07ff48u;
+    if (tbl < 0x2f000000u || tbl >= 0x2f080000u) return -1;
+    uint32_t f116 = *(volatile uint32_t *)(uintptr_t)(tbl + 464u);
+    uint32_t f119 = *(volatile uint32_t *)(uintptr_t)(tbl + 476u);
+    uint32_t wc = *(volatile uint32_t *)(uintptr_t)0x2f07ff40u;
+    if (wc < 0x2f000000u || wc >= 0x2f080000u) return -2;
+    uint32_t arg = *(volatile uint32_t *)(uintptr_t)(wc + 4u);
+    uint32_t f111 = *(volatile uint32_t *)(uintptr_t)(tbl + 444u);
+    int32_t (*fn116)(uint32_t) = (int32_t (*)(uint32_t))(uintptr_t)f116;
+    uint32_t len = (uint32_t)fn116(arg);
+    ets_printf("[gate] tbl116=%08x tbl119=%08x tbl111=%08x wc4=%08x len=%u\n",
+               (unsigned)f116, (unsigned)f119, (unsigned)f111,
+               (unsigned)arg, (unsigned)len);
+    /* live rx-list + pp_post pending-counter state: the ROM enqueues rx
+     * ebs into pTxRx+916/+920 and knocks with pp_post(17, 0); if the
+     * live pp_sig_cnt_ptr[17] is stuck nonzero, every later knock merges
+     * out and the list grows unbounded - the ty2 leak verbatim */
+    uint32_t ptx = *(volatile uint32_t *)(uintptr_t)0x2f07ff58u;
+    uint32_t pscp = *(volatile uint32_t *)(uintptr_t)0x2f07ff34u;
+    if (ptx >= 0x2f000000u && ptx < 0x2f080000u) {
+        uint32_t head = *(volatile uint32_t *)(uintptr_t)(ptx + 916u);
+        uint32_t tail = *(volatile uint32_t *)(uintptr_t)(ptx + 920u);
+        uint32_t c17 = 0, c6 = 0, c7 = 0;
+        if (pscp >= 0x2f000000u && pscp < 0x2f080000u) {
+            volatile uint8_t *cc = (volatile uint8_t *)(uintptr_t)pscp;
+            c6 = cc[6]; c7 = cc[7]; c17 = cc[17];
+        }
+        ets_printf("[rxq] head=%08x tail=%08x sig6=%u sig7=%u sig17=%u\n",
+                   (unsigned)head, (unsigned)tail,
+                   (unsigned)c6, (unsigned)c7, (unsigned)c17);
+    }
+    return (int32_t)len;
+}
+/* lmacRxDone (tbl[119]) calls tbl[111] (= ppSelectNextQueue) before its
+ * tail pp_post(17, 0); sig17 = zero in every consumption histogram, so
+ * either lmacRxDone never runs or tbl[111] derails it. Report both. */
+int32_t llgo_wifi_lmac_rxdone_gates(void) {
+    uint32_t tbl = *(volatile uint32_t *)(uintptr_t)0x2f07ff48u;
+    uint32_t f111 = *(volatile uint32_t *)(uintptr_t)(tbl + 444u);
+    uint32_t f119 = *(volatile uint32_t *)(uintptr_t)(tbl + 476u);
+    ets_printf("[rxd] tbl111=%08x tbl119=%08x\n", (unsigned)f111, (unsigned)f119);
+    return (int32_t)f111;
+}
+/* {rx-list head, live pp_sig_cnt[17], ty2 alloc count} packed for the
+ * ladder's fail path - printed BEFORE the flood so it survives UART */
+int32_t llgo_wifi_rxq_state(void) {
+    uint32_t ptx = *(volatile uint32_t *)(uintptr_t)0x2f07ff58u;
+    uint32_t pscp = *(volatile uint32_t *)(uintptr_t)0x2f07ff34u;
+    uint32_t head = 0, c17 = 0;
+    if (ptx >= 0x2f000000u && ptx < 0x2f080000u) {
+        head = *(volatile uint32_t *)(uintptr_t)(ptx + 916u);
+    }
+    if (pscp >= 0x2f000000u && pscp < 0x2f080000u) {
+        c17 = *(volatile uint8_t *)(uintptr_t)(pscp + 17u);
+    }
+    return (int32_t)((head & 0x1FFFFF) | ((c17 & 0xff) << 21));
+}
+int32_t llgo_wifi_indicate_len(void) {
+    uint32_t tbl = *(volatile uint32_t *)(uintptr_t)0x2f07ff48u;
+    uint32_t f116 = *(volatile uint32_t *)(uintptr_t)(tbl + 464u);
+    uint32_t wc = *(volatile uint32_t *)(uintptr_t)0x2f07ff40u;
+    uint32_t arg = *(volatile uint32_t *)(uintptr_t)(wc + 4u);
+    int32_t (*fn116)(uint32_t) = (int32_t (*)(uint32_t))(uintptr_t)f116;
+    return (int32_t)fn116(arg);
+}
 int32_t llgo_wifi_timer_func(void) {
     return (int32_t)*(volatile uint32_t *)(uintptr_t)0x2f07feb8u;
 }
