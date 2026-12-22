@@ -360,6 +360,32 @@ func osalEventGroupWaitBits(h, bitsToWait uintptr, clearOnExit, waitForAllBits i
 //export llgo_osal_timer_arm
 func osalTimerArm(h uintptr, ms uint32, repeat int32) { timerArm(h, ms, repeat != 0) }
 
+//export llgo_osal_timer_rearm
+func osalTimerRearm(h uintptr) int32 {
+	timerMu.Lock()
+	t := timers[h]
+	if t == nil {
+		timerMu.Unlock()
+		return -1
+	}
+	if t.period <= 0 {
+		timerMu.Unlock()
+		return -2
+	}
+	armed := t.armed
+	period := t.period
+	repeat := t.repeat
+	timerMu.Unlock()
+	if armed {
+		return 1
+	}
+	// The scan dwell re-arms the shared sys timer per channel and the
+	// scan teardown disarms it without restoring the tick - re-arm with
+	// the last recorded period so the pp task keeps servicing the TXQs.
+	timerArm(h, uint32(period.Milliseconds()), repeat)
+	return 0
+}
+
 //export llgo_osal_timer_arm_us
 func osalTimerArmUs(h uintptr, us uint32, repeat int32) { timerArmUs(h, us, repeat != 0) }
 

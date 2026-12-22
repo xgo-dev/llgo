@@ -767,6 +767,81 @@ static void s31_prom_cb(void *buf, wifi_promiscuous_pkt_type_t type) {
  * restore the slot around the tap window. */
 static uint32_t s_prom_saved_cb;
 
+/* Manual pp-timer kick: after scan_done the blob's periodic sys-timer
+ * stays cancelled (sig7 count freezes at the scan's per-channel tick
+ * count), so the pp task never services the TX queues and parked
+ * frames never retry. Re-post sig7 with the registered timer-info
+ * pointer every ladder poll to keep the txq service running. */
+volatile uint32_t llgo_kick_calls;
+volatile uint32_t llgo_kick_badinfo;
+int32_t llgo_wifi_kick_timer(void) {
+    uint32_t tbl = *(volatile uint32_t *)(uintptr_t)0x2f07ff48u;
+    uint32_t post = *(volatile uint32_t *)(uintptr_t)(tbl + 4u);
+    uint32_t infop = *(volatile uint32_t *)(uintptr_t)0x2f07fc7cu;
+    llgo_kick_calls++;
+    void *info = (void *)(uintptr_t)infop;
+    if (post < 0x2f000000u || post >= 0x2f080000u) return -1;
+    if (infop < 0x2f000000u || infop >= 0x2f080000u) {
+        llgo_kick_badinfo++;
+        info = (void *)0;
+    }
+    /* Bypass the pp task entirely: posting (7, info) merges out almost
+     * always (the blind PpSigClear can drop the pending counter under
+     * an in-flight item, wrapping it to 255 = merge-forever). The timer
+     * processing is what services the TX queues - call it directly. */
+    /* sig8 (not sig7) is the TXQ-service signal: the ppTask dispatch
+     * calls tbl[89] = pp_timer_do_process with the item param - the
+     * parked-frame retry lives in there. Call it directly. */
+    uint32_t svc = *(volatile uint32_t *)(uintptr_t)(tbl + 356u);
+    if (svc < 0x2f000000u || svc >= 0x2f080000u) return -2;
+    return ((int32_t (*)(void *))(uintptr_t)svc)(info);
+}
+int32_t llgo_wifi_kick_stats(void) {
+    return (int32_t)((llgo_kick_calls & 0xffffu) |
+                     ((llgo_kick_badinfo & 0xffffu) << 16));
+}
+
+/* Re-arm the pp sys timer after a scan: the scan dwell re-arms the
+ * shared OSAL timer per channel and scan_done disarms it without
+ * restoring the tick - the pp task then never services the TX queues
+ * and parked frames stay parked forever. */
+int32_t llgo_wifi_rearm_timer(void) {
+    extern int32_t llgo_osal_timer_rearm(uintptr_t h);
+    uint32_t h = *(volatile uint32_t *)(uintptr_t)0x2f07fc7cu;
+    if (h < 0x2f000000u || h >= 0x2f080000u) return -3;
+    return llgo_osal_timer_rearm((uintptr_t)h);
+}
+
+/* Replace the NAN slot-check callback: the auth frame carries the
+ * P[16] 0x80000 marker so wDev_isNANPktInValidSlot consults this cb,
+ * and a NULL cb reads as "valid slot" (the parked path). Our own
+ * callback returns 0 = "not a NAN packet in a valid slot", which
+ * sends every frame down the direct-tx path with its tail kick.
+ * The cb pointer lives in .bss (RAM-writable); the code itself is
+ * flash-mapped and cannot be patched in place. */
+static int32_t llgo_nan_slot_cb(uint32_t a, uint32_t b) {
+    (void)a; (void)b;
+    return 0;
+}
+int32_t llgo_wifi_nanpatch(void) {
+    volatile uint32_t *cb = (volatile uint32_t *)(uintptr_t)0x2f0276b4u;
+    uint32_t old = *cb;
+    *cb = (uint32_t)(uintptr_t)llgo_nan_slot_cb;
+    return (int32_t)old;
+}
+
+/* Null the NAN slot-check callback: the auth frame carries the
+ * P[16] marker that makes wDev_isNANPktInValidSlot consult this cb,
+ * and its misfire routes the frame into the parked sw-txq path where
+ * it never transmits. STA mode has no NAN traffic - clearing the cb
+ * sends every frame down the direct-tx path with its tail kick. */
+int32_t llgo_wifi_nan_cb_kill(void) {
+    volatile uint32_t *cb = (volatile uint32_t *)(uintptr_t)0x2f0276b4u;
+    int32_t old = (int32_t)*cb;
+    *cb = 0u;
+    return old;
+}
+
 /* Board restart: the rx-config activation is a per-boot lottery
  * (~50%); a deaf boot reboots itself and draws again. */
 int32_t llgo_wifi_reboot(void) {

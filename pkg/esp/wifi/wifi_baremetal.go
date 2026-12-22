@@ -165,6 +165,36 @@ func post5() int32
 // Post5 reports {pp_post(5) count, total pp_post count}.
 func Post5() int32 { return post5() }
 
+//go:linkname kickTimer C.llgo_wifi_kick_timer
+func kickTimer() int32
+
+// KickTimer re-posts the pp timer tick (sig7) manually.
+func KickTimer() { kickTimer() }
+
+//go:linkname kickStats C.llgo_wifi_kick_stats
+func kickStats() int32
+
+// KickStats reports {kick calls, bad-info kicks}.
+func KickStats() int32 { return kickStats() }
+
+//go:linkname rearmTimer C.llgo_wifi_rearm_timer
+func rearmTimer() int32
+
+// RearmTimer restarts the pp sys timer after a scan disarmed it.
+func RearmTimer() bool { return rearmTimer() == 0 }
+
+//go:linkname nanCbKill C.llgo_wifi_nan_cb_kill
+func nanCbKill() int32
+
+// NanCbKill nulls the NAN slot-check callback (STA mode: no NAN).
+func NanCbKill() int32 { return nanCbKill() }
+
+//go:linkname nanPatch C.llgo_wifi_nanpatch
+func nanPatch() int32
+
+// NanPatch forces wDev_isNANPktInValidSlot to return false.
+func NanPatch() int32 { return nanPatch() }
+
 //go:linkname timerFunc C.llgo_wifi_timer_func
 func timerFunc() int32
 
