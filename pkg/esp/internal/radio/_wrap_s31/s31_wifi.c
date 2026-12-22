@@ -1039,9 +1039,31 @@ static void shim_rxdone(uint32_t eb) {
     llgo_rx_rxdone_calls++;
     ((void (*)(uint32_t))(uintptr_t)s_orig_tbl119)(eb);
 }
+volatile uint32_t llgo_post_hist[40];
+volatile uint32_t llgo_post_total;
 static int32_t shim_post(int32_t sig, void *param) {
     if (sig == 17) llgo_rx_post17_calls++;
+    if (sig >= 0 && sig < 40) {
+        llgo_post_hist[sig]++;
+    }
+    llgo_post_total++;
     return ((int32_t (*)(int32_t, void *))(uintptr_t)s_orig_tbl1)(sig, param);
+}
+
+/* Packed post-count report: {sig5, sig6, sig8, sig13} in nibble pairs
+ * (low half = sig5+sig13, high = sig6+sig8), full 40-entry histogram
+ * printed via the [posth] line. */
+void llgo_post_hist_dump(void) {
+    ets_printf("[posth] ");
+    for (int i = 0; i < 40; i++) {
+        if (llgo_post_hist[i]) {
+            ets_printf("%d=%u ", i, (unsigned)llgo_post_hist[i]);
+        }
+    }
+    ets_printf("tot=%u\n", (unsigned)llgo_post_total);
+}
+int32_t llgo_wifi_post5(void) {
+    return (int32_t)((llgo_post_hist[5] & 0xffffu) | ((llgo_post_total & 0xffffu) << 16));
 }
 static int32_t shim_discard(uint32_t desc, int32_t type) {
     llgo_rx_discard_calls++;

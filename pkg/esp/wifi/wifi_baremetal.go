@@ -153,6 +153,18 @@ func wifiReboot() int32
 // Reboot restarts the MCU (the rx activation is a per-boot lottery).
 func Reboot() { wifiReboot() }
 
+//go:linkname postHistDump C.llgo_post_hist_dump
+func postHistDump()
+
+// PostHistDump prints the pp_post per-signal post histogram.
+func PostHistDump() { postHistDump() }
+
+//go:linkname post5 C.llgo_wifi_post5
+func post5() int32
+
+// Post5 reports {pp_post(5) count, total pp_post count}.
+func Post5() int32 { return post5() }
+
 //go:linkname timerFunc C.llgo_wifi_timer_func
 func timerFunc() int32
 
