@@ -5,8 +5,10 @@ package goir
 
 import (
 	"crypto/sha256"
+	"fmt"
 	"go/token"
 	"maps"
+	"math"
 	"slices"
 	"sync/atomic"
 
@@ -383,6 +385,7 @@ type funcData struct {
 	values         []valueData
 	args           []ssa.ValueID // Flat operand arena shared across all Values
 	pkg            *Package
+	committed      bool // Stored on shared record so copying FuncBuilder (alias := *fb) cannot bypass commit sealing
 }
 
 // Func is an immutable, read-only value handle to one Go-semantic SSA function
@@ -449,21 +452,32 @@ type CloneVariantOpts struct {
 
 // FuncBuilder is a single-owner mutable function builder used during Stage 2
 // construction or Stage 4/5 transformation passes prior to committing into a
-// mutable Package via AddFunc or ReplaceFunc. Once committed, any further write
-// through the FuncBuilder panics so registered IR remains strictly immutable.
+// mutable Package via AddFunc or ReplaceFunc. Commit state lives inside the
+// shared funcData record so even copying the struct (alias := *fb) cannot
+// mutate or re-commit a function after AddFunc or ReplaceFunc seals it.
 type FuncBuilder struct {
-	rec       *funcData
-	committed bool
+	rec *funcData
 }
 
 func (fb *FuncBuilder) requireOpen() {
 	if fb == nil || fb.rec == nil {
 		panic("goir: nil FuncBuilder")
 	}
-	if fb.committed {
+	if fb.rec.committed {
 		panic("goir: FuncBuilder already committed to Package")
 	}
 	fb.rec.pkg.requireMutable()
+}
+
+func (fb *FuncBuilder) validValueID(id ssa.ValueID) bool {
+	return id != ssa.NoValue && uint64(id) < uint64(len(fb.rec.values))
+}
+
+func (fb *FuncBuilder) ensureValueZero() {
+	if len(fb.rec.values) == 0 {
+		// Reserve ValueID 0 as ssa.NoValue / OpInvalid.
+		fb.rec.values = append(fb.rec.values, valueData{id: ssa.NoValue, op: OpInvalid})
+	}
 }
 
 func (fb *FuncBuilder) Sym() string            { return fb.rec.sym }
@@ -502,6 +516,16 @@ func (fb *FuncBuilder) SetTargetFeatures(features string) {
 	fb.rec.targetFeatures = features
 }
 
+// ResetCFG clears all blocks, values, and operand arenas on an open builder so
+// a transformation pass can reconstruct a function's CFG from scratch (for
+// example, rewriting callers after a callee's signature changes).
+func (fb *FuncBuilder) ResetCFG() {
+	fb.requireOpen()
+	fb.rec.blocks = nil
+	fb.rec.values = nil
+	fb.rec.args = nil
+}
+
 // AddBlock appends a new basic block to fb and returns its BlockID.
 func (fb *FuncBuilder) AddBlock() ssa.BlockID {
 	fb.requireOpen()
@@ -510,7 +534,79 @@ func (fb *FuncBuilder) AddBlock() ssa.BlockID {
 	return id
 }
 
+// SetBlockTerm sets block blk's terminator and successor edges, maintaining
+// predecessor/successor lists for intra-stage SSA analyses via View().
+func (fb *FuncBuilder) SetBlockTerm(blk ssa.BlockID, term TermKind, targets ...ssa.BlockID) {
+	fb.requireOpen()
+	if uint64(blk) >= uint64(len(fb.rec.blocks)) {
+		panic("goir: FuncBuilder.SetBlockTerm BlockID out of range")
+	}
+	for _, tgt := range targets {
+		if uint64(tgt) >= uint64(len(fb.rec.blocks)) {
+			panic("goir: FuncBuilder.SetBlockTerm target BlockID out of range")
+		}
+	}
+	// Detach previous outgoing edges from blk.
+	for _, oldTgt := range fb.rec.blocks[blk].succs {
+		preds := fb.rec.blocks[oldTgt].preds
+		for i := range preds {
+			if preds[i] == blk {
+				fb.rec.blocks[oldTgt].preds = append(preds[:i], preds[i+1:]...)
+				break
+			}
+		}
+	}
+	fb.rec.blocks[blk].term = term
+	fb.rec.blocks[blk].targets = slices.Clone(targets)
+	fb.rec.blocks[blk].succs = slices.Clone(targets)
+	for _, tgt := range targets {
+		fb.rec.blocks[tgt].preds = append(fb.rec.blocks[tgt].preds, blk)
+	}
+}
+
+// AddInitMem appends an OpInitMem value in block blk and returns its ValueID.
+func (fb *FuncBuilder) AddInitMem(blk ssa.BlockID) ssa.ValueID {
+	fb.requireOpen()
+	if uint64(blk) >= uint64(len(fb.rec.blocks)) {
+		panic("goir: FuncBuilder.AddInitMem BlockID out of range")
+	}
+	fb.ensureValueZero()
+	vid := ssa.ValueID(len(fb.rec.values))
+	fb.rec.values = append(fb.rec.values, valueData{
+		id:      vid,
+		blockID: blk,
+		op:      OpInitMem,
+		mem:     ssa.NoValue,
+	})
+	fb.rec.blocks[blk].values = append(fb.rec.blocks[blk].values, vid)
+	return vid
+}
+
+// AddParam appends an OpParam value of typeID in block blk and returns its ValueID.
+func (fb *FuncBuilder) AddParam(blk ssa.BlockID, typeID TypeID) ssa.ValueID {
+	fb.requireOpen()
+	if uint64(blk) >= uint64(len(fb.rec.blocks)) {
+		panic("goir: FuncBuilder.AddParam BlockID out of range")
+	}
+	if !fb.rec.pkg.validTypeID(typeID) {
+		panic("goir: FuncBuilder.AddParam TypeID out of range")
+	}
+	fb.ensureValueZero()
+	vid := ssa.ValueID(len(fb.rec.values))
+	fb.rec.values = append(fb.rec.values, valueData{
+		id:      vid,
+		blockID: blk,
+		op:      OpParam,
+		typeID:  typeID,
+		mem:     ssa.NoValue,
+	})
+	fb.rec.blocks[blk].values = append(fb.rec.blocks[blk].values, vid)
+	return vid
+}
+
 // AddCall appends an OpCall instruction to block blk invoking targetSym.
+// Validates block, symbol, result type, operand count (<= 65535), and every
+// memory/argument ValueID BEFORE mutating fb's arenas.
 func (fb *FuncBuilder) AddCall(blk ssa.BlockID, mem ssa.ValueID, targetSym SymID, resultType TypeID, args ...ssa.ValueID) ssa.ValueID {
 	fb.requireOpen()
 	if uint64(blk) >= uint64(len(fb.rec.blocks)) {
@@ -522,10 +618,21 @@ func (fb *FuncBuilder) AddCall(blk ssa.BlockID, mem ssa.ValueID, targetSym SymID
 	if !fb.rec.pkg.validTypeID(resultType) {
 		panic("goir: FuncBuilder.AddCall result TypeID out of range")
 	}
-	if len(fb.rec.values) == 0 {
-		// Reserve ValueID 0 as ssa.NoValue / OpInvalid.
-		fb.rec.values = append(fb.rec.values, valueData{id: ssa.NoValue, op: OpInvalid})
+	if len(args) > math.MaxUint16 {
+		panic("goir: FuncBuilder.AddCall operand count exceeds uint16 limit (65535)")
 	}
+	if uint64(len(fb.rec.args))+uint64(len(args)) > uint64(math.MaxUint32) {
+		panic("goir: FuncBuilder.AddCall operand arena exceeds uint32 capacity")
+	}
+	if mem != ssa.NoValue && !fb.validValueID(mem) {
+		panic("goir: FuncBuilder.AddCall memory token ValueID out of range")
+	}
+	for _, arg := range args {
+		if !fb.validValueID(arg) {
+			panic("goir: FuncBuilder.AddCall argument ValueID out of range")
+		}
+	}
+	fb.ensureValueZero()
 	argOff := uint32(len(fb.rec.args))
 	fb.rec.args = append(fb.rec.args, args...)
 	vid := ssa.ValueID(len(fb.rec.values))
@@ -541,6 +648,130 @@ func (fb *FuncBuilder) AddCall(blk ssa.BlockID, mem ssa.ValueID, targetSym SymID
 	})
 	fb.rec.blocks[blk].values = append(fb.rec.blocks[blk].values, vid)
 	return vid
+}
+
+// View returns a live, strictly read-only ssa.FuncView over fb's in-progress CFG
+// so intra-stage passes (opt, coro) can recompute dominator trees, loops, and
+// liveness after modifying blocks/values prior to committing fb. The returned
+// view (and any BlockView obtained from it) is valid ONLY while fb remains open
+// and panics if queried after fb is committed or its Package is frozen.
+func (fb *FuncBuilder) View() ssa.FuncView {
+	fb.requireOpen()
+	return builderFuncView{fb: fb}
+}
+
+func (fb *FuncBuilder) DomTree() *ssa.DomTree { return ssa.BuildDomTree(fb.View()) }
+func (fb *FuncBuilder) Loops() []*ssa.Loop    { return fb.DomTree().Loops(fb.View()) }
+func (fb *FuncBuilder) Liveness(track func(ssa.ValueID) bool) *ssa.Liveness {
+	return ssa.BuildLiveness(fb.View(), track)
+}
+func (fb *FuncBuilder) Verify() error { return fb.DomTree().VerifySSA(fb.View()) }
+
+type builderFuncView struct {
+	fb *FuncBuilder
+}
+
+var _ ssa.FuncView = builderFuncView{}
+
+func (v builderFuncView) NumBlocks() int {
+	v.fb.requireOpen()
+	return len(v.fb.rec.blocks)
+}
+
+func (v builderFuncView) NumValues() int {
+	v.fb.requireOpen()
+	return len(v.fb.rec.values)
+}
+
+func (v builderFuncView) EntryBlock() ssa.BlockID {
+	v.fb.requireOpen()
+	return 0
+}
+
+func (v builderFuncView) BlockView(id ssa.BlockID) ssa.BlockView {
+	v.fb.requireOpen()
+	if uint64(id) >= uint64(len(v.fb.rec.blocks)) {
+		panic("goir: builderFuncView.BlockView BlockID out of range")
+	}
+	return builderBlockView{fb: v.fb, id: id}
+}
+
+func (v builderFuncView) ValueBlock(id ssa.ValueID) ssa.BlockID {
+	v.fb.requireOpen()
+	return v.fb.rec.values[id].blockID
+}
+
+func (v builderFuncView) NumValueArgs(id ssa.ValueID) int {
+	v.fb.requireOpen()
+	return int(v.fb.rec.values[id].argLen)
+}
+
+func (v builderFuncView) ValueArg(id ssa.ValueID, i int) ssa.ValueID {
+	v.fb.requireOpen()
+	val := &v.fb.rec.values[id]
+	return v.fb.rec.args[val.argOff : val.argOff+uint32(val.argLen)][i]
+}
+
+func (v builderFuncView) ValueMem(id ssa.ValueID) ssa.ValueID {
+	v.fb.requireOpen()
+	return v.fb.rec.values[id].mem
+}
+
+func (v builderFuncView) IsPhi(id ssa.ValueID) bool {
+	v.fb.requireOpen()
+	return v.fb.rec.values[id].op == OpPhi
+}
+
+type builderBlockView struct {
+	fb *FuncBuilder
+	id ssa.BlockID
+}
+
+var _ ssa.BlockView = builderBlockView{}
+
+func (b builderBlockView) BlockID() ssa.BlockID {
+	b.fb.requireOpen()
+	return b.fb.rec.blocks[b.id].id
+}
+
+func (b builderBlockView) NumPreds() int {
+	b.fb.requireOpen()
+	return len(b.fb.rec.blocks[b.id].preds)
+}
+
+func (b builderBlockView) Pred(i int) ssa.BlockID {
+	b.fb.requireOpen()
+	return b.fb.rec.blocks[b.id].preds[i]
+}
+
+func (b builderBlockView) NumSuccs() int {
+	b.fb.requireOpen()
+	return len(b.fb.rec.blocks[b.id].succs)
+}
+
+func (b builderBlockView) Succ(i int) ssa.BlockID {
+	b.fb.requireOpen()
+	return b.fb.rec.blocks[b.id].succs[i]
+}
+
+func (b builderBlockView) NumValues() int {
+	b.fb.requireOpen()
+	return len(b.fb.rec.blocks[b.id].values)
+}
+
+func (b builderBlockView) ValueID(i int) ssa.ValueID {
+	b.fb.requireOpen()
+	return b.fb.rec.blocks[b.id].values[i]
+}
+
+func (b builderBlockView) NumTermArgs() int {
+	b.fb.requireOpen()
+	return len(b.fb.rec.blocks[b.id].termArgs)
+}
+
+func (b builderBlockView) TermArg(i int) ssa.ValueID {
+	b.fb.requireOpen()
+	return b.fb.rec.blocks[b.id].termArgs[i]
 }
 
 // CloneInto returns an isolated single-owner *FuncBuilder deep-copying fn's
@@ -729,10 +960,36 @@ type RawSummary struct {
 	HasCCallback bool        // True if package exports C->Go callbacks (//export or cdecl/stdcall wrapper)
 }
 
+func cloneFuncSummary(fs FuncSummary) FuncSummary {
+	fs.DirectCalls = slices.Clone(fs.DirectCalls)
+	fs.IfaceCallSlots = slices.Clone(fs.IfaceCallSlots)
+	return fs
+}
+
+func cloneRawSummary(s *RawSummary) *RawSummary {
+	if s == nil {
+		return nil
+	}
+	cp := &RawSummary{
+		PkgPath:      s.PkgPath,
+		Hash:         s.Hash,
+		Funcs:        make([]FuncSummary, len(s.Funcs)),
+		BoxedImpls:   slices.Clone(s.BoxedImpls),
+		HasCCallback: s.HasCCallback,
+	}
+	for i := range s.Funcs {
+		cp.Funcs[i] = cloneFuncSummary(s.Funcs[i])
+	}
+	return cp
+}
+
 func (s *RawSummary) Func(sym string) (FuncSummary, bool) {
+	if s == nil {
+		return FuncSummary{}, false
+	}
 	for i := range s.Funcs {
 		if s.Funcs[i].Sym == sym {
-			return s.Funcs[i], true
+			return cloneFuncSummary(s.Funcs[i]), true
 		}
 	}
 	return FuncSummary{}, false
@@ -741,11 +998,12 @@ func (s *RawSummary) Func(sym string) (FuncSummary, bool) {
 // Package holds one stage's Go-semantic SSA IR snapshot.
 // Functions are stored in deterministic insertion order alongside an O(1)
 // symbol-to-index map so NewFunc, AddFunc, ReplaceFunc, and Func stay O(1).
-// Calling Freeze() or Derive() permanently freezes the Package (thread-safely
-// via atomic.Bool) so subsequent mutations panic and concurrent readers/derived
-// stages can safely share immutable functions, types, globals, and embeds.
+// Calling Freeze() or Derive() validates same-package call signatures and
+// permanently freezes the Package (thread-safely via atomic.Bool) so subsequent
+// mutations panic and concurrent readers/derived stages can safely share
+// immutable functions, types, globals, embeds, and deep-isolated summaries.
 type Package struct {
-	PkgPath   string
+	pkgPath   string
 	wordSize  int64 // Target Go pointer/word storage width (4 or 8; defaults to 8)
 	addrSize  int64 // Target physical C address width (4 or 8, <= wordSize; defaults to wordSize)
 	frozen    atomic.Bool
@@ -759,7 +1017,7 @@ type Package struct {
 	funcIndex map[string]int
 	initSyms  []SymID
 	embeds    []EmbedBlob
-	summary   *RawSummary // Frozen L2 IPA metadata (cached on disk for Early Cutoff)
+	summary   *RawSummary // Private deep-cloned L2 IPA metadata
 }
 
 // NewPackage creates a mutable root Package configured with the target's Go word
@@ -773,18 +1031,25 @@ func NewPackage(pkgPath string, goWordSize, physAddrSize int64) *Package {
 		panic("goir: unsupported physical address size")
 	}
 	return &Package{
-		PkgPath:  pkgPath,
+		pkgPath:  pkgPath,
 		wordSize: goWordSize,
 		addrSize: physAddrSize,
 	}
 }
 
-// Freeze permanently seals p against further mutation so it can be shared safely
+// Freeze verifies same-package call-site signature consistency (via VerifyCalls)
+// and permanently seals p against further mutation so it can be shared safely
 // across concurrent Stage 3-6 workers and multiple derived build targets.
+// Panics (leaving p unfrozen) if any same-package OpCall mismatches its callee's
+// signature.
 func (p *Package) Freeze() {
-	if p != nil {
-		p.frozen.Store(true)
+	if p == nil || p.frozen.Load() {
+		return
 	}
+	if err := p.VerifyCalls(); err != nil {
+		panic("goir: cannot freeze Package: " + err.Error())
+	}
+	p.frozen.Store(true)
 }
 
 func (p *Package) IsFrozen() bool { return p != nil && p.frozen.Load() }
@@ -820,13 +1085,14 @@ func (p *Package) AddrSize() int64 {
 	return as
 }
 
+func (p *Package) PkgPath() string            { return p.pkgPath }
 func (p *Package) NumTypes() int              { return len(p.types) }
 func (p *Package) validTypeID(id TypeID) bool { return uint64(id) < uint64(len(p.types)) }
 func (p *Package) Type(id TypeID) Type        { return Type{rec: &p.types[id], pkg: p} }
 func (p *Package) NumSymbols() int            { return len(p.symbols) }
 func (p *Package) validSymID(id SymID) bool   { return uint64(id) < uint64(len(p.symbols)) }
 func (p *Package) Symbol(id SymID) string     { return p.symbols[id] }
-func (p *Package) Policy() PkgPolicy          { return PkgPolicy{pkgPath: p.PkgPath} }
+func (p *Package) Policy() PkgPolicy          { return PkgPolicy{pkgPath: p.pkgPath} }
 func (p *Package) NumFuncs() int              { return len(p.funcs) }
 func (p *Package) FuncAt(i int) Func          { return Func{rec: p.funcs[i]} }
 func (p *Package) OwnsFunc(fn Func) bool      { return p != nil && fn.rec != nil && fn.rec.pkg == p }
@@ -836,7 +1102,7 @@ func (p *Package) NumEmbeds() int             { return len(p.embeds) }
 func (p *Package) Embed(i int) EmbedBlob      { return p.embeds[i] }
 func (p *Package) NumInitSyms() int           { return len(p.initSyms) }
 func (p *Package) InitSym(i int) SymID        { return p.initSyms[i] }
-func (p *Package) Summary() *RawSummary       { return p.summary }
+func (p *Package) Summary() *RawSummary       { return cloneRawSummary(p.summary) }
 
 // AddSymbol interns/appends a symbol string in p's symbol table and returns its SymID.
 func (p *Package) AddSymbol(sym string) SymID {
@@ -878,7 +1144,7 @@ func (p *Package) AddInitSym(id SymID) {
 
 func (p *Package) SetSummary(s *RawSummary) {
 	p.requireMutable()
-	p.summary = s
+	p.summary = cloneRawSummary(s)
 }
 
 // isCompatibleDescendantOf reports whether p is anc itself or a lineage descendant
@@ -922,7 +1188,7 @@ func (p *Package) Derive() *Package {
 	p.Freeze()
 	ws, as := p.layoutWidths()
 	return &Package{
-		PkgPath:   p.PkgPath,
+		pkgPath:   p.pkgPath,
 		wordSize:  ws,
 		addrSize:  as,
 		parent:    p,
@@ -935,7 +1201,7 @@ func (p *Package) Derive() *Package {
 		funcIndex: maps.Clone(p.funcIndex),
 		initSyms:  slices.Clone(p.initSyms),
 		embeds:    slices.Clone(p.embeds),
-		summary:   p.summary,
+		summary:   cloneRawSummary(p.summary),
 	}
 }
 
@@ -1050,16 +1316,17 @@ func (p *Package) NewFunc(sym string, sigID TypeID) Func {
 }
 
 // AddFunc commits a brand-new single-owner *FuncBuilder into p in O(1) and seals
-// fb against further mutation, returning the immutable Func handle. To substitute
-// an existing function cloned from a parent package, use ReplaceFunc instead.
-// Panics if p is frozen, fb is nil/already committed/unbound, or Sym duplicates
-// an existing function in p.
+// its shared funcData record against further mutation (including through struct
+// copies such as alias := *fb), returning the immutable Func handle. To
+// substitute an existing function cloned from a parent package, use ReplaceFunc
+// instead. Panics if p is frozen, fb is nil/already committed/unbound, or Sym
+// duplicates an existing function in p.
 func (p *Package) AddFunc(fb *FuncBuilder) Func {
 	p.requireMutable()
 	if fb == nil || fb.rec == nil {
 		panic("goir: AddFunc requires a non-nil FuncBuilder")
 	}
-	if fb.committed {
+	if fb.rec.committed {
 		panic("goir: FuncBuilder already committed")
 	}
 	if fb.rec.sym == "" {
@@ -1074,7 +1341,7 @@ func (p *Package) AddFunc(fb *FuncBuilder) Func {
 	if _, exists := p.funcIndex[fb.rec.sym]; exists {
 		panic("goir: duplicate Func symbol in AddFunc (use ReplaceFunc to substitute an existing function)")
 	}
-	fb.committed = true
+	fb.rec.committed = true
 	p.funcIndex[fb.rec.sym] = len(p.funcs)
 	p.funcs = append(p.funcs, fb.rec)
 	return Func{rec: fb.rec}
@@ -1082,15 +1349,16 @@ func (p *Package) AddFunc(fb *FuncBuilder) Func {
 
 // ReplaceFunc commits a single-owner *FuncBuilder replacing the existing function
 // with matching Sym in p in O(1) while preserving deterministic FuncAt order and
-// sealing fb against further mutation, returning the new immutable Func handle.
-// All retained untouched functions and the parent package remain untouched, and
-// existing OpCall / SymID references to Sym seamlessly resolve to the replacement.
+// sealing its shared funcData record against further mutation (including through
+// struct copies such as alias := *fb), returning the new immutable Func handle.
+// Callers changing a function's signature must update affected same-package
+// OpCall sites prior to VerifyCalls()/Freeze().
 func (p *Package) ReplaceFunc(fb *FuncBuilder) Func {
 	p.requireMutable()
 	if fb == nil || fb.rec == nil {
 		panic("goir: ReplaceFunc requires a non-nil FuncBuilder")
 	}
-	if fb.committed {
+	if fb.rec.committed {
 		panic("goir: FuncBuilder already committed")
 	}
 	if fb.rec.pkg != p {
@@ -1100,7 +1368,7 @@ func (p *Package) ReplaceFunc(fb *FuncBuilder) Func {
 	if !ok {
 		panic("goir: ReplaceFunc symbol not found in Package")
 	}
-	fb.committed = true
+	fb.rec.committed = true
 	p.funcs[idx] = fb.rec
 	return Func{rec: fb.rec}
 }
@@ -1118,7 +1386,150 @@ func (p *Package) Func(sym string) Func {
 	return Func{rec: p.funcs[idx]}
 }
 
+func typesMatch(a, b Type) bool {
+	return typesMatchSeen(a, b, nil)
+}
+
+func typesMatchSeen(a, b Type, seen map[[2]*typeRecord]bool) bool {
+	if !a.Valid() || !b.Valid() {
+		return !a.Valid() && !b.Valid()
+	}
+	if a.pkg == b.pkg && a.rec.id == b.rec.id {
+		return true
+	}
+	if a.rec.kind != b.rec.kind || a.rec.size != b.rec.size || a.rec.align != b.rec.align ||
+		a.rec.hostLayout != b.rec.hostLayout || a.rec.callConv != b.rec.callConv ||
+		a.rec.variadic != b.rec.variadic || a.rec.arrayLen != b.rec.arrayLen ||
+		a.rec.chanDir != b.rec.chanDir || a.rec.name != b.rec.name {
+		return false
+	}
+	switch a.rec.kind {
+	case TypePointer, TypeArray, TypeSlice, TypeChan, TypeVector:
+		pair := [2]*typeRecord{a.rec, b.rec}
+		if seen[pair] {
+			return true
+		}
+		if seen == nil {
+			seen = make(map[[2]*typeRecord]bool)
+		}
+		seen[pair] = true
+		return typesMatchSeen(a.Elem(), b.Elem(), seen)
+	case TypeMap:
+		return typesMatchSeen(a.Key(), b.Key(), seen) && typesMatchSeen(a.Elem(), b.Elem(), seen)
+	case TypeStruct:
+		pair := [2]*typeRecord{a.rec, b.rec}
+		if seen[pair] {
+			return true
+		}
+		if seen == nil {
+			seen = make(map[[2]*typeRecord]bool)
+		}
+		seen[pair] = true
+		if len(a.rec.fields) != len(b.rec.fields) {
+			return false
+		}
+		for i := range a.rec.fields {
+			if a.rec.fields[i].Name != b.rec.fields[i].Name || a.rec.fields[i].Offset != b.rec.fields[i].Offset ||
+				!typesMatchSeen(a.FieldType(i), b.FieldType(i), seen) {
+				return false
+			}
+		}
+	case TypeFunc:
+		if len(a.rec.params) != len(b.rec.params) || len(a.rec.results) != len(b.rec.results) {
+			return false
+		}
+		for i := range a.rec.params {
+			if !typesMatchSeen(a.Param(i), b.Param(i), seen) {
+				return false
+			}
+		}
+		for i := range a.rec.results {
+			if !typesMatchSeen(a.Result(i), b.Result(i), seen) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// VerifyCalls checks that every same-package OpCall instruction in p matches its
+// resolved callee's current signature (argument arity, fixed-parameter types,
+// and result type). Called automatically by Verify() and Freeze() so a pass
+// cannot publish a derived package after changing a callee's signature without
+// updating its callers.
+func (p *Package) VerifyCalls() error {
+	if p == nil {
+		return nil
+	}
+	for _, fnRec := range p.funcs {
+		fn := Func{rec: fnRec}
+		for vi := range fnRec.values {
+			vd := &fnRec.values[vi]
+			if vd.op != OpCall {
+				continue
+			}
+			val := Value{rec: vd, fn: fnRec}
+			calleeSym := val.SymName()
+			callee := p.Func(calleeSym)
+			if !callee.Valid() {
+				continue // Cross-package or external symbol; verified against IPA/import metadata.
+			}
+			sig := callee.Sig()
+			nParams := sig.NumParams()
+			gotArgs := val.NumArgs()
+			if sig.IsVariadic() {
+				if nParams == 0 || gotArgs < nParams-1 {
+					return fmt.Errorf("goir: call in %s (v%d) to variadic %s passes %d args, want at least %d",
+						fn.Sym(), vd.id, calleeSym, gotArgs, max(0, nParams-1))
+				}
+			} else if gotArgs != nParams {
+				return fmt.Errorf("goir: call in %s (v%d) to %s passes %d args, want %d",
+					fn.Sym(), vd.id, calleeSym, gotArgs, nParams)
+			}
+			fixedParams := nParams
+			if sig.IsVariadic() {
+				fixedParams = nParams - 1
+			}
+			for i := range fixedParams {
+				argVal := val.Arg(i)
+				if !typesMatch(argVal.Type(), sig.Param(i)) {
+					return fmt.Errorf("goir: call in %s (v%d) to %s arg %d type kind=%v size=%d, want kind=%v size=%d",
+						fn.Sym(), vd.id, calleeSym, i, argVal.Type().Kind(), argVal.Type().Size(), sig.Param(i).Kind(), sig.Param(i).Size())
+				}
+			}
+			switch sig.NumResults() {
+			case 0:
+				if val.Type().Kind() != TypeVoid {
+					return fmt.Errorf("goir: call in %s (v%d) to void %s has result kind=%v, want TypeVoid",
+						fn.Sym(), vd.id, calleeSym, val.Type().Kind())
+				}
+			case 1:
+				if !typesMatch(val.Type(), sig.Result(0)) {
+					return fmt.Errorf("goir: call in %s (v%d) to %s has result kind=%v size=%d, want kind=%v size=%d",
+						fn.Sym(), vd.id, calleeSym, val.Type().Kind(), val.Type().Size(), sig.Result(0).Kind(), sig.Result(0).Size())
+				}
+			default:
+				resT := val.Type()
+				if resT.Kind() != TypeStruct || resT.NumFields() != sig.NumResults() {
+					return fmt.Errorf("goir: call in %s (v%d) to multi-result %s has result kind=%v fields=%d, want tuple of %d",
+						fn.Sym(), vd.id, calleeSym, resT.Kind(), resT.NumFields(), sig.NumResults())
+				}
+				for i := range sig.NumResults() {
+					if !typesMatch(resT.FieldType(i), sig.Result(i)) {
+						return fmt.Errorf("goir: call in %s (v%d) to %s result field %d mismatch",
+							fn.Sym(), vd.id, calleeSym, i)
+					}
+				}
+			}
+		}
+	}
+	return nil
+}
+
 func (p *Package) Verify() error {
+	if err := p.VerifyCalls(); err != nil {
+		return err
+	}
 	for _, rec := range p.funcs {
 		if err := (Func{rec: rec}).Verify(); err != nil {
 			return err
