@@ -503,18 +503,30 @@ func llgo_wifi_finish() {
 	cFlushStdout()
 }
 
+// arenaMinFree is the low-water mark of the WiFi arena free bytes, kept up
+// to date on every HeapFree/HeapMin call (matches the esp32s31 backend, where
+// HeapMin is the IDF minimum-free-heap watermark).
+var arenaMinFree uint32
+
 //export llgo_wifi_heap_free
 func llgo_wifi_heap_free() uint32 {
 	var used, cap uint32
 	cArenaStats(&used, &cap)
+	free := uint32(0)
 	if cap > used {
-		return cap - used
+		free = cap - used
 	}
-	return 0
+	if arenaMinFree == 0 || free < arenaMinFree {
+		arenaMinFree = free
+	}
+	return free
 }
 
 //export llgo_wifi_heap_min
-func llgo_wifi_heap_min() uint32 { return llgo_wifi_heap_free() }
+func llgo_wifi_heap_min() uint32 {
+	llgo_wifi_heap_free()
+	return arenaMinFree
+}
 
 //export llgo_wifi_heap_internal_free
 func llgo_wifi_heap_internal_free() uint32 { return llgo_wifi_heap_free() }

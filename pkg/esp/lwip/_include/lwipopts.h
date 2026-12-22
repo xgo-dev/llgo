@@ -82,6 +82,12 @@ void lp_free(void *ptr);
 #define LWIP_NETIF_LOOPBACK             1
 #define LWIP_LOOPIF_MULTICAST           0
 
+/* The SoftAP DHCP server must see DISCOVER/REQUEST broadcasts sourced from
+ * 0.0.0.0 (a client before it has an address); ip4_input drops any-zero
+ * sources as per RFC 1122 unless the destination port is whitelisted here.
+ * Same definition the ESP-IDF lwip component ships for its DHCP server. */
+#define LWIP_IP_ACCEPT_UDP_PORT(port)   ((port) == PP_HTONS(LWIP_IANA_PORT_DHCP_SERVER))
+
 /* ---- diagnostics ---- */
 #define LWIP_DEBUG                      0
 #define LWIP_STATS                      0

@@ -88,6 +88,14 @@ sed -e 's/^\( *case HCI_CMD_SP_OCF_READ_RSSI:\)$/\1 ;/' \
 # script's docstring): idempotent, skipped when already applied.
 python3 "$DIR/patch_fixed_queue_xlock.py" "$BT/common/osi/fixed_queue.c"
 
+# Patch btc_av.c/btc_spp.c: profile canary tripwire (A5 guard zones around
+# the static control blocks + a 30 s osi alarm check; see
+# patch_profile_canary.py). In-place and idempotent; the SPP step below
+# copies the (already guarded) tree file into the patched staging area.
+python3 "$DIR/patch_profile_canary.py" \
+    "$BD/btc/profile/std/a2dp/btc_av.c" \
+    "$BD/btc/profile/std/spp/btc_spp.c"
+
 # Patch btc_spp.c: drain rx queue before freeing slot on CB-mode close (BTA_JV_RFCOMM_CLOSE_EVT)
 python3 - "$BD/btc/profile/std/spp/btc_spp.c" "$WORK/patched/btc_spp.c" <<'PY'
 import sys

@@ -3,7 +3,7 @@
 # Regenerate libbluedroid_btdm.a: go generate ./pkg/esp/internal/blobs/esp32s31
 # sdkconfig_bt.h + bluedroid-srcs.txt hash: 0xbfeddc6bu (bfeddc6b0599ad2db6e5f38b26ed3598b96b91ce09ac78fc9639ae0052b25b19)
 dea0b8a567cb060d4497e7a8c1cfaea07b535c5a311d1dd499ef202253e94751  libble_app.a
-fda9dab5b23409bd3df0bd2208a3fd964c288296ca7cabdd865862e28569e43a  libbluedroid_btdm.a
+117fbef9cb91eed1b61f160ab1bec8d8226a271ebae56933f955ca494d612ede  libbluedroid_btdm.a
 1718e4f6449b796a5776e587135fa799c681d4a91d03b328502c3b62ad5f5cff  libbredr_app.a
 1a50e77b4b0eaab1682214f386231efcb530b756a0101a916c37201a490e5dde  libbtbb.a
 110b8ac08bb11da928e99905a6499250ba92cf357137ccdd15d78530fb7f9c4b  libbtdm_common.a

@@ -879,9 +879,19 @@ static unsigned timer_slots_used;
 
 void espradio_timer_fire(void *ptimer);
 
+/* Reset runtime state only. The ptimer -> callback registration must
+ * survive: net80211's scan timers (scan_enter_oper_channel et al.) are
+ * setfn'd during esp_wifi_init and armed after esp_wifi_start, so a full
+ * wipe here makes timer_arm fail ("not found") and the scan stalls on its
+ * first channel until another scan_start aborts it. */
 void espradio_timer_pending_reset(void) {
-    memset(timer_slots, 0, sizeof(timer_slots));
-    timer_slots_used = 0;
+    for (unsigned i = 0; i < timer_slots_used; i++) {
+        timer_slots[i].active = false;
+        timer_slots[i].periodic = false;
+        timer_slots[i].pending_setfn = false;
+        timer_slots[i].interval_us = 0;
+        timer_slots[i].deadline_us = 0;
+    }
 }
 
 static int timer_slot_find(void *ptimer) {

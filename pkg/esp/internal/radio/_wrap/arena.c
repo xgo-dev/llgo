@@ -54,12 +54,13 @@ static uint8_t *free_list;   /* singly-linked list of free blocks */
  * the other core. */
 static volatile unsigned int arena_core_lock;
 
+#if __riscv_atomic
+/* Dual-hart targets (S31): the amoswap orders both harts. Mask local
+ * interrupts before the spin: an interrupt handler that allocates would
+ * spin forever against the interrupted holder on the same hart. */
 static uint32_t arena_spin_lock(void) {
     unsigned int w;
     uint32_t mstatus;
-    /* Mask local interrupts before the spin: an interrupt handler that
-     * allocates would spin forever against the interrupted holder on the
-     * same hart. The other hart is ordered by the amoswap itself. */
     __asm__ volatile("csrrci %0, mstatus, 8" : "=r"(mstatus));
     do {
         w = 1u;
@@ -74,6 +75,20 @@ static void arena_spin_unlock(uint32_t mstatus_g) {
                      :: "r"(&arena_core_lock) : "memory");
     __asm__ volatile("csrw mstatus, %0" :: "r"(mstatus_g));
 }
+#else
+/* Single-hart rv32imc (C3 has no A extension): masking interrupts alone
+ * serializes allocators - there is no other hart to order against, and
+ * the cooperative scheduler never preempts the holder. */
+static uint32_t arena_spin_lock(void) {
+    uint32_t mstatus;
+    __asm__ volatile("csrrci %0, mstatus, 8" : "=r"(mstatus));
+    return mstatus;
+}
+
+static void arena_spin_unlock(uint32_t mstatus_g) {
+    __asm__ volatile("csrw mstatus, %0" :: "r"(mstatus_g));
+}
+#endif
 
 #if 0
 #define ARENA_DBG(...) printf(__VA_ARGS__)
@@ -105,6 +120,9 @@ void espradio_arena_init(uint8_t *base, size_t cap) {
     FREE_NEXT(base) = NULL;
     free_list = base;
 }
+
+static void *arena_alloc_locked(size_t size);
+static void arena_free(void *ptr);
 
 static void *arena_alloc(size_t size) {
     uint32_t m = arena_spin_lock();
@@ -290,7 +308,7 @@ static void arena_lock_give(void) {
     }
 }
 
-static uint8_t s_static_wifi_arena[44 * 1024] __attribute__((section(".wifiarena"), aligned(16)));
+static uint8_t s_static_wifi_arena[60 * 1024] __attribute__((section(".wifiarena"), aligned(16)));
 
 static void arena_ensure_init(void) {
     if (!arena_base) {
