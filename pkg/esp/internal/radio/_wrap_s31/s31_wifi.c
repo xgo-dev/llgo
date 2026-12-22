@@ -876,6 +876,22 @@ int32_t llgo_wifi_nan_cb_kill(void) {
     return old;
 }
 
+/* IDF-diff fixes, from the working-state comparison (see notes
+ * session 13): the bare-metal build never fills pp_wdev_funcs byte
+ * 544 (tbl[136] = hal_mac_is_dma_enable - the FIQ entry's first
+ * call, so wDev_ProcessFiq would fault or the FIQ line never runs)
+ * and never writes the MAC rx-accumulate config registers
+ * (0x40a8/0x40ac = 0x240ffff / 0xdf000000 in the IDF working state;
+ * the response path reads them). Fill both before the join. */
+int32_t llgo_wifi_idf_diff_fix(void) {
+    uint32_t tbl = *(volatile uint32_t *)(uintptr_t)0x2f07ff48u;
+    if (tbl < 0x2f000000u || tbl >= 0x2f080000u) return -1;
+    *(volatile uint32_t *)(uintptr_t)(tbl + 544u) = 0x2f800d4cu;
+    *(volatile uint32_t *)(uintptr_t)0x201040a8u = 0x240ffffu;
+    *(volatile uint32_t *)(uintptr_t)0x201040acu = 0xdf000000u;
+    return 0;
+}
+
 /* Board restart: the rx-config activation is a per-boot lottery
  * (~50%); a deaf boot reboots itself and draws again. */
 int32_t llgo_wifi_reboot(void) {

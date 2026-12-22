@@ -207,6 +207,12 @@ func slotDump()
 // SlotDump hexdumps all six sw-txq slot structs.
 func SlotDump() { slotDump() }
 
+//go:linkname idfDiffFix C.llgo_wifi_idf_diff_fix
+func idfDiffFix() int32
+
+// IdfDiffFix fills tbl[136] and the MAC 0x40a8/0x40ac config.
+func IdfDiffFix() bool { return idfDiffFix() == 0 }
+
 //go:linkname timerFunc C.llgo_wifi_timer_func
 func timerFunc() int32
 
