@@ -775,3 +775,27 @@ int32_t llgo_wifi_ratecb_install(void) {
     pp_register_config_cb((void *)s31_rate_config_cb);
     return 0;
 }
+
+/* ---- pp tx-done recon ----
+ * ic_register_pp_tx_done_cb registers the callback pp fires when a
+ * transmitted frame completes (or times out). If it fires for the auth
+ * attempt, the frame reached the RF engine and the question moves to the
+ * air side; silence means the frame never got handed to the PHY. Same
+ * capped-prints recon shape as the config cb. */
+static volatile uint32_t s_txdone_n;
+
+static void s31_txdone_cb(uint32_t a0, uint32_t a1) {
+    uint32_t n = s_txdone_n++;
+    if (n < 8) {
+        extern int ets_printf(const char *, ...);
+        ets_printf("[txdone] n=%u a0=%08x a1=%08x\n",
+                   (unsigned)n, (unsigned)a0, (unsigned)a1);
+    }
+}
+
+extern void ic_register_pp_tx_done_cb(void *cb); /* blob archive symbol */
+
+int32_t llgo_wifi_txdone_install(void) {
+    ic_register_pp_tx_done_cb((void *)s31_txdone_cb);
+    return 0;
+}

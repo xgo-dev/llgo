@@ -83,6 +83,12 @@ func ratecbInstall() int32
 // RateCbInstall registers the pp TX-path recon callback (s31_wifi.c).
 func RateCbInstall() { ratecbInstall() }
 
+//go:linkname txdoneInstall C.llgo_wifi_txdone_install
+func txdoneInstall() int32
+
+// TxDoneInstall registers the pp tx-done recon callback (s31_wifi.c).
+func TxDoneInstall() { txdoneInstall() }
+
 // LockBSSID pins the next SetSTA config to a scanned BSSID+channel so the
 // connect path skips its (currently broken) inner channel sweep.
 func LockBSSID(bssid [6]uint8, channel int) {

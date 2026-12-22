@@ -113,6 +113,8 @@ func SetMgmtRate(rate int) error { return errOf(errUnsupported) }
 
 func RateCbInstall() {}
 
+func TxDoneInstall() {}
+
 func LockBSSID(bssid [6]uint8, channel int) {}
 
 func BlockStats() {}
