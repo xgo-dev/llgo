@@ -30,8 +30,7 @@ const (
 	PhysStruct // Packed or aligned physical field layout
 )
 
-// PhysType represents a strictly physical, read-only type entry in a CGU.
-type PhysType struct {
+type physTypeRecord struct {
 	id       TypeID
 	kind     PhysKind
 	size     int64
@@ -40,22 +39,30 @@ type PhysType struct {
 	arrayLen int64
 	fields   []TypeID
 	packed   bool
-	cgu      *CGU
 }
 
-func (t *PhysType) ID() TypeID                { return t.id }
-func (t *PhysType) Kind() PhysKind            { return t.kind }
-func (t *PhysType) Size() int64               { return t.size }
-func (t *PhysType) Align() int64              { return t.align }
-func (t *PhysType) ArrayLen() int64           { return t.arrayLen }
-func (t *PhysType) IsPacked() bool            { return t.packed }
-func (t *PhysType) IsScalar() bool            { return t.kind >= PhysI1 && t.kind <= PhysPtr }
-func (t *PhysType) IsVector() bool            { return t.kind == PhysVec }
-func (t *PhysType) IsAggregate() bool         { return t.kind == PhysArray || t.kind == PhysStruct }
-func (t *PhysType) Elem() *PhysType           { return t.cgu.Type(t.elemID) }
-func (t *PhysType) NumFields() int            { return len(t.fields) }
-func (t *PhysType) FieldID(i int) TypeID      { return t.fields[i] }
-func (t *PhysType) FieldType(i int) *PhysType { return t.cgu.Type(t.fields[i]) }
+// PhysType is an immutable, read-only value handle to one physical type entry
+// inside a CGU. Returning a value handle over an unexported arena record ensures
+// neither field writes nor whole-struct assignment can mutate CGU type metadata.
+type PhysType struct {
+	rec *physTypeRecord
+	cgu *CGU
+}
+
+func (t PhysType) Valid() bool              { return t.rec != nil }
+func (t PhysType) ID() TypeID               { return t.rec.id }
+func (t PhysType) Kind() PhysKind           { return t.rec.kind }
+func (t PhysType) Size() int64              { return t.rec.size }
+func (t PhysType) Align() int64             { return t.rec.align }
+func (t PhysType) ArrayLen() int64          { return t.rec.arrayLen }
+func (t PhysType) IsPacked() bool           { return t.rec.packed }
+func (t PhysType) IsScalar() bool           { return t.rec.kind >= PhysI1 && t.rec.kind <= PhysPtr }
+func (t PhysType) IsVector() bool           { return t.rec.kind == PhysVec }
+func (t PhysType) IsAggregate() bool        { return t.rec.kind == PhysArray || t.rec.kind == PhysStruct }
+func (t PhysType) Elem() PhysType           { return t.cgu.Type(t.rec.elemID) }
+func (t PhysType) NumFields() int           { return len(t.rec.fields) }
+func (t PhysType) FieldID(i int) TypeID     { return t.rec.fields[i] }
+func (t PhysType) FieldType(i int) PhysType { return t.cgu.Type(t.rec.fields[i]) }
 
 type CallConv uint8
 
@@ -262,7 +269,7 @@ type Value struct {
 	fn      *Func
 }
 
-func (v *Value) Type() *PhysType         { return v.fn.cgu.Type(v.TypeID) }
+func (v *Value) Type() PhysType          { return v.fn.cgu.Type(v.TypeID) }
 func (v *Value) NumArgs() int            { return int(v.argLen) }
 func (v *Value) ArgID(i int) ssa.ValueID { return v.fn.args[v.argOff : v.argOff+uint32(v.argLen)][i] }
 func (v *Value) Arg(i int) *Value        { return v.fn.Value(v.ArgID(i)) }
@@ -361,12 +368,12 @@ func (g *Global) IsTLS() bool { return g.TLSModel != TLSNone }
 type CGU struct {
 	ID      string
 	Hash    [32]byte
-	types   []PhysType
+	types   []physTypeRecord
 	Globals []Global
 	Funcs   []*Func
 }
 
-func (c *CGU) Type(id TypeID) *PhysType { return &c.types[id] }
+func (c *CGU) Type(id TypeID) PhysType { return PhysType{rec: &c.types[id], cgu: c} }
 
 func (c *CGU) Func(sym string) *Func {
 	for _, fn := range c.Funcs {

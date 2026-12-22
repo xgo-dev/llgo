@@ -18,9 +18,11 @@
 package ipa
 
 import (
+	"cmp"
 	"crypto/sha256"
 	"encoding/binary"
 	"slices"
+	"sync"
 
 	"github.com/xgo-dev/llgo/internal/goir"
 )
@@ -63,12 +65,32 @@ func (s IfaceSlotFacts) MonomorphicTarget() (string, bool)   { return s.monoTarg
 func (s IfaceSlotFacts) BimorphicTargets() ([2]string, bool) { return s.biTargets, s.hasBi }
 func (s IfaceSlotFacts) Escape() EscapeSummary               { return s.escape }
 
+// FactoryKey uniquely identifies one (factory callee, interface method slot) devirtualization edge
+// without runtime string concatenation.
+type FactoryKey struct {
+	CallSym string
+	SlotKey string
+}
+
+type factorySlotEdge struct {
+	slot   string
+	target string
+}
+
+type factoryCallEdge struct {
+	call   string
+	target string
+}
+
 // ProgramFacts is the FROZEN, READ-ONLY output of Stage 3 whole-program IPA.
 type ProgramFacts struct {
 	funcs           map[string]FuncFacts
 	ifaceSlots      map[string]IfaceSlotFacts
-	factoryMethods  map[string]string
-	inlineSummaries map[string]goir.FuncSummary // Frozen summaries for InlineCandidate callees (transitive inline closure)
+	factoryMethods  map[FactoryKey]string
+	factoryIdxOnce  sync.Once
+	factoryByCall   map[string][]factorySlotEdge
+	factoryBySlot   map[string][]factoryCallEdge // Pre-sorted by call for deterministic hashing
+	inlineSummaries map[string]goir.FuncSummary  // Frozen summaries for InlineCandidate callees (transitive inline closure)
 	pkgSliceHash    map[string][32]byte
 	hasCCallback    bool
 }
@@ -79,8 +101,36 @@ func (p *ProgramFacts) HasCCallback() bool                      { return p.hasCC
 func (p *ProgramFacts) SliceHash(pkgPath string) [32]byte       { return p.pkgSliceHash[pkgPath] }
 
 func (p *ProgramFacts) FactoryMethod(callSym, slotKey string) (string, bool) {
-	m, ok := p.factoryMethods[callSym+"#"+slotKey]
+	if len(p.factoryMethods) == 0 {
+		return "", false
+	}
+	m, ok := p.factoryMethods[FactoryKey{CallSym: callSym, SlotKey: slotKey}]
 	return m, ok
+}
+
+// ensureFactoryIndex builds read-only bidirectional adjacency indexes over
+// existing factoryMethods entries once (thread-safe across concurrent Stage 4-7
+// workers). When factoryMethods is empty, returns (nil, nil) with zero allocations.
+func (p *ProgramFacts) ensureFactoryIndex() (map[string][]factorySlotEdge, map[string][]factoryCallEdge) {
+	if len(p.factoryMethods) == 0 {
+		return nil, nil
+	}
+	p.factoryIdxOnce.Do(func() {
+		byCall := make(map[string][]factorySlotEdge)
+		bySlot := make(map[string][]factoryCallEdge)
+		for k, target := range p.factoryMethods {
+			byCall[k.CallSym] = append(byCall[k.CallSym], factorySlotEdge{slot: k.SlotKey, target: target})
+			bySlot[k.SlotKey] = append(bySlot[k.SlotKey], factoryCallEdge{call: k.CallSym, target: target})
+		}
+		for sl := range bySlot {
+			slices.SortFunc(bySlot[sl], func(a, b factoryCallEdge) int {
+				return cmp.Compare(a.call, b.call)
+			})
+		}
+		p.factoryByCall = byCall
+		p.factoryBySlot = bySlot
+	})
+	return p.factoryByCall, p.factoryBySlot
 }
 
 // ComputeSliceHash deterministically hashes ALL closed-world assumptions in p
@@ -156,10 +206,11 @@ func (p *ProgramFacts) ComputeSliceHash(pkg *goir.RawSummary, buildConfigSalt [3
 		}
 	}
 
-	// Transitively close over cross-package inline candidates and devirtualized
-	// targets (e.g. p.Run -> inlined q.Wrap -> r.Step) so every callee, interface
-	// slot, and inline body body-hash introduced by Stage 4 inlining/devirt enters
-	// pkg's Stage 4-7 cache key!
+	// Transitively close over cross-package inline candidates, devirtualized
+	// targets (e.g. p.Run -> inlined q.Wrap -> r.Step), and ONLY matching edges
+	// in the pre-indexed factory adjacency maps (O(|C| + |S| + |F_matched|), never
+	// enumerating the |C| x |S| Cartesian product).
+	byCall, bySlot := p.ensureFactoryIndex()
 	for len(calleeQueue) > 0 || len(slotQueue) > 0 {
 		for len(calleeQueue) > 0 {
 			c := calleeQueue[0]
@@ -175,9 +226,9 @@ func (p *ProgramFacts) ComputeSliceHash(pkg *goir.RawSummary, buildConfigSalt [3
 					}
 				}
 			}
-			for sl := range slotSet {
-				if fm, ok := p.FactoryMethod(c, sl); ok {
-					addCallee(fm)
+			for _, edge := range byCall[c] {
+				if _, ok := slotSet[edge.slot]; ok {
+					addCallee(edge.target)
 				}
 			}
 		}
@@ -192,9 +243,9 @@ func (p *ProgramFacts) ComputeSliceHash(pkg *goir.RawSummary, buildConfigSalt [3
 				addCallee(sf.biTargets[0])
 				addCallee(sf.biTargets[1])
 			}
-			for c := range calleeSet {
-				if fm, ok := p.FactoryMethod(c, sl); ok {
-					addCallee(fm)
+			for _, edge := range bySlot[sl] {
+				if _, ok := calleeSet[edge.call]; ok {
+					addCallee(edge.target)
 				}
 			}
 		}
@@ -244,11 +295,11 @@ func (p *ProgramFacts) ComputeSliceHash(pkg *goir.RawSummary, buildConfigSalt [3
 		binary.LittleEndian.PutUint64(buf[8:16], sf.escape.retAliasParamMask)
 		binary.LittleEndian.PutUint64(buf[16:24], sf.escape.envFieldNoEscapeMask)
 		h.Write(buf[:])
-		for _, c := range callees {
-			if fm, ok := p.FactoryMethod(c, sl); ok {
-				writeStr(c)
-				writeStr(fm)
-				writeFuncFacts(fm, p.Func(fm))
+		for _, edge := range bySlot[sl] {
+			if _, ok := calleeSet[edge.call]; ok {
+				writeStr(edge.call)
+				writeStr(edge.target)
+				writeFuncFacts(edge.target, p.Func(edge.target))
 			}
 		}
 	}

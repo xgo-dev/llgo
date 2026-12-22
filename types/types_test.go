@@ -57,11 +57,16 @@ func TestNilSafeStdlibTypeAndObjectHandles(t *testing.T) {
 	if off, ok := pkg.Type(st).FieldOffset(2); ok || off != 0 {
 		t.Fatalf("out-of-range FieldOffset(2) = (%d, %v), want (0, false)", off, ok)
 	}
-	// Mutating the returned LayoutInfo.FieldOffsets slice must not corrupt the frozen Type.
+	// Mutating the returned LayoutInfo.FieldOffsets slice or overwriting *pkg.Type(st)
+	// must not corrupt the frozen Package type map.
 	li := pkg.Type(st).Layout()
 	li.FieldOffsets[1] = 999
+	*pkg.Type(st) = *pkg.Type(intType)
 	if off, ok := pkg.Type(st).FieldOffset(1); !ok || off != 8 {
-		t.Fatalf("mutating Layout().FieldOffsets corrupted frozen Type: got (%d, %v), want (8, true)", off, ok)
+		t.Fatalf("mutating Layout()/Type handle corrupted frozen Type: got (%d, %v), want (8, true)", off, ok)
+	}
+	if !pkg.Type(st).HasHostLayout() {
+		t.Fatal("overwriting *pkg.Type(st) corrupted frozen Package typesMap")
 	}
 
 	varObj := gotypes.NewVar(0, nil, "x", intType)

@@ -102,9 +102,10 @@ func CoroFrameABIForTarget(goWordSize, physAddrSize int64) CoroFrameABI {
 	}
 }
 
-// HostCoroFrameABI returns the CoroFrameABI matching the currently compiling Go target
-// (e.g., WordSize=8, AddrSize=8 on amd64/arm64; WordSize=8, AddrSize=4 on wasip1/wasm
-// & js/wasm; WordSize=4, AddrSize=4 on 386/arm/riscv32).
+// HostCoroFrameABI returns the CoroFrameABI matching the currently compiling Go target:
+//   - amd64/arm64 native and J64 (wasm + -tags=llgo.wasm.emscripten.memory64): WordSize=8, AddrSize=8 -> 24B
+//   - Wasm32 W32/J32 (wasip1/wasm, js/wasm without memory64):                  WordSize=8, AddrSize=4 -> 24B
+//   - 32-bit ILP32 native/MCU (386, arm, riscv32):                             WordSize=4, AddrSize=4 -> 16B
 func HostCoroFrameABI() CoroFrameABI {
 	ws := int64(unsafe.Sizeof(unsafe.Pointer(nil)))
 	return CoroFrameABIForTarget(ws, hostPhysAddrSize)

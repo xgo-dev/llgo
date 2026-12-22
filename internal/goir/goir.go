@@ -5,6 +5,7 @@ package goir
 
 import (
 	"go/token"
+	"slices"
 
 	"github.com/xgo-dev/llgo/directive"
 	"github.com/xgo-dev/llgo/internal/ssa"
@@ -62,11 +63,8 @@ type MethodDesc struct {
 	PkgPath string
 }
 
-// Type represents a Go-semantic type inside a goir.Package (arena-backed, strictly read-only).
-// All fields are unexported with read-only getters so shared package type tables cannot be
-// mutated through Func.Clone() or Sig(). Passes that alter a function's signature allocate a
-// new Type in a fresh package rather than mutating shared entries.
-type Type struct {
+// typeRecord is the unexported arena entry backing a Go-semantic Type inside a Package.
+type typeRecord struct {
 	id         TypeID
 	kind       TypeKind
 	name       string // Canonical named type identity (for RTTI / devirt)
@@ -84,35 +82,47 @@ type Type struct {
 	methods    []MethodDesc
 	params     []TypeID
 	results    []TypeID
-	pkg        *Package
 }
 
-func (t *Type) ID() TypeID                   { return t.id }
-func (t *Type) Kind() TypeKind               { return t.kind }
-func (t *Type) Name() string                 { return t.name }
-func (t *Type) Size() int64                  { return t.size }
-func (t *Type) Align() int64                 { return t.align }
-func (t *Type) ArrayLen() int64              { return t.arrayLen }
-func (t *Type) ChanDir() uint8               { return t.chanDir }
-func (t *Type) HasHostLayout() bool          { return t.hostLayout }
-func (t *Type) CallConv() directive.CallConv { return t.callConv }
-func (t *Type) IsNativeFunc() bool           { return t.kind == TypeFunc && t.callConv.IsNative() }
-func (t *Type) IsVariadic() bool             { return t.variadic }
-func (t *Type) HasPointers() bool            { return t.hasPtrs }
-func (t *Type) IsEmptyInterface() bool       { return t.kind == TypeInterface && len(t.methods) == 0 }
-func (t *Type) Elem() *Type                  { return t.pkg.Type(t.elemID) }
-func (t *Type) Key() *Type                   { return t.pkg.Type(t.keyID) }
-func (t *Type) NumFields() int               { return len(t.fields) }
-func (t *Type) Field(i int) FieldDesc        { return t.fields[i] }
-func (t *Type) FieldType(i int) *Type        { return t.pkg.Type(t.fields[i].TypeID) }
-func (t *Type) NumMethods() int              { return len(t.methods) }
-func (t *Type) Method(i int) MethodDesc      { return t.methods[i] }
-func (t *Type) NumParams() int               { return len(t.params) }
-func (t *Type) ParamID(i int) TypeID         { return t.params[i] }
-func (t *Type) Param(i int) *Type            { return t.pkg.Type(t.params[i]) }
-func (t *Type) NumResults() int              { return len(t.results) }
-func (t *Type) ResultID(i int) TypeID        { return t.results[i] }
-func (t *Type) Result(i int) *Type           { return t.pkg.Type(t.results[i]) }
+// Type is an immutable, read-only value handle to one Go-semantic type entry
+// inside a goir.Package. Because callers receive a value handle wrapping an
+// unexported arena record rather than a writable pointer into the type table,
+// neither field writes nor whole-struct assignment (*t = *other) can ever
+// mutate a package's type table. Passes that alter a function's signature
+// derive a target Package (src.Derive()), allocate a new TypeID on dst, and
+// bind the cloned function with fn.CloneInto(dst).
+type Type struct {
+	rec *typeRecord
+	pkg *Package
+}
+
+func (t Type) Valid() bool                  { return t.rec != nil }
+func (t Type) ID() TypeID                   { return t.rec.id }
+func (t Type) Kind() TypeKind               { return t.rec.kind }
+func (t Type) Name() string                 { return t.rec.name }
+func (t Type) Size() int64                  { return t.rec.size }
+func (t Type) Align() int64                 { return t.rec.align }
+func (t Type) ArrayLen() int64              { return t.rec.arrayLen }
+func (t Type) ChanDir() uint8               { return t.rec.chanDir }
+func (t Type) HasHostLayout() bool          { return t.rec.hostLayout }
+func (t Type) CallConv() directive.CallConv { return t.rec.callConv }
+func (t Type) IsNativeFunc() bool           { return t.rec.kind == TypeFunc && t.rec.callConv.IsNative() }
+func (t Type) IsVariadic() bool             { return t.rec.variadic }
+func (t Type) HasPointers() bool            { return t.rec.hasPtrs }
+func (t Type) IsEmptyInterface() bool       { return t.rec.kind == TypeInterface && len(t.rec.methods) == 0 }
+func (t Type) Elem() Type                   { return t.pkg.Type(t.rec.elemID) }
+func (t Type) Key() Type                    { return t.pkg.Type(t.rec.keyID) }
+func (t Type) NumFields() int               { return len(t.rec.fields) }
+func (t Type) Field(i int) FieldDesc        { return t.rec.fields[i] }
+func (t Type) FieldType(i int) Type         { return t.pkg.Type(t.rec.fields[i].TypeID) }
+func (t Type) NumMethods() int              { return len(t.rec.methods) }
+func (t Type) Method(i int) MethodDesc      { return t.rec.methods[i] }
+func (t Type) NumParams() int               { return len(t.rec.params) }
+func (t Type) ParamID(i int) TypeID         { return t.rec.params[i] }
+func (t Type) Param(i int) Type             { return t.pkg.Type(t.rec.params[i]) }
+func (t Type) NumResults() int              { return len(t.rec.results) }
+func (t Type) ResultID(i int) TypeID        { return t.rec.results[i] }
+func (t Type) Result(i int) Type            { return t.pkg.Type(t.rec.results[i]) }
 
 // Op enumerates Layer-1 Go-semantic SSA operations (strictly shrunk by Stage 5 & 6).
 type Op uint16
@@ -283,7 +293,7 @@ type Value struct {
 	fn      *Func
 }
 
-func (v *Value) Type() *Type               { return v.fn.pkg.Type(v.TypeID) }
+func (v *Value) Type() Type                { return v.fn.pkg.Type(v.TypeID) }
 func (v *Value) NumArgs() int              { return int(v.argLen) }
 func (v *Value) ArgID(i int) ssa.ValueID   { return v.fn.args[v.argOff : v.argOff+uint32(v.argLen)][i] }
 func (v *Value) Arg(i int) *Value          { return v.fn.Value(v.ArgID(i)) }
@@ -361,7 +371,8 @@ func (fn *Func) ValueArg(v ssa.ValueID, i int) ssa.ValueID {
 func (fn *Func) ValueMem(v ssa.ValueID) ssa.ValueID { return fn.values[v].Mem }
 func (fn *Func) IsPhi(v ssa.ValueID) bool           { return fn.values[v].Op == OpPhi }
 
-func (fn *Func) Sig() *Type                  { return fn.pkg.Type(fn.SigID) }
+func (fn *Func) Pkg() *Package               { return fn.pkg }
+func (fn *Func) Sig() Type                   { return fn.pkg.Type(fn.SigID) }
 func (fn *Func) Entry() *Block               { return &fn.blocks[0] }
 func (fn *Func) Block(id ssa.BlockID) *Block { return &fn.blocks[id] }
 func (fn *Func) Value(id ssa.ValueID) *Value { return &fn.values[id] }
@@ -369,12 +380,17 @@ func (fn *Func) SuppressLoopPreempt() bool   { return fn.policy&PolicyNoLoopPree
 func (fn *Func) SkipCrossPkgInline() bool    { return fn.policy&PolicySkipCrossInl != 0 }
 func (fn *Func) IsExported() bool            { return fn.policy&PolicyExported != 0 }
 
-// Clone returns an isolated deep copy of fn's CFG/SSA arenas (sharing immutable
-// pkg type/symbol tables) so intra-stage transformation passes (opt, coro) can
-// mutate a private copy without ever affecting frozen canonical IR.
-func (fn *Func) Clone() *Func {
+// CloneInto returns an isolated deep copy of fn's CFG/SSA arenas bound explicitly
+// to target package dst (typically created via src.Derive()) so intra-stage
+// transformation passes (opt, coro) can rebind SigID to types that exist only in
+// dst and mutate private CFG/operand arenas without ever touching frozen upstream IR.
+// Panics if dst is nil.
+func (fn *Func) CloneInto(dst *Package) *Func {
 	if fn == nil {
 		return nil
+	}
+	if dst == nil {
+		panic("goir: Func.CloneInto requires a non-nil target Package")
 	}
 	cp := &Func{
 		Sym:            fn.Sym,
@@ -384,7 +400,7 @@ func (fn *Func) Clone() *Func {
 		blocks:         make([]Block, len(fn.blocks)),
 		values:         make([]Value, len(fn.values)),
 		args:           append([]ssa.ValueID(nil), fn.args...),
-		pkg:            fn.pkg,
+		pkg:            dst,
 	}
 	for i := range fn.blocks {
 		b := &fn.blocks[i]
@@ -507,7 +523,7 @@ func (s *RawSummary) Func(sym string) (FuncSummary, bool) {
 // Package is the frozen Stage 2 output (read-only during Stages 3-6).
 type Package struct {
 	PkgPath  string
-	types    []Type
+	types    []typeRecord
 	symbols  []string
 	Globals  []Global
 	Funcs    []*Func
@@ -516,9 +532,73 @@ type Package struct {
 	Summary  *RawSummary // Frozen L2 IPA metadata (cached on disk for Early Cutoff)
 }
 
-func (p *Package) Type(id TypeID) *Type   { return &p.types[id] }
+func (p *Package) NumTypes() int          { return len(p.types) }
+func (p *Package) Type(id TypeID) Type    { return Type{rec: &p.types[id], pkg: p} }
 func (p *Package) Symbol(id SymID) string { return p.symbols[id] }
 func (p *Package) Policy() PkgPolicy      { return PkgPolicy{pkgPath: p.PkgPath} }
+
+// Derive creates a new mutable output Package for Stage 4/5 transformations
+// initialized with isolated copies of p's type and symbol tables so appending
+// new types (such as transformed coroutine signatures) never aliases or mutates p.
+func (p *Package) Derive() *Package {
+	if p == nil {
+		return &Package{}
+	}
+	return &Package{
+		PkgPath:  p.PkgPath,
+		types:    slices.Clone(p.types),
+		symbols:  slices.Clone(p.symbols),
+		Globals:  slices.Clone(p.Globals),
+		InitSyms: slices.Clone(p.InitSyms),
+		Embeds:   slices.Clone(p.Embeds),
+		Summary:  p.Summary,
+	}
+}
+
+// AddBasicType appends a primitive Go-semantic type entry to a mutable Package.
+func (p *Package) AddBasicType(kind TypeKind, size, align int64) TypeID {
+	id := TypeID(len(p.types))
+	p.types = append(p.types, typeRecord{
+		id:    id,
+		kind:  kind,
+		size:  size,
+		align: align,
+	})
+	return id
+}
+
+// AddFuncType appends a new TypeFunc signature entry exclusively to p (copying
+// params and results slices so caller mutations cannot corrupt p's type table).
+func (p *Package) AddFuncType(params, results []TypeID, cc directive.CallConv, variadic bool) TypeID {
+	id := TypeID(len(p.types))
+	p.types = append(p.types, typeRecord{
+		id:       id,
+		kind:     TypeFunc,
+		callConv: cc,
+		variadic: variadic,
+		params:   slices.Clone(params),
+		results:  slices.Clone(results),
+	})
+	return id
+}
+
+// NewFunc creates a new empty Func bound to p and appends it to p.Funcs.
+func (p *Package) NewFunc(sym string, sigID TypeID) *Func {
+	fn := &Func{Sym: sym, SigID: sigID, pkg: p}
+	p.Funcs = append(p.Funcs, fn)
+	return fn
+}
+
+// AddFunc attaches fn to p (verifying fn is already bound to p).
+func (p *Package) AddFunc(fn *Func) {
+	if fn == nil {
+		return
+	}
+	if fn.pkg != p {
+		panic("goir: Func must be bound to target Package via CloneInto before AddFunc")
+	}
+	p.Funcs = append(p.Funcs, fn)
+}
 
 func (p *Package) Func(sym string) *Func {
 	for _, fn := range p.Funcs {

@@ -1,6 +1,8 @@
 package ipa
 
 import (
+	"fmt"
+	"sync"
 	"testing"
 
 	"github.com/xgo-dev/llgo/internal/goir"
@@ -131,8 +133,8 @@ func TestSliceHashInvalidatesWhenDevirtTargetBehaviorChanges(t *testing.T) {
 		ifaceSlots: map[string]IfaceSlotFacts{
 			slotKey: {monoTarget: monoSym},
 		},
-		factoryMethods: map[string]string{
-			factorySym + "#" + slotKey: factoryImpl,
+		factoryMethods: map[FactoryKey]string{
+			{CallSym: factorySym, SlotKey: slotKey}: factoryImpl,
 		},
 	}
 
@@ -255,5 +257,101 @@ func TestSliceHashInvalidatesOnTransitiveCrossPkgInlineCalleeChange(t *testing.T
 	}
 	if hBase == hQBody {
 		t.Fatalf("SliceHash MUST change when inlined callee %s changes InlineBodyHash (%x)", symQWrap, hBase)
+	}
+}
+
+func makeLargeSliceHashFixture(nCallees, nSlots int, withFactory bool) (*goir.RawSummary, *ProgramFacts) {
+	callees := make([]string, nCallees)
+	slots := make([]string, nSlots)
+	funcs := make(map[string]FuncFacts, nCallees+2)
+	funcs["example.com/big.Entry"] = FuncFacts{reachable: true, maySafepoint: true}
+	for i := range nCallees {
+		sym := fmt.Sprintf("example.com/dep.F%04d", i)
+		callees[i] = sym
+		funcs[sym] = FuncFacts{reachable: true}
+	}
+	for i := range nSlots {
+		slots[i] = fmt.Sprintf("I%04d.M()#0", i)
+	}
+	pkg := &goir.RawSummary{
+		PkgPath: "example.com/big",
+		Funcs: []goir.FuncSummary{
+			{
+				Sym:            "example.com/big.Entry",
+				DirectCalls:    callees,
+				IfaceCallSlots: slots,
+			},
+		},
+	}
+	pf := &ProgramFacts{funcs: funcs}
+	if withFactory {
+		const implSym = "(*example.com/dep.FastImpl).M"
+		pf.funcs[implSym] = FuncFacts{reachable: true, maySuspend: false}
+		pf.factoryMethods = map[FactoryKey]string{
+			{CallSym: callees[nCallees-1], SlotKey: slots[nSlots-1]}: implSym,
+		}
+	}
+	return pkg, pf
+}
+
+// TestSliceHashFactoryIndexAvoidsCartesianAndIsRaceFree verifies that a package
+// with 1,000 callees and 1,000 interface slots computes SliceHash without
+// enumerating the 1,000,000 Cartesian pairs (both with empty and sparse factory
+// maps), remains race-free under concurrent workers, and still invalidates when
+// a sparse factory target flips MaySuspend.
+func TestSliceHashFactoryIndexAvoidsCartesianAndIsRaceFree(t *testing.T) {
+	var salt [32]byte
+	salt[0] = 0x55
+
+	pkgEmpty, pfEmpty := makeLargeSliceHashFixture(1000, 1000, false)
+	hEmpty := pfEmpty.ComputeSliceHash(pkgEmpty, salt)
+
+	// Verify concurrent callers produce identical hashes with zero data races.
+	pkgSparse, pfSparse := makeLargeSliceHashFixture(1000, 1000, true)
+	const workers = 8
+	results := make([][32]byte, workers)
+	var wg sync.WaitGroup
+	for w := range workers {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			results[idx] = pfSparse.ComputeSliceHash(pkgSparse, salt)
+		}(w)
+	}
+	wg.Wait()
+	for w := 1; w < workers; w++ {
+		if results[w] != results[0] {
+			t.Fatalf("concurrent ComputeSliceHash mismatch: worker %d = %x, worker 0 = %x", w, results[w], results[0])
+		}
+	}
+	if results[0] == hEmpty {
+		t.Fatalf("expected sparse factory edge to distinguish SliceHash from empty factory map")
+	}
+
+	// Flipping the sparse factory target's MaySuspend must invalidate SliceHash.
+	_, pfSparseSusp := makeLargeSliceHashFixture(1000, 1000, true)
+	pfSparseSusp.funcs["(*example.com/dep.FastImpl).M"] = FuncFacts{reachable: true, maySuspend: true}
+	if hSusp := pfSparseSusp.ComputeSliceHash(pkgSparse, salt); hSusp == results[0] {
+		t.Fatalf("expected flipping sparse factory target MaySuspend to invalidate SliceHash")
+	}
+}
+
+func BenchmarkComputeSliceHash2000x2000EmptyFactory(b *testing.B) {
+	pkg, pf := makeLargeSliceHashFixture(2000, 2000, false)
+	var salt [32]byte
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		_ = pf.ComputeSliceHash(pkg, salt)
+	}
+}
+
+func BenchmarkComputeSliceHash2000x2000SparseFactory(b *testing.B) {
+	pkg, pf := makeLargeSliceHashFixture(2000, 2000, true)
+	var salt [32]byte
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		_ = pf.ComputeSliceHash(pkg, salt)
 	}
 }

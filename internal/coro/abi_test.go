@@ -1,7 +1,11 @@
 package coro
 
 import (
+	"os"
+	"os/exec"
 	"runtime"
+	"slices"
+	"strings"
 	"testing"
 	"unsafe"
 
@@ -12,16 +16,15 @@ import (
 // internal/runtime/gc root scanning agree byte-for-byte across all three LLGo
 // target data models (ILP32, Wasm32 W32/J32 with 64-bit Go word storage & 32-bit
 // physical addresses, and LP64/J64), on the host architecture's actual
-// unsafe.Sizeof/Offsetof (including GOOS=wasip1 GOARCH=wasm and GOOS=linux GOARCH=386),
+// unsafe.Sizeof/Offsetof (including W32, J32, J64 memory64, and linux/386),
 // and on PtrBitmap bit 0 marking the Child pointer root at word 0.
 func TestCoroGCFrameHeaderABI(t *testing.T) {
-	// 1. Verify host CoroFrameHeader matches HostCoroFrameABI() on 32-bit, Wasm32, and 64-bit hosts.
+	// 1. Verify host CoroFrameHeader matches HostCoroFrameABI() on 32-bit, W32/J32, J64, and 64-bit hosts.
 	var hdr gc.CoroFrameHeader
 	hostABI := gc.HostCoroFrameABI()
-	if runtime.GOARCH == "wasm" {
-		if hostABI.WordSize != 8 || hostABI.AddrSize != 4 || hostABI.HeaderSize != 24 {
-			t.Fatalf("wasm host ABI = %+v, want WordSize=8 AddrSize=4 HeaderSize=24", hostABI)
-		}
+	wantWordSize := int64(unsafe.Sizeof(unsafe.Pointer(nil)))
+	if hostABI.WordSize != wantWordSize || hostABI.AddrSize != expectedHostAddrSize {
+		t.Fatalf("host ABI = %+v, want WordSize=%d AddrSize=%d", hostABI, wantWordSize, expectedHostAddrSize)
 	}
 	hostFL := NewFrameLayout(hostABI.WordSize, hostABI.AddrSize)
 	if hostFL.ABI != hostABI {
@@ -46,7 +49,7 @@ func TestCoroGCFrameHeaderABI(t *testing.T) {
 	// 2. Verify all three target data models explicitly:
 	//    - 32bit_ilp32 (386, Cortex-M, riscv32): WordSize=4, AddrSize=4 -> 16B header, Resume@4, State@8, Flags@12
 	//    - wasm32_w32_j32 (wasip1/wasm, js/wasm): WordSize=8, AddrSize=4 -> 24B header, Resume@8, State@16, Flags@20
-	//    - 64bit_lp64 (amd64, arm64, J64):       WordSize=8, AddrSize=8 -> 24B header, Resume@8, State@16, Flags@20
+	//    - 64bit_lp64_j64 (amd64, arm64, J64):    WordSize=8, AddrSize=8 -> 24B header, Resume@8, State@16, Flags@20
 	cases := []struct {
 		name         string
 		wordSize     int64
@@ -58,7 +61,7 @@ func TestCoroGCFrameHeaderABI(t *testing.T) {
 	}{
 		{"32bit_ilp32", 4, 4, 16, 4, 8, 12},
 		{"wasm32_w32_j32", 8, 4, 24, 8, 16, 20},
-		{"64bit_lp64", 8, 8, 24, 8, 16, 20},
+		{"64bit_lp64_j64", 8, 8, 24, 8, 16, 20},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -83,6 +86,47 @@ func TestCoroGCFrameHeaderABI(t *testing.T) {
 			}
 			if fl.HasPtrAtWord(1) {
 				t.Fatalf("PtrBitmap %v must NOT mark Resume word 1 as a GC pointer", fl.PtrBitmap)
+			}
+		})
+	}
+}
+
+// TestHostCoroFrameABIBuildTagSelection verifies that Go build constraints select
+// the exact physical-address width file for W32 (wasip1/wasm), J32 (js/wasm),
+// J64 (js/wasm + llgo.wasm.emscripten.memory64), and ILP32 (linux/386).
+func TestHostCoroFrameABIBuildTagSelection(t *testing.T) {
+	if runtime.GOARCH == "wasm" {
+		t.Skip("go list unavailable inside wasm guest")
+	}
+	cases := []struct {
+		name     string
+		goos     string
+		goarch   string
+		tags     string
+		wantFile string
+		forbid   string
+	}{
+		{"w32_wasip1", "wasip1", "wasm", "", "abi_wasm.go", "abi_default.go"},
+		{"j32_emscripten", "js", "wasm", "llgo.wasm.emscripten", "abi_wasm.go", "abi_default.go"},
+		{"j64_memory64", "js", "wasm", "llgo.wasm.emscripten,llgo.wasm.emscripten.memory64", "abi_default.go", "abi_wasm.go"},
+		{"ilp32_linux_386", "linux", "386", "", "abi_default.go", "abi_wasm.go"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			args := []string{"list", "-f", "{{range .GoFiles}}{{.}} {{end}}"}
+			if tc.tags != "" {
+				args = append(args, "-tags="+tc.tags)
+			}
+			args = append(args, "../runtime/gc")
+			cmd := exec.Command("go", args...)
+			cmd.Env = append(os.Environ(), "GOOS="+tc.goos, "GOARCH="+tc.goarch)
+			out, err := cmd.CombinedOutput()
+			if err != nil {
+				t.Fatalf("go list %v failed: %v\n%s", args, err, out)
+			}
+			files := strings.Fields(string(out))
+			if !slices.Contains(files, tc.wantFile) || slices.Contains(files, tc.forbid) {
+				t.Fatalf("selected GoFiles=%v, want %q and not %q", files, tc.wantFile, tc.forbid)
 			}
 		})
 	}

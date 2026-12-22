@@ -238,7 +238,8 @@ func (p *Package) Type(t gotypes.Type) *Type {
 	}
 	if p != nil {
 		if h, ok := p.typesMap[t]; ok {
-			return h
+			cp := *h
+			return &cp
 		}
 	}
 	return &Type{raw: t, pkg: p}
@@ -253,7 +254,8 @@ func (p *Package) Object(obj gotypes.Object) *Object {
 	}
 	if p != nil {
 		if h, ok := p.objectsMap[obj]; ok {
-			return h
+			cp := *h
+			return &cp
 		}
 	}
 	return &Object{raw: obj, typ: p.Type(obj.Type())}

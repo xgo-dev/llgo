@@ -3,6 +3,7 @@ package goir
 import (
 	"testing"
 
+	"github.com/xgo-dev/llgo/directive"
 	"github.com/xgo-dev/llgo/internal/ssa"
 )
 
@@ -148,8 +149,30 @@ func TestArgIDBoundsCheckAndFuncCloneIsolation(t *testing.T) {
 		_ = view.ValueArg(2, 1)
 	})
 
-	// Verify Clone produces a fully isolated mutable copy leaving orig untouched.
-	cloned := orig.Clone()
+	// Verify CloneInto binds an explicit derived target Package, keeps orig arenas
+	// untouched, and supports rebinding SigID to a signature that exists ONLY in dst.
+	src := &Package{PkgPath: "demo"}
+	_ = src.AddBasicType(TypeVoid, 0, 1)     // TypeID 0
+	i32 := src.AddBasicType(TypeInt32, 4, 4) // TypeID 1
+	i64 := src.AddBasicType(TypeInt64, 8, 8) // TypeID 2
+	origSig := src.AddFuncType([]TypeID{i32}, []TypeID{i32}, directive.CallConvGo, false)
+	orig.pkg = src
+	orig.SigID = origSig
+	src.AddFunc(orig)
+
+	assertPanics("CloneInto(nil)", func() { _ = orig.CloneInto(nil) })
+
+	dst := src.Derive()
+	// Allocate a brand-new signature ONLY in dst (out of range in src.types!).
+	newSigOnlyInDst := dst.AddFuncType([]TypeID{i64, i32}, []TypeID{i64}, directive.CallConvGo, false)
+	if int(newSigOnlyInDst) < src.NumTypes() {
+		t.Fatalf("newSigOnlyInDst (%d) must be out of range of src.NumTypes() (%d)", newSigOnlyInDst, src.NumTypes())
+	}
+
+	cloned := orig.CloneInto(dst)
+	cloned.SigID = newSigOnlyInDst
+	dst.AddFunc(cloned)
+
 	cloned.args[0] = 99
 	cloned.blocks[0].values[0] = 77
 	if got := orig.Value(2).ArgID(0); got != 1 {
@@ -162,25 +185,25 @@ func TestArgIDBoundsCheckAndFuncCloneIsolation(t *testing.T) {
 		t.Fatalf("cloned.Value(2).ArgID(0) = %d, want 99", got)
 	}
 
-	// Verify shared Type metadata is read-only and rebinding clone.SigID leaves orig.Sig() intact.
-	pkg := &Package{PkgPath: "demo"}
-	pkg.types = []Type{
-		{id: 0, kind: TypeVoid, pkg: pkg},
-		{id: 1, kind: TypeInt32, pkg: pkg},
-		{id: 2, kind: TypeInt64, pkg: pkg},
-		{id: 3, kind: TypeFunc, params: []TypeID{1}, results: []TypeID{1}, pkg: pkg},
-		{id: 4, kind: TypeFunc, params: []TypeID{2}, results: []TypeID{2}, pkg: pkg},
+	// Verify cloned.Sig() resolves against dst (never panicking on src's smaller type table)
+	// and orig.Sig() remains bound to src and intact.
+	if cloned.Pkg() != dst || orig.Pkg() != src {
+		t.Fatalf("unexpected package bindings: orig=%p src=%p cloned=%p dst=%p", orig.Pkg(), src, cloned.Pkg(), dst)
 	}
-	orig.pkg = pkg
-	orig.SigID = 3
-	c2 := orig.Clone()
-	c2.SigID = 4
-	if orig.Sig().Kind() != TypeFunc || orig.Sig().NumParams() != 1 || orig.Sig().ParamID(0) != 1 || orig.Sig().ResultID(0) != 1 {
-		t.Fatalf("orig.Sig() corrupted after mutating cloned SigID: kind=%v params=%d p0=%d r0=%d",
+	if orig.Sig().Kind() != TypeFunc || orig.Sig().NumParams() != 1 || orig.Sig().ParamID(0) != i32 || orig.Sig().ResultID(0) != i32 {
+		t.Fatalf("orig.Sig() corrupted after cloning into dst: kind=%v params=%d p0=%d r0=%d",
 			orig.Sig().Kind(), orig.Sig().NumParams(), orig.Sig().ParamID(0), orig.Sig().ResultID(0))
 	}
-	if c2.Sig().ID() != 4 || c2.Sig().ParamID(0) != 2 || c2.Sig().ResultID(0) != 2 {
-		t.Fatalf("expected cloned Sig() to point to new TypeID 4, got id=%d p0=%d r0=%d",
-			c2.Sig().ID(), c2.Sig().ParamID(0), c2.Sig().ResultID(0))
+	if cloned.Sig().ID() != newSigOnlyInDst || cloned.Sig().NumParams() != 2 || cloned.Sig().ParamID(0) != i64 || cloned.Sig().ResultID(0) != i64 {
+		t.Fatalf("expected cloned.Sig() to resolve newSigOnlyInDst=%d in dst, got id=%d params=%d p0=%d r0=%d",
+			newSigOnlyInDst, cloned.Sig().ID(), cloned.Sig().NumParams(), cloned.Sig().ParamID(0), cloned.Sig().ResultID(0))
+	}
+
+	// Reassigning a retrieved Type value handle cannot mutate src or dst type tables.
+	sigCopy := cloned.Sig()
+	sigCopy = dst.Type(0)
+	_ = sigCopy
+	if cloned.Sig().ID() != newSigOnlyInDst || cloned.Sig().ParamID(0) != i64 {
+		t.Fatalf("reassigning local Type handle altered cloned.Sig(): id=%d", cloned.Sig().ID())
 	}
 }
