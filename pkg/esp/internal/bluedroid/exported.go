@@ -478,6 +478,26 @@ func osalEventPost(base uintptr, id int32, data uintptr, size uintptr, tickMs ui
 					println("[w43] ", line)
 				}
 			}
+			// TXQ control/status: hal_mac_txq_enable sets bits 22..23 of
+			// the word at 0x20104D70+q*16; the mtx activity counters live
+			// at 0x20104C00..0x4CFF. Both read from the MAC-active id=43
+			// context.
+			for off := uint32(0); off < 0x60; off += 32 {
+				line := "TXQ" + hexU(uintptr(off)) + ":"
+				for k := uint32(0); k < 32; k += 4 {
+					v := *(*uint32)(unsafe.Pointer(uintptr(0x20104d00 + off + k)))
+					line += " " + hexU(uintptr(v))
+				}
+				println("[w43] ", line)
+			}
+			for off := uint32(0); off < 0x40; off += 32 {
+				line := "MTX" + hexU(uintptr(off)) + ":"
+				for k := uint32(0); k < 32; k += 4 {
+					v := *(*uint32)(unsafe.Pointer(uintptr(0x20104c00 + off + k)))
+					line += " " + hexU(uintptr(v))
+				}
+				println("[w43] ", line)
+			}
 			if id == 43 {
 				s43Count++
 				// BB words that differ from the IDF working dump: 0x704c
