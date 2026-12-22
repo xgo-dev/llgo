@@ -60,6 +60,27 @@ func (p Profile) Caps() GCModeCaps {
 	}
 }
 
+// Coroutine Frame ABI Contract (shared and cross-tested with internal/coro).
+// Both coro frame generation and GC root scanning MUST agree on this fixed 24-byte
+// uniform header and pointer-first slot packing layout.
+const (
+	CoroFrameHeaderSize   = 24 // {Child ptr @0, Resume u64 @8, State i32 @16, Flags u32 @20}
+	CoroFrameChildOffset  = 0  // [GC ptr] pointer to suspended child frame
+	CoroFrameResumeOffset = 8  // [non-GC] resume function address
+	CoroFrameStateOffset  = 16 // [non-GC] 1-based suspend-site state ID
+	CoroFrameFlagsOffset  = 20 // [non-GC] frame flags (e.g. cframe vs heap)
+	CoroFrameAlign        = 8
+)
+
+// CoroFrameHeader mirrors the exact memory layout at the start of every stackless
+// coroutine frame scanned by RootProvider.ForEachGRoot.
+type CoroFrameHeader struct {
+	Child  unsafe.Pointer
+	Resume uintptr
+	State  int32
+	Flags  uint32
+}
+
 // ShadowFrame is the compiler-lowered shrink-wrapped precise root header on the OS stack.
 type ShadowFrame struct {
 	Prev    *ShadowFrame

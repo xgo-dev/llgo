@@ -7,18 +7,20 @@
 
 ---
 
-## 1. Core Architectural Principle: Zero-Backtracking Monotonic Lowering
+## 1. Core Architectural Principle: Zero-Backtracking Cross-Stage Pipeline & IR Ownership
 
-LLGo NewGen prevents cross-stage pass oscillation structurally through four hard rules:
+LLGo NewGen prevents cross-stage pass oscillation and shared-IR aliasing bugs structurally through four hard rules:
 1. **Two Physically Distinct IR Packages (`internal/goir` and `internal/lir`)**: Go's type system prevents backends from ever receiving an unlowered Go op.
-2. **One-Way Package `import` DAG** (compile-time verified by `go build`):
+2. **Mechanically Enforced One-Way `import` DAG** (verified by [internal/arch_test.go](../../../internal/arch_test.go)):
    ```text
    types -> internal/goir -> internal/ipa -> internal/opt -> internal/coro -> internal/lower -> internal/lir -> internal/backend/llvm
    ```
-   `internal/lower` **cannot import** `internal/opt` or `internal/coro`; `internal/backend` and `internal/backend/llvm` import **only** `internal/lir` and `target`.
-3. **Immutable Stage Snapshots & Object-Oriented Handles**: Each stage produces a frozen package/module snapshot backed by flat cache-friendly arenas, while exposing clean OO methods directly on entities (`typ.HasHostLayout()`, `fn.DomTree()`, `fn.Verify()`, `val.Args()`, `facts.Func(sym).MaySuspend()`, `cgu.Verify()`) rather than procedural side-table helpers.
-4. **Optimal Topological Pass Order (Each Major Pass Runs Exactly Once)**:
-   - Pure-metadata `ipa` runs **before** `opt`, so `opt` executes `Specialize/Devirt/Inline` first and then runs **one** `Escape`, **one** `Prove (BCE+NilElim)`, and **one** `Loop Strip-Mining` on the final post-inline CFG.
+   Because `go build` only rejects import *cycles* and does not prevent illegal acyclic layer skips, `internal/arch_test.go` enforces the exact allowed import matrix in `go test` (`internal/lower` cannot import `internal/opt` or `internal/coro`; `internal/lir` imports only `internal/ssa`; `internal/backend` imports only `internal/lir` + `target`).
+3. **Explicit Frozen-In / Fresh-Out Ownership & Analysis Invalidation**:
+   - **Frozen Snapshots**: Once Stage 2 emits a canonical `*goir.Package` (cached in L2 and shared concurrently across multiple targets such as `a.test` and `b.test`), it is strictly **read-only**. Raw mutable backing slices are never leaked (`Func.Blocks()` is omitted in favor of `NumBlocks()`/`Block(id)`; operands are read via `NumArgs()`/`ArgID(i)`/`Arg(i)`).
+   - **Private Mutable Clones for Transformation Stages**: Stage 4 (`opt`) and Stage 5 (`coro.Lower`) consume frozen `*goir.Package` strictly read-only, clone only modified functions via `fn.Clone()` (sharing immutable `Type`/`Symbol`/`EmbedBlob` tables), and freeze a new `*goir.Package` on exit.
+   - **Cross-Stage One-Way vs. Intra-Stage Recomputation**: Downstream stages never call back into upstream stages; however, **within a single stage** (e.g., inside Stage 4 `opt` after inlining), passes mutate their private cloned `Func` and recompute caller-owned `DomTree`/`Loops`/`Liveness` snapshots and lightweight `Mem2Reg`/DCE cleanup as needed before freezing the stage output.
+4. **Optimal Topological Pass Order**: Pure-metadata `ipa` runs **before** `opt`, so `opt` executes `Specialize/Devirt/Inline` first and then runs `Escape`, `Prove (BCE+NilElim)`, and `Loop Strip-Mining` on the final post-inline CFG.
 
 ---
 
@@ -29,7 +31,7 @@ All IR data structures, opcodes, and object-oriented methods live directly in th
 | Layer / Package | Source Definition | Imports (Strictly One-Way) | Highlights |
 |---|---|---|---|
 | **Shared SSA Lib** (`internal/ssa`) | [internal/ssa/ssa.go](../../../internal/ssa/ssa.go) | *(stdlib none)* | `FuncView` (exposing both `ValueArgs` and `ValueMem` so `VerifySSA` validates memory-token dominance), `BlockView`, `DomTree` (`Dominates()`, `Frontier()`, `Loops()`, `VerifySSA()`), `Loop`, `Liveness` (`Interference()`), `InterferenceGraph` |
-| **Layer 1: GoIR** (`internal/goir`) | [internal/goir/goir.go](../../../internal/goir/goir.go) | `directive`, `types`, `internal/ssa` | Arena-backed Go-semantic SSA (`Type`, `Value`, `Block`, `Func`, `Global`, `FuncSummary`/`IfaceImpl`/`RawSummary`, `Package`); OO accessors (`t.HasHostLayout()`, `v.Args()`, `v.IsNoScan()`, `fn.DomTree()`, `fn.Loops()`, `fn.Verify()`, `pkg.Policy().SuppressLoopPreempt()`, `g.IsTLS()`, `g.IsGLS()`); exposes `ValueMem` to `ssa.FuncView` and carries local safepoint/loop/escape/RTA facts in `RawSummary` |
+| **Layer 1: GoIR** (`internal/goir`) | [internal/goir/goir.go](../../../internal/goir/goir.go) | `directive`, `types`, `internal/ssa` | Arena-backed Go-semantic SSA (`Type`, `Value`, `Block`, `Func`, `Global`, `FuncSummary`/`IfaceImpl`/`RawSummary`, `Package`); read-only OO accessors (`t.HasHostLayout()`, `v.NumArgs()`/`v.Arg(i)`, `v.IsNoScan()`, `fn.NumBlocks()`/`fn.Block(id)`, `fn.Clone()`, `fn.DomTree()`, `fn.Loops()`, `fn.Verify()`, `pkg.Policy().SuppressLoopPreempt()`, `g.IsTLS()`, `g.IsGLS()`); exposes `ValueMem` to `ssa.FuncView` and carries local safepoint/indirect-call/loop/escape/RTA facts in `RawSummary` |
 | **Stage 3: IPA** (`internal/ipa`) | [internal/ipa/ipa.go](../../../internal/ipa/ipa.go) | `internal/goir` | Frozen `ProgramFacts` (`Func(sym)` → `FuncFacts`, `IfaceSlot(k)` → `IfaceSlotFacts`, `FactoryMethod()`, `SliceHash(pkgPath)`), `EscapeSummary` (`ParamEscapes()`, `ParamAliasesReturn()`, `EnvFieldEscapes()`) |
 | **Layer 2: LIR** (`internal/lir`) | [internal/lir/lir.go](../../../internal/lir/lir.go) | `internal/ssa` | Pure physical SSA (`PhysType`, slim `FuncSpec`, `ParamSpec`, `Func`, `Block`, `Value`, `Global` with `TLSModel`, `Reloc`, `CGU`); zero Go/Coro/Defer ops; `cgu.Verify()` hard gate |
 
@@ -60,7 +62,14 @@ Runs a fast fixed-point over `[]*goir.RawSummary` **without mutating any IR** ([
 - **Exact `MaySuspend` & `MaySafepoint` / `IsPureLeaf` Closures**: Proves minimal suspending set for zero-overhead non-suspending fast paths and pure-leaf functions needing zero GC shadow frames. Any function containing an unresolved indirect call through a function value (`FuncSummary.HasIndirectCall == true`, e.g., `func run(f func()) { f() }`) conservatively propagates `MaySafepoint = true` and `MaySuspend = true` (disqualifying `IsPureLeaf`).
 - **Closed-World RTA Concrete Types & Modular Factory-Return Map**: Populates `IfaceSlotFacts` (1-target monomorphic and 2-target bimorphic guarded WPD) plus `FactoryMethod` (e.g., `crypto/sha256.New() -> *Digest`).
 - **Interprocedural Escape Summaries**: Fixed-point propagation of `EscapeSummary` (`ParamEscapes`, `ParamAliasesReturn`, `EnvFieldEscapes`, and closed-world interface method escape summaries).
-- **Early Cutoff Digest (`facts.SliceHash(pkgPath)`)**: Hashed into Stage 4–6 cache keys so upstream edits that leave exported `ProgramFacts` unchanged stop downstream rebuild cascades completely.
+- **Exact Assumption-Closure Cache Digest (`facts.ComputeSliceHash(pkgSummary, buildConfigSalt)`)**:
+  - Stage 1 (`L1 ExportData`) and Stage 2 (`Canonical goir.Package` + `L2 RawSummary`) are **program-independent** and 100% shared across all binaries/tests.
+  - Stage 4–7 outputs (`.o`/`.bc`) depend on closed-world facts and are keyed by **`ProgramFacts.SliceHash(pkgPath)`**, which hashes **every whole-program assumption consumed when compiling `pkgPath`**:
+    1. Each own function's resolved `FuncFacts` (`Reachable`, `MaySuspend`, `MaySafepoint`, `IsPureLeaf`, `Escape`);
+    2. Every direct callee's `FuncFacts` and `FactoryMethod` across all `DirectCalls` in `pkgPath`;
+    3. Every `IfaceSlotFacts` (monomorphic/bimorphic target & escape) for every `IfaceCallSlots` entry invoked by `pkgPath`;
+    4. Program-wide flags affecting codegen (`HasCCallback`) plus `buildConfigSalt` (`Target`, `OptLevel`, `CoroMode`, `GCModeCaps`, etc.).
+  - **Cross-Test-Binary Soundness (`a.test` vs. `b.test` sharing `p`)**: Verified by [internal/ipa/ipa_test.go](../../../internal/ipa/ipa_test.go) — if `a.test` and `a2.test` agree on all assumptions consumed by `p`, `SliceHash("p")` matches and L3 `.o` is safely reused; if `b.test` introduces a second implementation `B` for `p`'s interface slot (invalidating monomorphic devirt to `A.M`), `SliceHash("p")` changes automatically so `b.test` shares L1/L2 canonical GoIR while compiling a distinct Stage 4–7 `.o`.
 
 ---
 

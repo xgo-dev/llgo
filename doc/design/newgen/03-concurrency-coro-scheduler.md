@@ -24,9 +24,14 @@ The concurrency strategy is fixed at compile time (`-coro=stackless|stackful|pth
 | **`stackful`** | Skips splitting; lowers `OpGoSpawn` to `runtime.newproc` | Pooled per-G stacks (size configurable via `-goroutine-stack-size` / target `default-stack-size`) with guard pages + tiny arch context-switch asm on the **same `G/M/P` work-stealing scheduler** | C libraries requiring deep re-entrant native stacks across yields |
 | **`pthread`** | Skips splitting; lowers `OpGoSpawn` to pooled OS thread + `G` binding | 1:1 OS thread per G (stack configurable via `-goroutine-stack-size` / `-pthread-stack-size`); parks via `futex`/`ulock`/`WaitOnAddress`; optional `P` token cap for `GOMAXPROCS` | `-asan`/`-race` debugging, minimal-transform diagnostics, strict OS-thread affinity |
 
-### 2.2 Stage 5 Coroutine Types & Shared `G` Hot Prefix
+### 2.2 Stage 5 Coroutine Types, Shared `coro` ↔ `runtime/gc` Frame ABI & `G` Hot Prefix
 
-Concrete Stage 5 concurrency definitions live in [internal/coro/coro.go](../../../internal/coro/coro.go) (`Mode` with `NeedsSplitting()`/`UsesNativeStack()`, `SuspendSite.NeedsLoopSplit()`, `FrameSlot.HasPointers()`, `FrameLayout` with `UsesCFrame()`/`HasPointers()`/`HasLoopSuspend()`/`PtrSlots()`, and `Lower`).
+Concrete Stage 5 concurrency definitions live in [internal/coro/coro.go](../../../internal/coro/coro.go) (`Mode` with `NeedsSplitting()`/`UsesNativeStack()`, `SuspendSite.NeedsLoopSplit()`, `FrameSlot.HasPointers()`, `FrameLayout` with `UsesCFrame()`/`HasPointers()`/`HasLoopSuspend()`/`PtrSlots()`, and frozen-in / fresh-out `Lower`).
+
+**Shared `coro` ↔ `runtime/gc` ABI Contract** (cross-tested by [internal/coro/abi_test.go](../../../internal/coro/abi_test.go) against [internal/runtime/gc/gc.go](../../../internal/runtime/gc/gc.go)):
+- Both Stage 5 frame layout generation and GC root scanning (`RootProvider.ForEachGRoot`) share the fixed 24-byte `gc.CoroFrameHeader` layout (`Child` GC ptr `@0`, `Resume` u64 `@8`, `State` i32 `@16`, `Flags` u32 `@20`, 8-byte alignment).
+- All GC pointer slots are packed contiguously right after the header so `[0, PtrData)` and `PtrBitmap` cover every live pointer root deterministically.
+- On every exceptional exit, `internal/lower` and `lir.CGU.Verify()` enforce balanced `ShadowFrame` pops and `in_c_since` exit transitions before Go `defer`/catch execution.
 
 At runtime, all three modes share an identical cache-line-friendly hot prefix on `runtime.g` (`gcFrame`, `suspFrame`, `m`, `deferTop`, `dstackPtr`, `cframePtr`, `noSuspendDepth`, `status`, `goid`), while mode-specific fields (`stackful` stack bounds / `pthread` handle) live conditionally at the tail via build tags so `stackless` never pays cache-line bloat.
 

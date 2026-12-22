@@ -72,8 +72,13 @@ type Type struct {
 	pkg        *Package
 }
 
-func (t *Type) GoType() gotypes.Type         { return t.raw }
-func (t *Type) Underlying() *Type            { return t.pkg.Type(t.raw.Underlying()) }
+func (t *Type) GoType() gotypes.Type { return t.raw }
+func (t *Type) Underlying() *Type {
+	if t == nil || t.raw == nil {
+		return nil
+	}
+	return t.pkg.Type(t.raw.Underlying())
+}
 func (t *Type) HasHostLayout() bool          { return t.hostLayout }
 func (t *Type) CallConv() directive.CallConv { return t.callConv }
 func (t *Type) IsNativeFunc() bool           { return t.callConv.IsNative() }
@@ -128,7 +133,9 @@ func (c *Config) Check(
 }
 
 // Package is the FROZEN, READ-ONLY checked package snapshot produced by Config.Check.
-// All internal maps are unexported and immutable after Check returns (lock-free reads).
+// Standard go/types.Type and go/types.Object remain the inter-tool exchange currency;
+// Package.Type(t) and Package.Object(obj) return nil-safe, read-only OO query handles
+// exposing LLGo layout, calling-convention, storage-class, and linkage semantics.
 type Package struct {
 	raw        *gotypes.Package
 	typesMap   map[gotypes.Type]*Type
@@ -138,21 +145,39 @@ type Package struct {
 	diags      []diag.Diagnostic
 }
 
-func (p *Package) GoPackage() *gotypes.Package       { return p.raw }
-func (p *Package) Path() string                      { return p.raw.Path() }
-func (p *Package) Type(t gotypes.Type) *Type         { return p.typesMap[t] }
-func (p *Package) Object(obj gotypes.Object) *Object { return p.objectsMap[obj] }
-func (p *Package) ExportData() []byte                { return p.exportData }
-func (p *Package) ExportHash() [32]byte              { return p.exportHash }
-func (p *Package) Diagnostics() []diag.Diagnostic    { return p.diags }
+func (p *Package) GoPackage() *gotypes.Package    { return p.raw }
+func (p *Package) Path() string                   { return p.raw.Path() }
+func (p *Package) ExportData() []byte             { return p.exportData }
+func (p *Package) ExportHash() [32]byte           { return p.exportHash }
+func (p *Package) Diagnostics() []diag.Diagnostic { return p.diags }
+
+// Type returns a nil-safe OO query handle for any stdlib go/types.Type.
+func (p *Package) Type(t gotypes.Type) *Type {
+	if p != nil {
+		if h, ok := p.typesMap[t]; ok {
+			return h
+		}
+	}
+	return &Type{raw: t, pkg: p}
+}
+
+// Object returns a nil-safe OO query handle for any stdlib go/types.Object.
+func (p *Package) Object(obj gotypes.Object) *Object {
+	if p != nil {
+		if h, ok := p.objectsMap[obj]; ok {
+			return h
+		}
+	}
+	return &Object{raw: obj}
+}
 
 func (p *Package) Lookup(name string) *Object {
-	if p.raw == nil || p.raw.Scope() == nil {
+	if p == nil || p.raw == nil || p.raw.Scope() == nil {
 		return nil
 	}
 	obj := p.raw.Scope().Lookup(name)
 	if obj == nil {
 		return nil
 	}
-	return p.objectsMap[obj]
+	return p.Object(obj)
 }

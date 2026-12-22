@@ -28,16 +28,18 @@ const (
 )
 
 // Config configures workspace resolution, build tags, overlays, and load granularity.
+// It depends ONLY on *toolchain.GoToolchain so IDE/frontend loading succeeds on
+// machines without LLVM or any native C/linker toolchain installed.
 type Config struct {
-	Dir       string
-	Target    *target.Spec
-	Toolchain *toolchain.Set
-	BuildTags []string
-	ModMode   string            // "" | "readonly" | "vendor" | "mod"
-	ModFile   string            // Optional -modfile override
-	Overlay   map[string][]byte // Virtual files (runtime overlay, IDE/xgo buffers)
-	Tests     bool              // Include internal & external _test packages
-	Mode      LoadMode          // Used by Load(); ignored by LoadGraph()
+	Dir         string
+	Target      *target.Spec
+	GoToolchain *toolchain.GoToolchain
+	BuildTags   []string
+	ModMode     string            // "" | "readonly" | "vendor" | "mod"
+	ModFile     string            // Optional -modfile override
+	Overlay     map[string][]byte // Virtual files (runtime overlay, IDE/xgo buffers)
+	Tests       bool              // Include internal & external _test packages
+	Mode        LoadMode          // Used by Load(); ignored by LoadGraph()
 }
 
 // GraphNode is the lightweight metadata unit returned by Config.LoadGraph

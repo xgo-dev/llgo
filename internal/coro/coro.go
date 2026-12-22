@@ -5,6 +5,7 @@ package coro
 import (
 	"github.com/xgo-dev/llgo/internal/goir"
 	"github.com/xgo-dev/llgo/internal/ipa"
+	"github.com/xgo-dev/llgo/internal/runtime/gc"
 	"github.com/xgo-dev/llgo/internal/ssa"
 )
 
@@ -60,15 +61,27 @@ type FrameSlot struct {
 func (s *FrameSlot) HasPointers() bool { return s.hasPtr }
 
 // FrameLayout defines the exact heap or Per-G cframe layout for one stackless function.
+// HeaderBytes MUST equal gc.CoroFrameHeaderSize (24 bytes) and pointer slots MUST be
+// packed contiguously right after the header so PtrData covers [0, PtrData).
 type FrameLayout struct {
-	HeaderBytes int64 // Fixed 24B uniform header: {child ptr, resume u64, state i32, flags u32}
+	HeaderBytes int64 // Must match gc.CoroFrameHeaderSize (24B)
 	Size        int64
 	Align       int64
-	PtrData     int64  // Prefix byte length containing GC pointers
+	PtrData     int64  // Prefix byte length containing GC pointers (includes Child ptr @0)
 	PtrBitmap   []byte // Exact GC pointer bitmap for precise root scanning
 	useCFrame   bool
 	Slots       []FrameSlot
 	Sites       []SuspendSite
+}
+
+// NewFrameLayout initializes a FrameLayout anchored to the shared gc coroutine ABI.
+func NewFrameLayout() *FrameLayout {
+	return &FrameLayout{
+		HeaderBytes: gc.CoroFrameHeaderSize,
+		Size:        gc.CoroFrameHeaderSize,
+		Align:       gc.CoroFrameAlign,
+		PtrData:     8, // Child pointer at offset 0
+	}
 }
 
 func (fl *FrameLayout) UsesCFrame() bool  { return fl.useCFrame }
@@ -91,7 +104,11 @@ func (fl *FrameLayout) PtrSlots() []FrameSlot {
 	return fl.Slots[:n]
 }
 
-// Lower transforms a frozen Stage 4 Opt goir.Package according to mode.
+// Lower consumes a FROZEN, READ-ONLY Stage 4 Opt goir.Package and returns a
+// newly frozen Stage 5 goir.Package. It NEVER mutates the input Package or its
+// functions in place (cloning only transformed functions via fn.Clone() while
+// sharing immutable type/symbol/embed tables) so upstream cached packages remain
+// safe for concurrent readers across multiple build/test targets.
 func Lower(pkg *goir.Package, facts *ipa.ProgramFacts, mode Mode) (*goir.Package, error) {
 	panic("not implemented")
 }

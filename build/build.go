@@ -1,14 +1,28 @@
 // Package build provides the programmatic, zero-LLVM-transitive-dependency
 // build and test driver API for cmd/llgo and external ecosystem consumers (xgo, CI, IDEs).
+//
+// Zero-LLVM Decoupling Contract:
+//   - Public `build` NEVER imports LLVM or CGo packages.
+//   - Callers supply execution via Config.Driver:
+//     1. In-process compiler driver (wired explicitly by cmd/llgo or embedders
+//     linking an LLVM backend), OR
+//     2. Out-of-process CLI driver via ExecDriver(llgoBin) for pure-Go embedders
+//     on machines/builds without LLVM headers or CGo.
+//   - If Config.Driver is nil, Session.Build/Test returns ErrNoDriver.
 package build
 
 import (
 	"context"
+	"errors"
 
 	"github.com/xgo-dev/llgo/diag"
 	"github.com/xgo-dev/llgo/target"
 	"github.com/xgo-dev/llgo/toolchain"
 )
+
+// ErrNoDriver is returned when Session.Build or Session.Test is invoked without
+// an explicit in-process or out-of-process Driver configured on Config.Driver.
+var ErrNoDriver = errors.New("build: no compiler driver configured (set Config.Driver or use ExecDriver)")
 
 // BuildMode selects the output artifact format.
 type BuildMode uint8
@@ -32,12 +46,28 @@ const (
 	OptOz
 )
 
+// Driver executes compilation, linking, and test runs on behalf of Session.
+// Separating Driver from public build keeps LLVM/CGo strictly out of build's
+// transitive dependency graph.
+type Driver interface {
+	Build(ctx context.Context, cfg Config, patterns ...string) (*Result, error)
+	Test(ctx context.Context, cfg Config, patterns ...string) ([]*TestResult, error)
+	Close() error
+}
+
+// ExecDriver returns a pure-Go Driver that invokes an external `llgo` binary
+// (ideal for pure-Go embedders that want zero CGo/LLVM build dependencies).
+func ExecDriver(llgoBin string) Driver {
+	panic("not implemented")
+}
+
 // Config configures a programmatic build or test session.
 type Config struct {
 	Dir        string
 	OutputPath string
 	Target     *target.Spec
 	Toolchain  *toolchain.Set
+	Driver     Driver // Explicit in-process driver or ExecDriver(llgoBin)
 	Mode       BuildMode
 	OptLevel   OptLevel
 	LTO        string // off | thin | full
@@ -94,15 +124,26 @@ type Session struct {
 }
 
 func NewSession(cfg Config) (*Session, error) {
-	panic("not implemented")
+	return &Session{cfg: cfg}, nil
 }
 
 func (s *Session) Build(ctx context.Context, patterns ...string) (*Result, error) {
-	panic("not implemented")
+	if s.cfg.Driver == nil {
+		return nil, ErrNoDriver
+	}
+	return s.cfg.Driver.Build(ctx, s.cfg, patterns...)
 }
 
 func (s *Session) Test(ctx context.Context, patterns ...string) ([]*TestResult, error) {
-	panic("not implemented")
+	if s.cfg.Driver == nil {
+		return nil, ErrNoDriver
+	}
+	return s.cfg.Driver.Test(ctx, s.cfg, patterns...)
 }
 
-func (s *Session) Close() error { return nil }
+func (s *Session) Close() error {
+	if s.cfg.Driver != nil {
+		return s.cfg.Driver.Close()
+	}
+	return nil
+}

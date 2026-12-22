@@ -264,8 +264,9 @@ type Value struct {
 }
 
 func (v *Value) Type() *Type               { return v.fn.pkg.Type(v.TypeID) }
-func (v *Value) Args() []ssa.ValueID       { return v.fn.args[v.argOff : v.argOff+uint32(v.argLen)] }
-func (v *Value) Arg(i int) *Value          { return v.fn.Value(v.Args()[i]) }
+func (v *Value) NumArgs() int              { return int(v.argLen) }
+func (v *Value) ArgID(i int) ssa.ValueID   { return v.fn.args[v.argOff+uint32(i)] }
+func (v *Value) Arg(i int) *Value          { return v.fn.Value(v.ArgID(i)) }
 func (v *Value) HasFlag(f ValueFlags) bool { return v.flags&f != 0 }
 func (v *Value) IsPure() bool              { return v.Mem == ssa.NoValue }
 func (v *Value) IsNoScan() bool            { return v.HasFlag(FlagNoScan) }
@@ -324,20 +325,31 @@ func (fn *Func) NumValues() int                         { return len(fn.values) 
 func (fn *Func) EntryBlock() ssa.BlockID                { return 0 }
 func (fn *Func) BlockView(id ssa.BlockID) ssa.BlockView { return &fn.blocks[id] }
 func (fn *Func) ValueBlock(v ssa.ValueID) ssa.BlockID   { return fn.values[v].BlockID }
-func (fn *Func) ValueArgs(v ssa.ValueID) []ssa.ValueID  { return fn.values[v].Args() }
-func (fn *Func) ValueMem(v ssa.ValueID) ssa.ValueID     { return fn.values[v].Mem }
-func (fn *Func) IsPhi(v ssa.ValueID) bool               { return fn.values[v].Op == OpPhi }
+func (fn *Func) ValueArgs(v ssa.ValueID) []ssa.ValueID {
+	val := &fn.values[v]
+	return fn.args[val.argOff : val.argOff+uint32(val.argLen)]
+}
+func (fn *Func) ValueMem(v ssa.ValueID) ssa.ValueID { return fn.values[v].Mem }
+func (fn *Func) IsPhi(v ssa.ValueID) bool           { return fn.values[v].Op == OpPhi }
 
 func (fn *Func) Sig() *Type                  { return fn.pkg.Type(fn.SigID) }
 func (fn *Func) Entry() *Block               { return &fn.blocks[0] }
 func (fn *Func) Block(id ssa.BlockID) *Block { return &fn.blocks[id] }
 func (fn *Func) Value(id ssa.ValueID) *Value { return &fn.values[id] }
-func (fn *Func) Blocks() []Block             { return fn.blocks }
 func (fn *Func) SuppressLoopPreempt() bool   { return fn.policy&PolicyNoLoopPreempt != 0 }
 func (fn *Func) SkipCrossPkgInline() bool    { return fn.policy&PolicySkipCrossInl != 0 }
 func (fn *Func) IsExported() bool            { return fn.policy&PolicyExported != 0 }
-func (fn *Func) DomTree() *ssa.DomTree       { return ssa.BuildDomTree(fn) }
-func (fn *Func) Loops() []*ssa.Loop          { return fn.DomTree().Loops(fn) }
+
+// Clone returns a deep mutable copy of fn's CFG/SSA arenas (sharing immutable
+// pkg type/symbol tables) for intra-stage transformation passes (opt, coro).
+func (fn *Func) Clone() *Func {
+	panic("not implemented")
+}
+
+// DomTree, Loops, and Liveness return caller-owned snapshots; callers within a
+// single stage must recompute them after mutating a cloned Func's CFG.
+func (fn *Func) DomTree() *ssa.DomTree { return ssa.BuildDomTree(fn) }
+func (fn *Func) Loops() []*ssa.Loop    { return fn.DomTree().Loops(fn) }
 func (fn *Func) Liveness(track func(ssa.ValueID) bool) *ssa.Liveness {
 	return ssa.BuildLiveness(fn, track)
 }

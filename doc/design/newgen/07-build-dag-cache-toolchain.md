@@ -12,25 +12,26 @@ Deliver **faster-than-`go` cold and warm builds** on large Go repositories while
 
 ---
 
-## 2. First-Class Public `toolchain` Package (`github.com/xgo-dev/llgo/toolchain`)
+## 2. First-Class Public `toolchain` & Zero-LLVM `build` Decoupling
 
-Consolidates toolchain discovery, version pinning, locked downloading, and cache fingerprinting into one clean public package usable both by `build` and by external ecosystem tools (`xgo`, `llcppg`, IDEs):
-
-### 2.1 Go Toolchain Resolution (Zero `go` Binary Requirement)
-- Resolves `GOROOT` and Go minor version (`>= 1.24`) from:
-  1. Explicit `toolchain.Options.GOROOT` / `GOROOT` env;
+### 2.1 Split Lazy Toolchain Discovery (`toolchain/`)
+[toolchain/toolchain.go](../../../toolchain/toolchain.go) deliberately splits discovery into **two independent entry points** so frontend/IDE consumers (`packages`, `types`, `gopls`/LSP, `llcppg`) **never probe or download LLVM/Clang/SDK binaries**:
+- **`toolchain.ResolveGo(GoOptions) (*GoToolchain, error)`**: Pure-Go `GOROOT` / `GOTOOLCHAIN` discovery (zero LLVM probing):
+  1. Explicit `GoOptions.GOROOT` / `GOROOT` env;
   2. `go.mod` `toolchain go1.X.Y` / `go 1.X` directives combined with `GOTOOLCHAIN` (`local` | `auto` | explicit version);
   3. Local Go module cache (`$GOMODCACHE/golang.org/toolchain@v0.0.1-go...`) or standard system install paths;
   4. When `GOTOOLCHAIN=auto` and no local matching GOROOT exists, downloads the official Go toolchain archive with SHA-256 verification and cross-process file locking into the local cache.
-- Locates `pkg/tool/<os>_<arch>/cgo` strictly on demand (only when a package contains non-flag-only `import "C"`).
+  - Locates `pkg/tool/<os>_<arch>/cgo` strictly on demand (only when a package contains non-flag-only `import "C"`).
+- **`toolchain.ResolveNative(NativeOptions) (*NativeToolchain, error)`**: Invoked ONLY by Stage 7 / `build` / `internal/dag`:
+  - **LLVM / Clang / LLD**: Unified resolution priority `LLGO_LLVM_CONFIG` → `LLVM_CONFIG` → bundled LLGo LLVM prefix → system `PATH` / Homebrew / `/usr/lib/llvm-*`. Records exact binary path, LLVM version, and binary content hash into `NativeToolchain.Fingerprint()`.
+  - **Platform SDKs & Sysroots**: macOS zero-subprocess `os.Stat` fast path for CLT SDK (`/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk`) with cached fallback to `xcrun --show-sdk-path`; Linux native/cross glibc & musl sysroots; Windows MSVC / Windows SDK / MinGW-w64.
+  - **Wasm & Embedded Toolchains**: Checksum-verified, file-locked auto-fetch for `wasi-sdk`, `emscripten`, `esp-clang` (Xtensa), ARM/RISC-V bare-metal toolchains, and QEMU emulators.
 
-### 2.2 Native & Cross-Compilation Toolchain Resolution
-- **LLVM / Clang / LLD**: Unified resolution priority `LLGO_LLVM_CONFIG` → `LLVM_CONFIG` → bundled LLGo LLVM prefix → system `PATH` / Homebrew / `/usr/lib/llvm-*`. Records exact binary path, LLVM version, and binary content hash into `Set.Fingerprint`.
-- **Platform SDKs & Sysroots**:
-  - **macOS**: Zero-subprocess `os.Stat` fast path for CLT SDK (`/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk`) with cached fallback to `xcrun --show-sdk-path`.
-  - **Linux**: Native or cross glibc/musl sysroot resolution.
-  - **Windows**: MSVC / Windows SDK / MinGW-w64 discovery.
-- **Wasm & Embedded Toolchains**: Unified discovery and checksum-verified, file-locked auto-fetch for `wasi-sdk`, `emscripten`, `esp-clang` (Xtensa), ARM/RISC-V bare-metal toolchains, and QEMU emulators.
+### 2.2 How `build.Session` Invokes LLVM with Zero LLVM Transitive Dependencies
+Public [build/build.go](../../../build/build.go) never imports LLVM or CGo packages (enforced by [internal/arch_test.go](../../../internal/arch_test.go)). Execution is explicitly wired through `build.Config.Driver`:
+1. **In-Process LLVM Driver**: `cmd/llgo` (or an embedder choosing to link LLVM in-process) explicitly passes a concrete `build.Driver` backed by `internal/dag` + `internal/backend/llvm`.
+2. **Pure-Go Out-of-Process Fallback (`build.ExecDriver(llgoBin)`)**: External pure-Go consumers (`xgo`, CI tools, IDEs on machines without LLVM C headers) construct a zero-CGo driver delegating builds/tests to an installed `llgo` binary.
+3. **Explicit Error (`build.ErrNoDriver`)**: Calling `Session.Build`/`Test` with `Driver == nil` fails explicitly rather than relying on hidden `init()` side effects.
 
 ---
 
@@ -81,7 +82,9 @@ Node Classes & Priority Order (highest priority first):
 
 ### Key Scheduling, Memory Controls & Build Observability
 1. **Non-Blocking Streaming Memory Release**: Because `packages.Config.LoadGraph` returns only lightweight metadata and file paths (5–20 ms), `internal/dag` runs Stage 1–2 per package in parallel and **immediately drops `*ast.File` and `*gotypes.Info` after Stage 2**, drops `goir` after Stage 6, and drops `lir` CGUs right after Stage 7 emits `.o`.
-2. **Pipelined `llgo test ./...`**: Test packages never wait for every other test package to finish compiling before running. As soon as test binary `pkgA.test` finishes linking, `RunTest(pkgA)` executes concurrently alongside remaining compilations while sharing all pre-compiled non-test dependency `.o`/`.a` artifacts.
+2. **Pipelined `llgo test ./...` & Sound Cross-Test Artifact Sharing**: Test packages never wait for every other test package to finish compiling before running. As soon as test binary `pkgA.test` finishes linking, `RunTest(pkgA)` executes concurrently alongside remaining compilations:
+   - **Always Shared Across All Test Binaries**: Stage 1 `L1 ExportData` and Stage 2 `Canonical goir.Package` + `L2 RawSummary` (100% program-independent).
+   - **Assumption-Keyed Sharing (`ProgramFacts.SliceHash`)**: Stage 4–7 `.o`/`.a` artifacts of a shared dependency `p` are reused between `a.test` and `b.test` **if and only if** `factsA.SliceHash("p") == factsB.SliceHash("p")` (verified by [internal/ipa/ipa_test.go](../../../internal/ipa/ipa_test.go)), preventing unsound reuse when `a.test` devirtualized an interface call in `p` that becomes polymorphic in `b.test`.
 3. **Critical-Path Weighting**: Nodes are prioritized by downstream fan-out and historical/estimated compile weight so heavy bottlenecks (`runtime`, `net/http`, `reflect`) start at `t = 0`, eliminating single-core straggler tails.
 4. **Dual-Tier Concurrency & Memory Backpressure**:
    - **Light Pool** (`GOMAXPROCS` workers): `packages.LoadGraph`, `parser`, `types.Check`, `goir`, `opt`, `coro`, `lower` (low RAM, high CPU parallelism).

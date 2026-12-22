@@ -29,8 +29,8 @@ To allow standalone host testing (with mock memory pages and synthetic object gr
    - Each safepoint-reaching function allocates a minimal stack frame header `{ prev *ShadowFrame, nSlots uint32, nRanges uint32, slots [N]unsafe.Pointer }` linked into the current goroutine's `g.gcFrame`.
    - `internal/ssa` liveness analysis keeps only pointers live across an actual safepoint, deduplicates interior pointers / single-base PHIs into one base root, skips non-heap & immutable caller-rooted args, sinks `gcPush`/`gcPop` off non-safepoint fast paths (shrink-wrapping), and omits shadow frames completely for `MaySafepoint=false` leaves.
    - **Compiler-Guaranteed `runtime.KeepAlive` & `//go:uintptrescapes`**: Extends SSA root liveness explicitly up to the `KeepAlive` barrier so pointers cast to `uintptr` for syscall/C boundaries remain rooted across intervening safepoints.
-2. **Uniform Scanning Across Concurrency Models**:
-   - `stackless`: scans active `g.gcFrame` chains on running `M`s + exact heap/`cframe` coroutine `PtrBitmap`s for all parked/active frames (dead pointer slots are zeroed prior to suspend).
+2. **Uniform Scanning Across Concurrency Models & Shared Coro Frame ABI**:
+   - `stackless`: scans active `g.gcFrame` chains on running `M`s + exact heap/`cframe` coroutine frames using the shared, cross-tested 24-byte `gc.CoroFrameHeader` (`Child @0`, `Resume @8`, `State @16`, `Flags @20`) and pointer-first `PtrBitmap` ABI verified by [internal/coro/abi_test.go](../../../internal/coro/abi_test.go) (dead pointer slots are zeroed prior to suspend).
    - `stackful` / `pthread`: scans `g.gcFrame` directly for both running and parked goroutines.
 3. **Deadlock-Free Cooperative STW**:
    - Mutators poll `gcSTWActive` at strip-mined loop back-edges and allocation slow paths; threads currently detached in C/syscalls (`m.inCSince != 0`) are already at a safe point and do not block STW. On any exceptional unwind out of an `inCSince != 0` C call, the unwind landingpad clears `inCSince` and reacquires `P` (if detached by `sysmon`) **before** executing any Go `defer`/catch code (Proposal `02`, Section 6.2 & 7).
