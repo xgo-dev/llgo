@@ -207,9 +207,14 @@ func (p *ProgramFacts) ComputeSliceHash(pkg *goir.RawSummary, buildConfigSalt [3
 	}
 
 	// Transitively close over cross-package inline candidates, devirtualized
-	// targets (e.g. p.Run -> inlined q.Wrap -> r.Step), and ONLY matching edges
-	// in the pre-indexed factory adjacency maps (O(|C| + |S| + |F_matched|), never
-	// enumerating the |C| x |S| Cartesian product).
+	// targets (e.g. p.Run -> inlined q.Wrap -> r.Step), and factory edges using
+	// adaptive smaller-side intersection against the pre-indexed adjacency maps:
+	//   - Callee side scans min(deg(c), |S|);
+	//   - Slot side scans min(deg(s), |C|).
+	// Total factory-edge inspection work is bounded by:
+	//   O(sum_{c in C} min(deg(c), |S|) + sum_{s in S} min(deg(s), |C|))
+	// avoiding both the |C| x |S| Cartesian product on sparse graphs AND full global
+	// fan-in scans when a single popular slot has many unrelated factories.
 	byCall, bySlot := p.ensureFactoryIndex()
 	for len(calleeQueue) > 0 || len(slotQueue) > 0 {
 		for len(calleeQueue) > 0 {
@@ -226,9 +231,19 @@ func (p *ProgramFacts) ComputeSliceHash(pkg *goir.RawSummary, buildConfigSalt [3
 					}
 				}
 			}
-			for _, edge := range byCall[c] {
-				if _, ok := slotSet[edge.slot]; ok {
-					addCallee(edge.target)
+			if edges := byCall[c]; len(edges) > 0 && len(slotSet) > 0 {
+				if len(edges) <= len(slotSet) {
+					for _, edge := range edges {
+						if _, ok := slotSet[edge.slot]; ok {
+							addCallee(edge.target)
+						}
+					}
+				} else {
+					for sl := range slotSet {
+						if tgt, ok := p.factoryMethods[FactoryKey{CallSym: c, SlotKey: sl}]; ok {
+							addCallee(tgt)
+						}
+					}
 				}
 			}
 		}
@@ -243,9 +258,19 @@ func (p *ProgramFacts) ComputeSliceHash(pkg *goir.RawSummary, buildConfigSalt [3
 				addCallee(sf.biTargets[0])
 				addCallee(sf.biTargets[1])
 			}
-			for _, edge := range bySlot[sl] {
-				if _, ok := calleeSet[edge.call]; ok {
-					addCallee(edge.target)
+			if edges := bySlot[sl]; len(edges) > 0 && len(calleeSet) > 0 {
+				if len(edges) <= len(calleeSet) {
+					for _, edge := range edges {
+						if _, ok := calleeSet[edge.call]; ok {
+							addCallee(edge.target)
+						}
+					}
+				} else {
+					for c := range calleeSet {
+						if tgt, ok := p.factoryMethods[FactoryKey{CallSym: c, SlotKey: sl}]; ok {
+							addCallee(tgt)
+						}
+					}
 				}
 			}
 		}
@@ -295,11 +320,26 @@ func (p *ProgramFacts) ComputeSliceHash(pkg *goir.RawSummary, buildConfigSalt [3
 		binary.LittleEndian.PutUint64(buf[8:16], sf.escape.retAliasParamMask)
 		binary.LittleEndian.PutUint64(buf[16:24], sf.escape.envFieldNoEscapeMask)
 		h.Write(buf[:])
-		for _, edge := range bySlot[sl] {
-			if _, ok := calleeSet[edge.call]; ok {
-				writeStr(edge.call)
-				writeStr(edge.target)
-				writeFuncFacts(edge.target, p.Func(edge.target))
+		// Both branches iterate matching factory edges in identical ascending CallSym
+		// order (bySlot[sl] is pre-sorted by call; callees is already sorted), while
+		// scanning only min(deg(sl), |C|) entries.
+		if edges := bySlot[sl]; len(edges) > 0 && len(callees) > 0 {
+			if len(edges) <= len(callees) {
+				for _, edge := range edges {
+					if _, ok := calleeSet[edge.call]; ok {
+						writeStr(edge.call)
+						writeStr(edge.target)
+						writeFuncFacts(edge.target, p.Func(edge.target))
+					}
+				}
+			} else {
+				for _, c := range callees {
+					if tgt, ok := p.factoryMethods[FactoryKey{CallSym: c, SlotKey: sl}]; ok {
+						writeStr(c)
+						writeStr(tgt)
+						writeFuncFacts(tgt, p.Func(tgt))
+					}
+				}
 			}
 		}
 	}

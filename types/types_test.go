@@ -3,6 +3,9 @@ package types
 import (
 	gotypes "go/types"
 	"testing"
+
+	"github.com/xgo-dev/llgo/diag"
+	"github.com/xgo-dev/llgo/directive"
 )
 
 func TestNilSafeStdlibTypeAndObjectHandles(t *testing.T) {
@@ -79,5 +82,59 @@ func TestNilSafeStdlibTypeAndObjectHandles(t *testing.T) {
 	}
 	if _, ok := oh.LinkSpec(); ok {
 		t.Fatal("expected LinkSpec() ok == false for plain stdlib var")
+	}
+
+	// Registered Object handles must isolate BOTH *obj.Type() and LinkSpec().LLVMIntrinsic.ImmArgIdx,
+	// and Package.ExportData()/Diagnostics() must isolate backing slices from caller mutation.
+	regFnObj := gotypes.NewFunc(0, nil, "fshl", gotypes.NewSignatureType(nil, nil, nil, nil, nil, false))
+	pkg.objectsMap = map[gotypes.Object]*Object{
+		regFnObj: {
+			raw: regFnObj,
+			typ: &Type{
+				raw:        st,
+				hostLayout: true,
+				layout:     LayoutInfo{Size: 16, Align: 8, HostLayout: true, FieldOffsets: []int64{0, 8}},
+				pkg:        &pkg,
+			},
+			hasLink: true,
+			link: LinkSpec{
+				Origin:    directive.LinkOriginLLVM,
+				TargetSym: "llvm.fshl.i32",
+				LLVMIntrinsic: &directive.LLVMIntrinsicSpec{
+					FullName:  "llvm.fshl.i32",
+					BaseName:  "llvm.fshl",
+					ImmArgIdx: []int{2},
+				},
+			},
+		},
+	}
+	pkg.exportData = []byte{0xAA, 0xBB}
+	pkg.diags = []diag.Diagnostic{{Code: "LLGO0101", Message: "original"}}
+
+	*pkg.Object(regFnObj).Type() = Type{}
+	if got := pkg.Object(regFnObj).Type(); got == nil || got.GoType() != st || !got.HasHostLayout() {
+		t.Fatalf("overwriting *pkg.Object(obj).Type() corrupted frozen Object: got %+v", got)
+	}
+
+	ls, ok := pkg.Object(regFnObj).LinkSpec()
+	if !ok || ls.LLVMIntrinsic == nil || len(ls.LLVMIntrinsic.ImmArgIdx) != 1 || ls.LLVMIntrinsic.ImmArgIdx[0] != 2 {
+		t.Fatalf("unexpected LinkSpec: %+v ok=%v", ls, ok)
+	}
+	ls.LLVMIntrinsic.FullName = "corrupted"
+	ls.LLVMIntrinsic.ImmArgIdx[0] = 99
+	ls2, ok := pkg.Object(regFnObj).LinkSpec()
+	if !ok || ls2.LLVMIntrinsic.FullName != "llvm.fshl.i32" || ls2.LLVMIntrinsic.ImmArgIdx[0] != 2 {
+		t.Fatalf("mutating LinkSpec().LLVMIntrinsic corrupted frozen Object: got %+v", ls2.LLVMIntrinsic)
+	}
+
+	ed := pkg.ExportData()
+	ed[0] = 0x00
+	if pkg.ExportData()[0] != 0xAA {
+		t.Fatalf("mutating ExportData() corrupted frozen Package: got %#x", pkg.ExportData()[0])
+	}
+	ds := pkg.Diagnostics()
+	ds[0].Message = "hacked"
+	if pkg.Diagnostics()[0].Message != "original" {
+		t.Fatalf("mutating Diagnostics() corrupted frozen Package: got %q", pkg.Diagnostics()[0].Message)
 	}
 }

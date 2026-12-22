@@ -384,13 +384,17 @@ func (fn *Func) IsExported() bool            { return fn.policy&PolicyExported !
 // to target package dst (typically created via src.Derive()) so intra-stage
 // transformation passes (opt, coro) can rebind SigID to types that exist only in
 // dst and mutate private CFG/operand arenas without ever touching frozen upstream IR.
-// Panics if dst is nil.
+// Panics if dst is nil or if dst is not an un-diverged descendant of fn's source Package
+// (preventing silent TypeID/SymID reinterpretation across sibling branches).
 func (fn *Func) CloneInto(dst *Package) *Func {
 	if fn == nil {
 		return nil
 	}
 	if dst == nil {
 		panic("goir: Func.CloneInto requires a non-nil target Package")
+	}
+	if !dst.isCompatibleDescendantOf(fn.pkg) {
+		panic("goir: Func.CloneInto target Package is not an un-diverged derivative of source Package")
 	}
 	cp := &Func{
 		Sym:            fn.Sym,
@@ -444,25 +448,38 @@ func (p PkgPolicy) SkipCrossPkgInline() bool  { return p.pkgPath == "runtime" }
 func (p PkgPolicy) SeedAllFuncsInReach() bool { return p.pkgPath == "runtime" }
 
 // Global describes a package-level variable in Layer-1 GoIR.
+// Static initializer bytes are stored unexported so Derive() can share immutable
+// payloads without copying while SetData allocates a fresh backing slice.
 type Global struct {
 	Sym     string
 	TypeID  TypeID
 	Storage types.StorageClass // StorageDefault | StorageTLS (//llgointernal:tls) | StorageGLS (//llgointernal:gls)
 	Const   bool
 	Align   int32
-	Data    []byte
+	data    []byte
 }
 
-func (g *Global) IsTLS() bool { return g.Storage == types.StorageTLS }
-func (g *Global) IsGLS() bool { return g.Storage == types.StorageGLS }
+func (g *Global) IsTLS() bool         { return g.Storage == types.StorageTLS }
+func (g *Global) IsGLS() bool         { return g.Storage == types.StorageGLS }
+func (g *Global) DataLen() int        { return len(g.data) }
+func (g *Global) DataByte(i int) byte { return g.data[i] }
+func (g *Global) DataCopy() []byte    { return slices.Clone(g.data) }
+func (g *Global) SetData(b []byte)    { g.data = slices.Clone(b) }
 
 // EmbedBlob represents a static //go:embed file payload.
+// Payload bytes are unexported so large embedded assets are shared read-only
+// across derived packages without aliasing writes back to frozen sources.
 type EmbedBlob struct {
 	Sym    string
 	Name   string
-	Data   []byte
+	data   []byte
 	SHA256 [32]byte
 }
+
+func (e *EmbedBlob) DataLen() int        { return len(e.data) }
+func (e *EmbedBlob) DataByte(i int) byte { return e.data[i] }
+func (e *EmbedBlob) DataCopy() []byte    { return slices.Clone(e.data) }
+func (e *EmbedBlob) SetData(b []byte)    { e.data = slices.Clone(b) }
 
 // LocalEscape records intra-procedural parameter and closure-environment escape masks
 // extracted in Stage 2 and propagated to a whole-program fixed point by Stage 3 IPA.
@@ -522,14 +539,57 @@ func (s *RawSummary) Func(sym string) (FuncSummary, bool) {
 
 // Package is the frozen Stage 2 output (read-only during Stages 3-6).
 type Package struct {
-	PkgPath  string
-	types    []typeRecord
-	symbols  []string
-	Globals  []Global
-	Funcs    []*Func
-	InitSyms []SymID
-	Embeds   []EmbedBlob
-	Summary  *RawSummary // Frozen L2 IPA metadata (cached on disk for Early Cutoff)
+	PkgPath   string
+	wordSize  int64 // Target Go pointer/word storage width (4 or 8; defaults to 8)
+	addrSize  int64 // Target physical C address width (4 or 8, <= wordSize; defaults to wordSize)
+	parent    *Package
+	baseTypes int
+	baseSyms  int
+	types     []typeRecord
+	symbols   []string
+	Globals   []Global
+	Funcs     []*Func
+	InitSyms  []SymID
+	Embeds    []EmbedBlob
+	Summary   *RawSummary // Frozen L2 IPA metadata (cached on disk for Early Cutoff)
+}
+
+// NewPackage creates a root Package configured with the target's Go word width
+// (goWordSize: 4 or 8) and physical C address width (physAddrSize: 4 or 8, <= goWordSize).
+func NewPackage(pkgPath string, goWordSize, physAddrSize int64) *Package {
+	if goWordSize != 4 && goWordSize != 8 {
+		panic("goir: unsupported Go word size (expected 4 or 8)")
+	}
+	if physAddrSize != 4 && physAddrSize != 8 || physAddrSize > goWordSize {
+		panic("goir: unsupported physical address size")
+	}
+	return &Package{
+		PkgPath:  pkgPath,
+		wordSize: goWordSize,
+		addrSize: physAddrSize,
+	}
+}
+
+func (p *Package) layoutWidths() (wordSize, addrSize int64) {
+	ws := p.wordSize
+	if ws == 0 {
+		ws = 8
+	}
+	as := p.addrSize
+	if as == 0 {
+		as = ws
+	}
+	return ws, as
+}
+
+func (p *Package) WordSize() int64 {
+	ws, _ := p.layoutWidths()
+	return ws
+}
+
+func (p *Package) AddrSize() int64 {
+	_, as := p.layoutWidths()
+	return as
 }
 
 func (p *Package) NumTypes() int          { return len(p.types) }
@@ -537,45 +597,138 @@ func (p *Package) Type(id TypeID) Type    { return Type{rec: &p.types[id], pkg: 
 func (p *Package) Symbol(id SymID) string { return p.symbols[id] }
 func (p *Package) Policy() PkgPolicy      { return PkgPolicy{pkgPath: p.PkgPath} }
 
+// isCompatibleDescendantOf reports whether p is anc itself or a lineage descendant
+// whose TypeID [0, len(anc.types)) and SymID [0, len(anc.symbols)) prefixes are
+// guaranteed identical to anc (no sibling branch divergence and no post-fork growth
+// of anc).
+func (p *Package) isCompatibleDescendantOf(anc *Package) bool {
+	if p == nil || anc == nil {
+		return false
+	}
+	pWS, pAS := p.layoutWidths()
+	aWS, aAS := anc.layoutWidths()
+	if pWS != aWS || pAS != aAS {
+		return false
+	}
+	minTypes := len(p.types)
+	minSyms := len(p.symbols)
+	for cur := p; cur != nil; cur = cur.parent {
+		if cur == anc {
+			return len(anc.types) <= minTypes && len(anc.symbols) <= minSyms
+		}
+		if cur.baseTypes < minTypes {
+			minTypes = cur.baseTypes
+		}
+		if cur.baseSyms < minSyms {
+			minSyms = cur.baseSyms
+		}
+	}
+	return false
+}
+
 // Derive creates a new mutable output Package for Stage 4/5 transformations
-// initialized with isolated copies of p's type and symbol tables so appending
-// new types (such as transformed coroutine signatures) never aliases or mutates p.
+// preserving all unmodified functions from p (zero-clone retention) alongside
+// isolated copies of p's type, symbol, global, and embed tables so appending
+// new types or replacing individual functions via ReplaceFunc never mutates p.
 func (p *Package) Derive() *Package {
 	if p == nil {
 		return &Package{}
 	}
+	ws, as := p.layoutWidths()
 	return &Package{
-		PkgPath:  p.PkgPath,
-		types:    slices.Clone(p.types),
-		symbols:  slices.Clone(p.symbols),
-		Globals:  slices.Clone(p.Globals),
-		InitSyms: slices.Clone(p.InitSyms),
-		Embeds:   slices.Clone(p.Embeds),
-		Summary:  p.Summary,
+		PkgPath:   p.PkgPath,
+		wordSize:  ws,
+		addrSize:  as,
+		parent:    p,
+		baseTypes: len(p.types),
+		baseSyms:  len(p.symbols),
+		types:     slices.Clone(p.types),
+		symbols:   slices.Clone(p.symbols),
+		Globals:   slices.Clone(p.Globals),
+		Funcs:     slices.Clone(p.Funcs),
+		InitSyms:  slices.Clone(p.InitSyms),
+		Embeds:    slices.Clone(p.Embeds),
+		Summary:   p.Summary,
 	}
 }
 
-// AddBasicType appends a primitive Go-semantic type entry to a mutable Package.
-func (p *Package) AddBasicType(kind TypeKind, size, align int64) TypeID {
+// AddBasicType appends a primitive Go-semantic type entry to p, populating exact
+// target Size, Align, and GC HasPointers metadata from kind and p's target layout.
+func (p *Package) AddBasicType(kind TypeKind) TypeID {
+	ws, _ := p.layoutWidths()
+	var size, align int64
+	var hasPtrs bool
+	switch kind {
+	case TypeVoid:
+		size, align = 0, 1
+	case TypeBool, TypeInt8, TypeUint8:
+		size, align = 1, 1
+	case TypeInt16, TypeUint16:
+		size, align = 2, 2
+	case TypeInt32, TypeUint32, TypeFloat32:
+		size, align = 4, 4
+	case TypeInt64, TypeUint64, TypeFloat64:
+		size, align = 8, ws
+	case TypeComplex64:
+		size, align = 8, 4
+	case TypeComplex128:
+		size, align = 16, ws
+	case TypeInt, TypeUint, TypeUintptr:
+		size, align = ws, ws
+	case TypeUnsafePtr:
+		size, align, hasPtrs = ws, ws, true
+	case TypeString:
+		size, align, hasPtrs = 2*ws, ws, true
+	default:
+		panic("goir: AddBasicType accepts only basic primitive TypeKinds")
+	}
 	id := TypeID(len(p.types))
 	p.types = append(p.types, typeRecord{
-		id:    id,
-		kind:  kind,
-		size:  size,
-		align: align,
+		id:      id,
+		kind:    kind,
+		size:    size,
+		align:   align,
+		hasPtrs: hasPtrs,
 	})
 	return id
 }
 
 // AddFuncType appends a new TypeFunc signature entry exclusively to p (copying
-// params and results slices so caller mutations cannot corrupt p's type table).
+// params and results slices and filling target-accurate Size, Align, and GC
+// HasPointers from CallConv and p's target layout: Go func values are {fn, env}
+// pairs of size 2*WordSize with a GC-traced env pointer; native cdecl/stdcall
+// callbacks are pointer-free bare physical function pointers of size AddrSize).
 func (p *Package) AddFuncType(params, results []TypeID, cc directive.CallConv, variadic bool) TypeID {
+	for _, pid := range params {
+		if int(pid) >= len(p.types) {
+			panic("goir: AddFuncType parameter TypeID out of range")
+		}
+	}
+	for _, rid := range results {
+		if int(rid) >= len(p.types) {
+			panic("goir: AddFuncType result TypeID out of range")
+		}
+	}
+	ws, as := p.layoutWidths()
+	var size, align int64
+	var hasPtrs bool
+	switch cc {
+	case directive.CallConvGo:
+		size, align, hasPtrs = 2*ws, ws, true
+	case directive.CallConvCdecl, directive.CallConvStdcall:
+		size, align, hasPtrs = as, as, false
+	default:
+		panic("goir: unsupported CallConv in AddFuncType")
+	}
 	id := TypeID(len(p.types))
 	p.types = append(p.types, typeRecord{
 		id:       id,
 		kind:     TypeFunc,
+		size:     size,
+		align:    align,
 		callConv: cc,
 		variadic: variadic,
+		hasPtrs:  hasPtrs,
 		params:   slices.Clone(params),
 		results:  slices.Clone(results),
 	})
@@ -584,12 +737,17 @@ func (p *Package) AddFuncType(params, results []TypeID, cc directive.CallConv, v
 
 // NewFunc creates a new empty Func bound to p and appends it to p.Funcs.
 func (p *Package) NewFunc(sym string, sigID TypeID) *Func {
+	if int(sigID) >= len(p.types) || p.types[sigID].kind != TypeFunc {
+		panic("goir: NewFunc requires a valid TypeFunc SigID in target Package")
+	}
 	fn := &Func{Sym: sym, SigID: sigID, pkg: p}
-	p.Funcs = append(p.Funcs, fn)
+	p.AddFunc(fn)
 	return fn
 }
 
-// AddFunc attaches fn to p (verifying fn is already bound to p).
+// AddFunc appends a brand-new function bound to p (such as a synthesized wrapper
+// or coroutine resume helper). To substitute an existing function cloned from a
+// parent package, use ReplaceFunc instead. Panics on nil/unbound fn or duplicate Sym.
 func (p *Package) AddFunc(fn *Func) {
 	if fn == nil {
 		return
@@ -597,7 +755,32 @@ func (p *Package) AddFunc(fn *Func) {
 	if fn.pkg != p {
 		panic("goir: Func must be bound to target Package via CloneInto before AddFunc")
 	}
+	for _, existing := range p.Funcs {
+		if existing.Sym == fn.Sym {
+			panic("goir: duplicate Func symbol in AddFunc (use ReplaceFunc to substitute an existing function)")
+		}
+	}
 	p.Funcs = append(p.Funcs, fn)
+}
+
+// ReplaceFunc substitutes the existing function with matching Sym in p.Funcs with
+// fn (which must already be bound to p via CloneInto(p)), leaving all other
+// retained functions and the parent package untouched. Panics if fn is nil, not
+// bound to p, or if no function with fn.Sym exists in p.Funcs.
+func (p *Package) ReplaceFunc(fn *Func) {
+	if fn == nil {
+		panic("goir: ReplaceFunc requires a non-nil Func")
+	}
+	if fn.pkg != p {
+		panic("goir: Func must be bound to target Package via CloneInto before ReplaceFunc")
+	}
+	for i, existing := range p.Funcs {
+		if existing.Sym == fn.Sym {
+			p.Funcs[i] = fn
+			return
+		}
+	}
+	panic("goir: ReplaceFunc symbol not found in Package")
 }
 
 func (p *Package) Func(sym string) *Func {

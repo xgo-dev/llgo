@@ -164,17 +164,24 @@ func (o *Object) Name() string {
 }
 
 func (o *Object) Type() *Type {
-	if o == nil {
+	if o == nil || o.typ == nil {
 		return nil
 	}
-	return o.typ
+	cp := *o.typ
+	return &cp
 }
 
 func (o *Object) LinkSpec() (LinkSpec, bool) {
 	if o == nil {
 		return LinkSpec{}, false
 	}
-	return o.link, o.hasLink
+	ls := o.link
+	if ls.LLVMIntrinsic != nil {
+		spec := *ls.LLVMIntrinsic
+		spec.ImmArgIdx = slices.Clone(spec.ImmArgIdx)
+		ls.LLVMIntrinsic = &spec
+	}
+	return ls, o.hasLink
 }
 
 func (o *Object) StorageClass() StorageClass {
@@ -224,11 +231,40 @@ type Package struct {
 	diags      []diag.Diagnostic
 }
 
-func (p *Package) GoPackage() *gotypes.Package    { return p.raw }
-func (p *Package) Path() string                   { return p.raw.Path() }
-func (p *Package) ExportData() []byte             { return p.exportData }
-func (p *Package) ExportHash() [32]byte           { return p.exportHash }
-func (p *Package) Diagnostics() []diag.Diagnostic { return p.diags }
+func (p *Package) GoPackage() *gotypes.Package {
+	if p == nil {
+		return nil
+	}
+	return p.raw
+}
+
+func (p *Package) Path() string {
+	if p == nil || p.raw == nil {
+		return ""
+	}
+	return p.raw.Path()
+}
+
+func (p *Package) ExportData() []byte {
+	if p == nil {
+		return nil
+	}
+	return slices.Clone(p.exportData)
+}
+
+func (p *Package) ExportHash() [32]byte {
+	if p == nil {
+		return [32]byte{}
+	}
+	return p.exportHash
+}
+
+func (p *Package) Diagnostics() []diag.Diagnostic {
+	if p == nil {
+		return nil
+	}
+	return slices.Clone(p.diags)
+}
 
 // Type returns a read-only OO query handle for any non-nil stdlib go/types.Type.
 // Passing nil returns nil (all *Type query methods are also nil-receiver safe).

@@ -128,8 +128,9 @@ func (fl *FrameLayout) PtrSlots() []FrameSlot {
 
 // Lower consumes a FROZEN, READ-ONLY Stage 4 Opt goir.Package and returns a
 // newly frozen Stage 5 goir.Package. It NEVER mutates the input Package or its
-// functions in place (deriving a target Package via pkg.Derive() and cloning
-// transformed functions via fn.CloneInto(dst)) so upstream cached packages remain
+// functions in place (deriving a target Package via pkg.Derive() which retains
+// unmodified functions, cloning only transformed functions via fn.CloneInto(dst),
+// and substituting them with dst.ReplaceFunc) so upstream cached packages remain
 // safe for concurrent readers across multiple build/test targets.
 func Lower(pkg *goir.Package, facts *ipa.ProgramFacts, mode Mode) (*goir.Package, error) {
 	panic("not implemented")

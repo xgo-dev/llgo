@@ -150,11 +150,12 @@ func TestArgIDBoundsCheckAndFuncCloneIsolation(t *testing.T) {
 	})
 
 	// Verify CloneInto binds an explicit derived target Package, keeps orig arenas
-	// untouched, and supports rebinding SigID to a signature that exists ONLY in dst.
-	src := &Package{PkgPath: "demo"}
-	_ = src.AddBasicType(TypeVoid, 0, 1)     // TypeID 0
-	i32 := src.AddBasicType(TypeInt32, 4, 4) // TypeID 1
-	i64 := src.AddBasicType(TypeInt64, 8, 8) // TypeID 2
+	// untouched, preserves sibling functions in dst, and supports rebinding SigID
+	// to a signature that exists ONLY in dst.
+	src := NewPackage("demo", 8, 8)
+	_ = src.AddBasicType(TypeVoid)     // TypeID 0
+	i32 := src.AddBasicType(TypeInt32) // TypeID 1
+	i64 := src.AddBasicType(TypeInt64) // TypeID 2
 	origSig := src.AddFuncType([]TypeID{i32}, []TypeID{i32}, directive.CallConvGo, false)
 	orig.pkg = src
 	orig.SigID = origSig
@@ -171,7 +172,7 @@ func TestArgIDBoundsCheckAndFuncCloneIsolation(t *testing.T) {
 
 	cloned := orig.CloneInto(dst)
 	cloned.SigID = newSigOnlyInDst
-	dst.AddFunc(cloned)
+	dst.ReplaceFunc(cloned)
 
 	cloned.args[0] = 99
 	cloned.blocks[0].values[0] = 77

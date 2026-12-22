@@ -355,3 +355,88 @@ func BenchmarkComputeSliceHash2000x2000SparseFactory(b *testing.B) {
 		_ = pf.ComputeSliceHash(pkg, salt)
 	}
 }
+
+func makeHighFanInSlotFixture(unrelatedFactories int, includeMatch bool) (*goir.RawSummary, *ProgramFacts) {
+	const (
+		localCallee = "example.com/local.Make"
+		popularSlot = "io.Reader.Read([]u8->int,error,)#0"
+		matchedImpl = "(*example.com/local.Impl).Read"
+	)
+	pkg := &goir.RawSummary{
+		PkgPath: "example.com/local",
+		Funcs: []goir.FuncSummary{
+			{
+				Sym:            "example.com/local.Entry",
+				DirectCalls:    []string{localCallee},
+				IfaceCallSlots: []string{popularSlot},
+			},
+		},
+	}
+	fm := make(map[FactoryKey]string, unrelatedFactories+1)
+	for i := range unrelatedFactories {
+		fm[FactoryKey{
+			CallSym: fmt.Sprintf("example.com/other%06d.New", i),
+			SlotKey: popularSlot,
+		}] = fmt.Sprintf("(*example.com/other%06d.R).Read", i)
+	}
+	funcs := map[string]FuncFacts{
+		"example.com/local.Entry": {reachable: true, maySafepoint: true},
+		localCallee:               {reachable: true},
+	}
+	if includeMatch {
+		fm[FactoryKey{CallSym: localCallee, SlotKey: popularSlot}] = matchedImpl
+		funcs[matchedImpl] = FuncFacts{reachable: true, maySuspend: false}
+	}
+	pf := &ProgramFacts{
+		funcs:          funcs,
+		factoryMethods: fm,
+	}
+	return pkg, pf
+}
+
+// TestSliceHashHighFanInSlotDeterminismAndInvalidation verifies that the adaptive
+// smaller-side intersection (len(callees) < len(bySlot[sl]) vs len(bySlot[sl]) <= len(callees))
+// produces byte-identical SliceHash digests and preserves invalidation even when a
+// popular interface slot has thousands of unrelated global factory edges.
+func TestSliceHashHighFanInSlotDeterminismAndInvalidation(t *testing.T) {
+	var salt [32]byte
+	salt[0] = 0x33
+
+	pkg0, pf0 := makeHighFanInSlotFixture(0, true)
+	pkg10k, pf10k := makeHighFanInSlotFixture(10000, true)
+
+	// pf0 uses the bySlot[sl] scan branch (len=1 <= len(callees)=1);
+	// pf10k uses the callees probe branch (len(callees)=1 < len(bySlot)=10001).
+	// Both MUST produce the exact same SHA-256 SliceHash!
+	h0 := pf0.ComputeSliceHash(pkg0, salt)
+	h10k := pf10k.ComputeSliceHash(pkg10k, salt)
+	if h0 != h10k {
+		t.Fatalf("SliceHash mismatch across high-fan-in branches:\n  0 unrelated   = %x\n  10k unrelated = %x", h0, h10k)
+	}
+
+	// Flipping the matched factory target's MaySuspend must invalidate under 10k unrelated edges too.
+	_, pf10kSusp := makeHighFanInSlotFixture(10000, true)
+	pf10kSusp.funcs["(*example.com/local.Impl).Read"] = FuncFacts{reachable: true, maySuspend: true}
+	if hSusp := pf10kSusp.ComputeSliceHash(pkg10k, salt); hSusp == h10k {
+		t.Fatal("expected matched factory MaySuspend flip to invalidate SliceHash under high slot fan-in")
+	}
+}
+
+// BenchmarkComputeSliceHashHighFanInSlot measures a package with 1 callee, 1 slot,
+// and 0 matched edges while unrelated global factories on that slot scale to 100,000
+// (with factory index pre-warmed).
+func BenchmarkComputeSliceHashHighFanInSlot(b *testing.B) {
+	var salt [32]byte
+	for _, fanIn := range []int{0, 1000, 100000} {
+		b.Run(fmt.Sprintf("fanin=%d", fanIn), func(b *testing.B) {
+			pkg, pf := makeHighFanInSlotFixture(fanIn, false)
+			// Pre-warm factory index outside timed loop.
+			_ = pf.ComputeSliceHash(pkg, salt)
+			b.ReportAllocs()
+			b.ResetTimer()
+			for b.Loop() {
+				_ = pf.ComputeSliceHash(pkg, salt)
+			}
+		})
+	}
+}
