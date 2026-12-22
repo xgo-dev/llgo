@@ -308,7 +308,7 @@ int32_t espradio_s31_wifi_init(void) {
         printf("s31-wifi: esp_wifi_init_internal failed=%d\n", (int)rc);
         return (int32_t)rc;
     }
-    (void)esp_wifi_internal_set_log_level(WIFI_LOG_INFO);
+    (void)esp_wifi_internal_set_log_level(WIFI_LOG_VERBOSE);
     (void)esp_wifi_internal_set_log_mod(WIFI_LOG_MODULE_WIFI, WIFI_LOG_SUBMODULE_INIT | WIFI_LOG_SUBMODULE_CONN, true);
     rc = esp_supplicant_init();
     if (rc != ESP_OK) {
