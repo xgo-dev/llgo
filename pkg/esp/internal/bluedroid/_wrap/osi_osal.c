@@ -534,6 +534,18 @@ void llgo_osal_gc_world_suspend(void);
 void llgo_osal_gc_world_resume(void);
 
 void llgo_osal_boot_install(void) {
+    /* The blob's BSS/structures are linked at 0x2f850000..0x2f880000, well
+     * past the 512 KiB HP_MEM_APM grant (0x2f000000-0x2f07ffff) and never
+     * zeroed by anything on this bare-metal boot: IDF loads and clears them
+     * via its own loader path, ours only maps ELF-declared segments. Left
+     * alone, every transmit attempt died in a silently-swallowed load fault
+     * inside lmacTxFrame (its interface-enable byte lives at 0x2f850031),
+     * which is the whole "RX lives, TX never fires" story. Open the PMS
+     * window and zero the area before the blob ever touches it. */
+    *(volatile uint32_t *)(uintptr_t)(0x20504800u + 0x8u) = 0x2f880000u;
+    for (uint32_t a = 0x2f850000u; a < 0x2f880000u; a += 4) {
+        *(volatile uint32_t *)(uintptr_t)a = 0;
+    }
     static const char ok[] = "osal: syscall table installed\n";
     for (unsigned i = 0; i < 42; i++) {
         s_rom_syscall_table[i] = (void *)llgo_osal_rom_slot_miss;
