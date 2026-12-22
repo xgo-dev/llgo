@@ -543,8 +543,21 @@ void llgo_osal_boot_install(void) {
      * which is the whole "RX lives, TX never fires" story. Open the PMS
      * window and zero the area before the blob ever touches it. */
     *(volatile uint32_t *)(uintptr_t)(0x20504800u + 0x8u) = 0x2f880000u;
-    for (uint32_t a = 0x2f850000u; a < 0x2f880000u; a += 4) {
-        *(volatile uint32_t *)(uintptr_t)a = 0;
+    uint32_t end_rb = *(volatile uint32_t *)(uintptr_t)(0x20504800u + 0x8u);
+    /* probe one word before sweeping: a store fault here must not take
+     * the boot down (the previous build LOCKUPed mid-sweep because the
+     * END write did not take effect and the store still faulted) */
+    *(volatile uint32_t *)(uintptr_t)0x2f850000u = 0;
+    uint32_t rb = *(volatile uint32_t *)(uintptr_t)0x2f850000u;
+    ets_printf("[pms] end readback=%08x probe rb=%08x\n",
+               (unsigned)end_rb, (unsigned)rb);
+    if (rb == 0) {
+        for (uint32_t a = 0x2f850004u; a < 0x2f880000u; a += 4) {
+            *(volatile uint32_t *)(uintptr_t)a = 0;
+        }
+        ets_printf("[pms] blob bss cleared\n");
+    } else {
+        ets_printf("[pms] probe failed - skipping blob bss clear\n");
     }
     static const char ok[] = "osal: syscall table installed\n";
     for (unsigned i = 0; i < 42; i++) {
