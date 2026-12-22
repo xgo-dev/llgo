@@ -415,6 +415,16 @@ func osalEventPost(base uintptr, id int32, data uintptr, size uintptr, tickMs ui
 		c2 := *(*uint32)(unsafe.Pointer(uintptr(0x10801000) + 18*4))
 		println("[ev] clic 16=", hexU(uintptr(c0)), " 17=", hexU(uintptr(c1)), " 18=", hexU(uintptr(c2)),
 			"trapcount=", int(trapCount))
+		if id == 43 {
+			// internal events (twice per connect attempt): dump the MAC
+			// statistics words so the auth-timeout runs can be compared -
+			// growing TX counters prove the auth request left the engine,
+			// growing RX counters would prove the response came back.
+			for _, off := range []uint32{0x20, 0x24, 0x28, 0x2c, 0x80, 0x84, 0x88, 0x8c} {
+				v := *(*uint32)(unsafe.Pointer(uintptr(0x20104000 + off)))
+				println("[macstat] ", hexU(uintptr(off)), "=", hexU(uintptr(v)))
+			}
+		}
 		if id == 2 {
 			// STA_START: the blob wrote MAC 0x40a8/0x40ac at start, but the IDF
 			// reference differs there (6251ffff/a1000000 vs 4a53ffff/ab000000)
