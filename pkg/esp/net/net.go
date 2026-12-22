@@ -416,7 +416,7 @@ func (l *Listener) accept(deadline uint32, hasDeadline bool) (*TCPConn, int32) {
 		if ready == 0 && !hasDeadline {
 			return nil, eagain
 		}
-		if past(deadline) {
+		if hasDeadline && past(deadline) {
 			return nil, etimedout
 		}
 	}
