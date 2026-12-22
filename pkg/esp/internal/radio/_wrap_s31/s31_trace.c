@@ -145,7 +145,10 @@ extern uint8_t llgo_osal_coex_schm_flexible_period_get(void);
 extern void *llgo_osal_coex_schm_get_phase_by_idx(int idx);
 
 static int trace_ix;
-#define TRACE(name) do { printf("[t%02d] %s\n", ++trace_ix, name); } while (0)
+static int trace_gate;
+#define TRACE(name) do { if (trace_gate) printf("[t%02d] %s\n", ++trace_ix, name); } while (0)
+void s31_trace_gate_set(int on) { trace_gate = on; }
+int s31_trace_ix_get(void) { return trace_ix; }
 
 static bool tr_env_is_chip(void) {
     TRACE("env_is_chip");

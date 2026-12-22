@@ -400,6 +400,17 @@ func osalEventPost(base uintptr, id int32, data uintptr, size uintptr, tickMs ui
 		c2 := *(*uint32)(unsafe.Pointer(uintptr(0x10801000) + 18*4))
 		println("[ev] clic 16=", hexU(uintptr(c0)), " 17=", hexU(uintptr(c1)), " 18=", hexU(uintptr(c2)),
 			"trapcount=", int(trapCount))
+		if id == 2 {
+			// STA_START: the blob wrote MAC 0x40a8/0x40ac at start, but the IDF
+			// reference differs there (6251ffff/a1000000 vs 4a53ffff/ab000000)
+			// and it is the only config-bearing delta left. Pin the reference
+			// values now - after this the blob only reads them.
+			p := unsafe.Pointer(uintptr(0x201040a8))
+			println("[rxacc] pre a8=", hexU(uintptr(*(*uint32)(p))), " ac=", hexU(uintptr(*(*uint32)(unsafe.Pointer(uintptr(0x201040ac))))))
+			*(*uint32)(p) = 0x6251ffff
+			*(*uint32)(unsafe.Pointer(uintptr(0x201040ac))) = 0xa1000000
+			println("[rxacc] pinned IDF values")
+		}
 		if id == 1 {
 			// RF-window dump at SCAN_DONE, rfdump format (8 words/line) for
 			// diff against artifacts/s31-rf/idf-rfdump.txt.

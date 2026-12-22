@@ -344,7 +344,13 @@ int32_t espradio_c3_wifi_start_sta_mode(void) {
 }
 
 int32_t espradio_esp_wifi_start(void) {
+    extern void s31_trace_gate_set(int on);
+    extern int s31_trace_ix_get(void);
+    s31_trace_gate_set(1);
+    printf("=== start trace begins (ix=%d) ===\n", s31_trace_ix_get());
     esp_err_t rc = esp_wifi_start();
+    printf("=== start trace ends rc=%d (ix=%d) ===\n", (int)rc, s31_trace_ix_get());
+    s31_trace_gate_set(0);
     if (rc == ESP_OK) {
         espradio_netif_init_netstack_cb();
         esp_wifi_set_ps(WIFI_PS_NONE);
