@@ -441,7 +441,16 @@ func osalEventPost(base uintptr, id int32, data uintptr, size uintptr, tickMs ui
 			// statistics words so the auth-timeout runs can be compared -
 			// growing TX counters prove the auth request left the engine,
 			// growing RX counters would prove the response came back.
-			for _, off := range []uint32{0x20, 0x24, 0x28, 0x2c, 0x80, 0x84, 0x88, 0x8c} {
+			// full counter-candidate sweep: the tx ring pointers live at
+			// 0x88/0x8c, the 0xa0..0xec band is the per-queue frame/byte/
+			// retry counter territory the IDF working dump also covers
+			for _, off := range []uint32{
+				0x20, 0x24, 0x28, 0x2c,
+				0x80, 0x84, 0x88, 0x8c,
+				0xa0, 0xa4, 0xa8, 0xac,
+				0xc0, 0xc4, 0xc8, 0xcc,
+				0xd0, 0xd4, 0xd8, 0xdc,
+				0xe0, 0xe4, 0xe8, 0xec} {
 				v := *(*uint32)(unsafe.Pointer(uintptr(0x20104000 + off)))
 				println("[macstat] ", hexU(uintptr(off)), "=", hexU(uintptr(v)))
 			}
