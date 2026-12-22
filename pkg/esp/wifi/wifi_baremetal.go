@@ -70,6 +70,13 @@ func txProbe() int32
 //go:linkname lockBSSID C.llgo_wifi_lock_bssid
 func lockBSSID(bssid *uint8, channel int32) int32
 
+//go:linkname setMgmtRate C.llgo_wifi_set_mgmt_rate
+func setMgmtRate(rate int32) int32
+
+// SetMgmtRate pins the station TX rate for management frames
+// (0 = WIFI_PHY_RATE_1M_L, 1 Mbps DSSS long preamble).
+func SetMgmtRate(rate int) error { return errOf(setMgmtRate(int32(rate))) }
+
 // LockBSSID pins the next SetSTA config to a scanned BSSID+channel so the
 // connect path skips its (currently broken) inner channel sweep.
 func LockBSSID(bssid [6]uint8, channel int) {

@@ -107,6 +107,10 @@ func TxProbe() {}
 
 func lockBSSID(bssid *uint8, channel int32) int32 { return errUnsupported }
 
+func setMgmtRate(rate int32) int32 { return errUnsupported }
+
+func SetMgmtRate(rate int) error { return errOf(errUnsupported) }
+
 func LockBSSID(bssid [6]uint8, channel int) {}
 
 func BlockStats() {}

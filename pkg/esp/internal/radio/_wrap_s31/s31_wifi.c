@@ -395,6 +395,14 @@ static uint8_t s_bssid_lock_en;
 static uint8_t s_bssid_lock[6];
 static uint8_t s_chan_lock;
 
+/* Pin the station management TX rate: auth/assoc leave set_tx_desc with
+ * rate_idx=2 (5.5M) on most branches; the AP may not hear the auth frame
+ * at that rate. Force 1 Mbps DSSS (WIFI_PHY_RATE_1M_L = 0x00) and see if
+ * the auth response finally comes back. */
+int32_t llgo_wifi_set_mgmt_rate(int32_t rate) {
+    return (int32_t)esp_wifi_config_80211_tx_rate(WIFI_IF_STA, (wifi_phy_rate_t)rate);
+}
+
 int32_t llgo_wifi_lock_bssid(const uint8_t *bssid, int32_t channel) {
     if (bssid) {
         memcpy(s_bssid_lock, bssid, 6);
