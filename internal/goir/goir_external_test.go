@@ -1,6 +1,8 @@
 package goir_test
 
 import (
+	"crypto/sha256"
+	"fmt"
 	"testing"
 
 	"github.com/xgo-dev/llgo/directive"
@@ -20,9 +22,12 @@ func assertPanics(t *testing.T, name string, fn func()) {
 // TestExternalDeriveRetainsSiblingFuncsAndIsolatesPayloads verifies from outside
 // package goir that:
 //  1. Deriving dst from src retains untouched functions (G) while ReplaceFunc
-//     substitutes only the modified function (F) with a dst-only signature.
-//  2. Global and EmbedBlob payloads cannot alias writes back to src.
-//  3. Local Type handle reassignment never mutates src or dst type tables.
+//     substitutes only the modified function (F) with a dst-only signature,
+//     preserving deterministic FuncAt order and O(1) Func lookup.
+//  2. AddFunc(nil) panics in agreement with its doc contract.
+//  3. Global and EmbedBlob payloads cannot alias writes back to src, and
+//     EmbedBlob.SetData atomically recomputes SHA256() on dst while leaving src intact.
+//  4. Local Type handle reassignment never mutates src or dst type tables.
 func TestExternalDeriveRetainsSiblingFuncsAndIsolatesPayloads(t *testing.T) {
 	src := goir.NewPackage("example.com/demo", 8, 8)
 	_ = src.AddBasicType(goir.TypeVoid)
@@ -32,6 +37,9 @@ func TestExternalDeriveRetainsSiblingFuncsAndIsolatesPayloads(t *testing.T) {
 	origF := src.NewFunc("example.com/demo.F", origSig)
 	origG := src.NewFunc("example.com/demo.G", origSig)
 
+	assertPanics(t, "AddFunc(nil)", func() { src.AddFunc(nil) })
+	assertPanics(t, "ReplaceFunc(nil)", func() { src.ReplaceFunc(nil) })
+
 	var g0 goir.Global
 	g0.Sym = "example.com/demo.buf"
 	g0.SetData([]byte{1, 2, 3})
@@ -39,7 +47,15 @@ func TestExternalDeriveRetainsSiblingFuncsAndIsolatesPayloads(t *testing.T) {
 
 	var e0 goir.EmbedBlob
 	e0.Sym = "example.com/demo.asset"
-	e0.SetData([]byte{9, 8, 7})
+	oldEmbed := []byte{9, 8, 7}
+	e0.SetData(oldEmbed)
+	if got, want := e0.SHA256(), sha256.Sum256(oldEmbed); got != want {
+		t.Fatalf("initial EmbedBlob.SHA256() = %x, want %x", got, want)
+	}
+	var zeroBlob goir.EmbedBlob
+	if got, want := zeroBlob.SHA256(), sha256.Sum256(nil); got != want {
+		t.Fatalf("zero EmbedBlob.SHA256() = %x, want %x", got, want)
+	}
 	src.Embeds = []goir.EmbedBlob{e0}
 
 	dst := src.Derive()
@@ -51,15 +67,22 @@ func TestExternalDeriveRetainsSiblingFuncsAndIsolatesPayloads(t *testing.T) {
 
 	cloneF := origF.CloneInto(dst)
 	cloneF.SigID = dstOnlySig
-	// AddFunc rejects duplicate symbol; ReplaceFunc replaces F while keeping G intact.
+	// AddFunc rejects duplicate symbol; ReplaceFunc replaces F in place while keeping G intact.
 	assertPanics(t, "AddFunc duplicate F", func() { dst.AddFunc(cloneF) })
 	dst.ReplaceFunc(cloneF)
 
+	if dst.NumFuncs() != 2 || dst.FuncAt(0) != cloneF || dst.FuncAt(1) != origG {
+		t.Fatalf("ReplaceFunc did not preserve deterministic order: num=%d [0]=%v [1]=%v",
+			dst.NumFuncs(), dst.FuncAt(0), dst.FuncAt(1))
+	}
 	if dst.Func("example.com/demo.F") != cloneF {
 		t.Fatal("dst.Func(F) must return replaced cloned function")
 	}
 	if dst.Func("example.com/demo.G") != origG {
 		t.Fatalf("dst.Func(G) = %v, want untouched origG %v", dst.Func("example.com/demo.G"), origG)
+	}
+	if !dst.OwnsFunc(cloneF) || dst.OwnsFunc(origG) || !src.OwnsFunc(origG) {
+		t.Fatal("unexpected OwnsFunc ownership results for cloned vs retained functions")
 	}
 	if src.Func("example.com/demo.F") != origF {
 		t.Fatal("src.Func(F) must remain original function")
@@ -73,10 +96,12 @@ func TestExternalDeriveRetainsSiblingFuncsAndIsolatesPayloads(t *testing.T) {
 			origF.Sig().ID(), origF.Sig().NumParams(), origF.Sig().ParamID(0))
 	}
 
-	// Mutating Global/EmbedBlob payloads on dst or returned DataCopy slices must not mutate src.
+	// Mutating Global/EmbedBlob payloads on dst or returned DataCopy slices must not mutate src,
+	// and EmbedBlob.SetData must synchronously update dst's SHA256() digest.
 	dst.Globals[0].SetData([]byte{42, 43, 44})
 	dst.Globals[0].Const = true
-	dst.Embeds[0].SetData([]byte{77, 78, 79})
+	newEmbed := []byte{77, 78, 79, 80}
+	dst.Embeds[0].SetData(newEmbed)
 	gCopy := src.Globals[0].DataCopy()
 	gCopy[0] = 255
 	eCopy := src.Embeds[0].DataCopy()
@@ -87,6 +112,12 @@ func TestExternalDeriveRetainsSiblingFuncsAndIsolatesPayloads(t *testing.T) {
 	if src.Embeds[0].DataByte(0) != 9 {
 		t.Fatalf("src.Embeds[0] mutated through dst/DataCopy: byte0=%d", src.Embeds[0].DataByte(0))
 	}
+	if got, want := src.Embeds[0].SHA256(), sha256.Sum256(oldEmbed); got != want {
+		t.Fatalf("src.Embeds[0].SHA256() changed: got %x, want %x", got, want)
+	}
+	if got, want := dst.Embeds[0].SHA256(), sha256.Sum256(newEmbed); got != want {
+		t.Fatalf("dst.Embeds[0].SHA256() stale after SetData: got %x, want %x", got, want)
+	}
 
 	// Overwriting a local Type handle value (or pointer to it) cannot affect src or dst.
 	localSig := cloneF.Sig()
@@ -96,13 +127,32 @@ func TestExternalDeriveRetainsSiblingFuncsAndIsolatesPayloads(t *testing.T) {
 		t.Fatalf("local Type handle assignment mutated package type tables")
 	}
 
-	// Multi-stage derivation: untouched origG (bound to src) can still be cloned into stage5 derived from dst.
+	// Multi-stage derivation: untouched origG (originating in src) can still be cloned into stage5 derived from dst.
 	stage5 := dst.Derive()
 	cloneG := origG.CloneInto(stage5)
 	stage5.ReplaceFunc(cloneG)
 	if stage5.Func("example.com/demo.G") != cloneG || stage5.Func("example.com/demo.F") != cloneF {
 		t.Fatal("multi-stage derivation lost retained or replaced functions")
 	}
+}
+
+// TestTypeIDUnsignedBoundsRejectsMaxUint32 verifies that TypeID(0xffffffff)
+// (which casts to -1 as signed 32-bit int on 386/arm hosts) is rejected in both
+// AddFuncType (params & results) and NewFunc across 32-bit and 64-bit hosts.
+func TestTypeIDUnsignedBoundsRejectsMaxUint32(t *testing.T) {
+	pkg := goir.NewPackage("example.com/bounds", 4, 4)
+	i32 := pkg.AddBasicType(goir.TypeInt32)
+	const maxTypeID = ^goir.TypeID(0) // 0xffffffff
+
+	assertPanics(t, "AddFuncType param 0xffffffff", func() {
+		_ = pkg.AddFuncType([]goir.TypeID{maxTypeID}, nil, directive.CallConvGo, false)
+	})
+	assertPanics(t, "AddFuncType result 0xffffffff", func() {
+		_ = pkg.AddFuncType([]goir.TypeID{i32}, []goir.TypeID{maxTypeID}, directive.CallConvGo, false)
+	})
+	assertPanics(t, "NewFunc sigID 0xffffffff", func() {
+		_ = pkg.NewFunc("example.com/bounds.Bad", maxTypeID)
+	})
 }
 
 // TestCloneIntoRejectsDivergedBranchesAndPostForkMutation verifies that CloneInto
@@ -199,6 +249,40 @@ func TestTypeConstructorsPopulateLayoutAndGCMetadata(t *testing.T) {
 			if cFnT.HasPointers() || cFnT.Size() != tc.cFnSize || cFnT.Align() != tc.cFnSize || !cFnT.IsNativeFunc() {
 				t.Fatalf("CallConvCdecl TypeFunc: hasPtrs=%v size=%d align=%d native=%v, want false/%d/%d/true",
 					cFnT.HasPointers(), cFnT.Size(), cFnT.Align(), cFnT.IsNativeFunc(), tc.cFnSize, tc.cFnSize)
+			}
+		})
+	}
+}
+
+func BenchmarkPackageNewFuncAndReplaceFunc(b *testing.B) {
+	for _, n := range []int{1000, 5000, 10000} {
+		names := make([]string, n)
+		for i := range n {
+			names[i] = fmt.Sprintf("example.com/bulk.F%05d", i)
+		}
+		b.Run(fmt.Sprintf("newfunc=%d", n), func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				pkg := goir.NewPackage("example.com/bulk", 8, 8)
+				sig := pkg.AddFuncType(nil, nil, directive.CallConvGo, false)
+				for _, sym := range names {
+					pkg.NewFunc(sym, sig)
+				}
+			}
+		})
+		b.Run(fmt.Sprintf("replace=%d", n), func(b *testing.B) {
+			src := goir.NewPackage("example.com/bulk", 8, 8)
+			sig := src.AddFuncType(nil, nil, directive.CallConvGo, false)
+			for _, sym := range names {
+				src.NewFunc(sym, sig)
+			}
+			b.ReportAllocs()
+			b.ResetTimer()
+			for b.Loop() {
+				dst := src.Derive()
+				for i := range dst.NumFuncs() {
+					dst.ReplaceFunc(dst.FuncAt(i).CloneInto(dst))
+				}
 			}
 		})
 	}

@@ -188,8 +188,9 @@ func TestArgIDBoundsCheckAndFuncCloneIsolation(t *testing.T) {
 
 	// Verify cloned.Sig() resolves against dst (never panicking on src's smaller type table)
 	// and orig.Sig() remains bound to src and intact.
-	if cloned.Pkg() != dst || orig.Pkg() != src {
-		t.Fatalf("unexpected package bindings: orig=%p src=%p cloned=%p dst=%p", orig.Pkg(), src, cloned.Pkg(), dst)
+	if !dst.OwnsFunc(cloned) || dst.OwnsFunc(orig) || !src.OwnsFunc(orig) || src.OwnsFunc(cloned) {
+		t.Fatalf("unexpected package ownership: dst.Owns(cloned)=%v src.Owns(orig)=%v",
+			dst.OwnsFunc(cloned), src.OwnsFunc(orig))
 	}
 	if orig.Sig().Kind() != TypeFunc || orig.Sig().NumParams() != 1 || orig.Sig().ParamID(0) != i32 || orig.Sig().ResultID(0) != i32 {
 		t.Fatalf("orig.Sig() corrupted after cloning into dst: kind=%v params=%d p0=%d r0=%d",

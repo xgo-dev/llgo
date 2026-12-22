@@ -4,7 +4,9 @@
 package goir
 
 import (
+	"crypto/sha256"
 	"go/token"
+	"maps"
 	"slices"
 
 	"github.com/xgo-dev/llgo/directive"
@@ -346,6 +348,13 @@ const (
 	PolicyNonBlocking
 )
 
+// Func represents one Go-semantic SSA function.
+// Unmodified functions retained across Package.Derive() resolve their own Sig()
+// and Value.Type() against their immutable origin package's compatible prefix.
+// Func intentionally does NOT expose a Pkg() accessor so passes operating on a
+// derived snapshot cannot accidentally navigate back to a stale parent snapshot
+// when looking up sibling functions; always resolve callees via the active
+// *Package (e.g., dst.Func(sym)).
 type Func struct {
 	Sym            string
 	SigID          TypeID
@@ -371,7 +380,6 @@ func (fn *Func) ValueArg(v ssa.ValueID, i int) ssa.ValueID {
 func (fn *Func) ValueMem(v ssa.ValueID) ssa.ValueID { return fn.values[v].Mem }
 func (fn *Func) IsPhi(v ssa.ValueID) bool           { return fn.values[v].Op == OpPhi }
 
-func (fn *Func) Pkg() *Package               { return fn.pkg }
 func (fn *Func) Sig() Type                   { return fn.pkg.Type(fn.SigID) }
 func (fn *Func) Entry() *Block               { return &fn.blocks[0] }
 func (fn *Func) Block(id ssa.BlockID) *Block { return &fn.blocks[id] }
@@ -467,19 +475,31 @@ func (g *Global) DataCopy() []byte    { return slices.Clone(g.data) }
 func (g *Global) SetData(b []byte)    { g.data = slices.Clone(b) }
 
 // EmbedBlob represents a static //go:embed file payload.
-// Payload bytes are unexported so large embedded assets are shared read-only
-// across derived packages without aliasing writes back to frozen sources.
+// Payload bytes and SHA-256 digest are unexported and updated atomically by
+// SetData so derived packages share immutable assets safely and consumers can
+// never observe a stale digest after payload replacement.
 type EmbedBlob struct {
-	Sym    string
-	Name   string
-	data   []byte
-	SHA256 [32]byte
+	Sym       string
+	Name      string
+	data      []byte
+	digest    [32]byte
+	hasDigest bool
 }
 
 func (e *EmbedBlob) DataLen() int        { return len(e.data) }
 func (e *EmbedBlob) DataByte(i int) byte { return e.data[i] }
 func (e *EmbedBlob) DataCopy() []byte    { return slices.Clone(e.data) }
-func (e *EmbedBlob) SetData(b []byte)    { e.data = slices.Clone(b) }
+func (e *EmbedBlob) SHA256() [32]byte {
+	if !e.hasDigest {
+		return sha256.Sum256(e.data)
+	}
+	return e.digest
+}
+func (e *EmbedBlob) SetData(b []byte) {
+	e.data = slices.Clone(b)
+	e.digest = sha256.Sum256(e.data)
+	e.hasDigest = true
+}
 
 // LocalEscape records intra-procedural parameter and closure-environment escape masks
 // extracted in Stage 2 and propagated to a whole-program fixed point by Stage 3 IPA.
@@ -538,6 +558,8 @@ func (s *RawSummary) Func(sym string) (FuncSummary, bool) {
 }
 
 // Package is the frozen Stage 2 output (read-only during Stages 3-6).
+// Functions are stored in deterministic insertion order alongside an O(1)
+// symbol-to-index map so NewFunc, AddFunc, ReplaceFunc, and Func stay O(1).
 type Package struct {
 	PkgPath   string
 	wordSize  int64 // Target Go pointer/word storage width (4 or 8; defaults to 8)
@@ -548,7 +570,8 @@ type Package struct {
 	types     []typeRecord
 	symbols   []string
 	Globals   []Global
-	Funcs     []*Func
+	funcs     []*Func
+	funcIndex map[string]int
 	InitSyms  []SymID
 	Embeds    []EmbedBlob
 	Summary   *RawSummary // Frozen L2 IPA metadata (cached on disk for Early Cutoff)
@@ -592,10 +615,14 @@ func (p *Package) AddrSize() int64 {
 	return as
 }
 
-func (p *Package) NumTypes() int          { return len(p.types) }
-func (p *Package) Type(id TypeID) Type    { return Type{rec: &p.types[id], pkg: p} }
-func (p *Package) Symbol(id SymID) string { return p.symbols[id] }
-func (p *Package) Policy() PkgPolicy      { return PkgPolicy{pkgPath: p.PkgPath} }
+func (p *Package) NumTypes() int              { return len(p.types) }
+func (p *Package) validTypeID(id TypeID) bool { return uint64(id) < uint64(len(p.types)) }
+func (p *Package) Type(id TypeID) Type        { return Type{rec: &p.types[id], pkg: p} }
+func (p *Package) Symbol(id SymID) string     { return p.symbols[id] }
+func (p *Package) Policy() PkgPolicy          { return PkgPolicy{pkgPath: p.PkgPath} }
+func (p *Package) NumFuncs() int              { return len(p.funcs) }
+func (p *Package) FuncAt(i int) *Func         { return p.funcs[i] }
+func (p *Package) OwnsFunc(fn *Func) bool     { return p != nil && fn != nil && fn.pkg == p }
 
 // isCompatibleDescendantOf reports whether p is anc itself or a lineage descendant
 // whose TypeID [0, len(anc.types)) and SymID [0, len(anc.symbols)) prefixes are
@@ -628,8 +655,9 @@ func (p *Package) isCompatibleDescendantOf(anc *Package) bool {
 
 // Derive creates a new mutable output Package for Stage 4/5 transformations
 // preserving all unmodified functions from p (zero-clone retention) alongside
-// isolated copies of p's type, symbol, global, and embed tables so appending
-// new types or replacing individual functions via ReplaceFunc never mutates p.
+// isolated copies of p's type, symbol, function-index, global, and embed tables
+// so appending new types or replacing individual functions via ReplaceFunc never
+// mutates p.
 func (p *Package) Derive() *Package {
 	if p == nil {
 		return &Package{}
@@ -645,7 +673,8 @@ func (p *Package) Derive() *Package {
 		types:     slices.Clone(p.types),
 		symbols:   slices.Clone(p.symbols),
 		Globals:   slices.Clone(p.Globals),
-		Funcs:     slices.Clone(p.Funcs),
+		funcs:     slices.Clone(p.funcs),
+		funcIndex: maps.Clone(p.funcIndex),
 		InitSyms:  slices.Clone(p.InitSyms),
 		Embeds:    slices.Clone(p.Embeds),
 		Summary:   p.Summary,
@@ -700,12 +729,12 @@ func (p *Package) AddBasicType(kind TypeKind) TypeID {
 // callbacks are pointer-free bare physical function pointers of size AddrSize).
 func (p *Package) AddFuncType(params, results []TypeID, cc directive.CallConv, variadic bool) TypeID {
 	for _, pid := range params {
-		if int(pid) >= len(p.types) {
+		if !p.validTypeID(pid) {
 			panic("goir: AddFuncType parameter TypeID out of range")
 		}
 	}
 	for _, rid := range results {
-		if int(rid) >= len(p.types) {
+		if !p.validTypeID(rid) {
 			panic("goir: AddFuncType result TypeID out of range")
 		}
 	}
@@ -735,9 +764,9 @@ func (p *Package) AddFuncType(params, results []TypeID, cc directive.CallConv, v
 	return id
 }
 
-// NewFunc creates a new empty Func bound to p and appends it to p.Funcs.
+// NewFunc creates a new empty Func bound to p and appends it to p in O(1).
 func (p *Package) NewFunc(sym string, sigID TypeID) *Func {
-	if int(sigID) >= len(p.types) || p.types[sigID].kind != TypeFunc {
+	if !p.validTypeID(sigID) || p.types[sigID].kind != TypeFunc {
 		panic("goir: NewFunc requires a valid TypeFunc SigID in target Package")
 	}
 	fn := &Func{Sym: sym, SigID: sigID, pkg: p}
@@ -746,27 +775,30 @@ func (p *Package) NewFunc(sym string, sigID TypeID) *Func {
 }
 
 // AddFunc appends a brand-new function bound to p (such as a synthesized wrapper
-// or coroutine resume helper). To substitute an existing function cloned from a
-// parent package, use ReplaceFunc instead. Panics on nil/unbound fn or duplicate Sym.
+// or coroutine resume helper) in O(1). To substitute an existing function cloned
+// from a parent package, use ReplaceFunc instead. Panics on nil/unbound fn or
+// duplicate Sym.
 func (p *Package) AddFunc(fn *Func) {
 	if fn == nil {
-		return
+		panic("goir: AddFunc requires a non-nil Func")
 	}
 	if fn.pkg != p {
 		panic("goir: Func must be bound to target Package via CloneInto before AddFunc")
 	}
-	for _, existing := range p.Funcs {
-		if existing.Sym == fn.Sym {
-			panic("goir: duplicate Func symbol in AddFunc (use ReplaceFunc to substitute an existing function)")
-		}
+	if p.funcIndex == nil {
+		p.funcIndex = make(map[string]int)
 	}
-	p.Funcs = append(p.Funcs, fn)
+	if _, exists := p.funcIndex[fn.Sym]; exists {
+		panic("goir: duplicate Func symbol in AddFunc (use ReplaceFunc to substitute an existing function)")
+	}
+	p.funcIndex[fn.Sym] = len(p.funcs)
+	p.funcs = append(p.funcs, fn)
 }
 
-// ReplaceFunc substitutes the existing function with matching Sym in p.Funcs with
-// fn (which must already be bound to p via CloneInto(p)), leaving all other
-// retained functions and the parent package untouched. Panics if fn is nil, not
-// bound to p, or if no function with fn.Sym exists in p.Funcs.
+// ReplaceFunc substitutes the existing function with matching Sym in p in O(1)
+// while preserving deterministic iteration order, leaving all other retained
+// functions and the parent package untouched. Panics if fn is nil, not bound to
+// p, or if no function with fn.Sym exists in p.
 func (p *Package) ReplaceFunc(fn *Func) {
 	if fn == nil {
 		panic("goir: ReplaceFunc requires a non-nil Func")
@@ -774,26 +806,26 @@ func (p *Package) ReplaceFunc(fn *Func) {
 	if fn.pkg != p {
 		panic("goir: Func must be bound to target Package via CloneInto before ReplaceFunc")
 	}
-	for i, existing := range p.Funcs {
-		if existing.Sym == fn.Sym {
-			p.Funcs[i] = fn
-			return
-		}
+	idx, ok := p.funcIndex[fn.Sym]
+	if !ok {
+		panic("goir: ReplaceFunc symbol not found in Package")
 	}
-	panic("goir: ReplaceFunc symbol not found in Package")
+	p.funcs[idx] = fn
 }
 
 func (p *Package) Func(sym string) *Func {
-	for _, fn := range p.Funcs {
-		if fn.Sym == sym {
-			return fn
-		}
+	if p == nil || p.funcIndex == nil {
+		return nil
 	}
-	return nil
+	idx, ok := p.funcIndex[sym]
+	if !ok {
+		return nil
+	}
+	return p.funcs[idx]
 }
 
 func (p *Package) Verify() error {
-	for _, fn := range p.Funcs {
+	for _, fn := range p.funcs {
 		if err := fn.Verify(); err != nil {
 			return err
 		}
