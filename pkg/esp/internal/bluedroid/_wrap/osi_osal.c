@@ -1094,6 +1094,91 @@ void llgo_sram_pool_reset(uint32_t off) {
 
 extern int ets_printf(const char *, ...);
 
+
+/* ---- exact-size recycling for the bump region ----
+ *
+ * The bump pool leaks by design (free is a no-op there), and two blobs'
+ * allocations repeat at a handful of exact sizes forever: the scan BSS
+ * table (1004) and the sniffer frame wrappers (~300). Recycling them
+ * needs only a (ptr -> size) memory and per-size buckets - no coalescing,
+ * no splitting, none of the code paths whose bug once corrupted the coex
+ * callback table. A bucket pop only ever returns a block of the exact
+ * same requested size, so a stale or duplicated pointer cannot widen a
+ * live object's bounds; over-full buckets fall back to leaking, which is
+ * today's behavior anyway. */
+#define OSAL_REC_RING_N 96
+static struct {
+    uint32_t ptr;
+    uint32_t size; /* 0 once recycled: the block lives in a bucket now */
+} s_rec_ring[OSAL_REC_RING_N];
+static uint32_t s_rec_ring_i;
+
+#define OSAL_REC_BUCKET_N 16
+#define OSAL_REC_BUCKET_CAP 8
+static struct {
+    uint32_t size;
+    uint32_t blocks[OSAL_REC_BUCKET_CAP];
+    int top;
+} s_rec_buckets[OSAL_REC_BUCKET_N];
+
+static void osal_rec_note(uint32_t ptr, uint32_t size) {
+    uint32_t i = s_rec_ring_i++ % OSAL_REC_RING_N;
+    s_rec_ring[i].ptr = ptr;
+    s_rec_ring[i].size = size;
+}
+
+static int osal_rec_bucket(uint32_t size) {
+    for (int i = 0; i < OSAL_REC_BUCKET_N; i++) {
+        if (s_rec_buckets[i].size == size) {
+            return i;
+        }
+    }
+    for (int i = 0; i < OSAL_REC_BUCKET_N; i++) {
+        if (s_rec_buckets[i].size == 0) {
+            s_rec_buckets[i].size = size;
+            return i;
+        }
+    }
+    return -1;
+}
+
+/* free-side: look the pointer up and park the block in its exact-size
+ * bucket. Returns 1 when recycled, 0 when unknown (caller keeps leaking
+ * it, exactly as before). */
+static int osal_rec_free(uint32_t ptr) {
+    for (uint32_t k = 0; k < OSAL_REC_RING_N; k++) {
+        if (s_rec_ring[k].ptr == ptr && s_rec_ring[k].size != 0) {
+            uint32_t size = s_rec_ring[k].size;
+            s_rec_ring[k].size = 0;
+            int b = osal_rec_bucket(size);
+            if (b < 0 || s_rec_buckets[b].top >= OSAL_REC_BUCKET_CAP) {
+                return 0;
+            }
+            for (int j = 0; j < s_rec_buckets[b].top; j++) {
+                if (s_rec_buckets[b].blocks[j] == ptr) {
+                    return 0; /* double free: ignore, keep leaking */
+                }
+            }
+            s_rec_buckets[b].blocks[s_rec_buckets[b].top++] = ptr;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/* malloc-side: same exact size only, pop one block. */
+static void *osal_rec_take(uint32_t size) {
+    int b = osal_rec_bucket(size);
+    if (b < 0 || s_rec_buckets[b].top == 0 || s_rec_buckets[b].size != size) {
+        return 0;
+    }
+    uint32_t ptr = s_rec_buckets[b].blocks[--s_rec_buckets[b].top];
+    return (void *)(uintptr_t)ptr;
+}
+
+volatile uint32_t llgo_osal_rec_hits;
+volatile uint32_t llgo_osal_rec_recycled;
+
 static void *osal_sram_malloc(size_t req) {
     if (req == 0) req = 1;
     if (req <= WIFI_SRAM_SMALL_SZ) {
@@ -1113,6 +1198,13 @@ static void *osal_sram_malloc(size_t req) {
         }
         ets_printf("[sram] big slots full ra=%p\n", __builtin_return_address(0));
     }
+    if (req <= 2048u) {
+        void *hit = osal_rec_take((uint32_t)req);
+        if (hit != 0) {
+            llgo_osal_rec_hits++;
+            return hit;
+        }
+    }
     size_t aligned = (req + OSAL_ARENA_ALIGN - 1u) & ~(OSAL_ARENA_ALIGN - 1u);
     if ((size_t)s_wifi_sram_off + aligned > WIFI_SRAM_SIZE) {
         ets_printf("[sram] EXHAUSTED req=%u off=%u\n", (unsigned)req, s_wifi_sram_off);
@@ -1120,6 +1212,7 @@ static void *osal_sram_malloc(size_t req) {
     }
     void *p = &s_wifi_sram[s_wifi_sram_off];
     s_wifi_sram_off += (uint32_t)aligned;
+    osal_rec_note((uint32_t)(uintptr_t)p, (uint32_t)req);
     return p;
 }
 
@@ -1158,7 +1251,10 @@ static void osal_sram_free_hint(void *p) {
         s_wifi_big_used[(unsigned)(q - &s_wifi_big[0][0]) / WIFI_SRAM_BIG_SZ] = 0;
         return;
     }
-    /* bump-region pointers: abandoned */
+    /* bump-region pointers: recycle through the exact-size buckets */
+    if (osal_rec_free((uint32_t)(uintptr_t)q)) {
+        llgo_osal_rec_recycled++;
+    }
 }
 
 static void *osal_sram_calloc(size_t n, size_t size) {
