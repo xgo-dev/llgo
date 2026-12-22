@@ -9,7 +9,7 @@ import (
 
 func TestFuncViewExposesMemoryDependencies(t *testing.T) {
 	fn := &Func{
-		Sym: "demo.memEdges",
+		sym: "demo.memEdges",
 		blocks: []Block{
 			{id: 0, values: []ssa.ValueID{1, 2, 3, 4}},
 		},
@@ -116,7 +116,7 @@ func TestRawSummaryIndirectFuncCallNotPureLeaf(t *testing.T) {
 
 func TestArgIDBoundsCheckAndFuncCloneIsolation(t *testing.T) {
 	orig := &Func{
-		Sym: "demo.twoOps",
+		sym: "demo.twoOps",
 		blocks: []Block{
 			{id: 0, values: []ssa.ValueID{1, 2, 3}, targets: []ssa.BlockID{0}},
 		},

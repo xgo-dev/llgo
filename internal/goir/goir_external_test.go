@@ -3,6 +3,7 @@ package goir_test
 import (
 	"crypto/sha256"
 	"fmt"
+	"sync"
 	"testing"
 
 	"github.com/xgo-dev/llgo/directive"
@@ -133,6 +134,92 @@ func TestExternalDeriveRetainsSiblingFuncsAndIsolatesPayloads(t *testing.T) {
 	stage5.ReplaceFunc(cloneG)
 	if stage5.Func("example.com/demo.G") != cloneG || stage5.Func("example.com/demo.F") != cloneF {
 		t.Fatal("multi-stage derivation lost retained or replaced functions")
+	}
+
+	// Frozen EmbedBlob supports race-free concurrent reads across workers (both initialized and zero blobs).
+	var wg sync.WaitGroup
+	wantDigest := sha256.Sum256(newEmbed)
+	wantZeroDigest := sha256.Sum256(nil)
+	for range 8 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if dst.Embeds[0].SHA256() != wantDigest || dst.Embeds[0].DataLen() != len(newEmbed) || dst.Embeds[0].DataByte(0) != 77 {
+				t.Errorf("concurrent frozen EmbedBlob read mismatch")
+			}
+			if zeroBlob.SHA256() != wantZeroDigest {
+				t.Errorf("concurrent zero EmbedBlob SHA256 mismatch")
+			}
+		}()
+	}
+	wg.Wait()
+}
+
+// TestRenameFuncAndCloneIntoAsPreserveIndexUniqueness verifies from outside
+// package goir that function symbols are read-only via Sym(), renaming through
+// Package.RenameFunc updates the symbol index atomically and rejects duplicates
+// and unowned retained parent functions, and CloneIntoAs supports specialized
+// sibling clones (such as FMV variants).
+func TestRenameFuncAndCloneIntoAsPreserveIndexUniqueness(t *testing.T) {
+	pkg := goir.NewPackage("example.com/ren", 8, 8)
+	sig := pkg.AddFuncType(nil, nil, directive.CallConvGo, false)
+	f := pkg.NewFunc("example.com/ren.F", sig)
+	if f.Sym() != "example.com/ren.F" {
+		t.Fatalf("f.Sym() = %q, want example.com/ren.F", f.Sym())
+	}
+
+	// Rename F -> G through Package.RenameFunc: old symbol disappears, new symbol resolves,
+	// FuncAt order is preserved, and duplicate registration of G is rejected.
+	pkg.RenameFunc(f, "example.com/ren.G")
+	if f.Sym() != "example.com/ren.G" {
+		t.Fatalf("after rename f.Sym() = %q, want example.com/ren.G", f.Sym())
+	}
+	if pkg.Func("example.com/ren.F") != nil {
+		t.Fatal("old symbol F must resolve to nil after RenameFunc")
+	}
+	if pkg.Func("example.com/ren.G") != f || pkg.FuncAt(0) != f || pkg.NumFuncs() != 1 {
+		t.Fatal("new symbol G must resolve to f at deterministic slot 0")
+	}
+	assertPanics(t, "NewFunc duplicate after RenameFunc", func() {
+		_ = pkg.NewFunc("example.com/ren.G", sig)
+	})
+
+	// Registering another function H and attempting to rename H -> G must fail without
+	// corrupting either H or G in the symbol index.
+	h := pkg.NewFunc("example.com/ren.H", sig)
+	assertPanics(t, "RenameFunc to existing symbol G", func() {
+		pkg.RenameFunc(h, "example.com/ren.G")
+	})
+	if pkg.Func("example.com/ren.H") != h || pkg.Func("example.com/ren.G") != f {
+		t.Fatal("failed RenameFunc must leave existing symbol index intact")
+	}
+
+	// Idempotent rename to the same name is a safe no-op; empty symbol panics.
+	pkg.RenameFunc(h, "example.com/ren.H")
+	assertPanics(t, "RenameFunc empty symbol", func() {
+		pkg.RenameFunc(h, "")
+	})
+
+	// In a derived package, renaming a retained unmodified parent function without cloning
+	// must panic (protecting src's symbol index); CloneIntoAs cleanly creates a new variant.
+	dst := pkg.Derive()
+	assertPanics(t, "RenameFunc retained parent func in dst", func() {
+		dst.RenameFunc(f, "example.com/ren.G2")
+	})
+	if pkg.Func("example.com/ren.G") != f {
+		t.Fatal("rejected RenameFunc in dst corrupted src")
+	}
+
+	// An unregistered clone owned by dst must be added/replaced before RenameFunc.
+	unreg := f.CloneInto(dst)
+	assertPanics(t, "RenameFunc unregistered clone in dst", func() {
+		dst.RenameFunc(unreg, "example.com/ren.Unreg")
+	})
+
+	fmv := f.CloneIntoAs(dst, "example.com/ren.G$avx2")
+	dst.AddFunc(fmv)
+	if dst.Func("example.com/ren.G$avx2") != fmv || dst.Func("example.com/ren.G") != f || pkg.Func("example.com/ren.G$avx2") != nil {
+		t.Fatal("CloneIntoAs + AddFunc failed to isolate specialized clone in dst")
 	}
 }
 

@@ -356,7 +356,7 @@ const (
 // when looking up sibling functions; always resolve callees via the active
 // *Package (e.g., dst.Func(sym)).
 type Func struct {
-	Sym            string
+	sym            string
 	SigID          TypeID
 	policy         FuncPolicy
 	TargetFeatures string // Non-empty for Stage 4 FMV clones (e.g. "+avx2")
@@ -368,6 +368,7 @@ type Func struct {
 
 var _ ssa.FuncView = (*Func)(nil)
 
+func (fn *Func) Sym() string                            { return fn.sym }
 func (fn *Func) NumBlocks() int                         { return len(fn.blocks) }
 func (fn *Func) NumValues() int                         { return len(fn.values) }
 func (fn *Func) EntryBlock() ssa.BlockID                { return 0 }
@@ -398,6 +399,24 @@ func (fn *Func) CloneInto(dst *Package) *Func {
 	if fn == nil {
 		return nil
 	}
+	return fn.cloneInto(dst, fn.sym)
+}
+
+// CloneIntoAs returns an isolated deep copy of fn bound explicitly to dst under
+// a new symbol name newSym (for example, an FMV clone or coroutine resume helper
+// to be registered with dst.AddFunc). Panics if dst is nil, newSym is empty, or
+// dst is not an un-diverged descendant of fn's source Package.
+func (fn *Func) CloneIntoAs(dst *Package, newSym string) *Func {
+	if fn == nil {
+		return nil
+	}
+	if newSym == "" {
+		panic("goir: Func.CloneIntoAs requires a non-empty symbol name")
+	}
+	return fn.cloneInto(dst, newSym)
+}
+
+func (fn *Func) cloneInto(dst *Package, sym string) *Func {
 	if dst == nil {
 		panic("goir: Func.CloneInto requires a non-nil target Package")
 	}
@@ -405,7 +424,7 @@ func (fn *Func) CloneInto(dst *Package) *Func {
 		panic("goir: Func.CloneInto target Package is not an un-diverged derivative of source Package")
 	}
 	cp := &Func{
-		Sym:            fn.Sym,
+		sym:            sym,
 		SigID:          fn.SigID,
 		policy:         fn.policy,
 		TargetFeatures: fn.TargetFeatures,
@@ -475,9 +494,11 @@ func (g *Global) DataCopy() []byte    { return slices.Clone(g.data) }
 func (g *Global) SetData(b []byte)    { g.data = slices.Clone(b) }
 
 // EmbedBlob represents a static //go:embed file payload.
-// Payload bytes and SHA-256 digest are unexported and updated atomically by
-// SetData so derived packages share immutable assets safely and consumers can
-// never observe a stale digest after payload replacement.
+// Payload bytes and SHA-256 digest are unexported and updated together by
+// SetData during single-owner package construction or derivation (callers must
+// not call SetData concurrently with readers). Once the owning Package is frozen,
+// DataLen, DataByte, DataCopy, and SHA256 are strictly read-only and safe for
+// concurrent reads across workers and derived packages.
 type EmbedBlob struct {
 	Sym       string
 	Name      string
@@ -766,21 +787,27 @@ func (p *Package) AddFuncType(params, results []TypeID, cc directive.CallConv, v
 
 // NewFunc creates a new empty Func bound to p and appends it to p in O(1).
 func (p *Package) NewFunc(sym string, sigID TypeID) *Func {
+	if sym == "" {
+		panic("goir: NewFunc requires a non-empty symbol name")
+	}
 	if !p.validTypeID(sigID) || p.types[sigID].kind != TypeFunc {
 		panic("goir: NewFunc requires a valid TypeFunc SigID in target Package")
 	}
-	fn := &Func{Sym: sym, SigID: sigID, pkg: p}
+	fn := &Func{sym: sym, SigID: sigID, pkg: p}
 	p.AddFunc(fn)
 	return fn
 }
 
 // AddFunc appends a brand-new function bound to p (such as a synthesized wrapper
 // or coroutine resume helper) in O(1). To substitute an existing function cloned
-// from a parent package, use ReplaceFunc instead. Panics on nil/unbound fn or
-// duplicate Sym.
+// from a parent package, use ReplaceFunc instead. Panics on nil/unbound fn,
+// empty symbol, or duplicate Sym.
 func (p *Package) AddFunc(fn *Func) {
 	if fn == nil {
 		panic("goir: AddFunc requires a non-nil Func")
+	}
+	if fn.sym == "" {
+		panic("goir: AddFunc requires a non-empty Func symbol")
 	}
 	if fn.pkg != p {
 		panic("goir: Func must be bound to target Package via CloneInto before AddFunc")
@@ -788,17 +815,17 @@ func (p *Package) AddFunc(fn *Func) {
 	if p.funcIndex == nil {
 		p.funcIndex = make(map[string]int)
 	}
-	if _, exists := p.funcIndex[fn.Sym]; exists {
+	if _, exists := p.funcIndex[fn.sym]; exists {
 		panic("goir: duplicate Func symbol in AddFunc (use ReplaceFunc to substitute an existing function)")
 	}
-	p.funcIndex[fn.Sym] = len(p.funcs)
+	p.funcIndex[fn.sym] = len(p.funcs)
 	p.funcs = append(p.funcs, fn)
 }
 
 // ReplaceFunc substitutes the existing function with matching Sym in p in O(1)
 // while preserving deterministic iteration order, leaving all other retained
 // functions and the parent package untouched. Panics if fn is nil, not bound to
-// p, or if no function with fn.Sym exists in p.
+// p, or if no function with fn.Sym() exists in p.
 func (p *Package) ReplaceFunc(fn *Func) {
 	if fn == nil {
 		panic("goir: ReplaceFunc requires a non-nil Func")
@@ -806,11 +833,41 @@ func (p *Package) ReplaceFunc(fn *Func) {
 	if fn.pkg != p {
 		panic("goir: Func must be bound to target Package via CloneInto before ReplaceFunc")
 	}
-	idx, ok := p.funcIndex[fn.Sym]
+	idx, ok := p.funcIndex[fn.sym]
 	if !ok {
 		panic("goir: ReplaceFunc symbol not found in Package")
 	}
 	p.funcs[idx] = fn
+}
+
+// RenameFunc renames a registered function owned by p in O(1) while preserving
+// its deterministic FuncAt slot and keeping the symbol index and uniqueness
+// invariant intact. Panics if fn is nil, newSym is empty, fn is not owned by p
+// (e.g., a retained unmodified parent function that has not been cloned into p),
+// fn is not registered in p, or newSym already exists in p.
+func (p *Package) RenameFunc(fn *Func, newSym string) {
+	if fn == nil {
+		panic("goir: RenameFunc requires a non-nil Func")
+	}
+	if newSym == "" {
+		panic("goir: RenameFunc requires a non-empty symbol name")
+	}
+	if fn.pkg != p {
+		panic("goir: Func must be owned by target Package (clone via CloneInto first) before RenameFunc")
+	}
+	idx, ok := p.funcIndex[fn.sym]
+	if !ok || p.funcs[idx] != fn {
+		panic("goir: RenameFunc target Func is not registered in Package")
+	}
+	if newSym == fn.sym {
+		return
+	}
+	if _, exists := p.funcIndex[newSym]; exists {
+		panic("goir: duplicate Func symbol in RenameFunc")
+	}
+	delete(p.funcIndex, fn.sym)
+	fn.sym = newSym
+	p.funcIndex[newSym] = idx
 }
 
 func (p *Package) Func(sym string) *Func {
