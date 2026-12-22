@@ -195,6 +195,18 @@ func nanPatch() int32
 // NanPatch forces wDev_isNANPktInValidSlot to return false.
 func NanPatch() int32 { return nanPatch() }
 
+//go:linkname forceTx C.llgo_wifi_force_tx
+func forceTx(q int32) int32
+
+// ForceTx re-submits the parked frame of queue q through lmacTxFrame.
+func ForceTx(q int32) int32 { return forceTx(q) }
+
+//go:linkname slotDump C.llgo_wifi_slot_dump
+func slotDump()
+
+// SlotDump hexdumps all six sw-txq slot structs.
+func SlotDump() { slotDump() }
+
 //go:linkname timerFunc C.llgo_wifi_timer_func
 func timerFunc() int32
 

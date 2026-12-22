@@ -801,6 +801,40 @@ int32_t llgo_wifi_kick_stats(void) {
                      ((llgo_kick_badinfo & 0xffffu) << 16));
 }
 
+/* Force-submit the parked frame: read the sw-txq slot for queue q
+ * (slot[0] = the parked eb, slot[18] = present flag) and call
+ * lmacTxFrame(eb, q) directly. Inside lmacTxFrame the eb now has the
+ * bit16 parked-flag set, so the offchan gate clears and the direct-tx
+ * path runs: descriptor build + hal_mac handoff + the tail pp_post
+ * kick - bypassing whatever sw-txq service never drains the slot. */
+void llgo_wifi_slot_dump(void) {
+    uint32_t inst = *(volatile uint32_t *)(uintptr_t)0x2f84ffe0u;
+    if (inst < 0x2f000000u || inst >= 0x2f080000u) return;
+    for (int qi = 0; qi < 6; qi++) {
+        uint32_t slot = inst + (uint32_t)qi * 56u;
+        ets_printf("[slot] q%d @%08x:", qi, (unsigned)slot);
+        for (int i = 0; i < 56; i += 4) {
+            uint32_t v = *(volatile uint32_t *)(uintptr_t)(slot + (uint32_t)i);
+            ets_printf(" %02x%02x%02x%02x",
+                       (unsigned)((v >> 24) & 0xffu), (unsigned)((v >> 16) & 0xffu),
+                       (unsigned)((v >> 8) & 0xffu), (unsigned)(v & 0xffu));
+        }
+        ets_printf("\n");
+    }
+}
+
+int32_t llgo_wifi_force_tx(int32_t q) {
+    extern int32_t lmacTxFrame(uint32_t eb, int32_t q);
+    uint32_t inst = *(volatile uint32_t *)(uintptr_t)0x2f84ffe0u;
+    if (inst < 0x2f000000u || inst >= 0x2f080000u) return -1;
+    uint32_t slot = inst + (uint32_t)q * 56u;
+    /* The q-struct: +16 holds the parked eb (slot dump: q5 +16 =
+     * 0x2f020526), +8/+12 the chain, +36..48 the drain-vtable fns. */
+    uint32_t eb = *(volatile uint32_t *)(uintptr_t)(slot + 16u);
+    if (eb < 0x2f000000u || eb >= 0x2f080000u) return 1; /* nothing parked */
+    return lmacTxFrame(eb, q);
+}
+
 /* Re-arm the pp sys timer after a scan: the scan dwell re-arms the
  * shared OSAL timer per channel and scan_done disarms it without
  * restoring the tick - the pp task then never services the TX queues
