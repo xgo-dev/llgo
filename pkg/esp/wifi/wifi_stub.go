@@ -95,6 +95,16 @@ func poll(kind *int32, aux *int32, ip *uint32, mac *uint8, aid *uint16) int32 {
 
 func vTaskDelay(ticks uint32) { _ = ticks }
 
+// promProbe has no host counterpart: promiscuous taps only exist in the C
+// glue on the device. PromProbe keeps its type-checking home here.
+func promProbe(en int32) int32 { return errUnsupported }
+
+func PromProbe(en bool) {}
+
+func txProbe() int32 { return errUnsupported }
+
+func TxProbe() {}
+
 // gosched is a no-op on the host: the stub build never runs the subscriber
 // poller, and the host scheduler has no fibers to hand off to.
 func gosched() {}

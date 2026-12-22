@@ -61,6 +61,27 @@ func connect() int32
 //go:linkname disconnect C.llgo_wifi_disconnect
 func disconnect() int32
 
+//go:linkname promProbe C.llgo_wifi_prom_probe
+func promProbe(en int32) int32
+
+//go:linkname txProbe C.llgo_wifi_tx_probe
+func txProbe() int32
+
+// TxProbe pushes one raw probe request (our MAC, broadcast dst) through
+// the blob's esp_wifi_80211_tx; the AP's unicast answer shows up in the
+// promiscuous tap if the TX engine is alive.
+func TxProbe() { n := txProbe(); println("[wifi] tx probe sent", n) }
+
+// PromProbe toggles the auth-phase promiscuous tap (see s31_wifi.c): while
+// enabled, every management frame reaches the console with its subtype,
+// both MACs, and RSSI - the auth-response hunt evidence.
+func PromProbe(en bool) {
+	if en {
+		println("[wifi] prom probe on")
+	}
+	promProbe(map[bool]int32{false: 0, true: 1}[en])
+}
+
 // ScratchMark/PoolReset bridge the bluedroid SRAM scratch watermark: the
 // ladder resets to the mark before each round to reclaim the per-scan
 // buffers the blob abandons without freeing.

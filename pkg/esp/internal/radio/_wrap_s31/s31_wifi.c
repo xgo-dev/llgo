@@ -623,3 +623,89 @@ int32_t llgo_wifi_disconnect(void) {
     esp_wifi_internal_issue_disconnect(8);
     return 0;
 }
+
+/* ---- auth-phase promiscuous probe ----
+ * The connect ladder stalls with no auth/assoc event while beacons flood
+ * in, so the question is whether the AP's unicast auth response reaches
+ * the RX path at all. This probe hooks the blob's promiscuous tap and
+ * prints one line per management frame (subtype + both MACs + our own
+ * station MAC), letting the board log answer three questions directly:
+ * does the response arrive, what destination MAC does the AP use, and
+ * does it match what we put in the air as our source MAC. Beacons are
+ * throttled (one per BSSID per second is still too chatty; only the
+ * first 8 are printed) to keep the interesting frames visible. */
+#include "esp_wifi.h"
+
+static uint32_t s_prom_bcn;
+static uint8_t s_prom_seen[6][6];
+static int s_prom_seen_n;
+
+static void s31_prom_cb(void *buf, wifi_promiscuous_pkt_type_t type) {
+    wifi_promiscuous_pkt_t *p = (wifi_promiscuous_pkt_t *)buf;
+    if (p->rx_ctrl.sig_len < 24) return;
+    uint8_t *d = p->payload;
+    int sub = (d[0] >> 4) & 0xf;
+    if (type != WIFI_PKT_MGMT) return;
+    if (sub == 8) { /* beacon: keep the log breathable */
+        for (int i = 0; i < s_prom_seen_n; i++)
+            if (memcmp(s_prom_seen[i], d + 10, 6) == 0) return;
+        if (s_prom_seen_n < 6) memcpy(s_prom_seen[s_prom_seen_n++], d + 10, 6);
+        if (++s_prom_bcn > 8) return;
+    }
+    /* scan the buffer around the payload for our own station MAC: the
+     * rx_ctrl-to-frame offset is uncertain, but every frame addressed to
+     * us (auth response, assoc response) must carry 1c:29:04:d1:f9:fc in
+     * its address fields somewhere in the first bytes of the 802.11 header */
+    static const uint8_t own[6] = { 0x1c, 0x29, 0x04, 0xd1, 0xf9, 0xfc };
+    int hit = 0;
+    for (int i = -40; i + 6 < 96; i++) {
+        const uint8_t *q = (const uint8_t *)d + i;
+        if (memcmp(q, own, 6) == 0) { hit = 1; break; }
+    }
+    printf("PROM s=%d len=%d rssi=%d%s raw:",
+           sub, p->rx_ctrl.sig_len, (int)p->rx_ctrl.rssi,
+           hit ? " UNICAST-TO-US" : "");
+    for (int i = 0; i < 40; i++) {
+        printf(" %02x", d[i]);
+    }
+    printf("\n");
+}
+
+int32_t llgo_wifi_prom_probe(int32_t en) {
+    if (en) {
+        s_prom_bcn = 0;
+        s_prom_seen_n = 0;
+        esp_wifi_set_promiscuous_rx_cb(s31_prom_cb);
+    }
+    esp_wifi_set_promiscuous(en != 0);
+    uint8_t mac[6];
+    if (esp_wifi_get_mac(WIFI_IF_STA, mac) == 0)
+        printf("PROM own-mac=%02x:%02x:%02x:%02x:%02x:%02x\n",
+               mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+    return 0;
+}
+
+/* ---- TX liveness probe ----
+ * RX is provably fine (every beacon reaches the promiscuous tap), so the
+ * missing unicast traffic must mean our requests never leave the chip.
+ * This probe crafts a raw probe request carrying our own MAC and hands
+ * it to the blob's esp_wifi_80211_tx: if the TX engine works, the AP
+ * answers with a unicast probe response that the tap reports as
+ * UNICAST-TO-US, closing the loop with one board. */
+int32_t llgo_wifi_tx_probe(void) {
+    uint8_t own[6];
+    if (esp_wifi_get_mac(WIFI_IF_STA, own) != 0) return -1;
+    uint8_t fr[64];
+    memset(fr, 0, sizeof(fr));
+    fr[0] = 0x40; fr[1] = 0x00;               /* mgmt, subtype 4, probe req */
+    memset(fr + 4, 0xff, 6);                  /* a1 = broadcast */
+    memcpy(fr + 10, own, 6);                  /* a2 = us */
+    memcpy(fr + 16, own, 6);                  /* a3 = us */
+    int n = 24;
+    fr[n++] = 0x00; fr[n++] = 1; fr[n++] = 'h'; /* SSID IE */
+    fr[n++] = 0x01; fr[n++] = 8;              /* supported rates */
+    fr[n++] = 0x82; fr[n++] = 0x84; fr[n++] = 0x8b; fr[n++] = 0x96;
+    fr[n++] = 0x0c; fr[n++] = 0x12; fr[n++] = 0x18; fr[n++] = 0x24;
+    esp_wifi_80211_tx(WIFI_IF_STA, fr, n, false);
+    return n;
+}
