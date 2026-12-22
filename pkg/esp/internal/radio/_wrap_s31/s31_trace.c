@@ -846,3 +846,42 @@ void s31_ana_dump(void) {
         ets_printf("\n");
     }
 }
+
+/* [S31-RX probe] descriptor-ring domain dump at SCAN_DONE: every
+ * _malloc_internal result (the ROM derives RX descriptor buffers from
+ * these), plus a sweep of the first 1 KiB of the MAC window for any
+ * word carrying a PSRAM address - whether the blob ever hands a
+ * 0x50xxxxxx pointer to the MAC hardware. */
+void s31_miring_dump(void) {
+    extern volatile uint32_t llgo_osal_mi_ring_n;
+    extern volatile uint32_t llgo_osal_mi_ring[64][3];
+    extern volatile uint32_t llgo_osal_alloc_ring_n;
+    extern volatile uint32_t llgo_osal_alloc_ring[64][3];
+    unsigned n = llgo_osal_mi_ring_n;
+    if (n > 64) n = 64;
+    ets_printf("[mir] n=%u\n", n);
+    for (unsigned i = 0; i < n; i++) {
+        ets_printf("[mir] %u ra=%08x size=%u ret=%08x\n",
+            i, llgo_osal_mi_ring[i][0], llgo_osal_mi_ring[i][1], llgo_osal_mi_ring[i][2]);
+    }
+    volatile uint32_t *mac = (volatile uint32_t *)0x20104000u;
+    ets_printf("[mac50] scan:");
+    unsigned found = 0;
+    for (unsigned off = 0; off < 0x400u; off += 4) {
+        uint32_t v = mac[off / 4u];
+        if ((v & 0xff000000u) == 0x50000000u) {
+            ets_printf(" +%03x=%08x", off, v);
+            found++;
+        }
+    }
+    ets_printf(" found=%u\n", found);
+    /* also: where did the alloc-ring's biggest buffers land (RX pools) */
+    unsigned m = llgo_osal_alloc_ring_n;
+    if (m > 64) m = 64;
+    for (unsigned i = 0; i < m; i++) {
+        if (llgo_osal_alloc_ring[i][1] >= 1024u) {
+            ets_printf("[big] %u size=%u ptr=%08x\n",
+                i, llgo_osal_alloc_ring[i][1], llgo_osal_alloc_ring[i][2]);
+        }
+    }
+}

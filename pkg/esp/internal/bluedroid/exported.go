@@ -380,6 +380,9 @@ var trapCount uint32
 //go:linkname cAnaDump C.s31_ana_dump
 func cAnaDump()
 
+//go:linkname cMiRingDump C.s31_miring_dump
+func cMiRingDump()
+
 //go:linkname allocRing llgo_osal_alloc_ring
 var allocRing [64][3]uint32
 
@@ -431,6 +434,12 @@ func osalEventPost(base uintptr, id int32, data uintptr, size uintptr, tickMs ui
 			println("[pmu34] pinned idf value")
 		}
 		if id == 1 {
+			// RX descriptor ring pointers: the mi ring records every
+			// _malloc_internal result (the ROM derives descriptor buffers as
+			// ret-0x300), and the MAC window is scanned wider for any
+			// 0x50xxxxxx word - whether the blob ever hands a PSRAM pointer
+			// to the MAC hardware.
+			cMiRingDump()
 			// RF-window dump at SCAN_DONE, rfdump format (8 words/line) for
 			// diff against artifacts/s31-rf/idf-rfdump.txt.
 			for _, win := range []struct {
