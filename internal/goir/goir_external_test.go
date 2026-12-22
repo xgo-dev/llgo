@@ -8,6 +8,7 @@ import (
 
 	"github.com/xgo-dev/llgo/directive"
 	"github.com/xgo-dev/llgo/internal/goir"
+	"github.com/xgo-dev/llgo/internal/ssa"
 )
 
 func assertPanics(t *testing.T, name string, fn func()) {
@@ -20,23 +21,38 @@ func assertPanics(t *testing.T, name string, fn func()) {
 	fn()
 }
 
-// TestExternalDeriveRetainsSiblingFuncsAndIsolatesPayloads verifies from outside
+// TestExternalDeriveRetainsCallsAndEnforcesImmutability verifies from outside
 // package goir that:
-//  1. Deriving dst from src retains untouched functions (G) while ReplaceFunc
-//     substitutes only the modified function (F) with a dst-only signature,
-//     preserving deterministic FuncAt order and O(1) Func lookup.
-//  2. AddFunc(nil) panics in agreement with its doc contract.
+//  1. Registered Func/Block/Value/Type handles are immutable value handles so
+//     neither field writes nor whole-struct assignment (*(&f) = other) can
+//     overwrite a Package's registered function or type tables.
+//  2. Deriving dst auto-freezes src (rejecting subsequent mutations on src while
+//     supporting concurrent Derive() calls under -race), retains untouched
+//     callers (Run) with live OpCall references resolving seamlessly to replaced
+//     callees (F) in dst, and seals FuncBuilders once committed.
 //  3. Global and EmbedBlob payloads cannot alias writes back to src, and
-//     EmbedBlob.SetData atomically recomputes SHA256() on dst while leaving src intact.
-//  4. Local Type handle reassignment never mutates src or dst type tables.
-func TestExternalDeriveRetainsSiblingFuncsAndIsolatesPayloads(t *testing.T) {
+//     EmbedBlob.SetData updates SHA256() during single-owner construction while
+//     frozen EmbedBlobs support race-free concurrent reads.
+func TestExternalDeriveRetainsCallsAndEnforcesImmutability(t *testing.T) {
 	src := goir.NewPackage("example.com/demo", 8, 8)
-	_ = src.AddBasicType(goir.TypeVoid)
+	voidT := src.AddBasicType(goir.TypeVoid)
 	i32 := src.AddBasicType(goir.TypeInt32)
 	i64 := src.AddBasicType(goir.TypeInt64)
 	origSig := src.AddFuncType([]goir.TypeID{i32}, []goir.TypeID{i32}, directive.CallConvGo, false)
-	origF := src.NewFunc("example.com/demo.F", origSig)
-	origG := src.NewFunc("example.com/demo.G", origSig)
+	runSig := src.AddFuncType(nil, nil, directive.CallConvGo, false)
+	symF := src.AddSymbol("example.com/demo.F")
+
+	fBuilder := src.NewFuncBuilder("example.com/demo.F", origSig)
+	fBuilder.SetPolicy(goir.PolicyExported)
+	origF := src.AddFunc(fBuilder)
+	// Committing seals fBuilder against further edits or double commits.
+	assertPanics(t, "mutate committed FuncBuilder", func() { fBuilder.SetPolicy(0) })
+	assertPanics(t, "double AddFunc committed FuncBuilder", func() { src.AddFunc(fBuilder) })
+
+	runBuilder := src.NewFuncBuilder("example.com/demo.Run", runSig)
+	entryBlk := runBuilder.AddBlock()
+	callID := runBuilder.AddCall(entryBlk, ssa.NoValue, symF, voidT)
+	origRun := src.AddFunc(runBuilder)
 
 	assertPanics(t, "AddFunc(nil)", func() { src.AddFunc(nil) })
 	assertPanics(t, "ReplaceFunc(nil)", func() { src.ReplaceFunc(nil) })
@@ -44,7 +60,7 @@ func TestExternalDeriveRetainsSiblingFuncsAndIsolatesPayloads(t *testing.T) {
 	var g0 goir.Global
 	g0.Sym = "example.com/demo.buf"
 	g0.SetData([]byte{1, 2, 3})
-	src.Globals = []goir.Global{g0}
+	src.AddGlobal(g0)
 
 	var e0 goir.EmbedBlob
 	e0.Sym = "example.com/demo.asset"
@@ -57,86 +73,110 @@ func TestExternalDeriveRetainsSiblingFuncsAndIsolatesPayloads(t *testing.T) {
 	if got, want := zeroBlob.SHA256(), sha256.Sum256(nil); got != want {
 		t.Fatalf("zero EmbedBlob.SHA256() = %x, want %x", got, want)
 	}
-	src.Embeds = []goir.EmbedBlob{e0}
+	src.AddEmbed(e0)
 
+	// Reassigning a local Func handle value (or pointer to it) cannot overwrite src's table.
+	localF := src.Func("example.com/demo.F")
+	fPtr := &localF
+	*fPtr = src.Func("example.com/demo.Run")
+	if src.Func("example.com/demo.F").Sym() != "example.com/demo.F" || src.FuncAt(0).Sym() != "example.com/demo.F" {
+		t.Fatal("overwriting local Func handle mutated src function table")
+	}
+
+	// Derive automatically freezes src so parent mutations are rejected immediately.
 	dst := src.Derive()
+	if !src.IsFrozen() || dst.IsFrozen() {
+		t.Fatalf("unexpected freeze states: src=%v dst=%v", src.IsFrozen(), dst.IsFrozen())
+	}
+	assertPanics(t, "mutate frozen src AddBasicType", func() { _ = src.AddBasicType(goir.TypeBool) })
+	assertPanics(t, "mutate frozen src NewFunc", func() { _ = src.NewFunc("example.com/demo.Late", runSig) })
+	assertPanics(t, "mutate frozen src AddSymbol", func() { _ = src.AddSymbol("late") })
+	assertPanics(t, "mutate frozen src AddGlobal", func() { _ = src.AddGlobal(g0) })
+	assertPanics(t, "mutate frozen src SetEmbed", func() { src.SetEmbed(0, e0) })
+
 	// Allocate a new signature ONLY in dst so its TypeID is out of range for src.
 	dstOnlySig := dst.AddFuncType([]goir.TypeID{i64, i64}, []goir.TypeID{i64}, directive.CallConvGo, false)
 	if int(dstOnlySig) < src.NumTypes() {
 		t.Fatalf("dstOnlySig (%d) must not exist in src (NumTypes=%d)", dstOnlySig, src.NumTypes())
 	}
 
-	cloneF := origF.CloneInto(dst)
-	cloneF.SigID = dstOnlySig
-	// AddFunc rejects duplicate symbol; ReplaceFunc replaces F in place while keeping G intact.
-	assertPanics(t, "AddFunc duplicate F", func() { dst.AddFunc(cloneF) })
-	dst.ReplaceFunc(cloneF)
+	cloneFB := origF.CloneInto(dst)
+	cloneFB.SetSigID(dstOnlySig)
+	// AddFunc rejects duplicate symbol; ReplaceFunc replaces F in place while keeping Run intact.
+	assertPanics(t, "AddFunc duplicate F", func() { dst.AddFunc(cloneFB) })
+	newF := dst.ReplaceFunc(cloneFB)
+	assertPanics(t, "mutate committed ReplaceFunc builder", func() { cloneFB.SetPolicy(0) })
 
-	if dst.NumFuncs() != 2 || dst.FuncAt(0) != cloneF || dst.FuncAt(1) != origG {
+	if dst.NumFuncs() != 2 || dst.FuncAt(0) != newF || dst.FuncAt(1) != origRun {
 		t.Fatalf("ReplaceFunc did not preserve deterministic order: num=%d [0]=%v [1]=%v",
 			dst.NumFuncs(), dst.FuncAt(0), dst.FuncAt(1))
 	}
-	if dst.Func("example.com/demo.F") != cloneF {
-		t.Fatal("dst.Func(F) must return replaced cloned function")
-	}
-	if dst.Func("example.com/demo.G") != origG {
-		t.Fatalf("dst.Func(G) = %v, want untouched origG %v", dst.Func("example.com/demo.G"), origG)
-	}
-	if !dst.OwnsFunc(cloneF) || dst.OwnsFunc(origG) || !src.OwnsFunc(origG) {
+	if !dst.OwnsFunc(newF) || dst.OwnsFunc(origRun) || !src.OwnsFunc(origRun) {
 		t.Fatal("unexpected OwnsFunc ownership results for cloned vs retained functions")
 	}
-	if src.Func("example.com/demo.F") != origF {
-		t.Fatal("src.Func(F) must remain original function")
+
+	// Retained Run's OpCall resolves via dst to the replaced F (never stale or hijacked).
+	callVal := dst.Func("example.com/demo.Run").Value(callID)
+	if callVal.Op() != goir.OpCall || callVal.SymName() != "example.com/demo.F" {
+		t.Fatalf("unexpected retained OpCall: op=%v sym=%q", callVal.Op(), callVal.SymName())
 	}
-	if cloneF.Sig().ID() != dstOnlySig || cloneF.Sig().NumParams() != 2 || cloneF.Sig().ParamID(0) != i64 {
-		t.Fatalf("cloneF.Sig() failed to resolve dst-only type %d: got id=%d params=%d",
-			dstOnlySig, cloneF.Sig().ID(), cloneF.Sig().NumParams())
+	resolvedInDst := dst.Func(callVal.SymName())
+	if resolvedInDst != newF || resolvedInDst.Sig().ID() != dstOnlySig || resolvedInDst.Sig().NumParams() != 2 {
+		t.Fatalf("OpCall in dst did not resolve to replaced F: got sym=%q params=%d",
+			resolvedInDst.Sym(), resolvedInDst.Sig().NumParams())
 	}
-	if origF.Sig().ID() != origSig || origF.Sig().NumParams() != 1 || origF.Sig().ParamID(0) != i32 {
-		t.Fatalf("origF.Sig() changed unexpectedly: got id=%d params=%d p0=%d",
-			origF.Sig().ID(), origF.Sig().NumParams(), origF.Sig().ParamID(0))
+	if resolvedInSrc := src.Func(callVal.SymName()); resolvedInSrc != origF || resolvedInSrc.Sig().NumParams() != 1 {
+		t.Fatalf("OpCall in src changed unexpectedly: got params=%d", resolvedInSrc.Sig().NumParams())
+	}
+	if missing := dst.Func("example.com/demo.Missing"); missing.Valid() {
+		t.Fatal("missing symbol must return invalid Func handle")
 	}
 
-	// Mutating Global/EmbedBlob payloads on dst or returned DataCopy slices must not mutate src,
-	// and EmbedBlob.SetData must synchronously update dst's SHA256() digest.
-	dst.Globals[0].SetData([]byte{42, 43, 44})
-	dst.Globals[0].Const = true
+	// Mutating Global/EmbedBlob payloads on dst must not mutate frozen src,
+	// and EmbedBlob.SetData synchronously updates dst's SHA256().
+	gDst := dst.Global(0)
+	gDst.SetData([]byte{42, 43, 44})
+	gDst.Const = true
+	dst.SetGlobal(0, gDst)
+
 	newEmbed := []byte{77, 78, 79, 80}
-	dst.Embeds[0].SetData(newEmbed)
-	gCopy := src.Globals[0].DataCopy()
+	eDst := dst.Embed(0)
+	eDst.SetData(newEmbed)
+	dst.SetEmbed(0, eDst)
+
+	gCopy := src.Global(0).DataCopy()
 	gCopy[0] = 255
-	eCopy := src.Embeds[0].DataCopy()
+	eCopy := src.Embed(0).DataCopy()
 	eCopy[0] = 255
-	if src.Globals[0].DataByte(0) != 1 || src.Globals[0].Const {
-		t.Fatalf("src.Globals[0] mutated through dst/DataCopy: byte0=%d const=%v", src.Globals[0].DataByte(0), src.Globals[0].Const)
+	if src.Global(0).DataByte(0) != 1 || src.Global(0).Const {
+		t.Fatalf("src.Global(0) mutated through dst/DataCopy: byte0=%d const=%v", src.Global(0).DataByte(0), src.Global(0).Const)
 	}
-	if src.Embeds[0].DataByte(0) != 9 {
-		t.Fatalf("src.Embeds[0] mutated through dst/DataCopy: byte0=%d", src.Embeds[0].DataByte(0))
+	if src.Embed(0).DataByte(0) != 9 {
+		t.Fatalf("src.Embed(0) mutated through dst/DataCopy: byte0=%d", src.Embed(0).DataByte(0))
 	}
-	if got, want := src.Embeds[0].SHA256(), sha256.Sum256(oldEmbed); got != want {
-		t.Fatalf("src.Embeds[0].SHA256() changed: got %x, want %x", got, want)
+	if got, want := src.Embed(0).SHA256(), sha256.Sum256(oldEmbed); got != want {
+		t.Fatalf("src.Embed(0).SHA256() changed: got %x, want %x", got, want)
 	}
-	if got, want := dst.Embeds[0].SHA256(), sha256.Sum256(newEmbed); got != want {
-		t.Fatalf("dst.Embeds[0].SHA256() stale after SetData: got %x, want %x", got, want)
+	if got, want := dst.Embed(0).SHA256(), sha256.Sum256(newEmbed); got != want {
+		t.Fatalf("dst.Embed(0).SHA256() stale after SetData: got %x, want %x", got, want)
 	}
 
 	// Overwriting a local Type handle value (or pointer to it) cannot affect src or dst.
-	localSig := cloneF.Sig()
+	localSig := newF.Sig()
 	ptr := &localSig
 	*ptr = dst.Type(0)
-	if cloneF.Sig().ID() != dstOnlySig || origF.Sig().ID() != origSig {
+	if newF.Sig().ID() != dstOnlySig || origF.Sig().ID() != origSig {
 		t.Fatalf("local Type handle assignment mutated package type tables")
 	}
 
-	// Multi-stage derivation: untouched origG (originating in src) can still be cloned into stage5 derived from dst.
+	// Multi-stage derivation: untouched origRun (originating in src) can still be cloned into stage5.
 	stage5 := dst.Derive()
-	cloneG := origG.CloneInto(stage5)
-	stage5.ReplaceFunc(cloneG)
-	if stage5.Func("example.com/demo.G") != cloneG || stage5.Func("example.com/demo.F") != cloneF {
+	cloneRun := stage5.ReplaceFunc(origRun.CloneInto(stage5))
+	if stage5.Func("example.com/demo.Run") != cloneRun || stage5.Func("example.com/demo.F") != newF {
 		t.Fatal("multi-stage derivation lost retained or replaced functions")
 	}
 
-	// Frozen EmbedBlob supports race-free concurrent reads across workers (both initialized and zero blobs).
+	// Frozen EmbedBlob and concurrent Derive() from frozen dst are race-free across workers.
 	var wg sync.WaitGroup
 	wantDigest := sha256.Sum256(newEmbed)
 	wantZeroDigest := sha256.Sum256(nil)
@@ -144,7 +184,8 @@ func TestExternalDeriveRetainsSiblingFuncsAndIsolatesPayloads(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			if dst.Embeds[0].SHA256() != wantDigest || dst.Embeds[0].DataLen() != len(newEmbed) || dst.Embeds[0].DataByte(0) != 77 {
+			child := dst.Derive()
+			if child.Embed(0).SHA256() != wantDigest || child.Embed(0).DataLen() != len(newEmbed) || child.Embed(0).DataByte(0) != 77 {
 				t.Errorf("concurrent frozen EmbedBlob read mismatch")
 			}
 			if zeroBlob.SHA256() != wantZeroDigest {
@@ -155,71 +196,58 @@ func TestExternalDeriveRetainsSiblingFuncsAndIsolatesPayloads(t *testing.T) {
 	wg.Wait()
 }
 
-// TestRenameFuncAndCloneIntoAsPreserveIndexUniqueness verifies from outside
-// package goir that function symbols are read-only via Sym(), renaming through
-// Package.RenameFunc updates the symbol index atomically and rejects duplicates
-// and unowned retained parent functions, and CloneIntoAs supports specialized
-// sibling clones (such as FMV variants).
-func TestRenameFuncAndCloneIntoAsPreserveIndexUniqueness(t *testing.T) {
-	pkg := goir.NewPackage("example.com/ren", 8, 8)
-	sig := pkg.AddFuncType(nil, nil, directive.CallConvGo, false)
-	f := pkg.NewFunc("example.com/ren.F", sig)
-	if f.Sym() != "example.com/ren.F" {
-		t.Fatalf("f.Sym() = %q, want example.com/ren.F", f.Sym())
-	}
+// TestFMVCloneVariantIntoConfiguresInternalPolicy verifies that creating an
+// internal FMV specialization (such as $avx2) from an exported function strips
+// PolicyExported by default, applies PolicyNoInline and TargetFeatures("+avx2"),
+// and leaves the original exported function's policy untouched.
+func TestFMVCloneVariantIntoConfiguresInternalPolicy(t *testing.T) {
+	src := goir.NewPackage("example.com/simd", 8, 8)
+	i64 := src.AddBasicType(goir.TypeInt64)
+	sig := src.AddFuncType([]goir.TypeID{i64}, []goir.TypeID{i64}, directive.CallConvGo, false)
 
-	// Rename F -> G through Package.RenameFunc: old symbol disappears, new symbol resolves,
-	// FuncAt order is preserved, and duplicate registration of G is rejected.
-	pkg.RenameFunc(f, "example.com/ren.G")
-	if f.Sym() != "example.com/ren.G" {
-		t.Fatalf("after rename f.Sym() = %q, want example.com/ren.G", f.Sym())
-	}
-	if pkg.Func("example.com/ren.F") != nil {
-		t.Fatal("old symbol F must resolve to nil after RenameFunc")
-	}
-	if pkg.Func("example.com/ren.G") != f || pkg.FuncAt(0) != f || pkg.NumFuncs() != 1 {
-		t.Fatal("new symbol G must resolve to f at deterministic slot 0")
-	}
-	assertPanics(t, "NewFunc duplicate after RenameFunc", func() {
-		_ = pkg.NewFunc("example.com/ren.G", sig)
+	fb := src.NewFuncBuilder("example.com/simd.Dot", sig)
+	fb.SetPolicy(goir.PolicyExported | goir.PolicyNoEscape)
+	orig := src.AddFunc(fb)
+
+	dst := src.Derive()
+	avx2FB := orig.CloneVariantInto(dst, "example.com/simd.Dot$avx2", goir.CloneVariantOpts{
+		SetPolicy:      goir.PolicyNoInline,
+		TargetFeatures: "+avx2",
 	})
+	avx2 := dst.AddFunc(avx2FB)
 
-	// Registering another function H and attempting to rename H -> G must fail without
-	// corrupting either H or G in the symbol index.
-	h := pkg.NewFunc("example.com/ren.H", sig)
-	assertPanics(t, "RenameFunc to existing symbol G", func() {
-		pkg.RenameFunc(h, "example.com/ren.G")
-	})
-	if pkg.Func("example.com/ren.H") != h || pkg.Func("example.com/ren.G") != f {
-		t.Fatal("failed RenameFunc must leave existing symbol index intact")
+	if avx2.Sym() != "example.com/simd.Dot$avx2" {
+		t.Fatalf("avx2.Sym() = %q, want example.com/simd.Dot$avx2", avx2.Sym())
+	}
+	if avx2.IsExported() {
+		t.Fatal("internal FMV variant must strip PolicyExported by default")
+	}
+	if !avx2.IsNoInline() {
+		t.Fatal("FMV variant must carry PolicyNoInline")
+	}
+	if avx2.Policy()&goir.PolicyNoEscape == 0 {
+		t.Fatal("FMV variant should preserve unrelated non-cleared source policy flags (PolicyNoEscape)")
+	}
+	if avx2.TargetFeatures() != "+avx2" {
+		t.Fatalf("avx2.TargetFeatures() = %q, want +avx2", avx2.TargetFeatures())
 	}
 
-	// Idempotent rename to the same name is a safe no-op; empty symbol panics.
-	pkg.RenameFunc(h, "example.com/ren.H")
-	assertPanics(t, "RenameFunc empty symbol", func() {
-		pkg.RenameFunc(h, "")
-	})
-
-	// In a derived package, renaming a retained unmodified parent function without cloning
-	// must panic (protecting src's symbol index); CloneIntoAs cleanly creates a new variant.
-	dst := pkg.Derive()
-	assertPanics(t, "RenameFunc retained parent func in dst", func() {
-		dst.RenameFunc(f, "example.com/ren.G2")
-	})
-	if pkg.Func("example.com/ren.G") != f {
-		t.Fatal("rejected RenameFunc in dst corrupted src")
+	// Original exported function must remain completely untouched in both src and dst.
+	if !orig.IsExported() || orig.IsNoInline() || orig.TargetFeatures() != "" {
+		t.Fatalf("orig policy/features mutated: exported=%v noinline=%v features=%q",
+			orig.IsExported(), orig.IsNoInline(), orig.TargetFeatures())
+	}
+	if dst.Func("example.com/simd.Dot") != orig {
+		t.Fatal("dst must retain original exported Dot dispatcher alongside $avx2 variant")
 	}
 
-	// An unregistered clone owned by dst must be added/replaced before RenameFunc.
-	unreg := f.CloneInto(dst)
-	assertPanics(t, "RenameFunc unregistered clone in dst", func() {
-		dst.RenameFunc(unreg, "example.com/ren.Unreg")
-	})
-
-	fmv := f.CloneIntoAs(dst, "example.com/ren.G$avx2")
-	dst.AddFunc(fmv)
-	if dst.Func("example.com/ren.G$avx2") != fmv || dst.Func("example.com/ren.G") != f || pkg.Func("example.com/ren.G$avx2") != nil {
-		t.Fatal("CloneIntoAs + AddFunc failed to isolate specialized clone in dst")
+	// Explicitly opting into KeepExported retains PolicyExported when requested.
+	exportedAlias := dst.AddFunc(orig.CloneVariantInto(dst, "example.com/simd.DotAlias", goir.CloneVariantOpts{
+		KeepExported: true,
+		ClearPolicy:  goir.PolicyNoEscape,
+	}))
+	if !exportedAlias.IsExported() || exportedAlias.Policy()&goir.PolicyNoEscape != 0 {
+		t.Fatalf("KeepExported/ClearPolicy mismatch: exported=%v policy=%v", exportedAlias.IsExported(), exportedAlias.Policy())
 	}
 }
 
@@ -242,10 +270,10 @@ func TestTypeIDUnsignedBoundsRejectsMaxUint32(t *testing.T) {
 	})
 }
 
-// TestCloneIntoRejectsDivergedBranchesAndPostForkMutation verifies that CloneInto
-// rejects sibling-branch cloning (where identical TypeIDs can refer to different
-// types) and post-fork ancestor growth instead of silently reinterpreting TypeIDs.
-func TestCloneIntoRejectsDivergedBranchesAndPostForkMutation(t *testing.T) {
+// TestCloneIntoRejectsDivergedBranchesAndFrozenTarget verifies that CloneInto
+// rejects sibling-branch cloning (where identical TypeIDs refer to different
+// types) and cloning into a frozen target package.
+func TestCloneIntoRejectsDivergedBranchesAndFrozenTarget(t *testing.T) {
 	root := goir.NewPackage("example.com/branch", 8, 8)
 	i32 := root.AddBasicType(goir.TypeInt32)
 	baseSig := root.AddFuncType([]goir.TypeID{i32}, nil, directive.CallConvGo, false)
@@ -267,9 +295,9 @@ func TestCloneIntoRejectsDivergedBranchesAndPostForkMutation(t *testing.T) {
 		_ = leftFn.CloneInto(right)
 	})
 
-	// Mutating root after fork invalidates downstream dst as a compatible target for rootFn.
-	_ = root.AddBasicType(goir.TypeString)
-	assertPanics(t, "CloneInto after ancestor post-fork growth", func() {
+	// Cloning into an already-frozen package must panic.
+	right.Freeze()
+	assertPanics(t, "CloneInto frozen target package", func() {
 		_ = rootFn.CloneInto(right)
 	})
 }

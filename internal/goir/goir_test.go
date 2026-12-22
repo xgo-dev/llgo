@@ -8,22 +8,22 @@ import (
 )
 
 func TestFuncViewExposesMemoryDependencies(t *testing.T) {
-	fn := &Func{
+	rec := &funcData{
 		sym: "demo.memEdges",
-		blocks: []Block{
+		blocks: []blockData{
 			{id: 0, values: []ssa.ValueID{1, 2, 3, 4}},
 		},
 		args: []ssa.ValueID{1}, // shared operand slice [1]
-	}
-	fn.values = []Value{
-		{ID: 0, Op: OpInvalid, fn: fn},
-		{ID: 1, BlockID: 0, Op: OpParam, fn: fn},
-		{ID: 2, BlockID: 0, Op: OpInitMem, fn: fn},
-		{ID: 3, BlockID: 0, Op: OpLoad, Mem: 2, argOff: 0, argLen: 1, fn: fn},
-		{ID: 4, BlockID: 0, Op: OpLoad, Mem: 3, argOff: 0, argLen: 1, fn: fn},
+		values: []valueData{
+			{id: 0, op: OpInvalid},
+			{id: 1, blockID: 0, op: OpParam},
+			{id: 2, blockID: 0, op: OpInitMem},
+			{id: 3, blockID: 0, op: OpLoad, mem: 2, argOff: 0, argLen: 1},
+			{id: 4, blockID: 0, op: OpLoad, mem: 3, argOff: 0, argLen: 1},
+		},
 	}
 
-	var view ssa.FuncView = fn
+	var view ssa.FuncView = Func{rec: rec}
 	if got := view.ValueMem(3); got != 2 {
 		t.Fatalf("ValueMem(3) = %d, want 2", got)
 	}
@@ -115,19 +115,28 @@ func TestRawSummaryIndirectFuncCallNotPureLeaf(t *testing.T) {
 }
 
 func TestArgIDBoundsCheckAndFuncCloneIsolation(t *testing.T) {
-	orig := &Func{
-		sym: "demo.twoOps",
-		blocks: []Block{
+	src := NewPackage("demo", 8, 8)
+	_ = src.AddBasicType(TypeVoid)     // TypeID 0
+	i32 := src.AddBasicType(TypeInt32) // TypeID 1
+	i64 := src.AddBasicType(TypeInt64) // TypeID 2
+	origSig := src.AddFuncType([]TypeID{i32}, []TypeID{i32}, directive.CallConvGo, false)
+
+	origRec := &funcData{
+		sym:   "demo.twoOps",
+		sigID: origSig,
+		pkg:   src,
+		blocks: []blockData{
 			{id: 0, values: []ssa.ValueID{1, 2, 3}, targets: []ssa.BlockID{0}},
 		},
 		args: []ssa.ValueID{1, 2}, // val2 owns args[0:1]={1}, val3 owns args[1:2]={2}
+		values: []valueData{
+			{id: 0, op: OpInvalid},
+			{id: 1, blockID: 0, op: OpParam},
+			{id: 2, blockID: 0, op: OpNeg, argOff: 0, argLen: 1},
+			{id: 3, blockID: 0, op: OpNeg, argOff: 1, argLen: 1},
+		},
 	}
-	orig.values = []Value{
-		{ID: 0, Op: OpInvalid, fn: orig},
-		{ID: 1, BlockID: 0, Op: OpParam, fn: orig},
-		{ID: 2, BlockID: 0, Op: OpNeg, argOff: 0, argLen: 1, fn: orig},
-		{ID: 3, BlockID: 0, Op: OpNeg, argOff: 1, argLen: 1, fn: orig},
-	}
+	orig := src.AddFunc(&FuncBuilder{rec: origRec})
 
 	// Verify ArgID bounds checking prevents reading into the next instruction's operands.
 	if got := orig.Value(2).ArgID(0); got != 1 {
@@ -137,7 +146,7 @@ func TestArgIDBoundsCheckAndFuncCloneIsolation(t *testing.T) {
 		t.Helper()
 		defer func() {
 			if recover() == nil {
-				t.Fatalf("%s: expected out-of-range panic, did not panic", name)
+				t.Fatalf("%s: expected panic, did not panic", name)
 			}
 		}()
 		f()
@@ -148,19 +157,6 @@ func TestArgIDBoundsCheckAndFuncCloneIsolation(t *testing.T) {
 		var view ssa.FuncView = orig
 		_ = view.ValueArg(2, 1)
 	})
-
-	// Verify CloneInto binds an explicit derived target Package, keeps orig arenas
-	// untouched, preserves sibling functions in dst, and supports rebinding SigID
-	// to a signature that exists ONLY in dst.
-	src := NewPackage("demo", 8, 8)
-	_ = src.AddBasicType(TypeVoid)     // TypeID 0
-	i32 := src.AddBasicType(TypeInt32) // TypeID 1
-	i64 := src.AddBasicType(TypeInt64) // TypeID 2
-	origSig := src.AddFuncType([]TypeID{i32}, []TypeID{i32}, directive.CallConvGo, false)
-	orig.pkg = src
-	orig.SigID = origSig
-	src.AddFunc(orig)
-
 	assertPanics("CloneInto(nil)", func() { _ = orig.CloneInto(nil) })
 
 	dst := src.Derive()
@@ -170,12 +166,13 @@ func TestArgIDBoundsCheckAndFuncCloneIsolation(t *testing.T) {
 		t.Fatalf("newSigOnlyInDst (%d) must be out of range of src.NumTypes() (%d)", newSigOnlyInDst, src.NumTypes())
 	}
 
-	cloned := orig.CloneInto(dst)
-	cloned.SigID = newSigOnlyInDst
-	dst.ReplaceFunc(cloned)
+	fb := orig.CloneInto(dst)
+	fb.SetSigID(newSigOnlyInDst)
+	// Mutate private cloned builder arenas before commit and confirm orig stays untouched.
+	fb.rec.args[0] = 99
+	fb.rec.blocks[0].values[0] = 77
+	cloned := dst.ReplaceFunc(fb)
 
-	cloned.args[0] = 99
-	cloned.blocks[0].values[0] = 77
 	if got := orig.Value(2).ArgID(0); got != 1 {
 		t.Fatalf("mutating cloned.args affected original: orig.Value(2).ArgID(0) = %d, want 1", got)
 	}
@@ -186,8 +183,6 @@ func TestArgIDBoundsCheckAndFuncCloneIsolation(t *testing.T) {
 		t.Fatalf("cloned.Value(2).ArgID(0) = %d, want 99", got)
 	}
 
-	// Verify cloned.Sig() resolves against dst (never panicking on src's smaller type table)
-	// and orig.Sig() remains bound to src and intact.
 	if !dst.OwnsFunc(cloned) || dst.OwnsFunc(orig) || !src.OwnsFunc(orig) || src.OwnsFunc(cloned) {
 		t.Fatalf("unexpected package ownership: dst.Owns(cloned)=%v src.Owns(orig)=%v",
 			dst.OwnsFunc(cloned), src.OwnsFunc(orig))
@@ -199,13 +194,5 @@ func TestArgIDBoundsCheckAndFuncCloneIsolation(t *testing.T) {
 	if cloned.Sig().ID() != newSigOnlyInDst || cloned.Sig().NumParams() != 2 || cloned.Sig().ParamID(0) != i64 || cloned.Sig().ResultID(0) != i64 {
 		t.Fatalf("expected cloned.Sig() to resolve newSigOnlyInDst=%d in dst, got id=%d params=%d p0=%d r0=%d",
 			newSigOnlyInDst, cloned.Sig().ID(), cloned.Sig().NumParams(), cloned.Sig().ParamID(0), cloned.Sig().ResultID(0))
-	}
-
-	// Reassigning a retrieved Type value handle cannot mutate src or dst type tables.
-	sigCopy := cloned.Sig()
-	sigCopy = dst.Type(0)
-	_ = sigCopy
-	if cloned.Sig().ID() != newSigOnlyInDst || cloned.Sig().ParamID(0) != i64 {
-		t.Fatalf("reassigning local Type handle altered cloned.Sig(): id=%d", cloned.Sig().ID())
 	}
 }

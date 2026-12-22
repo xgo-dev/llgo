@@ -8,6 +8,7 @@ import (
 	"go/token"
 	"maps"
 	"slices"
+	"sync/atomic"
 
 	"github.com/xgo-dev/llgo/directive"
 	"github.com/xgo-dev/llgo/internal/ssa"
@@ -278,36 +279,55 @@ const (
 	TermUnreachable
 )
 
-// Value is an arena-allocated SSA instruction with object-oriented accessors.
-type Value struct {
-	ID      ssa.ValueID
-	BlockID ssa.BlockID
-	Op      Op
-	TypeID  TypeID
-	Mem     ssa.ValueID // Explicit incoming memory token (NoValue for pure ops)
+type valueData struct {
+	id      ssa.ValueID
+	blockID ssa.BlockID
+	op      Op
+	typeID  TypeID
+	mem     ssa.ValueID // Explicit incoming memory token (NoValue for pure ops)
 	argOff  uint32
 	argLen  uint16
 	flags   ValueFlags
-	AuxInt  int64
-	AuxSym  SymID
-	AuxType TypeID
-	Pos     token.Pos
-	fn      *Func
+	auxInt  int64
+	auxSym  SymID
+	auxType TypeID
+	pos     token.Pos
 }
 
-func (v *Value) Type() Type                { return v.fn.pkg.Type(v.TypeID) }
-func (v *Value) NumArgs() int              { return int(v.argLen) }
-func (v *Value) ArgID(i int) ssa.ValueID   { return v.fn.args[v.argOff : v.argOff+uint32(v.argLen)][i] }
-func (v *Value) Arg(i int) *Value          { return v.fn.Value(v.ArgID(i)) }
-func (v *Value) HasFlag(f ValueFlags) bool { return v.flags&f != 0 }
-func (v *Value) IsPure() bool              { return v.Mem == ssa.NoValue }
-func (v *Value) IsNoScan() bool            { return v.HasFlag(FlagNoScan) }
-func (v *Value) IsInBounds() bool          { return v.HasFlag(FlagInBounds) }
-func (v *Value) IsNonNil() bool            { return v.HasFlag(FlagNonNil) }
-func (v *Value) UsesDStack() bool          { return v.HasFlag(FlagDStack) }
-func (v *Value) SymName() string           { return v.fn.pkg.Symbol(v.AuxSym) }
+// Value is an immutable, read-only value handle to one arena-allocated SSA
+// instruction inside a Func. Because callers receive a value handle wrapping an
+// unexported arena record rather than a writable pointer into the value arena,
+// neither field writes nor whole-struct assignment can mutate registered IR.
+type Value struct {
+	rec *valueData
+	fn  *funcData
+}
 
-type Block struct {
+func (v Value) Valid() bool          { return v.rec != nil && v.fn != nil }
+func (v Value) ID() ssa.ValueID      { return v.rec.id }
+func (v Value) BlockID() ssa.BlockID { return v.rec.blockID }
+func (v Value) Op() Op               { return v.rec.op }
+func (v Value) TypeID() TypeID       { return v.rec.typeID }
+func (v Value) Type() Type           { return v.fn.pkg.Type(v.rec.typeID) }
+func (v Value) Mem() ssa.ValueID     { return v.rec.mem }
+func (v Value) NumArgs() int         { return int(v.rec.argLen) }
+func (v Value) ArgID(i int) ssa.ValueID {
+	return v.fn.args[v.rec.argOff : v.rec.argOff+uint32(v.rec.argLen)][i]
+}
+func (v Value) Arg(i int) Value           { return Value{rec: &v.fn.values[v.ArgID(i)], fn: v.fn} }
+func (v Value) HasFlag(f ValueFlags) bool { return v.rec.flags&f != 0 }
+func (v Value) AuxInt() int64             { return v.rec.auxInt }
+func (v Value) AuxSym() SymID             { return v.rec.auxSym }
+func (v Value) AuxType() TypeID           { return v.rec.auxType }
+func (v Value) Pos() token.Pos            { return v.rec.pos }
+func (v Value) IsPure() bool              { return v.rec.mem == ssa.NoValue }
+func (v Value) IsNoScan() bool            { return v.HasFlag(FlagNoScan) }
+func (v Value) IsInBounds() bool          { return v.HasFlag(FlagInBounds) }
+func (v Value) IsNonNil() bool            { return v.HasFlag(FlagNonNil) }
+func (v Value) UsesDStack() bool          { return v.HasFlag(FlagDStack) }
+func (v Value) SymName() string           { return v.fn.pkg.Symbol(v.rec.auxSym) }
+
+type blockData struct {
 	id       ssa.BlockID
 	preds    []ssa.BlockID
 	succs    []ssa.BlockID
@@ -318,22 +338,28 @@ type Block struct {
 	swCases  []int64
 }
 
-var _ ssa.BlockView = (*Block)(nil)
+// Block is an immutable, read-only value handle to one basic block in a Func.
+type Block struct {
+	rec *blockData
+}
 
-func (b *Block) BlockID() ssa.BlockID      { return b.id }
-func (b *Block) NumPreds() int             { return len(b.preds) }
-func (b *Block) Pred(i int) ssa.BlockID    { return b.preds[i] }
-func (b *Block) NumSuccs() int             { return len(b.succs) }
-func (b *Block) Succ(i int) ssa.BlockID    { return b.succs[i] }
-func (b *Block) NumValues() int            { return len(b.values) }
-func (b *Block) ValueID(i int) ssa.ValueID { return b.values[i] }
-func (b *Block) Term() TermKind            { return b.term }
-func (b *Block) NumTermArgs() int          { return len(b.termArgs) }
-func (b *Block) TermArg(i int) ssa.ValueID { return b.termArgs[i] }
-func (b *Block) NumTargets() int           { return len(b.targets) }
-func (b *Block) Target(i int) ssa.BlockID  { return b.targets[i] }
-func (b *Block) NumSwitchCases() int       { return len(b.swCases) }
-func (b *Block) SwitchCase(i int) int64    { return b.swCases[i] }
+var _ ssa.BlockView = Block{}
+
+func (b Block) Valid() bool               { return b.rec != nil }
+func (b Block) BlockID() ssa.BlockID      { return b.rec.id }
+func (b Block) NumPreds() int             { return len(b.rec.preds) }
+func (b Block) Pred(i int) ssa.BlockID    { return b.rec.preds[i] }
+func (b Block) NumSuccs() int             { return len(b.rec.succs) }
+func (b Block) Succ(i int) ssa.BlockID    { return b.rec.succs[i] }
+func (b Block) NumValues() int            { return len(b.rec.values) }
+func (b Block) ValueID(i int) ssa.ValueID { return b.rec.values[i] }
+func (b Block) Term() TermKind            { return b.rec.term }
+func (b Block) NumTermArgs() int          { return len(b.rec.termArgs) }
+func (b Block) TermArg(i int) ssa.ValueID { return b.rec.termArgs[i] }
+func (b Block) NumTargets() int           { return len(b.rec.targets) }
+func (b Block) Target(i int) ssa.BlockID  { return b.rec.targets[i] }
+func (b Block) NumSwitchCases() int       { return len(b.rec.swCases) }
+func (b Block) SwitchCase(i int) int64    { return b.rec.swCases[i] }
 
 type FuncPolicy uint16
 
@@ -348,119 +374,253 @@ const (
 	PolicyNonBlocking
 )
 
-// Func represents one Go-semantic SSA function.
-// Unmodified functions retained across Package.Derive() resolve their own Sig()
-// and Value.Type() against their immutable origin package's compatible prefix.
-// Func intentionally does NOT expose a Pkg() accessor so passes operating on a
-// derived snapshot cannot accidentally navigate back to a stale parent snapshot
-// when looking up sibling functions; always resolve callees via the active
-// *Package (e.g., dst.Func(sym)).
-type Func struct {
+type funcData struct {
 	sym            string
-	SigID          TypeID
+	sigID          TypeID
 	policy         FuncPolicy
-	TargetFeatures string // Non-empty for Stage 4 FMV clones (e.g. "+avx2")
-	blocks         []Block
-	values         []Value
+	targetFeatures string // Non-empty for Stage 4 FMV clones (e.g. "+avx2")
+	blocks         []blockData
+	values         []valueData
 	args           []ssa.ValueID // Flat operand arena shared across all Values
 	pkg            *Package
 }
 
-var _ ssa.FuncView = (*Func)(nil)
-
-func (fn *Func) Sym() string                            { return fn.sym }
-func (fn *Func) NumBlocks() int                         { return len(fn.blocks) }
-func (fn *Func) NumValues() int                         { return len(fn.values) }
-func (fn *Func) EntryBlock() ssa.BlockID                { return 0 }
-func (fn *Func) BlockView(id ssa.BlockID) ssa.BlockView { return &fn.blocks[id] }
-func (fn *Func) ValueBlock(v ssa.ValueID) ssa.BlockID   { return fn.values[v].BlockID }
-func (fn *Func) NumValueArgs(v ssa.ValueID) int         { return fn.values[v].NumArgs() }
-func (fn *Func) ValueArg(v ssa.ValueID, i int) ssa.ValueID {
-	return fn.values[v].ArgID(i)
+// Func is an immutable, read-only value handle to one Go-semantic SSA function
+// registered in a Package.
+//
+// Immutability & Snapshot Invariants:
+//   - Returning a value handle over an unexported funcData record prevents both
+//     field edits and whole-struct overwrite (*fn = *other) from mutating a
+//     Package's registered function table or symbol index.
+//   - Registered function symbols are strictly immutable (in-place renaming is
+//     disallowed so existing OpCall / SymID references never go stale or rebind
+//     to a recycled symbol).
+//   - Unmodified functions retained across Package.Derive() resolve their own
+//     Sig() and Value.Type() against their frozen origin package's identical
+//     prefix; Func intentionally omits Pkg() so cross-function symbol lookups
+//     always go through the active snapshot *Package (e.g., dst.Func(sym)).
+//   - Passes that transform a function obtain a single-owner *FuncBuilder via
+//     fn.CloneInto(dst) or fn.CloneVariantInto(dst, newSym, opts) and commit it
+//     via dst.ReplaceFunc(fb) or dst.AddFunc(fb).
+type Func struct {
+	rec *funcData
 }
-func (fn *Func) ValueMem(v ssa.ValueID) ssa.ValueID { return fn.values[v].Mem }
-func (fn *Func) IsPhi(v ssa.ValueID) bool           { return fn.values[v].Op == OpPhi }
 
-func (fn *Func) Sig() Type                   { return fn.pkg.Type(fn.SigID) }
-func (fn *Func) Entry() *Block               { return &fn.blocks[0] }
-func (fn *Func) Block(id ssa.BlockID) *Block { return &fn.blocks[id] }
-func (fn *Func) Value(id ssa.ValueID) *Value { return &fn.values[id] }
-func (fn *Func) SuppressLoopPreempt() bool   { return fn.policy&PolicyNoLoopPreempt != 0 }
-func (fn *Func) SkipCrossPkgInline() bool    { return fn.policy&PolicySkipCrossInl != 0 }
-func (fn *Func) IsExported() bool            { return fn.policy&PolicyExported != 0 }
+var _ ssa.FuncView = Func{}
 
-// CloneInto returns an isolated deep copy of fn's CFG/SSA arenas bound explicitly
-// to target package dst (typically created via src.Derive()) so intra-stage
-// transformation passes (opt, coro) can rebind SigID to types that exist only in
-// dst and mutate private CFG/operand arenas without ever touching frozen upstream IR.
-// Panics if dst is nil or if dst is not an un-diverged descendant of fn's source Package
-// (preventing silent TypeID/SymID reinterpretation across sibling branches).
-func (fn *Func) CloneInto(dst *Package) *Func {
-	if fn == nil {
-		return nil
+func (fn Func) Valid() bool                            { return fn.rec != nil }
+func (fn Func) Sym() string                            { return fn.rec.sym }
+func (fn Func) SigID() TypeID                          { return fn.rec.sigID }
+func (fn Func) Sig() Type                              { return fn.rec.pkg.Type(fn.rec.sigID) }
+func (fn Func) Policy() FuncPolicy                     { return fn.rec.policy }
+func (fn Func) TargetFeatures() string                 { return fn.rec.targetFeatures }
+func (fn Func) NumBlocks() int                         { return len(fn.rec.blocks) }
+func (fn Func) NumValues() int                         { return len(fn.rec.values) }
+func (fn Func) EntryBlock() ssa.BlockID                { return 0 }
+func (fn Func) BlockView(id ssa.BlockID) ssa.BlockView { return Block{rec: &fn.rec.blocks[id]} }
+func (fn Func) ValueBlock(v ssa.ValueID) ssa.BlockID   { return fn.rec.values[v].blockID }
+func (fn Func) NumValueArgs(v ssa.ValueID) int         { return int(fn.rec.values[v].argLen) }
+func (fn Func) ValueArg(v ssa.ValueID, i int) ssa.ValueID {
+	val := &fn.rec.values[v]
+	return fn.rec.args[val.argOff : val.argOff+uint32(val.argLen)][i]
+}
+func (fn Func) ValueMem(v ssa.ValueID) ssa.ValueID { return fn.rec.values[v].mem }
+func (fn Func) IsPhi(v ssa.ValueID) bool           { return fn.rec.values[v].op == OpPhi }
+
+func (fn Func) Entry() Block               { return Block{rec: &fn.rec.blocks[0]} }
+func (fn Func) Block(id ssa.BlockID) Block { return Block{rec: &fn.rec.blocks[id]} }
+func (fn Func) Value(id ssa.ValueID) Value { return Value{rec: &fn.rec.values[id], fn: fn.rec} }
+func (fn Func) IsNoInline() bool           { return fn.rec.policy&PolicyNoInline != 0 }
+func (fn Func) SuppressLoopPreempt() bool  { return fn.rec.policy&PolicyNoLoopPreempt != 0 }
+func (fn Func) SkipCrossPkgInline() bool   { return fn.rec.policy&PolicySkipCrossInl != 0 }
+func (fn Func) IsExported() bool           { return fn.rec.policy&PolicyExported != 0 }
+
+// CloneVariantOpts configures policy and CPU-feature attributes when creating an
+// internal sibling variant via Func.CloneVariantInto (such as an FMV CPU-feature
+// specialization or a stackless coroutine resume helper).
+// By default KeepExported is false so internal variants strip PolicyExported
+// even when cloned from an exported entry point.
+type CloneVariantOpts struct {
+	SetPolicy      FuncPolicy // Policy flags to enable (e.g., PolicyNoInline for FMV variants)
+	ClearPolicy    FuncPolicy // Additional policy flags to clear
+	TargetFeatures string     // CPU target features (e.g., "+avx2", "+avx512")
+	KeepExported   bool       // Retain PolicyExported from source (default false for internal variants)
+}
+
+// FuncBuilder is a single-owner mutable function builder used during Stage 2
+// construction or Stage 4/5 transformation passes prior to committing into a
+// mutable Package via AddFunc or ReplaceFunc. Once committed, any further write
+// through the FuncBuilder panics so registered IR remains strictly immutable.
+type FuncBuilder struct {
+	rec       *funcData
+	committed bool
+}
+
+func (fb *FuncBuilder) requireOpen() {
+	if fb == nil || fb.rec == nil {
+		panic("goir: nil FuncBuilder")
 	}
-	return fn.cloneInto(dst, fn.sym)
+	if fb.committed {
+		panic("goir: FuncBuilder already committed to Package")
+	}
+	fb.rec.pkg.requireMutable()
 }
 
-// CloneIntoAs returns an isolated deep copy of fn bound explicitly to dst under
-// a new symbol name newSym (for example, an FMV clone or coroutine resume helper
-// to be registered with dst.AddFunc). Panics if dst is nil, newSym is empty, or
-// dst is not an un-diverged descendant of fn's source Package.
-func (fn *Func) CloneIntoAs(dst *Package, newSym string) *Func {
-	if fn == nil {
-		return nil
+func (fb *FuncBuilder) Sym() string            { return fb.rec.sym }
+func (fb *FuncBuilder) SigID() TypeID          { return fb.rec.sigID }
+func (fb *FuncBuilder) Sig() Type              { return fb.rec.pkg.Type(fb.rec.sigID) }
+func (fb *FuncBuilder) Policy() FuncPolicy     { return fb.rec.policy }
+func (fb *FuncBuilder) TargetFeatures() string { return fb.rec.targetFeatures }
+func (fb *FuncBuilder) NumBlocks() int         { return len(fb.rec.blocks) }
+func (fb *FuncBuilder) NumValues() int         { return len(fb.rec.values) }
+
+func (fb *FuncBuilder) SetSigID(id TypeID) {
+	fb.requireOpen()
+	if !fb.rec.pkg.validTypeID(id) || fb.rec.pkg.types[id].kind != TypeFunc {
+		panic("goir: FuncBuilder.SetSigID requires a valid TypeFunc TypeID in target Package")
+	}
+	fb.rec.sigID = id
+}
+
+func (fb *FuncBuilder) SetPolicy(policy FuncPolicy) {
+	fb.requireOpen()
+	fb.rec.policy = policy
+}
+
+func (fb *FuncBuilder) AddPolicy(flags FuncPolicy) {
+	fb.requireOpen()
+	fb.rec.policy |= flags
+}
+
+func (fb *FuncBuilder) ClearPolicy(flags FuncPolicy) {
+	fb.requireOpen()
+	fb.rec.policy &^= flags
+}
+
+func (fb *FuncBuilder) SetTargetFeatures(features string) {
+	fb.requireOpen()
+	fb.rec.targetFeatures = features
+}
+
+// AddBlock appends a new basic block to fb and returns its BlockID.
+func (fb *FuncBuilder) AddBlock() ssa.BlockID {
+	fb.requireOpen()
+	id := ssa.BlockID(len(fb.rec.blocks))
+	fb.rec.blocks = append(fb.rec.blocks, blockData{id: id})
+	return id
+}
+
+// AddCall appends an OpCall instruction to block blk invoking targetSym.
+func (fb *FuncBuilder) AddCall(blk ssa.BlockID, mem ssa.ValueID, targetSym SymID, resultType TypeID, args ...ssa.ValueID) ssa.ValueID {
+	fb.requireOpen()
+	if uint64(blk) >= uint64(len(fb.rec.blocks)) {
+		panic("goir: FuncBuilder.AddCall BlockID out of range")
+	}
+	if !fb.rec.pkg.validSymID(targetSym) {
+		panic("goir: FuncBuilder.AddCall SymID out of range")
+	}
+	if !fb.rec.pkg.validTypeID(resultType) {
+		panic("goir: FuncBuilder.AddCall result TypeID out of range")
+	}
+	if len(fb.rec.values) == 0 {
+		// Reserve ValueID 0 as ssa.NoValue / OpInvalid.
+		fb.rec.values = append(fb.rec.values, valueData{id: ssa.NoValue, op: OpInvalid})
+	}
+	argOff := uint32(len(fb.rec.args))
+	fb.rec.args = append(fb.rec.args, args...)
+	vid := ssa.ValueID(len(fb.rec.values))
+	fb.rec.values = append(fb.rec.values, valueData{
+		id:      vid,
+		blockID: blk,
+		op:      OpCall,
+		typeID:  resultType,
+		mem:     mem,
+		argOff:  argOff,
+		argLen:  uint16(len(args)),
+		auxSym:  targetSym,
+	})
+	fb.rec.blocks[blk].values = append(fb.rec.blocks[blk].values, vid)
+	return vid
+}
+
+// CloneInto returns an isolated single-owner *FuncBuilder deep-copying fn's
+// CFG/SSA arenas bound explicitly to mutable target package dst (preserving
+// fn.Sym() for subsequent dst.ReplaceFunc(fb)). Panics if !fn.Valid(), dst is
+// nil or frozen, or dst is not an un-diverged descendant of fn's origin Package.
+func (fn Func) CloneInto(dst *Package) *FuncBuilder {
+	if !fn.Valid() {
+		panic("goir: cannot CloneInto an invalid Func")
+	}
+	return fn.cloneInto(dst, fn.rec.sym, fn.rec.policy, fn.rec.targetFeatures)
+}
+
+// CloneVariantInto returns an isolated single-owner *FuncBuilder deep-copying fn
+// under a new symbol name newSym bound to mutable target package dst (for
+// subsequent dst.AddFunc(fb)), applying opts to configure internal variant
+// policies (stripping PolicyExported by default, setting PolicyNoInline and
+// TargetFeatures for FMV clones) without affecting the original function.
+func (fn Func) CloneVariantInto(dst *Package, newSym string, opts CloneVariantOpts) *FuncBuilder {
+	if !fn.Valid() {
+		panic("goir: cannot CloneVariantInto an invalid Func")
 	}
 	if newSym == "" {
-		panic("goir: Func.CloneIntoAs requires a non-empty symbol name")
+		panic("goir: Func.CloneVariantInto requires a non-empty symbol name")
 	}
-	return fn.cloneInto(dst, newSym)
+	pol := fn.rec.policy
+	if !opts.KeepExported {
+		pol &^= PolicyExported
+	}
+	pol &^= opts.ClearPolicy
+	pol |= opts.SetPolicy
+	tf := fn.rec.targetFeatures
+	if opts.TargetFeatures != "" {
+		tf = opts.TargetFeatures
+	}
+	return fn.cloneInto(dst, newSym, pol, tf)
 }
 
-func (fn *Func) cloneInto(dst *Package, sym string) *Func {
+func (fn Func) cloneInto(dst *Package, sym string, policy FuncPolicy, targetFeatures string) *FuncBuilder {
 	if dst == nil {
 		panic("goir: Func.CloneInto requires a non-nil target Package")
 	}
-	if !dst.isCompatibleDescendantOf(fn.pkg) {
+	dst.requireMutable()
+	if !dst.isCompatibleDescendantOf(fn.rec.pkg) {
 		panic("goir: Func.CloneInto target Package is not an un-diverged derivative of source Package")
 	}
-	cp := &Func{
+	cp := &funcData{
 		sym:            sym,
-		SigID:          fn.SigID,
-		policy:         fn.policy,
-		TargetFeatures: fn.TargetFeatures,
-		blocks:         make([]Block, len(fn.blocks)),
-		values:         make([]Value, len(fn.values)),
-		args:           append([]ssa.ValueID(nil), fn.args...),
+		sigID:          fn.rec.sigID,
+		policy:         policy,
+		targetFeatures: targetFeatures,
+		blocks:         make([]blockData, len(fn.rec.blocks)),
+		values:         slices.Clone(fn.rec.values),
+		args:           slices.Clone(fn.rec.args),
 		pkg:            dst,
 	}
-	for i := range fn.blocks {
-		b := &fn.blocks[i]
-		cp.blocks[i] = Block{
+	for i := range fn.rec.blocks {
+		b := &fn.rec.blocks[i]
+		cp.blocks[i] = blockData{
 			id:       b.id,
-			preds:    append([]ssa.BlockID(nil), b.preds...),
-			succs:    append([]ssa.BlockID(nil), b.succs...),
-			values:   append([]ssa.ValueID(nil), b.values...),
+			preds:    slices.Clone(b.preds),
+			succs:    slices.Clone(b.succs),
+			values:   slices.Clone(b.values),
 			term:     b.term,
-			termArgs: append([]ssa.ValueID(nil), b.termArgs...),
-			targets:  append([]ssa.BlockID(nil), b.targets...),
-			swCases:  append([]int64(nil), b.swCases...),
+			termArgs: slices.Clone(b.termArgs),
+			targets:  slices.Clone(b.targets),
+			swCases:  slices.Clone(b.swCases),
 		}
 	}
-	copy(cp.values, fn.values)
-	for i := range cp.values {
-		cp.values[i].fn = cp
-	}
-	return cp
+	return &FuncBuilder{rec: cp}
 }
 
 // DomTree, Loops, and Liveness return caller-owned snapshots; callers within a
 // single stage must recompute them after mutating a cloned Func's CFG.
-func (fn *Func) DomTree() *ssa.DomTree { return ssa.BuildDomTree(fn) }
-func (fn *Func) Loops() []*ssa.Loop    { return fn.DomTree().Loops(fn) }
-func (fn *Func) Liveness(track func(ssa.ValueID) bool) *ssa.Liveness {
+func (fn Func) DomTree() *ssa.DomTree { return ssa.BuildDomTree(fn) }
+func (fn Func) Loops() []*ssa.Loop    { return fn.DomTree().Loops(fn) }
+func (fn Func) Liveness(track func(ssa.ValueID) bool) *ssa.Liveness {
 	return ssa.BuildLiveness(fn, track)
 }
-func (fn *Func) Verify() error { return fn.DomTree().VerifySSA(fn) }
+func (fn Func) Verify() error { return fn.DomTree().VerifySSA(fn) }
 
 // PkgPolicy encapsulates compiling-runtime rules (centralized in goir).
 type PkgPolicy struct {
@@ -486,12 +646,12 @@ type Global struct {
 	data    []byte
 }
 
-func (g *Global) IsTLS() bool         { return g.Storage == types.StorageTLS }
-func (g *Global) IsGLS() bool         { return g.Storage == types.StorageGLS }
-func (g *Global) DataLen() int        { return len(g.data) }
-func (g *Global) DataByte(i int) byte { return g.data[i] }
-func (g *Global) DataCopy() []byte    { return slices.Clone(g.data) }
-func (g *Global) SetData(b []byte)    { g.data = slices.Clone(b) }
+func (g Global) IsTLS() bool         { return g.Storage == types.StorageTLS }
+func (g Global) IsGLS() bool         { return g.Storage == types.StorageGLS }
+func (g Global) DataLen() int        { return len(g.data) }
+func (g Global) DataByte(i int) byte { return g.data[i] }
+func (g Global) DataCopy() []byte    { return slices.Clone(g.data) }
+func (g *Global) SetData(b []byte)   { g.data = slices.Clone(b) }
 
 // EmbedBlob represents a static //go:embed file payload.
 // Payload bytes and SHA-256 digest are unexported and updated together by
@@ -507,10 +667,10 @@ type EmbedBlob struct {
 	hasDigest bool
 }
 
-func (e *EmbedBlob) DataLen() int        { return len(e.data) }
-func (e *EmbedBlob) DataByte(i int) byte { return e.data[i] }
-func (e *EmbedBlob) DataCopy() []byte    { return slices.Clone(e.data) }
-func (e *EmbedBlob) SHA256() [32]byte {
+func (e EmbedBlob) DataLen() int        { return len(e.data) }
+func (e EmbedBlob) DataByte(i int) byte { return e.data[i] }
+func (e EmbedBlob) DataCopy() []byte    { return slices.Clone(e.data) }
+func (e EmbedBlob) SHA256() [32]byte {
 	if !e.hasDigest {
 		return sha256.Sum256(e.data)
 	}
@@ -578,28 +738,33 @@ func (s *RawSummary) Func(sym string) (FuncSummary, bool) {
 	return FuncSummary{}, false
 }
 
-// Package is the frozen Stage 2 output (read-only during Stages 3-6).
+// Package holds one stage's Go-semantic SSA IR snapshot.
 // Functions are stored in deterministic insertion order alongside an O(1)
 // symbol-to-index map so NewFunc, AddFunc, ReplaceFunc, and Func stay O(1).
+// Calling Freeze() or Derive() permanently freezes the Package (thread-safely
+// via atomic.Bool) so subsequent mutations panic and concurrent readers/derived
+// stages can safely share immutable functions, types, globals, and embeds.
 type Package struct {
 	PkgPath   string
 	wordSize  int64 // Target Go pointer/word storage width (4 or 8; defaults to 8)
 	addrSize  int64 // Target physical C address width (4 or 8, <= wordSize; defaults to wordSize)
+	frozen    atomic.Bool
 	parent    *Package
 	baseTypes int
 	baseSyms  int
 	types     []typeRecord
 	symbols   []string
-	Globals   []Global
-	funcs     []*Func
+	globals   []Global
+	funcs     []*funcData
 	funcIndex map[string]int
-	InitSyms  []SymID
-	Embeds    []EmbedBlob
-	Summary   *RawSummary // Frozen L2 IPA metadata (cached on disk for Early Cutoff)
+	initSyms  []SymID
+	embeds    []EmbedBlob
+	summary   *RawSummary // Frozen L2 IPA metadata (cached on disk for Early Cutoff)
 }
 
-// NewPackage creates a root Package configured with the target's Go word width
-// (goWordSize: 4 or 8) and physical C address width (physAddrSize: 4 or 8, <= goWordSize).
+// NewPackage creates a mutable root Package configured with the target's Go word
+// width (goWordSize: 4 or 8) and physical C address width (physAddrSize: 4 or 8,
+// <= goWordSize).
 func NewPackage(pkgPath string, goWordSize, physAddrSize int64) *Package {
 	if goWordSize != 4 && goWordSize != 8 {
 		panic("goir: unsupported Go word size (expected 4 or 8)")
@@ -611,6 +776,25 @@ func NewPackage(pkgPath string, goWordSize, physAddrSize int64) *Package {
 		PkgPath:  pkgPath,
 		wordSize: goWordSize,
 		addrSize: physAddrSize,
+	}
+}
+
+// Freeze permanently seals p against further mutation so it can be shared safely
+// across concurrent Stage 3-6 workers and multiple derived build targets.
+func (p *Package) Freeze() {
+	if p != nil {
+		p.frozen.Store(true)
+	}
+}
+
+func (p *Package) IsFrozen() bool { return p != nil && p.frozen.Load() }
+
+func (p *Package) requireMutable() {
+	if p == nil {
+		panic("goir: nil Package")
+	}
+	if p.frozen.Load() {
+		panic("goir: cannot mutate frozen Package")
 	}
 }
 
@@ -639,11 +823,63 @@ func (p *Package) AddrSize() int64 {
 func (p *Package) NumTypes() int              { return len(p.types) }
 func (p *Package) validTypeID(id TypeID) bool { return uint64(id) < uint64(len(p.types)) }
 func (p *Package) Type(id TypeID) Type        { return Type{rec: &p.types[id], pkg: p} }
+func (p *Package) NumSymbols() int            { return len(p.symbols) }
+func (p *Package) validSymID(id SymID) bool   { return uint64(id) < uint64(len(p.symbols)) }
 func (p *Package) Symbol(id SymID) string     { return p.symbols[id] }
 func (p *Package) Policy() PkgPolicy          { return PkgPolicy{pkgPath: p.PkgPath} }
 func (p *Package) NumFuncs() int              { return len(p.funcs) }
-func (p *Package) FuncAt(i int) *Func         { return p.funcs[i] }
-func (p *Package) OwnsFunc(fn *Func) bool     { return p != nil && fn != nil && fn.pkg == p }
+func (p *Package) FuncAt(i int) Func          { return Func{rec: p.funcs[i]} }
+func (p *Package) OwnsFunc(fn Func) bool      { return p != nil && fn.rec != nil && fn.rec.pkg == p }
+func (p *Package) NumGlobals() int            { return len(p.globals) }
+func (p *Package) Global(i int) Global        { return p.globals[i] }
+func (p *Package) NumEmbeds() int             { return len(p.embeds) }
+func (p *Package) Embed(i int) EmbedBlob      { return p.embeds[i] }
+func (p *Package) NumInitSyms() int           { return len(p.initSyms) }
+func (p *Package) InitSym(i int) SymID        { return p.initSyms[i] }
+func (p *Package) Summary() *RawSummary       { return p.summary }
+
+// AddSymbol interns/appends a symbol string in p's symbol table and returns its SymID.
+func (p *Package) AddSymbol(sym string) SymID {
+	p.requireMutable()
+	id := SymID(len(p.symbols))
+	p.symbols = append(p.symbols, sym)
+	return id
+}
+
+func (p *Package) AddGlobal(g Global) int {
+	p.requireMutable()
+	p.globals = append(p.globals, g)
+	return len(p.globals) - 1
+}
+
+func (p *Package) SetGlobal(i int, g Global) {
+	p.requireMutable()
+	p.globals[i] = g
+}
+
+func (p *Package) AddEmbed(e EmbedBlob) int {
+	p.requireMutable()
+	p.embeds = append(p.embeds, e)
+	return len(p.embeds) - 1
+}
+
+func (p *Package) SetEmbed(i int, e EmbedBlob) {
+	p.requireMutable()
+	p.embeds[i] = e
+}
+
+func (p *Package) AddInitSym(id SymID) {
+	p.requireMutable()
+	if !p.validSymID(id) {
+		panic("goir: AddInitSym SymID out of range")
+	}
+	p.initSyms = append(p.initSyms, id)
+}
+
+func (p *Package) SetSummary(s *RawSummary) {
+	p.requireMutable()
+	p.summary = s
+}
 
 // isCompatibleDescendantOf reports whether p is anc itself or a lineage descendant
 // whose TypeID [0, len(anc.types)) and SymID [0, len(anc.symbols)) prefixes are
@@ -674,15 +910,16 @@ func (p *Package) isCompatibleDescendantOf(anc *Package) bool {
 	return false
 }
 
-// Derive creates a new mutable output Package for Stage 4/5 transformations
-// preserving all unmodified functions from p (zero-clone retention) alongside
-// isolated copies of p's type, symbol, function-index, global, and embed tables
-// so appending new types or replacing individual functions via ReplaceFunc never
-// mutates p.
+// Derive freezes p (atomically) and creates a new mutable output Package for
+// Stage 4/5 transformations preserving all unmodified functions from p
+// (zero-clone retention) alongside isolated copies of p's type, symbol,
+// function-index, global, and embed tables so appending new types or replacing
+// individual functions via ReplaceFunc never mutates p.
 func (p *Package) Derive() *Package {
 	if p == nil {
 		return &Package{}
 	}
+	p.Freeze()
 	ws, as := p.layoutWidths()
 	return &Package{
 		PkgPath:   p.PkgPath,
@@ -693,18 +930,19 @@ func (p *Package) Derive() *Package {
 		baseSyms:  len(p.symbols),
 		types:     slices.Clone(p.types),
 		symbols:   slices.Clone(p.symbols),
-		Globals:   slices.Clone(p.Globals),
+		globals:   slices.Clone(p.globals),
 		funcs:     slices.Clone(p.funcs),
 		funcIndex: maps.Clone(p.funcIndex),
-		InitSyms:  slices.Clone(p.InitSyms),
-		Embeds:    slices.Clone(p.Embeds),
-		Summary:   p.Summary,
+		initSyms:  slices.Clone(p.initSyms),
+		embeds:    slices.Clone(p.embeds),
+		summary:   p.summary,
 	}
 }
 
 // AddBasicType appends a primitive Go-semantic type entry to p, populating exact
 // target Size, Align, and GC HasPointers metadata from kind and p's target layout.
 func (p *Package) AddBasicType(kind TypeKind) TypeID {
+	p.requireMutable()
 	ws, _ := p.layoutWidths()
 	var size, align int64
 	var hasPtrs bool
@@ -749,6 +987,7 @@ func (p *Package) AddBasicType(kind TypeKind) TypeID {
 // pairs of size 2*WordSize with a GC-traced env pointer; native cdecl/stdcall
 // callbacks are pointer-free bare physical function pointers of size AddrSize).
 func (p *Package) AddFuncType(params, results []TypeID, cc directive.CallConv, variadic bool) TypeID {
+	p.requireMutable()
 	for _, pid := range params {
 		if !p.validTypeID(pid) {
 			panic("goir: AddFuncType parameter TypeID out of range")
@@ -785,105 +1024,103 @@ func (p *Package) AddFuncType(params, results []TypeID, cc directive.CallConv, v
 	return id
 }
 
-// NewFunc creates a new empty Func bound to p and appends it to p in O(1).
-func (p *Package) NewFunc(sym string, sigID TypeID) *Func {
+// NewFuncBuilder creates a single-owner mutable *FuncBuilder bound to p (to be
+// populated and registered via p.AddFunc(fb)).
+func (p *Package) NewFuncBuilder(sym string, sigID TypeID) *FuncBuilder {
+	p.requireMutable()
 	if sym == "" {
-		panic("goir: NewFunc requires a non-empty symbol name")
+		panic("goir: NewFuncBuilder requires a non-empty symbol name")
 	}
 	if !p.validTypeID(sigID) || p.types[sigID].kind != TypeFunc {
-		panic("goir: NewFunc requires a valid TypeFunc SigID in target Package")
+		panic("goir: NewFuncBuilder requires a valid TypeFunc SigID in target Package")
 	}
-	fn := &Func{sym: sym, SigID: sigID, pkg: p}
-	p.AddFunc(fn)
-	return fn
+	return &FuncBuilder{
+		rec: &funcData{
+			sym:   sym,
+			sigID: sigID,
+			pkg:   p,
+		},
+	}
 }
 
-// AddFunc appends a brand-new function bound to p (such as a synthesized wrapper
-// or coroutine resume helper) in O(1). To substitute an existing function cloned
-// from a parent package, use ReplaceFunc instead. Panics on nil/unbound fn,
-// empty symbol, or duplicate Sym.
-func (p *Package) AddFunc(fn *Func) {
-	if fn == nil {
-		panic("goir: AddFunc requires a non-nil Func")
+// NewFunc creates and registers a new empty Func in p in O(1), returning its
+// immutable Func handle.
+func (p *Package) NewFunc(sym string, sigID TypeID) Func {
+	return p.AddFunc(p.NewFuncBuilder(sym, sigID))
+}
+
+// AddFunc commits a brand-new single-owner *FuncBuilder into p in O(1) and seals
+// fb against further mutation, returning the immutable Func handle. To substitute
+// an existing function cloned from a parent package, use ReplaceFunc instead.
+// Panics if p is frozen, fb is nil/already committed/unbound, or Sym duplicates
+// an existing function in p.
+func (p *Package) AddFunc(fb *FuncBuilder) Func {
+	p.requireMutable()
+	if fb == nil || fb.rec == nil {
+		panic("goir: AddFunc requires a non-nil FuncBuilder")
 	}
-	if fn.sym == "" {
+	if fb.committed {
+		panic("goir: FuncBuilder already committed")
+	}
+	if fb.rec.sym == "" {
 		panic("goir: AddFunc requires a non-empty Func symbol")
 	}
-	if fn.pkg != p {
-		panic("goir: Func must be bound to target Package via CloneInto before AddFunc")
+	if fb.rec.pkg != p {
+		panic("goir: FuncBuilder must be bound to target Package via NewFuncBuilder/CloneVariantInto before AddFunc")
 	}
 	if p.funcIndex == nil {
 		p.funcIndex = make(map[string]int)
 	}
-	if _, exists := p.funcIndex[fn.sym]; exists {
+	if _, exists := p.funcIndex[fb.rec.sym]; exists {
 		panic("goir: duplicate Func symbol in AddFunc (use ReplaceFunc to substitute an existing function)")
 	}
-	p.funcIndex[fn.sym] = len(p.funcs)
-	p.funcs = append(p.funcs, fn)
+	fb.committed = true
+	p.funcIndex[fb.rec.sym] = len(p.funcs)
+	p.funcs = append(p.funcs, fb.rec)
+	return Func{rec: fb.rec}
 }
 
-// ReplaceFunc substitutes the existing function with matching Sym in p in O(1)
-// while preserving deterministic iteration order, leaving all other retained
-// functions and the parent package untouched. Panics if fn is nil, not bound to
-// p, or if no function with fn.Sym() exists in p.
-func (p *Package) ReplaceFunc(fn *Func) {
-	if fn == nil {
-		panic("goir: ReplaceFunc requires a non-nil Func")
+// ReplaceFunc commits a single-owner *FuncBuilder replacing the existing function
+// with matching Sym in p in O(1) while preserving deterministic FuncAt order and
+// sealing fb against further mutation, returning the new immutable Func handle.
+// All retained untouched functions and the parent package remain untouched, and
+// existing OpCall / SymID references to Sym seamlessly resolve to the replacement.
+func (p *Package) ReplaceFunc(fb *FuncBuilder) Func {
+	p.requireMutable()
+	if fb == nil || fb.rec == nil {
+		panic("goir: ReplaceFunc requires a non-nil FuncBuilder")
 	}
-	if fn.pkg != p {
-		panic("goir: Func must be bound to target Package via CloneInto before ReplaceFunc")
+	if fb.committed {
+		panic("goir: FuncBuilder already committed")
 	}
-	idx, ok := p.funcIndex[fn.sym]
+	if fb.rec.pkg != p {
+		panic("goir: FuncBuilder must be bound to target Package via CloneInto before ReplaceFunc")
+	}
+	idx, ok := p.funcIndex[fb.rec.sym]
 	if !ok {
 		panic("goir: ReplaceFunc symbol not found in Package")
 	}
-	p.funcs[idx] = fn
+	fb.committed = true
+	p.funcs[idx] = fb.rec
+	return Func{rec: fb.rec}
 }
 
-// RenameFunc renames a registered function owned by p in O(1) while preserving
-// its deterministic FuncAt slot and keeping the symbol index and uniqueness
-// invariant intact. Panics if fn is nil, newSym is empty, fn is not owned by p
-// (e.g., a retained unmodified parent function that has not been cloned into p),
-// fn is not registered in p, or newSym already exists in p.
-func (p *Package) RenameFunc(fn *Func, newSym string) {
-	if fn == nil {
-		panic("goir: RenameFunc requires a non-nil Func")
-	}
-	if newSym == "" {
-		panic("goir: RenameFunc requires a non-empty symbol name")
-	}
-	if fn.pkg != p {
-		panic("goir: Func must be owned by target Package (clone via CloneInto first) before RenameFunc")
-	}
-	idx, ok := p.funcIndex[fn.sym]
-	if !ok || p.funcs[idx] != fn {
-		panic("goir: RenameFunc target Func is not registered in Package")
-	}
-	if newSym == fn.sym {
-		return
-	}
-	if _, exists := p.funcIndex[newSym]; exists {
-		panic("goir: duplicate Func symbol in RenameFunc")
-	}
-	delete(p.funcIndex, fn.sym)
-	fn.sym = newSym
-	p.funcIndex[newSym] = idx
-}
-
-func (p *Package) Func(sym string) *Func {
+// Func looks up a registered function by symbol in O(1). Returns a zero Func
+// (Valid() == false) when sym is not present in p.
+func (p *Package) Func(sym string) Func {
 	if p == nil || p.funcIndex == nil {
-		return nil
+		return Func{}
 	}
 	idx, ok := p.funcIndex[sym]
 	if !ok {
-		return nil
+		return Func{}
 	}
-	return p.funcs[idx]
+	return Func{rec: p.funcs[idx]}
 }
 
 func (p *Package) Verify() error {
-	for _, fn := range p.funcs {
-		if err := fn.Verify(); err != nil {
+	for _, rec := range p.funcs {
+		if err := (Func{rec: rec}).Verify(); err != nil {
 			return err
 		}
 	}
