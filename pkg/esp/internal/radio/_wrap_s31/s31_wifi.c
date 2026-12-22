@@ -759,13 +759,30 @@ static void s31_prom_cb(void *buf, wifi_promiscuous_pkt_type_t type) {
     printf("\n");
 }
 
+/* The blob delivers EVERY rx frame through one promiscuous callback slot
+ * (wDev_SnifferRxData -> pTxRx+1028), and the scan's BSS table is fed by
+ * the dispatcher the blob registered there at init. Registering our tap
+ * cb overwrites that dispatcher: the tap sees frames, the scan collects
+ * nothing, and the whole connect path dies with reason=201. Save and
+ * restore the slot around the tap window. */
+static uint32_t s_prom_saved_cb;
+
 int32_t llgo_wifi_prom_probe(int32_t en) {
+    /* pTxRx is a pointer variable: the cb slot lives at its VALUE + 1028
+     * (ppRegisterPromisRxCallback loads the value, then stores +1028) */
+    uint32_t ptxrx = *(volatile uint32_t *)(uintptr_t)0x2f07ff58u;
+    volatile uint32_t *slot = (volatile uint32_t *)(uintptr_t)(ptxrx + 1028u);
     if (en) {
         s_prom_bcn = 0;
         s_prom_seen_n = 0;
+        s_prom_saved_cb = *slot;
         esp_wifi_set_promiscuous_rx_cb(s31_prom_cb);
+    } else {
+        esp_wifi_set_promiscuous(false);
+        *slot = s_prom_saved_cb; /* hand the dispatcher back to the blob */
+        return 0;
     }
-    esp_wifi_set_promiscuous(en != 0);
+    esp_wifi_set_promiscuous(true);
     uint8_t mac[6];
     if (esp_wifi_get_mac(WIFI_IF_STA, mac) == 0)
         printf("PROM own-mac=%02x:%02x:%02x:%02x:%02x:%02x\n",
@@ -818,6 +835,86 @@ extern volatile uint32_t llgo_osal_ring_put_fail;
  * path) merges into the stuck counter and never reaches the pp task,
  * which strands every RX eb - the ty2 leak. Expose the byte and a
  * one-shot clear for the ladder. */
+extern volatile uint32_t llgo_osal_free_hist[8];
+void llgo_osal_free_hist_dump(void);
+
+/* ROM lmacIsIdle (via its 2f800da4 thunk): the pp task's ppProcessTxQ
+ * bails with "not idle" without clearing the pp_post pending counter -
+ * a stuck-not-idle MAC wedges the sig6 counter at 255 and with it the
+ * whole TX path. The prime suspect for the stuck state is the
+ * desc-reset marker wifi_reset_mac writes through
+ * g_wdev_last_desc_reset_ptr at init. */
+extern int is_lmac_idle(void);
+int32_t llgo_wifi_lmac_idle(void) {
+    return (int32_t)is_lmac_idle();
+}
+int32_t llgo_wifi_desc_reset_flag(void) {
+    uint32_t p = *(volatile uint32_t *)(uintptr_t)0x2f84ffdcu;
+    if (p < 0x2f000000u || p >= 0x2f080000u) return -1;
+    return (int32_t)*(volatile uint8_t *)(uintptr_t)p;
+}
+
+/* ic_interface_enabled reads wDevCtrl+0x31 (the per-interface enabled
+ * byte array). If the STA byte is 0 the rx handlers drop every frame
+ * before any processing - matching "frames arrive, no records, no
+ * frees" - while the promiscuous sniffer path bypasses the check
+ * (which is why the tap saw beacons). */
+int32_t llgo_wifi_iface_bytes(void) {
+    volatile uint8_t *w = (volatile uint8_t *)(uintptr_t)(0x2f01c7d0u + 0x31u);
+    return (int32_t)((w[0] << 16) | (w[1] << 8) | w[2]);
+}
+/* ppTask's sig6 handler: if (g_config_func) pp_wdev_funcs[89](param).
+ * g_config_func (2f07fec0) is the pp_register_config_cb slot - NULL
+ * means every sig6 item (the rx/scan-frame deliveries) is consumed and
+ * dropped without processing. Also report the real pending-counter
+ * array (pp_sig_cnt_ptr @2f07ff34 points at the live copy, not the
+ * linked static at 2f01bfe8). */
+int32_t llgo_wifi_config_func(void) {
+    uint32_t cf = *(volatile uint32_t *)(uintptr_t)0x2f07fec0u;
+    ets_printf("[cfgf] g_config_func=%08x\n", (unsigned)cf);
+    uint32_t tbl = *(volatile uint32_t *)(uintptr_t)0x2f07ff48u;
+    uint32_t f89 = 0, scp = 0;
+    if (tbl >= 0x2f000000u && tbl < 0x2f080000u) {
+        f89 = *(volatile uint32_t *)(uintptr_t)(tbl + 356u);
+    }
+    uint32_t pp = *(volatile uint32_t *)(uintptr_t)0x2f07ff34u;
+    if (pp >= 0x2f000000u && pp < 0x2f080000u) {
+        scp = *(volatile uint32_t *)(uintptr_t)pp; /* counts 0..7 */
+    }
+    uint32_t f116 = 0, f261 = 0, f208 = 0, f126 = 0;
+    if (tbl >= 0x2f000000u && tbl < 0x2f080000u) {
+        f116 = *(volatile uint32_t *)(uintptr_t)(tbl + 464u);
+        f261 = *(volatile uint32_t *)(uintptr_t)(tbl + 1044u);
+        f208 = *(volatile uint32_t *)(uintptr_t)(tbl + 832u);
+        uint32_t f179 = *(volatile uint32_t *)(uintptr_t)(tbl + 716u);
+        uint32_t f90 = *(volatile uint32_t *)(uintptr_t)(tbl + 360u);
+        f126 = *(volatile uint32_t *)(uintptr_t)(tbl + 504u);
+        ets_printf("[cfgf] cfgf=%08x t126=%08x t116=%08x t261=%08x t208=%08x t179=%08x t90=%08x\n",
+                   (unsigned)cf, (unsigned)f126, (unsigned)f116, (unsigned)f261,
+                   (unsigned)f208, (unsigned)f179, (unsigned)f90);
+    }
+    uint32_t tinf = *(volatile uint32_t *)(uintptr_t)0x2f07fc7cu;
+    ets_printf("[tinfo] ptr=%08x\n", (unsigned)tinf);
+    if (tinf >= 0x2f000000u && tinf < 0x2f080000u) {
+        volatile uint8_t *ti = (volatile uint8_t *)(uintptr_t)tinf;
+        for (int i = 0; i < 16; i++) {
+            uint32_t id = ti[i * 8u];
+            uint32_t fn = *(volatile uint32_t *)(uintptr_t)(tinf + i * 8u + 4u);
+            if (id || fn) {
+                ets_printf("[tinfo] slot%d id=%u fn=%08x\n", i,
+                           (unsigned)id, (unsigned)fn);
+            }
+        }
+    }
+    return (int32_t)((cf == 0 ? 1u : 0u) | (f116 << 2));
+}
+/* ppTask sig7 handler: if (g_timer_func @2f07feb8) call
+ * pp_wdev_funcs[89] with the item param - and 13 sig7 items were
+ * consumed, exactly the number of RX ebs the scan allocated. A NULL
+ * g_timer_func drops every one of them unprocessed. */
+int32_t llgo_wifi_timer_func(void) {
+    return (int32_t)*(volatile uint32_t *)(uintptr_t)0x2f07feb8u;
+}
 int32_t llgo_wifi_ppsig6(void) {
     return (int32_t)*(volatile uint8_t *)(uintptr_t)(0x2f01bfe8u + 6u);
 }
@@ -849,6 +946,11 @@ int32_t llgo_wifi_txstate_dump(void) {
                    (unsigned)sig[0], (unsigned)sig[1], (unsigned)sig[2],
                    (unsigned)sig[3], (unsigned)sig[4], (unsigned)sig[5],
                    (unsigned)sig[6], (unsigned)sig[7]);
+    }
+    llgo_osal_free_hist_dump();
+    {
+        extern int32_t llgo_osal_sig_hist_dump(void);
+        llgo_osal_sig_hist_dump();
     }
     uint32_t tbl = pp_wdev_funcs;
     if (tbl < 0x2f000000u || tbl >= 0x2f080000u) {

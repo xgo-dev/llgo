@@ -448,14 +448,45 @@ void llgo_osal_wifi_delete_queue(void *q) {
 
 void rxpol_sample(void);
 
+/* per-signal consumption histogram over the xphyQueue stream: keyed by
+ * the item's first word (the pp sig). The pp task's recv should show the
+ * same signals pp_post increments; a signal the pp task never consumes
+ * (sig6 = the scan-frame posts) pins the break. */
+volatile uint32_t s_sig_hist[20];
+volatile uint32_t s_sig_other;
 int32_t llgo_osal_queue_recv_wrap(void *q, void *item, uint32_t tick) {
     rxpol_sample();
+    int32_t got = 0;
     /* Drain staged ISR items first so an ISR post wakes the parked recv on
      * its next bounded-park tick. */
     if (llgo_osal_isr_ring_get((uintptr_t)q, item)) {
-        return 1;
+        got = 1;
+    } else if (llgo_osal_queue_recv(q, item, tick)) {
+        got = 1;
     }
-    return llgo_osal_queue_recv(q, item, tick);
+    if (got && (uintptr_t)q == *(volatile uint32_t *)(uintptr_t)0x2f07ff0cu) {
+        uint32_t w = *(volatile uint32_t *)item;
+        if (w < 20) {
+            s_sig_hist[w]++;
+        } else {
+            s_sig_other++;
+        }
+    }
+    return got;
+}
+int32_t llgo_osal_sig_hist_dump(void) {
+    extern int ets_printf(const char *, ...);
+    ets_printf("[sigh] 0..7=%u %u %u %u %u %u %u %u 8..15=%u %u %u %u %u %u %u %u other=%u\n",
+               (unsigned)s_sig_hist[0], (unsigned)s_sig_hist[1],
+               (unsigned)s_sig_hist[2], (unsigned)s_sig_hist[3],
+               (unsigned)s_sig_hist[4], (unsigned)s_sig_hist[5],
+               (unsigned)s_sig_hist[6], (unsigned)s_sig_hist[7],
+               (unsigned)s_sig_hist[8], (unsigned)s_sig_hist[9],
+               (unsigned)s_sig_hist[10], (unsigned)s_sig_hist[11],
+               (unsigned)s_sig_hist[12], (unsigned)s_sig_hist[13],
+               (unsigned)s_sig_hist[14], (unsigned)s_sig_hist[15],
+               (unsigned)s_sig_other);
+    return 0;
 }
 
 
@@ -1258,6 +1289,21 @@ static int osal_in_sram_pool(const void *p) {
 }
 
 static void osal_sram_free_hint(void *p) {
+    extern volatile uint32_t llgo_osal_free_hist[8];
+    /* size lookup via the recycler's allocation ring: the bump pool does
+     * not store sizes, so the ring note taken at malloc is the only map */
+    uint32_t fsz = 0;
+    for (uint32_t k = 0; k < OSAL_REC_RING_N; k++) {
+        if (s_rec_ring[k].ptr == (uint32_t)(uintptr_t)p) {
+            fsz = s_rec_ring[k].size;
+            break;
+        }
+    }
+    {
+        int b = fsz <= 64 ? 0 : fsz <= 128 ? 1 : fsz <= 256 ? 2 : fsz <= 512 ? 3
+              : fsz <= 1024 ? 4 : fsz <= 1536 ? 5 : fsz <= 2048 ? 6 : 7;
+        llgo_osal_free_hist[b]++;
+    }
     uint8_t *q = (uint8_t *)p;
     if (q >= &s_wifi_big[0][0] &&
         q < &s_wifi_big[0][0] + WIFI_SRAM_BIG_N * WIFI_SRAM_BIG_SZ) {
@@ -1283,6 +1329,20 @@ static void osal_sram_free_hint(void *p) {
     if (osal_rec_free((uint32_t)(uintptr_t)q)) {
         llgo_osal_rec_recycled++;
     }
+}
+
+/* Free-size histogram (8 buckets: <=64, <=128, <=256, <=512, <=1024,
+ * <=1536, <=2048, larger). The RX eb payload frees (if the blob ever
+ * recycles them) land in the 1536 bucket; a flat zero histogram after a
+ * scan proves the blob-side recycle call never happens. */
+volatile uint32_t llgo_osal_free_hist[8];
+void llgo_osal_free_hist_dump(void) {
+    extern int ets_printf(const char *, ...);
+    ets_printf("[freehist] <=64=%u <=128=%u <=256=%u <=512=%u <=1024=%u <=1536=%u <=2048=%u big=%u\n",
+               (unsigned)llgo_osal_free_hist[0], (unsigned)llgo_osal_free_hist[1],
+               (unsigned)llgo_osal_free_hist[2], (unsigned)llgo_osal_free_hist[3],
+               (unsigned)llgo_osal_free_hist[4], (unsigned)llgo_osal_free_hist[5],
+               (unsigned)llgo_osal_free_hist[6], (unsigned)llgo_osal_free_hist[7]);
 }
 
 static void *osal_sram_calloc(size_t n, size_t size) {

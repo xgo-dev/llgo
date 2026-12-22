@@ -298,9 +298,39 @@ func osalQueueSendToFront(h, item uintptr, tickMs uint32) int32 {
 	return boolToInt32(queueSend(h, item, tickMs, true))
 }
 
+// per-signal consumption histogram over every queue recv (the item's
+// first word = the pp sig). The wifi pp task's stream should mirror what
+// pp_post increments; signals absent here never reach any consumer.
+var (
+	sigHistGo   [24]uint32
+	sigHistOther uint32
+)
+
 //export llgo_osal_queue_recv
 func osalQueueRecv(h, item uintptr, tickMs uint32) int32 {
-	return boolToInt32(queueRecv(h, item, tickMs))
+	ok := queueRecv(h, item, tickMs)
+	if ok {
+		if fw := firstWord(item); fw < 24 {
+			sigHistGo[fw]++
+		} else {
+			sigHistOther++
+		}
+	}
+	return boolToInt32(ok)
+}
+
+//export llgo_osal_sig_hist_go_dump
+func sigHistGoDump() int32 {
+	println("bt-raw: sighist-go 0..7=", int(sigHistGo[0]), int(sigHistGo[1]),
+		int(sigHistGo[2]), int(sigHistGo[3]), int(sigHistGo[4]),
+		int(sigHistGo[5]), int(sigHistGo[6]), int(sigHistGo[7]),
+		" 8..15=", int(sigHistGo[8]), int(sigHistGo[9]), int(sigHistGo[10]),
+		int(sigHistGo[11]), int(sigHistGo[12]), int(sigHistGo[13]),
+		int(sigHistGo[14]), int(sigHistGo[15]),
+		" 16..23=", int(sigHistGo[16]), int(sigHistGo[17]), int(sigHistGo[18]),
+		int(sigHistGo[19]), int(sigHistGo[20]), int(sigHistGo[21]),
+		int(sigHistGo[22]), int(sigHistGo[23]), " other=", int(sigHistOther))
+	return 0
 }
 
 //export llgo_osal_queue_msg_waiting

@@ -932,6 +932,9 @@ func cSchmDump()
 func cSchmRec(tag uint8, a0, a1 uint32, ret int32)
 
 //
+//go:linkname cSigHistGoDump C.llgo_osal_sig_hist_go_dump
+func cSigHistGoDump() int32
+
 //go:linkname cWdevRingNote C.llgo_osal_wdev_ring_note
 func cWdevRingNote()
 
@@ -1179,6 +1182,9 @@ var (
 // TaskStats prints one line per library task with its delay/recv call
 // counts. A task whose body is running its poll loop shows both counters
 // climbing; a task parked on a primitive it never wakes from shows zeros.
+// SigHistDump prints the per-signal queue-recv histogram (see exported.go).
+func SigHistDump() { cSigHistGoDump() }
+
 func TaskStats() {
 	taskMu.Lock()
 	defer taskMu.Unlock()

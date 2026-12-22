@@ -70,6 +70,36 @@ func rxpolNow() int32
 // RxPolNow takes one RX-policy register sample (records on change).
 func RxPolNow() { rxpolNow() }
 
+//go:linkname timerFunc C.llgo_wifi_timer_func
+func timerFunc() int32
+
+// TimerFunc reads g_timer_func (the sig7 processing gate).
+func TimerFunc() int32 { return timerFunc() }
+
+//go:linkname configFunc C.llgo_wifi_config_func
+func configFunc() int32
+
+// ConfigFunc packs {g_config_func==NULL, funcs[89], live sig counts}.
+func ConfigFunc() int32 { return configFunc() }
+
+//go:linkname ifaceBytes C.llgo_wifi_iface_bytes
+func ifaceBytes() int32
+
+// IfaceBytes reads wDevCtrl+0x31..33 (the interface-enabled bytes).
+func IfaceBytes() int32 { return ifaceBytes() }
+
+//go:linkname lmacIdle C.llgo_wifi_lmac_idle
+func lmacIdle() int32
+
+//go:linkname descResetFlag C.llgo_wifi_desc_reset_flag
+func descResetFlag() int32
+
+// LmacIdle mirrors the ROM lmacIsIdle gate that ppProcessTxQ checks.
+func LmacIdle() int32 { return lmacIdle() }
+
+// DescResetFlag reads the marker wifi_reset_mac wrote at init.
+func DescResetFlag() int32 { return descResetFlag() }
+
 //go:linkname ppsig6 C.llgo_wifi_ppsig6
 func ppsig6() int32
 
@@ -163,6 +193,12 @@ func bluedroidBlkStats()
 
 //go:linkname bluedroidTaskStats github.com/xgo-dev/llgo/pkg/esp/internal/bluedroid.TaskStats
 func bluedroidTaskStats()
+
+//go:linkname bluedroidSigHist github.com/xgo-dev/llgo/pkg/esp/internal/bluedroid.SigHistDump
+func bluedroidSigHist()
+
+// SigHistDump prints the per-signal consumption histogram (Go side).
+func SigHistDump() { bluedroidSigHist() }
 
 // PromProbe toggles the auth-phase promiscuous tap (see s31_wifi.c): while
 // enabled, every management frame reaches the console with its subtype,
