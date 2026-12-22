@@ -172,3 +172,88 @@ func TestSliceHashInvalidatesWhenDevirtTargetBehaviorChanges(t *testing.T) {
 		t.Fatalf("SliceHash MUST change when factory-devirtualized target %s flips MaySuspend/MaySafepoint (%x)", factoryImpl, h1)
 	}
 }
+
+// TestSliceHashInvalidatesOnTransitiveCrossPkgInlineCalleeChange verifies the
+// 3-package chain `p.Run -> q.Wrap (inlined) -> r.Step`:
+//   - Both `p.Run` and `q.Wrap` remain `MaySuspend=true, MaySafepoint=true`.
+//   - Flipping ONLY `r.Step`'s `MaySuspend`/`MaySafepoint` (or editing `q.Wrap`'s
+//     inline body hash) MUST invalidate `p`'s Stage 4-7 SliceHash because Stage 4
+//     inlining `q.Wrap` into `p.Run` exposes a direct call to `r.Step` inside `p`.
+func TestSliceHashInvalidatesOnTransitiveCrossPkgInlineCalleeChange(t *testing.T) {
+	const (
+		symPRun  = "example.com/p.Run"
+		symQWrap = "example.com/q.Wrap"
+		symRStep = "example.com/r.Step"
+	)
+
+	pkgP := &goir.RawSummary{
+		PkgPath: "example.com/p",
+		Funcs: []goir.FuncSummary{
+			{
+				Sym:          symPRun,
+				DirectCalls:  []string{symQWrap},
+				LocalSuspend: true,
+			},
+		},
+	}
+
+	var bodyHashV1, bodyHashV2 [32]byte
+	bodyHashV1[0] = 0x11
+	bodyHashV2[0] = 0x22
+
+	qWrapSummaryV1 := goir.FuncSummary{
+		Sym:             symQWrap,
+		DirectCalls:     []string{symRStep},
+		LocalSuspend:    true,
+		InlineCandidate: true,
+		InlineBodyHash:  bodyHashV1,
+	}
+	qWrapSummaryV2 := qWrapSummaryV1
+	qWrapSummaryV2.InlineBodyHash = bodyHashV2
+
+	var salt [32]byte
+	salt[0] = 0x77
+
+	factsBase := &ProgramFacts{
+		funcs: map[string]FuncFacts{
+			symPRun:  {reachable: true, maySuspend: true, maySafepoint: true},
+			symQWrap: {reachable: true, maySuspend: true, maySafepoint: true},
+			symRStep: {reachable: true, maySuspend: false, maySafepoint: false, noNormalSafepoint: true},
+		},
+		inlineSummaries: map[string]goir.FuncSummary{
+			symQWrap: qWrapSummaryV1,
+		},
+	}
+
+	// Only r.Step flips MaySuspend/MaySafepoint; p.Run and q.Wrap stay identical.
+	factsRStepSuspends := &ProgramFacts{
+		funcs: map[string]FuncFacts{
+			symPRun:  {reachable: true, maySuspend: true, maySafepoint: true},
+			symQWrap: {reachable: true, maySuspend: true, maySafepoint: true},
+			symRStep: {reachable: true, maySuspend: true, maySafepoint: true},
+		},
+		inlineSummaries: map[string]goir.FuncSummary{
+			symQWrap: qWrapSummaryV1,
+		},
+	}
+
+	// Only q.Wrap's inline candidate body hash changes.
+	factsQWrapBodyChanged := &ProgramFacts{
+		funcs: factsBase.funcs,
+		inlineSummaries: map[string]goir.FuncSummary{
+			symQWrap: qWrapSummaryV2,
+		},
+	}
+
+	hBase := factsBase.ComputeSliceHash(pkgP, salt)
+	hRStep := factsRStepSuspends.ComputeSliceHash(pkgP, salt)
+	hQBody := factsQWrapBodyChanged.ComputeSliceHash(pkgP, salt)
+
+	if hBase == hRStep {
+		t.Fatalf("SliceHash MUST change when transitive callee %s (via inlined %s) flips MaySuspend/MaySafepoint (%x)",
+			symRStep, symQWrap, hBase)
+	}
+	if hBase == hQBody {
+		t.Fatalf("SliceHash MUST change when inlined callee %s changes InlineBodyHash (%x)", symQWrap, hBase)
+	}
+}

@@ -8,6 +8,7 @@ import (
 	"go/ast"
 	"go/token"
 	gotypes "go/types"
+	"slices"
 
 	"github.com/xgo-dev/llgo/diag"
 	"github.com/xgo-dev/llgo/directive"
@@ -31,7 +32,12 @@ type LayoutInfo struct {
 	FieldOffsets []int64 // Byte offset per struct field (nil for non-structs)
 }
 
-func (l LayoutInfo) FieldOffset(i int) int64 { return l.FieldOffsets[i] }
+func (l LayoutInfo) FieldOffset(i int) (int64, bool) {
+	if i < 0 || i >= len(l.FieldOffsets) {
+		return 0, false
+	}
+	return l.FieldOffsets[i], true
+}
 
 // LinkSpec describes validated symbol linkage produced by //go:linkname or //llgo:link.
 type LinkSpec struct {
@@ -103,7 +109,9 @@ func (t *Type) Layout() LayoutInfo {
 	if t == nil {
 		return LayoutInfo{}
 	}
-	return t.layout
+	out := t.layout
+	out.FieldOffsets = slices.Clone(t.layout.FieldOffsets)
+	return out
 }
 
 func (t *Type) Size() int64 {
@@ -120,7 +128,12 @@ func (t *Type) Align() int64 {
 	return t.layout.Align
 }
 
-func (t *Type) FieldOffset(i int) int64 { return t.layout.FieldOffset(i) }
+func (t *Type) FieldOffset(i int) (int64, bool) {
+	if t == nil {
+		return 0, false
+	}
+	return t.layout.FieldOffset(i)
+}
 
 // Object is an immutable, object-oriented handle combining a stdlib go/types.Object
 // with its validated LLGo linkage, storage class, and call-attribute semantics.

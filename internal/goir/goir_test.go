@@ -161,4 +161,26 @@ func TestArgIDBoundsCheckAndFuncCloneIsolation(t *testing.T) {
 	if got := cloned.Value(2).ArgID(0); got != 99 {
 		t.Fatalf("cloned.Value(2).ArgID(0) = %d, want 99", got)
 	}
+
+	// Verify shared Type metadata is read-only and rebinding clone.SigID leaves orig.Sig() intact.
+	pkg := &Package{PkgPath: "demo"}
+	pkg.types = []Type{
+		{id: 0, kind: TypeVoid, pkg: pkg},
+		{id: 1, kind: TypeInt32, pkg: pkg},
+		{id: 2, kind: TypeInt64, pkg: pkg},
+		{id: 3, kind: TypeFunc, params: []TypeID{1}, results: []TypeID{1}, pkg: pkg},
+		{id: 4, kind: TypeFunc, params: []TypeID{2}, results: []TypeID{2}, pkg: pkg},
+	}
+	orig.pkg = pkg
+	orig.SigID = 3
+	c2 := orig.Clone()
+	c2.SigID = 4
+	if orig.Sig().Kind() != TypeFunc || orig.Sig().NumParams() != 1 || orig.Sig().ParamID(0) != 1 || orig.Sig().ResultID(0) != 1 {
+		t.Fatalf("orig.Sig() corrupted after mutating cloned SigID: kind=%v params=%d p0=%d r0=%d",
+			orig.Sig().Kind(), orig.Sig().NumParams(), orig.Sig().ParamID(0), orig.Sig().ResultID(0))
+	}
+	if c2.Sig().ID() != 4 || c2.Sig().ParamID(0) != 2 || c2.Sig().ResultID(0) != 2 {
+		t.Fatalf("expected cloned Sig() to point to new TypeID 4, got id=%d p0=%d r0=%d",
+			c2.Sig().ID(), c2.Sig().ParamID(0), c2.Sig().ResultID(0))
+	}
 }

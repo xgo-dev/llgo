@@ -28,11 +28,12 @@ The concurrency strategy is fixed at compile time (`-coro=stackless|stackful|pth
 
 Concrete Stage 5 concurrency definitions live in [internal/coro/coro.go](../../../internal/coro/coro.go) (`Mode` with `NeedsSplitting()`/`UsesNativeStack()`, `SuspendSite.NeedsLoopSplit()`, `FrameSlot.HasPointers()`, `FrameLayout` with `UsesCFrame()`/`HasPointers()`/`HasLoopSuspend()`/`PtrSlots()`, and frozen-in / fresh-out `Lower`).
 
-**Shared `coro` ↔ `runtime/gc` ABI Contract** (cross-tested for both 32-bit and 64-bit targets by [internal/coro/abi_test.go](../../../internal/coro/abi_test.go) against [internal/runtime/gc/gc.go](../../../internal/runtime/gc/gc.go)):
-- Both Stage 5 frame layout generation (`coro.NewFrameLayout(ptrSize)`) and GC root scanning (`RootProvider.ForEachGRoot`) derive header layout from `gc.CoroFrameABIForPtrSize(ptrSize)`:
-  - **64-bit (`ptrSize = 8`)**: 24 bytes — `Child` GC ptr `@0`, `Resume` `@8`, `State` `@16`, `Flags` `@20`, align 8;
-  - **32-bit (`ptrSize = 4`: `386`, `wasm32`, `Cortex-M`, `riscv32`)**: 16 bytes — `Child` GC ptr `@0`, `Resume` `@4`, `State` `@8`, `Flags` `@12`, align 4.
-- `PtrBitmap` always initializes bit 0 (`0x01`) for the `Child` pointer at word 0, and additional GC pointer slots are packed contiguously right after the header so `[0, PtrData)` and `PtrBitmap` cover every live pointer root deterministically.
+**Shared `coro` ↔ `runtime/gc` ABI Contract** (cross-tested across ILP32, Wasm32 W32/J32, and LP64/J64 by [internal/coro/abi_test.go](../../../internal/coro/abi_test.go) against [internal/runtime/gc/gc.go](../../../internal/runtime/gc/gc.go)):
+- Coroutine frames are Go-managed structs whose layout and GC bitmap word stride use the target's **Go pointer-storage word width** (`target.Info.WordSize == sizeof(unsafe.Pointer)`), NOT the C physical address width (`target.Info.PtrSize`):
+  - **64-bit native & Wasm64 J64 (`WordSize = 8, AddrSize = 8`)**: 24 bytes — `Child` GC ptr `@0`, `Resume` `@8`, `State` `@16`, `Flags` `@20`, align 8;
+  - **Wasm32 W32/J32 (`wasip1/wasm`, `js/wasm`: `WordSize = 8, AddrSize = 4`)**: **24 bytes** — follows official Go WebAssembly's 64-bit word model (`Child @0`, `Resume @8`, `State @16`, `Flags @20`, align 8; valid Memory32 addresses use low 32 bits, high 32 bits zero);
+  - **True 32-bit Go word targets (`386`, `Cortex-M`, `riscv32`: `WordSize = 4, AddrSize = 4`)**: 16 bytes — `Child` GC ptr `@0`, `Resume` `@4`, `State` `@8`, `Flags` `@12`, align 4.
+- `coro.NewFrameLayout(goWordSize, physAddrSize)` initializes `PtrBitmap` with bit 0 set (`0x01`) for the `Child` pointer at word 0 (width `WordSize`), and additional GC pointer slots are packed contiguously right after the header so `[0, PtrData)` and `PtrBitmap` cover every live pointer root deterministically.
 - On every exceptional exit, `internal/lower` and `lir.CGU.Verify()` enforce balanced `ShadowFrame` pops and `in_c_since` exit transitions before Go `defer`/catch execution.
 
 At runtime, all three modes share an identical cache-line-friendly hot prefix on `runtime.g` (`gcFrame`, `suspFrame`, `m`, `deferTop`, `dstackPtr`, `cframePtr`, `noSuspendDepth`, `status`, `goid`), while mode-specific fields (`stackful` stack bounds / `pthread` handle) live conditionally at the tail via build tags so `stackless` never pays cache-line bloat.

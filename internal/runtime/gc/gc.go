@@ -61,12 +61,17 @@ func (p Profile) Caps() GCModeCaps {
 }
 
 // Coroutine Frame ABI Contract (shared and cross-tested with internal/coro).
-// Both coro frame generation and GC root scanning MUST agree on this
-// target-pointer-size-parameterized uniform header and pointer-first slot layout:
-//   - 64-bit (ptrSize=8): 24 bytes {Child @0, Resume @8, State @16, Flags @20, Align=8}
-//   - 32-bit (ptrSize=4): 16 bytes {Child @0, Resume @4, State @8,  Flags @12, Align=4}
+// Coroutine frames are Go-managed structs whose pointer-storage word stride is
+// the target's Go word size (target.Info.WordSize == sizeof(unsafe.Pointer)),
+// NOT the C physical address width (target.Info.PtrSize):
+//   - 64-bit native & J64 (WordSize=8, AddrSize=8): 24B {Child @0, Resume @8, State @16, Flags @20, Align=8}
+//   - Wasm32 W32/J32     (WordSize=8, AddrSize=4): 24B {Child @0, Resume @8, State @16, Flags @20, Align=8}
+//     (official Go WebAssembly 64-bit word model: Go pointers/uintptr occupy 8-byte slots; valid Memory32 addresses use low 32 bits)
+//   - 32-bit ILP32 native/MCU (386, Cortex-M, riscv32; WordSize=4, AddrSize=4):
+//     16B {Child @0, Resume @4, State @8, Flags @12, Align=4}
 type CoroFrameABI struct {
-	PtrSize      int64
+	WordSize     int64 // Go pointer/word storage stride (4 or 8; equals sizeof(unsafe.Pointer))
+	AddrSize     int64 // Physical machine/C address width (4 on 386/MCU/Wasm32, 8 on 64-bit/Wasm64)
 	HeaderSize   int64
 	ChildOffset  int64
 	ResumeOffset int64
@@ -75,26 +80,34 @@ type CoroFrameABI struct {
 	Align        int64
 }
 
-// CoroFrameABIForPtrSize returns the canonical coroutine frame header layout for
-// a target with the given pointer width (4 for 32-bit targets, 8 for 64-bit targets).
-func CoroFrameABIForPtrSize(ptrSize int64) CoroFrameABI {
-	if ptrSize != 4 && ptrSize != 8 {
-		panic("gc: unsupported coroutine pointer size (expected 4 or 8)")
+// CoroFrameABIForTarget returns the canonical coroutine frame header layout for
+// a target with the given Go pointer/word storage width (goWordSize: 4 or 8) and
+// physical address width (physAddrSize: 4 or 8).
+func CoroFrameABIForTarget(goWordSize, physAddrSize int64) CoroFrameABI {
+	if goWordSize != 4 && goWordSize != 8 {
+		panic("gc: unsupported Go word size (expected 4 or 8)")
+	}
+	if physAddrSize != 4 && physAddrSize != 8 || physAddrSize > goWordSize {
+		panic("gc: unsupported physical address size")
 	}
 	return CoroFrameABI{
-		PtrSize:      ptrSize,
-		HeaderSize:   2*ptrSize + 8, // Child(ptrSize) + Resume(ptrSize) + State(4) + Flags(4)
+		WordSize:     goWordSize,
+		AddrSize:     physAddrSize,
+		HeaderSize:   2*goWordSize + 8, // Child(WordSize) + Resume(WordSize) + State(4) + Flags(4)
 		ChildOffset:  0,
-		ResumeOffset: ptrSize,
-		StateOffset:  2 * ptrSize,
-		FlagsOffset:  2*ptrSize + 4,
-		Align:        ptrSize,
+		ResumeOffset: goWordSize,
+		StateOffset:  2 * goWordSize,
+		FlagsOffset:  2*goWordSize + 4,
+		Align:        goWordSize,
 	}
 }
 
-// HostCoroFrameABI returns the CoroFrameABI for the currently compiling target architecture.
+// HostCoroFrameABI returns the CoroFrameABI matching the currently compiling Go target
+// (e.g., WordSize=8, AddrSize=8 on amd64/arm64; WordSize=8, AddrSize=4 on wasip1/wasm
+// & js/wasm; WordSize=4, AddrSize=4 on 386/arm/riscv32).
 func HostCoroFrameABI() CoroFrameABI {
-	return CoroFrameABIForPtrSize(int64(unsafe.Sizeof(uintptr(0))))
+	ws := int64(unsafe.Sizeof(unsafe.Pointer(nil)))
+	return CoroFrameABIForTarget(ws, hostPhysAddrSize)
 }
 
 // CoroFrameHeader mirrors the exact memory layout at the start of every stackless

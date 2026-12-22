@@ -8,9 +8,11 @@
 //   - Stage 4-7 outputs (Opt goir, Coro goir, lir.CGU, .o/.bc) depend on closed-world
 //     assumptions and are keyed by ProgramFacts.SliceHash(pkgPath), which hashes EVERY
 //     whole-program fact consumed when compiling pkgPath:
-//     1. Each IfaceSlotFacts for every IfaceCallSlots entry invoked by pkgPath;
-//     2. Each callee FuncFacts (MaySuspend, MaySafepoint, IsPureLeaf, Escape) and
-//     FactoryMethod for every DirectCalls target referenced by pkgPath;
+//     1. Each IfaceSlotFacts (and its devirtualized mono/bi target FuncFacts) for
+//     every IfaceCallSlots entry invoked directly or via inlined callees;
+//     2. Each callee FuncFacts (MaySuspend, MaySafepoint, IsPureLeaf, Escape),
+//     InlineBodyHash (for InlineCandidate callees, closed transitively over their
+//     own DirectCalls/IfaceCallSlots), and FactoryMethod targets;
 //     3. Each own function's resolved FuncFacts (Reachable, MaySuspend, MaySafepoint, IsPureLeaf);
 //     4. Whole-program codegen flags affecting pkgPath (HasCCallback) + buildConfigSalt.
 package ipa
@@ -63,11 +65,12 @@ func (s IfaceSlotFacts) Escape() EscapeSummary               { return s.escape }
 
 // ProgramFacts is the FROZEN, READ-ONLY output of Stage 3 whole-program IPA.
 type ProgramFacts struct {
-	funcs          map[string]FuncFacts
-	ifaceSlots     map[string]IfaceSlotFacts
-	factoryMethods map[string]string
-	pkgSliceHash   map[string][32]byte
-	hasCCallback   bool
+	funcs           map[string]FuncFacts
+	ifaceSlots      map[string]IfaceSlotFacts
+	factoryMethods  map[string]string
+	inlineSummaries map[string]goir.FuncSummary // Frozen summaries for InlineCandidate callees (transitive inline closure)
+	pkgSliceHash    map[string][32]byte
+	hasCCallback    bool
 }
 
 func (p *ProgramFacts) Func(sym string) FuncFacts               { return p.funcs[sym] }
@@ -119,16 +122,84 @@ func (p *ProgramFacts) ComputeSliceHash(pkg *goir.RawSummary, buildConfigSalt [3
 	ownSyms := make([]string, 0, len(pkg.Funcs))
 	calleeSet := make(map[string]struct{})
 	slotSet := make(map[string]struct{})
+	expandedInline := make(map[string]bool)
+
+	var calleeQueue []string
+	var slotQueue []string
+	addCallee := func(sym string) {
+		if sym == "" {
+			return
+		}
+		if _, exists := calleeSet[sym]; !exists {
+			calleeSet[sym] = struct{}{}
+			calleeQueue = append(calleeQueue, sym)
+		}
+	}
+	addSlot := func(sl string) {
+		if sl == "" {
+			return
+		}
+		if _, exists := slotSet[sl]; !exists {
+			slotSet[sl] = struct{}{}
+			slotQueue = append(slotQueue, sl)
+		}
+	}
+
 	for i := range pkg.Funcs {
 		fs := &pkg.Funcs[i]
 		ownSyms = append(ownSyms, fs.Sym)
 		for _, c := range fs.DirectCalls {
-			calleeSet[c] = struct{}{}
+			addCallee(c)
 		}
 		for _, sl := range fs.IfaceCallSlots {
-			slotSet[sl] = struct{}{}
+			addSlot(sl)
 		}
 	}
+
+	// Transitively close over cross-package inline candidates and devirtualized
+	// targets (e.g. p.Run -> inlined q.Wrap -> r.Step) so every callee, interface
+	// slot, and inline body body-hash introduced by Stage 4 inlining/devirt enters
+	// pkg's Stage 4-7 cache key!
+	for len(calleeQueue) > 0 || len(slotQueue) > 0 {
+		for len(calleeQueue) > 0 {
+			c := calleeQueue[0]
+			calleeQueue = calleeQueue[1:]
+			if !expandedInline[c] {
+				if inl, ok := p.inlineSummaries[c]; ok && inl.InlineCandidate {
+					expandedInline[c] = true
+					for _, sub := range inl.DirectCalls {
+						addCallee(sub)
+					}
+					for _, sl := range inl.IfaceCallSlots {
+						addSlot(sl)
+					}
+				}
+			}
+			for sl := range slotSet {
+				if fm, ok := p.FactoryMethod(c, sl); ok {
+					addCallee(fm)
+				}
+			}
+		}
+		for len(slotQueue) > 0 {
+			sl := slotQueue[0]
+			slotQueue = slotQueue[1:]
+			sf := p.IfaceSlot(sl)
+			if sf.monoTarget != "" {
+				addCallee(sf.monoTarget)
+			}
+			if sf.hasBi {
+				addCallee(sf.biTargets[0])
+				addCallee(sf.biTargets[1])
+			}
+			for c := range calleeSet {
+				if fm, ok := p.FactoryMethod(c, sl); ok {
+					addCallee(fm)
+				}
+			}
+		}
+	}
+
 	slices.Sort(ownSyms)
 	for _, sym := range ownSyms {
 		writeFuncFacts(sym, p.Func(sym))
@@ -141,6 +212,12 @@ func (p *ProgramFacts) ComputeSliceHash(pkg *goir.RawSummary, buildConfigSalt [3
 	slices.Sort(callees)
 	for _, c := range callees {
 		writeFuncFacts(c, p.Func(c))
+		if inl, ok := p.inlineSummaries[c]; ok && inl.InlineCandidate {
+			writeBool(true)
+			h.Write(inl.InlineBodyHash[:])
+		} else {
+			writeBool(false)
+		}
 	}
 
 	slots := make([]string, 0, len(slotSet))
@@ -153,8 +230,6 @@ func (p *ProgramFacts) ComputeSliceHash(pkg *goir.RawSummary, buildConfigSalt [3
 		sf := p.IfaceSlot(sl)
 		writeStr(sf.monoTarget)
 		if sf.monoTarget != "" {
-			// Hash full resolved callee facts (MaySuspend/MaySafepoint/Escape) so a
-			// calling-convention or behavior change on a devirtualized target invalidates .o!
 			writeFuncFacts(sf.monoTarget, p.Func(sf.monoTarget))
 		}
 		writeBool(sf.hasBi)

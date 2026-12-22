@@ -62,37 +62,57 @@ type MethodDesc struct {
 	PkgPath string
 }
 
-// Type represents a Go-semantic type inside a goir.Package (arena-backed).
+// Type represents a Go-semantic type inside a goir.Package (arena-backed, strictly read-only).
+// All fields are unexported with read-only getters so shared package type tables cannot be
+// mutated through Func.Clone() or Sig(). Passes that alter a function's signature allocate a
+// new Type in a fresh package rather than mutating shared entries.
 type Type struct {
-	ID         TypeID
-	Kind       TypeKind
-	Name       string // Canonical named type identity (for RTTI / devirt)
-	Size       int64  // Target byte size
-	Align      int64  // Target byte alignment
+	id         TypeID
+	kind       TypeKind
+	name       string // Canonical named type identity (for RTTI / devirt)
+	size       int64  // Target byte size
+	align      int64  // Target byte alignment
 	hostLayout bool
 	callConv   directive.CallConv // Valid for TypeFunc (Go | Cdecl | Stdcall)
 	variadic   bool
 	hasPtrs    bool
 	elemID     TypeID // Pointer / Array / Slice / Map value / Chan / Vector
 	keyID      TypeID // Map key type
-	ArrayLen   int64  // Array or Vector lane count
-	ChanDir    uint8  // 1=Recv, 2=Send, 3=Both
-	Fields     []FieldDesc
-	Methods    []MethodDesc
-	Params     []TypeID
-	Results    []TypeID
+	arrayLen   int64  // Array or Vector lane count
+	chanDir    uint8  // 1=Recv, 2=Send, 3=Both
+	fields     []FieldDesc
+	methods    []MethodDesc
+	params     []TypeID
+	results    []TypeID
 	pkg        *Package
 }
 
+func (t *Type) ID() TypeID                   { return t.id }
+func (t *Type) Kind() TypeKind               { return t.kind }
+func (t *Type) Name() string                 { return t.name }
+func (t *Type) Size() int64                  { return t.size }
+func (t *Type) Align() int64                 { return t.align }
+func (t *Type) ArrayLen() int64              { return t.arrayLen }
+func (t *Type) ChanDir() uint8               { return t.chanDir }
 func (t *Type) HasHostLayout() bool          { return t.hostLayout }
 func (t *Type) CallConv() directive.CallConv { return t.callConv }
-func (t *Type) IsNativeFunc() bool           { return t.Kind == TypeFunc && t.callConv.IsNative() }
+func (t *Type) IsNativeFunc() bool           { return t.kind == TypeFunc && t.callConv.IsNative() }
 func (t *Type) IsVariadic() bool             { return t.variadic }
 func (t *Type) HasPointers() bool            { return t.hasPtrs }
-func (t *Type) IsEmptyInterface() bool       { return t.Kind == TypeInterface && len(t.Methods) == 0 }
+func (t *Type) IsEmptyInterface() bool       { return t.kind == TypeInterface && len(t.methods) == 0 }
 func (t *Type) Elem() *Type                  { return t.pkg.Type(t.elemID) }
 func (t *Type) Key() *Type                   { return t.pkg.Type(t.keyID) }
-func (t *Type) FieldType(i int) *Type        { return t.pkg.Type(t.Fields[i].TypeID) }
+func (t *Type) NumFields() int               { return len(t.fields) }
+func (t *Type) Field(i int) FieldDesc        { return t.fields[i] }
+func (t *Type) FieldType(i int) *Type        { return t.pkg.Type(t.fields[i].TypeID) }
+func (t *Type) NumMethods() int              { return len(t.methods) }
+func (t *Type) Method(i int) MethodDesc      { return t.methods[i] }
+func (t *Type) NumParams() int               { return len(t.params) }
+func (t *Type) ParamID(i int) TypeID         { return t.params[i] }
+func (t *Type) Param(i int) *Type            { return t.pkg.Type(t.params[i]) }
+func (t *Type) NumResults() int              { return len(t.results) }
+func (t *Type) ResultID(i int) TypeID        { return t.results[i] }
+func (t *Type) Result(i int) *Type           { return t.pkg.Type(t.results[i]) }
 
 // Op enumerates Layer-1 Go-semantic SSA operations (strictly shrunk by Stage 5 & 6).
 type Op uint16
@@ -451,6 +471,7 @@ type FuncSummary struct {
 	FactoryReturnType string      // Concrete type returned via interface (e.g. "*sha256.digest")
 	InlineCost        int32       // Estimated instruction cost for Stage 4 cross-package inline decisions
 	InlineCandidate   bool        // Small body eligible for cross-package inlining
+	InlineBodyHash    [32]byte    // Canonical digest of inline candidate body (invalidates callers when edited)
 }
 
 func (f FuncSummary) IsLocallyPureLeaf() bool {

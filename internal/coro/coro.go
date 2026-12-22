@@ -61,36 +61,39 @@ type FrameSlot struct {
 func (s *FrameSlot) HasPointers() bool { return s.hasPtr }
 
 // FrameLayout defines the exact heap or Per-G cframe layout for one stackless function.
-// HeaderBytes MUST equal gc.CoroFrameABIForPtrSize(ptrSize).HeaderSize (16B on 32-bit,
-// 24B on 64-bit), PtrBitmap bit 0 marks the Child pointer at offset 0, and additional
-// GC pointer slots are packed contiguously right after the header.
+// Layout uses the target's Go pointer-storage word width (ABI.WordSize == target.Info.WordSize):
+//   - 24B header on 64-bit targets AND Wasm32 W32/J32 (WordSize=8, AddrSize=4);
+//   - 16B header on true 32-bit Go word targets (386, Cortex-M, riscv32; WordSize=4, AddrSize=4).
+//
+// PtrBitmap indexes words of size ABI.WordSize, with bit 0 always set for Child @0.
 type FrameLayout struct {
 	ABI         gc.CoroFrameABI
-	HeaderBytes int64 // Matches ABI.HeaderSize (16B on 32-bit, 24B on 64-bit)
+	HeaderBytes int64 // Matches ABI.HeaderSize (16B when WordSize=4, 24B when WordSize=8)
 	Size        int64
 	Align       int64
 	PtrData     int64  // Prefix byte length containing GC pointers (includes Child ptr @0)
-	PtrBitmap   []byte // Exact GC pointer bitmap (1 bit per pointer-sized word; bit 0 = Child)
+	PtrBitmap   []byte // Exact GC pointer bitmap (1 bit per ABI.WordSize word; bit 0 = Child)
 	useCFrame   bool
 	Slots       []FrameSlot
 	Sites       []SuspendSite
 }
 
-// NewFrameLayout initializes a FrameLayout anchored to the target pointer size's
-// shared gc.CoroFrameABI, with PtrBitmap bit 0 set for the Child pointer at offset 0.
-func NewFrameLayout(ptrSize int64) *FrameLayout {
-	abi := gc.CoroFrameABIForPtrSize(ptrSize)
+// NewFrameLayout initializes a FrameLayout anchored to the target's Go word storage
+// size (goWordSize) and physical address size (physAddrSize), with PtrBitmap bit 0
+// set for the Child pointer at word 0.
+func NewFrameLayout(goWordSize, physAddrSize int64) *FrameLayout {
+	abi := gc.CoroFrameABIForTarget(goWordSize, physAddrSize)
 	return &FrameLayout{
 		ABI:         abi,
 		HeaderBytes: abi.HeaderSize,
 		Size:        abi.HeaderSize,
 		Align:       abi.Align,
-		PtrData:     abi.PtrSize,
-		PtrBitmap:   []byte{0x01}, // Word 0 (offset 0) is Child unsafe.Pointer
+		PtrData:     abi.WordSize,
+		PtrBitmap:   []byte{0x01}, // Word 0 (offset 0, width ABI.WordSize) is Child unsafe.Pointer
 	}
 }
 
-// HasPtrAtWord reports whether wordIdx (offset = wordIdx * ABI.PtrSize) is marked
+// HasPtrAtWord reports whether wordIdx (offset = wordIdx * ABI.WordSize) is marked
 // as a live GC pointer in PtrBitmap.
 func (fl *FrameLayout) HasPtrAtWord(wordIdx int) bool {
 	if wordIdx < 0 {

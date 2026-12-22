@@ -30,23 +30,32 @@ const (
 	PhysStruct // Packed or aligned physical field layout
 )
 
+// PhysType represents a strictly physical, read-only type entry in a CGU.
 type PhysType struct {
-	ID       TypeID
-	Kind     PhysKind
-	Size     int64
-	Align    int64
+	id       TypeID
+	kind     PhysKind
+	size     int64
+	align    int64
 	elemID   TypeID
-	ArrayLen int64
-	Fields   []TypeID
-	Packed   bool
+	arrayLen int64
+	fields   []TypeID
+	packed   bool
 	cgu      *CGU
 }
 
-func (t *PhysType) IsScalar() bool            { return t.Kind >= PhysI1 && t.Kind <= PhysPtr }
-func (t *PhysType) IsVector() bool            { return t.Kind == PhysVec }
-func (t *PhysType) IsAggregate() bool         { return t.Kind == PhysArray || t.Kind == PhysStruct }
+func (t *PhysType) ID() TypeID                { return t.id }
+func (t *PhysType) Kind() PhysKind            { return t.kind }
+func (t *PhysType) Size() int64               { return t.size }
+func (t *PhysType) Align() int64              { return t.align }
+func (t *PhysType) ArrayLen() int64           { return t.arrayLen }
+func (t *PhysType) IsPacked() bool            { return t.packed }
+func (t *PhysType) IsScalar() bool            { return t.kind >= PhysI1 && t.kind <= PhysPtr }
+func (t *PhysType) IsVector() bool            { return t.kind == PhysVec }
+func (t *PhysType) IsAggregate() bool         { return t.kind == PhysArray || t.kind == PhysStruct }
 func (t *PhysType) Elem() *PhysType           { return t.cgu.Type(t.elemID) }
-func (t *PhysType) FieldType(i int) *PhysType { return t.cgu.Type(t.Fields[i]) }
+func (t *PhysType) NumFields() int            { return len(t.fields) }
+func (t *PhysType) FieldID(i int) TypeID      { return t.fields[i] }
+func (t *PhysType) FieldType(i int) *PhysType { return t.cgu.Type(t.fields[i]) }
 
 type CallConv uint8
 
