@@ -307,15 +307,15 @@ int32_t espradio_s31_wifi_init(void) {
      * every auth frame died in esf_buf_alloc before reaching the pp
      * queues - the entire "TX never transmits" story. 16 keeps the SRAM
      * arena inside its budget while leaving real headroom. */
-    /* 24 RX+TX frames at ~1.5 KiB each = ~38 KiB of the 72 KiB SRAM
-     * pool; the rest absorbs the scan BSS table (1004 B/entry) and mgmt
-     * ebs. RX in PSRAM kills the radio outright (no DMA there), so the
-     * pools cannot simply grow to the IDF-default 32/32. */
+    /* known-RX-alive shape (12-22 sessions): 6/4/6 over a 64 KiB SRAM
+     * pool. Every deviation tested so far (10/16/16, 6/8/10, pool 192K)
+     * left the radio deaf - the RX DMA ring is sensitive to the buffer
+     * count, so reintroductions happen one field at a time. */
     cfg.static_rx_buf_num = 6;
-    cfg.dynamic_rx_buf_num = 8;
+    cfg.dynamic_rx_buf_num = 4;
     cfg.tx_buf_type = 1; /* dynamic TX */
     cfg.static_tx_buf_num = 0;
-    cfg.dynamic_tx_buf_num = 10;
+    cfg.dynamic_tx_buf_num = 6;
     cfg.ampdu_rx_enable = 1;
     cfg.ampdu_tx_enable = 1;
     cfg.amsdu_tx_enable = 0;
@@ -511,7 +511,10 @@ int32_t espradio_c3_scan_fetch(void *out, int32_t max_out, int32_t *out_count) {
     if (rc != ESP_OK) return (int32_t)rc;
     if (num == 0 || !out || max_out <= 0) return 0;
     if ((int32_t)num > max_out) num = (uint16_t)max_out;
-    wifi_ap_record_t *recs = (wifi_ap_record_t *)calloc(num, sizeof(wifi_ap_record_t));
+    /* fetch scratch only - no DMA here, so take it from the PSRAM arena
+     * instead of squeezing the SRAM wifi pool */
+    extern void *osal_arena_malloc(size_t);
+    wifi_ap_record_t *recs = (wifi_ap_record_t *)osal_arena_malloc(num * sizeof(wifi_ap_record_t));
     if (!recs) return ESP_ERR_NO_MEM;
     rc = esp_wifi_scan_get_ap_records(&num, recs);
     if (rc == ESP_OK) {
@@ -527,7 +530,10 @@ int32_t espradio_c3_scan_fetch(void *out, int32_t max_out, int32_t *out_count) {
         }
         if (out_count) *out_count = (int32_t)num;
     }
-    free(recs);
+    {
+        extern void osal_arena_free(void *);
+        osal_arena_free(recs);
+    }
     return (int32_t)rc;
 }
 

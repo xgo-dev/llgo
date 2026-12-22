@@ -1067,7 +1067,7 @@ static void *osal_arena_realloc(void *ptr, size_t size) {
  * buffers as ret-0x300, so _malloc_internal adds a 0x300 prefix and the
  * prefix space absorbs that convention. Freed pool pointers are ignored.
  * Plain .bss placement keeps the pool in the 0x2f000000 SRAM window. */
-#define WIFI_SRAM_SIZE (72u * 1024u)
+#define WIFI_SRAM_SIZE (64u * 1024u)
 /* Two slot size classes so tiny objects cannot starve the 1 KiB class the
  * per-channel scan buffers need: 16 x 256 B for the small control
  * allocations, 8 x 1 KiB for the scan buffers themselves. Anything larger
@@ -1196,7 +1196,18 @@ static void *osal_rec_take(uint32_t size) {
 volatile uint32_t llgo_osal_rec_hits;
 volatile uint32_t llgo_osal_rec_recycled;
 
+/* The scan BSS table allocates 1004-byte records through malloc_internal:
+ * host-side parsed-beacon copies with no DMA involvement. With the wifi
+ * RX/TX frames (which the MAC DMA can only reach in SRAM) sharing the
+ * same 64 KiB pool, these records squeezed the pool into starvation -
+ * records dropped, the scan returning zero BSS, and the whole connect
+ * path with it. Route that one size to the PSRAM arena, which has half
+ * a megabyte of headroom. */
 static void *osal_sram_malloc(size_t req) {
+    if (req == 1004u) {
+        void *ps = osal_arena_malloc(req);
+        if (ps) return ps;
+    }
     if (req == 0) req = 1;
     if (req <= WIFI_SRAM_SMALL_SZ) {
         for (unsigned i = 0; i < WIFI_SRAM_SMALL_N; i++) {
