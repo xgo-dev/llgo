@@ -308,7 +308,7 @@ static void arena_lock_give(void) {
     }
 }
 
-static uint8_t s_static_wifi_arena[50 * 1024] __attribute__((section(".wifiarena"), aligned(16)));
+static uint8_t s_static_wifi_arena[60 * 1024] __attribute__((section(".wifiarena"), aligned(16)));
 
 static void arena_ensure_init(void) {
     if (!arena_base) {
