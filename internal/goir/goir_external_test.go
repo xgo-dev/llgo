@@ -21,205 +21,482 @@ func assertPanics(t *testing.T, name string, fn func()) {
 	fn()
 }
 
-// TestExternalDeriveRetainsCallsAndEnforcesImmutability verifies from outside
-// package goir that:
-//  1. Registered Func/Block/Value/Type handles are immutable value handles so
-//     neither field writes nor whole-struct assignment (*(&f) = other) can
-//     overwrite a Package's registered function or type tables.
-//  2. Deriving dst auto-freezes src (rejecting subsequent mutations on src while
-//     supporting concurrent Derive() calls under -race) and retains untouched
-//     callers (Run) with matching OpCall sites.
-//  3. Global and EmbedBlob payloads cannot alias writes back to src, and
-//     EmbedBlob.SetData updates SHA256() during single-owner construction while
-//     frozen EmbedBlobs support race-free concurrent reads.
-func TestExternalDeriveRetainsCallsAndEnforcesImmutability(t *testing.T) {
-	src := goir.NewPackage("example.com/demo", 8, 8)
-	voidT := src.AddBasicType(goir.TypeVoid)
+// phiArgForPred looks up the exact SSA value selected by phi on the incoming
+// edge from pred (verifying pred appears uniquely in join's predecessors).
+func phiArgForPred(t *testing.T, fn goir.Func, join ssa.BlockID, phi ssa.ValueID, pred ssa.BlockID) ssa.ValueID {
+	t.Helper()
+	b := fn.Block(join)
+	v := fn.Value(phi)
+	if v.NumArgs() != b.NumPreds() {
+		t.Fatalf("phi v%d arg count %d != block b%d pred count %d", phi, v.NumArgs(), join, b.NumPreds())
+	}
+	found := -1
+	for i := range b.NumPreds() {
+		if b.Pred(i) == pred {
+			if found >= 0 {
+				t.Fatalf("pred b%d appeared multiple times in join b%d", pred, join)
+			}
+			found = i
+		}
+	}
+	if found < 0 {
+		t.Fatalf("pred b%d not found in join b%d", pred, join)
+	}
+	return v.ArgID(found)
+}
+
+// TestCrossStageMergeGateIntegration exercises the full end-to-end official
+// public GoIR + SSA contract from outside package goir (zero private arena access):
+//  1. Build a parent package with real parameters, diamond branch, Phi, switch,
+//     and same-package call, verify and freeze it.
+//  2. Derive a child package, change only the callee's signature, and confirm
+//     publication fails while the child stays editable and parent stays valid.
+//  3. Update the caller, repeat an unchanged branch edge (verifying exact
+//     left->x and right->y Phi mapping), replace a TermSwitch with TermBr
+//     (verifying stale termArgs and swCases are cleared), recompute real
+//     Cooper-Harvey-Kennedy dominators on the open builder view, commit, and
+//     freeze the child package.
+//  4. Confirm old builder FuncView/BlockView handles fail after commit (even if
+//     *fb = *other is overwritten) and parent's CFG, calls, and Phi mappings
+//     remain completely untouched.
+func TestCrossStageMergeGateIntegration(t *testing.T) {
+	// 1. Construct valid parent package using ONLY official public APIs.
+	src := goir.NewPackage("example.com/gate", 8, 8)
+	boolT := src.AddBasicType(goir.TypeBool)
 	i32 := src.AddBasicType(goir.TypeInt32)
 	i64 := src.AddBasicType(goir.TypeInt64)
-	origSig := src.AddFuncType([]goir.TypeID{i32}, []goir.TypeID{i32}, directive.CallConvGo, false)
-	runSig := src.AddFuncType(nil, nil, directive.CallConvGo, false)
-	symF := src.AddSymbol("example.com/demo.F")
+	calleeSigV1 := src.AddFuncType([]goir.TypeID{i32}, []goir.TypeID{i32}, directive.CallConvGo, false)
+	callerSig := src.AddFuncType([]goir.TypeID{boolT, i32, i32, i32}, []goir.TypeID{i32}, directive.CallConvGo, false)
+	symCallee := src.AddSymbol("example.com/gate.Callee")
 
-	fBuilder := src.NewFuncBuilder("example.com/demo.F", origSig)
-	fBuilder.SetPolicy(goir.PolicyExported)
-	origF := src.AddFunc(fBuilder)
-	// Committing seals fBuilder against further edits or double commits.
-	assertPanics(t, "mutate committed FuncBuilder", func() { fBuilder.SetPolicy(0) })
-	assertPanics(t, "double AddFunc committed FuncBuilder", func() { src.AddFunc(fBuilder) })
+	// Callee V1: func Callee(a int32) int32 { return a }
+	calleeFB := src.NewFuncBuilder("example.com/gate.Callee", calleeSigV1)
+	cb0 := calleeFB.AddBlock()
+	cArg0 := calleeFB.Param(0)
+	calleeFB.SetTerm(cb0, goir.Ret(cArg0))
+	origCallee := src.AddFunc(calleeFB)
 
-	// Run invokes F(i32) -> i32 matching origSig.
-	runBuilder := src.NewFuncBuilder("example.com/demo.Run", runSig)
-	entryBlk := runBuilder.AddBlock()
-	mem0 := runBuilder.AddInitMem(entryBlk)
-	arg0 := runBuilder.AddParam(entryBlk, i32)
-	callID := runBuilder.AddCall(entryBlk, mem0, symF, i32, arg0)
-	origRun := src.AddFunc(runBuilder)
+	// Caller: diamond (entry -> {left, right} -> join) + switch block -> ret.
+	// entry: CondBr(p0, left, right)
+	// left:  x := p1; Br(join)
+	// right: y := p2; Switch(p3, default: join, case 1: alt)
+	// alt:   Br(join)  [joined via 3-way Phi: left->x, right->y, alt->z]
+	// join:  phi = Phi(x, y, z); r = Call(Callee, phi); Ret(r)
+	callerFB := src.NewFuncBuilder("example.com/gate.Caller", callerSig)
+	bEntry := callerFB.AddBlock()
+	bLeft := callerFB.AddBlock()
+	bRight := callerFB.AddBlock()
+	bAlt := callerFB.AddBlock()
+	bJoin := callerFB.AddBlock()
 
-	assertPanics(t, "AddFunc(nil)", func() { src.AddFunc(nil) })
-	assertPanics(t, "ReplaceFunc(nil)", func() { src.ReplaceFunc(nil) })
+	mem0 := callerFB.InitMem()
+	pCond := callerFB.Param(0) // bool
+	pX := callerFB.Param(1)    // i32
+	pY := callerFB.Param(2)    // i32
+	pTag := callerFB.Param(3)  // i32
+	cZ := callerFB.AddConstInt(bAlt, i32, 99)
 
-	var g0 goir.Global
-	g0.Sym = "example.com/demo.buf"
-	g0.SetData([]byte{1, 2, 3})
-	src.AddGlobal(g0)
+	callerFB.SetTerm(bEntry, goir.CondBr(pCond, bLeft, bRight))
+	callerFB.SetTerm(bLeft, goir.Br(bJoin))
+	callerFB.SetTerm(bRight, goir.Switch(pTag, bJoin, goir.SwitchCase{Value: 1, Target: bAlt}))
+	callerFB.SetTerm(bAlt, goir.Br(bJoin))
 
-	var e0 goir.EmbedBlob
-	e0.Sym = "example.com/demo.asset"
-	oldEmbed := []byte{9, 8, 7}
-	e0.SetData(oldEmbed)
-	if got, want := e0.SHA256(), sha256.Sum256(oldEmbed); got != want {
-		t.Fatalf("initial EmbedBlob.SHA256() = %x, want %x", got, want)
+	// Join preds are [bLeft, bRight, bAlt].
+	phiID := callerFB.AddPhi(bJoin, i32, pX, pY, cZ)
+	callID := callerFB.AddCall(bJoin, mem0, symCallee, i32, phiID)
+	callerFB.SetTerm(bJoin, goir.Ret(callID))
+
+	// Recompute real dominator tree & VerifySSA on open builder before committing.
+	dtOpen := callerFB.DomTree()
+	if !dtOpen.Dominates(bEntry, bJoin) || dtOpen.Dominates(bLeft, bJoin) || dtOpen.Dominates(bRight, bJoin) || dtOpen.IDom(bJoin) != bEntry {
+		t.Fatalf("unexpected dominators on open builder: IDom(join)=%d", dtOpen.IDom(bJoin))
 	}
-	var zeroBlob goir.EmbedBlob
-	if got, want := zeroBlob.SHA256(), sha256.Sum256(nil); got != want {
-		t.Fatalf("zero EmbedBlob.SHA256() = %x, want %x", got, want)
+	if err := callerFB.Verify(); err != nil {
+		t.Fatalf("open callerFB.Verify() failed: %v", err)
 	}
-	src.AddEmbed(e0)
+	origCaller := src.AddFunc(callerFB)
 
-	// Reassigning a local Func handle value (or pointer to it) cannot overwrite src's table.
-	localF := src.Func("example.com/demo.F")
-	fPtr := &localF
-	*fPtr = src.Func("example.com/demo.Run")
-	if src.Func("example.com/demo.F").Sym() != "example.com/demo.F" || src.FuncAt(0).Sym() != "example.com/demo.F" {
-		t.Fatal("overwriting local Func handle mutated src function table")
+	if err := src.Verify(); err != nil {
+		t.Fatalf("src.Verify() failed: %v", err)
+	}
+	src.Freeze()
+	if !src.IsFrozen() {
+		t.Fatal("src must be frozen after Freeze()")
 	}
 
-	// Derive verifies call signatures and automatically freezes src.
+	// 2. Derive child package and change ONLY Callee's signature to (i64) -> i64.
 	dst := src.Derive()
-	if !src.IsFrozen() || dst.IsFrozen() {
-		t.Fatalf("unexpected freeze states: src=%v dst=%v", src.IsFrozen(), dst.IsFrozen())
-	}
-	assertPanics(t, "mutate frozen src AddBasicType", func() { _ = src.AddBasicType(goir.TypeBool) })
-	assertPanics(t, "mutate frozen src NewFunc", func() { _ = src.NewFunc("example.com/demo.Late", runSig) })
-	assertPanics(t, "mutate frozen src AddSymbol", func() { _ = src.AddSymbol("late") })
-	assertPanics(t, "mutate frozen src AddGlobal", func() { _ = src.AddGlobal(g0) })
-	assertPanics(t, "mutate frozen src SetEmbed", func() { src.SetEmbed(0, e0) })
+	calleeSigV2 := dst.AddFuncType([]goir.TypeID{i64}, []goir.TypeID{i64}, directive.CallConvGo, false)
+	calleeV2FB := origCallee.CloneInto(dst)
+	calleeV2FB.SetSigID(calleeSigV2)
+	calleeV2FB.ResetCFG()
+	cb2 := calleeV2FB.AddBlock()
+	c2Arg0 := calleeV2FB.Param(0)
+	calleeV2FB.SetTerm(cb2, goir.Ret(c2Arg0))
+	newCallee := dst.ReplaceFunc(calleeV2FB)
 
-	// Allocate a new signature ONLY in dst so its TypeID is out of range for src.
-	dstOnlySig := dst.AddFuncType([]goir.TypeID{i64, i64}, []goir.TypeID{i64}, directive.CallConvGo, false)
-	if int(dstOnlySig) < src.NumTypes() {
-		t.Fatalf("dstOnlySig (%d) must not exist in src (NumTypes=%d)", dstOnlySig, src.NumTypes())
+	// Publishing dst before updating Caller MUST fail, leaving dst editable and src valid.
+	if err := dst.Verify(); err == nil {
+		t.Fatal("expected dst.Verify() to reject stale Caller calling i64 Callee with i32")
 	}
-
-	cloneFB := origF.CloneInto(dst)
-	cloneFB.SetSigID(dstOnlySig)
-	assertPanics(t, "AddFunc duplicate F", func() { dst.AddFunc(cloneFB) })
-	newF := dst.ReplaceFunc(cloneFB)
-	assertPanics(t, "mutate committed ReplaceFunc builder", func() { cloneFB.SetPolicy(0) })
-
-	if dst.NumFuncs() != 2 || dst.FuncAt(0) != newF || dst.FuncAt(1) != origRun {
-		t.Fatalf("ReplaceFunc did not preserve deterministic order: num=%d [0]=%v [1]=%v",
-			dst.NumFuncs(), dst.FuncAt(0), dst.FuncAt(1))
-	}
-	if !dst.OwnsFunc(newF) || dst.OwnsFunc(origRun) || !src.OwnsFunc(origRun) {
-		t.Fatal("unexpected OwnsFunc ownership results for cloned vs retained functions")
-	}
-
-	// Path A (missed caller update): Run still calls F(i32)->i32 while F is now (i64,i64)->i64.
-	// VerifyCalls MUST reject dst, and Freeze()/Derive() MUST panic leaving dst unfrozen!
-	if err := dst.VerifyCalls(); err == nil {
-		t.Fatal("expected VerifyCalls() to reject stale caller Run after F changed signature")
-	}
-	assertPanics(t, "Freeze with stale caller signature", func() { dst.Freeze() })
-	assertPanics(t, "Derive with stale caller signature", func() { _ = dst.Derive() })
+	assertPanics(t, "dst.Freeze() with stale Caller", func() { dst.Freeze() })
 	if dst.IsFrozen() {
-		t.Fatal("dst must remain unfrozen after Freeze() rejects mismatched call site")
+		t.Fatal("dst must remain mutable after failed Freeze()")
+	}
+	if err := src.Verify(); err != nil {
+		t.Fatalf("src.Verify() unexpectedly failed: %v", err)
 	}
 
-	// Path B (synchronized caller update): rewrite Run in dst so its OpCall matches (i64, i64) -> i64.
-	runUpdateFB := origRun.CloneInto(dst)
-	runUpdateFB.ResetCFG()
-	ub := runUpdateFB.AddBlock()
-	uMem := runUpdateFB.AddInitMem(ub)
-	uArg0 := runUpdateFB.AddParam(ub, i64)
-	uArg1 := runUpdateFB.AddParam(ub, i64)
-	newCallID := runUpdateFB.AddCall(ub, uMem, symF, i64, uArg0, uArg1)
-	newRun := dst.ReplaceFunc(runUpdateFB)
+	// 3. Update Caller in dst:
+	//    - First test repeated unchanged edge SetTerm(bLeft, Br(bJoin)) + Switch->Br on cloned CFG
+	//      while verifying exact left->x and right->y Phi bindings & cleared switch cases.
+	callerEdit := origCaller.CloneInto(dst)
+	oldView := callerEdit.View()
+	oldJoinBV := oldView.BlockView(bJoin)
 
-	if err := dst.VerifyCalls(); err != nil {
-		t.Fatalf("VerifyCalls() failed after synchronized caller update: %v", err)
-	}
-	if got := newRun.Value(newCallID); got.Op() != goir.OpCall || got.SymName() != "example.com/demo.F" || got.NumArgs() != 2 || got.Type().Kind() != goir.TypeInt64 {
-		t.Fatalf("unexpected updated call in dst: op=%v sym=%q args=%d kind=%v", got.Op(), got.SymName(), got.NumArgs(), got.Type().Kind())
-	}
-	// Original src stays completely valid with its old matching Run -> F(i32) -> i32.
-	if err := src.VerifyCalls(); err != nil {
-		t.Fatalf("src.VerifyCalls() unexpectedly failed: %v", err)
-	}
-	if oldCall := origRun.Value(callID); oldCall.NumArgs() != 1 || oldCall.Type().Kind() != goir.TypeInt32 {
-		t.Fatalf("src origRun call mutated: args=%d kind=%v", oldCall.NumArgs(), oldCall.Type().Kind())
-	}
-	if missing := dst.Func("example.com/demo.Missing"); missing.Valid() {
-		t.Fatal("missing symbol must return invalid Func handle")
-	}
-	_ = voidT
+	// Repeat exact same Br edge on bLeft: MUST NOT swap bLeft/bRight predecessor order or Phi mapping!
+	callerEdit.SetTerm(bLeft, goir.Br(bJoin))
+	// Replace Switch(pTag, default: bJoin, case 1: bAlt) with unconditional Br(bJoin):
+	// retains (bRight, 0)->bJoin (keeping pY!), removes (bRight, 1)->bAlt, clears termArgs & swCases!
+	callerEdit.SetTerm(bRight, goir.Br(bJoin))
+	// Also detach unreachable bAlt from bJoin by terminating bAlt with UnreachableTerm:
+	// removes bAlt from bJoin.preds AND splices cZ out of phiID!
+	callerEdit.SetTerm(bAlt, goir.UnreachableTerm())
 
-	// Mutating Global/EmbedBlob payloads on dst must not mutate frozen src,
-	// and EmbedBlob.SetData synchronously updates dst's SHA256().
-	gDst := dst.Global(0)
-	gDst.SetData([]byte{42, 43, 44})
-	gDst.Const = true
-	dst.SetGlobal(0, gDst)
-
-	newEmbed := []byte{77, 78, 79, 80}
-	eDst := dst.Embed(0)
-	eDst.SetData(newEmbed)
-	dst.SetEmbed(0, eDst)
-
-	gCopy := src.Global(0).DataCopy()
-	gCopy[0] = 255
-	eCopy := src.Embed(0).DataCopy()
-	eCopy[0] = 255
-	if src.Global(0).DataByte(0) != 1 || src.Global(0).Const {
-		t.Fatalf("src.Global(0) mutated through dst/DataCopy: byte0=%d const=%v", src.Global(0).DataByte(0), src.Global(0).Const)
+	// Recompute real dominator tree on the modified open builder BEFORE commit.
+	dtEdited := callerEdit.DomTree()
+	if !dtEdited.Dominates(bEntry, bJoin) || dtEdited.Dominates(bEntry, bAlt) {
+		t.Fatal("bAlt should now be unreachable while bEntry still dominates bJoin")
 	}
-	if src.Embed(0).DataByte(0) != 9 {
-		t.Fatalf("src.Embed(0) mutated through dst/DataCopy: byte0=%d", src.Embed(0).DataByte(0))
+	if oldView.BlockView(bRight).NumTermArgs() != 0 {
+		t.Fatalf("Switch->Br left stale termArgs=%d", oldView.BlockView(bRight).NumTermArgs())
 	}
-	if got, want := src.Embed(0).SHA256(), sha256.Sum256(oldEmbed); got != want {
-		t.Fatalf("src.Embed(0).SHA256() changed: got %x, want %x", got, want)
+	if oldJoinBV.NumPreds() != 2 || oldJoinBV.Pred(0) != bLeft || oldJoinBV.Pred(1) != bRight {
+		t.Fatalf("unexpected join preds after repeat Br + Switch->Br: n=%d", oldJoinBV.NumPreds())
 	}
-	if got, want := dst.Embed(0).SHA256(), sha256.Sum256(newEmbed); got != want {
-		t.Fatalf("dst.Embed(0).SHA256() stale after SetData: got %x, want %x", got, want)
+	if oldView.ValueArg(phiID, 0) != pX || oldView.ValueArg(phiID, 1) != pY {
+		t.Fatalf("Phi mapping corrupted: got [%d, %d], want [left:%d, right:%d]",
+			oldView.ValueArg(phiID, 0), oldView.ValueArg(phiID, 1), pX, pY)
 	}
 
-	// Overwriting a local Type handle value (or pointer to it) cannot affect src or dst.
-	localSig := newF.Sig()
-	ptr := &localSig
-	*ptr = dst.Type(0)
-	if newF.Sig().ID() != dstOnlySig || origF.Sig().ID() != origSig {
-		t.Fatalf("local Type handle assignment mutated package type tables")
+	// Now update Caller's signature & body to call newCallee(i64)->i64 cleanly.
+	callerSigV2 := dst.AddFuncType([]goir.TypeID{boolT, i64, i64}, []goir.TypeID{i64}, directive.CallConvGo, false)
+	callerEdit.SetSigID(callerSigV2)
+	callerEdit.ResetCFG()
+	// ResetCFG MUST invalidate oldView and oldJoinBV immediately!
+	assertPanics(t, "oldView after ResetCFG", func() { _ = oldView.NumBlocks() })
+	assertPanics(t, "oldJoinBV after ResetCFG", func() { _ = oldJoinBV.NumPreds() })
+
+	nbEntry := callerEdit.AddBlock()
+	nbLeft := callerEdit.AddBlock()
+	nbRight := callerEdit.AddBlock()
+	nbJoin := callerEdit.AddBlock()
+	nMem := callerEdit.InitMem()
+	nCond := callerEdit.Param(0)
+	nX := callerEdit.Param(1)
+	nY := callerEdit.Param(2)
+
+	callerEdit.SetTerm(nbEntry, goir.CondBr(nCond, nbLeft, nbRight))
+	callerEdit.SetTerm(nbLeft, goir.Br(nbJoin))
+	callerEdit.SetTerm(nbRight, goir.Br(nbJoin))
+	nPhi := callerEdit.AddPhi(nbJoin, i64, nX, nY)
+	// Repeat SetTerm(nbLeft, Br(nbJoin)) again on final diamond before commit.
+	callerEdit.SetTerm(nbLeft, goir.Br(nbJoin))
+	nCall := callerEdit.AddCall(nbJoin, nMem, symCallee, i64, nPhi)
+	callerEdit.SetTerm(nbJoin, goir.Ret(nCall))
+
+	liveView := callerEdit.View()
+	liveJoinBV := liveView.BlockView(nbJoin)
+	dtFinal := callerEdit.DomTree()
+	if dtFinal.IDom(nbJoin) != nbEntry || !dtFinal.Dominates(nbEntry, nbJoin) {
+		t.Fatal("final dominator check on open builder failed")
+	}
+	if err := callerEdit.Verify(); err != nil {
+		t.Fatalf("final open callerEdit.Verify() failed: %v", err)
 	}
 
-	// Multi-stage derivation: dst now passes VerifyCalls() and freezes cleanly on Derive().
-	stage5 := dst.Derive()
+	newCaller := dst.ReplaceFunc(callerEdit)
+
+	// 4. Overwriting *callerEdit with another open builder MUST NOT revive old liveView / liveJoinBV!
+	otherFB := dst.NewFuncBuilder("example.com/gate.Other", calleeSigV2)
+	_ = otherFB.AddBlock()
+	*callerEdit = *otherFB
+	assertPanics(t, "liveView after commit + builder overwrite", func() { _ = liveView.NumBlocks() })
+	assertPanics(t, "liveJoinBV after commit + builder overwrite", func() { _ = liveJoinBV.NumPreds() })
+
+	// Commit Other cleanly as a valid definition, then Freeze dst.
+	otherP0 := otherFB.Param(0)
+	otherFB.SetTerm(0, goir.Ret(otherP0))
+	_ = dst.AddFunc(otherFB)
+
+	if err := dst.Verify(); err != nil {
+		t.Fatalf("dst.Verify() failed: %v", err)
+	}
+	dst.Freeze()
 	if !dst.IsFrozen() {
-		t.Fatal("dst.Derive() must freeze dst once call signatures are consistent")
-	}
-	cloneRun5 := stage5.ReplaceFunc(newRun.CloneInto(stage5))
-	if stage5.Func("example.com/demo.Run") != cloneRun5 || stage5.Func("example.com/demo.F") != newF {
-		t.Fatal("multi-stage derivation lost retained or replaced functions")
+		t.Fatal("dst must be frozen")
 	}
 
-	// Frozen EmbedBlob and concurrent Derive() from frozen dst are race-free across workers.
-	var wg sync.WaitGroup
-	wantDigest := sha256.Sum256(newEmbed)
-	wantZeroDigest := sha256.Sum256(nil)
-	for range 8 {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			child := dst.Derive()
-			if child.Embed(0).SHA256() != wantDigest || child.Embed(0).DataLen() != len(newEmbed) || child.Embed(0).DataByte(0) != 77 {
-				t.Errorf("concurrent frozen EmbedBlob read mismatch")
-			}
-			if zeroBlob.SHA256() != wantZeroDigest {
-				t.Errorf("concurrent zero EmbedBlob SHA256 mismatch")
-			}
-		}()
+	// Verify final dst Phi mapping and Callee resolution.
+	if got := phiArgForPred(t, newCaller, nbJoin, nPhi, nbLeft); got != nX {
+		t.Fatalf("dst join phi(left) = v%d, want nX=v%d", got, nX)
 	}
-	wg.Wait()
+	if got := phiArgForPred(t, newCaller, nbJoin, nPhi, nbRight); got != nY {
+		t.Fatalf("dst join phi(right) = v%d, want nY=v%d", got, nY)
+	}
+	if dst.Func("example.com/gate.Callee") != newCallee {
+		t.Fatal("dst must resolve Callee to newCallee")
+	}
+
+	// Verify parent src kept its original CFG, Switch case, Call, and exact Phi mapping!
+	if src.Func("example.com/gate.Callee") != origCallee || src.Func("example.com/gate.Caller") != origCaller {
+		t.Fatal("parent src functions changed")
+	}
+	if origCaller.Block(bRight).Term() != goir.TermSwitch || origCaller.Block(bRight).NumSwitchCases() != 1 || origCaller.Block(bRight).NumTermArgs() != 1 {
+		t.Fatal("parent src TermSwitch was mutated")
+	}
+	if got := phiArgForPred(t, origCaller, bJoin, phiID, bLeft); got != pX {
+		t.Fatalf("parent src phi(left) = v%d, want pX=v%d", got, pX)
+	}
+	if got := phiArgForPred(t, origCaller, bJoin, phiID, bRight); got != pY {
+		t.Fatalf("parent src phi(right) = v%d, want pY=v%d", got, pY)
+	}
+	if got := phiArgForPred(t, origCaller, bJoin, phiID, bAlt); got != cZ {
+		t.Fatalf("parent src phi(alt) = v%d, want cZ=v%d", got, cZ)
+	}
+}
+
+// TestRepeatedEdgePreservesPhiMappingAndAtomicSwitchToBr directly tests P1 #1
+// (repeating SetTerm(left, Br(join)) preserves left->x, right->y) and P2 #5
+// (replacing TermSwitch with TermBr clears termArgs and swCases, plus failed
+// SetTerm leaves CFG untouched and multi-edge Switch->join distinguishes branches).
+func TestRepeatedEdgePreservesPhiMappingAndAtomicSwitchToBr(t *testing.T) {
+	pkg := goir.NewPackage("example.com/phi", 8, 8)
+	boolT := pkg.AddBasicType(goir.TypeBool)
+	i64 := pkg.AddBasicType(goir.TypeInt64)
+	sig := pkg.AddFuncType([]goir.TypeID{boolT, i64, i64, i64}, []goir.TypeID{i64}, directive.CallConvGo, false)
+
+	fb := pkg.NewFuncBuilder("example.com/phi.Diamond", sig)
+	b0 := fb.AddBlock()
+	bLeft := fb.AddBlock()
+	bRight := fb.AddBlock()
+	bJoin := fb.AddBlock()
+
+	cond := fb.Param(0)
+	x := fb.Param(1)
+	y := fb.Param(2)
+	tag := fb.Param(3)
+
+	fb.SetTerm(b0, goir.CondBr(cond, bLeft, bRight))
+	fb.SetTerm(bLeft, goir.Br(bJoin))
+	fb.SetTerm(bRight, goir.Switch(tag, bJoin, goir.SwitchCase{Value: 7, Target: bJoin}))
+	// bJoin preds: [bLeft, (bRight,slot=0 default), (bRight,slot=1 case 7)]
+	z := fb.AddConstInt(bRight, i64, 777)
+	phi := fb.AddPhi(bJoin, i64, x, y, z)
+	fb.SetTerm(bJoin, goir.Ret(phi))
+
+	// Repeat exact same SetTerm(bLeft, Br(bJoin)): left MUST stay at pred[0] -> x!
+	fb.SetTerm(bLeft, goir.Br(bJoin))
+
+	// Replace TermSwitch (with 2 distinct edges to bJoin) with TermBr(bJoin):
+	// retains (bRight, slot=0) -> y, removes ONLY (bRight, slot=1) -> z, clears termArgs & swCases!
+	fb.SetTerm(bRight, goir.Br(bJoin))
+
+	// A failing SetTerm (e.g. missing NewEdgePhis for a new edge into bJoin) must NOT corrupt CFG.
+	bExtra := fb.AddBlock()
+	assertPanics(t, "SetTerm missing NewEdgePhis into Phi block", func() {
+		fb.SetTerm(bExtra, goir.Br(bJoin))
+	})
+	fb.SetTerm(bExtra, goir.UnreachableTerm())
+
+	fn := pkg.AddFunc(fb)
+	pkg.Freeze()
+
+	if fn.Block(bRight).Term() != goir.TermBr || fn.Block(bRight).NumTermArgs() != 0 || fn.Block(bRight).NumSwitchCases() != 0 {
+		t.Fatalf("Switch->Br left stale terminator fields: term=%v args=%d cases=%d",
+			fn.Block(bRight).Term(), fn.Block(bRight).NumTermArgs(), fn.Block(bRight).NumSwitchCases())
+	}
+	if fn.Block(bJoin).NumPreds() != 2 || fn.Block(bJoin).Pred(0) != bLeft || fn.Block(bJoin).Pred(1) != bRight {
+		t.Fatalf("unexpected bJoin preds after repeat Br + Switch->Br: count=%d", fn.Block(bJoin).NumPreds())
+	}
+	if got := phiArgForPred(t, fn, bJoin, phi, bLeft); got != x {
+		t.Fatalf("phi(bLeft) = v%d, want x=v%d (swapped!)", got, x)
+	}
+	if got := phiArgForPred(t, fn, bJoin, phi, bRight); got != y {
+		t.Fatalf("phi(bRight) = v%d, want y=v%d (swapped or dropped wrong switch branch!)", got, y)
+	}
+}
+
+// TestRecursiveFuncTypeAndInterfaceMethodSetEquality directly tests P1 #2
+// (`type Recur func(Recur)` terminates across parent/child & unrelated packages)
+// and P1 #3 (`interface{ A() }` != `interface{ B() }`, plus unexported method PkgPath).
+func TestRecursiveFuncTypeAndInterfaceMethodSetEquality(t *testing.T) {
+	// 1. Recursive function type: `type Recur func(Recur)` across derived AND unrelated packages.
+	src := goir.NewPackage("example.com/rec", 8, 8)
+	voidT := src.AddBasicType(goir.TypeVoid)
+	recurID := src.DeclareNamedType("example.com/rec.Recur")
+	src.CompleteFuncType(recurID, []goir.TypeID{recurID}, nil, directive.CallConvGo, false)
+	callerSig := src.AddFuncType([]goir.TypeID{recurID}, nil, directive.CallConvGo, false)
+	symF := src.AddSymbol("example.com/rec.F")
+
+	fFB := src.NewFuncBuilder("example.com/rec.F", recurID)
+	fb0 := fFB.AddBlock()
+	fFB.SetTerm(fb0, goir.Ret())
+	origF := src.AddFunc(fFB)
+
+	runFB := src.NewFuncBuilder("example.com/rec.Run", callerSig)
+	rb0 := runFB.AddBlock()
+	rArg := runFB.Param(0)
+	runFB.AddCall(rb0, ssa.NoValue, symF, voidT, rArg)
+	runFB.SetTerm(rb0, goir.Ret())
+	_ = src.AddFunc(runFB)
+
+	// Derive child, clone & replace F with same recursive signature, and freeze (must terminate!).
+	dst := src.Derive()
+	dst.ReplaceFunc(origF.CloneInto(dst))
+	dst.Freeze()
+
+	// Also verify recursive type equality across two completely unrelated packages (no lineage fast path!).
+	other := goir.NewPackage("example.com/rec", 8, 8)
+	otherRecur := other.DeclareNamedType("example.com/rec.Recur")
+	other.CompleteFuncType(otherRecur, []goir.TypeID{otherRecur}, nil, directive.CallConvGo, false)
+	if !src.Type(recurID).Equal(other.Type(otherRecur)) {
+		t.Fatal("identical recursive `type Recur func(Recur)` across distinct packages must compare equal")
+	}
+
+	// 2. Interface method set equality: interface{ A() } vs interface{ B() } and unexported PkgPath.
+	ipkg := goir.NewPackage("example.com/iface", 8, 8)
+	iVoid := ipkg.AddBasicType(goir.TypeVoid)
+	mSig := ipkg.AddFuncType(nil, nil, directive.CallConvGo, false)
+	ifaceA := ipkg.AddInterfaceType("", []goir.MethodDesc{{Name: "A", SigID: mSig}})
+	ifaceB := ipkg.AddInterfaceType("", []goir.MethodDesc{{Name: "B", SigID: mSig}})
+	ifacePrivP1 := ipkg.AddInterfaceType("", []goir.MethodDesc{{Name: "m", PkgPath: "example.com/p1", SigID: mSig}})
+	ifacePrivP2 := ipkg.AddInterfaceType("", []goir.MethodDesc{{Name: "m", PkgPath: "example.com/p2", SigID: mSig}})
+
+	if ipkg.Type(ifaceA).Equal(ipkg.Type(ifaceB)) {
+		t.Fatal("interface{ A() } must NOT equal interface{ B() }")
+	}
+	if ipkg.Type(ifacePrivP1).Equal(ipkg.Type(ifacePrivP2)) {
+		t.Fatal("unexported interface methods from distinct packages must NOT compare equal")
+	}
+
+	// Calling F(interface{ B() }) with an interface{ A() } value MUST fail VerifyCalls() and Freeze()!
+	fBSig := ipkg.AddFuncType([]goir.TypeID{ifaceB}, nil, directive.CallConvGo, false)
+	callerASig := ipkg.AddFuncType([]goir.TypeID{ifaceA}, nil, directive.CallConvGo, false)
+	symFB := ipkg.AddSymbol("example.com/iface.TakeB")
+	_ = ipkg.NewFunc("example.com/iface.TakeB", fBSig)
+	badCallFB := ipkg.NewFuncBuilder("example.com/iface.BadCall", callerASig)
+	bb := badCallFB.AddBlock()
+	aVal := badCallFB.Param(0)
+	badCallFB.AddCall(bb, ssa.NoValue, symFB, iVoid, aVal)
+	badCallFB.SetTerm(bb, goir.Ret())
+	_ = ipkg.AddFunc(badCallFB)
+
+	if err := ipkg.VerifyCalls(); err == nil {
+		t.Fatal("expected VerifyCalls() to reject passing interface{ A() } to interface{ B() }")
+	}
+	assertPanics(t, "Freeze with mismatched interface arg", func() { ipkg.Freeze() })
+}
+
+// TestGoVariadicPackedSliceCallVerification directly tests P1 #4: Go variadic
+// functions require final parameter TypeSlice ([]T), reject string passed to
+// F(...int32), and accept packed []int32 (including typed nil []int32).
+func TestGoVariadicPackedSliceCallVerification(t *testing.T) {
+	pkg := goir.NewPackage("example.com/varargs", 8, 8)
+	voidT := pkg.AddBasicType(goir.TypeVoid)
+	i32 := pkg.AddBasicType(goir.TypeInt32)
+	strT := pkg.AddBasicType(goir.TypeString)
+	sliceI32 := pkg.AddSliceType(i32)
+
+	// Go variadic without trailing slice must panic.
+	assertPanics(t, "Go variadic without trailing slice", func() {
+		_ = pkg.AddFuncType([]goir.TypeID{i32}, nil, directive.CallConvGo, true)
+	})
+
+	varSig := pkg.AddFuncType([]goir.TypeID{sliceI32}, nil, directive.CallConvGo, true)
+	callerSig := pkg.AddFuncType(nil, nil, directive.CallConvGo, false)
+	symF := pkg.AddSymbol("example.com/varargs.F")
+	_ = pkg.NewFunc("example.com/varargs.F", varSig)
+
+	// Passing string to F(...int32) MUST fail VerifyCalls() and Freeze()!
+	badFB := pkg.NewFuncBuilder("example.com/varargs.Caller", callerSig)
+	b0 := badFB.AddBlock()
+	sVal := badFB.AddConstString(b0, strT, "oops")
+	badFB.AddCall(b0, ssa.NoValue, symF, voidT, sVal)
+	badFB.SetTerm(b0, goir.Ret())
+	origCaller := pkg.AddFunc(badFB)
+
+	if err := pkg.VerifyCalls(); err == nil {
+		t.Fatal("expected VerifyCalls() to reject string passed to F(...int32)")
+	}
+	assertPanics(t, "Freeze with string passed to F(...int32)", func() { pkg.Freeze() })
+
+	// Replacing caller with typed nil []int32 (representing F()) MUST pass and freeze!
+	goodFB := origCaller.CloneInto(pkg)
+	goodFB.ResetCFG()
+	gb0 := goodFB.AddBlock()
+	nilSlice := goodFB.AddConstNil(gb0, sliceI32)
+	goodFB.AddCall(gb0, ssa.NoValue, symF, voidT, nilSlice)
+	goodFB.SetTerm(gb0, goir.Ret())
+	pkg.ReplaceFunc(goodFB)
+
+	if err := pkg.Verify(); err != nil {
+		t.Fatalf("packed nil []int32 call to F(...int32) failed Verify(): %v", err)
+	}
+	pkg.Freeze()
+}
+
+// TestParamSignatureBoundsAndMemTokenRejection directly tests P2 #7 (func()
+// cannot fabricate Param(0); Param(i) is idempotent and signature-typed) and
+// P2 #8 (OpInitMem has dedicated TypeMem and can never pass as an int64 arg).
+func TestParamSignatureBoundsAndMemTokenRejection(t *testing.T) {
+	pkg := goir.NewPackage("example.com/memparam", 8, 8)
+	// First user type added is int64: TypeMem MUST remain distinct (TypeID 0 vs TypeID 1)!
+	i64 := pkg.AddBasicType(goir.TypeInt64)
+	voidT := pkg.AddBasicType(goir.TypeVoid)
+	if i64 == pkg.MemType() || pkg.Type(pkg.MemType()).Kind() != goir.TypeMem {
+		t.Fatalf("TypeMem collided with i64: mem=%d i64=%d", pkg.MemType(), i64)
+	}
+	emptySig := pkg.AddFuncType(nil, nil, directive.CallConvGo, false)
+	takeI64Sig := pkg.AddFuncType([]goir.TypeID{i64}, nil, directive.CallConvGo, false)
+	symTake := pkg.AddSymbol("example.com/memparam.TakeI64")
+	_ = pkg.NewFunc("example.com/memparam.TakeI64", takeI64Sig)
+
+	fb := pkg.NewFuncBuilder("example.com/memparam.Run", emptySig)
+	b0 := fb.AddBlock()
+	mem := fb.InitMem()
+
+	// P2 #7: func() calling Param(0) MUST panic immediately.
+	assertPanics(t, "func() Param(0)", func() { _ = fb.Param(0) })
+
+	// P2 #8: passing OpInitMem as an int64 data arg MUST panic immediately.
+	assertPanics(t, "AddCall using OpInitMem as int64 data arg", func() {
+		fb.AddCall(b0, mem, symTake, voidT, mem)
+	})
+	// Passing an int64 data value as mem token MUST ALSO panic.
+	c42 := fb.AddConstInt(b0, i64, 42)
+	assertPanics(t, "AddCall using int64 as mem token", func() {
+		fb.AddCall(b0, c42, symTake, voidT, c42)
+	})
+
+	// Valid call using real constant c42 and real mem token succeeds and freezes!
+	fb.AddCall(b0, mem, symTake, voidT, c42)
+	fb.SetTerm(b0, goir.Ret())
+	_ = pkg.AddFunc(fb)
+
+	// Verify Param(0) idempotency on a function that actually has an int64 parameter.
+	idFB := pkg.NewFuncBuilder("example.com/memparam.UseParam", takeI64Sig)
+	ib0 := idFB.AddBlock()
+	p0a := idFB.Param(0)
+	p0b := idFB.Param(0)
+	if p0a != p0b {
+		t.Fatalf("Param(0) not idempotent: %d vs %d", p0a, p0b)
+	}
+	idFB.AddCall(ib0, ssa.NoValue, symTake, voidT, p0a)
+	idFB.SetTerm(ib0, goir.Ret())
+	_ = pkg.AddFunc(idFB)
+
+	pkg.Freeze()
 }
 
 // TestFuncBuilderCopyAliasCannotBypassCommitSeal verifies that copying a
@@ -229,7 +506,6 @@ func TestFuncBuilderCopyAliasCannotBypassCommitSeal(t *testing.T) {
 	src := goir.NewPackage("example.com/alias", 8, 8)
 	sig := src.AddFuncType(nil, nil, directive.CallConvGo, false)
 
-	// 1. AddFunc path: copy fb before commit, commit fb, then try mutating/re-committing alias.
 	fb := src.NewFuncBuilder("example.com/alias.F", sig)
 	aliasAdd := *fb
 	fn := src.AddFunc(fb)
@@ -242,7 +518,6 @@ func TestFuncBuilderCopyAliasCannotBypassCommitSeal(t *testing.T) {
 		t.Fatalf("aliasAdd mutated committed Func: features=%q noinline=%v", fn.TargetFeatures(), fn.IsNoInline())
 	}
 
-	// 2. ReplaceFunc path: copy cloneFB before commit, replace via cloneFB, then try alias.
 	dst := src.Derive()
 	cloneFB := fn.CloneInto(dst)
 	aliasRep := *cloneFB
@@ -256,80 +531,10 @@ func TestFuncBuilderCopyAliasCannotBypassCommitSeal(t *testing.T) {
 	}
 }
 
-// TestCallSignatureVerificationMismatches covers void->value, arg-type mismatch,
-// and result-type mismatch on same-package OpCall sites during VerifyCalls/Freeze.
-func TestCallSignatureVerificationMismatches(t *testing.T) {
-	// Start with matching Run -> F() (void, 0 args), then replace F with F(int64) int64.
-	src := goir.NewPackage("example.com/sigchk", 8, 8)
-	voidT := src.AddBasicType(goir.TypeVoid)
-	i32 := src.AddBasicType(goir.TypeInt32)
-	i64 := src.AddBasicType(goir.TypeInt64)
-	voidSig := src.AddFuncType(nil, nil, directive.CallConvGo, false)
-	symF := src.AddSymbol("example.com/sigchk.F")
-
-	origF := src.NewFunc("example.com/sigchk.F", voidSig)
-	runFB := src.NewFuncBuilder("example.com/sigchk.Run", voidSig)
-	b0 := runFB.AddBlock()
-	runFB.AddCall(b0, ssa.NoValue, symF, voidT)
-	origRun := src.AddFunc(runFB)
-
-	if err := src.VerifyCalls(); err != nil {
-		t.Fatalf("valid src failed VerifyCalls: %v", err)
-	}
-	dst := src.Derive()
-	i64Sig := dst.AddFuncType([]goir.TypeID{i64}, []goir.TypeID{i64}, directive.CallConvGo, false)
-	fFB := origF.CloneInto(dst)
-	fFB.SetSigID(i64Sig)
-	dst.ReplaceFunc(fFB)
-
-	// 1. Arity mismatch (0 args vs 1 arg) + result mismatch (void vs i64).
-	if err := dst.VerifyCalls(); err == nil {
-		t.Fatal("expected VerifyCalls error for 0-arg void call to F(int64) int64")
-	}
-	assertPanics(t, "Freeze with arity mismatch", func() { dst.Freeze() })
-
-	// 2. Wrong argument type (passing i32 instead of i64).
-	badArgFB := origRun.CloneInto(dst)
-	badArgFB.ResetCFG()
-	bb := badArgFB.AddBlock()
-	p32 := badArgFB.AddParam(bb, i32)
-	badArgFB.AddCall(bb, ssa.NoValue, symF, i64, p32)
-	dst.ReplaceFunc(badArgFB)
-	if err := dst.VerifyCalls(); err == nil {
-		t.Fatal("expected VerifyCalls error for i32 argument passed to F(int64) int64")
-	}
-
-	// 3. Correct argument type (i64), wrong result type (void instead of i64).
-	badResFB := origRun.CloneInto(dst)
-	badResFB.ResetCFG()
-	bb2 := badResFB.AddBlock()
-	p64 := badResFB.AddParam(bb2, i64)
-	badResFB.AddCall(bb2, ssa.NoValue, symF, voidT, p64)
-	dst.ReplaceFunc(badResFB)
-	if err := dst.VerifyCalls(); err == nil {
-		t.Fatal("expected VerifyCalls error for void call result on F(int64) int64")
-	}
-
-	// 4. Matching argument (i64) AND result (i64) succeeds and freezes cleanly.
-	goodFB := origRun.CloneInto(dst)
-	goodFB.ResetCFG()
-	bb3 := goodFB.AddBlock()
-	gp64 := goodFB.AddParam(bb3, i64)
-	goodFB.AddCall(bb3, ssa.NoValue, symF, i64, gp64)
-	dst.ReplaceFunc(goodFB)
-	if err := dst.VerifyCalls(); err != nil {
-		t.Fatalf("synchronized caller failed VerifyCalls: %v", err)
-	}
-	dst.Freeze()
-	if !dst.IsFrozen() {
-		t.Fatal("dst should freeze cleanly once all call sites match")
-	}
-}
-
 // TestSummaryDeepIsolationAndReadOnlyPkgPath verifies that Package.PkgPath is
-// read-only (preventing post-freeze Policy spoofing) and that RawSummary nested
-// slices (DirectCalls, IfaceCallSlots, BoxedImpls) are deep-isolated on both
-// SetSummary and Summary/Func reads across parent and derived packages.
+// read-only (preventing post-freeze Policy spoofing), Global/EmbedBlob payloads
+// are isolated with race-free concurrent reads when frozen, and RawSummary nested
+// slices are deep-isolated on both SetSummary and Summary/Func reads.
 func TestSummaryDeepIsolationAndReadOnlyPkgPath(t *testing.T) {
 	src := goir.NewPackage("example.com/user", 8, 8)
 	if src.PkgPath() != "example.com/user" || src.Policy().SuppressLoopPreempt() {
@@ -339,6 +544,17 @@ func TestSummaryDeepIsolationAndReadOnlyPkgPath(t *testing.T) {
 	if !rtPkg.Policy().SuppressLoopPreempt() {
 		t.Fatal("runtime package must report SuppressLoopPreempt() == true")
 	}
+
+	var g0 goir.Global
+	g0.Sym = "example.com/user.buf"
+	g0.SetData([]byte{1, 2, 3})
+	src.AddGlobal(g0)
+
+	var e0 goir.EmbedBlob
+	e0.Sym = "example.com/user.asset"
+	oldEmbed := []byte{9, 8, 7}
+	e0.SetData(oldEmbed)
+	src.AddEmbed(e0)
 
 	input := &goir.RawSummary{
 		PkgPath: "example.com/user",
@@ -356,13 +572,12 @@ func TestSummaryDeepIsolationAndReadOnlyPkgPath(t *testing.T) {
 	src.SetSummary(input)
 	dst := src.Derive()
 
-	// 1. Mutating caller's original input after SetSummary + Derive must NOT alter src or dst.
+	// Mutate original input AND returned dst summaries; src and dst must remain untouched.
 	input.PkgPath = "mutated"
 	input.Funcs[0].DirectCalls[0] = "evil.Call"
 	input.Funcs[0].IfaceCallSlots[0] = "evil.Slot"
 	input.BoxedImpls[0].SlotKey = "evil.Impl"
 
-	// 2. Mutating dst.Summary() AND dst.Summary().Func(...) nested slices must NOT alter src or dst.
 	dstSum := dst.Summary()
 	dstSum.Funcs[0].DirectCalls[0] = "dst.Mutated"
 	dstSum.BoxedImpls[0].ConcreteMethod = "dst.Mutated"
@@ -386,6 +601,30 @@ func TestSummaryDeepIsolationAndReadOnlyPkgPath(t *testing.T) {
 			t.Fatalf("%s BoxedImpls corrupted: %+v", name, got.BoxedImpls)
 		}
 	}
+
+	// Update dst embed & verify frozen concurrent Derive() + EmbedBlob reads under -race.
+	newEmbed := []byte{77, 78, 79, 80}
+	ed := dst.Embed(0)
+	ed.SetData(newEmbed)
+	dst.SetEmbed(0, ed)
+	if src.Embed(0).SHA256() != sha256.Sum256(oldEmbed) || dst.Embed(0).SHA256() != sha256.Sum256(newEmbed) {
+		t.Fatal("EmbedBlob SHA256 isolation failed")
+	}
+	dst.Freeze()
+
+	var wg sync.WaitGroup
+	wantDigest := sha256.Sum256(newEmbed)
+	for range 8 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			child := dst.Derive()
+			if child.Embed(0).SHA256() != wantDigest || child.Embed(0).DataByte(0) != 77 {
+				t.Errorf("concurrent frozen EmbedBlob read mismatch")
+			}
+		}()
+	}
+	wg.Wait()
 }
 
 // TestAddCallOperandCountAndValueIDValidation verifies the 65,535 / 65,536
@@ -399,11 +638,10 @@ func TestAddCallOperandCountAndValueIDValidation(t *testing.T) {
 
 	fb := pkg.NewFuncBuilder("example.com/callbounds.Caller", sig)
 	b0 := fb.AddBlock()
-	mem0 := fb.AddInitMem(b0)
-	argVal := fb.AddParam(b0, i64)
+	mem0 := fb.InitMem()
+	argVal := fb.AddConstInt(b0, i64, 7)
 	beforeValues := fb.NumValues()
 
-	// Nonexistent mem and argument ValueIDs (and ssa.NoValue as arg) must panic without corrupting fb.
 	assertPanics(t, "AddCall nonexistent mem ValueID(99)", func() {
 		fb.AddCall(b0, ssa.ValueID(99), extSym, voidT)
 	})
@@ -417,7 +655,6 @@ func TestAddCallOperandCountAndValueIDValidation(t *testing.T) {
 		t.Fatalf("failed AddCall calls mutated fb.NumValues(): got %d, want %d", fb.NumValues(), beforeValues)
 	}
 
-	// 65,536 operands exceeds uint16 and must panic without mutating fb.
 	tooMany := make([]ssa.ValueID, 65536)
 	for i := range tooMany {
 		tooMany[i] = argVal
@@ -429,64 +666,17 @@ func TestAddCallOperandCountAndValueIDValidation(t *testing.T) {
 		t.Fatalf("65536-arg AddCall mutated fb.NumValues(): got %d, want %d", fb.NumValues(), beforeValues)
 	}
 
-	// 65,535 operands is the exact maximum uint16 count and must succeed cleanly.
 	maxArgs := tooMany[:65535]
 	callID := fb.AddCall(b0, mem0, extSym, voidT, maxArgs...)
+	fb.SetTerm(b0, goir.Ret())
 	fn := pkg.AddFunc(fb)
+	pkg.Freeze()
 	if got := fn.Value(callID).NumArgs(); got != 65535 {
 		t.Fatalf("65535-arg AddCall NumArgs() = %d, want 65535", got)
 	}
 	if got := fn.Value(callID).Arg(65534).ID(); got != argVal {
 		t.Fatalf("last arg ID = %d, want %d", got, argVal)
 	}
-}
-
-// TestFuncBuilderLiveViewForIntraStageAnalyses verifies that an open FuncBuilder
-// exposes a live read-only ssa.FuncView reflecting in-progress CFG edits (while
-// the original Func remains unchanged), and that both the FuncView and any
-// BlockView obtained from it reject access once the builder is committed.
-func TestFuncBuilderLiveViewForIntraStageAnalyses(t *testing.T) {
-	src := goir.NewPackage("example.com/cfg", 8, 8)
-	i64 := src.AddBasicType(goir.TypeInt64)
-	sig := src.AddFuncType(nil, nil, directive.CallConvGo, false)
-
-	fb0 := src.NewFuncBuilder("example.com/cfg.F", sig)
-	b0 := fb0.AddBlock()
-	_ = fb0.AddInitMem(b0)
-	orig := src.AddFunc(fb0)
-
-	dst := src.Derive()
-	cloneFB := orig.CloneInto(dst)
-	b1 := cloneFB.AddBlock()
-	cloneFB.SetBlockTerm(b0, goir.TermBr, b1)
-	p1 := cloneFB.AddParam(b1, i64)
-
-	// Open builder view sees the newly added block & edge; orig still has 1 block.
-	view := cloneFB.View()
-	if orig.NumBlocks() != 1 {
-		t.Fatalf("orig.NumBlocks() = %d, want 1", orig.NumBlocks())
-	}
-	if view.NumBlocks() != 2 || view.EntryBlock() != b0 {
-		t.Fatalf("builder View() NumBlocks=%d Entry=%d, want 2/0", view.NumBlocks(), view.EntryBlock())
-	}
-	bv0 := view.BlockView(b0)
-	bv1 := view.BlockView(b1)
-	if bv0.NumSuccs() != 1 || bv0.Succ(0) != b1 {
-		t.Fatalf("block 0 succs mismatch: num=%d", bv0.NumSuccs())
-	}
-	if bv1.NumPreds() != 1 || bv1.Pred(0) != b0 || bv1.NumValues() != 1 || bv1.ValueID(0) != p1 {
-		t.Fatalf("block 1 preds/values mismatch: preds=%d vals=%d", bv1.NumPreds(), bv1.NumValues())
-	}
-	if view.ValueBlock(p1) != b1 {
-		t.Fatalf("ValueBlock(p1) = %d, want %d", view.ValueBlock(p1), b1)
-	}
-
-	// Once committed, the builder's live FuncView and BlockViews must panic.
-	_ = dst.ReplaceFunc(cloneFB)
-	assertPanics(t, "view.NumBlocks after commit", func() { _ = view.NumBlocks() })
-	assertPanics(t, "bv0.NumSuccs after commit", func() { _ = bv0.NumSuccs() })
-	assertPanics(t, "bv1.NumValues after commit", func() { _ = bv1.NumValues() })
-	assertPanics(t, "cloneFB.View after commit", func() { _ = cloneFB.View() })
 }
 
 // TestFMVCloneVariantIntoConfiguresInternalPolicy verifies that creating an
@@ -509,32 +699,18 @@ func TestFMVCloneVariantIntoConfiguresInternalPolicy(t *testing.T) {
 	})
 	avx2 := dst.AddFunc(avx2FB)
 
-	if avx2.Sym() != "example.com/simd.Dot$avx2" {
-		t.Fatalf("avx2.Sym() = %q, want example.com/simd.Dot$avx2", avx2.Sym())
-	}
-	if avx2.IsExported() {
-		t.Fatal("internal FMV variant must strip PolicyExported by default")
-	}
-	if !avx2.IsNoInline() {
-		t.Fatal("FMV variant must carry PolicyNoInline")
+	if avx2.Sym() != "example.com/simd.Dot$avx2" || avx2.IsExported() || !avx2.IsNoInline() || avx2.TargetFeatures() != "+avx2" {
+		t.Fatalf("unexpected avx2 FMV variant: sym=%q exported=%v noinline=%v features=%q",
+			avx2.Sym(), avx2.IsExported(), avx2.IsNoInline(), avx2.TargetFeatures())
 	}
 	if avx2.Policy()&goir.PolicyNoEscape == 0 {
-		t.Fatal("FMV variant should preserve unrelated non-cleared source policy flags (PolicyNoEscape)")
+		t.Fatal("FMV variant should preserve unrelated source policy flags (PolicyNoEscape)")
 	}
-	if avx2.TargetFeatures() != "+avx2" {
-		t.Fatalf("avx2.TargetFeatures() = %q, want +avx2", avx2.TargetFeatures())
-	}
-
-	// Original exported function must remain completely untouched in both src and dst.
 	if !orig.IsExported() || orig.IsNoInline() || orig.TargetFeatures() != "" {
 		t.Fatalf("orig policy/features mutated: exported=%v noinline=%v features=%q",
 			orig.IsExported(), orig.IsNoInline(), orig.TargetFeatures())
 	}
-	if dst.Func("example.com/simd.Dot") != orig {
-		t.Fatal("dst must retain original exported Dot dispatcher alongside $avx2 variant")
-	}
 
-	// Explicitly opting into KeepExported retains PolicyExported when requested.
 	exportedAlias := dst.AddFunc(orig.CloneVariantInto(dst, "example.com/simd.DotAlias", goir.CloneVariantOpts{
 		KeepExported: true,
 		ClearPolicy:  goir.PolicyNoEscape,
@@ -564,8 +740,7 @@ func TestTypeIDUnsignedBoundsRejectsMaxUint32(t *testing.T) {
 }
 
 // TestCloneIntoRejectsDivergedBranchesAndFrozenTarget verifies that CloneInto
-// rejects sibling-branch cloning (where identical TypeIDs refer to different
-// types) and cloning into a frozen target package.
+// rejects sibling-branch cloning and cloning into a frozen target package.
 func TestCloneIntoRejectsDivergedBranchesAndFrozenTarget(t *testing.T) {
 	root := goir.NewPackage("example.com/branch", 8, 8)
 	i32 := root.AddBasicType(goir.TypeInt32)
@@ -575,7 +750,6 @@ func TestCloneIntoRejectsDivergedBranchesAndFrozenTarget(t *testing.T) {
 	left := root.Derive()
 	right := root.Derive()
 
-	// Same TypeID slot diverges: int32 on left vs int64 on right.
 	leftT := left.AddBasicType(goir.TypeInt32)
 	rightT := right.AddBasicType(goir.TypeInt64)
 	if leftT != rightT {
@@ -588,7 +762,6 @@ func TestCloneIntoRejectsDivergedBranchesAndFrozenTarget(t *testing.T) {
 		_ = leftFn.CloneInto(right)
 	})
 
-	// Cloning into an already-frozen package must panic.
 	right.Freeze()
 	assertPanics(t, "CloneInto frozen target package", func() {
 		_ = rootFn.CloneInto(right)

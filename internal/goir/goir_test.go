@@ -116,9 +116,9 @@ func TestRawSummaryIndirectFuncCallNotPureLeaf(t *testing.T) {
 
 func TestArgIDBoundsCheckAndFuncCloneIsolation(t *testing.T) {
 	src := NewPackage("demo", 8, 8)
-	_ = src.AddBasicType(TypeVoid)     // TypeID 0
-	i32 := src.AddBasicType(TypeInt32) // TypeID 1
-	i64 := src.AddBasicType(TypeInt64) // TypeID 2
+	_ = src.AddBasicType(TypeVoid)
+	i32 := src.AddBasicType(TypeInt32)
+	i64 := src.AddBasicType(TypeInt64)
 	origSig := src.AddFuncType([]TypeID{i32}, []TypeID{i32}, directive.CallConvGo, false)
 
 	origRec := &funcData{
@@ -126,14 +126,14 @@ func TestArgIDBoundsCheckAndFuncCloneIsolation(t *testing.T) {
 		sigID: origSig,
 		pkg:   src,
 		blocks: []blockData{
-			{id: 0, values: []ssa.ValueID{1, 2, 3}, targets: []ssa.BlockID{0}},
+			{id: 0, values: []ssa.ValueID{1, 2, 3}, term: TermRet, termArgs: []ssa.ValueID{2}},
 		},
 		args: []ssa.ValueID{1, 2}, // val2 owns args[0:1]={1}, val3 owns args[1:2]={2}
 		values: []valueData{
 			{id: 0, op: OpInvalid},
-			{id: 1, blockID: 0, op: OpParam},
-			{id: 2, blockID: 0, op: OpNeg, argOff: 0, argLen: 1},
-			{id: 3, blockID: 0, op: OpNeg, argOff: 1, argLen: 1},
+			{id: 1, blockID: 0, op: OpParam, typeID: i32, auxInt: 0},
+			{id: 2, blockID: 0, op: OpNeg, typeID: i32, argOff: 0, argLen: 1},
+			{id: 3, blockID: 0, op: OpNeg, typeID: i32, argOff: 1, argLen: 1},
 		},
 	}
 	orig := src.AddFunc(&FuncBuilder{rec: origRec})

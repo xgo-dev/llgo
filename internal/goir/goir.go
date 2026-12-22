@@ -4,6 +4,7 @@
 package goir
 
 import (
+	"cmp"
 	"crypto/sha256"
 	"fmt"
 	"go/token"
@@ -25,6 +26,7 @@ type TypeKind uint8
 
 const (
 	TypeVoid TypeKind = iota
+	TypeMem           // Abstract SSA memory-state token (never valid as a Go data value)
 	TypeBool
 	TypeInt8
 	TypeInt16
@@ -76,6 +78,7 @@ type typeRecord struct {
 	size       int64  // Target byte size
 	align      int64  // Target byte alignment
 	hostLayout bool
+	incomplete bool               // True between DeclareNamedType and Complete*Type
 	callConv   directive.CallConv // Valid for TypeFunc (Go | Cdecl | Stdcall)
 	variadic   bool
 	hasPtrs    bool
@@ -115,6 +118,9 @@ func (t Type) IsNativeFunc() bool           { return t.rec.kind == TypeFunc && t
 func (t Type) IsVariadic() bool             { return t.rec.variadic }
 func (t Type) HasPointers() bool            { return t.rec.hasPtrs }
 func (t Type) IsEmptyInterface() bool       { return t.rec.kind == TypeInterface && len(t.rec.methods) == 0 }
+func (t Type) IsMem() bool                  { return t.rec != nil && t.rec.kind == TypeMem }
+func (t Type) IsComplete() bool             { return t.rec != nil && !t.rec.incomplete }
+func (t Type) Equal(other Type) bool        { return typesMatch(t, other) }
 func (t Type) Elem() Type                   { return t.pkg.Type(t.rec.elemID) }
 func (t Type) Key() Type                    { return t.pkg.Type(t.rec.keyID) }
 func (t Type) NumFields() int               { return len(t.rec.fields) }
@@ -122,6 +128,7 @@ func (t Type) Field(i int) FieldDesc        { return t.rec.fields[i] }
 func (t Type) FieldType(i int) Type         { return t.pkg.Type(t.rec.fields[i].TypeID) }
 func (t Type) NumMethods() int              { return len(t.rec.methods) }
 func (t Type) Method(i int) MethodDesc      { return t.rec.methods[i] }
+func (t Type) MethodSig(i int) Type         { return t.pkg.Type(t.rec.methods[i].SigID) }
 func (t Type) NumParams() int               { return len(t.rec.params) }
 func (t Type) ParamID(i int) TypeID         { return t.rec.params[i] }
 func (t Type) Param(i int) Type             { return t.pkg.Type(t.rec.params[i]) }
@@ -323,21 +330,28 @@ func (v Value) AuxSym() SymID             { return v.rec.auxSym }
 func (v Value) AuxType() TypeID           { return v.rec.auxType }
 func (v Value) Pos() token.Pos            { return v.rec.pos }
 func (v Value) IsPure() bool              { return v.rec.mem == ssa.NoValue }
+func (v Value) IsMemToken() bool          { return v.Valid() && v.Type().IsMem() }
 func (v Value) IsNoScan() bool            { return v.HasFlag(FlagNoScan) }
 func (v Value) IsInBounds() bool          { return v.HasFlag(FlagInBounds) }
 func (v Value) IsNonNil() bool            { return v.HasFlag(FlagNonNil) }
 func (v Value) UsesDStack() bool          { return v.HasFlag(FlagDStack) }
 func (v Value) SymName() string           { return v.fn.pkg.Symbol(v.rec.auxSym) }
 
+type edgeKey struct {
+	from ssa.BlockID
+	slot uint32
+}
+
 type blockData struct {
-	id       ssa.BlockID
-	preds    []ssa.BlockID
-	succs    []ssa.BlockID
-	values   []ssa.ValueID
-	term     TermKind
-	termArgs []ssa.ValueID
-	targets  []ssa.BlockID
-	swCases  []int64
+	id        ssa.BlockID
+	preds     []ssa.BlockID
+	predEdges []edgeKey // Parallel to preds: distinguishes multiple switch/condbr edges from same predecessor
+	succs     []ssa.BlockID
+	values    []ssa.ValueID
+	term      TermKind
+	termArgs  []ssa.ValueID
+	targets   []ssa.BlockID
+	swCases   []int64
 }
 
 // Block is an immutable, read-only value handle to one basic block in a Func.
@@ -385,7 +399,8 @@ type funcData struct {
 	values         []valueData
 	args           []ssa.ValueID // Flat operand arena shared across all Values
 	pkg            *Package
-	committed      bool // Stored on shared record so copying FuncBuilder (alias := *fb) cannot bypass commit sealing
+	committed      bool   // Stored on shared record so copying FuncBuilder (alias := *fb) cannot bypass commit sealing
+	cfgGen         uint64 // Incremented on ResetCFG so stale FuncView/BlockView handles cannot silently read new blocks
 }
 
 // Func is an immutable, read-only value handle to one Go-semantic SSA function
@@ -412,6 +427,8 @@ type Func struct {
 var _ ssa.FuncView = Func{}
 
 func (fn Func) Valid() bool                            { return fn.rec != nil }
+func (fn Func) IsDecl() bool                           { return fn.rec != nil && len(fn.rec.blocks) == 0 }
+func (fn Func) IsDefined() bool                        { return fn.rec != nil && len(fn.rec.blocks) > 0 }
 func (fn Func) Sym() string                            { return fn.rec.sym }
 func (fn Func) SigID() TypeID                          { return fn.rec.sigID }
 func (fn Func) Sig() Type                              { return fn.rec.pkg.Type(fn.rec.sigID) }
@@ -450,6 +467,93 @@ type CloneVariantOpts struct {
 	KeepExported   bool       // Retain PolicyExported from source (default false for internal variants)
 }
 
+// SwitchCase pairs one integer switch key with its target block.
+type SwitchCase struct {
+	Value  int64
+	Target ssa.BlockID
+}
+
+// PhiIncoming supplies the incoming SSA value for one existing Phi in a target
+// block when a terminator update introduces a NEW incoming edge into that block.
+type PhiIncoming struct {
+	Phi   ssa.ValueID
+	Value ssa.ValueID
+}
+
+// TermSpec describes a complete, atomic block terminator replacement (kind,
+// operands, targets, switch cases, and Phi inputs for any newly added incoming
+// edges into blocks that already contain Phis).
+type TermSpec struct {
+	Kind        TermKind
+	Args        []ssa.ValueID
+	Targets     []ssa.BlockID
+	Cases       []int64
+	NewEdgePhis map[int][]PhiIncoming
+}
+
+// Br constructs an unconditional branch terminator to target.
+func Br(target ssa.BlockID, newPhis ...PhiIncoming) TermSpec {
+	ts := TermSpec{Kind: TermBr, Targets: []ssa.BlockID{target}}
+	if len(newPhis) > 0 {
+		ts.NewEdgePhis = map[int][]PhiIncoming{0: slices.Clone(newPhis)}
+	}
+	return ts
+}
+
+// CondBr constructs a conditional branch terminator testing bool cond.
+func CondBr(cond ssa.ValueID, trueTarget, falseTarget ssa.BlockID) TermSpec {
+	return TermSpec{
+		Kind:    TermCondBr,
+		Args:    []ssa.ValueID{cond},
+		Targets: []ssa.BlockID{trueTarget, falseTarget},
+	}
+}
+
+// Switch constructs an integer multi-way switch terminator with defaultTarget
+// at outgoing edge 0 and each SwitchCase at outgoing edge 1..len(cases).
+func Switch(tag ssa.ValueID, defaultTarget ssa.BlockID, cases ...SwitchCase) TermSpec {
+	targets := make([]ssa.BlockID, 1+len(cases))
+	vals := make([]int64, len(cases))
+	targets[0] = defaultTarget
+	for i, c := range cases {
+		vals[i] = c.Value
+		targets[i+1] = c.Target
+	}
+	return TermSpec{
+		Kind:    TermSwitch,
+		Args:    []ssa.ValueID{tag},
+		Targets: targets,
+		Cases:   vals,
+	}
+}
+
+// Ret constructs a return terminator carrying the function's return values.
+func Ret(results ...ssa.ValueID) TermSpec {
+	return TermSpec{Kind: TermRet, Args: slices.Clone(results)}
+}
+
+// PanicTerm constructs a panic terminator carrying the panic payload value.
+func PanicTerm(val ssa.ValueID) TermSpec {
+	return TermSpec{Kind: TermPanic, Args: []ssa.ValueID{val}}
+}
+
+// UnreachableTerm constructs an unreachable terminator.
+func UnreachableTerm() TermSpec {
+	return TermSpec{Kind: TermUnreachable}
+}
+
+// WithEdgePhis attaches incoming Phi values for newly added outgoing edge edgeIdx.
+func (ts TermSpec) WithEdgePhis(edgeIdx int, phis ...PhiIncoming) TermSpec {
+	cp := ts
+	if ts.NewEdgePhis != nil {
+		cp.NewEdgePhis = maps.Clone(ts.NewEdgePhis)
+	} else {
+		cp.NewEdgePhis = make(map[int][]PhiIncoming)
+	}
+	cp.NewEdgePhis[edgeIdx] = slices.Clone(phis)
+	return cp
+}
+
 // FuncBuilder is a single-owner mutable function builder used during Stage 2
 // construction or Stage 4/5 transformation passes prior to committing into a
 // mutable Package via AddFunc or ReplaceFunc. Commit state lives inside the
@@ -459,18 +563,33 @@ type FuncBuilder struct {
 	rec *funcData
 }
 
-func (fb *FuncBuilder) requireOpen() {
-	if fb == nil || fb.rec == nil {
+func requireOpenRecord(rec *funcData) {
+	if rec == nil {
 		panic("goir: nil FuncBuilder")
 	}
-	if fb.rec.committed {
+	if rec.committed {
 		panic("goir: FuncBuilder already committed to Package")
 	}
-	fb.rec.pkg.requireMutable()
+	rec.pkg.requireMutable()
+}
+
+func (fb *FuncBuilder) requireOpen() {
+	if fb == nil {
+		panic("goir: nil FuncBuilder")
+	}
+	requireOpenRecord(fb.rec)
 }
 
 func (fb *FuncBuilder) validValueID(id ssa.ValueID) bool {
 	return id != ssa.NoValue && uint64(id) < uint64(len(fb.rec.values))
+}
+
+func (fb *FuncBuilder) valueType(id ssa.ValueID) Type {
+	return fb.rec.pkg.Type(fb.rec.values[id].typeID)
+}
+
+func (fb *FuncBuilder) isMemValue(id ssa.ValueID) bool {
+	return fb.validValueID(id) && fb.valueType(id).IsMem()
 }
 
 func (fb *FuncBuilder) ensureValueZero() {
@@ -490,8 +609,8 @@ func (fb *FuncBuilder) NumValues() int         { return len(fb.rec.values) }
 
 func (fb *FuncBuilder) SetSigID(id TypeID) {
 	fb.requireOpen()
-	if !fb.rec.pkg.validTypeID(id) || fb.rec.pkg.types[id].kind != TypeFunc {
-		panic("goir: FuncBuilder.SetSigID requires a valid TypeFunc TypeID in target Package")
+	if !fb.rec.pkg.validTypeID(id) || fb.rec.pkg.types[id].kind != TypeFunc || fb.rec.pkg.types[id].incomplete {
+		panic("goir: FuncBuilder.SetSigID requires a valid complete TypeFunc TypeID in target Package")
 	}
 	fb.rec.sigID = id
 }
@@ -516,11 +635,12 @@ func (fb *FuncBuilder) SetTargetFeatures(features string) {
 	fb.rec.targetFeatures = features
 }
 
-// ResetCFG clears all blocks, values, and operand arenas on an open builder so
-// a transformation pass can reconstruct a function's CFG from scratch (for
-// example, rewriting callers after a callee's signature changes).
+// ResetCFG clears all blocks, values, and operand arenas on an open builder and
+// increments cfgGen so all previously captured FuncView/BlockView handles are
+// invalidated rather than silently reading newly allocated blocks.
 func (fb *FuncBuilder) ResetCFG() {
 	fb.requireOpen()
+	fb.rec.cfgGen++
 	fb.rec.blocks = nil
 	fb.rec.values = nil
 	fb.rec.args = nil
@@ -534,69 +654,140 @@ func (fb *FuncBuilder) AddBlock() ssa.BlockID {
 	return id
 }
 
-// SetBlockTerm sets block blk's terminator and successor edges, maintaining
-// predecessor/successor lists for intra-stage SSA analyses via View().
-func (fb *FuncBuilder) SetBlockTerm(blk ssa.BlockID, term TermKind, targets ...ssa.BlockID) {
+// InitMem returns (creating if needed) the unique OpInitMem memory-state token
+// at the start of entry block 0 with dedicated kind TypeMem.
+func (fb *FuncBuilder) InitMem() ssa.ValueID {
 	fb.requireOpen()
-	if uint64(blk) >= uint64(len(fb.rec.blocks)) {
-		panic("goir: FuncBuilder.SetBlockTerm BlockID out of range")
+	if len(fb.rec.blocks) == 0 {
+		panic("goir: FuncBuilder.InitMem requires entry block 0 (call AddBlock first)")
 	}
-	for _, tgt := range targets {
-		if uint64(tgt) >= uint64(len(fb.rec.blocks)) {
-			panic("goir: FuncBuilder.SetBlockTerm target BlockID out of range")
+	for _, vid := range fb.rec.blocks[0].values {
+		if fb.rec.values[vid].op == OpInitMem {
+			return vid
 		}
 	}
-	// Detach previous outgoing edges from blk.
-	for _, oldTgt := range fb.rec.blocks[blk].succs {
-		preds := fb.rec.blocks[oldTgt].preds
-		for i := range preds {
-			if preds[i] == blk {
-				fb.rec.blocks[oldTgt].preds = append(preds[:i], preds[i+1:]...)
-				break
-			}
-		}
-	}
-	fb.rec.blocks[blk].term = term
-	fb.rec.blocks[blk].targets = slices.Clone(targets)
-	fb.rec.blocks[blk].succs = slices.Clone(targets)
-	for _, tgt := range targets {
-		fb.rec.blocks[tgt].preds = append(fb.rec.blocks[tgt].preds, blk)
-	}
+	fb.ensureValueZero()
+	memTID := fb.rec.pkg.MemType()
+	vid := ssa.ValueID(len(fb.rec.values))
+	fb.rec.values = append(fb.rec.values, valueData{
+		id:      vid,
+		blockID: 0,
+		op:      OpInitMem,
+		typeID:  memTID,
+		mem:     ssa.NoValue,
+	})
+	// Place OpInitMem at index 0 of entry block so it dominates all instructions.
+	fb.rec.blocks[0].values = slices.Insert(fb.rec.blocks[0].values, 0, vid)
+	return vid
 }
 
-// AddInitMem appends an OpInitMem value in block blk and returns its ValueID.
-func (fb *FuncBuilder) AddInitMem(blk ssa.BlockID) ssa.ValueID {
+// Param returns (creating if needed) the unique OpParam SSA value for signature
+// parameter position idx in entry block 0, deriving its exact TypeID from
+// fb.Sig(). Panics if entry block 0 does not exist or idx is out of range of
+// fb.Sig().NumParams().
+func (fb *FuncBuilder) Param(idx int) ssa.ValueID {
+	fb.requireOpen()
+	if len(fb.rec.blocks) == 0 {
+		panic("goir: FuncBuilder.Param requires entry block 0 (call AddBlock first)")
+	}
+	sig := fb.Sig()
+	if idx < 0 || idx >= sig.NumParams() {
+		panic("goir: FuncBuilder.Param index out of range of function signature")
+	}
+	wantTID := sig.ParamID(idx)
+	for _, vid := range fb.rec.blocks[0].values {
+		vd := &fb.rec.values[vid]
+		if vd.op == OpParam && vd.auxInt == int64(idx) {
+			if vd.typeID != wantTID {
+				panic("goir: existing OpParam type mismatches updated signature (call ResetCFG first)")
+			}
+			return vid
+		}
+	}
+	fb.ensureValueZero()
+	vid := ssa.ValueID(len(fb.rec.values))
+	fb.rec.values = append(fb.rec.values, valueData{
+		id:      vid,
+		blockID: 0,
+		op:      OpParam,
+		typeID:  wantTID,
+		mem:     ssa.NoValue,
+		auxInt:  int64(idx),
+	})
+	// Insert right after OpInitMem and existing OpParam values in entry block 0
+	// so Param(idx) dominates every non-param instruction in entry block 0.
+	insertAt := 0
+	for insertAt < len(fb.rec.blocks[0].values) {
+		op := fb.rec.values[fb.rec.blocks[0].values[insertAt]].op
+		if op == OpInitMem || op == OpParam {
+			insertAt++
+		} else {
+			break
+		}
+	}
+	fb.rec.blocks[0].values = slices.Insert(fb.rec.blocks[0].values, insertAt, vid)
+	return vid
+}
+
+func isIntKind(k TypeKind) bool {
+	switch k {
+	case TypeInt8, TypeInt16, TypeInt32, TypeInt64, TypeInt,
+		TypeUint8, TypeUint16, TypeUint32, TypeUint64, TypeUint, TypeUintptr:
+		return true
+	}
+	return false
+}
+
+func isNillableKind(k TypeKind) bool {
+	switch k {
+	case TypeUnsafePtr, TypePointer, TypeSlice, TypeMap, TypeChan, TypeInterface, TypeFunc:
+		return true
+	}
+	return false
+}
+
+// AddConstInt appends an OpConstInt value of integer/bool typeID in block blk.
+func (fb *FuncBuilder) AddConstInt(blk ssa.BlockID, typeID TypeID, val int64) ssa.ValueID {
 	fb.requireOpen()
 	if uint64(blk) >= uint64(len(fb.rec.blocks)) {
-		panic("goir: FuncBuilder.AddInitMem BlockID out of range")
+		panic("goir: FuncBuilder.AddConstInt BlockID out of range")
+	}
+	if !fb.rec.pkg.validTypeID(typeID) {
+		panic("goir: FuncBuilder.AddConstInt TypeID out of range")
+	}
+	k := fb.rec.pkg.types[typeID].kind
+	if k != TypeBool && !isIntKind(k) {
+		panic("goir: FuncBuilder.AddConstInt requires bool or integer TypeKind")
 	}
 	fb.ensureValueZero()
 	vid := ssa.ValueID(len(fb.rec.values))
 	fb.rec.values = append(fb.rec.values, valueData{
 		id:      vid,
 		blockID: blk,
-		op:      OpInitMem,
+		op:      OpConstInt,
+		typeID:  typeID,
 		mem:     ssa.NoValue,
+		auxInt:  val,
 	})
 	fb.rec.blocks[blk].values = append(fb.rec.blocks[blk].values, vid)
 	return vid
 }
 
-// AddParam appends an OpParam value of typeID in block blk and returns its ValueID.
-func (fb *FuncBuilder) AddParam(blk ssa.BlockID, typeID TypeID) ssa.ValueID {
+// AddConstNil appends a typed OpConstNil value of nillable typeID in block blk.
+func (fb *FuncBuilder) AddConstNil(blk ssa.BlockID, typeID TypeID) ssa.ValueID {
 	fb.requireOpen()
 	if uint64(blk) >= uint64(len(fb.rec.blocks)) {
-		panic("goir: FuncBuilder.AddParam BlockID out of range")
+		panic("goir: FuncBuilder.AddConstNil BlockID out of range")
 	}
-	if !fb.rec.pkg.validTypeID(typeID) {
-		panic("goir: FuncBuilder.AddParam TypeID out of range")
+	if !fb.rec.pkg.validTypeID(typeID) || !isNillableKind(fb.rec.pkg.types[typeID].kind) {
+		panic("goir: FuncBuilder.AddConstNil requires a nillable TypeID")
 	}
 	fb.ensureValueZero()
 	vid := ssa.ValueID(len(fb.rec.values))
 	fb.rec.values = append(fb.rec.values, valueData{
 		id:      vid,
 		blockID: blk,
-		op:      OpParam,
+		op:      OpConstNil,
 		typeID:  typeID,
 		mem:     ssa.NoValue,
 	})
@@ -604,9 +795,324 @@ func (fb *FuncBuilder) AddParam(blk ssa.BlockID, typeID TypeID) ssa.ValueID {
 	return vid
 }
 
+// AddConstString appends an OpConstString value of TypeString in block blk.
+func (fb *FuncBuilder) AddConstString(blk ssa.BlockID, strType TypeID, s string) ssa.ValueID {
+	fb.requireOpen()
+	if uint64(blk) >= uint64(len(fb.rec.blocks)) {
+		panic("goir: FuncBuilder.AddConstString BlockID out of range")
+	}
+	if !fb.rec.pkg.validTypeID(strType) || fb.rec.pkg.types[strType].kind != TypeString {
+		panic("goir: FuncBuilder.AddConstString requires TypeString")
+	}
+	symID := fb.rec.pkg.AddSymbol(s)
+	fb.ensureValueZero()
+	vid := ssa.ValueID(len(fb.rec.values))
+	fb.rec.values = append(fb.rec.values, valueData{
+		id:      vid,
+		blockID: blk,
+		op:      OpConstString,
+		typeID:  strType,
+		mem:     ssa.NoValue,
+		auxSym:  symID,
+	})
+	fb.rec.blocks[blk].values = append(fb.rec.blocks[blk].values, vid)
+	return vid
+}
+
+// AddUndef appends an OpUndef value of any non-void, non-mem typeID in block blk.
+func (fb *FuncBuilder) AddUndef(blk ssa.BlockID, typeID TypeID) ssa.ValueID {
+	fb.requireOpen()
+	if uint64(blk) >= uint64(len(fb.rec.blocks)) {
+		panic("goir: FuncBuilder.AddUndef BlockID out of range")
+	}
+	if !fb.rec.pkg.validTypeID(typeID) {
+		panic("goir: FuncBuilder.AddUndef TypeID out of range")
+	}
+	rec := &fb.rec.pkg.types[typeID]
+	if rec.incomplete || rec.kind == TypeVoid || rec.kind == TypeMem {
+		panic("goir: FuncBuilder.AddUndef requires a complete non-void, non-mem TypeID")
+	}
+	fb.ensureValueZero()
+	vid := ssa.ValueID(len(fb.rec.values))
+	fb.rec.values = append(fb.rec.values, valueData{
+		id:      vid,
+		blockID: blk,
+		op:      OpUndef,
+		typeID:  typeID,
+		mem:     ssa.NoValue,
+	})
+	fb.rec.blocks[blk].values = append(fb.rec.blocks[blk].values, vid)
+	return vid
+}
+
+// AddPhi inserts an OpPhi node into block blk's Phi prefix with one incoming
+// operand per current predecessor edge of blk (in blk.preds order).
+func (fb *FuncBuilder) AddPhi(blk ssa.BlockID, typeID TypeID, args ...ssa.ValueID) ssa.ValueID {
+	fb.requireOpen()
+	if uint64(blk) >= uint64(len(fb.rec.blocks)) {
+		panic("goir: FuncBuilder.AddPhi BlockID out of range")
+	}
+	if !fb.rec.pkg.validTypeID(typeID) {
+		panic("goir: FuncBuilder.AddPhi TypeID out of range")
+	}
+	if fb.rec.pkg.types[typeID].incomplete || fb.rec.pkg.types[typeID].kind == TypeVoid {
+		panic("goir: FuncBuilder.AddPhi requires a complete non-void TypeID")
+	}
+	nPreds := len(fb.rec.blocks[blk].preds)
+	if nPreds == 0 {
+		panic("goir: FuncBuilder.AddPhi requires a block with at least one predecessor")
+	}
+	if len(args) != nPreds {
+		panic("goir: FuncBuilder.AddPhi arg count must equal block predecessor count")
+	}
+	if len(args) > math.MaxUint16 {
+		panic("goir: FuncBuilder.AddPhi operand count exceeds uint16 limit (65535)")
+	}
+	if uint64(len(fb.rec.args))+uint64(len(args)) > uint64(math.MaxUint32) {
+		panic("goir: FuncBuilder.AddPhi operand arena exceeds uint32 capacity")
+	}
+	wantT := fb.rec.pkg.Type(typeID)
+	for _, arg := range args {
+		if !fb.validValueID(arg) {
+			panic("goir: FuncBuilder.AddPhi argument ValueID out of range")
+		}
+		if !typesMatch(fb.valueType(arg), wantT) {
+			panic("goir: FuncBuilder.AddPhi argument type mismatch")
+		}
+	}
+	fb.ensureValueZero()
+	argOff := uint32(len(fb.rec.args))
+	fb.rec.args = append(fb.rec.args, args...)
+	vid := ssa.ValueID(len(fb.rec.values))
+	fb.rec.values = append(fb.rec.values, valueData{
+		id:      vid,
+		blockID: blk,
+		op:      OpPhi,
+		typeID:  typeID,
+		mem:     ssa.NoValue,
+		argOff:  argOff,
+		argLen:  uint16(len(args)),
+	})
+	// Insert at end of Phi prefix in blk so Phis always precede non-Phis.
+	insertAt := 0
+	for insertAt < len(fb.rec.blocks[blk].values) && fb.rec.values[fb.rec.blocks[blk].values[insertAt]].op == OpPhi {
+		insertAt++
+	}
+	fb.rec.blocks[blk].values = slices.Insert(fb.rec.blocks[blk].values, insertAt, vid)
+	return vid
+}
+
+// SetTerm atomically replaces block blk's terminator, operands, targets, switch
+// cases, and outgoing CFG edges while preserving unchanged incoming edges and
+// their Phi slots in place, deleting Phi operands on removed edges, and
+// appending caller-supplied NewEdgePhis on newly added edges.
+// Performs full validation before mutating any state; panics leave the CFG untouched.
+func (fb *FuncBuilder) SetTerm(blk ssa.BlockID, spec TermSpec) {
+	fb.requireOpen()
+	nBlocks := len(fb.rec.blocks)
+	if uint64(blk) >= uint64(nBlocks) {
+		panic("goir: FuncBuilder.SetTerm BlockID out of range")
+	}
+
+	// Phase 1: Validate terminator structure, operand types, targets, and Phi updates.
+	for _, arg := range spec.Args {
+		if !fb.validValueID(arg) || fb.isMemValue(arg) || fb.valueType(arg).Kind() == TypeVoid {
+			panic("goir: FuncBuilder.SetTerm argument must be a valid non-void, non-mem ValueID")
+		}
+	}
+	for _, tgt := range spec.Targets {
+		if uint64(tgt) >= uint64(nBlocks) {
+			panic("goir: FuncBuilder.SetTerm target BlockID out of range")
+		}
+	}
+	switch spec.Kind {
+	case TermBr:
+		if len(spec.Args) != 0 || len(spec.Targets) != 1 || len(spec.Cases) != 0 {
+			panic("goir: TermBr requires 0 args, 1 target, and 0 switch cases")
+		}
+	case TermCondBr:
+		if len(spec.Args) != 1 || len(spec.Targets) != 2 || len(spec.Cases) != 0 {
+			panic("goir: TermCondBr requires 1 bool arg, 2 targets, and 0 switch cases")
+		}
+		if fb.valueType(spec.Args[0]).Kind() != TypeBool {
+			panic("goir: TermCondBr condition must have TypeBool")
+		}
+	case TermSwitch:
+		if len(spec.Args) != 1 || len(spec.Targets) != 1+len(spec.Cases) {
+			panic("goir: TermSwitch requires 1 integer arg and len(Targets) == 1+len(Cases)")
+		}
+		if !isIntKind(fb.valueType(spec.Args[0]).Kind()) {
+			panic("goir: TermSwitch tag must have an integer TypeKind")
+		}
+		seenCases := make(map[int64]struct{}, len(spec.Cases))
+		for _, cv := range spec.Cases {
+			if _, dup := seenCases[cv]; dup {
+				panic("goir: TermSwitch duplicate case value")
+			}
+			seenCases[cv] = struct{}{}
+		}
+	case TermRet:
+		if len(spec.Targets) != 0 || len(spec.Cases) != 0 {
+			panic("goir: TermRet must have 0 targets and 0 switch cases")
+		}
+		sig := fb.Sig()
+		if len(spec.Args) != sig.NumResults() {
+			panic("goir: TermRet return count mismatches function signature")
+		}
+		for i, arg := range spec.Args {
+			if !typesMatch(fb.valueType(arg), sig.Result(i)) {
+				panic("goir: TermRet return value type mismatches function signature")
+			}
+		}
+	case TermPanic:
+		if len(spec.Args) != 1 || len(spec.Targets) != 0 || len(spec.Cases) != 0 {
+			panic("goir: TermPanic requires 1 payload arg, 0 targets, and 0 switch cases")
+		}
+	case TermUnreachable:
+		if len(spec.Args) != 0 || len(spec.Targets) != 0 || len(spec.Cases) != 0 {
+			panic("goir: TermUnreachable requires 0 args, 0 targets, and 0 switch cases")
+		}
+	default:
+		panic("goir: invalid TermKind in SetTerm")
+	}
+
+	for edgeIdx := range spec.NewEdgePhis {
+		if edgeIdx < 0 || edgeIdx >= len(spec.Targets) {
+			panic("goir: SetTerm NewEdgePhis edge index out of range")
+		}
+	}
+
+	oldSuccs := fb.rec.blocks[blk].succs
+	type edgeDelta struct {
+		slot uint32
+		tgt  ssa.BlockID
+	}
+	var removed []edgeDelta
+	var added []edgeDelta
+
+	for i, oldTgt := range oldSuccs {
+		if i < len(spec.Targets) && spec.Targets[i] == oldTgt {
+			if len(spec.NewEdgePhis[i]) > 0 {
+				panic("goir: SetTerm NewEdgePhis must not be supplied for an unchanged retained edge")
+			}
+			continue
+		}
+		removed = append(removed, edgeDelta{slot: uint32(i), tgt: oldTgt})
+	}
+
+	// Pre-validate Phi inputs for every newly added incoming edge.
+	addedPhiMaps := make([]map[ssa.ValueID]ssa.ValueID, 0, len(spec.Targets))
+	for i, newTgt := range spec.Targets {
+		if i < len(oldSuccs) && oldSuccs[i] == newTgt {
+			continue
+		}
+		added = append(added, edgeDelta{slot: uint32(i), tgt: newTgt})
+		tgtPhis := fb.blockPhis(newTgt)
+		supplied := spec.NewEdgePhis[i]
+		phiMap := make(map[ssa.ValueID]ssa.ValueID, len(supplied))
+		for _, item := range supplied {
+			if _, dup := phiMap[item.Phi]; dup {
+				panic("goir: SetTerm duplicate PhiIncoming entry for same Phi")
+			}
+			if !fb.validValueID(item.Phi) || fb.rec.values[item.Phi].op != OpPhi || fb.rec.values[item.Phi].blockID != newTgt {
+				panic("goir: SetTerm PhiIncoming references unknown or non-target Phi")
+			}
+			if !fb.validValueID(item.Value) {
+				panic("goir: SetTerm PhiIncoming value out of range")
+			}
+			if !typesMatch(fb.valueType(item.Value), fb.valueType(item.Phi)) {
+				panic("goir: SetTerm PhiIncoming value type mismatches Phi type")
+			}
+			phiMap[item.Phi] = item.Value
+		}
+		if len(phiMap) != len(tgtPhis) {
+			panic("goir: SetTerm must provide a PhiIncoming entry for every existing Phi in new target block")
+		}
+		for _, pid := range tgtPhis {
+			if _, ok := phiMap[pid]; !ok {
+				panic("goir: SetTerm missing PhiIncoming entry for existing Phi in target block")
+			}
+		}
+		addedPhiMaps = append(addedPhiMaps, phiMap)
+	}
+
+	// Phase 2: Atomic commit (cannot fail).
+	// 2a. Remove deleted outgoing edges and their corresponding Phi operand slots.
+	for _, rem := range removed {
+		tb := &fb.rec.blocks[rem.tgt]
+		key := edgeKey{from: blk, slot: rem.slot}
+		pIdx := -1
+		for j, ek := range tb.predEdges {
+			if ek == key {
+				pIdx = j
+				break
+			}
+		}
+		if pIdx < 0 {
+			// Fallback if block was constructed without predEdges (internal tests).
+			for j, p := range tb.preds {
+				if p == blk {
+					pIdx = j
+					break
+				}
+			}
+		}
+		if pIdx >= 0 {
+			tb.preds = append(tb.preds[:pIdx], tb.preds[pIdx+1:]...)
+			if pIdx < len(tb.predEdges) {
+				tb.predEdges = append(tb.predEdges[:pIdx], tb.predEdges[pIdx+1:]...)
+			}
+			for _, pid := range fb.blockPhis(rem.tgt) {
+				vd := &fb.rec.values[pid]
+				oldArgs := fb.rec.args[vd.argOff : vd.argOff+uint32(vd.argLen)]
+				newOff := uint32(len(fb.rec.args))
+				fb.rec.args = append(fb.rec.args, oldArgs[:pIdx]...)
+				fb.rec.args = append(fb.rec.args, oldArgs[pIdx+1:]...)
+				vd.argOff = newOff
+				vd.argLen = uint16(len(oldArgs) - 1)
+			}
+		}
+	}
+
+	// 2b. Append newly added outgoing edges and their validated Phi operands.
+	for idx, add := range added {
+		tb := &fb.rec.blocks[add.tgt]
+		tb.preds = append(tb.preds, blk)
+		tb.predEdges = append(tb.predEdges, edgeKey{from: blk, slot: add.slot})
+		phiMap := addedPhiMaps[idx]
+		for _, pid := range fb.blockPhis(add.tgt) {
+			vd := &fb.rec.values[pid]
+			oldArgs := fb.rec.args[vd.argOff : vd.argOff+uint32(vd.argLen)]
+			newOff := uint32(len(fb.rec.args))
+			fb.rec.args = append(fb.rec.args, oldArgs...)
+			fb.rec.args = append(fb.rec.args, phiMap[pid])
+			vd.argOff = newOff
+			vd.argLen = uint16(len(oldArgs) + 1)
+		}
+	}
+
+	// 2c. Replace terminator fields completely (clearing stale termArgs / swCases).
+	b := &fb.rec.blocks[blk]
+	b.term = spec.Kind
+	b.termArgs = slices.Clone(spec.Args)
+	b.targets = slices.Clone(spec.Targets)
+	b.succs = slices.Clone(spec.Targets)
+	b.swCases = slices.Clone(spec.Cases)
+}
+
+func (fb *FuncBuilder) blockPhis(blk ssa.BlockID) []ssa.ValueID {
+	vals := fb.rec.blocks[blk].values
+	n := 0
+	for n < len(vals) && fb.rec.values[vals[n]].op == OpPhi {
+		n++
+	}
+	return vals[:n]
+}
+
 // AddCall appends an OpCall instruction to block blk invoking targetSym.
-// Validates block, symbol, result type, operand count (<= 65535), and every
-// memory/argument ValueID BEFORE mutating fb's arenas.
+// Validates block, symbol, result type (non-mem), operand count (<= 65535),
+// memory token (ssa.NoValue or TypeMem), and every data argument ValueID
+// (non-void, non-mem) BEFORE mutating fb's arenas.
 func (fb *FuncBuilder) AddCall(blk ssa.BlockID, mem ssa.ValueID, targetSym SymID, resultType TypeID, args ...ssa.ValueID) ssa.ValueID {
 	fb.requireOpen()
 	if uint64(blk) >= uint64(len(fb.rec.blocks)) {
@@ -618,18 +1124,22 @@ func (fb *FuncBuilder) AddCall(blk ssa.BlockID, mem ssa.ValueID, targetSym SymID
 	if !fb.rec.pkg.validTypeID(resultType) {
 		panic("goir: FuncBuilder.AddCall result TypeID out of range")
 	}
+	resRec := &fb.rec.pkg.types[resultType]
+	if resRec.incomplete || resRec.kind == TypeMem {
+		panic("goir: FuncBuilder.AddCall result TypeID must be a complete non-mem type")
+	}
 	if len(args) > math.MaxUint16 {
 		panic("goir: FuncBuilder.AddCall operand count exceeds uint16 limit (65535)")
 	}
 	if uint64(len(fb.rec.args))+uint64(len(args)) > uint64(math.MaxUint32) {
 		panic("goir: FuncBuilder.AddCall operand arena exceeds uint32 capacity")
 	}
-	if mem != ssa.NoValue && !fb.validValueID(mem) {
-		panic("goir: FuncBuilder.AddCall memory token ValueID out of range")
+	if mem != ssa.NoValue && (!fb.validValueID(mem) || !fb.isMemValue(mem)) {
+		panic("goir: FuncBuilder.AddCall memory token must be ssa.NoValue or a valid TypeMem ValueID")
 	}
 	for _, arg := range args {
-		if !fb.validValueID(arg) {
-			panic("goir: FuncBuilder.AddCall argument ValueID out of range")
+		if !fb.validValueID(arg) || fb.isMemValue(arg) || fb.valueType(arg).Kind() == TypeVoid {
+			panic("goir: FuncBuilder.AddCall argument must be a valid non-void, non-mem ValueID")
 		}
 	}
 	fb.ensureValueZero()
@@ -650,14 +1160,15 @@ func (fb *FuncBuilder) AddCall(blk ssa.BlockID, mem ssa.ValueID, targetSym SymID
 	return vid
 }
 
-// View returns a live, strictly read-only ssa.FuncView over fb's in-progress CFG
-// so intra-stage passes (opt, coro) can recompute dominator trees, loops, and
-// liveness after modifying blocks/values prior to committing fb. The returned
-// view (and any BlockView obtained from it) is valid ONLY while fb remains open
-// and panics if queried after fb is committed or its Package is frozen.
+// View returns a live, strictly read-only ssa.FuncView bound directly to fb's
+// underlying *funcData record and current cfgGen so intra-stage passes (opt,
+// coro) can recompute dominator trees and SSA checks on in-progress CFG edits.
+// Capturing *funcData directly guarantees that committing fb (even if the caller
+// subsequently reassigns *fb = *otherBuilder) or calling ResetCFG() immediately
+// invalidates the view and any BlockView obtained from it.
 func (fb *FuncBuilder) View() ssa.FuncView {
 	fb.requireOpen()
-	return builderFuncView{fb: fb}
+	return builderFuncView{rec: fb.rec, cfgGen: fb.rec.cfgGen}
 }
 
 func (fb *FuncBuilder) DomTree() *ssa.DomTree { return ssa.BuildDomTree(fb.View()) }
@@ -668,110 +1179,126 @@ func (fb *FuncBuilder) Liveness(track func(ssa.ValueID) bool) *ssa.Liveness {
 func (fb *FuncBuilder) Verify() error { return fb.DomTree().VerifySSA(fb.View()) }
 
 type builderFuncView struct {
-	fb *FuncBuilder
+	rec    *funcData
+	cfgGen uint64
 }
 
 var _ ssa.FuncView = builderFuncView{}
 
+func (v builderFuncView) requireLive() {
+	requireOpenRecord(v.rec)
+	if v.rec.cfgGen != v.cfgGen {
+		panic("goir: FuncBuilder view invalidated by ResetCFG")
+	}
+}
+
 func (v builderFuncView) NumBlocks() int {
-	v.fb.requireOpen()
-	return len(v.fb.rec.blocks)
+	v.requireLive()
+	return len(v.rec.blocks)
 }
 
 func (v builderFuncView) NumValues() int {
-	v.fb.requireOpen()
-	return len(v.fb.rec.values)
+	v.requireLive()
+	return len(v.rec.values)
 }
 
 func (v builderFuncView) EntryBlock() ssa.BlockID {
-	v.fb.requireOpen()
+	v.requireLive()
 	return 0
 }
 
 func (v builderFuncView) BlockView(id ssa.BlockID) ssa.BlockView {
-	v.fb.requireOpen()
-	if uint64(id) >= uint64(len(v.fb.rec.blocks)) {
+	v.requireLive()
+	if uint64(id) >= uint64(len(v.rec.blocks)) {
 		panic("goir: builderFuncView.BlockView BlockID out of range")
 	}
-	return builderBlockView{fb: v.fb, id: id}
+	return builderBlockView{rec: v.rec, id: id, cfgGen: v.cfgGen}
 }
 
 func (v builderFuncView) ValueBlock(id ssa.ValueID) ssa.BlockID {
-	v.fb.requireOpen()
-	return v.fb.rec.values[id].blockID
+	v.requireLive()
+	return v.rec.values[id].blockID
 }
 
 func (v builderFuncView) NumValueArgs(id ssa.ValueID) int {
-	v.fb.requireOpen()
-	return int(v.fb.rec.values[id].argLen)
+	v.requireLive()
+	return int(v.rec.values[id].argLen)
 }
 
 func (v builderFuncView) ValueArg(id ssa.ValueID, i int) ssa.ValueID {
-	v.fb.requireOpen()
-	val := &v.fb.rec.values[id]
-	return v.fb.rec.args[val.argOff : val.argOff+uint32(val.argLen)][i]
+	v.requireLive()
+	val := &v.rec.values[id]
+	return v.rec.args[val.argOff : val.argOff+uint32(val.argLen)][i]
 }
 
 func (v builderFuncView) ValueMem(id ssa.ValueID) ssa.ValueID {
-	v.fb.requireOpen()
-	return v.fb.rec.values[id].mem
+	v.requireLive()
+	return v.rec.values[id].mem
 }
 
 func (v builderFuncView) IsPhi(id ssa.ValueID) bool {
-	v.fb.requireOpen()
-	return v.fb.rec.values[id].op == OpPhi
+	v.requireLive()
+	return v.rec.values[id].op == OpPhi
 }
 
 type builderBlockView struct {
-	fb *FuncBuilder
-	id ssa.BlockID
+	rec    *funcData
+	id     ssa.BlockID
+	cfgGen uint64
 }
 
 var _ ssa.BlockView = builderBlockView{}
 
+func (b builderBlockView) requireLive() {
+	requireOpenRecord(b.rec)
+	if b.rec.cfgGen != b.cfgGen {
+		panic("goir: FuncBuilder BlockView invalidated by ResetCFG")
+	}
+}
+
 func (b builderBlockView) BlockID() ssa.BlockID {
-	b.fb.requireOpen()
-	return b.fb.rec.blocks[b.id].id
+	b.requireLive()
+	return b.rec.blocks[b.id].id
 }
 
 func (b builderBlockView) NumPreds() int {
-	b.fb.requireOpen()
-	return len(b.fb.rec.blocks[b.id].preds)
+	b.requireLive()
+	return len(b.rec.blocks[b.id].preds)
 }
 
 func (b builderBlockView) Pred(i int) ssa.BlockID {
-	b.fb.requireOpen()
-	return b.fb.rec.blocks[b.id].preds[i]
+	b.requireLive()
+	return b.rec.blocks[b.id].preds[i]
 }
 
 func (b builderBlockView) NumSuccs() int {
-	b.fb.requireOpen()
-	return len(b.fb.rec.blocks[b.id].succs)
+	b.requireLive()
+	return len(b.rec.blocks[b.id].succs)
 }
 
 func (b builderBlockView) Succ(i int) ssa.BlockID {
-	b.fb.requireOpen()
-	return b.fb.rec.blocks[b.id].succs[i]
+	b.requireLive()
+	return b.rec.blocks[b.id].succs[i]
 }
 
 func (b builderBlockView) NumValues() int {
-	b.fb.requireOpen()
-	return len(b.fb.rec.blocks[b.id].values)
+	b.requireLive()
+	return len(b.rec.blocks[b.id].values)
 }
 
 func (b builderBlockView) ValueID(i int) ssa.ValueID {
-	b.fb.requireOpen()
-	return b.fb.rec.blocks[b.id].values[i]
+	b.requireLive()
+	return b.rec.blocks[b.id].values[i]
 }
 
 func (b builderBlockView) NumTermArgs() int {
-	b.fb.requireOpen()
-	return len(b.fb.rec.blocks[b.id].termArgs)
+	b.requireLive()
+	return len(b.rec.blocks[b.id].termArgs)
 }
 
 func (b builderBlockView) TermArg(i int) ssa.ValueID {
-	b.fb.requireOpen()
-	return b.fb.rec.blocks[b.id].termArgs[i]
+	b.requireLive()
+	return b.rec.blocks[b.id].termArgs[i]
 }
 
 // CloneInto returns an isolated single-owner *FuncBuilder deep-copying fn's
@@ -831,14 +1358,15 @@ func (fn Func) cloneInto(dst *Package, sym string, policy FuncPolicy, targetFeat
 	for i := range fn.rec.blocks {
 		b := &fn.rec.blocks[i]
 		cp.blocks[i] = blockData{
-			id:       b.id,
-			preds:    slices.Clone(b.preds),
-			succs:    slices.Clone(b.succs),
-			values:   slices.Clone(b.values),
-			term:     b.term,
-			termArgs: slices.Clone(b.termArgs),
-			targets:  slices.Clone(b.targets),
-			swCases:  slices.Clone(b.swCases),
+			id:        b.id,
+			preds:     slices.Clone(b.preds),
+			predEdges: slices.Clone(b.predEdges),
+			succs:     slices.Clone(b.succs),
+			values:    slices.Clone(b.values),
+			term:      b.term,
+			termArgs:  slices.Clone(b.termArgs),
+			targets:   slices.Clone(b.targets),
+			swCases:   slices.Clone(b.swCases),
 		}
 	}
 	return &FuncBuilder{rec: cp}
@@ -851,7 +1379,7 @@ func (fn Func) Loops() []*ssa.Loop    { return fn.DomTree().Loops(fn) }
 func (fn Func) Liveness(track func(ssa.ValueID) bool) *ssa.Liveness {
 	return ssa.BuildLiveness(fn, track)
 }
-func (fn Func) Verify() error { return fn.DomTree().VerifySSA(fn) }
+func (fn Func) Verify() error { return verifyFuncGoIR(fn) }
 
 // PkgPolicy encapsulates compiling-runtime rules (centralized in goir).
 type PkgPolicy struct {
@@ -1022,7 +1550,8 @@ type Package struct {
 
 // NewPackage creates a mutable root Package configured with the target's Go word
 // width (goWordSize: 4 or 8) and physical C address width (physAddrSize: 4 or 8,
-// <= goWordSize).
+// <= goWordSize). TypeID(0) is reserved exclusively for TypeMem so memory tokens
+// can never collide with any Go data type.
 func NewPackage(pkgPath string, goWordSize, physAddrSize int64) *Package {
 	if goWordSize != 4 && goWordSize != 8 {
 		panic("goir: unsupported Go word size (expected 4 or 8)")
@@ -1034,19 +1563,27 @@ func NewPackage(pkgPath string, goWordSize, physAddrSize int64) *Package {
 		pkgPath:  pkgPath,
 		wordSize: goWordSize,
 		addrSize: physAddrSize,
+		types:    []typeRecord{{id: 0, kind: TypeMem, size: 0, align: 1}},
 	}
 }
 
-// Freeze verifies same-package call-site signature consistency (via VerifyCalls)
-// and permanently seals p against further mutation so it can be shared safely
-// across concurrent Stage 3-6 workers and multiple derived build targets.
-// Panics (leaving p unfrozen) if any same-package OpCall mismatches its callee's
-// signature.
+// MemType returns the reserved TypeMem TypeID (0) for SSA memory-state tokens.
+func (p *Package) MemType() TypeID {
+	if len(p.types) == 0 || p.types[0].kind != TypeMem {
+		panic("goir: Package must be constructed via NewPackage so TypeMem is reserved at TypeID 0")
+	}
+	return 0
+}
+
+// Freeze runs full Package.Verify() (type completeness, terminators, OpParam,
+// OpPhi, same-package OpCall signatures, and ssa.BuildDomTree().VerifySSA()) and
+// permanently seals p against further mutation ONLY if all checks succeed.
+// Panics (leaving p unfrozen and editable) if any invariant is violated.
 func (p *Package) Freeze() {
 	if p == nil || p.frozen.Load() {
 		return
 	}
-	if err := p.VerifyCalls(); err != nil {
+	if err := p.Verify(); err != nil {
 		panic("goir: cannot freeze Package: " + err.Error())
 	}
 	p.frozen.Store(true)
@@ -1205,6 +1742,30 @@ func (p *Package) Derive() *Package {
 	}
 }
 
+// sharesPrefixAt reports whether p and other lie on the same Derive() lineage
+// and id falls within their shared immutable ancestor prefix.
+func (p *Package) sharesPrefixAt(other *Package, id TypeID) bool {
+	if p == nil || other == nil {
+		return false
+	}
+	if p == other {
+		return true
+	}
+	check := func(desc, anc *Package) bool {
+		minTypes := len(desc.types)
+		for cur := desc; cur != nil; cur = cur.parent {
+			if cur == anc {
+				return uint64(id) < uint64(minTypes) && uint64(id) < uint64(len(anc.types))
+			}
+			if cur.baseTypes < minTypes {
+				minTypes = cur.baseTypes
+			}
+		}
+		return false
+	}
+	return check(p, other) || check(other, p)
+}
+
 // AddBasicType appends a primitive Go-semantic type entry to p, populating exact
 // target Size, Align, and GC HasPointers metadata from kind and p's target layout.
 func (p *Package) AddBasicType(kind TypeKind) TypeID {
@@ -1234,7 +1795,7 @@ func (p *Package) AddBasicType(kind TypeKind) TypeID {
 	case TypeString:
 		size, align, hasPtrs = 2*ws, ws, true
 	default:
-		panic("goir: AddBasicType accepts only basic primitive TypeKinds")
+		panic("goir: AddBasicType accepts only basic primitive TypeKinds (not TypeMem or composites)")
 	}
 	id := TypeID(len(p.types))
 	p.types = append(p.types, typeRecord{
@@ -1247,38 +1808,195 @@ func (p *Package) AddBasicType(kind TypeKind) TypeID {
 	return id
 }
 
-// AddFuncType appends a new TypeFunc signature entry exclusively to p (copying
-// params and results slices and filling target-accurate Size, Align, and GC
-// HasPointers from CallConv and p's target layout: Go func values are {fn, env}
-// pairs of size 2*WordSize with a GC-traced env pointer; native cdecl/stdcall
-// callbacks are pointer-free bare physical function pointers of size AddrSize).
-func (p *Package) AddFuncType(params, results []TypeID, cc directive.CallConv, variadic bool) TypeID {
+func (p *Package) validateDataTypeID(id TypeID, allowIncomplete bool, ctx string) {
+	if !p.validTypeID(id) {
+		panic("goir: " + ctx + " TypeID out of range")
+	}
+	rec := &p.types[id]
+	if rec.incomplete {
+		if !allowIncomplete {
+			panic("goir: " + ctx + " references incomplete forward-declared TypeID")
+		}
+		return
+	}
+	if rec.kind == TypeVoid || rec.kind == TypeMem {
+		panic("goir: " + ctx + " cannot use TypeVoid or TypeMem")
+	}
+}
+
+// AddPointerType appends *elem to p.
+func (p *Package) AddPointerType(elem TypeID) TypeID {
 	p.requireMutable()
-	for _, pid := range params {
-		if !p.validTypeID(pid) {
-			panic("goir: AddFuncType parameter TypeID out of range")
+	p.validateDataTypeID(elem, true, "AddPointerType")
+	ws, _ := p.layoutWidths()
+	id := TypeID(len(p.types))
+	p.types = append(p.types, typeRecord{
+		id:      id,
+		kind:    TypePointer,
+		size:    ws,
+		align:   ws,
+		hasPtrs: true,
+		elemID:  elem,
+	})
+	return id
+}
+
+// AddSliceType appends []elem to p.
+func (p *Package) AddSliceType(elem TypeID) TypeID {
+	p.requireMutable()
+	p.validateDataTypeID(elem, true, "AddSliceType")
+	ws, _ := p.layoutWidths()
+	id := TypeID(len(p.types))
+	p.types = append(p.types, typeRecord{
+		id:      id,
+		kind:    TypeSlice,
+		size:    3 * ws,
+		align:   ws,
+		hasPtrs: true,
+		elemID:  elem,
+	})
+	return id
+}
+
+// AddMapType appends map[key]elem to p.
+func (p *Package) AddMapType(key, elem TypeID) TypeID {
+	p.requireMutable()
+	p.validateDataTypeID(key, true, "AddMapType key")
+	p.validateDataTypeID(elem, true, "AddMapType elem")
+	ws, _ := p.layoutWidths()
+	id := TypeID(len(p.types))
+	p.types = append(p.types, typeRecord{
+		id:      id,
+		kind:    TypeMap,
+		size:    ws,
+		align:   ws,
+		hasPtrs: true,
+		keyID:   key,
+		elemID:  elem,
+	})
+	return id
+}
+
+func (p *Package) buildStructRecord(id TypeID, name string, hostLayout bool, fields []FieldDesc) typeRecord {
+	cloned := slices.Clone(fields)
+	var offset, maxAlign int64 = 0, 1
+	hasPtrs := false
+	for i := range cloned {
+		f := &cloned[i]
+		p.validateDataTypeID(f.TypeID, false, "AddStructType field")
+		ft := &p.types[f.TypeID]
+		fa := ft.align
+		if fa < 1 {
+			fa = 1
+		}
+		if fa > maxAlign {
+			maxAlign = fa
+		}
+		if f.Offset == 0 && i > 0 {
+			offset = (offset + fa - 1) &^ (fa - 1)
+			f.Offset = offset
+		} else {
+			offset = f.Offset
+		}
+		offset += ft.size
+		if ft.hasPtrs {
+			hasPtrs = true
 		}
 	}
-	for _, rid := range results {
-		if !p.validTypeID(rid) {
-			panic("goir: AddFuncType result TypeID out of range")
+	size := (offset + maxAlign - 1) &^ (maxAlign - 1)
+	return typeRecord{
+		id:         id,
+		kind:       TypeStruct,
+		name:       name,
+		size:       size,
+		align:      maxAlign,
+		hostLayout: hostLayout,
+		hasPtrs:    hasPtrs,
+		fields:     cloned,
+	}
+}
+
+// AddStructType appends a struct type to p (computing offsets/size/align and GC HasPointers).
+func (p *Package) AddStructType(name string, hostLayout bool, fields []FieldDesc) TypeID {
+	p.requireMutable()
+	id := TypeID(len(p.types))
+	p.types = append(p.types, p.buildStructRecord(id, name, hostLayout, fields))
+	return id
+}
+
+func (p *Package) buildInterfaceRecord(id TypeID, name string, methods []MethodDesc) typeRecord {
+	ws, _ := p.layoutWidths()
+	cloned := slices.Clone(methods)
+	for _, m := range cloned {
+		if m.Name == "" {
+			panic("goir: interface method requires non-empty Name")
 		}
+		if !p.validTypeID(m.SigID) || p.types[m.SigID].kind != TypeFunc || p.types[m.SigID].incomplete {
+			panic("goir: interface method SigID must be a valid complete TypeFunc")
+		}
+	}
+	slices.SortFunc(cloned, func(a, b MethodDesc) int {
+		if c := cmp.Compare(a.Name, b.Name); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.PkgPath, b.PkgPath)
+	})
+	for i := 1; i < len(cloned); i++ {
+		if cloned[i].Name == cloned[i-1].Name && cloned[i].PkgPath == cloned[i-1].PkgPath {
+			panic("goir: duplicate method in interface type")
+		}
+	}
+	return typeRecord{
+		id:      id,
+		kind:    TypeInterface,
+		name:    name,
+		size:    2 * ws,
+		align:   ws,
+		hasPtrs: true,
+		methods: cloned,
+	}
+}
+
+// AddInterfaceType appends an interface type to p with canonically sorted methods.
+func (p *Package) AddInterfaceType(name string, methods []MethodDesc) TypeID {
+	p.requireMutable()
+	id := TypeID(len(p.types))
+	p.types = append(p.types, p.buildInterfaceRecord(id, name, methods))
+	return id
+}
+
+func (p *Package) buildFuncRecord(id TypeID, name string, params, results []TypeID, cc directive.CallConv, variadic bool) typeRecord {
+	for _, pid := range params {
+		p.validateDataTypeID(pid, true, "AddFuncType param")
+	}
+	for _, rid := range results {
+		p.validateDataTypeID(rid, true, "AddFuncType result")
 	}
 	ws, as := p.layoutWidths()
 	var size, align int64
 	var hasPtrs bool
 	switch cc {
 	case directive.CallConvGo:
+		if variadic {
+			if len(params) == 0 || p.types[params[len(params)-1]].kind != TypeSlice {
+				panic("goir: Go variadic TypeFunc requires final parameter to be a TypeSlice ([]T)")
+			}
+		}
 		size, align, hasPtrs = 2*ws, ws, true
-	case directive.CallConvCdecl, directive.CallConvStdcall:
+	case directive.CallConvCdecl:
+		size, align, hasPtrs = as, as, false
+	case directive.CallConvStdcall:
+		if variadic {
+			panic("goir: stdcall TypeFunc cannot be variadic")
+		}
 		size, align, hasPtrs = as, as, false
 	default:
 		panic("goir: unsupported CallConv in AddFuncType")
 	}
-	id := TypeID(len(p.types))
-	p.types = append(p.types, typeRecord{
+	return typeRecord{
 		id:       id,
 		kind:     TypeFunc,
+		name:     name,
 		size:     size,
 		align:    align,
 		callConv: cc,
@@ -1286,8 +2004,62 @@ func (p *Package) AddFuncType(params, results []TypeID, cc directive.CallConv, v
 		hasPtrs:  hasPtrs,
 		params:   slices.Clone(params),
 		results:  slices.Clone(results),
+	}
+}
+
+// AddFuncType appends a new TypeFunc signature entry exclusively to p.
+// Go variadic functions (CallConvGo + variadic=true) MUST declare their final
+// parameter as TypeSlice ([]T); GoIR packs variadic arguments into that slice
+// prior to OpCall so every Go call argument is type-checked element-by-element.
+func (p *Package) AddFuncType(params, results []TypeID, cc directive.CallConv, variadic bool) TypeID {
+	p.requireMutable()
+	id := TypeID(len(p.types))
+	p.types = append(p.types, p.buildFuncRecord(id, "", params, results, cc, variadic))
+	return id
+}
+
+// DeclareNamedType reserves an incomplete named TypeID so recursive types
+// (such as `type Recur func(Recur)` or self-referential structs/interfaces)
+// can be constructed via CompleteFuncType / CompleteStructType / CompleteInterfaceType.
+func (p *Package) DeclareNamedType(name string) TypeID {
+	p.requireMutable()
+	if name == "" {
+		panic("goir: DeclareNamedType requires a non-empty canonical type name")
+	}
+	id := TypeID(len(p.types))
+	p.types = append(p.types, typeRecord{
+		id:         id,
+		name:       name,
+		incomplete: true,
 	})
 	return id
+}
+
+func (p *Package) requireIncompleteNamed(id TypeID) string {
+	p.requireMutable()
+	if !p.validTypeID(id) || !p.types[id].incomplete {
+		panic("goir: Complete*Type requires an incomplete TypeID created by DeclareNamedType")
+	}
+	return p.types[id].name
+}
+
+// CompleteFuncType completes a forward-declared recursive named function type
+// (e.g., `type Recur func(Recur)`).
+func (p *Package) CompleteFuncType(id TypeID, params, results []TypeID, cc directive.CallConv, variadic bool) {
+	name := p.requireIncompleteNamed(id)
+	p.types[id] = p.buildFuncRecord(id, name, params, results, cc, variadic)
+}
+
+// CompleteStructType completes a forward-declared named struct type.
+func (p *Package) CompleteStructType(id TypeID, hostLayout bool, fields []FieldDesc) {
+	name := p.requireIncompleteNamed(id)
+	p.types[id] = p.buildStructRecord(id, name, hostLayout, fields)
+}
+
+// CompleteInterfaceType completes a forward-declared named interface type.
+func (p *Package) CompleteInterfaceType(id TypeID, methods []MethodDesc) {
+	name := p.requireIncompleteNamed(id)
+	p.types[id] = p.buildInterfaceRecord(id, name, methods)
 }
 
 // NewFuncBuilder creates a single-owner mutable *FuncBuilder bound to p (to be
@@ -1394,8 +2166,12 @@ func typesMatchSeen(a, b Type, seen map[[2]*typeRecord]bool) bool {
 	if !a.Valid() || !b.Valid() {
 		return !a.Valid() && !b.Valid()
 	}
-	if a.pkg == b.pkg && a.rec.id == b.rec.id {
+	// Fast path: identical TypeID within the same Package or inherited frozen prefix.
+	if a.rec.id == b.rec.id && (a.pkg == b.pkg || a.pkg.sharesPrefixAt(b.pkg, a.rec.id)) {
 		return true
+	}
+	if a.rec.incomplete || b.rec.incomplete {
+		return false
 	}
 	if a.rec.kind != b.rec.kind || a.rec.size != b.rec.size || a.rec.align != b.rec.align ||
 		a.rec.hostLayout != b.rec.hostLayout || a.rec.callConv != b.rec.callConv ||
@@ -1403,38 +2179,64 @@ func typesMatchSeen(a, b Type, seen map[[2]*typeRecord]bool) bool {
 		a.rec.chanDir != b.rec.chanDir || a.rec.name != b.rec.name {
 		return false
 	}
+
+	// Register visited (a, b) pair BEFORE descending into ANY composite/recursive type
+	// (including TypeFunc, TypeMap, TypeInterface, TypeStruct, pointers/slices/etc.).
+	markVisited := func() bool {
+		pair := [2]*typeRecord{a.rec, b.rec}
+		if seen[pair] {
+			return true
+		}
+		if seen == nil {
+			seen = make(map[[2]*typeRecord]bool)
+		}
+		seen[pair] = true
+		return false
+	}
+
 	switch a.rec.kind {
 	case TypePointer, TypeArray, TypeSlice, TypeChan, TypeVector:
-		pair := [2]*typeRecord{a.rec, b.rec}
-		if seen[pair] {
+		if markVisited() {
 			return true
 		}
-		if seen == nil {
-			seen = make(map[[2]*typeRecord]bool)
-		}
-		seen[pair] = true
 		return typesMatchSeen(a.Elem(), b.Elem(), seen)
 	case TypeMap:
-		return typesMatchSeen(a.Key(), b.Key(), seen) && typesMatchSeen(a.Elem(), b.Elem(), seen)
-	case TypeStruct:
-		pair := [2]*typeRecord{a.rec, b.rec}
-		if seen[pair] {
+		if markVisited() {
 			return true
 		}
-		if seen == nil {
-			seen = make(map[[2]*typeRecord]bool)
+		return typesMatchSeen(a.Key(), b.Key(), seen) && typesMatchSeen(a.Elem(), b.Elem(), seen)
+	case TypeStruct:
+		if markVisited() {
+			return true
 		}
-		seen[pair] = true
 		if len(a.rec.fields) != len(b.rec.fields) {
 			return false
 		}
 		for i := range a.rec.fields {
-			if a.rec.fields[i].Name != b.rec.fields[i].Name || a.rec.fields[i].Offset != b.rec.fields[i].Offset ||
+			af, bf := a.rec.fields[i], b.rec.fields[i]
+			if af.Name != bf.Name || af.Offset != bf.Offset || af.Embedded != bf.Embedded || af.Tag != bf.Tag ||
 				!typesMatchSeen(a.FieldType(i), b.FieldType(i), seen) {
 				return false
 			}
 		}
+	case TypeInterface:
+		if markVisited() {
+			return true
+		}
+		if len(a.rec.methods) != len(b.rec.methods) {
+			return false
+		}
+		for i := range a.rec.methods {
+			am, bm := a.rec.methods[i], b.rec.methods[i]
+			if am.Name != bm.Name || am.PkgPath != bm.PkgPath ||
+				!typesMatchSeen(a.MethodSig(i), b.MethodSig(i), seen) {
+				return false
+			}
+		}
 	case TypeFunc:
+		if markVisited() {
+			return true
+		}
 		if len(a.rec.params) != len(b.rec.params) || len(a.rec.results) != len(b.rec.results) {
 			return false
 		}
@@ -1453,10 +2255,12 @@ func typesMatchSeen(a, b Type, seen map[[2]*typeRecord]bool) bool {
 }
 
 // VerifyCalls checks that every same-package OpCall instruction in p matches its
-// resolved callee's current signature (argument arity, fixed-parameter types,
-// and result type). Called automatically by Verify() and Freeze() so a pass
-// cannot publish a derived package after changing a callee's signature without
-// updating its callers.
+// resolved callee's current signature:
+//   - CallConvGo (including Go variadic functions whose final parameter is []T):
+//     exact argument count and element-by-element parameter & result type match.
+//   - CallConvCdecl variadic: at least len(params) arguments, exact fixed-prefix
+//     type checks, and non-void/non-mem trailing arguments.
+//   - Memory token (if present) must have TypeMem; data args must be non-void/non-mem.
 func (p *Package) VerifyCalls() error {
 	if p == nil {
 		return nil
@@ -1469,6 +2273,24 @@ func (p *Package) VerifyCalls() error {
 				continue
 			}
 			val := Value{rec: vd, fn: fnRec}
+			if vd.mem != ssa.NoValue {
+				memVal := fn.Value(vd.mem)
+				if !memVal.IsMemToken() {
+					return fmt.Errorf("goir: call in %s (v%d) mem operand v%d has kind=%v, want TypeMem",
+						fn.Sym(), vd.id, vd.mem, memVal.Type().Kind())
+				}
+			}
+			if val.Type().IsMem() {
+				return fmt.Errorf("goir: call in %s (v%d) cannot produce TypeMem", fn.Sym(), vd.id)
+			}
+			for i := range val.NumArgs() {
+				argVal := val.Arg(i)
+				if argVal.IsMemToken() || argVal.Type().Kind() == TypeVoid {
+					return fmt.Errorf("goir: call in %s (v%d) arg %d has disallowed kind=%v",
+						fn.Sym(), vd.id, i, argVal.Type().Kind())
+				}
+			}
+
 			calleeSym := val.SymName()
 			callee := p.Func(calleeSym)
 			if !callee.Valid() {
@@ -1477,20 +2299,17 @@ func (p *Package) VerifyCalls() error {
 			sig := callee.Sig()
 			nParams := sig.NumParams()
 			gotArgs := val.NumArgs()
-			if sig.IsVariadic() {
-				if nParams == 0 || gotArgs < nParams-1 {
-					return fmt.Errorf("goir: call in %s (v%d) to variadic %s passes %d args, want at least %d",
-						fn.Sym(), vd.id, calleeSym, gotArgs, max(0, nParams-1))
+			isNativeVariadic := sig.IsNativeFunc() && sig.IsVariadic()
+			if isNativeVariadic {
+				if gotArgs < nParams {
+					return fmt.Errorf("goir: call in %s (v%d) to variadic native %s passes %d args, want at least %d",
+						fn.Sym(), vd.id, calleeSym, gotArgs, nParams)
 				}
 			} else if gotArgs != nParams {
 				return fmt.Errorf("goir: call in %s (v%d) to %s passes %d args, want %d",
 					fn.Sym(), vd.id, calleeSym, gotArgs, nParams)
 			}
-			fixedParams := nParams
-			if sig.IsVariadic() {
-				fixedParams = nParams - 1
-			}
-			for i := range fixedParams {
+			for i := range nParams {
 				argVal := val.Arg(i)
 				if !typesMatch(argVal.Type(), sig.Param(i)) {
 					return fmt.Errorf("goir: call in %s (v%d) to %s arg %d type kind=%v size=%d, want kind=%v size=%d",
@@ -1526,12 +2345,116 @@ func (p *Package) VerifyCalls() error {
 	return nil
 }
 
+func verifyFuncGoIR(fn Func) error {
+	if !fn.Valid() {
+		return fmt.Errorf("goir: invalid Func")
+	}
+	if fn.IsDecl() {
+		return nil // Function declaration (0 blocks): no CFG to validate.
+	}
+	rec := fn.rec
+	sig := fn.Sig()
+	seenParamIdx := make(map[int64]bool, sig.NumParams())
+
+	for bi := range rec.blocks {
+		b := &rec.blocks[bi]
+		// Validate terminator kind, arity, and operand/return types.
+		switch b.term {
+		case TermBr:
+			if len(b.termArgs) != 0 || len(b.targets) != 1 || len(b.swCases) != 0 {
+				return fmt.Errorf("goir: %s b%d TermBr invalid shape", fn.Sym(), bi)
+			}
+		case TermCondBr:
+			if len(b.termArgs) != 1 || len(b.targets) != 2 || len(b.swCases) != 0 {
+				return fmt.Errorf("goir: %s b%d TermCondBr invalid shape", fn.Sym(), bi)
+			}
+			if fn.Value(b.termArgs[0]).Type().Kind() != TypeBool {
+				return fmt.Errorf("goir: %s b%d TermCondBr cond must be TypeBool", fn.Sym(), bi)
+			}
+		case TermSwitch:
+			if len(b.termArgs) != 1 || len(b.targets) != 1+len(b.swCases) {
+				return fmt.Errorf("goir: %s b%d TermSwitch invalid shape", fn.Sym(), bi)
+			}
+			if !isIntKind(fn.Value(b.termArgs[0]).Type().Kind()) {
+				return fmt.Errorf("goir: %s b%d TermSwitch tag must be integer", fn.Sym(), bi)
+			}
+		case TermRet:
+			if len(b.targets) != 0 || len(b.swCases) != 0 || len(b.termArgs) != sig.NumResults() {
+				return fmt.Errorf("goir: %s b%d TermRet invalid return count (%d vs %d)", fn.Sym(), bi, len(b.termArgs), sig.NumResults())
+			}
+			for i, rv := range b.termArgs {
+				if !typesMatch(fn.Value(rv).Type(), sig.Result(i)) {
+					return fmt.Errorf("goir: %s b%d TermRet result %d type mismatch", fn.Sym(), bi, i)
+				}
+			}
+		case TermPanic:
+			if len(b.termArgs) != 1 || len(b.targets) != 0 || len(b.swCases) != 0 {
+				return fmt.Errorf("goir: %s b%d TermPanic invalid shape", fn.Sym(), bi)
+			}
+		case TermUnreachable:
+			if len(b.termArgs) != 0 || len(b.targets) != 0 || len(b.swCases) != 0 {
+				return fmt.Errorf("goir: %s b%d TermUnreachable invalid shape", fn.Sym(), bi)
+			}
+		default:
+			return fmt.Errorf("goir: %s b%d missing or invalid terminator (%d)", fn.Sym(), bi, b.term)
+		}
+
+		for _, vid := range b.values {
+			vd := &rec.values[vid]
+			val := Value{rec: vd, fn: rec}
+			switch vd.op {
+			case OpInitMem:
+				if !val.IsMemToken() {
+					return fmt.Errorf("goir: %s v%d OpInitMem must have TypeMem", fn.Sym(), vid)
+				}
+			case OpParam:
+				if bi != 0 {
+					return fmt.Errorf("goir: %s v%d OpParam must reside in entry block 0", fn.Sym(), vid)
+				}
+				if vd.auxInt < 0 || vd.auxInt >= int64(sig.NumParams()) {
+					return fmt.Errorf("goir: %s v%d OpParam index %d out of range [0, %d)", fn.Sym(), vid, vd.auxInt, sig.NumParams())
+				}
+				if seenParamIdx[vd.auxInt] {
+					return fmt.Errorf("goir: %s duplicate OpParam index %d", fn.Sym(), vd.auxInt)
+				}
+				seenParamIdx[vd.auxInt] = true
+				if !typesMatch(val.Type(), sig.Param(int(vd.auxInt))) {
+					return fmt.Errorf("goir: %s v%d OpParam[%d] type mismatch", fn.Sym(), vid, vd.auxInt)
+				}
+			case OpPhi:
+				if val.NumArgs() != len(b.preds) {
+					return fmt.Errorf("goir: %s v%d OpPhi arg count %d != preds %d", fn.Sym(), vid, val.NumArgs(), len(b.preds))
+				}
+				for k := range val.NumArgs() {
+					if !typesMatch(val.Arg(k).Type(), val.Type()) {
+						return fmt.Errorf("goir: %s v%d OpPhi arg %d type mismatch", fn.Sym(), vid, k)
+					}
+				}
+			}
+		}
+	}
+	return fn.DomTree().VerifySSA(fn)
+}
+
+// Verify performs complete read-only publication validation across p:
+//  1. All forward-declared named types have been completed.
+//  2. All same-package OpCall sites match their callee's current signature.
+//  3. Every defined function (NumBlocks() > 0) has valid terminators, valid
+//     OpParam/OpInitMem/OpPhi invariants, and passes ssa.BuildDomTree().VerifySSA().
 func (p *Package) Verify() error {
+	if p == nil {
+		return nil
+	}
+	for i := range p.types {
+		if p.types[i].incomplete {
+			return fmt.Errorf("goir: incomplete forward-declared type %q (TypeID %d)", p.types[i].name, i)
+		}
+	}
 	if err := p.VerifyCalls(); err != nil {
 		return err
 	}
 	for _, rec := range p.funcs {
-		if err := (Func{rec: rec}).Verify(); err != nil {
+		if err := verifyFuncGoIR(Func{rec: rec}); err != nil {
 			return err
 		}
 	}
