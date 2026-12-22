@@ -128,6 +128,8 @@ type taskRecord struct {
 	fn        uintptr
 	arg       uintptr
 	tcb       *taskTCB // the handle the blob sees (pxTopOfStack at +0)
+	delays    uint32   // task_delay calls: a zero means the task body never
+	recvs     uint32   // reached a sleep loop / recv loop at all
 }
 
 var (
@@ -693,6 +695,9 @@ func queueRecv(h uintptr, item uintptr, tickMs uint32) bool {
 	blkEnter("qrecv")
 	defer blkLeave("qrecv")
 	qrCount++
+	if t := curTaskValue(); t != 0 && int(t) <= len(tasks) {
+		tasks[t-1].recvs++
+	}
 	q := queueByHandle(h)
 	if q == nil || item == 0 {
 		return false
@@ -1170,6 +1175,18 @@ var (
 	timerFireCount int
 	timerLastDump  time.Time
 )
+
+// TaskStats prints one line per library task with its delay/recv call
+// counts. A task whose body is running its poll loop shows both counters
+// climbing; a task parked on a primitive it never wakes from shows zeros.
+func TaskStats() {
+	taskMu.Lock()
+	defer taskMu.Unlock()
+	for _, t := range tasks {
+		println("bt-raw: task id=", int(t.id), "name=", t.name,
+			"delays=", int(t.delays), "recvs=", int(t.recvs))
+	}
+}
 
 // TimerStats prints the timer callback count and worst-case lateness.
 func TimerStats() {

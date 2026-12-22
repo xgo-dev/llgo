@@ -81,6 +81,17 @@ func LockBSSID(bssid [6]uint8, channel int) {
 // promiscuous tap if the TX engine is alive.
 func TxProbe() { n := txProbe(); println("[wifi] tx probe sent", n) }
 
+// BlockStats and TaskStats surface the bluedroid OSAL's blocking/queue
+// and per-task counters for the wifi bring-up diagnostics.
+func BlockStats() { bluedroidBlkStats() }
+func TaskStats() { bluedroidTaskStats() }
+
+//go:linkname bluedroidBlkStats github.com/xgo-dev/llgo/pkg/esp/internal/bluedroid.BlkStats
+func bluedroidBlkStats()
+
+//go:linkname bluedroidTaskStats github.com/xgo-dev/llgo/pkg/esp/internal/bluedroid.TaskStats
+func bluedroidTaskStats()
+
 // PromProbe toggles the auth-phase promiscuous tap (see s31_wifi.c): while
 // enabled, every management frame reaches the console with its subtype,
 // both MACs, and RSSI - the auth-response hunt evidence.

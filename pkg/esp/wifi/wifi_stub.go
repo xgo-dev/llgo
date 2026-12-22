@@ -109,6 +109,9 @@ func lockBSSID(bssid *uint8, channel int32) int32 { return errUnsupported }
 
 func LockBSSID(bssid [6]uint8, channel int) {}
 
+func BlockStats() {}
+func TaskStats() {}
+
 // gosched is a no-op on the host: the stub build never runs the subscriber
 // poller, and the host scheduler has no fibers to hand off to.
 func gosched() {}

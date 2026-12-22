@@ -185,6 +185,9 @@ func osalTaskDelay(tickMs uint32) {
 	if tickMs == 0 {
 		return
 	}
+	if t := curTaskValue(); t != 0 && int(t) <= len(tasks) {
+		tasks[t-1].delays++
+	}
 	prev := curTaskValue()
 	parkIdle()
 	time.Sleep(time.Duration(tickMs) * time.Millisecond)
