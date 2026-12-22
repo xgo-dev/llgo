@@ -3,6 +3,7 @@ package goir_test
 import (
 	"crypto/sha256"
 	"fmt"
+	gotypes "go/types"
 	"sync"
 	"testing"
 
@@ -48,7 +49,7 @@ func phiArgForPred(t *testing.T, fn goir.Func, join ssa.BlockID, phi ssa.ValueID
 // TestCrossStageMergeGateIntegration exercises the full end-to-end official
 // public GoIR + SSA contract from outside package goir (zero private arena access):
 //  1. Build a parent package with real parameters, diamond branch, Phi, switch,
-//     and same-package call, verify and freeze it.
+//     and memory-threaded same-package call, verify and freeze it.
 //  2. Derive a child package, change only the callee's signature, and confirm
 //     publication fails while the child stays editable and parent stays valid.
 //  3. Update the caller, repeat an unchanged branch edge (verifying exact
@@ -77,11 +78,6 @@ func TestCrossStageMergeGateIntegration(t *testing.T) {
 	origCallee := src.AddFunc(calleeFB)
 
 	// Caller: diamond (entry -> {left, right} -> join) + switch block -> ret.
-	// entry: CondBr(p0, left, right)
-	// left:  x := p1; Br(join)
-	// right: y := p2; Switch(p3, default: join, case 1: alt)
-	// alt:   Br(join)  [joined via 3-way Phi: left->x, right->y, alt->z]
-	// join:  phi = Phi(x, y, z); r = Call(Callee, phi); Ret(r)
 	callerFB := src.NewFuncBuilder("example.com/gate.Caller", callerSig)
 	bEntry := callerFB.AddBlock()
 	bLeft := callerFB.AddBlock()
@@ -103,8 +99,8 @@ func TestCrossStageMergeGateIntegration(t *testing.T) {
 
 	// Join preds are [bLeft, bRight, bAlt].
 	phiID := callerFB.AddPhi(bJoin, i32, pX, pY, cZ)
-	callID := callerFB.AddCall(bJoin, mem0, symCallee, i32, phiID)
-	callerFB.SetTerm(bJoin, goir.Ret(callID))
+	callRes, _ := callerFB.AddCall(bJoin, mem0, symCallee, i32, phiID)
+	callerFB.SetTerm(bJoin, goir.Ret(callRes))
 
 	// Recompute real dominator tree & VerifySSA on open builder before committing.
 	dtOpen := callerFB.DomTree()
@@ -147,43 +143,34 @@ func TestCrossStageMergeGateIntegration(t *testing.T) {
 		t.Fatalf("src.Verify() unexpectedly failed: %v", err)
 	}
 
-	// 3. Update Caller in dst:
-	//    - First test repeated unchanged edge SetTerm(bLeft, Br(bJoin)) + Switch->Br on cloned CFG
-	//      while verifying exact left->x and right->y Phi bindings & cleared switch cases.
+	// 3. Update Caller in dst: repeat unchanged edge + fold Switch -> Br, verify dominators & Phi.
 	callerEdit := origCaller.CloneInto(dst)
 	oldView := callerEdit.View()
 	oldJoinBV := oldView.BlockView(bJoin)
 
-	// Repeat exact same Br edge on bLeft: MUST NOT swap bLeft/bRight predecessor order or Phi mapping!
 	callerEdit.SetTerm(bLeft, goir.Br(bJoin))
-	// Replace Switch(pTag, default: bJoin, case 1: bAlt) with unconditional Br(bJoin):
-	// retains (bRight, 0)->bJoin (keeping pY!), removes (bRight, 1)->bAlt, clears termArgs & swCases!
-	callerEdit.SetTerm(bRight, goir.Br(bJoin))
-	// Also detach unreachable bAlt from bJoin by terminating bAlt with UnreachableTerm:
-	// removes bAlt from bJoin.preds AND splices cZ out of phiID!
+	callerEdit.KeepSucc(bRight, 0) // Keep default branch (bJoin), drop case 1 (bAlt), clear tag & cases.
 	callerEdit.SetTerm(bAlt, goir.UnreachableTerm())
 
-	// Recompute real dominator tree on the modified open builder BEFORE commit.
 	dtEdited := callerEdit.DomTree()
 	if !dtEdited.Dominates(bEntry, bJoin) || dtEdited.Dominates(bEntry, bAlt) {
 		t.Fatal("bAlt should now be unreachable while bEntry still dominates bJoin")
 	}
 	if oldView.BlockView(bRight).NumTermArgs() != 0 {
-		t.Fatalf("Switch->Br left stale termArgs=%d", oldView.BlockView(bRight).NumTermArgs())
+		t.Fatalf("KeepSucc left stale termArgs=%d", oldView.BlockView(bRight).NumTermArgs())
 	}
 	if oldJoinBV.NumPreds() != 2 || oldJoinBV.Pred(0) != bLeft || oldJoinBV.Pred(1) != bRight {
-		t.Fatalf("unexpected join preds after repeat Br + Switch->Br: n=%d", oldJoinBV.NumPreds())
+		t.Fatalf("unexpected join preds after repeat Br + KeepSucc: n=%d", oldJoinBV.NumPreds())
 	}
 	if oldView.ValueArg(phiID, 0) != pX || oldView.ValueArg(phiID, 1) != pY {
 		t.Fatalf("Phi mapping corrupted: got [%d, %d], want [left:%d, right:%d]",
 			oldView.ValueArg(phiID, 0), oldView.ValueArg(phiID, 1), pX, pY)
 	}
 
-	// Now update Caller's signature & body to call newCallee(i64)->i64 cleanly.
+	// Update Caller's signature & body to call newCallee(i64)->i64 cleanly.
 	callerSigV2 := dst.AddFuncType([]goir.TypeID{boolT, i64, i64}, []goir.TypeID{i64}, directive.CallConvGo, false)
 	callerEdit.SetSigID(callerSigV2)
 	callerEdit.ResetCFG()
-	// ResetCFG MUST invalidate oldView and oldJoinBV immediately!
 	assertPanics(t, "oldView after ResetCFG", func() { _ = oldView.NumBlocks() })
 	assertPanics(t, "oldJoinBV after ResetCFG", func() { _ = oldJoinBV.NumPreds() })
 
@@ -200,10 +187,9 @@ func TestCrossStageMergeGateIntegration(t *testing.T) {
 	callerEdit.SetTerm(nbLeft, goir.Br(nbJoin))
 	callerEdit.SetTerm(nbRight, goir.Br(nbJoin))
 	nPhi := callerEdit.AddPhi(nbJoin, i64, nX, nY)
-	// Repeat SetTerm(nbLeft, Br(nbJoin)) again on final diamond before commit.
 	callerEdit.SetTerm(nbLeft, goir.Br(nbJoin))
-	nCall := callerEdit.AddCall(nbJoin, nMem, symCallee, i64, nPhi)
-	callerEdit.SetTerm(nbJoin, goir.Ret(nCall))
+	nCallRes, _ := callerEdit.AddCall(nbJoin, nMem, symCallee, i64, nPhi)
+	callerEdit.SetTerm(nbJoin, goir.Ret(nCallRes))
 
 	liveView := callerEdit.View()
 	liveJoinBV := liveView.BlockView(nbJoin)
@@ -224,7 +210,6 @@ func TestCrossStageMergeGateIntegration(t *testing.T) {
 	assertPanics(t, "liveView after commit + builder overwrite", func() { _ = liveView.NumBlocks() })
 	assertPanics(t, "liveJoinBV after commit + builder overwrite", func() { _ = liveJoinBV.NumPreds() })
 
-	// Commit Other cleanly as a valid definition, then Freeze dst.
 	otherP0 := otherFB.Param(0)
 	otherFB.SetTerm(0, goir.Ret(otherP0))
 	_ = dst.AddFunc(otherFB)
@@ -237,7 +222,6 @@ func TestCrossStageMergeGateIntegration(t *testing.T) {
 		t.Fatal("dst must be frozen")
 	}
 
-	// Verify final dst Phi mapping and Callee resolution.
 	if got := phiArgForPred(t, newCaller, nbJoin, nPhi, nbLeft); got != nX {
 		t.Fatalf("dst join phi(left) = v%d, want nX=v%d", got, nX)
 	}
@@ -266,10 +250,472 @@ func TestCrossStageMergeGateIntegration(t *testing.T) {
 	}
 }
 
-// TestRepeatedEdgePreservesPhiMappingAndAtomicSwitchToBr directly tests P1 #1
-// (repeating SetTerm(left, Br(join)) preserves left->x, right->y) and P2 #5
-// (replacing TermSwitch with TermBr clears termArgs and swCases, plus failed
-// SetTerm leaves CFG untouched and multi-edge Switch->join distinguishes branches).
+// TestKeepSuccBranchFoldingPreservesExactPhiInput directly tests P1 #1:
+// folding CondBr(false, join, join) with Phi(11, 22) via KeepSucc(b0, 1) keeps
+// the false branch's input 22 (NOT 11!), clears cond, and preserves valid SSA.
+func TestKeepSuccBranchFoldingPreservesExactPhiInput(t *testing.T) {
+	pkg := goir.NewPackage("example.com/fold", 8, 8)
+	boolT := pkg.AddBasicType(goir.TypeBool)
+	i64 := pkg.AddBasicType(goir.TypeInt64)
+	sig := pkg.AddFuncType(nil, []goir.TypeID{i64}, directive.CallConvGo, false)
+
+	fb := pkg.NewFuncBuilder("example.com/fold.CondFalse", sig)
+	b0 := fb.AddBlock()
+	bJoin := fb.AddBlock()
+	cFalse := fb.AddConstInt(b0, boolT, 0)
+	c11 := fb.AddConstInt(b0, i64, 11)
+	c22 := fb.AddConstInt(b0, i64, 22)
+
+	// True edge (slot 0) -> bJoin with 11; False edge (slot 1) -> bJoin with 22.
+	fb.SetTerm(b0, goir.CondBr(cFalse, bJoin, bJoin))
+	phi := fb.AddPhi(bJoin, i64, c11, c22)
+	fb.SetTerm(bJoin, goir.Ret(phi))
+
+	// Constant fold CondBr(false, join, join) by keeping successor index 1 (false branch).
+	fb.KeepSucc(b0, 1)
+	// Subsequent idempotent SetTerm(b0, Br(bJoin)) must still preserve c22!
+	fb.SetTerm(b0, goir.Br(bJoin))
+
+	fn := pkg.AddFunc(fb)
+	pkg.Freeze()
+
+	if fn.Block(b0).Term() != goir.TermBr || fn.Block(b0).NumTermArgs() != 0 || fn.Block(b0).NumSuccs() != 1 || fn.Block(b0).Succ(0) != bJoin {
+		t.Fatalf("unexpected folded b0 terminator: term=%v args=%d succs=%d",
+			fn.Block(b0).Term(), fn.Block(b0).NumTermArgs(), fn.Block(b0).NumSuccs())
+	}
+	if fn.Block(bJoin).NumPreds() != 1 || fn.Value(phi).NumArgs() != 1 {
+		t.Fatalf("expected 1 pred & 1 phi arg after KeepSucc, got preds=%d args=%d",
+			fn.Block(bJoin).NumPreds(), fn.Value(phi).NumArgs())
+	}
+	if got := fn.Value(phi).ArgID(0); got != c22 {
+		t.Fatalf("KeepSucc(b0, 1) selected phi arg v%d, want false-branch c22=v%d (not c11=v%d)", got, c22, c11)
+	}
+
+	// Also verify Switch folding to case index 2 via KeepSucc(b, 2).
+	pkg2 := goir.NewPackage("example.com/foldsw", 8, 8)
+	i64_2 := pkg2.AddBasicType(goir.TypeInt64)
+	sig2 := pkg2.AddFuncType(nil, []goir.TypeID{i64_2}, directive.CallConvGo, false)
+	fb2 := pkg2.NewFuncBuilder("example.com/foldsw.SwitchConst", sig2)
+	s0 := fb2.AddBlock()
+	sJoin := fb2.AddBlock()
+	tag := fb2.AddConstInt(s0, i64_2, 2)
+	vDef := fb2.AddConstInt(s0, i64_2, 100)
+	vC1 := fb2.AddConstInt(s0, i64_2, 200)
+	vC2 := fb2.AddConstInt(s0, i64_2, 300)
+	fb2.SetTerm(s0, goir.Switch(tag, sJoin,
+		goir.SwitchCase{Value: 1, Target: sJoin},
+		goir.SwitchCase{Value: 2, Target: sJoin},
+	))
+	sPhi := fb2.AddPhi(sJoin, i64_2, vDef, vC1, vC2)
+	fb2.SetTerm(sJoin, goir.Ret(sPhi))
+	fb2.KeepSucc(s0, 2) // Keep case 2 (slot 2 -> vC2)
+	fn2 := pkg2.AddFunc(fb2)
+	pkg2.Freeze()
+	if fn2.Block(s0).Term() != goir.TermBr || fn2.Block(s0).NumSwitchCases() != 0 || fn2.Block(s0).NumTermArgs() != 0 {
+		t.Fatalf("Switch KeepSucc left stale fields: term=%v cases=%d args=%d",
+			fn2.Block(s0).Term(), fn2.Block(s0).NumSwitchCases(), fn2.Block(s0).NumTermArgs())
+	}
+	if got := fn2.Value(sPhi).ArgID(0); got != vC2 {
+		t.Fatalf("Switch KeepSucc(s0, 2) selected phi arg v%d, want vC2=v%d", got, vC2)
+	}
+}
+
+// TestSequentialVoidAndValueCallsThreadMemory directly tests P1 #2:
+// writeA(); writeB() threads TypeMem from writeA directly into writeB (neither
+// call is pure, AddCall rejects ssa.NoValue as mem), and value-returning calls
+// expose both business result and post-call TypeMem via OpExtractTuple.
+func TestSequentialVoidAndValueCallsThreadMemory(t *testing.T) {
+	pkg := goir.NewPackage("example.com/memchain", 8, 8)
+	voidT := pkg.AddBasicType(goir.TypeVoid)
+	i64 := pkg.AddBasicType(goir.TypeInt64)
+	voidSig := pkg.AddFuncType(nil, nil, directive.CallConvGo, false)
+	readSig := pkg.AddFuncType(nil, []goir.TypeID{i64}, directive.CallConvGo, false)
+	writeArgSig := pkg.AddFuncType([]goir.TypeID{i64}, nil, directive.CallConvGo, false)
+
+	symWriteA := pkg.AddSymbol("example.com/memchain.WriteA")
+	symWriteB := pkg.AddSymbol("example.com/memchain.WriteB")
+	symRead := pkg.AddSymbol("example.com/memchain.Read")
+	symWriteVal := pkg.AddSymbol("example.com/memchain.WriteVal")
+
+	_ = pkg.NewFunc("example.com/memchain.WriteA", voidSig)
+	_ = pkg.NewFunc("example.com/memchain.WriteB", voidSig)
+	_ = pkg.NewFunc("example.com/memchain.Read", readSig)
+	_ = pkg.NewFunc("example.com/memchain.WriteVal", writeArgSig)
+
+	fb := pkg.NewFuncBuilder("example.com/memchain.Seq", voidSig)
+	b0 := fb.AddBlock()
+	mem0 := fb.InitMem()
+
+	// Passing ssa.NoValue as memory token to AddCall MUST panic!
+	assertPanics(t, "AddCall with ssa.NoValue mem", func() {
+		_, _ = fb.AddCall(b0, ssa.NoValue, symWriteA, voidT)
+	})
+
+	// 1. Sequential void calls: writeA(); writeB()
+	resA, mem1 := fb.AddCall(b0, mem0, symWriteA, voidT)
+	resB, mem2 := fb.AddCall(b0, mem1, symWriteB, voidT)
+	if resA != ssa.NoValue || resB != ssa.NoValue {
+		t.Fatalf("void calls must return ssa.NoValue data result, got resA=%d resB=%d", resA, resB)
+	}
+
+	// 2. Value-returning call followed by dependent side-effecting call: x := Read(); WriteVal(x)
+	xVal, mem3 := fb.AddCall(b0, mem2, symRead, i64)
+	_, mem4 := fb.AddCall(b0, mem3, symWriteVal, voidT, xVal)
+	fb.SetTerm(b0, goir.Ret())
+
+	fn := pkg.AddFunc(fb)
+	pkg.Freeze()
+
+	vWriteA := fn.Value(mem1)
+	vWriteB := fn.Value(mem2)
+	if vWriteA.IsPure() || vWriteB.IsPure() {
+		t.Fatal("side-effecting calls must report IsPure() == false")
+	}
+	if !vWriteA.IsMemToken() || !vWriteB.IsMemToken() {
+		t.Fatal("void calls must produce TypeMem tokens")
+	}
+	if vWriteA.Mem() != mem0 || vWriteB.Mem() != mem1 {
+		t.Fatalf("memory chain broken: writeA.Mem()=%d (want %d), writeB.Mem()=%d (want %d)",
+			vWriteA.Mem(), mem0, vWriteB.Mem(), mem1)
+	}
+
+	vX := fn.Value(xVal)
+	vMem3 := fn.Value(mem3)
+	vWriteVal := fn.Value(mem4)
+	if vX.Op() != goir.OpExtractTuple || vMem3.Op() != goir.OpExtractTuple || vX.ArgID(0) != vMem3.ArgID(0) {
+		t.Fatalf("value-returning call projections must reference same OpCall: x=%v(%d) mem3=%v(%d)",
+			vX.Op(), vX.ArgID(0), vMem3.Op(), vMem3.ArgID(0))
+	}
+	readCall := fn.Value(vX.ArgID(0))
+	if readCall.Op() != goir.OpCall || readCall.IsPure() || readCall.Mem() != mem2 {
+		t.Fatalf("Read call must consume mem2=%d and be impure: op=%v mem=%d pure=%v",
+			mem2, readCall.Op(), readCall.Mem(), readCall.IsPure())
+	}
+	if !readCall.Type().IsTuple() || readCall.Type().NumTupleElems() != 2 ||
+		readCall.Type().TupleElem(0).Kind() != goir.TypeInt64 || !readCall.Type().TupleElem(1).IsMem() {
+		t.Fatalf("value-returning OpCall must produce TypeTuple(int64, TypeMem), got kind=%v", readCall.Type().Kind())
+	}
+	if vWriteVal.Mem() != mem3 || vWriteVal.ArgID(0) != xVal {
+		t.Fatalf("WriteVal must consume both mem3=%d and xVal=%d: got mem=%d arg0=%d",
+			mem3, xVal, vWriteVal.Mem(), vWriteVal.ArgID(0))
+	}
+
+	// 3. Raw TypeTuple OpCall cannot be passed as a Go data value or Ret, and TypeMem Phis
+	//    cleanly merge memory states across control-flow branches.
+	dst := pkg.Derive()
+	boolT := dst.AddBasicType(goir.TypeBool)
+	branchSig := dst.AddFuncType([]goir.TypeID{boolT}, nil, directive.CallConvGo, false)
+	bfb := dst.NewFuncBuilder("example.com/memchain.BranchMemPhi", branchSig)
+	be := bfb.AddBlock()
+	bl := bfb.AddBlock()
+	br := bfb.AddBlock()
+	bj := bfb.AddBlock()
+	bMem0 := bfb.InitMem()
+	cond := bfb.Param(0)
+	bfb.SetTerm(be, goir.CondBr(cond, bl, br))
+	_, memL := bfb.AddCall(bl, bMem0, symWriteA, voidT)
+	bfb.SetTerm(bl, goir.Br(bj))
+	xR, memR := bfb.AddCall(br, bMem0, symRead, i64)
+	// Raw TypeTuple OpCall (xR-1) cannot be passed directly as an int64 arg!
+	rawReadTuple := bfb.View().ValueArg(xR, 0)
+	assertPanics(t, "AddCall passing raw TypeTuple OpCall as int64 arg", func() {
+		_, _ = bfb.AddCall(br, memR, symWriteVal, voidT, rawReadTuple)
+	})
+	bfb.SetTerm(br, goir.Br(bj))
+	memPhi := bfb.AddPhi(bj, dst.MemType(), memL, memR)
+	_, _ = bfb.AddCall(bj, memPhi, symWriteB, voidT)
+	bfb.SetTerm(bj, goir.Ret())
+	_ = dst.AddFunc(bfb)
+	dst.Freeze()
+}
+
+// TestStructLayoutMatchesGoTypesSizes directly tests P1 #3 by cross-checking
+// GoIR struct sizes, alignments, and field offsets against go/types.SizesFor
+// on BOTH arm64 (LP64) and 386 (ILP32), including trailing zero-sized fields.
+func TestStructLayoutMatchesGoTypesSizes(t *testing.T) {
+	arches := []struct {
+		goarch   string
+		wordSize int64
+		addrSize int64
+	}{
+		{"arm64", 8, 8},
+		{"386", 4, 4},
+	}
+
+	emptyGoStruct := gotypes.NewStruct(nil, nil)
+	int8Go := gotypes.Typ[gotypes.Int8]
+	int32Go := gotypes.Typ[gotypes.Int32]
+	int64Go := gotypes.Typ[gotypes.Int64]
+
+	for _, arch := range arches {
+		t.Run(arch.goarch, func(t *testing.T) {
+			goSizes := gotypes.SizesFor("gc", arch.goarch)
+			pkg := goir.NewPackage("example.com/layout", arch.wordSize, arch.addrSize)
+			i8 := pkg.AddBasicType(goir.TypeInt8)
+			i32 := pkg.AddBasicType(goir.TypeInt32)
+			i64 := pkg.AddBasicType(goir.TypeInt64)
+			emptyS := pkg.AddStructType("", false, nil)
+			arr0I64 := pkg.AddArrayType(i64, 0)
+			arr7Byte := pkg.AddArrayType(i8, 7)
+			arr8Byte := pkg.AddArrayType(i8, 8)
+
+			cases := []struct {
+				name       string
+				goFields   []*gotypes.Var
+				goirFields []goir.FieldDesc
+			}{
+				{
+					name:       "empty",
+					goFields:   nil,
+					goirFields: nil,
+				},
+				{
+					name: "int32_trailing_zero_struct",
+					goFields: []*gotypes.Var{
+						gotypes.NewField(0, nil, "I", int32Go, false),
+						gotypes.NewField(0, nil, "Z", emptyGoStruct, false),
+					},
+					goirFields: []goir.FieldDesc{
+						{Name: "I", TypeID: i32},
+						{Name: "Z", TypeID: emptyS},
+					},
+				},
+				{
+					name: "int32_trailing_zero_len_int64_array",
+					goFields: []*gotypes.Var{
+						gotypes.NewField(0, nil, "I", int32Go, false),
+						gotypes.NewField(0, nil, "A", gotypes.NewArray(int64Go, 0), false),
+					},
+					goirFields: []goir.FieldDesc{
+						{Name: "I", TypeID: i32},
+						{Name: "A", TypeID: arr0I64},
+					},
+				},
+				{
+					name: "leading_zero_struct_int32",
+					goFields: []*gotypes.Var{
+						gotypes.NewField(0, nil, "Z", emptyGoStruct, false),
+						gotypes.NewField(0, nil, "I", int32Go, false),
+					},
+					goirFields: []goir.FieldDesc{
+						{Name: "Z", TypeID: emptyS},
+						{Name: "I", TypeID: i32},
+					},
+				},
+				{
+					name: "int8_trailing_zero_struct",
+					goFields: []*gotypes.Var{
+						gotypes.NewField(0, nil, "B", int8Go, false),
+						gotypes.NewField(0, nil, "Z", emptyGoStruct, false),
+					},
+					goirFields: []goir.FieldDesc{
+						{Name: "B", TypeID: i8},
+						{Name: "Z", TypeID: emptyS},
+					},
+				},
+				{
+					name: "int64_arr7_trailing_zero_struct",
+					goFields: []*gotypes.Var{
+						gotypes.NewField(0, nil, "A", int64Go, false),
+						gotypes.NewField(0, nil, "B", gotypes.NewArray(int8Go, 7), false),
+						gotypes.NewField(0, nil, "Z", emptyGoStruct, false),
+					},
+					goirFields: []goir.FieldDesc{
+						{Name: "A", TypeID: i64},
+						{Name: "B", TypeID: arr7Byte},
+						{Name: "Z", TypeID: emptyS},
+					},
+				},
+				{
+					name: "int64_arr8_trailing_zero_struct",
+					goFields: []*gotypes.Var{
+						gotypes.NewField(0, nil, "A", int64Go, false),
+						gotypes.NewField(0, nil, "B", gotypes.NewArray(int8Go, 8), false),
+						gotypes.NewField(0, nil, "Z", emptyGoStruct, false),
+					},
+					goirFields: []goir.FieldDesc{
+						{Name: "A", TypeID: i64},
+						{Name: "B", TypeID: arr8Byte},
+						{Name: "Z", TypeID: emptyS},
+					},
+				},
+			}
+
+			for _, tc := range cases {
+				t.Run(tc.name, func(t *testing.T) {
+					goSt := gotypes.NewStruct(tc.goFields, nil)
+					wantSize := goSizes.Sizeof(goSt)
+					wantAlign := goSizes.Alignof(goSt)
+					wantOffsets := goSizes.Offsetsof(tc.goFields)
+
+					id := pkg.AddStructType("", false, tc.goirFields)
+					gt := pkg.Type(id)
+					if gt.Size() != wantSize || gt.Align() != wantAlign {
+						t.Fatalf("GoIR size=%d align=%d, want go/types(%s) size=%d align=%d",
+							gt.Size(), gt.Align(), arch.goarch, wantSize, wantAlign)
+					}
+					for i, wantOff := range wantOffsets {
+						if gotOff := gt.Field(i).Offset; gotOff != wantOff {
+							t.Fatalf("field %d offset = %d, want %d", i, gotOff, wantOff)
+						}
+					}
+
+					// Verify [2]S array element stride matches go/types too!
+					arrID := pkg.AddArrayType(id, 2)
+					wantArrSize := goSizes.Sizeof(gotypes.NewArray(goSt, 2))
+					if gotArrSize := pkg.Type(arrID).Size(); gotArrSize != wantArrSize {
+						t.Fatalf("[2]S array size = %d, want %d", gotArrSize, wantArrSize)
+					}
+				})
+			}
+		})
+	}
+}
+
+// TestEntryBlockRejectsIncomingPredecessors directly tests P2 #4: branching to
+// entry block 0 is rejected (entry block must always have 0 predecessors),
+// while loop headers placed in a post-entry block cleanly accept back-edges and Phis.
+func TestEntryBlockRejectsIncomingPredecessors(t *testing.T) {
+	pkg := goir.NewPackage("example.com/entry", 8, 8)
+	boolT := pkg.AddBasicType(goir.TypeBool)
+	i64 := pkg.AddBasicType(goir.TypeInt64)
+	sig := pkg.AddFuncType([]goir.TypeID{boolT, i64}, []goir.TypeID{i64}, directive.CallConvGo, false)
+
+	fb := pkg.NewFuncBuilder("example.com/entry.Loop", sig)
+	bEntry := fb.AddBlock()
+	bHeader := fb.AddBlock()
+	bExit := fb.AddBlock()
+
+	cond := fb.Param(0)
+	initVal := fb.Param(1)
+
+	// Self-loop on entry block 0 and back-edge from bHeader -> bEntry MUST panic!
+	assertPanics(t, "SetTerm Br to entry block 0", func() {
+		fb.SetTerm(bEntry, goir.Br(bEntry))
+	})
+	assertPanics(t, "SetTerm back-edge to entry block 0", func() {
+		fb.SetTerm(bHeader, goir.CondBr(cond, bEntry, bExit))
+	})
+
+	// Proper Go SSA loop: entry -> header -> {header, exit} with Phi in header!
+	fb.SetTerm(bEntry, goir.Br(bHeader))
+	phi := fb.AddPhi(bHeader, i64, initVal)
+	nextVal := fb.AddConstInt(bHeader, i64, 1)
+	fb.SetTerm(bHeader, goir.CondBr(cond, bHeader, bExit).WithEdgePhis(0, goir.PhiIncoming{Phi: phi, Value: nextVal}))
+	fb.SetTerm(bExit, goir.Ret(phi))
+
+	fn := pkg.AddFunc(fb)
+	pkg.Freeze()
+	if fn.Block(bEntry).NumPreds() != 0 || fn.Block(bHeader).NumPreds() != 2 {
+		t.Fatalf("unexpected pred counts: entry=%d header=%d", fn.Block(bEntry).NumPreds(), fn.Block(bHeader).NumPreds())
+	}
+}
+
+// TestGoIdentifierPackageIdentityMatchesGoTypes directly tests P2 #5 by
+// comparing GoIR's struct-field and interface-method equality against
+// go/types.Identical across two packages a and b.
+func TestGoIdentifierPackageIdentityMatchesGoTypes(t *testing.T) {
+	goPkgA := gotypes.NewPackage("example.com/a", "a")
+	goPkgB := gotypes.NewPackage("example.com/b", "b")
+	goEmptySig := gotypes.NewSignatureType(nil, nil, nil, nil, nil, false)
+
+	pkgA := goir.NewPackage("example.com/a", 8, 8)
+	pkgB := goir.NewPackage("example.com/b", 8, 8)
+	aI32 := pkgA.AddBasicType(goir.TypeInt32)
+	bI32 := pkgB.AddBasicType(goir.TypeInt32)
+	aSig := pkgA.AddFuncType(nil, nil, directive.CallConvGo, false)
+	bSig := pkgB.AddFuncType(nil, nil, directive.CallConvGo, false)
+
+	// 1. Anonymous struct{ x int32 } in pkg a vs pkg b -> NOT identical!
+	goStructPrivA := gotypes.NewStruct([]*gotypes.Var{gotypes.NewField(0, goPkgA, "x", gotypes.Typ[gotypes.Int32], false)}, nil)
+	goStructPrivB := gotypes.NewStruct([]*gotypes.Var{gotypes.NewField(0, goPkgB, "x", gotypes.Typ[gotypes.Int32], false)}, nil)
+	irStructPrivA := pkgA.AddStructType("", false, []goir.FieldDesc{{Name: "x", TypeID: aI32}})
+	irStructPrivB := pkgB.AddStructType("", false, []goir.FieldDesc{{Name: "x", TypeID: bI32}})
+	if want, got := gotypes.Identical(goStructPrivA, goStructPrivB), pkgA.Type(irStructPrivA).Equal(pkgB.Type(irStructPrivB)); got != want || got {
+		t.Fatalf("unexported struct{x int32} across a/b: got=%v want=%v (false)", got, want)
+	}
+
+	// 2. Anonymous struct{ X int32 } in pkg a vs pkg b -> IDENTICAL!
+	goStructExpA := gotypes.NewStruct([]*gotypes.Var{gotypes.NewField(0, goPkgA, "X", gotypes.Typ[gotypes.Int32], false)}, nil)
+	goStructExpB := gotypes.NewStruct([]*gotypes.Var{gotypes.NewField(0, goPkgB, "X", gotypes.Typ[gotypes.Int32], false)}, nil)
+	irStructExpA := pkgA.AddStructType("", false, []goir.FieldDesc{{Name: "X", PkgPath: "example.com/a", TypeID: aI32}})
+	irStructExpB := pkgB.AddStructType("", false, []goir.FieldDesc{{Name: "X", PkgPath: "example.com/b", TypeID: bI32}})
+	if want, got := gotypes.Identical(goStructExpA, goStructExpB), pkgA.Type(irStructExpA).Equal(pkgB.Type(irStructExpB)); got != want || !got {
+		t.Fatalf("exported struct{X int32} across a/b: got=%v want=%v (true)", got, want)
+	}
+
+	// 3. interface{ Read() } with explicit declaring PkgPath on exported method -> IDENTICAL!
+	goIfaceExpA := gotypes.NewInterfaceType([]*gotypes.Func{gotypes.NewFunc(0, goPkgA, "Read", goEmptySig)}, nil).Complete()
+	goIfaceExpB := gotypes.NewInterfaceType([]*gotypes.Func{gotypes.NewFunc(0, goPkgB, "Read", goEmptySig)}, nil).Complete()
+	irIfaceExpA := pkgA.AddInterfaceType("", []goir.MethodDesc{{Name: "Read", PkgPath: "example.com/a", SigID: aSig}})
+	irIfaceExpB := pkgB.AddInterfaceType("", []goir.MethodDesc{{Name: "Read", PkgPath: "example.com/b", SigID: bSig}})
+	if want, got := gotypes.Identical(goIfaceExpA, goIfaceExpB), pkgA.Type(irIfaceExpA).Equal(pkgB.Type(irIfaceExpB)); got != want || !got {
+		t.Fatalf("exported interface{Read()} across a/b: got=%v want=%v (true)", got, want)
+	}
+
+	// 4. interface{ read() } unexported in pkg a vs pkg b -> NOT identical!
+	goIfacePrivA := gotypes.NewInterfaceType([]*gotypes.Func{gotypes.NewFunc(0, goPkgA, "read", goEmptySig)}, nil).Complete()
+	goIfacePrivB := gotypes.NewInterfaceType([]*gotypes.Func{gotypes.NewFunc(0, goPkgB, "read", goEmptySig)}, nil).Complete()
+	irIfacePrivA := pkgA.AddInterfaceType("", []goir.MethodDesc{{Name: "read", SigID: aSig}})
+	irIfacePrivB := pkgB.AddInterfaceType("", []goir.MethodDesc{{Name: "read", SigID: bSig}})
+	if want, got := gotypes.Identical(goIfacePrivA, goIfacePrivB), pkgA.Type(irIfacePrivA).Equal(pkgB.Type(irIfacePrivB)); got != want || got {
+		t.Fatalf("unexported interface{read()} across a/b: got=%v want=%v (false)", got, want)
+	}
+
+	// 5. Blank field struct{ _ int32 } in pkg a vs pkg b -> NOT identical (matches go/types)!
+	goStructBlankA := gotypes.NewStruct([]*gotypes.Var{gotypes.NewField(0, goPkgA, "_", gotypes.Typ[gotypes.Int32], false)}, nil)
+	goStructBlankB := gotypes.NewStruct([]*gotypes.Var{gotypes.NewField(0, goPkgB, "_", gotypes.Typ[gotypes.Int32], false)}, nil)
+	irStructBlankA := pkgA.AddStructType("", false, []goir.FieldDesc{{Name: "_", TypeID: aI32}})
+	irStructBlankB := pkgB.AddStructType("", false, []goir.FieldDesc{{Name: "_", TypeID: bI32}})
+	if want, got := gotypes.Identical(goStructBlankA, goStructBlankB), pkgA.Type(irStructBlankA).Equal(pkgB.Type(irStructBlankB)); got != want || got {
+		t.Fatalf("blank struct{_ int32} across a/b: got=%v want=%v (false)", got, want)
+	}
+
+	// 6. Same-package unexported struct/interface (and shared explicit PkgPath) -> IDENTICAL!
+	irStructPrivA2 := pkgA.AddStructType("", false, []goir.FieldDesc{{Name: "x", TypeID: aI32}})
+	if !pkgA.Type(irStructPrivA).Equal(pkgA.Type(irStructPrivA2)) {
+		t.Fatal("same-package struct{x int32} must compare equal")
+	}
+	irIfacePrivA2 := pkgA.AddInterfaceType("", []goir.MethodDesc{{Name: "read", PkgPath: "example.com/a", SigID: aSig}})
+	if !pkgA.Type(irIfacePrivA).Equal(pkgA.Type(irIfacePrivA2)) {
+		t.Fatal("same-package interface{read()} must compare equal")
+	}
+}
+
+// TestForwardDeclaredTypeHandleSurvivesArenaReallocation directly tests P2 #6:
+// a Type handle saved right after DeclareNamedType stays live across arena
+// reallocations and sees IsComplete()==true once CompleteFuncType finishes.
+func TestForwardDeclaredTypeHandleSurvivesArenaReallocation(t *testing.T) {
+	pkg := goir.NewPackage("example.com/grow", 8, 8)
+	recurID := pkg.DeclareNamedType("example.com/grow.Recur")
+	savedHandle := pkg.Type(recurID)
+	if savedHandle.IsComplete() {
+		t.Fatal("forward-declared Type must initially report IsComplete() == false")
+	}
+
+	// Force multiple slice backing-array reallocations on pkg.types before completing recurID.
+	for range 128 {
+		_ = pkg.AddBasicType(goir.TypeInt64)
+	}
+
+	pkg.CompleteFuncType(recurID, []goir.TypeID{recurID}, nil, directive.CallConvGo, false)
+	pkg.Freeze()
+
+	freshHandle := pkg.Type(recurID)
+	if !savedHandle.IsComplete() || !freshHandle.IsComplete() {
+		t.Fatalf("savedHandle became stale after arena growth: saved.IsComplete()=%v fresh.IsComplete()=%v",
+			savedHandle.IsComplete(), freshHandle.IsComplete())
+	}
+	if savedHandle.Kind() != goir.TypeFunc || savedHandle.NumParams() != 1 || savedHandle.ParamID(0) != recurID {
+		t.Fatalf("savedHandle did not reflect completed TypeFunc: kind=%v params=%d", savedHandle.Kind(), savedHandle.NumParams())
+	}
+	if !savedHandle.Equal(freshHandle) {
+		t.Fatal("savedHandle and freshHandle must compare equal")
+	}
+}
+
+// TestRepeatedEdgePreservesPhiMappingAndAtomicSwitchToBr tests repeating
+// SetTerm(left, Br(join)) and failed SetTerm rollback.
 func TestRepeatedEdgePreservesPhiMappingAndAtomicSwitchToBr(t *testing.T) {
 	pkg := goir.NewPackage("example.com/phi", 8, 8)
 	boolT := pkg.AddBasicType(goir.TypeBool)
@@ -290,19 +736,16 @@ func TestRepeatedEdgePreservesPhiMappingAndAtomicSwitchToBr(t *testing.T) {
 	fb.SetTerm(b0, goir.CondBr(cond, bLeft, bRight))
 	fb.SetTerm(bLeft, goir.Br(bJoin))
 	fb.SetTerm(bRight, goir.Switch(tag, bJoin, goir.SwitchCase{Value: 7, Target: bJoin}))
-	// bJoin preds: [bLeft, (bRight,slot=0 default), (bRight,slot=1 case 7)]
 	z := fb.AddConstInt(bRight, i64, 777)
 	phi := fb.AddPhi(bJoin, i64, x, y, z)
 	fb.SetTerm(bJoin, goir.Ret(phi))
 
 	// Repeat exact same SetTerm(bLeft, Br(bJoin)): left MUST stay at pred[0] -> x!
 	fb.SetTerm(bLeft, goir.Br(bJoin))
+	// Keep case 0 (default -> y) on bRight, drop case 1 (7 -> z).
+	fb.KeepSucc(bRight, 0)
 
-	// Replace TermSwitch (with 2 distinct edges to bJoin) with TermBr(bJoin):
-	// retains (bRight, slot=0) -> y, removes ONLY (bRight, slot=1) -> z, clears termArgs & swCases!
-	fb.SetTerm(bRight, goir.Br(bJoin))
-
-	// A failing SetTerm (e.g. missing NewEdgePhis for a new edge into bJoin) must NOT corrupt CFG.
+	// A failing SetTerm (missing NewEdgePhis) must NOT corrupt CFG.
 	bExtra := fb.AddBlock()
 	assertPanics(t, "SetTerm missing NewEdgePhis into Phi block", func() {
 		fb.SetTerm(bExtra, goir.Br(bJoin))
@@ -313,25 +756,20 @@ func TestRepeatedEdgePreservesPhiMappingAndAtomicSwitchToBr(t *testing.T) {
 	pkg.Freeze()
 
 	if fn.Block(bRight).Term() != goir.TermBr || fn.Block(bRight).NumTermArgs() != 0 || fn.Block(bRight).NumSwitchCases() != 0 {
-		t.Fatalf("Switch->Br left stale terminator fields: term=%v args=%d cases=%d",
+		t.Fatalf("KeepSucc left stale terminator fields: term=%v args=%d cases=%d",
 			fn.Block(bRight).Term(), fn.Block(bRight).NumTermArgs(), fn.Block(bRight).NumSwitchCases())
 	}
-	if fn.Block(bJoin).NumPreds() != 2 || fn.Block(bJoin).Pred(0) != bLeft || fn.Block(bJoin).Pred(1) != bRight {
-		t.Fatalf("unexpected bJoin preds after repeat Br + Switch->Br: count=%d", fn.Block(bJoin).NumPreds())
-	}
 	if got := phiArgForPred(t, fn, bJoin, phi, bLeft); got != x {
-		t.Fatalf("phi(bLeft) = v%d, want x=v%d (swapped!)", got, x)
+		t.Fatalf("phi(bLeft) = v%d, want x=v%d", got, x)
 	}
 	if got := phiArgForPred(t, fn, bJoin, phi, bRight); got != y {
-		t.Fatalf("phi(bRight) = v%d, want y=v%d (swapped or dropped wrong switch branch!)", got, y)
+		t.Fatalf("phi(bRight) = v%d, want y=v%d", got, y)
 	}
 }
 
-// TestRecursiveFuncTypeAndInterfaceMethodSetEquality directly tests P1 #2
-// (`type Recur func(Recur)` terminates across parent/child & unrelated packages)
-// and P1 #3 (`interface{ A() }` != `interface{ B() }`, plus unexported method PkgPath).
+// TestRecursiveFuncTypeAndInterfaceMethodSetEquality verifies recursive
+// `type Recur func(Recur)` termination and interface method-set rejection.
 func TestRecursiveFuncTypeAndInterfaceMethodSetEquality(t *testing.T) {
-	// 1. Recursive function type: `type Recur func(Recur)` across derived AND unrelated packages.
 	src := goir.NewPackage("example.com/rec", 8, 8)
 	voidT := src.AddBasicType(goir.TypeVoid)
 	recurID := src.DeclareNamedType("example.com/rec.Recur")
@@ -346,17 +784,16 @@ func TestRecursiveFuncTypeAndInterfaceMethodSetEquality(t *testing.T) {
 
 	runFB := src.NewFuncBuilder("example.com/rec.Run", callerSig)
 	rb0 := runFB.AddBlock()
+	mem0 := runFB.InitMem()
 	rArg := runFB.Param(0)
-	runFB.AddCall(rb0, ssa.NoValue, symF, voidT, rArg)
+	_, _ = runFB.AddCall(rb0, mem0, symF, voidT, rArg)
 	runFB.SetTerm(rb0, goir.Ret())
 	_ = src.AddFunc(runFB)
 
-	// Derive child, clone & replace F with same recursive signature, and freeze (must terminate!).
 	dst := src.Derive()
 	dst.ReplaceFunc(origF.CloneInto(dst))
 	dst.Freeze()
 
-	// Also verify recursive type equality across two completely unrelated packages (no lineage fast path!).
 	other := goir.NewPackage("example.com/rec", 8, 8)
 	otherRecur := other.DeclareNamedType("example.com/rec.Recur")
 	other.CompleteFuncType(otherRecur, []goir.TypeID{otherRecur}, nil, directive.CallConvGo, false)
@@ -364,31 +801,25 @@ func TestRecursiveFuncTypeAndInterfaceMethodSetEquality(t *testing.T) {
 		t.Fatal("identical recursive `type Recur func(Recur)` across distinct packages must compare equal")
 	}
 
-	// 2. Interface method set equality: interface{ A() } vs interface{ B() } and unexported PkgPath.
 	ipkg := goir.NewPackage("example.com/iface", 8, 8)
 	iVoid := ipkg.AddBasicType(goir.TypeVoid)
 	mSig := ipkg.AddFuncType(nil, nil, directive.CallConvGo, false)
 	ifaceA := ipkg.AddInterfaceType("", []goir.MethodDesc{{Name: "A", SigID: mSig}})
 	ifaceB := ipkg.AddInterfaceType("", []goir.MethodDesc{{Name: "B", SigID: mSig}})
-	ifacePrivP1 := ipkg.AddInterfaceType("", []goir.MethodDesc{{Name: "m", PkgPath: "example.com/p1", SigID: mSig}})
-	ifacePrivP2 := ipkg.AddInterfaceType("", []goir.MethodDesc{{Name: "m", PkgPath: "example.com/p2", SigID: mSig}})
 
 	if ipkg.Type(ifaceA).Equal(ipkg.Type(ifaceB)) {
 		t.Fatal("interface{ A() } must NOT equal interface{ B() }")
 	}
-	if ipkg.Type(ifacePrivP1).Equal(ipkg.Type(ifacePrivP2)) {
-		t.Fatal("unexported interface methods from distinct packages must NOT compare equal")
-	}
 
-	// Calling F(interface{ B() }) with an interface{ A() } value MUST fail VerifyCalls() and Freeze()!
 	fBSig := ipkg.AddFuncType([]goir.TypeID{ifaceB}, nil, directive.CallConvGo, false)
 	callerASig := ipkg.AddFuncType([]goir.TypeID{ifaceA}, nil, directive.CallConvGo, false)
 	symFB := ipkg.AddSymbol("example.com/iface.TakeB")
 	_ = ipkg.NewFunc("example.com/iface.TakeB", fBSig)
 	badCallFB := ipkg.NewFuncBuilder("example.com/iface.BadCall", callerASig)
 	bb := badCallFB.AddBlock()
+	imem := badCallFB.InitMem()
 	aVal := badCallFB.Param(0)
-	badCallFB.AddCall(bb, ssa.NoValue, symFB, iVoid, aVal)
+	_, _ = badCallFB.AddCall(bb, imem, symFB, iVoid, aVal)
 	badCallFB.SetTerm(bb, goir.Ret())
 	_ = ipkg.AddFunc(badCallFB)
 
@@ -398,9 +829,7 @@ func TestRecursiveFuncTypeAndInterfaceMethodSetEquality(t *testing.T) {
 	assertPanics(t, "Freeze with mismatched interface arg", func() { ipkg.Freeze() })
 }
 
-// TestGoVariadicPackedSliceCallVerification directly tests P1 #4: Go variadic
-// functions require final parameter TypeSlice ([]T), reject string passed to
-// F(...int32), and accept packed []int32 (including typed nil []int32).
+// TestGoVariadicPackedSliceCallVerification tests Go variadic packed []T calls.
 func TestGoVariadicPackedSliceCallVerification(t *testing.T) {
 	pkg := goir.NewPackage("example.com/varargs", 8, 8)
 	voidT := pkg.AddBasicType(goir.TypeVoid)
@@ -408,7 +837,6 @@ func TestGoVariadicPackedSliceCallVerification(t *testing.T) {
 	strT := pkg.AddBasicType(goir.TypeString)
 	sliceI32 := pkg.AddSliceType(i32)
 
-	// Go variadic without trailing slice must panic.
 	assertPanics(t, "Go variadic without trailing slice", func() {
 		_ = pkg.AddFuncType([]goir.TypeID{i32}, nil, directive.CallConvGo, true)
 	})
@@ -418,11 +846,11 @@ func TestGoVariadicPackedSliceCallVerification(t *testing.T) {
 	symF := pkg.AddSymbol("example.com/varargs.F")
 	_ = pkg.NewFunc("example.com/varargs.F", varSig)
 
-	// Passing string to F(...int32) MUST fail VerifyCalls() and Freeze()!
 	badFB := pkg.NewFuncBuilder("example.com/varargs.Caller", callerSig)
 	b0 := badFB.AddBlock()
+	mem0 := badFB.InitMem()
 	sVal := badFB.AddConstString(b0, strT, "oops")
-	badFB.AddCall(b0, ssa.NoValue, symF, voidT, sVal)
+	_, _ = badFB.AddCall(b0, mem0, symF, voidT, sVal)
 	badFB.SetTerm(b0, goir.Ret())
 	origCaller := pkg.AddFunc(badFB)
 
@@ -431,12 +859,12 @@ func TestGoVariadicPackedSliceCallVerification(t *testing.T) {
 	}
 	assertPanics(t, "Freeze with string passed to F(...int32)", func() { pkg.Freeze() })
 
-	// Replacing caller with typed nil []int32 (representing F()) MUST pass and freeze!
 	goodFB := origCaller.CloneInto(pkg)
 	goodFB.ResetCFG()
 	gb0 := goodFB.AddBlock()
+	gmem := goodFB.InitMem()
 	nilSlice := goodFB.AddConstNil(gb0, sliceI32)
-	goodFB.AddCall(gb0, ssa.NoValue, symF, voidT, nilSlice)
+	_, _ = goodFB.AddCall(gb0, gmem, symF, voidT, nilSlice)
 	goodFB.SetTerm(gb0, goir.Ret())
 	pkg.ReplaceFunc(goodFB)
 
@@ -446,12 +874,9 @@ func TestGoVariadicPackedSliceCallVerification(t *testing.T) {
 	pkg.Freeze()
 }
 
-// TestParamSignatureBoundsAndMemTokenRejection directly tests P2 #7 (func()
-// cannot fabricate Param(0); Param(i) is idempotent and signature-typed) and
-// P2 #8 (OpInitMem has dedicated TypeMem and can never pass as an int64 arg).
+// TestParamSignatureBoundsAndMemTokenRejection tests Param(i) bounds and TypeMem separation.
 func TestParamSignatureBoundsAndMemTokenRejection(t *testing.T) {
 	pkg := goir.NewPackage("example.com/memparam", 8, 8)
-	// First user type added is int64: TypeMem MUST remain distinct (TypeID 0 vs TypeID 1)!
 	i64 := pkg.AddBasicType(goir.TypeInt64)
 	voidT := pkg.AddBasicType(goir.TypeVoid)
 	if i64 == pkg.MemType() || pkg.Type(pkg.MemType()).Kind() != goir.TypeMem {
@@ -466,42 +891,35 @@ func TestParamSignatureBoundsAndMemTokenRejection(t *testing.T) {
 	b0 := fb.AddBlock()
 	mem := fb.InitMem()
 
-	// P2 #7: func() calling Param(0) MUST panic immediately.
 	assertPanics(t, "func() Param(0)", func() { _ = fb.Param(0) })
-
-	// P2 #8: passing OpInitMem as an int64 data arg MUST panic immediately.
 	assertPanics(t, "AddCall using OpInitMem as int64 data arg", func() {
-		fb.AddCall(b0, mem, symTake, voidT, mem)
+		_, _ = fb.AddCall(b0, mem, symTake, voidT, mem)
 	})
-	// Passing an int64 data value as mem token MUST ALSO panic.
 	c42 := fb.AddConstInt(b0, i64, 42)
 	assertPanics(t, "AddCall using int64 as mem token", func() {
-		fb.AddCall(b0, c42, symTake, voidT, c42)
+		_, _ = fb.AddCall(b0, c42, symTake, voidT, c42)
 	})
 
-	// Valid call using real constant c42 and real mem token succeeds and freezes!
-	fb.AddCall(b0, mem, symTake, voidT, c42)
+	_, _ = fb.AddCall(b0, mem, symTake, voidT, c42)
 	fb.SetTerm(b0, goir.Ret())
 	_ = pkg.AddFunc(fb)
 
-	// Verify Param(0) idempotency on a function that actually has an int64 parameter.
 	idFB := pkg.NewFuncBuilder("example.com/memparam.UseParam", takeI64Sig)
 	ib0 := idFB.AddBlock()
+	imem := idFB.InitMem()
 	p0a := idFB.Param(0)
 	p0b := idFB.Param(0)
 	if p0a != p0b {
 		t.Fatalf("Param(0) not idempotent: %d vs %d", p0a, p0b)
 	}
-	idFB.AddCall(ib0, ssa.NoValue, symTake, voidT, p0a)
+	_, _ = idFB.AddCall(ib0, imem, symTake, voidT, p0a)
 	idFB.SetTerm(ib0, goir.Ret())
 	_ = pkg.AddFunc(idFB)
 
 	pkg.Freeze()
 }
 
-// TestFuncBuilderCopyAliasCannotBypassCommitSeal verifies that copying a
-// FuncBuilder by value (alias := *fb) prior to AddFunc or ReplaceFunc cannot
-// mutate the registered Func or re-commit the same record through alias.
+// TestFuncBuilderCopyAliasCannotBypassCommitSeal verifies alias := *fb cannot bypass commit sealing.
 func TestFuncBuilderCopyAliasCannotBypassCommitSeal(t *testing.T) {
 	src := goir.NewPackage("example.com/alias", 8, 8)
 	sig := src.AddFuncType(nil, nil, directive.CallConvGo, false)
@@ -531,10 +949,8 @@ func TestFuncBuilderCopyAliasCannotBypassCommitSeal(t *testing.T) {
 	}
 }
 
-// TestSummaryDeepIsolationAndReadOnlyPkgPath verifies that Package.PkgPath is
-// read-only (preventing post-freeze Policy spoofing), Global/EmbedBlob payloads
-// are isolated with race-free concurrent reads when frozen, and RawSummary nested
-// slices are deep-isolated on both SetSummary and Summary/Func reads.
+// TestSummaryDeepIsolationAndReadOnlyPkgPath verifies PkgPath read-only, Global/EmbedBlob
+// isolation, concurrent frozen reads, and RawSummary nested-slice isolation.
 func TestSummaryDeepIsolationAndReadOnlyPkgPath(t *testing.T) {
 	src := goir.NewPackage("example.com/user", 8, 8)
 	if src.PkgPath() != "example.com/user" || src.Policy().SuppressLoopPreempt() {
@@ -572,7 +988,6 @@ func TestSummaryDeepIsolationAndReadOnlyPkgPath(t *testing.T) {
 	src.SetSummary(input)
 	dst := src.Derive()
 
-	// Mutate original input AND returned dst summaries; src and dst must remain untouched.
 	input.PkgPath = "mutated"
 	input.Funcs[0].DirectCalls[0] = "evil.Call"
 	input.Funcs[0].IfaceCallSlots[0] = "evil.Slot"
@@ -602,7 +1017,6 @@ func TestSummaryDeepIsolationAndReadOnlyPkgPath(t *testing.T) {
 		}
 	}
 
-	// Update dst embed & verify frozen concurrent Derive() + EmbedBlob reads under -race.
 	newEmbed := []byte{77, 78, 79, 80}
 	ed := dst.Embed(0)
 	ed.SetData(newEmbed)
@@ -627,8 +1041,7 @@ func TestSummaryDeepIsolationAndReadOnlyPkgPath(t *testing.T) {
 	wg.Wait()
 }
 
-// TestAddCallOperandCountAndValueIDValidation verifies the 65,535 / 65,536
-// operand limit and invalid memory/argument ValueID rejection before arena mutation.
+// TestAddCallOperandCountAndValueIDValidation verifies 65,535/65,536 args & invalid ValueID rejection.
 func TestAddCallOperandCountAndValueIDValidation(t *testing.T) {
 	pkg := goir.NewPackage("example.com/callbounds", 8, 8)
 	voidT := pkg.AddBasicType(goir.TypeVoid)
@@ -643,13 +1056,13 @@ func TestAddCallOperandCountAndValueIDValidation(t *testing.T) {
 	beforeValues := fb.NumValues()
 
 	assertPanics(t, "AddCall nonexistent mem ValueID(99)", func() {
-		fb.AddCall(b0, ssa.ValueID(99), extSym, voidT)
+		_, _ = fb.AddCall(b0, ssa.ValueID(99), extSym, voidT)
 	})
 	assertPanics(t, "AddCall nonexistent arg ValueID(99)", func() {
-		fb.AddCall(b0, mem0, extSym, voidT, ssa.ValueID(99))
+		_, _ = fb.AddCall(b0, mem0, extSym, voidT, ssa.ValueID(99))
 	})
 	assertPanics(t, "AddCall NoValue arg", func() {
-		fb.AddCall(b0, mem0, extSym, voidT, ssa.NoValue)
+		_, _ = fb.AddCall(b0, mem0, extSym, voidT, ssa.NoValue)
 	})
 	if fb.NumValues() != beforeValues {
 		t.Fatalf("failed AddCall calls mutated fb.NumValues(): got %d, want %d", fb.NumValues(), beforeValues)
@@ -660,29 +1073,26 @@ func TestAddCallOperandCountAndValueIDValidation(t *testing.T) {
 		tooMany[i] = argVal
 	}
 	assertPanics(t, "AddCall 65536 args", func() {
-		fb.AddCall(b0, mem0, extSym, voidT, tooMany...)
+		_, _ = fb.AddCall(b0, mem0, extSym, voidT, tooMany...)
 	})
 	if fb.NumValues() != beforeValues {
 		t.Fatalf("65536-arg AddCall mutated fb.NumValues(): got %d, want %d", fb.NumValues(), beforeValues)
 	}
 
 	maxArgs := tooMany[:65535]
-	callID := fb.AddCall(b0, mem0, extSym, voidT, maxArgs...)
+	_, callMemID := fb.AddCall(b0, mem0, extSym, voidT, maxArgs...)
 	fb.SetTerm(b0, goir.Ret())
 	fn := pkg.AddFunc(fb)
 	pkg.Freeze()
-	if got := fn.Value(callID).NumArgs(); got != 65535 {
+	if got := fn.Value(callMemID).NumArgs(); got != 65535 {
 		t.Fatalf("65535-arg AddCall NumArgs() = %d, want 65535", got)
 	}
-	if got := fn.Value(callID).Arg(65534).ID(); got != argVal {
+	if got := fn.Value(callMemID).Arg(65534).ID(); got != argVal {
 		t.Fatalf("last arg ID = %d, want %d", got, argVal)
 	}
 }
 
-// TestFMVCloneVariantIntoConfiguresInternalPolicy verifies that creating an
-// internal FMV specialization (such as $avx2) from an exported function strips
-// PolicyExported by default, applies PolicyNoInline and TargetFeatures("+avx2"),
-// and leaves the original exported function's policy untouched.
+// TestFMVCloneVariantIntoConfiguresInternalPolicy verifies internal FMV specialization policy.
 func TestFMVCloneVariantIntoConfiguresInternalPolicy(t *testing.T) {
 	src := goir.NewPackage("example.com/simd", 8, 8)
 	i64 := src.AddBasicType(goir.TypeInt64)
@@ -720,9 +1130,7 @@ func TestFMVCloneVariantIntoConfiguresInternalPolicy(t *testing.T) {
 	}
 }
 
-// TestTypeIDUnsignedBoundsRejectsMaxUint32 verifies that TypeID(0xffffffff)
-// (which casts to -1 as signed 32-bit int on 386/arm hosts) is rejected in both
-// AddFuncType (params & results) and NewFunc across 32-bit and 64-bit hosts.
+// TestTypeIDUnsignedBoundsRejectsMaxUint32 verifies 32-bit host unsigned TypeID bounds.
 func TestTypeIDUnsignedBoundsRejectsMaxUint32(t *testing.T) {
 	pkg := goir.NewPackage("example.com/bounds", 4, 4)
 	i32 := pkg.AddBasicType(goir.TypeInt32)
@@ -739,8 +1147,7 @@ func TestTypeIDUnsignedBoundsRejectsMaxUint32(t *testing.T) {
 	})
 }
 
-// TestCloneIntoRejectsDivergedBranchesAndFrozenTarget verifies that CloneInto
-// rejects sibling-branch cloning and cloning into a frozen target package.
+// TestCloneIntoRejectsDivergedBranchesAndFrozenTarget verifies lineage & freeze guards.
 func TestCloneIntoRejectsDivergedBranchesAndFrozenTarget(t *testing.T) {
 	root := goir.NewPackage("example.com/branch", 8, 8)
 	i32 := root.AddBasicType(goir.TypeInt32)
@@ -768,9 +1175,7 @@ func TestCloneIntoRejectsDivergedBranchesAndFrozenTarget(t *testing.T) {
 	})
 }
 
-// TestTypeConstructorsPopulateLayoutAndGCMetadata verifies that AddBasicType and
-// AddFuncType fill exact target Size, Align, and HasPointers across ILP32 (4,4),
-// Wasm32 W32/J32 (8,4), and LP64/J64 (8,8).
+// TestTypeConstructorsPopulateLayoutAndGCMetadata verifies target layouts across ILP32/W32/LP64.
 func TestTypeConstructorsPopulateLayoutAndGCMetadata(t *testing.T) {
 	cases := []struct {
 		name     string

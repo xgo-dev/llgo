@@ -25,8 +25,9 @@ type SymID uint32
 type TypeKind uint8
 
 const (
-	TypeVoid TypeKind = iota
-	TypeMem           // Abstract SSA memory-state token (never valid as a Go data value)
+	TypeVoid  TypeKind = iota
+	TypeMem            // Abstract SSA memory-state token (never valid as a Go data value)
+	TypeTuple          // SSA-only multi-value result tuple (e.g. (T, TypeMem) from value-returning OpCall)
 	TypeBool
 	TypeInt8
 	TypeInt16
@@ -58,8 +59,9 @@ const (
 
 type FieldDesc struct {
 	Name     string
+	PkgPath  string // Declaring package path for unexported fields (defaults to Package.PkgPath())
 	TypeID   TypeID
-	Offset   int64 // Target-accurate byte offset (honors structs.HostLayout)
+	Offset   int64 // Target-accurate byte offset (honors Go ABI and structs.HostLayout)
 	Embedded bool
 	Tag      string
 }
@@ -90,51 +92,60 @@ type typeRecord struct {
 	methods    []MethodDesc
 	params     []TypeID
 	results    []TypeID
+	tupleElems []TypeID
 }
 
 // Type is an immutable, read-only value handle to one Go-semantic type entry
-// inside a goir.Package. Because callers receive a value handle wrapping an
-// unexported arena record rather than a writable pointer into the type table,
-// neither field writes nor whole-struct assignment (*t = *other) can ever
-// mutate a package's type table. Passes that alter a function's signature
-// derive a target Package (src.Derive()), allocate a new TypeID on dst, and
-// bind the cloned function with fn.CloneInto(dst).
+// inside a goir.Package, addressed by (pkg, TypeID) so saved handles never go
+// stale when the package's type arena reallocates (for example between
+// DeclareNamedType and CompleteFuncType). Because callers receive a value handle
+// rather than a writable pointer into the type arena, neither field writes nor
+// whole-struct assignment (*t = *other) can ever mutate a package's type table.
 type Type struct {
-	rec *typeRecord
 	pkg *Package
+	id  TypeID
 }
 
-func (t Type) Valid() bool                  { return t.rec != nil }
-func (t Type) ID() TypeID                   { return t.rec.id }
-func (t Type) Kind() TypeKind               { return t.rec.kind }
-func (t Type) Name() string                 { return t.rec.name }
-func (t Type) Size() int64                  { return t.rec.size }
-func (t Type) Align() int64                 { return t.rec.align }
-func (t Type) ArrayLen() int64              { return t.rec.arrayLen }
-func (t Type) ChanDir() uint8               { return t.rec.chanDir }
-func (t Type) HasHostLayout() bool          { return t.rec.hostLayout }
-func (t Type) CallConv() directive.CallConv { return t.rec.callConv }
-func (t Type) IsNativeFunc() bool           { return t.rec.kind == TypeFunc && t.rec.callConv.IsNative() }
-func (t Type) IsVariadic() bool             { return t.rec.variadic }
-func (t Type) HasPointers() bool            { return t.rec.hasPtrs }
-func (t Type) IsEmptyInterface() bool       { return t.rec.kind == TypeInterface && len(t.rec.methods) == 0 }
-func (t Type) IsMem() bool                  { return t.rec != nil && t.rec.kind == TypeMem }
-func (t Type) IsComplete() bool             { return t.rec != nil && !t.rec.incomplete }
-func (t Type) Equal(other Type) bool        { return typesMatch(t, other) }
-func (t Type) Elem() Type                   { return t.pkg.Type(t.rec.elemID) }
-func (t Type) Key() Type                    { return t.pkg.Type(t.rec.keyID) }
-func (t Type) NumFields() int               { return len(t.rec.fields) }
-func (t Type) Field(i int) FieldDesc        { return t.rec.fields[i] }
-func (t Type) FieldType(i int) Type         { return t.pkg.Type(t.rec.fields[i].TypeID) }
-func (t Type) NumMethods() int              { return len(t.rec.methods) }
-func (t Type) Method(i int) MethodDesc      { return t.rec.methods[i] }
-func (t Type) MethodSig(i int) Type         { return t.pkg.Type(t.rec.methods[i].SigID) }
-func (t Type) NumParams() int               { return len(t.rec.params) }
-func (t Type) ParamID(i int) TypeID         { return t.rec.params[i] }
-func (t Type) Param(i int) Type             { return t.pkg.Type(t.rec.params[i]) }
-func (t Type) NumResults() int              { return len(t.rec.results) }
-func (t Type) ResultID(i int) TypeID        { return t.rec.results[i] }
-func (t Type) Result(i int) Type            { return t.pkg.Type(t.rec.results[i]) }
+func (t Type) rec() *typeRecord             { return &t.pkg.types[t.id] }
+func (t Type) Valid() bool                  { return t.pkg != nil && t.pkg.validTypeID(t.id) }
+func (t Type) ID() TypeID                   { return t.id }
+func (t Type) Kind() TypeKind               { return t.rec().kind }
+func (t Type) Name() string                 { return t.rec().name }
+func (t Type) Size() int64                  { return t.rec().size }
+func (t Type) Align() int64                 { return t.rec().align }
+func (t Type) ArrayLen() int64              { return t.rec().arrayLen }
+func (t Type) ChanDir() uint8               { return t.rec().chanDir }
+func (t Type) HasHostLayout() bool          { return t.rec().hostLayout }
+func (t Type) CallConv() directive.CallConv { return t.rec().callConv }
+func (t Type) IsNativeFunc() bool           { return t.rec().kind == TypeFunc && t.rec().callConv.IsNative() }
+func (t Type) IsVariadic() bool             { return t.rec().variadic }
+func (t Type) HasPointers() bool            { return t.rec().hasPtrs }
+func (t Type) IsEmptyInterface() bool {
+	return t.rec().kind == TypeInterface && len(t.rec().methods) == 0
+}
+func (t Type) IsMem() bool             { return t.Valid() && t.rec().kind == TypeMem }
+func (t Type) IsTuple() bool           { return t.Valid() && t.rec().kind == TypeTuple }
+func (t Type) IsComplete() bool        { return t.Valid() && !t.rec().incomplete }
+func (t Type) Equal(other Type) bool   { return typesMatch(t, other) }
+func (t Type) Elem() Type              { return t.pkg.Type(t.rec().elemID) }
+func (t Type) Key() Type               { return t.pkg.Type(t.rec().keyID) }
+func (t Type) NumFields() int          { return len(t.rec().fields) }
+func (t Type) Field(i int) FieldDesc   { return t.rec().fields[i] }
+func (t Type) FieldType(i int) Type    { return t.pkg.Type(t.rec().fields[i].TypeID) }
+func (t Type) NumMethods() int         { return len(t.rec().methods) }
+func (t Type) Method(i int) MethodDesc { return t.rec().methods[i] }
+func (t Type) MethodSig(i int) Type    { return t.pkg.Type(t.rec().methods[i].SigID) }
+func (t Type) NumParams() int          { return len(t.rec().params) }
+func (t Type) ParamID(i int) TypeID    { return t.rec().params[i] }
+func (t Type) Param(i int) Type        { return t.pkg.Type(t.rec().params[i]) }
+func (t Type) NumResults() int         { return len(t.rec().results) }
+func (t Type) ResultID(i int) TypeID   { return t.rec().results[i] }
+func (t Type) Result(i int) Type       { return t.pkg.Type(t.rec().results[i]) }
+func (t Type) NumTupleElems() int      { return len(t.rec().tupleElems) }
+func (t Type) TupleElemID(i int) TypeID {
+	return t.rec().tupleElems[i]
+}
+func (t Type) TupleElem(i int) Type { return t.pkg.Type(t.rec().tupleElems[i]) }
 
 // Op enumerates Layer-1 Go-semantic SSA operations (strictly shrunk by Stage 5 & 6).
 type Op uint16
@@ -819,7 +830,11 @@ func (fb *FuncBuilder) AddConstString(blk ssa.BlockID, strType TypeID, s string)
 	return vid
 }
 
-// AddUndef appends an OpUndef value of any non-void, non-mem typeID in block blk.
+func isNonDataKind(k TypeKind) bool {
+	return k == TypeVoid || k == TypeMem || k == TypeTuple
+}
+
+// AddUndef appends an OpUndef value of any complete Go data typeID in block blk.
 func (fb *FuncBuilder) AddUndef(blk ssa.BlockID, typeID TypeID) ssa.ValueID {
 	fb.requireOpen()
 	if uint64(blk) >= uint64(len(fb.rec.blocks)) {
@@ -829,8 +844,8 @@ func (fb *FuncBuilder) AddUndef(blk ssa.BlockID, typeID TypeID) ssa.ValueID {
 		panic("goir: FuncBuilder.AddUndef TypeID out of range")
 	}
 	rec := &fb.rec.pkg.types[typeID]
-	if rec.incomplete || rec.kind == TypeVoid || rec.kind == TypeMem {
-		panic("goir: FuncBuilder.AddUndef requires a complete non-void, non-mem TypeID")
+	if rec.incomplete || isNonDataKind(rec.kind) {
+		panic("goir: FuncBuilder.AddUndef requires a complete Go data TypeID")
 	}
 	fb.ensureValueZero()
 	vid := ssa.ValueID(len(fb.rec.values))
@@ -855,8 +870,8 @@ func (fb *FuncBuilder) AddPhi(blk ssa.BlockID, typeID TypeID, args ...ssa.ValueI
 	if !fb.rec.pkg.validTypeID(typeID) {
 		panic("goir: FuncBuilder.AddPhi TypeID out of range")
 	}
-	if fb.rec.pkg.types[typeID].incomplete || fb.rec.pkg.types[typeID].kind == TypeVoid {
-		panic("goir: FuncBuilder.AddPhi requires a complete non-void TypeID")
+	if fb.rec.pkg.types[typeID].incomplete || fb.rec.pkg.types[typeID].kind == TypeVoid || fb.rec.pkg.types[typeID].kind == TypeTuple {
+		panic("goir: FuncBuilder.AddPhi requires a complete non-void, non-tuple TypeID (Go data type or TypeMem)")
 	}
 	nPreds := len(fb.rec.blocks[blk].preds)
 	if nPreds == 0 {
@@ -916,13 +931,16 @@ func (fb *FuncBuilder) SetTerm(blk ssa.BlockID, spec TermSpec) {
 
 	// Phase 1: Validate terminator structure, operand types, targets, and Phi updates.
 	for _, arg := range spec.Args {
-		if !fb.validValueID(arg) || fb.isMemValue(arg) || fb.valueType(arg).Kind() == TypeVoid {
-			panic("goir: FuncBuilder.SetTerm argument must be a valid non-void, non-mem ValueID")
+		if !fb.validValueID(arg) || isNonDataKind(fb.valueType(arg).Kind()) {
+			panic("goir: FuncBuilder.SetTerm argument must be a valid Go data ValueID (not void, mem, or tuple)")
 		}
 	}
 	for _, tgt := range spec.Targets {
 		if uint64(tgt) >= uint64(nBlocks) {
 			panic("goir: FuncBuilder.SetTerm target BlockID out of range")
+		}
+		if tgt == 0 {
+			panic("goir: FuncBuilder.SetTerm cannot target entry block 0 (entry block must have 0 predecessors)")
 		}
 	}
 	switch spec.Kind {
@@ -1100,6 +1118,81 @@ func (fb *FuncBuilder) SetTerm(blk ssa.BlockID, spec TermSpec) {
 	b.swCases = slices.Clone(spec.Cases)
 }
 
+// KeepSucc folds a multi-way branch or switch on blk (e.g. CondBr(false, join, join)
+// or Switch on a known constant) into an unconditional TermBr keeping ONLY the
+// exact outgoing edge at index succIdx (0-based into blk.Succs). All other
+// outgoing edges from blk and their exact corresponding Phi operand slots in
+// target blocks are removed, while the kept edge retains its exact predecessor
+// slot and Phi input in place, and stale termArgs/swCases are cleared.
+func (fb *FuncBuilder) KeepSucc(blk ssa.BlockID, succIdx int) {
+	fb.requireOpen()
+	if uint64(blk) >= uint64(len(fb.rec.blocks)) {
+		panic("goir: FuncBuilder.KeepSucc BlockID out of range")
+	}
+	oldSuccs := fb.rec.blocks[blk].succs
+	if succIdx < 0 || succIdx >= len(oldSuccs) {
+		panic("goir: FuncBuilder.KeepSucc successor index out of range")
+	}
+	keptTarget := oldSuccs[succIdx]
+	keptKey := edgeKey{from: blk, slot: uint32(succIdx)}
+
+	// Remove all other outgoing edges and their exact Phi operand slots.
+	for i, oldTgt := range oldSuccs {
+		if i == succIdx {
+			continue
+		}
+		tb := &fb.rec.blocks[oldTgt]
+		key := edgeKey{from: blk, slot: uint32(i)}
+		pIdx := -1
+		for j, ek := range tb.predEdges {
+			if ek == key {
+				pIdx = j
+				break
+			}
+		}
+		if pIdx < 0 {
+			for j, p := range tb.preds {
+				if p == blk {
+					pIdx = j
+					break
+				}
+			}
+		}
+		if pIdx >= 0 {
+			tb.preds = append(tb.preds[:pIdx], tb.preds[pIdx+1:]...)
+			if pIdx < len(tb.predEdges) {
+				tb.predEdges = append(tb.predEdges[:pIdx], tb.predEdges[pIdx+1:]...)
+			}
+			for _, pid := range fb.blockPhis(oldTgt) {
+				vd := &fb.rec.values[pid]
+				oldArgs := fb.rec.args[vd.argOff : vd.argOff+uint32(vd.argLen)]
+				newOff := uint32(len(fb.rec.args))
+				fb.rec.args = append(fb.rec.args, oldArgs[:pIdx]...)
+				fb.rec.args = append(fb.rec.args, oldArgs[pIdx+1:]...)
+				vd.argOff = newOff
+				vd.argLen = uint16(len(oldArgs) - 1)
+			}
+		}
+	}
+
+	// Re-key the surviving edge in-place to slot 0 (matching TermBr) without
+	// changing its predecessor index or Phi operand slot.
+	tb := &fb.rec.blocks[keptTarget]
+	for j, ek := range tb.predEdges {
+		if ek == keptKey {
+			tb.predEdges[j] = edgeKey{from: blk, slot: 0}
+			break
+		}
+	}
+
+	b := &fb.rec.blocks[blk]
+	b.term = TermBr
+	b.termArgs = nil
+	b.swCases = nil
+	b.targets = []ssa.BlockID{keptTarget}
+	b.succs = []ssa.BlockID{keptTarget}
+}
+
 func (fb *FuncBuilder) blockPhis(blk ssa.BlockID) []ssa.ValueID {
 	vals := fb.rec.blocks[blk].values
 	n := 0
@@ -1109,11 +1202,19 @@ func (fb *FuncBuilder) blockPhis(blk ssa.BlockID) []ssa.ValueID {
 	return vals[:n]
 }
 
-// AddCall appends an OpCall instruction to block blk invoking targetSym.
-// Validates block, symbol, result type (non-mem), operand count (<= 65535),
-// memory token (ssa.NoValue or TypeMem), and every data argument ValueID
-// (non-void, non-mem) BEFORE mutating fb's arenas.
-func (fb *FuncBuilder) AddCall(blk ssa.BlockID, mem ssa.ValueID, targetSym SymID, resultType TypeID, args ...ssa.ValueID) ssa.ValueID {
+// AddCall appends a memory-threading OpCall instruction to block blk invoking
+// targetSym (following Go SSA calling conventions):
+//   - Consumes a mandatory valid TypeMem memory token `mem` (never ssa.NoValue,
+//     so side-effecting calls always report IsPure() == false).
+//   - For void calls (resultType == TypeVoid): emits one OpCall producing the
+//     post-call TypeMem token and returns (ssa.NoValue, callMemID).
+//   - For value-returning calls (resultType != TypeVoid): emits OpCall plus two
+//     OpExtractTuple projections (index 0 = business result of resultType,
+//     index 1 = post-call TypeMem token) and returns (resultVal, nextMem).
+//
+// Validates block, symbol, result type, operand count (<= 65535), mem token,
+// and every data argument BEFORE mutating fb's arenas.
+func (fb *FuncBuilder) AddCall(blk ssa.BlockID, mem ssa.ValueID, targetSym SymID, resultType TypeID, args ...ssa.ValueID) (resVal ssa.ValueID, nextMem ssa.ValueID) {
 	fb.requireOpen()
 	if uint64(blk) >= uint64(len(fb.rec.blocks)) {
 		panic("goir: FuncBuilder.AddCall BlockID out of range")
@@ -1125,39 +1226,87 @@ func (fb *FuncBuilder) AddCall(blk ssa.BlockID, mem ssa.ValueID, targetSym SymID
 		panic("goir: FuncBuilder.AddCall result TypeID out of range")
 	}
 	resRec := &fb.rec.pkg.types[resultType]
-	if resRec.incomplete || resRec.kind == TypeMem {
-		panic("goir: FuncBuilder.AddCall result TypeID must be a complete non-mem type")
+	if resRec.incomplete || resRec.kind == TypeMem || resRec.kind == TypeTuple {
+		panic("goir: FuncBuilder.AddCall result TypeID must be a complete Go data type or TypeVoid")
 	}
 	if len(args) > math.MaxUint16 {
 		panic("goir: FuncBuilder.AddCall operand count exceeds uint16 limit (65535)")
 	}
-	if uint64(len(fb.rec.args))+uint64(len(args)) > uint64(math.MaxUint32) {
+	if uint64(len(fb.rec.args))+uint64(len(args))+2 > uint64(math.MaxUint32) {
 		panic("goir: FuncBuilder.AddCall operand arena exceeds uint32 capacity")
 	}
-	if mem != ssa.NoValue && (!fb.validValueID(mem) || !fb.isMemValue(mem)) {
-		panic("goir: FuncBuilder.AddCall memory token must be ssa.NoValue or a valid TypeMem ValueID")
+	if !fb.validValueID(mem) || !fb.isMemValue(mem) {
+		panic("goir: FuncBuilder.AddCall requires a valid TypeMem memory token (never ssa.NoValue)")
 	}
 	for _, arg := range args {
-		if !fb.validValueID(arg) || fb.isMemValue(arg) || fb.valueType(arg).Kind() == TypeVoid {
-			panic("goir: FuncBuilder.AddCall argument must be a valid non-void, non-mem ValueID")
+		if !fb.validValueID(arg) || isNonDataKind(fb.valueType(arg).Kind()) {
+			panic("goir: FuncBuilder.AddCall argument must be a valid Go data ValueID (not void, mem, or tuple)")
 		}
 	}
+
 	fb.ensureValueZero()
+	memTID := fb.rec.pkg.MemType()
 	argOff := uint32(len(fb.rec.args))
 	fb.rec.args = append(fb.rec.args, args...)
-	vid := ssa.ValueID(len(fb.rec.values))
+	callID := ssa.ValueID(len(fb.rec.values))
+
+	if resRec.kind == TypeVoid {
+		// Void call directly produces the post-call TypeMem token.
+		fb.rec.values = append(fb.rec.values, valueData{
+			id:      callID,
+			blockID: blk,
+			op:      OpCall,
+			typeID:  memTID,
+			mem:     mem,
+			argOff:  argOff,
+			argLen:  uint16(len(args)),
+			auxSym:  targetSym,
+		})
+		fb.rec.blocks[blk].values = append(fb.rec.blocks[blk].values, callID)
+		return ssa.NoValue, callID
+	}
+
+	// Value-returning call produces TypeTuple(resultType, TypeMem), projected
+	// via OpExtractTuple(call, 0) -> resultType and OpExtractTuple(call, 1) -> TypeMem.
+	callTupleTID := fb.rec.pkg.internResultMemTuple(resultType)
 	fb.rec.values = append(fb.rec.values, valueData{
-		id:      vid,
+		id:      callID,
 		blockID: blk,
 		op:      OpCall,
-		typeID:  resultType,
+		typeID:  callTupleTID,
 		mem:     mem,
 		argOff:  argOff,
 		argLen:  uint16(len(args)),
 		auxSym:  targetSym,
 	})
-	fb.rec.blocks[blk].values = append(fb.rec.blocks[blk].values, vid)
-	return vid
+	resArgOff := uint32(len(fb.rec.args))
+	fb.rec.args = append(fb.rec.args, callID)
+	resID := ssa.ValueID(len(fb.rec.values))
+	fb.rec.values = append(fb.rec.values, valueData{
+		id:      resID,
+		blockID: blk,
+		op:      OpExtractTuple,
+		typeID:  resultType,
+		mem:     ssa.NoValue,
+		argOff:  resArgOff,
+		argLen:  1,
+		auxInt:  0, // Business result
+	})
+	memArgOff := uint32(len(fb.rec.args))
+	fb.rec.args = append(fb.rec.args, callID)
+	memOutID := ssa.ValueID(len(fb.rec.values))
+	fb.rec.values = append(fb.rec.values, valueData{
+		id:      memOutID,
+		blockID: blk,
+		op:      OpExtractTuple,
+		typeID:  memTID,
+		mem:     ssa.NoValue,
+		argOff:  memArgOff,
+		argLen:  1,
+		auxInt:  1, // Post-call TypeMem token
+	})
+	fb.rec.blocks[blk].values = append(fb.rec.blocks[blk].values, callID, resID, memOutID)
+	return resID, memOutID
 }
 
 // View returns a live, strictly read-only ssa.FuncView bound directly to fb's
@@ -1531,21 +1680,22 @@ func (s *RawSummary) Func(sym string) (FuncSummary, bool) {
 // mutations panic and concurrent readers/derived stages can safely share
 // immutable functions, types, globals, embeds, and deep-isolated summaries.
 type Package struct {
-	pkgPath   string
-	wordSize  int64 // Target Go pointer/word storage width (4 or 8; defaults to 8)
-	addrSize  int64 // Target physical C address width (4 or 8, <= wordSize; defaults to wordSize)
-	frozen    atomic.Bool
-	parent    *Package
-	baseTypes int
-	baseSyms  int
-	types     []typeRecord
-	symbols   []string
-	globals   []Global
-	funcs     []*funcData
-	funcIndex map[string]int
-	initSyms  []SymID
-	embeds    []EmbedBlob
-	summary   *RawSummary // Private deep-cloned L2 IPA metadata
+	pkgPath    string
+	wordSize   int64 // Target Go pointer/word storage width (4 or 8; defaults to 8)
+	addrSize   int64 // Target physical C address width (4 or 8, <= wordSize; defaults to wordSize)
+	frozen     atomic.Bool
+	parent     *Package
+	baseTypes  int
+	baseSyms   int
+	types      []typeRecord
+	tupleCache map[[2]TypeID]TypeID
+	symbols    []string
+	globals    []Global
+	funcs      []*funcData
+	funcIndex  map[string]int
+	initSyms   []SymID
+	embeds     []EmbedBlob
+	summary    *RawSummary // Private deep-cloned L2 IPA metadata
 }
 
 // NewPackage creates a mutable root Package configured with the target's Go word
@@ -1625,21 +1775,26 @@ func (p *Package) AddrSize() int64 {
 func (p *Package) PkgPath() string            { return p.pkgPath }
 func (p *Package) NumTypes() int              { return len(p.types) }
 func (p *Package) validTypeID(id TypeID) bool { return uint64(id) < uint64(len(p.types)) }
-func (p *Package) Type(id TypeID) Type        { return Type{rec: &p.types[id], pkg: p} }
-func (p *Package) NumSymbols() int            { return len(p.symbols) }
-func (p *Package) validSymID(id SymID) bool   { return uint64(id) < uint64(len(p.symbols)) }
-func (p *Package) Symbol(id SymID) string     { return p.symbols[id] }
-func (p *Package) Policy() PkgPolicy          { return PkgPolicy{pkgPath: p.pkgPath} }
-func (p *Package) NumFuncs() int              { return len(p.funcs) }
-func (p *Package) FuncAt(i int) Func          { return Func{rec: p.funcs[i]} }
-func (p *Package) OwnsFunc(fn Func) bool      { return p != nil && fn.rec != nil && fn.rec.pkg == p }
-func (p *Package) NumGlobals() int            { return len(p.globals) }
-func (p *Package) Global(i int) Global        { return p.globals[i] }
-func (p *Package) NumEmbeds() int             { return len(p.embeds) }
-func (p *Package) Embed(i int) EmbedBlob      { return p.embeds[i] }
-func (p *Package) NumInitSyms() int           { return len(p.initSyms) }
-func (p *Package) InitSym(i int) SymID        { return p.initSyms[i] }
-func (p *Package) Summary() *RawSummary       { return cloneRawSummary(p.summary) }
+func (p *Package) Type(id TypeID) Type {
+	if !p.validTypeID(id) {
+		panic("goir: Package.Type TypeID out of range")
+	}
+	return Type{pkg: p, id: id}
+}
+func (p *Package) NumSymbols() int          { return len(p.symbols) }
+func (p *Package) validSymID(id SymID) bool { return uint64(id) < uint64(len(p.symbols)) }
+func (p *Package) Symbol(id SymID) string   { return p.symbols[id] }
+func (p *Package) Policy() PkgPolicy        { return PkgPolicy{pkgPath: p.pkgPath} }
+func (p *Package) NumFuncs() int            { return len(p.funcs) }
+func (p *Package) FuncAt(i int) Func        { return Func{rec: p.funcs[i]} }
+func (p *Package) OwnsFunc(fn Func) bool    { return p != nil && fn.rec != nil && fn.rec.pkg == p }
+func (p *Package) NumGlobals() int          { return len(p.globals) }
+func (p *Package) Global(i int) Global      { return p.globals[i] }
+func (p *Package) NumEmbeds() int           { return len(p.embeds) }
+func (p *Package) Embed(i int) EmbedBlob    { return p.embeds[i] }
+func (p *Package) NumInitSyms() int         { return len(p.initSyms) }
+func (p *Package) InitSym(i int) SymID      { return p.initSyms[i] }
+func (p *Package) Summary() *RawSummary     { return cloneRawSummary(p.summary) }
 
 // AddSymbol interns/appends a symbol string in p's symbol table and returns its SymID.
 func (p *Package) AddSymbol(sym string) SymID {
@@ -1725,20 +1880,21 @@ func (p *Package) Derive() *Package {
 	p.Freeze()
 	ws, as := p.layoutWidths()
 	return &Package{
-		pkgPath:   p.pkgPath,
-		wordSize:  ws,
-		addrSize:  as,
-		parent:    p,
-		baseTypes: len(p.types),
-		baseSyms:  len(p.symbols),
-		types:     slices.Clone(p.types),
-		symbols:   slices.Clone(p.symbols),
-		globals:   slices.Clone(p.globals),
-		funcs:     slices.Clone(p.funcs),
-		funcIndex: maps.Clone(p.funcIndex),
-		initSyms:  slices.Clone(p.initSyms),
-		embeds:    slices.Clone(p.embeds),
-		summary:   cloneRawSummary(p.summary),
+		pkgPath:    p.pkgPath,
+		wordSize:   ws,
+		addrSize:   as,
+		parent:     p,
+		baseTypes:  len(p.types),
+		baseSyms:   len(p.symbols),
+		types:      slices.Clone(p.types),
+		tupleCache: maps.Clone(p.tupleCache),
+		symbols:    slices.Clone(p.symbols),
+		globals:    slices.Clone(p.globals),
+		funcs:      slices.Clone(p.funcs),
+		funcIndex:  maps.Clone(p.funcIndex),
+		initSyms:   slices.Clone(p.initSyms),
+		embeds:     slices.Clone(p.embeds),
+		summary:    cloneRawSummary(p.summary),
 	}
 }
 
@@ -1819,9 +1975,61 @@ func (p *Package) validateDataTypeID(id TypeID, allowIncomplete bool, ctx string
 		}
 		return
 	}
-	if rec.kind == TypeVoid || rec.kind == TypeMem {
-		panic("goir: " + ctx + " cannot use TypeVoid or TypeMem")
+	if rec.kind == TypeVoid || rec.kind == TypeMem || rec.kind == TypeTuple {
+		panic("goir: " + ctx + " cannot use TypeVoid, TypeMem, or TypeTuple")
 	}
+}
+
+func (p *Package) internResultMemTuple(resultType TypeID) TypeID {
+	p.requireMutable()
+	memTID := p.MemType()
+	key := [2]TypeID{resultType, memTID}
+	if id, ok := p.tupleCache[key]; ok {
+		return id
+	}
+	id := TypeID(len(p.types))
+	p.types = append(p.types, typeRecord{
+		id:         id,
+		kind:       TypeTuple,
+		tupleElems: []TypeID{resultType, memTID},
+	})
+	if p.tupleCache == nil {
+		p.tupleCache = make(map[[2]TypeID]TypeID)
+	}
+	p.tupleCache[key] = id
+	return id
+}
+
+// AddArrayType appends [length]elem to p following Go/LLGo array layout rules.
+func (p *Package) AddArrayType(elem TypeID, length int64) TypeID {
+	p.requireMutable()
+	if length < 0 {
+		panic("goir: AddArrayType length must be non-negative")
+	}
+	p.validateDataTypeID(elem, false, "AddArrayType elem")
+	et := &p.types[elem]
+	align := et.align
+	if align < 1 {
+		align = 1
+	}
+	var size int64
+	if length > 0 && et.size > 0 {
+		if length > math.MaxInt64/et.size {
+			panic("goir: array layout size overflow")
+		}
+		size = et.size * length
+	}
+	id := TypeID(len(p.types))
+	p.types = append(p.types, typeRecord{
+		id:       id,
+		kind:     TypeArray,
+		size:     size,
+		align:    align,
+		arrayLen: length,
+		hasPtrs:  length > 0 && et.hasPtrs,
+		elemID:   elem,
+	})
+	return id
 }
 
 // AddPointerType appends *elem to p.
@@ -1877,6 +2085,39 @@ func (p *Package) AddMapType(key, elem TypeID) TypeID {
 	return id
 }
 
+// normalizeIdentPkg applies Go's identifier package-identity rule:
+// exported names have package-independent identity (""), while unexported names
+// carry their declaring package path (defaulting to defaultPkg when empty).
+func normalizeIdentPkg(name, pkgPath, defaultPkg string) string {
+	if token.IsExported(name) {
+		return ""
+	}
+	if pkgPath != "" {
+		return pkgPath
+	}
+	return defaultPkg
+}
+
+// sameGoIdent compares two Go identifiers (struct fields or interface methods)
+// matching go/types.Identical: exported names compare by name alone; unexported
+// names require equal name AND equal declaring package path.
+func sameGoIdent(nameA, pkgA, nameB, pkgB string) bool {
+	if nameA != nameB {
+		return false
+	}
+	if token.IsExported(nameA) {
+		return true
+	}
+	return pkgA == pkgB
+}
+
+func alignUpChecked(offset, align int64) int64 {
+	if offset < 0 || align < 1 || offset > math.MaxInt64-(align-1) {
+		panic("goir: struct layout size overflow")
+	}
+	return (offset + align - 1) &^ (align - 1)
+}
+
 func (p *Package) buildStructRecord(id TypeID, name string, hostLayout bool, fields []FieldDesc) typeRecord {
 	cloned := slices.Clone(fields)
 	var offset, maxAlign int64 = 0, 1
@@ -1884,6 +2125,9 @@ func (p *Package) buildStructRecord(id TypeID, name string, hostLayout bool, fie
 	for i := range cloned {
 		f := &cloned[i]
 		p.validateDataTypeID(f.TypeID, false, "AddStructType field")
+		if f.Name != "" {
+			f.PkgPath = normalizeIdentPkg(f.Name, f.PkgPath, p.pkgPath)
+		}
 		ft := &p.types[f.TypeID]
 		fa := ft.align
 		if fa < 1 {
@@ -1892,18 +2136,23 @@ func (p *Package) buildStructRecord(id TypeID, name string, hostLayout bool, fie
 		if fa > maxAlign {
 			maxAlign = fa
 		}
-		if f.Offset == 0 && i > 0 {
-			offset = (offset + fa - 1) &^ (fa - 1)
-			f.Offset = offset
-		} else {
-			offset = f.Offset
+		offset = alignUpChecked(offset, fa)
+		f.Offset = offset
+		if ft.size > math.MaxInt64-offset {
+			panic("goir: struct layout size overflow")
 		}
 		offset += ft.size
+		if i == len(cloned)-1 && ft.size == 0 && offset > 0 {
+			if offset == math.MaxInt64 {
+				panic("goir: struct layout trailing zero-sized field overflow")
+			}
+			offset++ // Keep a final zero-sized Go field inside the object (Go ABI / LLGo layout rule).
+		}
 		if ft.hasPtrs {
 			hasPtrs = true
 		}
 	}
-	size := (offset + maxAlign - 1) &^ (maxAlign - 1)
+	size := alignUpChecked(offset, maxAlign)
 	return typeRecord{
 		id:         id,
 		kind:       TypeStruct,
@@ -1916,7 +2165,8 @@ func (p *Package) buildStructRecord(id TypeID, name string, hostLayout bool, fie
 	}
 }
 
-// AddStructType appends a struct type to p (computing offsets/size/align and GC HasPointers).
+// AddStructType appends a struct type to p (computing Go-ABI offsets, trailing
+// zero-sized field padding, size, align, field package identity, and GC HasPointers).
 func (p *Package) AddStructType(name string, hostLayout bool, fields []FieldDesc) TypeID {
 	p.requireMutable()
 	id := TypeID(len(p.types))
@@ -1927,13 +2177,15 @@ func (p *Package) AddStructType(name string, hostLayout bool, fields []FieldDesc
 func (p *Package) buildInterfaceRecord(id TypeID, name string, methods []MethodDesc) typeRecord {
 	ws, _ := p.layoutWidths()
 	cloned := slices.Clone(methods)
-	for _, m := range cloned {
+	for i := range cloned {
+		m := &cloned[i]
 		if m.Name == "" {
 			panic("goir: interface method requires non-empty Name")
 		}
 		if !p.validTypeID(m.SigID) || p.types[m.SigID].kind != TypeFunc || p.types[m.SigID].incomplete {
 			panic("goir: interface method SigID must be a valid complete TypeFunc")
 		}
+		m.PkgPath = normalizeIdentPkg(m.Name, m.PkgPath, p.pkgPath)
 	}
 	slices.SortFunc(cloned, func(a, b MethodDesc) int {
 		if c := cmp.Compare(a.Name, b.Name); c != 0 {
@@ -1942,7 +2194,7 @@ func (p *Package) buildInterfaceRecord(id TypeID, name string, methods []MethodD
 		return cmp.Compare(a.PkgPath, b.PkgPath)
 	})
 	for i := 1; i < len(cloned); i++ {
-		if cloned[i].Name == cloned[i-1].Name && cloned[i].PkgPath == cloned[i-1].PkgPath {
+		if sameGoIdent(cloned[i].Name, cloned[i].PkgPath, cloned[i-1].Name, cloned[i-1].PkgPath) {
 			panic("goir: duplicate method in interface type")
 		}
 	}
@@ -2158,43 +2410,51 @@ func (p *Package) Func(sym string) Func {
 	return Func{rec: p.funcs[idx]}
 }
 
+type typePairKey struct {
+	aPkg *Package
+	aID  TypeID
+	bPkg *Package
+	bID  TypeID
+}
+
 func typesMatch(a, b Type) bool {
 	return typesMatchSeen(a, b, nil)
 }
 
-func typesMatchSeen(a, b Type, seen map[[2]*typeRecord]bool) bool {
+func typesMatchSeen(a, b Type, seen map[typePairKey]bool) bool {
 	if !a.Valid() || !b.Valid() {
 		return !a.Valid() && !b.Valid()
 	}
 	// Fast path: identical TypeID within the same Package or inherited frozen prefix.
-	if a.rec.id == b.rec.id && (a.pkg == b.pkg || a.pkg.sharesPrefixAt(b.pkg, a.rec.id)) {
+	if a.id == b.id && (a.pkg == b.pkg || a.pkg.sharesPrefixAt(b.pkg, a.id)) {
 		return true
 	}
-	if a.rec.incomplete || b.rec.incomplete {
+	ar, br := a.rec(), b.rec()
+	if ar.incomplete || br.incomplete {
 		return false
 	}
-	if a.rec.kind != b.rec.kind || a.rec.size != b.rec.size || a.rec.align != b.rec.align ||
-		a.rec.hostLayout != b.rec.hostLayout || a.rec.callConv != b.rec.callConv ||
-		a.rec.variadic != b.rec.variadic || a.rec.arrayLen != b.rec.arrayLen ||
-		a.rec.chanDir != b.rec.chanDir || a.rec.name != b.rec.name {
+	if ar.kind != br.kind || ar.size != br.size || ar.align != br.align ||
+		ar.hostLayout != br.hostLayout || ar.callConv != br.callConv ||
+		ar.variadic != br.variadic || ar.arrayLen != br.arrayLen ||
+		ar.chanDir != br.chanDir || ar.name != br.name {
 		return false
 	}
 
 	// Register visited (a, b) pair BEFORE descending into ANY composite/recursive type
 	// (including TypeFunc, TypeMap, TypeInterface, TypeStruct, pointers/slices/etc.).
 	markVisited := func() bool {
-		pair := [2]*typeRecord{a.rec, b.rec}
+		pair := typePairKey{aPkg: a.pkg, aID: a.id, bPkg: b.pkg, bID: b.id}
 		if seen[pair] {
 			return true
 		}
 		if seen == nil {
-			seen = make(map[[2]*typeRecord]bool)
+			seen = make(map[typePairKey]bool)
 		}
 		seen[pair] = true
 		return false
 	}
 
-	switch a.rec.kind {
+	switch ar.kind {
 	case TypePointer, TypeArray, TypeSlice, TypeChan, TypeVector:
 		if markVisited() {
 			return true
@@ -2209,12 +2469,13 @@ func typesMatchSeen(a, b Type, seen map[[2]*typeRecord]bool) bool {
 		if markVisited() {
 			return true
 		}
-		if len(a.rec.fields) != len(b.rec.fields) {
+		if len(ar.fields) != len(br.fields) {
 			return false
 		}
-		for i := range a.rec.fields {
-			af, bf := a.rec.fields[i], b.rec.fields[i]
-			if af.Name != bf.Name || af.Offset != bf.Offset || af.Embedded != bf.Embedded || af.Tag != bf.Tag ||
+		for i := range ar.fields {
+			af, bf := ar.fields[i], br.fields[i]
+			if !sameGoIdent(af.Name, af.PkgPath, bf.Name, bf.PkgPath) ||
+				af.Offset != bf.Offset || af.Embedded != bf.Embedded || af.Tag != bf.Tag ||
 				!typesMatchSeen(a.FieldType(i), b.FieldType(i), seen) {
 				return false
 			}
@@ -2223,13 +2484,25 @@ func typesMatchSeen(a, b Type, seen map[[2]*typeRecord]bool) bool {
 		if markVisited() {
 			return true
 		}
-		if len(a.rec.methods) != len(b.rec.methods) {
+		if len(ar.methods) != len(br.methods) {
 			return false
 		}
-		for i := range a.rec.methods {
-			am, bm := a.rec.methods[i], b.rec.methods[i]
-			if am.Name != bm.Name || am.PkgPath != bm.PkgPath ||
+		for i := range ar.methods {
+			am, bm := ar.methods[i], br.methods[i]
+			if !sameGoIdent(am.Name, am.PkgPath, bm.Name, bm.PkgPath) ||
 				!typesMatchSeen(a.MethodSig(i), b.MethodSig(i), seen) {
+				return false
+			}
+		}
+	case TypeTuple:
+		if markVisited() {
+			return true
+		}
+		if len(ar.tupleElems) != len(br.tupleElems) {
+			return false
+		}
+		for i := range ar.tupleElems {
+			if !typesMatchSeen(a.TupleElem(i), b.TupleElem(i), seen) {
 				return false
 			}
 		}
@@ -2237,15 +2510,15 @@ func typesMatchSeen(a, b Type, seen map[[2]*typeRecord]bool) bool {
 		if markVisited() {
 			return true
 		}
-		if len(a.rec.params) != len(b.rec.params) || len(a.rec.results) != len(b.rec.results) {
+		if len(ar.params) != len(br.params) || len(ar.results) != len(br.results) {
 			return false
 		}
-		for i := range a.rec.params {
+		for i := range ar.params {
 			if !typesMatchSeen(a.Param(i), b.Param(i), seen) {
 				return false
 			}
 		}
-		for i := range a.rec.results {
+		for i := range ar.results {
 			if !typesMatchSeen(a.Result(i), b.Result(i), seen) {
 				return false
 			}
@@ -2254,13 +2527,15 @@ func typesMatchSeen(a, b Type, seen map[[2]*typeRecord]bool) bool {
 	return true
 }
 
-// VerifyCalls checks that every same-package OpCall instruction in p matches its
-// resolved callee's current signature:
+// VerifyCalls checks that every OpCall instruction in p obeys Go SSA memory
+// threading and matches its resolved same-package callee's current signature:
+//   - Every OpCall MUST consume a valid TypeMem memory token (never ssa.NoValue).
+//   - Void calls (NumResults == 0) MUST produce TypeMem directly; value-returning
+//     calls produce resultType (extracted with OpExtractTuple 0/1 alongside TypeMem).
 //   - CallConvGo (including Go variadic functions whose final parameter is []T):
 //     exact argument count and element-by-element parameter & result type match.
 //   - CallConvCdecl variadic: at least len(params) arguments, exact fixed-prefix
 //     type checks, and non-void/non-mem trailing arguments.
-//   - Memory token (if present) must have TypeMem; data args must be non-void/non-mem.
 func (p *Package) VerifyCalls() error {
 	if p == nil {
 		return nil
@@ -2273,19 +2548,17 @@ func (p *Package) VerifyCalls() error {
 				continue
 			}
 			val := Value{rec: vd, fn: fnRec}
-			if vd.mem != ssa.NoValue {
-				memVal := fn.Value(vd.mem)
-				if !memVal.IsMemToken() {
-					return fmt.Errorf("goir: call in %s (v%d) mem operand v%d has kind=%v, want TypeMem",
-						fn.Sym(), vd.id, vd.mem, memVal.Type().Kind())
-				}
+			if vd.mem == ssa.NoValue {
+				return fmt.Errorf("goir: call in %s (v%d) missing required TypeMem input", fn.Sym(), vd.id)
 			}
-			if val.Type().IsMem() {
-				return fmt.Errorf("goir: call in %s (v%d) cannot produce TypeMem", fn.Sym(), vd.id)
+			memVal := fn.Value(vd.mem)
+			if !memVal.IsMemToken() {
+				return fmt.Errorf("goir: call in %s (v%d) mem operand v%d has kind=%v, want TypeMem",
+					fn.Sym(), vd.id, vd.mem, memVal.Type().Kind())
 			}
 			for i := range val.NumArgs() {
 				argVal := val.Arg(i)
-				if argVal.IsMemToken() || argVal.Type().Kind() == TypeVoid {
+				if isNonDataKind(argVal.Type().Kind()) {
 					return fmt.Errorf("goir: call in %s (v%d) arg %d has disallowed kind=%v",
 						fn.Sym(), vd.id, i, argVal.Type().Kind())
 				}
@@ -2318,17 +2591,27 @@ func (p *Package) VerifyCalls() error {
 			}
 			switch sig.NumResults() {
 			case 0:
-				if val.Type().Kind() != TypeVoid {
-					return fmt.Errorf("goir: call in %s (v%d) to void %s has result kind=%v, want TypeVoid",
+				if !val.IsMemToken() {
+					return fmt.Errorf("goir: void call in %s (v%d) to %s has kind=%v, want TypeMem",
 						fn.Sym(), vd.id, calleeSym, val.Type().Kind())
 				}
 			case 1:
-				if !typesMatch(val.Type(), sig.Result(0)) {
+				resTuple := val.Type()
+				if resTuple.Kind() != TypeTuple || resTuple.NumTupleElems() != 2 || !resTuple.TupleElem(1).IsMem() {
+					return fmt.Errorf("goir: call in %s (v%d) to %s has kind=%v, want TypeTuple(result, TypeMem)",
+						fn.Sym(), vd.id, calleeSym, resTuple.Kind())
+				}
+				if !typesMatch(resTuple.TupleElem(0), sig.Result(0)) {
 					return fmt.Errorf("goir: call in %s (v%d) to %s has result kind=%v size=%d, want kind=%v size=%d",
-						fn.Sym(), vd.id, calleeSym, val.Type().Kind(), val.Type().Size(), sig.Result(0).Kind(), sig.Result(0).Size())
+						fn.Sym(), vd.id, calleeSym, resTuple.TupleElem(0).Kind(), resTuple.TupleElem(0).Size(), sig.Result(0).Kind(), sig.Result(0).Size())
 				}
 			default:
-				resT := val.Type()
+				resTuple := val.Type()
+				if resTuple.Kind() != TypeTuple || resTuple.NumTupleElems() != 2 || !resTuple.TupleElem(1).IsMem() {
+					return fmt.Errorf("goir: call in %s (v%d) to multi-result %s has kind=%v, want TypeTuple(tuple, TypeMem)",
+						fn.Sym(), vd.id, calleeSym, resTuple.Kind())
+				}
+				resT := resTuple.TupleElem(0)
 				if resT.Kind() != TypeStruct || resT.NumFields() != sig.NumResults() {
 					return fmt.Errorf("goir: call in %s (v%d) to multi-result %s has result kind=%v fields=%d, want tuple of %d",
 						fn.Sym(), vd.id, calleeSym, resT.Kind(), resT.NumFields(), sig.NumResults())
@@ -2429,6 +2712,20 @@ func verifyFuncGoIR(fn Func) error {
 					if !typesMatch(val.Arg(k).Type(), val.Type()) {
 						return fmt.Errorf("goir: %s v%d OpPhi arg %d type mismatch", fn.Sym(), vid, k)
 					}
+				}
+			case OpExtractTuple:
+				if val.Mem() != ssa.NoValue || val.NumArgs() != 1 {
+					return fmt.Errorf("goir: %s v%d OpExtractTuple must be pure with 1 arg", fn.Sym(), vid)
+				}
+				srcT := val.Arg(0).Type()
+				if !srcT.IsTuple() {
+					return fmt.Errorf("goir: %s v%d OpExtractTuple arg has kind=%v, want TypeTuple", fn.Sym(), vid, srcT.Kind())
+				}
+				if vd.auxInt < 0 || vd.auxInt >= int64(srcT.NumTupleElems()) {
+					return fmt.Errorf("goir: %s v%d OpExtractTuple index %d out of range [0, %d)", fn.Sym(), vid, vd.auxInt, srcT.NumTupleElems())
+				}
+				if !typesMatch(val.Type(), srcT.TupleElem(int(vd.auxInt))) {
+					return fmt.Errorf("goir: %s v%d OpExtractTuple[%d] type mismatch", fn.Sym(), vid, vd.auxInt)
 				}
 			}
 		}

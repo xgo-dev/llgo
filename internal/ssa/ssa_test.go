@@ -101,4 +101,19 @@ func TestBuildDomTreeAndVerifySSADiamondAndFailures(t *testing.T) {
 	if err := dt.VerifySSA(fn); err == nil {
 		t.Fatal("expected VerifySSA to reject asymmetric Succ/Pred edges")
 	}
+
+	// Entry block with an incoming back-edge (and entry Phi) MUST fail VerifySSA!
+	entryLoop := &testFunc{
+		blocks: []testBlock{
+			{id: 0, preds: []BlockID{0}, succs: []BlockID{0}, values: []ValueID{1}},
+		},
+		vals: []testVal{
+			{},
+			{blk: 0, args: []ValueID{1}, isPhi: true},
+		},
+	}
+	dtLoop := BuildDomTree(entryLoop)
+	if err := dtLoop.VerifySSA(entryLoop); err == nil {
+		t.Fatal("expected VerifySSA to reject entry block with incoming predecessor / entry Phi")
+	}
 }

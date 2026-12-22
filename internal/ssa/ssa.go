@@ -274,6 +274,9 @@ func (d *DomTree) VerifySSA(fn FuncView) error {
 	if d == nil || len(d.rpoIndex) != nBlocks {
 		return fmt.Errorf("ssa: DomTree block count mismatch (%d vs %d)", len(d.rpoIndex), nBlocks)
 	}
+	if np := fn.BlockView(entry).NumPreds(); np != 0 {
+		return fmt.Errorf("ssa: entry block b%d must have 0 predecessors, got %d", entry, np)
+	}
 
 	// 1. Verify BlockID consistency and exact edge multiset symmetry between Succ and Pred.
 	type edgePair struct{ from, to BlockID }
