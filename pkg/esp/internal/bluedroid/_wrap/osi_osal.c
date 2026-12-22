@@ -534,31 +534,12 @@ void llgo_osal_gc_world_suspend(void);
 void llgo_osal_gc_world_resume(void);
 
 void llgo_osal_boot_install(void) {
-    /* The blob's BSS/structures are linked at 0x2f850000..0x2f880000, well
-     * past the 512 KiB HP_MEM_APM grant (0x2f000000-0x2f07ffff) and never
-     * zeroed by anything on this bare-metal boot: IDF loads and clears them
-     * via its own loader path, ours only maps ELF-declared segments. Left
-     * alone, every transmit attempt died in a silently-swallowed load fault
-     * inside lmacTxFrame (its interface-enable byte lives at 0x2f850031),
-     * which is the whole "RX lives, TX never fires" story. Open the PMS
-     * window and zero the area before the blob ever touches it. */
-    *(volatile uint32_t *)(uintptr_t)(0x20504800u + 0x8u) = 0x2f880000u;
-    uint32_t end_rb = *(volatile uint32_t *)(uintptr_t)(0x20504800u + 0x8u);
-    /* probe one word before sweeping: a store fault here must not take
-     * the boot down (the previous build LOCKUPed mid-sweep because the
-     * END write did not take effect and the store still faulted) */
-    *(volatile uint32_t *)(uintptr_t)0x2f850000u = 0;
-    uint32_t rb = *(volatile uint32_t *)(uintptr_t)0x2f850000u;
-    ets_printf("[pms] end readback=%08x probe rb=%08x\n",
-               (unsigned)end_rb, (unsigned)rb);
-    if (rb == 0) {
-        for (uint32_t a = 0x2f850004u; a < 0x2f880000u; a += 4) {
-            *(volatile uint32_t *)(uintptr_t)a = 0;
-        }
-        ets_printf("[pms] blob bss cleared\n");
-    } else {
-        ets_printf("[pms] probe failed - skipping blob bss clear\n");
-    }
+    /* NOTE: the earlier PMS-widen + BSS-clear here was based on a
+     * misaligned disassembly phantom (an "interface-enable array at
+     * 0x2f850000" that never existed - the working IDF control faults on
+     * reads to that address too, and lmac.o has no reference to it). The
+     * phantom sweep LOCKUPed every boot with store faults; keep it out.
+     * lmacTxFrame's real gate is P[0] bit16 where P = *(ic+52). */
     static const char ok[] = "osal: syscall table installed\n";
     for (unsigned i = 0; i < 42; i++) {
         s_rom_syscall_table[i] = (void *)llgo_osal_rom_slot_miss;
