@@ -380,6 +380,12 @@ var trapCount uint32
 //go:linkname cAnaDump C.s31_ana_dump
 func cAnaDump()
 
+//go:linkname allocRing llgo_osal_alloc_ring
+var allocRing [64][3]uint32
+
+//go:linkname allocRingN llgo_osal_alloc_ring_n
+var allocRingN uint32
+
 //go:linkname chanCalls llgo_chm_chan_calls
 var chanCalls uint32
 
@@ -480,6 +486,28 @@ func osalEventPost(base uintptr, id int32, data uintptr, size uintptr, tickMs ui
 			// native volatile spins) - diffs against idf-ana-full.txt.
 			cAnaDump()
 			println("[chm] total phy_change_channel calls=", int(chanCalls))
+			// allocation ring: where the wifi buffer requests actually land
+			// (arena base is in .psram_bss; the MAC DMA reachability question
+			// is whether these pointers ever come out 0x50xxxxxx).
+			n := int(allocRingN)
+			if n > 64 {
+				n = 64
+			}
+			psramN, sramN := 0, 0
+			for i := 0; i < n; i++ {
+				ptr := allocRing[i][2]
+				domain := "PSRAM"
+				if ptr >= 0x2f000000 && ptr < 0x2f080000 {
+					domain = "SRAM"
+					sramN++
+				} else if ptr >= 0x50000000 {
+					psramN++
+				}
+				if i < 8 || domain == "SRAM" {
+					println("[alloc] ", i, " size=", int(allocRing[i][1]), " ptr=", hexU(uintptr(ptr)), " ", domain)
+				}
+			}
+			println("[alloc] total=", n, " sram=", sramN, " psram=", psramN)
 		}
 		if id == 5 {
 			println("[ev] disc data=0x", hexU(data))
