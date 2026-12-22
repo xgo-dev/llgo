@@ -2,7 +2,7 @@
 
 > **Parent**: [00-architecture-overview.md](./00-architecture-overview.md)  
 > **Depends On**: Orchestrates Proposals `01`–`06`  
-> **Packages**: `toolchain/` (public L1), `packages/` (public L2), `build/` (public L3), `internal/dag`, `cmd/llgo`, `cmd/chore`
+> **Packages**: [toolchain/toolchain.go](../../../toolchain/toolchain.go) (public L1), [packages/packages.go](../../../packages/packages.go) (public L2), [build/build.go](../../../build/build.go) (public L3), `internal/dag`, `cmd/llgo`, `cmd/chore`
 
 ---
 

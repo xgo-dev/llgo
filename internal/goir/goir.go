@@ -1,0 +1,419 @@
+// Package goir defines Layer 1 (Go-semantic SSA IR) consumed across Stages 2-5.
+// All types, blocks, values, and operands live in flat arenas for cache locality
+// and low GC pointer density, while exposing object-oriented handles and methods.
+package goir
+
+import (
+	"go/token"
+
+	"github.com/xgo-dev/llgo/directive"
+	"github.com/xgo-dev/llgo/internal/ssa"
+	"github.com/xgo-dev/llgo/types"
+)
+
+type TypeID uint32
+type SymID uint32
+
+// TypeKind enumerates Go-semantic types preserved through Stages 2-5.
+type TypeKind uint8
+
+const (
+	TypeVoid TypeKind = iota
+	TypeBool
+	TypeInt8
+	TypeInt16
+	TypeInt32
+	TypeInt64
+	TypeInt
+	TypeUint8
+	TypeUint16
+	TypeUint32
+	TypeUint64
+	TypeUint
+	TypeUintptr
+	TypeFloat32
+	TypeFloat64
+	TypeComplex64
+	TypeComplex128
+	TypeUnsafePtr
+	TypeString
+	TypePointer
+	TypeArray
+	TypeSlice
+	TypeStruct
+	TypeMap
+	TypeChan
+	TypeInterface // Empty or non-empty (len(Methods) == 0 -> any)
+	TypeFunc      // Go funcval OR native cdecl/stdcall fn ptr (via CallConv)
+	TypeVector    // Hardware SIMD fixed vector (simd/archsimd)
+)
+
+type FieldDesc struct {
+	Name     string
+	TypeID   TypeID
+	Offset   int64 // Target-accurate byte offset (honors structs.HostLayout)
+	Embedded bool
+	Tag      string
+}
+
+type MethodDesc struct {
+	Name    string
+	SigID   TypeID
+	PkgPath string
+}
+
+// Type represents a Go-semantic type inside a goir.Package (arena-backed).
+type Type struct {
+	ID         TypeID
+	Kind       TypeKind
+	Name       string // Canonical named type identity (for RTTI / devirt)
+	Size       int64  // Target byte size
+	Align      int64  // Target byte alignment
+	hostLayout bool
+	callConv   directive.CallConv // Valid for TypeFunc (Go | Cdecl | Stdcall)
+	variadic   bool
+	hasPtrs    bool
+	elemID     TypeID // Pointer / Array / Slice / Map value / Chan / Vector
+	keyID      TypeID // Map key type
+	ArrayLen   int64  // Array or Vector lane count
+	ChanDir    uint8  // 1=Recv, 2=Send, 3=Both
+	Fields     []FieldDesc
+	Methods    []MethodDesc
+	Params     []TypeID
+	Results    []TypeID
+	pkg        *Package
+}
+
+func (t *Type) HasHostLayout() bool          { return t.hostLayout }
+func (t *Type) CallConv() directive.CallConv { return t.callConv }
+func (t *Type) IsNativeFunc() bool           { return t.Kind == TypeFunc && t.callConv.IsNative() }
+func (t *Type) IsVariadic() bool             { return t.variadic }
+func (t *Type) HasPointers() bool            { return t.hasPtrs }
+func (t *Type) IsEmptyInterface() bool       { return t.Kind == TypeInterface && len(t.Methods) == 0 }
+func (t *Type) Elem() *Type                  { return t.pkg.Type(t.elemID) }
+func (t *Type) Key() *Type                   { return t.pkg.Type(t.keyID) }
+func (t *Type) FieldType(i int) *Type        { return t.pkg.Type(t.Fields[i].TypeID) }
+
+// Op enumerates Layer-1 Go-semantic SSA operations (strictly shrunk by Stage 5 & 6).
+type Op uint16
+
+const (
+	OpInvalid Op = iota
+
+	// SSA plumbing & constants
+	OpInitMem
+	OpParam
+	OpPhi
+	OpConstInt
+	OpConstFloat
+	OpConstString
+	OpConstNil
+	OpConstZero
+	OpGlobalAddr
+	OpFuncAddr
+	OpUndef
+
+	// Memory & addressing
+	OpAlloc
+	OpHeapAlloc
+	OpLoad
+	OpStore
+	OpFieldAddr
+	OpIndexAddr
+	OpPtrAdd
+	OpMemCopy
+	OpMemZero
+
+	// Scalar arithmetic, bitwise, compare & conversions
+	OpAdd
+	OpSub
+	OpMul
+	OpDiv
+	OpRem
+	OpNeg
+	OpAnd
+	OpOr
+	OpXor
+	OpShl
+	OpShr
+	OpAndNot
+	OpNot
+	OpCmpEQ
+	OpCmpNE
+	OpCmpLT
+	OpCmpLE
+	OpCmpGT
+	OpCmpGE
+	OpConvert // Int/Float/Complex/Ptr/String/Slice/Rune conversions
+
+	// Safety checks (eliminated by Stage 4 Prove)
+	OpBoundsCheck
+	OpSliceBoundsCheck
+	OpNilCheck
+
+	// Go aggregates, slices & strings
+	OpSliceMake
+	OpSliceSub
+	OpSliceLen
+	OpSliceCap
+	OpSlicePtr
+	OpSliceAppend
+	OpSliceCopy
+	OpStringLen
+	OpStringPtr
+	OpStringConcat
+	OpStringIndex
+	OpMakeTuple
+	OpExtractTuple
+
+	// Go maps (lowered to SwissMap fast/slow paths in Stage 6.1)
+	OpMapMake
+	OpMapLookup
+	OpMapAssign
+	OpMapDelete
+	OpMapLen
+	OpMapClear
+	OpMapIterInit
+	OpMapIterNext
+
+	// Go concurrency & channels (lowered in Stage 5 coro + Stage 6.1)
+	OpChanMake
+	OpChanSend
+	OpChanRecv
+	OpChanClose
+	OpChanLen
+	OpChanCap
+	OpChanSelect
+	OpGoSpawn
+	OpPreemptCheck
+
+	// Go interfaces & closures (devirtualized in Stage 4; lowered in Stage 6.1)
+	OpMakeIface
+	OpIfaceData
+	OpIfaceType
+	OpTypeAssert
+	OpIfaceCall
+	OpMakeClosure
+	OpClosureEnv
+
+	// Go defer, panic & recover (lowered in Stage 6.3)
+	OpDeferPush
+	OpDeferRun
+	OpPanic
+	OpRecover
+
+	// Calls, C/C++/Python interop, atomics, SIMD & intrinsics
+	OpCall
+	OpCallIndirect
+	OpForeignCall
+	OpPyCall
+	OpAtomic
+	OpSIMD
+	OpIntrinsic
+	OpLLVMIntrinsic
+	OpKeepAlive
+
+	// Stage 5 stackless-only ops (emitted ONLY by internal/coro, lowered in Stage 6.1)
+	OpCoroAllocFrame
+	OpCoroSuspend
+)
+
+type ValueFlags uint32
+
+const (
+	FlagNoScan     ValueFlags = 1 << iota // Proven pointer-free allocation
+	FlagInBounds                          // Proven in-bounds by Stage 4 Prove
+	FlagNonNil                            // Proven non-nil by Stage 4 Prove
+	FlagDStack                            // Routed to Per-G LIFO data side-stack
+	FlagStackMap                          // Non-escaping small map allocated on stack/dstack
+	FlagCWrapSafe                         // Requires lazy detach-M / per-site CFence check
+	FlagNonBlock                          // //llgo:nonblocking or IsAllowlistedNonBlockingC
+	FlagNoCFence                          // #cgo nocallback or IsNoCFenceC
+	FlagNoEnterC                          // Coalesced by Stage 4 CWrapCoalesce
+	FlagNoExitC                           // Coalesced by Stage 4 CWrapCoalesce
+	FlagGuardedWPD                        // Carries 1-2 target guarded WPD hint
+)
+
+type TermKind uint8
+
+const (
+	TermInvalid TermKind = iota
+	TermBr
+	TermCondBr
+	TermSwitch
+	TermRet
+	TermPanic
+	TermUnreachable
+)
+
+// Value is an arena-allocated SSA instruction with object-oriented accessors.
+type Value struct {
+	ID      ssa.ValueID
+	BlockID ssa.BlockID
+	Op      Op
+	TypeID  TypeID
+	Mem     ssa.ValueID // Explicit incoming memory token (NoValue for pure ops)
+	argOff  uint32
+	argLen  uint16
+	flags   ValueFlags
+	AuxInt  int64
+	AuxSym  SymID
+	AuxType TypeID
+	Pos     token.Pos
+	fn      *Func
+}
+
+func (v *Value) Type() *Type               { return v.fn.pkg.Type(v.TypeID) }
+func (v *Value) Args() []ssa.ValueID       { return v.fn.args[v.argOff : v.argOff+uint32(v.argLen)] }
+func (v *Value) Arg(i int) *Value          { return v.fn.Value(v.Args()[i]) }
+func (v *Value) HasFlag(f ValueFlags) bool { return v.flags&f != 0 }
+func (v *Value) IsPure() bool              { return v.Mem == ssa.NoValue }
+func (v *Value) IsNoScan() bool            { return v.HasFlag(FlagNoScan) }
+func (v *Value) IsInBounds() bool          { return v.HasFlag(FlagInBounds) }
+func (v *Value) IsNonNil() bool            { return v.HasFlag(FlagNonNil) }
+func (v *Value) UsesDStack() bool          { return v.HasFlag(FlagDStack) }
+func (v *Value) SymName() string           { return v.fn.pkg.Symbol(v.AuxSym) }
+
+type Block struct {
+	id       ssa.BlockID
+	preds    []ssa.BlockID
+	succs    []ssa.BlockID
+	values   []ssa.ValueID
+	Term     TermKind
+	termArgs []ssa.ValueID
+	Targets  []ssa.BlockID
+	Switch   []int64
+}
+
+var _ ssa.BlockView = (*Block)(nil)
+
+func (b *Block) BlockID() ssa.BlockID    { return b.id }
+func (b *Block) Preds() []ssa.BlockID    { return b.preds }
+func (b *Block) Succs() []ssa.BlockID    { return b.succs }
+func (b *Block) ValueIDs() []ssa.ValueID { return b.values }
+func (b *Block) TermArgs() []ssa.ValueID { return b.termArgs }
+
+type FuncPolicy uint16
+
+const (
+	PolicyNoInline FuncPolicy = 1 << iota
+	PolicyNoSplit
+	PolicyNoEscape
+	PolicyUintptrEscapes
+	PolicyNoLoopPreempt // runtime, internal/runtime/maps, internal/runtime/atomic
+	PolicySkipCrossInl  // runtime
+	PolicyExported      // //export, //go:wasmexport, or C./stdcall. body
+	PolicyNonBlocking
+)
+
+type Func struct {
+	Sym            string
+	SigID          TypeID
+	policy         FuncPolicy
+	TargetFeatures string // Non-empty for Stage 4 FMV clones (e.g. "+avx2")
+	blocks         []Block
+	values         []Value
+	args           []ssa.ValueID // Flat operand arena shared across all Values
+	pkg            *Package
+}
+
+var _ ssa.FuncView = (*Func)(nil)
+
+func (fn *Func) NumBlocks() int                         { return len(fn.blocks) }
+func (fn *Func) NumValues() int                         { return len(fn.values) }
+func (fn *Func) EntryBlock() ssa.BlockID                { return 0 }
+func (fn *Func) BlockView(id ssa.BlockID) ssa.BlockView { return &fn.blocks[id] }
+func (fn *Func) ValueBlock(v ssa.ValueID) ssa.BlockID   { return fn.values[v].BlockID }
+func (fn *Func) ValueArgs(v ssa.ValueID) []ssa.ValueID  { return fn.values[v].Args() }
+func (fn *Func) IsPhi(v ssa.ValueID) bool               { return fn.values[v].Op == OpPhi }
+
+func (fn *Func) Sig() *Type                  { return fn.pkg.Type(fn.SigID) }
+func (fn *Func) Entry() *Block               { return &fn.blocks[0] }
+func (fn *Func) Block(id ssa.BlockID) *Block { return &fn.blocks[id] }
+func (fn *Func) Value(id ssa.ValueID) *Value { return &fn.values[id] }
+func (fn *Func) Blocks() []Block             { return fn.blocks }
+func (fn *Func) SuppressLoopPreempt() bool   { return fn.policy&PolicyNoLoopPreempt != 0 }
+func (fn *Func) SkipCrossPkgInline() bool    { return fn.policy&PolicySkipCrossInl != 0 }
+func (fn *Func) IsExported() bool            { return fn.policy&PolicyExported != 0 }
+func (fn *Func) DomTree() *ssa.DomTree       { return ssa.BuildDomTree(fn) }
+func (fn *Func) Loops() []*ssa.Loop          { return fn.DomTree().Loops(fn) }
+func (fn *Func) Liveness(track func(ssa.ValueID) bool) *ssa.Liveness {
+	return ssa.BuildLiveness(fn, track)
+}
+func (fn *Func) Verify() error { return fn.DomTree().VerifySSA(fn) }
+
+// PkgPolicy encapsulates compiling-runtime rules (centralized in goir).
+type PkgPolicy struct {
+	pkgPath string
+}
+
+func (p PkgPolicy) SuppressLoopPreempt() bool {
+	return p.pkgPath == "runtime" || p.pkgPath == "internal/runtime/maps" || p.pkgPath == "internal/runtime/atomic"
+}
+
+func (p PkgPolicy) SkipCrossPkgInline() bool  { return p.pkgPath == "runtime" }
+func (p PkgPolicy) SeedAllFuncsInReach() bool { return p.pkgPath == "runtime" }
+
+// Global describes a package-level variable in Layer-1 GoIR.
+type Global struct {
+	Sym     string
+	TypeID  TypeID
+	Storage types.StorageClass // StorageDefault | StorageTLS (//llgointernal:tls) | StorageGLS (//llgointernal:gls)
+	Const   bool
+	Align   int32
+	Data    []byte
+}
+
+func (g *Global) IsTLS() bool { return g.Storage == types.StorageTLS }
+func (g *Global) IsGLS() bool { return g.Storage == types.StorageGLS }
+
+// EmbedBlob represents a static //go:embed file payload.
+type EmbedBlob struct {
+	Sym    string
+	Name   string
+	Data   []byte
+	SHA256 [32]byte
+}
+
+// RawSummary is the frozen, cacheable L2 per-package IPA metadata produced by Stage 2.
+type RawSummary struct {
+	PkgPath      string
+	Hash         [32]byte
+	CallEdges    map[string][]string
+	LocalSuspend map[string]bool
+	HasCCallback bool
+}
+
+// Package is the frozen Stage 2 output (read-only during Stages 3-6).
+type Package struct {
+	PkgPath  string
+	types    []Type
+	symbols  []string
+	Globals  []Global
+	Funcs    []*Func
+	InitSyms []SymID
+	Embeds   []EmbedBlob
+	Summary  *RawSummary // Frozen L2 IPA metadata (cached on disk for Early Cutoff)
+}
+
+func (p *Package) Type(id TypeID) *Type   { return &p.types[id] }
+func (p *Package) Symbol(id SymID) string { return p.symbols[id] }
+func (p *Package) Policy() PkgPolicy      { return PkgPolicy{pkgPath: p.PkgPath} }
+
+func (p *Package) Func(sym string) *Func {
+	for _, fn := range p.Funcs {
+		if fn.Sym == sym {
+			return fn
+		}
+	}
+	return nil
+}
+
+func (p *Package) Verify() error {
+	for _, fn := range p.Funcs {
+		if err := fn.Verify(); err != nil {
+			return err
+		}
+	}
+	return nil
+}

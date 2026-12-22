@@ -1,0 +1,158 @@
+// Package types wraps standard-library go/types with LLGo #3337 semantic validation
+// (cdecl/stdcall calling conventions, structs.HostLayout physical layout, linkname/link
+// rules, //llgointernal:tls/gls storage classes, and L1 ExportData caching) behind
+// frozen, object-oriented Package, Type, and Object handles.
+package types
+
+import (
+	"go/ast"
+	"go/token"
+	gotypes "go/types"
+
+	"github.com/xgo-dev/llgo/diag"
+	"github.com/xgo-dev/llgo/directive"
+	"github.com/xgo-dev/llgo/target"
+)
+
+// StorageClass classifies global variable storage duration for runtime/stdlib-patch vars.
+type StorageClass uint8
+
+const (
+	StorageDefault StorageClass = iota // Normal process-wide global variable
+	StorageTLS                         // //llgointernal:tls (OS thread-local variable, #2807)
+	StorageGLS                         // //llgointernal:gls (goroutine-local slot on runtime.g, #2532)
+)
+
+// LayoutInfo records exact target-specific physical ABI layout.
+type LayoutInfo struct {
+	Size         int64
+	Align        int64
+	HostLayout   bool
+	FieldOffsets []int64 // Byte offset per struct field (nil for non-structs)
+}
+
+func (l LayoutInfo) FieldOffset(i int) int64 { return l.FieldOffsets[i] }
+
+// LinkSpec describes validated symbol linkage produced by //go:linkname or //llgo:link.
+type LinkSpec struct {
+	Origin        directive.LinkOrigin
+	TargetSym     string
+	Builtin       directive.BuiltinOp
+	LLVMIntrinsic *directive.LLVMIntrinsicSpec
+	IsPullOnly    bool // True for //llgo:link (body is Go placeholder, ignored by LLGo)
+	IsExport      bool // True for C./stdcall. func with body, //export, //go:wasmexport
+	Variadic      bool // True when final parameter is `__llgo_va_list ...any`
+	WasmModule    string
+	WasmName      string
+}
+
+func (s LinkSpec) IsForeign() bool {
+	return s.Origin == directive.LinkOriginC || s.Origin == directive.LinkOriginStdcall
+}
+
+func (s LinkSpec) IsPython() bool        { return s.Origin == directive.LinkOriginPy }
+func (s LinkSpec) IsLLVMIntrinsic() bool { return s.Origin == directive.LinkOriginLLVM }
+func (s LinkSpec) IsInternalOnly() bool  { return s.Origin == directive.LinkOriginLLGoInternal }
+
+func (s LinkSpec) IsAllowlistedNonBlocking() bool {
+	return s.Origin == directive.LinkOriginC && directive.IsAllowlistedNonBlockingC(s.TargetSym)
+}
+
+func (s LinkSpec) IsNoCFence() bool {
+	return s.Origin == directive.LinkOriginC && directive.IsNoCFenceC(s.TargetSym)
+}
+
+// Type is an immutable, object-oriented handle combining a stdlib go/types.Type
+// with its validated LLGo calling-convention and target physical layout.
+type Type struct {
+	raw        gotypes.Type
+	callConv   directive.CallConv
+	layout     LayoutInfo
+	hostLayout bool
+	pkg        *Package
+}
+
+func (t *Type) GoType() gotypes.Type         { return t.raw }
+func (t *Type) Underlying() *Type            { return t.pkg.Type(t.raw.Underlying()) }
+func (t *Type) HasHostLayout() bool          { return t.hostLayout }
+func (t *Type) CallConv() directive.CallConv { return t.callConv }
+func (t *Type) IsNativeFunc() bool           { return t.callConv.IsNative() }
+func (t *Type) Layout() LayoutInfo           { return t.layout }
+func (t *Type) Size() int64                  { return t.layout.Size }
+func (t *Type) Align() int64                 { return t.layout.Align }
+func (t *Type) FieldOffset(i int) int64      { return t.layout.FieldOffset(i) }
+
+// Object is an immutable, object-oriented handle combining a stdlib go/types.Object
+// with its validated LLGo linkage, storage class, and call-attribute semantics.
+type Object struct {
+	raw         gotypes.Object
+	typ         *Type
+	link        LinkSpec
+	hasLink     bool
+	storage     StorageClass
+	nonBlocking bool
+	noEscape    bool
+	noCallback  bool
+}
+
+func (o *Object) GoObject() gotypes.Object   { return o.raw }
+func (o *Object) Name() string               { return o.raw.Name() }
+func (o *Object) Type() *Type                { return o.typ }
+func (o *Object) LinkSpec() (LinkSpec, bool) { return o.link, o.hasLink }
+func (o *Object) StorageClass() StorageClass { return o.storage }
+func (o *Object) IsTLS() bool                { return o.storage == StorageTLS }
+func (o *Object) IsGLS() bool                { return o.storage == StorageGLS }
+func (o *Object) IsNonBlocking() bool        { return o.nonBlocking }
+func (o *Object) IsNoEscape() bool           { return o.noEscape }
+func (o *Object) IsNoCallback() bool         { return o.noCallback }
+
+// Config configures stdlib go/types + LLGo semantic validation.
+type Config struct {
+	Target    *target.Spec
+	GoVersion string                 // Per-module go directive (minimum "go1.24")
+	Scope     directive.PackageScope // ScopeUser | ScopeStdPatch | ScopeRuntime
+	Importer  gotypes.Importer       // Backed by L1 ExportData cache in compiler builds
+}
+
+// Check runs stdlib go/types and LLGo #3337 validation (mirroring go/types.Config.Check).
+// info is populated strictly for the caller (Stage 2 goir) and is NOT retained
+// inside *Package so GC frees *ast.File and *gotypes.Info right after Stage 2.
+func (c *Config) Check(
+	fset *token.FileSet,
+	pkgPath string,
+	files []*ast.File,
+	dirs []*directive.FileDirectives,
+	info *gotypes.Info,
+) (*Package, error) {
+	panic("not implemented")
+}
+
+// Package is the FROZEN, READ-ONLY checked package snapshot produced by Config.Check.
+// All internal maps are unexported and immutable after Check returns (lock-free reads).
+type Package struct {
+	raw        *gotypes.Package
+	typesMap   map[gotypes.Type]*Type
+	objectsMap map[gotypes.Object]*Object
+	exportData []byte   // Serialized L1 ExportData (go/types + LLGo extensions)
+	exportHash [32]byte // Deterministic L1 cache key
+	diags      []diag.Diagnostic
+}
+
+func (p *Package) GoPackage() *gotypes.Package       { return p.raw }
+func (p *Package) Path() string                      { return p.raw.Path() }
+func (p *Package) Type(t gotypes.Type) *Type         { return p.typesMap[t] }
+func (p *Package) Object(obj gotypes.Object) *Object { return p.objectsMap[obj] }
+func (p *Package) ExportData() []byte                { return p.exportData }
+func (p *Package) ExportHash() [32]byte              { return p.exportHash }
+func (p *Package) Diagnostics() []diag.Diagnostic    { return p.diags }
+
+func (p *Package) Lookup(name string) *Object {
+	if p.raw == nil || p.raw.Scope() == nil {
+		return nil
+	}
+	obj := p.raw.Scope().Lookup(name)
+	if obj == nil {
+		return nil
+	}
+	return p.objectsMap[obj]
+}

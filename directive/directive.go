@@ -1,0 +1,250 @@
+// Package directive is the single authoritative parser and validator for
+// #3337 LLGo directives, //llgointernal:* directives, standard //go:* directives,
+// #cgo / #cgo llgo preambles, and C-call safety classifications.
+package directive
+
+import (
+	"go/ast"
+	"go/token"
+
+	"github.com/xgo-dev/llgo/diag"
+)
+
+// CallConv classifies calling conventions attached to named function types
+// (valid ONLY on standalone `type Name func(...)` declarations per #3337).
+type CallConv uint8
+
+const (
+	CallConvGo      CallConv = iota // Standard Go funcval calling convention
+	CallConvCdecl                   // //llgo:cdecl   (bare C function pointer)
+	CallConvStdcall                 // //llgo:stdcall (Windows 386/ABI bare function pointer)
+)
+
+func (c CallConv) IsNative() bool { return c == CallConvCdecl || c == CallConvStdcall }
+
+func (c CallConv) String() string {
+	switch c {
+	case CallConvGo:
+		return "go"
+	case CallConvCdecl:
+		return "cdecl"
+	case CallConvStdcall:
+		return "stdcall"
+	default:
+		return "unknown"
+	}
+}
+
+// Prefix distinguishes directive and builtin namespaces.
+// `llgo` and `llgointernal` share identical syntax and lowering mechanics, but
+// own disjoint instruction sets and enforce different package-scope boundaries.
+type Prefix uint8
+
+const (
+	PrefixGo           Prefix = iota // //go:*   or standard Go linkname targets
+	PrefixLLGo                       // //llgo:* or llgo.*   (public: allowed in all packages)
+	PrefixLLGoInternal               // //llgointernal:* or llgointernal.* (restricted: runtime & stdlib patch ONLY)
+)
+
+// PackageScope identifies the privilege boundary of the package being parsed/checked.
+type PackageScope uint8
+
+const (
+	ScopeUser     PackageScope = iota // Ordinary user or third-party module package
+	ScopeStdPatch                     // Standard-library overlay / patch package
+	ScopeRuntime                      // LLGo runtime implementation package
+)
+
+func (s PackageScope) AllowsInternal() bool { return s == ScopeStdPatch || s == ScopeRuntime }
+
+// Kind identifies every recognized or deprecated directive.
+// Each directive belongs exclusively to one prefix (never both llgo and llgointernal).
+type Kind uint16
+
+const (
+	KindInvalid Kind = iota
+
+	// #3337 public //llgo:* directives (allowed in ScopeUser, ScopeStdPatch, ScopeRuntime)
+	KindLLGoCdecl       // //llgo:cdecl   (standalone `type T func(...)` only)
+	KindLLGoStdcall     // //llgo:stdcall (standalone `type T func(...)` only)
+	KindLLGoLink        // //llgo:link local target (pull-only, placeholder body required)
+	KindLLGoNonBlocking // //llgo:nonblocking
+
+	// #3337 internal //llgointernal:* directives (restricted to ScopeRuntime & ScopeStdPatch ONLY)
+	KindLLGoInternalTLS // //llgointernal:tls (#2807 OS thread-local variable; runtime/stdlib-patch only)
+	KindLLGoInternalGLS // //llgointernal:gls (#2532 goroutine-local variable; runtime/stdlib-patch only)
+
+	// Standard Go directives honored by LLGo
+	KindGoLinkname        // //go:linkname local [target] (C./stdcall./py./llvm./llgo.*/llgointernal.*)
+	KindGoExport          // //export <name>
+	KindGoWasmExport      // //go:wasmexport <name>
+	KindGoWasmImport      // //go:wasmimport <module> <name>
+	KindGoEmbed           // //go:embed <pattern...>
+	KindGoNoInline        // //go:noinline
+	KindGoNoEscape        // //go:noescape
+	KindGoNoSplit         // //go:nosplit
+	KindGoUintptrEscapes  // //go:uintptrescapes
+	KindGoCgoImportDyn    // //go:cgo_import_dynamic
+	KindGoCgoImportStatic // //go:cgo_import_static
+	KindGoCgoLDFlag       // //go:cgo_ldflag
+
+	// Explicitly retired legacy directives (emit migration diag naming the #3337 replacement)
+	KindDeprecated // //llgo:export, //llgo:skip, //llgo:skipall, //llgo:env, //llgo:type, LLGoPackage, LLGoFiles
+)
+
+// LinkOrigin classifies the target namespace of //go:linkname or //llgo:link.
+type LinkOrigin uint8
+
+const (
+	LinkOriginGo           LinkOrigin = iota // Unprefixed or pkg.sym (standard gc semantics + #2879 var merge)
+	LinkOriginC                              // C.<sym> (C and mangled C++ external/exported symbols)
+	LinkOriginStdcall                        // stdcall.<sym> (Windows stdcall symbols)
+	LinkOriginPy                             // py.<module>.<sym> (Python CPython C-API binding)
+	LinkOriginLLVM                           // llvm.<name> (dynamic portable & target-specific LLVM intrinsic)
+	LinkOriginLLGo                           // llgo.<op>         (public user builtins)
+	LinkOriginLLGoInternal                   // llgointernal.<op> (runtime & stdlib-patch ONLY)
+)
+
+// BuiltinOp identifies the minimal compiler-recognized builtin instructions.
+// Public `llgo.*` and internal `llgointernal.*` instruction sets are strictly disjoint.
+type BuiltinOp uint16
+
+const (
+	BuiltinNone BuiltinOp = iota
+
+	// Public llgo.* builtins (allowed in all packages)
+	BuiltinAsm     // llgo.asm
+	BuiltinSyscall // llgo.syscall
+
+	// Internal llgointernal.* builtins (allowed ONLY in ScopeRuntime & ScopeStdPatch)
+	BuiltinFuncAddr   // llgointernal.funcAddr
+	BuiltinFuncPCABI0 // llgointernal.funcPCABI0
+
+	// Compiler-synthesized internal op (not linkable from source)
+	BuiltinInternalKeepAlive // Emitted for //go:uintptrescapes
+)
+
+func (op BuiltinOp) Prefix() Prefix {
+	switch op {
+	case BuiltinAsm, BuiltinSyscall:
+		return PrefixLLGo
+	case BuiltinFuncAddr, BuiltinFuncPCABI0:
+		return PrefixLLGoInternal
+	default:
+		return PrefixGo
+	}
+}
+
+func (op BuiltinOp) IsInternalOnly() bool { return op.Prefix() == PrefixLLGoInternal }
+
+// LLVMIntrinsicSpec describes a dynamically resolved `llvm.<name>` intrinsic
+// (portable or target-specific: llvm.ctpop, llvm.fshl, llvm.aarch64.*, llvm.x86.*, llvm.wasm.*).
+type LLVMIntrinsicSpec struct {
+	FullName  string // Exact overload name, e.g. "llvm.fshl.i32" or "llvm.aarch64.crc32cb"
+	BaseName  string // Canonical base name without overload suffix
+	ImmArgIdx []int  // Known immarg indices (also validated against LLVM IIT table in Stage 7)
+}
+
+// Directive is one parsed directive bound to a concrete Go AST node.
+type Directive struct {
+	Kind          Kind
+	prefix        Prefix
+	Pos           token.Pos
+	Raw           string
+	Target        ast.Node           // *ast.FuncDecl | *ast.TypeSpec | *ast.ValueSpec | *ast.ImportSpec
+	LocalName     string             // Local identifier (including (*T).M / T.M for //llgo:link)
+	LinkOrigin    LinkOrigin         // Valid for KindGoLinkname / KindLLGoLink
+	LinkTarget    string             // External symbol, pkg.sym, or py.<mod>.<sym>
+	Builtin       BuiltinOp          // Non-zero when LinkOrigin is LinkOriginLLGo or LinkOriginLLGoInternal
+	LLVMIntrinsic *LLVMIntrinsicSpec // Non-nil when LinkOrigin == LinkOriginLLVM
+	WasmModule    string             // Valid for KindGoWasmImport
+	WasmName      string             // Valid for KindGoWasmImport / KindGoWasmExport
+	Patterns      []string           // Valid for KindGoEmbed
+}
+
+func (d *Directive) Prefix() Prefix { return d.prefix }
+
+func (d *Directive) IsInternalOnly() bool {
+	return d.prefix == PrefixLLGoInternal || d.LinkOrigin == LinkOriginLLGoInternal
+}
+
+func (d *Directive) AllowedIn(scope PackageScope) bool {
+	return !d.IsInternalOnly() || scope.AllowsInternal()
+}
+
+func (d *Directive) IsLink() bool       { return d.Kind == KindGoLinkname || d.Kind == KindLLGoLink }
+func (d *Directive) IsExport() bool     { return d.Kind == KindGoExport || d.Kind == KindGoWasmExport }
+func (d *Directive) IsDeprecated() bool { return d.Kind == KindDeprecated }
+
+// LLVMConfigReq records a validated, shell-free llvm-config invocation.
+type LLVMConfigReq struct {
+	Pos      token.Pos
+	FlagKind string   // "llvm-config" | "CFLAGS" | "CPPFLAGS" | "CXXFLAGS" | "LDFLAGS"
+	LinkMode string   // "" | "--link-shared" | "--link-static"
+	Args     []string // Passed directly to exec.Command (never /bin/sh)
+}
+
+// CgoFlags holds parsed #cgo and #cgo llgo directives extracted from an `import "C"` preamble.
+type CgoFlags struct {
+	hasCCode        bool
+	hasCReferences  bool
+	CFLAGS          []string
+	CPPFLAGS        []string
+	CXXFLAGS        []string
+	LDFLAGS         []string
+	PkgConfig       []string
+	LLVMConfigCalls []LLVMConfigReq
+	noEscape        map[string]bool // Go 1.21+ `#cgo noescape <fn>`
+	noCallback      map[string]bool // Go 1.21+ `#cgo nocallback <fn>`
+	DarwinFramework []string        // Auto-extracted from `//go:cgo_import_dynamic`
+}
+
+func (c *CgoFlags) IsFlagOnly() bool            { return !c.hasCCode && !c.hasCReferences }
+func (c *CgoFlags) IsNoEscape(fn string) bool   { return c.noEscape[fn] }
+func (c *CgoFlags) IsNoCallback(fn string) bool { return c.noCallback[fn] }
+
+// FileDirectives is the frozen, read-only result of scanning one *ast.File.
+type FileDirectives struct {
+	all    []Directive
+	byNode map[ast.Node][]int
+	cgo    *CgoFlags
+	diags  []diag.Diagnostic
+}
+
+func (fd *FileDirectives) All() []Directive { return fd.all }
+
+func (fd *FileDirectives) ForNode(n ast.Node) []Directive {
+	idxs := fd.byNode[n]
+	if len(idxs) == 0 {
+		return nil
+	}
+	out := make([]Directive, len(idxs))
+	for i, idx := range idxs {
+		out[i] = fd.all[idx]
+	}
+	return out
+}
+
+func (fd *FileDirectives) HasCgo() bool                   { return fd.cgo != nil }
+func (fd *FileDirectives) CgoFlags() *CgoFlags            { return fd.cgo }
+func (fd *FileDirectives) Diagnostics() []diag.Diagnostic { return fd.diags }
+
+// ParseFile parses and validates all Go, //llgo:*, and //llgointernal:* directives
+// in a stdlib *ast.File, enforcing PackageScope privilege boundaries (rejecting any
+// //llgointernal:* directive or llgointernal.* link target inside ScopeUser).
+func ParseFile(fset *token.FileSet, file *ast.File, goos, goarch string, scope PackageScope) *FileDirectives {
+	panic("not implemented")
+}
+
+// IsAllowlistedNonBlockingC reports whether sym is a proven pure-leaf C function
+// (sqrt, sin, abs, strlen, memcpy, malloc, free, ...) requiring 0 TLS/CFence overhead.
+func IsAllowlistedNonBlockingC(sym string) bool {
+	panic("not implemented")
+}
+
+// IsNoCFenceC reports whether sym is returns_twice or non-local-jump
+// (setjmp, _setjmp, sigsetjmp, vfork, getcontext, longjmp, swapcontext, ...)
+// and MUST NEVER be wrapped in a cold $cfence helper.
+func IsNoCFenceC(sym string) bool {
+	panic("not implemented")
+}

@@ -16,36 +16,10 @@
 
 ## 2. Narrow, Injectable GC Contract
 
-To allow standalone host testing (with mock memory pages and synthetic object graphs) while compiling to zero-overhead inlined calls in LLGo builds, `internal/runtime/gc` interacts with the OS and scheduler through two minimal contracts (compile-time selected in LLGo builds, interface-injected in host `go test`):
-
-```go
-package gc
-
-// PageSource provides OS/Wasm/SRAM virtual memory pages (zero libc malloc inside STW/mark workers).
-type PageSource interface {
-	AllocPages(bytes, align uintptr) (unsafe.Pointer, error)
-	FreePages(ptr unsafe.Pointer, bytes uintptr)
-	AdviseUnused(ptr unsafe.Pointer, bytes uintptr) // MADV_FREE / MADV_DONTNEED / MEM_RESET
-}
-
-// RootProvider enumerates live roots during STW1/STW2 and coordinates cooperative STW.
-type RootProvider interface {
-	StopTheWorld()
-	StartTheWorld()
-	ForEachGlobalRoot(fn func(base unsafe.Pointer, ptrData uintptr, bitmap []byte))
-	ForEachGRoot(fn func(gcFrame *ShadowFrame, coroFrame unsafe.Pointer, coroType *TypeDesc))
-	FlushWriteBarrierBuffers(fn func(ptr unsafe.Pointer))
-}
-```
-
-Primary mutator-facing entry points:
-- `Alloc(size uintptr, typ *TypeDesc, zero bool) unsafe.Pointer`
-- `AllocNoScan(size uintptr, zero bool) unsafe.Pointer`
-- `WriteBarrier(slot *unsafe.Pointer, newVal unsafe.Pointer)` (and bulk slice/struct barrier `WriteBarrierRange`)
-- `TriggerGC(sync bool)` (`runtime.GC()` vs. background concurrent cycle)
-- `SetGCPercent(int) int`, `SetMemoryLimit(int64) int64`, `ReadMemStats(*MemStats)`, `FreeOSMemory()`
-- `NewWeakHandle(ptr unsafe.Pointer) *WeakHandle`, `AddCleanup(ptr, fn, arg)`, `SetFinalizer(ptr, fn)`
-- `SetMemProfileRate(rate int)` & `ReadMemProfile(dst []MemProfileRecord, inuseZero bool) (int, bool)`
+To allow standalone host testing (with mock memory pages and synthetic object graphs) while compiling to zero-overhead inlined calls in LLGo builds, `internal/runtime/gc` interacts with the OS and scheduler through two minimal contracts defined in [internal/runtime/gc/gc.go](../../../internal/runtime/gc/gc.go) (compile-time selected in LLGo builds, interface-injected in host `go test`):
+- `PageSource` (`AllocPages`, `FreePages`, `AdviseUnused`) — OS/Wasm/SRAM virtual memory pages (zero libc `malloc` inside STW/mark workers).
+- `RootProvider` (`StopTheWorld`, `StartTheWorld`, `ForEachGlobalRoot`, `ForEachGRoot`, `FlushWriteBarrierBuffers`) — cooperative STW and exact root enumeration.
+- `Heap` — injectable, host-testable GC heap exposing `Alloc`, `AllocNoScan`, `WriteBarrier`, `WriteBarrierRange`, `TriggerGC`, `SetGCPercent`, `SetMemoryLimit`, `ReadMemStats`, `FreeOSMemory`, `NewWeakHandle`, `AddCleanup`, `SetFinalizer`, `SetMemProfileRate`, and `ReadMemProfile`.
 
 ---
 
@@ -92,34 +66,9 @@ Primary mutator-facing entry points:
 
 ## 5. Additional Swappable GC Profiles & Memory-Management Extensibility
 
-### 5.1 Capability-Driven Stage 6.4 Lowering (`GCModeCaps`)
+### 5.1 Capability-Driven Stage 6.4 Lowering (`Profile.Caps()`)
 
-To allow cleanly swapping between **precise**, **conservative scanning** (such as BDWGC), and **region/bump** allocators without hardcoding GC assumptions into the compiler, every GC profile declares a compile-time capability descriptor consumed by Stage 6.4 (`internal/lower`):
-
-```go
-type Profile uint8
-
-const (
-	ProfilePrecise Profile = iota // Default Native concurrent tri-color hybrid-WB
-	ProfileLinear                 // Wasm linear-memory precise GC
-	ProfileTiny                   // Embedded MCU 16B bitmap GC
-	ProfileNoGC                   // Zero-overhead monotonic bump allocator
-	ProfileBDWGC                  // Optional conservative Boehm-Demers-Weiser adapter
-	ProfileArena                  // Optional global/scoped region allocator
-)
-
-type GCModeCaps struct {
-	NeedsShadowRoots  bool // true: precise, linear;   false: bdwgc, tiny(stack-scan), nogc, arena
-	NeedsWriteBarrier bool // true: precise (conc.);   false: bdwgc, stw, tiny, nogc, arena
-	NeedsTypeBitmap   bool // true: precise, linear, tiny; false: bdwgc (scan vs noscan only), nogc
-	NeedsThreadReg    bool // true: bdwgc (GC_register_my_thread / GC_pthread_create)
-	SupportsWeak      bool
-	SupportsFinalizer bool
-}
-
-func (p Profile) Caps() GCModeCaps
-func (c GCModeCaps) IsConservative() bool { return !c.NeedsShadowRoots && !c.NeedsTypeBitmap }
-```
+To allow cleanly swapping between **precise**, **conservative scanning** (such as BDWGC), and **region/bump** allocators without hardcoding GC assumptions into the compiler, every `gc.Profile` exposes a compile-time capability descriptor (`p.Caps() GCModeCaps`, including `NeedsShadowRoots`, `NeedsWriteBarrier`, `NeedsTypeBitmap`, `NeedsThreadReg`, `SupportsWeak`, `SupportsFinalizer`, and `IsConservative()`) defined in [internal/runtime/gc/gc.go](../../../internal/runtime/gc/gc.go) and consumed directly by Stage 6.4 (`internal/lower`).
 
 ### 5.2 Built-In & Optional Profiles
 

@@ -130,15 +130,15 @@ flowchart TD
 
 Layered strictly by dependency level so downstream tools import only what they need:
 
-| Level | Public Package | Purpose & Immutability Contract | Primary External Callers |
-|---|---|---|---|
-| **L0** | `github.com/xgo-dev/llgo/diag` | Structured diagnostics (`Span`, stable error `Code`, `Severity`, `FixHint`, terminal/JSON formatters) | CLI, IDEs/LSPs, `xgo`, tests |
-| **L0** | `github.com/xgo-dev/llgo/target` | Target `Spec`, canonical `Info`/`Caps`, ABI/data model descriptors, multi-inheritance JSON board loader | `llcppg`, board/SDK authors, build tools |
-| **L0** | `github.com/xgo-dev/llgo/directive` | Single authoritative `#3337` directive, `#cgo llgo`, `#cgo noescape`/`nocallback`, `llgo.*` builtin, and `IsNoCFenceC`/`IsAllowlistedNonBlockingC` catalog | `llcppg`, IDE/LSP servers, linters, `xgo` |
-| **L1** | `github.com/xgo-dev/llgo/toolchain` | Go (`GOROOT`/`GOTOOLCHAIN`) and Native/Cross (LLVM/Clang/LLD/SDK/Wasm/Embedded) discovery, locked fetch, and fingerprinting | `xgo`, `llcppg`, IDEs, CI |
-| **L1** | `github.com/xgo-dev/llgo/types` | Stdlib `go/types` wrapper returning frozen, object-oriented `types.Package`, `types.Type` (`t.HasHostLayout()`, `t.CallConv()`, `t.Layout()`), and `types.Object` (`o.LinkSpec()`, `o.IsNonBlocking()`), plus binary L1 `ExportData` codec | `xgo`, `llcppg`, IDE/LSP, linters, Stage 2 `goir` |
-| **L2** | `github.com/xgo-dev/llgo/packages` | Zero-`go`-subprocess pure-Go workspace/module/vendor/overlay loader exposing **two explicit modes**: (1) `LoadGraph` (5–20 ms metadata/file DAG only, used by `internal/dag` for streaming low-RSS builds); (2) `Load` with granular `LoadMode` flags (`NeedName`, `NeedFiles`, `NeedImports`, `NeedSyntax`, `NeedTypes`, `NeedDirectives`, `NeedEmbed`) for external analysis tools | `xgo`, `llcppg`, IDE/LSP, linters, `internal/dag` |
-| **L3** | `github.com/xgo-dev/llgo/build` | Programmatic build & test driver (`Build`, `Test`, `Session`), in-memory overlay files, `SizeReport`, structured diagnostics (decoupled from concrete LLVM registration so importers don't inherit CGo/LLVM deps) | `xgo`, CI systems, playgrounds, custom drivers |
+| Level | Public Package | Source Definition | Purpose & Immutability Contract | Primary External Callers |
+|---|---|---|---|---|
+| **L0** | `github.com/xgo-dev/llgo/diag` | [diag/diag.go](../../../diag/diag.go) | Structured diagnostics (`Span`, stable error `Code`, `Severity`, `FixHint`, `Bag`) | CLI, IDEs/LSPs, `xgo`, tests |
+| **L0** | `github.com/xgo-dev/llgo/target` | [target/target.go](../../../target/target.go) | Target `Spec`, canonical `Info`/`Caps`, ABI/data model descriptors, multi-inheritance JSON board schema | `llcppg`, board/SDK authors, build tools |
+| **L0** | `github.com/xgo-dev/llgo/directive` | [directive/directive.go](../../../directive/directive.go) | Authoritative `#3337` (`//llgo:*` & `//llgointernal:*`), `#cgo llgo`, `#cgo noescape`/`nocallback`, `llgo.*`/`llgointernal.*`/`llvm.*`/`py.*`, and C-call safety catalog | `llcppg`, IDE/LSP servers, linters, `xgo` |
+| **L1** | `github.com/xgo-dev/llgo/toolchain` | [toolchain/toolchain.go](../../../toolchain/toolchain.go) | Go (`GOROOT`/`GOTOOLCHAIN`) and Native/Cross (LLVM/Clang/LLD/SDK/Wasm/Embedded) discovery, locked fetch, and fingerprinting | `xgo`, `llcppg`, IDEs, CI |
+| **L1** | `github.com/xgo-dev/llgo/types` | [types/types.go](../../../types/types.go) | Stdlib `go/types` wrapper returning frozen, object-oriented `types.Package`, `types.Type` (`t.HasHostLayout()`, `t.CallConv()`, `t.Layout()`), and `types.Object` (`o.LinkSpec()`, `o.IsTLS()`, `o.IsGLS()`, `o.IsNonBlocking()`), plus binary L1 `ExportData` codec | `xgo`, `llcppg`, IDE/LSP, linters, Stage 2 `goir` |
+| **L2** | `github.com/xgo-dev/llgo/packages` | [packages/packages.go](../../../packages/packages.go) | Zero-`go`-subprocess pure-Go workspace/module/vendor/overlay loader exposing **two explicit modes**: (1) `Config.LoadGraph` (5–20 ms metadata/file DAG only, used by `internal/dag` for streaming low-RSS builds); (2) `Config.Load` with granular `LoadMode` flags for external analysis tools | `xgo`, `llcppg`, IDE/LSP, linters, `internal/dag` |
+| **L3** | `github.com/xgo-dev/llgo/build` | [build/build.go](../../../build/build.go) | Programmatic build & test driver (`Session.Build`, `Session.Test`), in-memory overlay files, `SizeReport`, structured diagnostics (zero LLVM/CGo transitive deps) | `xgo`, CI systems, playgrounds, custom drivers |
 
 ### 4.2 Repository Directory Blueprint
 

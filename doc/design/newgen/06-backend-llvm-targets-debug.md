@@ -9,32 +9,11 @@
 
 ## 1. Strict Backend Isolation Contract
 
-`internal/backend/llvm` imports **ONLY `internal/lir` and `target`** — it has zero visibility into `types`, `packages`, `internal/goir`, `internal/opt`, `internal/coro`, or `internal/lower`.
+`internal/backend` and `internal/backend/llvm` import **ONLY `internal/lir` and `target`** — zero visibility into `types`, `packages`, `internal/goir`, `internal/opt`, `internal/coro`, or `internal/lower`.
 
-```go
-package backend
-
-import "github.com/xgo-dev/llgo/internal/lir"
-
-type Options struct {
-	OptLevel         OptLevel            // O0..O3, Os, Oz
-	EmitBitcode      bool                // true for ThinLTO / FullLTO / C+Go LTO
-	EmitObject       bool
-	EmitIR           bool                // for `llgo ir`
-	DebugInfo        bool
-	Race             bool                // LLVM ThreadSanitizer instrumentation
-	ASan             bool                // LLVM AddressSanitizer instrumentation
-	PGOProfile       string              // Path to indexed .profdata (PGO: auto/off/<path>)
-	PGOGenDir        string              // Directory for .profraw profile generation
-	FloatToUint32Sat bool                // Saturating float->uint conversion (-gcflags -d=converthash=qy)
-	WPDMap           map[string][]string // Closed-world 1-2 target guarded WPD hints
-}
-
-type Backend interface {
-	CompileCGU(cgu *lir.CGU, opts Options) (*CompileOutput, error)
-	Close() error
-}
-```
+The exact backend contract (`Options`, `CompileOutput`, `Backend.CompileCGU(cgu *lir.CGU, opts Options)`) and target spec (`Spec`, `Caps`, `JSONTargetSpec`) are defined in:
+- [internal/backend/backend.go](../../../internal/backend/backend.go)
+- [target/target.go](../../../target/target.go)
 
 ---
 
