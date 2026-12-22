@@ -24,13 +24,16 @@ extern void espradio_on_ap_sta_ip_assigned(const uint8_t *mac, uint32_t ip_be);
 #define DHCP_MSG_DISCOVER   1
 #define DHCP_MSG_OFFER      2
 #define DHCP_MSG_REQUEST    3
+#define DHCP_MSG_DECLINE    4
 #define DHCP_MSG_ACK        5
+#define DHCP_MSG_NAK        6
 #define DHCP_MSG_RELEASE    7
 
 #define DHCP_OPT_SUBNET     1
 #define DHCP_OPT_ROUTER     3
 #define DHCP_OPT_DNS        6
 #define DHCP_OPT_LEASE_TIME 51
+#define DHCP_OPT_REQ_IP     50
 #define DHCP_OPT_MSG_TYPE   53
 #define DHCP_OPT_SERVER_ID  54
 #define DHCP_OPT_END        255
@@ -89,6 +92,38 @@ uint32_t llgo_dhcps_lookup_ip(const uint8_t mac[6]) {
     return 0;
 }
 
+/* RFC 2131 NAK: tells the client its requested address is no good so it
+ * restarts at DISCOVER. Broadcast, no lease options, reuses pkt. */
+static void dhcps_nak(struct udp_pcb *pcb, uint8_t *pkt) {
+    uint8_t xid[4], flags[2], chaddr[16];
+    memcpy(xid, &pkt[4], 4);
+    memcpy(flags, &pkt[10], 2);
+    memcpy(chaddr, &pkt[28], 16);
+
+    memset(pkt, 0, 300);
+    pkt[0] = DHCP_OP_REPLY;
+    pkt[1] = 1; /* HTYPE Ethernet */
+    pkt[2] = 6; /* HLEN */
+    memcpy(&pkt[4], xid, 4);
+    memcpy(&pkt[10], flags, 2);
+    memcpy(&pkt[28], chaddr, 16);
+    pkt[236] = 99; pkt[237] = 130; pkt[238] = 83; pkt[239] = 99;
+    int o = 240;
+    pkt[o++] = DHCP_OPT_MSG_TYPE; pkt[o++] = 1; pkt[o++] = DHCP_MSG_NAK;
+    pkt[o++] = DHCP_OPT_END;
+
+    struct pbuf *out = pbuf_alloc(PBUF_TRANSPORT, (u16_t)o, PBUF_RAM);
+    if (out == NULL) return;
+    pbuf_take(out, pkt, (u16_t)o);
+    ip_addr_t bcast = IPADDR4_INIT(0xFFFFFFFFu);
+    if (s_ap_if != NULL) {
+        udp_sendto_if(pcb, out, &bcast, DHCPS_CLIENT_PORT, s_ap_if);
+    } else {
+        udp_sendto(pcb, out, &bcast, DHCPS_CLIENT_PORT);
+    }
+    pbuf_free(out);
+}
+
 static void dhcps_recv(void *arg, struct udp_pcb *pcb, struct pbuf *p,
                        const ip_addr_t *addr, u16_t port)
 {
@@ -108,8 +143,10 @@ static void dhcps_recv(void *arg, struct udp_pcb *pcb, struct pbuf *p,
     /* Verify DHCP magic cookie 99.130.83.99 at offset 236. */
     if (pkt[236] != 99 || pkt[237] != 130 || pkt[238] != 83 || pkt[239] != 99) return;
 
-    /* Find option 53 (DHCP Message Type). */
+    /* Find option 53 (DHCP Message Type) and option 50 (Requested IP, kept
+     * in wire order for the NAK comparison below). */
     uint8_t msg_type = 0;
+    uint8_t req_ip[4] = {0, 0, 0, 0};
     u16_t off = 240;
     while (off < copy_len) {
         uint8_t code = pkt[off++];
@@ -120,7 +157,8 @@ static void dhcps_recv(void *arg, struct udp_pcb *pcb, struct pbuf *p,
         if (off + olen > copy_len) break;
         if (code == DHCP_OPT_MSG_TYPE && olen >= 1) {
             msg_type = pkt[off];
-            break;
+        } else if (code == DHCP_OPT_REQ_IP && olen == 4) {
+            memcpy(req_ip, &pkt[off], 4);
         }
         off = (u16_t)(off + olen);
     }
@@ -136,6 +174,31 @@ static void dhcps_recv(void *arg, struct udp_pcb *pcb, struct pbuf *p,
     }
     if (msg_type != DHCP_MSG_DISCOVER && msg_type != DHCP_MSG_REQUEST) {
         return;
+    }
+
+    /* RFC 2131 4.3.2: a REQUEST asking for an address we would not lease
+     * (INIT-REBOOT with a stale or foreign IP - the typical fast reconnect
+     * after an SSID change) must be NAKed; answering with a mismatched
+     * yiaddr makes the client drop the reply and give up. Compared at the
+     * byte level: both sides are already wire order (the option bytes and
+     * the lwIP u32 word's in-memory layout). */
+    if (msg_type == DHCP_MSG_REQUEST) {
+        uint8_t want[4] = {0, 0, 0, 0};
+        if (req_ip[0] | req_ip[1] | req_ip[2] | req_ip[3]) {
+            memcpy(want, req_ip, 4);
+        } else if (pkt[12] | pkt[13] | pkt[14] | pkt[15]) {
+            memcpy(want, &pkt[12], 4); /* ciaddr */
+        }
+        if (want[0] | want[1] | want[2] | want[3]) {
+            uint8_t octet = dhcps_alloc_octet(chaddr);
+            uint8_t yi_b[4];
+            uint32_t yiaddr = ap_ip_be(octet);
+            memcpy(yi_b, &yiaddr, 4);
+            if (memcmp(want, yi_b, 4) != 0) {
+                dhcps_nak(pcb, pkt);
+                return;
+            }
+        }
     }
 
     uint8_t octet = dhcps_alloc_octet(chaddr);
