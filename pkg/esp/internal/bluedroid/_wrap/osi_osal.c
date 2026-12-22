@@ -446,7 +446,10 @@ void llgo_osal_wifi_delete_queue(void *q) {
 /* ---- queue_recv with ISR-ring drain (Go owns the park; this is the C
  * wrapper the table points at) ---- */
 
+void rxpol_sample(void);
+
 int32_t llgo_osal_queue_recv_wrap(void *q, void *item, uint32_t tick) {
+    rxpol_sample();
     /* Drain staged ISR items first so an ISR post wakes the parked recv on
      * its next bounded-park tick. */
     if (llgo_osal_isr_ring_get((uintptr_t)q, item)) {
@@ -772,6 +775,7 @@ void llgo_osal_log_write(unsigned int level, const char *tag, const char *format
     va_start(args, format);
     vsnprintf(buf, sizeof(buf), format, args);
     va_end(args);
+    rxpol_sample();
     osal_console_line(tag, buf, (unsigned)llgo_osal_log_timestamp());
 }
 
@@ -1063,7 +1067,7 @@ static void *osal_arena_realloc(void *ptr, size_t size) {
  * buffers as ret-0x300, so _malloc_internal adds a 0x300 prefix and the
  * prefix space absorbs that convention. Freed pool pointers are ignored.
  * Plain .bss placement keeps the pool in the 0x2f000000 SRAM window. */
-#define WIFI_SRAM_SIZE (64u * 1024u)
+#define WIFI_SRAM_SIZE (72u * 1024u)
 /* Two slot size classes so tiny objects cannot starve the 1 KiB class the
  * per-channel scan buffers need: 16 x 256 B for the small control
  * allocations, 8 x 1 KiB for the scan buffers themselves. Anything larger
@@ -1072,6 +1076,13 @@ static void *osal_arena_realloc(void *ptr, size_t size) {
 #define WIFI_SRAM_SMALL_SZ 256u
 #define WIFI_SRAM_BIG_N 8
 #define WIFI_SRAM_BIG_SZ 1024u
+/* The wifi MAC DMA can only reach SRAM: the same pool in PSRAM boots
+ * fine but the radio goes completely deaf (1.5 s promiscuous window on
+ * the pinned channel = zero frames, vs a continuous beacon stream with
+ * the pool in SRAM). So this stays in .bss, and the buffer counts in
+ * espradio_s31_wifi_init are sized so RX/TX descriptors plus the scan
+ * BSS table fit without the EXHAUSTED starvation that pinned them to
+ * 6/4/6 in the first place. */
 static uint8_t s_wifi_sram[WIFI_SRAM_SIZE] __attribute__((aligned(8)));
 static uint32_t s_wifi_sram_off;
 static uint8_t s_wifi_small[WIFI_SRAM_SMALL_N][WIFI_SRAM_SMALL_SZ]
@@ -1759,8 +1770,79 @@ int64_t llgo_osal_esp_timer_get_time(void) {
 
 /* _get_time: wall-clock seconds; no RTC on the baremetal target, so 0. The
  * only caller (net80211) uses it for timestamps in optional logs. */
+int llgo_osal_get_time(void *t);
+
+/* ---- RX-policy sampler ----
+ * The blob's rx filter lives in the hal_mac_rx_set_policy register set
+ * (config words 0x201040D8+policy*4, enable words 0x20104004+policy*8).
+ * The connect-time inner scan re-arms these, and the working hypothesis
+ * for "inner scan hears zero beacons" is a filter mode that our
+ * bring-up never restores. The blob calls _get_time at high frequency,
+ * so sampling here records every transition through the connect window
+ * at effectively 1 ms granularity. Armed from Go around wifi.Connect. */
+#define RXPOL_RING_N 48
+static volatile int s_rxpol_armed;
+static uint32_t s_rxpol_ring[RXPOL_RING_N][7];
+static volatile uint32_t s_rxpol_ring_n;
+static uint32_t s_rxpol_last[6];
+static int s_rxpol_last_valid;
+static volatile uint32_t s_rxpol_ticks;
+static const uint32_t s_rxpol_addrs[6] = {
+    0x20104004u, 0x2010400cu, 0x20104014u,
+    0x201040d8u, 0x201040dcu, 0x201040e0u,
+};
+void rxpol_sample(void) {
+    if (!s_rxpol_armed) return;
+    uint32_t cur[6];
+    for (int i = 0; i < 6; i++) {
+        cur[i] = *(volatile uint32_t *)(uintptr_t)s_rxpol_addrs[i];
+    }
+    s_rxpol_ticks++;
+    if (s_rxpol_last_valid) {
+        int same = 1;
+        for (int i = 0; i < 6; i++) if (cur[i] != s_rxpol_last[i]) { same = 0; break; }
+        if (same) return;
+    }
+    for (int i = 0; i < 6; i++) s_rxpol_last[i] = cur[i];
+    s_rxpol_last_valid = 1;
+    uint32_t n = s_rxpol_ring_n;
+    if (n < RXPOL_RING_N) {
+        s_rxpol_ring[n][0] = s_rxpol_ticks;
+        for (int i = 0; i < 6; i++) s_rxpol_ring[n][1 + i] = cur[i];
+        s_rxpol_ring_n = n + 1;
+    }
+}
+void rxpol_sample(void);
 int llgo_osal_get_time(void *t) {
     (void)t;
+    rxpol_sample();
+    return 0;
+}
+int32_t llgo_wifi_rxpol_now(void) {
+    rxpol_sample();
+    return (int32_t)s_rxpol_ring_n;
+}
+int32_t llgo_wifi_rxpol_arm(int32_t on) {
+    if (on) {
+        s_rxpol_ring_n = 0;
+        s_rxpol_last_valid = 0;
+        s_rxpol_ticks = 0;
+    }
+    s_rxpol_armed = (int)on;
+    return 0;
+}
+int32_t llgo_wifi_rxpol_dump(void) {
+    extern int ets_printf(const char *, ...);
+    ets_printf("[rxpol] armed=%d ticks=%u n=%u\n", (int)s_rxpol_armed,
+               (unsigned)s_rxpol_ticks, (unsigned)s_rxpol_ring_n);
+    for (uint32_t k = 0; k < s_rxpol_ring_n; k++) {
+        ets_printf("[rxpol] t%u %08x %08x %08x %08x %08x %08x\n",
+                   (unsigned)s_rxpol_ring[k][0],
+                   (unsigned)s_rxpol_ring[k][1], (unsigned)s_rxpol_ring[k][2],
+                   (unsigned)s_rxpol_ring[k][3], (unsigned)s_rxpol_ring[k][4],
+                   (unsigned)s_rxpol_ring[k][5], (unsigned)s_rxpol_ring[k][6]);
+    }
+    s_rxpol_armed = 0;
     return 0;
 }
 

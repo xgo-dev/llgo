@@ -300,11 +300,22 @@ int32_t espradio_s31_wifi_init(void) {
         cfg.wpa_crypto_funcs.aes_wrap = (esp_aes_wrap_t)aes_wrap;
         cfg.wpa_crypto_funcs.aes_unwrap = (esp_aes_unwrap_t)aes_unwrap;
     }
+    /* buffer counts sized against the working IDF station example
+     * (sdkconfig: static_rx=10, dynamic_rx=32, dynamic_tx=32). The
+     * previous 6/4/6 left the blob's dynamic TX eb pool at six entries:
+     * the connect-time scan/beacon traffic drained it instantly and
+     * every auth frame died in esf_buf_alloc before reaching the pp
+     * queues - the entire "TX never transmits" story. 16 keeps the SRAM
+     * arena inside its budget while leaving real headroom. */
+    /* 24 RX+TX frames at ~1.5 KiB each = ~38 KiB of the 72 KiB SRAM
+     * pool; the rest absorbs the scan BSS table (1004 B/entry) and mgmt
+     * ebs. RX in PSRAM kills the radio outright (no DMA there), so the
+     * pools cannot simply grow to the IDF-default 32/32. */
     cfg.static_rx_buf_num = 6;
-    cfg.dynamic_rx_buf_num = 4;
+    cfg.dynamic_rx_buf_num = 8;
     cfg.tx_buf_type = 1; /* dynamic TX */
     cfg.static_tx_buf_num = 0;
-    cfg.dynamic_tx_buf_num = 6;
+    cfg.dynamic_tx_buf_num = 10;
     cfg.ampdu_rx_enable = 1;
     cfg.ampdu_tx_enable = 1;
     cfg.amsdu_tx_enable = 0;
@@ -779,6 +790,128 @@ int32_t llgo_wifi_tx_probe(void) {
     fr[n++] = 0x0c; fr[n++] = 0x12; fr[n++] = 0x18; fr[n++] = 0x24;
     esp_wifi_80211_tx(WIFI_IF_STA, fr, n, false);
     return n;
+}
+
+/* ---- TX-engine state dump ----
+ * ROM lmacSetTxFrame requires, before handing a frame to the MAC: the
+ * desc word0 (P[0]) with bit3 set and bit7 clear, byte134 of the
+ * wait-eb's +44 struct equal to 1, and pp_wdev_funcs slots 41/61/62
+ * resolvable. Dump all of those plus the per-queue instance entries so
+ * one connect attempt pinpoints exactly which precondition fails. */
+static void s31_dump_word(const char *tag, uint32_t a) {
+    volatile uint32_t *p = (volatile uint32_t *)(uintptr_t)a;
+    ets_printf("[txst] %s=%08x %08x %08x %08x\n", tag,
+               (unsigned)p[0], (unsigned)p[1], (unsigned)p[2], (unsigned)p[3]);
+}
+
+int32_t llgo_wifi_txstate_dump(void) {
+    extern int ets_printf(const char *, ...);
+    extern uint32_t pp_wdev_funcs;   /* 2f07ff48 table ptr */
+    extern uint32_t our_wait_eb;     /* 2f07ff50 */
+    extern uint32_t our_instances_ptr; /* blob global */
+    uint32_t tbl = pp_wdev_funcs;
+    if (tbl < 0x2f000000u || tbl >= 0x2f080000u) {
+        ets_printf("[txst] pp_wdev_funcs=%08x BAD\n", (unsigned)tbl);
+        return -1;
+    }
+    volatile uint32_t *t = (volatile uint32_t *)(uintptr_t)tbl;
+    ets_printf("[txst] tbl[0]=%08x [8]=%08x [16]=%08x [32]=%08x\n",
+               (unsigned)t[0], (unsigned)t[8], (unsigned)t[16], (unsigned)t[32]);
+    ets_printf("[txst] tbl[41]=%08x [61]=%08x [62]=%08x [63]=%08x\n",
+               (unsigned)t[41], (unsigned)t[61], (unsigned)t[62], (unsigned)t[63]);
+    uint32_t instp = our_instances_ptr;
+    ets_printf("[txst] instances_ptr=%08x\n", (unsigned)instp);
+    if (instp >= 0x2f000000u && instp < 0x2f080000u) {
+        volatile uint32_t *inst = (volatile uint32_t *)(uintptr_t)instp;
+        for (uint32_t q = 0; q < 6; q++) {
+            volatile uint32_t *e = inst + (q * 56u / 4u);
+            uint32_t d = e[13];   /* entry+52 = desc chain P */
+            ets_printf("[txst] q%u w0=%08x b8=%02x w16=%08x P=%08x\n",
+                       (unsigned)q, (unsigned)e[0],
+                       *(volatile uint8_t *)(uintptr_t)((uint32_t)e + 8u),
+                       (unsigned)e[4], (unsigned)d);
+            if (d >= 0x2f000000u && d < 0x2f080000u) {
+                volatile uint32_t *P = (volatile uint32_t *)(uintptr_t)d;
+                ets_printf("[txst] q%u P0=%08x P1=%08x P2=%08x P4=%08x b18=%02x\n",
+                           (unsigned)q, (unsigned)P[0], (unsigned)P[1],
+                           (unsigned)P[2], (unsigned)P[4],
+                           *(volatile uint8_t *)(uintptr_t)(d + 18u));
+                ets_printf("[txst] q%u P6=%08x P8=%08x P16=%08x P24=%08x\n",
+                           (unsigned)q, (unsigned)P[6], (unsigned)P[8],
+                           (unsigned)P[16], (unsigned)P[24]);
+            }
+        }
+    }
+    /* esf_buf_alloc takes ebs from g_eb_list_desc_ptr (2f07ff30): an
+     * empty free list means every TX allocation fails and the frame is
+     * dropped before ever reaching the pp queues - exactly the observed
+     * "queues always empty" state */
+    uint32_t ebl = *(volatile uint32_t *)(uintptr_t)0x2f07ff30u;
+    ets_printf("[txst] eb_list=%08x menucfg=%08x\n", (unsigned)ebl,
+               (unsigned)*(volatile uint32_t *)(uintptr_t)0x2f07fef0u);
+    if (ebl >= 0x2f000000u && ebl < 0x2f080000u) {
+        /* per-type free lists: g_eb_list_desc + t*20 {head,flag,..},
+         * and the alloc/exhaust counters g_lmac_cnt[t*12] */
+        volatile uint32_t *ld = (volatile uint32_t *)(uintptr_t)ebl;
+        volatile uint32_t *lc = (volatile uint32_t *)(uintptr_t)0x2f07ff38u;
+        lc = (volatile uint32_t *)(uintptr_t)*(volatile uint32_t *)(uintptr_t)0x2f07ff38u;
+        for (uint32_t ty = 0; ty < 10; ty++) {
+            volatile uint32_t *L = (volatile uint32_t *)(uintptr_t)(ebl + ty * 20u);
+            uint32_t head = L[0];
+            uint32_t n = 0;
+            uint32_t cur = head;
+            while (cur >= 0x2f000000u && cur < 0x2f080000u && n < 600u) {
+                cur = *(volatile uint32_t *)(uintptr_t)(cur + 48u);
+                n++;
+            }
+            ets_printf("[txst] ty%u head=%08x free=%u cnt=%u ex=%u\n",
+                       (unsigned)ty, (unsigned)head, (unsigned)n,
+                       (unsigned)lc[ty * 3u], (unsigned)lc[ty * 3u + 1u]);
+        }
+    } else if (ebl != 0) {
+        ets_printf("[txst] eb_list OUT OF RAM RANGE\n");
+    } else {
+        ets_printf("[txst] eb_list EMPTY ptr\n");
+    }
+    /* g_wifi_menuconfig: the esp_wifi_init cfg lands here and sizes the
+     * eb pools; zeroed buffer fields = empty pools = TX dead */
+    {
+        volatile uint32_t *mc = (volatile uint32_t *)(uintptr_t)0x2f027538u;
+        ets_printf("[txst] mc00=%08x %08x %08x %08x\n",
+                   (unsigned)mc[0], (unsigned)mc[1], (unsigned)mc[2], (unsigned)mc[3]);
+        ets_printf("[txst] mc04=%08x %08x %08x %08x\n",
+                   (unsigned)mc[4], (unsigned)mc[5], (unsigned)mc[6], (unsigned)mc[7]);
+        ets_printf("[txst] mc08=%08x %08x %08x %08x\n",
+                   (unsigned)mc[8], (unsigned)mc[9], (unsigned)mc[10], (unsigned)mc[11]);
+        ets_printf("[txst] mc12=%08x %08x %08x %08x\n",
+                   (unsigned)mc[12], (unsigned)mc[13], (unsigned)mc[14], (unsigned)mc[15]);
+    }
+    uint32_t lmac_cnt = *(volatile uint32_t *)(uintptr_t)0x2f07ff38u;
+    if (lmac_cnt >= 0x2f000000u && lmac_cnt < 0x2f080000u) {
+        volatile uint32_t *c = (volatile uint32_t *)(uintptr_t)lmac_cnt;
+        ets_printf("[txst] lmac_cnt=%08x %08x %08x %08x %08x %08x\n",
+                   (unsigned)c[0], (unsigned)c[1], (unsigned)c[2],
+                   (unsigned)c[3], (unsigned)c[4], (unsigned)c[5]);
+    }
+    uint32_t web = our_wait_eb;
+    ets_printf("[txst] wait_eb=%08x\n", (unsigned)web);
+    if (web >= 0x2f000000u && web < 0x2f080000u) {
+        volatile uint32_t *w = (volatile uint32_t *)(uintptr_t)web;
+        uint32_t s44 = w[11];    /* +44 */
+        uint32_t d = w[13];      /* +52 */
+        ets_printf("[txst] eb w0=%08x s44=%08x next=%08x P=%08x\n",
+                   (unsigned)w[0], (unsigned)s44, (unsigned)w[12], (unsigned)d);
+        if (s44 >= 0x2f000000u && s44 < 0x2f080000u) {
+            ets_printf("[txst] eb s44[134]=%02x\n",
+                       *(volatile uint8_t *)(uintptr_t)(s44 + 134u));
+        }
+        if (d >= 0x2f000000u && d < 0x2f080000u) {
+            volatile uint32_t *P = (volatile uint32_t *)(uintptr_t)d;
+            ets_printf("[txst] ebP0=%08x P4=%08x P8=%08x P16=%08x\n",
+                       (unsigned)P[0], (unsigned)P[4], (unsigned)P[8], (unsigned)P[16]);
+        }
+    }
+    return 0;
 }
 
 /* ---- pp config-cb recon ----

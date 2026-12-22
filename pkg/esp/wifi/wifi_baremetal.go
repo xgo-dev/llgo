@@ -64,6 +64,34 @@ func disconnect() int32
 //go:linkname promProbe C.llgo_wifi_prom_probe
 func promProbe(en int32) int32
 
+//go:linkname rxpolNow C.llgo_wifi_rxpol_now
+func rxpolNow() int32
+
+// RxPolNow takes one RX-policy register sample (records on change).
+func RxPolNow() { rxpolNow() }
+
+//go:linkname rxpolArm C.llgo_wifi_rxpol_arm
+func rxpolArm(on int32) int32
+
+//go:linkname rxpolDump C.llgo_wifi_rxpol_dump
+func rxpolDump() int32
+
+// RxPolArm starts/stops the RX-policy register sampler (sampled from the
+// blob's high-frequency _get_time calls; records transitions only).
+func RxPolArm(on bool) { rxpolArm(map[bool]int32{false: 0, true: 1}[on]) }
+
+// RxPolDump prints the recorded RX-policy transitions and disarms.
+func RxPolDump() { rxpolDump() }
+
+//go:linkname txStateDump C.llgo_wifi_txstate_dump
+func txStateDump() int32
+
+// TxStateDump prints the pp TX-engine RAM state (pp_wdev_funcs slots,
+// per-queue instance entries with their descriptor words, and the
+// wait-eb chain) so a stalled transmit pinpoints its failing
+// precondition. Safe to call from any context: reads RAM only.
+func TxStateDump() { txStateDump() }
+
 //go:linkname txProbe C.llgo_wifi_tx_probe
 func txProbe() int32
 
