@@ -283,11 +283,11 @@ int32_t espradio_s31_wifi_init(void) {
         cfg.wpa_crypto_funcs.aes_wrap = (esp_aes_wrap_t)aes_wrap;
         cfg.wpa_crypto_funcs.aes_unwrap = (esp_aes_unwrap_t)aes_unwrap;
     }
-    cfg.static_rx_buf_num = 8;
-    cfg.dynamic_rx_buf_num = 16;
+    cfg.static_rx_buf_num = 6;
+    cfg.dynamic_rx_buf_num = 4;
     cfg.tx_buf_type = 1; /* dynamic TX */
     cfg.static_tx_buf_num = 0;
-    cfg.dynamic_tx_buf_num = 16;
+    cfg.dynamic_tx_buf_num = 6;
     cfg.ampdu_rx_enable = 1;
     cfg.ampdu_tx_enable = 1;
     cfg.amsdu_tx_enable = 0;

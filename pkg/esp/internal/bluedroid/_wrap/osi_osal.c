@@ -403,6 +403,7 @@ typedef struct {
 
 static void *osal_arena_malloc(size_t req);
 static void osal_arena_free(void *ptr);
+static void *osal_sram_malloc(size_t req);
 
 void *llgo_osal_wifi_create_queue(int queue_len, int item_size) {
     uintptr_t h = (uintptr_t)llgo_osal_queue_create((uint32_t)queue_len, (uint32_t)item_size);
@@ -1040,6 +1041,96 @@ static void *osal_arena_realloc(void *ptr, size_t size) {
     return np;
 }
 
+/* ---- wifi SRAM data-path pool (bump-only) ----
+ *
+ * The WiFi MAC DMA engine only reaches HP SRAM, not PSRAM: IDF allocates
+ * every radio-owned buffer with MALLOC_CAP_INTERNAL, and the alloc/mi ring
+ * dumps proved all 48 radio requests landed in the .psram_bss arena at
+ * 0x50f0xxxx - the RX DMA write targets and TX DMA read sources were
+ * unreachable, which is the running explanation for the silent radio.
+ *
+ * A bump allocator, deliberately without a free list: the radio's buffer
+ * set is long-lived (static RX pool, descriptor rings, wdev structure),
+ * the only repeating allocation is the scan BSS table, and the earlier
+ * free-list pool corrupted the coex scheduler callback table - every
+ * coalescing/splitting code path is gone here. The ROM derives descriptor
+ * buffers as ret-0x300, so _malloc_internal adds a 0x300 prefix and the
+ * prefix space absorbs that convention. Freed pool pointers are ignored.
+ * Plain .bss placement keeps the pool in the 0x2f000000 SRAM window. */
+#define WIFI_SRAM_SIZE (52u * 1024u)
+#define WIFI_SRAM_SLOTS 16
+#define WIFI_SRAM_SLOT_SZ 1024u
+static uint8_t s_wifi_sram[WIFI_SRAM_SIZE] __attribute__((aligned(8)));
+static uint32_t s_wifi_sram_off;
+/* Tail slot block for the repeated same-size allocations (the 1004-byte
+ * per-channel scan buffers): the bump region never reuses, so those would
+ * exhaust the pool within one sweep. Slots recycle exactly. */
+static uint8_t s_wifi_slots[WIFI_SRAM_SLOTS][WIFI_SRAM_SLOT_SZ]
+    __attribute__((aligned(8)));
+static uint8_t s_wifi_slot_used[WIFI_SRAM_SLOTS];
+
+extern int ets_printf(const char *, ...);
+
+static void *osal_sram_malloc(size_t req) {
+    if (req == 0) req = 1;
+    if (req <= WIFI_SRAM_SLOT_SZ) {
+        for (unsigned i = 0; i < WIFI_SRAM_SLOTS; i++) {
+            if (!s_wifi_slot_used[i]) {
+                s_wifi_slot_used[i] = 1;
+                return s_wifi_slots[i];
+            }
+        }
+    }
+    size_t aligned = (req + OSAL_ARENA_ALIGN - 1u) & ~(OSAL_ARENA_ALIGN - 1u);
+    if ((size_t)s_wifi_sram_off + aligned > WIFI_SRAM_SIZE) {
+        ets_printf("[sram] EXHAUSTED req=%u off=%u\n", (unsigned)req, s_wifi_sram_off);
+        return NULL;
+    }
+    void *p = &s_wifi_sram[s_wifi_sram_off];
+    s_wifi_sram_off += (uint32_t)aligned;
+    return p;
+}
+
+static int osal_in_sram_pool(const void *p) {
+    const uint8_t *q = (const uint8_t *)p;
+    if (q >= &s_wifi_slots[0][0] &&
+        q < &s_wifi_slots[0][0] + WIFI_SRAM_SLOTS * WIFI_SRAM_SLOT_SZ) {
+        return 1;
+    }
+    return q >= s_wifi_sram && q < s_wifi_sram + WIFI_SRAM_SIZE;
+}
+
+static void osal_sram_free_hint(void *p) {
+    uint8_t *q = (uint8_t *)p;
+    if (q >= &s_wifi_slots[0][0] &&
+        q < &s_wifi_slots[0][0] + WIFI_SRAM_SLOTS * WIFI_SRAM_SLOT_SZ) {
+        unsigned idx = (unsigned)(q - &s_wifi_slots[0][0]) / WIFI_SRAM_SLOT_SZ;
+        s_wifi_slot_used[idx] = 0;
+    }
+    /* bump-region pointers: abandoned */
+}
+
+static void *osal_sram_calloc(size_t n, size_t size) {
+    size_t total = n * size;
+    void *p = osal_sram_malloc(total);
+    if (p) memset(p, 0, total);
+    return p;
+}
+
+static void *osal_sram_realloc(void *ptr, size_t size) {
+    /* No in-place growth: a fresh bump block with the old contents copied;
+     * the old block is abandoned (the bump pool never reuses). */
+    void *np = osal_sram_malloc(size);
+    if (!np) return NULL;
+    if (ptr && osal_in_sram_pool(ptr)) {
+        uint8_t *blk = OSAL_PAYLOAD_BLK(ptr);
+        size_t old_payload = OSAL_BLK_SIZE(blk) - OSAL_BLK_OVERHEAD;
+        if (old_payload > size) old_payload = size;
+        memcpy(np, ptr, old_payload);
+    }
+    return np;
+}
+
 /* ---- blob allocator bridge (GC malloc-hook targets) ----
  *
  * The tinygogc --wrap=malloc family routes every C allocation to the GC
@@ -1363,10 +1454,14 @@ void llgo_osal_free(void *p) {
             mbase = llgo_osal_mi_ring[mi][2] - LLGO_OSAL_MINTERNAL_PREFIX;
             llgo_osal_mi_ring[mi][2] = 0; /* freed: stale entries must not map again */
         }
-        if (mbase != 0) {
-            osal_arena_free((void *)(uintptr_t)mbase);
+        if (mbase != 0 && osal_in_sram_pool((void *)(uintptr_t)mbase)) {
+            osal_sram_free_hint((void *)(uintptr_t)mbase);
             return;
         }
+    }
+    if (osal_in_sram_pool(p)) {
+        osal_sram_free_hint(p);
+        return;
     }
     osal_arena_free(p);
 }
@@ -1417,7 +1512,7 @@ static int mi_ring_find(uint32_t q) {
     return -1;
 }
 void *llgo_osal_malloc_internal(size_t size) {
-    void *base = osal_arena_malloc(size + LLGO_OSAL_MINTERNAL_PREFIX);
+    void *base = osal_sram_malloc(size + 0x300u);
     void *ret = base ? (void *)((uintptr_t)base + LLGO_OSAL_MINTERNAL_PREFIX) : NULL;
     alloc_ring_note((uint32_t)(uintptr_t)__builtin_return_address(0), (uint32_t)size, ret);
     mi_ring_note((uint32_t)(uintptr_t)__builtin_return_address(0), (uint32_t)size, ret);
@@ -1431,7 +1526,9 @@ void *llgo_osal_realloc_internal(void *p, size_t size) {
         int i = mi_ring_find((uint32_t)(uintptr_t)p);
         if (i >= 0) {
             void *base = (void *)(uintptr_t)(llgo_osal_mi_ring[i][2] - LLGO_OSAL_MINTERNAL_PREFIX);
-            void *nb = osal_arena_realloc(base, size + LLGO_OSAL_MINTERNAL_PREFIX);
+            void *nb = osal_sram_malloc(size + 0x300u);
+            if (nb == NULL) return NULL;
+            memcpy(nb, base, size < 1024u ? size : 1024u);
             if (nb != NULL) {
                 llgo_osal_mi_ring[i][2] = (uint32_t)(uintptr_t)nb + LLGO_OSAL_MINTERNAL_PREFIX;
                 return (void *)((uintptr_t)nb + LLGO_OSAL_MINTERNAL_PREFIX);
@@ -1439,11 +1536,11 @@ void *llgo_osal_realloc_internal(void *p, size_t size) {
             return NULL;
         }
     }
-    return osal_arena_realloc(p, size);
+    return osal_sram_realloc(p, size);
 }
-void *llgo_osal_calloc_internal(size_t n, size_t size) { return osal_arena_calloc(n, size); }
+void *llgo_osal_calloc_internal(size_t n, size_t size) { return osal_sram_calloc(n, size); }
 void *llgo_osal_zalloc_internal(size_t size) {
-    void *p = osal_arena_calloc(1, size);
+    void *p = osal_sram_calloc(1, size);
     alloc_ring_note((uint32_t)(uintptr_t)__builtin_return_address(0), (uint32_t)size, p);
     llgo_osal_alloc_count++;
     if ((uint32_t)size > llgo_osal_alloc_max) llgo_osal_alloc_max = (uint32_t)size;
@@ -1451,14 +1548,14 @@ void *llgo_osal_zalloc_internal(size_t size) {
     return p;
 }
 void *llgo_osal_wifi_malloc(size_t size) {
-    void *p = osal_arena_malloc(size);
+    void *p = osal_sram_malloc(size);
     alloc_ring_note((uint32_t)(uintptr_t)__builtin_return_address(0), (uint32_t)size, p);
     return p;
 }
-void *llgo_osal_wifi_realloc(void *p, size_t size) { return osal_arena_realloc(p, size); }
-void *llgo_osal_wifi_calloc(size_t n, size_t size) { return osal_arena_calloc(n, size); }
+void *llgo_osal_wifi_realloc(void *p, size_t size) { return osal_sram_realloc(p, size); }
+void *llgo_osal_wifi_calloc(size_t n, size_t size) { return osal_sram_calloc(n, size); }
 void *llgo_osal_wifi_zalloc(size_t size) {
-    void *p = osal_arena_calloc(1, size);
+    void *p = osal_sram_calloc(1, size);
     llgo_osal_alloc_count++;
     if (p == 0) llgo_osal_alloc_fail++;
     return p;
