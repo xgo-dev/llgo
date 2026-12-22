@@ -758,6 +758,7 @@ int32_t llgo_wifi_tx_probe(void) {
 static volatile uint32_t s_ratecb_n;
 
 static void s31_rate_config_cb(uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3) {
+    extern int ets_printf(const char *, ...);
     uint32_t n = s_ratecb_n++;
     if (n < 8) {
         ets_printf("[ratecb] n=%u a0=%08x a1=%08x a2=%08x m=%02x %02x %02x %02x %02x\n",
