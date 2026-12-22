@@ -355,6 +355,8 @@ var (
 	evHisto   = make(map[int32]int32, 64)
 )
 
+var s43Count int32
+
 // evPostCount is the total number of posts (periodic stats hook).
 var evPostCount int32
 
@@ -453,6 +455,20 @@ func osalEventPost(base uintptr, id int32, data uintptr, size uintptr, tickMs ui
 				0xe0, 0xe4, 0xe8, 0xec} {
 				v := *(*uint32)(unsafe.Pointer(uintptr(0x20104000 + off)))
 				println("[macstat] ", hexU(uintptr(off)), "=", hexU(uintptr(v)))
+			}
+			// the second id=43 event sits inside the auth window, where the
+			// blob has just rewritten MAC 0x40a8/0x40ac with values the IDF
+			// working dump never shows (4263ffff/a70d0dc5 vs 0240ffff/
+			// df000000). 0x40a8 is the rx-accumulate config the response
+			// path reads - force the IDF auth-window values here and see
+			// whether the auth response finally lands.
+			if id == 43 {
+				s43Count++
+				if s43Count == 2 {
+					*(*uint32)(unsafe.Pointer(uintptr(0x201040a8))) = 0x0240ffff
+					*(*uint32)(unsafe.Pointer(uintptr(0x201040ac))) = 0xdf000000
+					println("[rxacc] auth-window pin 40a8=0240ffff 40ac=df000000")
+				}
 			}
 		}
 		if id == 2 {
