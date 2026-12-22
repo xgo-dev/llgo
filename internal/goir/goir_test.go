@@ -196,3 +196,67 @@ func TestArgIDBoundsCheckAndFuncCloneIsolation(t *testing.T) {
 			newSigOnlyInDst, cloned.Sig().ID(), cloned.Sig().NumParams(), cloned.Sig().ParamID(0), cloned.Sig().ResultID(0))
 	}
 }
+
+// TestKeepSuccHighFanInSwitchNoQuadraticArenaBloat directly tests Round 13 P2 #4:
+// folding a 1,024-edge switch targeting one block with a Phi compacts predecessors
+// and Phi operands in place (0 extra arena entries, vs 524,800 previously), and
+// CloneInto packs only the single surviving operand (arena len == 1).
+func TestKeepSuccHighFanInSwitchNoQuadraticArenaBloat(t *testing.T) {
+	const totalEdges = 1024
+	const keepIdx = 777
+
+	pkg := NewPackage("example.com/fanin", 8, 8)
+	i64 := pkg.AddBasicType(TypeInt64)
+	sig := pkg.AddFuncType([]TypeID{i64}, []TypeID{i64}, directive.CallConvGo, false)
+
+	fb := pkg.NewFuncBuilder("example.com/fanin.BigSwitch", sig)
+	b0 := fb.AddBlock()
+	bJoin := fb.AddBlock()
+	tag := fb.Param(0)
+
+	cases := make([]SwitchCase, totalEdges-1)
+	phiArgs := make([]ssa.ValueID, totalEdges)
+	for i := range totalEdges {
+		phiArgs[i] = fb.AddConstInt(b0, i64, int64(1000+i))
+	}
+	for i := range cases {
+		cases[i] = SwitchCase{Value: int64(i + 1), Target: bJoin}
+	}
+
+	fb.SetTerm(b0, Switch(tag, bJoin, cases...))
+	phi := fb.AddPhi(bJoin, i64, phiArgs...)
+	fb.SetTerm(bJoin, Ret(phi))
+
+	arenaBefore := len(fb.rec.args)
+	if arenaBefore != totalEdges {
+		t.Fatalf("arenaBefore = %d, want %d", arenaBefore, totalEdges)
+	}
+
+	fb.KeepSucc(b0, keepIdx)
+
+	arenaAfter := len(fb.rec.args)
+	if arenaAfter != arenaBefore {
+		t.Fatalf("KeepSucc bloated operand arena: before=%d after=%d (want 0 growth)", arenaBefore, arenaAfter)
+	}
+	fn := pkg.AddFunc(fb)
+	pkg.Freeze()
+
+	if fn.Block(bJoin).NumPreds() != 1 || fn.Value(phi).NumArgs() != 1 {
+		t.Fatalf("unexpected join shape: preds=%d phiArgs=%d", fn.Block(bJoin).NumPreds(), fn.Value(phi).NumArgs())
+	}
+	if got := fn.Value(phi).ArgID(0); got != phiArgs[keepIdx] {
+		t.Fatalf("KeepSucc(%d) selected phi arg v%d, want v%d", keepIdx, got, phiArgs[keepIdx])
+	}
+
+	// Cloning into a derived package packs ONLY the single live Phi operand!
+	dst := pkg.Derive()
+	clonedFB := fn.CloneInto(dst)
+	if got := len(clonedFB.rec.args); got != 1 {
+		t.Fatalf("CloneInto copied dead arena slots: len(args)=%d, want 1", got)
+	}
+	clonedFn := dst.ReplaceFunc(clonedFB)
+	dst.Freeze()
+	if got := clonedFn.Value(phi).ArgID(0); got != phiArgs[keepIdx] {
+		t.Fatalf("cloned phi arg = v%d, want v%d", got, phiArgs[keepIdx])
+	}
+}

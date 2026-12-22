@@ -99,8 +99,8 @@ func TestCrossStageMergeGateIntegration(t *testing.T) {
 
 	// Join preds are [bLeft, bRight, bAlt].
 	phiID := callerFB.AddPhi(bJoin, i32, pX, pY, cZ)
-	callRes, _ := callerFB.AddCall(bJoin, mem0, symCallee, i32, phiID)
-	callerFB.SetTerm(bJoin, goir.Ret(callRes))
+	callRes, _ := callerFB.AddCall(bJoin, mem0, symCallee, []goir.TypeID{i32}, phiID)
+	callerFB.SetTerm(bJoin, goir.Ret(callRes[0]))
 
 	// Recompute real dominator tree & VerifySSA on open builder before committing.
 	dtOpen := callerFB.DomTree()
@@ -188,8 +188,8 @@ func TestCrossStageMergeGateIntegration(t *testing.T) {
 	callerEdit.SetTerm(nbRight, goir.Br(nbJoin))
 	nPhi := callerEdit.AddPhi(nbJoin, i64, nX, nY)
 	callerEdit.SetTerm(nbLeft, goir.Br(nbJoin))
-	nCallRes, _ := callerEdit.AddCall(nbJoin, nMem, symCallee, i64, nPhi)
-	callerEdit.SetTerm(nbJoin, goir.Ret(nCallRes))
+	nCallRes, _ := callerEdit.AddCall(nbJoin, nMem, symCallee, []goir.TypeID{i64}, nPhi)
+	callerEdit.SetTerm(nbJoin, goir.Ret(nCallRes[0]))
 
 	liveView := callerEdit.View()
 	liveJoinBV := liveView.BlockView(nbJoin)
@@ -320,13 +320,12 @@ func TestKeepSuccBranchFoldingPreservesExactPhiInput(t *testing.T) {
 	}
 }
 
-// TestSequentialVoidAndValueCallsThreadMemory directly tests P1 #2:
-// writeA(); writeB() threads TypeMem from writeA directly into writeB (neither
-// call is pure, AddCall rejects ssa.NoValue as mem), and value-returning calls
-// expose both business result and post-call TypeMem via OpExtractTuple.
+// TestSequentialVoidAndValueCallsThreadMemory tests Go-SSA call memory threading
+// (including Round 13 P1 #1 stale-memory rejection in straight-line code and
+// across diamond memory Phis, while allowing mutually exclusive branches to
+// start from the same dominating mem0).
 func TestSequentialVoidAndValueCallsThreadMemory(t *testing.T) {
 	pkg := goir.NewPackage("example.com/memchain", 8, 8)
-	voidT := pkg.AddBasicType(goir.TypeVoid)
 	i64 := pkg.AddBasicType(goir.TypeInt64)
 	voidSig := pkg.AddFuncType(nil, nil, directive.CallConvGo, false)
 	readSig := pkg.AddFuncType(nil, []goir.TypeID{i64}, directive.CallConvGo, false)
@@ -348,19 +347,20 @@ func TestSequentialVoidAndValueCallsThreadMemory(t *testing.T) {
 
 	// Passing ssa.NoValue as memory token to AddCall MUST panic!
 	assertPanics(t, "AddCall with ssa.NoValue mem", func() {
-		_, _ = fb.AddCall(b0, ssa.NoValue, symWriteA, voidT)
+		_, _ = fb.AddCall(b0, ssa.NoValue, symWriteA, nil)
 	})
 
 	// 1. Sequential void calls: writeA(); writeB()
-	resA, mem1 := fb.AddCall(b0, mem0, symWriteA, voidT)
-	resB, mem2 := fb.AddCall(b0, mem1, symWriteB, voidT)
-	if resA != ssa.NoValue || resB != ssa.NoValue {
-		t.Fatalf("void calls must return ssa.NoValue data result, got resA=%d resB=%d", resA, resB)
+	resA, mem1 := fb.AddCall(b0, mem0, symWriteA, nil)
+	resB, mem2 := fb.AddCall(b0, mem1, symWriteB, nil)
+	if len(resA) != 0 || len(resB) != 0 {
+		t.Fatalf("void calls must return 0 data results, got resA=%v resB=%v", resA, resB)
 	}
 
 	// 2. Value-returning call followed by dependent side-effecting call: x := Read(); WriteVal(x)
-	xVal, mem3 := fb.AddCall(b0, mem2, symRead, i64)
-	_, mem4 := fb.AddCall(b0, mem3, symWriteVal, voidT, xVal)
+	readRes, mem3 := fb.AddCall(b0, mem2, symRead, []goir.TypeID{i64})
+	xVal := readRes[0]
+	_, mem4 := fb.AddCall(b0, mem3, symWriteVal, nil, xVal)
 	fb.SetTerm(b0, goir.Ret())
 
 	fn := pkg.AddFunc(fb)
@@ -400,8 +400,7 @@ func TestSequentialVoidAndValueCallsThreadMemory(t *testing.T) {
 			mem3, xVal, vWriteVal.Mem(), vWriteVal.ArgID(0))
 	}
 
-	// 3. Raw TypeTuple OpCall cannot be passed as a Go data value or Ret, and TypeMem Phis
-	//    cleanly merge memory states across control-flow branches.
+	// 3. Mutually exclusive branches both starting from mem0 and merging via valid TypeMem Phi.
 	dst := pkg.Derive()
 	boolT := dst.AddBasicType(goir.TypeBool)
 	branchSig := dst.AddFuncType([]goir.TypeID{boolT}, nil, directive.CallConvGo, false)
@@ -413,20 +412,285 @@ func TestSequentialVoidAndValueCallsThreadMemory(t *testing.T) {
 	bMem0 := bfb.InitMem()
 	cond := bfb.Param(0)
 	bfb.SetTerm(be, goir.CondBr(cond, bl, br))
-	_, memL := bfb.AddCall(bl, bMem0, symWriteA, voidT)
+	_, memL := bfb.AddCall(bl, bMem0, symWriteA, nil)
 	bfb.SetTerm(bl, goir.Br(bj))
-	xR, memR := bfb.AddCall(br, bMem0, symRead, i64)
-	// Raw TypeTuple OpCall (xR-1) cannot be passed directly as an int64 arg!
+	resR, memR := bfb.AddCall(br, bMem0, symRead, []goir.TypeID{i64})
+	xR := resR[0]
+	// Raw TypeTuple OpCall cannot be passed directly as an int64 arg!
 	rawReadTuple := bfb.View().ValueArg(xR, 0)
 	assertPanics(t, "AddCall passing raw TypeTuple OpCall as int64 arg", func() {
-		_, _ = bfb.AddCall(br, memR, symWriteVal, voidT, rawReadTuple)
+		_, _ = bfb.AddCall(br, memR, symWriteVal, nil, rawReadTuple)
 	})
 	bfb.SetTerm(br, goir.Br(bj))
 	memPhi := bfb.AddPhi(bj, dst.MemType(), memL, memR)
-	_, _ = bfb.AddCall(bj, memPhi, symWriteB, voidT)
+	_, _ = bfb.AddCall(bj, memPhi, symWriteB, nil)
 	bfb.SetTerm(bj, goir.Ret())
 	_ = dst.AddFunc(bfb)
 	dst.Freeze()
+
+	// 4. [Round 13 P1 #1] Reusing stale mem0 in the same block after A(mem0)->mem1 MUST fail Verify/Freeze!
+	badSameBlk := pkg.Derive()
+	sfb := badSameBlk.NewFuncBuilder("example.com/memchain.StaleSameBlock", voidSig)
+	sb0 := sfb.AddBlock()
+	smem0 := sfb.InitMem()
+	_, _ = sfb.AddCall(sb0, smem0, symWriteA, nil)
+	_, _ = sfb.AddCall(sb0, smem0, symWriteB, nil) // BUG: reuses stale smem0 instead of A's mem1!
+	sfb.SetTerm(sb0, goir.Ret())
+	if err := sfb.Verify(); err == nil {
+		t.Fatal("open FuncBuilder.Verify() must reject stale mem0 reused after A(mem0)")
+	}
+	_ = badSameBlk.AddFunc(sfb)
+	if err := badSameBlk.Verify(); err == nil {
+		t.Fatal("Package.Verify() must reject same-block stale mem0 reuse")
+	}
+	assertPanics(t, "Freeze with same-block stale mem0", func() { badSameBlk.Freeze() })
+
+	// 5. [Round 13 P1 #1] Diamond where left branch runs A(mem0)->mem1, right is pure,
+	//    and join memory Phi mistakenly specifies (mem0, mem0) MUST fail Verify/Freeze!
+	badPhiPkg := pkg.Derive()
+	pBool := badPhiPkg.AddBasicType(goir.TypeBool)
+	pSig := badPhiPkg.AddFuncType([]goir.TypeID{pBool}, nil, directive.CallConvGo, false)
+	pfb := badPhiPkg.NewFuncBuilder("example.com/memchain.StaleDiamondPhi", pSig)
+	pe := pfb.AddBlock()
+	pl := pfb.AddBlock()
+	pr := pfb.AddBlock()
+	pj := pfb.AddBlock()
+	pmem0 := pfb.InitMem()
+	pCond := pfb.Param(0)
+	pfb.SetTerm(pe, goir.CondBr(pCond, pl, pr))
+	_, _ = pfb.AddCall(pl, pmem0, symWriteA, nil) // produces mem1 on left path
+	pfb.SetTerm(pl, goir.Br(pj))
+	pfb.SetTerm(pr, goir.Br(pj))                                   // right path keeps pmem0
+	badMemPhi := pfb.AddPhi(pj, badPhiPkg.MemType(), pmem0, pmem0) // BUG: left pred ended with mem1!
+	_, _ = pfb.AddCall(pj, badMemPhi, symWriteB, nil)
+	pfb.SetTerm(pj, goir.Ret())
+	_ = badPhiPkg.AddFunc(pfb)
+	if err := badPhiPkg.Verify(); err == nil {
+		t.Fatal("Package.Verify() must reject memory Phi (mem0, mem0) when left pred updated memory")
+	}
+	assertPanics(t, "Freeze with stale diamond memory Phi", func() { badPhiPkg.Freeze() })
+
+	// 6. Diamond without a memory Phi trying to call B(mem0) after left mutated memory MUST fail!
+	noPhiPkg := pkg.Derive()
+	nBool := noPhiPkg.AddBasicType(goir.TypeBool)
+	nSig := noPhiPkg.AddFuncType([]goir.TypeID{nBool}, nil, directive.CallConvGo, false)
+	nfb := noPhiPkg.NewFuncBuilder("example.com/memchain.MissingDiamondPhi", nSig)
+	ne := nfb.AddBlock()
+	nl := nfb.AddBlock()
+	nr := nfb.AddBlock()
+	nj := nfb.AddBlock()
+	nmem0 := nfb.InitMem()
+	nCond := nfb.Param(0)
+	nfb.SetTerm(ne, goir.CondBr(nCond, nl, nr))
+	_, _ = nfb.AddCall(nl, nmem0, symWriteA, nil)
+	nfb.SetTerm(nl, goir.Br(nj))
+	nfb.SetTerm(nr, goir.Br(nj))
+	_, _ = nfb.AddCall(nj, nmem0, symWriteB, nil) // BUG: divergent predecessor memory states without Phi!
+	nfb.SetTerm(nj, goir.Ret())
+	_ = noPhiPkg.AddFunc(nfb)
+	if err := noPhiPkg.Verify(); err == nil {
+		t.Fatal("Package.Verify() must reject call reusing mem0 at divergent merge without memory Phi")
+	}
+
+	// 7. Loop updating memory with valid memory Phi passes; loop with stale mem0 fails!
+	loopPkg := pkg.Derive()
+	lBool := loopPkg.AddBasicType(goir.TypeBool)
+	lSig := loopPkg.AddFuncType([]goir.TypeID{lBool}, nil, directive.CallConvGo, false)
+	lfb := loopPkg.NewFuncBuilder("example.com/memchain.ValidLoop", lSig)
+	le := lfb.AddBlock()
+	lh := lfb.AddBlock()
+	lb := lfb.AddBlock()
+	lx := lfb.AddBlock()
+	lmem0 := lfb.InitMem()
+	lCond := lfb.Param(0)
+	lfb.SetTerm(le, goir.Br(lh))
+	lMemPhi := lfb.AddPhi(lh, loopPkg.MemType(), lmem0)
+	lfb.SetTerm(lh, goir.CondBr(lCond, lb, lx))
+	_, lmem1 := lfb.AddCall(lb, lMemPhi, symWriteA, nil)
+	lfb.SetTerm(lb, goir.Br(lh, goir.PhiIncoming{Phi: lMemPhi, Value: lmem1}))
+	_, _ = lfb.AddCall(lx, lMemPhi, symWriteB, nil)
+	lfb.SetTerm(lx, goir.Ret())
+	_ = loopPkg.AddFunc(lfb)
+	loopPkg.Freeze()
+}
+
+// TestSingleStructReturnVsMultiResultCallDistinction directly tests Round 13 P1 #2:
+// changing Read() Pair (where Pair is struct{ int32; bool }) to Read() (int32, bool)
+// MUST invalidate the old caller because (Pair, TypeMem) has 2 tuple elements while
+// (int32, bool, TypeMem) has 3 tuple elements.
+func TestSingleStructReturnVsMultiResultCallDistinction(t *testing.T) {
+	src := goir.NewPackage("example.com/retkind", 8, 8)
+	i32 := src.AddBasicType(goir.TypeInt32)
+	boolT := src.AddBasicType(goir.TypeBool)
+	pairID := src.AddStructType("example.com/retkind.Pair", []goir.FieldDesc{
+		{Name: "A", TypeID: i32},
+		{Name: "B", TypeID: boolT},
+	})
+	readPairSig := src.AddFuncType(nil, []goir.TypeID{pairID}, directive.CallConvGo, false)
+	symRead := src.AddSymbol("example.com/retkind.Read")
+
+	// Read() Pair
+	readFB := src.NewFuncBuilder("example.com/retkind.Read", readPairSig)
+	rb0 := readFB.AddBlock()
+	uPair := readFB.AddUndef(rb0, pairID)
+	readFB.SetTerm(rb0, goir.Ret(uPair))
+	origRead := src.AddFunc(readFB)
+
+	// Caller() Pair { return Read() }
+	callerFB := src.NewFuncBuilder("example.com/retkind.Caller", readPairSig)
+	cb0 := callerFB.AddBlock()
+	cmem0 := callerFB.InitMem()
+	callRes, _ := callerFB.AddCall(cb0, cmem0, symRead, []goir.TypeID{pairID})
+	callerFB.SetTerm(cb0, goir.Ret(callRes[0]))
+	origCaller := src.AddFunc(callerFB)
+
+	src.Freeze()
+
+	// Derive child and change ONLY Read() to Read() (int32, bool)!
+	dst := src.Derive()
+	multiSig := dst.AddFuncType(nil, []goir.TypeID{i32, boolT}, directive.CallConvGo, false)
+	newReadFB := origRead.CloneInto(dst)
+	newReadFB.SetSigID(multiSig)
+	newReadFB.ResetCFG()
+	nrb := newReadFB.AddBlock()
+	c1 := newReadFB.AddConstInt(nrb, i32, 7)
+	cTrue := newReadFB.AddConstInt(nrb, boolT, 1)
+	newReadFB.SetTerm(nrb, goir.Ret(c1, cTrue))
+	dst.ReplaceFunc(newReadFB)
+
+	// Old Caller expecting (Pair, TypeMem) MUST be rejected!
+	if err := dst.VerifyCalls(); err == nil {
+		t.Fatal("VerifyCalls() must NOT confuse single-struct Read() Pair with multi-result Read() (int32, bool)")
+	}
+	assertPanics(t, "Freeze with Pair caller calling (int32, bool) callee", func() { dst.Freeze() })
+
+	// Updating Caller to () (int32, bool) extracting (r0, r1, mem) cleanly succeeds!
+	newCallerFB := origCaller.CloneInto(dst)
+	newCallerFB.SetSigID(multiSig)
+	newCallerFB.ResetCFG()
+	ncb := newCallerFB.AddBlock()
+	ncMem0 := newCallerFB.InitMem()
+	multiRes, ncMem1 := newCallerFB.AddCall(ncb, ncMem0, symRead, []goir.TypeID{i32, boolT})
+	if len(multiRes) != 2 {
+		t.Fatalf("expected 2 extracted results, got %d", len(multiRes))
+	}
+	newCallerFB.SetTerm(ncb, goir.Ret(multiRes[0], multiRes[1]))
+	fnCaller := dst.ReplaceFunc(newCallerFB)
+	dst.Freeze()
+
+	rawCall := fnCaller.Value(fnCaller.Value(multiRes[0]).ArgID(0))
+	if !rawCall.Type().IsTuple() || rawCall.Type().NumTupleElems() != 3 ||
+		rawCall.Type().TupleElem(0).Kind() != goir.TypeInt32 ||
+		rawCall.Type().TupleElem(1).Kind() != goir.TypeBool ||
+		!rawCall.Type().TupleElem(2).IsMem() ||
+		!fnCaller.Value(ncMem1).IsMemToken() {
+		t.Fatalf("multi-result call tuple malformed: kind=%v elems=%d", rawCall.Type().Kind(), rawCall.Type().NumTupleElems())
+	}
+}
+
+// TestHostLayoutStructPreservesTargetABI directly tests Round 13 P1 #3 using
+// LLGo's real Windows/386 `Record` layout (Size=32, Align=8, float64@8) from
+// ssa/host_layout_test.go, plus nested ordinary Go `Outer`, `GoTail`, and `[2]Record`.
+func TestHostLayoutStructPreservesTargetABI(t *testing.T) {
+	// Windows/386 target: Go wordSize=4, addrSize=4, ordinary Go float64 align=4,
+	// whereas HostLayout C ABI gives float64 align=8 -> Record Size=32, Align=8,
+	// Offsets=[0, 0, 8, 16, 20, 24].
+	pkg := goir.NewPackage("example.com/host", 4, 4)
+	markerT := pkg.AddStructType("structs.HostLayout", nil)
+	byteT := pkg.AddBasicType(goir.TypeUint8)
+	f64T := pkg.AddBasicType(goir.TypeFloat64)
+	ptrByteT := pkg.AddPointerType(byteT)
+	uptrT := pkg.AddBasicType(goir.TypeUintptr)
+	emptyS := pkg.AddStructType("", nil)
+
+	wantOffsets := []int64{0, 0, 8, 16, 20, 24}
+	recordFields := []goir.FieldDesc{
+		{Name: "_", TypeID: markerT, Offset: 0},
+		{Name: "B", TypeID: byteT, Offset: 0},
+		{Name: "F", TypeID: f64T, Offset: 8},
+		{Name: "P", TypeID: ptrByteT, Offset: 16},
+		{Name: "U", TypeID: uptrT, Offset: 20},
+		{Name: "Tail", TypeID: byteT, Offset: 24},
+	}
+
+	// Ordinary Go struct (without HostLayout) on 386 has Size=24, Align=4, F@4.
+	ordID := pkg.AddStructType("example.com/host.OrdinaryRecord", recordFields)
+	ordT := pkg.Type(ordID)
+	if ordT.HasHostLayout() || ordT.Size() != 24 || ordT.Align() != 4 || ordT.Field(2).Offset != 4 {
+		t.Fatalf("ordinary 386 struct mismatch: host=%v size=%d align=%d F@%d, want false/24/4/4",
+			ordT.HasHostLayout(), ordT.Size(), ordT.Align(), ordT.Field(2).Offset)
+	}
+
+	// HostLayout struct consumes frontend-computed Windows/386 C ABI layout verbatim.
+	hostID := pkg.AddHostStructType("example.com/host.Record", 32, 8, recordFields)
+	hostT := pkg.Type(hostID)
+	if !hostT.HasHostLayout() || hostT.Size() != 32 || hostT.Align() != 8 || !hostT.HasPointers() {
+		t.Fatalf("HostLayout Record mismatch: host=%v size=%d align=%d ptrs=%v, want true/32/8/true",
+			hostT.HasHostLayout(), hostT.Size(), hostT.Align(), hostT.HasPointers())
+	}
+	for i, wantOff := range wantOffsets {
+		if gotOff := hostT.Field(i).Offset; gotOff != wantOff {
+			t.Fatalf("HostLayout Record field %d offset = %d, want %d", i, gotOff, wantOff)
+		}
+	}
+
+	// Ordinary Go Outer{ B byte; Value Record; Tail byte } respects Record's Align=8 -> Size=48, Offsets=[0,8,40].
+	outerID := pkg.AddStructType("example.com/host.Outer", []goir.FieldDesc{
+		{Name: "B", TypeID: byteT},
+		{Name: "Value", TypeID: hostID},
+		{Name: "Tail", TypeID: byteT},
+	})
+	outerT := pkg.Type(outerID)
+	if outerT.Size() != 48 || outerT.Align() != 8 || outerT.Field(0).Offset != 0 || outerT.Field(1).Offset != 8 || outerT.Field(2).Offset != 40 {
+		t.Fatalf("Outer{B, Record, Tail} mismatch: size=%d align=%d offs=[%d,%d,%d], want 48/8/[0,8,40]",
+			outerT.Size(), outerT.Align(), outerT.Field(0).Offset, outerT.Field(1).Offset, outerT.Field(2).Offset)
+	}
+
+	// Ordinary GoTail{ Value Record; Tail struct{} } pads trailing zero-sized field -> Size=40, Offsets=[0,32].
+	goTailID := pkg.AddStructType("example.com/host.GoTail", []goir.FieldDesc{
+		{Name: "Value", TypeID: hostID},
+		{Name: "Tail", TypeID: emptyS},
+	})
+	goTailT := pkg.Type(goTailID)
+	if goTailT.Size() != 40 || goTailT.Align() != 8 || goTailT.Field(0).Offset != 0 || goTailT.Field(1).Offset != 32 {
+		t.Fatalf("GoTail mismatch: size=%d align=%d offs=[%d,%d], want 40/8/[0,32]",
+			goTailT.Size(), goTailT.Align(), goTailT.Field(0).Offset, goTailT.Field(1).Offset)
+	}
+
+	// [2]Record stride = 64, align = 8.
+	arr2ID := pkg.AddArrayType(hostID, 2)
+	if arr2 := pkg.Type(arr2ID); arr2.Size() != 64 || arr2.Align() != 8 {
+		t.Fatalf("[2]Record mismatch: size=%d align=%d, want 64/8", arr2.Size(), arr2.Align())
+	}
+
+	// Forward-declared CompleteHostStructType preserves layout too.
+	fwdID := pkg.DeclareNamedType("example.com/host.FwdRecord")
+	fwdHandle := pkg.Type(fwdID)
+	pkg.CompleteHostStructType(fwdID, 32, 8, recordFields)
+	if !fwdHandle.IsComplete() || !fwdHandle.HasHostLayout() || fwdHandle.Size() != 32 || fwdHandle.Align() != 8 || fwdHandle.Field(2).Offset != 8 {
+		t.Fatalf("CompleteHostStructType mismatch: complete=%v host=%v size=%d align=%d F@%d",
+			fwdHandle.IsComplete(), fwdHandle.HasHostLayout(), fwdHandle.Size(), fwdHandle.Align(), fwdHandle.Field(2).Offset)
+	}
+
+	// Malformed HostLayout specs (bad align, indivisible size, overlapping/overflowing field) panic.
+	assertPanics(t, "non-power-of-two align", func() {
+		_ = pkg.AddHostStructType("bad.Align", 12, 3, nil)
+	})
+	assertPanics(t, "size not multiple of align", func() {
+		_ = pkg.AddHostStructType("bad.Size", 30, 8, recordFields)
+	})
+	assertPanics(t, "overlapping host fields", func() {
+		_ = pkg.AddHostStructType("bad.Overlap", 16, 8, []goir.FieldDesc{
+			{Name: "F1", TypeID: f64T, Offset: 0},
+			{Name: "F2", TypeID: f64T, Offset: 4},
+		})
+	})
+	assertPanics(t, "field exceeds host struct size", func() {
+		_ = pkg.AddHostStructType("bad.Bounds", 8, 8, []goir.FieldDesc{
+			{Name: "F1", TypeID: f64T, Offset: 4},
+		})
+	})
+	pkg.Freeze()
 }
 
 // TestStructLayoutMatchesGoTypesSizes directly tests P1 #3 by cross-checking
@@ -454,7 +718,7 @@ func TestStructLayoutMatchesGoTypesSizes(t *testing.T) {
 			i8 := pkg.AddBasicType(goir.TypeInt8)
 			i32 := pkg.AddBasicType(goir.TypeInt32)
 			i64 := pkg.AddBasicType(goir.TypeInt64)
-			emptyS := pkg.AddStructType("", false, nil)
+			emptyS := pkg.AddStructType("", nil)
 			arr0I64 := pkg.AddArrayType(i64, 0)
 			arr7Byte := pkg.AddArrayType(i8, 7)
 			arr8Byte := pkg.AddArrayType(i8, 8)
@@ -548,7 +812,7 @@ func TestStructLayoutMatchesGoTypesSizes(t *testing.T) {
 					wantAlign := goSizes.Alignof(goSt)
 					wantOffsets := goSizes.Offsetsof(tc.goFields)
 
-					id := pkg.AddStructType("", false, tc.goirFields)
+					id := pkg.AddStructType("", tc.goirFields)
 					gt := pkg.Type(id)
 					if gt.Size() != wantSize || gt.Align() != wantAlign {
 						t.Fatalf("GoIR size=%d align=%d, want go/types(%s) size=%d align=%d",
@@ -629,8 +893,8 @@ func TestGoIdentifierPackageIdentityMatchesGoTypes(t *testing.T) {
 	// 1. Anonymous struct{ x int32 } in pkg a vs pkg b -> NOT identical!
 	goStructPrivA := gotypes.NewStruct([]*gotypes.Var{gotypes.NewField(0, goPkgA, "x", gotypes.Typ[gotypes.Int32], false)}, nil)
 	goStructPrivB := gotypes.NewStruct([]*gotypes.Var{gotypes.NewField(0, goPkgB, "x", gotypes.Typ[gotypes.Int32], false)}, nil)
-	irStructPrivA := pkgA.AddStructType("", false, []goir.FieldDesc{{Name: "x", TypeID: aI32}})
-	irStructPrivB := pkgB.AddStructType("", false, []goir.FieldDesc{{Name: "x", TypeID: bI32}})
+	irStructPrivA := pkgA.AddStructType("", []goir.FieldDesc{{Name: "x", TypeID: aI32}})
+	irStructPrivB := pkgB.AddStructType("", []goir.FieldDesc{{Name: "x", TypeID: bI32}})
 	if want, got := gotypes.Identical(goStructPrivA, goStructPrivB), pkgA.Type(irStructPrivA).Equal(pkgB.Type(irStructPrivB)); got != want || got {
 		t.Fatalf("unexported struct{x int32} across a/b: got=%v want=%v (false)", got, want)
 	}
@@ -638,8 +902,8 @@ func TestGoIdentifierPackageIdentityMatchesGoTypes(t *testing.T) {
 	// 2. Anonymous struct{ X int32 } in pkg a vs pkg b -> IDENTICAL!
 	goStructExpA := gotypes.NewStruct([]*gotypes.Var{gotypes.NewField(0, goPkgA, "X", gotypes.Typ[gotypes.Int32], false)}, nil)
 	goStructExpB := gotypes.NewStruct([]*gotypes.Var{gotypes.NewField(0, goPkgB, "X", gotypes.Typ[gotypes.Int32], false)}, nil)
-	irStructExpA := pkgA.AddStructType("", false, []goir.FieldDesc{{Name: "X", PkgPath: "example.com/a", TypeID: aI32}})
-	irStructExpB := pkgB.AddStructType("", false, []goir.FieldDesc{{Name: "X", PkgPath: "example.com/b", TypeID: bI32}})
+	irStructExpA := pkgA.AddStructType("", []goir.FieldDesc{{Name: "X", PkgPath: "example.com/a", TypeID: aI32}})
+	irStructExpB := pkgB.AddStructType("", []goir.FieldDesc{{Name: "X", PkgPath: "example.com/b", TypeID: bI32}})
 	if want, got := gotypes.Identical(goStructExpA, goStructExpB), pkgA.Type(irStructExpA).Equal(pkgB.Type(irStructExpB)); got != want || !got {
 		t.Fatalf("exported struct{X int32} across a/b: got=%v want=%v (true)", got, want)
 	}
@@ -665,14 +929,14 @@ func TestGoIdentifierPackageIdentityMatchesGoTypes(t *testing.T) {
 	// 5. Blank field struct{ _ int32 } in pkg a vs pkg b -> NOT identical (matches go/types)!
 	goStructBlankA := gotypes.NewStruct([]*gotypes.Var{gotypes.NewField(0, goPkgA, "_", gotypes.Typ[gotypes.Int32], false)}, nil)
 	goStructBlankB := gotypes.NewStruct([]*gotypes.Var{gotypes.NewField(0, goPkgB, "_", gotypes.Typ[gotypes.Int32], false)}, nil)
-	irStructBlankA := pkgA.AddStructType("", false, []goir.FieldDesc{{Name: "_", TypeID: aI32}})
-	irStructBlankB := pkgB.AddStructType("", false, []goir.FieldDesc{{Name: "_", TypeID: bI32}})
+	irStructBlankA := pkgA.AddStructType("", []goir.FieldDesc{{Name: "_", TypeID: aI32}})
+	irStructBlankB := pkgB.AddStructType("", []goir.FieldDesc{{Name: "_", TypeID: bI32}})
 	if want, got := gotypes.Identical(goStructBlankA, goStructBlankB), pkgA.Type(irStructBlankA).Equal(pkgB.Type(irStructBlankB)); got != want || got {
 		t.Fatalf("blank struct{_ int32} across a/b: got=%v want=%v (false)", got, want)
 	}
 
 	// 6. Same-package unexported struct/interface (and shared explicit PkgPath) -> IDENTICAL!
-	irStructPrivA2 := pkgA.AddStructType("", false, []goir.FieldDesc{{Name: "x", TypeID: aI32}})
+	irStructPrivA2 := pkgA.AddStructType("", []goir.FieldDesc{{Name: "x", TypeID: aI32}})
 	if !pkgA.Type(irStructPrivA).Equal(pkgA.Type(irStructPrivA2)) {
 		t.Fatal("same-package struct{x int32} must compare equal")
 	}
@@ -771,7 +1035,6 @@ func TestRepeatedEdgePreservesPhiMappingAndAtomicSwitchToBr(t *testing.T) {
 // `type Recur func(Recur)` termination and interface method-set rejection.
 func TestRecursiveFuncTypeAndInterfaceMethodSetEquality(t *testing.T) {
 	src := goir.NewPackage("example.com/rec", 8, 8)
-	voidT := src.AddBasicType(goir.TypeVoid)
 	recurID := src.DeclareNamedType("example.com/rec.Recur")
 	src.CompleteFuncType(recurID, []goir.TypeID{recurID}, nil, directive.CallConvGo, false)
 	callerSig := src.AddFuncType([]goir.TypeID{recurID}, nil, directive.CallConvGo, false)
@@ -786,7 +1049,7 @@ func TestRecursiveFuncTypeAndInterfaceMethodSetEquality(t *testing.T) {
 	rb0 := runFB.AddBlock()
 	mem0 := runFB.InitMem()
 	rArg := runFB.Param(0)
-	_, _ = runFB.AddCall(rb0, mem0, symF, voidT, rArg)
+	_, _ = runFB.AddCall(rb0, mem0, symF, nil, rArg)
 	runFB.SetTerm(rb0, goir.Ret())
 	_ = src.AddFunc(runFB)
 
@@ -802,7 +1065,6 @@ func TestRecursiveFuncTypeAndInterfaceMethodSetEquality(t *testing.T) {
 	}
 
 	ipkg := goir.NewPackage("example.com/iface", 8, 8)
-	iVoid := ipkg.AddBasicType(goir.TypeVoid)
 	mSig := ipkg.AddFuncType(nil, nil, directive.CallConvGo, false)
 	ifaceA := ipkg.AddInterfaceType("", []goir.MethodDesc{{Name: "A", SigID: mSig}})
 	ifaceB := ipkg.AddInterfaceType("", []goir.MethodDesc{{Name: "B", SigID: mSig}})
@@ -819,7 +1081,7 @@ func TestRecursiveFuncTypeAndInterfaceMethodSetEquality(t *testing.T) {
 	bb := badCallFB.AddBlock()
 	imem := badCallFB.InitMem()
 	aVal := badCallFB.Param(0)
-	_, _ = badCallFB.AddCall(bb, imem, symFB, iVoid, aVal)
+	_, _ = badCallFB.AddCall(bb, imem, symFB, nil, aVal)
 	badCallFB.SetTerm(bb, goir.Ret())
 	_ = ipkg.AddFunc(badCallFB)
 
@@ -832,7 +1094,6 @@ func TestRecursiveFuncTypeAndInterfaceMethodSetEquality(t *testing.T) {
 // TestGoVariadicPackedSliceCallVerification tests Go variadic packed []T calls.
 func TestGoVariadicPackedSliceCallVerification(t *testing.T) {
 	pkg := goir.NewPackage("example.com/varargs", 8, 8)
-	voidT := pkg.AddBasicType(goir.TypeVoid)
 	i32 := pkg.AddBasicType(goir.TypeInt32)
 	strT := pkg.AddBasicType(goir.TypeString)
 	sliceI32 := pkg.AddSliceType(i32)
@@ -850,7 +1111,7 @@ func TestGoVariadicPackedSliceCallVerification(t *testing.T) {
 	b0 := badFB.AddBlock()
 	mem0 := badFB.InitMem()
 	sVal := badFB.AddConstString(b0, strT, "oops")
-	_, _ = badFB.AddCall(b0, mem0, symF, voidT, sVal)
+	_, _ = badFB.AddCall(b0, mem0, symF, nil, sVal)
 	badFB.SetTerm(b0, goir.Ret())
 	origCaller := pkg.AddFunc(badFB)
 
@@ -864,7 +1125,7 @@ func TestGoVariadicPackedSliceCallVerification(t *testing.T) {
 	gb0 := goodFB.AddBlock()
 	gmem := goodFB.InitMem()
 	nilSlice := goodFB.AddConstNil(gb0, sliceI32)
-	_, _ = goodFB.AddCall(gb0, gmem, symF, voidT, nilSlice)
+	_, _ = goodFB.AddCall(gb0, gmem, symF, nil, nilSlice)
 	goodFB.SetTerm(gb0, goir.Ret())
 	pkg.ReplaceFunc(goodFB)
 
@@ -878,7 +1139,6 @@ func TestGoVariadicPackedSliceCallVerification(t *testing.T) {
 func TestParamSignatureBoundsAndMemTokenRejection(t *testing.T) {
 	pkg := goir.NewPackage("example.com/memparam", 8, 8)
 	i64 := pkg.AddBasicType(goir.TypeInt64)
-	voidT := pkg.AddBasicType(goir.TypeVoid)
 	if i64 == pkg.MemType() || pkg.Type(pkg.MemType()).Kind() != goir.TypeMem {
 		t.Fatalf("TypeMem collided with i64: mem=%d i64=%d", pkg.MemType(), i64)
 	}
@@ -893,14 +1153,14 @@ func TestParamSignatureBoundsAndMemTokenRejection(t *testing.T) {
 
 	assertPanics(t, "func() Param(0)", func() { _ = fb.Param(0) })
 	assertPanics(t, "AddCall using OpInitMem as int64 data arg", func() {
-		_, _ = fb.AddCall(b0, mem, symTake, voidT, mem)
+		_, _ = fb.AddCall(b0, mem, symTake, nil, mem)
 	})
 	c42 := fb.AddConstInt(b0, i64, 42)
 	assertPanics(t, "AddCall using int64 as mem token", func() {
-		_, _ = fb.AddCall(b0, c42, symTake, voidT, c42)
+		_, _ = fb.AddCall(b0, c42, symTake, nil, c42)
 	})
 
-	_, _ = fb.AddCall(b0, mem, symTake, voidT, c42)
+	_, _ = fb.AddCall(b0, mem, symTake, nil, c42)
 	fb.SetTerm(b0, goir.Ret())
 	_ = pkg.AddFunc(fb)
 
@@ -912,7 +1172,7 @@ func TestParamSignatureBoundsAndMemTokenRejection(t *testing.T) {
 	if p0a != p0b {
 		t.Fatalf("Param(0) not idempotent: %d vs %d", p0a, p0b)
 	}
-	_, _ = idFB.AddCall(ib0, imem, symTake, voidT, p0a)
+	_, _ = idFB.AddCall(ib0, imem, symTake, nil, p0a)
 	idFB.SetTerm(ib0, goir.Ret())
 	_ = pkg.AddFunc(idFB)
 
@@ -1044,7 +1304,6 @@ func TestSummaryDeepIsolationAndReadOnlyPkgPath(t *testing.T) {
 // TestAddCallOperandCountAndValueIDValidation verifies 65,535/65,536 args & invalid ValueID rejection.
 func TestAddCallOperandCountAndValueIDValidation(t *testing.T) {
 	pkg := goir.NewPackage("example.com/callbounds", 8, 8)
-	voidT := pkg.AddBasicType(goir.TypeVoid)
 	i64 := pkg.AddBasicType(goir.TypeInt64)
 	sig := pkg.AddFuncType(nil, nil, directive.CallConvGo, false)
 	extSym := pkg.AddSymbol("example.com/ext.Target")
@@ -1056,13 +1315,13 @@ func TestAddCallOperandCountAndValueIDValidation(t *testing.T) {
 	beforeValues := fb.NumValues()
 
 	assertPanics(t, "AddCall nonexistent mem ValueID(99)", func() {
-		_, _ = fb.AddCall(b0, ssa.ValueID(99), extSym, voidT)
+		_, _ = fb.AddCall(b0, ssa.ValueID(99), extSym, nil)
 	})
 	assertPanics(t, "AddCall nonexistent arg ValueID(99)", func() {
-		_, _ = fb.AddCall(b0, mem0, extSym, voidT, ssa.ValueID(99))
+		_, _ = fb.AddCall(b0, mem0, extSym, nil, ssa.ValueID(99))
 	})
 	assertPanics(t, "AddCall NoValue arg", func() {
-		_, _ = fb.AddCall(b0, mem0, extSym, voidT, ssa.NoValue)
+		_, _ = fb.AddCall(b0, mem0, extSym, nil, ssa.NoValue)
 	})
 	if fb.NumValues() != beforeValues {
 		t.Fatalf("failed AddCall calls mutated fb.NumValues(): got %d, want %d", fb.NumValues(), beforeValues)
@@ -1073,14 +1332,14 @@ func TestAddCallOperandCountAndValueIDValidation(t *testing.T) {
 		tooMany[i] = argVal
 	}
 	assertPanics(t, "AddCall 65536 args", func() {
-		_, _ = fb.AddCall(b0, mem0, extSym, voidT, tooMany...)
+		_, _ = fb.AddCall(b0, mem0, extSym, nil, tooMany...)
 	})
 	if fb.NumValues() != beforeValues {
 		t.Fatalf("65536-arg AddCall mutated fb.NumValues(): got %d, want %d", fb.NumValues(), beforeValues)
 	}
 
 	maxArgs := tooMany[:65535]
-	_, callMemID := fb.AddCall(b0, mem0, extSym, voidT, maxArgs...)
+	_, callMemID := fb.AddCall(b0, mem0, extSym, nil, maxArgs...)
 	fb.SetTerm(b0, goir.Ret())
 	fn := pkg.AddFunc(fb)
 	pkg.Freeze()

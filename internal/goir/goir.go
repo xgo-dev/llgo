@@ -6,6 +6,7 @@ package goir
 import (
 	"cmp"
 	"crypto/sha256"
+	"encoding/binary"
 	"fmt"
 	"go/token"
 	"maps"
@@ -1001,10 +1002,6 @@ func (fb *FuncBuilder) SetTerm(blk ssa.BlockID, spec TermSpec) {
 	}
 
 	oldSuccs := fb.rec.blocks[blk].succs
-	type edgeDelta struct {
-		slot uint32
-		tgt  ssa.BlockID
-	}
 	var removed []edgeDelta
 	var added []edgeDelta
 
@@ -1055,59 +1052,13 @@ func (fb *FuncBuilder) SetTerm(blk ssa.BlockID, spec TermSpec) {
 	}
 
 	// Phase 2: Atomic commit (cannot fail).
-	// 2a. Remove deleted outgoing edges and their corresponding Phi operand slots.
-	for _, rem := range removed {
-		tb := &fb.rec.blocks[rem.tgt]
-		key := edgeKey{from: blk, slot: rem.slot}
-		pIdx := -1
-		for j, ek := range tb.predEdges {
-			if ek == key {
-				pIdx = j
-				break
-			}
-		}
-		if pIdx < 0 {
-			// Fallback if block was constructed without predEdges (internal tests).
-			for j, p := range tb.preds {
-				if p == blk {
-					pIdx = j
-					break
-				}
-			}
-		}
-		if pIdx >= 0 {
-			tb.preds = append(tb.preds[:pIdx], tb.preds[pIdx+1:]...)
-			if pIdx < len(tb.predEdges) {
-				tb.predEdges = append(tb.predEdges[:pIdx], tb.predEdges[pIdx+1:]...)
-			}
-			for _, pid := range fb.blockPhis(rem.tgt) {
-				vd := &fb.rec.values[pid]
-				oldArgs := fb.rec.args[vd.argOff : vd.argOff+uint32(vd.argLen)]
-				newOff := uint32(len(fb.rec.args))
-				fb.rec.args = append(fb.rec.args, oldArgs[:pIdx]...)
-				fb.rec.args = append(fb.rec.args, oldArgs[pIdx+1:]...)
-				vd.argOff = newOff
-				vd.argLen = uint16(len(oldArgs) - 1)
-			}
-		}
-	}
+	// 2a. Remove deleted outgoing edges and compact their Phi operand slots in a
+	//     single pass per affected target block (O(E), zero quadratic arena bloat).
+	fb.removeIncomingEdges(blk, removed)
 
-	// 2b. Append newly added outgoing edges and their validated Phi operands.
-	for idx, add := range added {
-		tb := &fb.rec.blocks[add.tgt]
-		tb.preds = append(tb.preds, blk)
-		tb.predEdges = append(tb.predEdges, edgeKey{from: blk, slot: add.slot})
-		phiMap := addedPhiMaps[idx]
-		for _, pid := range fb.blockPhis(add.tgt) {
-			vd := &fb.rec.values[pid]
-			oldArgs := fb.rec.args[vd.argOff : vd.argOff+uint32(vd.argLen)]
-			newOff := uint32(len(fb.rec.args))
-			fb.rec.args = append(fb.rec.args, oldArgs...)
-			fb.rec.args = append(fb.rec.args, phiMap[pid])
-			vd.argOff = newOff
-			vd.argLen = uint16(len(oldArgs) + 1)
-		}
-	}
+	// 2b. Append newly added outgoing edges and their validated Phi operands,
+	//     batched per target block so multi-edge switches stay O(E).
+	fb.addIncomingEdges(blk, added, addedPhiMaps)
 
 	// 2c. Replace terminator fields completely (clearing stale termArgs / swCases).
 	b := &fb.rec.blocks[blk]
@@ -1118,12 +1069,136 @@ func (fb *FuncBuilder) SetTerm(blk ssa.BlockID, spec TermSpec) {
 	b.swCases = slices.Clone(spec.Cases)
 }
 
+type edgeDelta struct {
+	slot uint32
+	tgt  ssa.BlockID
+}
+
+// removeIncomingEdges deletes all specified outgoing edges from block `from`
+// in a single linear pass per affected target block, compacting both
+// predecessor lists and every Phi's operand slice in place so folding a
+// high-fan-in switch never creates quadratic dead copies in fb.rec.args.
+func (fb *FuncBuilder) removeIncomingEdges(from ssa.BlockID, removed []edgeDelta) {
+	if len(removed) == 0 {
+		return
+	}
+	byTarget := make(map[ssa.BlockID]map[uint32]struct{}, len(removed))
+	affected := make([]ssa.BlockID, 0, len(removed))
+	for _, rem := range removed {
+		slots := byTarget[rem.tgt]
+		if slots == nil {
+			slots = make(map[uint32]struct{})
+			byTarget[rem.tgt] = slots
+			affected = append(affected, rem.tgt)
+		}
+		slots[rem.slot] = struct{}{}
+	}
+
+	for _, tgt := range affected {
+		tb := &fb.rec.blocks[tgt]
+		slots := byTarget[tgt]
+		nPreds := len(tb.preds)
+		keptIdx := make([]int, 0, nPreds)
+		if len(tb.predEdges) == nPreds {
+			for j, ek := range tb.predEdges {
+				if ek.from == from {
+					if _, drop := slots[ek.slot]; drop {
+						continue
+					}
+				}
+				keptIdx = append(keptIdx, j)
+			}
+		} else {
+			// Fallback if block was constructed without predEdges (internal tests).
+			dropBudget := len(slots)
+			for j, p := range tb.preds {
+				if p == from && dropBudget > 0 {
+					dropBudget--
+					continue
+				}
+				keptIdx = append(keptIdx, j)
+			}
+		}
+		if len(keptIdx) == nPreds {
+			continue
+		}
+		newPreds := make([]ssa.BlockID, len(keptIdx))
+		for w, j := range keptIdx {
+			newPreds[w] = tb.preds[j]
+		}
+		tb.preds = newPreds
+		if len(tb.predEdges) == nPreds {
+			newEdges := make([]edgeKey, len(keptIdx))
+			for w, j := range keptIdx {
+				newEdges[w] = tb.predEdges[j]
+			}
+			tb.predEdges = newEdges
+		}
+		for _, pid := range fb.blockPhis(tgt) {
+			vd := &fb.rec.values[pid]
+			oldArgs := fb.rec.args[vd.argOff : vd.argOff+uint32(vd.argLen)]
+			for w, j := range keptIdx {
+				oldArgs[w] = oldArgs[j]
+			}
+			vd.argLen = uint16(len(keptIdx))
+		}
+	}
+}
+
+// addIncomingEdges appends newly introduced outgoing edges from block `from`
+// batched per target block so adding many switch edges into a block with Phis
+// stays O(E) in operand-arena growth.
+func (fb *FuncBuilder) addIncomingEdges(from ssa.BlockID, added []edgeDelta, phiMaps []map[ssa.ValueID]ssa.ValueID) {
+	if len(added) == 0 {
+		return
+	}
+	type pendingAdd struct {
+		slot   uint32
+		phiMap map[ssa.ValueID]ssa.ValueID
+	}
+	byTarget := make(map[ssa.BlockID][]pendingAdd, len(added))
+	affected := make([]ssa.BlockID, 0, len(added))
+	for i, add := range added {
+		if _, exists := byTarget[add.tgt]; !exists {
+			affected = append(affected, add.tgt)
+		}
+		byTarget[add.tgt] = append(byTarget[add.tgt], pendingAdd{slot: add.slot, phiMap: phiMaps[i]})
+	}
+	for _, tgt := range affected {
+		tb := &fb.rec.blocks[tgt]
+		items := byTarget[tgt]
+		for _, item := range items {
+			tb.preds = append(tb.preds, from)
+			tb.predEdges = append(tb.predEdges, edgeKey{from: from, slot: item.slot})
+		}
+		for _, pid := range fb.blockPhis(tgt) {
+			vd := &fb.rec.values[pid]
+			oldArgs := fb.rec.args[vd.argOff : vd.argOff+uint32(vd.argLen)]
+			newLen := len(oldArgs) + len(items)
+			if newLen > math.MaxUint16 {
+				panic("goir: SetTerm Phi operand count exceeds uint16 limit (65535)")
+			}
+			if uint64(len(fb.rec.args))+uint64(newLen) > uint64(math.MaxUint32) {
+				panic("goir: SetTerm operand arena exceeds uint32 capacity")
+			}
+			newOff := uint32(len(fb.rec.args))
+			fb.rec.args = append(fb.rec.args, oldArgs...)
+			for _, item := range items {
+				fb.rec.args = append(fb.rec.args, item.phiMap[pid])
+			}
+			vd.argOff = newOff
+			vd.argLen = uint16(newLen)
+		}
+	}
+}
+
 // KeepSucc folds a multi-way branch or switch on blk (e.g. CondBr(false, join, join)
 // or Switch on a known constant) into an unconditional TermBr keeping ONLY the
 // exact outgoing edge at index succIdx (0-based into blk.Succs). All other
 // outgoing edges from blk and their exact corresponding Phi operand slots in
-// target blocks are removed, while the kept edge retains its exact predecessor
-// slot and Phi input in place, and stale termArgs/swCases are cleared.
+// target blocks are compacted in a single linear pass per target block (O(E),
+// zero arena bloat), while the kept edge retains its exact predecessor slot
+// and Phi input in place and stale termArgs/swCases are cleared.
 func (fb *FuncBuilder) KeepSucc(blk ssa.BlockID, succIdx int) {
 	fb.requireOpen()
 	if uint64(blk) >= uint64(len(fb.rec.blocks)) {
@@ -1136,44 +1211,14 @@ func (fb *FuncBuilder) KeepSucc(blk ssa.BlockID, succIdx int) {
 	keptTarget := oldSuccs[succIdx]
 	keptKey := edgeKey{from: blk, slot: uint32(succIdx)}
 
-	// Remove all other outgoing edges and their exact Phi operand slots.
+	removed := make([]edgeDelta, 0, len(oldSuccs)-1)
 	for i, oldTgt := range oldSuccs {
 		if i == succIdx {
 			continue
 		}
-		tb := &fb.rec.blocks[oldTgt]
-		key := edgeKey{from: blk, slot: uint32(i)}
-		pIdx := -1
-		for j, ek := range tb.predEdges {
-			if ek == key {
-				pIdx = j
-				break
-			}
-		}
-		if pIdx < 0 {
-			for j, p := range tb.preds {
-				if p == blk {
-					pIdx = j
-					break
-				}
-			}
-		}
-		if pIdx >= 0 {
-			tb.preds = append(tb.preds[:pIdx], tb.preds[pIdx+1:]...)
-			if pIdx < len(tb.predEdges) {
-				tb.predEdges = append(tb.predEdges[:pIdx], tb.predEdges[pIdx+1:]...)
-			}
-			for _, pid := range fb.blockPhis(oldTgt) {
-				vd := &fb.rec.values[pid]
-				oldArgs := fb.rec.args[vd.argOff : vd.argOff+uint32(vd.argLen)]
-				newOff := uint32(len(fb.rec.args))
-				fb.rec.args = append(fb.rec.args, oldArgs[:pIdx]...)
-				fb.rec.args = append(fb.rec.args, oldArgs[pIdx+1:]...)
-				vd.argOff = newOff
-				vd.argLen = uint16(len(oldArgs) - 1)
-			}
-		}
+		removed = append(removed, edgeDelta{slot: uint32(i), tgt: oldTgt})
 	}
+	fb.removeIncomingEdges(blk, removed)
 
 	// Re-key the surviving edge in-place to slot 0 (matching TermBr) without
 	// changing its predecessor index or Phi operand slot.
@@ -1206,15 +1251,18 @@ func (fb *FuncBuilder) blockPhis(blk ssa.BlockID) []ssa.ValueID {
 // targetSym (following Go SSA calling conventions):
 //   - Consumes a mandatory valid TypeMem memory token `mem` (never ssa.NoValue,
 //     so side-effecting calls always report IsPure() == false).
-//   - For void calls (resultType == TypeVoid): emits one OpCall producing the
-//     post-call TypeMem token and returns (ssa.NoValue, callMemID).
-//   - For value-returning calls (resultType != TypeVoid): emits OpCall plus two
-//     OpExtractTuple projections (index 0 = business result of resultType,
-//     index 1 = post-call TypeMem token) and returns (resultVal, nextMem).
+//   - For 0-result (void) calls (len(resultTypes) == 0): emits one OpCall
+//     producing the post-call TypeMem token directly and returns (nil, callMemID).
+//   - For N-result calls (len(resultTypes) == N >= 1): emits OpCall producing
+//     TypeTuple(resultTypes[0], ..., resultTypes[N-1], TypeMem), followed by
+//     N+1 OpExtractTuple projections (0..N-1 = individual signature results,
+//     N = post-call TypeMem), and returns (results, nextMem). This naturally
+//     distinguishes a single-struct return `(Pair, mem)` from a multi-result
+//     return `(int32, bool, mem)`.
 //
-// Validates block, symbol, result type, operand count (<= 65535), mem token,
+// Validates block, symbol, result types, operand count (<= 65535), mem token,
 // and every data argument BEFORE mutating fb's arenas.
-func (fb *FuncBuilder) AddCall(blk ssa.BlockID, mem ssa.ValueID, targetSym SymID, resultType TypeID, args ...ssa.ValueID) (resVal ssa.ValueID, nextMem ssa.ValueID) {
+func (fb *FuncBuilder) AddCall(blk ssa.BlockID, mem ssa.ValueID, targetSym SymID, resultTypes []TypeID, args ...ssa.ValueID) (results []ssa.ValueID, nextMem ssa.ValueID) {
 	fb.requireOpen()
 	if uint64(blk) >= uint64(len(fb.rec.blocks)) {
 		panic("goir: FuncBuilder.AddCall BlockID out of range")
@@ -1222,17 +1270,17 @@ func (fb *FuncBuilder) AddCall(blk ssa.BlockID, mem ssa.ValueID, targetSym SymID
 	if !fb.rec.pkg.validSymID(targetSym) {
 		panic("goir: FuncBuilder.AddCall SymID out of range")
 	}
-	if !fb.rec.pkg.validTypeID(resultType) {
-		panic("goir: FuncBuilder.AddCall result TypeID out of range")
-	}
-	resRec := &fb.rec.pkg.types[resultType]
-	if resRec.incomplete || resRec.kind == TypeMem || resRec.kind == TypeTuple {
-		panic("goir: FuncBuilder.AddCall result TypeID must be a complete Go data type or TypeVoid")
+	for _, rt := range resultTypes {
+		fb.rec.pkg.validateDataTypeID(rt, false, "AddCall result")
 	}
 	if len(args) > math.MaxUint16 {
 		panic("goir: FuncBuilder.AddCall operand count exceeds uint16 limit (65535)")
 	}
-	if uint64(len(fb.rec.args))+uint64(len(args))+2 > uint64(math.MaxUint32) {
+	extraArgs := uint64(len(resultTypes) + 1)
+	if len(resultTypes) == 0 {
+		extraArgs = 0
+	}
+	if uint64(len(fb.rec.args))+uint64(len(args))+extraArgs > uint64(math.MaxUint32) {
 		panic("goir: FuncBuilder.AddCall operand arena exceeds uint32 capacity")
 	}
 	if !fb.validValueID(mem) || !fb.isMemValue(mem) {
@@ -1250,7 +1298,7 @@ func (fb *FuncBuilder) AddCall(blk ssa.BlockID, mem ssa.ValueID, targetSym SymID
 	fb.rec.args = append(fb.rec.args, args...)
 	callID := ssa.ValueID(len(fb.rec.values))
 
-	if resRec.kind == TypeVoid {
+	if len(resultTypes) == 0 {
 		// Void call directly produces the post-call TypeMem token.
 		fb.rec.values = append(fb.rec.values, valueData{
 			id:      callID,
@@ -1263,12 +1311,12 @@ func (fb *FuncBuilder) AddCall(blk ssa.BlockID, mem ssa.ValueID, targetSym SymID
 			auxSym:  targetSym,
 		})
 		fb.rec.blocks[blk].values = append(fb.rec.blocks[blk].values, callID)
-		return ssa.NoValue, callID
+		return nil, callID
 	}
 
-	// Value-returning call produces TypeTuple(resultType, TypeMem), projected
-	// via OpExtractTuple(call, 0) -> resultType and OpExtractTuple(call, 1) -> TypeMem.
-	callTupleTID := fb.rec.pkg.internResultMemTuple(resultType)
+	// N-result call produces TypeTuple(r0, ..., r_{N-1}, TypeMem), projected via
+	// OpExtractTuple(call, 0..N-1) and OpExtractTuple(call, N) -> TypeMem.
+	callTupleTID := fb.rec.pkg.internCallResultTuple(resultTypes)
 	fb.rec.values = append(fb.rec.values, valueData{
 		id:      callID,
 		blockID: blk,
@@ -1279,19 +1327,27 @@ func (fb *FuncBuilder) AddCall(blk ssa.BlockID, mem ssa.ValueID, targetSym SymID
 		argLen:  uint16(len(args)),
 		auxSym:  targetSym,
 	})
-	resArgOff := uint32(len(fb.rec.args))
-	fb.rec.args = append(fb.rec.args, callID)
-	resID := ssa.ValueID(len(fb.rec.values))
-	fb.rec.values = append(fb.rec.values, valueData{
-		id:      resID,
-		blockID: blk,
-		op:      OpExtractTuple,
-		typeID:  resultType,
-		mem:     ssa.NoValue,
-		argOff:  resArgOff,
-		argLen:  1,
-		auxInt:  0, // Business result
-	})
+	fb.rec.blocks[blk].values = append(fb.rec.blocks[blk].values, callID)
+
+	results = make([]ssa.ValueID, len(resultTypes))
+	for i, rt := range resultTypes {
+		rArgOff := uint32(len(fb.rec.args))
+		fb.rec.args = append(fb.rec.args, callID)
+		rid := ssa.ValueID(len(fb.rec.values))
+		fb.rec.values = append(fb.rec.values, valueData{
+			id:      rid,
+			blockID: blk,
+			op:      OpExtractTuple,
+			typeID:  rt,
+			mem:     ssa.NoValue,
+			argOff:  rArgOff,
+			argLen:  1,
+			auxInt:  int64(i),
+		})
+		fb.rec.blocks[blk].values = append(fb.rec.blocks[blk].values, rid)
+		results[i] = rid
+	}
+
 	memArgOff := uint32(len(fb.rec.args))
 	fb.rec.args = append(fb.rec.args, callID)
 	memOutID := ssa.ValueID(len(fb.rec.values))
@@ -1303,10 +1359,10 @@ func (fb *FuncBuilder) AddCall(blk ssa.BlockID, mem ssa.ValueID, targetSym SymID
 		mem:     ssa.NoValue,
 		argOff:  memArgOff,
 		argLen:  1,
-		auxInt:  1, // Post-call TypeMem token
+		auxInt:  int64(len(resultTypes)), // Final tuple element is post-call TypeMem
 	})
-	fb.rec.blocks[blk].values = append(fb.rec.blocks[blk].values, callID, resID, memOutID)
-	return resID, memOutID
+	fb.rec.blocks[blk].values = append(fb.rec.blocks[blk].values, memOutID)
+	return results, memOutID
 }
 
 // View returns a live, strictly read-only ssa.FuncView bound directly to fb's
@@ -1325,7 +1381,10 @@ func (fb *FuncBuilder) Loops() []*ssa.Loop    { return fb.DomTree().Loops(fb.Vie
 func (fb *FuncBuilder) Liveness(track func(ssa.ValueID) bool) *ssa.Liveness {
 	return ssa.BuildLiveness(fb.View(), track)
 }
-func (fb *FuncBuilder) Verify() error { return fb.DomTree().VerifySSA(fb.View()) }
+func (fb *FuncBuilder) Verify() error {
+	fb.requireOpen()
+	return verifyFuncGoIR(Func{rec: fb.rec})
+}
 
 type builderFuncView struct {
 	rec    *funcData
@@ -1494,14 +1553,32 @@ func (fn Func) cloneInto(dst *Package, sym string, policy FuncPolicy, targetFeat
 	if !dst.isCompatibleDescendantOf(fn.rec.pkg) {
 		panic("goir: Func.CloneInto target Package is not an un-diverged derivative of source Package")
 	}
+	// Pack only live operands so cloned functions never inherit dead arena entries
+	// left behind by prior CFG/Phi edits.
+	totalArgs := 0
+	for i := range fn.rec.values {
+		totalArgs += int(fn.rec.values[i].argLen)
+	}
+	cpValues := slices.Clone(fn.rec.values)
+	cpArgs := make([]ssa.ValueID, 0, totalArgs)
+	for i := range cpValues {
+		v := &cpValues[i]
+		if v.argLen == 0 {
+			v.argOff = 0
+			continue
+		}
+		off := uint32(len(cpArgs))
+		cpArgs = append(cpArgs, fn.rec.args[v.argOff:v.argOff+uint32(v.argLen)]...)
+		v.argOff = off
+	}
 	cp := &funcData{
 		sym:            sym,
 		sigID:          fn.rec.sigID,
 		policy:         policy,
 		targetFeatures: targetFeatures,
 		blocks:         make([]blockData, len(fn.rec.blocks)),
-		values:         slices.Clone(fn.rec.values),
-		args:           slices.Clone(fn.rec.args),
+		values:         cpValues,
+		args:           cpArgs,
 		pkg:            dst,
 	}
 	for i := range fn.rec.blocks {
@@ -1688,7 +1765,7 @@ type Package struct {
 	baseTypes  int
 	baseSyms   int
 	types      []typeRecord
-	tupleCache map[[2]TypeID]TypeID
+	tupleCache map[string]TypeID
 	symbols    []string
 	globals    []Global
 	funcs      []*funcData
@@ -1980,23 +2057,37 @@ func (p *Package) validateDataTypeID(id TypeID, allowIncomplete bool, ctx string
 	}
 }
 
-func (p *Package) internResultMemTuple(resultType TypeID) TypeID {
+func (p *Package) internCallResultTuple(resultTypes []TypeID) TypeID {
 	p.requireMutable()
 	memTID := p.MemType()
-	key := [2]TypeID{resultType, memTID}
-	if id, ok := p.tupleCache[key]; ok {
+	var stackKey [32]byte
+	keyLen := 4 * (len(resultTypes) + 1)
+	var keyBuf []byte
+	if keyLen <= len(stackKey) {
+		keyBuf = stackKey[:keyLen]
+	} else {
+		keyBuf = make([]byte, keyLen)
+	}
+	for i, rt := range resultTypes {
+		binary.LittleEndian.PutUint32(keyBuf[4*i:], uint32(rt))
+	}
+	binary.LittleEndian.PutUint32(keyBuf[4*len(resultTypes):], uint32(memTID))
+	if id, ok := p.tupleCache[string(keyBuf)]; ok {
 		return id
 	}
+	elems := make([]TypeID, len(resultTypes)+1)
+	copy(elems, resultTypes)
+	elems[len(resultTypes)] = memTID
 	id := TypeID(len(p.types))
 	p.types = append(p.types, typeRecord{
 		id:         id,
 		kind:       TypeTuple,
-		tupleElems: []TypeID{resultType, memTID},
+		tupleElems: elems,
 	})
 	if p.tupleCache == nil {
-		p.tupleCache = make(map[[2]TypeID]TypeID)
+		p.tupleCache = make(map[string]TypeID)
 	}
-	p.tupleCache[key] = id
+	p.tupleCache[string(keyBuf)] = id
 	return id
 }
 
@@ -2118,7 +2209,7 @@ func alignUpChecked(offset, align int64) int64 {
 	return (offset + align - 1) &^ (align - 1)
 }
 
-func (p *Package) buildStructRecord(id TypeID, name string, hostLayout bool, fields []FieldDesc) typeRecord {
+func (p *Package) buildStructRecord(id TypeID, name string, fields []FieldDesc) typeRecord {
 	cloned := slices.Clone(fields)
 	var offset, maxAlign int64 = 0, 1
 	hasPtrs := false
@@ -2159,18 +2250,77 @@ func (p *Package) buildStructRecord(id TypeID, name string, hostLayout bool, fie
 		name:       name,
 		size:       size,
 		align:      maxAlign,
-		hostLayout: hostLayout,
+		hostLayout: false,
 		hasPtrs:    hasPtrs,
 		fields:     cloned,
 	}
 }
 
-// AddStructType appends a struct type to p (computing Go-ABI offsets, trailing
-// zero-sized field padding, size, align, field package identity, and GC HasPointers).
-func (p *Package) AddStructType(name string, hostLayout bool, fields []FieldDesc) TypeID {
+func (p *Package) buildHostStructRecord(id TypeID, name string, size, align int64, fields []FieldDesc) typeRecord {
+	if size < 0 {
+		panic("goir: AddHostStructType size must be non-negative")
+	}
+	if align < 1 || align&(align-1) != 0 {
+		panic("goir: AddHostStructType align must be a positive power of two")
+	}
+	if size%align != 0 {
+		panic("goir: AddHostStructType size must be a multiple of align")
+	}
+	cloned := slices.Clone(fields)
+	var prevEnd int64
+	hasPtrs := false
+	for i := range cloned {
+		f := &cloned[i]
+		p.validateDataTypeID(f.TypeID, false, "AddHostStructType field")
+		if f.Name != "" {
+			f.PkgPath = normalizeIdentPkg(f.Name, f.PkgPath, p.pkgPath)
+		}
+		ft := &p.types[f.TypeID]
+		if f.Offset < 0 {
+			panic("goir: AddHostStructType field offset must be non-negative")
+		}
+		if i > 0 && f.Offset < prevEnd {
+			panic("goir: AddHostStructType field overlaps previous field")
+		}
+		if ft.size > math.MaxInt64-f.Offset || f.Offset+ft.size > size {
+			panic("goir: AddHostStructType field exceeds struct size")
+		}
+		prevEnd = f.Offset + ft.size
+		if ft.hasPtrs {
+			hasPtrs = true
+		}
+	}
+	return typeRecord{
+		id:         id,
+		kind:       TypeStruct,
+		name:       name,
+		size:       size,
+		align:      align,
+		hostLayout: true,
+		hasPtrs:    hasPtrs,
+		fields:     cloned,
+	}
+}
+
+// AddStructType appends an ordinary Go struct type to p (computing Go-ABI
+// field offsets, trailing zero-sized field padding, size, align, field package
+// identity, and GC HasPointers). For structs carrying `structs.HostLayout`,
+// use AddHostStructType to preserve the frontend-computed target C ABI layout.
+func (p *Package) AddStructType(name string, fields []FieldDesc) TypeID {
 	p.requireMutable()
 	id := TypeID(len(p.types))
-	p.types = append(p.types, p.buildStructRecord(id, name, hostLayout, fields))
+	p.types = append(p.types, p.buildStructRecord(id, name, fields))
+	return id
+}
+
+// AddHostStructType appends a `structs.HostLayout` struct type to p consuming
+// the frontend-computed target Size, Align, and per-field FieldDesc.Offset
+// verbatim (after checking power-of-two alignment, size divisibility, and
+// non-overlapping field bounds) rather than recomputing ordinary Go ABI layout.
+func (p *Package) AddHostStructType(name string, size, align int64, fields []FieldDesc) TypeID {
+	p.requireMutable()
+	id := TypeID(len(p.types))
+	p.types = append(p.types, p.buildHostStructRecord(id, name, size, align, fields))
 	return id
 }
 
@@ -2302,10 +2452,17 @@ func (p *Package) CompleteFuncType(id TypeID, params, results []TypeID, cc direc
 	p.types[id] = p.buildFuncRecord(id, name, params, results, cc, variadic)
 }
 
-// CompleteStructType completes a forward-declared named struct type.
-func (p *Package) CompleteStructType(id TypeID, hostLayout bool, fields []FieldDesc) {
+// CompleteStructType completes a forward-declared ordinary named struct type.
+func (p *Package) CompleteStructType(id TypeID, fields []FieldDesc) {
 	name := p.requireIncompleteNamed(id)
-	p.types[id] = p.buildStructRecord(id, name, hostLayout, fields)
+	p.types[id] = p.buildStructRecord(id, name, fields)
+}
+
+// CompleteHostStructType completes a forward-declared named `structs.HostLayout`
+// struct type using the frontend-computed target Size, Align, and FieldDesc.Offset values.
+func (p *Package) CompleteHostStructType(id TypeID, size, align int64, fields []FieldDesc) {
+	name := p.requireIncompleteNamed(id)
+	p.types[id] = p.buildHostStructRecord(id, name, size, align, fields)
 }
 
 // CompleteInterfaceType completes a forward-declared named interface type.
@@ -2589,37 +2746,24 @@ func (p *Package) VerifyCalls() error {
 						fn.Sym(), vd.id, calleeSym, i, argVal.Type().Kind(), argVal.Type().Size(), sig.Param(i).Kind(), sig.Param(i).Size())
 				}
 			}
-			switch sig.NumResults() {
-			case 0:
+			nResults := sig.NumResults()
+			if nResults == 0 {
 				if !val.IsMemToken() {
 					return fmt.Errorf("goir: void call in %s (v%d) to %s has kind=%v, want TypeMem",
 						fn.Sym(), vd.id, calleeSym, val.Type().Kind())
 				}
-			case 1:
+			} else {
 				resTuple := val.Type()
-				if resTuple.Kind() != TypeTuple || resTuple.NumTupleElems() != 2 || !resTuple.TupleElem(1).IsMem() {
-					return fmt.Errorf("goir: call in %s (v%d) to %s has kind=%v, want TypeTuple(result, TypeMem)",
-						fn.Sym(), vd.id, calleeSym, resTuple.Kind())
+				if !resTuple.IsTuple() || resTuple.NumTupleElems() != nResults+1 || !resTuple.TupleElem(nResults).IsMem() {
+					return fmt.Errorf("goir: call in %s (v%d) to %s has kind=%v elems=%d, want TypeTuple(%d results + TypeMem)",
+						fn.Sym(), vd.id, calleeSym, resTuple.Kind(), resTuple.NumTupleElems(), nResults)
 				}
-				if !typesMatch(resTuple.TupleElem(0), sig.Result(0)) {
-					return fmt.Errorf("goir: call in %s (v%d) to %s has result kind=%v size=%d, want kind=%v size=%d",
-						fn.Sym(), vd.id, calleeSym, resTuple.TupleElem(0).Kind(), resTuple.TupleElem(0).Size(), sig.Result(0).Kind(), sig.Result(0).Size())
-				}
-			default:
-				resTuple := val.Type()
-				if resTuple.Kind() != TypeTuple || resTuple.NumTupleElems() != 2 || !resTuple.TupleElem(1).IsMem() {
-					return fmt.Errorf("goir: call in %s (v%d) to multi-result %s has kind=%v, want TypeTuple(tuple, TypeMem)",
-						fn.Sym(), vd.id, calleeSym, resTuple.Kind())
-				}
-				resT := resTuple.TupleElem(0)
-				if resT.Kind() != TypeStruct || resT.NumFields() != sig.NumResults() {
-					return fmt.Errorf("goir: call in %s (v%d) to multi-result %s has result kind=%v fields=%d, want tuple of %d",
-						fn.Sym(), vd.id, calleeSym, resT.Kind(), resT.NumFields(), sig.NumResults())
-				}
-				for i := range sig.NumResults() {
-					if !typesMatch(resT.FieldType(i), sig.Result(i)) {
-						return fmt.Errorf("goir: call in %s (v%d) to %s result field %d mismatch",
-							fn.Sym(), vd.id, calleeSym, i)
+				for i := range nResults {
+					if !typesMatch(resTuple.TupleElem(i), sig.Result(i)) {
+						return fmt.Errorf("goir: call in %s (v%d) to %s result %d kind=%v name=%q, want kind=%v name=%q",
+							fn.Sym(), vd.id, calleeSym, i,
+							resTuple.TupleElem(i).Kind(), resTuple.TupleElem(i).Name(),
+							sig.Result(i).Kind(), sig.Result(i).Name())
 					}
 				}
 			}
@@ -2687,6 +2831,9 @@ func verifyFuncGoIR(fn Func) error {
 			val := Value{rec: vd, fn: rec}
 			switch vd.op {
 			case OpInitMem:
+				if bi != 0 {
+					return fmt.Errorf("goir: %s v%d OpInitMem must reside in entry block 0", fn.Sym(), vid)
+				}
 				if !val.IsMemToken() {
 					return fmt.Errorf("goir: %s v%d OpInitMem must have TypeMem", fn.Sym(), vid)
 				}
@@ -2730,7 +2877,228 @@ func verifyFuncGoIR(fn Func) error {
 			}
 		}
 	}
-	return fn.DomTree().VerifySSA(fn)
+	dt := fn.DomTree()
+	if err := dt.VerifySSA(fn); err != nil {
+		return err
+	}
+	return verifyMemChain(fn, dt)
+}
+
+type memStateKind uint8
+
+const (
+	memUnknown  memStateKind = iota // Not yet visited during dataflow
+	memNone                         // No live memory state yet (before OpInitMem / pure function)
+	memKnown                        // Exact single live TypeMem ValueID
+	memConflict                     // Divergent predecessor memory states without a merging memory Phi
+)
+
+type memState struct {
+	kind memStateKind
+	val  ssa.ValueID
+}
+
+func joinMemState(a, b memState) memState {
+	if a.kind == memUnknown {
+		return b
+	}
+	if b.kind == memUnknown {
+		return a
+	}
+	if a.kind == memConflict || b.kind == memConflict {
+		return memState{kind: memConflict}
+	}
+	if a.kind == b.kind && a.val == b.val {
+		return a
+	}
+	return memState{kind: memConflict}
+}
+
+func isTupleWithTrailingMem(t Type) bool {
+	return t.IsTuple() && t.NumTupleElems() >= 2 && t.TupleElem(t.NumTupleElems()-1).IsMem()
+}
+
+// verifyMemChain verifies single-live-memory-state linearity along every
+// reachable CFG path (matching Go cmd/compile/internal/ssa's memCheck):
+//   - At most one OpInitMem (in entry block 0) and at most one TypeMem OpPhi
+//     per basic block.
+//   - Every memory-consuming instruction (OpCall, OpLoad, OpStore, etc.) MUST
+//     consume the exact currently live memory state along that path (never a
+//     stale pre-call token).
+//   - Every reachable predecessor edge entering a TypeMem OpPhi MUST carry
+//     that predecessor block's exact final outgoing memory state.
+//   - Mutually exclusive branches may independently start from the same
+//     dominating memory token and merge their resulting tokens via a TypeMem OpPhi.
+func verifyMemChain(fn Func, dt *ssa.DomTree) error {
+	rec := fn.rec
+	nBlocks := len(rec.blocks)
+	rpo := dt.RPO()
+	reachable := make([]bool, nBlocks)
+	for _, b := range rpo {
+		reachable[b] = true
+	}
+
+	blockMemPhi := make([]ssa.ValueID, nBlocks)
+	localLastMem := make([]ssa.ValueID, nBlocks)
+	seenInitMem := false
+
+	// Pass 1: Check structural OpInitMem / memory-OpPhi uniqueness and locate each
+	// reachable block's final locally-defined TypeMem value.
+	for _, b := range rpo {
+		bd := &rec.blocks[b]
+		for _, vid := range bd.values {
+			vd := &rec.values[vid]
+			val := Value{rec: vd, fn: rec}
+			switch vd.op {
+			case OpInitMem:
+				if b != 0 {
+					return fmt.Errorf("goir: %s v%d OpInitMem must reside in entry block 0", fn.Sym(), vid)
+				}
+				if seenInitMem {
+					return fmt.Errorf("goir: %s duplicate OpInitMem v%d", fn.Sym(), vid)
+				}
+				seenInitMem = true
+				localLastMem[b] = vid
+			case OpPhi:
+				if val.IsMemToken() {
+					if blockMemPhi[b] != ssa.NoValue {
+						return fmt.Errorf("goir: %s b%d has multiple memory OpPhi nodes (v%d and v%d)", fn.Sym(), b, blockMemPhi[b], vid)
+					}
+					blockMemPhi[b] = vid
+					localLastMem[b] = vid
+				}
+			default:
+				if val.IsMemToken() {
+					localLastMem[b] = vid
+				}
+			}
+		}
+	}
+
+	// Pass 2: Forward dataflow fixed point for block-entry and block-exit memory states.
+	inMem := make([]memState, nBlocks)
+	outMem := make([]memState, nBlocks)
+	inMem[0] = memState{kind: memNone}
+	if localLastMem[0] != ssa.NoValue {
+		outMem[0] = memState{kind: memKnown, val: localLastMem[0]}
+	} else {
+		outMem[0] = memState{kind: memNone}
+	}
+	for _, b := range rpo[1:] {
+		if blockMemPhi[b] != ssa.NoValue {
+			inMem[b] = memState{kind: memKnown, val: blockMemPhi[b]}
+			outMem[b] = memState{kind: memKnown, val: localLastMem[b]}
+		}
+	}
+
+	changed := true
+	for changed {
+		changed = false
+		for _, b := range rpo[1:] {
+			if blockMemPhi[b] != ssa.NoValue {
+				continue
+			}
+			bd := &rec.blocks[b]
+			joined := memState{kind: memUnknown}
+			for _, p := range bd.preds {
+				if !reachable[p] {
+					continue
+				}
+				joined = joinMemState(joined, outMem[p])
+			}
+			if joined != inMem[b] {
+				inMem[b] = joined
+				changed = true
+			}
+			nextOut := joined
+			if localLastMem[b] != ssa.NoValue {
+				nextOut = memState{kind: memKnown, val: localLastMem[b]}
+			}
+			if nextOut != outMem[b] {
+				outMem[b] = nextOut
+				changed = true
+			}
+		}
+	}
+
+	// Pass 3: Verify every memory-Phi incoming edge and every in-block memory transition.
+	for _, b := range rpo {
+		bd := &rec.blocks[b]
+		if phiID := blockMemPhi[b]; phiID != ssa.NoValue {
+			phiVal := fn.Value(phiID)
+			for k, p := range bd.preds {
+				if !reachable[p] {
+					continue
+				}
+				arg := phiVal.ArgID(k)
+				if outMem[p].kind != memKnown || outMem[p].val != arg {
+					return fmt.Errorf("goir: %s b%d memory OpPhi v%d pred[%d]=b%d uses stale/wrong mem v%d, want predecessor final mem v%d",
+						fn.Sym(), b, phiID, k, p, arg, outMem[p].val)
+				}
+			}
+		}
+
+		cur := inMem[b]
+		pendingTupleCall := ssa.NoValue
+		for _, vid := range bd.values {
+			vd := &rec.values[vid]
+			val := Value{rec: vd, fn: rec}
+
+			if vd.op == OpInitMem {
+				if cur.kind != memNone || pendingTupleCall != ssa.NoValue {
+					return fmt.Errorf("goir: %s b%d OpInitMem v%d must precede all memory operations", fn.Sym(), b, vid)
+				}
+				cur = memState{kind: memKnown, val: vid}
+				continue
+			}
+			if vd.op == OpPhi {
+				continue
+			}
+
+			// Tuple-result memory projection resolves the pending memory-updating call.
+			if vd.op == OpExtractTuple && val.IsMemToken() {
+				srcID := val.ArgID(0)
+				srcT := fn.Value(srcID).Type()
+				if pendingTupleCall == ssa.NoValue || srcID != pendingTupleCall || vd.auxInt != int64(srcT.NumTupleElems()-1) {
+					return fmt.Errorf("goir: %s b%d OpExtractTuple v%d extracts stale or duplicate TypeMem from v%d", fn.Sym(), b, vid, srcID)
+				}
+				cur = memState{kind: memKnown, val: vid}
+				pendingTupleCall = ssa.NoValue
+				continue
+			}
+
+			// Any instruction consuming memory must consume the exact live memory token.
+			if vd.mem != ssa.NoValue {
+				if pendingTupleCall != ssa.NoValue {
+					return fmt.Errorf("goir: %s b%d v%d consumes memory v%d before extracting TypeMem from pending call v%d",
+						fn.Sym(), b, vid, vd.mem, pendingTupleCall)
+				}
+				if cur.kind != memKnown || cur.val != vd.mem {
+					return fmt.Errorf("goir: %s b%d v%d consumes stale memory v%d (live memory is v%d)",
+						fn.Sym(), b, vid, vd.mem, cur.val)
+				}
+			}
+
+			// Advance live memory state on memory-updating instructions.
+			if isTupleWithTrailingMem(val.Type()) {
+				if vd.mem == ssa.NoValue {
+					return fmt.Errorf("goir: %s b%d tuple-mem op v%d missing incoming TypeMem", fn.Sym(), b, vid)
+				}
+				pendingTupleCall = vid
+				cur = memState{kind: memConflict}
+			} else if val.IsMemToken() {
+				if vd.mem == ssa.NoValue {
+					return fmt.Errorf("goir: %s b%d memory-producing op v%d missing incoming TypeMem", fn.Sym(), b, vid)
+				}
+				cur = memState{kind: memKnown, val: vid}
+			}
+		}
+
+		if pendingTupleCall != ssa.NoValue {
+			return fmt.Errorf("goir: %s b%d dropped post-call TypeMem projection of v%d", fn.Sym(), b, pendingTupleCall)
+		}
+	}
+	return nil
 }
 
 // Verify performs complete read-only publication validation across p:
