@@ -182,7 +182,7 @@ xgo-dev/llgo (dev)
 
 To keep the codebase lean and maintainable, the following legacy or experimental items are **explicitly excluded**:
 - **Legacy directives**: `//llgo:export`, `//llgo:skip`, `//llgo:skipall`, `//llgo:env`, `//llgo:type C` / `stdcall`, `LLGoFiles`, `LLGoPackage`.
-- **Deferred language surfaces** (reserved enum slots with clear diagnostics): C++ bindings, Python bindings, generic `llvm.*` intrinsics, `//llgointernal:tls`, `//llgointernal:gls`.
+- **Deferred language surfaces** (reserved enum slots with clear diagnostics): C++ bindings, Python bindings, generic `llvm.*` intrinsics, and runtime/stdlib-patch-only `//llgointernal:tls`, `//llgointernal:gls`.
 - **No Go 1.20–1.23 compatibility layer**: Built directly with modern Go targeting Go 1.24+ GOROOT (~650 LOC legacy map/abi/timer boilerplate removed).
 - **No forked `syntax`/`types2` compiler frontend**: Uses stdlib `go/ast` + `go/parser` + `go/types` directly (eliminating ~30.8k LOC of forked frontend maintenance).
 - **No Kova or Pure-Go Tier-0 machine-code backends**: Focuses on LLVM while keeping `lir` 100% backend-agnostic.

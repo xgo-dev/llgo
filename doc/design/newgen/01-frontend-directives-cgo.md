@@ -60,20 +60,48 @@ const (
 func (c CallConv) IsNative() bool { return c == CallConvCdecl || c == CallConvStdcall }
 func (c CallConv) String() string
 
+// Prefix distinguishes directive and builtin namespaces.
+// `llgo` and `llgointernal` share identical syntax and lowering mechanics, but
+// own disjoint instruction sets and enforce different package-scope boundaries.
+type Prefix uint8
+
+const (
+	PrefixGo           Prefix = iota // //go:*   or standard Go linkname targets
+	PrefixLLGo                       // //llgo:* or llgo.*   (public: allowed in all packages)
+	PrefixLLGoInternal               // //llgointernal:* or llgointernal.* (restricted: runtime & stdlib patch ONLY)
+)
+
+// PackageScope identifies the privilege boundary of the package being parsed/checked.
+type PackageScope uint8
+
+const (
+	ScopeUser     PackageScope = iota // Ordinary user or third-party module package
+	ScopeStdPatch                     // Standard-library overlay / patch package
+	ScopeRuntime                      // LLGo runtime implementation package
+)
+
+func (s PackageScope) AllowsInternal() bool { return s == ScopeStdPatch || s == ScopeRuntime }
+
 // Kind identifies every recognized, deprecated, or deferred directive.
+// Each directive belongs exclusively to one prefix (normally never both llgo and llgointernal).
 type Kind uint16
 
 const (
 	KindInvalid Kind = iota
 
-	// #3337 LLGo calling-convention & linking directives
+	// #3337 public //llgo:* directives (allowed in ScopeUser, ScopeStdPatch, ScopeRuntime)
 	KindLLGoCdecl       // //llgo:cdecl   (standalone `type T func(...)` only)
 	KindLLGoStdcall     // //llgo:stdcall (standalone `type T func(...)` only)
 	KindLLGoLink        // //llgo:link local target (pull-only, placeholder body required)
 	KindLLGoNonBlocking // //llgo:nonblocking
 
+	// #3337 internal //llgointernal:* directives (restricted to ScopeRuntime & ScopeStdPatch ONLY)
+	// Reserved/deferred until enabled: //llgointernal:tls, //llgointernal:gls
+	KindLLGoInternalTLS // //llgointernal:tls (deferred; runtime/stdlib-patch only)
+	KindLLGoInternalGLS // //llgointernal:gls (deferred; runtime/stdlib-patch only)
+
 	// Standard Go directives honored by LLGo
-	KindGoLinkname        // //go:linkname local [target] (extended with C./stdcall./llgo.*)
+	KindGoLinkname        // //go:linkname local [target] (extended with C./stdcall./llgo.*/llgointernal.*)
 	KindGoExport          // //export <name>
 	KindGoWasmExport      // //go:wasmexport <name>
 	KindGoWasmImport      // //go:wasmimport <module> <name>
@@ -90,48 +118,79 @@ const (
 	KindDeprecated // //llgo:export, //llgo:skip, //llgo:skipall, //llgo:env, //llgo:type, LLGoPackage, LLGoFiles
 
 	// Explicitly reserved deferred namespaces (emit "not yet enabled" diag)
-	KindDeferred // py.*, llvm.*, //llgointernal:tls, //llgointernal:gls
+	KindDeferred // py.*, llvm.*
 )
 
 type LinkOrigin uint8
 
 const (
-	LinkOriginGo      LinkOrigin = iota // Unprefixed or pkg.sym (standard gc semantics + #2879 var merge)
-	LinkOriginC                         // C.<sym>
-	LinkOriginStdcall                   // stdcall.<sym>
-	LinkOriginBuiltin                   // llgo.<op> or llgointernal.<op>
+	LinkOriginGo           LinkOrigin = iota // Unprefixed or pkg.sym (standard gc semantics + #2879 var merge)
+	LinkOriginC                              // C.<sym>
+	LinkOriginStdcall                        // stdcall.<sym>
+	LinkOriginLLGo                           // llgo.<op>         (public user builtins)
+	LinkOriginLLGoInternal                   // llgointernal.<op> (runtime & stdlib-patch ONLY)
 )
 
+// BuiltinOp identifies the minimal compiler-recognized builtin instructions.
+// Public `llgo.*` and internal `llgointernal.*` instruction sets are strictly disjoint.
 type BuiltinOp uint16
 
 const (
-	BuiltinNone              BuiltinOp = iota
-	BuiltinAsm                         // llgo.asm
-	BuiltinSyscall                     // llgo.syscall
-	BuiltinFuncAddr                    // llgointernal.funcAddr
-	BuiltinFuncPCABI0                  // llgointernal.funcPCABI0
-	BuiltinInternalKeepAlive           // Compiler-internal for //go:uintptrescapes (not user-linkable)
+	BuiltinNone BuiltinOp = iota
+
+	// Public llgo.* builtins (allowed in all packages)
+	BuiltinAsm     // llgo.asm
+	BuiltinSyscall // llgo.syscall
+
+	// Internal llgointernal.* builtins (allowed ONLY in ScopeRuntime & ScopeStdPatch)
+	BuiltinFuncAddr   // llgointernal.funcAddr
+	BuiltinFuncPCABI0 // llgointernal.funcPCABI0
+
+	// Compiler-synthesized internal op (not linkable from source)
+	BuiltinInternalKeepAlive // Emitted for //go:uintptrescapes
 )
+
+func (op BuiltinOp) Prefix() Prefix {
+	switch op {
+	case BuiltinAsm, BuiltinSyscall:
+		return PrefixLLGo
+	case BuiltinFuncAddr, BuiltinFuncPCABI0:
+		return PrefixLLGoInternal
+	default:
+		return PrefixGo
+	}
+}
+func (op BuiltinOp) IsInternalOnly() bool { return op.Prefix() == PrefixLLGoInternal }
 
 // Directive is one parsed directive bound to a concrete Go AST node.
 type Directive struct {
 	Kind       Kind
+	prefix     Prefix
 	Pos        token.Pos
 	Raw        string
 	Target     ast.Node   // *ast.FuncDecl | *ast.TypeSpec | *ast.ValueSpec | *ast.ImportSpec
 	LocalName  string     // Local identifier (including (*T).M / T.M for //llgo:link)
 	LinkOrigin LinkOrigin // Valid for KindGoLinkname / KindLLGoLink
 	LinkTarget string     // External symbol or pkg.sym target
-	Builtin    BuiltinOp  // Non-zero when LinkOrigin == LinkOriginBuiltin
+	Builtin    BuiltinOp  // Non-zero when LinkOrigin is LinkOriginLLGo or LinkOriginLLGoInternal
 	WasmModule string     // Valid for KindGoWasmImport
 	WasmName   string     // Valid for KindGoWasmImport / KindGoWasmExport
 	Patterns   []string   // Valid for KindGoEmbed
 }
 
+func (d *Directive) Prefix() Prefix { return d.prefix }
+func (d *Directive) IsInternalOnly() bool {
+	return d.prefix == PrefixLLGoInternal || d.LinkOrigin == LinkOriginLLGoInternal
+}
+func (d *Directive) AllowedIn(scope PackageScope) bool {
+	return !d.IsInternalOnly() || scope.AllowsInternal()
+}
 func (d *Directive) IsLink() bool       { return d.Kind == KindGoLinkname || d.Kind == KindLLGoLink }
 func (d *Directive) IsExport() bool     { return d.Kind == KindGoExport || d.Kind == KindGoWasmExport }
 func (d *Directive) IsDeprecated() bool { return d.Kind == KindDeprecated }
-func (d *Directive) IsDeferred() bool   { return d.Kind == KindDeferred }
+func (d *Directive) IsDeferred() bool {
+	return d.Kind == KindDeferred || d.Kind == KindLLGoInternalTLS || d.Kind == KindLLGoInternalGLS
+}
 
 // LLVMConfigReq records a validated, shell-free llvm-config invocation.
 type LLVMConfigReq struct {
@@ -168,7 +227,10 @@ type FileDirectives struct {
 	diags  []diag.Diagnostic
 }
 
-func ParseFile(fset *token.FileSet, file *ast.File, goos, goarch string) *FileDirectives
+// ParseFile parses and validates all Go, //llgo:*, and //llgointernal:* directives
+// in a stdlib *ast.File, enforcing PackageScope privilege boundaries (rejecting any
+// //llgointernal:* directive or llgointernal.* link target inside ScopeUser).
+func ParseFile(fset *token.FileSet, file *ast.File, goos, goarch string, scope PackageScope) *FileDirectives
 
 func (fd *FileDirectives) All() []Directive
 func (fd *FileDirectives) ForNode(n ast.Node) []Directive
@@ -247,6 +309,9 @@ type LinkSpec struct {
 func (s LinkSpec) IsForeign() bool {
 	return s.Origin == directive.LinkOriginC || s.Origin == directive.LinkOriginStdcall
 }
+func (s LinkSpec) IsInternalOnly() bool {
+	return s.Origin == directive.LinkOriginLLGoInternal
+}
 func (s LinkSpec) IsAllowlistedNonBlocking() bool {
 	return s.Origin == directive.LinkOriginC && directive.IsAllowlistedNonBlockingC(s.TargetSym)
 }
@@ -297,8 +362,9 @@ func (o *Object) IsNoCallback() bool       { return o.noCallback }
 // Config configures stdlib go/types + LLGo semantic validation.
 type Config struct {
 	Target    *target.Spec
-	GoVersion string           // Per-module go directive (minimum "go1.24")
-	Importer  gotypes.Importer // Backed by L1 ExportData cache in compiler builds
+	GoVersion string                 // Per-module go directive (minimum "go1.24")
+	Scope     directive.PackageScope // ScopeUser | ScopeStdPatch | ScopeRuntime
+	Importer  gotypes.Importer       // Backed by L1 ExportData cache in compiler builds
 }
 
 // Package is the FROZEN, READ-ONLY checked package snapshot produced by types.Check.
@@ -387,14 +453,16 @@ type GraphNode struct {
 	AsmGlobalDefs   []string // Plan 9 GLOBL symbols discovered in AsmFiles
 	DarwinFramework []string // Auto-extracted from //go:cgo_import_dynamic
 	Imports         []string // Direct dependency GraphNode IDs
+	scope           directive.PackageScope
 	hasImportC      bool
 	isTestPkg       bool
 }
 
-func (n *GraphNode) HasImportC() bool       { return n.hasImportC }
-func (n *GraphNode) IsTest() bool           { return n.isTestPkg }
-func (n *GraphNode) HasNativeSources() bool { return len(n.NativeFiles) > 0 }
-func (n *GraphNode) HasPlan9Asm() bool      { return len(n.AsmFiles) > 0 }
+func (n *GraphNode) Scope() directive.PackageScope { return n.scope }
+func (n *GraphNode) HasImportC() bool              { return n.hasImportC }
+func (n *GraphNode) IsTest() bool                  { return n.isTestPkg }
+func (n *GraphNode) HasNativeSources() bool        { return len(n.NativeFiles) > 0 }
+func (n *GraphNode) HasPlan9Asm() bool             { return len(n.AsmFiles) > 0 }
 
 // Graph is the complete dependency DAG produced in 5-20 ms with zero `go` subprocesses.
 type Graph struct {
@@ -425,7 +493,20 @@ func (c *Config) Load(patterns ...string) ([]*Package, error)
 
 ---
 
-## 4. Workspace, Overlay & Native Source Discovery Rules
+## 4. `llgo` vs. `llgointernal` Prefix & Scope Contract
+
+`llgointernal` shares the **exact same directive and linkname mechanism** as `llgo` (`//llgointernal:<directive>` parallels `//llgo:<directive>`, and `llgointernal.<op>` parallels `llgo.<op>`), but enforces two strict separation rules:
+
+1. **Disjoint Instruction Sets**: Directives and builtin operations belong exclusively to **either** the `llgo` prefix **or** the `llgointernal` prefix — never both.
+   - **`llgo` (Public)**: `//llgo:cdecl`, `//llgo:stdcall`, `//llgo:link`, `//llgo:nonblocking`, and `llgo.asm` / `llgo.syscall`.
+   - **`llgointernal` (Internal)**: `llgointernal.funcAddr`, `llgointernal.funcPCABI0`, and reserved/deferred `//llgointernal:tls`, `//llgointernal:gls` (plus any future low-level runtime/stdlib-only primitives).
+2. **Strict Package-Scope Enforcement**:
+   - `llgo` is permitted in any package (`ScopeUser`, `ScopeStdPatch`, `ScopeRuntime`).
+   - `llgointernal` is permitted **ONLY** in **LLGo runtime implementation packages (`ScopeRuntime`) and standard-library overlay/patch packages (`ScopeStdPatch`)**. Any `//llgointernal:*` directive or `llgointernal.*` link target in user or third-party code (`ScopeUser`) is rejected in Stage 1 (`d.AllowedIn(scope) == false`) with a compile-time diagnostic.
+
+---
+
+## 5. Workspace, Overlay & Native Source Discovery Rules
 
 - Supports `go.mod` (`go`, `toolchain`, `require`, `replace`, `exclude`), `go.work` (`use`, `replace`), `vendor/modules.txt`, `-mod=readonly|vendor|mod`, `-modfile`, and `$GOMODCACHE` case-escaped paths (`!a`) using `golang.org/x/mod/modfile`, `golang.org/x/mod/module`, and `go/build/constraint`.
 - Virtual overlays (`map[string][]byte` + `-overlay <json>`) power `internal/runtime/overlay` (`runtime`, `plugin`, `runtime/cgo`), `#cgo llgo` preprocessing, and programmatic callers (`build.Config.Overlay`).
@@ -438,7 +519,7 @@ func (c *Config) Load(patterns ...string) ([]*Package, error)
 
 ---
 
-## 5. `#cgo llgo` Directive Design (Verified Compatible with Stock Go 1.27.4)
+## 6. `#cgo llgo` Directive Design (Verified Compatible with Stock Go 1.27.4)
 
 Because `go/build`'s `saveCgo()` cuts on `:` **before** evaluating build tags and skips unmatched lines immediately, both forms below are **100% accepted by `go build`, `go vet`, and `go list`** when placed inside an `import "C"` preamble:
 
@@ -462,9 +543,9 @@ Because `go/build`'s `saveCgo()` cuts on `:` **before** evaluating build tags an
 
 ---
 
-## 6. Semantic Validation Rules (`types/`) & Zero-Overhead Direct CGo (`internal/cgo`)
+## 7. Semantic Validation Rules (`types/`) & Zero-Overhead Direct CGo (`internal/cgo`)
 
-### 6.1 Type Checker Validation Rules (`types.Check`)
+### 7.1 Type Checker Validation Rules (`types.Config.Check`)
 1. **Native Function Pointer Types (`cdecl` / `stdcall`)**: Enforces calling-convention agreement across assignments, conversions, parameters, returns, and cross-package imports; rejects capturing Go closures, non-Windows `stdcall`, and variadic `stdcall`.
 2. **`structs.HostLayout`**: Recognized by canonical package path + type identity (including aliases, anonymous structs, and concrete generic instantiations); exposed cleanly as `t.HasHostLayout()` and `t.Layout()` without narrowing addressable Go field storage widths.
 3. **`//go:linkname` & `//llgo:link` (`#2879`)**:
@@ -473,7 +554,7 @@ Because `go/build`'s `saveCgo()` cuts on `:` **before** evaluating build tags an
    - `//llgo:link` method receiver compatibility with target parameter 0; `__llgo_va_list ...any` allowed only as final parameter on `C.*` declarations.
 4. **Binary L1 `ExportData` Cache**: Serializes `go/types` export data + LLGo extension metadata so downstream packages never re-parse or re-typecheck upstream sources.
 
-### 6.2 Zero-Overhead Direct CGo (`internal/cgo`)
+### 7.2 Zero-Overhead Direct CGo (`internal/cgo`)
 For packages that actually reference `C.<ident>` or `//export`:
 1. **Classic & Go 1.28 `-binding` Dual Mode**: Invokes matched GOROOT `pkg/tool/<os>_<arch>/cgo` on the preprocessed `#cgo llgo` overlay (no `go` driver binary required), supporting classic `_cgo_gotypes.go + *.cgo2.c` and Go 1.28 `cgo -binding` (`_cgo_gotypes.go + _cgo_trampolines.s`, with graceful fallback).
 2. **Direct C-ABI Wrapper Synthesis**: Emits direct C-ABI entry points (`_llgo_<cgoSym>(p0, p1, ...)`), completely eliminating `_cgo_frame` struct packing and `_cgo_runtime_cgocall`.

@@ -16,6 +16,8 @@ LLGo NewGen overlays **strictly three standard-library packages** — zero sourc
 
 All remaining stdlib packages (`net/http`, `os`, `syscall`, `sync`, `reflect`, `encoding/json`, `crypto/*`, `time`, `testing/synctest`, `simd/archsimd`, `unique`, `weak`) compile **unmodified directly from GOROOT**.
 
+Only `internal/runtime/*` and stdlib overlay/patch packages (`ScopeRuntime` / `ScopeStdPatch`) are permitted to use `//llgointernal:*` directives and `llgointernal.*` builtins (see Proposal `01`, Section 4); ordinary user packages (`ScopeUser`) are strictly restricted to the disjoint public `//llgo:*` / `llgo.*` surface.
+
 ### 1.2 Go 1.24+ Version-Tag Strategy & Automated Contract Audit
 - Floor is **Go 1.24+**, eliminating legacy pre-SwissMap `hmap`/`bmap`, pre-1.23 `abi.ITab`/`HostLayout`/`timer`, and `runtime/internal/atomic` compatibility layers (~650 LOC removed).
 - Minor differences across Go 1.24, 1.25, 1.26, and 1.27+ (~40–100 LOC total of 1-line linkname forwarders) live in standard version-tagged Go files (`//go:build !go1.25`, `//go:build go1.25`, `//go:build !go1.26`, `//go:build go1.27`) — eliminating hardcoded driver file-selection tables.
