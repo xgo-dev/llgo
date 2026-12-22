@@ -767,6 +767,25 @@ static void s31_prom_cb(void *buf, wifi_promiscuous_pkt_type_t type) {
  * restore the slot around the tap window. */
 static uint32_t s_prom_saved_cb;
 
+/* Board restart: the rx-config activation is a per-boot lottery
+ * (~50%); a deaf boot reboots itself and draws again. */
+int32_t llgo_wifi_reboot(void) {
+    esp_restart();
+    return 0;
+}
+
+/* Kick the ROM's rx config into the proper BSS mode: our bare bring-up
+ * leaves the rx path half-configured (every frame sniffer-routes to
+ * sig13 and dies). The esp_wifi_set_promiscuous(false) restore path
+ * applies the full station config; the ON leg is required so there is
+ * something to restore. No callback is registered - the prom-cb state
+ * stays clean. */
+int32_t llgo_wifi_prom_cycle(void) {
+    esp_wifi_set_promiscuous(true);
+    esp_wifi_set_promiscuous(false);
+    return 0;
+}
+
 int32_t llgo_wifi_prom_probe(int32_t en) {
     /* pTxRx is a pointer variable: the cb slot lives at its VALUE + 1028
      * (ppRegisterPromisRxCallback loads the value, then stores +1028) */
@@ -950,6 +969,15 @@ int32_t llgo_wifi_indicate_gates(void) {
                (unsigned)*(volatile uint32_t *)(uintptr_t)(tbl + 372u),
                (unsigned)*(volatile uint32_t *)(uintptr_t)(tbl + 376u),
                (unsigned)*(volatile uint32_t *)(uintptr_t)(tbl + 380u));
+    /* ppRxPkt's main processor = tbl[102] (byte 408); the tail region */
+    ets_printf("[tbl] 100=%08x 101=%08x 102=%08x 103=%08x 104=%08x 105=%08x 106=%08x\n",
+               (unsigned)*(volatile uint32_t *)(uintptr_t)(tbl + 400u),
+               (unsigned)*(volatile uint32_t *)(uintptr_t)(tbl + 404u),
+               (unsigned)*(volatile uint32_t *)(uintptr_t)(tbl + 408u),
+               (unsigned)*(volatile uint32_t *)(uintptr_t)(tbl + 412u),
+               (unsigned)*(volatile uint32_t *)(uintptr_t)(tbl + 416u),
+               (unsigned)*(volatile uint32_t *)(uintptr_t)(tbl + 420u),
+               (unsigned)*(volatile uint32_t *)(uintptr_t)(tbl + 424u));
     uint32_t f111 = *(volatile uint32_t *)(uintptr_t)(tbl + 444u);
     int32_t (*fn116)(uint32_t) = (int32_t (*)(uint32_t))(uintptr_t)f116;
     uint32_t len = (uint32_t)fn116(arg);

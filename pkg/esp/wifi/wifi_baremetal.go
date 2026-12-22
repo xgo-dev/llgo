@@ -140,6 +140,19 @@ func rxpathCounts2() int32
 // RxPathCounts2 packs {all, tbl207, indicate} call counters.
 func RxPathCounts2() int32 { return rxpathCounts2() }
 
+//go:linkname promCycle C.llgo_wifi_prom_cycle
+func promCycle() int32
+
+// PromCycle toggles promiscuous ON/OFF without registering any
+// callback; the OFF leg restores the station rx config.
+func PromCycle() { promCycle() }
+
+//go:linkname wifiReboot C.llgo_wifi_reboot
+func wifiReboot() int32
+
+// Reboot restarts the MCU (the rx activation is a per-boot lottery).
+func Reboot() { wifiReboot() }
+
 //go:linkname timerFunc C.llgo_wifi_timer_func
 func timerFunc() int32
 
