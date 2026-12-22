@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"io"
 	"strings"
 )
 
@@ -131,8 +132,10 @@ func (s *Spec) IsLinux() bool     { return s.info.Caps.Has(CapLinux) }
 func (s *Spec) UsesDwarfEH() bool { return s.info.Caps.Has(CapDwarfEH) }
 
 // JSONTargetSpec mirrors the multi-inheritance target JSON schema (targets/*.json).
-// Pointer fields (*FlexBool, *int64, *uint64) distinguish an explicit zero/false
-// override in a child board file from an omitted field inherited from a parent.
+// Pointer *FlexBool fields distinguish an explicit false override in a child
+// board file from an omitted (inherited) field. Wasm memory fields and
+// DefaultStackSize follow existing LLGo target inheritance semantics where 0
+// means "inherit parent value".
 type JSONTargetSpec struct {
 	Inherits           []string  `json:"inherits,omitempty"`
 	Comment            string    `json:"comment,omitempty"`
@@ -156,9 +159,9 @@ type JSONTargetSpec struct {
 	RelocationModel    string    `json:"relocation-model,omitempty"`
 	WasmProfile        string    `json:"wasm-profile,omitempty"`
 	WasmProvider       string    `json:"wasm-provider,omitempty"`
-	WasmInitialMemory  *uint64   `json:"wasm-initial-memory,omitempty"`
-	WasmMaxMemory      *uint64   `json:"wasm-max-memory,omitempty"`
-	WasmStackSize      *uint64   `json:"wasm-stack-size,omitempty"`
+	WasmInitialMemory  uint64    `json:"wasm-initial-memory,omitempty"`
+	WasmMaxMemory      uint64    `json:"wasm-max-memory,omitempty"`
+	WasmStackSize      uint64    `json:"wasm-stack-size,omitempty"`
 	Emulator           string    `json:"emulator,omitempty"`
 	DebugServer        string    `json:"debug-server,omitempty"`
 	GDB                []string  `json:"gdb,omitempty"`
@@ -170,7 +173,7 @@ type JSONTargetSpec struct {
 	JLinkDevice        string    `json:"jlink-device,omitempty"`
 	BinaryFormat       string    `json:"binary-format,omitempty"`
 	UF2FamilyID        string    `json:"uf2-family-id,omitempty"`
-	DefaultStackSize   *int64    `json:"default-stack-size,omitempty"`
+	DefaultStackSize   int64     `json:"default-stack-size,omitempty"`
 	AutomaticStackSize *FlexBool `json:"automatic-stack-size,omitempty"`
 	FlashMethod        string    `json:"flash-method,omitempty"`
 	FlashCommand       string    `json:"flash-command,omitempty"`
@@ -182,13 +185,21 @@ type JSONTargetSpec struct {
 	RP2040BootPatch    *FlexBool `json:"rp2040-boot-patch,omitempty"`
 }
 
-// DecodeJSON parses a target JSON document strictly (rejecting unknown fields).
+// DecodeJSON parses exactly one target JSON object strictly, rejecting unknown
+// fields, trailing garbage, or concatenated JSON documents.
 func DecodeJSON(data []byte) (*JSONTargetSpec, error) {
 	dec := json.NewDecoder(bytes.NewReader(data))
 	dec.DisallowUnknownFields()
 	var spec JSONTargetSpec
 	if err := dec.Decode(&spec); err != nil {
 		return nil, err
+	}
+	var trailing any
+	if err := dec.Decode(&trailing); err != io.EOF {
+		if err == nil {
+			return nil, fmt.Errorf("target: unexpected trailing JSON value")
+		}
+		return nil, fmt.Errorf("target: trailing data after JSON object: %w", err)
 	}
 	return &spec, nil
 }
@@ -258,14 +269,14 @@ func (j *JSONTargetSpec) ApplyTo(dst *Spec) {
 	if j.WasmProvider != "" {
 		dst.WasmProvider = j.WasmProvider
 	}
-	if j.WasmInitialMemory != nil {
-		dst.WasmInitialMemory = *j.WasmInitialMemory
+	if j.WasmInitialMemory != 0 {
+		dst.WasmInitialMemory = j.WasmInitialMemory
 	}
-	if j.WasmMaxMemory != nil {
-		dst.WasmMaxMemory = *j.WasmMaxMemory
+	if j.WasmMaxMemory != 0 {
+		dst.WasmMaxMemory = j.WasmMaxMemory
 	}
-	if j.WasmStackSize != nil {
-		dst.WasmStackSize = *j.WasmStackSize
+	if j.WasmStackSize != 0 {
+		dst.WasmStackSize = j.WasmStackSize
 	}
 	if j.Emulator != "" {
 		dst.Emulator = j.Emulator
@@ -274,7 +285,7 @@ func (j *JSONTargetSpec) ApplyTo(dst *Spec) {
 		dst.DebugServer = j.DebugServer
 	}
 	if len(j.GDB) > 0 {
-		dst.GDB = append([]string(nil), j.GDB...)
+		dst.GDB = append(dst.GDB, j.GDB...)
 	}
 	if j.OpenOCDInterface != "" {
 		dst.OpenOCDInterface = j.OpenOCDInterface
@@ -300,8 +311,8 @@ func (j *JSONTargetSpec) ApplyTo(dst *Spec) {
 	if j.UF2FamilyID != "" {
 		dst.UF2FamilyID = j.UF2FamilyID
 	}
-	if j.DefaultStackSize != nil {
-		dst.DefaultStackSize = *j.DefaultStackSize
+	if j.DefaultStackSize != 0 {
+		dst.DefaultStackSize = j.DefaultStackSize
 	}
 	if j.AutomaticStackSize != nil {
 		dst.AutomaticStackSize = bool(*j.AutomaticStackSize)
@@ -319,10 +330,10 @@ func (j *JSONTargetSpec) ApplyTo(dst *Spec) {
 		dst.Serial = j.Serial
 	}
 	if len(j.SerialPort) > 0 {
-		dst.SerialPort = append([]string(nil), j.SerialPort...)
+		dst.SerialPort = append(dst.SerialPort, j.SerialPort...)
 	}
 	if len(j.MSDVolumeName) > 0 {
-		dst.MSDVolumeName = append([]string(nil), j.MSDVolumeName...)
+		dst.MSDVolumeName = append(dst.MSDVolumeName, j.MSDVolumeName...)
 	}
 	if j.MSDFirmwareName != "" {
 		dst.MSDFirmwareName = j.MSDFirmwareName

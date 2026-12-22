@@ -33,7 +33,7 @@ To allow standalone host testing (with mock memory pages and synthetic object gr
    - `stackless`: scans active `g.gcFrame` chains on running `M`s + exact heap/`cframe` coroutine `PtrBitmap`s for all parked/active frames (dead pointer slots are zeroed prior to suspend).
    - `stackful` / `pthread`: scans `g.gcFrame` directly for both running and parked goroutines.
 3. **Deadlock-Free Cooperative STW**:
-   - Mutators poll `gcSTWActive` at strip-mined loop back-edges and allocation slow paths; threads currently detached in C/syscalls (`m.inCSince != 0`) are already at a safe point and do not block STW.
+   - Mutators poll `gcSTWActive` at strip-mined loop back-edges and allocation slow paths; threads currently detached in C/syscalls (`m.inCSince != 0`) are already at a safe point and do not block STW. On any exceptional unwind out of an `inCSince != 0` C call, the unwind landingpad clears `inCSince` and reacquires `P` (if detached by `sysmon`) **before** executing any Go `defer`/catch code (Proposal `02`, Section 6.2 & 7).
    - Per-M `inAlloc` atomic guard ensures TLAB/bitmap fast-path updates finish atomically before STW scans spans; `BeforeFork` coordinates with STW to prevent `os/exec` fork deadlocks.
 
 ---

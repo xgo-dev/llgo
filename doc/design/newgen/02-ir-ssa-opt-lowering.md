@@ -57,7 +57,7 @@ Executed package-parallel from frozen `*types.Package` + `*ast.File`/`*gotypes.I
 
 Runs a fast fixed-point over `[]*goir.RawSummary` **without mutating any IR** ([internal/ipa/ipa.go](../../../internal/ipa/ipa.go)):
 - **Reachability**: Dead-code pruning starting from `main.main`, `init`, `//export`, `//go:wasmexport`, `C.`/`stdcall.` exported bodies, and `SeedAllFuncsInReach` runtime hooks.
-- **Exact `MaySuspend` & `MaySafepoint` / `IsPureLeaf` Closures**: Proves minimal suspending set for zero-overhead non-suspending fast paths and pure-leaf functions needing zero GC shadow frames.
+- **Exact `MaySuspend` & `MaySafepoint` / `IsPureLeaf` Closures**: Proves minimal suspending set for zero-overhead non-suspending fast paths and pure-leaf functions needing zero GC shadow frames. Any function containing an unresolved indirect call through a function value (`FuncSummary.HasIndirectCall == true`, e.g., `func run(f func()) { f() }`) conservatively propagates `MaySafepoint = true` and `MaySuspend = true` (disqualifying `IsPureLeaf`).
 - **Closed-World RTA Concrete Types & Modular Factory-Return Map**: Populates `IfaceSlotFacts` (1-target monomorphic and 2-target bimorphic guarded WPD) plus `FactoryMethod` (e.g., `crypto/sha256.New() -> *Digest`).
 - **Interprocedural Escape Summaries**: Fixed-point propagation of `EscapeSummary` (`ParamEscapes`, `ParamAliasesReturn`, `EnvFieldEscapes`, and closed-world interface method escape summaries).
 - **Early Cutoff Digest (`facts.SliceHash(pkgPath)`)**: Hashed into Stage 4–6 cache keys so upstream edits that leave exported `ProgramFacts` unchanged stop downstream rebuild cascades completely.
@@ -95,13 +95,13 @@ Consumes frozen `*goir.Package` + frozen `*ipa.ProgramFacts` (package-parallel) 
 Transforms `Coro goir` into frozen `*lir.CGU` ([internal/lir/lir.go](../../../internal/lir/lir.go)) via strictly ordered, non-overlapping sub-steps:
 
 - **6.1 Go Data, RTTI, GLS & Interop Lowering**: Target- & Go-version-accurate RTTI (Go 1.24–1.27+), **compiler-synthesized per-struct `Eq`/`Hash`** (`rtti_eqhash`), **type-specialized SwissMap fast paths** (`fast32`/`fast64`/`faststr`/`fastptr` + `<=128B` direct access), `slice`/`string`/`iface`/`closure` (`swiftself`), `chan`/`select`, `//llgointernal:gls` per-goroutine slot lowering, `py.*` CPython C-API bridges, uniform `atomic` ops, and `nosuspend` guard sinking.
-- **6.2 C & C++ Interop Lowering**: Physical `cabi` classification (`aapcs64`, `sysv_x64`, `win64`, `abi32`) into `sret`/`byval`/register-split signatures; `//llgointernal:tls` lowering to `lir.Global.TLSModel`; per-site epoch-token `CFence` split for blocking `ForeignCall`s (excluding `IsNoCFenceC`, `IsAllowlistedNonBlockingC`, `#cgo nocallback`); C/C++→Go `$ccb` boundary wrappers.
+- **6.2 C & C++ Interop Lowering**: Physical `cabi` classification (`aapcs64`, `sysv_x64`, `win64`, `abi32`) into `sret`/`byval`/register-split signatures; `//llgointernal:tls` lowering to `lir.Global.TLSModel`; per-site epoch-token `CFence` split for blocking `ForeignCall`s (excluding `IsNoCFenceC`, `IsAllowlistedNonBlockingC`, `#cgo nocallback`); C/C++→Go `$ccb` boundary wrappers. Every `invoke` inside a fast-path `in_c_since = 1` region MUST unwind through a dedicated exit-C landingpad that clears `in_c_since` and reacquires `P` if `sysmon` detached `M` **before** entering Go `defer`/catch code (so cooperative STW never mistakes an unwinding Go thread for a parked C call).
 - **6.3 Defer & Exception Lowering**: Open-Coded Defer bitmasks + acyclic DWARF `invoke`/`landingpad` (or SJLJ / Windows SEH on non-DWARF targets).
 - **6.4 `GCModeCaps`-Driven Precise GC Lowering (Single Pass)**:
   - Consults active `profile.Caps()` (skips shadow roots and/or write barriers for `bdwgc`, `nogc`, `arena`).
   - Inserts hybrid Yuasa+Dijkstra write barriers reusing dominating `tlsPtr` (`wb_ptr_tls` / `tlsPtr + offset` for `gc_mcache`/`cur_m`).
   - Runs one `fn.Liveness(...)` pass on `lir`: collapses interior-pointer / `GEP` / single-base `PHI`/`Select` aliases into one base root slot, skips non-heap & unmutated caller-rooted args (`swiftself` `.env` & `$iface` receivers), honors `KeepAlive`/`uintptrescapes`, and shrink-wraps `gcPush`/`gcPop` off non-safepoint fast paths.
-- **6.5 `cgu.Verify()` Hard Gate**: Asserts zero remaining Go ops, physical layouts complete, valid `FuncSpec`, valid `invoke` unwind edges, SSA dominance (covering both data operands and memory tokens in `goir`), and **balanced GC shadow-stack frames (`gcPush`/`gcPop`) along EVERY function exit path (both normal `ret` and every exceptional `landingpad` → `ret`/`resume` exit)**.
+- **6.5 `cgu.Verify()` Hard Gate**: Asserts zero remaining Go ops, physical layouts complete, valid `FuncSpec`, valid `invoke` unwind edges, SSA dominance (covering both data operands and memory tokens in `goir`), balanced C-exit transitions on unwind edges leaving active `in_c_since` regions, and **balanced GC shadow-stack frames (`gcPush`/`gcPop`) along EVERY function exit path (both normal `ret` and every exceptional `landingpad` → `ret`/`resume` exit)**.
 
 ---
 
@@ -233,7 +233,7 @@ func internal @demo.FindAfterRecv$coro(
     %m = load ptr, (gep %tls, 0)
     store i64 1, (gep %m, 0)                                       ; in_c_since = 1 (lazy detach-M)
     %p1 = invoke cdecl ptr @bsearch(%k, %arr_p, %arr_l, 4:i64, %cmp)
-            to bb_c_fast_exit unwind bb_lpad
+            to bb_c_fast_exit unwind bb_c_fast_unwind
 
   bb_c_fast_exit:
     store i64 0, (gep %m, 0)
@@ -241,9 +241,25 @@ func internal @demo.FindAfterRecv$coro(
     %nd  = icmp eq %det, 0
     br %nd, bb_c_join, bb_exit_slow [likely]
 
+  bb_c_fast_unwind:
+    %ex_fast = landingpad @__llgo_eh_personality catch-all
+    store i64 0, (gep %m, 0)                                       ; exit C before running Go defer/catch
+    %det_u = load i32, (gep %m, 8)
+    %nd_u  = icmp eq %det_u, 0
+    br %nd_u, bb_lpad, bb_c_unwind_reacquire [likely]
+
+  bb_c_unwind_reacquire:                                           ; [cold] sysmon detached M while in C
+    call @runtime.exitsyscall(%tls, %m) [nounwind]                 ; reacquire P before any Go heap access
+    br bb_lpad
+
   bb_c_cold:
+    ; $cfence clears in_c_since and reacquires P internally before rethrowing
     %p2 = invoke go ptr @demo.bsearch.1$cfence(%k, %arr_p, %arr_l, 4:i64, %cmp)
-            to bb_c_join unwind bb_lpad
+            to bb_c_join unwind bb_c_cold_unwind
+
+  bb_c_cold_unwind:
+    %ex_cold = landingpad @__llgo_eh_personality catch-all
+    br bb_lpad
 
   bb_c_join:
     %p = phi ptr [ %p1, bb_c_fast_exit ], [ %p2, bb_c_cold ]
@@ -251,9 +267,11 @@ func internal @demo.FindAfterRecv$coro(
     ; ... open-coded defer + ret ...
 
   bb_lpad:
-    %ex = landingpad @__llgo_eh_personality catch-all
+    %ex = phi ptr [ %ex_fast, bb_c_fast_unwind ],
+                  [ %ex_fast, bb_c_unwind_reacquire ],
+                  [ %ex_cold, bb_c_cold_unwind ]
     call @__llgo_eh_enter_lpad(%eh_slot, %ex) [nounwind]
-    call @demo.FindAfterRecv$defer0(%found)                        ; %gc_slot stays live while defer executes
+    call @demo.FindAfterRecv$defer0(%found)                        ; safe: M has exited C & %gc_slot is live
     call @__llgo_eh_end_catch(%eh_slot)
     call @runtime.gcPop(%tls, %gc_slot) [nounwind]                 ; MUST unwind shadow frame on every exit
     %rv = load i32, %found

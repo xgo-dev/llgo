@@ -3,6 +3,7 @@ package target
 import (
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 )
 
@@ -93,5 +94,110 @@ func TestJSONInheritanceFalseOverrideAndWasmProvider(t *testing.T) {
 	}
 	if overridden.RP2040BootPatch {
 		t.Fatal("expected explicit false rp2040-boot-patch to override inherited true")
+	}
+}
+
+func TestJSONWasmMemoryZeroInheritsParent(t *testing.T) {
+	parent, err := DecodeJSON([]byte(`{
+		"wasm-initial-memory": 16777216,
+		"wasm-max-memory": 134217728,
+		"wasm-stack-size": 65536
+	}`))
+	if err != nil {
+		t.Fatalf("decode parent: %v", err)
+	}
+	childExplicitZero, err := DecodeJSON([]byte(`{
+		"wasm-initial-memory": 0,
+		"wasm-max-memory": 0,
+		"wasm-stack-size": 0
+	}`))
+	if err != nil {
+		t.Fatalf("decode child: %v", err)
+	}
+
+	var merged Spec
+	parent.ApplyTo(&merged)
+	childExplicitZero.ApplyTo(&merged)
+	if merged.WasmInitialMemory != 16777216 {
+		t.Fatalf("WasmInitialMemory = %d, want 16777216", merged.WasmInitialMemory)
+	}
+	if merged.WasmMaxMemory != 134217728 {
+		t.Fatalf("WasmMaxMemory = %d, want 134217728 (128 MiB)", merged.WasmMaxMemory)
+	}
+	if merged.WasmStackSize != 65536 {
+		t.Fatalf("WasmStackSize = %d, want 65536", merged.WasmStackSize)
+	}
+}
+
+func TestJSONInheritanceAppendsDeviceSlicesM5StampC3(t *testing.T) {
+	targetsDir := filepath.Join("..", "targets")
+	var resolve func(name string, dst *Spec) error
+	resolve = func(name string, dst *Spec) error {
+		raw, err := os.ReadFile(filepath.Join(targetsDir, name+".json"))
+		if err != nil {
+			return err
+		}
+		j, err := DecodeJSON(raw)
+		if err != nil {
+			return err
+		}
+		for _, parent := range j.Inherits {
+			if err := resolve(parent, dst); err != nil {
+				return err
+			}
+		}
+		j.ApplyTo(dst)
+		return nil
+	}
+
+	var m5 Spec
+	if err := resolve("m5stamp-c3", &m5); err != nil {
+		t.Fatalf("resolve m5stamp-c3 inheritance chain: %v", err)
+	}
+	if !slices.Contains(m5.SerialPort, "303a:1001") {
+		t.Fatalf("m5stamp-c3 lost parent esp32c3 serial-port 303a:1001: got %v", m5.SerialPort)
+	}
+	if !slices.Contains(m5.SerialPort, "1a86:55d4") {
+		t.Fatalf("m5stamp-c3 missing own serial-port 1a86:55d4: got %v", m5.SerialPort)
+	}
+
+	// Verify GDB and MSDVolumeName also append rather than replace.
+	parent, err := DecodeJSON([]byte(`{
+		"gdb": ["arm-none-eabi-gdb"],
+		"msd-volume-name": ["PARENTBOOT"]
+	}`))
+	if err != nil {
+		t.Fatalf("decode parent: %v", err)
+	}
+	child, err := DecodeJSON([]byte(`{
+		"gdb": ["gdb-multiarch"],
+		"msd-volume-name": ["CHILDBOOT"]
+	}`))
+	if err != nil {
+		t.Fatalf("decode child: %v", err)
+	}
+	var merged Spec
+	parent.ApplyTo(&merged)
+	child.ApplyTo(&merged)
+	if !slices.Equal(merged.GDB, []string{"arm-none-eabi-gdb", "gdb-multiarch"}) {
+		t.Fatalf("GDB = %v, want appended slice", merged.GDB)
+	}
+	if !slices.Equal(merged.MSDVolumeName, []string{"PARENTBOOT", "CHILDBOOT"}) {
+		t.Fatalf("MSDVolumeName = %v, want appended slice", merged.MSDVolumeName)
+	}
+}
+
+func TestDecodeJSONRejectsTrailingData(t *testing.T) {
+	cases := []struct {
+		name string
+		raw  string
+	}{
+		{"trailing garbage", `{"cpu":"generic"} broken`},
+		{"concatenated objects", `{"cpu":"generic"}{"cpu":"cortex-m4"}`},
+	}
+	for _, tc := range cases {
+		if _, err := DecodeJSON([]byte(tc.raw)); err == nil {
+			t.Errorf("%s: expected DecodeJSON to fail, got nil error", tc.name)
+		}
 	}
 }

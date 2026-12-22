@@ -84,3 +84,31 @@ func TestRawSummaryDistinguishesAllocatingFromPureLeaf(t *testing.T) {
 		t.Fatalf("expected 1 BoxedImpl, got %d", len(sum.BoxedImpls))
 	}
 }
+
+func TestRawSummaryIndirectFuncCallNotPureLeaf(t *testing.T) {
+	// Models: func run(f func()) { f() }
+	// Has neither DirectCalls nor IfaceCallSlots, yet invokes an unknown function value.
+	sum := &RawSummary{
+		PkgPath: "demo",
+		Funcs: []FuncSummary{
+			{
+				Sym:             "demo.run",
+				HasIndirectCall: true,
+				LocalSuspend:    false,
+				LocalSafepoint:  false,
+				HasLoop:         false,
+			},
+		},
+	}
+
+	runFn, ok := sum.Func("demo.run")
+	if !ok {
+		t.Fatal("missing demo.run summary")
+	}
+	if !runFn.HasIndirectCall {
+		t.Fatal("expected demo.run to record HasIndirectCall == true")
+	}
+	if runFn.IsLocallyPureLeaf() {
+		t.Fatalf("indirect function-value call must NOT be classified as pure leaf: %+v", runFn)
+	}
+}

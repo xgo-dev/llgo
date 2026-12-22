@@ -390,6 +390,7 @@ type FuncSummary struct {
 	Sym               string
 	DirectCalls       []string    // Direct static call targets
 	IfaceCallSlots    []string    // Canonical interface slot keys invoked dynamically
+	HasIndirectCall   bool        // Invokes an unknown function value or fn ptr (OpCallIndirect); conservatively forces MaySafepoint & MaySuspend
 	LocalSuspend      bool        // Contains direct suspend site (chan/select/park/yield)
 	LocalSafepoint    bool        // Contains direct GC safepoint (heap alloc, blocking C call, safepoint poll)
 	HasLoop           bool        // Contains a CFG cycle (disqualifies acyclic pure-leaf elision unless preempt-free)
@@ -402,7 +403,7 @@ type FuncSummary struct {
 
 func (f FuncSummary) IsLocallyPureLeaf() bool {
 	return !f.LocalSuspend && !f.LocalSafepoint && !f.HasLoop &&
-		len(f.DirectCalls) == 0 && len(f.IfaceCallSlots) == 0
+		!f.HasIndirectCall && len(f.DirectCalls) == 0 && len(f.IfaceCallSlots) == 0
 }
 
 // IfaceImpl records one concrete type boxed into an interface slot within the package

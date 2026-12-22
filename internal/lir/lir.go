@@ -357,7 +357,8 @@ func (c *CGU) Func(sym string) *Func {
 }
 
 // Verify enforces Stage 6.5 invariants: zero unlowered ops, physical layout validity,
-// SSA dominance, valid invoke unwind targets, and balanced GC shadow-stack frames
+// SSA dominance, valid invoke unwind targets, balanced C-exit state on every invoke
+// unwind edge leaving an active in_c_since region, and balanced GC shadow-stack frames
 // along EVERY exit path (normal returns as well as landingpad recover/resume exits).
 func (c *CGU) Verify() error {
 	for _, fn := range c.Funcs {
