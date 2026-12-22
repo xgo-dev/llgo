@@ -1899,7 +1899,44 @@ static const uint32_t s_rxpol_addrs[6] = {
     0x20104004u, 0x2010400cu, 0x20104014u,
     0x201040d8u, 0x201040dcu, 0x201040e0u,
 };
+/* Auth-window sniffer: sample the current rx descriptor (wDevCtrl->4)
+ * and report management frames (subtype 0xb0 auth / 0xc0 deauth /
+ * 0xa0) plus anything addressed to our MAC, with the HW to-us stamp
+ * (desc->3 bit7) - tells whether the auth response reaches the chip
+ * and whether the MAC filter marks it. Rate-limited to 5 Hz. */
+static uint32_t s_tous_last_ms;
+static void tous_sniff(void) {
+    uint32_t now = llgo_osal_log_timestamp();
+    if (now - s_tous_last_ms < 200u) return;
+    s_tous_last_ms = now;
+    uint32_t wc = *(volatile uint32_t *)(uintptr_t)0x2f07ff40u;
+    if (wc < 0x2f000000u || wc >= 0x2f080000u) return;
+    uint32_t desc = *(volatile uint32_t *)(uintptr_t)(wc + 4u);
+    if (desc < 0x2f000000u || desc >= 0x2f080000u) return;
+    uint8_t b3 = *(volatile uint8_t *)(uintptr_t)(desc + 3u);
+    uint32_t pl = *(volatile uint32_t *)(uintptr_t)(desc + 4u);
+    if (pl < 0x2f000000u || pl >= 0x2f080000u) return;
+    uint8_t f0 = *(volatile uint8_t *)(uintptr_t)pl;
+    uint8_t f1 = *(volatile uint8_t *)(uintptr_t)(pl + 1u);
+    uint8_t d0 = *(volatile uint8_t *)(uintptr_t)(pl + 4u);
+    uint8_t d5 = *(volatile uint8_t *)(uintptr_t)(pl + 9u);
+    int is_mgmt = ((f0 & 0x0cu) == 0u);
+    int is_auth_fam = is_mgmt && (f1 & 0xf0u) >= 0xa0u && (f1 & 0xf0u) != 0xf0u;
+    int to_us = (d0 == 0x1cu) && (d5 == 0xfcu);
+    if (!is_auth_fam && !to_us) return;
+    ets_printf("[tous] fc=%02x%02x dst=%02x:%02x:%02x:%02x:%02x:%02x d3=%02x%s\n",
+               (unsigned)f0, (unsigned)f1,
+               (unsigned)d0,
+               (unsigned)*(volatile uint8_t *)(uintptr_t)(pl + 5u),
+               (unsigned)*(volatile uint8_t *)(uintptr_t)(pl + 6u),
+               (unsigned)*(volatile uint8_t *)(uintptr_t)(pl + 7u),
+               (unsigned)*(volatile uint8_t *)(uintptr_t)(pl + 8u),
+               (unsigned)d5,
+               (unsigned)b3, (b3 & 0x80u) ? " TOUS-STAMP" : "");
+}
+
 void rxpol_sample(void) {
+    tous_sniff();
     if (!s_rxpol_armed) return;
     uint32_t cur[6];
     for (int i = 0; i < 6; i++) {
