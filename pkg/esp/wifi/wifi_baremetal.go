@@ -73,6 +73,13 @@ func lockBSSID(bssid *uint8, channel int32) int32
 //go:linkname setMgmtRate C.llgo_wifi_set_mgmt_rate
 func setMgmtRate(rate int32) int32
 
+//go:linkname txdoneCounts C.llgo_wifi_txdone_counts
+func txdoneCounts() int32
+
+// TxDoneCounts returns (calls<<8)|ok since boot - the pp-layer TX
+// completion counters.
+func TxDoneCounts() int { return int(txdoneCounts()) }
+
 // SetMgmtRate pins the station TX rate for management frames
 // (0 = WIFI_PHY_RATE_1M_L, 1 Mbps DSSS long preamble).
 func SetMgmtRate(rate int) error { return errOf(setMgmtRate(int32(rate))) }

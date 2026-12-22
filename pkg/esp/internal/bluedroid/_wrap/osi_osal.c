@@ -1968,7 +1968,11 @@ void llgo_osal_phy_enable(void) {
                 memcpy(cal, s_phy_init_flash, sizeof(esp_phy_calibration_data_t) < 4096
                        ? sizeof(esp_phy_calibration_data_t) : 4096);
             }
-            int cal_rc = register_chipv7_phy(&phy_init_data, cal, PHY_RF_CAL_PARTIAL);
+            /* TX needs the full RF calibration: PARTIAL skips the TX-chain items and
+ * leaves the radio able to receive but unable to transmit - exactly the
+ * "beacons land, auth never leaves" symptom. The IDF control firmware ran
+ * a FULL calibration on its first boot here and joined in 70ms. */
+    int cal_rc = register_chipv7_phy(&phy_init_data, cal, PHY_RF_CAL_FULL);
             /* [S31-PHYCAL probe - NOT for commit] calibration verdict + the
              * phy SRAM tables the TX path consumes: rc, the cal record's
              * head (checksum+rf results) and phy_param's head (TX power

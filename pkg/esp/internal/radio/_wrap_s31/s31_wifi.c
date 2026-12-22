@@ -157,8 +157,25 @@ static volatile int s_tx_enabled;
 
 static void netstack_buf_ref_noop(void *buf) { (void)buf; }
 static void netstack_buf_free_noop(void *buf) { (void)buf; }
+/* TX completion counters: esp_wifi_set_tx_done_cb fires per transmitted
+ * frame from the pp layer. calls advancing across an auth attempt means
+ * the pp layer completed (or gave up on) the transmission; ok/fail is
+ * the per-frame status the blob reports. */
+volatile uint32_t s31_txdone_calls;
+volatile uint32_t s31_txdone_ok;
+volatile uint32_t s31_txdone_last_status;
+
 static void s31_tx_done_noop(uint8_t ifidx, uint8_t *data, uint16_t *data_len, bool tx_status) {
-    (void)ifidx; (void)data; (void)data_len; (void)tx_status;
+    (void)ifidx; (void)data; (void)data_len;
+    s31_txdone_calls++;
+    if (tx_status) {
+        s31_txdone_ok++;
+    }
+    s31_txdone_last_status = tx_status ? 1 : 0;
+}
+
+int32_t llgo_wifi_txdone_counts(void) {
+    return (int32_t)((s31_txdone_calls << 8) | (s31_txdone_ok & 0xff));
 }
 
 static esp_err_t s31_sta_rxcb(void *buffer, uint16_t len, void *eb) {

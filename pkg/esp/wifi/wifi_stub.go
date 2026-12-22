@@ -111,6 +111,8 @@ func setMgmtRate(rate int32) int32 { return errUnsupported }
 
 func SetMgmtRate(rate int) error { return errOf(errUnsupported) }
 
+func TxDoneCounts() int { return 0 }
+
 func RateCbInstall() {}
 
 func TxDoneInstall() {}
