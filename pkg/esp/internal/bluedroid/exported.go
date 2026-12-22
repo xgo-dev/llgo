@@ -380,6 +380,9 @@ var trapCount uint32
 //go:linkname cAnaDump C.s31_ana_dump
 func cAnaDump()
 
+//go:linkname chanCalls llgo_chm_chan_calls
+var chanCalls uint32
+
 func hexU(v uintptr) string {
 	const d = "0123456789abcdef"
 	s := make([]byte, 8)
@@ -476,6 +479,7 @@ func osalEventPost(base uintptr, id int32, data uintptr, size uintptr, tickMs ui
 			// regi2c analog-block sweep, C-side (s31_ana_dump in s31_trace.c:
 			// native volatile spins) - diffs against idf-ana-full.txt.
 			cAnaDump()
+			println("[chm] total phy_change_channel calls=", int(chanCalls))
 		}
 		if id == 5 {
 			println("[ev] disc data=0x", hexU(data))

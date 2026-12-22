@@ -2943,3 +2943,21 @@ const unsigned char s_phy_init_flash[4096] = {
     0x5b, 0x25, 0x75, 0x5d, 0x20, 0x43, 0x4f, 0x3a, 0x20, 0x63, 0x72, 0x65, 0x61, 0x74, 0x65, 0x20,
     0x73, 0x65, 0x6d, 0x61, 0x70, 0x68, 0x6f, 0x72, 0x65, 0x20, 0x65, 0x72, 0x72, 0x6f, 0x72, 0x21,
 };
+
+/* [S31-RX probe] phy_change_channel wrap: the per-channel retune gate.
+ * The scan state machine calls this through chm_phy_change_channel on
+ * every channel switch; if the count stays zero the channel write is
+ * being skipped upstream, and a nonzero failure rc points inside the
+ * PHY's own gating. Print rc and the current channel word so a silent
+ * partial retune is visible too. */
+extern int __real_phy_change_channel(uint8_t chan, uint8_t second, uint8_t mode);
+unsigned llgo_chm_chan_calls;
+
+int __wrap_phy_change_channel(uint8_t chan, uint8_t second, uint8_t mode) {
+    extern int ets_printf(const char *, ...);
+    llgo_chm_chan_calls++;
+    int rc = __real_phy_change_channel(chan, second, mode);
+    ets_printf("[chm] call n=%u chan=%u sec=%u mode=%u rc=%d\n",
+        llgo_chm_chan_calls, chan, second, mode, rc);
+    return rc;
+}

@@ -800,37 +800,48 @@ extern void *llgo_osal_coex_schm_get_phase_by_idx(int idx);
  * artifacts/s31-rf/idf-ana-full.txt. The RF analog domain is the one
  * surface never yet compared in WiFi form. Native C: the readback must
  * spin volatile so the busy-wait is not optimized away. */
+/* [S31-RX probe] regi2c analog-block sweep at SCAN_DONE: the same eleven
+ * blocks (ids/bits from artifacts/s31-rf/jtag_ana.py) read through the
+ * I2C master control registers, so the output diffs word-for-word against
+ * artifacts/s31-rf/idf-ana-full.txt. The RF analog domain is the one
+ * surface never yet compared in WiFi form. Native C: the readback must
+ * spin volatile so the busy-wait is not optimized away. Follows the IDF
+ * regi2c_impl protocol exactly: LPCON clk_i2c_mst_en set, CONF1 enable
+ * write, busy-wait idle, issue, busy-wait done, sample DATA. */
+extern int ets_printf(const char *, ...);
+
+#define ANA_CTRL(n)   (*(volatile uint32_t *)(0x2010f800u + (n) * 4u))
+#define ANA_CONF1     (*(volatile uint32_t *)0x2010f81cu)
+#define ANA_CONF2     (*(volatile uint32_t *)0x2010f820u)
+#define RTC_BUSY      (1u << 25)
+#define RTC_DATA_OFST 16
+
 void s31_ana_dump(void) {
     static const struct { const char *name; unsigned sid; unsigned bit; } blk[] = {
         {"bb", 0x67, 0}, {"txrf", 0x6b, 1}, {"sdm", 0x63, 2}, {"rfpll", 0x62, 3},
         {"bias", 0x6a, 4}, {"bbpll", 0x66, 5}, {"ulp", 0x61, 6}, {"perif", 0x69, 9},
         {"cpll", 0x0a, 11}, {"mpll", 0x0b, 12}, {"digreg", 0x6d, 13},
     };
-    volatile uint32_t *mst8 = (volatile uint32_t *)0x2010f820u;
-    volatile uint32_t *wp = (volatile uint32_t *)0x2010f81cu;
-    unsigned mst = *mst8;
+    /* IDF keeps LPCON.clk_conf.clk_i2c_mst_en asserted for the whole
+     * access (regi2c_ctrl_ll_master_enable_clock) - LPCON+0x14 bit2. */
+    volatile uint32_t *lpclk = (volatile uint32_t *)0x2010f014u;
+    *lpclk |= (1u << 2);
+    ets_printf("[ana] lpcon_clk_conf=%08x\n", *lpclk);
     for (unsigned b = 0; b < sizeof(blk) / sizeof(blk[0]); b++) {
         unsigned mask = 1u << blk[b].bit;
-        /* jtag_ana.py: sel 0 when the block's sel bit is SET, 1 when clear. */
-        volatile uint32_t *ctrl =
-            (volatile uint32_t *)(0x2010f800u + 4u * ((mst & (mask << 4)) ? 0u : 1u));
-        *wp = ~((mask << 2) & 0xffffffu);
+        /* enable_block(): sel 0 when the CONF2 sel bit is set, else 1. */
+        unsigned n = (ANA_CONF2 & (mask << 4)) ? 0u : 1u;
+        ANA_CONF1 = ~((mask << 2) & 0xffffffu);
         ets_printf("[ana] %s:", blk[b].name);
         for (unsigned addr = 0; addr < 16; addr++) {
-            uint32_t v = 0;
-            for (unsigned t = 0; t < 4; t++) {
-                *ctrl = blk[b].sid | (addr << 8);
-                /* The transaction runs on the dedicated slow clock; the
-                 * JTAG script sleeps 2ms - spin half a millisecond. */
-                for (volatile unsigned d = 0; d < 50000u; d++) {
-                }
-                uint32_t nv = (*ctrl >> 16) & 0xffu;
-                if (t > 0 && nv == v) {
-                    break;
-                }
-                v = nv;
+            uint32_t guard = 0;
+            while ((ANA_CTRL(n) & RTC_BUSY) && ++guard < 100000u) {
             }
-            ets_printf(" %02x", v);
+            ANA_CTRL(n) = blk[b].sid | (addr << 8);
+            guard = 0;
+            while ((ANA_CTRL(n) & RTC_BUSY) && ++guard < 100000u) {
+            }
+            ets_printf(" %02x", (unsigned)((ANA_CTRL(n) >> RTC_DATA_OFST) & 0xffu));
         }
         ets_printf("\n");
     }
