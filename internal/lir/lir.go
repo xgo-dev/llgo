@@ -292,6 +292,7 @@ func (fn *Func) EntryBlock() ssa.BlockID                { return 0 }
 func (fn *Func) BlockView(id ssa.BlockID) ssa.BlockView { return &fn.blocks[id] }
 func (fn *Func) ValueBlock(v ssa.ValueID) ssa.BlockID   { return fn.values[v].BlockID }
 func (fn *Func) ValueArgs(v ssa.ValueID) []ssa.ValueID  { return fn.values[v].Args() }
+func (fn *Func) ValueMem(v ssa.ValueID) ssa.ValueID     { return ssa.NoValue }
 func (fn *Func) IsPhi(v ssa.ValueID) bool               { return fn.values[v].Op == OpPhi }
 
 func (fn *Func) Entry() *Block               { return &fn.blocks[0] }
@@ -356,7 +357,8 @@ func (c *CGU) Func(sym string) *Func {
 }
 
 // Verify enforces Stage 6.5 invariants: zero unlowered ops, physical layout validity,
-// SSA dominance, valid invoke unwind targets, and balanced GC shadow-stack frames.
+// SSA dominance, valid invoke unwind targets, and balanced GC shadow-stack frames
+// along EVERY exit path (normal returns as well as landingpad recover/resume exits).
 func (c *CGU) Verify() error {
 	for _, fn := range c.Funcs {
 		if err := fn.Verify(); err != nil {

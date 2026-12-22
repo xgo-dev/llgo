@@ -1,0 +1,86 @@
+package goir
+
+import (
+	"testing"
+
+	"github.com/xgo-dev/llgo/internal/ssa"
+)
+
+func TestFuncViewExposesMemoryDependencies(t *testing.T) {
+	fn := &Func{
+		Sym: "demo.memEdges",
+		blocks: []Block{
+			{id: 0, values: []ssa.ValueID{1, 2, 3, 4}},
+		},
+		args: []ssa.ValueID{1}, // shared operand slice [1]
+	}
+	fn.values = []Value{
+		{ID: 0, Op: OpInvalid, fn: fn},
+		{ID: 1, BlockID: 0, Op: OpParam, fn: fn},
+		{ID: 2, BlockID: 0, Op: OpInitMem, fn: fn},
+		{ID: 3, BlockID: 0, Op: OpLoad, Mem: 2, argOff: 0, argLen: 1, fn: fn},
+		{ID: 4, BlockID: 0, Op: OpLoad, Mem: 3, argOff: 0, argLen: 1, fn: fn},
+	}
+
+	var view ssa.FuncView = fn
+	if got := view.ValueMem(3); got != 2 {
+		t.Fatalf("ValueMem(3) = %d, want 2", got)
+	}
+	if got := view.ValueMem(4); got != 3 {
+		t.Fatalf("ValueMem(4) = %d, want 3", got)
+	}
+	if view.ValueMem(3) == view.ValueMem(4) {
+		t.Fatal("instructions with distinct memory predecessors must expose distinct ValueMem tokens")
+	}
+	if got := view.ValueMem(1); got != ssa.NoValue {
+		t.Fatalf("pure op ValueMem(1) = %d, want NoValue", got)
+	}
+}
+
+func TestRawSummaryDistinguishesAllocatingFromPureLeaf(t *testing.T) {
+	sum := &RawSummary{
+		PkgPath: "demo",
+		Funcs: []FuncSummary{
+			{
+				Sym:            "demo.leaf",
+				LocalSuspend:   false,
+				LocalSafepoint: false,
+				HasLoop:        false,
+			},
+			{
+				Sym:               "demo.allocNonSuspending",
+				LocalSuspend:      false,
+				LocalSafepoint:    true,
+				FactoryReturnType: "*demo.Impl",
+				Escape: LocalEscape{
+					NoEscapeParamMask: 0b1,
+				},
+			},
+		},
+		BoxedImpls: []IfaceImpl{
+			{SlotKey: "Read([]u8->int,error,)#0", ConcreteMethod: "(*demo.Impl).Read"},
+		},
+	}
+
+	leaf, ok := sum.Func("demo.leaf")
+	if !ok || !leaf.IsLocallyPureLeaf() {
+		t.Fatalf("expected demo.leaf to be locally pure leaf, got ok=%v leaf=%+v", ok, leaf)
+	}
+
+	allocFn, ok := sum.Func("demo.allocNonSuspending")
+	if !ok {
+		t.Fatal("missing demo.allocNonSuspending summary")
+	}
+	if allocFn.LocalSuspend {
+		t.Fatal("expected allocNonSuspending.LocalSuspend == false")
+	}
+	if !allocFn.LocalSafepoint || allocFn.IsLocallyPureLeaf() {
+		t.Fatalf("allocating function must NOT be classified as pure leaf: %+v", allocFn)
+	}
+	if allocFn.FactoryReturnType != "*demo.Impl" || allocFn.Escape.NoEscapeParamMask != 1 {
+		t.Fatalf("unexpected factory/escape summary: %+v", allocFn)
+	}
+	if len(sum.BoxedImpls) != 1 {
+		t.Fatalf("expected 1 BoxedImpl, got %d", len(sum.BoxedImpls))
+	}
+}

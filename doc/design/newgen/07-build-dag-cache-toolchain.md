@@ -45,8 +45,14 @@ Every cache key is salted with `CompilerHash + Toolchain.Fingerprint + Target/Op
 | **L3: CGU Object Cache** | Deterministic SSA-sharded `.o` / `.bc` + per-CGU `.pcln.o` | Large packages split at `lir` into deterministic Codegen Units (CGUs) keyed by each CGU's canonical IR hash. Editing 1 function inside a 500-function package recompiles **only 1 CGU**, hitting cache on all other shards. |
 | **L4: Shared Base & Link Cache** | Precompiled `runtime` sharded `.a`, shared GOROOT stdlib cache (`LLGO_SHARED_STD_CACHE`), CGo `.o`, static `.a` cfence metadata `.o`, ThinLTO disk cache | Shared across all projects on the machine (bucketed by `Target+Coro+GC+Opt+GoMinor`), cutting fresh-project cold builds to near-warm speed. |
 
-### Fast Stat-First Warm Dirty Check
-Warm builds check `(mtime, size)` against a lightweight local index before re-hashing unchanged source files, keeping incremental warm rebuilds (1-line edit in `http-json`) under **~150–200 ms**.
+### Fast Stat-First Warm Dirty Check & Content Revalidation Rules
+Warm builds maintain a local stat-to-SHA-256 index keyed by **`(dev, ino, ctime_ns, mtime_ns, size)`** (not `(mtime, size)` alone) to skip re-reading unchanged files while preventing stale cache hits when timestamps are preserved (e.g., generators, `cp -p`, `tar -p`, archive restores, or `os.Chtimes`):
+- **Metadata Change Forces Re-Hash**: Any difference in `dev`, `ino`, `ctime_ns`, `mtime_ns`, or `size` triggers a full SHA-256 content digest recomputation (atomic rename updates `ino`/`ctime`; in-place write updates `ctime` even if `mtime` is subsequently restored).
+- **Racy-Stat Window Guard**: Whenever `now - mtime < 2s` (within coarse filesystem timestamp granularity) or `ctime` is unavailable on the host filesystem, the cache **always** recomputes the SHA-256 digest from file bytes.
+- **Explicit & Virtual Revalidation**: Files supplied via in-memory `-overlay`, code-generation outputs, or builds invoked with `-a` / `-verify-cache` always hash raw content directly without trusting stat metadata.
+- **Required Cache Test Coverage**: Unit tests in `internal/dag` must explicitly cover same-length content replacement with restored `mtime` (`os.Chtimes`) and same-second racy writes, asserting that the build recomputes the digest and never returns a stale artifact.
+
+Under normal edits, unchanged files hit the stat index and incremental warm rebuilds (1-line edit in `http-json`) complete in **~150–200 ms**.
 
 ---
 

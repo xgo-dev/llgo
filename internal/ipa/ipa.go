@@ -62,7 +62,10 @@ func (p *ProgramFacts) FactoryMethod(callSym, slotKey string) (string, bool) {
 	return m, ok
 }
 
-// Analyze runs the Stage 3 fixed-point over frozen L2 summaries (zero IR mutation).
+// Analyze runs the Stage 3 fixed-point over frozen L2 RawSummary slices (zero IR mutation),
+// propagating FuncSummary.DirectCalls, IfaceCallSlots, LocalSuspend, LocalSafepoint,
+// HasLoop, Escape, FactoryReturnType, and BoxedImpls to compute exact Reachable,
+// MaySuspend, MaySafepoint, IsPureLeaf, EscapeSummary, and RTA/WPD facts.
 func Analyze(summaries []*goir.RawSummary) *ProgramFacts {
 	panic("not implemented")
 }

@@ -325,6 +325,7 @@ func (fn *Func) EntryBlock() ssa.BlockID                { return 0 }
 func (fn *Func) BlockView(id ssa.BlockID) ssa.BlockView { return &fn.blocks[id] }
 func (fn *Func) ValueBlock(v ssa.ValueID) ssa.BlockID   { return fn.values[v].BlockID }
 func (fn *Func) ValueArgs(v ssa.ValueID) []ssa.ValueID  { return fn.values[v].Args() }
+func (fn *Func) ValueMem(v ssa.ValueID) ssa.ValueID     { return fn.values[v].Mem }
 func (fn *Func) IsPhi(v ssa.ValueID) bool               { return fn.values[v].Op == OpPhi }
 
 func (fn *Func) Sig() *Type                  { return fn.pkg.Type(fn.SigID) }
@@ -375,13 +376,58 @@ type EmbedBlob struct {
 	SHA256 [32]byte
 }
 
+// LocalEscape records intra-procedural parameter and closure-environment escape masks
+// extracted in Stage 2 and propagated to a whole-program fixed point by Stage 3 IPA.
+type LocalEscape struct {
+	NoEscapeParamMask    uint64 // Bit k: param k does not locally escape
+	RetAliasParamMask    uint64 // Bit k: param k only aliases into return values
+	EnvFieldNoEscapeMask uint64 // Bit f: closure .env field f does not locally escape
+}
+
+// FuncSummary captures all local per-function facts needed by Stage 3 pure-metadata IPA
+// (reachability, suspension, safepoints, pure-leaf classification, escape, devirt, inlining).
+type FuncSummary struct {
+	Sym               string
+	DirectCalls       []string    // Direct static call targets
+	IfaceCallSlots    []string    // Canonical interface slot keys invoked dynamically
+	LocalSuspend      bool        // Contains direct suspend site (chan/select/park/yield)
+	LocalSafepoint    bool        // Contains direct GC safepoint (heap alloc, blocking C call, safepoint poll)
+	HasLoop           bool        // Contains a CFG cycle (disqualifies acyclic pure-leaf elision unless preempt-free)
+	IsRoot            bool        // Program entrypoint / init / exported symbol / runtime bridge
+	Escape            LocalEscape // Local parameter & closure-env escape masks
+	FactoryReturnType string      // Concrete type returned via interface (e.g. "*sha256.digest")
+	InlineCost        int32       // Estimated instruction cost for Stage 4 cross-package inline decisions
+	InlineCandidate   bool        // Small body eligible for cross-package inlining
+}
+
+func (f FuncSummary) IsLocallyPureLeaf() bool {
+	return !f.LocalSuspend && !f.LocalSafepoint && !f.HasLoop &&
+		len(f.DirectCalls) == 0 && len(f.IfaceCallSlots) == 0
+}
+
+// IfaceImpl records one concrete type boxed into an interface slot within the package
+// (consumed by Stage 3 closed-world RTA and guarded WPD).
+type IfaceImpl struct {
+	SlotKey        string // Canonical structural interface method slot key
+	ConcreteMethod string // Concrete implementing method symbol
+}
+
 // RawSummary is the frozen, cacheable L2 per-package IPA metadata produced by Stage 2.
 type RawSummary struct {
 	PkgPath      string
 	Hash         [32]byte
-	CallEdges    map[string][]string
-	LocalSuspend map[string]bool
-	HasCCallback bool
+	Funcs        []FuncSummary
+	BoxedImpls   []IfaceImpl // Concrete types converted to interfaces in this package
+	HasCCallback bool        // True if package exports C->Go callbacks (//export or cdecl/stdcall wrapper)
+}
+
+func (s *RawSummary) Func(sym string) (FuncSummary, bool) {
+	for i := range s.Funcs {
+		if s.Funcs[i].Sym == sym {
+			return s.Funcs[i], true
+		}
+	}
+	return FuncSummary{}, false
 }
 
 // Package is the frozen Stage 2 output (read-only during Stages 3-6).

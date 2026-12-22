@@ -46,6 +46,7 @@ type FuncView interface {
 	BlockView(id BlockID) BlockView
 	ValueBlock(v ValueID) BlockID
 	ValueArgs(v ValueID) []ValueID
+	ValueMem(v ValueID) ValueID // Incoming memory token (NoValue for pure ops or LIR)
 	IsPhi(v ValueID) bool
 }
 
@@ -88,7 +89,8 @@ func (d *DomTree) Loops(fn FuncView) []*Loop {
 	panic("not implemented")
 }
 
-// VerifySSA checks SSA dominance, Phi predecessor arity/ordering, and memory chains.
+// VerifySSA checks SSA dominance (covering both data operands via ValueArgs and
+// memory-token edges via ValueMem), Phi predecessor arity/ordering, and CFG sanity.
 func (d *DomTree) VerifySSA(fn FuncView) error {
 	panic("not implemented")
 }

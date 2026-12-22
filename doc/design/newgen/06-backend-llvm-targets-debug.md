@@ -62,11 +62,11 @@ Because all Go semantics and GC lowering finish in pure Go prior to `lir`, the L
 All cross-targets share the **exact same Go-first `internal/runtime/overlay` + swappable `internal/runtime/gc`** — zero per-platform duplicate C runtime trees.
 
 ### 5.1 WebAssembly — Four Orthogonal Zero-Asyncify Profiles & `wasmpack`
-Powered by Stage 5 `stackless` coroutines (eliminating Binaryen Asyncify completely) and `gc=linear`:
-1. **`wasi` (`wasip1/wasm`)**: Standard WASI Preview 1 + extended syscalls, linked with `wasm-ld --gc-sections`, supporting `//go:wasmimport` and `//go:wasmexport` (~1.9–14 KB stripped binaries).
-2. **`gojs` (`js/wasm`, Zero-`emcc` / Zero-Binaryen)**: Lightweight standalone JS glue runtime (~11.8 KB vs. >1.8 MB in Stock Go) with a zero-dependency Node.js/browser host runner that refreshes `exports.memory.buffer` views automatically across `memory.grow`.
-3. **`emscripten` (J32)**: Full Emscripten browser/C-interop integration.
-4. **`emscripten-memory64` (J64)**: 64-bit WebAssembly `memory64` profile.
+Powered by Stage 5 `stackless` coroutines (eliminating Binaryen Asyncify completely) and `gc=linear`, preserving **`wasm-profile`** (ABI profile, e.g., `wasi`, `j32`, `j64`) and **`wasm-provider`** (host runtime provider, e.g., `wasi`, `gojs`, `emscripten`) as **independent inherited fields** in [target/target.go](../../../target/target.go) so custom targets retain their selected linker and worker host configuration:
+1. **`wasi` (`wasip1/wasm`, provider `wasi`)**: Standard WASI Preview 1 + extended syscalls, linked with `wasm-ld --gc-sections`, supporting `//go:wasmimport` and `//go:wasmexport` (~1.9–14 KB stripped binaries).
+2. **`gojs` (`js/wasm`, profile `j32` + provider `gojs`, Zero-`emcc` / Zero-Binaryen)**: Lightweight standalone JS glue runtime (~11.8 KB vs. >1.8 MB in Stock Go) with a zero-dependency Node.js/browser host runner that refreshes `exports.memory.buffer` views automatically across `memory.grow`.
+3. **`emscripten` (profile `j32` + provider `emscripten`)**: Full Emscripten browser/C-interop integration.
+4. **`emscripten-memory64` (profile `j64` + provider `emscripten`)**: 64-bit WebAssembly `memory64` profile.
 - **Pure-Go `wasmpack` Post-Processing & Debugging Controls**:
   - `-pclntab=embedded|external|none`, `-pclntab-load=lazy|required|background|none`, `-wasm-strip=none|debug|all`, `-debug-artifact=embedded|external|host|none`;
   - Pure-Go Wasm custom-section manipulation (`build_id`, `external_debug_info` verification, `sourceMappingURL`, external DWARF sidecar + **SourceMap v3** generation compatible with Chrome DevTools and `wasmtime`).

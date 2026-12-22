@@ -2,6 +2,13 @@
 // multi-inheritance JSON board descriptors for native, Wasm, and embedded MCU builds.
 package target
 
+import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"strings"
+)
+
 // Caps is a canonical capability bitmask derived once from a target Spec.
 type Caps uint32
 
@@ -28,6 +35,32 @@ const (
 
 func (c Caps) Has(flag Caps) bool { return c&flag != 0 }
 
+// FlexBool unmarshals both JSON booleans (`true`/`false`) and TinyGo/llgo
+// string booleans (`"true"`/`"false"`), allowing *FlexBool fields to
+// distinguish an explicit false override from an omitted (inherited) field.
+type FlexBool bool
+
+func (b *FlexBool) UnmarshalJSON(data []byte) error {
+	s := strings.TrimSpace(string(data))
+	switch s {
+	case "true", `"true"`:
+		*b = true
+		return nil
+	case "false", `"false"`:
+		*b = false
+		return nil
+	default:
+		return fmt.Errorf("target: invalid FlexBool value %s", s)
+	}
+}
+
+func (b FlexBool) MarshalJSON() ([]byte, error) {
+	if b {
+		return []byte("true"), nil
+	}
+	return []byte("false"), nil
+}
+
 // Info summarizes canonical ABI word/pointer/alignment and capability metadata.
 type Info struct {
 	PtrSize  int64
@@ -38,35 +71,52 @@ type Info struct {
 
 // Spec describes a resolved compilation target (native OS/arch, Wasm profile, or MCU board).
 type Spec struct {
-	Name              string
-	GOOS              string
-	GOARCH            string
-	Triple            string
-	CPU               string
-	Features          string
-	BuildTags         []string
-	GC                string // precise | linear | tiny | nogc | bdwgc | arena
-	Scheduler         string // stackless | stackful | pthread
-	Linker            string
-	LinkerScript      string
-	CFlags            []string
-	LDFlags           []string
-	ExtraFiles        []string
-	WasmProfile       string // wasi | gojs | emscripten | emscripten-memory64
-	WasmInitialMemory uint64
-	WasmMaxMemory     uint64
-	WasmStackSize     uint64
-	Emulator          string
-	BinaryFormat      string
-	UF2FamilyID       string
-	DefaultStackSize  int64
-	FlashMethod       string
-	FlashCommand      string
-	Flash1200BpsReset bool
-	MSDVolumeName     []string
-	MSDFirmwareName   string
-	RP2040BootPatch   bool
-	info              Info
+	Name               string
+	GOOS               string
+	GOARCH             string
+	Triple             string
+	CPU                string
+	Features           string
+	BuildTags          []string
+	GC                 string // precise | linear | tiny | nogc | bdwgc | arena
+	Scheduler          string // stackless | stackful | pthread
+	Libc               string
+	RTLib              string
+	Linker             string
+	LinkerScript       string
+	CFlags             []string
+	LDFlags            []string
+	ExtraFiles         []string
+	CodeModel          string
+	TargetABI          string
+	RelocationModel    string
+	WasmProfile        string // wasi | j32 | j64 | ...
+	WasmProvider       string // wasi | gojs | emscripten (independent of WasmProfile)
+	WasmInitialMemory  uint64
+	WasmMaxMemory      uint64
+	WasmStackSize      uint64
+	Emulator           string
+	DebugServer        string
+	GDB                []string
+	OpenOCDInterface   string
+	OpenOCDTransport   string
+	OpenOCDTarget      string
+	OpenOCDCommands    []string
+	OpenOCDVerify      bool
+	JLinkDevice        string
+	BinaryFormat       string
+	UF2FamilyID        string
+	DefaultStackSize   int64
+	AutomaticStackSize bool
+	FlashMethod        string
+	FlashCommand       string
+	Flash1200BpsReset  bool
+	Serial             string
+	SerialPort         []string
+	MSDVolumeName      []string
+	MSDFirmwareName    string
+	RP2040BootPatch    bool
+	info               Info
 }
 
 func (s *Spec) Info() Info        { return s.info }
@@ -81,35 +131,205 @@ func (s *Spec) IsLinux() bool     { return s.info.Caps.Has(CapLinux) }
 func (s *Spec) UsesDwarfEH() bool { return s.info.Caps.Has(CapDwarfEH) }
 
 // JSONTargetSpec mirrors the multi-inheritance target JSON schema (targets/*.json).
+// Pointer fields (*FlexBool, *int64, *uint64) distinguish an explicit zero/false
+// override in a child board file from an omitted field inherited from a parent.
 type JSONTargetSpec struct {
-	Inherits          []string `json:"inherits,omitempty"`
-	LLVMTarget        string   `json:"llvm-target,omitempty"`
-	CPU               string   `json:"cpu,omitempty"`
-	Features          string   `json:"features,omitempty"`
-	GOOS              string   `json:"goos,omitempty"`
-	GOARCH            string   `json:"goarch,omitempty"`
-	BuildTags         []string `json:"build-tags,omitempty"`
-	GC                string   `json:"gc,omitempty"`
-	Scheduler         string   `json:"scheduler,omitempty"`
-	Linker            string   `json:"linker,omitempty"`
-	LinkerScript      string   `json:"linkerscript,omitempty"`
-	CFlags            []string `json:"cflags,omitempty"`
-	LDFlags           []string `json:"ldflags,omitempty"`
-	ExtraFiles        []string `json:"extra-files,omitempty"`
-	WasmProfile       string   `json:"wasm-profile,omitempty"`
-	WasmInitialMemory uint64   `json:"wasm-initial-memory,omitempty"`
-	WasmMaxMemory     uint64   `json:"wasm-max-memory,omitempty"`
-	WasmStackSize     uint64   `json:"wasm-stack-size,omitempty"`
-	Emulator          string   `json:"emulator,omitempty"`
-	BinaryFormat      string   `json:"binary-format,omitempty"`
-	UF2FamilyID       string   `json:"uf2-family-id,omitempty"`
-	DefaultStackSize  int64    `json:"default-stack-size,omitempty"`
-	FlashMethod       string   `json:"flash-method,omitempty"`
-	FlashCommand      string   `json:"flash-command,omitempty"`
-	Flash1200BpsReset bool     `json:"flash-1200-bps-reset,omitempty"`
-	MSDVolumeName     []string `json:"msd-volume-name,omitempty"`
-	MSDFirmwareName   string   `json:"msd-firmware-name,omitempty"`
-	RP2040BootPatch   bool     `json:"rp2040-boot-patch,omitempty"`
+	Inherits           []string  `json:"inherits,omitempty"`
+	Comment            string    `json:"comment,omitempty"`
+	LLVMTarget         string    `json:"llvm-target,omitempty"`
+	CPU                string    `json:"cpu,omitempty"`
+	Features           string    `json:"features,omitempty"`
+	GOOS               string    `json:"goos,omitempty"`
+	GOARCH             string    `json:"goarch,omitempty"`
+	BuildTags          []string  `json:"build-tags,omitempty"`
+	GC                 string    `json:"gc,omitempty"`
+	Scheduler          string    `json:"scheduler,omitempty"`
+	Libc               string    `json:"libc,omitempty"`
+	RTLib              string    `json:"rtlib,omitempty"`
+	Linker             string    `json:"linker,omitempty"`
+	LinkerScript       string    `json:"linkerscript,omitempty"`
+	CFlags             []string  `json:"cflags,omitempty"`
+	LDFlags            []string  `json:"ldflags,omitempty"`
+	ExtraFiles         []string  `json:"extra-files,omitempty"`
+	CodeModel          string    `json:"code-model,omitempty"`
+	TargetABI          string    `json:"target-abi,omitempty"`
+	RelocationModel    string    `json:"relocation-model,omitempty"`
+	WasmProfile        string    `json:"wasm-profile,omitempty"`
+	WasmProvider       string    `json:"wasm-provider,omitempty"`
+	WasmInitialMemory  *uint64   `json:"wasm-initial-memory,omitempty"`
+	WasmMaxMemory      *uint64   `json:"wasm-max-memory,omitempty"`
+	WasmStackSize      *uint64   `json:"wasm-stack-size,omitempty"`
+	Emulator           string    `json:"emulator,omitempty"`
+	DebugServer        string    `json:"debug-server,omitempty"`
+	GDB                []string  `json:"gdb,omitempty"`
+	OpenOCDInterface   string    `json:"openocd-interface,omitempty"`
+	OpenOCDTransport   string    `json:"openocd-transport,omitempty"`
+	OpenOCDTarget      string    `json:"openocd-target,omitempty"`
+	OpenOCDCommands    []string  `json:"openocd-commands,omitempty"`
+	OpenOCDVerify      *FlexBool `json:"openocd-verify,omitempty"`
+	JLinkDevice        string    `json:"jlink-device,omitempty"`
+	BinaryFormat       string    `json:"binary-format,omitempty"`
+	UF2FamilyID        string    `json:"uf2-family-id,omitempty"`
+	DefaultStackSize   *int64    `json:"default-stack-size,omitempty"`
+	AutomaticStackSize *FlexBool `json:"automatic-stack-size,omitempty"`
+	FlashMethod        string    `json:"flash-method,omitempty"`
+	FlashCommand       string    `json:"flash-command,omitempty"`
+	Flash1200BpsReset  *FlexBool `json:"flash-1200-bps-reset,omitempty"`
+	Serial             string    `json:"serial,omitempty"`
+	SerialPort         []string  `json:"serial-port,omitempty"`
+	MSDVolumeName      []string  `json:"msd-volume-name,omitempty"`
+	MSDFirmwareName    string    `json:"msd-firmware-name,omitempty"`
+	RP2040BootPatch    *FlexBool `json:"rp2040-boot-patch,omitempty"`
+}
+
+// DecodeJSON parses a target JSON document strictly (rejecting unknown fields).
+func DecodeJSON(data []byte) (*JSONTargetSpec, error) {
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.DisallowUnknownFields()
+	var spec JSONTargetSpec
+	if err := dec.Decode(&spec); err != nil {
+		return nil, err
+	}
+	return &spec, nil
+}
+
+// ApplyTo merges non-omitted fields of j onto dst (preserving explicit child false/0 overrides).
+func (j *JSONTargetSpec) ApplyTo(dst *Spec) {
+	if j == nil || dst == nil {
+		return
+	}
+	if j.LLVMTarget != "" {
+		dst.Triple = j.LLVMTarget
+	}
+	if j.CPU != "" {
+		dst.CPU = j.CPU
+	}
+	if j.Features != "" {
+		dst.Features = j.Features
+	}
+	if j.GOOS != "" {
+		dst.GOOS = j.GOOS
+	}
+	if j.GOARCH != "" {
+		dst.GOARCH = j.GOARCH
+	}
+	if len(j.BuildTags) > 0 {
+		dst.BuildTags = append(dst.BuildTags, j.BuildTags...)
+	}
+	if j.GC != "" {
+		dst.GC = j.GC
+	}
+	if j.Scheduler != "" {
+		dst.Scheduler = j.Scheduler
+	}
+	if j.Libc != "" {
+		dst.Libc = j.Libc
+	}
+	if j.RTLib != "" {
+		dst.RTLib = j.RTLib
+	}
+	if j.Linker != "" {
+		dst.Linker = j.Linker
+	}
+	if j.LinkerScript != "" {
+		dst.LinkerScript = j.LinkerScript
+	}
+	if len(j.CFlags) > 0 {
+		dst.CFlags = append(dst.CFlags, j.CFlags...)
+	}
+	if len(j.LDFlags) > 0 {
+		dst.LDFlags = append(dst.LDFlags, j.LDFlags...)
+	}
+	if len(j.ExtraFiles) > 0 {
+		dst.ExtraFiles = append(dst.ExtraFiles, j.ExtraFiles...)
+	}
+	if j.CodeModel != "" {
+		dst.CodeModel = j.CodeModel
+	}
+	if j.TargetABI != "" {
+		dst.TargetABI = j.TargetABI
+	}
+	if j.RelocationModel != "" {
+		dst.RelocationModel = j.RelocationModel
+	}
+	if j.WasmProfile != "" {
+		dst.WasmProfile = j.WasmProfile
+	}
+	if j.WasmProvider != "" {
+		dst.WasmProvider = j.WasmProvider
+	}
+	if j.WasmInitialMemory != nil {
+		dst.WasmInitialMemory = *j.WasmInitialMemory
+	}
+	if j.WasmMaxMemory != nil {
+		dst.WasmMaxMemory = *j.WasmMaxMemory
+	}
+	if j.WasmStackSize != nil {
+		dst.WasmStackSize = *j.WasmStackSize
+	}
+	if j.Emulator != "" {
+		dst.Emulator = j.Emulator
+	}
+	if j.DebugServer != "" {
+		dst.DebugServer = j.DebugServer
+	}
+	if len(j.GDB) > 0 {
+		dst.GDB = append([]string(nil), j.GDB...)
+	}
+	if j.OpenOCDInterface != "" {
+		dst.OpenOCDInterface = j.OpenOCDInterface
+	}
+	if j.OpenOCDTransport != "" {
+		dst.OpenOCDTransport = j.OpenOCDTransport
+	}
+	if j.OpenOCDTarget != "" {
+		dst.OpenOCDTarget = j.OpenOCDTarget
+	}
+	if len(j.OpenOCDCommands) > 0 {
+		dst.OpenOCDCommands = append(dst.OpenOCDCommands, j.OpenOCDCommands...)
+	}
+	if j.OpenOCDVerify != nil {
+		dst.OpenOCDVerify = bool(*j.OpenOCDVerify)
+	}
+	if j.JLinkDevice != "" {
+		dst.JLinkDevice = j.JLinkDevice
+	}
+	if j.BinaryFormat != "" {
+		dst.BinaryFormat = j.BinaryFormat
+	}
+	if j.UF2FamilyID != "" {
+		dst.UF2FamilyID = j.UF2FamilyID
+	}
+	if j.DefaultStackSize != nil {
+		dst.DefaultStackSize = *j.DefaultStackSize
+	}
+	if j.AutomaticStackSize != nil {
+		dst.AutomaticStackSize = bool(*j.AutomaticStackSize)
+	}
+	if j.FlashMethod != "" {
+		dst.FlashMethod = j.FlashMethod
+	}
+	if j.FlashCommand != "" {
+		dst.FlashCommand = j.FlashCommand
+	}
+	if j.Flash1200BpsReset != nil {
+		dst.Flash1200BpsReset = bool(*j.Flash1200BpsReset)
+	}
+	if j.Serial != "" {
+		dst.Serial = j.Serial
+	}
+	if len(j.SerialPort) > 0 {
+		dst.SerialPort = append([]string(nil), j.SerialPort...)
+	}
+	if len(j.MSDVolumeName) > 0 {
+		dst.MSDVolumeName = append([]string(nil), j.MSDVolumeName...)
+	}
+	if j.MSDFirmwareName != "" {
+		dst.MSDFirmwareName = j.MSDFirmwareName
+	}
+	if j.RP2040BootPatch != nil {
+		dst.RP2040BootPatch = bool(*j.RP2040BootPatch)
+	}
 }
 
 // Resolve builds a canonical Spec from GOOS/GOARCH or a named target/JSON path.

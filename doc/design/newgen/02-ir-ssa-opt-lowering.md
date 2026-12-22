@@ -28,8 +28,8 @@ All IR data structures, opcodes, and object-oriented methods live directly in th
 
 | Layer / Package | Source Definition | Imports (Strictly One-Way) | Highlights |
 |---|---|---|---|
-| **Shared SSA Lib** (`internal/ssa`) | [internal/ssa/ssa.go](../../../internal/ssa/ssa.go) | *(stdlib none)* | `FuncView`, `BlockView`, `DomTree` (`Dominates()`, `Frontier()`, `Loops()`, `VerifySSA()`), `Loop` (`Contains()`, `IsLatch()`, `IsExit()`), `Liveness` (`IsLiveIn()`, `IsLiveOut()`, `Interference()`), `InterferenceGraph` |
-| **Layer 1: GoIR** (`internal/goir`) | [internal/goir/goir.go](../../../internal/goir/goir.go) | `directive`, `types`, `internal/ssa` | Arena-backed Go-semantic SSA (`Type`, `Value`, `Block`, `Func`, `Global`, `RawSummary`, `Package`); OO accessors (`t.HasHostLayout()`, `v.Args()`, `v.IsNoScan()`, `fn.DomTree()`, `fn.Loops()`, `fn.Verify()`, `pkg.Policy().SuppressLoopPreempt()`, `g.IsTLS()`, `g.IsGLS()`); supports `OpForeignCall`, `OpPyCall`, `OpLLVMIntrinsic`, `OpSIMD`, `OpKeepAlive` |
+| **Shared SSA Lib** (`internal/ssa`) | [internal/ssa/ssa.go](../../../internal/ssa/ssa.go) | *(stdlib none)* | `FuncView` (exposing both `ValueArgs` and `ValueMem` so `VerifySSA` validates memory-token dominance), `BlockView`, `DomTree` (`Dominates()`, `Frontier()`, `Loops()`, `VerifySSA()`), `Loop`, `Liveness` (`Interference()`), `InterferenceGraph` |
+| **Layer 1: GoIR** (`internal/goir`) | [internal/goir/goir.go](../../../internal/goir/goir.go) | `directive`, `types`, `internal/ssa` | Arena-backed Go-semantic SSA (`Type`, `Value`, `Block`, `Func`, `Global`, `FuncSummary`/`IfaceImpl`/`RawSummary`, `Package`); OO accessors (`t.HasHostLayout()`, `v.Args()`, `v.IsNoScan()`, `fn.DomTree()`, `fn.Loops()`, `fn.Verify()`, `pkg.Policy().SuppressLoopPreempt()`, `g.IsTLS()`, `g.IsGLS()`); exposes `ValueMem` to `ssa.FuncView` and carries local safepoint/loop/escape/RTA facts in `RawSummary` |
 | **Stage 3: IPA** (`internal/ipa`) | [internal/ipa/ipa.go](../../../internal/ipa/ipa.go) | `internal/goir` | Frozen `ProgramFacts` (`Func(sym)` → `FuncFacts`, `IfaceSlot(k)` → `IfaceSlotFacts`, `FactoryMethod()`, `SliceHash(pkgPath)`), `EscapeSummary` (`ParamEscapes()`, `ParamAliasesReturn()`, `EnvFieldEscapes()`) |
 | **Layer 2: LIR** (`internal/lir`) | [internal/lir/lir.go](../../../internal/lir/lir.go) | `internal/ssa` | Pure physical SSA (`PhysType`, slim `FuncSpec`, `ParamSpec`, `Func`, `Block`, `Value`, `Global` with `TLSModel`, `Reloc`, `CGU`); zero Go/Coro/Defer ops; `cgu.Verify()` hard gate |
 
@@ -101,7 +101,7 @@ Transforms `Coro goir` into frozen `*lir.CGU` ([internal/lir/lir.go](../../../in
   - Consults active `profile.Caps()` (skips shadow roots and/or write barriers for `bdwgc`, `nogc`, `arena`).
   - Inserts hybrid Yuasa+Dijkstra write barriers reusing dominating `tlsPtr` (`wb_ptr_tls` / `tlsPtr + offset` for `gc_mcache`/`cur_m`).
   - Runs one `fn.Liveness(...)` pass on `lir`: collapses interior-pointer / `GEP` / single-base `PHI`/`Select` aliases into one base root slot, skips non-heap & unmutated caller-rooted args (`swiftself` `.env` & `$iface` receivers), honors `KeepAlive`/`uintptrescapes`, and shrink-wraps `gcPush`/`gcPop` off non-safepoint fast paths.
-- **6.5 `cgu.Verify()` Hard Gate**: Asserts zero remaining Go ops, physical layouts complete, valid `FuncSpec`, valid `invoke` unwind edges, and balanced `gcPush`/`gcPop`.
+- **6.5 `cgu.Verify()` Hard Gate**: Asserts zero remaining Go ops, physical layouts complete, valid `FuncSpec`, valid `invoke` unwind edges, SSA dominance (covering both data operands and memory tokens in `goir`), and **balanced GC shadow-stack frames (`gcPush`/`gcPop`) along EVERY function exit path (both normal `ret` and every exceptional `landingpad` → `ret`/`resume` exit)**.
 
 ---
 
@@ -253,8 +253,9 @@ func internal @demo.FindAfterRecv$coro(
   bb_lpad:
     %ex = landingpad @__llgo_eh_personality catch-all
     call @__llgo_eh_enter_lpad(%eh_slot, %ex) [nounwind]
-    call @demo.FindAfterRecv$defer0(%found)
+    call @demo.FindAfterRecv$defer0(%found)                        ; %gc_slot stays live while defer executes
     call @__llgo_eh_end_catch(%eh_slot)
+    call @runtime.gcPop(%tls, %gc_slot) [nounwind]                 ; MUST unwind shadow frame on every exit
     %rv = load i32, %found
     ret %rv
 }
