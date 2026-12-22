@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	llssa "github.com/xgo-dev/llgo/ssa"
+	"golang.org/x/tools/go/ssa"
 )
 
 func TestIndirectCVariadicArguments(t *testing.T) {
@@ -119,6 +120,41 @@ func Ordinary(function func(marker int32, values ...any) int32, marker int32, in
 				if !found {
 					t.Errorf("missing callback parameter for %s", test.name)
 				}
+			}
+		})
+	}
+}
+
+func TestVariadicBoxingClassifiesBackingArrayOnce(t *testing.T) {
+	pkg, _, _ := buildGoSSAPkg(t, `package foo
+//llgo:cdecl
+type CFunc func(__llgo_va_list ...any)
+func Foreign(f CFunc, x int32) { f(x, x, x, x) }
+func Ordinary(f func(values ...any), x int32) { f(x, x, x, x) }
+`)
+	for _, name := range []string{"Foreign", "Ordinary"} {
+		t.Run(name, func(t *testing.T) {
+			var boxes []*ssa.MakeInterface
+			for _, instr := range pkg.Func(name).Blocks[0].Instrs {
+				if box, ok := instr.(*ssa.MakeInterface); ok {
+					boxes = append(boxes, box)
+				}
+			}
+			if len(boxes) != 4 {
+				t.Fatalf("got %d boxed arguments, want 4", len(boxes))
+			}
+			allocs := func(boxes []*ssa.MakeInterface) float64 {
+				return testing.AllocsPerRun(10, func() {
+					var ctx context
+					for _, box := range boxes {
+						if ctx.omitInterfaceBox(box) != (name == "Foreign") {
+							t.Fatal("incorrect variadic argument boxing")
+						}
+					}
+				})
+			}
+			if one, all := allocs(boxes[:1]), allocs(boxes); all > one {
+				t.Fatalf("classifying one argument allocated %.0f times, all four allocated %.0f times", one, all)
 			}
 		})
 	}

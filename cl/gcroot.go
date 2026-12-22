@@ -54,9 +54,25 @@ func (p *context) prepareGCRoots(fn *ssa.Function, hasClosureContext bool) {
 		if !mayContainGCRoot(value.Type()) {
 			return false
 		}
+		if plan := p.arrayIndexes.storage[value]; plan != nil && plan.heapAtLoad {
+			// The rooted heap snapshot owns all pointer fields of this SSA value.
+			return false
+		}
+		if load, ok := value.(*ssa.UnOp); ok && load.Op == token.MUL && p.classifyUnOpDeref(load) == unOpDerefBoxFromPtr {
+			// The large dereference is a safepoint. Its source pointer is
+			// rooted there and keeps the box's source live through allocation.
+			return false
+		}
 		typ := p.type_(value.Type(), llssa.GoDecl)
 		return p.prog.GCRootCount(typ) != 0
 	}, p.isGCSafepoint)
+	for _, plan := range p.arrayIndexes.storage {
+		// Indexing can keep the original allocation live after the SSA load's
+		// last use of its address. Escape analysis may place that local on the heap.
+		if plan.source != nil && !p.stackStorage(plan.source) {
+			planned[plan.source] = struct{}{}
+		}
+	}
 	for value := range uintptrEscapesRoots(fn) {
 		planned[value] = struct{}{}
 	}
@@ -121,11 +137,16 @@ func (p *context) prepareGCRoots(fn *ssa.Function, hasClosureContext bool) {
 			}
 		}
 	}
+	// The closure environment keeps free variables live across safepoints,
+	// including allocations introduced by lowering.
 	hasClosureRoot := hasClosureContext && p.functionHasGCSafepoint(fn)
 	if hasClosureRoot {
 		total++
 	}
-	allSlots := p.fn.NewGCRoots(total)
+	allSlots := p.fn.NewGCRoots(total + len(p.arrayIndexes.roots))
+	for i, plan := range p.arrayIndexes.roots {
+		plan.root = allSlots[total+i]
+	}
 	next := 0
 	roots := make(map[ssa.Value][]llssa.Expr, len(counts))
 	assign := func(value ssa.Value) {
@@ -217,7 +238,15 @@ func (p *context) functionHasGCSafepoint(fn *ssa.Function) bool {
 }
 
 func (p *context) isGCSafepoint(instr ssa.Instruction) bool {
+	for _, plan := range p.arrayIndexes.before[instr] {
+		if plan.heap {
+			return true
+		}
+	}
 	if load, ok := instr.(*ssa.UnOp); ok && load.Op == token.MUL {
+		if plan := p.arrayIndexes.storage[load]; plan != nil && plan.heapAtLoad {
+			return true
+		}
 		// ABI lowering may snapshot these loads with AllocU after this root
 		// plan is built. Keep the predicate in sync with abi.ShouldSnapshotAggregateLoad.
 		size := p.prog.SizeOf(p.type_(load.Type(), llssa.GoDecl))
