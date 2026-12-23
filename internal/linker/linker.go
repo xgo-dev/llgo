@@ -24,7 +24,7 @@ import (
 )
 
 // DefaultResponseFileThreshold is the default command-line byte threshold on
-// Windows above which lld-link arguments are written to an @link.rsp file.
+// Windows above which lld-link arguments are written to a staged @response file.
 const DefaultResponseFileThreshold = 16384
 
 // BuildMode selects the output artifact format produced by the linker.
@@ -117,12 +117,20 @@ type Config struct {
 }
 
 // Plan describes a deterministic linker invocation before execution.
+//
+// When ResponseBody is non-empty (e.g. Windows lld-link exceeding
+// ResponseFileThreshold), DirectArgs holds the full logical argument list and
+// ResponseBody holds the formatted @response payload. PlanLink leaves
+// ResponseFile empty and Args nil to avoid predictable shared file paths across
+// concurrent links; Link materializes a private per-invocation response file
+// inside its staging directory and executes with "@<staged-rsp>".
 type Plan struct {
-	Tool         string
-	Args         []string
-	ResponseFile string
-	ResponseBody string
-	DirectArgs   []string // Full logical argument list before @rsp packing
+	Tool                 string
+	Args                 []string
+	ResponseFile         string
+	ResponseBody         string
+	DirectArgs           []string // Full logical argument list before @rsp packing
+	ToolchainFingerprint [32]byte // NativeToolchain.Fingerprint() folded into ConfigDigest
 
 	// outputArgPos records the 1-based index of the output argument inside
 	// DirectArgs (0 when unset, e.g. on manually constructed Plan values).
@@ -148,6 +156,23 @@ const (
 	platformEmbedded
 )
 
+func (p platformFamily) String() string {
+	switch p {
+	case platformLinux:
+		return "linux"
+	case platformDarwin:
+		return "darwin"
+	case platformWindows:
+		return "windows"
+	case platformWasm:
+		return "wasm"
+	case platformEmbedded:
+		return "embedded"
+	default:
+		return "unknown"
+	}
+}
+
 // PlanLink deterministically builds a linker invocation Plan for cfg without
 // probing the filesystem or executing external tools.
 func PlanLink(cfg Config) (*Plan, error) {
@@ -158,31 +183,42 @@ func PlanLink(cfg Config) (*Plan, error) {
 	if cfg.Tools != nil {
 		tools = *cfg.Tools
 	}
+
+	var (
+		plan *Plan
+		err  error
+	)
 	if cfg.BuildMode == BuildModeCArchive {
-		return planArchive(cfg, tools)
+		plan, err = planArchive(cfg, tools)
+	} else {
+		switch classifyPlatform(cfg.Target) {
+		case platformDarwin:
+			plan = planDarwin(cfg, tools)
+		case platformWindows:
+			plan = planWindows(cfg, tools)
+		case platformWasm:
+			plan = planWasm(cfg, tools)
+		case platformEmbedded:
+			plan = planEmbedded(cfg, tools)
+		default:
+			plan = planLinux(cfg, tools)
+		}
 	}
-	switch classifyPlatform(cfg.Target) {
-	case platformDarwin:
-		return planDarwin(cfg, tools), nil
-	case platformWindows:
-		return planWindows(cfg, tools), nil
-	case platformWasm:
-		return planWasm(cfg, tools), nil
-	case platformEmbedded:
-		return planEmbedded(cfg, tools), nil
-	default:
-		return planLinux(cfg, tools), nil
+	if err != nil {
+		return nil, err
 	}
+	if cfg.Tools != nil {
+		plan.ToolchainFingerprint = cfg.Tools.Fingerprint()
+	}
+	return plan, nil
 }
 
 func validateConfig(cfg Config) error {
 	if cfg.Target == nil {
 		return errors.New("linker: target spec is required")
 	}
-	t := cfg.Target
-	if t.GOOS == "" && t.GOARCH == "" && t.Triple == "" && t.Caps() == 0 &&
-		t.WasmProfile == "" && t.WasmProvider == "" && t.LinkerScript == "" && len(t.BuildTags) == 0 {
-		return errors.New("linker: target spec has no OS, triple, or capability metadata")
+	if effectiveTriple(cfg.Target) == "" {
+		return fmt.Errorf("linker: target spec has neither Triple nor resolvable GOOS/GOARCH (%q/%q)", cfg.Target.GOOS, cfg.Target.GOARCH)
 	}
 	if strings.TrimSpace(cfg.Output) == "" {
 		return errors.New("linker: output path is required")
@@ -196,6 +232,16 @@ func validateConfig(cfg Config) error {
 	if cfg.LTOMode > LTOFull {
 		return fmt.Errorf("linker: unsupported LTO mode %s", cfg.LTOMode)
 	}
+	if feat := instrumentationDesc(cfg); feat != "" {
+		if cfg.BuildMode == BuildModeCArchive {
+			return fmt.Errorf("linker: %s not supported in %s mode", feat, cfg.BuildMode)
+		}
+		switch plat := classifyPlatform(cfg.Target); plat {
+		case platformDarwin, platformLinux:
+		default:
+			return fmt.Errorf("linker: %s not supported on %s targets", feat, plat)
+		}
+	}
 	for i, in := range cfg.Inputs {
 		if strings.TrimSpace(in.Path) == "" {
 			return fmt.Errorf("linker: input %d has empty path", i)
@@ -205,6 +251,20 @@ func validateConfig(cfg Config) error {
 		}
 	}
 	return nil
+}
+
+func instrumentationDesc(cfg Config) string {
+	var parts []string
+	if cfg.Race {
+		parts = append(parts, "Race")
+	}
+	if cfg.ASan {
+		parts = append(parts, "ASan")
+	}
+	if cfg.PGOProfile != "" {
+		parts = append(parts, "PGOProfile")
+	}
+	return strings.Join(parts, "/")
 }
 
 func classifyPlatform(spec *target.Spec) platformFamily {
@@ -239,6 +299,114 @@ func classifyPlatform(spec *target.Spec) platformFamily {
 	return platformLinux
 }
 
+func effectiveTriple(spec *target.Spec) string {
+	if spec.Triple != "" {
+		return spec.Triple
+	}
+	goos, goarch := strings.ToLower(spec.GOOS), strings.ToLower(spec.GOARCH)
+	switch goos {
+	case "linux":
+		switch goarch {
+		case "amd64", "x86_64":
+			return "x86_64-unknown-linux-gnu"
+		case "arm64", "aarch64":
+			return "aarch64-unknown-linux-gnu"
+		case "386", "x86":
+			return "i386-unknown-linux-gnu"
+		case "arm":
+			return "armv7-unknown-linux-gnueabihf"
+		case "riscv64":
+			return "riscv64-unknown-linux-gnu"
+		case "riscv32":
+			return "riscv32-unknown-linux-gnu"
+		}
+	case "darwin":
+		switch goarch {
+		case "arm64", "aarch64":
+			return "arm64-apple-macosx11.0.0"
+		case "amd64", "x86_64":
+			return "x86_64-apple-macosx11.0.0"
+		}
+	case "ios":
+		switch goarch {
+		case "arm64", "aarch64":
+			return "arm64-apple-ios15.0.0"
+		case "amd64", "x86_64":
+			return "x86_64-apple-ios15.0.0-simulator"
+		}
+	case "windows":
+		switch goarch {
+		case "amd64", "x86_64":
+			return "x86_64-pc-windows-msvc"
+		case "arm64", "aarch64":
+			return "aarch64-pc-windows-msvc"
+		case "386", "x86":
+			return "i386-pc-windows-msvc"
+		}
+	case "wasip1":
+		if goarch == "wasm" || goarch == "wasm32" || goarch == "wasm64" {
+			if isWasm64(spec) {
+				return "wasm64-unknown-wasip1"
+			}
+			return "wasm32-unknown-wasip1"
+		}
+	case "js", "wasm":
+		if goarch == "wasm" || goarch == "wasm32" || goarch == "wasm64" {
+			arch := "wasm32"
+			if isWasm64(spec) {
+				arch = "wasm64"
+			}
+			if strings.EqualFold(spec.WasmProvider, "emscripten") {
+				return arch + "-unknown-emscripten"
+			}
+			return arch + "-unknown-unknown"
+		}
+	case "freebsd":
+		switch goarch {
+		case "amd64", "x86_64":
+			return "x86_64-unknown-freebsd"
+		case "arm64", "aarch64":
+			return "aarch64-unknown-freebsd"
+		case "386":
+			return "i386-unknown-freebsd"
+		}
+	case "netbsd", "openbsd":
+		switch goarch {
+		case "amd64", "x86_64":
+			return "x86_64-unknown-" + goos
+		case "arm64", "aarch64":
+			return "aarch64-unknown-" + goos
+		}
+	case "android":
+		switch goarch {
+		case "arm64", "aarch64":
+			return "aarch64-linux-android"
+		case "amd64", "x86_64":
+			return "x86_64-linux-android"
+		case "arm":
+			return "armv7a-linux-androideabi"
+		case "386":
+			return "i686-linux-android"
+		}
+	case "none", "baremetal":
+		switch goarch {
+		case "arm":
+			return "arm-none-eabi"
+		case "thumb":
+			return "thumbv7em-none-eabihf"
+		case "riscv32":
+			return "riscv32-unknown-none-elf"
+		case "riscv64":
+			return "riscv64-unknown-none-elf"
+		case "avr":
+			return "avr-unknown-unknown"
+		case "xtensa":
+			return "xtensa-esp32-elf"
+		}
+	}
+	return ""
+}
+
 func planArchive(cfg Config, tools toolchain.NativeToolchain) (*Plan, error) {
 	for i, in := range cfg.Inputs {
 		if in.Kind == InputSharedLib {
@@ -271,7 +439,16 @@ func planArchive(cfg Config, tools toolchain.NativeToolchain) (*Plan, error) {
 
 func planDarwin(cfg Config, tools toolchain.NativeToolchain) *Plan {
 	directLD := tools.SDKPath != "" && !cfg.Race && !cfg.ASan && cfg.PGOProfile == ""
+	platform, minVer := darwinPlatformVersion(cfg.Target)
 	args := make([]string, 0, 24+len(cfg.Inputs)+len(cfg.Libs)+len(cfg.Frameworks)*2)
+
+	var tool string
+	if !directLD {
+		tool = cmp.Or(tools.Clang, "clang")
+		if platform != "macos" {
+			args = append(args, "--target="+effectiveTriple(cfg.Target))
+		}
+	}
 	args = append(args, "-o")
 	outIdx := len(args)
 	args = append(args, cfg.Output)
@@ -279,13 +456,11 @@ func planDarwin(cfg Config, tools toolchain.NativeToolchain) *Plan {
 		args = append(args, "-arch", arch)
 	}
 
-	var tool string
 	if directLD {
-		tool = cmp.Or(tools.Linker, "/usr/bin/ld")
-		minVer := darwinMinVersion(cfg.Target)
-		args = append(args, "-platform_version", "macos", minVer, minVer, "-syslibroot", tools.SDKPath)
+		tool = normalizeDirectLinker(cmp.Or(tools.Linker, "/usr/bin/ld"), platformDarwin)
+		args = append(args, "-platform_version", platform, minVer, minVer, "-syslibroot", tools.SDKPath)
 		if isSharedMode(cfg.BuildMode) {
-			args = append(args, "-dylib")
+			args = append(args, "-dylib", "-install_name", "@rpath/"+filepath.Base(cfg.Output))
 		}
 		args = append(args, "-dead_strip")
 		args = appendStripFlags(args, cfg, "-S", "-x", true)
@@ -293,12 +468,11 @@ func planDarwin(cfg Config, tools toolchain.NativeToolchain) *Plan {
 			args = append(args, "-cache_path_lto", cfg.LTOCacheDir)
 		}
 	} else {
-		tool = cmp.Or(tools.Clang, "clang")
 		if tools.SDKPath != "" {
 			args = append(args, "-isysroot", tools.SDKPath)
 		}
 		if isSharedMode(cfg.BuildMode) {
-			args = append(args, "-dynamiclib")
+			args = append(args, "-dynamiclib", "-Wl,-install_name,@rpath/"+filepath.Base(cfg.Output))
 		}
 		args = append(args, "-Wl,-dead_strip")
 		args = appendStripFlags(args, cfg, "-Wl,-S", "-Wl,-x", true)
@@ -312,7 +486,7 @@ func planDarwin(cfg Config, tools toolchain.NativeToolchain) *Plan {
 	for _, fw := range dedupeStrings(cfg.Frameworks) {
 		args = append(args, "-framework", fw)
 	}
-	args = append(args, cfg.Target.LDFlags...)
+	args = appendTargetLDFlags(args, cfg.Target.LDFlags, directLD, false)
 	args = append(args, cfg.ExtraFlags...)
 	return newDirectPlan(tool, args, outIdx, "")
 }
@@ -322,12 +496,17 @@ func planLinux(cfg Config, tools toolchain.NativeToolchain) *Plan {
 		!cfg.Race && !cfg.ASan && cfg.PGOProfile == ""
 	args := make([]string, 0, 24+len(cfg.Inputs)+len(cfg.Libs))
 
-	tool := tools.Linker
+	var tool string
 	usesLLD := true
-	if !directLLD {
+	if directLLD {
+		tool = normalizeDirectLinker(tools.Linker, platformLinux)
+		if emul := elfEmulation(cfg.Target); emul != "" && !hasEmulationFlag(cfg.Target.LDFlags) && !hasEmulationFlag(cfg.ExtraFlags) {
+			args = append(args, "-m", emul)
+		}
+	} else {
 		tool = cmp.Or(tools.Clang, "clang")
-		if cfg.Target.Triple != "" {
-			args = append(args, "--target="+cfg.Target.Triple)
+		if triple := effectiveTriple(cfg.Target); triple != "" {
+			args = append(args, "--target="+triple)
 		}
 	}
 	if tools.SDKPath != "" {
@@ -338,7 +517,7 @@ func planLinux(cfg Config, tools toolchain.NativeToolchain) *Plan {
 		case tools.Linker == "" || tools.Linker == "lld" || tools.Linker == "ld.lld":
 			args = append(args, "-fuse-ld=lld")
 		case isLLDLinker(tools.Linker):
-			args = append(args, "-fuse-ld="+tools.Linker)
+			args = append(args, "-fuse-ld="+normalizeDirectLinker(tools.Linker, platformLinux))
 		default:
 			usesLLD = false
 			args = append(args, "-fuse-ld="+tools.Linker)
@@ -350,6 +529,7 @@ func planLinux(cfg Config, tools toolchain.NativeToolchain) *Plan {
 	args = append(args, cfg.Output)
 	if isSharedMode(cfg.BuildMode) {
 		args = append(args, "-shared")
+		args = appendLinkerKeyValues(args, directLLD, "-soname", []string{filepath.Base(cfg.Output)})
 	}
 
 	ldFlag := func(f string) string {
@@ -385,13 +565,13 @@ func planLinux(cfg Config, tools toolchain.NativeToolchain) *Plan {
 	args = appendLinkerKeyValues(args, directLLD, "-u", cfg.KeepSymbols)
 	args = appendLinkerKeyValues(args, directLLD, "-rpath", cfg.RPaths)
 	args = appendUnixInputsAndLibs(args, cfg, false)
-	args = append(args, cfg.Target.LDFlags...)
+	args = appendTargetLDFlags(args, cfg.Target.LDFlags, directLLD, true)
 	args = append(args, cfg.ExtraFlags...)
 	return newDirectPlan(tool, args, outIdx, "")
 }
 
 func planWindows(cfg Config, tools toolchain.NativeToolchain) *Plan {
-	tool := cmp.Or(tools.Linker, "lld-link")
+	tool := normalizeDirectLinker(cmp.Or(tools.Linker, "lld-link"), platformWindows)
 	direct := make([]string, 0, 16+len(cfg.Inputs)+len(cfg.Libs)+len(cfg.LibDirs))
 	direct = append(direct, "/OUT:"+cfg.Output)
 	if machine := windowsMachine(cfg.Target); machine != "" {
@@ -431,16 +611,15 @@ func planWindows(cfg Config, tools toolchain.NativeToolchain) *Plan {
 	}
 	plan := newDirectPlan(tool, direct, 0, "/OUT:")
 	if estimateWindowsCommandLen(tool, direct) > threshold {
-		rspDir := cmp.Or(cfg.WorkDir, filepath.Dir(cfg.Output))
-		plan.ResponseFile = filepath.Join(rspDir, "link.rsp")
 		plan.ResponseBody = formatWindowsResponseFile(direct)
-		plan.Args = []string{"@" + plan.ResponseFile}
+		plan.ResponseFile = ""
+		plan.Args = nil
 	}
 	return plan
 }
 
 func planWasm(cfg Config, tools toolchain.NativeToolchain) *Plan {
-	tool := cmp.Or(tools.Linker, "wasm-ld")
+	tool := normalizeDirectLinker(cmp.Or(tools.Linker, "wasm-ld"), platformWasm)
 	args := make([]string, 0, 16+len(cfg.Inputs)+len(cfg.Libs))
 	args = append(args, "-o")
 	outIdx := len(args)
@@ -470,7 +649,7 @@ func planWasm(cfg Config, tools toolchain.NativeToolchain) *Plan {
 		args = append(args, "-z", "stack-size="+strconv.FormatUint(cfg.Target.WasmStackSize, 10))
 	}
 	args = appendUnixInputsAndLibs(args, cfg, false)
-	args = append(args, cfg.Target.LDFlags...)
+	args = appendTargetLDFlags(args, cfg.Target.LDFlags, true, true)
 	args = append(args, cfg.ExtraFlags...)
 	return newDirectPlan(tool, args, outIdx, "")
 }
@@ -486,8 +665,10 @@ func planEmbedded(cfg Config, tools toolchain.NativeToolchain) *Plan {
 	}
 
 	args := make([]string, 0, 16+len(cfg.Inputs)+len(cfg.Libs))
-	if useClang && cfg.Target.Triple != "" {
-		args = append(args, "--target="+cfg.Target.Triple)
+	if useClang {
+		if triple := effectiveTriple(cfg.Target); triple != "" {
+			args = append(args, "--target="+triple)
+		}
 	}
 	args = append(args, "-o")
 	outIdx := len(args)
@@ -503,12 +684,7 @@ func planEmbedded(cfg Config, tools toolchain.NativeToolchain) *Plan {
 	}
 	args = appendLinkerKeyValues(args, direct, "-u", cfg.KeepSymbols)
 	args = appendUnixInputsAndLibs(args, cfg, false)
-	for _, flag := range cfg.Target.LDFlags {
-		if direct && flag == "--gc-sections" {
-			continue
-		}
-		args = append(args, flag)
-	}
+	args = appendTargetLDFlags(args, cfg.Target.LDFlags, direct, true)
 	args = append(args, cfg.ExtraFlags...)
 	return newDirectPlan(tool, args, outIdx, "")
 }
@@ -521,9 +697,15 @@ func resolveEmbeddedTool(cfg Config, tools toolchain.NativeToolchain) (string, b
 	case isXtensa && tools.EspClang != "":
 		return tools.EspClang, true
 	case tools.Linker != "":
-		return tools.Linker, isClangDriver(tools.Linker)
+		if isClangDriver(tools.Linker) {
+			return tools.Linker, true
+		}
+		return normalizeDirectLinker(tools.Linker, platformEmbedded), false
 	case cfg.Target.Linker != "":
-		return cfg.Target.Linker, isClangDriver(cfg.Target.Linker)
+		if isClangDriver(cfg.Target.Linker) {
+			return cfg.Target.Linker, true
+		}
+		return normalizeDirectLinker(cfg.Target.Linker, platformEmbedded), false
 	case tools.Clang != "":
 		return tools.Clang, true
 	default:
@@ -531,15 +713,16 @@ func resolveEmbeddedTool(cfg Config, tools toolchain.NativeToolchain) (string, b
 	}
 }
 
-// ConfigDigest computes a canonical SHA-256 digest over the linker tool
-// identity and the ordered logical argument list (DirectArgs, falling back to
-// Args when DirectArgs is empty).
+// ConfigDigest computes a canonical SHA-256 digest over the toolchain
+// fingerprint, linker tool identity, and ordered logical argument list
+// (DirectArgs, falling back to Args when DirectArgs is empty).
 //
 // Contract: the transient output file path (-o <out>, /OUT:<out>, or ar rcs
 // <out>) is replaced by a canonical placeholder so identical link actions
 // targeting different output destinations or atomic temporary paths share the
-// same cache key, while changes to tool identity, flags, libraries, frameworks,
-// or input ordering always change the digest.
+// same cache key, while changes to toolchain fingerprint, tool identity, flags,
+// shared library install_name/soname, libraries, frameworks, or input ordering
+// always change the digest.
 func ConfigDigest(plan *Plan) [32]byte {
 	if plan == nil {
 		return [32]byte{}
@@ -552,6 +735,7 @@ func ConfigDigest(plan *Plan) [32]byte {
 
 	h := sha256.New()
 	h.Write([]byte("llgo-linker-config-v1\x00"))
+	h.Write(plan.ToolchainFingerprint[:])
 	writeHashString(h, plan.Tool)
 	var nbuf [8]byte
 	binary.LittleEndian.PutUint64(nbuf[:], uint64(len(canonical)))
@@ -605,9 +789,10 @@ func InputDigests(inputs []Input) ([][32]byte, error) {
 	return digests, nil
 }
 
-// Link plans and executes cfg, writing the artifact into a private temporary
-// location inside filepath.Dir(cfg.Output) and publishing it via atomic rename
-// so concurrent readers never observe partial binaries or ETXTBSY.
+// Link plans and executes cfg, writing the artifact (and any temporary @rsp
+// file) inside a private staging directory in filepath.Dir(cfg.Output) and
+// publishing the artifact via atomic rename so concurrent readers never observe
+// partial binaries or ETXTBSY.
 func Link(ctx context.Context, cfg Config) (*Result, error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -643,7 +828,7 @@ func Link(ctx context.Context, cfg Config) (*Result, error) {
 		execDirect[plan.outputArgPos-1] = plan.outputArgPrefix + tmpOut
 	}
 	execArgs := execDirect
-	if plan.ResponseFile != "" {
+	if plan.ResponseBody != "" {
 		tmpRsp := filepath.Join(tmpDir, "link.rsp")
 		if err := os.WriteFile(tmpRsp, []byte(formatWindowsResponseFile(execDirect)), 0o600); err != nil {
 			return nil, fmt.Errorf("linker: write response file %s: %w", tmpRsp, err)
@@ -651,7 +836,8 @@ func Link(ctx context.Context, cfg Config) (*Result, error) {
 		execArgs = []string{"@" + tmpRsp}
 	}
 
-	if err := runLinkWithFallback(ctx, cfg, plan.Tool, execArgs); err != nil {
+	usedTool, err := runLinkWithFallback(ctx, cfg, plan.Tool, execArgs)
+	if err != nil {
 		return nil, err
 	}
 
@@ -662,20 +848,36 @@ func Link(ctx context.Context, cfg Config) (*Result, error) {
 	if err := os.Rename(tmpOut, outPath); err != nil {
 		return nil, fmt.Errorf("linker: atomic rename to %s: %w", outPath, err)
 	}
-	return &Result{Output: cfg.Output, Plan: plan, OutputDigest: digest, OutputSize: size}, nil
+
+	resPlan := *plan
+	resPlan.Tool = usedTool
+	resPlan.ResponseFile = ""
+	resPlan.DirectArgs = slices.Clone(plan.DirectArgs)
+	if plan.ResponseBody == "" {
+		resPlan.Args = slices.Clone(plan.DirectArgs)
+	} else {
+		resPlan.Args = nil
+	}
+	return &Result{Output: cfg.Output, Plan: &resPlan, OutputDigest: digest, OutputSize: size}, nil
 }
 
-func runLinkWithFallback(ctx context.Context, cfg Config, tool string, args []string) error {
+func runLinkWithFallback(ctx context.Context, cfg Config, tool string, args []string) (string, error) {
 	err := runLinkCommand(ctx, tool, args, cfg.WorkDir)
 	if err == nil || cfg.BuildMode != BuildModeCArchive || cfg.Archiver != "" || !errors.Is(err, exec.ErrNotFound) {
-		return err
+		return tool, err
 	}
-	if fb := map[string]string{"llvm-ar": "ar", "ar": "llvm-ar"}[tool]; fb != "" {
-		if runLinkCommand(ctx, fb, args, cfg.WorkDir) == nil {
-			return nil
-		}
+	fb := map[string]string{"llvm-ar": "ar", "ar": "llvm-ar"}[tool]
+	if fb == "" {
+		return tool, err
 	}
-	return err
+	fbErr := runLinkCommand(ctx, fb, args, cfg.WorkDir)
+	if fbErr == nil {
+		return fb, nil
+	}
+	if errors.Is(fbErr, exec.ErrNotFound) {
+		return tool, fmt.Errorf("%w (fallback %s also failed: %v)", err, fb, fbErr)
+	}
+	return fb, fbErr
 }
 
 func runLinkCommand(ctx context.Context, tool string, args []string, workDir string) error {
@@ -855,8 +1057,100 @@ func appendPrefixed(args []string, prefix string, items []string) []string {
 	return args
 }
 
+// appendTargetLDFlags appends Target.LDFlags, deduplicating --gc-sections when
+// already emitted and wrapping bare linker flags with -Wl, when driving clang.
+func appendTargetLDFlags(args, flags []string, direct, hasGCSections bool) []string {
+	for i := 0; i < len(flags); i++ {
+		f := flags[i]
+		if f == "" {
+			continue
+		}
+		if hasGCSections && (f == "--gc-sections" || f == "-Wl,--gc-sections") {
+			continue
+		}
+		if direct {
+			args = append(args, f)
+			continue
+		}
+		switch f {
+		case "-T", "-framework":
+			args = append(args, f)
+			if i+1 < len(flags) {
+				i++
+				args = append(args, flags[i])
+			}
+		case "-z", "-u", "-Map", "-rpath", "-soname", "-m":
+			if i+1 < len(flags) {
+				i++
+				args = append(args, "-Wl,"+f+","+flags[i])
+			} else {
+				args = append(args, "-Wl,"+f)
+			}
+		default:
+			if isClangDriverFlag(f) {
+				args = append(args, f)
+			} else {
+				args = append(args, "-Wl,"+f)
+			}
+		}
+	}
+	return args
+}
+
+func isClangDriverFlag(f string) bool {
+	if !strings.HasPrefix(f, "-") {
+		return true
+	}
+	switch f {
+	case "-nostdlib", "-nodefaultlibs", "-nostartfiles", "-static", "-shared",
+		"-pie", "-no-pie", "-rdynamic", "-pthread", "-dynamiclib", "-isysroot":
+		return true
+	}
+	if strings.HasPrefix(f, "-m") && !strings.HasPrefix(f, "-melf") {
+		return true
+	}
+	for _, prefix := range []string{"-Wl,", "-L", "-l", "-T", "-fuse-ld=", "--target=", "--sysroot=", "-fsanitize=", "-flto"} {
+		if strings.HasPrefix(f, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+func normalizeDirectLinker(name string, plat platformFamily) string {
+	hasDir := strings.ContainsAny(name, `/\`)
+	ext := ""
+	lower := strings.ToLower(name)
+	if strings.HasSuffix(lower, ".exe") {
+		ext = name[len(name)-4:]
+	}
+	base := strings.TrimSuffix(strings.ToLower(filepath.Base(name)), ".exe")
+
+	if base == "ld64" && !hasDir {
+		return "/usr/bin/ld"
+	}
+	if base == "lld" {
+		var flavor string
+		switch plat {
+		case platformDarwin:
+			flavor = "ld64.lld"
+		case platformWindows:
+			flavor = "lld-link"
+		case platformWasm:
+			flavor = "wasm-ld"
+		default:
+			flavor = "ld.lld"
+		}
+		if hasDir {
+			return filepath.Join(filepath.Dir(name), flavor+ext)
+		}
+		return flavor + ext
+	}
+	return name
+}
+
 func darwinArch(spec *target.Spec) string {
-	triple := strings.ToLower(spec.Triple)
+	triple := strings.ToLower(effectiveTriple(spec))
 	switch {
 	case spec.Caps().Has(target.CapAArch64) || strings.EqualFold(spec.GOARCH, "arm64") || strings.EqualFold(spec.GOARCH, "aarch64") ||
 		strings.HasPrefix(triple, "arm64") || strings.HasPrefix(triple, "aarch64"):
@@ -869,29 +1163,56 @@ func darwinArch(spec *target.Spec) string {
 	}
 }
 
-func darwinMinVersion(spec *target.Spec) string {
-	triple := strings.ToLower(spec.Triple)
-	if _, after, ok := strings.Cut(triple, "macosx"); ok {
-		if v := parseNumericPrefix(after); v != "" {
-			switch parts := strings.Split(v, "."); len(parts) {
-			case 1:
-				return parts[0] + ".0.0"
-			case 2:
-				return parts[0] + "." + parts[1] + ".0"
-			default:
-				return v
+func darwinPlatformVersion(spec *target.Spec) (platform, minVer string) {
+	goos := strings.ToLower(spec.GOOS)
+	triple := strings.ToLower(effectiveTriple(spec))
+
+	if strings.Contains(triple, "ios") && strings.Contains(triple, "simulator") {
+		platform = "ios-simulator"
+		if _, after, ok := strings.Cut(triple, "ios"); ok {
+			if v := normalizeTripleVersion(parseNumericPrefix(after)); v != "" {
+				return platform, v
 			}
+		}
+		return platform, "15.0.0"
+	}
+	if goos == "ios" || strings.Contains(triple, "apple-ios") || strings.Contains(triple, "-ios") {
+		platform = "ios"
+		if _, after, ok := strings.Cut(triple, "ios"); ok {
+			if v := normalizeTripleVersion(parseNumericPrefix(after)); v != "" {
+				return platform, v
+			}
+		}
+		return platform, "15.0.0"
+	}
+	if _, after, ok := strings.Cut(triple, "macosx"); ok {
+		if v := normalizeTripleVersion(parseNumericPrefix(after)); v != "" {
+			return "macos", v
 		}
 	}
 	if _, after, ok := strings.Cut(triple, "darwin"); ok {
 		if v := parseNumericPrefix(after); v != "" {
 			majorStr, _, _ := strings.Cut(v, ".")
 			if major, err := strconv.Atoi(majorStr); err == nil && major >= 20 {
-				return fmt.Sprintf("%d.0.0", major-9)
+				return "macos", fmt.Sprintf("%d.0.0", major-9)
 			}
 		}
 	}
-	return "11.0.0"
+	return "macos", "11.0.0"
+}
+
+func normalizeTripleVersion(v string) string {
+	if v == "" {
+		return ""
+	}
+	switch parts := strings.Split(v, "."); len(parts) {
+	case 1:
+		return parts[0] + ".0.0"
+	case 2:
+		return parts[0] + "." + parts[1] + ".0"
+	default:
+		return v
+	}
 }
 
 func parseNumericPrefix(s string) string {
@@ -902,8 +1223,37 @@ func parseNumericPrefix(s string) string {
 	return strings.Trim(s[:end], ".")
 }
 
+func elfEmulation(spec *target.Spec) string {
+	arch, triple := strings.ToLower(spec.GOARCH), strings.ToLower(effectiveTriple(spec))
+	switch {
+	case spec.Caps().Has(target.CapX86_64) || arch == "amd64" || arch == "x86_64" || strings.HasPrefix(triple, "x86_64"):
+		return "elf_x86_64"
+	case spec.Caps().Has(target.CapAArch64) || arch == "arm64" || arch == "aarch64" || strings.HasPrefix(triple, "aarch64") || strings.HasPrefix(triple, "arm64"):
+		return "aarch64linux"
+	case spec.Caps().Has(target.CapX86_32) || arch == "386" || arch == "x86" || strings.HasPrefix(triple, "i386") || strings.HasPrefix(triple, "i686"):
+		return "elf_i386"
+	case arch == "riscv64" || strings.HasPrefix(triple, "riscv64"):
+		return "elf64lriscv"
+	case spec.Caps().Has(target.CapRISCV32) || arch == "riscv32" || strings.HasPrefix(triple, "riscv32"):
+		return "elf32lriscv"
+	case arch == "arm" || strings.HasPrefix(triple, "arm"):
+		return "armelf_linux_eabi"
+	default:
+		return ""
+	}
+}
+
+func hasEmulationFlag(flags []string) bool {
+	for _, f := range flags {
+		if f == "-m" || strings.HasPrefix(f, "-melf") || strings.HasPrefix(f, "-maarch64") {
+			return true
+		}
+	}
+	return false
+}
+
 func windowsMachine(spec *target.Spec) string {
-	arch, triple := strings.ToLower(spec.GOARCH), strings.ToLower(spec.Triple)
+	arch, triple := strings.ToLower(spec.GOARCH), strings.ToLower(effectiveTriple(spec))
 	switch {
 	case spec.Caps().Has(target.CapX86_64) || arch == "amd64" || arch == "x86_64" || strings.HasPrefix(triple, "x86_64"):
 		return "X64"

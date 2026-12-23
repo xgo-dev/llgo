@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -37,6 +38,8 @@ func TestEnumStringsAndValidation(t *testing.T) {
 	}{
 		{"nil_target", Config{Output: "a.out", Inputs: validIn}},
 		{"empty_target", Config{Target: &target.Spec{}, Output: "a.out", Inputs: validIn}},
+		{"unresolvable_target", Config{Target: &target.Spec{GOOS: "linux"}, Output: "a.out", Inputs: validIn}},
+		{"unknown_os_arch", Config{Target: &target.Spec{GOOS: "plan9", GOARCH: "mips"}, Output: "a.out", Inputs: validIn}},
 		{"empty_output", Config{Target: validTarget, Inputs: validIn}},
 		{"no_inputs", Config{Target: validTarget, Output: "a.out"}},
 		{"empty_input_path", Config{Target: validTarget, Output: "a.out", Inputs: []Input{{Path: "  "}}}},
@@ -44,6 +47,11 @@ func TestEnumStringsAndValidation(t *testing.T) {
 		{"bad_lto_mode", Config{Target: validTarget, Output: "a.out", Inputs: validIn, LTOMode: LTOMode(99)}},
 		{"bad_input_kind", Config{Target: validTarget, Output: "a.out", Inputs: []Input{{Path: "a.o", Kind: InputKind(99)}}}},
 		{"shared_in_archive", Config{Target: validTarget, Output: "liba.a", BuildMode: BuildModeCArchive, Inputs: []Input{{Path: "libx.so", Kind: InputSharedLib}}}},
+		{"race_on_wasm", Config{Target: &target.Spec{GOOS: "wasip1", GOARCH: "wasm"}, Output: "a.wasm", Inputs: validIn, Race: true}},
+		{"asan_on_windows", Config{Target: &target.Spec{GOOS: "windows", GOARCH: "amd64"}, Output: "a.exe", Inputs: validIn, ASan: true}},
+		{"pgo_on_embedded", Config{Target: &target.Spec{GOOS: "none", GOARCH: "arm", Triple: "thumbv7em-none-eabihf"}, Output: "fw.elf", Inputs: validIn, PGOProfile: "a.profdata"}},
+		{"race_on_c_archive", Config{Target: validTarget, Output: "liba.a", BuildMode: BuildModeCArchive, Inputs: validIn, Race: true}},
+		{"pgo_on_c_archive", Config{Target: validTarget, Output: "liba.a", BuildMode: BuildModeCArchive, Inputs: validIn, PGOProfile: "generate"}},
 	} {
 		if _, err := PlanLink(tc.cfg); err == nil {
 			t.Errorf("%s: expected error, got nil", tc.name)
@@ -51,8 +59,67 @@ func TestEnumStringsAndValidation(t *testing.T) {
 	}
 }
 
-func TestPlanLinkDarwin(t *testing.T) {
-	// Direct /usr/bin/ld fast path with framework dedup preserving order.
+func TestSymbolicLinkerNormalization(t *testing.T) {
+	in := []Input{{Path: "main.o"}}
+	cases := []struct {
+		name     string
+		cfg      Config
+		wantTool string
+	}{
+		{
+			"darwin_ld64",
+			Config{Target: &target.Spec{GOOS: "darwin", GOARCH: "arm64"}, Tools: &toolchain.NativeToolchain{Linker: "ld64", SDKPath: "/sdk"}, Output: "app", Inputs: in},
+			"/usr/bin/ld",
+		},
+		{
+			"darwin_lld",
+			Config{Target: &target.Spec{GOOS: "darwin", GOARCH: "arm64"}, Tools: &toolchain.NativeToolchain{Linker: "lld", SDKPath: "/sdk"}, Output: "app", Inputs: in},
+			"ld64.lld",
+		},
+		{
+			"linux_lld_direct",
+			Config{Target: &target.Spec{GOOS: "linux", GOARCH: "amd64"}, Tools: &toolchain.NativeToolchain{Linker: "lld"}, Output: "app", Inputs: in},
+			"ld.lld",
+		},
+		{
+			"linux_path_lld_direct",
+			Config{Target: &target.Spec{GOOS: "linux", GOARCH: "amd64"}, Tools: &toolchain.NativeToolchain{Linker: "/opt/llvm/bin/lld"}, Output: "app", Inputs: in},
+			"/opt/llvm/bin/ld.lld",
+		},
+		{
+			"windows_lld",
+			Config{Target: &target.Spec{GOOS: "windows", GOARCH: "amd64"}, Tools: &toolchain.NativeToolchain{Linker: "lld"}, Output: "app.exe", Inputs: in},
+			"lld-link",
+		},
+		{
+			"wasm_lld",
+			Config{Target: &target.Spec{GOOS: "wasip1", GOARCH: "wasm"}, Tools: &toolchain.NativeToolchain{Linker: "lld"}, Output: "app.wasm", Inputs: in},
+			"wasm-ld",
+		},
+		{
+			"embedded_lld",
+			Config{Target: &target.Spec{GOOS: "none", GOARCH: "arm", Triple: "thumbv7em-none-eabihf"}, Tools: &toolchain.NativeToolchain{Linker: "lld"}, Output: "fw.elf", Inputs: in},
+			"ld.lld",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			p, err := PlanLink(tc.cfg)
+			if err != nil {
+				t.Fatalf("PlanLink: %v", err)
+			}
+			if p.Tool != tc.wantTool {
+				t.Fatalf("Tool = %q, want %q", p.Tool, tc.wantTool)
+			}
+			if filepath.Base(p.Tool) == "lld" {
+				t.Fatalf("must never plan bare lld binary: %q", p.Tool)
+			}
+		})
+	}
+}
+
+func TestPlanLinkDarwinAndIOS(t *testing.T) {
+	// Direct /usr/bin/ld fast path with framework dedup + -install_name.
 	plan, err := PlanLink(Config{
 		Target:      &target.Spec{GOOS: "darwin", GOARCH: "arm64", Triple: "arm64-apple-macosx14.2"},
 		Tools:       &toolchain.NativeToolchain{SDKPath: "/SDKs/MacOSX.sdk"},
@@ -78,7 +145,8 @@ func TestPlanLinkDarwin(t *testing.T) {
 	assertContainsSeq(t, plan.Args, "-arch", "arm64")
 	assertContainsSeq(t, plan.Args, "-platform_version", "macos", "14.2.0", "14.2.0")
 	assertContainsSeq(t, plan.Args, "-syslibroot", "/SDKs/MacOSX.sdk")
-	assertContainsAll(t, plan.Args, "-dylib", "-dead_strip", "-S", "-x", "-lSystem", "-lz", "-L/opt/lib")
+	assertContainsSeq(t, plan.Args, "-dylib", "-install_name", "@rpath/libapp.dylib")
+	assertContainsAll(t, plan.Args, "-dead_strip", "-S", "-x", "-lSystem", "-lz", "-L/opt/lib")
 	assertContainsSeq(t, plan.Args, "-cache_path_lto", "/cache/lto")
 	assertContainsSeq(t, plan.Args, "-u", "_entry")
 	assertContainsSeq(t, plan.Args, "-rpath", "@loader_path")
@@ -87,7 +155,28 @@ func TestPlanLinkDarwin(t *testing.T) {
 		t.Fatalf("duplicate CoreFoundation framework in %v", plan.Args)
 	}
 
-	// Clang fallback on race, asan, PGO, or missing SDKPath.
+	// iOS device and iOS simulator platform_version detection.
+	iosDev, err := PlanLink(Config{
+		Target: &target.Spec{GOOS: "ios", GOARCH: "arm64"},
+		Tools:  &toolchain.NativeToolchain{SDKPath: "/SDKs/iPhoneOS.sdk"},
+		Output: "app", Inputs: []Input{{Path: "main.o"}},
+	})
+	if err != nil {
+		t.Fatalf("PlanLink ios device: %v", err)
+	}
+	assertContainsSeq(t, iosDev.Args, "-platform_version", "ios", "15.0.0", "15.0.0")
+
+	iosSim, err := PlanLink(Config{
+		Target: &target.Spec{GOOS: "ios", GOARCH: "arm64", Triple: "arm64-apple-ios17.2-simulator"},
+		Tools:  &toolchain.NativeToolchain{SDKPath: "/SDKs/iPhoneSimulator.sdk"},
+		Output: "app", Inputs: []Input{{Path: "main.o"}},
+	})
+	if err != nil {
+		t.Fatalf("PlanLink ios simulator: %v", err)
+	}
+	assertContainsSeq(t, iosSim.Args, "-platform_version", "ios-simulator", "17.2.0", "17.2.0")
+
+	// Clang fallback on race, asan (with -Wl,-install_name), PGO, or missing SDKPath.
 	for _, tc := range []struct {
 		name string
 		cfg  Config
@@ -107,9 +196,9 @@ func TestPlanLinkDarwin(t *testing.T) {
 			Config{
 				Target: &target.Spec{GOOS: "darwin", GOARCH: "arm64"},
 				Tools:  &toolchain.NativeToolchain{SDKPath: "/SDKs/MacOSX.sdk"},
-				Output: "p.so", BuildMode: BuildModePlugin, Inputs: []Input{{Path: "a.o"}}, ASan: true,
+				Output: "/dir/p.dylib", BuildMode: BuildModePlugin, Inputs: []Input{{Path: "a.o"}}, ASan: true,
 			},
-			[]string{"-dynamiclib", "-fsanitize=address", "-Wl,-dead_strip"},
+			[]string{"-dynamiclib", "-Wl,-install_name,@rpath/p.dylib", "-fsanitize=address", "-Wl,-dead_strip"},
 		},
 		{
 			"pgo",
@@ -142,9 +231,13 @@ func TestPlanLinkDarwin(t *testing.T) {
 	}
 }
 
-func TestPlanLinkLinux(t *testing.T) {
-	plan, err := PlanLink(Config{
-		Target:        &target.Spec{GOOS: "linux", GOARCH: "amd64", Triple: "x86_64-unknown-linux-gnu"},
+func TestPlanLinkLinuxCrossAndLDFlags(t *testing.T) {
+	// Empty Triple on linux/arm64 derives --target=aarch64-unknown-linux-gnu and wraps Target.LDFlags cleanly.
+	clangPlan, err := PlanLink(Config{
+		Target: &target.Spec{
+			GOOS: "linux", GOARCH: "arm64",
+			LDFlags: []string{"--gc-sections", "--build-id=none", "-z", "notext", "-static"},
+		},
 		Tools:         &toolchain.NativeToolchain{Clang: "/usr/bin/clang", Linker: "ld.lld"},
 		Output:        "/out/libfoo.so",
 		BuildMode:     BuildModeCShared,
@@ -159,21 +252,31 @@ func TestPlanLinkLinux(t *testing.T) {
 	if err != nil {
 		t.Fatalf("PlanLink linux clang: %v", err)
 	}
-	if plan.Tool != "/usr/bin/clang" {
-		t.Fatalf("Tool = %q, want /usr/bin/clang", plan.Tool)
+	if clangPlan.Tool != "/usr/bin/clang" {
+		t.Fatalf("Tool = %q, want /usr/bin/clang", clangPlan.Tool)
 	}
-	assertContainsAll(t, plan.Args,
-		"--target=x86_64-unknown-linux-gnu", "-fuse-ld=lld", "-shared",
+	assertContainsAll(t, clangPlan.Args,
+		"--target=aarch64-unknown-linux-gnu", "-fuse-ld=lld", "-shared", "-Wl,-soname,libfoo.so",
 		"-Wl,--gc-sections", "-Wl,--icf=safe", "-Wl,-z,pack-relative-relocs",
 		"-flto=thin", "-Wl,--thinlto-cache-dir=/tmp/thinlto",
 		"-Wl,--export-dynamic", "-Wl,-s", "-Wl,-u,main.Entry",
 		"-Wl,-rpath,$ORIGIN", "-Wl,-rpath,$ORIGIN/../lib",
+		"-Wl,--build-id=none", "-Wl,-z,notext", "-static",
 	)
+	if countOccurrences(clangPlan.Args, "-Wl,--gc-sections") != 1 || slices.Contains(clangPlan.Args, "--gc-sections") {
+		t.Fatalf("unexpected --gc-sections handling: %v", clangPlan.Args)
+	}
 
+	// Direct ld.lld with empty Triple emits -m aarch64linux and -soname.
 	direct, err := PlanLink(Config{
-		Target: &target.Spec{GOOS: "linux", GOARCH: "arm64"},
-		Tools:  &toolchain.NativeToolchain{Linker: "ld.lld"},
-		Output: "app", Inputs: []Input{{Path: "main.o"}}, ExportDynamic: true, StripDebug: true, RPaths: []string{"/opt/lib"},
+		Target:        &target.Spec{GOOS: "linux", GOARCH: "arm64"},
+		Tools:         &toolchain.NativeToolchain{Linker: "ld.lld"},
+		Output:        "/tmp/libplug.so",
+		BuildMode:     BuildModePlugin,
+		Inputs:        []Input{{Path: "main.o"}},
+		ExportDynamic: true,
+		StripDebug:    true,
+		RPaths:        []string{"/opt/lib"},
 	})
 	if err != nil {
 		t.Fatalf("PlanLink direct lld: %v", err)
@@ -181,10 +284,13 @@ func TestPlanLinkLinux(t *testing.T) {
 	if direct.Tool != "ld.lld" {
 		t.Fatalf("Tool = %q, want ld.lld", direct.Tool)
 	}
-	assertContainsAll(t, direct.Args, "--gc-sections", "--icf=safe", "--export-dynamic", "-S")
+	assertContainsSeq(t, direct.Args, "-m", "aarch64linux")
+	assertContainsSeq(t, direct.Args, "-soname", "libplug.so")
+	assertContainsAll(t, direct.Args, "-shared", "--gc-sections", "--icf=safe", "--export-dynamic", "-S")
 	assertContainsSeq(t, direct.Args, "-z", "pack-relative-relocs")
 	assertContainsSeq(t, direct.Args, "-rpath", "/opt/lib")
 
+	// Non-lld linker omits lld-only flags.
 	bfd, err := PlanLink(Config{
 		Target: &target.Spec{GOOS: "linux", GOARCH: "amd64"},
 		Tools:  &toolchain.NativeToolchain{Clang: "clang", Linker: "bfd"},
@@ -193,7 +299,7 @@ func TestPlanLinkLinux(t *testing.T) {
 	if err != nil {
 		t.Fatalf("PlanLink bfd: %v", err)
 	}
-	assertContainsAll(t, bfd.Args, "-fuse-ld=bfd", "-Wl,--gc-sections")
+	assertContainsAll(t, bfd.Args, "--target=x86_64-unknown-linux-gnu", "-fuse-ld=bfd", "-Wl,--gc-sections")
 	if slices.Contains(bfd.Args, "-Wl,-z,pack-relative-relocs") || slices.Contains(bfd.Args, "-Wl,--icf=safe") {
 		t.Fatalf("unexpected lld-only flags for bfd linker: %v", bfd.Args)
 	}
@@ -206,15 +312,12 @@ func TestPlanLinkWindowsWasmEmbeddedArchive(t *testing.T) {
 		Strip: true, LibDirs: []string{`C:\sdk\lib`}, Libs: []string{"kernel32", "ws2_32.lib"},
 		Inputs: []Input{{Path: "main.obj"}}, KeepSymbols: []string{"DllMain"},
 	})
-	if err != nil {
-		t.Fatalf("PlanLink windows direct: %v", err)
-	}
-	if winDirect.Tool != "lld-link" || winDirect.ResponseFile != "" {
-		t.Fatalf("unexpected windows direct plan: tool=%q rsp=%q", winDirect.Tool, winDirect.ResponseFile)
+	if err != nil || winDirect.Tool != "lld-link" || winDirect.ResponseFile != "" || winDirect.ResponseBody != "" {
+		t.Fatalf("unexpected windows direct plan: tool=%q rsp=%q err=%v", winDirect.Tool, winDirect.ResponseFile, err)
 	}
 	assertContainsAll(t, winDirect.Args, "/OUT:app.dll", "/MACHINE:X64", "/DLL", "/OPT:REF", "/OPT:ICF", "/DEBUG:NONE", "/INCLUDE:DllMain", `/LIBPATH:C:\sdk\lib`, "kernel32.lib", "ws2_32.lib")
 
-	// Windows @link.rsp with spaces, quotes, and backslashes round-trip.
+	// Windows @rsp: ResponseBody populated, ResponseFile left empty (private per-Link staging), exact quoting round-trip.
 	winRsp, err := PlanLink(Config{
 		Target: &target.Spec{GOOS: "windows", GOARCH: "arm64"}, WorkDir: "/tmp/winwork",
 		Output: `C:\Out Dir\hello.exe`,
@@ -229,9 +332,9 @@ func TestPlanLinkWindowsWasmEmbeddedArchive(t *testing.T) {
 	if err != nil {
 		t.Fatalf("PlanLink windows rsp: %v", err)
 	}
-	wantRsp := filepath.Join("/tmp/winwork", "link.rsp")
-	if winRsp.ResponseFile != wantRsp || !slices.Equal(winRsp.Args, []string{"@" + wantRsp}) {
-		t.Fatalf("unexpected rsp plan: file=%q args=%v", winRsp.ResponseFile, winRsp.Args)
+	if winRsp.ResponseFile != "" || len(winRsp.Args) != 0 || winRsp.ResponseBody == "" {
+		t.Fatalf("expected staging-independent rsp plan (empty ResponseFile & Args, non-empty ResponseBody), got file=%q args=%v bodyLen=%d",
+			winRsp.ResponseFile, winRsp.Args, len(winRsp.ResponseBody))
 	}
 	if parsed := tokenizeWindowsResponseFile(winRsp.ResponseBody); !slices.Equal(parsed, winRsp.DirectArgs) {
 		t.Fatalf("response file round-trip mismatch:\nbody:\n%s\ngot:  %q\nwant: %q", winRsp.ResponseBody, parsed, winRsp.DirectArgs)
@@ -258,7 +361,7 @@ func TestPlanLinkWindowsWasmEmbeddedArchive(t *testing.T) {
 	}
 	assertContainsAll(t, w64.Args, "-mwasm64", "--gc-sections", "--no-entry", "--strip-all")
 
-	// Embedded ld.lld + Xtensa esp-clang.
+	// Embedded direct ld.lld + Embedded clang driver wrapping Target.LDFlags cleanly.
 	emb, err := PlanLink(Config{
 		Target: &target.Spec{GOOS: "none", GOARCH: "arm", Triple: "thumbv7em-none-eabihf", Linker: "ld.lld", LinkerScript: "board.ld", LDFlags: []string{"--emit-relocs", "--gc-sections"}},
 		Output: "fw.elf", Inputs: []Input{{Path: "start.o"}, {Path: "main.o"}},
@@ -269,15 +372,32 @@ func TestPlanLinkWindowsWasmEmbeddedArchive(t *testing.T) {
 	assertContainsAll(t, emb.Args, "-nostdlib", "--gc-sections", "--emit-relocs")
 	assertContainsSeq(t, emb.Args, "-T", "board.ld")
 
+	embClang, err := PlanLink(Config{
+		Target: &target.Spec{
+			GOOS: "none", GOARCH: "riscv32",
+			LDFlags: []string{"--gc-sections", "--build-id=none", "-melf32lriscv", "-T", "mcu.ld"},
+		},
+		Tools:  &toolchain.NativeToolchain{Clang: "/opt/llvm/bin/clang"},
+		Output: "mcu.elf", Inputs: []Input{{Path: "app.o"}},
+	})
+	if err != nil || embClang.Tool != "/opt/llvm/bin/clang" {
+		t.Fatalf("PlanLink embedded clang unexpected: tool=%q err=%v", embClang.Tool, err)
+	}
+	assertContainsAll(t, embClang.Args, "--target=riscv32-unknown-none-elf", "-nostdlib", "-Wl,--gc-sections", "-Wl,--build-id=none", "-Wl,-melf32lriscv")
+	assertContainsSeq(t, embClang.Args, "-T", "mcu.ld")
+	if countOccurrences(embClang.Args, "-Wl,--gc-sections") != 1 || slices.Contains(embClang.Args, "--gc-sections") {
+		t.Fatalf("unexpected --gc-sections on embedded clang: %v", embClang.Args)
+	}
+
 	esp, err := PlanLink(Config{
-		Target: &target.Spec{GOOS: "linux", GOARCH: "arm", Triple: "xtensa-esp32-elf", BuildTags: []string{"baremetal"}},
+		Target: &target.Spec{GOOS: "linux", GOARCH: "arm", Triple: "xtensa-esp32-elf", BuildTags: []string{"baremetal"}, LDFlags: []string{"--gc-sections", "--build-id=none"}},
 		Tools:  &toolchain.NativeToolchain{EspClang: "/opt/esp/bin/esp-clang"},
 		Output: "esp.elf", LinkerScript: "esp32.ld", Inputs: []Input{{Path: "app.o"}},
 	})
 	if err != nil || esp.Tool != "/opt/esp/bin/esp-clang" {
 		t.Fatalf("PlanLink xtensa unexpected: tool=%q err=%v", esp.Tool, err)
 	}
-	assertContainsAll(t, esp.Args, "--target=xtensa-esp32-elf", "-nostdlib", "-Wl,--gc-sections")
+	assertContainsAll(t, esp.Args, "--target=xtensa-esp32-elf", "-nostdlib", "-Wl,--gc-sections", "-Wl,--build-id=none")
 	assertContainsSeq(t, esp.Args, "-T", "esp32.ld")
 
 	// BuildModeCArchive.
@@ -313,16 +433,45 @@ func TestConfigDigestAndInputDigests(t *testing.T) {
 	diffOut.Output = "/tmp/b/other"
 	p2, _ := PlanLink(diffOut)
 	if ConfigDigest(p1) != ConfigDigest(p2) {
-		t.Fatal("ConfigDigest changed when only Output path changed")
+		t.Fatal("ConfigDigest changed when only executable Output path changed")
 	}
 
+	// Shared libraries: output-dir-invariant for same basename, distinct for different basenames via -install_name/-soname.
+	sh1, _ := PlanLink(Config{
+		Target: &target.Spec{GOOS: "darwin", GOARCH: "arm64"}, Tools: &toolchain.NativeToolchain{SDKPath: "/SDK"},
+		Output: "/tmp/dir1/liba.dylib", BuildMode: BuildModeCShared, Inputs: []Input{{Path: "a.o"}},
+	})
+	sh2, _ := PlanLink(Config{
+		Target: &target.Spec{GOOS: "darwin", GOARCH: "arm64"}, Tools: &toolchain.NativeToolchain{SDKPath: "/SDK"},
+		Output: "/tmp/dir2/liba.dylib", BuildMode: BuildModeCShared, Inputs: []Input{{Path: "a.o"}},
+	})
+	sh3, _ := PlanLink(Config{
+		Target: &target.Spec{GOOS: "darwin", GOARCH: "arm64"}, Tools: &toolchain.NativeToolchain{SDKPath: "/SDK"},
+		Output: "/tmp/dir1/libb.dylib", BuildMode: BuildModeCShared, Inputs: []Input{{Path: "a.o"}},
+	})
+	if ConfigDigest(sh1) != ConfigDigest(sh2) {
+		t.Fatal("shared lib ConfigDigest changed when only parent directory changed")
+	}
+	if ConfigDigest(sh1) == ConfigDigest(sh3) {
+		t.Fatal("shared lib ConfigDigest did not distinguish liba.dylib vs libb.dylib")
+	}
+
+	// ToolchainFingerprint must affect ConfigDigest.
+	fpA := *p1
+	fpB := *p1
+	fpA.ToolchainFingerprint = sha256.Sum256([]byte("toolchain-v1"))
+	fpB.ToolchainFingerprint = sha256.Sum256([]byte("toolchain-v2"))
+	if ConfigDigest(&fpA) == ConfigDigest(&fpB) {
+		t.Fatal("ConfigDigest ignored ToolchainFingerprint difference")
+	}
+
+	// Reordered inputs and frameworks must change ConfigDigest.
 	reordered := base
 	reordered.Inputs = []Input{{Path: "b.o"}, {Path: "a.o"}}
 	p3, _ := PlanLink(reordered)
 	if ConfigDigest(p1) == ConfigDigest(p3) {
 		t.Fatal("ConfigDigest ignored input ordering change")
 	}
-
 	reorderedFw := base
 	reorderedFw.Frameworks = []string{"Security", "CoreFoundation"}
 	p4, _ := PlanLink(reorderedFw)
@@ -368,6 +517,23 @@ func TestConfigDigestAndInputDigests(t *testing.T) {
 	}
 }
 
+type countingReadSeeker struct {
+	r         *bytes.Reader
+	bytesRead int
+	seeks     int
+}
+
+func (c *countingReadSeeker) Read(p []byte) (int, error) {
+	n, err := c.r.Read(p)
+	c.bytesRead += n
+	return n, err
+}
+
+func (c *countingReadSeeker) Seek(offset int64, whence int) (int64, error) {
+	c.seeks++
+	return c.r.Seek(offset, whence)
+}
+
 func TestInspectArchiveMembers(t *testing.T) {
 	dir := t.TempDir()
 
@@ -402,6 +568,34 @@ func TestInspectArchiveMembers(t *testing.T) {
 		t.Fatalf("BSD members = %v, err = %v", got, err)
 	}
 
+	// Verify seekable reader skips large member payloads via Seek without reading them.
+	var big bytes.Buffer
+	big.WriteString("!<arch>\n")
+	writeArMember(&big, "one.o", bytes.Repeat([]byte{'A'}, 4097)) // odd size -> padded
+	writeArMember(&big, "two.o", bytes.Repeat([]byte{'B'}, 4096))
+	crs := &countingReadSeeker{r: bytes.NewReader(big.Bytes())}
+	gotBig, err := parseArchiveMembers(crs, -1)
+	if err != nil || !slices.Equal(gotBig, []string{"one.o", "two.o"}) {
+		t.Fatalf("seekable parse = %v, err = %v", gotBig, err)
+	}
+	wantHeaderBytes := len(arMagic) + 2*arHeaderSize
+	if crs.bytesRead != wantHeaderBytes {
+		t.Fatalf("seekable archive read %d bytes, want exactly %d (magic + headers only)", crs.bytesRead, wantHeaderBytes)
+	}
+	if crs.seeks < 2 {
+		t.Fatalf("expected payload skips via Seek, got %d seeks", crs.seeks)
+	}
+	// Truncated seekable archive must still fail.
+	truncRS := &countingReadSeeker{r: bytes.NewReader(big.Bytes()[:len(big.Bytes())-100])}
+	if _, err := parseArchiveMembers(truncRS, -1); err == nil {
+		t.Fatal("expected error for truncated seekable archive")
+	}
+	// Non-seekable streaming reader must also work cleanly.
+	gotStream, err := parseArchiveMembers(struct{ io.Reader }{bytes.NewReader(big.Bytes())}, -1)
+	if err != nil || !slices.Equal(gotStream, []string{"one.o", "two.o"}) {
+		t.Fatalf("streaming parse = %v, err = %v", gotStream, err)
+	}
+
 	// Empty valid archive.
 	emptyPath := filepath.Join(dir, "empty.a")
 	if err := os.WriteFile(emptyPath, []byte("!<arch>\n"), 0o644); err != nil {
@@ -412,7 +606,7 @@ func TestInspectArchiveMembers(t *testing.T) {
 	}
 
 	// Malformed & truncated archives must return an error.
-	hdr := func(name string, size string, trailer string) []byte {
+	hdr := func(name, size, trailer string) []byte {
 		return []byte(fmt.Sprintf("!<arch>\n%-16s%-12d%-6d%-6d%-8o%-10s%s", name, 0, 0, 0, 0o644, size, trailer))
 	}
 	for _, tc := range []struct {
@@ -437,6 +631,76 @@ func TestInspectArchiveMembers(t *testing.T) {
 		}
 		if got, err := InspectArchiveMembers(p); err == nil {
 			t.Errorf("malformed %s: expected error, got %v", tc.name, got)
+		}
+	}
+}
+
+func TestLinkFallbackArchiverErrorAndStagedRsp(t *testing.T) {
+	if runtime.GOOS == "wasip1" || runtime.GOOS == "js" || runtime.GOOS == "windows" {
+		t.Skip("shell-script mock tools require Unix host")
+	}
+
+	// 1. Primary archiver (llvm-ar) missing -> fallback ar runs and fails -> real fallback error surfaced.
+	binDir := t.TempDir()
+	mockAr := filepath.Join(binDir, "ar")
+	if err := os.WriteFile(mockAr, []byte("#!/bin/sh\necho 'mock-ar: corrupt object input' >&2\nexit 1\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", binDir)
+	workDir := t.TempDir()
+	_, err := Link(context.Background(), Config{
+		Target:    &target.Spec{GOOS: "linux", GOARCH: "amd64"},
+		Output:    filepath.Join(workDir, "libfail.a"),
+		BuildMode: BuildModeCArchive,
+		Inputs:    []Input{{Path: "bad.bc", Kind: InputBitcode}}, // picks llvm-ar -> missing -> falls back to ar
+	})
+	if err == nil {
+		t.Fatal("expected fallback archiver failure, got nil")
+	}
+	if errors.Is(err, exec.ErrNotFound) || !strings.Contains(err.Error(), "mock-ar: corrupt object input") {
+		t.Fatalf("expected surfaced fallback error, got: %v", err)
+	}
+
+	// 2. Windows @rsp staging executes private per-invocation @<tmpDir>/link.rsp and cleans it up.
+	mockLld := filepath.Join(binDir, "mock-lld-link")
+	script := `#!/bin/sh
+set -e
+rsp="${1#@}"
+[ -f "$rsp" ] || { echo "missing rsp: $1" >&2; exit 2; }
+out=""
+while IFS= read -r line; do
+  case "$line" in
+    /OUT:*) out="${line#/OUT:}" ;;
+    \"/OUT:*) out="${line#\"/OUT:}"; out="${out%\"}" ;;
+  esac
+done < "$rsp"
+[ -n "$out" ] || { echo "missing /OUT in rsp" >&2; exit 3; }
+printf 'PE-OK' > "$out"
+`
+	if err := os.WriteFile(mockLld, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	outExe := filepath.Join(workDir, "hello.exe")
+	res, err := Link(context.Background(), Config{
+		Target:                &target.Spec{GOOS: "windows", GOARCH: "amd64"},
+		Tools:                 &toolchain.NativeToolchain{Linker: mockLld},
+		Output:                outExe,
+		Inputs:                []Input{{Path: "a.obj"}, {Path: "b.obj"}},
+		ResponseFileThreshold: 1,
+	})
+	if err != nil {
+		t.Fatalf("staged @rsp Link failed: %v", err)
+	}
+	if res.Plan.ResponseFile != "" || res.Plan.ResponseBody == "" || len(res.Plan.Args) != 0 {
+		t.Fatalf("unexpected Result.Plan after @rsp link: file=%q args=%v", res.Plan.ResponseFile, res.Plan.Args)
+	}
+	if res.OutputDigest != sha256.Sum256([]byte("PE-OK")) || res.OutputSize != 5 {
+		t.Fatalf("unexpected output digest/size: %x / %d", res.OutputDigest, res.OutputSize)
+	}
+	entries, _ := os.ReadDir(workDir)
+	for _, e := range entries {
+		if strings.HasPrefix(e.Name(), ".llgo-link-") || e.Name() == "link.rsp" {
+			t.Fatalf("leaked staging/rsp file %s", e.Name())
 		}
 	}
 }
@@ -523,17 +787,17 @@ func TestLinkHostEndToEnd(t *testing.T) {
 		}
 	}
 
-	// On macOS, verify direct /usr/bin/ld linking with real SDKPath.
+	// On macOS, verify direct /usr/bin/ld linking (including symbolic Linker: "ld64").
 	if runtime.GOOS == "darwin" {
 		if sdkOut, err := exec.Command("xcrun", "--show-sdk-path").Output(); err == nil {
 			if sdkPath := strings.TrimSpace(string(sdkOut)); sdkPath != "" {
 				directBin := filepath.Join(dir, "direct_ld")
 				dRes, err := Link(context.Background(), Config{
-					Target: hostTarget, Tools: &toolchain.NativeToolchain{Linker: "/usr/bin/ld", SDKPath: sdkPath},
+					Target: hostTarget, Tools: &toolchain.NativeToolchain{Linker: "ld64", SDKPath: sdkPath},
 					Output: directBin, Inputs: []Input{{Path: obj42}},
 				})
 				if err != nil {
-					t.Fatalf("direct /usr/bin/ld Link: %v", err)
+					t.Fatalf("direct ld64 Link: %v", err)
 				}
 				if dRes.Plan.Tool != "/usr/bin/ld" || runExitCode(t, directBin) != 42 {
 					t.Fatalf("direct ld unexpected tool=%q", dRes.Plan.Tool)

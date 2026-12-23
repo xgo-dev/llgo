@@ -23,7 +23,8 @@ const (
 // short POSIX/GNU names, BSD extended names ("#1/<len>"), and GNU long names
 // ("/<offset>" referencing the "//" string table), while skipping symbol table
 // pseudo-members ("/", "/SYM64/", "__.SYMDEF*"). Truncated or malformed
-// archives return an error.
+// archives return an error. Seekable files skip member payloads via Seek
+// without reading object bodies through userspace.
 func InspectArchiveMembers(path string) ([]string, error) {
 	f, err := os.Open(path)
 	if err != nil {
@@ -43,6 +44,19 @@ func InspectArchiveMembers(path string) ([]string, error) {
 }
 
 func parseArchiveMembers(r io.Reader, fileSize int64) ([]string, error) {
+	rs, seekable := r.(io.ReadSeeker)
+	if seekable && fileSize < 0 {
+		cur, err := rs.Seek(0, io.SeekCurrent)
+		if err == nil {
+			end, err := rs.Seek(0, io.SeekEnd)
+			if err == nil && end >= cur {
+				if _, err := rs.Seek(cur, io.SeekStart); err == nil {
+					fileSize = end - cur
+				}
+			}
+		}
+	}
+
 	var magic [len(arMagic)]byte
 	if _, err := io.ReadFull(r, magic[:]); err != nil {
 		return nil, fmt.Errorf("truncated archive magic: %w", err)
@@ -162,12 +176,24 @@ func parseArchiveMembers(r io.Reader, fileSize int64) ([]string, error) {
 			}
 		}
 
+		// Unix archives align every member header on a 2-byte boundary.
+		if seekable && knownSize {
+			var pad uint64
+			if memberSize&1 == 1 && offset+memberSize < totalSize {
+				pad = 1
+			}
+			if err := seekForward(rs, remaining+pad); err != nil {
+				return nil, fmt.Errorf("seek past member payload at offset %d: %w", offset, err)
+			}
+			offset += memberSize + pad
+			continue
+		}
+
 		if err := discardExact(r, remaining); err != nil {
 			return nil, fmt.Errorf("truncated member payload at offset %d: %w", offset, err)
 		}
 		offset += memberSize
 
-		// Unix archives align every member header on a 2-byte boundary.
 		if memberSize&1 == 1 {
 			var pad [1]byte
 			n, err := io.ReadFull(r, pad[:])
@@ -180,6 +206,17 @@ func parseArchiveMembers(r io.Reader, fileSize int64) ([]string, error) {
 			offset++
 		}
 	}
+}
+
+func seekForward(rs io.ReadSeeker, n uint64) error {
+	for n > 0 {
+		step := int64(min(n, uint64(math.MaxInt64)))
+		if _, err := rs.Seek(step, io.SeekCurrent); err != nil {
+			return err
+		}
+		n -= uint64(step)
+	}
+	return nil
 }
 
 func lookupGNULongName(table []byte, off uint64) (string, error) {
