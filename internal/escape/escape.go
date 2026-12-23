@@ -7,7 +7,6 @@ package escape
 import (
 	"fmt"
 	"io"
-	"math"
 
 	"github.com/xgo-dev/llgo/internal/goir"
 	"github.com/xgo-dev/llgo/internal/ipa"
@@ -66,42 +65,6 @@ func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) error {
 	return nil
 }
 
-type valueEdit struct {
-	vid       ssa.ValueID
-	rewriteOp goir.Op
-	newFlags  goir.ValueFlags
-}
-
-func isAllocSite(v goir.Value) bool {
-	switch v.Op() {
-	case goir.OpAlloc, goir.OpHeapAlloc, goir.OpSliceMake, goir.OpMapMake,
-		goir.OpMakeClosure, goir.OpMakeIface:
-		return true
-	case goir.OpConvert:
-		return isStringToBytes(v)
-	}
-	return false
-}
-
-func resultDataType(v goir.Value) goir.Type {
-	t := v.Type()
-	if t.IsTuple() && t.NumTupleElems() >= 2 && t.TupleElem(t.NumTupleElems()-1).IsMemory() {
-		return t.TupleElem(0)
-	}
-	return t
-}
-
-func isStringToBytes(v goir.Value) bool {
-	if v.Op() != goir.OpConvert || v.NumArgs() < 1 {
-		return false
-	}
-	if v.Arg(0).Type().Kind() != goir.TypeString {
-		return false
-	}
-	rt := resultDataType(v)
-	return rt.Valid() && rt.Kind() == goir.TypeSlice && rt.Elem().Kind() == goir.TypeUint8
-}
-
 func analyzeFunc(pkg *goir.Package, fn goir.Func, facts *ipa.ProgramFacts, opts Options) []valueEdit {
 	dt := ssa.BuildDomTreeWithCache(fn, opts.Cache)
 	rpo := dt.RPO()
@@ -138,10 +101,6 @@ func analyzeFunc(pkg *goir.Package, fn goir.Func, facts *ipa.ProgramFacts, opts 
 	}
 
 	// Pre-index OpSelectN projections per call/tuple instruction by slot index.
-	type slotProj struct {
-		slot int
-		vid  ssa.ValueID
-	}
 	callProjs := make(map[ssa.ValueID][]slotProj)
 	for _, bid := range rpo {
 		b := fn.Block(bid)
@@ -164,84 +123,6 @@ func analyzeFunc(pkg *goir.Package, fn goir.Func, facts *ipa.ProgramFacts, opts 
 		}
 	}
 
-	// resolveStoreRoots finds root base value(s) behind an address derivation chain
-	// and reports whether storing through dst automatically escapes to caller/heap.
-	resolveStoreRoots := func(dst ssa.ValueID) (roots []ssa.ValueID, sinkEscapes bool) {
-		visited := make(map[ssa.ValueID]bool, 4)
-		stack := []ssa.ValueID{dst}
-		for len(stack) > 0 {
-			cur := stack[len(stack)-1]
-			stack = stack[:len(stack)-1]
-			if cur == ssa.NoValue || visited[cur] {
-				continue
-			}
-			visited[cur] = true
-			cv := fn.Value(cur)
-			switch cv.Op() {
-			case goir.OpFieldAddr, goir.OpIndexAddr, goir.OpPtrAdd,
-				goir.OpSliceSub, goir.OpSlicePtr, goir.OpStringPtr,
-				goir.OpIfaceData, goir.OpTypeAssert, goir.OpClosureEnv:
-				if cv.NumArgs() > 0 {
-					stack = append(stack, cv.ArgID(0))
-				}
-			case goir.OpSelectN:
-				if cv.NumArgs() > 0 {
-					src := cv.Arg(0)
-					if isAllocSite(src) || src.Op() == goir.OpSliceSub || src.Op() == goir.OpSliceAppend {
-						stack = append(stack, src.ID())
-					} else {
-						sinkEscapes = true
-					}
-				}
-			case goir.OpPhi:
-				for ai := range cv.NumArgs() {
-					stack = append(stack, cv.ArgID(ai))
-				}
-			case goir.OpAlloc, goir.OpHeapAlloc, goir.OpSliceMake, goir.OpMapMake,
-				goir.OpMakeClosure, goir.OpMakeIface:
-				roots = append(roots, cur)
-			case goir.OpConvert:
-				if isStringToBytes(cv) {
-					roots = append(roots, cur)
-				} else if cv.NumArgs() > 0 {
-					stack = append(stack, cv.ArgID(0))
-				}
-			default:
-				// OpParam, OpGlobalAddr, OpLoad, OpCall result, etc.: storing into it escapes.
-				sinkEscapes = true
-			}
-		}
-		return roots, sinkEscapes
-	}
-
-	applyCallEscape := func(callVal goir.Value, es ipa.EscapeSummary) {
-		projs := callProjs[callVal.ID()]
-		for ai := range callVal.NumArgs() {
-			arg := callVal.ArgID(ai)
-			if es.ParamEscapes(ai) {
-				escapes[arg] = true
-			}
-			if !es.ParamReadOnly(ai) {
-				mutated[arg] = true
-			}
-			if es.ParamAliasesReturn(ai) {
-				if !es.HasExactReturnSlots(ai) {
-					// Coarse fallback: param may flow into ANY return slot of this call.
-					for _, p := range projs {
-						addFlow(arg, p.vid)
-					}
-				} else {
-					// Exact per-return-slot precision.
-					for _, p := range projs {
-						if es.ParamAliasesReturnSlot(ai, p.slot) {
-							addFlow(arg, p.vid)
-						}
-					}
-				}
-			}
-		}
-	}
-
 	// Track store pairs and per-root stored values / pointer loads so loading a
 	// pointer back out of a non-escaping local container still propagates escape.
 	type storeEdge struct {
@@ -255,7 +136,7 @@ func analyzeFunc(pkg *goir.Package, fn goir.Func, facts *ipa.ProgramFacts, opts 
 	recordStore := func(dst, val ssa.ValueID) {
 		mutated[dst] = true
 		addFlow(val, dst)
-		roots, sinkEsc := resolveStoreRoots(dst)
+		roots, sinkEsc := resolveStoreRoots(fn, dst)
 		if sinkEsc {
 			escapes[val] = true
 		}
@@ -270,7 +151,7 @@ func analyzeFunc(pkg *goir.Package, fn goir.Func, facts *ipa.ProgramFacts, opts 
 		if !fn.Value(loadedVal).Type().HasPointers() {
 			return
 		}
-		roots, _ := resolveStoreRoots(ptr)
+		roots, _ := resolveStoreRoots(fn, ptr)
 		for _, r := range roots {
 			loadedFromRoot[r] = append(loadedFromRoot[r], loadedVal)
 		}
@@ -296,7 +177,7 @@ func analyzeFunc(pkg *goir.Package, fn goir.Func, facts *ipa.ProgramFacts, opts 
 					switch src.Op() {
 					case goir.OpCall, goir.OpIfaceCall, goir.OpCallIndirect,
 						goir.OpForeignCall, goir.OpPyCall, goir.OpChanRecv:
-						// Call return-slot flow is handled by applyCallEscape.
+						// Call return-slot flow is handled by applyCallEscapeSummary.
 					case goir.OpLoad, goir.OpMapLookup:
 						// Reading through a pointer does not make the pointer itself escape,
 						// but a pointer loaded out of a local container aliases stored pointers.
@@ -453,12 +334,11 @@ func analyzeFunc(pkg *goir.Package, fn goir.Func, facts *ipa.ProgramFacts, opts 
 					}
 					continue
 				}
-				es := facts.Func(calleeSym).Escape()
-				applyCallEscape(v, es)
+				applyCallEscapeSummary(v, facts.Func(calleeSym).Escape(), callProjs[vid], escapes, mutated, addFlow)
 
 			case goir.OpIfaceCall:
 				sf := facts.IfaceSlotForPkg(pkg.PkgPath(), v.SymName())
-				applyCallEscape(v, sf.Escape())
+				applyCallEscapeSummary(v, sf.Escape(), callProjs[vid], escapes, mutated, addFlow)
 
 			case goir.OpCallIndirect, goir.OpForeignCall, goir.OpPyCall:
 				for ai := range v.NumArgs() {
@@ -544,182 +424,58 @@ func analyzeFunc(pkg *goir.Package, fn goir.Func, facts *ipa.ProgramFacts, opts 
 	propagateBackward(escapes, flowsFrom)
 	propagateBackward(mutated, flowsFrom)
 
-	// Pass 4: Assign final placement, stack caps (64 KiB single / 128 KiB cumulative),
-	// FlagNoScan, FlagDStack, and FlagStackMap in deterministic RPO order.
-	var funcStackUsed int64
-	var edits []valueEdit
+	// Pass 4: Assign final placement, stack caps, and allocation flags.
+	return assignAllocPlacement(pkg, fn, allocSites, escapes, mutated, opts)
+}
 
-	for _, allocID := range allocSites {
-		v := fn.Value(allocID)
-		esc := escapes[allocID]
-		mut := mutated[allocID]
-		origOp := v.Op()
-		origFlags := v.Flags()
-		newOp := origOp
-		newFlags := origFlags
-
-		switch origOp {
-		case goir.OpAlloc, goir.OpHeapAlloc:
-			objT := allocElemType(pkg, v)
-			if !objT.Valid() {
-				// Unknown element type/size: conservatively keep on heap and assume pointers.
-				newOp = goir.OpHeapAlloc
-				newFlags &^= goir.FlagNoScan | goir.FlagDStack
-				diagf(opts, "%s: %s escapes to heap (unknown element type)\n", fn.Sym(), allocID)
-				break
-			}
-			objBytes := objT.Size()
-			if !objT.HasPointers() {
-				newFlags |= goir.FlagNoScan
-			} else {
-				newFlags &^= goir.FlagNoScan
-			}
-
-			if !esc && objBytes >= 0 && objBytes <= MaxStackObjBytes && funcStackUsed <= MaxFuncStackBytes-objBytes {
-				newOp = goir.OpAlloc
-				funcStackUsed += objBytes
-				if objBytes >= DStackMinBytes {
-					newFlags |= goir.FlagDStack
-				} else {
-					newFlags &^= goir.FlagDStack
-				}
-				diagf(opts, "%s: %s does not escape (stack %dB)\n", fn.Sym(), allocID, objBytes)
-			} else {
-				newOp = goir.OpHeapAlloc
-				newFlags &^= goir.FlagDStack
-				diagf(opts, "%s: %s escapes to heap (%dB)\n", fn.Sym(), allocID, objBytes)
-			}
-
-		case goir.OpSliceMake:
-			sliceT := resultDataType(v)
-			var elemT goir.Type
-			if sliceT.Valid() && sliceT.Kind() == goir.TypeSlice {
-				elemT = sliceT.Elem()
-			} else if v.AuxType() != 0 {
-				t := pkg.Type(v.AuxType())
-				if t.Kind() == goir.TypeSlice {
-					elemT = t.Elem()
-				} else {
-					elemT = t
-				}
-			}
-			if elemT.Valid() && !elemT.HasPointers() {
-				newFlags |= goir.FlagNoScan
-			} else {
-				newFlags &^= goir.FlagNoScan
-			}
-
-			promoted := false
-			if !esc && elemT.Valid() {
-				if capN, ok := sliceMakeConstCap(fn, v); ok {
-					elemSize := elemT.Size()
-					if capN == 0 || elemSize == 0 || capN <= MaxStackObjBytes/elemSize {
-						backingBytes := capN * elemSize
-						if backingBytes <= MaxStackObjBytes && funcStackUsed <= MaxFuncStackBytes-backingBytes {
-							funcStackUsed += backingBytes
-							newFlags |= goir.FlagDStack
-							promoted = true
-							diagf(opts, "%s: %s slice does not escape (stack/dstack %dB)\n", fn.Sym(), allocID, backingBytes)
-						}
-					}
-				}
-			}
-			if !promoted {
-				newFlags &^= goir.FlagDStack
-				diagf(opts, "%s: %s slice escapes to heap\n", fn.Sym(), allocID)
-			}
-
-		case goir.OpMapMake:
-			mapT := resultDataType(v)
-			if (!mapT.Valid() || mapT.Kind() != goir.TypeMap) && v.AuxType() != 0 {
-				mapT = pkg.Type(v.AuxType())
-			}
-			if mapT.Valid() && mapT.Kind() == goir.TypeMap && !mapT.Key().HasPointers() && !mapT.Elem().HasPointers() {
-				newFlags |= goir.FlagNoScan
-			} else {
-				newFlags &^= goir.FlagNoScan
-			}
-			promoted := false
-			if !esc && mapT.Valid() && mapT.Kind() == goir.TypeMap && isSmallMapHint(fn, v) {
-				mapBytes := estimateStackMapBytes(pkg, mapT)
-				if mapBytes <= MaxStackObjBytes && funcStackUsed <= MaxFuncStackBytes-mapBytes {
-					funcStackUsed += mapBytes
-					newFlags |= goir.FlagStackMap
-					promoted = true
-					diagf(opts, "%s: %s small map does not escape (stack map %dB)\n", fn.Sym(), allocID, mapBytes)
-				}
-			}
-			if !promoted {
-				newFlags &^= goir.FlagStackMap
-			}
-
-		case goir.OpMakeClosure:
-			hasPtrs := false
-			envBytes := pkg.WordSize()
-			for ai := range v.NumArgs() {
-				at := v.Arg(ai).Type()
-				if at.HasPointers() {
-					hasPtrs = true
-				}
-				if at.Size() > math.MaxInt64-envBytes {
-					envBytes = math.MaxInt64
-				} else {
-					envBytes += at.Size()
-				}
-			}
-			if !hasPtrs {
-				newFlags |= goir.FlagNoScan
-			} else {
-				newFlags &^= goir.FlagNoScan
-			}
-			if !esc && envBytes <= MaxStackObjBytes && funcStackUsed <= MaxFuncStackBytes-envBytes {
-				funcStackUsed += envBytes
-				newFlags |= goir.FlagDStack
-			} else {
-				newFlags &^= goir.FlagDStack
-			}
-
-		case goir.OpMakeIface:
-			var concT goir.Type
-			if v.AuxType() != 0 {
-				concT = pkg.Type(v.AuxType())
-			} else if v.NumArgs() > 0 {
-				concT = v.Arg(0).Type()
-			}
-			if concT.Valid() && !concT.HasPointers() {
-				newFlags |= goir.FlagNoScan
-			} else {
-				newFlags &^= goir.FlagNoScan
-			}
-			if !esc && concT.Valid() && concT.Size() <= MaxStackObjBytes && funcStackUsed <= MaxFuncStackBytes-concT.Size() {
-				funcStackUsed += concT.Size()
-				newFlags |= goir.FlagDStack
-			} else {
-				newFlags &^= goir.FlagDStack
-			}
-
-		case goir.OpConvert:
-			// string -> []byte conversion: zero-copy when both non-escaping AND read-only!
-			newFlags |= goir.FlagNoScan
-			if !esc && !mut {
-				newFlags |= goir.FlagDStack
-				diagf(opts, "%s: %s string-to-bytes does not escape (zero-copy read-only)\n", fn.Sym(), allocID)
-			} else {
-				newFlags &^= goir.FlagDStack
-				diagf(opts, "%s: %s string-to-bytes requires heap copy (esc=%v mut=%v)\n", fn.Sym(), allocID, esc, mut)
-			}
+// resolveStoreRoots finds root base value(s) behind an address derivation chain
+// and reports whether storing through dst automatically escapes to caller/heap.
+func resolveStoreRoots(fn goir.Func, dst ssa.ValueID) (roots []ssa.ValueID, sinkEscapes bool) {
+	visited := make(map[ssa.ValueID]bool, 4)
+	stack := []ssa.ValueID{dst}
+	for len(stack) > 0 {
+		cur := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
+		if cur == ssa.NoValue || visited[cur] {
+			continue
 		}
-
-		if newOp != origOp || newFlags != origFlags {
-			edits = append(edits, valueEdit{
-				vid:       allocID,
-				rewriteOp: newOp,
-				newFlags:  newFlags,
-			})
+		visited[cur] = true
+		cv := fn.Value(cur)
+		switch cv.Op() {
+		case goir.OpFieldAddr, goir.OpIndexAddr, goir.OpPtrAdd,
+			goir.OpSliceSub, goir.OpSlicePtr, goir.OpStringPtr,
+			goir.OpIfaceData, goir.OpTypeAssert, goir.OpClosureEnv:
+			if cv.NumArgs() > 0 {
+				stack = append(stack, cv.ArgID(0))
+			}
+		case goir.OpSelectN:
+			if cv.NumArgs() > 0 {
+				src := cv.Arg(0)
+				if isAllocSite(src) || src.Op() == goir.OpSliceSub || src.Op() == goir.OpSliceAppend {
+					stack = append(stack, src.ID())
+				} else {
+					sinkEscapes = true
+				}
+			}
+		case goir.OpPhi:
+			for ai := range cv.NumArgs() {
+				stack = append(stack, cv.ArgID(ai))
+			}
+		case goir.OpAlloc, goir.OpHeapAlloc, goir.OpSliceMake, goir.OpMapMake,
+			goir.OpMakeClosure, goir.OpMakeIface:
+			roots = append(roots, cur)
+		case goir.OpConvert:
+			if isStringToBytes(cv) {
+				roots = append(roots, cur)
+			} else if cv.NumArgs() > 0 {
+				stack = append(stack, cv.ArgID(0))
+			}
+		default:
+			// OpParam, OpGlobalAddr, OpLoad, OpCall result, etc.: storing into it escapes.
+			sinkEscapes = true
 		}
 	}
-
-	return edits
+	return roots, sinkEscapes
 }
 
 func propagateBackward(marked []bool, flowsFrom [][]ssa.ValueID) {
@@ -737,77 +493,5 @@ func propagateBackward(marked []bool, flowsFrom [][]ssa.ValueID) {
 				queue = append(queue, src)
 			}
 		}
-	}
-}
-
-func allocElemType(pkg *goir.Package, v goir.Value) goir.Type {
-	if v.AuxType() != 0 {
-		return pkg.Type(v.AuxType())
-	}
-	rt := resultDataType(v)
-	if rt.Valid() && rt.Kind() == goir.TypePointer {
-		return rt.Elem()
-	}
-	return goir.Type{}
-}
-
-// sliceMakeConstCap extracts the constant backing-array capacity from an
-// OpSliceMake instruction under both supported GoIR operand layouts:
-//   - 1-arg allocating form: OpSliceMake(len)          -> cap = Arg(0)
-//   - 2-arg allocating form: OpSliceMake(len, cap)     -> cap = Arg(1)
-//     (or 2-arg header form OpSliceMake(ptr, len)      -> cap = Arg(1))
-//   - 3-arg cmd/compile form: OpSliceMake(ptr, len, cap) -> cap = Arg(2)
-func sliceMakeConstCap(fn goir.Func, v goir.Value) (int64, bool) {
-	var lenArg, capArg goir.Value
-	switch v.NumArgs() {
-	case 1:
-		capArg = v.Arg(0)
-	case 2:
-		if k := v.Arg(0).Type().Kind(); k != goir.TypePointer && k != goir.TypeUnsafePtr {
-			lenArg = v.Arg(0)
-		}
-		capArg = v.Arg(1)
-	case 3:
-		lenArg = v.Arg(1)
-		capArg = v.Arg(2)
-	default:
-		return 0, false
-	}
-	if capArg.Op() != goir.OpConstInt || capArg.AuxInt() < 0 {
-		return 0, false
-	}
-	capN := capArg.AuxInt()
-	if lenArg.Valid() && lenArg.Op() == goir.OpConstInt && lenArg.AuxInt() > capN {
-		return 0, false
-	}
-	return capN, true
-}
-
-func isSmallMapHint(fn goir.Func, v goir.Value) bool {
-	if v.NumArgs() == 0 {
-		return true
-	}
-	hint := v.Arg(0)
-	return hint.Op() == goir.OpConstInt && hint.AuxInt() >= 0 && hint.AuxInt() <= MaxStackMapHint
-}
-
-func estimateStackMapBytes(pkg *goir.Package, mapT goir.Type) int64 {
-	ks := mapT.Key().Size()
-	es := mapT.Elem().Size()
-	if ks > MaxStackObjBytes/MaxStackMapHint || es > MaxStackObjBytes/MaxStackMapHint {
-		return MaxStackObjBytes + 1
-	}
-	entryBytes := MaxStackMapHint * (ks + es)
-	headerBytes := 16 + 4*pkg.WordSize()
-	total := entryBytes + headerBytes
-	if total < 64 {
-		total = 64
-	}
-	return total
-}
-
-func diagf(opts Options, format string, args ...any) {
-	if opts.Debug > 0 && opts.DiagWriter != nil {
-		fmt.Fprintf(opts.DiagWriter, format, args...)
 	}
 }

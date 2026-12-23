@@ -1,0 +1,441 @@
+package devirtualize
+
+import (
+	"fmt"
+
+	"github.com/xgo-dev/llgo/internal/goir"
+)
+
+func applyInPlaceRewrites(
+	pkg *goir.Package,
+	fn goir.Func,
+	monoSites map[uint32]monoRewrite,
+	specTargets map[uint32]specCallRewrite,
+	opts Options,
+) error {
+	fb := fn.CloneInto(pkg)
+	noMem := fb.Value(fb.InitMem()).MemoryArg()
+
+	for bi := range fb.NumBlocks() {
+		b := fb.BlockAt(bi)
+		// Snapshot original value count; InsertBefore grows the block.
+		nOrig := b.NumValues()
+		valIDs := makeSlice(noMem, nOrig)
+		for vi := range nOrig {
+			valIDs[vi] = b.ValueID(vi)
+		}
+		for _, vid := range valIDs {
+			v := fb.Value(vid)
+			key := uint32(vid)
+			if mw, ok := monoSites[key]; ok {
+				symID := pkg.AddSymbol(mw.targetSym)
+				recvTID := mapReceiverTypeID(pkg, mw.recvType, mw.crossPkg)
+				ifc := v.Arg(0)
+				recv := v.InsertBefore(goir.OpIfaceData, recvTID, 0, 0, 0, ifc.ID())
+				v.Rewrite(goir.OpCall, symID, false)
+				v.SetArg(0, recv.ID())
+				if opts.Debug > 0 && opts.DiagWriter != nil {
+					kind := "monomorphic"
+					if mw.isFactory {
+						kind = "factory"
+					}
+					fmt.Fprintf(opts.DiagWriter, "%s: devirtualized %s call -> %s\n", fn.Sym(), kind, mw.targetSym)
+				}
+				continue
+			}
+			if sw, ok := specTargets[key]; ok {
+				symID := pkg.AddSymbol(sw.specSym)
+				remArgs := makeSlice(noMem, 0)
+				for ai := range v.NumArgs() {
+					if _, bound := sw.staticParams[ai]; bound {
+						continue
+					}
+					remArgs = append(remArgs, v.ArgID(ai))
+				}
+				v.Rewrite(goir.OpCall, symID, true, remArgs...)
+			}
+		}
+	}
+
+	pkg.ReplaceFunc(fb)
+	return nil
+}
+
+// rebuildWithBimorphicDiamonds rebuilds fn in RPO order, lowering each bimorphic
+// OpIfaceCall into a guarded type-dispatch diamond while applying any monomorphic
+// and higher-order call rewrites in the same pass.
+func rebuildWithBimorphicDiamonds(
+	pkg *goir.Package,
+	fn goir.Func,
+	monoSites map[uint32]monoRewrite,
+	biSites map[uint32]biRewrite,
+	specTargets map[uint32]specCallRewrite,
+	opts Options,
+) error {
+	uptrT := findOrAddBasicType(pkg, goir.TypeUnsafePtr)
+	boolT := findOrAddBasicType(pkg, goir.TypeBool)
+
+	rpo := computeRPO(fn)
+	nOldBlocks := fn.NumBlocks()
+
+	fb := fn.CloneInto(pkg)
+	fb.ResetCFG()
+
+	// Allocate entry block (b0) and one starting block per reachable original block.
+	oldToEntry := make([]goir.Block, nOldBlocks)
+	for _, oldBi := range rpo {
+		oldToEntry[oldBi] = fb.NewBlock()
+	}
+
+	noMem := fb.Value(fb.InitMem()).MemoryArg()
+	valMap := make(map[uint32]goir.Value, fn.NumValues())
+	tupleMap := make(map[uint32][]goir.Value)
+
+	// Track which original predecessor index corresponds to each wired edge into oldTarget.
+	type wiredEdge struct {
+		oldPredIdx int
+	}
+	wiredPreds := make([][]wiredEdge, nOldBlocks)
+	emittedPhis := make([][]goir.Value, nOldBlocks)
+	oldPhis := make([][]goir.Value, nOldBlocks)
+
+	findOldPredIdx := func(oldSrcBi, oldSuccSlot, oldTgtBi int) int {
+		tb := fn.BlockAt(oldTgtBi)
+		for pi := range tb.NumPreds() {
+			pe := tb.PredEdge(pi)
+			if int(pe.Block()) == oldSrcBi && pe.Index() == oldSuccSlot {
+				return pi
+			}
+		}
+		return -1
+	}
+
+	// wireTerminator connects curExit to original block oldBi's successors,
+	// supplying PhiIncoming entries for any target block whose Phis were already emitted.
+	wireTerminator := func(oldBi int, curExit goir.Block) {
+		ob := fn.BlockAt(oldBi)
+		nSuccs := ob.NumSuccs()
+		targets := makeSlice(curExit.BlockID(), nSuccs)
+		for si := range nSuccs {
+			targets[si] = oldToEntry[int(ob.Succ(si))].BlockID()
+		}
+		controls := makeSlice(noMem, ob.NumControls())
+		for ci := range ob.NumControls() {
+			controls[ci] = valMap[uint32(ob.Control(ci))].ID()
+		}
+		var cases []int64
+		if ob.NumSwitchCases() > 0 {
+			cases = make([]int64, ob.NumSwitchCases())
+			for ci := range ob.NumSwitchCases() {
+				cases[ci] = ob.SwitchCase(ci)
+			}
+		}
+
+		spec := goir.BlockSpec{
+			Kind:     ob.Kind(),
+			Controls: controls,
+			Targets:  targets,
+			Cases:    cases,
+		}
+		for si := range nSuccs {
+			tgtOld := int(ob.Succ(si))
+			oldPredIdx := findOldPredIdx(oldBi, si, tgtOld)
+			wiredPreds[tgtOld] = append(wiredPreds[tgtOld], wiredEdge{oldPredIdx: oldPredIdx})
+			if len(emittedPhis[tgtOld]) > 0 {
+				var incomings []goir.PhiIncoming
+				for pi, newPhi := range emittedPhis[tgtOld] {
+					oldPhi := oldPhis[tgtOld][pi]
+					argVal := valMap[uint32(oldPhi.ArgID(oldPredIdx))]
+					incomings = append(incomings, goir.PhiIncoming{
+						Phi:   newPhi.ID(),
+						Value: argVal.ID(),
+					})
+				}
+				spec = spec.WithEdgePhis(si, incomings...)
+			}
+		}
+		curExit.Set(spec)
+	}
+
+	for _, oldBi := range rpo {
+		ob := fn.BlockAt(oldBi)
+		curBlk := oldToEntry[oldBi]
+
+		// 1. Emit OpPhi nodes for oldBi using all already-wired forward predecessor edges.
+		for vi := range ob.NumValues() {
+			v := ob.Value(vi)
+			if v.Op() != goir.OpPhi {
+				break
+			}
+			preds := wiredPreds[oldBi]
+			phiArgs := makeSlice(noMem, len(preds))
+			for k, wp := range preds {
+				phiArgs[k] = valMap[uint32(v.ArgID(wp.oldPredIdx))].ID()
+			}
+			newPhi := curBlk.AddPhi(v.TypeID(), phiArgs...)
+			newPhi.SetFlags(v.Flags())
+			valMap[uint32(v.ID())] = newPhi
+			emittedPhis[oldBi] = append(emittedPhis[oldBi], newPhi)
+			oldPhis[oldBi] = append(oldPhis[oldBi], v)
+		}
+
+		// 2. Emit non-Phi instructions, splitting curBlk at bimorphic OpIfaceCall sites.
+		for vi := range ob.NumValues() {
+			v := ob.Value(vi)
+			if v.Op() == goir.OpPhi {
+				continue
+			}
+			key := uint32(v.ID())
+
+			// Handle OpSelectN referencing a split/expanded tuple.
+			if v.Op() == goir.OpSelectN {
+				if elems, ok := tupleMap[uint32(v.ArgID(0))]; ok {
+					valMap[key] = elems[int(v.AuxInt())]
+					continue
+				}
+			}
+
+			// Handle bimorphic OpIfaceCall -> guarded type-dispatch diamond.
+			if bw, ok := biSites[key]; ok {
+				ifc := valMap[uint32(v.ArgID(0))]
+				curMem := valMap[uint32(v.MemoryArg())]
+				methodArgs := makeSlice(noMem, v.NumArgs()-1)
+				for ai := 1; ai < v.NumArgs(); ai++ {
+					methodArgs[ai-1] = valMap[uint32(v.ArgID(ai))].ID()
+				}
+				var resTypes []goir.TypeID
+				if v.Type().IsTuple() {
+					nRes := v.Type().NumTupleElems() - 1
+					resTypes = make([]goir.TypeID, nRes)
+					for ri := range nRes {
+						resTypes[ri] = v.Type().TupleElemID(ri)
+					}
+				}
+
+				sym1 := bw.targets[0]
+				sym2 := bw.targets[1]
+				typeSym1 := pkg.AddSymbol(typeDescSym(sym1))
+				typeSym2 := pkg.AddSymbol(typeDescSym(sym2))
+
+				dynType := curBlk.AddOp(goir.OpIfaceType, uptrT, noMem, 0, 0, 0, ifc.ID())
+				want1 := curBlk.AddOp(goir.OpGlobalAddr, uptrT, noMem, 0, typeSym1, 0)
+				cmp1 := curBlk.AddOp(goir.OpCmpEQ, boolT, noMem, 0, 0, 0, dynType.ID(), want1.ID())
+
+				bFast1 := fb.NewBlock()
+				bCheck2 := fb.NewBlock()
+				bFast2 := fb.NewBlock()
+				bFallback := fb.NewBlock()
+				bMerge := fb.NewBlock()
+
+				curBlk.Set(goir.If(cmp1.ID(), bFast1.BlockID(), bCheck2.BlockID()))
+
+				// Fast path 1: direct OpCall sym1
+				recv1 := bFast1.AddOp(goir.OpIfaceData, mapReceiverTypeID(pkg, bw.recvTypes[0], bw.crossPkgs[0]), noMem, 0, 0, 0, ifc.ID())
+				callArgs1 := makeSlice(noMem, 1+len(methodArgs))
+				callArgs1[0] = recv1.ID()
+				copy(callArgs1[1:], methodArgs)
+				res1, mem1 := bFast1.AddCall(curMem.ID(), pkg.AddSymbol(sym1), resTypes, callArgs1...)
+				bFast1.Set(goir.Plain(bMerge.BlockID()))
+
+				// Guard 2: compare dynamic type against sym2
+				want2 := bCheck2.AddOp(goir.OpGlobalAddr, uptrT, noMem, 0, typeSym2, 0)
+				cmp2 := bCheck2.AddOp(goir.OpCmpEQ, boolT, noMem, 0, 0, 0, dynType.ID(), want2.ID())
+				bCheck2.Set(goir.If(cmp2.ID(), bFast2.BlockID(), bFallback.BlockID()))
+
+				// Fast path 2: direct OpCall sym2
+				recv2 := bFast2.AddOp(goir.OpIfaceData, mapReceiverTypeID(pkg, bw.recvTypes[1], bw.crossPkgs[1]), noMem, 0, 0, 0, ifc.ID())
+				callArgs2 := makeSlice(noMem, 1+len(methodArgs))
+				callArgs2[0] = recv2.ID()
+				copy(callArgs2[1:], methodArgs)
+				res2, mem2 := bFast2.AddCall(curMem.ID(), pkg.AddSymbol(sym2), resTypes, callArgs2...)
+				bFast2.Set(goir.Plain(bMerge.BlockID()))
+
+				// Fallback path: original OpIfaceCall (tagged FlagGuardedWPD when enabled)
+				fbArgs := makeSlice(noMem, 1+len(methodArgs))
+				fbArgs[0] = ifc.ID()
+				copy(fbArgs[1:], methodArgs)
+				resFB, memFB := bFallback.AddMemOp(goir.OpIfaceCall, curMem.ID(), 0, v.AuxSym(), 0, resTypes, fbArgs...)
+				if opts.GuardedWPD {
+					if len(resTypes) == 0 {
+						memFB.AddFlags(goir.FlagGuardedWPD)
+					} else {
+						resFB[0].Arg(0).AddFlags(goir.FlagGuardedWPD)
+					}
+				}
+				bFallback.Set(goir.Plain(bMerge.BlockID()))
+
+				// Merge block: Phi for post-call memory and each result value.
+				mergedMem := bMerge.AddPhi(pkg.MemType(), mem1.ID(), mem2.ID(), memFB.ID())
+				if len(resTypes) == 0 {
+					valMap[key] = mergedMem
+				} else {
+					elems := make([]goir.Value, len(resTypes)+1)
+					for ri, rt := range resTypes {
+						elems[ri] = bMerge.AddPhi(rt, res1[ri].ID(), res2[ri].ID(), resFB[ri].ID())
+					}
+					elems[len(resTypes)] = mergedMem
+					tupleMap[key] = elems
+				}
+				if opts.Debug > 0 && opts.DiagWriter != nil {
+					fmt.Fprintf(opts.DiagWriter, "%s: devirtualized bimorphic call %s -> (%s, %s)\n",
+						fn.Sym(), v.SymName(), sym1, sym2)
+				}
+				curBlk = bMerge
+				continue
+			}
+
+			// Handle monomorphic OpIfaceCall -> direct OpCall.
+			if mw, ok := monoSites[key]; ok {
+				ifc := valMap[uint32(v.ArgID(0))]
+				curMem := valMap[uint32(v.MemoryArg())]
+				recv := curBlk.AddOp(goir.OpIfaceData, mapReceiverTypeID(pkg, mw.recvType, mw.crossPkg), noMem, 0, 0, 0, ifc.ID())
+				callArgs := makeSlice(noMem, v.NumArgs())
+				callArgs[0] = recv.ID()
+				for ai := 1; ai < v.NumArgs(); ai++ {
+					callArgs[ai] = valMap[uint32(v.ArgID(ai))].ID()
+				}
+				var resTypes []goir.TypeID
+				if v.Type().IsTuple() {
+					nRes := v.Type().NumTupleElems() - 1
+					resTypes = make([]goir.TypeID, nRes)
+					for ri := range nRes {
+						resTypes[ri] = v.Type().TupleElemID(ri)
+					}
+				}
+				res, nextMem := curBlk.AddCall(curMem.ID(), pkg.AddSymbol(mw.targetSym), resTypes, callArgs...)
+				if len(resTypes) == 0 {
+					valMap[key] = nextMem
+				} else {
+					tupleMap[key] = append(res, nextMem)
+				}
+				continue
+			}
+
+			// Handle specialized higher-order OpCall.
+			if sw, ok := specTargets[key]; ok {
+				curMem := valMap[uint32(v.MemoryArg())]
+				remArgs := makeSlice(noMem, 0)
+				for ai := range v.NumArgs() {
+					if _, bound := sw.staticParams[ai]; bound {
+						continue
+					}
+					remArgs = append(remArgs, valMap[uint32(v.ArgID(ai))].ID())
+				}
+				var resTypes []goir.TypeID
+				if v.Type().IsTuple() {
+					nRes := v.Type().NumTupleElems() - 1
+					resTypes = make([]goir.TypeID, nRes)
+					for ri := range nRes {
+						resTypes[ri] = v.Type().TupleElemID(ri)
+					}
+				}
+				res, nextMem := curBlk.AddCall(curMem.ID(), pkg.AddSymbol(sw.specSym), resTypes, remArgs...)
+				if len(resTypes) == 0 {
+					valMap[key] = nextMem
+				} else {
+					tupleMap[key] = append(res, nextMem)
+				}
+				continue
+			}
+
+			// Default: clone instruction verbatim into curBlk.
+			nv := cloneSamePkgValue(fb, curBlk, v, valMap)
+			valMap[key] = nv
+		}
+
+		wireTerminator(oldBi, curBlk)
+	}
+
+	pkg.ReplaceFunc(fb)
+	return nil
+}
+
+func cloneSamePkgValue(
+	fb *goir.FuncBuilder,
+	blk goir.Block,
+	v goir.Value,
+	valMap map[uint32]goir.Value,
+) goir.Value {
+	switch v.Op() {
+	case goir.OpInitMem:
+		return fb.Value(fb.InitMem())
+	case goir.OpParam:
+		return fb.Value(fb.Param(int(v.AuxInt())))
+	case goir.OpConstInt:
+		nv := blk.AddConstInt(v.TypeID(), v.AuxInt())
+		nv.SetFlags(v.Flags())
+		return nv
+	case goir.OpConstNil:
+		nv := blk.AddConstNil(v.TypeID())
+		nv.SetFlags(v.Flags())
+		return nv
+	case goir.OpConstString:
+		nv := blk.AddConstString(v.TypeID(), v.SymName())
+		nv.SetFlags(v.Flags())
+		return nv
+	case goir.OpUndef:
+		nv := blk.AddUndef(v.TypeID())
+		nv.SetFlags(v.Flags())
+		return nv
+	}
+
+	memID := fb.Value(fb.InitMem()).MemoryArg()
+	if !v.IsPure() {
+		memID = valMap[uint32(v.MemoryArg())].ID()
+	}
+	args := makeSlice(v.ID(), v.NumArgs())
+	for ai := range v.NumArgs() {
+		args[ai] = valMap[uint32(v.ArgID(ai))].ID()
+	}
+	auxSym := goir.SymID(0)
+	if opUsesAuxSym(v.Op()) {
+		auxSym = v.AuxSym()
+	}
+	auxType := goir.TypeID(0)
+	if opUsesAuxType(v.Op()) {
+		auxType = v.AuxType()
+	}
+	nv := blk.AddOp(v.Op(), v.TypeID(), memID, v.AuxInt(), auxSym, auxType, args...)
+	nv.SetFlags(v.Flags())
+	return nv
+}
+
+func computeRPO(fn goir.Func) []int {
+	n := fn.NumBlocks()
+	if n == 0 {
+		return nil
+	}
+	type frame struct {
+		bi  int
+		idx int
+	}
+	seen := make([]bool, n)
+	postorder := make([]int, 0, n)
+	stack := []frame{{bi: 0}}
+	seen[0] = true
+	for len(stack) > 0 {
+		tos := len(stack) - 1
+		b := fn.BlockAt(stack[tos].bi)
+		if stack[tos].idx < b.NumSuccs() {
+			si := stack[tos].idx
+			stack[tos].idx++
+			succ := int(b.Succ(si))
+			if succ >= 0 && succ < n && !seen[succ] {
+				seen[succ] = true
+				stack = append(stack, frame{bi: succ})
+			}
+			continue
+		}
+		postorder = append(postorder, stack[tos].bi)
+		stack = stack[:tos]
+	}
+	rpo := make([]int, len(postorder))
+	for i, bi := range postorder {
+		rpo[len(postorder)-1-i] = bi
+	}
+	return rpo
+}
+
+func makeSlice[T any](_ T, n int) []T {
+	return make([]T, n)
+}
