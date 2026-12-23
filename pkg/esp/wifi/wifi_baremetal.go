@@ -213,6 +213,33 @@ func idfDiffFix() int32
 // IdfDiffFix fills tbl[136] and the MAC 0x40a8/0x40ac config.
 func IdfDiffFix() bool { return idfDiffFix() == 0 }
 
+//go:linkname txqLive C.llgo_wifi_txq_live
+func txqLive(out *uint32, max int32) int32
+
+// TxqLive returns frames q0..q5 and txop status q0..q4 in one call.
+func TxqLive() string {
+	var v [12]uint32
+	if txqLive(&v[0], 12) != 0 {
+		return ""
+	}
+	const d = "0123456789abcdef"
+	buf := make([]byte, 0, 90)
+	buf = append(buf, "[txq] f:"...)
+	for i := 0; i < 6; i++ {
+		if i > 0 {
+			buf = append(buf, ' ')
+		}
+		for sh := 28; sh >= 0; sh -= 4 {
+			buf = append(buf, d[(v[i]>>uint(sh))&0xf])
+		}
+	}
+	buf = append(buf, " t:"...)
+	for i := 6; i < 11; i++ {
+		buf = append(buf, byte('0'+v[i]&0xf), ' ')
+	}
+	return string(buf)
+}
+
 //go:linkname vifFix C.llgo_wifi_vif_fix
 func vifFix() int32
 

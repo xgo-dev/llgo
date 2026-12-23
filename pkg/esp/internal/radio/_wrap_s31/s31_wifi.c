@@ -174,6 +174,20 @@ static void s31_tx_done_noop(uint8_t ifidx, uint8_t *data, uint16_t *data_len, b
     s31_txdone_last_status = tx_status ? 1 : 0;
 }
 
+/* One-line live txq snapshot for the auth-window watcher. */
+int32_t llgo_wifi_txq_live(uint32_t *out, int32_t max) {
+    extern int32_t lmacGetTxFrame(int32_t q);
+    extern uint8_t g_txop_queue_status[];
+    if (!out || max < 12) return -1;
+    for (int q = 0; q < 6; q++) {
+        out[q] = (uint32_t)lmacGetTxFrame(q);
+    }
+    for (int q = 0; q < 5; q++) {
+        out[6 + q] = g_txop_queue_status[q];
+    }
+    return 0;
+}
+
 int32_t llgo_wifi_txdone_counts(void) {
     return (int32_t)((s31_txdone_calls << 8) | (s31_txdone_ok & 0xff));
 }
@@ -836,6 +850,23 @@ void llgo_wifi_slot_dump(void) {
         ets_printf("[txst] wDevCtrl=%08x:", (unsigned)wc);
         for (uint32_t o = 0u; o < 64u; o += 4u) {
             ets_printf(" %08x", (unsigned)*(volatile uint32_t *)(uintptr_t)(wc + o));
+        }
+        ets_printf("\n");
+    }
+    /* Live TX-queue state via the blob's own accessors: lmacGetTxFrame
+     * returns the queued frame (0 = empty) and the txop status bytes
+     * say which queues hold a txop grant. This replaces the raw slot
+     * words (which turned out to embed phy callbacks, not frames). */
+    {
+        extern int32_t lmacGetTxFrame(int32_t q);
+        extern uint8_t g_txop_queue_status[];
+        ets_printf("[txq] frames:");
+        for (int q = 0; q < 6; q++) {
+            ets_printf(" q%d=%08x", q, (unsigned)lmacGetTxFrame(q));
+        }
+        ets_printf(" txop:");
+        for (int q = 0; q < 5; q++) {
+            ets_printf(" %d", (int)g_txop_queue_status[q]);
         }
         ets_printf("\n");
     }
