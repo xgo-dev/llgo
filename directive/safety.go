@@ -1,8 +1,10 @@
 package directive
 
-// allowlistedNonBlockingC lists proven pure-leaf C standard library functions
-// that never block, never invoke Go callbacks, and never perform non-local jumps,
-// so calls require zero TLS / CFence overhead.
+// allowlistedNonBlockingC lists C standard library functions assumed to invoke
+// no Go callbacks and perform no non-local jumps (setjmp/longjmp), so calls are
+// eligible for the zero-CFence fast path. Note that allocators and string/math
+// helpers here are not strictly leaf functions in libc; the safety criterion is
+// absence of Go re-entry and non-local control transfer.
 var allowlistedNonBlockingC = map[string]struct{}{
 	// <math.h> (double, float, long double variants)
 	"acos": {}, "acosf": {}, "acosl": {},

@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"go/ast"
 	"go/token"
+	"go/version"
+	"runtime"
 	"slices"
 	"strings"
 
@@ -350,6 +352,8 @@ func parseCgoDirectiveLine(
 		out.CPPFLAGS = append(out.CPPFLAGS, literalArgs...)
 	case "CXXFLAGS":
 		out.CXXFLAGS = append(out.CXXFLAGS, literalArgs...)
+	case "FFLAGS":
+		out.FFLAGS = append(out.FFLAGS, literalArgs...)
 	case "LDFLAGS":
 		out.LDFLAGS = append(out.LDFLAGS, literalArgs...)
 	case "pkg-config":
@@ -632,6 +636,23 @@ func matchCgoClause(clause, goos, goarch string) bool {
 	return true
 }
 
+func hostGoLangVersion() string {
+	v := runtime.Version()
+	if strings.HasPrefix(v, "devel ") {
+		if rest, ok := strings.CutPrefix(v, "devel "); ok {
+			if idx := strings.IndexAny(rest, "- "); idx > 0 {
+				v = rest[:idx]
+			} else {
+				v = rest
+			}
+		}
+	}
+	if lang := version.Lang(v); lang != "" {
+		return lang
+	}
+	return "go1.27"
+}
+
 func matchTag(tag, goos, goarch string) bool {
 	switch tag {
 	case "llgo", "cgo":
@@ -646,16 +667,19 @@ func matchTag(tag, goos, goarch string) bool {
 		return true
 	}
 	if strings.HasPrefix(tag, "go1.") {
-		// Honor go1.1..go1.27 release tags in LLGo NewGen.
 		minorStr := tag[4:]
-		minor := 0
-		for i := 0; i < len(minorStr); i++ {
+		if len(minorStr) == 0 {
+			return false
+		}
+		for i := range len(minorStr) {
 			if minorStr[i] < '0' || minorStr[i] > '9' {
 				return false
 			}
-			minor = minor*10 + int(minorStr[i]-'0')
 		}
-		return minor >= 1 && minor <= 27
+		if minorStr == "0" {
+			return false
+		}
+		return version.IsValid(tag) && version.Compare(hostGoLangVersion(), tag) >= 0
 	}
 	return false
 }
@@ -690,9 +714,14 @@ func extractDarwinFramework(libPath string) (string, bool) {
 }
 
 // hasUnshadowedCReference scans file for any unshadowed selector `cIdent.<ident>`.
+// For dot-imported `import . "C"`, conservatively returns true so the file is
+// never misclassified as flag-only.
 func hasUnshadowedCReference(file *ast.File, cIdent string) bool {
-	if file == nil || cIdent == "" || cIdent == "_" || cIdent == "." {
+	if file == nil || cIdent == "" || cIdent == "_" {
 		return false
+	}
+	if cIdent == "." {
+		return true
 	}
 	topShadowed := make(map[string]bool)
 	for _, decl := range file.Decls {
