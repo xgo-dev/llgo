@@ -1,12 +1,14 @@
-// Package packages provides a zero-`go`-subprocess pure-Go workspace, module,
-// vendor, overlay, and native-file loader exposing both streaming DAG loading
-// (Config.LoadGraph for internal/dag) and full analysis loading (Config.Load).
+// Package packages provides a pure-Go workspace, module, vendor, overlay, and
+// native-file loader exposing both streaming DAG loading (Config.LoadGraph for
+// internal/dag) and analysis loading (Config.Load) with zero LLVM probing and
+// zero `go` subprocesses when Config.GoToolchain (or GOROOT) is supplied.
 package packages
 
 import (
 	"go/ast"
 	"go/token"
 	gotypes "go/types"
+	"slices"
 
 	"github.com/xgo-dev/llgo/directive"
 	"github.com/xgo-dev/llgo/target"
@@ -37,7 +39,7 @@ type Config struct {
 	BuildTags   []string
 	ModMode     string            // "" | "readonly" | "vendor" | "mod"
 	ModFile     string            // Optional -modfile override
-	Overlay     map[string][]byte // Virtual files (runtime overlay, IDE/xgo buffers)
+	Overlay     map[string][]byte // Virtual files (runtime overlay, IDE/xgo buffers; nil bytes deletes path)
 	Tests       bool              // Include internal & external _test packages
 	Mode        LoadMode          // Used by Load(); ignored by LoadGraph()
 }
@@ -55,36 +57,83 @@ type GraphNode struct {
 	AsmFiles        []string          // Plan 9 .s files
 	NativeFiles     []string          // Sibling .c / .cc / .cpp / .cxx / .S / .m / .mm / .asm files
 	HeaderFiles     []string          // Sibling .h / .hh / .hpp / .hxx headers (for cache digest)
+	EmbedFiles      []string          // Expanded //go:embed relative paths within Dir
 	AsmGlobalDefs   []string          // Plan 9 GLOBL symbols discovered in AsmFiles
 	DarwinFramework []string          // Auto-extracted from //go:cgo_import_dynamic
 	Imports         []string          // Direct dependency GraphNode IDs
 	scope           directive.PackageScope
 	hasImportC      bool
 	isTestPkg       bool
+	isStd           bool
 }
 
 func (n *GraphNode) Scope() directive.PackageScope { return n.scope }
 func (n *GraphNode) HasImportC() bool              { return n.hasImportC }
 func (n *GraphNode) IsTest() bool                  { return n.isTestPkg }
+func (n *GraphNode) IsStd() bool                   { return n.isStd }
 func (n *GraphNode) HasNativeSources() bool        { return len(n.NativeFiles) > 0 }
 func (n *GraphNode) HasPlan9Asm() bool             { return len(n.AsmFiles) > 0 }
 
-// Graph is the complete dependency DAG produced in 5-20 ms with zero `go` subprocesses.
+// Graph is the complete dependency DAG produced in-process (typically 5-20 ms
+// with zero `go` subprocesses when Config.GoToolchain or GOROOT is supplied).
 type Graph struct {
 	Roots []*GraphNode
 	Nodes map[string]*GraphNode
 }
 
-func (g *Graph) Node(id string) *GraphNode { return g.Nodes[id] }
-
-func (g *Graph) TopologicalOrder() []*GraphNode {
-	panic("not implemented")
+func (g *Graph) Node(id string) *GraphNode {
+	if g == nil {
+		return nil
+	}
+	return g.Nodes[id]
 }
 
-// LoadGraph resolves the workspace/module/file DAG WITHOUT retaining ASTs or types.Info.
-// internal/dag consumes LoadGraph to stream Stage 1 -> Stage 2 and free ASTs per package.
-func (c *Config) LoadGraph(patterns ...string) (*Graph, error) {
-	panic("not implemented")
+// TopologicalOrder returns all nodes in deterministic dependency-first order
+// (every dependency precedes all packages that import it).
+func (g *Graph) TopologicalOrder() []*GraphNode {
+	if g == nil || len(g.Nodes) == 0 {
+		return nil
+	}
+	visited := make(map[string]bool, len(g.Nodes))
+	active := make(map[string]bool, len(g.Nodes))
+	out := make([]*GraphNode, 0, len(g.Nodes))
+
+	var visit func(id string)
+	visit = func(id string) {
+		if visited[id] || active[id] {
+			return
+		}
+		n := g.Nodes[id]
+		if n == nil {
+			return
+		}
+		active[id] = true
+		for _, dep := range n.Imports {
+			visit(dep)
+		}
+		delete(active, id)
+		visited[id] = true
+		out = append(out, n)
+	}
+
+	for _, root := range g.Roots {
+		if root != nil {
+			visit(root.ID)
+		}
+	}
+	if len(visited) < len(g.Nodes) {
+		extra := make([]string, 0, len(g.Nodes)-len(visited))
+		for id := range g.Nodes {
+			if !visited[id] {
+				extra = append(extra, id)
+			}
+		}
+		slices.Sort(extra)
+		for _, id := range extra {
+			visit(id)
+		}
+	}
+	return out
 }
 
 // Package is the full read-only snapshot returned by Config.Load for IDE/LSP/xgo/llcppg tools.
@@ -95,9 +144,4 @@ type Package struct {
 	Directives []*directive.FileDirectives
 	Types      *types.Package
 	TypesInfo  *gotypes.Info
-}
-
-// Load resolves and populates packages according to c.Mode for external tooling.
-func (c *Config) Load(patterns ...string) ([]*Package, error) {
-	panic("not implemented")
 }

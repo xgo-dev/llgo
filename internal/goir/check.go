@@ -49,7 +49,7 @@ func (p *Package) VerifyCalls() error {
 			if vd.op != OpCall {
 				continue
 			}
-			v := Value{rec: vd, fn: r}
+			v := Value{fn: r, id: ssa.ValueID(vi)}
 			if !p.validTypeID(vd.typeID) {
 				return fmt.Errorf("goir: %s %s has invalid TypeID %d", f.Sym(), v, vd.typeID)
 			}
@@ -57,8 +57,8 @@ func (p *Package) VerifyCalls() error {
 				return fmt.Errorf("goir: %s %s has invalid TypeMem ValueID %s", f.Sym(), v, vd.mem)
 			}
 			memVal := f.Value(vd.mem)
-			if !p.validTypeID(memVal.rec.typeID) {
-				return fmt.Errorf("goir: %s %s memory arg %s has invalid TypeID %d", f.Sym(), v, vd.mem, memVal.rec.typeID)
+			if !p.validTypeID(memVal.TypeID()) {
+				return fmt.Errorf("goir: %s %s memory arg %s has invalid TypeID %d", f.Sym(), v, vd.mem, memVal.TypeID())
 			}
 			if !memVal.IsMemory() {
 				return fmt.Errorf("goir: %s %s memory arg %s has type %s, want mem",
@@ -74,8 +74,8 @@ func (p *Package) VerifyCalls() error {
 					return fmt.Errorf("goir: %s %s arg %d has invalid ValueID %s", f.Sym(), v, i, argID)
 				}
 				argVal := f.Value(argID)
-				if !p.validTypeID(argVal.rec.typeID) {
-					return fmt.Errorf("goir: %s %s arg %d has invalid TypeID %d", f.Sym(), v, i, argVal.rec.typeID)
+				if !p.validTypeID(argVal.TypeID()) {
+					return fmt.Errorf("goir: %s %s arg %d has invalid TypeID %d", f.Sym(), v, i, argVal.TypeID())
 				}
 				if isNonDataKind(argVal.Type().Kind()) {
 					return fmt.Errorf("goir: %s %s arg %d has disallowed type %s",
@@ -231,7 +231,7 @@ func checkFunc(f Func) error {
 			if vd.mem != ssa.NoValue && !validVal(vd.mem) {
 				return fmt.Errorf("goir: %s %s %s mem arg has invalid ValueID %s", f.Sym(), bid, vid, vd.mem)
 			}
-			v := Value{rec: vd, fn: r}
+			v := Value{fn: r, id: vid}
 			for k := range v.NumArgs() {
 				if arg := v.ArgID(k); !validVal(arg) {
 					return fmt.Errorf("goir: %s %s %s arg[%d] has invalid ValueID %s", f.Sym(), bid, vid, k, arg)
@@ -347,7 +347,7 @@ func memCheck(f Func, dt *ssa.DomTree) error {
 		bd := &r.blocks[b]
 		for _, vid := range bd.values {
 			vd := &r.values[vid]
-			v := Value{rec: vd, fn: r}
+			v := Value{fn: r, id: vid}
 			switch vd.op {
 			case OpInitMem:
 				if b != 0 {
@@ -441,7 +441,7 @@ func memCheck(f Func, dt *ssa.DomTree) error {
 		pendingTupleCall := ssa.NoValue
 		for _, vid := range bd.values {
 			vd := &r.values[vid]
-			v := Value{rec: vd, fn: r}
+			v := Value{fn: r, id: vid}
 
 			if vd.op == OpInitMem {
 				if cur.kind != memNone || pendingTupleCall != ssa.NoValue {

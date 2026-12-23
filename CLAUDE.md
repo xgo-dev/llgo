@@ -153,6 +153,7 @@ llgo version
 ```bash
 go install -v ./cmd/...
 go install -v ./chore/...
+go install -C ./chore/check_std_symbols .
 ```
 
 ## Key Modules for Understanding

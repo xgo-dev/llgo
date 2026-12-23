@@ -342,8 +342,3 @@ func (j *JSONTargetSpec) ApplyTo(dst *Spec) {
 		dst.RP2040BootPatch = bool(*j.RP2040BootPatch)
 	}
 }
-
-// Resolve builds a canonical Spec from GOOS/GOARCH or a named target/JSON path.
-func Resolve(goos, goarch, namedTarget string) (*Spec, error) {
-	panic("not implemented")
-}

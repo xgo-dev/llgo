@@ -27,6 +27,10 @@ echo "Building LLGo tools with go${build_version} into ${output_dir}"
 (
 	cd "${repo_root}"
 	GOBIN="${output_dir}" GOTOOLCHAIN=local "${build_go}" install ./...
+	(
+		cd "${repo_root}/chore/check_std_symbols"
+		GOBIN="${output_dir}" GOTOOLCHAIN=local "${build_go}" install .
+	)
 	if [[ "${LLGO_BUILD_GOROOT_RUNNER:-}" == 1 ]]; then
 		GOTOOLCHAIN=local "${build_go}" build -tags=dev \
 			-o "${output_dir}/llgo${tool_suffix}" ./cmd/llgo

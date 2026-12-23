@@ -23,45 +23,103 @@ type valueData struct {
 	pos     token.Pos
 }
 
-// Value is an immutable, read-only value handle to one arena-allocated SSA
-// instruction inside a Func (mirroring cmd/compile/internal/ssa.Value).
+// Value is a value handle to one arena-allocated SSA instruction inside a Func
+// or open FuncBuilder, addressed by (fn, ValueID) so saved handles never go
+// stale when the instruction arena grows (mirroring cmd/compile/internal/ssa.Value).
+// Read methods work on any valid Value; mutator methods (SetFlags, AddFlags,
+// ClearFlags, SetArg, Rewrite, InsertBefore, InsertMemAfter) require an open
+// uncommitted FuncBuilder and panic on committed/frozen Func handles.
 type Value struct {
-	rec *valueData
-	fn  *funcData
+	fn *funcData
+	id ssa.ValueID
 }
 
-func (v Value) Valid() bool          { return v.rec != nil && v.fn != nil }
-func (v Value) ID() ssa.ValueID      { return v.rec.id }
-func (v Value) BlockID() ssa.BlockID { return v.rec.blockID }
-func (v Value) Op() Op               { return v.rec.op }
-func (v Value) TypeID() TypeID       { return v.rec.typeID }
-func (v Value) Type() Type           { return v.fn.pkg.Type(v.rec.typeID) }
+func (v Value) rec() *valueData { return &v.fn.values[v.id] }
+
+func (v Value) Valid() bool {
+	return v.fn != nil && v.id != ssa.NoValue && uint64(v.id) < uint64(len(v.fn.values))
+}
+func (v Value) ID() ssa.ValueID      { return v.id }
+func (v Value) BlockID() ssa.BlockID { return v.rec().blockID }
+func (v Value) Block() Block         { return Block{fn: v.fn, id: v.rec().blockID} }
+func (v Value) Op() Op               { return v.rec().op }
+func (v Value) TypeID() TypeID       { return v.rec().typeID }
+func (v Value) Type() Type           { return v.fn.pkg.Type(v.rec().typeID) }
 func (v Value) MemoryArg() ssa.ValueID {
-	return v.rec.mem
+	return v.rec().mem
 }
-func (v Value) NumArgs() int { return int(v.rec.argLen) }
+func (v Value) NumArgs() int { return int(v.rec().argLen) }
 func (v Value) ArgID(i int) ssa.ValueID {
-	return v.fn.args[v.rec.argOff : v.rec.argOff+uint32(v.rec.argLen)][i]
+	vd := v.rec()
+	return v.fn.args[vd.argOff : vd.argOff+uint32(vd.argLen)][i]
 }
-func (v Value) Arg(i int) Value           { return Value{rec: &v.fn.values[v.ArgID(i)], fn: v.fn} }
-func (v Value) HasFlag(f ValueFlags) bool { return v.rec.flags&f != 0 }
-func (v Value) AuxInt() int64             { return v.rec.auxInt }
-func (v Value) AuxSym() SymID             { return v.rec.auxSym }
-func (v Value) AuxType() TypeID           { return v.rec.auxType }
-func (v Value) Pos() token.Pos            { return v.rec.pos }
-func (v Value) IsPure() bool              { return v.rec.mem == ssa.NoValue }
+func (v Value) Arg(i int) Value           { return Value{fn: v.fn, id: v.ArgID(i)} }
+func (v Value) Flags() ValueFlags         { return v.rec().flags }
+func (v Value) HasFlag(f ValueFlags) bool { return v.rec().flags&f != 0 }
+func (v Value) AuxInt() int64             { return v.rec().auxInt }
+func (v Value) AuxSym() SymID             { return v.rec().auxSym }
+func (v Value) AuxType() TypeID           { return v.rec().auxType }
+func (v Value) Pos() token.Pos            { return v.rec().pos }
+func (v Value) IsPure() bool              { return v.rec().mem == ssa.NoValue }
 func (v Value) IsMemory() bool            { return v.Valid() && v.Type().IsMemory() }
 func (v Value) IsNoScan() bool            { return v.HasFlag(FlagNoScan) }
 func (v Value) IsInBounds() bool          { return v.HasFlag(FlagInBounds) }
 func (v Value) IsNonNil() bool            { return v.HasFlag(FlagNonNil) }
 func (v Value) UsesDStack() bool          { return v.HasFlag(FlagDStack) }
-func (v Value) SymName() string           { return v.fn.pkg.Symbol(v.rec.auxSym) }
+func (v Value) SymName() string           { return v.fn.pkg.Symbol(v.rec().auxSym) }
+
+func (v Value) builder() *FuncBuilder {
+	requireOpenRecord(v.fn)
+	if !v.Valid() {
+		panic("goir: invalid Value handle")
+	}
+	return &FuncBuilder{rec: v.fn}
+}
+
+// SetFlags replaces the ValueFlags bitmask on v (requires open FuncBuilder).
+func (v Value) SetFlags(flags ValueFlags) {
+	v.builder().rec.values[v.id].flags = flags
+}
+
+// AddFlags sets additional ValueFlags bits on v (requires open FuncBuilder).
+func (v Value) AddFlags(flags ValueFlags) {
+	v.builder().rec.values[v.id].flags |= flags
+}
+
+// ClearFlags clears ValueFlags bits on v (requires open FuncBuilder).
+func (v Value) ClearFlags(flags ValueFlags) {
+	v.builder().rec.values[v.id].flags &^= flags
+}
+
+// SetArg replaces the argIdx-th operand of v in place (requires open FuncBuilder).
+func (v Value) SetArg(argIdx int, newArg ssa.ValueID) {
+	v.builder().setArg(v.id, argIdx, newArg)
+}
+
+// Rewrite mutates v's opcode and optional auxSym (and replaces operands when
+// replaceArgs is true) in place (requires open FuncBuilder).
+func (v Value) Rewrite(op Op, auxSym SymID, replaceArgs bool, args ...ssa.ValueID) {
+	v.builder().rewriteOp(v.id, op, auxSym, replaceArgs, args...)
+}
+
+// InsertBefore inserts a pure (non-memory) SSA instruction immediately before v
+// in v's basic block and returns its Value handle (requires open FuncBuilder).
+func (v Value) InsertBefore(op Op, typeID TypeID, auxInt int64, auxSym SymID, auxType TypeID, args ...ssa.ValueID) Value {
+	return Value{fn: v.fn, id: v.builder().insertOpBefore(v.id, op, typeID, auxInt, auxSym, auxType, args...)}
+}
+
+// InsertMemAfter inserts a void TypeMem-producing instruction immediately after
+// memory token v, rewiring all existing memory consumers and memory Phis of v
+// to the newly inserted token, and returns its Value handle (requires open FuncBuilder).
+func (v Value) InsertMemAfter(op Op, auxInt int64, auxSym SymID, auxType TypeID, args ...ssa.ValueID) Value {
+	return Value{fn: v.fn, id: v.builder().insertMemOpAfter(v.id, op, auxInt, auxSym, auxType, args...)}
+}
 
 func (v Value) String() string {
 	if !v.Valid() {
 		return "v?"
 	}
-	return v.rec.id.String()
+	return v.id.String()
 }
 
 // LongString formats v in cmd/compile/internal/ssa style:
@@ -70,21 +128,22 @@ func (v Value) LongString() string {
 	if !v.Valid() {
 		return "<invalid value>"
 	}
+	vd := v.rec()
 	var sb strings.Builder
-	fmt.Fprintf(&sb, "%s = %s <%s>", v.rec.id, v.rec.op, v.Type())
-	switch v.rec.op {
-	case OpParam, OpConstInt, OpSelectN:
-		fmt.Fprintf(&sb, " [%d]", v.rec.auxInt)
-	case OpCall, OpGlobalAddr, OpFuncAddr, OpConstString:
-		if v.fn.pkg.validSymID(v.rec.auxSym) {
+	fmt.Fprintf(&sb, "%s = %s <%s>", v.id, vd.op, v.Type())
+	switch vd.op {
+	case OpParam, OpConstInt, OpSelectN, OpCoroAllocFrame, OpCoroSuspend:
+		fmt.Fprintf(&sb, " [%d]", vd.auxInt)
+	case OpCall, OpIfaceCall, OpGlobalAddr, OpFuncAddr, OpConstString:
+		if v.fn.pkg.validSymID(vd.auxSym) {
 			fmt.Fprintf(&sb, " [%s]", v.SymName())
 		}
 	}
 	for i := range v.NumArgs() {
 		fmt.Fprintf(&sb, " %s", v.ArgID(i))
 	}
-	if v.rec.mem != ssa.NoValue {
-		fmt.Fprintf(&sb, " %s", v.rec.mem)
+	if vd.mem != ssa.NoValue {
+		fmt.Fprintf(&sb, " %s", vd.mem)
 	}
 	return sb.String()
 }

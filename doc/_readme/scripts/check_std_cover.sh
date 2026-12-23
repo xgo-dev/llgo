@@ -94,7 +94,7 @@ check_command=()
 if [[ -n "${CHECK_STD_SYMBOLS:-}" ]]; then
   check_command+=("${CHECK_STD_SYMBOLS}")
 else
-  check_command+=(go run ./chore/check_std_symbols)
+  check_command+=(go run -C ./chore/check_std_symbols . -root "$PWD")
 fi
 if [[ -n "${LLGO_TEST_MODFILE:-}" ]]; then
   args+=("-modfile" "${LLGO_TEST_MODFILE}")

@@ -140,3 +140,153 @@ func TestSparseSetOperations(t *testing.T) {
 		t.Fatal("Clear() failed")
 	}
 }
+
+func TestDomTreeLoopsNestedAndMultiLatch(t *testing.T) {
+	// Nested natural loops:
+	//   b0 (preheader) -> b1 (outer header)
+	//   b1 -> {b2 (inner header), b5 (exit)}
+	//   b2 -> {b3 (inner latch), b4 (outer latch)}
+	//   b3 -> b2 (back-edge to inner header)
+	//   b4 -> b1 (back-edge to outer header)
+	//   b5 (return)
+	f := &testFunc{
+		blocks: []testBlock{
+			{id: 0, succs: []BlockID{1}},
+			{id: 1, preds: []BlockID{0, 4}, succs: []BlockID{2, 5}},
+			{id: 2, preds: []BlockID{1, 3}, succs: []BlockID{3, 4}},
+			{id: 3, preds: []BlockID{2}, succs: []BlockID{2}},
+			{id: 4, preds: []BlockID{2}, succs: []BlockID{1}},
+			{id: 5, preds: []BlockID{1}},
+		},
+	}
+	dt := BuildDomTree(f)
+	loops := dt.Loops(f)
+	if len(loops) != 2 {
+		t.Fatalf("got %d loops, want 2", len(loops))
+	}
+	outer, inner := loops[0], loops[1]
+	if outer.Header != 1 || outer.Depth != 1 || outer.Parent != nil {
+		t.Fatalf("unexpected outer loop: %+v", outer)
+	}
+	if outer.Preheader != 0 {
+		t.Fatalf("outer preheader = %s, want b0", outer.Preheader)
+	}
+	if !outer.Contains(1) || !outer.Contains(2) || !outer.Contains(3) || !outer.Contains(4) || outer.Contains(0) || outer.Contains(5) {
+		t.Fatalf("unexpected outer blocks: %v", outer.Blocks)
+	}
+	if !outer.IsLatch(4) || !outer.IsExit(1) {
+		t.Fatalf("outer latches=%v exits=%v", outer.Latches, outer.Exits)
+	}
+
+	if inner.Header != 2 || inner.Depth != 2 || inner.Parent != outer {
+		t.Fatalf("unexpected inner loop: %+v", inner)
+	}
+	// b1 has 2 successors (b2, b5), so it is NOT a dedicated preheader for b2.
+	if inner.Preheader != NoBlock {
+		t.Fatalf("inner preheader = %s, want NoBlock", inner.Preheader)
+	}
+	if !inner.Contains(2) || !inner.Contains(3) || inner.Contains(1) || inner.Contains(4) {
+		t.Fatalf("unexpected inner blocks: %v", inner.Blocks)
+	}
+	if !inner.IsLatch(3) || !inner.IsExit(2) {
+		t.Fatalf("inner latches=%v exits=%v", inner.Latches, inner.Exits)
+	}
+
+	// Acyclic CFG must report 0 loops.
+	acyclic := &testFunc{
+		blocks: []testBlock{
+			{id: 0, succs: []BlockID{1}},
+			{id: 1, preds: []BlockID{0}},
+		},
+	}
+	if got := BuildDomTree(acyclic).Loops(acyclic); len(got) != 0 {
+		t.Fatalf("acyclic CFG reported %d loops, want 0", len(got))
+	}
+}
+
+func TestBuildLivenessAndInterference(t *testing.T) {
+	// Diamond + loop with Phi edge semantics:
+	//   b0: v1 (init), v2 (loopConst), v3 (branchCond)
+	//   b0 -> {b1, b2}
+	//   b1: v4 (left) -> b3
+	//   b2: v5 (right) -> b3
+	//   b3 (loop header):
+	//       v6 = Phi(b1: v4, b2: v5, b3: v7)   // self-loop Phi!
+	//       v7 = use(v6, v2)
+	//       b3 -> {b3, b4}
+	//   b4: controls = [v6]
+	f := &testFunc{
+		blocks: []testBlock{
+			{id: 0, succs: []BlockID{1, 2}, values: []ValueID{1, 2, 3}, controls: []ValueID{3}},
+			{id: 1, preds: []BlockID{0}, succs: []BlockID{3}, values: []ValueID{4}},
+			{id: 2, preds: []BlockID{0}, succs: []BlockID{3}, values: []ValueID{5}},
+			{id: 3, preds: []BlockID{1, 2, 3}, succs: []BlockID{3, 4}, values: []ValueID{6, 7}, controls: []ValueID{3}},
+			{id: 4, preds: []BlockID{3}, controls: []ValueID{6}},
+		},
+		vals: []testVal{
+			{},       // 0: NoValue
+			{blk: 0}, // 1: dead init
+			{blk: 0}, // 2: loopConst
+			{blk: 0}, // 3: branchCond
+			{blk: 1}, // 4: left
+			{blk: 2}, // 5: right
+			{blk: 3, args: []ValueID{4, 5, 7}, isPhi: true}, // 6: loop Phi
+			{blk: 3, args: []ValueID{6, 2}},                 // 7: next
+		},
+	}
+
+	lv := BuildLiveness(f, nil)
+	// v1 is unused -> never live.
+	if lv.IsLiveOut(0, 1) {
+		t.Fatal("dead value v1 must not be live-out of b0")
+	}
+	// v4 is live-out ONLY of b1 (Phi edge b1->b3), NOT live-in of b3 and NOT live-out of b2.
+	if !lv.IsLiveOut(1, 4) || lv.IsLiveOut(2, 4) || lv.IsLiveIn(3, 4) {
+		t.Fatal("Phi operand v4 violated exact incoming-edge liveness")
+	}
+	// v5 is live-out ONLY of b2.
+	if !lv.IsLiveOut(2, 5) || lv.IsLiveOut(1, 5) || lv.IsLiveIn(3, 5) {
+		t.Fatal("Phi operand v5 violated exact incoming-edge liveness")
+	}
+	// v6 is defined by Phi in b3: NOT live-in to b3, NOT live-out of b1/b2, YES live-in to b4!
+	if lv.IsLiveIn(3, 6) || lv.IsLiveOut(1, 6) || lv.IsLiveOut(2, 6) || !lv.IsLiveIn(4, 6) || !lv.IsLiveOut(3, 6) {
+		t.Fatal("loop Phi v6 violated SSA Phi liveness")
+	}
+	// v7 is passed on backedge b3->b3, so v7 is live-out of b3, NOT live-in of b3 or b4.
+	if !lv.IsLiveOut(3, 7) || lv.IsLiveIn(3, 7) || lv.IsLiveIn(4, 7) {
+		t.Fatal("back-edge Phi arg v7 violated liveness")
+	}
+	// v2 (loopConst) is live-in to b1, b2, b3 and live-out of b0, b1, b2, b3.
+	if !lv.IsLiveOut(0, 2) || !lv.IsLiveIn(3, 2) || !lv.IsLiveOut(3, 2) || lv.IsLiveIn(4, 2) {
+		t.Fatal("loop-invariant value v2 violated liveness")
+	}
+
+	// Interference checks:
+	// - v6 and v7 are BOTH live-out of b3 (v6 for b4, v7 for backedge) -> MUST interfere!
+	// - v2 and v6 interfere (v2 live across v6's Phi def in b3).
+	// - v4 (b1 only) and v5 (b2 only) NEVER overlap -> MUST NOT interfere!
+	ig := lv.Interference(f, nil)
+	if !ig.Interferes(6, 7) || !ig.Interferes(7, 6) {
+		t.Fatal("v6 and v7 must symmetrically interfere")
+	}
+	if !ig.Interferes(2, 6) || !ig.Interferes(6, 2) {
+		t.Fatal("v2 and v6 must symmetrically interfere")
+	}
+	if ig.Interferes(4, 5) || ig.Interferes(5, 4) {
+		t.Fatal("disjoint branch values v4 and v5 must not interfere")
+	}
+
+	// Guard against NoBlock / out-of-range uint32 sentinel values on 32-bit hosts
+	// (where int(NoBlock) == -1 would bypass a signed int(s) >= nBlocks check).
+	sentinelFunc := &testFunc{
+		blocks: []testBlock{
+			{id: 0, succs: []BlockID{NoBlock}, values: []ValueID{1}},
+		},
+		vals: []testVal{
+			{},
+			{blk: 0, args: []ValueID{ValueID(^uint32(0))}},
+		},
+	}
+	slv := BuildLiveness(sentinelFunc, nil)
+	_ = slv.Interference(sentinelFunc, nil)
+}
