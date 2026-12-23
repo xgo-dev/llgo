@@ -623,8 +623,8 @@ func TestFormalGroup8_OpenCodedDeferAndLandingPadBalance(t *testing.T) {
 				res2.finalOutcome, res2.committedRetOut)
 		}
 
-		// Negative mutant (frameScoped=false): tying recover() and *retOut directly
-		// to G-global (panicStack, goexitPending) fails BOTH rows:
+		// The frameScoped=false mutant checks g.exitStack from depth zero for
+		// both recover() and *retOut, ignoring the helper's entry depth.
 		//  - Under panic("outer"): helper's defer falsely steals "outer" (outer sees nil)!
 		//  - Under Goexit: helper refuses to commit *retOut (returns error)!
 		gm1 := &goroutineExitState{}
