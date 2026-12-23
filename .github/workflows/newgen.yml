@@ -1,0 +1,162 @@
+name: NewGen CI
+
+on:
+  push:
+    branches:
+      - dev
+  pull_request:
+    branches:
+      - dev
+
+permissions:
+  contents: read
+
+concurrency:
+  group: newgen.yml-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  newgen:
+    name: NewGen packages (test, vet, cross-build)
+    runs-on: ${{ fromJSON(github.repository_owner == 'xgo-dev' && '["qiniu", "ubuntu-24.04"]' || '["ubuntu-24.04"]') }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Set up Go
+        uses: ./.github/actions/setup-go
+
+      - name: Check formatting, tests, vet, and cross-builds
+        shell: bash
+        env:
+          GOMEMLIMIT: 2GiB
+          GOGC: "50"
+        run: |
+          set -euo pipefail
+
+          PKGS=(
+            ./diag ./target ./directive ./toolchain ./types ./packages ./build
+            ./internal ./internal/bitvec ./internal/parser ./internal/ssa ./internal/goir
+            ./internal/ipa ./internal/devirtualize ./internal/inline ./internal/escape
+            ./internal/prove ./internal/opt ./internal/coro ./internal/reflectdata
+            ./internal/staticdata ./internal/liveness ./internal/dwarfgen ./internal/lower
+            ./internal/lir ./internal/backend ./internal/dag ./internal/runtime/gc
+          )
+          NON_ROOT_PKGS=(
+            ./diag ./target ./directive ./toolchain ./types ./packages ./build
+            ./internal/bitvec ./internal/parser ./internal/ssa ./internal/goir
+            ./internal/ipa ./internal/devirtualize ./internal/inline ./internal/escape
+            ./internal/prove ./internal/opt ./internal/coro ./internal/reflectdata
+            ./internal/staticdata ./internal/liveness ./internal/dwarfgen ./internal/lower
+            ./internal/lir ./internal/backend ./internal/dag ./internal/runtime/gc
+          )
+
+          UNFMT="$(gofmt -l diag target directive toolchain types packages build internal/arch_test.go \
+            internal/bitvec internal/parser internal/ssa internal/goir internal/ipa \
+            internal/devirtualize internal/inline internal/escape internal/prove internal/opt \
+            internal/coro internal/reflectdata internal/staticdata internal/liveness \
+            internal/dwarfgen internal/lower internal/lir internal/backend internal/dag \
+            internal/dag/testdata/httpjsoncheck/main.go internal/runtime/gc)"
+          if [[ -n "$UNFMT" ]]; then
+            printf 'Unformatted NewGen Go files:\n%s\n' "$UNFMT" >&2
+            exit 1
+          fi
+
+          go test -race -count=1 "${PKGS[@]}"
+          go vet "${PKGS[@]}"
+
+          GOOS=linux GOARCH=386 go build "${NON_ROOT_PKGS[@]}"
+          GOOS=js GOARCH=wasm go build -tags=llgo.wasm.emscripten,llgo.wasm.emscripten.memory64 "${NON_ROOT_PKGS[@]}"
+          GOOS=wasip1 GOARCH=wasm go test -c -o /dev/null ./internal/coro
+          GOOS=wasip1 GOARCH=wasm go test -c -tags=llgo.wasm.emscripten.memory64 -o /dev/null ./internal/coro
+
+  formal-models:
+    name: Formal verification (Go checkers & BFS models)
+    runs-on: ${{ fromJSON(github.repository_owner == 'xgo-dev' && '["qiniu", "ubuntu-24.04"]' || '["ubuntu-24.04"]') }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Set up Go
+        uses: ./.github/actions/setup-go
+
+      - name: Run all 8-group independent Go checkers & explicit-state BFS models
+        shell: bash
+        env:
+          GOMEMLIMIT: 2GiB
+          GOGC: "50"
+        run: |
+          set -euo pipefail
+
+          FORMAL_PKGS=(
+            ./internal/goir
+            ./internal/lir
+            ./internal/liveness
+            ./internal/ipa
+            ./internal/dag
+            ./internal/lower
+            ./internal/coro
+            ./internal/runtime/gc
+          )
+
+          OUT="$(go test -race -count=1 -v -run '^TestFormal' "${FORMAL_PKGS[@]}" 2>&1)"
+          printf '%s\n' "$OUT"
+          if printf '%s\n' "$OUT" | grep -Eq '\[no tests to run\]|\[no test files\]|--- SKIP:'; then
+            echo "FAIL: formal verification suite had missing or skipped tests" >&2
+            exit 1
+          fi
+
+  lean4-proofs:
+    name: Formal verification (Lean 4 core-lib proofs)
+    runs-on: ${{ fromJSON(github.repository_owner == 'xgo-dev' && '["qiniu", "ubuntu-24.04"]' || '["ubuntu-24.04"]') }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Resolve pinned Lean 4 version
+        id: lean_ver
+        shell: bash
+        run: |
+          set -euo pipefail
+          TC="$(tr -d '[:space:]' < verify/lean/lean-toolchain)"
+          VER="${TC#*:v}"
+          ARCH="$(uname -m)"
+          if [[ "$ARCH" == "aarch64" || "$ARCH" == "arm64" ]]; then
+            PLAT="linux_aarch64"
+          else
+            PLAT="linux"
+          fi
+          echo "version=${VER}" >> "$GITHUB_OUTPUT"
+          echo "platform=${PLAT}" >> "$GITHUB_OUTPUT"
+
+      - name: Cache Lean 4 toolchain
+        id: lean_cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/llgo-lean
+          key: lean-${{ steps.lean_ver.outputs.version }}-${{ steps.lean_ver.outputs.platform }}
+
+      - name: Install pinned Lean 4 binary
+        if: steps.lean_cache.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          VER="${{ steps.lean_ver.outputs.version }}"
+          PLAT="${{ steps.lean_ver.outputs.platform }}"
+          if ! command -v zstd >/dev/null 2>&1; then
+            sudo apt-get update -qq && sudo apt-get install -y -qq zstd
+          fi
+          mkdir -p "$HOME/.cache/llgo-lean"
+          URL="https://github.com/leanprover/lean4/releases/download/v${VER}/lean-${VER}-${PLAT}.tar.zst"
+          curl -fsSL "$URL" -o /tmp/lean.tar.zst
+          tar --zstd -xf /tmp/lean.tar.zst -C "$HOME/.cache/llgo-lean"
+          rm -f /tmp/lean.tar.zst
+
+      - name: Verify Lean 4 proofs & audit axioms
+        shell: bash
+        run: |
+          set -euo pipefail
+          VER="${{ steps.lean_ver.outputs.version }}"
+          PLAT="${{ steps.lean_ver.outputs.platform }}"
+          LEAN_BIN="$HOME/.cache/llgo-lean/lean-${VER}-${PLAT}/bin/lean"
+          LEAN="$LEAN_BIN" ./verify/lean/check.sh

@@ -1,0 +1,298 @@
+// Package goir defines Layer 1 (Go-semantic SSA IR) consumed across Stages 2-5.
+// Types, blocks, values, and operands live in flat arenas behind immutable
+// value handles, organized along cmd/compile/internal/ssa conventions
+// (op.go, type.go, value.go, block.go, func.go, pkg.go, check.go, print.go).
+package goir
+
+import "fmt"
+
+// Op enumerates Layer-1 Go-semantic SSA operations (monotonically shrunk in Stages 5-6).
+type Op uint16
+
+const (
+	OpInvalid Op = iota
+
+	// SSA plumbing & constants
+	OpInitMem
+	OpParam
+	OpPhi
+	OpConstInt
+	OpConstFloat
+	OpConstString
+	OpConstNil
+	OpConstZero
+	OpGlobalAddr
+	OpFuncAddr
+	OpUndef
+
+	// Memory & addressing
+	OpAlloc
+	OpHeapAlloc
+	OpLoad
+	OpStore
+	OpFieldAddr
+	OpIndexAddr
+	OpPtrAdd
+	OpMemCopy
+	OpMemZero
+
+	// Scalar arithmetic, bitwise, compare & conversions
+	OpAdd
+	OpSub
+	OpMul
+	OpDiv
+	OpRem
+	OpNeg
+	OpAnd
+	OpOr
+	OpXor
+	OpShl
+	OpShr
+	OpAndNot
+	OpNot
+	OpCmpEQ
+	OpCmpNE
+	OpCmpLT
+	OpCmpLE
+	OpCmpGT
+	OpCmpGE
+	OpConvert // Int/Float/Complex/Ptr/String/Slice/Rune conversions
+
+	// Safety checks (eliminated by Stage 4 prove)
+	OpBoundsCheck
+	OpSliceBoundsCheck
+	OpNilCheck
+
+	// Go aggregates, slices, strings & tuple projections
+	OpSliceMake
+	OpSliceSub
+	OpSliceLen
+	OpSliceCap
+	OpSlicePtr
+	OpSliceAppend
+	OpSliceCopy
+	OpStringLen
+	OpStringPtr
+	OpStringConcat
+	OpStringIndex
+	OpMakeTuple
+	OpSelectN // Project element AuxInt from a TypeTuple (matching cmd/compile/internal/ssa.OpSelectN)
+
+	// Go maps (lowered to SwissMap fast/slow paths in Stage 6)
+	OpMapMake
+	OpMapLookup
+	OpMapAssign
+	OpMapDelete
+	OpMapLen
+	OpMapClear
+	OpMapIterInit
+	OpMapIterNext
+
+	// Go concurrency & channels (lowered in Stage 5 coro + Stage 6)
+	OpChanMake
+	OpChanSend
+	OpChanRecv
+	OpChanClose
+	OpChanLen
+	OpChanCap
+	OpChanSelect
+	OpGoSpawn
+	OpPreemptCheck
+
+	// Go interfaces & closures (devirtualized in Stage 4; lowered in Stage 6)
+	OpMakeIface
+	OpIfaceData
+	OpIfaceType
+	OpTypeAssert
+	OpIfaceCall
+	OpMakeClosure
+	OpClosureEnv
+
+	// Go defer, panic & recover (lowered in Stage 6)
+	OpDeferPush
+	OpDeferRun
+	OpPanic
+	OpRecover
+
+	// Calls, C/C++/Python interop, atomics, SIMD & intrinsics
+	OpCall
+	OpCallIndirect
+	OpForeignCall
+	OpPyCall
+	OpAtomic
+	OpSIMD
+	OpIntrinsic
+	OpLLVMIntrinsic
+	OpKeepAlive
+
+	// Stage 5 stackless-only ops (emitted ONLY by internal/coro, lowered in Stage 6)
+	OpCoroAllocFrame
+	OpCoroSuspend
+)
+
+var opNames = [...]string{
+	OpInvalid:          "Invalid",
+	OpInitMem:          "InitMem",
+	OpParam:            "Param",
+	OpPhi:              "Phi",
+	OpConstInt:         "ConstInt",
+	OpConstFloat:       "ConstFloat",
+	OpConstString:      "ConstString",
+	OpConstNil:         "ConstNil",
+	OpConstZero:        "ConstZero",
+	OpGlobalAddr:       "GlobalAddr",
+	OpFuncAddr:         "FuncAddr",
+	OpUndef:            "Undef",
+	OpAlloc:            "Alloc",
+	OpHeapAlloc:        "HeapAlloc",
+	OpLoad:             "Load",
+	OpStore:            "Store",
+	OpFieldAddr:        "FieldAddr",
+	OpIndexAddr:        "IndexAddr",
+	OpPtrAdd:           "PtrAdd",
+	OpMemCopy:          "MemCopy",
+	OpMemZero:          "MemZero",
+	OpAdd:              "Add",
+	OpSub:              "Sub",
+	OpMul:              "Mul",
+	OpDiv:              "Div",
+	OpRem:              "Rem",
+	OpNeg:              "Neg",
+	OpAnd:              "And",
+	OpOr:               "Or",
+	OpXor:              "Xor",
+	OpShl:              "Shl",
+	OpShr:              "Shr",
+	OpAndNot:           "AndNot",
+	OpNot:              "Not",
+	OpCmpEQ:            "CmpEQ",
+	OpCmpNE:            "CmpNE",
+	OpCmpLT:            "CmpLT",
+	OpCmpLE:            "CmpLE",
+	OpCmpGT:            "CmpGT",
+	OpCmpGE:            "CmpGE",
+	OpConvert:          "Convert",
+	OpBoundsCheck:      "BoundsCheck",
+	OpSliceBoundsCheck: "SliceBoundsCheck",
+	OpNilCheck:         "NilCheck",
+	OpSliceMake:        "SliceMake",
+	OpSliceSub:         "SliceSub",
+	OpSliceLen:         "SliceLen",
+	OpSliceCap:         "SliceCap",
+	OpSlicePtr:         "SlicePtr",
+	OpSliceAppend:      "SliceAppend",
+	OpSliceCopy:        "SliceCopy",
+	OpStringLen:        "StringLen",
+	OpStringPtr:        "StringPtr",
+	OpStringConcat:     "StringConcat",
+	OpStringIndex:      "StringIndex",
+	OpMakeTuple:        "MakeTuple",
+	OpSelectN:          "SelectN",
+	OpMapMake:          "MapMake",
+	OpMapLookup:        "MapLookup",
+	OpMapAssign:        "MapAssign",
+	OpMapDelete:        "MapDelete",
+	OpMapLen:           "MapLen",
+	OpMapClear:         "MapClear",
+	OpMapIterInit:      "MapIterInit",
+	OpMapIterNext:      "MapIterNext",
+	OpChanMake:         "ChanMake",
+	OpChanSend:         "ChanSend",
+	OpChanRecv:         "ChanRecv",
+	OpChanClose:        "ChanClose",
+	OpChanLen:          "ChanLen",
+	OpChanCap:          "ChanCap",
+	OpChanSelect:       "ChanSelect",
+	OpGoSpawn:          "GoSpawn",
+	OpPreemptCheck:     "PreemptCheck",
+	OpMakeIface:        "MakeIface",
+	OpIfaceData:        "IfaceData",
+	OpIfaceType:        "IfaceType",
+	OpTypeAssert:       "TypeAssert",
+	OpIfaceCall:        "IfaceCall",
+	OpMakeClosure:      "MakeClosure",
+	OpClosureEnv:       "ClosureEnv",
+	OpDeferPush:        "DeferPush",
+	OpDeferRun:         "DeferRun",
+	OpPanic:            "Panic",
+	OpRecover:          "Recover",
+	OpCall:             "Call",
+	OpCallIndirect:     "CallIndirect",
+	OpForeignCall:      "ForeignCall",
+	OpPyCall:           "PyCall",
+	OpAtomic:           "Atomic",
+	OpSIMD:             "SIMD",
+	OpIntrinsic:        "Intrinsic",
+	OpLLVMIntrinsic:    "LLVMIntrinsic",
+	OpKeepAlive:        "KeepAlive",
+	OpCoroAllocFrame:   "CoroAllocFrame",
+	OpCoroSuspend:      "CoroSuspend",
+}
+
+func (op Op) String() string {
+	if int(op) < len(opNames) && opNames[op] != "" {
+		return opNames[op]
+	}
+	return fmt.Sprintf("Op(%d)", op)
+}
+
+type ValueFlags uint32
+
+const (
+	FlagNoScan     ValueFlags = 1 << iota // Proven pointer-free allocation
+	FlagInBounds                          // Proven in-bounds by Stage 4 prove
+	FlagNonNil                            // Proven non-nil by Stage 4 prove
+	FlagDStack                            // Routed to Per-G LIFO data side-stack
+	FlagStackMap                          // Non-escaping small map allocated on stack/dstack
+	FlagCWrapSafe                         // Requires lazy detach-M / per-site CFence check
+	FlagNonBlock                          // //llgo:nonblocking or IsAllowlistedNonBlockingC
+	FlagNoCFence                          // #cgo nocallback or IsNoCFenceC
+	FlagNoEnterC                          // Coalesced by Stage 4 CWrapCoalesce
+	FlagNoExitC                           // Coalesced by Stage 4 CWrapCoalesce
+	FlagGuardedWPD                        // Carries 1-2 target guarded WPD hint
+)
+
+// BlockKind classifies basic-block control exits (mirroring cmd/compile/internal/ssa.BlockKind).
+type BlockKind uint8
+
+const (
+	BlockInvalid     BlockKind = iota
+	BlockPlain                 // Unconditional jump to Succs[0]
+	BlockIf                    // Conditional branch on Controls[0] (bool) to Succs[0] (yes) or Succs[1] (no)
+	BlockSwitch                // Integer switch on Controls[0] to Succs[0] (default) or Succs[1+i] (Cases[i])
+	BlockRet                   // Function return with Controls[0..NumResults-1]
+	BlockExit                  // Non-returning panic exit carrying payload Controls[0]
+	BlockUnreachable           // Unreachable terminator
+)
+
+func (k BlockKind) String() string {
+	switch k {
+	case BlockPlain:
+		return "Plain"
+	case BlockIf:
+		return "If"
+	case BlockSwitch:
+		return "Switch"
+	case BlockRet:
+		return "Ret"
+	case BlockExit:
+		return "Exit"
+	case BlockUnreachable:
+		return "Unreachable"
+	default:
+		return fmt.Sprintf("BlockKind(%d)", k)
+	}
+}
+
+type FuncPolicy uint16
+
+const (
+	PolicyNoInline FuncPolicy = 1 << iota
+	PolicyNoSplit
+	PolicyNoEscape
+	PolicyUintptrEscapes
+	PolicyNoLoopPreempt // runtime, internal/runtime/maps, internal/runtime/atomic
+	PolicySkipCrossInl  // runtime
+	PolicyExported      // //export, //go:wasmexport, or C./stdcall. body
+	PolicyNonBlocking
+)

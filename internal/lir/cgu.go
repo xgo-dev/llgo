@@ -1,0 +1,122 @@
+package lir
+
+type Reloc struct {
+	Offset int64
+	Sym    string
+	Addend int64
+	Kind   uint8 // 1=AbsPtr, 2=Rel32
+}
+
+type TLSModel uint8
+
+const (
+	TLSNone TLSModel = iota
+	TLSGeneralDynamic
+	TLSLocalExec
+	TLSInitialExec
+)
+
+type Global struct {
+	Sym      string
+	TypeID   TypeID
+	Linkage  Linkage
+	Vis      Visibility
+	TLSModel TLSModel // Non-zero for //llgointernal:tls globals
+	Const    bool
+	Align    int32
+	Section  string
+	Data     []byte  // Raw static initializer bytes (nil => zeroinit)
+	Relocs   []Reloc // Static pointer/offset relocations inside Data
+}
+
+func (g *Global) IsTLS() bool { return g.TLSModel != TLSNone }
+
+// CGU is a deterministic, cache-keyed Codegen Unit handed directly to Stage 7 backends.
+// Ownership contract: constructed by a single owner (Stage 6 internal/lower or
+// Stage 7 CGU sharder), validated with Verify() before handoff, and treated as
+// strictly read-only after handoff (no mutation by downstream consumers).
+type CGU struct {
+	ID      string
+	Hash    [32]byte
+	types   []physTypeRecord
+	Globals []Global
+	Funcs   []*Func
+}
+
+// NewCGU allocates an empty CGU ready for Stage 6 lowering.
+func NewCGU(id string) *CGU {
+	return &CGU{ID: id}
+}
+
+func (c *CGU) NumTypes() int              { return len(c.types) }
+func (c *CGU) ValidTypeID(id TypeID) bool { return c != nil && uint64(id) < uint64(len(c.types)) }
+
+func (c *CGU) AddType(kind PhysKind, size, align int64) TypeID {
+	id := TypeID(len(c.types))
+	c.types = append(c.types, physTypeRecord{
+		id:    id,
+		kind:  kind,
+		size:  size,
+		align: align,
+	})
+	return id
+}
+
+func (c *CGU) AddArrayType(elem TypeID, n int64) TypeID {
+	if !c.ValidTypeID(elem) || c.types[elem].kind == PhysVoid || n < 0 {
+		panic("lir: AddArrayType invalid elem or negative length")
+	}
+	et := &c.types[elem]
+	id := TypeID(len(c.types))
+	c.types = append(c.types, physTypeRecord{
+		id:       id,
+		kind:     PhysArray,
+		size:     et.size * n,
+		align:    et.align,
+		elemID:   elem,
+		arrayLen: n,
+	})
+	return id
+}
+
+func (c *CGU) AddStructType(size, align int64, packed bool, fields ...TypeID) TypeID {
+	for _, fid := range fields {
+		if !c.ValidTypeID(fid) || c.types[fid].kind == PhysVoid {
+			panic("lir: AddStructType invalid field TypeID")
+		}
+	}
+	id := TypeID(len(c.types))
+	cp := make([]TypeID, len(fields))
+	copy(cp, fields)
+	c.types = append(c.types, physTypeRecord{
+		id:     id,
+		kind:   PhysStruct,
+		size:   size,
+		align:  align,
+		packed: packed,
+		fields: cp,
+	})
+	return id
+}
+
+func (c *CGU) AddFunc(spec FuncSpec) *Func {
+	f := &Func{Spec: spec, cgu: c}
+	c.Funcs = append(c.Funcs, f)
+	return f
+}
+
+func (c *CGU) Type(id TypeID) PhysType {
+	if !c.ValidTypeID(id) {
+		panic("lir: CGU.Type TypeID out of range")
+	}
+	return PhysType{cgu: c, id: id}
+}
+
+func (c *CGU) Func(sym string) *Func {
+	for _, f := range c.Funcs {
+		if f.Spec.Sym == sym {
+			return f
+		}
+	}
+	return nil
+}

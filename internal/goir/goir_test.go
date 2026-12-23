@@ -1,0 +1,268 @@
+package goir
+
+import (
+	"testing"
+
+	"github.com/xgo-dev/llgo/directive"
+	"github.com/xgo-dev/llgo/internal/ssa"
+)
+
+func TestFuncViewExposesMemoryDependencies(t *testing.T) {
+	rec := &funcData{
+		sym: "demo.memEdges",
+		blocks: []blockData{
+			{id: 0, values: []ssa.ValueID{1, 2, 3, 4}},
+		},
+		args: []ssa.ValueID{1}, // shared operand slice [1]
+		values: []valueData{
+			{id: 0, op: OpInvalid},
+			{id: 1, blockID: 0, op: OpParam},
+			{id: 2, blockID: 0, op: OpInitMem},
+			{id: 3, blockID: 0, op: OpLoad, mem: 2, argOff: 0, argLen: 1},
+			{id: 4, blockID: 0, op: OpLoad, mem: 3, argOff: 0, argLen: 1},
+		},
+	}
+
+	var view ssa.FuncView = Func{rec: rec}
+	if got := view.ValueMem(3); got != 2 {
+		t.Fatalf("ValueMem(3) = %d, want 2", got)
+	}
+	if got := view.ValueMem(4); got != 3 {
+		t.Fatalf("ValueMem(4) = %d, want 3", got)
+	}
+	if view.ValueMem(3) == view.ValueMem(4) {
+		t.Fatal("instructions with distinct memory predecessors must expose distinct ValueMem tokens")
+	}
+	if got := view.ValueMem(1); got != ssa.NoValue {
+		t.Fatalf("pure op ValueMem(1) = %d, want NoValue", got)
+	}
+}
+
+func TestRawSummaryDistinguishesAllocatingFromPureLeaf(t *testing.T) {
+	sum := &RawSummary{
+		PkgPath: "demo",
+		Funcs: []FuncSummary{
+			{
+				Sym:            "demo.leaf",
+				LocalSuspend:   false,
+				LocalSafepoint: false,
+				HasLoop:        false,
+			},
+			{
+				Sym:               "demo.allocNonSuspending",
+				LocalSuspend:      false,
+				LocalSafepoint:    true,
+				FactoryReturnType: "*demo.Impl",
+				Escape: LocalEscape{
+					NoEscapeParamMask: 0b1,
+				},
+			},
+		},
+		BoxedImpls: []IfaceImpl{
+			{SlotKey: "Read([]u8->int,error,)#0", ConcreteMethod: "(*demo.Impl).Read"},
+		},
+	}
+
+	leaf, ok := sum.Func("demo.leaf")
+	if !ok || !leaf.IsLocallyPureLeaf() {
+		t.Fatalf("expected demo.leaf to be locally pure leaf, got ok=%v leaf=%+v", ok, leaf)
+	}
+
+	allocFn, ok := sum.Func("demo.allocNonSuspending")
+	if !ok {
+		t.Fatal("missing demo.allocNonSuspending summary")
+	}
+	if allocFn.LocalSuspend {
+		t.Fatal("expected allocNonSuspending.LocalSuspend == false")
+	}
+	if !allocFn.LocalSafepoint || allocFn.IsLocallyPureLeaf() {
+		t.Fatalf("allocating function must NOT be classified as pure leaf: %+v", allocFn)
+	}
+	if allocFn.FactoryReturnType != "*demo.Impl" || allocFn.Escape.NoEscapeParamMask != 1 {
+		t.Fatalf("unexpected factory/escape summary: %+v", allocFn)
+	}
+	if len(sum.BoxedImpls) != 1 {
+		t.Fatalf("expected 1 BoxedImpl, got %d", len(sum.BoxedImpls))
+	}
+}
+
+func TestRawSummaryIndirectFuncCallNotPureLeaf(t *testing.T) {
+	// Models: func run(f func()) { f() }
+	// Has neither DirectCalls nor IfaceCallSlots, yet invokes an unknown function value.
+	sum := &RawSummary{
+		PkgPath: "demo",
+		Funcs: []FuncSummary{
+			{
+				Sym:             "demo.run",
+				HasIndirectCall: true,
+				LocalSuspend:    false,
+				LocalSafepoint:  false,
+				HasLoop:         false,
+			},
+		},
+	}
+
+	runFn, ok := sum.Func("demo.run")
+	if !ok {
+		t.Fatal("missing demo.run summary")
+	}
+	if !runFn.HasIndirectCall {
+		t.Fatal("expected demo.run to record HasIndirectCall == true")
+	}
+	if runFn.IsLocallyPureLeaf() {
+		t.Fatalf("indirect function-value call must NOT be classified as pure leaf: %+v", runFn)
+	}
+}
+
+func TestArgIDBoundsCheckAndFuncCloneIsolation(t *testing.T) {
+	src := NewPackage("demo", 8, 8)
+	_ = src.AddBasicType(TypeVoid)
+	i32 := src.AddBasicType(TypeInt32)
+	i64 := src.AddBasicType(TypeInt64)
+	origSig := src.AddFuncType([]TypeID{i32}, []TypeID{i32}, directive.CallConvGo, false)
+
+	origRec := &funcData{
+		sym:   "demo.twoOps",
+		sigID: origSig,
+		pkg:   src,
+		blocks: []blockData{
+			{id: 0, values: []ssa.ValueID{1, 2, 3}, kind: BlockRet, controls: []ssa.ValueID{2}},
+		},
+		args: []ssa.ValueID{1, 2}, // val2 owns args[0:1]={1}, val3 owns args[1:2]={2}
+		values: []valueData{
+			{id: 0, op: OpInvalid},
+			{id: 1, blockID: 0, op: OpParam, typeID: i32, auxInt: 0},
+			{id: 2, blockID: 0, op: OpNeg, typeID: i32, argOff: 0, argLen: 1},
+			{id: 3, blockID: 0, op: OpNeg, typeID: i32, argOff: 1, argLen: 1},
+		},
+	}
+	orig := src.AddFunc(&FuncBuilder{rec: origRec})
+
+	// Verify ArgID bounds checking prevents reading into the next instruction's operands.
+	if got := orig.Value(2).ArgID(0); got != 1 {
+		t.Fatalf("val2.ArgID(0) = %d, want 1", got)
+	}
+	assertPanics := func(name string, f func()) {
+		t.Helper()
+		defer func() {
+			if recover() == nil {
+				t.Fatalf("%s: expected panic, did not panic", name)
+			}
+		}()
+		f()
+	}
+	assertPanics("val2.ArgID(1)", func() { _ = orig.Value(2).ArgID(1) })
+	assertPanics("val2.ArgID(-1)", func() { _ = orig.Value(2).ArgID(-1) })
+	assertPanics("FuncView.ValueArg(2, 1)", func() {
+		var view ssa.FuncView = orig
+		_ = view.ValueArg(2, 1)
+	})
+	assertPanics("CloneInto(nil)", func() { _ = orig.CloneInto(nil) })
+
+	dst := src.Derive()
+	// Allocate a brand-new signature ONLY in dst (out of range in src.types!).
+	newSigOnlyInDst := dst.AddFuncType([]TypeID{i64, i32}, []TypeID{i64}, directive.CallConvGo, false)
+	if int(newSigOnlyInDst) < src.NumTypes() {
+		t.Fatalf("newSigOnlyInDst (%d) must be out of range of src.NumTypes() (%d)", newSigOnlyInDst, src.NumTypes())
+	}
+
+	fb := orig.CloneInto(dst)
+	fb.SetSigID(newSigOnlyInDst)
+	// Mutate private cloned builder arenas before commit and confirm orig stays untouched.
+	fb.rec.args[0] = 99
+	fb.rec.blocks[0].values[0] = 77
+	cloned := dst.ReplaceFunc(fb)
+
+	if got := orig.Value(2).ArgID(0); got != 1 {
+		t.Fatalf("mutating cloned.args affected original: orig.Value(2).ArgID(0) = %d, want 1", got)
+	}
+	if got := orig.Block(0).ValueID(0); got != 1 {
+		t.Fatalf("mutating cloned.blocks affected original: orig.Block(0).ValueID(0) = %d, want 1", got)
+	}
+	if got := cloned.Value(2).ArgID(0); got != 99 {
+		t.Fatalf("cloned.Value(2).ArgID(0) = %d, want 99", got)
+	}
+
+	if !dst.OwnsFunc(cloned) || dst.OwnsFunc(orig) || !src.OwnsFunc(orig) || src.OwnsFunc(cloned) {
+		t.Fatalf("unexpected package ownership: dst.Owns(cloned)=%v src.Owns(orig)=%v",
+			dst.OwnsFunc(cloned), src.OwnsFunc(orig))
+	}
+	if orig.Sig().Kind() != TypeFunc || orig.Sig().NumParams() != 1 || orig.Sig().ParamID(0) != i32 || orig.Sig().ResultID(0) != i32 {
+		t.Fatalf("orig.Sig() corrupted after cloning into dst: kind=%v params=%d p0=%d r0=%d",
+			orig.Sig().Kind(), orig.Sig().NumParams(), orig.Sig().ParamID(0), orig.Sig().ResultID(0))
+	}
+	if cloned.Sig().ID() != newSigOnlyInDst || cloned.Sig().NumParams() != 2 || cloned.Sig().ParamID(0) != i64 || cloned.Sig().ResultID(0) != i64 {
+		t.Fatalf("expected cloned.Sig() to resolve newSigOnlyInDst=%d in dst, got id=%d params=%d p0=%d r0=%d",
+			newSigOnlyInDst, cloned.Sig().ID(), cloned.Sig().NumParams(), cloned.Sig().ParamID(0), cloned.Sig().ResultID(0))
+	}
+}
+
+// TestKeepSuccHighFanInSwitchNoQuadraticArenaBloat directly tests Round 13 P2 #4:
+// folding a 1,024-edge switch targeting one block with a Phi compacts predecessors
+// and Phi operands in place (0 extra arena entries, vs 524,800 previously), and
+// CloneInto packs only the single surviving operand (arena len == 1).
+func TestKeepSuccHighFanInSwitchNoQuadraticArenaBloat(t *testing.T) {
+	const totalEdges = 1024
+	const keepIdx = 777
+
+	pkg := NewPackage("example.com/fanin", 8, 8)
+	i64 := pkg.AddBasicType(TypeInt64)
+	sig := pkg.AddFuncType([]TypeID{i64}, []TypeID{i64}, directive.CallConvGo, false)
+
+	fb := pkg.NewFuncBuilder("example.com/fanin.BigSwitch", sig)
+	b0 := fb.AddBlock()
+	bJoin := fb.AddBlock()
+	tag := fb.Param(0)
+
+	cases := make([]SwitchCase, totalEdges-1)
+	phiArgs := make([]ssa.ValueID, totalEdges)
+	for i := range totalEdges {
+		phiArgs[i] = fb.AddConstInt(b0, i64, int64(1000+i))
+	}
+	for i := range cases {
+		cases[i] = SwitchCase{Value: int64(i + 1), Target: bJoin}
+	}
+
+	fb.SetBlock(b0, Switch(tag, bJoin, cases...))
+	phi := fb.AddPhi(bJoin, i64, phiArgs...)
+	fb.SetBlock(bJoin, Ret(phi))
+
+	arenaBefore := len(fb.rec.args)
+	if arenaBefore != totalEdges {
+		t.Fatalf("arenaBefore = %d, want %d", arenaBefore, totalEdges)
+	}
+
+	fb.KeepSucc(b0, keepIdx)
+
+	arenaAfter := len(fb.rec.args)
+	if arenaAfter != arenaBefore {
+		t.Fatalf("KeepSucc bloated operand arena: before=%d after=%d (want 0 growth)", arenaBefore, arenaAfter)
+	}
+	fn := pkg.AddFunc(fb)
+	pkg.Freeze()
+
+	if fn.Block(bJoin).NumPreds() != 1 || fn.Value(phi).NumArgs() != 1 {
+		t.Fatalf("unexpected join shape: preds=%d phiArgs=%d", fn.Block(bJoin).NumPreds(), fn.Value(phi).NumArgs())
+	}
+	if got := fn.Value(phi).ArgID(0); got != phiArgs[keepIdx] {
+		t.Fatalf("KeepSucc(%d) selected phi arg v%d, want v%d", keepIdx, got, phiArgs[keepIdx])
+	}
+	// Verify cross-linked Edge invariants directly after KeepSucc.
+	se := fn.Block(b0).SuccEdge(0)
+	pe := fn.Block(bJoin).PredEdge(0)
+	if se.Block() != bJoin || se.Index() != 0 || pe.Block() != b0 || pe.Index() != 0 {
+		t.Fatalf("broken Edge cross-link after KeepSucc: succ=%s pred=%s", se, pe)
+	}
+
+	// Cloning into a derived package packs ONLY the single live Phi operand!
+	dst := pkg.Derive()
+	clonedFB := fn.CloneInto(dst)
+	if got := len(clonedFB.rec.args); got != 1 {
+		t.Fatalf("CloneInto copied dead arena slots: len(args)=%d, want 1", got)
+	}
+	clonedFn := dst.ReplaceFunc(clonedFB)
+	dst.Freeze()
+	if got := clonedFn.Value(phi).ArgID(0); got != phiArgs[keepIdx] {
+		t.Fatalf("cloned phi arg = v%d, want v%d", got, phiArgs[keepIdx])
+	}
+}

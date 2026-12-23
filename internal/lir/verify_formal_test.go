@@ -1,0 +1,322 @@
+// Formal Verification (Group 1): Independent LIR structural, landingpad-purity,
+// and BlockInvoke normal-edge dominance checker against real internal/lir APIs.
+//
+// Zero dominance-tree code is shared with internal/ssa or internal/lir: invoke
+// normal-edge dominance is checked independently via edge-removal reachability
+// from EntryBlock (removing outgoing edge 0 of each BlockInvoke and verifying no
+// use of the invoke result remains reachable from entry without crossing that
+// normal edge; OpPhi operands are validated along their corresponding incoming
+// predecessor edge).
+package lir_test
+
+import (
+	"fmt"
+	"testing"
+
+	"github.com/xgo-dev/llgo/internal/lir"
+	"github.com/xgo-dev/llgo/internal/ssa"
+)
+
+// reachableWithoutInvokeNormalEdge returns the set of blocks reachable from
+// f.EntryBlock() when outgoing edge 0 (the normal successor edge) of invBlk is
+// removed from the CFG.
+func reachableWithoutInvokeNormalEdge(f *lir.Func, invBlk ssa.BlockID) []bool {
+	reach := make([]bool, f.NumBlocks())
+	entry := f.EntryBlock()
+	reach[entry] = true
+	queue := []ssa.BlockID{entry}
+	for head := 0; head < len(queue); head++ {
+		cur := queue[head]
+		b := f.Block(cur)
+		for si := range b.NumSuccs() {
+			if cur == invBlk && si == 0 {
+				continue // remove normal successor edge of invBlk
+			}
+			nxt := b.Succ(si)
+			if !reach[nxt] {
+				reach[nxt] = true
+				queue = append(queue, nxt)
+			}
+		}
+	}
+	return reach
+}
+
+// verifyLIRIndependently performs an independent check of Layer-2 LIR invariants:
+//  1. Every Global references an existing non-PhysVoid physical TypeID in cgu
+//     (accepting valid TypeID(0) when registered as a non-void type!).
+//  2. Every BlockInvoke has 1 call control and 2 successors [normal, unwind].
+//  3. Any block containing OpLandingPad is entered ONLY via BlockInvoke unwind edges.
+//  4. Every use of a BlockInvoke call value is strictly dominated by the normal
+//     successor edge (verified independently via edge-removal reachability, catching
+//     uses in unwind blocks AND uses in merge blocks reachable via unwind edges!).
+func verifyLIRIndependently(cgu *lir.CGU) error {
+	for _, g := range cgu.Globals {
+		if !cgu.ValidTypeID(g.TypeID) {
+			return fmt.Errorf("global %s references out-of-range TypeID %d (NumTypes=%d)",
+				g.Sym, g.TypeID, cgu.NumTypes())
+		}
+		if cgu.Type(g.TypeID).Kind() == lir.PhysVoid {
+			return fmt.Errorf("global %s has PhysVoid TypeID %d", g.Sym, g.TypeID)
+		}
+	}
+
+	for _, f := range cgu.Funcs {
+		hasLPad := make([]bool, f.NumBlocks())
+		for bi := range f.NumBlocks() {
+			b := f.Block(ssa.BlockID(bi))
+			for vi := range b.NumValues() {
+				if f.Value(b.ValueID(vi)).Op == lir.OpLandingPad {
+					hasLPad[bi] = true
+				}
+			}
+		}
+
+		for bi := range f.NumBlocks() {
+			bid := ssa.BlockID(bi)
+			b := f.Block(bid)
+			if b.Kind() == lir.BlockInvoke {
+				if b.NumSuccs() != 2 {
+					return fmt.Errorf("func %s block %s: BlockInvoke has %d succs, want 2",
+						f.Spec.Sym, b, b.NumSuccs())
+				}
+				if b.NumControls() != 1 {
+					return fmt.Errorf("func %s block %s: BlockInvoke expects 1 call control, got %d",
+						f.Spec.Sym, b, b.NumControls())
+				}
+				normBlk := b.Succ(0)
+				unwindBlk := b.Succ(1)
+				if hasLPad[normBlk] {
+					return fmt.Errorf("func %s block %s: BlockInvoke normal succ %s cannot be a landingpad",
+						f.Spec.Sym, b, normBlk)
+				}
+				if !hasLPad[unwindBlk] {
+					return fmt.Errorf("func %s block %s: BlockInvoke unwind succ %s lacks OpLandingPad",
+						f.Spec.Sym, b, unwindBlk)
+				}
+
+				// Independent edge-removal dominance check for callID across the ENTIRE function!
+				callID := b.Control(0)
+				reachWithoutNormal := reachableWithoutInvokeNormalEdge(f, bid)
+				for ubi := range f.NumBlocks() {
+					ubid := ssa.BlockID(ubi)
+					ub := f.Block(ubid)
+					for uvi := range ub.NumValues() {
+						uv := f.Value(ub.ValueID(uvi))
+						if uv.Op == lir.OpPhi {
+							for k := range uv.NumArgs() {
+								if uv.ArgID(k) != callID {
+									continue
+								}
+								pred := ub.Pred(k)
+								// Incoming edge (pred -> ubid) is dominated by normal edge iff
+								// EITHER it IS the normal edge (pred == bid && ubid == normBlk)
+								// OR pred itself is NOT reachable from entry without crossing the normal edge!
+								isNormalEdge := pred == bid && ubid == normBlk
+								if !isNormalEdge && reachWithoutNormal[pred] {
+									return fmt.Errorf("func %s: invoke call result %s used by OpPhi %s in %s along non-normal pred %s",
+										f.Spec.Sym, callID, uv.ID, ubid, pred)
+								}
+							}
+							continue
+						}
+						for ai := range uv.NumArgs() {
+							if uv.ArgID(ai) == callID && reachWithoutNormal[ubid] {
+								return fmt.Errorf("func %s: invoke call result %s used in %s (reachable without normal edge %s->%s)",
+									f.Spec.Sym, callID, ubid, bid, normBlk)
+							}
+						}
+					}
+					for ci := range ub.NumControls() {
+						if ub.Control(ci) == callID {
+							// The BlockInvoke itself references callID as its own terminator control.
+							if ubid == bid && ub.Kind() == lir.BlockInvoke {
+								continue
+							}
+							if reachWithoutNormal[ubid] {
+								return fmt.Errorf("func %s: invoke call result %s used as control in %s (reachable without normal edge %s->%s)",
+									f.Spec.Sym, callID, ubid, bid, normBlk)
+							}
+						}
+					}
+				}
+			} else {
+				for si := range b.NumSuccs() {
+					if hasLPad[b.Succ(si)] {
+						return fmt.Errorf("func %s: non-invoke block %s (%v) jumps into landingpad %s",
+							f.Spec.Sym, b, b.Kind(), b.Succ(si))
+					}
+				}
+			}
+		}
+	}
+	return nil
+}
+
+// TestFormalGroup1LIRInvokeAndLandingPadInvariants verifies agreement between
+// production CGU.Verify() and the independent edge-removal checker on valid LIR
+// (including TypeID(0) globals and valid merge-block Phi) AND all invalid mutants
+// (including merge-block return of invoke result reachable via unwind edge!).
+func TestFormalGroup1LIRInvokeAndLandingPadInvariants(t *testing.T) {
+	t.Run("ValidGlobalWithTypeID0", func(t *testing.T) {
+		cgu := lir.NewCGU("formal.lir.type0")
+		// First registered type gets TypeID(0) — MUST be accepted by both verifiers!
+		i32 := cgu.AddType(lir.PhysI32, 4, 4)
+		if i32 != 0 {
+			t.Fatalf("expected first TypeID == 0, got %d", i32)
+		}
+		cgu.Globals = append(cgu.Globals, lir.Global{
+			Sym:    "formal.lir.SiteToken",
+			TypeID: i32,
+			Align:  4,
+		})
+		if err := cgu.Verify(); err != nil {
+			t.Fatalf("CGU.Verify rejected valid TypeID(0) global: %v", err)
+		}
+		if err := verifyLIRIndependently(cgu); err != nil {
+			t.Fatalf("independent checker falsely rejected valid TypeID(0) global: %v", err)
+		}
+	})
+
+	t.Run("ValidInvokeNormalAndUnwindAndMergePhi", func(t *testing.T) {
+		cgu := lir.NewCGU("formal.lir.ok")
+		ptrT := cgu.AddType(lir.PhysPtr, 8, 8)
+		i64 := cgu.AddType(lir.PhysI64, 8, 8)
+
+		f := cgu.AddFunc(lir.FuncSpec{
+			Sym: "formal.lir.CallMergePhi",
+			Sig: lir.FuncSig{Results: []lir.TypeID{i64}},
+		})
+		b0 := f.AddBlock()
+		bNorm := f.AddBlock()
+		bUnw := f.AddBlock()
+		bJoin := f.AddBlock()
+
+		inv := f.AddValue(b0, lir.OpCall, i64, 0, "callee.MayPanic")
+		f.SetBlock(b0, lir.BlockInvoke, []ssa.ValueID{inv}, []ssa.BlockID{bNorm, bUnw})
+
+		f.SetBlock(bNorm, lir.BlockPlain, nil, []ssa.BlockID{bJoin})
+
+		_ = f.AddValue(bUnw, lir.OpLandingPad, ptrT, 0, "__llgo_eh_personality")
+		cZero := f.AddValue(bUnw, lir.OpConstInt, i64, 0, "")
+		f.SetBlock(bUnw, lir.BlockPlain, nil, []ssa.BlockID{bJoin})
+
+		// Phi uses `inv` ONLY along incoming predecessor bNorm (dominated by normal edge!).
+		phi := f.AddValue(bJoin, lir.OpPhi, i64, 0, "", inv, cZero)
+		f.SetBlock(bJoin, lir.BlockRet, []ssa.ValueID{phi}, nil)
+
+		if err := cgu.Verify(); err != nil {
+			t.Fatalf("CGU.Verify rejected valid invoke merge-Phi LIR: %v", err)
+		}
+		if err := verifyLIRIndependently(cgu); err != nil {
+			t.Fatalf("independent checker rejected valid invoke merge-Phi LIR: %v", err)
+		}
+	})
+
+	t.Run("Mutant_InvokeResultUsedInMergeBlock", func(t *testing.T) {
+		// Exact counterexample from review: bNorm and bUnw merge into bJoin,
+		// and bJoin directly returns `inv` (reachable via unwind edge!).
+		cgu := lir.NewCGU("formal.lir.bad_merge_use")
+		ptrT := cgu.AddType(lir.PhysPtr, 8, 8)
+		i64 := cgu.AddType(lir.PhysI64, 8, 8)
+
+		f := cgu.AddFunc(lir.FuncSpec{
+			Sym: "formal.lir.BadMergeUse",
+			Sig: lir.FuncSig{Results: []lir.TypeID{i64}},
+		})
+		b0 := f.AddBlock()
+		bNorm := f.AddBlock()
+		bUnw := f.AddBlock()
+		bJoin := f.AddBlock()
+
+		inv := f.AddValue(b0, lir.OpCall, i64, 0, "callee.MayPanic")
+		f.SetBlock(b0, lir.BlockInvoke, []ssa.ValueID{inv}, []ssa.BlockID{bNorm, bUnw})
+		f.SetBlock(bNorm, lir.BlockPlain, nil, []ssa.BlockID{bJoin})
+		_ = f.AddValue(bUnw, lir.OpLandingPad, ptrT, 0, "__llgo_eh_personality")
+		f.SetBlock(bUnw, lir.BlockPlain, nil, []ssa.BlockID{bJoin})
+		// BUG: bJoin is reachable via bUnw, where `inv` is NOT defined!
+		f.SetBlock(bJoin, lir.BlockRet, []ssa.ValueID{inv}, nil)
+
+		if err := cgu.Verify(); err == nil {
+			t.Fatal("CGU.Verify failed to reject BlockInvoke result used in merge block")
+		}
+		if err := verifyLIRIndependently(cgu); err == nil {
+			t.Fatal("independent checker failed to reject BlockInvoke result used in merge block")
+		}
+	})
+
+	t.Run("Mutant_InvokeResultUsedOnUnwindEdge", func(t *testing.T) {
+		cgu := lir.NewCGU("formal.lir.bad_unw_use")
+		ptrT := cgu.AddType(lir.PhysPtr, 8, 8)
+		i64 := cgu.AddType(lir.PhysI64, 8, 8)
+
+		f := cgu.AddFunc(lir.FuncSpec{
+			Sym: "formal.lir.BadUnwUse",
+			Sig: lir.FuncSig{Results: []lir.TypeID{i64}},
+		})
+		b0 := f.AddBlock()
+		bNorm := f.AddBlock()
+		bUnw := f.AddBlock()
+
+		inv := f.AddValue(b0, lir.OpCall, i64, 0, "callee.MayPanic")
+		f.SetBlock(b0, lir.BlockInvoke, []ssa.ValueID{inv}, []ssa.BlockID{bNorm, bUnw})
+		f.SetBlock(bNorm, lir.BlockRet, []ssa.ValueID{inv}, nil)
+		_ = f.AddValue(bUnw, lir.OpLandingPad, ptrT, 0, "__llgo_eh_personality")
+		f.SetBlock(bUnw, lir.BlockRet, []ssa.ValueID{inv}, nil)
+
+		if err := cgu.Verify(); err == nil {
+			t.Fatal("CGU.Verify failed to reject BlockInvoke result used in unwind block")
+		}
+		if err := verifyLIRIndependently(cgu); err == nil {
+			t.Fatal("independent checker failed to reject BlockInvoke result used in unwind block")
+		}
+	})
+
+	t.Run("Mutant_PlainJumpIntoLandingPad", func(t *testing.T) {
+		cgu := lir.NewCGU("formal.lir.bad_lpad")
+		voidT := cgu.AddType(lir.PhysVoid, 0, 1)
+		ptrT := cgu.AddType(lir.PhysPtr, 8, 8)
+		i1 := cgu.AddType(lir.PhysI1, 1, 1)
+
+		f := cgu.AddFunc(lir.FuncSpec{
+			Sym: "formal.lir.BadLPad",
+			Sig: lir.FuncSig{Params: []lir.ParamSpec{{TypeID: i1}}},
+		})
+		b0 := f.AddBlock()
+		bInv := f.AddBlock()
+		bPlain := f.AddBlock()
+		bNorm := f.AddBlock()
+		bLPad := f.AddBlock()
+
+		cond := f.AddValue(b0, lir.OpParam, i1, 0, "")
+		f.SetBlock(b0, lir.BlockIf, []ssa.ValueID{cond}, []ssa.BlockID{bInv, bPlain})
+		inv := f.AddValue(bInv, lir.OpCall, ptrT, 0, "callee.MayPanic")
+		f.SetBlock(bInv, lir.BlockInvoke, []ssa.ValueID{inv}, []ssa.BlockID{bNorm, bLPad})
+		f.SetBlock(bPlain, lir.BlockPlain, nil, []ssa.BlockID{bLPad})
+		f.SetBlock(bNorm, lir.BlockRet, nil, nil)
+		lp := f.AddValue(bLPad, lir.OpLandingPad, ptrT, 0, "__llgo_eh_personality")
+		_ = f.AddValue(bLPad, lir.OpResume, voidT, 0, "", lp)
+		f.SetBlock(bLPad, lir.BlockUnreachable, nil, nil)
+
+		if err := cgu.Verify(); err == nil {
+			t.Fatal("CGU.Verify failed to reject BlockPlain jump into landingpad")
+		}
+		if err := verifyLIRIndependently(cgu); err == nil {
+			t.Fatal("independent checker failed to reject BlockPlain jump into landingpad")
+		}
+	})
+
+	t.Run("Mutant_InvalidGlobalTypeID", func(t *testing.T) {
+		cgu := lir.NewCGU("formal.lir.bad_global")
+		cgu.Globals = append(cgu.Globals, lir.Global{
+			Sym:    "formal.lir.BadG",
+			TypeID: 77,
+		})
+		if err := cgu.Verify(); err == nil {
+			t.Fatal("CGU.Verify failed to reject out-of-range global TypeID")
+		}
+		if err := verifyLIRIndependently(cgu); err == nil {
+			t.Fatal("independent checker failed to reject out-of-range global TypeID")
+		}
+	})
+}

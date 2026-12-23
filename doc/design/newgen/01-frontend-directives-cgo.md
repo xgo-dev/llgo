@@ -1,0 +1,122 @@
+# Proposal 01: Frontend (Public `directive`/`types`/`packages`), Stdlib `go/ast`+`go/parser`+`go/types`, `#3337` Directives & Direct CGo
+
+> **Parent**: [00-architecture-overview.md](./00-architecture-overview.md)  
+> **Pipeline Stage**: Stage 1 (Front) & Stage 1.5 (Entry Specialization)  
+> **Packages**: `directive/` (public L0), `types/` (public L1), `packages/` (public L2), `internal/parser`, `internal/cgo`, `internal/specialize`
+
+---
+
+## 1. Goals
+
+1. **Zero `go`-subprocess package loading** via public `packages/` with full support for `go.mod`, `go.work`, `replace`, `vendor`, `//go:embed`, build tags, sibling native files, and in-memory file overlays (`xgo`/IDE embedding) — while supporting a non-blocking streaming `LoadGraph` mode for `internal/dag` so ASTs are never retained across all packages simultaneously.
+2. **Standard-Library Go Frontend**: Build directly on standard-library `go/ast`, `go/parser`, and `go/types` (automatically inheriting the latest Go language specification from the host Go toolchain while honoring each module's `go` directive via `types.Config.GoVersion` down to Go 1.24+).
+3. **Object-oriented, method-first public APIs**: Expose frozen OO domain types (`types.Package`, `types.Type`, `types.Object`, `directive.FileDirectives`, `packages.Graph`, `packages.GraphNode`) so semantic queries live directly on the owning entity (`t.HasHostLayout()`, `t.CallConv()`, `t.Layout()`, `obj.LinkSpec()`, `obj.IsTLS()`, `cgo.IsFlagOnly()`) instead of procedural side-table lookups.
+4. **Full `#3337` & Cross-Language Interop Surface**: Supports `//llgo:*` public directives, runtime/stdlib-patch-only `//llgointernal:*` (`tls`, `gls`), dynamic `llvm.*` intrinsics, C/C++ bindings (with sibling `.cc`/`.cpp`/`.mm` compilation and zero-overhead `import "C"`), and Python (`py.*`) bindings — remaining 100% compatible with `go build`, `go vet`, and `go list`.
+
+---
+
+## 2. Standard-Library Frontend Architecture (`go/ast + go/parser + go/types`)
+
+LLGo NewGen builds its frontend directly on Go's standard library (`go/ast`, `go/parser`, `go/types`):
+- **Zero-Conversion Inter-Tool Exchange**: Standard `*ast.File`, `*gotypes.Package`, `gotypes.Type`, and `gotypes.Object` remain the exchange currency across IDEs, linters, `xgo`, and `llcppg`. Whenever a tool already holds a `gotypes.Type` or `gotypes.Object`, `pkg.Type(gt)` and `pkg.Object(obj)` return **nil-safe, frozen OO query handles** (`HasHostLayout()`, `CallConv()`, `Layout()`, `LinkSpec()`, `IsTLS()`, `IsNonBlocking()`).
+- **Zero-LLVM Frontend Guarantee**: `packages.Config` accepts `*toolchain.GoToolchain` (from `toolchain.ResolveGo`) and never probes or downloads LLVM/Clang/SDK binaries — an IDE on a machine without LLVM can load and type-check pure Go packages out of the box.
+- **Automatic Go Spec Currency**: Language additions in Go 1.24–1.27+ are inherited directly from the Go standard library while per-module `go 1.2x` semantics are enforced via `types.Config.GoVersion`.
+- **Fast Incremental Performance via L1 `ExportData`**: Downstream packages import already-checked upstream packages directly from binary L1 `ExportData` without re-parsing or re-typechecking upstream sources, and `internal/dag` releases `*ast.File` and `*gotypes.Info` immediately after Stage 2 builds `Canonical goir`.
+
+---
+
+## 3. Concrete Go API & AST-Extension Definitions
+
+Parsed syntax trees remain standard `*go/ast.File` values. All Stage 1 types and object-oriented methods are defined directly in compilable Go packages verified by `go build` and `go vet`:
+
+| Package | Source Definition | Key Types & Object-Oriented Methods |
+|---|---|---|
+| `diag` *(Public L0)* | [diag/diag.go](../../../diag/diag.go) | `Severity`, `Span`, `Diagnostic` (`IsError()`, `Error()`), `Bag` (`Add()`, `HasErrors()`, `All()`) |
+| `directive` *(Public L0)* | [directive/directive.go](../../../directive/directive.go) | `CallConv` (`IsNative()`), `Prefix`, `PackageScope` (`AllowsInternal()`), `Kind`, `LinkOrigin`, `BuiltinOp` (`Prefix()`, `IsInternalOnly()`), `LLVMIntrinsicSpec`, `Directive` (`Prefix()`, `IsInternalOnly()`, `AllowedIn(scope)`, `IsLink()`, `IsExport()`, `IsDeprecated()`), `CgoFlags` (`IsFlagOnly()`, `IsNoEscape()`, `IsNoCallback()`), frozen deep-isolated `FileDirectives` (`All()`, `ForNode()`, `HasCgo()`, `CgoFlags()`, `Diagnostics()`) |
+| `internal/parser` | [internal/parser/parser.go](../../../internal/parser/parser.go) | `ParsedFile` (`HasCgo()`, `IsFlagOnlyCgo()`) pairing stdlib `*ast.File` with `*directive.FileDirectives` |
+| `types` *(Public L1)* | [types/types.go](../../../types/types.go) | `StorageClass`, `LayoutInfo` (`FieldOffset()`), `LinkSpec` (`IsForeign()`, `IsPython()`, `IsLLVMIntrinsic()`, `IsInternalOnly()`, `IsAllowlistedNonBlocking()`, `IsNoCFence()`), nil-safe OO handles `Type` (`HasHostLayout()`, `CallConv()`, `IsNativeFunc()`, `Layout()`, `Size()`, `Align()`, `FieldOffset()`) & `Object` (`LinkSpec()`, `StorageClass()`, `IsTLS()`, `IsGLS()`, `IsNonBlocking()`, `IsNoEscape()`, `IsNoCallback()`), `Config.Check(...)` → frozen `Package` |
+| `packages` *(Public L2)* | [packages/packages.go](../../../packages/packages.go), [packages/prune.go](../../../packages/prune.go) | `LoadMode`, `Config` (taking `*toolchain.GoToolchain`, zero LLVM), `Config.LoadGraph(...)` → `Graph` (`Node()`, `Prune()`, `TopologicalOrder()`) & `GraphNode` (`SourceOverlay`, `Scope()`, `HasImportC()`, `IsTest()`, `HasNativeSources()`, `HasPlan9Asm()`), plus `Config.Load(...)` → `[]*Package` |
+
+---
+
+## 4. `llgo` vs. `llgointernal` Prefix & Scope Contract
+
+`llgointernal` shares the **exact same directive and linkname mechanism** as `llgo` (`//llgointernal:<directive>` parallels `//llgo:<directive>`, and `llgointernal.<op>` parallels `llgo.<op>`), but enforces two strict separation rules:
+
+1. **Disjoint Instruction Sets**: Directives and builtin operations belong exclusively to **either** the `llgo` prefix **or** the `llgointernal` prefix — never both.
+   - **`llgo` (Public)**: `//llgo:cdecl`, `//llgo:stdcall`, `//llgo:link`, `//llgo:nonblocking`, and `llgo.asm` / `llgo.syscall`.
+   - **`llgointernal` (Internal)**: `//llgointernal:tls` (#2807), `//llgointernal:gls` (#2532), `llgointernal.funcAddr`, `llgointernal.funcPCABI0` (and any future low-level runtime/stdlib-only primitives).
+2. **Strict Package-Scope Enforcement**:
+   - `llgo` is permitted in any package (`ScopeUser`, `ScopeStdPatch`, `ScopeRuntime`).
+   - `llgointernal` is permitted **ONLY** in **LLGo runtime implementation packages (`ScopeRuntime`) and standard-library overlay/patch packages (`ScopeStdPatch`)**. Any `//llgointernal:*` directive or `llgointernal.*` link target in user or third-party code (`ScopeUser`) is rejected in Stage 1 (`d.AllowedIn(scope) == false`) with a compile-time diagnostic.
+
+### 4.1 Cross-Language Interop & Intrinsic Link Targets
+- **C & C++ Bindings (`C.<sym>`, `stdcall.<sym>`)**: Supports plain C symbols, mangled C++ symbols (e.g., Itanium/MSVC mangling via `//go:linkname` or `//llgo:link`), `structs.HostLayout`, companion `.c`/`.cc`/`.cpp`/`.cxx`/`.S`/`.m`/`.mm` sibling sources compiled with `#cgo CFLAGS`/`CXXFLAGS`, and seamless C++ exception/`noexcept` isolation via DWARF EH + per-site `CFence`.
+- **Python Bindings (`py.<module>.<sym>`)**: Parsed in `directive` as `LinkOriginPy` and lowered in Stage 6.1 (`internal/lower`) to CPython C-API module import, attribute resolution, and call bridges.
+- **Dynamic LLVM Intrinsics (`llvm.<name>`)**: Parsed as `LinkOriginLLVM` (`LLVMIntrinsicSpec`) for both portable (`llvm.ctpop`, `llvm.fshl`, `llvm.memcpy`, ...) and target-specific (`llvm.aarch64.*`, `llvm.x86.*`, `llvm.wasm.*`) intrinsics, lowered to `lir.OpLLVMIntrinsic` and dynamically resolved via `llvm::Intrinsic::lookupIntrinsicID` in Stage 7.
+
+---
+
+## 5. Workspace, Overlay & Native Source Discovery Rules
+
+- Supports `go.mod` (`go`, `toolchain`, `require`, `replace`, `exclude`), `go.work` (`use`, `replace`), `vendor/modules.txt`, `-mod=readonly|vendor|mod`, `-modfile`, and `$GOMODCACHE` case-escaped paths (`!a`) using `golang.org/x/mod/modfile`, `golang.org/x/mod/module`, and `go/build/constraint`.
+- **Streaming `Config.LoadGraph` vs. Full `Config.Load`**: `internal/dag` calls `Config.LoadGraph` (5–20 ms metadata/file DAG only), streams Stage 1 → Stage 2 per package, and drops `*ast.File` and `*gotypes.Info` right after Stage 2; external tools (`xgo`, `llcppg`, IDEs) call `Config.Load` with `LoadMode` flags.
+- Virtual overlays (`map[string][]byte` + `-overlay <json>`) power `internal/runtime/overlay` (`runtime`, `plugin`, `runtime/cgo`), `#cgo llgo` preprocessing, and programmatic callers (`build.Config.Overlay`).
+- Standard Go file filtering (`GOOS`/`GOARCH` filename suffixes, `//go:build` constraints, `llgo` build tag, `internal/` visibility, `_test.go` internal/external test separation).
+- **`//go:embed` Pattern Expansion**: Expands `embed.FS` / `string` / `[]byte` patterns (synthesizing parent directory entries and hashing content into L1 cache keys).
+- **Sibling Native Sources & Headers**: Auto-discovers `.c`, `.cc`, `.cpp`, `.cxx`, `.S`, `.m`, `.mm`, `.asm` sibling files in package directories (keeping lowercase `.s` strictly as Go Plan 9 assembly; invoking C++ mode for `.cc`/`.cpp`/`.cxx`/`.mm` with `#cgo CXXFLAGS`) and hashes sibling `.h`/`.hh`/`.hpp`/`.hxx` headers into package cache digests.
+- **Plan 9 Assembly `GLOBL` Discovery**: Scans `.s` files for `GLOBL` symbols so Go stub variable declarations backed by assembly globals never emit duplicate zero-init definitions.
+- **Darwin Framework Auto-Extraction**: Scans `//go:cgo_import_dynamic` directives (e.g., `crypto/x509/internal/macos`, `net`) for `/System/Library/Frameworks/<Name>.framework/...` and records `-framework <Name>` for Stage 7 linking.
+- **Differential Verification Harness**: CI continuously diffs `packages.Config.LoadGraph` against `go list -json` across `go.work`, `replace`, `vendor`, and stdlib packages.
+
+---
+
+## 6. `#cgo llgo` Directive Design (Verified Compatible with Stock Go 1.27.4)
+
+Because `go/build`'s `saveCgo()` cuts on `:` **before** evaluating build tags and skips unmatched lines immediately, both forms below are **100% accepted by `go build`, `go vet`, and `go list`** when placed inside an `import "C"` preamble:
+
+1. **Primary structured form (`#3339`)**:
+   ```c
+   // #cgo llgo[,constraints] llvm-config: [--link-shared | --link-static] [component ...]
+   ```
+   Expands automatically to `CPPFLAGS`, `CXXFLAGS`, and `LDFLAGS` (normalizing Windows `.lib`/`-LIBPATH:` flags).
+2. **Variable-expansion form**:
+   ```c
+   // #cgo llgo[,constraints] CFLAGS:  ${llvm-config --cflags}
+   // #cgo llgo[,constraints] LDFLAGS: ${llvm-config --ldflags --libs core}
+   ```
+   - Must reside inside an `import "C"` preamble; every OR-clause in build constraints must require `llgo`; colon `:` is mandatory.
+   - `${...}` expansion is strictly whitelisted to `llvm-config` and `pkg-config`, executed directly via `exec.Command` (never `/bin/sh`), honoring `LLGO_LLVM_CONFIG` → `LLVM_CONFIG` → `PATH`; any error aborts with `file:line`, full argv, and stderr.
+3. **Standard Go 1.21+ `#cgo noescape <fn>` and `#cgo nocallback <fn>`**:
+   - Colon-less `#cgo noescape` automatically attaches `//go:noescape` to the direct C binding for Stage 4 escape analysis.
+   - `#cgo nocallback` marks the C function callback-free, skipping per-site C-boundary unwind fence (`CFence`) generation completely.
+4. **Zero-CGo Fast Path for Flag-Only `import "C"`**:
+   - When `cgo.IsFlagOnly()` is true (empty C code body and zero `C.<ident>` references in Go AST, e.g., pure `//go:linkname ... C.foo` binding packages replacing `LLGoPackage`), `internal/parser` harvests the resolved flags directly and **bypasses `cmd/cgo` completely** — zero CGo build/runtime overhead while remaining 100% valid Go.
+
+---
+
+## 7. Semantic Validation Rules (`types/`) & Zero-Overhead Direct CGo (`internal/cgo`)
+
+### 7.1 Type Checker Validation Rules (`types.Config.Check`)
+1. **Native Function Pointer Types (`cdecl` / `stdcall`)**: Enforces calling-convention agreement across assignments, conversions, parameters, returns, and cross-package imports; rejects capturing Go closures, non-Windows `stdcall`, and variadic `stdcall`.
+2. **`structs.HostLayout`**: Recognized by canonical package path + type identity (including aliases, anonymous structs, and concrete generic instantiations); exposed cleanly as `t.HasHostLayout()` and `t.Layout()` without narrowing addressable Go field storage widths.
+3. **`//go:linkname` & `//llgo:link` (`#2879`)**:
+   - `C.<sym>` / `stdcall.<sym>` func with body = export; prototype = external import.
+   - `C.<sym>` / `stdcall.<sym>` var = external storage (Go initializer rejected); unprefixed var = Go `gc` merge rules (shared zero-init, conflicting non-zero static init rejected).
+   - `//llgo:link` method receiver compatibility with target parameter 0; `__llgo_va_list ...any` allowed only as final parameter on `C.*` declarations.
+4. **Binary L1 `ExportData` Cache**: Serializes `go/types` export data + LLGo extension metadata so downstream packages never re-parse or re-typecheck upstream sources.
+
+### 7.2 Zero-Overhead Direct CGo (`internal/cgo`)
+For packages that actually reference `C.<ident>` or `//export`:
+1. **Classic & Go 1.28 `-binding` Dual Mode**: Invokes matched GOROOT `pkg/tool/<os>_<arch>/cgo` on the preprocessed `#cgo llgo` overlay (no `go` driver binary required), supporting classic `_cgo_gotypes.go + *.cgo2.c` and Go 1.28 `cgo -binding` (`_cgo_gotypes.go + _cgo_trampolines.s`, with graceful fallback).
+2. **Direct C-ABI Wrapper Synthesis**: Emits direct C-ABI entry points (`_llgo_<cgoSym>(p0, p1, ...)`), completely eliminating `_cgo_frame` struct packing and `_cgo_runtime_cgocall`.
+3. **Per-Call-Site Unwind Fence & Allowlist Integration**: Emits per-site 4-byte epoch checks (`site != __llgo_cfence_safe_token`) routing only first-call probes and unsafe libraries to a cold `noinline` fence helper; `obj.IsNoCallback()`, `spec.IsAllowlistedNonBlocking()`, `spec.IsNoCFence()`, and `obj.IsNonBlocking()` calls emit zero fence overhead.
+4. **`_cgoCheckPointer` Closure Elision (`RewriteCgo1Go`)**: Unwraps `cmd/cgo`'s synthetic `func() R { _cgoCheckPointer(...); return _Cfunc_f(...) }()` IIFE closures directly into `_Cfunc_f(...)`, eliminating stack closure construction and cross-package inlining blockers.
+
+---
+
+## 8. Stage 1.5 Entry Specialization
+
+After graph discovery, the build DAG may request an entry-only type check using L1 export data to specialize statically known uses of `fmt`, `encoding/json`, `encoding/binary`, and `reflect`. This decision precedes scheduling dependency Stage 1–2 bodies. On a cold export miss the loader can obtain dependency signatures as needed. Ambiguous calls, unresolved inputs, and observable import initialization retain the original graph and normal compiler diagnostics.
+
+The reserved `internal/specialize` layer can import `diag`, `directive`, `target`, `types`, and `packages`. The DAG supplies complete rewritten entry nodes (GoFiles, virtual source bytes, and resolved imports) and any newly resolved helper nodes to `packages.Graph.Prune`. It keeps the union reachable from all original root IDs, including test variants, blank imports, and generated helper dependencies. Both L1 keys and compilation read the same effective bytes (entry override, then configured overlay, then disk). A rewrite changes only that build's graph. Source rewriting remains a Phase 0 implementation task.

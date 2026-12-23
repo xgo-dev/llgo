@@ -1,0 +1,486 @@
+// Formal Verification (Group 2 - End-to-End Unmodified Production Cache Keys):
+// Exercises the UNMODIFIED production cache keys (ipa.PlanKey, ipa.ProgramFacts.SliceHash,
+// dag.ObjectKey, dag.StartupConfig, dag.LinkKey, packages.Graph.Prune) with ZERO
+// wrapper hashing or synthetic key augmentation:
+//   - L3 ObjectKey consumes ONLY unmodified pf.SliceHash(pkgPath) + local CGU digest +
+//     codegen config (StartupConfig for startup CGU) + Backend.ID()/Fingerprint().
+//   - L4 LinkKey consumes ONLY actual artifact CONTENT digests (sha256 of emitted
+//     object bytes AND external static archive `.a` bytes in linker order — NOT ObjectKey!).
+//
+// Verified scenarios (comparing cached output bit-for-bit against clean rebuild):
+//  1. Startup-flag-only change (UsesArgs): shared dependency hits L3 ObjectKey (0 recompile);
+//     startup CGU misses via StartupConfig; new startup .o content digest forces relink.
+//  2. Private function body edit (PlanKey HIT): local CGU digest misses ObjectKey for dep;
+//     new dep.o content digest invalidates LinkKey and forces relink.
+//  3. Cross-package inline candidate body edit: helper InlineBodyHash changes -> PlanKey
+//     misses -> unmodified pf.SliceHash("dep") invalidates -> dep recompiles & relinks.
+//  4. External static archive `.a` content change: PlanKey HITS, ALL Go `.o` objects HIT L3
+//     (0 Go recompiles!), yet LinkKey misses on sha256(archiveBytes) and forces relink!
+//  5. Stage 1.5 Graph.Prune retains observable init subgraph while dropping pruned imports.
+//  6. Three negative mutants (dropping StartupConfig, dropping CGU digest on PlanKey hit,
+//     dropping external `.a` content digest from LinkKey) all diverge from clean rebuild.
+package dag_test
+
+import (
+	"crypto/sha256"
+	"fmt"
+	"maps"
+	"slices"
+	"testing"
+
+	"github.com/xgo-dev/llgo/internal/backend"
+	"github.com/xgo-dev/llgo/internal/dag"
+	"github.com/xgo-dev/llgo/internal/goir"
+	"github.com/xgo-dev/llgo/internal/ipa"
+	"github.com/xgo-dev/llgo/packages"
+)
+
+type modelBackend struct {
+	backend.Backend
+	id string
+}
+
+func (b modelBackend) ID() string { return b.id }
+func (b modelBackend) Fingerprint() [32]byte {
+	return sha256.Sum256([]byte("backend:" + b.id))
+}
+
+type pkgSource struct {
+	pkgPath     string
+	privateBody string
+	inlineBody  string
+	usesArgs    bool
+	usesReflect bool
+	initHasSide bool
+	calls       map[string][]string
+	inlineCands map[string]bool
+}
+
+type buildScenario struct {
+	entryPkg    string
+	pkgs        map[string]pkgSource
+	extArchive  []byte // External static `.a` archive linked in linker order
+	backendID   string
+	buildSalt   [32]byte
+	linkConfig  [32]byte
+	baseObjConf [32]byte
+}
+
+func (p buildScenario) buildSummaries() ([]*goir.RawSummary, map[string][32]byte) {
+	paths := slices.Sorted(maps.Keys(p.pkgs))
+	out := make([]*goir.RawSummary, 0, len(paths))
+	digests := make(map[string][32]byte, len(paths))
+	for _, path := range paths {
+		sp := p.pkgs[path]
+		var rtInit goir.RuntimeInitFlags
+		if sp.usesArgs {
+			rtInit |= goir.UsesArgs
+		}
+		rs := &goir.RawSummary{
+			PkgPath: path,
+			Reach: &goir.ReachSummary{
+				ReachUses: goir.ReachUses{
+					UsesReflect: sp.usesReflect,
+					RuntimeInit: rtInit,
+				},
+				InitPure:  !sp.initHasSide,
+				InitStmts: []goir.InitStmtSummary{{Pure: !sp.initHasSide}},
+			},
+		}
+		fnNames := make(map[string]bool)
+		for fn := range sp.calls {
+			fnNames[fn] = true
+		}
+		for fn := range sp.inlineCands {
+			fnNames[fn] = true
+		}
+		for _, fn := range slices.Sorted(maps.Keys(fnNames)) {
+			fs := goir.FuncSummary{
+				Sym:             fn,
+				DirectCalls:     slices.Clone(sp.calls[fn]),
+				InlineCandidate: sp.inlineCands[fn],
+			}
+			if fs.InlineCandidate {
+				fs.InlineBodyHash = sha256.Sum256([]byte(fn + ":" + sp.inlineBody))
+			}
+			rs.Funcs = append(rs.Funcs, fs)
+		}
+		out = append(out, rs)
+		digests[path] = rs.Digest()
+	}
+	return out, digests
+}
+
+type dagCacheMutant uint8
+
+const (
+	dagMutantNone dagCacheMutant = iota
+	dagMutantDropStartupConfig
+	dagMutantDropLocalCGUDigest
+	dagMutantDropExternalArchiveFromLinkKey
+)
+
+type artifactCache struct {
+	plans    map[[32]byte]*ipa.ProgramFacts
+	objects  map[[32]byte][]byte // ObjectKey -> emitted object bytes
+	binaries map[[32]byte]string // LinkKey(contentDigests) -> linked executable
+}
+
+func newArtifactCache() *artifactCache {
+	return &artifactCache{
+		plans:    make(map[[32]byte]*ipa.ProgramFacts),
+		objects:  make(map[[32]byte][]byte),
+		binaries: make(map[[32]byte]string),
+	}
+}
+
+type buildOutcome struct {
+	planKey        [32]byte
+	planHit        bool
+	recompiledPkgs []string
+	relinked       bool
+	binary         string
+}
+
+// runProductionKeyBuild runs the build using STRICTLY UNMODIFIED production keys
+// (ipa.PlanKey, pf.SliceHash, dag.ObjectKey, dag.StartupConfig, dag.LinkKey).
+func runProductionKeyBuild(sc buildScenario, cache *artifactCache, mut dagCacheMutant) buildOutcome {
+	summaries, digests := sc.buildSummaries()
+	entryDigest := digests[sc.entryPkg]
+	depDigests := maps.Clone(digests)
+	delete(depDigests, sc.entryPkg)
+
+	opts := ipa.PlanOptions{
+		EntryID:         sc.entryPkg,
+		BuildConfigSalt: sc.buildSalt,
+	}
+	pk := ipa.PlanKey(depDigests, entryDigest, opts)
+
+	var pf *ipa.ProgramFacts
+	planHit := false
+	if cache != nil {
+		if cached, ok := cache.plans[pk]; ok {
+			pf = cached
+			planHit = true
+		}
+	}
+	if !planHit {
+		pf = ipa.NewFactsFromSummaries(summaries, sc.buildSalt)
+		if cache != nil {
+			cache.plans[pk] = pf
+		}
+	}
+
+	be := modelBackend{id: sc.backendID}
+	var linkContentDigests [][32]byte // L4 LinkKey receives CONTENT digests of objects & archives!
+	var linkedParts []string
+	var recompiled []string
+
+	for _, s := range summaries {
+		sp := sc.pkgs[s.PkgPath]
+		cguDigest := sha256.Sum256([]byte(fmt.Sprintf("%s|%s|%s|%v",
+			s.PkgPath, sp.privateBody, sp.inlineBody, sp.initHasSide)))
+		if mut == dagMutantDropLocalCGUDigest {
+			cguDigest = [32]byte{} // BUG: omits local CGU digest!
+		}
+
+		// STRICT: pass UNMODIFIED production pf.SliceHash(s.PkgPath) directly to dag.ObjectKey!
+		objKey := dag.ObjectKey(be, cguDigest, pf.SliceHash(s.PkgPath), sc.baseObjConf)
+		var objBytes []byte
+		if cache != nil {
+			if cachedObj, ok := cache.objects[objKey]; ok {
+				objBytes = cachedObj
+			}
+		}
+		if objBytes == nil {
+			recompiled = append(recompiled, s.PkgPath)
+			objBytes = emitPkgObjectBytes(sc, pf, s)
+			if cache != nil {
+				cache.objects[objKey] = objBytes
+			}
+		}
+		// LinkKey consumes the CONTENT digest of the emitted object artifact!
+		linkContentDigests = append(linkContentDigests, sha256.Sum256(objBytes))
+		linkedParts = append(linkedParts, string(objBytes))
+	}
+
+	// Startup CGU keyed by unmodified pf.SliceHash(entryPkg) + StartupConfig.
+	startupCfg := dag.StartupConfig(sc.baseObjConf, pf.ProgramCaps().RuntimeInitFlags)
+	if mut == dagMutantDropStartupConfig {
+		startupCfg = sc.baseObjConf // BUG: omits startup flags!
+	}
+	startupKey := dag.ObjectKey(be, sha256.Sum256([]byte("startup-cgu")), pf.SliceHash(sc.entryPkg), startupCfg)
+	var startupBytes []byte
+	if cache != nil {
+		if cached, ok := cache.objects[startupKey]; ok {
+			startupBytes = cached
+		}
+	}
+	if startupBytes == nil {
+		recompiled = append(recompiled, "<startup>")
+		startupBytes = []byte(fmt.Sprintf("be=%s,startup(flags=%d,allMT=%v)",
+			sc.backendID, pf.ProgramCaps().RuntimeInitFlags, pf.ProgramCaps().NeedsAllMethodTables()))
+		if cache != nil {
+			cache.objects[startupKey] = startupBytes
+		}
+	}
+	linkContentDigests = append(linkContentDigests, sha256.Sum256(startupBytes))
+	linkedParts = append(linkedParts, string(startupBytes))
+
+	// External static archive `.a` content digest in linker order!
+	if len(sc.extArchive) > 0 {
+		if mut != dagMutantDropExternalArchiveFromLinkKey {
+			linkContentDigests = append(linkContentDigests, sha256.Sum256(sc.extArchive))
+		}
+		linkedParts = append(linkedParts, "archive:"+string(sc.extArchive))
+	}
+
+	lk := dag.LinkKey(sc.linkConfig, linkContentDigests)
+	if cache != nil {
+		if cachedBin, ok := cache.binaries[lk]; ok {
+			return buildOutcome{
+				planKey:        pk,
+				planHit:        planHit,
+				recompiledPkgs: recompiled,
+				relinked:       false,
+				binary:         cachedBin,
+			}
+		}
+	}
+	// Linked binary depends STRICTLY on linkConfig + linked artifact bytes
+	// (no out-of-band backendID outside emitted object content!).
+	bin := fmt.Sprintf("BIN[link=%x]{%v}", sc.linkConfig[:4], linkedParts)
+	if cache != nil {
+		cache.binaries[lk] = bin
+	}
+	return buildOutcome{
+		planKey:        pk,
+		planHit:        planHit,
+		recompiledPkgs: recompiled,
+		relinked:       true,
+		binary:         bin,
+	}
+}
+
+func emitPkgObjectBytes(sc buildScenario, pf *ipa.ProgramFacts, s *goir.RawSummary) []byte {
+	sp := sc.pkgs[s.PkgPath]
+	var parts []string
+	parts = append(parts, fmt.Sprintf("be=%s,pkg=%s,priv=%s,allMT=%v",
+		sc.backendID, s.PkgPath, sp.privateBody, pf.ProgramCaps().NeedsAllMethodTables()))
+	for _, f := range s.Funcs {
+		inlText := ""
+		for _, callee := range f.DirectCalls {
+			if cand, ok := pf.InlineCandidate(callee); ok {
+				inlText += fmt.Sprintf("+%s:%x", callee, cand.InlineBodyHash[:4])
+			}
+		}
+		ff := pf.Func(f.Sym)
+		parts = append(parts, fmt.Sprintf("%s(susp=%v,sp=%v,inl=%s)", f.Sym, ff.MaySuspend(), ff.MaySafepoint(), inlText))
+	}
+	return []byte(fmt.Sprintf("{%v}", parts))
+}
+
+func baseBuildScenario() buildScenario {
+	return buildScenario{
+		entryPkg:   "app/a_test",
+		backendID:  "llvm-cgo",
+		extArchive: []byte("libext_v1_bytes"),
+		pkgs: map[string]pkgSource{
+			"app/a_test": {
+				pkgPath:     "app/a_test",
+				privateBody: "testA_v1",
+				calls:       map[string][]string{"app/a_test.TestA": {"dep.Run"}},
+			},
+			"dep": {
+				pkgPath:     "dep",
+				privateBody: "dep_v1",
+				initHasSide: true,
+				calls:       map[string][]string{"dep.Run": {"helper.InlineVal"}},
+			},
+			"helper": {
+				pkgPath:     "helper",
+				privateBody: "helper_priv_v1",
+				inlineBody:  "return 42",
+				inlineCands: map[string]bool{"helper.InlineVal": true},
+			},
+		},
+	}
+}
+
+// TestFormalModelGroup2_IPACacheReuseAndPruning validates end-to-end cache soundness
+// using UNMODIFIED production PlanKey, SliceHash, ObjectKey, StartupConfig, LinkKey
+// (over real object & archive content digests), and packages.Graph.Prune.
+func TestFormalModelGroup2_IPACacheReuseAndPruning(t *testing.T) {
+	assertMatchesClean := func(t *testing.T, sc buildScenario, cached buildOutcome) {
+		t.Helper()
+		clean := runProductionKeyBuild(sc, nil, dagMutantNone)
+		if cached.binary != clean.binary {
+			t.Fatalf("cache soundness violation!\n  cached: %s\n  clean:  %s", cached.binary, clean.binary)
+		}
+	}
+
+	t.Run("SharedDepHitsL3OnStartupFlagOnlyChange", func(t *testing.T) {
+		cache := newArtifactCache()
+		s1 := baseBuildScenario()
+		assertMatchesClean(t, s1, runProductionKeyBuild(s1, cache, dagMutantNone))
+
+		// Flip ONLY UsesArgs on entry -> dep & helper MUST hit L3; startup recompiles & relinks!
+		s2 := baseBuildScenario()
+		e := s2.pkgs["app/a_test"]
+		e.usesArgs = true
+		s2.pkgs["app/a_test"] = e
+		r2 := runProductionKeyBuild(s2, cache, dagMutantNone)
+		assertMatchesClean(t, s2, r2)
+		if slices.Contains(r2.recompiledPkgs, "dep") || slices.Contains(r2.recompiledPkgs, "helper") {
+			t.Fatalf("shared deps unnecessarily recompiled on startup-flag-only change: %v", r2.recompiledPkgs)
+		}
+		if !slices.Contains(r2.recompiledPkgs, "<startup>") || !r2.relinked {
+			t.Fatalf("startup CGU must recompile and relink on UsesArgs change: recompiled=%v relinked=%v",
+				r2.recompiledPkgs, r2.relinked)
+		}
+	})
+
+	t.Run("PlanHitWithLocalPrivateEditForcesRelink", func(t *testing.T) {
+		cache := newArtifactCache()
+		s1 := baseBuildScenario()
+		_ = runProductionKeyBuild(s1, cache, dagMutantNone)
+
+		s2 := baseBuildScenario()
+		d := s2.pkgs["dep"]
+		d.privateBody = "dep_v2_changed"
+		s2.pkgs["dep"] = d
+		r2 := runProductionKeyBuild(s2, cache, dagMutantNone)
+		assertMatchesClean(t, s2, r2)
+		if !r2.planHit {
+			t.Fatal("expected PlanKey HIT when private body changed without summary change")
+		}
+		if !slices.Equal(r2.recompiledPkgs, []string{"dep"}) || !r2.relinked {
+			t.Fatalf("expected ONLY dep recompiled + relinked, got recompiled=%v relinked=%v",
+				r2.recompiledPkgs, r2.relinked)
+		}
+	})
+
+	t.Run("CrossPkgInlineBodyEditInvalidatesUnmodifiedSliceHash", func(t *testing.T) {
+		cache := newArtifactCache()
+		s1 := baseBuildScenario()
+		_ = runProductionKeyBuild(s1, cache, dagMutantNone)
+
+		s2 := baseBuildScenario()
+		h := s2.pkgs["helper"]
+		h.inlineBody = "return 99"
+		s2.pkgs["helper"] = h
+		r2 := runProductionKeyBuild(s2, cache, dagMutantNone)
+		assertMatchesClean(t, s2, r2)
+		if !slices.Contains(r2.recompiledPkgs, "dep") {
+			t.Fatalf("caller dep MUST recompile via unmodified SliceHash when helper InlineBodyHash changed: %v", r2.recompiledPkgs)
+		}
+	})
+
+	t.Run("ExternalArchiveContentChangeForcesRelinkWithZeroGoRecompiles", func(t *testing.T) {
+		cache := newArtifactCache()
+		s1 := baseBuildScenario()
+		_ = runProductionKeyBuild(s1, cache, dagMutantNone)
+
+		// Change ONLY external static `.a` archive bytes!
+		s2 := baseBuildScenario()
+		s2.extArchive = []byte("libext_v2_patched_bytes")
+		r2 := runProductionKeyBuild(s2, cache, dagMutantNone)
+		assertMatchesClean(t, s2, r2)
+		if !r2.planHit {
+			t.Fatal("external archive content edit should keep PlanKey HIT")
+		}
+		if len(r2.recompiledPkgs) != 0 {
+			t.Fatalf("external archive edit should reuse ALL L3 Go objects, got recompiled=%v", r2.recompiledPkgs)
+		}
+		if !r2.relinked {
+			t.Fatal("external archive content change MUST invalidate LinkKey and force relink")
+		}
+	})
+
+	t.Run("BackendSwitchInvalidatesL3AndRelinksConsistently", func(t *testing.T) {
+		cache := newArtifactCache()
+		s1 := baseBuildScenario()
+		r1 := runProductionKeyBuild(s1, cache, dagMutantNone)
+		assertMatchesClean(t, s1, r1)
+
+		// Switch ONLY Backend.ID() / Backend.Fingerprint() on the warm cache:
+		// PlanKey HITS (frontend/IPA unchanged), ALL L3 objects + startup recompile
+		// with new backend bytes, LinkKey misses on changed object content digests,
+		// and cached binary matches clean rebuild bit-for-bit!
+		s2 := baseBuildScenario()
+		s2.backendID = "llvm-cpp"
+		r2 := runProductionKeyBuild(s2, cache, dagMutantNone)
+		assertMatchesClean(t, s2, r2)
+		if !r2.planHit {
+			t.Fatal("switching backend should keep PlanKey HIT")
+		}
+		for _, wantPkg := range []string{"app/a_test", "dep", "helper", "<startup>"} {
+			if !slices.Contains(r2.recompiledPkgs, wantPkg) {
+				t.Fatalf("backend switch failed to invalidate L3 ObjectKey for %q (recompiled=%v)", wantPkg, r2.recompiledPkgs)
+			}
+		}
+		if !r2.relinked {
+			t.Fatal("backend switch emitting distinct object bytes MUST invalidate LinkKey and relink")
+		}
+		if r2.binary == r1.binary {
+			t.Fatal("expected distinct linked binary output after switching backend")
+		}
+	})
+
+	t.Run("Stage15GraphPrunePreservesObservableInitSubgraph", func(t *testing.T) {
+		g := &packages.Graph{
+			Nodes: map[string]*packages.GraphNode{
+				"main":      {ID: "main", PkgPath: "main", Imports: []string{"kept_init", "dead_fmt"}},
+				"kept_init": {ID: "kept_init", PkgPath: "kept_init"},
+				"dead_fmt":  {ID: "dead_fmt", PkgPath: "fmt"},
+			},
+		}
+		g.Roots = []*packages.GraphNode{g.Nodes["main"]}
+		specializedMain := &packages.GraphNode{ID: "main", PkgPath: "main", Imports: []string{"kept_init"}}
+		pruned, err := g.Prune(specializedMain)
+		if err != nil {
+			t.Fatalf("Graph.Prune failed: %v", err)
+		}
+		if pruned.Node("kept_init") == nil {
+			t.Fatal("Graph.Prune dropped reachable observable-init dependency")
+		}
+		if pruned.Node("dead_fmt") != nil {
+			t.Fatal("Graph.Prune failed to drop unreferenced specialized-away package")
+		}
+	})
+
+	t.Run("Mutants_OmittedDependenciesDetectedByCleanRebuildOracle", func(t *testing.T) {
+		base := baseBuildScenario()
+
+		// Mutant 1: omitting StartupConfig returns stale binary when UsesArgs changes.
+		c1 := newArtifactCache()
+		_ = runProductionKeyBuild(base, c1, dagMutantDropStartupConfig)
+		s1b := baseBuildScenario()
+		e := s1b.pkgs["app/a_test"]
+		e.usesArgs = true
+		s1b.pkgs["app/a_test"] = e
+		if runProductionKeyBuild(s1b, c1, dagMutantDropStartupConfig).binary == runProductionKeyBuild(s1b, nil, dagMutantNone).binary {
+			t.Fatal("Mutant 1 (drop StartupConfig) unexpectedly matched clean rebuild")
+		}
+
+		// Mutant 2: omitting local CGU digest returns stale binary on PlanKey hit + private edit.
+		c2 := newArtifactCache()
+		_ = runProductionKeyBuild(base, c2, dagMutantDropLocalCGUDigest)
+		s2b := baseBuildScenario()
+		d := s2b.pkgs["dep"]
+		d.privateBody = "dep_v2_changed"
+		s2b.pkgs["dep"] = d
+		if runProductionKeyBuild(s2b, c2, dagMutantDropLocalCGUDigest).binary == runProductionKeyBuild(s2b, nil, dagMutantNone).binary {
+			t.Fatal("Mutant 2 (drop CGU digest on PlanKey hit) unexpectedly matched clean rebuild")
+		}
+
+		// Mutant 3: omitting external `.a` archive content digest from LinkKey returns stale binary!
+		c3 := newArtifactCache()
+		_ = runProductionKeyBuild(base, c3, dagMutantDropExternalArchiveFromLinkKey)
+		s3b := baseBuildScenario()
+		s3b.extArchive = []byte("libext_v2_patched_bytes")
+		if runProductionKeyBuild(s3b, c3, dagMutantDropExternalArchiveFromLinkKey).binary == runProductionKeyBuild(s3b, nil, dagMutantNone).binary {
+			t.Fatal("Mutant 3 (drop external archive from LinkKey) unexpectedly matched clean rebuild")
+		}
+	})
+}

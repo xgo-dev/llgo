@@ -1,0 +1,469 @@
+// Package ipa implements Stage 3 pure-metadata whole-program fixed-point
+// analysis over []*goir.RawSummary with zero IR mutation, producing a frozen
+// read-only ProgramFacts snapshot for Stage 4-6 Early-Cutoff caching.
+//
+// Cache Soundness Contract (SliceHash):
+//   - Stage 1 (L1 ExportData) and Stage 2 (Canonical goir + L2 RawSummary) are
+//     program-independent and 100% shared across all binaries/tests (e.g. a.test & b.test).
+//   - Stage 4-7 outputs (Opt goir, Coro goir, lir.CGU, .o/.bc) depend on closed-world
+//     assumptions and are keyed by ProgramFacts.SliceHash(pkgPath), which hashes EVERY
+//     whole-program fact consumed when compiling pkgPath:
+//     1. Each IfaceSlotFacts (and its devirtualized mono/bi target FuncFacts) for
+//     every IfaceCallSlots entry invoked directly or via inlined callees;
+//     2. Each callee FuncFacts (MaySuspend, MaySafepoint, IsPureLeaf, Escape),
+//     InlineBodyHash (for InlineCandidate callees, closed transitively over their
+//     own DirectCalls/IfaceCallSlots), and FactoryMethod targets;
+//     3. Each own function's resolved FuncFacts (Reachable, MaySuspend, MaySafepoint, IsPureLeaf);
+//     4. Package initialization and retention decisions, NeedsAllMethodTables,
+//     HasCCallback and buildConfigSalt. Runtime startup flags belong to the
+//     configuration of the CGU that emits entry startup.
+package ipa
+
+import (
+	"cmp"
+	"crypto/sha256"
+	"encoding/binary"
+	"slices"
+	"sync"
+
+	"github.com/xgo-dev/llgo/internal/goir"
+)
+
+// EscapeSummary captures interprocedural escape & aliasing facts for a function or interface method.
+type EscapeSummary struct {
+	noEscapeParamMask    uint64
+	retAliasParamMask    uint64
+	envFieldNoEscapeMask uint64
+}
+
+func (e EscapeSummary) ParamEscapes(idx int) bool       { return e.noEscapeParamMask&(1<<idx) == 0 }
+func (e EscapeSummary) ParamAliasesReturn(idx int) bool { return e.retAliasParamMask&(1<<idx) != 0 }
+func (e EscapeSummary) EnvFieldEscapes(idx int) bool    { return e.envFieldNoEscapeMask&(1<<idx) == 0 }
+
+// FuncFacts is the frozen, read-only IPA view of one function symbol.
+type FuncFacts struct {
+	reachable         bool
+	maySuspend        bool
+	maySafepoint      bool
+	noNormalSafepoint bool
+	escape            EscapeSummary
+}
+
+func (f FuncFacts) Reachable() bool       { return f.reachable }
+func (f FuncFacts) MaySuspend() bool      { return f.maySuspend }
+func (f FuncFacts) MaySafepoint() bool    { return f.maySafepoint }
+func (f FuncFacts) IsPureLeaf() bool      { return f.noNormalSafepoint }
+func (f FuncFacts) Escape() EscapeSummary { return f.escape }
+
+// IfaceSlotFacts is the frozen closed-world RTA/WPD view of one interface method slot.
+type IfaceSlotFacts struct {
+	monoTarget string
+	biTargets  [2]string
+	hasBi      bool
+	escape     EscapeSummary
+}
+
+func (s IfaceSlotFacts) MonomorphicTarget() (string, bool)   { return s.monoTarget, s.monoTarget != "" }
+func (s IfaceSlotFacts) BimorphicTargets() ([2]string, bool) { return s.biTargets, s.hasBi }
+func (s IfaceSlotFacts) Escape() EscapeSummary               { return s.escape }
+
+// FactoryKey uniquely identifies one (factory callee, interface method slot) devirtualization edge
+// without runtime string concatenation.
+type FactoryKey struct {
+	CallSym string
+	SlotKey string
+}
+
+type factorySlotEdge struct {
+	slot   string
+	target string
+}
+
+type factoryCallEdge struct {
+	call   string
+	target string
+}
+
+// ProgramFacts is the FROZEN, READ-ONLY output of Stage 3 whole-program IPA.
+type ProgramFacts struct {
+	packages        map[string]PkgFacts
+	caps            ProgramCaps
+	funcs           map[string]FuncFacts
+	ifaceSlots      map[string]IfaceSlotFacts
+	factoryMethods  map[FactoryKey]string
+	factoryIdxOnce  sync.Once
+	factoryByCall   map[string][]factorySlotEdge
+	factoryBySlot   map[string][]factoryCallEdge // Pre-sorted by call for deterministic hashing
+	inlineSummaries map[string]goir.FuncSummary  // Frozen summaries for InlineCandidate callees (transitive inline closure)
+	pkgSliceHash    map[string][32]byte
+	hasCCallback    bool
+}
+
+func (p *ProgramFacts) Func(sym string) FuncFacts               { return p.funcs[sym] }
+func (p *ProgramFacts) IfaceSlot(slotKey string) IfaceSlotFacts { return p.ifaceSlots[slotKey] }
+func (p *ProgramFacts) HasCCallback() bool                      { return p.hasCCallback }
+func (p *ProgramFacts) SliceHash(pkgPath string) [32]byte       { return p.pkgSliceHash[pkgPath] }
+
+// InlineCandidate returns a cloned FuncSummary for sym if and only if Stage 3
+// IPA recorded sym as an inline candidate in the exact candidate table hashed
+// by ComputeSliceHash. Cross-package inlining MUST consult InlineCandidate so
+// Stage 4 never expands a callee body omitted from callers' SliceHash.
+func (p *ProgramFacts) InlineCandidate(sym string) (goir.FuncSummary, bool) {
+	if p == nil {
+		return goir.FuncSummary{}, false
+	}
+	fs, ok := p.inlineSummaries[sym]
+	if !ok || !fs.InlineCandidate {
+		return goir.FuncSummary{}, false
+	}
+	fs.DataRefs = slices.Clone(fs.DataRefs)
+	fs.DirectCalls = slices.Clone(fs.DirectCalls)
+	fs.IfaceCallSlots = slices.Clone(fs.IfaceCallSlots)
+	return fs, true
+}
+
+func (p *ProgramFacts) FactoryMethod(callSym, slotKey string) (string, bool) {
+	if len(p.factoryMethods) == 0 {
+		return "", false
+	}
+	m, ok := p.factoryMethods[FactoryKey{CallSym: callSym, SlotKey: slotKey}]
+	return m, ok
+}
+
+// ensureFactoryIndex builds read-only bidirectional adjacency indexes over
+// existing factoryMethods entries once (thread-safe across concurrent Stage 4-7
+// workers). When factoryMethods is empty, returns (nil, nil) with zero allocations.
+func (p *ProgramFacts) ensureFactoryIndex() (map[string][]factorySlotEdge, map[string][]factoryCallEdge) {
+	if len(p.factoryMethods) == 0 {
+		return nil, nil
+	}
+	p.factoryIdxOnce.Do(func() {
+		byCall := make(map[string][]factorySlotEdge)
+		bySlot := make(map[string][]factoryCallEdge)
+		for k, target := range p.factoryMethods {
+			byCall[k.CallSym] = append(byCall[k.CallSym], factorySlotEdge{slot: k.SlotKey, target: target})
+			bySlot[k.SlotKey] = append(bySlot[k.SlotKey], factoryCallEdge{call: k.CallSym, target: target})
+		}
+		for sl := range bySlot {
+			slices.SortFunc(bySlot[sl], func(a, b factoryCallEdge) int {
+				return cmp.Compare(a.call, b.call)
+			})
+		}
+		p.factoryByCall = byCall
+		p.factoryBySlot = bySlot
+	})
+	return p.factoryByCall, p.factoryBySlot
+}
+
+// ComputeSliceHash deterministically hashes ALL closed-world assumptions in p
+// consumed when compiling pkg's Stage 4-7 artifacts. Two builds (such as a.test
+// and b.test sharing package p) may reuse p's .o/.bc if and only if their
+// ComputeSliceHash values match.
+func (p *ProgramFacts) ComputeSliceHash(pkg *goir.RawSummary, buildConfigSalt [32]byte) [32]byte {
+	h := sha256.New()
+	h.Write(buildConfigSalt[:])
+	writeStr := func(s string) {
+		var n [4]byte
+		binary.LittleEndian.PutUint32(n[:], uint32(len(s)))
+		h.Write(n[:])
+		h.Write([]byte(s))
+	}
+	writeBool := func(b bool) {
+		if b {
+			h.Write([]byte{1})
+		} else {
+			h.Write([]byte{0})
+		}
+	}
+	writeFuncFacts := func(sym string, ff FuncFacts) {
+		writeStr(sym)
+		writeBool(ff.reachable)
+		writeBool(ff.maySuspend)
+		writeBool(ff.maySafepoint)
+		writeBool(ff.noNormalSafepoint)
+		var buf [24]byte
+		binary.LittleEndian.PutUint64(buf[0:8], ff.escape.noEscapeParamMask)
+		binary.LittleEndian.PutUint64(buf[8:16], ff.escape.retAliasParamMask)
+		binary.LittleEndian.PutUint64(buf[16:24], ff.escape.envFieldNoEscapeMask)
+		h.Write(buf[:])
+	}
+
+	writeStr(pkg.PkgPath)
+	writeBool(p.hasCCallback)
+	facts, present := p.packages[pkg.PkgPath]
+	writeBool(present)
+	writeBool(facts.Reachable)
+	writeBool(facts.ReachableInit)
+	writeBool(facts.InitPure)
+	writeBool(facts.KeepAllSafeStd)
+	var n [4]byte
+	binary.LittleEndian.PutUint32(n[:], uint32(len(facts.PrunedInitStmts)))
+	h.Write(n[:])
+	for _, stmt := range facts.PrunedInitStmts {
+		binary.LittleEndian.PutUint32(n[:], stmt)
+		h.Write(n[:])
+	}
+	binary.LittleEndian.PutUint32(n[:], uint32(len(facts.InitCalls)))
+	h.Write(n[:])
+	for _, sym := range facts.InitCalls {
+		writeStr(sym)
+	}
+	writeBool(p.caps.NeedsAllMethodTables())
+
+	ownSyms := make([]string, 0, len(pkg.Funcs))
+	calleeSet := make(map[string]struct{})
+	slotSet := make(map[string]struct{})
+	expandedInline := make(map[string]bool)
+
+	var calleeQueue []string
+	var slotQueue []string
+	addCallee := func(sym string) {
+		if sym == "" {
+			return
+		}
+		if _, exists := calleeSet[sym]; !exists {
+			calleeSet[sym] = struct{}{}
+			calleeQueue = append(calleeQueue, sym)
+		}
+	}
+	addSlot := func(sl string) {
+		if sl == "" {
+			return
+		}
+		if _, exists := slotSet[sl]; !exists {
+			slotSet[sl] = struct{}{}
+			slotQueue = append(slotQueue, sl)
+		}
+	}
+
+	for i := range pkg.Funcs {
+		fs := &pkg.Funcs[i]
+		ownSyms = append(ownSyms, fs.Sym)
+		for _, c := range fs.DirectCalls {
+			addCallee(c)
+		}
+		for _, sl := range fs.IfaceCallSlots {
+			addSlot(sl)
+		}
+	}
+
+	// Transitively close over cross-package inline candidates, devirtualized
+	// targets (e.g. p.Run -> inlined q.Wrap -> r.Step), and factory edges using
+	// adaptive smaller-side intersection against the pre-indexed adjacency maps:
+	//   - Callee side scans min(deg(c), |S|);
+	//   - Slot side scans min(deg(s), |C|).
+	// Total factory-edge inspection work is bounded by:
+	//   O(sum_{c in C} min(deg(c), |S|) + sum_{s in S} min(deg(s), |C|))
+	// avoiding both the |C| x |S| Cartesian product on sparse graphs AND full global
+	// fan-in scans when a single popular slot has many unrelated factories.
+	byCall, bySlot := p.ensureFactoryIndex()
+	for len(calleeQueue) > 0 || len(slotQueue) > 0 {
+		for len(calleeQueue) > 0 {
+			c := calleeQueue[0]
+			calleeQueue = calleeQueue[1:]
+			if !expandedInline[c] {
+				if inl, ok := p.inlineSummaries[c]; ok && inl.InlineCandidate {
+					expandedInline[c] = true
+					for _, sub := range inl.DirectCalls {
+						addCallee(sub)
+					}
+					for _, sl := range inl.IfaceCallSlots {
+						addSlot(sl)
+					}
+				}
+			}
+			if edges := byCall[c]; len(edges) > 0 && len(slotSet) > 0 {
+				if len(edges) <= len(slotSet) {
+					for _, edge := range edges {
+						if _, ok := slotSet[edge.slot]; ok {
+							addCallee(edge.target)
+						}
+					}
+				} else {
+					for sl := range slotSet {
+						if tgt, ok := p.factoryMethods[FactoryKey{CallSym: c, SlotKey: sl}]; ok {
+							addCallee(tgt)
+						}
+					}
+				}
+			}
+		}
+		for len(slotQueue) > 0 {
+			sl := slotQueue[0]
+			slotQueue = slotQueue[1:]
+			sf := p.IfaceSlot(sl)
+			if sf.monoTarget != "" {
+				addCallee(sf.monoTarget)
+			}
+			if sf.hasBi {
+				addCallee(sf.biTargets[0])
+				addCallee(sf.biTargets[1])
+			}
+			if edges := bySlot[sl]; len(edges) > 0 && len(calleeSet) > 0 {
+				if len(edges) <= len(calleeSet) {
+					for _, edge := range edges {
+						if _, ok := calleeSet[edge.call]; ok {
+							addCallee(edge.target)
+						}
+					}
+				} else {
+					for c := range calleeSet {
+						if tgt, ok := p.factoryMethods[FactoryKey{CallSym: c, SlotKey: sl}]; ok {
+							addCallee(tgt)
+						}
+					}
+				}
+			}
+		}
+	}
+
+	slices.Sort(ownSyms)
+	for _, sym := range ownSyms {
+		writeFuncFacts(sym, p.Func(sym))
+	}
+
+	callees := make([]string, 0, len(calleeSet))
+	for c := range calleeSet {
+		callees = append(callees, c)
+	}
+	slices.Sort(callees)
+	for _, c := range callees {
+		writeFuncFacts(c, p.Func(c))
+		if inl, ok := p.inlineSummaries[c]; ok && inl.InlineCandidate {
+			writeBool(true)
+			h.Write(inl.InlineBodyHash[:])
+		} else {
+			writeBool(false)
+		}
+	}
+
+	slots := make([]string, 0, len(slotSet))
+	for sl := range slotSet {
+		slots = append(slots, sl)
+	}
+	slices.Sort(slots)
+	for _, sl := range slots {
+		writeStr(sl)
+		sf := p.IfaceSlot(sl)
+		writeStr(sf.monoTarget)
+		if sf.monoTarget != "" {
+			writeFuncFacts(sf.monoTarget, p.Func(sf.monoTarget))
+		}
+		writeBool(sf.hasBi)
+		if sf.hasBi {
+			writeStr(sf.biTargets[0])
+			writeFuncFacts(sf.biTargets[0], p.Func(sf.biTargets[0]))
+			writeStr(sf.biTargets[1])
+			writeFuncFacts(sf.biTargets[1], p.Func(sf.biTargets[1]))
+		}
+		var buf [24]byte
+		binary.LittleEndian.PutUint64(buf[0:8], sf.escape.noEscapeParamMask)
+		binary.LittleEndian.PutUint64(buf[8:16], sf.escape.retAliasParamMask)
+		binary.LittleEndian.PutUint64(buf[16:24], sf.escape.envFieldNoEscapeMask)
+		h.Write(buf[:])
+		// Both branches iterate matching factory edges in identical ascending CallSym
+		// order (bySlot[sl] is pre-sorted by call; callees is already sorted), while
+		// scanning only min(deg(sl), |C|) entries.
+		if edges := bySlot[sl]; len(edges) > 0 && len(callees) > 0 {
+			if len(edges) <= len(callees) {
+				for _, edge := range edges {
+					if _, ok := calleeSet[edge.call]; ok {
+						writeStr(edge.call)
+						writeStr(edge.target)
+						writeFuncFacts(edge.target, p.Func(edge.target))
+					}
+				}
+			} else {
+				for _, c := range callees {
+					if tgt, ok := p.factoryMethods[FactoryKey{CallSym: c, SlotKey: sl}]; ok {
+						writeStr(c)
+						writeStr(tgt)
+						writeFuncFacts(tgt, p.Func(tgt))
+					}
+				}
+			}
+		}
+	}
+
+	var out [32]byte
+	h.Sum(out[:0])
+	return out
+}
+
+// NewFactsFromSummaries indexes L2 RawSummary metadata (including cross-package
+// InlineCandidate entries and per-package SliceHash digests) into a frozen
+// ProgramFacts snapshot suitable for wiring Stage 3 -> Stage 4 contracts prior
+// to full RTA/escape fixed-point implementation in Analyze.
+func NewFactsFromSummaries(summaries []*goir.RawSummary, buildConfigSalt [32]byte) *ProgramFacts {
+	pf := &ProgramFacts{
+		packages:        make(map[string]PkgFacts, len(summaries)),
+		funcs:           make(map[string]FuncFacts),
+		ifaceSlots:      make(map[string]IfaceSlotFacts),
+		inlineSummaries: make(map[string]goir.FuncSummary),
+		pkgSliceHash:    make(map[string][32]byte, len(summaries)),
+	}
+	for _, s := range summaries {
+		if s == nil {
+			continue
+		}
+		// Until the reachability pass proves pruning safe, retain every package
+		// and initializer. Missing local metadata enables every runtime service.
+		pkg := PkgFacts{Reachable: true, ReachableInit: true}
+		if r := s.Reach; r != nil {
+			pkg.InitPure = r.InitPure
+			pf.caps.include(r.ReachUses)
+			for _, stmt := range r.InitStmts {
+				pf.caps.include(stmt.ReachUses)
+			}
+		} else {
+			pf.caps = ProgramCaps{UsesReflect: true, UsesDynamicIfaceAssert: true, RuntimeInitFlags: goir.AllRuntimeInit}
+		}
+		pf.packages[s.PkgPath] = pkg
+		if s.HasCCallback {
+			pf.hasCCallback = true
+		}
+		for i := range s.Funcs {
+			fs := s.Funcs[i]
+			pf.caps.include(fs.ReachUses)
+			pf.funcs[fs.Sym] = FuncFacts{
+				reachable:         true,
+				maySuspend:        fs.LocalSuspend || fs.HasIndirectCall,
+				maySafepoint:      fs.LocalSafepoint || fs.HasIndirectCall,
+				noNormalSafepoint: fs.IsLocallyPureLeaf(),
+			}
+			if fs.InlineCandidate {
+				cp := fs
+				cp.DataRefs = slices.Clone(fs.DataRefs)
+				cp.DirectCalls = slices.Clone(fs.DirectCalls)
+				cp.IfaceCallSlots = slices.Clone(fs.IfaceCallSlots)
+				pf.inlineSummaries[fs.Sym] = cp
+			}
+		}
+	}
+	// Retained initializers can allocate. Concurrency and reflection also
+	// require panic setup (and the allocator) even without an explicit panic.
+	if len(pf.packages) != 0 || pf.caps.RuntimeInitFlags&goir.UsesPanic != 0 {
+		pf.caps.RuntimeInitFlags |= goir.UsesAlloc
+	}
+	if pf.caps.UsesReflect || pf.caps.RuntimeInitFlags&goir.UsesConcurrency != 0 {
+		pf.caps.RuntimeInitFlags |= goir.UsesPanic | goir.UsesAlloc
+	}
+	for _, s := range summaries {
+		if s == nil {
+			continue
+		}
+		pf.pkgSliceHash[s.PkgPath] = pf.ComputeSliceHash(s, buildConfigSalt)
+	}
+	return pf
+}
+
+// Analyze runs the Stage 3 fixed-point over frozen L2 RawSummary slices (zero IR mutation),
+// propagating FuncSummary.DirectCalls, IfaceCallSlots, HasIndirectCall, LocalSuspend,
+// LocalSafepoint, HasLoop, Escape, FactoryReturnType, and BoxedImpls to compute exact
+// Reachable, MaySuspend, MaySafepoint, IsPureLeaf, EscapeSummary, RTA/WPD facts, and
+// per-package SliceHash assumption digests.
+// Functions with HasIndirectCall == true (unknown function-value targets) conservatively
+// propagate MaySafepoint = true and MaySuspend = true.
+func Analyze(summaries []*goir.RawSummary, opts PlanOptions) *ProgramFacts {
+	panic("not implemented")
+}
