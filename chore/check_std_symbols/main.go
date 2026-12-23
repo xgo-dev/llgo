@@ -3,7 +3,7 @@
 //
 // Usage:
 //
-//	go run ./chore/check_std_symbols [-modfile test.mod] -pkg math [-pkg strings ...]
+//	go run -C ./chore/check_std_symbols . -root "$PWD" [-modfile test.mod] -pkg math [-pkg strings ...]
 //
 // The tool compares exported symbols from a package (via go doc) with
 // symbols used in test files, reporting any uncovered exported identifiers.
@@ -94,9 +94,11 @@ var testingCommonEmbeddedIn = []string{"T", "B", "F"}
 
 func main() {
 	var specs pkgSpecs
+	var rootFlag string
 	var modfile string
 	var verbose bool
 	flag.Var(&specs, "pkg", "package coverage check in the form <import path>=<test dir>")
+	flag.StringVar(&rootFlag, "root", "", "repository root containing test/std (defaults to current working directory)")
 	flag.StringVar(&modfile, "modfile", "", "alternate go.mod used to load version-tagged tests")
 	flag.BoolVar(&verbose, "v", false, "display coverage status for each exported symbol")
 	flag.Parse()
@@ -104,14 +106,26 @@ func main() {
 	debugUsed := os.Getenv("DEBUG_USED_SYMBOLS") != ""
 
 	if len(specs) == 0 {
-		fmt.Fprintln(os.Stderr, "usage: go run ./chore/check_std_symbols [-modfile test.mod] -pkg math [-pkg strings ...]")
+		fmt.Fprintln(os.Stderr, "usage: go run -C ./chore/check_std_symbols . -root \"$PWD\" [-modfile test.mod] -pkg math [-pkg strings ...]")
 		os.Exit(2)
 	}
 
-	root, err := os.Getwd()
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "failed to determine working directory: %v\n", err)
-		os.Exit(2)
+	var (
+		root string
+		err  error
+	)
+	if rootFlag != "" {
+		root, err = filepath.Abs(rootFlag)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "failed to resolve root directory: %v\n", err)
+			os.Exit(2)
+		}
+	} else {
+		root, err = os.Getwd()
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "failed to determine working directory: %v\n", err)
+			os.Exit(2)
+		}
 	}
 	if modfile != "" {
 		modfile, err = filepath.Abs(modfile)
