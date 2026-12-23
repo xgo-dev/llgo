@@ -81,4 +81,57 @@ func (f *Func) DomTree() *ssa.DomTree       { return ssa.BuildDomTree(f) }
 func (f *Func) Liveness(track func(ssa.ValueID) bool) *ssa.Liveness {
 	return ssa.BuildLiveness(f, track)
 }
-func (f *Func) Verify() error { return f.DomTree().VerifySSA(f) }
+func (f *Func) Verify() error { return checkFunc(f) }
+
+// AddBlock appends a basic block to f and returns its BlockID.
+func (f *Func) AddBlock() ssa.BlockID {
+	id := ssa.BlockID(len(f.blocks))
+	f.blocks = append(f.blocks, Block{id: id})
+	return id
+}
+
+// AddValue appends an instruction to block blk and returns its ValueID.
+func (f *Func) AddValue(blk ssa.BlockID, op Op, typeID TypeID, auxInt int64, auxSym string, args ...ssa.ValueID) ssa.ValueID {
+	if len(f.values) == 0 {
+		f.values = append(f.values, Value{ID: ssa.NoValue, Op: OpInvalid, fn: f})
+	}
+	argOff := uint32(len(f.args))
+	f.args = append(f.args, args...)
+	id := ssa.ValueID(len(f.values))
+	f.values = append(f.values, Value{
+		ID:      id,
+		BlockID: blk,
+		Op:      op,
+		TypeID:  typeID,
+		argOff:  argOff,
+		argLen:  uint16(len(args)),
+		AuxInt:  auxInt,
+		AuxSym:  auxSym,
+		fn:      f,
+	})
+	f.blocks[blk].values = append(f.blocks[blk].values, id)
+	return id
+}
+
+// SetBlock sets block blk's kind, controls, successors (updating target Preds),
+// and optional switch case values.
+func (f *Func) SetBlock(blk ssa.BlockID, kind BlockKind, controls []ssa.ValueID, succs []ssa.BlockID, swCases ...int64) {
+	b := &f.blocks[blk]
+	// Remove old outgoing edges from target preds.
+	for _, oldTgt := range b.succs {
+		tb := &f.blocks[oldTgt]
+		for i, p := range tb.preds {
+			if p == blk {
+				tb.preds = append(tb.preds[:i], tb.preds[i+1:]...)
+				break
+			}
+		}
+	}
+	b.kind = kind
+	b.controls = append([]ssa.ValueID(nil), controls...)
+	b.succs = append([]ssa.BlockID(nil), succs...)
+	b.swCases = append([]int64(nil), swCases...)
+	for _, tgt := range succs {
+		f.blocks[tgt].preds = append(f.blocks[tgt].preds, blk)
+	}
+}

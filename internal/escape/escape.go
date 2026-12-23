@@ -1,6 +1,6 @@
 // Package escape implements Stage 4.3 single-pass post-inline escape analysis
-// over GoIR, promoting non-escaping allocations to stack, Per-G dstack, or
-// stack-allocated SwissMaps (mirroring cmd/compile/internal/escape).
+// over a mutable working GoIR package, promoting non-escaping allocations to
+// stack, Per-G dstack, or stack-allocated SwissMaps (mirroring cmd/compile/internal/escape).
 package escape
 
 import (
@@ -22,9 +22,9 @@ type Options struct {
 	Debug int // -m diagnostic verbosity (0=off, 1=escapes, 2=reasons)
 }
 
-// Package computes post-inline allocation placement, FlagNoScan, FlagDStack,
-// FlagStackMap, and NoCapture summaries on frozen pkg and returns a newly frozen
-// output package.
-func Package(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) (*goir.Package, error) {
+// Run computes post-inline allocation placement, FlagNoScan, FlagDStack,
+// FlagStackMap, and NoCapture summaries inside the mutable working package pkg
+// (cloning only modified functions). Ownership of Derive/Freeze belongs to opt.Run.
+func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) error {
 	panic("not implemented")
 }

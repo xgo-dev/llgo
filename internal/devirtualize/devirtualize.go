@@ -1,6 +1,6 @@
 // Package devirtualize implements Stage 4.1 closed-world RTA, factory-return,
-// and guarded bimorphic/monomorphic interface devirtualization over GoIR
-// (mirroring cmd/compile/internal/devirtualize).
+// and guarded bimorphic/monomorphic interface devirtualization over a mutable
+// working GoIR package (mirroring cmd/compile/internal/devirtualize).
 package devirtualize
 
 import (
@@ -14,8 +14,9 @@ type Options struct {
 	Debug      int  // -m diagnostic verbosity (0=off)
 }
 
-// Package rewrites provably monomorphic/factory interface calls in frozen pkg
-// into direct static calls and returns a newly frozen output package.
-func Package(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) (*goir.Package, error) {
+// Run rewrites provably monomorphic/factory interface calls inside the mutable
+// working package pkg (cloning only modified functions via fn.CloneInto(pkg)
+// and pkg.ReplaceFunc). Ownership of Derive/Freeze belongs to opt.Run.
+func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) error {
 	panic("not implemented")
 }

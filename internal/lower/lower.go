@@ -30,10 +30,10 @@ type Options struct {
 
 // Keep typed references to subpackage contracts explicit for arch_test boundary verification.
 var (
-	_ func(*goir.Package, *lir.CGU, reflectdata.Options) error = reflectdata.Lower
-	_ func(*goir.Package, *lir.CGU) error                      = staticdata.Lower
-	_ func(*lir.Func, gc.GCModeCaps) (*liveness.Plan, error)   = liveness.Analyze
-	_ func(*lir.CGU, dwarfgen.Options) error                   = dwarfgen.Emit
+	_ func(*goir.Package, *lir.CGU, reflectdata.Options) error                   = reflectdata.Lower
+	_ func(*goir.Package, *lir.CGU) error                                        = staticdata.Lower
+	_ func(*lir.Func, liveness.RootInput, gc.GCModeCaps) (*liveness.Plan, error) = liveness.Analyze
+	_ func(*lir.CGU, dwarfgen.Options) error                                     = dwarfgen.Emit
 	_ bitvec.BitVec
 )
 
