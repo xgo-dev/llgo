@@ -2,8 +2,8 @@ package coro
 
 import (
 	"fmt"
+	"slices"
 
-	"github.com/xgo-dev/llgo/internal/bitvec"
 	"github.com/xgo-dev/llgo/internal/goir"
 	"github.com/xgo-dev/llgo/internal/ssa"
 )
@@ -14,7 +14,8 @@ type segKey struct {
 }
 
 type resumeEdge struct {
-	to          int // index into nodes slice
+	to          int // target node ID (in succs) or source node ID (in preds)
+	slot        int // reverse index: in succs, index into target's preds; in preds, index into source's succs
 	origPredIdx int // >= 0 for original CFG edges into segIdx==0; -1 otherwise
 }
 
@@ -39,48 +40,8 @@ type resumeNode struct {
 	endPos     int         // inclusive instruction index in origB (rnSeg; -1 if empty)
 	endSiteIdx int         // >= 0 if rnSeg ends at a suspend site; -1 if it ends with origB's terminator
 	succs      []resumeEdge
-	preds      []resumeEdge // edge.to holds predecessor node ID; origPredIdx holds original pred index
+	preds      []resumeEdge
 	fbBlock    ssa.BlockID
-}
-
-// valScope is a parent-linked overlay mapping original SSA ValueIDs to their
-// lowered ValueIDs in pkg.F$resume so single-predecessor segments inherit their
-// predecessor's environment in O(1) without deep-copying live maps.
-type valScope struct {
-	parent *valScope
-	vals   map[ssa.ValueID]ssa.ValueID
-}
-
-func newValScope(parent *valScope, hint int) *valScope {
-	var m map[ssa.ValueID]ssa.ValueID
-	if hint > 0 {
-		m = make(map[ssa.ValueID]ssa.ValueID, hint)
-	}
-	return &valScope{parent: parent, vals: m}
-}
-
-func (s *valScope) get(id ssa.ValueID) (ssa.ValueID, bool) {
-	for cur := s; cur != nil; cur = cur.parent {
-		if cur.vals != nil {
-			if v, ok := cur.vals[id]; ok {
-				return v, true
-			}
-		}
-	}
-	return ssa.NoValue, false
-}
-
-func (s *valScope) set(id, val ssa.ValueID) {
-	if s.vals == nil {
-		s.vals = make(map[ssa.ValueID]ssa.ValueID)
-	}
-	s.vals[id] = val
-}
-
-type livePhiEntry struct {
-	origVal ssa.ValueID
-	newPhi  ssa.ValueID
-	isOrig  bool // true for origPhisOf[nid] (uses origPredIdx); false for segLiveIn
 }
 
 type resumeGraph struct {
@@ -93,15 +54,9 @@ type resumeGraph struct {
 	rpoNodes       []int
 }
 
-type resumeSegLiveness struct {
-	origPhisOf [][]ssa.ValueID
-	origPhiSet []map[ssa.ValueID]bool
-	segLiveIn  []bitvec.BitVec
-}
-
 // resumeEmitter holds per-function emission state while building pkg.F$resume
-// across resume.go (dispatch & return) and suspend_site.go (per-site prelude,
-// child reload, segment body, and re-suspension).
+// across resume.go (dispatch & graph) and suspend_site.go (per-site prelude,
+// child reload, segment body, re-suspension, and return).
 type resumeEmitter struct {
 	work     *goir.Package
 	fn       goir.Func
@@ -110,8 +65,8 @@ type resumeEmitter struct {
 	fb       *goir.FuncBuilder
 	slotTIDs []goir.TypeID
 
-	g  *resumeGraph
-	lv *resumeSegLiveness
+	g   *resumeGraph
+	ssa *resumeSSAPlan
 
 	b0         ssa.BlockID
 	m0         ssa.ValueID
@@ -124,16 +79,12 @@ type resumeEmitter struct {
 	stateField ssa.ValueID
 
 	globalValMap   map[ssa.ValueID]ssa.ValueID
+	absGoIR        []ssa.ValueID // absVal -> emitted GoIR ValueID (data & memory)
 	nodeVisited    []bool
-	nodeOutMem     []ssa.ValueID
-	nodeOutVal     []*valScope
-	nodeMemPhi     []ssa.ValueID
-	nodeDataPhis   [][]livePhiEntry
 	nodeWiredPreds [][]resumeEdge
 
-	siteChildVal     []ssa.ValueID
-	siteRetSlotPtr   []ssa.ValueID
-	siteRetStructTID []goir.TypeID
+	siteChildVal   []ssa.ValueID
+	siteRetSlotPtr []ssa.ValueID
 }
 
 func (e *resumeEmitter) getGlobalRemat(origID ssa.ValueID) (ssa.ValueID, bool, error) {
@@ -157,46 +108,72 @@ func (e *resumeEmitter) getGlobalRemat(origID ssa.ValueID) (ssa.ValueID, bool, e
 	return ssa.NoValue, false, nil
 }
 
-func (e *resumeEmitter) lookupVal(valEnv *valScope, origID ssa.ValueID) (ssa.ValueID, error) {
-	if id, ok := valEnv.get(origID); ok {
+func (e *resumeEmitter) goirValForAbs(av absVal) (ssa.ValueID, error) {
+	av = e.ssa.deref(av)
+	if av == 0 {
+		return ssa.NoValue, fmt.Errorf("coro: %s$resume unresolved abstract SSA value", e.fn.Sym())
+	}
+	if id := e.absGoIR[av]; id != ssa.NoValue {
 		return id, nil
 	}
-	id, ok, err := e.getGlobalRemat(origID)
-	if err != nil {
-		return ssa.NoValue, err
+	if origID, ok := e.ssa.globalOrig[av]; ok {
+		id, found, err := e.getGlobalRemat(origID)
+		if err != nil {
+			return ssa.NoValue, err
+		}
+		if found {
+			e.absGoIR[av] = id
+			return id, nil
+		}
 	}
-	if ok {
-		return id, nil
+	return ssa.NoValue, fmt.Errorf("coro: %s$resume missing emitted GoIR value for absVal %d", e.fn.Sym(), av)
+}
+
+func (e *resumeEmitter) lookupAt(nid int, segTuples map[ssa.ValueID]ssa.ValueID, origID ssa.ValueID) (ssa.ValueID, error) {
+	if segTuples != nil {
+		if id, ok := segTuples[origID]; ok {
+			return id, nil
+		}
+	}
+	if av, ok := e.ssa.curDef[nid][origID]; ok {
+		return e.goirValForAbs(av)
+	}
+	if id, ok, err := e.getGlobalRemat(origID); err != nil || ok {
+		return id, err
 	}
 	return ssa.NoValue, fmt.Errorf("coro: %s$resume missing SSA binding for %s", e.fn.Sym(), origID)
 }
 
-func (e *resumeEmitter) buildBackEdgePhis(tgtID int, origPredIdx int, curMem ssa.ValueID, valEnv *valScope) ([]goir.PhiIncoming, error) {
-	var incomings []goir.PhiIncoming
-	if e.nodeMemPhi[tgtID] != ssa.NoValue {
-		incomings = append(incomings, goir.PhiIncoming{
-			Phi:   e.nodeMemPhi[tgtID],
-			Value: curMem,
-		})
+func (e *resumeEmitter) bindLocal(nid int, origID, goirID ssa.ValueID) {
+	if av, ok := e.ssa.curDef[nid][origID]; ok {
+		e.absGoIR[av] = goirID
 	}
-	for _, pe := range e.nodeDataPhis[tgtID] {
-		var v ssa.ValueID
-		var err error
-		if pe.isOrig {
-			origArg := e.fn.Value(pe.origVal).ArgID(origPredIdx)
-			v, err = e.lookupVal(valEnv, origArg)
-		} else {
-			v, err = e.lookupVal(valEnv, pe.origVal)
-		}
+}
+
+func (e *resumeEmitter) wireEdge(spec goir.BlockSpec, edgeIdx, fromID int, edge resumeEdge) (goir.BlockSpec, error) {
+	if !e.nodeVisited[edge.to] {
+		e.nodeWiredPreds[edge.to] = append(e.nodeWiredPreds[edge.to], resumeEdge{to: fromID, slot: edge.slot, origPredIdx: edge.origPredIdx})
+		return spec, nil
+	}
+	var inc []goir.PhiIncoming
+	if mPhi := e.ssa.memPhi[edge.to]; mPhi != nil {
+		mv, err := e.goirValForAbs(mPhi.args[edge.slot])
 		if err != nil {
-			return nil, err
+			return spec, err
 		}
-		incomings = append(incomings, goir.PhiIncoming{
-			Phi:   pe.newPhi,
-			Value: v,
-		})
+		inc = append(inc, goir.PhiIncoming{Phi: e.absGoIR[mPhi.id], Value: mv})
 	}
-	return incomings, nil
+	for _, phi := range e.ssa.activePhis[edge.to] {
+		v, err := e.goirValForAbs(phi.args[edge.slot])
+		if err != nil {
+			return spec, err
+		}
+		inc = append(inc, goir.PhiIncoming{Phi: e.absGoIR[phi.id], Value: v})
+	}
+	if len(inc) > 0 {
+		spec = spec.WithEdgePhis(edgeIdx, inc...)
+	}
+	return spec, nil
 }
 
 // buildResumeFunc constructs the single package-private resume state machine
@@ -224,17 +201,15 @@ func buildResumeFunc(
 	fl := plan.layout
 	nSites := len(plan.sites)
 
-	// 1 & 2. Build abstract post-suspend segment graph and compute its RPO.
+	// 1 & 2. Build abstract post-suspend segment graph and plan minimal Braun SSA Phis.
 	g := buildResumeGraph(fn, plan)
+	ssaPlan, err := planResumeSSA(fn, plan, g)
+	if err != nil {
+		return err
+	}
 
-	// 3. Compute exact backward live-in sets and active original Phis across segments.
-	lv := computeResumeSegLiveness(fn, plan, g)
-
-	// 4. Create FuncBuilder for package-private pkg.F$resume(tls, frame, retOut) -> int32.
+	// 3. Create FuncBuilder for package-private pkg.F$resume(tls, frame, retOut) -> int32.
 	fb := work.NewFuncBuilder(fl.resumeSym, h.resumeSigTID)
-	// Internal package-private policy: strip PolicyExported; set PolicyNoInline
-	// when classified ResumeOptColdMinSize (Stage 6 lowers FrameLayout.ResumeOpt
-	// to lir.AttrCold | lir.AttrOptSize).
 	resPolicy := fn.Policy() &^ goir.PolicyExported
 	if fl.ResumeCold() {
 		resPolicy |= goir.PolicyNoInline
@@ -273,38 +248,35 @@ func buildResumeFunc(
 	fb.SetBlock(g.nodes[g.defaultID].fbBlock, goir.Unreachable())
 
 	em := &resumeEmitter{
-		work:             work,
-		fn:               fn,
-		plan:             plan,
-		h:                h,
-		fb:               fb,
-		slotTIDs:         slotTIDs,
-		g:                g,
-		lv:               lv,
-		b0:               b0,
-		m0:               m0,
-		mDispatch:        mDispatch,
-		pTLS:             pTLS,
-		pRetOut:          pRetOut,
-		suspSlot:         suspSlot,
-		framePtr:         framePtr,
-		childField:       childField,
-		stateField:       stateField,
-		globalValMap:     make(map[ssa.ValueID]ssa.ValueID),
-		nodeVisited:      make([]bool, len(g.nodes)),
-		nodeOutMem:       make([]ssa.ValueID, len(g.nodes)),
-		nodeOutVal:       make([]*valScope, len(g.nodes)),
-		nodeMemPhi:       make([]ssa.ValueID, len(g.nodes)),
-		nodeDataPhis:     make([][]livePhiEntry, len(g.nodes)),
-		nodeWiredPreds:   make([][]resumeEdge, len(g.nodes)),
-		siteChildVal:     make([]ssa.ValueID, nSites),
-		siteRetSlotPtr:   make([]ssa.ValueID, nSites),
-		siteRetStructTID: make([]goir.TypeID, nSites),
+		work:           work,
+		fn:             fn,
+		plan:           plan,
+		h:              h,
+		fb:             fb,
+		slotTIDs:       slotTIDs,
+		g:              g,
+		ssa:            ssaPlan,
+		b0:             b0,
+		m0:             m0,
+		mDispatch:      mDispatch,
+		pTLS:           pTLS,
+		pRetOut:        pRetOut,
+		suspSlot:       suspSlot,
+		framePtr:       framePtr,
+		childField:     childField,
+		stateField:     stateField,
+		globalValMap:   make(map[ssa.ValueID]ssa.ValueID),
+		absGoIR:        make([]ssa.ValueID, ssaPlan.numVals+1),
+		nodeVisited:    make([]bool, len(g.nodes)),
+		nodeWiredPreds: make([][]resumeEdge, len(g.nodes)),
+		siteChildVal:   make([]ssa.ValueID, nSites),
+		siteRetSlotPtr: make([]ssa.ValueID, nSites),
 	}
+	em.absGoIR[ssaPlan.memOut[g.dispatchID]] = mDispatch
 	em.nodeVisited[g.dispatchID] = true
 	em.nodeVisited[g.defaultID] = true
 
-	// 5. Emit all remaining nodes in RPO order.
+	// 4. Emit all remaining nodes in RPO order.
 	for _, nid := range g.rpoNodes {
 		if nid == g.dispatchID || nid == g.defaultID {
 			continue
@@ -351,7 +323,6 @@ func buildResumeGraph(fn goir.Func, plan *funcPlan) *resumeGraph {
 		childDoneIDs[si] = addNode(&resumeNode{kind: rnChildDone, siteIdx: si, endSiteIdx: -1})
 	}
 
-	// Lazily create reachable rnSeg nodes starting from every resume continuation.
 	segNodeMap := make(map[segKey]int)
 	var segQueue []int
 	getOrAddSeg := func(origB ssa.BlockID, segIdx int) int {
@@ -388,11 +359,12 @@ func buildResumeGraph(fn goir.Func, plan *funcPlan) *resumeGraph {
 	}
 
 	link := func(from, to, origPredIdx int) {
-		nodes[from].succs = append(nodes[from].succs, resumeEdge{to: to, origPredIdx: origPredIdx})
-		nodes[to].preds = append(nodes[to].preds, resumeEdge{to: from, origPredIdx: origPredIdx})
+		succSlot := len(nodes[from].succs)
+		predSlot := len(nodes[to].preds)
+		nodes[from].succs = append(nodes[from].succs, resumeEdge{to: to, slot: predSlot, origPredIdx: origPredIdx})
+		nodes[to].preds = append(nodes[to].preds, resumeEdge{to: from, slot: succSlot, origPredIdx: origPredIdx})
 	}
 
-	// Wire dispatch -> default + resumeEntry[0..K-1] -> (childResusp, childDone) -> continuation seg.
 	link(dispatchID, defaultID, -1)
 	for si := range nSites {
 		link(dispatchID, resumeEntryIDs[si], -1)
@@ -400,19 +372,11 @@ func buildResumeGraph(fn goir.Func, plan *funcPlan) *resumeGraph {
 		link(resumeEntryIDs[si], childDoneIDs[si], -1)
 
 		s := &plan.sites[si]
-		blockSites := plan.sitesByBlock[s.block]
-		posInBlock := 0
-		for j, bsi := range blockSites {
-			if bsi == si {
-				posInBlock = j
-				break
-			}
-		}
+		posInBlock := slices.Index(plan.sitesByBlock[s.block], si)
 		contID := getOrAddSeg(s.block, posInBlock+1)
 		link(childDoneIDs[si], contID, -1)
 	}
 
-	// Expand reachable rnSeg nodes along post-suspend CFG edges.
 	for head := 0; head < len(segQueue); head++ {
 		nid := segQueue[head]
 		n := nodes[nid]
@@ -438,242 +402,6 @@ func buildResumeGraph(fn goir.Func, plan *funcPlan) *resumeGraph {
 		childDoneIDs:   childDoneIDs,
 		rpoNodes:       computeAbstractRPO(nodes, dispatchID),
 	}
-}
-
-func computeResumeSegLiveness(fn goir.Func, plan *funcPlan, g *resumeGraph) *resumeSegLiveness {
-	fl := plan.layout
-	nodes := g.nodes
-	rpoNodes := g.rpoNodes
-	nOrigVals := fn.NumValues()
-	isResumeDataTracked := func(vid ssa.ValueID) bool {
-		return isSpillTrackedValue(fn, vid, plan.uncondRemat)
-	}
-
-	origPhisOf := make([][]ssa.ValueID, len(nodes))
-	origPhiSet := make([]map[ssa.ValueID]bool, len(nodes))
-	activeOrigPhi := make([]map[ssa.ValueID]bool, len(nodes))
-	segDef := make([]bitvec.BitVec, len(nodes))
-	segRawUse := make([]bitvec.BitVec, len(nodes))
-	segLiveIn := make([]bitvec.BitVec, len(nodes))
-	segLiveOut := make([]bitvec.BitVec, len(nodes))
-
-	for _, nid := range rpoNodes {
-		n := nodes[nid]
-		segDef[nid] = bitvec.New(int32(nOrigVals))
-		segRawUse[nid] = bitvec.New(int32(nOrigVals))
-		segLiveIn[nid] = bitvec.New(int32(nOrigVals))
-		segLiveOut[nid] = bitvec.New(int32(nOrigVals))
-
-		switch n.kind {
-		case rnChildDone:
-			s := &plan.sites[n.siteIdx]
-			if s.resultsUsed {
-				for _, rp := range s.resultProjs {
-					if isResumeDataTracked(rp) {
-						segDef[nid].Set(int32(rp))
-					}
-				}
-			}
-			for _, lv := range fl.Sites[n.siteIdx].LiveAcross {
-				if isResumeDataTracked(lv) {
-					segDef[nid].Set(int32(lv))
-				}
-			}
-			for _, rv := range s.rematValues {
-				if isResumeDataTracked(rv) {
-					segDef[nid].Set(int32(rv))
-				}
-			}
-		case rnSeg:
-			ob := fn.Block(n.origB)
-			if n.segIdx == 0 {
-				for pos := range ob.NumValues() {
-					vid := ob.ValueID(pos)
-					v := fn.Value(vid)
-					if v.Op() != goir.OpPhi {
-						break
-					}
-					if isResumeDataTracked(vid) {
-						origPhisOf[nid] = append(origPhisOf[nid], vid)
-						if origPhiSet[nid] == nil {
-							origPhiSet[nid] = make(map[ssa.ValueID]bool)
-							activeOrigPhi[nid] = make(map[ssa.ValueID]bool)
-						}
-						origPhiSet[nid][vid] = true
-					}
-				}
-			}
-			for pos := n.startPos; pos <= n.endPos && pos < ob.NumValues(); pos++ {
-				vid := ob.ValueID(pos)
-				v := fn.Value(vid)
-				if v.Op() == goir.OpInitMem || v.Op() == goir.OpParam || v.Op() == goir.OpPhi {
-					continue
-				}
-				for ai := range v.NumArgs() {
-					arg := v.ArgID(ai)
-					if isResumeDataTracked(arg) && !segDef[nid].Get(int32(arg)) {
-						segRawUse[nid].Set(int32(arg))
-					}
-				}
-				if isResumeDataTracked(vid) {
-					segDef[nid].Set(int32(vid))
-				}
-			}
-			if n.endSiteIdx >= 0 {
-				for _, lv := range fl.Sites[n.endSiteIdx].LiveAcross {
-					if isResumeDataTracked(lv) && !segDef[nid].Get(int32(lv)) {
-						segRawUse[nid].Set(int32(lv))
-					}
-				}
-			} else {
-				for ci := range ob.NumControls() {
-					ctrl := ob.Control(ci)
-					if isResumeDataTracked(ctrl) && !segDef[nid].Get(int32(ctrl)) {
-						segRawUse[nid].Set(int32(ctrl))
-					}
-				}
-			}
-			for _, pid := range origPhisOf[nid] {
-				if segRawUse[nid].Get(int32(pid)) {
-					activeOrigPhi[nid][pid] = true
-				}
-				segDef[nid].Set(int32(pid))
-			}
-			segLiveIn[nid].AndNot(segRawUse[nid], segDef[nid])
-		}
-	}
-
-	tmpOut := bitvec.New(int32(nOrigVals))
-	tmpIn := bitvec.New(int32(nOrigVals))
-	changed := true
-	for changed {
-		changed = false
-		for i := len(rpoNodes) - 1; i >= 0; i-- {
-			nid := rpoNodes[i]
-			n := nodes[nid]
-			if n.kind != rnSeg && n.kind != rnChildDone {
-				continue
-			}
-			tmpOut.Clear()
-			for _, edge := range n.succs {
-				s := edge.to
-				tmpOut.Or(tmpOut, segLiveIn[s])
-				if len(origPhisOf[s]) > 0 && edge.origPredIdx >= 0 {
-					for _, pid := range origPhisOf[s] {
-						if !activeOrigPhi[s][pid] {
-							continue
-						}
-						arg := fn.Value(pid).ArgID(edge.origPredIdx)
-						if isResumeDataTracked(arg) {
-							tmpOut.Set(int32(arg))
-						}
-					}
-				}
-			}
-			for _, pid := range origPhisOf[nid] {
-				if !activeOrigPhi[nid][pid] && (segRawUse[nid].Get(int32(pid)) || tmpOut.Get(int32(pid))) {
-					activeOrigPhi[nid][pid] = true
-					changed = true
-				}
-			}
-			tmpIn.Or(segRawUse[nid], tmpOut)
-			tmpIn.AndNot(tmpIn, segDef[nid])
-			if !bvEqual(segLiveOut[nid], tmpOut) {
-				segLiveOut[nid].Copy(tmpOut)
-				changed = true
-			}
-			if !bvEqual(segLiveIn[nid], tmpIn) {
-				segLiveIn[nid].Copy(tmpIn)
-				changed = true
-			}
-		}
-	}
-	for _, nid := range rpoNodes {
-		if len(origPhisOf[nid]) == 0 {
-			continue
-		}
-		kept := origPhisOf[nid][:0]
-		for _, pid := range origPhisOf[nid] {
-			if activeOrigPhi[nid][pid] {
-				kept = append(kept, pid)
-			}
-		}
-		origPhisOf[nid] = kept
-	}
-
-	return &resumeSegLiveness{
-		origPhisOf: origPhisOf,
-		origPhiSet: origPhiSet,
-		segLiveIn:  segLiveIn,
-	}
-}
-
-// emitResumeReturn lowers an original BlockRet inside pkg.F$resume:
-//   - For void functions: returns CoroDone (0) immediately without self-free.
-//   - For non-void functions: checks retOut != nil, stores final Go result(s)
-//     into *retOut ONLY when retOut != nil, and returns CoroDone (0) without
-//     self-freeing frame (Holder-Unlinks-Before-Free contract).
-func emitResumeReturn(
-	fb *goir.FuncBuilder,
-	blk ssa.BlockID,
-	curMem ssa.ValueID,
-	pRetOut ssa.ValueID,
-	fn goir.Func,
-	ob goir.Block,
-	h *coroHelpers,
-	mapVal func(ssa.ValueID) (ssa.ValueID, error),
-) error {
-	sig := fn.Sig()
-	nRes := sig.NumResults()
-	if nRes == 0 {
-		cDone := fb.AddConstInt(blk, h.i32TID, int64(CoroDone))
-		fb.SetBlock(blk, goir.Ret(cDone))
-		return nil
-	}
-
-	rets := make([]ssa.ValueID, nRes)
-	for i := range nRes {
-		v, err := mapVal(ob.Control(i))
-		if err != nil {
-			return err
-		}
-		rets[i] = v
-	}
-
-	nilPtr := fb.AddConstNil(blk, h.uptrTID)
-	hasRetOut := fb.Block(blk).AddOp(goir.OpCmpNE, h.boolTID, ssa.NoValue, 0, 0, 0, pRetOut, nilPtr).ID()
-
-	bStore := fb.AddBlock()
-	bDone := fb.AddBlock()
-	fb.SetBlock(blk, goir.If(hasRetOut, bStore, bDone))
-
-	bs := fb.Block(bStore)
-	mStore := curMem
-	if nRes == 1 {
-		rPtrTID := h.ptrTo(sig.ResultID(0))
-		typedOut := bs.AddOp(goir.OpConvert, rPtrTID, ssa.NoValue, 0, 0, rPtrTID, pRetOut)
-		_, mNext := bs.AddMemOp(goir.OpStore, mStore, 0, 0, 0, nil, typedOut.ID(), rets[0])
-		mStore = mNext.ID()
-	} else {
-		resTypes := make([]goir.TypeID, nRes)
-		for i := range nRes {
-			resTypes[i] = sig.ResultID(i)
-		}
-		stTID := h.multiRetStructType(resTypes)
-		stPtrTID := h.ptrTo(stTID)
-		typedOut := bs.AddOp(goir.OpConvert, stPtrTID, ssa.NoValue, 0, 0, stPtrTID, pRetOut)
-		for i := range nRes {
-			fPtr := bs.AddOp(goir.OpFieldAddr, h.ptrTo(resTypes[i]), ssa.NoValue, int64(i), 0, 0, typedOut.ID())
-			_, mNext := bs.AddMemOp(goir.OpStore, mStore, 0, 0, 0, nil, fPtr.ID(), rets[i])
-			mStore = mNext.ID()
-		}
-	}
-	fb.SetBlock(bStore, goir.Plain(bDone))
-
-	// bDone performs no memory operations, so no dead memory OpPhi is emitted.
-	cDone := fb.AddConstInt(bDone, h.i32TID, int64(CoroDone))
-	fb.SetBlock(bDone, goir.Ret(cDone))
-	return nil
 }
 
 func computeAbstractRPO(nodes []*resumeNode, root int) []int {
@@ -705,16 +433,4 @@ func computeAbstractRPO(nodes []*resumeNode, root int) []int {
 		rpo[len(post)-1-i] = id
 	}
 	return rpo
-}
-
-func bvEqual(a, b bitvec.BitVec) bool {
-	if a.N != b.N || len(a.B) != len(b.B) {
-		return false
-	}
-	for i := range a.B {
-		if a.B[i] != b.B[i] {
-			return false
-		}
-	}
-	return true
 }

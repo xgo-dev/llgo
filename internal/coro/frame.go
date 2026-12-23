@@ -25,21 +25,15 @@ type siteInfo struct {
 
 // funcPlan holds the complete Stage 5 analysis result for one stackless function.
 type funcPlan struct {
-	pkgPath           string
-	wordSize          int64
-	addrSize          int64
-	dt                *ssa.DomTree
-	loops             []*ssa.Loop
-	reachable         []bool
-	layout            *FrameLayout
-	sites             []siteInfo
-	sitesByBlock      map[ssa.BlockID][]int // ordered site indices within each block
-	valToSlot         map[ssa.ValueID]int   // spilled ValueID -> slot index in layout.Slots
-	slotNeedsPtrCast  []bool                // true when slot holds mixed single-word ptr types as unsafe.Pointer
-	promotedAllocs    map[ssa.ValueID]bool  // original OpAlloc ValueIDs promoted to OpHeapAlloc
-	postSuspendBlocks map[ssa.BlockID]bool  // blocks reachable strictly after at least one suspend site
-	uncondRemat       map[ssa.ValueID]bool  // zero-dependency pure constants/symbol addrs
-	hasAnyDeferPush   bool
+	dt               *ssa.DomTree
+	reachable        []bool
+	layout           *FrameLayout
+	sites            []siteInfo
+	sitesByBlock     map[ssa.BlockID][]int // ordered site indices within each block
+	valToSlot        map[ssa.ValueID]int   // spilled ValueID -> slot index in layout.Slots
+	slotNeedsPtrCast []bool                // true when slot holds mixed single-word ptr types as unsafe.Pointer
+	promotedAllocs   map[ssa.ValueID]bool  // original OpAlloc ValueIDs promoted to OpHeapAlloc
+	uncondRemat      map[ssa.ValueID]bool  // zero-dependency pure constants/symbol addrs
 }
 
 // AnalyzeFrame runs read-only Stage 5 suspend-site, loop, alloca-promotion,
@@ -67,7 +61,7 @@ func analyzeFunc(pkg *goir.Package, fn goir.Func, facts *ipa.ProgramFacts, opts 
 	if !fn.Valid() || !fn.IsDefined() {
 		return nil, nil
 	}
-	dt := ssa.BuildDomTreeWithCache(fn, opts.Cache)
+	dt := fn.DomTree()
 	rpo := dt.RPO()
 	if len(rpo) == 0 {
 		return nil, nil
@@ -78,15 +72,20 @@ func analyzeFunc(pkg *goir.Package, fn goir.Func, facts *ipa.ProgramFacts, opts 
 		reachable[b] = true
 	}
 
-	// 1. Discover defer pushes and all suspend sites in deterministic RPO order.
-	deferPushes, hasSuspDefer := collectDeferPushes(fn, rpo, facts)
-	sites, sitesByBlock := findSuspendSites(pkg.PkgPath(), fn, rpo, facts, deferPushes, hasSuspDefer)
-	if len(sites) == 0 {
+	// 1. Single RPO scan discovering defer pushes, suspend sites, unconditional
+	//    remat ops, per-block last OpDeferRun positions, and non-dstack OpAllocs.
+	scan := scanFuncSuspendInfo(pkg.PkgPath(), fn, rpo, facts)
+	if len(scan.sites) == 0 {
 		return nil, nil
 	}
+	sites := scan.sites
+	sitesByBlock := scan.sitesByBlock
+	deferPushes := scan.deferPushes
+	uncondRemat := scan.uncondRemat
+	lastDeferRunPos := scan.lastDeferRunPos
 
 	// 2. Natural loop analysis (HasLoopSuspend + post-suspend loop/body policy).
-	loops := dt.Loops(fn)
+	loops := fn.Loops()
 	inLoopBlock := make([]bool, nBlocks)
 	for _, L := range loops {
 		for _, b := range L.Blocks {
@@ -97,7 +96,7 @@ func analyzeFunc(pkg *goir.Package, fn goir.Func, facts *ipa.ProgramFacts, opts 
 	}
 
 	postSuspendBlocks := computePostSuspendBlocks(fn, sites, reachable)
-	lastDeferRunPos, postSuspendHasDeferRun, anyPostSuspendDeferRun := computeDeferRunInfo(fn, rpo, sites, postSuspendBlocks)
+	postSuspendHasDeferRun, anyPostSuspendDeferRun := computePostSuspendDeferFlags(sites, postSuspendBlocks, lastDeferRunPos)
 	postSuspendHasLoop := false
 	for _, L := range loops {
 		if postSuspendBlocks[L.Header] {
@@ -107,19 +106,7 @@ func analyzeFunc(pkg *goir.Package, fn goir.Func, facts *ipa.ProgramFacts, opts 
 	}
 	postSuspendInsts := countPostSuspendInsts(fn, sites, sitesByBlock, postSuspendBlocks)
 
-	// 3. Classify unconditionally rematerializable values and compute exact
-	//    per-site live values via ssa.BuildLiveness.
-	uncondRemat := make(map[ssa.ValueID]bool)
-	for _, bid := range rpo {
-		b := fn.Block(bid)
-		for i := range b.NumValues() {
-			vid := b.ValueID(i)
-			if isUncondRematOp(fn.Value(vid).Op()) {
-				uncondRemat[vid] = true
-			}
-		}
-	}
-
+	// 3. Compute exact per-site live values via ssa.BuildLiveness.
 	isTracked := func(vid ssa.ValueID) bool {
 		return isSpillTrackedValue(fn, vid, uncondRemat)
 	}
@@ -158,7 +145,10 @@ func analyzeFunc(pkg *goir.Package, fn goir.Func, facts *ipa.ProgramFacts, opts 
 
 	// 4. Analyze address-taken / self-referential / loop-crossing OpAllocs and
 	//    mark unsafe cross-suspend allocas for promotion before splitting.
-	promotedAllocs, promotedList := findPromotedAllocs(fn, rpo, loops, sites, rawLive, lastDeferRunPos, anyPostSuspendDeferRun, facts)
+	promotedAllocs, promotedList := findPromotedAllocs(
+		fn, rpo, loops, sites, sitesByBlock, rawLive,
+		lastDeferRunPos, anyPostSuspendDeferRun, scan.hasNonDStackAlloc, facts,
+	)
 
 	// 5. Apply conditional pure-value rematerialization (OpFieldAddr, slice/string/iface
 	//    projections whose base value is already live across the same site) to trim
@@ -254,21 +244,15 @@ func analyzeFunc(pkg *goir.Package, fn goir.Func, facts *ipa.ProgramFacts, opts 
 	}
 
 	return &funcPlan{
-		pkgPath:           pkg.PkgPath(),
-		wordSize:          wordSize,
-		addrSize:          addrSize,
-		dt:                dt,
-		loops:             loops,
-		reachable:         reachable,
-		layout:            fl,
-		sites:             sites,
-		sitesByBlock:      sitesByBlock,
-		valToSlot:         valToSlot,
-		slotNeedsPtrCast:  slotNeedsPtrCast,
-		promotedAllocs:    promotedAllocs,
-		postSuspendBlocks: postSuspendBlocks,
-		uncondRemat:       uncondRemat,
-		hasAnyDeferPush:   len(deferPushes) > 0,
+		dt:               dt,
+		reachable:        reachable,
+		layout:           fl,
+		sites:            sites,
+		sitesByBlock:     sitesByBlock,
+		valToSlot:        valToSlot,
+		slotNeedsPtrCast: slotNeedsPtrCast,
+		promotedAllocs:   promotedAllocs,
+		uncondRemat:      uncondRemat,
 	}, nil
 }
 

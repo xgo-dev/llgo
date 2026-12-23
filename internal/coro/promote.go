@@ -139,11 +139,18 @@ func findPromotedAllocs(
 	rpo []ssa.BlockID,
 	loops []*ssa.Loop,
 	sites []siteInfo,
+	sitesByBlock map[ssa.BlockID][]int,
 	rawLive []bitvec.BitVec,
 	lastDeferRunPos []int,
 	anyPostSuspendDeferRun bool,
+	hasNonDStackAlloc bool,
 	facts *ipa.ProgramFacts,
 ) (map[ssa.ValueID]bool, []ssa.ValueID) {
+	// Fast-path O(1) exit when no native-stack OpAlloc exists in fn.
+	if !hasNonDStackAlloc {
+		return nil, nil
+	}
+
 	// Precompute which blocks can reach at least one suspend site.
 	siteBlocks := make(map[ssa.BlockID]bool, len(sites))
 	siteSet := make(map[ssa.ValueID]bool, len(sites))
@@ -208,13 +215,12 @@ func findPromotedAllocs(
 		}
 	}
 
-	// Determine whether a suspend site is reachable AFTER (block, pos).
+	// Determine whether a suspend site is reachable AFTER (block, pos) in O(deg).
 	canReachSuspendAfter := func(bid ssa.BlockID, pos int) bool {
-		// Same block has a suspend site after pos?
-		for _, s := range sites {
-			if s.block == bid && s.callPos > pos {
-				return true
-			}
+		// sitesByBlock[bid] is ordered by ascending callPos, so checking the last
+		// suspend site in bid suffices in O(1).
+		if bs := sitesByBlock[bid]; len(bs) > 0 && sites[bs[len(bs)-1]].callPos > pos {
+			return true
 		}
 		b := fn.Block(bid)
 		for si := range b.NumSuccs() {
