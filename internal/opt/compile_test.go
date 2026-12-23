@@ -452,4 +452,29 @@ func TestCrossPackageInlineViaDefaultOptEntryAndIPASliceHash(t *testing.T) {
 	if bhA == bhB || shA == shB {
 		t.Fatal("changing actual call target in q.Wrap must change both FuncBodyHash and caller SliceHash")
 	}
+
+	// Recursive struct `type Node struct { Next *Node }` with `func Wrap(*Node)`:
+	// sharing vs duplicating `*Node` TypeID must keep BOTH FuncBodyHash and caller SliceHash identical.
+	buildQNode := func(duplicatePtr bool) *goir.Package {
+		q := goir.NewPackage("example.com/q", 8, 8)
+		nodeID := q.DeclareNamedType("example.com/q.Node")
+		nextPtr := q.AddPointerType(nodeID)
+		q.CompleteStructType(nodeID, []goir.FieldDesc{{Name: "Next", TypeID: nextPtr}})
+		paramPtr := nextPtr
+		if duplicatePtr {
+			paramPtr = q.AddPointerType(nodeID)
+		}
+		sig := q.AddFuncType([]goir.TypeID{paramPtr}, nil, directive.CallConvGo, false)
+		fb := q.NewFuncBuilder("example.com/q.Wrap", sig)
+		b0 := fb.AddBlock()
+		fb.SetBlock(b0, goir.Ret())
+		_ = q.AddFunc(fb)
+		q.Freeze()
+		return q
+	}
+	bhNode1, shNode1 := sliceForQ(buildQNode(false), nil)
+	bhNode2, shNode2 := sliceForQ(buildQNode(true), nil)
+	if bhNode1 != bhNode2 || shNode1 != shNode2 {
+		t.Fatal("duplicating *Node TypeID for recursive struct changed q.Wrap FuncBodyHash or caller p SliceHash")
+	}
 }

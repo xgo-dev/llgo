@@ -191,17 +191,39 @@ func FuncBodyHash(f Func) [32]byte {
 	}
 
 	pkg := f.rec.pkg
-	// Canonical structural type hash using ancestor-only de Bruijn back-edge depth:
-	// - Equivalent non-recursive TypeID records (shared or duplicated in the arena)
-	//   always hash identically;
-	// - Recursive types terminate via relative ancestor depth and also hash identically
-	//   across distinct TypeIDs;
-	// - Closed subtrees (maxEsc == 0) are memoized in O(1) to keep DAGs linear.
-	typeMemo := make(map[TypeID][32]byte)
-	var typeHash func(id TypeID, active []TypeID) ([32]byte, int)
-	typeHash = func(id TypeID, active []TypeID) ([32]byte, int) {
+	// Canonical structural type hash:
+	// - Named types (r.name != "") are referenced by canonical name ("named-ref")
+	//   inside enclosing types and their definitions are hashed once in sorted
+	//   name order at the end of FuncBodyHash. This makes recursive types like
+	//   `type Node struct { Next *Node }` with `func Wrap(*Node)` completely
+	//   invariant to whether `*Node` shares or duplicates TypeID records.
+	// - Unnamed types hash purely by structure (with closed-subtree memoization
+	//   and an ancestor de Bruijn guard for any synthetic unnamed cycle).
+	unnamedMemo := make(map[TypeID][32]byte)
+	namedQueued := make(map[string]bool)
+	namedDefs := make(map[string][32]byte)
+	var namedQueue []TypeID
+
+	var hashTypeBody func(id TypeID, active []TypeID, expandNamed bool) ([32]byte, int)
+	hashTypeBody = func(id TypeID, active []TypeID, expandNamed bool) ([32]byte, int) {
 		if pkg == nil || !pkg.validTypeID(id) {
 			return sha256.Sum256([]byte("llgo-goir-type-invalid\x00")), 0
+		}
+		r := &pkg.types[id]
+		if r.name != "" && !expandNamed {
+			if !namedQueued[r.name] {
+				namedQueued[r.name] = true
+				namedQueue = append(namedQueue, id)
+			}
+			nh := sha256.New()
+			nh.Write([]byte("llgo-goir-named-ref-v1\x00"))
+			var nbuf [8]byte
+			binary.LittleEndian.PutUint64(nbuf[:], uint64(len(r.name)))
+			nh.Write(nbuf[:])
+			nh.Write([]byte(r.name))
+			var d [32]byte
+			nh.Sum(d[:0])
+			return d, 0
 		}
 		for i := len(active) - 1; i >= 0; i-- {
 			if active[i] == id {
@@ -212,8 +234,10 @@ func FuncBodyHash(f Func) [32]byte {
 				return sha256.Sum256(buf[:]), relDepth
 			}
 		}
-		if d, ok := typeMemo[id]; ok {
-			return d, 0
+		if !expandNamed {
+			if d, ok := unnamedMemo[id]; ok {
+				return d, 0
+			}
 		}
 
 		nextActive := append(active, id)
@@ -238,14 +262,13 @@ func FuncBodyHash(f Func) [32]byte {
 		}
 		maxEsc := 0
 		tchild := func(cid TypeID) {
-			cd, esc := typeHash(cid, nextActive)
+			cd, esc := hashTypeBody(cid, nextActive, false)
 			th.Write(cd[:])
 			if esc-1 > maxEsc {
 				maxEsc = esc - 1
 			}
 		}
 
-		r := &pkg.types[id]
 		tu8(uint8(r.kind))
 		tstr(r.name)
 		tu64(uint64(r.size))
@@ -298,13 +321,13 @@ func FuncBodyHash(f Func) [32]byte {
 
 		var d [32]byte
 		th.Sum(d[:0])
-		if maxEsc == 0 {
-			typeMemo[id] = d
+		if !expandNamed && maxEsc == 0 {
+			unnamedMemo[id] = d
 		}
 		return d, maxEsc
 	}
 	writeType := func(id TypeID) {
-		d, _ := typeHash(id, nil)
+		d, _ := hashTypeBody(id, nil, false)
 		h.Write(d[:])
 	}
 
@@ -364,6 +387,26 @@ func FuncBodyHash(f Func) [32]byte {
 				writeU32(uint32(arg))
 			}
 		}
+	}
+
+	// Transitively hash every referenced named type definition once, in canonical
+	// sorted name order, independent of first-use order or arena TypeID layout.
+	for i := 0; i < len(namedQueue); i++ {
+		id := namedQueue[i]
+		name := pkg.types[id].name
+		d, _ := hashTypeBody(id, nil, true)
+		namedDefs[name] = d
+	}
+	namedNames := make([]string, 0, len(namedDefs))
+	for name := range namedDefs {
+		namedNames = append(namedNames, name)
+	}
+	slices.Sort(namedNames)
+	writeU64(uint64(len(namedNames)))
+	for _, name := range namedNames {
+		writeStr(name)
+		d := namedDefs[name]
+		h.Write(d[:])
 	}
 
 	var out [32]byte

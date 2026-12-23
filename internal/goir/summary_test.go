@@ -193,4 +193,43 @@ func TestFuncBodyHashIgnoresUnrelatedSymbolsAndArenaTypeSharing(t *testing.T) {
 	if FuncBodyHash(fShared) != FuncBodyHash(fDup) {
 		t.Fatal("duplicating equivalent TypeID record in arena changed FuncBodyHash")
 	}
+
+	// 3. Recursive named struct `type Node struct { Next *Node }` with `func Wrap(*Node)`:
+	//    sharing vs duplicating the `*Node` pointer TypeID between Next and Wrap's parameter
+	//    MUST produce identical FuncBodyHash, while changing Node's definition MUST invalidate it.
+	buildRecursiveNode := func(duplicatePtr, addValField bool) Func {
+		p := NewPackage("example.com/q", 8, 8)
+		nodeID := p.DeclareNamedType("example.com/q.Node")
+		nextPtr := p.AddPointerType(nodeID)
+		fields := []FieldDesc{{Name: "Next", TypeID: nextPtr}}
+		if addValField {
+			i64 := p.AddBasicType(TypeInt64)
+			fields = append(fields, FieldDesc{Name: "Val", TypeID: i64})
+		}
+		p.CompleteStructType(nodeID, fields)
+		paramPtr := nextPtr
+		if duplicatePtr {
+			paramPtr = p.AddPointerType(nodeID)
+		}
+		sig := p.AddFuncType([]TypeID{paramPtr}, nil, directive.CallConvGo, false)
+		fb := p.NewFuncBuilder("example.com/q.Wrap", sig)
+		b0 := fb.AddBlock()
+		fb.SetBlock(b0, Ret())
+		fn := p.AddFunc(fb)
+		p.Freeze()
+		return fn
+	}
+
+	nShared := buildRecursiveNode(false, false)
+	nDupPtr := buildRecursiveNode(true, false)
+	nChanged := buildRecursiveNode(false, true)
+	if !nShared.Sig().Identical(nDupPtr.Sig()) {
+		t.Fatal("expected shared and duplicated *Node signatures to be identical")
+	}
+	if FuncBodyHash(nShared) != FuncBodyHash(nDupPtr) {
+		t.Fatal("duplicating *Node TypeID for recursive struct changed FuncBodyHash")
+	}
+	if FuncBodyHash(nShared) == FuncBodyHash(nChanged) {
+		t.Fatal("changing recursive Node struct definition must change FuncBodyHash")
+	}
 }
