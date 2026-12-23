@@ -527,17 +527,37 @@ func TestFormalGroup2ProductionTransitivePropagationSpec(t *testing.T) {
 					sym, ff.MaySuspend(), ff.MaySafepoint(), ff.IsPureLeaf())
 			}
 		}
-		if !pf.Func("ext.Unknown").Escape().ParamEscapes(0) {
-			t.Fatal("unknown callee ext.Unknown must conservatively report ParamEscapes(0)==true")
+		unkEsc := pf.Func("ext.Unknown").Escape()
+		if unkEsc.Known() || !unkEsc.ParamEscapes(0) || unkEsc.ParamReadOnly(0) ||
+			unkEsc.HasExactReturnSlots(0) || !unkEsc.ParamAliasesReturn(0) ||
+			!unkEsc.ParamAliasesReturnSlot(0, 0) || !unkEsc.ParamAliasesReturnSlot(0, 1) ||
+			unkEsc.ParamAliasesReturnSlot(0, -1) || !unkEsc.EnvFieldEscapes(0) {
+			t.Fatalf("unknown callee ext.Unknown escape must be conservatively unknown: known=%v esc=%v ro=%v exact=%v anyRet=%v slot0=%v slot1=%v",
+				unkEsc.Known(), unkEsc.ParamEscapes(0), unkEsc.ParamReadOnly(0),
+				unkEsc.HasExactReturnSlots(0), unkEsc.ParamAliasesReturn(0),
+				unkEsc.ParamAliasesReturnSlot(0, 0), unkEsc.ParamAliasesReturnSlot(0, 1))
 		}
 		pure := pf.Func("app.Pure")
 		if pure.MaySuspend() || pure.MaySafepoint() || !pure.IsPureLeaf() {
 			t.Fatalf("known pure leaf app.Pure = (susp=%v, sp=%v, leaf=%v), want (false, false, true)",
 				pure.MaySuspend(), pure.MaySafepoint(), pure.IsPureLeaf())
 		}
-		if nilFF := (*ProgramFacts)(nil).Func("ext.Unknown"); !nilFF.MaySuspend() || !nilFF.MaySafepoint() || nilFF.IsPureLeaf() {
-			t.Fatalf("nil ProgramFacts.Func must return conservative fallback, got (%v, %v, %v)",
-				nilFF.MaySuspend(), nilFF.MaySafepoint(), nilFF.IsPureLeaf())
+		pureEsc := pure.Escape()
+		if !pureEsc.Known() || !pureEsc.HasExactReturnSlots(0) || pureEsc.ParamAliasesReturn(0) || pureEsc.ParamAliasesReturnSlot(0, 0) {
+			t.Fatalf("known pure leaf app.Pure escape must remain exact: known=%v exact=%v anyRet=%v slot0=%v",
+				pureEsc.Known(), pureEsc.HasExactReturnSlots(0), pureEsc.ParamAliasesReturn(0), pureEsc.ParamAliasesReturnSlot(0, 0))
+		}
+		if nilFF := (*ProgramFacts)(nil).Func("ext.Unknown"); !nilFF.MaySuspend() || !nilFF.MaySafepoint() || nilFF.IsPureLeaf() ||
+			nilFF.Escape().HasExactReturnSlots(0) || !nilFF.Escape().ParamAliasesReturnSlot(0, 0) {
+			t.Fatalf("nil ProgramFacts.Func must return conservative fallback, got (%v, %v, %v, exact=%v, slot0=%v)",
+				nilFF.MaySuspend(), nilFF.MaySafepoint(), nilFF.IsPureLeaf(),
+				nilFF.Escape().HasExactReturnSlots(0), nilFF.Escape().ParamAliasesReturnSlot(0, 0))
+		}
+		// Unresolved / shared-stdlib interface slot escape must also be conservatively unknown.
+		slotEsc := pf.IfaceSlot("I.Missing").Escape()
+		if slotEsc.Known() || !slotEsc.ParamEscapes(0) || slotEsc.HasExactReturnSlots(0) || !slotEsc.ParamAliasesReturnSlot(0, 0) {
+			t.Fatalf("unresolved interface slot escape must be conservatively unknown: known=%v esc=%v exact=%v slot0=%v",
+				slotEsc.Known(), slotEsc.ParamEscapes(0), slotEsc.HasExactReturnSlots(0), slotEsc.ParamAliasesReturnSlot(0, 0))
 		}
 
 		// Supplying a real pure-leaf summary for ext.Unknown must flip facts to
@@ -811,8 +831,11 @@ func TestFormalGroup2CrossPkgEscapeReadOnlyAndRetSlotSpec(t *testing.T) {
 			t.Fatalf("unaliased param 1 unexpectedly aliased a return slot: any=%v exact=%v s0=%v s1=%v",
 				esc.ParamAliasesReturn(1), esc.HasExactReturnSlots(1), esc.ParamAliasesReturnSlot(1, 0), esc.ParamAliasesReturnSlot(1, 1))
 		}
-		if esc.HasExactReturnSlots(64) || esc.ParamAliasesReturnSlot(64, 0) || !esc.ParamEscapes(64) {
-			t.Fatalf("out-of-range param 64 contract mismatch")
+		if esc.HasExactReturnSlots(64) || !esc.ParamAliasesReturn(64) ||
+			!esc.ParamAliasesReturnSlot(64, 0) || esc.ParamAliasesReturnSlot(64, -1) || !esc.ParamEscapes(64) {
+			t.Fatalf("out-of-range param 64 contract mismatch: exact=%v anyRet=%v slot0=%v slotNeg=%v esc=%v",
+				esc.HasExactReturnSlots(64), esc.ParamAliasesReturn(64),
+				esc.ParamAliasesReturnSlot(64, 0), esc.ParamAliasesReturnSlot(64, -1), esc.ParamEscapes(64))
 		}
 
 		mixed := pfCoarse.Func("dep.MixedPair").Escape()

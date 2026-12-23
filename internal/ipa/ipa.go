@@ -31,7 +31,15 @@ import (
 
 // EscapeSummary captures interprocedural escape, read-only, and per-return-slot
 // aliasing facts for a function or interface method.
+//
+// Its zero value (known == false) represents a missing or unresolved summary
+// (such as an unindexed external callee or an unspecialized interface slot) and
+// answers every query conservatively: every parameter and closure-env field
+// escapes, may be mutated, lacks exact return-slot precision, and may alias any
+// non-negative return slot. Summaries constructed from a real goir.LocalEscape
+// via escapeSummaryFromLocal set known == true.
 type EscapeSummary struct {
+	known                bool
 	noEscapeParamMask    uint64
 	readOnlyParamMask    uint64
 	retAliasParamMask    uint64
@@ -49,6 +57,7 @@ func escapeSummaryFromLocal(e goir.LocalEscape) EscapeSummary {
 		slots = slices.Clone(e.RetSlotParamMasks[:end])
 	}
 	return EscapeSummary{
+		known:                true,
 		noEscapeParamMask:    e.NoEscapeParamMask,
 		readOnlyParamMask:    e.ReadOnlyParamMask,
 		retAliasParamMask:    e.RetAliasParamMask,
@@ -57,21 +66,28 @@ func escapeSummaryFromLocal(e goir.LocalEscape) EscapeSummary {
 	}
 }
 
+// Known reports whether e came from an analyzed summary rather than the
+// conservative missing-summary fallback.
+func (e EscapeSummary) Known() bool { return e.known }
+
 func (e EscapeSummary) ParamEscapes(idx int) bool {
-	if idx < 0 || idx >= 64 {
+	if !e.known || idx < 0 || idx >= 64 {
 		return true
 	}
 	return e.noEscapeParamMask&(1<<idx) == 0
 }
 func (e EscapeSummary) ParamReadOnly(idx int) bool {
-	if idx < 0 || idx >= 64 {
+	if !e.known || idx < 0 || idx >= 64 {
 		return false
 	}
 	return e.readOnlyParamMask&(1<<idx) != 0
 }
 func (e EscapeSummary) ParamAliasesReturn(idx int) bool {
-	if idx < 0 || idx >= 64 {
+	if idx < 0 {
 		return false
+	}
+	if !e.known || idx >= 64 {
+		return true
 	}
 	if e.retAliasParamMask&(1<<idx) != 0 {
 		return true
@@ -86,13 +102,14 @@ func (e EscapeSummary) ParamAliasesReturn(idx int) bool {
 }
 
 // HasExactReturnSlots reports whether per-return-slot aliasing precision is
-// available for paramIdx. It returns false when paramIdx is out of the
-// 64-parameter bitmask range, or when coarse RetAliasParamMask marks paramIdx
-// as aliasing a return value without any corresponding per-slot bit in
-// RetSlotParamMasks (in which case ParamAliasesReturnSlot conservatively
-// returns true for every non-negative retSlot).
+// available for paramIdx. It returns false when the summary is missing
+// (!e.known), when paramIdx is outside the 64-parameter bitmask range, or when
+// coarse RetAliasParamMask marks paramIdx as aliasing a return value without
+// any corresponding per-slot bit in RetSlotParamMasks (in which case
+// ParamAliasesReturnSlot conservatively returns true for every non-negative
+// retSlot).
 func (e EscapeSummary) HasExactReturnSlots(paramIdx int) bool {
-	if paramIdx < 0 || paramIdx >= 64 {
+	if !e.known || paramIdx < 0 || paramIdx >= 64 {
 		return false
 	}
 	bit := uint64(1) << paramIdx
@@ -108,13 +125,17 @@ func (e EscapeSummary) HasExactReturnSlots(paramIdx int) bool {
 }
 
 // ParamAliasesReturnSlot reports whether paramIdx may alias return slot
-// retSlot. When coarse RetAliasParamMask marks paramIdx without exact per-slot
-// bits in RetSlotParamMasks (HasExactReturnSlots(paramIdx) == false), it
-// conservatively returns true for every non-negative retSlot so callers never
-// drop escaping pointers from a coarse summary.
+// retSlot. When the summary is missing (!e.known), paramIdx >= 64, or coarse
+// RetAliasParamMask marks paramIdx without exact per-slot bits in
+// RetSlotParamMasks (HasExactReturnSlots(paramIdx) == false), it conservatively
+// returns true for every non-negative retSlot so callers never drop escaping
+// pointers from missing or coarse summaries.
 func (e EscapeSummary) ParamAliasesReturnSlot(paramIdx, retSlot int) bool {
-	if paramIdx < 0 || paramIdx >= 64 || retSlot < 0 {
+	if paramIdx < 0 || retSlot < 0 {
 		return false
+	}
+	if !e.known || paramIdx >= 64 {
+		return true
 	}
 	bit := uint64(1) << paramIdx
 	if !e.HasExactReturnSlots(paramIdx) {
@@ -126,7 +147,7 @@ func (e EscapeSummary) ParamAliasesReturnSlot(paramIdx, retSlot int) bool {
 	return e.retSlotParamMasks[retSlot]&bit != 0
 }
 func (e EscapeSummary) EnvFieldEscapes(idx int) bool {
-	if idx < 0 || idx >= 64 {
+	if !e.known || idx < 0 || idx >= 64 {
 		return true
 	}
 	return e.envFieldNoEscapeMask&(1<<idx) == 0
@@ -336,6 +357,7 @@ func (p *ProgramFacts) ComputeSliceHash(pkg *goir.RawSummary, buildConfigSalt [3
 		}
 	}
 	writeEscape := func(es EscapeSummary) {
+		writeBool(es.known)
 		var buf [36]byte
 		binary.LittleEndian.PutUint64(buf[0:8], es.noEscapeParamMask)
 		binary.LittleEndian.PutUint64(buf[8:16], es.readOnlyParamMask)
