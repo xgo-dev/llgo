@@ -6,6 +6,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/xgo-dev/llgo/internal/optlevel"
 	llssa "github.com/xgo-dev/llgo/ssa"
 	"golang.org/x/tools/go/ssa"
 )
@@ -76,6 +77,103 @@ func freshConstantLoop() [][]byte { var out [][]byte;for i:=0;i<3;i++ {out=appen
 			}
 		})
 	}
+}
+
+func TestFreshNilAppendCopyPrefix(t *testing.T) {
+	const src = `package fresh
+// grow returns the copied portion but exposes the full backing storage through cap.
+func grow(src []byte, extra int) []byte {
+	n := len(src) + extra
+	if n < 2*cap(src) { n = 2*cap(src) }
+	dst := append([]byte(nil), make([]byte, n)...)
+	k := copy(dst, src)
+	return dst[:k]
+}
+type Records [][3]byte
+func records(src Records, n int) Records {
+	dst := append(Records(nil), make(Records, n)...)
+	copy(dst, src)
+	return dst
+}
+func fromString(src string, n int) []byte {
+	dst := append([]byte(nil), make([]byte, n)...)
+	copy(dst, src)
+	return dst
+}
+var exposed []byte
+func published(src []byte, n int) {
+	dst := append([]byte(nil), make([]byte, n)...)
+	exposed = dst
+	copy(dst, src)
+}
+func readBeforeCopy(src []byte, n int) byte {
+	dst := append([]byte(nil), make([]byte, n)...)
+	old := dst[0]
+	copy(dst, src)
+	return old
+}
+func sourceCall(source func() []byte, n int) []byte {
+	dst := append([]byte(nil), make([]byte, n)...)
+	copy(dst, source())
+	return dst
+}
+func copyToSuffix(src []byte, n int) []byte {
+	dst := append([]byte(nil), make([]byte, n)...)
+	copy(dst[1:], src)
+	return dst
+}
+func selfCopy(n int) []byte {
+	dst := append([]byte(nil), make([]byte, n)...)
+	copy(dst, dst)
+	return dst
+}
+func conditional(src []byte, n int, fill bool) []byte {
+	dst := append([]byte(nil), make([]byte, n)...)
+	if fill { copy(dst, src) }
+	return dst
+}
+func pointerFields(src []struct{ P *int }, n int) []struct{ P *int } {
+	dst := append([]struct{ P *int }(nil), make([]struct{ P *int }, n)...)
+	copy(dst, src)
+	return dst
+}
+func zeroSize(src []struct{}, n int) []struct{} {
+	dst := append([]struct{}(nil), make([]struct{}, n)...)
+	copy(dst, src)
+	return dst
+}
+`
+	const forCopy = `runtime.MakeSliceRoundedForCopy"`
+	const ordinary = `runtime.MakeSliceRounded"`
+	const copyCall = `runtime.SliceCopy"`
+	for _, target := range []llssa.Target{{GOOS: "darwin", GOARCH: "arm64", OptLevel: optlevel.Os}, {GOOS: "windows", GOARCH: "386", OptLevel: optlevel.Os}} {
+		t.Run(target.GOOS+"/"+target.GOARCH, func(t *testing.T) {
+			ir := compileInterfaceBoxIR(t, src, ssa.InstantiateGenerics, &target, false)
+			for _, name := range []string{"grow", "records", "fromString"} {
+				body := llvmFunction(t, ir, "fresh."+name)
+				alloc, initialize := strings.Index(body, forCopy), strings.Index(body, copyCall)
+				if alloc < 0 || initialize <= alloc || strings.Contains(body, ordinary) {
+					t.Errorf("%s must allocate for the copy and then initialize its prefix:\n%s", name, body)
+				}
+			}
+			for _, name := range []string{"published", "readBeforeCopy", "sourceCall", "copyToSuffix", "selfCopy", "conditional", "pointerFields"} {
+				body := llvmFunction(t, ir, "fresh."+name)
+				if strings.Contains(body, forCopy) || !strings.Contains(body, ordinary) {
+					t.Errorf("%s must retain a fully initialized allocation:\n%s", name, body)
+				}
+			}
+			if body := llvmFunction(t, ir, "fresh.zeroSize"); strings.Contains(body, forCopy) {
+				t.Errorf("zero-sized elements must retain the ordinary make fallback:\n%s", body)
+			}
+		})
+	}
+	t.Run("unoptimized", func(t *testing.T) {
+		target := llssa.Target{GOOS: "darwin", GOARCH: "arm64", OptLevel: optlevel.O0}
+		ir := compileInterfaceBoxIR(t, src, ssa.GlobalDebug, &target, false)
+		if body := llvmFunction(t, ir, "fresh.grow"); strings.Contains(body, forCopy) || !strings.Contains(body, ordinary) {
+			t.Errorf("unoptimized code must expose an initialized slice before copy:\n%s", body)
+		}
+	})
 }
 
 func TestFreshNilAppendSourceGuards(t *testing.T) {

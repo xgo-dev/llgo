@@ -48,6 +48,12 @@ func AllocU(size uintptr) unsafe.Pointer {
 // AllocAtomicU allocates uninitialized memory that must never contain pointers.
 // It returns a non-nil pointer or panics, sharing AllocU's zero-size sentinel.
 func AllocAtomicU(size uintptr) unsafe.Pointer {
+	return allocAtomicStorage(size)
+}
+
+// The unannotated implementation also serves callers that use BDWGC's
+// actual block size. AllocAtomicU can carry an exact-size LLVM attribute.
+func allocAtomicStorage(size uintptr) unsafe.Pointer {
 	if size == 0 {
 		return unsafe.Pointer(&zerobase)
 	}

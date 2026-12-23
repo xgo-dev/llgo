@@ -38,3 +38,14 @@ func zeroAtomicStorage(p unsafe.Pointer, size uintptr) {
 	}
 	c.Memset(p, 0, size)
 }
+
+// Keep the lazy-zero path for a large allocation whose copied prefix leaves
+// a substantial, but sub-threshold, tail. The C helper independently checks
+// how many complete pages are contained in the range.
+func zeroAtomicSliceTail(p unsafe.Pointer, size, requested uintptr) {
+	if requested >= darwinLazyAtomicZeroMinSize && size >= darwinLazyAtomicZeroMinSize/2 {
+		bdwgc.ZeroAtomicLarge(p, size)
+		return
+	}
+	zeroAtomicStorage(p, size)
+}

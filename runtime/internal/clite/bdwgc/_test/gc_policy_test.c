@@ -150,6 +150,18 @@ static void test_zero_atomic_large(void)
     GC_enable();
 #endif
 
+    /* A slice copy can leave an unaligned prefix initialized and clear only
+     * its remaining capacity. Both neighboring bytes must be preserved. */
+    const size_t bytes = 512u << 10;
+    unsigned char *slice = GC_malloc_atomic(bytes);
+    assert(slice != NULL);
+    memset(slice, 0xA5, bytes);
+    llgo_gc_zero_atomic_large(slice + 37, bytes - 38);
+    for (size_t i = 0; i < 37; ++i)
+        assert(slice[i] == 0xA5);
+    assert_all_zero(slice + 37, bytes - 38);
+    assert(slice[bytes - 1] == 0xA5);
+
     const size_t sizes[] = {1, 4096, 65536, 70000, 131072, 262144, 1114112};
     for (size_t s = 0; s < sizeof(sizes) / sizeof(sizes[0]); ++s) {
         size_t n = sizes[s];

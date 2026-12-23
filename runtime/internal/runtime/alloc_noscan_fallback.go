@@ -10,6 +10,11 @@ func AllocAtomicU(size uintptr) unsafe.Pointer {
 	return AllocU(size)
 }
 
+// These backends expose only the requested capacity.
+func allocAtomicStorage(size uintptr) unsafe.Pointer {
+	return AllocU(size)
+}
+
 // AllocAtomicZ allocates zero-initialized memory that must never contain pointers.
 // Use the backend's zeroing allocator to avoid clearing already-zeroed storage
 // a second time.

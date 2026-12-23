@@ -38,3 +38,7 @@ func zeroAtomicStorage(p unsafe.Pointer, size uintptr) {
 	}
 	c.Memset(p, 0, size)
 }
+
+func zeroAtomicSliceTail(p unsafe.Pointer, size, _ uintptr) {
+	zeroAtomicStorage(p, size)
+}

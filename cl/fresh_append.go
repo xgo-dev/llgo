@@ -100,6 +100,46 @@ func freshNilAppendSource(call *ssa.Call) ssa.Value {
 	return nil
 }
 
+// immediateFreshAppendCopy returns the source of copy(dst, src) immediately
+// following dst = append(nil, make([]T, n)...). The caller has already proved
+// that the append forwards the make's storage. Requiring consecutive operations
+// keeps the fresh destination private until the copy, and proves that src was
+// evaluated before the allocation (apart from the self-copy case).
+func immediateFreshAppendCopy(makeSlice *ssa.MakeSlice) ssa.Value {
+	var fresh ssa.Value = makeSlice
+	var dst *ssa.Call
+	for _, instr := range makeSlice.Block().Instrs[instrIndex(makeSlice)+1:] {
+		switch op := instr.(type) {
+		case *ssa.DebugRef:
+			continue
+		case *ssa.ChangeType:
+			// A named slice may be converted to the unnamed variadic slice
+			// before append. Its backing storage and length are unchanged.
+			if dst != nil || op.X != fresh {
+				return nil
+			}
+			fresh = op
+		case *ssa.Call:
+			if dst == nil {
+				if singleNonDebugReferrer(fresh) != op {
+					return nil
+				}
+				dst = op
+				continue
+			}
+			builtin, ok := op.Call.Value.(*ssa.Builtin)
+			args := op.Call.Args
+			if ok && builtin.Name() == "copy" && len(args) == 2 && args[0] == dst && args[1] != dst {
+				return args[1]
+			}
+			return nil
+		default:
+			return nil
+		}
+	}
+	return nil
+}
+
 // The source used to be copied by append. Forwarding it instead requires its
 // backing array to survive the append result; do not use a temporary stack
 // buffer even when escape analysis sees only the original borrowing append.
