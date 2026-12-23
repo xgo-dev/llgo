@@ -3,6 +3,8 @@
 package coro
 
 import (
+	"fmt"
+
 	"github.com/xgo-dev/llgo/internal/goir"
 	"github.com/xgo-dev/llgo/internal/ipa"
 	"github.com/xgo-dev/llgo/internal/runtime/gc"
@@ -34,10 +36,83 @@ func (m Mode) String() string {
 	}
 }
 
+// ResumeOpt classifies the optimization policy for a package-private
+// pkg.F$resume(tls, frame, retOut) -> int32 state machine (Proposal 03 §3.1).
+type ResumeOpt uint8
+
+const (
+	// ResumeOptHot compiles pkg.F$resume at normal hot optimization level
+	// (neither Cold nor MinSize): required whenever HasLoopSuspend() holds, or
+	// when acyclic post-suspend code contains loops or exceeds SmallBodyThreshold.
+	ResumeOptHot ResumeOpt = iota
+	// ResumeOptColdMinSize marks pkg.F$resume as Cold + MinSize: reserved for
+	// small straight-line acyclic post-suspend continuations or explicit -Oz on
+	// non-loop-suspending functions.
+	ResumeOptColdMinSize
+)
+
+func (r ResumeOpt) String() string {
+	switch r {
+	case ResumeOptHot:
+		return "hot"
+	case ResumeOptColdMinSize:
+		return "cold+minsize"
+	default:
+		return "unknown"
+	}
+}
+
+const (
+	// Uniform int32 status codes returned by every pkg.F$resume(tls, frame, retOut).
+	CoroDone      int32 = 0
+	CoroSuspended int32 = 1
+
+	// Per-G cframe small-frame arena eligibility limits (Proposal 03 §3.4).
+	CFrameMaxSize    int64 = 512
+	CFrameMaxPtrData int64 = 512
+	CFrameMaxAlign   int64 = 16
+
+	// FrameHeaderFlagCFrame is stored in CoroFrameHeader.Flags when the frame is
+	// eligible for Per-G cframe side-stack allocation.
+	FrameHeaderFlagCFrame uint32 = 1 << 0
+
+	// DefaultSmallBodyThreshold is the maximum number of post-suspend non-plumbing
+	// instructions allowed for an acyclic pkg.F$resume to be classified as
+	// Cold + MinSize (Proposal 03 §3.1).
+	DefaultSmallBodyThreshold = 16
+
+	// DefaultMaxInterferenceValues bounds quadratic interference-graph slot
+	// coloring before falling back to O(N) linear slot assignment (Proposal 03 §3.5).
+	DefaultMaxInterferenceValues = 512
+
+	// ResumeSymSuffix is appended to a suspending function symbol to name its
+	// package-private resume function.
+	ResumeSymSuffix = "$resume"
+
+	// Canonical runtime symbols referenced by Stage 5 lowered GoIR.
+	SymRuntimeTLSPtr        = "runtime.tlsPtr"
+	SymRuntimeCoroFreeFrame = "runtime.coroFreeFrame"
+)
+
+// Options configures Stage 5 concurrency lowering.
+type Options struct {
+	Mode                  Mode
+	Cache                 *ssa.Cache
+	OptimizeSize          bool // -Oz: classify acyclic $resume as Cold + MinSize (never loop-suspending)
+	SmallBodyThreshold    int  // Post-suspend instruction ceiling for Cold+MinSize (0 -> DefaultSmallBodyThreshold)
+	MaxInterferenceValues int  // Spill-set cap before linear slot fallback (0 -> DefaultMaxInterferenceValues)
+
+	// Layouts, when non-nil, is populated with origSym -> *FrameLayout for every
+	// lowered stackless function.
+	Layouts map[string]*FrameLayout
+	// RecordLayout, when non-nil, is invoked for every lowered stackless function.
+	RecordLayout func(sym string, layout *FrameLayout)
+}
+
 // SuspendSite describes one potential suspension point inside a stackless function.
 type SuspendSite struct {
 	StateID     int32       // 1-based state index stored in frame header
-	CallValue   ssa.ValueID // Suspending OpCall / OpChan* / OpPreemptCheck
+	CallValue   ssa.ValueID // Suspending OpCall / OpIfaceCall / OpChan* / OpDeferRun / OpPreemptCheck
 	Block       ssa.BlockID
 	inLoop      bool
 	LiveAcross  []ssa.ValueID // SSA values live across this suspend site (post-remat)
@@ -76,6 +151,14 @@ type FrameLayout struct {
 	useCFrame   bool
 	Slots       []FrameSlot
 	Sites       []SuspendSite
+
+	resumeSym          string
+	frameTypeID        goir.TypeID
+	resumeOpt          ResumeOpt
+	postSuspendHasLoop bool
+	postSuspendInsts   int
+	promotedAllocs     []ssa.ValueID
+	linearSlotFallback bool
 }
 
 // NewFrameLayout initializes a FrameLayout anchored to the target's Go word storage
@@ -126,13 +209,57 @@ func (fl *FrameLayout) PtrSlots() []FrameSlot {
 	return fl.Slots[:n]
 }
 
+// ResumeSym returns the package-private symbol name of the lowered resume function.
+func (fl *FrameLayout) ResumeSym() string { return fl.resumeSym }
+
+// FrameTypeID returns the GoIR struct TypeID generated for this frame inside the lowered Package.
+func (fl *FrameLayout) FrameTypeID() goir.TypeID { return fl.frameTypeID }
+
+// ResumeOpt returns the hot vs Cold+MinSize optimization classification for pkg.F$resume.
+func (fl *FrameLayout) ResumeOpt() ResumeOpt { return fl.resumeOpt }
+
+// ResumeCold reports whether pkg.F$resume should be tagged Cold.
+func (fl *FrameLayout) ResumeCold() bool { return fl.resumeOpt == ResumeOptColdMinSize }
+
+// ResumeMinSize reports whether pkg.F$resume should be tagged MinSize.
+func (fl *FrameLayout) ResumeMinSize() bool { return fl.resumeOpt == ResumeOptColdMinSize }
+
+// PostSuspendHasLoop reports whether any natural loop is reachable after a suspend site.
+func (fl *FrameLayout) PostSuspendHasLoop() bool { return fl.postSuspendHasLoop }
+
+// PostSuspendInsts reports the count of post-suspend instructions used for hot/cold policy.
+func (fl *FrameLayout) PostSuspendInsts() int { return fl.postSuspendInsts }
+
+// PromotedAllocs returns original OpAlloc ValueIDs promoted to heap before splitting.
+func (fl *FrameLayout) PromotedAllocs() []ssa.ValueID { return fl.promotedAllocs }
+
+// UsedLinearSlotFallback reports whether spill coloring fell back to linear assignment.
+func (fl *FrameLayout) UsedLinearSlotFallback() bool { return fl.linearSlotFallback }
+
+// LowerInto executes Stage 5 coroutine lowering directly in-place on a mutable
+// working *goir.Package (for the shared Stage 4 -> Stage 5 pipeline in internal/dag).
+// Functions proven non-suspending by facts are skipped with zero cloning.
+func LowerInto(work *goir.Package, facts *ipa.ProgramFacts, opts Options) error {
+	return lowerIntoImpl(work, facts, opts)
+}
+
 // Lower consumes a FROZEN, READ-ONLY Stage 4 Opt goir.Package and returns a
 // newly frozen Stage 5 goir.Package. It NEVER mutates the input Package or its
 // functions in place (deriving a target Package via pkg.Derive() which freezes
 // pkg and retains unmodified functions, cloning only transformed functions into
-// single-owner *goir.FuncBuilders via fn.CloneInto(dst) / CloneVariantInto,
-// committing them with dst.ReplaceFunc / dst.AddFunc, and calling dst.Freeze())
-// so upstream cached packages remain safe for concurrent readers across build targets.
-func Lower(pkg *goir.Package, facts *ipa.ProgramFacts, mode Mode) (*goir.Package, error) {
-	panic("not implemented")
+// single-owner *goir.FuncBuilders, committing them with ReplaceFunc / AddFunc,
+// and calling VerifyAndFreeze()) so upstream cached packages remain safe for
+// concurrent readers across build targets.
+func Lower(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) (*goir.Package, error) {
+	if pkg == nil {
+		return nil, fmt.Errorf("coro: nil input package")
+	}
+	work := pkg.Derive()
+	if err := LowerInto(work, facts, opts); err != nil {
+		return nil, err
+	}
+	if err := work.VerifyAndFreeze(); err != nil {
+		return nil, fmt.Errorf("coro: final verify: %w", err)
+	}
+	return work, nil
 }
