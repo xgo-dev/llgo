@@ -10,6 +10,7 @@ import (
 
 	"github.com/xgo-dev/llgo/diag"
 	"github.com/xgo-dev/llgo/internal/lir"
+	"github.com/xgo-dev/llgo/target"
 )
 
 const maxScalarAggregateBytes = 64
@@ -655,13 +656,14 @@ func lowerFunc(
 	}
 
 	var (
-		plan asmPlan
-		err  error
+		plan      asmPlan
+		err       error
+		lblPrefix = localLabelPrefix(cfg.Target)
 	)
 	if arch == "amd64" {
-		plan, err = buildAMD64InlineAsm(tf, fnIdx, sig, res)
+		plan, err = buildAMD64InlineAsm(tf, fnIdx, sig, res, lblPrefix)
 	} else {
-		plan, err = buildARM64InlineAsm(tf, fnIdx, sig, res)
+		plan, err = buildARM64InlineAsm(tf, fnIdx, sig, res, lblPrefix)
 	}
 	if err != nil {
 		addErr(bag, "PLAN9040", tf.Span, "failed lowering %s (%s): %v", sym, arch, err)
@@ -1283,7 +1285,14 @@ func emitInlineAsmFunc[B, V any](
 	setBlock(b0, lir.BlockRet, retVals, nil)
 }
 
-func collectPCRelLabels(stmts []Stmt, fnIdx int) map[int]string {
+func localLabelPrefix(spec *target.Spec) string {
+	if spec != nil && spec.IsDarwin() {
+		return "L"
+	}
+	return ".L"
+}
+
+func collectPCRelLabels(stmts []Stmt, fnIdx int, lblPrefix string) map[int]string {
 	var labels map[int]string
 	instrPos := make([]int, 0, len(stmts))
 	for si, st := range stmts {
@@ -1298,7 +1307,7 @@ func collectPCRelLabels(stmts []Stmt, fnIdx int) map[int]string {
 					if labels == nil {
 						labels = make(map[int]string)
 					}
-					labels[instrPos[tgt]] = fmt.Sprintf(".L%d_pc_%d", fnIdx, tgt)
+					labels[instrPos[tgt]] = fmt.Sprintf("%s%d_pc_%d", lblPrefix, fnIdx, tgt)
 				}
 			}
 		}

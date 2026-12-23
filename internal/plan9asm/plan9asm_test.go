@@ -653,20 +653,20 @@ TEXT ·shaAesStub(SB), NOSPLIT, $0-16
 	ibsAsm, ibsCons, _ := findInlineAsm(t, ibs)
 	for _, want := range []string{
 		"mov x0, $1", // ABIInternal prologue
-		"cbz x1, .L1_fail",
+		"cbz x1, L1_fail",
 		"mov x5, #0x40100401",
 		"dup v0.16b, w2",
 		"bic x3, x0, #31",
-		"b.eq .L1_loop",
+		"b.eq L1_loop",
 		"cmp x3, x0", // Reversed Plan 9 CMP R0, R3
-		"b.lo .L1_pc_",
+		"b.lo L1_pc_",
 		"ld1 {v1.16b, v2.16b}, [x3], #32",
 		"sub x4, x9, #32",
 		"cmeq v3.16b, v1.16b, v0.16b",
 		"umov x6, v6.d[0]",
 		"lsl x4, x9, #1",
 		"lsr x6, x6, x4",
-		"cbnz x6, .L1_done",
+		"cbnz x6, L1_done",
 		"eor x0, x1, x0",
 		"orr x0, x0, #1",
 		"mov $0, x0", // ABIInternal epilogue
@@ -1048,6 +1048,30 @@ zero:
 	} {
 		if !strings.Contains(sAsm, want) {
 			t.Errorf("ShiftIndex arm64 asm missing %q:\n%s", want, sAsm)
+		}
+	}
+
+	// Verify Darwin Mach-O targets emit `L`-prefixed local labels (not ELF `.L`).
+	darwinCGU, err := Compile(Config{
+		PkgPath: "edge/arm64",
+		Target:  mustTarget(t, "darwin", "arm64"),
+		Sigs: map[string]FuncSig{
+			"ShiftIndex": {
+				Params:  []Slot{{Name: "p", Kind: SlotPtr}, {Name: "n", Kind: SlotI64}},
+				Results: []Slot{{Name: "ret", Kind: SlotI64}},
+			},
+		},
+	}, []SourceFile{{Name: "edge_arm64.s", Data: []byte(armSrc)}})
+	if err != nil {
+		t.Fatalf("Compile edge darwin/arm64 failed: %v", err)
+	}
+	dAsm, _, _ := findInlineAsm(t, darwinCGU.Func("edge/arm64.ShiftIndex"))
+	if strings.Contains(dAsm, ".L0_") {
+		t.Errorf("darwin/arm64 must not emit ELF .L local labels:\n%s", dAsm)
+	}
+	for _, want := range []string{"tbz x4, #0, L0_zero", "b L0_ret", "L0_zero:", "L0_ret:"} {
+		if !strings.Contains(dAsm, want) {
+			t.Errorf("darwin/arm64 asm missing Mach-O local label %q:\n%s", want, dAsm)
 		}
 	}
 }

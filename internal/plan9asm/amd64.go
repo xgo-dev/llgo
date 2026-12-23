@@ -85,16 +85,17 @@ type amd64Builder struct {
 	addrOutSet map[int]bool
 	clobbers   map[string]bool
 	pcLabels   map[int]string
+	lblPrefix  string
 	needExit   bool
 }
 
-func buildAMD64InlineAsm(tf *TextFunc, fnIdx int, sig resolvedSig, res *symResolver) (asmPlan, error) {
+func buildAMD64InlineAsm(tf *TextFunc, fnIdx int, sig resolvedSig, res *symResolver, lblPrefix string) (asmPlan, error) {
 	b := &amd64Builder{
 		tf: tf, fnIdx: fnIdx, sig: sig, res: res,
 		outOperand: make(map[int]int), inParamOp: make(map[int]int),
 		inSymOp: make(map[string]int), inAddrOp: make(map[int]int),
 		addrOutSet: make(map[int]bool), clobbers: make(map[string]bool),
-		pcLabels: collectPCRelLabels(tf.Stmts, fnIdx),
+		pcLabels: collectPCRelLabels(tf.Stmts, fnIdx, lblPrefix), lblPrefix: lblPrefix,
 	}
 
 	// Detect address-taken FP result slots (e.g. `LEAQ ret+32(FP), R8`).
@@ -129,7 +130,7 @@ func buildAMD64InlineAsm(tf *TextFunc, fnIdx int, sig resolvedSig, res *symResol
 	}
 
 	var lines []string
-	exitLabel := fmt.Sprintf(".L%d_ret", fnIdx)
+	exitLabel := fmt.Sprintf("%s%d_ret", lblPrefix, fnIdx)
 	abiInt := []string{"%rax", "%rbx", "%rcx", "%rdi", "%rsi", "%r8", "%r9", "%r10", "%r11"}
 	abiFlt := []string{"%xmm0", "%xmm1", "%xmm2", "%xmm3", "%xmm4", "%xmm5", "%xmm6", "%xmm7"}
 
@@ -232,7 +233,9 @@ func buildAMD64InlineAsm(tf *TextFunc, fnIdx int, sig resolvedSig, res *symResol
 	}, nil
 }
 
-func (b *amd64Builder) localLabel(name string) string { return fmt.Sprintf(".L%d_%s", b.fnIdx, name) }
+func (b *amd64Builder) localLabel(name string) string {
+	return fmt.Sprintf("%s%d_%s", b.lblPrefix, b.fnIdx, name)
+}
 
 func (b *amd64Builder) bindParamInput(p resolvedSlot) int {
 	if idx, ok := b.inParamOp[p.index]; ok {
@@ -392,7 +395,7 @@ func (b *amd64Builder) formatBranchTarget(op Operand, instrSeq int) string {
 		case MemSB:
 			return b.res.resolveRaw(b.tf.FileIdx, op.Sym)
 		case MemPC:
-			return fmt.Sprintf(".L%d_pc_%d", b.fnIdx, instrSeq+int(op.Offset))
+			return fmt.Sprintf("%s%d_pc_%d", b.lblPrefix, b.fnIdx, instrSeq+int(op.Offset))
 		default:
 			return "*" + b.formatOperand(op, 64)
 		}

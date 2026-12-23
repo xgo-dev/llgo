@@ -59,15 +59,17 @@ type arm64Builder struct {
 	addrOutSet map[int]bool
 	clobbers   map[string]bool
 	pcLabels   map[int]string
+	lblPrefix  string
 	needExit   bool
 }
 
-func buildARM64InlineAsm(tf *TextFunc, fnIdx int, sig resolvedSig, res *symResolver) (asmPlan, error) {
+func buildARM64InlineAsm(tf *TextFunc, fnIdx int, sig resolvedSig, res *symResolver, lblPrefix string) (asmPlan, error) {
 	b := &arm64Builder{
 		tf: tf, fnIdx: fnIdx, sig: sig, res: res,
 		outOperand: make(map[int]int), inParamOp: make(map[int]int),
 		inSymOp: make(map[string]int), addrOutSet: make(map[int]bool),
-		clobbers: make(map[string]bool), pcLabels: collectPCRelLabels(tf.Stmts, fnIdx),
+		clobbers: make(map[string]bool), pcLabels: collectPCRelLabels(tf.Stmts, fnIdx, lblPrefix),
+		lblPrefix: lblPrefix,
 	}
 
 	for _, r := range sig.results {
@@ -83,7 +85,7 @@ func buildARM64InlineAsm(tf *TextFunc, fnIdx int, sig resolvedSig, res *symResol
 	}
 
 	var lines []string
-	exitLabel := fmt.Sprintf(".L%d_ret", fnIdx)
+	exitLabel := fmt.Sprintf("%s%d_ret", lblPrefix, fnIdx)
 
 	if sig.abi == ABIInternal && len(sig.params) > 0 {
 		ii, fi := 0, 0
@@ -185,7 +187,9 @@ func buildARM64InlineAsm(tf *TextFunc, fnIdx int, sig resolvedSig, res *symResol
 	}, nil
 }
 
-func (b *arm64Builder) localLabel(name string) string { return fmt.Sprintf(".L%d_%s", b.fnIdx, name) }
+func (b *arm64Builder) localLabel(name string) string {
+	return fmt.Sprintf("%s%d_%s", b.lblPrefix, b.fnIdx, name)
+}
 
 func (b *arm64Builder) bindParamInput(p resolvedSlot) int {
 	if idx, ok := b.inParamOp[p.index]; ok {
@@ -543,7 +547,7 @@ func (b *arm64Builder) formatBranchTarget(op Operand, instrSeq int) string {
 			return b.res.resolveRaw(b.tf.FileIdx, op.Sym)
 		}
 		if op.MemBase == MemPC {
-			return fmt.Sprintf(".L%d_pc_%d", b.fnIdx, instrSeq+int(op.Offset))
+			return fmt.Sprintf("%s%d_pc_%d", b.lblPrefix, b.fnIdx, instrSeq+int(op.Offset))
 		}
 	}
 	return op.Raw
