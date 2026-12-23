@@ -2,9 +2,9 @@ module github.com/xgo-dev/llgo
 
 go 1.27.0
 
+require golang.org/x/tools v0.54.0
+
 require (
-	github.com/goplus/lib v0.7.2
-	go.yaml.in/yaml/v3 v3.0.6
-	golang.org/x/mod v0.43.0
-	golang.org/x/sys v0.48.0
+	golang.org/x/mod v0.44.0 // indirect
+	golang.org/x/sync v0.25.0 // indirect
 )
