@@ -149,6 +149,13 @@ func rxpathCounts2() int32
 // RxPathCounts2 packs {all, tbl207, indicate} call counters.
 func RxPathCounts2() int32 { return rxpathCounts2() }
 
+//go:linkname promCycleForce C.llgo_wifi_prom_cycle_force
+func promCycleForce() int32
+
+// PromCycleForce runs the prom cycle with the g_ic+503 latch cleared,
+// so the wifi_hw_start + ic_set_vif sequence actually re-executes.
+func PromCycleForce() { promCycleForce() }
+
 //go:linkname promCycle C.llgo_wifi_prom_cycle
 func promCycle() int32
 

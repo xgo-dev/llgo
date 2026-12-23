@@ -1282,6 +1282,21 @@ int32_t llgo_wifi_prom_cycle(void) {
     return 0;
 }
 
+/* Forced prom cycle: wifi_set_promis_process latches g_ic+503 and
+ * becomes a no-op once the state matches, so the plain cycle only
+ * ever does work once per boot. Zeroing the latch re-arms the full
+ * wifi_hw_start + ic_set_vif sequence - the only verified rx reviver
+ * - for repeat use inside the connect window. */
+int32_t llgo_wifi_prom_cycle_force(void) {
+    extern uint8_t g_ic[];
+    volatile uint8_t *latch = (volatile uint8_t *)(uintptr_t)((uint32_t)(uintptr_t)g_ic + 503u);
+    *latch = 0u;
+    esp_wifi_set_promiscuous(true);
+    *latch = 0u;
+    esp_wifi_set_promiscuous(false);
+    return 0;
+}
+
 int32_t llgo_wifi_prom_probe(int32_t en) {
     /* pTxRx is a pointer variable: the cb slot lives at its VALUE + 1028
      * (ppRegisterPromisRxCallback loads the value, then stores +1028) */
