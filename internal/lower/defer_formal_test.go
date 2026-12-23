@@ -50,15 +50,26 @@ const (
 )
 
 type deferSite struct {
-	bit    uint
-	action deferAction
+	bit      uint
+	action   deferAction
+	panicVal string // non-empty for deferPanics (optional; defaults to "panic")
 }
 
+// runOpenCodedDefer models Go's open-coded defer execution semantics with
+// orthogonal (activePanic, goexitPending) exit state (matching runtime.gopanic
+// and runtime.recovery):
+//   - A new panic raised by a defer while Goexit is pending becomes activePanic
+//     WITHOUT clearing goexitPending.
+//   - A defer calling recover() succeeds iff activePanic != "": it returns
+//     activePanic and clears activePanic, while PRESERVING goexitPending so
+//     pending Goexit continues unwinding (never returning normally to the caller).
+//   - If activePanic remains unrecovered after all defers finish, it supersedes
+//     Goexit (finalOutcome == outUncaughtPanic, exit code 2).
 func runOpenCodedDefer(
 	sites []deferSite,
 	initialExit deferOutcome,
 	clearBeforeCall bool,
-) (executed []uint, finalOutcome deferOutcome, err error) {
+) (executed []uint, recovered []string, finalOutcome deferOutcome, finalPanic string, err error) {
 	var mask uint64
 	byBit := make(map[uint]deferSite, len(sites))
 	maxBit := uint(0)
@@ -70,12 +81,26 @@ func runOpenCodedDefer(
 		}
 	}
 
-	curOutcome := initialExit
+	goexitPending := initialExit == outGoexit
+	activePanic := ""
+	if initialExit == outUncaughtPanic {
+		activePanic = "initial"
+	}
+	outcome := func() deferOutcome {
+		if activePanic != "" {
+			return outUncaughtPanic
+		}
+		if goexitPending {
+			return outGoexit
+		}
+		return outNormalReturn
+	}
+
 	steps := 0
 	for mask != 0 {
 		steps++
 		if steps > 32 {
-			return executed, curOutcome, fmt.Errorf("defer runner non-termination / re-execution loop (mask=0x%x, executed=%v)", mask, executed)
+			return executed, recovered, outcome(), activePanic, fmt.Errorf("defer runner non-termination / re-execution loop (mask=0x%x, executed=%v)", mask, executed)
 		}
 		for b := int(maxBit) - 1; b >= 0; b-- {
 			bit := uint(b)
@@ -86,28 +111,36 @@ func runOpenCodedDefer(
 				mask &^= 1 << bit
 			}
 			executed = append(executed, bit)
-			switch byBit[bit].action {
+			site := byBit[bit]
+			switch site.action {
 			case deferNormal:
 				if !clearBeforeCall {
 					mask &^= 1 << bit
 				}
 			case deferPanics:
-				if curOutcome != outGoexit {
-					curOutcome = outUncaughtPanic
+				pv := site.panicVal
+				if pv == "" {
+					pv = "panic"
 				}
+				// A defer panicking during Goexit installs a real recoverable
+				// panic while preserving goexitPending.
+				activePanic = pv
 				goto reenter
 			case deferRecovers:
 				if !clearBeforeCall {
 					mask &^= 1 << bit
 				}
-				if curOutcome == outUncaughtPanic {
-					curOutcome = outNormalReturn
+				if activePanic != "" {
+					recovered = append(recovered, activePanic)
+					activePanic = ""
+				} else {
+					recovered = append(recovered, "")
 				}
 			}
 		}
 	reenter:
 	}
-	return executed, curOutcome, nil
+	return executed, recovered, outcome(), activePanic, nil
 }
 
 // verifyLIRShadowFrameBalance walks a REAL `*lir.Func` CFG from EntryBlock along
@@ -326,31 +359,56 @@ func buildDeferCleanupLIR(t *testing.T, mut deferLIRMutant) (*lir.CGU, *lir.Func
 // identity checker (2-arg `(tls, frame)` ABI) on valid and mutated LIR functions.
 func TestFormalGroup8_OpenCodedDeferAndLandingPadBalance(t *testing.T) {
 	t.Run("NormalAndNestedPanicAndRecoverAndGoexit", func(t *testing.T) {
-		got, out, err := runOpenCodedDefer([]deferSite{
-			{0, deferNormal}, {1, deferNormal}, {2, deferNormal},
+		got, rec, out, fp, err := runOpenCodedDefer([]deferSite{
+			{bit: 0, action: deferNormal}, {bit: 1, action: deferNormal}, {bit: 2, action: deferNormal},
 		}, outNormalReturn, true)
-		if err != nil || out != outNormalReturn || !slices.Equal(got, []uint{2, 1, 0}) {
-			t.Fatalf("normal defer got (%v, %v, %v), want ([2 1 0], normal, nil)", got, out, err)
+		if err != nil || out != outNormalReturn || fp != "" || len(rec) != 0 || !slices.Equal(got, []uint{2, 1, 0}) {
+			t.Fatalf("normal defer got (%v, %v, %v, %q, %v), want ([2 1 0], [], normal, \"\", nil)", got, rec, out, fp, err)
 		}
 
-		got, out, err = runOpenCodedDefer([]deferSite{
-			{0, deferNormal}, {1, deferRecovers}, {2, deferPanics},
+		got, rec, out, fp, err = runOpenCodedDefer([]deferSite{
+			{bit: 0, action: deferNormal}, {bit: 1, action: deferRecovers}, {bit: 2, action: deferPanics, panicVal: "inner"},
 		}, outUncaughtPanic, true)
-		if err != nil || out != outNormalReturn || !slices.Equal(got, []uint{2, 1, 0}) {
-			t.Fatalf("nested panic+recover got (%v, %v, %v), want ([2 1 0], normal, nil)", got, out, err)
+		if err != nil || out != outNormalReturn || fp != "" || !slices.Equal(rec, []string{"inner"}) || !slices.Equal(got, []uint{2, 1, 0}) {
+			t.Fatalf("nested panic+recover got (%v, %v, %v, %q, %v), want ([2 1 0], [inner], normal, \"\", nil)", got, rec, out, fp, err)
 		}
 
-		got, out, err = runOpenCodedDefer([]deferSite{
-			{0, deferNormal}, {1, deferRecovers}, {2, deferNormal},
+		got, rec, out, fp, err = runOpenCodedDefer([]deferSite{
+			{bit: 0, action: deferNormal}, {bit: 1, action: deferRecovers}, {bit: 2, action: deferNormal},
 		}, outGoexit, true)
-		if err != nil || out != outGoexit || !slices.Equal(got, []uint{2, 1, 0}) {
-			t.Fatalf("Goexit defer got (%v, %v, %v), want ([2 1 0], Goexit, nil)", got, out, err)
+		if err != nil || out != outGoexit || fp != "" || !slices.Equal(rec, []string{""}) || !slices.Equal(got, []uint{2, 1, 0}) {
+			t.Fatalf("Goexit defer recover got (%v, %v, %v, %q, %v), want ([2 1 0], [\"\"], Goexit, \"\", nil)", got, rec, out, fp, err)
+		}
+	})
+
+	t.Run("GoexitDeferRaisesInnerPanic_RecoveredAndUncaught", func(t *testing.T) {
+		// Case A: during runtime.Goexit(), inner defer panics("inner") and an outer
+		// defer calls recover() -> observes "inner", then continues original Goexit
+		// (NEVER outNormalReturn!).
+		got, rec, out, fp, err := runOpenCodedDefer([]deferSite{
+			{bit: 0, action: deferNormal},
+			{bit: 1, action: deferRecovers},
+			{bit: 2, action: deferPanics, panicVal: "inner"},
+		}, outGoexit, true)
+		if err != nil || out != outGoexit || fp != "" || !slices.Equal(rec, []string{"inner"}) || !slices.Equal(got, []uint{2, 1, 0}) {
+			t.Fatalf("Goexit+innerPanic+outerRecover got (%v, %v, %v, %q, %v), want ([2 1 0], [inner], Goexit, \"\", nil)", got, rec, out, fp, err)
+		}
+
+		// Case B: during runtime.Goexit(), inner defer panics("inner") and NO outer
+		// defer recovers -> uncaught panic "inner" supersedes Goexit (exit code 2).
+		got, rec, out, fp, err = runOpenCodedDefer([]deferSite{
+			{bit: 0, action: deferNormal},
+			{bit: 1, action: deferNormal},
+			{bit: 2, action: deferPanics, panicVal: "inner"},
+		}, outGoexit, true)
+		if err != nil || out != outUncaughtPanic || fp != "inner" || len(rec) != 0 || !slices.Equal(got, []uint{2, 1, 0}) {
+			t.Fatalf("Goexit+innerPanic+noRecover got (%v, %v, %v, %q, %v), want ([2 1 0], [], uncaughtPanic, \"inner\", nil)", got, rec, out, fp, err)
 		}
 	})
 
 	t.Run("Mutant1_ClearBitAfterCallLoopsOnNestedPanic", func(t *testing.T) {
-		if _, _, err := runOpenCodedDefer([]deferSite{
-			{0, deferNormal}, {1, deferPanics},
+		if _, _, _, _, err := runOpenCodedDefer([]deferSite{
+			{bit: 0, action: deferNormal}, {bit: 1, action: deferPanics, panicVal: "loop"},
 		}, outNormalReturn, false); err == nil {
 			t.Fatal("Mutant 1 (clear bit after call) failed to be caught on nested panic")
 		}

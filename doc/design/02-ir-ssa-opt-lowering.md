@@ -257,7 +257,7 @@ func internal @demo.FindAfterRecv$resume(tls: ptr, frame: ptr, ret_out: ptr) -> 
     %v, %ok, m9 = load { i32, i1 }, %ret_slot, m8                  ; 3. sole valid read window for %ret_slot
     ; ... reload site #1 values (arr_ptr, arr_len, cmp, found, defer mask), run bsearch + defer-drain
     ;     (pop each defer before calling; if a defer suspends, save state_defer_k & return 1 without writing *ret_out;
-    ;     clear unwinding ONLY on successful recover() of active exitPanic, never on runtime.Goexit()),
+    ;     clear unwinding ONLY when activePanic == nil && !goexitPending; recovering an inner panic during Goexit continues pending Goexit),
     ;     write *ret_out iff ret_out != nil ONLY after all defers finish, return 0 (link holder unlinks & frees frame; tls.suspFrame == nil) ...
 ```
 
