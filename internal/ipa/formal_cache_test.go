@@ -52,6 +52,15 @@ func buildSolvedFacts(
 	pf := NewFactsFromSummaries(summaries, opts.BuildConfigSalt)
 	pf.caps.PluginHostOpenWorld = opts.PluginHostOpenWorld
 
+	sharedStdSet := make(map[string]bool, len(opts.KeepAllSafeStd))
+	for _, sp := range opts.KeepAllSafeStd {
+		sharedStdSet[sp] = true
+		if pk, ok := pf.packages[sp]; ok {
+			pk.KeepAllSafeStd = true
+			pf.packages[sp] = pk
+		}
+	}
+
 	for sym, susp := range targetMaySuspend {
 		ff := pf.funcs[sym]
 		ff.reachable = true
@@ -82,14 +91,16 @@ func buildSolvedFacts(
 	for changed := true; changed; {
 		changed = false
 		for _, s := range summaries {
+			isSharedStd := sharedStdSet[s.PkgPath]
 			for _, f := range s.Funcs {
 				ff := pf.funcs[f.Sym]
 				origSusp, origSP := ff.maySuspend, ff.maySafepoint
 
-				// Interface calls: under PluginHostOpenWorld, any interface slot may
-				// dispatch to a dynamically loaded suspending plugin implementation!
+				// Interface calls: under PluginHostOpenWorld OR inside a KeepAllSafeStd
+				// shared-stdlib package, any interface slot is treated conservatively so
+				// shared stdlib objects stay independent of entry-specific implementations!
 				for _, sl := range f.IfaceCallSlots {
-					if opts.PluginHostOpenWorld {
+					if opts.PluginHostOpenWorld || isSharedStd {
 						ff.maySuspend = true
 						ff.maySafepoint = true
 					} else {
@@ -483,5 +494,102 @@ func TestFormalGroup2CrossPkgEscapeReadOnlyAndRetSlotSpec(t *testing.T) {
 	}
 	if pfRO.SliceHash("unrelated") != pfSlot1.SliceHash("unrelated") {
 		t.Fatal("changing dep RetSlotParamMasks unnecessarily invalidated unrelated package SliceHash")
+	}
+}
+
+// TestFormalGroup2SharedStdlibDoubleEntryReuseSpec verifies NewGen's unified
+// shared-stdlib de-specialization contract (`KeepAllSafeStd`):
+//   - Two entries with DIFFERENT concrete interface implementations and reflect
+//     usage (`entryA`: monomorphic non-suspending `impl.A.Read`, UsesReflect=false;
+//     `entryB`: bimorphic `{impl.A.Read, suspending impl.B.Read}`, UsesReflect=true)
+//     both import shared stdlib `std/io` (`KeepAllSafeStd: ["std/io"]`).
+//   - `std/io` MUST produce the EXACT same `SliceHash` across both entries (so
+//     its L3 `.o` is reused with 0 recompiles) AND expose identical conservative
+//     facts via `IfaceSlotForPkg` / `FactoryMethodForPkg` / `NeedsAllMethodTablesForPkg`.
+//   - Meanwhile, user packages `entryA` and `entryB` STILL receive their own
+//     entry-specific closed-world devirtualization and method-table pruning!
+func TestFormalGroup2SharedStdlibDoubleEntryReuseSpec(t *testing.T) {
+	salt := sha256.Sum256([]byte("shared-stdlib-v1"))
+	const slot = "io.Reader.Read"
+
+	stdIO := &goir.RawSummary{
+		PkgPath: "std/io",
+		Reach:   &goir.ReachSummary{InitPure: true},
+		Funcs:   []goir.FuncSummary{{Sym: "std/io.Copy", IfaceCallSlots: []string{slot}}},
+	}
+	entryA := &goir.RawSummary{
+		PkgPath: "entryA",
+		Reach:   &goir.ReachSummary{InitPure: true},
+		Funcs:   []goir.FuncSummary{{Sym: "entryA.Main", DirectCalls: []string{"std/io.Copy"}, IfaceCallSlots: []string{slot}}},
+	}
+	entryB := &goir.RawSummary{
+		PkgPath: "entryB",
+		Reach:   &goir.ReachSummary{InitPure: true, ReachUses: goir.ReachUses{UsesReflect: true}},
+		Funcs:   []goir.FuncSummary{{Sym: "entryB.Main", DirectCalls: []string{"std/io.Copy"}, IfaceCallSlots: []string{slot}}},
+	}
+	implA := &goir.RawSummary{
+		PkgPath: "implA",
+		Reach:   &goir.ReachSummary{InitPure: true},
+		Funcs:   []goir.FuncSummary{{Sym: "impl.A.Read", LocalSuspend: false, LocalSafepoint: false}},
+	}
+	implB := &goir.RawSummary{
+		PkgPath: "implB",
+		Reach:   &goir.ReachSummary{InitPure: true},
+		Funcs:   []goir.FuncSummary{{Sym: "impl.B.Read", LocalSuspend: true, LocalSafepoint: true}},
+	}
+
+	pfA := buildSolvedFacts(
+		[]*goir.RawSummary{entryA, stdIO, implA},
+		PlanOptions{EntryID: "entryA", KeepAllSafeStd: []string{"std/io"}, BuildConfigSalt: salt},
+		map[string][]string{slot: {"impl.A.Read"}},
+		map[string]bool{"impl.A.Read": false},
+		map[string]bool{"impl.A.Read": false},
+		ipaMutantNone,
+	)
+	pfB := buildSolvedFacts(
+		[]*goir.RawSummary{entryB, stdIO, implA, implB},
+		PlanOptions{EntryID: "entryB", KeepAllSafeStd: []string{"std/io"}, BuildConfigSalt: salt},
+		map[string][]string{slot: {"impl.A.Read", "impl.B.Read"}},
+		map[string]bool{"impl.A.Read": false, "impl.B.Read": true},
+		map[string]bool{"impl.A.Read": false, "impl.B.Read": true},
+		ipaMutantNone,
+	)
+
+	// 1. Shared stdlib `std/io` gets the EXACT same SliceHash across entryA & entryB!
+	if pfA.SliceHash("std/io") != pfB.SliceHash("std/io") {
+		t.Fatalf("shared stdlib std/io SliceHash diverged across entries:\n  entryA=%x\n  entryB=%x",
+			pfA.SliceHash("std/io"), pfB.SliceHash("std/io"))
+	}
+	// 2. Shared stdlib queries return conservative, entry-independent facts in BOTH entries.
+	for name, pf := range map[string]*ProgramFacts{"entryA": pfA, "entryB": pfB} {
+		if !pf.IsSharedStdPkg("std/io") {
+			t.Fatalf("%s: expected std/io IsSharedStdPkg=true", name)
+		}
+		if _, hasMono := pf.IfaceSlotForPkg("std/io", slot).MonomorphicTarget(); hasMono {
+			t.Fatalf("%s: shared std/io must not expose entry-specific MonomorphicTarget", name)
+		}
+		if _, hasBi := pf.IfaceSlotForPkg("std/io", slot).BimorphicTargets(); hasBi {
+			t.Fatalf("%s: shared std/io must not expose entry-specific BimorphicTargets", name)
+		}
+		if !pf.NeedsAllMethodTablesForPkg("std/io") {
+			t.Fatalf("%s: shared std/io must conservatively retain all method tables", name)
+		}
+		ff := pf.Func("std/io.Copy")
+		if !ff.MaySuspend() || !ff.MaySafepoint() {
+			t.Fatalf("%s: shared std/io.Copy must stay conservatively MaySuspend=true, MaySafepoint=true", name)
+		}
+	}
+	// 3. User entries STILL retain their own entry-specific closed-world optimizations!
+	if mono, ok := pfA.IfaceSlotForPkg("entryA", slot).MonomorphicTarget(); !ok || mono != "impl.A.Read" {
+		t.Fatalf("entryA user package lost closed-world monomorphic devirt: (%q, %v)", mono, ok)
+	}
+	if pfA.NeedsAllMethodTablesForPkg("entryA") {
+		t.Fatal("entryA user package should prune method tables when UsesReflect=false")
+	}
+	if _, ok := pfB.IfaceSlotForPkg("entryB", slot).BimorphicTargets(); !ok {
+		t.Fatal("entryB user package expected bimorphic targets for io.Reader.Read")
+	}
+	if !pfB.NeedsAllMethodTablesForPkg("entryB") {
+		t.Fatal("entryB user package expected NeedsAllMethodTables=true when UsesReflect=true")
 	}
 }

@@ -453,7 +453,7 @@ func TestFormalModelGroup2_IPACacheReuseAndPruning(t *testing.T) {
 		rA := runProductionKeyBuild(sA, cache, dagMutantNone)
 		assertMatchesClean(t, sA, rA)
 
-		// Consecutive warm build changing ONLY `-ldflags -X dep.Version=B`:
+		// Consecutive warm build A -> B changing ONLY `-ldflags -X dep.Version=B`:
 		//   1. L2 RawSummary & IPA PlanKey HIT (0 frontend / Stage 2 / IPA re-runs!);
 		//   2. Unrelated packages (`app/a_test`, `helper`, `<startup>`) HIT L3 (0 recompiles!);
 		//   3. ONLY `dep` misses L3 (via StringOverridesConfig), emits Version=B, and relinks;
@@ -468,10 +468,117 @@ func TestFormalModelGroup2_IPACacheReuseAndPruning(t *testing.T) {
 			t.Fatal("`-ldflags -X` change must NOT invalidate shared L2 / PlanKey")
 		}
 		if !slices.Equal(rB.recompiledPkgs, []string{"dep"}) {
-			t.Fatalf("expected ONLY overridden package `dep` recompiled on `-X` change, got %v", rB.recompiledPkgs)
+			t.Fatalf("expected ONLY overridden package `dep` recompiled on `-X` A->B, got %v", rB.recompiledPkgs)
 		}
 		if !rB.relinked || rA.binary == rB.binary {
 			t.Fatalf("expected relink with distinct Version=A vs Version=B binaries (relinked=%v)", rB.relinked)
+		}
+
+		// Consecutive warm build B -> A returning to `-ldflags -X dep.Version=A`:
+		//   ALL layers (PlanKey, L3 dep(A), L4 LinkKey) MUST HIT with 0 recompiles & 0 relinks,
+		//   producing exact Version=A output matching clean rebuild!
+		rA2 := runProductionKeyBuild(sA, cache, dagMutantNone)
+		assertMatchesClean(t, sA, rA2)
+		if !rA2.planHit || len(rA2.recompiledPkgs) != 0 || rA2.relinked {
+			t.Fatalf("expected full cache hit on A->B->A return (planHit=%v, recompiled=%v, relinked=%v)",
+				rA2.planHit, rA2.recompiledPkgs, rA2.relinked)
+		}
+		if rA2.binary != rA.binary {
+			t.Fatalf("A->B->A returned different binary from initial A build")
+		}
+	})
+
+	t.Run("SharedStdlibDoubleEntryReuseMatchesCleanRebuild", func(t *testing.T) {
+		// Two entries with different concrete interface implementations and reflect
+		// usage (`entryA`: mono implA, reflect=false; `entryB`: bi {implA, implB},
+		// reflect=true) share stdlib `std/io` (`KeepAllSafeStd: ["std/io"]`) in one
+		// warm object cache, keyed strictly by UNMODIFIED production
+		// `pf.SliceHash(pkgPath)` + `dag.ObjectKey`!
+		type sharedEntry struct {
+			entryPkg    string
+			usesReflect bool
+			ifaceTarget string // entry's closed-world devirt target for io.Reader.Read
+		}
+
+		buildEntry := func(e sharedEntry, objCache map[[32]byte][]byte, leakEntryDevirtIntoSharedStd bool) (recompiled []string, binary string) {
+			salt := sha256.Sum256([]byte("shared-std-dag-v1"))
+			be := modelBackend{id: "llvm-cgo"}
+			stdIO := &goir.RawSummary{
+				PkgPath: "std/io",
+				Reach:   &goir.ReachSummary{InitPure: true},
+				Funcs:   []goir.FuncSummary{{Sym: "std/io.Copy", IfaceCallSlots: []string{"io.Reader.Read"}}},
+			}
+			var rtUses goir.ReachUses
+			rtUses.UsesReflect = e.usesReflect
+			app := &goir.RawSummary{
+				PkgPath: e.entryPkg,
+				Reach:   &goir.ReachSummary{InitPure: true, ReachUses: rtUses},
+				Funcs:   []goir.FuncSummary{{Sym: e.entryPkg + ".Main", DirectCalls: []string{"std/io.Copy"}, IfaceCallSlots: []string{"io.Reader.Read"}}},
+			}
+			sums := []*goir.RawSummary{app, stdIO}
+			// UNMODIFIED production ProgramFacts & SliceHash!
+			pf := ipa.NewFactsFromSummariesWithOptions(sums, ipa.PlanOptions{
+				EntryID:         e.entryPkg,
+				KeepAllSafeStd:  []string{"std/io"},
+				BuildConfigSalt: salt,
+			})
+			var linked []string
+			for _, s := range sums {
+				cguHash := sha256.Sum256([]byte("cgu:" + s.PkgPath))
+				objKey := dag.ObjectKey(be, cguHash, pf.SliceHash(s.PkgPath), sha256.Sum256([]byte("cfg")))
+				var obj []byte
+				if objCache != nil {
+					obj = objCache[objKey]
+				}
+				if obj == nil {
+					recompiled = append(recompiled, s.PkgPath)
+					allMT := pf.NeedsAllMethodTablesForPkg(s.PkgPath)
+					if pf.IsSharedStdPkg(s.PkgPath) && !leakEntryDevirtIntoSharedStd {
+						// Sound shared stdlib codegen: consumes ONLY entry-independent
+						// conservative facts (`IfaceSlotForPkg` empty, `allMT=true`, `susp=true`).
+						ff := pf.Func("std/io.Copy")
+						obj = []byte(fmt.Sprintf("obj(std/io,allMT=%v,dispatch=indirect,susp=%v)", allMT, ff.MaySuspend()))
+					} else if pf.IsSharedStdPkg(s.PkgPath) && leakEntryDevirtIntoSharedStd {
+						// BUG mutant: leaks entry-specific devirt into shared stdlib .o!
+						obj = []byte(fmt.Sprintf("obj(std/io,allMT=%v,devirt=%s)", allMT, e.ifaceTarget))
+					} else {
+						obj = []byte(fmt.Sprintf("obj(%s,allMT=%v,devirt=%s)", s.PkgPath, allMT, e.ifaceTarget))
+					}
+					if objCache != nil {
+						objCache[objKey] = obj
+					}
+				}
+				linked = append(linked, string(obj))
+			}
+			return recompiled, fmt.Sprintf("BIN{%v}", linked)
+		}
+
+		eA := sharedEntry{entryPkg: "entryA", usesReflect: false, ifaceTarget: "mono:impl.A.Read"}
+		eB := sharedEntry{entryPkg: "entryB", usesReflect: true, ifaceTarget: "bi:impl.A.Read,impl.B.Read"}
+
+		cache := make(map[[32]byte][]byte)
+		_, binA := buildEntry(eA, cache, false)
+		_, cleanA := buildEntry(eA, nil, false)
+		if binA != cleanA {
+			t.Fatalf("entryA cached != clean:\n  cached=%s\n  clean=%s", binA, cleanA)
+		}
+
+		recompB, binB := buildEntry(eB, cache, false)
+		_, cleanB := buildEntry(eB, nil, false)
+		if binB != cleanB {
+			t.Fatalf("entryB cached != clean:\n  cached=%s\n  clean=%s", binB, cleanB)
+		}
+		if slices.Contains(recompB, "std/io") {
+			t.Fatalf("entryB unnecessarily recompiled shared std/io via production SliceHash (recompiled=%v)", recompB)
+		}
+
+		// Negative mutant: leaking entryA's devirt into cached std/io makes entryB diverge from clean rebuild!
+		badCache := make(map[[32]byte][]byte)
+		_, _ = buildEntry(eA, badCache, true)
+		_, badBinB := buildEntry(eB, badCache, true)
+		_, cleanBadB := buildEntry(eB, nil, true)
+		if badBinB == cleanBadB {
+			t.Fatal("mutant leaking entry-specific devirt into shared stdlib unexpectedly matched clean rebuild")
 		}
 	})
 

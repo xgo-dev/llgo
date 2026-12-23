@@ -161,6 +161,46 @@ func (p *ProgramFacts) IfaceSlot(slotKey string) IfaceSlotFacts { return p.iface
 func (p *ProgramFacts) HasCCallback() bool                      { return p.hasCCallback }
 func (p *ProgramFacts) SliceHash(pkgPath string) [32]byte       { return p.pkgSliceHash[pkgPath] }
 
+// IsSharedStdPkg reports whether pkgPath is compiled under the shared-stdlib
+// cache policy (KeepAllSafeStd). Shared stdlib packages intentionally opt out of
+// entry-specific closed-world devirtualization, factory devirtualization,
+// exported-interface escape specialization, and method-table pruning so one L3
+// object artifact can be safely reused across entries with different concrete
+// interface implementations.
+func (p *ProgramFacts) IsSharedStdPkg(pkgPath string) bool {
+	return p != nil && p.packages[pkgPath].KeepAllSafeStd
+}
+
+// IfaceSlotForPkg returns the interface slot facts permitted when compiling
+// pkgPath. For shared stdlib packages (IsSharedStdPkg), returns an empty
+// IfaceSlotFacts so Stage 4-6 codegen and ComputeSliceHash consume the exact
+// same conservative assumptions across entries.
+func (p *ProgramFacts) IfaceSlotForPkg(pkgPath, slotKey string) IfaceSlotFacts {
+	if p == nil || p.IsSharedStdPkg(pkgPath) {
+		return IfaceSlotFacts{}
+	}
+	return p.ifaceSlots[slotKey]
+}
+
+// FactoryMethodForPkg returns the factory-devirtualized target permitted when
+// compiling pkgPath (always false for shared stdlib packages).
+func (p *ProgramFacts) FactoryMethodForPkg(pkgPath, callSym, slotKey string) (string, bool) {
+	if p == nil || p.IsSharedStdPkg(pkgPath) {
+		return "", false
+	}
+	return p.FactoryMethod(callSym, slotKey)
+}
+
+// NeedsAllMethodTablesForPkg reports whether pkgPath must retain full method
+// tables. Shared stdlib packages conservatively return true so one cached `.o`
+// works for both reflect-using and reflect-free entries.
+func (p *ProgramFacts) NeedsAllMethodTablesForPkg(pkgPath string) bool {
+	if p == nil || p.IsSharedStdPkg(pkgPath) {
+		return true
+	}
+	return p.caps.NeedsAllMethodTables()
+}
+
 // InlineCandidate returns a cloned FuncSummary for sym if and only if Stage 3
 // IPA recorded sym as an inline candidate in the exact candidate table hashed
 // by ComputeSliceHash. Cross-package inlining MUST consult InlineCandidate so
@@ -279,8 +319,9 @@ func (p *ProgramFacts) ComputeSliceHash(pkg *goir.RawSummary, buildConfigSalt [3
 	for _, sym := range facts.InitCalls {
 		writeStr(sym)
 	}
-	writeBool(p.caps.NeedsAllMethodTables())
+	writeBool(p.NeedsAllMethodTablesForPkg(pkg.PkgPath))
 
+	sharedStd := facts.KeepAllSafeStd
 	ownSyms := make([]string, 0, len(pkg.Funcs))
 	calleeSet := make(map[string]struct{})
 	slotSet := make(map[string]struct{})
@@ -298,7 +339,10 @@ func (p *ProgramFacts) ComputeSliceHash(pkg *goir.RawSummary, buildConfigSalt [3
 		}
 	}
 	addSlot := func(sl string) {
-		if sl == "" {
+		if sl == "" || sharedStd {
+			// Shared stdlib packages intentionally do not consume entry-specific
+			// IfaceSlotFacts or FactoryMethod edges (see IfaceSlotForPkg /
+			// FactoryMethodForPkg), so slotSet remains empty for them.
 			return
 		}
 		if _, exists := slotSet[sl]; !exists {
@@ -327,7 +371,11 @@ func (p *ProgramFacts) ComputeSliceHash(pkg *goir.RawSummary, buildConfigSalt [3
 	//   O(sum_{c in C} min(deg(c), |S|) + sum_{s in S} min(deg(s), |C|))
 	// avoiding both the |C| x |S| Cartesian product on sparse graphs AND full global
 	// fan-in scans when a single popular slot has many unrelated factories.
-	byCall, bySlot := p.ensureFactoryIndex()
+	var byCall map[string][]factorySlotEdge
+	var bySlot map[string][]factoryCallEdge
+	if !sharedStd {
+		byCall, bySlot = p.ensureFactoryIndex()
+	}
 	for len(calleeQueue) > 0 || len(slotQueue) > 0 {
 		for len(calleeQueue) > 0 {
 			c := calleeQueue[0]
@@ -462,8 +510,20 @@ func (p *ProgramFacts) ComputeSliceHash(pkg *goir.RawSummary, buildConfigSalt [3
 // ProgramFacts snapshot suitable for wiring Stage 3 -> Stage 4 contracts prior
 // to full RTA/escape fixed-point implementation in Analyze.
 func NewFactsFromSummaries(summaries []*goir.RawSummary, buildConfigSalt [32]byte) *ProgramFacts {
+	return NewFactsFromSummariesWithOptions(summaries, PlanOptions{BuildConfigSalt: buildConfigSalt})
+}
+
+// NewFactsFromSummariesWithOptions behaves like NewFactsFromSummaries while
+// honoring PlanOptions.KeepAllSafeStd and PlanOptions.PluginHostOpenWorld so
+// shared stdlib packages compute entry-independent conservative SliceHashes.
+func NewFactsFromSummariesWithOptions(summaries []*goir.RawSummary, opts PlanOptions) *ProgramFacts {
+	sharedStd := make(map[string]bool, len(opts.KeepAllSafeStd))
+	for _, sp := range opts.KeepAllSafeStd {
+		sharedStd[sp] = true
+	}
 	pf := &ProgramFacts{
 		packages:        make(map[string]PkgFacts, len(summaries)),
+		caps:            ProgramCaps{PluginHostOpenWorld: opts.PluginHostOpenWorld},
 		funcs:           make(map[string]FuncFacts),
 		ifaceSlots:      make(map[string]IfaceSlotFacts),
 		inlineSummaries: make(map[string]goir.FuncSummary),
@@ -473,9 +533,10 @@ func NewFactsFromSummaries(summaries []*goir.RawSummary, buildConfigSalt [32]byt
 		if s == nil {
 			continue
 		}
+		isShared := sharedStd[s.PkgPath]
 		// Until the reachability pass proves pruning safe, retain every package
 		// and initializer. Missing local metadata enables every runtime service.
-		pkg := PkgFacts{Reachable: true, ReachableInit: true}
+		pkg := PkgFacts{Reachable: true, ReachableInit: true, KeepAllSafeStd: isShared}
 		if r := s.Reach; r != nil {
 			pkg.InitPure = r.InitPure
 			pf.caps.include(r.ReachUses)
@@ -483,7 +544,12 @@ func NewFactsFromSummaries(summaries []*goir.RawSummary, buildConfigSalt [32]byt
 				pf.caps.include(stmt.ReachUses)
 			}
 		} else {
-			pf.caps = ProgramCaps{UsesReflect: true, UsesDynamicIfaceAssert: true, RuntimeInitFlags: goir.AllRuntimeInit}
+			pf.caps = ProgramCaps{
+				UsesReflect:            true,
+				UsesDynamicIfaceAssert: true,
+				PluginHostOpenWorld:    opts.PluginHostOpenWorld,
+				RuntimeInitFlags:       goir.AllRuntimeInit,
+			}
 		}
 		pf.packages[s.PkgPath] = pkg
 		if s.HasCCallback {
@@ -492,11 +558,14 @@ func NewFactsFromSummaries(summaries []*goir.RawSummary, buildConfigSalt [32]byt
 		for i := range s.Funcs {
 			fs := s.Funcs[i]
 			pf.caps.include(fs.ReachUses)
+			openIface := (opts.PluginHostOpenWorld || isShared) && len(fs.IfaceCallSlots) > 0
+			maySusp := fs.LocalSuspend || fs.HasIndirectCall || openIface
+			maySP := fs.LocalSafepoint || fs.HasIndirectCall || openIface
 			pf.funcs[fs.Sym] = FuncFacts{
 				reachable:         true,
-				maySuspend:        fs.LocalSuspend || fs.HasIndirectCall,
-				maySafepoint:      fs.LocalSafepoint || fs.HasIndirectCall,
-				noNormalSafepoint: fs.IsLocallyPureLeaf(),
+				maySuspend:        maySusp,
+				maySafepoint:      maySP,
+				noNormalSafepoint: !maySP && fs.IsLocallyPureLeaf(),
 				escape:            escapeSummaryFromLocal(fs.Escape),
 			}
 			if fs.InlineCandidate {
@@ -504,6 +573,7 @@ func NewFactsFromSummaries(summaries []*goir.RawSummary, buildConfigSalt [32]byt
 				cp.DataRefs = slices.Clone(fs.DataRefs)
 				cp.DirectCalls = slices.Clone(fs.DirectCalls)
 				cp.IfaceCallSlots = slices.Clone(fs.IfaceCallSlots)
+				cp.Escape.RetSlotParamMasks = slices.Clone(fs.Escape.RetSlotParamMasks)
 				pf.inlineSummaries[fs.Sym] = cp
 			}
 		}
@@ -520,7 +590,7 @@ func NewFactsFromSummaries(summaries []*goir.RawSummary, buildConfigSalt [32]byt
 		if s == nil {
 			continue
 		}
-		pf.pkgSliceHash[s.PkgPath] = pf.ComputeSliceHash(s, buildConfigSalt)
+		pf.pkgSliceHash[s.PkgPath] = pf.ComputeSliceHash(s, opts.BuildConfigSalt)
 	}
 	return pf
 }

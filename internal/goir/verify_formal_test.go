@@ -10,7 +10,9 @@ package goir_test
 import (
 	"fmt"
 	gotypes "go/types"
+	"reflect"
 	"testing"
+	"unsafe"
 
 	"github.com/xgo-dev/llgo/directive"
 	"github.com/xgo-dev/llgo/internal/goir"
@@ -465,4 +467,110 @@ func TestFormalTypeLayoutAndAllocNoScanOracle(t *testing.T) {
 			}
 		})
 	}
+
+	// Host-Go live runtime ABI & reflect consistency baseline:
+	// Cross-checks goir.Type directly against live Go `unsafe.Sizeof`, `unsafe.Alignof`,
+	// and `unsafe.Offsetof` (zero hardcoded expectations) AND exercises the observable
+	// `func -> any -> func` + `reflect.Value.Call` baseline (matching llgo2's E2E test).
+	t.Run("HostGoUnsafeAndReflectConsistency", func(t *testing.T) {
+		ws := int64(unsafe.Sizeof(uintptr(0)))
+		p := goir.NewPackage("formal.hostgo", ws, ws)
+
+		type hostFnByte struct {
+			F func(int32) int32
+			B byte
+		}
+		type hostTrailZero struct {
+			I int32
+			Z struct{}
+		}
+		type hostMixed struct {
+			A int64
+			P *int32
+			B byte
+		}
+
+		tByte := p.AddBasicType(goir.TypeUint8)
+		tI32 := p.AddBasicType(goir.TypeInt32)
+		tI64 := p.AddBasicType(goir.TypeInt64)
+		tStr := p.AddBasicType(goir.TypeString)
+		tUnsafe := p.AddBasicType(goir.TypeUnsafePtr)
+		tPtrI32 := p.AddPointerType(tI32)
+		tSliceI32 := p.AddSliceType(tI32)
+		tMapI32 := p.AddMapType(tI32, tI32)
+		tAny := p.AddInterfaceType("any", nil)
+		tEmpty := p.AddStructType("Empty", nil)
+		tGoFn := p.AddFuncType([]goir.TypeID{tI32}, []goir.TypeID{tI32}, directive.CallConvGo, false)
+		tFnByte := p.AddStructType("hostFnByte", []goir.FieldDesc{
+			{Name: "F", TypeID: tGoFn},
+			{Name: "B", TypeID: tByte},
+		})
+		tFnByteArr := p.AddArrayType(tFnByte, 3)
+		tTrailZero := p.AddStructType("hostTrailZero", []goir.FieldDesc{
+			{Name: "I", TypeID: tI32},
+			{Name: "Z", TypeID: tEmpty},
+		})
+		tMixed := p.AddStructType("hostMixed", []goir.FieldDesc{
+			{Name: "A", TypeID: tI64},
+			{Name: "P", TypeID: tPtrI32},
+			{Name: "B", TypeID: tByte},
+		})
+
+		checkSizeAlign := func(name string, got goir.Type, wantSize, wantAlign uintptr) {
+			t.Helper()
+			if got.Size() != int64(wantSize) || got.Align() != int64(wantAlign) {
+				t.Fatalf("%s: goir=(size=%d,align=%d), host Go unsafe=(size=%d,align=%d)",
+					name, got.Size(), got.Align(), wantSize, wantAlign)
+			}
+		}
+
+		var (
+			vStr    string
+			vUnsafe unsafe.Pointer
+			vSlice  []int32
+			vMap    map[int32]int32
+			vAny    any
+			vFn     func(int32) int32
+			vFnByte hostFnByte
+			vFnArr  [3]hostFnByte
+			vTZ     hostTrailZero
+			vMixed  hostMixed
+		)
+		checkSizeAlign("string", p.Type(tStr), unsafe.Sizeof(vStr), unsafe.Alignof(vStr))
+		checkSizeAlign("unsafe.Pointer", p.Type(tUnsafe), unsafe.Sizeof(vUnsafe), unsafe.Alignof(vUnsafe))
+		checkSizeAlign("[]int32", p.Type(tSliceI32), unsafe.Sizeof(vSlice), unsafe.Alignof(vSlice))
+		checkSizeAlign("map[int32]int32", p.Type(tMapI32), unsafe.Sizeof(vMap), unsafe.Alignof(vMap))
+		checkSizeAlign("any", p.Type(tAny), unsafe.Sizeof(vAny), unsafe.Alignof(vAny))
+		checkSizeAlign("func(int32) int32", p.Type(tGoFn), unsafe.Sizeof(vFn), unsafe.Alignof(vFn))
+		checkSizeAlign("struct{F func; B byte}", p.Type(tFnByte), unsafe.Sizeof(vFnByte), unsafe.Alignof(vFnByte))
+		checkSizeAlign("[3]struct{F func; B byte}", p.Type(tFnByteArr), unsafe.Sizeof(vFnArr), unsafe.Alignof(vFnArr))
+		checkSizeAlign("struct{I int32; Z struct{}}", p.Type(tTrailZero), unsafe.Sizeof(vTZ), unsafe.Alignof(vTZ))
+		checkSizeAlign("struct{A int64; P *int32; B byte}", p.Type(tMixed), unsafe.Sizeof(vMixed), unsafe.Alignof(vMixed))
+
+		if got, want := p.Type(tFnByte).Field(1).Offset, int64(unsafe.Offsetof(vFnByte.B)); got != want {
+			t.Fatalf("struct{F func; B byte}.B offset: goir=%d, host Go unsafe=%d", got, want)
+		}
+		if got, want := p.Type(tTrailZero).Field(1).Offset, int64(unsafe.Offsetof(vTZ.Z)); got != want {
+			t.Fatalf("struct{I int32; Z struct{}}.Z offset: goir=%d, host Go unsafe=%d", got, want)
+		}
+		if got, want := p.Type(tMixed).Field(1).Offset, int64(unsafe.Offsetof(vMixed.P)); got != want {
+			t.Fatalf("struct{A int64; P *int32; B byte}.P offset: goir=%d, host Go unsafe=%d", got, want)
+		}
+		if got, want := p.Type(tMixed).Field(2).Offset, int64(unsafe.Offsetof(vMixed.B)); got != want {
+			t.Fatalf("struct{A int64; P *int32; B byte}.B offset: goir=%d, host Go unsafe=%d", got, want)
+		}
+
+		// Executable func -> any -> func + reflect.Value.Call baseline (captures & non-captures).
+		bias := int32(10)
+		fn := func(x int32) int32 { return x + bias }
+		var boxed any = fn
+		unboxed, ok := boxed.(func(int32) int32)
+		if !ok || unboxed(32) != 42 {
+			t.Fatalf("func -> any -> func round-trip failed: ok=%v", ok)
+		}
+		res := reflect.ValueOf(boxed).Call([]reflect.Value{reflect.ValueOf(int32(32))})
+		if len(res) != 1 || res[0].Int() != 42 {
+			t.Fatalf("reflect.Value.Call on boxed closure got %v, want [42]", res)
+		}
+	})
 }
