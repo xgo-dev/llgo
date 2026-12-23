@@ -1,0 +1,527 @@
+package llvm
+
+import (
+	"fmt"
+	"strconv"
+
+	"github.com/xgo-dev/llgo/internal/lir"
+)
+
+type funcState struct {
+	fn              *lir.Func
+	valExpr         []string
+	isInlineVal     []bool
+	isHoistedAlloca []bool
+	isInvokeCtrl    []bool
+	lpadRawName     []string
+	hoistedAllocas  []*lir.Value
+	hasEH           bool
+	personality     string
+	tmpCounter      int
+}
+
+func (fs *funcState) nextTmp(prefix string) string {
+	fs.tmpCounter++
+	return fmt.Sprintf("%%%s.%d", prefix, fs.tmpCounter)
+}
+
+func (e *emitter) emitFunc(fn *lir.Func) error {
+	retTy, err := e.funcReturnType(fn.Spec.Sig)
+	if err != nil {
+		return err
+	}
+
+	isDef := fn.NumBlocks() > 0
+	attrID := e.internFuncAttrGroup(&fn.Spec, isDef)
+
+	vis, err := llvmVisibility(fn.Spec.Vis)
+	if err != nil {
+		return fmt.Errorf("llvm: func %q: %w", fn.Spec.Sym, err)
+	}
+	cc, err := llvmCallConv(fn.Spec.Sig.CallConv)
+	if err != nil {
+		return fmt.Errorf("llvm: func %q: %w", fn.Spec.Sym, err)
+	}
+
+	if !isDef {
+		e.out.WriteString("declare ")
+		if fn.Spec.Linkage == lir.LinkWeak {
+			e.out.WriteString("extern_weak ")
+		} else if _, err := llvmDefLinkage(fn.Spec.Linkage); err != nil {
+			return fmt.Errorf("llvm: func %q: %w", fn.Spec.Sym, err)
+		}
+		if vis != "" {
+			e.out.WriteString(vis)
+			e.out.WriteByte(' ')
+		}
+		if cc != "" {
+			e.out.WriteString(cc)
+			e.out.WriteByte(' ')
+		}
+		e.out.WriteString(retTy)
+		e.out.WriteByte(' ')
+		e.out.WriteString(quoteSym(fn.Spec.Sym))
+		e.out.WriteByte('(')
+		if err := e.emitFuncParamList(fn.Spec.Sig, false); err != nil {
+			return err
+		}
+		e.out.WriteByte(')')
+		if attrID >= 0 {
+			e.out.WriteString(" #")
+			e.out.WriteString(strconv.Itoa(attrID))
+		}
+		e.out.WriteByte('\n')
+		return nil
+	}
+
+	fs, err := e.prepareFuncState(fn)
+	if err != nil {
+		return err
+	}
+
+	// Definition header.
+	e.out.WriteString("define ")
+	link, err := llvmDefLinkage(fn.Spec.Linkage)
+	if err != nil {
+		return fmt.Errorf("llvm: func %q: %w", fn.Spec.Sym, err)
+	}
+	if link != "" {
+		e.out.WriteString(link)
+		e.out.WriteByte(' ')
+	}
+	if vis != "" && !isLocalLinkage(fn.Spec.Linkage) {
+		e.out.WriteString(vis)
+		e.out.WriteByte(' ')
+	}
+	if cc != "" {
+		e.out.WriteString(cc)
+		e.out.WriteByte(' ')
+	}
+	e.out.WriteString(retTy)
+	e.out.WriteByte(' ')
+	e.out.WriteString(quoteSym(fn.Spec.Sym))
+	e.out.WriteByte('(')
+	if err := e.emitFuncParamList(fn.Spec.Sig, true); err != nil {
+		return err
+	}
+	e.out.WriteByte(')')
+
+	if sec := e.funcSection(fn.Spec.Section); sec != "" {
+		e.out.WriteString(" section \"")
+		e.out.WriteString(escapeLLVMString(sec))
+		e.out.WriteByte('"')
+	}
+	if attrID >= 0 {
+		e.out.WriteString(" #")
+		e.out.WriteString(strconv.Itoa(attrID))
+	}
+	if fs.hasEH {
+		e.registerPersonality(fs.personality)
+		e.out.WriteString(" personality ptr ")
+		e.out.WriteString(quoteSym(fs.personality))
+	}
+	e.out.WriteString(" {\n")
+
+	// Emit basic blocks.
+	bid := fn.EntryBlock()
+	for bi := 0; bi < fn.NumBlocks(); bi++ {
+		b := fn.Block(bid)
+		if err := e.emitBlock(fs, bi, b); err != nil {
+			return err
+		}
+		bid++
+	}
+
+	e.out.WriteString("}\n")
+	return nil
+}
+
+func (e *emitter) funcSection(sec lir.SectionAttr) string {
+	switch sec.Kind {
+	case 1: // Startup
+		switch {
+		case e.rt.isMachO:
+			return "__TEXT,__text"
+		case e.rt.isCOFF:
+			return ".text$startup"
+		case e.rt.isELF:
+			return ".text.startup"
+		default:
+			return ""
+		}
+	case 3: // Named
+		return sec.Name
+	default:
+		return ""
+	}
+}
+
+func (e *emitter) emitFuncParamList(sig lir.FuncSig, withNames bool) error {
+	for i, p := range sig.Params {
+		if i > 0 {
+			e.out.WriteString(", ")
+		}
+		tyStr, err := e.llvmType(p.TypeID)
+		if err != nil {
+			return err
+		}
+		e.out.WriteString(tyStr)
+		if pa := e.formatParamAttrs(p); pa != "" {
+			e.out.WriteByte(' ')
+			e.out.WriteString(pa)
+		}
+		if withNames {
+			e.out.WriteString(" %p")
+			e.out.WriteString(strconv.Itoa(i))
+		}
+	}
+	if sig.Variadic {
+		if len(sig.Params) > 0 {
+			e.out.WriteString(", ")
+		}
+		e.out.WriteString("...")
+	}
+	return nil
+}
+
+func (e *emitter) prepareFuncState(fn *lir.Func) (*funcState, error) {
+	nVals := fn.NumValues()
+	fs := &funcState{
+		fn:              fn,
+		valExpr:         make([]string, nVals),
+		isInlineVal:     make([]bool, nVals),
+		isHoistedAlloca: make([]bool, nVals),
+		isInvokeCtrl:    make([]bool, nVals),
+		lpadRawName:     make([]string, nVals),
+	}
+
+	bid := fn.EntryBlock()
+	for bi := 0; bi < fn.NumBlocks(); bi++ {
+		b := fn.Block(bid)
+		if b.Kind() == lir.BlockInvoke {
+			fs.hasEH = true
+			if b.NumControls() > 0 {
+				ctrl := fn.Value(b.Control(0))
+				fs.isInvokeCtrl[int(ctrl.ID)] = true
+			}
+		}
+		for vi := 0; vi < b.NumValues(); vi++ {
+			v := fn.Value(b.ValueID(vi))
+			idx := int(v.ID)
+			switch v.Op {
+			case lir.OpPhi:
+				if v.NumArgs() == 0 {
+					fs.valExpr[idx] = "poison"
+					fs.isInlineVal[idx] = true
+				} else {
+					fs.valExpr[idx] = fmt.Sprintf("%%v%d", idx)
+				}
+			case lir.OpParam:
+				fs.valExpr[idx] = "%p" + strconv.FormatInt(v.AuxInt, 10)
+				fs.isInlineVal[idx] = true
+			case lir.OpConstInt:
+				lit, err := formatConstInt(v.Type().Kind(), v.AuxInt)
+				if err != nil {
+					return nil, fmt.Errorf("llvm: %s %s: %w", fn.Spec.Sym, v, err)
+				}
+				fs.valExpr[idx] = lit
+				fs.isInlineVal[idx] = true
+			case lir.OpConstFloat:
+				lit, err := formatConstFloat(v.Type().Kind(), v.AuxInt)
+				if err != nil {
+					return nil, fmt.Errorf("llvm: %s %s: %w", fn.Spec.Sym, v, err)
+				}
+				fs.valExpr[idx] = lit
+				fs.isInlineVal[idx] = true
+			case lir.OpConstNull:
+				fs.valExpr[idx] = formatZeroVal(v.Type().Kind())
+				fs.isInlineVal[idx] = true
+			case lir.OpConstZero:
+				fs.valExpr[idx] = formatZeroVal(v.Type().Kind())
+				fs.isInlineVal[idx] = true
+			case lir.OpUndef:
+				fs.valExpr[idx] = "undef"
+				fs.isInlineVal[idx] = true
+			case lir.OpSymAddr:
+				if v.AuxSym == "" {
+					return nil, fmt.Errorf("llvm: %s %s OpSymAddr has empty symbol", fn.Spec.Sym, v)
+				}
+				e.refExtGlobals[v.AuxSym] = true
+				expr := quoteSym(v.AuxSym)
+				if v.AuxInt != 0 {
+					expr = fmt.Sprintf("getelementptr (i8, ptr %s, %s %d)", expr, e.rt.addrIntType, v.AuxInt)
+				}
+				fs.valExpr[idx] = expr
+				fs.isInlineVal[idx] = true
+			case lir.OpStackAlloc:
+				fs.valExpr[idx] = fmt.Sprintf("%%v%d", idx)
+				if v.NumArgs() == 0 {
+					fs.isHoistedAlloca[idx] = true
+					fs.hoistedAllocas = append(fs.hoistedAllocas, v)
+				}
+			case lir.OpLandingPad:
+				fs.hasEH = true
+				if v.AuxSym != "" && fs.personality == "" {
+					fs.personality = v.AuxSym
+				}
+				fs.valExpr[idx] = fmt.Sprintf("%%v%d", idx)
+				if v.Type().Kind() == lir.PhysPtr {
+					fs.lpadRawName[idx] = fmt.Sprintf("%%v%d.lp", idx)
+				}
+			case lir.OpResume:
+				fs.hasEH = true
+			default:
+				if v.Type().Kind() != lir.PhysVoid {
+					fs.valExpr[idx] = fmt.Sprintf("%%v%d", idx)
+				}
+			}
+		}
+		bid++
+	}
+
+	if fs.hasEH && fs.personality == "" {
+		fs.personality = e.rt.defaultPersonality
+	}
+	return fs, nil
+}
+
+func (e *emitter) emitBlock(fs *funcState, bi int, b *lir.Block) error {
+	e.out.WriteString(blockLabel(bi))
+	e.out.WriteString(":\n")
+
+	// 1. Emit all OpPhi instructions strictly at block start.
+	for vi := 0; vi < b.NumValues(); vi++ {
+		v := fs.fn.Value(b.ValueID(vi))
+		if v.Op != lir.OpPhi || fs.isInlineVal[int(v.ID)] {
+			continue
+		}
+		if err := e.emitPhi(fs, b, v); err != nil {
+			return err
+		}
+	}
+
+	// 2. Emit hoisted static stack allocations at top of entry block.
+	if bi == 0 {
+		for _, alloc := range fs.hoistedAllocas {
+			e.emitStackAlloc(fs, alloc)
+		}
+	}
+
+	// 3. Emit remaining instructions in block order.
+	terminated := false
+	for vi := 0; vi < b.NumValues(); vi++ {
+		v := fs.fn.Value(b.ValueID(vi))
+		idx := int(v.ID)
+		if v.Op == lir.OpPhi || fs.isInlineVal[idx] || fs.isHoistedAlloca[idx] || fs.isInvokeCtrl[idx] {
+			continue
+		}
+		term, err := e.emitInst(fs, v)
+		if err != nil {
+			return err
+		}
+		if term {
+			terminated = true
+			break
+		}
+	}
+
+	// 4. Emit block terminator unless already terminated (e.g. OpResume).
+	if !terminated {
+		if err := e.emitTerminator(fs, b); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (e *emitter) emitPhi(fs *funcState, b *lir.Block, v *lir.Value) error {
+	tyStr, err := e.llvmType(v.TypeID)
+	if err != nil {
+		return err
+	}
+	e.out.WriteString("  ")
+	e.out.WriteString(fs.valExpr[int(v.ID)])
+	e.out.WriteString(" = phi ")
+	e.out.WriteString(tyStr)
+	e.out.WriteByte(' ')
+	for k := 0; k < v.NumArgs(); k++ {
+		if k > 0 {
+			e.out.WriteString(", ")
+		}
+		arg := v.Arg(k)
+		e.out.WriteString("[ ")
+		e.out.WriteString(fs.valExpr[int(arg.ID)])
+		e.out.WriteString(", %")
+		e.out.WriteString(blockLabel(int(b.Pred(k))))
+		e.out.WriteString(" ]")
+	}
+	e.out.WriteByte('\n')
+	return nil
+}
+
+func (e *emitter) emitStackAlloc(fs *funcState, v *lir.Value) {
+	align := DecodeAlignFlag(v.Flags)
+	if align == 0 {
+		size := v.AuxInt
+		switch {
+		case size >= e.rt.addrSize || size <= 0:
+			align = e.rt.addrSize
+		case size >= 4:
+			align = 4
+		case size >= 2:
+			align = 2
+		default:
+			align = 1
+		}
+	}
+	e.out.WriteString("  ")
+	e.out.WriteString(fs.valExpr[int(v.ID)])
+	e.out.WriteString(" = alloca ")
+	if v.NumArgs() == 1 {
+		arg := v.Arg(0)
+		argTy, _ := e.llvmType(arg.TypeID)
+		e.out.WriteString("i8, ")
+		e.out.WriteString(argTy)
+		e.out.WriteByte(' ')
+		e.out.WriteString(fs.valExpr[int(arg.ID)])
+	} else if v.AuxInt > 0 {
+		e.out.WriteByte('[')
+		e.out.WriteString(strconv.FormatInt(v.AuxInt, 10))
+		e.out.WriteString(" x i8]")
+	} else {
+		e.out.WriteString("i8")
+	}
+	e.out.WriteString(", align ")
+	e.out.WriteString(strconv.FormatInt(align, 10))
+	e.out.WriteByte('\n')
+}
+func (e *emitter) emitTerminator(fs *funcState, b *lir.Block) error {
+	switch b.Kind() {
+	case lir.BlockPlain:
+		e.out.WriteString("  br label %")
+		e.out.WriteString(blockLabel(int(b.Succ(0))))
+		e.out.WriteByte('\n')
+		return nil
+
+	case lir.BlockIf:
+		cond := fs.fn.Value(b.Control(0))
+		e.out.WriteString("  br i1 ")
+		e.out.WriteString(fs.valExpr[int(cond.ID)])
+		e.out.WriteString(", label %")
+		e.out.WriteString(blockLabel(int(b.Succ(0))))
+		e.out.WriteString(", label %")
+		e.out.WriteString(blockLabel(int(b.Succ(1))))
+		e.out.WriteByte('\n')
+		return nil
+
+	case lir.BlockSwitch:
+		tag := fs.fn.Value(b.Control(0))
+		tagTy, err := e.llvmType(tag.TypeID)
+		if err != nil {
+			return err
+		}
+		e.out.WriteString("  switch ")
+		e.out.WriteString(tagTy)
+		e.out.WriteByte(' ')
+		e.out.WriteString(fs.valExpr[int(tag.ID)])
+		e.out.WriteString(", label %")
+		e.out.WriteString(blockLabel(int(b.Succ(0))))
+		e.out.WriteString(" [\n")
+		for i := 0; i < b.NumSwitchCases(); i++ {
+			lit, err := formatConstInt(tag.Type().Kind(), b.SwitchCase(i))
+			if err != nil {
+				return err
+			}
+			e.out.WriteString("    ")
+			e.out.WriteString(tagTy)
+			e.out.WriteByte(' ')
+			e.out.WriteString(lit)
+			e.out.WriteString(", label %")
+			e.out.WriteString(blockLabel(int(b.Succ(1 + i))))
+			e.out.WriteByte('\n')
+		}
+		e.out.WriteString("  ]\n")
+		return nil
+
+	case lir.BlockInvoke:
+		callVal := fs.fn.Value(b.Control(0))
+		normBlk := int(b.Succ(0))
+		unwBlk := int(b.Succ(1))
+		switch callVal.Op {
+		case lir.OpCall:
+			return e.emitCall(fs, callVal, true, normBlk, unwBlk)
+		case lir.OpCallIndirect:
+			return e.emitCallIndirect(fs, callVal, true, normBlk, unwBlk)
+		default:
+			return fmt.Errorf("llvm: %s BlockInvoke unexpected control op %d", fs.fn.Spec.Sym, callVal.Op)
+		}
+
+	case lir.BlockRet:
+		n := b.NumControls()
+		switch n {
+		case 0:
+			e.out.WriteString("  ret void\n")
+			return nil
+		case 1:
+			rv := fs.fn.Value(b.Control(0))
+			rTy, err := e.llvmType(rv.TypeID)
+			if err != nil {
+				return err
+			}
+			e.out.WriteString("  ret ")
+			e.out.WriteString(rTy)
+			e.out.WriteByte(' ')
+			e.out.WriteString(fs.valExpr[int(rv.ID)])
+			e.out.WriteByte('\n')
+			return nil
+		default:
+			retTy, err := e.funcReturnType(fs.fn.Spec.Sig)
+			if err != nil {
+				return err
+			}
+			agg := "poison"
+			for i := 0; i < n; i++ {
+				rv := fs.fn.Value(b.Control(i))
+				rTy, err := e.llvmType(rv.TypeID)
+				if err != nil {
+					return err
+				}
+				next := fs.nextTmp("ret")
+				e.out.WriteString("  ")
+				e.out.WriteString(next)
+				e.out.WriteString(" = insertvalue ")
+				e.out.WriteString(retTy)
+				e.out.WriteByte(' ')
+				e.out.WriteString(agg)
+				e.out.WriteString(", ")
+				e.out.WriteString(rTy)
+				e.out.WriteByte(' ')
+				e.out.WriteString(fs.valExpr[int(rv.ID)])
+				e.out.WriteString(", ")
+				e.out.WriteString(strconv.Itoa(i))
+				e.out.WriteByte('\n')
+				agg = next
+			}
+			e.out.WriteString("  ret ")
+			e.out.WriteString(retTy)
+			e.out.WriteByte(' ')
+			e.out.WriteString(agg)
+			e.out.WriteByte('\n')
+			return nil
+		}
+
+	case lir.BlockUnreachable:
+		e.out.WriteString("  unreachable\n")
+		return nil
+
+	default:
+		return fmt.Errorf("llvm: %s unsupported BlockKind %s", fs.fn.Spec.Sym, b.Kind())
+	}
+}
+
+func blockLabel(bi int) string {
+	if bi == 0 {
+		return "entry"
+	}
+	return "b" + strconv.Itoa(bi)
+}

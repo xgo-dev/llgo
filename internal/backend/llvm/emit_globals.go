@@ -1,0 +1,304 @@
+package llvm
+
+import (
+	"encoding/binary"
+	"fmt"
+	"slices"
+	"strconv"
+	"strings"
+
+	"github.com/xgo-dev/llgo/internal/lir"
+)
+
+func (e *emitter) emitGlobalCtors() {
+	e.out.WriteString("@llvm.global_ctors = appending global [")
+	e.out.WriteString(strconv.Itoa(len(e.ctors)))
+	e.out.WriteString(" x { i32, ptr, ptr }] [")
+	for i, c := range e.ctors {
+		if i > 0 {
+			e.out.WriteString(", ")
+		}
+		e.out.WriteString("{ i32, ptr, ptr } { i32 ")
+		e.out.WriteString(strconv.Itoa(int(c.priority)))
+		e.out.WriteString(", ptr ")
+		e.out.WriteString(quoteSym(c.sym))
+		e.out.WriteString(", ptr null }")
+	}
+	e.out.WriteString("]\n")
+}
+
+func (e *emitter) emitGlobal(g *lir.Global) error {
+	e.out.WriteString(quoteSym(g.Sym))
+	e.out.WriteString(" = ")
+
+	link, err := llvmDefLinkage(g.Linkage)
+	if err != nil {
+		return fmt.Errorf("llvm: global %q: %w", g.Sym, err)
+	}
+	if link != "" {
+		e.out.WriteString(link)
+		e.out.WriteByte(' ')
+	}
+	vis, err := llvmVisibility(g.Vis)
+	if err != nil {
+		return fmt.Errorf("llvm: global %q: %w", g.Sym, err)
+	}
+	if vis != "" && !isLocalLinkage(g.Linkage) {
+		e.out.WriteString(vis)
+		e.out.WriteByte(' ')
+	}
+	if tls := llvmTLSModel(g.TLSModel); tls != "" {
+		e.out.WriteString(tls)
+		e.out.WriteByte(' ')
+	}
+	if g.Const {
+		e.out.WriteString("constant ")
+	} else {
+		e.out.WriteString("global ")
+	}
+
+	initStr, err := e.formatGlobalInit(g)
+	if err != nil {
+		return err
+	}
+	e.out.WriteString(initStr)
+
+	if g.Section != "" {
+		e.out.WriteString(", section \"")
+		e.out.WriteString(escapeLLVMString(g.Section))
+		e.out.WriteByte('"')
+	}
+
+	align := int64(g.Align)
+	if align == 0 {
+		align = e.cgu.Type(g.TypeID).Align()
+	}
+	if align > 0 {
+		e.out.WriteString(", align ")
+		e.out.WriteString(strconv.FormatInt(align, 10))
+	}
+	e.out.WriteByte('\n')
+	return nil
+}
+
+func (e *emitter) formatGlobalInit(g *lir.Global) (string, error) {
+	pt := e.cgu.Type(g.TypeID)
+	tyStr, err := e.llvmType(g.TypeID)
+	if err != nil {
+		return "", err
+	}
+	objSize := pt.Size()
+
+	if len(g.Data) == 0 && len(g.Relocs) == 0 {
+		return tyStr + " zeroinitializer", nil
+	}
+
+	if len(g.Relocs) == 0 {
+		if objSize == 0 || isAllZero(g.Data) {
+			return tyStr + " zeroinitializer", nil
+		}
+		buf := g.Data
+		if int64(len(buf)) != objSize {
+			buf = make([]byte, objSize)
+			copy(buf, g.Data)
+		}
+		if scalar, ok := e.formatScalarBytes(pt.Kind(), buf); ok {
+			return tyStr + " " + scalar, nil
+		}
+		return fmt.Sprintf("[%d x i8] c\"%s\"", objSize, escapeLLVMBytes(buf)), nil
+	}
+
+	// Global with static relocations: emit a byte-exact packed struct covering [0, objSize).
+	relocs := slices.Clone(g.Relocs)
+	slices.SortFunc(relocs, func(a, b lir.Reloc) int {
+		if a.Offset != b.Offset {
+			if a.Offset < b.Offset {
+				return -1
+			}
+			return 1
+		}
+		if a.Sym != b.Sym {
+			return strings.Compare(a.Sym, b.Sym)
+		}
+		if a.Kind != b.Kind {
+			if a.Kind < b.Kind {
+				return -1
+			}
+			return 1
+		}
+		if a.Addend < b.Addend {
+			return -1
+		}
+		if a.Addend > b.Addend {
+			return 1
+		}
+		return 0
+	})
+
+	raw := make([]byte, objSize)
+	copy(raw, g.Data)
+
+	type part struct {
+		ty  string
+		val string
+	}
+	var parts []part
+	appendBytes := func(start, end int64) {
+		if end <= start {
+			return
+		}
+		seg := raw[start:end]
+		ty := fmt.Sprintf("[%d x i8]", end-start)
+		if isAllZero(seg) {
+			parts = append(parts, part{ty: ty, val: ty + " zeroinitializer"})
+		} else {
+			parts = append(parts, part{ty: ty, val: fmt.Sprintf("%s c\"%s\"", ty, escapeLLVMBytes(seg))})
+		}
+	}
+
+	var pos int64
+	for ri, rel := range relocs {
+		var relWidth int64
+		switch rel.Kind {
+		case RelocAbsPtr:
+			relWidth = e.rt.addrSize
+		case RelocRel32:
+			relWidth = 4
+		default:
+			return "", fmt.Errorf("llvm: global %q reloc[%d] has unsupported kind %d", g.Sym, ri, rel.Kind)
+		}
+		if rel.Offset < pos {
+			return "", fmt.Errorf("llvm: global %q has overlapping relocations at offset %d (previous ended at %d)", g.Sym, rel.Offset, pos)
+		}
+		appendBytes(pos, rel.Offset)
+
+		e.refExtGlobals[rel.Sym] = true
+		targetExpr := quoteSym(rel.Sym)
+		if rel.Addend != 0 {
+			targetExpr = fmt.Sprintf("getelementptr (i8, ptr %s, %s %d)", targetExpr, e.rt.addrIntType, rel.Addend)
+		}
+
+		switch rel.Kind {
+		case RelocAbsPtr:
+			parts = append(parts, part{
+				ty:  "ptr",
+				val: "ptr " + targetExpr,
+			})
+		case RelocRel32:
+			selfExpr := quoteSym(g.Sym)
+			if rel.Offset != 0 {
+				selfExpr = fmt.Sprintf("getelementptr (i8, ptr %s, %s %d)", selfExpr, e.rt.addrIntType, rel.Offset)
+			}
+			ai := e.rt.addrIntType
+			subExpr := fmt.Sprintf("sub (%s ptrtoint (ptr %s to %s), %s ptrtoint (ptr %s to %s))",
+				ai, targetExpr, ai, ai, selfExpr, ai)
+			var val string
+			if e.rt.addrSize == 8 {
+				val = fmt.Sprintf("i32 trunc (i64 %s to i32)", subExpr)
+			} else {
+				val = "i32 " + subExpr
+			}
+			parts = append(parts, part{
+				ty:  "i32",
+				val: val,
+			})
+		}
+		pos = rel.Offset + relWidth
+	}
+	appendBytes(pos, objSize)
+
+	if len(parts) == 1 {
+		return parts[0].val, nil
+	}
+
+	var tyBuf, valBuf strings.Builder
+	tyBuf.WriteString("<{ ")
+	valBuf.WriteString("<{ ")
+	for i, p := range parts {
+		if i > 0 {
+			tyBuf.WriteString(", ")
+			valBuf.WriteString(", ")
+		}
+		tyBuf.WriteString(p.ty)
+		valBuf.WriteString(p.val)
+	}
+	tyBuf.WriteString(" }>")
+	valBuf.WriteString(" }>")
+	return tyBuf.String() + " " + valBuf.String(), nil
+}
+
+func (e *emitter) formatScalarBytes(kind lir.PhysKind, buf []byte) (string, bool) {
+	be := e.rt.isBigEndian
+	switch kind {
+	case lir.PhysI1:
+		if len(buf) != 1 {
+			return "", false
+		}
+		if buf[0] != 0 {
+			return "true", true
+		}
+		return "false", true
+	case lir.PhysI8:
+		if len(buf) != 1 {
+			return "", false
+		}
+		return strconv.FormatInt(int64(int8(buf[0])), 10), true
+	case lir.PhysI16:
+		if len(buf) != 2 {
+			return "", false
+		}
+		var u uint16
+		if be {
+			u = binary.BigEndian.Uint16(buf)
+		} else {
+			u = binary.LittleEndian.Uint16(buf)
+		}
+		return strconv.FormatInt(int64(int16(u)), 10), true
+	case lir.PhysI32:
+		if len(buf) != 4 {
+			return "", false
+		}
+		var u uint32
+		if be {
+			u = binary.BigEndian.Uint32(buf)
+		} else {
+			u = binary.LittleEndian.Uint32(buf)
+		}
+		return strconv.FormatInt(int64(int32(u)), 10), true
+	case lir.PhysI64:
+		if len(buf) != 8 {
+			return "", false
+		}
+		var u uint64
+		if be {
+			u = binary.BigEndian.Uint64(buf)
+		} else {
+			u = binary.LittleEndian.Uint64(buf)
+		}
+		return strconv.FormatInt(int64(u), 10), true
+	case lir.PhysF32:
+		if len(buf) != 4 {
+			return "", false
+		}
+		var u uint32
+		if be {
+			u = binary.BigEndian.Uint32(buf)
+		} else {
+			u = binary.LittleEndian.Uint32(buf)
+		}
+		return formatLLVMFloat32(u), true
+	case lir.PhysF64:
+		if len(buf) != 8 {
+			return "", false
+		}
+		var u uint64
+		if be {
+			u = binary.BigEndian.Uint64(buf)
+		} else {
+			u = binary.LittleEndian.Uint64(buf)
+		}
+		return fmt.Sprintf("0x%016X", u), true
+	default:
+		return "", false
+	}
+}
