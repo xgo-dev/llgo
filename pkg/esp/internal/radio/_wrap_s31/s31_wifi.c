@@ -824,15 +824,14 @@ int32_t llgo_bss_direct_connect(const uint8_t *bssid6, int32_t channel) {
                    (unsigned)*(volatile uint32_t *)(uintptr_t)(ptx + 36u));
     }
     extern void ets_delay_us(uint32_t);
-    /* one kick, then leave the frame to the blob's own timer service.
-     * The lmacTxFrame wait path re-parks the frame with the wait flag
-     * set and the blob's sig7 timer handler - running with the full TX
-     * context (rate setup, txop grants, completion wiring) - is what
-     * turns the re-parked frame into an actual transmission. Repeated
-     * raw ppProcessTxQ pulls only bounce it (drained and re-parked
-     * every round, the v19 shape), and a pump hook in the sig7 slot
-     * crashes ppGetTxframe on the blob's own wait markers. One clean
-     * pull, then hands off. */
+    /* kick #1 pulls the auth frame; the auth response lands ~50ms later
+     * and the CNX machinery parks the assoc frame around +150ms. The
+     * second sweep at +700ms pulls ONLY fresh frames - the wait path
+     * re-parks the bounced auth with desc[0] bit16 set, and pulling
+     * THAT frame faults the dispatcher (its desc pointer now points at
+     * wait-state bookkeeping, whose callback slots are garbage). bit16
+     * clear = a fresh frame (the assoc), patch + pull once; bit16 set =
+     * the blob's, hands off. */
     ets_delay_us(400 * 1000u);
     for (uint32_t ac = 0; ac < 6u; ac++) {
         uint32_t head = 0;
@@ -840,6 +839,43 @@ int32_t llgo_bss_direct_connect(const uint8_t *bssid6, int32_t channel) {
             head = *(volatile uint32_t *)(uintptr_t)(ptx + ac * 52u + 36u);
         }
         ets_printf("[waitq2] ac=%u head=%08x\n", (unsigned)ac, (unsigned)head);
+    }
+    ets_delay_us(700 * 1000u);
+    for (uint32_t q = 0; q < 5u; q++) {
+        uint32_t head = *(volatile uint32_t *)(uintptr_t)(ptx + q * 52u + 36u);
+        if (head < 0x2f000000u || head >= 0x2f080000u || head - ptx < 400u) {
+            continue;
+        }
+        volatile uint32_t *e = (volatile uint32_t *)(uintptr_t)(head - 48u);
+        uint32_t P = e[13];
+        if (P < 0x2f000000u || P >= 0x2f080000u) {
+            continue;
+        }
+        volatile uint32_t *d = (volatile uint32_t *)(uintptr_t)P;
+        if (d[0] & 0x10000u) {
+            continue;   /* the bounced auth frame - the blob owns it */
+        }
+        d[0] |= 0x8u;
+        d[4] = (d[4] & ~0xc00000u) | 0x800000u;
+        int32_t rc = ppProcessTxQ((int32_t)q);
+        ets_printf("[kick2] q%u rc=%d P0=%08x\n", (unsigned)q, (int)rc,
+                   (unsigned)d[0]);
+    }
+    /* RX kick: the auth response DOES arrive - boots show rxqHead set
+     * with pp_sig_cnt[17] stuck at 1 (the merge marker set, so every
+     * further pp_post(17) silently drops and the pp task never gets the
+     * queue item - the RX eb sits unprocessed and the CNX state machine
+     * never sees the response). Clear the counter and re-post: the pp
+     * task then consumes the item and hands the frame to the CNX match. */
+    uint32_t cnt_ptr = *(volatile uint32_t *)(uintptr_t)0x2f07ff34u;
+    if (cnt_ptr >= 0x2f000000u && cnt_ptr < 0x2f080000u) {
+        volatile uint8_t *cnt17 = (volatile uint8_t *)(uintptr_t)(cnt_ptr + 17u);
+        if (*cnt17 != 0) {
+            *cnt17 = 0;
+            extern void pp_post(int32_t, int32_t);
+            pp_post(17, 0);
+            ets_printf("[rxkick] sig17 cleared and re-posted\n");
+        }
     }
     ets_printf("[arm] after wait txf=%u txfret=%08x\n",
                (unsigned)s_txframe_cnt, (unsigned)s_txframe_ret);
