@@ -108,7 +108,7 @@ func buildSolvedFacts(
 						ff.maySafepoint = true
 					} else {
 						for _, tgt := range ifaceTargets[sl] {
-							tf := pf.funcs[tgt]
+							tf := pf.Func(tgt)
 							ff.maySuspend = ff.maySuspend || tf.maySuspend
 							ff.maySafepoint = ff.maySafepoint || tf.maySafepoint
 						}
@@ -499,34 +499,68 @@ func TestFormalGroup2ProductionTransitivePropagationSpec(t *testing.T) {
 	})
 
 	t.Run("UnknownDirectCalleeConservativePropagation", func(t *testing.T) {
-		// Top -> Call -> ext.F where ext.F has no RawSummary in summaries:
-		// production NewFactsFromSummariesWithOptions MUST conservatively mark
-		// BOTH Call and Top as (MaySuspend=true, MaySafepoint=true, IsPureLeaf=false)
-		// while leaving unrelated pure leaves untouched.
+		// app.Top -> app.Caller calls BOTH known pure leaf app.Pure AND missing
+		// ext.Unknown (no RawSummary in summaries). Call-site lookup Func(sym),
+		// reverse-edge propagation, and ComputeSliceHash MUST share the exact
+		// same conservative unknownFuncFacts fallback:
+		//   - app.Caller, app.Top, ext.Unknown -> (MaySuspend=true, MaySafepoint=true, IsPureLeaf=false)
+		//   - app.Pure                         -> (MaySuspend=false, MaySafepoint=false, IsPureLeaf=true)
+		//   - Providing a pure-leaf summary for ext.Unknown later MUST update
+		//     ext.Unknown & app.Caller facts and invalidate app's SliceHash!
 		app := &goir.RawSummary{
 			PkgPath: "app",
 			Reach:   &goir.ReachSummary{InitPure: true},
 			Funcs: []goir.FuncSummary{
-				{Sym: "app.Top", DirectCalls: []string{"app.Call"}},
-				{Sym: "app.Call", DirectCalls: []string{"ext.F"}},
-				{Sym: "app.PureLeaf"},
+				{Sym: "app.Top", DirectCalls: []string{"app.Caller"}},
+				{Sym: "app.Caller", DirectCalls: []string{"app.Pure", "ext.Unknown"}},
+				{Sym: "app.Pure"},
 			},
 		}
 		pf := NewFactsFromSummariesWithOptions([]*goir.RawSummary{app}, PlanOptions{
 			EntryID:         "app",
 			BuildConfigSalt: salt,
 		})
-		for _, sym := range []string{"app.Call", "app.Top"} {
+		for _, sym := range []string{"app.Caller", "app.Top", "ext.Unknown"} {
 			ff := pf.Func(sym)
 			if !ff.MaySuspend() || !ff.MaySafepoint() || ff.IsPureLeaf() {
 				t.Fatalf("unknown direct callee %s = (susp=%v, sp=%v, leaf=%v), want (true, true, false)",
 					sym, ff.MaySuspend(), ff.MaySafepoint(), ff.IsPureLeaf())
 			}
 		}
-		leaf := pf.Func("app.PureLeaf")
-		if leaf.MaySuspend() || leaf.MaySafepoint() || !leaf.IsPureLeaf() {
-			t.Fatalf("unrelated app.PureLeaf = (susp=%v, sp=%v, leaf=%v), want (false, false, true)",
-				leaf.MaySuspend(), leaf.MaySafepoint(), leaf.IsPureLeaf())
+		if !pf.Func("ext.Unknown").Escape().ParamEscapes(0) {
+			t.Fatal("unknown callee ext.Unknown must conservatively report ParamEscapes(0)==true")
+		}
+		pure := pf.Func("app.Pure")
+		if pure.MaySuspend() || pure.MaySafepoint() || !pure.IsPureLeaf() {
+			t.Fatalf("known pure leaf app.Pure = (susp=%v, sp=%v, leaf=%v), want (false, false, true)",
+				pure.MaySuspend(), pure.MaySafepoint(), pure.IsPureLeaf())
+		}
+		if nilFF := (*ProgramFacts)(nil).Func("ext.Unknown"); !nilFF.MaySuspend() || !nilFF.MaySafepoint() || nilFF.IsPureLeaf() {
+			t.Fatalf("nil ProgramFacts.Func must return conservative fallback, got (%v, %v, %v)",
+				nilFF.MaySuspend(), nilFF.MaySafepoint(), nilFF.IsPureLeaf())
+		}
+
+		// Supplying a real pure-leaf summary for ext.Unknown must flip facts to
+		// non-suspending and invalidate app's SliceHash via ComputeSliceHash.
+		ext := &goir.RawSummary{
+			PkgPath: "ext",
+			Reach:   &goir.ReachSummary{InitPure: true},
+			Funcs:   []goir.FuncSummary{{Sym: "ext.Unknown"}},
+		}
+		pfKnown := NewFactsFromSummariesWithOptions([]*goir.RawSummary{app, ext}, PlanOptions{
+			EntryID:         "app",
+			BuildConfigSalt: salt,
+		})
+		if extFF := pfKnown.Func("ext.Unknown"); extFF.MaySuspend() || extFF.MaySafepoint() || !extFF.IsPureLeaf() {
+			t.Fatalf("resolved pure ext.Unknown = (%v, %v, %v), want (false, false, true)",
+				extFF.MaySuspend(), extFF.MaySafepoint(), extFF.IsPureLeaf())
+		}
+		if callerFF := pfKnown.Func("app.Caller"); callerFF.MaySuspend() || callerFF.MaySafepoint() {
+			t.Fatalf("app.Caller with all pure callees = (%v, %v), want (false, false)",
+				callerFF.MaySuspend(), callerFF.MaySafepoint())
+		}
+		if pf.SliceHash("app") == pfKnown.SliceHash("app") {
+			t.Fatal("resolving unknown callee ext.Unknown to pure leaf must invalidate app SliceHash")
 		}
 	})
 

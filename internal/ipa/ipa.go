@@ -191,7 +191,29 @@ type ProgramFacts struct {
 	hasCCallback    bool
 }
 
-func (p *ProgramFacts) Func(sym string) FuncFacts               { return p.funcs[sym] }
+// unknownFuncFacts is the conservative fallback returned for any symbol
+// missing from ProgramFacts.funcs (such as unindexed external functions or
+// unresolved targets). Func(sym), propagateDirectCalls, and ComputeSliceHash
+// all share this fallback so call-site queries, transitive propagation, and
+// cache keys agree on every unknown callee.
+var unknownFuncFacts = FuncFacts{
+	maySuspend:   true,
+	maySafepoint: true,
+}
+
+// Func returns the resolved FuncFacts for sym. If p is nil or sym has no
+// recorded summary in p, Func returns conservative unknownFuncFacts
+// (MaySuspend=true, MaySafepoint=true, IsPureLeaf=false, all params escaping)
+// so call-site consumers never mistake an unknown callee for a pure leaf.
+func (p *ProgramFacts) Func(sym string) FuncFacts {
+	if p == nil {
+		return unknownFuncFacts
+	}
+	if ff, ok := p.funcs[sym]; ok {
+		return ff
+	}
+	return unknownFuncFacts
+}
 func (p *ProgramFacts) IfaceSlot(slotKey string) IfaceSlotFacts { return p.ifaceSlots[slotKey] }
 func (p *ProgramFacts) HasCCallback() bool                      { return p.hasCCallback }
 func (p *ProgramFacts) SliceHash(pkgPath string) [32]byte       { return p.pkgSliceHash[pkgPath] }
@@ -579,11 +601,13 @@ func (p *ProgramFacts) propagateDirectCalls(summaries []*goir.RawSummary) bool {
 				}
 				cf, known := p.funcs[callee]
 				if !known {
+					cf = p.Func(callee)
 					ff := p.funcs[fs.Sym]
-					if !ff.maySuspend || !ff.maySafepoint || ff.noNormalSafepoint {
-						ff.maySuspend = true
-						ff.maySafepoint = true
-						ff.noNormalSafepoint = false
+					origSusp, origSP := ff.maySuspend, ff.maySafepoint
+					ff.maySuspend = ff.maySuspend || cf.maySuspend
+					ff.maySafepoint = ff.maySafepoint || cf.maySafepoint || cf.maySuspend
+					if ff.maySuspend != origSusp || ff.maySafepoint != origSP || ff.noNormalSafepoint {
+						ff.noNormalSafepoint = !ff.maySafepoint && leafLocal[fs.Sym]
 						p.funcs[fs.Sym] = ff
 						anyChanged = true
 					}

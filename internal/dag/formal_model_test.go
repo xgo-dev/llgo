@@ -26,7 +26,6 @@ import (
 	"fmt"
 	"maps"
 	"os"
-	"os/exec"
 	"runtime"
 	"slices"
 	"sync"
@@ -778,14 +777,63 @@ func TestFormalModelGroup2_IPACacheReuseAndPruning(t *testing.T) {
 		}
 
 		// Sub-case 3: Leader calls panic(nil) under GODEBUG=panicnil=1!
-		// Re-exec this already-built test binary (~5ms) with GODEBUG=panicnil=1
-		// so we prove Do does NOT swallow panic(nil) on the leader while still
-		// waking queued waiters with a non-nil error and allowing retry.
-		cmd := exec.Command(os.Args[0], "-test.run=^TestObjectFlightPanicNilHelper$")
-		cmd.Env = append(os.Environ(), "GODEBUG=panicnil=1", "LLGO_TEST_PANICNIL_HELPER=1")
-		if out, err := cmd.CombinedOutput(); err != nil {
-			t.Fatalf("GODEBUG=panicnil=1 helper failed: %v\n%s", err, out)
-		}
+		// Uses in-process t.Setenv (portable across host AND wasip1/wasm Wasmtime)
+		// so Go's runtime live-updates panicnil without spawning a subprocess.
+		t.Run("PanicNilUnderGODEBUG", func(t *testing.T) {
+			if prev := os.Getenv("GODEBUG"); prev == "" {
+				t.Setenv("GODEBUG", "panicnil=1")
+			} else {
+				t.Setenv("GODEBUG", prev+",panicnil=1")
+			}
+			keyNil := sha256.Sum256([]byte("panicnil-flight-key"))
+			nilStarted := make(chan struct{})
+			releaseNil := make(chan struct{})
+			returnedNormally := false
+			var nilRecovered any = "sentinel-not-recovered"
+			var nilFollowerBytes []byte
+			var nilFollowerErr error
+
+			var wgNil sync.WaitGroup
+			wgNil.Add(2)
+			go func() {
+				defer wgNil.Done()
+				defer func() { nilRecovered = recover() }()
+				_, _ = flight.Do(keyNil, func() ([]byte, error) {
+					close(nilStarted)
+					<-releaseNil
+					panic(nil)
+				})
+				returnedNormally = true
+			}()
+			<-nilStarted
+			go func() {
+				defer wgNil.Done()
+				nilFollowerBytes, nilFollowerErr = flight.Do(keyNil, func() ([]byte, error) {
+					return []byte("should-not-run"), nil
+				})
+			}()
+			for flight.Waiters(keyNil) < 1 {
+				runtime.Gosched()
+			}
+			close(releaseNil)
+			wgNil.Wait()
+
+			if returnedNormally {
+				t.Fatal("ObjectFlight.Do swallowed leader panic(nil) under GODEBUG=panicnil=1")
+			}
+			if nilRecovered != nil {
+				t.Fatalf("leader recover() under GODEBUG=panicnil=1 = %T(%v), want nil", nilRecovered, nilRecovered)
+			}
+			if nilFollowerErr == nil || nilFollowerBytes != nil {
+				t.Fatalf("waiter under GODEBUG=panicnil=1 got (%q, %v), want (nil, non-nil err)", nilFollowerBytes, nilFollowerErr)
+			}
+			got3, err3 := flight.Do(keyNil, func() ([]byte, error) {
+				return []byte("retry-after-panicnil-ok"), nil
+			})
+			if err3 != nil || string(got3) != "retry-after-panicnil-ok" {
+				t.Fatalf("retry after panic(nil) got (%q, %v), want (%q, nil)", got3, err3, "retry-after-panicnil-ok")
+			}
+		})
 	})
 
 	t.Run("Stage15GraphPrunePreservesObservableInitSubgraph", func(t *testing.T) {
@@ -855,57 +903,4 @@ func TestFormalModelGroup2_IPACacheReuseAndPruning(t *testing.T) {
 			t.Fatal("Mutant 4 (drop -ldflags -X StringOverridesConfig from ObjectKey) unexpectedly matched clean rebuild")
 		}
 	})
-}
-
-// TestObjectFlightPanicNilHelper is invoked as a fast subprocess with
-// GODEBUG=panicnil=1 by ObjectFlightLeaderPanicAndGoexitFailWaitersAndAllowRetry.
-func TestObjectFlightPanicNilHelper(t *testing.T) {
-	if os.Getenv("LLGO_TEST_PANICNIL_HELPER") != "1" {
-		return
-	}
-	var flight dag.ObjectFlight
-	key := sha256.Sum256([]byte("panicnil-flight-key"))
-	leaderStarted := make(chan struct{})
-	releaseLeader := make(chan struct{})
-	returnedNormally := false
-	var followerBytes []byte
-	var followerErr error
-
-	var wg sync.WaitGroup
-	wg.Add(2)
-	go func() {
-		defer wg.Done()
-		defer func() { _ = recover() }()
-		_, _ = flight.Do(key, func() ([]byte, error) {
-			close(leaderStarted)
-			<-releaseLeader
-			panic(nil)
-		})
-		returnedNormally = true
-	}()
-	<-leaderStarted
-	go func() {
-		defer wg.Done()
-		followerBytes, followerErr = flight.Do(key, func() ([]byte, error) {
-			return []byte("should-not-run"), nil
-		})
-	}()
-	for flight.Waiters(key) < 1 {
-		runtime.Gosched()
-	}
-	close(releaseLeader)
-	wg.Wait()
-
-	if returnedNormally {
-		t.Fatal("ObjectFlight.Do swallowed leader panic(nil) under GODEBUG=panicnil=1")
-	}
-	if followerErr == nil || followerBytes != nil {
-		t.Fatalf("waiter under GODEBUG=panicnil=1 got (%q, %v), want (nil, non-nil err)", followerBytes, followerErr)
-	}
-	got, err := flight.Do(key, func() ([]byte, error) {
-		return []byte("retry-after-panicnil-ok"), nil
-	})
-	if err != nil || string(got) != "retry-after-panicnil-ok" {
-		t.Fatalf("retry after panic(nil) got (%q, %v), want (%q, nil)", got, err, "retry-after-panicnil-ok")
-	}
 }
