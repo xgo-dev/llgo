@@ -39,26 +39,51 @@ func (p *Package) VerifyCalls() error {
 	}
 	for _, r := range p.funcs {
 		f := Func{rec: r}
+		nValues := uint64(len(r.values))
+		nArgs := uint64(len(r.args))
+		validVal := func(id ssa.ValueID) bool {
+			return id != ssa.NoValue && uint64(id) < nValues
+		}
 		for vi := range r.values {
 			vd := &r.values[vi]
 			if vd.op != OpCall {
 				continue
 			}
 			v := Value{rec: vd, fn: r}
-			if vd.mem == ssa.NoValue {
-				return fmt.Errorf("goir: %s %s missing required TypeMem input", f.Sym(), v)
+			if !p.validTypeID(vd.typeID) {
+				return fmt.Errorf("goir: %s %s has invalid TypeID %d", f.Sym(), v, vd.typeID)
+			}
+			if !validVal(vd.mem) {
+				return fmt.Errorf("goir: %s %s has invalid TypeMem ValueID %s", f.Sym(), v, vd.mem)
 			}
 			memVal := f.Value(vd.mem)
+			if !p.validTypeID(memVal.rec.typeID) {
+				return fmt.Errorf("goir: %s %s memory arg %s has invalid TypeID %d", f.Sym(), v, vd.mem, memVal.rec.typeID)
+			}
 			if !memVal.IsMemory() {
 				return fmt.Errorf("goir: %s %s memory arg %s has type %s, want mem",
 					f.Sym(), v, vd.mem, memVal.Type())
 			}
+			if uint64(vd.argOff)+uint64(vd.argLen) > nArgs {
+				return fmt.Errorf("goir: %s %s operand slice [%d:%d] out of range",
+					f.Sym(), v, vd.argOff, uint64(vd.argOff)+uint64(vd.argLen))
+			}
 			for i := range v.NumArgs() {
-				argVal := v.Arg(i)
+				argID := v.ArgID(i)
+				if !validVal(argID) {
+					return fmt.Errorf("goir: %s %s arg %d has invalid ValueID %s", f.Sym(), v, i, argID)
+				}
+				argVal := f.Value(argID)
+				if !p.validTypeID(argVal.rec.typeID) {
+					return fmt.Errorf("goir: %s %s arg %d has invalid TypeID %d", f.Sym(), v, i, argVal.rec.typeID)
+				}
 				if isNonDataKind(argVal.Type().Kind()) {
 					return fmt.Errorf("goir: %s %s arg %d has disallowed type %s",
 						f.Sym(), v, i, argVal.Type())
 				}
+			}
+			if !p.validSymID(vd.auxSym) {
+				return fmt.Errorf("goir: %s %s has invalid callee SymID %d", f.Sym(), v, vd.auxSym)
 			}
 
 			calleeSym := v.SymName()

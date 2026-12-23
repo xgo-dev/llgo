@@ -266,3 +266,65 @@ func TestKeepSuccHighFanInSwitchNoQuadraticArenaBloat(t *testing.T) {
 		t.Fatalf("cloned phi arg = v%d, want v%d", got, phiArgs[keepIdx])
 	}
 }
+
+// TestVerifyAndFreezeRejectsMalformedUnreachableCallWithoutPanic verifies that
+// VerifyAndFreeze (via Verify -> VerifyCalls) returns a clean error and leaves
+// the package mutable — never panicking with index out of range — when an
+// OpCall in an unreachable block carries an out-of-range arg ID, memory token
+// ID, or operand slice window.
+func TestVerifyAndFreezeRejectsMalformedUnreachableCallWithoutPanic(t *testing.T) {
+	makePkgWithUnreachableCall := func() (*Package, *funcData, ssa.ValueID) {
+		p := NewPackage("example.com/malformedcall", 8, 8)
+		i64 := p.AddBasicType(TypeInt64)
+		voidSig := p.AddFuncType(nil, nil, directive.CallConvGo, false)
+		calleeSig := p.AddFuncType([]TypeID{i64}, nil, directive.CallConvGo, false)
+		p.NewFunc("example.com/malformedcall.Callee", calleeSig)
+		symCallee := p.AddSymbol("example.com/malformedcall.Callee")
+
+		fb := p.NewFuncBuilder("example.com/malformedcall.Entry", voidSig)
+		b0 := fb.AddBlock()
+		bDead := fb.AddBlock() // unreachable block
+		m0 := fb.InitMem()
+		c1 := fb.AddConstInt(b0, i64, 1)
+		fb.SetBlock(b0, Ret())
+
+		_, callMem := fb.AddCall(bDead, m0, symCallee, nil, c1)
+		fb.SetBlock(bDead, Unreachable())
+		fn := p.AddFunc(fb)
+		return p, fn.rec, callMem
+	}
+
+	t.Run("InvalidArgID", func(t *testing.T) {
+		p, rec, callID := makePkgWithUnreachableCall()
+		vd := &rec.values[callID]
+		rec.args[vd.argOff] = ssa.ValueID(99)
+		if err := p.VerifyAndFreeze(); err == nil {
+			t.Fatal("VerifyAndFreeze accepted OpCall with out-of-range arg ValueID(99)")
+		}
+		if p.IsFrozen() {
+			t.Fatal("failed VerifyAndFreeze must leave Package mutable")
+		}
+	})
+
+	t.Run("InvalidMemTokenID", func(t *testing.T) {
+		p, rec, callID := makePkgWithUnreachableCall()
+		rec.values[callID].mem = ssa.ValueID(99)
+		if err := p.VerifyAndFreeze(); err == nil {
+			t.Fatal("VerifyAndFreeze accepted OpCall with out-of-range mem ValueID(99)")
+		}
+		if p.IsFrozen() {
+			t.Fatal("failed VerifyAndFreeze must leave Package mutable")
+		}
+	})
+
+	t.Run("InvalidOperandWindow", func(t *testing.T) {
+		p, rec, callID := makePkgWithUnreachableCall()
+		rec.values[callID].argOff = uint32(len(rec.args) + 10)
+		if err := p.VerifyAndFreeze(); err == nil {
+			t.Fatal("VerifyAndFreeze accepted OpCall with out-of-range argOff")
+		}
+		if p.IsFrozen() {
+			t.Fatal("failed VerifyAndFreeze must leave Package mutable")
+		}
+	})
+}

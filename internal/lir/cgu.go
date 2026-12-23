@@ -1,5 +1,7 @@
 package lir
 
+import "math"
+
 type Reloc struct {
 	Offset int64
 	Sym    string
@@ -72,11 +74,19 @@ func (c *CGU) AddArrayType(elem TypeID, n int64) TypeID {
 		panic("lir: AddArrayType invalid elem or negative length")
 	}
 	et := &c.types[elem]
+	var size int64
+	if n > 0 && et.size > 0 {
+		if n > math.MaxInt64/et.size {
+			size = -1 // Sentinel caught with a clear overflow error by CGU.Verify / VerifyAggregateLimit.
+		} else {
+			size = et.size * n
+		}
+	}
 	id := TypeID(len(c.types))
 	c.types = append(c.types, physTypeRecord{
 		id:       id,
 		kind:     PhysArray,
-		size:     et.size * n,
+		size:     size,
 		align:    et.align,
 		elemID:   elem,
 		arrayLen: n,

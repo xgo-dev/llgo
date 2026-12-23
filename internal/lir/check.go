@@ -2,62 +2,125 @@ package lir
 
 import (
 	"fmt"
+	"math"
 
 	"github.com/xgo-dev/llgo/internal/ssa"
 )
 
-// Verify enforces Stage 6.5 LIR invariants before Stage 7 backend codegen:
-//   - Valid physical type table (sizes, alignments, element/field TypeIDs);
-//   - Valid globals (unique symbols, valid non-void TypeIDs, alignment, relocs);
-//   - Valid FuncSpecs (unique symbols, valid non-void param/result TypeIDs);
-//   - For every defined function: valid BlockKind arity & controls, BlockInvoke
-//     normal+unwind successors with OpLandingPad as first non-Phi of unwind target,
-//     valid instruction ops/TypeIDs/operand bounds, and ssa.DomTree.VerifySSA.
-func (c *CGU) Verify() error {
+func alignUpChecked(offset, align int64) (int64, bool) {
+	if offset < 0 || align < 1 || align&(align-1) != 0 || offset > math.MaxInt64-(align-1) {
+		return 0, false
+	}
+	return (offset + align - 1) &^ (align - 1), true
+}
+
+// verifyTypes validates CGU.AddrSize and every physical type record in c.types,
+// including PhysPtr width consistency, array/vector element-size multiplication
+// overflow, and struct minimum field-layout size/alignment bounds.
+func (c *CGU) verifyTypes() error {
 	if c == nil {
 		return fmt.Errorf("lir: nil CGU")
 	}
 	if c.AddrSize != 4 && c.AddrSize != 8 {
 		return fmt.Errorf("lir: invalid CGU AddrSize %d (expected 4 or 8)", c.AddrSize)
 	}
-
-	// 1. Validate physical type table.
 	for i := range c.types {
 		r := &c.types[i]
 		if r.id != TypeID(i) {
 			return fmt.Errorf("lir: type[%d] has mismatched id %d", i, r.id)
 		}
-		if r.size < 0 {
-			return fmt.Errorf("lir: type[%d] (%s) has negative size %d", i, r.kind, r.size)
-		}
 		if r.kind != PhysVoid && (r.align < 1 || r.align&(r.align-1) != 0) {
 			return fmt.Errorf("lir: type[%d] (%s) has invalid align %d", i, r.kind, r.align)
 		}
 		switch r.kind {
-		case PhysVoid, PhysI1, PhysI8, PhysI16, PhysI32, PhysI64, PhysF32, PhysF64:
+		case PhysVoid:
+			if r.size != 0 {
+				return fmt.Errorf("lir: type[%d] (void) has non-zero size %d", i, r.size)
+			}
+		case PhysI1, PhysI8, PhysI16, PhysI32, PhysI64, PhysF32, PhysF64:
+			if r.size < 0 {
+				return fmt.Errorf("lir: type[%d] (%s) has negative size %d", i, r.kind, r.size)
+			}
 		case PhysPtr:
 			if r.size != c.AddrSize || r.align != c.AddrSize {
 				return fmt.Errorf("lir: type[%d] PhysPtr (size=%d, align=%d) disagrees with CGU AddrSize %d",
 					i, r.size, r.align, c.AddrSize)
 			}
 		case PhysVec, PhysArray:
-			if !c.ValidTypeID(r.elemID) || c.types[r.elemID].kind == PhysVoid {
+			if !c.ValidTypeID(r.elemID) || r.elemID >= r.id || c.types[r.elemID].kind == PhysVoid {
 				return fmt.Errorf("lir: type[%d] (%s) has invalid elem TypeID %d", i, r.kind, r.elemID)
 			}
 			if r.arrayLen < 0 {
 				return fmt.Errorf("lir: type[%d] (%s) has negative len %d", i, r.kind, r.arrayLen)
 			}
+			elem := &c.types[r.elemID]
+			var wantSize int64
+			if r.arrayLen > 0 && elem.size > 0 {
+				if r.arrayLen > math.MaxInt64/elem.size {
+					return fmt.Errorf("lir: type[%d] (%s) size overflow (%d * %d)", i, r.kind, r.arrayLen, elem.size)
+				}
+				wantSize = r.arrayLen * elem.size
+			}
+			if r.size != wantSize {
+				return fmt.Errorf("lir: type[%d] (%s) declared size %d != %d", i, r.kind, r.size, wantSize)
+			}
+			if r.align < elem.align {
+				return fmt.Errorf("lir: type[%d] (%s) align %d < elem align %d", i, r.kind, r.align, elem.align)
+			}
 		case PhysStruct:
+			if r.size < 0 {
+				return fmt.Errorf("lir: type[%d] (struct) has negative size %d", i, r.size)
+			}
+			var offset int64
+			var maxFieldAlign int64 = 1
 			for fi, fid := range r.fields {
-				if !c.ValidTypeID(fid) || c.types[fid].kind == PhysVoid {
+				if !c.ValidTypeID(fid) || fid >= r.id || c.types[fid].kind == PhysVoid {
 					return fmt.Errorf("lir: struct type[%d] field %d has invalid TypeID %d", i, fi, fid)
 				}
+				ft := &c.types[fid]
+				fa := int64(1)
+				if !r.packed {
+					fa = max(ft.align, 1)
+					maxFieldAlign = max(maxFieldAlign, fa)
+				}
+				var ok bool
+				offset, ok = alignUpChecked(offset, fa)
+				if !ok || ft.size > math.MaxInt64-offset {
+					return fmt.Errorf("lir: struct type[%d] field %d layout size overflow", i, fi)
+				}
+				offset += ft.size
+			}
+			if !r.packed && r.align < maxFieldAlign {
+				return fmt.Errorf("lir: struct type[%d] align %d < max field align %d", i, r.align, maxFieldAlign)
+			}
+			minSize, ok := alignUpChecked(offset, r.align)
+			if !ok {
+				return fmt.Errorf("lir: struct type[%d] aligned size overflow", i)
+			}
+			if r.size < minSize {
+				return fmt.Errorf("lir: struct type[%d] declared size %d < required layout size %d", i, r.size, minSize)
+			}
+			if r.size%r.align != 0 {
+				return fmt.Errorf("lir: struct type[%d] declared size %d is not a multiple of align %d", i, r.size, r.align)
 			}
 		default:
 			return fmt.Errorf("lir: type[%d] has unknown PhysKind %d", i, r.kind)
 		}
 	}
+	return nil
+}
 
+// Verify enforces Stage 6.5 LIR invariants before Stage 7 backend codegen:
+//   - Valid physical type table (sizes, alignments, array overflow, struct layout bounds);
+//   - Valid globals (unique symbols, valid non-void TypeIDs, alignment, relocs);
+//   - Valid FuncSpecs (unique symbols, valid non-void param/result TypeIDs);
+//   - For every defined function: valid BlockKind arity & controls, all-block
+//     operand ValueIDs, BlockInvoke normal+unwind successors with OpLandingPad
+//     as first non-Phi of unwind target, and ssa.DomTree.VerifySSA.
+func (c *CGU) Verify() error {
+	if err := c.verifyTypes(); err != nil {
+		return err
+	}
 	ptrSize := c.AddrSize
 
 	// 2. Validate globals.
@@ -132,74 +195,76 @@ func (c *CGU) Verify() error {
 // materialize or pass an aggregate (`PhysArray` / `PhysStruct`) larger than
 // maxBytes by value. Large aggregates must be manipulated by address
 // (`PhysPtr`, `ParamByVal`/`ParamSRet`, `OpMemcpy`/`OpMemmove`/`OpMemset`,
-// `OpGEP`/`OpFieldPtr`).
+// `OpGEP`/`OpFieldPtr`). The success path performs zero heap allocations.
 func (c *CGU) VerifyAggregateLimit(maxBytes int64) error {
-	if c == nil {
-		return fmt.Errorf("lir: nil CGU")
+	if err := c.verifyTypes(); err != nil {
+		return err
 	}
 	if maxBytes < 0 {
 		return fmt.Errorf("lir: negative scalar aggregate limit %d", maxBytes)
 	}
-	checkType := func(ctx string, tid TypeID) error {
+	nTypes := uint64(len(c.types))
+	isBadType := func(tid TypeID) bool {
+		if uint64(tid) >= nTypes {
+			return true
+		}
+		r := &c.types[tid]
+		return (r.kind == PhysArray || r.kind == PhysStruct) && r.size > maxBytes
+	}
+	typeErr := func(ctx string, tid TypeID) error {
 		if !c.ValidTypeID(tid) {
 			return fmt.Errorf("lir: %s references invalid TypeID %d", ctx, tid)
 		}
 		pt := c.Type(tid)
-		if pt.IsAggregate() && pt.Size() > maxBytes {
-			return fmt.Errorf("lir: %s materializes oversized aggregate %s (%d B > %d B limit); use by-address OpMemcpy/OpMemmove/OpMemset/OpGEP or sret/byval",
-				ctx, pt, pt.Size(), maxBytes)
-		}
-		return nil
+		return fmt.Errorf("lir: %s materializes oversized aggregate %s (%d B > %d B limit); use by-address OpMemcpy/OpMemmove/OpMemset/OpGEP or sret/byval",
+			ctx, pt, pt.Size(), maxBytes)
 	}
 	for _, f := range c.Funcs {
 		if f == nil {
 			continue
 		}
-		nValues := f.NumValues()
-		validVal := func(id ssa.ValueID) bool {
-			return id != ssa.NoValue && uint64(id) < uint64(nValues)
-		}
+		nValues := uint64(len(f.values))
+		nArgs := uint64(len(f.args))
 		for i, p := range f.Spec.Sig.Params {
-			if err := checkType(fmt.Sprintf("%s param[%d]", f.Spec.Sym, i), p.TypeID); err != nil {
-				return err
+			if isBadType(p.TypeID) {
+				return typeErr(fmt.Sprintf("%s param[%d]", f.Spec.Sym, i), p.TypeID)
 			}
 		}
 		for i, rt := range f.Spec.Sig.Results {
-			if err := checkType(fmt.Sprintf("%s result[%d]", f.Spec.Sym, i), rt); err != nil {
-				return err
+			if isBadType(rt) {
+				return typeErr(fmt.Sprintf("%s result[%d]", f.Spec.Sym, i), rt)
 			}
 		}
-		for bi := range f.NumBlocks() {
-			b := f.Block(ssa.BlockID(bi))
-			for vi := range b.NumValues() {
-				vid := b.ValueID(vi)
-				if !validVal(vid) {
-					return fmt.Errorf("lir: %s %s contains invalid ValueID %s", f.Spec.Sym, b.BlockID(), vid)
+		for bi := range f.blocks {
+			b := &f.blocks[bi]
+			for _, vid := range b.values {
+				if vid == ssa.NoValue || uint64(vid) >= nValues {
+					return fmt.Errorf("lir: %s %s contains invalid ValueID %s", f.Spec.Sym, ssa.BlockID(bi), vid)
 				}
-				v := f.Value(vid)
-				if err := checkType(fmt.Sprintf("%s %s %s %v", f.Spec.Sym, b.BlockID(), v.ID, v.Op), v.TypeID); err != nil {
-					return err
+				v := &f.values[vid]
+				if isBadType(v.TypeID) {
+					return typeErr(fmt.Sprintf("%s %s %s %v", f.Spec.Sym, ssa.BlockID(bi), v.ID, v.Op), v.TypeID)
 				}
-				for ai := range v.NumArgs() {
-					argID := v.ArgID(ai)
-					if !validVal(argID) {
-						return fmt.Errorf("lir: %s %s %s %v arg[%d] has invalid ValueID %s", f.Spec.Sym, b.BlockID(), v.ID, v.Op, ai, argID)
+				if uint64(v.argOff)+uint64(v.argLen) > nArgs {
+					return fmt.Errorf("lir: %s %s %s operand slice out of range", f.Spec.Sym, ssa.BlockID(bi), v.ID)
+				}
+				args := f.args[v.argOff : v.argOff+uint32(v.argLen)]
+				for ai, argID := range args {
+					if argID == ssa.NoValue || uint64(argID) >= nValues {
+						return fmt.Errorf("lir: %s %s %s %v arg[%d] has invalid ValueID %s", f.Spec.Sym, ssa.BlockID(bi), v.ID, v.Op, ai, argID)
 					}
-					arg := f.Value(argID)
-					if err := checkType(fmt.Sprintf("%s %s %s %v arg[%d]", f.Spec.Sym, b.BlockID(), v.ID, v.Op, ai), arg.TypeID); err != nil {
-						return err
+					if isBadType(f.values[argID].TypeID) {
+						return typeErr(fmt.Sprintf("%s %s %s %v arg[%d]", f.Spec.Sym, ssa.BlockID(bi), v.ID, v.Op, ai), f.values[argID].TypeID)
 					}
 				}
 			}
-			if b.Kind() == BlockRet {
-				for ci := range b.NumControls() {
-					ctrlID := b.Control(ci)
-					if !validVal(ctrlID) {
-						return fmt.Errorf("lir: %s %s BlockRet control[%d] has invalid ValueID %s", f.Spec.Sym, b.BlockID(), ci, ctrlID)
+			if b.kind == BlockRet {
+				for ci, ctrlID := range b.controls {
+					if ctrlID == ssa.NoValue || uint64(ctrlID) >= nValues {
+						return fmt.Errorf("lir: %s %s BlockRet control[%d] has invalid ValueID %s", f.Spec.Sym, ssa.BlockID(bi), ci, ctrlID)
 					}
-					rv := f.Value(ctrlID)
-					if err := checkType(fmt.Sprintf("%s %s BlockRet control[%d]", f.Spec.Sym, b.BlockID(), ci), rv.TypeID); err != nil {
-						return err
+					if isBadType(f.values[ctrlID].TypeID) {
+						return typeErr(fmt.Sprintf("%s %s BlockRet control[%d]", f.Spec.Sym, ssa.BlockID(bi), ci), f.values[ctrlID].TypeID)
 					}
 				}
 			}

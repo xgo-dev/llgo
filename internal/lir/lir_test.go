@@ -327,3 +327,34 @@ func TestAddValueArgLimitAndRelocBounds(t *testing.T) {
 		t.Fatalf("65,535-arg call failed Verify(): %v", err)
 	}
 }
+
+// BenchmarkVerifyAggregateLimit4096 verifies that CGU.VerifyAggregateLimit
+// allocates zero bytes on the valid scalar hot path.
+func BenchmarkVerifyAggregateLimit4096(b *testing.B) {
+	cgu := NewCGU("bench.agg4096", 8)
+	i64 := cgu.AddType(PhysI64, 8, 8)
+	f := cgu.AddFunc(FuncSpec{
+		Sym: "bench.Add4096",
+		Sig: FuncSig{
+			Params:  []ParamSpec{{TypeID: i64}},
+			Results: []TypeID{i64},
+		},
+	})
+	b0 := f.AddBlock()
+	cur := f.AddValue(b0, OpParam, i64, 0, "x")
+	one := f.AddValue(b0, OpConstInt, i64, 1, "")
+	for range 4096 {
+		cur = f.AddValue(b0, OpIAdd, i64, 0, "", cur, one)
+	}
+	f.SetBlock(b0, BlockRet, []ssa.ValueID{cur}, nil)
+	if err := cgu.Verify(); err != nil {
+		b.Fatalf("CGU.Verify: %v", err)
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		if err := cgu.VerifyAggregateLimit(64); err != nil {
+			b.Fatal(err)
+		}
+	}
+}

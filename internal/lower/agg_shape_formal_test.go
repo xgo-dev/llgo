@@ -138,4 +138,51 @@ func TestFormalGroup8_LargeAggregateLoweringShape(t *testing.T) {
 		}
 		t.Logf("oversized aggregate inline-asm mutant rejected cleanly: %v", err)
 	})
+
+	t.Run("Mutant_UnderSizedStructContaining72BArrayRejected", func(t *testing.T) {
+		cgu := lir.NewCGU("formal.largeagg.liesize.lir", 8)
+		i64 := cgu.AddType(lir.PhysI64, 8, 8)
+		arr9 := cgu.AddArrayType(i64, 9) // 72 bytes
+		// Mutant 4: struct declares size=8 even though its sole [9]i64 field requires 72 B!
+		lyingStruct := cgu.AddStructType(8, 8, false, arr9)
+
+		f := cgu.AddFunc(lir.FuncSpec{
+			Sym: "formal.largeagg.LyingStruct",
+			Sig: lir.FuncSig{Results: []lir.TypeID{i64}},
+		})
+		b0 := f.AddBlock()
+		_ = f.AddValue(b0, lir.OpInlineAsm, lyingStruct, 0, "nop")
+		zero := f.AddValue(b0, lir.OpConstInt, i64, 0, "")
+		f.SetBlock(b0, lir.BlockRet, []ssa.ValueID{zero}, nil)
+
+		if err := cgu.Verify(); err == nil {
+			t.Fatal("CGU.Verify failed to reject struct declaring size=8 with 72 B [9]i64 field")
+		}
+		if err := cgu.VerifyAggregateLimit(lower.MaxScalarAggregateBytes); err == nil {
+			t.Fatal("VerifyAggregateLimit failed to reject struct declaring size=8 with 72 B [9]i64 field")
+		}
+	})
+
+	t.Run("Mutant_OverflowingArraySizeRejected", func(t *testing.T) {
+		cgu := lir.NewCGU("formal.largeagg.overflow.lir", 8)
+		i64 := cgu.AddType(lir.PhysI64, 8, 8)
+		// Mutant 5: 8 * (1<<61) wraps int64 multiplication to 0 if unchecked!
+		overflowArr := cgu.AddArrayType(i64, int64(1)<<61)
+
+		f := cgu.AddFunc(lir.FuncSpec{
+			Sym: "formal.largeagg.OverflowArr",
+			Sig: lir.FuncSig{Results: []lir.TypeID{i64}},
+		})
+		b0 := f.AddBlock()
+		_ = f.AddValue(b0, lir.OpInlineAsm, overflowArr, 0, "nop")
+		zero := f.AddValue(b0, lir.OpConstInt, i64, 0, "")
+		f.SetBlock(b0, lir.BlockRet, []ssa.ValueID{zero}, nil)
+
+		if err := cgu.Verify(); err == nil {
+			t.Fatal("CGU.Verify failed to reject overflowing [1<<61]i64 array type")
+		}
+		if err := cgu.VerifyAggregateLimit(lower.MaxScalarAggregateBytes); err == nil {
+			t.Fatal("VerifyAggregateLimit failed to reject overflowing [1<<61]i64 array type")
+		}
+	})
 }
