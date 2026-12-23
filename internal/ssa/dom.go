@@ -1,0 +1,195 @@
+package ssa
+
+// DomTree holds Cooper-Harvey-Kennedy immediate dominators and dominance frontiers
+// (mirroring cmd/compile/internal/ssa/dom.go).
+type DomTree struct {
+	rpo      []BlockID
+	rpoIndex []int32
+	idom     []BlockID
+	children [][]BlockID
+	frontier [][]BlockID // Populated by ComputeFrontiers
+}
+
+// BuildDomTree computes Cooper-Harvey-Kennedy immediate dominators over f's
+// reachable CFG rooted at f.EntryBlock().
+func BuildDomTree(f FuncView) *DomTree {
+	return BuildDomTreeWithCache(f, nil)
+}
+
+// BuildDomTreeWithCache computes immediate dominators reusing scratch buffers
+// from cache when non-nil.
+func BuildDomTreeWithCache(f FuncView, cache *Cache) *DomTree {
+	n := f.NumBlocks()
+	dt := &DomTree{
+		rpoIndex: make([]int32, n),
+		idom:     make([]BlockID, n),
+		children: make([][]BlockID, n),
+	}
+	for i := range n {
+		dt.rpoIndex[i] = -1
+		dt.idom[i] = NoBlock
+	}
+	if n == 0 {
+		return dt
+	}
+	entry := f.EntryBlock()
+	if uint64(entry) >= uint64(n) {
+		panic("ssa: EntryBlock out of range")
+	}
+
+	// Iterative DFS postorder (matching cmd/compile/internal/ssa.postorderWithNumbering).
+	type blockAndIndex struct {
+		b     BlockID
+		index int
+	}
+	seen := cache.allocBoolSlice(n)
+	postorder := cache.allocBlockSlice(n)
+	stack := make([]blockAndIndex, 0, 32)
+	stack = append(stack, blockAndIndex{b: entry})
+	seen[entry] = true
+	for len(stack) > 0 {
+		tos := len(stack) - 1
+		b := stack[tos].b
+		bv := f.BlockView(b)
+		if i := stack[tos].index; i < bv.NumSuccs() {
+			stack[tos].index++
+			succ := bv.Succ(i)
+			if uint64(succ) < uint64(n) && !seen[succ] {
+				seen[succ] = true
+				stack = append(stack, blockAndIndex{b: succ})
+			}
+			continue
+		}
+		postorder = append(postorder, b)
+		stack = stack[:tos]
+	}
+
+	dt.rpo = make([]BlockID, len(postorder))
+	for i, b := range postorder {
+		pos := len(postorder) - 1 - i
+		dt.rpo[pos] = b
+		dt.rpoIndex[b] = int32(pos)
+	}
+
+	// Cooper-Harvey-Kennedy iterative immediate dominators.
+	dt.idom[entry] = entry
+	intersect := func(b1, b2 BlockID) BlockID {
+		for b1 != b2 {
+			for dt.rpoIndex[b1] > dt.rpoIndex[b2] {
+				b1 = dt.idom[b1]
+			}
+			for dt.rpoIndex[b2] > dt.rpoIndex[b1] {
+				b2 = dt.idom[b2]
+			}
+		}
+		return b1
+	}
+
+	changed := true
+	for changed {
+		changed = false
+		for _, b := range dt.rpo[1:] {
+			bv := f.BlockView(b)
+			newIDom := NoBlock
+			for i := range bv.NumPreds() {
+				p := bv.Pred(i)
+				if uint64(p) >= uint64(n) || dt.idom[p] == NoBlock {
+					continue
+				}
+				if newIDom == NoBlock {
+					newIDom = p
+				} else {
+					newIDom = intersect(p, newIDom)
+				}
+			}
+			if newIDom != NoBlock && dt.idom[b] != newIDom {
+				dt.idom[b] = newIDom
+				changed = true
+			}
+		}
+	}
+
+	for _, b := range dt.rpo[1:] {
+		parent := dt.idom[b]
+		if parent != NoBlock && parent != b {
+			dt.children[parent] = append(dt.children[parent], b)
+		}
+	}
+	return dt
+}
+
+func (d *DomTree) RPO() []BlockID               { return d.rpo }
+func (d *DomTree) IDom(b BlockID) BlockID       { return d.idom[b] }
+func (d *DomTree) Children(b BlockID) []BlockID { return d.children[b] }
+
+// Dominates reports whether reachable block a dominates reachable block b.
+func (d *DomTree) Dominates(a, b BlockID) bool {
+	if d == nil || uint64(a) >= uint64(len(d.rpoIndex)) || uint64(b) >= uint64(len(d.rpoIndex)) {
+		return false
+	}
+	ra := d.rpoIndex[a]
+	rb := d.rpoIndex[b]
+	if ra < 0 || rb < 0 {
+		return false
+	}
+	if a == b {
+		return true
+	}
+	if ra > rb {
+		return false
+	}
+	cur := b
+	for cur != a {
+		next := d.idom[cur]
+		if next == NoBlock || next == cur {
+			return false
+		}
+		if d.rpoIndex[next] < ra {
+			return false
+		}
+		cur = next
+	}
+	return true
+}
+
+// Frontier returns the dominance frontier of block b (populated by ComputeFrontiers).
+func (d *DomTree) Frontier(b BlockID) []BlockID {
+	if d == nil || uint64(b) >= uint64(len(d.frontier)) {
+		return nil
+	}
+	return d.frontier[b]
+}
+
+// ComputeFrontiers populates dominance frontiers for all reachable blocks in f.
+func (d *DomTree) ComputeFrontiers(f FuncView) {
+	n := f.NumBlocks()
+	df := make([][]BlockID, n)
+	hasEdge := make([]map[BlockID]bool, n)
+	for _, b := range d.rpo {
+		bv := f.BlockView(b)
+		if bv.NumPreds() < 2 {
+			continue
+		}
+		for i := range bv.NumPreds() {
+			p := bv.Pred(i)
+			if uint64(p) >= uint64(n) || d.rpoIndex[p] < 0 {
+				continue
+			}
+			runner := p
+			for runner != NoBlock && runner != d.idom[b] {
+				if hasEdge[runner] == nil {
+					hasEdge[runner] = make(map[BlockID]bool)
+				}
+				if !hasEdge[runner][b] {
+					hasEdge[runner][b] = true
+					df[runner] = append(df[runner], b)
+				}
+				if runner == d.idom[runner] {
+					break
+				}
+				runner = d.idom[runner]
+			}
+		}
+	}
+	d.frontier = df
+}

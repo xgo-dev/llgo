@@ -1,0 +1,456 @@
+package goir
+
+import (
+	"crypto/sha256"
+	"maps"
+	"slices"
+	"sync/atomic"
+
+	"github.com/xgo-dev/llgo/types"
+)
+
+// PkgPolicy encapsulates compiling-runtime rules (matching Go's -+ flag rules).
+type PkgPolicy struct {
+	pkgPath string
+}
+
+func (p PkgPolicy) SuppressLoopPreempt() bool {
+	return p.pkgPath == "runtime" || p.pkgPath == "internal/runtime/maps" || p.pkgPath == "internal/runtime/atomic"
+}
+
+func (p PkgPolicy) SkipCrossPkgInline() bool  { return p.pkgPath == "runtime" }
+func (p PkgPolicy) SeedAllFuncsInReach() bool { return p.pkgPath == "runtime" }
+
+// Global describes a package-level variable in Layer-1 GoIR.
+// Initializer bytes are unexported so Derive() shares immutable payloads while
+// SetData allocates a fresh copy.
+type Global struct {
+	Sym     string
+	TypeID  TypeID
+	Storage types.StorageClass // StorageDefault | StorageTLS (//llgointernal:tls) | StorageGLS (//llgointernal:gls)
+	Const   bool
+	Align   int32
+	data    []byte
+}
+
+func (g Global) IsTLS() bool         { return g.Storage == types.StorageTLS }
+func (g Global) IsGLS() bool         { return g.Storage == types.StorageGLS }
+func (g Global) DataLen() int        { return len(g.data) }
+func (g Global) DataByte(i int) byte { return g.data[i] }
+func (g Global) DataCopy() []byte    { return slices.Clone(g.data) }
+func (g *Global) SetData(b []byte)   { g.data = slices.Clone(b) }
+
+// EmbedBlob represents a static //go:embed file payload.
+// Payload bytes and SHA-256 digest are updated together by SetData during
+// single-owner construction; once the owning Package is frozen, all read
+// methods are safe for concurrent reads across workers and derived packages.
+type EmbedBlob struct {
+	Sym       string
+	Name      string
+	data      []byte
+	digest    [32]byte
+	hasDigest bool
+}
+
+func (e EmbedBlob) DataLen() int        { return len(e.data) }
+func (e EmbedBlob) DataByte(i int) byte { return e.data[i] }
+func (e EmbedBlob) DataCopy() []byte    { return slices.Clone(e.data) }
+func (e EmbedBlob) SHA256() [32]byte {
+	if !e.hasDigest {
+		return sha256.Sum256(e.data)
+	}
+	return e.digest
+}
+func (e *EmbedBlob) SetData(b []byte) {
+	e.data = slices.Clone(b)
+	e.digest = sha256.Sum256(e.data)
+	e.hasDigest = true
+}
+
+// LocalEscape records intra-procedural parameter and closure-environment escape masks
+// extracted in Stage 2 and propagated to a whole-program fixed point by Stage 3 IPA.
+type LocalEscape struct {
+	NoEscapeParamMask    uint64 // Bit k: param k does not locally escape
+	RetAliasParamMask    uint64 // Bit k: param k only aliases into return values
+	EnvFieldNoEscapeMask uint64 // Bit f: closure .env field f does not locally escape
+}
+
+// FuncSummary captures local per-function facts needed by Stage 3 pure-metadata IPA.
+type FuncSummary struct {
+	Sym               string
+	DirectCalls       []string    // Direct static call targets
+	IfaceCallSlots    []string    // Canonical interface slot keys invoked dynamically
+	HasIndirectCall   bool        // Invokes an unknown function value/ptr; conservatively forces MaySafepoint & MaySuspend
+	LocalSuspend      bool        // Contains direct suspend site (chan/select/park/yield)
+	LocalSafepoint    bool        // Contains direct GC safepoint (heap alloc, blocking C call, safepoint poll)
+	HasLoop           bool        // Contains a CFG cycle
+	IsRoot            bool        // Entrypoint / init / exported symbol / runtime bridge
+	Escape            LocalEscape // Local parameter & closure-env escape masks
+	FactoryReturnType string      // Concrete type returned via interface (e.g. "*sha256.digest")
+	InlineCost        int32       // Estimated instruction cost for Stage 4 inlining
+	InlineCandidate   bool        // Small body eligible for cross-package inlining
+	InlineBodyHash    [32]byte    // Canonical digest of inline candidate body
+}
+
+func (f FuncSummary) IsLocallyPureLeaf() bool {
+	return !f.LocalSuspend && !f.LocalSafepoint && !f.HasLoop &&
+		!f.HasIndirectCall && len(f.DirectCalls) == 0 && len(f.IfaceCallSlots) == 0
+}
+
+// IfaceImpl records one concrete type boxed into an interface slot within the package.
+type IfaceImpl struct {
+	SlotKey        string // Canonical structural interface method slot key
+	ConcreteMethod string // Concrete implementing method symbol
+}
+
+// RawSummary is the frozen, cacheable L2 per-package IPA metadata produced by Stage 2.
+type RawSummary struct {
+	PkgPath      string
+	Hash         [32]byte
+	Funcs        []FuncSummary
+	BoxedImpls   []IfaceImpl // Concrete types converted to interfaces in this package
+	HasCCallback bool        // True if package exports C->Go callbacks
+}
+
+func cloneFuncSummary(fs FuncSummary) FuncSummary {
+	fs.DirectCalls = slices.Clone(fs.DirectCalls)
+	fs.IfaceCallSlots = slices.Clone(fs.IfaceCallSlots)
+	return fs
+}
+
+func cloneRawSummary(s *RawSummary) *RawSummary {
+	if s == nil {
+		return nil
+	}
+	cp := &RawSummary{
+		PkgPath:      s.PkgPath,
+		Hash:         s.Hash,
+		Funcs:        make([]FuncSummary, len(s.Funcs)),
+		BoxedImpls:   slices.Clone(s.BoxedImpls),
+		HasCCallback: s.HasCCallback,
+	}
+	for i := range s.Funcs {
+		cp.Funcs[i] = cloneFuncSummary(s.Funcs[i])
+	}
+	return cp
+}
+
+func (s *RawSummary) Func(sym string) (FuncSummary, bool) {
+	if s == nil {
+		return FuncSummary{}, false
+	}
+	for i := range s.Funcs {
+		if s.Funcs[i].Sym == sym {
+			return cloneFuncSummary(s.Funcs[i]), true
+		}
+	}
+	return FuncSummary{}, false
+}
+
+// Package holds one stage's Go-semantic SSA IR snapshot.
+// Functions are stored in deterministic insertion order alongside an O(1)
+// symbol-to-index map. Calling Freeze() or Derive() runs full Package.Verify()
+// and permanently freezes p (via atomic.Bool) so downstream stages and parallel
+// build targets can safely share unmodified functions, types, globals, and embeds.
+type Package struct {
+	pkgPath    string
+	wordSize   int64 // Target Go pointer/word storage width (4 or 8)
+	addrSize   int64 // Target physical C address width (4 or 8, <= wordSize)
+	frozen     atomic.Bool
+	parent     *Package
+	baseTypes  int
+	baseSyms   int
+	types      []typeRecord
+	tupleCache map[string]TypeID
+	symbols    []string
+	globals    []Global
+	funcs      []*funcData
+	funcIndex  map[string]int
+	initSyms   []SymID
+	embeds     []EmbedBlob
+	summary    *RawSummary
+}
+
+// NewPackage creates a mutable root Package with the target's Go word width
+// (4 or 8) and physical C address width (4 or 8, <= goWordSize). TypeID(0) is
+// reserved exclusively for TypeMem.
+func NewPackage(pkgPath string, goWordSize, physAddrSize int64) *Package {
+	if goWordSize != 4 && goWordSize != 8 {
+		panic("goir: unsupported Go word size (expected 4 or 8)")
+	}
+	if physAddrSize != 4 && physAddrSize != 8 || physAddrSize > goWordSize {
+		panic("goir: unsupported physical address size")
+	}
+	return &Package{
+		pkgPath:  pkgPath,
+		wordSize: goWordSize,
+		addrSize: physAddrSize,
+		types:    []typeRecord{{id: 0, kind: TypeMem, size: 0, align: 1}},
+	}
+}
+
+// MemType returns the reserved TypeMem TypeID (0) for SSA memory-state tokens.
+func (p *Package) MemType() TypeID {
+	if len(p.types) == 0 || p.types[0].kind != TypeMem {
+		panic("goir: Package must be constructed via NewPackage so TypeMem is reserved at TypeID 0")
+	}
+	return 0
+}
+
+// Freeze runs full Package.Verify() and permanently seals p ONLY if all checks
+// succeed. Panics (leaving p mutable) if any invariant is violated.
+func (p *Package) Freeze() {
+	if p == nil || p.frozen.Load() {
+		return
+	}
+	if err := p.Verify(); err != nil {
+		panic("goir: cannot freeze Package: " + err.Error())
+	}
+	p.frozen.Store(true)
+}
+
+func (p *Package) IsFrozen() bool { return p != nil && p.frozen.Load() }
+
+func (p *Package) requireMutable() {
+	if p == nil {
+		panic("goir: nil Package")
+	}
+	if p.frozen.Load() {
+		panic("goir: cannot mutate frozen Package")
+	}
+}
+
+func (p *Package) layoutWidths() (wordSize, addrSize int64) {
+	ws := p.wordSize
+	if ws == 0 {
+		ws = 8
+	}
+	as := p.addrSize
+	if as == 0 {
+		as = ws
+	}
+	return ws, as
+}
+
+func (p *Package) WordSize() int64 {
+	ws, _ := p.layoutWidths()
+	return ws
+}
+
+func (p *Package) AddrSize() int64 {
+	_, as := p.layoutWidths()
+	return as
+}
+
+func (p *Package) PkgPath() string            { return p.pkgPath }
+func (p *Package) NumTypes() int              { return len(p.types) }
+func (p *Package) validTypeID(id TypeID) bool { return uint64(id) < uint64(len(p.types)) }
+func (p *Package) Type(id TypeID) Type {
+	if !p.validTypeID(id) {
+		panic("goir: Package.Type TypeID out of range")
+	}
+	return Type{pkg: p, id: id}
+}
+func (p *Package) NumSymbols() int          { return len(p.symbols) }
+func (p *Package) validSymID(id SymID) bool { return uint64(id) < uint64(len(p.symbols)) }
+func (p *Package) Symbol(id SymID) string   { return p.symbols[id] }
+func (p *Package) Policy() PkgPolicy        { return PkgPolicy{pkgPath: p.pkgPath} }
+func (p *Package) NumFuncs() int            { return len(p.funcs) }
+func (p *Package) FuncAt(i int) Func        { return Func{rec: p.funcs[i]} }
+func (p *Package) OwnsFunc(f Func) bool     { return p != nil && f.rec != nil && f.rec.pkg == p }
+func (p *Package) NumGlobals() int          { return len(p.globals) }
+func (p *Package) Global(i int) Global      { return p.globals[i] }
+func (p *Package) NumEmbeds() int           { return len(p.embeds) }
+func (p *Package) Embed(i int) EmbedBlob    { return p.embeds[i] }
+func (p *Package) NumInitSyms() int         { return len(p.initSyms) }
+func (p *Package) InitSym(i int) SymID      { return p.initSyms[i] }
+func (p *Package) Summary() *RawSummary     { return cloneRawSummary(p.summary) }
+
+func (p *Package) AddSymbol(sym string) SymID {
+	p.requireMutable()
+	id := SymID(len(p.symbols))
+	p.symbols = append(p.symbols, sym)
+	return id
+}
+
+func (p *Package) AddGlobal(g Global) int {
+	p.requireMutable()
+	p.globals = append(p.globals, g)
+	return len(p.globals) - 1
+}
+
+func (p *Package) SetGlobal(i int, g Global) {
+	p.requireMutable()
+	p.globals[i] = g
+}
+
+func (p *Package) AddEmbed(e EmbedBlob) int {
+	p.requireMutable()
+	p.embeds = append(p.embeds, e)
+	return len(p.embeds) - 1
+}
+
+func (p *Package) SetEmbed(i int, e EmbedBlob) {
+	p.requireMutable()
+	p.embeds[i] = e
+}
+
+func (p *Package) AddInitSym(id SymID) {
+	p.requireMutable()
+	if !p.validSymID(id) {
+		panic("goir: AddInitSym SymID out of range")
+	}
+	p.initSyms = append(p.initSyms, id)
+}
+
+func (p *Package) SetSummary(s *RawSummary) {
+	p.requireMutable()
+	p.summary = cloneRawSummary(s)
+}
+
+func (p *Package) isCompatibleDescendantOf(anc *Package) bool {
+	if p == nil || anc == nil {
+		return false
+	}
+	pWS, pAS := p.layoutWidths()
+	aWS, aAS := anc.layoutWidths()
+	if pWS != aWS || pAS != aAS {
+		return false
+	}
+	minTypes := len(p.types)
+	minSyms := len(p.symbols)
+	for cur := p; cur != nil; cur = cur.parent {
+		if cur == anc {
+			return len(anc.types) <= minTypes && len(anc.symbols) <= minSyms
+		}
+		minTypes = min(minTypes, cur.baseTypes)
+		minSyms = min(minSyms, cur.baseSyms)
+	}
+	return false
+}
+
+// Derive freezes p and returns a new mutable output Package for Stage 4/5
+// transformations retaining unmodified functions zero-clone alongside isolated
+// copies of p's type, symbol, function-index, global, embed, and summary tables.
+func (p *Package) Derive() *Package {
+	if p == nil {
+		return &Package{}
+	}
+	p.Freeze()
+	ws, as := p.layoutWidths()
+	return &Package{
+		pkgPath:    p.pkgPath,
+		wordSize:   ws,
+		addrSize:   as,
+		parent:     p,
+		baseTypes:  len(p.types),
+		baseSyms:   len(p.symbols),
+		types:      slices.Clone(p.types),
+		tupleCache: maps.Clone(p.tupleCache),
+		symbols:    slices.Clone(p.symbols),
+		globals:    slices.Clone(p.globals),
+		funcs:      slices.Clone(p.funcs),
+		funcIndex:  maps.Clone(p.funcIndex),
+		initSyms:   slices.Clone(p.initSyms),
+		embeds:     slices.Clone(p.embeds),
+		summary:    cloneRawSummary(p.summary),
+	}
+}
+
+func (p *Package) sharesPrefixAt(other *Package, id TypeID) bool {
+	if p == nil || other == nil {
+		return false
+	}
+	if p == other {
+		return true
+	}
+	check := func(desc, anc *Package) bool {
+		minTypes := len(desc.types)
+		for cur := desc; cur != nil; cur = cur.parent {
+			if cur == anc {
+				return uint64(id) < uint64(minTypes) && uint64(id) < uint64(len(anc.types))
+			}
+			minTypes = min(minTypes, cur.baseTypes)
+		}
+		return false
+	}
+	return check(p, other) || check(other, p)
+}
+
+func (p *Package) NewFuncBuilder(sym string, sigID TypeID) *FuncBuilder {
+	p.requireMutable()
+	if sym == "" {
+		panic("goir: NewFuncBuilder requires a non-empty symbol name")
+	}
+	if !p.validTypeID(sigID) || p.types[sigID].kind != TypeFunc {
+		panic("goir: NewFuncBuilder requires a valid TypeFunc SigID in target Package")
+	}
+	return &FuncBuilder{
+		rec: &funcData{
+			sym:   sym,
+			sigID: sigID,
+			pkg:   p,
+		},
+	}
+}
+
+func (p *Package) NewFunc(sym string, sigID TypeID) Func {
+	return p.AddFunc(p.NewFuncBuilder(sym, sigID))
+}
+
+func (p *Package) AddFunc(fb *FuncBuilder) Func {
+	p.requireMutable()
+	if fb == nil || fb.rec == nil {
+		panic("goir: AddFunc requires a non-nil FuncBuilder")
+	}
+	if fb.rec.committed {
+		panic("goir: FuncBuilder already committed")
+	}
+	if fb.rec.sym == "" {
+		panic("goir: AddFunc requires a non-empty Func symbol")
+	}
+	if fb.rec.pkg != p {
+		panic("goir: FuncBuilder must be bound to target Package via NewFuncBuilder/CloneVariantInto before AddFunc")
+	}
+	if p.funcIndex == nil {
+		p.funcIndex = make(map[string]int)
+	}
+	if _, exists := p.funcIndex[fb.rec.sym]; exists {
+		panic("goir: duplicate Func symbol in AddFunc (use ReplaceFunc to substitute an existing function)")
+	}
+	fb.rec.committed = true
+	p.funcIndex[fb.rec.sym] = len(p.funcs)
+	p.funcs = append(p.funcs, fb.rec)
+	return Func{rec: fb.rec}
+}
+
+func (p *Package) ReplaceFunc(fb *FuncBuilder) Func {
+	p.requireMutable()
+	if fb == nil || fb.rec == nil {
+		panic("goir: ReplaceFunc requires a non-nil FuncBuilder")
+	}
+	if fb.rec.committed {
+		panic("goir: FuncBuilder already committed")
+	}
+	if fb.rec.pkg != p {
+		panic("goir: FuncBuilder must be bound to target Package via CloneInto before ReplaceFunc")
+	}
+	idx, ok := p.funcIndex[fb.rec.sym]
+	if !ok {
+		panic("goir: ReplaceFunc symbol not found in Package")
+	}
+	fb.rec.committed = true
+	p.funcs[idx] = fb.rec
+	return Func{rec: fb.rec}
+}
+
+func (p *Package) Func(sym string) Func {
+	if p == nil || p.funcIndex == nil {
+		return Func{}
+	}
+	idx, ok := p.funcIndex[sym]
+	if !ok {
+		return Func{}
+	}
+	return Func{rec: p.funcs[idx]}
+}

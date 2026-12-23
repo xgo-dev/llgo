@@ -25,9 +25,9 @@ To allow standalone host testing (with mock memory pages and synthetic object gr
 
 ## 3. Unified Precise Root Protocol (Works Across All 3 Concurrency Modes & All Backends)
 
-1. **Compiler-Lowered Shrink-Wrapped Shadow Stack (`Stage 6.4` in `internal/lower`)**:
+1. **Compiler-Lowered Shrink-Wrapped Shadow Stack (`Stage 6.4` in `internal/lower` + `internal/liveness`)**:
    - Each safepoint-reaching function allocates a minimal stack frame header `{ prev *ShadowFrame, nSlots uint32, nRanges uint32, slots [N]unsafe.Pointer }` linked into the current goroutine's `g.gcFrame`.
-   - `internal/ssa` liveness analysis keeps only pointers live across an actual safepoint, deduplicates interior pointers / single-base PHIs into one base root, skips non-heap & immutable caller-rooted args, sinks `gcPush`/`gcPop` off non-safepoint fast paths (shrink-wrapping), and omits shadow frames completely for `MaySafepoint=false` leaves.
+   - `internal/liveness` (backed by `internal/ssa` and `internal/bitvec`, strictly on Layer-2 `lir`) keeps only pointers live across an actual safepoint, deduplicates interior pointers / single-base PHIs into one base root, skips non-heap & immutable caller-rooted args, sinks `gcPush`/`gcPop` off non-safepoint fast paths (shrink-wrapping), and omits shadow frames completely for `MaySafepoint=false` leaves.
    - **Compiler-Guaranteed `runtime.KeepAlive` & `//go:uintptrescapes`**: Extends SSA root liveness explicitly up to the `KeepAlive` barrier so pointers cast to `uintptr` for syscall/C boundaries remain rooted across intervening safepoints.
 2. **Uniform Scanning Across Concurrency Models & Shared Coro Frame ABI**:
    - `stackless`: scans active `g.gcFrame` chains on running `M`s + exact heap/`cframe` coroutine frames using the shared, target-parameterized `gc.CoroFrameABIForTarget(goWordSize, physAddrSize)` layout keyed by Go pointer-storage word width (**24B** on 64-bit native & Wasm32 W32/J32/J64 where `WordSize=8`, **16B** on ILP32 targets `386`/`Cortex-M`/`riscv32` where `WordSize=4`; `PtrBitmap` bit 0 set for `Child @0` with pointer-first slot packing) cross-tested by [internal/coro/abi_test.go](../../../internal/coro/abi_test.go) (dead pointer slots are zeroed prior to suspend).

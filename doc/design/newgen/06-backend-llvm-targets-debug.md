@@ -85,7 +85,7 @@ Powered by `stackless` coroutines and `gc=tiny` (dynamic SRAM 16B bitmap) or `gc
 ---
 
 ## 6. Unified Debugging & Binary Inspection Ecosystem
-- **Full DWARF v5**: Accurate line tables, `InlTree` inline call stacks, and coroutine frame variable mapping (`DW_OP_plus_uconst` relative to frame pointer).
+- **Full DWARF v5 (`internal/dwarfgen`)**: Accurate line tables, `InlTree` inline call stacks, and coroutine frame variable mapping (`DW_OP_plus_uconst` relative to frame pointer), attached strictly on Layer-2 `lir` via [internal/dwarfgen/dwarfgen.go](../../../internal/dwarfgen/dwarfgen.go).
 - **External `.pcln` & Stripped Binaries**: Optional detached `.pcln` symbol files for minimal production binaries with post-mortem symbolization (`llgo tool symbolize`).
 - **Unified `llgo debug` Command (4 Debug Backends)**:
   - Builds with DWARF and auto-dispatches across **Native** (`lldb` 18+ / Apple LLDB or GNU `gdb` 12+ with embedded Python `llgo_debug_plugin.py` providing `goroutines`, `go-bt`, and Go `string`/`slice`/`map`/`iface` pretty-printers), **Embedded** (OpenOCD + GDB remote), **WASI** (`wasmtime` DWARF), and **Browser** (built-in local HTTP server + SourceMap v3 / external DWARF DevTools session), alongside direct `llgo gdb` and `llgo lldb` subcommands.

@@ -56,17 +56,26 @@ var newGenLayerRules = map[string]layerRule{
 	"packages":  {allowedModuleImports: []string{"diag", "directive", "target", "toolchain", "types"}},
 	"build":     {allowedModuleImports: []string{"diag", "directive", "target", "toolchain", "types", "packages"}},
 
-	// Internal strictly one-way compiler pipeline
-	"internal/parser":  {allowedModuleImports: []string{"diag", "directive"}},
-	"internal/cgo":     {allowedModuleImports: []string{"diag", "directive", "target", "toolchain", "internal/parser"}},
-	"internal/ssa":     {stdlibOnly: true},
-	"internal/goir":    {allowedModuleImports: []string{"directive", "types", "internal/ssa"}},
-	"internal/ipa":     {allowedModuleImports: []string{"internal/goir"}},
-	"internal/opt":     {allowedModuleImports: []string{"directive", "target", "internal/ssa", "internal/goir", "internal/ipa"}},
-	"internal/coro":    {allowedModuleImports: []string{"internal/ssa", "internal/goir", "internal/ipa", "internal/runtime/gc"}},
-	"internal/lower":   {allowedModuleImports: []string{"directive", "target", "internal/ssa", "internal/goir", "internal/ipa", "internal/lir", "internal/runtime/gc"}},
-	"internal/lir":     {allowedModuleImports: []string{"internal/ssa"}},
-	"internal/backend": {allowedModuleImports: []string{"internal/lir", "target"}},
+	// Internal strictly one-way compiler pipeline (aligned with cmd/compile/internal/*)
+	"internal/bitvec":       {stdlibOnly: true},
+	"internal/parser":       {allowedModuleImports: []string{"diag", "directive"}},
+	"internal/cgo":          {allowedModuleImports: []string{"diag", "directive", "target", "toolchain", "internal/parser"}},
+	"internal/ssa":          {allowedModuleImports: []string{"internal/bitvec"}},
+	"internal/goir":         {allowedModuleImports: []string{"directive", "types", "internal/ssa"}},
+	"internal/ipa":          {allowedModuleImports: []string{"internal/goir"}},
+	"internal/devirtualize": {allowedModuleImports: []string{"internal/goir", "internal/ipa"}},
+	"internal/inline":       {allowedModuleImports: []string{"internal/ssa", "internal/goir", "internal/ipa"}},
+	"internal/escape":       {allowedModuleImports: []string{"internal/ssa", "internal/goir", "internal/ipa"}},
+	"internal/prove":        {allowedModuleImports: []string{"internal/ssa", "internal/goir"}},
+	"internal/opt":          {allowedModuleImports: []string{"directive", "target", "internal/ssa", "internal/goir", "internal/ipa", "internal/devirtualize", "internal/inline", "internal/escape", "internal/prove"}},
+	"internal/coro":         {allowedModuleImports: []string{"internal/bitvec", "internal/ssa", "internal/goir", "internal/ipa", "internal/runtime/gc"}},
+	"internal/reflectdata":  {allowedModuleImports: []string{"directive", "target", "internal/goir", "internal/lir"}},
+	"internal/staticdata":   {allowedModuleImports: []string{"internal/goir", "internal/lir"}},
+	"internal/liveness":     {allowedModuleImports: []string{"internal/bitvec", "internal/ssa", "internal/lir", "internal/runtime/gc"}},
+	"internal/dwarfgen":     {allowedModuleImports: []string{"target", "internal/lir"}},
+	"internal/lower":        {allowedModuleImports: []string{"directive", "target", "internal/bitvec", "internal/ssa", "internal/goir", "internal/ipa", "internal/lir", "internal/runtime/gc", "internal/reflectdata", "internal/staticdata", "internal/liveness", "internal/dwarfgen"}},
+	"internal/lir":          {allowedModuleImports: []string{"internal/ssa"}},
+	"internal/backend":      {allowedModuleImports: []string{"internal/lir", "target"}},
 	"internal/backend/llvm": {
 		allowedModuleImports: []string{"internal/lir", "internal/backend", "target"},
 		allowCGo:             true,
@@ -259,6 +268,24 @@ func TestArchGuardrailRejectsCounterexamples(t *testing.T) {
 		got := checkImportBoundaries(tmp)
 		if len(got) == 0 {
 			t.Fatal("expected guardrail to reject internal/lower importing internal/opt, got 0 violations")
+		}
+	})
+
+	t.Run("liveness_import_goir", func(t *testing.T) {
+		tmp := t.TempDir()
+		writeFile(t, tmp, "internal/liveness/bad.go", "package liveness\nimport _ \"github.com/xgo-dev/llgo/internal/goir\"\n")
+		got := checkImportBoundaries(tmp)
+		if len(got) == 0 {
+			t.Fatal("expected guardrail to reject internal/liveness importing internal/goir, got 0 violations")
+		}
+	})
+
+	t.Run("escape_import_coro", func(t *testing.T) {
+		tmp := t.TempDir()
+		writeFile(t, tmp, "internal/escape/bad.go", "package escape\nimport _ \"github.com/xgo-dev/llgo/internal/coro\"\n")
+		got := checkImportBoundaries(tmp)
+		if len(got) == 0 {
+			t.Fatal("expected guardrail to reject internal/escape importing internal/coro, got 0 violations")
 		}
 	})
 

@@ -126,7 +126,7 @@ func TestArgIDBoundsCheckAndFuncCloneIsolation(t *testing.T) {
 		sigID: origSig,
 		pkg:   src,
 		blocks: []blockData{
-			{id: 0, values: []ssa.ValueID{1, 2, 3}, term: TermRet, termArgs: []ssa.ValueID{2}},
+			{id: 0, values: []ssa.ValueID{1, 2, 3}, kind: BlockRet, controls: []ssa.ValueID{2}},
 		},
 		args: []ssa.ValueID{1, 2}, // val2 owns args[0:1]={1}, val3 owns args[1:2]={2}
 		values: []valueData{
@@ -223,9 +223,9 @@ func TestKeepSuccHighFanInSwitchNoQuadraticArenaBloat(t *testing.T) {
 		cases[i] = SwitchCase{Value: int64(i + 1), Target: bJoin}
 	}
 
-	fb.SetTerm(b0, Switch(tag, bJoin, cases...))
+	fb.SetBlock(b0, Switch(tag, bJoin, cases...))
 	phi := fb.AddPhi(bJoin, i64, phiArgs...)
-	fb.SetTerm(bJoin, Ret(phi))
+	fb.SetBlock(bJoin, Ret(phi))
 
 	arenaBefore := len(fb.rec.args)
 	if arenaBefore != totalEdges {
@@ -246,6 +246,12 @@ func TestKeepSuccHighFanInSwitchNoQuadraticArenaBloat(t *testing.T) {
 	}
 	if got := fn.Value(phi).ArgID(0); got != phiArgs[keepIdx] {
 		t.Fatalf("KeepSucc(%d) selected phi arg v%d, want v%d", keepIdx, got, phiArgs[keepIdx])
+	}
+	// Verify cross-linked Edge invariants directly after KeepSucc.
+	se := fn.Block(b0).SuccEdge(0)
+	pe := fn.Block(bJoin).PredEdge(0)
+	if se.Block() != bJoin || se.Index() != 0 || pe.Block() != b0 || pe.Index() != 0 {
+		t.Fatalf("broken Edge cross-link after KeepSucc: succ=%s pred=%s", se, pe)
 	}
 
 	// Cloning into a derived package packs ONLY the single live Phi operand!

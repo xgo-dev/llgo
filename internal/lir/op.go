@@ -1,0 +1,214 @@
+package lir
+
+import "fmt"
+
+type CallConv uint8
+
+const (
+	CCGo CallConv = iota
+	CCC
+	CCStdcall
+	CCWasm
+	CCPreserveMost // Cold runtime slow paths (gc alloc slow, panic)
+)
+
+type Linkage uint8
+
+const (
+	LinkExternal Linkage = iota
+	LinkInternal
+	LinkPrivate
+	LinkOnceODR
+	LinkWeak
+	LinkAvailableExternally
+)
+
+type Visibility uint8
+
+const (
+	VisDefault Visibility = iota
+	VisHidden
+)
+
+type FuncAttr uint32
+
+const (
+	AttrNoInline FuncAttr = 1 << iota
+	AttrAlwaysInline
+	AttrCold
+	AttrOptSize
+	AttrNoUnwind
+	AttrPreserveFP
+	AttrNoReturn
+)
+
+type ParamAttr uint16
+
+const (
+	ParamSRet      ParamAttr = 1 << iota // Struct return pointer
+	ParamByVal                           // Pass aggregate by value on stack
+	ParamNoCapture                       // Pointer does not escape callee
+	ParamReadOnly                        // Memory referenced by pointer is read-only
+	ParamSwiftSelf                       // Closure env / MakeFunc context register (X20/R13)
+)
+
+type ParamSpec struct {
+	TypeID    TypeID
+	Attr      ParamAttr
+	ByValSize int64 // Valid iff IsByVal()
+}
+
+func (p ParamSpec) IsSRet() bool      { return p.Attr&ParamSRet != 0 }
+func (p ParamSpec) IsByVal() bool     { return p.Attr&ParamByVal != 0 }
+func (p ParamSpec) IsNoCapture() bool { return p.Attr&ParamNoCapture != 0 }
+func (p ParamSpec) IsReadOnly() bool  { return p.Attr&ParamReadOnly != 0 }
+func (p ParamSpec) IsSwiftSelf() bool { return p.Attr&ParamSwiftSelf != 0 }
+
+type FuncSig struct {
+	CallConv CallConv
+	Variadic bool
+	Params   []ParamSpec
+	Results  []TypeID // 0, 1, or small register-return tuple
+}
+
+type SectionAttr struct {
+	Kind     uint8  // 0=Default, 1=Startup, 2=Ctor, 3=Named
+	Priority uint16 // Valid for Ctor
+	Name     string // Valid for Named
+}
+
+type PlatformAttr struct {
+	WasmImportMod  string
+	WasmImportName string
+	WasmExportName string
+	TargetFeatures string // e.g. "+avx2" for FMV clones
+}
+
+// FuncSpec is the slim, backend-agnostic function contract.
+type FuncSpec struct {
+	Sym      string
+	Sig      FuncSig
+	Linkage  Linkage
+	Vis      Visibility
+	Attr     FuncAttr
+	Section  SectionAttr
+	Platform PlatformAttr
+}
+
+func (s *FuncSpec) HasAttr(a FuncAttr) bool { return s.Attr&a != 0 }
+func (s *FuncSpec) IsNoUnwind() bool        { return s.HasAttr(AttrNoUnwind) }
+func (s *FuncSpec) IsCold() bool            { return s.HasAttr(AttrCold) }
+func (s *FuncSpec) IsExported() bool        { return s.Linkage == LinkExternal && s.Vis == VisDefault }
+
+// Op enumerates strictly physical low-level SSA operations (zero Go/Coro/Defer ops).
+type Op uint16
+
+const (
+	OpInvalid Op = iota
+
+	// SSA & constants
+	OpParam
+	OpPhi
+	OpConstInt
+	OpConstFloat
+	OpConstNull
+	OpConstZero
+	OpUndef
+	OpSymAddr
+
+	// Physical memory
+	OpStackAlloc
+	OpLoad
+	OpStore
+	OpGEP
+	OpFieldPtr
+	OpMemcpy
+	OpMemmove
+	OpMemset
+
+	// Integer & float arithmetic, bitwise, compare & physical casts
+	OpIAdd
+	OpISub
+	OpIMul
+	OpSDiv
+	OpUDiv
+	OpSRem
+	OpURem
+	OpFAdd
+	OpFSub
+	OpFMul
+	OpFDiv
+	OpFNeg
+	OpAnd
+	OpOr
+	OpXor
+	OpShl
+	OpLShr
+	OpAShr
+	OpICmp
+	OpFCmp // Predicate in AuxInt
+	OpZExt
+	OpSExt
+	OpTrunc
+	OpFPToSI
+	OpFPToUI
+	OpSIToFP
+	OpUIToFP
+	OpFPExt
+	OpFPTrunc
+	OpPtrToInt
+	OpIntToPtr
+	OpBitCast
+	OpSelect
+	OpSelectN
+	OpInsertValue
+
+	// Hardware atomics, fences, SIMD & LLVM intrinsics
+	OpAtomicLoad
+	OpAtomicStore
+	OpAtomicRMW
+	OpAtomicCmpXchg
+	OpFence
+	OpSIMD          // Fixed-vector hardware op (sub-op in AuxInt)
+	OpHWIntrinsic   // Portable hardware op (ctpop, ctlz, cttz, bswap, fshl, sqrt, fma, ...)
+	OpLLVMIntrinsic // Dynamic `llvm.<name>` intrinsic (AuxSym holds overload name)
+
+	// Calls, inline asm & DWARF EH
+	OpCall
+	OpCallIndirect
+	OpInlineAsm
+	OpLandingPad // Must be first non-phi instruction in unwind target block
+	OpResume     // Re-propagate uncaught foreign/Go exception
+)
+
+// BlockKind classifies physical basic-block terminators (mirroring cmd/compile/internal/ssa.BlockKind).
+type BlockKind uint8
+
+const (
+	BlockInvalid BlockKind = iota
+	BlockPlain
+	BlockIf
+	BlockSwitch
+	BlockInvoke // Call/CallIndirect with NormalTarget (Succs[0]) & UnwindTarget (Succs[1])
+	BlockRet
+	BlockUnreachable
+)
+
+func (k BlockKind) String() string {
+	switch k {
+	case BlockPlain:
+		return "Plain"
+	case BlockIf:
+		return "If"
+	case BlockSwitch:
+		return "Switch"
+	case BlockInvoke:
+		return "Invoke"
+	case BlockRet:
+		return "Ret"
+	case BlockUnreachable:
+		return "Unreachable"
+	default:
+		return fmt.Sprintf("BlockKind(%d)", k)
+	}
+}

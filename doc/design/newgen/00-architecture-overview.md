@@ -29,7 +29,11 @@ This document defines the top-level architecture, non-negotiable invariants, 7-p
 1. **Strictly Forward-Only Cross-Stage Pipeline, Explicit IR Ownership & Automated Boundary Enforcement**:
    - Every stage consumes a **frozen, read-only snapshot** from the preceding stage and emits a canonical, strictly lower-level artifact (`types.Package` → `Canonical goir.Package` → `ipa.ProgramFacts` → `Opt goir.Package` → `Coro goir.Package` → `lir.CGU` → `Object`).
    - **Cross-Stage vs. Intra-Stage Rules**: Cross-stage flow is strictly one-way (`lower` never calls back into `opt` or `coro`). Within a single stage (e.g., inside Stage 4 `opt` after inlining), passes derive a mutable target package (`dst := src.Derive()`, which automatically freezes `src`, retains unmodified functions zero-clone, and isolates type/symbol/global/embed tables), obtain single-owner `*goir.FuncBuilder` clones bound explicitly to `dst` (`fn.CloneInto(dst)` or `fn.CloneVariantInto(dst, newSym, opts)` with lineage verification), commit them via `dst.ReplaceFunc(fb)` / `dst.AddFunc(fb)` (sealing the builder), and freeze `dst` on exit. Frozen packages never expose raw writable backing slices (`Func.Blocks()` is omitted) and return immutable value handles for `goir.Type`, `goir.Func`, `goir.Block`, `goir.Value`, and `lir.PhysType`.
-   - **Mechanical Layer-Boundary Enforcement (`internal/arch_test.go`)**: Because `go build` only rejects import cycles and does not forbid illegal acyclic layer skips (such as `internal/lower` importing `internal/opt`), [internal/arch_test.go](../../../internal/arch_test.go) parses imports across all NewGen packages in `go test` and fails CI on any disallowed edge or LLVM transitive import in public packages.
+   - **Mechanical Layer-Boundary Enforcement (`internal/arch_test.go`)**: Because `go build` only rejects import cycles and does not forbid illegal acyclic layer skips (such as `internal/lower` importing `internal/opt`, `internal/liveness` importing `internal/goir`, or `internal/escape` importing `internal/coro`), [internal/arch_test.go](../../../internal/arch_test.go) parses imports across all NewGen packages in `go test` and fails CI on any disallowed edge or LLVM transitive import in public packages.
+   - **Go Compiler (`cmd/compile`) Alignment & Coding Conventions**:
+     - **Package & File Structure**: Internal packages and files mirror `cmd/compile/internal/*` (`internal/bitvec`, `internal/ssa/{ssa,dom,check,loop,live}.go`, `internal/goir/{op,type,value,block,func,pkg,check,print}.go`, `internal/devirtualize`, `internal/inline`, `internal/escape`, `internal/prove`, `internal/opt/compile.go`, `internal/reflectdata`, `internal/staticdata`, `internal/liveness`, `internal/dwarfgen`, `internal/lir/{type,op,func,cgu}.go`) so engineers familiar with Go's compiler navigate immediately.
+     - **IR & Pass Idioms**: Cross-linked `Edge{Block, Index}` (`b.Succs[i] ↔ c.Preds[j]`), `BlockKind` (`BlockPlain`/`BlockIf`/`BlockSwitch`/`BlockRet`/`BlockExit`/`BlockUnreachable`) with `Controls`, `OpSelectN`, `IsMemory()`/`MemoryArg()`, `Type.Identical`, `checkFunc`/`memCheck`, canonical `String()`/`LongString()` SSA printing, `compile.go`-style pass table, `-d=checkir`, `-m` opt diagnostics, `LLGOSSAFUNC` phase dumps, and reusable per-worker `ssa.Cache` + `ssa.SparseSet` buffers.
+     - **Coding Style**: Short idiomatic Go receivers (`f`, `b`, `v`, `t`, `p`, `e`), flat early returns, `fmt.Stringer` on core IR enums/handles, and direct behavioral cross-checks against stdlib `go/types`.
    - All public APIs and internal IR layers follow an **object-oriented, method-first design** backed by cache-friendly arenas: semantic properties belong directly on the owning entity (`typ.HasHostLayout()`, `typ.CallConv()`, `obj.LinkSpec()`, `fn.Verify()`, `fn.DomTree()`, `facts.Func(sym).MaySuspend()`, `cgu.Verify()`).
    - **Monotonically Shrinking Op Dialects**: Each stage boundary executes a mandatory verifier asserting that eliminated high-level operations no longer appear.
 2. **Standard-Library Go Frontend**:
@@ -160,15 +164,24 @@ xgo-dev/llgo (dev)
 ├── build/                        # [Public L3] Programmatic build/test API (zero LLVM transitive dep)
 ├── targets/                      # Built-in native, Wasm, and MCU target JSON / linker-script / boot files
 └── internal/
+    ├── bitvec/                   # Shared compact bitvectors (mirroring cmd/compile/internal/bitvec)
     ├── parser/                   # Stage 1: stdlib go/parser + directive + #cgo llgo + //go:embed + asm GLOBL
     ├── cgo/                      # Stage 1: Direct C-ABI rewrite + closure elision + Go 1.28 cgo -binding
-    ├── ssa/                      # Shared read-only CFG/DomTree/LoopInfo/Liveness/Cloner library
-    ├── goir/                     # Stage 2: Layer 1 Go-semantic SSA + L2 RawSummary + compiling-runtime policy
+    ├── ssa/                      # Shared read-only CFG/DomTree/Loop/Liveness/SparseSet/Cache library (ssa, dom, check, loop, live)
+    ├── goir/                     # Stage 2: Layer 1 Go-semantic SSA (op, type, value, block, func, pkg, check, print) + L2 RawSummary
     ├── ipa/                      # Stage 3: Pure-metadata whole-program fixed-point -> Frozen ProgramFacts
-    ├── opt/                      # Stage 4: Single-pass forward mid-end optimization (+ optional specialize)
+    ├── devirtualize/             # Stage 4.1: RTA, factory-return & guarded WPD devirtualization (cmd/compile/internal/devirtualize)
+    ├── inline/                   # Stage 4.2: Unified intra- & cross-package cost-model inliner (cmd/compile/internal/inline)
+    ├── escape/                   # Stage 4.3: Single-pass post-inline escape analysis (cmd/compile/internal/escape)
+    ├── prove/                    # Stage 4.4: Poset-based BCE & nilcheck elimination (cmd/compile/internal/ssa/prove.go)
+    ├── opt/                      # Stage 4: Pass driver (compile.go pass table, -d=checkir, LLGOSSAFUNC, FMV, strip-mining)
     ├── coro/                     # Stage 5: Pluggable concurrency lowering (stackless/stackful/pthread)
-    ├── lower/                    # Stage 6: Monotonic goir -> lir lowering (RTTI/EqHash/CABI/CFence/EH/GC)
-    ├── lir/                      # Stage 6: Layer 2 backend-agnostic SSA + slim FuncSpec + Verify
+    ├── reflectdata/              # Stage 6.1: RTTI descriptors, synthesized Eq/Hash, interface vtables (cmd/compile/internal/reflectdata)
+    ├── staticdata/               # Stage 6.1: Globals, //go:embed blobs, pkginit tables (cmd/compile/internal/staticdata)
+    ├── liveness/                 # Stage 6.4: Layer-2 LIR safepoint pointer liveness & GC stack maps (cmd/compile/internal/liveness)
+    ├── dwarfgen/                 # Stage 6: DWARF variable, coroutine frame & inlined-call info (cmd/compile/internal/dwarfgen)
+    ├── lower/                    # Stage 6: Monotonic goir -> lir lowering driver (composes reflectdata, staticdata, liveness, dwarfgen)
+    ├── lir/                      # Stage 6: Layer 2 backend-agnostic SSA (type, op, func, cgu) + slim FuncSpec + Verify
     ├── backend/llvm/             # Stage 7: Dual LLVM adapters (Go bindings vs. ~3k LOC C++ shim + WPD)
     ├── plan9asm/                 # Stage 7: GOROOT Plan 9 assembly compilation
     ├── dag/                      # Unified priority Action DAG + 4-layer cache + CGU sharding + backpressure

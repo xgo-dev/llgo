@@ -1,0 +1,450 @@
+package goir
+
+import (
+	"fmt"
+
+	"github.com/xgo-dev/llgo/internal/ssa"
+)
+
+// Verify performs complete read-only publication validation across p:
+//  1. All forward-declared named types have been completed.
+//  2. All same-package OpCall sites match their callee's current signature.
+//  3. Every defined function passes checkFunc (block kinds, cross-linked edges,
+//     OpParam/OpInitMem/OpPhi/OpSelectN invariants, ssa.VerifySSA, and memCheck).
+func (p *Package) Verify() error {
+	if p == nil {
+		return nil
+	}
+	for i := range p.types {
+		if p.types[i].incomplete {
+			return fmt.Errorf("goir: incomplete forward-declared type %q (TypeID %d)", p.types[i].name, i)
+		}
+	}
+	if err := p.VerifyCalls(); err != nil {
+		return err
+	}
+	for _, r := range p.funcs {
+		if err := checkFunc(Func{rec: r}); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// VerifyCalls checks that every OpCall in p obeys Go-SSA memory threading and
+// matches its resolved same-package callee's current signature.
+func (p *Package) VerifyCalls() error {
+	if p == nil {
+		return nil
+	}
+	for _, r := range p.funcs {
+		f := Func{rec: r}
+		for vi := range r.values {
+			vd := &r.values[vi]
+			if vd.op != OpCall {
+				continue
+			}
+			v := Value{rec: vd, fn: r}
+			if vd.mem == ssa.NoValue {
+				return fmt.Errorf("goir: %s %s missing required TypeMem input", f.Sym(), v)
+			}
+			memVal := f.Value(vd.mem)
+			if !memVal.IsMemory() {
+				return fmt.Errorf("goir: %s %s memory arg %s has type %s, want mem",
+					f.Sym(), v, vd.mem, memVal.Type())
+			}
+			for i := range v.NumArgs() {
+				argVal := v.Arg(i)
+				if isNonDataKind(argVal.Type().Kind()) {
+					return fmt.Errorf("goir: %s %s arg %d has disallowed type %s",
+						f.Sym(), v, i, argVal.Type())
+				}
+			}
+
+			calleeSym := v.SymName()
+			callee := p.Func(calleeSym)
+			if !callee.Valid() {
+				continue // Cross-package or external symbol; verified via IPA/import metadata.
+			}
+			sig := callee.Sig()
+			nParams := sig.NumParams()
+			gotArgs := v.NumArgs()
+			isNativeVariadic := sig.IsNativeFunc() && sig.IsVariadic()
+			if isNativeVariadic {
+				if gotArgs < nParams {
+					return fmt.Errorf("goir: %s %s call to variadic native %s passes %d args, want at least %d",
+						f.Sym(), v, calleeSym, gotArgs, nParams)
+				}
+			} else if gotArgs != nParams {
+				return fmt.Errorf("goir: %s %s call to %s passes %d args, want %d",
+					f.Sym(), v, calleeSym, gotArgs, nParams)
+			}
+			for i := range nParams {
+				argVal := v.Arg(i)
+				if !typesIdentical(argVal.Type(), sig.Param(i)) {
+					return fmt.Errorf("goir: %s %s call to %s arg %d type %s, want %s",
+						f.Sym(), v, calleeSym, i, argVal.Type(), sig.Param(i))
+				}
+			}
+
+			nResults := sig.NumResults()
+			if nResults == 0 {
+				if !v.IsMemory() {
+					return fmt.Errorf("goir: %s %s void call to %s has type %s, want mem",
+						f.Sym(), v, calleeSym, v.Type())
+				}
+			} else {
+				resTuple := v.Type()
+				if !resTuple.IsTuple() || resTuple.NumTupleElems() != nResults+1 || !resTuple.TupleElem(nResults).IsMemory() {
+					return fmt.Errorf("goir: %s %s call to %s has type %s, want (%d results, mem)",
+						f.Sym(), v, calleeSym, resTuple, nResults)
+				}
+				for i := range nResults {
+					if !typesIdentical(resTuple.TupleElem(i), sig.Result(i)) {
+						return fmt.Errorf("goir: %s %s call to %s result %d type %s, want %s",
+							f.Sym(), v, calleeSym, i, resTuple.TupleElem(i), sig.Result(i))
+					}
+				}
+			}
+		}
+	}
+	return nil
+}
+
+// checkFunc validates all GoIR, CFG cross-link, SSA, and linear-memory invariants
+// of f (mirroring cmd/compile/internal/ssa/check.go).
+func checkFunc(f Func) error {
+	if !f.Valid() {
+		return fmt.Errorf("goir: invalid Func")
+	}
+	if f.IsDecl() {
+		return nil
+	}
+	r := f.rec
+	sig := f.Sig()
+	seenParamIdx := make(map[int64]bool, sig.NumParams())
+
+	for bi := range r.blocks {
+		b := &r.blocks[bi]
+		bid := ssa.BlockID(bi)
+
+		// Verify exact bidirectional Edge cross-links (cmd/compile/internal/ssa/check.go).
+		for i, pe := range b.preds {
+			if uint64(pe.b) >= uint64(len(r.blocks)) || pe.i < 0 || pe.i >= len(r.blocks[pe.b].succs) {
+				return fmt.Errorf("goir: %s %s pred[%d] edge %s out of range", f.Sym(), bid, i, pe)
+			}
+			if se := r.blocks[pe.b].succs[pe.i]; se.b != bid || se.i != i {
+				return fmt.Errorf("goir: %s %s pred/succ not crosslinked (%d:%s vs %d:%s)", f.Sym(), bid, i, pe, se.i, se.b)
+			}
+		}
+		for i, se := range b.succs {
+			if uint64(se.b) >= uint64(len(r.blocks)) || se.i < 0 || se.i >= len(r.blocks[se.b].preds) {
+				return fmt.Errorf("goir: %s %s succ[%d] edge %s out of range", f.Sym(), bid, i, se)
+			}
+			if pe := r.blocks[se.b].preds[se.i]; pe.b != bid || pe.i != i {
+				return fmt.Errorf("goir: %s %s succ/pred not crosslinked (%d:%s vs %d:%s)", f.Sym(), bid, i, se, pe.i, pe.b)
+			}
+		}
+
+		switch b.kind {
+		case BlockPlain:
+			if len(b.controls) != 0 || len(b.succs) != 1 || len(b.swCases) != 0 {
+				return fmt.Errorf("goir: %s %s BlockPlain invalid shape", f.Sym(), bid)
+			}
+		case BlockIf:
+			if len(b.controls) != 1 || len(b.succs) != 2 || len(b.swCases) != 0 {
+				return fmt.Errorf("goir: %s %s BlockIf invalid shape", f.Sym(), bid)
+			}
+			if f.Value(b.controls[0]).Type().Kind() != TypeBool {
+				return fmt.Errorf("goir: %s %s BlockIf cond must be bool", f.Sym(), bid)
+			}
+		case BlockSwitch:
+			if len(b.controls) != 1 || len(b.succs) != 1+len(b.swCases) {
+				return fmt.Errorf("goir: %s %s BlockSwitch invalid shape", f.Sym(), bid)
+			}
+			if !isIntKind(f.Value(b.controls[0]).Type().Kind()) {
+				return fmt.Errorf("goir: %s %s BlockSwitch tag must be integer", f.Sym(), bid)
+			}
+		case BlockRet:
+			if len(b.succs) != 0 || len(b.swCases) != 0 || len(b.controls) != sig.NumResults() {
+				return fmt.Errorf("goir: %s %s BlockRet invalid return count (%d vs %d)", f.Sym(), bid, len(b.controls), sig.NumResults())
+			}
+			for i, rv := range b.controls {
+				if !typesIdentical(f.Value(rv).Type(), sig.Result(i)) {
+					return fmt.Errorf("goir: %s %s BlockRet result %d type mismatch", f.Sym(), bid, i)
+				}
+			}
+		case BlockExit:
+			if len(b.controls) != 1 || len(b.succs) != 0 || len(b.swCases) != 0 {
+				return fmt.Errorf("goir: %s %s BlockExit invalid shape", f.Sym(), bid)
+			}
+		case BlockUnreachable:
+			if len(b.controls) != 0 || len(b.succs) != 0 || len(b.swCases) != 0 {
+				return fmt.Errorf("goir: %s %s BlockUnreachable invalid shape", f.Sym(), bid)
+			}
+		default:
+			return fmt.Errorf("goir: %s %s missing or invalid BlockKind (%s)", f.Sym(), bid, b.kind)
+		}
+
+		for _, vid := range b.values {
+			vd := &r.values[vid]
+			v := Value{rec: vd, fn: r}
+			switch vd.op {
+			case OpInitMem:
+				if bi != 0 {
+					return fmt.Errorf("goir: %s %s OpInitMem must reside in entry block b0", f.Sym(), vid)
+				}
+				if !v.IsMemory() {
+					return fmt.Errorf("goir: %s %s OpInitMem must have type mem", f.Sym(), vid)
+				}
+			case OpParam:
+				if bi != 0 {
+					return fmt.Errorf("goir: %s %s OpParam must reside in entry block b0", f.Sym(), vid)
+				}
+				if vd.auxInt < 0 || vd.auxInt >= int64(sig.NumParams()) {
+					return fmt.Errorf("goir: %s %s OpParam index %d out of range [0, %d)", f.Sym(), vid, vd.auxInt, sig.NumParams())
+				}
+				if seenParamIdx[vd.auxInt] {
+					return fmt.Errorf("goir: %s duplicate OpParam index %d", f.Sym(), vd.auxInt)
+				}
+				seenParamIdx[vd.auxInt] = true
+				if !typesIdentical(v.Type(), sig.Param(int(vd.auxInt))) {
+					return fmt.Errorf("goir: %s %s OpParam[%d] type mismatch", f.Sym(), vid, vd.auxInt)
+				}
+			case OpPhi:
+				if v.NumArgs() != len(b.preds) {
+					return fmt.Errorf("goir: %s %s OpPhi arg count %d != preds %d", f.Sym(), vid, v.NumArgs(), len(b.preds))
+				}
+				for k := range v.NumArgs() {
+					if !typesIdentical(v.Arg(k).Type(), v.Type()) {
+						return fmt.Errorf("goir: %s %s OpPhi arg %d type mismatch", f.Sym(), vid, k)
+					}
+				}
+			case OpSelectN:
+				if v.MemoryArg() != ssa.NoValue || v.NumArgs() != 1 {
+					return fmt.Errorf("goir: %s %s OpSelectN must be pure with 1 arg", f.Sym(), vid)
+				}
+				srcT := v.Arg(0).Type()
+				if !srcT.IsTuple() {
+					return fmt.Errorf("goir: %s %s OpSelectN arg has type %s, want tuple", f.Sym(), vid, srcT)
+				}
+				if vd.auxInt < 0 || vd.auxInt >= int64(srcT.NumTupleElems()) {
+					return fmt.Errorf("goir: %s %s OpSelectN index %d out of range [0, %d)", f.Sym(), vid, vd.auxInt, srcT.NumTupleElems())
+				}
+				if !typesIdentical(v.Type(), srcT.TupleElem(int(vd.auxInt))) {
+					return fmt.Errorf("goir: %s %s OpSelectN[%d] type mismatch", f.Sym(), vid, vd.auxInt)
+				}
+			}
+		}
+	}
+
+	dt := f.DomTree()
+	if err := dt.VerifySSA(f); err != nil {
+		return err
+	}
+	return memCheck(f, dt)
+}
+
+type memStateKind uint8
+
+const (
+	memUnknown memStateKind = iota
+	memNone
+	memKnown
+	memConflict
+)
+
+type memState struct {
+	kind memStateKind
+	val  ssa.ValueID
+}
+
+func joinMemState(a, b memState) memState {
+	if a.kind == memUnknown {
+		return b
+	}
+	if b.kind == memUnknown {
+		return a
+	}
+	if a.kind == memConflict || b.kind == memConflict {
+		return memState{kind: memConflict}
+	}
+	if a.kind == b.kind && a.val == b.val {
+		return a
+	}
+	return memState{kind: memConflict}
+}
+
+func isTupleWithTrailingMem(t Type) bool {
+	return t.IsTuple() && t.NumTupleElems() >= 2 && t.TupleElem(t.NumTupleElems()-1).IsMemory()
+}
+
+// memCheck enforces single-live-memory-state linearity along every reachable CFG
+// path (mirroring cmd/compile/internal/ssa/check.go:memCheck).
+func memCheck(f Func, dt *ssa.DomTree) error {
+	r := f.rec
+	nBlocks := len(r.blocks)
+	rpo := dt.RPO()
+	reachable := make([]bool, nBlocks)
+	for _, b := range rpo {
+		reachable[b] = true
+	}
+
+	blockMemPhi := make([]ssa.ValueID, nBlocks)
+	localLastMem := make([]ssa.ValueID, nBlocks)
+	seenInitMem := false
+
+	// Pass 1: Structural uniqueness and final locally-defined memory value per block.
+	for _, b := range rpo {
+		bd := &r.blocks[b]
+		for _, vid := range bd.values {
+			vd := &r.values[vid]
+			v := Value{rec: vd, fn: r}
+			switch vd.op {
+			case OpInitMem:
+				if b != 0 {
+					return fmt.Errorf("goir: %s %s OpInitMem must reside in entry block b0", f.Sym(), vid)
+				}
+				if seenInitMem {
+					return fmt.Errorf("goir: %s duplicate OpInitMem %s", f.Sym(), vid)
+				}
+				seenInitMem = true
+				localLastMem[b] = vid
+			case OpPhi:
+				if v.IsMemory() {
+					if blockMemPhi[b] != ssa.NoValue {
+						return fmt.Errorf("goir: %s %s has multiple memory OpPhi nodes (%s and %s)", f.Sym(), b, blockMemPhi[b], vid)
+					}
+					blockMemPhi[b] = vid
+					localLastMem[b] = vid
+				}
+			default:
+				if v.IsMemory() {
+					localLastMem[b] = vid
+				}
+			}
+		}
+	}
+
+	// Pass 2: Forward dataflow fixed point for block-entry and block-exit memory states.
+	inMem := make([]memState, nBlocks)
+	outMem := make([]memState, nBlocks)
+	inMem[0] = memState{kind: memNone}
+	if localLastMem[0] != ssa.NoValue {
+		outMem[0] = memState{kind: memKnown, val: localLastMem[0]}
+	} else {
+		outMem[0] = memState{kind: memNone}
+	}
+	for _, b := range rpo[1:] {
+		if blockMemPhi[b] != ssa.NoValue {
+			inMem[b] = memState{kind: memKnown, val: blockMemPhi[b]}
+			outMem[b] = memState{kind: memKnown, val: localLastMem[b]}
+		}
+	}
+
+	changed := true
+	for changed {
+		changed = false
+		for _, b := range rpo[1:] {
+			if blockMemPhi[b] != ssa.NoValue {
+				continue
+			}
+			bd := &r.blocks[b]
+			joined := memState{kind: memUnknown}
+			for _, pe := range bd.preds {
+				if !reachable[pe.b] {
+					continue
+				}
+				joined = joinMemState(joined, outMem[pe.b])
+			}
+			if joined != inMem[b] {
+				inMem[b] = joined
+				changed = true
+			}
+			nextOut := joined
+			if localLastMem[b] != ssa.NoValue {
+				nextOut = memState{kind: memKnown, val: localLastMem[b]}
+			}
+			if nextOut != outMem[b] {
+				outMem[b] = nextOut
+				changed = true
+			}
+		}
+	}
+
+	// Pass 3: Verify every memory-Phi incoming edge and every in-block memory transition.
+	for _, b := range rpo {
+		bd := &r.blocks[b]
+		if phiID := blockMemPhi[b]; phiID != ssa.NoValue {
+			phiVal := f.Value(phiID)
+			for k, pe := range bd.preds {
+				if !reachable[pe.b] {
+					continue
+				}
+				arg := phiVal.ArgID(k)
+				if outMem[pe.b].kind != memKnown || outMem[pe.b].val != arg {
+					return fmt.Errorf("goir: %s %s memory OpPhi %s pred[%d]=%s uses stale mem %s, want predecessor final mem %s",
+						f.Sym(), b, phiID, k, pe.b, arg, outMem[pe.b].val)
+				}
+			}
+		}
+
+		cur := inMem[b]
+		pendingTupleCall := ssa.NoValue
+		for _, vid := range bd.values {
+			vd := &r.values[vid]
+			v := Value{rec: vd, fn: r}
+
+			if vd.op == OpInitMem {
+				if cur.kind != memNone || pendingTupleCall != ssa.NoValue {
+					return fmt.Errorf("goir: %s %s OpInitMem %s must precede all memory operations", f.Sym(), b, vid)
+				}
+				cur = memState{kind: memKnown, val: vid}
+				continue
+			}
+			if vd.op == OpPhi {
+				continue
+			}
+
+			if vd.op == OpSelectN && v.IsMemory() {
+				srcID := v.ArgID(0)
+				srcT := f.Value(srcID).Type()
+				if pendingTupleCall == ssa.NoValue || srcID != pendingTupleCall || vd.auxInt != int64(srcT.NumTupleElems()-1) {
+					return fmt.Errorf("goir: %s %s OpSelectN %s extracts stale or duplicate mem from %s", f.Sym(), b, vid, srcID)
+				}
+				cur = memState{kind: memKnown, val: vid}
+				pendingTupleCall = ssa.NoValue
+				continue
+			}
+
+			if vd.mem != ssa.NoValue {
+				if pendingTupleCall != ssa.NoValue {
+					return fmt.Errorf("goir: %s %s %s consumes memory %s before extracting mem from pending call %s",
+						f.Sym(), b, vid, vd.mem, pendingTupleCall)
+				}
+				if cur.kind != memKnown || cur.val != vd.mem {
+					return fmt.Errorf("goir: %s %s %s consumes stale memory %s (live memory is %s)",
+						f.Sym(), b, vid, vd.mem, cur.val)
+				}
+			}
+
+			if isTupleWithTrailingMem(v.Type()) {
+				if vd.mem == ssa.NoValue {
+					return fmt.Errorf("goir: %s %s tuple-mem op %s missing incoming TypeMem", f.Sym(), b, vid)
+				}
+				pendingTupleCall = vid
+				cur = memState{kind: memConflict}
+			} else if v.IsMemory() {
+				if vd.mem == ssa.NoValue {
+					return fmt.Errorf("goir: %s %s memory-producing op %s missing incoming TypeMem", f.Sym(), b, vid)
+				}
+				cur = memState{kind: memKnown, val: vid}
+			}
+		}
+
+		if pendingTupleCall != ssa.NoValue {
+			return fmt.Errorf("goir: %s %s dropped post-call TypeMem projection of %s", f.Sym(), b, pendingTupleCall)
+		}
+	}
+	return nil
+}
