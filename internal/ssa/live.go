@@ -33,7 +33,7 @@ func BuildLiveness(f FuncView, isTracked func(ValueID) bool) *Liveness {
 	}
 
 	tracked := func(v ValueID) bool {
-		if v == NoValue || int(v) >= nVals {
+		if v == NoValue || uint64(v) >= uint64(nVals) {
 			return false
 		}
 		if isTracked != nil && !isTracked(v) {
@@ -102,7 +102,7 @@ func BuildLiveness(f FuncView, isTracked func(ValueID) bool) *Liveness {
 			tmpOut.Clear()
 			for si := range bv.NumSuccs() {
 				s := bv.Succ(si)
-				if int(s) >= nBlocks {
+				if uint64(s) >= uint64(nBlocks) {
 					continue
 				}
 				tmpOut.Or(tmpOut, lv.liveIn[s])
@@ -177,7 +177,7 @@ func (l *Liveness) Interference(f FuncView, isTracked func(ValueID) bool) *Inter
 	}
 
 	tracked := func(v ValueID) bool {
-		if v == NoValue || int(v) >= nVals {
+		if v == NoValue || uint64(v) >= uint64(nVals) {
 			return false
 		}
 		if isTracked != nil && !isTracked(v) {

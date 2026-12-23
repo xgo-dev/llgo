@@ -83,6 +83,7 @@ func (d *DomTree) Loops(f FuncView) []*Loop {
 
 	// 2. For each header, compute natural loop body via backward DFS from latches.
 	loops := make([]*Loop, 0, len(headers))
+	loopSets := make([]map[BlockID]bool, 0, len(headers))
 	for _, h := range headers {
 		latches := latchesByHeader[h]
 		slices.Sort(latches)
@@ -155,13 +156,15 @@ func (d *DomTree) Loops(f FuncView) []*Loop {
 			Exits:     exits,
 			Blocks:    blocks,
 		})
+		loopSets = append(loopSets, inLoop)
 	}
 
-	// 3. Build nesting tree: parent of L is the innermost strictly enclosing loop.
-	for _, L := range loops {
+	// 3. Build nesting tree: parent of L is the innermost strictly enclosing loop
+	//    (O(1) header membership lookup via loopSets instead of scanning L.Blocks).
+	for i, L := range loops {
 		var best *Loop
-		for _, cand := range loops {
-			if cand == L || !cand.Contains(L.Header) {
+		for j, cand := range loops {
+			if i == j || !loopSets[j][L.Header] {
 				continue
 			}
 			if best == nil || len(cand.Blocks) < len(best.Blocks) {

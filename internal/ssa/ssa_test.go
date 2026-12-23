@@ -275,4 +275,18 @@ func TestBuildLivenessAndInterference(t *testing.T) {
 	if ig.Interferes(4, 5) || ig.Interferes(5, 4) {
 		t.Fatal("disjoint branch values v4 and v5 must not interfere")
 	}
+
+	// Guard against NoBlock / out-of-range uint32 sentinel values on 32-bit hosts
+	// (where int(NoBlock) == -1 would bypass a signed int(s) >= nBlocks check).
+	sentinelFunc := &testFunc{
+		blocks: []testBlock{
+			{id: 0, succs: []BlockID{NoBlock}, values: []ValueID{1}},
+		},
+		vals: []testVal{
+			{},
+			{blk: 0, args: []ValueID{ValueID(^uint32(0))}},
+		},
+	}
+	slv := BuildLiveness(sentinelFunc, nil)
+	_ = slv.Interference(sentinelFunc, nil)
 }
