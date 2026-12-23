@@ -3,11 +3,13 @@
 #
 # Enforces:
 #   1. Exact pinned Lean version from verify/lean/lean-toolchain (no drift).
-#   2. Every verify/lean/*.lean file compiles with exit code 0 and zero warnings/errors.
-#   3. Every proof prints its axioms via `#print axioms` and uses ONLY standard
-#      Lean kernel axioms (propext, Classical.choice, Quot.sound) — strictly
-#      forbidding `sorry`, `sorryAx`, `Lean.ofReduceBool`, `Lean.trustCompiler`,
-#      or any custom axiom.
+#   2. Every verify/lean/*.lean file compiles with `-DwarningAsError=true`
+#      (zero warnings, zero errors, exit code 0).
+#   3. Every required main theorem listed in the explicit audit manifest MUST
+#      emit `#print axioms` and use ONLY standard Lean kernel axioms
+#      ({propext, Classical.choice, Quot.sound}) — deleting any `#print axioms`
+#      line or introducing `sorryAx`, `Lean.ofReduceBool`, or `Lean.trustCompiler`
+#      immediately fails CI.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -43,8 +45,8 @@ FAILED=0
 for f in "${FILES[@]}"; do
   echo "=== Checking $f ==="
   OUT=""
-  if ! OUT="$("$LEAN_BIN" "$f" 2>&1)"; then
-    echo "FAIL: $f failed to typecheck:" >&2
+  if ! OUT="$("$LEAN_BIN" -DwarningAsError=true "$f" 2>&1)"; then
+    echo "FAIL: $f failed to typecheck (with -DwarningAsError=true):" >&2
     printf '%s\n' "$OUT" >&2
     FAILED=1
     continue
@@ -56,27 +58,101 @@ import re, sys
 fname, out = sys.argv[1], sys.argv[2]
 allowed = {"propext", "Classical.choice", "Quot.sound"}
 
-if re.search(r'\b(warning:|error:|sorryAx|Lean\.ofReduceBool|Lean\.trustCompiler)\b', out):
+# Explicit audit manifest: deleting any required theorem or its `#print axioms`
+# immediately fails CI instead of silently passing on another theorem.
+required = {
+    "CacheSoundness.lean": [
+        "LLGoNewGen.CacheSoundness.cache_reuse_sound",
+        "LLGoNewGen.CacheSoundness.shared_dep_reuse_across_binaries",
+        "LLGoNewGen.CacheSoundness.plan_hit_local_edit_forces_relink",
+        "LLGoNewGen.CacheSoundness.omitted_fact_counterexample",
+    ],
+    "CFenceEpoch.lean": [
+        "LLGoNewGen.CFenceEpoch.fenced_never_zero",
+        "LLGoNewGen.CFenceEpoch.safe_and_fenced_disjoint",
+        "LLGoNewGen.CFenceEpoch.advanceEpoch_valid_and_monotone",
+        "LLGoNewGen.CFenceEpoch.stale_site_never_fastpath",
+        "LLGoNewGen.CFenceEpoch.saturated_always_fenced",
+        "LLGoNewGen.CFenceEpoch.naive_wrap_counterexample",
+    ],
+    "Defer.lean": [
+        "LLGoNewGen.Defer.path_strictly_increasing",
+        "LLGoNewGen.Defer.pendingDesc_strictly_decreasing",
+        "LLGoNewGen.Defer.runner_executes_exact_lifo_once",
+        "LLGoNewGen.Defer.gcframe_exit_balanced_and_internal_rooted",
+        "LLGoNewGen.Defer.premature_pop_counterexample",
+        "LLGoNewGen.Defer.missing_unwind_pop_counterexample",
+    ],
+    "Escape.lean": [
+        "LLGoNewGen.Escape.no_escape_sound",
+        "LLGoNewGen.Escape.slot_reuse_cycle_sound",
+        "LLGoNewGen.Escape.slot_reuse_stale_counterexample",
+    ],
+    "KeepSucc.lean": [
+        "LLGoNewGen.KeepSucc.filterNotDrop_length_eq",
+        "LLGoNewGen.KeepSucc.filterNotDrop_preserves_kept",
+        "LLGoNewGen.KeepSucc.keepSucc_phi_exact",
+        "LLGoNewGen.KeepSucc.keepSucc_wrong_index_counterexample",
+    ],
+    "SliceGrow.lean": [
+        "LLGoNewGen.SliceGrow.sizeClasses_len_32",
+        "LLGoNewGen.SliceGrow.sizeClasses_simd16_aligned",
+        "LLGoNewGen.SliceGrow.sizeClasses_strictly_increasing",
+        "LLGoNewGen.SliceGrow.roundUpSize_ge",
+        "LLGoNewGen.SliceGrow.nextSliceCap_ge",
+        "LLGoNewGen.SliceGrow.checkedAllocBytes_sound",
+        "LLGoNewGen.SliceGrow.growSlice_copy_and_clear_in_bounds",
+        "LLGoNewGen.SliceGrow.unchecked_wasm32_wrap_counterexample",
+        "LLGoNewGen.SliceGrow.roundUpSize_page_overflow_counterexample",
+    ],
+    "SlotAlloc.lean": [
+        "LLGoNewGen.SlotAlloc.coloring_yields_valid_plan",
+        "LLGoNewGen.SlotAlloc.linear_fallback_yields_valid_plan",
+        "LLGoNewGen.SlotAlloc.disjoint_roots_reuse_slot_valid",
+        "LLGoNewGen.SlotAlloc.missing_root_invalid",
+        "LLGoNewGen.SlotAlloc.collision_invalid",
+        "LLGoNewGen.SlotAlloc.bitmap_mismatch_invalid",
+    ],
+    "SwissMap.lean": [
+        "LLGoNewGen.SwissMap.matchFull_lane_exact",
+        "LLGoNewGen.SwissMap.matchEmpty_lane_exact",
+        "LLGoNewGen.SwissMap.zero_lane_sub_has_msb",
+        "LLGoNewGen.SwissMap.matchH2_false_positive_witness",
+        "LLGoNewGen.SwissMap.matchH2_zero_fn_and_never_empty_deleted",
+        "LLGoNewGen.SwissMap.matchH2_64_no_false_negatives",
+        "LLGoNewGen.SwissMap.matchH2_64_never_empty_deleted",
+        "LLGoNewGen.SwissMap.triangular_probe_injective",
+        "LLGoNewGen.SwissMap.non_pow2_probe_collision_counterexample",
+    ],
+}
+
+if re.search(r'(warning:|error:|sorryAx|Lean\.ofReduceBool|Lean\.trustCompiler)', out):
     print(f"FAIL: {fname} contains warning/error/forbidden axiom:\n{out}", file=sys.stderr)
     sys.exit(1)
 
-# Collapse wrapped multi-line '#print axioms' outputs into parseable entries.
 no_ax = re.findall(r"'([^']+)' does not depend on any axioms", out)
 with_ax = re.findall(r"'([^']+)' depends on axioms:\s*\[([^\]]+)\]", out, flags=re.S)
 
-total = len(no_ax) + len(with_ax)
-if total == 0:
-    print(f"FAIL: {fname} emitted no '#print axioms' audit output", file=sys.stderr)
-    sys.exit(1)
-
+audited = set(no_ax)
 for thm, ax_str in with_ax:
+    audited.add(thm)
     axioms = [a.strip() for a in ax_str.split(",") if a.strip()]
     bad = [a for a in axioms if a not in allowed]
     if bad:
         print(f"FAIL: {fname}: theorem {thm} uses disallowed axioms: {bad}", file=sys.stderr)
         sys.exit(1)
 
-print(f"PASS: {fname} ({total} theorems axiom-checked; 0 warnings, 0 forbidden axioms)")
+want = required.get(fname)
+if want is None:
+    print(f"FAIL: {fname} is not registered in check.sh required theorem manifest", file=sys.stderr)
+    sys.exit(1)
+
+missing = [t for t in want if t not in audited]
+if missing:
+    print(f"FAIL: {fname} missing required '#print axioms' theorems: {missing}", file=sys.stderr)
+    sys.exit(1)
+
+print(f"PASS: {fname} ({len(want)}/{len(want)} required theorems axiom-checked; -DwarningAsError=true)")
 PY
   then
     FAILED=1
@@ -86,4 +162,4 @@ done
 if [[ "$FAILED" -ne 0 ]]; then
   exit 1
 fi
-echo "ALL LEAN 4 PROOFS PASSED (${#FILES[@]} files)."
+echo "ALL LEAN 4 PROOFS PASSED (${#FILES[@]} files, all manifest theorems verified)."

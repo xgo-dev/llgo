@@ -1,28 +1,37 @@
-// Formal Verification (Group 8 - Defer & Exception Cleanup):
-// Executable reference model and independent checker for:
-//  1. Open-coded defer bitmask runner under normal return, nested panic,
-//     recover, and runtime.Goexit() (pairs with verify/lean/Defer.lean).
-//  2. Shadow-stack gcPush / gcPop balance distinguishing internal-continuing
-//     landingpads (frame MUST stay rooted while deferred Go calls run) from
-//     frame-exiting landingpads (frame MUST pop before resuming unwind).
-//  3. Three negative mutants:
-//     - Clearing defer bit AFTER invoking defer (nested panic double-executes!).
-//     - Calling gcPop in internal-continuing landingpad before deferred call.
-//     - Omitting gcPop on frame-exiting unwind path.
+// Formal Verification (Group 8 - Defer & Real LIR CFG Shadow-Stack Cleanup Checker):
+//  1. Open-coded defer bitmask runner under normal return, nested panic, recover,
+//     and runtime.Goexit() (pairs with verify/lean/Defer.lean).
+//  2. Independent REAL `*lir.CGU` CFG shadow-stack balance checker
+//     (`verifyLIRShadowFrameBalance`): consumes real `*lir.Func` blocks, normal
+//     AND unwind edges, `OpCall` (`runtime.gcPush*` / `runtime.gcPop` / Go calls),
+//     `OpLandingPad`, `BlockRet`, and `OpResume` — ready to gate Phase 0's first
+//     real `lower.Run` outputs directly!
+//  3. Negative mutants on BOTH open-coded defer runner and real `*lir.CGU` CFGs:
+//     - Mutant 1: Clear defer bit AFTER invoking defer -> infinite loop on nested panic.
+//     - Mutant 2 (Real LIR): Premature `runtime.gcPop` inside an internal-continuing
+//     landingpad BEFORE deferred Go call -> rejected by CFG balance checker!
+//     - Mutant 3 (Real LIR): Missing `runtime.gcPop` on frame-exiting unwind (`OpResume`)
+//     -> rejected by CFG balance checker!
+//     - Mutant 4 (Real LIR): Unbalanced shadow depth across diamond CFG merge
+//     -> rejected by CFG balance checker!
 package lower_test
 
 import (
 	"fmt"
 	"slices"
+	"strings"
 	"testing"
+
+	"github.com/xgo-dev/llgo/internal/lir"
+	"github.com/xgo-dev/llgo/internal/ssa"
 )
 
 type deferAction uint8
 
 const (
-	deferNormal   deferAction = iota
-	deferPanics               // nested panic inside deferred function
-	deferRecovers             // calls recover() inside deferred function
+	deferNormal deferAction = iota
+	deferPanics
+	deferRecovers
 )
 
 type deferOutcome uint8
@@ -38,9 +47,6 @@ type deferSite struct {
 	action deferAction
 }
 
-// runOpenCodedDefer simulates NewGen's Stage 6.3 open-coded defer runner for an
-// acyclic region with topological bit indices (bit 0 registered first, bit n-1 last).
-// clearBeforeCall == true is the verified protocol; false is Mutant 1.
 func runOpenCodedDefer(
 	sites []deferSite,
 	initialExit deferOutcome,
@@ -59,21 +65,18 @@ func runOpenCodedDefer(
 
 	curOutcome := initialExit
 	steps := 0
-	// Re-entry loop models runtime EH re-entering the open-coded defer runner
-	// after any nested panic inside a defer (bounded to catch infinite loops in mutants).
 	for mask != 0 {
 		steps++
 		if steps > 32 {
 			return executed, curOutcome, fmt.Errorf("defer runner non-termination / re-execution loop (mask=0x%x, executed=%v)", mask, executed)
 		}
-		// Scan strictly highest bit down to 0 (LIFO).
 		for b := int(maxBit) - 1; b >= 0; b-- {
 			bit := uint(b)
 			if (mask & (1 << bit)) == 0 {
 				continue
 			}
 			if clearBeforeCall {
-				mask &^= 1 << bit // Clear bit BEFORE invoking defer!
+				mask &^= 1 << bit
 			}
 			executed = append(executed, bit)
 			switch byBit[bit].action {
@@ -82,7 +85,6 @@ func runOpenCodedDefer(
 					mask &^= 1 << bit
 				}
 			case deferPanics:
-				// Nested panic interrupts runner BEFORE post-call clear!
 				if curOutcome != outGoexit {
 					curOutcome = outUncaughtPanic
 				}
@@ -91,7 +93,6 @@ func runOpenCodedDefer(
 				if !clearBeforeCall {
 					mask &^= 1 << bit
 				}
-				// recover() catches panic, NEVER catches runtime.Goexit()!
 				if curOutcome == outUncaughtPanic {
 					curOutcome = outNormalReturn
 				}
@@ -102,59 +103,162 @@ func runOpenCodedDefer(
 	return executed, curOutcome, nil
 }
 
-// frameTraceOp models Stage 6.4 shadow-stack + landingpad control flow.
-type frameTraceOp uint8
+// verifyLIRShadowFrameBalance walks a REAL `*lir.Func` CFG from EntryBlock along
+// EVERY normal and unwind edge, propagating the active shadow-frame depth:
+//   - `runtime.gcPush1` / `runtime.gcPushN`: depth++
+//   - `runtime.gcPop`: requires depth > 0, then depth--
+//   - Any Go defer/safepoint call marked in `requiresRootedCall`: requires depth >= 1
+//   - `BlockRet` (normal exit): requires depth == 0
+//   - `OpResume` (frame-exiting unwind): requires depth == 0
+//   - Any CFG merge block: all incoming normal and unwind edges MUST agree on depth!
+//
+// Crucially, for a BlockInvoke terminator calling a Go function, the shadow depth
+// entering BOTH the normal successor AND the unwind successor is the depth at the
+// invoke site (so an internal-continuing landingpad keeps depth >= 1 while running
+// deferred Go calls, and pops ONLY on true frame exit!).
+func verifyLIRShadowFrameBalance(f *lir.Func, requiresRootedCall map[string]bool) error {
+	if f == nil || f.NumBlocks() == 0 {
+		return nil
+	}
+	inDepth := make([]int, f.NumBlocks())
+	visited := make([]bool, f.NumBlocks())
 
-const (
-	fGCPush frameTraceOp = iota
-	fGCPop
-	fInternalLandingPad // catches panic to run local defers / recover
-	fDeferGoCall        // deferred Go call (may trigger GC; requires depth == 1)
-	fExitNormal         // normal return out of frame (requires depth == 0)
-	fExitResumeUnwind   // unwind resume out of frame (requires depth == 0)
-)
+	entry := f.EntryBlock()
+	inDepth[entry] = 0
+	visited[entry] = true
+	queue := []ssa.BlockID{entry}
 
-// verifyFrameCleanupBalance independently validates that:
-//   - Every internal-continuing landingpad keeps shadow-frame depth == 1;
-//   - Every deferred Go call executes with shadow-frame depth == 1;
-//   - Every frame exit (normal OR unwind resume) leaves depth == 0.
-func verifyFrameCleanupBalance(ops []frameTraceOp) error {
-	depth := 0
-	for i, op := range ops {
-		switch op {
-		case fGCPush:
-			depth++
-		case fGCPop:
-			if depth <= 0 {
-				return fmt.Errorf("step %d: gcPop underflow (depth=%d)", i, depth)
-			}
-			depth--
-		case fInternalLandingPad:
-			if depth != 1 {
-				return fmt.Errorf("step %d: internal-continuing landingpad requires active shadow frame (depth=%d)", i, depth)
-			}
-		case fDeferGoCall:
-			if depth != 1 {
-				return fmt.Errorf("step %d: deferred Go call executed without active shadow frame (depth=%d)", i, depth)
-			}
-		case fExitNormal, fExitResumeUnwind:
-			if depth != 0 {
-				return fmt.Errorf("step %d: frame exit with unbalanced shadow stack (depth=%d, want 0)", i, depth)
+	for head := 0; head < len(queue); head++ {
+		bid := queue[head]
+		b := f.Block(bid)
+		depth := inDepth[bid]
+
+		for vi := range b.NumValues() {
+			v := f.Value(b.ValueID(vi))
+			switch v.Op {
+			case lir.OpCall, lir.OpCallIndirect:
+				switch {
+				case strings.HasPrefix(v.AuxSym, "runtime.gcPush"):
+					depth++
+				case v.AuxSym == "runtime.gcPop":
+					if depth <= 0 {
+						return fmt.Errorf("%s %s %s: runtime.gcPop underflow (depth=%d)", f.Spec.Sym, bid, v.ID, depth)
+					}
+					depth--
+				default:
+					if requiresRootedCall[v.AuxSym] && depth < 1 {
+						return fmt.Errorf("%s %s %s: Go call %q executed without active shadow frame (depth=%d)",
+							f.Spec.Sym, bid, v.ID, v.AuxSym, depth)
+					}
+				}
+			case lir.OpResume:
+				if depth != 0 {
+					return fmt.Errorf("%s %s %s: OpResume (frame-exiting unwind) leaves leaked shadow frame (depth=%d, want 0)",
+						f.Spec.Sym, bid, v.ID, depth)
+				}
 			}
 		}
-	}
-	if depth != 0 {
-		return fmt.Errorf("trace ended with leaked shadow frame (depth=%d)", depth)
+
+		if b.Kind() == lir.BlockRet && depth != 0 {
+			return fmt.Errorf("%s %s: BlockRet leaves leaked shadow frame (depth=%d, want 0)",
+				f.Spec.Sym, bid, depth)
+		}
+
+		for si := range b.NumSuccs() {
+			succ := b.Succ(si)
+			if !visited[succ] {
+				visited[succ] = true
+				inDepth[succ] = depth
+				queue = append(queue, succ)
+			} else if inDepth[succ] != depth {
+				return fmt.Errorf("%s %s -> %s: unbalanced shadow frame depth at CFG merge (%d vs %d)",
+					f.Spec.Sym, bid, succ, depth, inDepth[succ])
+			}
+		}
 	}
 	return nil
 }
 
-// TestFormalGroup8_OpenCodedDeferAndLandingPadBalance verifies LIFO once-only
-// execution under normal return, nested panic, recover, and Goexit, plus
-// internal-vs-exiting landingpad gcPop balance and all 3 mutant rejections.
+// buildDeferCleanupLIR constructs a REAL *lir.CGU with:
+//   - Entry: runtime.gcPush1, invoke callee.MayPanic -> (bNorm, bLPad)
+//   - bNorm: call demo.defer0, runtime.gcPop, ret
+//   - bLPad (internal-continuing landingpad): OpLandingPad, call demo.defer0, branch on recovered -> (bRecExit, bUnwExit)
+//   - bRecExit (recovered normal return): runtime.gcPop, ret
+//   - bUnwExit (frame-exiting unwind): runtime.gcPop, OpResume, BlockUnreachable
+func buildDeferCleanupLIR(
+	t *testing.T,
+	prematurePopInLPad bool,
+	omitPopOnResume bool,
+	unbalancedDiamond bool,
+) (*lir.CGU, *lir.Func) {
+	t.Helper()
+	cgu := lir.NewCGU("formal.defer.lir")
+	voidT := cgu.AddType(lir.PhysVoid, 0, 1)
+	ptrT := cgu.AddType(lir.PhysPtr, 8, 8)
+	i1 := cgu.AddType(lir.PhysI1, 1, 1)
+
+	f := cgu.AddFunc(lir.FuncSpec{
+		Sym: "formal.defer.WithCleanup",
+		Sig: lir.FuncSig{Params: []lir.ParamSpec{{TypeID: i1}}},
+	})
+	bEntry := f.AddBlock()
+	bNorm := f.AddBlock()
+	bLPad := f.AddBlock()
+	bRecExit := f.AddBlock()
+	bUnwExit := f.AddBlock()
+
+	recovered := f.AddValue(bEntry, lir.OpParam, i1, 0, "")
+	_ = f.AddValue(bEntry, lir.OpCall, voidT, 0, "runtime.gcPush1")
+	inv := f.AddValue(bEntry, lir.OpCall, voidT, 0, "callee.MayPanic")
+	f.SetBlock(bEntry, lir.BlockInvoke, []ssa.ValueID{inv}, []ssa.BlockID{bNorm, bLPad})
+
+	// Normal successor: run defer, pop shadow frame, return.
+	_ = f.AddValue(bNorm, lir.OpCall, voidT, 0, "demo.defer0")
+	if !unbalancedDiamond {
+		_ = f.AddValue(bNorm, lir.OpCall, voidT, 0, "runtime.gcPop")
+		f.SetBlock(bNorm, lir.BlockRet, nil, nil)
+	} else {
+		// Mutant 4: bNorm jumps to bRecExit WITHOUT popping while bLPad pops before bRecExit!
+		f.SetBlock(bNorm, lir.BlockPlain, nil, []ssa.BlockID{bRecExit})
+	}
+
+	// Internal-continuing landingpad: MUST keep depth == 1 while calling demo.defer0!
+	lp := f.AddValue(bLPad, lir.OpLandingPad, ptrT, 0, "__llgo_eh_personality")
+	if prematurePopInLPad {
+		// Mutant 2: pops shadow frame BEFORE running deferred Go call!
+		_ = f.AddValue(bLPad, lir.OpCall, voidT, 0, "runtime.gcPop")
+	}
+	_ = f.AddValue(bLPad, lir.OpCall, voidT, 0, "demo.defer0")
+	if unbalancedDiamond {
+		_ = f.AddValue(bLPad, lir.OpCall, voidT, 0, "runtime.gcPop")
+	}
+	f.SetBlock(bLPad, lir.BlockIf, []ssa.ValueID{recovered}, []ssa.BlockID{bRecExit, bUnwExit})
+
+	// Recovered exit: pop shadow frame (unless prematurePop or unbalanced already popped) and return.
+	if !prematurePopInLPad && !unbalancedDiamond {
+		_ = f.AddValue(bRecExit, lir.OpCall, voidT, 0, "runtime.gcPop")
+	}
+	f.SetBlock(bRecExit, lir.BlockRet, nil, nil)
+
+	// Frame-exiting unwind: pop shadow frame BEFORE OpResume (unless omitPopOnResume mutant!).
+	if !prematurePopInLPad && !omitPopOnResume && !unbalancedDiamond {
+		_ = f.AddValue(bUnwExit, lir.OpCall, voidT, 0, "runtime.gcPop")
+	}
+	_ = f.AddValue(bUnwExit, lir.OpResume, voidT, 0, "", lp)
+	f.SetBlock(bUnwExit, lir.BlockUnreachable, nil, nil)
+
+	// All variants are structurally valid physical LIR!
+	if err := cgu.Verify(); err != nil {
+		t.Fatalf("CGU.Verify failed on test LIR: %v", err)
+	}
+	return cgu, f
+}
+
+// TestFormalGroup8_OpenCodedDeferAndLandingPadBalance verifies open-coded defer
+// LIFO once-only semantics AND runs the real *lir.CGU CFG shadow-stack balance
+// checker on valid and mutated LIR functions.
 func TestFormalGroup8_OpenCodedDeferAndLandingPadBalance(t *testing.T) {
 	t.Run("NormalAndNestedPanicAndRecoverAndGoexit", func(t *testing.T) {
-		// 1. Normal return: defers 0, 1, 2 execute strictly as [2, 1, 0].
 		got, out, err := runOpenCodedDefer([]deferSite{
 			{0, deferNormal}, {1, deferNormal}, {2, deferNormal},
 		}, outNormalReturn, true)
@@ -162,8 +266,6 @@ func TestFormalGroup8_OpenCodedDeferAndLandingPadBalance(t *testing.T) {
 			t.Fatalf("normal defer got (%v, %v, %v), want ([2 1 0], normal, nil)", got, out, err)
 		}
 
-		// 2. Panic + nested panic in defer 2 + recover in defer 1 + normal defer 0:
-		//    All 3 execute LIFO [2, 1, 0] ONCE EACH and final outcome is recovered (normal return)!
 		got, out, err = runOpenCodedDefer([]deferSite{
 			{0, deferNormal}, {1, deferRecovers}, {2, deferPanics},
 		}, outUncaughtPanic, true)
@@ -171,7 +273,6 @@ func TestFormalGroup8_OpenCodedDeferAndLandingPadBalance(t *testing.T) {
 			t.Fatalf("nested panic+recover got (%v, %v, %v), want ([2 1 0], normal, nil)", got, out, err)
 		}
 
-		// 3. Goexit CANNOT be recovered by recover(), yet still runs all defers LIFO [2, 1, 0]!
 		got, out, err = runOpenCodedDefer([]deferSite{
 			{0, deferNormal}, {1, deferRecovers}, {2, deferNormal},
 		}, outGoexit, true)
@@ -181,38 +282,49 @@ func TestFormalGroup8_OpenCodedDeferAndLandingPadBalance(t *testing.T) {
 	})
 
 	t.Run("Mutant1_ClearBitAfterCallLoopsOnNestedPanic", func(t *testing.T) {
-		_, _, err := runOpenCodedDefer([]deferSite{
+		if _, _, err := runOpenCodedDefer([]deferSite{
 			{0, deferNormal}, {1, deferPanics},
-		}, outNormalReturn, false)
-		if err == nil {
+		}, outNormalReturn, false); err == nil {
 			t.Fatal("Mutant 1 (clear bit after call) failed to be caught on nested panic")
 		}
 	})
 
-	t.Run("LandingPadCleanupBalanceAndMutants", func(t *testing.T) {
-		validPaths := [][]frameTraceOp{
-			{fGCPush, fDeferGoCall, fGCPop, fExitNormal},
-			{fGCPush, fInternalLandingPad, fDeferGoCall, fGCPop, fExitNormal},
-			{fGCPush, fInternalLandingPad, fDeferGoCall, fGCPop, fExitResumeUnwind},
-		}
-		for i, path := range validPaths {
-			if err := verifyFrameCleanupBalance(path); err != nil {
-				t.Fatalf("valid path %d rejected: %v", i, err)
-			}
-		}
+	rootedCalls := map[string]bool{
+		"callee.MayPanic": true,
+		"demo.defer0":     true,
+	}
 
-		// Mutant 2: premature gcPop inside internal-continuing landingpad BEFORE defer call!
-		if err := verifyFrameCleanupBalance([]frameTraceOp{
-			fGCPush, fInternalLandingPad, fGCPop, fDeferGoCall, fExitNormal,
-		}); err == nil {
-			t.Fatal("Mutant 2 (premature gcPop in internal landingpad) was not rejected")
+	t.Run("RealLIR_ValidNormalRecoverAndResumeBalance", func(t *testing.T) {
+		_, f := buildDeferCleanupLIR(t, false, false, false)
+		if err := verifyLIRShadowFrameBalance(f, rootedCalls); err != nil {
+			t.Fatalf("valid real LIR shadow-frame balance rejected: %v", err)
 		}
+	})
 
-		// Mutant 3: missing gcPop on frame-exiting unwind path!
-		if err := verifyFrameCleanupBalance([]frameTraceOp{
-			fGCPush, fInternalLandingPad, fDeferGoCall, fExitResumeUnwind,
-		}); err == nil {
-			t.Fatal("Mutant 3 (missing gcPop on unwind exit) was not rejected")
+	t.Run("Mutant2_RealLIR_PrematureGCPopInInternalLandingPad", func(t *testing.T) {
+		_, f := buildDeferCleanupLIR(t, true, false, false)
+		err := verifyLIRShadowFrameBalance(f, rootedCalls)
+		if err == nil {
+			t.Fatal("Mutant 2 (premature gcPop before defer0 in internal landingpad) was not rejected")
 		}
+		t.Logf("Mutant 2 rejected cleanly on real *lir.Func: %v", err)
+	})
+
+	t.Run("Mutant3_RealLIR_MissingGCPopOnUnwindResume", func(t *testing.T) {
+		_, f := buildDeferCleanupLIR(t, false, true, false)
+		err := verifyLIRShadowFrameBalance(f, rootedCalls)
+		if err == nil {
+			t.Fatal("Mutant 3 (missing gcPop before OpResume) was not rejected")
+		}
+		t.Logf("Mutant 3 rejected cleanly on real *lir.Func: %v", err)
+	})
+
+	t.Run("Mutant4_RealLIR_UnbalancedDiamondMerge", func(t *testing.T) {
+		_, f := buildDeferCleanupLIR(t, false, false, true)
+		err := verifyLIRShadowFrameBalance(f, rootedCalls)
+		if err == nil {
+			t.Fatal("Mutant 4 (unbalanced shadow depth across CFG merge) was not rejected")
+		}
+		t.Logf("Mutant 4 rejected cleanly on real *lir.Func: %v", err)
 	})
 }

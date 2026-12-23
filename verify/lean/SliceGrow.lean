@@ -73,10 +73,14 @@ def nextSliceCap (newLen oldCap : Nat) : Nat :=
   else if oldCap < 256 then doubleCap
   else growLoop newLen newLen oldCap
 
-/-- Overflow-checked byte count multiplication for `limit = 2^32` (32-bit/Wasm32) or `2^64` (64-bit). -/
-def checkedMul (limit count elemSize : Nat) : Option Nat :=
+/-- Overflow-checked final allocation byte count: checks BOTH `count * elemSize` AND
+    that the FINAL page-rounded `roundUpSize (count * elemSize)` fits strictly below
+    `limit` (`2^32` on 32-bit/Wasm32, `2^64` on 64-bit). This closes the post-rounding
+    overflow window where `reqBytes = 2^32 - 1 < 2^32` yet `roundUpSize reqBytes = 2^32`. -/
+def checkedAllocBytes (limit count elemSize : Nat) : Option Nat :=
   let prod := count * elemSize
-  if prod < limit then some prod else none
+  let alloc := roundUpSize prod
+  if alloc < limit then some alloc else none
 
 theorem sizeClasses_len_32 : sizeClasses.length = 32 := by decide
 
@@ -128,37 +132,36 @@ theorem nextSliceCap_ge (newLen oldCap : Nat) : newLen ≤ nextSliceCap newLen o
     · simp only [h2, ite_true]; omega
     · simp only [h2, ite_false]; exact growLoop_ge newLen newLen oldCap
 
-/-- Theorem 5: `checkedMul` guarantees exact non-wrapping product strictly below `limit`. -/
-theorem checkedMul_sound (limit count elemSize bytes : Nat)
-    (h : checkedMul limit count elemSize = some bytes) :
-    bytes = count * elemSize ∧ bytes < limit := by
-  dsimp only [checkedMul] at h
-  by_cases hlt : count * elemSize < limit
+/-- Theorem 5: `checkedAllocBytes` guarantees BOTH the raw product `count * elemSize`
+    AND the final page-rounded `allocBytes` fit strictly below `limit`. -/
+theorem checkedAllocBytes_sound (limit count elemSize allocBytes : Nat)
+    (h : checkedAllocBytes limit count elemSize = some allocBytes) :
+    allocBytes = roundUpSize (count * elemSize) ∧
+    count * elemSize ≤ allocBytes ∧
+    allocBytes < limit := by
+  dsimp only [checkedAllocBytes] at h
+  by_cases hlt : roundUpSize (count * elemSize) < limit
   · simp only [hlt, ite_true, Option.some.injEq] at h
     subst h
-    exact ⟨rfl, hlt⟩
+    exact ⟨rfl, roundUpSize_ge (count * elemSize), hlt⟩
   · simp [hlt] at h
 
 /-- Theorem 6: Copy range `[0, oldLen * elemSize]` and zero-clear range
-    `[oldLen * elemSize, newCap * elemSize]` stay strictly within `allocBytes`. -/
+    `[oldLen * elemSize, newCap * elemSize]` stay strictly within `allocBytes < limit`. -/
 theorem growSlice_copy_and_clear_in_bounds
-    (limit oldLen newLen newCap elemSize reqBytes : Nat)
+    (limit oldLen newLen newCap elemSize allocBytes : Nat)
     (hold : oldLen ≤ newLen)
     (hcap : newLen ≤ newCap)
-    (hmul : checkedMul limit newCap elemSize = some reqBytes) :
-    let allocBytes := roundUpSize reqBytes
+    (halloc : checkedAllocBytes limit newCap elemSize = some allocBytes) :
     oldLen * elemSize ≤ newCap * elemSize ∧
     newCap * elemSize ≤ allocBytes ∧
-    reqBytes < limit := by
-  have ⟨hprod, hlt⟩ := checkedMul_sound limit newCap elemSize reqBytes hmul
+    allocBytes < limit := by
+  have ⟨_, hge, hlt⟩ := checkedAllocBytes_sound limit newCap elemSize allocBytes halloc
   have hleCap : oldLen ≤ newCap := Nat.le_trans hold hcap
   have hcopy : oldLen * elemSize ≤ newCap * elemSize := Nat.mul_le_mul_right elemSize hleCap
-  have halloc : newCap * elemSize ≤ roundUpSize reqBytes := by
-    rw [← hprod]
-    exact roundUpSize_ge reqBytes
-  exact ⟨hcopy, halloc, hlt⟩
+  exact ⟨hcopy, hge, hlt⟩
 
-/-- Negative counterexample: unchecked 32-bit multiplication wraps `(2^30 + 1) * 4`
+/-- Negative counterexample 1: unchecked 32-bit multiplication wraps `(2^30 + 1) * 4`
     to `4` bytes (strictly less than the true byte count `2^32 + 4`). -/
 theorem unchecked_wasm32_wrap_counterexample :
     let count : UInt32 := ((1 : UInt32) <<< 30) + 1
@@ -167,13 +170,22 @@ theorem unchecked_wasm32_wrap_counterexample :
     (count * elemSize).toNat < count.toNat * elemSize.toNat := by
   decide
 
+/-- Negative counterexample 2: checking ONLY `reqBytes < 2^32` BEFORE page rounding
+    still overflows 32-bit `UInt32` because `roundUpSize (2^32 - 1) = 2^32`! -/
+theorem roundUpSize_page_overflow_counterexample :
+    (2 ^ 32 - 1) < 2 ^ 32 ∧
+    roundUpSize (2 ^ 32 - 1) = 2 ^ 32 ∧
+    ¬ (roundUpSize (2 ^ 32 - 1) < 2 ^ 32) := by
+  decide
+
 #print axioms sizeClasses_len_32
 #print axioms sizeClasses_simd16_aligned
 #print axioms sizeClasses_strictly_increasing
 #print axioms roundUpSize_ge
 #print axioms nextSliceCap_ge
-#print axioms checkedMul_sound
+#print axioms checkedAllocBytes_sound
 #print axioms growSlice_copy_and_clear_in_bounds
 #print axioms unchecked_wasm32_wrap_counterexample
+#print axioms roundUpSize_page_overflow_counterexample
 
 end LLGoNewGen.SliceGrow

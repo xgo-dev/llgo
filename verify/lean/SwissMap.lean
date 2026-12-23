@@ -281,11 +281,166 @@ theorem non_pow2_probe_collision_counterexample :
     (0 + tri 0) % 6 = (0 + tri 3) % 6 ∧ (0 : Nat) ≠ 3 := by
   decide
 
+/-- Helper: bitwise characterization of `laneMSB w j` via `Nat.testBit`. -/
+theorem laneMSB_eq_testBit (w : UInt64) (j : Nat) :
+    laneMSB w j = if Nat.testBit w.toNat (8 * j + 7) then 1 else 0 := by
+  unfold laneMSB
+  rw [Nat.testBit_eq_decide_div_mod_eq]
+  cases h : (w.toNat / 2 ^ (8 * j + 7)) % 2 with
+  | zero => simp
+  | succ n =>
+      have hlt : (w.toNat / 2 ^ (8 * j + 7)) % 2 < 2 := Nat.mod_lt _ (by decide)
+      have hn : n = 0 := by omega
+      subst hn
+      simp
+
+theorem laneByte_broadcastByte (h2 : UInt8) (j : Nat) (hj : j < 8) :
+    laneByte (broadcastByte h2) j = h2.toNat := by
+  revert h2
+  match j, hj with
+  | 0, _ => decide
+  | 1, _ => decide
+  | 2, _ => decide
+  | 3, _ => decide
+  | 4, _ => decide
+  | 5, _ => decide
+  | 6, _ => decide
+  | 7, _ => decide
+
+theorem testBit_laneByte (x j b : Nat) (hb : b < 8) :
+    Nat.testBit ((x / 2 ^ (8 * j)) % 256) b = Nat.testBit x (8 * j + b) := by
+  rw [show (256 : Nat) = 2 ^ 8 by decide, Nat.testBit_mod_two_pow,
+      decide_eq_true hb, Bool.true_and, Nat.testBit_div_two_pow, Nat.add_comm]
+
+theorem testBit_lane_zero_iff (x j : Nat) :
+    (x / 2 ^ (8 * j)) % 256 = 0 ↔ ∀ b < 8, Nat.testBit x (8 * j + b) = false := by
+  constructor
+  · intro h0 b hb
+    rw [← testBit_laneByte x j b hb, h0, Nat.zero_testBit]
+  · intro hbits
+    apply Nat.eq_of_testBit_eq
+    intro b
+    rw [Nat.zero_testBit]
+    by_cases hb : b < 8
+    · rw [testBit_laneByte x j b hb, hbits b hb]
+    · rw [show (256 : Nat) = 2 ^ 8 by decide, Nat.testBit_mod_two_pow]
+      simp [hb]
+
+theorem testBit_eq_of_laneByte_eq (x y j b : Nat) (hb : b < 8)
+    (heq : (x / 2 ^ (8 * j)) % 256 = (y / 2 ^ (8 * j)) % 256) :
+    Nat.testBit x (8 * j + b) = Nat.testBit y (8 * j + b) := by
+  rw [← testBit_laneByte x j b hb, ← testBit_laneByte y j b hb, heq]
+
+theorem bitsetMSB_testBit_true (j : Nat) (hj : j < 8) :
+    Nat.testBit bitsetMSB.toNat (8 * j + 7) = true := by
+  match j, hj with
+  | 0, _ => decide
+  | 1, _ => decide
+  | 2, _ => decide
+  | 3, _ => decide
+  | 4, _ => decide
+  | 5, _ => decide
+  | 6, _ => decide
+  | 7, _ => decide
+
+theorem sub_bitsetLSB_msb_one (v : UInt64) (j : Nat) (hj : j < 8)
+    (hzero : laneByte v j = 0) :
+    Nat.testBit (v - bitsetLSB).toNat (8 * j + 7) = true := by
+  rw [Nat.testBit_eq_decide_div_mod_eq, UInt64.toNat_sub]
+  have hvlt : v.toNat < 2 ^ 64 := v.toBitVec.isLt
+  unfold laneByte at hzero
+  simp only [bitsetLSB, UInt64.toNat_ofNat] at *
+  match j, hj with
+  | 0, _ => simp only [decide_eq_true_eq]; omega
+  | 1, _ => simp only [decide_eq_true_eq]; omega
+  | 2, _ => simp only [decide_eq_true_eq]; omega
+  | 3, _ => simp only [decide_eq_true_eq]; omega
+  | 4, _ => simp only [decide_eq_true_eq]; omega
+  | 5, _ => simp only [decide_eq_true_eq]; omega
+  | 6, _ => simp only [decide_eq_true_eq]; omega
+  | 7, _ => simp only [decide_eq_true_eq]; omega
+
+theorem testBit_complement_uint64 (v : UInt64) (k : Nat) (hk : k < 64) :
+    Nat.testBit (~~~v).toNat k = !Nat.testBit v.toNat k := by
+  change (~~~v).toBitVec.getLsbD k = !v.toBitVec.getLsbD k
+  rw [UInt64.toBitVec_not, BitVec.getLsbD_not, decide_eq_true hk, Bool.true_and]
+
+/-- Direct 64-bit SWAR Theorem 3a: For ANY 64-bit control word `ctrl : UInt64`,
+    ANY valid `h2 : UInt8` (`h2 < 0x80`), and ANY lane `j < 8`, if lane `j` holds
+    `h2`, then `laneMSB (matchH2 ctrl h2) j = 1` (zero false negatives on full 64-bit word!). -/
+theorem matchH2_64_no_false_negatives (ctrl : UInt64) (h2 : UInt8) (j : Nat)
+    (hj : j < 8) (hmatch : laneByte ctrl j = h2.toNat) :
+    laneMSB (matchH2 ctrl h2) j = 1 := by
+  rw [laneMSB_eq_testBit]
+  let v := ctrl ^^^ broadcastByte h2
+  have hvzero : laneByte v j = 0 := by
+    unfold laneByte
+    rw [testBit_lane_zero_iff]
+    intro b hb
+    rw [UInt64.toNat_xor, Nat.testBit_xor]
+    have hbc : laneByte (broadcastByte h2) j = h2.toNat := laneByte_broadcastByte h2 j hj
+    have hbitEq : Nat.testBit ctrl.toNat (8 * j + b) = Nat.testBit (broadcastByte h2).toNat (8 * j + b) :=
+      testBit_eq_of_laneByte_eq ctrl.toNat (broadcastByte h2).toNat j b hb (by unfold laneByte at hmatch hbc; omega)
+    rw [hbitEq, Bool.xor_self]
+  have hsubBit : Nat.testBit (v - bitsetLSB).toNat (8 * j + 7) = true :=
+    sub_bitsetLSB_msb_one v j hj hvzero
+  have hvBit : Nat.testBit v.toNat (8 * j + 7) = false :=
+    (testBit_lane_zero_iff v.toNat j).mp hvzero 7 (by decide)
+  have hnotvBit : Nat.testBit (~~~v).toNat (8 * j + 7) = true := by
+    rw [testBit_complement_uint64 v (8 * j + 7) (by omega), hvBit]
+    rfl
+  have hmsbBit : Nat.testBit bitsetMSB.toNat (8 * j + 7) = true := bitsetMSB_testBit_true j hj
+  have hres : Nat.testBit (matchH2 ctrl h2).toNat (8 * j + 7) = true := by
+    unfold matchH2
+    change Nat.testBit (((v - bitsetLSB) &&& ~~~v) &&& bitsetMSB).toNat (8 * j + 7) = true
+    rw [UInt64.toNat_and, Nat.testBit_and, UInt64.toNat_and, Nat.testBit_and, hsubBit, hnotvBit, hmsbBit]
+    rfl
+  rw [hres]
+  rfl
+
+/-- Direct 64-bit SWAR Theorem 3b: For ANY 64-bit control word `ctrl : UInt64`,
+    ANY valid `h2 : UInt8` (`h2 < 0x80`), and ANY lane `j < 8`, if lane `j` holds
+    `ctrlEmpty (0x80)` or `ctrlDeleted (0xFE)`, then `laneMSB (matchH2 ctrl h2) j = 0`! -/
+theorem matchH2_64_never_empty_deleted (ctrl : UInt64) (h2 : UInt8) (j : Nat)
+    (hj : j < 8) (hh2 : h2.toNat < 0x80)
+    (hed : laneByte ctrl j = ctrlEmpty.toNat ∨ laneByte ctrl j = ctrlDeleted.toNat) :
+    laneMSB (matchH2 ctrl h2) j = 0 := by
+  rw [laneMSB_eq_testBit]
+  let v := ctrl ^^^ broadcastByte h2
+  have hctrlMSB : Nat.testBit ctrl.toNat (8 * j + 7) = true := by
+    rw [← testBit_laneByte ctrl.toNat j 7 (by decide)]
+    unfold laneByte at hed
+    rcases hed with he | hd
+    · rw [he]; decide
+    · rw [hd]; decide
+  have hbcMSB : Nat.testBit (broadcastByte h2).toNat (8 * j + 7) = false := by
+    rw [← testBit_laneByte (broadcastByte h2).toNat j 7 (by decide)]
+    have hbc := laneByte_broadcastByte h2 j hj
+    unfold laneByte at hbc
+    rw [hbc, Nat.testBit_eq_decide_div_mod_eq]
+    have : h2.toNat / 2 ^ 7 % 2 = 0 := by omega
+    simp [this]
+  have hvMSB : Nat.testBit v.toNat (8 * j + 7) = true := by
+    rw [UInt64.toNat_xor, Nat.testBit_xor, hctrlMSB, hbcMSB]
+    rfl
+  have hnotvMSB : Nat.testBit (~~~v).toNat (8 * j + 7) = false := by
+    rw [testBit_complement_uint64 v (8 * j + 7) (by omega), hvMSB]
+    rfl
+  have hres : Nat.testBit (matchH2 ctrl h2).toNat (8 * j + 7) = false := by
+    unfold matchH2
+    change Nat.testBit (((v - bitsetLSB) &&& ~~~v) &&& bitsetMSB).toNat (8 * j + 7) = false
+    rw [UInt64.toNat_and, Nat.testBit_and, UInt64.toNat_and, Nat.testBit_and, hnotvMSB]
+    simp
+  rw [hres]
+  rfl
+
 #print axioms matchFull_lane_exact
 #print axioms matchEmpty_lane_exact
 #print axioms zero_lane_sub_has_msb
 #print axioms matchH2_false_positive_witness
 #print axioms matchH2_zero_fn_and_never_empty_deleted
+#print axioms matchH2_64_no_false_negatives
+#print axioms matchH2_64_never_empty_deleted
 #print axioms triangular_probe_injective
 #print axioms non_pow2_probe_collision_counterexample
 

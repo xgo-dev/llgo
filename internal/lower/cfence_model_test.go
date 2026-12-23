@@ -25,10 +25,16 @@
 //
 // Model bounds (scaled 4-byte epoch alphabet preserving exact odd/even/saturation):
 //   - `UNINIT = 0`, active odd epochs `{1, 3}`, fenced `{2, 4}`, `SATURATED = 5`.
-//   - 2 concurrent callers (Caller 0 may probe/call concurrently with dlopen;
-//     Caller 1 executes AFTER dlopen completes — verifying post-load calls targeting
-//     the newly unsafe DSO NEVER take the fast path), plus 1 Loader (up to 2 unsafe
-//     loads so epoch reaches SATURATED!).
+//   - Target-binding point for in-flight calls: a C call binds its target DSO
+//     when it enters the C boundary (in-flight calls that entered before `dlopen`
+//     completed target pre-load DSOs and are protected by the pre-load epoch;
+//     post-load calls targeting a newly unsafe DSO MUST take the fenced path).
+//   - Model 1 (concurrent single-site BFS): 2 concurrent callers + 1 loader
+//     (2 unsafe loads reaching saturation).
+//   - Model 2 (two-site per-site isolation): `SiteUnsafe` (becomes unsafe after
+//     dlopen 1) + unrelated `SiteSafe` (remains safe in the same process), proving
+//     that after dlopen 1 `SiteUnsafe` fences while `SiteSafe` keeps using the
+//     zero-setjmp fast path, and after saturation BOTH fence!
 //
 // Verified properties (separating correctness from steady-state performance):
 //  1. Safety (Correctness): Every call initiated AFTER `dlopen` has completed
@@ -344,19 +350,74 @@ func TestFormalModelGroup5_CFenceEpochAndConcurrentLoad(t *testing.T) {
 	}
 	t.Logf("Group 5 CFence Epoch model PASSED: %d reachable states, 0 post-load fast-path escapes", n)
 
-	// Separate performance property: steady-state safe site (no unsafe DSO loaded)
-	// caches siteTok == globalTok on call 1 and takes the fast path on all later calls!
-	t.Run("SteadyStateSafeSiteUsesFastPath", func(t *testing.T) {
+	// Two-site per-call-site isolation & saturation contract:
+	//   - SiteUnsafe targets a library that becomes unsafe on dlopen 1 (epoch 1 -> 3).
+	//   - SiteSafe targets an unrelated safe library in the SAME process.
+	//   - After dlopen 1 (tok = 3, NOT saturated): SiteUnsafe MUST fence (site=4),
+	//     while unrelated SiteSafe re-probes once (site=3) and STILL takes the
+	//     zero-setjmp fast path!
+	//   - After saturation (tok = SATURATED = 5): BOTH SiteUnsafe AND SiteSafe MUST fence!
+	t.Run("TwoSiteIsolationAndSaturation", func(t *testing.T) {
 		tok := cfEpoch1
-		site := cfUninit
-		// Call 1 probes safe -> caches site = tok (1).
-		if cfTakeFastPath(site, tok, cfMutantNone) {
-			t.Fatal("uninitialized site=0 must not take fast path")
+		siteSafe := cfUninit
+		siteUnsafe := cfUninit
+
+		probeSite := func(site *uint8, isTargetSafe bool) (tookFast bool) {
+			if cfTakeFastPath(*site, tok, cfMutantNone) {
+				return true
+			}
+			// Slow probe: read epoch FIRST, then inspect DSO metadata.
+			t0 := tok
+			if t0 != cfSaturated {
+				if isTargetSafe {
+					*site = t0
+				} else {
+					*site = t0 + 1
+				}
+			}
+			return false
 		}
-		site = tok
-		// Call 2 hits fast path with 0 probes and 0 fences.
-		if !cfTakeFastPath(site, tok, cfMutantNone) {
-			t.Fatal("steady-state safe site must hit fast path")
+
+		// Epoch 1 (before unsafe dlopen): both sites probe safe -> cache 1 -> fast path!
+		probeSite(&siteSafe, true)
+		probeSite(&siteUnsafe, true)
+		if !probeSite(&siteSafe, true) || !probeSite(&siteUnsafe, true) {
+			t.Fatalf("both sites should hit fast path in epoch 1 (safe=%d, unsafe=%d, tok=%d)", siteSafe, siteUnsafe, tok)
+		}
+
+		// Unsafe dlopen #1: publish unsafe metadata for SiteUnsafe, then advance tok 1 -> 3.
+		tok = cfAdvanceEpoch(tok, cfMutantNone) // 3
+		if tok != cfMaxActive {
+			t.Fatalf("expected tok=%d after first unsafe dlopen, got %d", cfMaxActive, tok)
+		}
+		// First post-load calls see stale site=1 != 3 -> re-probe:
+		// SiteUnsafe caches 4 (fenced); unrelated SiteSafe caches 3 (safe)!
+		if probeSite(&siteUnsafe, false) {
+			t.Fatal("SiteUnsafe took fast path after unsafe dlopen #1")
+		}
+		if siteUnsafe != tok+1 {
+			t.Fatalf("SiteUnsafe cached %d, want fenced token %d", siteUnsafe, tok+1)
+		}
+		// Repeated SiteUnsafe calls stay fenced (NEVER fast path).
+		if probeSite(&siteUnsafe, false) {
+			t.Fatal("SiteUnsafe took fast path on subsequent call")
+		}
+		// Unrelated SiteSafe re-probes once on epoch 3, then resumes zero-setjmp fast path!
+		probeSite(&siteSafe, true)
+		if siteSafe != tok || !probeSite(&siteSafe, true) {
+			t.Fatalf("unrelated SiteSafe failed to resume fast path in epoch %d (siteSafe=%d)", tok, siteSafe)
+		}
+
+		// Unsafe dlopen #2 reaches SATURATED (5): BOTH SiteUnsafe AND SiteSafe MUST fence!
+		tok = cfAdvanceEpoch(tok, cfMutantNone) // cfSaturated = 5
+		if tok != cfSaturated {
+			t.Fatalf("expected SATURATED=%d, got %d", cfSaturated, tok)
+		}
+		if probeSite(&siteUnsafe, false) || probeSite(&siteSafe, true) {
+			t.Fatal("after saturation, BOTH SiteUnsafe and SiteSafe must take the fenced cold path")
+		}
+		if cfTakeFastPath(siteSafe, tok, cfMutantNone) || cfTakeFastPath(cfSaturated, tok, cfMutantNone) {
+			t.Fatal("SATURATED epoch must reject fast path for EVERY site token value")
 		}
 	})
 

@@ -417,6 +417,184 @@ func exploreRetireWakeModel(mut retireMutant) (states int, deadlockTrace []strin
 }
 
 // ============================================================================
+// Sub-Model 7.2b: Packed `parkState` = (waiters << 32) | wakeTokens Conservation
+// Bounds: 2 worker Ms (M0, M1), 1 work producer (produces 2 work items).
+// Verifies Proposal 03's packed atomic `g_m_park_state` waiter/token accounting:
+//   - Waiter count and wake-token count never underflow or exceed participant bounds;
+//   - Every produced work item executes (zero lost wakeups even when a wake token
+//     races with a worker entering park!).
+// Mutant: producer skips incrementing wakeTokens when waiters == 0 (loses pending
+// wake when worker was between checking queue and parking!).
+// ============================================================================
+
+type parkStateModel struct {
+	// Packed 64-bit state represented as exact high/low fields:
+	//   pack(w, t) = (uint64(w) << 32) | uint64(t)
+	parkWord uint64
+
+	// Worker M PCs: 0=checkWork, 1=sawEmpty(preparePark), 2=parked, 3=done
+	wPC [2]uint8
+	// Producer: 0..2 items produced
+	produced uint8
+	queueLen uint8
+	ran      uint8
+}
+
+func packPark(waiters, tokens uint32) uint64 { return (uint64(waiters) << 32) | uint64(tokens) }
+func unpackWaiters(word uint64) uint32       { return uint32(word >> 32) }
+func unpackTokens(word uint64) uint32        { return uint32(word) }
+
+func explorePackedParkStateModel(mutantDropTokenWhenNoWaiter bool) (states int, viol string, trace []string) {
+	init := parkStateModel{parkWord: packPark(0, 0)}
+	type pinfo struct {
+		prev  parkStateModel
+		label string
+		has   bool
+	}
+	visited := map[parkStateModel]pinfo{init: {}}
+	queue := []parkStateModel{init}
+	revAdj := make(map[parkStateModel][]parkStateModel)
+	var terminals []parkStateModel
+
+	traceOf := func(st parkStateModel) []string {
+		var rev []string
+		cur := st
+		for {
+			pi := visited[cur]
+			if !pi.has {
+				break
+			}
+			rev = append(rev, pi.label)
+			cur = pi.prev
+		}
+		for i, j := 0, len(rev)-1; i < j; i, j = i+1, j-1 {
+			rev[i], rev[j] = rev[j], rev[i]
+		}
+		return rev
+	}
+
+	for head := 0; head < len(queue); head++ {
+		s := queue[head]
+		w := unpackWaiters(s.parkWord)
+		tok := unpackTokens(s.parkWord)
+		actualParked := uint32(0)
+		for i := range 2 {
+			if s.wPC[i] == 2 {
+				actualParked++
+			}
+		}
+		// Conservation invariants on packed parkState word:
+		if w != actualParked {
+			return len(visited), fmt.Sprintf("packed parkState waiters=%d != actualParked=%d", w, actualParked), traceOf(s)
+		}
+		if w > 2 || tok > 2 {
+			return len(visited), fmt.Sprintf("packed parkState out of bounds: waiters=%d tokens=%d", w, tok), traceOf(s)
+		}
+		if s.produced == 2 && s.queueLen == 0 && s.ran == 2 {
+			terminals = append(terminals, s)
+			continue
+		}
+
+		type edge struct {
+			label string
+			next  parkStateModel
+		}
+		var edges []edge
+		add := func(l string, ns parkStateModel) { edges = append(edges, edge{l, ns}) }
+
+		// Producer enqueues 1 work item and atomically updates packed parkState:
+		if s.produced < 2 {
+			ns := s
+			ns.produced++
+			ns.queueLen++
+			cw := unpackWaiters(ns.parkWord)
+			ct := unpackTokens(ns.parkWord)
+			if cw > 0 {
+				// Wake one parked worker directly (waiters--).
+				for i := range 2 {
+					if ns.wPC[i] == 2 {
+						ns.wPC[i] = 0
+						ns.parkWord = packPark(cw-1, ct)
+						break
+					}
+				}
+				add("Prod:enqueue+wakeWaiter(waiters--)", ns)
+			} else {
+				// No parked worker yet: deposit a wake token (capped at worker count)
+				// so a worker mid-way to parking consumes it instead of sleeping!
+				if !mutantDropTokenWhenNoWaiter && ct < 2 {
+					ns.parkWord = packPark(cw, ct+1)
+				}
+				add("Prod:enqueue+depositToken(tokens++)", ns)
+			}
+		}
+
+		// Workers 0 and 1:
+		for i := range 2 {
+			switch s.wPC[i] {
+			case 0:
+				if s.queueLen > 0 {
+					ns := s
+					ns.queueLen--
+					ns.ran++
+					add(fmt.Sprintf("W%d:popAndRunWork", i), ns)
+				} else {
+					ns := s
+					ns.wPC[i] = 1
+					add(fmt.Sprintf("W%d:sawEmptyQueue", i), ns)
+				}
+			case 1:
+				// Atomic park CAS on packed parkState:
+				//   - If wakeTokens > 0: consume 1 token (tokens--) and stay awake to recheck!
+				//   - Else: increment waiters (waiters++) and park!
+				cw := unpackWaiters(s.parkWord)
+				ct := unpackTokens(s.parkWord)
+				if ct > 0 {
+					ns := s
+					ns.parkWord = packPark(cw, ct-1)
+					ns.wPC[i] = 0
+					add(fmt.Sprintf("W%d:consumeWakeToken(tokens--)->Recheck", i), ns)
+				} else {
+					ns := s
+					ns.parkWord = packPark(cw+1, ct)
+					ns.wPC[i] = 2
+					add(fmt.Sprintf("W%d:parkCAS(waiters++)", i), ns)
+				}
+			}
+		}
+
+		for _, e := range edges {
+			revAdj[e.next] = append(revAdj[e.next], s)
+			if _, seen := visited[e.next]; !seen {
+				visited[e.next] = pinfo{prev: s, label: e.label, has: true}
+				queue = append(queue, e.next)
+			}
+		}
+	}
+
+	canFinish := make(map[parkStateModel]bool, len(visited))
+	rqueue := append([]parkStateModel(nil), terminals...)
+	for _, ts := range terminals {
+		canFinish[ts] = true
+	}
+	for head := 0; head < len(rqueue); head++ {
+		cur := rqueue[head]
+		for _, prev := range revAdj[cur] {
+			if !canFinish[prev] {
+				canFinish[prev] = true
+				rqueue = append(rqueue, prev)
+			}
+		}
+	}
+	for _, st := range queue {
+		if !canFinish[st] {
+			return len(visited), "Deadlock: lost wakeup under packed parkState", traceOf(st)
+		}
+	}
+	return len(visited), "", nil
+}
+
+// ============================================================================
 // Sub-Model 7.3: Buffered Channel Ring & Wait Queue (Single-Winner + Close Drain)
 // Bounds: cap=1, 2 senders (sending vals 1, 2), 2 receivers, optional concurrent close.
 // ============================================================================
@@ -881,6 +1059,20 @@ func TestFormalModelGroup7_SchedulerChannelAndTimerModels(t *testing.T) {
 			}
 			t.Logf("%s deadlock caught cleanly (%d states)\n  trace: %s", tc.name, mn, strings.Join(mdl, " -> "))
 		}
+	})
+
+	t.Run("PackedParkStateWaiterTokenConservation", func(t *testing.T) {
+		n, viol, tr := explorePackedParkStateModel(false)
+		if viol != "" {
+			t.Fatalf("packed parkState model failed (%d states): %s\ntrace: %s", n, viol, strings.Join(tr, " -> "))
+		}
+		t.Logf("Group 7.2b Packed parkState model PASSED: %d states, exact waiter/token conservation, 0 lost wakeups", n)
+
+		mn, mviol, mtr := explorePackedParkStateModel(true)
+		if mviol == "" {
+			t.Fatalf("packed parkState mutant (drop wake token when waiters==0) unexpectedly passed (%d states)", mn)
+		}
+		t.Logf("packed parkState mutant rejected cleanly (%s)\n  trace: %s", mviol, strings.Join(mtr, " -> "))
 	})
 
 	t.Run("BufferedChannelRingAndWait", func(t *testing.T) {

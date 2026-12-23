@@ -88,6 +88,7 @@ const (
 	wbMutantNoWriteBarrier
 	wbMutantSkipSTW2Flush
 	wbMutantIgnoreWorkerLocal
+	wbMutantAllocWhiteDuringConcMark // Allocates Obj2 White (instead of Black) and publishes it under Black Obj0!
 )
 
 func (s wbState) reachableMask() uint8 {
@@ -194,10 +195,22 @@ func wbNextStates(s wbState, mut wbMutant) []wbEdge {
 			ns.halfInit[2] = false
 			ns.allocated[2] = true
 			ns.ptr[2] = noObj
-			ns.color[2] = colBlack // Allocate-Black during concurrent mark!
+			if mut == wbMutantAllocWhiteDuringConcMark {
+				// BUG: allocates Obj2 WHITE during ConcMark instead of Allocate-Black!
+				ns.color[2] = colWhite
+			} else {
+				ns.color[2] = colBlack // Allocate-Black during concurrent mark!
+			}
+			// Publish newly allocated Obj2 directly into the reachable heap graph (Obj0.ptr = Obj2),
+			// relying on Allocate-Black (with Yuasa shading of overwritten old Obj0.ptr)!
+			old0 := ns.ptr[0]
+			ns.ptr[0] = 2
+			if ns.wbEnabled && mut != wbMutantNoWriteBarrier {
+				shadeGray(&ns, old0, true) // Yuasa deletion barrier for overwritten old slot
+			}
 			ns.inAlloc = false
 			ns.mutDidAlloc = true
-			add("Mut:concFinishAllocBlack(Obj2)", ns)
+			add("Mut:concFinishAllocAndPublish(Obj0->Obj2)", ns)
 		}
 
 		// 2. Mutator pointer mutation (classic tri-color hazard: move white Obj1
@@ -434,6 +447,7 @@ func TestFormalModelGroup6_HybridWriteBarrierAndMarkTermination(t *testing.T) {
 		{"Mutant2_NoWriteBarrier", initChain3, wbMutantNoWriteBarrier, "Property 2"},
 		{"Mutant3_SkipSTW2WBFlush", initChain3, wbMutantSkipSTW2Flush, "Property 3"},
 		{"Mutant4_IgnoreWorkerLocalGray", initChain3, wbMutantIgnoreWorkerLocal, "Property 3"},
+		{"Mutant5_AllocateWhiteDuringConcMark", initMidAlloc, wbMutantAllocWhiteDuringConcMark, "Property 2"},
 	}
 	for _, tc := range mutants {
 		t.Run(tc.name, func(t *testing.T) {

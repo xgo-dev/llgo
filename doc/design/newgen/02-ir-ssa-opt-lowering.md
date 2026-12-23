@@ -266,19 +266,22 @@ func internal @demo.FindAfterRecv$coro(
 
   bb_c_fast_unwind:
     %ex_fast = landingpad @__llgo_eh_personality catch-all
-    ; Invariant 3 (Continuous Payload Reachability): publish %ex_fast into a temporary
-    ; shadow root slot BEFORE releasing the EH runtime holder or waiting on STW / P reacquire.
-    store ptr %ex_fast, (gep %ex_root_slot, 16)
+    ; Invariant 3 (Scanner Observation Completeness): extract the GC-traceable Go heap
+    ; payload `ex.val.data` (NOT the raw non-GC exception header %ex_fast) and publish it
+    ; into %ex_root_slot while keeping the EH runtime oldHolder rooted until AFTER
+    ; CAS(cInC -> cGo) / exitsyscall confirms STW is not scanning M.
+    %ex_data = load ptr, (gep %ex_fast, 8)                         ; traceable Go heap pointer (ex.val.data)
+    store ptr %ex_data, (gep %ex_root_slot, 16)
     call @runtime.gcPush1(%tls, %ex_root_slot) [nounwind]
     %ok_unw = atomic.cmpxchg seq_cst (gep %m, 0), 1:i32 -> 0:i32
     br %ok_unw, bb_c_unwind_handoff, bb_c_unwind_slow [likely]
 
   bb_c_unwind_slow:                                                ; [cold] STW confirmed or sysmon detached M
-    call @runtime.exitsyscall(%tls, %m) [nounwind]                 ; wait STW & reacquire P while %ex_fast stays rooted
+    call @runtime.exitsyscall(%tls, %m) [nounwind]                 ; wait STW & reacquire P; both oldHolder & %ex_root_slot rooted
     br bb_c_unwind_handoff
 
   bb_c_unwind_handoff:
-    ; Hand off %ex_fast to GC-scanned %eh_slot BEFORE popping %ex_root_slot.
+    ; AFTER exiting C & STW: publish GC-scanned %eh_slot BEFORE releasing oldHolder & popping %ex_root_slot.
     call @__llgo_eh_enter_lpad(%eh_slot, %ex_fast) [nounwind]
     call @runtime.gcPop(%tls, %ex_root_slot) [nounwind]            ; pops temp root only; outer %gc_slot stays live!
     br bb_lpad
