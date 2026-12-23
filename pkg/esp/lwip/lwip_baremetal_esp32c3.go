@@ -93,7 +93,19 @@ func StaLinkDown() {
 }
 
 // APLinkUp brings up the SoftAP netif (192.168.4.1/24) and starts the DHCP server.
+// apNetifEnabled lets a bring-up run attach the soft AP's beacons
+// without the lwIP side: the AP-start path currently faults in lwIP's
+// tcp_close_shutdown_fin, and a beacon-only AP (the TX loopback probe)
+// needs no netif or DHCP server at all.
+var apNetifEnabled = true
+
+// SetAPNetifEnabled toggles the SoftAP lwIP attachment.
+func SetAPNetifEnabled(v bool) { apNetifEnabled = v }
+
 func APLinkUp(mac [6]byte) int32 {
+	if !apNetifEnabled {
+		return 0
+	}
 	EnsureInit()
 	return cAPLinkUp(&mac[0])
 }

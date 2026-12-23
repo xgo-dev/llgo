@@ -1967,6 +1967,48 @@ int32_t llgo_wifi_rxpol_now(void) {
     rxpol_sample();
     return (int32_t)s_rxpol_ring_n;
 }
+/* The explicit prescan runs with the rx filter in its hearing shape
+ * (policy=4); the connect's inner sweep overwrites the same registers
+ * with the deaf shape (policy=3). Capture the hearing shape right
+ * after the prescan and let the auth-window watcher replay it across
+ * the sweep so the sweep's beacons actually reach the driver. */
+static uint32_t s_rxpol_snap[6];
+/* The connect sweep's scan-context struct: gScanStruct (the blob bss
+ * symbol; the sweep's event arg is gScanStruct+0x50). Snapshot it right
+ * after the prescan (whose beacons DO get recorded) and diff against the
+ * live copy mid-sweep (whose beacons don't) - the differing word is the
+ * gate. Resolved via the extern symbol so link-order drift cannot
+ * misalign the dump again. */
+extern uint8_t gScanStruct[];
+#define SCTX_WORDS 56u
+static uint32_t s_sctx_snap[SCTX_WORDS];
+int32_t llgo_wifi_rxpol_capture(void) {
+    rxpol_sample();
+    for (int i = 0; i < 6; i++) {
+        s_rxpol_snap[i] = *(volatile uint32_t *)(uintptr_t)s_rxpol_addrs[i];
+    }
+    for (int i = 0; i < SCTX_WORDS; i++) {
+        s_sctx_snap[i] = *(volatile uint32_t *)(uintptr_t)(gScanStruct + 4u * i);
+    }
+    return 0;
+}
+int32_t llgo_wifi_sctx_diff(void) {
+    ets_printf("[sctx] diff vs prescan-snap:\n");
+    for (int i = 0; i < SCTX_WORDS; i++) {
+        uint32_t now = *(volatile uint32_t *)(uintptr_t)(gScanStruct + 4u * i);
+        uint32_t snap = s_sctx_snap[i];
+        int diff = (now != snap);
+        ets_printf("  +%03u: snap=%08x now=%08x%s\n", (unsigned)(4u * i),
+                   (unsigned)snap, (unsigned)now, diff ? "  DIFF" : "");
+    }
+    return 0;
+}
+int32_t llgo_wifi_rxpol_force(void) {
+    for (int i = 0; i < 6; i++) {
+        *(volatile uint32_t *)(uintptr_t)s_rxpol_addrs[i] = s_rxpol_snap[i];
+    }
+    return 0;
+}
 int32_t llgo_wifi_rxpol_arm(int32_t on) {
     if (on) {
         s_rxpol_ring_n = 0;

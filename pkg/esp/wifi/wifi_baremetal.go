@@ -67,6 +67,49 @@ func promProbe(en int32) int32
 //go:linkname rxpolNow C.llgo_wifi_rxpol_now
 func rxpolNow() int32
 
+//go:linkname rxpolCapture C.llgo_wifi_rxpol_capture
+func rxpolCapture() int32
+
+//go:linkname rxpolForce C.llgo_wifi_rxpol_force
+func rxpolForce() int32
+
+// RxPolCapture snapshots the rx filter registers (the hearing shape the
+// prescan leaves); RxPolForce replays them during the connect sweep.
+func RxPolCapture() { rxpolCapture() }
+func RxPolForce()    { rxpolForce() }
+
+//go:linkname scanFill C.llgo_wifi_scan_fill
+func scanFill(blocking int32) int32
+
+//go:linkname lastScanNum C.llgo_wifi_last_scan_num
+func lastScanNum() int32
+
+// LastScanNum reports the AP count of the most recent ScanFill run
+// (0 = the radio heard nothing).
+func LastScanNum() int { return int(lastScanNum()) }
+
+// ScanFill runs the prescan config but leaves the results in the blob's
+// table so the connect's reuse check finds the pinned BSS and skips its
+// inner sweep entirely.
+func ScanFill() int32 {
+	return scanFill(1)
+}
+
+//go:linkname setSweepDwell C.llgo_wifi_set_sweep_dwell
+func setSweepDwell(ms int32) int32
+
+// SetSweepDwell widens the connect sweep's per-channel dwell so the
+// pinned-channel dwell always catches a beacon (the 120ms default is a
+// phase lottery whose miss path wedges the blob at scan end).
+func SetSweepDwell(ms int) { setSweepDwell(int32(ms)) }
+
+//go:linkname sctxDiff C.llgo_wifi_sctx_diff
+func sctxDiff() int32
+
+// ScanCtxDiff prints the sweep-window scan-context words that differ
+// from the post-prescan snapshot.
+func ScanCtxDiff() { sctxDiff() }
+
 // RxPolNow takes one RX-policy register sample (records on change).
 func RxPolNow() { rxpolNow() }
 

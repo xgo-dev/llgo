@@ -492,6 +492,24 @@ int32_t llgo_wifi_set_mgmt_rate(int32_t rate) {
     return (int32_t)esp_wifi_config_80211_tx_rate(WIFI_IF_STA, (wifi_phy_rate_t)rate);
 }
 
+int32_t llgo_wifi_set_sweep_dwell(int32_t ms) {
+    /* The connect-time sweep's per-channel dwell comes from
+     * app_scan_params (+0 active min, +4 active max; the ROM's
+     * scan_set_current_scan_times clamps at 1500). 120ms against a
+     * ~102ms beacon period makes the ch1 dwell a phase lottery - a
+     * miss walks the sweep through all 13 channels and its no-match
+     * completion path wedges the blob (ieee80211_ioctl.c 2688). 250ms
+     * guarantees at least two beacons per dwell, so the pinned-BSSID
+     * match lands on the first dwell every boot. */
+    if (ms < 20) ms = 20;
+    if (ms > 1500) ms = 1500;
+    extern uint8_t app_scan_params[];
+    *(volatile uint32_t *)(uintptr_t)(app_scan_params + 0) = (uint32_t)ms;
+    *(volatile uint32_t *)(uintptr_t)(app_scan_params + 4) = (uint32_t)ms;
+    ets_printf("[sweep] dwell=%d\n", ms);
+    return 0;
+}
+
 int32_t llgo_wifi_lock_bssid(const uint8_t *bssid, int32_t channel) {
     if (bssid) {
         memcpy(s_bssid_lock, bssid, 6);
@@ -528,7 +546,31 @@ int32_t espradio_sta_set_config(const uint8_t *ssid, int32_t ssid_len,
     }
     cfg.sta.pmf_cfg.capable = true;
     cfg.sta.pmf_cfg.required = false;
-    return (int32_t)esp_wifi_set_config(WIFI_IF_STA, &cfg);
+    int32_t rc = (int32_t)esp_wifi_set_config(WIFI_IF_STA, &cfg);
+    /* The ROM's profile matcher (scan_profile_check) reads the SSID from
+     * the g_wifi_nvs shadow - g_wifi_nvs+4 = ssid_len, +8 = ssid bytes -
+     * and the BSSID lock from +146/+147, not from the g_ic profile the
+     * blob's set_config writes. In the FreeRTOS IDF the wrapper layer
+     * mirrors the config into that shadow via its NVS save path; the
+     * bare-metal port has no such wrapper, so the shadow stays empty and
+     * every specific-SSID scan comparison (sweep records, connect's
+     * reuse check) fails while general scans still work - the exact
+     * asymmetry the sweeps showed. Mirror the fields here. */
+    {
+        extern uint8_t g_wifi_nvs[];
+        volatile uint8_t *nvs = (volatile uint8_t *)g_wifi_nvs;
+        if (ssid && ssid_len > 0) {
+            int32_t l = ssid_len > 32 ? 32 : ssid_len;
+            *(volatile uint32_t *)(nvs + 4) = (uint32_t)l;
+            for (int32_t i = 0; i < 32; i++) nvs[8 + i] = 0;
+            for (int32_t i = 0; i < l; i++) nvs[8 + i] = ssid[i];
+        }
+        if (s_bssid_lock_en) {
+            nvs[146] = 1;
+            for (int32_t i = 0; i < 6; i++) nvs[147 + i] = s_bssid_lock[i];
+        }
+    }
+    return rc;
 }
 
 typedef struct {
@@ -560,6 +602,38 @@ int32_t espradio_c3_scan_start(int32_t blocking) {
      * makes the collect deterministic; the connect-time inner scan has its
      * own fixed config, which is the next thing to chase. */
     return (int32_t)esp_wifi_scan_start(&sc, blocking != 0);
+}
+
+static volatile uint16_t s_fill_apnum;
+
+int32_t llgo_wifi_scan_fill(int32_t blocking) {
+    /* Same scan config the prescan uses, but the results stay in the
+     * blob's table: esp_wifi_scan_get_ap_records CONSUMES (clears) the
+     * scan results, and the connect's reuse check only skips its inner
+     * sweep when a matching BSS is still present. Fill-and-leave lets
+     * the pinned connect go straight to connect_op with no sweep at
+     * all - no beacon-timing lottery, no sweep-end wedge. */
+    wifi_scan_config_t sc;
+    memset(&sc, 0, sizeof(sc));
+    sc.show_hidden = true;
+    if (s_scan_passive) {
+        sc.scan_type = WIFI_SCAN_TYPE_PASSIVE;
+        sc.scan_time.passive = 300;
+    }
+    int32_t rc = (int32_t)esp_wifi_scan_start(&sc, blocking != 0);
+    if (rc != 0) return rc;
+    uint16_t num = 0;
+    if (esp_wifi_scan_get_ap_num(&num) == 0) {
+        s_fill_apnum = num;
+        ets_printf("[fill] apnum=%u\n", num);
+    } else {
+        s_fill_apnum = 0;
+    }
+    return 0;
+}
+
+int32_t llgo_wifi_last_scan_num(void) {
+    return (int32_t)s_fill_apnum;
 }
 
 int32_t espradio_c3_scan_fetch(void *out, int32_t max_out, int32_t *out_count) {
