@@ -2,6 +2,8 @@ package lir
 
 import (
 	"go/token"
+	"math"
+	"slices"
 
 	"github.com/xgo-dev/llgo/internal/ssa"
 )
@@ -91,7 +93,17 @@ func (f *Func) AddBlock() ssa.BlockID {
 }
 
 // AddValue appends an instruction to block blk and returns its ValueID.
+// Validates block bounds and uint16/uint32 operand limits before mutating arenas.
 func (f *Func) AddValue(blk ssa.BlockID, op Op, typeID TypeID, auxInt int64, auxSym string, args ...ssa.ValueID) ssa.ValueID {
+	if uint64(blk) >= uint64(len(f.blocks)) {
+		panic("lir: Func.AddValue BlockID out of range")
+	}
+	if len(args) > math.MaxUint16 {
+		panic("lir: Func.AddValue operand count exceeds uint16 limit (65535)")
+	}
+	if uint64(len(f.args))+uint64(len(args)) > uint64(math.MaxUint32) {
+		panic("lir: Func.AddValue operand arena exceeds uint32 capacity")
+	}
 	if len(f.values) == 0 {
 		f.values = append(f.values, Value{ID: ssa.NoValue, Op: OpInvalid, fn: f})
 	}
@@ -113,24 +125,36 @@ func (f *Func) AddValue(blk ssa.BlockID, op Op, typeID TypeID, auxInt int64, aux
 	return id
 }
 
-// SetBlock sets block blk's kind, controls, successors (updating target Preds),
-// and optional switch case values.
+// SetBlock sets block blk's terminator (write-once during monotonic Stage 6
+// lowering). Calling SetBlock again with identical (kind, controls, succs, swCases)
+// is a safe no-op that preserves predecessor ordering and Phi operand slots;
+// attempting to overwrite an already-terminated block with different edges panics.
 func (f *Func) SetBlock(blk ssa.BlockID, kind BlockKind, controls []ssa.ValueID, succs []ssa.BlockID, swCases ...int64) {
-	b := &f.blocks[blk]
-	// Remove old outgoing edges from target preds.
-	for _, oldTgt := range b.succs {
-		tb := &f.blocks[oldTgt]
-		for i, p := range tb.preds {
-			if p == blk {
-				tb.preds = append(tb.preds[:i], tb.preds[i+1:]...)
-				break
-			}
+	if uint64(blk) >= uint64(len(f.blocks)) {
+		panic("lir: Func.SetBlock BlockID out of range")
+	}
+	if kind == BlockInvalid {
+		panic("lir: Func.SetBlock requires valid BlockKind")
+	}
+	for _, tgt := range succs {
+		if uint64(tgt) >= uint64(len(f.blocks)) {
+			panic("lir: Func.SetBlock target BlockID out of range")
+		}
+		if tgt == 0 {
+			panic("lir: Func.SetBlock cannot target entry block b0")
 		}
 	}
+	b := &f.blocks[blk]
+	if b.kind != BlockInvalid {
+		if b.kind == kind && slices.Equal(b.controls, controls) && slices.Equal(b.succs, succs) && slices.Equal(b.swCases, swCases) {
+			return
+		}
+		panic("lir: Func.SetBlock cannot overwrite an existing terminator (would desynchronize Phi predecessors)")
+	}
 	b.kind = kind
-	b.controls = append([]ssa.ValueID(nil), controls...)
-	b.succs = append([]ssa.BlockID(nil), succs...)
-	b.swCases = append([]int64(nil), swCases...)
+	b.controls = slices.Clone(controls)
+	b.succs = slices.Clone(succs)
+	b.swCases = slices.Clone(swCases)
 	for _, tgt := range succs {
 		f.blocks[tgt].preds = append(f.blocks[tgt].preds, blk)
 	}

@@ -7,7 +7,6 @@ import (
 
 	"github.com/xgo-dev/llgo/directive"
 	"github.com/xgo-dev/llgo/internal/goir"
-	"github.com/xgo-dev/llgo/internal/inline"
 	"github.com/xgo-dev/llgo/internal/ipa"
 	"github.com/xgo-dev/llgo/internal/opt"
 )
@@ -117,17 +116,26 @@ func TestOptRunSingleDeriveSingleFreezeAndCheckIR(t *testing.T) {
 	}
 }
 
-// TestCrossPackageInlineViaOptAndBodyReader verifies the Stage 4 BodyReader
-// contract end-to-end through opt.Run + inline.Run:
-//  1. p.Run(x) -> q.Wrap(x) [calls r.Step(x)] expands q.Wrap so p.Run calls r.Step directly.
-//  2. p.Run(x) -> q.Wrap(x) [returns 42] expands q.Wrap to ConstInt 42; editing ONLY
-//     q.Wrap's body in the L2 cache to return 99 produces updated caller IR (ConstInt 99).
-func TestCrossPackageInlineViaOptAndBodyReader(t *testing.T) {
-	buildQ := func(retVal int64, forwardToStep bool) *goir.Package {
+// TestCrossPackageInlineViaDefaultOptEntryAndIPASliceHash verifies the full
+// L2 RawSummary -> IPA ProgramFacts (SliceHash + InlineCandidate) -> default opt.Run
+// contract (WITHOUT overriding Passes):
+//  1. Default opt.Run(src, facts, opt.Options{ReadBody: ..., CheckIR: true}) executes
+//     inline directly without hitting unimplemented placeholder passes.
+//  2. Unrecorded cross-package q.Wrap is NOT inlined: editing q.Wrap (42 -> 99)
+//     keeps BOTH p's SliceHash AND p.Run IR identical.
+//  3. Recorded q.Wrap (with matching InlineBodyHash) IS expanded: p.Run -> q.Wrap -> r.Step
+//     calls r.Step directly, and editing q.Wrap (42 -> 99) + updating IPA changes
+//     BOTH p's SliceHash AND p.Run IR.
+//  4. Cross-package q.Wrap using an unmapped composite type ([]uintptr) cleanly
+//     skips optional inlining without failing opt.Run.
+//  5. Cross-package q.Wrap marked PolicyUintptrEscapes is NEVER inlined.
+func TestCrossPackageInlineViaDefaultOptEntryAndIPASliceHash(t *testing.T) {
+	buildQ := func(retVal int64, forwardToStep bool, policy goir.FuncPolicy) *goir.Package {
 		q := goir.NewPackage("example.com/q", 8, 8)
 		i64 := q.AddBasicType(goir.TypeInt64)
 		sig := q.AddFuncType([]goir.TypeID{i64}, []goir.TypeID{i64}, directive.CallConvGo, false)
 		fb := q.NewFuncBuilder("example.com/q.Wrap", sig)
+		fb.SetPolicy(policy)
 		b0 := fb.AddBlock()
 		if forwardToStep {
 			symStep := q.AddSymbol("example.com/r.Step")
@@ -157,68 +165,181 @@ func TestCrossPackageInlineViaOptAndBodyReader(t *testing.T) {
 	_ = srcP.AddFunc(fb)
 	srcP.Freeze()
 
-	inlinePass := []opt.Pass{
-		{
-			Name: "inline",
-			Fn: func(work *goir.Package, facts *ipa.ProgramFacts, opts opt.Options) error {
-				return inline.Run(work, facts, inline.Options{
-					MaxCost:  inline.DefaultMaxCost,
-					ReadBody: opts.ReadBody,
-				})
-			},
-		},
+	var salt [32]byte
+	pSummary := &goir.RawSummary{
+		PkgPath: "example.com/p",
+		Funcs:   []goir.FuncSummary{{Sym: "example.com/p.Run", DirectCalls: []string{"example.com/q.Wrap"}}},
 	}
 
-	// 1. q.Wrap forwards to r.Step -> p.Run expands q.Wrap and invokes r.Step directly.
-	qStep := buildQ(0, true)
-	outStep, err := opt.Run(srcP, nil, opt.Options{
-		ReadBody: func(sym string) (goir.Func, bool) {
-			f := qStep.Func(sym)
-			return f, f.Valid()
-		},
-		CheckIR: true,
-		Passes:  inlinePass,
+	// 1. When IPA does NOT record q.Wrap as InlineCandidate, editing q.Wrap (42 -> 99)
+	//    must leave BOTH SliceHash AND p.Run IR identical (sound L3 cache reuse).
+	q42 := buildQ(42, false, 0)
+	q99 := buildQ(99, false, 0)
+	factsNoCand := ipa.NewFactsFromSummaries([]*goir.RawSummary{
+		pSummary,
+		{PkgPath: "example.com/q", Funcs: []goir.FuncSummary{{Sym: "example.com/q.Wrap", InlineCandidate: false}}},
+	}, salt)
+	outNoCand42, err := opt.Run(srcP, factsNoCand, opt.Options{
+		ReadBody: func(sym string) (goir.Func, bool) { f := q42.Func(sym); return f, f.Valid() },
+		CheckIR:  true,
 	})
 	if err != nil {
-		t.Fatalf("inline forward pass failed: %v", err)
+		t.Fatalf("default opt.Run (unrecorded q42) failed: %v", err)
+	}
+	outNoCand99, err := opt.Run(srcP, factsNoCand, opt.Options{
+		ReadBody: func(sym string) (goir.Func, bool) { f := q99.Func(sym); return f, f.Valid() },
+		CheckIR:  true,
+	})
+	if err != nil {
+		t.Fatalf("default opt.Run (unrecorded q99) failed: %v", err)
+	}
+	if outNoCand42.Func("example.com/p.Run").String() != outNoCand99.Func("example.com/p.Run").String() ||
+		!strings.Contains(outNoCand42.Func("example.com/p.Run").String(), "example.com/q.Wrap") {
+		t.Fatalf("unrecorded cross-pkg q.Wrap must stay uninlined:\n%s", outNoCand42.Func("example.com/p.Run").String())
+	}
+
+	// 2. Recorded q.Wrap -> r.Step expands via DEFAULT opt.Run (no Passes override!).
+	qStep := buildQ(0, true, 0)
+	factsStep := ipa.NewFactsFromSummaries([]*goir.RawSummary{
+		pSummary,
+		{PkgPath: "example.com/q", Funcs: []goir.FuncSummary{{
+			Sym:             "example.com/q.Wrap",
+			DirectCalls:     []string{"example.com/r.Step"},
+			InlineCandidate: true,
+			InlineBodyHash:  goir.FuncBodyHash(qStep.Func("example.com/q.Wrap")),
+		}}},
+	}, salt)
+	outStep, err := opt.Run(srcP, factsStep, opt.Options{
+		ReadBody: func(sym string) (goir.Func, bool) { f := qStep.Func(sym); return f, f.Valid() },
+		CheckIR:  true,
+	})
+	if err != nil {
+		t.Fatalf("default opt.Run inline forward failed: %v", err)
 	}
 	stepDump := outStep.Func("example.com/p.Run").String()
 	if strings.Contains(stepDump, "example.com/q.Wrap") || !strings.Contains(stepDump, "Call <(int64,mem)> [example.com/r.Step]") {
 		t.Fatalf("expected q.Wrap expanded into direct r.Step call:\n%s", stepDump)
 	}
 
-	// 2. q.Wrap returns 42 -> then edit ONLY q.Wrap's L2 body to return 99 -> caller IR updates!
-	q42 := buildQ(42, false)
-	out42, err := opt.Run(srcP, nil, opt.Options{
-		ReadBody: func(sym string) (goir.Func, bool) {
-			f := q42.Func(sym)
-			return f, f.Valid()
-		},
-		CheckIR: true,
-		Passes:  inlinePass,
-	})
-	if err != nil {
-		t.Fatalf("inline q42 failed: %v", err)
-	}
-	dump42 := out42.Func("example.com/p.Run").String()
-	if strings.Contains(dump42, "example.com/q.Wrap") || !strings.Contains(dump42, "ConstInt <int64> [42]") {
-		t.Fatalf("expected q.Wrap expanded to ConstInt 42:\n%s", dump42)
+	// 3. Recorded q42 -> q99: stale body mismatch refused; updated IPA invalidates SliceHash AND updates IR!
+	facts42 := ipa.NewFactsFromSummaries([]*goir.RawSummary{
+		pSummary,
+		{PkgPath: "example.com/q", Funcs: []goir.FuncSummary{{
+			Sym:             "example.com/q.Wrap",
+			InlineCandidate: true,
+			InlineBodyHash:  goir.FuncBodyHash(q42.Func("example.com/q.Wrap")),
+		}}},
+	}, salt)
+	facts99 := ipa.NewFactsFromSummaries([]*goir.RawSummary{
+		pSummary,
+		{PkgPath: "example.com/q", Funcs: []goir.FuncSummary{{
+			Sym:             "example.com/q.Wrap",
+			InlineCandidate: true,
+			InlineBodyHash:  goir.FuncBodyHash(q99.Func("example.com/q.Wrap")),
+		}}},
+	}, salt)
+	if facts42.SliceHash("example.com/p") == facts99.SliceHash("example.com/p") {
+		t.Fatal("editing recorded inline candidate q.Wrap (42 -> 99) must change p's SliceHash")
 	}
 
-	q99 := buildQ(99, false)
-	out99, err := opt.Run(srcP, nil, opt.Options{
-		ReadBody: func(sym string) (goir.Func, bool) {
-			f := q99.Func(sym)
-			return f, f.Valid()
-		},
-		CheckIR: true,
-		Passes:  inlinePass,
+	// Stale BodyReader (q99 body paired with facts42 hash) must refuse inlining.
+	outStale, err := opt.Run(srcP, facts42, opt.Options{
+		ReadBody: func(sym string) (goir.Func, bool) { f := q99.Func(sym); return f, f.Valid() },
+		CheckIR:  true,
 	})
 	if err != nil {
-		t.Fatalf("inline q99 failed: %v", err)
+		t.Fatalf("opt.Run with stale body failed: %v", err)
 	}
-	dump99 := out99.Func("example.com/p.Run").String()
-	if strings.Contains(dump99, "example.com/q.Wrap") || !strings.Contains(dump99, "ConstInt <int64> [99]") || dump99 == dump42 {
-		t.Fatalf("editing q.Wrap body (42 -> 99) did not produce updated caller IR:\n%s", dump99)
+	if !strings.Contains(outStale.Func("example.com/p.Run").String(), "example.com/q.Wrap") {
+		t.Fatal("inline must refuse cross-package body whose hash mismatches IPA InlineBodyHash")
+	}
+
+	out42, err := opt.Run(srcP, facts42, opt.Options{
+		ReadBody: func(sym string) (goir.Func, bool) { f := q42.Func(sym); return f, f.Valid() },
+		CheckIR:  true,
+	})
+	if err != nil {
+		t.Fatalf("opt.Run q42 failed: %v", err)
+	}
+	out99, err := opt.Run(srcP, facts99, opt.Options{
+		ReadBody: func(sym string) (goir.Func, bool) { f := q99.Func(sym); return f, f.Valid() },
+		CheckIR:  true,
+	})
+	if err != nil {
+		t.Fatalf("opt.Run q99 failed: %v", err)
+	}
+	if !strings.Contains(out42.Func("example.com/p.Run").String(), "ConstInt <int64> [42]") ||
+		!strings.Contains(out99.Func("example.com/p.Run").String(), "ConstInt <int64> [99]") {
+		t.Fatalf("expected updated caller IR (42 vs 99):\n42:\n%s\n99:\n%s",
+			out42.Func("example.com/p.Run").String(), out99.Func("example.com/p.Run").String())
+	}
+
+	// 4. Cross-package PolicyUintptrEscapes callee must NEVER be inlined even if recorded in IPA.
+	qEsc := buildQ(7, false, goir.PolicyUintptrEscapes)
+	factsEsc := ipa.NewFactsFromSummaries([]*goir.RawSummary{
+		pSummary,
+		{PkgPath: "example.com/q", Funcs: []goir.FuncSummary{{
+			Sym:             "example.com/q.Wrap",
+			InlineCandidate: true,
+			InlineBodyHash:  goir.FuncBodyHash(qEsc.Func("example.com/q.Wrap")),
+		}}},
+	}, salt)
+	outEsc, err := opt.Run(srcP, factsEsc, opt.Options{
+		ReadBody: func(sym string) (goir.Func, bool) { f := qEsc.Func(sym); return f, f.Valid() },
+		CheckIR:  true,
+	})
+	if err != nil {
+		t.Fatalf("opt.Run with PolicyUintptrEscapes callee failed: %v", err)
+	}
+	if !strings.Contains(outEsc.Func("example.com/p.Run").String(), "example.com/q.Wrap") {
+		t.Fatal("cross-package PolicyUintptrEscapes callee must NOT be inlined")
+	}
+
+	// 5. Optional inlining must skip (not fail!) when q.Wrap uses an unmapped composite type ([]uintptr)
+	//    not present in caller package p.
+	qSlice := goir.NewPackage("example.com/qs", 8, 8)
+	qUptr := qSlice.AddBasicType(goir.TypeUintptr)
+	qSliceUptr := qSlice.AddSliceType(qUptr)
+	qWrapSig := qSlice.AddFuncType([]goir.TypeID{qUptr}, nil, directive.CallConvGo, false)
+	symConsume := qSlice.AddSymbol("example.com/r.Consume")
+	qfb := qSlice.NewFuncBuilder("example.com/qs.Wrap", qWrapSig)
+	qb0 := qfb.AddBlock()
+	qmem := qfb.InitMem()
+	nilSlice := qfb.AddConstNil(qb0, qSliceUptr)
+	_, _ = qfb.AddCall(qb0, qmem, symConsume, nil, nilSlice)
+	qfb.SetBlock(qb0, goir.Ret())
+	qWrapFn := qSlice.AddFunc(qfb)
+	qSlice.Freeze()
+
+	pNoSlice := goir.NewPackage("example.com/ps", 8, 8)
+	pUptr := pNoSlice.AddBasicType(goir.TypeUintptr)
+	pCallSig := pNoSlice.AddFuncType([]goir.TypeID{pUptr}, nil, directive.CallConvGo, false)
+	symQWrap := pNoSlice.AddSymbol("example.com/qs.Wrap")
+	pfb := pNoSlice.NewFuncBuilder("example.com/ps.Run", pCallSig)
+	pb0 := pfb.AddBlock()
+	pmem := pfb.InitMem()
+	pp0 := pfb.Param(0)
+	_, _ = pfb.AddCall(pb0, pmem, symQWrap, nil, pp0)
+	pfb.SetBlock(pb0, goir.Ret())
+	_ = pNoSlice.AddFunc(pfb)
+	pNoSlice.Freeze()
+
+	factsSlice := ipa.NewFactsFromSummaries([]*goir.RawSummary{
+		{PkgPath: "example.com/ps", Funcs: []goir.FuncSummary{{Sym: "example.com/ps.Run", DirectCalls: []string{"example.com/qs.Wrap"}}}},
+		{PkgPath: "example.com/qs", Funcs: []goir.FuncSummary{{
+			Sym:             "example.com/qs.Wrap",
+			InlineCandidate: true,
+			InlineBodyHash:  goir.FuncBodyHash(qWrapFn),
+		}}},
+	}, salt)
+	outSkipped, err := opt.Run(pNoSlice, factsSlice, opt.Options{
+		ReadBody: func(sym string) (goir.Func, bool) { f := qSlice.Func(sym); return f, f.Valid() },
+		CheckIR:  true,
+	})
+	if err != nil {
+		t.Fatalf("optional inline with unmapped []uintptr must skip call instead of failing opt.Run: %v", err)
+	}
+	if !strings.Contains(outSkipped.Func("example.com/ps.Run").String(), "example.com/qs.Wrap") {
+		t.Fatal("expected qs.Wrap call to be preserved when []uintptr cannot be mapped into ps")
 	}
 }

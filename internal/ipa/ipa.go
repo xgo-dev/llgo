@@ -100,6 +100,23 @@ func (p *ProgramFacts) IfaceSlot(slotKey string) IfaceSlotFacts { return p.iface
 func (p *ProgramFacts) HasCCallback() bool                      { return p.hasCCallback }
 func (p *ProgramFacts) SliceHash(pkgPath string) [32]byte       { return p.pkgSliceHash[pkgPath] }
 
+// InlineCandidate returns a cloned FuncSummary for sym if and only if Stage 3
+// IPA recorded sym as an inline candidate in the exact candidate table hashed
+// by ComputeSliceHash. Cross-package inlining MUST consult InlineCandidate so
+// Stage 4 never expands a callee body omitted from callers' SliceHash.
+func (p *ProgramFacts) InlineCandidate(sym string) (goir.FuncSummary, bool) {
+	if p == nil {
+		return goir.FuncSummary{}, false
+	}
+	fs, ok := p.inlineSummaries[sym]
+	if !ok || !fs.InlineCandidate {
+		return goir.FuncSummary{}, false
+	}
+	fs.DirectCalls = slices.Clone(fs.DirectCalls)
+	fs.IfaceCallSlots = slices.Clone(fs.IfaceCallSlots)
+	return fs, true
+}
+
 func (p *ProgramFacts) FactoryMethod(callSym, slotKey string) (string, bool) {
 	if len(p.factoryMethods) == 0 {
 		return "", false
@@ -347,6 +364,49 @@ func (p *ProgramFacts) ComputeSliceHash(pkg *goir.RawSummary, buildConfigSalt [3
 	var out [32]byte
 	h.Sum(out[:0])
 	return out
+}
+
+// NewFactsFromSummaries indexes L2 RawSummary metadata (including cross-package
+// InlineCandidate entries and per-package SliceHash digests) into a frozen
+// ProgramFacts snapshot suitable for wiring Stage 3 -> Stage 4 contracts prior
+// to full RTA/escape fixed-point implementation in Analyze.
+func NewFactsFromSummaries(summaries []*goir.RawSummary, buildConfigSalt [32]byte) *ProgramFacts {
+	pf := &ProgramFacts{
+		funcs:           make(map[string]FuncFacts),
+		ifaceSlots:      make(map[string]IfaceSlotFacts),
+		inlineSummaries: make(map[string]goir.FuncSummary),
+		pkgSliceHash:    make(map[string][32]byte, len(summaries)),
+	}
+	for _, s := range summaries {
+		if s == nil {
+			continue
+		}
+		if s.HasCCallback {
+			pf.hasCCallback = true
+		}
+		for i := range s.Funcs {
+			fs := s.Funcs[i]
+			pf.funcs[fs.Sym] = FuncFacts{
+				reachable:         true,
+				maySuspend:        fs.LocalSuspend || fs.HasIndirectCall,
+				maySafepoint:      fs.LocalSafepoint || fs.HasIndirectCall,
+				noNormalSafepoint: fs.IsLocallyPureLeaf(),
+			}
+			if fs.InlineCandidate {
+				cp := fs
+				cp.DirectCalls = slices.Clone(fs.DirectCalls)
+				cp.IfaceCallSlots = slices.Clone(fs.IfaceCallSlots)
+				pf.inlineSummaries[fs.Sym] = cp
+			}
+		}
+	}
+	for _, s := range summaries {
+		if s == nil {
+			continue
+		}
+		pf.pkgSliceHash[s.PkgPath] = pf.ComputeSliceHash(s, buildConfigSalt)
+	}
+	return pf
 }
 
 // Analyze runs the Stage 3 fixed-point over frozen L2 RawSummary slices (zero IR mutation),

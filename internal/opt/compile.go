@@ -47,12 +47,14 @@ type Pass struct {
 }
 
 // DefaultPasses returns the canonical one-way Stage 4 pass pipeline.
-// Every pass runs at most once over the shared working package; downstream
-// passes never loop back to upstream passes.
+// Passes still in structural-design placeholder state are marked Disabled so
+// opt.Run(src, facts, opt.Options{...}) runs directly through implemented passes
+// without requiring callers to override Passes.
 func DefaultPasses() []Pass {
 	return []Pass{
 		{
-			Name: "devirtualize",
+			Name:     "devirtualize",
+			Disabled: true, // Phase 0/1 pass body pending
 			Fn: func(work *goir.Package, facts *ipa.ProgramFacts, opts Options) error {
 				return devirtualize.Run(work, facts, devirtualize.Options{GuardedWPD: true, Debug: opts.DebugOpt})
 			},
@@ -69,13 +71,15 @@ func DefaultPasses() []Pass {
 			},
 		},
 		{
-			Name: "escape",
+			Name:     "escape",
+			Disabled: true, // Phase 0/1 pass body pending
 			Fn: func(work *goir.Package, facts *ipa.ProgramFacts, opts Options) error {
 				return escape.Run(work, facts, escape.Options{Cache: opts.Cache, Debug: opts.DebugOpt})
 			},
 		},
 		{
-			Name: "prove",
+			Name:     "prove",
+			Disabled: true, // Phase 0/1 pass body pending
 			Fn: func(work *goir.Package, _ *ipa.ProgramFacts, opts Options) error {
 				return prove.Run(work, prove.Options{Cache: opts.Cache, Debug: opts.DebugProve})
 			},

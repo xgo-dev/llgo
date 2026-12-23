@@ -54,6 +54,7 @@ func (f Func) Entry() Block               { return Block{rec: &f.rec.blocks[0]} 
 func (f Func) Block(id ssa.BlockID) Block { return Block{rec: &f.rec.blocks[id]} }
 func (f Func) Value(id ssa.ValueID) Value { return Value{rec: &f.rec.values[id], fn: f.rec} }
 func (f Func) IsNoInline() bool           { return f.rec.policy&PolicyNoInline != 0 }
+func (f Func) HasUintptrEscapes() bool    { return f.rec.policy&PolicyUintptrEscapes != 0 }
 func (f Func) SuppressLoopPreempt() bool  { return f.rec.policy&PolicyNoLoopPreempt != 0 }
 func (f Func) SkipCrossPkgInline() bool   { return f.rec.policy&PolicySkipCrossInl != 0 }
 func (f Func) IsExported() bool           { return f.rec.policy&PolicyExported != 0 }

@@ -142,3 +142,58 @@ func TestKeepAliveAndNonOverlappingSlotReuse(t *testing.T) {
 		t.Fatalf("sp2 bindings = %+v, want [{Slot:0 Value:%s}]", sm2.Bindings, sp1)
 	}
 }
+
+// TestKeepAliveAndSafepointRejectPhiAnchor verifies that anchoring KeepAlives
+// or Safepoints on an OpPhi returns an explicit error instead of silently
+// dropping the GC root and returning an incomplete Plan.
+func TestKeepAliveAndSafepointRejectPhiAnchor(t *testing.T) {
+	cgu := lir.NewCGU("demo.phi_anchor")
+	voidT := cgu.AddType(lir.PhysVoid, 0, 1)
+	i1 := cgu.AddType(lir.PhysI1, 1, 1)
+	ptrT := cgu.AddType(lir.PhysPtr, 8, 8)
+	i64 := cgu.AddType(lir.PhysI64, 8, 8)
+
+	f := cgu.AddFunc(lir.FuncSpec{
+		Sym: "demo.PhiAnchor",
+		Sig: lir.FuncSig{
+			Params:  []lir.ParamSpec{{TypeID: i1}, {TypeID: ptrT}},
+			Results: []lir.TypeID{i64},
+		},
+	})
+	b0 := f.AddBlock()
+	bL := f.AddBlock()
+	bR := f.AddBlock()
+	bJoin := f.AddBlock()
+
+	cond := f.AddValue(b0, lir.OpParam, i1, 0, "")
+	p := f.AddValue(b0, lir.OpParam, ptrT, 1, "")
+	sp := f.AddValue(b0, lir.OpCall, voidT, 0, "runtime.Safepoint")
+	f.SetBlock(b0, lir.BlockIf, []ssa.ValueID{cond}, []ssa.BlockID{bL, bR})
+	c1 := f.AddValue(bL, lir.OpConstInt, i64, 1, "")
+	f.SetBlock(bL, lir.BlockPlain, nil, []ssa.BlockID{bJoin})
+	c2 := f.AddValue(bR, lir.OpConstInt, i64, 2, "")
+	f.SetBlock(bR, lir.BlockPlain, nil, []ssa.BlockID{bJoin})
+	phi := f.AddValue(bJoin, lir.OpPhi, i64, 0, "", c1, c2)
+	f.SetBlock(bJoin, lir.BlockRet, []ssa.ValueID{phi}, nil)
+
+	if err := cgu.Verify(); err != nil {
+		t.Fatalf("CGU.Verify failed: %v", err)
+	}
+
+	_, err := liveness.Analyze(f, liveness.RootInput{
+		GCRoots:    map[ssa.ValueID]bool{p: true},
+		Safepoints: map[ssa.ValueID]bool{sp: true},
+		KeepAlives: map[ssa.ValueID][]ssa.ValueID{phi: {p}},
+	}, gc.ProfilePrecise.Caps())
+	if err == nil {
+		t.Fatal("liveness.Analyze must reject KeepAlives anchored on OpPhi instead of silently ignoring it")
+	}
+
+	_, err = liveness.Analyze(f, liveness.RootInput{
+		GCRoots:    map[ssa.ValueID]bool{p: true},
+		Safepoints: map[ssa.ValueID]bool{phi: true},
+	}, gc.ProfilePrecise.Caps())
+	if err == nil {
+		t.Fatal("liveness.Analyze must reject Safepoints anchored on OpPhi")
+	}
+}

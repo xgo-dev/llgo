@@ -17,7 +17,9 @@ const DefaultMaxCost int32 = 80
 // BodyReader resolves a frozen cross-package callee function body by canonical
 // symbol name from the L2 canonical GoIR cache (mirroring cmd/compile's
 // importBodyReader). Stage 3 IPA stays strictly metadata-only; Stage 4 inline
-// fetches callee IR bodies on demand through this callback.
+// fetches callee IR bodies on demand through this callback, and ONLY expands a
+// cross-package callee when it is recorded in ProgramFacts.InlineCandidate with
+// a matching InlineBodyHash so L3 SliceHash caching remains sound.
 type BodyReader func(sym string) (goir.Func, bool)
 
 // Options configures inline budget, cross-package body lookup, cache reuse, and -m diagnostics.
@@ -26,6 +28,56 @@ type Options struct {
 	ReadBody BodyReader // Resolves imported frozen callee bodies from L2 cache
 	Cache    *ssa.Cache
 	Debug    int // -m diagnostic verbosity (0=off)
+}
+
+func isBasicScalarKind(k goir.TypeKind) bool {
+	switch k {
+	case goir.TypeBool, goir.TypeInt8, goir.TypeInt16, goir.TypeInt32, goir.TypeInt64,
+		goir.TypeInt, goir.TypeUint8, goir.TypeUint16, goir.TypeUint32, goir.TypeUint64,
+		goir.TypeUint, goir.TypeUintptr, goir.TypeFloat32, goir.TypeFloat64,
+		goir.TypeComplex64, goir.TypeComplex128, goir.TypeUnsafePtr, goir.TypeString:
+		return true
+	}
+	return false
+}
+
+func isUnnamedBasicScalar(t goir.Type) bool {
+	return t.Name() == "" && isBasicScalarKind(t.Kind())
+}
+
+func canMapTypeIntoPkg(pkg *goir.Package, want goir.Type) bool {
+	for id := goir.TypeID(0); int(id) < pkg.NumTypes(); id++ {
+		if pkg.Type(id).Identical(want) {
+			return true
+		}
+	}
+	return isUnnamedBasicScalar(want)
+}
+
+// canMapCalleeTypes verifies without mutating pkg that every type referenced by
+// callee's single-block body can be mapped into pkg; if not, optional inlining
+// cleanly skips this call site rather than failing compilation.
+func canMapCalleeTypes(pkg *goir.Package, callee goir.Func) bool {
+	cb := callee.Block(0)
+	for ci := range cb.NumValues() {
+		cv := callee.Value(cb.ValueID(ci))
+		switch cv.Op() {
+		case goir.OpConstInt, goir.OpConstNil, goir.OpConstString, goir.OpUndef:
+			if !canMapTypeIntoPkg(pkg, cv.Type()) {
+				return false
+			}
+		case goir.OpCall:
+			if cv.Type().IsTuple() {
+				nRes := cv.Type().NumTupleElems() - 1
+				for ri := range nRes {
+					if !canMapTypeIntoPkg(pkg, cv.Type().TupleElem(ri)) {
+						return false
+					}
+				}
+			}
+		}
+	}
+	return true
 }
 
 // Run performs single-pass intra- and cross-package inlining inside the mutable
@@ -44,21 +96,39 @@ func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) error {
 		maxCost = DefaultMaxCost
 	}
 
-	resolveCallee := func(sym string) (goir.Func, bool) {
+	resolveCallee := func(sym string) (callee goir.Func, crossPkg bool, ok bool) {
 		if local := pkg.Func(sym); local.Valid() {
-			return local, true
+			return local, false, true
 		}
-		if opts.ReadBody != nil {
-			return opts.ReadBody(sym)
+		if opts.ReadBody == nil {
+			return goir.Func{}, true, false
 		}
-		return goir.Func{}, false
+		// Cross-package inlining MUST consult the exact IPA InlineCandidate table
+		// hashed into ProgramFacts.SliceHash and verify the body digest matches.
+		cand, recorded := facts.InlineCandidate(sym)
+		if !recorded || cand.InlineBodyHash == ([32]byte{}) {
+			return goir.Func{}, true, false
+		}
+		f, found := opts.ReadBody(sym)
+		if !found || !f.Valid() {
+			return goir.Func{}, true, false
+		}
+		if goir.FuncBodyHash(f) != cand.InlineBodyHash {
+			return goir.Func{}, true, false
+		}
+		return f, true, true
 	}
 
-	canInlineSingleBlock := func(callerSym string, callee goir.Func) bool {
-		if !callee.Valid() || !callee.IsDefined() || callee.Sym() == callerSym {
+	canInlineSingleBlock := func(caller goir.Func, callVal goir.Value, callee goir.Func, crossPkg bool) bool {
+		if !callee.Valid() || !callee.IsDefined() || callee.Sym() == caller.Sym() {
 			return false
 		}
-		if callee.IsNoInline() || callee.SkipCrossPkgInline() {
+		// Never inline //go:noinline or //go:uintptrescapes (preserving call sites
+		// required by Stage 4 escape / Stage 6 KeepAlive lowering, matching cmd/compile).
+		if callee.IsNoInline() || callee.HasUintptrEscapes() {
+			return false
+		}
+		if crossPkg && callee.SkipCrossPkgInline() {
 			return false
 		}
 		if callee.NumBlocks() != 1 || callee.Block(0).Kind() != goir.BlockRet {
@@ -66,6 +136,27 @@ func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) error {
 		}
 		if int32(callee.NumValues()) > maxCost {
 			return false
+		}
+		sig := callee.Sig()
+		if sig.NumParams() != callVal.NumArgs() {
+			return false
+		}
+		for i := range sig.NumParams() {
+			if !sig.Param(i).Identical(caller.Value(callVal.ArgID(i)).Type()) {
+				return false
+			}
+		}
+		callResults := 0
+		if callVal.Type().IsTuple() {
+			callResults = callVal.Type().NumTupleElems() - 1
+		}
+		if sig.NumResults() != callResults {
+			return false
+		}
+		for i := range callResults {
+			if !sig.Result(i).Identical(callVal.Type().TupleElem(i)) {
+				return false
+			}
 		}
 		b := callee.Block(0)
 		for i := range b.NumValues() {
@@ -77,10 +168,12 @@ func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) error {
 				return false
 			}
 		}
+		if crossPkg && !canMapCalleeTypes(pkg, callee) {
+			return false
+		}
 		return true
 	}
 
-	// Snapshot function count; only replace callers that actually inline at least one call.
 	nFuncs := pkg.NumFuncs()
 	for fi := range nFuncs {
 		caller := pkg.FuncAt(fi)
@@ -89,15 +182,14 @@ func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) error {
 		}
 		b0 := caller.Block(0)
 
-		// Check whether this caller has any eligible call sites.
 		hasCandidate := false
 		for i := range b0.NumValues() {
 			v := caller.Value(b0.ValueID(i))
 			if v.Op() != goir.OpCall {
 				continue
 			}
-			callee, ok := resolveCallee(v.SymName())
-			if ok && canInlineSingleBlock(caller.Sym(), callee) {
+			callee, crossPkg, ok := resolveCallee(v.SymName())
+			if ok && canInlineSingleBlock(caller, v, callee, crossPkg) {
 				hasCandidate = true
 				break
 			}
@@ -106,7 +198,6 @@ func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) error {
 			continue
 		}
 
-		// Verify all caller ops are supported by the straight-line expander.
 		supported := true
 		for i := range b0.NumValues() {
 			switch caller.Value(b0.ValueID(i)).Op() {
@@ -130,8 +221,8 @@ func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) error {
 func inlineSingleBlockCaller(
 	pkg *goir.Package,
 	caller goir.Func,
-	resolveCallee func(string) (goir.Func, bool),
-	canInline func(string, goir.Func) bool,
+	resolveCallee func(string) (goir.Func, bool, bool),
+	canInline func(goir.Func, goir.Value, goir.Func, bool) bool,
 ) error {
 	oldB := caller.Block(0)
 	fb := caller.CloneInto(pkg)
@@ -139,8 +230,6 @@ func inlineSingleBlockCaller(
 	newB := fb.AddBlock()
 
 	valMap := make(map[ssa.ValueID]ssa.ValueID, caller.NumValues())
-	// For inlined multi-result calls, record expanded (result[0..N-1], nextMem) so
-	// subsequent caller OpSelectN instructions rebind directly without emitting SelectN.
 	inlinedTuple := make(map[ssa.ValueID][]ssa.ValueID)
 
 	findTypeInPkg := func(want goir.Type) (goir.TypeID, error) {
@@ -149,12 +238,7 @@ func inlineSingleBlockCaller(
 				return id, nil
 			}
 		}
-		// Materialize basic scalar types on demand when crossing package boundaries.
-		switch want.Kind() {
-		case goir.TypeBool, goir.TypeInt8, goir.TypeInt16, goir.TypeInt32, goir.TypeInt64,
-			goir.TypeInt, goir.TypeUint8, goir.TypeUint16, goir.TypeUint32, goir.TypeUint64,
-			goir.TypeUint, goir.TypeUintptr, goir.TypeFloat32, goir.TypeFloat64,
-			goir.TypeComplex64, goir.TypeComplex128, goir.TypeUnsafePtr, goir.TypeString:
+		if isUnnamedBasicScalar(want) {
 			return pkg.AddBasicType(want.Kind()), nil
 		}
 		return 0, fmt.Errorf("inline: cannot map cross-package type %s into %s", want, pkg.PkgPath())
@@ -189,8 +273,8 @@ func inlineSingleBlockCaller(
 				mappedArgs[ai] = valMap[v.ArgID(ai)]
 			}
 
-			callee, ok := resolveCallee(calleeSym)
-			if ok && canInline(caller.Sym(), callee) {
+			callee, crossPkg, ok := resolveCallee(calleeSym)
+			if ok && canInline(caller, v, callee, crossPkg) {
 				cb := callee.Block(0)
 				cMap := make(map[ssa.ValueID]ssa.ValueID, callee.NumValues())
 				cTuples := make(map[ssa.ValueID][]ssa.ValueID)
@@ -259,7 +343,6 @@ func inlineSingleBlockCaller(
 				}
 
 				if v.IsMemory() {
-					// Void call: bind caller's call ValueID directly to post-inline live mem.
 					valMap[oldID] = curMem
 				} else {
 					nRes := cb.NumControls()
@@ -273,7 +356,6 @@ func inlineSingleBlockCaller(
 				continue
 			}
 
-			// Keep non-inlined call intact.
 			var resTypes []goir.TypeID
 			if v.Type().IsTuple() {
 				nRes := v.Type().NumTupleElems() - 1

@@ -50,6 +50,15 @@ func (c *CGU) Verify() error {
 		}
 	}
 
+	// Determine target physical pointer width from registered PhysPtr types (default 4B minimum).
+	var ptrSize int64 = 4
+	for i := range c.types {
+		if c.types[i].kind == PhysPtr && c.types[i].size > 0 {
+			ptrSize = c.types[i].size
+			break
+		}
+	}
+
 	// 2. Validate globals.
 	seenGlobals := make(map[string]bool, len(c.Globals))
 	for i := range c.Globals {
@@ -67,15 +76,28 @@ func (c *CGU) Verify() error {
 		if g.Align < 0 || (g.Align > 0 && g.Align&(g.Align-1) != 0) {
 			return fmt.Errorf("lir: global %q has invalid align %d", g.Sym, g.Align)
 		}
+		objSize := c.types[g.TypeID].size
+		if len(g.Data) > 0 && int64(len(g.Data)) > objSize {
+			return fmt.Errorf("lir: global %q initializer len %d exceeds type size %d", g.Sym, len(g.Data), objSize)
+		}
 		for ri, rel := range g.Relocs {
 			if rel.Sym == "" {
 				return fmt.Errorf("lir: global %q reloc[%d] has empty target sym", g.Sym, ri)
 			}
-			if rel.Offset < 0 || (len(g.Data) > 0 && rel.Offset > int64(len(g.Data))) {
-				return fmt.Errorf("lir: global %q reloc[%d] offset %d out of range", g.Sym, ri, rel.Offset)
-			}
-			if rel.Kind != 1 && rel.Kind != 2 {
+			var relSize int64
+			switch rel.Kind {
+			case 1: // AbsPtr
+				relSize = ptrSize
+			case 2: // Rel32
+				relSize = 4
+			default:
 				return fmt.Errorf("lir: global %q reloc[%d] has invalid kind %d", g.Sym, ri, rel.Kind)
+			}
+			if rel.Offset < 0 || rel.Offset > objSize-relSize {
+				return fmt.Errorf("lir: global %q reloc[%d] [%d..%d) exceeds object size %d", g.Sym, ri, rel.Offset, rel.Offset+relSize, objSize)
+			}
+			if len(g.Data) > 0 && rel.Offset > int64(len(g.Data))-relSize {
+				return fmt.Errorf("lir: global %q reloc[%d] [%d..%d) exceeds initializer len %d", g.Sym, ri, rel.Offset, rel.Offset+relSize, len(g.Data))
 			}
 		}
 	}
@@ -138,7 +160,13 @@ func checkFunc(f *Func) error {
 		return k >= PhysI8 && k <= PhysI64
 	}
 
-	unwindTargets := make([]bool, nBlocks)
+	type invokeDef struct {
+		block  ssa.BlockID
+		normal ssa.BlockID
+	}
+	unwindPreds := make([]int, nBlocks)
+	nonUnwindPreds := make([]int, nBlocks)
+	invokeDefs := make(map[ssa.ValueID]invokeDef)
 	seenParamIdx := make(map[int64]bool, len(f.Spec.Sig.Params))
 
 	for bi := range nBlocks {
@@ -205,6 +233,9 @@ func checkFunc(f *Func) error {
 				return fmt.Errorf("lir: %s %s BlockPlain requires 0 controls, 1 succ, 0 cases (got %d/%d/%d)",
 					f.Spec.Sym, bid, len(b.controls), len(b.succs), len(b.swCases))
 			}
+			if uint64(b.succs[0]) < uint64(nBlocks) {
+				nonUnwindPreds[b.succs[0]]++
+			}
 		case BlockIf:
 			if len(b.controls) != 1 || len(b.succs) != 2 || len(b.swCases) != 0 {
 				return fmt.Errorf("lir: %s %s BlockIf requires 1 control, 2 succs, 0 cases (got %d/%d/%d)",
@@ -212,6 +243,11 @@ func checkFunc(f *Func) error {
 			}
 			if !validVal(b.controls[0]) || c.types[f.values[b.controls[0]].TypeID].kind != PhysI1 {
 				return fmt.Errorf("lir: %s %s BlockIf control %s must have type i1", f.Spec.Sym, bid, b.controls[0])
+			}
+			for _, s := range b.succs {
+				if uint64(s) < uint64(nBlocks) {
+					nonUnwindPreds[s]++
+				}
 			}
 		case BlockSwitch:
 			if len(b.controls) != 1 || len(b.succs) != 1+len(b.swCases) {
@@ -228,6 +264,11 @@ func checkFunc(f *Func) error {
 				}
 				seenCases[cv] = struct{}{}
 			}
+			for _, s := range b.succs {
+				if uint64(s) < uint64(nBlocks) {
+					nonUnwindPreds[s]++
+				}
+			}
 		case BlockInvoke:
 			if len(b.succs) != 2 || len(b.swCases) != 0 {
 				return fmt.Errorf("lir: %s %s BlockInvoke requires 2 succs [normal, unwind] and 0 cases (got succs=%d cases=%d)",
@@ -241,11 +282,13 @@ func checkFunc(f *Func) error {
 				return fmt.Errorf("lir: %s %s BlockInvoke control %s must be OpCall/OpCallIndirect in %s",
 					f.Spec.Sym, bid, b.controls[0], bid)
 			}
-			unwindID := b.succs[1]
-			if uint64(unwindID) >= uint64(nBlocks) {
-				return fmt.Errorf("lir: %s %s BlockInvoke unwind target %s out of range", f.Spec.Sym, bid, unwindID)
+			normID, unwindID := b.succs[0], b.succs[1]
+			if uint64(normID) >= uint64(nBlocks) || uint64(unwindID) >= uint64(nBlocks) {
+				return fmt.Errorf("lir: %s %s BlockInvoke targets (%s, %s) out of range", f.Spec.Sym, bid, normID, unwindID)
 			}
-			unwindTargets[unwindID] = true
+			nonUnwindPreds[normID]++
+			unwindPreds[unwindID]++
+			invokeDefs[b.controls[0]] = invokeDef{block: bid, normal: normID}
 		case BlockRet:
 			if len(b.succs) != 0 || len(b.swCases) != 0 || len(b.controls) != len(f.Spec.Sig.Results) {
 				return fmt.Errorf("lir: %s %s BlockRet invalid return shape (controls=%d want=%d succs=%d)",
@@ -265,8 +308,9 @@ func checkFunc(f *Func) error {
 		}
 	}
 
-	// Verify every BlockInvoke unwind target begins (first non-Phi) with OpLandingPad,
-	// and OpLandingPad only appears in invoke unwind targets.
+	// Verify landingpad purity: EVERY incoming edge into a landingpad block MUST be
+	// a BlockInvoke unwind edge (no BlockPlain/BlockIf/BlockSwitch/normal-invoke edges),
+	// and its first non-Phi instruction MUST be OpLandingPad.
 	for bi := range nBlocks {
 		b := &f.blocks[bi]
 		bid := ssa.BlockID(bi)
@@ -277,14 +321,100 @@ func checkFunc(f *Func) error {
 				break
 			}
 		}
-		if unwindTargets[bi] && firstNonPhi != OpLandingPad {
-			return fmt.Errorf("lir: %s %s is a BlockInvoke unwind target but first non-Phi is %v, want OpLandingPad",
-				f.Spec.Sym, bid, firstNonPhi)
-		}
-		if !unwindTargets[bi] && firstNonPhi == OpLandingPad {
+		if unwindPreds[bi] > 0 {
+			if firstNonPhi != OpLandingPad {
+				return fmt.Errorf("lir: %s %s is a BlockInvoke unwind target but first non-Phi is %v, want OpLandingPad",
+					f.Spec.Sym, bid, firstNonPhi)
+			}
+			if nonUnwindPreds[bi] > 0 {
+				return fmt.Errorf("lir: %s %s landingpad has %d non-unwind incoming edge(s); every pred of a landingpad must be a BlockInvoke unwind edge",
+					f.Spec.Sym, bid, nonUnwindPreds[bi])
+			}
+		} else if firstNonPhi == OpLandingPad {
 			return fmt.Errorf("lir: %s %s has OpLandingPad without any BlockInvoke unwind predecessor", f.Spec.Sym, bid)
 		}
 	}
 
-	return f.DomTree().VerifySSA(f)
+	dt := f.DomTree()
+	if err := dt.VerifySSA(f); err != nil {
+		return err
+	}
+
+	// Enforce LLVM invoke value dominance: a BlockInvoke's return value is defined
+	// ONLY along its normal outgoing edge (inv.block -> inv.normal), never along the
+	// unwind edge or inside inv.block itself.
+	if len(invokeDefs) > 0 {
+		rpo := dt.RPO()
+		reachable := make([]bool, nBlocks)
+		for _, b := range rpo {
+			reachable[b] = true
+		}
+		// Exact LLVM DominatorTree::dominates(BasicBlockEdge(inv.block, inv.normal), useBlk):
+		// Every path from entry to useBlk traverses (inv.block -> inv.normal) iff inv.block is
+		// reachable, inv.block != inv.normal, useBlk != inv.block, inv.normal dominates useBlk,
+		// and every reachable predecessor of inv.normal is either inv.block or a loop back-edge
+		// dominated by inv.normal.
+		normalEdgeDominatesBlock := func(inv invokeDef, useBlk ssa.BlockID) bool {
+			if !reachable[inv.block] || inv.block == inv.normal || useBlk == inv.block {
+				return false
+			}
+			if !dt.Dominates(inv.normal, useBlk) {
+				return false
+			}
+			for _, p := range f.blocks[inv.normal].preds {
+				if !reachable[p] {
+					continue
+				}
+				if p != inv.block && !dt.Dominates(inv.normal, p) {
+					return false
+				}
+			}
+			return true
+		}
+
+		for _, u := range rpo {
+			ub := &f.blocks[u]
+			for _, vid := range ub.values {
+				v := &f.values[vid]
+				if v.Op == OpPhi {
+					for k := range v.NumArgs() {
+						arg := v.ArgID(k)
+						inv, isInv := invokeDefs[arg]
+						if !isInv {
+							continue
+						}
+						pred := ub.preds[k]
+						if !reachable[pred] {
+							continue
+						}
+						// Valid iff this incoming edge IS the normal edge (inv.block -> inv.normal),
+						// OR the normal edge dominates pred.
+						if (pred == inv.block && u == inv.normal) || normalEdgeDominatesBlock(inv, pred) {
+							continue
+						}
+						return fmt.Errorf("lir: %s %s OpPhi %s pred[%d]=%s uses invoke result %s not defined on that edge (normal target is %s)",
+							f.Spec.Sym, u, vid, k, pred, arg, inv.normal)
+					}
+					continue
+				}
+				for k := range v.NumArgs() {
+					arg := v.ArgID(k)
+					if inv, isInv := invokeDefs[arg]; isInv && !normalEdgeDominatesBlock(inv, u) {
+						return fmt.Errorf("lir: %s %s %s uses invoke result %s outside its normal continuation %s",
+							f.Spec.Sym, u, vid, arg, inv.normal)
+					}
+				}
+			}
+			for ci, ctrl := range ub.controls {
+				if ub.kind == BlockInvoke && ci == 0 {
+					continue // The invoke terminator itself references its call value.
+				}
+				if inv, isInv := invokeDefs[ctrl]; isInv && !normalEdgeDominatesBlock(inv, u) {
+					return fmt.Errorf("lir: %s %s control[%d] uses invoke result %s outside its normal continuation %s",
+						f.Spec.Sym, u, ci, ctrl, inv.normal)
+				}
+			}
+		}
+	}
+	return nil
 }

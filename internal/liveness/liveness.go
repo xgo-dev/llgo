@@ -26,12 +26,13 @@ type RootInput struct {
 	// collapse into a single shadow-stack slot.
 	BaseOf map[ssa.ValueID]ssa.ValueID
 
-	// Safepoints marks LIR instructions (calls, invokes, alloc slow paths,
+	// Safepoints marks non-Phi LIR instructions (calls, invokes, alloc slow paths,
 	// preemption polls) where GC may stop the world and scan the shadow stack.
 	Safepoints map[ssa.ValueID]bool
 
-	// KeepAlives maps an instruction point to root SSA values that MUST remain
-	// live through that instruction (honoring runtime.KeepAlive and //go:uintptrescapes).
+	// KeepAlives maps a non-Phi LIR instruction point to root SSA values that MUST
+	// remain live through that instruction (honoring runtime.KeepAlive and
+	// //go:uintptrescapes). Anchoring on OpPhi is invalid and rejected by Analyze.
 	KeepAlives map[ssa.ValueID][]ssa.ValueID
 }
 
@@ -87,13 +88,22 @@ func Analyze(f *lir.Func, in RootInput, caps gc.GCModeCaps) (*Plan, error) {
 		}
 	}
 	for sp, isSP := range in.Safepoints {
-		if isSP && !validVal(sp) {
+		if !isSP {
+			continue
+		}
+		if !validVal(sp) {
 			return nil, fmt.Errorf("liveness: Safepoints contains invalid ValueID %s", sp)
+		}
+		if f.Value(sp).Op == lir.OpPhi {
+			return nil, fmt.Errorf("liveness: Safepoints anchor %s cannot be OpPhi", sp)
 		}
 	}
 	for at, vals := range in.KeepAlives {
 		if !validVal(at) {
 			return nil, fmt.Errorf("liveness: KeepAlives anchor %s is invalid", at)
+		}
+		if f.Value(at).Op == lir.OpPhi {
+			return nil, fmt.Errorf("liveness: KeepAlives anchor %s cannot be OpPhi; anchor on a non-Phi instruction", at)
 		}
 		for _, v := range vals {
 			if !validVal(v) {
