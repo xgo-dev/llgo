@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 
 	"github.com/xgo-dev/llgo/internal/backend"
+	"github.com/xgo-dev/llgo/internal/goir"
 )
 
 // Default session limits in bytes. L1 exports and L2 IR share one FIFO;
@@ -27,6 +28,12 @@ func ObjectKey(b backend.Backend, cgu, slice, config [32]byte) [32]byte {
 	h.Write(fp[:])
 	h.Write([]byte(b.ID()))
 	return [32]byte(h.Sum(nil))
+}
+
+// StartupConfig adds the runtime services selected by IPA to the codegen
+// configuration of the CGU that emits entry startup.
+func StartupConfig(config [32]byte, flags goir.RuntimeInitFlags) [32]byte {
+	return sha256.Sum256(append(config[:], byte(flags)))
 }
 
 // LinkKey includes every selected object, archive, script and external input

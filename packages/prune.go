@@ -9,8 +9,14 @@ import "fmt"
 // The caller must establish that any removed initializer has no observable
 // effects. Nodes and source overlays are shared read-only with the result.
 func (g *Graph) Prune(replacements ...*GraphNode) (*Graph, error) {
+	if g == nil {
+		return nil, fmt.Errorf("packages: nil graph")
+	}
 	roots := make(map[string]bool, len(g.Roots))
-	for _, root := range g.Roots {
+	for i, root := range g.Roots {
+		if root == nil || root.ID == "" {
+			return nil, fmt.Errorf("packages: missing ID for root %d", i)
+		}
 		roots[root.ID] = true
 	}
 	edits := make(map[string]*GraphNode, len(replacements))

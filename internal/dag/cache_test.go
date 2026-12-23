@@ -4,6 +4,8 @@ import (
 	"testing"
 
 	"github.com/xgo-dev/llgo/internal/backend"
+	"github.com/xgo-dev/llgo/internal/goir"
+	"github.com/xgo-dev/llgo/internal/ipa"
 )
 
 type adapter struct {
@@ -14,6 +16,32 @@ type adapter struct {
 
 func (a adapter) ID() string            { return a.name }
 func (a adapter) Fingerprint() [32]byte { return [32]byte{a.version} }
+
+func TestObjectReuseAcrossTestBinaries(t *testing.T) {
+	be := adapter{name: "llvm", version: 1}
+	cgu, config := [32]byte{1}, [32]byte{2}
+	dep := &goir.RawSummary{PkgPath: "p", Reach: &goir.ReachSummary{}}
+	keys := func(entryID string, uses goir.ReachUses) (depKey, startupKey [32]byte) {
+		entry := &goir.RawSummary{PkgPath: entryID, Reach: &goir.ReachSummary{ReachUses: uses}}
+		facts := ipa.NewFactsFromSummaries([]*goir.RawSummary{dep, entry}, [32]byte{})
+		startupConfig := StartupConfig(config, facts.ProgramCaps().RuntimeInitFlags)
+		return ObjectKey(be, cgu, facts.SliceHash("p"), config), ObjectKey(be, cgu, facts.SliceHash(entryID), startupConfig)
+	}
+	base, startup := keys("a.test", goir.ReachUses{})
+	for _, flag := range []goir.RuntimeInitFlags{goir.UsesArgs, goir.UsesConcurrency, goir.UsesPanic} {
+		otherDep, _ := keys("b.test", goir.ReachUses{RuntimeInit: flag})
+		_, editedStartup := keys("a.test", goir.ReachUses{RuntimeInit: flag})
+		if otherDep != base || editedStartup == startup {
+			t.Errorf("startup flag %v: shared dependency reused = %t, entry startup invalidated = %t", flag, otherDep == base, editedStartup != startup)
+		}
+	}
+	reflectDep, _ := keys("a.test", goir.ReachUses{UsesReflect: true})
+	assertDep, _ := keys("b.test", goir.ReachUses{UsesDynamicIfaceAssert: true})
+	bothDep, _ := keys("b.test", goir.ReachUses{UsesReflect: true, UsesDynamicIfaceAssert: true})
+	if reflectDep == base || assertDep != reflectDep || bothDep != reflectDep {
+		t.Error("shared dependency key must track the effective method-table requirement")
+	}
+}
 
 func TestArtifactKeys(t *testing.T) {
 	a, b, c := [32]byte{1}, [32]byte{2}, [32]byte{3}
@@ -26,6 +54,9 @@ func TestArtifactKeys(t *testing.T) {
 		if key == other {
 			t.Fatal("object key ignored changed input")
 		}
+	}
+	if StartupConfig(a, 0) == StartupConfig(a, goir.UsesAlloc) || StartupConfig(a, 0) == StartupConfig(b, 0) {
+		t.Fatal("startup configuration must include allocator choice and base codegen configuration")
 	}
 	k := LinkKey(a, [][32]byte{b, c})
 	if k == LinkKey(a, [][32]byte{c, b}) || k == LinkKey(b, [][32]byte{b, c}) || k == LinkKey(a, [][32]byte{b, a}) {

@@ -14,7 +14,9 @@
 //     InlineBodyHash (for InlineCandidate callees, closed transitively over their
 //     own DirectCalls/IfaceCallSlots), and FactoryMethod targets;
 //     3. Each own function's resolved FuncFacts (Reachable, MaySuspend, MaySafepoint, IsPureLeaf);
-//     4. Whole-program codegen flags affecting pkgPath (HasCCallback) + buildConfigSalt.
+//     4. Package initialization and retention decisions, NeedsAllMethodTables,
+//     HasCCallback and buildConfigSalt. Runtime startup flags belong to the
+//     configuration of the CGU that emits entry startup.
 package ipa
 
 import (
@@ -206,9 +208,7 @@ func (p *ProgramFacts) ComputeSliceHash(pkg *goir.RawSummary, buildConfigSalt [3
 	for _, sym := range facts.InitCalls {
 		writeStr(sym)
 	}
-	writeBool(p.caps.UsesReflect)
-	writeBool(p.caps.UsesDynamicIfaceAssert)
-	h.Write([]byte{byte(p.caps.RuntimeInitFlags)})
+	writeBool(p.caps.NeedsAllMethodTables())
 
 	ownSyms := make([]string, 0, len(pkg.Funcs))
 	calleeSet := make(map[string]struct{})

@@ -50,17 +50,6 @@ func TestPlanAndArtifactInvalidation(t *testing.T) {
 		t.Fatal("provisional facts pruned an unproven initializer")
 	}
 	hash := func() [32]byte { return p.ComputeSliceHash(s, [32]byte{}) }
-	for _, change := range []func(){
-		func() { p.caps.UsesReflect = true },
-		func() { p.caps.UsesDynamicIfaceAssert = true },
-		func() { p.caps.RuntimeInitFlags |= goir.UsesArgs },
-	} {
-		before := hash()
-		change()
-		if hash() == before {
-			t.Fatal("capability ignored by slice hash")
-		}
-	}
 	p.packages["p"] = PkgFacts{}
 	base := hash()
 	for _, f := range []PkgFacts{
@@ -76,9 +65,6 @@ func TestPlanAndArtifactInvalidation(t *testing.T) {
 	f.PrunedInitStmts[0] = 99
 	if p.packages["p"].PrunedInitStmts[0] != 1 {
 		t.Fatal("mutable init indices escaped")
-	}
-	if !p.ProgramCaps().NeedsAllMethodTables() {
-		t.Fatal("reflection requires method tables")
 	}
 }
 

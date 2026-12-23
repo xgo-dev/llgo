@@ -2,6 +2,14 @@ package packages
 
 import "testing"
 
+func TestPruneInvalidRoots(t *testing.T) {
+	for _, g := range []*Graph{nil, {Roots: []*GraphNode{nil}}, {Roots: []*GraphNode{{}}}} {
+		if out, err := g.Prune(); err == nil || out != nil {
+			t.Errorf("Prune(%v) = (%v, %v), want an error and no graph", g, out, err)
+		}
+	}
+}
+
 func TestPruneEntryClosure(t *testing.T) {
 	app := &GraphNode{ID: "app", Imports: []string{"fmt", "side"}}
 	test := &GraphNode{ID: "app.test", Imports: []string{"side"}}

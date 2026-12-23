@@ -67,14 +67,21 @@ func (r *ReachSummary) clone() *ReachSummary {
 
 // Digest identifies the metadata read by IPA. Store it in the L2 index
 // beside the encoded summary so looking up a plan never decodes GoIR.
-// Hash identifies the enclosing artifact and is excluded. Initializer order
-// is significant; collection order for references and functions is not.
+// The zero digest denotes a missing summary. Hash identifies the enclosing
+// artifact and is excluded. Initializer order is significant. References
+// and interface implementations are sets.
 func (s *RawSummary) Digest() [32]byte {
+	if s == nil {
+		return [32]byte{}
+	}
 	raw := cloneRawSummary(s)
 	raw.Hash = [32]byte{}
 	order := func(names []string) []string {
+		if len(names) == 0 {
+			return nil
+		}
 		slices.Sort(names)
-		return append([]string(nil), slices.Compact(names)...)
+		return slices.Compact(names)
 	}
 	for i := range raw.Funcs {
 		f := &raw.Funcs[i]
@@ -89,10 +96,20 @@ func (s *RawSummary) Digest() [32]byte {
 	slices.SortFunc(raw.BoxedImpls, func(a, b IfaceImpl) int {
 		return cmp.Or(cmp.Compare(a.SlotKey, b.SlotKey), cmp.Compare(a.ConcreteMethod, b.ConcreteMethod))
 	})
+	raw.BoxedImpls = slices.Compact(raw.BoxedImpls)
+	if len(raw.BoxedImpls) == 0 {
+		raw.BoxedImpls = nil
+	}
 	if r := raw.Reach; r != nil {
 		r.Imports, r.AsmRefs = order(r.Imports), order(r.AsmRefs)
+		if len(r.SymbolRefs) == 0 {
+			r.SymbolRefs = nil
+		}
 		for sym, refs := range r.SymbolRefs {
 			r.SymbolRefs[sym] = order(refs)
+		}
+		if len(r.InitStmts) == 0 {
+			r.InitStmts = nil
 		}
 		for i := range r.InitStmts {
 			r.InitStmts[i].Defines = order(r.InitStmts[i].Defines)
