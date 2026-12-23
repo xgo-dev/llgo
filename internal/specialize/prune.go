@@ -604,3 +604,67 @@ func pruneGraph(
 	}
 	return pruned, prunedCount, nil
 }
+
+func collectFileImports(f *ast.File) *fileImportInfo {
+	fi := &fileImportInfo{
+		byLocal:  make(map[string]string),
+		hasBlank: make(map[string]bool),
+		hasDot:   make(map[string]bool),
+		allPaths: make(map[string]bool),
+	}
+	for _, ispec := range f.Imports {
+		if ispec == nil || ispec.Path == nil {
+			continue
+		}
+		path, err := strconv.Unquote(ispec.Path.Value)
+		if err != nil || path == "" {
+			continue
+		}
+		fi.allPaths[path] = true
+		if ispec.Name != nil {
+			switch ispec.Name.Name {
+			case "_":
+				fi.hasBlank[path] = true
+			case ".":
+				fi.hasDot[path] = true
+			default:
+				local := ispec.Name.Name
+				fi.byLocal[local] = path
+				fi.bindings = append(fi.bindings, importBinding{localName: local, path: path, spec: ispec})
+			}
+		} else {
+			local := defaultImportName(path)
+			fi.byLocal[local] = path
+			fi.bindings = append(fi.bindings, importBinding{localName: local, path: path, spec: ispec})
+		}
+	}
+	return fi
+}
+
+func defaultImportName(importPath string) string {
+	if idx := strings.LastIndexByte(importPath, '/'); idx >= 0 {
+		return importPath[idx+1:]
+	}
+	return importPath
+}
+
+func scanLinknameBlockers(f *ast.File, blocked map[string]bool) {
+	for _, cg := range f.Comments {
+		for _, cm := range cg.List {
+			txt := cm.Text
+			if !strings.HasPrefix(txt, "//go:linkname ") && !strings.HasPrefix(txt, "//llgo:link ") {
+				continue
+			}
+			fields := strings.Fields(txt)
+			if len(fields) < 3 {
+				continue
+			}
+			targetSym := fields[len(fields)-1]
+			for _, p := range []string{pkgPathFmt, pkgPathBinary, pkgPathJSON} {
+				if strings.HasPrefix(targetSym, p+".") {
+					blocked[p] = true
+				}
+			}
+		}
+	}
+}
