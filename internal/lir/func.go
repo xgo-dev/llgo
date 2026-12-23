@@ -8,6 +8,14 @@ import (
 	"github.com/xgo-dev/llgo/internal/ssa"
 )
 
+// ValueID and BlockID alias internal/ssa IDs so LIR producers (such as
+// internal/reflectdata and internal/dwarfgen) can reference physical SSA IDs
+// without directly importing internal/ssa.
+type ValueID = ssa.ValueID
+type BlockID = ssa.BlockID
+
+const NoValue = ssa.NoValue
+
 type Value struct {
 	ID      ssa.ValueID
 	BlockID ssa.BlockID
@@ -123,6 +131,30 @@ func (f *Func) AddValue(blk ssa.BlockID, op Op, typeID TypeID, auxInt int64, aux
 	})
 	f.blocks[blk].values = append(f.blocks[blk].values, id)
 	return id
+}
+
+// SetValueArgs replaces the operand list of an existing instruction id (used
+// to wire OpPhi operands once CFG edges are established).
+func (f *Func) SetValueArgs(id ssa.ValueID, args ...ssa.ValueID) {
+	if id == ssa.NoValue || uint64(id) >= uint64(len(f.values)) {
+		panic("lir: Func.SetValueArgs ValueID out of range")
+	}
+	if len(args) > math.MaxUint16 {
+		panic("lir: Func.SetValueArgs operand count exceeds uint16 limit (65535)")
+	}
+	if uint64(len(f.args))+uint64(len(args)) > uint64(math.MaxUint32) {
+		panic("lir: Func.SetValueArgs operand arena exceeds uint32 capacity")
+	}
+	v := &f.values[id]
+	if len(args) == 0 {
+		v.argOff = 0
+		v.argLen = 0
+		return
+	}
+	argOff := uint32(len(f.args))
+	f.args = append(f.args, args...)
+	v.argOff = argOff
+	v.argLen = uint16(len(args))
 }
 
 // SetBlock sets block blk's terminator (write-once during monotonic Stage 6

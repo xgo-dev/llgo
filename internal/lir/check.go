@@ -167,7 +167,7 @@ func (c *CGU) Verify() error {
 	}
 
 	// 3. Validate functions.
-	seenFuncs := make(map[string]bool, len(c.Funcs))
+	seenFuncs := make(map[string]*Func, len(c.Funcs))
 	for i, f := range c.Funcs {
 		if f == nil {
 			return fmt.Errorf("lir: Funcs[%d] is nil", i)
@@ -178,13 +178,18 @@ func (c *CGU) Verify() error {
 		if f.Spec.Sym == "" {
 			return fmt.Errorf("lir: Funcs[%d] has empty symbol", i)
 		}
-		if seenFuncs[f.Spec.Sym] {
+		if _, dup := seenFuncs[f.Spec.Sym]; dup {
 			return fmt.Errorf("lir: duplicate func symbol %q", f.Spec.Sym)
 		}
-		seenFuncs[f.Spec.Sym] = true
+		seenFuncs[f.Spec.Sym] = f
 		if err := checkFunc(f); err != nil {
 			return err
 		}
+	}
+
+	// 4. Validate optional DWARF debug metadata.
+	if err := c.verifyDebug(seenFuncs); err != nil {
+		return err
 	}
 	return nil
 }

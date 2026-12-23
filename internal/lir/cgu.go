@@ -44,6 +44,7 @@ type CGU struct {
 	types    []physTypeRecord
 	Globals  []Global
 	Funcs    []*Func
+	Debug    *DebugInfo // Optional target-aware DWARF metadata attached by internal/dwarfgen
 }
 
 // NewCGU allocates an empty CGU for a target with physical address width
@@ -88,6 +89,35 @@ func (c *CGU) AddArrayType(elem TypeID, n int64) TypeID {
 		kind:     PhysArray,
 		size:     size,
 		align:    et.align,
+		elemID:   elem,
+		arrayLen: n,
+	})
+	return id
+}
+
+func (c *CGU) AddVecType(elem TypeID, n int64) TypeID {
+	if !c.ValidTypeID(elem) || c.types[elem].kind == PhysVoid || n <= 0 {
+		panic("lir: AddVecType invalid elem or non-positive lane count")
+	}
+	et := &c.types[elem]
+	var size int64
+	if et.size > 0 {
+		if n > math.MaxInt64/et.size {
+			size = -1
+		} else {
+			size = et.size * n
+		}
+	}
+	align := et.align
+	if size > align && size&(size-1) == 0 {
+		align = size
+	}
+	id := TypeID(len(c.types))
+	c.types = append(c.types, physTypeRecord{
+		id:       id,
+		kind:     PhysVec,
+		size:     size,
+		align:    align,
 		elemID:   elem,
 		arrayLen: n,
 	})
