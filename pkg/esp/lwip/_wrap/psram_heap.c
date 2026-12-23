@@ -51,7 +51,9 @@ extern uint8_t __psram_bss_end[] __attribute__((weak));
  * each PBUF_POOL link PBUF_POOL_BUFSIZE - 48 KiB covers that with room
  * for the PCB/msg population. Overflow reports NULL and lwIP drops the
  * packet, the same graceful path a pool exhaustion already takes. */
+#ifndef LP_SRAM_POOL_BYTES
 #define LP_SRAM_POOL_BYTES (48u * 1024u)
+#endif
 
 static uint8_t s_lwip_sram_pool[LP_SRAM_POOL_BYTES] __attribute__((aligned(16)));
 
