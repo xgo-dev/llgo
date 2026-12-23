@@ -1,7 +1,7 @@
 package dag
 
 import (
-	"cmp"
+	"container/heap"
 	"context"
 	"errors"
 	"fmt"
@@ -52,7 +52,8 @@ type ScheduleReport struct {
 
 // Scheduler executes a build/test DAG with priority ordering, weighted
 // MemoryBudget admission (giving oversized/unestimated actions solo execution
-// without starvation), cycle detection, and cancellation propagation.
+// without starvation), cycle detection, panic/Goexit abort safety, and
+// cancellation propagation.
 type Scheduler struct {
 	budget     MemoryBudget
 	maxWorkers int
@@ -73,6 +74,35 @@ func NewScheduler(budget MemoryBudget, maxWorkers int) *Scheduler {
 	}
 }
 
+type readyItem struct {
+	idx       int
+	priority  int
+	critScore int64
+	weight    int64
+}
+
+type readyHeap []readyItem
+
+func (h readyHeap) Len() int { return len(h) }
+func (h readyHeap) Less(i, j int) bool {
+	if h[i].priority != h[j].priority {
+		return h[i].priority < h[j].priority
+	}
+	if h[i].critScore != h[j].critScore {
+		return h[i].critScore > h[j].critScore // Higher downstream weight first
+	}
+	return h[i].idx < h[j].idx
+}
+func (h readyHeap) Swap(i, j int) { h[i], h[j] = h[j], h[i] }
+func (h *readyHeap) Push(x any)   { *h = append(*h, x.(readyItem)) }
+func (h *readyHeap) Pop() any {
+	old := *h
+	n := len(old)
+	item := old[n-1]
+	*h = old[:n-1]
+	return item
+}
+
 type completion struct {
 	idx    int
 	weight int64
@@ -83,6 +113,9 @@ type completion struct {
 
 // Run validates actions (rejecting empty/duplicate IDs, missing dependencies,
 // nil Run callbacks, and cycles) and executes the DAG under ctx.
+// Any panic (including panic(nil) under GODEBUG=panicnil=1) or runtime.Goexit
+// inside Action.Run is converted into an action error so sibling actions cancel
+// cleanly and Scheduler.Run never deadlocks or crashes the build process.
 func (s *Scheduler) Run(ctx context.Context, actions []Action) (*ScheduleReport, error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -172,21 +205,18 @@ func (s *Scheduler) Run(ctx context.Context, actions []Action) (*ScheduleReport,
 		critScore[u] = weights[u] + maxChild
 	}
 
-	cmpReady := func(a, b int) int {
-		return cmp.Or(
-			cmp.Compare(actions[a].Priority, actions[b].Priority),
-			cmp.Compare(critScore[b], critScore[a]), // Higher downstream weight first
-			cmp.Compare(a, b),
-		)
-	}
-
-	ready := make([]int, 0, n)
+	ready := make(readyHeap, 0, n)
 	for i := range n {
 		if inDeg[i] == 0 {
-			ready = append(ready, i)
+			ready = append(ready, readyItem{
+				idx:       i,
+				priority:  actions[i].Priority,
+				critScore: critScore[i],
+				weight:    weights[i],
+			})
 		}
 	}
-	slices.SortFunc(ready, cmpReady)
+	heap.Init(&ready)
 
 	runCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -198,26 +228,37 @@ func (s *Scheduler) Run(ctx context.Context, actions []Action) (*ScheduleReport,
 	var inFlight, maxInFlight int64
 	running, peakWorkers := 0, 0
 	remaining := n
+	var deferred []readyItem
 
-	pickAdmissible := func() int {
+	popAdmissible := func() (readyItem, bool) {
 		if len(ready) == 0 {
-			return -1
+			return readyItem{}, false
 		}
 		// If the highest-priority ready action requires the full work budget
 		// (oversized/unestimated solo action), reserve the budget for it so
 		// lower-priority small actions cannot starve it indefinitely.
-		if weights[ready[0]] >= s.budget.WorkBytes {
+		if ready[0].weight >= s.budget.WorkBytes {
 			if inFlight == 0 {
-				return 0
+				return heap.Pop(&ready).(readyItem), true
 			}
-			return -1
+			return readyItem{}, false
 		}
-		for pos, idx := range ready {
-			if inFlight+weights[idx] <= s.budget.WorkBytes {
-				return pos
+		deferred = deferred[:0]
+		var chosen readyItem
+		found := false
+		for len(ready) > 0 {
+			cand := heap.Pop(&ready).(readyItem)
+			if inFlight+cand.weight <= s.budget.WorkBytes {
+				chosen = cand
+				found = true
+				break
 			}
+			deferred = append(deferred, cand)
 		}
-		return -1
+		for _, item := range deferred {
+			heap.Push(&ready, item)
+		}
+		return chosen, found
 	}
 
 	drainRunning := func() {
@@ -234,29 +275,38 @@ func (s *Scheduler) Run(ctx context.Context, actions []Action) (*ScheduleReport,
 	for remaining > 0 {
 		if firstErr == nil && runCtx.Err() == nil {
 			for running < s.maxWorkers {
-				pos := pickAdmissible()
-				if pos < 0 {
+				item, ok := popAdmissible()
+				if !ok {
 					break
 				}
-				idx := ready[pos]
-				ready = slices.Delete(ready, pos, pos+1)
-				w := weights[idx]
-				inFlight += w
+				inFlight += item.weight
 				maxInFlight = max(maxInFlight, inFlight)
 				running++
 				peakWorkers = max(peakWorkers, running)
 				go func(actIdx int, weight int64) {
 					start := time.Now()
-					err := actions[actIdx].Run(runCtx)
-					end := time.Now()
-					doneCh <- completion{
-						idx:    actIdx,
-						weight: weight,
-						start:  start,
-						end:    end,
-						err:    err,
-					}
-				}(idx, w)
+					var runErr error
+					completed := false
+					defer func() {
+						end := time.Now()
+						if !completed {
+							if r := recover(); r != nil {
+								runErr = fmt.Errorf("dag: action %q panicked: %v", actions[actIdx].ID, r)
+							} else {
+								runErr = fmt.Errorf("dag: action %q aborted (panic(nil) or runtime.Goexit)", actions[actIdx].ID)
+							}
+						}
+						doneCh <- completion{
+							idx:    actIdx,
+							weight: weight,
+							start:  start,
+							end:    end,
+							err:    runErr,
+						}
+					}()
+					runErr = actions[actIdx].Run(runCtx)
+					completed = true
+				}(item.idx, item.weight)
 			}
 		}
 
@@ -292,16 +342,16 @@ func (s *Scheduler) Run(ctx context.Context, actions []Action) (*ScheduleReport,
 				continue
 			}
 			if firstErr == nil && runCtx.Err() == nil {
-				added := false
 				for _, child := range dependents[c.idx] {
 					inDeg[child]--
 					if inDeg[child] == 0 {
-						ready = append(ready, child)
-						added = true
+						heap.Push(&ready, readyItem{
+							idx:       child,
+							priority:  actions[child].Priority,
+							critScore: critScore[child],
+							weight:    weights[child],
+						})
 					}
-				}
-				if added {
-					slices.SortFunc(ready, cmpReady)
 				}
 			}
 

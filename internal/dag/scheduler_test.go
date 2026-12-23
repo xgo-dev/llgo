@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"slices"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -111,8 +112,8 @@ func TestSchedulerMemoryBudgetAndSoloOversizedAdmission(t *testing.T) {
 		makeSmall("s1", 40),
 		makeSmall("s2", 40),
 		makeSmall("s3", 40),
-		makeSolo("huge", 500),      // Exceeds WorkBytes -> must run solo
-		makeSolo("unestimated", 0), // Unestimated -> must run solo
+		makeSolo("huge", 500),
+		makeSolo("unestimated", 0),
 		makeSmall("s4", 60),
 	}
 
@@ -131,10 +132,9 @@ func TestSchedulerMemoryBudgetAndSoloOversizedAdmission(t *testing.T) {
 	}
 }
 
-func TestSchedulerValidationCyclesAndCancellation(t *testing.T) {
+func TestSchedulerValidationCyclesCancellationAndPanicRecovery(t *testing.T) {
 	sched := NewScheduler(MemoryBudget{WorkBytes: 100}, 4)
 
-	// Cycle detection must reject before executing any action.
 	var ran atomic.Bool
 	cycleActions := []Action{
 		{ID: "a", Deps: []string{"b"}, Run: func(ctx context.Context) error { ran.Store(true); return nil }},
@@ -147,14 +147,12 @@ func TestSchedulerValidationCyclesAndCancellation(t *testing.T) {
 		t.Fatal("cyclic graph must not start any action")
 	}
 
-	// Unknown dependency rejected.
 	if _, err := sched.Run(context.Background(), []Action{
 		{ID: "a", Deps: []string{"missing"}, Run: func(ctx context.Context) error { return nil }},
 	}); err == nil {
 		t.Fatal("expected unknown dependency error")
 	}
 
-	// Error cancels peer and prevents dependent from starting.
 	boom := errors.New("compile failed")
 	var depRan atomic.Bool
 	var peerSawCancel atomic.Bool
@@ -194,4 +192,48 @@ func TestSchedulerValidationCyclesAndCancellation(t *testing.T) {
 	if depRan.Load() {
 		t.Fatal("downstream action ran despite failed dependency")
 	}
+
+	// Panicking action (value panic and panic(nil) under GODEBUG=panicnil=1)
+	// must be recovered as an error and cleanly cancel sibling actions.
+	t.Run("action_panic_recovered", func(t *testing.T) {
+		var siblingCanceled atomic.Bool
+		ready := make(chan struct{})
+		_, err := sched.Run(context.Background(), []Action{
+			{
+				ID: "panicker", EstBytes: 10,
+				Run: func(ctx context.Context) error {
+					<-ready
+					panic("unexpected compiler ICE")
+				},
+			},
+			{
+				ID: "sibling", EstBytes: 10,
+				Run: func(ctx context.Context) error {
+					close(ready)
+					<-ctx.Done()
+					siblingCanceled.Store(true)
+					return ctx.Err()
+				},
+			},
+		})
+		if err == nil || !strings.Contains(err.Error(), "unexpected compiler ICE") {
+			t.Fatalf("panic Run error = %v, want panic message", err)
+		}
+		if !siblingCanceled.Load() {
+			t.Fatal("sibling action did not observe cancellation after panic")
+		}
+	})
+
+	t.Run("action_panic_nil_recovered", func(t *testing.T) {
+		t.Setenv("GODEBUG", "panicnil=1")
+		_, err := sched.Run(context.Background(), []Action{
+			{
+				ID: "nil-panicker", EstBytes: 10,
+				Run: func(ctx context.Context) error { panic(nil) },
+			},
+		})
+		if err == nil || !strings.Contains(err.Error(), "aborted") {
+			t.Fatalf("panic(nil) Run error = %v, want aborted error", err)
+		}
+	})
 }

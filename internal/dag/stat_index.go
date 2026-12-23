@@ -13,6 +13,15 @@ import (
 // by StatIndex to prevent missed updates on coarse-granularity filesystems.
 const DefaultStatTickMargin = 2 * time.Second
 
+type fileMeta struct {
+	dev      uint64
+	ino      uint64
+	ctimeNS  int64
+	mtimeNS  int64
+	size     int64
+	hasCtime bool
+}
+
 type statEntry struct {
 	meta    fileMeta
 	digest  [32]byte
@@ -26,8 +35,11 @@ type statEntry struct {
 // Invariants:
 //   - Any metadata difference (dev, ino, ctime_ns, mtime_ns, size) forces a full
 //     SHA-256 re-hash (closing same-length overwrites with restored mtime).
-//   - An entry recorded while `now - ctime < tickMargin` or `now - mtime < tickMargin`
+//   - An entry recorded while `|now - ctime| < tickMargin` or `|now - mtime| < tickMargin`
 //     or on a coarse/ctime-less filesystem is marked `smudged = true`.
+//   - Timestamps further than tickMargin into the future (archive extraction /
+//     clock skew) are outside the current write tick window and do not stay
+//     permanently racy.
 //   - A `smudged` entry ALWAYS forces re-hashing on subsequent lookups and clears
 //     `smudged` only after a later re-hash observes unchanged content outside
 //     the racy tick margin.
@@ -84,14 +96,15 @@ func (s *StatIndex) Digest(path string) (digest [32]byte, rehashed bool, err err
 	nowNS := s.now().UnixNano()
 	marginNS := s.tickMargin.Nanoseconds()
 
+	isRacyTS := func(ts int64, tNS int64) bool {
+		d := tNS - ts
+		return d < marginNS && d > -marginNS
+	}
 	isRacy := func(m fileMeta, tNS int64) bool {
 		if !m.hasCtime {
 			return true
 		}
-		if tNS-m.ctimeNS < marginNS || tNS-m.mtimeNS < marginNS {
-			return true
-		}
-		return false
+		return isRacyTS(m.ctimeNS, tNS) || isRacyTS(m.mtimeNS, tNS)
 	}
 
 	s.mu.Lock()

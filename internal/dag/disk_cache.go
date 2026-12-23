@@ -21,6 +21,7 @@ const (
 	DefaultTrimLimit     = 5 * 24 * time.Hour
 
 	actionEntryVersion = "v1"
+	cacheFilePerm      = 0o644
 )
 
 // ErrCacheVerifyMismatch is returned by DiskCache.Put when Verify mode detects
@@ -63,8 +64,8 @@ type TrimStats struct {
 // DiskCache implements a Go-style two-tier content-addressed on-disk cache
 // sharded across 256 directories (`00`..`ff`), separating mutable action index
 // files (`<ActionID>-a`) from immutable content-addressed payload blobs
-// (`<OutputID>-d`). Payloads are always published atomically before index
-// entries, so concurrent builds across processes never observe partial writes.
+// (`<OutputID>-d`). Payloads are always published atomically with 0644 mode
+// before index entries, so concurrent builds never observe partial writes.
 type DiskCache struct {
 	dir           string
 	verify        bool
@@ -85,7 +86,7 @@ func OpenDiskCache(dir string, opts DiskCacheOptions) (*DiskCache, error) {
 	}
 	readmePath := filepath.Join(clean, "README")
 	if _, err := os.Stat(readmePath); errors.Is(err, os.ErrNotExist) {
-		_ = PublishFile(readmePath, []byte("LLGo NewGen content-addressed build cache.\nSafe to delete with `llgo clean -cache`.\n"), 0o644)
+		_ = PublishFile(readmePath, []byte("LLGo NewGen content-addressed build cache.\nSafe to delete with `llgo clean -cache`.\n"), cacheFilePerm)
 	}
 
 	mtimeInt := opts.MtimeInterval
@@ -163,7 +164,12 @@ func parseActionRecord(raw []byte) (actionRecord, bool) {
 }
 
 func (c *DiskCache) readAction(actionID [32]byte) (actionRecord, bool) {
-	raw, err := os.ReadFile(c.actionPath(actionID))
+	aPath := c.actionPath(actionID)
+	info, err := os.Lstat(aPath)
+	if err != nil || !info.Mode().IsRegular() {
+		return actionRecord{}, false
+	}
+	raw, err := os.ReadFile(aPath)
 	if err != nil {
 		return actionRecord{}, false
 	}
@@ -174,7 +180,7 @@ func (c *DiskCache) markUsed(path string, info os.FileInfo) {
 	now := c.now()
 	if info == nil {
 		var err error
-		info, err = os.Stat(path)
+		info, err = os.Lstat(path)
 		if err != nil {
 			return
 		}
@@ -184,8 +190,10 @@ func (c *DiskCache) markUsed(path string, info os.FileInfo) {
 	}
 }
 
-// Get looks up actionID and returns an immutable ArtifactRef pointing directly
-// to the verified content-addressed payload file on disk.
+// Get looks up actionID and returns an immutable ArtifactRef pointing to the
+// size-checked regular payload file on disk (rejecting symlinks and non-regular
+// files, matching cmd/go/internal/cache; full content re-hashing is performed
+// on Put when Verify mode is enabled).
 // In Verify mode, Get always reports a miss so the caller rebuilds and Put can
 // cross-check determinism against the prior cached output.
 func (c *DiskCache) Get(actionID [32]byte) (ArtifactRef, bool, error) {
@@ -197,12 +205,15 @@ func (c *DiskCache) Get(actionID [32]byte) (ArtifactRef, bool, error) {
 
 func (c *DiskCache) getUnchecked(actionID [32]byte) (ArtifactRef, bool, error) {
 	aPath := c.actionPath(actionID)
-	aInfo, err := os.Stat(aPath)
+	aInfo, err := os.Lstat(aPath)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return ArtifactRef{}, false, nil
 		}
 		return ArtifactRef{}, false, err
+	}
+	if !aInfo.Mode().IsRegular() {
+		return ArtifactRef{}, false, nil
 	}
 	raw, err := os.ReadFile(aPath)
 	if err != nil {
@@ -216,14 +227,14 @@ func (c *DiskCache) getUnchecked(actionID [32]byte) (ArtifactRef, bool, error) {
 		return ArtifactRef{}, false, nil
 	}
 	dPath := c.dataPath(rec.outputID)
-	dInfo, err := os.Stat(dPath)
+	dInfo, err := os.Lstat(dPath)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return ArtifactRef{}, false, nil
 		}
 		return ArtifactRef{}, false, err
 	}
-	if dInfo.Size() != rec.size {
+	if !dInfo.Mode().IsRegular() || dInfo.Size() != rec.size {
 		return ArtifactRef{}, false, nil
 	}
 	c.markUsed(aPath, aInfo)
@@ -243,11 +254,27 @@ func (c *DiskCache) PutBytes(actionID [32]byte, data []byte) (ArtifactRef, error
 // Put streams r into a content-addressed payload file (`<OutputID>-d`) via
 // atomic temp-file + rename, then publishes `<ActionID>-a` atomically.
 func (c *DiskCache) Put(actionID [32]byte, r io.Reader) (ArtifactRef, error) {
+	return c.putStream(actionID, func(w io.Writer) error {
+		_, err := io.Copy(w, r)
+		return err
+	})
+}
+
+type countWriter struct {
+	w io.Writer
+	n int64
+}
+
+func (cw *countWriter) Write(p []byte) (int, error) {
+	n, err := cw.w.Write(p)
+	cw.n += int64(n)
+	return n, err
+}
+
+func (c *DiskCache) putStream(actionID [32]byte, writeFn func(w io.Writer) error) (ArtifactRef, error) {
 	if c == nil {
 		return ArtifactRef{}, errors.New("dag: nil DiskCache")
 	}
-	// Stream to a temporary file inside the cache root before moving to the
-	// content-addressed shard directory once SHA-256 is known.
 	tmpDir := filepath.Join(c.dir, "tmp")
 	if err := os.MkdirAll(tmpDir, 0o755); err != nil {
 		return ArtifactRef{}, fmt.Errorf("dag: create cache tmp dir: %w", err)
@@ -265,15 +292,21 @@ func (c *DiskCache) Put(actionID [32]byte, r io.Reader) (ArtifactRef, error) {
 	}()
 
 	h := sha256.New()
-	size, copyErr := io.Copy(io.MultiWriter(tmp, h), r)
+	cw := &countWriter{w: io.MultiWriter(tmp, h)}
+	writeErr := writeFn(cw)
+	chmodErr := tmp.Chmod(cacheFilePerm)
 	closeErr := tmp.Close()
-	if copyErr != nil {
-		return ArtifactRef{}, fmt.Errorf("dag: write cache payload: %w", copyErr)
+	if writeErr != nil {
+		return ArtifactRef{}, writeErr
+	}
+	if chmodErr != nil {
+		return ArtifactRef{}, fmt.Errorf("dag: chmod cache payload: %w", chmodErr)
 	}
 	if closeErr != nil {
 		return ArtifactRef{}, fmt.Errorf("dag: close cache payload: %w", closeErr)
 	}
 
+	size := cw.n
 	var outputID [32]byte
 	copy(outputID[:], h.Sum(nil))
 
@@ -294,12 +327,12 @@ func (c *DiskCache) Put(actionID [32]byte, r io.Reader) (ArtifactRef, error) {
 	}
 	if err := os.Rename(tmpPath, dPath); err != nil {
 		if isTextFileBusy(err) {
-			if info, serr := os.Stat(dPath); serr == nil && info.Size() == size {
+			if info, serr := os.Lstat(dPath); serr == nil && info.Mode().IsRegular() && info.Size() == size {
 				// Already-present identical executable payload; clean hit.
 			} else {
 				return ArtifactRef{}, fmt.Errorf("dag: publish payload %q: %w", dPath, err)
 			}
-		} else if info, serr := os.Stat(dPath); serr == nil && info.Size() == size {
+		} else if info, serr := os.Lstat(dPath); serr == nil && info.Mode().IsRegular() && info.Size() == size {
 			// Concurrent publisher already placed the immutable identical payload.
 		} else {
 			return ArtifactRef{}, fmt.Errorf("dag: publish payload %q: %w", dPath, err)
@@ -313,7 +346,7 @@ func (c *DiskCache) Put(actionID [32]byte, r io.Reader) (ArtifactRef, error) {
 	// Step 2: Atomically publish mutable action index `<ActionID>-a`.
 	aPath := c.actionPath(actionID)
 	entry := formatActionRecord(outputID, size, now.UnixNano())
-	if err := PublishFile(aPath, entry, 0o644); err != nil {
+	if err := PublishFile(aPath, entry, cacheFilePerm); err != nil {
 		return ArtifactRef{}, fmt.Errorf("dag: publish action entry %q: %w", aPath, err)
 	}
 	_ = os.Chtimes(aPath, now, now)
@@ -329,10 +362,12 @@ func (c *DiskCache) Put(actionID [32]byte, r io.Reader) (ArtifactRef, error) {
 // runtime archives, shared stdlib objects, or downloaded SDKs) across
 // concurrent processes using a per-key OS file lock:
 //
-//	fast Get -> lock(key) -> re-check Get -> build in private WorkDir -> atomic Put -> unlock
+//	fast Get -> lock(key) -> re-check Get -> build(workDir, out) streaming to disk -> atomic publish -> unlock
 //
-// Returns (ref, hit, err).
-func (c *DiskCache) GetOrBuildShared(actionID [32]byte, build func(workDir string) ([]byte, error)) (ArtifactRef, bool, error) {
+// Because build streams directly into out (hashed on the fly into the staged
+// cache payload file), large archives never materialize as a full in-memory
+// byte slice. Returns (ref, hit, err).
+func (c *DiskCache) GetOrBuildShared(actionID [32]byte, build func(workDir string, out io.Writer) error) (ArtifactRef, bool, error) {
 	if c == nil {
 		return ArtifactRef{}, false, errors.New("dag: nil DiskCache")
 	}
@@ -361,11 +396,9 @@ func (c *DiskCache) GetOrBuildShared(actionID [32]byte, build func(workDir strin
 	}
 	defer func() { _ = os.RemoveAll(workDir) }()
 
-	data, err := build(workDir)
-	if err != nil {
-		return ArtifactRef{}, false, err
-	}
-	ref, err := c.PutBytes(actionID, data)
+	ref, err := c.putStream(actionID, func(out io.Writer) error {
+		return build(workDir, out)
+	})
 	if err != nil {
 		return ArtifactRef{}, false, err
 	}
@@ -374,11 +407,14 @@ func (c *DiskCache) GetOrBuildShared(actionID [32]byte, build func(workDir strin
 
 // Trim expires stale cache entries safely in the presence of concurrent builds.
 // Following cmd/go/internal/cache:
-//  1. Coordinates via `trim.lock` and checks `trim.txt` against TrimInterval.
+//  1. Coordinates via `trim.lock` and checks `trim.txt` against TrimInterval
+//     (treating timestamps more than MtimeInterval in the future as corrupt so
+//     clock skew cannot disable trimming indefinitely).
 //  2. Publishes the updated `trim.txt` timestamp BEFORE scanning shards so
 //     sibling processes skip redundant directory walks.
 //  3. Deletes only entries older than `now - TrimLimit - MtimeInterval`,
-//     preserving all files actively used by live builds.
+//     including stale `.llgo-pub-*` files, `tmp/put-*` files, and crashed
+//     `work/build-*` directories, preserving all actively used files.
 func (c *DiskCache) Trim() (TrimStats, error) {
 	if c == nil {
 		return TrimStats{Skipped: true}, nil
@@ -394,15 +430,15 @@ func (c *DiskCache) Trim() (TrimStats, error) {
 	shouldTrim := true
 	if raw, rerr := os.ReadFile(trimFile); rerr == nil {
 		if sec, perr := strconv.ParseInt(strings.TrimSpace(string(raw)), 10, 64); perr == nil {
-			last := time.Unix(sec, 0)
-			if now.Sub(last) < c.trimInterval {
+			d := now.Sub(time.Unix(sec, 0))
+			if d < c.trimInterval && d > -c.mtimeInterval {
 				shouldTrim = false
 			}
 		}
 	}
 	if shouldTrim {
 		ts := fmt.Appendf(nil, "%d\n", now.Unix())
-		if werr := PublishFile(trimFile, ts, 0o644); werr != nil {
+		if werr := PublishFile(trimFile, ts, cacheFilePerm); werr != nil {
 			_ = unlock()
 			return TrimStats{}, fmt.Errorf("dag: update trim.txt: %w", werr)
 		}
@@ -431,7 +467,9 @@ func (c *DiskCache) Trim() (TrimStats, error) {
 				continue
 			}
 			name := ent.Name()
-			if !strings.HasSuffix(name, "-a") && !strings.HasSuffix(name, "-d") {
+			isCacheEntry := strings.HasSuffix(name, "-a") || strings.HasSuffix(name, "-d")
+			isPublishTmp := strings.HasPrefix(name, ".llgo-pub-")
+			if !isCacheEntry && !isPublishTmp {
 				continue
 			}
 			if info.ModTime().Before(cutoff) {
@@ -439,19 +477,34 @@ func (c *DiskCache) Trim() (TrimStats, error) {
 					stats.RemovedFiles++
 					stats.RemovedBytes += info.Size()
 				}
-			} else {
+			} else if isCacheEntry {
 				stats.RetainedFiles++
 			}
 		}
 	}
-	// Clean up orphaned temporary upload files left behind by crashed processes.
-	tmpCutoff := now.Add(-c.mtimeInterval)
+
+	// Clean up orphaned `.llgo-pub-*` files in the cache root, stale `tmp/put-*`
+	// staging files, and crashed `work/build-*` directories using the same
+	// conservative cutoff so slow active builds are never unlinked.
+	if entries, err := os.ReadDir(c.dir); err == nil {
+		for _, ent := range entries {
+			if ent.IsDir() || !strings.HasPrefix(ent.Name(), ".llgo-pub-") {
+				continue
+			}
+			if info, err := ent.Info(); err == nil && info.ModTime().Before(cutoff) {
+				if os.Remove(filepath.Join(c.dir, ent.Name())) == nil {
+					stats.RemovedFiles++
+					stats.RemovedBytes += info.Size()
+				}
+			}
+		}
+	}
 	if entries, err := os.ReadDir(filepath.Join(c.dir, "tmp")); err == nil {
 		for _, ent := range entries {
 			if ent.IsDir() || !strings.HasPrefix(ent.Name(), "put-") {
 				continue
 			}
-			if info, err := ent.Info(); err == nil && info.ModTime().Before(tmpCutoff) {
+			if info, err := ent.Info(); err == nil && info.ModTime().Before(cutoff) {
 				if os.Remove(filepath.Join(c.dir, "tmp", ent.Name())) == nil {
 					stats.RemovedFiles++
 					stats.RemovedBytes += info.Size()
@@ -459,13 +512,22 @@ func (c *DiskCache) Trim() (TrimStats, error) {
 			}
 		}
 	}
+	if entries, err := os.ReadDir(filepath.Join(c.dir, "work")); err == nil {
+		for _, ent := range entries {
+			if !ent.IsDir() || !strings.HasPrefix(ent.Name(), "build-") {
+				continue
+			}
+			if info, err := ent.Info(); err == nil && info.ModTime().Before(cutoff) {
+				if os.RemoveAll(filepath.Join(c.dir, "work", ent.Name())) == nil {
+					stats.RemovedFiles++
+				}
+			}
+		}
+	}
 	return stats, nil
 }
 
-// PublishFile writes data to a sibling temporary file in dstPath's directory
-// and commits it via atomic os.Rename so concurrent readers never see partial
-// files or hit ETXTBSY when executing a previously published binary.
-func PublishFile(dstPath string, data []byte, perm os.FileMode) error {
+func publishReader(dstPath string, r io.Reader, perm os.FileMode) error {
 	dir := filepath.Dir(dstPath)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
@@ -481,7 +543,7 @@ func PublishFile(dstPath string, data []byte, perm os.FileMode) error {
 			_ = os.Remove(tmpPath)
 		}
 	}()
-	if _, err := tmp.Write(data); err != nil {
+	if _, err := io.Copy(tmp, r); err != nil {
 		_ = tmp.Close()
 		return err
 	}
@@ -497,6 +559,13 @@ func PublishFile(dstPath string, data []byte, perm os.FileMode) error {
 	}
 	cleanup = false
 	return nil
+}
+
+// PublishFile writes data to a sibling temporary file in dstPath's directory
+// and commits it via atomic os.Rename so concurrent readers never see partial
+// files or hit ETXTBSY when executing a previously published binary.
+func PublishFile(dstPath string, data []byte, perm os.FileMode) error {
+	return publishReader(dstPath, bytes.NewReader(data), perm)
 }
 
 // PublishFromFile streams srcPath into a sibling temporary file in dstPath's
@@ -507,36 +576,5 @@ func PublishFromFile(dstPath, srcPath string, perm os.FileMode) error {
 		return err
 	}
 	defer in.Close()
-
-	dir := filepath.Dir(dstPath)
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return err
-	}
-	tmp, err := os.CreateTemp(dir, ".llgo-pub-*")
-	if err != nil {
-		return err
-	}
-	tmpPath := tmp.Name()
-	cleanup := true
-	defer func() {
-		if cleanup {
-			_ = os.Remove(tmpPath)
-		}
-	}()
-	if _, err := io.Copy(tmp, in); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if err := tmp.Chmod(perm); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		return err
-	}
-	if err := os.Rename(tmpPath, dstPath); err != nil {
-		return err
-	}
-	cleanup = false
-	return nil
+	return publishReader(dstPath, in, perm)
 }

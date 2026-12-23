@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"errors"
+	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -39,6 +41,17 @@ func TestDiskCacheTwoTierPublishAndVerify(t *testing.T) {
 		t.Fatalf("PutBytes ref = %+v, want digest %x size %d", ref, wantDigest, len(payload))
 	}
 
+	// Verify consistent 0644 permissions on payload and action files on Unix.
+	if runtime.GOOS != "windows" && runtime.GOOS != "wasip1" && runtime.GOOS != "js" {
+		dInfo, err := os.Lstat(ref.Path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if dInfo.Mode().Perm()&0o444 != 0o444 {
+			t.Fatalf("payload perm = %04o, expected world-readable consistent with action entry", dInfo.Mode().Perm())
+		}
+	}
+
 	got, hit, err := dc.Get(actionA)
 	if err != nil || !hit || got != ref {
 		t.Fatalf("Get = (%+v, %v, %v), want (%+v, true, nil)", got, hit, err, ref)
@@ -46,6 +59,24 @@ func TestDiskCacheTwoTierPublishAndVerify(t *testing.T) {
 	diskBytes, err := os.ReadFile(got.Path)
 	if err != nil || !bytes.Equal(diskBytes, payload) {
 		t.Fatalf("payload on disk mismatch: err=%v len=%d", err, len(diskBytes))
+	}
+
+	// Symlink payload must be rejected as a miss (not followed as a cache hit).
+	if runtime.GOOS != "windows" && runtime.GOOS != "wasip1" && runtime.GOOS != "js" {
+		symTarget := filepath.Join(t.TempDir(), "fake-payload")
+		if err := os.WriteFile(symTarget, payload, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Remove(ref.Path); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(symTarget, ref.Path); err != nil {
+			t.Fatal(err)
+		}
+		if _, hit, err := dc.Get(actionA); err != nil || hit {
+			t.Fatalf("symlink payload Get = (hit=%v, err=%v), want miss", hit, err)
+		}
+		_ = os.Remove(ref.Path)
 	}
 
 	// Corrupting the action entry must degrade gracefully to a miss (never panic).
@@ -67,15 +98,12 @@ func TestDiskCacheTwoTierPublishAndVerify(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Verify mode always forces Get miss.
 	if _, hit, err := dcVerify.Get(actionA); err != nil || hit {
 		t.Fatalf("Verify Get = (hit=%v, err=%v), want forced miss", hit, err)
 	}
-	// Identical rebuild succeeds.
 	if _, err := dcVerify.PutBytes(actionA, payload); err != nil {
 		t.Fatalf("Verify PutBytes identical failed: %v", err)
 	}
-	// Non-deterministic rebuild returns ErrCacheVerifyMismatch.
 	if _, err := dcVerify.PutBytes(actionA, []byte("divergent object bytes")); !errors.Is(err, ErrCacheVerifyMismatch) {
 		t.Fatalf("Verify PutBytes divergent err = %v, want ErrCacheVerifyMismatch", err)
 	}
@@ -90,28 +118,26 @@ func TestDiskCacheGetOrBuildSharedInProcess(t *testing.T) {
 	var builds atomic.Int32
 	const workers = 16
 	refs := make([]ArtifactRef, workers)
-	hits := make([]bool, workers)
 
 	var wg sync.WaitGroup
 	wg.Add(workers)
 	for i := range workers {
 		go func(idx int) {
 			defer wg.Done()
-			ref, hit, err := dc.GetOrBuildShared(key, func(workDir string) ([]byte, error) {
-				// Confirm each builder gets a real private writable workDir.
+			ref, _, err := dc.GetOrBuildShared(key, func(workDir string, out io.Writer) error {
 				if err := os.WriteFile(filepath.Join(workDir, "tmp.o"), []byte("ok"), 0o644); err != nil {
-					return nil, err
+					return err
 				}
 				builds.Add(1)
 				time.Sleep(15 * time.Millisecond)
-				return []byte("runtime.a payload"), nil
+				_, err := out.Write([]byte("runtime.a payload"))
+				return err
 			})
 			if err != nil {
 				t.Errorf("worker %d failed: %v", idx, err)
 				return
 			}
 			refs[idx] = ref
-			hits[idx] = hit
 		}(i)
 	}
 	wg.Wait()
@@ -137,15 +163,16 @@ func TestDiskCacheCrossProcessSharedLockHelper(t *testing.T) {
 		t.Fatal(err)
 	}
 	key := sha256.Sum256([]byte("cross-proc-shared-stdlib"))
-	ref, _, err := dc.GetOrBuildShared(key, func(workDir string) ([]byte, error) {
+	ref, _, err := dc.GetOrBuildShared(key, func(workDir string, out io.Writer) error {
 		f, err := os.OpenFile(counterFile, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
 		if err != nil {
-			return nil, err
+			return err
 		}
 		_, _ = f.WriteString("1\n")
 		_ = f.Close()
 		time.Sleep(40 * time.Millisecond)
-		return []byte("shared-stdlib-object-bytes"), nil
+		_, err = out.Write([]byte("shared-stdlib-object-bytes"))
+		return err
 	})
 	if err != nil {
 		t.Fatalf("child GetOrBuildShared failed: %v", err)
@@ -157,8 +184,8 @@ func TestDiskCacheCrossProcessSharedLockHelper(t *testing.T) {
 }
 
 func TestDiskCacheCrossProcessSharedLock(t *testing.T) {
-	if runtime.GOOS == "wasip1" || runtime.GOOS == "js" {
-		t.Skip("multi-process subprocess test requires OS exec support")
+	if !hasCrossProcessLock || runtime.GOOS == "wasip1" || runtime.GOOS == "js" {
+		t.Skip("cross-process OS file locking not supported on this target")
 	}
 	exe, err := os.Executable()
 	if err != nil {
@@ -221,27 +248,55 @@ func TestDiskCacheTrimAndPublishFile(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Simulate an orphaned temp file left by a crashed publisher.
-	orphan := filepath.Join(dir, "tmp", "put-orphan")
-	if err := os.WriteFile(orphan, []byte("partial"), 0o644); err != nil {
+	oldTS := curTime.Add(-10 * 24 * time.Hour)
+	// Orphaned put-* (old -> removed) and fresh put-* (young -> preserved!).
+	oldPut := filepath.Join(dir, "tmp", "put-orphan")
+	if err := os.WriteFile(oldPut, []byte("partial"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	oldTS := curTime.Add(-10 * 24 * time.Hour)
-	_ = os.Chtimes(orphan, oldTS, oldTS)
+	_ = os.Chtimes(oldPut, oldTS, oldTS)
 
-	// Advance 4 days and touch kActive via Get -> markUsed updates its mtime.
+	freshPut := filepath.Join(dir, "tmp", "put-active")
+	if err := os.WriteFile(freshPut, []byte("in-flight"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Orphaned .llgo-pub-* in cache root and shard, plus orphaned work/build-* dir.
+	rootPub := filepath.Join(dir, ".llgo-pub-crashed")
+	if err := os.WriteFile(rootPub, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.Chtimes(rootPub, oldTS, oldTS)
+
+	shardPub := filepath.Join(filepath.Dir(dc.actionPath(kOld)), ".llgo-pub-shard")
+	if err := os.WriteFile(shardPub, []byte("y"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.Chtimes(shardPub, oldTS, oldTS)
+
+	orphanWork := filepath.Join(dir, "work", "build-crashed")
+	if err := os.MkdirAll(orphanWork, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(orphanWork, "a.o"), []byte("obj"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.Chtimes(orphanWork, oldTS, oldTS)
+
+	// Advance 4 days, touch kActive via Get, and refresh freshPut at day 5 so it's within cutoff.
 	curTime = curTime.Add(4 * 24 * time.Hour)
 	if _, hit, err := dc.Get(kActive); err != nil || !hit {
 		t.Fatalf("kActive Get at day 4 failed: hit=%v err=%v", hit, err)
 	}
+	curTime = curTime.Add(2 * 24 * time.Hour) // day 6
+	recentTS := curTime.Add(-2 * time.Hour)
+	_ = os.Chtimes(freshPut, recentTS, recentTS)
 
-	// Advance another 2 days (day 6: kOld is 6d old > 5d+1h cutoff; kActive is 2d old).
-	curTime = curTime.Add(2 * 24 * time.Hour)
 	stats, err := dc.Trim()
 	if err != nil {
 		t.Fatalf("Trim: %v", err)
 	}
-	if stats.Skipped || stats.RemovedFiles < 3 || stats.RetainedFiles != 2 {
+	if stats.Skipped || stats.RemovedFiles < 6 || stats.RetainedFiles != 2 {
 		t.Fatalf("unexpected Trim stats: %+v", stats)
 	}
 	if _, hit, _ := dc.Get(kOld); hit {
@@ -250,12 +305,30 @@ func TestDiskCacheTrimAndPublishFile(t *testing.T) {
 	if _, hit, err := dc.Get(kActive); err != nil || !hit {
 		t.Fatalf("recently used kActive must survive Trim: hit=%v err=%v", hit, err)
 	}
+	if _, err := os.Stat(freshPut); err != nil {
+		t.Fatalf("recent in-flight tmp/put-active must NOT be deleted by Trim: %v", err)
+	}
+	for _, gone := range []string{oldPut, rootPub, shardPub, orphanWork} {
+		if _, err := os.Stat(gone); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("expected stale orphan %q to be removed by Trim, stat err=%v", gone, err)
+		}
+	}
 
 	// Second Trim within TrimInterval (24h) must skip cleanly.
 	curTime = curTime.Add(2 * time.Hour)
 	stats2, err := dc.Trim()
 	if err != nil || !stats2.Skipped {
 		t.Fatalf("second Trim within TrimInterval = (%+v, %v), want Skipped=true", stats2, err)
+	}
+
+	// A far-future trim.txt timestamp (clock skew) MUST NOT disable trimming forever.
+	futureTS := fmt.Appendf(nil, "%d\n", curTime.Add(48*time.Hour).Unix())
+	if err := PublishFile(filepath.Join(dir, "trim.txt"), futureTS, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	stats3, err := dc.Trim()
+	if err != nil || stats3.Skipped {
+		t.Fatalf("Trim with far-future trim.txt = (%+v, %v), want Skipped=false", stats3, err)
 	}
 
 	// Verify PublishFile and PublishFromFile atomic replacement with zero leftover temp files.
@@ -340,14 +413,9 @@ func TestArtifactFlightDedupAndAbortSafety(t *testing.T) {
 			waiterDone <- err
 		}()
 
-		var recovered any
 		didPanic := false
 		func() {
-			defer func() {
-				if r := recover(); r != nil {
-					recovered = r
-				}
-			}()
+			defer func() { _ = recover() }()
 			_, _ = fl.Do(pKey, func() (ArtifactRef, error) {
 				close(leaderReady)
 				for fl.Waiters(pKey) == 0 {
@@ -359,14 +427,12 @@ func TestArtifactFlightDedupAndAbortSafety(t *testing.T) {
 			})
 		}()
 		<-leaderGo
-		_ = recovered
 		if !didPanic {
 			t.Fatal("leader did not execute panic")
 		}
 		if err := <-waiterDone; !errors.Is(err, errInFlightAborted) {
 			t.Fatalf("waiter error = %v, want errInFlightAborted", err)
 		}
-		// Retry on the same key must now succeed.
 		got, err := fl.Do(pKey, func() (ArtifactRef, error) { return want, nil })
 		if err != nil || got != want {
 			t.Fatalf("retry after panic = (%+v, %v), want (%+v, nil)", got, err, want)

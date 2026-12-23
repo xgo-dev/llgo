@@ -4,7 +4,6 @@ import (
 	"crypto/sha256"
 	"os"
 	"path/filepath"
-	"runtime"
 	"testing"
 	"time"
 )
@@ -13,9 +12,8 @@ import (
 // replacing a file with same-length bytes and restoring its mtime via os.Chtimes
 // MUST still trigger a re-hash (via ctime/inode detection) and never serve a stale digest.
 func TestStatIndexSameLengthWriteRestoredMtime(t *testing.T) {
-	if runtime.GOOS == "wasip1" || runtime.GOOS == "js" || runtime.GOOS == "windows" {
-		// On platforms without Unix ctime, StatIndex conservatively always re-hashes;
-		// verify that conservative safety holds there too.
+	if !statHasCtime {
+		// On platforms without ctime metadata, StatIndex conservatively always re-hashes.
 		p := filepath.Join(t.TempDir(), "f.go")
 		if err := os.WriteFile(p, []byte("aaaa"), 0o644); err != nil {
 			t.Fatal(err)
@@ -44,7 +42,6 @@ func TestStatIndexSameLengthWriteRestoredMtime(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Clock is well past the racy tick margin relative to the initial ctime.
 	curTime := time.Now().Add(30 * time.Second)
 	idx := NewStatIndex(2*time.Second, func() time.Time { return curTime })
 
@@ -52,7 +49,6 @@ func TestStatIndexSameLengthWriteRestoredMtime(t *testing.T) {
 	if err != nil || !rehashed1 {
 		t.Fatalf("first Digest = (rehashed=%v, err=%v), want rehashed=true", rehashed1, err)
 	}
-	// Second read with unchanged metadata must hit fast path without re-hashing.
 	d1Again, rehashed2, err := idx.Digest(p)
 	if err != nil || rehashed2 || d1Again != d1 {
 		t.Fatalf("second Digest = (rehashed=%v, err=%v), want stat hit", rehashed2, err)
@@ -93,12 +89,11 @@ func TestStatIndexSameTickCoarseTimestampRewrite(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	coarseTick := time.Unix(1_700_000_100, 0) // Whole-second coarse tick (nsec == 0)
+	coarseTick := time.Unix(1_700_000_100, 0)
 	earlierMtime := coarseTick.Add(-30 * time.Second)
 	curTime := coarseTick
 
 	idx := NewStatIndex(2*time.Second, func() time.Time { return curTime })
-	// Inject a deterministic coarse-tick filesystem stat returning identical (dev, ino, ctime, mtime, size).
 	idx.statMeta = func(path string) (fileMeta, error) {
 		info, err := os.Stat(path)
 		if err != nil {
@@ -114,19 +109,18 @@ func TestStatIndexSameTickCoarseTimestampRewrite(t *testing.T) {
 		}, nil
 	}
 
-	// Build 1 at coarseTick: hashes "aaaa" and marks smudged=true (recordTime - ctime == 0 < tickMargin).
+	// Build 1 at coarseTick: hashes "aaaa" and marks smudged=true.
 	d1, rehashed1, err := idx.Digest(p)
 	if err != nil || !rehashed1 || d1 != sha256.Sum256([]byte("aaaa")) {
 		t.Fatalf("build 1 = (%x, rehashed=%v, err=%v)", d1, rehashed1, err)
 	}
 
-	// Second same-length write happens INSIDE the exact same coarse ctime tick with restored mtime!
+	// Second same-length write happens INSIDE the exact same coarse ctime tick!
 	if err := os.WriteFile(p, []byte("bbbb"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 
-	// Build 2 happens 10 seconds later (well past tickMargin). Because build 1 set smudged=true,
-	// build 2 MUST re-hash content bytes and observe "bbbb" (never stale "aaaa").
+	// Build 2 happens 10s later: smudged forces re-hash and observes "bbbb".
 	curTime = coarseTick.Add(10 * time.Second)
 	d2, rehashed2, err := idx.Digest(p)
 	want2 := sha256.Sum256([]byte("bbbb"))
@@ -134,17 +128,52 @@ func TestStatIndexSameTickCoarseTimestampRewrite(t *testing.T) {
 		t.Fatalf("build 2 (same-tick coarse rewrite): rehashed=%v got=%x want=%x err=%v", rehashed2, d2, want2, err)
 	}
 
-	// Build 3 at +12s re-hashes once more to confirm content settled outside racy window and clears smudged.
+	// Build 3 settles and clears smudged; Build 4 hits fast path with zero re-hashing.
 	curTime = coarseTick.Add(12 * time.Second)
 	d3, rehashed3, err := idx.Digest(p)
 	if err != nil || !rehashed3 || d3 != want2 {
 		t.Fatalf("build 3 (settle check): rehashed=%v got=%x want=%x err=%v", rehashed3, d3, want2, err)
 	}
-
-	// Build 4 at +13s hits the clean non-smudged stat index with zero re-hashing!
 	curTime = coarseTick.Add(13 * time.Second)
 	d4, rehashed4, err := idx.Digest(p)
 	if err != nil || rehashed4 || d4 != want2 {
 		t.Fatalf("build 4 (settled hit): rehashed=%v got=%x want=%x err=%v", rehashed4, d4, want2, err)
+	}
+}
+
+// TestStatIndexFutureTimestampDoesNotStayPermanentlyRacy verifies that files
+// with future timestamps (archive extraction or modest clock skew beyond
+// tickMargin) do not stay smudged forever.
+func TestStatIndexFutureTimestampDoesNotStayPermanentlyRacy(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "future.go")
+	if err := os.WriteFile(p, []byte("package future\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Unix(1_700_000_100, 500_000_000)
+	future := now.Add(10 * time.Minute)
+
+	idx := NewStatIndex(2*time.Second, func() time.Time { return now })
+	idx.statMeta = func(path string) (fileMeta, error) {
+		info, err := os.Stat(path)
+		if err != nil {
+			return fileMeta{}, err
+		}
+		return fileMeta{
+			dev:      1,
+			ino:      99,
+			ctimeNS:  future.UnixNano(),
+			mtimeNS:  future.UnixNano(),
+			size:     info.Size(),
+			hasCtime: true,
+		}, nil
+	}
+
+	d1, rehashed1, err := idx.Digest(p)
+	if err != nil || !rehashed1 {
+		t.Fatalf("first Digest = (rehashed=%v, err=%v), want rehashed=true", rehashed1, err)
+	}
+	d2, rehashed2, err := idx.Digest(p)
+	if err != nil || rehashed2 || d2 != d1 {
+		t.Fatalf("future-timestamp file must hit stat cache on second lookup: rehashed=%v err=%v", rehashed2, err)
 	}
 }

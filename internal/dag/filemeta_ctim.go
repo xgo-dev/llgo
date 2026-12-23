@@ -1,4 +1,4 @@
-//go:build linux
+//go:build linux || openbsd || dragonfly
 
 package dag
 
@@ -8,14 +8,7 @@ import (
 	"time"
 )
 
-type fileMeta struct {
-	dev      uint64
-	ino      uint64
-	ctimeNS  int64
-	mtimeNS  int64
-	size     int64
-	hasCtime bool
-}
+const statHasCtime = true
 
 func readFileMeta(info os.FileInfo) fileMeta {
 	m := fileMeta{

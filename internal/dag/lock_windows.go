@@ -10,45 +10,16 @@ import (
 	"unsafe"
 )
 
+const (
+	hasCrossProcessLock   = true
+	lockfileExclusiveLock = 0x00000002
+)
+
 var (
 	modKernel32      = syscall.NewLazyDLL("kernel32.dll")
 	procLockFileEx   = modKernel32.NewProc("LockFileEx")
 	procUnlockFileEx = modKernel32.NewProc("UnlockFileEx")
 )
-
-const lockfileExclusiveLock = 0x00000002
-
-type refMutex struct {
-	mu   sync.Mutex
-	refs int
-}
-
-var (
-	procLockMu  sync.Mutex
-	procLockMap = make(map[string]*refMutex)
-)
-
-func acquireProcLock(cleanPath string) func() {
-	procLockMu.Lock()
-	rm := procLockMap[cleanPath]
-	if rm == nil {
-		rm = &refMutex{}
-		procLockMap[cleanPath] = rm
-	}
-	rm.refs++
-	procLockMu.Unlock()
-
-	rm.mu.Lock()
-	return func() {
-		rm.mu.Unlock()
-		procLockMu.Lock()
-		rm.refs--
-		if rm.refs == 0 {
-			delete(procLockMap, cleanPath)
-		}
-		procLockMu.Unlock()
-	}
-}
 
 func lockFile(path string) (func() error, error) {
 	clean := filepath.Clean(path)

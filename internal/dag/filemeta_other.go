@@ -1,17 +1,10 @@
-//go:build !darwin && !freebsd && !netbsd && !openbsd && !dragonfly && !linux
+//go:build !darwin && !freebsd && !netbsd && !linux && !openbsd && !dragonfly
 
 package dag
 
 import "os"
 
-type fileMeta struct {
-	dev      uint64
-	ino      uint64
-	ctimeNS  int64
-	mtimeNS  int64
-	size     int64
-	hasCtime bool
-}
+const statHasCtime = false
 
 func readFileMeta(info os.FileInfo) fileMeta {
 	return fileMeta{

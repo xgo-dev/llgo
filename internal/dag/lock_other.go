@@ -1,4 +1,4 @@
-//go:build !unix && !windows
+//go:build (!unix && !windows) || aix || solaris
 
 package dag
 
@@ -8,42 +8,19 @@ import (
 	"sync"
 )
 
-type refMutex struct {
-	mu   sync.Mutex
-	refs int
-}
+const hasCrossProcessLock = false
 
-var (
-	procLockMu  sync.Mutex
-	procLockMap = make(map[string]*refMutex)
-)
-
+// lockFile falls back to in-process per-path mutual exclusion on targets
+// without syscall.Flock or Windows LockFileEx (Wasm, Plan 9, AIX, Solaris).
 func lockFile(path string) (func() error, error) {
 	clean := filepath.Clean(path)
 	if err := os.MkdirAll(filepath.Dir(clean), 0o755); err != nil {
 		return nil, err
 	}
-	procLockMu.Lock()
-	rm := procLockMap[clean]
-	if rm == nil {
-		rm = &refMutex{}
-		procLockMap[clean] = rm
-	}
-	rm.refs++
-	procLockMu.Unlock()
-
-	rm.mu.Lock()
+	releaseProc := acquireProcLock(clean)
 	var once sync.Once
 	return func() error {
-		once.Do(func() {
-			rm.mu.Unlock()
-			procLockMu.Lock()
-			rm.refs--
-			if rm.refs == 0 {
-				delete(procLockMap, clean)
-			}
-			procLockMu.Unlock()
-		})
+		once.Do(releaseProc)
 		return nil
 	}, nil
 }
