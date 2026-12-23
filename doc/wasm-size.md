@@ -162,8 +162,8 @@ symbol query loads and validates the map; missing or failed loads are cached
 and execution continues with fallback diagnostics. Browser fetches time out
 after 5 seconds. Fatal tracebacks never initiate loading. Programs that never
 query symbols need no sidecar request. See
-[PCLN packaging](design/pclntab-packaging.md#hosted-wasm) for deployment and
-failure semantics.
+[Proposal 06](design/06-backend-llvm-targets-debug.md) for deployment and
+external `.pcln` metadata semantics.
 
 Fatal tracebacks without loaded metadata include logical location IDs. Resolve
 them with the original Wasm module and its adjacent `.pclntab` file.

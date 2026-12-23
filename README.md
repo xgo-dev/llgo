@@ -65,8 +65,8 @@ The supported WebAssembly profiles combine a memory ABI with a host ABI.
 `-target emscripten-memory64` emits the corresponding Memory64 pair, and
 `-target wasi` emits a Memory32 WASI Preview 1 module. Raw
 `GOOS=js GOARCH=wasm` and `GOOS=wasip1 GOARCH=wasm` select the Go-compatible
-JavaScript and WASI host contracts. See the [WebAssembly proposal](doc/wasm-proposal.md)
-for the compatibility contract and acceptance plan.
+JavaScript and WASI host contracts. See the [target & WebAssembly design](doc/design/06-backend-llvm-targets-debug.md)
+for the NewGen WebAssembly profile and target architecture.
 
 WebAssembly goroutine stacks have fixed sizes. For deeply recursive workloads,
 set `-goroutine-stack-size=2MB` when building (the existing `-pthread-stack-size`

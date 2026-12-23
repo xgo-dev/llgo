@@ -1,4 +1,4 @@
-//go:build llgo && !wasm
+//go:build !wasm
 
 package cgo
 
@@ -13,7 +13,11 @@ func buildCExportFixture(t *testing.T, dir, output string, mode ...string) {
 	t.Helper()
 	compiler := os.Getenv("LLGO_TEST_LLGO")
 	if compiler == "" {
-		compiler = "llgo"
+		var err error
+		compiler, err = exec.LookPath("llgo")
+		if err != nil {
+			t.Skip("llgo binary not found in PATH (set LLGO_TEST_LLGO to run C-export fixture)")
+		}
 	}
 	args := []string{"build", "-o", output}
 	if len(mode) != 0 {

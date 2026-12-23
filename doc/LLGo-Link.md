@@ -192,9 +192,10 @@ The initial support policy includes bit operations (`fshl`, `fshr`, `ctpop`,
 arithmetic, signed/unsigned add/subtract/multiply with overflow, floating-point
 math and rounding, floating-point min/max variants, and saturating float-to-int
 conversion. Standard memory families `memcpy`, `memcpy.inline`, `memmove`,
-`memset` and `memset.inline` also accept pointer operands. The complete family
-list is `llvmSupportedIntrinsics` in
-[`ssa/llvm_intrinsic.go`](../ssa/llvm_intrinsic.go). This list controls support;
+`memset` and `memset.inline` also accept pointer operands. The authoritative
+directive & intrinsic catalog lives in
+[`directive/directive.go`](../directive/directive.go) (see also
+[Proposal 01](design/01-frontend-directives-cgo.md));
 LLVM supplies the signatures and lowering. Architecture-specific intrinsics,
 vectors, other pointer/metadata/token interfaces, methods, generics and variadic
 declarations are currently rejected. `llvm.` is reserved for function bindings
