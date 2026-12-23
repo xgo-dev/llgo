@@ -224,15 +224,16 @@ func @demo.FindAfterRecv(ch: <-chan int32, arr: []int32, cmp: ptr) -> i32
     m9 = store.field %f.arr_ptr, slice.ptr(arr), m8
     ; ... save ONLY values live at site #1: arr_len, cmp, %found, active defer bitmask (%dp),
     ;     state=1, resume=@demo.FindAfterRecv$resume (%k is dead across site #1 -> not spilled) ...
-    ; ... publish tls.suspFrame = %f ...
+    ; ... publish transient handoff tls.suspFrame = %f (scheduler moves to g.rootFrame & clears tls.suspFrame) ...
     ret 0:i32, m9
 
   bb_after_recv(%val: i32, m10: mem):                              ; continues directly to store %k, bsearch + defer
     ; ...
 
 ; 2. Single package-private resume function (merges F$rescoro + F$resume; never part of cross-pkg ABI).
-;    Returns 0 (CoroDone: *ret_out written, tls.suspFrame == nil) or 1 (CoroSuspended: frame.child /
-;    frame.state updated in-place, tls.suspFrame == nil, *ret_out NOT written).
+;    Returns 0 (CoroDone: all defers finished, *ret_out written, tls.suspFrame == nil; link holder
+;    unlinks & frees frame) or 1 (CoroSuspended: frame.child / frame.state updated in-place — incl.
+;    suspending defers — tls.suspFrame == nil, *ret_out NOT written, frame NOT freed).
 ;    Optimization level follows the post-suspend hotness policy in Proposal 03 §3.1 (never tagged
 ;    [cold, minsize] merely from !HasLoopSuspend() if post-suspend code contains loops or heavy work).
 func internal @demo.FindAfterRecv$resume(tls: ptr, frame: ptr, ret_out: ptr) -> i32
@@ -241,7 +242,7 @@ func internal @demo.FindAfterRecv$resume(tls: ptr, frame: ptr, ret_out: ptr) -> 
     %ret_slot, m1 = alloc { i32, i1 }, nozero, m0                  ; valid ONLY across child.resume -> read on status==0
     %child, m2 = load.field frame.child, m1
     %child_fn, m3 = load.field %child.resume, m2
-    %status, m4 = invoke %child_fn(tls, %child, %ret_slot), m3     ; unwind runs frame cleanup + parent defer once
+    %status, m4 = invoke %child_fn(tls, %child, %ret_slot), m3     ; unwind landingpad: unlink frame.child, coroFreeFrame(%child), then run defer-drain
     %resusp = cmp.ne %status, 0:i32
     br %resusp, bb_resuspend(m4), bb_child_done(m4)
 
@@ -249,16 +250,19 @@ func internal @demo.FindAfterRecv$resume(tls: ptr, frame: ptr, ret_out: ptr) -> 
     ret 1:i32, m5                                                  ; DO NOT read %ret_slot, DO NOT run defer, DO NOT free frame
 
   bb_child_done(m6: mem):                                          ; child completed (status==0); %ret_slot holds final value
-    m7 = store.field frame.child, nil, m6                          ; immediately drop finished child GC root
-    %v, %ok, m8 = load { i32, i1 }, %ret_slot, m7                  ; sole valid read window for %ret_slot
-    ; ... reload site #1 values (arr_ptr, arr_len, cmp, found, defer mask), run bsearch + defer,
-    ;     write *ret_out, release cframe slot (if cframe-backed), return 0 (tls.suspFrame == nil) ...
+    m7 = store.field frame.child, nil, m6                          ; 1. unlink finished child FIRST (zero reachable-freed-slot window)
+    m8 = call @runtime.coroFreeFrame(%child), m7                   ; 2. free cframe slot SECOND (no-op for GC-heap frames)
+    %v, %ok, m9 = load { i32, i1 }, %ret_slot, m8                  ; 3. sole valid read window for %ret_slot
+    ; ... reload site #1 values (arr_ptr, arr_len, cmp, found, defer mask), run bsearch + defer-drain
+    ;     (popping each defer before calling; if a defer suspends, save state_defer_k & return 1 without writing *ret_out),
+    ;     commit *ret_out ONLY after all defers finish, return 0 (link holder unlinks & frees frame; tls.suspFrame == nil) ...
 ```
 
 ### Layer 2: `lir` (Output of Stage 6 `lower` — Sole Backend Input)
 
 ```text
-; tls hot prefix (64-bit, matching Proposal 03 §2.2): gcFrame @0, suspFrame @8, m @16
+; runtime.tlsState hot prefix (64-bit, Proposal 03 §2.2): gcFrame @0, suspFrame @8 (transient handoff), m @16, curG @24
+; (distinct from persistent g.rootFrame on runtime.g owned by the scheduler)
 ; Public Go ABI MUST preserve the full 3-word slice header (%arr_p, %arr_l, %arr_c) for independent
 ; direct callers and reflect.Call; %arr_c is unused after entry and omitted from %frame.FindAfterRecv.
 ; FuncSpec{Sym: "demo.FindAfterRecv", Sig: Go(ptr,ptr,i64,i64,ptr)->i32, Linkage: External, Attr: PreserveFP}
