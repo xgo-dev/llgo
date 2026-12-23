@@ -38,6 +38,7 @@ type deferAction uint8
 const (
 	deferNormal deferAction = iota
 	deferPanics
+	deferGoexit
 	deferRecovers
 	deferCallHelper
 	deferCallHelperThenRecover
@@ -66,12 +67,19 @@ type helperSpec struct {
 	sites        []deferSite
 }
 
-// goroutineExitState models G's orthogonal goroutine-level abnormal exit state
-// (matching Go's runtime._panic stack + goexit flag), shared across nested
-// frames executing on the same G.
+// exitRecord models one entry on Go's unified per-goroutine runtime._panic
+// stack, where both panic(v) and runtime.Goexit() push ordered records onto
+// the same LIFO stack so their exact causal order is preserved across nested
+// frames and defers.
+type exitRecord struct {
+	goexit bool
+	val    string
+}
+
+// goroutineExitState models G's unified ordered abnormal-exit stack (matching
+// Go's runtime.g._panic linked list), shared across nested frames on G.
 type goroutineExitState struct {
-	panicStack    []string
-	goexitPending bool
+	exitStack []exitRecord
 }
 
 type frameDeferResult struct {
@@ -86,20 +94,29 @@ type frameDeferResult struct {
 }
 
 // runFrameDefer models Go's per-frame open-coded defer execution on goroutine g:
-//   - Each frame has its OWN frameUnwinding / frameGoexit / basePanicDepth state
-//     distinct from G's outer abnormal exit state. A normal helper called from
-//     an outer defer enters with initialExit == outNormalReturn, frameUnwinding == false,
-//     and basePanicDepth == len(g.panicStack).
-//   - When frameScoped == true (the sound Go runtime.gorecover / NewGen spec),
-//     recover() inside a defer directly invoked by THIS frame succeeds iff
-//     frameUnwinding && len(g.panicStack) > basePanicDepth: it recovers the top
-//     panic of THIS frame's unwind (aborting earlier superseded panics of THIS
-//     frame back to basePanicDepth) while leaving any outer caller frame's paused
-//     panic (< basePanicDepth) and pending Goexit untouched; and *retOut is
-//     committed iff !frameUnwinding after all of THIS frame's defers finish.
+//   - Each frame records its own entry depth `baseDepth := len(g.exitStack)` on
+//     G's unified ordered exitStack (matching Go's runtime._panic stack where
+//     both panic(v) and runtime.Goexit() push ordered records). A normal helper
+//     called from an outer defer enters with len(g.exitStack) == baseDepth
+//     (not unwinding), regardless of outer panics or Goexit records below baseDepth.
+//   - When frameScoped == true (the sound Go runtime.gopanic / gorecover /
+//     recovery spec):
+//     1. recover() succeeds iff len(g.exitStack) > baseDepth AND the top
+//     record is a panic (!top.goexit). Thus a Goexit pushed after an
+//     earlier panic supersedes that panic for remaining defers (recover()
+//     returns nil), while a panic pushed AFTER Goexit IS recoverable.
+//     2. On recovery, recover() pops the active panic and aborts any earlier
+//     superseded panic entries of THIS frame's unwind back to either the
+//     nearest Goexit record or baseDepth — NEVER clearing a prior Goexit
+//     record and NEVER touching outer frames' records (< baseDepth).
+//     3. *retOut is committed iff len(g.exitStack) == baseDepth after all of
+//     THIS frame's defers finish (so a normal helper returns its value
+//     while any unrecovered panic or pending Goexit above baseDepth
+//     suppresses *retOut and continues unwinding into the caller).
 //   - When frameScoped == false (negative mutant modeling the rejected G-global
-//     design), recover() and *retOut consult G's raw (g.panicStack, g.goexitPending),
-//     which falsely steals outer panics or suppresses a normal helper's *retOut.
+//     design), recover() and *retOut consult G's raw global exitStack depth (0)
+//     instead of baseDepth, falsely stealing outer panics or suppressing a
+//     normal helper's *retOut.
 func runFrameDefer(
 	g *goroutineExitState,
 	sites []deferSite,
@@ -121,49 +138,51 @@ func runFrameDefer(
 		}
 	}
 
-	basePanicDepth := len(g.panicStack)
-	frameUnwinding := false
-	frameGoexit := false
+	baseDepth := len(g.exitStack)
 	switch initialExit {
 	case outUncaughtPanic:
 		pv := initialPanic
 		if pv == "" {
 			pv = "initial"
 		}
-		g.panicStack = append(g.panicStack, pv)
-		frameUnwinding = true
+		g.exitStack = append(g.exitStack, exitRecord{val: pv})
 	case outGoexit:
-		g.goexitPending = true
-		frameGoexit = true
-		frameUnwinding = true
+		g.exitStack = append(g.exitStack, exitRecord{goexit: true})
 	}
 
 	namedResult := initResult
 	frameOutcome := func() (deferOutcome, string) {
-		if len(g.panicStack) > basePanicDepth {
-			return outUncaughtPanic, g.panicStack[len(g.panicStack)-1]
-		}
-		if frameGoexit {
-			return outGoexit, ""
+		if len(g.exitStack) > baseDepth {
+			top := g.exitStack[len(g.exitStack)-1]
+			if top.goexit {
+				return outGoexit, ""
+			}
+			return outUncaughtPanic, top.val
 		}
 		return outNormalReturn, ""
 	}
 
 	canRecover := func() bool {
-		if frameScoped {
-			return frameUnwinding && len(g.panicStack) > basePanicDepth
+		minDepth := baseDepth
+		if !frameScoped {
+			minDepth = 0
 		}
-		return len(g.panicStack) > 0
+		if len(g.exitStack) <= minDepth {
+			return false
+		}
+		return !g.exitStack[len(g.exitStack)-1].goexit
 	}
 	doRecover := func() string {
-		top := g.panicStack[len(g.panicStack)-1]
-		if frameScoped {
-			g.panicStack = g.panicStack[:basePanicDepth]
-			frameUnwinding = frameGoexit
-		} else {
-			g.panicStack = nil
-			frameUnwinding = g.goexitPending
+		minDepth := baseDepth
+		if !frameScoped {
+			minDepth = 0
 		}
+		top := g.exitStack[len(g.exitStack)-1].val
+		i := len(g.exitStack)
+		for i > minDepth && !g.exitStack[i-1].goexit {
+			i--
+		}
+		g.exitStack = g.exitStack[:i]
 		return top
 	}
 
@@ -198,8 +217,10 @@ func runFrameDefer(
 				if pv == "" {
 					pv = "panic"
 				}
-				g.panicStack = append(g.panicStack, pv)
-				frameUnwinding = true
+				g.exitStack = append(g.exitStack, exitRecord{val: pv})
+				goto reenter
+			case deferGoexit:
+				g.exitStack = append(g.exitStack, exitRecord{goexit: true})
 				goto reenter
 			case deferRecovers:
 				if !clearBeforeCall {
@@ -223,13 +244,10 @@ func runFrameDefer(
 						return res, hErr
 					}
 					res.helperRecovered = append(res.helperRecovered, hRes.recovered...)
-					if hRes.finalOutcome == outUncaughtPanic {
-						frameUnwinding = true
-						goto reenter
-					}
-					if hRes.finalOutcome == outGoexit {
-						frameGoexit = true
-						frameUnwinding = true
+					if hRes.finalOutcome != outNormalReturn {
+						// Helper unwound via panic and/or Goexit, leaving its exact
+						// causal exitStack entries above baseDepth. Abort this defer
+						// body and continue draining remaining parent defers.
 						goto reenter
 					}
 					if !hRes.committedRetOut {
@@ -250,9 +268,9 @@ func runFrameDefer(
 	}
 
 	res.finalOutcome, res.finalPanic = frameOutcome()
-	shouldCommit := !frameUnwinding
+	shouldCommit := len(g.exitStack) == baseDepth
 	if !frameScoped {
-		shouldCommit = len(g.panicStack) == 0 && !g.goexitPending
+		shouldCommit = len(g.exitStack) == 0
 	}
 	if shouldCommit && hasRetOut {
 		res.committedRetOut = true
@@ -624,6 +642,72 @@ func TestFormalGroup8_OpenCodedDeferAndLandingPadBalance(t *testing.T) {
 			{bit: 0, action: deferCallHelper, helper: helper},
 		}, outGoexit, "", 0, true, true, false); errM2 == nil {
 			t.Fatal("Global-G mutant unexpectedly allowed helper to commit *retOut under outer Goexit")
+		}
+	})
+
+	t.Run("HelperGoexitOrdering_PanicThenGoexitAndGoexitThenInnerPanic", func(t *testing.T) {
+		// Go 1.27.4 verified causal ordering between panic and runtime.Goexit()
+		// across helper unwinds (matching Go's unified g._panic LIFO stack):
+		//
+		// Row A: parent panic("outer") -> defer calls helper -> helper calls Goexit() ->
+		// parent's remaining defer calls recover(). Goexit supersedes "outer", so
+		// remaining defer MUST observe recover() == nil, parent exits via outGoexit,
+		// and parent MUST NOT commit *retOut.
+		helperGoexit := &helperSpec{
+			initialExit: outGoexit,
+		}
+		gA := &goroutineExitState{}
+		resA, err := runFrameDefer(gA, []deferSite{
+			{bit: 0, action: deferRecovers},
+			{bit: 1, action: deferCallHelper, helper: helperGoexit},
+		}, outUncaughtPanic, "outer", 10, true, true, true)
+		if err != nil {
+			t.Fatalf("Row A (outer panic -> helper Goexit -> recover) failed: %v", err)
+		}
+		if !slices.Equal(resA.recovered, []string{""}) || resA.finalOutcome != outGoexit || resA.committedRetOut {
+			t.Fatalf("Row A got (recovered=%v, outcome=%v, committed=%v), want ([\"\"], Goexit, false)",
+				resA.recovered, resA.finalOutcome, resA.committedRetOut)
+		}
+
+		// Row B: parent normal return -> defer calls helper -> helper calls Goexit() ->
+		// helper's defer panics("inner") -> parent's remaining defer calls recover().
+		// Parent MUST recover "inner" AND continue the pending Goexit (NOT outNormalReturn,
+		// and MUST NOT commit parent *retOut!).
+		helperGoexitThenInnerPanic := &helperSpec{
+			initialExit: outGoexit,
+			sites: []deferSite{
+				{bit: 0, action: deferPanics, panicVal: "inner"},
+			},
+		}
+		gB := &goroutineExitState{}
+		resB, err := runFrameDefer(gB, []deferSite{
+			{bit: 0, action: deferRecovers},
+			{bit: 1, action: deferCallHelper, helper: helperGoexitThenInnerPanic},
+		}, outNormalReturn, "", 42, true, true, true)
+		if err != nil {
+			t.Fatalf("Row B (outer normal -> helper Goexit + inner panic -> recover) failed: %v", err)
+		}
+		if !slices.Equal(resB.recovered, []string{"inner"}) || resB.finalOutcome != outGoexit || resB.committedRetOut {
+			t.Fatalf("Row B got (recovered=%v, outcome=%v, committed=%v), want ([inner], Goexit, false)",
+				resB.recovered, resB.finalOutcome, resB.committedRetOut)
+		}
+
+		// Row C: parent panic("outer") -> defer calls helper -> helper calls Goexit() ->
+		// helper's defer panics("inner") -> parent defer1 recovers("inner"), parent defer2
+		// calls recover() -> observes ["inner", ""] (outer panic stays superseded by Goexit),
+		// finalOutcome == outGoexit, committedRetOut == false.
+		gC := &goroutineExitState{}
+		resC, err := runFrameDefer(gC, []deferSite{
+			{bit: 0, action: deferRecovers},
+			{bit: 1, action: deferRecovers},
+			{bit: 2, action: deferCallHelper, helper: helperGoexitThenInnerPanic},
+		}, outUncaughtPanic, "outer", 10, true, true, true)
+		if err != nil {
+			t.Fatalf("Row C (outer panic -> helper Goexit + inner panic -> recover twice) failed: %v", err)
+		}
+		if !slices.Equal(resC.recovered, []string{"inner", ""}) || resC.finalOutcome != outGoexit || resC.committedRetOut {
+			t.Fatalf("Row C got (recovered=%v, outcome=%v, committed=%v), want ([inner \"\"], Goexit, false)",
+				resC.recovered, resC.finalOutcome, resC.committedRetOut)
 		}
 	})
 
