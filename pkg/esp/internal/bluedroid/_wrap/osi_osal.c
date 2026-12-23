@@ -3079,7 +3079,15 @@ int32_t llgo_osal_wifi_mac_sleep_retention_detach(void) { return 1; }
 
 /* ---- misc ---- */
 
-void llgo_osal_dport_start_wrap(void) {}
+/* lmacTxFrame reads the START wrap's RETURN as the TXOP mask seed
+ * (mask = ~(all-ones << ac-width) & ret): a void stub leaves a0
+ * garbage and the grant mask comes out nonsense, so nothing ever
+ * radiates. The ROM semantic returns the previous stall mask. The
+ * osi_funcs field is declared void(*)(void) so the value goes back
+ * through a0 with inline asm. */
+void llgo_osal_dport_start_wrap(void) {
+	__asm__ volatile ("li\ta0, -1");
+}
 void llgo_osal_dport_end_wrap(void) {}
 
 /* _wifi_disable_ac_ax: HE chips; S31 IDF glue returns false (do not
