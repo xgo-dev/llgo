@@ -91,8 +91,9 @@ static void lp_unspin(void) {
 #define LP_MIN_BLK    (LP_OVERHEAD + LP_ALIGN)
 #define LP_ALLOC_BIT  ((size_t)1u)
 /* Block-footer write helper: the footer sits at block+size-LP_FTR. */
+/* Footer offset uses the untagged size; the stored value carries the tag. */
 #define LP_BFTR_SET(b, sz) \
-    (*(size_t *)((uint8_t *)(b) + (sz) - LP_FTR) = (sz))
+    (*(size_t *)((uint8_t *)(b) + ((sz) & ~LP_ALLOC_BIT) - LP_FTR) = (sz))
 
 #define LP_BHDR(b)      (*(size_t *)(b))
 #define LP_BSIZE(b)     (LP_BHDR(b) & ~LP_ALLOC_BIT)
@@ -108,6 +109,7 @@ static uint8_t *lp_free_list;
  * boot with the list already poisoned, so the tail names the culprit
  * sequence without a live debugger. */
 struct lp_op {
+    void       *caller;
     void       *ptr;
     uint32_t    size;
     uint32_t    isFree;
@@ -116,8 +118,9 @@ struct lp_op {
 static struct lp_op s_lp_ops[LP_OPLOG];
 static uint32_t     s_lp_ops_n;
 
-static void lp_op_log(int isFree, void *ptr, size_t size) {
+static void lp_op_log(void *caller, int isFree, void *ptr, size_t size) {
     struct lp_op *e = &s_lp_ops[s_lp_ops_n % LP_OPLOG];
+    e->caller = caller;
     e->isFree = (uint32_t)isFree;
     e->ptr = ptr;
     e->size = (uint32_t)size;
@@ -150,12 +153,23 @@ static int lp_list_sane(void) {
     return 1;
 }
 
+static uint8_t *s_walk[8];
+static size_t   s_walk_sz[8];
+static int      s_walk_n;
+
 static void lp_op_dump(void) {
     uint32_t i;
+    int k;
+    printf("lp: last walk:");
+    for (k = 0; k < s_walk_n && k < 8; k++) {
+        printf(" %p/%lu", s_walk[k], (unsigned long)s_walk_sz[k]);
+    }
+    printf("\n");
     printf("lp: last %u ops:\n", (unsigned)(s_lp_ops_n > LP_OPLOG ? LP_OPLOG : s_lp_ops_n));
     for (i = 0; i < s_lp_ops_n && i < LP_OPLOG; i++) {
         struct lp_op *e = &s_lp_ops[(s_lp_ops_n - 1 - i) % LP_OPLOG];
-        printf("lp:  %s %p %lu\n", e->isFree ? "free" : "alloc", e->ptr, (unsigned long)e->size);
+        printf("lp:  %s %p %lu ra=%p\n", e->isFree ? "free" : "alloc", e->ptr,
+               (unsigned long)e->size, e->caller);
     }
 }
 
@@ -230,9 +244,15 @@ static void *lp_alloc(size_t req) {
         lp_unspin();
         return NULL;
     }
-    lp_op_log(0, NULL, need);
+    lp_op_log(__builtin_return_address(0), 0, NULL, need);
+    s_walk_n = 0;
     while ((blk = *pp) != NULL) {
         size_t bsz = LP_BSIZE(blk);
+        if (s_walk_n < 8) {
+            s_walk[s_walk_n] = blk;
+            s_walk_sz[s_walk_n] = bsz;
+            s_walk_n++;
+        }
         if (bsz >= need) {
             size_t rem = bsz - need;
             if (rem >= LP_MIN_BLK) {
@@ -240,11 +260,11 @@ static void *lp_alloc(size_t req) {
                 LP_BFTR_SET(blk, rem);
                 blk += rem;
                 LP_BHDR(blk) = need | LP_ALLOC_BIT;
-                LP_BFTR_SET(blk, need);
+                LP_BFTR_SET(blk, need | LP_ALLOC_BIT);
             } else {
                 *pp = LP_FREE_NEXT(blk);
                 LP_BHDR(blk) = bsz | LP_ALLOC_BIT;
-                LP_BFTR_SET(blk, bsz);
+                LP_BFTR_SET(blk, bsz | LP_ALLOC_BIT);
             }
             s_lp_ops[(s_lp_ops_n - 1) % LP_OPLOG].ptr = LP_PAYLOAD(blk);
             lp_unspin();
@@ -278,6 +298,7 @@ void *lp_calloc(size_t n, size_t size) {
 void lp_free(void *p) {
     uint8_t *blk, *next;
     size_t bsz;
+    void *caller = __builtin_return_address(0);
     if (!p) {
         return;
     }
@@ -313,7 +334,8 @@ void lp_free(void *p) {
         size_t ftr = (sz >= LP_FTR && sz <= lp_pool_cap && blk + sz <= lp_pool + lp_pool_cap)
                      ? *(size_t *)((uint8_t *)blk + sz - LP_FTR) : 0xdeadbeef;
         if (sz < LP_MIN_BLK || sz > lp_pool_cap ||
-            blk + sz > lp_pool + lp_pool_cap || ftr != sz) {
+            blk + sz > lp_pool + lp_pool_cap ||
+            (ftr != sz && ftr != (sz | LP_ALLOC_BIT))) {
             printf("lp: free %p bogus block hdr=0x%08x ftr=0x%08x bsize=%lu\n",
                    p, (unsigned)hdr, (unsigned)ftr, (unsigned long)sz);
             lp_op_dump();
@@ -327,7 +349,7 @@ void lp_free(void *p) {
         lp_unspin();
         return;
     }
-    lp_op_log(1, p, LP_BSIZE(blk));
+    lp_op_log(caller, 1, p, LP_BSIZE(blk));
     bsz = LP_BSIZE(blk);
     LP_BHDR(blk) = bsz;
     LP_BFTR_SET(blk, bsz);
@@ -352,9 +374,19 @@ void lp_free(void *p) {
             while (*pp && *pp != prev) {
                 pp = (uint8_t **)&LP_FREE_NEXT(*pp);
             }
-            if (*pp == prev) {
-                *pp = LP_FREE_NEXT(prev);
+            /* The footer claims the left neighbour is free; only merge when
+             * it really is a live list node and its header agrees with the
+             * footer. Anything else is memory corruption: keep the block
+             * separate rather than swallow a possibly-live neighbour. */
+            if (*pp != prev || LP_BSIZE(prev) != (prev_ftr & ~LP_ALLOC_BIT)) {
+                lp_op_dump();
+                printf("lp: free %p prev-merge refused hdr=%08lx ftr=%08lx\n",
+                       p, (unsigned long)LP_BHDR(prev),
+                       (unsigned long)prev_ftr);
+                lp_unspin();
+                return;
             }
+            *pp = LP_FREE_NEXT(prev);
             blk = prev;
             bsz += prev_ftr & ~LP_ALLOC_BIT;
             LP_BHDR(blk) = bsz;
