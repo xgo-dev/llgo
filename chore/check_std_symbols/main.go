@@ -128,7 +128,7 @@ func main() {
 		}
 	}
 	if modfile != "" {
-		modfile, err = filepath.Abs(modfile)
+		modfile, err = resolveModfilePath(root, modfile)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "failed to resolve modfile: %v\n", err)
 			os.Exit(2)
@@ -192,6 +192,16 @@ func main() {
 	if failures > 0 {
 		os.Exit(1)
 	}
+}
+
+func resolveModfilePath(root, modfile string) (string, error) {
+	if modfile == "" {
+		return "", nil
+	}
+	if !filepath.IsAbs(modfile) && root != "" {
+		return filepath.Abs(filepath.Join(root, modfile))
+	}
+	return filepath.Abs(modfile)
 }
 
 func symbolKey(sym symbol) string {

@@ -31,8 +31,18 @@ func ResolveNative(opts NativeOptions) (*NativeToolchain, error) {
 	}
 
 	clang := findNativeTool(binDir, "clang")
+	if clang == "" {
+		return nil, fmt.Errorf("toolchain: clang not found near %s or on PATH", binDir)
+	}
 	clangXX := findNativeTool(binDir, "clang++")
 	linker := findLinker(binDir, opts.Target)
+	if linker == "" {
+		targetDesc := runtime.GOOS + "/" + runtime.GOARCH
+		if opts.Target != nil && opts.Target.Name != "" {
+			targetDesc = opts.Target.Name
+		}
+		return nil, fmt.Errorf("toolchain: linker not found for target %s near %s or on PATH", targetDesc, binDir)
+	}
 	sdkPath := findSDKPath(opts.Target)
 	espClang := findEspClang(opts.Target)
 
@@ -184,7 +194,12 @@ func findEspClang(spec *target.Spec) string {
 	return ""
 }
 
+var probeWellKnownPaths = true
+
 func wellKnownLLVMToolPaths(name string) []string {
+	if !probeWellKnownPaths {
+		return nil
+	}
 	exe := withExe(name)
 	var out []string
 	for _, ver := range []string{"22", "21", "20", "19"} {

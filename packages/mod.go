@@ -315,10 +315,17 @@ func (ws *workspace) maybeLoadVendor() error {
 			continue
 		}
 		if !strings.HasPrefix(line, "#") && curMod != "" {
+			if err := validateImportPath(line); err != nil {
+				return fmt.Errorf("packages: invalid vendor/modules.txt package path %q: %w", line, err)
+			}
+			pkgDir := filepath.Join(vendorRoot, filepath.FromSlash(line))
+			if !isSubpath(vendorRoot, pkgDir) {
+				return fmt.Errorf("packages: vendor/modules.txt path %q escapes vendor directory", line)
+			}
 			ws.vendorPkgs[line] = &vendorPkgEntry{
 				modPath:   curMod,
 				goVersion: curGoVer,
-				dir:       filepath.Join(vendorRoot, filepath.FromSlash(line)),
+				dir:       pkgDir,
 			}
 		}
 	}
@@ -326,41 +333,61 @@ func (ws *workspace) maybeLoadVendor() error {
 }
 
 func (ws *workspace) loadTransitiveMVS() {
-	if ws.modCache == "" || len(ws.requires) == 0 {
+	if len(ws.requires) == 0 && len(ws.replaces) == 0 && len(ws.verReplace) == 0 {
 		return
 	}
 	type item struct {
-		path string
-		ver  string
+		key string
+		dir string
 	}
-	queue := make([]item, 0, len(ws.requires))
-	for mp, ver := range ws.requires {
+	var queue []item
+	enqueueMod := func(mp, ver string) {
 		if rep, ok := ws.lookupReplace(mp, ver); ok {
 			if rep.localDir != "" {
-				continue
+				queue = append(queue, item{key: "dir:" + filepath.Clean(rep.localDir), dir: filepath.Clean(rep.localDir)})
+				return
 			}
 			mp, ver = rep.modPath, rep.version
 		}
-		queue = append(queue, item{path: mp, ver: ver})
+		if dir, ok := ws.modCacheDir(mp, ver); ok {
+			queue = append(queue, item{key: mp + "@" + ver, dir: dir})
+		}
 	}
+
+	for mp, ver := range ws.requires {
+		enqueueMod(mp, ver)
+	}
+	// Also inspect replaced modules whose replace target may introduce transitive
+	// requirements not declared directly in the main go.mod.
+	for _, rep := range ws.replaces {
+		if rep.localDir != "" {
+			queue = append(queue, item{key: "dir:" + filepath.Clean(rep.localDir), dir: filepath.Clean(rep.localDir)})
+		} else if dir, ok := ws.modCacheDir(rep.modPath, rep.version); ok {
+			queue = append(queue, item{key: rep.modPath + "@" + rep.version, dir: dir})
+		}
+	}
+	for _, rep := range ws.verReplace {
+		if rep.localDir != "" {
+			queue = append(queue, item{key: "dir:" + filepath.Clean(rep.localDir), dir: filepath.Clean(rep.localDir)})
+		} else if dir, ok := ws.modCacheDir(rep.modPath, rep.version); ok {
+			queue = append(queue, item{key: rep.modPath + "@" + rep.version, dir: dir})
+		}
+	}
+
 	visited := make(map[string]bool, len(queue)*2)
 	for len(queue) > 0 {
 		cur := queue[0]
 		queue = queue[1:]
-		key := cur.path + "@" + cur.ver
-		if visited[key] || cur.path == "" || cur.ver == "" {
+		if visited[cur.key] || cur.dir == "" {
 			continue
 		}
-		visited[key] = true
-		modDir, ok := ws.modCacheDir(cur.path, cur.ver)
-		if !ok {
-			continue
-		}
-		raw, err := os.ReadFile(filepath.Join(modDir, "go.mod"))
+		visited[cur.key] = true
+		goModPath := filepath.Join(cur.dir, "go.mod")
+		raw, err := os.ReadFile(goModPath)
 		if err != nil {
 			continue
 		}
-		mf, err := modfile.Parse(filepath.Join(modDir, "go.mod"), raw, nil)
+		mf, err := modfile.Parse(goModPath, raw, nil)
 		if err != nil {
 			continue
 		}
@@ -369,14 +396,22 @@ func (ws *workspace) loadTransitiveMVS() {
 			if ws.excludes[mp+"@"+ver] {
 				continue
 			}
-			if _, ok := ws.lookupReplace(mp, ver); ok {
+			curVer, exists := ws.requires[mp]
+			if rep, hasRep := ws.lookupReplace(mp, ver); hasRep {
+				if !exists || semver.Compare(ver, curVer) > 0 {
+					ws.requires[mp] = ver
+				}
+				if rep.localDir != "" {
+					queue = append(queue, item{key: "dir:" + filepath.Clean(rep.localDir), dir: filepath.Clean(rep.localDir)})
+				} else if dir, ok := ws.modCacheDir(rep.modPath, rep.version); ok {
+					queue = append(queue, item{key: rep.modPath + "@" + rep.version, dir: dir})
+				}
 				continue
 			}
-			curVer, exists := ws.requires[mp]
 			if !exists || semver.Compare(ver, curVer) > 0 {
-				if _, ok := ws.modCacheDir(mp, ver); ok {
+				if dir, ok := ws.modCacheDir(mp, ver); ok {
 					ws.requires[mp] = ver
-					queue = append(queue, item{path: mp, ver: ver})
+					queue = append(queue, item{key: mp + "@" + ver, dir: dir})
 				}
 			}
 		}
@@ -420,9 +455,31 @@ type resolvedPkg struct {
 	isStd     bool
 }
 
+// validateImportPath verifies that importPath is a syntactically valid Go
+// import path containing no path-traversal (`..`, `.`), backslashes, empty
+// segments, or characters rejected by golang.org/x/mod/module.CheckImportPath.
+func validateImportPath(importPath string) error {
+	if importPath == "" || strings.ContainsRune(importPath, '\\') || strings.HasPrefix(importPath, "/") || strings.HasSuffix(importPath, "/") {
+		return fmt.Errorf("packages: invalid import path %q", importPath)
+	}
+	for _, seg := range strings.Split(importPath, "/") {
+		if seg == "" || seg == "." || seg == ".." {
+			return fmt.Errorf("packages: invalid import path %q", importPath)
+		}
+	}
+	if err := module.CheckImportPath(importPath); err != nil {
+		return fmt.Errorf("packages: invalid import path %q: %w", importPath, err)
+	}
+	return nil
+}
+
 // resolveImport maps an import path (imported from fromPkgPath, fromIsStd) to
 // its physical directory and module Go version without invoking `go`.
 func (ws *workspace) resolveImport(importPath, fromPkgPath string, fromIsStd bool) (*resolvedPkg, error) {
+	if err := validateImportPath(importPath); err != nil {
+		return nil, err
+	}
+
 	// Enforce Go's internal/ package visibility rules when an importer is known.
 	if fromPkgPath != "" {
 		if err := checkInternalVisibility(importPath, fromPkgPath, fromIsStd); err != nil {

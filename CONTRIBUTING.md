@@ -343,6 +343,7 @@ Build the tools from the configured repository root:
 ```sh
 go install -v ./cmd/...
 go install -v ./chore/...
+go install -C ./chore/check_std_symbols .
 ```
 
 ## Key modules

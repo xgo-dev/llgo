@@ -1,6 +1,7 @@
-// Package packages provides a zero-`go`-subprocess pure-Go workspace, module,
-// vendor, overlay, and native-file loader exposing both streaming DAG loading
-// (Config.LoadGraph for internal/dag) and full analysis loading (Config.Load).
+// Package packages provides a pure-Go workspace, module, vendor, overlay, and
+// native-file loader exposing both streaming DAG loading (Config.LoadGraph for
+// internal/dag) and analysis loading (Config.Load) with zero LLVM probing and
+// zero `go` subprocesses when Config.GoToolchain (or GOROOT) is supplied.
 package packages
 
 import (

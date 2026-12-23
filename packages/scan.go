@@ -18,6 +18,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/xgo-dev/llgo/directive"
 	"github.com/xgo-dev/llgo/target"
@@ -394,7 +395,7 @@ func (bc *buildContext) scanDir(dir string, includeTests bool) (*scannedDir, err
 					fwkSet[fwk] = true
 				}
 				for _, pat := range embedPats {
-					matched, merr := expandEmbedPattern(dir, pat)
+					matched, merr := bc.expandEmbedPattern(dir, pat)
 					if merr != nil {
 						return nil, fmt.Errorf("packages: %s: %w", full, merr)
 					}
@@ -710,8 +711,9 @@ func parseEmbedLine(s string) ([]string, error) {
 }
 
 // expandEmbedPattern expands one //go:embed pattern relative to pkgDir following
-// Go embed rules (supporting `all:` prefix, globs, directories, and rejecting `..`).
-func expandEmbedPattern(pkgDir, pat string) ([]string, error) {
+// Go embed rules (supporting `all:` prefix, globs, directories, Config.Overlay
+// virtual additions/deletions, and rejecting `..`).
+func (bc *buildContext) expandEmbedPattern(pkgDir, pat string) ([]string, error) {
 	all := false
 	if strings.HasPrefix(pat, "all:") {
 		all = true
@@ -728,7 +730,7 @@ func expandEmbedPattern(pkgDir, pat string) ([]string, error) {
 		return nil, fmt.Errorf("invalid //go:embed glob %q: %w", pat, err)
 	}
 
-	rootFS := os.DirFS(pkgDir)
+	rootFS := bc.embedFS(pkgDir)
 	matches, err := fs.Glob(rootFS, cleaned)
 	if err != nil {
 		return nil, fmt.Errorf("expand //go:embed %q: %w", pat, err)
@@ -775,8 +777,231 @@ func expandEmbedPattern(pkgDir, pat string) ([]string, error) {
 			return nil, err
 		}
 	}
+	if len(files) == 0 {
+		return nil, fmt.Errorf("pattern %s: no matching files found", pat)
+	}
 	slices.Sort(files)
 	return slices.Compact(files), nil
+}
+
+func (bc *buildContext) embedFS(pkgDir string) fs.FS {
+	disk := os.DirFS(pkgDir)
+	if bc == nil || len(bc.overlay) == 0 {
+		return disk
+	}
+	return &overlayDirFS{
+		root:    filepath.Clean(pkgDir),
+		disk:    disk,
+		overlay: bc.overlay,
+	}
+}
+
+type overlayDirFS struct {
+	root    string
+	disk    fs.FS
+	overlay map[string][]byte
+}
+
+func (o *overlayDirFS) absPath(name string) (string, error) {
+	if !fs.ValidPath(name) {
+		return "", &fs.PathError{Op: "open", Path: name, Err: fs.ErrInvalid}
+	}
+	if name == "." {
+		return o.root, nil
+	}
+	return filepath.Join(o.root, filepath.FromSlash(name)), nil
+}
+
+func (o *overlayDirFS) hasVirtualDir(absDir string) bool {
+	for k, data := range o.overlay {
+		if data != nil && isSubpath(absDir, k) {
+			return true
+		}
+	}
+	return false
+}
+
+func (o *overlayDirFS) Stat(name string) (fs.FileInfo, error) {
+	abs, err := o.absPath(name)
+	if err != nil {
+		return nil, err
+	}
+	if data, ok := o.overlay[abs]; ok {
+		if data == nil {
+			return nil, &fs.PathError{Op: "stat", Path: name, Err: fs.ErrNotExist}
+		}
+		return overlayFileInfo{name: path.Base(name), size: int64(len(data))}, nil
+	}
+	if o.hasVirtualDir(abs) {
+		return overlayFileInfo{name: path.Base(name), dir: true}, nil
+	}
+	return fs.Stat(o.disk, name)
+}
+
+func (o *overlayDirFS) ReadDir(name string) ([]fs.DirEntry, error) {
+	abs, err := o.absPath(name)
+	if err != nil {
+		return nil, err
+	}
+	if data, ok := o.overlay[abs]; ok {
+		if data == nil {
+			return nil, &fs.PathError{Op: "readdir", Path: name, Err: fs.ErrNotExist}
+		}
+		return nil, &fs.PathError{Op: "readdir", Path: name, Err: fs.ErrInvalid}
+	}
+
+	entries := make(map[string]fs.DirEntry)
+	diskEntries, derr := fs.ReadDir(o.disk, name)
+	if derr != nil && !o.hasVirtualDir(abs) {
+		return nil, derr
+	}
+	for _, e := range diskEntries {
+		childAbs := filepath.Join(abs, e.Name())
+		if data, ok := o.overlay[childAbs]; ok && data == nil {
+			continue
+		}
+		entries[e.Name()] = e
+	}
+	for k, data := range o.overlay {
+		if data == nil || !isSubpath(abs, k) {
+			continue
+		}
+		if filepath.Dir(k) == abs {
+			base := filepath.Base(k)
+			entries[base] = fs.FileInfoToDirEntry(overlayFileInfo{name: base, size: int64(len(data))})
+			continue
+		}
+		rel, rerr := filepath.Rel(abs, k)
+		if rerr != nil || rel == "." {
+			continue
+		}
+		seg := strings.Split(filepath.ToSlash(rel), "/")[0]
+		if seg != "" && seg != "." && seg != ".." {
+			if _, exists := entries[seg]; !exists {
+				entries[seg] = fs.FileInfoToDirEntry(overlayFileInfo{name: seg, dir: true})
+			}
+		}
+	}
+	out := make([]fs.DirEntry, 0, len(entries))
+	for _, e := range entries {
+		out = append(out, e)
+	}
+	slices.SortFunc(out, func(a, b fs.DirEntry) int {
+		return strings.Compare(a.Name(), b.Name())
+	})
+	return out, nil
+}
+
+func (o *overlayDirFS) Open(name string) (fs.File, error) {
+	abs, err := o.absPath(name)
+	if err != nil {
+		return nil, err
+	}
+	if data, ok := o.overlay[abs]; ok {
+		if data == nil {
+			return nil, &fs.PathError{Op: "open", Path: name, Err: fs.ErrNotExist}
+		}
+		return &overlayMemFile{
+			r:    bytes.NewReader(data),
+			info: overlayFileInfo{name: path.Base(name), size: int64(len(data))},
+		}, nil
+	}
+	if info, serr := o.Stat(name); serr == nil && info.IsDir() {
+		return &overlayMemDir{ofs: o, name: name, info: info}, nil
+	}
+	return o.disk.Open(name)
+}
+
+type overlayFileInfo struct {
+	name string
+	size int64
+	dir  bool
+}
+
+func (fi overlayFileInfo) Name() string { return fi.name }
+func (fi overlayFileInfo) Size() int64  { return fi.size }
+func (fi overlayFileInfo) Mode() fs.FileMode {
+	if fi.dir {
+		return fs.ModeDir | 0o755
+	}
+	return 0o644
+}
+func (fi overlayFileInfo) ModTime() time.Time { return time.Time{} }
+func (fi overlayFileInfo) IsDir() bool        { return fi.dir }
+func (fi overlayFileInfo) Sys() any           { return nil }
+
+type overlayMemFile struct {
+	r    *bytes.Reader
+	info overlayFileInfo
+}
+
+func (f *overlayMemFile) Stat() (fs.FileInfo, error) { return f.info, nil }
+func (f *overlayMemFile) Read(p []byte) (int, error) { return f.r.Read(p) }
+func (f *overlayMemFile) Close() error               { return nil }
+
+type overlayMemDir struct {
+	ofs     *overlayDirFS
+	name    string
+	info    fs.FileInfo
+	entries []fs.DirEntry
+	offset  int
+	loaded  bool
+}
+
+func (d *overlayMemDir) Stat() (fs.FileInfo, error) { return d.info, nil }
+func (d *overlayMemDir) Read([]byte) (int, error) {
+	return 0, &fs.PathError{Op: "read", Path: d.name, Err: fs.ErrInvalid}
+}
+func (d *overlayMemDir) Close() error { return nil }
+func (d *overlayMemDir) ReadDir(n int) ([]fs.DirEntry, error) {
+	if !d.loaded {
+		var err error
+		d.entries, err = d.ofs.ReadDir(d.name)
+		if err != nil {
+			return nil, err
+		}
+		d.loaded = true
+	}
+	if n <= 0 {
+		out := d.entries[d.offset:]
+		d.offset = len(d.entries)
+		return out, nil
+	}
+	if d.offset >= len(d.entries) {
+		return nil, io.EOF
+	}
+	end := min(d.offset+n, len(d.entries))
+	out := d.entries[d.offset:end]
+	d.offset = end
+	return out, nil
+}
+
+// nodeSourceOverlay extracts cloned overlay contents for any file paths in a
+// GraphNode that are backed by Config.Overlay so downstream consumers can read
+// virtual/overridden files directly from GraphNode.SourceOverlay.
+func (bc *buildContext) nodeSourceOverlay(pkgDir string, fileSlices [][]string, embedRel []string) map[string][]byte {
+	if bc == nil || len(bc.overlay) == 0 {
+		return nil
+	}
+	var out map[string][]byte
+	add := func(p string) {
+		clean := filepath.Clean(p)
+		if data, ok := bc.overlay[clean]; ok && data != nil {
+			if out == nil {
+				out = make(map[string][]byte)
+			}
+			out[p] = slices.Clone(data)
+		}
+	}
+	for _, files := range fileSlices {
+		for _, f := range files {
+			add(f)
+		}
+	}
+	for _, rel := range embedRel {
+		add(filepath.Join(pkgDir, filepath.FromSlash(rel)))
+	}
+	return out
 }
 
 func classifyPackageScope(pkgPath string, isStd, hasOverlay bool) directive.PackageScope {

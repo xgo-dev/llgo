@@ -42,8 +42,12 @@ func ResolveWithTargetsDir(goos, goarch, namedTarget, targetsDir string) (*Spec,
 	return spec, nil
 }
 
+func hasPathSeparator(p string) bool {
+	return filepath.IsAbs(p) || strings.ContainsAny(p, `/\`)
+}
+
 func resolveNamed(name, targetsDir string) (*Spec, error) {
-	isFile := strings.HasSuffix(name, ".json") || strings.ContainsRune(name, filepath.Separator)
+	isFile := strings.HasSuffix(name, ".json") || hasPathSeparator(name)
 	var baseDir string
 	if targetsDir != "" {
 		baseDir = targetsDir
@@ -59,10 +63,11 @@ func resolveNamed(name, targetsDir string) (*Spec, error) {
 
 	spec := &Spec{Name: strings.TrimSuffix(filepath.Base(name), ".json")}
 	visiting := make(map[string]bool)
+	applied := make(map[string]bool)
 	var load func(ref string) error
 	load = func(ref string) error {
 		path := ref
-		if !strings.HasSuffix(path, ".json") && !strings.ContainsRune(path, filepath.Separator) {
+		if !strings.HasSuffix(path, ".json") && !hasPathSeparator(path) {
 			path = filepath.Join(baseDir, ref+".json")
 		} else if !filepath.IsAbs(path) {
 			if _, err := os.Stat(path); err != nil {
@@ -78,6 +83,9 @@ func resolveNamed(name, targetsDir string) (*Spec, error) {
 		}
 		if visiting[absPath] {
 			return fmt.Errorf("target: cyclic target inheritance at %s", absPath)
+		}
+		if applied[absPath] {
+			return nil
 		}
 		visiting[absPath] = true
 		defer delete(visiting, absPath)
@@ -96,6 +104,7 @@ func resolveNamed(name, targetsDir string) (*Spec, error) {
 			}
 		}
 		j.ApplyTo(spec)
+		applied[absPath] = true
 		return nil
 	}
 	if err := load(name); err != nil {

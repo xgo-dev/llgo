@@ -608,6 +608,152 @@ func TestLoadGraphLargePrefixSplitImports(t *testing.T) {
 	}
 }
 
+func TestLoadGraphOverlayEmbedAndSourceOverlay(t *testing.T) {
+	goTC := hostGoToolchain(t)
+	t.Setenv("GOWORK", "off")
+	dir := t.TempDir()
+	writeFiles(t, dir, map[string]string{
+		"go.mod":          "module example.com/ovembed\n\ngo 1.24\n",
+		"assets/disk.txt": "disk",
+		"assets/drop.txt": "drop",
+	})
+
+	virtMain := filepath.Join(dir, "main.go")
+	virtAsset := filepath.Join(dir, "assets", "virtual.txt")
+	virtSub := filepath.Join(dir, "vdir", "only.txt")
+	dropAsset := filepath.Join(dir, "assets", "drop.txt")
+
+	mainSrc := []byte(`package main
+import "embed"
+//go:embed assets/*.txt vdir
+var fs embed.FS
+func main() { _ = fs }
+`)
+	g, err := (&packages.Config{
+		Dir:         dir,
+		GoToolchain: goTC,
+		Overlay: map[string][]byte{
+			virtMain:  mainSrc,
+			virtAsset: []byte("from-overlay"),
+			virtSub:   []byte("virtual-dir-file"),
+			dropAsset: nil, // deleted via overlay!
+		},
+	}).LoadGraph(".")
+	if err != nil {
+		t.Fatalf("LoadGraph with overlay embed failed: %v", err)
+	}
+	n := g.Node("example.com/ovembed")
+	if n == nil {
+		t.Fatal("missing root node")
+	}
+	wantEmbeds := []string{"assets/disk.txt", "assets/virtual.txt", "vdir/only.txt"}
+	if !slices.Equal(n.EmbedFiles, wantEmbeds) {
+		t.Fatalf("EmbedFiles = %v, want %v (overlay-deleted drop.txt must be absent)", n.EmbedFiles, wantEmbeds)
+	}
+	if got := n.SourceOverlay[virtMain]; string(got) != string(mainSrc) {
+		t.Fatalf("GraphNode.SourceOverlay missing virtual main.go: %v", n.SourceOverlay)
+	}
+	if got := n.SourceOverlay[virtAsset]; string(got) != "from-overlay" {
+		t.Fatalf("GraphNode.SourceOverlay missing virtual embed asset: %q", string(got))
+	}
+
+	// Deleting the only matched embed file via overlay must return a no-matching-files error.
+	_, err = (&packages.Config{
+		Dir:         dir,
+		GoToolchain: goTC,
+		Overlay: map[string][]byte{
+			virtMain:  []byte("package main\nimport _ \"embed\"\n//go:embed assets/drop.txt\nvar s string\n"),
+			dropAsset: nil,
+		},
+	}).LoadGraph(".")
+	if err == nil || !strings.Contains(err.Error(), "no matching files") {
+		t.Fatalf("expected no matching files error for overlay-deleted embed, got: %v", err)
+	}
+}
+
+func TestLoadGraphRejectsPathTraversalImportsAndBadVendor(t *testing.T) {
+	goTC := hostGoToolchain(t)
+	t.Setenv("GOWORK", "off")
+
+	// 1. Path traversal in import statement must be rejected before disk join.
+	dir := t.TempDir()
+	writeFiles(t, dir, map[string]string{
+		"go.mod":  "module example.com/safe\n\ngo 1.24\n",
+		"main.go": "package main\nimport _ \"example.com/safe/../../etc\"\nfunc main() {}\n",
+	})
+	if _, err := (&packages.Config{Dir: dir, GoToolchain: goTC}).LoadGraph("."); err == nil || !strings.Contains(err.Error(), "invalid import path") {
+		t.Fatalf("expected invalid import path error for traversal import, got: %v", err)
+	}
+
+	// 2. Path traversal inside vendor/modules.txt must be rejected.
+	vdir := t.TempDir()
+	writeFiles(t, vdir, map[string]string{
+		"go.mod":             "module example.com/vbad\n\ngo 1.24\n",
+		"main.go":            "package main\nfunc main() {}\n",
+		"vendor/modules.txt": "# example.com/dep v1.0.0\n## explicit; go 1.24\n../escape\n",
+	})
+	if _, err := (&packages.Config{Dir: vdir, GoToolchain: goTC, ModMode: "vendor"}).LoadGraph("."); err == nil || !strings.Contains(err.Error(), "invalid vendor/modules.txt") {
+		t.Fatalf("expected vendor/modules.txt validation error, got: %v", err)
+	}
+}
+
+func TestLoadGraphMVSFollowsLocalReplaceRequirements(t *testing.T) {
+	goTC := hostGoToolchain(t)
+	t.Setenv("GOWORK", "off")
+	base := t.TempDir()
+	modCache := filepath.Join(base, "gomodcache")
+	t.Setenv("GOMODCACHE", modCache)
+
+	// Shared module has v1.0.0 and v1.2.0 in GOMODCACHE.
+	// Main module requires shared v1.0.0 AND locally replaces rep -> ../rep.
+	// Local replacement ../rep requires shared v1.2.0 (which has extra file/pkg v12).
+	writeFiles(t, modCache, map[string]string{
+		"example.com/shared@v1.0.0/go.mod":     "module example.com/shared\n\ngo 1.24\n",
+		"example.com/shared@v1.0.0/s.go":       "package shared\nconst Ver = 10\n",
+		"example.com/shared@v1.2.0/go.mod":     "module example.com/shared\n\ngo 1.24\n",
+		"example.com/shared@v1.2.0/s.go":       "package shared\nconst Ver = 12\n",
+		"example.com/shared@v1.2.0/v12/v12.go": "package v12\nconst OK = true\n",
+	})
+	writeFiles(t, base, map[string]string{
+		"rep/go.mod":  "module example.com/rep\n\ngo 1.24\n\nrequire example.com/shared v1.2.0\n",
+		"rep/rep.go":  "package rep\nimport _ \"example.com/shared/v12\"\nconst R = 1\n",
+		"app/go.mod":  "module example.com/app\n\ngo 1.24\n\nrequire (\n\texample.com/rep v0.0.0\n\texample.com/shared v1.0.0\n)\n\nreplace example.com/rep => ../rep\n",
+		"app/main.go": "package main\nimport (\n\t_ \"example.com/rep\"\n\t_ \"example.com/shared\"\n)\nfunc main() {}\n",
+	})
+
+	g, err := (&packages.Config{
+		Dir:         filepath.Join(base, "app"),
+		GoToolchain: goTC,
+	}).LoadGraph(".")
+	if err != nil {
+		t.Fatalf("LoadGraph with local-replace MVS upgrade failed: %v", err)
+	}
+	sharedNode := g.Node("example.com/shared")
+	if sharedNode == nil || !strings.Contains(sharedNode.Dir, "v1.2.0") {
+		t.Fatalf("expected MVS to select shared v1.2.0 via local replace, got: %+v", sharedNode)
+	}
+	if g.Node("example.com/shared/v12") == nil {
+		t.Fatal("expected example.com/shared/v12 from upgraded v1.2.0")
+	}
+}
+
+func TestLoadRejectsNeedEmbed(t *testing.T) {
+	goTC := hostGoToolchain(t)
+	t.Setenv("GOWORK", "off")
+	dir := t.TempDir()
+	writeFiles(t, dir, map[string]string{
+		"go.mod":  "module example.com/needembed\n\ngo 1.24\n",
+		"main.go": "package main\nfunc main() {}\n",
+	})
+	if _, err := (&packages.Config{
+		Dir:         dir,
+		GoToolchain: goTC,
+		Mode:        packages.NeedName | packages.NeedEmbed,
+	}).Load("."); err == nil || !strings.Contains(err.Error(), "NeedEmbed") {
+		t.Fatalf("expected Load to reject unsupported NeedEmbed, got: %v", err)
+	}
+}
+
 func BenchmarkLoadGraphNetHTTP(b *testing.B) {
 	if runtime.GOOS == "wasip1" || runtime.GOOS == "js" {
 		b.Skip("requires native filesystem")

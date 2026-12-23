@@ -104,3 +104,55 @@ func TestResolveRejectsCyclicInheritance(t *testing.T) {
 		t.Fatalf("expected cyclic inheritance error, got %v", err)
 	}
 }
+
+func TestResolveDiamondInheritanceDeduplicatesParentAndSlashPaths(t *testing.T) {
+	dir := t.TempDir()
+	// Diamond: leaf -> [left, right], both -> base.
+	// Base slices (build-tags, cflags, ldflags, serial-port) must appear ONCE.
+	files := map[string]string{
+		"base.json":  `{"llvm-target": "riscv32-unknown-elf", "build-tags": ["base"], "cflags": ["-DBASE"], "ldflags": ["-Lbase"], "serial-port": ["1111:2222"]}`,
+		"left.json":  `{"inherits": ["base"], "build-tags": ["left"], "cflags": ["-DLEFT"]}`,
+		"right.json": `{"inherits": ["base"], "build-tags": ["right"], "ldflags": ["-Lright"]}`,
+		"leaf.json":  `{"inherits": ["left", "right"], "build-tags": ["leaf"], "serial-port": ["3333:4444"]}`,
+	}
+	for name, body := range files {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	spec, err := target.ResolveWithTargetsDir("", "", "leaf", dir)
+	if err != nil {
+		t.Fatalf("Resolve diamond failed: %v", err)
+	}
+	count := func(s []string, want string) int {
+		n := 0
+		for _, v := range s {
+			if v == want {
+				n++
+			}
+		}
+		return n
+	}
+	if count(spec.BuildTags, "base") != 1 || count(spec.CFlags, "-DBASE") != 1 ||
+		count(spec.LDFlags, "-Lbase") != 1 || count(spec.SerialPort, "1111:2222") != 1 {
+		t.Fatalf("diamond ancestor applied more than once: tags=%v cflags=%v ldflags=%v serial=%v",
+			spec.BuildTags, spec.CFlags, spec.LDFlags, spec.SerialPort)
+	}
+
+	// Slash-separated relative path without ".json" suffix should resolve via path detection.
+	subDir := filepath.Join(dir, "sub")
+	if err := os.MkdirAll(subDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(subDir, "custom.json"), []byte(`{"inherits": ["base"]}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	spec2, err := target.ResolveWithTargetsDir("", "", "sub/custom.json", dir)
+	if err != nil {
+		t.Fatalf("Resolve slash-separated path failed: %v", err)
+	}
+	if !slices.Contains(spec2.BuildTags, "base") {
+		t.Fatalf("slash-separated path lost inherited base tags: %v", spec2.BuildTags)
+	}
+}

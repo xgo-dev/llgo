@@ -103,13 +103,16 @@ func (c *Config) LoadGraph(patterns ...string) (*Graph, error) {
 }
 
 // Load resolves and populates packages according to c.Mode for external tooling
-// (IDEs, LSPs, xgo, llcppg) with zero `go` subprocesses and zero LLVM probing.
+// (IDEs, LSPs, xgo, llcppg) with zero LLVM probing and zero `go` subprocesses
+// whenever Config.GoToolchain (or GOROOT) is supplied (when Config.GoToolchain
+// is nil and GOROOT is unset, toolchain.ResolveGo may fall back to `go env GOROOT`
+// once).
 func (c *Config) Load(patterns ...string) ([]*Package, error) {
 	if c == nil {
 		c = &Config{}
 	}
-	if c.Mode&(NeedDirectives|NeedTypes) != 0 {
-		return nil, fmt.Errorf("packages: LoadMode NeedDirectives/NeedTypes requires Stage 1 directive/types checking (planned in PR-02)")
+	if c.Mode&(NeedDirectives|NeedTypes|NeedEmbed) != 0 {
+		return nil, fmt.Errorf("packages: LoadMode NeedDirectives/NeedTypes/NeedEmbed requires Stage 1 directive/types/embed assembly")
 	}
 
 	g, err := c.LoadGraph(patterns...)
@@ -348,6 +351,7 @@ func (l *graphLoader) loadRootPkg(rp *resolvedPkg) ([]*GraphNode, error) {
 		if err != nil {
 			return nil, err
 		}
+		testEmbeds := mergeSorted(sd.embedFiles, sd.testEmbedFiles)
 		tn := &GraphNode{
 			ID:              testID,
 			PkgPath:         rp.pkgPath,
@@ -355,10 +359,11 @@ func (l *graphLoader) loadRootPkg(rp *resolvedPkg) ([]*GraphNode, error) {
 			Dir:             rp.dir,
 			GoVersion:       rp.goVersion,
 			GoFiles:         allGo,
+			SourceOverlay:   l.bc.nodeSourceOverlay(rp.dir, [][]string{allGo, sd.asmFiles, sd.nativeFiles, sd.headerFiles}, testEmbeds),
 			AsmFiles:        slices.Clone(sd.asmFiles),
 			NativeFiles:     slices.Clone(sd.nativeFiles),
 			HeaderFiles:     slices.Clone(sd.headerFiles),
-			EmbedFiles:      mergeSorted(sd.embedFiles, sd.testEmbedFiles),
+			EmbedFiles:      testEmbeds,
 			AsmGlobalDefs:   slices.Clone(sd.asmGlobalDefs),
 			DarwinFramework: slices.Clone(sd.darwinFwks),
 			Imports:         depIDs,
@@ -381,19 +386,22 @@ func (l *graphLoader) loadRootPkg(rp *resolvedPkg) ([]*GraphNode, error) {
 		if err != nil {
 			return nil, err
 		}
+		xGo := slices.Clone(sd.xTestGoFiles)
+		xEmbeds := slices.Clone(sd.xTestEmbedFiles)
 		xn := &GraphNode{
-			ID:         xID,
-			PkgPath:    xPkgPath,
-			Name:       sd.xTestName,
-			Dir:        rp.dir,
-			GoVersion:  rp.goVersion,
-			GoFiles:    slices.Clone(sd.xTestGoFiles),
-			EmbedFiles: slices.Clone(sd.xTestEmbedFiles),
-			Imports:    depIDs,
-			scope:      classifyPackageScope(xPkgPath, rp.isStd, l.bc.hasOverlayInDir(rp.dir)),
-			hasImportC: sd.xHasImportC,
-			isTestPkg:  true,
-			isStd:      rp.isStd,
+			ID:            xID,
+			PkgPath:       xPkgPath,
+			Name:          sd.xTestName,
+			Dir:           rp.dir,
+			GoVersion:     rp.goVersion,
+			GoFiles:       xGo,
+			SourceOverlay: l.bc.nodeSourceOverlay(rp.dir, [][]string{xGo}, xEmbeds),
+			EmbedFiles:    xEmbeds,
+			Imports:       depIDs,
+			scope:         classifyPackageScope(xPkgPath, rp.isStd, l.bc.hasOverlayInDir(rp.dir)),
+			hasImportC:    sd.xHasImportC,
+			isTestPkg:     true,
+			isStd:         rp.isStd,
 		}
 		l.nodes[xn.ID] = xn
 		roots = append(roots, xn)
@@ -418,17 +426,20 @@ func (l *graphLoader) registerBaseNode(rp *resolvedPkg, sd *scannedDir) (*GraphN
 	if err != nil {
 		return nil, err
 	}
+	goFiles := slices.Clone(sd.goFiles)
+	embeds := slices.Clone(sd.embedFiles)
 	n := &GraphNode{
 		ID:              rp.pkgPath,
 		PkgPath:         rp.pkgPath,
 		Name:            sd.pkgName,
 		Dir:             rp.dir,
 		GoVersion:       rp.goVersion,
-		GoFiles:         slices.Clone(sd.goFiles),
+		GoFiles:         goFiles,
+		SourceOverlay:   l.bc.nodeSourceOverlay(rp.dir, [][]string{goFiles, sd.asmFiles, sd.nativeFiles, sd.headerFiles}, embeds),
 		AsmFiles:        slices.Clone(sd.asmFiles),
 		NativeFiles:     slices.Clone(sd.nativeFiles),
 		HeaderFiles:     slices.Clone(sd.headerFiles),
-		EmbedFiles:      slices.Clone(sd.embedFiles),
+		EmbedFiles:      embeds,
 		AsmGlobalDefs:   slices.Clone(sd.asmGlobalDefs),
 		DarwinFramework: slices.Clone(sd.darwinFwks),
 		Imports:         depIDs,
