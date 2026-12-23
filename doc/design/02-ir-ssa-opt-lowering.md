@@ -16,10 +16,10 @@ LLGo NewGen prevents cross-stage pass oscillation and shared-IR aliasing bugs st
    types -> internal/goir -> internal/ipa -> internal/opt -> internal/coro -> internal/lower -> internal/lir -> internal/backend/llvm
    ```
    Because `go build` only rejects import *cycles* and does not prevent illegal acyclic layer skips, `internal/arch_test.go` enforces the exact allowed import matrix in `go test` (`internal/lower` cannot import `internal/opt` or `internal/coro`; `internal/lir` imports only `internal/ssa`; `internal/backend` imports only `internal/lir` + `target`).
-3. **Explicit Frozen-In / Fresh-Out Ownership & Analysis Invalidation**:
+3. **Explicit Snapshot Ownership, Shared Mid-End Working Package & Analysis Invalidation**:
    - **Frozen Snapshots**: Once Stage 2 emits a canonical `*goir.Package` (cached in L2 and shared concurrently across multiple targets such as `a.test` and `b.test`), it is strictly **read-only**. Raw mutable backing slices are never leaked (`Func.Blocks()` is omitted in favor of `NumBlocks()`/`Block(id)`; operands are read via `NumArgs()`/`ArgID(i)`/`Arg(i)`).
-   - **Private Mutable Working Package per Stage**: Stage 4 (`opt.Run` orchestrating `devirtualize`/`inline`/`escape`/`prove`) and Stage 5 (`coro.Lower`) consume frozen `*goir.Package` strictly read-only, derive **one** mutable working package at stage entry via `work := src.Derive()` (running full `Verify()` before freezing `src`, retaining unmodified functions zero-clone, and isolating type/symbol/global/embed/summary tables), run all passes within the stage sequentially over `work` (each pass cloning only modified functions into single-owner `*goir.FuncBuilder`s bound to `work` via `fn.CloneInto(work)` or `fn.CloneVariantInto(work, newSym, opts)` and committing via `work.ReplaceFunc(fb)` / `work.AddFunc(fb)`, with optional inter-pass `work.Verify()` when `-d=checkir` is enabled), and call `work.Freeze()` **once** at stage exit (running complete `Package.Verify()` — type completeness, cross-linked edges, `BlockKind`/`Controls`, `OpParam`, `OpPhi`, `OpSelectN`, packed Go variadic `[]T` & same-package `OpCall` signatures, `ssa.BuildDomTree().VerifySSA()`, and single-live-memory-state `memCheck` — leaving `work` editable on failure). Cross-package inlining (`inline.Run`) reads frozen callee bodies on demand from the L2 cache via `inline.BodyReader` (`func(sym string) (goir.Func, bool)`), gated strictly on `facts.InlineCandidate(sym)` and `goir.FuncBodyHash(callee) == cand.InlineBodyHash` so inlining consumes the exact same candidate set hashed into `ProgramFacts.SliceHash` while keeping Stage 3 `ipa` metadata-only. Registered `goir.Type` (addressed by `(pkg, TypeID)` so forward-declared handles survive arena growth), `goir.Func`, `goir.Block`, and `goir.Value` are returned exclusively as immutable value handles with `cmd/compile`-style `String()`/`LongString()` printing, `PkgPath()` is read-only, and `Summary()`/`SetSummary()` deep-isolate nested slices.
-   - **Cross-Stage One-Way vs. Intra-Stage Recomputation**: Downstream stages never call back into upstream stages; however, **within a single stage** (e.g., inside Stage 4 `opt` after inlining), passes mutate their private cloned `Func` and recompute caller-owned `DomTree`/`Loops`/`Liveness` snapshots and lightweight `Mem2Reg`/DCE cleanup as needed before freezing the stage output.
+   - **Shared Mid-End Working Package (`internal/dag` Orchestrating `opt.RunOn` → `coro.LowerInto`)**: Per [internal/arch_test.go](../../internal/arch_test.go), `internal/dag` is the sole package importing both `internal/opt` and `internal/coro`. To eliminate a redundant whole-package `Derive()` copy and full-package verification between Stage 4 and Stage 5, `internal/dag` derives **one** mutable working package at Stage 4 entry via `work := canonical.Derive()` (automatically freezing `canonical`, retaining unmodified functions zero-clone, and isolating type/symbol/global/embed/summary tables), runs Stage 4 passes in-place via **`opt.RunOn(work, ...)`** (each pass cloning only modified functions into single-owner `*goir.FuncBuilder`s via `fn.CloneInto(work)` / `fn.CloneVariantInto` and committing via `work.ReplaceFunc(fb)` / `work.AddFunc(fb)`), executes the lightweight Stage 4 op-dialect check (or full `work.Verify()` between passes when `-d=checkir` is enabled), runs Stage 5 in-place via **`coro.LowerInto(work, ...)`**, and calls `work.Freeze()` **once** at Stage 5 exit (running complete `Package.Verify()` — type completeness, cross-linked edges, `BlockKind`/`Controls`, `OpParam`, `OpPhi`, `OpSelectN`, packed Go variadic `[]T` & same-package `OpCall` signatures, `ssa.BuildDomTree().VerifySSA()`, and single-live-memory-state `memCheck` — leaving `work` editable on failure). Standalone frozen-in / fresh-out entry points **`opt.Run(src, ...)`** and **`coro.Lower(src, ...)`** remain thin wrappers (`Derive → RunOn/LowerInto → Freeze`) for isolated tests and standalone tooling. Cross-package inlining (`inline.Run`) reads frozen callee bodies on demand from the L2 cache via `inline.BodyReader` (`func(sym string) (goir.Func, bool)`), gated strictly on `facts.InlineCandidate(sym)` and `goir.FuncBodyHash(callee) == cand.InlineBodyHash` so inlining consumes the exact same candidate set hashed into `ProgramFacts.SliceHash` while keeping Stage 3 `ipa` metadata-only. Registered `goir.Type` (addressed by `(pkg, TypeID)` so forward-declared handles survive arena growth), `goir.Func`, `goir.Block`, and `goir.Value` are returned exclusively as immutable value handles with `cmd/compile`-style `String()`/`LongString()` printing, `PkgPath()` is read-only, and `Summary()`/`SetSummary()` deep-isolate nested slices.
+   - **Cross-Stage One-Way vs. Intra-Stage Recomputation**: Downstream stages never call back into upstream stages; however, **within a single stage** (e.g., inside Stage 4 `opt` after inlining), passes mutate their private cloned `Func` and recompute caller-owned `DomTree`/`Loops`/`Liveness` snapshots and lightweight `Mem2Reg`/DCE cleanup as needed before the mid-end output is frozen at Stage 5 exit.
 4. **Optimal Topological Pass Order**: Pure-metadata `ipa` runs **before** `opt`, so `opt` executes `Devirt/Inline` after Stage 1.5 entry specialization and then runs `Escape`, `Prove (BCE+NilElim)`, and `Loop Strip-Mining` on the final post-inline CFG.
 
 ---
@@ -89,6 +89,7 @@ Orchestrated by [internal/opt/compile.go](../../internal/opt/compile.go) using a
    - Consumes `facts.IfaceSlotForPkg(pkgPath, k)` and `facts.FactoryMethodForPkg(pkgPath, call, k)` (automatically opting out on `IsSharedStdPkg(pkgPath)` packages).
    - Rewrites closed-world monomorphic and factory targets directly into static `OpCall`.
    - For non-LTO builds, lowers guarded 1–2 target devirtualization directly into explicit control flow (`if fnPtr == @target { call @target } else { indirect }` with branch weights) so Stage 7 backends need **no duplicate CGU-level WPD target table**; Phase 2 ThinLTO WPD (if additionally enabled) uses call-site metadata only on remaining indirect calls.
+   - Supports **higher-order static-callback specialization (`MaySuspendWithStaticParams`)** for helpers such as `sort.Slice`, `slices.SortFunc`, and iterators when bound to proven non-suspending callbacks, preventing conservative coroutine coloring along pure higher-order hot paths.
 3. **Single `internal/inline` (Intra- & Cross-Package)**: One unified cost-model inliner (`DefaultMaxCost = 80`, matching `cmd/compile/internal/inline`, guided optionally by Go pprof CPU profiles via `-pgo=auto|off|<path>` / `default.pgo`) operating on the stage-owned working package and reading imported frozen callee bodies on demand from the L2 cache via `inline.BodyReader` (mirroring `cmd/compile`'s `importBodyReader`, while keeping Stage 3 `ipa` metadata-only). Cross-package expansion is gated on `facts.InlineCandidate(sym)` and `goir.FuncBodyHash(callee) == cand.InlineBodyHash` — where `FuncBodyHash` is a canonical semantic digest covering `FuncPolicy` (including `PolicyNoInline`, `PolicyUintptrEscapes`, and `PolicySkipCrossInl`), `TargetFeatures`, signature, and SSA body independently of `Func.String()` debug formatting (guaranteeing exact consistency with `ProgramFacts.SliceHash`). It refuses `PolicyNoInline` and `PolicyUintptrEscapes` callees (preserving call sites for post-inline `escape` / `KeepAlive` analysis, matching `cmd/compile`), and cleanly skips optional expansion whenever a cross-package callee references composite or named types unavailable in the caller package. Handles both same-package and cross-package small bodies (including cross-package `sync.Mutex.Lock` fast-path bridges), followed immediately by lightweight `Mem2Reg` + ConstFold/DCE cleanup.
 4. **Single `internal/escape` Analysis**: Runs once with complete post-inline, post-devirt, interprocedural `FuncFacts.Escape()` + `IfaceSlotFacts.Escape()` visibility (honoring `internal/abi.NoEscape` and `#cgo noescape`, emitting Go-compatible `-m`/`-m=2` diagnostics):
    - Promotes non-escaping heap allocations and `MakeSlice` backing arrays to stack allocas with strict safety caps (**64 KiB** max single object/slice, **128 KiB** cumulative per-function budget — matching Go's `MaxImplicitStackVarSize` and protecting 512 KiB worker stacks);
@@ -120,7 +121,7 @@ Transforms `Coro goir` into frozen `*lir.CGU` ([internal/lir/cgu.go](../../inter
   - Runs [internal/liveness/liveness.go](../../internal/liveness/liveness.go) strictly on Layer-2 `lir` (backed by `internal/ssa` and `internal/bitvec`, zero `goir` import): `lower` supplies `RootInput{GCRoots, BaseOf, Safepoints, KeepAlives}` (distinguishing Go heap `PhysPtr`s from raw C `PhysPtr`s, collapsing interior-pointer / `GEP` / single-base `PHI`/`Select` aliases onto one base root, and anchoring `KeepAlive`/`uintptrescapes` lifetimes exclusively on non-`OpPhi` concrete instructions; `OpPhi` anchors in `Safepoints`/`KeepAlives` are explicitly rejected at entry), and `Analyze` returns `Plan{ShadowSlots, ValueSlot, Maps[sp]{LivePtrs, Bindings}}` specifying both the compact GC bitmap and the exact `(Slot, Value)` bindings to spill at every safepoint while reusing slots for non-overlapping roots and shrink-wrapping `gcPush`/`gcPop` off non-safepoint fast paths.
 - **6.5 `internal/dwarfgen`, `lower` Cleanup Invariants & `cgu.Verify()` Structural Gate**: Emits DWARF debug metadata via [internal/dwarfgen/dwarfgen.go](../../internal/dwarfgen/dwarfgen.go) and returns one package-level `*lir.CGU` (constructed by single-owner `lower`, validated before handoff, and treated as read-only thereafter; Stage 7 optionally splits large package CGUs into `K` verified shard `*lir.CGU`s). Responsibilities are cleanly separated so generic `internal/lir` never hardcodes Go runtime symbol protocols:
   - **`internal/lower` (Phase 0 Positive/Negative Acceptance Gate)**: Owns emitting **balanced GC shadow-stack frames (`gcPush`/`gcPop`) along every function exit path** (both normal `ret` and every exceptional `landingpad` → `ret`/`resume` exit) and **balanced C-exit transitions** (clearing `in_c_since` and reacquiring `P` if detached) on unwind edges leaving active C-call regions.
-  - **`lir.CGU.Verify()` (Enforced Today)**: Generic physical LIR structural gate asserting valid physical type table, valid global/func/value `TypeID`s, full-width relocation bounds within each global object, valid `FuncSpec`, valid `BlockKind` arity/controls, landingpad incoming-edge purity (every predecessor of an `OpLandingPad` block MUST be a `BlockInvoke` unwind edge), LLVM `BlockInvoke` normal-edge value dominance (invoke return values are defined ONLY along the normal edge, never on unwind paths), and `ssa.VerifySSA`.
+  - **`lir.CGU.Verify()` (Enforced Today)**: Generic physical LIR structural gate asserting valid physical type table (exact fixed storage widths per scalar `PhysKind` with target-specific alignment rules, `PhysPtr` width matching `CGU.AddrSize`, positive scalar-element `PhysVec` lanes with valid SIMD vector construction verified when `simd/archsimd` lands, array multiplication overflow, and struct layout size bounds), valid global/func/value `TypeID`s, full-width relocation bounds within each global object, valid `FuncSpec`, valid `BlockKind` arity/controls, landingpad incoming-edge purity (every predecessor of an `OpLandingPad` block MUST be a `BlockInvoke` unwind edge), LLVM `BlockInvoke` normal-edge value dominance (invoke return values are defined ONLY along the normal edge, never on unwind paths), and `ssa.VerifySSA`.
 
 ---
 
@@ -187,49 +188,91 @@ func @demo.FindAfterRecv(ch: <-chan int32, arr: []int32, cmp: cdecl func(ptr,ptr
     ret %ret, m15
 ```
 
-### Stage 5: Post-`coro` `goir` (`ModeStackless`; skipped in `ModeStackful`/`ModePthread`)
+### Stage 5: Post-`coro` `goir` (`ModeStackless`, Converged 2-Symbol ABI; skipped in `ModeStackful`/`ModePthread`)
+
+Under the 2-symbol ABI, callees preserve their exact Go signatures and signal suspension strictly through `tls.suspFrame`. To avoid repeated `_tlv_get_addr` calls on Darwin or emulated-TLS targets, Stage 6 hoists **at most one dominating `@runtime.tlsPtr()`** per function (or loop preheader / cold branch when only a cold branch contains a safepoint or may-suspend call) and reuses that `%tls` value across every suspend check, write barrier, shadow-stack push/pop, and C-call transition.
 
 ```text
 ; Precise frame (eligible for Per-G cframe <= 512B): pointers packed first -> PtrData=32, PtrBitmap=0b1001
 type %frame.FindAfterRecv = struct {
     child:   ptr  @0   ; [GC ptr] child frame
-    resume:  u64  @8   ; [non-GC] resume PC
+    resume:  u64  @8   ; [non-GC] package-private resume PC (@demo.FindAfterRecv$resume)
     state:   i32  @16  ; [non-GC] state ID (1 = after chan.recv)
     flags:   u32  @20  ; [non-GC]
     arr_ptr: ptr  @24  ; [GC ptr] live slice.ptr across suspend-site #1
     arr_len: i64  @32  ; [non-GC]
     cmp:     ptr  @40  ; [non-GC] bare cdecl fn ptr
-    found:   i32  @48  ; [non-GC] defer-visible local
-    k:       i32  @52  ; [non-GC]
-} ; size=56, align=8
+    found:   i32  @48  ; [non-GC] defer-visible local (active defer bitmask saved in flags/slot)
+} ; size=56, align=8 (%k is post-suspend only -> stays on native stack, omitted from frame)
 
-func @demo.FindAfterRecv$coro(tls: ptr, frame: ptr, ch: <-chan int32, arr: []int32, cmp: ptr) -> i32
+; 1. Single public Go symbol: initial calls ONLY (zero coroutine-dispatch entry check, zero stolen
+;    (tls, frame) param regs, 100% reducible hot loops, per-site direct spill on cold suspend edge).
+func @demo.FindAfterRecv(ch: <-chan int32, arr: []int32, cmp: ptr) -> i32
   entry(m0: mem):
-    %is_resume = cmp.ne frame, nil
-    br %is_resume, bb_resume_1(m0), bb_fast_entry(m0)
+    %found = alloc i32, zeroinit, name="found", m0                 ; -> m1
+    %k     = alloc i32, nozero,   name="k",     m1                 ; -> m2 (post-suspend stack local)
+    %dp, m3 = defer.push @demo.FindAfterRecv$defer0(%found), m2    ; open-coded defer bitmask active
+    %tls   = tls.ptr                                               ; single hoisted dominating TLS base
+    %v, %ok, m4 = call @runtime.chanRecv(ch), m3                   ; exact Go signature; suspension via tls.suspFrame
+    %child, m5 = load ptr, (field_ptr %tls, tls.suspFrame), m4     ; 1 L1 load (invariant: nil on normal return)
+    %susp  = cmp.ne %child, nil
+    br %susp, bb_suspend_1(m5), bb_after_recv(%v, m5)
 
-  bb_fast_entry(m1: mem):
-    %v, %susp, m2 = call @runtime.chanRecv$coro(tls, nil, ch), m1
-    br %susp, bb_suspend_1(m2), bb_after_recv(%v, m2)
+  bb_suspend_1(m6: mem):                                           ; [cold] lazy alloc only on real park
+    ; GC root invariant: keep tls.suspFrame == %child non-nil across coro.alloc_frame so any GC triggered
+    ; inside the allocation slow path traces %child -> spilled Go roots; overwrite tls.suspFrame ONLY after %f.child is stored.
+    %f, m7 = coro.alloc_frame 56, @rtti.frame.FindAfterRecv, m6
+    m8 = store.field %f.child, %child, m7
+    m9 = store.field %f.arr_ptr, slice.ptr(arr), m8
+    ; ... save ONLY values live at site #1: arr_len, cmp, %found, active defer bitmask (%dp),
+    ;     state=1, resume=@demo.FindAfterRecv$resume (%k is dead across site #1 -> not spilled) ...
+    ; ... atomically replace tls.suspFrame = %f (scheduler moves g.rootFrame = tls.suspFrame FIRST, then clears tls.suspFrame = nil) ...
+    ret 0:i32, m9
 
-  bb_suspend_1(m3: mem):                                           ; [cold] lazy alloc only on real park
-    %f, m4 = coro.alloc_frame 56, @rtti.frame.FindAfterRecv, m3
-    m5 = store.field %f.arr_ptr, slice.ptr(arr), m4
-    ; ... save arr_len, cmp, state=1, resume=@demo.FindAfterRecv$resume ...
-    ret 0:i32, m5
-
-  bb_after_recv(%val: i32, m6: mem):                               ; continues directly to bsearch + defer
+  bb_after_recv(%val: i32, m10: mem):                              ; continues directly to store %k, bsearch + defer
     ; ...
+
+; 2. Single package-private resume function (merges F$rescoro + F$resume; never part of cross-pkg ABI).
+;    Returns 0 (CoroDone: all defers finished, *ret_out written iff ret_out != nil, tls.suspFrame == nil;
+;    link holder unlinks & frees frame) or 1 (CoroSuspended: frame.child / frame.state updated in-place —
+;    incl. suspending defers — tls.suspFrame == nil, *ret_out NOT written, frame NOT freed).
+;    Optimization level follows the post-suspend hotness policy in Proposal 03 §3.1 (never tagged
+;    [cold, minsize] merely from !HasLoopSuspend() if post-suspend code contains loops or heavy work).
+func internal @demo.FindAfterRecv$resume(tls: ptr, frame: ptr, ret_out: ptr) -> i32
+  entry(m0: mem):
+    ; dispatch on frame.state (site #1: resume existing frame.child into lexical stack &ret_slot)
+    %ret_slot, m1 = alloc { i32, i1 }, nozero, m0                  ; valid ONLY across child.resume -> read on status==0
+    %child, m2 = load.field frame.child, m1
+    %child_fn, m3 = load.field %child.resume, m2
+    %status, m4 = invoke %child_fn(tls, %child, %ret_slot), m3     ; unwind landingpad: unlink frame.child, coroFreeFrame(%child), then run defer-drain
+    %resusp = cmp.ne %status, 0:i32
+    br %resusp, bb_resuspend(m4), bb_child_done(m4)
+
+  bb_resuspend(m5: mem):                                           ; child hit another suspend point -> keep frame.state/child
+    ret 1:i32, m5                                                  ; DO NOT read %ret_slot, DO NOT run defer, DO NOT free frame
+
+  bb_child_done(m6: mem):                                          ; child completed (status==0); %ret_slot holds final value
+    m7 = store.field frame.child, nil, m6                          ; 1. unlink finished child FIRST (zero reachable-freed-slot window)
+    m8 = call @runtime.coroFreeFrame(%child), m7                   ; 2. free cframe slot SECOND (no-op for GC-heap frames)
+    %v, %ok, m9 = load { i32, i1 }, %ret_slot, m8                  ; 3. sole valid read window for %ret_slot
+    ; ... reload site #1 values (arr_ptr, arr_len, cmp, found, defer mask), run bsearch + defer-drain
+    ;     (pop each defer before calling; if a defer suspends, save state_defer_k & return 1 without writing *ret_out;
+    ;     recover() succeeds iff defer D is eligible for THIS frame's active panic; commit *ret_out iff !frame.unwinding && ret_out != nil),
+    ;     write *ret_out iff ret_out != nil ONLY after all defers finish, return 0 (link holder unlinks & frees frame; tls.suspFrame == nil) ...
 ```
 
 ### Layer 2: `lir` (Output of Stage 6 `lower` — Sole Backend Input)
 
 ```text
-; FuncSpec{Sym: "demo.FindAfterRecv$coro", Sig: Go(ptr,ptr,ptr,ptr,i64,ptr)->i32, Linkage: Internal, Attr: PreserveFP}
+; runtime.tlsState hot prefix (64-bit, Proposal 03 §2.2): gcFrame @0, suspFrame @8 (transient handoff), m @16, curG @24
+; (distinct from persistent g.rootFrame on runtime.g owned by the scheduler)
+; Public Go ABI MUST preserve the full 3-word slice header (%arr_p, %arr_l, %arr_c) for independent
+; direct callers and reflect.Call; %arr_c is unused after entry and omitted from %frame.FindAfterRecv.
+; FuncSpec{Sym: "demo.FindAfterRecv", Sig: Go(ptr,ptr,i64,i64,ptr)->i32, Linkage: External, Attr: PreserveFP}
 global internal @demo.bsearch.1$site : i32 = 0                     ; per-site 4B epoch token
 
-func internal @demo.FindAfterRecv$coro(
-    %tls: ptr, %frame: ptr, %ch: ptr, %arr_p: ptr, %arr_l: i64, %cmp: ptr
+func external @demo.FindAfterRecv(
+    %ch: ptr, %arr_p: ptr, %arr_l: i64, %arr_c: i64, %cmp: ptr
 ) -> i32 {
   entry:
     %eh_slot      = stack.alloc [64 x i8], align 8
@@ -238,9 +281,11 @@ func internal @demo.FindAfterRecv$coro(
     %found        = stack.alloc i32, align 4
     %k            = stack.alloc i32, align 4
     store i32 0, %found
-    ; ... fast/resume dispatch omitted ...
+    %tls          = call ptr @runtime.tlsPtr() [nounwind]          ; hoisted ONCE in entry; reused across chanRecv, gcPush, C-call & unwind
+    ; ... chanRecv call + load (field_ptr %tls, tls.suspFrame) + cold suspend omitted ...
 
   bb_call_c:
+    ; Reuses dominating %tls from entry (zero duplicate @runtime.tlsPtr() calls).
     store ptr %arr_p, (gep %gc_slot, 16)
     call @runtime.gcPush1(%tls, %gc_slot) [nounwind]               ; shrink-wrapped precise root
 
@@ -254,7 +299,7 @@ func internal @demo.FindAfterRecv$coro(
     br %ok, bb_c_fast, bb_c_cold [likely]                          ; 0 setjmp for safe .so/.a
 
   bb_c_fast:
-    %m = load ptr, (gep %tls, 0)
+    %m = load ptr, (field_ptr %tls, tls.m)                         ; offset 16 (after gcFrame @0, suspFrame @8)
     ; Reference SC single-state-word protocol (internal/runtime/gc/stw_model_test.go):
     ;   m.cState: 0=Go, 1=InC, 2=DetachedSysmon, 3=DetachedSTW, 4=DetachedBoth, 5=GCIdle.
     atomic.store seq_cst i32 1, (gep %m, 0)                        ; m.cState = cInC
@@ -274,6 +319,8 @@ func internal @demo.FindAfterRecv$coro(
 
   bb_c_fast_unwind:
     %ex_fast = landingpad @__llgo_eh_personality catch-all
+    ; Do NOT clear tls.suspFrame yet: M is still in cInC (STW may have confirmed M in C, or
+    ; slow path has not yet reacquired P). Clear tls.suspFrame only at bb_c_unwind_handoff!
     ; Invariant 3 (Scanner Observation Completeness):
     ;   - Precondition established by C->Go callbacks: while holding P (after exiting cInC),
     ;     the callback allocates the panic/return payload and registers `oldHolder` BEFORE
@@ -293,7 +340,9 @@ func internal @demo.FindAfterRecv$coro(
     br bb_c_unwind_handoff
 
   bb_c_unwind_handoff:
-    ; AFTER exiting C & STW: publish GC-scanned %eh_slot BEFORE releasing oldHolder & popping %ex_root_slot.
+    ; AFTER exiting cInC & STW (M holds P again) and BEFORE any Go defer runs:
+    ; clear tls.suspFrame, then publish GC-scanned %eh_slot BEFORE releasing oldHolder & popping %ex_root_slot.
+    store ptr null, (field_ptr %tls, tls.suspFrame)                ; offset 8: safe post-handoff clear before Go defer
     call @__llgo_eh_enter_lpad(%eh_slot, %ex_fast) [nounwind]
     call @runtime.gcPop(%tls, %ex_root_slot) [nounwind]            ; pops temp root only; outer %gc_slot stays live!
     br bb_lpad
@@ -305,6 +354,8 @@ func internal @demo.FindAfterRecv$coro(
 
   bb_c_cold_unwind:
     %ex_cold = landingpad @__llgo_eh_personality catch-all
+    ; Safe to clear tls.suspFrame here: $cfence already exited cInC, waited for STW, and reacquired P before rethrowing.
+    store ptr null, (field_ptr %tls, tls.suspFrame)                ; offset 8: clear tls.suspFrame before any deferred Go call
     call @__llgo_eh_enter_lpad(%eh_slot, %ex_cold) [nounwind]
     br bb_lpad
 
