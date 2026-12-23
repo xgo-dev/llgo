@@ -293,18 +293,20 @@ func (fd *FileDirectives) Diagnostics() []diag.Diagnostic {
 // in a stdlib *ast.File, enforcing PackageScope privilege boundaries (rejecting any
 // //llgointernal:* directive or llgointernal.* link target inside ScopeUser).
 func ParseFile(fset *token.FileSet, file *ast.File, goos, goarch string, scope PackageScope) *FileDirectives {
-	panic("not implemented")
+	return parseFile(fset, file, goos, goarch, scope)
 }
 
 // IsAllowlistedNonBlockingC reports whether sym is a proven pure-leaf C function
 // (sqrt, sin, abs, strlen, memcpy, malloc, free, ...) requiring 0 TLS/CFence overhead.
 func IsAllowlistedNonBlockingC(sym string) bool {
-	panic("not implemented")
+	_, ok := allowlistedNonBlockingC[sym]
+	return ok
 }
 
 // IsNoCFenceC reports whether sym is returns_twice or non-local-jump
 // (setjmp, _setjmp, sigsetjmp, vfork, getcontext, longjmp, swapcontext, ...)
 // and MUST NEVER be wrapped in a cold $cfence helper.
 func IsNoCFenceC(sym string) bool {
-	panic("not implemented")
+	_, ok := noCFenceC[sym]
+	return ok
 }
