@@ -125,6 +125,91 @@ func (c *CGU) Verify() error {
 	return nil
 }
 
+// VerifyAggregateLimit enforces Stage 6 large-aggregate lowering discipline on
+// a verified CGU: aggregates (`PhysArray` / `PhysStruct`) larger than maxBytes
+// must be passed and manipulated by address (`PhysPtr`, `ParamByVal`/`ParamSRet`,
+// `OpMemcpy`/`OpMemmove`/`OpMemset`, `OpGEP`/`OpFieldPtr`), never materialized
+// as by-value SSA values in signatures, loads, stores, phis, selects,
+// insert/extract ops, calls, or returns.
+func (c *CGU) VerifyAggregateLimit(maxBytes int64) error {
+	if c == nil {
+		return fmt.Errorf("lir: nil CGU")
+	}
+	if maxBytes < 0 {
+		return fmt.Errorf("lir: negative scalar aggregate limit %d", maxBytes)
+	}
+	checkType := func(ctx string, tid TypeID) error {
+		if !c.ValidTypeID(tid) {
+			return fmt.Errorf("lir: %s references invalid TypeID %d", ctx, tid)
+		}
+		pt := c.Type(tid)
+		if pt.IsAggregate() && pt.Size() > maxBytes {
+			return fmt.Errorf("lir: %s materializes oversized aggregate %s (%d B > %d B limit); use by-address OpMemcpy/OpMemmove/OpMemset/OpGEP or sret/byval",
+				ctx, pt, pt.Size(), maxBytes)
+		}
+		return nil
+	}
+	for _, f := range c.Funcs {
+		if f == nil {
+			continue
+		}
+		for i, p := range f.Spec.Sig.Params {
+			if err := checkType(fmt.Sprintf("%s param[%d]", f.Spec.Sym, i), p.TypeID); err != nil {
+				return err
+			}
+		}
+		for i, rt := range f.Spec.Sig.Results {
+			if err := checkType(fmt.Sprintf("%s result[%d]", f.Spec.Sym, i), rt); err != nil {
+				return err
+			}
+		}
+		for bi := range f.NumBlocks() {
+			b := f.Block(ssa.BlockID(bi))
+			for vi := range b.NumValues() {
+				v := f.Value(b.ValueID(vi))
+				switch v.Op {
+				case OpParam, OpConstZero, OpUndef, OpLoad, OpPhi, OpSelect, OpInsertValue, OpSelectN:
+					if err := checkType(fmt.Sprintf("%s %s %s %v", f.Spec.Sym, b.BlockID(), v.ID, v.Op), v.TypeID); err != nil {
+						return err
+					}
+					if v.Op == OpSelectN && v.NumArgs() >= 1 {
+						arg := f.Value(v.ArgID(0))
+						if err := checkType(fmt.Sprintf("%s %s %s OpSelectN arg[0]", f.Spec.Sym, b.BlockID(), v.ID), arg.TypeID); err != nil {
+							return err
+						}
+					}
+				case OpStore:
+					if v.NumArgs() >= 2 {
+						val := f.Value(v.ArgID(1))
+						if err := checkType(fmt.Sprintf("%s %s %s OpStore value", f.Spec.Sym, b.BlockID(), v.ID), val.TypeID); err != nil {
+							return err
+						}
+					}
+				case OpCall, OpCallIndirect:
+					if err := checkType(fmt.Sprintf("%s %s %s %v result", f.Spec.Sym, b.BlockID(), v.ID, v.Op), v.TypeID); err != nil {
+						return err
+					}
+					for ai := range v.NumArgs() {
+						arg := f.Value(v.ArgID(ai))
+						if err := checkType(fmt.Sprintf("%s %s %s %v arg[%d]", f.Spec.Sym, b.BlockID(), v.ID, v.Op, ai), arg.TypeID); err != nil {
+							return err
+						}
+					}
+				}
+			}
+			if b.Kind() == BlockRet {
+				for ci := range b.NumControls() {
+					rv := f.Value(b.Control(ci))
+					if err := checkType(fmt.Sprintf("%s %s BlockRet control[%d]", f.Spec.Sym, b.BlockID(), ci), rv.TypeID); err != nil {
+						return err
+					}
+				}
+			}
+		}
+	}
+	return nil
+}
+
 func checkFunc(f *Func) error {
 	if f == nil {
 		return fmt.Errorf("lir: nil Func")
