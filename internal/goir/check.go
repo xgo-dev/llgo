@@ -123,6 +123,9 @@ func checkFunc(f Func) error {
 	r := f.rec
 	sig := f.Sig()
 	seenParamIdx := make(map[int64]bool, sig.NumParams())
+	validVal := func(id ssa.ValueID) bool {
+		return id != ssa.NoValue && uint64(id) < uint64(len(r.values))
+	}
 
 	for bi := range r.blocks {
 		b := &r.blocks[bi]
@@ -143,6 +146,12 @@ func checkFunc(f Func) error {
 			}
 			if pe := r.blocks[se.b].preds[se.i]; pe.b != bid || pe.i != i {
 				return fmt.Errorf("goir: %s %s succ/pred not crosslinked (%d:%s vs %d:%s)", f.Sym(), bid, i, se, pe.i, pe.b)
+			}
+		}
+
+		for ci, ctrl := range b.controls {
+			if !validVal(ctrl) {
+				return fmt.Errorf("goir: %s %s control[%d] has invalid ValueID %s", f.Sym(), bid, ci, ctrl)
 			}
 		}
 
@@ -187,8 +196,22 @@ func checkFunc(f Func) error {
 		}
 
 		for _, vid := range b.values {
+			if !validVal(vid) {
+				return fmt.Errorf("goir: %s %s contains invalid ValueID %s", f.Sym(), bid, vid)
+			}
 			vd := &r.values[vid]
+			if uint64(vd.argOff)+uint64(vd.argLen) > uint64(len(r.args)) {
+				return fmt.Errorf("goir: %s %s %s operand slice out of range", f.Sym(), bid, vid)
+			}
+			if vd.mem != ssa.NoValue && !validVal(vd.mem) {
+				return fmt.Errorf("goir: %s %s %s mem arg has invalid ValueID %s", f.Sym(), bid, vid, vd.mem)
+			}
 			v := Value{rec: vd, fn: r}
+			for k := range v.NumArgs() {
+				if arg := v.ArgID(k); !validVal(arg) {
+					return fmt.Errorf("goir: %s %s %s arg[%d] has invalid ValueID %s", f.Sym(), bid, vid, k, arg)
+				}
+			}
 			switch vd.op {
 			case OpInitMem:
 				if bi != 0 {

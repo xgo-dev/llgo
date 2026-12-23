@@ -17,7 +17,7 @@ import (
 //   - Plan allocates exactly 1 shadow slot, binds slot 0 -> pHeap at the safepoint,
 //     and excludes pRawC.
 func TestTwoPhysPtrParamsOneGCRootAcrossSafepoint(t *testing.T) {
-	cgu := lir.NewCGU("demo.gc")
+	cgu := lir.NewCGU("demo.gc", 8)
 	voidT := cgu.AddType(lir.PhysVoid, 0, 1)
 	ptrT := cgu.AddType(lir.PhysPtr, 8, 8)
 	i64 := cgu.AddType(lir.PhysI64, 8, 8)
@@ -82,7 +82,7 @@ func TestTwoPhysPtrParamsOneGCRootAcrossSafepoint(t *testing.T) {
 //  2. A second heap pointer pAfter allocated at sp1 and live only across sp2 reuses
 //     slot 0 (non-overlapping lifetimes -> ShadowSlots == 1).
 func TestKeepAliveAndNonOverlappingSlotReuse(t *testing.T) {
-	cgu := lir.NewCGU("demo.keepalive")
+	cgu := lir.NewCGU("demo.keepalive", 8)
 	voidT := cgu.AddType(lir.PhysVoid, 0, 1)
 	ptrT := cgu.AddType(lir.PhysPtr, 8, 8)
 	i64 := cgu.AddType(lir.PhysI64, 8, 8)
@@ -147,7 +147,7 @@ func TestKeepAliveAndNonOverlappingSlotReuse(t *testing.T) {
 // or Safepoints on an OpPhi returns an explicit error instead of silently
 // dropping the GC root and returning an incomplete Plan.
 func TestKeepAliveAndSafepointRejectPhiAnchor(t *testing.T) {
-	cgu := lir.NewCGU("demo.phi_anchor")
+	cgu := lir.NewCGU("demo.phi_anchor", 8)
 	voidT := cgu.AddType(lir.PhysVoid, 0, 1)
 	i1 := cgu.AddType(lir.PhysI1, 1, 1)
 	ptrT := cgu.AddType(lir.PhysPtr, 8, 8)

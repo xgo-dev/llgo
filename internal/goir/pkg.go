@@ -207,16 +207,25 @@ func (p *Package) MemType() TypeID {
 	return 0
 }
 
+// VerifyAndFreeze runs full Package.Verify() once and permanently seals p on
+// success, leaving p mutable and returning the error on failure.
+func (p *Package) VerifyAndFreeze() error {
+	if p == nil || p.frozen.Load() {
+		return nil
+	}
+	if err := p.Verify(); err != nil {
+		return err
+	}
+	p.frozen.Store(true)
+	return nil
+}
+
 // Freeze runs full Package.Verify() and permanently seals p ONLY if all checks
 // succeed. Panics (leaving p mutable) if any invariant is violated.
 func (p *Package) Freeze() {
-	if p == nil || p.frozen.Load() {
-		return
-	}
-	if err := p.Verify(); err != nil {
+	if err := p.VerifyAndFreeze(); err != nil {
 		panic("goir: cannot freeze Package: " + err.Error())
 	}
-	p.frozen.Store(true)
 }
 
 func (p *Package) IsFrozen() bool { return p != nil && p.frozen.Load() }

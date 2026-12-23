@@ -118,9 +118,8 @@ func Run(src *goir.Package, facts *ipa.ProgramFacts, opts Options) (*goir.Packag
 			}
 		}
 	}
-	if err := work.Verify(); err != nil {
+	if err := work.VerifyAndFreeze(); err != nil {
 		return nil, fmt.Errorf("opt: final verify: %w", err)
 	}
-	work.Freeze()
 	return work, nil
 }

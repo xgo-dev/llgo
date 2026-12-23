@@ -95,6 +95,10 @@ type flightCall struct {
 // cold starts), while allowing distinct ObjectKeys to compile in parallel.
 // Waiters receive an isolated copy of the compiled bytes; errors or panics clear
 // the in-flight entry so subsequent callers may retry cleanly.
+// Phase 0 L3 disk-cache wiring should share immutable artifact references
+// (cached file path + content digest, matching llgo2's DoObj) instead of cloning
+// full object byte buffers per waiter to avoid O(waiters * objSize) allocation
+// fan-out under concurrent cold builds.
 type ObjectFlight struct {
 	mu       sync.Mutex
 	inFlight map[[32]byte]*flightCall

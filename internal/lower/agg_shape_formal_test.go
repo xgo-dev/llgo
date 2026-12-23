@@ -28,7 +28,7 @@ import (
 // and confirms both by-value load/store and by-value OpCall mutants are rejected.
 func TestFormalGroup8_LargeAggregateLoweringShape(t *testing.T) {
 	buildLargeArrayCGU := func(mutantLoadByValue bool) *lir.CGU {
-		cgu := lir.NewCGU("formal.largeagg.lir")
+		cgu := lir.NewCGU("formal.largeagg.lir", 8)
 		voidT := cgu.AddType(lir.PhysVoid, 0, 1)
 		ptrT := cgu.AddType(lir.PhysPtr, 8, 8)
 		i8 := cgu.AddType(lir.PhysI8, 1, 1)
@@ -85,7 +85,7 @@ func TestFormalGroup8_LargeAggregateLoweringShape(t *testing.T) {
 	})
 
 	t.Run("Mutant_ByValueOversizedAggregateCallRejected", func(t *testing.T) {
-		cgu := lir.NewCGU("formal.largeagg.call.lir")
+		cgu := lir.NewCGU("formal.largeagg.call.lir", 8)
 		ptrT := cgu.AddType(lir.PhysPtr, 8, 8)
 		i64 := cgu.AddType(lir.PhysI64, 8, 8)
 		bigArr := cgu.AddArrayType(i64, 4096) // 32,768 bytes >> 64 B
@@ -111,5 +111,31 @@ func TestFormalGroup8_LargeAggregateLoweringShape(t *testing.T) {
 			t.Fatal("VerifyAggregateLimit failed to reject 32 KiB by-value OpCall result mutant")
 		}
 		t.Logf("oversized aggregate call mutant rejected cleanly: %v", err)
+	})
+
+	t.Run("Mutant_ByValueOversizedInlineAsmResultRejected", func(t *testing.T) {
+		cgu := lir.NewCGU("formal.largeagg.asm.lir", 8)
+		i64 := cgu.AddType(lir.PhysI64, 8, 8)
+		// 9 x i64 = 72 bytes (> 64 B scalar aggregate ceiling).
+		bigStruct := cgu.AddStructType(72, 8, false, i64, i64, i64, i64, i64, i64, i64, i64, i64)
+
+		f := cgu.AddFunc(lir.FuncSpec{
+			Sym: "formal.largeagg.AsmByVal",
+			Sig: lir.FuncSig{Results: []lir.TypeID{i64}},
+		})
+		b0 := f.AddBlock()
+		// Mutant 3: OpInlineAsm materializes a 72-byte aggregate SSA result!
+		_ = f.AddValue(b0, lir.OpInlineAsm, bigStruct, 0, "nop")
+		zero := f.AddValue(b0, lir.OpConstInt, i64, 0, "")
+		f.SetBlock(b0, lir.BlockRet, []ssa.ValueID{zero}, nil)
+
+		if err := cgu.Verify(); err != nil {
+			t.Fatalf("CGU.Verify failed on inline-asm mutant: %v", err)
+		}
+		err := cgu.VerifyAggregateLimit(lower.MaxScalarAggregateBytes)
+		if err == nil {
+			t.Fatal("VerifyAggregateLimit failed to reject 72 B OpInlineAsm aggregate SSA result")
+		}
+		t.Logf("oversized aggregate inline-asm mutant rejected cleanly: %v", err)
 	})
 }

@@ -36,16 +36,21 @@ func (g *Global) IsTLS() bool { return g.TLSModel != TLSNone }
 // Stage 7 CGU sharder), validated with Verify() before handoff, and treated as
 // strictly read-only after handoff (no mutation by downstream consumers).
 type CGU struct {
-	ID      string
-	Hash    [32]byte
-	types   []physTypeRecord
-	Globals []Global
-	Funcs   []*Func
+	ID       string
+	AddrSize int64 // Target physical address/pointer width in bytes (4 for ILP32/Wasm32, 8 for LP64/Wasm64)
+	Hash     [32]byte
+	types    []physTypeRecord
+	Globals  []Global
+	Funcs    []*Func
 }
 
-// NewCGU allocates an empty CGU ready for Stage 6 lowering.
-func NewCGU(id string) *CGU {
-	return &CGU{ID: id}
+// NewCGU allocates an empty CGU for a target with physical address width
+// addrSize (4 for ILP32 / Wasm Memory32, 8 for LP64 / Wasm Memory64).
+func NewCGU(id string, addrSize int64) *CGU {
+	if addrSize != 4 && addrSize != 8 {
+		panic("lir: unsupported physical address size (expected 4 or 8)")
+	}
+	return &CGU{ID: id, AddrSize: addrSize}
 }
 
 func (c *CGU) NumTypes() int              { return len(c.types) }

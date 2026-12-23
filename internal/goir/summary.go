@@ -135,35 +135,6 @@ func (s *RawSummary) Digest() [32]byte {
 	return sha256.Sum256(encoded)
 }
 
-func opUsesAuxSym(op Op) bool {
-	switch op {
-	case OpConstString, OpGlobalAddr, OpFuncAddr,
-		OpCall, OpForeignCall, OpPyCall, OpIfaceCall,
-		OpMakeClosure, OpDeferPush, OpGoSpawn,
-		OpIntrinsic, OpLLVMIntrinsic:
-		return true
-	}
-	return false
-}
-
-func opUsesAuxInt(op Op) bool {
-	switch op {
-	case OpParam, OpConstInt, OpConstFloat, OpFieldAddr, OpSelectN,
-		OpAtomic, OpSIMD, OpIntrinsic, OpCoroAllocFrame, OpCoroSuspend:
-		return true
-	}
-	return false
-}
-
-func opUsesAuxType(op Op) bool {
-	switch op {
-	case OpAlloc, OpHeapAlloc, OpConvert, OpMakeIface, OpTypeAssert,
-		OpMapMake, OpChanMake, OpSliceMake:
-		return true
-	}
-	return false
-}
-
 // FuncBodyHash returns a deterministic semantic SHA-256 digest of f's canonical
 // GoIR identity, policy (including PolicyNoInline, PolicyUintptrEscapes, and
 // PolicySkipCrossInl), target features, signature, and SSA body. It is shared
@@ -377,16 +348,16 @@ func FuncBodyHash(f Func) [32]byte {
 			writeType(v.typeID)
 			writeU32(uint32(v.mem))
 			writeU32(uint32(v.flags))
-			if opUsesAuxInt(v.op) {
+			if v.op.usesAuxInt() {
 				writeU64(uint64(v.auxInt))
 			}
-			if opUsesAuxSym(v.op) && pkg != nil && pkg.validSymID(v.auxSym) {
+			if v.op.usesAuxSym() && pkg != nil && pkg.validSymID(v.auxSym) {
 				writeBool(true)
 				writeStr(pkg.Symbol(v.auxSym))
 			} else {
 				writeBool(false)
 			}
-			if opUsesAuxType(v.op) && pkg != nil && pkg.validTypeID(v.auxType) {
+			if v.op.usesAuxType() && pkg != nil && pkg.validTypeID(v.auxType) {
 				writeBool(true)
 				writeType(v.auxType)
 			} else {

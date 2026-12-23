@@ -236,6 +236,60 @@ func (op Op) String() string {
 	return fmt.Sprintf("Op(%d)", op)
 }
 
+type opAuxFlags uint8
+
+const (
+	opAuxInt opAuxFlags = 1 << iota
+	opAuxSym
+	opAuxType
+)
+
+// opAuxTable centralizes which auxiliary fields each GoIR Op meaningfully uses
+// (mirroring cmd/compile/internal/ssa/opGen.go) so semantic hashing and
+// verification share one single source of truth.
+var opAuxTable = [...]opAuxFlags{
+	OpParam:          opAuxInt,
+	OpConstInt:       opAuxInt,
+	OpConstFloat:     opAuxInt,
+	OpConstString:    opAuxSym,
+	OpGlobalAddr:     opAuxSym,
+	OpFuncAddr:       opAuxSym,
+	OpAlloc:          opAuxType,
+	OpHeapAlloc:      opAuxType,
+	OpFieldAddr:      opAuxInt,
+	OpConvert:        opAuxType,
+	OpSliceMake:      opAuxType,
+	OpSelectN:        opAuxInt,
+	OpMapMake:        opAuxType,
+	OpChanMake:       opAuxType,
+	OpGoSpawn:        opAuxSym,
+	OpMakeIface:      opAuxType,
+	OpTypeAssert:     opAuxType,
+	OpIfaceCall:      opAuxSym,
+	OpMakeClosure:    opAuxSym,
+	OpDeferPush:      opAuxSym,
+	OpCall:           opAuxSym,
+	OpForeignCall:    opAuxSym,
+	OpPyCall:         opAuxSym,
+	OpAtomic:         opAuxInt,
+	OpSIMD:           opAuxInt,
+	OpIntrinsic:      opAuxInt | opAuxSym,
+	OpLLVMIntrinsic:  opAuxSym,
+	OpCoroAllocFrame: opAuxInt,
+	OpCoroSuspend:    opAuxInt,
+}
+
+func (op Op) auxFlags() opAuxFlags {
+	if int(op) < len(opAuxTable) {
+		return opAuxTable[op]
+	}
+	return 0
+}
+
+func (op Op) usesAuxInt() bool  { return op.auxFlags()&opAuxInt != 0 }
+func (op Op) usesAuxSym() bool  { return op.auxFlags()&opAuxSym != 0 }
+func (op Op) usesAuxType() bool { return op.auxFlags()&opAuxType != 0 }
+
 type ValueFlags uint32
 
 const (

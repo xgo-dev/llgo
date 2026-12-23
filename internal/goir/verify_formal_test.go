@@ -11,6 +11,7 @@ import (
 	"fmt"
 	gotypes "go/types"
 	"reflect"
+	"sync/atomic"
 	"testing"
 	"unsafe"
 
@@ -449,6 +450,101 @@ func TestFormalTypeLayoutAndAllocNoScanOracle(t *testing.T) {
 				}
 			}
 
+			// Standard library `sync/atomic.Int64` embeds empty `sync/atomic.align64`
+			// (8-byte aligned even on ILP32 386 where int64 aligns to 4 bytes).
+			// Cross-check `struct { B byte; A atomic.Int64 }`, trailing align64, and
+			// non-stdlib `my/pkg.align64` directly against go/types.SizesFor("gc", arch).
+			tNoCopy := p.AddStructType("sync/atomic.noCopy", nil)
+			tAlign64 := p.AddStructType("sync/atomic.align64", nil)
+			tAtomicInt64 := p.AddStructType("sync/atomic.Int64", []goir.FieldDesc{
+				{Name: "_", PkgPath: "sync/atomic", TypeID: tNoCopy},
+				{Name: "_", PkgPath: "sync/atomic", TypeID: tAlign64},
+				{Name: "v", PkgPath: "sync/atomic", TypeID: tI64},
+			})
+			tByteAtomic := p.AddStructType("ByteAtomicInt64", []goir.FieldDesc{
+				{Name: "B", TypeID: tByte},
+				{Name: "A", TypeID: tAtomicInt64},
+			})
+			tTrailAlign64 := p.AddStructType("TrailAlign64", []goir.FieldDesc{
+				{Name: "I", TypeID: tI32},
+				{Name: "_", PkgPath: "sync/atomic", TypeID: tAlign64},
+			})
+			tFakeAlign64 := p.AddStructType("my/pkg.align64", nil)
+			tByteFakeAtomic := p.AddStructType("ByteFakeAlign64", []goir.FieldDesc{
+				{Name: "B", TypeID: tByte},
+				{Name: "_", PkgPath: "my/pkg", TypeID: tFakeAlign64},
+				{Name: "V", TypeID: tI64},
+			})
+
+			atomicPkg := gotypes.NewPackage("sync/atomic", "atomic")
+			gtNoCopy := gotypes.NewNamed(gotypes.NewTypeName(0, atomicPkg, "noCopy", nil), gotypes.NewStruct(nil, nil), nil)
+			gtAlign64 := gotypes.NewNamed(gotypes.NewTypeName(0, atomicPkg, "align64", nil), gotypes.NewStruct(nil, nil), nil)
+			gtAtomicInt64 := gotypes.NewNamed(
+				gotypes.NewTypeName(0, atomicPkg, "Int64", nil),
+				gotypes.NewStruct([]*gotypes.Var{
+					gotypes.NewField(0, atomicPkg, "_", gtNoCopy, false),
+					gotypes.NewField(0, atomicPkg, "_", gtAlign64, false),
+					gotypes.NewField(0, atomicPkg, "v", gtI64, false),
+				}, nil),
+				nil,
+			)
+			gtBAFields := []*gotypes.Var{
+				gotypes.NewField(0, nil, "B", gtByte, false),
+				gotypes.NewField(0, nil, "A", gtAtomicInt64, false),
+			}
+			gtByteAtomic := gotypes.NewStruct(gtBAFields, nil)
+			gtBAOffs := gcSizes.Offsetsof(gtBAFields)
+			ba := p.Type(tByteAtomic)
+			if ba.Size() != gcSizes.Sizeof(gtByteAtomic) || ba.Align() != gcSizes.Alignof(gtByteAtomic) ||
+				ba.Field(1).Offset != gtBAOffs[1] || ba.HasPointers() {
+				t.Fatalf("struct{B byte; A atomic.Int64} got (size=%d,align=%d,A@%d,ptrs=%v), go/types wants (size=%d,align=%d,A@%d,false)",
+					ba.Size(), ba.Align(), ba.Field(1).Offset, ba.HasPointers(),
+					gcSizes.Sizeof(gtByteAtomic), gcSizes.Alignof(gtByteAtomic), gtBAOffs[1])
+			}
+			if tc.gcArch == "386" && (ba.Size() != 16 || ba.Align() != 8 || ba.Field(1).Offset != 8) {
+				t.Fatalf("386 struct{B byte; A atomic.Int64} got (size=%d,align=%d,A@%d), want (16,8,8)",
+					ba.Size(), ba.Align(), ba.Field(1).Offset)
+			}
+
+			gtTAFields := []*gotypes.Var{
+				gotypes.NewField(0, nil, "I", gtI32, false),
+				gotypes.NewField(0, atomicPkg, "_", gtAlign64, false),
+			}
+			gtTrailAlign64 := gotypes.NewStruct(gtTAFields, nil)
+			gtTAOffs := gcSizes.Offsetsof(gtTAFields)
+			ta := p.Type(tTrailAlign64)
+			if ta.Size() != gcSizes.Sizeof(gtTrailAlign64) || ta.Align() != gcSizes.Alignof(gtTrailAlign64) || ta.Field(1).Offset != gtTAOffs[1] {
+				t.Fatalf("struct{I int32; _ atomic.align64} got (size=%d,align=%d,_@%d), go/types wants (size=%d,align=%d,_@%d)",
+					ta.Size(), ta.Align(), ta.Field(1).Offset,
+					gcSizes.Sizeof(gtTrailAlign64), gcSizes.Alignof(gtTrailAlign64), gtTAOffs[1])
+			}
+
+			// A user-defined `my/pkg.align64` MUST NOT receive special 8-byte alignment.
+			fakePkg := gotypes.NewPackage("my/pkg", "pkg")
+			gtFakeAlign64 := gotypes.NewNamed(gotypes.NewTypeName(0, fakePkg, "align64", nil), gotypes.NewStruct(nil, nil), nil)
+			gtFakeFields := []*gotypes.Var{
+				gotypes.NewField(0, nil, "B", gtByte, false),
+				gotypes.NewField(0, fakePkg, "_", gtFakeAlign64, false),
+				gotypes.NewField(0, nil, "V", gtI64, false),
+			}
+			gtByteFake := gotypes.NewStruct(gtFakeFields, nil)
+			gtFakeOffs := gcSizes.Offsetsof(gtFakeFields)
+			bf := p.Type(tByteFakeAtomic)
+			if bf.Size() != gcSizes.Sizeof(gtByteFake) || bf.Align() != gcSizes.Alignof(gtByteFake) || bf.Field(2).Offset != gtFakeOffs[2] {
+				t.Fatalf("struct{B byte; _ my/pkg.align64; V int64} got (size=%d,align=%d,V@%d), go/types wants (size=%d,align=%d,V@%d)",
+					bf.Size(), bf.Align(), bf.Field(2).Offset,
+					gcSizes.Sizeof(gtByteFake), gcSizes.Alignof(gtByteFake), gtFakeOffs[2])
+			}
+			if tc.gcArch == "386" && (bf.Size() != 12 || bf.Align() != 4 || bf.Field(2).Offset != 4) {
+				t.Fatalf("386 fake align64 got (size=%d,align=%d,V@%d), want (12,4,4)", bf.Size(), bf.Align(), bf.Field(2).Offset)
+			}
+
+			// Explicit frontend-provided special alignment (AddAlignedStructType).
+			tCustomAligned := p.AddAlignedStructType("CustomAligned16", 16, []goir.FieldDesc{{Name: "X", TypeID: tI32}})
+			if ca := p.Type(tCustomAligned); ca.Size() != 16 || ca.Align() != 16 {
+				t.Fatalf("AddAlignedStructType(16) got (size=%d,align=%d), want (16,16)", ca.Size(), ca.Align())
+			}
+
 			// AllocNoScan safety contract (positive & mutant):
 			if err := verifyAllocSite(tz, true); err != nil {
 				t.Fatalf("scalar struct rejected for AllocNoScan: %v", err)
@@ -489,6 +585,10 @@ func TestFormalTypeLayoutAndAllocNoScanOracle(t *testing.T) {
 			P *int32
 			B byte
 		}
+		type hostByteAtomic struct {
+			B byte
+			A atomic.Int64
+		}
 
 		tByte := p.AddBasicType(goir.TypeUint8)
 		tI32 := p.AddBasicType(goir.TypeInt32)
@@ -515,6 +615,17 @@ func TestFormalTypeLayoutAndAllocNoScanOracle(t *testing.T) {
 			{Name: "P", TypeID: tPtrI32},
 			{Name: "B", TypeID: tByte},
 		})
+		tNoCopy := p.AddStructType("sync/atomic.noCopy", nil)
+		tAlign64 := p.AddStructType("sync/atomic.align64", nil)
+		tAtomicInt64 := p.AddStructType("sync/atomic.Int64", []goir.FieldDesc{
+			{Name: "_", PkgPath: "sync/atomic", TypeID: tNoCopy},
+			{Name: "_", PkgPath: "sync/atomic", TypeID: tAlign64},
+			{Name: "v", PkgPath: "sync/atomic", TypeID: tI64},
+		})
+		tByteAtomic := p.AddStructType("hostByteAtomic", []goir.FieldDesc{
+			{Name: "B", TypeID: tByte},
+			{Name: "A", TypeID: tAtomicInt64},
+		})
 
 		checkSizeAlign := func(name string, got goir.Type, wantSize, wantAlign uintptr) {
 			t.Helper()
@@ -525,16 +636,17 @@ func TestFormalTypeLayoutAndAllocNoScanOracle(t *testing.T) {
 		}
 
 		var (
-			vStr    string
-			vUnsafe unsafe.Pointer
-			vSlice  []int32
-			vMap    map[int32]int32
-			vAny    any
-			vFn     func(int32) int32
-			vFnByte hostFnByte
-			vFnArr  [3]hostFnByte
-			vTZ     hostTrailZero
-			vMixed  hostMixed
+			vStr        string
+			vUnsafe     unsafe.Pointer
+			vSlice      []int32
+			vMap        map[int32]int32
+			vAny        any
+			vFn         func(int32) int32
+			vFnByte     hostFnByte
+			vFnArr      [3]hostFnByte
+			vTZ         hostTrailZero
+			vMixed      hostMixed
+			vByteAtomic hostByteAtomic
 		)
 		checkSizeAlign("string", p.Type(tStr), unsafe.Sizeof(vStr), unsafe.Alignof(vStr))
 		checkSizeAlign("unsafe.Pointer", p.Type(tUnsafe), unsafe.Sizeof(vUnsafe), unsafe.Alignof(vUnsafe))
@@ -546,6 +658,10 @@ func TestFormalTypeLayoutAndAllocNoScanOracle(t *testing.T) {
 		checkSizeAlign("[3]struct{F func; B byte}", p.Type(tFnByteArr), unsafe.Sizeof(vFnArr), unsafe.Alignof(vFnArr))
 		checkSizeAlign("struct{I int32; Z struct{}}", p.Type(tTrailZero), unsafe.Sizeof(vTZ), unsafe.Alignof(vTZ))
 		checkSizeAlign("struct{A int64; P *int32; B byte}", p.Type(tMixed), unsafe.Sizeof(vMixed), unsafe.Alignof(vMixed))
+		checkSizeAlign("struct{B byte; A atomic.Int64}", p.Type(tByteAtomic), unsafe.Sizeof(vByteAtomic), unsafe.Alignof(vByteAtomic))
+		if got, want := p.Type(tByteAtomic).Field(1).Offset, int64(unsafe.Offsetof(vByteAtomic.A)); got != want {
+			t.Fatalf("struct{B byte; A atomic.Int64}.A offset: goir=%d, host Go unsafe=%d", got, want)
+		}
 
 		if got, want := p.Type(tFnByte).Field(1).Offset, int64(unsafe.Offsetof(vFnByte.B)); got != want {
 			t.Fatalf("struct{F func; B byte}.B offset: goir=%d, host Go unsafe=%d", got, want)

@@ -17,6 +17,9 @@ func (c *CGU) Verify() error {
 	if c == nil {
 		return fmt.Errorf("lir: nil CGU")
 	}
+	if c.AddrSize != 4 && c.AddrSize != 8 {
+		return fmt.Errorf("lir: invalid CGU AddrSize %d (expected 4 or 8)", c.AddrSize)
+	}
 
 	// 1. Validate physical type table.
 	for i := range c.types {
@@ -31,7 +34,12 @@ func (c *CGU) Verify() error {
 			return fmt.Errorf("lir: type[%d] (%s) has invalid align %d", i, r.kind, r.align)
 		}
 		switch r.kind {
-		case PhysVoid, PhysI1, PhysI8, PhysI16, PhysI32, PhysI64, PhysF32, PhysF64, PhysPtr:
+		case PhysVoid, PhysI1, PhysI8, PhysI16, PhysI32, PhysI64, PhysF32, PhysF64:
+		case PhysPtr:
+			if r.size != c.AddrSize || r.align != c.AddrSize {
+				return fmt.Errorf("lir: type[%d] PhysPtr (size=%d, align=%d) disagrees with CGU AddrSize %d",
+					i, r.size, r.align, c.AddrSize)
+			}
 		case PhysVec, PhysArray:
 			if !c.ValidTypeID(r.elemID) || c.types[r.elemID].kind == PhysVoid {
 				return fmt.Errorf("lir: type[%d] (%s) has invalid elem TypeID %d", i, r.kind, r.elemID)
@@ -50,14 +58,7 @@ func (c *CGU) Verify() error {
 		}
 	}
 
-	// Determine target physical pointer width from registered PhysPtr types (default 4B minimum).
-	var ptrSize int64 = 4
-	for i := range c.types {
-		if c.types[i].kind == PhysPtr && c.types[i].size > 0 {
-			ptrSize = c.types[i].size
-			break
-		}
-	}
+	ptrSize := c.AddrSize
 
 	// 2. Validate globals.
 	seenGlobals := make(map[string]bool, len(c.Globals))
@@ -126,11 +127,12 @@ func (c *CGU) Verify() error {
 }
 
 // VerifyAggregateLimit enforces Stage 6 large-aggregate lowering discipline on
-// a verified CGU: aggregates (`PhysArray` / `PhysStruct`) larger than maxBytes
-// must be passed and manipulated by address (`PhysPtr`, `ParamByVal`/`ParamSRet`,
-// `OpMemcpy`/`OpMemmove`/`OpMemset`, `OpGEP`/`OpFieldPtr`), never materialized
-// as by-value SSA values in signatures, loads, stores, phis, selects,
-// insert/extract ops, calls, or returns.
+// a CGU: NO SSA definition (including OpInlineAsm, OpLoad, OpCall, OpPhi,
+// OpSelect, OpParam, etc.), operand, return control, or function signature may
+// materialize or pass an aggregate (`PhysArray` / `PhysStruct`) larger than
+// maxBytes by value. Large aggregates must be manipulated by address
+// (`PhysPtr`, `ParamByVal`/`ParamSRet`, `OpMemcpy`/`OpMemmove`/`OpMemset`,
+// `OpGEP`/`OpFieldPtr`).
 func (c *CGU) VerifyAggregateLimit(maxBytes int64) error {
 	if c == nil {
 		return fmt.Errorf("lir: nil CGU")
@@ -153,6 +155,10 @@ func (c *CGU) VerifyAggregateLimit(maxBytes int64) error {
 		if f == nil {
 			continue
 		}
+		nValues := f.NumValues()
+		validVal := func(id ssa.ValueID) bool {
+			return id != ssa.NoValue && uint64(id) < uint64(nValues)
+		}
 		for i, p := range f.Spec.Sig.Params {
 			if err := checkType(fmt.Sprintf("%s param[%d]", f.Spec.Sym, i), p.TypeID); err != nil {
 				return err
@@ -166,40 +172,32 @@ func (c *CGU) VerifyAggregateLimit(maxBytes int64) error {
 		for bi := range f.NumBlocks() {
 			b := f.Block(ssa.BlockID(bi))
 			for vi := range b.NumValues() {
-				v := f.Value(b.ValueID(vi))
-				switch v.Op {
-				case OpParam, OpConstZero, OpUndef, OpLoad, OpPhi, OpSelect, OpInsertValue, OpSelectN:
-					if err := checkType(fmt.Sprintf("%s %s %s %v", f.Spec.Sym, b.BlockID(), v.ID, v.Op), v.TypeID); err != nil {
+				vid := b.ValueID(vi)
+				if !validVal(vid) {
+					return fmt.Errorf("lir: %s %s contains invalid ValueID %s", f.Spec.Sym, b.BlockID(), vid)
+				}
+				v := f.Value(vid)
+				if err := checkType(fmt.Sprintf("%s %s %s %v", f.Spec.Sym, b.BlockID(), v.ID, v.Op), v.TypeID); err != nil {
+					return err
+				}
+				for ai := range v.NumArgs() {
+					argID := v.ArgID(ai)
+					if !validVal(argID) {
+						return fmt.Errorf("lir: %s %s %s %v arg[%d] has invalid ValueID %s", f.Spec.Sym, b.BlockID(), v.ID, v.Op, ai, argID)
+					}
+					arg := f.Value(argID)
+					if err := checkType(fmt.Sprintf("%s %s %s %v arg[%d]", f.Spec.Sym, b.BlockID(), v.ID, v.Op, ai), arg.TypeID); err != nil {
 						return err
-					}
-					if v.Op == OpSelectN && v.NumArgs() >= 1 {
-						arg := f.Value(v.ArgID(0))
-						if err := checkType(fmt.Sprintf("%s %s %s OpSelectN arg[0]", f.Spec.Sym, b.BlockID(), v.ID), arg.TypeID); err != nil {
-							return err
-						}
-					}
-				case OpStore:
-					if v.NumArgs() >= 2 {
-						val := f.Value(v.ArgID(1))
-						if err := checkType(fmt.Sprintf("%s %s %s OpStore value", f.Spec.Sym, b.BlockID(), v.ID), val.TypeID); err != nil {
-							return err
-						}
-					}
-				case OpCall, OpCallIndirect:
-					if err := checkType(fmt.Sprintf("%s %s %s %v result", f.Spec.Sym, b.BlockID(), v.ID, v.Op), v.TypeID); err != nil {
-						return err
-					}
-					for ai := range v.NumArgs() {
-						arg := f.Value(v.ArgID(ai))
-						if err := checkType(fmt.Sprintf("%s %s %s %v arg[%d]", f.Spec.Sym, b.BlockID(), v.ID, v.Op, ai), arg.TypeID); err != nil {
-							return err
-						}
 					}
 				}
 			}
 			if b.Kind() == BlockRet {
 				for ci := range b.NumControls() {
-					rv := f.Value(b.Control(ci))
+					ctrlID := b.Control(ci)
+					if !validVal(ctrlID) {
+						return fmt.Errorf("lir: %s %s BlockRet control[%d] has invalid ValueID %s", f.Spec.Sym, b.BlockID(), ci, ctrlID)
+					}
+					rv := f.Value(ctrlID)
 					if err := checkType(fmt.Sprintf("%s %s BlockRet control[%d]", f.Spec.Sym, b.BlockID(), ci), rv.TypeID); err != nil {
 						return err
 					}
@@ -273,6 +271,13 @@ func checkFunc(f *Func) error {
 			}
 			if uint64(v.argOff)+uint64(v.argLen) > uint64(len(f.args)) {
 				return fmt.Errorf("lir: %s %s %s operand slice [%d:%d] out of range", f.Spec.Sym, bid, vid, v.argOff, uint64(v.argOff)+uint64(v.argLen))
+			}
+			// Validate every operand ValueID in EVERY block (reachable and unreachable),
+			// since ssa.DomTree.VerifySSA inspects dominance on reachable blocks only.
+			for k := range v.NumArgs() {
+				if arg := v.ArgID(k); !validVal(arg) {
+					return fmt.Errorf("lir: %s %s %s arg[%d] has invalid ValueID %s", f.Spec.Sym, bid, vid, k, arg)
+				}
 			}
 
 			if v.Op == OpPhi {

@@ -447,9 +447,30 @@ func alignUpChecked(offset, align int64) int64 {
 	return (offset + align - 1) &^ (align - 1)
 }
 
-func (p *Package) buildStructRecord(id TypeID, name string, fields []FieldDesc) typeRecord {
+// isSyncAtomicAlign64 matches cmd/compile/internal/types/size.go and
+// go/types/sizes.go: empty struct `align64` in `sync/atomic` or
+// `internal/runtime/atomic` carries 8-byte alignment on all architectures
+// (including ILP32 targets such as 386 where int64 aligns to 4 bytes).
+func isSyncAtomicAlign64(name, pkgPath string, numFields int) bool {
+	if numFields != 0 {
+		return false
+	}
+	if name == "sync/atomic.align64" || name == "internal/runtime/atomic.align64" {
+		return true
+	}
+	return name == "align64" && (pkgPath == "sync/atomic" || pkgPath == "internal/runtime/atomic")
+}
+
+func (p *Package) buildStructRecord(id TypeID, name string, minAlign int64, fields []FieldDesc) typeRecord {
+	if minAlign < 1 || minAlign&(minAlign-1) != 0 {
+		panic("goir: struct minAlign must be a positive power of two")
+	}
 	cloned := slices.Clone(fields)
-	var offset, maxAlign int64 = 0, 1
+	var offset int64
+	maxAlign := minAlign
+	if isSyncAtomicAlign64(name, p.pkgPath, len(cloned)) {
+		maxAlign = max(maxAlign, 8)
+	}
 	hasPtrs := false
 	for i := range cloned {
 		f := &cloned[i]
@@ -535,12 +556,25 @@ func (p *Package) buildHostStructRecord(id TypeID, name string, size, align int6
 }
 
 // AddStructType appends an ordinary Go struct type to p (computing Go-ABI field
-// offsets, trailing zero-sized field padding, size, align, field package identity,
-// and GC HasPointers). For `structs.HostLayout` structs, use AddHostStructType.
+// offsets, trailing zero-sized field padding, special `sync/atomic.align64` /
+// `internal/runtime/atomic.align64` 8-byte alignment, size, align, field package
+// identity, and GC HasPointers). For `structs.HostLayout` structs, use
+// AddHostStructType; for frontend-specified special Go alignment constraints,
+// use AddAlignedStructType.
 func (p *Package) AddStructType(name string, fields []FieldDesc) TypeID {
 	p.requireMutable()
 	id := TypeID(len(p.types))
-	p.types = append(p.types, p.buildStructRecord(id, name, fields))
+	p.types = append(p.types, p.buildStructRecord(id, name, 1, fields))
+	return id
+}
+
+// AddAlignedStructType behaves like AddStructType while enforcing a frontend-
+// provided minimum power-of-two Go ABI alignment (such as compiler-recognized
+// alignment markers or aligned vector wrappers).
+func (p *Package) AddAlignedStructType(name string, minAlign int64, fields []FieldDesc) TypeID {
+	p.requireMutable()
+	id := TypeID(len(p.types))
+	p.types = append(p.types, p.buildStructRecord(id, name, minAlign, fields))
 	return id
 }
 
@@ -681,7 +715,12 @@ func (p *Package) CompleteFuncType(id TypeID, params, results []TypeID, cc direc
 
 func (p *Package) CompleteStructType(id TypeID, fields []FieldDesc) {
 	name := p.requireIncompleteNamed(id)
-	p.types[id] = p.buildStructRecord(id, name, fields)
+	p.types[id] = p.buildStructRecord(id, name, 1, fields)
+}
+
+func (p *Package) CompleteAlignedStructType(id TypeID, minAlign int64, fields []FieldDesc) {
+	name := p.requireIncompleteNamed(id)
+	p.types[id] = p.buildStructRecord(id, name, minAlign, fields)
 }
 
 func (p *Package) CompleteHostStructType(id TypeID, size, align int64, fields []FieldDesc) {

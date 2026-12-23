@@ -268,7 +268,7 @@ func verifyPlanIndependently(plan *liveness.Plan, expectedLive map[ssa.ValueID]m
 //     subsequent safepoints if still live).
 func TestFormalSmallCFGOracleAndCallBoundaryHandoff(t *testing.T) {
 	t.Run("CallBoundaryRootHandoffContrast", func(t *testing.T) {
-		cgu := lir.NewCGU("formal.handoff")
+		cgu := lir.NewCGU("formal.handoff", 8)
 		ptrT := cgu.AddType(lir.PhysPtr, 8, 8)
 		voidT := cgu.AddType(lir.PhysVoid, 0, 1)
 		i64 := cgu.AddType(lir.PhysI64, 8, 8)
@@ -347,7 +347,7 @@ func TestFormalSmallCFGOracleAndCallBoundaryHandoff(t *testing.T) {
 	})
 
 	t.Run("DiamondPhiAndLoopBackEdgeOracle", func(t *testing.T) {
-		cgu2 := lir.NewCGU("formal.cfg2")
+		cgu2 := lir.NewCGU("formal.cfg2", 8)
 		i1_2 := cgu2.AddType(lir.PhysI1, 1, 1)
 		ptr2 := cgu2.AddType(lir.PhysPtr, 8, 8)
 		void2 := cgu2.AddType(lir.PhysVoid, 0, 1)
@@ -438,7 +438,7 @@ func TestFormalSmallCFGOracleAndCallBoundaryHandoff(t *testing.T) {
 func TestFormalFullAnalyzeAcross4096And4097Boundary(t *testing.T) {
 	for _, nRoots := range []int{4096, 4097} {
 		t.Run(fmt.Sprintf("CanonicalRoots_%d", nRoots), func(t *testing.T) {
-			cgu2 := lir.NewCGU("formal.threshold2")
+			cgu2 := lir.NewCGU("formal.threshold2", 8)
 			ptr2 := cgu2.AddType(lir.PhysPtr, 8, 8)
 			void2 := cgu2.AddType(lir.PhysVoid, 0, 1)
 			i64_2 := cgu2.AddType(lir.PhysI64, 8, 8)
@@ -520,7 +520,7 @@ func TestFormalFullAnalyzeAcross4096And4097Boundary(t *testing.T) {
 //  2. Same-safepoint slot collision
 //  3. LivePtrs bitmap vs Bindings mismatch
 func TestFormalPlanCheckerRejectsMutants(t *testing.T) {
-	cgu := lir.NewCGU("formal.mutants")
+	cgu := lir.NewCGU("formal.mutants", 8)
 	ptrT := cgu.AddType(lir.PhysPtr, 8, 8)
 	voidT := cgu.AddType(lir.PhysVoid, 0, 1)
 	i64 := cgu.AddType(lir.PhysI64, 8, 8)
