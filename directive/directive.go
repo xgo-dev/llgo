@@ -193,6 +193,7 @@ type CgoFlags struct {
 	CFLAGS          []string
 	CPPFLAGS        []string
 	CXXFLAGS        []string
+	FFLAGS          []string
 	LDFLAGS         []string
 	PkgConfig       []string
 	LLVMConfigCalls []LLVMConfigReq
@@ -219,6 +220,7 @@ func cloneCgoFlags(c *CgoFlags) *CgoFlags {
 	cp.CFLAGS = slices.Clone(c.CFLAGS)
 	cp.CPPFLAGS = slices.Clone(c.CPPFLAGS)
 	cp.CXXFLAGS = slices.Clone(c.CXXFLAGS)
+	cp.FFLAGS = slices.Clone(c.FFLAGS)
 	cp.LDFLAGS = slices.Clone(c.LDFLAGS)
 	cp.PkgConfig = slices.Clone(c.PkgConfig)
 	if c.LLVMConfigCalls != nil {
@@ -293,18 +295,22 @@ func (fd *FileDirectives) Diagnostics() []diag.Diagnostic {
 // in a stdlib *ast.File, enforcing PackageScope privilege boundaries (rejecting any
 // //llgointernal:* directive or llgointernal.* link target inside ScopeUser).
 func ParseFile(fset *token.FileSet, file *ast.File, goos, goarch string, scope PackageScope) *FileDirectives {
-	panic("not implemented")
+	return parseFile(fset, file, goos, goarch, scope)
 }
 
-// IsAllowlistedNonBlockingC reports whether sym is a proven pure-leaf C function
-// (sqrt, sin, abs, strlen, memcpy, malloc, free, ...) requiring 0 TLS/CFence overhead.
+// IsAllowlistedNonBlockingC reports whether sym is an allowlisted C standard
+// library function assumed to invoke no Go callbacks and perform no non-local
+// jumps (e.g. sqrt, sin, abs, strlen, memcpy, malloc, free), eligible for the
+// zero-CFence call fast path.
 func IsAllowlistedNonBlockingC(sym string) bool {
-	panic("not implemented")
+	_, ok := allowlistedNonBlockingC[sym]
+	return ok
 }
 
 // IsNoCFenceC reports whether sym is returns_twice or non-local-jump
 // (setjmp, _setjmp, sigsetjmp, vfork, getcontext, longjmp, swapcontext, ...)
 // and MUST NEVER be wrapped in a cold $cfence helper.
 func IsNoCFenceC(sym string) bool {
-	panic("not implemented")
+	_, ok := noCFenceC[sym]
+	return ok
 }

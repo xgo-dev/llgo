@@ -183,7 +183,7 @@ type Handler func(data unsafe.Pointer) c.Int
 type WinProc func(hwnd uintptr, msg uint32, wParam, lParam uintptr) uintptr
 ```
 
-The older `//llgo:type C` and `//llgo:type stdcall` spellings remain supported for backward compatibility but are **deprecated**: the compiler accepts them and prints a warning naming the replacement (`//llgo:type C` → `//llgo:cdecl`, `//llgo:type stdcall` → `//llgo:stdcall`). Prefer the new directives in new code. A type may carry only one calling-convention directive; combining them (for example `//llgo:cdecl` together with `//llgo:stdcall` or `//llgo:type stdcall`) is reported as an error.
+The older `//llgo:type C` and `//llgo:type stdcall` spellings are **retired** in LLGo NewGen (`LLGO0105` error with fix-it pointing to `//llgo:cdecl` / `//llgo:stdcall`). Use `//llgo:cdecl` and `//llgo:stdcall` on standalone named function types. A type may carry only one calling-convention directive; combining them (for example `//llgo:cdecl` together with `//llgo:stdcall`) is reported as an error.
 
 #### Host-layout structs
 
