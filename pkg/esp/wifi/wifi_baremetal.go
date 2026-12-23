@@ -222,6 +222,12 @@ func idfDiffFix() int32
 // IdfDiffFix fills tbl[136] and the MAC 0x40a8/0x40ac config.
 func IdfDiffFix() bool { return idfDiffFix() == 0 }
 
+//go:linkname scanPassive C.llgo_wifi_scan_passive
+func scanPassive(en int32) int32
+
+// ScanPassive switches the explicit scan to long passive dwell.
+func ScanPassive(en bool) { scanPassive(map[bool]int32{false: 0, true: 1}[en]) }
+
 //go:linkname txqLive C.llgo_wifi_txq_live
 func txqLive(out *uint32, max int32) int32
 

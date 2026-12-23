@@ -509,10 +509,21 @@ typedef struct {
     uint8_t authmode;
 } s31_ap_summary_t;
 
+static int32_t s_scan_passive;
+
+int32_t llgo_wifi_scan_passive(int32_t en) {
+    s_scan_passive = en;
+    return 0;
+}
+
 int32_t espradio_c3_scan_start(int32_t blocking) {
     wifi_scan_config_t sc;
     memset(&sc, 0, sizeof(sc));
     sc.show_hidden = true;
+    if (s_scan_passive) {
+        sc.scan_type = WIFI_SCAN_TYPE_PASSIVE;
+        sc.scan_time.passive = 300;
+    }
     /* default active dwell is max 120ms per channel against a ~102ms beacon
      * period - one channel hop catches 0-1 beacons and the BSS table comes
      * back empty on unlucky timing. Long dwell + explicit channel list
