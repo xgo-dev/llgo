@@ -581,9 +581,20 @@ func Analyze(ctx context.Context, files []*parser.ParsedFile, opts AnalyzeOption
 			bag.Add(diag.Diagnostic{Code: "LLGO0154", Severity: diag.SeverityError, Message: fmt.Sprintf("header probe failed: %v", err)})
 		} else if res != nil {
 			if res.PreprocessedSource != "" {
-				pa.Preamble.merge(ParseCPreamble(res.PreprocessedSource))
+				probed := ParseCPreamble(res.PreprocessedSource)
+				probed.RawPreamble = ""
+				probed.HasNonTrivialCode = false
+				probed.Includes = nil
+				pa.Preamble.merge(probed)
 			}
-			pa.Preamble.merge(res.Decls)
+			if res.Decls != nil {
+				probed := newPreambleDecls()
+				probed.merge(res.Decls)
+				probed.RawPreamble = ""
+				probed.HasNonTrivialCode = false
+				probed.Includes = nil
+				pa.Preamble.merge(probed)
+			}
 		}
 	}
 

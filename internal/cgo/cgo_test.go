@@ -682,6 +682,12 @@ extern uint32_t sdk_checksum(const void *buf, uint32_t seed);
 	if !strings.Contains(rw, `import "unsafe"`) || !strings.Contains(rw, "func CallCustom(p unsafe.Pointer) uint32") {
 		t.Fatalf("expected auto-injected unsafe import and *C.void rewrite:\n%s", rw)
 	}
+	if resHit.CompanionCSource != nil {
+		t.Fatalf("probed system header declarations must not synthesize CompanionCSource:\n%s", string(resHit.CompanionCSource.Content))
+	}
+	if strings.Contains(resHit.Analysis.Preamble.RawPreamble, "sdk_checksum") {
+		t.Fatalf("probed preprocessed header must not pollute RawPreamble:\n%s", resHit.Analysis.Preamble.RawPreamble)
+	}
 	assertValidGoAndDirectives(t, spec, resHit.RewrittenFiles[0])
 	assertValidGoAndDirectives(t, spec, *resHit.GeneratedGoFile)
 }
