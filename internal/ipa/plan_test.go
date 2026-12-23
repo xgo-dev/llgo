@@ -34,6 +34,7 @@ func TestPlanAndArtifactInvalidation(t *testing.T) {
 		func() { deps["q"] = [32]byte{3} },
 		func() { opts.EntryID = "p.test" },
 		func() { opts.KeepAllSafeStd = nil },
+		func() { opts.PluginHostOpenWorld = true },
 		func() { opts.BuildConfigSalt[0]++ },
 		func() { s.Funcs[0].InlineCandidate = true },
 		func() { s.Funcs[0].InlineBodyHash[0]++ },
@@ -65,6 +66,9 @@ func TestPlanAndArtifactInvalidation(t *testing.T) {
 	f.PrunedInitStmts[0] = 99
 	if p.packages["p"].PrunedInitStmts[0] != 1 {
 		t.Fatal("mutable init indices escaped")
+	}
+	if !(ProgramCaps{PluginHostOpenWorld: true}).NeedsAllMethodTables() {
+		t.Fatal("PluginHostOpenWorld must force NeedsAllMethodTables() == true")
 	}
 }
 

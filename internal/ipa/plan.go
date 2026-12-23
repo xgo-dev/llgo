@@ -13,9 +13,10 @@ import (
 // Analyze may retain all functions only after resolving every external or
 // bodyless reference in a selected reachable standard library package.
 type PlanOptions struct {
-	EntryID         string
-	KeepAllSafeStd  []string
-	BuildConfigSalt [32]byte
+	EntryID             string
+	KeepAllSafeStd      []string
+	PluginHostOpenWorld bool // Host loads dynamic plugins; preserves all method tables & disables closed-world devirt/nosuspend on open slots
+	BuildConfigSalt     [32]byte
 }
 
 // PlanKey runs from L2 index records, before loading summaries. Dependency
@@ -28,6 +29,11 @@ func PlanKey(deps map[string][32]byte, entry [32]byte, opts PlanOptions) [32]byt
 	h := sha256.New()
 	h.Write([]byte("llgo-ipa-plan-v1\x00"))
 	h.Write(opts.BuildConfigSalt[:])
+	if opts.PluginHostOpenWorld {
+		h.Write([]byte{1})
+	} else {
+		h.Write([]byte{0})
+	}
 	h.Write(entry[:])
 	writeCount := func(n int) {
 		var buf [8]byte
@@ -63,11 +69,13 @@ type PkgFacts struct {
 
 // ProgramCaps controls method-table emission and tiered runtime startup.
 type ProgramCaps struct {
-	UsesReflect, UsesDynamicIfaceAssert bool
-	RuntimeInitFlags                    goir.RuntimeInitFlags
+	UsesReflect, UsesDynamicIfaceAssert, PluginHostOpenWorld bool
+	RuntimeInitFlags                                         goir.RuntimeInitFlags
 }
 
-func (c ProgramCaps) NeedsAllMethodTables() bool { return c.UsesReflect || c.UsesDynamicIfaceAssert }
+func (c ProgramCaps) NeedsAllMethodTables() bool {
+	return c.UsesReflect || c.UsesDynamicIfaceAssert || c.PluginHostOpenWorld
+}
 
 func (c *ProgramCaps) include(u goir.ReachUses) {
 	c.UsesReflect = c.UsesReflect || u.UsesReflect

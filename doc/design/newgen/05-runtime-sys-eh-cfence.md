@@ -63,12 +63,13 @@ When Go calls C/C++ and a C→Go callback panics or calls `runtime.Goexit()`, st
 
 NewGen builds in the **per-call-site epoch-isolated unwind fence**:
 
-1. **Per-Site Epoch Token Fast Path (Zero `setjmp` Contamination)**:
-   - Global odd epoch counter `__llgo_cfence_safe_token` (starts at `1`, bumps by `+2` on late registration or unsafe `dlopen`).
-   - Each blocking C call site (`import "C"` or `//go:linkname C.xxx`, excluding `IsNoCFenceC`, `IsAllowlistedNonBlockingC`, `#cgo nocallback`, and `//llgo:nonblocking`) has a 4-byte static `site` token:
-     - `site == tok` → **SAFE**: direct C call (~1.3–1.8 ns, **0 `setjmp`**, **0 stack frame**, tail-callable), even when unrelated unsafe `.so`/`.a` libraries coexist in the same process.
-     - `site == tok + 1` → **FENCED**: out-of-line cold wrapper pushes a fence using our tiny hand-written asm `llgo_setjmp`/`llgo_longjmp` (zero libc `<setjmp.h>` dependency; ~7.5–10 ns, ~2× faster than Stock Go CGo).
-     - `site == 0` or stale epoch → probes once and caches `tok` or `tok + 1`.
+1. **Per-Site Epoch Token Fast Path & Saturation Rule (Zero `setjmp` Contamination, Zero 4-Byte Wraparound)**:
+   - Global odd epoch counter `__llgo_cfence_safe_token` (`uint32`) starts at `1`, advances by `+2` through active odd epochs `1, 3, ..., 0xFFFF_FFFD` on late registration or unsafe `dlopen`, and **saturates permanently at `SATURATED = 0xFFFF_FFFF`** (never wrapping back to `1`).
+   - Each blocking C call site (`import "C"` or `//go:linkname C.xxx`, excluding `IsNoCFenceC`, `IsAllowlistedNonBlockingC`, `#cgo nocallback`, and `//llgo:nonblocking`) has a 4-byte static `site` token (`UNINIT = 0`):
+     - `tok != 0xFFFF_FFFF && site == tok` → **SAFE**: direct C call (~1.3–1.8 ns, **0 `setjmp`**, **0 stack frame**, tail-callable), even when unrelated unsafe `.so`/`.a` libraries coexist in the same process.
+     - `site == tok + 1` (always even and strictly in `[2, 0xFFFF_FFFE]`, **never colliding with `UNINIT = 0`**) or `tok == 0xFFFF_FFFF` → **FENCED**: out-of-line cold wrapper pushes a fence using our tiny hand-written asm `llgo_setjmp`/`llgo_longjmp` (zero libc `<setjmp.h>` dependency; ~7.5–10 ns, ~2× faster than Stock Go CGo).
+     - `site == 0` or stale epoch → probes once and caches `t0` or `t0 + 1` (when `t0 != 0xFFFF_FFFF`).
+   - **Mandatory Synchronization Order** (formally verified in [verify/lean/CFenceEpoch.lean](../../../verify/lean/CFenceEpoch.lean) and [internal/lower/cfence_model_test.go](../../../internal/lower/cfence_model_test.go)): the loader MUST publish the newly loaded unsafe DSO metadata **before** advancing `__llgo_cfence_safe_token`, and a slow-path probe MUST read `t0 = load(__llgo_cfence_safe_token)` **before** inspecting DSO tables (publishing `t0`, never a post-probe token).
    - Pure-Go binaries and callback-free `//go:linkname` binaries never reference fence code (**0 bytes / 0 `setjmp` symbols**).
    - Override escape hatch: `LLGO_C_FENCE=0` (force off) / `LLGO_C_FENCE=1` (force on).
 2. **Conservative Multi-Layer Safety Classification**:

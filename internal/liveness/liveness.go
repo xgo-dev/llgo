@@ -16,6 +16,27 @@ import (
 
 // RootInput carries Go-semantic GC root provenance from Stage 6 lowering into
 // liveness without coupling internal/liveness to internal/goir.
+//
+// Call-Boundary Root-Handoff ABI Contract (LLGo NewGen):
+//
+//	From the caller's last liveness guarantee to the callee's takeover, EVERY
+//	GC-scannable point MUST have an enumerable root for every live Go heap object.
+//
+//	- Analyze samples live-across roots BEFORE processing the safepoint
+//	  instruction's own operand uses, removes the value defined by the safepoint
+//	  itself, and adds explicit KeepAlives[sp]. Therefore, a pointer passed ONLY
+//	  as an argument to a safepoint call and dead afterward is NOT placed into
+//	  the caller's shadow stack unless listed in KeepAlives[sp].
+//	- Go -> Go calls: the caller may omit shadow slots for dead-after-call
+//	  pointer arguments PROVIDED the callee (including entry stubs, method
+//	  wrappers, and indirect-call thunks) roots every live pointer parameter
+//	  before its first safepoint.
+//	- External / C / runtime-C / //go:uintptrescapes calls: external callees have
+//	  no Go shadow stack, so Stage 6 lowering MUST include the traceable original
+//	  Go pointer (or a derived value resolvable via BaseOf -> GCRoots) in
+//	  KeepAlives[sp]. Passing an untracked raw uintptr alone does NOT allow
+//	  Analyze to infer heap provenance; //go:uintptrescapes heap-spilling and CGo
+//	  pointer pinning remain separate Stage 4 / Stage 6 contracts.
 type RootInput struct {
 	// GCRoots marks LIR SSA values (typically PhysPtr) that hold traceable Go
 	// heap pointers (distinguishing Go heap pointers from raw C/external PhysPtrs).
@@ -30,8 +51,9 @@ type RootInput struct {
 	// preemption polls) where GC may stop the world and scan the shadow stack.
 	Safepoints map[ssa.ValueID]bool
 
-	// KeepAlives maps a non-Phi LIR instruction point to root SSA values that MUST
-	// remain live through that instruction (honoring runtime.KeepAlive and
+	// KeepAlives maps a non-Phi LIR instruction point to traceable root SSA values
+	// (or derived pointers resolving via BaseOf to a GCRoot) that MUST remain live
+	// through that instruction (honoring runtime.KeepAlive, external C calls, and
 	// //go:uintptrescapes). Anchoring on OpPhi is invalid and rejected by Analyze.
 	KeepAlives map[ssa.ValueID][]ssa.ValueID
 }

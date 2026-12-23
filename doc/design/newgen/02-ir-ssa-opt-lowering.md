@@ -230,10 +230,11 @@ func internal @demo.FindAfterRecv$coro(
     %tls: ptr, %frame: ptr, %ch: ptr, %arr_p: ptr, %arr_l: i64, %cmp: ptr
 ) -> i32 {
   entry:
-    %eh_slot = stack.alloc [64 x i8], align 8
-    %gc_slot = stack.alloc { ptr, i32, i32, ptr }, align 8         ; 1 live GC root slot
-    %found   = stack.alloc i32, align 4
-    %k       = stack.alloc i32, align 4
+    %eh_slot      = stack.alloc [64 x i8], align 8
+    %gc_slot      = stack.alloc { ptr, i32, i32, ptr }, align 8    ; 1 live GC root slot
+    %ex_root_slot = stack.alloc { ptr, i32, i32, ptr }, align 8    ; temp shadow slot for unwind payload handoff
+    %found        = stack.alloc i32, align 4
+    %k            = stack.alloc i32, align 4
     store i32 0, %found
     ; ... fast/resume dispatch omitted ...
 
@@ -241,41 +242,55 @@ func internal @demo.FindAfterRecv$coro(
     store ptr %arr_p, (gep %gc_slot, 16)
     call @runtime.gcPush1(%tls, %gc_slot) [nounwind]               ; shrink-wrapped precise root
 
-    %s   = load i32, @demo.bsearch.1$site
-    %tok = load i32, @__llgo_cfence_safe_token
-    %ok  = icmp eq %s, %tok
+    ; Verified CFence fast-path guard (verify/lean/CFenceEpoch.lean):
+    ; SATURATED (0xFFFF_FFFF) never wraps and permanently forces the cold fenced path.
+    %s      = atomic.load seq_cst i32, @demo.bsearch.1$site
+    %tok    = atomic.load seq_cst i32, @__llgo_cfence_safe_token
+    %unsat  = icmp ne %tok, 0xFFFFFFFF:i32
+    %eq_tok = icmp eq %s, %tok
+    %ok     = and i1 %unsat, %eq_tok
     br %ok, bb_c_fast, bb_c_cold [likely]                          ; 0 setjmp for safe .so/.a
 
   bb_c_fast:
     %m = load ptr, (gep %tls, 0)
-    store i64 1, (gep %m, 0)                                       ; in_c_since = 1 (lazy detach-M)
+    ; Reference SC single-state-word protocol (internal/runtime/gc/stw_model_test.go):
+    ;   m.cState: 0=Go, 1=InC, 2=DetachedSysmon, 3=DetachedSTW, 4=DetachedBoth, 5=GCIdle.
+    atomic.store seq_cst i32 1, (gep %m, 0)                        ; m.cState = cInC
     %p1 = invoke cdecl ptr @bsearch(%k, %arr_p, %arr_l, 4:i64, %cmp)
             to bb_c_fast_exit unwind bb_c_fast_unwind
 
   bb_c_fast_exit:
-    store i64 0, (gep %m, 0)
-    %det = load i32, (gep %m, 8)
-    %nd  = icmp eq %det, 0
-    br %nd, bb_c_join, bb_exit_slow [likely]
+    ; Single SC CAS(cInC -> cGo) atomically arbitrates BOTH sysmon P-retake and STW confirmation.
+    %ok_exit = atomic.cmpxchg seq_cst (gep %m, 0), 1:i32 -> 0:i32
+    br %ok_exit, bb_c_join, bb_exit_slow [likely]
 
   bb_c_fast_unwind:
     %ex_fast = landingpad @__llgo_eh_personality catch-all
-    store i64 0, (gep %m, 0)                                       ; exit C before running Go defer/catch
-    %det_u = load i32, (gep %m, 8)
-    %nd_u  = icmp eq %det_u, 0
-    br %nd_u, bb_lpad, bb_c_unwind_reacquire [likely]
+    ; Invariant 3 (Continuous Payload Reachability): publish %ex_fast into a temporary
+    ; shadow root slot BEFORE releasing the EH runtime holder or waiting on STW / P reacquire.
+    store ptr %ex_fast, (gep %ex_root_slot, 16)
+    call @runtime.gcPush1(%tls, %ex_root_slot) [nounwind]
+    %ok_unw = atomic.cmpxchg seq_cst (gep %m, 0), 1:i32 -> 0:i32
+    br %ok_unw, bb_c_unwind_handoff, bb_c_unwind_slow [likely]
 
-  bb_c_unwind_reacquire:                                           ; [cold] sysmon detached M while in C
-    call @runtime.exitsyscall(%tls, %m) [nounwind]                 ; reacquire P before any Go heap access
+  bb_c_unwind_slow:                                                ; [cold] STW confirmed or sysmon detached M
+    call @runtime.exitsyscall(%tls, %m) [nounwind]                 ; wait STW & reacquire P while %ex_fast stays rooted
+    br bb_c_unwind_handoff
+
+  bb_c_unwind_handoff:
+    ; Hand off %ex_fast to GC-scanned %eh_slot BEFORE popping %ex_root_slot.
+    call @__llgo_eh_enter_lpad(%eh_slot, %ex_fast) [nounwind]
+    call @runtime.gcPop(%tls, %ex_root_slot) [nounwind]            ; pops temp root only; outer %gc_slot stays live!
     br bb_lpad
 
   bb_c_cold:
-    ; $cfence clears in_c_since and reacquires P internally before rethrowing
+    ; $cfence executes the same single-state-word CAS & payload rooting internally before rethrowing
     %p2 = invoke go ptr @demo.bsearch.1$cfence(%k, %arr_p, %arr_l, 4:i64, %cmp)
             to bb_c_join unwind bb_c_cold_unwind
 
   bb_c_cold_unwind:
     %ex_cold = landingpad @__llgo_eh_personality catch-all
+    call @__llgo_eh_enter_lpad(%eh_slot, %ex_cold) [nounwind]
     br bb_lpad
 
   bb_c_join:
@@ -284,13 +299,11 @@ func internal @demo.FindAfterRecv$coro(
     ; ... open-coded defer + ret ...
 
   bb_lpad:
-    %ex = phi ptr [ %ex_fast, bb_c_fast_unwind ],
-                  [ %ex_fast, bb_c_unwind_reacquire ],
-                  [ %ex_cold, bb_c_cold_unwind ]
-    call @__llgo_eh_enter_lpad(%eh_slot, %ex) [nounwind]
-    call @demo.FindAfterRecv$defer0(%found)                        ; safe: M has exited C & %gc_slot is live
+    ; Internal-continuing landingpad (verify/lean/Defer.lean): outer %gc_slot MUST remain
+    ; active (depth == 1) while deferred Go calls run; %gc_slot is popped ONLY on true frame exit.
+    call @demo.FindAfterRecv$defer0(%found)                        ; safe: M holds P, STW clear & %gc_slot is live
     call @__llgo_eh_end_catch(%eh_slot)
-    call @runtime.gcPop(%tls, %gc_slot) [nounwind]                 ; MUST unwind shadow frame on every exit
+    call @runtime.gcPop(%tls, %gc_slot) [nounwind]                 ; MUST unwind shadow frame on every true exit
     %rv = load i32, %found
     ret %rv
 }
