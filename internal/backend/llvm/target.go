@@ -60,6 +60,9 @@ func resolveTarget(spec *target.Spec, addrSize int64) (resolvedTarget, error) {
 	if err != nil {
 		return resolvedTarget{}, err
 	}
+	if err := validateTargetTriple(triple); err != nil {
+		return resolvedTarget{}, err
+	}
 
 	rt := resolvedTarget{
 		triple:      triple,
@@ -254,4 +257,19 @@ func resolveDataLayout(triple string, addrSize int64) string {
 		return dlGenericLE32
 	}
 	return dlGenericLE64
+}
+
+func validateTargetTriple(triple string) error {
+	if triple == "" {
+		return fmt.Errorf("llvm: empty target triple")
+	}
+	for i := 0; i < len(triple); i++ {
+		c := triple[i]
+		ok := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+			(c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.'
+		if !ok {
+			return fmt.Errorf("llvm: invalid character %q in target triple %q", c, triple)
+		}
+	}
+	return nil
 }

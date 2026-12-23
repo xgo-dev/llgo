@@ -34,8 +34,9 @@ const (
 	alignFlagMask  = uint32(0xFF) << alignFlagShift
 )
 
-// EncodeAlignFlag encodes a power-of-two alignment into lir.Value.Flags bits [16..23].
-// Passing 0 leaves the default alignment (0 in the flag field).
+// EncodeAlignFlag encodes a power-of-two alignment (1 .. 1<<62) into
+// lir.Value.Flags bits [16..23]. Passing 0 or an out-of-range/non-power-of-two
+// alignment returns 0 (no explicit alignment override).
 func EncodeAlignFlag(align int64) uint32 {
 	if align <= 0 || align&(align-1) != 0 {
 		return 0
@@ -44,7 +45,7 @@ func EncodeAlignFlag(align int64) uint32 {
 	for v := align; v > 1; v >>= 1 {
 		log2++
 	}
-	if log2 > 0xFF {
+	if log2 > 63 {
 		return 0
 	}
 	return (log2 << alignFlagShift) & alignFlagMask
@@ -54,7 +55,7 @@ func EncodeAlignFlag(align int64) uint32 {
 // returning 0 when no explicit alignment override is set.
 func DecodeAlignFlag(flags uint32) int64 {
 	enc := (flags & alignFlagMask) >> alignFlagShift
-	if enc == 0 || enc > 62 {
+	if enc == 0 || enc > 63 {
 		return 0
 	}
 	return int64(1) << (enc - 1)
@@ -293,9 +294,11 @@ func PackCmpXchgOrder(success, failure AtomicOrdering) int64 {
 	return cmpxchgHasExplicitFail | (int64(success) & 0xFF) | ((int64(failure) & 0xFF) << 8)
 }
 
-// UnpackCmpXchgOrder decodes OpAtomicCmpXchg.AuxInt into valid LLVM
-// (success, failure) orderings. When only a single ordering was supplied without
-// PackCmpXchgOrder, a valid failure ordering is derived from success.
+// UnpackCmpXchgOrder decodes OpAtomicCmpXchg.AuxInt into (success, failure)
+// orderings. When only a single ordering was supplied without PackCmpXchgOrder,
+// a valid LLVM failure ordering (<= success and never release/acq_rel) is
+// derived from success. Callers should validate explicit pairs via
+// ValidateCmpXchgOrder.
 func UnpackCmpXchgOrder(auxInt int64) (AtomicOrdering, AtomicOrdering) {
 	succ := AtomicOrdering(auxInt & 0xFF)
 	if auxInt&cmpxchgHasExplicitFail != 0 {
@@ -307,11 +310,48 @@ func UnpackCmpXchgOrder(auxInt int64) (AtomicOrdering, AtomicOrdering) {
 		return succ, OrderSeqCst
 	case OrderAcqRel, OrderAcquire:
 		return succ, OrderAcquire
-	case OrderRelease, OrderMonotonic, OrderUnordered:
+	case OrderRelease, OrderMonotonic:
 		return succ, OrderMonotonic
+	case OrderUnordered:
+		return OrderUnordered, OrderUnordered
 	default:
-		return succ, OrderMonotonic
+		return succ, succ
 	}
+}
+
+// ValidateCmpXchgOrder verifies LLVM's cmpxchg ordering rules:
+// both orderings must be valid, neither may be unordered, failure may not be
+// release or acq_rel, and failure may not be stronger than success.
+func ValidateCmpXchgOrder(succ, fail AtomicOrdering) error {
+	if _, err := succ.llvmName(); err != nil {
+		return err
+	}
+	if _, err := fail.llvmName(); err != nil {
+		return err
+	}
+	if succ == OrderUnordered || fail == OrderUnordered {
+		return fmt.Errorf("llvm: cmpxchg does not permit unordered ordering (success=%v failure=%v)", succ, fail)
+	}
+	if fail == OrderRelease || fail == OrderAcqRel {
+		return fmt.Errorf("llvm: cmpxchg failure ordering cannot be release or acq_rel (got %v)", fail)
+	}
+	// Compare failure strength against success:
+	//   monotonic <= {monotonic, acquire, release, acq_rel, seq_cst}
+	//   acquire   <= {acquire, acq_rel, seq_cst}
+	//   seq_cst   <= {seq_cst}
+	switch fail {
+	case OrderMonotonic:
+		return nil
+	case OrderAcquire:
+		if succ == OrderAcquire || succ == OrderAcqRel || succ == OrderSeqCst {
+			return nil
+		}
+	case OrderSeqCst:
+		if succ == OrderSeqCst {
+			return nil
+		}
+	}
+	return fmt.Errorf("llvm: cmpxchg failure ordering (%v) cannot be stronger than success ordering (%v)", fail, succ)
 }
 
 // HWIntrinsic encodes portable hardware operations lowered via lir.OpHWIntrinsic.

@@ -45,6 +45,8 @@ func (b *Backend) buildClangBaseArgs(rt resolvedTarget, opts backend.Options) ([
 	}
 
 	if opts.DebugInfo {
+		// Note: currently passes -g to clang only; !dbg / DI metadata emission in
+		// textual IR is a no-op until dwarfgen metadata is wired into the emitter.
 		args = append(args, "-g")
 	}
 	if opts.Race {
@@ -81,6 +83,9 @@ func (b *Backend) buildClangBaseArgs(rt resolvedTarget, opts backend.Options) ([
 func (b *Backend) compileWithClang(irText string, rt resolvedTarget, opts backend.Options) (obj []byte, bc []byte, err error) {
 	if b.clangPath == "" {
 		return nil, nil, errors.New("llvm: clang toolchain not found (set Config.ClangPath or install clang on PATH)")
+	}
+	if !b.clangIsApple && b.clangMajor > 0 && b.clangMajor < 16 {
+		return nil, nil, fmt.Errorf("llvm: unsupported clang major version %d (%q); minimum supported LLVM major is 16", b.clangMajor, b.clangVersion)
 	}
 
 	baseArgs, err := b.buildClangBaseArgs(rt, opts)

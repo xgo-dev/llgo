@@ -14,6 +14,8 @@ import (
 
 // EmitIR validates cgu via cgu.Verify() and mechanically emits deterministic
 // LLVM 22 textual IR with zero external toolchain dependencies.
+// Note: opts.DebugInfo is currently a no-op for textual IR emission until
+// dwarfgen metadata is wired into the emitter.
 func EmitIR(cgu *lir.CGU, opts backend.Options) (string, error) {
 	if cgu == nil {
 		return "", fmt.Errorf("llvm: nil CGU")
@@ -25,7 +27,7 @@ func EmitIR(cgu *lir.CGU, opts backend.Options) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	return emitModuleIR(cgu, rt, opts)
+	return emitModuleIR(cgu, rt, opts, false)
 }
 
 type autoFuncDecl struct {
@@ -41,9 +43,10 @@ type ctorEntry struct {
 }
 
 type emitter struct {
-	cgu  *lir.CGU
-	rt   resolvedTarget
-	opts backend.Options
+	cgu             *lir.CGU
+	rt              resolvedTarget
+	opts            backend.Options
+	legacyNoCapture bool
 
 	typeCache []string
 
@@ -60,17 +63,18 @@ type emitter struct {
 	out strings.Builder
 }
 
-func emitModuleIR(cgu *lir.CGU, rt resolvedTarget, opts backend.Options) (string, error) {
+func emitModuleIR(cgu *lir.CGU, rt resolvedTarget, opts backend.Options, legacyNoCapture bool) (string, error) {
 	e := &emitter{
-		cgu:            cgu,
-		rt:             rt,
-		opts:           opts,
-		typeCache:      make([]string, cgu.NumTypes()),
-		definedGlobals: make(map[string]bool, len(cgu.Globals)),
-		definedFuncs:   make(map[string]*lir.Func, len(cgu.Funcs)),
-		autoFuncs:      make(map[string]*autoFuncDecl),
-		refExtGlobals:  make(map[string]bool),
-		attrGroupID:    make(map[string]int),
+		cgu:             cgu,
+		rt:              rt,
+		opts:            opts,
+		legacyNoCapture: legacyNoCapture,
+		typeCache:       make([]string, cgu.NumTypes()),
+		definedGlobals:  make(map[string]bool, len(cgu.Globals)),
+		definedFuncs:    make(map[string]*lir.Func, len(cgu.Funcs)),
+		autoFuncs:       make(map[string]*autoFuncDecl),
+		refExtGlobals:   make(map[string]bool),
+		attrGroupID:     make(map[string]int),
 	}
 
 	if err := e.prescanModule(); err != nil {
@@ -92,7 +96,7 @@ func emitModuleIR(cgu *lir.CGU, rt resolvedTarget, opts backend.Options) (string
 	e.out.WriteString(rt.dataLayout)
 	e.out.WriteString("\"\n")
 	e.out.WriteString("target triple = \"")
-	e.out.WriteString(rt.triple)
+	e.out.WriteString(escapeLLVMString(rt.triple))
 	e.out.WriteString("\"\n")
 
 	// Globals.
@@ -201,7 +205,9 @@ func (e *emitter) prescanModule() error {
 							}
 							argTys[ai] = at
 						}
-						e.registerAutoCall(v.AuxSym, retTy, argTys)
+						if err := e.registerAutoCall(v.AuxSym, retTy, argTys); err != nil {
+							return err
+						}
 					}
 				}
 			}
@@ -211,14 +217,14 @@ func (e *emitter) prescanModule() error {
 	return nil
 }
 
-func (e *emitter) registerAutoCall(sym, retTy string, argTys []string) {
+func (e *emitter) registerAutoCall(sym, retTy string, argTys []string) error {
 	existing, ok := e.autoFuncs[sym]
 	if !ok {
 		e.autoFuncs[sym] = &autoFuncDecl{
 			retTy:    retTy,
 			paramTys: slices.Clone(argTys),
 		}
-		return
+		return nil
 	}
 	if !slices.Equal(existing.paramTys, argTys) {
 		existing.variadic = true
@@ -226,7 +232,10 @@ func (e *emitter) registerAutoCall(sym, retTy string, argTys []string) {
 	}
 	if existing.retTy == "void" && retTy != "void" {
 		existing.retTy = retTy
+	} else if existing.retTy != "void" && retTy != "void" && existing.retTy != retTy {
+		return fmt.Errorf("llvm: conflicting auto-declared return types for %q: %s vs %s", sym, existing.retTy, retTy)
 	}
+	return nil
 }
 
 func (e *emitter) registerIntrinsic(sym, retTy string, paramTys []string, immArgs []bool) {
@@ -432,11 +441,19 @@ func (e *emitter) emitGlobal(g *lir.Global) error {
 	e.out.WriteString(quoteSym(g.Sym))
 	e.out.WriteString(" = ")
 
-	if link := llvmDefLinkage(g.Linkage); link != "" {
+	link, err := llvmDefLinkage(g.Linkage)
+	if err != nil {
+		return fmt.Errorf("llvm: global %q: %w", g.Sym, err)
+	}
+	if link != "" {
 		e.out.WriteString(link)
 		e.out.WriteByte(' ')
 	}
-	if vis := llvmVisibility(g.Vis); vis != "" {
+	vis, err := llvmVisibility(g.Vis)
+	if err != nil {
+		return fmt.Errorf("llvm: global %q: %w", g.Sym, err)
+	}
+	if vis != "" {
 		e.out.WriteString(vis)
 		e.out.WriteByte(' ')
 	}
@@ -487,13 +504,13 @@ func (e *emitter) formatGlobalInit(g *lir.Global) (string, error) {
 	}
 
 	if len(g.Relocs) == 0 {
-		if objSize == 0 {
+		if objSize == 0 || isAllZero(g.Data) {
 			return tyStr + " zeroinitializer", nil
 		}
-		buf := make([]byte, objSize)
-		copy(buf, g.Data)
-		if isAllZero(buf) {
-			return tyStr + " zeroinitializer", nil
+		buf := g.Data
+		if int64(len(buf)) != objSize {
+			buf = make([]byte, objSize)
+			copy(buf, g.Data)
 		}
 		if scalar, ok := e.formatScalarBytes(pt.Kind(), buf); ok {
 			return tyStr + " " + scalar, nil
@@ -733,7 +750,11 @@ func (e *emitter) formatParamAttrs(p lir.ParamSpec) string {
 		parts = append(parts, fmt.Sprintf("byval([%d x i8])", p.ByValSize))
 	}
 	if p.IsNoCapture() {
-		parts = append(parts, "captures(none)")
+		if e.legacyNoCapture {
+			parts = append(parts, "nocapture")
+		} else {
+			parts = append(parts, "captures(none)")
+		}
 	}
 	if p.IsReadOnly() {
 		parts = append(parts, "readonly")
@@ -849,16 +870,27 @@ func (e *emitter) emitFunc(fn *lir.Func) error {
 	isDef := fn.NumBlocks() > 0
 	attrID := e.internFuncAttrGroup(&fn.Spec, isDef)
 
+	vis, err := llvmVisibility(fn.Spec.Vis)
+	if err != nil {
+		return fmt.Errorf("llvm: func %q: %w", fn.Spec.Sym, err)
+	}
+	cc, err := llvmCallConv(fn.Spec.Sig.CallConv)
+	if err != nil {
+		return fmt.Errorf("llvm: func %q: %w", fn.Spec.Sym, err)
+	}
+
 	if !isDef {
 		e.out.WriteString("declare ")
 		if fn.Spec.Linkage == lir.LinkWeak {
 			e.out.WriteString("extern_weak ")
+		} else if _, err := llvmDefLinkage(fn.Spec.Linkage); err != nil {
+			return fmt.Errorf("llvm: func %q: %w", fn.Spec.Sym, err)
 		}
-		if vis := llvmVisibility(fn.Spec.Vis); vis != "" {
+		if vis != "" {
 			e.out.WriteString(vis)
 			e.out.WriteByte(' ')
 		}
-		if cc := llvmCallConv(fn.Spec.Sig.CallConv); cc != "" {
+		if cc != "" {
 			e.out.WriteString(cc)
 			e.out.WriteByte(' ')
 		}
@@ -885,15 +917,19 @@ func (e *emitter) emitFunc(fn *lir.Func) error {
 
 	// Definition header.
 	e.out.WriteString("define ")
-	if link := llvmDefLinkage(fn.Spec.Linkage); link != "" {
+	link, err := llvmDefLinkage(fn.Spec.Linkage)
+	if err != nil {
+		return fmt.Errorf("llvm: func %q: %w", fn.Spec.Sym, err)
+	}
+	if link != "" {
 		e.out.WriteString(link)
 		e.out.WriteByte(' ')
 	}
-	if vis := llvmVisibility(fn.Spec.Vis); vis != "" {
+	if vis != "" {
 		e.out.WriteString(vis)
 		e.out.WriteByte(' ')
 	}
-	if cc := llvmCallConv(fn.Spec.Sig.CallConv); cc != "" {
+	if cc != "" {
 		e.out.WriteString(cc)
 		e.out.WriteByte(' ')
 	}
@@ -1639,12 +1675,13 @@ func (e *emitter) emitICmp(fs *funcState, v *lir.Value) error {
 		return fmt.Errorf("llvm: %s %s OpICmp requires 2 args, got %d", fs.fn.Spec.Sym, v, v.NumArgs())
 	}
 	var pred string
-	if v.AuxInt == 0 && v.AuxSym != "" {
-		if p, ok := parseICmpSym(v.AuxSym); ok {
-			pred = p
+	if v.AuxSym != "" {
+		p, ok := parseICmpSym(v.AuxSym)
+		if !ok {
+			return fmt.Errorf("llvm: %s %s unrecognized ICmp predicate %q", fs.fn.Spec.Sym, v, v.AuxSym)
 		}
-	}
-	if pred == "" {
+		pred = p
+	} else {
 		var err error
 		pred, err = ICmpPred(v.AuxInt).llvmName()
 		if err != nil {
@@ -1674,12 +1711,13 @@ func (e *emitter) emitFCmp(fs *funcState, v *lir.Value) error {
 		return fmt.Errorf("llvm: %s %s OpFCmp requires 2 args, got %d", fs.fn.Spec.Sym, v, v.NumArgs())
 	}
 	var pred string
-	if v.AuxInt == 0 && v.AuxSym != "" {
-		if p, ok := parseFCmpSym(v.AuxSym); ok {
-			pred = p
+	if v.AuxSym != "" {
+		p, ok := parseFCmpSym(v.AuxSym)
+		if !ok {
+			return fmt.Errorf("llvm: %s %s unrecognized FCmp predicate %q", fs.fn.Spec.Sym, v, v.AuxSym)
 		}
-	}
-	if pred == "" {
+		pred = p
+	} else {
 		var err error
 		pred, err = FCmpPred(v.AuxInt).llvmName()
 		if err != nil {
@@ -2004,6 +2042,9 @@ func (e *emitter) emitAtomicCmpXchg(fs *funcState, v *lir.Value) error {
 		return err
 	}
 	succOrd, failOrd := UnpackCmpXchgOrder(v.AuxInt)
+	if err := ValidateCmpXchgOrder(succOrd, failOrd); err != nil {
+		return fmt.Errorf("llvm: %s %s: %w", fs.fn.Spec.Sym, v, err)
+	}
 	succName, err := succOrd.llvmName()
 	if err != nil {
 		return fmt.Errorf("llvm: %s %s: %w", fs.fn.Spec.Sym, v, err)
@@ -2015,23 +2056,32 @@ func (e *emitter) emitAtomicCmpXchg(fs *funcState, v *lir.Value) error {
 	align := validAlign(0, DecodeAlignFlag(v.Flags), cmpVal.Type().Align())
 
 	// LLVM cmpxchg always returns { T, i1 }. Support LIR result types:
+	// - PhysVoid: discard result (emit only the cmpxchg instruction)
 	// - PhysStruct ({ T, i1 }): emit directly into %vN
 	// - PhysI1 (bool succeeded): extract field 1
 	// - Scalar matching T (old value): extract field 0
 	resKind := v.Type().Kind()
 	extractIdx := -1
 	rawName := fs.valExpr[int(v.ID)]
-	if resKind == lir.PhysI1 {
+	switch resKind {
+	case lir.PhysVoid:
+		rawName = ""
+	case lir.PhysStruct:
+		// emit directly into %vN
+	case lir.PhysI1:
 		extractIdx = 1
 		rawName = fs.nextTmp("cx")
-	} else if resKind != lir.PhysStruct {
+	default:
 		extractIdx = 0
 		rawName = fs.nextTmp("cx")
 	}
 
 	e.out.WriteString("  ")
-	e.out.WriteString(rawName)
-	e.out.WriteString(" = cmpxchg ")
+	if rawName != "" {
+		e.out.WriteString(rawName)
+		e.out.WriteString(" = ")
+	}
+	e.out.WriteString("cmpxchg ")
 	if v.Flags&FlagWeakCmpXchg != 0 {
 		e.out.WriteString("weak ")
 	}
@@ -2386,7 +2436,10 @@ func (e *emitter) emitCall(fs *funcState, v *lir.Value, isInvoke bool, normBlk, 
 		if v.Type().Kind() == lir.PhysVoid {
 			retTy = calleeRetTy
 		}
-		cc = llvmCallConv(callee.Spec.Sig.CallConv)
+		cc, err = llvmCallConv(callee.Spec.Sig.CallConv)
+		if err != nil {
+			return fmt.Errorf("llvm: %s %s: %w", fs.fn.Spec.Sym, v, err)
+		}
 		if callee.Spec.Sig.Variadic {
 			var sb strings.Builder
 			sb.WriteByte('(')
@@ -2406,8 +2459,13 @@ func (e *emitter) emitCall(fs *funcState, v *lir.Value, isInvoke bool, normBlk, 
 			sb.WriteString("...)")
 			explicitFnTy = sb.String()
 		}
-	} else if decl, ok := e.autoFuncs[v.AuxSym]; ok && decl.variadic {
-		explicitFnTy = "(...)"
+	} else if decl, ok := e.autoFuncs[v.AuxSym]; ok {
+		if v.Type().Kind() == lir.PhysVoid && decl.retTy != "" {
+			retTy = decl.retTy
+		}
+		if decl.variadic {
+			explicitFnTy = "(...)"
+		}
 	}
 
 	e.out.WriteString("  ")
@@ -2481,7 +2539,10 @@ func (e *emitter) emitCallIndirect(fs *funcState, v *lir.Value, isInvoke bool, n
 	if err != nil {
 		return err
 	}
-	cc := llvmCallConv(lir.CallConv(v.AuxInt))
+	cc, err := llvmCallConv(lir.CallConv(v.AuxInt))
+	if err != nil {
+		return fmt.Errorf("llvm: %s %s: %w", fs.fn.Spec.Sym, v, err)
+	}
 
 	argTys := make([]string, v.NumArgs()-1)
 	for i := 1; i < v.NumArgs(); i++ {
@@ -2805,31 +2866,33 @@ func blockLabel(bi int) string {
 	return "b" + strconv.Itoa(bi)
 }
 
-func llvmDefLinkage(l lir.Linkage) string {
+func llvmDefLinkage(l lir.Linkage) (string, error) {
 	switch l {
 	case lir.LinkExternal:
-		return ""
+		return "", nil
 	case lir.LinkInternal:
-		return "internal"
+		return "internal", nil
 	case lir.LinkPrivate:
-		return "private"
+		return "private", nil
 	case lir.LinkOnceODR:
-		return "linkonce_odr"
+		return "linkonce_odr", nil
 	case lir.LinkWeak:
-		return "weak"
+		return "weak", nil
 	case lir.LinkAvailableExternally:
-		return "available_externally"
+		return "available_externally", nil
 	default:
-		return ""
+		return "", fmt.Errorf("unknown lir.Linkage %d", l)
 	}
 }
 
-func llvmVisibility(v lir.Visibility) string {
+func llvmVisibility(v lir.Visibility) (string, error) {
 	switch v {
+	case lir.VisDefault:
+		return "", nil
 	case lir.VisHidden:
-		return "hidden"
+		return "hidden", nil
 	default:
-		return ""
+		return "", fmt.Errorf("unknown lir.Visibility %d", v)
 	}
 }
 
@@ -2846,16 +2909,16 @@ func llvmTLSModel(m lir.TLSModel) string {
 	}
 }
 
-func llvmCallConv(cc lir.CallConv) string {
+func llvmCallConv(cc lir.CallConv) (string, error) {
 	switch cc {
 	case lir.CCGo, lir.CCC, lir.CCWasm:
-		return ""
+		return "", nil
 	case lir.CCStdcall:
-		return "x86_stdcallcc"
+		return "x86_stdcallcc", nil
 	case lir.CCPreserveMost:
-		return "preserve_mostcc"
+		return "preserve_mostcc", nil
 	default:
-		return ""
+		return "", fmt.Errorf("unknown lir.CallConv %d", cc)
 	}
 }
 
