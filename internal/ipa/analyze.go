@@ -108,6 +108,21 @@ func runAnalyze(summaries []*goir.RawSummary, opts PlanOptions) *ProgramFacts {
 
 	a.seedRoots()
 	a.drainWorklists()
+	// Packages with SeedAllFuncsInReach (e.g. runtime) are implicitly required
+	// whenever any package is reachable; ensure they are seeded even if roots
+	// were discovered dynamically during drain.
+	if len(a.pkgReachable) > 0 {
+		seededRuntime := false
+		for _, pkgPath := range a.sortedPkgPaths {
+			if a.pkgSeedAll[pkgPath] && !a.pkgReachable[pkgPath] {
+				a.markPkgReachable(pkgPath)
+				seededRuntime = true
+			}
+		}
+		if seededRuntime {
+			a.drainWorklists()
+		}
+	}
 	a.finalizeSortedSlotTargets()
 	a.propagateCallFacts()
 	a.buildIfaceSlots()
@@ -250,24 +265,34 @@ func (a *analyzeState) seedRoots() {
 		if entry := a.pkgByPath[entryPath]; entry != nil {
 			a.seedEntryPackage(entry)
 		} else {
-			// Specified entry not found in summaries: fall back to explicit IsRoot functions.
+			// The requested entry summary is missing (e.g. variant mismatch or
+			// incomplete input): fall back conservatively by retaining all packages,
+			// functions, initializers, and runtime capabilities so nothing is
+			// unsoundly pruned.
+			a.anyMissingReach = true
+			a.pf.caps.UsesReflect = true
+			a.pf.caps.UsesDynamicIfaceAssert = true
+			a.pf.caps.RuntimeInitFlags |= goir.AllRuntimeInit
+			a.activateAllMethodTables()
 			for _, pkgPath := range a.sortedPkgPaths {
 				s := a.pkgByPath[pkgPath]
+				a.markPkgInitReachable(pkgPath)
 				for i := range s.Funcs {
-					if s.Funcs[i].IsRoot && s.Funcs[i].Sym != "" {
+					if s.Funcs[i].Sym != "" {
 						a.markFuncReachable(s.Funcs[i].Sym)
 					}
 				}
 			}
 		}
 	} else {
-		// No EntryID and no "main" package: seed explicit IsRoot functions if any,
-		// otherwise seed all packages.
+		// No EntryID and no "main" package: seed explicit IsRoot functions (and
+		// their owning packages) if any exist; otherwise seed all packages.
 		anyRoot := false
 		for _, pkgPath := range a.sortedPkgPaths {
 			s := a.pkgByPath[pkgPath]
 			for i := range s.Funcs {
 				if s.Funcs[i].IsRoot && s.Funcs[i].Sym != "" {
+					a.markPkgReachable(pkgPath)
 					a.markFuncReachable(s.Funcs[i].Sym)
 					anyRoot = true
 				}
@@ -281,8 +306,8 @@ func (a *analyzeState) seedRoots() {
 	}
 
 	// Packages with SeedAllFuncsInReach (e.g. runtime) are implicitly required
-	// whenever any package is reachable.
-	if len(a.pkgReachable) > 0 {
+	// whenever any package or root function is reachable.
+	if len(a.pkgReachable) > 0 || len(a.funcReachable) > 0 {
 		for _, pkgPath := range a.sortedPkgPaths {
 			if a.pkgSeedAll[pkgPath] {
 				a.markPkgReachable(pkgPath)
@@ -611,17 +636,12 @@ func (a *analyzeState) propagateCallFacts() {
 			if a.funcReachable[fs.Sym] {
 				reachFuncs = append(reachFuncs, funcRecord{pkgPath: pkgPath, fs: fs})
 			} else {
-				// Record unreachable functions with strictly local facts so
-				// edits to unrelated dead callees cannot perturb SliceHash.
-				localSusp := fs.LocalSuspend || fs.HasIndirectCall
-				localSP := fs.LocalSafepoint || localSusp
-				a.pf.funcs[fs.Sym] = FuncFacts{
-					reachable:         false,
-					maySuspend:        localSusp,
-					maySafepoint:      localSP,
-					noNormalSafepoint: !localSP && fs.IsLocallyPureLeaf(),
-					escape:            escapeSummaryFromLocal(fs.Escape),
-				}
+				// Record unreachable functions with conservative unknownFuncFacts
+				// (Reachable=false, MaySuspend=true, MaySafepoint=true, IsPureLeaf=false,
+				// Escape().Known()==false). This keeps ProgramFacts.Func(sym) strictly
+				// conservative even if a caller does not check Reachable() first, while
+				// remaining completely independent of dead callees for SliceHash stability.
+				a.pf.funcs[fs.Sym] = unknownFuncFacts
 			}
 		}
 	}
@@ -885,40 +905,47 @@ func (a *analyzeState) buildIfaceSlots() {
 	}
 }
 
-// methodMatchesReceiverType reports whether concrete method symbol methodSym
-// belongs to receiverType (e.g. "*demo.Impl" or "demo.Impl"). exact is true for
-// direct receiver matches and false for promoted value-receiver methods on *T.
-func methodMatchesReceiverType(methodSym, receiverType string) (matched bool, exact bool) {
-	if methodSym == "" || receiverType == "" {
-		return false, false
-	}
+// normalizeReceiverType strips whitespace and optional outer parentheses from a
+// concrete FactoryReturnType (e.g. "(*demo.Impl)" -> "*demo.Impl").
+func normalizeReceiverType(receiverType string) string {
 	typ := strings.TrimSpace(receiverType)
 	if strings.HasPrefix(typ, "(") && strings.HasSuffix(typ, ")") && len(typ) > 2 {
 		typ = typ[1 : len(typ)-1]
 	}
-	isValidMethodTail := func(tail string) bool {
-		return tail != "" && !strings.ContainsAny(tail, "./()")
+	return typ
+}
+
+// parseMethodReceiver extracts the receiver type key and whether it is a
+// pointer receiver from a concrete Go/LLGo method symbol without allocating:
+//   - "(*pkg.T).M" -> (recv="*pkg.T", isPtr=true, ok=true)
+//   - "(pkg.T).M"  -> (recv="pkg.T", isPtr=false, ok=true)
+//   - "pkg.T.M"    -> (recv="pkg.T", isPtr=false, ok=true)
+func parseMethodReceiver(methodSym string) (recv string, isPtr bool, ok bool) {
+	if methodSym == "" {
+		return "", false, false
 	}
-	if rest, ok := strings.CutPrefix(methodSym, "("+typ+")."); ok && isValidMethodTail(rest) {
-		return true, true
-	}
-	if strings.HasPrefix(typ, "*") {
-		base := typ[1:]
-		if base == "" {
-			return false, false
+	if methodSym[0] == '(' {
+		end := strings.LastIndex(methodSym, ").")
+		if end <= 1 {
+			return "", false, false
 		}
-		if rest, ok := strings.CutPrefix(methodSym, "("+base+")."); ok && isValidMethodTail(rest) {
-			return true, false
+		tail := methodSym[end+2:]
+		if tail == "" || strings.ContainsAny(tail, "./()") {
+			return "", false, false
 		}
-		if rest, ok := strings.CutPrefix(methodSym, base+"."); ok && isValidMethodTail(rest) {
-			return true, false
-		}
-		return false, false
+		recv = methodSym[1:end]
+		return recv, strings.HasPrefix(recv, "*"), true
 	}
-	if rest, ok := strings.CutPrefix(methodSym, typ+"."); ok && isValidMethodTail(rest) {
-		return true, true
+	lastDot := strings.LastIndexByte(methodSym, '.')
+	if lastDot <= 0 || lastDot+1 >= len(methodSym) {
+		return "", false, false
 	}
-	return false, false
+	tail := methodSym[lastDot+1:]
+	if strings.ContainsAny(tail, "./()") {
+		return "", false, false
+	}
+	recv = methodSym[:lastDot]
+	return recv, false, true
 }
 
 func (a *analyzeState) buildFactoryMethods() {
@@ -926,6 +953,7 @@ func (a *analyzeState) buildFactoryMethods() {
 		return
 	}
 	byRetType := make(map[string][]string)
+	wantedPromotedBase := make(map[string]bool)
 	for _, pkgPath := range a.sortedPkgPaths {
 		if !a.pkgReachable[pkgPath] {
 			continue
@@ -936,11 +964,58 @@ func (a *analyzeState) buildFactoryMethods() {
 			if fs.Sym == "" || fs.FactoryReturnType == "" || !a.funcReachable[fs.Sym] {
 				continue
 			}
-			byRetType[fs.FactoryReturnType] = append(byRetType[fs.FactoryReturnType], fs.Sym)
+			rt := normalizeReceiverType(fs.FactoryReturnType)
+			if rt == "" {
+				continue
+			}
+			byRetType[rt] = append(byRetType[rt], fs.Sym)
+			if strings.HasPrefix(rt, "*") && len(rt) > 1 {
+				wantedPromotedBase[rt[1:]] = true
+			}
 		}
 	}
 	if len(byRetType) == 0 {
 		return
+	}
+
+	sortedSlots := make([]string, 0, len(a.sortedSlotTargets))
+	for sl := range a.sortedSlotTargets {
+		sortedSlots = append(sortedSlots, sl)
+	}
+	slices.Sort(sortedSlots)
+
+	// Inverted single-pass index over live interface slot targets keyed by
+	// receiver type: avoids the |FactoryReturnTypes| x |Slots| Cartesian product
+	// and performs zero short-string allocations while scanning targets.
+	type slotMatch struct {
+		slot   string
+		method string
+		count  int
+	}
+	appendMatch := func(m map[string][]slotMatch, key, sl, method string) {
+		list := m[key]
+		if n := len(list); n > 0 && list[n-1].slot == sl {
+			list[n-1].count++
+			return
+		}
+		m[key] = append(list, slotMatch{slot: sl, method: method, count: 1})
+	}
+
+	exactByRecv := make(map[string][]slotMatch, len(byRetType))
+	promotedByBase := make(map[string][]slotMatch, len(wantedPromotedBase))
+	for _, sl := range sortedSlots {
+		for _, m := range a.sortedSlotTargets[sl] {
+			recv, isPtr, ok := parseMethodReceiver(m)
+			if !ok {
+				continue
+			}
+			if _, want := byRetType[recv]; want {
+				appendMatch(exactByRecv, recv, sl, m)
+			}
+			if !isPtr && wantedPromotedBase[recv] {
+				appendMatch(promotedByBase, recv, sl, m)
+			}
+		}
 	}
 
 	retTypes := make([]string, 0, len(byRetType))
@@ -949,43 +1024,36 @@ func (a *analyzeState) buildFactoryMethods() {
 	}
 	slices.Sort(retTypes)
 
-	sortedSlots := make([]string, 0, len(a.sortedSlotTargets))
-	for sl := range a.sortedSlotTargets {
-		sortedSlots = append(sortedSlots, sl)
-	}
-	slices.Sort(sortedSlots)
-
 	factoryMethods := make(map[FactoryKey]string)
 	for _, rt := range retTypes {
 		callSyms := byRetType[rt]
-		for _, sl := range sortedSlots {
-			targets := a.sortedSlotTargets[sl]
-			var exactMatch, promotedMatch string
-			exactCount, promotedCount := 0, 0
-			for _, m := range targets {
-				matched, exact := methodMatchesReceiverType(m, rt)
-				if !matched {
-					continue
-				}
-				if exact {
-					exactMatch = m
-					exactCount++
-				} else {
-					promotedMatch = m
-					promotedCount++
-				}
+		exacts := exactByRecv[rt]
+		var exactSlots map[string]struct{}
+		if strings.HasPrefix(rt, "*") && len(exacts) > 0 && len(promotedByBase[rt[1:]]) > 0 {
+			exactSlots = make(map[string]struct{}, len(exacts))
+			for _, em := range exacts {
+				exactSlots[em.slot] = struct{}{}
 			}
-			var chosen string
-			switch {
-			case exactCount == 1:
-				chosen = exactMatch
-			case exactCount == 0 && promotedCount == 1:
-				chosen = promotedMatch
-			default:
+		}
+		for _, em := range exacts {
+			if em.count != 1 {
 				continue
 			}
 			for _, callSym := range callSyms {
-				factoryMethods[FactoryKey{CallSym: callSym, SlotKey: sl}] = chosen
+				factoryMethods[FactoryKey{CallSym: callSym, SlotKey: em.slot}] = em.method
+			}
+		}
+		if strings.HasPrefix(rt, "*") && len(rt) > 1 {
+			for _, pm := range promotedByBase[rt[1:]] {
+				if pm.count != 1 {
+					continue
+				}
+				if _, shadowed := exactSlots[pm.slot]; shadowed {
+					continue
+				}
+				for _, callSym := range callSyms {
+					factoryMethods[FactoryKey{CallSym: callSym, SlotKey: pm.slot}] = pm.method
+				}
 			}
 		}
 	}

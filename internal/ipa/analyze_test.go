@@ -1028,6 +1028,191 @@ func TestAnalyzeEdgeCasesNilEmptyAndMeetEscapeLaws(t *testing.T) {
 	}
 }
 
+func TestAnalyzeReviewRegressions(t *testing.T) {
+	salt := sha256.Sum256([]byte("review-regressions-v1"))
+
+	t.Run("IsRootFallbackStillSeedsRuntime", func(t *testing.T) {
+		// EntryID is empty and no "main" package exists: IsRoot in lib seeds
+		// lib.Exported, and runtime (SeedAllFuncsInReach) MUST still be retained
+		// even when lib does not list runtime in Reach.Imports.
+		lib := &goir.RawSummary{
+			PkgPath: "lib",
+			Reach:   &goir.ReachSummary{InitPure: true},
+			Funcs: []goir.FuncSummary{
+				{Sym: "lib.Exported", IsRoot: true},
+				{Sym: "lib.Dead"},
+			},
+		}
+		rt := &goir.RawSummary{
+			PkgPath: "runtime",
+			Reach:   &goir.ReachSummary{InitPure: true},
+			Funcs:   []goir.FuncSummary{{Sym: "runtime.ImplicitHook"}},
+		}
+		pf := Analyze([]*goir.RawSummary{lib, rt}, PlanOptions{BuildConfigSalt: salt})
+		if !pf.Func("lib.Exported").Reachable() {
+			t.Fatal("lib.Exported (IsRoot) must be reachable")
+		}
+		if pf.Func("lib.Dead").Reachable() {
+			t.Fatal("lib.Dead should remain pruned")
+		}
+		if !pf.Func("runtime.ImplicitHook").Reachable() {
+			t.Fatal("runtime.ImplicitHook must be seeded when IsRoot fallback activates reachability")
+		}
+		if rpk, ok := pf.PkgFacts("runtime"); !ok || !rpk.Reachable {
+			t.Fatalf("runtime PkgFacts = (%+v, %v), want Reachable=true", rpk, ok)
+		}
+	})
+
+	t.Run("UnmatchedEntryIDFallsBackConservatively", func(t *testing.T) {
+		// Non-empty summaries where opts.EntryID does not match any PkgPath
+		// (e.g. typo or variant mismatch app vs app.test) MUST retain all
+		// packages/functions/inits and runtime caps conservatively rather than
+		// silently pruning the entire program.
+		app := &goir.RawSummary{
+			PkgPath: "app",
+			Reach:   &goir.ReachSummary{InitPure: true},
+			Funcs:   []goir.FuncSummary{{Sym: "app.Run", DirectCalls: []string{"dep.Work"}}},
+		}
+		dep := &goir.RawSummary{
+			PkgPath: "dep",
+			Reach:   &goir.ReachSummary{InitPure: true},
+			Funcs:   []goir.FuncSummary{{Sym: "dep.Work"}},
+		}
+		pf := Analyze([]*goir.RawSummary{app, dep}, PlanOptions{
+			EntryID:         "app.test", // Absent from summaries!
+			BuildConfigSalt: salt,
+		})
+		for _, pkg := range []string{"app", "dep"} {
+			pk, ok := pf.PkgFacts(pkg)
+			if !ok || !pk.Reachable || !pk.ReachableInit {
+				t.Fatalf("unmatched EntryID pruned %s: (%+v, %v), want Reachable=true, ReachableInit=true", pkg, pk, ok)
+			}
+		}
+		for _, sym := range []string{"app.Run", "dep.Work"} {
+			if !pf.Func(sym).Reachable() {
+				t.Fatalf("unmatched EntryID pruned function %s", sym)
+			}
+		}
+		if !pf.ProgramCaps().NeedsAllMethodTables() || pf.ProgramCaps().RuntimeInitFlags != goir.AllRuntimeInit {
+			t.Fatalf("unmatched EntryID caps = %+v, want NeedsAllMethodTables=true & AllRuntimeInit", pf.ProgramCaps())
+		}
+	})
+
+	t.Run("UnreachableFuncIsConservativeAndSliceHashImmuneToDeadCallee", func(t *testing.T) {
+		// Dead functions in a reachable package MUST expose conservative
+		// unknownFuncFacts via Func(sym) even if a caller does not check Reachable(),
+		// while leaving the package's SliceHash completely immune to edits of dead callees.
+		makeSums := func(deadCalleeSusp bool) []*goir.RawSummary {
+			return []*goir.RawSummary{
+				{
+					PkgPath: "app",
+					Reach:   &goir.ReachSummary{InitPure: true},
+					Funcs: []goir.FuncSummary{
+						{Sym: "app.main", IsRoot: true},
+						{Sym: "app.deadCaller", DirectCalls: []string{"deadpkg.Target"}},
+						{Sym: "app.deadPureLeaf", Escape: goir.LocalEscape{NoEscapeParamMask: 1 << 0}},
+					},
+				},
+				{
+					PkgPath: "deadpkg",
+					Reach:   &goir.ReachSummary{InitPure: true},
+					Funcs: []goir.FuncSummary{
+						{Sym: "deadpkg.Target", LocalSuspend: deadCalleeSusp, LocalSafepoint: deadCalleeSusp},
+					},
+				},
+			}
+		}
+		pf0 := Analyze(makeSums(false), PlanOptions{EntryID: "app", BuildConfigSalt: salt})
+		pf1 := Analyze(makeSums(true), PlanOptions{EntryID: "app", BuildConfigSalt: salt})
+
+		for _, sym := range []string{"app.deadCaller", "app.deadPureLeaf"} {
+			ff := pf0.Func(sym)
+			if ff.Reachable() || !ff.MaySuspend() || !ff.MaySafepoint() || ff.IsPureLeaf() || ff.Escape().Known() {
+				t.Fatalf("unreachable %s must expose conservative unknownFuncFacts, got reach=%v susp=%v sp=%v leaf=%v escKnown=%v",
+					sym, ff.Reachable(), ff.MaySuspend(), ff.MaySafepoint(), ff.IsPureLeaf(), ff.Escape().Known())
+			}
+		}
+		if pf0.SliceHash("app") != pf1.SliceHash("app") {
+			t.Fatal("editing unreachable callee deadpkg.Target perturbed reachable app SliceHash")
+		}
+	})
+
+	t.Run("InvertedFactoryIndexEdgeCasesAndScale", func(t *testing.T) {
+		const (
+			slotA = "I.A#0"
+			slotB = "I.B#0"
+			n     = 256
+		)
+		funcs := make([]goir.FuncSummary, 0, n+5)
+		impls := make([]goir.IfaceImpl, 0, n+5)
+		calls := make([]string, 0, n+4)
+		slots := make([]string, 0, n+2)
+
+		// Generic receiver with parens inside type argument, exact shadowing promoted, and ambiguous match.
+		funcs = append(funcs,
+			goir.FuncSummary{Sym: "f.NewGeneric", FactoryReturnType: "(*pkg.Box[func()])"},
+			goir.FuncSummary{Sym: "f.NewShadow", FactoryReturnType: "*pkg.Both"},
+			goir.FuncSummary{Sym: "f.NewAmbig", FactoryReturnType: "*pkg.Ambig"},
+		)
+		calls = append(calls, "f.NewGeneric", "f.NewShadow", "f.NewAmbig")
+		impls = append(impls,
+			goir.IfaceImpl{SlotKey: slotA, ConcreteMethod: "(*pkg.Box[func()]).M"},
+			goir.IfaceImpl{SlotKey: slotA, ConcreteMethod: "(*pkg.Both).M"},
+			goir.IfaceImpl{SlotKey: slotA, ConcreteMethod: "(pkg.Both).M"},
+			goir.IfaceImpl{SlotKey: slotB, ConcreteMethod: "(pkg.Ambig).M"},
+			goir.IfaceImpl{SlotKey: slotB, ConcreteMethod: "pkg.Ambig.M"},
+		)
+		slots = append(slots, slotA, slotB)
+
+		// 256 distinct factories across 256 distinct slots (65,536 Cartesian pairs, 256 linear matches).
+		for i := range n {
+			fSym := fmt.Sprintf("f.New%04d", i)
+			sl := fmt.Sprintf("S%04d.M#0", i)
+			mSym := fmt.Sprintf("(*pkg.T%04d).M", i)
+			funcs = append(funcs,
+				goir.FuncSummary{Sym: fSym, FactoryReturnType: fmt.Sprintf("*pkg.T%04d", i)},
+				goir.FuncSummary{Sym: mSym},
+			)
+			calls = append(calls, fSym)
+			slots = append(slots, sl)
+			impls = append(impls, goir.IfaceImpl{SlotKey: sl, ConcreteMethod: mSym})
+		}
+		funcs = append(funcs,
+			goir.FuncSummary{Sym: "(*pkg.Box[func()]).M"},
+			goir.FuncSummary{Sym: "(*pkg.Both).M"},
+			goir.FuncSummary{Sym: "(pkg.Both).M"},
+			goir.FuncSummary{Sym: "(pkg.Ambig).M"},
+			goir.FuncSummary{Sym: "pkg.Ambig.M"},
+			goir.FuncSummary{Sym: "app.main", IsRoot: true, DirectCalls: calls, IfaceCallSlots: slots},
+		)
+
+		pf := Analyze([]*goir.RawSummary{{
+			PkgPath:    "app",
+			Reach:      &goir.ReachSummary{InitPure: true},
+			Funcs:      funcs,
+			BoxedImpls: impls,
+		}}, PlanOptions{EntryID: "app", BuildConfigSalt: salt})
+
+		if tgt, ok := pf.FactoryMethod("f.NewGeneric", slotA); !ok || tgt != "(*pkg.Box[func()]).M" {
+			t.Fatalf("generic factory = (%q, %v), want ((*pkg.Box[func()]).M, true)", tgt, ok)
+		}
+		if tgt, ok := pf.FactoryMethod("f.NewShadow", slotA); !ok || tgt != "(*pkg.Both).M" {
+			t.Fatalf("exact-over-promoted factory = (%q, %v), want ((*pkg.Both).M, true)", tgt, ok)
+		}
+		if tgt, ok := pf.FactoryMethod("f.NewAmbig", slotB); ok {
+			t.Fatalf("ambiguous promoted factory must be omitted, got %q", tgt)
+		}
+		for _, i := range []int{0, 1, n / 2, n - 1} {
+			fSym := fmt.Sprintf("f.New%04d", i)
+			sl := fmt.Sprintf("S%04d.M#0", i)
+			want := fmt.Sprintf("(*pkg.T%04d).M", i)
+			if tgt, ok := pf.FactoryMethod(fSym, sl); !ok || tgt != want {
+				t.Fatalf("scale factory %s/%s = (%q, %v), want (%q, true)", fSym, sl, tgt, ok, want)
+			}
+		}
+	})
+}
+
 func TestAnalyzeOrderIndependenceAndChain4096(t *testing.T) {
 	salt := sha256.Sum256([]byte("order-indep-4096-v1"))
 
@@ -1170,9 +1355,48 @@ func TestPlanCacheFIFOEvictionBypassAndConcurrency(t *testing.T) {
 		t.Fatal("expected k3 retained")
 	}
 
-	// Replacing k2 keeps byte accounting exact.
+	// Replacing k2 keeps byte accounting exact and moves k2 to the back of the FIFO list.
 	if !cache.Put(k2, p2) || cache.Len() != 2 || cache.Bytes() != p2.EstimatedBytes()+p3.EstimatedBytes() {
 		t.Fatalf("replace accounting mismatch: len=%d bytes=%d", cache.Len(), cache.Bytes())
+	}
+
+	// Regression: re-Putting one key 1,000 times must NOT leak stale queue/list nodes.
+	countListNodes := func(c *PlanCache) int {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		n := 0
+		for cur := c.head; cur != nil; cur = cur.next {
+			n++
+		}
+		return n
+	}
+	repCache := NewPlanCache(sz * 2)
+	repCache.Put(k1, p1)
+	repCache.Put(k2, p2)
+	for range 1000 {
+		if !repCache.Put(k1, p1) {
+			t.Fatal("re-Put of existing fitting key unexpectedly returned false")
+		}
+	}
+	if repCache.Len() != 2 || repCache.Bytes() != p1.EstimatedBytes()+p2.EstimatedBytes() {
+		t.Fatalf("after 1000 replaces: len=%d bytes=%d, want len=2 bytes=%d",
+			repCache.Len(), repCache.Bytes(), p1.EstimatedBytes()+p2.EstimatedBytes())
+	}
+	if nodes := countListNodes(repCache); nodes != 2 {
+		t.Fatalf("after 1000 replaces: internal FIFO list leaked nodes: got %d, want 2", nodes)
+	}
+	// Because k1 was moved to the back on replace, inserting k3 evicts k2 (now oldest) and keeps k1!
+	if !repCache.Put(k3, p3) {
+		t.Fatal("expected k3 to fit after evicting oldest k2")
+	}
+	if _, ok := repCache.Get(k2); ok {
+		t.Fatal("expected k2 (oldest after k1 replace) to be evicted")
+	}
+	if _, ok := repCache.Get(k1); !ok {
+		t.Fatal("expected refreshed k1 to remain cached")
+	}
+	if nodes := countListNodes(repCache); nodes != 2 {
+		t.Fatalf("after eviction: internal FIFO list length = %d, want 2", nodes)
 	}
 
 	// Concurrent Get/Put under -race.

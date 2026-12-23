@@ -138,15 +138,12 @@ func (p *ProgramFacts) EstimatedBytes() int64 {
 	return n
 }
 
-type planCacheEntry struct {
+type planCacheNode struct {
+	key   [32]byte
 	facts *ProgramFacts
 	size  int64
-	seq   uint64
-}
-
-type planQueueItem struct {
-	key [32]byte
-	seq uint64
+	prev  *planCacheNode
+	next  *planCacheNode
 }
 
 // PlanCache is a concurrency-safe, byte-bounded FIFO cache mapping PlanKey
@@ -156,16 +153,41 @@ type PlanCache struct {
 	mu       sync.Mutex
 	maxBytes int64
 	curBytes int64
-	nextSeq  uint64
-	entries  map[[32]byte]planCacheEntry
-	queue    []planQueueItem
-	head     int
+	entries  map[[32]byte]*planCacheNode
+	head     *planCacheNode // Oldest entry (evicted first)
+	tail     *planCacheNode // Newest entry
 }
 
 // NewPlanCache returns a FIFO plan cache bounded by maxBytes.
 // A non-positive maxBytes disables caching.
 func NewPlanCache(maxBytes int64) *PlanCache {
 	return &PlanCache{maxBytes: maxBytes}
+}
+
+func (c *PlanCache) unlink(n *planCacheNode) {
+	if n.prev != nil {
+		n.prev.next = n.next
+	} else {
+		c.head = n.next
+	}
+	if n.next != nil {
+		n.next.prev = n.prev
+	} else {
+		c.tail = n.prev
+	}
+	n.prev = nil
+	n.next = nil
+}
+
+func (c *PlanCache) pushBack(n *planCacheNode) {
+	n.prev = c.tail
+	n.next = nil
+	if c.tail != nil {
+		c.tail.next = n
+	} else {
+		c.head = n
+	}
+	c.tail = n
 }
 
 // Get returns the cached frozen ProgramFacts for key, if present.
@@ -175,17 +197,18 @@ func (c *PlanCache) Get(key [32]byte) (*ProgramFacts, bool) {
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	e, ok := c.entries[key]
+	n, ok := c.entries[key]
 	if !ok {
 		return nil, false
 	}
-	return e.facts, true
+	return n.facts, true
 }
 
 // Put stores facts under key when its estimated size fits within the cache
-// budget, evicting oldest entries in FIFO order as needed. Returns true if
-// stored, or false if caching is disabled, facts is nil, or the entry exceeds
-// maxBytes (bypassing storage).
+// budget, evicting oldest entries in FIFO order as needed. Re-putting an
+// existing key updates it in place and moves it to the back of the FIFO list
+// with zero stale queue growth. Returns true if stored, or false if caching is
+// disabled, facts is nil, or the entry exceeds maxBytes (bypassing storage).
 func (c *PlanCache) Put(key [32]byte, facts *ProgramFacts) bool {
 	if c == nil || c.maxBytes <= 0 || facts == nil {
 		return false
@@ -201,31 +224,28 @@ func (c *PlanCache) Put(key [32]byte, facts *ProgramFacts) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.entries == nil {
-		c.entries = make(map[[32]byte]planCacheEntry)
+		c.entries = make(map[[32]byte]*planCacheNode)
 	}
+	var node *planCacheNode
 	if prev, ok := c.entries[key]; ok {
+		c.unlink(prev)
 		c.curBytes -= prev.size
 		delete(c.entries, key)
+		prev.facts = facts
+		prev.size = size
+		node = prev
+	} else {
+		node = &planCacheNode{key: key, facts: facts, size: size}
 	}
-	for c.curBytes+size > c.maxBytes && c.head < len(c.queue) {
-		item := c.queue[c.head]
-		c.head++
-		if e, ok := c.entries[item.key]; ok && e.seq == item.seq {
-			delete(c.entries, item.key)
-			c.curBytes -= e.size
-		}
+	for c.curBytes+size > c.maxBytes && c.head != nil {
+		old := c.head
+		c.unlink(old)
+		delete(c.entries, old.key)
+		c.curBytes -= old.size
 	}
-	c.nextSeq++
-	seq := c.nextSeq
-	c.entries[key] = planCacheEntry{facts: facts, size: size, seq: seq}
+	c.pushBack(node)
+	c.entries[key] = node
 	c.curBytes += size
-	c.queue = append(c.queue, planQueueItem{key: key, seq: seq})
-	if c.head > 64 && c.head*2 >= len(c.queue) {
-		rem := copy(c.queue, c.queue[c.head:])
-		clear(c.queue[rem:])
-		c.queue = c.queue[:rem]
-		c.head = 0
-	}
 	return true
 }
 

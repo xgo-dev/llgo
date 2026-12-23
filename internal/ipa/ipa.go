@@ -29,15 +29,20 @@ import (
 	"github.com/xgo-dev/llgo/internal/goir"
 )
 
-// EscapeSummary captures interprocedural escape, read-only, and per-return-slot
-// aliasing facts for a function or interface method.
+// EscapeSummary captures escape, read-only, and per-return-slot aliasing facts
+// published by Stage 3 IPA for a function (normalized from its Stage 2
+// goir.LocalEscape summary) or a closed-world interface method slot (computed
+// as the sound lattice meet across all live concrete implementations of that
+// slot). Stage 4 escape analysis applies these summaries against SSA call-site
+// arguments.
 //
-// Its zero value (known == false) represents a missing or unresolved summary
-// (such as an unindexed external callee or an unspecialized interface slot) and
-// answers every query conservatively: every parameter and closure-env field
-// escapes, may be mutated, lacks exact return-slot precision, and may alias any
-// non-negative return slot. Summaries constructed from a real goir.LocalEscape
-// via escapeSummaryFromLocal set known == true.
+// Its zero value (known == false) represents a missing, unreachable, or
+// unresolved summary (such as an unindexed external callee, a pruned function,
+// or an open-world / shared-stdlib interface slot) and answers every query
+// conservatively: every parameter and closure-env field escapes, may be
+// mutated, lacks exact return-slot precision, and may alias any non-negative
+// return slot. Summaries constructed from a real goir.LocalEscape via
+// escapeSummaryFromLocal set known == true.
 type EscapeSummary struct {
 	known                bool
 	noEscapeParamMask    uint64
@@ -222,10 +227,13 @@ var unknownFuncFacts = FuncFacts{
 	maySafepoint: true,
 }
 
-// Func returns the resolved FuncFacts for sym. If p is nil or sym has no
-// recorded summary in p, Func returns conservative unknownFuncFacts
-// (MaySuspend=true, MaySafepoint=true, IsPureLeaf=false, all params escaping)
-// so call-site consumers never mistake an unknown callee for a pure leaf.
+// Func returns the resolved FuncFacts for sym. If p is nil, sym is missing
+// from p, or Analyze proved sym unreachable (Reachable() == false), Func
+// returns conservative unknownFuncFacts (Reachable=false, MaySuspend=true,
+// MaySafepoint=true, IsPureLeaf=false, Escape().Known()==false) so consumers
+// never mistake an unknown or pruned function for a pure leaf even if they do
+// not inspect Reachable() first. Callers should still check Reachable() to
+// distinguish live functions from pruned dead code.
 func (p *ProgramFacts) Func(sym string) FuncFacts {
 	if p == nil {
 		return unknownFuncFacts
@@ -775,11 +783,13 @@ func NewFactsFromSummariesWithOptions(summaries []*goir.RawSummary, opts PlanOpt
 	return pf
 }
 
-// Analyze runs the Stage 3 fixed-point over frozen L2 RawSummary slices (zero IR mutation),
-// propagating FuncSummary.DirectCalls, IfaceCallSlots, HasIndirectCall, LocalSuspend,
-// LocalSafepoint, HasLoop, Escape, FactoryReturnType, and BoxedImpls to compute exact
-// Reachable, MaySuspend, MaySafepoint, IsPureLeaf, EscapeSummary, RTA/WPD facts, and
-// per-package SliceHash assumption digests.
+// Analyze runs the Stage 3 pure-metadata whole-program fixed-point over frozen
+// L2 RawSummary slices (zero IR mutation), solving reachability, closed-world
+// RTA and factory-return devirtualization, transitive MaySuspend/MaySafepoint
+// and IsPureLeaf closures, closed-world interface-slot EscapeSummary lattice
+// meets (publishing Stage 2 local summaries for reachable functions), inline
+// candidate publication, initializer pruning, runtime capability aggregation,
+// and per-package SliceHash assumption digests.
 // Functions with HasIndirectCall == true (unknown function-value targets) conservatively
 // propagate MaySafepoint = true and MaySuspend = true.
 func Analyze(summaries []*goir.RawSummary, opts PlanOptions) *ProgramFacts {
