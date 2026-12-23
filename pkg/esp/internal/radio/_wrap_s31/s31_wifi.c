@@ -695,7 +695,35 @@ int32_t llgo_bss_direct_connect(const uint8_t *bssid6, int32_t channel) {
     /* cnx_connect_to_bss itself is a blob-local symbol, but the exported
      * cnx_csa_fn_process hands it the pending-bss anchor at 0x2f02cfd8
      * and clears the anchor after the call - park the snapshot there and
-     * let the exported entry drive the connect. */
+     * let the exported entry drive the connect.
+     *
+     * cnx_csa_fn_process reads the channel from g_ic+496/497 (the cnx
+     * state the scan-match path fills before parking the anchor), and
+     * cnx_connect_to_bss compares bss->171 with the chm current channel:
+     * equal takes the direct cnx_connect_op path, different goes through
+     * chm_acquire_lock and hangs the caller in this bare-metal env (the
+     * dc6 boot died inside it). So put the PHY and the chm bookkeeping
+     * on the target channel first - same-channel delivery every time. */
+    *(volatile uint8_t *)(uintptr_t)(g_ic + 496u) = (uint8_t)channel;
+    *(volatile uint8_t *)(uintptr_t)(g_ic + 497u) = 0u;
+    /* read-only look at the ROM GetAccess instance table (0x2f07f824,
+     * 56-byte stride; *(2f84ffe0) IS this table's base so no writes here
+     * - the v12 self-referential fill is retracted). */
+    for (uint32_t i = 0; i < 6u; i++) {
+        volatile uint32_t *ent =
+            (volatile uint32_t *)(uintptr_t)(0x2f07f824u + 56u * i);
+        ets_printf("[txqreg] q%u w0=%08x w52=%08x\n", (unsigned)i,
+                   (unsigned)ent[0],
+                   (unsigned)*(volatile uint32_t *)(uintptr_t)((uint8_t *)ent + 52u));
+    }
+    extern int phy_change_channel(uint8_t, uint8_t, uint8_t);
+    extern void *chm_get_chan_info(uint8_t);
+    extern void chm_set_current_channel(void *);
+    extern void *chm_get_current_channel(void);
+    phy_change_channel((uint8_t)channel, 0u, 0u);
+    chm_set_current_channel(chm_get_chan_info((uint8_t)channel));
+    ets_printf("[dc] pre-csa ch=%d cur=%d\n", (int)channel,
+               (int)*(volatile uint8_t *)chm_get_current_channel());
     extern void cnx_csa_fn_process(void);
     *(volatile uint32_t *)0x2f02cfd8u = (uint32_t)(uintptr_t)s_bss_snap[slot];
     llgo_txchain_report();
@@ -734,10 +762,29 @@ int32_t llgo_bss_direct_connect(const uint8_t *bssid6, int32_t channel) {
         ets_printf("[waitq] ac=%u head=%08x\n", (unsigned)ac, (unsigned)head);
     }
     ets_printf("[waitq] ptx=%08x ac-chooser=%u\n", (unsigned)ptx, (unsigned)acv);
-    extern void hal_mac_txq_enable(int32_t);
-    hal_mac_txq_enable(3);
-    hal_mac_txq_enable(4);
-    ets_printf("[arm] txq3/4 enabled, waiting 300ms\n");
+    /* hal_mac_txq_enable takes a txq handle pointer, not a number (the
+     * v10 call dereferenced 3 and faulted). Its real effect is arming
+     * the txop grant bits (30:31) in the queue's MMIO register at
+     * 0x20104d70 - q*16; do that directly for the mgmt queues q3..q5. */
+    for (uint32_t q = 3; q < 6u; q++) {
+        volatile uint32_t *txop = (volatile uint32_t *)(uintptr_t)(0x20104d70u - q * 16u);
+        uint32_t before = *txop;
+        *txop = before | 0xc0000000u;
+        ets_printf("[arm] q%u %08x -> %08x\n", (unsigned)q,
+                   (unsigned)before, (unsigned)*txop);
+    }
+    ets_printf("[arm] q3/q5 txop bits set, kicking ppProcessTxQ\n");
+    /* nobody posts the TXQ service in this bare-metal boot (sig6 =
+     * ioctl, sig7 = timer - neither drains the parked frame). Kick the
+     * ROM ppProcessTxQ for every queue by hand: it pulls the frame via
+     * ppSearchTxframe and converges into lmacTxFrame -> lmacSetTxFrame. */
+    extern int32_t ppProcessTxQ(int32_t);
+    for (uint32_t q = 0; q < 5u; q++) {
+        int32_t rc = ppProcessTxQ((int32_t)q);
+        ets_printf("[kick] q%u rc=%d txf=%u waitq0=%08x\n", (unsigned)q,
+                   (int)rc, (unsigned)s_txframe_cnt,
+                   (unsigned)*(volatile uint32_t *)(uintptr_t)(ptx + 36u));
+    }
     extern void ets_delay_us(uint32_t);
     ets_delay_us(300 * 1000u);
     for (uint32_t ac = 0; ac < 6u; ac++) {
