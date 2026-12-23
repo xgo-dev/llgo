@@ -12,8 +12,8 @@
 `internal/backend` and `internal/backend/llvm` import **ONLY `internal/lir` and `target`** — zero visibility into `types`, `packages`, `internal/goir`, `internal/opt`, `internal/coro`, or `internal/lower`.
 
 The exact backend contract (`Options`, `CompileOutput`, `Backend.CompileCGU(cgu *lir.CGU, opts Options)`) and target spec (`Spec`, `Caps`, `JSONTargetSpec`) are defined in:
-- [internal/backend/backend.go](../../../internal/backend/backend.go)
-- [target/target.go](../../../target/target.go)
+- [internal/backend/backend.go](../../internal/backend/backend.go)
+- [target/target.go](../../target/target.go)
 
 ---
 
@@ -68,7 +68,7 @@ Both adapters expose a stable `Backend.ID()` and implementation/ABI `Fingerprint
 All cross-targets share the **exact same Go-first `internal/runtime/overlay` + swappable `internal/runtime/gc`** — zero per-platform duplicate C runtime trees.
 
 ### 5.1 WebAssembly — Four Orthogonal Zero-Asyncify Profiles & `wasmpack`
-Powered by Stage 5 `stackless` coroutines (eliminating Binaryen Asyncify completely) and `gc=linear`, preserving **`wasm-profile`** (ABI profile, e.g., `wasi`, `j32`, `j64`) and **`wasm-provider`** (host runtime provider, e.g., `wasi`, `gojs`, `emscripten`) as **independent inherited fields** in [target/target.go](../../../target/target.go) so custom targets retain their selected linker and worker host configuration:
+Powered by Stage 5 `stackless` coroutines (eliminating Binaryen Asyncify completely) and `gc=linear`, preserving **`wasm-profile`** (ABI profile, e.g., `wasi`, `j32`, `j64`) and **`wasm-provider`** (host runtime provider, e.g., `wasi`, `gojs`, `emscripten`) as **independent inherited fields** in [target/target.go](../../target/target.go) so custom targets retain their selected linker and worker host configuration:
 1. **`wasi` (`wasip1/wasm`, provider `wasi`)**: Standard WASI Preview 1 + extended syscalls, linked with `wasm-ld --gc-sections`, supporting `//go:wasmimport` and `//go:wasmexport` (~1.9–14 KB stripped binaries).
 2. **`gojs` (`js/wasm`, profile `j32` + provider `gojs`, Zero-`emcc` / Zero-Binaryen)**: Lightweight standalone JS glue runtime (~11.8 KB vs. >1.8 MB in Stock Go) with a zero-dependency Node.js/browser host runner that refreshes `exports.memory.buffer` views automatically across `memory.grow`.
 3. **`emscripten` (profile `j32` + provider `emscripten`)**: Full Emscripten browser/C-interop integration.
@@ -91,7 +91,7 @@ Powered by `stackless` coroutines and `gc=tiny` (dynamic SRAM 16B bitmap) or `gc
 ---
 
 ## 6. Unified Debugging & Binary Inspection Ecosystem
-- **Full DWARF v5 (`internal/dwarfgen`)**: Accurate line tables, `InlTree` inline call stacks, and coroutine frame variable mapping (`DW_OP_plus_uconst` relative to frame pointer), attached strictly on Layer-2 `lir` via [internal/dwarfgen/dwarfgen.go](../../../internal/dwarfgen/dwarfgen.go).
+- **Full DWARF v5 (`internal/dwarfgen`)**: Accurate line tables, `InlTree` inline call stacks, and coroutine frame variable mapping (`DW_OP_plus_uconst` relative to frame pointer), attached strictly on Layer-2 `lir` via [internal/dwarfgen/dwarfgen.go](../../internal/dwarfgen/dwarfgen.go).
 - **External `.pcln` & Stripped Binaries**: Optional detached `.pcln` symbol files for minimal production binaries with post-mortem symbolization (`llgo tool symbolize`).
 - **Unified `llgo debug` Command (4 Debug Backends)**:
   - Builds with DWARF and auto-dispatches across **Native** (`lldb` 18+ / Apple LLDB or GNU `gdb` 12+ with embedded Python `llgo_debug_plugin.py` providing `goroutines`, `go-bt`, and Go `string`/`slice`/`map`/`iface` pretty-printers), **Embedded** (OpenOCD + GDB remote), **WASI** (`wasmtime` DWARF), and **Browser** (built-in local HTTP server + SourceMap v3 / external DWARF DevTools session), alongside direct `llgo gdb` and `llgo lldb` subcommands.

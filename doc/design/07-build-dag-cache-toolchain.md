@@ -2,7 +2,7 @@
 
 > **Parent**: [00-architecture-overview.md](./00-architecture-overview.md)  
 > **Depends On**: Orchestrates Proposals `01`–`06`  
-> **Packages**: [toolchain/toolchain.go](../../../toolchain/toolchain.go) (public L1), [packages/packages.go](../../../packages/packages.go) (public L2), [build/build.go](../../../build/build.go) (public L3), [internal/dag/cache.go](../../../internal/dag/cache.go), `cmd/llgo`, `cmd/chore`
+> **Packages**: [toolchain/toolchain.go](../../toolchain/toolchain.go) (public L1), [packages/packages.go](../../packages/packages.go) (public L2), [build/build.go](../../build/build.go) (public L3), [internal/dag/cache.go](../../internal/dag/cache.go), `cmd/llgo`, `cmd/chore`
 
 ---
 
@@ -15,7 +15,7 @@ Deliver **faster-than-`go` cold and warm builds** on large Go repositories while
 ## 2. First-Class Public `toolchain` & Zero-LLVM `build` Decoupling
 
 ### 2.1 Split Lazy Toolchain Discovery (`toolchain/`)
-[toolchain/toolchain.go](../../../toolchain/toolchain.go) deliberately splits discovery into **two independent entry points** so frontend/IDE consumers (`packages`, `types`, `gopls`/LSP, `llcppg`) **never probe or download LLVM/Clang/SDK binaries**:
+[toolchain/toolchain.go](../../toolchain/toolchain.go) deliberately splits discovery into **two independent entry points** so frontend/IDE consumers (`packages`, `types`, `gopls`/LSP, `llcppg`) **never probe or download LLVM/Clang/SDK binaries**:
 - **`toolchain.ResolveGo(GoOptions) (*GoToolchain, error)`**: Pure-Go `GOROOT` / `GOTOOLCHAIN` discovery (zero LLVM probing):
   1. Explicit `GoOptions.GOROOT` / `GOROOT` env;
   2. `go.mod` `toolchain go1.X.Y` / `go 1.X` directives combined with `GOTOOLCHAIN` (`local` | `auto` | explicit version);
@@ -28,7 +28,7 @@ Deliver **faster-than-`go` cold and warm builds** on large Go repositories while
   - **Wasm & Embedded Toolchains**: Checksum-verified, file-locked auto-fetch for `wasi-sdk`, `emscripten`, `esp-clang` (Xtensa), ARM/RISC-V bare-metal toolchains, and QEMU emulators.
 
 ### 2.2 How `build.Session` Invokes LLVM with Zero LLVM Transitive Dependencies
-Public [build/build.go](../../../build/build.go) never imports LLVM or CGo packages (enforced by [internal/arch_test.go](../../../internal/arch_test.go)). Execution is explicitly wired through `build.Config.Driver`:
+Public [build/build.go](../../build/build.go) never imports LLVM or CGo packages (enforced by [internal/arch_test.go](../../internal/arch_test.go)). Execution is explicitly wired through `build.Config.Driver`:
 1. **In-Process LLVM Driver**: `cmd/llgo` (or an embedder choosing to link LLVM in-process) explicitly passes a concrete `build.Driver` backed by `internal/dag` + `internal/backend/llvm`.
 2. **Pure-Go Out-of-Process Fallback (`build.ExecDriver(llgoBin)`)**: External pure-Go consumers (`xgo`, CI tools, IDEs on machines without LLVM C headers) construct a zero-CGo driver delegating builds/tests to an installed `llgo` binary.
 3. **Explicit Error (`build.ErrNoDriver`)**: Calling `Session.Build`/`Test` with `Driver == nil` fails explicitly rather than relying on hidden `init()` side effects.
@@ -115,7 +115,7 @@ Node Classes & Priority Order (highest priority first):
 1. **Non-Blocking Streaming Memory Release**: Because `packages.Config.LoadGraph` returns only lightweight metadata and file paths (5–20 ms), `internal/dag` runs Stage 1–2 per package in parallel and **immediately drops `*ast.File` and `*gotypes.Info` after Stage 2**, drops `goir` after Stage 6, and drops `lir` CGUs right after Stage 7 emits `.o`.
 2. **Pipelined `llgo test ./...` & Sound Cross-Test Artifact Sharing**: Test packages never wait for every other test package to finish compiling before running. As soon as test binary `pkgA.test` finishes linking, `RunTest(pkgA)` executes concurrently alongside remaining compilations:
    - **Always Shared Across All Test Binaries**: Stage 1 `L1 ExportData` and Stage 2 `Canonical goir.Package` + `L2 RawSummary` (100% program-independent).
-   - **Assumption-Keyed Sharing (`ProgramFacts.SliceHash`)**: Stage 4–7 `.o`/`.a` artifacts of a shared dependency `p` are reused between `a.test` and `b.test` **if and only if** `factsA.SliceHash("p") == factsB.SliceHash("p")` (verified by [internal/ipa/ipa_test.go](../../../internal/ipa/ipa_test.go)), preventing unsound reuse when `a.test` devirtualized an interface call in `p` that becomes polymorphic in `b.test`.
+   - **Assumption-Keyed Sharing (`ProgramFacts.SliceHash`)**: Stage 4–7 `.o`/`.a` artifacts of a shared dependency `p` are reused between `a.test` and `b.test` **if and only if** `factsA.SliceHash("p") == factsB.SliceHash("p")` (verified by [internal/ipa/ipa_test.go](../../internal/ipa/ipa_test.go)), preventing unsound reuse when `a.test` devirtualized an interface call in `p` that becomes polymorphic in `b.test`.
 3. **Critical-Path Weighting**: Nodes are prioritized by downstream fan-out and historical/estimated compile weight so heavy bottlenecks (`runtime`, `net/http`, `reflect`) start at `t = 0`, eliminating single-core straggler tails.
 4. **Dual-Tier Concurrency & Memory Backpressure**:
    - **Light Pool** (`GOMAXPROCS` workers): `packages.LoadGraph`, `parser`, `types.Check`, `goir`, `opt`, `coro`, `lower` (low RAM, high CPU parallelism).
@@ -154,7 +154,7 @@ Use the workloads and output checks from [the pinned benchcmp harness](https://g
 |---|---|
 | `fmt-literal` | Empty local and shared caches: cold wall time, packages entering Stage 2/codegen, stripped bytes, byte-identical output. Report a shared-stdlib warm start separately. |
 | `http-json` *(perf baseline)* | Keep unmodified pinned `http-json` source for apples-to-apples cold/warm wall time and stripped bytes against `llgo2@13f4a17`. From identical warm snapshots measure no edit, an entry constant edit (`buildRev`), a private dependency body edit, and an imported inline body edit, recording decoded packages, IPA runs, rebuilt CGUs, and links. |
-| `http-json-check` *(warm correctness + EH)* | Executable fixture [internal/dag/testdata/httpjsoncheck/main.go](../../../internal/dag/testdata/httpjsoncheck/main.go) (verified under stock Go by [internal/dag/httpjsoncheck_test.go](../../../internal/dag/httpjsoncheck_test.go)): **invokes** the registered JSON handler via `httptest`, asserts the serialized JSON `rev` changes across the entry constant edit (`buildRev=1` → `2`, catching stale-object reuse), and explicitly triggers and verifies a `panic`/`recover` handler path. |
+| `http-json-check` *(warm correctness + EH)* | Executable fixture [internal/dag/testdata/httpjsoncheck/main.go](../../internal/dag/testdata/httpjsoncheck/main.go) (verified under stock Go by [internal/dag/httpjsoncheck_test.go](../../internal/dag/httpjsoncheck_test.go)): **invokes** the registered JSON handler via `httptest`, asserts the serialized JSON `rev` changes across the entry constant edit (`buildRev=1` → `2`, catching stale-object reuse), and explicitly triggers and verifies a `panic`/`recover` handler path. |
 | `prod-async-svc-32w` | Throughput, P99 latency, allocations/op and a non-suspending control path with zero coroutine-frame allocations. |
 | `gc-live-500k` | Runtime peak RSS, GC pause and elapsed time. Separately sample peak compiler process-tree RSS including LLVM/linker children during cold builds of this case and `http-json`. |
 | `llgo2` regression gates *(ABI / cache / escape / GC / Stage 4 / large-agg / concurrent cold test)* | (1) 1-word `*funcval` layout (`unsafe.Sizeof(func())`, `struct { F func(); B byte }`, `func → any → func`, `reflect.Value.Call`); (2) consecutive `A → B → A` `-X dep.Version` warm builds verifying distinct outputs (`A`/`B`/`A`), L2 & unrelated L3 hits, and full hit on return to `A`; (3) double-entry shared-stdlib (`KeepAllSafeStd`) full-closure reuse across entries with different interface implementations (matching clean rebuilds bit-for-bit) AND partial-shared invalidation when a non-shared direct callee flips `MaySuspend`; (4) simultaneous cold start of two test binaries sharing an `ObjectKey` compiling strictly once via `dag.ObjectFlight` (plus leader panic/retry safety); (5) non-inlined cross-package read-only `[]byte(s)` (zero-copy) and 2-return-value selective pointer flow (`allocs/op`) with conservative coarse-summary fallback; (6) GC cold-branch shrink-wrap positive/negative cases (hot entry zero TLS/shadow-push when only cold branch has safepoint; entry push allowed when both branches need roots); (7) Stage 4 post-inline/closure cases (byte load/store combining, post-inline loop safepoint elimination, ordinary non-coro closure loop immutable-env hoisting); (8) large-array (`[4096]uint64`) by-address LIR shape + LLVM stage time & peak RSS. Also record standalone frontend load/typecheck allocs & peak RSS, dev-build LLVM vs. link wall-time breakdown, and per-workload Go-first runtime binary sizes (native `println`, `wasm-println`, and WASI app suite). |
