@@ -249,7 +249,25 @@ Phases 1–3 deliver the two LLVM adapters. Non-LLVM backends and mixed-backend 
 
 Architecture & key-algorithm formal verification is a **mandatory merge gate before implementation begins** (preserving the exact 28-package Go boundary enforced by `internal/arch_test.go`; Lean 4 proofs live in non-Go `verify/lean/` and Go checkers/models live in existing packages' `*_test.go` files).
 
-### 7.1 Completion Criteria
+### 7.1 Verification Scope, Evidence Tiers & Phase 0 Handoff
+
+The 8-group verification suite answers three concrete compiler-correctness questions before full implementation begins:
+1. **Semantic preservation across IR rewrites & lowering**: Do CFG/Phi folds (`KeepSucc`), memory-token chains, `BlockInvoke` unwind dominance, `Defer` ordering, large-aggregate lowering (`VerifyAggregateLimit`), and Go ABI layouts (`*funcval`, `sync/atomic.align64`, `CoroFrameABI`) preserve Go semantics?
+2. **Incremental cache soundness**: Across multi-entry and multi-application builds (`a.test` vs. `b.test`, `-ldflags -X`, shared stdlib `KeepAllSafeStd`, external `.a`, and open-world plugins), do production cache keys reuse artifacts whenever safe and invalidate whenever any consumed fact changes?
+3. **GC, coroutine, and C-interop safety**: Under concurrent interleavings of STW, C calls, C→Go callbacks, exception unwinding, `sysmon` retake, hybrid write barriers, scheduler parking/waking, and SwissMap iteration, can a live Go heap root be missed by the scanner or a wakeup be lost?
+
+Different verification methods establish **different strengths of evidence** — each tier states explicitly what it proves and what remains outside its scope:
+
+| Evidence Tier | What It Proves | What It Does **Not** Prove |
+|---|---|---|
+| **1. Lean 4 Core-Lib Proofs** (`8` files, `47` theorems, zero Mathlib) | Machine-checked mathematical soundness of abstract rules under explicit hypotheses (e.g. valid coloring ⇒ valid slot plan; `matchH2_64` zero false negatives; `CFence` epoch saturation; post-rounding `SliceGrow` overflow checks; cache projection soundness). | Does not prove that Go source code refines the abstract Lean model without encoding drift. |
+| **2. Bounded Go BFS State Models** (`internal/runtime/gc`, `internal/coro`, `internal/lower`) | Exhaustive safety invariants and reverse-BFS terminal-state reachability across **every** interleaving within declared bounds (e.g. 2M/1P/1 STW, SC memory ordering, no injected kernel spurious wakeups, `tokens <= waiters`, adversarial 3-step GC scanning). | Does not prove fairness-dependent liveness under arbitrary OS schedulers or weak-memory hardware fencing beyond SC. |
+| **3. Independent Production-API Checkers + Negative Mutants** (`internal/{goir,lir,liveness,ipa,dag,lower,coro}`) | Direct behavioral verification of implemented production APIs (`goir`, `lir`, `liveness.Analyze` at `4096`/`4097` roots, `ipa.PlanKey`/`ComputeSliceHash`/`NewFactsFromSummariesWithOptions`, `dag.ObjectKey`/`LinkKey`/`ObjectFlight`, `CGU.VerifyAggregateLimit`, `coro.FrameLayout.PtrBitmap`), proven sensitive via injected mutants that fail cleanly. | For unimplemented stages, checkers currently run against hand-built artifacts or reference models rather than compiler-generated IR. |
+| **4. Stock-Go External Ground Truth** (`go/types.SizesFor`, live `unsafe`/`sync/atomic`/`reflect`, `go build` fixtures) | Anchors Go-observable layout, reflection, `-ldflags -X`, and HTTP/recover behavior directly to stock Go so implementation and formal models cannot drift together from Go semantics. | Covers only the concrete types, target architectures, and behavioral fixtures explicitly included in the cross-checks. |
+
+**Verified Today vs. Phase 0 End-to-End Handoff**: Production API contracts (`goir`, `lir`, `liveness.Analyze`, `coro.FrameLayout`, `ipa` keys/propagation/escape summaries, `dag` cache keys/`ObjectFlight`, `packages.Graph.Prune`, and stock-Go ABI/fixture baselines) are verified live in CI today. Unimplemented stages — specifically `ipa.Analyze`, `coro.Lower`, `lower.Run`, and native NewGen compilation of `http-json-check` and the LLGo2 benchmark suite — remain Phase 0 deliverables; their first real compiler outputs plug directly into the existing checkers (such as `verifyLIRShadowFrameBalance`, `CGU.VerifyAggregateLimit`, and `verifyPropagationVector`) as executable acceptance gates.
+
+### 7.2 Completion Criteria
 1. **Explicit scope & assumptions**: Every Lean 4 theorem states its input hypotheses, compiles under `-DwarningAsError=true`, and appears in the explicit required-file and required-theorem manifests of `verify/lean/check.sh` (all 8 required `.lean` files verified present on full runs; 47 audited theorems restricted strictly to `{propext, Classical.choice, Quot.sound}` — zero `sorry`, zero `Lean.ofReduceBool`/`Lean.trustCompiler`, zero Mathlib). Every bounded explicit-state model states participant bounds, state bounds, memory ordering, and distinguishes "terminal state remains reachable from every reachable state" from fairness-dependent termination.
 2. **Mutant rejection**: Every checker, theorem suite, and protocol model includes negative mutants that violate each guarded property and fail with a readable input or minimal counterexample trace.
 3. **Real-API binding**: Implemented compiler contracts (`goir`, `lir`, `liveness`, `coro.FrameLayout.PtrBitmap`, `ipa.PlanKey`/`ComputeSliceHash`, `dag.ObjectKey`/`StartupConfig`/`LinkKey`, `packages.Graph.Prune`) are verified directly against their real Go APIs and real artifacts by independent checkers sharing zero algorithm code.
@@ -257,7 +275,7 @@ Architecture & key-algorithm formal verification is a **mandatory merge gate bef
 5. **Mandatory CI execution**: `.github/workflows/newgen.yml` runs three separate jobs (`newgen`, `formal-models`, and `lean4-proofs` pinned to `leanprover/lean4:v4.37.1`), treating any missing tool, warning, skipped check, missing manifest theorem, or disallowed axiom as a hard failure.
 6. **Stock-Go Observable-Equivalence Ground Truth**: Formal proofs and checkers prove internal consistency against a stated specification — they cannot by themselves catch a specification that diverges from Go. Every Go-observable ABI, layout, reflection, `-ldflags -X`, and runtime contract MUST therefore also be anchored directly to stock Go (`unsafe.Sizeof`/`Alignof`/`Offsetof` on live host Go, `go/types.SizesFor("gc", arch)`, and executable stock-Go reference fixtures such as `TestHTTPJSONCheckFixture` and `TestLDFlagsXStockGoBaseline`) so implementation and formal checks never drift together from Go semantics.
 
-### 7.2 Eight-Group Verification Acceptance Table
+### 7.3 Eight-Group Verification Acceptance Table
 
 | Group & Spec | Model Bounds & Assumptions | Verification Method | Bound Artifact / Code | CI Entrypoint |
 |---|---|---|---|---|

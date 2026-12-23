@@ -61,6 +61,31 @@ Warm builds maintain a local stat-to-SHA-256 index keyed by **`(dev, ino, ctime_
 
 Clean non-smudged entries hit the stat index. Measure the one-line `http-json` rebuild under the migration gate below; the proposed ~150–200 ms is a target.
 
+### Multi-Application Concurrent Builds, Conflict Isolation & Cross-Process Cache Reuse
+
+Modeled directly on official Go's `cmd/go/internal/cache`, `cmd/go/internal/lockedfile`, and `cmd/go/internal/work` (adapted where LLVM codegen and Stage 3 IPA change the cost trade-off), multiple `llgo build` / `llgo test` invocations running simultaneously on the same machine MUST never corrupt artifacts, clash on output files, or needlessly duplicate heavy builds:
+
+1. **Per-Invocation Private `WorkDir` & Atomic Final Output Publishing**:
+   - Every build session creates a private temporary directory (`$GOTMPDIR/llgo-build*`, matching `cmd/go`'s `Builder.WorkDir`) for all CGo intermediates, temporary object/bitcode files, and linker response files. Two concurrent builds never write to the same scratch path.
+   - Final user-requested outputs (`-o <path>`) are written to a sibling temp file in the destination directory and committed via atomic `os.Rename`, preventing partially written executables and `ETXTBSY` races when one process executes a binary while another rebuilds it.
+2. **Two-Tier Content-Addressed On-Disk Cache (`ActionID -> OutputID`, 256 Shards `00..ff`)**:
+   - Mirrors `GOCACHE` by separating mutable action index entries (`<ActionID>-a`) from immutable content-addressed payload files (`<OutputID>-d`, hashed by SHA-256 of payload bytes) across `00`–`ff` subdirectories:
+     - **Publish Order & Atomicity**: Payload `<OutputID>-d` is written via same-directory `CreateTemp` → full SHA-256 check → `Close` → atomic `os.Rename` **before** publishing `<ActionID>-a` (also via temp + atomic `os.Rename`, improving on in-place `OpenFile`/`Truncate` against crashes and concurrent `os.Remove`). Any reader observing `<ActionID>-a` is guaranteed to see a complete, verified `<OutputID>-d` (treating `ETXTBSY` on an already-present executable content file as a clean hit, matching `cmd/go`).
+     - **Zero-Copy Artifact Handles**: Cache lookups return immutable `ArtifactRef{Path string, Digest [32]byte}` handles pointing directly to `<OutputID>-d` (matching `cmd/go`'s `cache.GetFile` / `OutputFile` and `llgo2`'s `DoObj`), avoiding per-waiter multi-megabyte `[]byte` copies.
+3. **In-Process & Cross-Process Deduplication (Avoiding Both Deadlocks and Heavy Duplicate Compiles)**:
+   - **In-process** (e.g. `llgo test ./...`, `llgo build ./cmd/a ./cmd/b`): Unified DAG action merging (`actionCache`) plus `dag.ObjectFlight` guarantee any identical `ObjectKey` compiles strictly once per session.
+   - **Cross-process ordinary user packages (L1/L2/L3)**: Follows `cmd/go`'s lock-free principle — no coarse global build lock across processes (preventing cross-process deadlocks and slow-peer head-of-line blocking). Atomic temp+rename guarantees zero cache corruption even if two processes race on the exact same user package during a brief cold window.
+   - **Cross-process heavy shared artifacts (`runtime` sharded `.a`, `KeepAllSafeStd` stdlib `.o`, toolchain/SDK downloads)**: Because cold-compiling `runtime` or `net/http` with LLVM `-O2` is far heavier than `cmd/compile`, heavy shared keys coordinate across processes via per-key OS file locks (`flock` / `LockFileEx`, automatically released by the OS kernel on crash or `SIGKILL`, leaving zero stale lock files) with a **lock → re-check cache → compile-on-miss → atomic publish** sequence. Two concurrent cold builds of `app1` and `app2` therefore compile shared `runtime` and safe-stdlib packages once and reuse the published artifacts immediately.
+4. **Safe Concurrent Cache Expiration (`Trim`)**:
+   - Follows `cmd/go/internal/cache.DiskCache.Trim` invariants so one process trimming the cache never deletes files in active use by another concurrent build:
+     - `markUsed` throttles `os.Chtimes` updates to at most once per `mtimeInterval` (`1h`) to avoid inode-write storms;
+     - `trim.txt` is updated **before** scanning via `lockedfile.Transform` (checking `trimInterval = 24h`) so simultaneous CI jobs do not stampede into duplicate directory trims;
+     - Eviction deletes only entries whose `mtime` is older than `now - trimLimit - mtimeInterval` (default `5 days + 1h`), guaranteeing any file recently `Get` or `Put` by a live sibling process survives until that process exits.
+5. **Cross-Application Reuse Matrix, Reproducibility Audit & `LLGOCACHEPROG`**:
+   - **Maximum Reuse Across Concurrent Applications (`app1` & `app2`)**: L1 `ExportData` and L2 `Canonical goir`/`RawSummary` are 100% shared across all apps, tests, and `-ldflags -X` variants; L3 `KeepAllSafeStd` packages share one `.o` whenever consumed direct-callee facts and whole-program codegen flags (`HasCCallback`, build config) match; ordinary L3 packages share across apps whenever `ProgramFacts.SliceHash(pkgPath)` matches; L4 precompiled `runtime` `.a` and ThinLTO disk caches share across projects bucketed by `Target+Coro+GC+Opt+GoMinor`.
+   - **Reproducibility Verification (`-verify-cache` / `LLGODEBUG=cacheverify=1`)**: Mirrors `GODEBUG=gocacheverify=1` — forces `Get` misses and verifies on `Put` that recomputed `OutputID` and `Size` match existing entries, catching non-deterministic IR/CGU emission or missing cache-key inputs in CI.
+   - **External / Remote Cache Protocol (`LLGOCACHEPROG`)**: Supports the Go 1.24+ `GOCACHEPROG` JSON-over-stdio protocol so CI farms and multi-container builds can plug in shared remote or daemon-backed caches with zero changes to compiler stages.
+
 ---
 
 ## 4. Deterministic `lir`-Level SSA CGU Sharding
