@@ -265,6 +265,15 @@ func (p *Package) Diagnostics() []diag.Diagnostic {
 	return slices.Clone(p.diags)
 }
 
+// Sizes returns the frozen target go/types.Sizes used to check p, including all
+// validated //llgo:cdecl and //llgo:stdcall calling-convention widths.
+func (p *Package) Sizes() gotypes.Sizes {
+	if p == nil || p.sizer == nil {
+		return nil
+	}
+	return p.sizer
+}
+
 // Type returns a read-only OO query handle for any non-nil stdlib go/types.Type.
 // Passing nil returns nil (all *Type query methods are also nil-receiver safe).
 func (p *Package) Type(t gotypes.Type) *Type {
@@ -277,7 +286,7 @@ func (p *Package) Type(t gotypes.Type) *Type {
 			return &cp
 		}
 		if p.sizer != nil {
-			return p.sizer.buildTypeHandle(p, t)
+			return p.sizer.cachedTypeHandle(p, t)
 		}
 	}
 	return &Type{raw: t, pkg: p}

@@ -5,6 +5,8 @@ import (
 	"maps"
 	"math"
 	"runtime"
+	"slices"
+	"sync"
 
 	"github.com/xgo-dev/llgo/directive"
 	"github.com/xgo-dev/llgo/target"
@@ -17,15 +19,20 @@ type typeKey struct {
 
 type exportMetadataProvider interface {
 	lookupCallConv(pkgPath, name string) (directive.CallConv, bool)
+	pkgCallConvs(pkgPath string) map[string]directive.CallConv
 }
 
-// targetSizes implements go/types.Sizes using LLGo's exact target physical ABI rules:
-//   - Ordinary Go functions are 1-word *funcval (matching official Go and goir).
-//   - Native //llgo:cdecl and //llgo:stdcall function pointers are 1 physical pointer word.
+// targetSizes implements go/types.Sizes using LLGo NewGen's target physical ABI rules
+// (aligned with internal/goir/type.go):
+//   - Ordinary Go functions are 1-word *funcval (WordSize, matching official Go and goir).
+//   - Native //llgo:cdecl and //llgo:stdcall function pointer types are 1 physical pointer
+//     word (PtrSize, matching goir.Package.AddFuncType across LP64, ILP32, and Wasm32/64;
+//     structs.HostLayout does not alter callback field widths relative to ordinary structs).
 //   - sync/atomic.align64 and internal/runtime/atomic.align64 force 8-byte alignment
 //     even on 32-bit architectures (e.g. linux/386).
-//   - structs.HostLayout structs apply target C-ABI scalar alignment rules without
-//     narrowing addressable Go field storage widths.
+//   - structs.HostLayout structs apply target C-ABI scalar alignment rules strictly to
+//     direct fields of the marked struct without leaking to containing or nested structs
+//     and without narrowing addressable Go pointer/word storage widths.
 type targetSizes struct {
 	goos         string
 	goarch       string
@@ -37,10 +44,20 @@ type targetSizes struct {
 	hostI64Align int64
 	callConvs    map[typeKey]directive.CallConv
 	extMeta      exportMetadataProvider // Cleared before freezing Package
+
+	// Concurrency-safe memo tables populated lazily. Never copied on freeze().
+	markerMemo sync.Map // gotypes.Type -> bool
+	structMemo sync.Map // *gotypes.Struct -> LayoutInfo
+	typeMemo   sync.Map // gotypes.Type -> *Type
 }
 
-// SizesFor returns a go/types.Sizes implementation matching LLGo's target ABI layout
-// for spec (defaulting to the host platform when spec is nil).
+// SizesFor returns a standalone go/types.Sizes implementation matching LLGo's target
+// Go ABI, structs.HostLayout, and sync/atomic.align64 layout rules for spec (defaulting
+// to the host platform when spec is nil).
+//
+// Because SizesFor has no directive metadata, standalone queries treat all function types
+// as CallConvGo (WordSize). To account for //llgo:cdecl and //llgo:stdcall native function
+// pointer widths (e.g. 4-byte PtrSize on wasm32), use (*Config).Check and (*Package).Sizes().
 func SizesFor(spec *target.Spec) gotypes.Sizes {
 	return newTargetSizes(spec, nil, nil)
 }
@@ -117,19 +134,20 @@ func newTargetSizes(
 	}
 }
 
-// freeze detaches any transient importer hooks and freezes a clean copy of callConvs.
-func (s *targetSizes) freeze(extra map[typeKey]directive.CallConv) *targetSizes {
-	cp := *s
-	cp.extMeta = nil
-	if len(s.callConvs) > 0 || len(extra) > 0 {
-		merged := make(map[typeKey]directive.CallConv, len(s.callConvs)+len(extra))
-		maps.Copy(merged, s.callConvs)
-		maps.Copy(merged, extra)
-		cp.callConvs = merged
-	} else {
-		cp.callConvs = nil
+// freeze detaches any transient importer hooks and builds a fresh frozen sizer
+// with clean memo tables and the final validated call-convention table.
+func (s *targetSizes) freeze(finalCallConvs map[typeKey]directive.CallConv) *targetSizes {
+	return &targetSizes{
+		goos:         s.goos,
+		goarch:       s.goarch,
+		wordSize:     s.wordSize,
+		physPtrSize:  s.physPtrSize,
+		maxAlign:     s.maxAlign,
+		wordAlign:    s.wordAlign,
+		physPtrAlign: s.physPtrAlign,
+		hostI64Align: s.hostI64Align,
+		callConvs:    maps.Clone(finalCallConvs),
 	}
-	return &cp
 }
 
 func (s *targetSizes) callConvOf(t gotypes.Type) directive.CallConv {
@@ -220,19 +238,33 @@ func isCanonicalHostLayoutNamed(t gotypes.Type) bool {
 
 // isHostLayoutMarker reports whether t is structs.HostLayout, structs.hostLayout,
 // an alias or defined type wrapping it (e.g. `type HL structs.HostLayout`), or a
-// zero-sized marker struct composed solely of HostLayout marker fields.
-func isHostLayoutMarker(t gotypes.Type) bool {
-	return isHostLayoutMarkerSeen(t, nil)
-}
-
-func isHostLayoutMarkerSeen(t gotypes.Type, seen map[*gotypes.Struct]bool) bool {
+// pure zero-sized marker struct composed solely of HostLayout / empty marker fields.
+func (s *targetSizes) isHostLayoutMarker(t gotypes.Type) bool {
 	if t == nil {
 		return false
 	}
-	if isCanonicalHostLayoutNamed(t) {
+	u := gotypes.Unalias(t)
+	if s != nil {
+		if v, ok := s.markerMemo.Load(u); ok {
+			return v.(bool)
+		}
+	}
+	res := s.isHostLayoutMarkerSeen(u, nil)
+	if s != nil {
+		s.markerMemo.Store(u, res)
+	}
+	return res
+}
+
+func (s *targetSizes) isHostLayoutMarkerSeen(t gotypes.Type, seen map[*gotypes.Struct]bool) bool {
+	if t == nil {
+		return false
+	}
+	u := gotypes.Unalias(t)
+	if isCanonicalHostLayoutNamed(u) {
 		return true
 	}
-	st, ok := gotypes.Unalias(t).Underlying().(*gotypes.Struct)
+	st, ok := u.Underlying().(*gotypes.Struct)
 	if !ok || st.NumFields() == 0 {
 		return false
 	}
@@ -248,7 +280,7 @@ func isHostLayoutMarkerSeen(t gotypes.Type, seen map[*gotypes.Struct]bool) bool 
 	hasMarker := false
 	for i := range st.NumFields() {
 		ft := st.Field(i).Type()
-		if isHostLayoutMarkerSeen(ft, seen) {
+		if s.isHostLayoutMarkerSeen(ft, seen) {
 			hasMarker = true
 			continue
 		}
@@ -261,72 +293,147 @@ func isHostLayoutMarkerSeen(t gotypes.Type, seen map[*gotypes.Struct]bool) bool 
 	return hasMarker
 }
 
-func hasHostLayout(t gotypes.Type) bool {
+// hasHostLayout reports whether t is marked with structs.HostLayout directly via a
+// HostLayout marker field (including aliases, defined marker wrappers, anonymous structs,
+// and generic instantiations). Per Go's structs.HostLayout contract, containing structs
+// do NOT inherit HostLayout by embedding or containing a non-marker HostLayout data struct.
+func (s *targetSizes) hasHostLayout(t gotypes.Type) bool {
 	if t == nil {
 		return false
 	}
-	if isCanonicalHostLayoutNamed(t) {
+	u := gotypes.Unalias(t)
+	if isCanonicalHostLayoutNamed(u) {
 		return true
 	}
-	st, ok := gotypes.Unalias(t).Underlying().(*gotypes.Struct)
+	st, ok := u.Underlying().(*gotypes.Struct)
 	if !ok {
 		return false
 	}
-	return hasHostLayoutStruct(st, nil)
+	return s.hasHostLayoutStruct(st)
 }
 
-func hasHostLayoutStruct(st *gotypes.Struct, seen map[*gotypes.Struct]bool) bool {
+func (s *targetSizes) hasHostLayoutStruct(st *gotypes.Struct) bool {
 	if st == nil || st.NumFields() == 0 {
 		return false
 	}
-	if seen[st] {
-		return false
+	for i := range st.NumFields() {
+		if s.isHostLayoutMarker(st.Field(i).Type()) {
+			return true
+		}
 	}
+	return false
+}
+
+func (s *targetSizes) hasHostLayoutFields(fields []*gotypes.Var) bool {
+	for _, f := range fields {
+		if s.isHostLayoutMarker(f.Type()) {
+			return true
+		}
+	}
+	return false
+}
+
+// structLayout computes Size, Align, HostLayout, and FieldOffsets for st in a single pass,
+// memoizing non-cyclic results in s.structMemo.
+func (s *targetSizes) structLayout(st *gotypes.Struct, seen map[gotypes.Type]bool, cyclic *bool) LayoutInfo {
+	if st == nil || st.NumFields() == 0 {
+		return LayoutInfo{Size: 0, Align: 1}
+	}
+	if len(seen) == 0 {
+		if v, ok := s.structMemo.Load(st); ok {
+			return v.(LayoutInfo)
+		}
+	}
+
 	if seen == nil {
-		seen = make(map[*gotypes.Struct]bool)
+		seen = make(map[gotypes.Type]bool)
+	}
+	if seen[st] {
+		if cyclic != nil {
+			*cyclic = true
+		}
+		return LayoutInfo{Size: 0, Align: 1}
 	}
 	seen[st] = true
 	defer delete(seen, st)
 
-	for i := range st.NumFields() {
-		f := st.Field(i)
-		ft := f.Type()
-		if isHostLayoutMarker(ft) {
-			return true
-		}
-		if f.Embedded() {
-			if emb, ok := gotypes.Unalias(ft).Underlying().(*gotypes.Struct); ok {
-				if hasHostLayoutStruct(emb, seen) {
-					return true
-				}
-			}
-		}
+	localCyclic := false
+	cPtr := cyclic
+	if cPtr == nil {
+		cPtr = &localCyclic
 	}
-	return false
-}
 
-func hasHostLayoutFields(fields []*gotypes.Var) bool {
-	for _, f := range fields {
-		ft := f.Type()
-		if isHostLayoutMarker(ft) {
-			return true
+	n := st.NumFields()
+	host := s.hasHostLayoutStruct(st)
+	offsets := make([]int64, n)
+	var offs int64
+	stAlign := int64(1)
+	var lastSize int64
+
+	for i := range n {
+		ft := st.Field(i).Type()
+		fa := s.alignof(ft, host, seen, cPtr)
+		if fa > stAlign {
+			stAlign = fa
 		}
-		if f.Embedded() {
-			if emb, ok := gotypes.Unalias(ft).Underlying().(*gotypes.Struct); ok {
-				if hasHostLayoutStruct(emb, nil) {
-					return true
-				}
+		if offs < 0 {
+			offsets[i] = -1
+			if i == n-1 {
+				lastSize = -1
 			}
+			continue
+		}
+		offs = alignUp(offs, fa)
+		offsets[i] = offs
+		if offs < 0 {
+			if i == n-1 {
+				lastSize = -1
+			}
+			continue
+		}
+		d := s.sizeof(ft, seen, cPtr)
+		if i == n-1 {
+			lastSize = d
+		}
+		if d < 0 || d > math.MaxInt64-offs {
+			offs = -1
+		} else {
+			offs += d
 		}
 	}
-	return false
+
+	var totalSize int64
+	lastOff := offsets[n-1]
+	if lastOff < 0 || lastSize < 0 {
+		totalSize = -1
+	} else {
+		if lastOff > 0 && lastSize == 0 {
+			lastSize = 1
+		}
+		if lastSize > math.MaxInt64-lastOff {
+			totalSize = -1
+		} else {
+			totalSize = alignUp(lastOff+lastSize, stAlign)
+		}
+	}
+
+	li := LayoutInfo{
+		Size:         totalSize,
+		Align:        stAlign,
+		HostLayout:   host,
+		FieldOffsets: offsets,
+	}
+	if !*cPtr && len(seen) == 1 {
+		s.structMemo.Store(st, li)
+	}
+	return li
 }
 
 func (s *targetSizes) Alignof(T gotypes.Type) int64 {
-	return s.alignof(T, false, nil)
+	return s.alignof(T, false, nil, nil)
 }
 
-func (s *targetSizes) alignof(T gotypes.Type, hostCtx bool, seen map[gotypes.Type]bool) int64 {
+func (s *targetSizes) alignof(T gotypes.Type, hostCtx bool, seen map[gotypes.Type]bool, cyclic *bool) int64 {
 	if T == nil {
 		return 1
 	}
@@ -338,6 +445,9 @@ func (s *targetSizes) alignof(T gotypes.Type, hostCtx bool, seen map[gotypes.Typ
 		return 8
 	}
 	if seen[u] {
+		if cyclic != nil {
+			*cyclic = true
+		}
 		return 1
 	}
 
@@ -348,27 +458,10 @@ func (s *targetSizes) alignof(T gotypes.Type, hostCtx bool, seen map[gotypes.Typ
 		}
 		seen[u] = true
 		defer delete(seen, u)
-		return s.alignof(t.Elem(), hostCtx, seen)
+		return s.alignof(t.Elem(), hostCtx, seen, cyclic)
 
 	case *gotypes.Struct:
-		if t.NumFields() == 0 {
-			return 1
-		}
-		if seen == nil {
-			seen = make(map[gotypes.Type]bool)
-		}
-		seen[u] = true
-		defer delete(seen, u)
-		// HostLayout affects direct fields of a HostLayout struct without rewriting
-		// non-HostLayout nested struct fields.
-		childHost := hasHostLayoutStruct(t, nil)
-		maxA := int64(1)
-		for i := range t.NumFields() {
-			if a := s.alignof(t.Field(i).Type(), childHost, seen); a > maxA {
-				maxA = a
-			}
-		}
-		return maxA
+		return s.structLayout(t, seen, cyclic).Align
 
 	case *gotypes.Slice, *gotypes.Interface:
 		return max(s.wordAlign, 1)
@@ -381,7 +474,7 @@ func (s *targetSizes) alignof(T gotypes.Type, hostCtx bool, seen map[gotypes.Typ
 		if k == gotypes.Int || k == gotypes.Uint || k == gotypes.Uintptr || k == gotypes.UnsafePointer {
 			return max(s.wordAlign, 1)
 		}
-		a := s.sizeof(u, seen)
+		a := s.sizeof(u, seen, cyclic)
 		if a < 1 {
 			return 1
 		}
@@ -409,10 +502,10 @@ func (s *targetSizes) alignof(T gotypes.Type, hostCtx bool, seen map[gotypes.Typ
 }
 
 func (s *targetSizes) Offsetsof(fields []*gotypes.Var) []int64 {
-	return s.offsetsof(fields, hasHostLayoutFields(fields), nil)
+	return s.offsetsof(fields, s.hasHostLayoutFields(fields), nil, nil)
 }
 
-func (s *targetSizes) offsetsof(fields []*gotypes.Var, hostLayout bool, seen map[gotypes.Type]bool) []int64 {
+func (s *targetSizes) offsetsof(fields []*gotypes.Var, hostLayout bool, seen map[gotypes.Type]bool, cyclic *bool) []int64 {
 	offsets := make([]int64, len(fields))
 	var offs int64
 	for i, f := range fields {
@@ -420,13 +513,13 @@ func (s *targetSizes) offsetsof(fields []*gotypes.Var, hostLayout bool, seen map
 			offsets[i] = -1
 			continue
 		}
-		a := s.alignof(f.Type(), hostLayout, seen)
+		a := s.alignof(f.Type(), hostLayout, seen, cyclic)
 		offs = alignUp(offs, a)
 		offsets[i] = offs
 		if offs < 0 {
 			continue
 		}
-		d := s.sizeof(f.Type(), seen)
+		d := s.sizeof(f.Type(), seen, cyclic)
 		if d < 0 || d > math.MaxInt64-offs {
 			offs = -1
 		} else {
@@ -437,10 +530,10 @@ func (s *targetSizes) offsetsof(fields []*gotypes.Var, hostLayout bool, seen map
 }
 
 func (s *targetSizes) Sizeof(T gotypes.Type) int64 {
-	return s.sizeof(T, nil)
+	return s.sizeof(T, nil, nil)
 }
 
-func (s *targetSizes) sizeof(T gotypes.Type, seen map[gotypes.Type]bool) int64 {
+func (s *targetSizes) sizeof(T gotypes.Type, seen map[gotypes.Type]bool, cyclic *bool) int64 {
 	if T == nil {
 		return 0
 	}
@@ -449,6 +542,9 @@ func (s *targetSizes) sizeof(T gotypes.Type, seen map[gotypes.Type]bool) int64 {
 		return s.physPtrSize
 	}
 	if seen[u] {
+		if cyclic != nil {
+			*cyclic = true
+		}
 		return 0
 	}
 
@@ -476,7 +572,7 @@ func (s *targetSizes) sizeof(T gotypes.Type, seen map[gotypes.Type]bool) int64 {
 		}
 		seen[u] = true
 		defer delete(seen, u)
-		esize := s.sizeof(t.Elem(), seen)
+		esize := s.sizeof(t.Elem(), seen, cyclic)
 		if esize < 0 {
 			return -1
 		}
@@ -502,40 +598,7 @@ func (s *targetSizes) sizeof(T gotypes.Type, seen map[gotypes.Type]bool) int64 {
 		return s.wordSize
 
 	case *gotypes.Struct:
-		n := t.NumFields()
-		if n == 0 {
-			return 0
-		}
-		if seen == nil {
-			seen = make(map[gotypes.Type]bool)
-		}
-		seen[u] = true
-		defer delete(seen, u)
-
-		fields := make([]*gotypes.Var, n)
-		for i := range n {
-			fields[i] = t.Field(i)
-		}
-		host := hasHostLayoutStruct(t, nil)
-		offsets := s.offsetsof(fields, host, seen)
-		lastOff := offsets[n-1]
-		lastSize := s.sizeof(fields[n-1].Type(), seen)
-		if lastOff < 0 || lastSize < 0 {
-			return -1
-		}
-		if lastOff > 0 && lastSize == 0 {
-			lastSize = 1
-		}
-		if lastSize > math.MaxInt64-lastOff {
-			return -1
-		}
-		stAlign := int64(1)
-		for _, f := range fields {
-			if a := s.alignof(f.Type(), host, seen); a > stAlign {
-				stAlign = a
-			}
-		}
-		return alignUp(lastOff+lastSize, stAlign)
+		return s.structLayout(t, seen, cyclic).Size
 
 	default:
 		return 0
@@ -586,28 +649,29 @@ func (s *targetSizes) layoutOf(T gotypes.Type) LayoutInfo {
 	if s == nil || T == nil {
 		return LayoutInfo{}
 	}
-	host := hasHostLayout(T)
-	if containsTypeParam(T, nil) {
-		return LayoutInfo{HostLayout: host}
+	u := gotypes.Unalias(T)
+	if containsTypeParam(u, nil) {
+		return LayoutInfo{HostLayout: s.hasHostLayout(u)}
 	}
-	// Do not compute physical layout for tuple/package-invalid non-value types.
-	if _, isTuple := gotypes.Unalias(T).Underlying().(*gotypes.Tuple); isTuple {
+	if _, isTuple := u.Underlying().(*gotypes.Tuple); isTuple {
 		return LayoutInfo{}
 	}
-
-	li := LayoutInfo{
-		Size:       s.Sizeof(T),
-		Align:      s.Alignof(T),
-		HostLayout: host,
+	if isSyncAtomicAlign64(u) {
+		return LayoutInfo{Size: 0, Align: 8}
 	}
-	if st, ok := gotypes.Unalias(T).Underlying().(*gotypes.Struct); ok && st.NumFields() > 0 {
-		fields := make([]*gotypes.Var, st.NumFields())
-		for i := range st.NumFields() {
-			fields[i] = st.Field(i)
+	if st, ok := u.Underlying().(*gotypes.Struct); ok {
+		li := s.structLayout(st, nil, nil)
+		if isCanonicalHostLayoutNamed(u) {
+			li.HostLayout = true
 		}
-		li.FieldOffsets = s.offsetsof(fields, host, nil)
+		li.FieldOffsets = slices.Clone(li.FieldOffsets)
+		return li
 	}
-	return li
+	return LayoutInfo{
+		Size:       s.Sizeof(u),
+		Align:      s.Alignof(u),
+		HostLayout: false,
+	}
 }
 
 func (s *targetSizes) buildTypeHandle(p *Package, T gotypes.Type) *Type {
@@ -622,4 +686,15 @@ func (s *targetSizes) buildTypeHandle(p *Package, T gotypes.Type) *Type {
 		hostLayout: li.HostLayout,
 		pkg:        p,
 	}
+}
+
+func (s *targetSizes) cachedTypeHandle(p *Package, T gotypes.Type) *Type {
+	if v, ok := s.typeMemo.Load(T); ok {
+		cp := *(v.(*Type))
+		return &cp
+	}
+	h := s.buildTypeHandle(p, T)
+	actual, _ := s.typeMemo.LoadOrStore(T, h)
+	cp := *(actual.(*Type))
+	return &cp
 }

@@ -10,6 +10,8 @@ import (
 	"go/token"
 	gotypes "go/types"
 	"io"
+	"maps"
+	"math"
 	"slices"
 	"strings"
 	"sync"
@@ -640,8 +642,16 @@ func writeConstVal(buf *bytes.Buffer, v constant.Value) {
 	case constant.Int:
 		writeString(buf, v.ExactString())
 	case constant.Float:
-		writeString(buf, constant.Num(v).ExactString())
-		writeString(buf, constant.Denom(v).ExactString())
+		num := constant.Num(v)
+		den := constant.Denom(v)
+		if num.Kind() == constant.Int && den.Kind() == constant.Int {
+			buf.WriteByte(0)
+			writeString(buf, num.ExactString())
+			writeString(buf, den.ExactString())
+		} else {
+			buf.WriteByte(1)
+			writeString(buf, v.ExactString())
+		}
 	case constant.Complex:
 		writeConstVal(buf, constant.Real(v))
 		writeConstVal(buf, constant.Imag(v))
@@ -720,6 +730,13 @@ func (r *binReader) readString() (string, error) {
 	return string(b), nil
 }
 
+func (r *binReader) checkCount(n uint64) error {
+	if n > uint64(r.remaining()) || n > math.MaxInt {
+		return io.ErrUnexpectedEOF
+	}
+	return nil
+}
+
 func (r *binReader) readLayoutInfo() (LayoutInfo, error) {
 	sz, err := r.readVarint()
 	if err != nil {
@@ -737,8 +754,8 @@ func (r *binReader) readLayoutInfo() (LayoutInfo, error) {
 	if err != nil {
 		return LayoutInfo{}, err
 	}
-	if nOff > uint64(r.remaining()) {
-		return LayoutInfo{}, io.ErrUnexpectedEOF
+	if err := r.checkCount(nOff); err != nil {
+		return LayoutInfo{}, err
 	}
 	var offs []int64
 	if nOff > 0 {
@@ -814,8 +831,8 @@ func (r *binReader) readOptLinkSpec() (*LinkSpec, error) {
 		if err != nil {
 			return nil, err
 		}
-		if nImm > uint64(r.remaining()) {
-			return nil, io.ErrUnexpectedEOF
+		if err := r.checkCount(nImm); err != nil {
+			return nil, err
 		}
 		var imm []int
 		if nImm > 0 {
@@ -895,23 +912,41 @@ func (r *binReader) readConstVal() (constant.Value, error) {
 		}
 		return parseExactIntConst(s)
 	case constant.Float:
-		numS, err := r.readString()
+		mode, err := r.readByte()
 		if err != nil {
 			return nil, err
 		}
-		denS, err := r.readString()
-		if err != nil {
-			return nil, err
+		switch mode {
+		case 0:
+			numS, err := r.readString()
+			if err != nil {
+				return nil, err
+			}
+			denS, err := r.readString()
+			if err != nil {
+				return nil, err
+			}
+			num, err := parseExactIntConst(numS)
+			if err != nil {
+				return nil, err
+			}
+			den, err := parseExactIntConst(denS)
+			if err != nil {
+				return nil, err
+			}
+			if constant.Sign(den) == 0 {
+				return nil, errors.New("types: zero denominator in float constant in export data")
+			}
+			return constant.BinaryOp(num, token.QUO, den), nil
+		case 1:
+			lit, err := r.readString()
+			if err != nil {
+				return nil, err
+			}
+			return parseExactFloatConst(lit)
+		default:
+			return nil, fmt.Errorf("types: invalid float encoding mode %d in export data", mode)
 		}
-		num, err := parseExactIntConst(numS)
-		if err != nil {
-			return nil, err
-		}
-		den, err := parseExactIntConst(denS)
-		if err != nil {
-			return nil, err
-		}
-		return constant.BinaryOp(num, token.QUO, den), nil
 	case constant.Complex:
 		re, err := r.readConstVal()
 		if err != nil {
@@ -920,6 +955,10 @@ func (r *binReader) readConstVal() (constant.Value, error) {
 		im, err := r.readConstVal()
 		if err != nil {
 			return nil, err
+		}
+		if (re.Kind() != constant.Int && re.Kind() != constant.Float) ||
+			(im.Kind() != constant.Int && im.Kind() != constant.Float) {
+			return nil, errors.New("types: invalid complex constant components in export data")
 		}
 		return constant.BinaryOp(re, token.ADD, constant.MakeImag(im)), nil
 	default:
@@ -940,6 +979,26 @@ func parseExactIntConst(s string) (constant.Value, error) {
 	v := constant.MakeFromLiteral(raw, token.INT, 0)
 	if v.Kind() == constant.Unknown {
 		return nil, fmt.Errorf("types: invalid integer constant %q in export data", s)
+	}
+	if neg {
+		v = constant.UnaryOp(token.SUB, v, 0)
+	}
+	return v, nil
+}
+
+func parseExactFloatConst(s string) (constant.Value, error) {
+	if s == "" {
+		return nil, errors.New("types: empty float constant in export data")
+	}
+	neg := false
+	raw := s
+	if raw[0] == '-' {
+		neg = true
+		raw = raw[1:]
+	}
+	v := constant.MakeFromLiteral(raw, token.FLOAT, 0)
+	if v.Kind() != constant.Float {
+		return nil, fmt.Errorf("types: invalid float constant %q in export data", s)
 	}
 	if neg {
 		v = constant.UnaryOp(token.SUB, v, 0)
@@ -1039,8 +1098,8 @@ func decodeExportRaw(data []byte) (*decodedExport, error) {
 	if err != nil {
 		return nil, err
 	}
-	if nTypes > uint64(r.remaining()) {
-		return nil, io.ErrUnexpectedEOF
+	if err := r.checkCount(nTypes); err != nil {
+		return nil, err
 	}
 	out.typeDefs = make([][]byte, nTypes)
 	for i := range out.typeDefs {
@@ -1060,8 +1119,8 @@ func decodeExportRaw(data []byte) (*decodedExport, error) {
 	if err != nil {
 		return nil, err
 	}
-	if nConsts > uint64(r.remaining()) {
-		return nil, io.ErrUnexpectedEOF
+	if err := r.checkCount(nConsts); err != nil {
+		return nil, err
 	}
 	if nConsts > 0 {
 		out.summary.Consts = make([]ExportConst, nConsts)
@@ -1075,6 +1134,9 @@ func decodeExportRaw(data []byte) (*decodedExport, error) {
 		tIdx, err := r.readUvarint()
 		if err != nil {
 			return nil, err
+		}
+		if tIdx == 0 || tIdx > nTypes {
+			return nil, fmt.Errorf("types: invalid const type index %d in export data", tIdx)
 		}
 		tStr, err := r.readString()
 		if err != nil {
@@ -1098,8 +1160,8 @@ func decodeExportRaw(data []byte) (*decodedExport, error) {
 	if err != nil {
 		return nil, err
 	}
-	if nVars > uint64(r.remaining()) {
-		return nil, io.ErrUnexpectedEOF
+	if err := r.checkCount(nVars); err != nil {
+		return nil, err
 	}
 	if nVars > 0 {
 		out.summary.Vars = make([]ExportVar, nVars)
@@ -1117,6 +1179,9 @@ func decodeExportRaw(data []byte) (*decodedExport, error) {
 		tIdx, err := r.readUvarint()
 		if err != nil {
 			return nil, err
+		}
+		if tIdx == 0 || tIdx > nTypes {
+			return nil, fmt.Errorf("types: invalid var type index %d in export data", tIdx)
 		}
 		tStr, err := r.readString()
 		if err != nil {
@@ -1145,8 +1210,8 @@ func decodeExportRaw(data []byte) (*decodedExport, error) {
 	if err != nil {
 		return nil, err
 	}
-	if nFuncs > uint64(r.remaining()) {
-		return nil, io.ErrUnexpectedEOF
+	if err := r.checkCount(nFuncs); err != nil {
+		return nil, err
 	}
 	if nFuncs > 0 {
 		out.summary.Funcs = make([]ExportFunc, nFuncs)
@@ -1164,6 +1229,9 @@ func decodeExportRaw(data []byte) (*decodedExport, error) {
 		tIdx, err := r.readUvarint()
 		if err != nil {
 			return nil, err
+		}
+		if tIdx == 0 || tIdx > nTypes {
+			return nil, fmt.Errorf("types: invalid func type index %d in export data", tIdx)
 		}
 		sigStr, err := r.readString()
 		if err != nil {
@@ -1190,8 +1258,8 @@ func decodeExportRaw(data []byte) (*decodedExport, error) {
 	if err != nil {
 		return nil, err
 	}
-	if nTypeDecls > uint64(r.remaining()) {
-		return nil, io.ErrUnexpectedEOF
+	if err := r.checkCount(nTypeDecls); err != nil {
+		return nil, err
 	}
 	if nTypeDecls > 0 {
 		out.summary.Types = make([]ExportType, nTypeDecls)
@@ -1214,6 +1282,9 @@ func decodeExportRaw(data []byte) (*decodedExport, error) {
 		if err != nil {
 			return nil, err
 		}
+		if tIdx == 0 || tIdx > nTypes {
+			return nil, fmt.Errorf("types: invalid type decl index %d in export data", tIdx)
+		}
 		uStr, err := r.readString()
 		if err != nil {
 			return nil, err
@@ -1234,8 +1305,8 @@ func decodeExportRaw(data []byte) (*decodedExport, error) {
 		if err != nil {
 			return nil, err
 		}
-		if nMeth > uint64(r.remaining()) {
-			return nil, io.ErrUnexpectedEOF
+		if err := r.checkCount(nMeth); err != nil {
+			return nil, err
 		}
 		var methods []ExportFunc
 		if nMeth > 0 {
@@ -1250,8 +1321,12 @@ func decodeExportRaw(data []byte) (*decodedExport, error) {
 			if err != nil {
 				return nil, err
 			}
-			if _, err := r.readUvarint(); err != nil {
+			mTypeIdx, err := r.readUvarint()
+			if err != nil {
 				return nil, err
+			}
+			if mTypeIdx == 0 || mTypeIdx > nTypes {
+				return nil, fmt.Errorf("types: invalid method type index %d in export data", mTypeIdx)
 			}
 			mSig, err := r.readString()
 			if err != nil {
@@ -1306,11 +1381,13 @@ func DecodeExportData(data []byte) (*ExportSummary, error) {
 }
 
 type exportImporter struct {
-	mu        sync.RWMutex
-	blobs     map[string][]byte
-	fallback  gotypes.Importer
-	pkgs      map[string]*gotypes.Package
-	callConvs map[typeKey]directive.CallConv
+	mu             sync.RWMutex
+	blobs          map[string][]byte
+	fallback       gotypes.Importer
+	pkgs           map[string]*gotypes.Package
+	visiting       map[string]bool
+	callConvs      map[typeKey]directive.CallConv
+	callConvsByPkg map[string]map[string]directive.CallConv
 }
 
 // ImporterFromExportData returns a concurrency-safe go/types.Importer that imports
@@ -1323,11 +1400,26 @@ func ImporterFromExportData(blobs map[string][]byte, fallback gotypes.Importer) 
 		cp[k] = slices.Clone(v)
 	}
 	return &exportImporter{
-		blobs:     cp,
-		fallback:  fallback,
-		pkgs:      make(map[string]*gotypes.Package),
-		callConvs: make(map[typeKey]directive.CallConv),
+		blobs:          cp,
+		fallback:       fallback,
+		pkgs:           make(map[string]*gotypes.Package),
+		visiting:       make(map[string]bool),
+		callConvs:      make(map[typeKey]directive.CallConv),
+		callConvsByPkg: make(map[string]map[string]directive.CallConv),
 	}
+}
+
+func (imp *exportImporter) recordCallConvLocked(pkgPath, name string, cc directive.CallConv) {
+	if !cc.IsNative() {
+		return
+	}
+	imp.callConvs[typeKey{pkgPath: pkgPath, name: name}] = cc
+	byName := imp.callConvsByPkg[pkgPath]
+	if byName == nil {
+		byName = make(map[string]directive.CallConv)
+		imp.callConvsByPkg[pkgPath] = byName
+	}
+	byName[name] = cc
 }
 
 func (imp *exportImporter) lookupCallConv(pkgPath, name string) (directive.CallConv, bool) {
@@ -1337,12 +1429,65 @@ func (imp *exportImporter) lookupCallConv(pkgPath, name string) (directive.CallC
 	return cc, ok
 }
 
+func (imp *exportImporter) pkgCallConvs(pkgPath string) map[string]directive.CallConv {
+	imp.mu.RLock()
+	m := imp.callConvsByPkg[pkgPath]
+	if len(m) == 0 {
+		imp.mu.RUnlock()
+		return nil
+	}
+	cp := maps.Clone(m)
+	imp.mu.RUnlock()
+	return cp
+}
+
+// peekExportPkgName reads the declared PkgName from a valid export blob header without
+// decoding the full type table, so forward-created placeholder packages use the true
+// package name even when it differs from the last import-path segment (e.g. foo/v2 -> foo).
+func peekExportPkgName(data []byte) string {
+	if len(data) < len(exportMagic) || string(data[:len(exportMagic)]) != exportMagic {
+		return ""
+	}
+	r := &binReader{data: data, pos: len(exportMagic)}
+	ver, err := r.readUvarint()
+	if err != nil || ver != exportVersion {
+		return ""
+	}
+	if _, err := r.readString(); err != nil { // GOOS
+		return ""
+	}
+	if _, err := r.readString(); err != nil { // GOARCH
+		return ""
+	}
+	for range 3 {
+		if _, err := r.readUvarint(); err != nil { // PtrSize, WordSize, I64Align
+			return ""
+		}
+	}
+	if _, err := r.readString(); err != nil { // PkgPath
+		return ""
+	}
+	pkgName, err := r.readString()
+	if err != nil {
+		return ""
+	}
+	return pkgName
+}
+
 func (imp *exportImporter) getOrCreatePkg(path, name string) *gotypes.Package {
 	if path == "" {
 		return nil
 	}
 	if p, ok := imp.pkgs[path]; ok {
+		if name != "" && !p.Complete() && p.Name() != name {
+			p.SetName(name)
+		}
 		return p
+	}
+	if name == "" {
+		if blob, ok := imp.blobs[path]; ok {
+			name = peekExportPkgName(blob)
+		}
 	}
 	if name == "" {
 		if i := strings.LastIndexByte(path, '/'); i >= 0 {
@@ -1365,17 +1510,22 @@ func (imp *exportImporter) Import(path string) (*gotypes.Package, error) {
 	return imp.importLocked(path)
 }
 
-func (imp *exportImporter) importLocked(path string) (*gotypes.Package, error) {
+func (imp *exportImporter) importLocked(path string) (retPkg *gotypes.Package, retErr error) {
 	if path == "unsafe" {
 		return gotypes.Unsafe, nil
 	}
 	if p, ok := imp.pkgs[path]; ok && p.Complete() {
 		return p, nil
 	}
+	if imp.visiting[path] {
+		return nil, fmt.Errorf("types: cyclic package import %q in export data", path)
+	}
 	blob, ok := imp.blobs[path]
 	if !ok {
 		if imp.fallback != nil {
+			imp.visiting[path] = true
 			p, err := imp.fallback.Import(path)
+			delete(imp.visiting, path)
 			if err == nil && p != nil {
 				imp.pkgs[path] = p
 			}
@@ -1384,28 +1534,52 @@ func (imp *exportImporter) importLocked(path string) (*gotypes.Package, error) {
 		return nil, fmt.Errorf("types: export data not found for package %q", path)
 	}
 
+	imp.visiting[path] = true
+	defer delete(imp.visiting, path)
+
 	dec, err := decodeExportRaw(blob)
 	if err != nil {
 		return nil, fmt.Errorf("types: decode export data for %q: %w", path, err)
 	}
+	if dec.summary.PkgPath == "" {
+		return nil, fmt.Errorf("types: export data for %q declares an empty package path", path)
+	}
+	if dec.summary.PkgPath != path {
+		return nil, fmt.Errorf("types: export data package path mismatch: requested %q, blob declares %q", path, dec.summary.PkgPath)
+	}
+
+	_, existedBefore := imp.pkgs[path]
+	cleanupOnErr := func(err error) (*gotypes.Package, error) {
+		if !existedBefore {
+			delete(imp.pkgs, path)
+		}
+		return nil, err
+	}
+	defer func() {
+		if r := recover(); r != nil {
+			retPkg, retErr = cleanupOnErr(fmt.Errorf("types: malformed export data for %q: %v", path, r))
+		}
+	}()
 
 	pkg := imp.getOrCreatePkg(dec.summary.PkgPath, dec.summary.PkgName)
 	re := &typeReconstructor{
-		imp:      imp,
-		curPkg:   pkg,
-		ctxt:     gotypes.NewContext(),
-		typeDefs: dec.typeDefs,
-		resolved: make([]gotypes.Type, len(dec.typeDefs)+1),
+		imp:          imp,
+		curPkg:       pkg,
+		ctxt:         gotypes.NewContext(),
+		typeDefs:     dec.typeDefs,
+		resolved:     make([]gotypes.Type, len(dec.typeDefs)+1),
+		visiting:     make([]bool, len(dec.typeDefs)+1),
+		boundTParams: make(map[*gotypes.TypeParam]bool),
 	}
 
 	// Reconstruct exported declarations in package scope.
 	for _, dt := range dec.types {
 		if dt.callConv.IsNative() {
-			imp.callConvs[typeKey{pkgPath: pkg.Path(), name: dt.name}] = dt.callConv
+			imp.recordCallConvLocked(pkg.Path(), dt.name, dt.callConv)
 		}
 		t, err := re.resolve(dt.typeIdx)
 		if err != nil {
-			return nil, err
+			return cleanupOnErr(err)
 		}
 		if pkg.Scope().Lookup(dt.name) == nil {
 			switch x := t.(type) {
@@ -1423,7 +1597,7 @@ func (imp *exportImporter) importLocked(path string) (*gotypes.Package, error) {
 	for _, dc := range dec.consts {
 		t, err := re.resolve(dc.typeIdx)
 		if err != nil {
-			return nil, err
+			return cleanupOnErr(err)
 		}
 		if pkg.Scope().Lookup(dc.name) == nil {
 			pkg.Scope().Insert(gotypes.NewConst(token.NoPos, pkg, dc.name, t, dc.val))
@@ -1433,7 +1607,7 @@ func (imp *exportImporter) importLocked(path string) (*gotypes.Package, error) {
 	for _, dv := range dec.vars {
 		t, err := re.resolve(dv.typeIdx)
 		if err != nil {
-			return nil, err
+			return cleanupOnErr(err)
 		}
 		if pkg.Scope().Lookup(dv.name) == nil {
 			pkg.Scope().Insert(gotypes.NewVar(token.NoPos, pkg, dv.name, t))
@@ -1443,11 +1617,11 @@ func (imp *exportImporter) importLocked(path string) (*gotypes.Package, error) {
 	for _, df := range dec.funcs {
 		t, err := re.resolve(df.typeIdx)
 		if err != nil {
-			return nil, err
+			return cleanupOnErr(err)
 		}
 		sig, ok := t.(*gotypes.Signature)
 		if !ok {
-			return nil, fmt.Errorf("types: exported func %q has non-signature type %T", df.name, t)
+			return cleanupOnErr(fmt.Errorf("types: exported func %q has non-signature type %T", df.name, t))
 		}
 		if pkg.Scope().Lookup(df.name) == nil {
 			pkg.Scope().Insert(gotypes.NewFunc(token.NoPos, pkg, df.name, sig))
@@ -1463,12 +1637,75 @@ func (imp *exportImporter) importLocked(path string) (*gotypes.Package, error) {
 }
 
 type typeReconstructor struct {
-	imp        *exportImporter
-	curPkg     *gotypes.Package
-	ctxt       *gotypes.Context
-	typeDefs   [][]byte
-	resolved   []gotypes.Type
-	interfaces []*gotypes.Interface
+	imp          *exportImporter
+	curPkg       *gotypes.Package
+	ctxt         *gotypes.Context
+	typeDefs     [][]byte
+	resolved     []gotypes.Type
+	visiting     []bool
+	boundTParams map[*gotypes.TypeParam]bool
+	interfaces   []*gotypes.Interface
+}
+
+func (re *typeReconstructor) resolveExternalPkg(pPath, pName string) (*gotypes.Package, error) {
+	if pPath == "" {
+		return nil, nil
+	}
+	if re.curPkg != nil && pPath == re.curPkg.Path() {
+		return re.curPkg, nil
+	}
+	if p, ok := re.imp.pkgs[pPath]; ok && p.Complete() {
+		return p, nil
+	}
+	if re.imp.visiting[pPath] {
+		return nil, fmt.Errorf("types: cyclic package import %q in export data", pPath)
+	}
+	if _, hasBlob := re.imp.blobs[pPath]; hasBlob || re.imp.fallback != nil {
+		imported, err := re.imp.importLocked(pPath)
+		if err == nil && imported != nil {
+			return imported, nil
+		}
+		if hasBlob {
+			return nil, err
+		}
+	}
+	return re.imp.getOrCreatePkg(pPath, pName), nil
+}
+
+func isValidVariadicLastParam(t gotypes.Type) bool {
+	if t == nil {
+		return false
+	}
+	u := gotypes.Unalias(t)
+	if tp, ok := u.(*gotypes.TypeParam); ok {
+		iface, ok := tp.Constraint().Underlying().(*gotypes.Interface)
+		if !ok || iface.NumEmbeddeds() == 0 {
+			return false
+		}
+		for i := range iface.NumEmbeddeds() {
+			emb := iface.EmbeddedType(i)
+			if union, ok := emb.(*gotypes.Union); ok {
+				for ti := range union.Len() {
+					if !isValidVariadicLastParam(union.Term(ti).Type()) {
+						return false
+					}
+				}
+				continue
+			}
+			if !isValidVariadicLastParam(emb) {
+				return false
+			}
+		}
+		return true
+	}
+	switch x := u.Underlying().(type) {
+	case *gotypes.Slice:
+		return true
+	case *gotypes.Basic:
+		return x.Kind() == gotypes.String
+	default:
+		return false
+	}
 }
 
 func (re *typeReconstructor) resolve(idx uint32) (gotypes.Type, error) {
@@ -1478,6 +1715,11 @@ func (re *typeReconstructor) resolve(idx uint32) (gotypes.Type, error) {
 	if t := re.resolved[idx]; t != nil {
 		return t, nil
 	}
+	if re.visiting[idx] {
+		return nil, fmt.Errorf("types: cyclic unnamed or unresolvable type reference at index %d in export data", idx)
+	}
+	re.visiting[idx] = true
+	defer func() { re.visiting[idx] = false }()
 
 	r := &binReader{data: re.typeDefs[idx-1]}
 	tag, err := r.readByte()
@@ -1492,7 +1734,7 @@ func (re *typeReconstructor) resolve(idx uint32) (gotypes.Type, error) {
 			return nil, err
 		}
 		k := gotypes.BasicKind(kb)
-		if int(k) >= len(gotypes.Typ) {
+		if int(k) >= len(gotypes.Typ) || gotypes.Typ[k] == nil {
 			return nil, fmt.Errorf("types: invalid basic kind %d", kb)
 		}
 		t := gotypes.Typ[k]
@@ -1530,6 +1772,9 @@ func (re *typeReconstructor) resolve(idx uint32) (gotypes.Type, error) {
 		if err != nil {
 			return nil, err
 		}
+		if n < 0 {
+			return nil, fmt.Errorf("types: negative array length %d in export data", n)
+		}
 		eIdx, err := r.readUvarint()
 		if err != nil {
 			return nil, err
@@ -1564,9 +1809,13 @@ func (re *typeReconstructor) resolve(idx uint32) (gotypes.Type, error) {
 		return t, nil
 
 	case encTypeChan:
-		dir, err := r.readByte()
+		dirByte, err := r.readByte()
 		if err != nil {
 			return nil, err
+		}
+		dir := gotypes.ChanDir(dirByte)
+		if dir != gotypes.SendRecv && dir != gotypes.SendOnly && dir != gotypes.RecvOnly {
+			return nil, fmt.Errorf("types: invalid chan direction %d in export data", dirByte)
 		}
 		eIdx, err := r.readUvarint()
 		if err != nil {
@@ -1576,7 +1825,7 @@ func (re *typeReconstructor) resolve(idx uint32) (gotypes.Type, error) {
 		if err != nil {
 			return nil, err
 		}
-		t := gotypes.NewChan(gotypes.ChanDir(dir), elem)
+		t := gotypes.NewChan(dir, elem)
 		re.resolved[idx] = t
 		return t, nil
 
@@ -1589,6 +1838,9 @@ func (re *typeReconstructor) resolve(idx uint32) (gotypes.Type, error) {
 		}
 		nFields, err := r.readUvarint()
 		if err != nil {
+			return nil, err
+		}
+		if err := r.checkCount(nFields); err != nil {
 			return nil, err
 		}
 		fields := make([]*gotypes.Var, nFields)
@@ -1658,13 +1910,33 @@ func (re *typeReconstructor) resolve(idx uint32) (gotypes.Type, error) {
 		if err != nil {
 			return nil, err
 		}
+		if len(recvTParams) > 0 && recv == nil {
+			return nil, errors.New("types: signature with receiver type params missing receiver in export data")
+		}
+		for _, tp := range recvTParams {
+			if re.boundTParams[tp] {
+				return nil, errors.New("types: duplicate receiver type parameter binding in export data")
+			}
+			re.boundTParams[tp] = true
+		}
 		tparams, err := re.readTypeParams(r)
 		if err != nil {
 			return nil, err
 		}
+		for _, tp := range tparams {
+			if re.boundTParams[tp] {
+				return nil, errors.New("types: duplicate signature type parameter binding in export data")
+			}
+			re.boundTParams[tp] = true
+		}
 		params, err := re.readTuple(r)
 		if err != nil {
 			return nil, err
+		}
+		if variadic {
+			if params == nil || params.Len() == 0 || !isValidVariadicLastParam(params.At(params.Len()-1).Type()) {
+				return nil, errors.New("types: invalid variadic signature in export data")
+			}
 		}
 		results, err := re.readTuple(r)
 		if err != nil {
@@ -1677,6 +1949,9 @@ func (re *typeReconstructor) resolve(idx uint32) (gotypes.Type, error) {
 	case encTypeInterface:
 		nMeth, err := r.readUvarint()
 		if err != nil {
+			return nil, err
+		}
+		if err := r.checkCount(nMeth); err != nil {
 			return nil, err
 		}
 		meths := make([]*gotypes.Func, nMeth)
@@ -1705,6 +1980,9 @@ func (re *typeReconstructor) resolve(idx uint32) (gotypes.Type, error) {
 		}
 		nEmb, err := r.readUvarint()
 		if err != nil {
+			return nil, err
+		}
+		if err := r.checkCount(nEmb); err != nil {
 			return nil, err
 		}
 		embs := make([]gotypes.Type, nEmb)
@@ -1753,7 +2031,7 @@ func (re *typeReconstructor) resolve(idx uint32) (gotypes.Type, error) {
 		}
 		cc := directive.CallConv(ccByte)
 		if cc.IsNative() {
-			re.imp.callConvs[typeKey{pkgPath: pPath, name: tName}] = cc
+			re.imp.recordCallConvLocked(pPath, tName, cc)
 		}
 
 		// Handle universe predeclared named types (e.g. error, comparable).
@@ -1764,15 +2042,9 @@ func (re *typeReconstructor) resolve(idx uint32) (gotypes.Type, error) {
 			}
 		}
 
-		ownerPkg := re.imp.getOrCreatePkg(pPath, pName)
-		// If this named type belongs to an external package present in blobs, import it
-		// first so identical named types share canonical identity across packages.
-		if ownerPkg != nil && ownerPkg != re.curPkg && !ownerPkg.Complete() {
-			if _, hasBlob := re.imp.blobs[pPath]; hasBlob {
-				if imported, ierr := re.imp.importLocked(pPath); ierr == nil {
-					ownerPkg = imported
-				}
-			}
+		ownerPkg, err := re.resolveExternalPkg(pPath, pName)
+		if err != nil {
+			return nil, err
 		}
 
 		// Instantiated generic named type: instantiate from its generic origin so
@@ -1782,12 +2054,22 @@ func (re *typeReconstructor) resolve(idx uint32) (gotypes.Type, error) {
 			if err != nil {
 				return nil, err
 			}
+			origNamed, ok := orig.(*gotypes.Named)
+			if !ok || origNamed.TypeParams().Len() == 0 {
+				return nil, fmt.Errorf("types: invalid generic origin at index %d in export data", originIdx)
+			}
 			if _, err := re.readTypeParams(r); err != nil {
 				return nil, err
 			}
 			nTArgs, err := r.readUvarint()
 			if err != nil {
 				return nil, err
+			}
+			if err := r.checkCount(nTArgs); err != nil {
+				return nil, err
+			}
+			if int(nTArgs) != origNamed.TypeParams().Len() {
+				return nil, fmt.Errorf("types: generic type arg count mismatch for %q: got %d, want %d", tName, nTArgs, origNamed.TypeParams().Len())
 			}
 			targs := make([]gotypes.Type, nTArgs)
 			for i := range nTArgs {
@@ -1801,7 +2083,7 @@ func (re *typeReconstructor) resolve(idx uint32) (gotypes.Type, error) {
 				}
 				targs[i] = at
 			}
-			inst, err := gotypes.Instantiate(re.ctxt, orig, targs, false)
+			inst, err := gotypes.Instantiate(re.ctxt, origNamed, targs, false)
 			if err != nil {
 				return nil, err
 			}
@@ -1833,10 +2115,19 @@ func (re *typeReconstructor) resolve(idx uint32) (gotypes.Type, error) {
 			return nil, err
 		}
 		if len(tparams) > 0 {
+			for _, tp := range tparams {
+				if re.boundTParams[tp] {
+					return nil, fmt.Errorf("types: duplicate type parameter binding on %q in export data", tName)
+				}
+				re.boundTParams[tp] = true
+			}
 			named.SetTypeParams(tparams)
 		}
 		nTArgs, err := r.readUvarint()
 		if err != nil {
+			return nil, err
+		}
+		if err := r.checkCount(nTArgs); err != nil {
 			return nil, err
 		}
 		for range nTArgs {
@@ -1853,10 +2144,16 @@ func (re *typeReconstructor) resolve(idx uint32) (gotypes.Type, error) {
 		if err != nil {
 			return nil, err
 		}
+		if _, isNamed := gotypes.Unalias(under).(*gotypes.Named); isNamed {
+			return nil, fmt.Errorf("types: named type %q cannot have named underlying type in export data", tName)
+		}
 		named.SetUnderlying(under)
 
 		nMeth, err := r.readUvarint()
 		if err != nil {
+			return nil, err
+		}
+		if err := r.checkCount(nMeth); err != nil {
 			return nil, err
 		}
 		for range nMeth {
@@ -1912,6 +2209,9 @@ func (re *typeReconstructor) resolve(idx uint32) (gotypes.Type, error) {
 		if err != nil {
 			return nil, err
 		}
+		if err := r.checkCount(nTArgs); err != nil {
+			return nil, err
+		}
 		for range nTArgs {
 			if _, err := r.readUvarint(); err != nil {
 				return nil, err
@@ -1921,7 +2221,18 @@ func (re *typeReconstructor) resolve(idx uint32) (gotypes.Type, error) {
 		if err != nil {
 			return nil, err
 		}
-		ownerPkg := re.imp.getOrCreatePkg(pPath, pName)
+		ownerPkg, err := re.resolveExternalPkg(pPath, pName)
+		if err != nil {
+			return nil, err
+		}
+		if ownerPkg != nil && nTArgs == 0 {
+			if existing, ok := ownerPkg.Scope().Lookup(tName).(*gotypes.TypeName); ok {
+				if al, ok := existing.Type().(*gotypes.Alias); ok {
+					re.resolved[idx] = al
+					return al, nil
+				}
+			}
+		}
 		tn := gotypes.NewTypeName(token.NoPos, ownerPkg, tName, nil)
 		rhs, err := re.resolve(uint32(rhsIdx))
 		if err != nil {
@@ -1929,6 +2240,12 @@ func (re *typeReconstructor) resolve(idx uint32) (gotypes.Type, error) {
 		}
 		al := gotypes.NewAlias(tn, rhs)
 		if len(tparams) > 0 && nTArgs == 0 {
+			for _, tp := range tparams {
+				if re.boundTParams[tp] {
+					return nil, fmt.Errorf("types: duplicate type parameter binding on alias %q in export data", tName)
+				}
+				re.boundTParams[tp] = true
+			}
 			al.SetTypeParams(tparams)
 		}
 		re.resolved[idx] = al
@@ -1965,6 +2282,12 @@ func (re *typeReconstructor) resolve(idx uint32) (gotypes.Type, error) {
 		if err != nil {
 			return nil, err
 		}
+		if n == 0 {
+			return nil, errors.New("types: empty union type in export data")
+		}
+		if err := r.checkCount(n); err != nil {
+			return nil, err
+		}
 		terms := make([]*gotypes.Term, n)
 		for i := range n {
 			tilde, err := r.readBool()
@@ -1998,6 +2321,9 @@ func (re *typeReconstructor) readTypeParams(r *binReader) ([]*gotypes.TypeParam,
 	if n == 0 {
 		return nil, nil
 	}
+	if err := r.checkCount(n); err != nil {
+		return nil, err
+	}
 	out := make([]*gotypes.TypeParam, n)
 	for i := range n {
 		idx, err := r.readUvarint()
@@ -2024,6 +2350,9 @@ func (re *typeReconstructor) readTuple(r *binReader) (*gotypes.Tuple, error) {
 	}
 	if n == 0 {
 		return nil, nil
+	}
+	if err := r.checkCount(n); err != nil {
+		return nil, err
 	}
 	vars := make([]*gotypes.Var, n)
 	for i := range n {

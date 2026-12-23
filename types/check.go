@@ -175,8 +175,7 @@ func (c *Config) Check(
 	for k, v := range validatedCallConvs {
 		frozenCallConvs[k] = v
 	}
-	sizer.callConvs = frozenCallConvs
-	pkg.sizer = sizer.freeze(nil)
+	pkg.sizer = sizer.freeze(frozenCallConvs)
 
 	// Validate __llgo_va_list usage on all functions, methods, and native func types.
 	validateVaListUsage(fset, rawPkg, idx, objState, pkg.sizer, &bag)
@@ -419,13 +418,12 @@ func collectImportedCallConvs(rawPkg *gotypes.Package, extMeta exportMetadataPro
 			return
 		}
 		visited[p] = true
-		sc := p.Scope()
-		if sc != nil {
-			for _, name := range sc.Names() {
-				if cc, ok := extMeta.lookupCallConv(p.Path(), name); ok && cc.IsNative() {
-					if out == nil {
-						out = make(map[typeKey]directive.CallConv)
-					}
+		if ccs := extMeta.pkgCallConvs(p.Path()); len(ccs) > 0 {
+			if out == nil {
+				out = make(map[typeKey]directive.CallConv, len(ccs))
+			}
+			for name, cc := range ccs {
+				if cc.IsNative() {
 					out[typeKey{pkgPath: p.Path(), name: name}] = cc
 				}
 			}
@@ -708,6 +706,7 @@ func bindCallConvDirective(
 			Severity: diag.SeverityError,
 			Span:     spanFromPos(fset, d.Pos),
 			Message:  fmt.Sprintf("//llgo:%s is valid only on named function types (`type %s func(...)`)", cc, ts.Name.Name),
+			FixHint:  "for C struct memory layout use `structs.HostLayout`; legacy struct-level `//llgo:cdecl`/`//llgo:type C` are retired in LLGo NewGen (#3337)",
 		})
 		return
 	}
@@ -1071,14 +1070,19 @@ func applyCgoCallFlags(
 		if fn == nil {
 			return
 		}
+		// Restrict #cgo noescape / #cgo nocallback strictly to foreign C/stdcall linked
+		// declarations (matched by external C symbol name) and cmd/cgo `_Cfunc_<sym>`
+		// wrappers so ordinary Go functions sharing a C symbol name are never misclassified.
+		var candidates []string
 		o := ensureObj(fn)
-		candidates := make([]string, 0, 3)
-		if o.hasLink && o.link.TargetSym != "" {
+		if o.hasLink && o.link.IsForeign() && o.link.TargetSym != "" {
 			candidates = append(candidates, o.link.TargetSym)
 		}
-		candidates = append(candidates, fn.Name())
 		if stripped, ok := strings.CutPrefix(fn.Name(), "_Cfunc_"); ok && stripped != "" {
 			candidates = append(candidates, stripped)
+		}
+		if len(candidates) == 0 {
+			return
 		}
 		for _, cf := range cgoList {
 			for _, name := range candidates {
@@ -1207,6 +1211,15 @@ func validateVaListUsage(
 	}
 }
 
+// checkCallConvUsage enforces calling-convention agreement and rejects capturing Go
+// closures across assignments, conversions, calls, returns, channel sends, and composite
+// literals. Note on interface boxing and type assertions (`any(v).(CB)` / `case CB:`):
+// because every native function type is a distinct defined named type (`type CB func(...)`),
+// Go's dynamic RTTI check guarantees `i.(CB)` succeeds ONLY when `i` actually holds a `CB`
+// (already validated at boxing time) and never succeeds for an unnamed Go `func(...)` value;
+// conversely, comma-ok and single-value assertions whose static result flows across Go <->
+// native boundaries (e.g. `cb, ok = i.(func(...))` or `var g func(...) = i.(CB)`) are caught
+// by the assignment / declaration checks below.
 func checkCallConvUsage(
 	fset *token.FileSet,
 	files []*ast.File,

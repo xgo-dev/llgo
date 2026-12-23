@@ -360,9 +360,22 @@ type HostViaMarker struct {
 	V int64
 }
 
-type HostEmbedded struct {
+type HostViaEmbeddedHL struct {
+	structs.HostLayout
+	B byte
+	V int64
+}
+
+type HostViaEmbeddedMarker struct {
+	HLMarker
+	B byte
+	V int64
+}
+
+type OuterEmbeddingHost struct {
 	HostByteI64
 	C byte
+	D int64
 }
 
 type NonHostContainingHost struct {
@@ -426,6 +439,7 @@ const (
 	SzHostByteI64 = unsafe.Sizeof(HostByteI64{})
 	AlHostByteI64 = unsafe.Alignof(HostByteI64{})
 	OffHostV      = unsafe.Offsetof(HostByteI64{}.V)
+	OffOuterEmbD  = unsafe.Offsetof(OuterEmbeddingHost{}.D)
 
 	SzByteAtomic  = unsafe.Sizeof(ByteAtomicInt64{})
 	AlByteAtomic  = unsafe.Alignof(ByteAtomicInt64{})
@@ -543,7 +557,11 @@ const (
 				t.Fatalf("Offsetof(HostByteI64.V) = %d, want %d", got, wantHostOff)
 			}
 
-			for _, name := range []string{"HostByteI64", "HostViaAlias", "HostViaDef", "HostViaMarker", "HostEmbedded"} {
+			if pkg.Sizes() == nil || pkg.Sizes().Sizeof(cfuncObj.Type().GoType()) != tc.wantPtr {
+				t.Fatalf("pkg.Sizes().Sizeof(CFunc) = %d, want %d", pkg.Sizes().Sizeof(cfuncObj.Type().GoType()), tc.wantPtr)
+			}
+
+			for _, name := range []string{"HostByteI64", "HostViaAlias", "HostViaDef", "HostViaMarker", "HostViaEmbeddedHL", "HostViaEmbeddedMarker"} {
 				th := pkg.Lookup(name).Type()
 				if !th.HasHostLayout() || !th.Layout().HostLayout {
 					t.Errorf("%s.HasHostLayout() = false, want true", name)
@@ -554,11 +572,18 @@ const (
 				t.Errorf("GenericInst HostGeneric[int64] = %+v, want hostLayout=true size=%d align=%d",
 					genInstT.Layout(), wantHostSz, tc.wantHostI64Algn)
 			}
-			for _, name := range []string{"ByteI64", "NonHostContainingHost", "FakeHost"} {
+			// Containing structs (even embedding a HostLayout data struct) MUST NOT inherit HostLayout.
+			for _, name := range []string{"ByteI64", "OuterEmbeddingHost", "NonHostContainingHost", "FakeHost"} {
 				th := pkg.Lookup(name).Type()
 				if th.HasHostLayout() {
 					t.Errorf("%s.HasHostLayout() = true, want false", name)
 				}
+			}
+			// OuterEmbeddingHost.D must use ordinary Go int64 alignment (4 on 386/arm, 8 on 64-bit/wasm),
+			// NOT HostByteI64's HostLayout alignment (which is 8 on windows/386 and linux/arm).
+			wantOuterDOff := alignUp(wantHostSz+1, tc.wantI64Align)
+			if got := constInt64(t, pkg, "OffOuterEmbD"); got != wantOuterDOff {
+				t.Fatalf("Offsetof(OuterEmbeddingHost.D) = %d, want %d (Go ABI align %d)", got, wantOuterDOff, tc.wantI64Align)
 			}
 
 			// 5. sync/atomic.align64 forces 8-byte alignment even on 386!
@@ -625,10 +650,10 @@ func TestDirectivesBindingAndValidation(t *testing.T) {
 
 /*
 #cgo LDFLAGS: -lm
-#cgo noescape fastCopy
-#cgo nocallback fastCopy
-#cgo noescape fast_sqrt
-#cgo nocallback fast_sqrt
+#cgo noescape fast_copy
+#cgo nocallback fast_copy
+#cgo noescape plainGoHelper
+#cgo nocallback plainGoHelper
 */
 import "C"
 
@@ -666,6 +691,12 @@ func wasmEntry() int32 { return 0 }
 //llgo:nonblocking
 //go:noescape
 func fastCopy(dst, src *byte, n uintptr) {}
+
+// Ordinary Go function sharing a #cgo noescape/nocallback symbol name MUST NOT be flagged.
+func plainGoHelper(p *byte) {}
+
+// cmd/cgo wrapper matching #cgo noescape/nocallback fast_copy MUST be flagged.
+func _Cfunc_fast_copy(dst, src *byte, n uintptr) {}
 `
 		file2 := `package bindings
 
@@ -789,6 +820,16 @@ func (h Handle) Val() int32 { return h.fd }
 		if !fcObj.IsNonBlocking() || !fcObj.IsNoEscape() || !fcObj.IsNoCallback() {
 			t.Fatalf("fastCopy flags: nonBlocking=%v noEscape=%v noCallback=%v",
 				fcObj.IsNonBlocking(), fcObj.IsNoEscape(), fcObj.IsNoCallback())
+		}
+		cfuncWrap := pkg.Lookup("_Cfunc_fast_copy")
+		if !cfuncWrap.IsNoEscape() || !cfuncWrap.IsNoCallback() {
+			t.Fatalf("_Cfunc_fast_copy flags: noEscape=%v noCallback=%v, want true/true",
+				cfuncWrap.IsNoEscape(), cfuncWrap.IsNoCallback())
+		}
+		plainGo := pkg.Lookup("plainGoHelper")
+		if plainGo.IsNoEscape() || plainGo.IsNoCallback() {
+			t.Fatalf("ordinary Go function plainGoHelper must not inherit #cgo noescape/nocallback: noEscape=%v noCallback=%v",
+				plainGo.IsNoEscape(), plainGo.IsNoCallback())
 		}
 
 		// Cross-file method //llgo:link on (*Handle).Close and Handle.Val
@@ -978,6 +1019,13 @@ func getTickCount() uint32
 				wantCode: "LLGO0201",
 			},
 			{
+				name:     "cdecl_on_struct_type",
+				spec:     linuxSpec,
+				scope:    directive.ScopeUser,
+				src:      "package p\n//llgo:cdecl\ntype LegacyStruct struct{ X int32 }\n",
+				wantCode: "LLGO0201",
+			},
+			{
 				name:     "cdecl_on_alias",
 				spec:     linuxSpec,
 				scope:    directive.ScopeUser,
@@ -1161,6 +1209,66 @@ type StdFn func(int32) int32
 func bad(c CDeclFn) StdFn { return StdFn(c) }
 `,
 		},
+		{
+			name: "comma_ok_assert_go_func_to_cdecl",
+			spec: linuxSpec,
+			src: `package p
+//llgo:cdecl
+type CB func(int32) int32
+func bad(i any) CB {
+	var cb CB
+	var ok bool
+	cb, ok = i.(func(int32) int32)
+	_ = ok
+	return cb
+}
+`,
+		},
+		{
+			name: "comma_ok_assert_cdecl_to_go_func",
+			spec: linuxSpec,
+			src: `package p
+//llgo:cdecl
+type CB func(int32) int32
+func bad(i any) func(int32) int32 {
+	var f func(int32) int32
+	var ok bool
+	f, ok = i.(CB)
+	_ = ok
+	return f
+}
+`,
+		},
+		{
+			name: "type_switch_go_func_to_cdecl",
+			spec: linuxSpec,
+			src: `package p
+//llgo:cdecl
+type CB func(int32) int32
+func bad(i any) CB {
+	switch v := i.(type) {
+	case func(int32) int32:
+		return v
+	}
+	return nil
+}
+`,
+		},
+		{
+			name: "type_switch_cdecl_to_go_func",
+			spec: linuxSpec,
+			src: `package p
+//llgo:cdecl
+type CB func(int32) int32
+func bad(i any) func(int32) int32 {
+	switch v := i.(type) {
+	case CB:
+		return v
+	}
+	return nil
+}
+`,
+		},
 	}
 
 	for _, tc := range badCases {
@@ -1192,12 +1300,16 @@ func TestExportDataDeterminismAndHashStability(t *testing.T) {
 import "structs"
 
 const (
-	Flag  = true
-	Neg   = -42
-	Big   = 1 << 80
-	Ratio = 1.0 / 3.0
-	Imag  = 1 + 2i
-	Label = "hello\x00llgo"
+	Flag     = true
+	Neg      = -42
+	Big      = 1 << 80
+	Ratio    = 1.0 / 3.0
+	HugeFlt  = 1e5000
+	NegHuge  = -1e5000
+	TinyFlt  = 1e-5000
+	Imag     = 1 + 2i
+	HugeImag = 1e5000 + 2e5000i
+	Label    = "hello\x00llgo"
 )
 
 //llgo:cdecl
@@ -1324,6 +1436,15 @@ func Compute(` + sigParam + `) int32 {
 	}
 	if c, ok := summary.LookupConst("Ratio"); !ok || c.ValueKind != constant.Float {
 		t.Fatalf("missing Ratio const: %+v ok=%v", c, ok)
+	}
+	if c, ok := summary.LookupConst("HugeFlt"); !ok || c.ValueKind != constant.Float {
+		t.Fatalf("missing HugeFlt const: %+v ok=%v", c, ok)
+	}
+	if c, ok := summary.LookupConst("NegHuge"); !ok || c.ValueKind != constant.Float {
+		t.Fatalf("missing NegHuge const: %+v ok=%v", c, ok)
+	}
+	if c, ok := summary.LookupConst("HugeImag"); !ok || c.ValueKind != constant.Complex {
+		t.Fatalf("missing HugeImag const: %+v ok=%v", c, ok)
 	}
 	if fn, ok := summary.LookupFunc("Compute"); !ok || !fn.Exported || !fn.NonBlocking {
 		t.Fatalf("Compute summary mismatch: %+v ok=%v", fn, ok)
@@ -1603,6 +1724,10 @@ func puts(s *byte) int32 { return 0 }
 	}, stubImp)
 
 	var wg sync.WaitGroup
+	unregStruct := gotypes.NewStruct([]*gotypes.Var{
+		gotypes.NewField(0, nil, "A", gotypes.Typ[gotypes.Byte], false),
+		gotypes.NewField(0, nil, "B", gotypes.Typ[gotypes.Int64], false),
+	}, nil)
 	for range 12 {
 		wg.Add(1)
 		go func() {
@@ -1610,6 +1735,17 @@ func puts(s *byte) int32 { return 0 }
 			pkt := pkg.Lookup("Pkt").Type()
 			if !pkt.HasHostLayout() || pkt.Size() != 16 {
 				t.Errorf("concurrent Pkt layout mismatch: %+v", pkt.Layout())
+			}
+			// Repeated concurrent queries for an unregistered struct hit the memoized cache
+			// and still defensively isolate returned LayoutInfo.FieldOffsets slices.
+			uh := pkg.Type(unregStruct)
+			if uh.Size() != 16 || uh.Align() != 8 {
+				t.Errorf("concurrent unregistered struct layout mismatch: %+v", uh.Layout())
+			}
+			li := uh.Layout()
+			li.FieldOffsets[1] = 999
+			if off, ok := pkg.Type(unregStruct).FieldOffset(1); !ok || off != 8 {
+				t.Errorf("unregistered struct memo corrupted: got (%d, %v), want (8, true)", off, ok)
 			}
 			cb := pkg.Lookup("CB").Type()
 			if cb.CallConv() != directive.CallConvCdecl {
@@ -1624,4 +1760,370 @@ func puts(s *byte) int32 { return 0 }
 		}()
 	}
 	wg.Wait()
+}
+
+func TestExportDataDefensiveDecodingAndIdentity(t *testing.T) {
+	spec, err := target.Resolve("linux", "amd64", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Package path mismatch & empty package path rejection.
+	pkgA, _, err := checkFilesForTest(t, spec, directive.ScopeUser, nil, "example.com/a", map[string]string{
+		"a.go": "package a\nconst X = 1\n",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mismatchImp := ImporterFromExportData(map[string][]byte{
+		"example.com/wrong": pkgA.ExportData(),
+	}, nil)
+	if _, err := mismatchImp.Import("example.com/wrong"); err == nil || !strings.Contains(err.Error(), "mismatch") {
+		t.Fatalf("expected package path mismatch error, got %v", err)
+	}
+
+	// Build a minimal helper for crafting adversarial export blobs.
+	buildBlob := func(pkgPath, pkgName string, typeDefs [][]byte, decls func(consts, vars, funcs, typesBuf *bytes.Buffer)) []byte {
+		var out bytes.Buffer
+		out.WriteString(exportMagic)
+		writeUvarint(&out, exportVersion)
+		writeString(&out, "linux")
+		writeString(&out, "amd64")
+		writeUvarint(&out, 8)
+		writeUvarint(&out, 8)
+		writeUvarint(&out, 8)
+		writeString(&out, pkgPath)
+		writeString(&out, pkgName)
+		writeString(&out, "go1.27")
+		out.WriteByte(byte(directive.ScopeUser))
+		writeUvarint(&out, uint64(len(typeDefs)))
+		for _, td := range typeDefs {
+			writeUvarint(&out, uint64(len(td)))
+			out.Write(td)
+		}
+		var cb, vb, fb, tb bytes.Buffer
+		if decls != nil {
+			decls(&cb, &vb, &fb, &tb)
+		} else {
+			writeUvarint(&cb, 0)
+			writeUvarint(&vb, 0)
+			writeUvarint(&fb, 0)
+			writeUvarint(&tb, 0)
+		}
+		out.Write(cb.Bytes())
+		out.Write(vb.Bytes())
+		out.Write(fb.Bytes())
+		out.Write(tb.Bytes())
+		return out.Bytes()
+	}
+
+	// Empty PkgPath blob must return an error, never nil-deref.
+	emptyPathBlob := buildBlob("", "empty", nil, nil)
+	if _, err := ImporterFromExportData(map[string][]byte{"example.com/e": emptyPathBlob}, nil).Import("example.com/e"); err == nil {
+		t.Fatal("expected error for empty PkgPath blob")
+	}
+
+	// 2. Malformed blobs must return errors cleanly with zero panics or OOMs.
+	malformedCases := []struct {
+		name  string
+		blobs map[string][]byte
+		path  string
+	}{
+		{
+			name: "huge_struct_nFields_oom_guard",
+			path: "example.com/bad",
+			blobs: map[string][]byte{
+				"example.com/bad": buildBlob("example.com/bad", "bad", [][]byte{
+					func() []byte {
+						var b bytes.Buffer
+						b.WriteByte(encTypeStruct)
+						writeBool(&b, false)
+						writeLayoutInfo(&b, LayoutInfo{})
+						writeUvarint(&b, 1<<40) // huge nFields!
+						return b.Bytes()
+					}(),
+				}, func(cb, vb, fb, tb *bytes.Buffer) {
+					writeUvarint(cb, 0)
+					writeUvarint(vb, 1)
+					writeString(vb, "V")
+					writeBool(vb, true)
+					writeUvarint(vb, 1)
+					writeString(vb, "struct{}")
+					vb.WriteByte(byte(StorageDefault))
+					writeOptLinkSpec(vb, false, LinkSpec{})
+					writeUvarint(fb, 0)
+					writeUvarint(tb, 0)
+				}),
+			},
+		},
+		{
+			name: "self_referential_pointer_cycle",
+			path: "example.com/bad",
+			blobs: map[string][]byte{
+				"example.com/bad": buildBlob("example.com/bad", "bad", [][]byte{
+					func() []byte {
+						var b bytes.Buffer
+						b.WriteByte(encTypePointer)
+						writeUvarint(&b, 1) // points to itself!
+						return b.Bytes()
+					}(),
+				}, func(cb, vb, fb, tb *bytes.Buffer) {
+					writeUvarint(cb, 0)
+					writeUvarint(vb, 1)
+					writeString(vb, "P")
+					writeBool(vb, true)
+					writeUvarint(vb, 1)
+					writeString(vb, "*?")
+					vb.WriteByte(byte(StorageDefault))
+					writeOptLinkSpec(vb, false, LinkSpec{})
+					writeUvarint(fb, 0)
+					writeUvarint(tb, 0)
+				}),
+			},
+		},
+		{
+			name: "float_zero_denominator",
+			path: "example.com/bad",
+			blobs: map[string][]byte{
+				"example.com/bad": buildBlob("example.com/bad", "bad", [][]byte{
+					{encTypeBasic, byte(gotypes.UntypedFloat)},
+				}, func(cb, vb, fb, tb *bytes.Buffer) {
+					writeUvarint(cb, 1)
+					writeString(cb, "Inf")
+					writeUvarint(cb, 1)
+					writeString(cb, "untyped float")
+					cb.WriteByte(byte(constant.Float))
+					cb.WriteByte(0) // rational mode
+					writeString(cb, "1")
+					writeString(cb, "0") // zero denominator!
+					writeUvarint(vb, 0)
+					writeUvarint(fb, 0)
+					writeUvarint(tb, 0)
+				}),
+			},
+		},
+		{
+			name: "negative_array_len",
+			path: "example.com/bad",
+			blobs: map[string][]byte{
+				"example.com/bad": buildBlob("example.com/bad", "bad", [][]byte{
+					{encTypeBasic, byte(gotypes.Int)},
+					func() []byte {
+						var b bytes.Buffer
+						b.WriteByte(encTypeArray)
+						writeVarint(&b, -5)
+						writeUvarint(&b, 1)
+						return b.Bytes()
+					}(),
+				}, func(cb, vb, fb, tb *bytes.Buffer) {
+					writeUvarint(cb, 0)
+					writeUvarint(vb, 1)
+					writeString(vb, "A")
+					writeBool(vb, true)
+					writeUvarint(vb, 2)
+					writeString(vb, "[-5]int")
+					vb.WriteByte(byte(StorageDefault))
+					writeOptLinkSpec(vb, false, LinkSpec{})
+					writeUvarint(fb, 0)
+					writeUvarint(tb, 0)
+				}),
+			},
+		},
+		{
+			name: "empty_union",
+			path: "example.com/bad",
+			blobs: map[string][]byte{
+				"example.com/bad": buildBlob("example.com/bad", "bad", [][]byte{
+					func() []byte {
+						var b bytes.Buffer
+						b.WriteByte(encTypeUnion)
+						writeUvarint(&b, 0)
+						return b.Bytes()
+					}(),
+				}, func(cb, vb, fb, tb *bytes.Buffer) {
+					writeUvarint(cb, 0)
+					writeUvarint(vb, 1)
+					writeString(vb, "U")
+					writeBool(vb, true)
+					writeUvarint(vb, 1)
+					writeString(vb, "union")
+					vb.WriteByte(byte(StorageDefault))
+					writeOptLinkSpec(vb, false, LinkSpec{})
+					writeUvarint(fb, 0)
+					writeUvarint(tb, 0)
+				}),
+			},
+		},
+		{
+			name: "invalid_variadic_signature",
+			path: "example.com/bad",
+			blobs: map[string][]byte{
+				"example.com/bad": buildBlob("example.com/bad", "bad", [][]byte{
+					{encTypeBasic, byte(gotypes.Int)},
+					func() []byte {
+						var b bytes.Buffer
+						b.WriteByte(encTypeSignature)
+						writeBool(&b, true)  // variadic
+						writeBool(&b, false) // no recv
+						writeUvarint(&b, 0)  // recvTParams
+						writeUvarint(&b, 0)  // tparams
+						writeUvarint(&b, 1)  // 1 param of type int (not slice!)
+						writeString(&b, "x")
+						writeString(&b, "example.com/bad")
+						writeUvarint(&b, 1)
+						writeUvarint(&b, 0) // results
+						return b.Bytes()
+					}(),
+				}, func(cb, vb, fb, tb *bytes.Buffer) {
+					writeUvarint(cb, 0)
+					writeUvarint(vb, 0)
+					writeUvarint(fb, 1)
+					writeString(fb, "F")
+					writeBool(fb, true)
+					writeUvarint(fb, 2)
+					writeString(fb, "func(...int)")
+					writeFuncMeta(fb, nil)
+					writeUvarint(tb, 0)
+				}),
+			},
+		},
+		{
+			name: "cyclic_package_import_A_B_A",
+			path: "example.com/cycA",
+			blobs: func() map[string][]byte {
+				makeRef := func(selfPath, selfName, targetPath, targetName, targetType string) []byte {
+					return buildBlob(selfPath, selfName, [][]byte{
+						{encTypeBasic, byte(gotypes.Int)},
+						func() []byte {
+							var b bytes.Buffer
+							b.WriteByte(encTypeNamed)
+							writeString(&b, targetPath)
+							writeString(&b, targetName)
+							writeString(&b, targetType)
+							b.WriteByte(byte(directive.CallConvGo))
+							writeBool(&b, false)
+							writeLayoutInfo(&b, LayoutInfo{})
+							writeUvarint(&b, 0) // originIdx
+							writeUvarint(&b, 0) // tparams
+							writeUvarint(&b, 0) // targs
+							writeUvarint(&b, 1) // underlying int
+							writeUvarint(&b, 0) // methods
+							return b.Bytes()
+						}(),
+					}, func(cb, vb, fb, tb *bytes.Buffer) {
+						writeUvarint(cb, 0)
+						writeUvarint(vb, 1)
+						writeString(vb, "Ref")
+						writeBool(vb, true)
+						writeUvarint(vb, 2)
+						writeString(vb, targetPath+"."+targetType)
+						vb.WriteByte(byte(StorageDefault))
+						writeOptLinkSpec(vb, false, LinkSpec{})
+						writeUvarint(fb, 0)
+						writeUvarint(tb, 0)
+					})
+				}
+				return map[string][]byte{
+					"example.com/cycA": makeRef("example.com/cycA", "cycA", "example.com/cycB", "cycB", "TB"),
+					"example.com/cycB": makeRef("example.com/cycB", "cycB", "example.com/cycA", "cycA", "TA"),
+				}
+			}(),
+		},
+	}
+
+	for _, tc := range malformedCases {
+		t.Run(tc.name, func(t *testing.T) {
+			imp := ImporterFromExportData(tc.blobs, nil)
+			if _, err := imp.Import(tc.path); err == nil {
+				t.Fatalf("expected error for malformed export blob %s, got nil", tc.name)
+			}
+		})
+	}
+
+	// 3. Fallback-only external package identity (Named + Alias) and versioned package name (foo/v2 -> package foo).
+	extPkg, _, err := checkFilesForTest(t, spec, directive.ScopeUser, nil, "example.com/ext", map[string]string{
+		"ext.go": "package ext\ntype Token struct{ ID int }\ntype TokenAlias = Token\n",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	fallbackImp := mapImporter{"example.com/ext": extPkg.GoPackage()}
+
+	v2Pkg, _, err := checkFilesForTest(t, spec, directive.ScopeUser, fallbackImp, "example.com/foo/v2", map[string]string{
+		"foo.go": "package foo\nimport \"example.com/ext\"\ntype Item struct{ T ext.Token; A ext.TokenAlias }\nfunc Make() ext.Token { return ext.Token{ID: 7} }\n",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	userBlobPkg, _, err := checkFilesForTest(t, spec, directive.ScopeUser, mapImporter{
+		"example.com/ext":    extPkg.GoPackage(),
+		"example.com/foo/v2": v2Pkg.GoPackage(),
+	}, "example.com/consumer", map[string]string{
+		"c.go": "package consumer\nimport (\n\t\"example.com/ext\"\n\t\"example.com/foo/v2\"\n)\nfunc GetItem() foo.Item { return foo.Item{T: foo.Make()} }\nfunc GetAlias() ext.TokenAlias { return foo.Make() }\n",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Import consumer FIRST (before foo/v2) on a fresh importer, with ext served ONLY via fallback!
+	expImp := ImporterFromExportData(map[string][]byte{
+		"example.com/foo/v2":   v2Pkg.ExportData(),
+		"example.com/consumer": userBlobPkg.ExportData(),
+	}, fallbackImp)
+
+	if _, err := expImp.Import("example.com/consumer"); err != nil {
+		t.Fatalf("import consumer first failed: %v", err)
+	}
+	// Verify versioned package keeps true PkgName "foo" (not "v2") even when referenced indirectly first.
+	importedFoo, err := expImp.Import("example.com/foo/v2")
+	if err != nil {
+		t.Fatalf("import foo/v2 failed: %v", err)
+	}
+	if importedFoo.Name() != "foo" {
+		t.Fatalf("imported foo/v2 Name() = %q, want %q", importedFoo.Name(), "foo")
+	}
+
+	// Verify huge non-rational float constants (1e5000, -1e5000) round-trip cleanly via ImporterFromExportData.
+	hugePkg, _, err := checkFilesForTest(t, spec, directive.ScopeUser, nil, "example.com/huge", map[string]string{
+		"huge.go": "package huge\nconst Huge = 1e5000\nconst NegHuge = -1e5000\nconst HugeImag = 1e5000 + 2e5000i\n",
+	})
+	if err != nil {
+		t.Fatalf("check huge consts failed: %v", err)
+	}
+	hugeImp := ImporterFromExportData(map[string][]byte{"example.com/huge": hugePkg.ExportData()}, nil)
+	if importedHuge, err := hugeImp.Import("example.com/huge"); err != nil {
+		t.Fatalf("import huge consts failed: %v", err)
+	} else {
+		hc := importedHuge.Scope().Lookup("Huge").(*gotypes.Const)
+		if hc.Val().Kind() != constant.Float || constant.Sign(hc.Val()) <= 0 {
+			t.Fatalf("unexpected decoded Huge const: %v (kind=%v)", hc.Val(), hc.Val().Kind())
+		}
+		nhc := importedHuge.Scope().Lookup("NegHuge").(*gotypes.Const)
+		if nhc.Val().Kind() != constant.Float || constant.Sign(nhc.Val()) >= 0 {
+			t.Fatalf("unexpected decoded NegHuge const: %v (kind=%v)", nhc.Val(), nhc.Val().Kind())
+		}
+	}
+
+	// Downstream imports ext (via fallback), foo/v2 (via blob), and consumer (via blob) together
+	// and assigns across all three: canonical type identity must match seamlessly!
+	appSrc := `package app
+
+import (
+	"example.com/consumer"
+	"example.com/ext"
+	"example.com/foo/v2"
+)
+
+func Check() (ext.Token, ext.TokenAlias, foo.Item) {
+	var t ext.Token = foo.Make()
+	var a ext.TokenAlias = consumer.GetAlias()
+	var it foo.Item = consumer.GetItem()
+	t = it.T
+	a = it.A
+	return t, a, it
+}
+`
+	if appPkg, _, err := checkFilesForTest(t, spec, directive.ScopeUser, expImp, "example.com/app", map[string]string{"app.go": appSrc}); err != nil {
+		t.Fatalf("fallback + blob identity check failed: %v (diags: %v)", err, appPkg.Diagnostics())
+	}
 }
