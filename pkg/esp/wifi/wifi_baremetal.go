@@ -105,6 +105,15 @@ func PmForceAwake(on bool) { pmForceAwake(map[bool]int32{false: 0, true: 1}[on])
 //go:linkname txqProbe C.llgo_txq_probe
 func txqProbe() int32
 
+//go:linkname txqKick C.llgo_txq_kick
+func txqKick() int32
+
+// TxqKick drains every parked management frame: patches the desc
+// template gaps (P[0] bit3, P[4] format bits) and hand-drives the ROM
+// ppProcessTxQ per queue - the bare-metal boot has no pp-task wake to
+// do it. Returns the number of queues that held a frame.
+func TxqKick() int32 { return txqKick() }
+
 // TxqProbe prints the lmacTxFrame gate fields for the six txq records.
 func TxqProbe() { txqProbe() }
 

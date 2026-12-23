@@ -762,6 +762,36 @@ int32_t llgo_bss_direct_connect(const uint8_t *bssid6, int32_t channel) {
         ets_printf("[waitq] ac=%u head=%08x\n", (unsigned)ac, (unsigned)head);
     }
     ets_printf("[waitq] ptx=%08x ac-chooser=%u\n", (unsigned)ptx, (unsigned)acv);
+    /* dump the parked eb and its tx desc BEFORE the kick - ppProcessTxQ
+     * rc=0 pulls the frame into lmacTxFrame but txf stays 0, so the
+     * frame dies on one of lmacTxFrame's desc gates (attr bit16 /
+     * offchan / P[16]&0xC00000 != 0x800000). The dump shows which. */
+    uint32_t node0 = *(volatile uint32_t *)(uintptr_t)(ptx + 36u);
+    if (bss_addr_ok(node0)) {
+        volatile uint32_t *e =
+            (volatile uint32_t *)(uintptr_t)(node0 - 48u);
+        uint32_t P = e[13];
+        ets_printf("[eb] w0=%08x w11=%08x w12=%08x P=%08x\n",
+                   (unsigned)e[0], (unsigned)e[11], (unsigned)e[12],
+                   (unsigned)P);
+        if (bss_addr_ok(P)) {
+            volatile uint32_t *d = (volatile uint32_t *)(uintptr_t)P;
+            for (uint32_t w = 0; w < 16u; w += 4u) {
+                ets_printf("[dsc+%02u] %08x %08x %08x %08x\n", (unsigned)w,
+                           (unsigned)d[w], (unsigned)d[w + 1u],
+                           (unsigned)d[w + 2u], (unsigned)d[w + 3u]);
+            }
+            /* lmacTxFrame's gates on this desc: P[0] bit3 must be set
+             * (lmacSetTxFrame hard condition) and the format bits in
+             * P[4] must read 2/legacy (0x800000) or the frame takes the
+             * NAN dead path and is recycled without ever radiating.
+             * Patch both, then kick. */
+            d[0] |= 0x8u;
+            d[4] = (d[4] & ~0xc00000u) | 0x800000u;
+            ets_printf("[patch] P0=%08x P4=%08x\n", (unsigned)d[0],
+                       (unsigned)d[4]);
+        }
+    }
     /* hal_mac_txq_enable takes a txq handle pointer, not a number (the
      * v10 call dereferenced 3 and faulted). Its real effect is arming
      * the txop grant bits (30:31) in the queue's MMIO register at
@@ -800,6 +830,43 @@ int32_t llgo_bss_direct_connect(const uint8_t *bssid6, int32_t channel) {
 }
 
 int32_t llgo_txframe_ret(void) { return (int32_t)s_txframe_ret; }
+
+/* periodic TXQ kicker: every parked management frame (auth, assoc, ...)
+ * needs a ppProcessTxQ pass - sig6 (ioctl) and sig7 (timer) never drain
+ * them in this bare-metal boot. Called from the ladder's connect-window
+ * loop; patches the desc template gaps first (P[0] bit3 for the
+ * lmacSetTxFrame hard gate, P[4] format bits = 2/legacy so the frame
+ * does not take the NAN dead path). */
+int32_t llgo_txq_kick(void) {
+    uint32_t ptx = *(volatile uint32_t *)(uintptr_t)0x2f07ff58u;
+    if (ptx < 0x2f000000u || ptx >= 0x2f080000u) {
+        return -10;
+    }
+    extern int32_t ppProcessTxQ(int32_t);
+    int32_t kicked = 0;
+    for (uint32_t ac = 0; ac < 5u; ac++) {
+        uint32_t slot = ptx + ac * 52u;
+        uint32_t head = *(volatile uint32_t *)(uintptr_t)(slot + 36u);
+        if (head < 0x2f000000u || head >= 0x2f080000u) {
+            continue;   /* empty: head points into the slot area or NULL */
+        }
+        if (head - ptx < 400u) {
+            continue;
+        }
+        volatile uint32_t *e = (volatile uint32_t *)(uintptr_t)(head - 48u);
+        uint32_t P = e[13];
+        if (P >= 0x2f000000u && P < 0x2f080000u) {
+            volatile uint32_t *d = (volatile uint32_t *)(uintptr_t)P;
+            d[0] |= 0x8u;
+            d[4] = (d[4] & ~0xc00000u) | 0x800000u;
+        }
+        int32_t rc = ppProcessTxQ((int32_t)ac);
+        ets_printf("[kicker] ac=%u rc=%d head=%08x\n", (unsigned)ac,
+                   (int)rc, (unsigned)head);
+        kicked++;
+    }
+    return kicked;
+}
 
 /* g_ic region dump for the BSS-table-head discovery: run once right
  * after the prescan fetch and once in the connect window (post
