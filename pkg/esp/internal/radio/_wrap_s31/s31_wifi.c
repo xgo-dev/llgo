@@ -899,10 +899,15 @@ int32_t llgo_wifi_rearm_timer(void) {
  * flash-mapped and cannot be patched in place. */
 static int32_t llgo_nan_slot_cb(uint32_t a, uint32_t b) {
     (void)a; (void)b;
-    return 0;
+    /* wDev_isNANPktInValidSlot decodes: unmarked frames return 1
+     * (valid slot -> direct tx), cb==0 returns 0 (invalid -> park).
+     * Our mgmt frames carry the 0x800 marker and reach this cb, so it
+     * must answer 1 = valid to keep the direct path. */
+    return 1;
 }
 int32_t llgo_wifi_nanpatch(void) {
-    volatile uint32_t *cb = (volatile uint32_t *)(uintptr_t)0x2f0276b4u;
+    extern uint32_t g_wdev_is_nan_pkt_in_valid_slot_cb[];
+    volatile uint32_t *cb = (volatile uint32_t *)(uintptr_t)g_wdev_is_nan_pkt_in_valid_slot_cb;
     uint32_t old = *cb;
     *cb = (uint32_t)(uintptr_t)llgo_nan_slot_cb;
     return (int32_t)old;
@@ -914,7 +919,8 @@ int32_t llgo_wifi_nanpatch(void) {
  * it never transmits. STA mode has no NAN traffic - clearing the cb
  * sends every frame down the direct-tx path with its tail kick. */
 int32_t llgo_wifi_nan_cb_kill(void) {
-    volatile uint32_t *cb = (volatile uint32_t *)(uintptr_t)0x2f0276b4u;
+    extern uint32_t g_wdev_is_nan_pkt_in_valid_slot_cb[];
+    volatile uint32_t *cb = (volatile uint32_t *)(uintptr_t)g_wdev_is_nan_pkt_in_valid_slot_cb;
     int32_t old = (int32_t)*cb;
     *cb = 0u;
     return old;
