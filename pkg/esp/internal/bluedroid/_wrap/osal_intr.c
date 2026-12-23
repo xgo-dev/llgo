@@ -174,6 +174,7 @@ volatile uint32_t llgo_osal_crit_out;
 /* mtvec slot table (defined near the intc wrappers, used from intr_init). */
 static void osal_mtvec_table_init(void);
 static void osal_mtvec_pin(void);
+void mtvt2_fill_inplace(void);
 
 /* Yield requests made from ISR context (_task_yield_from_isr). The
  * cooperative runtime has no preemption to act on - the woken task wakes via
@@ -834,6 +835,16 @@ void llgo_osal_intr_init(void) {
 void llgo_osal_mtvec_reinstall(void) {
     osal_mtvec_table_init(); /* slot contents are build-stable; re-arm cheap */
     osal_mtvec_pin();
+    /* The ROM helpers (esp_disable_hp_wdt family) re-point the CLIC
+     * vector base at the ROM's own mtvt table - whose per-source slots
+     * are all zero on this firmware. SHV=1 lines then vector to
+     * address 0. Re-seat OUR populated table: this was BT-only before,
+     * so the whole wifi run lived on the ROM's dead table. */
+    /* 0x306 is NOT the vector table on this INTM (writing it faults);
+     * the live table is mtvt2 (0x307). Re-seat by filling the ROM's
+     * table in place - the base moves, so write through the current
+     * base instead of re-pointing the CSR. */
+    mtvt2_fill_inplace();
 }
 
 /* ---- the OSI interrupt entries ---- */
@@ -1103,3 +1114,33 @@ __asm__(
 "s_exc_entry_end:\n"
 );
 
+extern int ets_printf(const char *fmt, ...);
+
+/* The ROM re-points mtvt2 (0x307, the live vector base on this INTM)
+ * at its own table on init/scan; writes of OUR base back to the CSR
+ * do not stick. The table itself is plain RAM - so chase the base and
+ * populate the ROM's slots with our port entry instead. */
+void mtvt2_fill_inplace(void) {
+    uint32_t base;
+    __asm__ volatile("csrr %0, 0x307" : "=r"(base));
+    if ((base & 3u) != 0 || base < 0x2f000000u || base > 0x2fa00000u) {
+        return; /* not a RAM table - leave it alone */
+    }
+    extern void llgo_osal_isr_port_entry(void);
+    uint32_t pe = (uint32_t)(uintptr_t)llgo_osal_isr_port_entry;
+    for (uint32_t s = 116u; s <= 125u; s++) {
+        *(volatile uint32_t *)(uintptr_t)(base + 4u * s) = pe;
+    }
+}
+
+int32_t llgo_mtvt_dump(void) {
+    /* N-CLIC: mtvt (0x307) = the vector-table base (RAM-backed);
+     * slots 116..125 = the wifi/BT sources. Slot contents = handler
+     * pointers - the TX-complete dispatch owner should be visible. */
+    uint32_t mtvt, mtvt2;
+    __asm__ volatile("csrr %0, 0x306" : "=r"(mtvt));
+    __asm__ volatile("csrr %0, 0x307" : "=r"(mtvt2));
+    ets_printf("[mtvt] m0x306=%08x m0x307=%08x\n", (unsigned)mtvt,
+               (unsigned)mtvt2);
+    return 0;
+}

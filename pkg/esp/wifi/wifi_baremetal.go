@@ -95,6 +95,54 @@ func ScanFill() int32 {
 	return scanFill(1)
 }
 
+//go:linkname pmForceAwake C.llgo_pm_force_awake
+func pmForceAwake(on int32) int32
+
+// PmForceAwake forces the modem state awake (run != 0) and prints the
+// pm_is_sleeping state before/after.
+func PmForceAwake(on bool) { pmForceAwake(map[bool]int32{false: 0, true: 1}[on]) }
+
+//go:linkname txqProbe C.llgo_txq_probe
+func txqProbe() int32
+
+// TxqProbe prints the lmacTxFrame gate fields for the six txq records.
+func TxqProbe() { txqProbe() }
+
+//go:linkname bssDump C.llgo_bss_dump
+func bssDump(tag int32) int32
+
+// BssDump dumps the g_ic region (8x16 words) with a tag, for diffing
+// the scan ap list head between the prescan and the post-clear
+// connect window.
+func BssDump(tag int32) { bssDump(tag) }
+
+//go:linkname codeDump C.llgo_code_dump
+func codeDump(addr uint32, words uint32) int32
+
+// CodeDump prints runtime RAM code bytes at addr (the blob's relocated
+// functions differ from the flash image).
+func CodeDump(addr uint32, words uint32) { codeDump(addr, words) }
+
+//go:linkname intrReseat C.llgo_intr_reseat
+func intrReseat() int32
+
+// ReseatMtvt re-seats our CLIC vector table (the ROM re-points it on
+// every scan start).
+func ReseatMtvt() { intrReseat() }
+
+//go:linkname mtvtDump C.llgo_mtvt_dump
+func mtvtDump() int32
+
+// MtvtDump prints the CLIC vector-table slots for the wifi sources.
+func MtvtDump() { mtvtDump() }
+
+//go:linkname pwctrlProbe C.llgo_phy_pwctrl_probe
+func pwctrlProbe(run int32) int32
+
+// PhyPwctrlProbe optionally runs phy_tx_pwctrl_init standalone (run
+// != 0) and prints the FE window words the IDF has and we lack.
+func PhyPwctrlProbe(run bool) { pwctrlProbe(map[bool]int32{false: 0, true: 1}[run]) }
+
 //go:linkname setSweepDwell C.llgo_wifi_set_sweep_dwell
 func setSweepDwell(ms int32) int32
 
@@ -105,6 +153,13 @@ func SetSweepDwell(ms int) { setSweepDwell(int32(ms)) }
 
 //go:linkname sctxDiff C.llgo_wifi_sctx_diff
 func sctxDiff() int32
+
+//go:linkname chmDiff C.llgo_chm_diff
+func chmDiff() int32
+
+// ChmDiff prints the channel-manager context words that differ from
+// the post-prescan snapshot.
+func ChmDiff() { chmDiff() }
 
 // ScanCtxDiff prints the sweep-window scan-context words that differ
 // from the post-prescan snapshot.
@@ -390,6 +445,9 @@ func txProbe() int32
 //go:linkname lockBSSID C.llgo_wifi_lock_bssid
 func lockBSSID(bssid *uint8, channel int32) int32
 
+//go:linkname directConnect C.llgo_bss_direct_connect
+func directConnect(bssid *uint8, channel int32) int32
+
 //go:linkname setMgmtRate C.llgo_wifi_set_mgmt_rate
 func setMgmtRate(rate int32) int32
 
@@ -426,6 +484,15 @@ func TxDoneInstall() { txdoneInstall() }
 // connect path skips its (currently broken) inner channel sweep.
 func LockBSSID(bssid [6]uint8, channel int) {
 	lockBSSID(&bssid[0], int32(channel))
+}
+
+// DirectConnect captures the prescan bss record for bssid from the
+// blob's ap list and hands it straight to cnx_connect_to_bss (the same
+// entry the scan-match path uses) - auth goes out with no sweep.
+// Returns the blob's rc, or a negative capture code: -1 not found,
+// -2 broken list, -3 anchor not consumed, -4 station node missing.
+func DirectConnect(bssid [6]uint8, channel int) int32 {
+	return directConnect(&bssid[0], int32(channel))
 }
 
 // TxProbe pushes one raw probe request (our MAC, broadcast dst) through

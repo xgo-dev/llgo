@@ -283,8 +283,17 @@ func osalQueueCreate(len_, itemSize uint32) uintptr {
 //export llgo_osal_queue_delete
 func osalQueueDelete(h uintptr) { freeQueue(h) }
 
+//go:linkname ppInstFill C.llgo_pp_inst_fill
+func ppInstFill() int32
+
 //export llgo_osal_queue_send
 func osalQueueSend(h, item uintptr, tickMs uint32) int32 {
+	// The pp instance table is wired on the first TX-signature post:
+	// filling it earlier breaks the sweep match (RX-shared), filling it
+	// here means the table exists exactly when TX traffic starts.
+	if fw := firstWord(item); fw == 17 {
+		ppInstFill()
+	}
 	return boolToInt32(queueSend(h, item, tickMs, false))
 }
 

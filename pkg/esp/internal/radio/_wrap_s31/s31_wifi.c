@@ -408,6 +408,14 @@ int32_t espradio_s31_wifi_init(void) {
         }
     }
     espradio_netif_init_netstack_cb();
+    /* The wifi blob init's ROM helpers re-point mtvec/mtvt at ROM tables;
+     * re-seat ours (the CLIC slots) so SHV=1 lines vector to real
+     * handlers instead of the ROM's zero slots. The BT glue does the
+     * same after its init. */
+    {
+        extern void llgo_osal_mtvec_reinstall(void);
+        llgo_osal_mtvec_reinstall();
+    }
     return 0;
 }
 
@@ -507,6 +515,389 @@ int32_t llgo_wifi_set_sweep_dwell(int32_t ms) {
     *(volatile uint32_t *)(uintptr_t)(app_scan_params + 0) = (uint32_t)ms;
     *(volatile uint32_t *)(uintptr_t)(app_scan_params + 4) = (uint32_t)ms;
     ets_printf("[sweep] dwell=%d\n", ms);
+    return 0;
+}
+
+int32_t llgo_pm_force_awake(int32_t on) {
+    /* The modem-sleep suspect: the OSAL pm_sleep_lock stubs are empty,
+     * and the archive logged the modem domain powering down ~1-2 s after
+     * start - exactly when the auth attempt fires. Force the modem
+     * state and report pm_is_sleeping before/after. */
+    extern int32_t pm_is_sleeping(void);
+    extern void pm_mac_force_disable_modem_state(int32_t disable);
+    ets_printf("[pm] sleeping-before=%d\n", (int)pm_is_sleeping());
+    if (on) {
+        pm_mac_force_disable_modem_state(on);
+        ets_printf("[pm] force-disable=%d sleeping-after=%d\n",
+                   (int)on, (int)pm_is_sleeping());
+    }
+    return 0;
+}
+
+/* The txq-arm suspect: shim hal_mac_txq_enable (the blob's RAM alias
+ * resolves here via --wrap) and count calls. A zero count during the
+ * connect = the arm chain never ran. */
+volatile uint32_t llgo_txq_enable_calls;
+volatile uint32_t llgo_txq_enable_last_arg0;
+volatile uint32_t llgo_txq_enable_last_arg1;
+
+/* lmacTxFrame invocation counter: the auth frame dies somewhere
+ * between the pp enqueue and the desc programming - this shim tells
+ * whether lmacTxFrame (2f01d6a6) is even reached. */
+static volatile uint32_t s_txframe_cnt;
+static volatile uint32_t s_txframe_ret;
+static uint32_t s_txframe_orig;
+
+static uint32_t llgo_txframe_thunk(uint32_t a, uint32_t b, uint32_t c,
+                                   uint32_t d, uint32_t e, uint32_t f,
+                                   uint32_t g, uint32_t h) {
+    s_txframe_cnt++;
+    uint32_t r = ((uint32_t (*)(uint32_t, uint32_t, uint32_t,
+                               uint32_t, uint32_t, uint32_t,
+                               uint32_t, uint32_t))s_txframe_orig)(a, b, c, d,
+                                                                   e, f, g, h);
+    s_txframe_ret = r;
+    return r;
+}
+
+int32_t llgo_txframe_hook(void) {
+    /* lmacTxFrame itself is not in the pp_wdev_funcs table (live romslot
+     * dump confirms: tbl[58]=__call_lmacSetTxFrame, tbl[33]=__call_lmacTxDone,
+     * no lmacTxFrame spelling anywhere). The descriptor-setup call is the
+     * one step before the transmit kick, so count through the
+     * lmacSetTxFrame trampoline slot; lmacTxDone through slot 33 reports
+     * completions. */
+    static const uint32_t variants[] = {
+        0x2f800de8u, /* __call_lmacSetTxFrame (tbl[58]) */
+        0x2f8354a0u, /* lmacSetTxFrame ROM copy */
+        0x2f01d6a6u, /* RAM copies, in case a build relocates */
+        0x2f800df0u, /* __call_lmacTxFrame */
+        0x2f834562u, /* lmacTxFrame ROM copy */
+    };
+    uint32_t tbl = *(volatile uint32_t *)(uintptr_t)0x2f07ff48u;
+    if (tbl < 0x2f000000u || tbl >= 0x2f080000u) return -1;
+    if (s_txframe_orig) return 0;
+    int32_t hooked = -2;
+    for (uint32_t i = 0; i < 400u; i++) {
+        volatile uint32_t *cell = (volatile uint32_t *)(uintptr_t)(tbl + i * 4u);
+        uint32_t v = *cell;
+        for (uint32_t k = 0; k < 5u; k++) {
+            if (v == variants[k]) {
+                if (hooked < 0) {
+                    s_txframe_orig = v;
+                    *cell = (uint32_t)(uintptr_t)llgo_txframe_thunk;
+                    hooked = (int32_t)i;
+                    ets_printf("[txfh] hooked tbl[%u]=%08x\n",
+                               (unsigned)i, (unsigned)v);
+                } else {
+                    ets_printf("[txfh] also tbl[%u]=%08x\n",
+                               (unsigned)i, (unsigned)v);
+                }
+            }
+        }
+    }
+    if (hooked < 0) {
+        /* nothing matched - print the ROM-range slots so the real
+         * lmacTxFrame spelling is visible in the log */
+        for (uint32_t i = 0; i < 400u; i++) {
+            uint32_t v = *(volatile uint32_t *)(uintptr_t)(tbl + i * 4u);
+            if (v >= 0x2f800000u && v < 0x2f840000u) {
+                ets_printf("[txfh] romslot tbl[%u]=%08x\n", (unsigned)i, (unsigned)v);
+            }
+        }
+    }
+    return hooked;
+}
+
+int32_t llgo_txframe_count(void) { return (int32_t)s_txframe_cnt; }
+
+/* ---- direct connect: feed a prescan bss record to cnx_connect_to_bss ----
+ *
+ * The connect sweep's per-frame rx delivery is a boot-level lottery
+ * (frames reach our prom tap while the sweep's own match path sees
+ * nothing), but the prescan's general scan fills the blob's ap list
+ * reliably. The scan-match path itself just walks that list and hands
+ * records to cnx_connect_to_bss (401617a0), which turns a record into
+ * cnx_connect_op -> ieee80211_mlme_connect_bss -> auth with no scan
+ * at all. Capture the record for bssid into our own PSRAM pool (the
+ * list links through record word 0; the cnx side requires word 0 to
+ * be the station node - patch the snapshot, never the live list), and
+ * hand the snapshot over.
+ *
+ * Record facts read off the disassembly: list head = g_ic+312, count
+ * = scannum (2f02d134), next link at +0, bssid at +4, rssi byte at
+ * +45, ssid at +51, channel byte at +171, sec-channel byte at +172,
+ * cnx state byte at +308; cnx_connect_to_bss panics (log + spin) when
+ * *(rec) != *(g_ic+16), so the node word is forced before the call.
+ * Records come from the OSAL arena in PSRAM; their allocation size is
+ * read from the arena block header at rec-8. */
+#define BSS_SNAP_SLOTS 2u
+#define BSS_SNAP_SIZE 1408u
+static uint8_t s_bss_snap[BSS_SNAP_SLOTS][BSS_SNAP_SIZE]
+    __attribute__((section(".psram_bss"), aligned(8)));
+static uint8_t s_bss_snap_used;
+
+static int bss_addr_ok(uint32_t a) {
+    return (a >= 0x2f000000u && a < 0x2f800000u) ||
+           (a >= 0x50000000u && a < 0x60000000u);
+}
+
+extern int32_t llgo_txchain_hook(void);
+extern void llgo_txchain_report(void);
+extern void llgo_authpath_report(void);
+extern int32_t llgo_code_dump(uint32_t addr, uint32_t words);
+
+int32_t llgo_bss_direct_connect(const uint8_t *bssid6, int32_t channel) {
+    extern uint8_t g_ic[];
+    uint32_t node = *(volatile uint32_t *)(uintptr_t)(g_ic + 16u);
+    uint32_t rec = *(volatile uint32_t *)(uintptr_t)(g_ic + 312u);
+    uint32_t found = 0;
+    uint16_t scannum = *(volatile uint16_t *)0x2f02d134u;
+    ets_printf("[bsscap] head=%08x node=%08x scannum=%u want=%02x:%02x:%02x:%02x:%02x:%02x ch=%d\n",
+               (unsigned)rec, (unsigned)node, (unsigned)scannum,
+               bssid6[0], bssid6[1], bssid6[2], bssid6[3], bssid6[4], bssid6[5],
+               (int)channel);
+    if (!bss_addr_ok(node)) return -4;
+    for (uint32_t i = 0; i < 32u && rec; i++) {
+        if (!bss_addr_ok(rec)) { ets_printf("[bsscap] bad rec=%08x\n", (unsigned)rec); return -2; }
+        volatile uint8_t *r = (volatile uint8_t *)(uintptr_t)rec;
+        if (memcmp((const void *)(r + 4u), bssid6, 6) == 0) { found = rec; break; }
+        ets_printf("[bsscap] rec[%u]=%08x bssid=%02x:%02x:%02x:%02x:%02x:%02x rssi=%d meta=42:%02x 43:%02x 44:%02x 46:%02x ssid=",
+                   (unsigned)i, (unsigned)rec, r[4], r[5], r[6], r[7], r[8], r[9],
+                   (int)(int8_t)r[45], r[42], r[43], r[44], r[46]);
+        for (uint32_t k = 0; k < 12u; k++) {
+            uint8_t c = r[10 + k];
+            if (!c) break;
+            ets_printf("%c", (c >= 32 && c < 127) ? c : '.');
+        }
+        ets_printf("\n");
+        rec = *(volatile uint32_t *)(uintptr_t)rec;
+    }
+    if (!found) return -1;
+    llgo_txchain_hook();
+    llgo_txframe_hook();
+    /* the ap-list records are the 256-byte scan_bss structs (list stride
+     * 0x100): bssid +4, ssid +10, len +42, rssi +45 - no channel byte.
+     * Copy exactly the scan record, then translate the cnx-side fields
+     * cnx_connect_to_bss reads: channel goes in at +171 (from the scan
+     * pin, not the record), sec-channel 0 at +172. */
+    uint32_t slot = (s_bss_snap_used < BSS_SNAP_SLOTS) ? s_bss_snap_used : 0u;
+    memcpy(s_bss_snap[slot], (const void *)(uintptr_t)found, 256u);
+    uint32_t old0 = *(volatile uint32_t *)(uintptr_t)(s_bss_snap[slot] + 0u);
+    *(volatile uint32_t *)(uintptr_t)(s_bss_snap[slot] + 0u) = node;
+    s_bss_snap[slot][171] = (uint8_t)channel;
+    s_bss_snap[slot][172] = 0u;
+    if (s_bss_snap_used < BSS_SNAP_SLOTS) s_bss_snap_used++;
+    ets_printf("[bsscap] snap slot=%u from=%08x size=256 w0=%08x->%08x ch=%d rssi=%d\n",
+               (unsigned)slot, (unsigned)found,
+               (unsigned)old0, (unsigned)node, (int)channel,
+               (int)(int8_t)s_bss_snap[slot][45]);
+    /* cnx_connect_to_bss itself is a blob-local symbol, but the exported
+     * cnx_csa_fn_process hands it the pending-bss anchor at 0x2f02cfd8
+     * and clears the anchor after the call - park the snapshot there and
+     * let the exported entry drive the connect. */
+    extern void cnx_csa_fn_process(void);
+    *(volatile uint32_t *)0x2f02cfd8u = (uint32_t)(uintptr_t)s_bss_snap[slot];
+    llgo_txchain_report();
+    llgo_authpath_report();
+    cnx_csa_fn_process();
+    uint32_t left = *(volatile uint32_t *)0x2f02cfd8u;
+    ets_printf("[bsscap] done anchor=%08x txf=%u txfret=%08x\n",
+               (unsigned)left, (unsigned)s_txframe_cnt, (unsigned)s_txframe_ret);
+    llgo_txchain_report();
+    llgo_authpath_report();
+    /* the frame entered ppTxPkt (ic_tx_pkt tail-jumps to the RAM copy
+     * at 2f01dcde) and died before lmacSetTxFrame - dump the RAM code
+     * once so the gate can be read */
+    static int s_dumped;
+    if (!s_dumped) {
+        s_dumped = 1;
+        llgo_code_dump(0x2f01dcdeu, 96u);
+    }
+    /* ppTxPkt parks the eb on the per-AC wait list at pTxRx+ac*52+36
+     * (ac = wDevCtrl+16 bits 20..23). The [txq] probe keeps showing
+     * only q0/q1/q2 TXOP-armed, so the mgmt queue (q3/q4) never opens
+     * and the parked frame never drains. Arm the mgmt txops manually
+     * (hal_mac_txq_enable writes 0x20104d70 - q*16 bit30:31) and watch
+     * the list drain into lmacSetTxFrame. */
+    uint32_t ptx = *(volatile uint32_t *)(uintptr_t)0x2f07ff58u;
+    uint32_t wc = *(volatile uint32_t *)(uintptr_t)0x2f07ff40u;
+    uint32_t acv = 99;
+    if (wc >= 0x2f000000u && wc < 0x2f080000u) {
+        acv = (*(volatile uint32_t *)(uintptr_t)(wc + 16u) >> 20u) & 15u;
+    }
+    for (uint32_t ac = 0; ac < 6u; ac++) {
+        uint32_t head = 0;
+        if (ptx >= 0x2f000000u && ptx < 0x2f080000u) {
+            head = *(volatile uint32_t *)(uintptr_t)(ptx + ac * 52u + 36u);
+        }
+        ets_printf("[waitq] ac=%u head=%08x\n", (unsigned)ac, (unsigned)head);
+    }
+    ets_printf("[waitq] ptx=%08x ac-chooser=%u\n", (unsigned)ptx, (unsigned)acv);
+    extern void hal_mac_txq_enable(int32_t);
+    hal_mac_txq_enable(3);
+    hal_mac_txq_enable(4);
+    ets_printf("[arm] txq3/4 enabled, waiting 300ms\n");
+    extern void ets_delay_us(uint32_t);
+    ets_delay_us(300 * 1000u);
+    for (uint32_t ac = 0; ac < 6u; ac++) {
+        uint32_t head = 0;
+        if (ptx >= 0x2f000000u && ptx < 0x2f080000u) {
+            head = *(volatile uint32_t *)(uintptr_t)(ptx + ac * 52u + 36u);
+        }
+        ets_printf("[waitq2] ac=%u head=%08x\n", (unsigned)ac, (unsigned)head);
+    }
+    ets_printf("[arm] after wait txf=%u txfret=%08x\n",
+               (unsigned)s_txframe_cnt, (unsigned)s_txframe_ret);
+    return (left == 0) ? 0 : -3;
+}
+
+int32_t llgo_txframe_ret(void) { return (int32_t)s_txframe_ret; }
+
+/* g_ic region dump for the BSS-table-head discovery: run once right
+ * after the prescan fetch and once in the connect window (post
+ * "clear scan ap list"); the word that went NULL and the word holding
+ * the ap count bracket the scan ap list head. */
+int32_t llgo_bss_dump(int32_t tag) {
+    extern uint8_t g_ic[];
+    volatile uint32_t *p = (volatile uint32_t *)(void *)g_ic;
+    for (uint32_t r = 0; r < 8; r++) {
+        ets_printf("[bss%u] +%03x:", (unsigned)tag, (unsigned)(r * 64));
+        for (uint32_t i = 0; i < 16; i++)
+            ets_printf(" %08x", (unsigned)p[r * 16 + i]);
+        ets_printf("\n");
+    }
+    return 0;
+}
+int32_t llgo_pp_inst_fill(void) {
+    /* Wire the pp instance table (pTxRx+216+4i = arr+56*i). Called on
+     * the first TX-signature queue post so the table only exists once
+     * TX traffic is imminent - filling it during the scan breaks the
+     * sweep match (the RX/scan side shares the array). */
+    static int32_t s_done;
+    if (s_done) {
+        return 0;
+    }
+    uint32_t base = *(volatile uint32_t *)(uintptr_t)0x2f07ff58u;
+    uint32_t ip = *(volatile uint32_t *)(uintptr_t)0x2f84ffe0u;
+    if (base < 0x2f000000u || base > 0x2fa00000u ||
+        ip < 0x2f000000u || ip > 0x2fa00000u) {
+        return 1;
+    }
+    for (uint32_t i = 0; i < 6; i++) {
+        *(volatile uint32_t *)(uintptr_t)(base + 216u + 4u * i) = ip + 56u * i;
+    }
+    s_done = 1;
+    ets_printf("[tblfill] pp instance table wired\n");
+    llgo_txframe_hook();
+    return 0;
+}
+
+int32_t llgo_txq_probe(void) {
+    /* The lmacTxFrame gates, read live during the connect window:
+     * the 52-byte txq records at *0x2f07ff58, fields +41 (the armed
+     * flag - zero = the panic path), +44, +48 and +52 (the desc ptr
+     * - zero = the alloc path). */
+    uint32_t base = *(volatile uint32_t *)(uintptr_t)0x2f07ff58u;
+    extern int32_t llgo_wifi_lmac_idle(void);
+    ets_printf("[txq2] idle=%d pTxRx=%08x txf=%u txfret=%08x\n",
+               (int)llgo_wifi_lmac_idle(), (unsigned)base,
+               (unsigned)s_txframe_cnt, (unsigned)s_txframe_ret);
+    {
+        extern uint8_t g_wifi_nvs[];
+        volatile uint8_t *nvs = (volatile uint8_t *)g_wifi_nvs;
+        uint32_t slen = *(volatile uint32_t *)(uintptr_t)(nvs + 4);
+        ets_printf("[nvs] len=%u ssid=", (unsigned)slen);
+        for (uint32_t i = 0; i < slen && i < 32; i++) {
+            ets_printf("%c", nvs[8 + i] >= 32 && nvs[8 + i] < 127
+                                 ? nvs[8 + i] : '?');
+        }
+        ets_printf(" lock=%u bssid=%02x:%02x:%02x:%02x:%02x:%02x\n",
+                   (unsigned)nvs[146], (unsigned)nvs[147],
+                   (unsigned)nvs[148], (unsigned)nvs[149],
+                   (unsigned)nvs[150], (unsigned)nvs[151],
+                   (unsigned)nvs[152]);
+    }
+    if (base < 0x2f000000u || base > 0x2fa00000u) {
+        return 1;
+    }
+    /* The 56-byte instance array lives behind our_instances_ptr
+     * (2f84ffe0); pTxRx+216+4i should hold base+56*i entries. */
+    uint32_t ip = *(volatile uint32_t *)(uintptr_t)0x2f84ffe0u;
+    ets_printf("  our_instances_ptr=%08x\n", (unsigned)ip);
+    /* THE FIX: the pp TX machinery reads its per-queue instances from
+     * pTxRx+216+4*i - the blob's own init never fills the table with
+     * the 56-byte instance array entries, so every TX lookup lands on
+     * NULL and the frame is dropped silently. Wire the identity map. */
+    if (ip >= 0x2f000000u && ip < 0x2fa00000u) {
+        for (uint32_t i = 0; i < 6; i++) {
+            uint32_t slot = base + 216u + 4u * i;
+            uint32_t want = ip + 56u * i;
+            if (*(volatile uint32_t *)(uintptr_t)slot != want) {
+                *(volatile uint32_t *)(uintptr_t)slot = want;
+                ets_printf("  tbl[%u] <- %08x (was 0)\n", (unsigned)i,
+                           (unsigned)want);
+            }
+        }
+    }
+    for (uint32_t i = 0; i < 6; i++) {
+        uint32_t slot = base + 216u + 4u * i;
+        uint32_t rec = *(volatile uint32_t *)(uintptr_t)slot;
+        uint32_t src = (ip >= 0x2f000000u && ip < 0x2fa00000u)
+                           ? ip + 56u * i : 0u;
+        uint32_t f41 = 0xffffffffu, f52 = 0xffffffffu, f4 = 0xffffffffu;
+        if (src) {
+            f41 = *(volatile uint8_t *)(uintptr_t)(src + 41u);
+            f52 = *(volatile uint32_t *)(uintptr_t)(src + 52u);
+            f4 = *(volatile uint32_t *)(uintptr_t)(src + 4u);
+        }
+        ets_printf("  tbl[%u]=%08x arr=%08x f4=%08x f41=%02x f52=%08x\n",
+                   (unsigned)i, (unsigned)rec, (unsigned)src,
+                   (unsigned)f4, (unsigned)f41, (unsigned)f52);
+    }
+    return 0;
+}
+
+int32_t llgo_code_dump(uint32_t addr, uint32_t words) {
+    /* Dump runtime RAM code (the blob's relocated ROM functions: the
+     * flash image holds placeholder .data there; the boot copy-table
+     * overwrites it with real code). 8 words per line, hex. */
+    ets_printf("[code] %08x+%u\n", (unsigned)addr, (unsigned)words);
+    for (uint32_t i = 0; i < words; i += 8) {
+        for (uint32_t j = 0; j < 8 && i + j < words; j++) {
+            ets_printf("%08x ",
+                       *(volatile uint32_t *)(uintptr_t)(addr + 4u * (i + j)));
+        }
+        ets_printf("\n");
+    }
+    return 0;
+}
+
+int32_t llgo_intr_reseat(void) {
+    /* The ROM re-points mtvt on every scan start, so re-seat our table
+     * right after the scan begins (and each poll tick) - the CLIC
+     * vectored lines need real handlers through the whole connect. */
+    extern void llgo_osal_mtvec_reinstall(void);
+    llgo_osal_mtvec_reinstall();
+    return 0;
+}
+
+int32_t llgo_phy_pwctrl_probe(int32_t run) {
+    /* The FE window diff against the IDF rfdump: FE+1c/+24/+28/+2c/+34
+     * are nonzero on the IDF and ZERO here, and those words sit in the
+     * part of phy_bb_init's bring-up that runs only when phy_param+164
+     * bit3 (the skip-cal flag) is CLEAR - the chain containing
+     * phy_tx_pwctrl_init, the TX power-control init that configures the
+     * FE/PA. Run it standalone after the wifi init and dump the FE
+     * window to see whether the missing words come alive. */
+    extern void phy_tx_pwctrl_init(void);
+    volatile uint32_t *fe = (volatile uint32_t *)0x20100000u;
+    if (run) {
+        phy_tx_pwctrl_init();
+    }
+    ets_printf("[pwctl] fe1c=%08x fe24=%08x fe28=%08x fe2c=%08x fe34=%08x\n",
+               (unsigned)fe[7], (unsigned)fe[9], (unsigned)fe[10],
+               (unsigned)fe[11], (unsigned)fe[13]);
     return 0;
 }
 
