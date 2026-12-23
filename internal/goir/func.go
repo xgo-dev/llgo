@@ -3,9 +3,14 @@ package goir
 import (
 	"math"
 	"slices"
+	"sync/atomic"
 
 	"github.com/xgo-dev/llgo/internal/ssa"
 )
+
+type loopCacheEntry struct {
+	loops []*ssa.Loop
+}
 
 type funcData struct {
 	sym            string
@@ -18,6 +23,8 @@ type funcData struct {
 	pkg            *Package
 	committed      bool   // Shared commit flag so copying FuncBuilder cannot bypass sealing
 	cfgGen         uint64 // Incremented on ResetCFG to invalidate old FuncView/BlockView handles
+	domCache       atomic.Pointer[ssa.DomTree]
+	loopCache      atomic.Pointer[loopCacheEntry]
 }
 
 // Func is an immutable, read-only value handle to one Go-semantic SSA function
@@ -60,8 +67,39 @@ func (f Func) SuppressLoopPreempt() bool  { return f.rec.policy&PolicyNoLoopPree
 func (f Func) SkipCrossPkgInline() bool   { return f.rec.policy&PolicySkipCrossInl != 0 }
 func (f Func) IsExported() bool           { return f.rec.policy&PolicyExported != 0 }
 
-func (f Func) DomTree() *ssa.DomTree { return ssa.BuildDomTree(f) }
-func (f Func) Loops() []*ssa.Loop    { return f.DomTree().Loops(f) }
+// DomTree returns the Cooper-Harvey-Kennedy dominator tree for f.
+// Once f is committed to a Package (making its CFG permanently immutable),
+// the result is lazily cached lock-free via atomic.Pointer so repeated queries
+// across Stage 2, 4, 5, 6 and concurrent workers reuse the same *ssa.DomTree.
+func (f Func) DomTree() *ssa.DomTree {
+	if !f.rec.committed {
+		return ssa.BuildDomTree(f)
+	}
+	if dt := f.rec.domCache.Load(); dt != nil {
+		return dt
+	}
+	dt := ssa.BuildDomTree(f)
+	if f.rec.domCache.CompareAndSwap(nil, dt) {
+		return dt
+	}
+	return f.rec.domCache.Load()
+}
+
+// Loops returns the natural loop nesting forest for f, lazily cached lock-free
+// once f is committed to a Package.
+func (f Func) Loops() []*ssa.Loop {
+	if !f.rec.committed {
+		return f.DomTree().Loops(f)
+	}
+	if lc := f.rec.loopCache.Load(); lc != nil {
+		return lc.loops
+	}
+	lc := &loopCacheEntry{loops: f.DomTree().Loops(f)}
+	if f.rec.loopCache.CompareAndSwap(nil, lc) {
+		return lc.loops
+	}
+	return f.rec.loopCache.Load().loops
+}
 func (f Func) Liveness(track func(ssa.ValueID) bool) *ssa.Liveness {
 	return ssa.BuildLiveness(f, track)
 }

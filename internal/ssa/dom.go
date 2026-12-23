@@ -1,13 +1,21 @@
 package ssa
 
+import "sync/atomic"
+
+type frontierTable struct {
+	df [][]BlockID
+}
+
 // DomTree holds Cooper-Harvey-Kennedy immediate dominators and dominance frontiers
-// (mirroring cmd/compile/internal/ssa/dom.go).
+// (mirroring cmd/compile/internal/ssa/dom.go). All accessor slices (RPO, Children,
+// Frontier) are read-only views; Frontier computation is lock-free atomic so a
+// DomTree cached on an immutable Func may be shared safely across goroutines.
 type DomTree struct {
 	rpo      []BlockID
 	rpoIndex []int32
 	idom     []BlockID
 	children [][]BlockID
-	frontier [][]BlockID // Populated by ComputeFrontiers
+	frontier atomic.Pointer[frontierTable] // Populated lazily by ComputeFrontiers
 }
 
 // BuildDomTree computes Cooper-Harvey-Kennedy immediate dominators over f's
@@ -154,14 +162,22 @@ func (d *DomTree) Dominates(a, b BlockID) bool {
 
 // Frontier returns the dominance frontier of block b (populated by ComputeFrontiers).
 func (d *DomTree) Frontier(b BlockID) []BlockID {
-	if d == nil || uint64(b) >= uint64(len(d.frontier)) {
+	if d == nil {
 		return nil
 	}
-	return d.frontier[b]
+	ft := d.frontier.Load()
+	if ft == nil || uint64(b) >= uint64(len(ft.df)) {
+		return nil
+	}
+	return ft.df[b]
 }
 
 // ComputeFrontiers populates dominance frontiers for all reachable blocks in f.
+// Safe for concurrent calls on a shared DomTree; computed at most once per DomTree.
 func (d *DomTree) ComputeFrontiers(f FuncView) {
+	if d == nil || d.frontier.Load() != nil {
+		return
+	}
 	n := f.NumBlocks()
 	df := make([][]BlockID, n)
 	hasEdge := make([]map[BlockID]bool, n)
@@ -191,5 +207,5 @@ func (d *DomTree) ComputeFrontiers(f FuncView) {
 			}
 		}
 	}
-	d.frontier = df
+	d.frontier.CompareAndSwap(nil, &frontierTable{df: df})
 }

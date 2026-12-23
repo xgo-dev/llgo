@@ -15,6 +15,19 @@ type Liveness struct {
 	liveOut []bitvec.BitVec
 }
 
+type domTreeProvider interface {
+	DomTree() *DomTree
+}
+
+func domTreeFor(f FuncView) *DomTree {
+	if p, ok := f.(domTreeProvider); ok {
+		if dt := p.DomTree(); dt != nil {
+			return dt
+		}
+	}
+	return BuildDomTree(f)
+}
+
 // BuildLiveness computes exact backward SSA dataflow liveness over all tracked
 // values in f (filtering by isTracked when non-nil).
 func BuildLiveness(f FuncView, isTracked func(ValueID) bool) *Liveness {
@@ -86,7 +99,7 @@ func BuildLiveness(f FuncView, isTracked func(ValueID) bool) *Liveness {
 	}
 
 	// Compute postorder (reverse RPO) for fast backward fixed-point convergence.
-	dt := BuildDomTree(f)
+	dt := domTreeFor(f)
 	rpo := dt.RPO()
 
 	tmpOut := bitvec.New(int32(nVals))
@@ -194,7 +207,7 @@ func (l *Liveness) Interference(f FuncView, isTracked func(ValueID) bool) *Inter
 		adj[b].Set(int32(a))
 	}
 
-	dt := BuildDomTree(f)
+	dt := domTreeFor(f)
 	cur := bitvec.New(int32(nVals))
 
 	for _, bid := range dt.RPO() {
