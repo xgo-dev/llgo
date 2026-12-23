@@ -278,8 +278,33 @@ static bool s_coex_ready;
 
 extern wifi_osi_funcs_t s31_wifi_osi_funcs;
 
+/* Boot-start RF/BB snapshot: dump the front-end, PHY and baseband
+ * register windows BEFORE any init touches them. A first boot after a
+ * physical power cycle hears the band; later soft-reset boots go deaf
+ * with monotonic decay - the diff between the two boot-start
+ * snapshots is the register list the soft reset fails to cover. */
+extern int ets_printf(const char *, ...);
+
+void llgo_rf_snapshot(void) {
+    /* FE window only: the phy/bb windows stall the bus on this
+     * bring-up (reads hang before any init enables those blocks). */
+    static const struct { uint32_t base; const char *tag; } win[] = {
+        {0x20100000u, "fe"},
+    };
+    for (unsigned w = 0; w < sizeof(win) / sizeof(win[0]); w++) {
+        for (uint32_t off = 0; off < 0x200u; off += 4u) {
+            uint32_t v = *(volatile uint32_t *)(uintptr_t)(win[w].base + off);
+            if (v != 0) {
+                ets_printf("[rf:%s+%03x]=%08x\n", win[w].tag,
+                           (unsigned)off, (unsigned)v);
+            }
+        }
+    }
+}
+
 int32_t espradio_s31_wifi_init(void) {
     printf("s31-wifi: init enter\n");
+    llgo_rf_snapshot();
     /* Bring up BBPLL, modem clocks, ICG=0xF, CLIC interrupts, and coex once. */
     llgo_osal_wifi_clock_enable();
     printf("s31-wifi: clocks on\n");
