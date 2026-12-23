@@ -38,10 +38,21 @@
 //     (Termination of all infinite executions additionally requires fair scheduling
 //     and that the external C call eventually returns.)
 //
+// Scope note on `oldHolder` vs `tempRoot` (`%ex_root_slot`):
+//   - The verified safety criterion is Scanner Observation Completeness
+//     (`payloadSeenByScanner == true` at the end of STW scan). Keeping `oldHolder`
+//     rooted across `CAS(cInC -> cGo)`/`exitsyscall` until `newHolder` is installed
+//     already satisfies this criterion in the model; publishing `tempRoot` before
+//     `CAS` is an additional runtime ABI safeguard for paths whose `oldHolder`
+//     cannot survive `exitsyscall` (do NOT drop `tempRoot` from runtime code based
+//     on this model). Mutant 3a isolates releasing the last enumerable root before
+//     exiting C.
+//
 // Negative mutant tests (Criterion #2):
 //   - Mutant 1: Split cur_p / detached retake (mirrors llgo2's retake order) -> violates Invariant 1.
 //   - Mutant 2: Unwind path ignores STW confirmation -> violates Invariant 2.
-//   - Mutant 3a: Unwind/normal return drops oldHolder without publishing tempRoot -> violates Invariant 3.
+//   - Mutant 3a: Releases the last enumerable root (`oldHolder`, without a
+//     synchronized replacement) before exiting C -> violates Invariant 3.
 //   - Mutant 3b: Unsynchronized root handoff DURING multi-step STW scan (even while
 //     `oldHolder || tempRoot || newHolder` stays true at every state!) -> violates Invariant 3!
 //   - Mutant 3c: C->Go callback allocates fresh Go heap payload and re-enters C
@@ -164,7 +175,7 @@ const (
 	mutantNone stwMutant = iota
 	mutantSplitCurPDetached
 	mutantIgnoreSTWConfirmation
-	mutantDropTempPayloadRoot
+	mutantEarlyDropLastRootBeforeExitCAS
 	mutantUnfrozenHandoffDuringScan
 	mutantCallbackOmitsOldHolder
 )
@@ -336,12 +347,13 @@ func stwNextStates(s stwState, mut stwMutant) []stwEdge {
 				ns.m0PC = m0RunGoDeferOrMutator
 				add("M0:mutantIgnoreSTWConfirmation->RunGoDefer", ns)
 			}
-		} else if mut == mutantDropTempPayloadRoot {
-			// Mutant 3a: clears oldHolder BEFORE exitsyscall WITHOUT publishing tempRoot!
+		} else if mut == mutantEarlyDropLastRootBeforeExitCAS {
+			// Mutant 3a: releases the last enumerable root (`oldHolder`) BEFORE exiting C
+			// without a synchronized replacement -> scanner misses live payload!
 			ns := s
 			ns.payloadOldHolder = false
 			ns.m0PC = m0TryFastExitC
-			add("M0:mutantDropOldHolderWithoutTempRoot", ns)
+			add("M0:mutantEarlyDropLastRootBeforeExitCAS", ns)
 		} else if mut == mutantUnfrozenHandoffDuringScan {
 			// Mutant 3b: publishes tempRoot AND releases oldHolder BEFORE CAS(cInC->cGo)!
 			// Even though `oldHolder || tempRoot || newHolder` stays true at every state,
@@ -732,7 +744,7 @@ func TestFormalModelGroup4_STWAndCReturn(t *testing.T) {
 	}{
 		{"Mutant1_SplitCurPDetached_ExecutionAuthority", mutantSplitCurPDetached, "Invariant 1"},
 		{"Mutant2_IgnoreSTWConfirmation_STWConsistency", mutantIgnoreSTWConfirmation, "Invariant 2"},
-		{"Mutant3a_DropTempPayloadRoot_ScannerMiss", mutantDropTempPayloadRoot, "Invariant 3"},
+		{"Mutant3a_EarlyDropLastRootBeforeExitCAS_ScannerMiss", mutantEarlyDropLastRootBeforeExitCAS, "Invariant 3"},
 		{"Mutant3b_UnfrozenHandoffDuringScan_ScannerMiss", mutantUnfrozenHandoffDuringScan, "Invariant 3"},
 		{"Mutant3c_CallbackOmitsOldHolder_ScannerMiss", mutantCallbackOmitsOldHolder, "Invariant 3"},
 	}

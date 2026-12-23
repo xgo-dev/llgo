@@ -430,13 +430,17 @@ func exploreRetireWakeModel(mut retireMutant) (states int, deadlockTrace []strin
 //            - Else: sleep in kernel until `futex_wake` -> `m_park_exit()`
 //       where `m_park_exit()` atomically computes:
 //         `nw = w - 1; ntok = tok > 0 ? tok - 1 : 0; if ntok > nw { ntok = nw }`
-//   - Producer wake sequence (`gmp_wakep_want`):
-//       1. Enqueue work (`queueLen++`), `seq_cst` fence
-//       2. Load `(w, tok)`: ONLY when `w > tok`, CAS `(w, tok) -> (w, tok+1)`,
-//          increment `futexSeq`, and wake one sleeping waiter.
+//   - Producer wake sequence (`gmp_wakep_want`, split into 3 non-atomic steps
+//     matching llgo2 so workers can interleave arbitrarily between them):
+//       1. Enqueue work (`queueLen++`), `seq_cst` fence (`pendingWake = 1`)
+//       2. Load `(w, tok)`: ONLY when `w > tok`, CAS `(w, tok) -> (w, tok+1)` (`pendingWake = 2`);
 //          NEVER issues a token when `w <= tok` (in particular never when `w == 0`).
+//       3. Atomic increment `futexSeq++` (`pendingWake = 3`)
+//       4. Kernel `futex_wake(1)` waking one sleeping waiter if any (`pendingWake = 0`)
 //
-// Bounds: 2 worker Ms (W0, W1), 1 producer (2 work items), SC atomics.
+// Bounds: 2 worker Ms (W0, W1), 1 producer (2 work items), SC atomics, without
+// injected kernel spurious wakeups. Proves `tokens <= waiters` on every reachable
+// state and zero lost-wakeup deadlocks within these bounds.
 // Negative mutants:
 //   - Mutant A (`parkMutantSkipRecheckAfterEnter`): skips step 3 queue recheck
 //     after `m_park_enter()` -> lost wakeup deadlock caught by reverse-BFS!
@@ -467,7 +471,8 @@ type parkStateModel struct {
 	wPC      [2]uint8
 	savedSeq [2]uint8
 
-	// Producer: 0..2 items produced; pendingWake=1 means enqueued work awaiting wakep()
+	// Producer: 0..2 items produced;
+	// pendingWake: 0=idle, 1=needTokenCAS, 2=needFutexSeqInc, 3=needFutexWake
 	produced    uint8
 	queueLen    uint8
 	ran         uint8
@@ -569,34 +574,17 @@ func explorePackedParkStateModel(mut parkMutant) (states int, viol string, trace
 			add("Prod:enqueueWork", ns)
 		}
 
-		// Producer Step 2: gmp_wakep_want() after seq_cst fence.
-		if s.pendingWake == 1 {
+		// Producer Step 2 (split into 3 llgo2 steps: token CAS -> futexSeq++ -> futex_wake):
+		switch s.pendingWake {
+		case 1:
+			// Step 2a: CAS (w, tok) -> (w, tok+1) strictly when w > tok.
 			cw := unpackWaiters(s.parkWord)
 			ct := unpackTokens(s.parkWord)
 			if cw > ct {
-				// Issue 1 wake token (tokens <= waiters preserved), bump futexSeq,
-				// and wake one sleeping waiter if any is currently in kernel futex_wait.
-				wokeAny := false
-				for i := range 2 {
-					if s.wPC[i] == 4 {
-						wokeAny = true
-						ns := s
-						ns.parkWord = packPark(cw, ct+1)
-						ns.futexSeq++
-						ns.wPC[i] = 5
-						ns.pendingWake = 0
-						add(fmt.Sprintf("Prod:wakep(tok++->%d,futexSeq++->%d,wakeW%d)", ct+1, ns.futexSeq, i), ns)
-					}
-				}
-				if !wokeAny {
-					// Registered waiter(s) have not yet entered kernel futex_wait;
-					// bumping futexSeq guarantees EAGAIN when they reach futex_wait.
-					ns := s
-					ns.parkWord = packPark(cw, ct+1)
-					ns.futexSeq++
-					ns.pendingWake = 0
-					add(fmt.Sprintf("Prod:wakep(tok++->%d,futexSeq++->%d,preSleep)", ct+1, ns.futexSeq), ns)
-				}
+				ns := s
+				ns.parkWord = packPark(cw, ct+1)
+				ns.pendingWake = 2
+				add(fmt.Sprintf("Prod:wakepTokenCAS(tok++->%d)", ct+1), ns)
 			} else if mut == parkMutantIssueTokenWhenWaitersZero && cw == 0 && ct < 2 {
 				// Mutant B: violates llgo2's tokens <= waiters by depositing a token when waiters == 0!
 				ns := s
@@ -608,6 +596,29 @@ func explorePackedParkStateModel(mut parkMutant) (states int, viol string, trace
 				ns := s
 				ns.pendingWake = 0
 				add("Prod:wakepNoop(waiters<=tokens)", ns)
+			}
+		case 2:
+			// Step 2b: atomic increment g_m_park_futex (`futexSeq++`).
+			ns := s
+			ns.futexSeq++
+			ns.pendingWake = 3
+			add(fmt.Sprintf("Prod:wakepIncFutexSeq(seq->%d)", ns.futexSeq), ns)
+		case 3:
+			// Step 2c: kernel `futex_wake(1)` wakes one sleeping waiter if any is in wPC==4.
+			wokeAny := false
+			for i := range 2 {
+				if s.wPC[i] == 4 {
+					wokeAny = true
+					ns := s
+					ns.wPC[i] = 5
+					ns.pendingWake = 0
+					add(fmt.Sprintf("Prod:futexWake(W%d)", i), ns)
+				}
+			}
+			if !wokeAny {
+				ns := s
+				ns.pendingWake = 0
+				add("Prod:futexWake(noSleeperYet)", ns)
 			}
 		}
 
