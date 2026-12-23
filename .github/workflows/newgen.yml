@@ -1,0 +1,71 @@
+name: NewGen CI
+
+on:
+  push:
+    branches:
+      - dev
+  pull_request:
+    branches:
+      - dev
+
+permissions:
+  contents: read
+
+concurrency:
+  group: newgen.yml-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  newgen:
+    name: NewGen packages (test, vet, cross-build)
+    runs-on: ${{ fromJSON(github.repository_owner == 'xgo-dev' && '["qiniu", "ubuntu-24.04"]' || '["ubuntu-24.04"]') }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Set up Go
+        uses: ./.github/actions/setup-go
+
+      - name: Check formatting, tests, vet, and cross-builds
+        shell: bash
+        env:
+          GOMEMLIMIT: 2GiB
+          GOGC: "50"
+        run: |
+          set -euo pipefail
+
+          PKGS=(
+            ./diag ./target ./directive ./toolchain ./types ./packages ./build
+            ./internal ./internal/bitvec ./internal/parser ./internal/ssa ./internal/goir
+            ./internal/ipa ./internal/devirtualize ./internal/inline ./internal/escape
+            ./internal/prove ./internal/opt ./internal/coro ./internal/reflectdata
+            ./internal/staticdata ./internal/liveness ./internal/dwarfgen ./internal/lower
+            ./internal/lir ./internal/backend ./internal/dag ./internal/runtime/gc
+          )
+          NON_ROOT_PKGS=(
+            ./diag ./target ./directive ./toolchain ./types ./packages ./build
+            ./internal/bitvec ./internal/parser ./internal/ssa ./internal/goir
+            ./internal/ipa ./internal/devirtualize ./internal/inline ./internal/escape
+            ./internal/prove ./internal/opt ./internal/coro ./internal/reflectdata
+            ./internal/staticdata ./internal/liveness ./internal/dwarfgen ./internal/lower
+            ./internal/lir ./internal/backend ./internal/dag ./internal/runtime/gc
+          )
+
+          UNFMT="$(gofmt -l diag target directive toolchain types packages build internal/arch_test.go \
+            internal/bitvec internal/parser internal/ssa internal/goir internal/ipa \
+            internal/devirtualize internal/inline internal/escape internal/prove internal/opt \
+            internal/coro internal/reflectdata internal/staticdata internal/liveness \
+            internal/dwarfgen internal/lower internal/lir internal/backend internal/dag \
+            internal/dag/testdata/httpjsoncheck/main.go internal/runtime/gc)"
+          if [[ -n "$UNFMT" ]]; then
+            printf 'Unformatted NewGen Go files:\n%s\n' "$UNFMT" >&2
+            exit 1
+          fi
+
+          go test -race -count=1 "${PKGS[@]}"
+          go vet "${PKGS[@]}"
+
+          GOOS=linux GOARCH=386 go build "${NON_ROOT_PKGS[@]}"
+          GOOS=js GOARCH=wasm go build -tags=llgo.wasm.emscripten,llgo.wasm.emscripten.memory64 "${NON_ROOT_PKGS[@]}"
+          GOOS=wasip1 GOARCH=wasm go test -c -o /dev/null ./internal/coro
+          GOOS=wasip1 GOARCH=wasm go test -c -tags=llgo.wasm.emscripten.memory64 -o /dev/null ./internal/coro
