@@ -37,17 +37,24 @@ func (m Mode) String() string {
 }
 
 // ResumeOpt classifies the optimization policy for a package-private
-// pkg.F$resume(tls, frame, retOut) -> int32 state machine (Proposal 03 §3.1).
+// pkg.F$resume(tls, frame, retOut) -> int32 state machine (Proposal 03, section 3.1).
+// Because goir.FuncPolicy does not yet carry Cold/MinSize bits, Stage 5 applies
+// goir.PolicyNoInline on GoIR pkg.F$resume when classified ResumeOptColdMinSize
+// and records the exact ResumeOpt on FrameLayout for Stage 6 LIR attribute
+// lowering (lir.AttrCold | lir.AttrOptSize).
 type ResumeOpt uint8
 
 const (
 	// ResumeOptHot compiles pkg.F$resume at normal hot optimization level
-	// (neither Cold nor MinSize): required whenever HasLoopSuspend() holds, or
-	// when acyclic post-suspend code contains loops or exceeds SmallBodyThreshold.
+	// (neither Cold nor MinSize): always used whenever HasLoopSuspend() holds
+	// (even under -Oz), and used when !Options.OptimizeSize and acyclic
+	// post-suspend code contains loops or exceeds SmallBodyThreshold.
 	ResumeOptHot ResumeOpt = iota
-	// ResumeOptColdMinSize marks pkg.F$resume as Cold + MinSize: reserved for
-	// small straight-line acyclic post-suspend continuations or explicit -Oz on
-	// non-loop-suspending functions.
+	// ResumeOptColdMinSize classifies pkg.F$resume for Cold + MinSize lowering
+	// (setting goir.PolicyNoInline in GoIR and recording ResumeOptColdMinSize
+	// on FrameLayout for Stage 6 lir.AttrCold | lir.AttrOptSize): used for
+	// small straight-line acyclic post-suspend continuations, or when explicit
+	// Options.OptimizeSize (-Oz) is enabled on a non-loop-suspending function.
 	ResumeOptColdMinSize
 )
 
@@ -67,7 +74,7 @@ const (
 	CoroDone      int32 = 0
 	CoroSuspended int32 = 1
 
-	// Per-G cframe small-frame arena eligibility limits (Proposal 03 §3.4).
+	// Per-G cframe small-frame arena eligibility limits (Proposal 03, section 3.4).
 	CFrameMaxSize    int64 = 512
 	CFrameMaxPtrData int64 = 512
 	CFrameMaxAlign   int64 = 16
@@ -78,11 +85,11 @@ const (
 
 	// DefaultSmallBodyThreshold is the maximum number of post-suspend non-plumbing
 	// instructions allowed for an acyclic pkg.F$resume to be classified as
-	// Cold + MinSize (Proposal 03 §3.1).
+	// Cold + MinSize (Proposal 03, section 3.1).
 	DefaultSmallBodyThreshold = 16
 
 	// DefaultMaxInterferenceValues bounds quadratic interference-graph slot
-	// coloring before falling back to O(N) linear slot assignment (Proposal 03 §3.5).
+	// coloring before falling back to O(N) linear slot assignment (Proposal 03, section 3.5).
 	DefaultMaxInterferenceValues = 512
 
 	// ResumeSymSuffix is appended to a suspending function symbol to name its
@@ -112,7 +119,7 @@ type Options struct {
 // SuspendSite describes one potential suspension point inside a stackless function.
 type SuspendSite struct {
 	StateID     int32       // 1-based state index stored in frame header
-	CallValue   ssa.ValueID // Suspending OpCall / OpIfaceCall / OpChan* / OpDeferRun / OpPreemptCheck
+	CallValue   ssa.ValueID // Suspending OpCall / OpIfaceCall / OpCallIndirect / OpChan* / OpDeferRun / OpPreemptCheck
 	Block       ssa.BlockID
 	inLoop      bool
 	LiveAcross  []ssa.ValueID // SSA values live across this suspend site (post-remat)
@@ -130,7 +137,7 @@ type FrameSlot struct {
 	Type      goir.Type
 	hasPtr    bool
 	Values    []ssa.ValueID // Non-overlapping SSA values colored into this slot
-	DWARFName string        // Original Go local variable name (for DW_OP_plus_uconst)
+	DWARFName string        // Debug slot label (currently deterministic SSA placeholder paramN/vN of Values[0] until GoIR carries source local names)
 }
 
 func (s *FrameSlot) HasPointers() bool { return s.hasPtr }
@@ -218,10 +225,12 @@ func (fl *FrameLayout) FrameTypeID() goir.TypeID { return fl.frameTypeID }
 // ResumeOpt returns the hot vs Cold+MinSize optimization classification for pkg.F$resume.
 func (fl *FrameLayout) ResumeOpt() ResumeOpt { return fl.resumeOpt }
 
-// ResumeCold reports whether pkg.F$resume should be tagged Cold.
+// ResumeCold reports whether pkg.F$resume is classified for Cold lowering
+// (Stage 5 sets goir.PolicyNoInline; Stage 6 consumes this for lir.AttrCold).
 func (fl *FrameLayout) ResumeCold() bool { return fl.resumeOpt == ResumeOptColdMinSize }
 
-// ResumeMinSize reports whether pkg.F$resume should be tagged MinSize.
+// ResumeMinSize reports whether pkg.F$resume is classified for MinSize lowering
+// (Stage 6 consumes this for lir.AttrOptSize).
 func (fl *FrameLayout) ResumeMinSize() bool { return fl.resumeOpt == ResumeOptColdMinSize }
 
 // PostSuspendHasLoop reports whether any natural loop is reachable after a suspend site.
@@ -237,8 +246,9 @@ func (fl *FrameLayout) PromotedAllocs() []ssa.ValueID { return fl.promotedAllocs
 func (fl *FrameLayout) UsedLinearSlotFallback() bool { return fl.linearSlotFallback }
 
 // LowerInto executes Stage 5 coroutine lowering directly in-place on a mutable
-// working *goir.Package (for the shared Stage 4 -> Stage 5 pipeline in internal/dag).
-// Functions proven non-suspending by facts are skipped with zero cloning.
+// working *goir.Package (for the planned shared Stage 4 -> Stage 5 mutable
+// workspace pipeline). Functions proven non-suspending by facts are skipped
+// with zero cloning.
 func LowerInto(work *goir.Package, facts *ipa.ProgramFacts, opts Options) error {
 	return lowerIntoImpl(work, facts, opts)
 }

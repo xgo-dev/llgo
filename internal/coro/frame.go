@@ -13,17 +13,14 @@ import (
 
 // siteInfo holds internal per-suspend-site analysis details alongside SuspendSite.
 type siteInfo struct {
-	siteIdx     int // 0-based index into layout.Sites
 	block       ssa.BlockID
 	callVal     ssa.ValueID
 	callPos     int           // instruction index of callVal in block
 	splitEndPos int           // last instruction index belonging to callVal (including its OpSelectN projections)
 	resultProjs []ssa.ValueID // data result ValueIDs (OpSelectN[0..N-1], or [callVal] if non-tuple data op)
 	resultTypes []goir.TypeID // Go data result types corresponding to resultProjs
-	memProj     ssa.ValueID   // trailing TypeMem produced by callVal (callVal itself or final OpSelectN)
 	resultsUsed bool          // true iff at least one value in resultProjs has a post-suspend use
-	rematValues []ssa.ValueID // conditionally rematerializable values recreated in bChildDone[siteIdx]
-	isDeferRun  bool
+	rematValues []ssa.ValueID // conditionally rematerializable values recreated in rnChildDone
 }
 
 // funcPlan holds the complete Stage 5 analysis result for one stackless function.
@@ -100,6 +97,7 @@ func analyzeFunc(pkg *goir.Package, fn goir.Func, facts *ipa.ProgramFacts, opts 
 	}
 
 	postSuspendBlocks := computePostSuspendBlocks(fn, sites, reachable)
+	lastDeferRunPos, postSuspendHasDeferRun, anyPostSuspendDeferRun := computeDeferRunInfo(fn, rpo, sites, postSuspendBlocks)
 	postSuspendHasLoop := false
 	for _, L := range loops {
 		if postSuspendBlocks[L.Header] {
@@ -111,7 +109,6 @@ func analyzeFunc(pkg *goir.Package, fn goir.Func, facts *ipa.ProgramFacts, opts 
 
 	// 3. Classify unconditionally rematerializable values and compute exact
 	//    per-site live values via ssa.BuildLiveness.
-	nVals := fn.NumValues()
 	uncondRemat := make(map[ssa.ValueID]bool)
 	for _, bid := range rpo {
 		b := fn.Block(bid)
@@ -124,21 +121,7 @@ func analyzeFunc(pkg *goir.Package, fn goir.Func, facts *ipa.ProgramFacts, opts 
 	}
 
 	isTracked := func(vid ssa.ValueID) bool {
-		if vid == ssa.NoValue || int(vid) >= nVals {
-			return false
-		}
-		v := fn.Value(vid)
-		if v.Op() == goir.OpInvalid || v.IsMemory() {
-			return false
-		}
-		t := v.Type()
-		if !t.Valid() || t.IsTuple() || t.Kind() == goir.TypeVoid || t.Size() == 0 {
-			return false
-		}
-		if uncondRemat[vid] {
-			return false
-		}
-		return true
+		return isSpillTrackedValue(fn, vid, uncondRemat)
 	}
 
 	lv := ssa.BuildLiveness(fn, isTracked)
@@ -152,7 +135,7 @@ func analyzeFunc(pkg *goir.Package, fn goir.Func, facts *ipa.ProgramFacts, opts 
 		// Preserve tracked operands of dominating OpDeferPush when an OpDeferRun
 		// is reachable after this suspend site (in case OpDeferPush returned mem
 		// only without an explicit handle threaded into OpDeferRun).
-		if len(deferPushes) > 0 && hasReachableDeferRun(fn, s, postSuspendBlocks) {
+		if len(deferPushes) > 0 && (postSuspendHasDeferRun || lastDeferRunPos[s.block] > s.splitEndPos) {
 			for _, dp := range deferPushes {
 				if !dt.Dominates(dp.block, s.block) {
 					continue
@@ -175,7 +158,7 @@ func analyzeFunc(pkg *goir.Package, fn goir.Func, facts *ipa.ProgramFacts, opts 
 
 	// 4. Analyze address-taken / self-referential / loop-crossing OpAllocs and
 	//    mark unsafe cross-suspend allocas for promotion before splitting.
-	promotedAllocs, promotedList := findPromotedAllocs(fn, rpo, loops, sites, rawLive, postSuspendBlocks, facts)
+	promotedAllocs, promotedList := findPromotedAllocs(fn, rpo, loops, sites, rawLive, lastDeferRunPos, anyPostSuspendDeferRun, facts)
 
 	// 5. Apply conditional pure-value rematerialization (OpFieldAddr, slice/string/iface
 	//    projections whose base value is already live across the same site) to trim
@@ -208,7 +191,7 @@ func analyzeFunc(pkg *goir.Package, fn goir.Func, facts *ipa.ProgramFacts, opts 
 		}
 	}
 
-	// Classify $resume hot vs Cold+MinSize policy (Proposal 03 §3.1).
+	// Classify $resume hot vs Cold+MinSize policy (Proposal 03, section 3.1).
 	threshold := opts.SmallBodyThreshold
 	if threshold <= 0 {
 		threshold = DefaultSmallBodyThreshold
@@ -362,16 +345,14 @@ func findSuspendSites(
 		for pos := range b.NumValues() {
 			vid := b.ValueID(pos)
 			v := fn.Value(vid)
-			susp, isDefer := isSuspendOp(pkgPath, fn, v, facts, pushByHandle, hasSuspDefer)
-			if !susp {
+			if !isSuspendOp(pkgPath, fn, v, facts, pushByHandle, hasSuspDefer) {
 				continue
 			}
 
-			// Collect result projections and trailing TypeMem for this call/op.
+			// Collect result projections for this call/op.
 			splitEnd := pos
 			var resProjs []ssa.ValueID
 			var resTypes []goir.TypeID
-			memProj := ssa.NoValue
 
 			if v.Type().IsTuple() {
 				nElems := v.Type().NumTupleElems()
@@ -386,9 +367,7 @@ func findSuspendSites(
 					pv := fn.Value(pvid)
 					if pv.Op() == goir.OpSelectN && pv.ArgID(0) == vid {
 						idx := int(pv.AuxInt())
-						if idx == nRes && pv.IsMemory() {
-							memProj = pvid
-						} else if idx >= 0 && idx < nRes {
+						if idx >= 0 && idx < nRes && !pv.IsMemory() {
 							resProjs[idx] = pvid
 						}
 						splitEnd = j
@@ -396,24 +375,19 @@ func findSuspendSites(
 						break
 					}
 				}
-			} else if v.IsMemory() {
-				memProj = vid
-			} else {
+			} else if !v.IsMemory() {
 				resProjs = []ssa.ValueID{vid}
 				resTypes = []goir.TypeID{v.TypeID()}
 			}
 
 			si := len(sites)
 			sites = append(sites, siteInfo{
-				siteIdx:     si,
 				block:       bid,
 				callVal:     vid,
 				callPos:     pos,
 				splitEndPos: splitEnd,
 				resultProjs: resProjs,
 				resultTypes: resTypes,
-				memProj:     memProj,
-				isDeferRun:  isDefer,
 			})
 			sitesByBlock[bid] = append(sitesByBlock[bid], si)
 		}
@@ -428,44 +402,44 @@ func isSuspendOp(
 	facts *ipa.ProgramFacts,
 	pushByHandle map[ssa.ValueID]deferPushInfo,
 	hasSuspDefer bool,
-) (susp bool, isDefer bool) {
+) bool {
 	switch v.Op() {
 	case goir.OpCall:
 		sym := v.SymName()
 		if sym == SymRuntimeTLSPtr || sym == SymRuntimeCoroFreeFrame {
-			return false, false
+			return false
 		}
 		if facts == nil {
-			return true, false
+			return true
 		}
-		return facts.Func(sym).MaySuspend(), false
+		return facts.Func(sym).MaySuspend()
 	case goir.OpIfaceCall:
 		if facts == nil || facts.IsSharedStdPkg(pkgPath) {
-			return true, false
+			return true
 		}
 		sf := facts.IfaceSlotForPkg(pkgPath, v.SymName())
 		if mono, ok := sf.MonomorphicTarget(); ok {
-			return facts.Func(mono).MaySuspend(), false
+			return facts.Func(mono).MaySuspend()
 		}
 		if bi, ok := sf.BimorphicTargets(); ok {
-			return facts.Func(bi[0]).MaySuspend() || facts.Func(bi[1]).MaySuspend(), false
+			return facts.Func(bi[0]).MaySuspend() || facts.Func(bi[1]).MaySuspend()
 		}
-		return true, false
+		return true
 	case goir.OpCallIndirect:
-		return true, false
+		return true
 	case goir.OpChanSend, goir.OpChanRecv, goir.OpChanSelect:
-		return true, false
+		return true
 	case goir.OpPreemptCheck:
-		return !fn.SuppressLoopPreempt(), false
+		return !fn.SuppressLoopPreempt()
 	case goir.OpDeferRun:
 		if v.NumArgs() > 0 {
 			if dp, ok := pushByHandle[v.ArgID(0)]; ok {
-				return dp.maySuspend, true
+				return dp.maySuspend
 			}
 		}
-		return hasSuspDefer, true
+		return hasSuspDefer
 	default:
-		return false, false
+		return false
 	}
 }
 
@@ -634,22 +608,58 @@ func anyResultUsedAfterSite(fn goir.Func, lv *ssa.Liveness, s *siteInfo) bool {
 	return false
 }
 
-func hasReachableDeferRun(fn goir.Func, s *siteInfo, postSuspendBlocks map[ssa.BlockID]bool) bool {
-	b := fn.Block(s.block)
-	for pos := s.splitEndPos + 1; pos < b.NumValues(); pos++ {
-		if fn.Value(b.ValueID(pos)).Op() == goir.OpDeferRun {
-			return true
+// isSpillTrackedValue reports whether vid is a non-zero-sized Go data value
+// tracked across suspend sites and $resume segment boundaries (shared by
+// analyzeFunc and buildResumeFunc so spill and resume liveness policies stay aligned).
+func isSpillTrackedValue(fn goir.Func, vid ssa.ValueID, uncondRemat map[ssa.ValueID]bool) bool {
+	if vid == ssa.NoValue || int(vid) >= fn.NumValues() {
+		return false
+	}
+	v := fn.Value(vid)
+	if v.Op() == goir.OpInvalid || v.IsMemory() {
+		return false
+	}
+	t := v.Type()
+	if !t.Valid() || t.IsTuple() || t.Kind() == goir.TypeVoid || t.Size() == 0 {
+		return false
+	}
+	return !uncondRemat[vid]
+}
+
+// computeDeferRunInfo precomputes per-block last OpDeferRun positions and
+// post-suspend OpDeferRun presence once in O(blocks + insts) so site liveness
+// and alloca-promotion checks run in O(1).
+func computeDeferRunInfo(
+	fn goir.Func,
+	rpo []ssa.BlockID,
+	sites []siteInfo,
+	postSuspendBlocks map[ssa.BlockID]bool,
+) (lastDeferRunPos []int, postSuspendHasDeferRun bool, anyPostSuspendDeferRun bool) {
+	lastDeferRunPos = make([]int, fn.NumBlocks())
+	for i := range lastDeferRunPos {
+		lastDeferRunPos[i] = -1
+	}
+	for _, bid := range rpo {
+		b := fn.Block(bid)
+		for pos := range b.NumValues() {
+			if fn.Value(b.ValueID(pos)).Op() == goir.OpDeferRun {
+				lastDeferRunPos[bid] = pos
+			}
+		}
+		if postSuspendBlocks[bid] && lastDeferRunPos[bid] >= 0 {
+			postSuspendHasDeferRun = true
 		}
 	}
-	for bid := range postSuspendBlocks {
-		pb := fn.Block(bid)
-		for pos := range pb.NumValues() {
-			if fn.Value(pb.ValueID(pos)).Op() == goir.OpDeferRun {
-				return true
+	anyPostSuspendDeferRun = postSuspendHasDeferRun
+	if !anyPostSuspendDeferRun {
+		for _, s := range sites {
+			if lastDeferRunPos[s.block] > s.splitEndPos {
+				anyPostSuspendDeferRun = true
+				break
 			}
 		}
 	}
-	return false
+	return lastDeferRunPos, postSuspendHasDeferRun, anyPostSuspendDeferRun
 }
 
 func pruneCondRemat(
@@ -670,11 +680,11 @@ func pruneCondRemat(
 	}
 
 	rematSet := make(map[ssa.ValueID]bool)
-	// Fixed-point: drop a cond-remat candidate iff every operand is either
-	// unconditionally rematerializable, already in rematSet, or still in kept.
-	// Note: because a candidate's base must stay available (either kept or
-	// rematerializable from kept), dropping in reverse def order ensures chains
-	// like FieldAddr(FieldAddr(base, 0), 1) only drop when base is kept.
+	// Fixed-point loop over candidates (collected in ascending ValueID order):
+	// drop a cond-remat candidate iff every operand is unconditionally
+	// rematerializable, already in rematSet, or still in kept. Because the loop
+	// iterates until convergence, chains like FieldAddr(FieldAddr(base, 0), 1)
+	// resolve regardless of candidate order, and topoSortRemat orders emission.
 	changed := true
 	for changed {
 		changed = false
@@ -758,7 +768,8 @@ func findPromotedAllocs(
 	loops []*ssa.Loop,
 	sites []siteInfo,
 	rawLive []bitvec.BitVec,
-	postSuspendBlocks map[ssa.BlockID]bool,
+	lastDeferRunPos []int,
+	anyPostSuspendDeferRun bool,
 	facts *ipa.ProgramFacts,
 ) (map[ssa.ValueID]bool, []ssa.ValueID) {
 	// Precompute which blocks can reach at least one suspend site.
@@ -905,49 +916,84 @@ func findPromotedAllocs(
 					break
 				}
 				// Inspect all users of cur.
+				pushDerived := func(id ssa.ValueID) {
+					if !derived[id] {
+						derived[id] = true
+						work = append(work, id)
+					}
+				}
 				for _, uid := range users[cur] {
 					uv := fn.Value(uid)
 					switch uv.Op() {
 					case goir.OpFieldAddr, goir.OpIndexAddr, goir.OpPtrAdd,
 						goir.OpConvert, goir.OpPhi,
-						goir.OpSliceMake, goir.OpSliceSub,
-						goir.OpMakeIface, goir.OpMakeTuple, goir.OpSelectN:
-						if !derived[uid] {
-							derived[uid] = true
-							work = append(work, uid)
-						}
+						goir.OpSliceMake, goir.OpSliceSub, goir.OpSlicePtr,
+						goir.OpStringPtr, goir.OpIfaceData, goir.OpClosureEnv,
+						goir.OpMakeIface, goir.OpTypeAssert, goir.OpMakeTuple, goir.OpSelectN:
+						pushDerived(uid)
 					case goir.OpLoad, goir.OpNilCheck, goir.OpBoundsCheck, goir.OpSliceBoundsCheck,
-						goir.OpMemZero, goir.OpKeepAlive, goir.OpCmpEQ, goir.OpCmpNE:
-						// Pure dereference / check does not escape address by itself.
+						goir.OpSliceLen, goir.OpSliceCap, goir.OpStringLen, goir.OpIfaceType,
+						goir.OpMemZero, goir.OpKeepAlive,
+						goir.OpCmpEQ, goir.OpCmpNE, goir.OpCmpLT, goir.OpCmpLE, goir.OpCmpGT, goir.OpCmpGE:
+						// Pure dereference, metadata read, or comparison does not escape address.
 					case goir.OpStore:
 						// Storing cur as the VALUE (arg[1]) into any memory (including
-						// self-referential struct `s.self = &s`!) escapes the address.
+						// self-referential struct `s.self = &s`) escapes the address.
 						if uv.NumArgs() >= 2 && uv.ArgID(1) == cur {
 							unsafe = true
 						}
 					case goir.OpDeferPush:
-						// Captured by a defer that may run after a suspend site!
-						if hasReachableDeferRun(fn, &siteInfo{block: bid, splitEndPos: pos}, postSuspendBlocks) {
+						// Captured by a defer that may execute after a suspend site.
+						if anyPostSuspendDeferRun || lastDeferRunPos[bid] > pos {
 							unsafe = true
 						}
 					case goir.OpCall:
-						if siteSet[uid] {
-							// Passed directly to a suspending call!
-							unsafe = true
-						} else if facts == nil {
+						if siteSet[uid] || facts == nil {
+							// Passed directly to a suspending call or unknown escape facts.
 							unsafe = true
 						} else {
 							esc := facts.Func(uv.SymName()).Escape()
 							for ai := range uv.NumArgs() {
-								if uv.ArgID(ai) == cur && esc.ParamEscapes(ai) {
+								if uv.ArgID(ai) != cur {
+									continue
+								}
+								if esc.ParamEscapes(ai) {
 									unsafe = true
 									break
 								}
+								// Parameter may flow into callee return value(s) even when
+								// !ParamEscapes(ai) (e.g., func id(p *T) *T { return p }).
+								// Follow every aliased return slot into derived so any
+								// post-call spill, store, return, or escape is caught.
+								if esc.ParamAliasesReturn(ai) {
+									if uv.Type().IsTuple() {
+										for _, selID := range users[uid] {
+											sv := fn.Value(selID)
+											if sv.Op() != goir.OpSelectN {
+												unsafe = true
+												break
+											}
+											if sv.IsMemory() {
+												continue
+											}
+											if esc.ParamAliasesReturnSlot(ai, int(sv.AuxInt())) {
+												pushDerived(selID)
+											}
+										}
+									} else if !uv.IsMemory() && esc.ParamAliasesReturnSlot(ai, 0) {
+										pushDerived(uid)
+									}
+									if unsafe {
+										break
+									}
+								}
 							}
 						}
-					case goir.OpIfaceCall, goir.OpCallIndirect, goir.OpForeignCall,
-						goir.OpPyCall, goir.OpChanSend, goir.OpGoSpawn,
-						goir.OpMakeClosure, goir.OpMapAssign, goir.OpSliceAppend, goir.OpMemCopy:
+					default:
+						// Conservative fallback for any other op (OpAtomic, OpIntrinsic,
+						// OpLLVMIntrinsic, OpSIMD, OpPanic, OpForeignCall, OpPyCall,
+						// OpIfaceCall, OpCallIndirect, OpChanSend, OpGoSpawn,
+						// OpMakeClosure, OpMapAssign, OpSliceAppend, OpMemCopy, etc.).
 						unsafe = true
 					}
 					if unsafe {
@@ -1237,6 +1283,8 @@ func colorAndPackSlots(
 	return valToSlot, slotNeedsPtrCast, useLinearFallback
 }
 
+// dwarfNameForValue returns a deterministic placeholder label for a slot's
+// primary SSA value ("paramN" or "vN") until GoIR carries source variable names.
 func dwarfNameForValue(fn goir.Func, vid ssa.ValueID) string {
 	v := fn.Value(vid)
 	if v.Op() == goir.OpParam {

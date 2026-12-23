@@ -44,6 +44,40 @@ type resumeNode struct {
 	fbBlock    ssa.BlockID
 }
 
+// valScope is a parent-linked overlay mapping original SSA ValueIDs to their
+// lowered ValueIDs in pkg.F$resume so single-predecessor segments inherit their
+// predecessor's environment in O(1) without deep-copying live maps.
+type valScope struct {
+	parent *valScope
+	vals   map[ssa.ValueID]ssa.ValueID
+}
+
+func newValScope(parent *valScope, hint int) *valScope {
+	var m map[ssa.ValueID]ssa.ValueID
+	if hint > 0 {
+		m = make(map[ssa.ValueID]ssa.ValueID, hint)
+	}
+	return &valScope{parent: parent, vals: m}
+}
+
+func (s *valScope) get(id ssa.ValueID) (ssa.ValueID, bool) {
+	for cur := s; cur != nil; cur = cur.parent {
+		if cur.vals != nil {
+			if v, ok := cur.vals[id]; ok {
+				return v, true
+			}
+		}
+	}
+	return ssa.NoValue, false
+}
+
+func (s *valScope) set(id, val ssa.ValueID) {
+	if s.vals == nil {
+		s.vals = make(map[ssa.ValueID]ssa.ValueID)
+	}
+	s.vals[id] = val
+}
+
 // buildResumeFunc constructs the single package-private resume state machine
 // pkg.F$resume(tls, frame, retOut unsafe.Pointer) -> int32 (0=CoroDone, 1=CoroSuspended):
 //   - Dispatches on frame.State via BlockSwitch to each resume site k.
@@ -56,7 +90,8 @@ type resumeNode struct {
 //     tls.suspFrame = nil SECOND, updates frame.State = s2, spills live values, zeroes
 //     DeadPtrSlots, emits OpCoroSuspend, and returns 1.
 //   - On normal completion: writes *retOut iff retOut != nil and returns 0 without self-free.
-//   - Applies Proposal 03 §3.1 hot vs Cold+MinSize policy.
+//   - Records Proposal 03, section 3.1 hot vs Cold+MinSize classification on FrameLayout
+//     (and sets goir.PolicyNoInline in GoIR when ResumeOptColdMinSize).
 func buildResumeFunc(
 	work *goir.Package,
 	fn goir.Func,
@@ -174,21 +209,7 @@ func buildResumeFunc(
 	//    Unconditionally rematerializable values and zero-sized values live in b0.
 	nOrigVals := fn.NumValues()
 	isResumeDataTracked := func(vid ssa.ValueID) bool {
-		if vid == ssa.NoValue || int(vid) >= nOrigVals {
-			return false
-		}
-		v := fn.Value(vid)
-		if v.Op() == goir.OpInvalid || v.IsMemory() {
-			return false
-		}
-		t := v.Type()
-		if !t.Valid() || t.IsTuple() || t.Kind() == goir.TypeVoid || t.Size() == 0 {
-			return false
-		}
-		if plan.uncondRemat[vid] {
-			return false
-		}
-		return true
+		return isSpillTrackedValue(fn, vid, plan.uncondRemat)
 	}
 
 	origPhisOf := make([][]ssa.ValueID, len(nodes))
@@ -350,7 +371,8 @@ func buildResumeFunc(
 	// 4. Create FuncBuilder for package-private pkg.F$resume(tls, frame, retOut) -> int32.
 	fb := work.NewFuncBuilder(fl.resumeSym, h.resumeSigTID)
 	// Internal package-private policy: strip PolicyExported; set PolicyNoInline
-	// when classified Cold+MinSize (Proposal 03 §3.1 / Proposal 06).
+	// when classified ResumeOptColdMinSize (Stage 6 lowers FrameLayout.ResumeOpt
+	// to lir.AttrCold | lir.AttrOptSize).
 	resPolicy := fn.Policy() &^ goir.PolicyExported
 	if fl.ResumeCold() {
 		resPolicy |= goir.PolicyNoInline
@@ -379,22 +401,25 @@ func buildResumeFunc(
 	// Pre-materialize any unconditionally rematerializable (constants, symbol addrs)
 	// and zero-sized original values once in dominating b0 on demand.
 	globalValMap := make(map[ssa.ValueID]ssa.ValueID)
-	getGlobalRemat := func(origID ssa.ValueID) (ssa.ValueID, bool) {
+	getGlobalRemat := func(origID ssa.ValueID) (ssa.ValueID, bool, error) {
 		if id, ok := globalValMap[origID]; ok {
-			return id, true
+			return id, true, nil
 		}
 		v := fn.Value(origID)
 		if plan.uncondRemat[origID] {
-			newID, _ := cloneInstruction(work, fb, b0, v, m0, false, nil)
+			newID, _, err := cloneInstruction(work, fb, b0, v, m0, false, nil)
+			if err != nil {
+				return ssa.NoValue, false, err
+			}
 			globalValMap[origID] = newID
-			return newID, true
+			return newID, true, nil
 		}
 		if !v.IsMemory() && v.Type().Valid() && !v.Type().IsTuple() && v.Type().Kind() != goir.TypeVoid && v.Type().Size() == 0 {
 			z := emitTypedZero(work, fb, b0, v.TypeID())
 			globalValMap[origID] = z
-			return z, true
+			return z, true, nil
 		}
-		return ssa.NoValue, false
+		return ssa.NoValue, false, nil
 	}
 
 	stateRes, mStateLoad := fb.Block(b0).AddMemOp(goir.OpLoad, m0, 0, 0, 0, []goir.TypeID{h.i32TID}, stateField)
@@ -423,7 +448,7 @@ func buildResumeFunc(
 	nodeVisited[defaultID] = true
 
 	nodeOutMem := make([]ssa.ValueID, len(nodes))
-	nodeOutVal := make([]map[ssa.ValueID]ssa.ValueID, len(nodes))
+	nodeOutVal := make([]*valScope, len(nodes))
 	nodeMemPhi := make([]ssa.ValueID, len(nodes))
 	nodeDataPhis := make([][]livePhiEntry, len(nodes))
 	nodeWiredPreds := make([][]resumeEdge, len(nodes))
@@ -433,17 +458,21 @@ func buildResumeFunc(
 	siteRetSlotPtr := make([]ssa.ValueID, nSites)
 	siteRetStructTID := make([]goir.TypeID, nSites)
 
-	lookupVal := func(valEnv map[ssa.ValueID]ssa.ValueID, origID ssa.ValueID) ssa.ValueID {
-		if id, ok := valEnv[origID]; ok {
-			return id
+	lookupVal := func(valEnv *valScope, origID ssa.ValueID) (ssa.ValueID, error) {
+		if id, ok := valEnv.get(origID); ok {
+			return id, nil
 		}
-		if id, ok := getGlobalRemat(origID); ok {
-			return id
+		id, ok, err := getGlobalRemat(origID)
+		if err != nil {
+			return ssa.NoValue, err
 		}
-		panic(fmt.Sprintf("coro: %s$resume missing SSA binding for %s", fn.Sym(), origID))
+		if ok {
+			return id, nil
+		}
+		return ssa.NoValue, fmt.Errorf("coro: %s$resume missing SSA binding for %s", fn.Sym(), origID)
 	}
 
-	buildBackEdgePhis := func(tgtID int, origPredIdx int, curMem ssa.ValueID, valEnv map[ssa.ValueID]ssa.ValueID) []goir.PhiIncoming {
+	buildBackEdgePhis := func(tgtID int, origPredIdx int, curMem ssa.ValueID, valEnv *valScope) ([]goir.PhiIncoming, error) {
 		var incomings []goir.PhiIncoming
 		if nodeMemPhi[tgtID] != ssa.NoValue {
 			incomings = append(incomings, goir.PhiIncoming{
@@ -453,18 +482,22 @@ func buildResumeFunc(
 		}
 		for _, pe := range nodeDataPhis[tgtID] {
 			var v ssa.ValueID
+			var err error
 			if pe.isOrig {
 				origArg := fn.Value(pe.origVal).ArgID(origPredIdx)
-				v = lookupVal(valEnv, origArg)
+				v, err = lookupVal(valEnv, origArg)
 			} else {
-				v = lookupVal(valEnv, pe.origVal)
+				v, err = lookupVal(valEnv, pe.origVal)
+			}
+			if err != nil {
+				return nil, err
 			}
 			incomings = append(incomings, goir.PhiIncoming{
 				Phi:   pe.newPhi,
 				Value: v,
 			})
 		}
-		return incomings
+		return incomings, nil
 	}
 
 	// 5. Emit all remaining nodes in RPO order.
@@ -495,7 +528,7 @@ func buildResumeFunc(
 			childResumeFn := b.AddOp(goir.OpConvert, h.resumeSigTID, ssa.NoValue, 0, 0, h.resumeSigTID, childPCRes[0].ID())
 
 			// Allocate lexical stack &retSlot iff the call returns used results;
-			// otherwise pass nil (explicit discarded-result contract, Proposal 03 §3.1).
+			// otherwise pass nil (explicit discarded-result contract, Proposal 03, section 3.1).
 			var retSlotArg ssa.ValueID
 			if !s.resultsUsed || len(s.resultTypes) == 0 {
 				retSlotArg = fb.AddConstNil(blk, h.uptrTID)
@@ -540,9 +573,9 @@ func buildResumeFunc(
 			site := &fl.Sites[si]
 			m := nodeOutMem[resumeEntryIDs[si]]
 			childVal := siteChildVal[si]
-			valEnv := make(map[ssa.ValueID]ssa.ValueID, len(site.LiveAcross)+len(s.resultProjs)+len(s.rematValues))
+			valEnv := newValScope(nil, len(site.LiveAcross)+len(s.resultProjs)+len(s.rematValues))
 
-			// Holder-Unlinks-Before-Free (Proposal 03 §3.1):
+			// Holder-Unlinks-Before-Free (Proposal 03, section 3.1):
 			//   1. Unlink frame.Child = nil FIRST!
 			//   2. Call runtime.coroFreeFrame(child) SECOND!
 			nilChild := fb.AddConstNil(blk, h.uptrTID)
@@ -557,7 +590,7 @@ func buildResumeFunc(
 					rRes, mRead := b.AddMemOp(goir.OpLoad, m, 0, 0, 0, []goir.TypeID{s.resultTypes[0]}, siteRetSlotPtr[si])
 					m = mRead.ID()
 					if s.resultProjs[0] != ssa.NoValue {
-						valEnv[s.resultProjs[0]] = rRes[0].ID()
+						valEnv.set(s.resultProjs[0], rRes[0].ID())
 					}
 				} else {
 					for ri, rTID := range s.resultTypes {
@@ -565,7 +598,7 @@ func buildResumeFunc(
 						rRes, mRead := b.AddMemOp(goir.OpLoad, m, 0, 0, 0, []goir.TypeID{rTID}, rfPtr.ID())
 						m = mRead.ID()
 						if s.resultProjs[ri] != ssa.NoValue {
-							valEnv[s.resultProjs[ri]] = rRes[0].ID()
+							valEnv.set(s.resultProjs[ri], rRes[0].ID())
 						}
 					}
 				}
@@ -576,16 +609,19 @@ func buildResumeFunc(
 				slotIdx := plan.valToSlot[origV]
 				loaded, mLoad := emitLoadSlot(h, fb, blk, m, framePtr, slotIdx, slotTIDs[slotIdx], fn.Value(origV).TypeID())
 				m = mLoad
-				valEnv[origV] = loaded
+				valEnv.set(origV, loaded)
 			}
 
 			// 5. Rematerialize conditionally-pruned pure offsets/projections in topological order.
 			for _, rv := range s.rematValues {
-				newID, mNext := cloneInstruction(work, fb, blk, fn.Value(rv), m, false, func(old ssa.ValueID) ssa.ValueID {
+				newID, mNext, err := cloneInstruction(work, fb, blk, fn.Value(rv), m, false, func(old ssa.ValueID) (ssa.ValueID, error) {
 					return lookupVal(valEnv, old)
 				})
+				if err != nil {
+					return err
+				}
 				m = mNext
-				valEnv[rv] = newID
+				valEnv.set(rv, newID)
 			}
 
 			nodeOutMem[nid] = m
@@ -595,7 +631,11 @@ func buildResumeFunc(
 			tgt := n.succs[0]
 			spec := goir.Plain(nodes[tgt.to].fbBlock)
 			if nodeVisited[tgt.to] {
-				if inc := buildBackEdgePhis(tgt.to, tgt.origPredIdx, m, valEnv); len(inc) > 0 {
+				inc, err := buildBackEdgePhis(tgt.to, tgt.origPredIdx, m, valEnv)
+				if err != nil {
+					return err
+				}
+				if len(inc) > 0 {
 					spec = spec.WithEdgePhis(0, inc...)
 				}
 			} else {
@@ -606,15 +646,14 @@ func buildResumeFunc(
 		case rnSeg:
 			ob := fn.Block(n.origB)
 			var curMem ssa.ValueID
-			valEnv := make(map[ssa.ValueID]ssa.ValueID)
+			var valEnv *valScope
 
 			if len(n.preds) == 1 {
 				pe := n.preds[0]
 				predID := pe.to
 				curMem = nodeOutMem[predID]
-				for k, v := range nodeOutVal[predID] {
-					valEnv[k] = v
-				}
+				// Parent-linked overlay inherits predID's scope in O(1) without deep copy.
+				valEnv = newValScope(nodeOutVal[predID], 0)
 				// Original Phis of origB resolve directly along the single reachable incoming edge.
 				if n.segIdx == 0 && len(origPhisOf[nid]) > 0 {
 					// Read all incoming Phi values from predOutVal before mutating valEnv
@@ -622,14 +661,19 @@ func buildResumeFunc(
 					resolved := make([]ssa.ValueID, len(origPhisOf[nid]))
 					for i, pid := range origPhisOf[nid] {
 						origArg := fn.Value(pid).ArgID(pe.origPredIdx)
-						resolved[i] = lookupVal(nodeOutVal[predID], origArg)
+						v, err := lookupVal(nodeOutVal[predID], origArg)
+						if err != nil {
+							return err
+						}
+						resolved[i] = v
 					}
 					for i, pid := range origPhisOf[nid] {
-						valEnv[pid] = resolved[i]
+						valEnv.set(pid, resolved[i])
 					}
 				}
 			} else {
-				// Multi-pred segment: create memory Phi, live-in Phis, and original block Phis.
+				// Multi-pred segment: root scope populated with live-in Phis and original block Phis.
+				valEnv = newValScope(nil, len(origPhisOf[nid])+8)
 				wp := nodeWiredPreds[nid]
 				memArgs := make([]ssa.ValueID, len(wp))
 				for i, pe := range wp {
@@ -653,10 +697,14 @@ func buildResumeFunc(
 				for _, origV := range liveInVals {
 					args := make([]ssa.ValueID, len(wp))
 					for i, pe := range wp {
-						args[i] = lookupVal(nodeOutVal[pe.to], origV)
+						v, err := lookupVal(nodeOutVal[pe.to], origV)
+						if err != nil {
+							return err
+						}
+						args[i] = v
 					}
 					newPhi := fb.AddPhi(blk, fn.Value(origV).TypeID(), args...)
-					valEnv[origV] = newPhi
+					valEnv.set(origV, newPhi)
 					nodeDataPhis[nid] = append(nodeDataPhis[nid], livePhiEntry{
 						origVal: origV,
 						newPhi:  newPhi,
@@ -670,10 +718,14 @@ func buildResumeFunc(
 					args := make([]ssa.ValueID, len(wp))
 					for i, pe := range wp {
 						origArg := origPhiV.ArgID(pe.origPredIdx)
-						args[i] = lookupVal(nodeOutVal[pe.to], origArg)
+						v, err := lookupVal(nodeOutVal[pe.to], origArg)
+						if err != nil {
+							return err
+						}
+						args[i] = v
 					}
 					newPhi := fb.AddPhi(blk, origPhiV.TypeID(), args...)
-					valEnv[pid] = newPhi
+					valEnv.set(pid, newPhi)
 					nodeDataPhis[nid] = append(nodeDataPhis[nid], livePhiEntry{
 						origVal: pid,
 						newPhi:  newPhi,
@@ -689,10 +741,13 @@ func buildResumeFunc(
 				if v.Op() == goir.OpInitMem || v.Op() == goir.OpParam || v.Op() == goir.OpPhi {
 					continue
 				}
-				newID, nextMem := cloneInstruction(work, fb, blk, v, curMem, plan.promotedAllocs[vid], func(old ssa.ValueID) ssa.ValueID {
+				newID, nextMem, err := cloneInstruction(work, fb, blk, v, curMem, plan.promotedAllocs[vid], func(old ssa.ValueID) (ssa.ValueID, error) {
 					return lookupVal(valEnv, old)
 				})
-				valEnv[vid] = newID
+				if err != nil {
+					return err
+				}
+				valEnv.set(vid, newID)
 				curMem = nextMem
 			}
 
@@ -718,7 +773,11 @@ func buildResumeFunc(
 
 				spec := goir.If(isSusp, bResusp, contBlk)
 				if nodeVisited[contEdge.to] {
-					if inc := buildBackEdgePhis(contEdge.to, contEdge.origPredIdx, curMem, valEnv); len(inc) > 0 {
+					inc, err := buildBackEdgePhis(contEdge.to, contEdge.origPredIdx, curMem, valEnv)
+					if err != nil {
+						return err
+					}
+					if len(inc) > 0 {
 						spec = spec.WithEdgePhis(1, inc...)
 					}
 				} else {
@@ -727,9 +786,11 @@ func buildResumeFunc(
 				fb.SetBlock(blk, spec)
 
 				// Populate bResusp:
-				emitResumeResuspend(fb, bResusp, curMem, suspSlot, framePtr, childField, stateField, newChildVal, n.endSiteIdx, plan, h, slotTIDs, func(origV ssa.ValueID) ssa.ValueID {
+				if err := emitResumeResuspend(fb, bResusp, curMem, suspSlot, framePtr, childField, stateField, newChildVal, n.endSiteIdx, plan, h, slotTIDs, func(origV ssa.ValueID) (ssa.ValueID, error) {
 					return lookupVal(valEnv, origV)
-				})
+				}); err != nil {
+					return err
+				}
 				continue
 			}
 
@@ -739,11 +800,17 @@ func buildResumeFunc(
 
 			switch ob.Kind() {
 			case goir.BlockRet:
-				emitResumeReturn(fb, blk, curMem, pRetOut, fn, ob, h, func(origV ssa.ValueID) ssa.ValueID {
+				if err := emitResumeReturn(fb, blk, curMem, pRetOut, fn, ob, h, func(origV ssa.ValueID) (ssa.ValueID, error) {
 					return lookupVal(valEnv, origV)
-				})
+				}); err != nil {
+					return err
+				}
 			case goir.BlockExit:
-				fb.SetBlock(blk, goir.Exit(lookupVal(valEnv, ob.Control(0))))
+				payload, err := lookupVal(valEnv, ob.Control(0))
+				if err != nil {
+					return err
+				}
+				fb.SetBlock(blk, goir.Exit(payload))
 			case goir.BlockUnreachable:
 				fb.SetBlock(blk, goir.Unreachable())
 			default:
@@ -753,8 +820,16 @@ func buildResumeFunc(
 				case goir.BlockPlain:
 					spec = goir.Plain(nodes[n.succs[0].to].fbBlock)
 				case goir.BlockIf:
-					spec = goir.If(lookupVal(valEnv, ob.Control(0)), nodes[n.succs[0].to].fbBlock, nodes[n.succs[1].to].fbBlock)
+					cond, err := lookupVal(valEnv, ob.Control(0))
+					if err != nil {
+						return err
+					}
+					spec = goir.If(cond, nodes[n.succs[0].to].fbBlock, nodes[n.succs[1].to].fbBlock)
 				case goir.BlockSwitch:
+					tag, err := lookupVal(valEnv, ob.Control(0))
+					if err != nil {
+						return err
+					}
 					cases := make([]goir.SwitchCase, ob.NumSwitchCases())
 					for ci := range cases {
 						cases[ci] = goir.SwitchCase{
@@ -762,11 +837,17 @@ func buildResumeFunc(
 							Target: nodes[n.succs[1+ci].to].fbBlock,
 						}
 					}
-					spec = goir.Switch(lookupVal(valEnv, ob.Control(0)), nodes[n.succs[0].to].fbBlock, cases...)
+					spec = goir.Switch(tag, nodes[n.succs[0].to].fbBlock, cases...)
+				default:
+					return fmt.Errorf("coro: unsupported block kind %s in %s$resume", ob.Kind(), fn.Sym())
 				}
 				for edgeIdx, edge := range n.succs {
 					if nodeVisited[edge.to] {
-						if inc := buildBackEdgePhis(edge.to, edge.origPredIdx, curMem, valEnv); len(inc) > 0 {
+						inc, err := buildBackEdgePhis(edge.to, edge.origPredIdx, curMem, valEnv)
+						if err != nil {
+							return err
+						}
+						if len(inc) > 0 {
 							spec = spec.WithEdgePhis(edgeIdx, inc...)
 						}
 					} else {
@@ -802,8 +883,8 @@ func emitResumeResuspend(
 	plan *funcPlan,
 	h *coroHelpers,
 	slotTIDs []goir.TypeID,
-	mapVal func(ssa.ValueID) ssa.ValueID,
-) {
+	mapVal func(ssa.ValueID) (ssa.ValueID, error),
+) error {
 	b := fb.Block(bResusp)
 	site := &plan.layout.Sites[si]
 	m := curMem
@@ -822,15 +903,11 @@ func emitResumeResuspend(
 	_, mState := b.AddMemOp(goir.OpStore, m, 0, 0, 0, nil, stateField, stateConst)
 	m = mState.ID()
 
-	// 4. Spill live values for site.
-	for _, origV := range site.LiveAcross {
-		slotIdx := plan.valToSlot[origV]
-		m = emitStoreSlot(h, fb, bResusp, m, framePtr, slotIdx, slotTIDs[slotIdx], mapVal(origV))
-	}
-
-	// 5. Zero dead pointer slots before re-suspending.
-	for _, deadIdx := range site.DeadPtrSlot {
-		m = emitZeroSlot(h, fb, bResusp, m, framePtr, int(deadIdx), slotTIDs[deadIdx])
+	// 4 & 5. Spill live values and zero dead pointer slots before re-suspending.
+	var err error
+	m, err = emitSpillAndZeroDead(h, fb, bResusp, m, framePtr, site, plan, slotTIDs, mapVal)
+	if err != nil {
+		return err
 	}
 
 	// 6. Emit OpCoroSuspend marker and return 1 (CoroSuspended).
@@ -839,13 +916,14 @@ func emitResumeResuspend(
 
 	cSusp := fb.AddConstInt(bResusp, h.i32TID, int64(CoroSuspended))
 	fb.SetBlock(bResusp, goir.Ret(cSusp))
+	return nil
 }
 
 // emitResumeReturn lowers an original BlockRet inside pkg.F$resume:
 //   - For void functions: returns CoroDone (0) immediately without self-free.
 //   - For non-void functions: checks retOut != nil, stores final Go result(s)
-//     into *retOut ONLY when retOut != nil, merges memory, and returns CoroDone (0)
-//     without self-freeing frame (Holder-Unlinks-Before-Free contract).
+//     into *retOut ONLY when retOut != nil, and returns CoroDone (0) without
+//     self-freeing frame (Holder-Unlinks-Before-Free contract).
 func emitResumeReturn(
 	fb *goir.FuncBuilder,
 	blk ssa.BlockID,
@@ -854,19 +932,23 @@ func emitResumeReturn(
 	fn goir.Func,
 	ob goir.Block,
 	h *coroHelpers,
-	mapVal func(ssa.ValueID) ssa.ValueID,
-) {
+	mapVal func(ssa.ValueID) (ssa.ValueID, error),
+) error {
 	sig := fn.Sig()
 	nRes := sig.NumResults()
 	if nRes == 0 {
 		cDone := fb.AddConstInt(blk, h.i32TID, int64(CoroDone))
 		fb.SetBlock(blk, goir.Ret(cDone))
-		return
+		return nil
 	}
 
 	rets := make([]ssa.ValueID, nRes)
 	for i := range nRes {
-		rets[i] = mapVal(ob.Control(i))
+		v, err := mapVal(ob.Control(i))
+		if err != nil {
+			return err
+		}
+		rets[i] = v
 	}
 
 	nilPtr := fb.AddConstNil(blk, h.uptrTID)
@@ -899,10 +981,10 @@ func emitResumeReturn(
 	}
 	fb.SetBlock(bStore, goir.Plain(bDone))
 
-	// bDone now has preds [blk (edge 0 = nil retOut), bStore (edge 1 = stored)].
-	_ = fb.AddPhi(bDone, h.memTID, curMem, mStore)
+	// bDone performs no memory operations, so no dead memory OpPhi is emitted.
 	cDone := fb.AddConstInt(bDone, h.i32TID, int64(CoroDone))
 	fb.SetBlock(bDone, goir.Ret(cDone))
+	return nil
 }
 
 func computeAbstractRPO(nodes []*resumeNode, root int) []int {

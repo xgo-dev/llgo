@@ -30,6 +30,7 @@ type coroHelpers struct {
 	symTLSPtr        goir.SymID
 	symCoroFreeFrame goir.SymID
 
+	basicCache     map[goir.TypeKind]goir.TypeID
 	ptrCache       map[goir.TypeID]goir.TypeID
 	retStructCache map[string]goir.TypeID
 	symCache       map[string]goir.SymID
@@ -39,6 +40,7 @@ func newCoroHelpers(pkg *goir.Package) *coroHelpers {
 	h := &coroHelpers{
 		pkg:            pkg,
 		memTID:         pkg.MemType(),
+		basicCache:     make(map[goir.TypeKind]goir.TypeID),
 		ptrCache:       make(map[goir.TypeID]goir.TypeID),
 		retStructCache: make(map[string]goir.TypeID),
 		symCache:       make(map[string]goir.SymID),
@@ -46,13 +48,35 @@ func newCoroHelpers(pkg *goir.Package) *coroHelpers {
 	for id := goir.SymID(0); int(id) < pkg.NumSymbols(); id++ {
 		h.symCache[pkg.Symbol(id)] = id
 	}
+	// Seed unnamed basic and pointer type caches in a single O(types) pass so
+	// findOrAddBasic and ptrTo remain O(1) across the entire package.
+	for id := goir.TypeID(0); int(id) < pkg.NumTypes(); id++ {
+		t := pkg.Type(id)
+		if t.Name() != "" {
+			continue
+		}
+		switch t.Kind() {
+		case goir.TypePointer:
+			elemID := t.Elem().ID()
+			if _, exists := h.ptrCache[elemID]; !exists {
+				h.ptrCache[elemID] = id
+			}
+		case goir.TypeBool, goir.TypeInt8, goir.TypeInt16, goir.TypeInt32, goir.TypeInt64,
+			goir.TypeInt, goir.TypeUint8, goir.TypeUint16, goir.TypeUint32, goir.TypeUint64,
+			goir.TypeUint, goir.TypeUintptr, goir.TypeFloat32, goir.TypeFloat64,
+			goir.TypeComplex64, goir.TypeComplex128, goir.TypeUnsafePtr, goir.TypeString:
+			if _, exists := h.basicCache[t.Kind()]; !exists {
+				h.basicCache[t.Kind()] = id
+			}
+		}
+	}
 	h.boolTID = h.findOrAddBasic(goir.TypeBool)
 	h.i32TID = h.findOrAddBasic(goir.TypeInt32)
 	h.u32TID = h.findOrAddBasic(goir.TypeUint32)
 	h.uintptrTID = h.findOrAddBasic(goir.TypeUintptr)
 	h.uptrTID = h.findOrAddBasic(goir.TypeUnsafePtr)
 
-	// runtime.tlsState hot prefix (Proposal 03 §2.2):
+	// runtime.tlsState hot prefix (Proposal 03, section 2.2):
 	//   field 0: gcFrame   @ 0
 	//   field 1: suspFrame @ wordSize
 	//   field 2: m         @ 2*wordSize
@@ -94,13 +118,12 @@ func newCoroHelpers(pkg *goir.Package) *coroHelpers {
 }
 
 func (h *coroHelpers) findOrAddBasic(kind goir.TypeKind) goir.TypeID {
-	for id := goir.TypeID(0); int(id) < h.pkg.NumTypes(); id++ {
-		t := h.pkg.Type(id)
-		if t.Kind() == kind && t.Name() == "" {
-			return id
-		}
+	if id, ok := h.basicCache[kind]; ok {
+		return id
 	}
-	return h.pkg.AddBasicType(kind)
+	id := h.pkg.AddBasicType(kind)
+	h.basicCache[kind] = id
+	return id
 }
 
 func (h *coroHelpers) internSym(sym string) goir.SymID {
@@ -115,13 +138,6 @@ func (h *coroHelpers) internSym(sym string) goir.SymID {
 func (h *coroHelpers) ptrTo(elem goir.TypeID) goir.TypeID {
 	if pid, ok := h.ptrCache[elem]; ok {
 		return pid
-	}
-	for id := goir.TypeID(0); int(id) < h.pkg.NumTypes(); id++ {
-		t := h.pkg.Type(id)
-		if t.Kind() == goir.TypePointer && t.Name() == "" && t.Elem().ID() == elem {
-			h.ptrCache[elem] = id
-			return id
-		}
 	}
 	pid := h.pkg.AddPointerType(elem)
 	h.ptrCache[elem] = pid
@@ -467,22 +483,14 @@ func lowerInitialFunc(
 			}
 		}
 
-		// Reuse dominating %tls / &tls.suspFrame if a strict dominator already
-		// reached a suspend site along its main path (zero entry TLS load when
-		// no suspend site dominates origB!).
+		// Reuse dominating %tls / &tls.suspFrame in O(1): because blocks are
+		// visited in RPO, idom(origB) already propagated its own or inherited
+		// dominating %tls into tlsAtExit[idom(origB)].
 		var curTLS, curSuspSlot ssa.ValueID
 		if origB != 0 {
-			for dom := plan.dt.IDom(origB); dom != ssa.NoBlock; {
-				if tlsAtExit[dom] != ssa.NoValue {
-					curTLS = tlsAtExit[dom]
-					curSuspSlot = suspSlotAtExit[dom]
-					break
-				}
-				next := plan.dt.IDom(dom)
-				if next == dom {
-					break
-				}
-				dom = next
+			if dom := plan.dt.IDom(origB); dom != ssa.NoBlock && dom != origB {
+				curTLS = tlsAtExit[dom]
+				curSuspSlot = suspSlotAtExit[dom]
 			}
 		}
 
@@ -495,9 +503,15 @@ func lowerInitialFunc(
 				continue
 			}
 
-			newID, nextMem := cloneInstruction(work, fb, curBlk, v, curMem, plan.promotedAllocs[vid], func(old ssa.ValueID) ssa.ValueID {
-				return valMap[old]
+			newID, nextMem, err := cloneInstruction(work, fb, curBlk, v, curMem, plan.promotedAllocs[vid], func(old ssa.ValueID) (ssa.ValueID, error) {
+				if int(old) >= len(valMap) || valMap[old] == ssa.NoValue {
+					return ssa.NoValue, fmt.Errorf("coro: %s missing SSA binding for %s", fn.Sym(), old)
+				}
+				return valMap[old], nil
 			})
+			if err != nil {
+				return err
+			}
 			valMap[vid] = newID
 			curMem = nextMem
 
@@ -523,7 +537,9 @@ func lowerInitialFunc(
 					bCont := fb.AddBlock()
 					fb.SetBlock(curBlk, goir.If(isSusp, bSusp, bCont))
 
-					emitInitialColdSuspend(fb, bSusp, curMem, curSuspSlot, childVal, si, fn, plan, h, framePtrTID, slotTIDs, symResume, valMap)
+					if err := emitInitialColdSuspend(fb, bSusp, curMem, curSuspSlot, childVal, si, fn, plan, h, framePtrTID, slotTIDs, symResume, valMap); err != nil {
+						return err
+					}
 
 					curBlk = bCont
 				}
@@ -537,9 +553,15 @@ func lowerInitialFunc(
 
 		// Translate original terminator onto curBlk, attaching WithEdgePhis for any
 		// already-visited successor blocks (loop back-edges / irreducible cross-edges).
-		spec := translateTerminator(ob, entrySeg, func(old ssa.ValueID) ssa.ValueID {
-			return valMap[old]
+		spec, err := translateTerminator(ob, entrySeg, func(old ssa.ValueID) (ssa.ValueID, error) {
+			if int(old) >= len(valMap) || valMap[old] == ssa.NoValue {
+				return ssa.NoValue, fmt.Errorf("coro: %s missing SSA binding for terminator control %s", fn.Sym(), old)
+			}
+			return valMap[old], nil
 		})
+		if err != nil {
+			return err
+		}
 		for edgeIdx := range ob.NumSuccs() {
 			se := ob.SuccEdge(edgeIdx)
 			tgt := se.Block()
@@ -576,6 +598,35 @@ func lowerInitialFunc(
 	return nil
 }
 
+// emitSpillAndZeroDead directly spills every value live across site and zeroes
+// every dead pointer slot in site.DeadPtrSlot (shared by pkg.F and pkg.F$resume
+// so spill/zero policies remain identical).
+func emitSpillAndZeroDead(
+	h *coroHelpers,
+	fb *goir.FuncBuilder,
+	blk ssa.BlockID,
+	curMem ssa.ValueID,
+	framePtr ssa.ValueID,
+	site *SuspendSite,
+	plan *funcPlan,
+	slotTIDs []goir.TypeID,
+	mapVal func(ssa.ValueID) (ssa.ValueID, error),
+) (ssa.ValueID, error) {
+	m := curMem
+	for _, origV := range site.LiveAcross {
+		slotIdx := plan.valToSlot[origV]
+		v, err := mapVal(origV)
+		if err != nil {
+			return ssa.NoValue, err
+		}
+		m = emitStoreSlot(h, fb, blk, m, framePtr, slotIdx, slotTIDs[slotIdx], v)
+	}
+	for _, deadIdx := range site.DeadPtrSlot {
+		m = emitZeroSlot(h, fb, blk, m, framePtr, int(deadIdx), slotTIDs[deadIdx])
+	}
+	return m, nil
+}
+
 // emitInitialColdSuspend builds the cold suspend block in pkg.F for site si:
 //  1. Keeps tls.suspFrame (%child) untouched & GC-rooted across OpCoroAllocFrame.
 //  2. Stores frame.Child = %child, frame.Resume = @pkg.F$resume, frame.State = StateID, frame.Flags.
@@ -597,7 +648,7 @@ func emitInitialColdSuspend(
 	slotTIDs []goir.TypeID,
 	symResume goir.SymID,
 	valMap []ssa.ValueID,
-) {
+) error {
 	fl := plan.layout
 	site := &fl.Sites[si]
 	b := fb.Block(bSusp)
@@ -632,15 +683,16 @@ func emitInitialColdSuspend(
 	_, mFlags := b.AddMemOp(goir.OpStore, m, 0, 0, 0, nil, flagsField.ID(), flagsConst)
 	m = mFlags.ID()
 
-	// 3. Per-site direct spills of ONLY values live across this suspend site.
-	for _, origV := range site.LiveAcross {
-		slotIdx := plan.valToSlot[origV]
-		m = emitStoreSlot(h, fb, bSusp, m, framePtr, slotIdx, slotTIDs[slotIdx], valMap[origV])
-	}
-
-	// 4. Zero dead pointer slots prior to suspending (zero stale GC pointers).
-	for _, deadIdx := range site.DeadPtrSlot {
-		m = emitZeroSlot(h, fb, bSusp, m, framePtr, int(deadIdx), slotTIDs[deadIdx])
+	// 3 & 4. Per-site direct spills of live values + dead pointer slot zeroing.
+	var err error
+	m, err = emitSpillAndZeroDead(h, fb, bSusp, m, framePtr, site, plan, slotTIDs, func(origV ssa.ValueID) (ssa.ValueID, error) {
+		if int(origV) >= len(valMap) || valMap[origV] == ssa.NoValue {
+			return ssa.NoValue, fmt.Errorf("coro: %s missing SSA binding for live spill %s", fn.Sym(), origV)
+		}
+		return valMap[origV], nil
+	})
+	if err != nil {
+		return err
 	}
 
 	// 5. Atomically publish tls.suspFrame = frame (zero unrooted GC window!).
@@ -661,11 +713,12 @@ func emitInitialColdSuspend(
 		}
 	}
 	fb.SetBlock(bSusp, goir.Ret(rets...))
+	return nil
 }
 
 // cloneInstruction copies one non-Phi/non-Param/non-InitMem GoIR instruction
 // into blk of fb, promoting unsafe OpAlloc -> OpHeapAlloc when promoteAlloc is
-// true, and returns (newValID, updatedCurMem).
+// true, and returns (newValID, updatedCurMem, err).
 func cloneInstruction(
 	pkg *goir.Package,
 	fb *goir.FuncBuilder,
@@ -673,8 +726,8 @@ func cloneInstruction(
 	v goir.Value,
 	curMem ssa.ValueID,
 	promoteAlloc bool,
-	mapArg func(ssa.ValueID) ssa.ValueID,
-) (ssa.ValueID, ssa.ValueID) {
+	mapArg func(ssa.ValueID) (ssa.ValueID, error),
+) (ssa.ValueID, ssa.ValueID, error) {
 	op := v.Op()
 	flags := v.Flags()
 	if promoteAlloc && op == goir.OpAlloc {
@@ -688,9 +741,16 @@ func cloneInstruction(
 	nArgs := v.NumArgs()
 	var args []ssa.ValueID
 	if nArgs > 0 {
+		if mapArg == nil {
+			return ssa.NoValue, ssa.NoValue, fmt.Errorf("coro: nil arg mapper while cloning %s (%s with %d args)", v.ID(), op, nArgs)
+		}
 		args = make([]ssa.ValueID, nArgs)
 		for i := range nArgs {
-			args[i] = mapArg(v.ArgID(i))
+			mapped, err := mapArg(v.ArgID(i))
+			if err != nil {
+				return ssa.NoValue, ssa.NoValue, err
+			}
+			args[i] = mapped
 		}
 	}
 
@@ -708,20 +768,28 @@ func cloneInstruction(
 	if v.IsMemory() {
 		nextMem = newV.ID()
 	}
-	return newV.ID(), nextMem
+	return newV.ID(), nextMem, nil
 }
 
 func translateTerminator(
 	ob goir.Block,
 	targetOf []ssa.BlockID,
-	mapVal func(ssa.ValueID) ssa.ValueID,
-) goir.BlockSpec {
+	mapVal func(ssa.ValueID) (ssa.ValueID, error),
+) (goir.BlockSpec, error) {
 	switch ob.Kind() {
 	case goir.BlockPlain:
-		return goir.Plain(targetOf[ob.Succ(0)])
+		return goir.Plain(targetOf[ob.Succ(0)]), nil
 	case goir.BlockIf:
-		return goir.If(mapVal(ob.Control(0)), targetOf[ob.Succ(0)], targetOf[ob.Succ(1)])
+		cond, err := mapVal(ob.Control(0))
+		if err != nil {
+			return goir.BlockSpec{}, err
+		}
+		return goir.If(cond, targetOf[ob.Succ(0)], targetOf[ob.Succ(1)]), nil
 	case goir.BlockSwitch:
+		tag, err := mapVal(ob.Control(0))
+		if err != nil {
+			return goir.BlockSpec{}, err
+		}
 		cases := make([]goir.SwitchCase, ob.NumSwitchCases())
 		for i := range cases {
 			cases[i] = goir.SwitchCase{
@@ -729,18 +797,26 @@ func translateTerminator(
 				Target: targetOf[ob.Succ(1+i)],
 			}
 		}
-		return goir.Switch(mapVal(ob.Control(0)), targetOf[ob.Succ(0)], cases...)
+		return goir.Switch(tag, targetOf[ob.Succ(0)], cases...), nil
 	case goir.BlockRet:
 		rets := make([]ssa.ValueID, ob.NumControls())
 		for i := range rets {
-			rets[i] = mapVal(ob.Control(i))
+			v, err := mapVal(ob.Control(i))
+			if err != nil {
+				return goir.BlockSpec{}, err
+			}
+			rets[i] = v
 		}
-		return goir.Ret(rets...)
+		return goir.Ret(rets...), nil
 	case goir.BlockExit:
-		return goir.Exit(mapVal(ob.Control(0)))
+		payload, err := mapVal(ob.Control(0))
+		if err != nil {
+			return goir.BlockSpec{}, err
+		}
+		return goir.Exit(payload), nil
 	case goir.BlockUnreachable:
-		return goir.Unreachable()
+		return goir.Unreachable(), nil
 	default:
-		panic(fmt.Sprintf("coro: unsupported block kind %s", ob.Kind()))
+		return goir.BlockSpec{}, fmt.Errorf("coro: unsupported block kind %s in %s", ob.Kind(), ob)
 	}
 }
