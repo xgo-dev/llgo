@@ -328,3 +328,67 @@ func TestVerifyAndFreezeRejectsMalformedUnreachableCallWithoutPanic(t *testing.T
 		}
 	})
 }
+
+func TestFuncBuilderMutationHelpersAndLinearMemRewiring(t *testing.T) {
+	p := NewPackage("example.com/builders", 8, 8)
+	i64 := p.AddBasicType(TypeInt64)
+	boolT := p.AddBasicType(TypeBool)
+	ptrI64 := p.AddPointerType(i64)
+	ifaceT := p.AddInterfaceType("example.com/builders.I", nil)
+
+	calleeSig := p.AddFuncType([]TypeID{ptrI64}, []TypeID{i64}, directive.CallConvGo, false)
+	p.NewFunc("example.com/builders.Target", calleeSig)
+	symSlot := p.AddSymbol("I.M")
+	symTarget := p.AddSymbol("example.com/builders.Target")
+
+	sig := p.AddFuncType([]TypeID{boolT, ifaceT}, []TypeID{i64}, directive.CallConvGo, false)
+	fb := p.NewFuncBuilder("example.com/builders.Run", sig)
+	b0 := fb.AddBlock()
+	bLeft := fb.AddBlock()
+	bRight := fb.AddBlock()
+	bJoin := fb.AddBlock()
+
+	mem0 := fb.InitMem()
+	cond := fb.Param(0)
+	ifc := fb.Param(1)
+	fb.SetBlock(b0, If(cond, bLeft, bRight))
+
+	// Left branch: OpHeapAlloc -> OpIfaceCall; later rewritten via RewriteOp/SetArg/InsertOpBefore.
+	allocRes, memL1 := fb.AddMemOp(bLeft, OpHeapAlloc, mem0, 0, 0, i64, []TypeID{ptrI64})
+	callRes, memL2 := fb.AddMemOp(bLeft, OpIfaceCall, memL1, 0, symSlot, 0, []TypeID{i64}, ifc)
+	callID := fb.rec.args[fb.rec.values[callRes[0]].argOff]
+
+	// Rewrite OpHeapAlloc -> OpAlloc + FlagNoScan; rewrite OpIfaceCall -> OpCall + InsertOpBefore(OpIfaceData).
+	allocID := fb.rec.args[fb.rec.values[allocRes[0]].argOff]
+	fb.RewriteOp(allocID, OpAlloc, 0, false)
+	fb.SetValueFlags(allocID, FlagNoScan)
+	fb.AddValueFlags(allocID, FlagDStack)
+
+	recvPtr := fb.InsertOpBefore(callID, OpIfaceData, ptrI64, 0, 0, 0, ifc)
+	fb.RewriteOp(callID, OpCall, symTarget, false)
+	fb.SetArg(callID, 0, recvPtr)
+	fb.SetBlock(bLeft, Plain(bJoin))
+
+	cZero := fb.AddConstInt(bRight, i64, 0)
+	fb.SetBlock(bRight, Plain(bJoin))
+
+	// Join merges memory and result via Phi; InsertMemOpAfter must rewire both entry and left branch cleanly.
+	joinMem := fb.AddPhi(bJoin, p.MemType(), memL2, mem0)
+	joinVal := fb.AddPhi(bJoin, i64, callRes[0], cZero)
+	fb.SetBlock(bJoin, Ret(joinVal))
+
+	_ = fb.InsertMemOpAfter(mem0, OpCoroAllocFrame, 32, 0, 0)
+	_ = fb.InsertMemOpAfter(memL2, OpCoroSuspend, 1, 0, 0, callRes[0])
+	_ = joinMem
+
+	fn := p.AddFunc(fb)
+	if err := p.VerifyAndFreeze(); err != nil {
+		t.Fatalf("VerifyAndFreeze failed after builder helper rewrites: %v\n%s", err, fn.String())
+	}
+	if fn.BlockAt(0).BlockID() != b0 || fn.BlockAt(3).BlockID() != bJoin {
+		t.Fatal("Func.BlockAt returned unexpected block")
+	}
+	if !fn.Value(allocID).IsNoScan() || !fn.Value(allocID).UsesDStack() {
+		t.Fatal("SetValueFlags/AddValueFlags failed")
+	}
+}

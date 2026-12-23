@@ -73,9 +73,9 @@ func (v Value) LongString() string {
 	var sb strings.Builder
 	fmt.Fprintf(&sb, "%s = %s <%s>", v.rec.id, v.rec.op, v.Type())
 	switch v.rec.op {
-	case OpParam, OpConstInt, OpSelectN:
+	case OpParam, OpConstInt, OpSelectN, OpCoroAllocFrame, OpCoroSuspend:
 		fmt.Fprintf(&sb, " [%d]", v.rec.auxInt)
-	case OpCall, OpGlobalAddr, OpFuncAddr, OpConstString:
+	case OpCall, OpIfaceCall, OpGlobalAddr, OpFuncAddr, OpConstString:
 		if v.fn.pkg.validSymID(v.rec.auxSym) {
 			fmt.Fprintf(&sb, " [%s]", v.SymName())
 		}
