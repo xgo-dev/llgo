@@ -1,6 +1,8 @@
-// Package cgo implements Stage 1.5 Direct C-ABI rewriting, #cgo flag
+// Package cgo implements Stage 1.5 direct C-ABI rewriting, #cgo flag
 // resolution, C preamble/reference analysis, //export header generation,
-// and cmd/cgo -binding frontend support without invoking CGo or LLVM.
+// and cmd/cgo -binding frontend support. Pure-Go builds never link CGo or
+// LLVM into this package; external tools (pkg-config, llvm-config, clang
+// header probing, and cmd/cgo) are invoked on demand via CommandRunner.
 package cgo
 
 import (
@@ -108,12 +110,42 @@ func (ExecCommandRunner) Run(ctx context.Context, dir string, env []string, name
 	cmd := exec.CommandContext(ctx, name, args...)
 	cmd.Dir = dir
 	if len(env) > 0 {
-		cmd.Env = env
+		cmd.Env = mergeEnv(os.Environ(), env)
 	}
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr
 	err := cmd.Run()
 	return stdout.Bytes(), stderr.Bytes(), err
+}
+
+// mergeEnv overlays key=value entries from overrides onto base, preserving
+// inherited environment variables (such as PATH, HOME, TMPDIR) while ensuring
+// override values replace any existing entry for the same key.
+func mergeEnv(base, overrides []string) []string {
+	if len(overrides) == 0 {
+		return slices.Clone(base)
+	}
+	out := make([]string, 0, len(base)+len(overrides))
+	idxByKey := make(map[string]int, len(base)+len(overrides))
+	add := func(entry string) {
+		key, _, hasEq := strings.Cut(entry, "=")
+		if !hasEq || key == "" {
+			return
+		}
+		if idx, exists := idxByKey[key]; exists {
+			out[idx] = entry
+			return
+		}
+		idxByKey[key] = len(out)
+		out = append(out, entry)
+	}
+	for _, e := range base {
+		add(e)
+	}
+	for _, e := range overrides {
+		add(e)
+	}
+	return out
 }
 
 // FlagToolResolver resolves external #cgo pkg-config and llvm-config queries.
@@ -237,35 +269,41 @@ func ResolveFlags(ctx context.Context, files []*parser.ParsedFile, opts FlagOpti
 	var bag diag.Bag
 	isWin := opts.Target != nil && opts.Target.IsWindows()
 	isDarwin := opts.Target != nil && opts.Target.IsDarwin()
-	var rawC, rawCPP, rawCXX, rawF, rawLD, rawPC, rawFW []string
+	var rawC, rawCPP, rawCXX, rawF, rawLD, rawPC []sourcedFlag
+	var rawFW []string
 
-	expandList := func(file, kind string, in []string, dst *[]string) {
+	expandList := func(spans *cgoDirectiveSpans, kind string, in []string, dst *[]sourcedFlag) {
 		for _, tok := range in {
+			span := spans.nextSpan(kind, tok)
 			if expr, ok := unwrapPkgConfigExpansion(tok); ok {
 				args, err := splitShellWords(expr)
 				if err != nil || len(args) == 0 {
 					bag.Add(diag.Diagnostic{
 						Code: "LLGO0152", Severity: diag.SeverityError,
-						Span:    diag.Span{File: file, Line: 1},
+						Span:    span,
 						Message: fmt.Sprintf("invalid ${pkg-config ...} expansion %q in #cgo %s", tok, kind),
 					})
 					continue
 				}
-				expanded, err := resolver.PkgConfig(ctx, args)
+				safeArgs, ok := validateInlinePkgConfigArgs(args, span, &bag)
+				if !ok {
+					continue
+				}
+				expanded, err := resolver.PkgConfig(ctx, safeArgs)
 				if err != nil {
 					bag.Add(diag.Diagnostic{
 						Code: "LLGO0152", Severity: diag.SeverityError,
-						Span:    diag.Span{File: file, Line: 1},
+						Span:    span,
 						Message: fmt.Sprintf("#cgo %s pkg-config failed: %v", kind, err),
 					})
 					continue
 				}
 				for _, e := range expanded {
-					*dst = append(*dst, strings.ReplaceAll(e, "${SRCDIR}", srcDir))
+					*dst = append(*dst, sourcedFlag{tok: strings.ReplaceAll(e, "${SRCDIR}", srcDir), span: span})
 				}
 				continue
 			}
-			*dst = append(*dst, strings.ReplaceAll(tok, "${SRCDIR}", srcDir))
+			*dst = append(*dst, sourcedFlag{tok: strings.ReplaceAll(tok, "${SRCDIR}", srcDir), span: span})
 		}
 	}
 
@@ -274,12 +312,15 @@ func ResolveFlags(ctx context.Context, files []*parser.ParsedFile, opts FlagOpti
 			continue
 		}
 		if cf := pf.Directives.CgoFlags(); cf != nil {
-			expandList(pf.Filename, "CFLAGS", cf.CFLAGS, &rawC)
-			expandList(pf.Filename, "CPPFLAGS", cf.CPPFLAGS, &rawCPP)
-			expandList(pf.Filename, "CXXFLAGS", cf.CXXFLAGS, &rawCXX)
-			expandList(pf.Filename, "FFLAGS", cf.FFLAGS, &rawF)
-			expandList(pf.Filename, "LDFLAGS", cf.LDFLAGS, &rawLD)
-			rawPC = append(rawPC, cf.PkgConfig...)
+			spans := extractCgoDirectiveSpans(opts.Fset, pf.Filename, pf.AST)
+			expandList(spans, "CFLAGS", cf.CFLAGS, &rawC)
+			expandList(spans, "CPPFLAGS", cf.CPPFLAGS, &rawCPP)
+			expandList(spans, "CXXFLAGS", cf.CXXFLAGS, &rawCXX)
+			expandList(spans, "FFLAGS", cf.FFLAGS, &rawF)
+			expandList(spans, "LDFLAGS", cf.LDFLAGS, &rawLD)
+			for _, pc := range cf.PkgConfig {
+				rawPC = append(rawPC, sourcedFlag{tok: pc, span: spans.nextSpan("pkg-config", pc)})
+			}
 			rawFW = append(rawFW, cf.DarwinFramework...)
 
 			noEsc, noCb := extractPreambleFuncAnnotations(pf.AST)
@@ -300,8 +341,9 @@ func ResolveFlags(ctx context.Context, files []*parser.ParsedFile, opts FlagOpti
 		}
 		for _, d := range pf.Directives.All() {
 			if d.Kind == directive.KindGoCgoLDFlag {
+				span := spanFromTokenPos(opts.Fset, pf.Filename, d.Pos)
 				for _, tok := range d.Patterns {
-					rawLD = append(rawLD, strings.ReplaceAll(tok, "${SRCDIR}", srcDir))
+					rawLD = append(rawLD, sourcedFlag{tok: strings.ReplaceAll(tok, "${SRCDIR}", srcDir), span: span})
 				}
 			}
 		}
@@ -313,7 +355,7 @@ func ResolveFlags(ctx context.Context, files []*parser.ParsedFile, opts FlagOpti
 	res.DarwinFrameworks = dedupSingleTokens(rawFW)
 	if isDarwin {
 		for _, fw := range res.DarwinFrameworks {
-			rawLD = append(rawLD, "-framework", fw)
+			rawLD = append(rawLD, sourcedFlag{tok: "-framework"}, sourcedFlag{tok: fw})
 		}
 	}
 
@@ -325,24 +367,99 @@ func ResolveFlags(ctx context.Context, files []*parser.ParsedFile, opts FlagOpti
 	return res, bag.All()
 }
 
-func resolvePkgConfigList(ctx context.Context, resolver FlagToolResolver, raw []string, srcDir string, cflagsOut, ldflagsOut *[]string, bag *diag.Bag) {
+type sourcedFlag struct {
+	tok  string
+	span diag.Span
+}
+
+func appendSourcedFlags(dst *[]sourcedFlag, vals []string, span diag.Span) {
+	for _, v := range vals {
+		*dst = append(*dst, sourcedFlag{tok: v, span: span})
+	}
+}
+
+func validateInlinePkgConfigArgs(args []string, span diag.Span, bag *diag.Bag) ([]string, bool) {
+	var safeFlags, safePkgs []string
+	afterSep := false
+	for _, a := range args {
+		if a == "" {
+			continue
+		}
+		if a == "--" && !afterSep {
+			afterSep = true
+			continue
+		}
+		if !afterSep && strings.HasPrefix(a, "-") {
+			if !isSafeInlinePkgConfigFlag(a) {
+				bag.Add(diag.Diagnostic{
+					Code: "LLGO0150", Severity: diag.SeverityError,
+					Span:    span,
+					Message: fmt.Sprintf("disallowed ${pkg-config ...} flag %q", a),
+				})
+				return nil, false
+			}
+			safeFlags = append(safeFlags, a)
+			continue
+		}
+		if !isSafePkgConfigName(a) {
+			bag.Add(diag.Diagnostic{
+				Code: "LLGO0150", Severity: diag.SeverityError,
+				Span:    span,
+				Message: fmt.Sprintf("invalid ${pkg-config ...} package name %q", a),
+			})
+			return nil, false
+		}
+		safePkgs = append(safePkgs, a)
+	}
+	if len(safePkgs) == 0 {
+		bag.Add(diag.Diagnostic{
+			Code: "LLGO0150", Severity: diag.SeverityError,
+			Span:    span,
+			Message: "empty package list in ${pkg-config ...} expansion",
+		})
+		return nil, false
+	}
+	out := make([]string, 0, len(safeFlags)+len(safePkgs)+1)
+	out = append(out, safeFlags...)
+	out = append(out, "--")
+	out = append(out, safePkgs...)
+	return out, true
+}
+
+func isSafeInlinePkgConfigFlag(flag string) bool {
+	if isSafePkgConfigFlag(flag) {
+		return true
+	}
+	switch flag {
+	case "--cflags", "--libs", "--cflags-only-I", "--cflags-only-other",
+		"--libs-only-L", "--libs-only-l", "--libs-only-other":
+		return true
+	}
+	return false
+}
+
+func resolvePkgConfigList(ctx context.Context, resolver FlagToolResolver, raw []sourcedFlag, srcDir string, cflagsOut, ldflagsOut *[]sourcedFlag, bag *diag.Bag) {
 	var pcFlags, pcPkgs []string
+	var firstSpan diag.Span
 	seen := make(map[string]bool)
-	for _, tok := range raw {
-		tok = strings.TrimSpace(tok)
+	for _, sf := range raw {
+		tok := strings.TrimSpace(sf.tok)
 		if tok == "" {
 			continue
 		}
+		if !firstSpan.IsValid() && sf.span.IsValid() {
+			firstSpan = sf.span
+		}
 		if strings.HasPrefix(tok, "-") {
 			if !isSafePkgConfigFlag(tok) {
-				bag.Add(diag.Diagnostic{Code: "LLGO0150", Severity: diag.SeverityError, Message: fmt.Sprintf("disallowed #cgo pkg-config flag %q", tok)})
+				bag.Add(diag.Diagnostic{Code: "LLGO0150", Severity: diag.SeverityError, Span: sf.span, Message: fmt.Sprintf("disallowed #cgo pkg-config flag %q", tok)})
 				continue
 			}
 			pcFlags = append(pcFlags, tok)
 			continue
 		}
 		if !isSafePkgConfigName(tok) {
-			bag.Add(diag.Diagnostic{Code: "LLGO0150", Severity: diag.SeverityError, Message: fmt.Sprintf("invalid #cgo pkg-config package name %q", tok)})
+			bag.Add(diag.Diagnostic{Code: "LLGO0150", Severity: diag.SeverityError, Span: sf.span, Message: fmt.Sprintf("invalid #cgo pkg-config package name %q", tok)})
 			continue
 		}
 		if !seen[tok] {
@@ -353,22 +470,22 @@ func resolvePkgConfigList(ctx context.Context, resolver FlagToolResolver, raw []
 	if len(pcPkgs) == 0 {
 		return
 	}
-	runMode := func(mode string, dst *[]string) {
+	runMode := func(mode string, dst *[]sourcedFlag) {
 		args := append(append(append([]string{mode}, pcFlags...), "--"), pcPkgs...)
 		out, err := resolver.PkgConfig(ctx, args)
 		if err != nil {
-			bag.Add(diag.Diagnostic{Code: "LLGO0152", Severity: diag.SeverityError, Message: fmt.Sprintf("#cgo pkg-config %s failed: %v", mode, err)})
+			bag.Add(diag.Diagnostic{Code: "LLGO0152", Severity: diag.SeverityError, Span: firstSpan, Message: fmt.Sprintf("#cgo pkg-config %s failed: %v", mode, err)})
 			return
 		}
 		for _, f := range out {
-			*dst = append(*dst, strings.ReplaceAll(f, "${SRCDIR}", srcDir))
+			*dst = append(*dst, sourcedFlag{tok: strings.ReplaceAll(f, "${SRCDIR}", srcDir), span: firstSpan})
 		}
 	}
 	runMode("--cflags", cflagsOut)
 	runMode("--libs", ldflagsOut)
 }
 
-func resolveLLVMConfigReq(ctx context.Context, resolver FlagToolResolver, req directive.LLVMConfigReq, isWin bool, span diag.Span, cflags, cppflags, cxxflags, fflags, ldflags *[]string, bag *diag.Bag) {
+func resolveLLVMConfigReq(ctx context.Context, resolver FlagToolResolver, req directive.LLVMConfigReq, isWin bool, span diag.Span, cflags, cppflags, cxxflags, fflags, ldflags *[]sourcedFlag, bag *diag.Bag) {
 	addErr := func(label string, err error) {
 		bag.Add(diag.Diagnostic{Code: "LLGO0153", Severity: diag.SeverityError, Span: span, Message: fmt.Sprintf("#cgo %s failed: %v", label, err)})
 	}
@@ -376,12 +493,12 @@ func resolveLLVMConfigReq(ctx context.Context, resolver FlagToolResolver, req di
 		if out, err := resolver.LLVMConfig(ctx, []string{"--cppflags"}); err != nil {
 			addErr("llvm-config --cppflags", err)
 		} else {
-			*cppflags = append(*cppflags, out...)
+			appendSourcedFlags(cppflags, out, span)
 		}
 		if out, err := resolver.LLVMConfig(ctx, []string{"--cxxflags"}); err != nil {
 			addErr("llvm-config --cxxflags", err)
 		} else {
-			*cxxflags = append(*cxxflags, out...)
+			appendSourcedFlags(cxxflags, out, span)
 		}
 		ldArgs := []string{"--ldflags"}
 		if req.LinkMode != "" {
@@ -392,7 +509,7 @@ func resolveLLVMConfigReq(ctx context.Context, resolver FlagToolResolver, req di
 		if out, err := resolver.LLVMConfig(ctx, ldArgs); err != nil {
 			addErr("llvm-config "+strings.Join(ldArgs, " "), err)
 		} else {
-			*ldflags = append(*ldflags, normalizeWinLD(out, isWin)...)
+			appendSourcedFlags(ldflags, normalizeWinLD(out, isWin), span)
 		}
 		return
 	}
@@ -403,15 +520,15 @@ func resolveLLVMConfigReq(ctx context.Context, resolver FlagToolResolver, req di
 	}
 	switch req.FlagKind {
 	case "CFLAGS":
-		*cflags = append(*cflags, out...)
+		appendSourcedFlags(cflags, out, span)
 	case "CPPFLAGS":
-		*cppflags = append(*cppflags, out...)
+		appendSourcedFlags(cppflags, out, span)
 	case "CXXFLAGS":
-		*cxxflags = append(*cxxflags, out...)
+		appendSourcedFlags(cxxflags, out, span)
 	case "FFLAGS":
-		*fflags = append(*fflags, out...)
+		appendSourcedFlags(fflags, out, span)
 	case "LDFLAGS":
-		*ldflags = append(*ldflags, normalizeWinLD(out, isWin)...)
+		appendSourcedFlags(ldflags, normalizeWinLD(out, isWin), span)
 	}
 }
 
@@ -471,6 +588,7 @@ func isSafePkgConfigName(name string) bool {
 type flagItem struct {
 	first, second string
 	paired        bool
+	span          diag.Span
 }
 
 var (
@@ -522,21 +640,21 @@ var (
 	safeLDPrefixes = []string{"-l", "-L", "-F", "-O", "-g", "-m", "--target=", "-LIBPATH:", "-libpath:"}
 )
 
-func finalizeFlagList(kind string, raw []string, isLD, allowUnsafe bool, bag *diag.Bag) []string {
+func finalizeFlagList(kind string, raw []sourcedFlag, isLD, allowUnsafe bool, bag *diag.Bag) []string {
 	if len(raw) == 0 {
 		return nil
 	}
 	var items []flagItem
 	for i := 0; i < len(raw); i++ {
-		tok := raw[i]
+		tok := raw[i].tok
 		if tok == "" {
 			continue
 		}
 		if (pairedFlags[tok] || (isLD && tok == "-l")) && i+1 < len(raw) {
-			items = append(items, flagItem{first: tok, second: raw[i+1], paired: true})
+			items = append(items, flagItem{first: tok, second: raw[i+1].tok, paired: true, span: raw[i].span})
 			i++
 		} else {
-			items = append(items, flagItem{first: tok})
+			items = append(items, flagItem{first: tok, span: raw[i].span})
 		}
 	}
 
@@ -545,7 +663,7 @@ func finalizeFlagList(kind string, raw []string, isLD, allowUnsafe bool, bag *di
 	for _, it := range items {
 		if !allowUnsafe {
 			if err := validateFlagItem(it, isLD); err != nil {
-				bag.Add(diag.Diagnostic{Code: "LLGO0150", Severity: diag.SeverityError, Message: fmt.Sprintf("invalid #cgo %s flag: %v", kind, err)})
+				bag.Add(diag.Diagnostic{Code: "LLGO0150", Severity: diag.SeverityError, Span: it.span, Message: fmt.Sprintf("invalid #cgo %s flag: %v", kind, err)})
 				continue
 			}
 		}
@@ -573,16 +691,65 @@ func hasDisallowedShell(s string) bool {
 	return strings.ContainsAny(s, "\x00\r\n;|`") || strings.Contains(s, "$(") || strings.Contains(s, "&&") || strings.Contains(s, "||")
 }
 
+func hasBothQuotes(s string) bool {
+	return strings.ContainsRune(s, '\'') && strings.ContainsRune(s, '"')
+}
+
+func hasWhitespaceOrQuote(s string) bool {
+	return strings.ContainsAny(s, " \t'\"")
+}
+
+func hasPathSmuggling(s string) bool {
+	if strings.ContainsAny(s, "'\"") {
+		return true
+	}
+	for i := 0; i < len(s)-1; i++ {
+		if (s[i] == ' ' || s[i] == '\t') && (s[i+1] == '-' || s[i+1] == '@') {
+			return true
+		}
+	}
+	return false
+}
+
+func isValidDefineArg(arg string) bool {
+	if arg == "" || hasBothQuotes(arg) {
+		return false
+	}
+	name, _, _ := strings.Cut(arg, "=")
+	return name != "" && !hasWhitespaceOrQuote(name)
+}
+
+func isPathPrefixedFlag(f string) bool {
+	for _, p := range []string{"-I", "-L", "-F", "-isystem", "-iquote", "-isysroot", "-LIBPATH:", "-libpath:",
+		"-fmacro-prefix-map=", "-ffile-prefix-map=", "-fdebug-prefix-map="} {
+		if strings.HasPrefix(f, p) && len(f) > len(p) {
+			return true
+		}
+	}
+	return false
+}
+
 func validateFlagItem(it flagItem, isLD bool) error {
-	if hasDisallowedShell(it.first) {
+	if hasDisallowedShell(it.first) || hasBothQuotes(it.first) {
 		return fmt.Errorf("disallowed characters in %q", it.first)
 	}
 	if it.paired {
-		if hasDisallowedShell(it.second) {
+		if hasDisallowedShell(it.second) || hasBothQuotes(it.second) {
 			return fmt.Errorf("disallowed characters in argument %q of %q", it.second, it.first)
 		}
 		if strings.HasPrefix(it.second, "@") {
 			return fmt.Errorf("response file %q is disallowed", it.second)
+		}
+		if it.first == "-D" {
+			if !isValidDefineArg(it.second) {
+				return fmt.Errorf("invalid macro definition %q", it.second)
+			}
+		} else if it.first == "-l" || it.first == "-U" || it.first == "-u" || it.first == "-framework" || it.first == "-weak_framework" || it.first == "-x" || it.first == "-target" {
+			if hasWhitespaceOrQuote(it.second) {
+				return fmt.Errorf("disallowed whitespace or quote in argument %q of %q", it.second, it.first)
+			}
+		} else if hasPathSmuggling(it.second) {
+			return fmt.Errorf("disallowed flag smuggling in path argument %q of %q", it.second, it.first)
 		}
 	}
 	f := it.first
@@ -592,6 +759,26 @@ func validateFlagItem(it flagItem, isLD bool) error {
 	for _, bad := range forbiddenFlagPrefixes {
 		if f == bad || strings.HasPrefix(f, bad) {
 			return fmt.Errorf("unsafe flag %q is disallowed", f)
+		}
+	}
+	if !it.paired {
+		switch {
+		case !isLD && strings.HasPrefix(f, "-D") && len(f) > 2:
+			if !isValidDefineArg(f[2:]) {
+				return fmt.Errorf("invalid macro definition %q", f)
+			}
+		case isPathPrefixedFlag(f):
+			if hasPathSmuggling(f) {
+				return fmt.Errorf("disallowed flag smuggling in path flag %q", f)
+			}
+		case isLD && !strings.HasPrefix(f, "-"):
+			if hasPathSmuggling(f) {
+				return fmt.Errorf("disallowed flag smuggling in library path %q", f)
+			}
+		default:
+			if hasWhitespaceOrQuote(f) {
+				return fmt.Errorf("disallowed whitespace or quote in flag %q", f)
+			}
 		}
 	}
 	if isLD {
@@ -622,6 +809,11 @@ func validateFlagItem(it flagItem, isLD bool) error {
 			}
 		}
 		return fmt.Errorf("disallowed linker flag %q", f)
+	}
+	// Driver passthrough prefixes (-Wl,, -Wp,, -Wa,) must never pass via the
+	// generic -W warning prefix in compiler flags.
+	if strings.HasPrefix(f, "-Wl,") || strings.HasPrefix(f, "-Wp,") || strings.HasPrefix(f, "-Wa,") {
+		return fmt.Errorf("driver passthrough flag %q is disallowed in compiler flags", f)
 	}
 	if it.paired {
 		if safeCompilerPaired[f] {
@@ -808,4 +1000,193 @@ func spanFromTokenPos(fset *token.FileSet, fallbackFile string, pos token.Pos) d
 		return diag.Span{File: fallbackFile, Line: 1}
 	}
 	return diag.Span{}
+}
+
+// cgoDirectiveSpans maps parsed #cgo tokens back to their exact source line/col
+// inside an `import "C"` preamble comment group.
+type cgoDirectiveSpans struct {
+	fallback diag.Span
+	byVerb   map[string]diag.Span
+	byTok    map[string]map[string][]diag.Span
+}
+
+func (s *cgoDirectiveSpans) nextSpan(verb, tok string) diag.Span {
+	if s == nil {
+		return diag.Span{}
+	}
+	if m := s.byTok[verb]; m != nil {
+		if q := m[tok]; len(q) > 0 {
+			sp := q[0]
+			m[tok] = q[1:]
+			return sp
+		}
+	}
+	if sp, ok := s.byVerb[verb]; ok && sp.IsValid() {
+		return sp
+	}
+	return s.fallback
+}
+
+func extractCgoDirectiveSpans(fset *token.FileSet, filename string, file *ast.File) *cgoDirectiveSpans {
+	cg := findImportCPreamble(file)
+	out := &cgoDirectiveSpans{
+		byVerb: make(map[string]diag.Span),
+		byTok:  make(map[string]map[string][]diag.Span),
+	}
+	if cg == nil {
+		if filename != "" {
+			out.fallback = diag.Span{File: filename, Line: 1}
+		}
+		return out
+	}
+	out.fallback = spanFromTokenPos(fset, filename, cg.Pos())
+
+	recordLine := func(pos token.Pos, rawLine string) {
+		trimmed := strings.TrimSpace(rawLine)
+		if !isCgoLine(trimmed) {
+			return
+		}
+		rest := strings.TrimSpace(trimmed[4:])
+		header, argstr, ok := strings.Cut(rest, ":")
+		if !ok {
+			return
+		}
+		hf := strings.Fields(header)
+		if len(hf) == 0 {
+			return
+		}
+		verb := hf[len(hf)-1]
+		sp := spanFromTokenPos(fset, filename, pos)
+		if _, exists := out.byVerb[verb]; !exists {
+			out.byVerb[verb] = sp
+		}
+		toks, err := splitCgoLineArgs(argstr)
+		if err != nil {
+			return
+		}
+		if out.byTok[verb] == nil {
+			out.byTok[verb] = make(map[string][]diag.Span)
+		}
+		for _, t := range toks {
+			out.byTok[verb][t] = append(out.byTok[verb][t], sp)
+		}
+	}
+
+	inBlock := false
+	for _, c := range cg.List {
+		if rest, ok := strings.CutPrefix(c.Text, "//"); ok {
+			if !inBlock {
+				recordLine(c.Pos(), rest)
+			}
+			continue
+		}
+		if strings.HasPrefix(c.Text, "/*") && strings.HasSuffix(c.Text, "*/") {
+			body := c.Text[2 : len(c.Text)-2]
+			offset := 2
+			for {
+				nl := strings.IndexByte(body, '\n')
+				rawLine := body
+				if nl >= 0 {
+					rawLine = body[:nl]
+				}
+				if !inBlock {
+					recordLine(c.Pos()+token.Pos(offset), rawLine)
+				}
+				if nl < 0 {
+					break
+				}
+				offset += nl + 1
+				body = body[nl+1:]
+			}
+		}
+	}
+	return out
+}
+
+// splitCgoLineArgs mirrors directive/cgo.go argument splitting (preserving
+// `${...}` expressions intact) solely for source-span attribution.
+func splitCgoLineArgs(s string) ([]string, error) {
+	var out []string
+	for i := 0; i < len(s); {
+		for i < len(s) && (s[i] == ' ' || s[i] == '\t' || s[i] == '\r') {
+			i++
+		}
+		if i >= len(s) {
+			break
+		}
+		if s[i] == '$' && i+1 < len(s) && s[i+1] == '{' {
+			start := i
+			depth := 1
+			i += 2
+			var q byte
+			for i < len(s) && depth > 0 {
+				ch := s[i]
+				if q != 0 {
+					if ch == '\\' && q == '"' && i+1 < len(s) {
+						i += 2
+						continue
+					}
+					if ch == q {
+						q = 0
+					}
+					i++
+					continue
+				}
+				switch ch {
+				case '"', '\'':
+					q = ch
+				case '{':
+					depth++
+				case '}':
+					depth--
+				}
+				i++
+			}
+			if depth == 0 && (i >= len(s) || s[i] == ' ' || s[i] == '\t' || s[i] == '\r') {
+				expr := strings.TrimSpace(s[start+2 : i-1])
+				out = append(out, "${"+expr+"}")
+				continue
+			}
+			i = start
+		}
+		var b strings.Builder
+		var q byte
+		for i < len(s) {
+			ch := s[i]
+			if q != 0 {
+				if ch == '\\' && q == '"' && i+1 < len(s) {
+					i++
+					b.WriteByte(s[i])
+					i++
+					continue
+				}
+				if ch == q {
+					q = 0
+					i++
+					continue
+				}
+				b.WriteByte(ch)
+				i++
+				continue
+			}
+			if ch == ' ' || ch == '\t' || ch == '\r' {
+				break
+			}
+			if ch == '"' || ch == '\'' {
+				q = ch
+				i++
+				continue
+			}
+			if ch == '\\' && i+1 < len(s) {
+				i++
+				b.WriteByte(s[i])
+				i++
+				continue
+			}
+			b.WriteByte(ch)
+			i++
+		}
+		out = append(out, b.String())
+	}
+	return out, nil
 }

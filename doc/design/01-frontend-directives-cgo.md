@@ -109,7 +109,7 @@ Because `go/build`'s `saveCgo()` cuts on `:` **before** evaluating build tags an
 ### 7.2 Zero-Overhead Direct CGo (`internal/cgo`)
 For packages that actually reference `C.<ident>` or `//export`:
 1. **Classic & Go 1.28 `-binding` Dual Mode**: Invokes matched GOROOT `pkg/tool/<os>_<arch>/cgo` on the preprocessed `#cgo llgo` overlay (no `go` driver binary required), supporting classic `_cgo_gotypes.go + *.cgo2.c` and Go 1.28 `cgo -binding` (`_cgo_gotypes.go + _cgo_trampolines.s`, with graceful fallback).
-2. **Direct C-ABI Wrapper Synthesis**: Emits direct C-ABI entry points (`_llgo_<cgoSym>(p0, p1, ...)`), completely eliminating `_cgo_frame` struct packing and `_cgo_runtime_cgocall`.
+2. **Direct C-ABI Rewriting & Binding Synthesis**: Rewrites `import "C"` references into target-accurate Go primitives (`C.long` LP64/LLP64/ILP32, `C.size_t` -> `uint64`/`uint32`, `C.char` signedness) and emits direct `//llgo:link _Cfunc_<sym> C.<sym>` declarations (plus `_llgo_cgo_static_<sym>` direct C-ABI forwarding entry points for `static` preamble helpers), completely eliminating `_cgo_frame` struct packing and `_cgo_runtime_cgocall`.
 3. **Per-Call-Site Unwind Fence & Allowlist Integration**: Emits per-site 4-byte epoch checks (`site != __llgo_cfence_safe_token`) routing only first-call probes and unsafe libraries to a cold `noinline` fence helper; `obj.IsNoCallback()`, `spec.IsAllowlistedNonBlocking()`, `spec.IsNoCFence()`, and `obj.IsNonBlocking()` calls emit zero fence overhead.
 4. **`_cgoCheckPointer` Closure Elision (`RewriteCgo1Go`)**: Unwraps `cmd/cgo`'s synthetic `func() R { _cgoCheckPointer(...); return _Cfunc_f(...) }()` IIFE closures directly into `_Cfunc_f(...)`, eliminating stack closure construction and cross-package inlining blockers.
 

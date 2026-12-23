@@ -10,6 +10,7 @@ import (
 	"go/token"
 	"path/filepath"
 	"strings"
+	"unicode"
 
 	"github.com/xgo-dev/llgo/target"
 	"github.com/xgo-dev/llgo/toolchain"
@@ -67,7 +68,10 @@ func RunCgoBinding(ctx context.Context, opts BindingRunOptions) (*BindingRunResu
 	}
 
 	tryBinding := opts.Mode == BindingModeBinding || (opts.Mode == BindingModeAuto && opts.GoToolchain.Minor >= 28)
-	env := buildCgoEnv(opts.Target, opts.Flags)
+	env, err := buildCgoEnv(opts.Target, opts.Flags)
+	if err != nil {
+		return nil, err
+	}
 	args := buildCgoArgs(opts, tryBinding)
 	stdout, stderr, err := runner.Run(ctx, opts.SrcDir, env, opts.GoToolchain.CgoTool, args...)
 	if err == nil {
@@ -106,7 +110,7 @@ func buildCgoArgs(opts BindingRunOptions, useBinding bool) []string {
 	return append(args, opts.GoFiles...)
 }
 
-func buildCgoEnv(spec *target.Spec, flags *ResolvedFlags) []string {
+func buildCgoEnv(spec *target.Spec, flags *ResolvedFlags) ([]string, error) {
 	var env []string
 	if spec != nil {
 		if spec.GOOS != "" {
@@ -118,17 +122,66 @@ func buildCgoEnv(spec *target.Spec, flags *ResolvedFlags) []string {
 	}
 	env = append(env, "CGO_ENABLED=1")
 	if flags != nil {
-		if len(flags.CFLAGS) > 0 {
-			env = append(env, "CGO_CFLAGS="+strings.Join(flags.CFLAGS, " "))
-		}
-		if len(flags.CPPFLAGS) > 0 {
-			env = append(env, "CGO_CPPFLAGS="+strings.Join(flags.CPPFLAGS, " "))
-		}
-		if len(flags.LDFLAGS) > 0 {
-			env = append(env, "CGO_LDFLAGS="+strings.Join(flags.LDFLAGS, " "))
+		for _, pair := range []struct {
+			key  string
+			vals []string
+		}{
+			{"CGO_CFLAGS", flags.CFLAGS},
+			{"CGO_CPPFLAGS", flags.CPPFLAGS},
+			{"CGO_LDFLAGS", flags.LDFLAGS},
+		} {
+			if len(pair.vals) == 0 {
+				continue
+			}
+			joined, err := joinQuotedCgoFlags(pair.vals)
+			if err != nil {
+				return nil, fmt.Errorf("cgo: encode %s: %w", pair.key, err)
+			}
+			env = append(env, pair.key+"="+joined)
 		}
 	}
-	return env
+	return env, nil
+}
+
+// joinQuotedCgoFlags encodes a flag slice using cmd/go's quoted.Join grammar so
+// cmd/cgo preserves arguments containing whitespace or quotes without
+// re-splitting them into separate options.
+func joinQuotedCgoFlags(args []string) (string, error) {
+	var buf strings.Builder
+	for i, arg := range args {
+		if i > 0 {
+			buf.WriteByte(' ')
+		}
+		var sawSpace, sawSingle, sawDouble bool
+		for _, r := range arg {
+			if r > unicode.MaxASCII {
+				continue
+			}
+			switch byte(r) {
+			case ' ', '\t', '\n', '\r':
+				sawSpace = true
+			case '\'':
+				sawSingle = true
+			case '"':
+				sawDouble = true
+			}
+		}
+		switch {
+		case !sawSpace && !sawSingle && !sawDouble:
+			buf.WriteString(arg)
+		case !sawSingle:
+			buf.WriteByte('\'')
+			buf.WriteString(arg)
+			buf.WriteByte('\'')
+		case !sawDouble:
+			buf.WriteByte('"')
+			buf.WriteString(arg)
+			buf.WriteByte('"')
+		default:
+			return "", fmt.Errorf("flag %q contains both single and double quotes and cannot be quoted", arg)
+		}
+	}
+	return buf.String(), nil
 }
 
 func isUnknownBindingFlag(stderr []byte, err error) bool {
@@ -199,7 +252,7 @@ func isLLGoOnlyCgoLine(trimmed string) bool {
 
 // RewriteCgo1Go unwraps `cmd/cgo`'s synthetic `_cgoCheckPointer` IIFE closures
 // directly into `_Cfunc_*` calls, eliminating stack closure allocation and
-// cross-package inlining blockers per Proposal 01 §7.2.
+// cross-package inlining blockers per Proposal 01 Section 7.2.
 func RewriteCgo1Go(fset *token.FileSet, filename string, src []byte) ([]byte, int, error) {
 	if fset == nil {
 		fset = token.NewFileSet()
@@ -238,6 +291,7 @@ func tryElideCgoCheckClosure(call *ast.CallExpr) (*ast.CallExpr, bool) {
 	}
 
 	bindings := make(map[string]ast.Expr)
+	var bindOrder []string
 	sawCheck := false
 	lastIdx := len(fl.Body.List) - 1
 	for i := 0; i < lastIdx; i++ {
@@ -250,7 +304,11 @@ func tryElideCgoCheckClosure(call *ast.CallExpr) (*ast.CallExpr, bool) {
 			if !ok || !strings.HasPrefix(id.Name, "_cgo") {
 				return nil, false
 			}
+			if _, dup := bindings[id.Name]; dup {
+				return nil, false
+			}
 			bindings[id.Name] = s.Rhs[0]
+			bindOrder = append(bindOrder, id.Name)
 		case *ast.ExprStmt:
 			c, ok := s.X.(*ast.CallExpr)
 			if !ok {
@@ -287,27 +345,55 @@ func tryElideCgoCheckClosure(call *ast.CallExpr) (*ast.CallExpr, bool) {
 		return nil, false
 	}
 
-	useCount := make(map[string]int, len(bindings))
-	for _, arg := range targetCall.Args {
-		ast.Inspect(arg, func(n ast.Node) bool {
+	// Count exact expanded occurrences of every bound _cgoN temp in targetCall,
+	// propagating through chained bindings (_cgo0 := f(); _cgo1 := g(_cgo0)).
+	// Require totalUses[name] == 1 for every binding so we neither duplicate
+	// side effects (useCount > 1) nor drop unused initializers (useCount == 0).
+	totalUses := make(map[string]int, len(bindOrder))
+	countRefs := func(e ast.Expr) map[string]int {
+		counts := make(map[string]int)
+		ast.Inspect(e, func(n ast.Node) bool {
 			if id, ok := n.(*ast.Ident); ok {
 				if _, bound := bindings[id.Name]; bound {
-					useCount[id.Name]++
+					counts[id.Name]++
 				}
 			}
 			return true
 		})
+		return counts
 	}
-	for _, cnt := range useCount {
-		if cnt > 1 {
+	for _, arg := range targetCall.Args {
+		for name, cnt := range countRefs(arg) {
+			totalUses[name] += cnt
+		}
+	}
+	for i := len(bindOrder) - 1; i >= 0; i-- {
+		name := bindOrder[i]
+		mult := totalUses[name]
+		if mult == 0 {
+			continue
+		}
+		for refName, cnt := range countRefs(bindings[name]) {
+			totalUses[refName] += mult * cnt
+		}
+	}
+	for _, name := range bindOrder {
+		if totalUses[name] != 1 {
 			return nil, false
 		}
+	}
+
+	// Resolve chained temps in forward declaration order so every resolved RHS
+	// is free of earlier _cgoN references.
+	resolved := make(map[string]ast.Expr, len(bindOrder))
+	for _, name := range bindOrder {
+		resolved[name] = substituteCgoTemps(bindings[name], resolved)
 	}
 
 	pos := call.Pos()
 	newArgs := make([]ast.Expr, len(targetCall.Args))
 	for i, arg := range targetCall.Args {
-		newArgs[i] = rebaseExprPos(substituteCgoTemps(arg, bindings), pos)
+		newArgs[i] = rebaseExprPos(substituteCgoTemps(arg, resolved), pos)
 	}
 	var ellipsis token.Pos
 	if targetCall.Ellipsis.IsValid() {
@@ -376,8 +462,27 @@ func substituteCgoTemps(e ast.Expr, bindings map[string]ast.Expr) ast.Expr {
 	case *ast.IndexExpr:
 		x.X = substituteCgoTemps(x.X, bindings)
 		x.Index = substituteCgoTemps(x.Index, bindings)
+	case *ast.IndexListExpr:
+		x.X = substituteCgoTemps(x.X, bindings)
+		for i, idx := range x.Indices {
+			x.Indices[i] = substituteCgoTemps(idx, bindings)
+		}
+	case *ast.SliceExpr:
+		x.X = substituteCgoTemps(x.X, bindings)
+		x.Low = substituteCgoTemps(x.Low, bindings)
+		x.High = substituteCgoTemps(x.High, bindings)
+		x.Max = substituteCgoTemps(x.Max, bindings)
 	case *ast.SelectorExpr:
 		x.X = substituteCgoTemps(x.X, bindings)
+	case *ast.TypeAssertExpr:
+		x.X = substituteCgoTemps(x.X, bindings)
+	case *ast.CompositeLit:
+		for i, elt := range x.Elts {
+			x.Elts[i] = substituteCgoTemps(elt, bindings)
+		}
+	case *ast.KeyValueExpr:
+		x.Key = substituteCgoTemps(x.Key, bindings)
+		x.Value = substituteCgoTemps(x.Value, bindings)
 	}
 	return e
 }

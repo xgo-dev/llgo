@@ -134,6 +134,11 @@ func PrimitiveGoType(cName string, spec *target.Spec) (string, bool) {
 			return "int32", true
 		}
 		return "int64", true
+	case "off_t", "time_t":
+		if dm == DataModelLP64 || dm == DataModelLLP64 {
+			return "int64", true
+		}
+		return "int32", true
 	case "wchar_t":
 		if spec != nil && spec.IsWindows() {
 			return "uint16", true
@@ -145,15 +150,16 @@ func PrimitiveGoType(cName string, spec *target.Spec) (string, bool) {
 
 // CType represents a parsed C type specifier from a preamble or header probe.
 type CType struct {
-	Base       string
-	Pointer    int
-	ArrayLen   int64
-	IsConst    bool
-	IsUnsigned bool
-	IsStruct   bool
-	IsUnion    bool
-	IsEnum     bool
-	Tag        string
+	Base                string
+	Pointer             int
+	ArrayDims           []int64 // Outer-to-inner array dimensions (e.g. int a[2][3] -> [2, 3])
+	UnresolvedArrayExpr string  // Non-empty when an array dimension could not be resolved
+	IsConst             bool
+	IsUnsigned          bool
+	IsStruct            bool
+	IsUnion             bool
+	IsEnum              bool
+	Tag                 string
 }
 
 var cBaseToCgoMap = map[string]string{
@@ -167,12 +173,12 @@ var cBaseToCgoMap = map[string]string{
 	"signed long long": "longlong", "signed long long int": "longlong",
 	"unsigned long long": "ulonglong", "unsigned long long int": "ulonglong",
 	"long double": "double", "float _Complex": "complexfloat", "double _Complex": "complexdouble",
-	"off_t": "long", "time_t": "long", "pid_t": "int", "uid_t": "int", "gid_t": "int", "mode_t": "int",
+	"pid_t": "int", "uid_t": "int", "gid_t": "int", "mode_t": "int",
 }
 
-// GoType converts a parsed CType into a target-accurate Go type expression.
-func (ct CType) GoType(spec *target.Spec, typedefs map[string]CType) string {
+func resolveTypedefChain(ct CType, typedefs map[string]CType) CType {
 	cur := ct
+	cur.ArrayDims = slices.Clone(ct.ArrayDims)
 	for depth := 0; depth < 8 && !cur.IsStruct && !cur.IsUnion && !cur.IsEnum; depth++ {
 		td, ok := typedefs[cur.Base]
 		if !ok {
@@ -180,16 +186,39 @@ func (ct CType) GoType(spec *target.Spec, typedefs map[string]CType) string {
 		}
 		cur.Base, cur.Pointer = td.Base, cur.Pointer+td.Pointer
 		cur.IsStruct, cur.IsUnion, cur.IsEnum, cur.Tag = td.IsStruct, td.IsUnion, td.IsEnum, td.Tag
-		if cur.ArrayLen == 0 {
-			cur.ArrayLen = td.ArrayLen
+		if len(td.ArrayDims) > 0 {
+			cur.ArrayDims = append(cur.ArrayDims, td.ArrayDims...)
+		}
+		if cur.UnresolvedArrayExpr == "" && td.UnresolvedArrayExpr != "" {
+			cur.UnresolvedArrayExpr = td.UnresolvedArrayExpr
 		}
 	}
+	return cur
+}
+
+func formatArrayDimsPrefix(dims []int64) string {
+	if len(dims) == 0 {
+		return ""
+	}
+	var b strings.Builder
+	for _, d := range dims {
+		fmt.Fprintf(&b, "[%d]", d)
+	}
+	return b.String()
+}
+
+// UsesUnsafe reports whether the Go representation of ct requires package unsafe.
+func (ct CType) UsesUnsafe(typedefs map[string]CType) bool {
+	cur := resolveTypedefChain(ct, typedefs)
+	return cur.Base == "void" && cur.Pointer >= 1
+}
+
+// GoType converts a parsed CType into a target-accurate Go type expression.
+func (ct CType) GoType(spec *target.Spec, typedefs map[string]CType) string {
+	cur := resolveTypedefChain(ct, typedefs)
+	dimPrefix := formatArrayDimsPrefix(cur.ArrayDims)
 	if cur.Base == "void" && cur.Pointer >= 1 {
-		res := strings.Repeat("*", cur.Pointer-1) + "unsafe.Pointer"
-		if cur.ArrayLen > 0 {
-			return fmt.Sprintf("[%d]%s", cur.ArrayLen, res)
-		}
-		return res
+		return dimPrefix + strings.Repeat("*", cur.Pointer-1) + "unsafe.Pointer"
 	}
 	var baseGo string
 	switch {
@@ -215,11 +244,7 @@ func (ct CType) GoType(spec *target.Spec, typedefs map[string]CType) string {
 			baseGo = "int32"
 		}
 	}
-	res := strings.Repeat("*", cur.Pointer) + baseGo
-	if cur.ArrayLen > 0 {
-		return fmt.Sprintf("[%d]%s", cur.ArrayLen, res)
-	}
-	return res
+	return dimPrefix + strings.Repeat("*", cur.Pointer) + baseGo
 }
 
 // CString formats a CType back into C syntax for header/wrapper generation.
@@ -301,6 +326,7 @@ type PreambleDecls struct {
 	Unions            map[string]*CStructDecl
 	Enums             map[string]*CEnumDecl
 	Consts            map[string]*CConstDecl
+	Errors            []string
 	HasNonTrivialCode bool
 }
 
@@ -369,6 +395,7 @@ func (p *PreambleDecls) merge(other *PreambleDecls) {
 		cp := *v
 		p.Consts[k] = &cp
 	}
+	p.Errors = append(p.Errors, other.Errors...)
 	p.HasNonTrivialCode = p.HasNonTrivialCode || other.HasNonTrivialCode
 }
 
@@ -548,12 +575,22 @@ func Analyze(ctx context.Context, files []*parser.ParsedFile, opts AnalyzeOption
 	var bag diag.Bag
 	ordered := sortedParsedFiles(files)
 
+	var preambleSpan diag.Span
 	for _, pf := range ordered {
 		if pf == nil || pf.AST == nil {
 			continue
 		}
 		if raw := ExtractPreambleText(pf.AST); raw != "" {
-			pa.Preamble.merge(ParseCPreamble(raw))
+			sp := spanFromTokenPos(opts.Fset, pf.Filename, findImportCPreamble(pf.AST).Pos())
+			if !preambleSpan.IsValid() {
+				preambleSpan = sp
+			}
+			parsed := ParseCPreamble(raw)
+			for _, perr := range parsed.Errors {
+				bag.Add(diag.Diagnostic{Code: "LLGO0156", Severity: diag.SeverityError, Span: sp, Message: perr})
+			}
+			parsed.Errors = nil
+			pa.Preamble.merge(parsed)
 		}
 		if pf.HasCgo() {
 			pa.Refs = append(pa.Refs, collectCRefs(pf.Filename, pf.AST)...)
@@ -578,29 +615,24 @@ func Analyze(ctx context.Context, files []*parser.ParsedFile, opts AnalyzeOption
 			req.CFLAGS, req.CPPFLAGS = slices.Clone(opts.Flags.CFLAGS), slices.Clone(opts.Flags.CPPFLAGS)
 		}
 		if res, err := opts.HeaderProbe.Probe(ctx, req); err != nil {
-			bag.Add(diag.Diagnostic{Code: "LLGO0154", Severity: diag.SeverityError, Message: fmt.Sprintf("header probe failed: %v", err)})
+			bag.Add(diag.Diagnostic{Code: "LLGO0154", Severity: diag.SeverityError, Span: preambleSpan, Message: fmt.Sprintf("header probe failed: %v", err)})
 		} else if res != nil {
 			if res.PreprocessedSource != "" {
-				probed := ParseCPreamble(res.PreprocessedSource)
-				probed.RawPreamble = ""
-				probed.HasNonTrivialCode = false
-				probed.Includes = nil
+				probed := parseProbedPreprocessed(res.PreprocessedSource, syms)
 				pa.Preamble.merge(probed)
 			}
 			if res.Decls != nil {
-				probed := newPreambleDecls()
-				probed.merge(res.Decls)
-				probed.RawPreamble = ""
-				probed.HasNonTrivialCode = false
-				probed.Includes = nil
+				probed := filterProbedDecls(res.Decls, syms)
 				pa.Preamble.merge(probed)
 			}
 		}
 	}
 
 	reportedUnknown := make(map[string]bool)
+	emittedTypes := make(map[string]bool)
+	reportedArrayErr := make(map[string]bool)
 	for i := range pa.Refs {
-		classifyCRef(&pa.Refs[i], pa, opts.Target, opts.Fset, reportedUnknown, &bag)
+		classifyCRef(&pa.Refs[i], pa, opts.Target, opts.Fset, reportedUnknown, emittedTypes, reportedArrayErr, &bag)
 	}
 
 	seenExports := make(map[string]diag.Span)
@@ -650,8 +682,9 @@ func hasUnresolvedSymbol(refs []CRef, p *PreambleDecls, spec *target.Spec) bool 
 	return false
 }
 
-func classifyCRef(ref *CRef, pa *PackageAnalysis, spec *target.Spec, fset *token.FileSet, reported map[string]bool, bag *diag.Bag) {
+func classifyCRef(ref *CRef, pa *PackageAnalysis, spec *target.Spec, fset *token.FileSet, reported, emitted, reportedArr map[string]bool, bag *diag.Bag) {
 	name := ref.Name
+	span := spanFromTokenPos(fset, ref.File, ref.Pos)
 	switch {
 	case isCgoHelper(name):
 		ref.Kind = CRefHelper
@@ -663,26 +696,26 @@ func classifyCRef(ref *CRef, pa *PackageAnalysis, spec *target.Spec, fset *token
 		pa.Sizeofs[name] = targetType
 		switch {
 		case strings.HasPrefix(targetType, "struct_"):
-			ensureCTypeEmitted(CType{IsStruct: true, Tag: strings.TrimPrefix(targetType, "struct_")}, pa, make(map[string]bool))
+			ensureCTypeEmitted(CType{IsStruct: true, Tag: strings.TrimPrefix(targetType, "struct_")}, pa, emitted, reportedArr, span, bag)
 		case strings.HasPrefix(targetType, "union_"):
-			ensureCTypeEmitted(CType{IsUnion: true, Tag: strings.TrimPrefix(targetType, "union_")}, pa, make(map[string]bool))
+			ensureCTypeEmitted(CType{IsUnion: true, Tag: strings.TrimPrefix(targetType, "union_")}, pa, emitted, reportedArr, span, bag)
 		case strings.HasPrefix(targetType, "enum_"):
-			ensureCTypeEmitted(CType{IsEnum: true, Tag: strings.TrimPrefix(targetType, "enum_")}, pa, make(map[string]bool))
+			ensureCTypeEmitted(CType{IsEnum: true, Tag: strings.TrimPrefix(targetType, "enum_")}, pa, emitted, reportedArr, span, bag)
 		default:
 			if _, ok := pa.Preamble.Typedefs[targetType]; ok {
-				ensureCTypeEmitted(CType{Base: targetType}, pa, make(map[string]bool))
+				ensureCTypeEmitted(CType{Base: targetType}, pa, emitted, reportedArr, span, bag)
 			}
 		}
 		return
 	case strings.HasPrefix(name, "struct_"):
 		ref.Kind = CRefStructType
 		tag := strings.TrimPrefix(name, "struct_")
-		ensureCTypeEmitted(CType{IsStruct: true, Tag: tag}, pa, make(map[string]bool))
+		ensureCTypeEmitted(CType{IsStruct: true, Tag: tag}, pa, emitted, reportedArr, span, bag)
 		return
 	case strings.HasPrefix(name, "union_"):
 		ref.Kind = CRefUnionType
 		tag := strings.TrimPrefix(name, "union_")
-		ensureCTypeEmitted(CType{IsUnion: true, Tag: tag}, pa, make(map[string]bool))
+		ensureCTypeEmitted(CType{IsUnion: true, Tag: tag}, pa, emitted, reportedArr, span, bag)
 		return
 	case strings.HasPrefix(name, "enum_"):
 		ref.Kind = CRefEnumType
@@ -696,7 +729,7 @@ func classifyCRef(ref *CRef, pa *PackageAnalysis, spec *target.Spec, fset *token
 	}
 	if _, ok := pa.Preamble.Typedefs[name]; ok {
 		ref.Kind = CRefTypedef
-		ensureCTypeEmitted(CType{Base: name}, pa, make(map[string]bool))
+		ensureCTypeEmitted(CType{Base: name}, pa, emitted, reportedArr, span, bag)
 		return
 	}
 	if c, ok := pa.Preamble.Consts[name]; ok {
@@ -705,17 +738,17 @@ func classifyCRef(ref *CRef, pa *PackageAnalysis, spec *target.Spec, fset *token
 		return
 	}
 	if fn, ok := pa.Preamble.Funcs[name]; ok {
-		registerFuncRef(ref, fn, pa)
+		registerFuncRef(ref, fn, pa, emitted, reportedArr, span, bag)
 		return
 	}
 	if v, ok := pa.Preamble.Vars[name]; ok {
 		ref.Kind = CRefVar
 		pa.Vars[name] = v
-		ensureCTypeEmitted(v.Type, pa, make(map[string]bool))
+		ensureCTypeEmitted(v.Type, pa, emitted, reportedArr, span, bag)
 		return
 	}
 	if fn, ok := builtinStdlibFunc(name); ok {
-		registerFuncRef(ref, fn, pa)
+		registerFuncRef(ref, fn, pa, emitted, reportedArr, span, bag)
 		return
 	}
 
@@ -725,21 +758,20 @@ func classifyCRef(ref *CRef, pa *PackageAnalysis, spec *target.Spec, fset *token
 		bag.Add(diag.Diagnostic{
 			Code:     "LLGO0155",
 			Severity: diag.SeverityError,
-			Span:     spanFromTokenPos(fset, ref.File, ref.Pos),
-			Message:  fmt.Sprintf("unresolved C symbol C.%s: declare it in the import \"C\" preamble or configure a HeaderProbe", name),
+			Span:     span,
+			Message:  fmt.Sprintf("unresolved C symbol C.%s: add the required #include or declaration to the import \"C\" preamble", name),
 		})
 	}
 }
 
-func registerFuncRef(ref *CRef, fn *CFuncDecl, pa *PackageAnalysis) {
+func registerFuncRef(ref *CRef, fn *CFuncDecl, pa *PackageAnalysis, emitted, reportedArr map[string]bool, span diag.Span, bag *diag.Bag) {
 	ref.Kind = CRefFunc
 	pa.Funcs[ref.Name] = fn
-	visited := make(map[string]bool)
 	if !fn.IsVoid {
-		ensureCTypeEmitted(fn.Return, pa, visited)
+		ensureCTypeEmitted(fn.Return, pa, emitted, reportedArr, span, bag)
 	}
 	for _, p := range fn.Params {
-		ensureCTypeEmitted(p.Type, pa, visited)
+		ensureCTypeEmitted(p.Type, pa, emitted, reportedArr, span, bag)
 	}
 	if fn.IsVoid && ref.InSingleAssign {
 		ref.UsesErrno = true
@@ -749,14 +781,26 @@ func registerFuncRef(ref *CRef, fn *CFuncDecl, pa *PackageAnalysis) {
 	}
 }
 
-func ensureCTypeEmitted(ct CType, pa *PackageAnalysis, visited map[string]bool) {
+func ensureCTypeEmitted(ct CType, pa *PackageAnalysis, emitted, reportedArr map[string]bool, span diag.Span, bag *diag.Bag) {
+	if ct.UnresolvedArrayExpr != "" && bag != nil {
+		key := ct.Base + ":" + ct.UnresolvedArrayExpr
+		if !reportedArr[key] {
+			reportedArr[key] = true
+			bag.Add(diag.Diagnostic{
+				Code:     "LLGO0156",
+				Severity: diag.SeverityError,
+				Span:     span,
+				Message:  fmt.Sprintf("unresolved C array length [%s]", ct.UnresolvedArrayExpr),
+			})
+		}
+	}
 	switch {
 	case ct.IsStruct && ct.Tag != "":
 		key := "struct_" + ct.Tag
-		if visited[key] {
+		if emitted[key] {
 			return
 		}
-		visited[key] = true
+		emitted[key] = true
 		pa.Types[key] = CRefStructType
 		sd, ok := pa.Preamble.Structs[ct.Tag]
 		if !ok {
@@ -764,27 +808,36 @@ func ensureCTypeEmitted(ct CType, pa *PackageAnalysis, visited map[string]bool) 
 			return
 		}
 		for _, f := range sd.Fields {
-			ensureCTypeEmitted(f.Type, pa, visited)
+			ensureCTypeEmitted(f.Type, pa, emitted, reportedArr, span, bag)
 		}
 	case ct.IsUnion && ct.Tag != "":
 		key := "union_" + ct.Tag
-		if visited[key] {
+		if emitted[key] {
 			return
 		}
-		visited[key] = true
+		emitted[key] = true
 		pa.Types[key] = CRefUnionType
-		if _, ok := pa.Preamble.Unions[ct.Tag]; !ok {
+		ud, ok := pa.Preamble.Unions[ct.Tag]
+		if !ok {
 			pa.Preamble.Unions[ct.Tag] = &CStructDecl{Name: ct.Tag, IsUnion: true}
+			return
+		}
+		for _, f := range ud.Fields {
+			ensureCTypeEmitted(f.Type, pa, emitted, reportedArr, span, bag)
 		}
 	case ct.IsEnum && ct.Tag != "":
 		key := "enum_" + ct.Tag
+		if emitted[key] {
+			return
+		}
+		emitted[key] = true
 		pa.Types[key] = CRefEnumType
 	default:
-		if ct.Base != "" && !visited["td:"+ct.Base] {
+		if ct.Base != "" && !emitted["td:"+ct.Base] {
 			if td, ok := pa.Preamble.Typedefs[ct.Base]; ok {
-				visited["td:"+ct.Base] = true
+				emitted["td:"+ct.Base] = true
 				pa.Types[ct.Base] = CRefTypedef
-				ensureCTypeEmitted(td, pa, visited)
+				ensureCTypeEmitted(td, pa, emitted, reportedArr, span, bag)
 			}
 		}
 	}
@@ -898,6 +951,249 @@ func stripCCommentsAndJoinLines(src string) string {
 	return b.String()
 }
 
+// parseProbedPreprocessed parses preprocessed header output returned by a
+// HeaderProbe without polluting RawPreamble, HasNonTrivialCode, or Includes.
+// Function bodies (such as static inline definitions in system headers) are
+// skipped during lexing, and declarations are filtered to wanted symbols plus
+// their transitive types.
+func parseProbedPreprocessed(src string, wanted []string) *PreambleDecls {
+	all := newPreambleDecls()
+	cleaned := stripCCommentsAndJoinLines(src)
+	var declLines []string
+	for _, line := range strings.Split(cleaned, "\n") {
+		if trimmed := strings.TrimSpace(line); strings.HasPrefix(trimmed, "#") {
+			parsePreprocessorLine(trimmed, all)
+		} else {
+			declLines = append(declLines, line)
+		}
+	}
+	p := &cDeclParser{toks: lexProbedTokens(strings.Join(declLines, "\n")), out: all}
+	p.parseAll()
+	return filterProbedDecls(all, wanted)
+}
+
+func filterProbedDecls(all *PreambleDecls, wanted []string) *PreambleDecls {
+	out := newPreambleDecls()
+	if all == nil {
+		return out
+	}
+	want := make(map[string]bool, len(wanted)*2)
+	for _, s := range wanted {
+		want[s] = true
+		for _, pfx := range []string{"sizeof_", "struct_", "union_", "enum_"} {
+			if rest, ok := strings.CutPrefix(s, pfx); ok {
+				want[rest] = true
+				for _, pfx2 := range []string{"struct_", "union_", "enum_"} {
+					if rest2, ok2 := strings.CutPrefix(rest, pfx2); ok2 {
+						want[rest2] = true
+					}
+				}
+			}
+		}
+	}
+
+	// Keep transitive type dependencies of any retained symbol.
+	seenType := make(map[string]bool)
+	var keepType func(ct CType)
+	keepType = func(ct CType) {
+		switch {
+		case ct.IsStruct && ct.Tag != "":
+			key := "struct:" + ct.Tag
+			if seenType[key] {
+				return
+			}
+			seenType[key] = true
+			if sd, ok := all.Structs[ct.Tag]; ok {
+				cp := *sd
+				cp.Fields = slices.Clone(sd.Fields)
+				out.Structs[ct.Tag] = &cp
+				for _, f := range sd.Fields {
+					keepType(f.Type)
+				}
+			}
+		case ct.IsUnion && ct.Tag != "":
+			key := "union:" + ct.Tag
+			if seenType[key] {
+				return
+			}
+			seenType[key] = true
+			if ud, ok := all.Unions[ct.Tag]; ok {
+				cp := *ud
+				cp.Fields = slices.Clone(ud.Fields)
+				out.Unions[ct.Tag] = &cp
+				for _, f := range ud.Fields {
+					keepType(f.Type)
+				}
+			}
+		case ct.IsEnum && ct.Tag != "":
+			if ed, ok := all.Enums[ct.Tag]; ok {
+				cp := *ed
+				cp.Order = slices.Clone(ed.Order)
+				cp.Values = make(map[string]int64, len(ed.Values))
+				for ek, ev := range ed.Values {
+					cp.Values[ek] = ev
+				}
+				out.Enums[ct.Tag] = &cp
+			}
+		default:
+			if ct.Base != "" && !seenType["td:"+ct.Base] {
+				if td, ok := all.Typedefs[ct.Base]; ok {
+					seenType["td:"+ct.Base] = true
+					out.Typedefs[ct.Base] = td
+					keepType(td)
+				}
+			}
+		}
+	}
+
+	for name, fn := range all.Funcs {
+		if len(want) > 0 && !want[name] {
+			continue
+		}
+		cp := *fn
+		cp.Params = slices.Clone(fn.Params)
+		// Probed declarations come from external headers and never synthesize
+		// companion static wrappers in _llgo_cgo_preamble.c.
+		cp.HasBody = false
+		cp.IsStatic = false
+		out.Funcs[name] = &cp
+		if !cp.IsVoid {
+			keepType(cp.Return)
+		}
+		for _, param := range cp.Params {
+			keepType(param.Type)
+		}
+	}
+	for name, v := range all.Vars {
+		if len(want) > 0 && !want[name] {
+			continue
+		}
+		cp := *v
+		out.Vars[name] = &cp
+		keepType(cp.Type)
+	}
+	for name, c := range all.Consts {
+		if len(want) > 0 && !want[name] {
+			continue
+		}
+		cp := *c
+		out.Consts[name] = &cp
+	}
+	for name := range all.Typedefs {
+		if len(want) == 0 || want[name] {
+			keepType(CType{Base: name})
+		}
+	}
+	for name := range all.Structs {
+		if len(want) == 0 || want[name] {
+			keepType(CType{IsStruct: true, Tag: name})
+		}
+	}
+	for name := range all.Unions {
+		if len(want) == 0 || want[name] {
+			keepType(CType{IsUnion: true, Tag: name})
+		}
+	}
+	for name := range all.Enums {
+		if len(want) == 0 || want[name] {
+			keepType(CType{IsEnum: true, Tag: name})
+		}
+	}
+	return out
+}
+
+// lexProbedTokens tokenizes preprocessed header declarations while skipping
+// function-body `{ ... }` blocks directly over raw bytes so huge static inline
+// system headers do not allocate tokens for body statements.
+func lexProbedTokens(src string) []string {
+	var toks []string
+	lastTok := ""
+	expectTagBody := false
+	for i := 0; i < len(src); {
+		ch := src[i]
+		if strings.IndexByte(" \t\r\n", ch) >= 0 {
+			i++
+			continue
+		}
+		if ch == '{' && lastTok == ")" && !expectTagBody {
+			// Skip function body without tokenizing its statements.
+			depth := 1
+			var quote byte
+			for i++; i < len(src) && depth > 0; i++ {
+				c := src[i]
+				if quote != 0 {
+					if c == '\\' && i+1 < len(src) {
+						i++
+						continue
+					}
+					if c == quote {
+						quote = 0
+					}
+					continue
+				}
+				switch c {
+				case '"', '\'':
+					quote = c
+				case '{':
+					depth++
+				case '}':
+					depth--
+				}
+			}
+			toks = append(toks, "{", "}")
+			lastTok = "}"
+			continue
+		}
+		if ch == '"' || ch == '\'' {
+			start := i
+			for i++; i < len(src); i++ {
+				if src[i] == '\\' && i+1 < len(src) {
+					i++
+					continue
+				}
+				if src[i] == ch {
+					i++
+					break
+				}
+			}
+			t := src[start:i]
+			toks = append(toks, t)
+			lastTok = t
+			continue
+		}
+		if ch == '.' && i+2 < len(src) && src[i+1] == '.' && src[i+2] == '.' {
+			toks = append(toks, "...")
+			lastTok = "..."
+			i += 3
+			continue
+		}
+		if isCIdentStart(ch) || (ch >= '0' && ch <= '9') {
+			start := i
+			for i++; i < len(src) && (isCIdentPart(src[i]) || (ch >= '0' && ch <= '9' && src[i] == '.')); i++ {
+			}
+			t := src[start:i]
+			if t == "struct" || t == "union" || t == "enum" {
+				expectTagBody = true
+			}
+			toks = append(toks, t)
+			lastTok = t
+			continue
+		}
+		t := string(ch)
+		if t == "{" || t == ";" || t == "(" {
+			if t != "(" || lastTok != "__attribute__" && lastTok != "__attribute" && lastTok != "__declspec" {
+				if t == "{" || t == ";" {
+					expectTagBody = false
+				}
+			}
+		}
+		toks = append(toks, t)
+		lastTok = t
+		i++
+	}
+	return toks
+}
+
 func parsePreprocessorLine(line string, out *PreambleDecls) {
 	rest := strings.TrimSpace(line[1:])
 	if inc, ok := strings.CutPrefix(rest, "include"); ok {
@@ -915,11 +1211,222 @@ func parsePreprocessorLine(line string, out *PreambleDecls) {
 		if i == 0 || (i < len(body) && body[i] == '(') {
 			return
 		}
-		if goExpr, ok := parseSimpleCConstExpr(strings.TrimSpace(body[i:])); ok {
-			name := body[:i]
+		name := body[:i]
+		val := strings.TrimSpace(body[i:])
+		if val == "" {
+			return
+		}
+		if goExpr, ok := parseSimpleCConstExpr(val); ok {
 			out.Consts[name] = &CConstDecl{Name: name, GoExpr: goExpr}
+			return
+		}
+		if n, ok := evalCConstInt(lexCTokens(val), out.Consts); ok {
+			out.Consts[name] = &CConstDecl{Name: name, GoExpr: strconv.FormatInt(n, 10)}
 		}
 	}
+}
+
+// evalCConstInt evaluates a C integer constant expression (supporting integer
+// literals, #define/enum constants, parentheses, unary + - ~, and binary
+// * / % + - << >> & ^ | operators).
+func evalCConstInt(toks []string, consts map[string]*CConstDecl) (int64, bool) {
+	return evalCConstIntDepth(toks, consts, 0)
+}
+
+func evalCConstIntDepth(toks []string, consts map[string]*CConstDecl, depth int) (int64, bool) {
+	if len(toks) == 0 || depth > 8 {
+		return 0, false
+	}
+	ep := &cConstEval{toks: toks, consts: consts, depth: depth}
+	v, ok := ep.parseBitOr()
+	if !ok || ep.pos != len(ep.toks) {
+		return 0, false
+	}
+	return v, true
+}
+
+type cConstEval struct {
+	toks   []string
+	pos    int
+	consts map[string]*CConstDecl
+	depth  int
+}
+
+func (e *cConstEval) peek() string {
+	if e.pos >= len(e.toks) {
+		return ""
+	}
+	return e.toks[e.pos]
+}
+
+func (e *cConstEval) match2(a, b string) bool {
+	if e.pos+1 < len(e.toks) && e.toks[e.pos] == a && e.toks[e.pos+1] == b {
+		e.pos += 2
+		return true
+	}
+	return false
+}
+
+func (e *cConstEval) parseBitOr() (int64, bool) {
+	v, ok := e.parseBitXor()
+	for ok && e.peek() == "|" && (e.pos+1 >= len(e.toks) || e.toks[e.pos+1] != "|") {
+		e.pos++
+		r, rok := e.parseBitXor()
+		if !rok {
+			return 0, false
+		}
+		v |= r
+	}
+	return v, ok
+}
+
+func (e *cConstEval) parseBitXor() (int64, bool) {
+	v, ok := e.parseBitAnd()
+	for ok && e.peek() == "^" {
+		e.pos++
+		r, rok := e.parseBitAnd()
+		if !rok {
+			return 0, false
+		}
+		v ^= r
+	}
+	return v, ok
+}
+
+func (e *cConstEval) parseBitAnd() (int64, bool) {
+	v, ok := e.parseShift()
+	for ok && e.peek() == "&" && (e.pos+1 >= len(e.toks) || e.toks[e.pos+1] != "&") {
+		e.pos++
+		r, rok := e.parseShift()
+		if !rok {
+			return 0, false
+		}
+		v &= r
+	}
+	return v, ok
+}
+
+func (e *cConstEval) parseShift() (int64, bool) {
+	v, ok := e.parseAdd()
+	for ok {
+		if e.match2("<", "<") {
+			r, rok := e.parseAdd()
+			if !rok || r < 0 || r >= 64 {
+				return 0, false
+			}
+			v <<= uint(r)
+		} else if e.match2(">", ">") {
+			r, rok := e.parseAdd()
+			if !rok || r < 0 || r >= 64 {
+				return 0, false
+			}
+			v >>= uint(r)
+		} else {
+			break
+		}
+	}
+	return v, ok
+}
+
+func (e *cConstEval) parseAdd() (int64, bool) {
+	v, ok := e.parseMul()
+	for ok && (e.peek() == "+" || e.peek() == "-") {
+		op := e.toks[e.pos]
+		e.pos++
+		r, rok := e.parseMul()
+		if !rok {
+			return 0, false
+		}
+		if op == "+" {
+			v += r
+		} else {
+			v -= r
+		}
+	}
+	return v, ok
+}
+
+func (e *cConstEval) parseMul() (int64, bool) {
+	v, ok := e.parseUnary()
+	for ok && (e.peek() == "*" || e.peek() == "/" || e.peek() == "%") {
+		op := e.toks[e.pos]
+		e.pos++
+		r, rok := e.parseUnary()
+		if !rok {
+			return 0, false
+		}
+		switch op {
+		case "*":
+			v *= r
+		case "/":
+			if r == 0 {
+				return 0, false
+			}
+			v /= r
+		case "%":
+			if r == 0 {
+				return 0, false
+			}
+			v %= r
+		}
+	}
+	return v, ok
+}
+
+func (e *cConstEval) parseUnary() (int64, bool) {
+	switch e.peek() {
+	case "+":
+		e.pos++
+		return e.parseUnary()
+	case "-":
+		e.pos++
+		v, ok := e.parseUnary()
+		return -v, ok
+	case "~":
+		e.pos++
+		v, ok := e.parseUnary()
+		return ^v, ok
+	}
+	return e.parsePrimary()
+}
+
+func (e *cConstEval) parsePrimary() (int64, bool) {
+	tok := e.peek()
+	if tok == "" {
+		return 0, false
+	}
+	if tok == "(" {
+		e.pos++
+		v, ok := e.parseBitOr()
+		if !ok || e.peek() != ")" {
+			return 0, false
+		}
+		e.pos++
+		return v, true
+	}
+	e.pos++
+	if len(tok) >= 3 && tok[0] == '\'' && tok[len(tok)-1] == '\'' {
+		r, _, _, err := strconv.UnquoteChar(tok[1:len(tok)-1], '\'')
+		if err == nil {
+			return int64(r), true
+		}
+		return 0, false
+	}
+	if isCIdentStart(tok[0]) {
+		c, ok := e.consts[tok]
+		if !ok || c == nil {
+			return 0, false
+		}
+		return evalCConstIntDepth(lexCTokens(c.GoExpr), e.consts, e.depth+1)
+	}
+	trimmed := strings.TrimRight(tok, "uUlL")
+	if v, err := strconv.ParseInt(trimmed, 0, 64); err == nil {
+		return v, true
+	}
+	if u, err := strconv.ParseUint(trimmed, 0, 64); err == nil {
+		return int64(u), true
+	}
+	return 0, false
 }
 
 func parseSimpleCConstExpr(val string) (string, bool) {
@@ -1150,7 +1657,7 @@ doneSpec:
 		}
 		name := p.next()
 		if p.peek() == "[" {
-			ct.ArrayLen = p.parseArrayLen()
+			ct.ArrayDims, ct.UnresolvedArrayExpr = p.parseArrayDims(name, false)
 		}
 		if p.peek() == "(" {
 			params, variadic := p.parseParamList()
@@ -1328,7 +1835,7 @@ func (p *cDeclParser) parseStructFields() []CField {
 			if !p.eof() && isCIdentStart(p.peek()[0]) {
 				fname := p.next()
 				if p.peek() == "[" {
-					ft.ArrayLen = p.parseArrayLen()
+					ft.ArrayDims, ft.UnresolvedArrayExpr = p.parseArrayDims(fname, false)
 				}
 				if p.peek() == ":" {
 					p.next()
@@ -1371,7 +1878,7 @@ func (p *cDeclParser) parseEnumBody(tag string) *CEnumDecl {
 			for !p.eof() && p.peek() != "," && p.peek() != "}" {
 				parts = append(parts, p.next())
 			}
-			if n, err := strconv.ParseInt(strings.TrimRight(strings.Join(parts, ""), "uUlL"), 0, 64); err == nil {
+			if n, ok := evalCConstInt(parts, p.out.Consts); ok {
 				val = n
 			}
 		}
@@ -1386,21 +1893,47 @@ func (p *cDeclParser) parseEnumBody(tag string) *CEnumDecl {
 	return ed
 }
 
-func (p *cDeclParser) parseArrayLen() int64 {
-	p.next() // '['
-	var n int64
-	if !p.eof() && p.peek() != "]" {
-		if v, err := strconv.ParseInt(strings.TrimRight(p.peek(), "uUlL"), 0, 64); err == nil && v > 0 {
-			n = v
+func (p *cDeclParser) parseArrayDims(declName string, isParam bool) ([]int64, string) {
+	var dims []int64
+	var unresolved string
+	for p.peek() == "[" {
+		p.next() // '['
+		var exprToks []string
+		depth := 1
+		for !p.eof() && depth > 0 {
+			tok := p.next()
+			if tok == "[" {
+				depth++
+				exprToks = append(exprToks, tok)
+			} else if tok == "]" {
+				depth--
+				if depth > 0 {
+					exprToks = append(exprToks, tok)
+				}
+			} else {
+				exprToks = append(exprToks, tok)
+			}
+		}
+		if isParam {
+			dims = append(dims, 0)
+			continue
+		}
+		if len(exprToks) == 0 {
+			// C99 flexible array member `T data[]`.
+			dims = append(dims, 0)
+			continue
+		}
+		if v, ok := evalCConstInt(exprToks, p.out.Consts); ok && v > 0 {
+			dims = append(dims, v)
+		} else {
+			exprStr := strings.Join(exprToks, " ")
+			if unresolved == "" {
+				unresolved = exprStr
+			}
+			p.out.Errors = append(p.out.Errors, fmt.Sprintf("unresolved or non-positive C array length [%s] on %s", exprStr, declName))
 		}
 	}
-	for !p.eof() && p.peek() != "]" {
-		p.next()
-	}
-	if p.peek() == "]" {
-		p.next()
-	}
-	return n
+	return dims, unresolved
 }
 
 func (p *cDeclParser) parseParamList() ([]CParam, bool) {
@@ -1441,7 +1974,7 @@ func (p *cDeclParser) parseParamList() ([]CParam, bool) {
 			pname = p.next()
 		}
 		if p.peek() == "[" {
-			p.parseArrayLen()
+			p.parseArrayDims(pname, true)
 			pt.Pointer++
 		}
 		if len(params) == 0 && pt.Base == "void" && pt.Pointer == 0 && pname == "" && p.peek() == ")" {
@@ -2106,7 +2639,10 @@ func exportTypeToC(expr ast.Expr, spec *target.Spec, preamble *PreambleDecls) (s
 		return "*" + ig, ic + "*", nil
 	case *ast.ArrayType:
 		if t.Len == nil {
-			return "[]byte", "GoSlice", nil
+			if elt, ok := t.Elt.(*ast.Ident); ok && (elt.Name == "byte" || elt.Name == "uint8") {
+				return "[]" + elt.Name, "GoSlice", nil
+			}
+			return "", "", fmt.Errorf("only []byte/[]uint8 slices can be exported to C")
 		}
 		return "", "", fmt.Errorf("fixed-size Go array type cannot be exported directly")
 	default:

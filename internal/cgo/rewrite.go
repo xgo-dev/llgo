@@ -353,6 +353,7 @@ func rewriteCSymbol(name string, pos token.Pos, inCall bool, arity int, pa *Pack
 func emitGeneratedGoTypes(pkgName string, spec *target.Spec, flags *ResolvedFlags, pa *PackageAnalysis) ([]byte, []LinkBinding, error) {
 	var body strings.Builder
 	var bindings []LinkBinding
+	var needStructs, needSyscall, needUnsafe bool
 
 	charGo, _ := PrimitiveGoType("char", spec)
 	intGo, _ := PrimitiveGoType("int", spec)
@@ -364,31 +365,46 @@ func emitGeneratedGoTypes(pkgName string, spec *target.Spec, flags *ResolvedFlag
 	for _, name := range slices.Sorted(maps.Keys(pa.Types)) {
 		switch pa.Types[name] {
 		case CRefStructType:
+			needStructs = true
 			tag := strings.TrimPrefix(name, "struct_")
 			fmt.Fprintf(&body, "type _Ctype_struct_%s struct {\n\t_ structs.HostLayout\n", tag)
 			if sd := pa.Preamble.Structs[tag]; sd != nil {
 				for _, f := range sd.Fields {
+					if f.Type.UsesUnsafe(pa.Preamble.Typedefs) {
+						needUnsafe = true
+					}
 					fmt.Fprintf(&body, "\t%s %s\n", sanitizeGoFieldName(f.Name), f.Type.GoType(spec, pa.Preamble.Typedefs))
 				}
 			}
 			body.WriteString("}\n\n")
 		case CRefUnionType:
 			tag := strings.TrimPrefix(name, "union_")
-			fmt.Fprintf(&body, "type _Ctype_union_%s [%d]byte\n", tag, estimateUnionSize(pa.Preamble.Unions[tag], spec, pa.Preamble.Typedefs))
+			sz, _ := cTypeSizeAlign(CType{IsUnion: true, Tag: tag}, spec, pa.Preamble, make(map[string]bool))
+			fmt.Fprintf(&body, "type _Ctype_union_%s [%d]byte\n", tag, max(sz, 1))
 		case CRefEnumType:
 			fmt.Fprintf(&body, "type _Ctype_%s = int32\n", name)
 		case CRefTypedef:
 			if td, ok := pa.Preamble.Typedefs[name]; ok {
+				if td.UsesUnsafe(pa.Preamble.Typedefs) {
+					needUnsafe = true
+				}
 				fmt.Fprintf(&body, "type _Ctype_%s = %s\n", name, td.GoType(spec, pa.Preamble.Typedefs))
 			}
 		}
 	}
 	for _, full := range slices.Sorted(maps.Keys(pa.Sizeofs)) {
 		t := pa.Sizeofs[full]
-		fmt.Fprintf(&body, "const _Csizeof_%s = %s\n", t, emitSizeofExpr(t, spec, pa))
+		expr, usesUnsafe := emitSizeofExpr(t, spec, pa)
+		if usesUnsafe {
+			needUnsafe = true
+		}
+		fmt.Fprintf(&body, "const _Csizeof_%s = %s\n", t, expr)
 	}
 	for _, name := range slices.Sorted(maps.Keys(pa.Vars)) {
 		localSym := "_Cvar_" + name
+		if pa.Vars[name].Type.UsesUnsafe(pa.Preamble.Typedefs) {
+			needUnsafe = true
+		}
 		fmt.Fprintf(&body, "//llgo:link %s C.%s\nvar %s %s\n\n", localSym, name, localSym, pa.Vars[name].Type.GoType(spec, pa.Preamble.Typedefs))
 		bindings = append(bindings, LinkBinding{LocalSym: localSym, CSym: name, IsVar: true})
 	}
@@ -410,9 +426,15 @@ func emitGeneratedGoTypes(pkgName string, spec *target.Spec, flags *ResolvedFlag
 		if noEsc {
 			body.WriteString("//go:noescape\n")
 		}
-		paramsSig, callArgs := formatGoFuncParams(fn, spec, pa.Preamble.Typedefs)
+		paramsSig, callArgs, paramUnsafe := formatGoFuncParams(fn, spec, pa.Preamble.Typedefs)
+		if paramUnsafe {
+			needUnsafe = true
+		}
 		retGo := ""
 		if !fn.IsVoid {
+			if fn.Return.UsesUnsafe(pa.Preamble.Typedefs) {
+				needUnsafe = true
+			}
 			retGo = " " + fn.Return.GoType(spec, pa.Preamble.Typedefs)
 		}
 		fmt.Fprintf(&body, "func %s(%s)%s { panic(\"llgo:link\") }\n\n", localSym, paramsSig, retGo)
@@ -434,6 +456,7 @@ func emitGeneratedGoTypes(pkgName string, spec *target.Spec, flags *ResolvedFlag
 	}
 
 	if len(pa.ErrnoFuncs) > 0 {
+		needSyscall = true
 		errnoSym := targetErrnoSymbol(spec)
 		fmt.Fprintf(&body, "//llgo:link _Cgo_errno_ptr C.%s\n//llgo:nonblocking\nfunc _Cgo_errno_ptr() *int32 { panic(\"llgo:link\") }\n\n", errnoSym)
 		body.WriteString("func _Cgo_errno() error {\n\te := *_Cgo_errno_ptr()\n\tif e == 0 {\n\t\treturn nil\n\t}\n\treturn syscall.Errno(e)\n}\n\n")
@@ -441,6 +464,7 @@ func emitGeneratedGoTypes(pkgName string, spec *target.Spec, flags *ResolvedFlag
 	}
 
 	if pa.Helpers["CString"] || pa.Helpers["CBytes"] || pa.Helpers["_CMalloc"] {
+		needUnsafe = true
 		fmt.Fprintf(&body, "//llgo:link _Cgo_malloc C.malloc\n//llgo:nonblocking\nfunc _Cgo_malloc(n %s) unsafe.Pointer { panic(\"llgo:link\") }\n\n", sizeGo)
 		bindings = append(bindings, LinkBinding{LocalSym: "_Cgo_malloc", CSym: "malloc", AllowlistedNonBlocking: true})
 	}
@@ -449,30 +473,38 @@ func emitGeneratedGoTypes(pkgName string, spec *target.Spec, flags *ResolvedFlag
 		bindings = append(bindings, LinkBinding{LocalSym: "_Cgo_strlen", CSym: "strlen", NoEscape: true, AllowlistedNonBlocking: true})
 	}
 	if pa.Helpers["CString"] {
+		needUnsafe = true
 		fmt.Fprintf(&body, "func _Cgo_CString(s string) *%s {\n\tn := len(s)\n\tp := _Cgo_malloc(%s(n) + 1)\n\tif p == nil {\n\t\tpanic(\"cgo: CString out of memory\")\n\t}\n\tbuf := unsafe.Slice((*byte)(p), n+1)\n\tcopy(buf, s)\n\tbuf[n] = 0\n\treturn (*%s)(p)\n}\n\n", charGo, sizeGo, charGo)
 	}
 	if pa.Helpers["CBytes"] {
+		needUnsafe = true
 		fmt.Fprintf(&body, "func _Cgo_CBytes(b []byte) unsafe.Pointer {\n\tn := len(b)\n\talloc := max(n, 1)\n\tp := _Cgo_malloc(%s(alloc))\n\tif p == nil {\n\t\tpanic(\"cgo: CBytes out of memory\")\n\t}\n\tif n > 0 {\n\t\tcopy(unsafe.Slice((*byte)(p), n), b)\n\t}\n\treturn p\n}\n\n", sizeGo)
 	}
 	if pa.Helpers["GoString"] {
+		needUnsafe = true
 		fmt.Fprintf(&body, "func _Cgo_GoString(p *%s) string {\n\tif p == nil {\n\t\treturn \"\"\n\t}\n\tn := int(_Cgo_strlen(p))\n\tif n == 0 {\n\t\treturn \"\"\n\t}\n\treturn string(unsafe.Slice((*byte)(unsafe.Pointer(p)), n))\n}\n\n", charGo)
 	}
 	if pa.Helpers["GoStringN"] {
+		needUnsafe = true
 		fmt.Fprintf(&body, "func _Cgo_GoStringN(p *%s, n %s) string {\n\tif p == nil || n <= 0 {\n\t\treturn \"\"\n\t}\n\treturn string(unsafe.Slice((*byte)(unsafe.Pointer(p)), int(n)))\n}\n\n", charGo, intGo)
 	}
 	if pa.Helpers["GoBytes"] {
+		needUnsafe = true
 		fmt.Fprintf(&body, "func _Cgo_GoBytes(p unsafe.Pointer, n %s) []byte {\n\tif p == nil || n <= 0 {\n\t\treturn nil\n\t}\n\tsrc := unsafe.Slice((*byte)(p), int(n))\n\tout := make([]byte, len(src))\n\tcopy(out, src)\n\treturn out\n}\n\n", intGo)
 	}
 
 	if body.Len() == 0 {
 		return nil, bindings, nil
 	}
-	bodyStr := body.String()
 	var imports []string
-	for _, pkg := range []string{"structs", "syscall", "unsafe"} {
-		if strings.Contains(bodyStr, pkg+".") {
-			imports = append(imports, pkg)
-		}
+	if needStructs {
+		imports = append(imports, "structs")
+	}
+	if needSyscall {
+		imports = append(imports, "syscall")
+	}
+	if needUnsafe {
+		imports = append(imports, "unsafe")
 	}
 
 	var fileBuf strings.Builder
@@ -484,7 +516,7 @@ func emitGeneratedGoTypes(pkgName string, spec *target.Spec, flags *ResolvedFlag
 		}
 		fileBuf.WriteString(")\n\n")
 	}
-	fileBuf.WriteString(bodyStr)
+	fileBuf.WriteString(body.String())
 
 	formatted, err := format.Source([]byte(fileBuf.String()))
 	if err != nil {
@@ -494,15 +526,19 @@ func emitGeneratedGoTypes(pkgName string, spec *target.Spec, flags *ResolvedFlag
 	return formatted, bindings, nil
 }
 
-func formatGoFuncParams(fn *CFuncDecl, spec *target.Spec, typedefs map[string]CType) (string, string) {
+func formatGoFuncParams(fn *CFuncDecl, spec *target.Spec, typedefs map[string]CType) (string, string, bool) {
 	var params, args []string
 	used := make(map[string]bool)
+	usesUnsafe := false
 	for i, p := range fn.Params {
 		pname := p.Name
 		if pname == "" || pname == "_" || isGoKeyword(pname) || isGoPredeclaredConflict(pname) || used[pname] {
 			pname = fmt.Sprintf("p%d", i)
 		}
 		used[pname] = true
+		if p.Type.UsesUnsafe(typedefs) {
+			usesUnsafe = true
+		}
 		params = append(params, pname+" "+p.Type.GoType(spec, typedefs))
 		args = append(args, pname)
 	}
@@ -510,7 +546,7 @@ func formatGoFuncParams(fn *CFuncDecl, spec *target.Spec, typedefs map[string]CT
 		params = append(params, "__llgo_va_list ...any")
 		args = append(args, "__llgo_va_list...")
 	}
-	return strings.Join(params, ", "), strings.Join(args, ", ")
+	return strings.Join(params, ", "), strings.Join(args, ", "), usesUnsafe
 }
 
 func targetErrnoSymbol(spec *target.Spec) string {
@@ -526,32 +562,150 @@ func targetErrnoSymbol(spec *target.Spec) string {
 	return "__errno_location"
 }
 
-func emitSizeofExpr(targetType string, spec *target.Spec, pa *PackageAnalysis) string {
+func emitSizeofExpr(targetType string, spec *target.Spec, pa *PackageAnalysis) (string, bool) {
 	if goType, ok := PrimitiveGoType(targetType, spec); ok {
-		return strconv.FormatInt(goTypeSize(goType, spec), 10)
+		return strconv.FormatInt(goTypeSize(goType, spec), 10), false
 	}
 	if strings.HasPrefix(targetType, "struct_") || strings.HasPrefix(targetType, "union_") || strings.HasPrefix(targetType, "enum_") {
-		return fmt.Sprintf("unsafe.Sizeof(_Ctype_%s{})", targetType)
+		return fmt.Sprintf("unsafe.Sizeof(*new(_Ctype_%s))", targetType), true
 	}
 	if _, ok := pa.Preamble.Typedefs[targetType]; ok {
-		return fmt.Sprintf("unsafe.Sizeof(*new(_Ctype_%s))", targetType)
+		return fmt.Sprintf("unsafe.Sizeof(*new(_Ctype_%s))", targetType), true
 	}
-	return "0"
+	return "0", false
 }
 
-func estimateUnionSize(ud *CStructDecl, spec *target.Spec, typedefs map[string]CType) int64 {
-	var maxSz int64 = 1
-	if ud == nil {
-		return maxSz
+func alignUp(n, align int64) int64 {
+	if align <= 1 {
+		return n
 	}
-	for _, f := range ud.Fields {
-		sz := goTypeSize(f.Type.GoType(spec, typedefs), spec)
-		if f.Type.ArrayLen > 0 {
-			sz *= f.Type.ArrayLen
+	rem := n % align
+	if rem == 0 {
+		return n
+	}
+	return n + (align - rem)
+}
+
+// cTypeSizeAlign computes the C ABI byte size and alignment of ct recursively,
+// honoring nested structs, unions, multi-dimensional arrays, pointers, typedefs,
+// and target pointer/64-bit alignment rules.
+func cTypeSizeAlign(ct CType, spec *target.Spec, p *PreambleDecls, visiting map[string]bool) (int64, int64) {
+	var typedefs map[string]CType
+	if p != nil {
+		typedefs = p.Typedefs
+	}
+	cur := resolveTypedefChain(ct, typedefs)
+	if len(cur.ArrayDims) > 0 {
+		dims := cur.ArrayDims
+		cur.ArrayDims = nil
+		elemSz, elemAlign := cTypeSizeAlign(cur, spec, p, visiting)
+		total := elemSz
+		for _, d := range dims {
+			if d <= 0 {
+				return 0, max(elemAlign, 1)
+			}
+			total *= d
 		}
-		maxSz = max(maxSz, sz)
+		return total, max(elemAlign, 1)
 	}
-	return maxSz
+
+	ptrSize := int64(8)
+	if spec != nil && spec.PtrSize() > 0 {
+		ptrSize = spec.PtrSize()
+	}
+	if cur.Pointer > 0 {
+		return ptrSize, ptrSize
+	}
+
+	switch {
+	case cur.IsStruct:
+		key := "struct:" + cur.Tag
+		if p == nil || visiting[key] {
+			return 0, 1
+		}
+		sd := p.Structs[cur.Tag]
+		if sd == nil || len(sd.Fields) == 0 {
+			return 0, 1
+		}
+		visiting[key] = true
+		defer delete(visiting, key)
+		var offset, maxAlign int64 = 0, 1
+		for _, f := range sd.Fields {
+			fsz, falign := cTypeSizeAlign(f.Type, spec, p, visiting)
+			falign = max(falign, 1)
+			maxAlign = max(maxAlign, falign)
+			offset = alignUp(offset, falign) + fsz
+		}
+		return alignUp(offset, maxAlign), maxAlign
+
+	case cur.IsUnion:
+		key := "union:" + cur.Tag
+		if p == nil || visiting[key] {
+			return 1, 1
+		}
+		ud := p.Unions[cur.Tag]
+		if ud == nil || len(ud.Fields) == 0 {
+			return 1, 1
+		}
+		visiting[key] = true
+		defer delete(visiting, key)
+		var maxSize, maxAlign int64 = 0, 1
+		for _, f := range ud.Fields {
+			fsz, falign := cTypeSizeAlign(f.Type, spec, p, visiting)
+			falign = max(falign, 1)
+			maxAlign = max(maxAlign, falign)
+			maxSize = max(maxSize, fsz)
+		}
+		sz := alignUp(maxSize, maxAlign)
+		if sz == 0 {
+			sz = 1
+		}
+		return sz, maxAlign
+
+	case cur.IsEnum:
+		return 4, 4
+	}
+
+	mapped := cur.Base
+	if m, ok := cBaseToCgoMap[mapped]; ok {
+		mapped = m
+	}
+	if goType, ok := PrimitiveGoType(mapped, spec); ok {
+		return goTypeSize(goType, spec), goTypeAlign(goType, spec)
+	}
+	return ptrSize, ptrSize
+}
+
+func goTypeAlign(goType string, spec *target.Spec) int64 {
+	ptrSize, wordSize, i64Align := int64(8), int64(8), int64(8)
+	if spec != nil {
+		if ps := spec.PtrSize(); ps > 0 {
+			ptrSize = ps
+		}
+		if ws := spec.WordSize(); ws > 0 {
+			wordSize = ws
+		}
+		if a := spec.Info().I64Align; a > 0 {
+			i64Align = a
+		}
+	}
+	if strings.HasPrefix(goType, "*") || goType == "unsafe.Pointer" || goType == "uintptr" {
+		return ptrSize
+	}
+	switch goType {
+	case "bool", "int8", "uint8", "byte", "[0]byte":
+		return 1
+	case "int16", "uint16":
+		return 2
+	case "int32", "uint32", "float32", "rune":
+		return 4
+	case "int64", "uint64", "float64", "complex64", "complex128":
+		return i64Align
+	case "int", "uint":
+		return wordSize
+	default:
+		return ptrSize
+	}
 }
 
 func goTypeSize(goType string, spec *target.Spec) int64 {
