@@ -383,4 +383,73 @@ func TestCrossPackageInlineViaDefaultOptEntryAndIPASliceHash(t *testing.T) {
 	if !strings.Contains(outSkipped.Func("example.com/ps.Run").String(), "example.com/qs.Wrap") {
 		t.Fatal("expected qs.Wrap call to be preserved when []uintptr cannot be mapped into ps")
 	}
+
+	// 6. Warm-cache stability: editing an unrelated private function's string OR
+	//    duplicating equivalent TypeIDs in q must preserve BOTH q.Wrap's FuncBodyHash
+	//    AND caller p's SliceHash, while changing q.Wrap's actual call target invalidates both.
+	buildQWarm := func(privStr string, dupInt64 bool, target string) *goir.Package {
+		q := goir.NewPackage("example.com/q", 8, 8)
+		strT := q.AddBasicType(goir.TypeString)
+		i64Sig := q.AddBasicType(goir.TypeInt64)
+		i64Body := i64Sig
+		if dupInt64 {
+			i64Body = q.AddBasicType(goir.TypeInt64)
+		}
+		privSig := q.AddFuncType(nil, []goir.TypeID{strT}, directive.CallConvGo, false)
+		pfb := q.NewFuncBuilder("example.com/q.priv", privSig)
+		pb0 := pfb.AddBlock()
+		ps := pfb.AddConstString(pb0, strT, privStr) // occupies SymID(0)
+		pfb.SetBlock(pb0, goir.Ret(ps))
+		_ = q.AddFunc(pfb)
+
+		wrapSig := q.AddFuncType([]goir.TypeID{i64Sig}, []goir.TypeID{i64Sig}, directive.CallConvGo, false)
+		wfb := q.NewFuncBuilder("example.com/q.Wrap", wrapSig)
+		wb0 := wfb.AddBlock()
+		if target != "" {
+			sym := q.AddSymbol(target)
+			res, _ := wfb.AddCall(wb0, wfb.InitMem(), sym, []goir.TypeID{i64Body}, wfb.Param(0))
+			wfb.SetBlock(wb0, goir.Ret(res[0]))
+		} else {
+			c7 := wfb.AddConstInt(wb0, i64Body, 7)
+			wfb.SetBlock(wb0, goir.Ret(c7))
+		}
+		_ = q.AddFunc(wfb)
+		q.Freeze()
+		return q
+	}
+
+	qW1 := buildQWarm("v1", false, "")
+	qW2 := buildQWarm("v2", false, "")
+	qW3 := buildQWarm("v1", true, "")
+	qWCallA := buildQWarm("v1", false, "example.com/r.StepA")
+	qWCallB := buildQWarm("v1", false, "example.com/r.StepB")
+
+	sliceForQ := func(q *goir.Package, directCalls []string) ([32]byte, [32]byte) {
+		bh := goir.FuncBodyHash(q.Func("example.com/q.Wrap"))
+		facts := ipa.NewFactsFromSummaries([]*goir.RawSummary{
+			pSummary,
+			{PkgPath: "example.com/q", Funcs: []goir.FuncSummary{{
+				Sym:             "example.com/q.Wrap",
+				DirectCalls:     directCalls,
+				InlineCandidate: true,
+				InlineBodyHash:  bh,
+			}}},
+		}, salt)
+		return bh, facts.SliceHash("example.com/p")
+	}
+
+	bh1, sh1 := sliceForQ(qW1, nil)
+	bh2, sh2 := sliceForQ(qW2, nil)
+	bh3, sh3 := sliceForQ(qW3, nil)
+	if bh1 != bh2 || sh1 != sh2 {
+		t.Fatal("unrelated private string edit changed q.Wrap FuncBodyHash or caller p SliceHash")
+	}
+	if bh1 != bh3 || sh1 != sh3 {
+		t.Fatal("duplicating equivalent TypeID in q changed q.Wrap FuncBodyHash or caller p SliceHash")
+	}
+	bhA, shA := sliceForQ(qWCallA, []string{"example.com/r.StepA"})
+	bhB, shB := sliceForQ(qWCallB, []string{"example.com/r.StepB"})
+	if bhA == bhB || shA == shB {
+		t.Fatal("changing actual call target in q.Wrap must change both FuncBodyHash and caller SliceHash")
+	}
 }

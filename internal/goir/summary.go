@@ -125,18 +125,48 @@ func (s *RawSummary) Digest() [32]byte {
 	return sha256.Sum256(encoded)
 }
 
+func opUsesAuxSym(op Op) bool {
+	switch op {
+	case OpConstString, OpGlobalAddr, OpFuncAddr,
+		OpCall, OpForeignCall, OpPyCall, OpIfaceCall,
+		OpMakeClosure, OpDeferPush, OpGoSpawn,
+		OpIntrinsic, OpLLVMIntrinsic:
+		return true
+	}
+	return false
+}
+
+func opUsesAuxInt(op Op) bool {
+	switch op {
+	case OpParam, OpConstInt, OpConstFloat, OpFieldAddr, OpSelectN,
+		OpAtomic, OpSIMD, OpIntrinsic, OpCoroAllocFrame, OpCoroSuspend:
+		return true
+	}
+	return false
+}
+
+func opUsesAuxType(op Op) bool {
+	switch op {
+	case OpAlloc, OpHeapAlloc, OpConvert, OpMakeIface, OpTypeAssert,
+		OpMapMake, OpChanMake, OpSliceMake:
+		return true
+	}
+	return false
+}
+
 // FuncBodyHash returns a deterministic semantic SHA-256 digest of f's canonical
 // GoIR identity, policy (including PolicyNoInline, PolicyUintptrEscapes, and
 // PolicySkipCrossInl), target features, signature, and SSA body. It is shared
 // by L2 RawSummary.InlineBodyHash, Stage 3 ProgramFacts.ComputeSliceHash, and
 // Stage 4 cross-package inline verification, and is intentionally independent
-// of human-readable Func.String() debug formatting.
+// of human-readable Func.String() debug formatting, arena TypeID sharing, and
+// unrelated package symbols.
 func FuncBodyHash(f Func) [32]byte {
 	if !f.Valid() {
 		return [32]byte{}
 	}
 	h := sha256.New()
-	h.Write([]byte("llgo-goir-func-body-v1\x00"))
+	h.Write([]byte("llgo-goir-func-body-v2\x00"))
 	writeU8 := func(v uint8) { h.Write([]byte{v}) }
 	writeBool := func(b bool) {
 		if b {
@@ -161,72 +191,121 @@ func FuncBodyHash(f Func) [32]byte {
 	}
 
 	pkg := f.rec.pkg
-	seenTypes := make(map[TypeID]uint32)
-	var nextTypeOrd uint32
-	var writeType func(id TypeID)
-	writeType = func(id TypeID) {
+	// Canonical structural type hash using ancestor-only de Bruijn back-edge depth:
+	// - Equivalent non-recursive TypeID records (shared or duplicated in the arena)
+	//   always hash identically;
+	// - Recursive types terminate via relative ancestor depth and also hash identically
+	//   across distinct TypeIDs;
+	// - Closed subtrees (maxEsc == 0) are memoized in O(1) to keep DAGs linear.
+	typeMemo := make(map[TypeID][32]byte)
+	var typeHash func(id TypeID, active []TypeID) ([32]byte, int)
+	typeHash = func(id TypeID, active []TypeID) ([32]byte, int) {
 		if pkg == nil || !pkg.validTypeID(id) {
-			writeU8(0)
-			return
+			return sha256.Sum256([]byte("llgo-goir-type-invalid\x00")), 0
 		}
-		if ord, ok := seenTypes[id]; ok {
-			writeU8(2) // Backreference for recursive types
-			writeU32(ord)
-			return
+		for i := len(active) - 1; i >= 0; i-- {
+			if active[i] == id {
+				relDepth := len(active) - i
+				var buf [12]byte
+				copy(buf[:8], "backref\x00")
+				binary.LittleEndian.PutUint32(buf[8:12], uint32(relDepth))
+				return sha256.Sum256(buf[:]), relDepth
+			}
 		}
-		nextTypeOrd++
-		seenTypes[id] = nextTypeOrd
-		writeU8(1)
+		if d, ok := typeMemo[id]; ok {
+			return d, 0
+		}
+
+		nextActive := append(active, id)
+		th := sha256.New()
+		th.Write([]byte("llgo-goir-type-v1\x00"))
+		tu8 := func(v uint8) { th.Write([]byte{v}) }
+		tbool := func(b bool) {
+			if b {
+				tu8(1)
+			} else {
+				tu8(0)
+			}
+		}
+		tu64 := func(v uint64) {
+			var b [8]byte
+			binary.LittleEndian.PutUint64(b[:], v)
+			th.Write(b[:])
+		}
+		tstr := func(s string) {
+			tu64(uint64(len(s)))
+			th.Write([]byte(s))
+		}
+		maxEsc := 0
+		tchild := func(cid TypeID) {
+			cd, esc := typeHash(cid, nextActive)
+			th.Write(cd[:])
+			if esc-1 > maxEsc {
+				maxEsc = esc - 1
+			}
+		}
+
 		r := &pkg.types[id]
-		writeU8(uint8(r.kind))
-		writeStr(r.name)
-		writeU64(uint64(r.size))
-		writeU64(uint64(r.align))
-		writeBool(r.hostLayout)
-		writeBool(r.incomplete)
-		writeU8(uint8(r.callConv))
-		writeBool(r.variadic)
-		writeBool(r.hasPtrs)
-		writeU64(uint64(r.arrayLen))
-		writeU8(r.chanDir)
+		tu8(uint8(r.kind))
+		tstr(r.name)
+		tu64(uint64(r.size))
+		tu64(uint64(r.align))
+		tbool(r.hostLayout)
+		tbool(r.incomplete)
+		tu8(uint8(r.callConv))
+		tbool(r.variadic)
+		tbool(r.hasPtrs)
+		tu64(uint64(r.arrayLen))
+		tu8(r.chanDir)
 		switch r.kind {
 		case TypePointer, TypeArray, TypeSlice, TypeChan, TypeVector:
-			writeType(r.elemID)
+			tchild(r.elemID)
 		case TypeMap:
-			writeType(r.keyID)
-			writeType(r.elemID)
+			tchild(r.keyID)
+			tchild(r.elemID)
 		case TypeStruct:
-			writeU64(uint64(len(r.fields)))
+			tu64(uint64(len(r.fields)))
 			for _, fld := range r.fields {
-				writeStr(fld.Name)
-				writeStr(normalizeIdentPkg(fld.Name, fld.PkgPath, pkg.pkgPath))
-				writeType(fld.TypeID)
-				writeU64(uint64(fld.Offset))
-				writeBool(fld.Embedded)
-				writeStr(fld.Tag)
+				tstr(fld.Name)
+				tstr(normalizeIdentPkg(fld.Name, fld.PkgPath, pkg.pkgPath))
+				tchild(fld.TypeID)
+				tu64(uint64(fld.Offset))
+				tbool(fld.Embedded)
+				tstr(fld.Tag)
 			}
 		case TypeInterface:
-			writeU64(uint64(len(r.methods)))
+			tu64(uint64(len(r.methods)))
 			for _, m := range r.methods {
-				writeStr(m.Name)
-				writeStr(normalizeIdentPkg(m.Name, m.PkgPath, pkg.pkgPath))
-				writeType(m.SigID)
+				tstr(m.Name)
+				tstr(normalizeIdentPkg(m.Name, m.PkgPath, pkg.pkgPath))
+				tchild(m.SigID)
 			}
 		case TypeFunc:
-			writeU64(uint64(len(r.params)))
+			tu64(uint64(len(r.params)))
 			for _, pid := range r.params {
-				writeType(pid)
+				tchild(pid)
 			}
-			writeU64(uint64(len(r.results)))
+			tu64(uint64(len(r.results)))
 			for _, rid := range r.results {
-				writeType(rid)
+				tchild(rid)
 			}
 		case TypeTuple:
-			writeU64(uint64(len(r.tupleElems)))
+			tu64(uint64(len(r.tupleElems)))
 			for _, eid := range r.tupleElems {
-				writeType(eid)
+				tchild(eid)
 			}
 		}
+
+		var d [32]byte
+		th.Sum(d[:0])
+		if maxEsc == 0 {
+			typeMemo[id] = d
+		}
+		return d, maxEsc
+	}
+	writeType := func(id TypeID) {
+		d, _ := typeHash(id, nil)
+		h.Write(d[:])
 	}
 
 	writeStr(f.rec.sym)
@@ -265,14 +344,16 @@ func FuncBodyHash(f Func) [32]byte {
 			writeType(v.typeID)
 			writeU32(uint32(v.mem))
 			writeU32(uint32(v.flags))
-			writeU64(uint64(v.auxInt))
-			if pkg != nil && pkg.validSymID(v.auxSym) {
+			if opUsesAuxInt(v.op) {
+				writeU64(uint64(v.auxInt))
+			}
+			if opUsesAuxSym(v.op) && pkg != nil && pkg.validSymID(v.auxSym) {
 				writeBool(true)
 				writeStr(pkg.Symbol(v.auxSym))
 			} else {
 				writeBool(false)
 			}
-			if v.auxType != 0 && pkg != nil && pkg.validTypeID(v.auxType) {
+			if opUsesAuxType(v.op) && pkg != nil && pkg.validTypeID(v.auxType) {
 				writeBool(true)
 				writeType(v.auxType)
 			} else {

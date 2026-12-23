@@ -102,16 +102,95 @@ func TestFuncBodyHashCoversPolicyFeaturesAndRecursiveTypes(t *testing.T) {
 		}
 	}
 
-	// Recursive signature type (type Recur func(Recur)) must hash without non-termination.
-	rp := NewPackage("example.com/rec", 8, 8)
-	recID := rp.DeclareNamedType("example.com/rec.Recur")
-	rp.CompleteFuncType(recID, []TypeID{recID}, nil, directive.CallConvGo, false)
-	rfb := rp.NewFuncBuilder("example.com/rec.F", recID)
-	rb0 := rfb.AddBlock()
-	rfb.SetBlock(rb0, Ret())
-	rfn := rp.AddFunc(rfb)
-	rp.Freeze()
-	if FuncBodyHash(rfn) == ([32]byte{}) {
-		t.Fatal("recursive-type FuncBodyHash returned zero")
+	// Recursive signature type (type Recur func(Recur)) must hash without non-termination
+	// AND produce identical hashes across distinct equivalent TypeIDs.
+	buildRec := func(dupTypes bool) Func {
+		rp := NewPackage("example.com/rec", 8, 8)
+		if dupTypes {
+			_ = rp.AddBasicType(TypeInt64) // shift TypeIDs
+		}
+		recID := rp.DeclareNamedType("example.com/rec.Recur")
+		rp.CompleteFuncType(recID, []TypeID{recID}, nil, directive.CallConvGo, false)
+		rfb := rp.NewFuncBuilder("example.com/rec.F", recID)
+		rb0 := rfb.AddBlock()
+		rfb.SetBlock(rb0, Ret())
+		rfn := rp.AddFunc(rfb)
+		rp.Freeze()
+		return rfn
+	}
+	hRec1 := FuncBodyHash(buildRec(false))
+	hRec2 := FuncBodyHash(buildRec(true))
+	if hRec1 == ([32]byte{}) || hRec1 != hRec2 {
+		t.Fatalf("recursive-type FuncBodyHash failed stability: %x vs %x", hRec1, hRec2)
+	}
+}
+
+func TestFuncBodyHashIgnoresUnrelatedSymbolsAndArenaTypeSharing(t *testing.T) {
+	// 1. Editing an unrelated private function's string (occupying SymID(0))
+	//    must NOT change q.Wrap's FuncBodyHash, while changing a real call target MUST.
+	buildWithPrivateStr := func(privStr, callTarget string) Func {
+		p := NewPackage("example.com/q", 8, 8)
+		strT := p.AddBasicType(TypeString)
+		i64 := p.AddBasicType(TypeInt64)
+		privSig := p.AddFuncType(nil, []TypeID{strT}, directive.CallConvGo, false)
+		pfb := p.NewFuncBuilder("example.com/q.privateHelper", privSig)
+		pb0 := pfb.AddBlock()
+		ps := pfb.AddConstString(pb0, strT, privStr) // registers SymID(0)!
+		pfb.SetBlock(pb0, Ret(ps))
+		_ = p.AddFunc(pfb)
+
+		wrapSig := p.AddFuncType(nil, []TypeID{i64}, directive.CallConvGo, false)
+		wfb := p.NewFuncBuilder("example.com/q.Wrap", wrapSig)
+		wb0 := wfb.AddBlock()
+		if callTarget != "" {
+			sym := p.AddSymbol(callTarget)
+			res, _ := wfb.AddCall(wb0, wfb.InitMem(), sym, []TypeID{i64})
+			wfb.SetBlock(wb0, Ret(res[0]))
+		} else {
+			c7 := wfb.AddConstInt(wb0, i64, 7) // auxSym is unused 0!
+			wfb.SetBlock(wb0, Ret(c7))
+		}
+		fn := p.AddFunc(wfb)
+		p.Freeze()
+		return fn
+	}
+
+	hAlpha := FuncBodyHash(buildWithPrivateStr("alpha", ""))
+	hBeta := FuncBodyHash(buildWithPrivateStr("beta", ""))
+	if hAlpha != hBeta {
+		t.Fatal("editing an unrelated private function's string invalidated q.Wrap FuncBodyHash")
+	}
+	hCallA := FuncBodyHash(buildWithPrivateStr("alpha", "example.com/r.StepA"))
+	hCallB := FuncBodyHash(buildWithPrivateStr("alpha", "example.com/r.StepB"))
+	if hCallA == hCallB {
+		t.Fatal("changing an actual call target symbol failed to change FuncBodyHash")
+	}
+
+	// 2. Sharing vs duplicating equivalent TypeID records (int64) in the arena
+	//    must produce the exact same FuncBodyHash.
+	buildTypeSharing := func(duplicateConstType bool) Func {
+		p := NewPackage("example.com/q", 8, 8)
+		i64Sig := p.AddBasicType(TypeInt64)
+		i64Const := i64Sig
+		if duplicateConstType {
+			i64Const = p.AddBasicType(TypeInt64)
+		}
+		sig := p.AddFuncType(nil, []TypeID{i64Sig}, directive.CallConvGo, false)
+		fb := p.NewFuncBuilder("example.com/q.Wrap", sig)
+		b0 := fb.AddBlock()
+		c7 := fb.AddConstInt(b0, i64Const, 7)
+		fb.SetBlock(b0, Ret(c7))
+		fn := p.AddFunc(fb)
+		p.Freeze()
+		return fn
+	}
+
+	fShared := buildTypeSharing(false)
+	fDup := buildTypeSharing(true)
+	if !fShared.Sig().Identical(fDup.Sig()) || fShared.String() != fDup.String() {
+		t.Fatal("expected identical signatures and textual dumps")
+	}
+	if FuncBodyHash(fShared) != FuncBodyHash(fDup) {
+		t.Fatal("duplicating equivalent TypeID record in arena changed FuncBodyHash")
 	}
 }
