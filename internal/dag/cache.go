@@ -154,6 +154,75 @@ func (f *ObjectFlight) Do(key [32]byte, compile func() ([]byte, error)) ([]byte,
 	return slices.Clone(c.val), c.err
 }
 
+// ArtifactRef is an immutable handle to a verified, content-addressed on-disk
+// artifact (matching cmd/go's cache.GetFile and llgo2's DoObj). Sharing
+// ArtifactRef across concurrent waiters avoids O(waiters * objSize) buffer
+// cloning under cold builds.
+type ArtifactRef struct {
+	Path   string
+	Digest [32]byte
+	Size   int64
+}
+
+type artifactFlightCall struct {
+	done    chan struct{}
+	waiters int
+	ref     ArtifactRef
+	err     error
+}
+
+// ArtifactFlight deduplicates concurrent in-flight builds sharing an identical
+// key and returns immutable ArtifactRef handles with zero byte-slice copying.
+// Leader panics (including panic(nil) under GODEBUG=panicnil=1) or runtime.Goexit
+// wake waiters with an error and clear the slot so subsequent callers may retry.
+type ArtifactFlight struct {
+	mu       sync.Mutex
+	inFlight map[[32]byte]*artifactFlightCall
+}
+
+// Waiters reports how many concurrent followers are waiting on key.
+func (f *ArtifactFlight) Waiters(key [32]byte) int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if c, ok := f.inFlight[key]; ok {
+		return c.waiters
+	}
+	return 0
+}
+
+// Do executes build at most once across concurrent callers sharing key.
+func (f *ArtifactFlight) Do(key [32]byte, build func() (ArtifactRef, error)) (ArtifactRef, error) {
+	f.mu.Lock()
+	if f.inFlight == nil {
+		f.inFlight = make(map[[32]byte]*artifactFlightCall)
+	}
+	if c, ok := f.inFlight[key]; ok {
+		c.waiters++
+		f.mu.Unlock()
+		<-c.done
+		return c.ref, c.err
+	}
+	c := &artifactFlightCall{done: make(chan struct{})}
+	f.inFlight[key] = c
+	f.mu.Unlock()
+
+	completed := false
+	defer func() {
+		if !completed {
+			c.ref = ArtifactRef{}
+			c.err = errInFlightAborted
+		}
+		f.mu.Lock()
+		delete(f.inFlight, key)
+		f.mu.Unlock()
+		close(c.done)
+	}()
+
+	c.ref, c.err = build()
+	completed = true
+	return c.ref, c.err
+}
+
 // MemoryBudget separates in-flight work from resident session caches. The
 // scheduler admits actions while the sum of their weights fits WorkBytes.
 // Estimates include function instructions, roots, live sets and backend work.
