@@ -29,8 +29,7 @@ type Options struct {
 	DebugInfo        bool
 	Race             bool                // LLVM ThreadSanitizer instrumentation
 	ASan             bool                // LLVM AddressSanitizer instrumentation
-	PGOProfile       string              // Path to indexed .profdata (PGO: auto/off/<path>)
-	PGOGenDir        string              // Directory for .profraw profile generation
+	LLVMPGO          string              // -llvmpgo: "off" | "generate" | indexed .profdata path
 	FloatToUint32Sat bool                // Saturating float->uint conversion (-gcflags -d=converthash=qy)
 	WPDMap           map[string][]string // Closed-world 1-2 target guarded WPD hints
 }

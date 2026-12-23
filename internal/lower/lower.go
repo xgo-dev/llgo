@@ -37,7 +37,13 @@ var (
 	_ bitvec.BitVec
 )
 
-// Run lowers frozen post-coro pkg into a verified, frozen Layer-2 lir.CGU.
+// Run lowers frozen post-coro pkg into a verified package-level Layer-2 lir.CGU
+// (treated as read-only after handoff; Stage 7 optionally shards large package CGUs
+// into multiple verified shard CGUs before backend codegen).
+// Stage 6 lowering owns generating balanced GC shadow-stack frames (gcPush/gcPop)
+// and C-call exit transitions (clearing in_c_since and reacquiring P if detached)
+// on both normal and exceptional unwind exits; CGU.Verify enforces generic physical
+// LIR/CFG/SSA structural invariants.
 func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) (*lir.CGU, error) {
 	panic("not implemented")
 }

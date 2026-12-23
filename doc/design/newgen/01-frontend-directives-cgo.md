@@ -1,8 +1,8 @@
 # Proposal 01: Frontend (Public `directive`/`types`/`packages`), Stdlib `go/ast`+`go/parser`+`go/types`, `#3337` Directives & Direct CGo
 
 > **Parent**: [00-architecture-overview.md](./00-architecture-overview.md)  
-> **Pipeline Stage**: Stage 1 (Front)  
-> **Packages**: `directive/` (public L0), `types/` (public L1), `packages/` (public L2), `internal/parser`, `internal/cgo`
+> **Pipeline Stage**: Stage 1 (Front) & Stage 1.5 (Entry Specialization)  
+> **Packages**: `directive/` (public L0), `types/` (public L1), `packages/` (public L2), `internal/parser`, `internal/cgo`, `internal/specialize`
 
 ---
 
@@ -32,10 +32,10 @@ Parsed syntax trees remain standard `*go/ast.File` values. All Stage 1 types and
 | Package | Source Definition | Key Types & Object-Oriented Methods |
 |---|---|---|
 | `diag` *(Public L0)* | [diag/diag.go](../../../diag/diag.go) | `Severity`, `Span`, `Diagnostic` (`IsError()`, `Error()`), `Bag` (`Add()`, `HasErrors()`, `All()`) |
-| `directive` *(Public L0)* | [directive/directive.go](../../../directive/directive.go) | `CallConv` (`IsNative()`), `Prefix`, `PackageScope` (`AllowsInternal()`), `Kind`, `LinkOrigin`, `BuiltinOp` (`Prefix()`, `IsInternalOnly()`), `LLVMIntrinsicSpec`, `Directive` (`Prefix()`, `IsInternalOnly()`, `AllowedIn(scope)`, `IsLink()`, `IsExport()`, `IsDeprecated()`), `CgoFlags` (`IsFlagOnly()`, `IsNoEscape()`, `IsNoCallback()`), `FileDirectives` (`ForNode()`, `HasCgo()`, `CgoFlags()`) |
+| `directive` *(Public L0)* | [directive/directive.go](../../../directive/directive.go) | `CallConv` (`IsNative()`), `Prefix`, `PackageScope` (`AllowsInternal()`), `Kind`, `LinkOrigin`, `BuiltinOp` (`Prefix()`, `IsInternalOnly()`), `LLVMIntrinsicSpec`, `Directive` (`Prefix()`, `IsInternalOnly()`, `AllowedIn(scope)`, `IsLink()`, `IsExport()`, `IsDeprecated()`), `CgoFlags` (`IsFlagOnly()`, `IsNoEscape()`, `IsNoCallback()`), frozen deep-isolated `FileDirectives` (`All()`, `ForNode()`, `HasCgo()`, `CgoFlags()`, `Diagnostics()`) |
 | `internal/parser` | [internal/parser/parser.go](../../../internal/parser/parser.go) | `ParsedFile` (`HasCgo()`, `IsFlagOnlyCgo()`) pairing stdlib `*ast.File` with `*directive.FileDirectives` |
 | `types` *(Public L1)* | [types/types.go](../../../types/types.go) | `StorageClass`, `LayoutInfo` (`FieldOffset()`), `LinkSpec` (`IsForeign()`, `IsPython()`, `IsLLVMIntrinsic()`, `IsInternalOnly()`, `IsAllowlistedNonBlocking()`, `IsNoCFence()`), nil-safe OO handles `Type` (`HasHostLayout()`, `CallConv()`, `IsNativeFunc()`, `Layout()`, `Size()`, `Align()`, `FieldOffset()`) & `Object` (`LinkSpec()`, `StorageClass()`, `IsTLS()`, `IsGLS()`, `IsNonBlocking()`, `IsNoEscape()`, `IsNoCallback()`), `Config.Check(...)` → frozen `Package` |
-| `packages` *(Public L2)* | [packages/packages.go](../../../packages/packages.go) | `LoadMode`, `Config` (taking `*toolchain.GoToolchain`, zero LLVM), `Config.LoadGraph(...)` → `Graph` (`Node()`, `TopologicalOrder()`) & `GraphNode` (`Scope()`, `HasImportC()`, `IsTest()`, `HasNativeSources()`, `HasPlan9Asm()`), plus `Config.Load(...)` → `[]*Package` |
+| `packages` *(Public L2)* | [packages/packages.go](../../../packages/packages.go), [packages/prune.go](../../../packages/prune.go) | `LoadMode`, `Config` (taking `*toolchain.GoToolchain`, zero LLVM), `Config.LoadGraph(...)` → `Graph` (`Node()`, `Prune()`, `TopologicalOrder()`) & `GraphNode` (`SourceOverlay`, `Scope()`, `HasImportC()`, `IsTest()`, `HasNativeSources()`, `HasPlan9Asm()`), plus `Config.Load(...)` → `[]*Package` |
 
 ---
 
@@ -113,7 +113,9 @@ For packages that actually reference `C.<ident>` or `//export`:
 3. **Per-Call-Site Unwind Fence & Allowlist Integration**: Emits per-site 4-byte epoch checks (`site != __llgo_cfence_safe_token`) routing only first-call probes and unsafe libraries to a cold `noinline` fence helper; `obj.IsNoCallback()`, `spec.IsAllowlistedNonBlocking()`, `spec.IsNoCFence()`, and `obj.IsNonBlocking()` calls emit zero fence overhead.
 4. **`_cgoCheckPointer` Closure Elision (`RewriteCgo1Go`)**: Unwraps `cmd/cgo`'s synthetic `func() R { _cgoCheckPointer(...); return _Cfunc_f(...) }()` IIFE closures directly into `_Cfunc_f(...)`, eliminating stack closure construction and cross-package inlining blockers.
 
-## Stage 1.5 entry specialization
+---
+
+## 8. Stage 1.5 Entry Specialization
 
 After graph discovery, the build DAG may request an entry-only type check using L1 export data to specialize statically known uses of `fmt`, `encoding/json`, `encoding/binary`, and `reflect`. This decision precedes scheduling dependency Stage 1–2 bodies. On a cold export miss the loader can obtain dependency signatures as needed. Ambiguous calls, unresolved inputs, and observable import initialization retain the original graph and normal compiler diagnostics.
 

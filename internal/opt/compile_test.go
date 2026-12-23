@@ -274,16 +274,46 @@ func TestCrossPackageInlineViaDefaultOptEntryAndIPASliceHash(t *testing.T) {
 			out42.Func("example.com/p.Run").String(), out99.Func("example.com/p.Run").String())
 	}
 
-	// 4. Cross-package PolicyUintptrEscapes callee must NEVER be inlined even if recorded in IPA.
+	// 4. Bidirectional PolicyUintptrEscapes cache soundness: identical signature & body
+	//    with only PolicyUintptrEscapes toggled MUST produce distinct FuncBodyHash and
+	//    distinct caller SliceHash; default opt.Run expands plain and preserves escaped.
+	qPlain := buildQ(7, false, 0)
 	qEsc := buildQ(7, false, goir.PolicyUintptrEscapes)
+	hPlain := goir.FuncBodyHash(qPlain.Func("example.com/q.Wrap"))
+	hEsc := goir.FuncBodyHash(qEsc.Func("example.com/q.Wrap"))
+	if hPlain == hEsc {
+		t.Fatal("toggling PolicyUintptrEscapes on identical signature/body must change FuncBodyHash")
+	}
+	factsPlain := ipa.NewFactsFromSummaries([]*goir.RawSummary{
+		pSummary,
+		{PkgPath: "example.com/q", Funcs: []goir.FuncSummary{{
+			Sym:             "example.com/q.Wrap",
+			InlineCandidate: true,
+			InlineBodyHash:  hPlain,
+		}}},
+	}, salt)
 	factsEsc := ipa.NewFactsFromSummaries([]*goir.RawSummary{
 		pSummary,
 		{PkgPath: "example.com/q", Funcs: []goir.FuncSummary{{
 			Sym:             "example.com/q.Wrap",
 			InlineCandidate: true,
-			InlineBodyHash:  goir.FuncBodyHash(qEsc.Func("example.com/q.Wrap")),
+			InlineBodyHash:  hEsc,
 		}}},
 	}, salt)
+	if factsPlain.SliceHash("example.com/p") == factsEsc.SliceHash("example.com/p") {
+		t.Fatal("toggling PolicyUintptrEscapes on inline candidate must invalidate caller SliceHash")
+	}
+	outPlain, err := opt.Run(srcP, factsPlain, opt.Options{
+		ReadBody: func(sym string) (goir.Func, bool) { f := qPlain.Func(sym); return f, f.Valid() },
+		CheckIR:  true,
+	})
+	if err != nil {
+		t.Fatalf("opt.Run with plain callee failed: %v", err)
+	}
+	if strings.Contains(outPlain.Func("example.com/p.Run").String(), "example.com/q.Wrap") ||
+		!strings.Contains(outPlain.Func("example.com/p.Run").String(), "ConstInt <int64> [7]") {
+		t.Fatalf("expected plain q.Wrap to inline:\n%s", outPlain.Func("example.com/p.Run").String())
+	}
 	outEsc, err := opt.Run(srcP, factsEsc, opt.Options{
 		ReadBody: func(sym string) (goir.Func, bool) { f := qEsc.Func(sym); return f, f.Valid() },
 		CheckIR:  true,
@@ -293,6 +323,17 @@ func TestCrossPackageInlineViaDefaultOptEntryAndIPASliceHash(t *testing.T) {
 	}
 	if !strings.Contains(outEsc.Func("example.com/p.Run").String(), "example.com/q.Wrap") {
 		t.Fatal("cross-package PolicyUintptrEscapes callee must NOT be inlined")
+	}
+	// Cross-pairing plain IPA hash with escaped body must also refuse expansion.
+	outCrossMismatch, err := opt.Run(srcP, factsPlain, opt.Options{
+		ReadBody: func(sym string) (goir.Func, bool) { f := qEsc.Func(sym); return f, f.Valid() },
+		CheckIR:  true,
+	})
+	if err != nil {
+		t.Fatalf("opt.Run with cross-mismatched policy body failed: %v", err)
+	}
+	if !strings.Contains(outCrossMismatch.Func("example.com/p.Run").String(), "example.com/q.Wrap") {
+		t.Fatal("mismatched policy hash/body must refuse inlining")
 	}
 
 	// 5. Optional inlining must skip (not fail!) when q.Wrap uses an unmapped composite type ([]uintptr)

@@ -31,7 +31,7 @@ This document defines the top-level architecture, non-negotiable invariants, 7-p
    - **Cross-Stage vs. Intra-Stage Rules**: Cross-stage flow is strictly one-way (`lower` never calls back into `opt` or `coro`). Each transformation stage derives **one** mutable working package at stage entry (`work := src.Derive()`, which automatically freezes `src`, retains unmodified functions zero-clone, and isolates package tables), runs all passes within that stage sequentially over `work` (cloning only modified functions via `fn.CloneInto(work)` / `fn.CloneVariantInto` and committing via `work.ReplaceFunc` / `work.AddFunc`, running `work.Verify()` between passes only when `-d=checkir` is set), and calls `work.Freeze()` **once** on stage exit. Frozen packages never expose raw writable backing slices (`Func.Blocks()` is omitted) and return immutable value handles for `goir.Type`, `goir.Func`, `goir.Block`, `goir.Value`, and `lir.PhysType`.
    - **Mechanical Layer-Boundary Enforcement (`internal/arch_test.go`)**: Because `go build` only rejects import cycles and does not forbid illegal acyclic layer skips (such as `internal/lower` importing `internal/opt`, `internal/liveness` importing `internal/goir`, or `internal/escape` importing `internal/coro`), [internal/arch_test.go](../../../internal/arch_test.go) parses imports across all NewGen packages in `go test` and fails CI on any disallowed edge or LLVM transitive import in public packages.
    - **Go Compiler (`cmd/compile`) Alignment & Coding Conventions**:
-     - **Package & File Structure**: Internal packages and files mirror `cmd/compile/internal/*` (`internal/bitvec`, `internal/ssa/{ssa,dom,check,loop,live}.go`, `internal/goir/{op,type,value,block,func,pkg,check,print}.go`, `internal/devirtualize`, `internal/inline`, `internal/escape`, `internal/prove`, `internal/opt/compile.go`, `internal/reflectdata`, `internal/staticdata`, `internal/liveness`, `internal/dwarfgen`, `internal/lir/{type,op,func,cgu}.go`) so engineers familiar with Go's compiler navigate immediately.
+     - **Package & File Structure**: Internal packages and files mirror `cmd/compile/internal/*` (`internal/bitvec`, `internal/ssa/{ssa,dom,check,loop,live}.go`, `internal/goir/{op,type,value,block,func,pkg,summary,check,print}.go`, `internal/ipa/{ipa,plan}.go`, `internal/devirtualize`, `internal/inline`, `internal/escape`, `internal/prove`, `internal/opt/compile.go`, `internal/reflectdata`, `internal/staticdata`, `internal/liveness`, `internal/dwarfgen`, `internal/lir/{type,op,func,cgu,check}.go`, `internal/dag/cache.go`) so engineers familiar with Go's compiler navigate immediately.
      - **IR & Pass Idioms**: Cross-linked `Edge{Block, Index}` (`b.Succs[i] ↔ c.Preds[j]`), `BlockKind` (`BlockPlain`/`BlockIf`/`BlockSwitch`/`BlockRet`/`BlockExit`/`BlockUnreachable`) with `Controls`, `OpSelectN`, `IsMemory()`/`MemoryArg()`, `Type.Identical`, `checkFunc`/`memCheck`, canonical `String()`/`LongString()` SSA printing, `compile.go`-style pass table, `-d=checkir`, `-m` opt diagnostics, `LLGOSSAFUNC` phase dumps, and reusable per-worker `ssa.Cache` + `ssa.SparseSet` buffers.
      - **Coding Style**: Short idiomatic Go receivers (`f`, `b`, `v`, `t`, `p`, `e`), flat early returns, `fmt.Stringer` on core IR enums/handles, and direct behavioral cross-checks against stdlib `go/types`.
    - All public APIs and internal IR layers follow an **object-oriented, method-first design** backed by cache-friendly arenas: semantic properties belong directly on the owning entity (`typ.HasHostLayout()`, `typ.CallConv()`, `obj.LinkSpec()`, `fn.Verify()`, `fn.DomTree()`, `facts.Func(sym).MaySuspend()`, `cgu.Verify()`).
@@ -65,7 +65,7 @@ flowchart TD
         PARSER --> TYPES
     end
 
-    LOAD_GRAPH --> EARLY["1.5 Entry-only specialize using L1 exports; prune dependency graph"]
+    LOAD_GRAPH --> EARLY["Stage 1.5: Entry-Only Lightweight Type Check (L1 Exports) + Specialize + Graph.Prune"]
     EARLY --> PARSER
 
     subgraph S2["Stage 2: Canonical GoIR (Package-Parallel -> Frozen Canonical goir + L2 RawSummary; Drops AST/types.Info)"]
@@ -83,9 +83,9 @@ flowchart TD
     GOIR_BUILD --> IPA
 
     subgraph S4["Stage 4: Single-Pass Forward Opt (Package-Parallel, Strict One-Way Order)"]
-        OPT_INL["4.1 RTA/Factory Devirt + Single Inline (Intra & Cross-Pkg) + Cleanup"]
-        OPT_ESC["4.2 Single Escape Analysis (64/128KiB Stack Cap / dstack / Stack Map / NoCapture)"]
-        OPT_BCE["4.3 Single Prove (BCE + NilElim) + Intrinsics + CombineBytes + ClosureOpt + CWrapCoalesce + Single StripMining + FMV"]
+        OPT_INL["4.1 devirtualize (RTA/Factory/WPD) + 4.2 inline (Intra & Cross-Pkg, -pgo) + Cleanup"]
+        OPT_ESC["4.3 escape (64/128KiB Stack Cap / dstack / Stack Map / NoCapture)"]
+        OPT_BCE["4.4 prove (BCE + NilElim) + Intrinsics + CombineBytes + ClosureOpt + CWrapCoalesce + StripMining + FMV"]
         OPT_INL --> OPT_ESC --> OPT_BCE
     end
 
@@ -102,15 +102,15 @@ flowchart TD
         L2["6.2 C-ABI (sret/byval) + Per-Site CFence Split (NoCFence Exclusion)"]
         L3["6.3 Open-Coded Defer + DWARF invoke/landingpad (or SJLJ/SEH)"]
         L4["6.4 GCModeCaps-Driven Write Barriers + Single GC Shadow Stack (Base-Dedup + Shrink-Wrap)"]
-        L5["6.5 lir.Verify Gate (0 Go Ops, Frozen lir.Module + Slim FuncSpec)"]
+        L5["6.5 lower Cleanup Pairing + cgu.Verify() Structural Gate (0 Go Ops, Package lir.CGU + Slim FuncSpec)"]
         L1 --> L2 --> L3 --> L4 --> L5
     end
 
     CORO --> L1
 
     subgraph S7["Stage 7: Backend, Link & Pipelined Test (CGU-Parallel -> Link -> Test)"]
-        SHARD["Deterministic SSA CGU Sharder (L3 CGU Cache)"]
-        LLVM["internal/backend/llvm (Imports ONLY lir + target: Go Bindings | Thin C++ Shim + Guarded WPD)"]
+        SHARD["Deterministic lir.CGU Sharder (Large Package CGU -> K Verified Shards, L3 Cache)"]
+        LLVM["internal/backend/llvm (Imports ONLY lir + target: Go Bindings | Thin C++ Shim + Guarded WPD + -llvmpgo)"]
         P9["internal/plan9asm (GOROOT Plan 9 asm -> lir/LLVM)"]
         LINK["internal/linker (ld64/lld/lld-link/wasm-ld + Static .a CFence + ThinLTO Cache + WasmPack + Firmware)"]
         OUT["Executable / Library / Wasm / MCU Firmware / Pipelined Test Runner"]
@@ -126,6 +126,18 @@ flowchart TD
     SSA -.-> CORO
     SSA -.-> L4
 ```
+
+### 3.1 Stage Ownership & Verification Status Navigation
+
+| Stage | Input → Output | Owner | Dependency Gate (`arch_test`) | Verified Behavior Today | Phase 0 Pending Gate |
+|---|---|---|---|---|---|
+| **1 & 1.5 Front / Entry Prune** | Sources / Overlays → `packages.Graph`, frozen `directive.FileDirectives`, `types.Package` | `packages`, `directive`, `types`, `internal/parser`, `internal/cgo`, `internal/specialize` | Enforced (0 LLVM / 0 CGo on public pkgs; `specialize` ⊥ `goir`) | `target` 213-board JSON/inheritance; `directive` & `types` frozen isolation; `packages.Graph.Prune` | `toolchain.ResolveGo`, `packages.LoadGraph`/`Load`, `types.Check`, entry specialization rewrite |
+| **2 Canonical GoIR** | `types.Package` → frozen `goir.Package` + `goir.RawSummary` | `internal/goir` | Enforced (`goir` → `directive`, `types`, `ssa`) | `Derive`/`Freeze`, `Edge`, `KeepSucc`, `checkFunc`/`memCheck`, `HostLayout` ABI, `RawSummary.Digest`, semantic `FuncBodyHash` | Frontend AST/`go/types` → GoIR lowering |
+| **3 Pure-Metadata IPA** | `[]*goir.RawSummary` → frozen `ipa.ProgramFacts` | `internal/ipa` | Enforced (`ipa` → `goir` only) | `PlanKey`, `ComputeSliceHash` (transitive inline/factory/devirt + `NeedsAllMethodTables`), `StartupConfig` separation | Full fixed-point `ipa.Analyze` & plan cache wiring |
+| **4 Single-Pass Opt** | Frozen `goir.Package` + `ProgramFacts` → frozen `goir.Package` | `internal/opt` (`devirtualize`, `inline`, `escape`, `prove`) | Enforced (`opt` ⊥ `coro`/`lower`/`lir`) | Single-`Derive`/single-`Freeze` `opt.Run`, `-d=checkir`, `BodyReader` + `InlineCandidate`/`FuncBodyHash` cross-pkg expansion | `devirtualize`, `escape`, `prove`, full multi-block `inline` (`-pgo`), strip-mining |
+| **5 Concurrency** | Frozen `goir.Package` + `ProgramFacts` → frozen `goir.Package` | `internal/coro` | Enforced (`coro` → `bitvec`, `ssa`, `goir`, `ipa`, `runtime/gc`) | Cross-target `CoroFrameABI` (`ILP32`, `W32/J32`, `LP64/J64`) cross-tested vs `internal/runtime/gc` | `coro.Lower` splitting + `ssa.BuildLiveness`/`Interference` |
+| **6 Monotonic Lowering** | Frozen `goir.Package` + `ProgramFacts` → verified package `*lir.CGU` | `internal/lower` (`reflectdata`, `staticdata`, `liveness`, `dwarfgen`) → `internal/lir` | Enforced (`lower` ⊥ `opt`/`coro`; `liveness` ⊥ `goir`; `lir` → `ssa` only) | `liveness.Analyze` (`RootInput`→`Plan`, 4,096 linear fallback); `lir.CGU.Verify()` (type/reloc/`BlockInvoke`/landingpad/`ssa.VerifySSA`) | `lower.Run` end-to-end emission + positive/negative `gcPush`/`gcPop` & unwind `in_c_since` tests |
+| **7 Backend, Shard & Link** | Verified `*lir.CGU` → sharded verified `*lir.CGU`s → `.o`/`.bc` → binary | `internal/dag`, `internal/backend`, `internal/backend/llvm`, `internal/linker` | Enforced (`backend` → `lir`, `target` only; `build` ⊥ LLVM/CGo) | `build.Driver`/`ErrNoDriver`; `dag.ObjectKey`/`StartupConfig`/`LinkKey`/`MemoryBudget` | `build.ExecDriver`, CGU sharder, LLVM emitter, linker & 3-way `benchcmp` (`fmt-literal`, `http-json`, `http-json-check`, `prod-async-svc-32w`, `gc-live-500k`) |
 
 ---
 
@@ -185,7 +197,7 @@ xgo-dev/llgo (dev)
     ├── lower/                    # Stage 6: Monotonic goir -> lir lowering driver (composes reflectdata, staticdata, liveness, dwarfgen)
     ├── lir/                      # Stage 6: Layer 2 backend-agnostic SSA (type, op, func, cgu) + slim FuncSpec + Verify
     ├── backend/llvm/             # Stage 7: Dual LLVM adapters (Go bindings vs. ~3k LOC C++ shim + WPD)
-    ├── plan9asm/                 # Stage 7: GOROOT Plan 9 assembly compilation
+    ├── plan9asm/                 # Stage 7: GOROOT Plan 9 assembly (legacy v1 currently occupies path on dev; Stage 7 rule added on migration)
     ├── dag/                      # Unified priority Action DAG + 4-layer cache + CGU sharding + backpressure
     ├── linker/                   # Stage 7: Direct platform linkers + static .a cfence + wasmpack + firmware/flash
     └── runtime/
@@ -216,6 +228,6 @@ To keep the codebase lean and strictly aligned with [xgo-dev/llgo#3337](https://
 
 ### Migration acceptance against LLGo2
 
-Use [LLGo2 at 13f4a17](https://github.com/cpunion/llgo2/tree/13f4a17dc2184058e6d9e47046330eec795edc4f) as the implementation baseline. Phase 0 requires three columns on the same native machine: official Go, pinned LLGo2, and NewGen. Compare equivalent release and debug settings, verify program output, and carry each workload's individual result forward. Run time, build time, resident memory, and stripped bytes have separate acceptance results. The four Phase 0 workloads and cache states are specified in [the build proposal](07-build-dag-cache-toolchain.md#llgo2-migration-measurements). The end-to-end measurements are pending.
+Use [LLGo2 at 13f4a17](https://github.com/cpunion/llgo2/tree/13f4a17dc2184058e6d9e47046330eec795edc4f) as the implementation baseline. Phase 0 requires three columns on the same native machine: official Go, pinned LLGo2, and NewGen. Compare equivalent release and debug settings, verify program output, and carry each workload's individual result forward. Run time, build time, resident memory, and stripped bytes have separate acceptance results. The Phase 0 workloads and cache states are specified in [the build proposal](07-build-dag-cache-toolchain.md#7-llgo2-migration-measurements). The end-to-end measurements are pending.
 
 Phases 1–3 deliver the two LLVM adapters. Non-LLVM backends and mixed-backend linking are deferred. The verified LIR boundary supports additional emitters, and `Backend.ID()` and `Backend.Fingerprint()` identify the emitter in the object cache. Future mixed-backend links must validate target and ABI compatibility.

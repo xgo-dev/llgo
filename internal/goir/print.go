@@ -1,22 +1,15 @@
 package goir
 
 import (
-	"crypto/sha256"
 	"fmt"
 	"strings"
 
 	"github.com/xgo-dev/llgo/internal/ssa"
 )
 
-// FuncBodyHash returns a deterministic SHA-256 digest of f's canonical GoIR
-// signature and body, shared by L2 RawSummary.InlineBodyHash, Stage 3
-// ProgramFacts.ComputeSliceHash, and Stage 4 cross-package inline verification.
-func FuncBodyHash(f Func) [32]byte {
-	return sha256.Sum256([]byte(f.String()))
-}
-
 // String formats f in cmd/compile/internal/ssa textual dump style (used by
-// tests, diagnostics, and LLGOSSAFUNC phase dumps).
+// tests, diagnostics, and LLGOSSAFUNC phase dumps). Human-readable formatting
+// is intentionally decoupled from semantic caching (see FuncBodyHash in summary.go).
 func (f Func) String() string {
 	if !f.Valid() {
 		return "<invalid func>"

@@ -2,7 +2,7 @@
 
 > **Parent**: [00-architecture-overview.md](./00-architecture-overview.md)  
 > **Depends On**: Orchestrates Proposals `01`–`06`  
-> **Packages**: [toolchain/toolchain.go](../../../toolchain/toolchain.go) (public L1), [packages/packages.go](../../../packages/packages.go) (public L2), [build/build.go](../../../build/build.go) (public L3), `internal/dag`, `cmd/llgo`, `cmd/chore`
+> **Packages**: [toolchain/toolchain.go](../../../toolchain/toolchain.go) (public L1), [packages/packages.go](../../../packages/packages.go) (public L2), [build/build.go](../../../build/build.go) (public L3), [internal/dag/cache.go](../../../internal/dag/cache.go), `cmd/llgo`, `cmd/chore`
 
 ---
 
@@ -42,13 +42,13 @@ Cache keys use `CompilerHash + Toolchain.Fingerprint + Target/Opt/Coro/GC/LTO/Sa
 | Cache Layer | Artifact Stored | Invalidation & Early-Cutoff Behavior |
 |---|---|---|
 | **L1: Frontend Export Cache** | `ExportData` (`go/types` + LLGo metadata: `CallConv`, `HostLayout`, `LinkSpecs`, `NoEscape`, `NoCallback`) | Keyed by package source/header/embed hashes + upstream L1 `ExportData` hashes. Editing a function body without changing its signature hits L1 for all downstream packages (skips re-parsing & re-typechecking upstream). |
-| **L2: IPA Summary Cache *(Early Cutoff)*** | Frozen `Canonical goir` + `L2 RawSummary` + per-package `ProgramFacts` slice | **Stops rebuild cascades**: When a package body changes but its exported `MaySuspend`, `MaySafepoint`, escape summary, RTA types, and small-inline bodies hash identically, **all downstream packages hit Stage 4–7 cache directly**. |
-| **L3: CGU Object Cache** | Deterministic SSA-sharded `.o` / `.bc` + per-CGU `.pcln.o` | Large packages split at `lir` into deterministic Codegen Units (CGUs) keyed by each CGU's canonical IR hash. Editing 1 function inside a 500-function package recompiles **only 1 CGU**, hitting cache on all other shards. |
+| **L2: Canonical GoIR & Summary Cache *(Early Cutoff)*** | Frozen `Canonical goir` + local `L2 RawSummary` + semantic `RawSummary.Digest()` *(program-independent, shared across all entries/tests)*; entry-specific `ProgramFacts` live in the separate IPA plan cache keyed by `ipa.PlanKey` | **Stops rebuild cascades**: When a package body changes without altering its `RawSummary.Digest()` (exported `MaySuspend`, `MaySafepoint`, escape summary, RTA types, init summaries, and inline candidate digests), the IPA plan cache hits and **all downstream packages hit Stage 4–7 cache directly**. |
+| **L3: CGU Object Cache** | Deterministic SSA-sharded `.o` / `.bc` + per-CGU `.pcln.o` keyed by `dag.ObjectKey(backend, cguHash, pkgSliceHash, config)` (or `dag.StartupConfig` for entry startup CGUs) | Large packages split at Stage 7 into deterministic Codegen Units (CGUs). Editing 1 function inside a 500-function package recompiles **only 1 CGU whenever the package's `SliceHash` (consumed whole-program assumptions) is unchanged**; if a package-level assumption changes, all shards of that package receive the new `SliceHash` and invalidate cleanly. |
 | **L4: Shared Base & Link Cache** | Precompiled `runtime` sharded `.a`, shared GOROOT stdlib cache (`LLGO_SHARED_STD_CACHE`), CGo `.o`, static `.a` cfence metadata `.o`, ThinLTO disk cache | Shared across all projects on the machine (bucketed by `Target+Coro+GC+Opt+GoMinor`), cutting fresh-project cold builds to near-warm speed. |
 
 ### Plan reuse and link reuse
 
-Stage 1.5 applies the [entry rewrite](01-frontend-directives-cgo.md#stage-15-entry-specialization) before the DAG schedules dependency bodies. The L2 index stores each raw summary's semantic digest alongside the canonical artifact digest. `ipa.PlanKey` reads just the entry digest, dependency digests indexed by resolved package ID, entry variant, requested safe-stdlib set, and compiler/target/analysis configuration salt. If the key matches a complete cached plan, reuse that plan's frozen facts without decoding the dependency summaries or rerunning `ipa.Analyze`. On a miss, analyze the summaries and publish the complete plan atomically. A non-inline body edit can change local object code while preserving the plan. A changed candidate body digest participates in plan lookup and in every consuming caller's slice.
+Stage 1.5 applies the [entry rewrite](01-frontend-directives-cgo.md#8-stage-15-entry-specialization) before the DAG schedules dependency bodies. The L2 index stores each raw summary's semantic digest alongside the canonical artifact digest. `ipa.PlanKey` reads just the entry digest, dependency digests indexed by resolved package ID, entry variant, requested safe-stdlib set, and compiler/target/analysis configuration salt. If the key matches a complete cached plan, reuse that plan's frozen facts without decoding the dependency summaries or rerunning `ipa.Analyze`. On a miss, analyze the summaries and publish the complete plan atomically. A non-inline body edit can change local object code while preserving the plan. A changed candidate body digest participates in plan lookup and in every consuming caller's slice.
 
 L3 uses `dag.ObjectKey` with canonical CGU content, the package's `SliceHash`, codegen salt (target, toolchain, flags and artifact kind), and backend ID/fingerprint. Package slices cover resolved initializer pruning, safe-stdlib retention, the effective method-table requirement and IPO facts. For the CGU that emits entry startup, use `dag.StartupConfig(config, caps.RuntimeInitFlags)` at every cache lookup that can skip startup emission. All other CGUs use their ordinary codegen configuration, so test entries with different runtime argument requirements can still share dependency objects. A plan miss does not invalidate independent L3 entries with unchanged inputs. L4 uses `dag.LinkKey` over ordered content digests for every selected object, archive and other link input; configuration includes linker identity, input names/order-sensitive options, scripts, flags and ABI. Skip linking only on a verified output hit, or restore a verified cached output. An IPA hit alone cannot skip linking a changed object.
 
@@ -66,7 +66,7 @@ Clean non-smudged entries hit the stat index. Measure the one-line `http-json` r
 ## 4. Deterministic `lir`-Level SSA CGU Sharding
 
 To maximize multi-core utilization on large packages (`net/http`, `reflect`, `encoding/json`, user monoliths) without sacrificing deterministic builds or L3 cache hits:
-- Sharding occurs at **Stage 7 entry on frozen `lir.Module`** (after `lir.Verify`, cleanly independent of LLVM IR internals).
+- **Ownership & Sharding Boundary**: Stage 6 `lower.Run` emits one verified package-level `*lir.CGU` (treated as read-only after handoff). At Stage 7 entry, the deterministic CGU sharder partitions large package CGUs into `K` shard `*lir.CGU`s and runs `shard.Verify()` on each emitted shard before handing it to `backend.Backend.CompileCGU` (cleanly independent of LLVM IR internals). Small packages below the shard threshold bypass sharding and pass their verified package `*lir.CGU` directly.
 - **Deterministic Partitioning**: Functions and their private helpers are assigned to `K` shards (bounded by function/instruction budget) via stable hash of canonical symbol name — adding/editing one function never reshuffles unrelated shards.
 - **Internal Symbol Promotion**: Cross-shard references to package-internal functions/globals are promoted cleanly to `Hidden` linkage with deterministic mangling; COMDAT/LinkOnceODR deduplication handles shared RTTI/thunks across shards without duplicate symbols.
 - **Bounded Small-Package Bypass**: Small packages (`< shard threshold`) remain single-CGU to avoid cross-CGU optimization loss and file I/O overhead.
@@ -111,7 +111,7 @@ Node Classes & Priority Order (highest priority first):
   - `llgo tool symbolize` — post-mortem symbolization for external `.pcln` and stripped binaries.
   - Other `llgo tool <name>` commands delegate cleanly to the matched Go toolchain.
 - **Standard `go` Passthrough with Recursion Guard**: `fmt`, `doc`, `mod`, `work`, `fix`, `generate`, `get`, `list`, `vet` delegate cleanly to the real `go` binary with `-target` env propagation and recursion protection (`LLGO_INTERNAL_GO_TOOL=1`).
-- **Standard Go Flag Compatibility**: Full `GOFLAGS` quoted-flag parsing, `-C dir`, `-a`, `-n`, `-x`, `-v`, `-work`, `-p`, `-trimpath`, `-tags`, `-mod=readonly|vendor|mod`, `-modfile`, `-modcacherw`, `-overlay <json>`, `-gover`, `-ldflags` (`-X`, `-k`, `-s`, `-w`, `-extld`, `-extldflags`), `-gcflags` (`-N`, `-l`, `-m`, `-d=converthash=qy`), `-exec <xprog>`, `-timeout`, `-compiler-verbose`/`-cv`, `-goroutine-stack-size`/`-pthread-stack-size`.
+- **Standard Go Flag Compatibility**: Full `GOFLAGS` quoted-flag parsing, `-C dir`, `-a`, `-n`, `-x`, `-v`, `-work`, `-p`, `-trimpath`, `-tags`, `-mod=readonly|vendor|mod`, `-modfile`, `-modcacherw`, `-overlay <json>`, `-gover`, `-pgo=auto|off|<cpu.pprof>` (Stage 4 Go pprof inlining), `-llvmpgo=off|generate|<indexed.profdata>` (Stage 7 LLVM IR PGO), `-ldflags` (`-X`, `-k`, `-s`, `-w`, `-extld`, `-extldflags`), `-gcflags` (`-N`, `-l`, `-m`, `-d=converthash=qy`), `-exec <xprog>`, `-timeout`, `-compiler-verbose`/`-cv`, `-goroutine-stack-size`/`-pthread-stack-size`.
 - **Full `llgo test` Flag Suite**: `-c`, `-v`, `-json`, `-run`, `-skip`, `-list`, `-bench`, `-benchtime`, `-benchmem`, `-count`, `-cpu`, `-parallel`, `-failfast`, `-shuffle`, `-timeout`, `-cover`, `-covermode=set|count|atomic`, `-coverpkg`, `-cpuprofile`, `-memprofile`, `-memprofilerate`, `-blockprofile`, `-blockprofilerate`, `-mutexprofile`, `-mutexprofilefraction`, `-trace`, `-fuzz`, `-fuzztime`, `-fuzzminimizetime`, `-fuzzcachedir`, `-vet`, `-args`.
 
 ### 6.2 Automated CI Quality Tools (`cmd/chore`) & Release Packaging
@@ -119,14 +119,17 @@ Node Classes & Priority Order (highest priority first):
 - **`cmd/chore/linkname_audit`**: Verifies 100% GOROOT `//go:linkname ... runtime.*` contract coverage on every target Go minor version (1.24–1.27+).
 - **Self-Contained Multi-Platform Release Packaging**: Automated release bundles for `darwin/{arm64,amd64}`, `linux/{amd64,arm64}`, and `windows/{amd64,arm64}` shipping the `llgo` binary, bundled dynamic libraries (resolved via `@loader_path`/`$ORIGIN` rpath), `targets/`, and embedded runtime overlays so users unpack and run with zero manual library path setup.
 
-## LLGo2 migration measurements
+---
+
+## 7. LLGo2 Migration Measurements
 
 Use the workloads and output checks from [the pinned benchcmp harness](https://github.com/cpunion/llgo2/tree/13f4a17dc2184058e6d9e47046330eec795edc4f/bench/cmd/benchcmp). Record Go / LLGo2 / NewGen on the same host, target, GOROOT, corpus, concurrency and compatible optimization settings. Record revisions, LLVM version, flags, cache state, repetitions and spread. Use matching `-O2` for throughput and `-Oz` with equivalent stripping for size. Keep a separate column for each compiler and metric; investigate repeatable regressions against LLGo2 before marking a workload at parity.
 
 | Phase 0 workload | Measurements and checks |
 |---|---|
 | `fmt-literal` | Empty local and shared caches: cold wall time, packages entering Stage 2/codegen, stripped bytes, byte-identical output. Report a shared-stdlib warm start separately. |
-| `http-json` | Cold wall time, stripped bytes, functional output, reflection and a panic/recover exercise. From identical warm snapshots measure no edit, an entry constant edit, a private dependency body edit and an imported inline body edit. Record decoded packages, IPA runs, rebuilt CGUs, links, and check the edited output against a clean build. |
+| `http-json` *(perf baseline)* | Keep unmodified pinned `http-json` source for apples-to-apples cold/warm wall time and stripped bytes against `llgo2@13f4a17`. From identical warm snapshots measure no edit, an entry constant edit (`buildRev`), a private dependency body edit, and an imported inline body edit, recording decoded packages, IPA runs, rebuilt CGUs, and links. |
+| `http-json-check` *(warm correctness + EH)* | Companion small workload that **invokes** the registered JSON handler (unlike stock `http-json` which only queries `mux.Handler`), asserts the serialized JSON `Rev` changes across the entry constant edit (`buildRev=1` → `2`, catching stale-object reuse), and explicitly triggers a `panic`/`recover` path. |
 | `prod-async-svc-32w` | Throughput, P99 latency, allocations/op and a non-suspending control path with zero coroutine-frame allocations. |
 | `gc-live-500k` | Runtime peak RSS, GC pause and elapsed time. Separately sample peak compiler process-tree RSS including LLVM/linker children during cold builds of this case and `http-json`. |
 

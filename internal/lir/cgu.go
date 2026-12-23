@@ -32,6 +32,9 @@ type Global struct {
 func (g *Global) IsTLS() bool { return g.TLSModel != TLSNone }
 
 // CGU is a deterministic, cache-keyed Codegen Unit handed directly to Stage 7 backends.
+// Ownership contract: constructed by a single owner (Stage 6 internal/lower or
+// Stage 7 CGU sharder), validated with Verify() before handoff, and treated as
+// strictly read-only after handoff (no mutation by downstream consumers).
 type CGU struct {
 	ID      string
 	Hash    [32]byte

@@ -55,7 +55,10 @@ Both adapters expose a stable `Backend.ID()` and implementation/ABI `Fingerprint
 ### 4.3 Build Modes, Sanitizers, Coverage & PGO
 - **Build Modes**: `-buildmode=exe` (default), `-buildmode=c-archive` (flattening runtime `.a` members + emitting C header), `-buildmode=c-shared`, and Go `plugin` shared objects.
 - **Sanitizers**: `-race` (LLVM ThreadSanitizer + `sync.Pool`/runtime TSan annotations) and `-asan` (LLVM AddressSanitizer), seamlessly pairable with `-coro=pthread` or `-coro=stackless`.
-- **Coverage & PGO**: `-cover` (`-covermode=set|count|atomic`, `-coverpkg`, `GOCOVERDIR`), `-trimpath`, and native LLVM PGO (`-pgo=auto|off|<path>` honoring `default.pgo`, plus `-pgo-gen <dir>`).
+- **Coverage & Dual Orthogonal PGO (Preserving Existing CLI Contract)**:
+  - `-cover` (`-covermode=set|count|atomic`, `-coverpkg`, `GOCOVERDIR`) and `-trimpath`;
+  - **Go pprof PGO (`-pgo=auto|off|<cpu.pprof>`, honoring `default.pgo`)**: Feeds Stage 4 Go profile-guided inlining (`build.Config.PGOProfile` → `internal/inline`), matching Go's standard `-pgo` semantics;
+  - **LLVM IR PGO (`-llvmpgo=off|generate|<indexed.profdata>`)**: Feeds Stage 7 LLVM backend IR instrumentation and indexed profile consumption (`build.Config.LLVMPGO` → `backend.Options.LLVMPGO`). Both `-pgo` and `-llvmpgo` are orthogonal and may be enabled simultaneously.
 
 ---
 

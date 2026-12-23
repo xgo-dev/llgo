@@ -79,7 +79,8 @@ type Config struct {
 	Race       bool
 	ASan       bool
 	Cover      bool
-	PGOProfile string
+	PGOProfile string // Go pprof CPU profile (-pgo=auto|off|<path>, Stage 4 inlining)
+	LLVMPGO    string // LLVM IR PGO (-llvmpgo=off|generate|<indexed.profdata>, Stage 7)
 	DebugTrace string // Optional Chrome/Perfetto JSON build trace path
 	Jobs       int
 }

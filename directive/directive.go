@@ -6,6 +6,8 @@ package directive
 import (
 	"go/ast"
 	"go/token"
+	"maps"
+	"slices"
 
 	"github.com/xgo-dev/llgo/diag"
 )
@@ -199,11 +201,45 @@ type CgoFlags struct {
 	DarwinFramework []string        // Auto-extracted from `//go:cgo_import_dynamic`
 }
 
-func (c *CgoFlags) IsFlagOnly() bool            { return !c.hasCCode && !c.hasCReferences }
-func (c *CgoFlags) IsNoEscape(fn string) bool   { return c.noEscape[fn] }
-func (c *CgoFlags) IsNoCallback(fn string) bool { return c.noCallback[fn] }
+func cloneDirective(d Directive) Directive {
+	if d.LLVMIntrinsic != nil {
+		cp := *d.LLVMIntrinsic
+		cp.ImmArgIdx = slices.Clone(cp.ImmArgIdx)
+		d.LLVMIntrinsic = &cp
+	}
+	d.Patterns = slices.Clone(d.Patterns)
+	return d
+}
+
+func cloneCgoFlags(c *CgoFlags) *CgoFlags {
+	if c == nil {
+		return nil
+	}
+	cp := *c
+	cp.CFLAGS = slices.Clone(c.CFLAGS)
+	cp.CPPFLAGS = slices.Clone(c.CPPFLAGS)
+	cp.CXXFLAGS = slices.Clone(c.CXXFLAGS)
+	cp.LDFLAGS = slices.Clone(c.LDFLAGS)
+	cp.PkgConfig = slices.Clone(c.PkgConfig)
+	if c.LLVMConfigCalls != nil {
+		cp.LLVMConfigCalls = make([]LLVMConfigReq, len(c.LLVMConfigCalls))
+		for i, req := range c.LLVMConfigCalls {
+			req.Args = slices.Clone(req.Args)
+			cp.LLVMConfigCalls[i] = req
+		}
+	}
+	cp.noEscape = maps.Clone(c.noEscape)
+	cp.noCallback = maps.Clone(c.noCallback)
+	cp.DarwinFramework = slices.Clone(c.DarwinFramework)
+	return &cp
+}
+
+func (c *CgoFlags) IsFlagOnly() bool            { return c == nil || (!c.hasCCode && !c.hasCReferences) }
+func (c *CgoFlags) IsNoEscape(fn string) bool   { return c != nil && c.noEscape[fn] }
+func (c *CgoFlags) IsNoCallback(fn string) bool { return c != nil && c.noCallback[fn] }
 
 // FileDirectives is the frozen, read-only result of scanning one *ast.File.
+// All query methods return isolated copies so callers cannot mutate the frozen snapshot.
 type FileDirectives struct {
 	all    []Directive
 	byNode map[ast.Node][]int
@@ -211,23 +247,47 @@ type FileDirectives struct {
 	diags  []diag.Diagnostic
 }
 
-func (fd *FileDirectives) All() []Directive { return fd.all }
+func (fd *FileDirectives) All() []Directive {
+	if fd == nil || len(fd.all) == 0 {
+		return nil
+	}
+	out := make([]Directive, len(fd.all))
+	for i, d := range fd.all {
+		out[i] = cloneDirective(d)
+	}
+	return out
+}
 
 func (fd *FileDirectives) ForNode(n ast.Node) []Directive {
+	if fd == nil {
+		return nil
+	}
 	idxs := fd.byNode[n]
 	if len(idxs) == 0 {
 		return nil
 	}
 	out := make([]Directive, len(idxs))
 	for i, idx := range idxs {
-		out[i] = fd.all[idx]
+		out[i] = cloneDirective(fd.all[idx])
 	}
 	return out
 }
 
-func (fd *FileDirectives) HasCgo() bool                   { return fd.cgo != nil }
-func (fd *FileDirectives) CgoFlags() *CgoFlags            { return fd.cgo }
-func (fd *FileDirectives) Diagnostics() []diag.Diagnostic { return fd.diags }
+func (fd *FileDirectives) HasCgo() bool { return fd != nil && fd.cgo != nil }
+
+func (fd *FileDirectives) CgoFlags() *CgoFlags {
+	if fd == nil {
+		return nil
+	}
+	return cloneCgoFlags(fd.cgo)
+}
+
+func (fd *FileDirectives) Diagnostics() []diag.Diagnostic {
+	if fd == nil {
+		return nil
+	}
+	return slices.Clone(fd.diags)
+}
 
 // ParseFile parses and validates all Go, //llgo:*, and //llgointernal:* directives
 // in a stdlib *ast.File, enforcing PackageScope privilege boundaries (rejecting any
