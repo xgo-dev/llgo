@@ -1520,8 +1520,53 @@ volatile uint32_t llgo_rx_post17_calls;
 volatile uint32_t llgo_rx_discard_calls;
 static uint32_t s_orig_tbl119, s_orig_tbl1, s_orig_tbl115;
 
+/* Frame census for the connect window: the first rxdone dump the eb
+ * words (to locate the payload pointer), then every beacon-class
+ * frame contributes {bssid[3..5], ssid_len} to a 4-bucket census
+ * (our target 00:e0:4c:81:96:d2 vs others), so the ladder can tell
+ * "target beacon never arrives" from "arrives but the collector
+ * drops it". */
+volatile uint32_t llgo_rx_census_other;
+volatile uint32_t llgo_rx_census_target;
+volatile uint32_t llgo_rx_census_len;
+static uint8_t s_eb_probed;
+static const uint8_t s_target_bssid[6] = {0x00, 0xe0, 0x4c, 0x81, 0x96, 0xd2};
+
 static void shim_rxdone(uint32_t eb) {
     llgo_rx_rxdone_calls++;
+    if (!s_eb_probed && eb >= 0x2f000000u && eb < 0x2f080000u) {
+        s_eb_probed = 1;
+        ets_printf("[ebprobe]");
+        for (int i = 0; i < 16; i++) {
+            ets_printf(" %08x",
+                       (unsigned)*(volatile uint32_t *)(uintptr_t)(eb + 4u * (unsigned)i));
+        }
+        ets_printf("\n");
+        uint32_t d = *(volatile uint32_t *)(uintptr_t)(eb + 16u);
+        if (d >= 0x2f000000u && d < 0x2f080000u) {
+            ets_printf("[descprobe] @%08x:", (unsigned)d);
+            for (int i = 0; i < 12; i++) {
+                ets_printf(" %08x",
+                           (unsigned)*(volatile uint32_t *)(uintptr_t)(d + 4u * (unsigned)i));
+            }
+            ets_printf("\n");
+        }
+    }
+    if (eb >= 0x2f000000u && eb < 0x2f080000u) {
+        uint32_t pp = *(volatile uint32_t *)(uintptr_t)(eb + 8u);
+        if (pp >= 0x2f000000u && pp < 0x2f080000u) {
+            volatile uint8_t *pl = (volatile uint8_t *)(uintptr_t)pp;
+            if (pl[0] == 0x80) { /* beacon */
+                uint8_t slen = pl[39];
+                if (memcmp((const void *)(pl + 16), s_target_bssid, 6) == 0) {
+                    llgo_rx_census_target++;
+                    llgo_rx_census_len = slen;
+                } else {
+                    llgo_rx_census_other++;
+                }
+            }
+        }
+    }
     ((void (*)(uint32_t))(uintptr_t)s_orig_tbl119)(eb);
 }
 volatile uint32_t llgo_post_hist[40];
@@ -1601,6 +1646,12 @@ int32_t llgo_rxpath_arm2(void) {
     *(volatile uint32_t *)(uintptr_t)(tbl + 828u) = (uint32_t)(uintptr_t)shim_207;
     *(volatile uint32_t *)(uintptr_t)(tbl + 456u) = (uint32_t)(uintptr_t)shim_if;
     return 0;
+}
+
+int32_t llgo_rx_census_get(void) {
+    return (int32_t)((llgo_rx_census_target & 0xfffu) |
+                     ((llgo_rx_census_other & 0xfffu) << 12) |
+                     ((llgo_rx_census_len & 0xffu) << 24));
 }
 
 int32_t llgo_rxpath_counts2(void) {

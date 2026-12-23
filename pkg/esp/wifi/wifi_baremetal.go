@@ -122,6 +122,15 @@ func rxpathArm() int32
 // RxPathArm installs the counting shims over tbl[119]/tbl[1]/tbl[115].
 func RxPathArm() bool { return rxpathArm() == 0 }
 
+//go:linkname rxCensus C.llgo_rx_census_get
+func rxCensus() int32
+
+// RxCensus: {target count, other count, target ssid len} beacon census.
+func RxCensus() (int, int, int) {
+	v := uint32(rxCensus())
+	return int(v & 0xfff), int((v >> 12) & 0xfff), int((v >> 24) & 0xff)
+}
+
 //go:linkname rxpathCounts C.llgo_rxpath_counts
 func rxpathCounts() int32
 
