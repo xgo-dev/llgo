@@ -219,21 +219,23 @@ func @demo.FindAfterRecv(ch: <-chan int32, arr: []int32, cmp: ptr) -> i32
     br %susp, bb_suspend_1(m5), bb_after_recv(%v, m5)
 
   bb_suspend_1(m6: mem):                                           ; [cold] lazy alloc only on real park
+    ; GC root invariant: keep tls.suspFrame == %child non-nil across coro.alloc_frame so any GC triggered
+    ; inside the allocation slow path traces %child -> spilled Go roots; overwrite tls.suspFrame ONLY after %f.child is stored.
     %f, m7 = coro.alloc_frame 56, @rtti.frame.FindAfterRecv, m6
     m8 = store.field %f.child, %child, m7
     m9 = store.field %f.arr_ptr, slice.ptr(arr), m8
     ; ... save ONLY values live at site #1: arr_len, cmp, %found, active defer bitmask (%dp),
     ;     state=1, resume=@demo.FindAfterRecv$resume (%k is dead across site #1 -> not spilled) ...
-    ; ... publish transient handoff tls.suspFrame = %f (scheduler moves to g.rootFrame & clears tls.suspFrame) ...
+    ; ... atomically replace tls.suspFrame = %f (scheduler moves g.rootFrame = tls.suspFrame FIRST, then clears tls.suspFrame = nil) ...
     ret 0:i32, m9
 
   bb_after_recv(%val: i32, m10: mem):                              ; continues directly to store %k, bsearch + defer
     ; ...
 
 ; 2. Single package-private resume function (merges F$rescoro + F$resume; never part of cross-pkg ABI).
-;    Returns 0 (CoroDone: all defers finished, *ret_out written, tls.suspFrame == nil; link holder
-;    unlinks & frees frame) or 1 (CoroSuspended: frame.child / frame.state updated in-place — incl.
-;    suspending defers — tls.suspFrame == nil, *ret_out NOT written, frame NOT freed).
+;    Returns 0 (CoroDone: all defers finished, *ret_out written iff ret_out != nil, tls.suspFrame == nil;
+;    link holder unlinks & frees frame) or 1 (CoroSuspended: frame.child / frame.state updated in-place —
+;    incl. suspending defers — tls.suspFrame == nil, *ret_out NOT written, frame NOT freed).
 ;    Optimization level follows the post-suspend hotness policy in Proposal 03 §3.1 (never tagged
 ;    [cold, minsize] merely from !HasLoopSuspend() if post-suspend code contains loops or heavy work).
 func internal @demo.FindAfterRecv$resume(tls: ptr, frame: ptr, ret_out: ptr) -> i32
@@ -254,8 +256,9 @@ func internal @demo.FindAfterRecv$resume(tls: ptr, frame: ptr, ret_out: ptr) -> 
     m8 = call @runtime.coroFreeFrame(%child), m7                   ; 2. free cframe slot SECOND (no-op for GC-heap frames)
     %v, %ok, m9 = load { i32, i1 }, %ret_slot, m8                  ; 3. sole valid read window for %ret_slot
     ; ... reload site #1 values (arr_ptr, arr_len, cmp, found, defer mask), run bsearch + defer-drain
-    ;     (popping each defer before calling; if a defer suspends, save state_defer_k & return 1 without writing *ret_out),
-    ;     commit *ret_out ONLY after all defers finish, return 0 (link holder unlinks & frees frame; tls.suspFrame == nil) ...
+    ;     (pop each defer before calling; if a defer suspends, save state_defer_k & return 1 without writing *ret_out;
+    ;     clear unwinding ONLY on successful recover() of active exitPanic, never on runtime.Goexit()),
+    ;     write *ret_out iff ret_out != nil ONLY after all defers finish, return 0 (link holder unlinks & frees frame; tls.suspFrame == nil) ...
 ```
 
 ### Layer 2: `lir` (Output of Stage 6 `lower` — Sole Backend Input)
