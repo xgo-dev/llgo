@@ -781,17 +781,12 @@ int32_t llgo_bss_direct_connect(const uint8_t *bssid6, int32_t channel) {
                            (unsigned)d[w], (unsigned)d[w + 1u],
                            (unsigned)d[w + 2u], (unsigned)d[w + 3u]);
             }
-            /* lmacTxFrame's gates on this desc: P[0] bit3 must be set
-             * (lmacSetTxFrame hard gate), the format bits in P[4] must
-             * read 2/legacy (0x800000) or the frame takes the NAN dead
-             * path, and the attr byte (desc byte18 = P[4] bits 16..23)
-             * needs bit0 set - with it clear the frame enters the .L204
-             * wait-for-offchannel path and bounces on the wait list
-             * forever (drained and re-parked each kick, never radiates
-             * - the v19 [drain] k=1-every-round shape). Patch all
-             * three, then kick. */
+            /* the v16-exact one-shot desc patch on the fresh-parked
+             * auth eb: P[0] bit3 (lmacSetTxFrame hard gate) and the P[4]
+             * format bits = 2/legacy (else the NAN dead path). No attr
+             * bit - with it the frame drains without ever radiating. */
             d[0] |= 0x8u;
-            d[4] = (d[4] & ~0xc00000u) | 0x800000u | 0x10000u;
+            d[4] = (d[4] & ~0xc00000u) | 0x800000u;
             ets_printf("[patch] P0=%08x P4=%08x\n", (unsigned)d[0],
                        (unsigned)d[4]);
         }
@@ -800,7 +795,12 @@ int32_t llgo_bss_direct_connect(const uint8_t *bssid6, int32_t channel) {
      * v10 call dereferenced 3 and faulted). Its real effect is arming
      * the txop grant bits (30:31) in the queue's MMIO register at
      * 0x20104d70 - q*16; do that directly for the mgmt queues q3..q5. */
-    for (uint32_t q = 3; q < 6u; q++) {
+    /* arm the txop grant bits (30:31) at 0x20104d70 - q*16 for the
+     * mgmt queues q3/q4 ONLY: q5's instance entry was never
+     * lmacInitAc-initialized (attr byte 00) and a grant on it sends the
+     * MAC engine through a NULL instance - the EXC mc=2 right after a
+     * successful kick once the dport mask fix made grants real. */
+    for (uint32_t q = 3; q < 5u; q++) {
         volatile uint32_t *txop = (volatile uint32_t *)(uintptr_t)(0x20104d70u - q * 16u);
         uint32_t before = *txop;
         *txop = before | 0xc0000000u;
@@ -813,27 +813,27 @@ int32_t llgo_bss_direct_connect(const uint8_t *bssid6, int32_t channel) {
      * ROM ppProcessTxQ for every queue by hand: it pulls the frame via
      * ppSearchTxframe and converges into lmacTxFrame -> lmacSetTxFrame. */
     extern int32_t ppProcessTxQ(int32_t);
-    for (uint32_t q = 0; q < 6u; q++) {
+    /* q0..q4 only: q5's pull walks the fixed-rate/bounce queue whose
+     * state the second attempt's wait-path re-park leaves mid-flight
+     * (the EXC mc=2 on every second attempt). q5 frames are the blob's
+     * own service's problem. */
+    for (uint32_t q = 0; q < 5u; q++) {
         int32_t rc = ppProcessTxQ((int32_t)q);
         ets_printf("[kick] q%u rc=%d txf=%u waitq0=%08x\n", (unsigned)q,
                    (int)rc, (unsigned)s_txframe_cnt,
                    (unsigned)*(volatile uint32_t *)(uintptr_t)(ptx + 36u));
     }
     extern void ets_delay_us(uint32_t);
-    extern int32_t llgo_txq_kick(void);
-    /* single-threaded drain window: the auth response lands in tens of
-     * ms and the CNX machinery then parks the assoc frame - keep
-     * kicking for ~1.2s so it goes out inside the assoc timeout. No
-     * goroutine kicks: concurrent kicks race the CNX teardown and fault
-     * the dispatcher (the EXC mc=2 on second attempts). */
-    for (uint32_t round = 0; round < 5u; round++) {
-        ets_delay_us(250 * 1000u);
-        int32_t k = llgo_txq_kick();
-        if (k > 0) {
-            ets_printf("[drain] round=%u k=%d txf=%u\n", (unsigned)round,
-                       (int)k, (unsigned)s_txframe_cnt);
-        }
-    }
+    /* one kick, then leave the frame to the blob's own timer service.
+     * The lmacTxFrame wait path re-parks the frame with the wait flag
+     * set and the blob's sig7 timer handler - running with the full TX
+     * context (rate setup, txop grants, completion wiring) - is what
+     * turns the re-parked frame into an actual transmission. Repeated
+     * raw ppProcessTxQ pulls only bounce it (drained and re-parked
+     * every round, the v19 shape), and a pump hook in the sig7 slot
+     * crashes ppGetTxframe on the blob's own wait markers. One clean
+     * pull, then hands off. */
+    ets_delay_us(400 * 1000u);
     for (uint32_t ac = 0; ac < 6u; ac++) {
         uint32_t head = 0;
         if (ptx >= 0x2f000000u && ptx < 0x2f080000u) {
