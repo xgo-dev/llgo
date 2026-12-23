@@ -384,3 +384,128 @@ func TestProveLoopInductionVariableBoundsCheckElimination(t *testing.T) {
 		t.Fatalf("SumReverse descending loop should eliminate BoundsCheck:\n%s", work.Func("example.com/loopbce.SumReverse").String())
 	}
 }
+
+func TestProveDescendingIVMinIntGuardAndIndexedRelationalChain(t *testing.T) {
+	p := goir.NewPackage("example.com/provreg", 8, 8)
+	i64 := p.AddBasicType(goir.TypeInt64)
+	boolT := p.AddBasicType(goir.TypeBool)
+	sliceI64 := p.AddSliceType(i64)
+
+	// 1. Unsafe descending loop on unguarded int64 param n (could be math.MinInt64,
+	//    where n - 1 wraps to math.MaxInt64): BoundsCheck(i, n) MUST be preserved!
+	sigParam := p.AddFuncType([]goir.TypeID{i64}, []goir.TypeID{i64}, directive.CallConvGo, false)
+	fbUn := p.NewFuncBuilder("example.com/provreg.UnsafeDescMinInt", sigParam)
+	ub0 := fbUn.NewBlock()
+	ubHead := fbUn.NewBlock()
+	ubBody := fbUn.NewBlock()
+	ubExit := fbUn.NewBlock()
+	um0 := fbUn.InitMem()
+	un := fbUn.Param(0)
+	uc0 := ub0.AddConstInt(i64, 0)
+	uc1 := ub0.AddConstInt(i64, 1)
+	uInit := ub0.AddOp(goir.OpSub, i64, 0, 0, 0, 0, un, uc1.ID())
+	ub0.Set(goir.Plain(ubHead.BlockID()))
+
+	uiPhi := ubHead.AddPhi(i64, uInit.ID())
+	umPhi := ubHead.AddPhi(p.MemType(), um0)
+	uCond := ubHead.AddOp(goir.OpCmpGE, boolT, 0, 0, 0, 0, uiPhi.ID(), uc0.ID())
+	ubHead.Set(goir.If(uCond.ID(), ubBody.BlockID(), ubExit.BlockID()))
+
+	_, um1 := ubBody.AddMemOp(goir.OpBoundsCheck, umPhi.ID(), 0, 0, 0, nil, uiPhi.ID(), un)
+	uiNext := ubBody.AddOp(goir.OpSub, i64, 0, 0, 0, 0, uiPhi.ID(), uc1.ID())
+	ubBody.Set(goir.Plain(ubHead.BlockID(),
+		goir.PhiIncoming{Phi: uiPhi.ID(), Value: uiNext.ID()},
+		goir.PhiIncoming{Phi: umPhi.ID(), Value: um1.ID()},
+	))
+	ubExit.Set(goir.Ret(uiPhi.ID()))
+	_ = p.AddFunc(fbUn)
+
+	// 2. Guarded descending loop: if n > math.MinInt64 { for i := n-1; i >= 0; i-- { BoundsCheck(i, n) } }
+	//    limit > MinInt64 is proven, so BoundsCheck IS eliminated!
+	fbSafe := p.NewFuncBuilder("example.com/provreg.SafeDescGuarded", sigParam)
+	sb0 := fbSafe.NewBlock()
+	sbPre := fbSafe.NewBlock()
+	sbHead := fbSafe.NewBlock()
+	sbBody := fbSafe.NewBlock()
+	sbExit := fbSafe.NewBlock()
+	sm0 := fbSafe.InitMem()
+	sn := fbSafe.Param(0)
+	sc0 := sb0.AddConstInt(i64, 0)
+	sc1 := sb0.AddConstInt(i64, 1)
+	scMin := sb0.AddConstInt(i64, -1<<63)
+	sGuard := sb0.AddOp(goir.OpCmpGT, boolT, 0, 0, 0, 0, sn, scMin.ID())
+	sb0.Set(goir.If(sGuard.ID(), sbPre.BlockID(), sbExit.BlockID()))
+
+	sInit := sbPre.AddOp(goir.OpSub, i64, 0, 0, 0, 0, sn, sc1.ID())
+	sbPre.Set(goir.Plain(sbHead.BlockID()))
+
+	siPhi := sbHead.AddPhi(i64, sInit.ID())
+	smPhi := sbHead.AddPhi(p.MemType(), sm0)
+	sCond := sbHead.AddOp(goir.OpCmpGE, boolT, 0, 0, 0, 0, siPhi.ID(), sc0.ID())
+	sbHead.Set(goir.If(sCond.ID(), sbBody.BlockID(), sbExit.BlockID()))
+
+	_, sm1 := sbBody.AddMemOp(goir.OpBoundsCheck, smPhi.ID(), 0, 0, 0, nil, siPhi.ID(), sn)
+	siNext := sbBody.AddOp(goir.OpSub, i64, 0, 0, 0, 0, siPhi.ID(), sc1.ID())
+	sbBody.Set(goir.Plain(sbHead.BlockID(),
+		goir.PhiIncoming{Phi: siPhi.ID(), Value: siNext.ID()},
+		goir.PhiIncoming{Phi: smPhi.ID(), Value: sm1.ID()},
+	))
+	sbExit.Set(goir.Ret(sc0.ID()))
+	_ = p.AddFunc(fbSafe)
+
+	// 3. Long transitive chain via endpoint-indexed adjacency + LIFO scope pop check:
+	//    if 0 <= p0 && p0 < p1 && ... && p7 < len(s) { BoundsCheck(p0, len(s)) -> ELIMINATED }
+	//    else { BoundsCheck(p0, len(s)) -> PRESERVED }
+	const chainLen = 8
+	params := make([]goir.TypeID, chainLen+1)
+	params[0] = sliceI64
+	for k := range chainLen {
+		params[k+1] = i64
+	}
+	chainSig := p.AddFuncType(params, []goir.TypeID{i64}, directive.CallConvGo, false)
+	fbCh := p.NewFuncBuilder("example.com/provreg.LongChainAndPop", chainSig)
+	ch0 := fbCh.NewBlock()
+	chIn := fbCh.NewBlock()
+	chOut := fbCh.NewBlock()
+	chMem := fbCh.InitMem()
+	chS := fbCh.Param(0)
+	chLen := ch0.AddOp(goir.OpSliceLen, i64, 0, 0, 0, 0, chS)
+	chZero := ch0.AddConstInt(i64, 0)
+	cond := ch0.AddOp(goir.OpCmpGE, boolT, 0, 0, 0, 0, fbCh.Param(1), chZero.ID())
+	for k := 1; k < chainLen; k++ {
+		step := ch0.AddOp(goir.OpCmpLT, boolT, 0, 0, 0, 0, fbCh.Param(k), fbCh.Param(k+1))
+		cond = ch0.AddOp(goir.OpAnd, boolT, 0, 0, 0, 0, cond.ID(), step.ID())
+	}
+	lastStep := ch0.AddOp(goir.OpCmpLT, boolT, 0, 0, 0, 0, fbCh.Param(chainLen), chLen.ID())
+	cond = ch0.AddOp(goir.OpAnd, boolT, 0, 0, 0, 0, cond.ID(), lastStep.ID())
+	ch0.Set(goir.If(cond.ID(), chIn.BlockID(), chOut.BlockID()))
+
+	_, _ = chIn.AddMemOp(goir.OpBoundsCheck, chMem, 0, 0, 0, nil, fbCh.Param(1), chLen.ID())
+	chIn.Set(goir.Ret(fbCh.Param(1)))
+
+	_, _ = chOut.AddMemOp(goir.OpBoundsCheck, chMem, 0, 0, 0, nil, fbCh.Param(1), chLen.ID())
+	chOut.Set(goir.Ret(chZero.ID()))
+	_ = p.AddFunc(fbCh)
+	p.Freeze()
+
+	work := p.Derive()
+	if err := prove.Run(work, prove.Options{Cache: &ssa.Cache{}}); err != nil {
+		t.Fatalf("prove.Run failed: %v", err)
+	}
+	if err := work.Verify(); err != nil {
+		t.Fatalf("work.Verify failed: %v", err)
+	}
+
+	if !strings.Contains(work.Func("example.com/provreg.UnsafeDescMinInt").String(), "BoundsCheck") {
+		t.Fatalf("UnsafeDescMinInt MUST preserve BoundsCheck when limit could be math.MinInt64:\n%s",
+			work.Func("example.com/provreg.UnsafeDescMinInt").String())
+	}
+	if strings.Contains(work.Func("example.com/provreg.SafeDescGuarded").String(), "BoundsCheck") {
+		t.Fatalf("SafeDescGuarded should eliminate BoundsCheck when limit > math.MinInt64:\n%s",
+			work.Func("example.com/provreg.SafeDescGuarded").String())
+	}
+	chDump := work.Func("example.com/provreg.LongChainAndPop").String()
+	if got := strings.Count(chDump, "BoundsCheck"); got != 1 {
+		t.Fatalf("LongChainAndPop should eliminate true-branch check and keep false-branch check (want 1, got %d):\n%s", got, chDump)
+	}
+}

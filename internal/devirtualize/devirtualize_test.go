@@ -397,36 +397,102 @@ func TestDevirtualizeHigherOrderStaticCallbackSpecialization(t *testing.T) {
 	_ = userPkg.AddFunc(cbFB)
 	userPkg.Freeze()
 
-	facts := ipa.Analyze([]*goir.RawSummary{
-		{
-			PkgPath: "std/sort",
-			Funcs: []goir.FuncSummary{
-				{Sym: "std/sort.Apply", HasIndirectCall: true},
-			},
-		},
-		{
-			PkgPath: "example.com/user",
-			Funcs: []goir.FuncSummary{
-				{
-					Sym:         "example.com/user.CallPure",
-					IsRoot:      true,
-					DirectCalls: []string{"std/sort.Apply"},
-					DataRefs:    []string{"example.com/user.PureCallback"},
+	stdApply := stdPkg.Func("std/sort.Apply")
+	applyBodyHash := goir.FuncBodyHash(stdApply)
+
+	makeFacts := func(recordCandidate bool, bodyHash [32]byte) *ipa.ProgramFacts {
+		return ipa.Analyze([]*goir.RawSummary{
+			{
+				PkgPath: "std/sort",
+				Funcs: []goir.FuncSummary{
+					{
+						Sym:             "std/sort.Apply",
+						HasIndirectCall: true,
+						InlineCandidate: recordCandidate,
+						InlineBodyHash:  bodyHash,
+					},
 				},
-				{
-					Sym:         "example.com/user.CallBlocking",
-					IsRoot:      true,
-					DirectCalls: []string{"std/sort.Apply"},
-					DataRefs:    []string{"example.com/user.BlockingCallback"},
-				},
-				{Sym: "example.com/user.PureCallback"},
-				{Sym: "example.com/user.BlockingCallback", LocalSuspend: true},
 			},
-		},
-	}, ipa.PlanOptions{EntryID: "example.com/user", KeepAllSafeStd: []string{"std/sort"}})
+			{
+				PkgPath: "example.com/user",
+				Funcs: []goir.FuncSummary{
+					{
+						Sym:         "example.com/user.CallPure",
+						IsRoot:      true,
+						DirectCalls: []string{"std/sort.Apply"},
+						DataRefs:    []string{"example.com/user.PureCallback"},
+					},
+					{
+						Sym:         "example.com/user.CallBlocking",
+						IsRoot:      true,
+						DirectCalls: []string{"std/sort.Apply"},
+						DataRefs:    []string{"example.com/user.BlockingCallback"},
+					},
+					{Sym: "example.com/user.PureCallback"},
+					{Sym: "example.com/user.BlockingCallback", LocalSuspend: true},
+				},
+			},
+		}, ipa.PlanOptions{EntryID: "example.com/user", KeepAllSafeStd: []string{"std/sort"}})
+	}
+
+	readStd := func(sym string) (goir.Func, bool) {
+		f := stdPkg.Func(sym)
+		return f, f.Valid()
+	}
+
+	// 1. Unrecorded cross-package callee (InlineCandidate == false) MUST NOT specialize.
+	factsUnrecorded := makeFacts(false, [32]byte{})
+	workUnrec := userPkg.Derive()
+	if err := devirtualize.Run(workUnrec, factsUnrecorded, devirtualize.Options{GuardedWPD: true, ReadBody: readStd}); err != nil {
+		t.Fatalf("devirtualize.Run (unrecorded) failed: %v", err)
+	}
+	if !strings.Contains(workUnrec.Func("example.com/user.CallPure").String(), "Call <(int64,mem)> [std/sort.Apply]") {
+		t.Fatalf("unrecorded cross-pkg std/sort.Apply must NOT specialize (SliceHash soundness):\n%s",
+			workUnrec.Func("example.com/user.CallPure").String())
+	}
+
+	// 2. Stale/mismatched InlineBodyHash MUST NOT specialize.
+	badHash := applyBodyHash
+	badHash[0] ^= 0xff
+	factsStale := makeFacts(true, badHash)
+	workStale := userPkg.Derive()
+	if err := devirtualize.Run(workStale, factsStale, devirtualize.Options{GuardedWPD: true, ReadBody: readStd}); err != nil {
+		t.Fatalf("devirtualize.Run (stale hash) failed: %v", err)
+	}
+	if !strings.Contains(workStale.Func("example.com/user.CallPure").String(), "Call <(int64,mem)> [std/sort.Apply]") {
+		t.Fatalf("mismatched InlineBodyHash must refuse cross-pkg specialization:\n%s",
+			workStale.Func("example.com/user.CallPure").String())
+	}
+
+	// 3. Cross-package callee marked PolicySkipCrossInl MUST NOT specialize even with matching hash.
+	skipPkg := goir.NewPackage("std/sort", 8, 8)
+	sI64 := skipPkg.AddBasicType(goir.TypeInt64)
+	sCbT := skipPkg.AddFuncType([]goir.TypeID{sI64}, []goir.TypeID{sI64}, directive.CallConvGo, false)
+	sSig := skipPkg.AddFuncType([]goir.TypeID{sI64, sCbT}, []goir.TypeID{sI64}, directive.CallConvGo, false)
+	sfb := skipPkg.NewFuncBuilder("std/sort.Apply", sSig)
+	sfb.AddPolicy(goir.PolicySkipCrossInl)
+	sb0 := sfb.NewBlock()
+	sRes, _ := sb0.AddMemOp(goir.OpCallIndirect, sfb.InitMem(), 0, 0, 0, []goir.TypeID{sI64}, sfb.Param(1), sfb.Param(0))
+	sb0.Set(goir.Ret(sRes[0].ID()))
+	skipApply := skipPkg.AddFunc(sfb)
+	skipPkg.Freeze()
+	factsSkip := makeFacts(true, goir.FuncBodyHash(skipApply))
+	workSkip := userPkg.Derive()
+	if err := devirtualize.Run(workSkip, factsSkip, devirtualize.Options{
+		GuardedWPD: true,
+		ReadBody:   func(sym string) (goir.Func, bool) { f := skipPkg.Func(sym); return f, f.Valid() },
+	}); err != nil {
+		t.Fatalf("devirtualize.Run (SkipCrossPkgInline) failed: %v", err)
+	}
+	if !strings.Contains(workSkip.Func("example.com/user.CallPure").String(), "Call <(int64,mem)> [std/sort.Apply]") {
+		t.Fatalf("PolicySkipCrossInl cross-pkg callee must NOT specialize:\n%s",
+			workSkip.Func("example.com/user.CallPure").String())
+	}
+
+	// 4. Recorded InlineCandidate with matching InlineBodyHash DOES specialize into caller pkg.
+	facts := makeFacts(true, applyBodyHash)
 
 	// Verify MaySuspendWithStaticParams directly.
-	stdApply := stdPkg.Func("std/sort.Apply")
 	if devirtualize.MaySuspendWithStaticParams(stdApply, map[int]string{1: "example.com/user.PureCallback"}, facts) {
 		t.Fatal("expected std/sort.Apply with PureCallback to be non-suspending")
 	}
@@ -437,10 +503,7 @@ func TestDevirtualizeHigherOrderStaticCallbackSpecialization(t *testing.T) {
 	work := userPkg.Derive()
 	err := devirtualize.Run(work, facts, devirtualize.Options{
 		GuardedWPD: true,
-		ReadBody: func(sym string) (goir.Func, bool) {
-			f := stdPkg.Func(sym)
-			return f, f.Valid()
-		},
+		ReadBody:   readStd,
 	})
 	if err != nil {
 		t.Fatalf("devirtualize.Run failed: %v", err)
@@ -486,5 +549,75 @@ func TestDevirtualizeHigherOrderStaticCallbackSpecialization(t *testing.T) {
 	}
 	if !strings.Contains(specDump, "Call <(int64,mem)> [example.com/user.PureCallback]") {
 		t.Fatalf("specialized clone must call PureCallback directly:\n%s", specDump)
+	}
+}
+
+func TestDevirtualizeCrossPackageMethodSigAndUnknownSkip(t *testing.T) {
+	// External package defines (*Box).Get(*int64, int64) int64.
+	extPkg := goir.NewPackage("example.com/ext", 8, 8)
+	eI64 := extPkg.AddBasicType(goir.TypeInt64)
+	ePtrI64 := extPkg.AddPointerType(eI64)
+	eSig := extPkg.AddFuncType([]goir.TypeID{ePtrI64, eI64}, []goir.TypeID{eI64}, directive.CallConvGo, false)
+	efb := extPkg.NewFuncBuilder("(*example.com/ext.Box).Get", eSig)
+	eb0 := efb.NewBlock()
+	eb0.Set(goir.Ret(efb.Param(1)))
+	_ = extPkg.AddFunc(efb)
+	extPkg.Freeze()
+
+	// Caller package does NOT declare (*ext.Box).Get locally.
+	appPkg := goir.NewPackage("example.com/app", 8, 8)
+	aI64 := appPkg.AddBasicType(goir.TypeInt64)
+	aIface := appPkg.AddInterfaceType("example.com/app.Getter", nil)
+	symSlot := appPkg.AddSymbol("Getter.Get")
+	cSig := appPkg.AddFuncType([]goir.TypeID{aIface, aI64}, []goir.TypeID{aI64}, directive.CallConvGo, false)
+	cfb := appPkg.NewFuncBuilder("example.com/app.CallGet", cSig)
+	cb0 := cfb.NewBlock()
+	res, _ := cb0.AddMemOp(goir.OpIfaceCall, cfb.InitMem(), 0, symSlot, 0, []goir.TypeID{aI64}, cfb.Param(0), cfb.Param(1))
+	cb0.Set(goir.Ret(res[0].ID()))
+	_ = appPkg.AddFunc(cfb)
+	appPkg.Freeze()
+
+	facts := ipa.Analyze([]*goir.RawSummary{
+		{
+			PkgPath: "example.com/ext",
+			Funcs:   []goir.FuncSummary{{Sym: "(*example.com/ext.Box).Get"}},
+		},
+		{
+			PkgPath: "example.com/app",
+			Funcs:   []goir.FuncSummary{{Sym: "example.com/app.CallGet", IsRoot: true, IfaceCallSlots: []string{"Getter.Get"}}},
+			BoxedImpls: []goir.IfaceImpl{
+				{SlotKey: "Getter.Get", ConcreteMethod: "(*example.com/ext.Box).Get"},
+			},
+		},
+	}, ipa.PlanOptions{EntryID: "example.com/app"})
+
+	// 1. Without ReadBody (target signature unavailable): MUST skip rewrite instead of inventing unsafe.Pointer!
+	workNoReader := appPkg.Derive()
+	if err := devirtualize.Run(workNoReader, facts, devirtualize.Options{GuardedWPD: true}); err != nil {
+		t.Fatalf("devirtualize.Run without ReadBody failed: %v", err)
+	}
+	if !strings.Contains(workNoReader.Func("example.com/app.CallGet").String(), "IfaceCall") {
+		t.Fatalf("unknown external target must keep OpIfaceCall instead of fabricating unsafe.Pointer:\n%s",
+			workNoReader.Func("example.com/app.CallGet").String())
+	}
+
+	// 2. With ReadBody: devirtualizes with exact receiver type *int64 (NOT unsafe.Pointer)!
+	workWithReader := appPkg.Derive()
+	err := devirtualize.Run(workWithReader, facts, devirtualize.Options{
+		GuardedWPD: true,
+		ReadBody:   func(sym string) (goir.Func, bool) { f := extPkg.Func(sym); return f, f.Valid() },
+	})
+	if err != nil {
+		t.Fatalf("devirtualize.Run with ReadBody failed: %v", err)
+	}
+	if err := workWithReader.Verify(); err != nil {
+		t.Fatalf("workWithReader.Verify failed: %v", err)
+	}
+	dump := workWithReader.Func("example.com/app.CallGet").String()
+	if strings.Contains(dump, "IfaceCall") || strings.Contains(dump, "unsafe.Pointer") {
+		t.Fatalf("expected devirt with concrete receiver type *int64 (no unsafe.Pointer):\n%s", dump)
+	}
+	if !strings.Contains(dump, "IfaceData <*int64>") || !strings.Contains(dump, "Call <(int64,mem)> [(*example.com/ext.Box).Get]") {
+		t.Fatalf("expected IfaceData <*int64> and direct Call to (*ext.Box).Get:\n%s", dump)
 	}
 }

@@ -344,6 +344,16 @@ func analyzeFunc(pkg *goir.Package, fn goir.Func, facts *ipa.ProgramFacts, opts 
 					addFlow(v.ArgID(ai), vid)
 				}
 
+			case goir.OpSliceMake:
+				// In 2-arg (ptr, len) or 3-arg (ptr, len, cap) header-wrapping forms,
+				// arg0 is an existing backing pointer whose escape/mutation tracks the slice.
+				if v.NumArgs() >= 2 {
+					arg0K := v.Arg(0).Type().Kind()
+					if arg0K == goir.TypePointer || arg0K == goir.TypeUnsafePtr {
+						addFlow(v.ArgID(0), vid)
+					}
+				}
+
 			case goir.OpSliceAppend:
 				if v.NumArgs() > 0 {
 					mutated[v.ArgID(0)] = true
@@ -362,7 +372,8 @@ func analyzeFunc(pkg *goir.Package, fn goir.Func, facts *ipa.ProgramFacts, opts 
 					dst := v.ArgID(0)
 					src := v.ArgID(1)
 					mutated[dst] = true
-					if fn.Value(src).Type().HasPointers() {
+					srcT := fn.Value(src).Type()
+					if srcT.Kind() != goir.TypePointer || srcT.Elem().HasPointers() {
 						recordStore(dst, src)
 					}
 				}
@@ -374,7 +385,17 @@ func analyzeFunc(pkg *goir.Package, fn goir.Func, facts *ipa.ProgramFacts, opts 
 
 			case goir.OpSliceCopy:
 				if v.NumArgs() >= 1 {
-					mutated[v.ArgID(0)] = true
+					dst := v.ArgID(0)
+					mutated[dst] = true
+					if v.NumArgs() >= 2 {
+						src := v.ArgID(1)
+						srcT := fn.Value(src).Type()
+						// Copying between slices with pointer-bearing elements (e.g. copy([]*T, []*T))
+						// transfers stored pointers from src into dst; copying scalar bytes (e.g. string/[]byte) does not.
+						if srcT.Kind() != goir.TypeString && (srcT.Kind() != goir.TypeSlice || srcT.Elem().HasPointers()) {
+							recordStore(dst, src)
+						}
+					}
 				}
 
 			case goir.OpMapAssign:
@@ -392,6 +413,24 @@ func analyzeFunc(pkg *goir.Package, fn goir.Func, facts *ipa.ProgramFacts, opts 
 			case goir.OpChanSend:
 				if v.NumArgs() >= 2 {
 					escapes[v.ArgID(1)] = true
+				}
+
+			case goir.OpChanSelect:
+				// Conservatively treat all select case operands (send values, recv buffers) as escaping and mutated.
+				for ai := range v.NumArgs() {
+					escapes[v.ArgID(ai)] = true
+					mutated[v.ArgID(ai)] = true
+				}
+
+			case goir.OpAtomic:
+				if v.NumArgs() >= 1 {
+					dst := v.ArgID(0)
+					mutated[dst] = true
+					for ai := 1; ai < v.NumArgs(); ai++ {
+						if v.Arg(ai).Type().HasPointers() {
+							recordStore(dst, v.ArgID(ai))
+						}
+					}
 				}
 
 			case goir.OpGoSpawn, goir.OpDeferPush:
@@ -522,13 +561,15 @@ func analyzeFunc(pkg *goir.Package, fn goir.Func, facts *ipa.ProgramFacts, opts 
 		switch origOp {
 		case goir.OpAlloc, goir.OpHeapAlloc:
 			objT := allocElemType(pkg, v)
-			objBytes := int64(0)
-			hasPtrs := true
-			if objT.Valid() {
-				objBytes = objT.Size()
-				hasPtrs = objT.HasPointers()
+			if !objT.Valid() {
+				// Unknown element type/size: conservatively keep on heap and assume pointers.
+				newOp = goir.OpHeapAlloc
+				newFlags &^= goir.FlagNoScan | goir.FlagDStack
+				diagf(opts, "%s: %s escapes to heap (unknown element type)\n", fn.Sym(), allocID)
+				break
 			}
-			if !hasPtrs {
+			objBytes := objT.Size()
+			if !objT.HasPointers() {
 				newFlags |= goir.FlagNoScan
 			} else {
 				newFlags &^= goir.FlagNoScan
@@ -710,20 +751,36 @@ func allocElemType(pkg *goir.Package, v goir.Value) goir.Type {
 	return goir.Type{}
 }
 
+// sliceMakeConstCap extracts the constant backing-array capacity from an
+// OpSliceMake instruction under both supported GoIR operand layouts:
+//   - 1-arg allocating form: OpSliceMake(len)          -> cap = Arg(0)
+//   - 2-arg allocating form: OpSliceMake(len, cap)     -> cap = Arg(1)
+//     (or 2-arg header form OpSliceMake(ptr, len)      -> cap = Arg(1))
+//   - 3-arg cmd/compile form: OpSliceMake(ptr, len, cap) -> cap = Arg(2)
 func sliceMakeConstCap(fn goir.Func, v goir.Value) (int64, bool) {
-	var capArg goir.Value
-	switch {
-	case v.NumArgs() >= 2:
-		capArg = v.Arg(1)
-	case v.NumArgs() == 1:
+	var lenArg, capArg goir.Value
+	switch v.NumArgs() {
+	case 1:
 		capArg = v.Arg(0)
+	case 2:
+		if k := v.Arg(0).Type().Kind(); k != goir.TypePointer && k != goir.TypeUnsafePtr {
+			lenArg = v.Arg(0)
+		}
+		capArg = v.Arg(1)
+	case 3:
+		lenArg = v.Arg(1)
+		capArg = v.Arg(2)
 	default:
 		return 0, false
 	}
-	if capArg.Op() == goir.OpConstInt && capArg.AuxInt() >= 0 {
-		return capArg.AuxInt(), true
+	if capArg.Op() != goir.OpConstInt || capArg.AuxInt() < 0 {
+		return 0, false
 	}
-	return 0, false
+	capN := capArg.AuxInt()
+	if lenArg.Valid() && lenArg.Op() == goir.OpConstInt && lenArg.AuxInt() > capN {
+		return 0, false
+	}
+	return capN, true
 }
 
 func isSmallMapHint(fn goir.Func, v goir.Value) bool {

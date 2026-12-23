@@ -383,3 +383,117 @@ func TestInlineCostBudgetLoopBonusPGOAndGuards(t *testing.T) {
 		t.Fatalf("PGOHotCaller should inline Medium via PGO HotEdges:\n%s", work.Func("example.com/budget.PGOHotCaller").String())
 	}
 }
+
+func TestInlineRejectsUnreachableOnlyBlockRet(t *testing.T) {
+	p := goir.NewPackage("example.com/unreachret", 8, 8)
+	i64 := p.AddBasicType(goir.TypeInt64)
+	sig := p.AddFuncType([]goir.TypeID{i64}, []goir.TypeID{i64}, directive.CallConvGo, false)
+
+	// Callee whose entry block b0 unconditionally panics (BlockExit), while dead
+	// unreachable b1 has BlockRet. ComputeCost must reject it and inline.Run must
+	// skip it rather than returning singleRetBlk == 0 (caller's entry block).
+	cfb := p.NewFuncBuilder("example.com/unreachret.AlwaysPanic", sig)
+	cb0 := cfb.NewBlock()
+	cbDead := cfb.NewBlock()
+	cx := cfb.Param(0)
+	cb0.Set(goir.Exit(cx))
+	cDead := cbDead.AddConstInt(i64, 99)
+	cbDead.Set(goir.Ret(cDead.ID()))
+	panicFn := p.AddFunc(cfb)
+
+	if cost := inline.ComputeCost(panicFn); cost >= 0 {
+		t.Fatalf("ComputeCost must reject callee with only unreachable BlockRet, got %d", cost)
+	}
+
+	symPanic := p.AddSymbol("example.com/unreachret.AlwaysPanic")
+	fb := p.NewFuncBuilder("example.com/unreachret.Caller", sig)
+	b0 := fb.NewBlock()
+	res, _ := b0.AddCall(fb.InitMem(), symPanic, []goir.TypeID{i64}, fb.Param(0))
+	b0.Set(goir.Ret(res[0].ID()))
+	_ = p.AddFunc(fb)
+	p.Freeze()
+
+	work := p.Derive()
+	if err := inline.Run(work, nil, inline.Options{Cache: &ssa.Cache{}}); err != nil {
+		t.Fatalf("inline.Run failed: %v", err)
+	}
+	if err := work.Verify(); err != nil {
+		t.Fatalf("work.Verify failed: %v", err)
+	}
+	if !strings.Contains(work.Func("example.com/unreachret.Caller").String(), "example.com/unreachret.AlwaysPanic") {
+		t.Fatalf("callee with no reachable BlockRet must NOT be inlined:\n%s",
+			work.Func("example.com/unreachret.Caller").String())
+	}
+}
+
+func TestInlineMemoizesCrossPkgCalleeLookup(t *testing.T) {
+	q := goir.NewPackage("example.com/qmemo", 8, 8)
+	qi64 := q.AddBasicType(goir.TypeInt64)
+	qSig := q.AddFuncType([]goir.TypeID{qi64}, []goir.TypeID{qi64}, directive.CallConvGo, false)
+	qfb := q.NewFuncBuilder("example.com/qmemo.Inc", qSig)
+	qb0 := qfb.NewBlock()
+	qc1 := qb0.AddConstInt(qi64, 1)
+	qSum := qb0.AddOp(goir.OpAdd, qi64, 0, 0, 0, 0, qfb.Param(0), qc1.ID())
+	qb0.Set(goir.Ret(qSum.ID()))
+	qInc := q.AddFunc(qfb)
+	q.Freeze()
+
+	p := goir.NewPackage("example.com/pmemo", 8, 8)
+	pi64 := p.AddBasicType(goir.TypeInt64)
+	pSig := p.AddFuncType([]goir.TypeID{pi64}, []goir.TypeID{pi64}, directive.CallConvGo, false)
+	symInc := p.AddSymbol("example.com/qmemo.Inc")
+
+	// Two callers making 4 total calls to example.com/qmemo.Inc.
+	for _, name := range []string{"example.com/pmemo.CallerA", "example.com/pmemo.CallerB"} {
+		fb := p.NewFuncBuilder(name, pSig)
+		b0 := fb.NewBlock()
+		r1, m1 := b0.AddCall(fb.InitMem(), symInc, []goir.TypeID{pi64}, fb.Param(0))
+		r2, _ := b0.AddCall(m1.ID(), symInc, []goir.TypeID{pi64}, r1[0].ID())
+		b0.Set(goir.Ret(r2[0].ID()))
+		_ = p.AddFunc(fb)
+	}
+	p.Freeze()
+
+	var salt [32]byte
+	facts := ipa.NewFactsFromSummaries([]*goir.RawSummary{
+		{
+			PkgPath: "example.com/pmemo",
+			Funcs: []goir.FuncSummary{
+				{Sym: "example.com/pmemo.CallerA", DirectCalls: []string{"example.com/qmemo.Inc"}},
+				{Sym: "example.com/pmemo.CallerB", DirectCalls: []string{"example.com/qmemo.Inc"}},
+			},
+		},
+		{
+			PkgPath: "example.com/qmemo",
+			Funcs: []goir.FuncSummary{{
+				Sym:             "example.com/qmemo.Inc",
+				InlineCandidate: true,
+				InlineBodyHash:  goir.FuncBodyHash(qInc),
+			}},
+		},
+	}, salt)
+
+	readCalls := 0
+	work := p.Derive()
+	err := inline.Run(work, facts, inline.Options{
+		ReadBody: func(sym string) (goir.Func, bool) {
+			readCalls++
+			f := q.Func(sym)
+			return f, f.Valid()
+		},
+	})
+	if err != nil {
+		t.Fatalf("inline.Run failed: %v", err)
+	}
+	if err := work.Verify(); err != nil {
+		t.Fatalf("work.Verify failed: %v", err)
+	}
+	if readCalls != 1 {
+		t.Fatalf("expected ReadBody to be memoized to 1 call across 4 call sites, got %d", readCalls)
+	}
+	for _, name := range []string{"example.com/pmemo.CallerA", "example.com/pmemo.CallerB"} {
+		if strings.Contains(work.Func(name).String(), "example.com/qmemo.Inc") {
+			t.Fatalf("expected %s to inline all calls to qmemo.Inc:\n%s", name, work.Func(name).String())
+		}
+	}
+}

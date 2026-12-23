@@ -442,3 +442,119 @@ func TestEscapeSmallMapSliceClosureBoxAndLoopCarried(t *testing.T) {
 	}
 	_ = strings.Contains(fn.String(), "AllKinds")
 }
+
+func TestEscapeSliceCopyChanSelectAtomicThreeArgSliceMakeAndUnknownAlloc(t *testing.T) {
+	p := goir.NewPackage("example.com/escbugs", 8, 8)
+	i64 := p.AddBasicType(goir.TypeInt64)
+	uptr := p.AddBasicType(goir.TypeUnsafePtr)
+	ptrI64 := p.AddPointerType(i64)
+	ptrPtrI64 := p.AddPointerType(ptrI64)
+	slicePtrI64 := p.AddSliceType(ptrI64)
+	sliceI64 := p.AddSliceType(i64)
+
+	// 1. OpSliceCopy(dst, src) with pointer elements:
+	//    p := new(int64); src := make([]*int64, 1); src[0] = p;
+	//    dst := make([]*int64, 1); copy(dst, src); return dst
+	//    p MUST escape (stay OpHeapAlloc) because copy transfers p into returned dst!
+	copySig := p.AddFuncType(nil, []goir.TypeID{slicePtrI64}, directive.CallConvGo, false)
+	fbCopy := p.NewFuncBuilder("example.com/escbugs.SliceCopyPtrEscape", copySig)
+	bC := fbCopy.NewBlock()
+	c0 := bC.AddConstInt(i64, 0)
+	c1 := bC.AddConstInt(i64, 1)
+	pRes, mc1 := bC.AddMemOp(goir.OpHeapAlloc, fbCopy.InitMem(), 0, 0, i64, []goir.TypeID{ptrI64})
+	pAllocID := pRes[0].Arg(0).ID()
+	srcRes, mc2 := bC.AddMemOp(goir.OpSliceMake, mc1.ID(), 0, 0, slicePtrI64, []goir.TypeID{slicePtrI64}, c1.ID())
+	srcIdx := bC.AddOp(goir.OpIndexAddr, ptrPtrI64, 0, 0, 0, 0, srcRes[0].ID(), c0.ID())
+	_, mc3 := bC.AddMemOp(goir.OpStore, mc2.ID(), 0, 0, 0, nil, srcIdx.ID(), pRes[0].ID())
+	dstRes, mc4 := bC.AddMemOp(goir.OpSliceMake, mc3.ID(), 0, 0, slicePtrI64, []goir.TypeID{slicePtrI64}, c1.ID())
+	_, _ = bC.AddMemOp(goir.OpSliceCopy, mc4.ID(), 0, 0, 0, nil, dstRes[0].ID(), srcRes[0].ID())
+	bC.Set(goir.Ret(dstRes[0].ID()))
+	_ = p.AddFunc(fbCopy)
+
+	// 2. OpChanSelect & OpAtomic escape:
+	//    - allocation passed to OpChanSelect MUST stay OpHeapAlloc.
+	//    - allocation stored via OpAtomic into OpParam **int64 MUST stay OpHeapAlloc.
+	selSig := p.AddFuncType([]goir.TypeID{ptrPtrI64}, nil, directive.CallConvGo, false)
+	fbSel := p.NewFuncBuilder("example.com/escbugs.SelectAndAtomic", selSig)
+	bS := fbSel.NewBlock()
+	selAlloc, ms1 := bS.AddMemOp(goir.OpHeapAlloc, fbSel.InitMem(), 0, 0, i64, []goir.TypeID{ptrI64})
+	selAllocID := selAlloc[0].Arg(0).ID()
+	_, ms2 := bS.AddMemOp(goir.OpChanSelect, ms1.ID(), 0, 0, 0, nil, selAlloc[0].ID())
+	atomAlloc, ms3 := bS.AddMemOp(goir.OpHeapAlloc, ms2.ID(), 0, 0, i64, []goir.TypeID{ptrI64})
+	atomAllocID := atomAlloc[0].Arg(0).ID()
+	_, _ = bS.AddMemOp(goir.OpAtomic, ms3.ID(), 0, 0, 0, nil, fbSel.Param(0), atomAlloc[0].ID())
+	bS.Set(goir.Ret())
+	_ = p.AddFunc(fbSel)
+
+	// 3. 3-arg cmd/compile OpSliceMake(ptr, len, cap):
+	//    - small len=4, huge cap=100000 (>64 KiB): MUST NOT be tagged FlagDStack!
+	//    - returning OpSliceMake(ptr, 4, 8): backing ptr MUST escape (OpHeapAlloc)!
+	//    - non-escaping OpSliceMake(ptr, 2, 4): gets FlagDStack | FlagNoScan!
+	smSig := p.AddFuncType(nil, []goir.TypeID{sliceI64}, directive.CallConvGo, false)
+	fbSM := p.NewFuncBuilder("example.com/escbugs.ThreeArgSliceMake", smSig)
+	bSM := fbSM.NewBlock()
+	lenSmall := bSM.AddConstInt(i64, 4)
+	capHuge := bSM.AddConstInt(i64, 100000)
+	capSmall := bSM.AddConstInt(i64, 8)
+	nilBase := bSM.AddConstNil(ptrI64)
+
+	hugeRes, msm1 := bSM.AddMemOp(goir.OpSliceMake, fbSM.InitMem(), 0, 0, sliceI64, []goir.TypeID{sliceI64}, nilBase.ID(), lenSmall.ID(), capHuge.ID())
+	hugeSliceID := hugeRes[0].Arg(0).ID()
+
+	smallRes, msm2 := bSM.AddMemOp(goir.OpSliceMake, msm1.ID(), 0, 0, sliceI64, []goir.TypeID{sliceI64}, nilBase.ID(), lenSmall.ID(), capSmall.ID())
+	smallSliceID := smallRes[0].Arg(0).ID()
+
+	backingRes, msm3 := bSM.AddMemOp(goir.OpHeapAlloc, msm2.ID(), 0, 0, i64, []goir.TypeID{ptrI64})
+	backingAllocID := backingRes[0].Arg(0).ID()
+	retSlice, _ := bSM.AddMemOp(goir.OpSliceMake, msm3.ID(), 0, 0, sliceI64, []goir.TypeID{sliceI64}, backingRes[0].ID(), lenSmall.ID(), capSmall.ID())
+	bSM.Set(goir.Ret(retSlice[0].ID()))
+	_ = p.AddFunc(fbSM)
+
+	// 4. OpHeapAlloc with invalid/missing element type (AuxType=0, result=unsafe.Pointer):
+	//    MUST stay OpHeapAlloc (never promoted with objBytes == 0).
+	unkSig := p.AddFuncType(nil, nil, directive.CallConvGo, false)
+	fbUnk := p.NewFuncBuilder("example.com/escbugs.UnknownElemAlloc", unkSig)
+	bU := fbUnk.NewBlock()
+	unkRes, _ := bU.AddMemOp(goir.OpHeapAlloc, fbUnk.InitMem(), 0, 0, 0, []goir.TypeID{uptr})
+	unkAllocID := unkRes[0].Arg(0).ID()
+	bU.Set(goir.Ret())
+	_ = p.AddFunc(fbUnk)
+	p.Freeze()
+
+	work := p.Derive()
+	if err := escape.Run(work, nil, escape.Options{Cache: &ssa.Cache{}}); err != nil {
+		t.Fatalf("escape.Run failed: %v", err)
+	}
+	if err := work.Verify(); err != nil {
+		t.Fatalf("work.Verify failed: %v", err)
+	}
+
+	if got := work.Func("example.com/escbugs.SliceCopyPtrEscape").Value(pAllocID); got.Op() != goir.OpHeapAlloc {
+		t.Fatalf("pointer copied into returned slice via OpSliceCopy MUST stay OpHeapAlloc, got %s", got.Op())
+	}
+
+	fnSel := work.Func("example.com/escbugs.SelectAndAtomic")
+	if got := fnSel.Value(selAllocID); got.Op() != goir.OpHeapAlloc {
+		t.Fatalf("allocation passed to OpChanSelect MUST stay OpHeapAlloc, got %s", got.Op())
+	}
+	if got := fnSel.Value(atomAllocID); got.Op() != goir.OpHeapAlloc {
+		t.Fatalf("allocation stored into param via OpAtomic MUST stay OpHeapAlloc, got %s", got.Op())
+	}
+
+	fnSM := work.Func("example.com/escbugs.ThreeArgSliceMake")
+	if fnSM.Value(hugeSliceID).UsesDStack() {
+		t.Fatalf("3-arg OpSliceMake(ptr, 4, 100000) exceeds 64 KiB cap and must NOT get FlagDStack")
+	}
+	if !fnSM.Value(smallSliceID).UsesDStack() || !fnSM.Value(smallSliceID).IsNoScan() {
+		t.Fatalf("non-escaping 3-arg OpSliceMake(ptr, 4, 8) should get FlagDStack|FlagNoScan, got %#x", fnSM.Value(smallSliceID).Flags())
+	}
+	if fnSM.Value(backingAllocID).Op() != goir.OpHeapAlloc {
+		t.Fatalf("backing ptr wrapped in returned 3-arg OpSliceMake MUST escape (OpHeapAlloc), got %s", fnSM.Value(backingAllocID).Op())
+	}
+
+	vUnk := work.Func("example.com/escbugs.UnknownElemAlloc").Value(unkAllocID)
+	if vUnk.Op() != goir.OpHeapAlloc || vUnk.IsNoScan() || vUnk.UsesDStack() {
+		t.Fatalf("unknown-elem OpHeapAlloc must stay OpHeapAlloc without FlagNoScan/FlagDStack, got op=%s flags=%#x",
+			vUnk.Op(), vUnk.Flags())
+	}
+}

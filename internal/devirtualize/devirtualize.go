@@ -167,11 +167,15 @@ func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) error {
 
 type monoRewrite struct {
 	targetSym string
+	recvType  goir.Type
+	crossPkg  bool
 	isFactory bool
 }
 
 type biRewrite struct {
-	targets [2]string
+	targets   [2]string
+	recvTypes [2]goir.Type
+	crossPkgs [2]bool
 }
 
 type specCandidate struct {
@@ -217,11 +221,16 @@ func analyzeFunc(pkg *goir.Package, fn goir.Func, facts *ipa.ProgramFacts, opts 
 				// 1. Check factory-return devirtualization first (receiver came from a factory OpCall).
 				if factorySym, ok := receiverFactorySym(v.Arg(0)); ok {
 					if targetSym, found := facts.FactoryMethodForPkg(pkgPath, factorySym, slotKey); found {
-						if isCallSigCompatible(pkg, v, targetSym) {
+						if recvT, crossPkg, ok := resolveMethodTarget(pkg, v, targetSym, opts.ReadBody); ok {
 							if plan.monoSites == nil {
 								plan.monoSites = make(map[uint32]monoRewrite)
 							}
-							plan.monoSites[uint32(v.ID())] = monoRewrite{targetSym: targetSym, isFactory: true}
+							plan.monoSites[uint32(v.ID())] = monoRewrite{
+								targetSym: targetSym,
+								recvType:  recvT,
+								crossPkg:  crossPkg,
+								isFactory: true,
+							}
 							continue
 						}
 					}
@@ -230,20 +239,30 @@ func analyzeFunc(pkg *goir.Package, fn goir.Func, facts *ipa.ProgramFacts, opts 
 				// 2. Check closed-world RTA monomorphic / bimorphic slot facts.
 				sf := facts.IfaceSlotForPkg(pkgPath, slotKey)
 				if monoSym, ok := sf.MonomorphicTarget(); ok {
-					if isCallSigCompatible(pkg, v, monoSym) {
+					if recvT, crossPkg, ok := resolveMethodTarget(pkg, v, monoSym, opts.ReadBody); ok {
 						if plan.monoSites == nil {
 							plan.monoSites = make(map[uint32]monoRewrite)
 						}
-						plan.monoSites[uint32(v.ID())] = monoRewrite{targetSym: monoSym}
+						plan.monoSites[uint32(v.ID())] = monoRewrite{
+							targetSym: monoSym,
+							recvType:  recvT,
+							crossPkg:  crossPkg,
+						}
 					}
 					continue
 				}
 				if biSyms, ok := sf.BimorphicTargets(); ok {
-					if isCallSigCompatible(pkg, v, biSyms[0]) && isCallSigCompatible(pkg, v, biSyms[1]) {
+					recv0, cp0, ok0 := resolveMethodTarget(pkg, v, biSyms[0], opts.ReadBody)
+					recv1, cp1, ok1 := resolveMethodTarget(pkg, v, biSyms[1], opts.ReadBody)
+					if ok0 && ok1 {
 						if plan.biSites == nil {
 							plan.biSites = make(map[uint32]biRewrite)
 						}
-						plan.biSites[uint32(v.ID())] = biRewrite{targets: biSyms}
+						plan.biSites[uint32(v.ID())] = biRewrite{
+							targets:   biSyms,
+							recvTypes: [2]goir.Type{recv0, recv1},
+							crossPkgs: [2]bool{cp0, cp1},
+						}
 					}
 				}
 
@@ -270,11 +289,14 @@ func analyzeFunc(pkg *goir.Package, fn goir.Func, facts *ipa.ProgramFacts, opts 
 				if len(staticParams) == 0 {
 					continue
 				}
-				callee, crossPkg, found := resolveHigherOrderCallee(pkg, calleeSym, opts.ReadBody)
-				if !found || !callee.IsDefined() || callee.HasUintptrEscapes() {
+				callee, crossPkg, found := resolveHigherOrderCallee(pkg, calleeSym, facts, opts.ReadBody)
+				if !found || !callee.IsDefined() || callee.IsNoInline() || callee.HasUintptrEscapes() {
 					continue
 				}
-				if !hasCompatibleIndirectCallOnParams(pkg, callee, staticParams) {
+				if crossPkg && callee.SkipCrossPkgInline() {
+					continue
+				}
+				if !hasCompatibleIndirectCallOnParams(pkg, callee, staticParams, opts.ReadBody) {
 					continue
 				}
 				if MaySuspendWithStaticParams(callee, staticParams, facts) {
@@ -328,19 +350,42 @@ func staticFuncArgSym(arg goir.Value) (string, bool) {
 	return "", false
 }
 
-func resolveHigherOrderCallee(pkg *goir.Package, sym string, readBody func(string) (goir.Func, bool)) (goir.Func, bool, bool) {
+// resolveHigherOrderCallee resolves a higher-order callee body for caller-local
+// specialization. Cross-package bodies MUST pass the exact same IPA
+// InlineCandidate + FuncBodyHash gate as internal/inline so every cloned
+// cross-package body is covered by ProgramFacts.SliceHash and integrity-checked.
+func resolveHigherOrderCallee(
+	pkg *goir.Package,
+	sym string,
+	facts *ipa.ProgramFacts,
+	readBody func(string) (goir.Func, bool),
+) (goir.Func, bool, bool) {
 	if f := pkg.Func(sym); f.Valid() {
 		return f, false, true
 	}
-	if readBody != nil {
-		if f, ok := readBody(sym); ok && f.Valid() {
-			return f, true, true
-		}
+	if readBody == nil || facts == nil {
+		return goir.Func{}, true, false
 	}
-	return goir.Func{}, false, false
+	cand, recorded := facts.InlineCandidate(sym)
+	if !recorded || cand.InlineBodyHash == ([32]byte{}) {
+		return goir.Func{}, true, false
+	}
+	f, ok := readBody(sym)
+	if !ok || !f.Valid() || !f.IsDefined() {
+		return goir.Func{}, true, false
+	}
+	if goir.FuncBodyHash(f) != cand.InlineBodyHash {
+		return goir.Func{}, true, false
+	}
+	return f, true, true
 }
 
-func hasCompatibleIndirectCallOnParams(pkg *goir.Package, fn goir.Func, staticParams map[int]string) bool {
+func hasCompatibleIndirectCallOnParams(
+	pkg *goir.Package,
+	fn goir.Func,
+	staticParams map[int]string,
+	readBody func(string) (goir.Func, bool),
+) bool {
 	found := false
 	for bi := range fn.NumBlocks() {
 		b := fn.BlockAt(bi)
@@ -350,7 +395,7 @@ func hasCompatibleIndirectCallOnParams(pkg *goir.Package, fn goir.Func, staticPa
 				calleeVal := v.Arg(0)
 				if calleeVal.Op() == goir.OpParam {
 					if cbSym, ok := staticParams[int(calleeVal.AuxInt())]; ok {
-						if !isIndirectRewriteSigCompatible(pkg, v, cbSym) {
+						if !isIndirectRewriteSigCompatible(pkg, v, cbSym, readBody) {
 							return false
 						}
 						found = true
@@ -362,10 +407,20 @@ func hasCompatibleIndirectCallOnParams(pkg *goir.Package, fn goir.Func, staticPa
 	return found
 }
 
-func isIndirectRewriteSigCompatible(pkg *goir.Package, call goir.Value, targetSym string) bool {
+func isIndirectRewriteSigCompatible(
+	pkg *goir.Package,
+	call goir.Value,
+	targetSym string,
+	readBody func(string) (goir.Func, bool),
+) bool {
 	callee := pkg.Func(targetSym)
+	if !callee.Valid() && readBody != nil {
+		if f, ok := readBody(targetSym); ok && f.Valid() {
+			callee = f
+		}
+	}
 	if !callee.Valid() {
-		return true
+		return false
 	}
 	sig := callee.Sig()
 	if sig.NumParams() != call.NumArgs()-1 {
@@ -416,20 +471,39 @@ func sigMatchesDirectCall(callee goir.Func, call goir.Value) bool {
 	return true
 }
 
-func isCallSigCompatible(pkg *goir.Package, call goir.Value, targetSym string) bool {
+// resolveMethodTarget resolves targetSym's concrete function signature (from
+// pkg or readBody), verifies exact parameter/result compatibility with call,
+// and ensures the receiver type can be mapped into pkg without fabricating
+// unsafe.Pointer. Returns (recvType, crossPkg, true) on success.
+func resolveMethodTarget(
+	pkg *goir.Package,
+	call goir.Value,
+	targetSym string,
+	readBody func(string) (goir.Func, bool),
+) (recvType goir.Type, crossPkg bool, ok bool) {
+	if call.NumArgs() < 1 {
+		return goir.Type{}, false, false
+	}
 	callee := pkg.Func(targetSym)
 	if !callee.Valid() {
-		// External / cross-package target: VerifyCalls skips external symbols.
-		return call.NumArgs() >= 1
+		if readBody == nil {
+			return goir.Type{}, false, false
+		}
+		f, found := readBody(targetSym)
+		if !found || !f.Valid() {
+			return goir.Type{}, false, false
+		}
+		callee = f
+		crossPkg = true
 	}
 	sig := callee.Sig()
 	if sig.NumParams() != call.NumArgs() {
-		return false
+		return goir.Type{}, false, false
 	}
 	// Non-receiver args must match target method signature identically.
 	for i := 1; i < sig.NumParams(); i++ {
 		if !sig.Param(i).Identical(call.Arg(i).Type()) {
-			return false
+			return goir.Type{}, false, false
 		}
 	}
 	nRes := 0
@@ -437,21 +511,26 @@ func isCallSigCompatible(pkg *goir.Package, call goir.Value, targetSym string) b
 		nRes = call.Type().NumTupleElems() - 1
 	}
 	if sig.NumResults() != nRes {
-		return false
+		return goir.Type{}, false, false
 	}
 	for i := range nRes {
 		if !sig.Result(i).Identical(call.Type().TupleElem(i)) {
-			return false
+			return goir.Type{}, false, false
 		}
 	}
-	return true
+	recvT := sig.Param(0)
+	if crossPkg && !canMapType(pkg, recvT) {
+		return goir.Type{}, false, false
+	}
+	return recvT, crossPkg, true
 }
 
-func receiverTypeForTarget(pkg *goir.Package, targetSym string) goir.TypeID {
-	if callee := pkg.Func(targetSym); callee.Valid() && callee.Sig().NumParams() > 0 {
-		return callee.Sig().ParamID(0)
+func mapReceiverTypeID(pkg *goir.Package, recvType goir.Type, crossPkg bool) goir.TypeID {
+	tid, ok := mapTypeForSpec(pkg, recvType, crossPkg)
+	if !ok {
+		panic("devirtualize: pre-verified receiver type failed to map into package")
 	}
-	return findOrAddBasicType(pkg, goir.TypeUnsafePtr)
+	return tid
 }
 
 func findOrAddBasicType(pkg *goir.Package, kind goir.TypeKind) goir.TypeID {
@@ -496,7 +575,7 @@ func applyInPlaceRewrites(
 			key := uint32(vid)
 			if mw, ok := monoSites[key]; ok {
 				symID := pkg.AddSymbol(mw.targetSym)
-				recvTID := receiverTypeForTarget(pkg, mw.targetSym)
+				recvTID := mapReceiverTypeID(pkg, mw.recvType, mw.crossPkg)
 				ifc := v.Arg(0)
 				recv := v.InsertBefore(goir.OpIfaceData, recvTID, 0, 0, 0, ifc.ID())
 				v.Rewrite(goir.OpCall, symID, false)
@@ -697,7 +776,7 @@ func rebuildWithBimorphicDiamonds(
 				curBlk.Set(goir.If(cmp1.ID(), bFast1.BlockID(), bCheck2.BlockID()))
 
 				// Fast path 1: direct OpCall sym1
-				recv1 := bFast1.AddOp(goir.OpIfaceData, receiverTypeForTarget(pkg, sym1), noMem, 0, 0, 0, ifc.ID())
+				recv1 := bFast1.AddOp(goir.OpIfaceData, mapReceiverTypeID(pkg, bw.recvTypes[0], bw.crossPkgs[0]), noMem, 0, 0, 0, ifc.ID())
 				callArgs1 := makeSlice(noMem, 1+len(methodArgs))
 				callArgs1[0] = recv1.ID()
 				copy(callArgs1[1:], methodArgs)
@@ -710,7 +789,7 @@ func rebuildWithBimorphicDiamonds(
 				bCheck2.Set(goir.If(cmp2.ID(), bFast2.BlockID(), bFallback.BlockID()))
 
 				// Fast path 2: direct OpCall sym2
-				recv2 := bFast2.AddOp(goir.OpIfaceData, receiverTypeForTarget(pkg, sym2), noMem, 0, 0, 0, ifc.ID())
+				recv2 := bFast2.AddOp(goir.OpIfaceData, mapReceiverTypeID(pkg, bw.recvTypes[1], bw.crossPkgs[1]), noMem, 0, 0, 0, ifc.ID())
 				callArgs2 := makeSlice(noMem, 1+len(methodArgs))
 				callArgs2[0] = recv2.ID()
 				copy(callArgs2[1:], methodArgs)
@@ -755,7 +834,7 @@ func rebuildWithBimorphicDiamonds(
 			if mw, ok := monoSites[key]; ok {
 				ifc := valMap[uint32(v.ArgID(0))]
 				curMem := valMap[uint32(v.MemoryArg())]
-				recv := curBlk.AddOp(goir.OpIfaceData, receiverTypeForTarget(pkg, mw.targetSym), noMem, 0, 0, 0, ifc.ID())
+				recv := curBlk.AddOp(goir.OpIfaceData, mapReceiverTypeID(pkg, mw.recvType, mw.crossPkg), noMem, 0, 0, 0, ifc.ID())
 				callArgs := makeSlice(noMem, v.NumArgs())
 				callArgs[0] = recv.ID()
 				for ai := 1; ai < v.NumArgs(); ai++ {

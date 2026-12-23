@@ -1,6 +1,7 @@
 package opt_test
 
 import (
+	"bytes"
 	"strings"
 	"testing"
 
@@ -177,15 +178,31 @@ func TestOptEndToEndStage4Pipeline(t *testing.T) {
 		},
 	}, ipa.PlanOptions{EntryID: "example.com/e2e"})
 
+	var diagBuf bytes.Buffer
 	out, err := opt.Run(src, facts, opt.Options{
-		CheckIR: true,
-		Cache:   &ssa.Cache{},
+		CheckIR:    true,
+		Cache:      &ssa.Cache{},
+		DebugOpt:   1,
+		DebugProve: 1,
+		DiagWriter: &diagBuf,
 	})
 	if err != nil {
 		t.Fatalf("end-to-end opt.Run failed: %v", err)
 	}
 	if !out.IsFrozen() || !src.IsFrozen() {
 		t.Fatal("both out and src must be frozen")
+	}
+	diags := diagBuf.String()
+	for _, want := range []string{
+		"devirtualized monomorphic call",
+		"inlining call to",
+		"does not escape",
+		"eliminated redundant NilCheck",
+		"eliminated redundant BoundsCheck",
+	} {
+		if !strings.Contains(diags, want) {
+			t.Fatalf("expected DiagWriter to capture %q from Stage 4 passes, got:\n%s", want, diags)
+		}
 	}
 
 	mainFn := out.Func("example.com/e2e.Main")

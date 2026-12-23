@@ -32,6 +32,7 @@ type Options struct {
 	CheckIR     bool              // -d=checkir: run work.Verify() after every pass
 	SSAFuncDump string            // LLGOSSAFUNC=<sym>: dump textual IR after each pass
 	DumpWriter  io.Writer         // Output sink for SSAFuncDump
+	DiagWriter  io.Writer         // Output sink for -m / -d=prove diagnostics
 	DebugOpt    int               // -m verbosity (inline, escape, devirtualize)
 	DebugProve  int               // -d=prove verbosity
 	EnableFMV   bool              // Enable CPU-feature Function Multi-Versioning outlining
@@ -56,6 +57,7 @@ func DefaultPasses() []Pass {
 					GuardedWPD: true,
 					Debug:      opts.DebugOpt,
 					ReadBody:   opts.ReadBody,
+					DiagWriter: opts.DiagWriter,
 				})
 			},
 		},
@@ -63,10 +65,11 @@ func DefaultPasses() []Pass {
 			Name: "inline",
 			Fn: func(work *goir.Package, facts *ipa.ProgramFacts, opts Options) error {
 				return inline.Run(work, facts, inline.Options{
-					MaxCost:  inline.DefaultMaxCost,
-					ReadBody: opts.ReadBody,
-					Cache:    opts.Cache,
-					Debug:    opts.DebugOpt,
+					MaxCost:    inline.DefaultMaxCost,
+					ReadBody:   opts.ReadBody,
+					Cache:      opts.Cache,
+					Debug:      opts.DebugOpt,
+					DiagWriter: opts.DiagWriter,
 				})
 			},
 		},
@@ -74,8 +77,9 @@ func DefaultPasses() []Pass {
 			Name: "escape",
 			Fn: func(work *goir.Package, facts *ipa.ProgramFacts, opts Options) error {
 				return escape.Run(work, facts, escape.Options{
-					Cache: opts.Cache,
-					Debug: opts.DebugOpt,
+					Cache:      opts.Cache,
+					Debug:      opts.DebugOpt,
+					DiagWriter: opts.DiagWriter,
 				})
 			},
 		},
@@ -83,8 +87,9 @@ func DefaultPasses() []Pass {
 			Name: "prove",
 			Fn: func(work *goir.Package, _ *ipa.ProgramFacts, opts Options) error {
 				return prove.Run(work, prove.Options{
-					Cache: opts.Cache,
-					Debug: opts.DebugProve,
+					Cache:      opts.Cache,
+					Debug:      opts.DebugProve,
+					DiagWriter: opts.DiagWriter,
 				})
 			},
 		},

@@ -1,6 +1,8 @@
-// Package prove implements Stage 4.4 poset-based bounds-check and nil-check
-// elimination over a mutable working GoIR package (mirroring
-// cmd/compile/internal/ssa/prove.go and loopbce.go).
+// Package prove implements Stage 4.4 bounds-check and nil-check elimination
+// over a mutable working GoIR package using dominator-tree scoped interval
+// bounds, an endpoint-indexed relational inequality graph, and natural-loop
+// induction-variable analysis (mirroring cmd/compile/internal/ssa/prove.go
+// and loopbce.go).
 package prove
 
 import (
@@ -80,6 +82,8 @@ type factsTable struct {
 	nonNil     map[ssa.ValueID]bool
 	bounds     map[ssa.ValueID]intRange
 	rels       []relEdge
+	outRels    map[ssa.ValueID][]int // ValueID -> indices in rels with e.a == v
+	inRels     map[ssa.ValueID][]int // ValueID -> indices in rels with e.b == v
 	undoNonNil []ssa.ValueID
 	undoBounds []boundUndo
 	undoLenMap []mapValUndo
@@ -93,6 +97,8 @@ func newFactsTable(fn goir.Func) *factsTable {
 		fn:         fn,
 		nonNil:     make(map[ssa.ValueID]bool),
 		bounds:     make(map[ssa.ValueID]intRange),
+		outRels:    make(map[ssa.ValueID][]int),
+		inRels:     make(map[ssa.ValueID][]int),
 		sliceLenOf: make(map[ssa.ValueID]ssa.ValueID),
 		sliceCapOf: make(map[ssa.ValueID]ssa.ValueID),
 	}
@@ -143,6 +149,13 @@ func (ft *factsTable) pop(m scopeMark) {
 		}
 	}
 	ft.undoCapMap = ft.undoCapMap[:m.capMapLen]
+	for i := len(ft.rels) - 1; i >= m.relLen; i-- {
+		e := ft.rels[i]
+		out := ft.outRels[e.a]
+		ft.outRels[e.a] = out[:len(out)-1]
+		in := ft.inRels[e.b]
+		ft.inRels[e.b] = in[:len(in)-1]
+	}
 	ft.rels = ft.rels[:m.relLen]
 }
 
@@ -228,6 +241,13 @@ func maxSignedForType(t goir.Type) int64 {
 	return math.MaxInt64
 }
 
+func minSignedForType(t goir.Type) int64 {
+	if r, ok := typeIntRange(t); ok {
+		return r.min
+	}
+	return math.MinInt64
+}
+
 func (ft *factsTable) getRange(v ssa.ValueID) (intRange, bool) {
 	if r, ok := ft.bounds[v]; ok {
 		return r, true
@@ -271,7 +291,10 @@ func (ft *factsTable) addRel(a, b ssa.ValueID, strict, unsigned bool) {
 	if a == ssa.NoValue || b == ssa.NoValue {
 		return
 	}
+	idx := len(ft.rels)
 	ft.rels = append(ft.rels, relEdge{a: a, b: b, strict: strict, unsigned: unsigned})
+	ft.outRels[a] = append(ft.outRels[a], idx)
+	ft.inRels[b] = append(ft.inRels[b], idx)
 
 	if !unsigned {
 		ra, okA := ft.getRange(a)
@@ -306,14 +329,15 @@ func (ft *factsTable) isNonNeg(v ssa.ValueID) bool {
 	if r, ok := ft.getRange(v); ok && r.min >= 0 {
 		return true
 	}
-	// Check relational paths from any non-negative value to v.
+	// Walk incoming signed relations via endpoint adjacency index.
 	visited := make(map[ssa.ValueID]bool, 8)
 	queue := []ssa.ValueID{v}
 	visited[v] = true
 	for head := 0; head < len(queue); head++ {
 		cur := queue[head]
-		for _, e := range ft.rels {
-			if e.unsigned || e.b != cur {
+		for _, idx := range ft.inRels[cur] {
+			e := ft.rels[idx]
+			if e.unsigned {
 				continue
 			}
 			if r, ok := ft.getRange(e.a); ok {
@@ -331,13 +355,26 @@ func (ft *factsTable) isNonNeg(v ssa.ValueID) bool {
 }
 
 // isLess proves a < b (if strict) or a <= b (if !strict) using interval bounds
-// and transitive reachability over scoped relational facts.
+// and transitive BFS over endpoint-indexed relational facts.
 func (ft *factsTable) isLess(a, b ssa.ValueID, strict, unsigned bool) bool {
 	if a == ssa.NoValue || b == ssa.NoValue {
 		return false
 	}
 	if a == b {
 		return !strict
+	}
+
+	var nonNegMemo map[ssa.ValueID]bool
+	cachedNonNeg := func(v ssa.ValueID) bool {
+		if nonNegMemo == nil {
+			nonNegMemo = make(map[ssa.ValueID]bool, 8)
+		}
+		if res, ok := nonNegMemo[v]; ok {
+			return res
+		}
+		res := ft.isNonNeg(v)
+		nonNegMemo[v] = res
+		return res
 	}
 
 	// Direct constant/interval check.
@@ -361,7 +398,7 @@ func (ft *factsTable) isLess(a, b ssa.ValueID, strict, unsigned bool) bool {
 			}
 			return ua <= ub
 		}
-		if ft.isNonNeg(a) && ft.isNonNeg(b) {
+		if cachedNonNeg(a) && cachedNonNeg(b) {
 			ra, okA := ft.getRange(a)
 			rb, okB := ft.getRange(b)
 			if okA && okB && ra.min >= 0 && rb.min >= 0 {
@@ -375,26 +412,24 @@ func (ft *factsTable) isLess(a, b ssa.ValueID, strict, unsigned bool) bool {
 		}
 	}
 
-	// Transitive BFS over relational edges.
+	// Transitive BFS over endpoint-indexed outgoing relational edges.
 	type state struct {
 		v         ssa.ValueID
 		sawStrict bool
 	}
-	seen := make(map[state]bool, 16)
-	start := state{v: a, sawStrict: false}
-	seen[start] = true
-	queue := []state{start}
+	// Bit 0: reached non-strict; bit 1: reached strict.
+	seen := make(map[ssa.ValueID]uint8, 16)
+	seen[a] = 1
+	queue := []state{{v: a, sawStrict: false}}
 
 	rb, okB := ft.getRange(b)
 	for head := 0; head < len(queue); head++ {
 		cur := queue[head]
-		for _, e := range ft.rels {
-			if e.a != cur.v {
-				continue
-			}
+		for _, idx := range ft.outRels[cur.v] {
+			e := ft.rels[idx]
 			if unsigned {
 				// Unsigned query can use unsigned edges, or signed edges whose endpoints are non-negative.
-				if !e.unsigned && (!ft.isNonNeg(e.a) || !ft.isNonNeg(e.b)) {
+				if !e.unsigned && (!cachedNonNeg(e.a) || !cachedNonNeg(e.b)) {
 					continue
 				}
 			} else if e.unsigned {
@@ -415,10 +450,13 @@ func (ft *factsTable) isLess(a, b ssa.ValueID, strict, unsigned bool) bool {
 					}
 				}
 			}
-			ns := state{v: e.b, sawStrict: nextStrict}
-			if !seen[ns] {
-				seen[ns] = true
-				queue = append(queue, ns)
+			bit := uint8(1)
+			if nextStrict {
+				bit = 2
+			}
+			if seen[e.b]&bit == 0 {
+				seen[e.b] |= bit
+				queue = append(queue, state{v: e.b, sawStrict: nextStrict})
 			}
 		}
 	}
@@ -647,6 +685,8 @@ func findLoopIndVars(fn goir.Func, dt *ssa.DomTree, loops []*ssa.Loop) map[ssa.B
 				}
 			} else {
 				// Descending IV (step == -1): e.g., `for i := n - 1; i >= 0; i--`.
+				// Require a proven lower bound `limit > minSigned` so `limit - 1`
+				// cannot wrap to MaxSigned (which would break `iv < limit`).
 				if step != -1 || len(initVals) != 1 {
 					continue
 				}
@@ -654,7 +694,9 @@ func findLoopIndVars(fn goir.Func, dt *ssa.DomTree, loops []*ssa.Loop) map[ssa.B
 				if v0.Op() == goir.OpSub && v0.NumArgs() == 2 {
 					if c1 := v0.Arg(1); c1.Op() == goir.OpConstInt && c1.AuxInt() == 1 {
 						limit := v0.ArgID(0)
-						if latchesGuardedDescending(fn, dt, L, vid) {
+						minS := minSignedForType(v.Type())
+						if isProvablyAboveMinSigned(fn, dt, L.Header, limit, minS) &&
+							latchesGuardedDescending(fn, dt, L, vid) {
 							result[L.Header] = append(result[L.Header], indVarFact{
 								iv:        vid,
 								hasMaxRel: true,
@@ -667,6 +709,92 @@ func findLoopIndVars(fn goir.Func, dt *ssa.DomTree, loops []*ssa.Loop) map[ssa.B
 		}
 	}
 	return result
+}
+
+// isProvablyAboveMinSigned reports whether limit is provably > minSigned at blk
+// so `limit - 1` cannot underflow/wrap to MaxSigned.
+func isProvablyAboveMinSigned(fn goir.Func, dt *ssa.DomTree, blk ssa.BlockID, limit ssa.ValueID, minSigned int64) bool {
+	lv := fn.Value(limit)
+	if !lv.Valid() {
+		return false
+	}
+	switch lv.Op() {
+	case goir.OpSliceLen, goir.OpStringLen, goir.OpSliceCap, goir.OpMapLen, goir.OpChanLen, goir.OpChanCap:
+		return 0 > minSigned
+	case goir.OpConstInt:
+		return lv.AuxInt() > minSigned
+	case goir.OpAnd:
+		if lv.NumArgs() == 2 {
+			if (lv.Arg(0).Op() == goir.OpConstInt && lv.Arg(0).AuxInt() >= 0) ||
+				(lv.Arg(1).Op() == goir.OpConstInt && lv.Arg(1).AuxInt() >= 0) {
+				return 0 > minSigned
+			}
+		}
+	}
+	// Check dominating conditional guards along blk's dominator chain.
+	cur := blk
+	for cur != ssa.NoBlock {
+		parent := dt.IDom(cur)
+		if parent == ssa.NoBlock || parent == cur {
+			break
+		}
+		pb := fn.Block(parent)
+		if pb.Kind() == goir.BlockIf && pb.Succ(0) != pb.Succ(1) && hasSingleReachablePred(fn, dt, cur, parent) {
+			if pb.Succ(0) == cur && condProvesAboveMin(fn, pb.Control(0), true, limit, minSigned) {
+				return true
+			}
+			if pb.Succ(1) == cur && condProvesAboveMin(fn, pb.Control(0), false, limit, minSigned) {
+				return true
+			}
+		}
+		cur = parent
+	}
+	return false
+}
+
+func condProvesAboveMin(fn goir.Func, cond ssa.ValueID, truth bool, limit ssa.ValueID, minSigned int64) bool {
+	v := fn.Value(cond)
+	if !v.Valid() {
+		return false
+	}
+	switch v.Op() {
+	case goir.OpNot:
+		if v.NumArgs() == 1 {
+			return condProvesAboveMin(fn, v.ArgID(0), !truth, limit, minSigned)
+		}
+	case goir.OpAnd:
+		if truth && v.NumArgs() == 2 {
+			return condProvesAboveMin(fn, v.ArgID(0), true, limit, minSigned) ||
+				condProvesAboveMin(fn, v.ArgID(1), true, limit, minSigned)
+		}
+	case goir.OpCmpGE, goir.OpCmpGT, goir.OpCmpLE, goir.OpCmpLT, goir.OpCmpNE, goir.OpCmpEQ:
+		if v.NumArgs() != 2 {
+			return false
+		}
+		op := v.Op()
+		if !truth {
+			op = invertCmp(op)
+		}
+		a, b := v.ArgID(0), v.ArgID(1)
+		va, vb := fn.Value(a), fn.Value(b)
+		switch op {
+		case goir.OpCmpGE:
+			return a == limit && vb.Op() == goir.OpConstInt && vb.AuxInt() > minSigned
+		case goir.OpCmpGT:
+			return a == limit && vb.Op() == goir.OpConstInt && vb.AuxInt() >= minSigned
+		case goir.OpCmpLE:
+			return b == limit && va.Op() == goir.OpConstInt && va.AuxInt() > minSigned
+		case goir.OpCmpLT:
+			return b == limit && va.Op() == goir.OpConstInt && va.AuxInt() >= minSigned
+		case goir.OpCmpNE:
+			return (a == limit && vb.Op() == goir.OpConstInt && vb.AuxInt() == minSigned) ||
+				(b == limit && va.Op() == goir.OpConstInt && va.AuxInt() == minSigned)
+		case goir.OpCmpEQ:
+			return (a == limit && vb.Op() == goir.OpConstInt && vb.AuxInt() > minSigned) ||
+				(b == limit && va.Op() == goir.OpConstInt && va.AuxInt() > minSigned)
+		}
+	}
+	return false
 }
 
 func commonIndStep(fn goir.Func, iv ssa.ValueID, backVals []ssa.ValueID) (int64, bool) {
