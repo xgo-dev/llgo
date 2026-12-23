@@ -33,6 +33,15 @@ type profileKey struct {
 	noscan     bool
 }
 
+type memProfBucket struct {
+	allocBytes   uintptr
+	noscan       bool
+	allocTotal   int64
+	freeTotal    int64
+	allocObjects int64
+	freeObjects  int64
+}
+
 // invokeCallback invokes a registered cleanup or finalizer callback.
 // By convention in host Go, fn points to a Go func(unsafe.Pointer) value
 // (e.g. f := func(p unsafe.Pointer) { ... }; unsafe.Pointer(&f)).
@@ -52,29 +61,40 @@ func invokeCallback(fn, arg unsafe.Pointer) {
 func (h *Heap) SetGCPercent(pct int) int {
 	prev := h.gcPercent
 	h.gcPercent = pct
-	h.recomputeTrigger(h.lastLive)
+	h.recomputeTrigger(h.lastLive, h.lastRetained)
 	return prev
 }
 
 // SetMemoryLimit sets the soft memory limit (GOMEMLIMIT) in bytes and returns
 // the previous limit. A negative value queries the current limit without
 // modifying it.
+//
+// Accounting: GOMEMLIMIT paces against effective retained memory
+// max(HeapAlloc, Sys-HeapReleased) and releases idle spans via FreePages after
+// collection whenever retained memory exceeds the target under the limit.
 func (h *Heap) SetMemoryLimit(limit int64) int64 {
 	prev := h.memLimit
 	if limit < 0 {
 		return prev
 	}
 	h.memLimit = limit
-	h.recomputeTrigger(h.lastLive)
+	h.recomputeTrigger(h.lastLive, h.lastRetained)
 	return prev
 }
 
-func (h *Heap) recomputeTrigger(live uint64) {
+func (h *Heap) retainedBytes() uint64 {
+	if h.stats.Sys <= h.stats.HeapReleased {
+		return 0
+	}
+	return h.stats.Sys - h.stats.HeapReleased
+}
+
+func (h *Heap) recomputeTrigger(live, retained uint64) {
 	const maxU64 = ^uint64(0)
-	trigger := maxU64
+	gogcTrigger := maxU64
+	limitTrigger := maxU64
 
 	if h.gcPercent >= 0 {
-		var gogcTrigger uint64
 		if h.gcPercent == 0 {
 			if live < maxU64 {
 				gogcTrigger = live + 1
@@ -98,53 +118,83 @@ func (h *Heap) recomputeTrigger(live uint64) {
 				gogcTrigger = minGCTrigger
 			}
 		}
-		trigger = min(trigger, gogcTrigger)
 	}
 
 	if h.memLimit < maxInt64 {
 		limit := uint64(h.memLimit)
-		var limitTrigger uint64
+		base := max(live, retained)
 		if limit == 0 {
-			if live < maxU64 {
-				limitTrigger = live + 1
+			if base < maxU64 {
+				limitTrigger = base + 1
 			} else {
 				limitTrigger = maxU64
 			}
-		} else if live >= limit {
+		} else if base >= limit {
 			// Over soft limit: collect aggressively without thrashing every byte.
-			step := max(live/16, min(limit, uint64(4096)))
-			if live > maxU64-step {
+			step := max(base/16, min(limit, uint64(4096)))
+			if base > maxU64-step {
 				limitTrigger = maxU64
 			} else {
-				limitTrigger = live + step
+				limitTrigger = base + step
 			}
 		} else {
-			// Tighten trigger smoothly as live heap approaches memLimit.
-			headroom := limit - live
-			step := (headroom * 7) / 8
+			// Tighten trigger smoothly as retained memory approaches memLimit
+			// (using headroom - headroom/8 to avoid uint64 multiplication overflow).
+			headroom := limit - base
+			step := headroom - headroom/8
 			if step == 0 {
 				step = headroom
 			}
-			limitTrigger = live + step
+			limitTrigger = base + step
 		}
-		trigger = min(trigger, limitTrigger)
 	}
 
-	h.nextTrigger = trigger
+	h.gogcTrigger = gogcTrigger
+	h.limitTrigger = limitTrigger
+	h.nextTrigger = min(gogcTrigger, limitTrigger)
 }
 
 func (h *Heap) shouldTriggerGC(allocBytes uintptr) bool {
 	if h.isBumpProfile() || h.inGC || h.wbActive {
 		return false
 	}
-	if h.nextTrigger == ^uint64(0) {
-		return false
-	}
+	const maxU64 = ^uint64(0)
 	add := uint64(allocBytes)
-	if h.stats.HeapAlloc > ^uint64(0)-add {
-		return true
+	if h.gogcTrigger != maxU64 {
+		if h.stats.HeapAlloc > maxU64-add || h.stats.HeapAlloc+add >= h.gogcTrigger {
+			return true
+		}
 	}
-	return h.stats.HeapAlloc+add >= h.nextTrigger
+	if h.limitTrigger != maxU64 {
+		eff := max(h.stats.HeapAlloc, h.retainedBytes())
+		if eff > maxU64-add || eff+add >= h.limitTrigger {
+			return true
+		}
+	}
+	return false
+}
+
+func (h *Heap) scavengeIdleToLimit() {
+	if h.memLimit >= maxInt64 {
+		return
+	}
+	limit := uint64(h.memLimit)
+	target := limit - limit/4
+	for len(h.idleLarge) > 0 && h.retainedBytes() > target {
+		last := len(h.idleLarge) - 1
+		sp := h.idleLarge[last]
+		h.idleLarge[last] = nil
+		h.idleLarge = h.idleLarge[:last]
+		h.idleLargeBytes -= sp.bytes
+		h.freeIdleSpan(sp)
+	}
+	for len(h.idleSmall) > 0 && h.retainedBytes() > target {
+		last := len(h.idleSmall) - 1
+		sp := h.idleSmall[last]
+		h.idleSmall[last] = nil
+		h.idleSmall = h.idleSmall[:last]
+		h.freeIdleSpan(sp)
+	}
 }
 
 // ReadMemStats copies the collector's current memory statistics into m.
@@ -155,35 +205,24 @@ func (h *Heap) ReadMemStats(m *MemStats) {
 	*m = h.stats
 }
 
-// FreeOSMemory runs a synchronous garbage collection and returns unused idle
-// memory back to PageSource (via AdviseUnused for idle small spans and
-// FreePages for idle large spans).
+// FreeOSMemory runs a synchronous garbage collection and returns all idle small
+// and large spans back to PageSource via FreePages, updating Sys, HeapIdle, and
+// HeapReleased accurately.
 func (h *Heap) FreeOSMemory() {
 	if !h.isBumpProfile() {
 		h.TriggerGC(true)
 	}
 	for _, sp := range h.idleSmall {
-		if !sp.advised {
-			if h.pages != nil {
-				h.pages.AdviseUnused(sp.base, sp.bytes)
-			}
-			sp.advised = true
-			h.stats.HeapReleased += uint64(sp.bytes)
-		}
+		h.freeIdleSpan(sp)
 	}
+	h.idleSmall = nil
 	for _, sp := range h.idleLarge {
-		if sp.advised {
-			h.stats.HeapReleased -= uint64(sp.bytes)
-			sp.advised = false
-		}
-		h.stats.HeapIdle -= uint64(sp.bytes)
-		h.stats.Sys -= uint64(sp.bytes)
-		if h.pages != nil {
-			h.pages.FreePages(sp.base, sp.bytes)
-		}
+		h.freeIdleSpan(sp)
 	}
 	h.idleLarge = nil
 	h.idleLargeBytes = 0
+	h.lastRetained = h.retainedBytes()
+	h.recomputeTrigger(h.lastLive, h.lastRetained)
 }
 
 // NewWeakHandle returns a deduplicated WeakHandle for the live heap object
@@ -212,6 +251,10 @@ func (h *Heap) NewWeakHandle(ptr unsafe.Pointer) *WeakHandle {
 // AddCleanup registers a non-resurrecting cleanup callback fn(arg) to run
 // outside STW after the live heap object containing ptr becomes unreachable.
 // fn must point to a Go func(unsafe.Pointer) value.
+//
+// Matching Go's runtime.AddCleanup contract, arg must not point to or into the
+// same heap allocation as ptr; AddCleanup panics if arg resolves to ptr's
+// allocation (which would otherwise permanently prevent collection).
 func (h *Heap) AddCleanup(ptr unsafe.Pointer, fn, arg unsafe.Pointer) {
 	if fn == nil {
 		return
@@ -219,6 +262,11 @@ func (h *Heap) AddCleanup(ptr unsafe.Pointer, fn, arg unsafe.Pointer) {
 	sp, slotIdx, _, ok := h.findObject(ptr)
 	if !ok {
 		return
+	}
+	if arg != nil {
+		if argSp, argSlot, _, argOK := h.findObject(arg); argOK && argSp == sp && argSlot == slotIdx {
+			panic("gc: AddCleanup argument points into target object")
+		}
 	}
 	h.cleanups = append(h.cleanups, cleanupEntry{
 		sp:      sp,
@@ -325,15 +373,13 @@ func (h *Heap) recordProfileAlloc(sp *span, slotIdx uint16, allocBytes uintptr, 
 	if !exists {
 		bIdx = len(h.profBuckets)
 		h.profBucketMap[key] = bIdx
-		var rec MemProfileRecord
-		rec.Stack0[0] = allocBytes
-		if !noscan {
-			rec.Stack0[1] = 1
-		}
-		h.profBuckets = append(h.profBuckets, rec)
+		h.profBuckets = append(h.profBuckets, memProfBucket{
+			allocBytes: allocBytes,
+			noscan:     noscan,
+		})
 	}
-	h.profBuckets[bIdx].AllocObjects++
-	h.profBuckets[bIdx].AllocBytes += int64(allocBytes)
+	h.profBuckets[bIdx].allocObjects++
+	h.profBuckets[bIdx].allocTotal += int64(allocBytes)
 
 	if sp.sampled == nil {
 		sp.sampled = make([]uint32, sp.nelems)
@@ -352,8 +398,8 @@ func (h *Heap) recordProfileFree(sp *span, slotIdx uint16) {
 	sp.sampled[slotIdx] = 0
 	bIdx := int(tag - 1)
 	if bIdx >= 0 && bIdx < len(h.profBuckets) {
-		h.profBuckets[bIdx].FreeObjects++
-		h.profBuckets[bIdx].FreeBytes += int64(sp.elemSize)
+		h.profBuckets[bIdx].freeObjects++
+		h.profBuckets[bIdx].freeTotal += int64(sp.elemSize)
 	}
 }
 
@@ -361,11 +407,15 @@ func (h *Heap) recordProfileFree(sp *span, slotIdx uint16) {
 // matching runtime.MemProfile semantics. When inuseZero is false, buckets with
 // zero in-use objects are omitted. Returns (n, true) if all n qualifying
 // records fit in dst, or (n, false) if dst is too small.
+//
+// In this standalone host-testable GC package, buckets aggregate sampled
+// allocations by (roundedSize, noscan) with Stack0 left zeroed until runtime
+// stack capture is wired.
 func (h *Heap) ReadMemProfile(dst []MemProfileRecord, inuseZero bool) (int, bool) {
 	n := 0
 	for i := range len(h.profBuckets) {
-		r := &h.profBuckets[i]
-		if inuseZero || r.AllocObjects > r.FreeObjects {
+		b := &h.profBuckets[i]
+		if inuseZero || b.allocObjects > b.freeObjects {
 			n++
 		}
 	}
@@ -374,9 +424,14 @@ func (h *Heap) ReadMemProfile(dst []MemProfileRecord, inuseZero bool) (int, bool
 	}
 	idx := 0
 	for i := range len(h.profBuckets) {
-		r := h.profBuckets[i]
-		if inuseZero || r.AllocObjects > r.FreeObjects {
-			dst[idx] = r
+		b := &h.profBuckets[i]
+		if inuseZero || b.allocObjects > b.freeObjects {
+			dst[idx] = MemProfileRecord{
+				AllocBytes:   b.allocTotal,
+				FreeBytes:    b.freeTotal,
+				AllocObjects: b.allocObjects,
+				FreeObjects:  b.freeObjects,
+			}
 			idx++
 		}
 	}

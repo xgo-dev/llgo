@@ -7,11 +7,13 @@ const (
 	maxSmallSize      = 4096
 	pageSize          = 8192 // 8 KiB default span / large-object page size (precise)
 	linearPageSize    = 4096 // 4 KiB span / page size (linear, tiny)
+	minPageShift      = 12   // 4096 B minimum page granularity for O(1) pageSpans map
 	arenaChunkSize    = 8192 // default monotonic bump chunk size (nogc, arena)
 	ptrSize           = unsafe.Sizeof(unsafe.Pointer(nil))
 	maxUintptr        = ^uintptr(0)
 	maxInt64          = int64(^uint64(0) >> 1)
 	minGCTrigger      = uint64(32 * 1024)
+	maxIdleSmallSpans = 64
 	maxIdleLargeBytes = uintptr(8 * 1024 * 1024)
 	maxIdleLargeSpans = 64
 )

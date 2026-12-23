@@ -120,6 +120,14 @@ type CoroFrameHeader struct {
 	Flags  uint32
 }
 
+// RootRange describes one inline typed value range appended after the pointer
+// slots of a ShadowFrame (used for stack-allocated structs/arrays containing
+// GC pointers).
+type RootRange struct {
+	Base unsafe.Pointer
+	Type *TypeDesc
+}
+
 // ShadowFrame is the compiler-lowered shrink-wrapped precise root header on the OS stack.
 type ShadowFrame struct {
 	Prev    *ShadowFrame
@@ -185,11 +193,13 @@ type Heap struct {
 	pages   PageSource
 	roots   RootProvider
 
-	// Active GC-managed spans sorted by ascending start address (non-overlapping).
-	spans []*span
+	// Active GC-managed spans with O(1) append / swap-remove via span.activeIdx.
+	activeSpans []*span
+	// O(1) page lookup table mapping (addr >> minPageShift) -> owning active *span.
+	pageSpans map[uintptr]*span
 	// Active small spans with at least one free slot, indexed by [class][noscanIdx].
 	smallPartial [numSizeClasses][2][]*span
-	// Completely empty small spans retained for reuse (optionally advised unused).
+	// Bounded cache of empty small spans retained for reuse.
 	idleSmall []*span
 	// Bounded exact-size recycled cache of empty large spans.
 	idleLarge      []*span
@@ -204,23 +214,29 @@ type Heap struct {
 	gray     []grayItem
 
 	// Pacing and statistics.
-	stats       MemStats
-	gcPercent   int
-	memLimit    int64
-	lastLive    uint64
-	nextTrigger uint64
+	stats        MemStats
+	gcPercent    int
+	memLimit     int64
+	lastLive     uint64
+	lastRetained uint64
+	gogcTrigger  uint64
+	limitTrigger uint64
+	nextTrigger  uint64
 
-	// Lifecycle hooks (weak handles, cleanups, finalizers).
-	weaks          map[uintptr]weakEntry
-	cleanups       []cleanupEntry
-	finalizers     []finalizerEntry
-	finalizerIndex map[uintptr]int
+	// Lifecycle hooks (weak handles, cleanups, finalizers) and callback queue.
+	weaks             map[uintptr]weakEntry
+	cleanups          []cleanupEntry
+	finalizers        []finalizerEntry
+	finalizerIndex    map[uintptr]int
+	activeCallbacks   []pendingCallback
+	activeCbHead      int
+	drainingCallbacks bool
 
 	// On-demand heap allocation profiler.
 	memProfileRate int
 	profNextSample int64
 	profSeed       uint64
-	profBuckets    []MemProfileRecord
+	profBuckets    []memProfBucket
 	profBucketMap  map[profileKey]int
 }
 
@@ -233,7 +249,7 @@ func NewHeap(profile Profile, pages PageSource, roots RootProvider) *Heap {
 		memLimit:  maxInt64,
 		profSeed:  0x9e3779b97f4a7c15,
 	}
-	h.recomputeTrigger(0)
+	h.recomputeTrigger(0, 0)
 	return h
 }
 

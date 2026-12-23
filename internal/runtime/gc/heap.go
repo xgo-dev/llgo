@@ -34,9 +34,10 @@ type span struct {
 	noscan   bool  // true => zero per-object pointer metadata, never pushed to mark queue
 	advised  bool  // true => AdviseUnused called while idle
 
-	nelems   uint16 // total slots in span (1..1024 for small, 1 for large)
-	nalloc   uint16 // live/allocated slots
-	freeHint uint16 // next slot index to probe when allocating
+	nelems    uint16 // total slots in span (1..1024 for small, 1 for large)
+	nalloc    uint16 // live/allocated slots
+	freeHint  uint16 // next slot index to probe when allocating
+	activeIdx int    // index in Heap.activeSpans (-1 when inactive)
 
 	// Per-slot allocation and mark bitsets (16 * 64 = 1024 bits max).
 	allocBits [16]uint64
@@ -104,22 +105,14 @@ func (h *Heap) spanPageSize() uintptr {
 	}
 }
 
-// findSpan performs O(log S) binary search over active sorted spans for addr.
+// findSpan performs O(1) page-map lookup over active spans for addr.
 func (h *Heap) findSpan(addr uintptr) *span {
-	lo, hi := 0, len(h.spans)
-	for lo < hi {
-		mid := int(uint(lo+hi) >> 1)
-		if h.spans[mid].limit <= addr {
-			lo = mid + 1
-		} else {
-			hi = mid
-		}
+	if h.pageSpans == nil {
+		return nil
 	}
-	if lo < len(h.spans) {
-		sp := h.spans[lo]
-		if addr >= sp.start && addr < sp.limit {
-			return sp
-		}
+	sp := h.pageSpans[addr>>minPageShift]
+	if sp != nil && addr >= sp.start && addr < sp.limit {
+		return sp
 	}
 	return nil
 }
@@ -154,20 +147,40 @@ func (h *Heap) findObject(ptr unsafe.Pointer) (sp *span, slotIdx uint16, slotBas
 	return sp, slotIdx, slotBase, true
 }
 
-// insertSpan inserts sp into h.spans maintaining ascending start order.
-func (h *Heap) insertSpan(sp *span) {
-	lo, hi := 0, len(h.spans)
-	for lo < hi {
-		mid := int(uint(lo+hi) >> 1)
-		if h.spans[mid].start < sp.start {
-			lo = mid + 1
-		} else {
-			hi = mid
-		}
+// registerSpan adds sp to activeSpans (O(1) append) and indexes every
+// minPageShift-sized page in [sp.start, sp.limit) into pageSpans.
+func (h *Heap) registerSpan(sp *span) {
+	if h.pageSpans == nil {
+		h.pageSpans = make(map[uintptr]*span)
 	}
-	h.spans = append(h.spans, nil)
-	copy(h.spans[lo+1:], h.spans[lo:])
-	h.spans[lo] = sp
+	sp.activeIdx = len(h.activeSpans)
+	h.activeSpans = append(h.activeSpans, sp)
+	firstPage := sp.start >> minPageShift
+	lastPage := (sp.limit - 1) >> minPageShift
+	for p := firstPage; p <= lastPage; p++ {
+		h.pageSpans[p] = sp
+	}
+}
+
+// unregisterSpan removes sp from pageSpans and swap-removes it from activeSpans in O(1).
+func (h *Heap) unregisterSpan(sp *span) {
+	firstPage := sp.start >> minPageShift
+	lastPage := (sp.limit - 1) >> minPageShift
+	for p := firstPage; p <= lastPage; p++ {
+		delete(h.pageSpans, p)
+	}
+	idx := sp.activeIdx
+	if idx >= 0 && idx < len(h.activeSpans) && h.activeSpans[idx] == sp {
+		last := len(h.activeSpans) - 1
+		if idx != last {
+			moved := h.activeSpans[last]
+			h.activeSpans[idx] = moved
+			moved.activeIdx = idx
+		}
+		h.activeSpans[last] = nil
+		h.activeSpans = h.activeSpans[:last]
+	}
+	sp.activeIdx = -1
 }
 
 // Alloc allocates size bytes on the GC heap with pointer metadata typ.
@@ -361,10 +374,11 @@ func (h *Heap) acquireSmallSpan(cls int, noscan bool, nsIdx int) *span {
 		}
 		start := uintptr(base)
 		sp = &span{
-			base:  base,
-			start: start,
-			limit: start + spanBytes,
-			bytes: spanBytes,
+			base:      base,
+			start:     start,
+			limit:     start + spanBytes,
+			bytes:     spanBytes,
+			activeIdx: -1,
 		}
 		h.stats.Sys += uint64(spanBytes)
 		h.stats.HeapInuse += uint64(spanBytes)
@@ -389,7 +403,7 @@ func (h *Heap) acquireSmallSpan(cls int, noscan bool, nsIdx int) *span {
 		sp.types = make([]*TypeDesc, nelems)
 	}
 
-	h.insertSpan(sp)
+	h.registerSpan(sp)
 	h.smallPartial[cls][nsIdx] = append(h.smallPartial[cls][nsIdx], sp)
 	return sp
 }
@@ -426,10 +440,11 @@ func (h *Heap) allocLarge(reqSize, allocBytes, align uintptr, typ *TypeDesc, nos
 		}
 		start := uintptr(base)
 		sp = &span{
-			base:  base,
-			start: start,
-			limit: start + allocBytes,
-			bytes: allocBytes,
+			base:      base,
+			start:     start,
+			limit:     start + allocBytes,
+			bytes:     allocBytes,
+			activeIdx: -1,
 		}
 		h.stats.Sys += uint64(allocBytes)
 		h.stats.HeapInuse += uint64(allocBytes)
@@ -456,7 +471,7 @@ func (h *Heap) allocLarge(reqSize, allocBytes, align uintptr, typ *TypeDesc, nos
 		sp.types = []*TypeDesc{typ}
 	}
 
-	h.insertSpan(sp)
+	h.registerSpan(sp)
 	if zero {
 		memzero(sp.base, allocBytes)
 	}
@@ -466,6 +481,27 @@ func (h *Heap) allocLarge(reqSize, allocBytes, align uintptr, typ *TypeDesc, nos
 	h.stats.HeapAlloc = h.stats.Alloc
 	h.recordProfileAlloc(sp, 0, allocBytes, noscan)
 	return sp.base
+}
+
+func (h *Heap) releaseSmallSpan(sp *span) {
+	sp.types = nil
+	sp.sampled = nil
+	sp.freeHint = 0
+	sp.allocBits = [16]uint64{}
+	sp.markBits = [16]uint64{}
+	sp.nalloc = 0
+	h.stats.HeapInuse -= uint64(sp.bytes)
+
+	if len(h.idleSmall) < maxIdleSmallSpans {
+		h.idleSmall = append(h.idleSmall, sp)
+		h.stats.HeapIdle += uint64(sp.bytes)
+		return
+	}
+
+	if h.pages != nil {
+		h.pages.FreePages(sp.base, sp.bytes)
+	}
+	h.stats.Sys -= uint64(sp.bytes)
 }
 
 func (h *Heap) releaseLargeSpan(sp *span) {
@@ -487,4 +523,16 @@ func (h *Heap) releaseLargeSpan(sp *span) {
 		h.pages.FreePages(sp.base, sp.bytes)
 	}
 	h.stats.Sys -= uint64(sp.bytes)
+}
+
+func (h *Heap) freeIdleSpan(sp *span) {
+	if sp.advised {
+		h.stats.HeapReleased -= uint64(sp.bytes)
+		sp.advised = false
+	}
+	h.stats.HeapIdle -= uint64(sp.bytes)
+	h.stats.Sys -= uint64(sp.bytes)
+	if h.pages != nil {
+		h.pages.FreePages(sp.base, sp.bytes)
+	}
 }

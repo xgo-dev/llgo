@@ -90,6 +90,55 @@ func (h *Heap) scanBitmap(base unsafe.Pointer, ptrData uintptr, bitmap []byte) {
 	}
 }
 
+// clampPtrData bounds typ.PtrData by typ.Size (when non-zero) and, if base
+// lies inside a live GC-managed span slot, by the remaining bytes in that slot.
+func (h *Heap) clampPtrData(base unsafe.Pointer, typ *TypeDesc) uintptr {
+	if typ == nil || typ.PtrData == 0 {
+		return 0
+	}
+	ptrData := typ.PtrData
+	if typ.Size > 0 && ptrData > typ.Size {
+		ptrData = typ.Size
+	}
+	if sp, _, slotBase, ok := h.findObject(base); ok {
+		off := uintptr(base) - uintptr(slotBase)
+		if off >= sp.elemSize {
+			return 0
+		}
+		avail := sp.elemSize - off
+		if ptrData > avail {
+			ptrData = avail
+		}
+	}
+	return ptrData
+}
+
+// scanShadowFrames walks a ShadowFrame chain, scanning both inline pointer
+// slots ([NSlots]unsafe.Pointer) and inline typed value ranges ([NRanges]RootRange).
+func (h *Heap) scanShadowFrames(gcFrame *ShadowFrame) {
+	hdrSize := unsafe.Sizeof(ShadowFrame{})
+	rangeSize := unsafe.Sizeof(RootRange{})
+	for sf := gcFrame; sf != nil; sf = sf.Prev {
+		slotsBase := unsafe.Add(unsafe.Pointer(sf), hdrSize)
+		for i := range sf.NSlots {
+			p := *(*unsafe.Pointer)(unsafe.Add(slotsBase, uintptr(i)*ptrSize))
+			if p != nil {
+				h.shade(p)
+			}
+		}
+		if sf.NRanges > 0 {
+			rangesBase := unsafe.Add(slotsBase, uintptr(sf.NSlots)*ptrSize)
+			for i := range sf.NRanges {
+				rr := (*RootRange)(unsafe.Add(rangesBase, uintptr(i)*rangeSize))
+				if rr.Base != nil && rr.Type != nil && rr.Type.PtrData > 0 {
+					ptrData := h.clampPtrData(rr.Base, rr.Type)
+					h.scanBitmap(rr.Base, ptrData, rr.Type.Bitmap)
+				}
+			}
+		}
+	}
+}
+
 // drainGray iteratively pops gray objects and scans their outgoing pointer fields.
 func (h *Heap) drainGray() {
 	for len(h.gray) > 0 {
@@ -106,12 +155,18 @@ func (h *Heap) drainGray() {
 			continue
 		}
 		ptrData := min(typ.PtrData, item.sp.elemSize)
+		if typ.Size > 0 && ptrData > typ.Size {
+			ptrData = typ.Size
+		}
 		h.scanBitmap(item.base, ptrData, typ.Bitmap)
 	}
 }
 
 // TriggerGC runs a precise tri-color mark-sweep collection cycle.
-// It is a no-op for ProfileNoGC and ProfileArena, and guards against re-entrancy.
+// This standalone host-testable core always performs a synchronous STW
+// mark-and-sweep cycle; the sync parameter is reserved for future concurrent
+// mark scheduling. TriggerGC is a no-op for ProfileNoGC and ProfileArena, and
+// guards against re-entrancy.
 func (h *Heap) TriggerGC(sync bool) {
 	_ = sync
 	if h.isBumpProfile() || h.inGC {
@@ -127,34 +182,25 @@ func (h *Heap) TriggerGC(sync bool) {
 	h.gray = h.gray[:0]
 
 	// 1. Clear mark bits on all active spans.
-	for _, sp := range h.spans {
+	for _, sp := range h.activeSpans {
 		sp.clearAllMarks()
 	}
 
-	// 2. Scan global roots, goroutine ShadowFrame chains, coroutine frames,
-	//    buffered write barriers, and live cleanup arguments.
+	// 2. Scan global roots, goroutine ShadowFrame chains (slots + ranges),
+	//    coroutine frames, live cleanup arguments, and queued/active callback args.
 	if h.roots != nil {
 		h.roots.ForEachGlobalRoot(func(base unsafe.Pointer, ptrData uintptr, bitmap []byte) {
 			h.scanBitmap(base, ptrData, bitmap)
 		})
 		h.roots.ForEachGRoot(func(gcFrame *ShadowFrame, coroFrame unsafe.Pointer, coroType *TypeDesc) {
-			for sf := gcFrame; sf != nil; sf = sf.Prev {
-				if sf.NSlots > 0 {
-					slotsBase := unsafe.Add(unsafe.Pointer(sf), unsafe.Sizeof(ShadowFrame{}))
-					for i := range sf.NSlots {
-						p := *(*unsafe.Pointer)(unsafe.Add(slotsBase, uintptr(i)*ptrSize))
-						if p != nil {
-							h.shade(p)
-						}
-					}
-				}
-			}
+			h.scanShadowFrames(gcFrame)
 			if coroFrame != nil {
 				// Keep heap-allocated coroutine frames themselves alive as well
 				// as scanning their exact bitmap (which covers Child @0 + spills).
 				h.shade(coroFrame)
 				if coroType != nil && coroType.PtrData > 0 {
-					h.scanBitmap(coroFrame, coroType.PtrData, coroType.Bitmap)
+					ptrData := h.clampPtrData(coroFrame, coroType)
+					h.scanBitmap(coroFrame, ptrData, coroType.Bitmap)
 				}
 			}
 		})
@@ -163,6 +209,12 @@ func (h *Heap) TriggerGC(sync bool) {
 	for i := range len(h.cleanups) {
 		if h.cleanups[i].arg != nil {
 			h.shade(h.cleanups[i].arg)
+		}
+	}
+	// Keep arguments of in-flight and queued callbacks alive across nested GCs.
+	for i := h.activeCbHead; i < len(h.activeCallbacks); i++ {
+		if h.activeCallbacks[i].arg != nil {
+			h.shade(h.activeCallbacks[i].arg)
 		}
 	}
 
@@ -228,13 +280,21 @@ func (h *Heap) TriggerGC(sync bool) {
 		h.cleanups = h.cleanups[:nKept]
 	}
 
-	// 7. Sweep unmarked slots and reclaim empty spans.
-	h.sweep()
+	// 7. Enqueue newly triggered callbacks on Heap before leaving STW so any
+	//    nested GC keeps their arguments live until each callback finishes.
+	h.activeCallbacks = append(h.activeCallbacks, pendingFinalizers...)
+	h.activeCallbacks = append(h.activeCallbacks, pendingCleanups...)
 
-	// 8. Update cycle statistics and recompute next GC trigger.
+	// 8. Sweep unmarked slots, reclaim empty spans, and release excess idle
+	//    pages if retained memory exceeds memLimit.
+	h.sweep()
+	h.scavengeIdleToLimit()
+
+	// 9. Update cycle statistics and recompute next GC trigger.
 	h.stats.NumGC++
 	h.lastLive = h.stats.HeapAlloc
-	h.recomputeTrigger(h.lastLive)
+	h.lastRetained = h.retainedBytes()
+	h.recomputeTrigger(h.lastLive, h.lastRetained)
 
 	h.wbActive = false
 	h.inGC = false
@@ -243,13 +303,34 @@ func (h *Heap) TriggerGC(sync bool) {
 		h.roots.StartTheWorld()
 	}
 
-	// 9. Run queued finalizers and cleanups strictly outside STW.
-	for _, cb := range pendingFinalizers {
-		invokeCallback(cb.fn, cb.arg)
+	// 10. Drain queued finalizers and cleanups strictly outside STW.
+	h.drainCallbacks()
+}
+
+func (h *Heap) drainCallbacks() {
+	if h.drainingCallbacks {
+		return
 	}
-	for _, cb := range pendingCleanups {
-		invokeCallback(cb.fn, cb.arg)
+	h.drainingCallbacks = true
+	defer func() { h.drainingCallbacks = false }()
+	for h.activeCbHead < len(h.activeCallbacks) {
+		h.runFrontCallback()
 	}
+}
+
+func (h *Heap) runFrontCallback() {
+	cb := h.activeCallbacks[h.activeCbHead]
+	defer func() {
+		if h.activeCbHead < len(h.activeCallbacks) {
+			h.activeCallbacks[h.activeCbHead] = pendingCallback{}
+			h.activeCbHead++
+			if h.activeCbHead == len(h.activeCallbacks) {
+				h.activeCallbacks = h.activeCallbacks[:0]
+				h.activeCbHead = 0
+			}
+		}
+	}()
+	invokeCallback(cb.fn, cb.arg)
 }
 
 func (h *Heap) sweep() {
@@ -260,8 +341,8 @@ func (h *Heap) sweep() {
 		h.smallPartial[c][1] = h.smallPartial[c][1][:0]
 	}
 
-	nKept := 0
-	for _, sp := range h.spans {
+	for i := 0; i < len(h.activeSpans); {
+		sp := h.activeSpans[i]
 		if sp.kind == spanLarge {
 			if sp.isAlloc(0) && !sp.isMarked(0) {
 				h.recordProfileFree(sp, 0)
@@ -272,11 +353,11 @@ func (h *Heap) sweep() {
 				}
 				h.stats.HeapAlloc -= uint64(sp.elemSize)
 				h.stats.Alloc = h.stats.HeapAlloc
+				h.unregisterSpan(sp)
 				h.releaseLargeSpan(sp)
 				continue
 			}
-			h.spans[nKept] = sp
-			nKept++
+			i++
 			continue
 		}
 
@@ -315,18 +396,11 @@ func (h *Heap) sweep() {
 		}
 
 		if sp.nalloc == 0 {
-			sp.types = nil
-			sp.sampled = nil
-			sp.freeHint = 0
-			sp.clearAllMarks()
-			h.stats.HeapInuse -= uint64(sp.bytes)
-			h.stats.HeapIdle += uint64(sp.bytes)
-			h.idleSmall = append(h.idleSmall, sp)
+			h.unregisterSpan(sp)
+			h.releaseSmallSpan(sp)
 			continue
 		}
 
-		h.spans[nKept] = sp
-		nKept++
 		if sp.nalloc < sp.nelems {
 			nsIdx := 0
 			if sp.noscan {
@@ -334,8 +408,6 @@ func (h *Heap) sweep() {
 			}
 			h.smallPartial[sp.class][nsIdx] = append(h.smallPartial[sp.class][nsIdx], sp)
 		}
+		i++
 	}
-
-	clear(h.spans[nKept:])
-	h.spans = h.spans[:nKept]
 }
