@@ -89,6 +89,27 @@ var goirToABIKind = [...]uint8{
 // TypeSymbol returns the deterministic canonical RTTI global symbol name for t.
 func TypeSymbol(pkgPath string, t goir.Type) string { return "rtti.type." + canonicalTypeKey(t) }
 
+// ITabSymbol returns the deterministic canonical itable global symbol name for
+// (iface, concrete).
+func ITabSymbol(iface, concrete goir.Type) string {
+	return "rtti.itab." + canonicalTypeKey(iface) + "." + canonicalTypeKey(concrete)
+}
+
+// TypeSymbolForReceiver returns the canonical RTTI global symbol name matching
+// TypeSymbol for a named concrete receiver ("pkg.T") or pointer receiver ("*pkg.T"),
+// used when resolving guarded devirtualization type checks (`$type.<recv>`).
+func TypeSymbolForReceiver(recv string) string {
+	if strings.HasPrefix(recv, "*") {
+		elem := recv[1:]
+		desc := "*N(" + strconv.Quote(elem) + ")"
+		sum := sha256.Sum256([]byte(desc))
+		return "rtti.type." + sanitizeHint(goir.TypePointer.String()) + "." + hex.EncodeToString(sum[:12])
+	}
+	desc := "N(" + strconv.Quote(recv) + ")"
+	sum := sha256.Sum256([]byte(desc))
+	return "rtti.type." + sanitizeHint(recv) + "." + hex.EncodeToString(sum[:12])
+}
+
 // EqSymbol returns the deterministic canonical synthesized equality helper symbol for t.
 func EqSymbol(pkgPath string, t goir.Type) string { return "rtti.eq." + canonicalTypeKey(t) }
 
@@ -1303,7 +1324,96 @@ func (e *emitter) emitItables() {
 		}
 	}
 
-	// 2. Full-table mode: matching (non-empty interface, concrete type) pairs in pkg.
+	// 2. Active OpMakeIface boxing sites in pkg functions (guarantees every
+	// non-empty interface boxing site emits its exact itab even under
+	// PruneMethodTables == true or when the concrete type is defined in an
+	// imported dependency package).
+	boxedMethodsByRecv := make(map[string]map[string]string)
+	if e.summary != nil {
+		for _, impl := range e.summary.BoxedImpls {
+			recv, mname, ok := parseMethodSym(impl.ConcreteMethod)
+			if !ok {
+				continue
+			}
+			if boxedMethodsByRecv[recv] == nil {
+				boxedMethodsByRecv[recv] = make(map[string]string)
+			}
+			boxedMethodsByRecv[recv][mname] = impl.ConcreteMethod
+		}
+	}
+	for fi := range e.pkg.NumFuncs() {
+		fn := e.pkg.FuncAt(fi)
+		if !fn.IsDefined() {
+			continue
+		}
+		for bi := range fn.NumBlocks() {
+			blk := fn.BlockAt(bi)
+			for vi := range blk.NumValues() {
+				v := blk.Value(vi)
+				if v.Op() != goir.OpMakeIface {
+					continue
+				}
+				dstT := v.Type()
+				if dstT.IsTuple() && dstT.NumTupleElems() > 0 {
+					dstT = dstT.TupleElem(0)
+				}
+				if !dstT.Valid() || dstT.Kind() != goir.TypeInterface || dstT.NumMethods() == 0 {
+					continue
+				}
+				var srcT goir.Type
+				if v.AuxType() != 0 && uint64(v.AuxType()) < uint64(e.pkg.NumTypes()) {
+					srcT = e.pkg.Type(v.AuxType())
+				} else if v.NumArgs() >= 1 {
+					srcT = v.Arg(0).Type()
+				}
+				if !srcT.Valid() || srcT.Kind() == goir.TypeInterface {
+					continue
+				}
+				recvKey := typeMethodSetKey(srcT)
+				var matched []string
+				if ic, ok := concreteByRecv[recvKey]; ok {
+					matched = e.matchInterfaceMethods(dstT, ic)
+				}
+				if matched == nil && recvKey != "" {
+					cand := make([]string, 0, dstT.NumMethods())
+					okAll := true
+					for mi := range dstT.NumMethods() {
+						m := dstT.Method(mi)
+						sym := boxedMethodsByRecv[recvKey][m.Name]
+						if sym == "" && strings.HasPrefix(recvKey, "*") {
+							sym = boxedMethodsByRecv[recvKey[1:]][m.Name]
+						}
+						if sym == "" {
+							if strings.HasPrefix(recvKey, "*") {
+								sym = "(" + recvKey + ")." + m.Name
+							} else {
+								sym = recvKey + "." + m.Name
+							}
+						}
+						if sym == "" {
+							okAll = false
+							break
+						}
+						cand = append(cand, sym)
+					}
+					if okAll {
+						matched = cand
+					}
+				}
+				if matched != nil {
+					addReq(itabReq{
+						sym:         "rtti.itab." + e.typeKey(dstT) + "." + e.typeKey(srcT),
+						ifaceSym:    e.typeSym(dstT),
+						concreteSym: e.typeSym(srcT),
+						hash:        typeHash32(e.typeDesc(srcT)),
+						methods:     matched,
+					})
+				}
+			}
+		}
+	}
+
+	// 3. Full-table mode: matching (non-empty interface, concrete type) pairs in pkg.
 	if !e.opts.PruneMethodTables {
 		for _, iface := range ifaces {
 			ifaceKey, ifaceSym := e.typeKey(iface), e.typeSym(iface)
