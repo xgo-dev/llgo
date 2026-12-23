@@ -376,7 +376,12 @@ int32_t espradio_s31_wifi_init(void) {
         return (int32_t)rc;
     }
     (void)esp_wifi_internal_set_log_level(WIFI_LOG_VERBOSE);
-    (void)esp_wifi_internal_set_log_mod(WIFI_LOG_MODULE_WIFI, WIFI_LOG_SUBMODULE_INIT | WIFI_LOG_SUBMODULE_CONN, true);
+    (void)esp_wifi_internal_set_log_mod(WIFI_LOG_MODULE_WIFI,
+                                        0xffffffffu, true);
+    /* the phy submodule prints the cal/dco/rx-bias messages the deaf
+     * boots need to explain themselves */
+    (void)esp_wifi_internal_set_log_mod(WIFI_LOG_MODULE_ALL,
+                                        0xffffffffu, true);
     rc = esp_supplicant_init();
     if (rc != ESP_OK) {
         printf("s31-wifi: esp_supplicant_init failed=%d\n", (int)rc);
