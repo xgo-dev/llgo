@@ -603,6 +603,10 @@ func newDebugRuntimePackage() *types.Package {
 		types.NewField(token.NoPos, pkg, "oldbuckets", unsafePointer, false),
 		types.NewField(token.NoPos, pkg, "nevacuate", types.Typ[types.Uintptr], false),
 		types.NewField(token.NoPos, pkg, "extra", unsafePointer, false),
+		types.NewField(token.NoPos, pkg, "clearSeq", types.NewStruct([]*types.Var{
+			types.NewField(token.NoPos, pkg, "lo", types.Typ[types.Uint32], false),
+			types.NewField(token.NoPos, pkg, "hi", types.Typ[types.Uint32], false),
+		}, nil), false),
 	}, nil), nil)
 	pkg.Scope().Insert(mapObj)
 

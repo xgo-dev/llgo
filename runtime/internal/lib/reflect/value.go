@@ -2983,73 +2983,38 @@ func directValuePtr(p unsafe.Pointer) unsafe.Pointer {
 // It returns an empty slice if v represents a nil map.
 func (v Value) MapKeys() []Value {
 	v.mustBe(Map)
-	tt := (*mapType)(unsafe.Pointer(v.typ()))
-	keyType := tt.Key
-
+	typ := v.typ().MapType()
+	keyType := typ.Key
 	fl := v.flag.ro() | flag(keyType.Kind())
 
 	m := v.pointer()
-	mlen := int(0)
-	if m != nil {
-		mlen = maplen(m)
-	}
-	var it hiter
-	mapiterinit(v.typ(), m, &it)
-	a := make([]Value, mlen)
-	var i int
-	for i = 0; i < len(a); i++ {
-		key := mapiterkey(&it)
-		if key == nil {
-			// Someone deleted an entry from the map since we
-			// called maplen above. It's a data race, but nothing
-			// we can do about it.
-			break
+	var it runtime.MapIter
+	it.Init(typ, (*runtime.Map)(m))
+	keys := make([]Value, maplen(m))
+	for i := range keys {
+		if !it.Next(typ) {
+			return keys[:i]
 		}
-		a[i] = copyVal(keyType, fl, key)
-		mapiternext(&it)
+		keys[i] = copyVal(keyType, fl, it.Key)
 	}
-	return a[:i]
-}
-
-// hiter's structure matches runtime.hiter's structure.
-// Having a clone here allows us to embed a map iterator
-// inside type MapIter so that MapIters can be re-used
-// without doing any allocations.
-type hiter struct {
-	key         unsafe.Pointer
-	elem        unsafe.Pointer
-	t           unsafe.Pointer
-	h           unsafe.Pointer
-	buckets     unsafe.Pointer
-	bptr        unsafe.Pointer
-	overflow    *[]unsafe.Pointer
-	oldoverflow *[]unsafe.Pointer
-	startBucket uintptr
-	offset      uint8
-	wrapped     bool
-	B           uint8
-	i           uint8
-	bucket      uintptr
-	checkBucket uintptr
-}
-
-func (h *hiter) initialized() bool {
-	return h.t != nil
+	return keys
 }
 
 // A MapIter is an iterator for ranging over a map.
 // See Value.MapRange.
 type MapIter struct {
-	m     Value
-	hiter hiter
+	m Value
+	// The source toolchain folds unsafe.Sizeof before LLGo substitutes this type.
+	_      [mapIterCursorSize - unsafe.Sizeof(runtime.MapIter{})]byte
+	cursor runtime.MapIter
 }
 
 // Key returns the key of iter's current map entry.
 func (iter *MapIter) Key() Value {
-	if !iter.hiter.initialized() {
+	if !iter.cursor.Initialized() {
 		panic("MapIter.Key called before Next")
 	}
-	iterkey := mapiterkey(&iter.hiter)
+	iterkey := iter.cursor.Key
 	if iterkey == nil {
 		panic("MapIter.Key called on exhausted iterator")
 	}
@@ -3064,10 +3029,10 @@ func (iter *MapIter) Key() Value {
 // As in Go, the key must be assignable to v's type and
 // must not be derived from an unexported field.
 func (v Value) SetIterKey(iter *MapIter) {
-	if !iter.hiter.initialized() {
+	if !iter.cursor.Initialized() {
 		panic("reflect: Value.SetIterKey called before Next")
 	}
-	iterkey := mapiterkey(&iter.hiter)
+	iterkey := iter.cursor.Key
 	if iterkey == nil {
 		panic("reflect: Value.SetIterKey called on exhausted iterator")
 	}
@@ -3089,10 +3054,10 @@ func (v Value) SetIterKey(iter *MapIter) {
 
 // Value returns the value of iter's current map entry.
 func (iter *MapIter) Value() Value {
-	if !iter.hiter.initialized() {
+	if !iter.cursor.Initialized() {
 		panic("MapIter.Value called before Next")
 	}
-	iterelem := mapiterelem(&iter.hiter)
+	iterelem := iter.cursor.Elem
 	if iterelem == nil {
 		panic("MapIter.Value called on exhausted iterator")
 	}
@@ -3107,10 +3072,10 @@ func (iter *MapIter) Value() Value {
 // As in Go, the value must be assignable to v's type and
 // must not be derived from an unexported field.
 func (v Value) SetIterValue(iter *MapIter) {
-	if !iter.hiter.initialized() {
+	if !iter.cursor.Initialized() {
 		panic("reflect: Value.SetIterValue called before Next")
 	}
-	iterelem := mapiterelem(&iter.hiter)
+	iterelem := iter.cursor.Elem
 	if iterelem == nil {
 		panic("reflect: Value.SetIterValue called on exhausted iterator")
 	}
@@ -3137,15 +3102,13 @@ func (iter *MapIter) Next() bool {
 	if !iter.m.IsValid() {
 		panic("MapIter.Next called on an iterator that does not have an associated map Value")
 	}
-	if !iter.hiter.initialized() {
-		mapiterinit(iter.m.typ(), iter.m.pointer(), &iter.hiter)
-	} else {
-		if mapiterkey(&iter.hiter) == nil {
-			panic("MapIter.Next called on exhausted iterator")
-		}
-		mapiternext(&iter.hiter)
+	typ := iter.m.typ().MapType()
+	if !iter.cursor.Initialized() {
+		iter.cursor.Init(typ, (*runtime.Map)(iter.m.pointer()))
+	} else if iter.cursor.Key == nil {
+		panic("MapIter.Next called on exhausted iterator")
 	}
-	return mapiterkey(&iter.hiter) != nil
+	return iter.cursor.Next(typ)
 }
 
 // Reset modifies iter to iterate over v.
@@ -3156,8 +3119,7 @@ func (iter *MapIter) Reset(v Value) {
 	if v.IsValid() {
 		v.mustBe(Map)
 	}
-	iter.m = v
-	iter.hiter = hiter{}
+	*iter = MapIter{m: v}
 }
 
 // MapRange returns a range iterator for a map.
@@ -3677,20 +3639,6 @@ func mapdelete(t *abi.Type, m unsafe.Pointer, key unsafe.Pointer)
 
 //go:noescape
 // func mapdelete_faststr(t *abi.Type, m unsafe.Pointer, key string)
-
-//go:linkname mapiterinit github.com/xgo-dev/llgo/runtime/internal/runtime.mapiterinit
-func mapiterinit(t *abi.Type, m unsafe.Pointer, it *hiter)
-
-func mapiterkey(it *hiter) (key unsafe.Pointer) {
-	return it.key
-}
-
-func mapiterelem(it *hiter) (elem unsafe.Pointer) {
-	return it.elem
-}
-
-//go:linkname mapiternext github.com/xgo-dev/llgo/runtime/internal/runtime.mapiternext
-func mapiternext(it *hiter)
 
 //go:linkname mapclear github.com/xgo-dev/llgo/runtime/internal/runtime.mapclear
 func mapclear(t *abi.Type, m unsafe.Pointer)

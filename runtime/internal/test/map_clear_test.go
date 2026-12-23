@@ -20,7 +20,7 @@ func TestMapClearsPointerSlots(t *testing.T) {
 
 			// The iterator exposes the key and value slots in the bucket that
 			// this one-entry map reuses after either operation.
-			ok, k, v := rt.MapIterNext(rt.NewMapIter(mt, h))
+			ok, k, v := rt.MapIterNext(mt, rt.NewMapIter(mt, h))
 			keySlot, valueSlot := (**int)(k), (**int)(v)
 			if !ok || *keySlot != key || *valueSlot != value {
 				t.Fatal("iterator did not return the stored pointers")

@@ -1117,7 +1117,7 @@ func (b Builder) RangeBorrowed(x Expr) Expr {
 			return b.InlineCall(b.Pkg.rtFunc("NewStringIterBuffer"), x, b.uninitializedStackSlot(typ))
 		}
 	case vkMap:
-		typ := b.Prog.rtType("llgoMapIter")
+		typ := b.Prog.rtType("MapIter")
 		if b.Func.reserveEscapeStack(typ) {
 			return b.InlineCall(b.Pkg.rtFunc("NewMapIterBuffer"), b.abiType(x.raw.Type), x, b.uninitializedStackSlot(typ))
 		}
@@ -1150,7 +1150,7 @@ func (b Builder) Next(typ Type, iter Expr, isString bool) Expr {
 	prog := b.Prog
 	ktyp := prog.Type(typ.raw.Type.Underlying().(*types.Map).Key(), GoDecl)
 	vtyp := prog.Type(typ.raw.Type.Underlying().(*types.Map).Elem(), GoDecl)
-	rets := b.InlineCall(b.Pkg.rtFunc("MapIterNext"), iter)
+	rets := b.InlineCall(b.Pkg.rtFunc("MapIterNext"), b.abiType(typ.raw.Type), iter)
 	ok := b.getField(rets, 0).impl
 	t := prog.Struct(prog.Bool(), ktyp, vtyp)
 	blks := b.Func.MakeBlocks(3)
