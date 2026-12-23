@@ -14,8 +14,27 @@ func alignUpChecked(offset, align int64) (int64, bool) {
 	return (offset + align - 1) &^ (align - 1), true
 }
 
+// fixedScalarWidth returns the mandatory storage byte width for fixed-width
+// physical scalar kinds (alignment remains target-specific, e.g. 386 aligns
+// PhysI64 to 4 bytes while its storage size is still 8 bytes).
+func fixedScalarWidth(k PhysKind) (int64, bool) {
+	switch k {
+	case PhysI1, PhysI8:
+		return 1, true
+	case PhysI16:
+		return 2, true
+	case PhysI32, PhysF32:
+		return 4, true
+	case PhysI64, PhysF64:
+		return 8, true
+	default:
+		return 0, false
+	}
+}
+
 // verifyTypes validates CGU.AddrSize and every physical type record in c.types,
-// including PhysPtr width consistency, array/vector element-size multiplication
+// including fixed scalar storage widths, PhysPtr width consistency, non-zero
+// scalar-element PhysVec lanes, array/vector element-size multiplication
 // overflow, and struct minimum field-layout size/alignment bounds.
 func (c *CGU) verifyTypes() error {
 	if c == nil {
@@ -38,8 +57,9 @@ func (c *CGU) verifyTypes() error {
 				return fmt.Errorf("lir: type[%d] (void) has non-zero size %d", i, r.size)
 			}
 		case PhysI1, PhysI8, PhysI16, PhysI32, PhysI64, PhysF32, PhysF64:
-			if r.size < 0 {
-				return fmt.Errorf("lir: type[%d] (%s) has negative size %d", i, r.kind, r.size)
+			wantSize, _ := fixedScalarWidth(r.kind)
+			if r.size != wantSize {
+				return fmt.Errorf("lir: type[%d] (%s) declared size %d != fixed scalar width %d", i, r.kind, r.size, wantSize)
 			}
 		case PhysPtr:
 			if r.size != c.AddrSize || r.align != c.AddrSize {
@@ -50,10 +70,17 @@ func (c *CGU) verifyTypes() error {
 			if !c.ValidTypeID(r.elemID) || r.elemID >= r.id || c.types[r.elemID].kind == PhysVoid {
 				return fmt.Errorf("lir: type[%d] (%s) has invalid elem TypeID %d", i, r.kind, r.elemID)
 			}
-			if r.arrayLen < 0 {
+			elem := &c.types[r.elemID]
+			if r.kind == PhysVec {
+				if r.arrayLen <= 0 {
+					return fmt.Errorf("lir: type[%d] (vec) requires positive lane count, got %d", i, r.arrayLen)
+				}
+				if elem.kind < PhysI1 || elem.kind > PhysPtr {
+					return fmt.Errorf("lir: type[%d] (vec) requires scalar elem kind, got %s", i, elem.kind)
+				}
+			} else if r.arrayLen < 0 {
 				return fmt.Errorf("lir: type[%d] (%s) has negative len %d", i, r.kind, r.arrayLen)
 			}
-			elem := &c.types[r.elemID]
 			var wantSize int64
 			if r.arrayLen > 0 && elem.size > 0 {
 				if r.arrayLen > math.MaxInt64/elem.size {

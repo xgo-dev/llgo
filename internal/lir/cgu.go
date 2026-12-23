@@ -96,8 +96,8 @@ func (c *CGU) AddArrayType(elem TypeID, n int64) TypeID {
 }
 
 func (c *CGU) AddVecType(elem TypeID, n int64) TypeID {
-	if !c.ValidTypeID(elem) || c.types[elem].kind == PhysVoid || n <= 0 {
-		panic("lir: AddVecType invalid elem or non-positive lane count")
+	if !c.ValidTypeID(elem) || c.types[elem].kind < PhysI1 || c.types[elem].kind > PhysPtr || n <= 0 {
+		panic("lir: AddVecType invalid scalar elem or non-positive lane count")
 	}
 	et := &c.types[elem]
 	var size int64
