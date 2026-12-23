@@ -29,16 +29,73 @@ import (
 	"github.com/xgo-dev/llgo/internal/goir"
 )
 
-// EscapeSummary captures interprocedural escape & aliasing facts for a function or interface method.
+// EscapeSummary captures interprocedural escape, read-only, and per-return-slot
+// aliasing facts for a function or interface method.
 type EscapeSummary struct {
 	noEscapeParamMask    uint64
+	readOnlyParamMask    uint64
 	retAliasParamMask    uint64
+	retSlotParamMasks    []uint64
 	envFieldNoEscapeMask uint64
 }
 
-func (e EscapeSummary) ParamEscapes(idx int) bool       { return e.noEscapeParamMask&(1<<idx) == 0 }
-func (e EscapeSummary) ParamAliasesReturn(idx int) bool { return e.retAliasParamMask&(1<<idx) != 0 }
-func (e EscapeSummary) EnvFieldEscapes(idx int) bool    { return e.envFieldNoEscapeMask&(1<<idx) == 0 }
+func escapeSummaryFromLocal(e goir.LocalEscape) EscapeSummary {
+	end := len(e.RetSlotParamMasks)
+	for end > 0 && e.RetSlotParamMasks[end-1] == 0 {
+		end--
+	}
+	var slots []uint64
+	if end > 0 {
+		slots = slices.Clone(e.RetSlotParamMasks[:end])
+	}
+	return EscapeSummary{
+		noEscapeParamMask:    e.NoEscapeParamMask,
+		readOnlyParamMask:    e.ReadOnlyParamMask,
+		retAliasParamMask:    e.RetAliasParamMask,
+		retSlotParamMasks:    slots,
+		envFieldNoEscapeMask: e.EnvFieldNoEscapeMask,
+	}
+}
+
+func (e EscapeSummary) ParamEscapes(idx int) bool {
+	if idx < 0 || idx >= 64 {
+		return true
+	}
+	return e.noEscapeParamMask&(1<<idx) == 0
+}
+func (e EscapeSummary) ParamReadOnly(idx int) bool {
+	if idx < 0 || idx >= 64 {
+		return false
+	}
+	return e.readOnlyParamMask&(1<<idx) != 0
+}
+func (e EscapeSummary) ParamAliasesReturn(idx int) bool {
+	if idx < 0 || idx >= 64 {
+		return false
+	}
+	if e.retAliasParamMask&(1<<idx) != 0 {
+		return true
+	}
+	bit := uint64(1) << idx
+	for _, m := range e.retSlotParamMasks {
+		if m&bit != 0 {
+			return true
+		}
+	}
+	return false
+}
+func (e EscapeSummary) ParamAliasesReturnSlot(paramIdx, retSlot int) bool {
+	if paramIdx < 0 || paramIdx >= 64 || retSlot < 0 || retSlot >= len(e.retSlotParamMasks) {
+		return false
+	}
+	return e.retSlotParamMasks[retSlot]&(1<<paramIdx) != 0
+}
+func (e EscapeSummary) EnvFieldEscapes(idx int) bool {
+	if idx < 0 || idx >= 64 {
+		return true
+	}
+	return e.envFieldNoEscapeMask&(1<<idx) == 0
+}
 
 // FuncFacts is the frozen, read-only IPA view of one function symbol.
 type FuncFacts struct {
@@ -175,17 +232,31 @@ func (p *ProgramFacts) ComputeSliceHash(pkg *goir.RawSummary, buildConfigSalt [3
 			h.Write([]byte{0})
 		}
 	}
+	writeEscape := func(es EscapeSummary) {
+		var buf [36]byte
+		binary.LittleEndian.PutUint64(buf[0:8], es.noEscapeParamMask)
+		binary.LittleEndian.PutUint64(buf[8:16], es.readOnlyParamMask)
+		binary.LittleEndian.PutUint64(buf[16:24], es.retAliasParamMask)
+		binary.LittleEndian.PutUint64(buf[24:32], es.envFieldNoEscapeMask)
+		end := len(es.retSlotParamMasks)
+		for end > 0 && es.retSlotParamMasks[end-1] == 0 {
+			end--
+		}
+		binary.LittleEndian.PutUint32(buf[32:36], uint32(end))
+		h.Write(buf[:])
+		var slotBuf [8]byte
+		for i := range end {
+			binary.LittleEndian.PutUint64(slotBuf[:], es.retSlotParamMasks[i])
+			h.Write(slotBuf[:])
+		}
+	}
 	writeFuncFacts := func(sym string, ff FuncFacts) {
 		writeStr(sym)
 		writeBool(ff.reachable)
 		writeBool(ff.maySuspend)
 		writeBool(ff.maySafepoint)
 		writeBool(ff.noNormalSafepoint)
-		var buf [24]byte
-		binary.LittleEndian.PutUint64(buf[0:8], ff.escape.noEscapeParamMask)
-		binary.LittleEndian.PutUint64(buf[8:16], ff.escape.retAliasParamMask)
-		binary.LittleEndian.PutUint64(buf[16:24], ff.escape.envFieldNoEscapeMask)
-		h.Write(buf[:])
+		writeEscape(ff.escape)
 	}
 
 	writeStr(pkg.PkgPath)
@@ -356,11 +427,7 @@ func (p *ProgramFacts) ComputeSliceHash(pkg *goir.RawSummary, buildConfigSalt [3
 			writeStr(sf.biTargets[1])
 			writeFuncFacts(sf.biTargets[1], p.Func(sf.biTargets[1]))
 		}
-		var buf [24]byte
-		binary.LittleEndian.PutUint64(buf[0:8], sf.escape.noEscapeParamMask)
-		binary.LittleEndian.PutUint64(buf[8:16], sf.escape.retAliasParamMask)
-		binary.LittleEndian.PutUint64(buf[16:24], sf.escape.envFieldNoEscapeMask)
-		h.Write(buf[:])
+		writeEscape(sf.escape)
 		// Both branches iterate matching factory edges in identical ascending CallSym
 		// order (bySlot[sl] is pre-sorted by call; callees is already sorted), while
 		// scanning only min(deg(sl), |C|) entries.
@@ -430,6 +497,7 @@ func NewFactsFromSummaries(summaries []*goir.RawSummary, buildConfigSalt [32]byt
 				maySuspend:        fs.LocalSuspend || fs.HasIndirectCall,
 				maySafepoint:      fs.LocalSafepoint || fs.HasIndirectCall,
 				noNormalSafepoint: fs.IsLocallyPureLeaf(),
+				escape:            escapeSummaryFromLocal(fs.Escape),
 			}
 			if fs.InlineCandidate {
 				cp := fs

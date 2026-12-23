@@ -613,7 +613,10 @@ func (p *Package) buildFuncRecord(id TypeID, name string, params, results []Type
 				panic("goir: Go variadic TypeFunc requires final parameter to be a TypeSlice ([]T)")
 			}
 		}
-		size, align, hasPtrs = 2*ws, ws, true
+		// A Go function value in memory is a single pointer-storage word (*runtime.funcval),
+		// matching official Go (unsafe.Sizeof(func()) == ws) and llgo2. Calls may still
+		// split code pointer and closure env into two SSA values during lowering.
+		size, align, hasPtrs = ws, ws, true
 	case directive.CallConvCdecl:
 		size, align, hasPtrs = as, as, false
 	case directive.CallConvStdcall:

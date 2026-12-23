@@ -25,7 +25,10 @@ import (
 	"crypto/sha256"
 	"fmt"
 	"maps"
+	"runtime"
 	"slices"
+	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/xgo-dev/llgo/internal/backend"
@@ -57,13 +60,14 @@ type pkgSource struct {
 }
 
 type buildScenario struct {
-	entryPkg    string
-	pkgs        map[string]pkgSource
-	extArchive  []byte // External static `.a` archive linked in linker order
-	backendID   string
-	buildSalt   [32]byte
-	linkConfig  [32]byte
-	baseObjConf [32]byte
+	entryPkg        string
+	pkgs            map[string]pkgSource
+	pkgStrOverrides map[string]map[string]string // Per-package `-ldflags -X` string overrides (Stage 6.1, NOT Stage 2 L2!)
+	extArchive      []byte                       // External static `.a` archive linked in linker order
+	backendID       string
+	buildSalt       [32]byte
+	linkConfig      [32]byte
+	baseObjConf     [32]byte
 }
 
 func (p buildScenario) buildSummaries() ([]*goir.RawSummary, map[string][32]byte) {
@@ -118,6 +122,7 @@ const (
 	dagMutantDropStartupConfig
 	dagMutantDropLocalCGUDigest
 	dagMutantDropExternalArchiveFromLinkKey
+	dagMutantDropStringOverridesFromObjectKey
 )
 
 type artifactCache struct {
@@ -184,8 +189,15 @@ func runProductionKeyBuild(sc buildScenario, cache *artifactCache, mut dagCacheM
 			cguDigest = [32]byte{} // BUG: omits local CGU digest!
 		}
 
+		// Apply package-local `-ldflags -X` string overrides strictly at Stage 6 / L3
+		// so L2 Canonical goir & PlanKey remain 100% shared across entries with different `-X`!
+		pkgObjConf := sc.baseObjConf
+		if mut != dagMutantDropStringOverridesFromObjectKey {
+			pkgObjConf = dag.StringOverridesConfig(sc.baseObjConf, sc.pkgStrOverrides[s.PkgPath])
+		}
+
 		// STRICT: pass UNMODIFIED production pf.SliceHash(s.PkgPath) directly to dag.ObjectKey!
-		objKey := dag.ObjectKey(be, cguDigest, pf.SliceHash(s.PkgPath), sc.baseObjConf)
+		objKey := dag.ObjectKey(be, cguDigest, pf.SliceHash(s.PkgPath), pkgObjConf)
 		var objBytes []byte
 		if cache != nil {
 			if cachedObj, ok := cache.objects[objKey]; ok {
@@ -267,6 +279,11 @@ func emitPkgObjectBytes(sc buildScenario, pf *ipa.ProgramFacts, s *goir.RawSumma
 	var parts []string
 	parts = append(parts, fmt.Sprintf("be=%s,pkg=%s,priv=%s,allMT=%v",
 		sc.backendID, s.PkgPath, sp.privateBody, pf.ProgramCaps().NeedsAllMethodTables()))
+	if ovs := sc.pkgStrOverrides[s.PkgPath]; len(ovs) > 0 {
+		for _, sym := range slices.Sorted(maps.Keys(ovs)) {
+			parts = append(parts, fmt.Sprintf("X:%s=%s", sym, ovs[sym]))
+		}
+	}
 	for _, f := range s.Funcs {
 		inlText := ""
 		for _, callee := range f.DirectCalls {
@@ -427,6 +444,133 @@ func TestFormalModelGroup2_IPACacheReuseAndPruning(t *testing.T) {
 		}
 	})
 
+	t.Run("LDFlagsXSharesL2AndIsolatesOnlyOverriddenPkgL3", func(t *testing.T) {
+		cache := newArtifactCache()
+		sA := baseBuildScenario()
+		sA.pkgStrOverrides = map[string]map[string]string{
+			"dep": {"dep.Version": "A"},
+		}
+		rA := runProductionKeyBuild(sA, cache, dagMutantNone)
+		assertMatchesClean(t, sA, rA)
+
+		// Consecutive warm build changing ONLY `-ldflags -X dep.Version=B`:
+		//   1. L2 RawSummary & IPA PlanKey HIT (0 frontend / Stage 2 / IPA re-runs!);
+		//   2. Unrelated packages (`app/a_test`, `helper`, `<startup>`) HIT L3 (0 recompiles!);
+		//   3. ONLY `dep` misses L3 (via StringOverridesConfig), emits Version=B, and relinks;
+		//   4. Both binaries match clean rebuild bit-for-bit with distinct outputs!
+		sB := baseBuildScenario()
+		sB.pkgStrOverrides = map[string]map[string]string{
+			"dep": {"dep.Version": "B"},
+		}
+		rB := runProductionKeyBuild(sB, cache, dagMutantNone)
+		assertMatchesClean(t, sB, rB)
+		if !rB.planHit {
+			t.Fatal("`-ldflags -X` change must NOT invalidate shared L2 / PlanKey")
+		}
+		if !slices.Equal(rB.recompiledPkgs, []string{"dep"}) {
+			t.Fatalf("expected ONLY overridden package `dep` recompiled on `-X` change, got %v", rB.recompiledPkgs)
+		}
+		if !rB.relinked || rA.binary == rB.binary {
+			t.Fatalf("expected relink with distinct Version=A vs Version=B binaries (relinked=%v)", rB.relinked)
+		}
+	})
+
+	t.Run("ConcurrentColdStartObjectFlightDeduplicatesSameKeyOnly", func(t *testing.T) {
+		var flight dag.ObjectFlight
+		be := modelBackend{id: "llvm-cgo"}
+		cgu := sha256.Sum256([]byte("shared-dep-cgu"))
+		sliceA := sha256.Sum256([]byte("slice-assumptions-A"))
+		sliceB := sha256.Sum256([]byte("slice-assumptions-B"))
+		cfg := sha256.Sum256([]byte("cfg-v1"))
+
+		keySame := dag.ObjectKey(be, cgu, sliceA, cfg)
+		keyDiff := dag.ObjectKey(be, cgu, sliceB, cfg)
+
+		// Sub-case 1: 8 concurrent cold-start callers requesting the SAME ObjectKey
+		// (e.g. two test binaries cold-starting simultaneously) execute CompileCGU strictly ONCE!
+		const nCallers = 8
+		var sameCalls atomic.Int32
+		allReady := make(chan struct{})
+		var readyCount atomic.Int32
+		releaseCompile := make(chan struct{})
+		compileStarted := make(chan struct{})
+
+		var wg sync.WaitGroup
+		results := make([][]byte, nCallers)
+		errs := make([]error, nCallers)
+		for i := range nCallers {
+			wg.Add(1)
+			go func(idx int) {
+				defer wg.Done()
+				if readyCount.Add(1) == nCallers {
+					close(allReady)
+				}
+				<-allReady
+				results[idx], errs[idx] = flight.Do(keySame, func() ([]byte, error) {
+					if sameCalls.Add(1) == 1 {
+						close(compileStarted)
+					}
+					<-releaseCompile
+					return []byte("compiled-obj-A"), nil
+				})
+			}(i)
+		}
+		<-compileStarted
+		// Deterministically wait until all remaining 7 callers are queued in-flight
+		// on the single active CompileCGU before releasing it (zero race/flakiness!).
+		for flight.Waiters(keySame) < nCallers-1 {
+			runtime.Gosched()
+		}
+		close(releaseCompile)
+		wg.Wait()
+
+		if got := sameCalls.Load(); got != 1 {
+			t.Fatalf("concurrent identical ObjectKey compiled %d times, want strictly 1", got)
+		}
+		for i := range nCallers {
+			if errs[i] != nil || string(results[i]) != "compiled-obj-A" {
+				t.Fatalf("caller %d got (%q, %v), want (%q, nil)", i, results[i], errs[i], "compiled-obj-A")
+			}
+		}
+
+		// Sub-case 2: 2 concurrent entries with DIFFERENT SliceHash assumptions (different
+		// ObjectKeys) MUST execute concurrently in parallel (strict two-way barrier:
+		// would deadlock if serialized by a coarse global lock!).
+		var diffCalls atomic.Int32
+		inA := make(chan struct{})
+		inB := make(chan struct{})
+		var wg2 sync.WaitGroup
+		wg2.Add(2)
+		go func() {
+			defer wg2.Done()
+			got, err := flight.Do(keySame, func() ([]byte, error) {
+				diffCalls.Add(1)
+				close(inA)
+				<-inB
+				return []byte("obj-slice-A"), nil
+			})
+			if err != nil || string(got) != "obj-slice-A" {
+				t.Errorf("keySame got (%q, %v), want (%q, nil)", got, err, "obj-slice-A")
+			}
+		}()
+		go func() {
+			defer wg2.Done()
+			got, err := flight.Do(keyDiff, func() ([]byte, error) {
+				diffCalls.Add(1)
+				close(inB)
+				<-inA
+				return []byte("obj-slice-B"), nil
+			})
+			if err != nil || string(got) != "obj-slice-B" {
+				t.Errorf("keyDiff got (%q, %v), want (%q, nil)", got, err, "obj-slice-B")
+			}
+		}()
+		wg2.Wait()
+		if got := diffCalls.Load(); got != 2 {
+			t.Fatalf("concurrent distinct ObjectKeys compiled %d times, want 2", got)
+		}
+	})
+
 	t.Run("Stage15GraphPrunePreservesObservableInitSubgraph", func(t *testing.T) {
 		g := &packages.Graph{
 			Nodes: map[string]*packages.GraphNode{
@@ -481,6 +625,17 @@ func TestFormalModelGroup2_IPACacheReuseAndPruning(t *testing.T) {
 		s3b.extArchive = []byte("libext_v2_patched_bytes")
 		if runProductionKeyBuild(s3b, c3, dagMutantDropExternalArchiveFromLinkKey).binary == runProductionKeyBuild(s3b, nil, dagMutantNone).binary {
 			t.Fatal("Mutant 3 (drop external archive from LinkKey) unexpectedly matched clean rebuild")
+		}
+
+		// Mutant 4: omitting `-ldflags -X` StringOverridesConfig from ObjectKey serves stale Version=A!
+		c4 := newArtifactCache()
+		s4a := baseBuildScenario()
+		s4a.pkgStrOverrides = map[string]map[string]string{"dep": {"dep.Version": "A"}}
+		_ = runProductionKeyBuild(s4a, c4, dagMutantDropStringOverridesFromObjectKey)
+		s4b := baseBuildScenario()
+		s4b.pkgStrOverrides = map[string]map[string]string{"dep": {"dep.Version": "B"}}
+		if runProductionKeyBuild(s4b, c4, dagMutantDropStringOverridesFromObjectKey).binary == runProductionKeyBuild(s4b, nil, dagMutantNone).binary {
+			t.Fatal("Mutant 4 (drop -ldflags -X StringOverridesConfig from ObjectKey) unexpectedly matched clean rebuild")
 		}
 	})
 }

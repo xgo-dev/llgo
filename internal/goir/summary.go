@@ -89,6 +89,16 @@ func (s *RawSummary) Digest() [32]byte {
 		f.DirectCalls = order(f.DirectCalls)
 		f.IfaceCallSlots = order(f.IfaceCallSlots)
 		f.DataRefs = order(f.DataRefs)
+		// Normalize trailing zero return-slot masks and empty slices to nil.
+		end := len(f.Escape.RetSlotParamMasks)
+		for end > 0 && f.Escape.RetSlotParamMasks[end-1] == 0 {
+			end--
+		}
+		if end == 0 {
+			f.Escape.RetSlotParamMasks = nil
+		} else {
+			f.Escape.RetSlotParamMasks = f.Escape.RetSlotParamMasks[:end]
+		}
 		if !f.InlineCandidate {
 			f.InlineBodyHash = [32]byte{}
 		}

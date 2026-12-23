@@ -9,6 +9,7 @@ package goir_test
 
 import (
 	"fmt"
+	gotypes "go/types"
 	"testing"
 
 	"github.com/xgo-dev/llgo/directive"
@@ -290,21 +291,29 @@ func verifyAllocSite(t goir.Type, noScan bool) error {
 }
 
 // TestFormalTypeLayoutAndAllocNoScanOracle cross-checks real goir.Type layouts and
-// HasPointers metadata across ILP32 (386), Wasm32 (W32/J32), and LP64 (amd64/arm64/J64),
+// HasPointers metadata directly against official Go's go/types.SizesFor("gc", arch)
+// across ILP32 (386), Wasm32 (W32/J32), and LP64 (amd64/arm64/J64) — including
+// 1-word *funcval Go function values, `struct { F func(); B byte }`, and arrays —
 // and verifies the AllocNoScan contract rejects pointer-bearing types.
 func TestFormalTypeLayoutAndAllocNoScanOracle(t *testing.T) {
 	targets := []struct {
 		name     string
+		gcArch   string
 		wordSize int64
 		addrSize int64
 	}{
-		{"ILP32_386", 4, 4},
-		{"Wasm32_W32_J32", 8, 4},
-		{"LP64_amd64_arm64_J64", 8, 8},
+		{"ILP32_386", "386", 4, 4},
+		{"Wasm32_W32_J32", "wasm", 8, 4},
+		{"LP64_amd64_arm64_J64", "arm64", 8, 8},
 	}
 
 	for _, tc := range targets {
 		t.Run(tc.name, func(t *testing.T) {
+			gcSizes := gotypes.SizesFor("gc", tc.gcArch)
+			if gcSizes == nil {
+				t.Fatalf("go/types.SizesFor(gc, %s) returned nil", tc.gcArch)
+			}
+
 			p := goir.NewPackage("formal.layout", tc.wordSize, tc.addrSize)
 			ws := tc.wordSize
 
@@ -319,26 +328,66 @@ func TestFormalTypeLayoutAndAllocNoScanOracle(t *testing.T) {
 			tGoFn := p.AddFuncType([]goir.TypeID{tI32}, []goir.TypeID{tI32}, directive.CallConvGo, false)
 			tCFn := p.AddFuncType([]goir.TypeID{tI32}, []goir.TypeID{tI32}, directive.CallConvCdecl, false)
 
-			// Basic pointer-bearing and non-pointer-bearing types.
-			if got := p.Type(tStr); got.Size() != 2*ws || got.Align() != ws || !got.HasPointers() {
-				t.Fatalf("string layout = (%d,%d,ptrs=%v), want (%d,%d,true)",
-					got.Size(), got.Align(), got.HasPointers(), 2*ws, ws)
+			// Official Go go/types reference types:
+			gtByte := gotypes.Typ[gotypes.Uint8]
+			gtI32 := gotypes.Typ[gotypes.Int32]
+			gtI64 := gotypes.Typ[gotypes.Int64]
+			gtStr := gotypes.Typ[gotypes.String]
+			gtUnsafe := gotypes.Typ[gotypes.UnsafePointer]
+			gtSliceI32 := gotypes.NewSlice(gtI32)
+			gtGoFn := gotypes.NewSignatureType(nil, nil, nil, nil, nil, false)
+			gtEmpty := gotypes.NewStruct(nil, nil)
+
+			// Basic pointer-bearing and non-pointer-bearing types cross-checked vs go/types.SizesFor.
+			if got := p.Type(tStr); got.Size() != gcSizes.Sizeof(gtStr) || got.Align() != gcSizes.Alignof(gtStr) || !got.HasPointers() {
+				t.Fatalf("string layout = (%d,%d,ptrs=%v), go/types wants (%d,%d,true)",
+					got.Size(), got.Align(), got.HasPointers(), gcSizes.Sizeof(gtStr), gcSizes.Alignof(gtStr))
 			}
-			if got := p.Type(tUnsafe); got.Size() != ws || got.Align() != ws || !got.HasPointers() {
-				t.Fatalf("unsafe.Pointer layout = (%d,%d,ptrs=%v), want (%d,%d,true)",
-					got.Size(), got.Align(), got.HasPointers(), ws, ws)
+			if got := p.Type(tUnsafe); got.Size() != gcSizes.Sizeof(gtUnsafe) || got.Align() != gcSizes.Alignof(gtUnsafe) || !got.HasPointers() {
+				t.Fatalf("unsafe.Pointer layout = (%d,%d,ptrs=%v), go/types wants (%d,%d,true)",
+					got.Size(), got.Align(), got.HasPointers(), gcSizes.Sizeof(gtUnsafe), gcSizes.Alignof(gtUnsafe))
 			}
-			if got := p.Type(tSliceI32); got.Size() != 3*ws || got.Align() != ws || !got.HasPointers() {
-				t.Fatalf("[]int32 layout = (%d,%d,ptrs=%v), want (%d,%d,true)",
-					got.Size(), got.Align(), got.HasPointers(), 3*ws, ws)
+			if got := p.Type(tSliceI32); got.Size() != gcSizes.Sizeof(gtSliceI32) || got.Align() != gcSizes.Alignof(gtSliceI32) || !got.HasPointers() {
+				t.Fatalf("[]int32 layout = (%d,%d,ptrs=%v), go/types wants (%d,%d,true)",
+					got.Size(), got.Align(), got.HasPointers(), gcSizes.Sizeof(gtSliceI32), gcSizes.Alignof(gtSliceI32))
 			}
-			if got := p.Type(tGoFn); got.Size() != 2*ws || got.Align() != ws || !got.HasPointers() {
-				t.Fatalf("Go fat funcval {fn, env} layout = (%d,%d,ptrs=%v), want (%d,%d,true)",
-					got.Size(), got.Align(), got.HasPointers(), 2*ws, ws)
+			// Go function value MUST match official Go's 1-word *funcval layout (NOT 2*ws)!
+			if got := p.Type(tGoFn); got.Size() != gcSizes.Sizeof(gtGoFn) || got.Align() != gcSizes.Alignof(gtGoFn) || !got.HasPointers() {
+				t.Fatalf("Go *funcval layout = (%d,%d,ptrs=%v), go/types wants (%d,%d,true)",
+					got.Size(), got.Align(), got.HasPointers(), gcSizes.Sizeof(gtGoFn), gcSizes.Alignof(gtGoFn))
 			}
 			if got := p.Type(tCFn); got.Size() != tc.addrSize || got.HasPointers() {
 				t.Fatalf("native cdecl fn ptr layout = (size=%d,ptrs=%v), want (size=%d,false)",
 					got.Size(), got.HasPointers(), tc.addrSize)
+			}
+
+			// Struct with Go func field + trailing byte: `struct { F func(); B byte }` and `[3]struct { F func(); B byte }`.
+			// On LP64/Wasm: func()=8, struct=16, B@8, [3]struct=48; on 386: func()=4, struct=8, B@4, [3]struct=24.
+			tFnStruct := p.AddStructType("FnByte", []goir.FieldDesc{
+				{Name: "F", TypeID: tGoFn},
+				{Name: "B", TypeID: tByte},
+			})
+			tFnStructArr := p.AddArrayType(tFnStruct, 3)
+			gtFnFields := []*gotypes.Var{
+				gotypes.NewField(0, nil, "F", gtGoFn, false),
+				gotypes.NewField(0, nil, "B", gtByte, false),
+			}
+			gtFnStruct := gotypes.NewStruct(gtFnFields, nil)
+			gtFnStructArr := gotypes.NewArray(gtFnStruct, 3)
+			gtFnOffs := gcSizes.Offsetsof(gtFnFields)
+			fs := p.Type(tFnStruct)
+			if fs.Size() != gcSizes.Sizeof(gtFnStruct) || fs.Align() != gcSizes.Alignof(gtFnStruct) || !fs.HasPointers() {
+				t.Fatalf("struct{F func(); B byte} got (%d,%d,ptrs=%v), go/types wants (%d,%d,true)",
+					fs.Size(), fs.Align(), fs.HasPointers(), gcSizes.Sizeof(gtFnStruct), gcSizes.Alignof(gtFnStruct))
+			}
+			for i, wo := range gtFnOffs {
+				if fs.Field(i).Offset != wo {
+					t.Fatalf("struct{F func(); B byte} field %d offset = %d, go/types wants %d", i, fs.Field(i).Offset, wo)
+				}
+			}
+			if arr := p.Type(tFnStructArr); arr.Size() != gcSizes.Sizeof(gtFnStructArr) || arr.Align() != gcSizes.Alignof(gtFnStructArr) || !arr.HasPointers() {
+				t.Fatalf("[3]struct{F func(); B byte} got (%d,%d,ptrs=%v), go/types wants (%d,%d,true)",
+					arr.Size(), arr.Align(), arr.HasPointers(), gcSizes.Sizeof(gtFnStructArr), gcSizes.Alignof(gtFnStructArr))
 			}
 
 			// Trailing zero-sized field struct: struct{ I int32; Z struct{} } -> Size=8, Align=4.
@@ -346,14 +395,19 @@ func TestFormalTypeLayoutAndAllocNoScanOracle(t *testing.T) {
 				{Name: "I", TypeID: tI32},
 				{Name: "Z", TypeID: tEmpty},
 			})
+			gtTZFields := []*gotypes.Var{
+				gotypes.NewField(0, nil, "I", gtI32, false),
+				gotypes.NewField(0, nil, "Z", gtEmpty, false),
+			}
+			gtTZ := gotypes.NewStruct(gtTZFields, nil)
 			wantSz, wantAl, wantOffs, wantPtrs, _ := oracleStructLayout([]layoutSpec{
 				{size: 4, align: 4, hasPtrs: false},
 				{size: 0, align: 1, hasPtrs: false},
 			})
 			tz := p.Type(tTrailZero)
-			if tz.Size() != wantSz || tz.Align() != wantAl || tz.HasPointers() != wantPtrs {
-				t.Fatalf("TrailZero got (%d,%d,ptrs=%v), oracle wants (%d,%d,ptrs=%v)",
-					tz.Size(), tz.Align(), tz.HasPointers(), wantSz, wantAl, wantPtrs)
+			if tz.Size() != wantSz || tz.Size() != gcSizes.Sizeof(gtTZ) || tz.Align() != wantAl || tz.Align() != gcSizes.Alignof(gtTZ) || tz.HasPointers() != wantPtrs {
+				t.Fatalf("TrailZero got (%d,%d,ptrs=%v), go/types=(%d,%d) oracle=(%d,%d,ptrs=%v)",
+					tz.Size(), tz.Align(), tz.HasPointers(), gcSizes.Sizeof(gtTZ), gcSizes.Alignof(gtTZ), wantSz, wantAl, wantPtrs)
 			}
 			for i, wo := range wantOffs {
 				if tz.Field(i).Offset != wo {
@@ -367,6 +421,12 @@ func TestFormalTypeLayoutAndAllocNoScanOracle(t *testing.T) {
 				{Name: "P", TypeID: tPtrI32},
 				{Name: "B", TypeID: tByte},
 			})
+			gtMixedFields := []*gotypes.Var{
+				gotypes.NewField(0, nil, "A", gtI64, false),
+				gotypes.NewField(0, nil, "P", gotypes.NewPointer(gtI32), false),
+				gotypes.NewField(0, nil, "B", gtByte, false),
+			}
+			gtMixed := gotypes.NewStruct(gtMixedFields, nil)
 			i64Align := int64(8)
 			if ws == 4 {
 				i64Align = 4 // Go 386 ABI: 4-byte max align for int64
@@ -377,9 +437,9 @@ func TestFormalTypeLayoutAndAllocNoScanOracle(t *testing.T) {
 				{size: 1, align: 1, hasPtrs: false},
 			})
 			tm := p.Type(tMixed)
-			if tm.Size() != mSz || tm.Align() != mAl || tm.HasPointers() != mPtrs {
-				t.Fatalf("Mixed got (%d,%d,ptrs=%v), oracle wants (%d,%d,ptrs=%v)",
-					tm.Size(), tm.Align(), tm.HasPointers(), mSz, mAl, mPtrs)
+			if tm.Size() != mSz || tm.Size() != gcSizes.Sizeof(gtMixed) || tm.Align() != mAl || tm.Align() != gcSizes.Alignof(gtMixed) || tm.HasPointers() != mPtrs {
+				t.Fatalf("Mixed got (%d,%d,ptrs=%v), go/types=(%d,%d) oracle=(%d,%d,ptrs=%v)",
+					tm.Size(), tm.Align(), tm.HasPointers(), gcSizes.Sizeof(gtMixed), gcSizes.Alignof(gtMixed), mSz, mAl, mPtrs)
 			}
 			for i, wo := range mOffs {
 				if tm.Field(i).Offset != wo {
@@ -399,6 +459,9 @@ func TestFormalTypeLayoutAndAllocNoScanOracle(t *testing.T) {
 			}
 			if err := verifyAllocSite(p.Type(tStr), true); err == nil {
 				t.Fatal("AllocNoScan checker failed to reject string mutant")
+			}
+			if err := verifyAllocSite(p.Type(tGoFn), true); err == nil {
+				t.Fatal("AllocNoScan checker failed to reject Go *funcval mutant")
 			}
 		})
 	}

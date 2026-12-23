@@ -372,3 +372,116 @@ func TestFormalGroup2OpenWorldTransitivePropagationSpec(t *testing.T) {
 		t.Logf("Mutant B (open-world unconditional MonomorphicTarget) rejected cleanly: %v", err)
 	}
 }
+
+// TestFormalGroup2CrossPkgEscapeReadOnlyAndRetSlotSpec locks down llgo2's two
+// cross-package escape precision contracts for non-inlined callees:
+//  1. ReadOnlyParamMask: distinguishes read-only consumption of `[]byte(s)`
+//     (enabling zero-copy string->[]byte conversion) from potentially mutating calls;
+//  2. RetSlotParamMasks: distinguishes which return slot in a multi-return call
+//     `(ptr, err)` carries a parameter pointer.
+//
+// Both facts MUST participate in L2 RawSummary.Digest() and caller SliceHash
+// while leaving unrelated packages' SliceHash untouched.
+func TestFormalGroup2CrossPkgEscapeReadOnlyAndRetSlotSpec(t *testing.T) {
+	salt := sha256.Sum256([]byte("escape-precision-v1"))
+
+	makeSummaries := func(readOnly bool, retSlots []uint64) []*goir.RawSummary {
+		var roMask uint64
+		if readOnly {
+			roMask = 1 << 0
+		}
+		app := &goir.RawSummary{
+			PkgPath: "app",
+			Reach:   &goir.ReachSummary{InitPure: true},
+			Funcs: []goir.FuncSummary{
+				{Sym: "app.UseBytes", DirectCalls: []string{"dep.InspectBytes"}},
+				{Sym: "app.UseMultiRet", DirectCalls: []string{"dep.SplitPair"}},
+			},
+		}
+		unrelated := &goir.RawSummary{
+			PkgPath: "unrelated",
+			Reach:   &goir.ReachSummary{InitPure: true},
+			Funcs:   []goir.FuncSummary{{Sym: "unrelated.Helper"}},
+		}
+		dep := &goir.RawSummary{
+			PkgPath: "dep",
+			Reach:   &goir.ReachSummary{InitPure: true},
+			Funcs: []goir.FuncSummary{
+				{
+					Sym: "dep.InspectBytes", // non-inlined callee consuming []byte(s)
+					Escape: goir.LocalEscape{
+						NoEscapeParamMask: 1 << 0,
+						ReadOnlyParamMask: roMask,
+					},
+				},
+				{
+					Sym: "dep.SplitPair", // non-inlined callee returning (*T, error)
+					Escape: goir.LocalEscape{
+						RetSlotParamMasks: retSlots,
+					},
+				},
+			},
+		}
+		return []*goir.RawSummary{app, unrelated, dep}
+	}
+
+	sRO := makeSummaries(true, []uint64{1 << 0, 0})
+	sRW := makeSummaries(false, []uint64{1 << 0, 0})
+	sSlot1 := makeSummaries(true, []uint64{0, 1 << 0})
+	sTrailingZero := makeSummaries(true, []uint64{1 << 0, 0, 0})
+
+	// Canonical normalization: trailing zero return-slot masks MUST NOT alter RawSummary.Digest or SliceHash!
+	if sRO[2].Digest() != sTrailingZero[2].Digest() {
+		t.Fatal("trailing zero RetSlotParamMasks altered RawSummary.Digest")
+	}
+
+	pfRO := NewFactsFromSummaries(sRO, salt)
+	pfRW := NewFactsFromSummaries(sRW, salt)
+	pfSlot1 := NewFactsFromSummaries(sSlot1, salt)
+	pfTrailingZero := NewFactsFromSummaries(sTrailingZero, salt)
+
+	if pfRO.SliceHash("app") != pfTrailingZero.SliceHash("app") {
+		t.Fatal("trailing zero RetSlotParamMasks altered caller SliceHash")
+	}
+
+	// Case 1: ReadOnlyParamMask contract & caller SliceHash invalidation.
+	escRO := pfRO.Func("dep.InspectBytes").Escape()
+	if escRO.ParamEscapes(0) || !escRO.ParamReadOnly(0) {
+		t.Fatalf("dep.InspectBytes read-only facts = (escapes=%v, readOnly=%v), want (false, true)",
+			escRO.ParamEscapes(0), escRO.ParamReadOnly(0))
+	}
+	escRW := pfRW.Func("dep.InspectBytes").Escape()
+	if escRW.ParamReadOnly(0) {
+		t.Fatal("dep.InspectBytes mutating variant unexpectedly reported ParamReadOnly(0)=true")
+	}
+	if sRO[2].Digest() == sRW[2].Digest() {
+		t.Fatal("flipping ReadOnlyParamMask failed to change dep RawSummary.Digest")
+	}
+	if pfRO.SliceHash("app") == pfRW.SliceHash("app") {
+		t.Fatal("flipping ReadOnlyParamMask on non-inlined callee failed to invalidate caller app SliceHash")
+	}
+	if pfRO.SliceHash("unrelated") != pfRW.SliceHash("unrelated") {
+		t.Fatal("flipping dep ReadOnlyParamMask unnecessarily invalidated unrelated package SliceHash")
+	}
+
+	// Case 2: RetSlotParamMasks per-return-slot contract & caller SliceHash invalidation.
+	escPair0 := pfRO.Func("dep.SplitPair").Escape()
+	if !escPair0.ParamAliasesReturn(0) || !escPair0.ParamAliasesReturnSlot(0, 0) || escPair0.ParamAliasesReturnSlot(0, 1) {
+		t.Fatalf("dep.SplitPair slot0 facts = (any=%v, slot0=%v, slot1=%v), want (true, true, false)",
+			escPair0.ParamAliasesReturn(0), escPair0.ParamAliasesReturnSlot(0, 0), escPair0.ParamAliasesReturnSlot(0, 1))
+	}
+	escPair1 := pfSlot1.Func("dep.SplitPair").Escape()
+	if !escPair1.ParamAliasesReturn(0) || escPair1.ParamAliasesReturnSlot(0, 0) || !escPair1.ParamAliasesReturnSlot(0, 1) {
+		t.Fatalf("dep.SplitPair slot1 facts = (any=%v, slot0=%v, slot1=%v), want (true, false, true)",
+			escPair1.ParamAliasesReturn(0), escPair1.ParamAliasesReturnSlot(0, 0), escPair1.ParamAliasesReturnSlot(0, 1))
+	}
+	if sRO[2].Digest() == sSlot1[2].Digest() {
+		t.Fatal("changing RetSlotParamMasks slot failed to change dep RawSummary.Digest")
+	}
+	if pfRO.SliceHash("app") == pfSlot1.SliceHash("app") {
+		t.Fatal("changing RetSlotParamMasks on non-inlined callee failed to invalidate caller app SliceHash")
+	}
+	if pfRO.SliceHash("unrelated") != pfSlot1.SliceHash("unrelated") {
+		t.Fatal("changing dep RetSlotParamMasks unnecessarily invalidated unrelated package SliceHash")
+	}
+}

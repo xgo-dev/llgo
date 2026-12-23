@@ -69,10 +69,14 @@ func (e *EmbedBlob) SetData(b []byte) {
 
 // LocalEscape records intra-procedural parameter and closure-environment escape masks
 // extracted in Stage 2 and propagated to a whole-program fixed point by Stage 3 IPA.
+// ReadOnlyParamMask and RetSlotParamMasks preserve llgo2's cross-package precision
+// for non-inlined calls (zero-copy `[]byte(s)` and per-return-slot pointer flow).
 type LocalEscape struct {
-	NoEscapeParamMask    uint64 // Bit k: param k does not locally escape
-	RetAliasParamMask    uint64 // Bit k: param k only aliases into return values
-	EnvFieldNoEscapeMask uint64 // Bit f: closure .env field f does not locally escape
+	NoEscapeParamMask    uint64   // Bit k: param k does not locally escape
+	ReadOnlyParamMask    uint64   // Bit k: callee never mutates memory reachable via param k
+	RetAliasParamMask    uint64   // Bit k: param k only aliases into return values (coarse union)
+	RetSlotParamMasks    []uint64 // RetSlotParamMasks[r] bit k: param k may flow into return slot r
+	EnvFieldNoEscapeMask uint64   // Bit f: closure .env field f does not locally escape
 }
 
 // FuncSummary captures local per-function facts needed by Stage 3 pure-metadata IPA.
@@ -119,6 +123,7 @@ func cloneFuncSummary(fs FuncSummary) FuncSummary {
 	fs.DataRefs = slices.Clone(fs.DataRefs)
 	fs.DirectCalls = slices.Clone(fs.DirectCalls)
 	fs.IfaceCallSlots = slices.Clone(fs.IfaceCallSlots)
+	fs.Escape.RetSlotParamMasks = slices.Clone(fs.Escape.RetSlotParamMasks)
 	return fs
 }
 

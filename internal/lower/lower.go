@@ -19,13 +19,17 @@ import (
 )
 
 // Options configures Stage 6 monotonic lowering and target ABI/GC/DWARF settings.
+// Package-local `-ldflags -X` string overrides are applied here (Stage 6.1
+// staticdata) so Stage 2 L2 Canonical goir stays shared across builds with
+// different `-X` values.
 type Options struct {
-	Target    *target.Spec
-	GoVersion string
-	GCCaps    gc.GCModeCaps
-	CallConv  directive.CallConv
-	Cache     *ssa.Cache
-	DebugInfo bool
+	Target          *target.Spec
+	GoVersion       string
+	GCCaps          gc.GCModeCaps
+	CallConv        directive.CallConv
+	Cache           *ssa.Cache
+	DebugInfo       bool
+	StringOverrides map[string]string
 }
 
 // Keep typed references to subpackage contracts explicit for arch_test boundary verification.

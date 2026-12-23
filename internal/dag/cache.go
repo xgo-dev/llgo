@@ -3,6 +3,10 @@ package dag
 
 import (
 	"crypto/sha256"
+	"encoding/binary"
+	"maps"
+	"slices"
+	"sync"
 
 	"github.com/xgo-dev/llgo/internal/backend"
 	"github.com/xgo-dev/llgo/internal/goir"
@@ -16,6 +20,7 @@ const (
 )
 
 // ObjectKey identifies an L3 artifact. config covers target, toolchain, flags,
+// package-local `-ldflags -X` string overrides (via StringOverridesConfig),
 // and output kind. The CGU digest covers local code and data; slice covers
 // the closed-world assumptions used to compile this package.
 func ObjectKey(b backend.Backend, cgu, slice, config [32]byte) [32]byte {
@@ -27,6 +32,33 @@ func ObjectKey(b backend.Backend, cgu, slice, config [32]byte) [32]byte {
 	fp := b.Fingerprint()
 	h.Write(fp[:])
 	h.Write([]byte(b.ID()))
+	return [32]byte(h.Sum(nil))
+}
+
+// StringOverridesConfig folds package-local `-ldflags -X` string overrides into
+// that package's L3 codegen configuration salt. When overrides is empty, it
+// returns config unchanged so unaffected packages keep their shared L3 ObjectKey
+// while L2 Canonical goir stays 100% `-X`-free and shared across all entries.
+func StringOverridesConfig(config [32]byte, overrides map[string]string) [32]byte {
+	if len(overrides) == 0 {
+		return config
+	}
+	h := sha256.New()
+	h.Write([]byte("llgo-str-overrides-v1\x00"))
+	h.Write(config[:])
+	writeStr := func(s string) {
+		var buf [8]byte
+		binary.LittleEndian.PutUint64(buf[:], uint64(len(s)))
+		h.Write(buf[:])
+		h.Write([]byte(s))
+	}
+	var nbuf [8]byte
+	binary.LittleEndian.PutUint64(nbuf[:], uint64(len(overrides)))
+	h.Write(nbuf[:])
+	for _, sym := range slices.Sorted(maps.Keys(overrides)) {
+		writeStr(sym)
+		writeStr(overrides[sym])
+	}
 	return [32]byte(h.Sum(nil))
 }
 
@@ -48,6 +80,61 @@ func LinkKey(config [32]byte, inputs [][32]byte) [32]byte {
 		h.Write(in[:])
 	}
 	return [32]byte(h.Sum(nil))
+}
+
+type flightCall struct {
+	done    chan struct{}
+	waiters int
+	val     []byte
+	err     error
+}
+
+// ObjectFlight deduplicates concurrent in-flight L3 object compilations sharing
+// an identical ObjectKey (mirroring llgo2's DoObj singleflight for `llgo test ./...`
+// cold starts), while allowing distinct ObjectKeys to compile in parallel.
+// Waiters receive an isolated copy of the compiled bytes; errors or panics clear
+// the in-flight entry so subsequent callers may retry cleanly.
+type ObjectFlight struct {
+	mu       sync.Mutex
+	inFlight map[[32]byte]*flightCall
+}
+
+// Waiters reports how many concurrent followers are currently waiting on an
+// in-flight compilation for key (0 if none is active).
+func (f *ObjectFlight) Waiters(key [32]byte) int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if c, ok := f.inFlight[key]; ok {
+		return c.waiters
+	}
+	return 0
+}
+
+// Do executes compile at most once across concurrent callers sharing key.
+func (f *ObjectFlight) Do(key [32]byte, compile func() ([]byte, error)) ([]byte, error) {
+	f.mu.Lock()
+	if f.inFlight == nil {
+		f.inFlight = make(map[[32]byte]*flightCall)
+	}
+	if c, ok := f.inFlight[key]; ok {
+		c.waiters++
+		f.mu.Unlock()
+		<-c.done
+		return slices.Clone(c.val), c.err
+	}
+	c := &flightCall{done: make(chan struct{})}
+	f.inFlight[key] = c
+	f.mu.Unlock()
+
+	defer func() {
+		f.mu.Lock()
+		delete(f.inFlight, key)
+		f.mu.Unlock()
+		close(c.done)
+	}()
+
+	c.val, c.err = compile()
+	return slices.Clone(c.val), c.err
 }
 
 // MemoryBudget separates in-flight work from resident session caches. The
