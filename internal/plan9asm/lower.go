@@ -13,7 +13,10 @@ import (
 	"github.com/xgo-dev/llgo/target"
 )
 
-const maxScalarAggregateBytes = 64
+const (
+	maxScalarAggregateBytes = 64
+	maxGloblSize            = 256 << 20 // 256 MiB cap to prevent OOM on malformed GLOBL
+)
 
 // Compile preprocesses, parses, and lowers one or more Plan 9 assembly source
 // files into a verified *lir.CGU ready for Stage 7 backend code generation.
@@ -161,6 +164,7 @@ type symResolver struct {
 	pkgPath   string
 	localMap  map[localKey]string
 	funcNames map[*TextFunc]string
+	abi0Names map[string]string
 }
 
 func newSymResolver(pkgPath string, unit *Unit) *symResolver {
@@ -168,6 +172,7 @@ func newSymResolver(pkgPath string, unit *Unit) *symResolver {
 		pkgPath:   pkgPath,
 		localMap:  make(map[localKey]string),
 		funcNames: make(map[*TextFunc]string),
+		abi0Names: make(map[string]string),
 	}
 	localFiles := make(map[string]map[int]bool)
 	record := func(fi int, sym string) {
@@ -207,9 +212,11 @@ func newSymResolver(pkgPath string, unit *Unit) *symResolver {
 		}
 	}
 	for _, tf := range unit.Funcs {
-		name := r.resolve(tf.FileIdx, tf.Sym, tf.FileLocal)
-		if tf.ABI == ABI0 && hasInternal[name] {
-			name += ".abi0"
+		base := r.resolve(tf.FileIdx, tf.Sym, tf.FileLocal)
+		name := base
+		if tf.ABI == ABI0 && hasInternal[base] {
+			name = base + ".abi0"
+			r.abi0Names[base] = name
 		}
 		r.funcNames[tf] = name
 	}
@@ -229,10 +236,8 @@ func (r *symResolver) resolveRaw(fileIdx int, rawSym string) string {
 	sym, abi, fileLocal := CanonicalSym(r.pkgPath, rawSym)
 	name := r.resolve(fileIdx, sym, fileLocal)
 	if abi == ABI0 {
-		for _, fnName := range r.funcNames {
-			if fnName == name+".abi0" {
-				return fnName
-			}
+		if mapped, ok := r.abi0Names[name]; ok {
+			return mapped
 		}
 	}
 	return name
@@ -280,6 +285,10 @@ func lowerGlobals(cgu *lir.CGU, tc *typeCache, unit *Unit, res *symResolver, bag
 		}
 		g := acc.globl
 		size := g.Size
+		if size < 0 || size > maxGloblSize {
+			addErr(bag, "PLAN9035", g.Span, "GLOBL %q size %d exceeds maximum allowed size %d", sym, size, maxGloblSize)
+			continue
+		}
 		arrTID := cgu.AddArrayType(tc.i8T, size)
 
 		var buf []byte
@@ -291,15 +300,16 @@ func lowerGlobals(cgu *lir.CGU, tc *typeCache, unit *Unit, res *symResolver, bag
 		}
 
 		for _, d := range acc.data {
-			if d.Offset < 0 || d.Width <= 0 || d.Offset+d.Width > size {
-				addErr(bag, "PLAN9032", d.Span, "DATA write [%d..%d) out of bounds for GLOBL %q of size %d",
-					d.Offset, d.Offset+d.Width, sym, size)
+			if d.Offset < 0 || d.Width <= 0 || d.Width > size || d.Offset > size-d.Width {
+				addErr(bag, "PLAN9032", d.Span, "DATA write at offset %d width %d out of bounds for GLOBL %q of size %d",
+					d.Offset, d.Width, sym, size)
 				continue
 			}
+			end := d.Offset + d.Width
 			maxWidth = max(maxWidth, d.Width)
 			switch d.Kind {
 			case DataInt:
-				if err := writeLEInt(buf[d.Offset:d.Offset+d.Width], d.IntVal); err != nil {
+				if err := writeLEInt(buf[d.Offset:end], d.IntVal); err != nil {
 					addErr(bag, "PLAN9033", d.Span, "DATA integer write for %q: %v", sym, err)
 					continue
 				}
@@ -308,11 +318,11 @@ func lowerGlobals(cgu *lir.CGU, tc *typeCache, unit *Unit, res *symResolver, bag
 				switch d.Width {
 				case 4:
 					bits := math.Float32bits(float32(d.FloatVal))
-					binary.LittleEndian.PutUint32(buf[d.Offset:d.Offset+4], bits)
+					binary.LittleEndian.PutUint32(buf[d.Offset:end], bits)
 					hasNonZero = hasNonZero || bits != 0
 				case 8:
 					bits := math.Float64bits(d.FloatVal)
-					binary.LittleEndian.PutUint64(buf[d.Offset:d.Offset+8], bits)
+					binary.LittleEndian.PutUint64(buf[d.Offset:end], bits)
 					hasNonZero = hasNonZero || bits != 0
 				default:
 					addErr(bag, "PLAN9033", d.Span, "DATA float write for %q requires width 4 or 8, got %d", sym, d.Width)
@@ -322,7 +332,7 @@ func lowerGlobals(cgu *lir.CGU, tc *typeCache, unit *Unit, res *symResolver, bag
 					addErr(bag, "PLAN9033", d.Span, "DATA string len %d exceeds width %d for %q", len(d.StrVal), d.Width, sym)
 					continue
 				}
-				copy(buf[d.Offset:d.Offset+d.Width], d.StrVal)
+				copy(buf[d.Offset:end], d.StrVal)
 				hasNonZero = hasNonZero || len(d.StrVal) > 0
 			case DataSymAddr:
 				var relKind uint8
@@ -496,7 +506,7 @@ func inferFuncSig(tf *TextFunc, tc *typeCache, arch string) resolvedSig {
 		kind := inferSlotKindFromOp(ins.Op, arch, tc.ptrSize)
 		isAddr := ins.Op == "LEAQ" || ins.Op == "LEAL" || ins.Op == "ADR"
 		for idx, op := range ins.Operands {
-			if op.Kind != OpMem || op.MemBase != MemFP {
+			if op.MemBase != MemFP || (op.Kind != OpMem && op.Kind != OpSymAddr) {
 				continue
 			}
 			k := kind
@@ -515,8 +525,10 @@ func inferFuncSig(tf *TextFunc, tc *typeCache, arch string) resolvedSig {
 				info.kind = k
 			}
 			switch {
-			case isAddr:
+			case isAddr || op.Kind == OpSymAddr:
 				info.addrTake = true
+			case len(ins.Operands) == 1 && isSingleOpFPStore(ins.Op, arch):
+				info.written = true
 			case len(ins.Operands) >= 2 && idx == len(ins.Operands)-1 && isStoreToLastOp(ins.Op, arch):
 				info.written = true
 			default:
@@ -559,17 +571,20 @@ func inferFuncSig(tf *TextFunc, tc *typeCache, arch string) resolvedSig {
 }
 
 func inferSlotKindFromOp(op, arch string, ptrSize int64) SlotKind {
+	if arch == "amd64" && strings.HasPrefix(op, "SET") {
+		return SlotI8
+	}
 	switch op {
-	case "MOVB", "MOVBU", "MOVBZX", "MOVBLZX", "MOVBQZX", "MOVBLSX", "MOVBQSX", "CMPB":
+	case "MOVB", "MOVBU", "MOVBZX", "MOVBLZX", "MOVBQZX", "MOVBLSX", "MOVBQSX", "CMPB", "INCB", "DECB", "NEGB", "NOTB":
 		return SlotI8
 	case "MOVW":
 		if arch == "arm64" {
 			return SlotI32
 		}
 		return SlotI16
-	case "MOVH", "MOVHU", "MOVWLZX", "MOVWQZX":
+	case "MOVH", "MOVHU", "MOVWLZX", "MOVWQZX", "INCW", "DECW", "NEGW", "NOTW":
 		return SlotI16
-	case "MOVL", "MOVWU", "ADDL", "SUBL", "CMPL":
+	case "MOVL", "MOVWU", "ADDL", "SUBL", "CMPL", "INCL", "DECL", "NEGL", "NOTL":
 		return SlotI32
 	case "MOVSS", "FMOVS":
 		return SlotF32
@@ -581,6 +596,25 @@ func inferSlotKindFromOp(op, arch string, ptrSize int64) SlotKind {
 		}
 		return SlotI64
 	}
+}
+
+func isSingleOpFPStore(op, arch string) bool {
+	if arch != "amd64" {
+		return false
+	}
+	if strings.HasPrefix(op, "SET") {
+		return true
+	}
+	switch op {
+	case "INCB", "INCW", "INCL", "INCQ",
+		"DECB", "DECW", "DECL", "DECQ",
+		"NEGB", "NEGW", "NEGL", "NEGQ",
+		"NOTB", "NOTW", "NOTL", "NOTQ",
+		"POPW", "POPL", "POPQ",
+		"BSWAPL", "BSWAPQ":
+		return true
+	}
+	return false
 }
 
 func isStoreToLastOp(op, arch string) bool {
@@ -927,7 +961,7 @@ func tryAnalyzePureLIR(tf *TextFunc, sig resolvedSig, tc *typeCache, arch string
 			continue
 		}
 
-		if movTID, isMov := pureMovType(op, tc, arch); isMov && len(ins.Operands) == 2 {
+		if movTID, signExt, isMov := pureMovSpec(op, tc, arch); isMov && len(ins.Operands) == 2 {
 			wantTID := movTID
 			if movTID == tc.i64T {
 				if ins.Operands[0].Kind == OpMem && ins.Operands[0].MemBase == MemFP {
@@ -943,7 +977,19 @@ func tryAnalyzePureLIR(tf *TextFunc, sig resolvedSig, tc *typeCache, arch string
 				}
 			}
 			ref, ok := readVal(ins.Operands[0], wantTID)
-			if !ok || !writeVal(ins.Operands[1], ref, movTID) {
+			if !ok {
+				return pureProgram{}, false
+			}
+			// On arm64, narrow loads/moves into architectural 64-bit registers widen to i64
+			// via sign-extension (MOVW/MOVH/MOVB) or zero-extension (MOVWU/MOVHU/MOVBU).
+			if arch == "arm64" && ins.Operands[1].Kind == OpReg && movTID != tc.i64T && isIntPhys(tc.cgu.Type(valTypes[ref]).Kind()) && tc.cgu.Type(valTypes[ref]).Size() < 8 {
+				if signExt {
+					ref = addStep(lir.OpSExt, tc.i64T, 0, "", ref)
+				} else {
+					ref = addStep(lir.OpZExt, tc.i64T, 0, "", ref)
+				}
+			}
+			if !writeVal(ins.Operands[1], ref, movTID) {
 				return pureProgram{}, false
 			}
 			continue
@@ -1029,31 +1075,37 @@ func isIntPhys(k lir.PhysKind) bool {
 	return k == lir.PhysI8 || k == lir.PhysI16 || k == lir.PhysI32 || k == lir.PhysI64
 }
 
-func pureMovType(op string, tc *typeCache, arch string) (lir.TypeID, bool) {
+func pureMovSpec(op string, tc *typeCache, arch string) (tid lir.TypeID, signExtend bool, ok bool) {
 	if arch == "amd64" {
 		switch op {
 		case "MOVQ":
-			return tc.i64T, true
+			return tc.i64T, false, true
 		case "MOVL":
-			return tc.i32T, true
+			return tc.i32T, false, true
 		case "MOVW":
-			return tc.i16T, true
+			return tc.i16T, false, true
 		case "MOVB":
-			return tc.i8T, true
+			return tc.i8T, false, true
 		}
-		return 0, false
+		return 0, false, false
 	}
 	switch op {
 	case "MOVD":
-		return tc.i64T, true
-	case "MOVW", "MOVWU":
-		return tc.i32T, true
-	case "MOVH", "MOVHU":
-		return tc.i16T, true
-	case "MOVB", "MOVBU":
-		return tc.i8T, true
+		return tc.i64T, false, true
+	case "MOVW":
+		return tc.i32T, true, true
+	case "MOVWU":
+		return tc.i32T, false, true
+	case "MOVH":
+		return tc.i16T, true, true
+	case "MOVHU":
+		return tc.i16T, false, true
+	case "MOVB":
+		return tc.i8T, true, true
+	case "MOVBU":
+		return tc.i8T, false, true
 	}
-	return 0, false
+	return 0, false, false
 }
 
 func pureBinOp(op string, tc *typeCache, arch string) (lir.Op, lir.TypeID, bool) {
@@ -1209,9 +1261,10 @@ func emitInlineAsmFunc[B, V any](
 		paramVals[i] = addVal(b0, lir.OpParam, p.TypeID, int64(i), sig.params[i].name)
 	}
 	stackSlots := make(map[int]V, len(plan.addrOutSet))
-	for resIdx := range plan.addrOutSet {
-		r := sig.results[resIdx]
-		stackSlots[resIdx] = addVal(b0, lir.OpStackAlloc, tc.ptrT, r.size, r.name)
+	for i, r := range sig.results {
+		if plan.addrOutSet[i] {
+			stackSlots[i] = addVal(b0, lir.OpStackAlloc, tc.ptrT, r.size, r.name)
+		}
 	}
 
 	var asmArgs []V

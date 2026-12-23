@@ -31,13 +31,41 @@ const builtinFuncdataH = `
 #define PCDATA_StackMapIndex 1
 #define PCDATA_InlTreeIndex 2
 #define PCDATA_ArgLiveIndex 3
+#define PCDATA_PanicBounds 4
 #define FUNCDATA_ArgsPointerMaps 0
 #define FUNCDATA_LocalsPointerMaps 1
-#define FUNCDATA_InlTree 2
-#define GO_ARGS FUNCDATA $0, go_args_stackmap(SB)
-#define GO_RESULTS_INITIALIZED PCDATA $1, $1
-#define NO_LOCAL_POINTERS FUNCDATA $1, no_pointers_stackmap(SB)
+#define FUNCDATA_StackObjects 2
+#define FUNCDATA_InlTree 3
+#define FUNCDATA_OpenCodedDeferInfo 4
+#define FUNCDATA_ArgInfo 5
+#define FUNCDATA_ArgLiveInfo 6
+#define FUNCDATA_WrapInfo 7
+#define GO_ARGS FUNCDATA $FUNCDATA_ArgsPointerMaps, go_args_stackmap(SB)
+#define GO_RESULTS_INITIALIZED PCDATA $PCDATA_StackMapIndex, $1
+#define NO_LOCAL_POINTERS FUNCDATA $FUNCDATA_LocalsPointerMaps, no_pointers_stackmap(SB)
+#define ArgsSizeUnknown -0x80000000
 `
+
+const (
+	maxMacroDepth        = 32
+	maxMacroExpansions   = 10000
+	maxExpandedBytes     = 1 << 20
+	maxFileExpandedBytes = 8 << 20
+)
+
+type macroBudget struct {
+	expansions int
+	bytes      int
+	exceeded   bool
+	reason     string
+}
+
+func (b *macroBudget) fail(reason string) {
+	if b != nil && !b.exceeded {
+		b.exceeded = true
+		b.reason = reason
+	}
+}
 
 type macroDef struct {
 	funcLike bool
@@ -204,6 +232,7 @@ func preprocessFile(
 	rawLines := strings.Split(stripComments(filename, data, bag), "\n")
 	var out []ppLine
 	var stack []ifFrame
+	fileBytes := 0
 	isActive := func() bool { return len(stack) == 0 || stack[len(stack)-1].thisActive }
 
 	for i := 0; i < len(rawLines); {
@@ -252,7 +281,18 @@ func preprocessFile(
 		if joined == "" {
 			continue
 		}
-		for _, sub := range strings.Split(expandMacros(joined, macros, 0, nil), "\n") {
+		budget := &macroBudget{}
+		expanded := expandMacros(joined, macros, 0, nil, budget)
+		if budget.exceeded {
+			addErr(bag, "PLAN9019", diag.Span{File: filename, Line: startLine}, "%s", budget.reason)
+			continue
+		}
+		fileBytes += len(expanded)
+		if fileBytes > maxFileExpandedBytes {
+			addErr(bag, "PLAN9019", diag.Span{File: filename, Line: startLine}, "file macro expansion size limit (%d bytes) exceeded", maxFileExpandedBytes)
+			break
+		}
+		for _, sub := range strings.Split(expanded, "\n") {
 			if sub = strings.TrimSpace(sub); sub != "" {
 				out = append(out, ppLine{file: filename, line: startLine, text: sub})
 			}
@@ -472,13 +512,23 @@ func parseDefine(span diag.Span, arg string, macros map[string]macroDef, bag *di
 	macros[name] = macroDef{body: strings.TrimSpace(rest)}
 }
 
-func expandMacros(s string, macros map[string]macroDef, depth int, active map[string]bool) string {
-	if len(macros) == 0 || depth > 32 {
+func expandMacros(s string, macros map[string]macroDef, depth int, active map[string]bool, budget *macroBudget) string {
+	if len(macros) == 0 {
 		return s
+	}
+	if budget != nil && budget.exceeded {
+		return ""
+	}
+	if depth > maxMacroDepth {
+		budget.fail(fmt.Sprintf("macro expansion depth limit (%d) exceeded", maxMacroDepth))
+		return ""
 	}
 	var out strings.Builder
 	out.Grow(len(s))
 	for i := 0; i < len(s); {
+		if budget != nil && budget.exceeded {
+			return ""
+		}
 		if s[i] == '"' || s[i] == '\'' {
 			end, _ := scanQuoted(s, i)
 			out.WriteString(s[i:end])
@@ -510,22 +560,66 @@ func expandMacros(s string, macros map[string]macroDef, depth int, active map[st
 					out.WriteString(ident)
 					continue
 				}
+				if budget != nil {
+					budget.expansions++
+					if budget.expansions > maxMacroExpansions {
+						budget.fail(fmt.Sprintf("macro expansion count limit (%d) exceeded", maxMacroExpansions))
+						return ""
+					}
+				}
 				i = endIdx
 				expArgs := make([]string, len(args))
 				for ai, a := range args {
-					expArgs[ai] = expandMacros(strings.TrimSpace(a), macros, depth+1, active)
+					expArgs[ai] = expandMacros(strings.TrimSpace(a), macros, depth+1, active, budget)
+					if budget != nil && budget.exceeded {
+						return ""
+					}
 				}
-				sub := substituteParams(def.body, def.params, expArgs)
-				out.WriteString(expandMacros(sub, macros, depth+1, copyActive(active, ident)))
+				sub := substituteParams(def.body, def.params, expArgs, budget)
+				if budget != nil && budget.exceeded {
+					return ""
+				}
+				rep := expandMacros(sub, macros, depth+1, copyActive(active, ident), budget)
+				if budget != nil && budget.exceeded {
+					return ""
+				}
+				out.WriteString(rep)
+				if budget != nil && (out.Len() > maxExpandedBytes || budget.bytes+out.Len() > maxExpandedBytes) {
+					budget.fail(fmt.Sprintf("macro expansion size limit (%d bytes) exceeded", maxExpandedBytes))
+					return ""
+				}
 				continue
 			}
-			out.WriteString(expandMacros(def.body, macros, depth+1, copyActive(active, ident)))
+			if budget != nil {
+				budget.expansions++
+				if budget.expansions > maxMacroExpansions {
+					budget.fail(fmt.Sprintf("macro expansion count limit (%d) exceeded", maxMacroExpansions))
+					return ""
+				}
+			}
+			rep := expandMacros(def.body, macros, depth+1, copyActive(active, ident), budget)
+			if budget != nil && budget.exceeded {
+				return ""
+			}
+			out.WriteString(rep)
+			if budget != nil && (out.Len() > maxExpandedBytes || budget.bytes+out.Len() > maxExpandedBytes) {
+				budget.fail(fmt.Sprintf("macro expansion size limit (%d bytes) exceeded", maxExpandedBytes))
+				return ""
+			}
 			continue
 		}
 		out.WriteByte(s[i])
 		i++
 	}
-	return out.String()
+	res := out.String()
+	if budget != nil {
+		budget.bytes += len(res)
+		if budget.bytes > maxExpandedBytes {
+			budget.fail(fmt.Sprintf("macro expansion size limit (%d bytes) exceeded", maxExpandedBytes))
+			return ""
+		}
+	}
+	return res
 }
 
 func copyActive(prev map[string]bool, add string) map[string]bool {
@@ -568,7 +662,7 @@ func scanMacroArgs(s string, openParen int) ([]string, int, bool) {
 	return nil, 0, false
 }
 
-func substituteParams(body string, params, args []string) string {
+func substituteParams(body string, params, args []string, budget *macroBudget) string {
 	pmap := make(map[string]string, len(params))
 	for i, p := range params {
 		pmap[p] = args[i]
@@ -591,6 +685,10 @@ func substituteParams(body string, params, args []string) string {
 				out.WriteString(rep)
 			} else {
 				out.WriteString(body[start:i])
+			}
+			if budget != nil && out.Len() > maxExpandedBytes {
+				budget.fail(fmt.Sprintf("macro expansion size limit (%d bytes) exceeded", maxExpandedBytes))
+				return ""
 			}
 			continue
 		}
@@ -635,7 +733,11 @@ func splitWord(s string) (word, rest string) {
 // --- Constant & Preprocessor Integer Expression Evaluator (Precedence Climbing) ---
 
 func evalPPExpr(expr string, macros map[string]macroDef) (int64, error) {
-	expanded := expandMacros(resolveDefined(expr, macros), macros, 0, nil)
+	budget := &macroBudget{}
+	expanded := expandMacros(resolveDefined(expr, macros), macros, 0, nil, budget)
+	if budget.exceeded {
+		return 0, fmt.Errorf("%s", budget.reason)
+	}
 	p := exprParser{s: expanded, allowUnknownZero: true}
 	v, err := p.parseBin(1)
 	if err != nil {
@@ -1255,7 +1357,10 @@ func parseOperand(raw string) (Operand, error) {
 	if strings.HasPrefix(s, "$") {
 		expr := strings.TrimSpace(s[1:])
 		if sym, off, ok := parseSBSymRef(expr); ok {
-			return Operand{Kind: OpSymAddr, Raw: s, Sym: sym, Offset: off}, nil
+			return Operand{Kind: OpSymAddr, Raw: s, MemBase: MemSB, Sym: sym, Offset: off}, nil
+		}
+		if sym, off, ok := parseFPSymRef(expr); ok {
+			return Operand{Kind: OpSymAddr, Raw: s, MemBase: MemFP, Sym: sym, Offset: off}, nil
 		}
 		if u, err := evalConstUint64(expr); err == nil {
 			return Operand{Kind: OpImm, Raw: s, Imm: int64(u), UImm: u}, nil
@@ -1359,16 +1464,36 @@ func parseMemOperand(s string) (Operand, error) {
 	return op, nil
 }
 
+func parseFPSymRef(s string) (sym string, off int64, ok bool) {
+	if !strings.HasSuffix(s, "(FP)") {
+		return "", 0, false
+	}
+	inner := strings.TrimSpace(s[:len(s)-4])
+	if inner == "" {
+		return "", 0, true
+	}
+	if disp, err := evalConstInt(inner); err == nil {
+		return "", disp, true
+	}
+	return splitSymOffset(inner)
+}
+
 func parseIndexScale(g string) (reg string, scale int64, ok bool) {
-	regPart, scalePart, found := strings.Cut(g, "*")
-	if !found {
-		return "", 0, false
+	if regPart, scalePart, found := strings.Cut(g, "*"); found {
+		sc, err := evalConstInt(scalePart)
+		if err != nil || (sc != 1 && sc != 2 && sc != 4 && sc != 8) {
+			return "", 0, false
+		}
+		return strings.TrimSpace(regPart), sc, true
 	}
-	sc, err := evalConstInt(scalePart)
-	if err != nil || (sc != 1 && sc != 2 && sc != 4 && sc != 8) {
-		return "", 0, false
+	if regPart, shiftPart, found := strings.Cut(g, "<<"); found {
+		sh, err := evalConstInt(shiftPart)
+		if err != nil || sh < 0 || sh > 3 {
+			return "", 0, false
+		}
+		return strings.TrimSpace(regPart), 1 << uint(sh), true
 	}
-	return strings.TrimSpace(regPart), sc, true
+	return "", 0, false
 }
 
 func parseShiftOperand(s string) (Operand, bool) {

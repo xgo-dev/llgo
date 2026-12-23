@@ -43,9 +43,36 @@ var amd64Mnemonics = map[string]amd64OpSpec{
 	"SHRQ": {"shrq", 64, false, true}, "SHRL": {"shrl", 32, false, true},
 	"SARQ": {"sarq", 64, false, true}, "SARL": {"sarl", 32, false, true},
 	"ROLQ": {"rolq", 64, false, true}, "RORQ": {"rorq", 64, false, true},
-	"NEGQ": {"negq", 64, false, true}, "NOTQ": {"notq", 64, false, false},
-	"INCQ": {"incq", 64, false, true}, "DECQ": {"decq", 64, false, true},
-	"IMULQ": {"imulq", 64, false, true}, "MULQ": {"mulq", 64, false, true},
+	"NEGQ": {"negq", 64, false, true}, "NEGL": {"negl", 32, false, true}, "NEGW": {"negw", 16, false, true}, "NEGB": {"negb", 8, false, true},
+	"NOTQ": {"notq", 64, false, false}, "NOTL": {"notl", 32, false, false}, "NOTW": {"notw", 16, false, false}, "NOTB": {"notb", 8, false, false},
+	"INCQ": {"incq", 64, false, true}, "INCL": {"incl", 32, false, true}, "INCW": {"incw", 16, false, true}, "INCB": {"incb", 8, false, true},
+	"DECQ": {"decq", 64, false, true}, "DECL": {"decl", 32, false, true}, "DECW": {"decw", 16, false, true}, "DECB": {"decb", 8, false, true},
+	"IMULQ": {"imulq", 64, false, true}, "IMULL": {"imull", 32, false, true}, "IMULW": {"imulw", 16, false, true},
+	"MULQ": {"mulq", 64, false, true}, "MULL": {"mull", 32, false, true}, "MULW": {"mulw", 16, false, true}, "MULB": {"mulb", 8, false, true},
+	"DIVQ": {"divq", 64, false, true}, "DIVL": {"divl", 32, false, true}, "DIVW": {"divw", 16, false, true}, "DIVB": {"divb", 8, false, true},
+	"IDIVQ": {"idivq", 64, false, true}, "IDIVL": {"idivl", 32, false, true}, "IDIVW": {"idivw", 16, false, true}, "IDIVB": {"idivb", 8, false, true},
+	"CDQ": {"cltd", 32, false, false}, "CQO": {"cqto", 64, false, false}, "CWD": {"cwtd", 16, false, false},
+	"XCHGQ": {"xchgq", 64, false, false}, "XCHGL": {"xchgl", 32, false, false}, "XCHGW": {"xchgw", 16, false, false}, "XCHGB": {"xchgb", 8, false, false},
+	"XADDQ": {"xaddq", 64, false, true}, "XADDL": {"xaddl", 32, false, true}, "XADDW": {"xaddw", 16, false, true}, "XADDB": {"xaddb", 8, false, true},
+	"CMPXCHGQ": {"cmpxchgq", 64, false, true}, "CMPXCHGL": {"cmpxchgl", 32, false, true}, "CMPXCHGW": {"cmpxchgw", 16, false, true}, "CMPXCHGB": {"cmpxchgb", 8, false, true},
+	"CMPXCHG8B": {"cmpxchg8b", 64, false, true}, "CMPXCHG16B": {"cmpxchg16b", 64, false, true},
+	"SHLDQ": {"shldq", 64, false, true}, "SHLDL": {"shldl", 32, false, true}, "SHLDW": {"shldw", 16, false, true},
+	"SHRDQ": {"shrdq", 64, false, true}, "SHRDL": {"shrdl", 32, false, true}, "SHRDW": {"shrdw", 16, false, true},
+	"PUSHQ": {"pushq", 64, false, false}, "PUSHL": {"pushl", 32, false, false}, "PUSHW": {"pushw", 16, false, false}, "PUSHFQ": {"pushfq", 64, false, false},
+	"POPQ": {"popq", 64, false, false}, "POPL": {"popl", 32, false, false}, "POPW": {"popw", 16, false, false}, "POPFQ": {"popfq", 64, false, true},
+	"MOVSB": {"movsb", 8, false, false}, "MOVSW": {"movsw", 16, false, false}, "MOVSL": {"movsl", 32, false, false}, "MOVSQ": {"movsq", 64, false, false},
+	"STOSB": {"stosb", 8, false, false}, "STOSW": {"stosw", 16, false, false}, "STOSL": {"stosl", 32, false, false}, "STOSQ": {"stosq", 64, false, false},
+	"SCASB": {"scasb", 8, false, true}, "SCASW": {"scasw", 16, false, true}, "SCASL": {"scasl", 32, false, true}, "SCASQ": {"scasq", 64, false, true},
+	"CMPSB": {"cmpsb", 8, false, true}, "CMPSW": {"cmpsw", 16, false, true}, "CMPSL": {"cmpsl", 32, false, true}, "CMPSQ": {"cmpsq", 64, false, true},
+	"LODSB": {"lodsb", 8, false, false}, "LODSW": {"lodsw", 16, false, false}, "LODSL": {"lodsl", 32, false, false}, "LODSQ": {"lodsq", 64, false, false},
+	"SETEQ": {"sete", 8, false, false}, "SETE": {"sete", 8, false, false}, "SETNE": {"setne", 8, false, false},
+	"SETCS": {"setb", 8, false, false}, "SETLO": {"setb", 8, false, false}, "SETB": {"setb", 8, false, false},
+	"SETCC": {"setae", 8, false, false}, "SETHS": {"setae", 8, false, false}, "SETAE": {"setae", 8, false, false},
+	"SETLS": {"setbe", 8, false, false}, "SETBE": {"setbe", 8, false, false}, "SETHI": {"seta", 8, false, false}, "SETA": {"seta", 8, false, false},
+	"SETLT": {"setl", 8, false, false}, "SETL": {"setl", 8, false, false}, "SETLE": {"setle", 8, false, false},
+	"SETGT": {"setg", 8, false, false}, "SETG": {"setg", 8, false, false}, "SETGE": {"setge", 8, false, false},
+	"SETMI": {"sets", 8, false, false}, "SETS": {"sets", 8, false, false}, "SETPL": {"setns", 8, false, false}, "SETNS": {"setns", 8, false, false},
+	"SETO": {"seto", 8, false, false}, "SETNO": {"setno", 8, false, false},
 	// Comparisons & bit ops
 	"CMPQ": {"cmpq", 64, true, true}, "CMPL": {"cmpl", 32, true, true},
 	"CMPW": {"cmpw", 16, true, true}, "CMPB": {"cmpb", 8, true, true},
@@ -98,11 +125,16 @@ func buildAMD64InlineAsm(tf *TextFunc, fnIdx int, sig resolvedSig, res *symResol
 		pcLabels: collectPCRelLabels(tf.Stmts, fnIdx, lblPrefix), lblPrefix: lblPrefix,
 	}
 
-	// Detect address-taken FP result slots (e.g. `LEAQ ret+32(FP), R8`).
+	// Detect address-taken FP result slots (e.g. `LEAQ ret+32(FP), R8` or `MOVQ $ret+32(FP), R8`).
 	for _, st := range tf.Stmts {
-		if st.Kind == StmtInstr && (st.Instr.Op == "LEAQ" || st.Instr.Op == "LEAL") &&
-			len(st.Instr.Operands) >= 1 && st.Instr.Operands[0].Kind == OpMem && st.Instr.Operands[0].MemBase == MemFP {
-			if slot, ok := sig.byOffset[st.Instr.Operands[0].Offset]; ok && slot.isOut {
+		if st.Kind != StmtInstr || len(st.Instr.Operands) < 1 {
+			continue
+		}
+		op0 := st.Instr.Operands[0]
+		isFPAddr := ((st.Instr.Op == "LEAQ" || st.Instr.Op == "LEAL") && op0.Kind == OpMem && op0.MemBase == MemFP) ||
+			(op0.Kind == OpSymAddr && op0.MemBase == MemFP)
+		if isFPAddr {
+			if slot, ok := sig.byOffset[op0.Offset]; ok && slot.isOut {
 				b.addrOutSet[slot.index] = true
 			}
 		}
@@ -310,25 +342,42 @@ func (b *amd64Builder) translateInstr(ins Instr, instrSeq int) (string, error) {
 	}
 	if jmp, ok := amd64BranchOps[op]; ok {
 		if op == "CALL" {
-			b.clobbers["~{memory}"], b.clobbers["~{cc}"] = true, true
+			b.clobberAMD64Call()
 		}
 		if len(ins.Operands) != 1 {
 			return "", fmt.Errorf("%s expects 1 operand, got %d", op, len(ins.Operands))
 		}
-		return jmp + " " + b.formatBranchTarget(ins.Operands[0], instrSeq), nil
+		tgt, err := b.formatBranchTarget(ins.Operands[0], instrSeq)
+		if err != nil {
+			return "", err
+		}
+		return jmp + " " + tgt, nil
+	}
+	if len(ins.Operands) == 2 && ins.Operands[0].MemBase == MemFP &&
+		(((op == "LEAQ" || op == "LEAL") && ins.Operands[0].Kind == OpMem) ||
+			((op == "MOVQ" || op == "MOVL") && ins.Operands[0].Kind == OpSymAddr)) {
+		slot, ok := b.sig.byOffset[ins.Operands[0].Offset]
+		if !ok {
+			return "", fmt.Errorf("unknown FP slot offset %d in %s", ins.Operands[0].Offset, b.tf.Sym)
+		}
+		if b.addrOutSet[slot.index] {
+			dstStr, err := b.formatOperand(ins.Operands[1], 64)
+			if err != nil {
+				return "", err
+			}
+			b.clobberReg(dstStr)
+			b.clobbers["~{memory}"] = true
+			return fmt.Sprintf("movq $%d, %s", b.inAddrOp[slot.index], dstStr), nil
+		}
+		return "", fmt.Errorf("cannot take address of non-result FP slot offset %d in %s", ins.Operands[0].Offset, b.tf.Sym)
 	}
 	if (op == "LEAQ" || op == "LEAL") && len(ins.Operands) == 2 && ins.Operands[0].Kind == OpMem {
-		if ins.Operands[0].MemBase == MemFP {
-			if slot, ok := b.sig.byOffset[ins.Operands[0].Offset]; ok && b.addrOutSet[slot.index] {
-				dstStr := b.formatOperand(ins.Operands[1], 64)
-				b.clobberReg(dstStr)
-				b.clobbers["~{memory}"] = true
-				return fmt.Sprintf("movq $%d, %s", b.inAddrOp[slot.index], dstStr), nil
-			}
-		}
 		if ins.Operands[0].MemBase == MemSB && ins.Operands[0].IndexReg == "" {
 			inIdx := b.bindSymInput(ins.Operands[0].Sym)
-			dstStr := b.formatOperand(ins.Operands[1], 64)
+			dstStr, err := b.formatOperand(ins.Operands[1], 64)
+			if err != nil {
+				return "", err
+			}
 			b.clobberReg(dstStr)
 			if ins.Operands[0].Offset == 0 {
 				return fmt.Sprintf("movq $%d, %s", inIdx, dstStr), nil
@@ -344,6 +393,10 @@ func (b *amd64Builder) translateInstr(ins Instr, instrSeq int) (string, error) {
 	if spec.flags {
 		b.clobbers["~{cc}"] = true
 	}
+	// Record op-specific implicit clobbers BEFORE the zero-operand early return
+	// so zero-operand instructions (CPUID, CQO, CDQ, MOVSQ, STOSQ, etc.) declare
+	// all registers, flags, and memory they modify.
+	b.recordImplicitClobbers(op, ins.Operands)
 	if len(ins.Operands) == 0 {
 		return spec.mnem, nil
 	}
@@ -368,82 +421,168 @@ func (b *amd64Builder) translateInstr(ins Instr, instrSeq int) (string, error) {
 		if (op == "PMOVMSKB" || op == "VPMOVMSKB" || op == "MOVD") && operand.Kind == OpReg && !isXMMReg(operand.Reg) {
 			w = 32
 		}
-		s := b.formatOperand(operand, w)
+		s, err := b.formatOperand(operand, w)
+		if err != nil {
+			return "", err
+		}
 		if !spec.rev && i == len(ops)-1 && operand.Kind == OpReg {
 			b.clobberReg(s)
 		}
 		formatted[i] = s
 	}
 
-	switch op {
-	case "PCMPESTRI", "PCMPISTRI":
-		b.clobbers["~{rcx}"], b.clobbers["~{cc}"] = true, true
-	case "MULQ", "DIVQ":
-		b.clobbers["~{rax}"], b.clobbers["~{rdx}"] = true, true
-	case "CPUID":
-		b.clobbers["~{rax}"], b.clobbers["~{rbx}"], b.clobbers["~{rcx}"], b.clobbers["~{rdx}"] = true, true, true, true
-	}
 	return spec.mnem + " " + strings.Join(formatted, ", "), nil
 }
 
-func (b *amd64Builder) formatBranchTarget(op Operand, instrSeq int) string {
-	switch op.Kind {
-	case OpLabel:
-		return b.localLabel(op.Sym)
-	case OpMem:
-		switch op.MemBase {
-		case MemSB:
-			return b.res.resolveRaw(b.tf.FileIdx, op.Sym)
-		case MemPC:
-			return fmt.Sprintf("%s%d_pc_%d", b.lblPrefix, b.fnIdx, instrSeq+int(op.Offset))
-		default:
-			return "*" + b.formatOperand(op, 64)
-		}
-	case OpReg:
-		return "*" + amd64RegName(op.Reg, 64)
-	default:
-		return op.Raw
+func (b *amd64Builder) clobberAMD64Call() {
+	for _, r := range []string{
+		"~{rax}", "~{rcx}", "~{rdx}", "~{rsi}", "~{rdi}",
+		"~{r8}", "~{r9}", "~{r10}", "~{r11}",
+		"~{xmm0}", "~{xmm1}", "~{xmm2}", "~{xmm3}", "~{xmm4}", "~{xmm5}", "~{xmm6}", "~{xmm7}",
+		"~{xmm8}", "~{xmm9}", "~{xmm10}", "~{xmm11}", "~{xmm12}", "~{xmm13}", "~{xmm14}", "~{xmm15}",
+		"~{cc}", "~{memory}",
+	} {
+		b.clobbers[r] = true
 	}
 }
 
-func (b *amd64Builder) formatOperand(op Operand, width int) string {
+func (b *amd64Builder) recordImplicitClobbers(op string, ops []Operand) {
+	switch op {
+	case "CPUID":
+		b.clobbers["~{rax}"], b.clobbers["~{rbx}"], b.clobbers["~{rcx}"], b.clobbers["~{rdx}"] = true, true, true, true
+	case "XGETBV", "RDTSC":
+		b.clobbers["~{rax}"], b.clobbers["~{rdx}"] = true, true
+	case "RDTSCP":
+		b.clobbers["~{rax}"], b.clobbers["~{rcx}"], b.clobbers["~{rdx}"] = true, true, true
+	case "PCMPESTRI", "PCMPISTRI":
+		b.clobbers["~{rcx}"], b.clobbers["~{cc}"] = true, true
+	case "LOCK":
+		b.clobbers["~{memory}"] = true
+	case "MOVSB", "MOVSW", "MOVSL", "MOVSQ", "CMPSB", "CMPSW", "CMPSL", "CMPSQ":
+		b.clobbers["~{rsi}"], b.clobbers["~{rdi}"], b.clobbers["~{rcx}"], b.clobbers["~{memory}"], b.clobbers["~{cc}"] = true, true, true, true, true
+	case "STOSB", "STOSW", "STOSL", "STOSQ", "SCASB", "SCASW", "SCASL", "SCASQ", "LODSB", "LODSW", "LODSL", "LODSQ":
+		b.clobbers["~{rax}"], b.clobbers["~{rsi}"], b.clobbers["~{rdi}"], b.clobbers["~{rcx}"], b.clobbers["~{memory}"], b.clobbers["~{cc}"] = true, true, true, true, true, true
+	case "MULB", "MULW", "MULL", "MULQ", "DIVB", "DIVW", "DIVL", "DIVQ", "IDIVB", "IDIVW", "IDIVL", "IDIVQ", "CDQ", "CQO", "CWD":
+		b.clobbers["~{rax}"], b.clobbers["~{rdx}"], b.clobbers["~{cc}"] = true, true, true
+	case "IMULB", "IMULW", "IMULL", "IMULQ":
+		if len(ops) == 1 {
+			b.clobbers["~{rax}"], b.clobbers["~{rdx}"], b.clobbers["~{cc}"] = true, true, true
+		}
+	case "CBW", "CWDE", "CDQE":
+		b.clobbers["~{rax}"] = true
+	case "XCHGB", "XCHGW", "XCHGL", "XCHGQ", "XADDB", "XADDW", "XADDL", "XADDQ":
+		if strings.HasPrefix(op, "XADD") {
+			b.clobbers["~{cc}"] = true
+		}
+		for _, o := range ops {
+			if o.Kind == OpReg {
+				b.clobberReg(amd64RegName(o.Reg, 64))
+			} else if o.Kind == OpMem && o.MemBase != MemFP {
+				b.clobbers["~{memory}"] = true
+			}
+		}
+	case "CMPXCHGB", "CMPXCHGW", "CMPXCHGL", "CMPXCHGQ":
+		b.clobbers["~{rax}"], b.clobbers["~{cc}"] = true, true
+		for _, o := range ops {
+			if o.Kind == OpReg {
+				b.clobberReg(amd64RegName(o.Reg, 64))
+			} else if o.Kind == OpMem && o.MemBase != MemFP {
+				b.clobbers["~{memory}"] = true
+			}
+		}
+	case "CMPXCHG8B", "CMPXCHG16B":
+		b.clobbers["~{rax}"], b.clobbers["~{rdx}"], b.clobbers["~{cc}"], b.clobbers["~{memory}"] = true, true, true, true
+	case "SHLDW", "SHLDL", "SHLDQ", "SHRDW", "SHRDL", "SHRDQ":
+		b.clobbers["~{cc}"] = true
+		for i, o := range ops {
+			if i > 0 && o.Kind == OpReg {
+				b.clobberReg(amd64RegName(o.Reg, 64))
+			} else if o.Kind == OpMem && o.MemBase != MemFP {
+				b.clobbers["~{memory}"] = true
+			}
+		}
+	case "PUSHW", "PUSHL", "PUSHQ", "PUSHFQ":
+		b.clobbers["~{rsp}"], b.clobbers["~{memory}"] = true, true
+	case "POPW", "POPL", "POPQ", "POPFQ":
+		b.clobbers["~{rsp}"], b.clobbers["~{memory}"] = true, true
+		if len(ops) == 1 && ops[0].Kind == OpReg {
+			b.clobberReg(amd64RegName(ops[0].Reg, 64))
+		}
+	}
+}
+
+func (b *amd64Builder) formatBranchTarget(op Operand, instrSeq int) (string, error) {
+	switch op.Kind {
+	case OpLabel:
+		return b.localLabel(op.Sym), nil
+	case OpMem:
+		switch op.MemBase {
+		case MemSB:
+			return b.res.resolveRaw(b.tf.FileIdx, op.Sym), nil
+		case MemPC:
+			return fmt.Sprintf("%s%d_pc_%d", b.lblPrefix, b.fnIdx, instrSeq+int(op.Offset)), nil
+		default:
+			s, err := b.formatOperand(op, 64)
+			if err != nil {
+				return "", err
+			}
+			return "*" + s, nil
+		}
+	case OpReg:
+		return "*" + amd64RegName(op.Reg, 64), nil
+	default:
+		return op.Raw, nil
+	}
+}
+
+func (b *amd64Builder) formatOperand(op Operand, width int) (string, error) {
 	switch op.Kind {
 	case OpImm:
-		return fmt.Sprintf("$$%d", op.Imm)
+		return fmt.Sprintf("$$%d", op.Imm), nil
 	case OpSymAddr:
-		return fmt.Sprintf("$%d", b.bindSymInput(op.Sym))
+		if op.MemBase == MemFP {
+			slot, ok := b.sig.byOffset[op.Offset]
+			if !ok {
+				return "", fmt.Errorf("unknown FP slot offset %d in %s", op.Offset, b.tf.Sym)
+			}
+			if b.addrOutSet[slot.index] {
+				return fmt.Sprintf("$%d", b.inAddrOp[slot.index]), nil
+			}
+			return "", fmt.Errorf("cannot take address of non-result FP slot offset %d in %s", op.Offset, b.tf.Sym)
+		}
+		return fmt.Sprintf("$%d", b.bindSymInput(op.Sym)), nil
 	case OpReg:
-		return amd64RegName(op.Reg, width)
+		return amd64RegName(op.Reg, width), nil
 	case OpLabel:
-		return b.localLabel(op.Sym)
+		return b.localLabel(op.Sym), nil
 	case OpMem:
 		switch op.MemBase {
 		case MemFP:
 			if slot, ok := b.sig.byOffset[op.Offset]; ok {
 				if slot.isOut {
 					if outIdx, ok := b.outOperand[slot.index]; ok {
-						return fmt.Sprintf("$%d", outIdx)
+						return fmt.Sprintf("$%d", outIdx), nil
 					}
 					if inIdx, ok := b.inAddrOp[slot.index]; ok {
-						return fmt.Sprintf("($%d)", inIdx)
+						return fmt.Sprintf("($%d)", inIdx), nil
 					}
 				}
-				return fmt.Sprintf("$%d", b.bindParamInput(slot))
+				return fmt.Sprintf("$%d", b.bindParamInput(slot)), nil
 			}
-			return fmt.Sprintf("%d(%%rbp)", op.Offset)
+			return "", fmt.Errorf("unknown FP slot offset %d in %s", op.Offset, b.tf.Sym)
 		case MemSB:
-			return formatAMD64Mem(op.Offset, fmt.Sprintf("$%d", b.bindSymInput(op.Sym)), op.IndexReg, op.Scale)
+			return formatAMD64Mem(op.Offset, fmt.Sprintf("$%d", b.bindSymInput(op.Sym)), op.IndexReg, op.Scale), nil
 		case MemSP:
-			return formatAMD64Mem(op.Offset, "%rsp", op.IndexReg, op.Scale)
+			return formatAMD64Mem(op.Offset, "%rsp", op.IndexReg, op.Scale), nil
 		case MemReg:
 			base := ""
 			if op.BaseReg != "" {
 				base = amd64RegName(op.BaseReg, 64)
 			}
-			return formatAMD64Mem(op.Offset, base, op.IndexReg, op.Scale)
+			return formatAMD64Mem(op.Offset, base, op.IndexReg, op.Scale), nil
 		}
 	}
-	return op.Raw
+	return op.Raw, nil
 }
 
 func formatAMD64Mem(off int64, base, indexReg string, scale int64) string {

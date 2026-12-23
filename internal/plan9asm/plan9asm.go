@@ -2,10 +2,14 @@
 // verified backend-agnostic lir.CGU units for Stage 7 code generation.
 //
 // Pipeline:
-//  1. Preprocessor & Parser (parse.go): handles #include (built-in textflag.h,
-//     go_asm.h, funcdata.h, plus caller-provided headers), #define object-like
-//     and function-like macros, #ifdef/#ifndef/#if/#elif/#else/#endif, comments,
-//     line continuations, TEXT/DATA/GLOBL directives, labels, and addressing modes.
+//  1. Preprocessor & Parser (parse.go): handles #include (resolving names
+//     strictly against Config.Headers rather than the host filesystem, with
+//     built-in textflag.h and funcdata.h definitions plus an empty go_asm.h
+//     placeholder that callers override via Config.Headers["go_asm.h"] when
+//     .s files reference compiler-generated struct offsets or constants),
+//     #define object-like and function-like macros (with depth and expansion
+//     budgets), #ifdef/#ifndef/#if/#elif/#else/#endif, comments, line
+//     continuations, TEXT/DATA/GLOBL directives, labels, and addressing modes.
 //  2. Lowering (lower.go, amd64.go, arm64.go): canonicalizes Go middle-dot
 //     symbols, emits DATA/GLOBL tables as lir.Global records with relocations,
 //     lowers trivial branch-free routines directly to pure physical LIR SSA, and
