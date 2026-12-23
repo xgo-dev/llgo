@@ -36,3 +36,24 @@ func TestPkgSpecsSetExplicit(t *testing.T) {
 		t.Fatalf("testDir mismatch: %q", specs[0].testDir)
 	}
 }
+
+func TestResolveModfilePathRelativeToRoot(t *testing.T) {
+	root := t.TempDir()
+	got, err := resolveModfilePath(root, "test.mod")
+	if err != nil {
+		t.Fatalf("resolveModfilePath relative: %v", err)
+	}
+	want := filepath.Join(root, "test.mod")
+	if got != want {
+		t.Fatalf("relative modfile = %q, want %q", got, want)
+	}
+
+	abs := filepath.Join(t.TempDir(), "custom.mod")
+	gotAbs, err := resolveModfilePath(root, abs)
+	if err != nil {
+		t.Fatalf("resolveModfilePath abs: %v", err)
+	}
+	if gotAbs != abs {
+		t.Fatalf("absolute modfile = %q, want %q", gotAbs, abs)
+	}
+}

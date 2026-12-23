@@ -3,7 +3,12 @@
 // independently so frontend/IDE consumers never trigger LLVM probing or downloads.
 package toolchain
 
-import "github.com/xgo-dev/llgo/target"
+import (
+	"crypto/sha256"
+	"fmt"
+
+	"github.com/xgo-dev/llgo/target"
+)
 
 // GoOptions configures pure-Go GOROOT / GOTOOLCHAIN discovery (zero LLVM/native probing).
 type GoOptions struct {
@@ -34,8 +39,19 @@ type GoToolchain struct {
 	fingerprint [32]byte
 }
 
-func (g *GoToolchain) HasCgoTool() bool      { return g.CgoTool != "" }
-func (g *GoToolchain) Fingerprint() [32]byte { return g.fingerprint }
+func (g *GoToolchain) HasCgoTool() bool {
+	if g == nil {
+		return false
+	}
+	return g.CgoTool != ""
+}
+
+func (g *GoToolchain) Fingerprint() [32]byte {
+	if g == nil {
+		return [32]byte{}
+	}
+	return g.fingerprint
+}
 
 // NativeToolchain describes the resolved LLVM/Clang/Linker/SDK binaries.
 type NativeToolchain struct {
@@ -49,7 +65,12 @@ type NativeToolchain struct {
 	fingerprint [32]byte
 }
 
-func (n *NativeToolchain) Fingerprint() [32]byte { return n.fingerprint }
+func (n *NativeToolchain) Fingerprint() [32]byte {
+	if n == nil {
+		return [32]byte{}
+	}
+	return n.fingerprint
+}
 
 // Set composes a Go toolchain with an optional Native/Cross toolchain.
 // Frontend-only consumers (packages, IDE/LSP) use *GoToolchain alone.
@@ -59,27 +80,47 @@ type Set struct {
 	fingerprint [32]byte
 }
 
-func (s *Set) HasNative() bool       { return s.Native != nil }
-func (s *Set) Fingerprint() [32]byte { return s.fingerprint }
+func (s *Set) HasNative() bool { return s != nil && s.Native != nil }
+
+func (s *Set) Fingerprint() [32]byte {
+	if s == nil {
+		return [32]byte{}
+	}
+	return s.fingerprint
+}
 
 func (s *Set) GoVersion() string {
-	if s.Go == nil {
+	if s == nil || s.Go == nil {
 		return ""
 	}
 	return s.Go.Version
 }
 
-// ResolveGo discovers and fingerprints ONLY the Go toolchain (zero LLVM probing).
-func ResolveGo(opts GoOptions) (*GoToolchain, error) {
-	panic("not implemented")
-}
-
-// ResolveNative discovers and fingerprints ONLY the native/cross LLVM/linker/SDK toolchain.
-func ResolveNative(opts NativeOptions) (*NativeToolchain, error) {
-	panic("not implemented")
-}
-
 // Resolve discovers both Go and Native toolchains for full compilation and linking.
 func Resolve(opts Options) (*Set, error) {
-	panic("not implemented")
+	goTC, err := ResolveGo(opts.Go)
+	if err != nil {
+		return nil, err
+	}
+	nativeTC, err := ResolveNative(opts.Native)
+	if err != nil {
+		return nil, err
+	}
+	h := sha256.New()
+	h.Write([]byte("llgo-toolchain-set-v1\x00"))
+	gf := goTC.Fingerprint()
+	nf := nativeTC.Fingerprint()
+	h.Write(gf[:])
+	h.Write(nf[:])
+	var fp [32]byte
+	h.Sum(fp[:0])
+	return &Set{
+		Go:          goTC,
+		Native:      nativeTC,
+		fingerprint: fp,
+	}, nil
+}
+
+func writeHashField(h interface{ Write([]byte) (int, error) }, key, val string) {
+	fmt.Fprintf(h, "%s=%d:%s\x00", key, len(val), val)
 }
