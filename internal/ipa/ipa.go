@@ -200,11 +200,13 @@ func (p *ProgramFacts) SliceHash(pkgPath string) [32]byte       { return p.pkgSl
 // cache policy (KeepAllSafeStd). Shared stdlib packages intentionally opt out of
 // entry-specific closed-world devirtualization, factory devirtualization,
 // exported-interface escape specialization, and method-table pruning themselves,
-// allowing one L3 object artifact to be reused across entries whenever their
-// direct callees provide identical call facts (the normal case when the full
+// allowing one L3 object artifact to be reused across entries whenever all
+// consumed direct-callee call facts and other codegen inputs (such as
+// HasCCallback and build configuration) match (the normal case when the full
 // safe-stdlib dependency closure is listed in KeepAllSafeStd). If a shared
-// package directly calls a non-shared package whose resolved FuncFacts change
-// across entries, ComputeSliceHash invalidates that shared package for soundness.
+// package calls a non-shared package whose resolved FuncFacts change, or a
+// whole-program codegen flag such as HasCCallback changes, ComputeSliceHash
+// invalidates that shared package automatically for soundness.
 func (p *ProgramFacts) IsSharedStdPkg(pkgPath string) bool {
 	return p != nil && p.packages[pkgPath].KeepAllSafeStd
 }
@@ -545,53 +547,89 @@ func (p *ProgramFacts) ComputeSliceHash(pkg *goir.RawSummary, buildConfigSalt [3
 }
 
 // propagateDirectCalls propagates MaySuspend and MaySafepoint transitively
-// backward along DirectCalls to a fixed point, updating IsPureLeaf
-// (noNormalSafepoint) whenever a function gains a safepoint. Shared by both
-// NewFactsFromSummariesWithOptions and whole-program RTA solvers so every
-// consumer observes sound transitive calling-convention and GC-safepoint facts.
+// backward along DirectCalls in O(V + E) time using a reverse-edge worklist,
+// independent of summary or function order. Any direct call to an unknown
+// symbol missing from p.funcs conservatively marks its caller as
+// (MaySuspend=true, MaySafepoint=true) so unresolved external callees can
+// never silently produce false negatives. Shared by both
+// NewFactsFromSummariesWithOptions and whole-program RTA solvers.
 func (p *ProgramFacts) propagateDirectCalls(summaries []*goir.RawSummary) bool {
+	callersOf := make(map[string][]string, len(p.funcs))
+	leafLocal := make(map[string]bool, len(p.funcs))
+	queue := make([]string, 0, len(p.funcs))
+	inQueue := make(map[string]bool, len(p.funcs))
+	enqueue := func(sym string) {
+		if !inQueue[sym] {
+			inQueue[sym] = true
+			queue = append(queue, sym)
+		}
+	}
+
 	anyChanged := false
-	for changed := true; changed; {
-		changed = false
-		for _, s := range summaries {
-			if s == nil {
-				continue
+	for _, s := range summaries {
+		if s == nil {
+			continue
+		}
+		for i := range s.Funcs {
+			fs := &s.Funcs[i]
+			leafLocal[fs.Sym] = fs.IsLocallyPureLeaf()
+			for _, callee := range fs.DirectCalls {
+				if callee == "" {
+					continue
+				}
+				cf, known := p.funcs[callee]
+				if !known {
+					ff := p.funcs[fs.Sym]
+					if !ff.maySuspend || !ff.maySafepoint || ff.noNormalSafepoint {
+						ff.maySuspend = true
+						ff.maySafepoint = true
+						ff.noNormalSafepoint = false
+						p.funcs[fs.Sym] = ff
+						anyChanged = true
+					}
+					continue
+				}
+				callersOf[callee] = append(callersOf[callee], fs.Sym)
+				if cf.maySuspend || cf.maySafepoint {
+					enqueue(callee)
+				}
 			}
-			for i := range s.Funcs {
-				fs := &s.Funcs[i]
-				ff := p.funcs[fs.Sym]
-				origSusp, origSP := ff.maySuspend, ff.maySafepoint
-				for _, callee := range fs.DirectCalls {
-					cf := p.funcs[callee]
-					ff.maySuspend = ff.maySuspend || cf.maySuspend
-					ff.maySafepoint = ff.maySafepoint || cf.maySafepoint || cf.maySuspend
-				}
-				if ff.maySuspend != origSusp || ff.maySafepoint != origSP {
-					ff.noNormalSafepoint = !ff.maySafepoint && fs.IsLocallyPureLeaf()
-					p.funcs[fs.Sym] = ff
-					changed = true
-					anyChanged = true
-				}
+			if ff := p.funcs[fs.Sym]; ff.maySuspend || ff.maySafepoint {
+				enqueue(fs.Sym)
+			}
+		}
+	}
+
+	// Each function has two monotone boolean facts (maySuspend, maySafepoint)
+	// that only transition false -> true, so each node is dequeued at most twice
+	// and total edge visits are bounded by 2 * E.
+	for head := 0; head < len(queue); head++ {
+		callee := queue[head]
+		inQueue[callee] = false
+		cf := p.funcs[callee]
+		for _, caller := range callersOf[callee] {
+			ff := p.funcs[caller]
+			origSusp, origSP := ff.maySuspend, ff.maySafepoint
+			ff.maySuspend = ff.maySuspend || cf.maySuspend
+			ff.maySafepoint = ff.maySafepoint || cf.maySafepoint || cf.maySuspend
+			if ff.maySuspend != origSusp || ff.maySafepoint != origSP {
+				ff.noNormalSafepoint = !ff.maySafepoint && leafLocal[caller]
+				p.funcs[caller] = ff
+				anyChanged = true
+				enqueue(caller)
 			}
 		}
 	}
 	return anyChanged
 }
 
-// NewFactsFromSummaries indexes L2 RawSummary metadata (including cross-package
-// InlineCandidate entries and per-package SliceHash digests) into a frozen
-// ProgramFacts snapshot suitable for wiring Stage 3 -> Stage 4 contracts prior
-// to full RTA/escape fixed-point implementation in Analyze.
-func NewFactsFromSummaries(summaries []*goir.RawSummary, buildConfigSalt [32]byte) *ProgramFacts {
-	return NewFactsFromSummariesWithOptions(summaries, PlanOptions{BuildConfigSalt: buildConfigSalt})
-}
-
-// NewFactsFromSummariesWithOptions behaves like NewFactsFromSummaries while
-// honoring PlanOptions.KeepAllSafeStd and PlanOptions.PluginHostOpenWorld and
-// conservatively propagating MaySuspend / MaySafepoint transitively backward
-// across DirectCalls so callers of shared-stdlib or open-world interface calls
-// receive sound facts prior to full RTA in Analyze.
-func NewFactsFromSummariesWithOptions(summaries []*goir.RawSummary, opts PlanOptions) *ProgramFacts {
+// seedFactsFromSummaries populates initial per-package, capability, inline
+// candidate, and local function facts from summaries without running
+// propagateDirectCalls or ComputeSliceHash. When unresolvedIfaceConservative is
+// true (used by NewFactsFromSummariesWithOptions before full RTA), every
+// function containing an unresolved IfaceCallSlots entry conservatively seeds
+// MaySuspend=true and MaySafepoint=true.
+func seedFactsFromSummaries(summaries []*goir.RawSummary, opts PlanOptions, unresolvedIfaceConservative bool) *ProgramFacts {
 	sharedStd := make(map[string]bool, len(opts.KeepAllSafeStd))
 	for _, sp := range opts.KeepAllSafeStd {
 		sharedStd[sp] = true
@@ -633,8 +671,9 @@ func NewFactsFromSummariesWithOptions(summaries []*goir.RawSummary, opts PlanOpt
 		for i := range s.Funcs {
 			fs := s.Funcs[i]
 			pf.caps.include(fs.ReachUses)
-			openIface := (opts.PluginHostOpenWorld || isShared) && len(fs.IfaceCallSlots) > 0
-			maySusp := fs.LocalSuspend || fs.HasIndirectCall || openIface
+			unresolvedIface := len(fs.IfaceCallSlots) > 0 &&
+				(unresolvedIfaceConservative || opts.PluginHostOpenWorld || isShared)
+			maySusp := fs.LocalSuspend || fs.HasIndirectCall || unresolvedIface
 			maySP := fs.LocalSafepoint || maySusp
 			pf.funcs[fs.Sym] = FuncFacts{
 				reachable:         true,
@@ -661,6 +700,25 @@ func NewFactsFromSummariesWithOptions(summaries []*goir.RawSummary, opts PlanOpt
 	if pf.caps.UsesReflect || pf.caps.RuntimeInitFlags&goir.UsesConcurrency != 0 {
 		pf.caps.RuntimeInitFlags |= goir.UsesPanic | goir.UsesAlloc
 	}
+	return pf
+}
+
+// NewFactsFromSummaries indexes L2 RawSummary metadata (including cross-package
+// InlineCandidate entries and per-package SliceHash digests) into a frozen
+// ProgramFacts snapshot suitable for wiring Stage 3 -> Stage 4 contracts prior
+// to full RTA/escape fixed-point implementation in Analyze.
+func NewFactsFromSummaries(summaries []*goir.RawSummary, buildConfigSalt [32]byte) *ProgramFacts {
+	return NewFactsFromSummariesWithOptions(summaries, PlanOptions{BuildConfigSalt: buildConfigSalt})
+}
+
+// NewFactsFromSummariesWithOptions behaves like NewFactsFromSummaries while
+// honoring PlanOptions.KeepAllSafeStd and PlanOptions.PluginHostOpenWorld.
+// Because full closed-world RTA has not run yet, every unresolved interface
+// call and every direct call whose target summary is missing is seeded
+// conservatively as (MaySuspend=true, MaySafepoint=true) and propagated
+// transitively backward across DirectCalls in O(V + E) time.
+func NewFactsFromSummariesWithOptions(summaries []*goir.RawSummary, opts PlanOptions) *ProgramFacts {
+	pf := seedFactsFromSummaries(summaries, opts, true)
 	pf.propagateDirectCalls(summaries)
 	for _, s := range summaries {
 		if s == nil {

@@ -51,15 +51,10 @@ func buildSolvedFacts(
 ) *ProgramFacts {
 	skipTransitiveProp := mut == ipaMutantSkipTransitiveProp
 
-	var pf *ProgramFacts
-	if skipTransitiveProp {
-		// Deliberate non-transitive mutant: bypass NewFactsFromSummariesWithOptions's
-		// shared direct-call propagation so the oracle can verify rejection.
-		pf = NewFactsFromSummaries(summaries, opts.BuildConfigSalt)
-		pf.caps.PluginHostOpenWorld = opts.PluginHostOpenWorld
-	} else {
-		pf = NewFactsFromSummariesWithOptions(summaries, opts)
-	}
+	// Seed initial per-package and local facts with unresolvedIfaceConservative=false
+	// because this RTA test solver resolves closed-world ifaceTargets below (while
+	// still seeding PluginHostOpenWorld and KeepAllSafeStd interface slots conservatively).
+	pf := seedFactsFromSummaries(summaries, opts, false)
 
 	sharedStdSet := make(map[string]bool, len(opts.KeepAllSafeStd))
 	for _, sp := range opts.KeepAllSafeStd {
@@ -502,6 +497,112 @@ func TestFormalGroup2ProductionTransitivePropagationSpec(t *testing.T) {
 			}
 		}
 	})
+
+	t.Run("UnknownDirectCalleeConservativePropagation", func(t *testing.T) {
+		// Top -> Call -> ext.F where ext.F has no RawSummary in summaries:
+		// production NewFactsFromSummariesWithOptions MUST conservatively mark
+		// BOTH Call and Top as (MaySuspend=true, MaySafepoint=true, IsPureLeaf=false)
+		// while leaving unrelated pure leaves untouched.
+		app := &goir.RawSummary{
+			PkgPath: "app",
+			Reach:   &goir.ReachSummary{InitPure: true},
+			Funcs: []goir.FuncSummary{
+				{Sym: "app.Top", DirectCalls: []string{"app.Call"}},
+				{Sym: "app.Call", DirectCalls: []string{"ext.F"}},
+				{Sym: "app.PureLeaf"},
+			},
+		}
+		pf := NewFactsFromSummariesWithOptions([]*goir.RawSummary{app}, PlanOptions{
+			EntryID:         "app",
+			BuildConfigSalt: salt,
+		})
+		for _, sym := range []string{"app.Call", "app.Top"} {
+			ff := pf.Func(sym)
+			if !ff.MaySuspend() || !ff.MaySafepoint() || ff.IsPureLeaf() {
+				t.Fatalf("unknown direct callee %s = (susp=%v, sp=%v, leaf=%v), want (true, true, false)",
+					sym, ff.MaySuspend(), ff.MaySafepoint(), ff.IsPureLeaf())
+			}
+		}
+		leaf := pf.Func("app.PureLeaf")
+		if leaf.MaySuspend() || leaf.MaySafepoint() || !leaf.IsPureLeaf() {
+			t.Fatalf("unrelated app.PureLeaf = (susp=%v, sp=%v, leaf=%v), want (false, false, true)",
+				leaf.MaySuspend(), leaf.MaySafepoint(), leaf.IsPureLeaf())
+		}
+	})
+
+	t.Run("ClosedWorldUnresolvedIfaceCallConservativePropagation", func(t *testing.T) {
+		// Ordinary closed-world package (PluginHostOpenWorld=false, KeepAllSafeStd=nil)
+		// calling I.M where BoxedImpls registers suspending Impl.M: because
+		// NewFactsFromSummariesWithOptions has not run full RTA yet, unresolved
+		// interface calls MUST conservatively mark Call and Top as (true, true).
+		app := &goir.RawSummary{
+			PkgPath: "app",
+			Reach:   &goir.ReachSummary{InitPure: true},
+			Funcs: []goir.FuncSummary{
+				{Sym: "app.Top", DirectCalls: []string{"app.Call"}},
+				{Sym: "app.Call", IfaceCallSlots: []string{"I.M"}},
+				{Sym: "app.PureLeaf"},
+			},
+			BoxedImpls: []goir.IfaceImpl{{SlotKey: "I.M", ConcreteMethod: "impl.Impl.M"}},
+		}
+		implPkg := &goir.RawSummary{
+			PkgPath: "impl",
+			Reach:   &goir.ReachSummary{InitPure: true},
+			Funcs:   []goir.FuncSummary{{Sym: "impl.Impl.M", LocalSuspend: true, LocalSafepoint: true}},
+		}
+		pf := NewFactsFromSummariesWithOptions([]*goir.RawSummary{app, implPkg}, PlanOptions{
+			EntryID:         "app",
+			BuildConfigSalt: salt,
+		})
+		for _, sym := range []string{"app.Call", "app.Top"} {
+			ff := pf.Func(sym)
+			if !ff.MaySuspend() || !ff.MaySafepoint() || ff.IsPureLeaf() {
+				t.Fatalf("unresolved closed-world iface %s = (susp=%v, sp=%v, leaf=%v), want (true, true, false)",
+					sym, ff.MaySuspend(), ff.MaySafepoint(), ff.IsPureLeaf())
+			}
+		}
+		leaf := pf.Func("app.PureLeaf")
+		if leaf.MaySuspend() || leaf.MaySafepoint() || !leaf.IsPureLeaf() {
+			t.Fatalf("unrelated app.PureLeaf = (susp=%v, sp=%v, leaf=%v), want (false, false, true)",
+				leaf.MaySuspend(), leaf.MaySafepoint(), leaf.IsPureLeaf())
+		}
+	})
+
+	t.Run("OrderIndependentLinearChainPropagation4096", func(t *testing.T) {
+		const n = 4096
+		callerFirst := make([]goir.FuncSummary, n)
+		for i := range n {
+			fs := goir.FuncSummary{Sym: fmt.Sprintf("chain.F%04d", i)}
+			if i+1 < n {
+				fs.DirectCalls = []string{fmt.Sprintf("chain.F%04d", i+1)}
+			} else {
+				fs.LocalSuspend = true
+			}
+			callerFirst[i] = fs
+		}
+		calleeFirst := make([]goir.FuncSummary, n)
+		for i := range n {
+			calleeFirst[i] = callerFirst[n-1-i]
+		}
+		sumCallerFirst := &goir.RawSummary{PkgPath: "chain", Reach: &goir.ReachSummary{InitPure: true}, Funcs: callerFirst}
+		sumCalleeFirst := &goir.RawSummary{PkgPath: "chain", Reach: &goir.ReachSummary{InitPure: true}, Funcs: calleeFirst}
+
+		pfCaller := NewFactsFromSummariesWithOptions([]*goir.RawSummary{sumCallerFirst}, PlanOptions{EntryID: "chain", BuildConfigSalt: salt})
+		pfCallee := NewFactsFromSummariesWithOptions([]*goir.RawSummary{sumCalleeFirst}, PlanOptions{EntryID: "chain", BuildConfigSalt: salt})
+
+		for _, idx := range []int{0, 1, n / 2, n - 2, n - 1} {
+			sym := fmt.Sprintf("chain.F%04d", idx)
+			fc := pfCaller.Func(sym)
+			fe := pfCallee.Func(sym)
+			if !fc.MaySuspend() || !fc.MaySafepoint() || !fe.MaySuspend() || !fe.MaySafepoint() {
+				t.Fatalf("%s facts mismatch: callerFirst=(%v,%v) calleeFirst=(%v,%v)",
+					sym, fc.MaySuspend(), fc.MaySafepoint(), fe.MaySuspend(), fe.MaySafepoint())
+			}
+		}
+		if pfCaller.SliceHash("chain") != pfCallee.SliceHash("chain") {
+			t.Fatal("summary function ordering changed SliceHash on identical 4096-node chain")
+		}
+	})
 }
 
 // TestFormalGroup2CrossPkgEscapeReadOnlyAndRetSlotSpec locks down llgo2's two
@@ -892,6 +993,41 @@ func TestFormalGroup2SharedStdlibDoubleEntryReuseSpec(t *testing.T) {
 		}
 		if pfA.SliceHash("std/http") == pfB.SliceHash("std/http") {
 			t.Fatal("partially-shared std/http MUST invalidate SliceHash when non-shared direct callee std/io.Copy flips MaySuspend")
+		}
+	})
+
+	t.Run("SharedPkgInvalidatesOnWholeProgramHasCCallbackFlip", func(t *testing.T) {
+		// Even a zero-outgoing-edge shared stdlib package invalidates its SliceHash
+		// when whole-program HasCCallback changes across entries (part of SliceHash inputs).
+		stdPure := &goir.RawSummary{
+			PkgPath: "std/pure",
+			Reach:   &goir.ReachSummary{InitPure: true},
+			Funcs:   []goir.FuncSummary{{Sym: "std/pure.Add"}},
+		}
+		entryNoCB := &goir.RawSummary{
+			PkgPath:      "entryNoCB",
+			Reach:        &goir.ReachSummary{InitPure: true},
+			Funcs:        []goir.FuncSummary{{Sym: "entryNoCB.Main", DirectCalls: []string{"std/pure.Add"}}},
+			HasCCallback: false,
+		}
+		entryWithCB := &goir.RawSummary{
+			PkgPath:      "entryWithCB",
+			Reach:        &goir.ReachSummary{InitPure: true},
+			Funcs:        []goir.FuncSummary{{Sym: "entryWithCB.Main", DirectCalls: []string{"std/pure.Add"}}},
+			HasCCallback: true,
+		}
+		pfNoCB := NewFactsFromSummariesWithOptions([]*goir.RawSummary{entryNoCB, stdPure}, PlanOptions{
+			EntryID:         "entryNoCB",
+			KeepAllSafeStd:  []string{"std/pure"},
+			BuildConfigSalt: salt,
+		})
+		pfWithCB := NewFactsFromSummariesWithOptions([]*goir.RawSummary{entryWithCB, stdPure}, PlanOptions{
+			EntryID:         "entryWithCB",
+			KeepAllSafeStd:  []string{"std/pure"},
+			BuildConfigSalt: salt,
+		})
+		if pfNoCB.SliceHash("std/pure") == pfWithCB.SliceHash("std/pure") {
+			t.Fatal("shared std/pure SliceHash must invalidate when whole-program HasCCallback flips")
 		}
 	})
 }
