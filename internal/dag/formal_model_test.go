@@ -678,6 +678,104 @@ func TestFormalModelGroup2_IPACacheReuseAndPruning(t *testing.T) {
 		}
 	})
 
+	t.Run("ObjectFlightLeaderPanicAndGoexitFailWaitersAndAllowRetry", func(t *testing.T) {
+		var flight dag.ObjectFlight
+		key := sha256.Sum256([]byte("panic-flight-key"))
+
+		// Sub-case 1: Leader panics while a follower is queued on the same key.
+		//   - Leader caller still observes the original panic value;
+		//   - Follower wakes with a non-nil error (NEVER (nil, nil));
+		//   - Subsequent retry on the same key succeeds cleanly.
+		leaderStarted := make(chan struct{})
+		releaseLeader := make(chan struct{})
+		var recovered any
+		var followerBytes []byte
+		var followerErr error
+
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			defer func() { recovered = recover() }()
+			_, _ = flight.Do(key, func() ([]byte, error) {
+				close(leaderStarted)
+				<-releaseLeader
+				panic("boom-compile")
+			})
+		}()
+		<-leaderStarted
+		go func() {
+			defer wg.Done()
+			followerBytes, followerErr = flight.Do(key, func() ([]byte, error) {
+				return []byte("should-not-run"), nil
+			})
+		}()
+		for flight.Waiters(key) < 1 {
+			runtime.Gosched()
+		}
+		close(releaseLeader)
+		wg.Wait()
+
+		if recovered != "boom-compile" {
+			t.Fatalf("leader recovered = %v, want %q", recovered, "boom-compile")
+		}
+		if followerErr == nil {
+			t.Fatalf("waiter received (bytes=%q, err=nil) after leader panic; must fail with non-nil error", followerBytes)
+		}
+		if followerBytes != nil {
+			t.Fatalf("waiter received non-nil bytes %q on leader panic", followerBytes)
+		}
+
+		// Retry on the exact same key MUST succeed cleanly (in-flight entry cleared).
+		got, err := flight.Do(key, func() ([]byte, error) {
+			return []byte("retry-ok"), nil
+		})
+		if err != nil || string(got) != "retry-ok" {
+			t.Fatalf("retry after leader panic got (%q, %v), want (%q, nil)", got, err, "retry-ok")
+		}
+
+		// Sub-case 2: Leader terminates via runtime.Goexit() while a follower waits.
+		keyExit := sha256.Sum256([]byte("goexit-flight-key"))
+		exitStarted := make(chan struct{})
+		releaseExit := make(chan struct{})
+		var exitFollowerBytes []byte
+		var exitFollowerErr error
+
+		var wgExit sync.WaitGroup
+		wgExit.Add(2)
+		go func() {
+			defer wgExit.Done()
+			_, _ = flight.Do(keyExit, func() ([]byte, error) {
+				close(exitStarted)
+				<-releaseExit
+				runtime.Goexit()
+				return nil, nil
+			})
+		}()
+		<-exitStarted
+		go func() {
+			defer wgExit.Done()
+			exitFollowerBytes, exitFollowerErr = flight.Do(keyExit, func() ([]byte, error) {
+				return []byte("should-not-run"), nil
+			})
+		}()
+		for flight.Waiters(keyExit) < 1 {
+			runtime.Gosched()
+		}
+		close(releaseExit)
+		wgExit.Wait()
+
+		if exitFollowerErr == nil || exitFollowerBytes != nil {
+			t.Fatalf("waiter after leader Goexit got (%q, %v), want (nil, non-nil err)", exitFollowerBytes, exitFollowerErr)
+		}
+		got2, err2 := flight.Do(keyExit, func() ([]byte, error) {
+			return []byte("retry-after-goexit-ok"), nil
+		})
+		if err2 != nil || string(got2) != "retry-after-goexit-ok" {
+			t.Fatalf("retry after leader Goexit got (%q, %v), want (%q, nil)", got2, err2, "retry-after-goexit-ok")
+		}
+	})
+
 	t.Run("Stage15GraphPrunePreservesObservableInitSubgraph", func(t *testing.T) {
 		g := &packages.Graph{
 			Nodes: map[string]*packages.GraphNode{

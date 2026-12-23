@@ -49,8 +49,17 @@ func buildSolvedFacts(
 	targetMaySafepoint map[string]bool,
 	mut ipaModelMutant,
 ) *ProgramFacts {
-	pf := NewFactsFromSummaries(summaries, opts.BuildConfigSalt)
-	pf.caps.PluginHostOpenWorld = opts.PluginHostOpenWorld
+	skipTransitiveProp := mut == ipaMutantSkipTransitiveProp
+
+	var pf *ProgramFacts
+	if skipTransitiveProp {
+		// Deliberate non-transitive mutant: bypass NewFactsFromSummariesWithOptions's
+		// shared direct-call propagation so the oracle can verify rejection.
+		pf = NewFactsFromSummaries(summaries, opts.BuildConfigSalt)
+		pf.caps.PluginHostOpenWorld = opts.PluginHostOpenWorld
+	} else {
+		pf = NewFactsFromSummariesWithOptions(summaries, opts)
+	}
 
 	sharedStdSet := make(map[string]bool, len(opts.KeepAllSafeStd))
 	for _, sp := range opts.KeepAllSafeStd {
@@ -84,10 +93,9 @@ func buildSolvedFacts(
 		}
 	}
 
-	skipTransitiveProp := mut == ipaMutantSkipTransitiveProp
-
 	// Fixed-point propagation of MaySuspend / MaySafepoint across IfaceCallSlots
-	// AND DirectCalls (single pass when skipTransitiveProp == true -> mutant!).
+	// AND DirectCalls (reusing production pf.propagateDirectCalls except under the
+	// explicit non-transitive mutant).
 	for changed := true; changed; {
 		changed = false
 		for _, s := range summaries {
@@ -98,7 +106,7 @@ func buildSolvedFacts(
 
 				// Interface calls: under PluginHostOpenWorld OR inside a KeepAllSafeStd
 				// shared-stdlib package, any interface slot is treated conservatively so
-				// shared stdlib objects stay independent of entry-specific implementations!
+				// shared stdlib objects stay independent of entry-specific implementations.
 				for _, sl := range f.IfaceCallSlots {
 					if opts.PluginHostOpenWorld || isSharedStd {
 						ff.maySuspend = true
@@ -112,17 +120,8 @@ func buildSolvedFacts(
 					}
 				}
 
-				// Direct calls: propagate callee MaySuspend / MaySafepoint transitively!
-				if !skipTransitiveProp {
-					for _, callee := range f.DirectCalls {
-						cf := pf.funcs[callee]
-						ff.maySuspend = ff.maySuspend || cf.maySuspend
-						ff.maySafepoint = ff.maySafepoint || cf.maySafepoint
-					}
-				}
-
-				ff.noNormalSafepoint = !ff.maySafepoint
 				if ff.maySuspend != origSusp || ff.maySafepoint != origSP {
+					ff.noNormalSafepoint = !ff.maySafepoint && f.IsLocallyPureLeaf()
 					pf.funcs[f.Sym] = ff
 					changed = true
 				}
@@ -130,6 +129,9 @@ func buildSolvedFacts(
 		}
 		if skipTransitiveProp {
 			break
+		}
+		if pf.propagateDirectCalls(summaries) {
+			changed = true
 		}
 	}
 
@@ -384,6 +386,124 @@ func TestFormalGroup2OpenWorldTransitivePropagationSpec(t *testing.T) {
 	}
 }
 
+// TestFormalGroup2ProductionTransitivePropagationSpec directly exercises the
+// UNWRAPPED production constructor NewFactsFromSummariesWithOptions (zero test
+// fixed-point helper) to guarantee that transitive MaySuspend / MaySafepoint
+// propagation along DirectCalls works in production for:
+//  1. Shared-stdlib chains (`app.Run -> io.Wrap -> io.Leaf -> I.M`, KeepAllSafeStd: ["io"]);
+//  2. Open-world plugin host chains (`app.F -> dep.G -> I.M`, PluginHostOpenWorld: true);
+//  3. Local-suspend leaf chains (`app.Top -> mid.Bridge -> leaf.Park`).
+func TestFormalGroup2ProductionTransitivePropagationSpec(t *testing.T) {
+	salt := sha256.Sum256([]byte("prod-transitive-prop-v1"))
+
+	t.Run("SharedStdlibChainViaProductionConstructor", func(t *testing.T) {
+		app := &goir.RawSummary{
+			PkgPath: "app",
+			Reach:   &goir.ReachSummary{InitPure: true},
+			Funcs: []goir.FuncSummary{
+				{Sym: "app.Run", DirectCalls: []string{"io.Wrap"}},
+				{Sym: "app.PureLeaf"},
+			},
+		}
+		stdIO := &goir.RawSummary{
+			PkgPath: "io",
+			Reach:   &goir.ReachSummary{InitPure: true},
+			Funcs: []goir.FuncSummary{
+				{Sym: "io.Wrap", DirectCalls: []string{"io.Leaf"}},
+				{Sym: "io.Leaf", IfaceCallSlots: []string{"I.M"}},
+			},
+		}
+		pf := NewFactsFromSummariesWithOptions([]*goir.RawSummary{app, stdIO}, PlanOptions{
+			EntryID:         "app",
+			KeepAllSafeStd:  []string{"io"},
+			BuildConfigSalt: salt,
+		})
+		for _, sym := range []string{"io.Leaf", "io.Wrap", "app.Run"} {
+			ff := pf.Func(sym)
+			if !ff.MaySuspend() || !ff.MaySafepoint() || ff.IsPureLeaf() {
+				t.Fatalf("production NewFactsFromSummariesWithOptions %s = (susp=%v, sp=%v, leaf=%v), want (true, true, false)",
+					sym, ff.MaySuspend(), ff.MaySafepoint(), ff.IsPureLeaf())
+			}
+		}
+		leaf := pf.Func("app.PureLeaf")
+		if leaf.MaySuspend() || leaf.MaySafepoint() || !leaf.IsPureLeaf() {
+			t.Fatalf("unrelated app.PureLeaf = (susp=%v, sp=%v, leaf=%v), want (false, false, true)",
+				leaf.MaySuspend(), leaf.MaySafepoint(), leaf.IsPureLeaf())
+		}
+	})
+
+	t.Run("OpenWorldPluginChainViaProductionConstructor", func(t *testing.T) {
+		app := &goir.RawSummary{
+			PkgPath: "app",
+			Reach:   &goir.ReachSummary{InitPure: true},
+			Funcs:   []goir.FuncSummary{{Sym: "app.F", DirectCalls: []string{"dep.G"}}},
+		}
+		dep := &goir.RawSummary{
+			PkgPath: "dep",
+			Reach:   &goir.ReachSummary{InitPure: true},
+			Funcs:   []goir.FuncSummary{{Sym: "dep.G", IfaceCallSlots: []string{"I.M"}}},
+		}
+		sums := []*goir.RawSummary{app, dep}
+		pfClosed := NewFactsFromSummariesWithOptions(sums, PlanOptions{
+			EntryID:         "app",
+			BuildConfigSalt: salt,
+		})
+		pfOpen := NewFactsFromSummariesWithOptions(sums, PlanOptions{
+			EntryID:             "app",
+			PluginHostOpenWorld: true,
+			BuildConfigSalt:     salt,
+		})
+		if err := verifyPropagationVector(
+			pfOpen,
+			true,
+			[]expectedFuncProp{
+				{sym: "dep.G", maySuspend: true, maySafepoint: true},
+				{sym: "app.F", maySuspend: true, maySafepoint: true},
+			},
+			[]expectedIfaceSlot{
+				{slot: "I.M", wantMono: false, wantBi: false},
+			},
+		); err != nil {
+			t.Fatalf("production open-world propagation failed: %v", err)
+		}
+		if pfOpen.SliceHash("dep") == pfClosed.SliceHash("dep") {
+			t.Fatal("production open-world toggle failed to invalidate dep SliceHash")
+		}
+		if pfOpen.SliceHash("app") == pfClosed.SliceHash("app") {
+			t.Fatal("production open-world transitive propagation failed to invalidate app SliceHash")
+		}
+	})
+
+	t.Run("DirectLocalSuspendChainViaProductionConstructor", func(t *testing.T) {
+		app := &goir.RawSummary{
+			PkgPath: "app",
+			Reach:   &goir.ReachSummary{InitPure: true},
+			Funcs:   []goir.FuncSummary{{Sym: "app.Top", DirectCalls: []string{"mid.Bridge"}}},
+		}
+		mid := &goir.RawSummary{
+			PkgPath: "mid",
+			Reach:   &goir.ReachSummary{InitPure: true},
+			Funcs:   []goir.FuncSummary{{Sym: "mid.Bridge", DirectCalls: []string{"leaf.Park"}}},
+		}
+		leaf := &goir.RawSummary{
+			PkgPath: "leaf",
+			Reach:   &goir.ReachSummary{InitPure: true},
+			Funcs:   []goir.FuncSummary{{Sym: "leaf.Park", LocalSuspend: true}},
+		}
+		pf := NewFactsFromSummariesWithOptions([]*goir.RawSummary{app, mid, leaf}, PlanOptions{
+			EntryID:         "app",
+			BuildConfigSalt: salt,
+		})
+		for _, sym := range []string{"leaf.Park", "mid.Bridge", "app.Top"} {
+			ff := pf.Func(sym)
+			if !ff.MaySuspend() || !ff.MaySafepoint() || ff.IsPureLeaf() {
+				t.Fatalf("%s = (susp=%v, sp=%v, leaf=%v), want (true, true, false)",
+					sym, ff.MaySuspend(), ff.MaySafepoint(), ff.IsPureLeaf())
+			}
+		}
+	})
+}
+
 // TestFormalGroup2CrossPkgEscapeReadOnlyAndRetSlotSpec locks down llgo2's two
 // cross-package escape precision contracts for non-inlined callees:
 //  1. ReadOnlyParamMask: distinguishes read-only consumption of `[]byte(s)`
@@ -495,23 +615,163 @@ func TestFormalGroup2CrossPkgEscapeReadOnlyAndRetSlotSpec(t *testing.T) {
 	if pfRO.SliceHash("unrelated") != pfSlot1.SliceHash("unrelated") {
 		t.Fatal("changing dep RetSlotParamMasks unnecessarily invalidated unrelated package SliceHash")
 	}
+
+	// Case 3: Coarse-only RetAliasParamMask (no per-slot precision) MUST conservatively
+	// report ParamAliasesReturnSlot(paramIdx, retSlot) == true for every non-negative
+	// return slot so callers never drop escaping pointers from legacy/coarse summaries.
+	t.Run("CoarseRetAliasFallbackAndMixedParams", func(t *testing.T) {
+		coarseDep := &goir.RawSummary{
+			PkgPath: "dep",
+			Reach:   &goir.ReachSummary{InitPure: true},
+			Funcs: []goir.FuncSummary{
+				{
+					Sym: "dep.CoarsePair",
+					Escape: goir.LocalEscape{
+						RetAliasParamMask: 1 << 0, // coarse only: RetSlotParamMasks is nil
+					},
+				},
+				{
+					Sym: "dep.MixedPair",
+					Escape: goir.LocalEscape{
+						// param 0 has exact slot 0; param 1 has coarse-only return alias bit.
+						RetAliasParamMask: (1 << 0) | (1 << 1),
+						RetSlotParamMasks: []uint64{1 << 0, 0},
+					},
+				},
+			},
+		}
+		exactDep := &goir.RawSummary{
+			PkgPath: "dep",
+			Reach:   &goir.ReachSummary{InitPure: true},
+			Funcs: []goir.FuncSummary{
+				{
+					Sym: "dep.CoarsePair",
+					Escape: goir.LocalEscape{
+						RetAliasParamMask: 1 << 0,
+						RetSlotParamMasks: []uint64{1 << 0, 0},
+					},
+				},
+				coarseDep.Funcs[1],
+			},
+		}
+		caller := &goir.RawSummary{
+			PkgPath: "app",
+			Reach:   &goir.ReachSummary{InitPure: true},
+			Funcs:   []goir.FuncSummary{{Sym: "app.CallCoarse", DirectCalls: []string{"dep.CoarsePair", "dep.MixedPair"}}},
+		}
+
+		pfCoarse := NewFactsFromSummaries([]*goir.RawSummary{caller, coarseDep}, salt)
+		pfExact := NewFactsFromSummaries([]*goir.RawSummary{caller, exactDep}, salt)
+
+		esc := pfCoarse.Func("dep.CoarsePair").Escape()
+		if !esc.ParamAliasesReturn(0) || esc.HasExactReturnSlots(0) {
+			t.Fatalf("coarse param 0: ParamAliasesReturn=%v, HasExactReturnSlots=%v, want (true, false)",
+				esc.ParamAliasesReturn(0), esc.HasExactReturnSlots(0))
+		}
+		if !esc.ParamAliasesReturnSlot(0, 0) || !esc.ParamAliasesReturnSlot(0, 1) || esc.ParamAliasesReturnSlot(0, -1) {
+			t.Fatalf("coarse param 0 slots = (slot0=%v, slot1=%v, slotNeg=%v), want (true, true, false)",
+				esc.ParamAliasesReturnSlot(0, 0), esc.ParamAliasesReturnSlot(0, 1), esc.ParamAliasesReturnSlot(0, -1))
+		}
+		if esc.ParamAliasesReturn(1) || !esc.HasExactReturnSlots(1) || esc.ParamAliasesReturnSlot(1, 0) || esc.ParamAliasesReturnSlot(1, 1) {
+			t.Fatalf("unaliased param 1 unexpectedly aliased a return slot: any=%v exact=%v s0=%v s1=%v",
+				esc.ParamAliasesReturn(1), esc.HasExactReturnSlots(1), esc.ParamAliasesReturnSlot(1, 0), esc.ParamAliasesReturnSlot(1, 1))
+		}
+		if esc.HasExactReturnSlots(64) || esc.ParamAliasesReturnSlot(64, 0) || !esc.ParamEscapes(64) {
+			t.Fatalf("out-of-range param 64 contract mismatch")
+		}
+
+		mixed := pfCoarse.Func("dep.MixedPair").Escape()
+		if !mixed.HasExactReturnSlots(0) || !mixed.ParamAliasesReturnSlot(0, 0) || mixed.ParamAliasesReturnSlot(0, 1) {
+			t.Fatalf("mixed param 0 (exact) mismatch: exact=%v s0=%v s1=%v",
+				mixed.HasExactReturnSlots(0), mixed.ParamAliasesReturnSlot(0, 0), mixed.ParamAliasesReturnSlot(0, 1))
+		}
+		if mixed.HasExactReturnSlots(1) || !mixed.ParamAliasesReturnSlot(1, 0) || !mixed.ParamAliasesReturnSlot(1, 1) {
+			t.Fatalf("mixed param 1 (coarse) mismatch: exact=%v s0=%v s1=%v",
+				mixed.HasExactReturnSlots(1), mixed.ParamAliasesReturnSlot(1, 0), mixed.ParamAliasesReturnSlot(1, 1))
+		}
+
+		// Refining a coarse summary into exact per-slot masks MUST invalidate Digest and caller SliceHash.
+		if coarseDep.Digest() == exactDep.Digest() {
+			t.Fatal("refining coarse RetAliasParamMask to exact RetSlotParamMasks failed to change Digest")
+		}
+		if pfCoarse.SliceHash("app") == pfExact.SliceHash("app") {
+			t.Fatal("refining coarse RetAliasParamMask to exact RetSlotParamMasks failed to invalidate caller SliceHash")
+		}
+	})
+
+	// Case 4: ProgramFacts.InlineCandidate MUST deep-clone Escape.RetSlotParamMasks
+	// (alongside DirectCalls/IfaceCallSlots/DataRefs) so caller mutations cannot
+	// corrupt frozen ProgramFacts state or diverge from Func(sym).Escape().
+	t.Run("InlineCandidateSliceIsolation", func(t *testing.T) {
+		dep := &goir.RawSummary{
+			PkgPath: "dep",
+			Reach:   &goir.ReachSummary{InitPure: true},
+			Funcs: []goir.FuncSummary{
+				{
+					Sym:             "dep.InlinePair",
+					DirectCalls:     []string{"dep.Helper"},
+					InlineCandidate: true,
+					InlineBodyHash:  sha256.Sum256([]byte("inline-pair-body")),
+					Escape: goir.LocalEscape{
+						RetAliasParamMask: 1 << 0,
+						RetSlotParamMasks: []uint64{1 << 0, 0},
+					},
+				},
+			},
+		}
+		pf := NewFactsFromSummaries([]*goir.RawSummary{dep}, salt)
+
+		cand1, ok := pf.InlineCandidate("dep.InlinePair")
+		if !ok {
+			t.Fatal("expected dep.InlinePair to be registered as an InlineCandidate")
+		}
+		cand1.Escape.RetSlotParamMasks[0] = 1 << 5
+		cand1.DirectCalls[0] = "dep.Corrupted"
+
+		cand2, ok := pf.InlineCandidate("dep.InlinePair")
+		if !ok {
+			t.Fatal("second InlineCandidate lookup failed")
+		}
+		if cand2.Escape.RetSlotParamMasks[0] != 1<<0 {
+			t.Fatalf("InlineCandidate leaked mutable RetSlotParamMasks slice: got %#x, want %#x",
+				cand2.Escape.RetSlotParamMasks[0], uint64(1<<0))
+		}
+		if cand2.DirectCalls[0] != "dep.Helper" {
+			t.Fatalf("InlineCandidate leaked mutable DirectCalls slice: got %q", cand2.DirectCalls[0])
+		}
+		esc := pf.Func("dep.InlinePair").Escape()
+		if !esc.ParamAliasesReturnSlot(0, 0) || esc.ParamAliasesReturnSlot(5, 0) {
+			t.Fatal("mutating InlineCandidate affected Func().Escape() consistency")
+		}
+	})
 }
 
 // TestFormalGroup2SharedStdlibDoubleEntryReuseSpec verifies NewGen's unified
-// shared-stdlib de-specialization contract (`KeepAllSafeStd`):
-//   - Two entries with DIFFERENT concrete interface implementations and reflect
-//     usage (`entryA`: monomorphic non-suspending `impl.A.Read`, UsesReflect=false;
-//     `entryB`: bimorphic `{impl.A.Read, suspending impl.B.Read}`, UsesReflect=true)
-//     both import shared stdlib `std/io` (`KeepAllSafeStd: ["std/io"]`).
-//   - `std/io` MUST produce the EXACT same `SliceHash` across both entries (so
-//     its L3 `.o` is reused with 0 recompiles) AND expose identical conservative
-//     facts via `IfaceSlotForPkg` / `FactoryMethodForPkg` / `NeedsAllMethodTablesForPkg`.
-//   - Meanwhile, user packages `entryA` and `entryB` STILL receive their own
-//     entry-specific closed-world devirtualization and method-table pruning!
+// shared-stdlib de-specialization contract (`KeepAllSafeStd`) and its exact
+// soundness boundary:
+//  1. Full shared dependency closure (`KeepAllSafeStd: ["std/http", "std/io"]`):
+//     Two entries with different concrete interface implementations and reflect
+//     usage (`entryA`: mono non-suspending `impl.A.Read`, UsesReflect=false;
+//     `entryB`: bi `{impl.A.Read, suspending impl.B.Read}`, UsesReflect=true)
+//     share BOTH `std/http` and `std/io`. Because every direct callee of
+//     `std/http` provides identical entry-independent call facts, BOTH `std/http`
+//     and `std/io` produce identical `SliceHash`es across both entries (0 L3
+//     recompiles) while `entryA` and `entryB` retain entry-specific closed-world
+//     devirtualization and method-table pruning.
+//  2. Partial shared set (`KeepAllSafeStd: ["std/http"]` only, `std/io` NOT shared):
+//     When `std/http.Serve` directly calls non-shared `std/io.Copy`, flipping
+//     `std/io.Copy` from non-suspending (`entryA`) to suspending (`entryB`) MUST
+//     invalidate `std/http`'s `SliceHash` so `std/http` never reuses a non-`$coro`
+//     call sequence against a suspending callee.
 func TestFormalGroup2SharedStdlibDoubleEntryReuseSpec(t *testing.T) {
 	salt := sha256.Sum256([]byte("shared-stdlib-v1"))
 	const slot = "io.Reader.Read"
 
+	stdHTTP := &goir.RawSummary{
+		PkgPath: "std/http",
+		Reach:   &goir.ReachSummary{InitPure: true},
+		Funcs:   []goir.FuncSummary{{Sym: "std/http.Serve", DirectCalls: []string{"std/io.Copy"}}},
+	}
 	stdIO := &goir.RawSummary{
 		PkgPath: "std/io",
 		Reach:   &goir.ReachSummary{InitPure: true},
@@ -520,12 +780,12 @@ func TestFormalGroup2SharedStdlibDoubleEntryReuseSpec(t *testing.T) {
 	entryA := &goir.RawSummary{
 		PkgPath: "entryA",
 		Reach:   &goir.ReachSummary{InitPure: true},
-		Funcs:   []goir.FuncSummary{{Sym: "entryA.Main", DirectCalls: []string{"std/io.Copy"}, IfaceCallSlots: []string{slot}}},
+		Funcs:   []goir.FuncSummary{{Sym: "entryA.Main", DirectCalls: []string{"std/http.Serve"}, IfaceCallSlots: []string{slot}}},
 	}
 	entryB := &goir.RawSummary{
 		PkgPath: "entryB",
 		Reach:   &goir.ReachSummary{InitPure: true, ReachUses: goir.ReachUses{UsesReflect: true}},
-		Funcs:   []goir.FuncSummary{{Sym: "entryB.Main", DirectCalls: []string{"std/io.Copy"}, IfaceCallSlots: []string{slot}}},
+		Funcs:   []goir.FuncSummary{{Sym: "entryB.Main", DirectCalls: []string{"std/http.Serve"}, IfaceCallSlots: []string{slot}}},
 	}
 	implA := &goir.RawSummary{
 		PkgPath: "implA",
@@ -538,58 +798,100 @@ func TestFormalGroup2SharedStdlibDoubleEntryReuseSpec(t *testing.T) {
 		Funcs:   []goir.FuncSummary{{Sym: "impl.B.Read", LocalSuspend: true, LocalSafepoint: true}},
 	}
 
-	pfA := buildSolvedFacts(
-		[]*goir.RawSummary{entryA, stdIO, implA},
-		PlanOptions{EntryID: "entryA", KeepAllSafeStd: []string{"std/io"}, BuildConfigSalt: salt},
-		map[string][]string{slot: {"impl.A.Read"}},
-		map[string]bool{"impl.A.Read": false},
-		map[string]bool{"impl.A.Read": false},
-		ipaMutantNone,
-	)
-	pfB := buildSolvedFacts(
-		[]*goir.RawSummary{entryB, stdIO, implA, implB},
-		PlanOptions{EntryID: "entryB", KeepAllSafeStd: []string{"std/io"}, BuildConfigSalt: salt},
-		map[string][]string{slot: {"impl.A.Read", "impl.B.Read"}},
-		map[string]bool{"impl.A.Read": false, "impl.B.Read": true},
-		map[string]bool{"impl.A.Read": false, "impl.B.Read": true},
-		ipaMutantNone,
-	)
+	t.Run("FullSharedClosureReusesAllSharedStdPackages", func(t *testing.T) {
+		keep := []string{"std/http", "std/io"}
+		pfA := buildSolvedFacts(
+			[]*goir.RawSummary{entryA, stdHTTP, stdIO, implA},
+			PlanOptions{EntryID: "entryA", KeepAllSafeStd: keep, BuildConfigSalt: salt},
+			map[string][]string{slot: {"impl.A.Read"}},
+			map[string]bool{"impl.A.Read": false},
+			map[string]bool{"impl.A.Read": false},
+			ipaMutantNone,
+		)
+		pfB := buildSolvedFacts(
+			[]*goir.RawSummary{entryB, stdHTTP, stdIO, implA, implB},
+			PlanOptions{EntryID: "entryB", KeepAllSafeStd: keep, BuildConfigSalt: salt},
+			map[string][]string{slot: {"impl.A.Read", "impl.B.Read"}},
+			map[string]bool{"impl.A.Read": false, "impl.B.Read": true},
+			map[string]bool{"impl.A.Read": false, "impl.B.Read": true},
+			ipaMutantNone,
+		)
 
-	// 1. Shared stdlib `std/io` gets the EXACT same SliceHash across entryA & entryB!
-	if pfA.SliceHash("std/io") != pfB.SliceHash("std/io") {
-		t.Fatalf("shared stdlib std/io SliceHash diverged across entries:\n  entryA=%x\n  entryB=%x",
-			pfA.SliceHash("std/io"), pfB.SliceHash("std/io"))
-	}
-	// 2. Shared stdlib queries return conservative, entry-independent facts in BOTH entries.
-	for name, pf := range map[string]*ProgramFacts{"entryA": pfA, "entryB": pfB} {
-		if !pf.IsSharedStdPkg("std/io") {
-			t.Fatalf("%s: expected std/io IsSharedStdPkg=true", name)
+		// 1. Both std/io AND std/http get the EXACT same SliceHash across entryA & entryB!
+		for _, pkg := range keep {
+			if pfA.SliceHash(pkg) != pfB.SliceHash(pkg) {
+				t.Fatalf("full-closure shared stdlib %s SliceHash diverged across entries:\n  entryA=%x\n  entryB=%x",
+					pkg, pfA.SliceHash(pkg), pfB.SliceHash(pkg))
+			}
 		}
-		if _, hasMono := pf.IfaceSlotForPkg("std/io", slot).MonomorphicTarget(); hasMono {
-			t.Fatalf("%s: shared std/io must not expose entry-specific MonomorphicTarget", name)
+		// 2. Shared stdlib queries return conservative, entry-independent facts in BOTH entries.
+		for name, pf := range map[string]*ProgramFacts{"entryA": pfA, "entryB": pfB} {
+			for _, pkg := range keep {
+				if !pf.IsSharedStdPkg(pkg) {
+					t.Fatalf("%s: expected %s IsSharedStdPkg=true", name, pkg)
+				}
+				if _, hasMono := pf.IfaceSlotForPkg(pkg, slot).MonomorphicTarget(); hasMono {
+					t.Fatalf("%s: shared %s must not expose entry-specific MonomorphicTarget", name, pkg)
+				}
+				if _, hasBi := pf.IfaceSlotForPkg(pkg, slot).BimorphicTargets(); hasBi {
+					t.Fatalf("%s: shared %s must not expose entry-specific BimorphicTargets", name, pkg)
+				}
+				if !pf.NeedsAllMethodTablesForPkg(pkg) {
+					t.Fatalf("%s: shared %s must conservatively retain all method tables", name, pkg)
+				}
+			}
+			for _, sym := range []string{"std/io.Copy", "std/http.Serve"} {
+				ff := pf.Func(sym)
+				if !ff.MaySuspend() || !ff.MaySafepoint() {
+					t.Fatalf("%s: full-closure shared %s must stay conservatively MaySuspend=true, MaySafepoint=true", name, sym)
+				}
+			}
 		}
-		if _, hasBi := pf.IfaceSlotForPkg("std/io", slot).BimorphicTargets(); hasBi {
-			t.Fatalf("%s: shared std/io must not expose entry-specific BimorphicTargets", name)
+		// 3. User entries STILL retain their own entry-specific closed-world optimizations!
+		if mono, ok := pfA.IfaceSlotForPkg("entryA", slot).MonomorphicTarget(); !ok || mono != "impl.A.Read" {
+			t.Fatalf("entryA user package lost closed-world monomorphic devirt: (%q, %v)", mono, ok)
 		}
-		if !pf.NeedsAllMethodTablesForPkg("std/io") {
-			t.Fatalf("%s: shared std/io must conservatively retain all method tables", name)
+		if pfA.NeedsAllMethodTablesForPkg("entryA") {
+			t.Fatal("entryA user package should prune method tables when UsesReflect=false")
 		}
-		ff := pf.Func("std/io.Copy")
-		if !ff.MaySuspend() || !ff.MaySafepoint() {
-			t.Fatalf("%s: shared std/io.Copy must stay conservatively MaySuspend=true, MaySafepoint=true", name)
+		if _, ok := pfB.IfaceSlotForPkg("entryB", slot).BimorphicTargets(); !ok {
+			t.Fatal("entryB user package expected bimorphic targets for io.Reader.Read")
 		}
-	}
-	// 3. User entries STILL retain their own entry-specific closed-world optimizations!
-	if mono, ok := pfA.IfaceSlotForPkg("entryA", slot).MonomorphicTarget(); !ok || mono != "impl.A.Read" {
-		t.Fatalf("entryA user package lost closed-world monomorphic devirt: (%q, %v)", mono, ok)
-	}
-	if pfA.NeedsAllMethodTablesForPkg("entryA") {
-		t.Fatal("entryA user package should prune method tables when UsesReflect=false")
-	}
-	if _, ok := pfB.IfaceSlotForPkg("entryB", slot).BimorphicTargets(); !ok {
-		t.Fatal("entryB user package expected bimorphic targets for io.Reader.Read")
-	}
-	if !pfB.NeedsAllMethodTablesForPkg("entryB") {
-		t.Fatal("entryB user package expected NeedsAllMethodTables=true when UsesReflect=true")
-	}
+		if !pfB.NeedsAllMethodTablesForPkg("entryB") {
+			t.Fatal("entryB user package expected NeedsAllMethodTables=true when UsesReflect=true")
+		}
+	})
+
+	t.Run("PartialSharedSetInvalidatesWhenNonSharedCalleeFlips", func(t *testing.T) {
+		// Only std/http is marked shared; its direct callee std/io is NOT shared!
+		keep := []string{"std/http"}
+		pfA := buildSolvedFacts(
+			[]*goir.RawSummary{entryA, stdHTTP, stdIO, implA},
+			PlanOptions{EntryID: "entryA", KeepAllSafeStd: keep, BuildConfigSalt: salt},
+			map[string][]string{slot: {"impl.A.Read"}},
+			map[string]bool{"impl.A.Read": false},
+			map[string]bool{"impl.A.Read": false},
+			ipaMutantNone,
+		)
+		pfB := buildSolvedFacts(
+			[]*goir.RawSummary{entryB, stdHTTP, stdIO, implA, implB},
+			PlanOptions{EntryID: "entryB", KeepAllSafeStd: keep, BuildConfigSalt: salt},
+			map[string][]string{slot: {"impl.A.Read", "impl.B.Read"}},
+			map[string]bool{"impl.A.Read": false, "impl.B.Read": true},
+			map[string]bool{"impl.A.Read": false, "impl.B.Read": true},
+			ipaMutantNone,
+		)
+
+		if pfA.Func("std/io.Copy").MaySuspend() || !pfB.Func("std/io.Copy").MaySuspend() {
+			t.Fatalf("expected non-shared std/io.Copy to flip MaySuspend false->true (got A=%v, B=%v)",
+				pfA.Func("std/io.Copy").MaySuspend(), pfB.Func("std/io.Copy").MaySuspend())
+		}
+		if pfA.Func("std/http.Serve").MaySuspend() || !pfB.Func("std/http.Serve").MaySuspend() {
+			t.Fatalf("expected std/http.Serve to reflect non-shared callee flip (got A=%v, B=%v)",
+				pfA.Func("std/http.Serve").MaySuspend(), pfB.Func("std/http.Serve").MaySuspend())
+		}
+		if pfA.SliceHash("std/http") == pfB.SliceHash("std/http") {
+			t.Fatal("partially-shared std/http MUST invalidate SliceHash when non-shared direct callee std/io.Copy flips MaySuspend")
+		}
+	})
 }

@@ -4,6 +4,8 @@ package dag
 import (
 	"crypto/sha256"
 	"encoding/binary"
+	"errors"
+	"fmt"
 	"maps"
 	"slices"
 	"sync"
@@ -111,6 +113,10 @@ func (f *ObjectFlight) Waiters(key [32]byte) int {
 }
 
 // Do executes compile at most once across concurrent callers sharing key.
+// If the leader call panics (or exits abnormally via runtime.Goexit), waiting
+// callers observe a non-nil error rather than (nil, nil), the in-flight entry
+// is removed so subsequent callers may retry cleanly, and the leader's panic
+// propagates unchanged.
 func (f *ObjectFlight) Do(key [32]byte, compile func() ([]byte, error)) ([]byte, error) {
 	f.mu.Lock()
 	if f.inFlight == nil {
@@ -126,14 +132,39 @@ func (f *ObjectFlight) Do(key [32]byte, compile func() ([]byte, error)) ([]byte,
 	f.inFlight[key] = c
 	f.mu.Unlock()
 
+	completed := false
+	var panicked bool
+	var panicVal any
 	defer func() {
+		if !completed {
+			c.val = nil
+			if panicked {
+				c.err = fmt.Errorf("dag: in-flight compile panicked: %v", panicVal)
+			} else {
+				c.err = errors.New("dag: in-flight compile exited abnormally")
+			}
+		}
 		f.mu.Lock()
 		delete(f.inFlight, key)
 		f.mu.Unlock()
 		close(c.done)
 	}()
 
-	c.val, c.err = compile()
+	func() {
+		defer func() {
+			if !completed {
+				if r := recover(); r != nil {
+					panicked = true
+					panicVal = r
+				}
+			}
+		}()
+		c.val, c.err = compile()
+		completed = true
+	}()
+	if panicked {
+		panic(panicVal)
+	}
 	return slices.Clone(c.val), c.err
 }
 

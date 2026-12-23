@@ -84,11 +84,46 @@ func (e EscapeSummary) ParamAliasesReturn(idx int) bool {
 	}
 	return false
 }
-func (e EscapeSummary) ParamAliasesReturnSlot(paramIdx, retSlot int) bool {
-	if paramIdx < 0 || paramIdx >= 64 || retSlot < 0 || retSlot >= len(e.retSlotParamMasks) {
+
+// HasExactReturnSlots reports whether per-return-slot aliasing precision is
+// available for paramIdx. It returns false when paramIdx is out of the
+// 64-parameter bitmask range, or when coarse RetAliasParamMask marks paramIdx
+// as aliasing a return value without any corresponding per-slot bit in
+// RetSlotParamMasks (in which case ParamAliasesReturnSlot conservatively
+// returns true for every non-negative retSlot).
+func (e EscapeSummary) HasExactReturnSlots(paramIdx int) bool {
+	if paramIdx < 0 || paramIdx >= 64 {
 		return false
 	}
-	return e.retSlotParamMasks[retSlot]&(1<<paramIdx) != 0
+	bit := uint64(1) << paramIdx
+	if e.retAliasParamMask&bit == 0 {
+		return true
+	}
+	for _, m := range e.retSlotParamMasks {
+		if m&bit != 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// ParamAliasesReturnSlot reports whether paramIdx may alias return slot
+// retSlot. When coarse RetAliasParamMask marks paramIdx without exact per-slot
+// bits in RetSlotParamMasks (HasExactReturnSlots(paramIdx) == false), it
+// conservatively returns true for every non-negative retSlot so callers never
+// drop escaping pointers from a coarse summary.
+func (e EscapeSummary) ParamAliasesReturnSlot(paramIdx, retSlot int) bool {
+	if paramIdx < 0 || paramIdx >= 64 || retSlot < 0 {
+		return false
+	}
+	bit := uint64(1) << paramIdx
+	if !e.HasExactReturnSlots(paramIdx) {
+		return e.retAliasParamMask&bit != 0
+	}
+	if retSlot >= len(e.retSlotParamMasks) {
+		return false
+	}
+	return e.retSlotParamMasks[retSlot]&bit != 0
 }
 func (e EscapeSummary) EnvFieldEscapes(idx int) bool {
 	if idx < 0 || idx >= 64 {
@@ -164,9 +199,12 @@ func (p *ProgramFacts) SliceHash(pkgPath string) [32]byte       { return p.pkgSl
 // IsSharedStdPkg reports whether pkgPath is compiled under the shared-stdlib
 // cache policy (KeepAllSafeStd). Shared stdlib packages intentionally opt out of
 // entry-specific closed-world devirtualization, factory devirtualization,
-// exported-interface escape specialization, and method-table pruning so one L3
-// object artifact can be safely reused across entries with different concrete
-// interface implementations.
+// exported-interface escape specialization, and method-table pruning themselves,
+// allowing one L3 object artifact to be reused across entries whenever their
+// direct callees provide identical call facts (the normal case when the full
+// safe-stdlib dependency closure is listed in KeepAllSafeStd). If a shared
+// package directly calls a non-shared package whose resolved FuncFacts change
+// across entries, ComputeSliceHash invalidates that shared package for soundness.
 func (p *ProgramFacts) IsSharedStdPkg(pkgPath string) bool {
 	return p != nil && p.packages[pkgPath].KeepAllSafeStd
 }
@@ -216,6 +254,7 @@ func (p *ProgramFacts) InlineCandidate(sym string) (goir.FuncSummary, bool) {
 	fs.DataRefs = slices.Clone(fs.DataRefs)
 	fs.DirectCalls = slices.Clone(fs.DirectCalls)
 	fs.IfaceCallSlots = slices.Clone(fs.IfaceCallSlots)
+	fs.Escape.RetSlotParamMasks = slices.Clone(fs.Escape.RetSlotParamMasks)
 	return fs, true
 }
 
@@ -505,6 +544,40 @@ func (p *ProgramFacts) ComputeSliceHash(pkg *goir.RawSummary, buildConfigSalt [3
 	return out
 }
 
+// propagateDirectCalls propagates MaySuspend and MaySafepoint transitively
+// backward along DirectCalls to a fixed point, updating IsPureLeaf
+// (noNormalSafepoint) whenever a function gains a safepoint. Shared by both
+// NewFactsFromSummariesWithOptions and whole-program RTA solvers so every
+// consumer observes sound transitive calling-convention and GC-safepoint facts.
+func (p *ProgramFacts) propagateDirectCalls(summaries []*goir.RawSummary) bool {
+	anyChanged := false
+	for changed := true; changed; {
+		changed = false
+		for _, s := range summaries {
+			if s == nil {
+				continue
+			}
+			for i := range s.Funcs {
+				fs := &s.Funcs[i]
+				ff := p.funcs[fs.Sym]
+				origSusp, origSP := ff.maySuspend, ff.maySafepoint
+				for _, callee := range fs.DirectCalls {
+					cf := p.funcs[callee]
+					ff.maySuspend = ff.maySuspend || cf.maySuspend
+					ff.maySafepoint = ff.maySafepoint || cf.maySafepoint || cf.maySuspend
+				}
+				if ff.maySuspend != origSusp || ff.maySafepoint != origSP {
+					ff.noNormalSafepoint = !ff.maySafepoint && fs.IsLocallyPureLeaf()
+					p.funcs[fs.Sym] = ff
+					changed = true
+					anyChanged = true
+				}
+			}
+		}
+	}
+	return anyChanged
+}
+
 // NewFactsFromSummaries indexes L2 RawSummary metadata (including cross-package
 // InlineCandidate entries and per-package SliceHash digests) into a frozen
 // ProgramFacts snapshot suitable for wiring Stage 3 -> Stage 4 contracts prior
@@ -514,8 +587,10 @@ func NewFactsFromSummaries(summaries []*goir.RawSummary, buildConfigSalt [32]byt
 }
 
 // NewFactsFromSummariesWithOptions behaves like NewFactsFromSummaries while
-// honoring PlanOptions.KeepAllSafeStd and PlanOptions.PluginHostOpenWorld so
-// shared stdlib packages compute entry-independent conservative SliceHashes.
+// honoring PlanOptions.KeepAllSafeStd and PlanOptions.PluginHostOpenWorld and
+// conservatively propagating MaySuspend / MaySafepoint transitively backward
+// across DirectCalls so callers of shared-stdlib or open-world interface calls
+// receive sound facts prior to full RTA in Analyze.
 func NewFactsFromSummariesWithOptions(summaries []*goir.RawSummary, opts PlanOptions) *ProgramFacts {
 	sharedStd := make(map[string]bool, len(opts.KeepAllSafeStd))
 	for _, sp := range opts.KeepAllSafeStd {
@@ -560,7 +635,7 @@ func NewFactsFromSummariesWithOptions(summaries []*goir.RawSummary, opts PlanOpt
 			pf.caps.include(fs.ReachUses)
 			openIface := (opts.PluginHostOpenWorld || isShared) && len(fs.IfaceCallSlots) > 0
 			maySusp := fs.LocalSuspend || fs.HasIndirectCall || openIface
-			maySP := fs.LocalSafepoint || fs.HasIndirectCall || openIface
+			maySP := fs.LocalSafepoint || maySusp
 			pf.funcs[fs.Sym] = FuncFacts{
 				reachable:         true,
 				maySuspend:        maySusp,
@@ -586,6 +661,7 @@ func NewFactsFromSummariesWithOptions(summaries []*goir.RawSummary, opts PlanOpt
 	if pf.caps.UsesReflect || pf.caps.RuntimeInitFlags&goir.UsesConcurrency != 0 {
 		pf.caps.RuntimeInitFlags |= goir.UsesPanic | goir.UsesAlloc
 	}
+	pf.propagateDirectCalls(summaries)
 	for _, s := range summaries {
 		if s == nil {
 			continue
