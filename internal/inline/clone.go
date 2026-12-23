@@ -241,8 +241,8 @@ func spliceCallee(
 	}
 
 	// General multi-block CFG splicing.
-	cdt := ssa.BuildDomTree(callee)
-	cdt.ComputeFrontiers(callee)
+	cdt := callee.DomTree()
+	frontiers := computeCalleeFrontiers(callee, cdt)
 	crpo := cdt.RPO()
 	nCBlocks := callee.NumBlocks()
 
@@ -284,7 +284,7 @@ func spliceCallee(
 		}
 		for head := 0; head < len(work); head++ {
 			b := work[head]
-			for _, df := range cdt.Frontier(b) {
+			for _, df := range frontiers[b] {
 				if !hasExistingMemPhi[df] && !synthMemPhi[df] {
 					synthMemPhi[df] = true
 					if !inWork[df] {
@@ -674,4 +674,46 @@ func cloneInst(
 	nv := fb.Block(blk).AddOp(v.Op(), tid, memArg, v.AuxInt(), auxSym, auxType, args...)
 	nv.SetFlags(v.Flags())
 	return nv.ID(), nil, nil
+}
+
+// computeCalleeFrontiers computes dominance frontiers for callee without
+// mutating cdt so a cached shared DomTree remains safe for concurrent readers.
+func computeCalleeFrontiers(callee goir.Func, cdt *ssa.DomTree) [][]ssa.BlockID {
+	n := callee.NumBlocks()
+	rpo := cdt.RPO()
+	reachable := make([]bool, n)
+	for _, b := range rpo {
+		reachable[b] = true
+	}
+	df := make([][]ssa.BlockID, n)
+	hasEdge := make([]map[ssa.BlockID]bool, n)
+	for _, b := range rpo {
+		cb := callee.Block(b)
+		if cb.NumPreds() < 2 {
+			continue
+		}
+		idomB := cdt.IDom(b)
+		for i := range cb.NumPreds() {
+			p := cb.Pred(i)
+			if uint64(p) >= uint64(n) || !reachable[p] {
+				continue
+			}
+			runner := p
+			for runner != ssa.NoBlock && runner != idomB {
+				if hasEdge[runner] == nil {
+					hasEdge[runner] = make(map[ssa.BlockID]bool)
+				}
+				if !hasEdge[runner][b] {
+					hasEdge[runner][b] = true
+					df[runner] = append(df[runner], b)
+				}
+				parent := cdt.IDom(runner)
+				if runner == parent {
+					break
+				}
+				runner = parent
+			}
+		}
+	}
+	return df
 }

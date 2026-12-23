@@ -46,13 +46,35 @@ func Run(pkg *goir.Package, opts Options) error {
 }
 
 func proveFunc(pkg *goir.Package, fn goir.Func, opts Options) error {
-	dt := ssa.BuildDomTreeWithCache(fn, opts.Cache)
+	// Quick scan: skip functions with no checks or dereferences/indexing before DomTree/Loops.
+	hasInteresting := false
+	for bi := range fn.NumBlocks() {
+		b := fn.BlockAt(bi)
+		for vi := range b.NumValues() {
+			switch b.Value(vi).Op() {
+			case goir.OpNilCheck, goir.OpBoundsCheck, goir.OpSliceBoundsCheck,
+				goir.OpLoad, goir.OpStore, goir.OpIndexAddr, goir.OpStringIndex:
+				hasInteresting = true
+			}
+			if hasInteresting {
+				break
+			}
+		}
+		if hasInteresting {
+			break
+		}
+	}
+	if !hasInteresting {
+		return nil
+	}
+
+	dt := fn.DomTree()
 	rpo := dt.RPO()
 	if len(rpo) == 0 {
 		return nil
 	}
 
-	// Quick scan: if function has no checks or dereferences/indexing, skip zero-clone.
+	// Confirm at least one reachable block has an interesting op before Loops.
 	interesting := false
 	for _, bid := range rpo {
 		b := fn.Block(bid)
@@ -74,7 +96,7 @@ func proveFunc(pkg *goir.Package, fn goir.Func, opts Options) error {
 		return nil
 	}
 
-	loops := dt.Loops(fn)
+	loops := fn.Loops()
 	ivFacts := findLoopIndVars(fn, dt, loops)
 
 	ft := newFactsTable(fn)

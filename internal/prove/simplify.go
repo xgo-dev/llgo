@@ -17,7 +17,7 @@ type indVarFact struct {
 }
 
 // findLoopIndVars identifies simple countable ascending and descending loop
-// induction variables over natural loops computed by dt.Loops(fn).
+// induction variables over natural loops computed by fn.Loops().
 func findLoopIndVars(fn goir.Func, dt *ssa.DomTree, loops []*ssa.Loop) map[ssa.BlockID][]indVarFact {
 	if len(loops) == 0 {
 		return nil

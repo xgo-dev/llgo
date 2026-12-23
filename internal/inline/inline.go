@@ -50,7 +50,7 @@ func ComputeCost(fn goir.Func) int32 {
 	if !fn.Valid() || !fn.IsDefined() {
 		return -1
 	}
-	dt := ssa.BuildDomTree(fn)
+	dt := fn.DomTree()
 	rpo := dt.RPO()
 	var cost int32
 	hasRet := false
@@ -285,7 +285,7 @@ func canMapCalleeTypes(typeIdx *pkgTypeIndex, callee goir.Func) bool {
 		checked[t.ID()] = res
 		return res
 	}
-	dt := ssa.BuildDomTree(callee)
+	dt := callee.DomTree()
 	for _, bid := range dt.RPO() {
 		cb := callee.Block(bid)
 		for ci := range cb.NumValues() {
@@ -505,8 +505,25 @@ func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) error {
 			continue
 		}
 
-		dt := ssa.BuildDomTreeWithCache(caller, opts.Cache)
-		loops := dt.Loops(caller)
+		hasCall := false
+		for bi := range caller.NumBlocks() {
+			b := caller.BlockAt(bi)
+			for vi := range b.NumValues() {
+				if b.Value(vi).Op() == goir.OpCall {
+					hasCall = true
+					break
+				}
+			}
+			if hasCall {
+				break
+			}
+		}
+		if !hasCall {
+			continue
+		}
+
+		dt := caller.DomTree()
+		loops := caller.Loops()
 		loopDepth := make([]int, caller.NumBlocks())
 		for _, L := range loops {
 			for _, bid := range L.Blocks {

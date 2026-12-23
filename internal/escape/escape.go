@@ -66,10 +66,27 @@ func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) error {
 }
 
 func analyzeFunc(pkg *goir.Package, fn goir.Func, facts *ipa.ProgramFacts, opts Options) []valueEdit {
-	dt := ssa.BuildDomTreeWithCache(fn, opts.Cache)
+	// Fast check: skip functions with no allocation sites before DomTree/Loops (zero-clone untouched functions).
+	hasAlloc := false
+	for bi := range fn.NumBlocks() {
+		b := fn.BlockAt(bi)
+		for vi := range b.NumValues() {
+			if isAllocSite(b.Value(vi)) {
+				hasAlloc = true
+				break
+			}
+		}
+		if hasAlloc {
+			break
+		}
+	}
+	if !hasAlloc {
+		return nil
+	}
+
+	dt := fn.DomTree()
 	rpo := dt.RPO()
 
-	// Fast check: skip functions with no allocation sites (zero-clone untouched functions).
 	var allocSites []ssa.ValueID
 	for _, bid := range rpo {
 		b := fn.Block(bid)
@@ -114,8 +131,8 @@ func analyzeFunc(pkg *goir.Package, fn goir.Func, facts *ipa.ProgramFacts, opts 
 		}
 	}
 
-	// Build loop membership table for loop-carried escape detection.
-	loops := dt.Loops(fn)
+	// Build loop membership table for loop-carried and cross-suspend escape detection.
+	loops := fn.Loops()
 	blockLoops := make([][]*ssa.Loop, fn.NumBlocks())
 	for _, L := range loops {
 		for _, bid := range L.Blocks {
@@ -419,6 +436,12 @@ func analyzeFunc(pkg *goir.Package, fn goir.Func, facts *ipa.ProgramFacts, opts 
 			}
 		}
 	}
+
+	// Pass 2.5: Cross-suspend allocation promotion.
+	// Any allocation whose address (or forward-reachable derived value) crosses
+	// a coroutine suspend point, is passed to a suspending call, or lives in a
+	// loop containing a suspend site cannot safely reside on the native OS stack.
+	markCrossSuspendAllocs(pkg, fn, rpo, blockLoops, allocSites, flowsTo, facts, escapes)
 
 	// Pass 3: Backward fixed-point propagation for escapes and mutated.
 	propagateBackward(escapes, flowsFrom)

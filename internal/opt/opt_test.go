@@ -83,6 +83,109 @@ func TestOptRunOnSharedWorkspaceAndStage4DialectCheck(t *testing.T) {
 	}
 }
 
+func TestOptRunOnDeltaDialectCheck(t *testing.T) {
+	src := goir.NewPackage("example.com/delta", 8, 8)
+	i64 := src.AddBasicType(goir.TypeInt64)
+	sig := src.AddFuncType(nil, []goir.TypeID{i64}, directive.CallConvGo, false)
+
+	fbOk := src.NewFuncBuilder("example.com/delta.Ok", sig)
+	bOk := fbOk.NewBlock()
+	cOk := bOk.AddConstInt(i64, 1)
+	bOk.Set(goir.Ret(cOk.ID()))
+	_ = src.AddFunc(fbOk)
+
+	fbUntouched := src.NewFuncBuilder("example.com/delta.Untouched", sig)
+	bUnt := fbUntouched.NewBlock()
+	cUnt := bUnt.AddConstInt(i64, 2)
+	bUnt.Set(goir.Ret(cUnt.ID()))
+	_ = src.AddFunc(fbUntouched)
+	src.Freeze()
+
+	// 1. Replaced function injecting OpCoroSuspend is caught while Untouched stays zero-cloned.
+	workReplace := src.Derive()
+	err := opt.RunOn(workReplace, nil, opt.Options{
+		CheckIR: false,
+		Passes: []opt.Pass{
+			{
+				Name: "replace_bad",
+				Fn: func(w *goir.Package, _ *ipa.ProgramFacts, _ opt.Options) error {
+					edit := w.Func("example.com/delta.Ok").CloneInto(w)
+					_ = edit.Value(edit.InitMem()).InsertMemAfter(goir.OpCoroSuspend, 1, 0, 0)
+					w.ReplaceFunc(edit)
+					return nil
+				},
+			},
+		},
+	})
+	if err == nil || !strings.Contains(err.Error(), "dialect violation") || !strings.Contains(err.Error(), "example.com/delta.Ok") {
+		t.Fatalf("expected delta dialect violation on replaced Ok, got: %v", err)
+	}
+	if workReplace.OwnsFunc(workReplace.Func("example.com/delta.Untouched")) {
+		t.Fatal("untouched function must remain zero-cloned when sibling is replaced")
+	}
+
+	// 2. Newly added function containing OpCoroSuspend is caught while existing funcs stay zero-cloned.
+	workAdd := src.Derive()
+	err = opt.RunOn(workAdd, nil, opt.Options{
+		CheckIR: false,
+		Passes: []opt.Pass{
+			{
+				Name: "add_bad",
+				Fn: func(w *goir.Package, _ *ipa.ProgramFacts, _ opt.Options) error {
+					added := w.NewFuncBuilder("example.com/delta.AddedBad", sig)
+					ab := added.NewBlock()
+					_ = added.Value(added.InitMem()).InsertMemAfter(goir.OpCoroSuspend, 0, 0, 0)
+					ac := ab.AddConstInt(i64, 9)
+					ab.Set(goir.Ret(ac.ID()))
+					w.AddFunc(added)
+					return nil
+				},
+			},
+		},
+	})
+	if err == nil || !strings.Contains(err.Error(), "dialect violation") || !strings.Contains(err.Error(), "example.com/delta.AddedBad") {
+		t.Fatalf("expected delta dialect violation on newly added AddedBad, got: %v", err)
+	}
+	if workAdd.OwnsFunc(workAdd.Func("example.com/delta.Ok")) || workAdd.OwnsFunc(workAdd.Func("example.com/delta.Untouched")) {
+		t.Fatal("existing untouched functions must remain zero-cloned when pass only adds a new function")
+	}
+
+	// 3. Valid replacement + valid newly added helper passes delta check while Untouched stays zero-cloned.
+	workGood := src.Derive()
+	err = opt.RunOn(workGood, nil, opt.Options{
+		CheckIR: true,
+		Passes: []opt.Pass{
+			{
+				Name: "replace_and_add_good",
+				Fn: func(w *goir.Package, _ *ipa.ProgramFacts, _ opt.Options) error {
+					edit := w.Func("example.com/delta.Ok").CloneInto(w)
+					edit.ResetCFG()
+					nb := edit.NewBlock()
+					c := nb.AddConstInt(i64, 7)
+					nb.Set(goir.Ret(c.ID()))
+					w.ReplaceFunc(edit)
+
+					added := w.NewFuncBuilder("example.com/delta.AddedGood", sig)
+					ab := added.NewBlock()
+					ac := ab.AddConstInt(i64, 11)
+					ab.Set(goir.Ret(ac.ID()))
+					w.AddFunc(added)
+					return nil
+				},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("expected valid delta pass to succeed, got: %v", err)
+	}
+	if !workGood.OwnsFunc(workGood.Func("example.com/delta.Ok")) || !workGood.OwnsFunc(workGood.Func("example.com/delta.AddedGood")) {
+		t.Fatal("modified and added functions must be owned by working package")
+	}
+	if workGood.OwnsFunc(workGood.Func("example.com/delta.Untouched")) {
+		t.Fatal("untouched function must remain zero-cloned")
+	}
+}
+
 // TestOptEndToEndStage4Pipeline verifies all four Stage 4 passes composing in
 // one single forward pass (devirtualize -> inline -> escape -> prove) with
 // CheckIR: true:

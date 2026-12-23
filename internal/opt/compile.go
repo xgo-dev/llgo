@@ -104,21 +104,43 @@ func VerifyStage4Dialect(pkg *goir.Package) error {
 		return fmt.Errorf("opt: nil package")
 	}
 	for fi := range pkg.NumFuncs() {
-		fn := pkg.FuncAt(fi)
-		if !fn.IsDefined() {
+		if err := verifyFuncStage4Dialect(pkg.FuncAt(fi)); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func verifyFuncStage4Dialect(fn goir.Func) error {
+	if !fn.IsDefined() {
+		return nil
+	}
+	for bi := range fn.NumBlocks() {
+		b := fn.BlockAt(bi)
+		for vi := range b.NumValues() {
+			v := b.Value(vi)
+			switch v.Op() {
+			case goir.OpInvalid:
+				return fmt.Errorf("opt: dialect violation in %s %s: %s has OpInvalid", fn.Sym(), b, v)
+			case goir.OpCoroAllocFrame, goir.OpCoroSuspend:
+				return fmt.Errorf("opt: dialect violation in %s %s: Stage 5 op %s (%s) disallowed in Stage 4", fn.Sym(), b, v.Op(), v)
+			}
+		}
+	}
+	return nil
+}
+
+// verifyStage4DialectDelta checks only functions replaced or newly added in
+// work since the pre-pass snapshot before, avoiding redundant full-package
+// instruction walks over untouched zero-cloned functions.
+func verifyStage4DialectDelta(work *goir.Package, before []goir.Func) error {
+	for fi := range work.NumFuncs() {
+		fn := work.FuncAt(fi)
+		if fi < len(before) && fn == before[fi] {
 			continue
 		}
-		for bi := range fn.NumBlocks() {
-			b := fn.BlockAt(bi)
-			for vi := range b.NumValues() {
-				v := b.Value(vi)
-				switch v.Op() {
-				case goir.OpInvalid:
-					return fmt.Errorf("opt: dialect violation in %s %s: %s has OpInvalid", fn.Sym(), b, v)
-				case goir.OpCoroAllocFrame, goir.OpCoroSuspend:
-					return fmt.Errorf("opt: dialect violation in %s %s: Stage 5 op %s (%s) disallowed in Stage 4", fn.Sym(), b, v.Op(), v)
-				}
-			}
+		if err := verifyFuncStage4Dialect(fn); err != nil {
+			return err
 		}
 	}
 	return nil
@@ -126,9 +148,10 @@ func VerifyStage4Dialect(pkg *goir.Package) error {
 
 // RunOn executes all enabled Stage 4 passes directly on a caller-owned mutable
 // working *goir.Package (supporting the shared Stage 4->5 mid-end workspace
-// owned by internal/dag). It validates Stage 4 op-dialect on entry and exit,
-// runs work.Verify() between passes whenever opts.CheckIR is set, and leaves
-// work mutable for downstream Stage 5 coro lowering.
+// owned by internal/dag). It validates Stage 4 op-dialect on entry and across
+// modified or newly added functions on exit, runs work.Verify() between passes
+// whenever opts.CheckIR is set, and leaves work mutable for downstream Stage 5
+// coro lowering.
 func RunOn(work *goir.Package, facts *ipa.ProgramFacts, opts Options) error {
 	if work == nil {
 		return fmt.Errorf("opt: nil working package")
@@ -138,6 +161,10 @@ func RunOn(work *goir.Package, facts *ipa.ProgramFacts, opts Options) error {
 	}
 	if err := VerifyStage4Dialect(work); err != nil {
 		return err
+	}
+	before := make([]goir.Func, work.NumFuncs())
+	for i := range before {
+		before[i] = work.FuncAt(i)
 	}
 
 	passes := opts.Passes
@@ -165,7 +192,7 @@ func RunOn(work *goir.Package, facts *ipa.ProgramFacts, opts Options) error {
 			}
 		}
 	}
-	if err := VerifyStage4Dialect(work); err != nil {
+	if err := verifyStage4DialectDelta(work, before); err != nil {
 		return err
 	}
 	return nil
