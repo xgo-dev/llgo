@@ -24,7 +24,7 @@ type DebugVar struct {
 	ArgIdx  int32 // 0 = local variable, 1-based parameter index for parameters
 	LocKind DebugLocKind
 	ValueID ssa.ValueID // Valid for DebugLocValue
-	Offset  int64       // Byte offset for DebugLocStack / DebugLocCoroFrame (DW_OP_plus_uconst)
+	Offset  int64       // Byte offset: DW_OP_fbreg for DebugLocStack, DW_OP_plus_uconst for DebugLocCoroFrame
 }
 
 // DebugInlSite records one inlined call site inside a DebugSubprogram for
@@ -37,14 +37,14 @@ type DebugInlSite struct {
 
 // DebugSubprogram holds DWARF subprogram metadata for one lir.Func.
 type DebugSubprogram struct {
-	Sym          string
-	LinkageName  string
-	IsDefined    bool
-	IsCoroResume bool
-	FrameSize    int64
-	Line         uint32
-	Vars         []DebugVar
-	InlSites     []DebugInlSite
+	Sym           string
+	LinkageName   string
+	IsDefined     bool
+	UsesCoroFrame bool // True for coroutine entry/resume bodies ($coro, $resume, $rescoro)
+	FrameSize     int64
+	Line          uint32
+	Vars          []DebugVar
+	InlSites      []DebugInlSite
 }
 
 // DebugInfo holds target-aware DWARF compile-unit metadata attached to a CGU
@@ -99,10 +99,13 @@ func (c *CGU) verifyDebug(funcBySym map[string]*Func) error {
 			}
 			switch dv.LocKind {
 			case DebugLocValue:
-				if fn.NumBlocks() > 0 && (dv.ValueID == ssa.NoValue || uint64(dv.ValueID) >= uint64(fn.NumValues())) {
+				if fn.NumBlocks() == 0 || dv.ValueID == ssa.NoValue || uint64(dv.ValueID) >= uint64(fn.NumValues()) {
 					return fmt.Errorf("lir: debug subprogram %q var %q references invalid ValueID %s", sp.Sym, dv.Name, dv.ValueID)
 				}
 			case DebugLocStack:
+				if dv.Offset < 0 || dv.Offset >= sp.FrameSize {
+					return fmt.Errorf("lir: debug subprogram %q stack var %q offset %d out of frame bounds [0, %d)", sp.Sym, dv.Name, dv.Offset, sp.FrameSize)
+				}
 			case DebugLocCoroFrame:
 				if dv.Offset < 0 {
 					return fmt.Errorf("lir: debug subprogram %q coro var %q has negative DW_OP_plus_uconst offset %d", sp.Sym, dv.Name, dv.Offset)

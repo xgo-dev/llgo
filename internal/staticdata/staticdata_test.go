@@ -247,3 +247,55 @@ func TestStaticdataGlobalsTLSGLSEmbedAndInitPruning(t *testing.T) {
 		t.Fatalf("HostLayout global size mismatch: %+v", rG)
 	}
 }
+
+func TestStaticdataInitTaskStrideAcrossTargetsAndAddrSizeCheck(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		wordSize  int64
+		addrSize  int64
+		wantSize  int64
+		wantOff0  int64
+		wantOff1  int64
+		wantAlign int32
+	}{
+		{"LP64", 8, 8, 24, 8, 16, 8},
+		{"Wasm32", 8, 4, 24, 8, 16, 8},
+		{"ILP32", 4, 4, 16, 8, 12, 4},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pkg := goir.NewPackage("example.com/init", tc.wordSize, tc.addrSize)
+			pkg.AddInitSym(pkg.AddSymbol("example.com/init.0"))
+			pkg.AddInitSym(pkg.AddSymbol("example.com/init.1"))
+			pkg.Freeze()
+
+			cgu := lir.NewCGU("example.com/init", tc.addrSize)
+			if err := staticdata.Lower(pkg, cgu, staticdata.Options{}); err != nil {
+				t.Fatalf("Lower(%s): %v", tc.name, err)
+			}
+			if err := cgu.Verify(); err != nil {
+				t.Fatalf("cgu.Verify(%s): %v", tc.name, err)
+			}
+			it := findGlobal(cgu, "example.com/init..inittask")
+			if it == nil {
+				t.Fatal("missing ..inittask global")
+			}
+			if got := cgu.Type(it.TypeID).Size(); got != tc.wantSize {
+				t.Fatalf("inittask type size = %d, want %d", got, tc.wantSize)
+			}
+			if it.Align != tc.wantAlign {
+				t.Fatalf("inittask align = %d, want %d", it.Align, tc.wantAlign)
+			}
+			if len(it.Relocs) != 2 || it.Relocs[0].Offset != tc.wantOff0 || it.Relocs[1].Offset != tc.wantOff1 {
+				t.Fatalf("inittask relocs = %+v, want offsets (%d, %d)", it.Relocs, tc.wantOff0, tc.wantOff1)
+			}
+		})
+	}
+
+	// Mismatched pkg.AddrSize vs CGU.AddrSize must return an error.
+	pkg4 := goir.NewPackage("example.com/mismatch", 8, 4)
+	pkg4.Freeze()
+	cgu8 := lir.NewCGU("example.com/mismatch", 8)
+	if err := staticdata.Lower(pkg4, cgu8, staticdata.Options{}); err == nil {
+		t.Fatal("expected error when pkg.AddrSize (4) disagrees with CGU.AddrSize (8)")
+	}
+}

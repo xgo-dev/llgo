@@ -116,7 +116,8 @@ func (c *CGU) verifyTypes() error {
 //   - Valid FuncSpecs (unique symbols, valid non-void param/result TypeIDs);
 //   - For every defined function: valid BlockKind arity & controls, all-block
 //     operand ValueIDs, BlockInvoke normal+unwind successors with OpLandingPad
-//     as first non-Phi of unwind target, and ssa.DomTree.VerifySSA.
+//     as first non-Phi of unwind target, and ssa.DomTree.VerifySSA;
+//   - Optional DWARF debug metadata attached to c.Debug (verifyDebug).
 func (c *CGU) Verify() error {
 	if err := c.verifyTypes(); err != nil {
 		return err
@@ -150,9 +151,9 @@ func (c *CGU) Verify() error {
 			}
 			var relSize int64
 			switch rel.Kind {
-			case 1: // AbsPtr
+			case RelocAbsPtr:
 				relSize = ptrSize
-			case 2: // Rel32
+			case RelocRel32:
 				relSize = 4
 			default:
 				return fmt.Errorf("lir: global %q reloc[%d] has invalid kind %d", g.Sym, ri, rel.Kind)

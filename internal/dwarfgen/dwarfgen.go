@@ -5,6 +5,7 @@ package dwarfgen
 
 import (
 	"fmt"
+	"go/token"
 	"strings"
 
 	"github.com/xgo-dev/llgo/internal/lir"
@@ -14,6 +15,7 @@ import (
 // Options configures DWARF debug generation for native, Wasm, and embedded targets.
 type Options struct {
 	Target     *target.Spec
+	FSet       *token.FileSet // Resolves lir.Value.Pos token.Pos values to 1-based source line numbers
 	SplitDWARF bool
 }
 
@@ -54,7 +56,7 @@ func Emit(cgu *lir.CGU, opts Options) error {
 		if fn == nil {
 			return fmt.Errorf("dwarfgen: nil lir.Func in CGU %q", cgu.ID)
 		}
-		sp := buildSubprogram(cgu, fn)
+		sp := buildSubprogram(cgu, fn, opts.FSet)
 		di.Subprograms = append(di.Subprograms, sp)
 	}
 
@@ -66,32 +68,49 @@ func Emit(cgu *lir.CGU, opts Options) error {
 	return nil
 }
 
-func buildSubprogram(cgu *lir.CGU, fn *lir.Func) lir.DebugSubprogram {
+func resolvePos(fset *token.FileSet, pos token.Pos) (file string, line uint32) {
+	if fset == nil || !pos.IsValid() {
+		return "", 0
+	}
+	p := fset.Position(pos)
+	if p.Line <= 0 {
+		return "", 0
+	}
+	return p.Filename, uint32(p.Line)
+}
+
+func buildSubprogram(cgu *lir.CGU, fn *lir.Func, fset *token.FileSet) lir.DebugSubprogram {
 	sym := fn.Spec.Sym
-	isCoro := strings.HasSuffix(sym, "$coro") || strings.HasSuffix(sym, "$resume")
+	usesCoroFrame := strings.HasSuffix(sym, "$coro") || strings.HasSuffix(sym, "$resume") || strings.HasSuffix(sym, "$rescoro")
 	sp := lir.DebugSubprogram{
-		Sym:          sym,
-		LinkageName:  sym,
-		IsDefined:    fn.NumBlocks() > 0,
-		IsCoroResume: isCoro,
+		Sym:           sym,
+		LinkageName:   sym,
+		IsDefined:     fn.NumBlocks() > 0,
+		UsesCoroFrame: usesCoroFrame,
 	}
 	if fn.NumBlocks() == 0 {
 		return sp
 	}
 
-	// Track the coroutine frame pointer parameter when lowering $coro/$resume bodies
-	// so field accesses emit DW_OP_plus_uconst coroutine-frame variable locations.
+	// Track the coroutine frame pointer parameter when lowering $coro/$resume/$rescoro
+	// bodies so field accesses emit DW_OP_plus_uconst coroutine-frame variable locations.
 	var coroFrameVal lir.ValueID
 	var stackOff int64
+	var spFile string
 	seenCoroSlot := make(map[int64]bool)
 
 	for bi := range fn.NumBlocks() {
-		blk := fn.Block(lir.BlockID(bi))
+		blk := fn.BlockAt(bi)
 		for vi := range blk.NumValues() {
-			vid := blk.ValueID(vi)
-			v := fn.Value(vid)
-			if v.Pos != 0 && (sp.Line == 0 || uint32(v.Pos) < sp.Line) {
-				sp.Line = uint32(v.Pos)
+			v := blk.Value(vi)
+			vid := v.ID
+			if file, line := resolvePos(fset, v.Pos); line > 0 {
+				if sp.Line == 0 {
+					spFile = file
+					sp.Line = line
+				} else if file == spFile && line < sp.Line {
+					sp.Line = line
+				}
 			}
 
 			switch v.Op {
@@ -100,7 +119,7 @@ func buildSubprogram(cgu *lir.CGU, fn *lir.Func) lir.DebugSubprogram {
 				if name == "" {
 					name = fmt.Sprintf("arg%d", v.AuxInt)
 				}
-				if isCoro && (name == "frame" || v.AuxInt == 1) {
+				if usesCoroFrame && (name == "frame" || v.AuxInt == 1) {
 					coroFrameVal = vid
 				}
 				sp.Vars = append(sp.Vars, lir.DebugVar{
@@ -112,11 +131,10 @@ func buildSubprogram(cgu *lir.CGU, fn *lir.Func) lir.DebugSubprogram {
 				})
 
 			case lir.OpStackAlloc:
-				sz := max(v.AuxInt, 0)
-				align := cgu.AddrSize
-				if align < 1 {
-					align = 8
+				if v.AuxInt <= 0 {
+					continue
 				}
+				align := max(cgu.AddrSize, 1)
 				stackOff = (stackOff + align - 1) &^ (align - 1)
 				name := v.AuxSym
 				if name == "" {
@@ -129,10 +147,10 @@ func buildSubprogram(cgu *lir.CGU, fn *lir.Func) lir.DebugSubprogram {
 					LocKind: lir.DebugLocStack,
 					Offset:  stackOff,
 				})
-				stackOff += sz
+				stackOff += v.AuxInt
 
 			case lir.OpFieldPtr:
-				if isCoro && coroFrameVal != lir.NoValue && v.NumArgs() == 1 && v.ArgID(0) == coroFrameVal && v.AuxInt >= 0 {
+				if usesCoroFrame && coroFrameVal != lir.NoValue && v.NumArgs() == 1 && v.ArgID(0) == coroFrameVal && v.AuxInt >= 0 {
 					if !seenCoroSlot[v.AuxInt] {
 						seenCoroSlot[v.AuxInt] = true
 						name := v.AuxSym
@@ -150,11 +168,12 @@ func buildSubprogram(cgu *lir.CGU, fn *lir.Func) lir.DebugSubprogram {
 				}
 
 			case lir.OpCall, lir.OpCallIndirect:
-				if v.Flags&lir.FlagInlined != 0 && v.AuxSym != "" {
+				if v.HasFlag(lir.FlagInlined) && v.AuxSym != "" {
+					_, inlLine := resolvePos(fset, v.Pos)
 					sp.InlSites = append(sp.InlSites, lir.DebugInlSite{
 						CalleeSym: v.AuxSym,
 						CallVal:   vid,
-						Line:      uint32(v.Pos),
+						Line:      inlLine,
 					})
 				}
 			}

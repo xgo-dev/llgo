@@ -1,15 +1,31 @@
-// Package reflectdata emits target- and Go-version-accurate RTTI type
-// descriptors, compiler-synthesized per-struct Eq/Hash routines, and interface
-// itables/vtables during Stage 6 lowering (mirroring cmd/compile/internal/reflectdata).
+// Package reflectdata emits LLGo RTTI type descriptors, compiler-synthesized
+// per-type Eq/Hash routines, and interface itables during Stage 6 lowering
+// (mirroring cmd/compile/internal/reflectdata).
+//
+// Descriptor ABI notes:
+//   - LLGo uses standard system linkers (ld64/lld) rather than Go's custom
+//     linker, so type descriptors use direct RelocAbsPtr links (Equal, HashFn,
+//     GCData, Name, Fields, Methods) instead of section-relative NameOff/
+//     TypeOff/TextOff offsets.
+//   - abi.Kind, TFlag, and abi.ITab ({Inter, Type, Hash uint32, Fun [N]uintptr})
+//     follow Go 1.24+ layouts across LP64, Wasm32, and ILP32 targets.
+//   - Synthesized by-address Eq/Hash routines call GOROOT runtime/alg.go
+//     helpers (memequal, strequal, interequal, nilinterequal, memhash,
+//     strhash, f32hash, f64hash, c64hash, c128hash, interhash, nilinterhash).
 package reflectdata
 
 import (
 	"cmp"
+	"crypto/sha256"
 	"encoding/binary"
+	"encoding/hex"
 	"fmt"
 	"hash/fnv"
 	"slices"
+	"strconv"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/xgo-dev/llgo/directive"
 	"github.com/xgo-dev/llgo/internal/goir"
@@ -17,17 +33,21 @@ import (
 	"github.com/xgo-dev/llgo/target"
 )
 
-// Options configures RTTI descriptor ABI layout for Go 1.24+ targets.
+// Options configures Stage 6 RTTI, Eq/Hash, and itable emission.
 type Options struct {
 	// Set only when IPA proves that the reachable program can omit full tables.
 	PruneMethodTables bool
 	Target            *target.Spec
-	GoVersion         string
-	CallConv          directive.CallConv
+	// GoVersion is reserved for future Go-version-specific RTTI ABI variations.
+	GoVersion string
+	// CallConv selects the calling convention for synthesized Eq/Hash routines
+	// (defaults to lir.CCGo when CallConvGo / zero).
+	CallConv directive.CallConv
 }
 
-// Go internal/abi.Kind and TFlag constants (Go 1.24+).
+// Go internal/abi.Kind (1..26), LLGo SIMD vector kind (27), and TFlag constants.
 const (
+	abiKindVector      uint8 = 27
 	abiKindDirectIface uint8 = 1 << 5
 
 	tflagUncommon      uint8 = 1 << 0
@@ -63,12 +83,8 @@ var goirToABIKind = [...]uint8{
 	goir.TypeString:     24,
 	goir.TypeStruct:     25,
 	goir.TypeUnsafePtr:  26,
+	goir.TypeVector:     abiKindVector,
 }
-
-var symSanitizer = strings.NewReplacer(
-	"*", "ptr_", "[", "lb_", "]", "rb_", "{", "lc_", "}", "rc_",
-	"(", "lp_", ")", "rp_", ",", "_", ";", "_", ":", "_", " ", "_", "-", "_", ">", "_",
-)
 
 // TypeSymbol returns the deterministic canonical RTTI global symbol name for t.
 func TypeSymbol(pkgPath string, t goir.Type) string { return "rtti.type." + canonicalTypeKey(t) }
@@ -79,74 +95,147 @@ func EqSymbol(pkgPath string, t goir.Type) string { return "rtti.eq." + canonica
 // HashSymbol returns the deterministic canonical synthesized hash helper symbol for t.
 func HashSymbol(pkgPath string, t goir.Type) string { return "rtti.hash." + canonicalTypeKey(t) }
 
+func sanitizeHint(s string) string {
+	var b strings.Builder
+	b.Grow(min(len(s), 40))
+	for i := range len(s) {
+		if b.Len() >= 40 {
+			break
+		}
+		c := s[i]
+		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '_' {
+			b.WriteByte(c)
+		} else {
+			b.WriteByte('_')
+		}
+	}
+	if b.Len() == 0 {
+		return "type"
+	}
+	return b.String()
+}
+
+func keyFromCanonicalDesc(t goir.Type, desc string) string {
+	if !t.Valid() {
+		return "invalid"
+	}
+	hint := t.Name()
+	if hint == "" {
+		hint = t.Kind().String()
+	}
+	sum := sha256.Sum256([]byte(desc))
+	return sanitizeHint(hint) + "." + hex.EncodeToString(sum[:12])
+}
+
 func canonicalTypeKey(t goir.Type) string {
 	if !t.Valid() {
 		return "invalid"
 	}
-	if name := t.Name(); name != "" {
-		return symSanitizer.Replace(name)
-	}
-	return symSanitizer.Replace(canonicalTypeDesc(t, 0))
+	return keyFromCanonicalDesc(t, encodeCanonicalType(t, nil))
 }
 
-func canonicalTypeDesc(t goir.Type, depth int) string {
+// encodeCanonicalType produces an injective, cycle-safe, untruncated structural
+// encoding of t capturing all Go type-identity attributes (names, unexported
+// package paths, embedded flags, struct tags, HostLayout, variadic, callconv).
+func encodeCanonicalType(t goir.Type, active map[goir.TypeID]int) string {
 	if !t.Valid() {
 		return "invalid"
 	}
 	if name := t.Name(); name != "" {
-		return name
+		return "N(" + strconv.Quote(name) + ")"
 	}
-	if depth > 8 {
-		return t.Kind().String()
+	if d, ok := active[t.ID()]; ok {
+		return "$rec(" + strconv.Itoa(d) + ")"
 	}
+	if active == nil {
+		active = make(map[goir.TypeID]int, 4)
+	}
+	active[t.ID()] = len(active)
+	defer delete(active, t.ID())
+
 	switch t.Kind() {
 	case goir.TypePointer:
-		return "*" + canonicalTypeDesc(t.Elem(), depth+1)
+		return "*" + encodeCanonicalType(t.Elem(), active)
 	case goir.TypeSlice:
-		return "[]" + canonicalTypeDesc(t.Elem(), depth+1)
+		return "[]" + encodeCanonicalType(t.Elem(), active)
 	case goir.TypeArray:
-		return fmt.Sprintf("[%d]%s", t.ArrayLen(), canonicalTypeDesc(t.Elem(), depth+1))
-	case goir.TypeMap:
-		return fmt.Sprintf("map[%s]%s", canonicalTypeDesc(t.Key(), depth+1), canonicalTypeDesc(t.Elem(), depth+1))
-	case goir.TypeChan:
-		return fmt.Sprintf("chan(%d)%s", t.ChanDir(), canonicalTypeDesc(t.Elem(), depth+1))
+		return "[" + strconv.FormatInt(t.ArrayLen(), 10) + "]" + encodeCanonicalType(t.Elem(), active)
 	case goir.TypeVector:
-		return fmt.Sprintf("vec[%d]%s", t.ArrayLen(), canonicalTypeDesc(t.Elem(), depth+1))
+		return "vec[" + strconv.FormatInt(t.ArrayLen(), 10) + "]" + encodeCanonicalType(t.Elem(), active)
+	case goir.TypeMap:
+		return "map[" + encodeCanonicalType(t.Key(), active) + "]" + encodeCanonicalType(t.Elem(), active)
+	case goir.TypeChan:
+		return "chan(" + strconv.Itoa(int(t.ChanDir())) + ")" + encodeCanonicalType(t.Elem(), active)
 	case goir.TypeStruct:
-		parts := make([]string, t.NumFields())
-		for i := range parts {
+		var sb strings.Builder
+		if t.HasHostLayout() {
+			sb.WriteString("hoststruct{")
+		} else {
+			sb.WriteString("struct{")
+		}
+		for i := range t.NumFields() {
+			if i > 0 {
+				sb.WriteByte(';')
+			}
 			f := t.Field(i)
-			name := f.Name
-			if f.PkgPath != "" {
-				name = f.PkgPath + "." + name
+			sb.WriteString(strconv.Quote(f.Name))
+			sb.WriteByte(':')
+			sb.WriteString(strconv.Quote(f.PkgPath))
+			sb.WriteByte(':')
+			if f.Embedded {
+				sb.WriteByte('1')
+			} else {
+				sb.WriteByte('0')
 			}
-			parts[i] = name + ":" + canonicalTypeDesc(t.FieldType(i), depth+1)
+			sb.WriteByte(':')
+			sb.WriteString(strconv.Quote(f.Tag))
+			sb.WriteByte(':')
+			sb.WriteString(encodeCanonicalType(t.FieldType(i), active))
 		}
-		return "struct{" + strings.Join(parts, ";") + "}"
+		sb.WriteByte('}')
+		return sb.String()
 	case goir.TypeInterface:
-		parts := make([]string, t.NumMethods())
-		for i := range parts {
-			m := t.Method(i)
-			name := m.Name
-			if m.PkgPath != "" {
-				name = m.PkgPath + "." + name
+		var sb strings.Builder
+		sb.WriteString("interface{")
+		for i := range t.NumMethods() {
+			if i > 0 {
+				sb.WriteByte(';')
 			}
-			parts[i] = name + ":" + canonicalTypeDesc(t.MethodSig(i), depth+1)
+			m := t.Method(i)
+			sb.WriteString(strconv.Quote(m.Name))
+			sb.WriteByte(':')
+			sb.WriteString(strconv.Quote(m.PkgPath))
+			sb.WriteByte(':')
+			sb.WriteString(encodeCanonicalType(t.MethodSig(i), active))
 		}
-		return "interface{" + strings.Join(parts, ";") + "}"
+		sb.WriteByte('}')
+		return sb.String()
 	case goir.TypeFunc:
-		ps, rs := make([]string, t.NumParams()), make([]string, t.NumResults())
-		for i := range ps {
-			ps[i] = canonicalTypeDesc(t.Param(i), depth+1)
+		var sb strings.Builder
+		sb.WriteString("func(")
+		for i := range t.NumParams() {
+			if i > 0 {
+				sb.WriteByte(',')
+			}
+			sb.WriteString(encodeCanonicalType(t.Param(i), active))
 		}
-		for i := range rs {
-			rs[i] = canonicalTypeDesc(t.Result(i), depth+1)
+		if t.IsVariadic() {
+			sb.WriteString("...")
 		}
-		s := "func(" + strings.Join(ps, ",") + ")->(" + strings.Join(rs, ",") + ")"
+		sb.WriteString(")->(")
+		for i := range t.NumResults() {
+			if i > 0 {
+				sb.WriteByte(',')
+			}
+			sb.WriteString(encodeCanonicalType(t.Result(i), active))
+		}
+		sb.WriteByte(')')
 		if t.CallConv() != directive.CallConvGo {
-			s += "[" + t.CallConv().String() + "]"
+			sb.WriteByte('[')
+			sb.WriteString(t.CallConv().String())
+			sb.WriteByte(']')
 		}
-		return s
+		return sb.String()
 	default:
 		return t.Kind().String()
 	}
@@ -158,8 +247,62 @@ func typeHash32(desc string) uint32 {
 	return h.Sum32()
 }
 
-// Lower populates RTTI globals, synthesized Eq/Hash functions, and itable
-// descriptors in cgu for all reachable types in pkg.
+func alignUp(v, align int64) int64 {
+	if align <= 1 {
+		return v
+	}
+	return (v + align - 1) &^ (align - 1)
+}
+
+func lowerCallConv(cc directive.CallConv) lir.CallConv {
+	switch cc {
+	case directive.CallConvCdecl:
+		return lir.CCC
+	case directive.CallConvStdcall:
+		return lir.CCStdcall
+	default:
+		return lir.CCGo
+	}
+}
+
+func isExportedName(name string) bool {
+	r, _ := utf8.DecodeRuneInString(name)
+	return r != utf8.RuneError && unicode.IsUpper(r)
+}
+
+func methodKey(name, pkgPath string) string {
+	if isExportedName(name) {
+		return name
+	}
+	return pkgPath + "." + name
+}
+
+func parseRecvPkgPath(recv, fallback string) string {
+	base := strings.TrimPrefix(recv, "*")
+	if dot := strings.LastIndexByte(base, '.'); dot > 0 {
+		return base[:dot]
+	}
+	return fallback
+}
+
+func typeMethodSetKey(t goir.Type) string {
+	if !t.Valid() || t.Kind() == goir.TypeInterface {
+		return ""
+	}
+	if name := t.Name(); name != "" {
+		return name
+	}
+	if t.Kind() == goir.TypePointer {
+		elem := t.Elem()
+		if elem.Valid() && elem.Name() != "" && elem.Kind() != goir.TypeInterface {
+			return "*" + elem.Name()
+		}
+	}
+	return ""
+}
+
+// Lower populates LLGo RTTI globals, synthesized Eq/Hash functions, and itable
+// descriptors in cgu for all complete data types in pkg.
 func Lower(pkg *goir.Package, cgu *lir.CGU, opts Options) error {
 	if pkg == nil {
 		return fmt.Errorf("reflectdata: nil goir.Package")
@@ -170,15 +313,21 @@ func Lower(pkg *goir.Package, cgu *lir.CGU, opts Options) error {
 	if cgu.AddrSize != 4 && cgu.AddrSize != 8 {
 		return fmt.Errorf("reflectdata: unsupported CGU AddrSize %d", cgu.AddrSize)
 	}
+	if pkg.AddrSize() != cgu.AddrSize {
+		return fmt.Errorf("reflectdata: pkg.AddrSize %d disagrees with CGU.AddrSize %d", pkg.AddrSize(), cgu.AddrSize)
+	}
 	if opts.Target != nil && opts.Target.PtrSize() != 0 && opts.Target.PtrSize() != cgu.AddrSize {
 		return fmt.Errorf("reflectdata: Target.PtrSize %d disagrees with CGU.AddrSize %d", opts.Target.PtrSize(), cgu.AddrSize)
 	}
 
 	e := newEmitter(pkg, cgu, opts)
 	e.collectConcreteMethods()
-	for id := goir.TypeID(0); int(id) < pkg.NumTypes(); id++ {
+	for i := range pkg.NumTypes() {
+		id := goir.TypeID(i)
 		if t := pkg.Type(id); isDataType(t) {
-			e.emitTypeDescriptor(t)
+			if err := e.emitTypeDescriptor(t); err != nil {
+				return err
+			}
 		}
 	}
 	e.emitItables()
@@ -194,20 +343,27 @@ func isDataType(t goir.Type) bool {
 }
 
 type concreteMethod struct {
-	name string
-	sym  string
-	sig  goir.TypeID
+	name    string
+	pkgPath string
+	sym     string
+	sig     goir.TypeID
 }
 
 type emitter struct {
-	pkg         *goir.Package
-	cgu         *lir.CGU
-	opts        Options
-	wordSize    int64
-	addrSize    int64
-	seenGlobals map[string]bool
-	seenFuncs   map[string]bool
-	methodsByTy map[string][]concreteMethod
+	pkg          *goir.Package
+	cgu          *lir.CGU
+	opts         Options
+	summary      *goir.RawSummary
+	callConv     lir.CallConv
+	wordSize     int64
+	addrSize     int64
+	seenGlobals  map[string]bool
+	seenFuncs    map[string]bool
+	symCanonical map[string]string
+	descCache    map[goir.TypeID]string
+	keyCache     map[goir.TypeID]string
+	methodsByTy  map[string][]concreteMethod
+	emittedTypes []goir.Type
 
 	hasTypes                                                   bool
 	voidT, i1T, i8T, i16T, i32T, i64T, f32T, f64T, ptrT, wordT lir.TypeID
@@ -225,12 +381,49 @@ func newEmitter(pkg *goir.Package, cgu *lir.CGU, opts Options) *emitter {
 		sf[f.Spec.Sym] = true
 	}
 	return &emitter{
-		pkg: pkg, cgu: cgu, opts: opts,
-		wordSize: pkg.WordSize(), addrSize: cgu.AddrSize,
-		seenGlobals: sg, seenFuncs: sf,
-		methodsByTy: make(map[string][]concreteMethod),
+		pkg:          pkg,
+		cgu:          cgu,
+		opts:         opts,
+		summary:      pkg.Summary(),
+		callConv:     lowerCallConv(opts.CallConv),
+		wordSize:     pkg.WordSize(),
+		addrSize:     cgu.AddrSize,
+		seenGlobals:  sg,
+		seenFuncs:    sf,
+		symCanonical: make(map[string]string, pkg.NumTypes()),
+		descCache:    make(map[goir.TypeID]string, pkg.NumTypes()),
+		keyCache:     make(map[goir.TypeID]string, pkg.NumTypes()),
+		methodsByTy:  make(map[string][]concreteMethod),
 	}
 }
+
+func (e *emitter) typeDesc(t goir.Type) string {
+	if !t.Valid() {
+		return "invalid"
+	}
+	if d, ok := e.descCache[t.ID()]; ok {
+		return d
+	}
+	d := encodeCanonicalType(t, nil)
+	e.descCache[t.ID()] = d
+	return d
+}
+
+func (e *emitter) typeKey(t goir.Type) string {
+	if !t.Valid() {
+		return "invalid"
+	}
+	if k, ok := e.keyCache[t.ID()]; ok {
+		return k
+	}
+	k := keyFromCanonicalDesc(t, e.typeDesc(t))
+	e.keyCache[t.ID()] = k
+	return k
+}
+
+func (e *emitter) typeSym(t goir.Type) string { return "rtti.type." + e.typeKey(t) }
+func (e *emitter) eqSym(t goir.Type) string   { return "rtti.eq." + e.typeKey(t) }
+func (e *emitter) hashSym(t goir.Type) string { return "rtti.hash." + e.typeKey(t) }
 
 func (e *emitter) ensureTypes() {
 	if e.hasTypes {
@@ -255,13 +448,18 @@ func (e *emitter) ensureTypes() {
 	if ws == 8 && as == 4 {
 		e.goPtrMemT = e.cgu.AddStructType(8, 8, false, e.ptrT, e.i32T)
 	}
-	// RTTI header (72B on ws=8, 44B on ws=4): Size, PtrBytes, Hash, TFlag, Align,
-	// FieldAlign, Kind, Equal, HashFn, GCData, Name, Extra, MethodCount, FieldCount.
-	e.rttiHdrSize = 7*ws + 16
+	// LLGo direct-pointer RTTI header (80 B on ws=8, 48 B on ws=4):
+	//   [0..ws)          Size
+	//   [ws..2*ws)       PtrBytes
+	//   [2*ws..2*ws+4)   Hash
+	//   [2*ws+4..2*ws+8) TFlag, Align, FieldAlign, Kind
+	//   [2*ws+8..8*ws+8) Equal, HashFn, GCData, Name, Fields, Methods (6 goPtrs)
+	//   [8*ws+8..8*ws+16) MethodCount, FieldCount (2 i32s)
+	e.rttiHdrSize = 8*ws + 16
 	e.rttiHdrT = e.cgu.AddStructType(
 		e.rttiHdrSize, ws, false,
 		e.wordT, e.wordT, e.i32T, e.i8T, e.i8T, e.i8T, e.i8T,
-		e.goPtrMemT, e.goPtrMemT, e.goPtrMemT, e.goPtrMemT, e.goPtrMemT,
+		e.goPtrMemT, e.goPtrMemT, e.goPtrMemT, e.goPtrMemT, e.goPtrMemT, e.goPtrMemT,
 		e.i32T, e.i32T,
 	)
 	e.fieldEntrySz = 3 * ws
@@ -300,42 +498,37 @@ func (e *emitter) emitCString(sym, text string) string {
 	return sym
 }
 
+// collectConcreteMethods indexes methods strictly under their declared receiver
+// type key (`T` for value receivers, `*T` for pointer receivers). Pointer-receiver
+// methods are NEVER copied into value type `T`'s method set.
 func (e *emitter) collectConcreteMethods() {
 	seen := make(map[string]map[string]bool)
-	add := func(recv, mname, sym string, sig goir.TypeID) {
-		if recv == "" || mname == "" || sym == "" {
-			return
+	for i := range e.pkg.NumFuncs() {
+		fn := e.pkg.FuncAt(i)
+		recv, mname, ok := parseMethodSym(fn.Sym())
+		if !ok {
+			continue
 		}
+		mPkg := parseRecvPkgPath(recv, e.pkg.PkgPath())
+		mk := methodKey(mname, mPkg)
 		if seen[recv] == nil {
 			seen[recv] = make(map[string]bool)
 		}
-		if seen[recv][mname] {
-			return
+		if seen[recv][mk] {
+			continue
 		}
-		seen[recv][mname] = true
-		e.methodsByTy[recv] = append(e.methodsByTy[recv], concreteMethod{name: mname, sym: sym, sig: sig})
-	}
-	for i := range e.pkg.NumFuncs() {
-		fn := e.pkg.FuncAt(i)
-		if recv, mname, ok := parseMethodSym(fn.Sym()); ok {
-			add(recv, mname, fn.Sym(), fn.SigID())
-			if strings.HasPrefix(recv, "*") {
-				add(strings.TrimPrefix(recv, "*"), mname, fn.Sym(), fn.SigID())
-			}
-		}
-	}
-	if sum := e.pkg.Summary(); sum != nil {
-		for _, impl := range sum.BoxedImpls {
-			if recv, mname, ok := parseMethodSym(impl.ConcreteMethod); ok {
-				add(recv, mname, impl.ConcreteMethod, 0)
-				if strings.HasPrefix(recv, "*") {
-					add(strings.TrimPrefix(recv, "*"), mname, impl.ConcreteMethod, 0)
-				}
-			}
-		}
+		seen[recv][mk] = true
+		e.methodsByTy[recv] = append(e.methodsByTy[recv], concreteMethod{
+			name:    mname,
+			pkgPath: mPkg,
+			sym:     fn.Sym(),
+			sig:     fn.SigID(),
+		})
 	}
 	for k := range e.methodsByTy {
-		slices.SortFunc(e.methodsByTy[k], func(a, b concreteMethod) int { return cmp.Compare(a.name, b.name) })
+		slices.SortFunc(e.methodsByTy[k], func(a, b concreteMethod) int {
+			return cmp.Or(cmp.Compare(a.name, b.name), cmp.Compare(a.pkgPath, b.pkgPath))
+		})
 	}
 }
 
@@ -348,6 +541,34 @@ func parseMethodSym(sym string) (recv, method string, ok bool) {
 		return "", "", false
 	}
 	return sym[1:closeIdx], sym[closeIdx+2:], true
+}
+
+// methodSigMatches reports whether concrete method function signature fnSig
+// (whose Param(0) is the receiver) matches interface method signature ifaceSig.
+func methodSigMatches(fnSig, ifaceSig goir.Type) bool {
+	if !fnSig.Valid() || !ifaceSig.Valid() {
+		return false
+	}
+	if fnSig.Kind() != goir.TypeFunc || ifaceSig.Kind() != goir.TypeFunc {
+		return false
+	}
+	if fnSig.NumParams() != 1+ifaceSig.NumParams() || fnSig.NumResults() != ifaceSig.NumResults() {
+		return false
+	}
+	if fnSig.IsVariadic() != ifaceSig.IsVariadic() || fnSig.CallConv() != ifaceSig.CallConv() {
+		return false
+	}
+	for i := range ifaceSig.NumParams() {
+		if !fnSig.Param(i + 1).Identical(ifaceSig.Param(i)) {
+			return false
+		}
+	}
+	for i := range ifaceSig.NumResults() {
+		if !fnSig.Result(i).Identical(ifaceSig.Result(i)) {
+			return false
+		}
+	}
+	return true
 }
 
 func (e *emitter) abiKind(t goir.Type) uint8 {
@@ -450,7 +671,7 @@ func isComparable(t goir.Type) bool {
 	switch t.Kind() {
 	case goir.TypeSlice, goir.TypeMap, goir.TypeFunc:
 		return false
-	case goir.TypeArray:
+	case goir.TypeArray, goir.TypeVector:
 		return isComparable(t.Elem())
 	case goir.TypeStruct:
 		for i := range t.NumFields() {
@@ -471,7 +692,7 @@ func isRegularMemory(t goir.Type) bool {
 	switch t.Kind() {
 	case goir.TypeFloat32, goir.TypeFloat64, goir.TypeComplex64, goir.TypeComplex128, goir.TypeString, goir.TypeInterface:
 		return false
-	case goir.TypeArray:
+	case goir.TypeArray, goir.TypeVector:
 		return isRegularMemory(t.Elem())
 	case goir.TypeStruct:
 		var off int64
@@ -488,16 +709,28 @@ func isRegularMemory(t goir.Type) bool {
 	}
 }
 
-func (e *emitter) emitTypeDescriptor(t goir.Type) {
+func (e *emitter) emitTypeDescriptor(t goir.Type) error {
 	e.ensureTypes()
-	sym := TypeSymbol(e.pkg.PkgPath(), t)
-	if e.seenGlobals[sym] {
-		return
+	desc := e.typeDesc(t)
+	sym := e.typeSym(t)
+	if prev, exists := e.symCanonical[sym]; exists {
+		if prev != desc {
+			return fmt.Errorf("reflectdata: RTTI symbol collision %q between %q and %q", sym, prev, desc)
+		}
+		return nil
 	}
+	if e.seenGlobals[sym] {
+		return nil
+	}
+	e.symCanonical[sym] = desc
+	e.emittedTypes = append(e.emittedTypes, t)
 
 	ws := e.wordSize
-	desc := canonicalTypeDesc(t, 0)
-	nameSym := e.emitCString(sym+"$name", desc)
+	nameText := t.Name()
+	if nameText == "" {
+		nameText = desc
+	}
+	nameSym := e.emitCString(sym+"$name", nameText)
 	ptrData := e.ptrBytes(t)
 
 	var gcDataSym string
@@ -513,7 +746,7 @@ func (e *emitter) emitTypeDescriptor(t goir.Type) {
 	}
 
 	var eqSym, hashSym string
-	if isComparable(t) && (t.Kind() == goir.TypeStruct || t.Kind() == goir.TypeArray || t.Name() != "") {
+	if isComparable(t) && (t.Kind() == goir.TypeStruct || t.Kind() == goir.TypeArray || t.Kind() == goir.TypeVector || t.Name() != "") {
 		eqSym = e.synthesizeEq(t)
 		hashSym = e.synthesizeHash(t)
 	}
@@ -526,30 +759,21 @@ func (e *emitter) emitTypeDescriptor(t goir.Type) {
 		tflag |= tflagRegularMemory
 	}
 
-	var extraSym string
+	var fieldsSym, methodsSym string
 	var methodCount, fieldCount uint32
-	switch t.Kind() {
-	case goir.TypeStruct:
+	if t.Kind() == goir.TypeStruct {
 		fieldCount = uint32(t.NumFields())
-		extraSym = e.emitStructFields(sym, t)
-		if !e.opts.PruneMethodTables && t.Name() != "" {
-			if methods := e.methodsByTy[t.Name()]; len(methods) > 0 {
-				tflag |= tflagUncommon
-				methodCount = uint32(len(methods))
-				if mSym := e.emitConcreteMethodTable(sym, methods); extraSym == "" {
-					extraSym = mSym
-				}
-			}
-		}
-	case goir.TypeInterface:
+		fieldsSym = e.emitStructFields(sym, t)
+	}
+	if t.Kind() == goir.TypeInterface {
 		methodCount = uint32(t.NumMethods())
-		extraSym = e.emitInterfaceMethods(sym, t)
-	default:
-		if !e.opts.PruneMethodTables && t.Name() != "" {
-			if methods := e.methodsByTy[t.Name()]; len(methods) > 0 {
+		methodsSym = e.emitInterfaceMethods(sym, t)
+	} else if !e.opts.PruneMethodTables {
+		if mk := typeMethodSetKey(t); mk != "" {
+			if methods := e.methodsByTy[mk]; len(methods) > 0 {
 				tflag |= tflagUncommon
 				methodCount = uint32(len(methods))
-				extraSym = e.emitConcreteMethodTable(sym, methods)
+				methodsSym = e.emitConcreteMethodTable(sym, methods)
 			}
 		}
 	}
@@ -562,11 +786,11 @@ func (e *emitter) emitTypeDescriptor(t goir.Type) {
 	data[2*ws+5] = uint8(max(t.Align(), 1))
 	data[2*ws+6] = uint8(max(t.Align(), 1))
 	data[2*ws+7] = e.abiKind(t)
-	binary.LittleEndian.PutUint32(data[7*ws+8:7*ws+12], methodCount)
-	binary.LittleEndian.PutUint32(data[7*ws+12:7*ws+16], fieldCount)
+	binary.LittleEndian.PutUint32(data[8*ws+8:8*ws+12], methodCount)
+	binary.LittleEndian.PutUint32(data[8*ws+12:8*ws+16], fieldCount)
 
 	var relocs []lir.Reloc
-	for i, targetSym := range []string{eqSym, hashSym, gcDataSym, nameSym, extraSym} {
+	for i, targetSym := range []string{eqSym, hashSym, gcDataSym, nameSym, fieldsSym, methodsSym} {
 		if targetSym != "" {
 			relocs = append(relocs, lir.Reloc{Offset: int64(2+i)*ws + 8, Sym: targetSym, Kind: lir.RelocAbsPtr})
 		}
@@ -575,6 +799,7 @@ func (e *emitter) emitTypeDescriptor(t goir.Type) {
 		Sym: sym, TypeID: e.rttiHdrT, Linkage: lir.LinkOnceODR,
 		Const: true, Align: int32(ws), Data: data, Relocs: relocs,
 	})
+	return nil
 }
 
 func (e *emitter) emitStructFields(typeSym string, t goir.Type) string {
@@ -593,7 +818,7 @@ func (e *emitter) emitStructFields(typeSym string, t goir.Type) string {
 		f, base := t.Field(i), int64(i)*e.fieldEntrySz
 		relocs = append(relocs,
 			lir.Reloc{Offset: base, Sym: e.emitCString(fmt.Sprintf("%s$f%d", typeSym, i), f.Name), Kind: lir.RelocAbsPtr},
-			lir.Reloc{Offset: base + ws, Sym: TypeSymbol(e.pkg.PkgPath(), t.FieldType(i)), Kind: lir.RelocAbsPtr},
+			lir.Reloc{Offset: base + ws, Sym: e.typeSym(t.FieldType(i)), Kind: lir.RelocAbsPtr},
 		)
 		e.putWord(data[base+2*ws:base+3*ws], uint64(f.Offset))
 	}
@@ -619,8 +844,8 @@ func (e *emitter) emitConcreteMethodTable(typeSym string, methods []concreteMeth
 	for i, m := range methods {
 		base := int64(i) * e.methodEntrySz
 		relocs = append(relocs, lir.Reloc{Offset: base, Sym: e.emitCString(fmt.Sprintf("%s$m%d", typeSym, i), m.name), Kind: lir.RelocAbsPtr})
-		if m.sig != 0 && int(m.sig) < e.pkg.NumTypes() {
-			relocs = append(relocs, lir.Reloc{Offset: base + ws, Sym: TypeSymbol(e.pkg.PkgPath(), e.pkg.Type(m.sig)), Kind: lir.RelocAbsPtr})
+		if m.sig != 0 && uint64(m.sig) < uint64(e.pkg.NumTypes()) {
+			relocs = append(relocs, lir.Reloc{Offset: base + ws, Sym: e.typeSym(e.pkg.Type(m.sig)), Kind: lir.RelocAbsPtr})
 		}
 		relocs = append(relocs, lir.Reloc{Offset: base + 2*ws, Sym: m.sym, Kind: lir.RelocAbsPtr})
 	}
@@ -647,7 +872,7 @@ func (e *emitter) emitInterfaceMethods(typeSym string, t goir.Type) string {
 		base := int64(i) * e.imethodSz
 		relocs = append(relocs,
 			lir.Reloc{Offset: base, Sym: e.emitCString(fmt.Sprintf("%s$im%d", typeSym, i), t.Method(i).Name), Kind: lir.RelocAbsPtr},
-			lir.Reloc{Offset: base + ws, Sym: TypeSymbol(e.pkg.PkgPath(), t.MethodSig(i)), Kind: lir.RelocAbsPtr},
+			lir.Reloc{Offset: base + ws, Sym: e.typeSym(t.MethodSig(i)), Kind: lir.RelocAbsPtr},
 		)
 	}
 	e.addGlobalIfNew(lir.Global{
@@ -657,16 +882,16 @@ func (e *emitter) emitInterfaceMethods(typeSym string, t goir.Type) string {
 	return imSym
 }
 
-func addNoUnwindCall(fn *lir.Func, blk lir.BlockID, resT lir.TypeID, sym string, args ...lir.ValueID) lir.ValueID {
-	v := fn.AddValue(blk, lir.OpCall, resT, 0, sym, args...)
-	fn.Value(v).Flags |= lir.FlagNoUnwind
-	return v
+func addNoUnwindCall(blk *lir.Block, resT lir.TypeID, sym string, args ...lir.ValueID) lir.ValueID {
+	v := blk.AddValue(lir.OpCall, resT, 0, sym, args...)
+	v.AddFlags(lir.FlagNoUnwind)
+	return v.ID
 }
 
 // synthesizeEq emits a deterministic by-address equality helper `func(a, b ptr) i1`.
 // Operands are passed by PhysPtr so >64B structs/arrays pass VerifyAggregateLimit(64).
 func (e *emitter) synthesizeEq(t goir.Type) string {
-	sym := EqSymbol(e.pkg.PkgPath(), t)
+	sym := e.eqSym(t)
 	if e.seenFuncs[sym] {
 		return sym
 	}
@@ -679,77 +904,76 @@ func (e *emitter) synthesizeEq(t goir.Type) string {
 	roPtr := lir.ParamSpec{TypeID: e.ptrT, Attr: lir.ParamNoCapture | lir.ParamReadOnly}
 	fn := e.cgu.AddFunc(lir.FuncSpec{
 		Sym:     sym,
-		Sig:     lir.FuncSig{CallConv: lir.CCGo, Params: []lir.ParamSpec{roPtr, roPtr}, Results: []lir.TypeID{e.i1T}},
+		Sig:     lir.FuncSig{CallConv: e.callConv, Params: []lir.ParamSpec{roPtr, roPtr}, Results: []lir.TypeID{e.i1T}},
 		Linkage: lir.LinkOnceODR, Vis: lir.VisHidden, Attr: lir.AttrNoUnwind,
 	})
-	b0 := fn.AddBlock()
-	pa := fn.AddValue(b0, lir.OpParam, e.ptrT, 0, "a")
-	pb := fn.AddValue(b0, lir.OpParam, e.ptrT, 1, "b")
+	b0 := fn.NewBlock()
+	pa := b0.AddValue(lir.OpParam, e.ptrT, 0, "a").ID
+	pb := b0.AddValue(lir.OpParam, e.ptrT, 1, "b").ID
 
 	if t.Size() == 0 {
-		fn.SetBlock(b0, lir.BlockRet, []lir.ValueID{fn.AddValue(b0, lir.OpConstInt, e.i1T, 1, "")}, nil)
+		b0.Set(lir.BlockRet, []lir.ValueID{b0.AddValue(lir.OpConstInt, e.i1T, 1, "").ID}, nil)
 		return sym
 	}
 	if isRegularMemory(t) {
-		sz := fn.AddValue(b0, lir.OpConstInt, e.wordT, t.Size(), "")
-		fn.SetBlock(b0, lir.BlockRet, []lir.ValueID{addNoUnwindCall(fn, b0, e.i1T, "runtime.memequal", pa, pb, sz)}, nil)
+		sz := b0.AddValue(lir.OpConstInt, e.wordT, t.Size(), "").ID
+		b0.Set(lir.BlockRet, []lir.ValueID{addNoUnwindCall(b0, e.i1T, "runtime.memequal", pa, pb, sz)}, nil)
 		return sym
 	}
 
 	switch t.Kind() {
 	case goir.TypeStruct:
-		var bFalse lir.BlockID
-		hasFalse, cur := false, b0
+		var bFalse *lir.Block
+		cur := b0
 		for i := range t.NumFields() {
 			f, ft := t.Field(i), t.FieldType(i)
 			if f.Name == "_" || ft.Size() == 0 {
 				continue
 			}
-			if !hasFalse {
-				bFalse = fn.AddBlock()
-				fn.SetBlock(bFalse, lir.BlockRet, []lir.ValueID{fn.AddValue(bFalse, lir.OpConstInt, e.i1T, 0, "")}, nil)
-				hasFalse = true
+			if bFalse == nil {
+				bFalse = fn.NewBlock()
+				bFalse.Set(lir.BlockRet, []lir.ValueID{bFalse.AddValue(lir.OpConstInt, e.i1T, 0, "").ID}, nil)
 			}
-			fa := fn.AddValue(cur, lir.OpFieldPtr, e.ptrT, f.Offset, "", pa)
-			fb := fn.AddValue(cur, lir.OpFieldPtr, e.ptrT, f.Offset, "", pb)
-			next := fn.AddBlock()
-			fn.SetBlock(cur, lir.BlockIf, []lir.ValueID{e.emitValueEq(fn, cur, ft, fa, fb)}, []lir.BlockID{next, bFalse})
+			fa := cur.AddValue(lir.OpFieldPtr, e.ptrT, f.Offset, "", pa).ID
+			fb := cur.AddValue(lir.OpFieldPtr, e.ptrT, f.Offset, "", pb).ID
+			next := fn.NewBlock()
+			cur.Set(lir.BlockIf, []lir.ValueID{e.emitValueEq(cur, ft, fa, fb)}, []lir.BlockID{next.BlockID(), bFalse.BlockID()})
 			cur = next
 		}
-		fn.SetBlock(cur, lir.BlockRet, []lir.ValueID{fn.AddValue(cur, lir.OpConstInt, e.i1T, 1, "")}, nil)
+		cur.Set(lir.BlockRet, []lir.ValueID{cur.AddValue(lir.OpConstInt, e.i1T, 1, "").ID}, nil)
 
-	case goir.TypeArray:
+	case goir.TypeArray, goir.TypeVector:
 		elem := t.Elem()
-		bLoop, bBody, bNext, bTrue, bFalse := fn.AddBlock(), fn.AddBlock(), fn.AddBlock(), fn.AddBlock(), fn.AddBlock()
-		zero := fn.AddValue(b0, lir.OpConstInt, e.wordT, 0, "")
-		limit := fn.AddValue(b0, lir.OpConstInt, e.wordT, t.ArrayLen(), "")
-		one := fn.AddValue(b0, lir.OpConstInt, e.wordT, 1, "")
-		fn.SetBlock(b0, lir.BlockPlain, nil, []lir.BlockID{bLoop})
+		bLoop, bBody, bNext, bTrue, bFalse := fn.NewBlock(), fn.NewBlock(), fn.NewBlock(), fn.NewBlock(), fn.NewBlock()
+		zero := b0.AddValue(lir.OpConstInt, e.wordT, 0, "").ID
+		limit := b0.AddValue(lir.OpConstInt, e.wordT, t.ArrayLen(), "").ID
+		one := b0.AddValue(lir.OpConstInt, e.wordT, 1, "").ID
+		b0.Set(lir.BlockPlain, nil, []lir.BlockID{bLoop.BlockID()})
 
-		idxPhi := fn.AddValue(bLoop, lir.OpPhi, e.wordT, 0, "")
-		cond := fn.AddValue(bLoop, lir.OpICmp, e.i1T, lir.ICmpSLT, "", idxPhi, limit)
-		fn.SetBlock(bLoop, lir.BlockIf, []lir.ValueID{cond}, []lir.BlockID{bBody, bTrue})
+		idxPhi := bLoop.AddValue(lir.OpPhi, e.wordT, 0, "")
+		cond := bLoop.AddValue(lir.OpICmp, e.i1T, lir.ICmpSLT, "", idxPhi.ID, limit).ID
+		bLoop.Set(lir.BlockIf, []lir.ValueID{cond}, []lir.BlockID{bBody.BlockID(), bTrue.BlockID()})
 
-		ea := fn.AddValue(bBody, lir.OpGEP, e.ptrT, elem.Size(), "", pa, idxPhi)
-		eb := fn.AddValue(bBody, lir.OpGEP, e.ptrT, elem.Size(), "", pb, idxPhi)
-		fn.SetBlock(bBody, lir.BlockIf, []lir.ValueID{e.emitValueEq(fn, bBody, elem, ea, eb)}, []lir.BlockID{bNext, bFalse})
+		ea := bBody.AddValue(lir.OpGEP, e.ptrT, elem.Size(), "", pa, idxPhi.ID).ID
+		eb := bBody.AddValue(lir.OpGEP, e.ptrT, elem.Size(), "", pb, idxPhi.ID).ID
+		bBody.Set(lir.BlockIf, []lir.ValueID{e.emitValueEq(bBody, elem, ea, eb)}, []lir.BlockID{bNext.BlockID(), bFalse.BlockID()})
 
-		nextIdx := fn.AddValue(bNext, lir.OpIAdd, e.wordT, 0, "", idxPhi, one)
-		fn.SetBlock(bNext, lir.BlockPlain, nil, []lir.BlockID{bLoop})
-		fn.SetValueArgs(idxPhi, zero, nextIdx)
+		nextIdx := bNext.AddValue(lir.OpIAdd, e.wordT, 0, "", idxPhi.ID, one).ID
+		bNext.Set(lir.BlockPlain, nil, []lir.BlockID{bLoop.BlockID()})
+		idxPhi.SetArgs(zero, nextIdx)
 
-		fn.SetBlock(bTrue, lir.BlockRet, []lir.ValueID{fn.AddValue(bTrue, lir.OpConstInt, e.i1T, 1, "")}, nil)
-		fn.SetBlock(bFalse, lir.BlockRet, []lir.ValueID{fn.AddValue(bFalse, lir.OpConstInt, e.i1T, 0, "")}, nil)
+		bTrue.Set(lir.BlockRet, []lir.ValueID{bTrue.AddValue(lir.OpConstInt, e.i1T, 1, "").ID}, nil)
+		bFalse.Set(lir.BlockRet, []lir.ValueID{bFalse.AddValue(lir.OpConstInt, e.i1T, 0, "").ID}, nil)
 
 	default:
-		fn.SetBlock(b0, lir.BlockRet, []lir.ValueID{e.emitValueEq(fn, b0, t, pa, pb)}, nil)
+		b0.Set(lir.BlockRet, []lir.ValueID{e.emitValueEq(b0, t, pa, pb)}, nil)
 	}
 	return sym
 }
 
 func (e *emitter) ensureChildHelpers(t goir.Type, eq bool) {
 	visit := func(ct goir.Type) {
-		if (ct.Kind() == goir.TypeStruct || ct.Kind() == goir.TypeArray) && !isRegularMemory(ct) {
+		if (ct.Kind() == goir.TypeStruct || ct.Kind() == goir.TypeArray || ct.Kind() == goir.TypeVector) && !isRegularMemory(ct) {
 			if eq {
 				e.synthesizeEq(ct)
 			} else {
@@ -764,59 +988,59 @@ func (e *emitter) ensureChildHelpers(t goir.Type, eq bool) {
 				visit(t.FieldType(i))
 			}
 		}
-	case goir.TypeArray:
+	case goir.TypeArray, goir.TypeVector:
 		visit(t.Elem())
 	}
 }
 
-func (e *emitter) emitValueEq(fn *lir.Func, blk lir.BlockID, t goir.Type, pa, pb lir.ValueID) lir.ValueID {
+func (e *emitter) emitValueEq(blk *lir.Block, t goir.Type, pa, pb lir.ValueID) lir.ValueID {
 	switch t.Kind() {
 	case goir.TypeFloat32, goir.TypeFloat64:
 		ft, align := e.f32T, int64(4)
 		if t.Kind() == goir.TypeFloat64 {
 			ft, align = e.f64T, e.wordSize
 		}
-		va := fn.AddValue(blk, lir.OpLoad, ft, align, "", pa)
-		vb := fn.AddValue(blk, lir.OpLoad, ft, align, "", pb)
-		return fn.AddValue(blk, lir.OpFCmp, e.i1T, lir.FCmpOEQ, "", va, vb)
+		va := blk.AddValue(lir.OpLoad, ft, align, "", pa).ID
+		vb := blk.AddValue(lir.OpLoad, ft, align, "", pb).ID
+		return blk.AddValue(lir.OpFCmp, e.i1T, lir.FCmpOEQ, "", va, vb).ID
 	case goir.TypeComplex64, goir.TypeComplex128:
 		ft, align, step := e.f32T, int64(4), int64(4)
 		if t.Kind() == goir.TypeComplex128 {
 			ft, align, step = e.f64T, e.wordSize, 8
 		}
-		eqR := fn.AddValue(blk, lir.OpFCmp, e.i1T, lir.FCmpOEQ, "",
-			fn.AddValue(blk, lir.OpLoad, ft, align, "", pa),
-			fn.AddValue(blk, lir.OpLoad, ft, align, "", pb))
-		eqI := fn.AddValue(blk, lir.OpFCmp, e.i1T, lir.FCmpOEQ, "",
-			fn.AddValue(blk, lir.OpLoad, ft, align, "", fn.AddValue(blk, lir.OpFieldPtr, e.ptrT, step, "", pa)),
-			fn.AddValue(blk, lir.OpLoad, ft, align, "", fn.AddValue(blk, lir.OpFieldPtr, e.ptrT, step, "", pb)))
-		return fn.AddValue(blk, lir.OpAnd, e.i1T, 0, "", eqR, eqI)
+		eqR := blk.AddValue(lir.OpFCmp, e.i1T, lir.FCmpOEQ, "",
+			blk.AddValue(lir.OpLoad, ft, align, "", pa).ID,
+			blk.AddValue(lir.OpLoad, ft, align, "", pb).ID).ID
+		eqI := blk.AddValue(lir.OpFCmp, e.i1T, lir.FCmpOEQ, "",
+			blk.AddValue(lir.OpLoad, ft, align, "", blk.AddValue(lir.OpFieldPtr, e.ptrT, step, "", pa).ID).ID,
+			blk.AddValue(lir.OpLoad, ft, align, "", blk.AddValue(lir.OpFieldPtr, e.ptrT, step, "", pb).ID).ID).ID
+		return blk.AddValue(lir.OpAnd, e.i1T, 0, "", eqR, eqI).ID
 	case goir.TypeString:
-		return addNoUnwindCall(fn, blk, e.i1T, "runtime.strequal", pa, pb)
+		return addNoUnwindCall(blk, e.i1T, "runtime.strequal", pa, pb)
 	case goir.TypeInterface:
-		helper := "runtime.ifaceeq"
+		helper := "runtime.interequal"
 		if t.IsEmptyInterface() {
-			helper = "runtime.efaceeq"
+			helper = "runtime.nilinterequal"
 		}
-		return addNoUnwindCall(fn, blk, e.i1T, helper, pa, pb)
-	case goir.TypeStruct, goir.TypeArray:
+		return addNoUnwindCall(blk, e.i1T, helper, pa, pb)
+	case goir.TypeStruct, goir.TypeArray, goir.TypeVector:
 		if isRegularMemory(t) {
-			sz := fn.AddValue(blk, lir.OpConstInt, e.wordT, t.Size(), "")
-			return addNoUnwindCall(fn, blk, e.i1T, "runtime.memequal", pa, pb, sz)
+			sz := blk.AddValue(lir.OpConstInt, e.wordT, t.Size(), "").ID
+			return addNoUnwindCall(blk, e.i1T, "runtime.memequal", pa, pb, sz)
 		}
-		return addNoUnwindCall(fn, blk, e.i1T, EqSymbol(e.pkg.PkgPath(), t), pa, pb)
+		return addNoUnwindCall(blk, e.i1T, e.eqSym(t), pa, pb)
 	default:
 		pt := e.scalarPhysType(t)
 		align := max(t.Align(), 1)
-		return fn.AddValue(blk, lir.OpICmp, e.i1T, lir.ICmpEQ, "",
-			fn.AddValue(blk, lir.OpLoad, pt, align, "", pa),
-			fn.AddValue(blk, lir.OpLoad, pt, align, "", pb))
+		return blk.AddValue(lir.OpICmp, e.i1T, lir.ICmpEQ, "",
+			blk.AddValue(lir.OpLoad, pt, align, "", pa).ID,
+			blk.AddValue(lir.OpLoad, pt, align, "", pb).ID).ID
 	}
 }
 
 // synthesizeHash emits a deterministic by-address hash helper `func(p ptr, seed word) word`.
 func (e *emitter) synthesizeHash(t goir.Type) string {
-	sym := HashSymbol(e.pkg.PkgPath(), t)
+	sym := e.hashSym(t)
 	if e.seenFuncs[sym] {
 		return sym
 	}
@@ -829,23 +1053,23 @@ func (e *emitter) synthesizeHash(t goir.Type) string {
 	fn := e.cgu.AddFunc(lir.FuncSpec{
 		Sym: sym,
 		Sig: lir.FuncSig{
-			CallConv: lir.CCGo,
+			CallConv: e.callConv,
 			Params:   []lir.ParamSpec{{TypeID: e.ptrT, Attr: lir.ParamNoCapture | lir.ParamReadOnly}, {TypeID: e.wordT}},
 			Results:  []lir.TypeID{e.wordT},
 		},
 		Linkage: lir.LinkOnceODR, Vis: lir.VisHidden, Attr: lir.AttrNoUnwind,
 	})
-	b0 := fn.AddBlock()
-	p := fn.AddValue(b0, lir.OpParam, e.ptrT, 0, "p")
-	seed := fn.AddValue(b0, lir.OpParam, e.wordT, 1, "seed")
+	b0 := fn.NewBlock()
+	p := b0.AddValue(lir.OpParam, e.ptrT, 0, "p").ID
+	seed := b0.AddValue(lir.OpParam, e.wordT, 1, "seed").ID
 
 	if t.Size() == 0 {
-		fn.SetBlock(b0, lir.BlockRet, []lir.ValueID{seed}, nil)
+		b0.Set(lir.BlockRet, []lir.ValueID{seed}, nil)
 		return sym
 	}
 	if isRegularMemory(t) {
-		sz := fn.AddValue(b0, lir.OpConstInt, e.wordT, t.Size(), "")
-		fn.SetBlock(b0, lir.BlockRet, []lir.ValueID{addNoUnwindCall(fn, b0, e.wordT, "runtime.memhash", p, seed, sz)}, nil)
+		sz := b0.AddValue(lir.OpConstInt, e.wordT, t.Size(), "").ID
+		b0.Set(lir.BlockRet, []lir.ValueID{addNoUnwindCall(b0, e.wordT, "runtime.memhash", p, seed, sz)}, nil)
 		return sym
 	}
 
@@ -857,34 +1081,34 @@ func (e *emitter) synthesizeHash(t goir.Type) string {
 			if f.Name == "_" || ft.Size() == 0 {
 				continue
 			}
-			h = e.emitValueHash(fn, b0, ft, fn.AddValue(b0, lir.OpFieldPtr, e.ptrT, f.Offset, "", p), h)
+			h = e.emitValueHash(b0, ft, b0.AddValue(lir.OpFieldPtr, e.ptrT, f.Offset, "", p).ID, h)
 		}
-		fn.SetBlock(b0, lir.BlockRet, []lir.ValueID{h}, nil)
+		b0.Set(lir.BlockRet, []lir.ValueID{h}, nil)
 
-	case goir.TypeArray:
+	case goir.TypeArray, goir.TypeVector:
 		elem := t.Elem()
-		bLoop, bBody, bDone := fn.AddBlock(), fn.AddBlock(), fn.AddBlock()
-		zero := fn.AddValue(b0, lir.OpConstInt, e.wordT, 0, "")
-		limit := fn.AddValue(b0, lir.OpConstInt, e.wordT, t.ArrayLen(), "")
-		one := fn.AddValue(b0, lir.OpConstInt, e.wordT, 1, "")
-		fn.SetBlock(b0, lir.BlockPlain, nil, []lir.BlockID{bLoop})
+		bLoop, bBody, bDone := fn.NewBlock(), fn.NewBlock(), fn.NewBlock()
+		zero := b0.AddValue(lir.OpConstInt, e.wordT, 0, "").ID
+		limit := b0.AddValue(lir.OpConstInt, e.wordT, t.ArrayLen(), "").ID
+		one := b0.AddValue(lir.OpConstInt, e.wordT, 1, "").ID
+		b0.Set(lir.BlockPlain, nil, []lir.BlockID{bLoop.BlockID()})
 
-		idxPhi := fn.AddValue(bLoop, lir.OpPhi, e.wordT, 0, "")
-		hPhi := fn.AddValue(bLoop, lir.OpPhi, e.wordT, 0, "")
-		cond := fn.AddValue(bLoop, lir.OpICmp, e.i1T, lir.ICmpSLT, "", idxPhi, limit)
-		fn.SetBlock(bLoop, lir.BlockIf, []lir.ValueID{cond}, []lir.BlockID{bBody, bDone})
+		idxPhi := bLoop.AddValue(lir.OpPhi, e.wordT, 0, "")
+		hPhi := bLoop.AddValue(lir.OpPhi, e.wordT, 0, "")
+		cond := bLoop.AddValue(lir.OpICmp, e.i1T, lir.ICmpSLT, "", idxPhi.ID, limit).ID
+		bLoop.Set(lir.BlockIf, []lir.ValueID{cond}, []lir.BlockID{bBody.BlockID(), bDone.BlockID()})
 
-		ep := fn.AddValue(bBody, lir.OpGEP, e.ptrT, elem.Size(), "", p, idxPhi)
-		nextH := e.emitValueHash(fn, bBody, elem, ep, hPhi)
-		nextIdx := fn.AddValue(bBody, lir.OpIAdd, e.wordT, 0, "", idxPhi, one)
-		fn.SetBlock(bBody, lir.BlockPlain, nil, []lir.BlockID{bLoop})
-		fn.SetValueArgs(idxPhi, zero, nextIdx)
-		fn.SetValueArgs(hPhi, seed, nextH)
+		ep := bBody.AddValue(lir.OpGEP, e.ptrT, elem.Size(), "", p, idxPhi.ID).ID
+		nextH := e.emitValueHash(bBody, elem, ep, hPhi.ID)
+		nextIdx := bBody.AddValue(lir.OpIAdd, e.wordT, 0, "", idxPhi.ID, one).ID
+		bBody.Set(lir.BlockPlain, nil, []lir.BlockID{bLoop.BlockID()})
+		idxPhi.SetArgs(zero, nextIdx)
+		hPhi.SetArgs(seed, nextH)
 
-		fn.SetBlock(bDone, lir.BlockRet, []lir.ValueID{hPhi}, nil)
+		bDone.Set(lir.BlockRet, []lir.ValueID{hPhi.ID}, nil)
 
 	default:
-		fn.SetBlock(b0, lir.BlockRet, []lir.ValueID{e.emitValueHash(fn, b0, t, p, seed)}, nil)
+		b0.Set(lir.BlockRet, []lir.ValueID{e.emitValueHash(b0, t, p, seed)}, nil)
 	}
 	return sym
 }
@@ -897,22 +1121,22 @@ var hashHelperByKind = map[goir.TypeKind]string{
 	goir.TypeString:     "runtime.strhash",
 }
 
-func (e *emitter) emitValueHash(fn *lir.Func, blk lir.BlockID, t goir.Type, p, h lir.ValueID) lir.ValueID {
+func (e *emitter) emitValueHash(blk *lir.Block, t goir.Type, p, h lir.ValueID) lir.ValueID {
 	if helper, ok := hashHelperByKind[t.Kind()]; ok {
-		return addNoUnwindCall(fn, blk, e.wordT, helper, p, h)
+		return addNoUnwindCall(blk, e.wordT, helper, p, h)
 	}
 	if t.Kind() == goir.TypeInterface {
-		helper := "runtime.ifacehash"
+		helper := "runtime.interhash"
 		if t.IsEmptyInterface() {
-			helper = "runtime.efacehash"
+			helper = "runtime.nilinterhash"
 		}
-		return addNoUnwindCall(fn, blk, e.wordT, helper, p, h)
+		return addNoUnwindCall(blk, e.wordT, helper, p, h)
 	}
-	if (t.Kind() == goir.TypeStruct || t.Kind() == goir.TypeArray) && !isRegularMemory(t) {
-		return addNoUnwindCall(fn, blk, e.wordT, HashSymbol(e.pkg.PkgPath(), t), p, h)
+	if (t.Kind() == goir.TypeStruct || t.Kind() == goir.TypeArray || t.Kind() == goir.TypeVector) && !isRegularMemory(t) {
+		return addNoUnwindCall(blk, e.wordT, e.hashSym(t), p, h)
 	}
-	sz := fn.AddValue(blk, lir.OpConstInt, e.wordT, t.Size(), "")
-	return addNoUnwindCall(fn, blk, e.wordT, "runtime.memhash", p, h, sz)
+	sz := blk.AddValue(lir.OpConstInt, e.wordT, t.Size(), "").ID
+	return addNoUnwindCall(blk, e.wordT, "runtime.memhash", p, h, sz)
 }
 
 func (e *emitter) scalarPhysType(t goir.Type) lir.TypeID {
@@ -938,6 +1162,38 @@ func (e *emitter) scalarPhysType(t goir.Type) lir.TypeID {
 	}
 }
 
+type indexedConcrete struct {
+	typ     goir.Type
+	key     string
+	typeSym string
+	hash    uint32
+	methods map[string]concreteMethod // keyed by methodKey(name, pkgPath)
+}
+
+func (e *emitter) matchInterfaceMethods(iface goir.Type, ic *indexedConcrete) []string {
+	n := iface.NumMethods()
+	if len(ic.methods) < n {
+		return nil
+	}
+	matched := make([]string, 0, n)
+	for mi := range n {
+		m := iface.Method(mi)
+		mPkg := m.PkgPath
+		if mPkg == "" {
+			mPkg = e.pkg.PkgPath()
+		}
+		cm, ok := ic.methods[methodKey(m.Name, mPkg)]
+		if !ok || cm.sig == 0 || uint64(cm.sig) >= uint64(e.pkg.NumTypes()) {
+			return nil
+		}
+		if !methodSigMatches(e.pkg.Type(cm.sig), iface.MethodSig(mi)) {
+			return nil
+		}
+		matched = append(matched, cm.sym)
+	}
+	return matched
+}
+
 func (e *emitter) emitItables() {
 	e.ensureTypes()
 	ws := e.wordSize
@@ -955,67 +1211,109 @@ func (e *emitter) emitItables() {
 		}
 	}
 
+	// Pre-index all emitted non-empty interfaces and method-bearing concrete types
+	// once outside the O(I x C) matching loop.
+	var ifaces []goir.Type
+	var concretes []*indexedConcrete
+	concreteByRecv := make(map[string]*indexedConcrete)
+	ifacesBySlot := make(map[string][]goir.Type)
+
+	addSlotIface := func(slot string, iface goir.Type) {
+		if slot == "" {
+			return
+		}
+		for _, existing := range ifacesBySlot[slot] {
+			if existing.ID() == iface.ID() {
+				return
+			}
+		}
+		ifacesBySlot[slot] = append(ifacesBySlot[slot], iface)
+	}
+
+	for _, t := range e.emittedTypes {
+		if t.Kind() == goir.TypeInterface && t.NumMethods() > 0 {
+			ifaces = append(ifaces, t)
+			if name := t.Name(); name != "" {
+				addSlotIface(name, t)
+			}
+			addSlotIface(e.typeDesc(t), t)
+			for mi := range t.NumMethods() {
+				m := t.Method(mi)
+				if name := t.Name(); name != "" {
+					addSlotIface(name+"."+m.Name, t)
+					addSlotIface(fmt.Sprintf("%s.%s#%d", name, m.Name, mi), t)
+				}
+				addSlotIface(fmt.Sprintf("%s#%d", m.Name, mi), t)
+			}
+			continue
+		}
+		recvKey := typeMethodSetKey(t)
+		if recvKey == "" {
+			continue
+		}
+		cMethods := e.methodsByTy[recvKey]
+		if len(cMethods) == 0 {
+			continue
+		}
+		byKey := make(map[string]concreteMethod, len(cMethods))
+		for _, cm := range cMethods {
+			byKey[methodKey(cm.name, cm.pkgPath)] = cm
+		}
+		ic := &indexedConcrete{
+			typ:     t,
+			key:     e.typeKey(t),
+			typeSym: e.typeSym(t),
+			hash:    typeHash32(e.typeDesc(t)),
+			methods: byKey,
+		}
+		concretes = append(concretes, ic)
+		concreteByRecv[recvKey] = ic
+	}
+
 	// 1. Boxed implementations recorded by Stage 2 in pkg.Summary().BoxedImpls.
-	if sum := e.pkg.Summary(); sum != nil && len(sum.BoxedImpls) > 0 {
-		impls := slices.Clone(sum.BoxedImpls)
+	// Resolve BOTH interface and concrete descriptors against emitted pkg types
+	// so every RelocAbsPtr target is guaranteed to exist.
+	if e.summary != nil && len(e.summary.BoxedImpls) > 0 {
+		impls := slices.Clone(e.summary.BoxedImpls)
 		slices.SortFunc(impls, func(a, b goir.IfaceImpl) int {
 			return cmp.Or(cmp.Compare(a.SlotKey, b.SlotKey), cmp.Compare(a.ConcreteMethod, b.ConcreteMethod))
 		})
 		for _, impl := range slices.Compact(impls) {
 			recv, _, ok := parseMethodSym(impl.ConcreteMethod)
 			if !ok {
-				recv = impl.ConcreteMethod
+				continue
 			}
-			addReq(itabReq{
-				sym:         "rtti.itab." + symSanitizer.Replace(impl.SlotKey) + "." + symSanitizer.Replace(recv),
-				ifaceSym:    "rtti.iface." + symSanitizer.Replace(impl.SlotKey),
-				concreteSym: "rtti.type." + symSanitizer.Replace(recv),
-				hash:        typeHash32(recv),
-				methods:     []string{impl.ConcreteMethod},
-			})
+			ic, ok := concreteByRecv[recv]
+			if !ok {
+				continue
+			}
+			for _, iface := range ifacesBySlot[impl.SlotKey] {
+				matched := e.matchInterfaceMethods(iface, ic)
+				if matched == nil || !slices.Contains(matched, impl.ConcreteMethod) {
+					continue
+				}
+				addReq(itabReq{
+					sym:         "rtti.itab." + e.typeKey(iface) + "." + ic.key,
+					ifaceSym:    e.typeSym(iface),
+					concreteSym: ic.typeSym,
+					hash:        ic.hash,
+					methods:     matched,
+				})
+			}
 		}
 	}
 
-	// 2. Full-table mode: matching (non-empty interface, named concrete type) pairs in pkg.
+	// 2. Full-table mode: matching (non-empty interface, concrete type) pairs in pkg.
 	if !e.opts.PruneMethodTables {
-		var ifaces, concretes []goir.Type
-		for id := goir.TypeID(0); int(id) < e.pkg.NumTypes(); id++ {
-			t := e.pkg.Type(id)
-			if !isDataType(t) {
-				continue
-			}
-			if t.Kind() == goir.TypeInterface && t.NumMethods() > 0 {
-				ifaces = append(ifaces, t)
-			} else if t.Name() != "" && t.Kind() != goir.TypeInterface {
-				concretes = append(concretes, t)
-			}
-		}
 		for _, iface := range ifaces {
-			ifaceKey, ifaceSym := canonicalTypeKey(iface), TypeSymbol(e.pkg.PkgPath(), iface)
-			for _, ct := range concretes {
-				cMethods := e.methodsByTy[ct.Name()]
-				if len(cMethods) < iface.NumMethods() {
-					continue
-				}
-				byName := make(map[string]string, len(cMethods))
-				for _, cm := range cMethods {
-					byName[cm.name] = cm.sym
-				}
-				matched := make([]string, 0, iface.NumMethods())
-				for mi := range iface.NumMethods() {
-					msym, ok := byName[iface.Method(mi).Name]
-					if !ok {
-						matched = nil
-						break
-					}
-					matched = append(matched, msym)
-				}
-				if len(matched) == iface.NumMethods() {
+			ifaceKey, ifaceSym := e.typeKey(iface), e.typeSym(iface)
+			for _, ic := range concretes {
+				if matched := e.matchInterfaceMethods(iface, ic); matched != nil {
 					addReq(itabReq{
-						sym:         "rtti.itab." + ifaceKey + "." + symSanitizer.Replace(ct.Name()),
+						sym:         "rtti.itab." + ifaceKey + "." + ic.key,
 						ifaceSym:    ifaceSym,
-						concreteSym: TypeSymbol(e.pkg.PkgPath(), ct),
-						hash:        typeHash32(ct.Name()),
+						concreteSym: ic.typeSym,
+						hash:        ic.hash,
 						methods:     matched,
 					})
 				}
@@ -1023,12 +1321,14 @@ func (e *emitter) emitItables() {
 		}
 	}
 
-	// Emit Go abi.ITab layout: { Inter (goPtr), Type (goPtr), Hash (i32), Pad (i32), Fun ([N]goPtr) }.
+	// Emit Go abi.ITab layout: { Inter (goPtr), Type (goPtr), Hash (i32), Fun ([N]goPtr) }.
+	// Fun starts at alignUp(2*ws+4, ws): offset 24 on 64-bit (ws=8), offset 12 on ILP32 (ws=4).
+	funOff := alignUp(2*ws+4, ws)
 	for _, r := range reqs {
 		nFun := int64(len(r.methods))
-		itabSize := 2*ws + 8 + nFun*ws
+		itabSize := funOff + nFun*ws
 		itabT := e.cgu.AddStructType(itabSize, ws, false,
-			e.goPtrMemT, e.goPtrMemT, e.i32T, e.i32T, e.cgu.AddArrayType(e.goPtrMemT, nFun))
+			e.goPtrMemT, e.goPtrMemT, e.i32T, e.cgu.AddArrayType(e.goPtrMemT, nFun))
 		data := make([]byte, itabSize)
 		binary.LittleEndian.PutUint32(data[2*ws:2*ws+4], r.hash)
 		relocs := make([]lir.Reloc, 0, 2+len(r.methods))
@@ -1037,7 +1337,7 @@ func (e *emitter) emitItables() {
 			lir.Reloc{Offset: ws, Sym: r.concreteSym, Kind: lir.RelocAbsPtr},
 		)
 		for i, mSym := range r.methods {
-			relocs = append(relocs, lir.Reloc{Offset: 2*ws + 8 + int64(i)*ws, Sym: mSym, Kind: lir.RelocAbsPtr})
+			relocs = append(relocs, lir.Reloc{Offset: funOff + int64(i)*ws, Sym: mSym, Kind: lir.RelocAbsPtr})
 		}
 		e.addGlobalIfNew(lir.Global{
 			Sym: r.sym, TypeID: itabT, Linkage: lir.LinkOnceODR,

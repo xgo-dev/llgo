@@ -33,6 +33,9 @@ func Lower(pkg *goir.Package, cgu *lir.CGU, opts Options) error {
 	if cgu.AddrSize != 4 && cgu.AddrSize != 8 {
 		return fmt.Errorf("staticdata: unsupported CGU AddrSize %d", cgu.AddrSize)
 	}
+	if pkg.AddrSize() != cgu.AddrSize {
+		return fmt.Errorf("staticdata: pkg.AddrSize %d disagrees with CGU.AddrSize %d", pkg.AddrSize(), cgu.AddrSize)
+	}
 
 	b := newBuilder(pkg, cgu)
 	for i := range pkg.NumGlobals() {
@@ -134,7 +137,7 @@ func alignUp(v, align int64) int64 {
 }
 
 func (b *builder) lowerType(tid goir.TypeID) (lir.TypeID, error) {
-	if int(tid) >= b.pkg.NumTypes() {
+	if uint64(tid) >= uint64(b.pkg.NumTypes()) {
 		return 0, fmt.Errorf("staticdata: invalid goir.TypeID %d", tid)
 	}
 	if phys, ok := b.typeCache[tid]; ok {
@@ -253,7 +256,7 @@ func (b *builder) lowerGlobal(g goir.Global, overrides map[string]string) error 
 	if g.Sym == "" {
 		return fmt.Errorf("staticdata: global has empty symbol")
 	}
-	if int(g.TypeID) >= b.pkg.NumTypes() {
+	if uint64(g.TypeID) >= uint64(b.pkg.NumTypes()) {
 		return fmt.Errorf("staticdata: global %q has invalid TypeID %d", g.Sym, g.TypeID)
 	}
 	if g.Align < 0 || (g.Align > 0 && g.Align&(g.Align-1) != 0) {
@@ -400,16 +403,16 @@ func (b *builder) lowerInitTask(skipInit bool, prunedStmts []uint32) error {
 
 	b.ensureBasics()
 	n := int64(len(retained))
-	taskSize := 8 + n*b.addrSize
-	taskT := b.cgu.AddStructType(taskSize, b.addrSize, false, b.i32T, b.i32T, b.cgu.AddArrayType(b.ptrT, n))
+	taskSize := 8 + n*b.wordSize
+	taskT := b.cgu.AddStructType(taskSize, b.wordSize, false, b.i32T, b.i32T, b.cgu.AddArrayType(b.goPtrMemT, n))
 	data := make([]byte, taskSize)
 	binary.LittleEndian.PutUint32(data[4:8], uint32(len(retained)))
 	relocs := make([]lir.Reloc, len(retained))
 	for i, sym := range retained {
-		relocs[i] = lir.Reloc{Offset: 8 + int64(i)*b.addrSize, Sym: sym, Kind: lir.RelocAbsPtr}
+		relocs[i] = lir.Reloc{Offset: 8 + int64(i)*b.wordSize, Sym: sym, Kind: lir.RelocAbsPtr}
 	}
 	return b.addGlobal(lir.Global{
 		Sym: b.pkg.PkgPath() + "..inittask", TypeID: taskT,
-		Linkage: lir.LinkExternal, Align: int32(b.addrSize), Data: data, Relocs: relocs,
+		Linkage: lir.LinkExternal, Align: int32(b.wordSize), Data: data, Relocs: relocs,
 	})
 }
