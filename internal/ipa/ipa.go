@@ -84,6 +84,8 @@ type factoryCallEdge struct {
 
 // ProgramFacts is the FROZEN, READ-ONLY output of Stage 3 whole-program IPA.
 type ProgramFacts struct {
+	packages        map[string]PkgFacts
+	caps            ProgramCaps
 	funcs           map[string]FuncFacts
 	ifaceSlots      map[string]IfaceSlotFacts
 	factoryMethods  map[FactoryKey]string
@@ -112,6 +114,7 @@ func (p *ProgramFacts) InlineCandidate(sym string) (goir.FuncSummary, bool) {
 	if !ok || !fs.InlineCandidate {
 		return goir.FuncSummary{}, false
 	}
+	fs.DataRefs = slices.Clone(fs.DataRefs)
 	fs.DirectCalls = slices.Clone(fs.DirectCalls)
 	fs.IfaceCallSlots = slices.Clone(fs.IfaceCallSlots)
 	return fs, true
@@ -185,6 +188,27 @@ func (p *ProgramFacts) ComputeSliceHash(pkg *goir.RawSummary, buildConfigSalt [3
 
 	writeStr(pkg.PkgPath)
 	writeBool(p.hasCCallback)
+	facts, present := p.packages[pkg.PkgPath]
+	writeBool(present)
+	writeBool(facts.Reachable)
+	writeBool(facts.ReachableInit)
+	writeBool(facts.InitPure)
+	writeBool(facts.KeepAllSafeStd)
+	var n [4]byte
+	binary.LittleEndian.PutUint32(n[:], uint32(len(facts.PrunedInitStmts)))
+	h.Write(n[:])
+	for _, stmt := range facts.PrunedInitStmts {
+		binary.LittleEndian.PutUint32(n[:], stmt)
+		h.Write(n[:])
+	}
+	binary.LittleEndian.PutUint32(n[:], uint32(len(facts.InitCalls)))
+	h.Write(n[:])
+	for _, sym := range facts.InitCalls {
+		writeStr(sym)
+	}
+	writeBool(p.caps.UsesReflect)
+	writeBool(p.caps.UsesDynamicIfaceAssert)
+	h.Write([]byte{byte(p.caps.RuntimeInitFlags)})
 
 	ownSyms := make([]string, 0, len(pkg.Funcs))
 	calleeSet := make(map[string]struct{})
@@ -372,6 +396,7 @@ func (p *ProgramFacts) ComputeSliceHash(pkg *goir.RawSummary, buildConfigSalt [3
 // to full RTA/escape fixed-point implementation in Analyze.
 func NewFactsFromSummaries(summaries []*goir.RawSummary, buildConfigSalt [32]byte) *ProgramFacts {
 	pf := &ProgramFacts{
+		packages:        make(map[string]PkgFacts, len(summaries)),
 		funcs:           make(map[string]FuncFacts),
 		ifaceSlots:      make(map[string]IfaceSlotFacts),
 		inlineSummaries: make(map[string]goir.FuncSummary),
@@ -381,11 +406,25 @@ func NewFactsFromSummaries(summaries []*goir.RawSummary, buildConfigSalt [32]byt
 		if s == nil {
 			continue
 		}
+		// Until the reachability pass proves pruning safe, retain every package
+		// and initializer. Missing local metadata enables every runtime service.
+		pkg := PkgFacts{Reachable: true, ReachableInit: true}
+		if r := s.Reach; r != nil {
+			pkg.InitPure = r.InitPure
+			pf.caps.include(r.ReachUses)
+			for _, stmt := range r.InitStmts {
+				pf.caps.include(stmt.ReachUses)
+			}
+		} else {
+			pf.caps = ProgramCaps{UsesReflect: true, UsesDynamicIfaceAssert: true, RuntimeInitFlags: goir.AllRuntimeInit}
+		}
+		pf.packages[s.PkgPath] = pkg
 		if s.HasCCallback {
 			pf.hasCCallback = true
 		}
 		for i := range s.Funcs {
 			fs := s.Funcs[i]
+			pf.caps.include(fs.ReachUses)
 			pf.funcs[fs.Sym] = FuncFacts{
 				reachable:         true,
 				maySuspend:        fs.LocalSuspend || fs.HasIndirectCall,
@@ -394,11 +433,20 @@ func NewFactsFromSummaries(summaries []*goir.RawSummary, buildConfigSalt [32]byt
 			}
 			if fs.InlineCandidate {
 				cp := fs
+				cp.DataRefs = slices.Clone(fs.DataRefs)
 				cp.DirectCalls = slices.Clone(fs.DirectCalls)
 				cp.IfaceCallSlots = slices.Clone(fs.IfaceCallSlots)
 				pf.inlineSummaries[fs.Sym] = cp
 			}
 		}
+	}
+	// Retained initializers can allocate. Concurrency and reflection also
+	// require panic setup (and the allocator) even without an explicit panic.
+	if len(pf.packages) != 0 || pf.caps.RuntimeInitFlags&goir.UsesPanic != 0 {
+		pf.caps.RuntimeInitFlags |= goir.UsesAlloc
+	}
+	if pf.caps.UsesReflect || pf.caps.RuntimeInitFlags&goir.UsesConcurrency != 0 {
+		pf.caps.RuntimeInitFlags |= goir.UsesPanic | goir.UsesAlloc
 	}
 	for _, s := range summaries {
 		if s == nil {
@@ -416,6 +464,6 @@ func NewFactsFromSummaries(summaries []*goir.RawSummary, buildConfigSalt [32]byt
 // per-package SliceHash assumption digests.
 // Functions with HasIndirectCall == true (unknown function-value targets) conservatively
 // propagate MaySafepoint = true and MaySuspend = true.
-func Analyze(summaries []*goir.RawSummary, buildConfigSalt [32]byte) *ProgramFacts {
+func Analyze(summaries []*goir.RawSummary, opts PlanOptions) *ProgramFacts {
 	panic("not implemented")
 }

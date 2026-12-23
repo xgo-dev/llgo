@@ -49,14 +49,15 @@ type GraphNode struct {
 	PkgPath         string
 	Name            string
 	Dir             string
-	GoVersion       string   // Module's `go 1.2x` version
-	GoFiles         []string // Build-tag-filtered .go source paths
-	AsmFiles        []string // Plan 9 .s files
-	NativeFiles     []string // Sibling .c / .cc / .cpp / .cxx / .S / .m / .mm / .asm files
-	HeaderFiles     []string // Sibling .h / .hh / .hpp / .hxx headers (for cache digest)
-	AsmGlobalDefs   []string // Plan 9 GLOBL symbols discovered in AsmFiles
-	DarwinFramework []string // Auto-extracted from //go:cgo_import_dynamic
-	Imports         []string // Direct dependency GraphNode IDs
+	GoVersion       string            // Module's `go 1.2x` version
+	GoFiles         []string          // Build-tag-filtered .go source paths
+	SourceOverlay   map[string][]byte // Stage 1.5 replacements keyed by GoFiles path; used for both hashing and reading
+	AsmFiles        []string          // Plan 9 .s files
+	NativeFiles     []string          // Sibling .c / .cc / .cpp / .cxx / .S / .m / .mm / .asm files
+	HeaderFiles     []string          // Sibling .h / .hh / .hpp / .hxx headers (for cache digest)
+	AsmGlobalDefs   []string          // Plan 9 GLOBL symbols discovered in AsmFiles
+	DarwinFramework []string          // Auto-extracted from //go:cgo_import_dynamic
+	Imports         []string          // Direct dependency GraphNode IDs
 	scope           directive.PackageScope
 	hasImportC      bool
 	isTestPkg       bool

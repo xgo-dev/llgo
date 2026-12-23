@@ -65,7 +65,8 @@ flowchart TD
         PARSER --> TYPES
     end
 
-    LOAD_GRAPH --> PARSER
+    LOAD_GRAPH --> EARLY["1.5 Entry-only specialize using L1 exports; prune dependency graph"]
+    EARLY --> PARSER
 
     subgraph S2["Stage 2: Canonical GoIR (Package-Parallel -> Frozen Canonical goir + L2 RawSummary; Drops AST/types.Info)"]
         GOIR_BUILD["internal/goir (Go-Semantic SSA + Monomorph + Base Mem2Reg/DCE + Runtime Policy)"]
@@ -82,7 +83,7 @@ flowchart TD
     GOIR_BUILD --> IPA
 
     subgraph S4["Stage 4: Single-Pass Forward Opt (Package-Parallel, Strict One-Way Order)"]
-        OPT_INL["4.1 Specialize + RTA/Factory Devirt + Single Inline (Intra & Cross-Pkg) + Cleanup"]
+        OPT_INL["4.1 RTA/Factory Devirt + Single Inline (Intra & Cross-Pkg) + Cleanup"]
         OPT_ESC["4.2 Single Escape Analysis (64/128KiB Stack Cap / dstack / Stack Map / NoCapture)"]
         OPT_BCE["4.3 Single Prove (BCE + NilElim) + Intrinsics + CombineBytes + ClosureOpt + CWrapCoalesce + Single StripMining + FMV"]
         OPT_INL --> OPT_ESC --> OPT_BCE
@@ -165,6 +166,7 @@ xgo-dev/llgo (dev)
 ├── targets/                      # Built-in native, Wasm, and MCU target JSON / linker-script / boot files
 └── internal/
     ├── bitvec/                   # Shared compact bitvectors (mirroring cmd/compile/internal/bitvec)
+    ├── specialize/               # Reserved Stage 1.5 entry specialization, before scheduling package bodies
     ├── parser/                   # Stage 1: stdlib go/parser + directive + #cgo llgo + //go:embed + asm GLOBL
     ├── cgo/                      # Stage 1: Direct C-ABI rewrite + closure elision + Go 1.28 cgo -binding
     ├── ssa/                      # Shared read-only CFG/DomTree/Loop/Liveness/SparseSet/Cache library (ssa, dom, check, loop, live)
@@ -198,7 +200,7 @@ xgo-dev/llgo (dev)
 
 To keep the codebase lean and strictly aligned with [xgo-dev/llgo#3337](https://github.com/xgo-dev/llgo/issues/3337), the following legacy items are **explicitly retired** (emitting clear migration diagnostics pointing to their `#3337` replacements):
 - **Deprecated legacy directives**: `//llgo:export` (use `//export` / `//go:wasmexport`), `//llgo:skip`, `//llgo:skipall`, `//llgo:env`, `//llgo:type C` / `stdcall` (use `//llgo:cdecl` / `//llgo:stdcall` on named function types), `LLGoFiles` (use standard sibling native files), and `LLGoPackage` (use `#cgo` / `#cgo llgo` inside `import "C"`).
-- **Pre-Go-1.24 compatibility layers**: Targets unmodified Go 1.24+ GOROOT directly, eliminating legacy pre-SwissMap `hmap`/`bmap` and pre-1.23 `abi`/timer shims.
+- **Pre-Go-1.24 compatibility layers**: NewGen starts at Go 1.24. LLGo2 also supported Go 1.22 and 1.23. Retiring those target GOROOTs removes legacy pre-SwissMap `hmap`/`bmap` and pre-1.23 `abi`/timer shims.
 - **Per-platform duplicate C runtimes**: All targets (Native, Wasm, Embedded) share one unified Go-first `internal/runtime/overlay` + swappable `internal/runtime/gc`.
 
 ---
@@ -207,7 +209,13 @@ To keep the codebase lean and strictly aligned with [xgo-dev/llgo#3337](https://
 
 | Phase | Deliverables & Exit Criteria |
 |---|---|
-| **Phase 0: Minimal Vertical Slice *(Mandatory Gate Before Public API Freeze)*** | Implement placeholder stubs (`toolchain.ResolveGo`, `packages.Config.Load`, `build.ExecDriver`, and Stage 1–7 core path) and prove the end-to-end 7-stage pipeline on a **single native target** (`darwin/arm64` or `linux/amd64`) with a real cross-package workload: package `p` (containing an interface call, `defer`/`recover`, and a C call) shared by two test binaries (`a.test` with implementation `A` only; `b.test` with `A` + `B`). Acceptance deliverables: (1) frontend/IDE `packages.Config.Load` executes on an LLVM-free host; (2) unwind path preserves `gcPop` and exits `in_c_since`; (3) `a.test` and `b.test` share `p`'s L1/L2 outputs while `ProgramFacts.SliceHash("p")` proves both safe L3 `.o` reuse (same assumptions) and automatic L3 `.o` invalidation (devirt target or behavior changed); (4) `internal/arch_test.go` (including transitive checks) and 32/64-bit `coro`/`gc` ABI tests pass. **Only after Phase 0 passes are the 7 public APIs frozen and the platform matrix expanded.** |
+| **Phase 0: Minimal Vertical Slice *(Mandatory Gate Before Public API Freeze)*** | Implement placeholder stubs (`toolchain.ResolveGo`, `packages.Config.Load`, `build.ExecDriver`, and Stage 1–7 core path) and prove the end-to-end 7-stage pipeline on a **single native target** (`darwin/arm64` or `linux/amd64`) with a real cross-package workload: package `p` (containing an interface call, `defer`/`recover`, and a C call) shared by two test binaries (`a.test` with implementation `A` only; `b.test` with `A` + `B`). Acceptance deliverables: (1) frontend/IDE `packages.Config.Load` executes on an LLVM-free host; (2) unwind path preserves `gcPop` and exits `in_c_since`; (3) `a.test` and `b.test` share `p`'s L1/L2 outputs while `ProgramFacts.SliceHash("p")` proves both safe L3 `.o` reuse (same assumptions) and automatic L3 `.o` invalidation (devirt target or behavior changed); (4) `internal/arch_test.go` (including transitive checks) and 32/64-bit `coro`/`gc` ABI tests pass; (5) Pass the native LLGo2 migration comparison below. **Only after Phase 0 passes are the 7 public APIs frozen and the platform matrix expanded.** |
 | **Phase 1: Core Pipeline & Native Parity (P0)** | Proposals `01`–`07` core implementation: freeze 7 public packages + full-parity `cmd/llgo`, strict 7-stage forward pipeline (`goir` → `lir`), LLVM backend (including dynamic `llvm.*` intrinsics), `plan9asm`, Go-first zero-libc `runtime` (`//llgointernal:tls`/`gls`) + standalone `precise` GC (`weak`/`unique`/`mprof`), `stackless` M:N work-stealing `G/M/P` (`iter.Pull`, `cframe`, preemption, anti-blocking, thread-pool caps, `0 Hz` `os/signal`, `BeforeFork`), zero-`libffi` `reflect.Call`/`MakeFunc`, DWARF EH + per-site `CFence` + direct CGo, `GODEBUG`/`fips140`/`Stack(all=true)`, 4-layer Early-Cutoff cache + CGU sharding + streaming `packages.LoadGraph` priority DAG + `llgo tool compile`. Full pass on `darwin/arm64`, `linux/{amd64,arm64}` (glibc + musl), and GOROOT 1.24–1.27 stdlib suites. |
-| **Phase 2: Peak Performance, C++/Python Interop, Debugging & Windows** | Dual LLVM adapter benchmark & default selection; C/C++/Go joint ThinLTO (`-lto=thin\|full` + disk cache) & Guarded WPD; C++ bindings (sibling `.cc`/`.cpp`/`.mm`, `#cgo CXXFLAGS`, Itanium EH/`noexcept` interop) & Python (`py.*`) CPython bridge; Darwin zero-`dyld` `__unwind_info` fast unwinder; Per-G `dstack` + stack small-SwissMap; `simd/archsimd` + FMV; optional static reflection specialization (`fmt`/`json`/`binary`/`reflect`); full `windows/{amd64,arm64,386}` (`stdcall` 386, IOCP, SJLJ/SEH, `@rsp` response files); `-race`, `-asan`, `-buildmode=c-archive\|c-shared`, `plugin`, `-cover`, `-fuzz`, PGO, `testing/synctest`, `pprof`, `metrics`, `runtime/trace`; coroutine DWARF `DW_OP_plus_uconst`, external `.pcln`, unified `llgo debug` + GDB/LLDB plugins. |
+| **Phase 2: Peak Performance, C++/Python Interop, Debugging & Windows** | Dual LLVM adapter benchmark & default selection; C/C++/Go joint ThinLTO (`-lto=thin\|full` + disk cache) & Guarded WPD; C++ bindings (sibling `.cc`/`.cpp`/`.mm`, `#cgo CXXFLAGS`, Itanium EH/`noexcept` interop) & Python (`py.*`) CPython bridge; Darwin zero-`dyld` `__unwind_info` fast unwinder; Per-G `dstack` + stack small-SwissMap; `simd/archsimd` + FMV; full `windows/{amd64,arm64,386}` (`stdcall` 386, IOCP, SJLJ/SEH, `@rsp` response files); `-race`, `-asan`, `-buildmode=c-archive\|c-shared`, `plugin`, `-cover`, `-fuzz`, PGO, `testing/synctest`, `pprof`, `metrics`, `runtime/trace`; coroutine DWARF `DW_OP_plus_uconst`, external `.pcln`, unified `llgo debug` + GDB/LLDB plugins. |
 | **Phase 3: Unified Wasm, Embedded & Optional Concurrency/GC Modes** | Same Go-first runtime + `linear`/`tiny`/`nogc` (plus optional `bdwgc` and `arena`) across Wasm 4 zero-Asyncify profiles (`wasi`, zero-`emcc` `gojs`, `emscripten` J32/J64 + `wasmpack` external DWARF/SourceMap v3/strip) and Embedded MCUs (`Cortex-M`, `RISC-V`, Xtensa Layer-2 IR, `targets/*.json`, pure-Go `.bin`/`.hex`/`.uf2`/ESP `.img`/DFU `.zip` packaging, `flash` 1200-bps/MSD/OpenOCD/BMP, `monitor` live symbolization, `-emulator`); full qualification of `stackful` and `pthread` concurrency modes; self-contained multi-platform release bundles. |
+
+### Migration acceptance against LLGo2
+
+Use [LLGo2 at 13f4a17](https://github.com/cpunion/llgo2/tree/13f4a17dc2184058e6d9e47046330eec795edc4f) as the implementation baseline. Phase 0 requires three columns on the same native machine: official Go, pinned LLGo2, and NewGen. Compare equivalent release and debug settings, verify program output, and carry each workload's individual result forward. Run time, build time, resident memory, and stripped bytes have separate acceptance results. The four Phase 0 workloads and cache states are specified in [the build proposal](07-build-dag-cache-toolchain.md#llgo2-migration-measurements). The end-to-end measurements are pending.
+
+Phases 1–3 deliver the two LLVM adapters. LLGo2's pure-Go Tier-0 and Kova backend, including Kova cross-module ThinLTO and Tier-0/LLVM mixed linking, are outside these milestones. Preserve the verified LIR boundary and identify each emitting backend in the object cache. A future mixed link must also validate target and ABI compatibility.

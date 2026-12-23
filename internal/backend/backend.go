@@ -44,6 +44,10 @@ type CompileOutput struct {
 
 // Backend translates a verified lir.CGU into object code or LTO bitcode.
 type Backend interface {
+	// ID names the adapter. Fingerprint identifies its implementation, wire
+	// format and ABI version; both are stable across equivalent sessions.
+	ID() string
+	Fingerprint() [32]byte
 	CompileCGU(cgu *lir.CGU, opts Options) (*CompileOutput, error)
 	Close() error
 }

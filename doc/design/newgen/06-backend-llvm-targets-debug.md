@@ -30,6 +30,8 @@ Because all Go semantics and GC lowering finish in pure Go prior to `lir`, the L
 
 ---
 
+Both adapters expose a stable `Backend.ID()` and implementation/ABI `Fingerprint()`. These join the codegen configuration, CGU content, and package slice digest in the L3 key. The backend fingerprint covers its wire format, emitter build and ABI revisions. Toolchain, target and output options remain explicit configuration inputs. Phase 1–3 cover LLVM code generation. The LIR interface also permits a later backend to emit compatible objects with distinct cache identities.
+
 ## 3. Plan 9 Assembly Integration (`internal/plan9asm`)
 
 - Directly compiles unmodified GOROOT Plan 9 assembly (`crypto/aes`, `crypto/sha256`, `crypto/sha512`, `hash/crc32`, `math/big`, `internal/bytealg`, `runtime/sys` stubs) into native LLVM hardware intrinsics/instructions (evaluating reuse of `xgo-dev/plan9asm` vs. `p9ir` lowering straight into `lir`/LLVM IR).

@@ -12,9 +12,11 @@ import (
 
 // Options configures RTTI descriptor ABI layout for Go 1.24+ targets.
 type Options struct {
-	Target    *target.Spec
-	GoVersion string
-	CallConv  directive.CallConv
+	// Set only when IPA proves that the reachable program can omit full tables.
+	PruneMethodTables bool
+	Target            *target.Spec
+	GoVersion         string
+	CallConv          directive.CallConv
 }
 
 // Lower populates RTTI globals, synthesized Eq/Hash functions, and itable

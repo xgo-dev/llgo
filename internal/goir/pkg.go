@@ -77,7 +77,9 @@ type LocalEscape struct {
 
 // FuncSummary captures local per-function facts needed by Stage 3 pure-metadata IPA.
 type FuncSummary struct {
+	ReachUses
 	Sym               string
+	DataRefs          []string    // Referenced global, method-table and address-taken symbols
 	DirectCalls       []string    // Direct static call targets
 	IfaceCallSlots    []string    // Canonical interface slot keys invoked dynamically
 	HasIndirectCall   bool        // Invokes an unknown function value/ptr; conservatively forces MaySafepoint & MaySuspend
@@ -107,12 +109,14 @@ type IfaceImpl struct {
 type RawSummary struct {
 	PkgPath      string
 	Hash         [32]byte
+	Reach        *ReachSummary
 	Funcs        []FuncSummary
 	BoxedImpls   []IfaceImpl // Concrete types converted to interfaces in this package
 	HasCCallback bool        // True if package exports C->Go callbacks
 }
 
 func cloneFuncSummary(fs FuncSummary) FuncSummary {
+	fs.DataRefs = slices.Clone(fs.DataRefs)
 	fs.DirectCalls = slices.Clone(fs.DirectCalls)
 	fs.IfaceCallSlots = slices.Clone(fs.IfaceCallSlots)
 	return fs
@@ -125,6 +129,7 @@ func cloneRawSummary(s *RawSummary) *RawSummary {
 	cp := &RawSummary{
 		PkgPath:      s.PkgPath,
 		Hash:         s.Hash,
+		Reach:        s.Reach.clone(),
 		Funcs:        make([]FuncSummary, len(s.Funcs)),
 		BoxedImpls:   slices.Clone(s.BoxedImpls),
 		HasCCallback: s.HasCCallback,

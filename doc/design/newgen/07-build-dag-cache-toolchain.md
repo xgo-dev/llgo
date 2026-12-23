@@ -37,7 +37,7 @@ Public [build/build.go](../../../build/build.go) never imports LLVM or CGo packa
 
 ## 3. Four-Layer Content-Addressed Cache with Early Cutoff
 
-Every cache key is salted with `CompilerHash + Toolchain.Fingerprint + Target/Opt/Coro/GC/LTO/Sanitizer/LDFlags-X Config + InputHashes` (including sibling C/C++/ObjC `.h` headers and `//go:embed` blobs) so compiler upgrades, LLVM swaps, or flag changes never serve stale artifacts.
+Cache keys use `CompilerHash + Toolchain.Fingerprint + Target/Opt/Coro/GC/LTO/Sanitizer/LDFlags-X Config + InputHashes` (including sibling C/C++/ObjC `.h` headers and `//go:embed` blobs) at the layers that consume them. Backend ID and emitter fingerprint enter L3; a backend-only change can reuse frontend summaries.
 
 | Cache Layer | Artifact Stored | Invalidation & Early-Cutoff Behavior |
 |---|---|---|
@@ -46,6 +46,12 @@ Every cache key is salted with `CompilerHash + Toolchain.Fingerprint + Target/Op
 | **L3: CGU Object Cache** | Deterministic SSA-sharded `.o` / `.bc` + per-CGU `.pcln.o` | Large packages split at `lir` into deterministic Codegen Units (CGUs) keyed by each CGU's canonical IR hash. Editing 1 function inside a 500-function package recompiles **only 1 CGU**, hitting cache on all other shards. |
 | **L4: Shared Base & Link Cache** | Precompiled `runtime` sharded `.a`, shared GOROOT stdlib cache (`LLGO_SHARED_STD_CACHE`), CGo `.o`, static `.a` cfence metadata `.o`, ThinLTO disk cache | Shared across all projects on the machine (bucketed by `Target+Coro+GC+Opt+GoMinor`), cutting fresh-project cold builds to near-warm speed. |
 
+### Plan reuse and link reuse
+
+Stage 1.5 applies the [entry rewrite](01-frontend-directives-cgo.md#stage-15-entry-specialization) before the DAG schedules dependency bodies. The L2 index stores each raw summary's semantic digest alongside the canonical artifact digest. `ipa.PlanKey` reads just the entry digest, dependency digests indexed by resolved package ID, entry variant, requested safe-stdlib set, and compiler/target/analysis configuration salt. If the key matches a complete cached plan, reuse that plan's frozen facts without decoding the dependency summaries or rerunning `ipa.Analyze`. On a miss, analyze the summaries and publish the complete plan atomically. A non-inline body edit can change local object code while preserving the plan. A changed candidate body digest participates in plan lookup and in every consuming caller's slice.
+
+L3 uses `dag.ObjectKey` with canonical CGU content, the package's `SliceHash`, codegen salt (target, toolchain, flags and artifact kind), and backend ID/fingerprint. Slice hashes cover resolved initializer pruning, safe-stdlib retention, method-table requirements and startup flags as well as IPO facts. A plan miss does not invalidate independent L3 entries with unchanged inputs. L4 uses `dag.LinkKey` over ordered content digests for every selected object, archive and other link input; configuration includes linker identity, input names/order-sensitive options, scripts, flags and ABI. Skip linking only on a verified output hit, or restore a verified cached output. An IPA hit alone cannot skip linking a changed object.
+
 ### Fast Stat-First Warm Dirty Check & Content Revalidation Rules
 Warm builds maintain a local stat-to-SHA-256 index keyed by **`(dev, ino, ctime_ns, mtime_ns, size)`** plus a per-entry **`smudged`** flag (analogous to racy-git protection) so unchanged files skip re-hashing while guaranteeing zero stale hits even on coarse-granularity filesystems:
 - **Metadata Change Forces Re-Hash**: Any difference in `dev`, `ino`, `ctime_ns`, `mtime_ns`, or `size` triggers a full SHA-256 content digest recomputation (atomic rename updates `ino`/`ctime`; in-place write updates `ctime` even if `mtime` is subsequently restored).
@@ -53,7 +59,7 @@ Warm builds maintain a local stat-to-SHA-256 index keyed by **`(dev, ino, ctime_
 - **Read-Time Racy-Window Guard & Explicit Revalidation**: Any entry with `smudged == true`, `now - ctime < tickMargin`, `now - mtime < tickMargin`, virtual `-overlay` files, generated outputs, or `-a` / `-verify-cache` builds always recomputes SHA-256 directly from file bytes.
 - **Required Cache Test Coverage**: Unit tests in `internal/dag` must cover: (1) same-length content replacement with restored `mtime` (`os.Chtimes`); and (2) **same-tick coarse-timestamp rewrite** (two same-length writes inside the same `ctime` tick with restored `mtime`, followed by a later build after advancing past the racy window), asserting that the smudged entry forces re-hashing and never serves a stale artifact.
 
-Under normal edits, clean non-smudged entries hit the stat index and incremental warm rebuilds (1-line edit in `http-json`) complete in **~150–200 ms**.
+Clean non-smudged entries hit the stat index. Measure the one-line `http-json` rebuild under the migration gate below; the proposed ~150–200 ms is a target.
 
 ---
 
@@ -88,7 +94,9 @@ Node Classes & Priority Order (highest priority first):
 3. **Critical-Path Weighting**: Nodes are prioritized by downstream fan-out and historical/estimated compile weight so heavy bottlenecks (`runtime`, `net/http`, `reflect`) start at `t = 0`, eliminating single-core straggler tails.
 4. **Dual-Tier Concurrency & Memory Backpressure**:
    - **Light Pool** (`GOMAXPROCS` workers): `packages.LoadGraph`, `parser`, `types.Check`, `goir`, `opt`, `coro`, `lower` (low RAM, high CPU parallelism).
-   - **Heavy Pool** (bounded worker semaphore tuned to `min(Jobs, RAM_Budget / PerCGUBudget)`): LLVM `CompileCGU`, ThinLTO, and heavy links — strictly prevents OOM memory spikes when compiling huge repositories (100+ packages).
+   - **Heavy Pool** (bounded worker semaphore tuned to `min(Jobs, RAM_Budget / PerCGUBudget)`): LLVM `CompileCGU`, ThinLTO, and heavy links — limits concurrent backend work.
+   - All stages share a byte budget for in-flight actions. Estimate weight from package/instruction counts, root and live-set sizes, and backend/link estimates. Admit an action only if its weight fits the remaining budget; an unestimated or oversized action reserves the full work budget and runs alone. Large mid-end functions use this admission path even when a light worker is available.
+   - The session reserves a shared 256 MiB FIFO for L1/L2 entries and a separate 64 MiB FIFO for IPA plans by default. Charge resident bytes, replace/evict under the session lock, and bypass storage for entries larger than their pool. Size the work budget from the remaining process allowance; a byte estimate is not a hard process RSS bound. Record observed process-tree peaks.
 5. **Chrome/Perfetto Build Tracing (`-debug-trace <file.json>`)**: Emits structured Chrome Trace / Perfetto JSON timelines covering every DAG stage, cache hit/miss, CGU shard, link, and test execution for zero-guesswork build-time profiling.
 
 ---
@@ -110,3 +118,16 @@ Node Classes & Priority Order (highest priority first):
 - **`cmd/chore/check_std_symbols`**: Audits all public Go stdlib packages under `test/std` to verify exported symbols are behaviorally exercised (not merely blank-assigned).
 - **`cmd/chore/linkname_audit`**: Verifies 100% GOROOT `//go:linkname ... runtime.*` contract coverage on every target Go minor version (1.24–1.27+).
 - **Self-Contained Multi-Platform Release Packaging**: Automated release bundles for `darwin/{arm64,amd64}`, `linux/{amd64,arm64}`, and `windows/{amd64,arm64}` shipping the `llgo` binary, bundled dynamic libraries (resolved via `@loader_path`/`$ORIGIN` rpath), `targets/`, and embedded runtime overlays so users unpack and run with zero manual library path setup.
+
+## LLGo2 migration measurements
+
+Use the workloads and output checks from [the pinned benchcmp harness](https://github.com/cpunion/llgo2/tree/13f4a17dc2184058e6d9e47046330eec795edc4f/bench/cmd/benchcmp). Record Go / LLGo2 / NewGen on the same host, target, GOROOT, corpus, concurrency and compatible optimization settings. Record revisions, LLVM version, flags, cache state, repetitions and spread. Use matching `-O2` for throughput and `-Oz` with equivalent stripping for size. Keep a separate column for each compiler and metric; investigate repeatable regressions against LLGo2 before marking a workload at parity.
+
+| Phase 0 workload | Measurements and checks |
+|---|---|
+| `fmt-literal` | Empty local and shared caches: cold wall time, packages entering Stage 2/codegen, stripped bytes, byte-identical output. Report a shared-stdlib warm start separately. |
+| `http-json` | Cold wall time, stripped bytes, functional output, reflection and a panic/recover exercise. From identical warm snapshots measure no edit, an entry constant edit, a private dependency body edit and an imported inline body edit. Record decoded packages, IPA runs, rebuilt CGUs, links, and check the edited output against a clean build. |
+| `prod-async-svc-32w` | Throughput, P99 latency, allocations/op and a non-suspending control path with zero coroutine-frame allocations. |
+| `gc-live-500k` | Runtime peak RSS, GC pause and elapsed time. Separately sample peak compiler process-tree RSS including LLVM/linker children during cold builds of this case and `http-json`. |
+
+As the targets come online, replay the native size, execution, compatibility and Wasm suites from the [LLGo2 external-suite audit](https://github.com/cpunion/llgo2/blob/13f4a17dc2184058e6d9e47046330eec795edc4f/doc/benchmarks/llgo-test-benchmarks-audit.md), then the embedded flash/static-RAM and emulator cases. Keep the original LLGo2/Go differences visible in individual workloads. Contract tests exercise cache boundaries today; the three-way results require an executable NewGen pipeline.

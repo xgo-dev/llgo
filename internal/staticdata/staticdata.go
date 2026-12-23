@@ -8,8 +8,14 @@ import (
 	"github.com/xgo-dev/llgo/internal/lir"
 )
 
+// Options carries package-local init decisions from lower. Zero retains all initializers.
+type Options struct {
+	SkipInit        bool
+	PrunedInitStmts []uint32
+}
+
 // Lower converts pkg's globals, embed blobs, and init registration tables into
 // physical lir.Global records inside cgu.
-func Lower(pkg *goir.Package, cgu *lir.CGU) error {
+func Lower(pkg *goir.Package, cgu *lir.CGU, opts Options) error {
 	panic("not implemented")
 }

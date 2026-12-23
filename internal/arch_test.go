@@ -58,6 +58,7 @@ var newGenLayerRules = map[string]layerRule{
 
 	// Internal strictly one-way compiler pipeline (aligned with cmd/compile/internal/*)
 	"internal/bitvec":       {stdlibOnly: true},
+	"internal/specialize":   {allowedModuleImports: []string{"diag", "directive", "target", "types", "packages"}},
 	"internal/parser":       {allowedModuleImports: []string{"diag", "directive"}},
 	"internal/cgo":          {allowedModuleImports: []string{"diag", "directive", "target", "toolchain", "internal/parser"}},
 	"internal/ssa":          {allowedModuleImports: []string{"internal/bitvec"}},
@@ -84,7 +85,7 @@ var newGenLayerRules = map[string]layerRule{
 	// Note: legacy v1 internal/plan9asm already exists on branch dev (importing v1 ssa/abi & llvm);
 	// NewGen Plan 9 asm integration will be added under strict Stage 7 rules once migrated.
 	"internal/linker":     {allowedModuleImports: []string{"diag", "target", "toolchain"}},
-	"internal/dag":        {allowedModuleImports: []string{"diag", "target", "toolchain", "types", "packages", "build", "internal/parser", "internal/cgo", "internal/goir", "internal/ipa", "internal/opt", "internal/coro", "internal/lower", "internal/lir", "internal/backend", "internal/linker"}},
+	"internal/dag":        {allowedModuleImports: []string{"diag", "target", "toolchain", "types", "packages", "build", "internal/specialize", "internal/parser", "internal/cgo", "internal/goir", "internal/ipa", "internal/opt", "internal/coro", "internal/lower", "internal/lir", "internal/backend", "internal/linker"}},
 	"internal/runtime/gc": {stdlibOnly: true, allowedStdlibOnly: []string{"unsafe"}},
 }
 
@@ -277,6 +278,14 @@ func TestArchGuardrailRejectsCounterexamples(t *testing.T) {
 		got := checkImportBoundaries(tmp)
 		if len(got) == 0 {
 			t.Fatal("expected guardrail to reject internal/liveness importing internal/goir, got 0 violations")
+		}
+	})
+
+	t.Run("specialize_import_goir", func(t *testing.T) {
+		tmp := t.TempDir()
+		writeFile(t, tmp, "internal/specialize/bad.go", "package specialize\nimport _ \"github.com/xgo-dev/llgo/internal/goir\"\n")
+		if len(checkImportBoundaries(tmp)) == 0 {
+			t.Fatal("expected guardrail to reject specialize importing goir")
 		}
 	})
 
