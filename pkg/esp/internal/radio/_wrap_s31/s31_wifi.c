@@ -808,6 +808,37 @@ int32_t llgo_wifi_kick_stats(void) {
  * path runs: descriptor build + hal_mac handoff + the tail pp_post
  * kick - bypassing whatever sw-txq service never drains the slot. */
 void llgo_wifi_slot_dump(void) {
+    /* channel/modem TX-ready state, same fields as the IDF reference
+     * dump (g_ic+52 -> P[0], pm state bytes 656-658, wDevCtrl head):
+     * the working build answers g_ic+52=NULL, pm 656=01/657=00. */
+    {
+        extern uint8_t g_ic[];
+        uint32_t gic = (uint32_t)(uintptr_t)g_ic;
+        uint32_t icp = *(volatile uint32_t *)(uintptr_t)(gic + 52u);
+        ets_printf("[txst] g_ic=%08x ic+52=%08x", (unsigned)gic, (unsigned)icp);
+        if (icp > 0x2f000000u && icp < 0x2f080000u) {
+            ets_printf(" P[0]=%08x",
+                       (unsigned)*(volatile uint32_t *)(uintptr_t)icp);
+        }
+        ets_printf("\n");
+        uint32_t pm = *(volatile uint32_t *)(uintptr_t)0x2f07fee8u;
+        if (pm > 0x2f000000u && pm < 0x2f080000u) {
+            ets_printf("[txst] pm=%08x st656=%02x st657=%02x st658=%02x pm664=%08x pm668=%08x\n",
+                       (unsigned)pm,
+                       (unsigned)*(volatile uint8_t *)(uintptr_t)(pm + 656u),
+                       (unsigned)*(volatile uint8_t *)(uintptr_t)(pm + 657u),
+                       (unsigned)*(volatile uint8_t *)(uintptr_t)(pm + 658u),
+                       (unsigned)*(volatile uint32_t *)(uintptr_t)(pm + 664u),
+                       (unsigned)*(volatile uint32_t *)(uintptr_t)(pm + 668u));
+        }
+        extern uint8_t wDevCtrl[];
+        uint32_t wc = (uint32_t)(uintptr_t)wDevCtrl;
+        ets_printf("[txst] wDevCtrl=%08x:", (unsigned)wc);
+        for (uint32_t o = 0u; o < 64u; o += 4u) {
+            ets_printf(" %08x", (unsigned)*(volatile uint32_t *)(uintptr_t)(wc + o));
+        }
+        ets_printf("\n");
+    }
     uint32_t inst = *(volatile uint32_t *)(uintptr_t)0x2f84ffe0u;
     if (inst < 0x2f000000u || inst >= 0x2f080000u) return;
     for (int qi = 0; qi < 6; qi++) {
@@ -1149,6 +1180,20 @@ int32_t llgo_wifi_idf_diff_fix(void) {
     *(volatile uint32_t *)(uintptr_t)0x201040a8u = 0x240ffffu;
     *(volatile uint32_t *)(uintptr_t)0x201040acu = 0xdf000000u;
     return 0;
+}
+
+/* VIF-mask fix: the reference build runs STA with exactly one vif
+ * registered (wDevCtrl byte49 = 0x01); our bring-up ends at 0x07
+ * (promiscuous-cycle and nan vifs stay registered). The extra vifs
+ * route frames through the nan/promis plumbing instead of the direct
+ * tx path - the auth frame parks. Trim to station-only before
+ * connecting. */
+int32_t llgo_wifi_vif_fix(void) {
+    extern uint8_t wDevCtrl[];
+    volatile uint8_t *mask = (volatile uint8_t *)(uintptr_t)((uint32_t)(uintptr_t)wDevCtrl + 49u);
+    uint8_t old = *mask;
+    *mask = 0x01u;
+    return (int32_t)old;
 }
 
 /* Board restart: the rx-config activation is a per-boot lottery

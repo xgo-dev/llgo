@@ -213,6 +213,12 @@ func idfDiffFix() int32
 // IdfDiffFix fills tbl[136] and the MAC 0x40a8/0x40ac config.
 func IdfDiffFix() bool { return idfDiffFix() == 0 }
 
+//go:linkname vifFix C.llgo_wifi_vif_fix
+func vifFix() int32
+
+// VifFix trims the wDevCtrl vif mask to station-only.
+func VifFix() int32 { return vifFix() }
+
 //go:linkname modemGrant C.llgo_wifi_modem_grant
 func modemGrant() int32
 
