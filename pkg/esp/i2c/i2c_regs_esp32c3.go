@@ -59,6 +59,15 @@ const (
 	gpioBaseI2C  uintptr = 0x60004000 // reg_base.h:23
 	ioMuxBaseI2C         = 0x60009000 // reg_base.h:27
 
+	// OUT/ENABLE W1TS offsets for routePin's idle-high + sink-enable step
+	// (gpio_reg.h:14-15,29-30: GPIO_OUT_W1TS 0x04, GPIO_ENABLE_W1TS 0x24).
+	// The chip tops out below pin 32, so the second-register-pair branch
+	// never fires; the constants exist so the shared backend compiles.
+	gpioOutW1TSPin0 uint32 = 0x04 // GPIO_OUT_W1TS_REG
+	gpioOutW1TSPin1 uint32 = 0x04 // unused on this chip (no OUT1 group)
+	gpioEnW1TSPin0  uint32 = 0x24 // GPIO_ENABLE_W1TS_REG
+	gpioEnW1TSPin1  uint32 = 0x24 // unused on this chip (no ENABLE1 group)
+
 	// GPIO matrix registers. On this chip the output selector is indexed
 	// by pin (gpio_reg.h:3882 GPIO_FUNC0_OUT_SEL_CFG_REG 0x554 + 4*pin)
 	// and the input selector by signal (gpio_reg.h:1322

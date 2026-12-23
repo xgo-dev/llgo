@@ -8,7 +8,7 @@ package wifi
 import (
 	_ "unsafe" // for go:linkname
 
-	"github.com/xgo-dev/llgo/pkg/esp/internal/bluedroid"
+	_ "github.com/xgo-dev/llgo/pkg/esp/internal/bluedroid" // linkname targets; direct calls moved to target bridges
 )
 
 //go:linkname glueABI C.llgo_wifi_glue_abi
@@ -275,7 +275,7 @@ func modemGrant() int32
 func ModemGrant() int32 { return modemGrant() }
 
 // TimerStats prints the OSAL timer service counters (fires, lateness).
-func TimerStats() { bluedroid.TimerStats() }
+func TimerStats() { bluedroidTimerStats() }
 
 //go:linkname timerFunc C.llgo_wifi_timer_func
 func timerFunc() int32
@@ -420,8 +420,8 @@ func PromProbe(en bool) {
 // ScratchMark/PoolReset bridge the bluedroid SRAM scratch watermark: the
 // ladder resets to the mark before each round to reclaim the per-scan
 // buffers the blob abandons without freeing.
-func ScratchMark() uint32 { return bluedroid.PoolMark() }
-func PoolReset(off uint32) { bluedroid.PoolReset(off) }
+func ScratchMark() uint32 { return bluedroidPoolMark() }
+func PoolReset(off uint32) { bluedroidPoolReset(off) }
 
 //go:linkname getIP C.llgo_wifi_get_ip
 func getIP() uint32
