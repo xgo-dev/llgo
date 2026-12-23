@@ -37,6 +37,8 @@ const (
 	pkgPathFmt    = "fmt"
 	pkgPathBinary = "encoding/binary"
 	pkgPathJSON   = "encoding/json"
+	pkgPathOS     = "os"
+	pkgPathUnsafe = "unsafe"
 
 	specHashDomain = "llgo-stage15-specialize-v1\x00"
 )
@@ -47,6 +49,11 @@ type Options struct {
 	EnableFmt    bool
 	EnableJSON   bool
 	EnableBinary bool
+	// DirectStdout opts in to rewriting discarded fmt.Print* calls to a
+	// runtime.writeStdout linkname helper instead of os.Stdout.WriteString when
+	// no non-fmt package in the graph imports "os". Defaults to false to
+	// preserve os.Stdout reassignment and exact (n, err) return semantics.
+	DirectStdout bool
 	MaxRewrites  int // <= 0 means unlimited
 }
 
@@ -101,6 +108,26 @@ func AnalyzeAndRewrite(
 	files []*ast.File,
 	opts Options,
 ) (*Result, error) {
+	for i, f := range files {
+		if f == nil {
+			return nil, fmt.Errorf("specialize: nil ast.File at index %d", i)
+		}
+	}
+
+	// Fast no-op path: avoid formatting/reparsing when no enabled target package
+	// is imported anywhere in files.
+	if len(files) == 0 || !hasEnabledTargetImport(files, opts) {
+		filePaths := collectFilePaths(fset, files)
+		res := &Result{
+			FileSet:     fset,
+			Files:       slices.Clone(files),
+			Overlays:    make(map[string][]byte),
+			PrunedGraph: graph,
+		}
+		res.SpecHash = computeSpecHash(entryPkgPath, opts, res.Stats, nil, filePaths, res.Overlays, res.PrunedGraph)
+		return res, nil
+	}
+
 	workFset, workFiles, filePaths, err := cloneFiles(fset, files)
 	if err != nil {
 		return nil, fmt.Errorf("specialize: clone ASTs: %w", err)
@@ -113,17 +140,7 @@ func AnalyzeAndRewrite(
 		PrunedGraph: graph,
 	}
 
-	if len(workFiles) == 0 || (!opts.EnableFmt && !opts.EnableJSON && !opts.EnableBinary) {
-		overlays, err := formatFilesToOverlays(workFset, workFiles, filePaths)
-		if err != nil {
-			return nil, err
-		}
-		res.Overlays = overlays
-		res.SpecHash = computeSpecHash(entryPkgPath, opts, res.Stats, nil, filePaths, overlays, res.PrunedGraph)
-		return res, nil
-	}
-
-	ctx := newPkgContext(workFset, workFiles, filePaths, opts)
+	ctx := newPkgContext(workFset, graph, workFiles, filePaths, opts)
 	ctx.analyzePackage()
 
 	// Pre-scan for package-wide blockers such as binary.Read/binary.Write.
@@ -131,8 +148,11 @@ func AnalyzeAndRewrite(
 		ctx.blockedPkgs[pkgPathBinary] = true
 	}
 
-	// Perform scope-aware bottom-up rewrites across all files in deterministic order.
+	// Perform scope-aware bottom-up rewrites across files importing enabled targets.
 	for i, f := range workFiles {
+		if !ctx.fileHasEligibleTarget(i) {
+			continue
+		}
 		ctx.rewriteFile(i, f)
 	}
 
@@ -154,8 +174,9 @@ func AnalyzeAndRewrite(
 	prunedImports, remainingPkgImports := pruneFileImports(ctx, rewrittenTargets)
 	res.PrunedImports = prunedImports
 
-	// Synthesize helper file if any specialized call needed zero-reflect helpers.
+	// Synthesize helper file if any specialized call needed helpers.
 	var helperPath string
+	helperImportPaths := ctx.helpers.importPaths()
 	if ctx.helpers.hasAny() {
 		pkgName := ""
 		if len(workFiles) > 0 && workFiles[0].Name != nil {
@@ -186,13 +207,14 @@ func AnalyzeAndRewrite(
 	}
 	res.Overlays = overlays
 
-	// Wire rewritten overlays and dead-import removals through packages.Graph.Prune.
+	// Wire rewritten overlays, helper imports, and dead-import removals through packages.Graph.Prune.
 	if graph != nil {
 		prunedGraph, prunedCount, err := pruneGraph(
 			graph,
 			entryPkgPath,
 			remainingPkgImports,
 			prunedImports,
+			helperImportPaths,
 			filePaths,
 			overlays,
 			helperPath,
@@ -206,6 +228,44 @@ func AnalyzeAndRewrite(
 
 	res.SpecHash = computeSpecHash(entryPkgPath, opts, res.Stats, res.PrunedImports, filePaths, overlays, res.PrunedGraph)
 	return res, nil
+}
+
+func hasEnabledTargetImport(files []*ast.File, opts Options) bool {
+	if !opts.EnableFmt && !opts.EnableJSON && !opts.EnableBinary {
+		return false
+	}
+	for _, f := range files {
+		for _, ispec := range f.Imports {
+			if ispec == nil || ispec.Path == nil {
+				continue
+			}
+			p, err := strconv.Unquote(ispec.Path.Value)
+			if err != nil {
+				continue
+			}
+			if (p == pkgPathFmt && opts.EnableFmt) ||
+				(p == pkgPathBinary && opts.EnableBinary) ||
+				(p == pkgPathJSON && opts.EnableJSON) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func collectFilePaths(fset *token.FileSet, files []*ast.File) []string {
+	paths := make([]string, len(files))
+	for i, f := range files {
+		if fset != nil && f != nil && f.Pos().IsValid() {
+			if tf := fset.File(f.Pos()); tf != nil {
+				paths[i] = tf.Name()
+			}
+		}
+		if paths[i] == "" {
+			paths[i] = fmt.Sprintf("file_%d.go", i)
+		}
+	}
+	return paths
 }
 
 // cloneFiles isolates caller ASTs by formatting and reparsing into a fresh FileSet.
@@ -375,30 +435,35 @@ type fileImportInfo struct {
 }
 
 type pkgContext struct {
-	fset          *token.FileSet
-	files         []*ast.File
-	filePaths     []string
-	opts          Options
-	stats         Stats
-	pkgDecls      map[string]bool
-	pkgVars       map[string]exprType
-	pkgConsts     map[string]constInfo
-	structTypes   map[string]*ast.StructType
-	structDupes   map[string]bool
-	structMethods map[string]map[string]bool
-	jsonSpecs     map[string]*JSONStructSpec
-	jsonChecked   map[string]bool
-	fileImports   []*fileImportInfo
-	blockedPkgs   map[string]bool
-	helpers       *helperSet
+	fset                *token.FileSet
+	graph               *packages.Graph
+	files               []*ast.File
+	filePaths           []string
+	opts                Options
+	stats               Stats
+	osAvailable         bool
+	directStdoutAllowed bool
+	pkgDecls            map[string]bool
+	pkgVars             map[string]exprType
+	pkgConsts           map[string]constInfo
+	structTypes         map[string]*ast.StructType
+	structDupes         map[string]bool
+	structMethods       map[string]map[string]bool
+	jsonSpecs           map[string]*JSONStructSpec
+	jsonChecked         map[string]bool
+	fileImports         []*fileImportInfo
+	blockedPkgs         map[string]bool
+	helpers             *helperSet
 }
 
-func newPkgContext(fset *token.FileSet, files []*ast.File, filePaths []string, opts Options) *pkgContext {
+func newPkgContext(fset *token.FileSet, graph *packages.Graph, files []*ast.File, filePaths []string, opts Options) *pkgContext {
 	return &pkgContext{
 		fset:          fset,
+		graph:         graph,
 		files:         files,
 		filePaths:     filePaths,
 		opts:          opts,
+		osAvailable:   graph == nil || findPkgNodeID(graph, pkgPathOS) != "",
 		pkgDecls:      make(map[string]bool),
 		pkgVars:       make(map[string]exprType),
 		pkgConsts:     make(map[string]constInfo),
@@ -411,6 +476,24 @@ func newPkgContext(fset *token.FileSet, files []*ast.File, filePaths []string, o
 		blockedPkgs:   make(map[string]bool),
 		helpers:       newHelperSet(),
 	}
+}
+
+func (c *pkgContext) fileHasEligibleTarget(fileIdx int) bool {
+	fi := c.fileImports[fileIdx]
+	if fi == nil {
+		return false
+	}
+	for _, b := range fi.bindings {
+		if c.blockedPkgs[b.path] {
+			continue
+		}
+		if (b.path == pkgPathFmt && c.opts.EnableFmt) ||
+			(b.path == pkgPathBinary && c.opts.EnableBinary) ||
+			(b.path == pkgPathJSON && c.opts.EnableJSON) {
+			return true
+		}
+	}
+	return false
 }
 
 func (c *pkgContext) canRewriteMore() bool {
@@ -500,7 +583,11 @@ func (c *pkgContext) analyzePackage() {
 		}
 	}
 
-	// Pass 2: Evaluate package-level constants (supporting cross-file references and iota).
+	// Pass 2: Evaluate DirectStdout eligibility (only when opted in and no non-fmt
+	// package imports "os", ensuring os.Stdout cannot be reassigned).
+	c.directStdoutAllowed = c.opts.DirectStdout && !c.hasNonFmtOSImport()
+
+	// Pass 3: Evaluate package-level constants (supporting cross-file references and iota).
 	c.collectPkgConsts()
 
 	// Pass 3: Resolve package-level variable types.
@@ -538,6 +625,41 @@ func (c *pkgContext) analyzePackage() {
 			}
 		}
 	}
+}
+
+// hasNonFmtOSImport reports whether any entry file or any non-fmt node in the
+// package graph imports "os" (or is "os" itself as a graph root).
+func (c *pkgContext) hasNonFmtOSImport() bool {
+	for _, fi := range c.fileImports {
+		if fi != nil && fi.allPaths[pkgPathOS] {
+			return true
+		}
+	}
+	if c.graph == nil {
+		return false
+	}
+	isOSNode := func(n *packages.GraphNode) bool {
+		return n != nil && (n.ID == pkgPathOS || n.PkgPath == pkgPathOS)
+	}
+	isFmtNode := func(n *packages.GraphNode) bool {
+		return n != nil && (n.ID == pkgPathFmt || n.PkgPath == pkgPathFmt)
+	}
+	for _, r := range c.graph.Roots {
+		if isOSNode(r) {
+			return true
+		}
+	}
+	for _, n := range c.graph.Nodes {
+		if n == nil || isFmtNode(n) {
+			continue
+		}
+		for _, depID := range n.Imports {
+			if depID == pkgPathOS || isOSNode(c.graph.Nodes[depID]) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func isTargetPkg(path string) bool {
@@ -1741,26 +1863,69 @@ func (c *pkgContext) tryRewriteCall(call *ast.CallExpr, sc *scope, callCtx callS
 	return nil, false
 }
 
-// helperEntry holds one synthesized zero-import Go helper function.
+// helperEntry holds one synthesized Go helper function.
 type helperEntry struct {
 	name     string
 	src      string
 	retTypes []exprType
 }
 
-// helperSet stores synthesized helpers in deterministic sorted-key order.
+// helperImport holds one import required by the synthesized helper file.
+type helperImport struct {
+	alias string
+	path  string
+}
+
+// helperSet stores synthesized helpers and imports in deterministic sorted order.
 type helperSet struct {
 	entries map[string]helperEntry
+	imports map[string]helperImport
 }
 
 func newHelperSet() *helperSet {
-	return &helperSet{entries: make(map[string]helperEntry)}
+	return &helperSet{
+		entries: make(map[string]helperEntry),
+		imports: make(map[string]helperImport),
+	}
 }
 
 func (h *helperSet) add(name, src string, retTypes ...exprType) {
 	if _, exists := h.entries[name]; !exists {
 		h.entries[name] = helperEntry{name: name, src: src, retTypes: slices.Clone(retTypes)}
 	}
+}
+
+func (h *helperSet) addImport(alias, path string) {
+	key := path + "\x00" + alias
+	if _, exists := h.imports[key]; !exists {
+		h.imports[key] = helperImport{alias: alias, path: path}
+	}
+}
+
+func (h *helperSet) sortedImports() []helperImport {
+	keys := make([]string, 0, len(h.imports))
+	for k := range h.imports {
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
+	out := make([]helperImport, len(keys))
+	for i, k := range keys {
+		out[i] = h.imports[k]
+	}
+	return out
+}
+
+func (h *helperSet) importPaths() []string {
+	seen := make(map[string]bool, len(h.imports))
+	out := make([]string, 0, len(h.imports))
+	for _, imp := range h.imports {
+		if !seen[imp.path] {
+			seen[imp.path] = true
+			out = append(out, imp.path)
+		}
+	}
+	slices.Sort(out)
+	return out
 }
 
 func (h *helperSet) hasAny() bool {
@@ -1840,6 +2005,7 @@ func computeSpecHash(
 	writeBool(opts.EnableFmt)
 	writeBool(opts.EnableJSON)
 	writeBool(opts.EnableBinary)
+	writeBool(opts.DirectStdout)
 	writeU64(uint64(opts.MaxRewrites))
 	if opts.Target != nil {
 		writeBool(true)

@@ -9,10 +9,12 @@ import (
 )
 
 const (
-	helperFmtWrite = "__llgo_spec_fmt_write"
-	helperFmtInt   = "__llgo_spec_fmt_int"
-	helperFmtUint  = "__llgo_spec_fmt_uint"
-	helperFmtBool  = "__llgo_spec_fmt_bool"
+	helperFmtWrite    = "__llgo_spec_fmt_write"
+	helperStdoutWrite = "__llgo_spec_stdout_write"
+	helperOSAlias     = "__llgo_spec_os"
+	helperFmtInt      = "__llgo_spec_fmt_int"
+	helperFmtUint     = "__llgo_spec_fmt_uint"
+	helperFmtBool     = "__llgo_spec_fmt_bool"
 )
 
 type fmtPart struct {
@@ -104,8 +106,9 @@ func (c *pkgContext) tryRewriteFmtCall(
 		return nil, false
 	}
 
-	// go/defer require a CallExpr; do not replace fmt.Sprint* with a non-call expression there.
-	if !isPrint && callCtx == callCtxGoDefer {
+	// Expression statements, go, and defer require a call expression; do not
+	// replace fmt.Sprint* with a non-call string literal or concatenation there.
+	if !isPrint && (callCtx == callCtxGoDefer || callCtx == callCtxExprStmt) {
 		return nil, false
 	}
 
@@ -173,12 +176,12 @@ func (c *pkgContext) tryRewriteFmtCall(
 
 	// Verify no shadowed builtins or helper name collisions before committing.
 	if needIntHelper {
-		if sc.isShadowed("int64") || sc.isShadowed(helperFmtInt) || c.pkgBuiltinShadowed("int64", "uint64", "byte", "string", helperFmtInt) {
+		if sc.isShadowed("int64") || sc.isShadowed(helperFmtInt) || c.pkgBuiltinShadowed("int64", "uint64", "byte", "len", "string", helperFmtInt) {
 			return nil, false
 		}
 	}
 	if needUHelper {
-		if sc.isShadowed("uint64") || sc.isShadowed(helperFmtUint) || c.pkgBuiltinShadowed("uint64", "byte", "string", helperFmtUint) {
+		if sc.isShadowed("uint64") || sc.isShadowed(helperFmtUint) || c.pkgBuiltinShadowed("uint64", "byte", "len", "string", helperFmtUint) {
 			return nil, false
 		}
 	}
@@ -188,40 +191,50 @@ func (c *pkgContext) tryRewriteFmtCall(
 		}
 	}
 
-	useInlinePrint := isPrint && (callCtx == callCtxExprStmt || callCtx == callCtxGoDefer) && !sc.isShadowed("print")
-	if isPrint && !useInlinePrint {
-		if sc.isShadowed(helperFmtWrite) || c.pkgBuiltinShadowed("print", "len", "int", "string", "error", "nil", helperFmtWrite) {
-			return nil, false
+	commitFormatHelpers := func() {
+		if needIntHelper {
+			c.registerFmtIntHelper()
+		}
+		if needUHelper {
+			c.registerFmtUintHelper()
+		}
+		if needBoolHelp {
+			c.registerFmtBoolHelper()
 		}
 	}
 
-	// Commit required zero-import helpers only after all checks pass.
-	if needIntHelper {
-		c.registerFmtIntHelper()
-	}
-	if needUHelper {
-		c.registerFmtUintHelper()
-	}
-	if needBoolHelp {
-		c.registerFmtBoolHelper()
-	}
-
-	strExpr := foldFmtTerms(terms)
 	if !isPrint {
-		return strExpr, true
+		commitFormatHelpers()
+		return foldFmtTerms(terms), true
 	}
 
-	if useInlinePrint {
+	// Explicit opt-in DirectStdout mode: only for discarded print calls when no
+	// non-fmt package in the graph imports "os" (so os.Stdout cannot be reassigned).
+	if c.directStdoutAllowed && (callCtx == callCtxExprStmt || callCtx == callCtxGoDefer) {
+		if sc.isShadowed(helperStdoutWrite) || c.pkgBuiltinShadowed("string", helperStdoutWrite) {
+			return nil, false
+		}
+		commitFormatHelpers()
+		c.registerFmtDirectStdoutHelper()
 		return &ast.CallExpr{
-			Fun:  ast.NewIdent("print"),
-			Args: []ast.Expr{strExpr},
+			Fun:  ast.NewIdent(helperStdoutWrite),
+			Args: []ast.Expr{foldFmtTerms(terms)},
 		}, true
 	}
 
-	c.registerFmtWriteHelper()
+	// Default Go-spec-faithful path: write through os.Stdout.WriteString(s),
+	// preserving stdout fd, reassigned os.Stdout, short-write counts, and errors.
+	if !c.osAvailable {
+		return nil, false
+	}
+	if sc.isShadowed(helperFmtWrite) || c.pkgBuiltinShadowed("int", "string", "error", helperFmtWrite, helperOSAlias) {
+		return nil, false
+	}
+	commitFormatHelpers()
+	c.registerFmtOSWriteHelper()
 	return &ast.CallExpr{
 		Fun:  ast.NewIdent(helperFmtWrite),
-		Args: []ast.Expr{strExpr},
+		Args: []ast.Expr{foldFmtTerms(terms)},
 	}, true
 }
 
@@ -373,12 +386,19 @@ func stringLitExpr(s string) *ast.BasicLit {
 	}
 }
 
-func (c *pkgContext) registerFmtWriteHelper() {
+func (c *pkgContext) registerFmtOSWriteHelper() {
+	c.helpers.addImport(helperOSAlias, pkgPathOS)
 	c.helpers.add(helperFmtWrite, `func __llgo_spec_fmt_write(s string) (int, error) {
-	print(s)
-	return len(s), nil
+	return __llgo_spec_os.Stdout.WriteString(s)
 }
 `, primExprType(primInt), unknownExprType())
+}
+
+func (c *pkgContext) registerFmtDirectStdoutHelper() {
+	c.helpers.addImport("_", pkgPathUnsafe)
+	c.helpers.add(helperStdoutWrite, `//go:linkname __llgo_spec_stdout_write runtime.writeStdout
+func __llgo_spec_stdout_write(s string)
+`)
 }
 
 func (c *pkgContext) registerFmtIntHelper() {

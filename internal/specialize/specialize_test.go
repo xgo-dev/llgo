@@ -49,17 +49,32 @@ func formatASTFile(t *testing.T, fset *token.FileSet, f *ast.File) string {
 	return buf.String()
 }
 
-type zeroImporter struct{}
-
-func (zeroImporter) Import(path string) (*gotypes.Package, error) {
-	return nil, fmt.Errorf("unexpected import %q in zero-import check", path)
+type allowlistImporter struct {
+	allowed map[string]bool
+	base    gotypes.Importer
 }
 
-func typeCheckFiles(t *testing.T, pkgPath string, fset *token.FileSet, files []*ast.File, allowStdlib bool) {
+func (a allowlistImporter) Import(path string) (*gotypes.Package, error) {
+	if !a.allowed[path] {
+		return nil, fmt.Errorf("unexpected import %q in restricted type-check", path)
+	}
+	if path == "unsafe" {
+		return gotypes.Unsafe, nil
+	}
+	return a.base.Import(path)
+}
+
+func typeCheckFiles(t *testing.T, pkgPath string, fset *token.FileSet, files []*ast.File, allowedImports ...string) {
 	t.Helper()
-	var imp gotypes.Importer = zeroImporter{}
-	if allowStdlib {
+	var imp gotypes.Importer
+	if len(allowedImports) == 1 && allowedImports[0] == "*" {
 		imp = importer.Default()
+	} else {
+		allow := make(map[string]bool, len(allowedImports))
+		for _, p := range allowedImports {
+			allow[p] = true
+		}
+		imp = allowlistImporter{allowed: allow, base: importer.Default()}
 	}
 	cfg := gotypes.Config{Importer: imp}
 	if _, err := cfg.Check(pkgPath, fset, files, nil); err != nil {
@@ -71,7 +86,7 @@ func typeCheckFiles(t *testing.T, pkgPath string, fset *token.FileSet, files []*
 	}
 }
 
-func runGoProgram(t *testing.T, files map[string][]byte) string {
+func runGoProgram(t *testing.T, files map[string][]byte) (stdout, stderr string) {
 	t.Helper()
 	if runtime.GOARCH == "wasm" {
 		t.Skip("subprocess go run unavailable under wasm")
@@ -89,11 +104,13 @@ func runGoProgram(t *testing.T, files map[string][]byte) string {
 	cmd := exec.Command("go", "run", ".")
 	cmd.Dir = dir
 	cmd.Env = append(os.Environ(), "GOWORK=off")
-	out, err := cmd.CombinedOutput()
-	if err != nil {
-		t.Fatalf("go run failed: %v\n%s", err, string(out))
+	var outBuf, errBuf bytes.Buffer
+	cmd.Stdout = &outBuf
+	cmd.Stderr = &errBuf
+	if err := cmd.Run(); err != nil {
+		t.Fatalf("go run failed: %v\n--- stdout ---\n%s\n--- stderr ---\n%s", err, outBuf.String(), errBuf.String())
 	}
-	return string(out)
+	return outBuf.String(), errBuf.String()
 }
 
 func makeFmtStdGraph(entryImports []string) *packages.Graph {
@@ -193,6 +210,61 @@ func main() {
 	if !slices.Equal(res.PrunedImports, []string{"fmt"}) {
 		t.Fatalf("PrunedImports = %v, want [fmt]", res.PrunedImports)
 	}
+	if res.Stats.PackagesPruned != 3 {
+		t.Fatalf("PackagesPruned = %d, want 3 (fmt, reflect, strconv)", res.Stats.PackagesPruned)
+	}
+	for _, dead := range []string{"fmt", "reflect", "strconv"} {
+		if res.PrunedGraph.Node(dead) != nil {
+			t.Errorf("PrunedGraph unexpectedly retained %q", dead)
+		}
+	}
+	for _, kept := range []string{"example.com/app", "os", "io", "runtime"} {
+		if res.PrunedGraph.Node(kept) == nil {
+			t.Fatalf("PrunedGraph dropped required node %q", kept)
+		}
+	}
+	if strings.Contains(string(res.Overlays["main.go"]), `"fmt"`) {
+		t.Fatalf("rewritten main.go still contains fmt import:\n%s", string(res.Overlays["main.go"]))
+	}
+
+	// Verify rewritten package type-checks with ONLY "os" imported (no fmt/reflect/strconv).
+	typeCheckFiles(t, "example.com/app", res.FileSet, res.Files, "os")
+
+	// Verify original and specialized programs produce identical stdout and empty stderr.
+	wantOut, wantErr := runGoProgram(t, map[string][]byte{"main.go": []byte(src)})
+	gotOut, gotErr := runGoProgram(t, res.Overlays)
+	if gotOut != wantOut || gotErr != wantErr || gotErr != "" {
+		t.Fatalf("stream mismatch:\n--- got stdout ---\n%s\n--- want stdout ---\n%s\n--- got stderr ---\n%s\n--- want stderr ---\n%s",
+			gotOut, wantOut, gotErr, wantErr)
+	}
+}
+
+func TestFmtSprintOnlyPrunesOS(t *testing.T) {
+	const src = `package main
+
+import "fmt"
+
+func formatMsg(name string, n int, ok bool) string {
+	return fmt.Sprintf("name=%s n=%d ok=%t", name, n, ok) + "|" + fmt.Sprint("x", 1, true)
+}
+
+func main() {
+	_ = formatMsg("llgo", 7, true)
+}
+`
+	fset, files := parseTestFiles(t, map[string]string{"main.go": src})
+	g := makeFmtStdGraph([]string{"fmt", "runtime"})
+
+	res, err := AnalyzeAndRewrite(fset, g, "example.com/app", files, DefaultOptions(nil))
+	if err != nil {
+		t.Fatalf("AnalyzeAndRewrite failed: %v", err)
+	}
+	if res.Stats.FmtCallsRewritten != 2 {
+		t.Fatalf("FmtCallsRewritten = %d, want 2", res.Stats.FmtCallsRewritten)
+	}
+	if !slices.Equal(res.PrunedImports, []string{"fmt"}) {
+		t.Fatalf("PrunedImports = %v, want [fmt]", res.PrunedImports)
+	}
 	if res.Stats.PackagesPruned != 5 {
 		t.Fatalf("PackagesPruned = %d, want 5 (fmt, reflect, strconv, os, io)", res.Stats.PackagesPruned)
 	}
@@ -201,23 +273,224 @@ func main() {
 			t.Errorf("PrunedGraph unexpectedly retained %q", dead)
 		}
 	}
-	if res.PrunedGraph.Node("example.com/app") == nil || res.PrunedGraph.Node("runtime") == nil {
-		t.Fatal("PrunedGraph dropped required entry or runtime node")
-	}
-	if strings.Contains(string(res.Overlays["main.go"]), `"fmt"`) {
-		t.Fatalf("rewritten main.go still contains fmt import:\n%s", string(res.Overlays["main.go"]))
-	}
+	// Sprint-only specialization needs zero imports (not even os).
+	typeCheckFiles(t, "example.com/app", res.FileSet, res.Files)
+}
 
-	// Verify rewritten package type-checks with ZERO imports.
-	typeCheckFiles(t, "example.com/app", res.FileSet, res.Files, false)
+func TestFmtStdoutReassignAndWriteErrorParity(t *testing.T) {
+	const src = `package main
 
-	// Verify original and specialized programs produce identical output.
-	wantOut := runGoProgram(t, map[string][]byte{"main.go": []byte(src)})
-	gotOut := runGoProgram(t, res.Overlays)
-	if gotOut != wantOut {
-		t.Fatalf("output mismatch:\n--- got ---\n%s\n--- want ---\n%s\n--- rewritten main.go ---\n%s",
-			gotOut, wantOut, string(res.Overlays["main.go"]))
+import (
+	"fmt"
+	"io"
+	"os"
+)
+
+func main() {
+	// 1. Default stdout write.
+	fmt.Println("direct-stdout")
+
+	// 2. Reassigned os.Stdout must capture specialized fmt.Print* output.
+	orig := os.Stdout
+	r, w, err := os.Pipe()
+	if err != nil {
+		panic(err)
 	}
+	os.Stdout = w
+	n1, err1 := fmt.Println("redirected")
+	n2, err2 := fmt.Printf("rev=%d\n", 7)
+	_ = w.Close()
+	captured, readErr := io.ReadAll(r)
+	_ = r.Close()
+	os.Stdout = orig
+	if readErr != nil || err1 != nil || err2 != nil {
+		panic("unexpected pipe error")
+	}
+	fmt.Printf("captured=%s n1=%d n2=%d\n", string(captured), n1, n2)
+
+	// 3. Closed os.Stdout must return a non-nil write error and 0 bytes.
+	r2, w2, err := os.Pipe()
+	if err != nil {
+		panic(err)
+	}
+	_ = r2.Close()
+	_ = w2.Close()
+	os.Stdout = w2
+	n3, err3 := fmt.Println("must-fail")
+	os.Stdout = orig
+	fmt.Printf("closed n=%d hasErr=%t\n", n3, err3 != nil)
+}
+`
+	fset, files := parseTestFiles(t, map[string]string{"main.go": src})
+	g := makeFmtStdGraph([]string{"fmt", "io", "os", "runtime"})
+
+	res, err := AnalyzeAndRewrite(fset, g, "example.com/app", files, DefaultOptions(nil))
+	if err != nil {
+		t.Fatalf("AnalyzeAndRewrite failed: %v", err)
+	}
+	if !slices.Equal(res.PrunedImports, []string{"fmt"}) {
+		t.Fatalf("PrunedImports = %v, want [fmt]", res.PrunedImports)
+	}
+	if res.PrunedGraph.Node("fmt") != nil || res.PrunedGraph.Node("reflect") != nil || res.PrunedGraph.Node("strconv") != nil {
+		t.Fatal("expected fmt, reflect, and strconv to be pruned")
+	}
+	if res.PrunedGraph.Node("os") == nil {
+		t.Fatal("expected os to be preserved")
+	}
+	typeCheckFiles(t, "example.com/app", res.FileSet, res.Files, "io", "os")
+
+	wantOut, wantErr := runGoProgram(t, map[string][]byte{"main.go": []byte(src)})
+	gotOut, gotErr := runGoProgram(t, res.Overlays)
+	if gotOut != wantOut || gotErr != wantErr || gotErr != "" {
+		t.Fatalf("stdout/error parity mismatch:\n--- got stdout ---\n%s\n--- want stdout ---\n%s\n--- got stderr ---\n%s\n--- want stderr ---\n%s",
+			gotOut, wantOut, gotErr, wantErr)
+	}
+	if !strings.Contains(gotOut, "captured=redirected\nrev=7\n n1=11 n2=6\n") || !strings.Contains(gotOut, "closed n=0 hasErr=true\n") {
+		t.Fatalf("unexpected stdout content:\n%s", gotOut)
+	}
+}
+
+func TestFmtDirectStdoutOptIn(t *testing.T) {
+	t.Run("DiscardedCallsNoOSPrunesAll", func(t *testing.T) {
+		const src = `package main
+
+import "fmt"
+
+func main() {
+	fmt.Println("hello")
+	fmt.Printf("rev=%d\n", 1)
+	defer fmt.Println("done")
+}
+`
+		fset, files := parseTestFiles(t, map[string]string{"main.go": src})
+		g := makeFmtStdGraph([]string{"fmt", "runtime"})
+		opts := DefaultOptions(nil)
+		opts.DirectStdout = true
+
+		res, err := AnalyzeAndRewrite(fset, g, "example.com/app", files, opts)
+		if err != nil {
+			t.Fatalf("AnalyzeAndRewrite failed: %v", err)
+		}
+		if res.Stats.FmtCallsRewritten != 3 {
+			t.Fatalf("FmtCallsRewritten = %d, want 3", res.Stats.FmtCallsRewritten)
+		}
+		if !slices.Equal(res.PrunedImports, []string{"fmt"}) {
+			t.Fatalf("PrunedImports = %v, want [fmt]", res.PrunedImports)
+		}
+		if res.Stats.PackagesPruned != 5 {
+			t.Fatalf("PackagesPruned = %d, want 5 (fmt, reflect, strconv, os, io)", res.Stats.PackagesPruned)
+		}
+		for _, dead := range []string{"fmt", "reflect", "strconv", "os", "io"} {
+			if res.PrunedGraph.Node(dead) != nil {
+				t.Errorf("PrunedGraph unexpectedly retained %q", dead)
+			}
+		}
+		helperSrc := string(res.Overlays["zz_llgo_specialize_gen.go"])
+		if !strings.Contains(helperSrc, "//go:linkname __llgo_spec_stdout_write runtime.writeStdout") {
+			t.Fatalf("expected runtime.writeStdout linkname in helper:\n%s", helperSrc)
+		}
+		if strings.Contains(helperSrc, `"os"`) {
+			t.Fatalf("DirectStdout helper unexpectedly imported os:\n%s", helperSrc)
+		}
+		// Only _ "unsafe" (for //go:linkname) remains; no fmt/os/reflect/strconv.
+		typeCheckFiles(t, "example.com/app", res.FileSet, res.Files, "unsafe")
+	})
+
+	t.Run("ValueReturnFallsBackToOS", func(t *testing.T) {
+		const src = `package main
+
+import "fmt"
+
+func main() {
+	n, err := fmt.Println("counted")
+	_, _ = n, err
+}
+`
+		fset, files := parseTestFiles(t, map[string]string{"main.go": src})
+		g := makeFmtStdGraph([]string{"fmt", "runtime"})
+		opts := DefaultOptions(nil)
+		opts.DirectStdout = true
+
+		res, err := AnalyzeAndRewrite(fset, g, "example.com/app", files, opts)
+		if err != nil {
+			t.Fatalf("AnalyzeAndRewrite failed: %v", err)
+		}
+		helperSrc := string(res.Overlays["zz_llgo_specialize_gen.go"])
+		if strings.Contains(helperSrc, "runtime.writeStdout") {
+			t.Fatalf("value-returning fmt.Println must not use runtime.writeStdout:\n%s", helperSrc)
+		}
+		if !strings.Contains(helperSrc, "__llgo_spec_os.Stdout.WriteString") {
+			t.Fatalf("expected os.Stdout.WriteString fallback:\n%s", helperSrc)
+		}
+		if res.PrunedGraph.Node("os") == nil {
+			t.Fatal("expected os node to remain in PrunedGraph")
+		}
+		typeCheckFiles(t, "example.com/app", res.FileSet, res.Files, "os")
+	})
+
+	t.Run("NonFmtImportsOSBlocksDirectStdout", func(t *testing.T) {
+		const src = `package main
+
+import "fmt"
+
+func main() {
+	fmt.Println("hello")
+}
+`
+		fset, files := parseTestFiles(t, map[string]string{"main.go": src})
+		g := makeFmtStdGraph([]string{"example.com/dep", "fmt", "runtime"})
+		dep := &packages.GraphNode{ID: "example.com/dep", PkgPath: "example.com/dep", Imports: []string{"os"}}
+		g.Nodes[dep.ID] = dep
+		opts := DefaultOptions(nil)
+		opts.DirectStdout = true
+
+		res, err := AnalyzeAndRewrite(fset, g, "example.com/app", files, opts)
+		if err != nil {
+			t.Fatalf("AnalyzeAndRewrite failed: %v", err)
+		}
+		helperSrc := string(res.Overlays["zz_llgo_specialize_gen.go"])
+		if strings.Contains(helperSrc, "runtime.writeStdout") {
+			t.Fatalf("non-fmt os importer must block runtime.writeStdout:\n%s", helperSrc)
+		}
+		if !strings.Contains(helperSrc, "__llgo_spec_os.Stdout.WriteString") {
+			t.Fatalf("expected os.Stdout.WriteString fallback:\n%s", helperSrc)
+		}
+		typeCheckFiles(t, "example.com/app", res.FileSet, res.Files, "os")
+	})
+
+	t.Run("DefaultModeWithoutOSInGraphFallsBack", func(t *testing.T) {
+		const src = `package main
+
+import "fmt"
+
+func main() {
+	fmt.Println("hello")
+}
+`
+		fset, files := parseTestFiles(t, map[string]string{"main.go": src})
+		mainNode := &packages.GraphNode{ID: "example.com/app", PkgPath: "example.com/app", GoFiles: []string{"main.go"}, Imports: []string{"fmt"}}
+		fmtNode := &packages.GraphNode{ID: "fmt", PkgPath: "fmt", Imports: []string{"reflect"}}
+		reflectNode := &packages.GraphNode{ID: "reflect", PkgPath: "reflect"}
+		g := &packages.Graph{
+			Roots: []*packages.GraphNode{mainNode},
+			Nodes: map[string]*packages.GraphNode{
+				mainNode.ID:    mainNode,
+				fmtNode.ID:     fmtNode,
+				reflectNode.ID: reflectNode,
+			},
+		}
+
+		res, err := AnalyzeAndRewrite(fset, g, "example.com/app", files, DefaultOptions(nil))
+		if err != nil {
+			t.Fatalf("AnalyzeAndRewrite failed: %v", err)
+		}
+		if res.Stats.FmtCallsRewritten != 0 || res.Changed() {
+			t.Fatalf("expected fallback when os is absent from graph, got stats=%+v", res.Stats)
+		}
+		if res.PrunedGraph != g {
+			t.Fatal("expected original graph on fallback")
+		}
+	})
 }
 
 func TestFmtNegativeSafety(t *testing.T) {
@@ -259,13 +532,31 @@ func main() {
 			wantKeepFmtNode: true,
 		},
 		{
-			name: "ShadowedBuiltinPrint",
+			name: "ShadowedBuiltinError",
 			src: `package main
 import "fmt"
-func print(x int) {}
+type error int
 func main() {
-	print(1)
+	var _ error = 1
 	fmt.Println("hello")
+}
+`,
+			wantRewrites:    0,
+			wantKeepFmtNode: true,
+		},
+		{
+			name: "ShadowedBuiltinLenBlocksIntUintHelpers",
+			src: `package main
+import "fmt"
+func len(x int) int { return x }
+func main() {
+	n := 42
+	u := uint64(99)
+	_ = len(n)
+	fmt.Printf("%d\n", n)
+	fmt.Printf("%d\n", u)
+	_ = fmt.Sprintf("%d", n)
+	_ = fmt.Sprintf("%d", u)
 }
 `,
 			wantRewrites:    0,
@@ -389,6 +680,32 @@ func main() {
 			wantKeepFmtNode: true,
 		},
 		{
+			name: "DiscardedSprintExprStmtNotRewritten",
+			src: `package main
+import "fmt"
+func main() {
+	fmt.Sprintf("x = %d", 1)
+	fmt.Sprint("a", 1)
+	fmt.Sprintln("b", 2)
+}
+`,
+			wantRewrites:    0,
+			wantKeepFmtNode: true,
+		},
+		{
+			name: "MixedDiscardedSprintAndPrintlnCompiles",
+			src: `package main
+import "fmt"
+func main() {
+	fmt.Sprintf("x = %d", 1)
+	fmt.Println("ok")
+}
+`,
+			wantRewrites:    1,
+			wantPruned:      nil,
+			wantKeepFmtNode: true,
+		},
+		{
 			name: "MixedSafeAndUnsupportedKeepsFmt",
 			src: `package main
 import "fmt"
@@ -423,7 +740,14 @@ func main() {
 				t.Fatal("PrunedGraph unexpectedly dropped fmt")
 			}
 			if tc.name != "LinknameReference" {
-				typeCheckFiles(t, "example.com/app", res.FileSet, res.Files, true)
+				typeCheckFiles(t, "example.com/app", res.FileSet, res.Files, "*")
+			}
+			if tc.name == "DiscardedSprintExprStmtNotRewritten" || tc.name == "MixedDiscardedSprintAndPrintlnCompiles" || tc.name == "ShadowedBuiltinLenBlocksIntUintHelpers" {
+				wantOut, wantErr := runGoProgram(t, map[string][]byte{"main.go": []byte(tc.src)})
+				gotOut, gotErr := runGoProgram(t, res.Overlays)
+				if gotOut != wantOut || gotErr != wantErr {
+					t.Fatalf("runtime mismatch:\ngot stdout=%q stderr=%q\nwant stdout=%q stderr=%q", gotOut, gotErr, wantOut, wantErr)
+				}
 			}
 		})
 	}
@@ -469,7 +793,7 @@ func main() {
 	if res.PrunedGraph.Node("fmt") == nil {
 		t.Fatal("PrunedGraph dropped fmt despite surviving use in b.go")
 	}
-	typeCheckFiles(t, "example.com/app", res.FileSet, res.Files, true)
+	typeCheckFiles(t, "example.com/app", res.FileSet, res.Files, "*")
 }
 
 func TestNonFmtAliasNotTouched(t *testing.T) {
@@ -567,13 +891,13 @@ func main() {
 	}
 
 	// Verify rewritten code type-checks with ZERO imports.
-	typeCheckFiles(t, "example.com/app", res.FileSet, res.Files, false)
+	typeCheckFiles(t, "example.com/app", res.FileSet, res.Files)
 
 	// Verify runtime behavior (including single-evaluation and short-slice panic) matches stdlib.
-	wantOut := runGoProgram(t, map[string][]byte{"main.go": []byte(src)})
-	gotOut := runGoProgram(t, res.Overlays)
-	if gotOut != wantOut {
-		t.Fatalf("binary output mismatch:\n--- got ---\n%s\n--- want ---\n%s", gotOut, wantOut)
+	wantOut, wantErr := runGoProgram(t, map[string][]byte{"main.go": []byte(src)})
+	gotOut, gotErr := runGoProgram(t, res.Overlays)
+	if gotOut != wantOut || gotErr != wantErr {
+		t.Fatalf("binary output mismatch:\ngot stdout=%q stderr=%q\nwant stdout=%q stderr=%q", gotOut, gotErr, wantOut, wantErr)
 	}
 }
 
@@ -858,13 +1182,13 @@ func main() {
 	}
 
 	// Verify rewritten code type-checks with ZERO imports.
-	typeCheckFiles(t, "example.com/app", res.FileSet, res.Files, false)
+	typeCheckFiles(t, "example.com/app", res.FileSet, res.Files)
 
 	// Verify byte-for-byte JSON parity against stdlib encoding/json.Marshal.
-	wantOut := runGoProgram(t, map[string][]byte{"main.go": []byte(src)})
-	gotOut := runGoProgram(t, res.Overlays)
-	if gotOut != wantOut {
-		t.Fatalf("JSON output mismatch:\n--- got ---\n%s\n--- want ---\n%s", gotOut, wantOut)
+	wantOut, wantErr := runGoProgram(t, map[string][]byte{"main.go": []byte(src)})
+	gotOut, gotErr := runGoProgram(t, res.Overlays)
+	if gotOut != wantOut || gotErr != wantErr {
+		t.Fatalf("JSON output mismatch:\ngot stdout=%q stderr=%q\nwant stdout=%q stderr=%q", gotOut, gotErr, wantOut, wantErr)
 	}
 
 	// Verify invalid UTF-8 is escaped to valid JSON (\ufffd) cleanly.
@@ -957,7 +1281,7 @@ func main() {
 			if res.PrunedGraph.Node("encoding/json") == nil || res.PrunedGraph.Node("reflect") == nil {
 				t.Fatal("encoding/json or reflect was unexpectedly pruned")
 			}
-			typeCheckFiles(t, "example.com/app", res.FileSet, res.Files, true)
+			typeCheckFiles(t, "example.com/app", res.FileSet, res.Files, "*")
 		})
 	}
 }
@@ -1032,8 +1356,9 @@ func main() {
 			Imports: []string{"example.com/side", "fmt"},
 		}
 		sideNode := &packages.GraphNode{ID: "example.com/side", PkgPath: "example.com/side"}
-		fmtNode := &packages.GraphNode{ID: "fmt", PkgPath: "fmt", Imports: []string{"reflect"}}
+		fmtNode := &packages.GraphNode{ID: "fmt", PkgPath: "fmt", Imports: []string{"reflect", "os"}}
 		reflectNode := &packages.GraphNode{ID: "reflect", PkgPath: "reflect"}
+		osNode := &packages.GraphNode{ID: "os", PkgPath: "os"}
 
 		g := &packages.Graph{
 			Roots: []*packages.GraphNode{mainNode},
@@ -1042,6 +1367,7 @@ func main() {
 				sideNode.ID:    sideNode,
 				fmtNode.ID:     fmtNode,
 				reflectNode.ID: reflectNode,
+				osNode.ID:      osNode,
 			},
 		}
 
@@ -1052,8 +1378,8 @@ func main() {
 		if res.PrunedGraph.Node("fmt") != nil || res.PrunedGraph.Node("reflect") != nil {
 			t.Fatal("expected dead fmt and reflect to be pruned")
 		}
-		if res.PrunedGraph.Node("example.com/side") == nil {
-			t.Fatal("side-effect import was dropped")
+		if res.PrunedGraph.Node("example.com/side") == nil || res.PrunedGraph.Node("os") == nil {
+			t.Fatal("side-effect import or os was dropped")
 		}
 		if !strings.Contains(string(res.Overlays["main.go"]), `_ "example.com/side"`) {
 			t.Fatalf("rewritten source dropped blank side-effect import:\n%s", string(res.Overlays["main.go"]))
@@ -1077,8 +1403,9 @@ func main() {
 			Imports: []string{"fmt"},
 		}
 		sideNode := &packages.GraphNode{ID: "example.com/side", PkgPath: "example.com/side"}
-		fmtNode := &packages.GraphNode{ID: "fmt", PkgPath: "fmt", Imports: []string{"reflect"}}
+		fmtNode := &packages.GraphNode{ID: "fmt", PkgPath: "fmt", Imports: []string{"reflect", "os"}}
 		reflectNode := &packages.GraphNode{ID: "reflect", PkgPath: "reflect"}
+		osNode := &packages.GraphNode{ID: "os", PkgPath: "os"}
 
 		g := &packages.Graph{
 			Roots: []*packages.GraphNode{appNode, testRoot},
@@ -1088,6 +1415,7 @@ func main() {
 				sideNode.ID:    sideNode,
 				fmtNode.ID:     fmtNode,
 				reflectNode.ID: reflectNode,
+				osNode.ID:      osNode,
 			},
 		}
 
@@ -1095,8 +1423,8 @@ func main() {
 		if err != nil {
 			t.Fatalf("AnalyzeAndRewrite failed: %v", err)
 		}
-		if res.PrunedGraph.Node("fmt") == nil || res.PrunedGraph.Node("reflect") == nil {
-			t.Fatal("multi-root graph dropped fmt still imported by test root")
+		if res.PrunedGraph.Node("fmt") == nil || res.PrunedGraph.Node("reflect") == nil || res.PrunedGraph.Node("os") == nil {
+			t.Fatal("multi-root graph dropped fmt or its dependencies still imported by test root")
 		}
 		if res.Stats.PackagesPruned != 0 {
 			t.Fatalf("PackagesPruned = %d, want 0", res.Stats.PackagesPruned)
@@ -1158,15 +1486,18 @@ func main() {
 		if !slices.Equal(res.PrunedImports, []string{"encoding/binary", "fmt"}) {
 			t.Fatalf("PrunedImports = %v, want [encoding/binary fmt]", res.PrunedImports)
 		}
-		if res.Stats.PackagesPruned != 4 {
-			t.Fatalf("PackagesPruned = %d, want 4", res.Stats.PackagesPruned)
+		if res.Stats.PackagesPruned != 3 {
+			t.Fatalf("PackagesPruned = %d, want 3 (encoding/binary, fmt, reflect)", res.Stats.PackagesPruned)
 		}
-		typeCheckFiles(t, "example.com/app", res.FileSet, res.Files, false)
+		if res.PrunedGraph.Node("os") == nil {
+			t.Fatal("expected os node preserved for fmt.Print* stdout writes")
+		}
+		typeCheckFiles(t, "example.com/app", res.FileSet, res.Files, "os")
 
-		wantOut := runGoProgram(t, map[string][]byte{"main.go": []byte(src)})
-		gotOut := runGoProgram(t, res.Overlays)
-		if gotOut != wantOut {
-			t.Fatalf("output mismatch:\n--- got ---\n%s\n--- want ---\n%s", gotOut, wantOut)
+		wantOut, wantErr := runGoProgram(t, map[string][]byte{"main.go": []byte(src)})
+		gotOut, gotErr := runGoProgram(t, res.Overlays)
+		if gotOut != wantOut || gotErr != wantErr {
+			t.Fatalf("output mismatch:\ngot stdout=%q stderr=%q\nwant stdout=%q stderr=%q", gotOut, gotErr, wantOut, wantErr)
 		}
 	})
 
@@ -1206,7 +1537,7 @@ func main() {
 		}
 	})
 
-	t.Run("DisabledOptionsAndEmptyFiles", func(t *testing.T) {
+	t.Run("NoOpFastPathAndDisabledOptions", func(t *testing.T) {
 		resEmpty, err := AnalyzeAndRewrite(nil, nil, "example.com/empty", nil, DefaultOptions(nil))
 		if err != nil {
 			t.Fatalf("empty AnalyzeAndRewrite failed: %v", err)
@@ -1215,13 +1546,35 @@ func main() {
 			t.Fatalf("unexpected non-empty result: %+v", resEmpty)
 		}
 
+		// No enabled target package imported -> zero-clone fast path.
+		fsetNoTarget, filesNoTarget := parseTestFiles(t, map[string]string{
+			"main.go": "package main\nimport \"strings\"\nfunc main() { _ = strings.TrimSpace(\" hi \") }\n",
+		})
+		gNoTarget := &packages.Graph{
+			Roots: []*packages.GraphNode{{ID: "example.com/app", PkgPath: "example.com/app", Imports: []string{"strings"}}},
+			Nodes: map[string]*packages.GraphNode{
+				"example.com/app": {ID: "example.com/app", PkgPath: "example.com/app", Imports: []string{"strings"}},
+				"strings":         {ID: "strings", PkgPath: "strings"},
+			},
+		}
+		resFast, err := AnalyzeAndRewrite(fsetNoTarget, gNoTarget, "example.com/app", filesNoTarget, DefaultOptions(nil))
+		if err != nil {
+			t.Fatalf("fast-path AnalyzeAndRewrite failed: %v", err)
+		}
+		if resFast.Changed() || resFast.PrunedGraph != gNoTarget || len(resFast.Overlays) != 0 {
+			t.Fatalf("expected untouched fast-path result, got changed=%v overlays=%d", resFast.Changed(), len(resFast.Overlays))
+		}
+		if len(resFast.Files) != 1 || resFast.Files[0] != filesNoTarget[0] {
+			t.Fatal("expected no-op fast path to avoid unnecessary clone/reparse")
+		}
+
 		fset, files := parseTestFiles(t, map[string]string{"main.go": "package main\nimport \"fmt\"\nfunc main() { fmt.Println(\"hi\") }\n"})
 		g := makeFmtStdGraph([]string{"fmt"})
 		resOff, err := AnalyzeAndRewrite(fset, g, "example.com/app", files, Options{})
 		if err != nil {
 			t.Fatalf("disabled AnalyzeAndRewrite failed: %v", err)
 		}
-		if resOff.Changed() || resOff.PrunedGraph != g {
+		if resOff.Changed() || resOff.PrunedGraph != g || len(resOff.Overlays) != 0 {
 			t.Fatal("expected Options{} to preserve original graph with zero changes")
 		}
 	})
@@ -1314,7 +1667,7 @@ func main() {
 		}
 	}
 
-	// Changing options must change SpecHash.
+	// Changing options (Target or DirectStdout) must change SpecHash.
 	altOpts := DefaultOptions(&target.Spec{Name: "darwin-arm64", GOOS: "darwin", GOARCH: "arm64"})
 	alt, err := AnalyzeAndRewrite(fset, g, "example.com/app", files, altOpts)
 	if err != nil {
@@ -1322,6 +1675,15 @@ func main() {
 	}
 	if alt.SpecHash == first.SpecHash {
 		t.Fatal("SpecHash did not change when Target changed")
+	}
+	directOpts := opts
+	directOpts.DirectStdout = true
+	directRes, err := AnalyzeAndRewrite(fset, g, "example.com/app", files, directOpts)
+	if err != nil {
+		t.Fatalf("directOpts AnalyzeAndRewrite failed: %v", err)
+	}
+	if directRes.SpecHash == first.SpecHash {
+		t.Fatal("SpecHash did not change when DirectStdout changed")
 	}
 
 	// MaxRewrites cap: rewriting only 1 of 2 fmt calls must keep fmt unpruned.
@@ -1339,5 +1701,5 @@ func main() {
 	if capped.PrunedGraph.Node("fmt") == nil {
 		t.Fatal("capped PrunedGraph unexpectedly dropped fmt")
 	}
-	typeCheckFiles(t, "example.com/app", capped.FileSet, capped.Files, true)
+	typeCheckFiles(t, "example.com/app", capped.FileSet, capped.Files, "*")
 }
