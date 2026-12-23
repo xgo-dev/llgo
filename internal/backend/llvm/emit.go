@@ -2627,13 +2627,13 @@ func (e *emitter) emitInlineAsm(fs *funcState, v *lir.Value) error {
 	e.out.WriteString("call ")
 	e.out.WriteString(retTy)
 	e.out.WriteString(" asm ")
-	if v.Flags&FlagSideEffect != 0 || v.Type().Kind() == lir.PhysVoid || v.NumArgs() == 0 {
+	if v.Flags&FlagSideEffect != 0 || v.AuxInt&(1<<0) != 0 || v.Type().Kind() == lir.PhysVoid || v.NumArgs() == 0 {
 		e.out.WriteString("sideeffect ")
 	}
-	if v.Flags&FlagAlignStack != 0 {
+	if v.Flags&FlagAlignStack != 0 || v.AuxInt&(1<<1) != 0 {
 		e.out.WriteString("alignstack ")
 	}
-	if v.Flags&FlagIntelDialect != 0 {
+	if v.Flags&FlagIntelDialect != 0 || v.AuxInt&(1<<2) != 0 {
 		e.out.WriteString("inteldialect ")
 	}
 	e.out.WriteByte('"')
