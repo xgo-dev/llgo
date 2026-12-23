@@ -783,5 +783,5 @@ func NewFactsFromSummariesWithOptions(summaries []*goir.RawSummary, opts PlanOpt
 // Functions with HasIndirectCall == true (unknown function-value targets) conservatively
 // propagate MaySafepoint = true and MaySuspend = true.
 func Analyze(summaries []*goir.RawSummary, opts PlanOptions) *ProgramFacts {
-	panic("not implemented")
+	return runAnalyze(summaries, opts)
 }
