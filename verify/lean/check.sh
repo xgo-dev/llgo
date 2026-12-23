@@ -104,6 +104,8 @@ required = {
         "LLGoNewGen.Escape.no_escape_sound",
         "LLGoNewGen.Escape.slot_reuse_cycle_sound",
         "LLGoNewGen.Escape.slot_reuse_stale_counterexample",
+        "LLGoNewGen.Escape.cross_suspend_stack_sound",
+        "LLGoNewGen.Escape.cross_suspend_dangling_counterexample",
     ],
     "KeepSucc.lean": [
         "LLGoNewGen.KeepSucc.filterNotDrop_length_eq",
@@ -124,6 +126,7 @@ required = {
     ],
     "SlotAlloc.lean": [
         "LLGoNewGen.SlotAlloc.coloring_yields_valid_plan",
+        "LLGoNewGen.SlotAlloc.compatible_coloring_yields_valid_plan",
         "LLGoNewGen.SlotAlloc.linear_fallback_yields_valid_plan",
         "LLGoNewGen.SlotAlloc.disjoint_roots_reuse_slot_valid",
         "LLGoNewGen.SlotAlloc.missing_root_invalid",
