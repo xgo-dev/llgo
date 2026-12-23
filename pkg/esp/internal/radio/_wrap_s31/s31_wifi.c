@@ -1637,9 +1637,12 @@ int32_t llgo_wifi_iface_gate(int32_t setbits) {
         /* byte 48 = the station-active flag the ROM rx classifier
          * requires for the delivery branch (ProcessRxSucData 0x2f8395fe:
          * only "b48==1 && desc->3 bit7" reaches IndicateFrame); byte 49
-         * = the per-iface enable bits for ic_interface_enabled. */
+         * = the per-iface enable bits for ic_interface_enabled. The
+         * reference build runs 0x01 (station only) - raising the nan/
+         * prom vif bits here re-poisons the routing every poll, so
+         * only the station bit goes in. */
         *b48 = 1u;
-        *b49 = (uint8_t)(old49 | 0x07u);
+        *b49 = (uint8_t)(old49 | 0x01u);
     }
     return (int32_t)((old48 & 0xff) | ((uint32_t)(*b49) << 8));
 }
