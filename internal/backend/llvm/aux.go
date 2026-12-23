@@ -15,18 +15,25 @@ const (
 )
 
 // Instruction flags carried in lir.Value.Flags.
+// Lower bits [0..7] match internal/lir/op.go (FlagVolatile..FlagInlined);
+// backend-specific flags occupy bits [8..14] below the [16..23] alignment field.
 const (
-	FlagVolatile     uint32 = 1 << iota // Volatile memory/atomic/bulk-mem access
-	FlagInBounds                        // getelementptr inbounds
-	FlagMustTail                        // musttail call
-	FlagNoUnwind                        // Call/invoke cannot unwind
-	FlagTail                            // tail call hint
-	FlagSideEffect                      // Inline asm has observable side effects
-	FlagAlignStack                      // Inline asm requires aligned stack
-	FlagIntelDialect                    // Inline asm uses Intel syntax dialect
-	FlagWeakCmpXchg                     // Weak atomic cmpxchg
-	FlagCleanup                         // Landingpad cleanup clause only (no catch-all)
-	FlagTypedGEP                        // OpGEP AuxInt encodes aggregate TypeID for multi-index GEP
+	FlagVolatile uint32 = 1 << iota // Volatile memory/atomic/bulk-mem access (bit 0)
+	FlagInBounds                    // getelementptr inbounds (bit 1)
+	FlagMustTail                    // musttail call (bit 2)
+	FlagNoUnwind                    // Call/invoke cannot unwind (bit 3)
+)
+
+// Backend-specific instruction flags occupying bits [8..14] (strictly above
+// lir.Flag* bits [0..7] and strictly below the [16..23] alignment field).
+const (
+	FlagTail         uint32 = 1 << (8 + iota) // tail call hint (bit 8)
+	FlagSideEffect                            // Inline asm has observable side effects (bit 9)
+	FlagAlignStack                            // Inline asm requires aligned stack (bit 10)
+	FlagIntelDialect                          // Inline asm uses Intel syntax dialect (bit 11)
+	FlagWeakCmpXchg                           // Weak atomic cmpxchg (bit 12)
+	FlagCleanup                               // Landingpad cleanup clause only (no catch-all) (bit 13)
+	FlagTypedGEP                              // OpGEP AuxInt encodes aggregate TypeID for multi-index GEP (bit 14)
 )
 
 const (
@@ -61,20 +68,20 @@ func DecodeAlignFlag(flags uint32) int64 {
 	return int64(1) << (enc - 1)
 }
 
-// ICmpPred encodes integer comparison predicates in OpICmp.AuxInt.
+// ICmpPred encodes integer comparison predicates in OpICmp.AuxInt, matching internal/lir/op.go.
 type ICmpPred int64
 
 const (
-	ICmpEQ  ICmpPred = iota // eq
-	ICmpNE                  // ne
-	ICmpUGT                 // ugt
-	ICmpUGE                 // uge
-	ICmpULT                 // ult
-	ICmpULE                 // ule
-	ICmpSGT                 // sgt
-	ICmpSGE                 // sge
-	ICmpSLT                 // slt
-	ICmpSLE                 // sle
+	ICmpEQ  ICmpPred = iota // 0: eq
+	ICmpNE                  // 1: ne
+	ICmpSLT                 // 2: slt
+	ICmpSLE                 // 3: sle
+	ICmpSGT                 // 4: sgt
+	ICmpSGE                 // 5: sge
+	ICmpULT                 // 6: ult
+	ICmpULE                 // 7: ule
+	ICmpUGT                 // 8: ugt
+	ICmpUGE                 // 9: uge
 )
 
 func (p ICmpPred) llvmName() (string, error) {
@@ -113,26 +120,26 @@ func parseICmpSym(sym string) (string, bool) {
 	}
 }
 
-// FCmpPred encodes floating-point comparison predicates in OpFCmp.AuxInt.
+// FCmpPred encodes floating-point comparison predicates in OpFCmp.AuxInt, matching internal/lir/op.go.
 type FCmpPred int64
 
 const (
-	FCmpOEQ   FCmpPred = iota // oeq
-	FCmpOGT                   // ogt
-	FCmpOGE                   // oge
-	FCmpOLT                   // olt
-	FCmpOLE                   // ole
-	FCmpONE                   // one
-	FCmpORD                   // ord
-	FCmpUNO                   // uno
-	FCmpUEQ                   // ueq
-	FCmpUGT                   // ugt
-	FCmpUGE                   // uge
-	FCmpULT                   // ult
-	FCmpULE                   // ule
-	FCmpUNE                   // une
-	FCmpFalse                 // false
-	FCmpTrue                  // true
+	FCmpOEQ   FCmpPred = iota // 0: oeq
+	FCmpONE                   // 1: one
+	FCmpOLT                   // 2: olt
+	FCmpOLE                   // 3: ole
+	FCmpOGT                   // 4: ogt
+	FCmpOGE                   // 5: oge
+	FCmpORD                   // 6: ord
+	FCmpUNO                   // 7: uno
+	FCmpUEQ                   // 8: ueq
+	FCmpUGT                   // 9: ugt
+	FCmpUGE                   // 10: uge
+	FCmpULT                   // 11: ult
+	FCmpULE                   // 12: ule
+	FCmpUNE                   // 13: une
+	FCmpFalse                 // 14: false
+	FCmpTrue                  // 15: true
 )
 
 func (p FCmpPred) llvmName() (string, error) {
@@ -184,17 +191,16 @@ func parseFCmpSym(sym string) (string, bool) {
 	}
 }
 
-// AtomicOrdering encodes LLVM atomic memory orderings.
-// Zero (OrderSeqCst) defaults to sequential consistency matching Go's sync/atomic.
+// AtomicOrdering encodes LLVM atomic memory orderings, matching internal/lir/op.go.
 type AtomicOrdering int64
 
 const (
-	OrderSeqCst    AtomicOrdering = iota // seq_cst (default)
-	OrderMonotonic                       // monotonic
-	OrderAcquire                         // acquire
-	OrderRelease                         // release
-	OrderAcqRel                          // acq_rel
-	OrderUnordered                       // unordered
+	OrderUnordered AtomicOrdering = iota // 0: unordered
+	OrderMonotonic                       // 1: monotonic
+	OrderAcquire                         // 2: acquire
+	OrderRelease                         // 3: release
+	OrderAcqRel                          // 4: acq_rel
+	OrderSeqCst                          // 5: seq_cst
 )
 
 func (o AtomicOrdering) llvmName() (string, error) {

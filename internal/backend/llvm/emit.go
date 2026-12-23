@@ -453,7 +453,7 @@ func (e *emitter) emitGlobal(g *lir.Global) error {
 	if err != nil {
 		return fmt.Errorf("llvm: global %q: %w", g.Sym, err)
 	}
-	if vis != "" {
+	if vis != "" && !isLocalLinkage(g.Linkage) {
 		e.out.WriteString(vis)
 		e.out.WriteByte(' ')
 	}
@@ -925,7 +925,7 @@ func (e *emitter) emitFunc(fn *lir.Func) error {
 		e.out.WriteString(link)
 		e.out.WriteByte(' ')
 	}
-	if vis != "" {
+	if vis != "" && !isLocalLinkage(fn.Spec.Linkage) {
 		e.out.WriteString(vis)
 		e.out.WriteByte(' ')
 	}
@@ -2894,6 +2894,10 @@ func llvmVisibility(v lir.Visibility) (string, error) {
 	default:
 		return "", fmt.Errorf("unknown lir.Visibility %d", v)
 	}
+}
+
+func isLocalLinkage(l lir.Linkage) bool {
+	return l == lir.LinkInternal || l == lir.LinkPrivate
 }
 
 func llvmTLSModel(m lir.TLSModel) string {
