@@ -1,7 +1,7 @@
 // Formal Verification (Group 8 - CoroSplit with Real FrameLayout.PtrBitmap Scanner):
 // Executable reference interpreter comparing unsplit vs Stage 5 stackless CoroSplit
 // execution, where the GC scanner consumes ONLY the real `coro.FrameLayout` artifact
-// (`ABI`, `PtrData`, `PtrBitmap`) and raw frame word arrays — NEVER reading Go struct
+// (`ABI`, `PtrData`, `PtrBitmap`) and raw frame word arrays -- NEVER reading Go struct
 // fields directly! Thus any missing spill pointer bit in `PtrBitmap` is immediately
 // caught, ready to accept real Stage 5 `coro.Lower` outputs directly in Phase 0.
 //
@@ -26,7 +26,11 @@ import (
 	"slices"
 	"testing"
 
+	"github.com/xgo-dev/llgo/directive"
 	"github.com/xgo-dev/llgo/internal/coro"
+	"github.com/xgo-dev/llgo/internal/goir"
+	"github.com/xgo-dev/llgo/internal/ipa"
+	"github.com/xgo-dev/llgo/internal/ssa"
 )
 
 type coroScenario struct {
@@ -351,4 +355,267 @@ func TestFormalGroup8_CoroSplitReferenceInterpreter(t *testing.T) {
 			t.Fatal("Mutant 5b (PtrData=0) was not caught by PtrData-bounded scanner!")
 		}
 	})
+}
+
+func formalCheckInitialEntryInvariants(t *testing.T, origSig goir.Type, lowered goir.Func, wantSites int) {
+	t.Helper()
+	if !lowered.Sig().Identical(origSig) {
+		t.Fatalf("%s signature changed: got %s, want %s", lowered.Sym(), lowered.Sig(), origSig)
+	}
+	coldBlocks := 0
+	for bi := range lowered.NumBlocks() {
+		b := lowered.Block(ssa.BlockID(bi))
+		allocPos, childStorePos, pubPos, suspPos := -1, -1, -1, -1
+		var framePtr ssa.ValueID
+		for pos := range b.NumValues() {
+			vid := b.ValueID(pos)
+			v := lowered.Value(vid)
+			switch v.Op() {
+			case goir.OpCoroAllocFrame:
+				allocPos = pos
+				if v.Type().IsTuple() && pos+1 < b.NumValues() {
+					if p0 := lowered.Value(b.ValueID(pos + 1)); p0.Op() == goir.OpSelectN && p0.ArgID(0) == vid && !p0.IsMemory() {
+						framePtr = p0.ID()
+					}
+				}
+			case goir.OpStore:
+				if v.NumArgs() < 2 {
+					continue
+				}
+				addr, val := v.Arg(0), v.Arg(1)
+				if addr.Op() == goir.OpFieldAddr && addr.AuxInt() == 0 && addr.NumArgs() == 1 && addr.ArgID(0) == framePtr && childStorePos < 0 {
+					childStorePos = pos
+				}
+				if addr.Op() == goir.OpFieldAddr && addr.AuxInt() == 1 && val.Op() == goir.OpConvert && val.NumArgs() == 1 && val.ArgID(0) == framePtr {
+					pubPos = pos
+				}
+			case goir.OpCoroSuspend:
+				suspPos = pos
+			}
+		}
+		if allocPos >= 0 || suspPos >= 0 {
+			coldBlocks++
+			if !(allocPos >= 0 && allocPos < childStorePos && childStorePos < pubPos && pubPos < suspPos) {
+				t.Fatalf("%s b%d violated cold suspend ordering (alloc=%d child=%d pub=%d susp=%d):\n%s",
+					lowered.Sym(), bi, allocPos, childStorePos, pubPos, suspPos, lowered.String())
+			}
+		}
+	}
+	if coldBlocks != wantSites {
+		t.Fatalf("%s cold suspend blocks = %d, want %d", lowered.Sym(), coldBlocks, wantSites)
+	}
+}
+
+func formalCheckResumeUnlinkBeforeFree(t *testing.T, resFn goir.Func, wantSites int) {
+	t.Helper()
+	freeBlocks := 0
+	for bi := range resFn.NumBlocks() {
+		b := resFn.Block(ssa.BlockID(bi))
+		unlinkPos, freePos := -1, -1
+		for pos := range b.NumValues() {
+			v := resFn.Value(b.ValueID(pos))
+			if v.Op() == goir.OpStore && v.NumArgs() >= 2 &&
+				v.Arg(0).Op() == goir.OpFieldAddr && v.Arg(0).AuxInt() == 0 && v.Arg(1).Op() == goir.OpConstNil {
+				unlinkPos = pos
+			}
+			if v.Op() == goir.OpCall && v.SymName() == coro.SymRuntimeCoroFreeFrame {
+				freePos = pos
+			}
+		}
+		if freePos >= 0 {
+			freeBlocks++
+			if unlinkPos < 0 || unlinkPos >= freePos {
+				t.Fatalf("%s b%d violated Holder-Unlinks-Before-Free (unlink=%d free=%d):\n%s",
+					resFn.Sym(), bi, unlinkPos, freePos, resFn.String())
+			}
+		}
+	}
+	if freeBlocks != wantSites {
+		t.Fatalf("%s coroFreeFrame blocks = %d, want %d", resFn.Sym(), freeBlocks, wantSites)
+	}
+}
+
+// TestFormalGroup8_RealCoroLowerArtifacts bridges real Stage 5 coro.Lower +
+// Braun SSA planner artifacts directly into the Group 8 PtrBitmap scanner and
+// independently verifies 2-symbol ABI, trivial-Phi absence, and root safety.
+func TestFormalGroup8_RealCoroLowerArtifacts(t *testing.T) {
+	src := goir.NewPackage("demo", 8, 8)
+	i64 := src.AddBasicType(goir.TypeInt64)
+	boolT := src.AddBasicType(goir.TypeBool)
+	ptrI64 := src.AddPointerType(i64)
+	uptr := src.AddBasicType(goir.TypeUnsafePtr)
+	addI64 := func(b goir.Block, x, y ssa.ValueID) ssa.ValueID {
+		return b.AddOp(goir.OpAdd, i64, ssa.NoValue, 0, 0, 0, x, y).ID()
+	}
+
+	// Function 1: multi-site suspending function with live pointers p1, p2 and
+	// scalar s across site 1; p1 dies before site 2 while p2 and s stay live.
+	sig1 := src.AddFuncType([]goir.TypeID{uptr, ptrI64, ptrI64, i64}, []goir.TypeID{i64}, directive.CallConvGo, false)
+	fb1 := src.NewFuncBuilder("demo.FormalMultiSite", sig1)
+	b0 := fb1.NewBlock()
+	ch1, p1, p2, s1 := fb1.Param(0), fb1.Param(1), fb1.Param(2), fb1.Param(3)
+	r1, m1 := b0.AddMemOp(goir.OpChanRecv, fb1.InitMem(), 0, 0, 0, []goir.TypeID{i64}, ch1)
+	v1, m2 := b0.AddMemOp(goir.OpLoad, m1.ID(), 0, 0, 0, []goir.TypeID{i64}, p1) // last use of p1!
+	t1 := addI64(b0, r1[0].ID(), v1[0].ID())
+	r2, m3 := b0.AddMemOp(goir.OpChanRecv, m2.ID(), 0, 0, 0, []goir.TypeID{i64}, ch1)
+	v2, _ := b0.AddMemOp(goir.OpLoad, m3.ID(), 0, 0, 0, []goir.TypeID{i64}, p2)
+	b0.Set(goir.Ret(addI64(b0, addI64(b0, addI64(b0, t1, r2[0].ID()), v2[0].ID()), s1)))
+	src.AddFunc(fb1)
+
+	// Function 2: post-suspend diamond merge followed by a loop containing a
+	// second suspend site (exercises both diamond and loop Braun SSA planning).
+	sig2 := src.AddFuncType([]goir.TypeID{uptr, boolT, i64, ptrI64, i64}, []goir.TypeID{i64}, directive.CallConvGo, false)
+	fb2 := src.NewFuncBuilder("demo.FormalLoopDiamond", sig2)
+	lb0, lbThen, lbElse, lbJoin := fb2.NewBlock(), fb2.NewBlock(), fb2.NewBlock(), fb2.NewBlock()
+	lbHdr, lbBody, lbExit := fb2.NewBlock(), fb2.NewBlock(), fb2.NewBlock()
+	ch2, cond2, n2, p2b, k2 := fb2.Param(0), fb2.Param(1), fb2.Param(2), fb2.Param(3), fb2.Param(4)
+	c0, c1, c7 := lb0.AddConstInt(i64, 0), lb0.AddConstInt(i64, 1), lb0.AddConstInt(i64, 7)
+	lr0, lm1 := lb0.AddMemOp(goir.OpChanRecv, fb2.InitMem(), 0, 0, 0, []goir.TypeID{i64}, ch2)
+	lb0.Set(goir.If(cond2, lbThen.BlockID(), lbElse.BlockID()))
+
+	ba := addI64(lbThen, lr0[0].ID(), k2)
+	lbThen.Set(goir.Plain(lbJoin.BlockID()))
+	bb := addI64(lbElse, lr0[0].ID(), c7.ID())
+	lbElse.Set(goir.Plain(lbJoin.BlockID()))
+	seedPhi := lbJoin.AddPhi(i64, ba, bb)
+	lbJoin.Set(goir.Plain(lbHdr.BlockID()))
+
+	lmPhi := lbHdr.AddPhi(src.MemType(), lm1.ID())
+	liPhi := lbHdr.AddPhi(i64, c0.ID())
+	laccPhi := lbHdr.AddPhi(i64, seedPhi.ID())
+	lcmp := lbHdr.AddOp(goir.OpCmpLT, boolT, ssa.NoValue, 0, 0, 0, liPhi.ID(), n2)
+	lbHdr.Set(goir.If(lcmp.ID(), lbBody.BlockID(), lbExit.BlockID()))
+
+	lrv, lm2 := lbBody.AddMemOp(goir.OpChanRecv, lmPhi.ID(), 0, 0, 0, []goir.TypeID{i64}, ch2)
+	lpv, lm3 := lbBody.AddMemOp(goir.OpLoad, lm2.ID(), 0, 0, 0, []goir.TypeID{i64}, p2b)
+	laccNext := addI64(lbBody, addI64(lbBody, addI64(lbBody, laccPhi.ID(), lrv[0].ID()), lpv[0].ID()), k2)
+	liNext := addI64(lbBody, liPhi.ID(), c1.ID())
+	lbBody.Set(goir.Plain(lbHdr.BlockID(),
+		goir.PhiIncoming{Phi: lmPhi.ID(), Value: lm3.ID()},
+		goir.PhiIncoming{Phi: liPhi.ID(), Value: liNext},
+		goir.PhiIncoming{Phi: laccPhi.ID(), Value: laccNext},
+	))
+	lbExit.Set(goir.Ret(addI64(lbExit, laccPhi.ID(), k2)))
+	src.AddFunc(fb2)
+
+	facts := ipa.NewFactsFromSummaries([]*goir.RawSummary{{
+		PkgPath: "demo",
+		Funcs: []goir.FuncSummary{
+			{Sym: "demo.FormalMultiSite", LocalSuspend: true},
+			{Sym: "demo.FormalLoopDiamond", LocalSuspend: true},
+		},
+	}}, [32]byte{8})
+
+	layouts := make(map[string]*coro.FrameLayout)
+	out, err := coro.Lower(src, facts, coro.Options{Mode: coro.ModeStackless, Layouts: layouts})
+	if err != nil {
+		t.Fatalf("real coro.Lower failed: %v", err)
+	}
+	if err := out.Verify(); err != nil {
+		t.Fatalf("lowered package Verify failed: %v", err)
+	}
+
+	// Verify 2-symbol ABI, root-safety, and zero-trivial-Phi invariants on both pairs.
+	for _, tc := range []struct {
+		sym       string
+		origSig   goir.Type
+		wantSites int
+	}{
+		{"demo.FormalMultiSite", src.Type(sig1), 2},
+		{"demo.FormalLoopDiamond", src.Type(sig2), 2},
+	} {
+		fl := layouts[tc.sym]
+		if fl == nil || len(fl.Sites) != tc.wantSites {
+			t.Fatalf("%s FrameLayout sites = %v, want %d", tc.sym, fl, tc.wantSites)
+		}
+		fInit := out.Func(tc.sym)
+		fRes := out.Func(tc.sym + coro.ResumeSymSuffix)
+		formalCheckInitialEntryInvariants(t, tc.origSig, fInit, tc.wantSites)
+		formalCheckResumeUnlinkBeforeFree(t, fRes, tc.wantSites)
+		assertNoTrivialPhis(t, fRes)
+	}
+
+	// Feed the REAL FrameLayout of demo.FormalMultiSite directly into
+	// scanFrameChainByBitmap at Site 1 (all ptrs live) and Site 2 (p1 dead).
+	fl := layouts["demo.FormalMultiSite"]
+	ws := fl.ABI.WordSize
+	if len(fl.PtrSlots()) < 2 || len(fl.Sites[1].DeadPtrSlot) == 0 {
+		t.Fatalf("expected >=2 ptr slots and >=1 dead ptr slot at site 2, got ptrs=%d dead=%v",
+			len(fl.PtrSlots()), fl.Sites[1].DeadPtrSlot)
+	}
+
+	const childID, parentID, childRoot = uint64(0x2000), uint64(0x1000), uint64(0xC001)
+	childFL := buildChildFrameLayout()
+	childWords := make([]uint64, childFL.Size/childFL.ABI.WordSize)
+	childWords[wordSlotP1] = childRoot
+	parentWords := make([]uint64, fl.Size/ws)
+	parentWords[wordChild] = childID
+
+	slotTag := make([]uint64, len(fl.Slots))
+	wantSite1 := []uint64{childRoot}
+	for i, sl := range fl.Slots {
+		w := sl.Offset / ws
+		if sl.HasPointers() {
+			tag := uint64(0xA000 + i + 1)
+			slotTag[i], parentWords[w] = tag, tag
+			wantSite1 = append(wantSite1, tag)
+		} else {
+			parentWords[w] = 0xDEADBEEF // scalar canary: MUST NOT be scanned!
+		}
+	}
+	heap := map[uint64]*rawCoroFrame{
+		parentID: {layout: fl, words: parentWords},
+		childID:  {layout: childFL, words: childWords},
+	}
+
+	gotSite1, err := scanFrameChainByBitmap(heap, parentID)
+	if err != nil {
+		t.Fatalf("Site 1 scanFrameChainByBitmap failed: %v", err)
+	}
+	slices.Sort(gotSite1)
+	slices.Sort(wantSite1)
+	if !slices.Equal(gotSite1, wantSite1) {
+		t.Fatalf("Site 1 scanned roots = %#x, want exact %#x", gotSite1, wantSite1)
+	}
+
+	// Site 2: zero fl.Sites[1].DeadPtrSlot; verify ONLY live Site 2 roots remain.
+	deadSet := make(map[int]bool, len(fl.Sites[1].DeadPtrSlot))
+	for _, deadIdx := range fl.Sites[1].DeadPtrSlot {
+		deadSet[int(deadIdx)] = true
+		parentWords[fl.Slots[deadIdx].Offset/ws] = 0
+	}
+	wantSite2 := []uint64{childRoot}
+	liveWordSite2, liveTagSite2 := -1, uint64(0)
+	for i, sl := range fl.Slots {
+		if sl.HasPointers() && !deadSet[i] {
+			wantSite2 = append(wantSite2, slotTag[i])
+			if liveWordSite2 < 0 {
+				liveWordSite2, liveTagSite2 = int(sl.Offset/ws), slotTag[i]
+			}
+		}
+	}
+	gotSite2, err := scanFrameChainByBitmap(heap, parentID)
+	if err != nil {
+		t.Fatalf("Site 2 scanFrameChainByBitmap failed: %v", err)
+	}
+	slices.Sort(gotSite2)
+	slices.Sort(wantSite2)
+	if !slices.Equal(gotSite2, wantSite2) {
+		t.Fatalf("Site 2 scanned roots = %#x, want exact %#x", gotSite2, wantSite2)
+	}
+
+	// Negative mutant on REAL FrameLayout: clearing one live spill bit in
+	// fl.PtrBitmap must immediately drop that live root from scanFrameChainByBitmap.
+	mutFL := *fl
+	mutFL.PtrBitmap = slices.Clone(fl.PtrBitmap)
+	mutFL.PtrBitmap[liveWordSite2/8] &^= 1 << (uint(liveWordSite2) % 8)
+	heap[parentID] = &rawCoroFrame{layout: &mutFL, words: parentWords}
+	mutRoots, err := scanFrameChainByBitmap(heap, parentID)
+	if err != nil {
+		t.Fatalf("mutant scan error: %v", err)
+	}
+	if slices.Contains(mutRoots, liveTagSite2) {
+		t.Fatalf("mutant failed: cleared PtrBitmap word %d still enumerated %#x (%#x)",
+			liveWordSite2, liveTagSite2, mutRoots)
+	}
 }
