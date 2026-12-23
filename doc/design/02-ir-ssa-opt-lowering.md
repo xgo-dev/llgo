@@ -231,22 +231,41 @@ func @demo.FindAfterRecv(ch: <-chan int32, arr: []int32, cmp: ptr) -> i32
     ; ...
 
 ; 2. Single package-private resume function (merges F$rescoro + F$resume; never part of cross-pkg ABI).
-;    Tagged [cold, minsize] here because !HasLoopSuspend(); loop-suspending functions compile $resume hot!
-func internal @demo.FindAfterRecv$resume(tls: ptr, frame: ptr, ret_out: ptr) -> i32 [cold, minsize]
+;    Returns 0 (CoroDone: *ret_out written, tls.suspFrame == nil) or 1 (CoroSuspended: frame.child /
+;    frame.state updated in-place, tls.suspFrame == nil, *ret_out NOT written).
+;    Optimization level follows the post-suspend hotness policy in Proposal 03 §3.1 (never tagged
+;    [cold, minsize] merely from !HasLoopSuspend() if post-suspend code contains loops or heavy work).
+func internal @demo.FindAfterRecv$resume(tls: ptr, frame: ptr, ret_out: ptr) -> i32
   entry(m0: mem):
-    ; ... dispatch on frame.state -> drive frame.child.resume(tls, frame.child, &ret_slot) ...
-    ; ... reload site #1 values (arr, cmp, found, defer mask), run bsearch + defer, write *ret_out, return 0 ...
+    ; dispatch on frame.state (site #1: resume existing frame.child into lexical stack &ret_slot)
+    %ret_slot, m1 = alloc { i32, i1 }, nozero, m0                  ; valid ONLY across child.resume -> read on status==0
+    %child, m2 = load.field frame.child, m1
+    %child_fn, m3 = load.field %child.resume, m2
+    %status, m4 = invoke %child_fn(tls, %child, %ret_slot), m3     ; unwind runs frame cleanup + parent defer once
+    %resusp = cmp.ne %status, 0:i32
+    br %resusp, bb_resuspend(m4), bb_child_done(m4)
+
+  bb_resuspend(m5: mem):                                           ; child hit another suspend point -> keep frame.state/child
+    ret 1:i32, m5                                                  ; DO NOT read %ret_slot, DO NOT run defer, DO NOT free frame
+
+  bb_child_done(m6: mem):                                          ; child completed (status==0); %ret_slot holds final value
+    m7 = store.field frame.child, nil, m6                          ; immediately drop finished child GC root
+    %v, %ok, m8 = load { i32, i1 }, %ret_slot, m7                  ; sole valid read window for %ret_slot
+    ; ... reload site #1 values (arr_ptr, arr_len, cmp, found, defer mask), run bsearch + defer,
+    ;     write *ret_out, release cframe slot (if cframe-backed), return 0 (tls.suspFrame == nil) ...
 ```
 
 ### Layer 2: `lir` (Output of Stage 6 `lower` — Sole Backend Input)
 
 ```text
 ; tls hot prefix (64-bit, matching Proposal 03 §2.2): gcFrame @0, suspFrame @8, m @16
-; FuncSpec{Sym: "demo.FindAfterRecv", Sig: Go(ptr,ptr,i64,ptr)->i32, Linkage: External, Attr: PreserveFP}
+; Public Go ABI MUST preserve the full 3-word slice header (%arr_p, %arr_l, %arr_c) for independent
+; direct callers and reflect.Call; %arr_c is unused after entry and omitted from %frame.FindAfterRecv.
+; FuncSpec{Sym: "demo.FindAfterRecv", Sig: Go(ptr,ptr,i64,i64,ptr)->i32, Linkage: External, Attr: PreserveFP}
 global internal @demo.bsearch.1$site : i32 = 0                     ; per-site 4B epoch token
 
 func external @demo.FindAfterRecv(
-    %ch: ptr, %arr_p: ptr, %arr_l: i64, %cmp: ptr
+    %ch: ptr, %arr_p: ptr, %arr_l: i64, %arr_c: i64, %cmp: ptr
 ) -> i32 {
   entry:
     %eh_slot      = stack.alloc [64 x i8], align 8
@@ -293,7 +312,8 @@ func external @demo.FindAfterRecv(
 
   bb_c_fast_unwind:
     %ex_fast = landingpad @__llgo_eh_personality catch-all
-    store ptr null, (field_ptr %tls, tls.suspFrame)                ; offset 8: clear tls.suspFrame before any deferred Go call
+    ; Do NOT clear tls.suspFrame yet: M is still in cInC (STW may have confirmed M in C, or
+    ; slow path has not yet reacquired P). Clear tls.suspFrame only at bb_c_unwind_handoff!
     ; Invariant 3 (Scanner Observation Completeness):
     ;   - Precondition established by C->Go callbacks: while holding P (after exiting cInC),
     ;     the callback allocates the panic/return payload and registers `oldHolder` BEFORE
@@ -313,7 +333,9 @@ func external @demo.FindAfterRecv(
     br bb_c_unwind_handoff
 
   bb_c_unwind_handoff:
-    ; AFTER exiting C & STW: publish GC-scanned %eh_slot BEFORE releasing oldHolder & popping %ex_root_slot.
+    ; AFTER exiting cInC & STW (M holds P again) and BEFORE any Go defer runs:
+    ; clear tls.suspFrame, then publish GC-scanned %eh_slot BEFORE releasing oldHolder & popping %ex_root_slot.
+    store ptr null, (field_ptr %tls, tls.suspFrame)                ; offset 8: safe post-handoff clear before Go defer
     call @__llgo_eh_enter_lpad(%eh_slot, %ex_fast) [nounwind]
     call @runtime.gcPop(%tls, %ex_root_slot) [nounwind]            ; pops temp root only; outer %gc_slot stays live!
     br bb_lpad
@@ -325,6 +347,7 @@ func external @demo.FindAfterRecv(
 
   bb_c_cold_unwind:
     %ex_cold = landingpad @__llgo_eh_personality catch-all
+    ; Safe to clear tls.suspFrame here: $cfence already exited cInC, waited for STW, and reacquired P before rethrowing.
     store ptr null, (field_ptr %tls, tls.suspFrame)                ; offset 8: clear tls.suspFrame before any deferred Go call
     call @__llgo_eh_enter_lpad(%eh_slot, %ex_cold) [nounwind]
     br bb_lpad
