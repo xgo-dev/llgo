@@ -58,6 +58,19 @@ func cNetifConnected() int32
 //go:linkname cNetifSetTxEnabled C.espradio_netif_set_tx_enabled
 func cNetifSetTxEnabled(enabled int32)
 
+// txqPumpHook is wired by the s31 native file's init (the c3 build
+// leaves it nil): the s31 TXQ pump drains parked frames on every idle
+// poll pass - this is the formal event-pump integration (auth/assoc
+// pulled by the connect flow, assoc/dhcp/data serviced here).
+var txqPumpHook func() int32
+
+//go:linkname cTxqPumpPoll C.llgo_txq_pump_poll
+func cTxqPumpPoll() int32
+
+func init() {
+	txqPumpHook = func() int32 { return cTxqPumpPoll() }
+}
+
 //go:linkname cNetifGetMAC C.espradio_netif_get_mac
 func cNetifGetMAC(mac *byte) int32
 

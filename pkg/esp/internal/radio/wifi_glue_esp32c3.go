@@ -545,9 +545,16 @@ func llgo_wifi_poll(kind *int32, aux *int32, ip *uint32, mac *uint8, aid *uint16
 		}
 		return 1
 	}
-	if evCount == 0 {
-		return 0
+if evCount == 0 {
+	// the idle poll pass doubles as the s31 TXQ pump tick: parked
+	// frames (assoc after the auth response, DHCP/data afterwards)
+	// get their one pull here - the bare-metal boot has no pp-task
+	// TXQ service of its own
+	if txqPumpHook != nil {
+		txqPumpHook()
 	}
+	return 0
+}
 	ev := evRing[evTail]
 	evTail = (evTail + 1) % eventQueueCap
 	evCount--

@@ -2606,3 +2606,55 @@ int32_t llgo_wifi_txdone_install(void) {
     ic_register_pp_tx_done_cb((void *)s31_txdone_cb);
     return 0;
 }
+
+/* ---- the formal TXQ pump entry ----
+ * Called from the radio glue's idle poll path (the event pump's own
+ * cadence). Guarded on all sides: the TX engine must report idle, only
+ * FRESH frames are touched (desc[0] bit16 clear - bit16 means the
+ * wait-path re-parked it and the blob owns it), one pull each, the
+ * desc template patched, and a stuck pp_sig_cnt[17] merge marker is
+ * cleared and re-posted so a received frame actually reaches the CNX
+ * state machine. This is what services the assoc frame after the auth
+ * response and every DHCP/data frame afterwards. */
+int32_t llgo_txq_pump_poll(void) {
+    extern int is_lmac_idle(void);
+    if (!is_lmac_idle()) {
+        return -1;
+    }
+    uint32_t ptx = *(volatile uint32_t *)(uintptr_t)0x2f07ff58u;
+    if (ptx < 0x2f000000u || ptx >= 0x2f080000u) {
+        return -2;
+    }
+    extern int32_t ppProcessTxQ(int32_t);
+    int32_t kicked = 0;
+    for (uint32_t q = 0; q < 5u; q++) {
+        uint32_t head = *(volatile uint32_t *)(uintptr_t)(ptx + q * 52u + 36u);
+        if (head < 0x2f000000u || head >= 0x2f080000u || head - ptx < 400u) {
+            continue;
+        }
+        volatile uint32_t *e = (volatile uint32_t *)(uintptr_t)(head - 48u);
+        uint32_t P = e[13];
+        if (P < 0x2f000000u || P >= 0x2f080000u) {
+            continue;
+        }
+        volatile uint32_t *d = (volatile uint32_t *)(uintptr_t)P;
+        if (d[0] & 0x10000u) {
+            continue;
+        }
+        d[0] |= 0x8u;
+        d[4] = (d[4] & ~0xc00000u) | 0x800000u;
+        ppProcessTxQ((int32_t)q);
+        kicked++;
+    }
+    uint32_t cnt_ptr = *(volatile uint32_t *)(uintptr_t)0x2f07ff34u;
+    if (cnt_ptr >= 0x2f000000u && cnt_ptr < 0x2f080000u) {
+        volatile uint8_t *cnt17 = (volatile uint8_t *)(uintptr_t)(cnt_ptr + 17u);
+        if (*cnt17 != 0u) {
+            *cnt17 = 0u;
+            extern void pp_post(int32_t, int32_t);
+            pp_post(17, 0);
+            kicked += 100;
+        }
+    }
+    return kicked;
+}
