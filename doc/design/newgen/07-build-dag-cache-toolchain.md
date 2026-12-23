@@ -37,7 +37,7 @@ Public [build/build.go](../../../build/build.go) never imports LLVM or CGo packa
 
 ## 3. Four-Layer Content-Addressed Cache with Early Cutoff
 
-Cache keys use `CompilerHash + Toolchain.Fingerprint + Target/Opt/Coro/GC/LTO/Sanitizer Config + InputHashes` (including sibling C/C++/ObjC `.h` headers and `//go:embed` blobs) at the layers that consume them. Package-local `-ldflags -X` overrides enter only L3 (`dag.StringOverridesConfig`, Phase 0 CLI/Stage 6.1 wiring pending while legacy v1 `internal/goflags` still rejects `-X`) and never L1/L2 or `ipa.PlanKey`. Backend ID and emitter fingerprint enter L3; a backend-only change can reuse frontend summaries.
+Cache keys use `CompilerHash + Toolchain.Fingerprint + Target/Opt/Coro/GC/LTO/Sanitizer Config + InputHashes` (including sibling C/C++/ObjC `.h` headers and `//go:embed` blobs) at the layers that consume them. Package-local `-ldflags -X` overrides enter only L3 (`dag.StringOverridesConfig`, Phase 0 CLI/Stage 6.1 wiring pending) and never L1/L2 or `ipa.PlanKey`. Backend ID and emitter fingerprint enter L3; a backend-only change can reuse frontend summaries.
 
 | Cache Layer | Artifact Stored | Invalidation & Early-Cutoff Behavior |
 |---|---|---|

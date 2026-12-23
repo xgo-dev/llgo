@@ -208,7 +208,7 @@ xgo-dev/llgo (dev)
     ├── lower/                    # Stage 6: Monotonic goir -> lir lowering driver (composes reflectdata, staticdata, liveness, dwarfgen)
     ├── lir/                      # Stage 6: Layer 2 backend-agnostic SSA (type, op, func, cgu) + slim FuncSpec + Verify
     ├── backend/llvm/             # Stage 7: Dual LLVM adapters (Go bindings vs. ~3k LOC C++ shim + WPD)
-    ├── plan9asm/                 # Stage 7: GOROOT Plan 9 assembly (legacy v1 currently occupies path on dev; Stage 7 rule added on migration)
+    ├── plan9asm/                 # Stage 7: GOROOT Plan 9 assembly (Stage 7 rule enforced in internal/arch_test.go)
     ├── dag/                      # Unified priority Action DAG + 4-layer cache + CGU sharding + backpressure
     ├── linker/                   # Stage 7: Direct platform linkers + static .a cfence + wasmpack + firmware/flash
     └── runtime/

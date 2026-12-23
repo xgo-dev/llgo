@@ -1,3 +1,0 @@
-loop 2
-loop 1
-loop 0

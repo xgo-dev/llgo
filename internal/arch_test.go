@@ -82,10 +82,9 @@ var newGenLayerRules = map[string]layerRule{
 		allowCGo:             true,
 		allowLLVM:            true,
 	},
-	// Note: legacy v1 internal/plan9asm already exists on branch dev (importing v1 ssa/abi & llvm);
-	// NewGen Plan 9 asm integration will be added under strict Stage 7 rules once migrated.
+	"internal/plan9asm":   {allowedModuleImports: []string{"diag", "target", "internal/lir"}},
 	"internal/linker":     {allowedModuleImports: []string{"diag", "target", "toolchain"}},
-	"internal/dag":        {allowedModuleImports: []string{"diag", "target", "toolchain", "types", "packages", "build", "internal/specialize", "internal/parser", "internal/cgo", "internal/goir", "internal/ipa", "internal/opt", "internal/coro", "internal/lower", "internal/lir", "internal/backend", "internal/linker"}},
+	"internal/dag":        {allowedModuleImports: []string{"diag", "target", "toolchain", "types", "packages", "build", "internal/specialize", "internal/parser", "internal/cgo", "internal/goir", "internal/ipa", "internal/opt", "internal/coro", "internal/lower", "internal/lir", "internal/backend", "internal/plan9asm", "internal/linker"}},
 	"internal/runtime/gc": {stdlibOnly: true, allowedStdlibOnly: []string{"unsafe"}},
 }
 
