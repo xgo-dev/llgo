@@ -1,30 +1,34 @@
 // Formal Verification (Group 4): Exhaustive explicit-state BFS models for:
-//  1. STW x C-Return (Normal Go-heap-ptr Return & Panic Unwind carrying `ex.val.data`)
-//     x sysmon Retake x Explicit Multi-Step Root Scanner Observation Completeness
+//  1. STW x C-Call x C->Go Callback (allocating & registering `oldHolder`) x
+//     C-Return (Normal Go-heap-ptr Return & Panic Unwind carrying `ex.val.data`
+//     via runtime-owned `@runtime.ehPayloadData`) x sysmon Retake x Explicit
+//     3-Step Adversarial Root Scanner Observation Completeness.
 //     Bounds: 2 Ms (M0 = C-calling mutator, M1 = competing mutator / STW collector),
-//     1 P (P0), 1 STW cycle, 1 C call (either normal return carrying a Go
-//     heap pointer OR panic unwind carrying Go heap panic value `ex.val.data`).
-//     Memory order: Sequentially Consistent (SC) atomics on a single M state word
-//     plus frozen root-table observation while gcConfirmedM0 == true.
+//     1 P (P0), 1 STW cycle, 1 C call which may execute a C->Go callback that
+//     allocates a fresh Go heap payload (normal Go-ptr return OR panic unwind
+//     `ex.val.data`) and registers `oldHolder` BEFORE re-entering `cInC`.
+//     Memory order: Sequentially Consistent (SC) atomics on a single M state word;
+//     ZERO artificial root-table freeze assumptions!
 //     Root representation rule: On unwind, the GC-traceable pointer stored into
 //     the temporary shadow root slot is the Go heap payload `ex.val.data`
-//     extracted from the runtime exception object (NOT the raw foreign
-//     DWARF unwind header). On normal C->Go heap-pointer return, the same
-//     monotonic overlap rule holds for the returned Go heap pointer.
+//     extracted via runtime-owned `@runtime.ehPayloadData` (NOT the raw foreign
+//     `_Unwind_Exception` header or a hardcoded byte offset). On normal C->Go
+//     heap-pointer return, the same monotonic overlap rule holds for the returned
+//     Go heap pointer.
 //  2. BeforeFork x Cooperative STW x Runtime Mutex lock-order composition
 //     Bounds: 1 fork thread, 1 GC STW collector, 1 mutator acquiring a runtime mutex.
 //
 // Safety invariants checked on EVERY reachable state of Model 1:
-//   - Invariant 1 (Execution Authority): Any M executing Go mutator code (Go body,
-//     Go defer, or Go heap access) holds valid P0 whose owner is that M, and P0
-//     authorizes at most one M at any time.
+//   - Invariant 1 (Execution Authority): Any M executing Go mutator code (C->Go
+//     callback Go body, Go defer, or Go heap access) holds valid P0 whose owner
+//     is that M, and P0 authorizes at most one M at any time.
 //   - Invariant 2 (STW Consistency): Once GC has confirmed an M as safely parked
 //     for the current STW round (gcConfirmedM0 == true), that M MUST NOT execute
-//     Go defer, access the Go heap, or mutate its root holders until confirmation
-//     is released (frozen root table during STW scan).
+//     Go callback code, Go defer, or access the Go heap until confirmation is
+//     released.
 //   - Invariant 3 (Scanner Observation Completeness): STW scans the three root
 //     sources sequentially in the adversarial order (newHolder -> tempRoot -> oldHolder)
-//     so an un-frozen moving root can slip past! At the end of STW scan, if
+//     so an un-synchronized moving root can slip past! At the end of STW scan, if
 //     `payloadAlive == true`, the scanner MUST have actually observed the payload
 //     (`payloadSeenByScanner == true`).
 //
@@ -38,8 +42,10 @@
 //   - Mutant 1: Split cur_p / detached retake (mirrors llgo2's retake order) -> violates Invariant 1.
 //   - Mutant 2: Unwind path ignores STW confirmation -> violates Invariant 2.
 //   - Mutant 3a: Unwind/normal return drops oldHolder without publishing tempRoot -> violates Invariant 3.
-//   - Mutant 3b: Unfrozen root handoff DURING multi-step STW scan (even while
+//   - Mutant 3b: Unsynchronized root handoff DURING multi-step STW scan (even while
 //     `oldHolder || tempRoot || newHolder` stays true at every state!) -> violates Invariant 3!
+//   - Mutant 3c: C->Go callback allocates fresh Go heap payload and re-enters C
+//     WITHOUT registering `oldHolder` before re-entering `cInC` -> violates Invariant 3!
 //   - Mutant 4: BeforeFork acquires gcHardLock before fork-STW state -> AB-BA deadlock.
 //   - Mutant 5: Mutator holding runtime mutex blocks waiting for GC -> AB-BA deadlock.
 package gc_test
@@ -50,7 +56,7 @@ import (
 	"testing"
 )
 
-// --- Model 1: 2M / 1P / 1-STW / Normal-Ptr & Unwind-ex.val.data / Multi-Step Scanner ---
+// --- Model 1: 2M / 1P / 1-STW / C->Go Callback / Normal-Ptr & Unwind-ex.val.data / 3-Step Scanner ---
 
 type mCState uint8
 
@@ -67,7 +73,19 @@ type m0PC uint8
 
 const (
 	m0Start m0PC = iota
-	m0InC
+	m0InC        // entered C with NO live C-returned payload yet (payloadAlive == false)
+
+	// Explicit C->Go callback sub-protocol (establishes oldHolder dynamically rather
+	// than assuming it before entering C!):
+	//   1. Exit C via single-state-word SC CAS(cInC -> cGo) (or slow wait STW + reacquire P).
+	//   2. Execute Go callback while holding P0 & !gcConfirmedM0: allocate fresh Go heap
+	//      payload (panic `ex.val.data` OR returned Go ptr) AND register `oldHolder = true`
+	//      BEFORE transitioning back to `cInC` to return/unwind through C!
+	m0CBEnterExitC  // callback boundary: CAS(cInC -> cGo)
+	m0CBSlowWaitSTW // callback slow exit: wait for STW release
+	m0CBSlowReacqP  // callback slow exit: reacquire P0
+	m0CBRunGo       // callback executing Go: allocates payload, registers oldHolder, re-enters cInC
+	m0InCAfterCB    // back in C carrying the callback-allocated payload (unwinding or returning)
 
 	// Unified post-C root-handoff + single-state-word exit sequence covering BOTH:
 	//   - Normal C return carrying a Go heap pointer (isUnwind == false)
@@ -93,7 +111,7 @@ const (
 	m1IdleNoP          m1PC = iota
 	m1RunGo                 // executing Go mutator code while holding P0
 	m1STWStart              // requests STW (sets stwActive = true)
-	m1STWObserveM0          // observes/confirms M0 safely parked (freezes M0's roots)
+	m1STWObserveM0          // observes/confirms M0 safely parked
 	m1STWScanNewHolder      // Step 1 of multi-step scan: scans newHolder (catch / caller slot)
 	m1STWScanTempRoot       // Step 2 of multi-step scan: scans tempRoot (%ex_root_slot)
 	m1STWScanOldHolder      // Step 3 of multi-step scan: scans oldHolder (EH runtime / pinned C ret)
@@ -148,6 +166,7 @@ const (
 	mutantIgnoreSTWConfirmation
 	mutantDropTempPayloadRoot
 	mutantUnfrozenHandoffDuringScan
+	mutantCallbackOmitsOldHolder
 )
 
 func (s stwState) isTerminal() bool {
@@ -156,15 +175,16 @@ func (s stwState) isTerminal() bool {
 
 func (s stwState) checkInvariants() string {
 	// Invariant 1 (Execution Authority):
-	// Any M executing Go mutator code MUST hold valid P0 whose owner is that M;
-	// and P0 authorizes at most one M.
-	m0ExecGo := s.m0PC == m0RunGoDeferOrMutator
+	// Any M executing Go mutator code (including C->Go callback body, Go defer,
+	// or Go heap access) MUST hold valid P0 whose owner is that M; and P0
+	// authorizes at most one M.
+	m0ExecGo := s.m0PC == m0CBRunGo || s.m0PC == m0RunGoDeferOrMutator
 	m1ExecGo := s.m1PC == m1RunGo
 	if s.m0HasP && s.m1HasP {
 		return "Invariant 1 (Execution Authority): BOTH M0 and M1 claim ownership of P0"
 	}
 	if m0ExecGo && (!s.m0HasP || s.pOwner != ownerM0) {
-		return fmt.Sprintf("Invariant 1 (Execution Authority): M0 executing Go/defer without owning P0 (m0HasP=%v, pOwner=%d)", s.m0HasP, s.pOwner)
+		return fmt.Sprintf("Invariant 1 (Execution Authority): M0 executing Go/callback/defer without owning P0 (m0PC=%d, m0HasP=%v, pOwner=%d)", s.m0PC, s.m0HasP, s.pOwner)
 	}
 	if m1ExecGo && (!s.m1HasP || s.pOwner != ownerM1) {
 		return fmt.Sprintf("Invariant 1 (Execution Authority): M1 executing Go without owning P0 (m1HasP=%v, pOwner=%d)", s.m1HasP, s.pOwner)
@@ -175,9 +195,9 @@ func (s stwState) checkInvariants() string {
 
 	// Invariant 2 (STW Consistency):
 	// Once GC has confirmed M0 as safely parked for this STW, M0 MUST NOT execute
-	// Go defer or access the Go heap until confirmation is released.
+	// Go callback code, Go defer, or access the Go heap until confirmation is released.
 	if s.gcConfirmedM0 && m0ExecGo {
-		return fmt.Sprintf("Invariant 2 (STW Consistency): M0 executing Go/defer while gcConfirmedM0=true (m0State=%d, stwActive=%v)", s.m0State, s.stwActive)
+		return fmt.Sprintf("Invariant 2 (STW Consistency): M0 executing Go/callback/defer while gcConfirmedM0=true (m0PC=%d, m0State=%d, stwActive=%v)", s.m0PC, s.m0State, s.stwActive)
 	}
 
 	// Invariant 3 (Scanner Observation Completeness):
@@ -202,36 +222,108 @@ func stwNextStates(s stwState, mut stwMutant) []stwEdge {
 		out = append(out, stwEdge{label: label, next: ns})
 	}
 
-	// --- M0 transitions (C call, normal Go-ptr return, or panic unwind `ex.val.data`) ---
-	// No artificial freeze guard is needed: because M0 NEVER releases oldHolder until
-	// AFTER winning CAS(cInC->cGo) or returning from exitsyscall (after STW finishes),
-	// STW's multi-step root scan is guaranteed to observe the payload in any scan order!
+	// --- M0 transitions (C call -> optional C->Go callback allocating payload -> return/unwind) ---
 	switch s.m0PC {
 	case m0Start:
 		// M0 enters C: single SC atomic state transition cGo -> cInC.
-		// Protocol precondition: a thread parked in C cannot mint an untracked Go heap
-		// object during STW; any Go heap pointer that will be returned or unwound out of
-		// C (such as `ex.val.data` created inside a C->Go callback or a pinned Go return
-		// value) MUST already be rooted in `payloadOldHolder` before the C boundary returns.
+		// No Go heap return/panic payload exists yet!
 		ns := s
 		ns.m0State = cInC
 		ns.m0PC = m0InC
-		ns.payloadAlive = true
-		ns.payloadOldHolder = true
-		add("M0:enterC(cGo->cInC,oldHolderRooted)", ns)
+		ns.payloadAlive = false
+		ns.payloadOldHolder = false
+		add("M0:enterC(cGo->cInC)", ns)
 
 	case m0InC:
-		// Branch A: Normal C return carrying the Go heap pointer rooted in oldHolder.
+		// Path A: C invokes a Go callback which will allocate a Go heap payload
+		// (normal Go-ptr return OR panic `ex.val.data`) and establish oldHolder
+		// BEFORE re-entering C!
+		nsCB := s
+		nsCB.m0PC = m0CBEnterExitC
+		add("M0:cInvokesGoCallback", nsCB)
+
+		// Path B: Plain C return carrying no Go heap payload (direct exit C).
+		nsPlain := s
+		nsPlain.isUnwind = false
+		nsPlain.m0PC = m0TryFastExitC
+		add("M0:cReturnPlainNoPayload", nsPlain)
+
+	case m0CBEnterExitC:
+		// Callback entry exits C via single-state-word SC CAS(cInC -> cGo).
+		if s.m0State == cInC {
+			ns := s
+			ns.m0State = cGo
+			ns.m0PC = m0CBRunGo
+			add("M0:cbExitC_CAS(cInC->cGo)", ns)
+		} else {
+			ns := s
+			ns.m0PC = m0CBSlowWaitSTW
+			add("M0:cbExitCFailed->SlowWaitSTW", ns)
+		}
+
+	case m0CBSlowWaitSTW:
+		if !s.stwActive {
+			if s.m0State == cDetachedSTW && s.m0HasP {
+				ns := s
+				ns.m0State = cGo
+				ns.m0PC = m0CBRunGo
+				add("M0:cbSlowReclaimP(cDetachedSTW->cGo)", ns)
+			} else if !s.retakePending {
+				ns := s
+				ns.m0State = cGCIdle
+				ns.m0PC = m0CBSlowReacqP
+				add("M0:cbSlowParkToReacquireP(cGCIdle)", ns)
+			}
+		}
+
+	case m0CBSlowReacqP:
+		if !s.stwActive && !s.gcConfirmedM0 && s.pOwner == ownerNone {
+			ns := s
+			ns.pOwner = ownerM0
+			ns.m0HasP = true
+			ns.m0State = cGo
+			ns.m0PC = m0CBRunGo
+			add("M0:cbReacquireP0", ns)
+		}
+
+	case m0CBRunGo:
+		// Callback executes in Go (holding P0, !gcConfirmedM0), allocates a fresh
+		// Go heap payload, registers `oldHolder` BEFORE transitioning back to `cInC`,
+		// and returns/unwinds back through C frames!
+		// Branch 1: Normal C->Go->C return carrying Go heap pointer.
 		nsNorm := s
 		nsNorm.isUnwind = false
-		nsNorm.m0PC = m0EnterReturnBoundary
-		add("M0:cReturnNormalWithGoPtr", nsNorm)
+		nsNorm.payloadAlive = true
+		nsNorm.payloadOldHolder = mut != mutantCallbackOmitsOldHolder
+		nsNorm.m0State = cInC
+		nsNorm.m0PC = m0InCAfterCB
+		if mut == mutantCallbackOmitsOldHolder {
+			add("M0:cbMutantReturnGoPtrWithoutOldHolder->cInC", nsNorm)
+		} else {
+			add("M0:cbAllocGoPtr+RegisterOldHolder->reenterC", nsNorm)
+		}
 
-		// Branch B: Exceptional unwind carrying Go heap panic value `ex.val.data` rooted in oldHolder.
+		// Branch 2: C->Go callback panics with Go heap value `ex.val.data` and unwinds through C.
 		nsUnw := s
 		nsUnw.isUnwind = true
-		nsUnw.m0PC = m0EnterReturnBoundary
-		add("M0:cReturnUnwindExValData", nsUnw)
+		nsUnw.payloadAlive = true
+		nsUnw.payloadOldHolder = mut != mutantCallbackOmitsOldHolder
+		nsUnw.m0State = cInC
+		nsUnw.m0PC = m0InCAfterCB
+		if mut == mutantCallbackOmitsOldHolder {
+			add("M0:cbMutantPanicWithoutOldHolder->cInC", nsUnw)
+		} else {
+			add("M0:cbAllocPanicExValData+RegisterOldHolder->reenterC", nsUnw)
+		}
+
+	case m0InCAfterCB:
+		ns := s
+		ns.m0PC = m0EnterReturnBoundary
+		if s.isUnwind {
+			add("M0:cReturnUnwindExValData", ns)
+		} else {
+			add("M0:cReturnNormalWithGoPtr", ns)
+		}
 
 	case m0EnterReturnBoundary:
 		if mut == mutantIgnoreSTWConfirmation && s.isUnwind {
@@ -266,8 +358,9 @@ func stwNextStates(s stwState, mut stwMutant) []stwEdge {
 				add("M0:mutantReleaseOldHolderBeforeExitCAS", ns)
 			}
 		} else {
-			// Reference Step 1: publish tempRoot (`ex.val.data` / returned Go ptr) while
-			// KEEPING oldHolder rooted until AFTER CAS(cInC->cGo) / exitsyscall succeeds!
+			// Reference Step 1: extract traceable payload (via `@runtime.ehPayloadData`
+			// for unwind or returned Go ptr) into tempRoot while KEEPING oldHolder
+			// rooted until AFTER CAS(cInC->cGo) / exitsyscall succeeds!
 			ns := s
 			ns.payloadTempRoot = true
 			ns.m0PC = m0TryFastExitC
@@ -293,7 +386,11 @@ func stwNextStates(s stwState, mut stwMutant) []stwEdge {
 			if s.m0State == cInC {
 				ns := s
 				ns.m0State = cGo
-				ns.m0PC = m0InstallNewHolder
+				if s.payloadAlive {
+					ns.m0PC = m0InstallNewHolder
+				} else {
+					ns.m0PC = m0RunGoDeferOrMutator
+				}
 				add("M0:exitCAS(cInC->cGo)", ns)
 			} else {
 				ns := s
@@ -307,7 +404,11 @@ func stwNextStates(s stwState, mut stwMutant) []stwEdge {
 			if s.m0State == cDetachedSTW && s.m0HasP {
 				ns := s
 				ns.m0State = cGo
-				ns.m0PC = m0InstallNewHolder
+				if s.payloadAlive {
+					ns.m0PC = m0InstallNewHolder
+				} else {
+					ns.m0PC = m0RunGoDeferOrMutator
+				}
 				add("M0:slowReclaimP(cDetachedSTW->cGo)", ns)
 			} else if !s.retakePending {
 				ns := s
@@ -323,7 +424,11 @@ func stwNextStates(s stwState, mut stwMutant) []stwEdge {
 			ns.pOwner = ownerM0
 			ns.m0HasP = true
 			ns.m0State = cGo
-			ns.m0PC = m0InstallNewHolder
+			if s.payloadAlive {
+				ns.m0PC = m0InstallNewHolder
+			} else {
+				ns.m0PC = m0RunGoDeferOrMutator
+			}
 			add("M0:reacquireP0", ns)
 		}
 
@@ -601,9 +706,10 @@ func exploreSTWModel(mut stwMutant) bfsReport {
 }
 
 // TestFormalModelGroup4_STWAndCReturn explores ALL interleavings of the 2M/1P/1-STW
-// single-state-word SC protocol across BOTH normal Go-pointer C return AND panic
-// unwind (`ex.val.data`) with explicit 3-step adversarial-order root scanning, and
-// confirms all 4 mutants produce minimal readable counterexample traces.
+// single-state-word SC protocol across explicit C->Go callbacks (allocating and
+// registering oldHolder before re-entering C), normal Go-pointer C return, and
+// panic unwind (`ex.val.data`) with explicit 3-step adversarial-order root scanning,
+// and confirms all 5 mutants produce minimal readable counterexample traces.
 func TestFormalModelGroup4_STWAndCReturn(t *testing.T) {
 	rep := exploreSTWModel(mutantNone)
 	if rep.violation != "" {
@@ -614,10 +720,10 @@ func TestFormalModelGroup4_STWAndCReturn(t *testing.T) {
 		t.Fatalf("reference protocol has state unable to reach terminal after %d states: %+v\ntrace: %s",
 			rep.states, *rep.deadlockState, strings.Join(rep.deadlockTrace, " -> "))
 	}
-	if rep.states < 100 {
+	if rep.states < 200 {
 		t.Fatalf("model state space suspiciously small (%d states)", rep.states)
 	}
-	t.Logf("Group 4 STW x C-Return (normal Go-ptr + unwind ex.val.data + 3-step scanner) PASSED: %d reachable states, 0 violations, 100%% terminal-reachable", rep.states)
+	t.Logf("Group 4 STW x C->Go Callback x C-Return (normal Go-ptr + unwind ex.val.data + 3-step scanner) PASSED: %d reachable states, 0 violations, 100%% terminal-reachable", rep.states)
 
 	mutants := []struct {
 		name      string
@@ -628,6 +734,7 @@ func TestFormalModelGroup4_STWAndCReturn(t *testing.T) {
 		{"Mutant2_IgnoreSTWConfirmation_STWConsistency", mutantIgnoreSTWConfirmation, "Invariant 2"},
 		{"Mutant3a_DropTempPayloadRoot_ScannerMiss", mutantDropTempPayloadRoot, "Invariant 3"},
 		{"Mutant3b_UnfrozenHandoffDuringScan_ScannerMiss", mutantUnfrozenHandoffDuringScan, "Invariant 3"},
+		{"Mutant3c_CallbackOmitsOldHolder_ScannerMiss", mutantCallbackOmitsOldHolder, "Invariant 3"},
 	}
 	for _, tc := range mutants {
 		t.Run(tc.name, func(t *testing.T) {

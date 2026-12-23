@@ -11,12 +11,14 @@
 //     packing, dead-slot zeroing before suspend, exact resume & trace equivalence.
 //  3. Nested parent-suspends-while-child-runs: `PtrBitmap` bit 0 follows `Child @0`,
 //     and spill bits enumerate every live cross-suspend root in both frames.
-//  4. Four negative mutants:
+//  4. Six negative mutants:
 //     - Mutant 1: Omit dead-slot zeroing before suspend -> stale pointer retained!
 //     - Mutant 2: Wrong resume state ID -> trace/result diverges from unsplit reference!
 //     - Mutant 3: Eager frame allocation on fast path -> frameAllocs > 0!
 //     - Mutant 4: Clear a live spill pointer bit in `FrameLayout.PtrBitmap` -> real
 //     bitmap scanner misses the live root!
+//     - Mutant 5a: Zero `words[0]` (Child link) -> raw word-0 scanner drops child frame!
+//     - Mutant 5b: Set `PtrData = 0` -> PtrData-bounded scanner drops word 0 & spills!
 package coro_test
 
 import (
@@ -43,21 +45,23 @@ const (
 	coroMutantWrongResumeState
 	coroMutantEagerFrameAlloc
 	coroMutantDropSpillBitmapBit
+	coroMutantZeroWord0ChildLink
+	coroMutantZeroPtrData
 )
 
 // rawCoroFrame represents a real allocated coroutine frame buffer laid out
-// according to `layout *coro.FrameLayout`:
-//   - word 0 (offset 0 = ABI.ChildOffset): child frame link (tracked via `child` + bit 0 in PtrBitmap)
+// according to `layout *coro.FrameLayout`, with NO out-of-band child pointer:
+//   - word 0 (offset 0 = ABI.ChildOffset): child frame heap ID (traversed ONLY
+//     when `PtrData >= WordSize && HasPtrAtWord(0)`)
 //   - word 1 (offset 8 = ABI.ResumeOffset): resume PC
 //   - word 2 (offset 16 = ABI.StateOffset/FlagsOffset): packed state|flags
 //   - word 3..N-1: pointer-first spill slots followed by scalar slots
 type rawCoroFrame struct {
 	layout *coro.FrameLayout
-	child  *rawCoroFrame // word 0 value (only traversed if PtrBitmap bit 0 is set!)
-	words  []uint64      // raw frame storage words [0 .. Size/WordSize)
+	words  []uint64 // raw frame storage words [0 .. Size/WordSize)
 }
 
-func buildParentFrameLayout(dropP2Bit bool) *coro.FrameLayout {
+func buildParentFrameLayout(dropP2Bit, zeroPtrData bool) *coro.FrameLayout {
 	fl := coro.NewFrameLayout(8, 8) // 24B header (words 0, 1, 2), bit 0 = Child
 	// Pointer-first spill slots:
 	//   word 3 (offset 24): p1 (GC pointer)
@@ -70,6 +74,9 @@ func buildParentFrameLayout(dropP2Bit bool) *coro.FrameLayout {
 	}
 	fl.Size = 48
 	fl.PtrData = 40 // covers words 0..4 (Child @0, p1 @24, p2 @32)
+	if zeroPtrData {
+		fl.PtrData = 0 // Mutant 5b: zero PtrData stops scanning word 0 AND spills!
+	}
 	// Bit 0 (Child @0) | Bit 3 (p1 @24) | Bit 4 (p2 @32) = 0b0001_1001 = 0x19
 	bitmap := byte(0x01 | (1 << 3) | (1 << 4))
 	if dropP2Bit {
@@ -92,15 +99,24 @@ func buildChildFrameLayout() *coro.FrameLayout {
 }
 
 // scanFrameChainByBitmap mirrors internal/runtime/gc's exact coroutine frame
-// scanner: it inspects ONLY `f.layout.PtrData`, `f.layout.ABI.WordSize`, and
-// `f.layout.HasPtrAtWord(w)` to enumerate both the Child link (word 0) and every
-// non-zero pointer spill word!
-func scanFrameChainByBitmap(top *rawCoroFrame) ([]uint64, error) {
+// scanner: it inspects ONLY `f.layout.PtrData`, `f.layout.ABI.WordSize`,
+// `f.layout.HasPtrAtWord(w)`, and raw `f.words[w]` (resolving child frame IDs
+// strictly from `f.words[0]` when `PtrData >= WordSize && HasPtrAtWord(0)`!).
+func scanFrameChainByBitmap(heap map[uint64]*rawCoroFrame, topID uint64) ([]uint64, error) {
 	var roots []uint64
-	for f := top; f != nil; {
+	seen := make(map[uint64]bool)
+	for curID := topID; curID != 0; {
+		if seen[curID] {
+			return nil, fmt.Errorf("cycle in coroutine frame chain at id 0x%x", curID)
+		}
+		seen[curID] = true
+		f := heap[curID]
+		if f == nil {
+			return nil, fmt.Errorf("dangling coroutine frame link 0x%x", curID)
+		}
 		fl := f.layout
 		if fl == nil {
-			return nil, fmt.Errorf("frame has nil FrameLayout")
+			return nil, fmt.Errorf("frame 0x%x has nil FrameLayout", curID)
 		}
 		if fl.ABI.ChildOffset != 0 {
 			return nil, fmt.Errorf("unexpected ChildOffset %d", fl.ABI.ChildOffset)
@@ -116,11 +132,12 @@ func scanFrameChainByBitmap(top *rawCoroFrame) ([]uint64, error) {
 				roots = append(roots, f.words[w])
 			}
 		}
-		// Follow Child link ONLY if PtrBitmap bit 0 is set!
-		if fl.HasPtrAtWord(0) {
-			f = f.child
+		// Follow Child link strictly from raw `words[0]` ONLY when PtrData covers
+		// word 0 AND PtrBitmap bit 0 is set!
+		if nPtrWords >= 1 && fl.HasPtrAtWord(0) {
+			curID = f.words[wordChild]
 		} else {
-			f = nil
+			curID = 0
 		}
 	}
 	return roots, nil
@@ -146,6 +163,7 @@ func runUnsplit(sc coroScenario) (trace []string, result int) {
 }
 
 const (
+	wordChild  = 0
 	wordState  = 2
 	wordSlotP1 = 3
 	wordSlotP2 = 4
@@ -153,22 +171,29 @@ const (
 )
 
 func runSplitWithRealFrameLayout(sc coroScenario, mut coroMutant) (trace []string, result int, frameAllocs int, gcErr error) {
-	parentLayout := buildParentFrameLayout(mut == coroMutantDropSpillBitmapBit)
+	parentLayout := buildParentFrameLayout(mut == coroMutantDropSpillBitmapBit, mut == coroMutantZeroPtrData)
 	childLayout := buildChildFrameLayout()
 
 	p1, p2 := uint64(100), uint64(200)
+	heap := make(map[uint64]*rawCoroFrame)
+	nextAddr := uint64(0x1000)
+	var parentID uint64
 	var parentFrame *rawCoroFrame
 
-	allocFrame := func(fl *coro.FrameLayout) *rawCoroFrame {
+	allocFrame := func(fl *coro.FrameLayout) (uint64, *rawCoroFrame) {
 		frameAllocs++
-		return &rawCoroFrame{
+		id := nextAddr
+		nextAddr += 0x1000
+		f := &rawCoroFrame{
 			layout: fl,
 			words:  make([]uint64, fl.Size/fl.ABI.WordSize),
 		}
+		heap[id] = f
+		return id, f
 	}
 
 	if mut == coroMutantEagerFrameAlloc {
-		parentFrame = allocFrame(parentLayout)
+		parentID, parentFrame = allocFrame(parentLayout)
 		parentFrame.words[wordSlotP1] = p1
 		parentFrame.words[wordSlotP2] = p2
 	}
@@ -178,21 +203,25 @@ func runSplitWithRealFrameLayout(sc coroScenario, mut coroMutant) (trace []strin
 
 	var c int
 	if sc.childSuspends {
-		childFrame := allocFrame(childLayout)
+		childID, childFrame := allocFrame(childLayout)
 		childFrame.words[wordState] = 1
 		childFrame.words[wordSlotP1] = p1
 
 		if parentFrame == nil {
-			parentFrame = allocFrame(parentLayout)
+			parentID, parentFrame = allocFrame(parentLayout)
 		}
-		parentFrame.child = childFrame
+		if mut != coroMutantZeroWord0ChildLink {
+			parentFrame.words[wordChild] = childID
+		} else {
+			parentFrame.words[wordChild] = 0 // Mutant 5a: word 0 not populated!
+		}
 		parentFrame.words[wordState] = 1
 		parentFrame.words[wordSlotP1] = 0 // dead in parent across child call!
 		parentFrame.words[wordSlotP2] = p2
 		trace = append(trace, "child:suspend")
 
-		// Scan real frame chain strictly through FrameLayout.PtrBitmap!
-		roots, err := scanFrameChainByBitmap(parentFrame)
+		// Scan real frame chain strictly through FrameLayout.PtrData + PtrBitmap + raw words[0]!
+		roots, err := scanFrameChainByBitmap(heap, parentID)
 		if err != nil {
 			return trace, 0, frameAllocs, err
 		}
@@ -202,7 +231,7 @@ func runSplitWithRealFrameLayout(sc coroScenario, mut coroMutant) (trace []strin
 
 		trace = append(trace, "child:resume")
 		c = sc.valFromChild + int(childFrame.words[wordSlotP1])
-		parentFrame.child = nil
+		parentFrame.words[wordChild] = 0
 		if mut == coroMutantSkipDeadSlotZero {
 			parentFrame.words[wordSlotP1] = p1
 		}
@@ -216,7 +245,7 @@ func runSplitWithRealFrameLayout(sc coroScenario, mut coroMutant) (trace []strin
 	var x int
 	if sc.parentSusp2 {
 		if parentFrame == nil {
-			parentFrame = allocFrame(parentLayout)
+			parentID, parentFrame = allocFrame(parentLayout)
 			if mut == coroMutantSkipDeadSlotZero {
 				parentFrame.words[wordSlotP1] = p1 // BUG: dead slot not zeroed!
 			}
@@ -231,8 +260,8 @@ func runSplitWithRealFrameLayout(sc coroScenario, mut coroMutant) (trace []strin
 		}
 		trace = append(trace, "parent:suspend2")
 
-		// Scan real frame strictly through FrameLayout.PtrBitmap!
-		roots, err := scanFrameChainByBitmap(parentFrame)
+		// Scan real frame strictly through FrameLayout.PtrData + PtrBitmap!
+		roots, err := scanFrameChainByBitmap(heap, parentID)
 		if err != nil {
 			return trace, 0, frameAllocs, err
 		}
@@ -257,8 +286,8 @@ func runSplitWithRealFrameLayout(sc coroScenario, mut coroMutant) (trace []strin
 }
 
 // TestFormalGroup8_CoroSplitReferenceInterpreter verifies unsplit-vs-split
-// equivalence using a REAL coro.FrameLayout.PtrBitmap scanner and rejects all 4 mutants
-// (including clearing a live spill bit in PtrBitmap!).
+// equivalence using a REAL coro.FrameLayout.PtrBitmap + raw words[0] scanner
+// and rejects all mutants (including zeroed words[0] and zeroed PtrData!).
 func TestFormalGroup8_CoroSplitReferenceInterpreter(t *testing.T) {
 	scenarios := []coroScenario{
 		{"NoSuspend_FastPath", false, false, 7, 5},
@@ -308,6 +337,18 @@ func TestFormalGroup8_CoroSplitReferenceInterpreter(t *testing.T) {
 	t.Run("Mutant4_DropLiveSpillBitInPtrBitmap", func(t *testing.T) {
 		if _, _, _, err := runSplitWithRealFrameLayout(scenarios[2], coroMutantDropSpillBitmapBit); err == nil {
 			t.Fatal("Mutant 4 (cleared live spill bit in real FrameLayout.PtrBitmap) was not caught!")
+		}
+	})
+
+	t.Run("Mutant5a_ZeroWord0DropsChildFrame", func(t *testing.T) {
+		if _, _, _, err := runSplitWithRealFrameLayout(scenarios[1], coroMutantZeroWord0ChildLink); err == nil {
+			t.Fatal("Mutant 5a (words[0]=0) was not caught by raw word0 scanner!")
+		}
+	})
+
+	t.Run("Mutant5b_ZeroPtrDataStopsAllScanning", func(t *testing.T) {
+		if _, _, _, err := runSplitWithRealFrameLayout(scenarios[1], coroMutantZeroPtrData); err == nil {
+			t.Fatal("Mutant 5b (PtrData=0) was not caught by PtrData-bounded scanner!")
 		}
 	})
 }

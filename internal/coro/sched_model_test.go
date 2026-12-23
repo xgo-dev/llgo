@@ -417,34 +417,89 @@ func exploreRetireWakeModel(mut retireMutant) (states int, deadlockTrace []strin
 }
 
 // ============================================================================
-// Sub-Model 7.2b: Packed `parkState` = (waiters << 32) | wakeTokens Conservation
-// Bounds: 2 worker Ms (M0, M1), 1 work producer (produces 2 work items).
-// Verifies Proposal 03's packed atomic `g_m_park_state` waiter/token accounting:
-//   - Waiter count and wake-token count never underflow or exceed participant bounds;
-//   - Every produced work item executes (zero lost wakeups even when a wake token
-//     races with a worker entering park!).
-// Mutant: producer skips incrementing wakeTokens when waiters == 0 (loses pending
-// wake when worker was between checking queue and parking!).
+// Sub-Model 7.2b: Packed `parkState` = (waiters << 32) | tokens (llgo2 Protocol)
+// Mirrors llgo2/runtime/c/rt_coro_sched.c (`g_m_park_state` + `g_m_park_futex`):
+//   - Strict invariant on EVERY reachable state: `tokens <= waiters` AND
+//     `waiters == inParkProtocol` (workers between `m_park_enter` and `m_park_exit`).
+//   - Worker park sequence:
+//       1. `savedSeq = load(futexSeq)`
+//       2. `m_park_enter()`: `fetch_add(1 << 32, seq_cst)` (registers waiter first)
+//       3. Recheck work queue: if `queueLen > 0`, call `m_park_exit()` and run work
+//       4. `futex_wait(futexSeq, savedSeq)`:
+//            - If `futexSeq != savedSeq` (EAGAIN): `m_park_exit()` and recheck
+//            - Else: sleep in kernel until `futex_wake` -> `m_park_exit()`
+//       where `m_park_exit()` atomically computes:
+//         `nw = w - 1; ntok = tok > 0 ? tok - 1 : 0; if ntok > nw { ntok = nw }`
+//   - Producer wake sequence (`gmp_wakep_want`):
+//       1. Enqueue work (`queueLen++`), `seq_cst` fence
+//       2. Load `(w, tok)`: ONLY when `w > tok`, CAS `(w, tok) -> (w, tok+1)`,
+//          increment `futexSeq`, and wake one sleeping waiter.
+//          NEVER issues a token when `w <= tok` (in particular never when `w == 0`).
+//
+// Bounds: 2 worker Ms (W0, W1), 1 producer (2 work items), SC atomics.
+// Negative mutants:
+//   - Mutant A (`parkMutantSkipRecheckAfterEnter`): skips step 3 queue recheck
+//     after `m_park_enter()` -> lost wakeup deadlock caught by reverse-BFS!
+//   - Mutant B (`parkMutantIssueTokenWhenWaitersZero`): producer issues a wake
+//     token when `waiters == 0` -> violates `tokens <= waiters` immediately!
 // ============================================================================
 
-type parkStateModel struct {
-	// Packed 64-bit state represented as exact high/low fields:
-	//   pack(w, t) = (uint64(w) << 32) | uint64(t)
-	parkWord uint64
+type parkMutant uint8
 
-	// Worker M PCs: 0=checkWork, 1=sawEmpty(preparePark), 2=parked, 3=done
-	wPC [2]uint8
-	// Producer: 0..2 items produced
-	produced uint8
-	queueLen uint8
-	ran      uint8
+const (
+	parkMutantNone parkMutant = iota
+	parkMutantSkipRecheckAfterEnter
+	parkMutantIssueTokenWhenWaitersZero
+)
+
+type parkStateModel struct {
+	// Packed 64-bit state: (uint64(waiters) << 32) | uint64(tokens)
+	parkWord uint64
+	futexSeq uint8
+
+	// Worker M PCs:
+	//   0 = running / checkWork
+	//   1 = loaded futexSeq (about to call m_park_enter)
+	//   2 = entered park (registered waiter; about to recheck queue)
+	//   3 = rechecked empty (about to call kernel futex_wait(futexSeq, savedSeq))
+	//   4 = asleep inside kernel futex_wait (waits for futex_wake)
+	//   5 = woken from futex_wait (about to call m_park_exit)
+	wPC      [2]uint8
+	savedSeq [2]uint8
+
+	// Producer: 0..2 items produced; pendingWake=1 means enqueued work awaiting wakep()
+	produced    uint8
+	queueLen    uint8
+	ran         uint8
+	pendingWake uint8
 }
 
 func packPark(waiters, tokens uint32) uint64 { return (uint64(waiters) << 32) | uint64(tokens) }
 func unpackWaiters(word uint64) uint32       { return uint32(word >> 32) }
 func unpackTokens(word uint64) uint32        { return uint32(word) }
 
-func explorePackedParkStateModel(mutantDropTokenWhenNoWaiter bool) (states int, viol string, trace []string) {
+// parkExit mirrors llgo2's m_park_exit() CAS loop:
+//
+//	nw = w > 0 ? w - 1 : 0
+//	ntok = tok > 0 ? tok - 1 : 0
+//	if ntok > nw { ntok = nw }
+func parkExit(word uint64) uint64 {
+	w := unpackWaiters(word)
+	tok := unpackTokens(word)
+	var nw, ntok uint32
+	if w > 0 {
+		nw = w - 1
+	}
+	if tok > 0 {
+		ntok = tok - 1
+	}
+	if ntok > nw {
+		ntok = nw
+	}
+	return packPark(nw, ntok)
+}
+
+func explorePackedParkStateModel(mut parkMutant) (states int, viol string, trace []string) {
 	init := parkStateModel{parkWord: packPark(0, 0)}
 	type pinfo struct {
 		prev  parkStateModel
@@ -477,20 +532,23 @@ func explorePackedParkStateModel(mutantDropTokenWhenNoWaiter bool) (states int, 
 		s := queue[head]
 		w := unpackWaiters(s.parkWord)
 		tok := unpackTokens(s.parkWord)
-		actualParked := uint32(0)
+		inParkProtocol := uint32(0)
 		for i := range 2 {
-			if s.wPC[i] == 2 {
-				actualParked++
+			if s.wPC[i] >= 2 {
+				inParkProtocol++
 			}
 		}
-		// Conservation invariants on packed parkState word:
-		if w != actualParked {
-			return len(visited), fmt.Sprintf("packed parkState waiters=%d != actualParked=%d", w, actualParked), traceOf(s)
+		// Strict llgo2 packed parkState conservation invariants:
+		if tok > w {
+			return len(visited), fmt.Sprintf("llgo2 invariant violated: tokens=%d > waiters=%d", tok, w), traceOf(s)
+		}
+		if w != inParkProtocol {
+			return len(visited), fmt.Sprintf("packed parkState waiters=%d != inParkProtocol=%d", w, inParkProtocol), traceOf(s)
 		}
 		if w > 2 || tok > 2 {
 			return len(visited), fmt.Sprintf("packed parkState out of bounds: waiters=%d tokens=%d", w, tok), traceOf(s)
 		}
-		if s.produced == 2 && s.queueLen == 0 && s.ran == 2 {
+		if s.produced == 2 && s.queueLen == 0 && s.ran == 2 && s.pendingWake == 0 {
 			terminals = append(terminals, s)
 			continue
 		}
@@ -502,30 +560,54 @@ func explorePackedParkStateModel(mutantDropTokenWhenNoWaiter bool) (states int, 
 		var edges []edge
 		add := func(l string, ns parkStateModel) { edges = append(edges, edge{l, ns}) }
 
-		// Producer enqueues 1 work item and atomically updates packed parkState:
-		if s.produced < 2 {
+		// Producer Step 1: enqueue 1 work item (before calling wakep).
+		if s.produced < 2 && s.pendingWake == 0 {
 			ns := s
 			ns.produced++
 			ns.queueLen++
-			cw := unpackWaiters(ns.parkWord)
-			ct := unpackTokens(ns.parkWord)
-			if cw > 0 {
-				// Wake one parked worker directly (waiters--).
+			ns.pendingWake = 1
+			add("Prod:enqueueWork", ns)
+		}
+
+		// Producer Step 2: gmp_wakep_want() after seq_cst fence.
+		if s.pendingWake == 1 {
+			cw := unpackWaiters(s.parkWord)
+			ct := unpackTokens(s.parkWord)
+			if cw > ct {
+				// Issue 1 wake token (tokens <= waiters preserved), bump futexSeq,
+				// and wake one sleeping waiter if any is currently in kernel futex_wait.
+				wokeAny := false
 				for i := range 2 {
-					if ns.wPC[i] == 2 {
-						ns.wPC[i] = 0
-						ns.parkWord = packPark(cw-1, ct)
-						break
+					if s.wPC[i] == 4 {
+						wokeAny = true
+						ns := s
+						ns.parkWord = packPark(cw, ct+1)
+						ns.futexSeq++
+						ns.wPC[i] = 5
+						ns.pendingWake = 0
+						add(fmt.Sprintf("Prod:wakep(tok++->%d,futexSeq++->%d,wakeW%d)", ct+1, ns.futexSeq, i), ns)
 					}
 				}
-				add("Prod:enqueue+wakeWaiter(waiters--)", ns)
-			} else {
-				// No parked worker yet: deposit a wake token (capped at worker count)
-				// so a worker mid-way to parking consumes it instead of sleeping!
-				if !mutantDropTokenWhenNoWaiter && ct < 2 {
+				if !wokeAny {
+					// Registered waiter(s) have not yet entered kernel futex_wait;
+					// bumping futexSeq guarantees EAGAIN when they reach futex_wait.
+					ns := s
 					ns.parkWord = packPark(cw, ct+1)
+					ns.futexSeq++
+					ns.pendingWake = 0
+					add(fmt.Sprintf("Prod:wakep(tok++->%d,futexSeq++->%d,preSleep)", ct+1, ns.futexSeq), ns)
 				}
-				add("Prod:enqueue+depositToken(tokens++)", ns)
+			} else if mut == parkMutantIssueTokenWhenWaitersZero && cw == 0 && ct < 2 {
+				// Mutant B: violates llgo2's tokens <= waiters by depositing a token when waiters == 0!
+				ns := s
+				ns.parkWord = packPark(cw, ct+1)
+				ns.pendingWake = 0
+				add("Prod:mutantIssueTokenWhenWaitersZero", ns)
+			} else {
+				// waiters <= tokens: all registered waiters already have tokens or none exist.
+				ns := s
+				ns.pendingWake = 0
+				add("Prod:wakepNoop(waiters<=tokens)", ns)
 			}
 		}
 
@@ -540,26 +622,56 @@ func explorePackedParkStateModel(mutantDropTokenWhenNoWaiter bool) (states int, 
 					add(fmt.Sprintf("W%d:popAndRunWork", i), ns)
 				} else {
 					ns := s
+					ns.savedSeq[i] = s.futexSeq
 					ns.wPC[i] = 1
-					add(fmt.Sprintf("W%d:sawEmptyQueue", i), ns)
+					add(fmt.Sprintf("W%d:loadFutexSeq(%d)", i, s.futexSeq), ns)
 				}
 			case 1:
-				// Atomic park CAS on packed parkState:
-				//   - If wakeTokens > 0: consume 1 token (tokens--) and stay awake to recheck!
-				//   - Else: increment waiters (waiters++) and park!
+				// m_park_enter(): register waiter BEFORE rechecking work queue!
 				cw := unpackWaiters(s.parkWord)
 				ct := unpackTokens(s.parkWord)
-				if ct > 0 {
+				ns := s
+				ns.parkWord = packPark(cw+1, ct)
+				ns.wPC[i] = 2
+				add(fmt.Sprintf("W%d:m_park_enter(waiters->%d)", i, cw+1), ns)
+			case 2:
+				// Mandatory post-enter queue recheck!
+				if mut != parkMutantSkipRecheckAfterEnter && s.queueLen > 0 {
 					ns := s
-					ns.parkWord = packPark(cw, ct-1)
+					ns.parkWord = parkExit(s.parkWord)
+					ns.savedSeq[i] = 0
 					ns.wPC[i] = 0
-					add(fmt.Sprintf("W%d:consumeWakeToken(tokens--)->Recheck", i), ns)
+					add(fmt.Sprintf("W%d:recheckFoundWork->m_park_exit", i), ns)
+				} else if s.queueLen == 0 || mut == parkMutantSkipRecheckAfterEnter {
+					ns := s
+					ns.wPC[i] = 3
+					if mut == parkMutantSkipRecheckAfterEnter && s.queueLen > 0 {
+						add(fmt.Sprintf("W%d:mutantSkipRecheckAfterEnter", i), ns)
+					} else {
+						add(fmt.Sprintf("W%d:recheckEmpty->EnterFutexWait", i), ns)
+					}
+				}
+			case 3:
+				// Kernel futex_wait(futexSeq, savedSeq):
+				if s.futexSeq != s.savedSeq[i] {
+					// EAGAIN: futexSeq advanced since loadFutexSeq; exit park without sleeping!
+					ns := s
+					ns.parkWord = parkExit(s.parkWord)
+					ns.savedSeq[i] = 0
+					ns.wPC[i] = 0
+					add(fmt.Sprintf("W%d:futexWaitEAGAIN->m_park_exit", i), ns)
 				} else {
 					ns := s
-					ns.parkWord = packPark(cw+1, ct)
-					ns.wPC[i] = 2
-					add(fmt.Sprintf("W%d:parkCAS(waiters++)", i), ns)
+					ns.wPC[i] = 4
+					add(fmt.Sprintf("W%d:futexWaitSleep(seq=%d)", i, s.savedSeq[i]), ns)
 				}
+			case 5:
+				// Woken by producer's futex_wake -> m_park_exit() and return to work loop!
+				ns := s
+				ns.parkWord = parkExit(s.parkWord)
+				ns.savedSeq[i] = 0
+				ns.wPC[i] = 0
+				add(fmt.Sprintf("W%d:woken->m_park_exit", i), ns)
 			}
 		}
 
@@ -588,7 +700,7 @@ func explorePackedParkStateModel(mutantDropTokenWhenNoWaiter bool) (states int, 
 	}
 	for _, st := range queue {
 		if !canFinish[st] {
-			return len(visited), "Deadlock: lost wakeup under packed parkState", traceOf(st)
+			return len(visited), "Deadlock: lost wakeup under packed parkState (llgo2 protocol)", traceOf(st)
 		}
 	}
 	return len(visited), "", nil
@@ -1062,17 +1174,25 @@ func TestFormalModelGroup7_SchedulerChannelAndTimerModels(t *testing.T) {
 	})
 
 	t.Run("PackedParkStateWaiterTokenConservation", func(t *testing.T) {
-		n, viol, tr := explorePackedParkStateModel(false)
+		n, viol, tr := explorePackedParkStateModel(parkMutantNone)
 		if viol != "" {
-			t.Fatalf("packed parkState model failed (%d states): %s\ntrace: %s", n, viol, strings.Join(tr, " -> "))
+			t.Fatalf("llgo2-faithful packed parkState model failed (%d states): %s\ntrace: %s", n, viol, strings.Join(tr, " -> "))
 		}
-		t.Logf("Group 7.2b Packed parkState model PASSED: %d states, exact waiter/token conservation, 0 lost wakeups", n)
+		t.Logf("Group 7.2b Packed parkState (llgo2 tokens<=waiters) model PASSED: %d states, tokens<=waiters invariant & 0 lost wakeups", n)
 
-		mn, mviol, mtr := explorePackedParkStateModel(true)
-		if mviol == "" {
-			t.Fatalf("packed parkState mutant (drop wake token when waiters==0) unexpectedly passed (%d states)", mn)
+		for _, tc := range []struct {
+			name string
+			mut  parkMutant
+		}{
+			{"MutantA_SkipRecheckAfterParkEnter", parkMutantSkipRecheckAfterEnter},
+			{"MutantB_IssueTokenWhenWaitersZero", parkMutantIssueTokenWhenWaitersZero},
+		} {
+			mn, mviol, mtr := explorePackedParkStateModel(tc.mut)
+			if mviol == "" {
+				t.Fatalf("%s unexpectedly passed (%d states)", tc.name, mn)
+			}
+			t.Logf("%s rejected cleanly (%s)\n  trace: %s", tc.name, mviol, strings.Join(mtr, " -> "))
 		}
-		t.Logf("packed parkState mutant rejected cleanly (%s)\n  trace: %s", mviol, strings.Join(mtr, " -> "))
 	})
 
 	t.Run("BufferedChannelRingAndWait", func(t *testing.T) {

@@ -118,21 +118,23 @@ type cfState struct {
 	load2Done     bool
 
 	// Caller 0: runs concurrently with loader (starts before or during dlopen)
-	c0PC         callerPC
-	c0SavedTok   uint8
-	c0ProbedSafe bool
-	c0PostLoad   bool // true if C0's call started AFTER unsafe load1Done
+	c0PC               callerPC
+	c0SavedTok         uint8
+	c0ProbedSafe       bool
+	c0PostLoad         bool // true if C0's call started AFTER unsafe load1Done
+	c0StartedSaturated bool // true if globalTok was already SATURATED when C0 began
 
 	// Caller 1: strictly post-load caller (invoked only after load1Done or load2Done)
-	c1PC       callerPC
-	c1SavedTok uint8
-	c1PostLoad bool
+	c1PC               callerPC
+	c1SavedTok         uint8
+	c1PostLoad         bool
+	c1StartedSaturated bool
 
 	loaderPC loaderPC
 }
 
 func (s cfState) checkSafety() string {
-	// Safety invariant: ANY call started AFTER an unsafe load completed MUST NOT
+	// Safety invariant 1: ANY call started AFTER an unsafe load completed MUST NOT
 	// execute on the safe fast path!
 	if s.c0PostLoad && s.c0PC == cDoneFast {
 		return fmt.Sprintf("Safety violation: post-load Caller 0 took SAFE fast path (siteTok=%d, globalTok=%d, unsafeVisible=%v)",
@@ -141,6 +143,14 @@ func (s cfState) checkSafety() string {
 	if s.c1PostLoad && s.c1PC == cDoneFast {
 		return fmt.Sprintf("Safety violation: post-load Caller 1 took SAFE fast path (siteTok=%d, globalTok=%d, unsafeVisible=%v)",
 			s.siteTok, s.globalTok, s.unsafeVisible)
+	}
+	// Safety invariant 2: ANY call initiated under SATURATED epoch MUST execute
+	// fenced (NEVER fast path, even if the target itself appears safe)!
+	if s.c0StartedSaturated && s.c0PC == cDoneFast {
+		return fmt.Sprintf("Safety violation: saturated Caller 0 took SAFE fast path (siteTok=%d, globalTok=%d)", s.siteTok, s.globalTok)
+	}
+	if s.c1StartedSaturated && s.c1PC == cDoneFast {
+		return fmt.Sprintf("Safety violation: saturated Caller 1 took SAFE fast path (siteTok=%d, globalTok=%d)", s.siteTok, s.globalTok)
 	}
 	return ""
 }
@@ -197,11 +207,13 @@ func cfNextStates(s cfState, mut cfMutant) []cfEdge {
 	switch s.c0PC {
 	case cIdle:
 		post := s.load1Done
+		sat := s.globalTok == cfSaturated
 		// Attempt fast-path check first if siteTok != UNINIT
 		if s.siteTok != cfUninit {
 			ns := s
 			ns.c0SavedTok = s.siteTok
 			ns.c0PostLoad = post
+			ns.c0StartedSaturated = sat
 			ns.c0PC = cFastCheckLoadedSite
 			add("C0:fastLoadSiteTok", ns)
 		}
@@ -211,6 +223,7 @@ func cfNextStates(s cfState, mut cfMutant) []cfEdge {
 			ns := s
 			ns.c0ProbedSafe = !s.unsafeVisible
 			ns.c0PostLoad = post
+			ns.c0StartedSaturated = sat
 			ns.c0PC = cProbed
 			add("C0:mutantProbeBeforeReadEpoch", ns)
 		} else {
@@ -218,6 +231,7 @@ func cfNextStates(s cfState, mut cfMutant) []cfEdge {
 			ns := s
 			ns.c0SavedTok = s.globalTok
 			ns.c0PostLoad = post
+			ns.c0StartedSaturated = sat
 			ns.c0PC = cReadTokBeforeProbe
 			add("C0:probeReadEpochFirst", ns)
 		}
@@ -229,11 +243,11 @@ func cfNextStates(s cfState, mut cfMutant) []cfEdge {
 			ns.c0PC = cDoneFast
 			add("C0:fastPathMatch->DirectCall", ns)
 		} else {
-			// Stale or fenced: re-probe (or call fenced directly if site == tok+1).
-			if s.c0SavedTok == t+1 && t != cfSaturated {
+			// Stale or fenced: re-probe (or call fenced directly if site == tok+1 or saturated).
+			if (s.c0SavedTok == t+1 && t != cfSaturated) || t == cfSaturated {
 				ns := s
 				ns.c0PC = cDoneFenced
-				add("C0:cachedFenced->ColdFenceCall", ns)
+				add("C0:cachedFencedOrSaturated->ColdFenceCall", ns)
 			} else {
 				ns := s
 				ns.c0SavedTok = t
@@ -262,12 +276,14 @@ func cfNextStates(s cfState, mut cfMutant) []cfEdge {
 				ns.siteTok = tokToCache + 1
 			}
 		}
-		if s.c0ProbedSafe {
+		// Once SATURATED is observed, NEVER execute the direct fast path — even if
+		// the target DSO itself probed safe!
+		if tokToCache != cfSaturated && s.c0ProbedSafe {
 			ns.c0PC = cDoneFast
 			add(fmt.Sprintf("C0:publishSafe(site=%d)->DirectCall", ns.siteTok), ns)
 		} else {
 			ns.c0PC = cDoneFenced
-			add(fmt.Sprintf("C0:publishFenced(site=%d)->ColdFenceCall", ns.siteTok), ns)
+			add(fmt.Sprintf("C0:publishFencedOrSaturated(site=%d,tok=%d)->ColdFenceCall", ns.siteTok, tokToCache), ns)
 		}
 	}
 
@@ -277,6 +293,7 @@ func cfNextStates(s cfState, mut cfMutant) []cfEdge {
 		if s.load1Done {
 			ns := s
 			ns.c1PostLoad = true
+			ns.c1StartedSaturated = s.globalTok == cfSaturated
 			ns.c1SavedTok = s.siteTok
 			ns.c1PC = cFastCheckLoadedSite
 			add("C1:postLoadStartReadSite", ns)
@@ -351,38 +368,62 @@ func TestFormalModelGroup5_CFenceEpochAndConcurrentLoad(t *testing.T) {
 	t.Logf("Group 5 CFence Epoch model PASSED: %d reachable states, 0 post-load fast-path escapes", n)
 
 	// Two-site per-call-site isolation & saturation contract:
+	// Explicitly distinguishes `(cacheHit bool, execMode)` (`cfExecDirect` vs
+	// `cfExecFenced`) instead of conflating a cache miss with a fenced call:
 	//   - SiteUnsafe targets a library that becomes unsafe on dlopen 1 (epoch 1 -> 3).
 	//   - SiteSafe targets an unrelated safe library in the SAME process.
-	//   - After dlopen 1 (tok = 3, NOT saturated): SiteUnsafe MUST fence (site=4),
-	//     while unrelated SiteSafe re-probes once (site=3) and STILL takes the
-	//     zero-setjmp fast path!
-	//   - After saturation (tok = SATURATED = 5): BOTH SiteUnsafe AND SiteSafe MUST fence!
+	//   - After dlopen 1 (tok = 3, NOT saturated):
+	//       * SiteUnsafe misses once, caches 4 (fenced), executes `cfExecFenced`,
+	//         and subsequent calls hit cached fenced `(true, cfExecFenced)`.
+	//       * Unrelated SiteSafe misses once, caches 3 (safe), executes `cfExecDirect`,
+	//         and subsequent calls hit the zero-setjmp fast path `(true, cfExecDirect)`.
+	//   - After saturation (tok = SATURATED = 5):
+	//       * BOTH SiteUnsafe AND unrelated SiteSafe execute `cfExecFenced`
+	//         (NEVER `cfExecDirect` even though SiteSafe's target is safe!).
 	t.Run("TwoSiteIsolationAndSaturation", func(t *testing.T) {
+		type cfExecMode uint8
+		const (
+			cfExecDirect cfExecMode = iota
+			cfExecFenced
+		)
+
 		tok := cfEpoch1
 		siteSafe := cfUninit
 		siteUnsafe := cfUninit
 
-		probeSite := func(site *uint8, isTargetSafe bool) (tookFast bool) {
+		callSite := func(site *uint8, isTargetSafe bool) (cacheHit bool, mode cfExecMode) {
 			if cfTakeFastPath(*site, tok, cfMutantNone) {
-				return true
+				return true, cfExecDirect
+			}
+			if tok != cfSaturated && *site == tok+1 {
+				return true, cfExecFenced
 			}
 			// Slow probe: read epoch FIRST, then inspect DSO metadata.
 			t0 := tok
-			if t0 != cfSaturated {
-				if isTargetSafe {
-					*site = t0
-				} else {
-					*site = t0 + 1
-				}
+			if t0 == cfSaturated {
+				// Saturated epoch: NEVER cache and NEVER execute direct!
+				return false, cfExecFenced
 			}
-			return false
+			if isTargetSafe {
+				*site = t0
+				return false, cfExecDirect
+			}
+			*site = t0 + 1
+			return false, cfExecFenced
 		}
 
-		// Epoch 1 (before unsafe dlopen): both sites probe safe -> cache 1 -> fast path!
-		probeSite(&siteSafe, true)
-		probeSite(&siteUnsafe, true)
-		if !probeSite(&siteSafe, true) || !probeSite(&siteUnsafe, true) {
-			t.Fatalf("both sites should hit fast path in epoch 1 (safe=%d, unsafe=%d, tok=%d)", siteSafe, siteUnsafe, tok)
+		// Epoch 1 (before unsafe dlopen): 1st call misses & executes direct; 2nd call hits direct!
+		if hit, mode := callSite(&siteSafe, true); hit || mode != cfExecDirect {
+			t.Fatalf("epoch 1 SiteSafe 1st call = (%v,%v), want (false, direct)", hit, mode)
+		}
+		if hit, mode := callSite(&siteUnsafe, true); hit || mode != cfExecDirect {
+			t.Fatalf("epoch 1 SiteUnsafe 1st call = (%v,%v), want (false, direct)", hit, mode)
+		}
+		if hit, mode := callSite(&siteSafe, true); !hit || mode != cfExecDirect {
+			t.Fatalf("epoch 1 SiteSafe 2nd call = (%v,%v), want (true, direct)", hit, mode)
+		}
+		if hit, mode := callSite(&siteUnsafe, true); !hit || mode != cfExecDirect {
+			t.Fatalf("epoch 1 SiteUnsafe 2nd call = (%v,%v), want (true, direct)", hit, mode)
 		}
 
 		// Unsafe dlopen #1: publish unsafe metadata for SiteUnsafe, then advance tok 1 -> 3.
@@ -390,31 +431,39 @@ func TestFormalModelGroup5_CFenceEpochAndConcurrentLoad(t *testing.T) {
 		if tok != cfMaxActive {
 			t.Fatalf("expected tok=%d after first unsafe dlopen, got %d", cfMaxActive, tok)
 		}
-		// First post-load calls see stale site=1 != 3 -> re-probe:
-		// SiteUnsafe caches 4 (fenced); unrelated SiteSafe caches 3 (safe)!
-		if probeSite(&siteUnsafe, false) {
-			t.Fatal("SiteUnsafe took fast path after unsafe dlopen #1")
+		// SiteUnsafe misses on stale site=1, probes unsafe -> caches 4, executes FENCED!
+		if hit, mode := callSite(&siteUnsafe, false); hit || mode != cfExecFenced {
+			t.Fatalf("dlopen#1 SiteUnsafe 1st call = (%v,%v), want (false, fenced)", hit, mode)
 		}
 		if siteUnsafe != tok+1 {
 			t.Fatalf("SiteUnsafe cached %d, want fenced token %d", siteUnsafe, tok+1)
 		}
-		// Repeated SiteUnsafe calls stay fenced (NEVER fast path).
-		if probeSite(&siteUnsafe, false) {
-			t.Fatal("SiteUnsafe took fast path on subsequent call")
+		// Repeated SiteUnsafe calls hit cached fenced token (true, fenced).
+		if hit, mode := callSite(&siteUnsafe, false); !hit || mode != cfExecFenced {
+			t.Fatalf("dlopen#1 SiteUnsafe 2nd call = (%v,%v), want (true, fenced)", hit, mode)
 		}
-		// Unrelated SiteSafe re-probes once on epoch 3, then resumes zero-setjmp fast path!
-		probeSite(&siteSafe, true)
-		if siteSafe != tok || !probeSite(&siteSafe, true) {
-			t.Fatalf("unrelated SiteSafe failed to resume fast path in epoch %d (siteSafe=%d)", tok, siteSafe)
+		// Unrelated SiteSafe misses on stale site=1, re-probes safe -> caches 3, executes DIRECT,
+		// and subsequent calls hit the zero-setjmp direct fast path (true, direct)!
+		if hit, mode := callSite(&siteSafe, true); hit || mode != cfExecDirect {
+			t.Fatalf("dlopen#1 unrelated SiteSafe 1st call = (%v,%v), want (false, direct)", hit, mode)
+		}
+		if siteSafe != tok {
+			t.Fatalf("unrelated SiteSafe cached %d, want safe token %d", siteSafe, tok)
+		}
+		if hit, mode := callSite(&siteSafe, true); !hit || mode != cfExecDirect {
+			t.Fatalf("dlopen#1 unrelated SiteSafe 2nd call = (%v,%v), want (true, direct)", hit, mode)
 		}
 
-		// Unsafe dlopen #2 reaches SATURATED (5): BOTH SiteUnsafe AND SiteSafe MUST fence!
+		// Unsafe dlopen #2 reaches SATURATED (5): BOTH SiteUnsafe AND SiteSafe MUST execute FENCED!
 		tok = cfAdvanceEpoch(tok, cfMutantNone) // cfSaturated = 5
 		if tok != cfSaturated {
 			t.Fatalf("expected SATURATED=%d, got %d", cfSaturated, tok)
 		}
-		if probeSite(&siteUnsafe, false) || probeSite(&siteSafe, true) {
-			t.Fatal("after saturation, BOTH SiteUnsafe and SiteSafe must take the fenced cold path")
+		if hit, mode := callSite(&siteUnsafe, false); hit || mode != cfExecFenced {
+			t.Fatalf("saturated SiteUnsafe = (%v,%v), want (false, fenced)", hit, mode)
+		}
+		if hit, mode := callSite(&siteSafe, true); hit || mode != cfExecFenced {
+			t.Fatalf("saturated SiteSafe (even though safe target!) = (%v,%v), want (false, fenced)", hit, mode)
 		}
 		if cfTakeFastPath(siteSafe, tok, cfMutantNone) || cfTakeFastPath(cfSaturated, tok, cfMutantNone) {
 			t.Fatal("SATURATED epoch must reject fast path for EVERY site token value")

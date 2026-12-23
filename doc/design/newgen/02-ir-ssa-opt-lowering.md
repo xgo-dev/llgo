@@ -264,13 +264,23 @@ func internal @demo.FindAfterRecv$coro(
     %ok_exit = atomic.cmpxchg seq_cst (gep %m, 0), 1:i32 -> 0:i32
     br %ok_exit, bb_c_join, bb_exit_slow [likely]
 
+  bb_exit_slow:                                                    ; [cold] STW confirmed or sysmon detached M on normal C return
+    ; Wait for STW completion and reacquire P before executing Go code; any returned Go heap
+    ; pointer remains rooted in oldHolder/tempRoot across exitsyscall (internal/runtime/gc/stw_model_test.go).
+    call @runtime.exitsyscall(%tls, %m) [nounwind]
+    br bb_c_join
+
   bb_c_fast_unwind:
     %ex_fast = landingpad @__llgo_eh_personality catch-all
-    ; Invariant 3 (Scanner Observation Completeness): extract the GC-traceable Go heap
-    ; payload `ex.val.data` (NOT the raw non-GC exception header %ex_fast) and publish it
-    ; into %ex_root_slot while keeping the EH runtime oldHolder rooted until AFTER
-    ; CAS(cInC -> cGo) / exitsyscall confirms STW is not scanning M.
-    %ex_data = load ptr, (gep %ex_fast, 8)                         ; traceable Go heap pointer (ex.val.data)
+    ; Invariant 3 (Scanner Observation Completeness):
+    ;   - Precondition established by C->Go callbacks: while holding P (after exiting cInC),
+    ;     the callback allocates the panic/return payload and registers `oldHolder` BEFORE
+    ;     re-entering `cInC` to unwind/return through C frames.
+    ;   - The runtime exception struct begins with `_Unwind_Exception` before `val`, so LIR
+    ;     calls runtime-owned `@runtime.ehPayloadData(%ex_fast)` (never a hardcoded byte offset)
+    ;     to extract the GC-traceable Go heap pointer `ex.val.data` into `%ex_root_slot`, while
+    ;     keeping `oldHolder` rooted until AFTER `CAS(cInC -> cGo)` / `exitsyscall` succeeds.
+    %ex_data = call ptr @runtime.ehPayloadData(%ex_fast) [nounwind]
     store ptr %ex_data, (gep %ex_root_slot, 16)
     call @runtime.gcPush1(%tls, %ex_root_slot) [nounwind]
     %ok_unw = atomic.cmpxchg seq_cst (gep %m, 0), 1:i32 -> 0:i32
@@ -297,7 +307,7 @@ func internal @demo.FindAfterRecv$coro(
     br bb_lpad
 
   bb_c_join:
-    %p = phi ptr [ %p1, bb_c_fast_exit ], [ %p2, bb_c_cold ]
+    %p = phi ptr [ %p1, bb_c_fast_exit ], [ %p1, bb_exit_slow ], [ %p2, bb_c_cold ]
     call @runtime.gcPop(%tls, %gc_slot) [nounwind]
     ; ... open-coded defer + ret ...
 

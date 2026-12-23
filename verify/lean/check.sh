@@ -32,8 +32,25 @@ fi
 echo "Lean toolchain verified: ${ACTUAL_VER_LINE}"
 
 shopt -s nullglob
+REQUIRED_FILES=(
+  "CFenceEpoch.lean"
+  "CacheSoundness.lean"
+  "Defer.lean"
+  "Escape.lean"
+  "KeepSucc.lean"
+  "SliceGrow.lean"
+  "SlotAlloc.lean"
+  "SwissMap.lean"
+)
+
 FILES=("$@")
 if [[ ${#FILES[@]} -eq 0 ]]; then
+  for rf in "${REQUIRED_FILES[@]}"; do
+    if [[ ! -f "$rf" ]]; then
+      echo "FAIL: required Lean proof file '$rf' is missing from $SCRIPT_DIR" >&2
+      exit 1
+    fi
+  done
   FILES=(*.lean)
 fi
 if [[ ${#FILES[@]} -eq 0 ]]; then

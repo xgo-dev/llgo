@@ -1,19 +1,21 @@
-// Formal Verification (Group 8 - Defer & Real LIR CFG Shadow-Stack Cleanup Checker):
+// Formal Verification (Group 8 - Defer & Real LIR CFG Shadow-Stack LIFO Checker):
 //  1. Open-coded defer bitmask runner under normal return, nested panic, recover,
 //     and runtime.Goexit() (pairs with verify/lean/Defer.lean).
-//  2. Independent REAL `*lir.CGU` CFG shadow-stack balance checker
+//  2. Independent REAL `*lir.CGU` CFG LIFO shadow-stack identity checker
 //     (`verifyLIRShadowFrameBalance`): consumes real `*lir.Func` blocks, normal
-//     AND unwind edges, `OpCall` (`runtime.gcPush*` / `runtime.gcPop` / Go calls),
-//     `OpLandingPad`, `BlockRet`, and `OpResume` — ready to gate Phase 0's first
-//     real `lower.Run` outputs directly!
+//     AND unwind edges, `OpStackAlloc` frame handles, `OpCall` (`runtime.gcPush*` /
+//     `runtime.gcPop` / Go calls), `OpLandingPad`, `BlockRet`, and `OpResume` —
+//     verifying exact LIFO frame-handle identity at every pop and CFG merge!
 //  3. Negative mutants on BOTH open-coded defer runner and real `*lir.CGU` CFGs:
 //     - Mutant 1: Clear defer bit AFTER invoking defer -> infinite loop on nested panic.
 //     - Mutant 2 (Real LIR): Premature `runtime.gcPop` inside an internal-continuing
 //     landingpad BEFORE deferred Go call -> rejected by CFG balance checker!
 //     - Mutant 3 (Real LIR): Missing `runtime.gcPop` on frame-exiting unwind (`OpResume`)
 //     -> rejected by CFG balance checker!
-//     - Mutant 4 (Real LIR): Unbalanced shadow depth across diamond CFG merge
+//     - Mutant 4 (Real LIR): Unbalanced shadow stack across diamond CFG merge
 //     -> rejected by CFG balance checker!
+//     - Mutant 5 (Real LIR): Swapped LIFO pop order (`push(A), push(B), pop(A), pop(B)`)
+//     -> passes `CGU.Verify()` and integer depth, REJECTED by LIFO stack identity checker!
 package lower_test
 
 import (
@@ -104,34 +106,39 @@ func runOpenCodedDefer(
 }
 
 // verifyLIRShadowFrameBalance walks a REAL `*lir.Func` CFG from EntryBlock along
-// EVERY normal and unwind edge, propagating the active shadow-frame depth:
-//   - `runtime.gcPush1` / `runtime.gcPushN`: depth++
-//   - `runtime.gcPop`: requires depth > 0, then depth--
-//   - Any Go defer/safepoint call marked in `requiresRootedCall`: requires depth >= 1
-//   - `BlockRet` (normal exit): requires depth == 0
-//   - `OpResume` (frame-exiting unwind): requires depth == 0
-//   - Any CFG merge block: all incoming normal and unwind edges MUST agree on depth!
+// EVERY normal and unwind edge, tracking an explicit LIFO stack of pushed
+// shadow-frame operand IDs (`[]ssa.ValueID`), NOT merely an integer counter:
+//   - `runtime.gcPush*`: requires a valid frame pointer operand (`ArgID(0)`) and
+//     pushes that exact frame ID onto the LIFO stack;
+//   - `runtime.gcPop`: requires a valid frame pointer operand (`ArgID(0)`), non-empty
+//     stack, AND `top == ArgID(0)` (rejecting out-of-order pops like `push(A), push(B),
+//     pop(A), pop(B)` even though depth stays non-negative and ends at 0!);
+//   - Any Go defer/safepoint call marked in `requiresRootedCall`: requires `len(stack) >= 1`;
+//   - `BlockRet` (normal exit) and `OpResume` (frame-exiting unwind): require `len(stack) == 0`;
+//   - Any CFG merge block: all incoming normal and unwind edges MUST agree on the
+//     exact ordered active frame stack (`slices.Equal`).
 //
-// Crucially, for a BlockInvoke terminator calling a Go function, the shadow depth
-// entering BOTH the normal successor AND the unwind successor is the depth at the
-// invoke site (so an internal-continuing landingpad keeps depth >= 1 while running
-// deferred Go calls, and pops ONLY on true frame exit!).
+// Crucially, for a BlockInvoke terminator calling a Go function, the active
+// shadow-frame stack entering BOTH the normal successor AND the unwind successor
+// is the stack at the invoke site (so an internal-continuing landingpad keeps the
+// outer frame active while pushing/popping temporary unwind roots and running
+// deferred Go calls, popping the outer frame ONLY on true frame exit!).
 func verifyLIRShadowFrameBalance(f *lir.Func, requiresRootedCall map[string]bool) error {
 	if f == nil || f.NumBlocks() == 0 {
 		return nil
 	}
-	inDepth := make([]int, f.NumBlocks())
+	inStack := make([][]ssa.ValueID, f.NumBlocks())
 	visited := make([]bool, f.NumBlocks())
 
 	entry := f.EntryBlock()
-	inDepth[entry] = 0
+	inStack[entry] = nil
 	visited[entry] = true
 	queue := []ssa.BlockID{entry}
 
 	for head := 0; head < len(queue); head++ {
 		bid := queue[head]
 		b := f.Block(bid)
-		depth := inDepth[bid]
+		stack := slices.Clone(inStack[bid])
 
 		for vi := range b.NumValues() {
 			v := f.Value(b.ValueID(vi))
@@ -139,58 +146,77 @@ func verifyLIRShadowFrameBalance(f *lir.Func, requiresRootedCall map[string]bool
 			case lir.OpCall, lir.OpCallIndirect:
 				switch {
 				case strings.HasPrefix(v.AuxSym, "runtime.gcPush"):
-					depth++
-				case v.AuxSym == "runtime.gcPop":
-					if depth <= 0 {
-						return fmt.Errorf("%s %s %s: runtime.gcPop underflow (depth=%d)", f.Spec.Sym, bid, v.ID, depth)
+					if v.NumArgs() < 1 || v.ArgID(0) == ssa.NoValue {
+						return fmt.Errorf("%s %s %s: %s missing shadow-frame pointer operand", f.Spec.Sym, bid, v.ID, v.AuxSym)
 					}
-					depth--
+					stack = append(stack, v.ArgID(0))
+				case v.AuxSym == "runtime.gcPop":
+					if v.NumArgs() < 1 || v.ArgID(0) == ssa.NoValue {
+						return fmt.Errorf("%s %s %s: runtime.gcPop missing shadow-frame pointer operand", f.Spec.Sym, bid, v.ID)
+					}
+					frameID := v.ArgID(0)
+					if len(stack) == 0 {
+						return fmt.Errorf("%s %s %s: runtime.gcPop(%s) underflow (empty stack)", f.Spec.Sym, bid, v.ID, frameID)
+					}
+					top := stack[len(stack)-1]
+					if top != frameID {
+						return fmt.Errorf("%s %s %s: runtime.gcPop(%s) violates LIFO order (top of shadow stack is %s, full stack=%v)",
+							f.Spec.Sym, bid, v.ID, frameID, top, stack)
+					}
+					stack = stack[:len(stack)-1]
 				default:
-					if requiresRootedCall[v.AuxSym] && depth < 1 {
-						return fmt.Errorf("%s %s %s: Go call %q executed without active shadow frame (depth=%d)",
-							f.Spec.Sym, bid, v.ID, v.AuxSym, depth)
+					if requiresRootedCall[v.AuxSym] && len(stack) < 1 {
+						return fmt.Errorf("%s %s %s: Go call %q executed without active shadow frame (stack=%v)",
+							f.Spec.Sym, bid, v.ID, v.AuxSym, stack)
 					}
 				}
 			case lir.OpResume:
-				if depth != 0 {
-					return fmt.Errorf("%s %s %s: OpResume (frame-exiting unwind) leaves leaked shadow frame (depth=%d, want 0)",
-						f.Spec.Sym, bid, v.ID, depth)
+				if len(stack) != 0 {
+					return fmt.Errorf("%s %s %s: OpResume (frame-exiting unwind) leaves leaked shadow frame(s) %v",
+						f.Spec.Sym, bid, v.ID, stack)
 				}
 			}
 		}
 
-		if b.Kind() == lir.BlockRet && depth != 0 {
-			return fmt.Errorf("%s %s: BlockRet leaves leaked shadow frame (depth=%d, want 0)",
-				f.Spec.Sym, bid, depth)
+		if b.Kind() == lir.BlockRet && len(stack) != 0 {
+			return fmt.Errorf("%s %s: BlockRet leaves leaked shadow frame(s) %v",
+				f.Spec.Sym, bid, stack)
 		}
 
 		for si := range b.NumSuccs() {
 			succ := b.Succ(si)
 			if !visited[succ] {
 				visited[succ] = true
-				inDepth[succ] = depth
+				inStack[succ] = slices.Clone(stack)
 				queue = append(queue, succ)
-			} else if inDepth[succ] != depth {
-				return fmt.Errorf("%s %s -> %s: unbalanced shadow frame depth at CFG merge (%d vs %d)",
-					f.Spec.Sym, bid, succ, depth, inDepth[succ])
+			} else if !slices.Equal(inStack[succ], stack) {
+				return fmt.Errorf("%s %s -> %s: mismatched shadow frame stack at CFG merge (%v vs %v)",
+					f.Spec.Sym, bid, succ, stack, inStack[succ])
 			}
 		}
 	}
 	return nil
 }
 
-// buildDeferCleanupLIR constructs a REAL *lir.CGU with:
-//   - Entry: runtime.gcPush1, invoke callee.MayPanic -> (bNorm, bLPad)
-//   - bNorm: call demo.defer0, runtime.gcPop, ret
-//   - bLPad (internal-continuing landingpad): OpLandingPad, call demo.defer0, branch on recovered -> (bRecExit, bUnwExit)
-//   - bRecExit (recovered normal return): runtime.gcPop, ret
-//   - bUnwExit (frame-exiting unwind): runtime.gcPop, OpResume, BlockUnreachable
-func buildDeferCleanupLIR(
-	t *testing.T,
-	prematurePopInLPad bool,
-	omitPopOnResume bool,
-	unbalancedDiamond bool,
-) (*lir.CGU, *lir.Func) {
+type deferLIRMutant uint8
+
+const (
+	deferLIRValid deferLIRMutant = iota
+	deferLIRPrematurePopInLPad
+	deferLIROmitPopOnResume
+	deferLIRUnbalancedDiamond
+	deferLIRSwappedFramePopOrder
+)
+
+// buildDeferCleanupLIR constructs a REAL *lir.CGU with explicit OpStackAlloc
+// shadow-frame handles (`outerSlot`, `tempExSlot`):
+//   - Entry: outerSlot, tempExSlot, gcPush1(outerSlot), invoke callee.MayPanic -> (bNorm, bLPad)
+//   - bNorm: call demo.defer0, gcPop(outerSlot), ret
+//   - bLPad (internal-continuing landingpad): OpLandingPad, nested gcPush1(tempExSlot),
+//     gcPop(tempExSlot) (LIFO!), call demo.defer0, branch on recovered -> (bRecExit, bUnwExit)
+//   - bRecExit (recovered normal return): gcPop(outerSlot), ret
+//   - bUnwExit (frame-exiting unwind): gcPop(outerSlot), OpResume, BlockUnreachable
+func buildDeferCleanupLIR(t *testing.T, mut deferLIRMutant) (*lir.CGU, *lir.Func) {
 	t.Helper()
 	cgu := lir.NewCGU("formal.defer.lir")
 	voidT := cgu.AddType(lir.PhysVoid, 0, 1)
@@ -208,41 +234,65 @@ func buildDeferCleanupLIR(
 	bUnwExit := f.AddBlock()
 
 	recovered := f.AddValue(bEntry, lir.OpParam, i1, 0, "")
-	_ = f.AddValue(bEntry, lir.OpCall, voidT, 0, "runtime.gcPush1")
+	outerSlot := f.AddValue(bEntry, lir.OpStackAlloc, ptrT, 24, "outer_gc_slot")
+	tempExSlot := f.AddValue(bEntry, lir.OpStackAlloc, ptrT, 24, "temp_ex_root_slot")
+	_ = f.AddValue(bEntry, lir.OpCall, voidT, 0, "runtime.gcPush1", outerSlot)
 	inv := f.AddValue(bEntry, lir.OpCall, voidT, 0, "callee.MayPanic")
 	f.SetBlock(bEntry, lir.BlockInvoke, []ssa.ValueID{inv}, []ssa.BlockID{bNorm, bLPad})
 
-	// Normal successor: run defer, pop shadow frame, return.
+	// Normal successor: run defer, pop outer shadow frame, return.
 	_ = f.AddValue(bNorm, lir.OpCall, voidT, 0, "demo.defer0")
-	if !unbalancedDiamond {
-		_ = f.AddValue(bNorm, lir.OpCall, voidT, 0, "runtime.gcPop")
+	if mut != deferLIRUnbalancedDiamond {
+		_ = f.AddValue(bNorm, lir.OpCall, voidT, 0, "runtime.gcPop", outerSlot)
 		f.SetBlock(bNorm, lir.BlockRet, nil, nil)
 	} else {
 		// Mutant 4: bNorm jumps to bRecExit WITHOUT popping while bLPad pops before bRecExit!
 		f.SetBlock(bNorm, lir.BlockPlain, nil, []ssa.BlockID{bRecExit})
 	}
 
-	// Internal-continuing landingpad: MUST keep depth == 1 while calling demo.defer0!
+	// Internal-continuing landingpad:
+	//   - Valid path pushes nested `tempExSlot`, pops `tempExSlot` in LIFO order,
+	//     and keeps `outerSlot` active across `demo.defer0`!
 	lp := f.AddValue(bLPad, lir.OpLandingPad, ptrT, 0, "__llgo_eh_personality")
-	if prematurePopInLPad {
-		// Mutant 2: pops shadow frame BEFORE running deferred Go call!
-		_ = f.AddValue(bLPad, lir.OpCall, voidT, 0, "runtime.gcPop")
+	switch mut {
+	case deferLIRPrematurePopInLPad:
+		// Mutant 2: pops outer shadow frame BEFORE running deferred Go call!
+		_ = f.AddValue(bLPad, lir.OpCall, voidT, 0, "runtime.gcPop", outerSlot)
+	case deferLIRSwappedFramePopOrder:
+		// Mutant 5: push(outer), push(temp), pop(outer), pop(temp) -> depth stays 0->1->2->1->0
+		// and ends balanced at 0, yet violates LIFO frame identity!
+		_ = f.AddValue(bLPad, lir.OpCall, voidT, 0, "runtime.gcPush1", tempExSlot)
+		_ = f.AddValue(bLPad, lir.OpCall, voidT, 0, "runtime.gcPop", outerSlot)
+	default:
+		// Reference: nested LIFO push(tempExSlot) -> pop(tempExSlot) while outerSlot stays active.
+		_ = f.AddValue(bLPad, lir.OpCall, voidT, 0, "runtime.gcPush1", tempExSlot)
+		_ = f.AddValue(bLPad, lir.OpCall, voidT, 0, "runtime.gcPop", tempExSlot)
 	}
 	_ = f.AddValue(bLPad, lir.OpCall, voidT, 0, "demo.defer0")
-	if unbalancedDiamond {
-		_ = f.AddValue(bLPad, lir.OpCall, voidT, 0, "runtime.gcPop")
+	if mut == deferLIRUnbalancedDiamond {
+		_ = f.AddValue(bLPad, lir.OpCall, voidT, 0, "runtime.gcPop", outerSlot)
 	}
 	f.SetBlock(bLPad, lir.BlockIf, []ssa.ValueID{recovered}, []ssa.BlockID{bRecExit, bUnwExit})
 
-	// Recovered exit: pop shadow frame (unless prematurePop or unbalanced already popped) and return.
-	if !prematurePopInLPad && !unbalancedDiamond {
-		_ = f.AddValue(bRecExit, lir.OpCall, voidT, 0, "runtime.gcPop")
+	// Recovered exit: pop remaining active frame and return.
+	switch mut {
+	case deferLIRPrematurePopInLPad, deferLIRUnbalancedDiamond:
+		// already popped
+	case deferLIRSwappedFramePopOrder:
+		_ = f.AddValue(bRecExit, lir.OpCall, voidT, 0, "runtime.gcPop", tempExSlot)
+	default:
+		_ = f.AddValue(bRecExit, lir.OpCall, voidT, 0, "runtime.gcPop", outerSlot)
 	}
 	f.SetBlock(bRecExit, lir.BlockRet, nil, nil)
 
-	// Frame-exiting unwind: pop shadow frame BEFORE OpResume (unless omitPopOnResume mutant!).
-	if !prematurePopInLPad && !omitPopOnResume && !unbalancedDiamond {
-		_ = f.AddValue(bUnwExit, lir.OpCall, voidT, 0, "runtime.gcPop")
+	// Frame-exiting unwind: pop remaining active frame BEFORE OpResume (unless omitPopOnResume mutant!).
+	switch mut {
+	case deferLIRPrematurePopInLPad, deferLIROmitPopOnResume, deferLIRUnbalancedDiamond:
+		// omitted or already popped
+	case deferLIRSwappedFramePopOrder:
+		_ = f.AddValue(bUnwExit, lir.OpCall, voidT, 0, "runtime.gcPop", tempExSlot)
+	default:
+		_ = f.AddValue(bUnwExit, lir.OpCall, voidT, 0, "runtime.gcPop", outerSlot)
 	}
 	_ = f.AddValue(bUnwExit, lir.OpResume, voidT, 0, "", lp)
 	f.SetBlock(bUnwExit, lir.BlockUnreachable, nil, nil)
@@ -255,8 +305,8 @@ func buildDeferCleanupLIR(
 }
 
 // TestFormalGroup8_OpenCodedDeferAndLandingPadBalance verifies open-coded defer
-// LIFO once-only semantics AND runs the real *lir.CGU CFG shadow-stack balance
-// checker on valid and mutated LIR functions.
+// LIFO once-only semantics AND runs the real *lir.CGU CFG LIFO shadow-stack
+// identity checker on valid and mutated LIR functions.
 func TestFormalGroup8_OpenCodedDeferAndLandingPadBalance(t *testing.T) {
 	t.Run("NormalAndNestedPanicAndRecoverAndGoexit", func(t *testing.T) {
 		got, out, err := runOpenCodedDefer([]deferSite{
@@ -294,15 +344,15 @@ func TestFormalGroup8_OpenCodedDeferAndLandingPadBalance(t *testing.T) {
 		"demo.defer0":     true,
 	}
 
-	t.Run("RealLIR_ValidNormalRecoverAndResumeBalance", func(t *testing.T) {
-		_, f := buildDeferCleanupLIR(t, false, false, false)
+	t.Run("RealLIR_ValidNormalNestedTempAndResumeBalance", func(t *testing.T) {
+		_, f := buildDeferCleanupLIR(t, deferLIRValid)
 		if err := verifyLIRShadowFrameBalance(f, rootedCalls); err != nil {
-			t.Fatalf("valid real LIR shadow-frame balance rejected: %v", err)
+			t.Fatalf("valid real LIR shadow-frame LIFO balance rejected: %v", err)
 		}
 	})
 
 	t.Run("Mutant2_RealLIR_PrematureGCPopInInternalLandingPad", func(t *testing.T) {
-		_, f := buildDeferCleanupLIR(t, true, false, false)
+		_, f := buildDeferCleanupLIR(t, deferLIRPrematurePopInLPad)
 		err := verifyLIRShadowFrameBalance(f, rootedCalls)
 		if err == nil {
 			t.Fatal("Mutant 2 (premature gcPop before defer0 in internal landingpad) was not rejected")
@@ -311,7 +361,7 @@ func TestFormalGroup8_OpenCodedDeferAndLandingPadBalance(t *testing.T) {
 	})
 
 	t.Run("Mutant3_RealLIR_MissingGCPopOnUnwindResume", func(t *testing.T) {
-		_, f := buildDeferCleanupLIR(t, false, true, false)
+		_, f := buildDeferCleanupLIR(t, deferLIROmitPopOnResume)
 		err := verifyLIRShadowFrameBalance(f, rootedCalls)
 		if err == nil {
 			t.Fatal("Mutant 3 (missing gcPop before OpResume) was not rejected")
@@ -320,11 +370,20 @@ func TestFormalGroup8_OpenCodedDeferAndLandingPadBalance(t *testing.T) {
 	})
 
 	t.Run("Mutant4_RealLIR_UnbalancedDiamondMerge", func(t *testing.T) {
-		_, f := buildDeferCleanupLIR(t, false, false, true)
+		_, f := buildDeferCleanupLIR(t, deferLIRUnbalancedDiamond)
 		err := verifyLIRShadowFrameBalance(f, rootedCalls)
 		if err == nil {
-			t.Fatal("Mutant 4 (unbalanced shadow depth across CFG merge) was not rejected")
+			t.Fatal("Mutant 4 (unbalanced shadow frame stack across CFG merge) was not rejected")
 		}
 		t.Logf("Mutant 4 rejected cleanly on real *lir.Func: %v", err)
+	})
+
+	t.Run("Mutant5_RealLIR_SwappedFramePopOrder", func(t *testing.T) {
+		_, f := buildDeferCleanupLIR(t, deferLIRSwappedFramePopOrder)
+		err := verifyLIRShadowFrameBalance(f, rootedCalls)
+		if err == nil {
+			t.Fatal("Mutant 5 (push(A), push(B), pop(A), pop(B) swapped LIFO pop order) was not rejected")
+		}
+		t.Logf("Mutant 5 rejected cleanly on real *lir.Func: %v", err)
 	})
 }

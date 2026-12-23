@@ -81,7 +81,7 @@ All three concurrency modes share one Go-first `G/M/P` scheduler implementing th
 
 ### 4.4 Anti-Thread-Pool Explosion & Idle Efficiency
 - **Hard Worker `M` Cap**: Active + parked worker threads are strictly bounded by `GOMAXPROCS + detached/syscall Ms`, and **in-flight OS thread spawns are capped at `<= idle Ps`** — preventing goroutine bursts or thundering herds from spawning runaway OS thread pools.
-- **Packed 64-Bit `parkState` (Waiters + Wake Tokens)**: Packs parked-M count and wake tokens in one 64-bit atomic word, eliminating classic stale `wake_pending` latch deadlocks and spurious wakeups.
+- **Packed 64-Bit `parkState` (`(waiters << 32) | tokens`, `tokens <= waiters`)**: Follows `llgo2`'s waiter-first parking protocol (`m_park_enter()` increments `waiters` before rechecking work queues and calling `futex_wait`/`m_park_exit()`, and `wakep` issues a wake token strictly when `waiters > tokens`), preserving `tokens <= waiters` on every state and eliminating stale wake-latch deadlocks and spurious wakeups (exhaustively verified in [internal/coro/sched_model_test.go](../../../internal/coro/sched_model_test.go)).
 - **Bounded Adaptive Spinning (`<= 2` Spinning Ms)**: At most 2 `M`s may spin searching for work simultaneously; `wakep` suppresses redundant OS thread wakeups whenever `spinning > 0`, cutting `futex`/`ulock` thrashing under bursty RPC loads.
 - **Adaptive Backoff `sysmon` & `0 Hz` `os/signal`**: `sysmon` backs off exponentially when no `M` is blocked in C/syscall; `os/signal` blocks via self-pipe on netpoll (`0 Hz` idle CPU).
 - **Deadlock Detection**: Detects `all goroutines are asleep - deadlock!` accurately across netpoll, timers, channels, and `runtime.Goexit` on `main`.

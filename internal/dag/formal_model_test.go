@@ -218,8 +218,8 @@ func runProductionKeyBuild(sc buildScenario, cache *artifactCache, mut dagCacheM
 	}
 	if startupBytes == nil {
 		recompiled = append(recompiled, "<startup>")
-		startupBytes = []byte(fmt.Sprintf("startup(flags=%d,allMT=%v)",
-			pf.ProgramCaps().RuntimeInitFlags, pf.ProgramCaps().NeedsAllMethodTables()))
+		startupBytes = []byte(fmt.Sprintf("be=%s,startup(flags=%d,allMT=%v)",
+			sc.backendID, pf.ProgramCaps().RuntimeInitFlags, pf.ProgramCaps().NeedsAllMethodTables()))
 		if cache != nil {
 			cache.objects[startupKey] = startupBytes
 		}
@@ -247,7 +247,9 @@ func runProductionKeyBuild(sc buildScenario, cache *artifactCache, mut dagCacheM
 			}
 		}
 	}
-	bin := fmt.Sprintf("BIN[%s]{%v}", sc.backendID, linkedParts)
+	// Linked binary depends STRICTLY on linkConfig + linked artifact bytes
+	// (no out-of-band backendID outside emitted object content!).
+	bin := fmt.Sprintf("BIN[link=%x]{%v}", sc.linkConfig[:4], linkedParts)
 	if cache != nil {
 		cache.binaries[lk] = bin
 	}
@@ -263,8 +265,8 @@ func runProductionKeyBuild(sc buildScenario, cache *artifactCache, mut dagCacheM
 func emitPkgObjectBytes(sc buildScenario, pf *ipa.ProgramFacts, s *goir.RawSummary) []byte {
 	sp := sc.pkgs[s.PkgPath]
 	var parts []string
-	parts = append(parts, fmt.Sprintf("pkg=%s,priv=%s,allMT=%v",
-		s.PkgPath, sp.privateBody, pf.ProgramCaps().NeedsAllMethodTables()))
+	parts = append(parts, fmt.Sprintf("be=%s,pkg=%s,priv=%s,allMT=%v",
+		sc.backendID, s.PkgPath, sp.privateBody, pf.ProgramCaps().NeedsAllMethodTables()))
 	for _, f := range s.Funcs {
 		inlText := ""
 		for _, callee := range f.DirectCalls {
@@ -392,6 +394,36 @@ func TestFormalModelGroup2_IPACacheReuseAndPruning(t *testing.T) {
 		}
 		if !r2.relinked {
 			t.Fatal("external archive content change MUST invalidate LinkKey and force relink")
+		}
+	})
+
+	t.Run("BackendSwitchInvalidatesL3AndRelinksConsistently", func(t *testing.T) {
+		cache := newArtifactCache()
+		s1 := baseBuildScenario()
+		r1 := runProductionKeyBuild(s1, cache, dagMutantNone)
+		assertMatchesClean(t, s1, r1)
+
+		// Switch ONLY Backend.ID() / Backend.Fingerprint() on the warm cache:
+		// PlanKey HITS (frontend/IPA unchanged), ALL L3 objects + startup recompile
+		// with new backend bytes, LinkKey misses on changed object content digests,
+		// and cached binary matches clean rebuild bit-for-bit!
+		s2 := baseBuildScenario()
+		s2.backendID = "llvm-cpp"
+		r2 := runProductionKeyBuild(s2, cache, dagMutantNone)
+		assertMatchesClean(t, s2, r2)
+		if !r2.planHit {
+			t.Fatal("switching backend should keep PlanKey HIT")
+		}
+		for _, wantPkg := range []string{"app/a_test", "dep", "helper", "<startup>"} {
+			if !slices.Contains(r2.recompiledPkgs, wantPkg) {
+				t.Fatalf("backend switch failed to invalidate L3 ObjectKey for %q (recompiled=%v)", wantPkg, r2.recompiledPkgs)
+			}
+		}
+		if !r2.relinked {
+			t.Fatal("backend switch emitting distinct object bytes MUST invalidate LinkKey and relink")
+		}
+		if r2.binary == r1.binary {
+			t.Fatal("expected distinct linked binary output after switching backend")
 		}
 	})
 

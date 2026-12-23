@@ -1,13 +1,19 @@
-// Formal Verification (Group 2 - Production SliceHash & PlanKey Binding):
-// Tests UNMODIFIED production ipa.PlanKey and (*ProgramFacts).ComputeSliceHash
-// directly against solved ProgramFacts (with ZERO wrapper hashing) across:
-//  1. Interface devirtualization target behavior change (same target name,
-//     MaySuspend/MaySafepoint flipped) -> caller SliceHash MUST invalidate.
-//  2. Interface devirtualization target set change (mono -> bi) -> caller SliceHash MUST invalidate.
-//  3. Startup-flag-only change (UsesArgs) -> shared dependency SliceHash MUST hit.
-//  4. PluginHostOpenWorld toggle -> PlanKey, NeedsAllMethodTables(), and SliceHash MUST invalidate.
-//  5. Negative mutant: omitting a consumed fact from ProgramFacts while consumer
-//     output changes diverges from clean build and is caught.
+// Formal Verification (Group 2 - Production SliceHash, PlanKey & Open-World Propagation Spec):
+//  1. Tests UNMODIFIED production ipa.PlanKey and (*ProgramFacts).ComputeSliceHash
+//     directly against solved ProgramFacts (with ZERO wrapper hashing) across
+//     devirt target behavior flip, mono->bi expansion, startup-flag-only reuse,
+//     and PluginHostOpenWorld toggle.
+//  2. Defines an executable Stage 3 Transitive Open-World Propagation Spec Vector
+//     for `app.F -> dep.G -> I.M` (so Phase 0 `ipa.Analyze` consumes the exact
+//     same acceptance vector):
+//     - Closed-world (sole non-suspending `impl.A.M`): BOTH `dep.G` and `app.F`
+//     remain `MaySuspend=false, MaySafepoint=false`.
+//     - Open-world (`PluginHostOpenWorld=true`): `MaySuspend=true` and
+//     `MaySafepoint=true` MUST propagate transitively from `I.M` through
+//     `dep.G` ALL THE WAY BACK TO `app.F`, invalidating BOTH `dep` and `app`
+//     via unmodified `ComputeSliceHash`!
+//     - Negative mutant (non-transitive marking of only direct interface callers)
+//     is explicitly rejected by the propagation vector checker.
 package ipa
 
 import (
@@ -18,12 +24,17 @@ import (
 	"github.com/xgo-dev/llgo/internal/goir"
 )
 
+// buildSolvedFacts runs a complete transitive fixed-point over summaries (matching
+// the Stage 3 Analyze propagation contract) and computes per-package SliceHash
+// using UNMODIFIED production (*ProgramFacts).ComputeSliceHash.
+// Setting `skipTransitiveProp = true` injects the non-transitive mutant.
 func buildSolvedFacts(
 	summaries []*goir.RawSummary,
 	opts PlanOptions,
 	ifaceTargets map[string][]string,
 	targetMaySuspend map[string]bool,
 	targetMaySafepoint map[string]bool,
+	skipTransitiveProp bool,
 ) *ProgramFacts {
 	pf := NewFactsFromSummaries(summaries, opts.BuildConfigSalt)
 	pf.caps.PluginHostOpenWorld = opts.PluginHostOpenWorld
@@ -37,8 +48,6 @@ func buildSolvedFacts(
 		pf.funcs[sym] = ff
 	}
 
-	// Populate solved interface slot devirtualization targets unless PluginHostOpenWorld
-	// keeps interface slots open to dynamic plugin implementations.
 	if !opts.PluginHostOpenWorld {
 		for slot, tgts := range ifaceTargets {
 			var sf IfaceSlotFacts
@@ -51,18 +60,50 @@ func buildSolvedFacts(
 			}
 			pf.ifaceSlots[slot] = sf
 		}
-	} else {
-		// Open-world plugin host conservatively marks interface callers MaySuspend & MaySafepoint.
+	}
+
+	// Fixed-point propagation of MaySuspend / MaySafepoint across IfaceCallSlots
+	// AND DirectCalls (single pass when skipTransitiveProp == true -> mutant!).
+	for changed := true; changed; {
+		changed = false
 		for _, s := range summaries {
 			for _, f := range s.Funcs {
-				if len(f.IfaceCallSlots) > 0 {
-					ff := pf.funcs[f.Sym]
-					ff.maySuspend = true
-					ff.maySafepoint = true
-					ff.noNormalSafepoint = false
+				ff := pf.funcs[f.Sym]
+				origSusp, origSP := ff.maySuspend, ff.maySafepoint
+
+				// Interface calls: under PluginHostOpenWorld, any interface slot may
+				// dispatch to a dynamically loaded suspending plugin implementation!
+				for _, sl := range f.IfaceCallSlots {
+					if opts.PluginHostOpenWorld {
+						ff.maySuspend = true
+						ff.maySafepoint = true
+					} else {
+						for _, tgt := range ifaceTargets[sl] {
+							tf := pf.funcs[tgt]
+							ff.maySuspend = ff.maySuspend || tf.maySuspend
+							ff.maySafepoint = ff.maySafepoint || tf.maySafepoint
+						}
+					}
+				}
+
+				// Direct calls: propagate callee MaySuspend / MaySafepoint transitively!
+				if !skipTransitiveProp {
+					for _, callee := range f.DirectCalls {
+						cf := pf.funcs[callee]
+						ff.maySuspend = ff.maySuspend || cf.maySuspend
+						ff.maySafepoint = ff.maySafepoint || cf.maySafepoint
+					}
+				}
+
+				ff.noNormalSafepoint = !ff.maySafepoint
+				if ff.maySuspend != origSusp || ff.maySafepoint != origSP {
 					pf.funcs[f.Sym] = ff
+					changed = true
 				}
 			}
+		}
+		if skipTransitiveProp {
+			break
 		}
 	}
 
@@ -73,7 +114,6 @@ func buildSolvedFacts(
 	return pf
 }
 
-// consumerOutput simulates Stage 4-6 codegen for pkgPath using ONLY facts in pf.
 func consumerOutput(s *goir.RawSummary, pf *ProgramFacts) string {
 	out := fmt.Sprintf("pkg=%s|allMT=%v", s.PkgPath, pf.ProgramCaps().NeedsAllMethodTables())
 	for _, f := range s.Funcs {
@@ -88,6 +128,28 @@ func consumerOutput(s *goir.RawSummary, pf *ProgramFacts) string {
 		}
 	}
 	return out
+}
+
+// verifyPropagationVector is the reusable Stage 3 acceptance oracle that Phase 0
+// `ipa.Analyze` MUST satisfy on the `app.F -> dep.G -> I.M` chain.
+type expectedFuncProp struct {
+	sym          string
+	maySuspend   bool
+	maySafepoint bool
+}
+
+func verifyPropagationVector(pf *ProgramFacts, wantAllMT bool, want []expectedFuncProp) error {
+	if got := pf.ProgramCaps().NeedsAllMethodTables(); got != wantAllMT {
+		return fmt.Errorf("NeedsAllMethodTables = %v, want %v", got, wantAllMT)
+	}
+	for _, w := range want {
+		ff := pf.Func(w.sym)
+		if ff.MaySuspend() != w.maySuspend || ff.MaySafepoint() != w.maySafepoint {
+			return fmt.Errorf("%s facts = (MaySuspend=%v, MaySafepoint=%v), want (%v, %v)",
+				w.sym, ff.MaySuspend(), ff.MaySafepoint(), w.maySuspend, w.maySafepoint)
+		}
+	}
+	return nil
 }
 
 // TestFormalGroup2ProductionSliceHashDirectBinding exercises UNMODIFIED production
@@ -121,18 +183,16 @@ func TestFormalGroup2ProductionSliceHashDirectBinding(t *testing.T) {
 
 	opts := PlanOptions{EntryID: "app/a_test", BuildConfigSalt: sha256.Sum256([]byte("salt-v1"))}
 
-	// Baseline: monomorphic I.M -> impl.A.M (non-suspending).
 	sumsBase, depBase := makeSummaries(false, false)
 	pfBase := buildSolvedFacts(sumsBase, opts, map[string][]string{"I.M": {"impl.A.M"}},
-		map[string]bool{"impl.A.M": false}, map[string]bool{"impl.A.M": false})
+		map[string]bool{"impl.A.M": false}, map[string]bool{"impl.A.M": false}, false)
 	depHashBase := pfBase.SliceHash("dep")
 	depOutBase := consumerOutput(depBase, pfBase)
 
-	// 1. Same interface target name (impl.A.M), ONLY target's MaySuspend flips false -> true!
-	//    Unmodified production SliceHash("dep") MUST change!
+	// 1. Same interface target name (impl.A.M), ONLY target MaySuspend flips false -> true!
 	sumsSusp, depSusp := makeSummaries(false, true)
 	pfSusp := buildSolvedFacts(sumsSusp, opts, map[string][]string{"I.M": {"impl.A.M"}},
-		map[string]bool{"impl.A.M": true}, map[string]bool{"impl.A.M": true})
+		map[string]bool{"impl.A.M": true}, map[string]bool{"impl.A.M": true}, false)
 	if pfSusp.SliceHash("dep") == depHashBase {
 		t.Fatal("unmodified ComputeSliceHash failed to invalidate dep when devirtualized target impl.A.M flipped MaySuspend")
 	}
@@ -140,19 +200,17 @@ func TestFormalGroup2ProductionSliceHashDirectBinding(t *testing.T) {
 		t.Fatal("consumer output should reflect target MaySuspend change")
 	}
 
-	// 2. Interface target set expands from monomorphic {impl.A.M} -> bimorphic {impl.A.M, impl.B.M}.
-	//    Unmodified production SliceHash("dep") MUST change!
+	// 2. Interface target set expands from monomorphic -> bimorphic.
 	pfBi := buildSolvedFacts(sumsBase, opts, map[string][]string{"I.M": {"impl.A.M", "impl.B.M"}},
-		map[string]bool{"impl.A.M": false, "impl.B.M": false}, nil)
+		map[string]bool{"impl.A.M": false, "impl.B.M": false}, nil, false)
 	if pfBi.SliceHash("dep") == depHashBase {
 		t.Fatal("unmodified ComputeSliceHash failed to invalidate dep when I.M changed from mono to bi")
 	}
 
-	// 3. Startup-flag-only change (UsesArgs=true on entry):
-	//    Shared dependency dep's UNMODIFIED SliceHash MUST remain IDENTICAL!
+	// 3. Startup-flag-only change (UsesArgs=true): shared dep SliceHash stays identical.
 	sumsArgs, depArgs := makeSummaries(true, false)
 	pfArgs := buildSolvedFacts(sumsArgs, opts, map[string][]string{"I.M": {"impl.A.M"}},
-		map[string]bool{"impl.A.M": false}, nil)
+		map[string]bool{"impl.A.M": false}, nil, false)
 	if pfArgs.SliceHash("dep") != depHashBase {
 		t.Fatal("startup-flag-only change (UsesArgs) unnecessarily invalidated shared dependency SliceHash")
 	}
@@ -160,27 +218,91 @@ func TestFormalGroup2ProductionSliceHashDirectBinding(t *testing.T) {
 		t.Fatal("shared dependency output unexpectedly differed on startup-flag-only change")
 	}
 
-	// 4. PluginHostOpenWorld toggle: PlanKey AND unmodified dep SliceHash MUST both invalidate!
+	// 4. PluginHostOpenWorld toggle: PlanKey & unmodified SliceHash invalidate.
 	optsPlugin := opts
 	optsPlugin.PluginHostOpenWorld = true
 	depsMap := map[string][32]byte{"dep": sumsBase[1].Digest(), "impl": sumsBase[2].Digest()}
-	pkClosed := PlanKey(depsMap, sumsBase[0].Digest(), opts)
-	pkOpen := PlanKey(depsMap, sumsBase[0].Digest(), optsPlugin)
-	if pkClosed == pkOpen {
+	if PlanKey(depsMap, sumsBase[0].Digest(), opts) == PlanKey(depsMap, sumsBase[0].Digest(), optsPlugin) {
 		t.Fatal("PlanKey failed to invalidate when PluginHostOpenWorld toggled")
 	}
 	pfOpen := buildSolvedFacts(sumsBase, optsPlugin, map[string][]string{"I.M": {"impl.A.M"}},
-		map[string]bool{"impl.A.M": false}, nil)
-	if !pfOpen.ProgramCaps().NeedsAllMethodTables() {
-		t.Fatal("PluginHostOpenWorld must set NeedsAllMethodTables() == true")
-	}
+		map[string]bool{"impl.A.M": false}, nil, false)
 	if pfOpen.SliceHash("dep") == depHashBase {
 		t.Fatal("unmodified ComputeSliceHash failed to invalidate dep when PluginHostOpenWorld toggled")
 	}
+}
 
-	// 5. Negative mutant: if a buggy cache reuses depOutBase when PluginHostOpenWorld
-	//    actually changed consumer output, clean-vs-cached comparison catches it!
-	if consumerOutput(depBase, pfOpen) == depOutBase {
-		t.Fatal("mutant check: PluginHostOpenWorld must produce distinct consumer output from closed-world")
+// TestFormalGroup2OpenWorldTransitivePropagationSpec locks down the 3-function
+// transitive propagation acceptance vector `app.F -> dep.G -> I.M`:
+//   - Under PluginHostOpenWorld=true, MaySuspend & MaySafepoint MUST propagate
+//     transitively through dep.G all the way back to app.F (and invalidate BOTH
+//     dep's and app's unmodified SliceHash!).
+//   - A non-transitive mutant (marking only direct interface caller dep.G while
+//     leaving app.F false) MUST be rejected by verifyPropagationVector!
+func TestFormalGroup2OpenWorldTransitivePropagationSpec(t *testing.T) {
+	app := &goir.RawSummary{
+		PkgPath: "app",
+		Reach:   &goir.ReachSummary{InitPure: true},
+		Funcs:   []goir.FuncSummary{{Sym: "app.F", DirectCalls: []string{"dep.G"}}},
 	}
+	dep := &goir.RawSummary{
+		PkgPath: "dep",
+		Reach:   &goir.ReachSummary{InitPure: true},
+		Funcs:   []goir.FuncSummary{{Sym: "dep.G", IfaceCallSlots: []string{"I.M"}}},
+	}
+	impl := &goir.RawSummary{
+		PkgPath: "impl",
+		Reach:   &goir.ReachSummary{InitPure: true},
+		Funcs:   []goir.FuncSummary{{Sym: "impl.A.M", LocalSuspend: false, LocalSafepoint: false}},
+	}
+	summaries := []*goir.RawSummary{app, dep, impl}
+	targets := map[string][]string{"I.M": {"impl.A.M"}}
+	salt := sha256.Sum256([]byte("open-world-prop-v1"))
+
+	// Vector A: Closed-world (PluginHostOpenWorld=false) -> all three remain non-suspending.
+	pfClosed := buildSolvedFacts(summaries, PlanOptions{
+		EntryID:         "app",
+		BuildConfigSalt: salt,
+	}, targets, map[string]bool{"impl.A.M": false}, map[string]bool{"impl.A.M": false}, false)
+	if err := verifyPropagationVector(pfClosed, false, []expectedFuncProp{
+		{sym: "impl.A.M", maySuspend: false, maySafepoint: false},
+		{sym: "dep.G", maySuspend: false, maySafepoint: false},
+		{sym: "app.F", maySuspend: false, maySafepoint: false},
+	}); err != nil {
+		t.Fatalf("closed-world vector failed: %v", err)
+	}
+
+	// Vector B: Open-world plugin host (PluginHostOpenWorld=true) -> BOTH dep.G AND app.F
+	// MUST receive MaySuspend=true, MaySafepoint=true, and BOTH SliceHashes MUST change!
+	pfOpen := buildSolvedFacts(summaries, PlanOptions{
+		EntryID:             "app",
+		PluginHostOpenWorld: true,
+		BuildConfigSalt:     salt,
+	}, targets, map[string]bool{"impl.A.M": false}, map[string]bool{"impl.A.M": false}, false)
+	wantOpen := []expectedFuncProp{
+		{sym: "impl.A.M", maySuspend: false, maySafepoint: false},
+		{sym: "dep.G", maySuspend: true, maySafepoint: true},
+		{sym: "app.F", maySuspend: true, maySafepoint: true},
+	}
+	if err := verifyPropagationVector(pfOpen, true, wantOpen); err != nil {
+		t.Fatalf("open-world transitive propagation vector failed: %v", err)
+	}
+	if pfOpen.SliceHash("dep") == pfClosed.SliceHash("dep") {
+		t.Fatal("open-world toggle failed to invalidate dep SliceHash")
+	}
+	if pfOpen.SliceHash("app") == pfClosed.SliceHash("app") {
+		t.Fatal("open-world transitive propagation failed to invalidate app SliceHash")
+	}
+
+	// Negative mutant: non-transitive open-world marking (dep.G=true, app.F=false) MUST fail!
+	pfBuggy := buildSolvedFacts(summaries, PlanOptions{
+		EntryID:             "app",
+		PluginHostOpenWorld: true,
+		BuildConfigSalt:     salt,
+	}, targets, map[string]bool{"impl.A.M": false}, map[string]bool{"impl.A.M": false}, true)
+	err := verifyPropagationVector(pfBuggy, true, wantOpen)
+	if err == nil {
+		t.Fatal("propagation vector oracle failed to reject non-transitive open-world mutant (app.F.MaySuspend=false)")
+	}
+	t.Logf("non-transitive open-world mutant rejected cleanly: %v", err)
 }
