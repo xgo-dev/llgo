@@ -329,7 +329,7 @@ func TestVerifyAndFreezeRejectsMalformedUnreachableCallWithoutPanic(t *testing.T
 	})
 }
 
-func TestFuncBuilderMutationHelpersAndLinearMemRewiring(t *testing.T) {
+func TestOOPBlockAndValueMutatorsAndImmutabilityGuard(t *testing.T) {
 	p := NewPackage("example.com/builders", 8, 8)
 	i64 := p.AddBasicType(TypeInt64)
 	boolT := p.AddBasicType(TypeBool)
@@ -343,52 +343,72 @@ func TestFuncBuilderMutationHelpersAndLinearMemRewiring(t *testing.T) {
 
 	sig := p.AddFuncType([]TypeID{boolT, ifaceT}, []TypeID{i64}, directive.CallConvGo, false)
 	fb := p.NewFuncBuilder("example.com/builders.Run", sig)
-	b0 := fb.AddBlock()
-	bLeft := fb.AddBlock()
-	bRight := fb.AddBlock()
-	bJoin := fb.AddBlock()
+	b0 := fb.NewBlock()
+	bLeft := fb.NewBlock()
+	bRight := fb.NewBlock()
+	bJoin := fb.NewBlock()
 
-	mem0 := fb.InitMem()
+	mem0 := fb.Value(fb.InitMem())
 	cond := fb.Param(0)
 	ifc := fb.Param(1)
-	fb.SetBlock(b0, If(cond, bLeft, bRight))
+	b0.Set(If(cond, bLeft.BlockID(), bRight.BlockID()))
 
-	// Left branch: OpHeapAlloc -> OpIfaceCall; later rewritten via RewriteOp/SetArg/InsertOpBefore.
-	allocRes, memL1 := fb.AddMemOp(bLeft, OpHeapAlloc, mem0, 0, 0, i64, []TypeID{ptrI64})
-	callRes, memL2 := fb.AddMemOp(bLeft, OpIfaceCall, memL1, 0, symSlot, 0, []TypeID{i64}, ifc)
-	callID := fb.rec.args[fb.rec.values[callRes[0]].argOff]
+	// Left branch: OOP Block.AddMemOp + Value.Rewrite / SetFlags / AddFlags / ClearFlags / InsertBefore / SetArg.
+	allocRes, memL1 := bLeft.AddMemOp(OpHeapAlloc, mem0.ID(), 0, 0, i64, []TypeID{ptrI64})
+	callRes, memL2 := bLeft.AddMemOp(OpIfaceCall, memL1.ID(), 0, symSlot, 0, []TypeID{i64}, ifc)
 
-	// Rewrite OpHeapAlloc -> OpAlloc + FlagNoScan; rewrite OpIfaceCall -> OpCall + InsertOpBefore(OpIfaceData).
-	allocID := fb.rec.args[fb.rec.values[allocRes[0]].argOff]
-	fb.RewriteOp(allocID, OpAlloc, 0, false)
-	fb.SetValueFlags(allocID, FlagNoScan)
-	fb.AddValueFlags(allocID, FlagDStack)
+	alloc := allocRes[0].Arg(0)
+	alloc.Rewrite(OpAlloc, 0, false)
+	alloc.SetFlags(FlagNoScan | FlagGuardedWPD)
+	alloc.ClearFlags(FlagGuardedWPD)
+	alloc.AddFlags(FlagDStack)
 
-	recvPtr := fb.InsertOpBefore(callID, OpIfaceData, ptrI64, 0, 0, 0, ifc)
-	fb.RewriteOp(callID, OpCall, symTarget, false)
-	fb.SetArg(callID, 0, recvPtr)
-	fb.SetBlock(bLeft, Plain(bJoin))
+	call := callRes[0].Arg(0)
+	recvPtr := call.InsertBefore(OpIfaceData, ptrI64, 0, 0, 0, ifc)
+	call.Rewrite(OpCall, symTarget, false)
+	call.SetArg(0, recvPtr.ID())
+	bLeft.Set(Plain(bJoin.BlockID()))
 
-	cZero := fb.AddConstInt(bRight, i64, 0)
-	fb.SetBlock(bRight, Plain(bJoin))
+	cZero := bRight.AddConstInt(i64, 0)
+	bRight.Set(Plain(bJoin.BlockID()))
 
-	// Join merges memory and result via Phi; InsertMemOpAfter must rewire both entry and left branch cleanly.
-	joinMem := fb.AddPhi(bJoin, p.MemType(), memL2, mem0)
-	joinVal := fb.AddPhi(bJoin, i64, callRes[0], cZero)
-	fb.SetBlock(bJoin, Ret(joinVal))
+	// Join merges memory and result via OOP Block.AddPhi; Value.InsertMemAfter rewires both cleanly.
+	_ = bJoin.AddPhi(p.MemType(), memL2.ID(), mem0.ID())
+	joinVal := bJoin.AddPhi(i64, callRes[0].ID(), cZero.ID())
+	bJoin.Set(Ret(joinVal.ID()))
 
-	_ = fb.InsertMemOpAfter(mem0, OpCoroAllocFrame, 32, 0, 0)
-	_ = fb.InsertMemOpAfter(memL2, OpCoroSuspend, 1, 0, 0, callRes[0])
-	_ = joinMem
+	_ = mem0.InsertMemAfter(OpCoroAllocFrame, 32, 0, 0)
+	_ = memL2.InsertMemAfter(OpCoroSuspend, 1, 0, 0, callRes[0].ID())
 
 	fn := p.AddFunc(fb)
 	if err := p.VerifyAndFreeze(); err != nil {
-		t.Fatalf("VerifyAndFreeze failed after builder helper rewrites: %v\n%s", err, fn.String())
+		t.Fatalf("VerifyAndFreeze failed after OOP Block/Value mutations: %v\n%s", err, fn.String())
 	}
-	if fn.BlockAt(0).BlockID() != b0 || fn.BlockAt(3).BlockID() != bJoin {
+	if fn.BlockAt(0).BlockID() != b0.BlockID() || fn.BlockAt(3).BlockID() != bJoin.BlockID() {
 		t.Fatal("Func.BlockAt returned unexpected block")
 	}
-	if !fn.Value(allocID).IsNoScan() || !fn.Value(allocID).UsesDStack() {
-		t.Fatal("SetValueFlags/AddValueFlags failed")
+	gotAlloc := fn.Value(alloc.ID())
+	if !gotAlloc.IsNoScan() || !gotAlloc.UsesDStack() || gotAlloc.HasFlag(FlagGuardedWPD) {
+		t.Fatalf("unexpected Value flags after SetFlags/ClearFlags/AddFlags: %#x", gotAlloc.Flags())
 	}
+	if gotAlloc.Block().BlockID() != bLeft.BlockID() {
+		t.Fatalf("Value.Block() = %s, want %s", gotAlloc.Block(), bLeft)
+	}
+
+	// Committed/frozen Func's Value & Block handles MUST panic on any mutation attempt.
+	assertPanics := func(name string, f func()) {
+		t.Helper()
+		defer func() {
+			if recover() == nil {
+				t.Fatalf("%s did not panic on committed/frozen Func", name)
+			}
+		}()
+		f()
+	}
+	assertPanics("Value.SetFlags", func() { gotAlloc.SetFlags(0) })
+	assertPanics("Value.SetArg", func() { fn.Value(call.ID()).SetArg(0, recvPtr.ID()) })
+	assertPanics("Block.Set", func() { fn.Block(bRight.BlockID()).Set(Ret(cZero.ID())) })
+	// Even stale Value/Block handles saved BEFORE AddFunc MUST panic once committed!
+	assertPanics("stale Value.AddFlags", func() { alloc.AddFlags(FlagNonNil) })
+	assertPanics("stale Block.AddConstInt", func() { bRight.AddConstInt(i64, 1) })
 }

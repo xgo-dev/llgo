@@ -40,7 +40,7 @@ func (f Func) TargetFeatures() string                 { return f.rec.targetFeatu
 func (f Func) NumBlocks() int                         { return len(f.rec.blocks) }
 func (f Func) NumValues() int                         { return len(f.rec.values) }
 func (f Func) EntryBlock() ssa.BlockID                { return 0 }
-func (f Func) BlockView(id ssa.BlockID) ssa.BlockView { return Block{rec: &f.rec.blocks[id]} }
+func (f Func) BlockView(id ssa.BlockID) ssa.BlockView { return Block{fn: f.rec, id: id} }
 func (f Func) ValueBlock(v ssa.ValueID) ssa.BlockID   { return f.rec.values[v].blockID }
 func (f Func) NumValueArgs(v ssa.ValueID) int         { return int(f.rec.values[v].argLen) }
 func (f Func) ValueArg(v ssa.ValueID, i int) ssa.ValueID {
@@ -50,10 +50,10 @@ func (f Func) ValueArg(v ssa.ValueID, i int) ssa.ValueID {
 func (f Func) ValueMem(v ssa.ValueID) ssa.ValueID { return f.rec.values[v].mem }
 func (f Func) IsPhi(v ssa.ValueID) bool           { return f.rec.values[v].op == OpPhi }
 
-func (f Func) Entry() Block               { return Block{rec: &f.rec.blocks[0]} }
-func (f Func) Block(id ssa.BlockID) Block { return Block{rec: &f.rec.blocks[id]} }
-func (f Func) BlockAt(i int) Block        { return Block{rec: &f.rec.blocks[i]} }
-func (f Func) Value(id ssa.ValueID) Value { return Value{rec: &f.rec.values[id], fn: f.rec} }
+func (f Func) Entry() Block               { return Block{fn: f.rec, id: 0} }
+func (f Func) Block(id ssa.BlockID) Block { return Block{fn: f.rec, id: id} }
+func (f Func) BlockAt(i int) Block        { return Block{fn: f.rec, id: ssa.BlockID(i)} }
+func (f Func) Value(id ssa.ValueID) Value { return Value{fn: f.rec, id: id} }
 func (f Func) IsNoInline() bool           { return f.rec.policy&PolicyNoInline != 0 }
 func (f Func) HasUintptrEscapes() bool    { return f.rec.policy&PolicyUintptrEscapes != 0 }
 func (f Func) SuppressLoopPreempt() bool  { return f.rec.policy&PolicyNoLoopPreempt != 0 }
@@ -253,6 +253,34 @@ func (f *FuncBuilder) AddBlock() ssa.BlockID {
 	id := ssa.BlockID(len(f.rec.blocks))
 	f.rec.blocks = append(f.rec.blocks, blockData{id: id})
 	return id
+}
+
+// NewBlock appends a new basic block to f and returns its OOP Block handle.
+func (f *FuncBuilder) NewBlock() Block {
+	return Block{fn: f.rec, id: f.AddBlock()}
+}
+
+// Block returns an OOP Block handle for id inside open builder f.
+func (f *FuncBuilder) Block(id ssa.BlockID) Block {
+	f.requireOpen()
+	if uint64(id) >= uint64(len(f.rec.blocks)) {
+		panic("goir: FuncBuilder.Block BlockID out of range")
+	}
+	return Block{fn: f.rec, id: id}
+}
+
+// BlockAt returns an OOP Block handle for block index i inside open builder f.
+func (f *FuncBuilder) BlockAt(i int) Block {
+	return f.Block(ssa.BlockID(i))
+}
+
+// Value returns an OOP Value handle for id inside open builder f.
+func (f *FuncBuilder) Value(id ssa.ValueID) Value {
+	f.requireOpen()
+	if !f.validValueID(id) {
+		panic("goir: FuncBuilder.Value ValueID out of range")
+	}
+	return Value{fn: f.rec, id: id}
 }
 
 // InitMem returns (creating if needed) the unique OpInitMem memory-state token
@@ -924,10 +952,7 @@ func (f *FuncBuilder) AddCall(blk ssa.BlockID, mem ssa.ValueID, targetSym SymID,
 	return results, memOutID
 }
 
-// AddOp appends a general SSA instruction to block blk with explicit type,
-// optional incoming TypeMem token (ssa.NoValue for pure ops), auxiliary fields,
-// and data operands.
-func (f *FuncBuilder) AddOp(
+func (f *FuncBuilder) addOp(
 	blk ssa.BlockID,
 	op Op,
 	typeID TypeID,
@@ -939,32 +964,32 @@ func (f *FuncBuilder) AddOp(
 ) ssa.ValueID {
 	f.requireOpen()
 	if uint64(blk) >= uint64(len(f.rec.blocks)) {
-		panic("goir: FuncBuilder.AddOp BlockID out of range")
+		panic("goir: Block.AddOp BlockID out of range")
 	}
 	if op == OpInvalid || op == OpInitMem || op == OpParam || op == OpPhi {
-		panic("goir: FuncBuilder.AddOp cannot emit Invalid/InitMem/Param/Phi")
+		panic("goir: Block.AddOp cannot emit Invalid/InitMem/Param/Phi")
 	}
 	if !f.rec.pkg.validTypeID(typeID) {
-		panic("goir: FuncBuilder.AddOp TypeID out of range")
+		panic("goir: Block.AddOp TypeID out of range")
 	}
 	if mem != ssa.NoValue && (!f.validValueID(mem) || !f.isMemValue(mem)) {
-		panic("goir: FuncBuilder.AddOp mem argument must be a valid TypeMem ValueID or ssa.NoValue")
+		panic("goir: Block.AddOp mem argument must be a valid TypeMem ValueID or ssa.NoValue")
 	}
 	if op.usesAuxSym() && auxSym != 0 && !f.rec.pkg.validSymID(auxSym) {
-		panic("goir: FuncBuilder.AddOp auxSym out of range")
+		panic("goir: Block.AddOp auxSym out of range")
 	}
 	if op.usesAuxType() && auxType != 0 && !f.rec.pkg.validTypeID(auxType) {
-		panic("goir: FuncBuilder.AddOp auxType out of range")
+		panic("goir: Block.AddOp auxType out of range")
 	}
 	if len(args) > math.MaxUint16 {
-		panic("goir: FuncBuilder.AddOp operand count exceeds uint16 limit")
+		panic("goir: Block.AddOp operand count exceeds uint16 limit")
 	}
 	if uint64(len(f.rec.args))+uint64(len(args)) > uint64(math.MaxUint32) {
-		panic("goir: FuncBuilder.AddOp operand arena exceeds uint32 capacity")
+		panic("goir: Block.AddOp operand arena exceeds uint32 capacity")
 	}
 	for _, arg := range args {
 		if !f.validValueID(arg) {
-			panic("goir: FuncBuilder.AddOp argument ValueID out of range")
+			panic("goir: Block.AddOp argument ValueID out of range")
 		}
 	}
 	f.ensureValueZero()
@@ -987,12 +1012,7 @@ func (f *FuncBuilder) AddOp(
 	return vid
 }
 
-// AddMemOp appends a memory-threading SSA operation to block blk using Go-SSA
-// tuple-memory conventions:
-//   - For 0 results: emits op producing TypeMem directly, returning (nil, memOut).
-//   - For N >= 1 results: emits op producing TypeTuple(resultTypes..., TypeMem)
-//     followed by N+1 OpSelectN projections, returning (results, memOut).
-func (f *FuncBuilder) AddMemOp(
+func (f *FuncBuilder) addMemOp(
 	blk ssa.BlockID,
 	op Op,
 	mem ssa.ValueID,
@@ -1004,70 +1024,48 @@ func (f *FuncBuilder) AddMemOp(
 ) (results []ssa.ValueID, nextMem ssa.ValueID) {
 	f.requireOpen()
 	if !f.validValueID(mem) || !f.isMemValue(mem) {
-		panic("goir: FuncBuilder.AddMemOp requires a valid TypeMem ValueID")
+		panic("goir: Block.AddMemOp requires a valid TypeMem ValueID")
 	}
 	for _, rt := range resultTypes {
 		f.rec.pkg.validateDataTypeID(rt, false, "AddMemOp result")
 	}
 	memTID := f.rec.pkg.MemType()
 	if len(resultTypes) == 0 {
-		vid := f.AddOp(blk, op, memTID, mem, auxInt, auxSym, auxType, args...)
+		vid := f.addOp(blk, op, memTID, mem, auxInt, auxSym, auxType, args...)
 		return nil, vid
 	}
 	tupleTID := f.rec.pkg.internCallResultTuple(resultTypes)
-	opID := f.AddOp(blk, op, tupleTID, mem, auxInt, auxSym, auxType, args...)
+	opID := f.addOp(blk, op, tupleTID, mem, auxInt, auxSym, auxType, args...)
 	results = make([]ssa.ValueID, len(resultTypes))
 	for i, rt := range resultTypes {
-		results[i] = f.AddOp(blk, OpSelectN, rt, ssa.NoValue, int64(i), 0, 0, opID)
+		results[i] = f.addOp(blk, OpSelectN, rt, ssa.NoValue, int64(i), 0, 0, opID)
 	}
-	memOut := f.AddOp(blk, OpSelectN, memTID, ssa.NoValue, int64(len(resultTypes)), 0, 0, opID)
+	memOut := f.addOp(blk, OpSelectN, memTID, ssa.NoValue, int64(len(resultTypes)), 0, 0, opID)
 	return results, memOut
 }
 
-// SetValueFlags replaces the ValueFlags bitmask on vid inside open builder f.
-func (f *FuncBuilder) SetValueFlags(vid ssa.ValueID, flags ValueFlags) {
-	f.requireOpen()
-	if !f.validValueID(vid) {
-		panic("goir: FuncBuilder.SetValueFlags ValueID out of range")
-	}
-	f.rec.values[vid].flags = flags
-}
-
-// AddValueFlags sets additional ValueFlags bits on vid inside open builder f.
-func (f *FuncBuilder) AddValueFlags(vid ssa.ValueID, flags ValueFlags) {
-	f.requireOpen()
-	if !f.validValueID(vid) {
-		panic("goir: FuncBuilder.AddValueFlags ValueID out of range")
-	}
-	f.rec.values[vid].flags |= flags
-}
-
-// SetArg replaces the argIdx-th operand of vid in place on open builder f.
-func (f *FuncBuilder) SetArg(vid ssa.ValueID, argIdx int, newArg ssa.ValueID) {
+func (f *FuncBuilder) setArg(vid ssa.ValueID, argIdx int, newArg ssa.ValueID) {
 	f.requireOpen()
 	if !f.validValueID(vid) || !f.validValueID(newArg) {
-		panic("goir: FuncBuilder.SetArg ValueID out of range")
+		panic("goir: Value.SetArg ValueID out of range")
 	}
 	vd := &f.rec.values[vid]
 	if argIdx < 0 || argIdx >= int(vd.argLen) {
-		panic("goir: FuncBuilder.SetArg index out of range")
+		panic("goir: Value.SetArg index out of range")
 	}
 	f.rec.args[vd.argOff+uint32(argIdx)] = newArg
 }
 
-// RewriteOp mutates vid's opcode and optional auxSym (and replaces args when
-// replaceArgs is true) in place on open builder f. Used by Stage 4 passes such
-// as devirtualize (OpIfaceCall -> OpCall) and escape (OpHeapAlloc -> OpAlloc).
-func (f *FuncBuilder) RewriteOp(vid ssa.ValueID, op Op, auxSym SymID, replaceArgs bool, args ...ssa.ValueID) {
+func (f *FuncBuilder) rewriteOp(vid ssa.ValueID, op Op, auxSym SymID, replaceArgs bool, args ...ssa.ValueID) {
 	f.requireOpen()
 	if !f.validValueID(vid) {
-		panic("goir: FuncBuilder.RewriteOp ValueID out of range")
+		panic("goir: Value.Rewrite ValueID out of range")
 	}
 	if op == OpInvalid || op == OpInitMem || op == OpParam || op == OpPhi {
-		panic("goir: FuncBuilder.RewriteOp cannot rewrite to Invalid/InitMem/Param/Phi")
+		panic("goir: Value.Rewrite cannot rewrite to Invalid/InitMem/Param/Phi")
 	}
 	if op.usesAuxSym() && auxSym != 0 && !f.rec.pkg.validSymID(auxSym) {
-		panic("goir: FuncBuilder.RewriteOp auxSym out of range")
+		panic("goir: Value.Rewrite auxSym out of range")
 	}
 	vd := &f.rec.values[vid]
 	vd.op = op
@@ -1078,14 +1076,14 @@ func (f *FuncBuilder) RewriteOp(vid ssa.ValueID, op Op, auxSym SymID, replaceArg
 	}
 	if replaceArgs {
 		if len(args) > math.MaxUint16 {
-			panic("goir: FuncBuilder.RewriteOp operand count exceeds uint16 limit")
+			panic("goir: Value.Rewrite operand count exceeds uint16 limit")
 		}
 		if uint64(len(f.rec.args))+uint64(len(args)) > uint64(math.MaxUint32) {
-			panic("goir: FuncBuilder.RewriteOp operand arena exceeds uint32 capacity")
+			panic("goir: Value.Rewrite operand arena exceeds uint32 capacity")
 		}
 		for _, a := range args {
 			if !f.validValueID(a) {
-				panic("goir: FuncBuilder.RewriteOp arg ValueID out of range")
+				panic("goir: Value.Rewrite arg ValueID out of range")
 			}
 		}
 		off := uint32(len(f.rec.args))
@@ -1095,10 +1093,7 @@ func (f *FuncBuilder) RewriteOp(vid ssa.ValueID, op Op, auxSym SymID, replaceArg
 	}
 }
 
-// InsertOpBefore inserts a pure (non-memory) SSA instruction immediately before
-// beforeVal in beforeVal's basic block. Used by Stage 4 passes such as
-// devirtualize inserting OpIfaceData ahead of a devirtualized OpCall.
-func (f *FuncBuilder) InsertOpBefore(
+func (f *FuncBuilder) insertOpBefore(
 	beforeVal ssa.ValueID,
 	op Op,
 	typeID TypeID,
@@ -1109,33 +1104,33 @@ func (f *FuncBuilder) InsertOpBefore(
 ) ssa.ValueID {
 	f.requireOpen()
 	if !f.validValueID(beforeVal) {
-		panic("goir: FuncBuilder.InsertOpBefore beforeVal out of range")
+		panic("goir: Value.InsertBefore target ValueID out of range")
 	}
 	beforeOp := f.rec.values[beforeVal].op
 	if beforeOp == OpInitMem || beforeOp == OpParam || beforeOp == OpPhi {
-		panic("goir: FuncBuilder.InsertOpBefore cannot insert before InitMem/Param/Phi")
+		panic("goir: Value.InsertBefore cannot insert before InitMem/Param/Phi")
 	}
 	if op == OpInvalid || op == OpInitMem || op == OpParam || op == OpPhi {
-		panic("goir: FuncBuilder.InsertOpBefore cannot emit Invalid/InitMem/Param/Phi")
+		panic("goir: Value.InsertBefore cannot emit Invalid/InitMem/Param/Phi")
 	}
 	if !f.rec.pkg.validTypeID(typeID) || f.rec.pkg.types[typeID].kind == TypeMem {
-		panic("goir: FuncBuilder.InsertOpBefore requires a valid non-memory TypeID")
+		panic("goir: Value.InsertBefore requires a valid non-memory TypeID")
 	}
 	if op.usesAuxSym() && auxSym != 0 && !f.rec.pkg.validSymID(auxSym) {
-		panic("goir: FuncBuilder.InsertOpBefore auxSym out of range")
+		panic("goir: Value.InsertBefore auxSym out of range")
 	}
 	if op.usesAuxType() && auxType != 0 && !f.rec.pkg.validTypeID(auxType) {
-		panic("goir: FuncBuilder.InsertOpBefore auxType out of range")
+		panic("goir: Value.InsertBefore auxType out of range")
 	}
 	if len(args) > math.MaxUint16 {
-		panic("goir: FuncBuilder.InsertOpBefore operand count exceeds uint16 limit")
+		panic("goir: Value.InsertBefore operand count exceeds uint16 limit")
 	}
 	if uint64(len(f.rec.args))+uint64(len(args)) > uint64(math.MaxUint32) {
-		panic("goir: FuncBuilder.InsertOpBefore operand arena exceeds uint32 capacity")
+		panic("goir: Value.InsertBefore operand arena exceeds uint32 capacity")
 	}
 	for _, a := range args {
 		if !f.validValueID(a) {
-			panic("goir: FuncBuilder.InsertOpBefore arg ValueID out of range")
+			panic("goir: Value.InsertBefore arg ValueID out of range")
 		}
 	}
 
@@ -1149,7 +1144,7 @@ func (f *FuncBuilder) InsertOpBefore(
 		}
 	}
 	if pos < 0 {
-		panic("goir: FuncBuilder.InsertOpBefore beforeVal not found in its block")
+		panic("goir: Value.InsertBefore target not found in its block")
 	}
 
 	f.ensureValueZero()
@@ -1172,22 +1167,19 @@ func (f *FuncBuilder) InsertOpBefore(
 	return newID
 }
 
-// InsertMemOpAfter inserts a void TypeMem-producing op immediately after the
-// memory token produced by prevMem (in prevMem's block) and rewires every
-// existing memory consumer of prevMem to consume the newly inserted token.
-func (f *FuncBuilder) InsertMemOpAfter(prevMem ssa.ValueID, op Op, auxInt int64, auxSym SymID, auxType TypeID, args ...ssa.ValueID) ssa.ValueID {
+func (f *FuncBuilder) insertMemOpAfter(prevMem ssa.ValueID, op Op, auxInt int64, auxSym SymID, auxType TypeID, args ...ssa.ValueID) ssa.ValueID {
 	f.requireOpen()
 	if !f.validValueID(prevMem) || !f.isMemValue(prevMem) {
-		panic("goir: FuncBuilder.InsertMemOpAfter requires a valid TypeMem ValueID")
+		panic("goir: Value.InsertMemAfter requires a valid TypeMem Value")
 	}
 	if op == OpInvalid || op == OpInitMem || op == OpParam || op == OpPhi {
-		panic("goir: FuncBuilder.InsertMemOpAfter cannot emit Invalid/InitMem/Param/Phi")
+		panic("goir: Value.InsertMemAfter cannot emit Invalid/InitMem/Param/Phi")
 	}
 	if op.usesAuxSym() && auxSym != 0 && !f.rec.pkg.validSymID(auxSym) {
-		panic("goir: FuncBuilder.InsertMemOpAfter auxSym out of range")
+		panic("goir: Value.InsertMemAfter auxSym out of range")
 	}
 	if op.usesAuxType() && auxType != 0 && !f.rec.pkg.validTypeID(auxType) {
-		panic("goir: FuncBuilder.InsertMemOpAfter auxType out of range")
+		panic("goir: Value.InsertMemAfter auxType out of range")
 	}
 	blk := f.rec.values[prevMem].blockID
 	bd := &f.rec.blocks[blk]
@@ -1199,17 +1191,17 @@ func (f *FuncBuilder) InsertMemOpAfter(prevMem ssa.ValueID, op Op, auxInt int64,
 		}
 	}
 	if pos < 0 {
-		panic("goir: FuncBuilder.InsertMemOpAfter prevMem not found in its block")
+		panic("goir: Value.InsertMemAfter prevMem not found in its block")
 	}
 	if len(args) > math.MaxUint16 {
-		panic("goir: FuncBuilder.InsertMemOpAfter operand count exceeds uint16 limit")
+		panic("goir: Value.InsertMemAfter operand count exceeds uint16 limit")
 	}
 	if uint64(len(f.rec.args))+uint64(len(args)) > uint64(math.MaxUint32) {
-		panic("goir: FuncBuilder.InsertMemOpAfter operand arena exceeds uint32 capacity")
+		panic("goir: Value.InsertMemAfter operand arena exceeds uint32 capacity")
 	}
 	for _, a := range args {
 		if !f.validValueID(a) {
-			panic("goir: FuncBuilder.InsertMemOpAfter arg ValueID out of range")
+			panic("goir: Value.InsertMemAfter arg ValueID out of range")
 		}
 	}
 
@@ -1230,7 +1222,6 @@ func (f *FuncBuilder) InsertMemOpAfter(prevMem ssa.ValueID, op Op, auxInt int64,
 		auxType: auxType,
 	})
 
-	// Insert right after prevMem (and after any OpParam/OpPhi prefix if prevMem is OpInitMem).
 	insertIdx := pos + 1
 	if f.rec.values[prevMem].op == OpInitMem {
 		for insertIdx < len(bd.values) && f.rec.values[bd.values[insertIdx]].op == OpParam {
@@ -1243,8 +1234,6 @@ func (f *FuncBuilder) InsertMemOpAfter(prevMem ssa.ValueID, op Op, auxInt int64,
 	}
 	bd.values = slices.Insert(bd.values, insertIdx, newID)
 
-	// Rewire every existing value (other than newID) consuming prevMem as its
-	// memory input or as a memory OpPhi operand.
 	for i := range f.rec.values {
 		vd := &f.rec.values[i]
 		if vd.id == newID || vd.op == OpInvalid {

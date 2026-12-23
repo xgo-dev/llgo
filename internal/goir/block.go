@@ -35,35 +35,92 @@ type blockData struct {
 	swCases  []int64
 }
 
-// Block is an immutable, read-only value handle to one basic block in a Func
+// Block is a value handle to one basic block in a Func or open FuncBuilder,
+// addressed by (fn, BlockID) so saved handles survive arena growth
 // (mirroring cmd/compile/internal/ssa.Block).
+// Read methods work on any valid Block; mutator methods (Set, KeepSucc, Add*)
+// require an uncommitted FuncBuilder and panic on committed/frozen Func handles.
 type Block struct {
-	rec *blockData
+	fn *funcData
+	id ssa.BlockID
 }
 
 var _ ssa.BlockView = Block{}
 
-func (b Block) Valid() bool               { return b.rec != nil }
-func (b Block) BlockID() ssa.BlockID      { return b.rec.id }
-func (b Block) Kind() BlockKind           { return b.rec.kind }
-func (b Block) NumPreds() int             { return len(b.rec.preds) }
-func (b Block) Pred(i int) ssa.BlockID    { return b.rec.preds[i].b }
-func (b Block) PredEdge(i int) Edge       { return b.rec.preds[i] }
-func (b Block) NumSuccs() int             { return len(b.rec.succs) }
-func (b Block) Succ(i int) ssa.BlockID    { return b.rec.succs[i].b }
-func (b Block) SuccEdge(i int) Edge       { return b.rec.succs[i] }
-func (b Block) NumValues() int            { return len(b.rec.values) }
-func (b Block) ValueID(i int) ssa.ValueID { return b.rec.values[i] }
-func (b Block) NumControls() int          { return len(b.rec.controls) }
-func (b Block) Control(i int) ssa.ValueID { return b.rec.controls[i] }
-func (b Block) NumSwitchCases() int       { return len(b.rec.swCases) }
-func (b Block) SwitchCase(i int) int64    { return b.rec.swCases[i] }
+func (b Block) rec() *blockData { return &b.fn.blocks[b.id] }
+
+func (b Block) Valid() bool {
+	return b.fn != nil && uint64(b.id) < uint64(len(b.fn.blocks))
+}
+func (b Block) BlockID() ssa.BlockID      { return b.id }
+func (b Block) Kind() BlockKind           { return b.rec().kind }
+func (b Block) NumPreds() int             { return len(b.rec().preds) }
+func (b Block) Pred(i int) ssa.BlockID    { return b.rec().preds[i].b }
+func (b Block) PredEdge(i int) Edge       { return b.rec().preds[i] }
+func (b Block) NumSuccs() int             { return len(b.rec().succs) }
+func (b Block) Succ(i int) ssa.BlockID    { return b.rec().succs[i].b }
+func (b Block) SuccEdge(i int) Edge       { return b.rec().succs[i] }
+func (b Block) NumValues() int            { return len(b.rec().values) }
+func (b Block) ValueID(i int) ssa.ValueID { return b.rec().values[i] }
+func (b Block) Value(i int) Value         { return Value{fn: b.fn, id: b.rec().values[i]} }
+func (b Block) NumControls() int          { return len(b.rec().controls) }
+func (b Block) Control(i int) ssa.ValueID { return b.rec().controls[i] }
+func (b Block) NumSwitchCases() int       { return len(b.rec().swCases) }
+func (b Block) SwitchCase(i int) int64    { return b.rec().swCases[i] }
+
+func (b Block) builder() *FuncBuilder {
+	requireOpenRecord(b.fn)
+	return &FuncBuilder{rec: b.fn}
+}
+
+func (b Block) Set(spec BlockSpec) { b.builder().SetBlock(b.id, spec) }
+func (b Block) KeepSucc(succIdx int) {
+	b.builder().KeepSucc(b.id, succIdx)
+}
+func (b Block) AddConstInt(typeID TypeID, val int64) Value {
+	return Value{fn: b.fn, id: b.builder().AddConstInt(b.id, typeID, val)}
+}
+func (b Block) AddConstNil(typeID TypeID) Value {
+	return Value{fn: b.fn, id: b.builder().AddConstNil(b.id, typeID)}
+}
+func (b Block) AddConstString(strType TypeID, s string) Value {
+	return Value{fn: b.fn, id: b.builder().AddConstString(b.id, strType, s)}
+}
+func (b Block) AddUndef(typeID TypeID) Value {
+	return Value{fn: b.fn, id: b.builder().AddUndef(b.id, typeID)}
+}
+func (b Block) AddPhi(typeID TypeID, args ...ssa.ValueID) Value {
+	return Value{fn: b.fn, id: b.builder().AddPhi(b.id, typeID, args...)}
+}
+func (b Block) AddCall(mem ssa.ValueID, targetSym SymID, resultTypes []TypeID, args ...ssa.ValueID) (results []Value, nextMem Value) {
+	rids, mid := b.builder().AddCall(b.id, mem, targetSym, resultTypes, args...)
+	if len(rids) > 0 {
+		results = make([]Value, len(rids))
+		for i, id := range rids {
+			results[i] = Value{fn: b.fn, id: id}
+		}
+	}
+	return results, Value{fn: b.fn, id: mid}
+}
+func (b Block) AddOp(op Op, typeID TypeID, mem ssa.ValueID, auxInt int64, auxSym SymID, auxType TypeID, args ...ssa.ValueID) Value {
+	return Value{fn: b.fn, id: b.builder().addOp(b.id, op, typeID, mem, auxInt, auxSym, auxType, args...)}
+}
+func (b Block) AddMemOp(op Op, mem ssa.ValueID, auxInt int64, auxSym SymID, auxType TypeID, resultTypes []TypeID, args ...ssa.ValueID) (results []Value, nextMem Value) {
+	rids, mid := b.builder().addMemOp(b.id, op, mem, auxInt, auxSym, auxType, resultTypes, args...)
+	if len(rids) > 0 {
+		results = make([]Value, len(rids))
+		for i, id := range rids {
+			results[i] = Value{fn: b.fn, id: id}
+		}
+	}
+	return results, Value{fn: b.fn, id: mid}
+}
 
 func (b Block) String() string {
 	if !b.Valid() {
 		return "b?"
 	}
-	return b.rec.id.String()
+	return b.id.String()
 }
 
 // LongString formats b's kind, control operands, and outgoing edges.
@@ -71,14 +128,15 @@ func (b Block) LongString() string {
 	if !b.Valid() {
 		return "<invalid block>"
 	}
+	bd := b.rec()
 	var sb strings.Builder
-	sb.WriteString(b.rec.kind.String())
-	for _, c := range b.rec.controls {
+	sb.WriteString(bd.kind.String())
+	for _, c := range bd.controls {
 		fmt.Fprintf(&sb, " %s", c)
 	}
-	if len(b.rec.succs) > 0 {
+	if len(bd.succs) > 0 {
 		sb.WriteString(" ->")
-		for _, e := range b.rec.succs {
+		for _, e := range bd.succs {
 			fmt.Fprintf(&sb, " %s", e.b)
 		}
 	}
