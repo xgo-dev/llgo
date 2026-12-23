@@ -51,6 +51,9 @@ func reachableWithoutInvokeNormalEdge(f *lir.Func, invBlk ssa.BlockID) []bool {
 //     successor edge (verified independently via edge-removal reachability, catching
 //     uses in unwind blocks AND uses in merge blocks reachable via unwind edges!).
 func verifyLIRIndependently(cgu *lir.CGU) error {
+	if cgu.AddrSize != 4 && cgu.AddrSize != 8 {
+		return fmt.Errorf("invalid CGU AddrSize %d", cgu.AddrSize)
+	}
 	for _, g := range cgu.Globals {
 		if !cgu.ValidTypeID(g.TypeID) {
 			return fmt.Errorf("global %s references out-of-range TypeID %d (NumTypes=%d)",
@@ -59,6 +62,22 @@ func verifyLIRIndependently(cgu *lir.CGU) error {
 		if cgu.Type(g.TypeID).Kind() == lir.PhysVoid {
 			return fmt.Errorf("global %s has PhysVoid TypeID %d", g.Sym, g.TypeID)
 		}
+		objSize := cgu.Type(g.TypeID).Size()
+		for ri, rel := range g.Relocs {
+			var relSize int64
+			switch rel.Kind {
+			case 1:
+				relSize = cgu.AddrSize
+			case 2:
+				relSize = 4
+			default:
+				return fmt.Errorf("global %s reloc[%d] invalid kind %d", g.Sym, ri, rel.Kind)
+			}
+			if rel.Offset < 0 || rel.Offset > objSize-relSize {
+				return fmt.Errorf("global %s reloc[%d] [%d..%d) exceeds objSize %d",
+					g.Sym, ri, rel.Offset, rel.Offset+relSize, objSize)
+			}
+		}
 	}
 
 	for _, f := range cgu.Funcs {
@@ -66,7 +85,17 @@ func verifyLIRIndependently(cgu *lir.CGU) error {
 		for bi := range f.NumBlocks() {
 			b := f.Block(ssa.BlockID(bi))
 			for vi := range b.NumValues() {
-				if f.Value(b.ValueID(vi)).Op == lir.OpLandingPad {
+				vid := b.ValueID(vi)
+				if vid == ssa.NoValue || uint64(vid) >= uint64(f.NumValues()) {
+					return fmt.Errorf("func %s block %s has invalid ValueID %s", f.Spec.Sym, b, vid)
+				}
+				v := f.Value(vid)
+				for ai := range v.NumArgs() {
+					if arg := v.ArgID(ai); arg == ssa.NoValue || uint64(arg) >= uint64(f.NumValues()) {
+						return fmt.Errorf("func %s block %s %s arg[%d] has invalid ValueID %s", f.Spec.Sym, b, vid, ai, arg)
+					}
+				}
+				if v.Op == lir.OpLandingPad {
 					hasLPad[bi] = true
 				}
 			}
@@ -159,7 +188,7 @@ func verifyLIRIndependently(cgu *lir.CGU) error {
 // (including merge-block return of invoke result reachable via unwind edge!).
 func TestFormalGroup1LIRInvokeAndLandingPadInvariants(t *testing.T) {
 	t.Run("ValidGlobalWithTypeID0", func(t *testing.T) {
-		cgu := lir.NewCGU("formal.lir.type0")
+		cgu := lir.NewCGU("formal.lir.type0", 8)
 		// First registered type gets TypeID(0) — MUST be accepted by both verifiers!
 		i32 := cgu.AddType(lir.PhysI32, 4, 4)
 		if i32 != 0 {
@@ -179,7 +208,7 @@ func TestFormalGroup1LIRInvokeAndLandingPadInvariants(t *testing.T) {
 	})
 
 	t.Run("ValidInvokeNormalAndUnwindAndMergePhi", func(t *testing.T) {
-		cgu := lir.NewCGU("formal.lir.ok")
+		cgu := lir.NewCGU("formal.lir.ok", 8)
 		ptrT := cgu.AddType(lir.PhysPtr, 8, 8)
 		i64 := cgu.AddType(lir.PhysI64, 8, 8)
 
@@ -216,7 +245,7 @@ func TestFormalGroup1LIRInvokeAndLandingPadInvariants(t *testing.T) {
 	t.Run("Mutant_InvokeResultUsedInMergeBlock", func(t *testing.T) {
 		// Exact counterexample from review: bNorm and bUnw merge into bJoin,
 		// and bJoin directly returns `inv` (reachable via unwind edge!).
-		cgu := lir.NewCGU("formal.lir.bad_merge_use")
+		cgu := lir.NewCGU("formal.lir.bad_merge_use", 8)
 		ptrT := cgu.AddType(lir.PhysPtr, 8, 8)
 		i64 := cgu.AddType(lir.PhysI64, 8, 8)
 
@@ -246,7 +275,7 @@ func TestFormalGroup1LIRInvokeAndLandingPadInvariants(t *testing.T) {
 	})
 
 	t.Run("Mutant_InvokeResultUsedOnUnwindEdge", func(t *testing.T) {
-		cgu := lir.NewCGU("formal.lir.bad_unw_use")
+		cgu := lir.NewCGU("formal.lir.bad_unw_use", 8)
 		ptrT := cgu.AddType(lir.PhysPtr, 8, 8)
 		i64 := cgu.AddType(lir.PhysI64, 8, 8)
 
@@ -273,7 +302,7 @@ func TestFormalGroup1LIRInvokeAndLandingPadInvariants(t *testing.T) {
 	})
 
 	t.Run("Mutant_PlainJumpIntoLandingPad", func(t *testing.T) {
-		cgu := lir.NewCGU("formal.lir.bad_lpad")
+		cgu := lir.NewCGU("formal.lir.bad_lpad", 8)
 		voidT := cgu.AddType(lir.PhysVoid, 0, 1)
 		ptrT := cgu.AddType(lir.PhysPtr, 8, 8)
 		i1 := cgu.AddType(lir.PhysI1, 1, 1)
@@ -307,7 +336,7 @@ func TestFormalGroup1LIRInvokeAndLandingPadInvariants(t *testing.T) {
 	})
 
 	t.Run("Mutant_InvalidGlobalTypeID", func(t *testing.T) {
-		cgu := lir.NewCGU("formal.lir.bad_global")
+		cgu := lir.NewCGU("formal.lir.bad_global", 8)
 		cgu.Globals = append(cgu.Globals, lir.Global{
 			Sym:    "formal.lir.BadG",
 			TypeID: 77,
@@ -317,6 +346,87 @@ func TestFormalGroup1LIRInvokeAndLandingPadInvariants(t *testing.T) {
 		}
 		if err := verifyLIRIndependently(cgu); err == nil {
 			t.Fatal("independent checker failed to reject out-of-range global TypeID")
+		}
+	})
+
+	t.Run("PureDataCGURelocAddrSizeContract", func(t *testing.T) {
+		// Pure-data CGU shard with ZERO PhysPtr types registered in cgu.types:
+		// an 8-byte global with AbsPtr reloc at offset 4 MUST be rejected on LP64
+		// ([4..12) > 8) regardless of whether any PhysPtr type exists, and accepted
+		// on ILP32 / Wasm Memory32 ([4..8) <= 8) while offset 6 ([6..10) > 8) fails.
+		makeDataShard := func(addrSize, relOffset int64, addUnrelatedPtr bool) *lir.CGU {
+			cgu := lir.NewCGU("formal.lir.datashard", addrSize)
+			i8 := cgu.AddType(lir.PhysI8, 1, 1)
+			arr8 := cgu.AddArrayType(i8, 8)
+			if addUnrelatedPtr {
+				_ = cgu.AddType(lir.PhysPtr, addrSize, addrSize)
+			}
+			cgu.Globals = append(cgu.Globals, lir.Global{
+				Sym:    "formal.lir.DataBlob",
+				TypeID: arr8,
+				Align:  8,
+				Data:   make([]byte, 8),
+				Relocs: []lir.Reloc{{Offset: relOffset, Sym: "ext.Sym", Kind: 1}},
+			})
+			return cgu
+		}
+
+		// LP64: offset 4 overflows 8B object BOTH with and without PhysPtr in type table!
+		for _, withPtr := range []bool{false, true} {
+			cgu := makeDataShard(8, 4, withPtr)
+			if err := cgu.Verify(); err == nil {
+				t.Fatalf("LP64 pure-data shard (withPtr=%v) failed to reject AbsPtr reloc [4..12) in 8B global", withPtr)
+			}
+			if err := verifyLIRIndependently(cgu); err == nil {
+				t.Fatalf("independent checker (withPtr=%v) failed to reject LP64 reloc [4..12)", withPtr)
+			}
+		}
+
+		// ILP32 & Wasm Memory32 (AddrSize=4): offset 4 fits [4..8), offset 6 overflows [6..10).
+		ok32 := makeDataShard(4, 4, false)
+		if err := ok32.Verify(); err != nil {
+			t.Fatalf("ILP32/Wasm32 pure-data shard rejected valid [4..8) AbsPtr reloc: %v", err)
+		}
+		if err := verifyLIRIndependently(ok32); err != nil {
+			t.Fatalf("independent checker rejected valid ILP32/Wasm32 [4..8) reloc: %v", err)
+		}
+		bad32 := makeDataShard(4, 6, false)
+		if err := bad32.Verify(); err == nil {
+			t.Fatal("ILP32/Wasm32 pure-data shard failed to reject [6..10) AbsPtr reloc")
+		}
+
+		// Uninitialized AddrSize (0) and mismatched PhysPtr width must be rejected.
+		if err := (&lir.CGU{ID: "bad.zero_addr"}).Verify(); err == nil {
+			t.Fatal("CGU.Verify accepted AddrSize == 0")
+		}
+		mismatch := lir.NewCGU("bad.ptr_mismatch", 8)
+		_ = mismatch.AddType(lir.PhysPtr, 4, 4)
+		if err := mismatch.Verify(); err == nil {
+			t.Fatal("CGU.Verify accepted 4B PhysPtr in AddrSize=8 CGU")
+		}
+	})
+
+	t.Run("Mutant_UnreachableBlockInvalidOperandIDRejected", func(t *testing.T) {
+		// Entry block returns immediately; unreachable block b1 contains an OpCall
+		// with out-of-range arg ValueID(99). Both CGU.Verify() and VerifyAggregateLimit
+		// MUST return an error (never pass Verify or panic downstream).
+		cgu := lir.NewCGU("formal.lir.unreachable_bad_arg", 8)
+		voidT := cgu.AddType(lir.PhysVoid, 0, 1)
+		f := cgu.AddFunc(lir.FuncSpec{Sym: "formal.lir.UnreachBadArg"})
+		b0 := f.AddBlock()
+		b1 := f.AddBlock() // unreachable!
+		f.SetBlock(b0, lir.BlockRet, nil, nil)
+		_ = f.AddValue(b1, lir.OpCall, voidT, 0, "ext.Fn", ssa.ValueID(99))
+		f.SetBlock(b1, lir.BlockUnreachable, nil, nil)
+
+		if err := cgu.Verify(); err == nil {
+			t.Fatal("CGU.Verify failed to reject out-of-range operand ID in unreachable block")
+		}
+		if err := verifyLIRIndependently(cgu); err == nil {
+			t.Fatal("independent checker failed to reject out-of-range operand ID in unreachable block")
+		}
+		if err := cgu.VerifyAggregateLimit(64); err == nil {
+			t.Fatal("VerifyAggregateLimit failed to reject out-of-range operand ID without panicking")
 		}
 	})
 }

@@ -440,3 +440,45 @@ func BenchmarkComputeSliceHashHighFanInSlot(b *testing.B) {
 		})
 	}
 }
+
+func makeChainSummary(n int, callerFirst bool) []*goir.RawSummary {
+	funcs := make([]goir.FuncSummary, n)
+	for i := range n {
+		idx := i
+		if !callerFirst {
+			idx = n - 1 - i
+		}
+		fs := goir.FuncSummary{Sym: fmt.Sprintf("chain.F%04d", idx)}
+		if idx+1 < n {
+			fs.DirectCalls = []string{fmt.Sprintf("chain.F%04d", idx+1)}
+		} else {
+			fs.LocalSuspend = true
+		}
+		funcs[i] = fs
+	}
+	return []*goir.RawSummary{{
+		PkgPath: "chain",
+		Reach:   &goir.ReachSummary{InitPure: true},
+		Funcs:   funcs,
+	}}
+}
+
+func BenchmarkNewFactsChain4096CallerFirst(b *testing.B) {
+	sums := makeChainSummary(4096, true)
+	opts := PlanOptions{EntryID: "chain"}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		_ = NewFactsFromSummariesWithOptions(sums, opts)
+	}
+}
+
+func BenchmarkNewFactsChain4096CalleeFirst(b *testing.B) {
+	sums := makeChainSummary(4096, false)
+	opts := PlanOptions{EntryID: "chain"}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		_ = NewFactsFromSummariesWithOptions(sums, opts)
+	}
+}

@@ -8,10 +8,14 @@ import (
 	"github.com/xgo-dev/llgo/internal/lir"
 )
 
-// Options carries package-local init decisions from lower. Zero retains all initializers.
+// Options carries package-local init and `-ldflags -X` override decisions from
+// Stage 6 lower. Zero retains all initializers with no string overrides.
+// Applying `-X` string overrides here (Stage 6.1) instead of Stage 2 keeps L2
+// Canonical goir 100% program-independent and shared across all entries/builds.
 type Options struct {
 	SkipInit        bool
 	PrunedInitStmts []uint32
+	StringOverrides map[string]string // Package-local `-ldflags -X` overrides (sym -> value)
 }
 
 // Lower converts pkg's globals, embed blobs, and init registration tables into

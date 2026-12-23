@@ -7,7 +7,7 @@ import (
 )
 
 func TestLIRFuncViewAndGlobalTLS(t *testing.T) {
-	cgu := NewCGU("demo.cgu")
+	cgu := NewCGU("demo.cgu", 8)
 	i64 := cgu.AddType(PhysI64, 8, 8)
 	f64 := cgu.AddType(PhysF64, 8, 8)
 
@@ -75,7 +75,7 @@ func TestLIRFuncViewAndGlobalTLS(t *testing.T) {
 //  4. A valid BlockInvoke -> (normal, unwind[OpLandingPad -> OpResume -> Unreachable]) passes!
 func TestCGUVerifyRejectsInvalidInvokeAndGlobalTypeID(t *testing.T) {
 	t.Run("invoke_missing_successors", func(t *testing.T) {
-		cgu := NewCGU("bad.invoke")
+		cgu := NewCGU("bad.invoke", 8)
 		voidT := cgu.AddType(PhysVoid, 0, 1)
 		f := cgu.AddFunc(FuncSpec{Sym: "bad.InvokeNoSuccs"})
 		b0 := f.AddBlock()
@@ -87,7 +87,7 @@ func TestCGUVerifyRejectsInvalidInvokeAndGlobalTypeID(t *testing.T) {
 	})
 
 	t.Run("global_out_of_range_type_id", func(t *testing.T) {
-		cgu := NewCGU("bad.global") // empty type table!
+		cgu := NewCGU("bad.global", 8) // empty type table!
 		cgu.Globals = append(cgu.Globals, Global{Sym: "bad.g", TypeID: TypeID(77)})
 		if err := cgu.Verify(); err == nil {
 			t.Fatal("CGU.Verify() must reject Global referencing out-of-range TypeID(77)")
@@ -95,7 +95,7 @@ func TestCGUVerifyRejectsInvalidInvokeAndGlobalTypeID(t *testing.T) {
 	})
 
 	t.Run("invoke_unwind_missing_landingpad", func(t *testing.T) {
-		cgu := NewCGU("bad.lpad")
+		cgu := NewCGU("bad.lpad", 8)
 		voidT := cgu.AddType(PhysVoid, 0, 1)
 		f := cgu.AddFunc(FuncSpec{Sym: "bad.NoLandingPad"})
 		b0 := f.AddBlock()
@@ -111,7 +111,7 @@ func TestCGUVerifyRejectsInvalidInvokeAndGlobalTypeID(t *testing.T) {
 	})
 
 	t.Run("valid_invoke_with_landingpad", func(t *testing.T) {
-		cgu := NewCGU("ok.invoke")
+		cgu := NewCGU("ok.invoke", 8)
 		voidT := cgu.AddType(PhysVoid, 0, 1)
 		ptrT := cgu.AddType(PhysPtr, 8, 8)
 		i64 := cgu.AddType(PhysI64, 8, 8)
@@ -135,7 +135,7 @@ func TestCGUVerifyRejectsInvalidInvokeAndGlobalTypeID(t *testing.T) {
 	})
 
 	t.Run("plain_edge_into_landingpad_rejected", func(t *testing.T) {
-		cgu := NewCGU("bad.plain_to_lpad")
+		cgu := NewCGU("bad.plain_to_lpad", 8)
 		voidT := cgu.AddType(PhysVoid, 0, 1)
 		i1 := cgu.AddType(PhysI1, 1, 1)
 		ptrT := cgu.AddType(PhysPtr, 8, 8)
@@ -164,7 +164,7 @@ func TestCGUVerifyRejectsInvalidInvokeAndGlobalTypeID(t *testing.T) {
 	})
 
 	t.Run("unwind_reads_invoke_result_rejected", func(t *testing.T) {
-		cgu := NewCGU("bad.unwind_reads_invoke")
+		cgu := NewCGU("bad.unwind_reads_invoke", 8)
 		ptrT := cgu.AddType(PhysPtr, 8, 8)
 		i64 := cgu.AddType(PhysI64, 8, 8)
 		f := cgu.AddFunc(FuncSpec{
@@ -186,7 +186,7 @@ func TestCGUVerifyRejectsInvalidInvokeAndGlobalTypeID(t *testing.T) {
 	})
 
 	t.Run("invoke_normal_loop_header_reads_result_valid", func(t *testing.T) {
-		cgu := NewCGU("ok.invoke_loop")
+		cgu := NewCGU("ok.invoke_loop", 8)
 		voidT := cgu.AddType(PhysVoid, 0, 1)
 		i1 := cgu.AddType(PhysI1, 1, 1)
 		ptrT := cgu.AddType(PhysPtr, 8, 8)
@@ -223,7 +223,7 @@ func TestCGUVerifyRejectsInvalidInvokeAndGlobalTypeID(t *testing.T) {
 // identical SetBlock preserves predecessor/Phi mapping, while overwriting an
 // already-terminated block with different edges panics instead of corrupting Phis.
 func TestSetBlockIdempotentAndWriteOncePreservesPhiOrder(t *testing.T) {
-	cgu := NewCGU("demo.diamond")
+	cgu := NewCGU("demo.diamond", 8)
 	i1 := cgu.AddType(PhysI1, 1, 1)
 	i64 := cgu.AddType(PhysI64, 8, 8)
 	f := cgu.AddFunc(FuncSpec{
@@ -279,7 +279,7 @@ func TestSetBlockIdempotentAndWriteOncePreservesPhiOrder(t *testing.T) {
 // TestAddValueArgLimitAndRelocBounds verifies uint16 arg-count overflow rejection
 // and full-width global relocation bounds checks.
 func TestAddValueArgLimitAndRelocBounds(t *testing.T) {
-	cgu := NewCGU("demo.bounds")
+	cgu := NewCGU("demo.bounds", 8)
 	voidT := cgu.AddType(PhysVoid, 0, 1)
 	i32 := cgu.AddType(PhysI32, 4, 4)
 
@@ -325,5 +325,36 @@ func TestAddValueArgLimitAndRelocBounds(t *testing.T) {
 	}
 	if err := cgu.Verify(); err != nil {
 		t.Fatalf("65,535-arg call failed Verify(): %v", err)
+	}
+}
+
+// BenchmarkVerifyAggregateLimit4096 verifies that CGU.VerifyAggregateLimit
+// allocates zero bytes on the valid scalar hot path.
+func BenchmarkVerifyAggregateLimit4096(b *testing.B) {
+	cgu := NewCGU("bench.agg4096", 8)
+	i64 := cgu.AddType(PhysI64, 8, 8)
+	f := cgu.AddFunc(FuncSpec{
+		Sym: "bench.Add4096",
+		Sig: FuncSig{
+			Params:  []ParamSpec{{TypeID: i64}},
+			Results: []TypeID{i64},
+		},
+	})
+	b0 := f.AddBlock()
+	cur := f.AddValue(b0, OpParam, i64, 0, "x")
+	one := f.AddValue(b0, OpConstInt, i64, 1, "")
+	for range 4096 {
+		cur = f.AddValue(b0, OpIAdd, i64, 0, "", cur, one)
+	}
+	f.SetBlock(b0, BlockRet, []ssa.ValueID{cur}, nil)
+	if err := cgu.Verify(); err != nil {
+		b.Fatalf("CGU.Verify: %v", err)
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		if err := cgu.VerifyAggregateLimit(64); err != nil {
+			b.Fatal(err)
+		}
 	}
 }

@@ -19,14 +19,24 @@ import (
 )
 
 // Options configures Stage 6 monotonic lowering and target ABI/GC/DWARF settings.
+// Package-local `-ldflags -X` string overrides are applied here (Stage 6.1
+// staticdata) so Stage 2 L2 Canonical goir stays shared across builds with
+// different `-X` values.
 type Options struct {
-	Target    *target.Spec
-	GoVersion string
-	GCCaps    gc.GCModeCaps
-	CallConv  directive.CallConv
-	Cache     *ssa.Cache
-	DebugInfo bool
+	Target          *target.Spec
+	GoVersion       string
+	GCCaps          gc.GCModeCaps
+	CallConv        directive.CallConv
+	Cache           *ssa.Cache
+	DebugInfo       bool
+	StringOverrides map[string]string
 }
+
+// MaxScalarAggregateBytes is the Stage 6 scalar-SROA ceiling above which
+// aggregate values (`PhysArray` / `PhysStruct`) must be lowered by address
+// (`OpGEP`/`OpFieldPtr` + `OpMemcpy`/`OpMemmove`/`OpMemset` + sret/byval) and
+// checked via (*lir.CGU).VerifyAggregateLimit(MaxScalarAggregateBytes).
+const MaxScalarAggregateBytes int64 = 64
 
 // Keep typed references to subpackage contracts explicit for arch_test boundary verification.
 var (
@@ -34,6 +44,7 @@ var (
 	_ func(*goir.Package, *lir.CGU, staticdata.Options) error                    = staticdata.Lower
 	_ func(*lir.Func, liveness.RootInput, gc.GCModeCaps) (*liveness.Plan, error) = liveness.Analyze
 	_ func(*lir.CGU, dwarfgen.Options) error                                     = dwarfgen.Emit
+	_ func(*lir.CGU, int64) error                                                = (*lir.CGU).VerifyAggregateLimit
 	_ bitvec.BitVec
 )
 

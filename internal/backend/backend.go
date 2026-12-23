@@ -27,11 +27,10 @@ type Options struct {
 	EmitObject       bool
 	EmitIR           bool // for `llgo ir`
 	DebugInfo        bool
-	Race             bool                // LLVM ThreadSanitizer instrumentation
-	ASan             bool                // LLVM AddressSanitizer instrumentation
-	LLVMPGO          string              // -llvmpgo: "off" | "generate" | indexed .profdata path
-	FloatToUint32Sat bool                // Saturating float->uint conversion (-gcflags -d=converthash=qy)
-	WPDMap           map[string][]string // Closed-world 1-2 target guarded WPD hints
+	Race             bool   // LLVM ThreadSanitizer instrumentation
+	ASan             bool   // LLVM AddressSanitizer instrumentation
+	LLVMPGO          string // -llvmpgo: "off" | "generate" | indexed .profdata path
+	FloatToUint32Sat bool   // Saturating float->uint conversion (-gcflags -d=converthash=qy)
 }
 
 // CompileOutput holds emitted machine code / bitcode / textual IR for one CGU.

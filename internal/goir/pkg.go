@@ -69,10 +69,14 @@ func (e *EmbedBlob) SetData(b []byte) {
 
 // LocalEscape records intra-procedural parameter and closure-environment escape masks
 // extracted in Stage 2 and propagated to a whole-program fixed point by Stage 3 IPA.
+// ReadOnlyParamMask and RetSlotParamMasks preserve llgo2's cross-package precision
+// for non-inlined calls (zero-copy `[]byte(s)` and per-return-slot pointer flow).
 type LocalEscape struct {
-	NoEscapeParamMask    uint64 // Bit k: param k does not locally escape
-	RetAliasParamMask    uint64 // Bit k: param k only aliases into return values
-	EnvFieldNoEscapeMask uint64 // Bit f: closure .env field f does not locally escape
+	NoEscapeParamMask    uint64   // Bit k: param k does not locally escape
+	ReadOnlyParamMask    uint64   // Bit k: callee never mutates memory reachable via param k
+	RetAliasParamMask    uint64   // Bit k: param k only aliases into return values (coarse union)
+	RetSlotParamMasks    []uint64 // RetSlotParamMasks[r] bit k: param k may flow into return slot r
+	EnvFieldNoEscapeMask uint64   // Bit f: closure .env field f does not locally escape
 }
 
 // FuncSummary captures local per-function facts needed by Stage 3 pure-metadata IPA.
@@ -119,6 +123,7 @@ func cloneFuncSummary(fs FuncSummary) FuncSummary {
 	fs.DataRefs = slices.Clone(fs.DataRefs)
 	fs.DirectCalls = slices.Clone(fs.DirectCalls)
 	fs.IfaceCallSlots = slices.Clone(fs.IfaceCallSlots)
+	fs.Escape.RetSlotParamMasks = slices.Clone(fs.Escape.RetSlotParamMasks)
 	return fs
 }
 
@@ -202,16 +207,25 @@ func (p *Package) MemType() TypeID {
 	return 0
 }
 
+// VerifyAndFreeze runs full Package.Verify() once and permanently seals p on
+// success, leaving p mutable and returning the error on failure.
+func (p *Package) VerifyAndFreeze() error {
+	if p == nil || p.frozen.Load() {
+		return nil
+	}
+	if err := p.Verify(); err != nil {
+		return err
+	}
+	p.frozen.Store(true)
+	return nil
+}
+
 // Freeze runs full Package.Verify() and permanently seals p ONLY if all checks
 // succeed. Panics (leaving p mutable) if any invariant is violated.
 func (p *Package) Freeze() {
-	if p == nil || p.frozen.Load() {
-		return
-	}
-	if err := p.Verify(); err != nil {
+	if err := p.VerifyAndFreeze(); err != nil {
 		panic("goir: cannot freeze Package: " + err.Error())
 	}
-	p.frozen.Store(true)
 }
 
 func (p *Package) IsFrozen() bool { return p != nil && p.frozen.Load() }

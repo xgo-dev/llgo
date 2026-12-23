@@ -229,7 +229,7 @@ const (
 //   - bUnwExit (frame-exiting unwind): gcPop(tls, outerSlot), OpResume, BlockUnreachable
 func buildDeferCleanupLIR(t *testing.T, mut deferLIRMutant) (*lir.CGU, *lir.Func) {
 	t.Helper()
-	cgu := lir.NewCGU("formal.defer.lir")
+	cgu := lir.NewCGU("formal.defer.lir", 8)
 	voidT := cgu.AddType(lir.PhysVoid, 0, 1)
 	ptrT := cgu.AddType(lir.PhysPtr, 8, 8)
 	i1 := cgu.AddType(lir.PhysI1, 1, 1)

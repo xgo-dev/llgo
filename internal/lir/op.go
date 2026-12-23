@@ -35,6 +35,7 @@ type FuncAttr uint32
 const (
 	AttrNoInline FuncAttr = 1 << iota
 	AttrAlwaysInline
+	AttrInlineHint // Soft inline hint (e.g. LinkAvailableExternally helpers; stripped on blocking extern calls)
 	AttrCold
 	AttrOptSize
 	AttrNoUnwind

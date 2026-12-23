@@ -1454,9 +1454,9 @@ func TestTypeConstructorsPopulateLayoutAndGCMetadata(t *testing.T) {
 		cFnSize  int64
 		i64Align int64
 	}{
-		{"ilp32", 4, 4, 8, 8, 4, 4},
-		{"wasm32_w32_j32", 8, 4, 16, 16, 4, 8},
-		{"lp64_j64", 8, 8, 16, 16, 8, 8},
+		{"ilp32", 4, 4, 8, 4, 4, 4},
+		{"wasm32_w32_j32", 8, 4, 16, 8, 4, 8},
+		{"lp64_j64", 8, 8, 16, 8, 8, 8},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

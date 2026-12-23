@@ -75,3 +75,50 @@ func TestHTTPJSONCheckFixture(t *testing.T) {
 		t.Fatalf("Rev=2 output mismatch:\ngot:\n%s\nwant:\n%s", out2, want2)
 	}
 }
+
+// TestLDFlagsXStockGoBaseline verifies stock Go's observable A -> B -> A
+// `-ldflags -X` behavior on a 2-package module (`main` -> `dep.Version`) using
+// a shared build cache (`GOCACHE`) and `GOWORK=off`, serving as the executable
+// Go-parity ground truth for Phase 0 NewGen's L2-share / L3-override contract.
+func TestLDFlagsXStockGoBaseline(t *testing.T) {
+	if runtime.GOARCH == "wasm" {
+		t.Skip("subprocess go build unavailable under wasm")
+	}
+
+	dir := t.TempDir()
+	cacheDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "go.mod"), []byte("module example.com/xcheck\n\ngo 1.24\n"), 0o644); err != nil {
+		t.Fatalf("write go.mod: %v", err)
+	}
+	if err := os.MkdirAll(filepath.Join(dir, "dep"), 0o755); err != nil {
+		t.Fatalf("mkdir dep: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "dep", "version.go"), []byte("package dep\n\nvar Version = \"default\"\n"), 0o644); err != nil {
+		t.Fatalf("write dep/version.go: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "main.go"), []byte("package main\n\nimport (\n\t\"fmt\"\n\n\t\"example.com/xcheck/dep\"\n)\n\nfunc main() { fmt.Println(dep.Version) }\n"), 0o644); err != nil {
+		t.Fatalf("write main.go: %v", err)
+	}
+
+	buildAndRun := func(val string) string {
+		t.Helper()
+		binPath := filepath.Join(t.TempDir(), "xcheck")
+		buildCmd := exec.Command("go", "build", "-ldflags", "-X example.com/xcheck/dep.Version="+val, "-o", binPath, ".")
+		buildCmd.Dir = dir
+		buildCmd.Env = append(os.Environ(), "GOWORK=off", "GOCACHE="+cacheDir)
+		if out, err := buildCmd.CombinedOutput(); err != nil {
+			t.Fatalf("go build -X=%s failed: %v\n%s", val, err, out)
+		}
+		runOut, err := exec.Command(binPath).CombinedOutput()
+		if err != nil {
+			t.Fatalf("run binary (%s) failed: %v\n%s", val, err, runOut)
+		}
+		return strings.TrimSpace(string(runOut))
+	}
+
+	for _, want := range []string{"A", "B", "A"} {
+		if got := buildAndRun(want); got != want {
+			t.Fatalf("-ldflags -X sequence got %q, want %q", got, want)
+		}
+	}
+}

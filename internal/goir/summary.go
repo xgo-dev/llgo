@@ -89,6 +89,16 @@ func (s *RawSummary) Digest() [32]byte {
 		f.DirectCalls = order(f.DirectCalls)
 		f.IfaceCallSlots = order(f.IfaceCallSlots)
 		f.DataRefs = order(f.DataRefs)
+		// Normalize trailing zero return-slot masks and empty slices to nil.
+		end := len(f.Escape.RetSlotParamMasks)
+		for end > 0 && f.Escape.RetSlotParamMasks[end-1] == 0 {
+			end--
+		}
+		if end == 0 {
+			f.Escape.RetSlotParamMasks = nil
+		} else {
+			f.Escape.RetSlotParamMasks = f.Escape.RetSlotParamMasks[:end]
+		}
 		if !f.InlineCandidate {
 			f.InlineBodyHash = [32]byte{}
 		}
@@ -123,35 +133,6 @@ func (s *RawSummary) Digest() [32]byte {
 		panic(err)
 	}
 	return sha256.Sum256(encoded)
-}
-
-func opUsesAuxSym(op Op) bool {
-	switch op {
-	case OpConstString, OpGlobalAddr, OpFuncAddr,
-		OpCall, OpForeignCall, OpPyCall, OpIfaceCall,
-		OpMakeClosure, OpDeferPush, OpGoSpawn,
-		OpIntrinsic, OpLLVMIntrinsic:
-		return true
-	}
-	return false
-}
-
-func opUsesAuxInt(op Op) bool {
-	switch op {
-	case OpParam, OpConstInt, OpConstFloat, OpFieldAddr, OpSelectN,
-		OpAtomic, OpSIMD, OpIntrinsic, OpCoroAllocFrame, OpCoroSuspend:
-		return true
-	}
-	return false
-}
-
-func opUsesAuxType(op Op) bool {
-	switch op {
-	case OpAlloc, OpHeapAlloc, OpConvert, OpMakeIface, OpTypeAssert,
-		OpMapMake, OpChanMake, OpSliceMake:
-		return true
-	}
-	return false
 }
 
 // FuncBodyHash returns a deterministic semantic SHA-256 digest of f's canonical
@@ -367,16 +348,16 @@ func FuncBodyHash(f Func) [32]byte {
 			writeType(v.typeID)
 			writeU32(uint32(v.mem))
 			writeU32(uint32(v.flags))
-			if opUsesAuxInt(v.op) {
+			if v.op.usesAuxInt() {
 				writeU64(uint64(v.auxInt))
 			}
-			if opUsesAuxSym(v.op) && pkg != nil && pkg.validSymID(v.auxSym) {
+			if v.op.usesAuxSym() && pkg != nil && pkg.validSymID(v.auxSym) {
 				writeBool(true)
 				writeStr(pkg.Symbol(v.auxSym))
 			} else {
 				writeBool(false)
 			}
-			if opUsesAuxType(v.op) && pkg != nil && pkg.validTypeID(v.auxType) {
+			if v.op.usesAuxType() && pkg != nil && pkg.validTypeID(v.auxType) {
 				writeBool(true)
 				writeType(v.auxType)
 			} else {
