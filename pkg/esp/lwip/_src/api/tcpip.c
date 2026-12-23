@@ -152,6 +152,36 @@ tcpip_thread(void *arg)
 /* Handle a single tcpip_msg
  * This is in its own function for access by tests only.
  */
+#if MEMP_MEM_MALLOC
+extern int lp_ptr_in_pool(const void *p);
+
+/* Chain shape a freshly-posted RX pbuf must satisfy: every node lives in
+ * the pool that allocated it, lengths are consistent, ref is a live
+ * count, and the chain terminates within four links. Catches a pbuf that
+ * was freed or clobbered while queued before the stack walks it - the
+ * walk (and even the free) would dereference garbage and die with a load
+ * fault that freezes the whole board. */
+static int
+llgo_inpkt_sane(const struct pbuf *p)
+{
+  const struct pbuf *q;
+  int depth;
+  if (p == NULL || !lp_ptr_in_pool(p)) {
+    return 0;
+  }
+  if (p->len > p->tot_len || p->tot_len > 4 * PBUF_POOL_BUFSIZE ||
+      p->ref == 0 || p->ref > 250 || p->payload == NULL) {
+    return 0;
+  }
+  for (q = p, depth = 0; q != NULL && depth < 4; q = q->next, depth++) {
+    if (!lp_ptr_in_pool(q) || q->len > q->tot_len || q->payload == NULL) {
+      return 0;
+    }
+  }
+  return q == NULL;
+}
+#endif /* MEMP_MEM_MALLOC */
+
 static void
 tcpip_thread_handle_msg(struct tcpip_msg *msg)
 {
@@ -176,6 +206,21 @@ tcpip_thread_handle_msg(struct tcpip_msg *msg)
 #if !LWIP_TCPIP_CORE_LOCKING_INPUT
     case TCPIP_MSG_INPKT:
       LWIP_DEBUGF(TCPIP_DEBUG, ("tcpip_thread: PACKET %p\n", (void *)msg));
+#if MEMP_MEM_MALLOC
+      if (!llgo_inpkt_sane(msg->msg.inp.p)) {
+        /* Report and leak the corrupt block: freeing it walks the same
+         * garbage chain. One lost packet and a log line beats a dead
+         * system - and the record pins which queue slot went stale. */
+        printf("lwip: INPKT pbuf %p corrupt - dropped (tot_len=%u len=%u ref=%u next=%p)\n",
+               (void *)msg->msg.inp.p,
+               msg->msg.inp.p ? (unsigned)msg->msg.inp.p->tot_len : 0u,
+               msg->msg.inp.p ? (unsigned)msg->msg.inp.p->len : 0u,
+               msg->msg.inp.p ? (unsigned)msg->msg.inp.p->ref : 0u,
+               msg->msg.inp.p ? (void *)msg->msg.inp.p->next : NULL);
+        memp_free(MEMP_TCPIP_MSG_INPKT, msg);
+        break;
+      }
+#endif /* MEMP_MEM_MALLOC */
       if (msg->msg.inp.input_fn(msg->msg.inp.p, msg->msg.inp.netif) != ERR_OK) {
         pbuf_free(msg->msg.inp.p);
       }

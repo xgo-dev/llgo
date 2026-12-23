@@ -15,14 +15,12 @@
  *
  * The pool is carved at runtime from the PSRAM region right above the
  * .psram_bss section end (the f-flash layout reserves the top 256 KiB for
- * NOLOAD passengers; this pool takes what the section leaves). Nothing
- * here is static: the pool array does not exist at link time, so a build
- * whose target has no PSRAM (esp32c3flash) simply links the weak anchors
- * as 0 and every lp_* call falls through to the plain libc allocator -
- * the same path it took before this file existed. */
+ * NOLOAD passengers; this pool takes what the section leaves). On targets
+ * without PSRAM (esp32c3flash) the weak anchors link as 0 and the same
+ * allocator serves a static .bss pool instead, keeping every lwip block
+ * outside the Go GC heap on both target classes. */
 #include <stdint.h>
 #include <stddef.h>
-#include <stdlib.h>
 #include <string.h>
 
 #include "lwip/sys.h"
@@ -39,9 +37,37 @@ extern uint8_t __psram_bss_end[] __attribute__((weak));
 #define LP_POOL_BYTES (64u * 1024u)
 #define LP_ALIGN      8u
 
+/* Fallback pool for targets without the PSRAM bring-up (esp32c3flash): a
+ * static .bss carve so the stack's allocations still land OUTSIDE the Go GC
+ * heap. Falling back to libc malloc would route through llgo's
+ * --wrap=malloc into GC-managed segments, where a pbuf referenced only from
+ * a mailbox the collector does not root can be swept mid-flight - observed
+ * as pbuf_realloc walking a clobbered chain 108 minutes into an overnight
+ * run. .bss is scanned as globals by the collector and never owned by it,
+ * so pbuf lifetime here is pure allocator lifetime.
+ *
+ * The RX burst the pool must absorb is bounded by the lwIP input path:
+ * TCPIP_MBOX_SIZE queued pbufs (8) plus the netconns' in-flight buffers,
+ * each PBUF_POOL link PBUF_POOL_BUFSIZE - 48 KiB covers that with room
+ * for the PCB/msg population. Overflow reports NULL and lwIP drops the
+ * packet, the same graceful path a pool exhaustion already takes. */
+#define LP_SRAM_POOL_BYTES (48u * 1024u)
+
+static uint8_t s_lwip_sram_pool[LP_SRAM_POOL_BYTES] __attribute__((aligned(16)));
+
 static uint8_t *lp_pool;
 static size_t   lp_pool_cap;
 static int      lp_psram_ok = -1; /* -1 = undecided, 0 = absent, 1 = live */
+
+static int lp_in_pool(const void *p) {
+    const uint8_t *b = (const uint8_t *)p;
+    return b >= lp_pool && b < lp_pool + lp_pool_cap;
+}
+
+static int lp_in_sram(const void *p) {
+    const uint8_t *b = (const uint8_t *)p;
+    return b >= s_lwip_sram_pool && b < s_lwip_sram_pool + sizeof(s_lwip_sram_pool);
+}
 
 /* Locking rides lwip's own critical section (sys_arch.c): portable across
  * the single-core zaamo-less esp32c3 world and the dual-hart S31 world
@@ -77,6 +103,62 @@ static void lp_unspin(void) {
 
 static uint8_t *lp_free_list;
 
+/* Post-mortem bookkeeping: the last pool operations before the list goes
+ * bad. The corruption path that motivated this file fires seconds after
+ * boot with the list already poisoned, so the tail names the culprit
+ * sequence without a live debugger. */
+struct lp_op {
+    void       *ptr;
+    uint32_t    size;
+    uint32_t    isFree;
+};
+#define LP_OPLOG 16
+static struct lp_op s_lp_ops[LP_OPLOG];
+static uint32_t     s_lp_ops_n;
+
+static void lp_op_log(int isFree, void *ptr, size_t size) {
+    struct lp_op *e = &s_lp_ops[s_lp_ops_n % LP_OPLOG];
+    e->isFree = (uint32_t)isFree;
+    e->ptr = ptr;
+    e->size = (uint32_t)size;
+    s_lp_ops_n++;
+}
+
+/* Full free-list audit: every node must live in the pool, carry a free
+ * header of sane size, and terminate. Cap the walk so a cycle costs a
+ * report, not a hang. */
+static int lp_list_sane(void) {
+    uint8_t *n = lp_free_list;
+    int depth;
+    for (depth = 0; n != NULL && depth < 512; depth++) {
+        if (!lp_in_pool(n) && !lp_in_sram(n)) {
+            printf("lp: list node %p outside pool\n", (void *)n);
+            return 0;
+        }
+        size_t sz = LP_BSIZE(n);
+        if (LP_IS_ALLOC(n) || sz < LP_MIN_BLK || sz > lp_pool_cap ||
+            (sz & (LP_ALIGN - 1u)) != 0) {
+            printf("lp: list node %p bad header 0x%08x\n", (void *)n, (unsigned)LP_BHDR(n));
+            return 0;
+        }
+        n = LP_FREE_NEXT(n);
+    }
+    if (n != NULL) {
+        printf("lp: list cycle past 512 nodes\n");
+        return 0;
+    }
+    return 1;
+}
+
+static void lp_op_dump(void) {
+    uint32_t i;
+    printf("lp: last %u ops:\n", (unsigned)(s_lp_ops_n > LP_OPLOG ? LP_OPLOG : s_lp_ops_n));
+    for (i = 0; i < s_lp_ops_n && i < LP_OPLOG; i++) {
+        struct lp_op *e = &s_lp_ops[(s_lp_ops_n - 1 - i) % LP_OPLOG];
+        printf("lp:  %s %p %lu\n", e->isFree ? "free" : "alloc", e->ptr, (unsigned long)e->size);
+    }
+}
+
 static int lp_ensure(void) {
     int ok = lp_psram_ok;
     if (ok >= 0) {
@@ -109,6 +191,16 @@ static int lp_ensure(void) {
             LP_FREE_NEXT(lp_pool) = NULL;
             lp_free_list = lp_pool;
             ok = 1;
+        } else {
+            /* No PSRAM (esp32c3flash): serve out of the static SRAM pool
+             * with the same allocator. Blocks stay outside the GC heap. */
+            lp_pool = s_lwip_sram_pool;
+            lp_pool_cap = sizeof(s_lwip_sram_pool);
+            LP_BHDR(lp_pool) = lp_pool_cap;
+            LP_BFTR_SET(lp_pool, lp_pool_cap);
+            LP_FREE_NEXT(lp_pool) = NULL;
+            lp_free_list = lp_pool;
+            ok = 1;
         }
         lp_psram_ok = ok;
     }
@@ -128,10 +220,17 @@ static void *lp_alloc(size_t req) {
         need = LP_MIN_BLK;
     }
     if (!lp_ensure()) {
-        return malloc(req);
+        return NULL;
     }
     pp = &lp_free_list;
     lp_spin();
+    if (!lp_list_sane()) {
+        lp_op_dump();
+        printf("lp: alloc refused, size=%lu\n", (unsigned long)need);
+        lp_unspin();
+        return NULL;
+    }
+    lp_op_log(0, NULL, need);
     while ((blk = *pp) != NULL) {
         size_t bsz = LP_BSIZE(blk);
         if (bsz >= need) {
@@ -147,6 +246,7 @@ static void *lp_alloc(size_t req) {
                 LP_BHDR(blk) = bsz | LP_ALLOC_BIT;
                 LP_BFTR_SET(blk, bsz);
             }
+            s_lp_ops[(s_lp_ops_n - 1) % LP_OPLOG].ptr = LP_PAYLOAD(blk);
             lp_unspin();
             return LP_PAYLOAD(blk);
         }
@@ -158,6 +258,12 @@ static void *lp_alloc(size_t req) {
 
 void *lp_malloc(size_t size) {
     return lp_alloc(size);
+}
+
+/* Ownership probe for the input-path integrity check (tcpip.c): reports
+ * whether p lives in whichever pool this build serves from. */
+int lp_ptr_in_pool(const void *p) {
+    return lp_in_pool(p) || lp_in_sram(p);
 }
 
 void *lp_calloc(size_t n, size_t size) {
@@ -176,20 +282,52 @@ void lp_free(void *p) {
         return;
     }
     if (lp_pool == NULL) {
-        free(p);
         return;
     }
     blk = LP_BLK_OF(p);
-    if (blk < lp_pool || blk >= lp_pool + lp_pool_cap) {
-        /* allocated before the pool came up (or on the fallback path) */
-        free(p);
-        return;
-    }
     lp_spin();
-    if (!LP_IS_ALLOC(blk)) {
+    if (!lp_in_pool(p) && !lp_in_sram(p)) {
+        /* Allocated before the pool came up (or by another allocator):
+         * never hand a foreign pointer to the pool walker or to the
+         * wrapped free (with malloc diverted to the GC heap that would
+         * release an unowned pointer into tinygogc). */
         lp_unspin();
         return;
     }
+    if (!LP_IS_ALLOC(blk)) {
+        printf("lp: double free of %p\n", p);
+        lp_op_dump();
+        lp_unspin();
+        return;
+    }
+    /* Boundary-tag invariant: the block's footer must mirror the size in
+     * its header (footers never carry the alloc bit). A pointer that is
+     * not a real block start - typically a stale structure pointer lwIP
+     * frees after its block was reabsorbed into a neighbour - fails this
+     * check; honoring it would carve phantom blocks overlapping live
+     * allocations and poison the free list downstream (the overnight
+     * pbuf_realloc crash was exactly this class). Refuse and report. */
+    {
+        size_t hdr = LP_BHDR(blk);
+        size_t sz = hdr & ~LP_ALLOC_BIT;
+        size_t ftr = (sz >= LP_FTR && sz <= lp_pool_cap && blk + sz <= lp_pool + lp_pool_cap)
+                     ? *(size_t *)((uint8_t *)blk + sz - LP_FTR) : 0xdeadbeef;
+        if (sz < LP_MIN_BLK || sz > lp_pool_cap ||
+            blk + sz > lp_pool + lp_pool_cap || ftr != sz) {
+            printf("lp: free %p bogus block hdr=0x%08x ftr=0x%08x bsize=%lu\n",
+                   p, (unsigned)hdr, (unsigned)ftr, (unsigned long)sz);
+            lp_op_dump();
+            lp_unspin();
+            return;
+        }
+    }
+    if (!lp_list_sane()) {
+        lp_op_dump();
+        printf("lp: free %p refused (list already corrupt)\n", p);
+        lp_unspin();
+        return;
+    }
+    lp_op_log(1, p, LP_BSIZE(blk));
     bsz = LP_BSIZE(blk);
     LP_BHDR(blk) = bsz;
     LP_BFTR_SET(blk, bsz);

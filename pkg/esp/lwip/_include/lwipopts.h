@@ -35,15 +35,16 @@
 #define LWIP_IGMP                       0
 #define LWIP_DNS_SECURE                 (LWIP_DNS_SECURE_RAND_XID | LWIP_DNS_SECURE_NO_MULTIPLE_OUTSTANDING)
 
-/* ---- memory pools (shared with Go GC heap via wrapped malloc) ---- */
+/* ---- memory pools (dedicated pools, never the Go GC heap) ---- */
 #define MEM_LIBC_MALLOC                 1
 
-/* Route the stack's C-library allocations through the PSRAM pool
- * (_wrap/psram_heap.c) via mem.c's #ifndef seams. On targets without
- * PSRAM the lp_* entry points fall through to the plain allocator, so
- * this is behavior-neutral on esp32c3flash. lwip never reallocs under
- * MEM_LIBC_MALLOC (mem_realloc is gone in 2.x), so there is no
- * mem_clib_realloc seam to cover. */
+/* Route the stack's C-library allocations through the pool in
+ * _wrap/psram_heap.c via mem.c's #ifndef seams: the PSRAM carve where the
+ * bring-up exists (esp32s31), a static .bss pool elsewhere (esp32c3flash).
+ * Either way every block lands outside the GC heap, so pbuf lifetime is
+ * pure allocator lifetime. lwip never reallocs under MEM_LIBC_MALLOC
+ * (mem_realloc is gone in 2.x), so there is no mem_clib_realloc seam to
+ * cover. */
 void *lp_malloc(size_t size);
 void *lp_calloc(size_t n, size_t size);
 void lp_free(void *ptr);
@@ -59,7 +60,9 @@ void lp_free(void *ptr);
 #define MEMP_NUM_TCP_SEG                32
 #define MEMP_NUM_NETCONN                12
 #define MEMP_NUM_TCPIP_MSG_API          32
-#define MEMP_NUM_TCPIP_MSG_INPKT        32
+/* Input-path backlog bound: each queued INPKT msg holds a full pbuf
+ * (PBUF_POOL_BUFSIZE), so the pool is sized against THIS depth, not 32. */
+#define MEMP_NUM_TCPIP_MSG_INPKT        8
 #define MEMP_NUM_SYS_TIMEOUT            16
 
 /* ---- TCP sizing ---- */
@@ -72,7 +75,10 @@ void lp_free(void *ptr);
 #define LWIP_TCP_KEEPALIVE              0
 
 /* ---- threading ---- */
-#define TCPIP_MBOX_SIZE                 32
+/* Depth 8: each slot can pin a PBUF_POOL_BUFSIZE pbuf while queued; the
+ * app is a low-rate telemetry server, and the overflow path (packet drop,
+ * s_rx_drop_mbox) is graceful. */
+#define TCPIP_MBOX_SIZE                 8
 #define TCPIP_THREAD_STACKSIZE          4096
 #define TCPIP_THREAD_PRIO               1
 #define LWIP_TCPIP_CORE_LOCKING         0
