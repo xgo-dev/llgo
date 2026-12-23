@@ -587,7 +587,7 @@ func (ws *workspace) resolveFromLocalReplaces(importPath string) *resolvedPkg {
 			if sub != "" {
 				dir = filepath.Join(rep.localDir, filepath.FromSlash(sub))
 			}
-			if isDir(dir) && !crossesSubmodule(rep.localDir, dir) {
+			if ws.hasDir(dir) && !crossesSubmodule(rep.localDir, dir) {
 				bestLen = len(oldPath)
 				best = &resolvedPkg{
 					pkgPath:   importPath,
@@ -628,7 +628,7 @@ func (ws *workspace) resolveFromRequires(importPath string) *resolvedPkg {
 		if sub != "" {
 			dir = filepath.Join(modRoot, filepath.FromSlash(sub))
 		}
-		if isDir(dir) && !crossesSubmodule(modRoot, dir) {
+		if ws.hasDir(dir) && !crossesSubmodule(modRoot, dir) {
 			bestLen = len(modPath)
 			best = &resolvedPkg{
 				pkgPath:   importPath,

@@ -74,7 +74,8 @@ func (n *GraphNode) IsStd() bool                   { return n.isStd }
 func (n *GraphNode) HasNativeSources() bool        { return len(n.NativeFiles) > 0 }
 func (n *GraphNode) HasPlan9Asm() bool             { return len(n.AsmFiles) > 0 }
 
-// Graph is the complete dependency DAG produced in 5-20 ms with zero `go` subprocesses.
+// Graph is the complete dependency DAG produced in-process (typically 5-20 ms
+// with zero `go` subprocesses when Config.GoToolchain or GOROOT is supplied).
 type Graph struct {
 	Roots []*GraphNode
 	Nodes map[string]*GraphNode

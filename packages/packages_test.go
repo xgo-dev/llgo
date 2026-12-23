@@ -769,7 +769,7 @@ func BenchmarkLoadGraphNetHTTP(b *testing.B) {
 	dir := b.TempDir()
 	cfg := &packages.Config{Dir: dir, Target: spec, GoToolchain: goTC}
 	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
+	for b.Loop() {
 		g, err := cfg.LoadGraph("net/http")
 		if err != nil {
 			b.Fatal(err)

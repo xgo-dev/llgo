@@ -19,7 +19,8 @@ import (
 
 // LoadGraph resolves the workspace/module/file DAG WITHOUT retaining ASTs or types.Info.
 // internal/dag consumes LoadGraph to stream Stage 1 -> Stage 2 and free ASTs per package.
-// It executes strictly in-process in pure Go with zero `go` subprocesses and zero LLVM probing.
+// When Config.GoToolchain is supplied (or GOROOT is explicitly configured), it executes
+// strictly in-process in pure Go with zero `go` subprocesses and zero LLVM probing.
 func (c *Config) LoadGraph(patterns ...string) (*Graph, error) {
 	if c == nil {
 		c = &Config{}
@@ -509,7 +510,7 @@ func (l *graphLoader) drainDeps() error {
 			close(jobs)
 			var wg sync.WaitGroup
 			wg.Add(nWorkers)
-			for w := 0; w < nWorkers; w++ {
+			for range nWorkers {
 				go func() {
 					defer wg.Done()
 					for idx := range jobs {
@@ -585,15 +586,16 @@ func (l *graphLoader) loadExplicitGoFiles(files []string) (*GraphNode, error) {
 		return nil, err
 	}
 	n := &GraphNode{
-		ID:         "command-line-arguments",
-		PkgPath:    "command-line-arguments",
-		Name:       pkgName,
-		Dir:        dir,
-		GoVersion:  defaultGoVersion(l.ws.goMinor),
-		GoFiles:    goFiles,
-		Imports:    depIDs,
-		scope:      directive.ScopeUser,
-		hasImportC: hasImportC,
+		ID:            "command-line-arguments",
+		PkgPath:       "command-line-arguments",
+		Name:          pkgName,
+		Dir:           dir,
+		GoVersion:     defaultGoVersion(l.ws.goMinor),
+		GoFiles:       goFiles,
+		Imports:       depIDs,
+		SourceOverlay: l.bc.nodeSourceOverlay(dir, [][]string{goFiles}, nil),
+		scope:         directive.ScopeUser,
+		hasImportC:    hasImportC,
 	}
 	l.nodes[n.ID] = n
 	return n, nil
