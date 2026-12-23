@@ -219,6 +219,9 @@ func modemGrant() int32
 // ModemGrant calls pm_mac_try_enable_modem_state directly.
 func ModemGrant() int32 { return modemGrant() }
 
+// TimerStats prints the OSAL timer service counters (fires, lateness).
+func TimerStats() { bluedroid.TimerStats() }
+
 //go:linkname timerFunc C.llgo_wifi_timer_func
 func timerFunc() int32
 
