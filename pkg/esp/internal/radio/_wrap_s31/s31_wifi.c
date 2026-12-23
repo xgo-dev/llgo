@@ -941,6 +941,8 @@ int32_t llgo_wifi_nanpatch(void) {
     volatile uint32_t *cb = (volatile uint32_t *)(uintptr_t)g_wdev_is_nan_pkt_in_valid_slot_cb;
     uint32_t old = *cb;
     *cb = (uint32_t)(uintptr_t)llgo_nan_slot_cb;
+    /* read-back verify: a wrong-cell write would show here */
+    if (*cb != (uint32_t)(uintptr_t)llgo_nan_slot_cb) return -1;
     return (int32_t)old;
 }
 
@@ -1200,6 +1202,17 @@ static const uint32_t llgo_wifi_hislot[][2] = {
     {370u, 0x1fffffffu},
 };
 
+/* Guarded pm_tx_data_process: the connect-time inner scan reaches
+ * pm_on_data_tx (a tbl[317] trampoline) with a null pm instance on
+ * this bring-up (a0=0 crashes the real fn's struct reads, killing the
+ * wifi task and wedging the whole connect). Skip the call for null
+ * pointers - before association there is no pm data traffic anyway. */
+static uint8_t llgo_pm_tx_data_guard(uint32_t inst) {
+    if (inst < 0x2f000000u || inst >= 0x2f080000u) return 0;
+    extern uint8_t pm_tx_data_process(uint32_t inst);
+    return pm_tx_data_process(inst);
+}
+
 /* IDF-diff fixes: fill the whole high-slot ops region (tbl[134..370])
  * plus the MAC rx-accumulate config registers
  * (0x40a8/0x40ac = 0x240ffff / 0xdf000000 in the IDF working state).
@@ -1214,6 +1227,9 @@ int32_t llgo_wifi_idf_diff_fix(void) {
         volatile uint32_t *cell = (volatile uint32_t *)(uintptr_t)(tbl + slot * 4u);
         if (*cell != val) *cell = val;
     }
+    /* tbl[317] carries the guard instead of the raw symbol */
+    *(volatile uint32_t *)(uintptr_t)(tbl + 317u * 4u) =
+        (uint32_t)(uintptr_t)llgo_pm_tx_data_guard;
     *(volatile uint32_t *)(uintptr_t)0x201040a8u = 0x240ffffu;
     *(volatile uint32_t *)(uintptr_t)0x201040acu = 0xdf000000u;
     return 0;
