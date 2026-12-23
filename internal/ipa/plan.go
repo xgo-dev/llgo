@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"maps"
 	"slices"
+	"sync"
 
 	"github.com/xgo-dev/llgo/internal/goir"
 )
@@ -91,4 +92,179 @@ func (p *ProgramFacts) PkgFacts(path string) (PkgFacts, bool) {
 	facts.PrunedInitStmts = slices.Clone(facts.PrunedInitStmts)
 	facts.InitCalls = slices.Clone(facts.InitCalls)
 	return facts, ok
+}
+
+// EstimatedBytes returns a deterministic resident memory estimate in bytes for
+// p, used by PlanCache for byte-bounded FIFO admission. Safe for concurrent
+// calls on frozen ProgramFacts snapshots.
+func (p *ProgramFacts) EstimatedBytes() int64 {
+	if p == nil {
+		return 0
+	}
+	var n int64 = 256
+	for k, pk := range p.packages {
+		n += 64 + int64(len(k)) + int64(len(pk.PrunedInitStmts))*4
+		for _, sym := range pk.InitCalls {
+			n += 16 + int64(len(sym))
+		}
+	}
+	for k, ff := range p.funcs {
+		n += 96 + int64(len(k)) + int64(len(ff.escape.retSlotParamMasks))*8
+	}
+	for k, sf := range p.ifaceSlots {
+		n += 112 + int64(len(k)) + int64(len(sf.monoTarget)) +
+			int64(len(sf.biTargets[0])) + int64(len(sf.biTargets[1])) +
+			int64(len(sf.escape.retSlotParamMasks))*8
+	}
+	for k, tgt := range p.factoryMethods {
+		n += 80 + int64(len(k.CallSym)) + int64(len(k.SlotKey)) + int64(len(tgt))
+	}
+	for k, inl := range p.inlineSummaries {
+		n += 160 + int64(len(k)) + int64(len(inl.Sym)) + int64(len(inl.FactoryReturnType)) +
+			int64(len(inl.Escape.RetSlotParamMasks))*8
+		for _, s := range inl.DataRefs {
+			n += 16 + int64(len(s))
+		}
+		for _, s := range inl.DirectCalls {
+			n += 16 + int64(len(s))
+		}
+		for _, s := range inl.IfaceCallSlots {
+			n += 16 + int64(len(s))
+		}
+	}
+	for k := range p.pkgSliceHash {
+		n += 64 + int64(len(k))
+	}
+	return n
+}
+
+type planCacheNode struct {
+	key   [32]byte
+	facts *ProgramFacts
+	size  int64
+	prev  *planCacheNode
+	next  *planCacheNode
+}
+
+// PlanCache is a concurrency-safe, byte-bounded FIFO cache mapping PlanKey
+// digests to frozen *ProgramFacts snapshots. Entries whose estimated resident
+// size exceeds maxBytes bypass storage without evicting existing entries.
+type PlanCache struct {
+	mu       sync.Mutex
+	maxBytes int64
+	curBytes int64
+	entries  map[[32]byte]*planCacheNode
+	head     *planCacheNode // Oldest entry (evicted first)
+	tail     *planCacheNode // Newest entry
+}
+
+// NewPlanCache returns a FIFO plan cache bounded by maxBytes.
+// A non-positive maxBytes disables caching.
+func NewPlanCache(maxBytes int64) *PlanCache {
+	return &PlanCache{maxBytes: maxBytes}
+}
+
+func (c *PlanCache) unlink(n *planCacheNode) {
+	if n.prev != nil {
+		n.prev.next = n.next
+	} else {
+		c.head = n.next
+	}
+	if n.next != nil {
+		n.next.prev = n.prev
+	} else {
+		c.tail = n.prev
+	}
+	n.prev = nil
+	n.next = nil
+}
+
+func (c *PlanCache) pushBack(n *planCacheNode) {
+	n.prev = c.tail
+	n.next = nil
+	if c.tail != nil {
+		c.tail.next = n
+	} else {
+		c.head = n
+	}
+	c.tail = n
+}
+
+// Get returns the cached frozen ProgramFacts for key, if present.
+func (c *PlanCache) Get(key [32]byte) (*ProgramFacts, bool) {
+	if c == nil || c.maxBytes <= 0 {
+		return nil, false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	n, ok := c.entries[key]
+	if !ok {
+		return nil, false
+	}
+	return n.facts, true
+}
+
+// Put stores facts under key when its estimated size fits within the cache
+// budget, evicting oldest entries in FIFO order as needed. Re-putting an
+// existing key updates it in place and moves it to the back of the FIFO list
+// with zero stale queue growth. Returns true if stored, or false if caching is
+// disabled, facts is nil, or the entry exceeds maxBytes (bypassing storage).
+func (c *PlanCache) Put(key [32]byte, facts *ProgramFacts) bool {
+	if c == nil || c.maxBytes <= 0 || facts == nil {
+		return false
+	}
+	size := facts.EstimatedBytes()
+	if size <= 0 {
+		size = 1
+	}
+	if size > c.maxBytes {
+		return false
+	}
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.entries == nil {
+		c.entries = make(map[[32]byte]*planCacheNode)
+	}
+	var node *planCacheNode
+	if prev, ok := c.entries[key]; ok {
+		c.unlink(prev)
+		c.curBytes -= prev.size
+		delete(c.entries, key)
+		prev.facts = facts
+		prev.size = size
+		node = prev
+	} else {
+		node = &planCacheNode{key: key, facts: facts, size: size}
+	}
+	for c.curBytes+size > c.maxBytes && c.head != nil {
+		old := c.head
+		c.unlink(old)
+		delete(c.entries, old.key)
+		c.curBytes -= old.size
+	}
+	c.pushBack(node)
+	c.entries[key] = node
+	c.curBytes += size
+	return true
+}
+
+// Len reports the number of currently cached plans.
+func (c *PlanCache) Len() int {
+	if c == nil {
+		return 0
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return len(c.entries)
+}
+
+// Bytes reports the current estimated resident bytes stored in the cache.
+func (c *PlanCache) Bytes() int64 {
+	if c == nil {
+		return 0
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.curBytes
 }
