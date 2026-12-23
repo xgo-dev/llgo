@@ -467,6 +467,9 @@ int32_t llgo_wifi_lock_bssid(const uint8_t *bssid, int32_t channel) {
         memcpy(s_bssid_lock, bssid, 6);
         s_bssid_lock_en = 1;
         s_chan_lock = (uint8_t)channel;
+        /* a single-channel country does NOT shrink the connect-time
+         * sweep (the blob walks its own channel set), so no country
+         * manipulation here */
     } else {
         s_bssid_lock_en = 0;
     }
