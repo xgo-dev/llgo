@@ -60,6 +60,11 @@ func (fl *funcLowerer) finish() error {
 	// 3. Cytron Mem2Reg for non-address-taken scalar local slots + trivial Phi simplification.
 	fl.runMem2Reg(dt)
 
+	// 3.5. Devirtualize local OpCallIndirect(OpFuncAddr(sym), ...) -> OpCall(sym, ...)
+	// so local zero-capture function literals (e.g. `utod := func(...)`) become
+	// direct calls before dead-value pruning and Stage 2 summary extraction.
+	fl.devirtualizeLocalFuncAddrCalls()
+
 	// 4. Prune dead pure instructions left behind by Mem2Reg.
 	fl.pruneDeadPureValues()
 
@@ -68,6 +73,23 @@ func (fl *funcLowerer) finish() error {
 
 	// 6. Emit compacted, dense, verified SSA into Package via FuncBuilder.
 	return fl.emitToPackage()
+}
+
+func (fl *funcLowerer) devirtualizeLocalFuncAddrCalls() {
+	for _, blk := range fl.blocks {
+		for _, vid := range blk.values {
+			v := fl.vals[vid]
+			if v.dead || v.op != OpCallIndirect || len(v.args) == 0 {
+				continue
+			}
+			callee := fl.vals[v.args[0]]
+			if callee != nil && !callee.dead && callee.op == OpFuncAddr {
+				v.op = OpCall
+				v.auxSym = callee.auxSym
+				v.args = v.args[1:]
+			}
+		}
+	}
 }
 
 func (fl *funcLowerer) pruneUnreachableAndBuildPreds() {

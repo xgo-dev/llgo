@@ -206,12 +206,39 @@ func analyzeFunc(pkg *goir.Package, fn goir.Func, facts *ipa.ProgramFacts, opts 
 		s.resultsUsed = anyResultUsedAfterSite(fn, lv, s)
 	}
 
+	// Identify compiler-synthesized b0 *fn$deferState before alloc promotion:
+	// it stays stack-allocated on the fast path and is copied to heap lazily
+	// inside emitInitialColdSuspend only if a suspend site actually suspends.
+	var deferUnwindSym string
+	var deferStateVal ssa.ValueID
+	wantUnwindSym := fn.Sym() + DeferUnwindSymSuffix
+	for _, dp := range deferPushes {
+		if dp.block != 0 {
+			continue
+		}
+		dpv := fn.Value(dp.val)
+		if dpv.SymName() == wantUnwindSym && dpv.NumArgs() == 1 {
+			deferUnwindSym = wantUnwindSym
+			deferStateVal = dpv.ArgID(0)
+			break
+		}
+	}
+
 	// 4. Analyze address-taken / self-referential / loop-crossing OpAllocs and
 	//    mark unsafe cross-suspend allocas for promotion before splitting.
 	promotedAllocs, promotedList := findPromotedAllocs(
 		pkg, fn, rpo, loops, sites, sitesByBlock, rawLive,
 		scan.hasNonDStackAlloc, facts,
 	)
+	if deferStateVal != ssa.NoValue {
+		if stSrc := fn.Value(deferStateVal); stSrc.Op() == goir.OpSelectN && stSrc.NumArgs() > 0 && stSrc.Arg(0).Op() == goir.OpAlloc {
+			allocID := stSrc.ArgID(0)
+			if promotedAllocs[allocID] {
+				delete(promotedAllocs, allocID)
+				promotedList = slices.DeleteFunc(promotedList, func(id ssa.ValueID) bool { return id == allocID })
+			}
+		}
+	}
 
 	// 5. Apply conditional pure-value rematerialization (OpFieldAddr, slice/string/iface
 	//    projections whose base value is already live across the same site) to trim
@@ -303,21 +330,6 @@ func analyzeFunc(pkg *goir.Package, fn goir.Func, facts *ipa.ProgramFacts, opts 
 				}
 			}
 			fl.Sites[si].DeadPtrSlot = dead
-		}
-	}
-
-	var deferUnwindSym string
-	var deferStateVal ssa.ValueID
-	wantUnwindSym := fn.Sym() + DeferUnwindSymSuffix
-	for _, dp := range deferPushes {
-		if dp.block != 0 {
-			continue
-		}
-		dpv := fn.Value(dp.val)
-		if dpv.SymName() == wantUnwindSym && dpv.NumArgs() == 1 {
-			deferUnwindSym = wantUnwindSym
-			deferStateVal = dpv.ArgID(0)
-			break
 		}
 	}
 

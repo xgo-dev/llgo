@@ -13,6 +13,8 @@ const (
 	uaSearchPhase  int32 = 1
 	uaCleanupPhase int32 = 2
 	uaHandlerFrame int32 = 4
+	uaForceUnwind  int32 = 8
+	uaEndOfStack   int32 = 16
 
 	urcNoReason       int32 = 0
 	urcHandlerFound   int32 = 6
@@ -99,8 +101,8 @@ func ehScanRoots() {
 }
 
 //llgo:nonblocking
-//go:linkname unwindRaiseException C._Unwind_RaiseException
-func unwindRaiseException(ex unsafe.Pointer) int32
+//go:linkname unwindForcedUnwind C._Unwind_ForcedUnwind
+func unwindForcedUnwind(ex, stopFn, stopParam unsafe.Pointer) int32
 
 //llgo:nonblocking
 //go:linkname unwindGetLSDA C._Unwind_GetLanguageSpecificData
@@ -344,6 +346,17 @@ func ehEndCatch(slot unsafe.Pointer) bool {
 	return false
 }
 
+//go:nosplit
+func ehStopFn(version int32, actions int32, exClass uint64, ex, ctx, param unsafe.Pointer) int32 {
+	_, _, _, _ = version, exClass, ctx, param
+	if actions&uaEndOfStack != 0 {
+		e := (*llgoUnwindException)(ex)
+		ehUnlinkInFlight(e)
+		ehPrintUncaughtAndExit(e)
+	}
+	return urcNoReason
+}
+
 func gopanic(e any) {
 	ex := (*llgoUnwindException)(rtAllocZeroed(unsafe.Sizeof(llgoUnwindException{})))
 	ex.exceptionClass = llgoExceptionClass
@@ -351,20 +364,14 @@ func gopanic(e any) {
 	ex.prevInFlight = gInFlightPanic
 	gInFlightPanic = ex
 
-	// Pass 0: count total Go landingpads on the current call stack so Pass 1
-	// stops at the outermost Go landingpad, letting every inner landingpad act
-	// as a pure Itanium cleanup frame that resumes cleanly via _Unwind_Resume.
-	_ = unwindRaiseException(unsafe.Pointer(ex))
-	if ex.curDepth == 0 {
-		ehUnlinkInFlight(ex)
-		ehPrintUncaughtAndExit(ex)
-	}
-	ex.targetDepth = ex.curDepth
-	ex.curDepth = 0
-	ex.phase1Pass = 1
-	ex.private1 = 0
-	ex.private2 = 0
-	_ = unwindRaiseException(unsafe.Pointer(ex))
+	// Single-pass forced unwind: avoids Phase 1 full-stack search (and Pass 0
+	// double-walk) so recovered panics inspect only the frames between gopanic
+	// and the nearest defer landingpad, while unrecovered defers resume cleanly
+	// via _Unwind_Resume and uncaught panics terminate in ehStopFn at end-of-stack.
+	stopGo := ehStopFn
+	stopFV := *(*unsafe.Pointer)(unsafe.Pointer(&stopGo))
+	stopCode := *(*unsafe.Pointer)(stopFV)
+	_ = unwindForcedUnwind(unsafe.Pointer(ex), stopCode, nil)
 	ehUnlinkInFlight(ex)
 	ehPrintUncaughtAndExit(ex)
 }

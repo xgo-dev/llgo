@@ -197,7 +197,7 @@ func (e *emitter) emitSyntheticSliceType(elem goir.Type) string {
 		"", gcSym, desc, "",
 	)
 	b.putPtr(cs, e.typeSym(elem))
-	b.finish(sym, lir.VisDefault)
+	b.finish(sym, e.symVis())
 	return sym
 }
 
@@ -284,6 +284,6 @@ func (e *emitter) ensureMethodMtypDescriptor(sigID goir.TypeID) string {
 		b.putPtr(pos, e.typeSym(rt))
 		pos += ws
 	}
-	b.finish(sym, lir.VisDefault)
+	b.finish(sym, e.symVis())
 	return sym
 }

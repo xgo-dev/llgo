@@ -16,6 +16,7 @@ func (fl *funcLowerer) scanAndAllocEntrySlots(b0 ssa.BlockID, rpo []ssa.BlockID)
 		}
 		id := fl.lirFn.AddValue(b0, lir.OpStackAlloc, fl.tl.ptrT, size, name)
 		fl.stackAllocSet[id] = true
+		fl.noWBSet[id] = true
 		return id
 	}
 
@@ -105,6 +106,41 @@ func (fl *funcLowerer) scanAndAllocEntrySlots(b0 ssa.BlockID, rpo []ssa.BlockID)
 						slot := allocSlot(max(dt.Size(), 1), fmt.Sprintf("box_%d", v.ID()))
 						fl.preBoxSlot[v.ID()] = slot
 						fl.registerStackRange(slot, 0, dt)
+					}
+				}
+			case goir.OpSliceMake:
+				if v.HasFlag(goir.FlagDStack) && v.NumArgs() != 3 {
+					elemT := fl.pl.pkg.Type(v.AuxType())
+					if elemT.Kind() == goir.TypeSlice {
+						elemT = elemT.Elem()
+					}
+					if elemT.Valid() && !elemT.HasPointers() && elemT.Size() > 0 {
+						capArg := v.Arg(0)
+						if v.NumArgs() >= 2 {
+							capArg = v.Arg(1)
+						}
+						if capArg.Op() == goir.OpConstInt && capArg.AuxInt() > 0 && capArg.AuxInt() <= 4096/elemT.Size() {
+							fl.preAllocSlot[v.ID()] = allocSlot(capArg.AuxInt()*elemT.Size(), fmt.Sprintf("slice_%d", v.ID()))
+						}
+					}
+				}
+			case goir.OpMakeClosure:
+				if v.HasFlag(goir.FlagDStack) {
+					off := fl.tl.wordSize
+					fieldOffs := make([]int64, v.NumArgs())
+					for i := range v.NumArgs() {
+						ft := v.Arg(i).Type()
+						off = alignUp(off, max(ft.Align(), 1))
+						fieldOffs[i] = off
+						off += ft.Size()
+					}
+					totalSz := alignUp(off, fl.tl.wordSize)
+					if totalSz > 0 && totalSz <= 4096 {
+						slot := allocSlot(totalSz, fmt.Sprintf("clo_%d", v.ID()))
+						fl.preAllocSlot[v.ID()] = slot
+						for i := range v.NumArgs() {
+							fl.registerStackRange(slot, fieldOffs[i], v.Arg(i).Type())
+						}
 					}
 				}
 			case goir.OpSliceAppend:

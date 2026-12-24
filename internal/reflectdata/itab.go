@@ -302,7 +302,7 @@ func (e *emitter) ensureValueRecvThunk(methodSym string, recvT, sig goir.Type, s
 			Sym:     methodSym,
 			Sig:     calleeSig,
 			Linkage: lir.LinkExternal,
-			Vis:     lir.VisDefault,
+			Vis:     e.symVis(),
 		})
 	}
 

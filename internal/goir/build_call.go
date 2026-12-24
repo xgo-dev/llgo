@@ -406,7 +406,6 @@ func (fl *funcLowerer) lowerBuiltinCall(name string, call *ast.CallExpr) []int {
 		elemGoT := fl.exprConcreteType(call.Args[0])
 		elemTID := fl.b.types.lower(elemGoT)
 		ptr := fl.emitHeapAlloc(elemTID, call.Pos())
-		fl.emitMemTuple(OpMemZero, 0, 0, 0, 0, nil, call.Pos(), ptr)
 		return []int{ptr}
 
 	case "make":

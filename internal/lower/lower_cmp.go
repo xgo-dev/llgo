@@ -1,0 +1,307 @@
+package lower
+
+import (
+	"github.com/xgo-dev/llgo/internal/goir"
+	"github.com/xgo-dev/llgo/internal/lir"
+	"github.com/xgo-dev/llgo/internal/reflectdata"
+	"github.com/xgo-dev/llgo/internal/ssa"
+)
+
+func isConstNilOrZero(v goir.Value) bool {
+	return v.Valid() && (v.Op() == goir.OpConstNil || v.Op() == goir.OpConstZero)
+}
+
+func (fl *funcLowerer) lowerCompare(v goir.Value) error {
+	x := fl.getVal(v.ArgID(0))
+	y := fl.getVal(v.ArgID(1))
+	argT := v.Arg(0).Type()
+	k := argT.Kind()
+
+	if (k == goir.TypeArray || k == goir.TypeStruct) && (v.Op() == goir.OpCmpEQ || v.Op() == goir.OpCmpNE) {
+		if argT.Size() == 0 {
+			val := int64(1)
+			if v.Op() == goir.OpCmpNE {
+				val = 0
+			}
+			fl.valMap[v.ID()] = fl.lirFn.AddValue(fl.curBlk, lir.OpConstInt, fl.tl.i1T, val, "")
+			return nil
+		}
+		var xPtr, yPtr ssa.ValueID
+		if isLargeAggregate(argT) {
+			xPtr, yPtr = x, y
+		} else {
+			slots := fl.preCmpSlot[v.ID()]
+			xPtr, yPtr = slots[0], slots[1]
+			align := max(argT.Align(), 1)
+			_ = fl.lirFn.AddValue(fl.curBlk, lir.OpStore, fl.tl.voidT, align, "", xPtr, x)
+			_ = fl.lirFn.AddValue(fl.curBlk, lir.OpStore, fl.tl.voidT, align, "", yPtr, y)
+		}
+		eqSym := reflectdata.EqSymbol(fl.pl.pkg.PkgPath(), argT)
+		eq := fl.lirFn.AddValue(fl.curBlk, lir.OpCall, fl.tl.i1T, int64(lir.CCGo), eqSym, xPtr, yPtr)
+		fl.lirFn.Value(eq).AddFlags(lir.FlagNoUnwind)
+		if v.Op() == goir.OpCmpNE {
+			one := fl.lirFn.AddValue(fl.curBlk, lir.OpConstInt, fl.tl.i1T, 1, "")
+			eq = fl.lirFn.AddValue(fl.curBlk, lir.OpXor, fl.tl.i1T, 0, "", eq, one)
+		}
+		fl.valMap[v.ID()] = eq
+		return nil
+	}
+	if k == goir.TypeSlice && (v.Op() == goir.OpCmpEQ || v.Op() == goir.OpCmpNE) {
+		xPtr := fl.lirFn.AddValue(fl.curBlk, lir.OpSelectN, fl.tl.ptrT, 0, "", x)
+		yPtr := fl.lirFn.AddValue(fl.curBlk, lir.OpSelectN, fl.tl.ptrT, 0, "", y)
+		pred := int64(lir.ICmpEQ)
+		if v.Op() == goir.OpCmpNE {
+			pred = lir.ICmpNE
+		}
+		fl.valMap[v.ID()] = fl.lirFn.AddValue(fl.curBlk, lir.OpICmp, fl.tl.i1T, pred, "", xPtr, yPtr)
+		return nil
+	}
+	if k == goir.TypeString {
+		return fl.lowerStringCompare(v, x, y)
+	}
+	if (k == goir.TypeComplex64 || k == goir.TypeComplex128) && (v.Op() == goir.OpCmpEQ || v.Op() == goir.OpCmpNE) {
+		elemT := fl.tl.f64T
+		if k == goir.TypeComplex64 {
+			elemT = fl.tl.f32T
+		}
+		xRe := fl.lirFn.AddValue(fl.curBlk, lir.OpSelectN, elemT, 0, "", x)
+		xIm := fl.lirFn.AddValue(fl.curBlk, lir.OpSelectN, elemT, 1, "", x)
+		yRe := fl.lirFn.AddValue(fl.curBlk, lir.OpSelectN, elemT, 0, "", y)
+		yIm := fl.lirFn.AddValue(fl.curBlk, lir.OpSelectN, elemT, 1, "", y)
+		if v.Op() == goir.OpCmpEQ {
+			reEq := fl.lirFn.AddValue(fl.curBlk, lir.OpFCmp, fl.tl.i1T, lir.FCmpOEQ, "", xRe, yRe)
+			imEq := fl.lirFn.AddValue(fl.curBlk, lir.OpFCmp, fl.tl.i1T, lir.FCmpOEQ, "", xIm, yIm)
+			fl.valMap[v.ID()] = fl.lirFn.AddValue(fl.curBlk, lir.OpAnd, fl.tl.i1T, 0, "", reEq, imEq)
+		} else {
+			reNe := fl.lirFn.AddValue(fl.curBlk, lir.OpFCmp, fl.tl.i1T, lir.FCmpUNE, "", xRe, yRe)
+			imNe := fl.lirFn.AddValue(fl.curBlk, lir.OpFCmp, fl.tl.i1T, lir.FCmpUNE, "", xIm, yIm)
+			fl.valMap[v.ID()] = fl.lirFn.AddValue(fl.curBlk, lir.OpOr, fl.tl.i1T, 0, "", reNe, imNe)
+		}
+		return nil
+	}
+	if k == goir.TypeInterface && (v.Op() == goir.OpCmpEQ || v.Op() == goir.OpCmpNE) {
+		return fl.lowerInterfaceCompare(v, argT, x, y)
+	}
+
+	if isFloatTypeKind(k) {
+		var pred int64
+		switch v.Op() {
+		case goir.OpCmpEQ:
+			pred = lir.FCmpOEQ
+		case goir.OpCmpNE:
+			pred = lir.FCmpUNE
+		case goir.OpCmpLT:
+			pred = lir.FCmpOLT
+		case goir.OpCmpLE:
+			pred = lir.FCmpOLE
+		case goir.OpCmpGT:
+			pred = lir.FCmpOGT
+		case goir.OpCmpGE:
+			pred = lir.FCmpOGE
+		}
+		fl.valMap[v.ID()] = fl.lirFn.AddValue(fl.curBlk, lir.OpFCmp, fl.tl.i1T, pred, "", x, y)
+		return nil
+	}
+
+	signed := isSignedIntKind(k)
+	var pred int64
+	switch v.Op() {
+	case goir.OpCmpEQ:
+		pred = lir.ICmpEQ
+	case goir.OpCmpNE:
+		pred = lir.ICmpNE
+	case goir.OpCmpLT:
+		if signed {
+			pred = lir.ICmpSLT
+		} else {
+			pred = lir.ICmpULT
+		}
+	case goir.OpCmpLE:
+		if signed {
+			pred = lir.ICmpSLE
+		} else {
+			pred = lir.ICmpULE
+		}
+	case goir.OpCmpGT:
+		if signed {
+			pred = lir.ICmpSGT
+		} else {
+			pred = lir.ICmpUGT
+		}
+	case goir.OpCmpGE:
+		if signed {
+			pred = lir.ICmpSGE
+		} else {
+			pred = lir.ICmpUGE
+		}
+	}
+	fl.valMap[v.ID()] = fl.lirFn.AddValue(fl.curBlk, lir.OpICmp, fl.tl.i1T, pred, "", x, y)
+	return nil
+}
+
+func (fl *funcLowerer) lowerStringCompare(v goir.Value, x, y ssa.ValueID) error {
+	xPtr := fl.lirFn.AddValue(fl.curBlk, lir.OpSelectN, fl.tl.ptrT, 0, "", x)
+	xLen := fl.lirFn.AddValue(fl.curBlk, lir.OpSelectN, fl.tl.wordT, 1, "", x)
+	yPtr := fl.lirFn.AddValue(fl.curBlk, lir.OpSelectN, fl.tl.ptrT, 0, "", y)
+	yLen := fl.lirFn.AddValue(fl.curBlk, lir.OpSelectN, fl.tl.wordT, 1, "", y)
+	if v.Op() == goir.OpCmpEQ || v.Op() == goir.OpCmpNE {
+		// Fast path: skip byte comparison when lengths differ, pointers match, or length is 0.
+		sameLen := fl.lirFn.AddValue(fl.curBlk, lir.OpICmp, fl.tl.i1T, lir.ICmpEQ, "", xLen, yLen)
+		samePtr := fl.lirFn.AddValue(fl.curBlk, lir.OpICmp, fl.tl.i1T, lir.ICmpEQ, "", xPtr, yPtr)
+		zeroW := fl.lirFn.AddValue(fl.curBlk, lir.OpConstInt, fl.tl.wordT, 0, "")
+		isEmpty := fl.lirFn.AddValue(fl.curBlk, lir.OpICmp, fl.tl.i1T, lir.ICmpEQ, "", xLen, zeroW)
+		trivialEq := fl.lirFn.AddValue(fl.curBlk, lir.OpOr, fl.tl.i1T, 0, "", samePtr, isEmpty)
+		fastEq := fl.lirFn.AddValue(fl.curBlk, lir.OpAnd, fl.tl.i1T, 0, "", sameLen, trivialEq)
+		one := fl.lirFn.AddValue(fl.curBlk, lir.OpConstInt, fl.tl.i1T, 1, "")
+		notTrivial := fl.lirFn.AddValue(fl.curBlk, lir.OpXor, fl.tl.i1T, 0, "", trivialEq, one)
+		needCall := fl.lirFn.AddValue(fl.curBlk, lir.OpAnd, fl.tl.i1T, 0, "", sameLen, notTrivial)
+
+		bCall := fl.lirFn.AddBlock()
+		bMerge := fl.lirFn.AddBlock()
+		fl.lirFn.SetBlock(fl.curBlk, lir.BlockIf, []ssa.ValueID{needCall}, []ssa.BlockID{bCall, bMerge})
+
+		// When either operand is a constant short string (1..16 bytes), compare
+		// directly via 1-2 overlapping endianness-agnostic loads instead of a call.
+		constLen := -1
+		if a0 := v.Arg(0); a0.Op() == goir.OpConstString {
+			constLen = len(a0.SymName())
+		} else if a1 := v.Arg(1); a1.Op() == goir.OpConstString {
+			constLen = len(a1.SymName())
+		}
+		var slowEq ssa.ValueID
+		if constLen >= 1 && constLen <= 16 {
+			loadEq := func(off int64, ty lir.TypeID) ssa.ValueID {
+				px, py := xPtr, yPtr
+				if off > 0 {
+					px = fl.lirFn.AddValue(bCall, lir.OpFieldPtr, fl.tl.ptrT, off, "", xPtr)
+					py = fl.lirFn.AddValue(bCall, lir.OpFieldPtr, fl.tl.ptrT, off, "", yPtr)
+				}
+				lx := fl.lirFn.AddValue(bCall, lir.OpLoad, ty, 1, "", px)
+				ly := fl.lirFn.AddValue(bCall, lir.OpLoad, ty, 1, "", py)
+				return fl.lirFn.AddValue(bCall, lir.OpICmp, fl.tl.i1T, lir.ICmpEQ, "", lx, ly)
+			}
+			switch {
+			case constLen == 1:
+				slowEq = loadEq(0, fl.tl.i8T)
+			case constLen == 2:
+				slowEq = loadEq(0, fl.tl.i16T)
+			case constLen == 3:
+				c1 := loadEq(0, fl.tl.i16T)
+				c2 := loadEq(2, fl.tl.i8T)
+				slowEq = fl.lirFn.AddValue(bCall, lir.OpAnd, fl.tl.i1T, 0, "", c1, c2)
+			case constLen == 4:
+				slowEq = loadEq(0, fl.tl.i32T)
+			case constLen < 8:
+				c1 := loadEq(0, fl.tl.i32T)
+				c2 := loadEq(int64(constLen-4), fl.tl.i32T)
+				slowEq = fl.lirFn.AddValue(bCall, lir.OpAnd, fl.tl.i1T, 0, "", c1, c2)
+			case constLen == 8:
+				slowEq = loadEq(0, fl.tl.i64T)
+			default:
+				c1 := loadEq(0, fl.tl.i64T)
+				c2 := loadEq(int64(constLen-8), fl.tl.i64T)
+				slowEq = fl.lirFn.AddValue(bCall, lir.OpAnd, fl.tl.i1T, 0, "", c1, c2)
+			}
+		} else {
+			// bCall already proved xLen == yLen && xLen > 0 && xPtr != yPtr: call
+			// runtime.memequal directly rather than going through runtime.strequalVal.
+			slowEq = fl.lirFn.AddValue(bCall, lir.OpCall, fl.tl.i1T, 0, "runtime.memequal", xPtr, yPtr, xLen)
+			fl.lirFn.Value(slowEq).AddFlags(lir.FlagNoUnwind)
+		}
+		fl.lirFn.SetBlock(bCall, lir.BlockPlain, nil, []ssa.BlockID{bMerge})
+
+		eq := fl.lirFn.AddValue(bMerge, lir.OpPhi, fl.tl.i1T, 0, "", fastEq, slowEq)
+		fl.curBlk = bMerge
+		if v.Op() == goir.OpCmpNE {
+			oneM := fl.lirFn.AddValue(fl.curBlk, lir.OpConstInt, fl.tl.i1T, 1, "")
+			eq = fl.lirFn.AddValue(fl.curBlk, lir.OpXor, fl.tl.i1T, 0, "", eq, oneM)
+		}
+		fl.valMap[v.ID()] = eq
+		return nil
+	}
+	cmp := fl.lirFn.AddValue(fl.curBlk, lir.OpCall, fl.tl.wordT, 0, "runtime.cmpstring", xPtr, xLen, yPtr, yLen)
+	fl.lirFn.Value(cmp).AddFlags(lir.FlagNoUnwind)
+	zero := fl.lirFn.AddValue(fl.curBlk, lir.OpConstInt, fl.tl.wordT, 0, "")
+	var pred int64
+	switch v.Op() {
+	case goir.OpCmpLT:
+		pred = lir.ICmpSLT
+	case goir.OpCmpLE:
+		pred = lir.ICmpSLE
+	case goir.OpCmpGT:
+		pred = lir.ICmpSGT
+	default:
+		pred = lir.ICmpSGE
+	}
+	fl.valMap[v.ID()] = fl.lirFn.AddValue(fl.curBlk, lir.OpICmp, fl.tl.i1T, pred, "", cmp, zero)
+	return nil
+}
+
+func (fl *funcLowerer) lowerInterfaceCompare(v goir.Value, argT goir.Type, x, y ssa.ValueID) error {
+	// Fast path 1: compile-time nil comparison (`err != nil`, `x == nil`) is a
+	// single pointer compare on the interface type/itab word with zero calls.
+	if isConstNilOrZero(v.Arg(0)) {
+		yTab := fl.lirFn.AddValue(fl.curBlk, lir.OpSelectN, fl.tl.ptrT, 0, "", y)
+		nullP := fl.lirFn.AddValue(fl.curBlk, lir.OpConstNull, fl.tl.ptrT, 0, "")
+		pred := int64(lir.ICmpEQ)
+		if v.Op() == goir.OpCmpNE {
+			pred = lir.ICmpNE
+		}
+		fl.valMap[v.ID()] = fl.lirFn.AddValue(fl.curBlk, lir.OpICmp, fl.tl.i1T, pred, "", yTab, nullP)
+		return nil
+	}
+	if isConstNilOrZero(v.Arg(1)) {
+		xTab := fl.lirFn.AddValue(fl.curBlk, lir.OpSelectN, fl.tl.ptrT, 0, "", x)
+		nullP := fl.lirFn.AddValue(fl.curBlk, lir.OpConstNull, fl.tl.ptrT, 0, "")
+		pred := int64(lir.ICmpEQ)
+		if v.Op() == goir.OpCmpNE {
+			pred = lir.ICmpNE
+		}
+		fl.valMap[v.ID()] = fl.lirFn.AddValue(fl.curBlk, lir.OpICmp, fl.tl.i1T, pred, "", xTab, nullP)
+		return nil
+	}
+
+	// Fast path 2: runtime nil/tag guard avoids calling runtime.*equalVal on
+	// every `err == io.EOF` when err is nil, and on mismatched empty-interface types.
+	xTab := fl.lirFn.AddValue(fl.curBlk, lir.OpSelectN, fl.tl.ptrT, 0, "", x)
+	yTab := fl.lirFn.AddValue(fl.curBlk, lir.OpSelectN, fl.tl.ptrT, 0, "", y)
+	nullP := fl.lirFn.AddValue(fl.curBlk, lir.OpConstNull, fl.tl.ptrT, 0, "")
+
+	var sym string
+	var needCall, fastEq ssa.ValueID
+	if argT.IsEmptyInterface() {
+		sym = "runtime.nilinterequalVal"
+		sameTab := fl.lirFn.AddValue(fl.curBlk, lir.OpICmp, fl.tl.i1T, lir.ICmpEQ, "", xTab, yTab)
+		xNil := fl.lirFn.AddValue(fl.curBlk, lir.OpICmp, fl.tl.i1T, lir.ICmpEQ, "", xTab, nullP)
+		xNonNil := fl.lirFn.AddValue(fl.curBlk, lir.OpICmp, fl.tl.i1T, lir.ICmpNE, "", xTab, nullP)
+		fastEq = fl.lirFn.AddValue(fl.curBlk, lir.OpAnd, fl.tl.i1T, 0, "", sameTab, xNil)
+		needCall = fl.lirFn.AddValue(fl.curBlk, lir.OpAnd, fl.tl.i1T, 0, "", sameTab, xNonNil)
+	} else {
+		sym = "runtime.interequalVal"
+		xNil := fl.lirFn.AddValue(fl.curBlk, lir.OpICmp, fl.tl.i1T, lir.ICmpEQ, "", xTab, nullP)
+		yNil := fl.lirFn.AddValue(fl.curBlk, lir.OpICmp, fl.tl.i1T, lir.ICmpEQ, "", yTab, nullP)
+		xNonNil := fl.lirFn.AddValue(fl.curBlk, lir.OpICmp, fl.tl.i1T, lir.ICmpNE, "", xTab, nullP)
+		yNonNil := fl.lirFn.AddValue(fl.curBlk, lir.OpICmp, fl.tl.i1T, lir.ICmpNE, "", yTab, nullP)
+		fastEq = fl.lirFn.AddValue(fl.curBlk, lir.OpAnd, fl.tl.i1T, 0, "", xNil, yNil)
+		needCall = fl.lirFn.AddValue(fl.curBlk, lir.OpAnd, fl.tl.i1T, 0, "", xNonNil, yNonNil)
+	}
+
+	bCall := fl.lirFn.AddBlock()
+	bMerge := fl.lirFn.AddBlock()
+	fl.lirFn.SetBlock(fl.curBlk, lir.BlockIf, []ssa.ValueID{needCall}, []ssa.BlockID{bCall, bMerge})
+
+	xData := fl.lirFn.AddValue(bCall, lir.OpSelectN, fl.tl.ptrT, int64(fl.tl.ifaceDataFieldIdx), "", x)
+	yData := fl.lirFn.AddValue(bCall, lir.OpSelectN, fl.tl.ptrT, int64(fl.tl.ifaceDataFieldIdx), "", y)
+	slowEq := fl.lirFn.AddValue(bCall, lir.OpCall, fl.tl.i1T, 0, sym, xTab, xData, yTab, yData)
+	fl.lirFn.Value(slowEq).AddFlags(lir.FlagNoUnwind)
+	fl.lirFn.SetBlock(bCall, lir.BlockPlain, nil, []ssa.BlockID{bMerge})
+
+	eq := fl.lirFn.AddValue(bMerge, lir.OpPhi, fl.tl.i1T, 0, "", fastEq, slowEq)
+	fl.curBlk = bMerge
+	if v.Op() == goir.OpCmpNE {
+		one := fl.lirFn.AddValue(fl.curBlk, lir.OpConstInt, fl.tl.i1T, 1, "")
+		eq = fl.lirFn.AddValue(fl.curBlk, lir.OpXor, fl.tl.i1T, 0, "", eq, one)
+	}
+	fl.valMap[v.ID()] = eq
+	return nil
+}

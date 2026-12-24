@@ -3,6 +3,7 @@ package lower
 import (
 	"fmt"
 	"slices"
+	"strings"
 
 	"github.com/xgo-dev/llgo/internal/lir"
 	"github.com/xgo-dev/llgo/internal/ssa"
@@ -63,10 +64,13 @@ func AttachRuntimeInlineHooks(cgu *lir.CGU, wordSize int64) error {
 				if !isInlineableRuntimeHookCall(v, wordSize) {
 					continue
 				}
-				wantHooks[v.AuxSym] = true
 				if v.AuxSym == "runtime.gcWriteBarrier" || v.AuxSym == "runtime.gcWriteBarrierRange" {
+					if skipInlineWBForFunc(fn) {
+						continue
+					}
 					wbCalls = append(wbCalls, v)
 				}
+				wantHooks[v.AuxSym] = true
 			}
 		}
 	}
@@ -106,6 +110,47 @@ func AttachRuntimeInlineHooks(cgu *lir.CGU, wordSize int64) error {
 
 	for _, sym := range syms {
 		switch sym {
+		case "runtime.tlsPtr":
+			fn := getOrAddHookFunc(lir.FuncSpec{
+				Sym:     sym,
+				Linkage: lir.LinkAvailableExternally,
+				Vis:     lir.VisDefault,
+				Attr:    lir.AttrAlwaysInline | lir.AttrNoUnwind,
+				Sig:     lir.FuncSig{Results: []lir.TypeID{ptrT}},
+			})
+			b0 := fn.AddBlock()
+			addr := fn.AddValue(b0, lir.OpSymAddr, ptrT, 0, "runtime.gTLS")
+			fn.SetBlock(b0, lir.BlockRet, []ssa.ValueID{addr}, nil)
+
+		case "runtime.getClosureCtx":
+			fn := getOrAddHookFunc(lir.FuncSpec{
+				Sym:     sym,
+				Linkage: lir.LinkAvailableExternally,
+				Vis:     lir.VisDefault,
+				Attr:    lir.AttrAlwaysInline | lir.AttrNoUnwind,
+				Sig:     lir.FuncSig{Results: []lir.TypeID{ptrT}},
+			})
+			b0 := fn.AddBlock()
+			addr := fn.AddValue(b0, lir.OpSymAddr, ptrT, 0, "runtime.gTLS")
+			slot := fn.AddValue(b0, lir.OpFieldPtr, ptrT, 4*wordSize, "", addr)
+			val := fn.AddValue(b0, lir.OpLoad, ptrT, ptrAlign, "", slot)
+			fn.SetBlock(b0, lir.BlockRet, []ssa.ValueID{val}, nil)
+
+		case "runtime.setClosureCtx":
+			fn := getOrAddHookFunc(lir.FuncSpec{
+				Sym:     sym,
+				Linkage: lir.LinkAvailableExternally,
+				Vis:     lir.VisDefault,
+				Attr:    lir.AttrAlwaysInline | lir.AttrNoUnwind,
+				Sig:     lir.FuncSig{Params: []lir.ParamSpec{{TypeID: ptrT}}},
+			})
+			b0 := fn.AddBlock()
+			ctxVal := fn.AddValue(b0, lir.OpParam, ptrT, 0, "fnVal")
+			addr := fn.AddValue(b0, lir.OpSymAddr, ptrT, 0, "runtime.gTLS")
+			slot := fn.AddValue(b0, lir.OpFieldPtr, ptrT, 4*wordSize, "", addr)
+			_ = fn.AddValue(b0, lir.OpStore, voidT, ptrAlign, "", slot, ctxVal)
+			fn.SetBlock(b0, lir.BlockRet, nil, nil)
+
 		case "runtime.gcPush", "runtime.gcPushN":
 			fn := getOrAddHookFunc(lir.FuncSpec{
 				Sym:     sym,
@@ -236,21 +281,22 @@ func AttachRuntimeInlineHooks(cgu *lir.CGU, wordSize int64) error {
 }
 
 func isInlineableRuntimeHookCall(v *lir.Value, wordSize int64) bool {
-	if v.Type().Kind() != lir.PhysVoid {
-		return false
-	}
 	switch v.AuxSym {
+	case "runtime.tlsPtr", "runtime.getClosureCtx":
+		return v.Type().Kind() == lir.PhysPtr && v.NumArgs() == 0
+	case "runtime.setClosureCtx":
+		return v.Type().Kind() == lir.PhysVoid && v.NumArgs() == 1 && v.Arg(0).Type().Kind() == lir.PhysPtr
 	case "runtime.gcPush", "runtime.gcPush1", "runtime.gcPush2", "runtime.gcPush3", "runtime.gcPush4", "runtime.gcPushN", "runtime.gcPop":
-		return v.NumArgs() == 2 &&
+		return v.Type().Kind() == lir.PhysVoid && v.NumArgs() == 2 &&
 			v.Arg(0).Type().Kind() == lir.PhysPtr &&
 			v.Arg(1).Type().Kind() == lir.PhysPtr
 	case "runtime.gcWriteBarrier":
-		return v.NumArgs() == 3 &&
+		return v.Type().Kind() == lir.PhysVoid && v.NumArgs() == 3 &&
 			v.Arg(0).Type().Kind() == lir.PhysPtr &&
 			v.Arg(1).Type().Kind() == lir.PhysPtr &&
 			v.Arg(2).Type().Kind() == lir.PhysPtr
 	case "runtime.gcWriteBarrierRange":
-		if v.NumArgs() != 3 ||
+		if v.Type().Kind() != lir.PhysVoid || v.NumArgs() != 3 ||
 			v.Arg(0).Type().Kind() != lir.PhysPtr ||
 			v.Arg(1).Type().Kind() != lir.PhysPtr {
 			return false
@@ -260,4 +306,13 @@ func isInlineableRuntimeHookCall(v *lir.Value, wordSize int64) bool {
 	default:
 		return false
 	}
+}
+
+func skipInlineWBForFunc(fn *lir.Func) bool {
+	if fn.Spec.Attr&lir.AttrCold != 0 {
+		return true
+	}
+	sym := fn.Spec.Sym
+	return strings.HasSuffix(sym, ".init") || strings.Contains(sym, ".init#") ||
+		strings.HasSuffix(sym, "$resumeUnwind")
 }

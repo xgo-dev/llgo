@@ -5,6 +5,7 @@ package lower
 
 import (
 	"fmt"
+	"strings"
 
 	"github.com/xgo-dev/llgo/directive"
 	"github.com/xgo-dev/llgo/internal/bitvec"
@@ -25,13 +26,14 @@ import (
 // staticdata) so Stage 2 L2 Canonical goir stays shared across builds with
 // different `-X` values.
 type Options struct {
-	Target          *target.Spec
-	GoVersion       string
-	GCCaps          gc.GCModeCaps
-	CallConv        directive.CallConv
-	Cache           *ssa.Cache
-	DebugInfo       bool
-	StringOverrides map[string]string
+	Target              *target.Spec
+	GoVersion           string
+	GCCaps              gc.GCModeCaps
+	CallConv            directive.CallConv
+	Cache               *ssa.Cache
+	DebugInfo           bool
+	StringOverrides     map[string]string
+	HideInternalSymbols bool
 }
 
 // MaxScalarAggregateBytes is the Stage 6 scalar-SROA ceiling above which
@@ -79,7 +81,8 @@ func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) (*lir.CGU, er
 	// Stage 6.1a: Lower globals, //go:embed payloads, -ldflags -X string overrides,
 	// and package init tasks without mutating the frozen Stage 2/5 goir.Package.
 	staticOpts := staticdata.Options{
-		StringOverrides: opts.StringOverrides,
+		StringOverrides:     opts.StringOverrides,
+		HideInternalSymbols: opts.HideInternalSymbols,
 	}
 	if facts != nil {
 		if pf, ok := facts.PkgFacts(pkg.PkgPath()); ok {
@@ -94,10 +97,11 @@ func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) (*lir.CGU, er
 	// Stage 6.1b: Materialize RTTI type descriptors, synthesized Eq/Hash helpers,
 	// and interface itables.
 	reflectOpts := reflectdata.Options{
-		PruneMethodTables: facts != nil && !facts.NeedsAllMethodTablesForPkg(pkg.PkgPath()),
-		Target:            opts.Target,
-		GoVersion:         opts.GoVersion,
-		CallConv:          opts.CallConv,
+		PruneMethodTables:   facts != nil && !facts.NeedsAllMethodTablesForPkg(pkg.PkgPath()),
+		Target:              opts.Target,
+		GoVersion:           opts.GoVersion,
+		CallConv:            opts.CallConv,
+		HideInternalSymbols: opts.HideInternalSymbols,
 	}
 	if err := reflectdata.Lower(pkg, cgu, reflectOpts); err != nil {
 		return nil, fmt.Errorf("lower reflectdata: %w", err)
@@ -107,8 +111,12 @@ func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) (*lir.CGU, er
 	// lowering, write barriers, open-coded defer/EH, and C-call boundary + unwind cleanup.
 	tl := newTypeLowerer(pkg, cgu, opts.Target)
 	pl := newPkgLowerer(pkg, cgu, facts, opts, tl)
+	liveFuncs := computeLowerLiveFuncs(pkg, cgu, facts)
 	for fi := range pkg.NumFuncs() {
 		fn := pkg.FuncAt(fi)
+		if fn.IsDefined() && liveFuncs != nil && !liveFuncs[fn.Sym()] {
+			continue
+		}
 		fnIdx, meta, err := pl.lowerFunc(fn)
 		if err != nil {
 			return nil, err
@@ -120,6 +128,11 @@ func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) (*lir.CGU, er
 			if pkg.PkgPath() == "runtime" && fn.IsNoSplit() {
 				// Low-level //go:nosplit runtime primitives (tlsPtr, gcPush*,
 				// gcPop, gcAlloc*) must never recursively push shadow frames.
+				fnCaps.NeedsShadowRoots = false
+			} else if pkg.PkgPath() == "internal/runtime/maps" && isNoAllocMapsLookupSym(fn.Sym()) && !lirFuncCallsAlloc(cgu.Funcs[fnIdx]) {
+				// Read-only fast{str,64,32} SwissMap lookup routines proven free of
+				// allocation calls never trigger GC; skipping shadow frames eliminates
+				// nested gcPush/gcPop and DWARF cleanup landingpads on hot map lookups.
 				fnCaps.NeedsShadowRoots = false
 			}
 			if err := applyShadowAndTLS(cgu, fnIdx, tl, meta, fnCaps, opts.Cache); err != nil {
@@ -151,4 +164,146 @@ func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) (*lir.CGU, er
 
 	cgu.Hash = cgu.ComputeHash()
 	return cgu, nil
+}
+
+func isNoAllocMapsLookupSym(sym string) bool {
+	switch sym {
+	case "runtime.mapaccess1_faststr", "runtime.mapaccess2_faststr",
+		"runtime.mapaccess1_fast64", "runtime.mapaccess2_fast64",
+		"runtime.mapaccess1_fast32", "runtime.mapaccess2_fast32",
+		"(*internal/runtime/maps.Map).getWithoutKeySmallFastStr",
+		"internal/runtime/maps.longStringQuickEqualityTest":
+		return true
+	}
+	return false
+}
+
+func lirFuncCallsAlloc(fn *lir.Func) bool {
+	for bi := range fn.NumBlocks() {
+		b := fn.Block(ssa.BlockID(bi))
+		for vi := range b.NumValues() {
+			v := fn.Value(b.ValueID(vi))
+			if v.Op != lir.OpCall {
+				continue
+			}
+			switch v.AuxSym {
+			case "runtime.gcAlloc", "runtime.gcAllocNoScan",
+				"runtime.growslice", "runtime.growsliceNoScan",
+				"runtime.makemap", "runtime.makeClosure",
+				"internal/runtime/maps.newobject", "internal/runtime/maps.newarray":
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func isLowerInitSym(pkgPath, sym string) bool {
+	if sym == pkgPath+".init" {
+		return true
+	}
+	if rest, ok := strings.CutPrefix(sym, pkgPath+".init"); ok && len(rest) > 0 {
+		return rest[0] == '#' || rest[0] == '.'
+	}
+	return false
+}
+
+func isLowerExportedMethodSym(sym string) bool {
+	if !strings.HasPrefix(sym, "(") {
+		return false
+	}
+	idx := strings.LastIndex(sym, ").")
+	if idx < 0 || idx+2 >= len(sym) {
+		return false
+	}
+	c := sym[idx+2]
+	return c >= 'A' && c <= 'Z'
+}
+
+// computeLowerLiveFuncs computes the intra-package live defined-function set
+// when closed-world IPA facts allow omitting provably dead unreachable bodies.
+// Any symbol referenced by staticdata/reflectdata relocations or transitively
+// reachable from a live function or exported method (under NeedsAllMethodTables)
+// is retained so link-time symbol resolution and reflection remain 100% sound.
+func computeLowerLiveFuncs(pkg *goir.Package, cgu *lir.CGU, facts *ipa.ProgramFacts) map[string]bool {
+	if pkg == nil || facts == nil || facts.ProgramCaps().PluginHostOpenWorld {
+		return nil
+	}
+	pkgPath := pkg.PkgPath()
+	if pkgPath == "" || pkgPath == "runtime" || pkg.Policy().SeedAllFuncsInReach() || facts.IsSharedStdPkg(pkgPath) {
+		return nil
+	}
+	pf, ok := facts.PkgFacts(pkgPath)
+	if !ok || !pf.Reachable || facts.NeedsAllMethodTablesForPkg(pkgPath) {
+		return nil
+	}
+	relocRefs := make(map[string]bool, len(cgu.Globals))
+	for i := range cgu.Globals {
+		for _, r := range cgu.Globals[i].Relocs {
+			if r.Sym != "" {
+				relocRefs[r.Sym] = true
+			}
+		}
+	}
+	// Also retain any symbol referenced by already-emitted reflectdata/staticdata helper functions.
+	for _, lf := range cgu.Funcs {
+		for bi := range lf.NumBlocks() {
+			b := lf.Block(ssa.BlockID(bi))
+			for vi := range b.NumValues() {
+				v := lf.Value(b.ValueID(vi))
+				if v.AuxSym != "" {
+					relocRefs[v.AuxSym] = true
+				}
+			}
+		}
+	}
+
+	needsAllMT := facts.NeedsAllMethodTablesForPkg(pkgPath)
+	defined := make(map[string]goir.Func, pkg.NumFuncs())
+	live := make(map[string]bool, pkg.NumFuncs())
+	var queue []string
+	enqueue := func(sym string) {
+		if live[sym] {
+			return
+		}
+		live[sym] = true
+		queue = append(queue, sym)
+	}
+	for fi := range pkg.NumFuncs() {
+		fn := pkg.FuncAt(fi)
+		if !fn.Valid() || !fn.IsDefined() {
+			continue
+		}
+		sym := fn.Sym()
+		defined[sym] = fn
+		if !facts.HasFunc(sym) || facts.Func(sym).Reachable() ||
+			relocRefs[sym] ||
+			fn.IsExported() || fn.WasmExportName() != "" ||
+			isLowerInitSym(pkgPath, sym) ||
+			sym == "main.main" || sym == pkgPath+".main" ||
+			(needsAllMT && isLowerExportedMethodSym(sym)) {
+			enqueue(sym)
+		}
+	}
+	if len(live) == len(defined) {
+		return nil
+	}
+	for head := 0; head < len(queue); head++ {
+		fn := defined[queue[head]]
+		for bi := range fn.NumBlocks() {
+			blk := fn.BlockAt(bi)
+			for vi := range blk.NumValues() {
+				v := fn.Value(blk.ValueID(vi))
+				switch v.Op() {
+				case goir.OpCall, goir.OpFuncAddr, goir.OpMakeClosure, goir.OpGoSpawn, goir.OpDeferPush:
+					if sym := v.SymName(); sym != "" {
+						if _, isDef := defined[sym]; isDef {
+							enqueue(sym)
+						}
+					}
+				}
+			}
+		}
+	}
+	return live
 }

@@ -483,20 +483,20 @@ static void test_iface_itab_and_eq(void) {
 	// itabCacheSlot distribution across aligned abiInterfaceType/abiType pointers (non-multiples of 8).
 	abiInterfaceType inters[16] = {0};
 	abiType types[16] = {0};
-	uint8_t seenBucket[256] = {0};
+	uint8_t seenBucket[1024] = {0};
 	uint8_t seenMod8[8] = {0};
 	int nonMult8 = 0;
 	for (int i = 0; i < 16; i++) {
 		for (int j = 0; j < 16; j++) {
 			uintptr_t slot = rt_itabCacheSlot(&inters[i], &types[j]);
-			if (slot >= 256) die("itabCacheSlot out of range");
+			if (slot >= 1024) die("itabCacheSlot out of range");
 			seenBucket[slot] = 1;
 			seenMod8[slot & 7] = 1;
 			if ((slot & 7) != 0) nonMult8++;
 		}
 	}
 	int distinctBuckets = 0;
-	for (int i = 0; i < 256; i++) distinctBuckets += seenBucket[i];
+	for (int i = 0; i < 1024; i++) distinctBuckets += seenBucket[i];
 	int distinctMod8 = 0;
 	for (int i = 0; i < 8; i++) distinctMod8 += seenMod8[i];
 	if (distinctMod8 != 8 || nonMult8 == 0) die("itabCacheSlot low 3 bits lack entropy");

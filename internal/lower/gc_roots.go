@@ -161,12 +161,17 @@ func emitGlobalGCRoots(pkg *goir.Package, cgu *lir.CGU, pl *pkgLowerer, tl *type
 	regFnSym := GCRootRegisterSym(pkg.PkgPath())
 	if !pl.seenFuncs[regFnSym] {
 		pl.seenFuncs[regFnSym] = true
+		vis := lir.VisDefault
+		if pl.opts.HideInternalSymbols {
+			vis = lir.VisHidden
+		}
 		fn := cgu.AddFunc(lir.FuncSpec{
 			Sym: regFnSym,
 			Sig: lir.FuncSig{
 				CallConv: lir.CCGo,
 			},
 			Linkage: lir.LinkExternal,
+			Vis:     vis,
 		})
 		b0 := fn.AddBlock()
 		nodePtr := fn.AddValue(b0, lir.OpSymAddr, tl.ptrT, 0, nodeSym)

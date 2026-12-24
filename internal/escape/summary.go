@@ -26,7 +26,7 @@ func isAllocSite(v goir.Value) bool {
 		goir.OpMakeClosure, goir.OpMakeIface:
 		return true
 	case goir.OpConvert:
-		return isStringToBytes(v)
+		return isStringToBytes(v) || isBytesToString(v)
 	}
 	return false
 }
@@ -48,6 +48,18 @@ func isStringToBytes(v goir.Value) bool {
 	}
 	rt := resultDataType(v)
 	return rt.Valid() && rt.Kind() == goir.TypeSlice && rt.Elem().Kind() == goir.TypeUint8
+}
+
+func isBytesToString(v goir.Value) bool {
+	if v.Op() != goir.OpConvert || v.NumArgs() < 1 {
+		return false
+	}
+	st := v.Arg(0).Type()
+	if st.Kind() != goir.TypeSlice || st.Elem().Kind() != goir.TypeUint8 {
+		return false
+	}
+	rt := resultDataType(v)
+	return rt.Valid() && rt.Kind() == goir.TypeString
 }
 
 // applyCallEscapeSummary applies an IPA EscapeSummary against a call site's
@@ -92,6 +104,7 @@ func applyCallEscapeSummary(
 func assignAllocPlacement(
 	pkg *goir.Package,
 	fn goir.Func,
+	facts *ipa.ProgramFacts,
 	allocSites []ssa.ValueID,
 	escapes, mutated []bool,
 	opts Options,
@@ -249,14 +262,25 @@ func assignAllocPlacement(
 			}
 
 		case goir.OpConvert:
-			// string -> []byte conversion: zero-copy when both non-escaping AND read-only!
 			newFlags |= goir.FlagNoScan
-			if !esc && !mut {
-				newFlags |= goir.FlagDStack
-				diagf(opts, "%s: %s string-to-bytes does not escape (zero-copy read-only)\n", fn.Sym(), allocID)
-			} else {
-				newFlags &^= goir.FlagDStack
-				diagf(opts, "%s: %s string-to-bytes requires heap copy (esc=%v mut=%v)\n", fn.Sym(), allocID, esc, mut)
+			if isStringToBytes(v) {
+				// string -> []byte conversion: zero-copy when both non-escaping AND read-only.
+				if !esc && !mut {
+					newFlags |= goir.FlagDStack
+					diagf(opts, "%s: %s string-to-bytes does not escape (zero-copy read-only)\n", fn.Sym(), allocID)
+				} else {
+					newFlags &^= goir.FlagDStack
+					diagf(opts, "%s: %s string-to-bytes requires heap copy (esc=%v mut=%v)\n", fn.Sym(), allocID, esc, mut)
+				}
+			} else if isBytesToString(v) {
+				// []byte -> string conversion: zero-copy when non-escaping AND source slice
+				// cannot be mutated before all uses of the temporary string complete.
+				if !esc && canZeroCopyBytesToString(pkg, fn, facts, opts.SpecFacts, allocID, mutated) {
+					newFlags |= goir.FlagDStack
+					diagf(opts, "%s: %s bytes-to-string does not escape (zero-copy tmp)\n", fn.Sym(), allocID)
+				} else {
+					newFlags &^= goir.FlagDStack
+				}
 			}
 		}
 
@@ -342,4 +366,127 @@ func diagf(opts Options, format string, args ...any) {
 	if opts.Debug > 0 && opts.DiagWriter != nil {
 		fmt.Fprintf(opts.DiagWriter, format, args...)
 	}
+}
+
+// canZeroCopyBytesToString reports whether a non-escaping []byte -> string
+// OpConvert at convID can safely alias the source slice backing bytes without
+// copying. Safe iff every use of the resulting string occurs within the same
+// basic block after convID with no intervening memory-modifying op, and any
+// call user has a known read-only escape summary on all arguments (or the
+// source slice is never mutated anywhere in fn).
+func canZeroCopyBytesToString(
+	pkg *goir.Package,
+	fn goir.Func,
+	facts *ipa.ProgramFacts,
+	specFacts map[string]ipa.FuncFacts,
+	convID ssa.ValueID,
+	mutated []bool,
+) bool {
+	cv := fn.Value(convID)
+	if cv.NumArgs() < 1 {
+		return false
+	}
+	srcSlice := cv.ArgID(0)
+	convBlk := cv.BlockID()
+	blk := fn.Block(convBlk)
+
+	// Find the string value ID (either convID directly or its OpSelectN(0) if tuple)
+	// and its position inside convBlk.
+	strID := convID
+	convPos := -1
+	for vi := range blk.NumValues() {
+		vid := blk.ValueID(vi)
+		if vid == convID {
+			convPos = vi
+			if cv.Type().IsTuple() {
+				for j := vi + 1; j < blk.NumValues(); j++ {
+					sv := fn.Value(blk.ValueID(j))
+					if sv.Op() == goir.OpSelectN && sv.ArgID(0) == convID && !sv.IsMemory() {
+						strID = sv.ID()
+						break
+					}
+				}
+			}
+			break
+		}
+	}
+	if convPos < 0 {
+		return false
+	}
+
+	// Scan all reachable blocks to ensure strID has NO use outside convBlk and
+	// collect the furthest use position inside convBlk.
+	lastUsePos := -1
+	for bi := range fn.NumBlocks() {
+		b := fn.BlockAt(bi)
+		for ci := range b.NumControls() {
+			if b.Control(ci) == strID {
+				return false
+			}
+		}
+		for vi := range b.NumValues() {
+			v := b.Value(vi)
+			usesStr := false
+			for ai := range v.NumArgs() {
+				if v.ArgID(ai) == strID {
+					usesStr = true
+					break
+				}
+			}
+			if !usesStr {
+				continue
+			}
+			if ssa.BlockID(bi) != convBlk || vi <= convPos {
+				return false
+			}
+			switch v.Op() {
+			case goir.OpCmpEQ, goir.OpCmpNE, goir.OpCmpLT, goir.OpCmpLE, goir.OpCmpGT, goir.OpCmpGE,
+				goir.OpMapLookup, goir.OpStringLen, goir.OpStringIndex:
+				// Pure read-only string consumers.
+			case goir.OpCall:
+				// Safe if callee is known to neither escape nor mutate any arg
+				// (e.g. strconv.ParseFloat(string(b), 64)), preventing mutation of srcSlice.
+				es := lookupFuncFacts(pkg, facts, specFacts, v.SymName()).Escape()
+				if !es.Known() {
+					return false
+				}
+				for ai := range v.NumArgs() {
+					if v.ArgID(ai) == strID && es.ParamEscapes(ai) {
+						return false
+					}
+					if !es.ParamReadOnly(ai) {
+						return false
+					}
+				}
+			default:
+				return false
+			}
+			if vi > lastUsePos {
+				lastUsePos = vi
+			}
+		}
+	}
+	if lastUsePos < 0 {
+		return false
+	}
+	if !mutated[srcSlice] {
+		return true
+	}
+	// Ensure no instruction strictly between convPos and lastUsePos can mutate memory.
+	for vi := convPos + 1; vi < lastUsePos; vi++ {
+		iv := blk.Value(vi)
+		if iv.ID() == strID {
+			continue
+		}
+		switch iv.Op() {
+		case goir.OpStore, goir.OpMemCopy, goir.OpMemZero, goir.OpSliceCopy, goir.OpSliceAppend,
+			goir.OpMapAssign, goir.OpMapDelete, goir.OpMapClear,
+			goir.OpChanSend, goir.OpChanRecv, goir.OpChanSelect, goir.OpChanClose,
+			goir.OpAtomic, goir.OpGoSpawn, goir.OpDeferPush, goir.OpDeferRun,
+			goir.OpCall, goir.OpCallIndirect, goir.OpIfaceCall, goir.OpForeignCall, goir.OpPyCall,
+			goir.OpIntrinsic, goir.OpLLVMIntrinsic:
+			return false
+		}
+	}
+	return true
 }

@@ -336,18 +336,20 @@ func TestCrossPackageInlineViaDefaultOptEntryAndIPASliceHash(t *testing.T) {
 		t.Fatal("mismatched policy hash/body must refuse inlining")
 	}
 
-	// 5. Optional inlining must skip (not fail!) when q.Wrap uses an unmapped composite type ([]uintptr)
-	//    not present in caller package p.
+	// 5. Optional inlining must skip (not fail!) when q.Wrap uses an unmapped named
+	//    composite type (e.g. a callee-private named struct) not present in caller package p,
+	//    while unnamed pointer/slice/array wrappers over basic scalars (like []uintptr) map cleanly.
 	qSlice := goir.NewPackage("example.com/qs", 8, 8)
 	qUptr := qSlice.AddBasicType(goir.TypeUintptr)
-	qSliceUptr := qSlice.AddSliceType(qUptr)
+	qPrivStruct := qSlice.AddStructType("example.com/qs.privBox", []goir.FieldDesc{{Name: "X", TypeID: qUptr}})
+	qPrivPtr := qSlice.AddPointerType(qPrivStruct)
 	qWrapSig := qSlice.AddFuncType([]goir.TypeID{qUptr}, nil, directive.CallConvGo, false)
 	symConsume := qSlice.AddSymbol("example.com/r.Consume")
 	qfb := qSlice.NewFuncBuilder("example.com/qs.Wrap", qWrapSig)
 	qb0 := qfb.AddBlock()
 	qmem := qfb.InitMem()
-	nilSlice := qfb.AddConstNil(qb0, qSliceUptr)
-	_, _ = qfb.AddCall(qb0, qmem, symConsume, nil, nilSlice)
+	nilPriv := qfb.AddConstNil(qb0, qPrivPtr)
+	_, _ = qfb.AddCall(qb0, qmem, symConsume, nil, nilPriv)
 	qfb.SetBlock(qb0, goir.Ret())
 	qWrapFn := qSlice.AddFunc(qfb)
 	qSlice.Freeze()
@@ -378,10 +380,10 @@ func TestCrossPackageInlineViaDefaultOptEntryAndIPASliceHash(t *testing.T) {
 		CheckIR:  true,
 	})
 	if err != nil {
-		t.Fatalf("optional inline with unmapped []uintptr must skip call instead of failing opt.Run: %v", err)
+		t.Fatalf("optional inline with unmapped named struct must skip call instead of failing opt.Run: %v", err)
 	}
 	if !strings.Contains(outSkipped.Func("example.com/ps.Run").String(), "example.com/qs.Wrap") {
-		t.Fatal("expected qs.Wrap call to be preserved when []uintptr cannot be mapped into ps")
+		t.Fatal("expected qs.Wrap call to be preserved when *qs.privBox cannot be mapped into ps")
 	}
 
 	// 6. Warm-cache stability: editing an unrelated private function's string OR

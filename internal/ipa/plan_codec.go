@@ -17,7 +17,7 @@ var (
 )
 
 const (
-	planCodecVersion uint32 = 1
+	planCodecVersion uint32 = 2
 	maxCodecItems           = 1 << 20 // 1M items safety bound against corrupt/hostile payloads
 )
 
@@ -106,6 +106,7 @@ func (p *ProgramFacts) MarshalBinary() ([]byte, error) {
 				return nil, err
 			}
 		}
+		w.bool(sf.noSuspend)
 		if err := w.escapeSummary(sf.escape); err != nil {
 			return nil, err
 		}
@@ -277,8 +278,8 @@ func UnmarshalProgramFacts(data []byte) (*ProgramFacts, error) {
 		p.funcs[k] = ff
 	}
 
-	// ifaceSlots (each entry >= 4B key + 4B mono + 1B hasBi + 37B escape = 46B).
-	nSlots, err := r.countMinBytes(46)
+	// ifaceSlots (each entry >= 4B key + 4B mono + 2 bools + 37B escape = 47B).
+	nSlots, err := r.countMinBytes(47)
 	if err != nil {
 		return nil, err
 	}
@@ -302,6 +303,9 @@ func UnmarshalProgramFacts(data []byte) (*ProgramFacts, error) {
 			if sf.biTargets[1], err = r.str(); err != nil {
 				return nil, err
 			}
+		}
+		if sf.noSuspend, err = r.bool(); err != nil {
+			return nil, err
 		}
 		if sf.escape, err = r.escapeSummary(); err != nil {
 			return nil, err

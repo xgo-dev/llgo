@@ -76,7 +76,14 @@ func canonicalTypeName(t gotypes.Type, localNames map[*gotypes.TypeName]string) 
 	u := gotypes.Unalias(t)
 	switch x := u.(type) {
 	case *gotypes.Basic:
-		return x.Name()
+		switch x.Kind() {
+		case gotypes.Byte:
+			return "uint8"
+		case gotypes.Rune:
+			return "int32"
+		default:
+			return x.Name()
+		}
 	case *gotypes.Named:
 		base := canonicalNamedBase(x, localNames)
 		if targs := x.TypeArgs(); targs != nil && targs.Len() > 0 {

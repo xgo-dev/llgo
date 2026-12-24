@@ -516,7 +516,7 @@ func (e *emitter) emitTypeDescriptor(t goir.Type) error {
 			binary.LittleEndian.PutUint32(b.buf[mOff+12:mOff+16], uint32(tfnOff))
 		}
 	}
-	b.finish(sym, lir.VisDefault)
+	b.finish(sym, e.symVis())
 	return nil
 }
 

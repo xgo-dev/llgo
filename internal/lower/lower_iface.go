@@ -77,8 +77,14 @@ func (fl *funcLowerer) lowerMakeIface(v goir.Value) error {
 			} else if argGo.Type().Size() > 0 {
 				_ = fl.lirFn.AddValue(fl.curBlk, lir.OpStore, fl.tl.voidT, max(argGo.Type().Align(), 1), "", boxSlot, argVal)
 			}
-			dataPtr = fl.lirFn.AddValue(fl.curBlk, lir.OpCall, fl.tl.ptrT, 0, "runtime.convT", rttiPtr, boxSlot)
-			fl.markSafepoint(dataPtr, nil)
+			if v.HasFlag(goir.FlagDStack) {
+				// Non-escaping interface boxing: reuse entry-block stack boxSlot directly.
+				dataPtr = boxSlot
+			} else {
+				dataPtr = fl.lirFn.AddValue(fl.curBlk, lir.OpCall, fl.tl.ptrT, 0, "runtime.convT", rttiPtr, boxSlot)
+				fl.lirFn.Value(dataPtr).AddFlags(lir.FlagNoUnwind)
+				fl.markSafepoint(dataPtr, nil)
+			}
 		}
 	}
 
@@ -189,9 +195,66 @@ func (fl *funcLowerer) lowerTypeAssert(v goir.Value) error {
 		return nil
 	}
 
-	// Concrete target type T: uniform C-ABI check returning i1, then typed extraction.
-	ok := fl.lirFn.AddValue(fl.curBlk, lir.OpCall, fl.tl.i1T, 0, "runtime.assertI2TCheck", rttiPtr, isEface, tab)
-	fl.lirFn.Value(ok).AddFlags(lir.FlagNoUnwind)
+	// Concrete target type T: inline RTTI pointer equality fast path plus
+	// inline abi.Type.hash mismatch fast-reject (offset 2*wordSize), falling
+	// back to runtime.assertI2TCheck only on the rare cross-module hash match.
+	var ok ssa.ValueID
+	nullPtr := fl.lirFn.AddValue(fl.curBlk, lir.OpConstNull, fl.tl.ptrT, 0, "")
+	hashOff := 2 * fl.tl.wordSize
+	if isEfaceVal != 0 {
+		fastHit := fl.lirFn.AddValue(fl.curBlk, lir.OpICmp, fl.tl.i1T, lir.ICmpEQ, "", tab, rttiPtr)
+		isNil := fl.lirFn.AddValue(fl.curBlk, lir.OpICmp, fl.tl.i1T, lir.ICmpEQ, "", tab, nullPtr)
+		resolved := fl.lirFn.AddValue(fl.curBlk, lir.OpOr, fl.tl.i1T, 0, "", fastHit, isNil)
+		bHash := fl.lirFn.AddBlock()
+		bSlow := fl.lirFn.AddBlock()
+		bFastDone := fl.lirFn.AddBlock()
+		fl.lirFn.SetBlock(fl.curBlk, lir.BlockIf, []ssa.ValueID{resolved}, []ssa.BlockID{bFastDone, bHash})
+
+		actHashPtr := fl.lirFn.AddValue(bHash, lir.OpFieldPtr, fl.tl.ptrT, hashOff, "type.hash", tab)
+		wantHashPtr := fl.lirFn.AddValue(bHash, lir.OpFieldPtr, fl.tl.ptrT, hashOff, "type.hash", rttiPtr)
+		actHash := fl.lirFn.AddValue(bHash, lir.OpLoad, fl.tl.i32T, 4, "", actHashPtr)
+		wantHash := fl.lirFn.AddValue(bHash, lir.OpLoad, fl.tl.i32T, 4, "", wantHashPtr)
+		sameHash := fl.lirFn.AddValue(bHash, lir.OpICmp, fl.tl.i1T, lir.ICmpEQ, "", actHash, wantHash)
+		cHashFalse := fl.lirFn.AddValue(bHash, lir.OpConstInt, fl.tl.i1T, 0, "")
+		fl.lirFn.SetBlock(bHash, lir.BlockIf, []ssa.ValueID{sameHash}, []ssa.BlockID{bSlow, bFastDone})
+
+		slowOK := fl.lirFn.AddValue(bSlow, lir.OpCall, fl.tl.i1T, 0, "runtime.assertI2TCheck", rttiPtr, isEface, tab)
+		fl.lirFn.Value(slowOK).AddFlags(lir.FlagNoUnwind)
+		fl.lirFn.SetBlock(bSlow, lir.BlockPlain, nil, []ssa.BlockID{bFastDone})
+
+		fl.curBlk = bFastDone
+		ok = fl.lirFn.AddValue(bFastDone, lir.OpPhi, fl.tl.i1T, 0, "", fastHit, cHashFalse, slowOK)
+	} else {
+		nonNil := fl.lirFn.AddValue(fl.curBlk, lir.OpICmp, fl.tl.i1T, lir.ICmpNE, "", tab, nullPtr)
+		cFalse := fl.lirFn.AddValue(fl.curBlk, lir.OpConstInt, fl.tl.i1T, 0, "")
+		bCheck := fl.lirFn.AddBlock()
+		bHash := fl.lirFn.AddBlock()
+		bSlow := fl.lirFn.AddBlock()
+		bMergeOK := fl.lirFn.AddBlock()
+		fl.lirFn.SetBlock(fl.curBlk, lir.BlockIf, []ssa.ValueID{nonNil}, []ssa.BlockID{bCheck, bMergeOK})
+
+		typSlot := fl.lirFn.AddValue(bCheck, lir.OpFieldPtr, fl.tl.ptrT, fl.tl.wordSize, "itab.typ", tab)
+		actualTyp := fl.lirFn.AddValue(bCheck, lir.OpLoad, fl.tl.ptrT, fl.tl.addrSize, "", typSlot)
+		fastHit := fl.lirFn.AddValue(bCheck, lir.OpICmp, fl.tl.i1T, lir.ICmpEQ, "", actualTyp, rttiPtr)
+		typNil := fl.lirFn.AddValue(bCheck, lir.OpICmp, fl.tl.i1T, lir.ICmpEQ, "", actualTyp, nullPtr)
+		resolved := fl.lirFn.AddValue(bCheck, lir.OpOr, fl.tl.i1T, 0, "", fastHit, typNil)
+		fl.lirFn.SetBlock(bCheck, lir.BlockIf, []ssa.ValueID{resolved}, []ssa.BlockID{bMergeOK, bHash})
+
+		actHashPtr := fl.lirFn.AddValue(bHash, lir.OpFieldPtr, fl.tl.ptrT, hashOff, "type.hash", actualTyp)
+		wantHashPtr := fl.lirFn.AddValue(bHash, lir.OpFieldPtr, fl.tl.ptrT, hashOff, "type.hash", rttiPtr)
+		actHash := fl.lirFn.AddValue(bHash, lir.OpLoad, fl.tl.i32T, 4, "", actHashPtr)
+		wantHash := fl.lirFn.AddValue(bHash, lir.OpLoad, fl.tl.i32T, 4, "", wantHashPtr)
+		sameHash := fl.lirFn.AddValue(bHash, lir.OpICmp, fl.tl.i1T, lir.ICmpEQ, "", actHash, wantHash)
+		cHashFalse := fl.lirFn.AddValue(bHash, lir.OpConstInt, fl.tl.i1T, 0, "")
+		fl.lirFn.SetBlock(bHash, lir.BlockIf, []ssa.ValueID{sameHash}, []ssa.BlockID{bSlow, bMergeOK})
+
+		slowOK := fl.lirFn.AddValue(bSlow, lir.OpCall, fl.tl.i1T, 0, "runtime.assertI2TCheck", rttiPtr, isEface, tab)
+		fl.lirFn.Value(slowOK).AddFlags(lir.FlagNoUnwind)
+		fl.lirFn.SetBlock(bSlow, lir.BlockPlain, nil, []ssa.BlockID{bMergeOK})
+
+		fl.curBlk = bMergeOK
+		ok = fl.lirFn.AddValue(bMergeOK, lir.OpPhi, fl.tl.i1T, 0, "", cFalse, fastHit, cHashFalse, slowOK)
+	}
 
 	dstPhys, err := fl.tl.lowerSSAType(targetT.ID())
 	if err != nil {

@@ -2,6 +2,7 @@ package coro
 
 import (
 	"fmt"
+	"strings"
 
 	"github.com/xgo-dev/llgo/internal/goir"
 	"github.com/xgo-dev/llgo/internal/ipa"
@@ -26,11 +27,16 @@ func lowerIntoImpl(work *goir.Package, facts *ipa.ProgramFacts, opts Options) er
 	}
 
 	origCount := work.NumFuncs()
+	liveSet := computeCoroLiveFuncs(work, facts)
 	var helpers *coroHelpers
 
 	for fi := range origCount {
 		fn := work.FuncAt(fi)
 		if !fn.Valid() || !fn.IsDefined() {
+			continue
+		}
+		if liveSet != nil && !liveSet[fn.Sym()] {
+			// Provably dead unreachable function: skip Stage 5 splitting completely.
 			continue
 		}
 		if work.PkgPath() == "runtime" && fn.IsNoSplit() {
@@ -97,6 +103,92 @@ func lowerIntoImpl(work *goir.Package, facts *ipa.ProgramFacts, opts Options) er
 		}
 	}
 	return nil
+}
+
+func isCoroInitSym(pkgPath, sym string) bool {
+	if sym == pkgPath+".init" {
+		return true
+	}
+	if rest, ok := strings.CutPrefix(sym, pkgPath+".init"); ok && len(rest) > 0 {
+		return rest[0] == '#' || rest[0] == '.'
+	}
+	return false
+}
+
+func isCoroExportedMethodSym(sym string) bool {
+	if !strings.HasPrefix(sym, "(") {
+		return false
+	}
+	idx := strings.LastIndex(sym, ").")
+	if idx < 0 || idx+2 >= len(sym) {
+		return false
+	}
+	c := sym[idx+2]
+	return c >= 'A' && c <= 'Z'
+}
+
+// computeCoroLiveFuncs returns the intra-package live defined-function set when
+// closed-world IPA facts allow safely skipping provably dead functions. Returns
+// nil when conservative full-package lowering is required.
+func computeCoroLiveFuncs(pkg *goir.Package, facts *ipa.ProgramFacts) map[string]bool {
+	if pkg == nil || facts == nil || facts.ProgramCaps().PluginHostOpenWorld {
+		return nil
+	}
+	pkgPath := pkg.PkgPath()
+	if pkgPath == "" || pkgPath == "runtime" || pkg.Policy().SeedAllFuncsInReach() || facts.IsSharedStdPkg(pkgPath) {
+		return nil
+	}
+	pf, ok := facts.PkgFacts(pkgPath)
+	if !ok || !pf.Reachable {
+		return nil
+	}
+	needsAllMT := facts.NeedsAllMethodTablesForPkg(pkgPath)
+	defined := make(map[string]goir.Func, pkg.NumFuncs())
+	live := make(map[string]bool, pkg.NumFuncs())
+	var queue []string
+	enqueue := func(sym string) {
+		if live[sym] {
+			return
+		}
+		live[sym] = true
+		queue = append(queue, sym)
+	}
+	for fi := range pkg.NumFuncs() {
+		fn := pkg.FuncAt(fi)
+		if !fn.Valid() || !fn.IsDefined() {
+			continue
+		}
+		sym := fn.Sym()
+		defined[sym] = fn
+		if !facts.HasFunc(sym) || facts.Func(sym).Reachable() ||
+			fn.IsExported() || fn.WasmExportName() != "" ||
+			isCoroInitSym(pkgPath, sym) ||
+			sym == "main.main" || sym == pkgPath+".main" ||
+			(needsAllMT && isCoroExportedMethodSym(sym)) {
+			enqueue(sym)
+		}
+	}
+	if len(live) == len(defined) {
+		return nil
+	}
+	for head := 0; head < len(queue); head++ {
+		fn := defined[queue[head]]
+		for bi := range fn.NumBlocks() {
+			blk := fn.BlockAt(bi)
+			for vi := range blk.NumValues() {
+				v := fn.Value(blk.ValueID(vi))
+				switch v.Op() {
+				case goir.OpCall, goir.OpFuncAddr, goir.OpMakeClosure, goir.OpGoSpawn, goir.OpDeferPush:
+					if sym := v.SymName(); sym != "" {
+						if _, isDef := defined[sym]; isDef {
+							enqueue(sym)
+						}
+					}
+				}
+			}
+		}
+	}
+	return live
 }
 
 type predEdgeRef struct {
@@ -425,8 +517,35 @@ func emitInitialColdSuspend(
 	m = mFlags.ID()
 
 	// 3 & 4. Per-site direct spills of live values + dead pointer slot zeroing.
+	// If fn has a stack-allocated $deferState live across this suspend site,
+	// lazily promote a heap copy on this cold suspend edge before spilling it.
+	var heapDeferState ssa.ValueID
+	if plan.deferStateVal != ssa.NoValue {
+		for _, origV := range site.LiveAcross {
+			if origV != plan.deferStateVal {
+				continue
+			}
+			stOrig := fn.Value(origV)
+			if stOrig.Op() == goir.OpSelectN && stOrig.NumArgs() > 0 && stOrig.Arg(0).Op() == goir.OpAlloc {
+				stTID := stOrig.Arg(0).AuxType()
+				stPtrTID := stOrig.TypeID()
+				heapRes, mHeap := b.AddMemOp(goir.OpHeapAlloc, m, 0, 0, stTID, []goir.TypeID{stPtrTID})
+				if stTID != 0 && !h.pkg.Type(stTID).HasPointers() {
+					heapRes[0].Arg(0).AddFlags(goir.FlagNoScan)
+				}
+				heapDeferState = heapRes[0].ID()
+				stSz := h.pkg.Type(stTID).Size()
+				_, mCopy := b.AddMemOp(goir.OpMemCopy, mHeap.ID(), stSz, 0, 0, nil, heapDeferState, valMap[origV])
+				m = mCopy.ID()
+			}
+			break
+		}
+	}
 	var err error
 	m, err = emitSpillAndZeroDead(h, fb, bSusp, m, framePtr, site, plan, slotTIDs, func(origV ssa.ValueID) (ssa.ValueID, error) {
+		if origV == plan.deferStateVal && heapDeferState != ssa.NoValue {
+			return heapDeferState, nil
+		}
 		if int(origV) >= len(valMap) || valMap[origV] == ssa.NoValue {
 			return ssa.NoValue, fmt.Errorf("coro: %s missing SSA binding for live spill %s", fn.Sym(), origV)
 		}

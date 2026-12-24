@@ -213,6 +213,7 @@ func TestDirectiveAndLinknameAuditAllTargets(t *testing.T) {
 	}
 	dwarfUnwindAllowedC := map[string]bool{
 		"_Unwind_RaiseException":          true,
+		"_Unwind_ForcedUnwind":            true,
 		"_Unwind_GetLanguageSpecificData": true,
 		"_Unwind_GetIP":                   true,
 		"_Unwind_GetRegionStart":          true,

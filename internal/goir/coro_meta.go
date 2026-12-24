@@ -47,7 +47,7 @@ type DerivedFuncFacts struct {
 // Clone returns a defensive value copy whose Escape.RetSlotParamMasks slice
 // does not alias d.
 func (d DerivedFuncFacts) Clone() DerivedFuncFacts {
-	d.Escape.RetSlotParamMasks = slices.Clone(d.Escape.RetSlotParamMasks)
+	d.Escape = cloneLocalEscape(d.Escape)
 	return d
 }
 

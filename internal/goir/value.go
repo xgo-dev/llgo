@@ -144,11 +144,22 @@ func IsLocalSafepointValue(v Value) bool {
 	}
 	switch v.Op() {
 	case OpMakeClosure, OpHeapAlloc, OpSliceMake, OpSliceAppend, OpStringConcat,
-		OpMapMake, OpMapLookup, OpMapAssign, OpMapDelete, OpMapClear, OpMapIterInit, OpMapIterNext,
+		OpMapMake, OpMapAssign, OpMapDelete, OpMapClear, OpMapIterInit, OpMapIterNext,
 		OpMakeIface, OpTypeAssert,
 		OpChanMake, OpChanSend, OpChanRecv, OpChanSelect, OpChanClose,
 		OpGoSpawn, OpDeferPush, OpDeferRun, OpPanic, OpRecover,
 		OpPreemptCheck, OpCoroAllocFrame, OpCoroSuspend, OpPyCall:
+		return true
+	case OpMapLookup:
+		// Read-only fast{str,64,32} SwissMap lookups never allocate, trigger GC,
+		// or execute user code. Generic map lookups remain safepoints because
+		// they may invoke mapKeyError / typ.Hasher / typ.Key.Equal.
+		if v.NumArgs() >= 2 {
+			switch v.Arg(1).Type().Kind() {
+			case TypeString, TypeInt64, TypeUint64, TypeInt32, TypeUint32, TypeInt, TypeUint, TypeUintptr:
+				return false
+			}
+		}
 		return true
 	case OpConvert:
 		return isTupleWithTrailingMem(v.Type())

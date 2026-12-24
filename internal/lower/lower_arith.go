@@ -5,7 +5,6 @@ import (
 
 	"github.com/xgo-dev/llgo/internal/goir"
 	"github.com/xgo-dev/llgo/internal/lir"
-	"github.com/xgo-dev/llgo/internal/reflectdata"
 	"github.com/xgo-dev/llgo/internal/ssa"
 )
 
@@ -289,178 +288,6 @@ func (fl *funcLowerer) lowerUnaryArith(v goir.Value) error {
 	return nil
 }
 
-func (fl *funcLowerer) lowerCompare(v goir.Value) error {
-	x := fl.getVal(v.ArgID(0))
-	y := fl.getVal(v.ArgID(1))
-	argT := v.Arg(0).Type()
-	k := argT.Kind()
-
-	if (k == goir.TypeArray || k == goir.TypeStruct) && (v.Op() == goir.OpCmpEQ || v.Op() == goir.OpCmpNE) {
-		if argT.Size() == 0 {
-			val := int64(1)
-			if v.Op() == goir.OpCmpNE {
-				val = 0
-			}
-			fl.valMap[v.ID()] = fl.lirFn.AddValue(fl.curBlk, lir.OpConstInt, fl.tl.i1T, val, "")
-			return nil
-		}
-		var xPtr, yPtr ssa.ValueID
-		if isLargeAggregate(argT) {
-			xPtr, yPtr = x, y
-		} else {
-			slots := fl.preCmpSlot[v.ID()]
-			xPtr, yPtr = slots[0], slots[1]
-			align := max(argT.Align(), 1)
-			_ = fl.lirFn.AddValue(fl.curBlk, lir.OpStore, fl.tl.voidT, align, "", xPtr, x)
-			_ = fl.lirFn.AddValue(fl.curBlk, lir.OpStore, fl.tl.voidT, align, "", yPtr, y)
-		}
-		eqSym := reflectdata.EqSymbol(fl.pl.pkg.PkgPath(), argT)
-		eq := fl.lirFn.AddValue(fl.curBlk, lir.OpCall, fl.tl.i1T, int64(lir.CCGo), eqSym, xPtr, yPtr)
-		fl.lirFn.Value(eq).AddFlags(lir.FlagNoUnwind)
-		if v.Op() == goir.OpCmpNE {
-			one := fl.lirFn.AddValue(fl.curBlk, lir.OpConstInt, fl.tl.i1T, 1, "")
-			eq = fl.lirFn.AddValue(fl.curBlk, lir.OpXor, fl.tl.i1T, 0, "", eq, one)
-		}
-		fl.valMap[v.ID()] = eq
-		return nil
-	}
-	if k == goir.TypeSlice && (v.Op() == goir.OpCmpEQ || v.Op() == goir.OpCmpNE) {
-		xPtr := fl.lirFn.AddValue(fl.curBlk, lir.OpSelectN, fl.tl.ptrT, 0, "", x)
-		yPtr := fl.lirFn.AddValue(fl.curBlk, lir.OpSelectN, fl.tl.ptrT, 0, "", y)
-		pred := int64(lir.ICmpEQ)
-		if v.Op() == goir.OpCmpNE {
-			pred = lir.ICmpNE
-		}
-		fl.valMap[v.ID()] = fl.lirFn.AddValue(fl.curBlk, lir.OpICmp, fl.tl.i1T, pred, "", xPtr, yPtr)
-		return nil
-	}
-	if k == goir.TypeString {
-		xPtr := fl.lirFn.AddValue(fl.curBlk, lir.OpSelectN, fl.tl.ptrT, 0, "", x)
-		xLen := fl.lirFn.AddValue(fl.curBlk, lir.OpSelectN, fl.tl.wordT, 1, "", x)
-		yPtr := fl.lirFn.AddValue(fl.curBlk, lir.OpSelectN, fl.tl.ptrT, 0, "", y)
-		yLen := fl.lirFn.AddValue(fl.curBlk, lir.OpSelectN, fl.tl.wordT, 1, "", y)
-		if v.Op() == goir.OpCmpEQ || v.Op() == goir.OpCmpNE {
-			eq := fl.lirFn.AddValue(fl.curBlk, lir.OpCall, fl.tl.i1T, 0, "runtime.strequalVal", xPtr, xLen, yPtr, yLen)
-			fl.lirFn.Value(eq).AddFlags(lir.FlagNoUnwind)
-			if v.Op() == goir.OpCmpNE {
-				one := fl.lirFn.AddValue(fl.curBlk, lir.OpConstInt, fl.tl.i1T, 1, "")
-				eq = fl.lirFn.AddValue(fl.curBlk, lir.OpXor, fl.tl.i1T, 0, "", eq, one)
-			}
-			fl.valMap[v.ID()] = eq
-			return nil
-		}
-		cmp := fl.lirFn.AddValue(fl.curBlk, lir.OpCall, fl.tl.wordT, 0, "runtime.cmpstring", xPtr, xLen, yPtr, yLen)
-		fl.lirFn.Value(cmp).AddFlags(lir.FlagNoUnwind)
-		zero := fl.lirFn.AddValue(fl.curBlk, lir.OpConstInt, fl.tl.wordT, 0, "")
-		var pred int64
-		switch v.Op() {
-		case goir.OpCmpLT:
-			pred = lir.ICmpSLT
-		case goir.OpCmpLE:
-			pred = lir.ICmpSLE
-		case goir.OpCmpGT:
-			pred = lir.ICmpSGT
-		default:
-			pred = lir.ICmpSGE
-		}
-		fl.valMap[v.ID()] = fl.lirFn.AddValue(fl.curBlk, lir.OpICmp, fl.tl.i1T, pred, "", cmp, zero)
-		return nil
-	}
-	if (k == goir.TypeComplex64 || k == goir.TypeComplex128) && (v.Op() == goir.OpCmpEQ || v.Op() == goir.OpCmpNE) {
-		elemT := fl.tl.f64T
-		if k == goir.TypeComplex64 {
-			elemT = fl.tl.f32T
-		}
-		xRe := fl.lirFn.AddValue(fl.curBlk, lir.OpSelectN, elemT, 0, "", x)
-		xIm := fl.lirFn.AddValue(fl.curBlk, lir.OpSelectN, elemT, 1, "", x)
-		yRe := fl.lirFn.AddValue(fl.curBlk, lir.OpSelectN, elemT, 0, "", y)
-		yIm := fl.lirFn.AddValue(fl.curBlk, lir.OpSelectN, elemT, 1, "", y)
-		if v.Op() == goir.OpCmpEQ {
-			reEq := fl.lirFn.AddValue(fl.curBlk, lir.OpFCmp, fl.tl.i1T, lir.FCmpOEQ, "", xRe, yRe)
-			imEq := fl.lirFn.AddValue(fl.curBlk, lir.OpFCmp, fl.tl.i1T, lir.FCmpOEQ, "", xIm, yIm)
-			fl.valMap[v.ID()] = fl.lirFn.AddValue(fl.curBlk, lir.OpAnd, fl.tl.i1T, 0, "", reEq, imEq)
-		} else {
-			reNe := fl.lirFn.AddValue(fl.curBlk, lir.OpFCmp, fl.tl.i1T, lir.FCmpUNE, "", xRe, yRe)
-			imNe := fl.lirFn.AddValue(fl.curBlk, lir.OpFCmp, fl.tl.i1T, lir.FCmpUNE, "", xIm, yIm)
-			fl.valMap[v.ID()] = fl.lirFn.AddValue(fl.curBlk, lir.OpOr, fl.tl.i1T, 0, "", reNe, imNe)
-		}
-		return nil
-	}
-	if k == goir.TypeInterface && (v.Op() == goir.OpCmpEQ || v.Op() == goir.OpCmpNE) {
-		sym := "runtime.interequalVal"
-		if argT.IsEmptyInterface() {
-			sym = "runtime.nilinterequalVal"
-		}
-		xTab := fl.lirFn.AddValue(fl.curBlk, lir.OpSelectN, fl.tl.ptrT, 0, "", x)
-		xData := fl.lirFn.AddValue(fl.curBlk, lir.OpSelectN, fl.tl.ptrT, int64(fl.tl.ifaceDataFieldIdx), "", x)
-		yTab := fl.lirFn.AddValue(fl.curBlk, lir.OpSelectN, fl.tl.ptrT, 0, "", y)
-		yData := fl.lirFn.AddValue(fl.curBlk, lir.OpSelectN, fl.tl.ptrT, int64(fl.tl.ifaceDataFieldIdx), "", y)
-		eq := fl.lirFn.AddValue(fl.curBlk, lir.OpCall, fl.tl.i1T, 0, sym, xTab, xData, yTab, yData)
-		fl.lirFn.Value(eq).AddFlags(lir.FlagNoUnwind)
-		if v.Op() == goir.OpCmpNE {
-			one := fl.lirFn.AddValue(fl.curBlk, lir.OpConstInt, fl.tl.i1T, 1, "")
-			eq = fl.lirFn.AddValue(fl.curBlk, lir.OpXor, fl.tl.i1T, 0, "", eq, one)
-		}
-		fl.valMap[v.ID()] = eq
-		return nil
-	}
-
-	if isFloatTypeKind(k) {
-		var pred int64
-		switch v.Op() {
-		case goir.OpCmpEQ:
-			pred = lir.FCmpOEQ
-		case goir.OpCmpNE:
-			pred = lir.FCmpUNE
-		case goir.OpCmpLT:
-			pred = lir.FCmpOLT
-		case goir.OpCmpLE:
-			pred = lir.FCmpOLE
-		case goir.OpCmpGT:
-			pred = lir.FCmpOGT
-		case goir.OpCmpGE:
-			pred = lir.FCmpOGE
-		}
-		fl.valMap[v.ID()] = fl.lirFn.AddValue(fl.curBlk, lir.OpFCmp, fl.tl.i1T, pred, "", x, y)
-		return nil
-	}
-
-	signed := isSignedIntKind(k)
-	var pred int64
-	switch v.Op() {
-	case goir.OpCmpEQ:
-		pred = lir.ICmpEQ
-	case goir.OpCmpNE:
-		pred = lir.ICmpNE
-	case goir.OpCmpLT:
-		if signed {
-			pred = lir.ICmpSLT
-		} else {
-			pred = lir.ICmpULT
-		}
-	case goir.OpCmpLE:
-		if signed {
-			pred = lir.ICmpSLE
-		} else {
-			pred = lir.ICmpULE
-		}
-	case goir.OpCmpGT:
-		if signed {
-			pred = lir.ICmpSGT
-		} else {
-			pred = lir.ICmpUGT
-		}
-	case goir.OpCmpGE:
-		if signed {
-			pred = lir.ICmpSGE
-		} else {
-			pred = lir.ICmpUGE
-		}
-	}
-	fl.valMap[v.ID()] = fl.lirFn.AddValue(fl.curBlk, lir.OpICmp, fl.tl.i1T, pred, "", x, y)
-	return nil
-}
-
 func (fl *funcLowerer) lowerConvert(v goir.Value) error {
 	srcGo := v.Arg(0)
 	srcT := srcGo.Type()
@@ -485,10 +312,16 @@ func (fl *funcLowerer) lowerConvert(v goir.Value) error {
 		if dstT.Elem().Kind() == goir.TypeInt32 {
 			outLenPtr := fl.preWordSlot[v.ID()]
 			newPtr = fl.lirFn.AddValue(fl.curBlk, lir.OpCall, fl.tl.ptrT, 0, "runtime.stringtoslicerune", sPtr, sLen, outLenPtr)
+			fl.lirFn.Value(newPtr).AddFlags(lir.FlagNoUnwind)
 			fl.markSafepoint(newPtr, nil)
 			outLen = fl.lirFn.AddValue(fl.curBlk, lir.OpLoad, fl.tl.wordT, fl.tl.wordSize, "", outLenPtr)
+		} else if v.HasFlag(goir.FlagDStack) {
+			// Zero-copy read-only string -> []byte view proved non-escaping & unmutated by escape.
+			newPtr = sPtr
+			outLen = sLen
 		} else {
 			newPtr = fl.lirFn.AddValue(fl.curBlk, lir.OpCall, fl.tl.ptrT, 0, "runtime.stringtoslicebyte", sPtr, sLen)
+			fl.lirFn.Value(newPtr).AddFlags(lir.FlagNoUnwind)
 			fl.markSafepoint(newPtr, nil)
 			outLen = sLen
 		}
@@ -496,6 +329,9 @@ func (fl *funcLowerer) lowerConvert(v goir.Value) error {
 		s1 := fl.lirFn.AddValue(fl.curBlk, lir.OpInsertValue, fl.tl.sliceHdrT, 0, "", z, newPtr)
 		s2 := fl.lirFn.AddValue(fl.curBlk, lir.OpInsertValue, fl.tl.sliceHdrT, 1, "", s1, outLen)
 		s3 := fl.lirFn.AddValue(fl.curBlk, lir.OpInsertValue, fl.tl.sliceHdrT, 2, "", s2, outLen)
+		if v.HasFlag(goir.FlagDStack) && dstT.Elem().Kind() != goir.TypeInt32 {
+			fl.registerBaseOf(s3, src)
+		}
 		fl.registerGCRoot(s3, dstT.ID())
 		fl.bindSingleOrTuple(v, s3)
 		return nil
@@ -508,16 +344,25 @@ func (fl *funcLowerer) lowerConvert(v goir.Value) error {
 		if srcT.Elem().Kind() == goir.TypeInt32 {
 			outLenPtr := fl.preWordSlot[v.ID()]
 			newPtr = fl.lirFn.AddValue(fl.curBlk, lir.OpCall, fl.tl.ptrT, 0, "runtime.slicerunetostring", bPtr, bLen, outLenPtr)
+			fl.lirFn.Value(newPtr).AddFlags(lir.FlagNoUnwind)
 			fl.markSafepoint(newPtr, nil)
 			outLen = fl.lirFn.AddValue(fl.curBlk, lir.OpLoad, fl.tl.wordT, fl.tl.wordSize, "", outLenPtr)
+		} else if v.HasFlag(goir.FlagDStack) {
+			// Zero-copy temporary []byte -> string view proved safe by escape.
+			newPtr = bPtr
+			outLen = bLen
 		} else {
 			newPtr = fl.lirFn.AddValue(fl.curBlk, lir.OpCall, fl.tl.ptrT, 0, "runtime.slicebytetostring", bPtr, bLen)
+			fl.lirFn.Value(newPtr).AddFlags(lir.FlagNoUnwind)
 			fl.markSafepoint(newPtr, nil)
 			outLen = bLen
 		}
 		z := fl.lirFn.AddValue(fl.curBlk, lir.OpConstZero, fl.tl.strHdrT, 0, "")
 		s1 := fl.lirFn.AddValue(fl.curBlk, lir.OpInsertValue, fl.tl.strHdrT, 0, "", z, newPtr)
 		s2 := fl.lirFn.AddValue(fl.curBlk, lir.OpInsertValue, fl.tl.strHdrT, 1, "", s1, outLen)
+		if v.HasFlag(goir.FlagDStack) && srcT.Elem().Kind() != goir.TypeInt32 {
+			fl.registerBaseOf(s2, src)
+		}
 		fl.registerGCRoot(s2, dstT.ID())
 		fl.bindSingleOrTuple(v, s2)
 		return nil
@@ -526,6 +371,7 @@ func (fl *funcLowerer) lowerConvert(v goir.Value) error {
 		r64 := fl.coerceToI64(srcGo, src, isSignedIntKind(sk))
 		outLenPtr := fl.preWordSlot[v.ID()]
 		newPtr := fl.lirFn.AddValue(fl.curBlk, lir.OpCall, fl.tl.ptrT, 0, "runtime.intstring", r64, outLenPtr)
+		fl.lirFn.Value(newPtr).AddFlags(lir.FlagNoUnwind)
 		fl.markSafepoint(newPtr, nil)
 		newLen := fl.lirFn.AddValue(fl.curBlk, lir.OpLoad, fl.tl.wordT, fl.tl.wordSize, "", outLenPtr)
 		z := fl.lirFn.AddValue(fl.curBlk, lir.OpConstZero, fl.tl.strHdrT, 0, "")
@@ -541,10 +387,16 @@ func (fl *funcLowerer) lowerConvert(v goir.Value) error {
 		bPtr := fl.lirFn.AddValue(fl.curBlk, lir.OpSelectN, fl.tl.ptrT, 0, "", src)
 		bLen := fl.lirFn.AddValue(fl.curBlk, lir.OpSelectN, fl.tl.wordT, 1, "", src)
 		if arrLen := dstT.Elem().ArrayLen(); arrLen > 0 {
-			zero := fl.lirFn.AddValue(fl.curBlk, lir.OpConstInt, fl.tl.wordT, 0, "")
 			need := fl.lirFn.AddValue(fl.curBlk, lir.OpConstInt, fl.tl.wordT, arrLen, "")
-			chk := fl.lirFn.AddValue(fl.curBlk, lir.OpCall, fl.tl.voidT, 0, "runtime.checkSliceBounds", zero, need, bLen)
+			oob := fl.lirFn.AddValue(fl.curBlk, lir.OpICmp, fl.tl.i1T, lir.ICmpULT, "", bLen, need)
+			bTrap := fl.lirFn.AddBlock()
+			bOK := fl.lirFn.AddBlock()
+			fl.lirFn.SetBlock(fl.curBlk, lir.BlockIf, []ssa.ValueID{oob}, []ssa.BlockID{bTrap, bOK})
+			zero := fl.lirFn.AddValue(bTrap, lir.OpConstInt, fl.tl.wordT, 0, "")
+			chk := fl.lirFn.AddValue(bTrap, lir.OpCall, fl.tl.voidT, 0, "runtime.checkSliceBounds", zero, need, bLen)
 			fl.markSafepoint(chk, nil)
+			fl.lirFn.SetBlock(bTrap, lir.BlockUnreachable, nil, nil)
+			fl.curBlk = bOK
 		}
 		fl.registerBaseOf(bPtr, src)
 		fl.bindSingleOrTuple(v, bPtr)
@@ -554,10 +406,16 @@ func (fl *funcLowerer) lowerConvert(v goir.Value) error {
 		bPtr := fl.lirFn.AddValue(fl.curBlk, lir.OpSelectN, fl.tl.ptrT, 0, "", src)
 		bLen := fl.lirFn.AddValue(fl.curBlk, lir.OpSelectN, fl.tl.wordT, 1, "", src)
 		if arrLen := dstT.ArrayLen(); arrLen > 0 {
-			zero := fl.lirFn.AddValue(fl.curBlk, lir.OpConstInt, fl.tl.wordT, 0, "")
 			need := fl.lirFn.AddValue(fl.curBlk, lir.OpConstInt, fl.tl.wordT, arrLen, "")
-			chk := fl.lirFn.AddValue(fl.curBlk, lir.OpCall, fl.tl.voidT, 0, "runtime.checkSliceBounds", zero, need, bLen)
+			oob := fl.lirFn.AddValue(fl.curBlk, lir.OpICmp, fl.tl.i1T, lir.ICmpULT, "", bLen, need)
+			bTrap := fl.lirFn.AddBlock()
+			bOK := fl.lirFn.AddBlock()
+			fl.lirFn.SetBlock(fl.curBlk, lir.BlockIf, []ssa.ValueID{oob}, []ssa.BlockID{bTrap, bOK})
+			zero := fl.lirFn.AddValue(bTrap, lir.OpConstInt, fl.tl.wordT, 0, "")
+			chk := fl.lirFn.AddValue(bTrap, lir.OpCall, fl.tl.voidT, 0, "runtime.checkSliceBounds", zero, need, bLen)
 			fl.markSafepoint(chk, nil)
+			fl.lirFn.SetBlock(bTrap, lir.BlockUnreachable, nil, nil)
+			fl.curBlk = bOK
 		}
 		if dstT.Size() == 0 {
 			z := fl.lirFn.AddValue(fl.curBlk, lir.OpConstZero, dstPhys, 0, "")

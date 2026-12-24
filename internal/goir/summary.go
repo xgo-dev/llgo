@@ -188,6 +188,32 @@ func (s *RawSummary) Digest() [32]byte {
 			writeU64(f.Escape.RetSlotParamMasks[i])
 		}
 		writeU64(f.Escape.EnvFieldNoEscapeMask)
+		if len(f.Escape.CallEdges) > 0 {
+			writeU64(f.Escape.BaseNoEscapeMask)
+			writeU64(f.Escape.BaseReadOnlyMask)
+			writeU64(f.Escape.BaseRetAliasMask)
+			bEnd := len(f.Escape.BaseRetSlotMasks)
+			for bEnd > 0 && f.Escape.BaseRetSlotMasks[bEnd-1] == 0 {
+				bEnd--
+			}
+			writeU64(uint64(bEnd))
+			for i := range bEnd {
+				writeU64(f.Escape.BaseRetSlotMasks[i])
+			}
+			writeU64(uint64(len(f.Escape.CallEdges)))
+			for _, ce := range f.Escape.CallEdges {
+				writeStr(ce.Callee)
+				writeU64(uint64(len(ce.ArgParamMasks)))
+				for _, m := range ce.ArgParamMasks {
+					writeU64(m)
+				}
+				writeBool(ce.RetEscapes)
+				writeBool(ce.RetMutated)
+				writeU64(ce.RetSlotMask)
+			}
+		} else {
+			writeU64(0)
+		}
 		writeStr(f.FactoryReturnType)
 		writeU32(uint32(f.InlineCost))
 		writeBool(f.InlineCandidate)
