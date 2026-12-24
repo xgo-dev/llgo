@@ -493,11 +493,39 @@ func TestFormalGroup2_DeterministicHybridCGUSharding(t *testing.T) {
 
 func TestShardCGU_BlockBackpointerDebugInfoAndPhysVec(t *testing.T) {
 	cgu := lir.NewCGU("example.com/debugvec", 8)
+	// Deliberately register i32 (TypeID 0) before i64 (TypeID 1) and vec4 (TypeID 2)
+	// so shard type remapping changes TypeIDs (each shard visits fn param i64 first).
 	i32 := cgu.AddType(lir.PhysI32, 4, 4)
 	i64 := cgu.AddType(lir.PhysI64, 8, 8)
 	vec4 := cgu.AddVecType(i32, 4)
 
-	var subprograms []lir.DebugSubprogram
+	// Exported global ensures a data-only #data shard is created.
+	cgu.Globals = append(cgu.Globals, lir.Global{
+		Sym:     "example.com/debugvec.ExportedTable",
+		TypeID:  i64,
+		Linkage: lir.LinkExternal,
+		Align:   8,
+		Data:    make([]byte, 8),
+	})
+
+	// External declaration called by all functions to verify declaration subprogram
+	// propagation into every referencing code shard.
+	const extSym = "example.com/ext.Log"
+	cgu.AddFunc(lir.FuncSpec{
+		Sym:     extSym,
+		Linkage: lir.LinkExternal,
+		Sig:     lir.FuncSig{Params: []lir.ParamSpec{{TypeID: i64}}},
+	})
+
+	subprograms := []lir.DebugSubprogram{
+		{
+			Sym:         extSym,
+			LinkageName: extSym,
+			IsDefined:   false,
+			Line:        1,
+		},
+	}
+	wantLine := make(map[string]uint32, 8)
 	for i := range 8 {
 		sym := fmt.Sprintf("example.com/debugvec.Fn%d", i)
 		f := cgu.AddFunc(lir.FuncSpec{
@@ -507,24 +535,26 @@ func TestShardCGU_BlockBackpointerDebugInfoAndPhysVec(t *testing.T) {
 		})
 		b := f.AddBlock()
 		p := f.AddValue(b, lir.OpParam, i64, 0, "")
-		v := f.AddValue(b, lir.OpConstZero, vec4, 0, "")
-		_ = v
+		_ = f.AddValue(b, lir.OpConstZero, vec4, 0, "")
 		c := f.AddValue(b, lir.OpConstInt, i64, int64(i+1), "")
 		s := f.AddValue(b, lir.OpIAdd, i64, 0, "", p, c)
+		_ = f.AddValue(b, lir.OpCall, i64, 0, extSym, s)
 		f.SetBlock(b, lir.BlockRet, []ssa.ValueID{s}, nil)
 
+		line := uint32(10 + i)
+		wantLine[sym] = line
 		subprograms = append(subprograms, lir.DebugSubprogram{
 			Sym:         sym,
 			LinkageName: sym,
 			IsDefined:   true,
 			FrameSize:   16,
-			Line:        uint32(10 + i),
+			Line:        line,
 			Vars: []lir.DebugVar{
 				{Name: "p", TypeID: i64, ArgIdx: 1, LocKind: lir.DebugLocValue, ValueID: p},
 				{Name: "vec", TypeID: vec4, LocKind: lir.DebugLocStack, Offset: 0},
 			},
 			InlSites: []lir.DebugInlSite{
-				{CalleeSym: "example.com/debugvec.inlineHelper", CallVal: s, Line: uint32(12 + i)},
+				{CalleeSym: "example.com/debugvec.inlineHelper", CallVal: s, Line: line + 2},
 			},
 		})
 	}
@@ -550,28 +580,81 @@ func TestShardCGU_BlockBackpointerDebugInfoAndPhysVec(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ShardCGU with DebugInfo+PhysVec failed: %v", err)
 	}
-	if len(shards) < 2 {
-		t.Fatalf("expected >= 2 shards, got %d", len(shards))
+	if len(shards) < 3 {
+		t.Fatalf("expected >= 3 shards (2 code buckets + #data), got %d", len(shards))
 	}
 	if err := verifyShardPartitionIndependently(cgu, shards, 64); err != nil {
 		t.Fatalf("verifyShardPartitionIndependently failed: %v", err)
 	}
 
-	seenDebug := make(map[string]bool)
+	seenDefined := make(map[string]bool)
+	extDeclShards := 0
+	sawDataShard := false
 	for _, sc := range shards {
+		if strings.HasSuffix(sc.ID, "#data") {
+			sawDataShard = true
+			if sc.Debug != nil {
+				t.Fatalf("data-only shard %q should have nil DebugInfo, got %+v", sc.ID, sc.Debug)
+			}
+			continue
+		}
 		if sc.Debug == nil {
-			t.Fatalf("shard %q lost DebugInfo", sc.ID)
+			t.Fatalf("code shard %q lost DebugInfo", sc.ID)
 		}
 		if sc.Debug.UnitName != sc.ID {
 			t.Fatalf("shard %q Debug.UnitName = %q, want %q", sc.ID, sc.Debug.UnitName, sc.ID)
 		}
 		for _, sp := range sc.Debug.Subprograms {
-			if seenDebug[sp.Sym] {
-				t.Fatalf("duplicate debug subprogram %q across shards", sp.Sym)
+			if !sp.IsDefined {
+				if sp.Sym != extSym || sp.Line != 1 {
+					t.Fatalf("unexpected decl subprogram in shard %q: %+v", sc.ID, sp)
+				}
+				if fn := sc.Func(sp.Sym); fn == nil || fn.NumBlocks() != 0 {
+					t.Fatalf("shard %q decl subprogram %q missing matching declaration func", sc.ID, sp.Sym)
+				}
+				extDeclShards++
+				continue
 			}
-			seenDebug[sp.Sym] = true
-			if fn := sc.Func(sp.Sym); fn == nil || fn.NumBlocks() == 0 {
+			if seenDefined[sp.Sym] {
+				t.Fatalf("duplicate defined debug subprogram %q across shards", sp.Sym)
+			}
+			seenDefined[sp.Sym] = true
+			fn := sc.Func(sp.Sym)
+			if fn == nil || fn.NumBlocks() == 0 {
 				t.Fatalf("shard %q debug subprogram %q does not match owned defined func", sc.ID, sp.Sym)
+			}
+			if sp.FrameSize != 16 || sp.Line != wantLine[sp.Sym] {
+				t.Fatalf("shard %q subprogram %q FrameSize=%d Line=%d, want 16/%d",
+					sc.ID, sp.Sym, sp.FrameSize, sp.Line, wantLine[sp.Sym])
+			}
+			if len(sp.Vars) != 2 {
+				t.Fatalf("shard %q subprogram %q Vars len=%d, want 2", sc.ID, sp.Sym, len(sp.Vars))
+			}
+			// Explicitly pin TypeID remapping & metadata preservation (i64 moved from TypeID 1 -> 0).
+			vParam, vVec := sp.Vars[0], sp.Vars[1]
+			if vParam.Name != "p" || vParam.ArgIdx != 1 || vParam.LocKind != lir.DebugLocValue {
+				t.Fatalf("shard %q subprogram %q param DebugVar corrupted: %+v", sc.ID, sp.Sym, vParam)
+			}
+			if vParam.TypeID != fn.Spec.Sig.Params[0].TypeID || sc.Type(vParam.TypeID).Kind() != lir.PhysI64 {
+				t.Fatalf("shard %q subprogram %q param TypeID=%d (%v) != param sig TypeID=%d (PhysI64)",
+					sc.ID, sp.Sym, vParam.TypeID, sc.Type(vParam.TypeID).Kind(), fn.Spec.Sig.Params[0].TypeID)
+			}
+			if fn.Value(vParam.ValueID).Op != lir.OpParam {
+				t.Fatalf("shard %q subprogram %q param ValueID=%v has op %v, want OpParam",
+					sc.ID, sp.Sym, vParam.ValueID, fn.Value(vParam.ValueID).Op)
+			}
+			vecT := sc.Type(vVec.TypeID)
+			if vVec.Name != "vec" || vVec.LocKind != lir.DebugLocStack || vVec.Offset != 0 ||
+				vecT.Kind() != lir.PhysVec || vecT.Size() != 16 || vecT.ArrayLen() != 4 ||
+				vecT.Elem().Kind() != lir.PhysI32 {
+				t.Fatalf("shard %q subprogram %q vec DebugVar/TypeID remap mismatch: var=%+v kind=%v size=%d lanes=%d",
+					sc.ID, sp.Sym, vVec, vecT.Kind(), vecT.Size(), vecT.ArrayLen())
+			}
+			if len(sp.InlSites) != 1 ||
+				sp.InlSites[0].CalleeSym != "example.com/debugvec.inlineHelper" ||
+				sp.InlSites[0].Line != wantLine[sp.Sym]+2 ||
+				fn.Value(sp.InlSites[0].CallVal).Op != lir.OpIAdd {
+				t.Fatalf("shard %q subprogram %q InlSites mismatch: %+v", sc.ID, sp.Sym, sp.InlSites)
 			}
 		}
 		// Exercise Block.Value(i), which dereferences Block.fn (must be wired to cloned *Func).
@@ -587,11 +670,24 @@ func TestShardCGU_BlockBackpointerDebugInfoAndPhysVec(t *testing.T) {
 			}
 		}
 	}
-	if len(seenDebug) != 8 {
-		t.Fatalf("expected 8 debug subprograms partitioned across shards, got %d", len(seenDebug))
+	if !sawDataShard {
+		t.Fatal("expected a #data shard in sharded output")
+	}
+	if len(seenDefined) != 8 {
+		t.Fatalf("expected 8 defined debug subprograms partitioned across shards, got %d", len(seenDefined))
+	}
+	if extDeclShards != 2 {
+		t.Fatalf("expected extern declaration subprogram %q in both code shards, got %d", extSym, extDeclShards)
 	}
 
-	// Dropping DebugInfo must change shard hashes so -g toggles invalidate object cache keys.
+	// Verify that Verify() rejects a malformed DebugSubprogram claiming IsDefined=true
+	// for a declaration-only function.
+	cgu.Debug.Subprograms[0].IsDefined = true
+	if err := cgu.Verify(); err == nil {
+		t.Fatal("expected CGU.Verify to reject IsDefined=true on declaration-only function")
+	}
+
+	// Dropping DebugInfo must change code shard hashes so -g toggles invalidate cache keys.
 	cgu.Debug = nil
 	noDbgShards, err := lir.ShardCGU(cgu, opts)
 	if err != nil {
@@ -601,8 +697,14 @@ func TestShardCGU_BlockBackpointerDebugInfoAndPhysVec(t *testing.T) {
 		t.Fatalf("shard count changed without DebugInfo: %d vs %d", len(noDbgShards), len(shards))
 	}
 	for i := range shards {
+		if strings.HasSuffix(shards[i].ID, "#data") {
+			if shards[i].Hash != noDbgShards[i].Hash {
+				t.Fatalf("data-only shard %q hash changed when DebugInfo toggled", shards[i].ID)
+			}
+			continue
+		}
 		if shards[i].Hash == noDbgShards[i].Hash {
-			t.Fatalf("shard %q hash unchanged when DebugInfo toggled", shards[i].ID)
+			t.Fatalf("code shard %q hash unchanged when DebugInfo toggled", shards[i].ID)
 		}
 	}
 }

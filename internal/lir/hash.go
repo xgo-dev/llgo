@@ -29,7 +29,7 @@ func (c *CGU) ComputeHash() [32]byte {
 		h.Write([]byte(s))
 	}
 
-	h.Write([]byte("llgo-lir-cgu-v2\x00"))
+	h.Write([]byte("llgo-lir-cgu-v3\x00"))
 	writeStr(c.ID)
 	writeU64(uint64(c.AddrSize))
 	writeU64(uint64(len(c.types)))

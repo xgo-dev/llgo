@@ -105,6 +105,11 @@ type rawShard struct {
 //  5. Cross-shard references to LinkInternal/LinkPrivate definitions promote
 //     cleanly to LinkExternal + VisHidden, with matching Func declarations
 //     materialized in referencing shards.
+//  6. Optional DWARF DebugInfo is filtered per shard: defined subprograms move
+//     exclusively to their owning shard, external declaration subprograms are
+//     retained in each referencing shard that declares them, DebugVar TypeIDs
+//     are remapped, UnitName is rewritten to the shard ID, and shards with no
+//     retained subprograms (such as #data) receive nil DebugInfo.
 //
 // Small packages below threshold return []*CGU{cgu} zero-copy.
 func ShardCGU(cgu *CGU, opts ShardOptions) ([]*CGU, error) {
@@ -410,7 +415,11 @@ func ShardCGU(cgu *CGU, opts ShardOptions) ([]*CGU, error) {
 
 		// Filter and remap optional DWARF DebugInfo to functions present in this shard.
 		if cgu.Debug != nil {
-			sc.Debug = filterShardDebug(cgu.Debug, sc, tr)
+			dbg, err := filterShardDebug(cgu.Debug, sc, sIdx, funcToShard, tr)
+			if err != nil {
+				return nil, fmt.Errorf("lir: shard %q debug filter failed: %w", sc.ID, err)
+			}
+			sc.Debug = dbg
 		}
 
 		if err := sc.Verify(); err != nil {
@@ -551,36 +560,38 @@ func cloneFuncBody(dst *CGU, src *Func, spec FuncSpec, tr *typeRemapper) *Func {
 	return nf
 }
 
-func filterShardDebug(src *DebugInfo, sc *CGU, tr *typeRemapper) *DebugInfo {
+// filterShardDebug copies the source DebugInfo header (rewriting UnitName to
+// sc.ID) and retains only the subprograms belonging to shard sIdx:
+//   - defined subprograms (IsDefined == true) are keyed off funcToShard and
+//     emitted exclusively in their owning shard (returning an error if unowned);
+//   - external declaration subprograms (IsDefined == false) are emitted in each
+//     shard whose Funcs contains that declaration.
+//
+// Returns nil when no subprograms are retained (e.g. data-only #data shards) so
+// downstream backends do not emit an empty DWARF compile unit.
+func filterShardDebug(src *DebugInfo, sc *CGU, sIdx int, funcToShard map[string]int, tr *typeRemapper) (*DebugInfo, error) {
 	hasFunc := make(map[string]bool, len(sc.Funcs))
-	isDefined := make(map[string]bool, len(sc.Funcs))
 	for _, f := range sc.Funcs {
 		hasFunc[f.Spec.Sym] = true
-		if f.NumBlocks() > 0 {
-			isDefined[f.Spec.Sym] = true
-		}
 	}
-	out := &DebugInfo{
-		Producer:     src.Producer,
-		UnitName:     sc.ID,
-		Triple:       src.Triple,
-		GOOS:         src.GOOS,
-		GOARCH:       src.GOARCH,
-		AddrSize:     src.AddrSize,
-		DWARFVersion: src.DWARFVersion,
-		SplitDWARF:   src.SplitDWARF,
-		UseDWARFEH:   src.UseDWARFEH,
-	}
+	out := *src
+	out.UnitName = sc.ID
+	out.Subprograms = nil
+
 	for i := range src.Subprograms {
 		sp := &src.Subprograms[i]
-		// Attach a defined subprogram only to the shard that owns its body;
-		// attach declaration-only subprograms if present in this shard.
+		owner, isOwnedDef := funcToShard[sp.Sym]
 		if sp.IsDefined {
-			if !isDefined[sp.Sym] {
+			if !isOwnedDef {
+				return nil, fmt.Errorf("defined debug subprogram %q has no owning shard", sp.Sym)
+			}
+			if owner != sIdx {
 				continue
 			}
-		} else if !hasFunc[sp.Sym] {
-			continue
+		} else {
+			if isOwnedDef || !hasFunc[sp.Sym] {
+				continue
+			}
 		}
 		cp := *sp
 		if len(sp.Vars) > 0 {
@@ -593,5 +604,8 @@ func filterShardDebug(src *DebugInfo, sc *CGU, tr *typeRemapper) *DebugInfo {
 		cp.InlSites = slices.Clone(sp.InlSites)
 		out.Subprograms = append(out.Subprograms, cp)
 	}
-	return out
+	if len(out.Subprograms) == 0 {
+		return nil, nil
+	}
+	return &out, nil
 }

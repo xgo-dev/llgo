@@ -87,6 +87,9 @@ func (c *CGU) verifyDebug(funcBySym map[string]*Func) error {
 		if !ok {
 			return fmt.Errorf("lir: debug subprogram %q references unknown function", sp.Sym)
 		}
+		if fnHasBody := fn.NumBlocks() > 0; sp.IsDefined != fnHasBody {
+			return fmt.Errorf("lir: debug subprogram %q IsDefined=%v disagrees with function body presence=%v", sp.Sym, sp.IsDefined, fnHasBody)
+		}
 		if sp.FrameSize < 0 {
 			return fmt.Errorf("lir: debug subprogram %q has negative FrameSize %d", sp.Sym, sp.FrameSize)
 		}
