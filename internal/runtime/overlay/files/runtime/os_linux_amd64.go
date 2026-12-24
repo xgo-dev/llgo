@@ -4,6 +4,7 @@ package runtime
 
 const (
 	sysNrWrite            uintptr = 1
+	sysNrClose            uintptr = 3
 	sysNrMmap             uintptr = 9
 	sysNrMunmap           uintptr = 11
 	sysNrSchedYield       uintptr = 24
@@ -12,5 +13,14 @@ const (
 	sysNrSchedGetaffinity uintptr = 204
 	sysNrClockGettime     uintptr = 228
 	sysNrExitGroup        uintptr = 231
+	sysNrEpollCtl         uintptr = 233
+	sysNrEpollPwait       uintptr = 281
+	sysNrEpollCreate1     uintptr = 291
 	sysNrGetrandom        uintptr = 318
 )
+
+// linuxEpollEvent matches Linux amd64 packed struct epoll_event (12 bytes).
+type linuxEpollEvent struct {
+	events uint32
+	data   [8]byte
+}

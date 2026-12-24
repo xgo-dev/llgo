@@ -16,6 +16,7 @@ func internalSyncFatal(s string) { gopanic(plainError(s)) }
 func internalSyncThrow(s string) { gopanic(plainError(s)) }
 
 //go:linkname internalSyncSemacquireMutex internal/sync.runtime_SemacquireMutex
+//go:nosplit
 func internalSyncSemacquireMutex(s *uint32, lifo bool, skipframes int) {
 	_ = skipframes
 	rtSemaAcquire(s, lifo)
@@ -28,7 +29,7 @@ func internalSyncSemrelease(s *uint32, handoff bool, skipframes int) {
 }
 
 //go:linkname internalSyncCanSpin internal/sync.runtime_canSpin
-func internalSyncCanSpin(i int) bool { return i < 4 && NumCPU() > 1 }
+func internalSyncCanSpin(i int) bool { return i < 4 && rtMaxProcs > 1 && NumCPU() > 1 }
 
 //go:linkname internalSyncDoSpin internal/sync.runtime_doSpin
 func internalSyncDoSpin() { osYield() }
@@ -43,21 +44,25 @@ func syncFatal(s string) { gopanic(plainError(s)) }
 func syncThrow(s string) { gopanic(plainError(s)) }
 
 //go:linkname syncSemacquire sync.runtime_Semacquire
+//go:nosplit
 func syncSemacquire(s *uint32) { rtSemaAcquire(s, false) }
 
 //go:linkname syncSemacquireMutex sync.runtime_SemacquireMutex
+//go:nosplit
 func syncSemacquireMutex(s *uint32, lifo bool, skipframes int) {
 	_ = skipframes
 	rtSemaAcquire(s, lifo)
 }
 
 //go:linkname syncSemacquireRWMutex sync.runtime_SemacquireRWMutex
+//go:nosplit
 func syncSemacquireRWMutex(s *uint32, lifo bool, skipframes int) {
 	_ = skipframes
 	rtSemaAcquire(s, lifo)
 }
 
 //go:linkname syncSemacquireRWMutexR sync.runtime_SemacquireRWMutexR
+//go:nosplit
 func syncSemacquireRWMutexR(s *uint32, lifo bool, skipframes int) {
 	_ = skipframes
 	rtSemaAcquire(s, lifo)
@@ -70,7 +75,7 @@ func syncSemrelease(s *uint32, handoff bool, skipframes int) {
 }
 
 //go:linkname syncCanSpin sync.runtime_canSpin
-func syncCanSpin(i int) bool { return i < 4 && NumCPU() > 1 }
+func syncCanSpin(i int) bool { return i < 4 && rtMaxProcs > 1 && NumCPU() > 1 }
 
 //go:linkname syncDoSpin sync.runtime_doSpin
 func syncDoSpin() { osYield() }
@@ -82,6 +87,7 @@ func syncNanotime() int64 { return osNanotime() }
 func syncNotifyListAdd(l unsafe.Pointer) uint32 { return rtNotifyAdd(l) }
 
 //go:linkname syncNotifyListWait sync.runtime_notifyListWait
+//go:nosplit
 func syncNotifyListWait(l unsafe.Pointer, t uint32) { rtNotifyWait(l, t) }
 
 //go:linkname syncNotifyListNotifyAll sync.runtime_notifyListNotifyAll
@@ -94,13 +100,57 @@ func syncNotifyListNotifyOne(l unsafe.Pointer) { rtNotifyOne(l) }
 func syncNotifyListCheck(sz uintptr) { _ = sz }
 
 //go:linkname syncProcPin sync.runtime_procPin
-func syncProcPin() int { return 0 }
+//go:nosplit
+func syncProcPin() int {
+	syncPinDepth++
+	return 0
+}
 
 //go:linkname syncProcUnpin sync.runtime_procUnpin
-func syncProcUnpin() {}
+//go:nosplit
+func syncProcUnpin() {
+	if syncPinDepth > 0 {
+		syncPinDepth--
+	}
+}
 
 //go:linkname syncRegisterPoolCleanup sync.runtime_registerPoolCleanup
-func syncRegisterPoolCleanup(f func()) { _ = f }
+//go:nosplit
+func syncRegisterPoolCleanup(f func()) {
+	gcPoolCleanup = f
+}
+
+// --- sync/atomic pointer helpers (pushed into unmodified GOROOT sync/atomic) ---
+
+//go:linkname atomicStorePointer sync/atomic.StorePointer
+//go:nosplit
+func atomicStorePointer(addr *unsafe.Pointer, val unsafe.Pointer) {
+	if addr == nil {
+		return
+	}
+	rtGCWriteBarrier(addr, val)
+}
+
+//go:linkname atomicSwapPointer sync/atomic.SwapPointer
+//go:nosplit
+func atomicSwapPointer(addr *unsafe.Pointer, newVal unsafe.Pointer) unsafe.Pointer {
+	if addr == nil {
+		return nil
+	}
+	old := *addr
+	rtGCWriteBarrier(addr, newVal)
+	return old
+}
+
+//go:linkname atomicCompareAndSwapPointer sync/atomic.CompareAndSwapPointer
+//go:nosplit
+func atomicCompareAndSwapPointer(addr *unsafe.Pointer, oldVal, newVal unsafe.Pointer) bool {
+	if addr == nil || *addr != oldVal {
+		return false
+	}
+	rtGCWriteBarrier(addr, newVal)
+	return true
+}
 
 // --- time & internal/poll ---
 
@@ -122,12 +172,13 @@ func timeRuntimeNano() int64 { return osNanotime() }
 func timeRuntimeIsBubbled() bool { return false }
 
 //go:linkname timeSleep time.Sleep
-func timeSleep(ns int64) { osSleepNs(ns) }
+//go:nosplit
+func timeSleep(ns int64) { rtSleepNs(ns) }
 
 //go:linkname timeNewTimer time.newTimer
 func timeNewTimer(when, period int64, f func(any, uintptr, int64), arg any, cp unsafe.Pointer) unsafe.Pointer {
-	_, _, _ = f, arg, cp
-	return rtTimerNew(when, period)
+	_ = cp
+	return rtTimerNewWithFunc(when, period, f, arg, 0)
 }
 
 //go:linkname timeStopTimer time.stopTimer
@@ -137,37 +188,39 @@ func timeStopTimer(p unsafe.Pointer) bool { return rtTimerStop(p) }
 func timeResetTimer(p unsafe.Pointer, when, period int64) bool { return rtTimerReset(p, when, period) }
 
 //go:linkname pollSemacquire internal/poll.runtime_Semacquire
+//go:nosplit
 func pollSemacquire(sema *uint32) { rtSemaAcquire(sema, false) }
 
 //go:linkname pollSemrelease internal/poll.runtime_Semrelease
 func pollSemrelease(sema *uint32) { rtSemaRelease(sema, false) }
 
 //go:linkname pollServerInit internal/poll.runtime_pollServerInit
-func pollServerInit() {}
+func pollServerInit() { rtPollServerInit() }
 
 //go:linkname pollOpen internal/poll.runtime_pollOpen
-func pollOpen(fd uintptr) (uintptr, int) { return fd, 0 }
+func pollOpen(fd uintptr) (uintptr, int) { return rtPollOpen(fd) }
 
 //go:linkname pollClose internal/poll.runtime_pollClose
-func pollClose(ctx uintptr) { _ = ctx }
+func pollClose(ctx uintptr) { rtPollClose(ctx) }
 
 //go:linkname pollReset internal/poll.runtime_pollReset
-func pollReset(ctx uintptr, mode int) int { _, _ = ctx, mode; return 0 }
+func pollReset(ctx uintptr, mode int) int { return rtPollReset(ctx, mode) }
 
 //go:linkname pollWait internal/poll.runtime_pollWait
-func pollWait(ctx uintptr, mode int) int { _, _ = ctx, mode; return 0 }
+//go:nosplit
+func pollWait(ctx uintptr, mode int) int { return rtPollWait(ctx, mode) }
 
 //go:linkname pollWaitCanceled internal/poll.runtime_pollWaitCanceled
-func pollWaitCanceled(ctx uintptr, mode int) { _, _ = ctx, mode }
+func pollWaitCanceled(ctx uintptr, mode int) { rtPollWaitCanceled(ctx, mode) }
 
 //go:linkname pollSetDeadline internal/poll.runtime_pollSetDeadline
-func pollSetDeadline(ctx uintptr, d int64, mode int) { _, _, _ = ctx, d, mode }
+func pollSetDeadline(ctx uintptr, d int64, mode int) { rtPollSetDeadline(ctx, d, mode) }
 
 //go:linkname pollUnblock internal/poll.runtime_pollUnblock
-func pollUnblock(ctx uintptr) { _ = ctx }
+func pollUnblock(ctx uintptr) { rtPollUnblock(ctx) }
 
 //go:linkname pollIsPollServerDescriptor internal/poll.runtime_isPollServerDescriptor
-func pollIsPollServerDescriptor(fd uintptr) bool { _ = fd; return false }
+func pollIsPollServerDescriptor(fd uintptr) bool { return netpollIsPollDescriptor(fd) }
 
 // --- os, syscall, internal/godebug ---
 
@@ -175,6 +228,64 @@ var (
 	rtArgs []string
 	rtEnvs []string
 )
+
+func rtCStringToGo(p *byte) string {
+	if p == nil {
+		return ""
+	}
+	n := 0
+	for *(*byte)(unsafe.Add(unsafe.Pointer(p), n)) != 0 {
+		n++
+	}
+	if n == 0 {
+		return ""
+	}
+	dst := rtAllocZeroed(uintptr(n))
+	memmove(dst, unsafe.Pointer(p), uintptr(n))
+	return unsafe.String((*byte)(dst), n)
+}
+
+// initArgsEnv populates os.Args and syscall.runtime_envs from C-style
+// (argc, argv, envp) entry point arguments without requiring RTTI descriptors.
+func initArgsEnv(argc int32, argv **byte, envp **byte) {
+	ptrSz := unsafe.Sizeof(uintptr(0))
+	strSz := unsafe.Sizeof("")
+	if argc > 0 && argv != nil {
+		n := int(argc)
+		buf := rtAllocZeroed(uintptr(n) * strSz)
+		args := unsafe.Slice((*string)(buf), n)
+		for i := 0; i < n; i++ {
+			p := *(**byte)(unsafe.Add(unsafe.Pointer(argv), uintptr(i)*ptrSz))
+			args[i] = rtCStringToGo(p)
+		}
+		rtArgs = args
+	} else {
+		rtArgs = nil
+	}
+	if envp != nil {
+		n := 0
+		for n < 65536 {
+			p := *(**byte)(unsafe.Add(unsafe.Pointer(envp), uintptr(n)*ptrSz))
+			if p == nil {
+				break
+			}
+			n++
+		}
+		if n > 0 {
+			buf := rtAllocZeroed(uintptr(n) * strSz)
+			envs := unsafe.Slice((*string)(buf), n)
+			for i := 0; i < n; i++ {
+				p := *(**byte)(unsafe.Add(unsafe.Pointer(envp), uintptr(i)*ptrSz))
+				envs[i] = rtCStringToGo(p)
+			}
+			rtEnvs = envs
+		} else {
+			rtEnvs = nil
+		}
+	} else {
+		rtEnvs = nil
+	}
+}
 
 //go:linkname osRuntimeArgs os.runtime_args
 func osRuntimeArgs() []string { return rtArgs }
@@ -469,6 +580,34 @@ func weakMakeStrong(p unsafe.Pointer) unsafe.Pointer { return p }
 //go:linkname uniqueBlockCleanup unique.runtime_blockUntilEmptyCleanupQueue
 func uniqueBlockCleanup(timeout int64) bool { _ = timeout; return true }
 
+//go:linkname synctestRun internal/synctest.Run
+func synctestRun(f func()) {
+	if f != nil {
+		f()
+	}
+}
+
+//go:linkname synctestWait internal/synctest.Wait
+func synctestWait() {}
+
+//go:linkname synctestIsInBubble internal/synctest.IsInBubble
+func synctestIsInBubble() bool { return false }
+
+//go:linkname synctestAssociate internal/synctest.associate
+func synctestAssociate(p unsafe.Pointer) int {
+	_ = p
+	return 0
+}
+
+//go:linkname synctestDisassociate internal/synctest.disassociate
+func synctestDisassociate(p unsafe.Pointer) { _ = p }
+
+//go:linkname synctestIsAssociated internal/synctest.isAssociated
+func synctestIsAssociated(p unsafe.Pointer) bool {
+	_ = p
+	return false
+}
+
 //go:linkname synctestAcquire internal/synctest.acquire
 func synctestAcquire() any { return nil }
 
@@ -483,6 +622,26 @@ func synctestInBubble(bubble any, f func()) {
 	}
 }
 
+//go:linkname abiFuncPCABI0 internal/abi.FuncPCABI0
+//go:nosplit
+func abiFuncPCABI0(f any) uintptr {
+	ef := *(*efaceWord)(unsafe.Pointer(&f))
+	if ef.data == nil {
+		return 0
+	}
+	return *(*uintptr)(ef.data)
+}
+
+//go:linkname abiFuncPCABIInternal internal/abi.FuncPCABIInternal
+//go:nosplit
+func abiFuncPCABIInternal(f any) uintptr {
+	ef := *(*efaceWord)(unsafe.Pointer(&f))
+	if ef.data == nil {
+		return 0
+	}
+	return *(*uintptr)(ef.data)
+}
+
 //go:linkname bytealgMakeNoZero internal/bytealg.MakeNoZero
 func bytealgMakeNoZero(n int) []byte {
 	if n <= 0 {
@@ -491,3 +650,22 @@ func bytealgMakeNoZero(n int) []byte {
 	p := gcAllocNoScan(uintptr(n))
 	return unsafe.Slice((*byte)(p), n)
 }
+
+//go:linkname sysGetCallerPC internal/runtime/sys.GetCallerPC
+//go:nosplit
+func sysGetCallerPC() uintptr { return 0 }
+
+//go:linkname unixGostring internal/syscall/unix.gostring
+func unixGostring(p *byte) string { return rtCStringToGo(p) }
+
+//go:linkname reflectAdjustAIXGCData reflect.adjustAIXGCDataForRuntime
+//go:nosplit
+func reflectAdjustAIXGCData(addr *byte) *byte { return addr }
+
+//go:linkname atomicProcPin sync/atomic.runtime_procPin
+//go:nosplit
+func atomicProcPin() int { return 0 }
+
+//go:linkname atomicProcUnpin sync/atomic.runtime_procUnpin
+//go:nosplit
+func atomicProcUnpin() {}

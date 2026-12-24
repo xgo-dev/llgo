@@ -1,0 +1,52 @@
+//go:build llgo && !darwin && !linux
+
+package runtime
+
+import "unsafe"
+
+// Fallback panic/EH hooks for freestanding, Wasm, and Windows targets without
+// Itanium libunwind DWARF personality support.
+
+//go:linkname ehPersonality __llgo_eh_personality
+func ehPersonality(version int32) int32 {
+	_ = version
+	return 0
+}
+
+//go:linkname ehEnterLpad __llgo_eh_enter_lpad
+func ehEnterLpad(slot, ex unsafe.Pointer) {
+	_, _ = slot, ex
+}
+
+//go:linkname ehEndCatch __llgo_eh_end_catch
+func ehEndCatch(slot unsafe.Pointer) bool {
+	_ = slot
+	return false
+}
+
+func gopanic(e any) {
+	ef := *(*efaceWord)(unsafe.Pointer(&e))
+	rtFatalWrite("panic: ")
+	if ef.typ != nil {
+		rt := (*rtABIType)(ef.typ)
+		if (rt.kind&abiKindMask) == abiKindString && ef.data != nil {
+			s := (*llgoString)(ef.data)
+			if s.ptr != nil && s.len > 0 {
+				osWriteFD(2, unsafe.Pointer(s.ptr), int32(s.len))
+			}
+		} else if name := rtTypeName(rt); name != "" {
+			rtFatalWrite(name)
+		} else {
+			rtFatalWrite("<value>")
+		}
+	} else {
+		rtFatalWrite("nil")
+	}
+	rtFatalWrite("\n")
+	osExit(2)
+}
+
+func gorecover() any { return nil }
+
+//go:nosplit
+func ehScanRoots() {}

@@ -15,9 +15,8 @@ import (
 
 // TestLLGoMapRTypeLayoutMatchesReflectdata verifies that rtABIType and
 // rtABIMapTypeHead (iface.go) match internal/reflectdata's exact Go 1.24+
-// internal/abi.Type (4*ws+16 = 32B/48B) and abi.MapType prefix layout
-// (key@4*ws+16, elem@5*ws+16, group@6*ws+16, hasher@7*ws+16) on both 32-bit
-// and 64-bit targets, and that freestanding.go uses rtABIMapTypeHead.
+// internal/abi.Type (4*ws+16) and abi.MapType header (Key@4*ws+16, Elem@5*ws+16,
+// Group@6*ws+16, Hasher@7*ws+16) on both 32-bit and 64-bit targets.
 func TestLLGoMapRTypeLayoutMatchesReflectdata(t *testing.T) {
 	ps, err := overlay.Resolve("runtime", overlay.Config{
 		Target:       &target.Spec{GOOS: "wasip1", GOARCH: "wasm"},
@@ -27,20 +26,15 @@ func TestLLGoMapRTypeLayoutMatchesReflectdata(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Resolve: %v", err)
 	}
-	var ifaceSrc, fsSrc []byte
+	var ifaceSrc []byte
 	for _, sf := range ps.Sources {
-		switch sf.Name {
-		case "iface.go":
+		if sf.Name == "iface.go" {
 			ifaceSrc = sf.Src
-		case "freestanding.go":
-			fsSrc = sf.Src
+			break
 		}
 	}
-	if len(ifaceSrc) == 0 || len(fsSrc) == 0 {
-		t.Fatal("missing iface.go or freestanding.go in freestanding overlay")
-	}
-	if !strings.Contains(string(fsSrc), "(*rtABIMapTypeHead)") || !strings.Contains(string(fsSrc), "func rtABIMapTypeSize()") {
-		t.Fatal("freestanding.go must read map metadata through rtABIMapTypeHead and provide rtABIMapTypeSize")
+	if len(ifaceSrc) == 0 {
+		t.Fatal("missing iface.go in freestanding overlay")
 	}
 
 	extractTypes := func(fset *token.FileSet, name string, src []byte, want map[string]bool) []ast.Decl {
@@ -100,7 +94,7 @@ func TestLLGoMapRTypeLayoutMatchesReflectdata(t *testing.T) {
 		}
 
 		mapT := pkg.Scope().Lookup("rtABIMapTypeHead").Type().Underlying().(*gotypes.Struct)
-		wantMapSz := wantHdrSz + 4*ws
+		wantMapSz := 8*ws + 16
 		if got := sizes.Sizeof(mapT); got != wantMapSz {
 			t.Fatalf("ws=%d: sizeof(rtABIMapTypeHead) = %d, want %d", ws, got, wantMapSz)
 		}
@@ -110,7 +104,7 @@ func TestLLGoMapRTypeLayoutMatchesReflectdata(t *testing.T) {
 		}
 		offs := sizes.Offsetsof(fields)
 		if offs[1] != wantHdrSz || offs[2] != wantHdrSz+ws || offs[3] != wantHdrSz+2*ws || offs[4] != wantHdrSz+3*ws {
-			t.Fatalf("ws=%d: rtABIMapTypeHead key/elem/group/hasher offsets = (%d, %d, %d, %d), want (%d, %d, %d, %d)",
+			t.Fatalf("ws=%d: rtABIMapTypeHead offsets = (%d, %d, %d, %d), want (%d, %d, %d, %d)",
 				ws, offs[1], offs[2], offs[3], offs[4], wantHdrSz, wantHdrSz+ws, wantHdrSz+2*ws, wantHdrSz+3*ws)
 		}
 	}

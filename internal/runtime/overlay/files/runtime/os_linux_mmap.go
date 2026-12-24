@@ -18,3 +18,8 @@ func osAllocPages(size uintptr) unsafe.Pointer {
 	}
 	return unsafe.Pointer(r)
 }
+
+//go:nosplit
+func linuxEpollPwaitCall(epfd, evPtr, maxEv, timeout uintptr) uintptr {
+	return rawSyscall6(sysNrEpollPwait, epfd, evPtr, maxEv, timeout, 0, 0)
+}

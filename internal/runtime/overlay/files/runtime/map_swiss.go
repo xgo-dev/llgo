@@ -37,6 +37,9 @@ func mapsFatal(s string) { gopanic(plainError(s)) }
 //go:linkname mapsRand internal/runtime/maps.rand
 func mapsRand() uint64 { return rand() }
 
+//go:linkname mapsBootstrapRand internal/runtime/maps.bootstrapRand
+func mapsBootstrapRand() uint64 { return rand() }
+
 //go:linkname mapsNewobject internal/runtime/maps.newobject
 func mapsNewobject(t *abi.Type) unsafe.Pointer {
 	if t == nil || t.Size_ == 0 {

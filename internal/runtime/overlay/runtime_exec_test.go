@@ -31,7 +31,7 @@ import (
 // buildReflectdataMapTestObject compiles a real goir.Package containing map
 // types through reflectdata.Lower and LLVM object codegen, exporting a root
 // pointer table ("fsmaptest.mapDescs") so -O2 retains the LinkOnceODR map RTTI
-// descriptors and synthesized Eq *funcval globals for external native linking.
+// descriptors and synthesized Eq funcvals for external native linking.
 func buildReflectdataMapTestObject(t *testing.T, be backend.Backend, spec *target.Spec) []byte {
 	t.Helper()
 	ws := spec.WordSize()
@@ -53,7 +53,7 @@ func buildReflectdataMapTestObject(t *testing.T, be backend.Backend, spec *targe
 	pkg.Freeze()
 
 	cgu := lir.NewCGU("example.com/fsmaptest", as)
-	if err := reflectdata.Lower(pkg, cgu, reflectdata.Options{Target: spec, GoVersion: "go1.27"}); err != nil {
+	if err := reflectdata.Lower(pkg, cgu, reflectdata.Options{Target: spec}); err != nil {
 		t.Fatalf("reflectdata.Lower: %v", err)
 	}
 	ptrT := cgu.AddType(lir.PhysPtr, as, as)
@@ -86,9 +86,9 @@ func buildReflectdataMapTestObject(t *testing.T, be backend.Backend, spec *targe
 }
 
 // TestNativeHostExecutionOfRuntimeFixes compiles the actual LLGo runtime overlay
-// AND real reflectdata-emitted abi.MapType RTTI descriptors to native machine
-// code on the host (macOS/Linux with clang), links them against a C driver, and
-// executes end-to-end tests verifying every runtime fix at machine-code level.
+// AND real reflectdata-emitted map RTTI descriptors to native machine code on
+// the host (macOS/Linux with clang), links them against a C driver, and executes
+// end-to-end tests verifying every runtime fix at machine-code level.
 func TestNativeHostExecutionOfRuntimeFixes(t *testing.T) {
 	if runtime.GOOS != "darwin" && runtime.GOOS != "linux" {
 		t.Skip("native execution harness requires darwin or linux host")
@@ -432,6 +432,7 @@ static void test_iface_itab_and_eq(void) {
 	interDesc interNilSig = inter;
 	interNilSig.inter.methodsData = interNilSig.im;
 	interNilSig.sigSlot = NULL;
+	interNilSig.im[0].typ = 0;
 
 	typedef struct {
 		abiStructType   st;
@@ -465,10 +466,10 @@ static void test_iface_itab_and_eq(void) {
 	concreteBad.st.base.hash = 888;
 	concreteBad.sigSlot = &sigWrong.base;
 
-	// Nil signature fail-closed checks: (non-nil, nil), (nil, non-nil), (nil, nil).
 	concDesc concreteNilSig = concreteOk;
 	concreteNilSig.st.base.hash = 889;
 	concreteNilSig.sigSlot = NULL;
+	concreteNilSig.methods[0].mtyp = 0;
 
 	void *tab1 = rt_assertI2ITab(&inter.inter.base, 1, &concreteOk.st.base);
 	if (!tab1) die("assertI2ITab failed on matching receiver-prefixed sig");
@@ -479,7 +480,7 @@ static void test_iface_itab_and_eq(void) {
 	if (rt_assertI2ITab(&interNilSig.inter.base, 1, &concreteOk.st.base) != NULL) die("methodSigMatches failed open for nil imSig");
 	if (rt_assertI2ITab(&interNilSig.inter.base, 1, &concreteNilSig.st.base) != NULL) die("methodSigMatches failed open for both nil sigs");
 
-	// itabCacheSlot distribution across aligned abiInterfaceType / abiType pointers.
+	// itabCacheSlot distribution across aligned abiInterfaceType/abiType pointers (non-multiples of 8).
 	abiInterfaceType inters[16] = {0};
 	abiType types[16] = {0};
 	uint8_t seenBucket[256] = {0};
@@ -542,7 +543,7 @@ static void test_freestanding_maps_real_reflectdata(void) {
 	if (iterCount != 20) die("mapiter count != 20");
 
 	// 2. Real reflectdata-emitted map[struct{Label string; ID int64}][2]int64
-	// exercises synthesized rtti.eqval.* calling runtime.strequal.
+	// exercises synthesized rtti.eq.*$fval calling runtime.strequal.
 	void *cm = rt_makemap(rttiCompMap, 0, NULL);
 	char cbuf1[16], cbuf2[16];
 	strcpy(cbuf1, "composite");

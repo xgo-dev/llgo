@@ -13,6 +13,13 @@ const Compiler = "gc"
 func Version() string { return defaultGoVersion }
 func GOROOT() string  { return defaultGOROOT }
 
+func rtRuntimeErrorPanic(msg string) {
+	rtFatalWrite("panic: runtime error: ")
+	rtFatalWrite(msg)
+	rtFatalWrite("\n")
+	osExit(2)
+}
+
 func memhash(p unsafe.Pointer, seed, sz uintptr) uintptr {
 	return wyHash(p, sz, seed)
 }

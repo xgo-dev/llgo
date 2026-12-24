@@ -22,6 +22,8 @@ type linuxTimespec struct {
 	nsec int
 }
 
+var linuxScratchTS linuxTimespec
+
 //go:linkname rawSyscall5 llgo.syscall
 func rawSyscall5(num, a1, a2, a3, a4, a5 uintptr) uintptr
 
@@ -54,16 +56,14 @@ func osFreePages(p unsafe.Pointer, size uintptr) {
 
 //go:nosplit
 func osNanotime() int64 {
-	var ts linuxTimespec
-	rawSyscall5(sysNrClockGettime, linuxClockMonotonic, uintptr(unsafe.Pointer(&ts)), 0, 0, 0)
-	return int64(ts.sec)*1_000_000_000 + int64(ts.nsec)
+	rawSyscall5(sysNrClockGettime, linuxClockMonotonic, uintptr(unsafe.Pointer(&linuxScratchTS)), 0, 0, 0)
+	return int64(linuxScratchTS.sec)*1_000_000_000 + int64(linuxScratchTS.nsec)
 }
 
 //go:nosplit
 func osWalltimeNs() int64 {
-	var ts linuxTimespec
-	rawSyscall5(sysNrClockGettime, linuxClockRealtime, uintptr(unsafe.Pointer(&ts)), 0, 0, 0)
-	return int64(ts.sec)*1_000_000_000 + int64(ts.nsec)
+	rawSyscall5(sysNrClockGettime, linuxClockRealtime, uintptr(unsafe.Pointer(&linuxScratchTS)), 0, 0, 0)
+	return int64(linuxScratchTS.sec)*1_000_000_000 + int64(linuxScratchTS.nsec)
 }
 
 func osGetRandom(dst *byte, n uintptr) {
@@ -81,8 +81,9 @@ func osSleepNs(ns int64) {
 	if ns <= 0 {
 		return
 	}
-	req := linuxTimespec{sec: int(ns / 1_000_000_000), nsec: int(ns % 1_000_000_000)}
-	rawSyscall5(sysNrNanosleep, uintptr(unsafe.Pointer(&req)), 0, 0, 0, 0)
+	linuxScratchTS.sec = int(ns / 1_000_000_000)
+	linuxScratchTS.nsec = int(ns % 1_000_000_000)
+	rawSyscall5(sysNrNanosleep, uintptr(unsafe.Pointer(&linuxScratchTS)), 0, 0, 0, 0)
 }
 
 func osYield() {

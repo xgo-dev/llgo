@@ -19,6 +19,7 @@ func CompilerABISymbols() []ABISymbol {
 		{Name: "coroFreeFrame", Category: "coro_tls"},
 		{Name: "coroSuspend", Category: "coro_tls"},
 		{Name: "newproc", Category: "coro_tls"},
+		{Name: "newprocFunc", Category: "coro_tls"},
 		{Name: "preemptCheck", Category: "coro_tls"},
 		{Name: "exitsyscall", Category: "coro_tls"},
 		{Name: "Goexit", Category: "coro_tls"},
@@ -46,7 +47,6 @@ func CompilerABISymbols() []ABISymbol {
 		{Name: "checkNil", Category: "eh_checks"},
 		{Name: "checkSliceBounds", Category: "eh_checks"},
 		{Name: "panicdivide", Category: "eh_checks"},
-		{Name: "panicshift", Category: "eh_checks"},
 
 		// Interfaces, Equality, Hashing & Closures
 		{Name: "convT", Category: "iface_closure"},
@@ -87,6 +87,8 @@ func CompilerABISymbols() []ABISymbol {
 		// SwissMap Bridge (delegating to unmodified GOROOT internal/runtime/maps)
 		{Name: "makemap", Category: "map"},
 		{Name: "mapaccess", Category: "map"},
+		{Name: "mapaccess1", Category: "map"},
+		{Name: "mapaccess2", Category: "map"},
 		{Name: "mapassign", Category: "map"},
 		{Name: "mapdelete", Category: "map"},
 		{Name: "mapclear", Category: "map"},
@@ -98,6 +100,7 @@ func CompilerABISymbols() []ABISymbol {
 		{Name: "makechan", Category: "chan_select"},
 		{Name: "chansend", Category: "chan_select"},
 		{Name: "chanrecv", Category: "chan_select"},
+		{Name: "chanrecvGo", Category: "chan_select"},
 		{Name: "closechan", Category: "chan_select"},
 		{Name: "chanlen", Category: "chan_select"},
 		{Name: "chancap", Category: "chan_select"},
