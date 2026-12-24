@@ -240,10 +240,14 @@ func computeSpecDerivedFacts(
 func analyzeSpecSafepoints(pkg *goir.Package, specFn goir.Func, facts *ipa.ProgramFacts) (maySafepoint bool, isPureLeaf bool) {
 	pkgPath := pkg.PkgPath()
 	hasCall := false
+	mayPanic := false
 	for bi := range specFn.NumBlocks() {
 		b := specFn.BlockAt(bi)
 		for vi := range b.NumValues() {
 			v := b.Value(vi)
+			if goir.IsLocalPanicValue(v) {
+				mayPanic = true
+			}
 			if goir.IsLocalSafepointValue(v) {
 				maySafepoint = true
 				hasCall = true
@@ -280,7 +284,7 @@ func analyzeSpecSafepoints(pkg *goir.Package, specFn goir.Func, facts *ipa.Progr
 			}
 		}
 	}
-	isPureLeaf = !maySafepoint && !hasCall && !specFn.HasLoops()
+	isPureLeaf = !maySafepoint && !mayPanic && !hasCall && !specFn.HasLoops()
 	return maySafepoint, isPureLeaf
 }
 

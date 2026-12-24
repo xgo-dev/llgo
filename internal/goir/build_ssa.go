@@ -543,7 +543,7 @@ func (fl *funcLowerer) pruneDeadPureValues() {
 				if v.dead || used[v.id] {
 					continue
 				}
-				if v.hasMem || v.prodMem || v.op == OpInitMem || v.op == OpParam || v.op == OpSelectN || v.op == OpClosureEnv {
+				if v.hasMem || v.prodMem || v.op == OpInitMem || v.op == OpParam || v.op == OpSelectN || v.op == OpClosureEnv || fl.mayPanicPureVal(v) {
 					continue
 				}
 				v.dead = true
@@ -554,6 +554,25 @@ func (fl *funcLowerer) pruneDeadPureValues() {
 			break
 		}
 	}
+}
+
+func (fl *funcLowerer) mayPanicPureVal(v *irVal) bool {
+	var arg0T, arg1T Type
+	var hasArg1, arg1IsConst bool
+	var arg1Const int64
+	if len(v.args) >= 1 {
+		arg0T = fl.b.pkg.Type(fl.vals[v.args[0]].typeID)
+	}
+	if len(v.args) >= 2 {
+		hasArg1 = true
+		a1 := fl.vals[v.args[1]]
+		arg1T = fl.b.pkg.Type(a1.typeID)
+		if a1.op == OpConstInt {
+			arg1IsConst = true
+			arg1Const = a1.auxInt
+		}
+	}
+	return isLocalPanicPureOp(v.op, fl.b.pkg.Type(v.typeID), arg0T, hasArg1, arg1T, arg1IsConst, arg1Const)
 }
 
 func (fl *funcLowerer) threadMemorySSA(dt *ssa.DomTree) {

@@ -143,7 +143,7 @@ type FuncSummary struct {
 func (f FuncSummary) IsLocallyPureLeaf() bool {
 	return !f.LocalSuspend && !f.LocalSafepoint && !f.HasLoop &&
 		!f.HasIndirectCall && len(f.DirectCalls) == 0 && len(f.IfaceCallSlots) == 0 &&
-		len(f.IndirectCallSigs) == 0
+		len(f.IndirectCallSigs) == 0 && f.RuntimeInit&UsesPanic == 0
 }
 
 // IfaceImpl records one concrete type boxed into an interface slot within the package.

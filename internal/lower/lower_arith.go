@@ -16,6 +16,14 @@ func (fl *funcLowerer) lowerBinaryArith(v goir.Value) error {
 	x := fl.getVal(v.ArgID(0))
 	y := fl.getVal(v.ArgID(1))
 	k := v.Type().Kind()
+	if isComplexTypeKind(k) {
+		lid, err := fl.lowerComplexBinaryArith(v, physT, x, y, k)
+		if err != nil {
+			return err
+		}
+		fl.valMap[v.ID()] = lid
+		return nil
+	}
 	isFloat := isFloatTypeKind(k)
 	isSigned := isSignedIntKind(k)
 
@@ -83,8 +91,8 @@ func maskConst(val int64, width int64) uint64 {
 
 func (fl *funcLowerer) finishPanicBlock(bPanic ssa.BlockID, pCall ssa.ValueID, pos token.Pos) {
 	fl.lirFn.Value(pCall).SetPos(pos)
-	fl.markSafepoint(pCall, nil)
 	if fl.hasDefer {
+		fl.markSafepoint(pCall, nil)
 		bNorm := fl.lirFn.AddBlock()
 		bLPad := fl.lirFn.AddBlock()
 		fl.lirFn.SetBlock(bPanic, lir.BlockInvoke, []ssa.ValueID{pCall}, []ssa.BlockID{bNorm, bLPad})
@@ -273,7 +281,9 @@ func (fl *funcLowerer) lowerUnaryArith(v goir.Value) error {
 	var lid ssa.ValueID
 	switch v.Op() {
 	case goir.OpNeg:
-		if isFloatTypeKind(k) {
+		if isComplexTypeKind(k) {
+			lid = fl.lowerComplexNeg(physT, x, k)
+		} else if isFloatTypeKind(k) {
 			lid = fl.lirFn.AddValue(fl.curBlk, lir.OpFNeg, physT, 0, "", x)
 		} else {
 			zero := fl.lirFn.AddValue(fl.curBlk, lir.OpConstInt, physT, 0, "")
