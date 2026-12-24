@@ -1,10 +1,11 @@
 // Package inline implements Stage 4.2 unified intra- and cross-package
-// cost-model inlining over a mutable working GoIR package
-// (mirroring cmd/compile/internal/inline).
+// cost-model inlining (single-block and multi-block CFG splicing) over a
+// mutable working GoIR package (mirroring cmd/compile/internal/inline).
 package inline
 
 import (
 	"fmt"
+	"io"
 
 	"github.com/xgo-dev/llgo/internal/goir"
 	"github.com/xgo-dev/llgo/internal/ipa"
@@ -14,6 +15,13 @@ import (
 // DefaultMaxCost mirrors cmd/compile/internal/inline's default inline budget.
 const DefaultMaxCost int32 = 80
 
+const (
+	maxInlinesPerCaller = 16
+	maxCallerValueLimit = 4096
+	loopDepthBonusStep  = 20
+	maxLoopDepthBonus   = 60
+)
+
 // BodyReader resolves a frozen cross-package callee function body by canonical
 // symbol name from the L2 canonical GoIR cache (mirroring cmd/compile's
 // importBodyReader). Stage 3 IPA stays strictly metadata-only; Stage 4 inline
@@ -22,12 +30,62 @@ const DefaultMaxCost int32 = 80
 // a matching InlineBodyHash so L3 SliceHash caching remains sound.
 type BodyReader func(sym string) (goir.Func, bool)
 
-// Options configures inline budget, cross-package body lookup, cache reuse, and -m diagnostics.
+// Options configures inline budget, PGO hot-edge overrides, cross-package body
+// lookup, cache reuse, and -m diagnostics.
 type Options struct {
-	MaxCost  int32
-	ReadBody BodyReader // Resolves imported frozen callee bodies from L2 cache
-	Cache    *ssa.Cache
-	Debug    int // -m diagnostic verbosity (0=off)
+	MaxCost    int32
+	HotMaxCost int32             // Optional budget for PGO-hot call sites (defaults to 4*MaxCost)
+	HotEdges   map[string]uint64 // Optional PGO hotness weights keyed by "callerSym->calleeSym"
+	ReadBody   BodyReader        // Resolves imported frozen callee bodies from L2 cache
+	Cache      *ssa.Cache
+	Debug      int       // -m diagnostic verbosity (0=off)
+	DiagWriter io.Writer // Optional destination for -m diagnostics
+}
+
+// ComputeCost estimates the instruction/CFG inlining cost of fn over its
+// reachable CFG. Returns a negative value if fn has no reachable BlockRet or
+// contains an op that must never be inlined (e.g., OpRecover, OpDeferPush,
+// OpDeferRun, or Stage 5 OpCoro* ops).
+func ComputeCost(fn goir.Func) int32 {
+	if !fn.Valid() || !fn.IsDefined() {
+		return -1
+	}
+	dt := fn.DomTree()
+	rpo := dt.RPO()
+	var cost int32
+	hasRet := false
+	for idx, bid := range rpo {
+		b := fn.Block(bid)
+		if b.Kind() == goir.BlockRet {
+			hasRet = true
+		}
+		if idx > 0 {
+			cost += 2
+		}
+		for vi := range b.NumValues() {
+			v := b.Value(vi)
+			switch v.Op() {
+			case goir.OpInvalid, goir.OpRecover, goir.OpDeferPush, goir.OpDeferRun,
+				goir.OpCoroAllocFrame, goir.OpCoroSuspend:
+				return -1
+			case goir.OpInitMem, goir.OpParam, goir.OpSelectN, goir.OpUndef:
+				// Zero-cost SSA plumbing.
+			case goir.OpCall, goir.OpIfaceCall, goir.OpCallIndirect, goir.OpForeignCall, goir.OpPyCall:
+				cost += 5
+			case goir.OpGoSpawn, goir.OpChanSelect:
+				cost += 40
+			case goir.OpAlloc, goir.OpHeapAlloc, goir.OpSliceMake, goir.OpMapMake, goir.OpChanMake,
+				goir.OpMakeClosure, goir.OpMakeIface:
+				cost += 2
+			default:
+				cost++
+			}
+		}
+	}
+	if !hasRet {
+		return -1
+	}
+	return cost
 }
 
 func isBasicScalarKind(k goir.TypeKind) bool {
@@ -45,34 +103,210 @@ func isUnnamedBasicScalar(t goir.Type) bool {
 	return t.Name() == "" && isBasicScalarKind(t.Kind())
 }
 
-func canMapTypeIntoPkg(pkg *goir.Package, want goir.Type) bool {
-	for id := goir.TypeID(0); int(id) < pkg.NumTypes(); id++ {
-		if pkg.Type(id).Identical(want) {
-			return true
+type typeBucketKey struct {
+	kind goir.TypeKind
+	name string
+}
+
+// pkgTypeIndex indexes pkg's types by (TypeKind, Name) bucket so repeated
+// cross-package type lookups avoid O(pkg.NumTypes()) scans per value.
+type pkgTypeIndex struct {
+	pkg     *goir.Package
+	indexed int
+	buckets map[typeBucketKey][]goir.TypeID
+}
+
+func newPkgTypeIndex(pkg *goir.Package) *pkgTypeIndex {
+	idx := &pkgTypeIndex{
+		pkg:     pkg,
+		buckets: make(map[typeBucketKey][]goir.TypeID, pkg.NumTypes()),
+	}
+	idx.sync()
+	return idx
+}
+
+func (t *pkgTypeIndex) sync() {
+	n := t.pkg.NumTypes()
+	for id := goir.TypeID(t.indexed); int(id) < n; id++ {
+		ty := t.pkg.Type(id)
+		k := typeBucketKey{kind: ty.Kind(), name: ty.Name()}
+		t.buckets[k] = append(t.buckets[k], id)
+	}
+	t.indexed = n
+}
+
+func (t *pkgTypeIndex) lookup(want goir.Type) (goir.TypeID, bool) {
+	t.sync()
+	k := typeBucketKey{kind: want.Kind(), name: want.Name()}
+	for _, id := range t.buckets[k] {
+		if t.pkg.Type(id).Identical(want) {
+			return id, true
 		}
+	}
+	return 0, false
+}
+
+func (t *pkgTypeIndex) canMap(want goir.Type) bool {
+	if !want.Valid() {
+		return false
+	}
+	if want.IsMemory() {
+		return true
+	}
+	if _, ok := t.lookup(want); ok {
+		return true
 	}
 	return isUnnamedBasicScalar(want)
 }
 
-// canMapCalleeTypes verifies without mutating pkg that every type referenced by
-// callee's single-block body can be mapped into pkg; if not, optional inlining
-// cleanly skips this call site rather than failing compilation.
-func canMapCalleeTypes(pkg *goir.Package, callee goir.Func) bool {
-	cb := callee.Block(0)
-	for ci := range cb.NumValues() {
-		cv := callee.Value(cb.ValueID(ci))
-		switch cv.Op() {
-		case goir.OpConstInt, goir.OpConstNil, goir.OpConstString, goir.OpUndef:
-			if !canMapTypeIntoPkg(pkg, cv.Type()) {
-				return false
+func (t *pkgTypeIndex) mapType(want goir.Type, crossPkg bool, memo map[goir.TypeID]goir.TypeID) (goir.TypeID, error) {
+	if !crossPkg {
+		return want.ID(), nil
+	}
+	if want.IsMemory() {
+		return t.pkg.MemType(), nil
+	}
+	if memo != nil {
+		if id, ok := memo[want.ID()]; ok {
+			return id, nil
+		}
+	}
+	if id, ok := t.lookup(want); ok {
+		if memo != nil {
+			memo[want.ID()] = id
+		}
+		return id, nil
+	}
+	if isUnnamedBasicScalar(want) {
+		id := t.pkg.AddBasicType(want.Kind())
+		t.sync()
+		if memo != nil {
+			memo[want.ID()] = id
+		}
+		return id, nil
+	}
+	return 0, fmt.Errorf("inline: cannot map cross-package type %s into %s", want, t.pkg.PkgPath())
+}
+
+func opUsesAuxSym(op goir.Op) bool {
+	switch op {
+	case goir.OpConstString, goir.OpGlobalAddr, goir.OpFuncAddr, goir.OpGoSpawn,
+		goir.OpIfaceCall, goir.OpMakeClosure, goir.OpDeferPush, goir.OpCall,
+		goir.OpForeignCall, goir.OpPyCall, goir.OpIntrinsic, goir.OpLLVMIntrinsic:
+		return true
+	}
+	return false
+}
+
+func opUsesAuxType(op goir.Op) bool {
+	switch op {
+	case goir.OpAlloc, goir.OpHeapAlloc, goir.OpConvert, goir.OpSliceMake,
+		goir.OpMapMake, goir.OpChanMake, goir.OpMakeIface, goir.OpTypeAssert:
+		return true
+	}
+	return false
+}
+
+func isTupleWithTrailingMem(t goir.Type) bool {
+	return t.IsTuple() && t.NumTupleElems() >= 2 && t.TupleElem(t.NumTupleElems()-1).IsMemory()
+}
+
+func resolveAuxTypeHandle(fn goir.Func, v goir.Value) (goir.Type, bool) {
+	wantID := v.AuxType()
+	check := func(t goir.Type) (goir.Type, bool) {
+		if !t.Valid() {
+			return goir.Type{}, false
+		}
+		if t.ID() == wantID {
+			return t, true
+		}
+		switch t.Kind() {
+		case goir.TypePointer, goir.TypeSlice, goir.TypeArray, goir.TypeChan, goir.TypeVector:
+			if t.Elem().ID() == wantID {
+				return t.Elem(), true
 			}
-		case goir.OpCall:
-			if cv.Type().IsTuple() {
+		case goir.TypeMap:
+			if t.Key().ID() == wantID {
+				return t.Key(), true
+			}
+			if t.Elem().ID() == wantID {
+				return t.Elem(), true
+			}
+		case goir.TypeTuple:
+			for i := range t.NumTupleElems() {
+				et := t.TupleElem(i)
+				if et.ID() == wantID {
+					return et, true
+				}
+				if et.Kind() == goir.TypePointer || et.Kind() == goir.TypeSlice {
+					if et.Elem().ID() == wantID {
+						return et.Elem(), true
+					}
+				}
+			}
+		}
+		return goir.Type{}, false
+	}
+	if t, ok := check(v.Type()); ok {
+		return t, true
+	}
+	for ai := range v.NumArgs() {
+		if t, ok := check(v.Arg(ai).Type()); ok {
+			return t, true
+		}
+	}
+	sig := fn.Sig()
+	for pi := range sig.NumParams() {
+		if t, ok := check(sig.Param(pi)); ok {
+			return t, true
+		}
+	}
+	for ri := range sig.NumResults() {
+		if t, ok := check(sig.Result(ri)); ok {
+			return t, true
+		}
+	}
+	return goir.Type{}, false
+}
+
+// canMapCalleeTypes verifies without mutating pkg that every type referenced
+// anywhere in callee's reachable CFG can be mapped into pkg; if not, optional
+// inlining cleanly skips this call site rather than failing compilation.
+func canMapCalleeTypes(typeIdx *pkgTypeIndex, callee goir.Func) bool {
+	checked := make(map[goir.TypeID]bool, 16)
+	checkType := func(t goir.Type) bool {
+		if !t.Valid() {
+			return false
+		}
+		if res, ok := checked[t.ID()]; ok {
+			return res
+		}
+		res := typeIdx.canMap(t)
+		checked[t.ID()] = res
+		return res
+	}
+	dt := callee.DomTree()
+	for _, bid := range dt.RPO() {
+		cb := callee.Block(bid)
+		for ci := range cb.NumValues() {
+			cv := callee.Value(cb.ValueID(ci))
+			if cv.Op() == goir.OpInitMem || cv.Op() == goir.OpParam {
+				continue
+			}
+			if isTupleWithTrailingMem(cv.Type()) {
 				nRes := cv.Type().NumTupleElems() - 1
 				for ri := range nRes {
-					if !canMapTypeIntoPkg(pkg, cv.Type().TupleElem(ri)) {
+					if !checkType(cv.Type().TupleElem(ri)) {
 						return false
 					}
+				}
+			} else if !checkType(cv.Type()) {
+				return false
+			}
+			if opUsesAuxType(cv.Op()) && cv.AuxType() != 0 {
+				t, ok := resolveAuxTypeHandle(callee, cv)
+				if !ok || !checkType(t) {
+					return false
 				}
 			}
 		}
@@ -80,10 +314,75 @@ func canMapCalleeTypes(pkg *goir.Package, callee goir.Func) bool {
 	return true
 }
 
-// Run performs single-pass intra- and cross-package inlining inside the mutable
-// working package pkg, cloning only caller functions that actually expand a
-// callee (via fn.CloneInto(pkg) + pkg.ReplaceFunc). Ownership of Derive/Freeze
-// belongs to opt.Run.
+// bottomUpFuncOrder returns defined function indices in pkg ordered callees
+// before callers (postorder DFS over intra-package direct call edges) so
+// transitive local inlining completes in a single forward pass.
+func bottomUpFuncOrder(pkg *goir.Package) []int {
+	n := pkg.NumFuncs()
+	idxBySym := make(map[string]int, n)
+	for i := range n {
+		f := pkg.FuncAt(i)
+		if f.IsDefined() {
+			idxBySym[f.Sym()] = i
+		}
+	}
+	adj := make([][]int, n)
+	for i := range n {
+		f := pkg.FuncAt(i)
+		if !f.IsDefined() {
+			continue
+		}
+		seen := make(map[int]bool)
+		for bi := range f.NumBlocks() {
+			b := f.BlockAt(bi)
+			for vi := range b.NumValues() {
+				v := b.Value(vi)
+				if v.Op() == goir.OpCall {
+					if targetIdx, ok := idxBySym[v.SymName()]; ok && targetIdx != i && !seen[targetIdx] {
+						seen[targetIdx] = true
+						adj[i] = append(adj[i], targetIdx)
+					}
+				}
+			}
+		}
+	}
+
+	state := make([]uint8, n) // 0=unvisited, 1=visiting, 2=done
+	order := make([]int, 0, n)
+	type frame struct {
+		fnIdx int
+		edge  int
+	}
+	for root := range n {
+		if state[root] != 0 || !pkg.FuncAt(root).IsDefined() {
+			continue
+		}
+		state[root] = 1
+		stack := []frame{{fnIdx: root}}
+		for len(stack) > 0 {
+			tos := len(stack) - 1
+			u := stack[tos].fnIdx
+			if stack[tos].edge < len(adj[u]) {
+				v := adj[u][stack[tos].edge]
+				stack[tos].edge++
+				if state[v] == 0 {
+					state[v] = 1
+					stack = append(stack, frame{fnIdx: v})
+				}
+				continue
+			}
+			state[u] = 2
+			order = append(order, u)
+			stack = stack[:tos]
+		}
+	}
+	return order
+}
+
+// Run performs single-pass intra- and cross-package inlining (supporting both
+// single-block and multi-block CFGs) inside the mutable working package pkg,
+// cloning only caller functions that actually expand a callee (via
+// fn.CloneInto(pkg) + pkg.ReplaceFunc). Ownership of Derive/Freeze belongs to opt.Run.
 func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) error {
 	if pkg == nil {
 		return fmt.Errorf("inline: nil package")
@@ -95,46 +394,84 @@ func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) error {
 	if maxCost <= 0 {
 		maxCost = DefaultMaxCost
 	}
+	hotMaxCost := opts.HotMaxCost
+	if hotMaxCost <= 0 {
+		hotMaxCost = maxCost * 4
+	}
 
-	resolveCallee := func(sym string) (callee goir.Func, crossPkg bool, ok bool) {
+	typeIdx := newPkgTypeIndex(pkg)
+
+	type crossPkgEntry struct {
+		fn       goir.Func
+		cost     int32
+		eligible bool
+	}
+	crossCache := make(map[string]crossPkgEntry)
+	localCostCache := make(map[string]int32)
+
+	resolveCallee := func(sym string) (callee goir.Func, cost int32, crossPkg bool, ok bool) {
 		if local := pkg.Func(sym); local.Valid() {
-			return local, false, true
+			if !local.IsDefined() || local.IsNoInline() || local.HasUintptrEscapes() {
+				return goir.Func{}, -1, false, false
+			}
+			c, cached := localCostCache[sym]
+			if !cached {
+				c = ComputeCost(local)
+				localCostCache[sym] = c
+			}
+			if c < 0 {
+				return goir.Func{}, -1, false, false
+			}
+			return local, c, false, true
 		}
 		if opts.ReadBody == nil {
-			return goir.Func{}, true, false
+			return goir.Func{}, -1, true, false
+		}
+		if ent, cached := crossCache[sym]; cached {
+			return ent.fn, ent.cost, true, ent.eligible
 		}
 		// Cross-package inlining MUST consult the exact IPA InlineCandidate table
 		// hashed into ProgramFacts.SliceHash and verify the body digest matches.
+		ent := crossPkgEntry{cost: -1}
 		cand, recorded := facts.InlineCandidate(sym)
-		if !recorded || cand.InlineBodyHash == ([32]byte{}) {
-			return goir.Func{}, true, false
+		if recorded && cand.InlineBodyHash != ([32]byte{}) {
+			if f, found := opts.ReadBody(sym); found && f.Valid() && f.IsDefined() {
+				if !f.IsNoInline() && !f.HasUintptrEscapes() && !f.SkipCrossPkgInline() &&
+					goir.FuncBodyHash(f) == cand.InlineBodyHash {
+					if c := ComputeCost(f); c >= 0 && canMapCalleeTypes(typeIdx, f) {
+						ent = crossPkgEntry{fn: f, cost: c, eligible: true}
+					}
+				}
+			}
 		}
-		f, found := opts.ReadBody(sym)
-		if !found || !f.Valid() {
-			return goir.Func{}, true, false
-		}
-		if goir.FuncBodyHash(f) != cand.InlineBodyHash {
-			return goir.Func{}, true, false
-		}
-		return f, true, true
+		crossCache[sym] = ent
+		return ent.fn, ent.cost, true, ent.eligible
 	}
 
-	canInlineSingleBlock := func(caller goir.Func, callVal goir.Value, callee goir.Func, crossPkg bool) bool {
-		if !callee.Valid() || !callee.IsDefined() || callee.Sym() == caller.Sym() {
+	budgetForSite := func(callerSym, calleeSym string, loopDepth int) int32 {
+		budget := maxCost
+		if loopDepth > 0 {
+			bonus := int32(loopDepth) * loopDepthBonusStep
+			if bonus > maxLoopDepthBonus {
+				bonus = maxLoopDepthBonus
+			}
+			budget += bonus
+		}
+		if len(opts.HotEdges) > 0 {
+			if weight := opts.HotEdges[callerSym+"->"+calleeSym]; weight > 0 {
+				if hotMaxCost > budget {
+					budget = hotMaxCost
+				}
+			}
+		}
+		return budget
+	}
+
+	canInlineSite := func(caller goir.Func, callVal goir.Value, callee goir.Func, cost int32, loopDepth int) bool {
+		if callee.Sym() == caller.Sym() {
 			return false
 		}
-		// Never inline //go:noinline or //go:uintptrescapes (preserving call sites
-		// required by Stage 4 escape / Stage 6 KeepAlive lowering, matching cmd/compile).
-		if callee.IsNoInline() || callee.HasUintptrEscapes() {
-			return false
-		}
-		if crossPkg && callee.SkipCrossPkgInline() {
-			return false
-		}
-		if callee.NumBlocks() != 1 || callee.Block(0).Kind() != goir.BlockRet {
-			return false
-		}
-		if int32(callee.NumValues()) > maxCost {
+		if cost < 0 || cost > budgetForSite(caller.Sym(), callee.Sym(), loopDepth) {
 			return false
 		}
 		sig := callee.Sig()
@@ -158,226 +495,86 @@ func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) error {
 				return false
 			}
 		}
-		b := callee.Block(0)
-		for i := range b.NumValues() {
-			op := callee.Value(b.ValueID(i)).Op()
-			switch op {
-			case goir.OpInitMem, goir.OpParam, goir.OpConstInt, goir.OpConstNil,
-				goir.OpConstString, goir.OpUndef, goir.OpCall, goir.OpSelectN:
-			default:
-				return false
-			}
-		}
-		if crossPkg && !canMapCalleeTypes(pkg, callee) {
-			return false
-		}
 		return true
 	}
 
-	nFuncs := pkg.NumFuncs()
-	for fi := range nFuncs {
+	order := bottomUpFuncOrder(pkg)
+	for _, fi := range order {
 		caller := pkg.FuncAt(fi)
-		if !caller.IsDefined() || caller.NumBlocks() != 1 || caller.Block(0).Kind() != goir.BlockRet {
+		if !caller.IsDefined() {
 			continue
 		}
-		b0 := caller.Block(0)
 
-		hasCandidate := false
-		for i := range b0.NumValues() {
-			v := caller.Value(b0.ValueID(i))
-			if v.Op() != goir.OpCall {
-				continue
+		hasCall := false
+		for bi := range caller.NumBlocks() {
+			b := caller.BlockAt(bi)
+			for vi := range b.NumValues() {
+				if b.Value(vi).Op() == goir.OpCall {
+					hasCall = true
+					break
+				}
 			}
-			callee, crossPkg, ok := resolveCallee(v.SymName())
-			if ok && canInlineSingleBlock(caller, v, callee, crossPkg) {
-				hasCandidate = true
+			if hasCall {
 				break
 			}
 		}
-		if !hasCandidate {
+		if !hasCall {
 			continue
 		}
 
-		supported := true
-		for i := range b0.NumValues() {
-			switch caller.Value(b0.ValueID(i)).Op() {
-			case goir.OpInitMem, goir.OpParam, goir.OpConstInt, goir.OpConstNil,
-				goir.OpConstString, goir.OpUndef, goir.OpCall, goir.OpSelectN:
-			default:
-				supported = false
+		dt := caller.DomTree()
+		loops := caller.Loops()
+		loopDepth := make([]int, caller.NumBlocks())
+		for _, L := range loops {
+			for _, bid := range L.Blocks {
+				if L.Depth > loopDepth[bid] {
+					loopDepth[bid] = L.Depth
+				}
 			}
 		}
-		if !supported {
+
+		type inlineTarget struct {
+			callee   goir.Func
+			crossPkg bool
+		}
+		sites := make(map[ssa.ValueID]inlineTarget)
+		estValues := caller.NumValues()
+		for _, bid := range dt.RPO() {
+			b := caller.Block(bid)
+			depth := loopDepth[bid]
+			for vi := range b.NumValues() {
+				v := caller.Value(b.ValueID(vi))
+				if v.Op() != goir.OpCall {
+					continue
+				}
+				if len(sites) >= maxInlinesPerCaller || estValues >= maxCallerValueLimit {
+					break
+				}
+				callee, cost, crossPkg, ok := resolveCallee(v.SymName())
+				if !ok {
+					continue
+				}
+				if canInlineSite(caller, v, callee, cost, depth) {
+					sites[v.ID()] = inlineTarget{callee: callee, crossPkg: crossPkg}
+					estValues += callee.NumValues()
+					if opts.Debug > 0 && opts.DiagWriter != nil {
+						fmt.Fprintf(opts.DiagWriter, "%s: inlining call to %s\n", caller.Sym(), callee.Sym())
+					}
+				}
+			}
+		}
+		if len(sites) == 0 {
 			continue
 		}
 
-		if err := inlineSingleBlockCaller(pkg, caller, resolveCallee, canInlineSingleBlock); err != nil {
+		if err := inlineCallerCFG(pkg, typeIdx, caller, dt, func(callID ssa.ValueID) (goir.Func, bool, bool) {
+			t, ok := sites[callID]
+			return t.callee, t.crossPkg, ok
+		}); err != nil {
 			return err
 		}
+		// Invalidate cached cost of caller since its body just expanded for upstream callers.
+		delete(localCostCache, caller.Sym())
 	}
-	return nil
-}
-
-func inlineSingleBlockCaller(
-	pkg *goir.Package,
-	caller goir.Func,
-	resolveCallee func(string) (goir.Func, bool, bool),
-	canInline func(goir.Func, goir.Value, goir.Func, bool) bool,
-) error {
-	oldB := caller.Block(0)
-	fb := caller.CloneInto(pkg)
-	fb.ResetCFG()
-	newB := fb.AddBlock()
-
-	valMap := make(map[ssa.ValueID]ssa.ValueID, caller.NumValues())
-	inlinedTuple := make(map[ssa.ValueID][]ssa.ValueID)
-
-	findTypeInPkg := func(want goir.Type) (goir.TypeID, error) {
-		for id := goir.TypeID(0); int(id) < pkg.NumTypes(); id++ {
-			if pkg.Type(id).Identical(want) {
-				return id, nil
-			}
-		}
-		if isUnnamedBasicScalar(want) {
-			return pkg.AddBasicType(want.Kind()), nil
-		}
-		return 0, fmt.Errorf("inline: cannot map cross-package type %s into %s", want, pkg.PkgPath())
-	}
-
-	for i := range oldB.NumValues() {
-		oldID := oldB.ValueID(i)
-		v := caller.Value(oldID)
-		switch v.Op() {
-		case goir.OpInitMem:
-			valMap[oldID] = fb.InitMem()
-		case goir.OpParam:
-			valMap[oldID] = fb.Param(int(v.AuxInt()))
-		case goir.OpConstInt:
-			valMap[oldID] = fb.AddConstInt(newB, v.TypeID(), v.AuxInt())
-		case goir.OpConstNil:
-			valMap[oldID] = fb.AddConstNil(newB, v.TypeID())
-		case goir.OpConstString:
-			valMap[oldID] = fb.AddConstString(newB, v.TypeID(), v.SymName())
-		case goir.OpUndef:
-			valMap[oldID] = fb.AddUndef(newB, v.TypeID())
-		case goir.OpSelectN:
-			srcOld := v.ArgID(0)
-			if elems, ok := inlinedTuple[srcOld]; ok {
-				valMap[oldID] = elems[int(v.AuxInt())]
-			}
-		case goir.OpCall:
-			calleeSym := v.SymName()
-			mappedMem := valMap[v.MemoryArg()]
-			mappedArgs := make([]ssa.ValueID, v.NumArgs())
-			for ai := range v.NumArgs() {
-				mappedArgs[ai] = valMap[v.ArgID(ai)]
-			}
-
-			callee, crossPkg, ok := resolveCallee(calleeSym)
-			if ok && canInline(caller, v, callee, crossPkg) {
-				cb := callee.Block(0)
-				cMap := make(map[ssa.ValueID]ssa.ValueID, callee.NumValues())
-				cTuples := make(map[ssa.ValueID][]ssa.ValueID)
-				curMem := mappedMem
-
-				for ci := range cb.NumValues() {
-					cid := cb.ValueID(ci)
-					cv := callee.Value(cid)
-					switch cv.Op() {
-					case goir.OpInitMem:
-						cMap[cid] = mappedMem
-					case goir.OpParam:
-						cMap[cid] = mappedArgs[int(cv.AuxInt())]
-					case goir.OpConstInt:
-						tid, err := findTypeInPkg(cv.Type())
-						if err != nil {
-							return err
-						}
-						cMap[cid] = fb.AddConstInt(newB, tid, cv.AuxInt())
-					case goir.OpConstNil:
-						tid, err := findTypeInPkg(cv.Type())
-						if err != nil {
-							return err
-						}
-						cMap[cid] = fb.AddConstNil(newB, tid)
-					case goir.OpConstString:
-						tid, err := findTypeInPkg(cv.Type())
-						if err != nil {
-							return err
-						}
-						cMap[cid] = fb.AddConstString(newB, tid, cv.SymName())
-					case goir.OpUndef:
-						tid, err := findTypeInPkg(cv.Type())
-						if err != nil {
-							return err
-						}
-						cMap[cid] = fb.AddUndef(newB, tid)
-					case goir.OpSelectN:
-						cMap[cid] = cTuples[cv.ArgID(0)][int(cv.AuxInt())]
-					case goir.OpCall:
-						subSym := pkg.AddSymbol(cv.SymName())
-						subArgs := make([]ssa.ValueID, cv.NumArgs())
-						for sai := range cv.NumArgs() {
-							subArgs[sai] = cMap[cv.ArgID(sai)]
-						}
-						var resTypes []goir.TypeID
-						if cv.Type().IsTuple() {
-							nRes := cv.Type().NumTupleElems() - 1
-							resTypes = make([]goir.TypeID, nRes)
-							for ri := range nRes {
-								tid, err := findTypeInPkg(cv.Type().TupleElem(ri))
-								if err != nil {
-									return err
-								}
-								resTypes[ri] = tid
-							}
-						}
-						subRes, nextMem := fb.AddCall(newB, cMap[cv.MemoryArg()], subSym, resTypes, subArgs...)
-						curMem = nextMem
-						if len(resTypes) == 0 {
-							cMap[cid] = nextMem
-						} else {
-							cTuples[cid] = append(subRes, nextMem)
-						}
-					}
-				}
-
-				if v.IsMemory() {
-					valMap[oldID] = curMem
-				} else {
-					nRes := cb.NumControls()
-					elems := make([]ssa.ValueID, nRes+1)
-					for ri := range nRes {
-						elems[ri] = cMap[cb.Control(ri)]
-					}
-					elems[nRes] = curMem
-					inlinedTuple[oldID] = elems
-				}
-				continue
-			}
-
-			var resTypes []goir.TypeID
-			if v.Type().IsTuple() {
-				nRes := v.Type().NumTupleElems() - 1
-				resTypes = make([]goir.TypeID, nRes)
-				for ri := range nRes {
-					resTypes[ri] = v.Type().TupleElemID(ri)
-				}
-			}
-			callRes, nextMem := fb.AddCall(newB, mappedMem, v.AuxSym(), resTypes, mappedArgs...)
-			if len(resTypes) == 0 {
-				valMap[oldID] = nextMem
-			} else {
-				inlinedTuple[oldID] = append(callRes, nextMem)
-			}
-		}
-	}
-
-	retVals := make([]ssa.ValueID, oldB.NumControls())
-	for ci := range oldB.NumControls() {
-		retVals[ci] = valMap[oldB.Control(ci)]
-	}
-	fb.SetBlock(newB, goir.Ret(retVals...))
-	pkg.ReplaceFunc(fb)
 	return nil
 }

@@ -1,9 +1,13 @@
 // Package escape implements Stage 4.3 single-pass post-inline escape analysis
 // over a mutable working GoIR package, promoting non-escaping allocations to
-// stack, Per-G dstack, or stack-allocated SwissMaps (mirroring cmd/compile/internal/escape).
+// stack, Per-G dstack, stack-allocated SwissMaps, or zero-copy read-only views
+// (mirroring cmd/compile/internal/escape).
 package escape
 
 import (
+	"fmt"
+	"io"
+
 	"github.com/xgo-dev/llgo/internal/goir"
 	"github.com/xgo-dev/llgo/internal/ipa"
 	"github.com/xgo-dev/llgo/internal/ssa"
@@ -14,17 +18,503 @@ import (
 const (
 	MaxStackObjBytes  int64 = 64 << 10
 	MaxFuncStackBytes int64 = 128 << 10
+	DStackMinBytes    int64 = 16 << 10 // Large non-escaping buffers routed to Per-G LIFO dstack
+	MaxStackMapHint   int64 = 8        // Single-group SwissMap threshold for stack allocation
 )
 
 // Options configures escape analysis diagnostics (-m / -m=2) and cache reuse.
 type Options struct {
-	Cache *ssa.Cache
-	Debug int // -m diagnostic verbosity (0=off, 1=escapes, 2=reasons)
+	Cache      *ssa.Cache
+	Debug      int       // -m diagnostic verbosity (0=off, 1=escapes, 2=reasons)
+	DiagWriter io.Writer // Optional destination for -m diagnostics
 }
 
-// Run computes post-inline allocation placement, FlagNoScan, FlagDStack,
-// FlagStackMap, and NoCapture summaries inside the mutable working package pkg
-// (cloning only modified functions). Ownership of Derive/Freeze belongs to opt.Run.
+// Run computes post-inline allocation placement, FlagNoScan, FlagDStack, and
+// FlagStackMap inside the mutable working package pkg (cloning only modified
+// functions via fn.CloneInto(pkg) + pkg.ReplaceFunc). Ownership of Derive/Freeze
+// belongs to opt.Run.
 func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) error {
-	panic("not implemented")
+	if pkg == nil {
+		return fmt.Errorf("escape: nil package")
+	}
+	if pkg.IsFrozen() {
+		return fmt.Errorf("escape: expected mutable working package from opt.Run")
+	}
+
+	for fi := range pkg.NumFuncs() {
+		fn := pkg.FuncAt(fi)
+		if !fn.IsDefined() {
+			continue
+		}
+		edits := analyzeFunc(pkg, fn, facts, opts)
+		if len(edits) == 0 {
+			continue
+		}
+		fb := fn.CloneInto(pkg)
+		for _, ed := range edits {
+			v := fb.Value(ed.vid)
+			if ed.rewriteOp != goir.OpInvalid && ed.rewriteOp != v.Op() {
+				v.Rewrite(ed.rewriteOp, 0, false)
+			}
+			if ed.newFlags != v.Flags() {
+				v.SetFlags(ed.newFlags)
+			}
+		}
+		pkg.ReplaceFunc(fb)
+	}
+	return nil
+}
+
+func analyzeFunc(pkg *goir.Package, fn goir.Func, facts *ipa.ProgramFacts, opts Options) []valueEdit {
+	// Fast check: skip functions with no allocation sites before DomTree/Loops (zero-clone untouched functions).
+	hasAlloc := false
+	for bi := range fn.NumBlocks() {
+		b := fn.BlockAt(bi)
+		for vi := range b.NumValues() {
+			if isAllocSite(b.Value(vi)) {
+				hasAlloc = true
+				break
+			}
+		}
+		if hasAlloc {
+			break
+		}
+	}
+	if !hasAlloc {
+		return nil
+	}
+
+	dt := fn.DomTree()
+	rpo := dt.RPO()
+
+	var allocSites []ssa.ValueID
+	for _, bid := range rpo {
+		b := fn.Block(bid)
+		for vi := range b.NumValues() {
+			vid := b.ValueID(vi)
+			if isAllocSite(fn.Value(vid)) {
+				allocSites = append(allocSites, vid)
+			}
+		}
+	}
+	if len(allocSites) == 0 {
+		return nil
+	}
+
+	nVals := fn.NumValues()
+	escapes := make([]bool, nVals)
+	mutated := make([]bool, nVals)
+	// flowsFrom[dst] holds sources `src` such that if dst escapes/mutates, src escapes/mutates.
+	flowsFrom := make([][]ssa.ValueID, nVals)
+	// flowsTo[src] holds targets `dst` for forward reachability (loop-carried escape detection).
+	flowsTo := make([][]ssa.ValueID, nVals)
+
+	addFlow := func(src, dst ssa.ValueID) {
+		if src == ssa.NoValue || dst == ssa.NoValue || src == dst {
+			return
+		}
+		flowsFrom[dst] = append(flowsFrom[dst], src)
+		flowsTo[src] = append(flowsTo[src], dst)
+	}
+
+	// Pre-index OpSelectN projections per call/tuple instruction by slot index.
+	callProjs := make(map[ssa.ValueID][]slotProj)
+	for _, bid := range rpo {
+		b := fn.Block(bid)
+		for vi := range b.NumValues() {
+			vid := b.ValueID(vi)
+			v := fn.Value(vid)
+			if v.Op() == goir.OpSelectN && v.NumArgs() == 1 && !v.IsMemory() {
+				src := v.ArgID(0)
+				callProjs[src] = append(callProjs[src], slotProj{slot: int(v.AuxInt()), vid: vid})
+			}
+		}
+	}
+
+	// Build loop membership table for loop-carried and cross-suspend escape detection.
+	loops := fn.Loops()
+	blockLoops := make([][]*ssa.Loop, fn.NumBlocks())
+	for _, L := range loops {
+		for _, bid := range L.Blocks {
+			blockLoops[bid] = append(blockLoops[bid], L)
+		}
+	}
+
+	// Track store pairs and per-root stored values / pointer loads so loading a
+	// pointer back out of a non-escaping local container still propagates escape.
+	type storeEdge struct {
+		valID ssa.ValueID
+		dstID ssa.ValueID
+	}
+	var storeEdges []storeEdge
+	storedIntoRoot := make(map[ssa.ValueID][]ssa.ValueID)
+	loadedFromRoot := make(map[ssa.ValueID][]ssa.ValueID)
+
+	recordStore := func(dst, val ssa.ValueID) {
+		mutated[dst] = true
+		addFlow(val, dst)
+		roots, sinkEsc := resolveStoreRoots(fn, dst)
+		if sinkEsc {
+			escapes[val] = true
+		}
+		for _, r := range roots {
+			addFlow(val, r)
+			storeEdges = append(storeEdges, storeEdge{valID: val, dstID: r})
+			storedIntoRoot[r] = append(storedIntoRoot[r], val)
+		}
+	}
+
+	recordLoadFrom := func(ptr, loadedVal ssa.ValueID) {
+		if !fn.Value(loadedVal).Type().HasPointers() {
+			return
+		}
+		roots, _ := resolveStoreRoots(fn, ptr)
+		for _, r := range roots {
+			loadedFromRoot[r] = append(loadedFromRoot[r], loadedVal)
+		}
+	}
+
+	// Pass 1: Build value-flow edges, direct escape sinks, and mutation sinks.
+	for _, bid := range rpo {
+		b := fn.Block(bid)
+		for vi := range b.NumValues() {
+			vid := b.ValueID(vi)
+			v := fn.Value(vid)
+
+			switch v.Op() {
+			case goir.OpGlobalAddr:
+				escapes[vid] = true
+
+			case goir.OpSelectN:
+				if v.IsMemory() {
+					continue
+				}
+				if v.NumArgs() == 1 {
+					src := v.Arg(0)
+					switch src.Op() {
+					case goir.OpCall, goir.OpIfaceCall, goir.OpCallIndirect,
+						goir.OpForeignCall, goir.OpPyCall, goir.OpChanRecv:
+						// Call return-slot flow is handled by applyCallEscapeSummary.
+					case goir.OpLoad, goir.OpMapLookup:
+						// Reading through a pointer does not make the pointer itself escape,
+						// but a pointer loaded out of a local container aliases stored pointers.
+						if src.NumArgs() > 0 {
+							recordLoadFrom(src.ArgID(0), vid)
+						}
+					default:
+						addFlow(src.ID(), vid)
+					}
+				}
+
+			case goir.OpLoad, goir.OpMapLookup:
+				if !v.Type().IsTuple() && !v.IsMemory() && v.NumArgs() > 0 {
+					recordLoadFrom(v.ArgID(0), vid)
+				}
+
+			case goir.OpFieldAddr, goir.OpIndexAddr, goir.OpPtrAdd,
+				goir.OpSliceSub, goir.OpSlicePtr, goir.OpStringPtr,
+				goir.OpIfaceData, goir.OpTypeAssert, goir.OpClosureEnv:
+				if v.NumArgs() > 0 {
+					addFlow(v.ArgID(0), vid)
+				}
+
+			case goir.OpConvert:
+				if v.NumArgs() > 0 {
+					src := v.Arg(0)
+					dstT := resultDataType(v)
+					if dstT.Valid() && dstT.Kind() == goir.TypeUintptr && src.Type().HasPointers() {
+						// Converting a pointer to uintptr conservatively escapes.
+						escapes[src.ID()] = true
+					} else if !isStringToBytes(v) {
+						addFlow(src.ID(), vid)
+					}
+				}
+
+			case goir.OpPhi:
+				if !v.IsMemory() {
+					for ai := range v.NumArgs() {
+						addFlow(v.ArgID(ai), vid)
+					}
+				}
+
+			case goir.OpMakeTuple, goir.OpMakeClosure, goir.OpMakeIface:
+				for ai := range v.NumArgs() {
+					addFlow(v.ArgID(ai), vid)
+				}
+
+			case goir.OpSliceMake:
+				// In 2-arg (ptr, len) or 3-arg (ptr, len, cap) header-wrapping forms,
+				// arg0 is an existing backing pointer whose escape/mutation tracks the slice.
+				if v.NumArgs() >= 2 {
+					arg0K := v.Arg(0).Type().Kind()
+					if arg0K == goir.TypePointer || arg0K == goir.TypeUnsafePtr {
+						addFlow(v.ArgID(0), vid)
+					}
+				}
+
+			case goir.OpSliceAppend:
+				if v.NumArgs() > 0 {
+					mutated[v.ArgID(0)] = true
+				}
+				for ai := range v.NumArgs() {
+					addFlow(v.ArgID(ai), vid)
+				}
+
+			case goir.OpStore:
+				if v.NumArgs() >= 2 {
+					recordStore(v.ArgID(0), v.ArgID(1))
+				}
+
+			case goir.OpMemCopy:
+				if v.NumArgs() >= 2 {
+					dst := v.ArgID(0)
+					src := v.ArgID(1)
+					mutated[dst] = true
+					srcT := fn.Value(src).Type()
+					if srcT.Kind() != goir.TypePointer || srcT.Elem().HasPointers() {
+						recordStore(dst, src)
+					}
+				}
+
+			case goir.OpMemZero:
+				if v.NumArgs() >= 1 {
+					mutated[v.ArgID(0)] = true
+				}
+
+			case goir.OpSliceCopy:
+				if v.NumArgs() >= 1 {
+					dst := v.ArgID(0)
+					mutated[dst] = true
+					if v.NumArgs() >= 2 {
+						src := v.ArgID(1)
+						srcT := fn.Value(src).Type()
+						// Copying between slices with pointer-bearing elements (e.g. copy([]*T, []*T))
+						// transfers stored pointers from src into dst; copying scalar bytes (e.g. string/[]byte) does not.
+						if srcT.Kind() != goir.TypeString && (srcT.Kind() != goir.TypeSlice || srcT.Elem().HasPointers()) {
+							recordStore(dst, src)
+						}
+					}
+				}
+
+			case goir.OpMapAssign:
+				if v.NumArgs() >= 3 {
+					m := v.ArgID(0)
+					recordStore(m, v.ArgID(1))
+					recordStore(m, v.ArgID(2))
+				}
+
+			case goir.OpMapDelete, goir.OpMapClear:
+				if v.NumArgs() >= 1 {
+					mutated[v.ArgID(0)] = true
+				}
+
+			case goir.OpChanSend:
+				if v.NumArgs() >= 2 {
+					escapes[v.ArgID(1)] = true
+				}
+
+			case goir.OpChanSelect:
+				// Conservatively treat all select case operands (send values, recv buffers) as escaping and mutated.
+				for ai := range v.NumArgs() {
+					escapes[v.ArgID(ai)] = true
+					mutated[v.ArgID(ai)] = true
+				}
+
+			case goir.OpAtomic:
+				if v.NumArgs() >= 1 {
+					dst := v.ArgID(0)
+					mutated[dst] = true
+					for ai := 1; ai < v.NumArgs(); ai++ {
+						if v.Arg(ai).Type().HasPointers() {
+							recordStore(dst, v.ArgID(ai))
+						}
+					}
+				}
+
+			case goir.OpGoSpawn, goir.OpDeferPush:
+				for ai := range v.NumArgs() {
+					escapes[v.ArgID(ai)] = true
+					mutated[v.ArgID(ai)] = true
+				}
+
+			case goir.OpPanic:
+				for ai := range v.NumArgs() {
+					escapes[v.ArgID(ai)] = true
+				}
+
+			case goir.OpCall:
+				calleeSym := v.SymName()
+				if callee := pkg.Func(calleeSym); callee.Valid() && callee.HasUintptrEscapes() {
+					for ai := range v.NumArgs() {
+						escapes[v.ArgID(ai)] = true
+						mutated[v.ArgID(ai)] = true
+					}
+					continue
+				}
+				applyCallEscapeSummary(v, facts.Func(calleeSym).Escape(), callProjs[vid], escapes, mutated, addFlow)
+
+			case goir.OpIfaceCall:
+				sf := facts.IfaceSlotForPkg(pkg.PkgPath(), v.SymName())
+				applyCallEscapeSummary(v, sf.Escape(), callProjs[vid], escapes, mutated, addFlow)
+
+			case goir.OpCallIndirect, goir.OpForeignCall, goir.OpPyCall:
+				for ai := range v.NumArgs() {
+					escapes[v.ArgID(ai)] = true
+					mutated[v.ArgID(ai)] = true
+				}
+			}
+		}
+
+		// Returned values and panic payloads escape from the function.
+		if b.Kind() == goir.BlockRet || b.Kind() == goir.BlockExit {
+			for ci := range b.NumControls() {
+				escapes[b.Control(ci)] = true
+			}
+		}
+	}
+
+	// Connect stored pointer values to pointer values loaded back from the same local root.
+	for root, loads := range loadedFromRoot {
+		for _, storedVal := range storedIntoRoot[root] {
+			for _, loadedVal := range loads {
+				addFlow(storedVal, loadedVal)
+			}
+		}
+	}
+
+	// Pass 2: Loop-carried allocation escape check.
+	// An allocation inside a loop L that flows into a loop-header Phi or is stored
+	// into an object defined outside L cannot safely reuse a single stack slot.
+	if len(loops) > 0 {
+		for _, allocID := range allocSites {
+			allocBlk := fn.ValueBlock(allocID)
+			enclosing := blockLoops[allocBlk]
+			if len(enclosing) == 0 {
+				continue
+			}
+			// Forward BFS along flowsTo from allocID.
+			seen := make(map[ssa.ValueID]bool)
+			queue := []ssa.ValueID{allocID}
+			seen[allocID] = true
+			loopEsc := false
+			for head := 0; head < len(queue) && !loopEsc; head++ {
+				cur := queue[head]
+				cv := fn.Value(cur)
+				if cv.Op() == goir.OpPhi && !cv.IsMemory() {
+					for _, L := range enclosing {
+						if cv.BlockID() == L.Header {
+							loopEsc = true
+							break
+						}
+					}
+				}
+				for _, nxt := range flowsTo[cur] {
+					if !seen[nxt] {
+						seen[nxt] = true
+						queue = append(queue, nxt)
+					}
+				}
+			}
+			if !loopEsc {
+				for _, se := range storeEdges {
+					if seen[se.valID] {
+						dstBlk := fn.ValueBlock(se.dstID)
+						for _, L := range enclosing {
+							if !L.Contains(dstBlk) {
+								loopEsc = true
+								break
+							}
+						}
+					}
+					if loopEsc {
+						break
+					}
+				}
+			}
+			if loopEsc {
+				escapes[allocID] = true
+			}
+		}
+	}
+
+	// Pass 2.5: Cross-suspend allocation promotion.
+	// Any allocation whose address (or forward-reachable derived value) crosses
+	// a coroutine suspend point, is passed to a suspending call, or lives in a
+	// loop containing a suspend site cannot safely reside on the native OS stack.
+	markCrossSuspendAllocs(pkg, fn, rpo, blockLoops, allocSites, flowsTo, facts, escapes)
+
+	// Pass 3: Backward fixed-point propagation for escapes and mutated.
+	propagateBackward(escapes, flowsFrom)
+	propagateBackward(mutated, flowsFrom)
+
+	// Pass 4: Assign final placement, stack caps, and allocation flags.
+	return assignAllocPlacement(pkg, fn, allocSites, escapes, mutated, opts)
+}
+
+// resolveStoreRoots finds root base value(s) behind an address derivation chain
+// and reports whether storing through dst automatically escapes to caller/heap.
+func resolveStoreRoots(fn goir.Func, dst ssa.ValueID) (roots []ssa.ValueID, sinkEscapes bool) {
+	visited := make(map[ssa.ValueID]bool, 4)
+	stack := []ssa.ValueID{dst}
+	for len(stack) > 0 {
+		cur := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
+		if cur == ssa.NoValue || visited[cur] {
+			continue
+		}
+		visited[cur] = true
+		cv := fn.Value(cur)
+		switch cv.Op() {
+		case goir.OpFieldAddr, goir.OpIndexAddr, goir.OpPtrAdd,
+			goir.OpSliceSub, goir.OpSlicePtr, goir.OpStringPtr,
+			goir.OpIfaceData, goir.OpTypeAssert, goir.OpClosureEnv:
+			if cv.NumArgs() > 0 {
+				stack = append(stack, cv.ArgID(0))
+			}
+		case goir.OpSelectN:
+			if cv.NumArgs() > 0 {
+				src := cv.Arg(0)
+				if isAllocSite(src) || src.Op() == goir.OpSliceSub || src.Op() == goir.OpSliceAppend {
+					stack = append(stack, src.ID())
+				} else {
+					sinkEscapes = true
+				}
+			}
+		case goir.OpPhi:
+			for ai := range cv.NumArgs() {
+				stack = append(stack, cv.ArgID(ai))
+			}
+		case goir.OpAlloc, goir.OpHeapAlloc, goir.OpSliceMake, goir.OpMapMake,
+			goir.OpMakeClosure, goir.OpMakeIface:
+			roots = append(roots, cur)
+		case goir.OpConvert:
+			if isStringToBytes(cv) {
+				roots = append(roots, cur)
+			} else if cv.NumArgs() > 0 {
+				stack = append(stack, cv.ArgID(0))
+			}
+		default:
+			// OpParam, OpGlobalAddr, OpLoad, OpCall result, etc.: storing into it escapes.
+			sinkEscapes = true
+		}
+	}
+	return roots, sinkEscapes
+}
+
+func propagateBackward(marked []bool, flowsFrom [][]ssa.ValueID) {
+	queue := make([]ssa.ValueID, 0, 16)
+	for i, m := range marked {
+		if m {
+			queue = append(queue, ssa.ValueID(i))
+		}
+	}
+	for head := 0; head < len(queue); head++ {
+		dst := queue[head]
+		for _, src := range flowsFrom[dst] {
+			if !marked[src] {
+				marked[src] = true
+				queue = append(queue, src)
+			}
+		}
+	}
 }

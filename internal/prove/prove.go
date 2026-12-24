@@ -1,21 +1,355 @@
-// Package prove implements Stage 4.4 poset-based bounds-check and nil-check
-// elimination over a mutable working GoIR package (mirroring cmd/compile/internal/ssa/prove.go).
+// Package prove implements Stage 4.4 bounds-check and nil-check elimination
+// over a mutable working GoIR package using dominator-tree scoped interval
+// bounds, an endpoint-indexed relational inequality graph, and natural-loop
+// induction-variable analysis (mirroring cmd/compile/internal/ssa/prove.go
+// and loopbce.go).
 package prove
 
 import (
+	"fmt"
+	"io"
+	"math"
+
 	"github.com/xgo-dev/llgo/internal/goir"
 	"github.com/xgo-dev/llgo/internal/ssa"
 )
 
 // Options configures -d=prove diagnostics and per-worker scratch cache reuse.
 type Options struct {
-	Cache *ssa.Cache
-	Debug int // -d=prove diagnostic verbosity (0=off)
+	Cache      *ssa.Cache
+	Debug      int       // -d=prove diagnostic verbosity (0=off)
+	DiagWriter io.Writer // Optional destination for -d=prove diagnostics
 }
 
-// Run proves in-bounds and non-nil facts using dominator trees and loop
-// induction variables inside the mutable working package pkg (cloning only
-// modified functions). Ownership of Derive/Freeze belongs to opt.Run.
+// Run proves in-bounds and non-nil facts using dominator trees, scoped
+// branch/relational facts, and natural loop induction variables inside the
+// mutable working package pkg (cloning only modified functions via
+// fn.CloneInto(pkg) + pkg.ReplaceFunc). Ownership of Derive/Freeze belongs to opt.Run.
 func Run(pkg *goir.Package, opts Options) error {
-	panic("not implemented")
+	if pkg == nil {
+		return fmt.Errorf("prove: nil package")
+	}
+	if pkg.IsFrozen() {
+		return fmt.Errorf("prove: expected mutable working package from opt.Run")
+	}
+
+	for fi := range pkg.NumFuncs() {
+		fn := pkg.FuncAt(fi)
+		if !fn.IsDefined() {
+			continue
+		}
+		if err := proveFunc(pkg, fn, opts); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func proveFunc(pkg *goir.Package, fn goir.Func, opts Options) error {
+	// Quick scan: skip functions with no checks or dereferences/indexing before DomTree/Loops.
+	hasInteresting := false
+	for bi := range fn.NumBlocks() {
+		b := fn.BlockAt(bi)
+		for vi := range b.NumValues() {
+			switch b.Value(vi).Op() {
+			case goir.OpNilCheck, goir.OpBoundsCheck, goir.OpSliceBoundsCheck,
+				goir.OpLoad, goir.OpStore, goir.OpIndexAddr, goir.OpStringIndex:
+				hasInteresting = true
+			}
+			if hasInteresting {
+				break
+			}
+		}
+		if hasInteresting {
+			break
+		}
+	}
+	if !hasInteresting {
+		return nil
+	}
+
+	dt := fn.DomTree()
+	rpo := dt.RPO()
+	if len(rpo) == 0 {
+		return nil
+	}
+
+	// Confirm at least one reachable block has an interesting op before Loops.
+	interesting := false
+	for _, bid := range rpo {
+		b := fn.Block(bid)
+		for vi := range b.NumValues() {
+			switch fn.Value(b.ValueID(vi)).Op() {
+			case goir.OpNilCheck, goir.OpBoundsCheck, goir.OpSliceBoundsCheck,
+				goir.OpLoad, goir.OpStore, goir.OpIndexAddr, goir.OpStringIndex:
+				interesting = true
+			}
+			if interesting {
+				break
+			}
+		}
+		if interesting {
+			break
+		}
+	}
+	if !interesting {
+		return nil
+	}
+
+	loops := fn.Loops()
+	ivFacts := findLoopIndVars(fn, dt, loops)
+
+	ft := newFactsTable(fn)
+	eliminate := make(map[ssa.ValueID]bool)
+	addFlags := make(map[ssa.ValueID]goir.ValueFlags)
+
+	var dfs func(bid ssa.BlockID)
+	dfs = func(bid ssa.BlockID) {
+		mark := ft.push()
+		defer ft.pop(mark)
+
+		// Apply loop induction variable facts on loop header entry.
+		for _, ivf := range ivFacts[bid] {
+			if ivf.hasMin {
+				ft.tightenRange(ivf.iv, ivf.minVal, math.MaxInt64)
+			}
+			if ivf.hasMaxRel {
+				ft.addRel(ivf.iv, ivf.maxRelVal, true, false)
+			}
+		}
+
+		b := fn.Block(bid)
+		for vi := range b.NumValues() {
+			vid := b.ValueID(vi)
+			v := fn.Value(vid)
+
+			switch v.Op() {
+			case goir.OpAlloc, goir.OpHeapAlloc, goir.OpGlobalAddr, goir.OpFuncAddr,
+				goir.OpMapMake, goir.OpChanMake, goir.OpMakeClosure, goir.OpMakeIface:
+				ft.markNonNil(vid)
+
+			case goir.OpSelectN:
+				if v.NumArgs() == 1 && !v.IsMemory() {
+					src := v.Arg(0)
+					switch src.Op() {
+					case goir.OpAlloc, goir.OpHeapAlloc, goir.OpMapMake, goir.OpChanMake,
+						goir.OpMakeClosure, goir.OpMakeIface:
+						if v.AuxInt() == 0 {
+							ft.markNonNil(vid)
+						}
+					}
+				}
+
+			case goir.OpFieldAddr, goir.OpIndexAddr:
+				if v.NumArgs() > 0 && ft.isNonNil(v.ArgID(0)) {
+					ft.markNonNil(vid)
+				}
+				if v.Op() == goir.OpIndexAddr && v.NumArgs() >= 2 {
+					if lenVal, ok := ft.sliceLenOf[v.ArgID(0)]; ok && ft.isInBounds(v.ArgID(1), lenVal) {
+						if !v.HasFlag(goir.FlagInBounds) {
+							addFlags[vid] |= goir.FlagInBounds
+						}
+					}
+				}
+
+			case goir.OpStringIndex:
+				if v.NumArgs() >= 2 {
+					if lenVal, ok := ft.sliceLenOf[v.ArgID(0)]; ok && ft.isInBounds(v.ArgID(1), lenVal) {
+						if !v.HasFlag(goir.FlagInBounds) {
+							addFlags[vid] |= goir.FlagInBounds
+						}
+					}
+				}
+
+			case goir.OpSliceLen:
+				ft.tightenRange(vid, 0, math.MaxInt64)
+				if v.NumArgs() >= 1 {
+					s := v.ArgID(0)
+					ft.setSliceLen(s, vid)
+					if capVal, ok := ft.sliceCapOf[s]; ok {
+						ft.addRel(vid, capVal, false, false)
+					}
+				}
+
+			case goir.OpSliceCap:
+				ft.tightenRange(vid, 0, math.MaxInt64)
+				if v.NumArgs() >= 1 {
+					s := v.ArgID(0)
+					ft.setSliceCap(s, vid)
+					if lenVal, ok := ft.sliceLenOf[s]; ok {
+						ft.addRel(lenVal, vid, false, false)
+					}
+				}
+
+			case goir.OpStringLen, goir.OpMapLen, goir.OpChanLen, goir.OpChanCap:
+				ft.tightenRange(vid, 0, math.MaxInt64)
+				if v.Op() == goir.OpStringLen && v.NumArgs() >= 1 {
+					ft.setSliceLen(v.ArgID(0), vid)
+				}
+
+			case goir.OpAnd:
+				if v.NumArgs() == 2 {
+					a, c := v.Arg(0), v.Arg(1)
+					if c.Op() == goir.OpConstInt && c.AuxInt() >= 0 {
+						ft.tightenRange(vid, 0, c.AuxInt())
+					} else if a.Op() == goir.OpConstInt && a.AuxInt() >= 0 {
+						ft.tightenRange(vid, 0, a.AuxInt())
+					}
+				}
+
+			case goir.OpRem:
+				if v.NumArgs() == 2 && ft.isNonNeg(v.ArgID(0)) {
+					if d := v.Arg(1); d.Op() == goir.OpConstInt && d.AuxInt() > 0 {
+						ft.tightenRange(vid, 0, d.AuxInt()-1)
+						ft.addRel(vid, v.ArgID(1), true, false)
+					}
+				}
+
+			case goir.OpAdd:
+				if v.NumArgs() == 2 && isSignedIntKind(v.Type().Kind()) {
+					maxS := maxSignedForType(v.Type())
+					ra, okA := ft.getRange(v.ArgID(0))
+					rb, okB := ft.getRange(v.ArgID(1))
+					if okA && okB {
+						if ra.min >= 0 && rb.min >= 0 && ra.max <= maxS-rb.max {
+							ft.tightenRange(vid, ra.min+rb.min, ra.max+rb.max)
+							if rb.min > 0 {
+								ft.addRel(v.ArgID(0), vid, true, false)
+							}
+							if ra.min > 0 {
+								ft.addRel(v.ArgID(1), vid, true, false)
+							}
+						}
+					}
+				}
+
+			case goir.OpSub:
+				if v.NumArgs() == 2 && isSignedIntKind(v.Type().Kind()) {
+					ra, okA := ft.getRange(v.ArgID(0))
+					rb, okB := ft.getRange(v.ArgID(1))
+					if okA && okB && rb.min > 0 && ra.min >= rb.max {
+						ft.tightenRange(vid, ra.min-rb.max, ra.max-rb.min)
+						ft.addRel(vid, v.ArgID(0), true, false)
+					}
+				}
+
+			case goir.OpLoad, goir.OpStore:
+				if v.NumArgs() >= 1 {
+					ptr := v.ArgID(0)
+					if ft.isNonNil(ptr) {
+						if !v.HasFlag(goir.FlagNonNil) {
+							addFlags[vid] |= goir.FlagNonNil
+						}
+					} else {
+						// Dereferencing ptr proves it non-nil for all dominated uses.
+						ft.markNonNil(ptr)
+					}
+				}
+
+			case goir.OpNilCheck:
+				if v.NumArgs() >= 1 {
+					ptr := v.ArgID(0)
+					if ft.isNonNil(ptr) {
+						eliminate[vid] = true
+						if opts.Debug > 0 && opts.DiagWriter != nil {
+							fmt.Fprintf(opts.DiagWriter, "%s: eliminated redundant NilCheck %s on %s\n", fn.Sym(), vid, ptr)
+						}
+					} else {
+						// Surviving NilCheck proves ptr non-nil for subsequent dominated ops.
+						ft.markNonNil(ptr)
+					}
+				}
+
+			case goir.OpBoundsCheck:
+				if v.NumArgs() >= 2 {
+					idx, length := v.ArgID(0), v.ArgID(1)
+					if ft.isInBounds(idx, length) {
+						eliminate[vid] = true
+						if opts.Debug > 0 && opts.DiagWriter != nil {
+							fmt.Fprintf(opts.DiagWriter, "%s: eliminated redundant BoundsCheck %s (%s < %s)\n", fn.Sym(), vid, idx, length)
+						}
+					} else {
+						// Surviving BoundsCheck proves 0 <= idx < length for dominated ops.
+						unsigned := isUnsignedKind(fn.Value(idx).Type().Kind())
+						if !unsigned {
+							ft.tightenRange(idx, 0, math.MaxInt64)
+							ft.tightenRange(length, 1, math.MaxInt64)
+						}
+						ft.addRel(idx, length, true, unsigned)
+					}
+				}
+
+			case goir.OpSliceBoundsCheck:
+				switch v.NumArgs() {
+				case 2:
+					high, limit := v.ArgID(0), v.ArgID(1)
+					if ft.isSliceInBounds(ssa.NoValue, high, limit) {
+						eliminate[vid] = true
+						if opts.Debug > 0 && opts.DiagWriter != nil {
+							fmt.Fprintf(opts.DiagWriter, "%s: eliminated redundant SliceBoundsCheck %s (%s <= %s)\n", fn.Sym(), vid, high, limit)
+						}
+					} else {
+						unsigned := isUnsignedKind(fn.Value(high).Type().Kind())
+						if !unsigned {
+							ft.tightenRange(high, 0, math.MaxInt64)
+							ft.tightenRange(limit, 0, math.MaxInt64)
+						}
+						ft.addRel(high, limit, false, unsigned)
+					}
+				case 3:
+					low, high, limit := v.ArgID(0), v.ArgID(1), v.ArgID(2)
+					if ft.isSliceInBounds(low, high, limit) {
+						eliminate[vid] = true
+						if opts.Debug > 0 && opts.DiagWriter != nil {
+							fmt.Fprintf(opts.DiagWriter, "%s: eliminated redundant SliceBoundsCheck %s (%s <= %s <= %s)\n", fn.Sym(), vid, low, high, limit)
+						}
+					} else {
+						unsigned := isUnsignedKind(fn.Value(low).Type().Kind())
+						if !unsigned {
+							ft.tightenRange(low, 0, math.MaxInt64)
+							ft.tightenRange(high, 0, math.MaxInt64)
+							ft.tightenRange(limit, 0, math.MaxInt64)
+						}
+						ft.addRel(low, high, false, unsigned)
+						ft.addRel(high, limit, false, unsigned)
+					}
+				}
+			}
+		}
+
+		// Recurse into dominator-tree children, attaching branch facts when an edge
+		// from bid uniquely dominates child.
+		for _, child := range dt.Children(bid) {
+			childMark := ft.push()
+			if b.Kind() == goir.BlockIf && b.Succ(0) != b.Succ(1) && hasSingleReachablePred(fn, dt, child, bid) {
+				if b.Succ(0) == child {
+					ft.applyCond(b.Control(0), true)
+				} else if b.Succ(1) == child {
+					ft.applyCond(b.Control(0), false)
+				}
+			}
+			dfs(child)
+			ft.pop(childMark)
+		}
+	}
+
+	dfs(fn.EntryBlock())
+
+	if len(eliminate) == 0 && len(addFlags) == 0 {
+		return nil
+	}
+
+	// Fast path: only flag updates, zero CFG rebuild.
+	if len(eliminate) == 0 {
+		fb := fn.CloneInto(pkg)
+		for vid, flags := range addFlags {
+			fb.Value(vid).AddFlags(flags)
+		}
+		pkg.ReplaceFunc(fb)
+		return nil
+	}
+
+	// Full RPO rebuild omitting eliminated checks and rewiring memory/data tokens cleanly.
+	rebuildFuncWithoutChecks(pkg, fn, dt, eliminate, addFlags)
+	return nil
 }
