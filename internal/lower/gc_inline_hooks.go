@@ -3,6 +3,7 @@ package lower
 import (
 	"fmt"
 	"slices"
+	"strings"
 
 	"github.com/xgo-dev/llgo/internal/lir"
 	"github.com/xgo-dev/llgo/internal/ssa"
@@ -63,10 +64,13 @@ func AttachRuntimeInlineHooks(cgu *lir.CGU, wordSize int64) error {
 				if !isInlineableRuntimeHookCall(v, wordSize) {
 					continue
 				}
-				wantHooks[v.AuxSym] = true
 				if v.AuxSym == "runtime.gcWriteBarrier" || v.AuxSym == "runtime.gcWriteBarrierRange" {
+					if skipInlineWBForFunc(fn) {
+						continue
+					}
 					wbCalls = append(wbCalls, v)
 				}
+				wantHooks[v.AuxSym] = true
 			}
 		}
 	}
@@ -302,4 +306,13 @@ func isInlineableRuntimeHookCall(v *lir.Value, wordSize int64) bool {
 	default:
 		return false
 	}
+}
+
+func skipInlineWBForFunc(fn *lir.Func) bool {
+	if fn.Spec.Attr&lir.AttrCold != 0 {
+		return true
+	}
+	sym := fn.Spec.Sym
+	return strings.HasSuffix(sym, ".init") || strings.Contains(sym, ".init#") ||
+		strings.HasSuffix(sym, "$resumeUnwind")
 }

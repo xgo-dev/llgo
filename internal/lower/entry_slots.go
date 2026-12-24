@@ -16,6 +16,7 @@ func (fl *funcLowerer) scanAndAllocEntrySlots(b0 ssa.BlockID, rpo []ssa.BlockID)
 		}
 		id := fl.lirFn.AddValue(b0, lir.OpStackAlloc, fl.tl.ptrT, size, name)
 		fl.stackAllocSet[id] = true
+		fl.noWBSet[id] = true
 		return id
 	}
 

@@ -77,6 +77,9 @@ func (fl *funcLowerer) bindCallResults(v goir.Value, ls loweredSig, callVal ssa.
 				if fl.stackAllocSet[sretSlot] {
 					fl.stackAllocSet[fieldPtr] = true
 				}
+				if fl.noWBSet[sretSlot] {
+					fl.noWBSet[fieldPtr] = true
+				}
 			}
 			if isLargeAggregate(rt) {
 				out[i] = fieldPtr
@@ -129,6 +132,9 @@ func isNoUnwindRuntimeCall(sym string) bool {
 		"runtime.slicebytetostring", "runtime.stringtoslicebyte",
 		"runtime.stringtoslicerune", "runtime.slicerunetostring",
 		"runtime.concatstrings", "runtime.intstring",
+		"runtime.mapaccess1_faststr", "runtime.mapaccess2_faststr",
+		"runtime.mapaccess1_fast64", "runtime.mapaccess2_fast64",
+		"runtime.mapaccess1_fast32", "runtime.mapaccess2_fast32",
 		"runtime.itabType", "runtime.getClosureCtx", "runtime.setClosureCtx":
 		return true
 	}
@@ -212,42 +218,8 @@ func (fl *funcLowerer) lowerCall(v goir.Value) error {
 		fl.bindSingleOrTuple(v, z)
 		return nil
 	}
-	if v.NumArgs() == 1 {
-		switch sym {
-		case "runtime.gcTrailingZeros64":
-			x := fl.getVal(v.ArgID(0))
-			cFalse := fl.lirFn.AddValue(fl.curBlk, lir.OpConstInt, fl.tl.i1T, 0, "")
-			res64 := fl.lirFn.AddValue(fl.curBlk, lir.OpLLVMIntrinsic, fl.tl.i64T, 0, "llvm.cttz.i64", x, cFalse)
-			res16 := fl.lirFn.AddValue(fl.curBlk, lir.OpTrunc, fl.tl.i16T, 0, "", res64)
-			fl.bindSingleOrTuple(v, res16)
-			return nil
-		case "internal/runtime/sys.TrailingZeros64", "math/bits.TrailingZeros64":
-			x := fl.getVal(v.ArgID(0))
-			cFalse := fl.lirFn.AddValue(fl.curBlk, lir.OpConstInt, fl.tl.i1T, 0, "")
-			res := fl.lirFn.AddValue(fl.curBlk, lir.OpLLVMIntrinsic, fl.tl.i64T, 0, "llvm.cttz.i64", x, cFalse)
-			if fl.tl.wordSize == 4 {
-				res = fl.lirFn.AddValue(fl.curBlk, lir.OpTrunc, fl.tl.wordT, 0, "", res)
-			}
-			fl.bindSingleOrTuple(v, res)
-			return nil
-		case "internal/runtime/sys.LeadingZeros64", "math/bits.LeadingZeros64":
-			x := fl.getVal(v.ArgID(0))
-			cFalse := fl.lirFn.AddValue(fl.curBlk, lir.OpConstInt, fl.tl.i1T, 0, "")
-			res := fl.lirFn.AddValue(fl.curBlk, lir.OpLLVMIntrinsic, fl.tl.i64T, 0, "llvm.ctlz.i64", x, cFalse)
-			if fl.tl.wordSize == 4 {
-				res = fl.lirFn.AddValue(fl.curBlk, lir.OpTrunc, fl.tl.wordT, 0, "", res)
-			}
-			fl.bindSingleOrTuple(v, res)
-			return nil
-		case "internal/runtime/sys.OnesCount64", "math/bits.OnesCount64":
-			x := fl.getVal(v.ArgID(0))
-			res := fl.lirFn.AddValue(fl.curBlk, lir.OpLLVMIntrinsic, fl.tl.i64T, 0, "llvm.ctpop.i64", x)
-			if fl.tl.wordSize == 4 {
-				res = fl.lirFn.AddValue(fl.curBlk, lir.OpTrunc, fl.tl.wordT, 0, "", res)
-			}
-			fl.bindSingleOrTuple(v, res)
-			return nil
-		}
+	if fl.tryLowerStdIntrinsicCall(v, sym) {
+		return nil
 	}
 	if callee := fl.pl.pkg.Func(sym); callee.Valid() && callee.Sig().IsNativeFunc() {
 		return fl.lowerCCall(v, sym, callee.Sig().CallConv())
@@ -341,6 +313,9 @@ func (fl *funcLowerer) lowerMakeClosure(v goir.Value) error {
 		fl.registerBaseOf(fp, clo)
 		if fl.stackAllocSet[clo] {
 			fl.stackAllocSet[fp] = true
+		}
+		if fl.noWBSet[clo] {
+			fl.noWBSet[fp] = true
 		}
 		fl.emitHeapStoreWithBarrier(fp, argVal, ft, max(ft.Align(), 1))
 	}

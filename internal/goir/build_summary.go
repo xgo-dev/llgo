@@ -522,6 +522,14 @@ func isNonSuspendingRuntimeIndirect(pkgPath, sym string) bool {
 		"runtime.mapaccess2_faststr",
 		"runtime.mapassign_faststr",
 		"runtime.mapdelete_faststr",
+		"runtime.mapaccess1_fast64",
+		"runtime.mapaccess2_fast64",
+		"runtime.mapassign_fast64",
+		"runtime.mapdelete_fast64",
+		"runtime.mapaccess1_fast32",
+		"runtime.mapaccess2_fast32",
+		"runtime.mapassign_fast32",
+		"runtime.mapdelete_fast32",
 		"crypto/x509/internal/macos.syscall":
 		return true
 	}

@@ -137,6 +137,30 @@ func mapassign_faststr(t *abiMapType, m *maps.Map, s string) unsafe.Pointer
 //go:linkname mapdelete_faststr
 func mapdelete_faststr(t *abiMapType, m *maps.Map, ky string)
 
+//go:linkname mapaccess1_fast64
+func mapaccess1_fast64(t *abiMapType, m *maps.Map, key uint64) unsafe.Pointer
+
+//go:linkname mapaccess2_fast64
+func mapaccess2_fast64(t *abiMapType, m *maps.Map, key uint64) (unsafe.Pointer, bool)
+
+//go:linkname mapassign_fast64
+func mapassign_fast64(t *abiMapType, m *maps.Map, key uint64) unsafe.Pointer
+
+//go:linkname mapdelete_fast64
+func mapdelete_fast64(t *abiMapType, m *maps.Map, key uint64)
+
+//go:linkname mapaccess1_fast32
+func mapaccess1_fast32(t *abiMapType, m *maps.Map, key uint32) unsafe.Pointer
+
+//go:linkname mapaccess2_fast32
+func mapaccess2_fast32(t *abiMapType, m *maps.Map, key uint32) (unsafe.Pointer, bool)
+
+//go:linkname mapassign_fast32
+func mapassign_fast32(t *abiMapType, m *maps.Map, key uint32) unsafe.Pointer
+
+//go:linkname mapdelete_fast32
+func mapdelete_fast32(t *abiMapType, m *maps.Map, key uint32)
+
 func mapaccess(t *abiMapType, m *maps.Map, key unsafe.Pointer) (unsafe.Pointer, bool) {
 	return mapaccess2(t, m, key)
 }

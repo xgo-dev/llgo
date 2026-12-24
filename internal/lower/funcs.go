@@ -167,6 +167,7 @@ type funcLowerer struct {
 	sretParam     ssa.ValueID // Single ParamSRet at physical param index 0 (when lsig.hasSRet)
 	pendingPhis   []pendingPhi
 	stackAllocSet map[ssa.ValueID]bool // Known non-escaping local OpStackAlloc addresses
+	noWBSet       map[ssa.ValueID]bool // Known non-Go-heap addresses (stack, TLS, cframe, $resume retOut)
 
 	// Pre-allocated b0 slots keyed by GoIR ValueID
 	preAllocSlot  map[ssa.ValueID]ssa.ValueID
@@ -286,6 +287,7 @@ func (pl *pkgLowerer) lowerFunc(fn goir.Func) (int, *funcLowerMeta, error) {
 		valMap:         make(map[ssa.ValueID]ssa.ValueID, fn.NumValues()),
 		tupleResults:   make(map[ssa.ValueID][]ssa.ValueID),
 		stackAllocSet:  make(map[ssa.ValueID]bool),
+		noWBSet:        make(map[ssa.ValueID]bool),
 		preAllocSlot:   make(map[ssa.ValueID]ssa.ValueID),
 		preSRetSlot:    make(map[ssa.ValueID]ssa.ValueID),
 		preBoxSlot:     make(map[ssa.ValueID]ssa.ValueID),
@@ -319,6 +321,9 @@ func (fl *funcLowerer) run() error {
 		fl.sretParam = fl.lirFn.AddValue(b0, lir.OpParam, fl.tl.ptrT, 0, "sret")
 	}
 	gb0 := fl.goFn.BlockAt(0)
+	fnSym := fl.goFn.Sym()
+	isResumeFn := strings.HasSuffix(fnSym, "$resume")
+	isResumeUnwindFn := strings.HasSuffix(fnSym, "$resumeUnwind")
 	for vi := range gb0.NumValues() {
 		v := gb0.Value(vi)
 		if v.Op() != goir.OpParam {
@@ -330,6 +335,11 @@ func (fl *funcLowerer) run() error {
 		lid := fl.lirFn.AddValue(b0, lir.OpParam, physT, int64(physIdx), fmt.Sprintf("p%d", goIdx))
 		fl.lirFn.Value(lid).SetPos(v.Pos())
 		fl.valMap[v.ID()] = lid
+		if (isResumeFn && goIdx <= 2) || (isResumeUnwindFn && goIdx <= 1) {
+			// $resume(tls, frame, retOut) and $resumeUnwind(tls, frame, st):
+			// TLS, unmanaged cframes, and stack retOut never point into the Go GC heap.
+			fl.noWBSet[lid] = true
+		}
 		if v.Type().HasPointers() && !isLargeAggregate(v.Type()) && !fl.goFn.Sig().IsNativeFunc() {
 			fl.registerGCRoot(lid, v.TypeID())
 		}
@@ -498,7 +508,10 @@ func (fl *funcLowerer) ensureLocalSafepointsMarked(fromVal int) {
 		}
 		if lv.Op == lir.OpCall {
 			switch lv.AuxSym {
-			case "runtime.tlsPtr", "runtime.gcWriteBarrier", "runtime.gcWriteBarrierRange":
+			case "runtime.tlsPtr", "runtime.gcWriteBarrier", "runtime.gcWriteBarrierRange",
+				"runtime.mapaccess1_faststr", "runtime.mapaccess2_faststr",
+				"runtime.mapaccess1_fast64", "runtime.mapaccess2_fast64",
+				"runtime.mapaccess1_fast32", "runtime.mapaccess2_fast32":
 				continue
 			}
 		}
@@ -512,6 +525,7 @@ func (fl *funcLowerer) emitTLSLoad(blk ssa.BlockID) ssa.ValueID {
 	}
 	id := fl.lirFn.AddValue(blk, lir.OpCall, fl.tl.ptrT, 0, "runtime.tlsPtr")
 	fl.lirFn.Value(id).AddFlags(lir.FlagNoUnwind)
+	fl.noWBSet[id] = true
 	fl.blockTLS[blk] = id
 	fl.meta.tlsCalls = append(fl.meta.tlsCalls, id)
 	return id

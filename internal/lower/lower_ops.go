@@ -238,6 +238,9 @@ func (fl *funcLowerer) lowerValue(v goir.Value) error {
 		if fl.stackAllocSet[basePtr] {
 			fl.stackAllocSet[lid] = true
 		}
+		if fl.noWBSet[basePtr] {
+			fl.noWBSet[lid] = true
+		}
 		fl.valMap[v.ID()] = lid
 		return nil
 
@@ -264,8 +267,13 @@ func (fl *funcLowerer) lowerValue(v goir.Value) error {
 		}
 		lid := fl.lirFn.AddValue(fl.curBlk, lir.OpGEP, fl.tl.ptrT, stride, "", basePtr, idxVal)
 		fl.registerBaseOf(lid, baseVal)
-		if fl.stackAllocSet[baseVal] {
-			fl.stackAllocSet[lid] = true
+		if argT.Kind() == goir.TypePointer {
+			if fl.stackAllocSet[baseVal] {
+				fl.stackAllocSet[lid] = true
+			}
+			if fl.noWBSet[baseVal] {
+				fl.noWBSet[lid] = true
+			}
 		}
 		fl.valMap[v.ID()] = lid
 		return nil
@@ -277,6 +285,9 @@ func (fl *funcLowerer) lowerValue(v goir.Value) error {
 		fl.registerBaseOf(lid, basePtr)
 		if fl.stackAllocSet[basePtr] {
 			fl.stackAllocSet[lid] = true
+		}
+		if fl.noWBSet[basePtr] {
+			fl.noWBSet[lid] = true
 		}
 		fl.valMap[v.ID()] = lid
 		return nil
@@ -663,6 +674,7 @@ func (fl *funcLowerer) lowerValue(v goir.Value) error {
 		callID := fl.lirFn.AddValue(fl.curBlk, lir.OpCall, fl.tl.ptrT, 0, "runtime.coroAllocFrame", szVal)
 		fl.lirFn.Value(callID).AddFlags(lir.FlagNoUnwind)
 		fl.markSafepoint(callID, nil)
+		fl.noWBSet[callID] = true
 		resTypes := fl.dataResultTypes(v)
 		if len(resTypes) > 0 {
 			fl.registerGCRoot(callID, resTypes[0].ID())
@@ -683,49 +695,4 @@ func (fl *funcLowerer) lowerValue(v goir.Value) error {
 	default:
 		return fmt.Errorf("unsupported goir.Op %s in %s", op, v)
 	}
-}
-
-// emitHeapStoreWithBarrier stores srcVal of Go type valT into dstPtr with a
-// hybrid Yuasa+Dijkstra write barrier whenever dstPtr may reside on the heap
-// and valT contains pointers:
-//   - Single Go pointer: runtime.gcWriteBarrier(tls, dstPtr, srcVal) before OpStore
-//     shades both the overwritten slot (*dstPtr) and the newly stored pointer (srcVal).
-//   - Pointer-bearing aggregate (small or large): runtime.gcWriteBarrierRange(tls, dstPtr, sz)
-//     before the write (Yuasa deletion shading of old slots) AND after the write
-//     (Dijkstra insertion shading of newly written pointers).
-func (fl *funcLowerer) emitHeapStoreWithBarrier(dstPtr, srcVal ssa.ValueID, valT goir.Type, align int64) {
-	needWB := fl.pl.opts.GCCaps.NeedsWriteBarrier && valT.HasPointers() && !fl.stackAllocSet[dstPtr] &&
-		!(fl.pl.pkg.PkgPath() == "runtime" && fl.goFn.IsNoSplit())
-	if isLargeAggregate(valT) {
-		sz := fl.lirFn.AddValue(fl.curBlk, lir.OpConstInt, fl.tl.wordT, valT.Size(), "")
-		if needWB {
-			tls := fl.emitTLSLoad(fl.curBlk)
-			wbPre := fl.lirFn.AddValue(fl.curBlk, lir.OpCall, fl.tl.voidT, 0, "runtime.gcWriteBarrierRange", tls, dstPtr, sz)
-			fl.lirFn.Value(wbPre).AddFlags(lir.FlagNoUnwind)
-		}
-		_ = fl.lirFn.AddValue(fl.curBlk, lir.OpMemmove, fl.tl.voidT, align, "", dstPtr, srcVal, sz)
-		if needWB {
-			tls := fl.emitTLSLoad(fl.curBlk)
-			wbPost := fl.lirFn.AddValue(fl.curBlk, lir.OpCall, fl.tl.voidT, 0, "runtime.gcWriteBarrierRange", tls, dstPtr, sz)
-			fl.lirFn.Value(wbPost).AddFlags(lir.FlagNoUnwind)
-		}
-		return
-	}
-	if !needWB {
-		_ = fl.lirFn.AddValue(fl.curBlk, lir.OpStore, fl.tl.voidT, align, "", dstPtr, srcVal)
-		return
-	}
-	tls := fl.emitTLSLoad(fl.curBlk)
-	if isSingleGoPtrKind(valT) {
-		wb := fl.lirFn.AddValue(fl.curBlk, lir.OpCall, fl.tl.voidT, 0, "runtime.gcWriteBarrier", tls, dstPtr, srcVal)
-		fl.lirFn.Value(wb).AddFlags(lir.FlagNoUnwind)
-		_ = fl.lirFn.AddValue(fl.curBlk, lir.OpStore, fl.tl.voidT, align, "", dstPtr, srcVal)
-		return
-	}
-	sz := fl.lirFn.AddValue(fl.curBlk, lir.OpConstInt, fl.tl.wordT, valT.Size(), "")
-	wbPre := fl.lirFn.AddValue(fl.curBlk, lir.OpCall, fl.tl.voidT, 0, "runtime.gcWriteBarrierRange", tls, dstPtr, sz)
-	fl.lirFn.Value(wbPre).AddFlags(lir.FlagNoUnwind)
-	_ = fl.lirFn.AddValue(fl.curBlk, lir.OpStore, fl.tl.voidT, align, "", dstPtr, srcVal)
-	wbPost := fl.lirFn.AddValue(fl.curBlk, lir.OpCall, fl.tl.voidT, 0, "runtime.gcWriteBarrierRange", tls, dstPtr, sz)
-	fl.lirFn.Value(wbPost).AddFlags(lir.FlagNoUnwind)
 }

@@ -129,6 +129,11 @@ func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) (*lir.CGU, er
 				// Low-level //go:nosplit runtime primitives (tlsPtr, gcPush*,
 				// gcPop, gcAlloc*) must never recursively push shadow frames.
 				fnCaps.NeedsShadowRoots = false
+			} else if pkg.PkgPath() == "internal/runtime/maps" && isNoAllocMapsLookupSym(fn.Sym()) && !lirFuncCallsAlloc(cgu.Funcs[fnIdx]) {
+				// Read-only fast{str,64,32} SwissMap lookup routines proven free of
+				// allocation calls never trigger GC; skipping shadow frames eliminates
+				// nested gcPush/gcPop and DWARF cleanup landingpads on hot map lookups.
+				fnCaps.NeedsShadowRoots = false
 			}
 			if err := applyShadowAndTLS(cgu, fnIdx, tl, meta, fnCaps, opts.Cache); err != nil {
 				return nil, err
@@ -159,6 +164,38 @@ func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) (*lir.CGU, er
 
 	cgu.Hash = cgu.ComputeHash()
 	return cgu, nil
+}
+
+func isNoAllocMapsLookupSym(sym string) bool {
+	switch sym {
+	case "runtime.mapaccess1_faststr", "runtime.mapaccess2_faststr",
+		"runtime.mapaccess1_fast64", "runtime.mapaccess2_fast64",
+		"runtime.mapaccess1_fast32", "runtime.mapaccess2_fast32",
+		"(*internal/runtime/maps.Map).getWithoutKeySmallFastStr",
+		"internal/runtime/maps.longStringQuickEqualityTest":
+		return true
+	}
+	return false
+}
+
+func lirFuncCallsAlloc(fn *lir.Func) bool {
+	for bi := range fn.NumBlocks() {
+		b := fn.Block(ssa.BlockID(bi))
+		for vi := range b.NumValues() {
+			v := fn.Value(b.ValueID(vi))
+			if v.Op != lir.OpCall {
+				continue
+			}
+			switch v.AuxSym {
+			case "runtime.gcAlloc", "runtime.gcAllocNoScan",
+				"runtime.growslice", "runtime.growsliceNoScan",
+				"runtime.makemap", "runtime.makeClosure",
+				"internal/runtime/maps.newobject", "internal/runtime/maps.newarray":
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func isLowerInitSym(pkgPath, sym string) bool {

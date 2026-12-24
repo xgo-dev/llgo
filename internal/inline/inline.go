@@ -16,7 +16,7 @@ import (
 const DefaultMaxCost int32 = 80
 
 const (
-	maxInlinesPerCaller = 16
+	maxInlinesPerCaller = 64
 	maxCallerValueLimit = 4096
 	loopDepthBonusStep  = 20
 	maxLoopDepthBonus   = 60
@@ -86,6 +86,35 @@ func ComputeCost(fn goir.Func) int32 {
 		return -1
 	}
 	return cost
+}
+
+// isStage6HardwareIntrinsic reports whether sym is lowered directly to a
+// hardware LLVM intrinsic or bitcast in Stage 6 (internal/lower). Skipping
+// Stage 4 inlining preserves the semantic call so software Go fallback bodies
+// (e.g. math.sqrt, math/bits.RotateLeft32) are not prematurely expanded.
+func isStage6HardwareIntrinsic(sym string) bool {
+	switch sym {
+	case "math.Sqrt", "math.Abs", "math.Floor", "math.Ceil", "math.Trunc",
+		"math.Round", "math.RoundToEven", "math.FMA",
+		"math.Float64bits", "math.Float64frombits", "math.Float32bits", "math.Float32frombits",
+		"math/bits.TrailingZeros", "math/bits.TrailingZeros64", "math/bits.TrailingZeros32",
+		"math/bits.TrailingZeros16", "math/bits.TrailingZeros8",
+		"math/bits.LeadingZeros", "math/bits.LeadingZeros64", "math/bits.LeadingZeros32",
+		"math/bits.LeadingZeros16", "math/bits.LeadingZeros8",
+		"math/bits.OnesCount", "math/bits.OnesCount64", "math/bits.OnesCount32",
+		"math/bits.OnesCount16", "math/bits.OnesCount8",
+		"math/bits.ReverseBytes", "math/bits.ReverseBytes64", "math/bits.ReverseBytes32", "math/bits.ReverseBytes16",
+		"math/bits.Reverse", "math/bits.Reverse64", "math/bits.Reverse32", "math/bits.Reverse16", "math/bits.Reverse8",
+		"math/bits.RotateLeft", "math/bits.RotateLeft64", "math/bits.RotateLeft32",
+		"math/bits.RotateLeft16", "math/bits.RotateLeft8",
+		"internal/runtime/sys.TrailingZeros64", "internal/runtime/sys.TrailingZeros32", "internal/runtime/sys.TrailingZeros8",
+		"internal/runtime/sys.LeadingZeros64", "internal/runtime/sys.LeadingZeros32", "internal/runtime/sys.LeadingZeros8",
+		"internal/runtime/sys.OnesCount64", "internal/runtime/sys.OnesCount32", "internal/runtime/sys.OnesCount8",
+		"internal/runtime/sys.Bswap64", "internal/runtime/sys.Bswap32",
+		"runtime.gcTrailingZeros64", "runtime.memclrNoHeapPointers", "runtime.memmove":
+		return true
+	}
+	return false
 }
 
 func isBasicScalarKind(k goir.TypeKind) bool {
@@ -379,6 +408,9 @@ func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) error {
 	localCostCache := make(map[string]int32)
 
 	resolveCallee := func(sym string) (callee goir.Func, cost int32, crossPkg bool, ok bool) {
+		if isStage6HardwareIntrinsic(sym) {
+			return goir.Func{}, -1, false, false
+		}
 		if local := pkg.Func(sym); local.Valid() {
 			if !local.IsDefined() || local.IsNoInline() || local.HasUintptrEscapes() {
 				return goir.Func{}, -1, false, false
@@ -489,9 +521,13 @@ func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) error {
 			callee   goir.Func
 			crossPkg bool
 		}
+		liveBlks := constReachableBlocks(caller)
 		sites := make(map[ssa.ValueID]inlineTarget)
 		estValues := caller.NumValues()
 		for _, bid := range dt.RPO() {
+			if !liveBlks[bid] {
+				continue
+			}
 			b := caller.Block(bid)
 			depth := loopDepth[bid]
 			for vi := range b.NumValues() {
@@ -529,4 +565,43 @@ func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) error {
 		delete(localCostCache, caller.Sym())
 	}
 	return nil
+}
+
+// constReachableBlocks marks blocks reachable from b0 while pruning
+// statically-dead constant-condition BlockIf edges (e.g. `if race.Enabled`,
+// `if goexperiment.MapSplitGroup`).
+func constReachableBlocks(fn goir.Func) []bool {
+	n := fn.NumBlocks()
+	live := make([]bool, n)
+	if n == 0 {
+		return live
+	}
+	live[0] = true
+	queue := make([]ssa.BlockID, 1, n)
+	queue[0] = 0
+	for head := 0; head < len(queue); head++ {
+		b := fn.Block(queue[head])
+		if b.Kind() == goir.BlockIf && b.NumControls() == 1 && b.NumSuccs() == 2 {
+			cond := fn.Value(b.Control(0))
+			if cond.Op() == goir.OpConstInt {
+				target := b.Succ(1)
+				if cond.AuxInt() != 0 {
+					target = b.Succ(0)
+				}
+				if !live[target] {
+					live[target] = true
+					queue = append(queue, target)
+				}
+				continue
+			}
+		}
+		for i := range b.NumSuccs() {
+			s := b.Succ(i)
+			if !live[s] {
+				live[s] = true
+				queue = append(queue, s)
+			}
+		}
+	}
+	return live
 }

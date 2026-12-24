@@ -423,6 +423,46 @@ func mapdelete_faststr(t, mRaw unsafe.Pointer, ky string) {
 	}
 }
 
+func mapaccess1_fast64(t, mRaw unsafe.Pointer, key uint64) unsafe.Pointer {
+	k := key
+	return mapaccess1(t, mRaw, unsafe.Pointer(&k))
+}
+
+func mapaccess2_fast64(t, mRaw unsafe.Pointer, key uint64) (unsafe.Pointer, bool) {
+	k := key
+	return mapaccess2(t, mRaw, unsafe.Pointer(&k))
+}
+
+func mapassign_fast64(t, mRaw unsafe.Pointer, key uint64) unsafe.Pointer {
+	k := key
+	return mapassign(t, mRaw, unsafe.Pointer(&k))
+}
+
+func mapdelete_fast64(t, mRaw unsafe.Pointer, key uint64) {
+	k := key
+	mapdelete(t, mRaw, unsafe.Pointer(&k))
+}
+
+func mapaccess1_fast32(t, mRaw unsafe.Pointer, key uint32) unsafe.Pointer {
+	k := key
+	return mapaccess1(t, mRaw, unsafe.Pointer(&k))
+}
+
+func mapaccess2_fast32(t, mRaw unsafe.Pointer, key uint32) (unsafe.Pointer, bool) {
+	k := key
+	return mapaccess2(t, mRaw, unsafe.Pointer(&k))
+}
+
+func mapassign_fast32(t, mRaw unsafe.Pointer, key uint32) unsafe.Pointer {
+	k := key
+	return mapassign(t, mRaw, unsafe.Pointer(&k))
+}
+
+func mapdelete_fast32(t, mRaw unsafe.Pointer, key uint32) {
+	k := key
+	mapdelete(t, mRaw, unsafe.Pointer(&k))
+}
+
 func mapclear(t, mRaw unsafe.Pointer) {
 	_ = t
 	if mRaw == nil {

@@ -103,7 +103,12 @@ func MapOpsAll(k string, p *Node, bv BigVal) (int, bool, *Node, BigVal) {
 	zm[1] = struct{}{}
 	_, _ = zm[1]
 
-	sum := v1 + v2 + n + kHit
+	u32m := make(map[uint32]int)
+	u32m[3] = 9
+	u32Hit := u32m[3]
+	delete(u32m, 3)
+
+	sum := v1 + v2 + n + kHit + u32Hit
 	for mk, mv := range m {
 		sum += len(mk) + mv
 	}
@@ -145,10 +150,10 @@ func MapOpsAll(k string, p *Node, bv BigVal) (int, bool, *Node, BigVal) {
 				t.Fatal("missing lowered MapOpsAll")
 			}
 
-			// 1. runtime.makemap(rtti.type.*, hintWord, nil) -> ptr (5 maps created).
+			// 1. runtime.makemap(rtti.type.*, hintWord, nil) -> ptr (6 maps created).
 			makes := findCallsBySym(fn, "runtime.makemap")
-			if len(makes) != 5 {
-				t.Fatalf("expected 5 runtime.makemap calls, got %d", len(makes))
+			if len(makes) != 6 {
+				t.Fatalf("expected 6 runtime.makemap calls, got %d", len(makes))
 			}
 			for _, c := range makes {
 				if c.NumArgs() != 3 {
@@ -166,11 +171,23 @@ func MapOpsAll(k string, p *Node, bv BigVal) (int, bool, *Node, BigVal) {
 				}
 			}
 
-			// 2. runtime.mapaccess1/2 (non-string keys spill to OpStackAlloc) and *_faststr (string keys pass by value).
+			intFast := "_fast64"
+			if spec.WordSize() == 4 {
+				intFast = "_fast32"
+			}
+
+			// 2. runtime.mapaccess1/2 (generic keys spill to OpStackAlloc) and *_fast{str,64,32} (by value, FlagNoUnwind).
 			acc1 := findCallsBySym(fn, "runtime.mapaccess1")
 			acc1Str := findCallsBySym(fn, "runtime.mapaccess1_faststr")
-			if len(acc1) != 1 || len(acc1Str) != 2 {
-				t.Fatalf("expected 1 generic mapaccess1 (km[bv]) + 2 mapaccess1_faststr (m[k], pm[k]), got %d / %d", len(acc1), len(acc1Str))
+			acc1Fast32 := findCallsBySym(fn, "runtime.mapaccess1_fast32")
+			if len(acc1) != 1 || len(acc1Str) != 2 || len(acc1Fast32) != 1 {
+				t.Fatalf("expected 1 generic mapaccess1 + 2 mapaccess1_faststr + 1 mapaccess1_fast32, got %d / %d / %d",
+					len(acc1), len(acc1Str), len(acc1Fast32))
+			}
+			for _, c := range append(append([]*lir.Value(nil), acc1Str...), acc1Fast32...) {
+				if !c.HasFlag(lir.FlagNoUnwind) {
+					t.Fatalf("fast mapaccess1 %s must carry FlagNoUnwind", c.AuxSym)
+				}
 			}
 			for _, c := range acc1 {
 				if c.NumArgs() != 3 {
@@ -187,33 +204,41 @@ func MapOpsAll(k string, p *Node, bv BigVal) (int, bool, *Node, BigVal) {
 				}
 			}
 
-			acc2 := findCallsBySym(fn, "runtime.mapaccess2")
+			acc2Int := findCallsBySym(fn, "runtime.mapaccess2"+intFast)
 			acc2Str := findCallsBySym(fn, "runtime.mapaccess2_faststr")
-			if len(acc2) != 2 || len(acc2Str) != 1 {
-				t.Fatalf("expected 2 generic mapaccess2 (bm, zm) + 1 mapaccess2_faststr (m), got %d / %d", len(acc2), len(acc2Str))
+			if len(acc2Int) != 2 || len(acc2Str) != 1 {
+				t.Fatalf("expected 2 mapaccess2%s (bm, zm) + 1 mapaccess2_faststr (m), got %d / %d",
+					intFast, len(acc2Int), len(acc2Str))
 			}
-			for _, c := range acc2 {
+			for _, c := range append(append([]*lir.Value(nil), acc2Int...), acc2Str...) {
 				if c.NumArgs() != 3 {
-					t.Fatalf("runtime.mapaccess2 expected 3 args, got %d", c.NumArgs())
+					t.Fatalf("%s expected 3 args, got %d", c.AuxSym, c.NumArgs())
+				}
+				if !c.HasFlag(lir.FlagNoUnwind) {
+					t.Fatalf("fast mapaccess2 %s must carry FlagNoUnwind", c.AuxSym)
 				}
 				rt := cgu.Type(c.TypeID)
 				if rt.Kind() != lir.PhysStruct || rt.NumFields() != 2 ||
 					rt.FieldType(0).Kind() != lir.PhysPtr || rt.FieldType(1).Kind() != lir.PhysI1 {
-					t.Fatalf("runtime.mapaccess2 ret type = %s, want {ptr, i1}", rt)
-				}
-				if keyArg := fn.Value(c.ArgID(2)); keyArg.Op != lir.OpStackAlloc {
-					t.Fatalf("runtime.mapaccess2 key arg = %v, want spilled OpStackAlloc", keyArg.Op)
+					t.Fatalf("%s ret type = %s, want {ptr, i1}", c.AuxSym, rt)
 				}
 			}
 			if got := len(findCallsBySym(fn, "runtime.mapaccess")); got != 0 {
 				t.Fatalf("legacy runtime.mapaccess must not be emitted, got %d", got)
 			}
 
-			// 3. runtime.mapassign / mapassign_faststr -> elemPtr + write barrier on pointer-value map assign.
+			// 3. runtime.mapassign / mapassign_fast{str,64,32} -> elemPtr + write barrier on pointer-value map assign.
 			assigns := findCallsBySym(fn, "runtime.mapassign")
 			assignsStr := findCallsBySym(fn, "runtime.mapassign_faststr")
-			if len(assigns) != 3 || len(assignsStr) != 2 {
-				t.Fatalf("expected 3 generic mapassign + 2 mapassign_faststr calls, got %d / %d", len(assigns), len(assignsStr))
+			assigns64 := findCallsBySym(fn, "runtime.mapassign_fast64")
+			assigns32 := findCallsBySym(fn, "runtime.mapassign_fast32")
+			want64, want32 := 2, 1
+			if spec.WordSize() == 4 {
+				want64, want32 = 0, 3
+			}
+			if len(assigns) != 1 || len(assignsStr) != 2 || len(assigns64) != want64 || len(assigns32) != want32 {
+				t.Fatalf("expected generic=%d faststr=%d fast64=%d fast32=%d, got %d/%d/%d/%d",
+					1, 2, want64, want32, len(assigns), len(assignsStr), len(assigns64), len(assigns32))
 			}
 			for _, c := range assigns {
 				if c.NumArgs() != 3 || cgu.Type(c.TypeID).Kind() != lir.PhysPtr {
@@ -231,12 +256,14 @@ func MapOpsAll(k string, p *Node, bv BigVal) (int, bool, *Node, BigVal) {
 				t.Fatalf("expected >= 1 runtime.gcWriteBarrier on pointer-value map assign, got %d", got)
 			}
 
-			// 4. runtime.mapdelete / mapdelete_faststr, runtime.mapclear(rtti, m), runtime.maplen(m).
+			// 4. runtime.mapdelete / mapdelete_fast{str,32}, runtime.mapclear(rtti, m), runtime.maplen(m).
 			dels := findCallsBySym(fn, "runtime.mapdelete")
 			delsStr := findCallsBySym(fn, "runtime.mapdelete_faststr")
+			dels32 := findCallsBySym(fn, "runtime.mapdelete_fast32")
 			if len(dels) != 1 || dels[0].NumArgs() != 3 || fn.Value(dels[0].ArgID(2)).Op != lir.OpStackAlloc ||
-				len(delsStr) != 1 || delsStr[0].NumArgs() != 3 {
-				t.Fatalf("unexpected mapdelete / mapdelete_faststr calls: %+v / %+v", dels, delsStr)
+				len(delsStr) != 1 || delsStr[0].NumArgs() != 3 ||
+				len(dels32) != 1 || dels32[0].NumArgs() != 3 {
+				t.Fatalf("unexpected mapdelete calls: generic=%d faststr=%d fast32=%d", len(dels), len(delsStr), len(dels32))
 			}
 			clears := findCallsBySym(fn, "runtime.mapclear")
 			if len(clears) != 1 || clears[0].NumArgs() != 2 ||
@@ -276,6 +303,8 @@ func MapOpsAll(k string, p *Node, bv BigVal) (int, bool, *Node, BigVal) {
 				"runtime.makemap":           true,
 				"runtime.mapassign":         true,
 				"runtime.mapassign_faststr": true,
+				"runtime.mapassign_fast64":  true,
+				"runtime.mapassign_fast32":  true,
 			}); err != nil {
 				t.Fatalf("shadow frame balance failed: %v", err)
 			}
@@ -292,9 +321,12 @@ func MapOpsAll(k string, p *Node, bv BigVal) (int, bool, *Node, BigVal) {
 			for _, wantDecl := range []string{
 				`declare ptr @"runtime.makemap"(ptr, ` + wordTy + `, ptr)`,
 				`declare ptr @"runtime.mapaccess1"(ptr, ptr, ptr)`,
-				`declare { ptr, i1 } @"runtime.mapaccess2"(ptr, ptr, ptr)`,
+				`declare ptr @"runtime.mapaccess1_fast32"(ptr, ptr, i32)`,
+				`declare { ptr, i1 } @"runtime.mapaccess2` + intFast + `"(ptr, ptr, ` + wordTy + `)`,
 				`declare ptr @"runtime.mapassign"(ptr, ptr, ptr)`,
+				`declare ptr @"runtime.mapassign` + intFast + `"(ptr, ptr, ` + wordTy + `)`,
 				`declare void @"runtime.mapdelete"(ptr, ptr, ptr)`,
+				`declare void @"runtime.mapdelete_fast32"(ptr, ptr, i32)`,
 				`declare void @"runtime.mapclear"(ptr, ptr)`,
 				`declare ` + wordTy + ` @"runtime.maplen"(ptr)`,
 				`declare void @"runtime.mapiterinit"(ptr, ptr, ptr)`,
@@ -340,9 +372,13 @@ func AssignWithDefer(m map[string]string, k, v string) (recovered bool) {
 	if fn == nil {
 		t.Fatal("missing AssignWithDefer")
 	}
-	// String value store into heap map slot MUST emit pre+post runtime.gcWriteBarrierRange.
-	if got := countCallSym(fn, "runtime.gcWriteBarrierRange"); got != 2 {
-		t.Fatalf("expected 2 runtime.gcWriteBarrierRange (pre+post) for string map value, got %d", got)
+	// Closure capture of &recovered (1) + single-pointer-leaf string map value store (1)
+	// emit 2 runtime.gcWriteBarrier calls total and 0 runtime.gcWriteBarrierRange.
+	if got := countCallSym(fn, "runtime.gcWriteBarrier"); got != 2 {
+		t.Fatalf("expected 2 runtime.gcWriteBarrier (closure capture + string map value), got %d", got)
+	}
+	if got := countCallSym(fn, "runtime.gcWriteBarrierRange"); got != 0 {
+		t.Fatalf("expected 0 runtime.gcWriteBarrierRange for single-pointer-leaf string map value, got %d", got)
 	}
 	// runtime.mapassign_faststr inside deferring function MUST use BlockInvoke so recover() catches nil-map panic.
 	foundInvoke := false
