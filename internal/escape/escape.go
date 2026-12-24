@@ -22,11 +22,25 @@ const (
 	MaxStackMapHint   int64 = 8        // Single-group SwissMap threshold for stack allocation
 )
 
-// Options configures escape analysis diagnostics (-m / -m=2) and cache reuse.
+// Options configures escape analysis diagnostics (-m / -m=2), Stage 4
+// synthesized-function facts overlay, and cache reuse.
 type Options struct {
 	Cache      *ssa.Cache
-	Debug      int       // -m diagnostic verbosity (0=off, 1=escapes, 2=reasons)
-	DiagWriter io.Writer // Optional destination for -m diagnostics
+	Debug      int                      // -m diagnostic verbosity (0=off, 1=escapes, 2=reasons)
+	DiagWriter io.Writer                // Optional destination for -m diagnostics
+	SpecFacts  map[string]ipa.FuncFacts // Optional Stage 4 overlay for devirtualize $spec.* clones
+}
+
+func lookupFuncFacts(pkg *goir.Package, facts *ipa.ProgramFacts, specFacts map[string]ipa.FuncFacts, sym string) ipa.FuncFacts {
+	if specFacts != nil {
+		if ff, ok := specFacts[sym]; ok {
+			return ff
+		}
+	}
+	if df, ok := pkg.DerivedFuncFacts(sym); ok {
+		return ipa.FuncFactsFromDerived(df)
+	}
+	return facts.Func(sym)
 }
 
 // Run computes post-inline allocation placement, FlagNoScan, FlagDStack, and
@@ -127,13 +141,13 @@ func analyzeFunc(pkg *goir.Package, fn goir.Func, facts *ipa.ProgramFacts, opts 
 		}
 	}
 
-	// Track store pairs and per-root stored values / pointer loads so loading a
-	// pointer back out of a non-escaping local container still propagates escape.
-	type storeEdge struct {
-		valID ssa.ValueID
-		dstID ssa.ValueID
+	// Track per-source store destination roots (only needed for loop-carried escape)
+	// and per-root stored/loaded pointers so loading a pointer back out of a
+	// non-escaping local container still propagates escape.
+	var storeAdj [][]ssa.ValueID
+	if len(loops) > 0 {
+		storeAdj = make([][]ssa.ValueID, nVals)
 	}
-	var storeEdges []storeEdge
 	storedIntoRoot := make(map[ssa.ValueID][]ssa.ValueID)
 	loadedFromRoot := make(map[ssa.ValueID][]ssa.ValueID)
 
@@ -146,7 +160,9 @@ func analyzeFunc(pkg *goir.Package, fn goir.Func, facts *ipa.ProgramFacts, opts 
 		}
 		for _, r := range roots {
 			addFlow(val, r)
-			storeEdges = append(storeEdges, storeEdge{valID: val, dstID: r})
+			if storeAdj != nil {
+				storeAdj[val] = append(storeAdj[val], r)
+			}
 			storedIntoRoot[r] = append(storedIntoRoot[r], val)
 		}
 	}
@@ -338,13 +354,14 @@ func analyzeFunc(pkg *goir.Package, fn goir.Func, facts *ipa.ProgramFacts, opts 
 					}
 					continue
 				}
-				applyCallEscapeSummary(v, facts.Func(calleeSym).Escape(), callProjs[vid], escapes, mutated, addFlow)
+				applyCallEscapeSummary(v, lookupFuncFacts(pkg, facts, opts.SpecFacts, calleeSym).Escape(), callProjs[vid], escapes, mutated, addFlow)
 
 			case goir.OpIfaceCall:
 				sf := facts.IfaceSlotForPkg(pkg.PkgPath(), v.SymName())
 				applyCallEscapeSummary(v, sf.Escape(), callProjs[vid], escapes, mutated, addFlow)
 
-			case goir.OpCallIndirect, goir.OpForeignCall, goir.OpPyCall:
+			case goir.OpCallIndirect, goir.OpForeignCall, goir.OpPyCall,
+				goir.OpIntrinsic, goir.OpLLVMIntrinsic:
 				for ai := range v.NumArgs() {
 					escapes[v.ArgID(ai)] = true
 					mutated[v.ArgID(ai)] = true
@@ -369,23 +386,31 @@ func analyzeFunc(pkg *goir.Package, fn goir.Func, facts *ipa.ProgramFacts, opts 
 		}
 	}
 
+	// Reusable generation-stamped BFS scratch buffers shared by Pass 2 and Pass 2.5.
+	var visited []int32
+	var visitGen int32
+	var bfsQueue []ssa.ValueID
+
 	// Pass 2: Loop-carried allocation escape check.
 	// An allocation inside a loop L that flows into a loop-header Phi or is stored
 	// into an object defined outside L cannot safely reuse a single stack slot.
 	if len(loops) > 0 {
+		visited = make([]int32, nVals)
+		bfsQueue = make([]ssa.ValueID, 0, 32)
 		for _, allocID := range allocSites {
 			allocBlk := fn.ValueBlock(allocID)
 			enclosing := blockLoops[allocBlk]
 			if len(enclosing) == 0 {
 				continue
 			}
-			// Forward BFS along flowsTo from allocID.
-			seen := make(map[ssa.ValueID]bool)
-			queue := []ssa.ValueID{allocID}
-			seen[allocID] = true
+			// Forward BFS along flowsTo from allocID using generation-stamped visited.
+			visitGen++
+			bfsQueue = bfsQueue[:0]
+			visited[allocID] = visitGen
+			bfsQueue = append(bfsQueue, allocID)
 			loopEsc := false
-			for head := 0; head < len(queue) && !loopEsc; head++ {
-				cur := queue[head]
+			for head := 0; head < len(bfsQueue) && !loopEsc; head++ {
+				cur := bfsQueue[head]
 				cv := fn.Value(cur)
 				if cv.Op() == goir.OpPhi && !cv.IsMemory() {
 					for _, L := range enclosing {
@@ -394,27 +419,29 @@ func analyzeFunc(pkg *goir.Package, fn goir.Func, facts *ipa.ProgramFacts, opts 
 							break
 						}
 					}
-				}
-				for _, nxt := range flowsTo[cur] {
-					if !seen[nxt] {
-						seen[nxt] = true
-						queue = append(queue, nxt)
+					if loopEsc {
+						break
 					}
 				}
-			}
-			if !loopEsc {
-				for _, se := range storeEdges {
-					if seen[se.valID] {
-						dstBlk := fn.ValueBlock(se.dstID)
-						for _, L := range enclosing {
-							if !L.Contains(dstBlk) {
-								loopEsc = true
-								break
-							}
+				for _, dstRoot := range storeAdj[cur] {
+					dstBlk := fn.ValueBlock(dstRoot)
+					for _, L := range enclosing {
+						if !L.Contains(dstBlk) {
+							loopEsc = true
+							break
 						}
 					}
 					if loopEsc {
 						break
+					}
+				}
+				if loopEsc {
+					break
+				}
+				for _, nxt := range flowsTo[cur] {
+					if visited[nxt] != visitGen {
+						visited[nxt] = visitGen
+						bfsQueue = append(bfsQueue, nxt)
 					}
 				}
 			}
@@ -428,7 +455,7 @@ func analyzeFunc(pkg *goir.Package, fn goir.Func, facts *ipa.ProgramFacts, opts 
 	// Any allocation whose address (or forward-reachable derived value) crosses
 	// a coroutine suspend point, is passed to a suspending call, or lives in a
 	// loop containing a suspend site cannot safely reside on the native OS stack.
-	markCrossSuspendAllocs(pkg, fn, rpo, blockLoops, allocSites, flowsTo, facts, escapes)
+	markCrossSuspendAllocs(pkg, fn, rpo, blockLoops, allocSites, flowsTo, facts, opts.SpecFacts, escapes, visited, &visitGen, bfsQueue)
 
 	// Pass 3: Backward fixed-point propagation for escapes and mutated.
 	propagateBackward(escapes, flowsFrom)

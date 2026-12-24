@@ -509,3 +509,114 @@ func TestProveDescendingIVMinIntGuardAndIndexedRelationalChain(t *testing.T) {
 		t.Fatalf("LongChainAndPop should eliminate true-branch check and keep false-branch check (want 1, got %d):\n%s", got, chDump)
 	}
 }
+
+func TestProveUint64RangeNoClampingRegression(t *testing.T) {
+	p := goir.NewPackage("example.com/u64reg", 8, 8)
+	u64 := p.AddBasicType(goir.TypeUint64)
+	uWord := p.AddBasicType(goir.TypeUint)
+	uPtr := p.AddBasicType(goir.TypeUintptr)
+	i64 := p.AddBasicType(goir.TypeInt64)
+	boolT := p.AddBasicType(goir.TypeBool)
+	sliceI64 := p.AddSliceType(i64)
+
+	// 1. Negative: unknown uint64 u <= math.MaxInt64 MUST NOT be eliminated!
+	uSig := p.AddFuncType([]goir.TypeID{u64}, []goir.TypeID{u64}, directive.CallConvGo, false)
+	fb1 := p.NewFuncBuilder("example.com/u64reg.UnknownLEMaxInt64", uSig)
+	b1 := fb1.NewBlock()
+	cMaxI64 := b1.AddConstInt(u64, 1<<63-1)
+	_, _ = b1.AddMemOp(goir.OpSliceBoundsCheck, fb1.InitMem(), 0, 0, 0, nil, fb1.Param(0), cMaxI64.ID())
+	b1.Set(goir.Ret(fb1.Param(0)))
+	_ = p.AddFunc(fb1)
+
+	// 2. Negative: unknown uint64 u < uint64(1)<<63 MUST NOT be eliminated!
+	fb2 := p.NewFuncBuilder("example.com/u64reg.UnknownLTSignBit", uSig)
+	b2 := fb2.NewBlock()
+	cSignBit := b2.AddConstInt(u64, -1<<63) // uint64(1) << 63
+	_, _ = b2.AddMemOp(goir.OpBoundsCheck, fb2.InitMem(), 0, 0, 0, nil, fb2.Param(0), cSignBit.ID())
+	b2.Set(goir.Ret(fb2.Param(0)))
+	_ = p.AddFunc(fb2)
+
+	// 3. Negative: unknown uint and uintptr <= math.MaxInt64 MUST NOT be eliminated!
+	uwSig := p.AddFuncType([]goir.TypeID{uWord, uPtr}, []goir.TypeID{uWord}, directive.CallConvGo, false)
+	fb3 := p.NewFuncBuilder("example.com/u64reg.UnknownUintAndUintptr", uwSig)
+	b3 := fb3.NewBlock()
+	cMaxUW := b3.AddConstInt(uWord, 1<<63-1)
+	cMaxUP := b3.AddConstInt(uPtr, 1<<63-1)
+	_, m31 := b3.AddMemOp(goir.OpSliceBoundsCheck, fb3.InitMem(), 0, 0, 0, nil, fb3.Param(0), cMaxUW.ID())
+	_, _ = b3.AddMemOp(goir.OpSliceBoundsCheck, m31.ID(), 0, 0, 0, nil, fb3.Param(1), cMaxUP.ID())
+	b3.Set(goir.Ret(fb3.Param(0)))
+	_ = p.AddFunc(fb3)
+
+	// 4. Negative: unknown uint64 u < len(s) unguarded MUST NOT be eliminated!
+	usSig := p.AddFuncType([]goir.TypeID{sliceI64, u64}, []goir.TypeID{u64}, directive.CallConvGo, false)
+	fb4 := p.NewFuncBuilder("example.com/u64reg.UnguardedUint64Len", usSig)
+	b4 := fb4.NewBlock()
+	n4 := b4.AddOp(goir.OpSliceLen, i64, 0, 0, 0, 0, fb4.Param(0))
+	_, _ = b4.AddMemOp(goir.OpBoundsCheck, fb4.InitMem(), 0, 0, 0, nil, fb4.Param(1), n4.ID())
+	b4.Set(goir.Ret(fb4.Param(1)))
+	_ = p.AddFunc(fb4)
+
+	// 5. Positive: guarded if u < uint64(1)<<63 { SliceBoundsCheck(u, math.MaxInt64) } -> ELIMINATED!
+	fb5 := p.NewFuncBuilder("example.com/u64reg.GuardedLTSignBit", uSig)
+	b50 := fb5.NewBlock()
+	b5In := fb5.NewBlock()
+	b5Out := fb5.NewBlock()
+	m50 := fb5.InitMem()
+	u5 := fb5.Param(0)
+	c50 := b50.AddConstInt(u64, 0)
+	c5MaxI64 := b50.AddConstInt(u64, 1<<63-1)
+	c5SignBit := b50.AddConstInt(u64, -1<<63)
+	lt5 := b50.AddOp(goir.OpCmpLT, boolT, 0, 0, 0, 0, u5, c5SignBit.ID())
+	b50.Set(goir.If(lt5.ID(), b5In.BlockID(), b5Out.BlockID()))
+	_, _ = b5In.AddMemOp(goir.OpSliceBoundsCheck, m50, 0, 0, 0, nil, u5, c5MaxI64.ID())
+	b5In.Set(goir.Ret(u5))
+	b5Out.Set(goir.Ret(c50.ID()))
+	_ = p.AddFunc(fb5)
+
+	// 6. Positive: bitmask u & 7 < 8 and remainder u % 16 < 16 -> BOTH ELIMINATED!
+	fb6 := p.NewFuncBuilder("example.com/u64reg.MaskedAndRem", uSig)
+	b6 := fb6.NewBlock()
+	c7 := b6.AddConstInt(u64, 7)
+	c8 := b6.AddConstInt(u64, 8)
+	c16 := b6.AddConstInt(u64, 16)
+	masked := b6.AddOp(goir.OpAnd, u64, 0, 0, 0, 0, fb6.Param(0), c7.ID())
+	_, m61 := b6.AddMemOp(goir.OpBoundsCheck, fb6.InitMem(), 0, 0, 0, nil, masked.ID(), c8.ID())
+	rem := b6.AddOp(goir.OpRem, u64, 0, 0, 0, 0, fb6.Param(0), c16.ID())
+	_, _ = b6.AddMemOp(goir.OpBoundsCheck, m61.ID(), 0, 0, 0, nil, rem.ID(), c16.ID())
+	b6.Set(goir.Ret(rem.ID()))
+	_ = p.AddFunc(fb6)
+	p.Freeze()
+
+	work := p.Derive()
+	if err := prove.Run(work, prove.Options{Cache: &ssa.Cache{}}); err != nil {
+		t.Fatalf("prove.Run failed: %v", err)
+	}
+	if err := work.Verify(); err != nil {
+		t.Fatalf("work.Verify failed: %v", err)
+	}
+
+	if !strings.Contains(work.Func("example.com/u64reg.UnknownLEMaxInt64").String(), "SliceBoundsCheck") {
+		t.Fatalf("unknown uint64 u <= MaxInt64 MUST NOT be eliminated:\n%s",
+			work.Func("example.com/u64reg.UnknownLEMaxInt64").String())
+	}
+	if !strings.Contains(work.Func("example.com/u64reg.UnknownLTSignBit").String(), "BoundsCheck") {
+		t.Fatalf("unknown uint64 u < 1<<63 MUST NOT be eliminated:\n%s",
+			work.Func("example.com/u64reg.UnknownLTSignBit").String())
+	}
+	if got := strings.Count(work.Func("example.com/u64reg.UnknownUintAndUintptr").String(), "SliceBoundsCheck"); got != 2 {
+		t.Fatalf("unknown uint/uintptr <= MaxInt64 MUST preserve both checks, got %d:\n%s",
+			got, work.Func("example.com/u64reg.UnknownUintAndUintptr").String())
+	}
+	if !strings.Contains(work.Func("example.com/u64reg.UnguardedUint64Len").String(), "BoundsCheck") {
+		t.Fatalf("unguarded uint64 u < len(s) MUST preserve BoundsCheck:\n%s",
+			work.Func("example.com/u64reg.UnguardedUint64Len").String())
+	}
+	if strings.Contains(work.Func("example.com/u64reg.GuardedLTSignBit").String(), "SliceBoundsCheck") {
+		t.Fatalf("guarded u < 1<<63 should prove u <= MaxInt64 and eliminate SliceBoundsCheck:\n%s",
+			work.Func("example.com/u64reg.GuardedLTSignBit").String())
+	}
+	if strings.Contains(work.Func("example.com/u64reg.MaskedAndRem").String(), "BoundsCheck") {
+		t.Fatalf("u&7 < 8 and u%%16 < 16 should eliminate both BoundsChecks:\n%s",
+			work.Func("example.com/u64reg.MaskedAndRem").String())
+	}
+}

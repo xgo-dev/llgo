@@ -87,12 +87,12 @@ Orchestrated by [internal/opt/compile.go](../../internal/opt/compile.go) using a
 1. **`Intrinsics` Recognition**: Rewrites `math/bits` (`OnesCount`, `LeadingZeros`, `TrailingZeros`, `RotateLeft`, `ReverseBytes`, `Add`/`Sub`/`Mul`), `math` (`Sqrt`, `FMA`, `Abs`, `Floor`, `Ceil`, `Trunc`), and `internal/bytealg` into canonical hardware `goir.OpIntrinsic` ops.
 2. **`internal/devirtualize` (RTA + Factory + Guarded WPD Lowering)**:
    - Consumes `facts.IfaceSlotForPkg(pkgPath, k)` and `facts.FactoryMethodForPkg(pkgPath, call, k)` (automatically opting out on `IsSharedStdPkg(pkgPath)` packages).
-   - Rewrites closed-world monomorphic and factory targets directly into static `OpCall`.
-   - For non-LTO builds, lowers guarded 1–2 target devirtualization directly into explicit control flow (`if fnPtr == @target { call @target } else { indirect }` with branch weights) so Stage 7 backends need **no duplicate CGU-level WPD target table**; Phase 2 ThinLTO WPD (if additionally enabled) uses call-site metadata only on remaining indirect calls.
-   - Supports **higher-order static-callback specialization (`MaySuspendWithStaticParams`)** for helpers such as `sort.Slice`, `slices.SortFunc`, and iterators when bound to proven non-suspending callbacks, preventing conservative coroutine coloring along pure higher-order hot paths.
+   - Rewrites closed-world monomorphic and factory targets into static `OpCall` with a nil-interface guard (`OpIfaceType` + `OpNilCheck`, elided when the receiver is provably non-nil from concrete `OpMakeIface`) and receiver unboxing (`OpIfaceData<*T>` + `OpLoad<T>` for non-pointer value receivers in both monomorphic and bimorphic fast paths).
+   - For non-LTO builds, lowers guarded 1-2 target devirtualization directly into explicit control flow (`if dynType == @targetType { unbox; call @target } else { indirect }` with branch weights) so Stage 7 backends need **no duplicate CGU-level WPD target table**; Phase 2 ThinLTO WPD (if additionally enabled) uses call-site metadata only on remaining indirect calls.
+   - Supports **higher-order static-callback specialization (`MaySuspendWithStaticParams`)** for helpers such as `sort.Slice`, `slices.SortFunc`, and iterators when bound to proven non-suspending callbacks, publishing synthesized `$spec.*` facts onto `pkg.SetDerivedFuncFacts` / `opts.SpecFacts` (using shared `goir.IsLocalSafepointValue` for safepoint classification) so downstream Stage 4 `escape` and Stage 5 `coro` do not fall back to conservative unknown-function assumptions.
 3. **Single `internal/inline` (Intra- & Cross-Package)**: One unified cost-model inliner (`DefaultMaxCost = 80`, matching `cmd/compile/internal/inline`, guided optionally by Go pprof CPU profiles via `-pgo=auto|off|<path>` / `default.pgo`) operating on the stage-owned working package and reading imported frozen callee bodies on demand from the L2 cache via `inline.BodyReader` (mirroring `cmd/compile`'s `importBodyReader`, while keeping Stage 3 `ipa` metadata-only). Cross-package expansion is gated on `facts.InlineCandidate(sym)` and `goir.FuncBodyHash(callee) == cand.InlineBodyHash` — where `FuncBodyHash` is a canonical semantic digest covering `FuncPolicy` (including `PolicyNoInline`, `PolicyUintptrEscapes`, and `PolicySkipCrossInl`), `TargetFeatures`, signature, and SSA body independently of `Func.String()` debug formatting (guaranteeing exact consistency with `ProgramFacts.SliceHash`). It refuses `PolicyNoInline` and `PolicyUintptrEscapes` callees (preserving call sites for post-inline `escape` / `KeepAlive` analysis, matching `cmd/compile`), and cleanly skips optional expansion whenever a cross-package callee references composite or named types unavailable in the caller package. Handles both same-package and cross-package small bodies (including cross-package `sync.Mutex.Lock` fast-path bridges), followed immediately by lightweight `Mem2Reg` + ConstFold/DCE cleanup.
-4. **Single `internal/escape` Analysis**: Runs once with complete post-inline, post-devirt, interprocedural `FuncFacts.Escape()` + `IfaceSlotFacts.Escape()` visibility (honoring `internal/abi.NoEscape` and `#cgo noescape`, emitting Go-compatible `-m`/`-m=2` diagnostics):
-   - Enforces **cross-suspend native-stack safety** (`internal/escape/suspend.go`, formally proved in `verify/lean/Escape.lean`): when `facts.Func(fn.Sym()).MaySuspend()` is true, allocations whose derived addresses survive across a suspending site (or reside in a suspending loop) stay/promote directly to `OpHeapAlloc` (preserving `FlagNoScan`), avoiding wasteful Stage 4 stack-promotion followed by Stage 5 re-promotion while keeping dead-before-suspend and strictly post-suspend locals on the native OS stack;
+4. **Single `internal/escape` Analysis**: Runs once with complete post-inline, post-devirt, interprocedural `FuncFacts.Escape()` + `IfaceSlotFacts.Escape()` visibility, consulting the Stage 4 `SpecFacts`/`DerivedFuncFacts` overlay for synthesized `$spec.*` clones (honoring `internal/abi.NoEscape` and `#cgo noescape`, emitting Go-compatible `-m`/`-m=2` diagnostics):
+   - Enforces **cross-suspend native-stack safety** (`internal/escape/suspend.go`, formally proved in `verify/lean/Escape.lean`): when `lookupFuncFacts` reports `MaySuspend()` is true, allocations whose derived addresses survive across a suspending site (or reside in a suspending loop) stay/promote directly to `OpHeapAlloc` (preserving `FlagNoScan`), avoiding wasteful Stage 4 stack-promotion followed by Stage 5 re-promotion while keeping dead-before-suspend and strictly post-suspend locals on the native OS stack;
    - Promotes non-escaping heap allocations and `MakeSlice` backing arrays to stack allocas with strict safety caps (**64 KiB** max single object/slice, **128 KiB** cumulative per-function budget — matching Go's `MaxImplicitStackVarSize` and protecting 512 KiB worker stacks);
    - Routes non-escaping large buffers (`io.Copy` 32 KiB) to **Per-G LIFO Data Side-Stack (`dstack`)**;
    - Routes small non-escaping maps to **stack-allocated SwissMap**;
@@ -194,71 +194,84 @@ func @demo.FindAfterRecv(ch: <-chan int32, arr: []int32, cmp: cdecl func(ptr,ptr
 Under the 2-symbol ABI, callees preserve their exact Go signatures and signal suspension strictly through `tls.suspFrame`. To avoid repeated `_tlv_get_addr` calls on Darwin or emulated-TLS targets, Stage 6 hoists **at most one dominating `@runtime.tlsPtr()`** per function (or loop preheader / cold branch when only a cold branch contains a safepoint or may-suspend call) and reuses that `%tls` value across every suspend check, write barrier, shadow-stack push/pop, and C-call transition.
 
 ```text
-; Precise frame (eligible for Per-G cframe <= 512B): pointers packed first -> PtrData=32, PtrBitmap=0b1001
+; Pre-splitting defer desugaring (internal/coro/defer.go):
+;   OpDeferPush/OpDeferRun in suspending functions lower BEFORE splitting into a
+;   heap-backed $deferState struct (compact bitmask+args for acyclic defers, or
+;   dynamic LIFO linked list of $deferNode$k entries when any push is loop-resident),
+;   inline pop-before-call LIFO drain on normal return (OpDeferRun removed so
+;   suspending defers split cleanly), and b0 OpDeferPush registering package-private
+;   $deferUnwind / $resumeUnwind helpers so Stage 6 retains unwind landingpads.
+;
+; Precise frame (eligible for Per-G cframe <= 512B): pointers packed first -> PtrData=48, PtrBitmap=0b111001
 type %frame.FindAfterRecv = struct {
     child:   ptr  @0   ; [GC ptr] child frame
     resume:  u64  @8   ; [non-GC] package-private resume PC (@demo.FindAfterRecv$resume)
     state:   i32  @16  ; [non-GC] state ID (1 = after chan.recv)
     flags:   u32  @20  ; [non-GC]
-    arr_ptr: ptr  @24  ; [GC ptr] live slice.ptr across suspend-site #1
-    arr_len: i64  @32  ; [non-GC]
-    cmp:     ptr  @40  ; [non-GC] bare cdecl fn ptr
-    found:   i32  @48  ; [non-GC] defer-visible local (active defer bitmask saved in flags/slot)
-} ; size=56, align=8 (%k is post-suspend only -> stays on native stack, omitted from frame)
+    st:      ptr  @24  ; [GC ptr] *demo.FindAfterRecv$deferState (mask + captured defer args)
+    found:   ptr  @32  ; [GC ptr] promoted heap *int32 (captured by defer across suspend)
+    arr_ptr: ptr  @40  ; [GC ptr] live slice.ptr across suspend-site #1
+    arr_len: i64  @48  ; [non-GC]
+    cmp:     ptr  @56  ; [non-GC] bare cdecl fn ptr
+} ; size=64, align=8 (%k is post-suspend only -> stays on native stack, omitted from frame)
 
 ; 1. Single public Go symbol: initial calls ONLY (zero coroutine-dispatch entry check, zero stolen
 ;    (tls, frame) param regs, 100% reducible hot loops, per-site direct spill on cold suspend edge).
 func @demo.FindAfterRecv(ch: <-chan int32, arr: []int32, cmp: ptr) -> i32
   entry(m0: mem):
-    %found = alloc i32, zeroinit, name="found", m0                 ; -> m1
-    %k     = alloc i32, nozero,   name="k",     m1                 ; -> m2 (post-suspend stack local)
-    %dp, m3 = defer.push @demo.FindAfterRecv$defer0(%found), m2    ; open-coded defer bitmask active
+    %st, m1    = heap.alloc %demo.FindAfterRecv$deferState, m0     ; zero-init active defer mask + args
+    m2         = defer.push @demo.FindAfterRecv$deferUnwind(%st), m1 ; unwind-only handler (skipped on normal/suspend ret)
+    %found, m3 = heap.alloc i32, zeroinit, name="found", m2        ; promoted cross-suspend defer-captured local
+    %k, m4     = alloc i32, nozero,   name="k",     m3             ; post-suspend stack local
+    ; ... store %found into %st.a0_0 and set bit 0 in %st.mask0 ...
     %tls   = tls.ptr                                               ; single hoisted dominating TLS base
-    %v, %ok, m4 = call @runtime.chanRecv(ch), m3                   ; exact Go signature; suspension via tls.suspFrame
-    %child, m5 = load ptr, (field_ptr %tls, tls.suspFrame), m4     ; 1 L1 load (invariant: nil on normal return)
+    %v, %ok, m5 = call @runtime.chanRecv(ch), m4                   ; exact Go signature; suspension via tls.suspFrame
+    %child, m6 = load ptr, (field_ptr %tls, tls.suspFrame), m5     ; 1 L1 load (invariant: nil on normal return)
     %susp  = cmp.ne %child, nil
-    br %susp, bb_suspend_1(m5), bb_after_recv(%v, m5)
+    br %susp, bb_suspend_1(m6), bb_after_recv(%v, m6)
 
-  bb_suspend_1(m6: mem):                                           ; [cold] lazy alloc only on real park
+  bb_suspend_1(m7: mem):                                           ; [cold] lazy alloc only on real park
     ; GC root invariant: keep tls.suspFrame == %child non-nil across coro.alloc_frame so any GC triggered
     ; inside the allocation slow path traces %child -> spilled Go roots; overwrite tls.suspFrame ONLY after %f.child is stored.
-    %f, m7 = coro.alloc_frame 56, @rtti.frame.FindAfterRecv, m6
-    m8 = store.field %f.child, %child, m7
-    m9 = store.field %f.arr_ptr, slice.ptr(arr), m8
-    ; ... save ONLY values live at site #1: arr_len, cmp, %found, active defer bitmask (%dp),
+    %f, m8 = coro.alloc_frame 64, @rtti.frame.FindAfterRecv, m7
+    m9  = store.field %f.child, %child, m8
+    m10 = store.field %f.st, %st, m9                               ; spills *deferState so $resume owns remaining defers
+    ; ... save ONLY values live at site #1: %found, arr_ptr, arr_len, cmp,
     ;     state=1, resume=@demo.FindAfterRecv$resume (%k is dead across site #1 -> not spilled) ...
     ; ... atomically replace tls.suspFrame = %f (scheduler moves g.rootFrame = tls.suspFrame FIRST, then clears tls.suspFrame = nil) ...
-    ret 0:i32, m9
+    ret undef:i32, m10                                             ; normal Ret does NOT invoke $deferUnwind
 
-  bb_after_recv(%val: i32, m10: mem):                              ; continues directly to store %k, bsearch + defer
+  bb_after_recv(%val: i32, m11: mem):                              ; continues to store %k, bsearch, and inline pop-before-call LIFO drain on %st
     ; ...
 
 ; 2. Single package-private resume function (merges F$rescoro + F$resume; never part of cross-pkg ABI).
 ;    Returns 0 (CoroDone: all defers finished, *ret_out written iff ret_out != nil, tls.suspFrame == nil;
-;    link holder unlinks & frees frame) or 1 (CoroSuspended: frame.child / frame.state updated in-place —
-;    incl. suspending defers — tls.suspFrame == nil, *ret_out NOT written, frame NOT freed).
-;    Optimization level follows the post-suspend hotness policy in Proposal 03 §3.1 (never tagged
+;    link holder unlinks & frees frame) or 1 (CoroSuspended: frame.child / frame.state updated in-place --
+;    incl. suspending defers -- tls.suspFrame == nil, *ret_out NOT written, frame NOT freed).
+;    Optimization level follows the post-suspend hotness policy in Proposal 03 section 3.1 (never tagged
 ;    [cold, minsize] merely from !HasLoopSuspend() if post-suspend code contains loops or heavy work).
 func internal @demo.FindAfterRecv$resume(tls: ptr, frame: ptr, ret_out: ptr) -> i32
   entry(m0: mem):
+    %st, m1 = load.field frame.st, m0
+    m2 = defer.push @demo.FindAfterRecv$resumeUnwind(tls, frame, %st), m1 ; unwind: unlink+free child, clear tls.suspFrame, call $deferUnwind(%st)
     ; dispatch on frame.state (site #1: resume existing frame.child into lexical stack &ret_slot)
-    %ret_slot, m1 = alloc { i32, i1 }, nozero, m0                  ; valid ONLY across child.resume -> read on status==0
-    %child, m2 = load.field frame.child, m1
-    %child_fn, m3 = load.field %child.resume, m2
-    %status, m4 = invoke %child_fn(tls, %child, %ret_slot), m3     ; unwind landingpad: unlink frame.child, coroFreeFrame(%child), then run defer-drain
+    %ret_slot, m3 = alloc { i32, i1 }, nozero, m2                  ; valid ONLY across child.resume -> read on status==0
+    %child, m4 = load.field frame.child, m3
+    %child_fn, m5 = load.field %child.resume, m4
+    %status, m6 = call.indirect [FlagDirectCall] %child_fn(tls, %child, %ret_slot), m5 ; Stage 6 emits BlockInvoke -> $resumeUnwind on unwind
     %resusp = cmp.ne %status, 0:i32
-    br %resusp, bb_resuspend(m4), bb_child_done(m4)
+    br %resusp, bb_resuspend(m6), bb_child_done(m6)
 
-  bb_resuspend(m5: mem):                                           ; child hit another suspend point -> keep frame.state/child
-    ret 1:i32, m5                                                  ; DO NOT read %ret_slot, DO NOT run defer, DO NOT free frame
+  bb_resuspend(m7: mem):                                           ; child hit another suspend point -> keep frame.state/child
+    ret 1:i32, m7                                                  ; DO NOT read %ret_slot, DO NOT run defer, DO NOT free frame
 
-  bb_child_done(m6: mem):                                          ; child completed (status==0); %ret_slot holds final value
-    m7 = store.field frame.child, nil, m6                          ; 1. unlink finished child FIRST (zero reachable-freed-slot window)
-    m8 = call @runtime.coroFreeFrame(%child), m7                   ; 2. free cframe slot SECOND (no-op for GC-heap frames)
-    %v, %ok, m9 = load { i32, i1 }, %ret_slot, m8                  ; 3. sole valid read window for %ret_slot
-    ; ... reload site #1 values (arr_ptr, arr_len, cmp, found, defer mask), run bsearch + defer-drain
-    ;     (pop each defer before calling; if a defer suspends, save state_defer_k & return 1 without writing *ret_out;
-    ;     recover() succeeds iff defer D is eligible for THIS frame's active panic; commit *ret_out iff !frame.unwinding && ret_out != nil),
+  bb_child_done(m8: mem):                                          ; child completed (status==0); %ret_slot holds final value
+    m9  = store.field frame.child, nil, m8                         ; 1. unlink finished child FIRST (zero reachable-freed-slot window)
+    m10 = call @runtime.coroFreeFrame(%child), m9                  ; 2. free cframe slot SECOND (no-op for GC-heap frames)
+    %v, %ok, m11 = load { i32, i1 }, %ret_slot, m10                ; 3. sole valid read window for %ret_slot
+    ; ... reload site #1 values (%st, %found, arr_ptr, arr_len, cmp), run bsearch + inline pop-before-call LIFO drain on %st
+    ;     (pop each defer before calling; if a defer suspends, split cleanly & return 1 without writing *ret_out;
+    ;     on panic, Stage 6 unwinds into $resumeUnwind -> $deferUnwind(%st)),
     ;     write *ret_out iff ret_out != nil ONLY after all defers finish, return 0 (link holder unlinks & frees frame; tls.suspFrame == nil) ...
 ```
 

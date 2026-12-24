@@ -83,6 +83,9 @@ func TestDevirtualizeMonomorphicAndZeroCloneUntouched(t *testing.T) {
 	if strings.Contains(dump, "IfaceCall") {
 		t.Fatalf("expected OpIfaceCall to be eliminated by monomorphic devirt:\n%s", dump)
 	}
+	if !strings.Contains(dump, "IfaceType <unsafe.Pointer>") || !strings.Contains(dump, "NilCheck") {
+		t.Fatalf("expected nil-interface guard (OpIfaceType + OpNilCheck) before monomorphic call:\n%s", dump)
+	}
 	if !strings.Contains(dump, "Call <(int64,mem)> [(*example.com/app.A).Read]") || !strings.Contains(dump, "IfaceData") {
 		t.Fatalf("expected direct OpCall to (*A).Read with OpIfaceData:\n%s", dump)
 	}
@@ -614,8 +617,11 @@ func TestDevirtualizeCrossPackageMethodSigAndUnknownSkip(t *testing.T) {
 		t.Fatalf("workWithReader.Verify failed: %v", err)
 	}
 	dump := workWithReader.Func("example.com/app.CallGet").String()
-	if strings.Contains(dump, "IfaceCall") || strings.Contains(dump, "unsafe.Pointer") {
-		t.Fatalf("expected devirt with concrete receiver type *int64 (no unsafe.Pointer):\n%s", dump)
+	if strings.Contains(dump, "IfaceCall") || strings.Contains(dump, "IfaceData <unsafe.Pointer>") {
+		t.Fatalf("expected devirt with concrete receiver type *int64 (no unsafe.Pointer IfaceData):\n%s", dump)
+	}
+	if !strings.Contains(dump, "IfaceType <unsafe.Pointer>") || !strings.Contains(dump, "NilCheck") {
+		t.Fatalf("expected nil-interface guard (IfaceType + NilCheck) before monomorphic direct Call:\n%s", dump)
 	}
 	if !strings.Contains(dump, "IfaceData <*int64>") || !strings.Contains(dump, "Call <(int64,mem)> [(*example.com/ext.Box).Get]") {
 		t.Fatalf("expected IfaceData <*int64> and direct Call to (*ext.Box).Get:\n%s", dump)

@@ -50,8 +50,12 @@ func (e *resumeEmitter) emitResumeEntry(n *resumeNode) {
 	}
 
 	// Drive child.ResumeFn(tls, child, retSlotArg) -> int32.
+	// child.Resume holds a raw @pkg.F$resume code pointer rather than a Go *funcval.
+	// FlagDirectCall tells Stage 6 lowerCallIndirect to call it directly without
+	// closure context setup or a *funcval offset-0 code pointer load.
 	statusRes, mInv := b.AddMemOp(goir.OpCallIndirect, m, 0, 0, 0, []goir.TypeID{h.i32TID},
 		childResumeFn.ID(), e.pTLS, childVal, retSlotArg)
+	statusRes[0].Arg(0).AddFlags(goir.FlagDirectCall)
 	m = mInv.ID()
 	cDone := e.fb.AddConstInt(blk, h.i32TID, int64(CoroDone))
 	isResusp := b.AddOp(goir.OpCmpNE, h.boolTID, ssa.NoValue, 0, 0, 0, statusRes[0].ID(), cDone).ID()
@@ -402,22 +406,26 @@ type deferPushInfo struct {
 
 type funcSuspendScan struct {
 	deferPushes       []deferPushInfo
+	hasDeferRun       bool
 	uncondRemat       map[ssa.ValueID]bool
-	lastDeferRunPos   []int
 	hasNonDStackAlloc bool
 	sites             []siteInfo
 	sitesByBlock      map[ssa.BlockID][]int
 }
 
 // scanFuncSuspendInfo merges defer-push collection, suspend-site discovery,
-// unconditional-remat classification, per-block last OpDeferRun tracking, and
-// native-stack OpAlloc detection into one RPO pass over reachable instructions.
+// unconditional-remat classification, and native-stack OpAlloc detection into
+// one RPO pass over reachable instructions.
 func scanFuncSuspendInfo(
-	pkgPath string,
+	pkg *goir.Package,
 	fn goir.Func,
 	rpo []ssa.BlockID,
 	facts *ipa.ProgramFacts,
 ) funcSuspendScan {
+	pkgPath := ""
+	if pkg != nil {
+		pkgPath = pkg.PkgPath()
+	}
 	type siteCand struct {
 		block      ssa.BlockID
 		pos        int
@@ -425,16 +433,12 @@ func scanFuncSuspendInfo(
 		isDeferRun bool
 	}
 
-	lastDeferRunPos := make([]int, fn.NumBlocks())
-	for i := range lastDeferRunPos {
-		lastDeferRunPos[i] = -1
-	}
-
 	var deferPushes []deferPushInfo
 	var pushByHandle map[ssa.ValueID]deferPushInfo
 	var uncondRemat map[ssa.ValueID]bool
 	var cands []siteCand
 	hasSuspDefer := false
+	hasDeferRun := false
 	hasNonDStackAlloc := false
 
 	for _, bid := range rpo {
@@ -460,8 +464,8 @@ func scanFuncSuspendInfo(
 			case goir.OpDeferPush:
 				sym := v.SymName()
 				maySusp := true
-				if sym != "" && facts != nil {
-					maySusp = facts.Func(sym).MaySuspend()
+				if sym != "" {
+					maySusp = lookupFuncMaySuspend(pkg, facts, sym)
 				}
 				if maySusp {
 					hasSuspDefer = true
@@ -493,10 +497,10 @@ func scanFuncSuspendInfo(
 					pushByHandle[handle] = dp
 				}
 			case goir.OpDeferRun:
-				lastDeferRunPos[bid] = pos
+				hasDeferRun = true
 				cands = append(cands, siteCand{block: bid, pos: pos, vid: vid, isDeferRun: true})
 			default:
-				if isNonDeferSuspendOp(pkgPath, fn, v, facts) {
+				if isNonDeferSuspendOp(pkg, pkgPath, fn, v, facts) {
 					cands = append(cands, siteCand{block: bid, pos: pos, vid: vid})
 				}
 			}
@@ -565,25 +569,22 @@ func scanFuncSuspendInfo(
 
 	return funcSuspendScan{
 		deferPushes:       deferPushes,
+		hasDeferRun:       hasDeferRun,
 		uncondRemat:       uncondRemat,
-		lastDeferRunPos:   lastDeferRunPos,
 		hasNonDStackAlloc: hasNonDStackAlloc,
 		sites:             sites,
 		sitesByBlock:      sitesByBlock,
 	}
 }
 
-func isNonDeferSuspendOp(pkgPath string, fn goir.Func, v goir.Value, facts *ipa.ProgramFacts) bool {
+func isNonDeferSuspendOp(pkg *goir.Package, pkgPath string, fn goir.Func, v goir.Value, facts *ipa.ProgramFacts) bool {
 	switch v.Op() {
 	case goir.OpCall:
 		sym := v.SymName()
 		if sym == SymRuntimeTLSPtr || sym == SymRuntimeCoroFreeFrame {
 			return false
 		}
-		if facts == nil {
-			return true
-		}
-		return facts.Func(sym).MaySuspend()
+		return lookupFuncMaySuspend(pkg, facts, sym)
 	case goir.OpIfaceCall:
 		if facts == nil || facts.IsSharedStdPkg(pkgPath) {
 			return true
@@ -626,29 +627,6 @@ func computePostSuspendBlocks(fn goir.Func, sites []siteInfo, reachable []bool) 
 		enqueueSuccs(queue[head])
 	}
 	return post
-}
-
-func computePostSuspendDeferFlags(
-	sites []siteInfo,
-	postSuspendBlocks map[ssa.BlockID]bool,
-	lastDeferRunPos []int,
-) (postSuspendHasDeferRun bool, anyPostSuspendDeferRun bool) {
-	for bid := range postSuspendBlocks {
-		if lastDeferRunPos[bid] >= 0 {
-			postSuspendHasDeferRun = true
-			break
-		}
-	}
-	anyPostSuspendDeferRun = postSuspendHasDeferRun
-	if !anyPostSuspendDeferRun {
-		for _, s := range sites {
-			if lastDeferRunPos[s.block] > s.splitEndPos {
-				anyPostSuspendDeferRun = true
-				break
-			}
-		}
-	}
-	return postSuspendHasDeferRun, anyPostSuspendDeferRun
 }
 
 func isPlumbingOp(op goir.Op) bool {

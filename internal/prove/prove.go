@@ -173,7 +173,21 @@ func proveFunc(pkg *goir.Package, fn goir.Func, opts Options) error {
 			case goir.OpAnd:
 				if v.NumArgs() == 2 {
 					a, c := v.Arg(0), v.Arg(1)
-					if c.Op() == goir.OpConstInt && c.AuxInt() >= 0 {
+					if isUnsignedKind(v.Type().Kind()) {
+						if c.Op() == goir.OpConstInt {
+							u := unsignedConstVal(v.Type(), c.AuxInt())
+							ft.tightenUintRange(vid, 0, u)
+							if u <= math.MaxInt64 {
+								ft.tightenRange(vid, 0, int64(u))
+							}
+						} else if a.Op() == goir.OpConstInt {
+							u := unsignedConstVal(v.Type(), a.AuxInt())
+							ft.tightenUintRange(vid, 0, u)
+							if u <= math.MaxInt64 {
+								ft.tightenRange(vid, 0, int64(u))
+							}
+						}
+					} else if c.Op() == goir.OpConstInt && c.AuxInt() >= 0 {
 						ft.tightenRange(vid, 0, c.AuxInt())
 					} else if a.Op() == goir.OpConstInt && a.AuxInt() >= 0 {
 						ft.tightenRange(vid, 0, a.AuxInt())
@@ -181,10 +195,23 @@ func proveFunc(pkg *goir.Package, fn goir.Func, opts Options) error {
 				}
 
 			case goir.OpRem:
-				if v.NumArgs() == 2 && ft.isNonNeg(v.ArgID(0)) {
-					if d := v.Arg(1); d.Op() == goir.OpConstInt && d.AuxInt() > 0 {
-						ft.tightenRange(vid, 0, d.AuxInt()-1)
-						ft.addRel(vid, v.ArgID(1), true, false)
+				if v.NumArgs() == 2 {
+					if isUnsignedKind(v.Type().Kind()) {
+						if d := v.Arg(1); d.Op() == goir.OpConstInt {
+							du := unsignedConstVal(v.Type(), d.AuxInt())
+							if du > 0 {
+								ft.tightenUintRange(vid, 0, du-1)
+								if du-1 <= math.MaxInt64 {
+									ft.tightenRange(vid, 0, int64(du-1))
+								}
+								ft.addRel(vid, v.ArgID(1), true, true)
+							}
+						}
+					} else if ft.isNonNeg(v.ArgID(0)) {
+						if d := v.Arg(1); d.Op() == goir.OpConstInt && d.AuxInt() > 0 {
+							ft.tightenRange(vid, 0, d.AuxInt()-1)
+							ft.addRel(vid, v.ArgID(1), true, false)
+						}
 					}
 				}
 

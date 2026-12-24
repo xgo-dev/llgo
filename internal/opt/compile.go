@@ -27,15 +27,16 @@ type Options struct {
 	Target      *target.Spec
 	CallConv    directive.CallConv
 	Cache       *ssa.Cache
-	ReadBody    inline.BodyReader // L2-cache-backed cross-package callee body lookup for inline/devirtualize
-	Passes      []Pass            // Optional pass list override (defaults to DefaultPasses())
-	CheckIR     bool              // -d=checkir: run work.Verify() after every pass
-	SSAFuncDump string            // LLGOSSAFUNC=<sym>: dump textual IR after each pass
-	DumpWriter  io.Writer         // Output sink for SSAFuncDump
-	DiagWriter  io.Writer         // Output sink for -m / -d=prove diagnostics
-	DebugOpt    int               // -m verbosity (inline, escape, devirtualize)
-	DebugProve  int               // -d=prove verbosity
-	EnableFMV   bool              // Enable CPU-feature Function Multi-Versioning outlining
+	ReadBody    inline.BodyReader        // L2-cache-backed cross-package callee body lookup for inline/devirtualize
+	Passes      []Pass                   // Optional pass list override (defaults to DefaultPasses())
+	CheckIR     bool                     // -d=checkir: run work.Verify() after every pass
+	SSAFuncDump string                   // LLGOSSAFUNC=<sym>: dump textual IR after each pass
+	DumpWriter  io.Writer                // Output sink for SSAFuncDump
+	DiagWriter  io.Writer                // Output sink for -m / -d=prove diagnostics
+	DebugOpt    int                      // -m verbosity (inline, escape, devirtualize)
+	DebugProve  int                      // -d=prove verbosity
+	EnableFMV   bool                     // Enable CPU-feature Function Multi-Versioning outlining
+	SpecFacts   map[string]ipa.FuncFacts // Optional Stage 4 overlay populated by devirtualize and consumed by escape
 }
 
 // Pass describes one strictly forward Stage 4 optimization pass mutating the
@@ -58,6 +59,7 @@ func DefaultPasses() []Pass {
 					Debug:      opts.DebugOpt,
 					ReadBody:   opts.ReadBody,
 					DiagWriter: opts.DiagWriter,
+					SpecFacts:  opts.SpecFacts,
 				})
 			},
 		},
@@ -80,6 +82,7 @@ func DefaultPasses() []Pass {
 					Cache:      opts.Cache,
 					Debug:      opts.DebugOpt,
 					DiagWriter: opts.DiagWriter,
+					SpecFacts:  opts.SpecFacts,
 				})
 			},
 		},
@@ -167,6 +170,9 @@ func RunOn(work *goir.Package, facts *ipa.ProgramFacts, opts Options) error {
 		before[i] = work.FuncAt(i)
 	}
 
+	if opts.SpecFacts == nil {
+		opts.SpecFacts = make(map[string]ipa.FuncFacts)
+	}
 	passes := opts.Passes
 	if passes == nil {
 		passes = DefaultPasses()

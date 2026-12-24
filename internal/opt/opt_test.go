@@ -323,8 +323,24 @@ func TestOptEndToEndStage4Pipeline(t *testing.T) {
 	if !strings.Contains(dump, "Alloc <(*int64,mem)>") {
 		t.Fatalf("expected promoted stack OpAlloc in Main:\n%s", dump)
 	}
-	if strings.Contains(dump, "NilCheck") {
-		t.Fatalf("stage 4.4 prove failed to eliminate redundant NilCheck on stack Alloc:\n%s", dump)
+	// Only the spec-required nil-interface check on unguarded parameter r
+	// (OpNilCheck on OpIfaceType) may remain; the inlined OpNilCheck on the
+	// promoted stack OpAlloc MUST be eliminated by Stage 4.4 prove.
+	nilChecks := 0
+	for bi := range mainFn.NumBlocks() {
+		b := mainFn.BlockAt(bi)
+		for vi := range b.NumValues() {
+			v := b.Value(vi)
+			if v.Op() == goir.OpNilCheck {
+				nilChecks++
+				if v.NumArgs() == 0 || v.Arg(0).Op() != goir.OpIfaceType {
+					t.Fatalf("stage 4.4 prove failed to eliminate non-interface NilCheck %s:\n%s", v.LongString(), dump)
+				}
+			}
+		}
+	}
+	if nilChecks != 1 {
+		t.Fatalf("expected exactly 1 surviving NilCheck (for unguarded interface param r), got %d:\n%s", nilChecks, dump)
 	}
 	if strings.Contains(dump, "BoundsCheck") {
 		t.Fatalf("stage 4.4 prove failed to eliminate loop BoundsCheck:\n%s", dump)

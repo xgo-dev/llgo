@@ -1,0 +1,451 @@
+package coro
+
+import (
+	"fmt"
+
+	"github.com/xgo-dev/llgo/internal/goir"
+	"github.com/xgo-dev/llgo/internal/ipa"
+	"github.com/xgo-dev/llgo/internal/ssa"
+)
+
+func lookupFuncMaySuspend(pkg *goir.Package, facts *ipa.ProgramFacts, sym string) bool {
+	if pkg != nil {
+		if df, ok := pkg.DerivedFuncFacts(sym); ok {
+			return df.MaySuspend
+		}
+	}
+	if facts == nil {
+		return true
+	}
+	return facts.Func(sym).MaySuspend()
+}
+
+func lookupFuncEscape(pkg *goir.Package, facts *ipa.ProgramFacts, sym string) ipa.EscapeSummary {
+	if pkg != nil {
+		if df, ok := pkg.DerivedFuncFacts(sym); ok {
+			return ipa.FuncFactsFromDerived(df).Escape()
+		}
+	}
+	if facts == nil {
+		return ipa.EscapeSummary{}
+	}
+	return facts.Func(sym).Escape()
+}
+
+type deferPushDesc struct {
+	idx           int
+	block         ssa.BlockID
+	pos           int
+	val           ssa.ValueID
+	sym           goir.SymID
+	symName       string
+	argTypes      []goir.TypeID
+	argZeroSized  []bool
+	argFields     []int // struct field index inside $deferState (bitmask) or $deferNode$k (dynamic list); -1 if zero-sized
+	isClosureCall bool
+	resTypes      []goir.TypeID
+}
+
+type deferStateLayout struct {
+	useDynList  bool
+	u64TID      goir.TypeID
+	stateTID    goir.TypeID
+	statePtrTID goir.TypeID
+	stateNoScan bool
+	nMaskWords  int
+	hdrTID      goir.TypeID
+	hdrPtrTID   goir.TypeID
+	nodeTIDs    []goir.TypeID
+	nodePtrTIDs []goir.TypeID
+	pushes      []deferPushDesc
+}
+
+func shouldDesugarCoroDefers(fn goir.Func, scan funcSuspendScan) bool {
+	if len(scan.sites) == 0 || len(scan.deferPushes) == 0 {
+		return false
+	}
+	if len(scan.deferPushes) == 1 && !scan.hasDeferRun {
+		if fn.Value(scan.deferPushes[0].val).SymName() == fn.Sym()+DeferUnwindSymSuffix {
+			return false
+		}
+	}
+	return true
+}
+
+// desugarCoroDefers lowers OpDeferPush and OpDeferRun inside a suspending
+// function into heap-backed defer state ($deferState) + pop-before-call LIFO
+// drain control flow BEFORE stackless splitting, while registering a package-
+// private $deferUnwind helper via OpDeferPush in b0 so Stage 6 retains
+// fl.hasDefer = true unwind landingpads on both pkg.F and pkg.F$resume:
+//   - Acyclic defers use a compact bitmask + arg fields inside $deferState.
+//   - Loop-resident defers (any push block reachable from itself) use a dynamic
+//     LIFO linked list of heap-allocated per-site nodes so N loop iterations
+//     execute all N deferred calls in exact LIFO order.
+//   - Normal returns drain inline (splitting cleanly if any defer suspends);
+//     suspensions return via BlockRet without triggering $deferUnwind, leaving
+//     $deferState spilled in the coroutine frame; panics unwind through Stage 6
+//     to $deferUnwind / $resumeUnwind and drain all remaining unpopped defers.
+func desugarCoroDefers(work *goir.Package, fn goir.Func, h *coroHelpers) (goir.Func, bool, error) {
+	if !fn.Valid() || !fn.IsDefined() || !fn.HasFeature(goir.FeatHasDefer) {
+		return fn, false, nil
+	}
+	dt := fn.DomTree()
+	rpo := dt.RPO()
+	if len(rpo) == 0 {
+		return fn, false, nil
+	}
+
+	nBlocks := fn.NumBlocks()
+	reachable := make([]bool, nBlocks)
+	for _, bid := range rpo {
+		reachable[bid] = true
+	}
+
+	// 1. Collect reachable OpDeferPush and OpDeferRun instructions in RPO order.
+	var pushes []deferPushDesc
+	pushByVal := make(map[ssa.ValueID]int)
+	runVals := make(map[ssa.ValueID]bool)
+	hasDeferRun := false
+	for _, bid := range rpo {
+		b := fn.Block(bid)
+		for pos := range b.NumValues() {
+			vid := b.ValueID(pos)
+			v := fn.Value(vid)
+			switch v.Op() {
+			case goir.OpDeferPush:
+				symName := v.SymName()
+				var symID goir.SymID
+				if symName != "" {
+					symID = h.internSym(symName)
+				}
+				nArgs := v.NumArgs()
+				argTypes := make([]goir.TypeID, nArgs)
+				argZero := make([]bool, nArgs)
+				for ai := range nArgs {
+					at := v.Arg(ai).Type()
+					argTypes[ai] = at.ID()
+					argZero[ai] = !at.Valid() || at.Size() == 0
+				}
+				var resTypes []goir.TypeID
+				isClosureCall := false
+				if symName == "" {
+					if nArgs >= 1 {
+						if ft := work.Type(argTypes[0]); ft.Kind() == goir.TypeFunc {
+							resTypes = make([]goir.TypeID, ft.NumResults())
+							for ri := range resTypes {
+								resTypes[ri] = ft.ResultID(ri)
+							}
+						}
+					}
+				} else if callee := work.Func(symName); callee.Valid() {
+					sig := callee.Sig()
+					resTypes = make([]goir.TypeID, sig.NumResults())
+					for ri := range resTypes {
+						resTypes[ri] = sig.ResultID(ri)
+					}
+					if nArgs >= 1 && work.Type(argTypes[0]).Kind() == goir.TypeFunc && sig.NumParams() == nArgs-1 {
+						isClosureCall = true
+					}
+				}
+				idx := len(pushes)
+				pushes = append(pushes, deferPushDesc{
+					idx:           idx,
+					block:         bid,
+					pos:           pos,
+					val:           vid,
+					sym:           symID,
+					symName:       symName,
+					argTypes:      argTypes,
+					argZeroSized:  argZero,
+					argFields:     make([]int, nArgs),
+					isClosureCall: isClosureCall,
+					resTypes:      resTypes,
+				})
+				pushByVal[vid] = idx
+			case goir.OpDeferRun:
+				hasDeferRun = true
+				runVals[vid] = true
+			}
+		}
+	}
+	if len(pushes) == 0 {
+		return fn, false, nil
+	}
+	unwindSym := fn.Sym() + DeferUnwindSymSuffix
+	if len(pushes) == 1 && !hasDeferRun && pushes[0].symName == unwindSym {
+		return fn, false, nil
+	}
+
+	// 2. Build reachable pred/succ tables and forward reachability from push blocks.
+	reachPreds := make([][]predEdgeRef, nBlocks)
+	succAdj := make([][]ssa.BlockID, nBlocks)
+	for _, bid := range rpo {
+		b := fn.Block(bid)
+		for pi := range b.NumPreds() {
+			pe := b.PredEdge(pi)
+			if reachable[pe.Block()] {
+				reachPreds[bid] = append(reachPreds[bid], predEdgeRef{
+					origPred:    pe.Block(),
+					origPredIdx: pi,
+				})
+			}
+		}
+		for si := range b.NumSuccs() {
+			s := b.Succ(si)
+			if reachable[s] {
+				succAdj[bid] = append(succAdj[bid], s)
+			}
+		}
+	}
+
+	reachFromSucc := make(map[ssa.BlockID][]bool, len(pushes))
+	for _, d := range pushes {
+		if _, ok := reachFromSucc[d.block]; ok {
+			continue
+		}
+		seen := make([]bool, nBlocks)
+		var q []ssa.BlockID
+		for _, s := range succAdj[d.block] {
+			if !seen[s] {
+				seen[s] = true
+				q = append(q, s)
+			}
+		}
+		for head := 0; head < len(q); head++ {
+			cur := q[head]
+			for _, nxt := range succAdj[cur] {
+				if !seen[nxt] {
+					seen[nxt] = true
+					q = append(q, nxt)
+				}
+			}
+		}
+		reachFromSucc[d.block] = seen
+	}
+	deferCanReach := func(d deferPushDesc, runBlk ssa.BlockID, runPos int) bool {
+		if d.block == runBlk && d.pos < runPos {
+			return true
+		}
+		return reachFromSucc[d.block][runBlk]
+	}
+
+	// 3. Detect loop-resident pushes (push block reachable from itself) and build
+	//    either compact bitmask state or dynamic LIFO linked-list state.
+	useDynList := false
+	for _, d := range pushes {
+		if reachFromSucc[d.block][d.block] {
+			useDynList = true
+			break
+		}
+	}
+	dl := buildDeferStateLayout(work, fn.Sym(), h, pushes, useDynList)
+
+	// 4. Synthesize package-private fn$deferUnwind(st *F$deferState).
+	symUnwind := buildDeferUnwindFunc(work, fn, h, dl, unwindSym)
+
+	// 5. Rebuild fn in RPO order with OpDeferPush/OpDeferRun lowered against st
+	//    and OpDeferPush @fn$deferUnwind(st) installed in b0.
+	fb := fn.CloneInto(work)
+	fb.ResetCFG()
+
+	segEntry := make([]ssa.BlockID, nBlocks)
+	for i := range segEntry {
+		segEntry[i] = ssa.NoBlock
+	}
+	for _, bid := range rpo {
+		segEntry[bid] = fb.AddBlock()
+	}
+
+	valMap := make([]ssa.ValueID, fn.NumValues())
+	visited := make([]bool, nBlocks)
+	exitMem := make([]ssa.ValueID, nBlocks)
+	memPhiOf := make([]ssa.ValueID, nBlocks)
+	dataPhisOf := make([][]dataPhiBinding, nBlocks)
+	wiredPreds := make([][]predEdgeRef, nBlocks)
+	var stVal ssa.ValueID
+
+	for _, origB := range rpo {
+		ob := fn.Block(origB)
+		curBlk := segEntry[origB]
+		var curMem ssa.ValueID
+
+		if origB == 0 {
+			curMem = fb.InitMem()
+			for pos := range ob.NumValues() {
+				vid := ob.ValueID(pos)
+				v := fn.Value(vid)
+				switch v.Op() {
+				case goir.OpInitMem:
+					valMap[vid] = curMem
+				case goir.OpParam:
+					valMap[vid] = fb.Param(int(v.AuxInt()))
+				}
+			}
+			stRes, mAlloc := fb.Block(curBlk).AddMemOp(goir.OpHeapAlloc, curMem, 0, 0, dl.stateTID, []goir.TypeID{dl.statePtrTID})
+			if dl.stateNoScan {
+				stRes[0].Arg(0).AddFlags(goir.FlagNoScan)
+			}
+			stVal = stRes[0].ID()
+			_, mPush := fb.Block(curBlk).AddMemOp(goir.OpDeferPush, mAlloc.ID(), 0, symUnwind, 0, nil, stVal)
+			curMem = mPush.ID()
+		} else if len(reachPreds[origB]) == 1 {
+			p := reachPreds[origB][0]
+			curMem = exitMem[p.origPred]
+			for pos := range ob.NumValues() {
+				vid := ob.ValueID(pos)
+				v := fn.Value(vid)
+				if v.Op() != goir.OpPhi {
+					break
+				}
+				if v.IsMemory() {
+					valMap[vid] = curMem
+				} else {
+					valMap[vid] = valMap[v.ArgID(p.origPredIdx)]
+				}
+			}
+		} else {
+			wp := wiredPreds[origB]
+			memArgs := make([]ssa.ValueID, len(wp))
+			for i, ref := range wp {
+				memArgs[i] = exitMem[ref.origPred]
+			}
+			mPhi := fb.AddPhi(curBlk, h.memTID, memArgs...)
+			memPhiOf[origB] = mPhi
+			curMem = mPhi
+
+			for pos := range ob.NumValues() {
+				vid := ob.ValueID(pos)
+				v := fn.Value(vid)
+				if v.Op() != goir.OpPhi {
+					break
+				}
+				if v.IsMemory() {
+					valMap[vid] = mPhi
+					continue
+				}
+				args := make([]ssa.ValueID, len(wp))
+				for i, ref := range wp {
+					args[i] = valMap[v.ArgID(ref.origPredIdx)]
+				}
+				newPhi := fb.AddPhi(curBlk, v.TypeID(), args...)
+				valMap[vid] = newPhi
+				dataPhisOf[origB] = append(dataPhisOf[origB], dataPhiBinding{
+					origPhi: vid,
+					newPhi:  newPhi,
+				})
+			}
+		}
+
+		for pos := range ob.NumValues() {
+			vid := ob.ValueID(pos)
+			v := fn.Value(vid)
+			if v.Op() == goir.OpInitMem || v.Op() == goir.OpParam || v.Op() == goir.OpPhi {
+				continue
+			}
+
+			if v.Op() == goir.OpSelectN && v.NumArgs() == 1 {
+				src := v.ArgID(0)
+				if _, isPush := pushByVal[src]; isPush || runVals[src] {
+					if v.IsMemory() {
+						valMap[vid] = curMem
+					} else {
+						valMap[vid] = emitTypedZero(work, fb, curBlk, v.TypeID())
+					}
+					continue
+				}
+			}
+
+			if v.Op() == goir.OpDeferPush {
+				d := dl.pushes[pushByVal[vid]]
+				argIDs := make([]ssa.ValueID, len(d.argTypes))
+				for j := range d.argTypes {
+					if d.argFields[j] < 0 {
+						continue
+					}
+					argID := valMap[v.ArgID(j)]
+					if argID == ssa.NoValue {
+						return goir.Func{}, false, fmt.Errorf("coro: %s missing SSA binding for defer arg %s", fn.Sym(), v.ArgID(j))
+					}
+					argIDs[j] = argID
+				}
+				curMem = emitDeferPushToState(fb, h, dl, curBlk, curMem, stVal, d, argIDs)
+				if v.IsMemory() {
+					valMap[vid] = curMem
+				} else if !v.Type().IsTuple() {
+					valMap[vid] = emitTypedZero(work, fb, curBlk, v.TypeID())
+				}
+				continue
+			}
+
+			if v.Op() == goir.OpDeferRun {
+				curBlk, curMem = emitDeferDrainFromState(work, fb, h, dl, curBlk, curMem, stVal, func(d deferPushDesc) bool {
+					return deferCanReach(d, origB, pos)
+				})
+				if v.IsMemory() {
+					valMap[vid] = curMem
+				} else if !v.Type().IsTuple() {
+					valMap[vid] = emitTypedZero(work, fb, curBlk, v.TypeID())
+				}
+				continue
+			}
+
+			newID, nextMem, err := cloneInstruction(work, fb, curBlk, v, curMem, false, func(old ssa.ValueID) (ssa.ValueID, error) {
+				if int(old) >= len(valMap) || valMap[old] == ssa.NoValue {
+					return ssa.NoValue, fmt.Errorf("coro: %s missing SSA binding for %s", fn.Sym(), old)
+				}
+				return valMap[old], nil
+			})
+			if err != nil {
+				return goir.Func{}, false, err
+			}
+			valMap[vid] = newID
+			curMem = nextMem
+		}
+
+		visited[origB] = true
+		exitMem[origB] = curMem
+
+		spec, err := translateTerminator(ob, segEntry, func(old ssa.ValueID) (ssa.ValueID, error) {
+			if int(old) >= len(valMap) || valMap[old] == ssa.NoValue {
+				return ssa.NoValue, fmt.Errorf("coro: %s missing SSA binding for terminator control %s", fn.Sym(), old)
+			}
+			return valMap[old], nil
+		})
+		if err != nil {
+			return goir.Func{}, false, err
+		}
+		for edgeIdx := range ob.NumSuccs() {
+			se := ob.SuccEdge(edgeIdx)
+			tgt := se.Block()
+			origPredIdx := se.Index()
+			if visited[tgt] {
+				var incomings []goir.PhiIncoming
+				if memPhiOf[tgt] != ssa.NoValue {
+					incomings = append(incomings, goir.PhiIncoming{
+						Phi:   memPhiOf[tgt],
+						Value: curMem,
+					})
+				}
+				for _, bp := range dataPhisOf[tgt] {
+					origPhiVal := fn.Value(bp.origPhi)
+					incomings = append(incomings, goir.PhiIncoming{
+						Phi:   bp.newPhi,
+						Value: valMap[origPhiVal.ArgID(origPredIdx)],
+					})
+				}
+				if len(incomings) > 0 {
+					spec = spec.WithEdgePhis(edgeIdx, incomings...)
+				}
+			} else {
+				wiredPreds[tgt] = append(wiredPreds[tgt], predEdgeRef{
+					origPred:    origB,
+					origPredIdx: origPredIdx,
+				})
+			}
+		}
+		fb.SetBlock(curBlk, spec)
+	}
+
+	work.ReplaceFunc(fb)
+	return work.Func(fn.Sym()), true, nil
+}

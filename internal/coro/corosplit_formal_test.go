@@ -532,6 +532,7 @@ func TestFormalGroup8_RealCoroLowerArtifacts(t *testing.T) {
 		fRes := out.Func(tc.sym + coro.ResumeSymSuffix)
 		formalCheckInitialEntryInvariants(t, tc.origSig, fInit, tc.wantSites)
 		formalCheckResumeUnlinkBeforeFree(t, fRes, tc.wantSites)
+		assertAllResumeIndirectCallsHaveDirectFlag(t, fRes, tc.wantSites)
 		assertNoTrivialPhis(t, fRes)
 	}
 

@@ -4,13 +4,46 @@ import (
 	"fmt"
 
 	"github.com/xgo-dev/llgo/internal/goir"
+	"github.com/xgo-dev/llgo/internal/ssa"
 )
+
+func anyMonoNeedsRebuild(pkg *goir.Package, fn goir.Func, monoSites map[uint32]monoRewrite) bool {
+	for key, mw := range monoSites {
+		if !isDirectIfaceReceiver(mw.recvType) {
+			return true
+		}
+		v := fn.Value(ssa.ValueID(key))
+		if v.NumArgs() == 0 || !isProvenNonNilIface(v.Arg(0)) {
+			return true
+		}
+	}
+	return false
+}
+
+func emitUnboxReceiver(
+	blk goir.Block,
+	ifc goir.Value,
+	curMem goir.Value,
+	recvType goir.Type,
+	crossPkg bool,
+	tIdx *pkgTypeIndex,
+) (goir.Value, goir.Value) {
+	recvTID := tIdx.mapReceiverTypeID(recvType, crossPkg)
+	if isDirectIfaceReceiver(recvType) {
+		return blk.AddOp(goir.OpIfaceData, recvTID, ssa.NoValue, 0, 0, 0, ifc.ID()), curMem
+	}
+	ptrRecvTID := tIdx.findOrAddPointerType(recvTID)
+	dataPtr := blk.AddOp(goir.OpIfaceData, ptrRecvTID, ssa.NoValue, 0, 0, 0, ifc.ID())
+	loaded, nextMem := blk.AddMemOp(goir.OpLoad, curMem.ID(), 0, 0, 0, []goir.TypeID{recvTID}, dataPtr.ID())
+	return loaded[0], nextMem
+}
 
 func applyInPlaceRewrites(
 	pkg *goir.Package,
 	fn goir.Func,
 	monoSites map[uint32]monoRewrite,
 	specTargets map[uint32]specCallRewrite,
+	tIdx *pkgTypeIndex,
 	opts Options,
 ) error {
 	fb := fn.CloneInto(pkg)
@@ -29,7 +62,7 @@ func applyInPlaceRewrites(
 			key := uint32(vid)
 			if mw, ok := monoSites[key]; ok {
 				symID := pkg.InternSymbol(mw.targetSym)
-				recvTID := mapReceiverTypeID(pkg, mw.recvType, mw.crossPkg)
+				recvTID := tIdx.mapReceiverTypeID(mw.recvType, mw.crossPkg)
 				ifc := v.Arg(0)
 				recv := v.InsertBefore(goir.OpIfaceData, recvTID, 0, 0, 0, ifc.ID())
 				v.Rewrite(goir.OpCall, symID, false)
@@ -61,21 +94,22 @@ func applyInPlaceRewrites(
 	return nil
 }
 
-// rebuildWithBimorphicDiamonds rebuilds fn in RPO order, lowering each bimorphic
-// OpIfaceCall into a guarded type-dispatch diamond while applying any monomorphic
-// and higher-order call rewrites in the same pass.
-func rebuildWithBimorphicDiamonds(
+// rebuildWithDevirtRewrites rebuilds fn in RPO order, lowering bimorphic
+// OpIfaceCall diamonds, monomorphic/factory OpIfaceCall nil-checks and
+// value-receiver unboxings, and higher-order call rewrites in one pass.
+func rebuildWithDevirtRewrites(
 	pkg *goir.Package,
 	fn goir.Func,
 	monoSites map[uint32]monoRewrite,
 	biSites map[uint32]biRewrite,
 	specTargets map[uint32]specCallRewrite,
+	tIdx *pkgTypeIndex,
 	opts Options,
 ) error {
-	uptrT := findOrAddBasicType(pkg, goir.TypeUnsafePtr)
-	boolT := findOrAddBasicType(pkg, goir.TypeBool)
+	uptrT := tIdx.findOrAddBasicType(goir.TypeUnsafePtr)
+	boolT := tIdx.findOrAddBasicType(goir.TypeBool)
 
-	rpo := computeRPO(fn)
+	rpo := fn.DomTree().RPO()
 	nOldBlocks := fn.NumBlocks()
 
 	fb := fn.CloneInto(pkg)
@@ -83,8 +117,8 @@ func rebuildWithBimorphicDiamonds(
 
 	// Allocate entry block (b0) and one starting block per reachable original block.
 	oldToEntry := make([]goir.Block, nOldBlocks)
-	for _, oldBi := range rpo {
-		oldToEntry[oldBi] = fb.NewBlock()
+	for _, oldBid := range rpo {
+		oldToEntry[int(oldBid)] = fb.NewBlock()
 	}
 
 	noMem := fb.Value(fb.InitMem()).MemoryArg()
@@ -157,7 +191,8 @@ func rebuildWithBimorphicDiamonds(
 		curExit.Set(spec)
 	}
 
-	for _, oldBi := range rpo {
+	for _, oldBid := range rpo {
+		oldBi := int(oldBid)
 		ob := fn.BlockAt(oldBi)
 		curBlk := oldToEntry[oldBi]
 
@@ -229,12 +264,12 @@ func rebuildWithBimorphicDiamonds(
 
 				curBlk.Set(goir.If(cmp1.ID(), bFast1.BlockID(), bCheck2.BlockID()))
 
-				// Fast path 1: direct OpCall sym1
-				recv1 := bFast1.AddOp(goir.OpIfaceData, mapReceiverTypeID(pkg, bw.recvTypes[0], bw.crossPkgs[0]), noMem, 0, 0, 0, ifc.ID())
+				// Fast path 1: direct OpCall sym1 (unboxing value receivers via *T + OpLoad)
+				recv1, callMem1 := emitUnboxReceiver(bFast1, ifc, curMem, bw.recvTypes[0], bw.crossPkgs[0], tIdx)
 				callArgs1 := makeSlice(noMem, 1+len(methodArgs))
 				callArgs1[0] = recv1.ID()
 				copy(callArgs1[1:], methodArgs)
-				res1, mem1 := bFast1.AddCall(curMem.ID(), pkg.InternSymbol(sym1), resTypes, callArgs1...)
+				res1, mem1 := bFast1.AddCall(callMem1.ID(), pkg.InternSymbol(sym1), resTypes, callArgs1...)
 				bFast1.Set(goir.Plain(bMerge.BlockID()))
 
 				// Guard 2: compare dynamic type against sym2
@@ -242,12 +277,12 @@ func rebuildWithBimorphicDiamonds(
 				cmp2 := bCheck2.AddOp(goir.OpCmpEQ, boolT, noMem, 0, 0, 0, dynType.ID(), want2.ID())
 				bCheck2.Set(goir.If(cmp2.ID(), bFast2.BlockID(), bFallback.BlockID()))
 
-				// Fast path 2: direct OpCall sym2
-				recv2 := bFast2.AddOp(goir.OpIfaceData, mapReceiverTypeID(pkg, bw.recvTypes[1], bw.crossPkgs[1]), noMem, 0, 0, 0, ifc.ID())
+				// Fast path 2: direct OpCall sym2 (unboxing value receivers via *T + OpLoad)
+				recv2, callMem2 := emitUnboxReceiver(bFast2, ifc, curMem, bw.recvTypes[1], bw.crossPkgs[1], tIdx)
 				callArgs2 := makeSlice(noMem, 1+len(methodArgs))
 				callArgs2[0] = recv2.ID()
 				copy(callArgs2[1:], methodArgs)
-				res2, mem2 := bFast2.AddCall(curMem.ID(), pkg.InternSymbol(sym2), resTypes, callArgs2...)
+				res2, mem2 := bFast2.AddCall(callMem2.ID(), pkg.InternSymbol(sym2), resTypes, callArgs2...)
 				bFast2.Set(goir.Plain(bMerge.BlockID()))
 
 				// Fallback path: original OpIfaceCall (tagged FlagGuardedWPD when enabled)
@@ -284,11 +319,15 @@ func rebuildWithBimorphicDiamonds(
 				continue
 			}
 
-			// Handle monomorphic OpIfaceCall -> direct OpCall.
+			// Handle monomorphic / factory OpIfaceCall -> nil-interface guard + unbox + direct OpCall.
 			if mw, ok := monoSites[key]; ok {
 				ifc := valMap[uint32(v.ArgID(0))]
 				curMem := valMap[uint32(v.MemoryArg())]
-				recv := curBlk.AddOp(goir.OpIfaceData, mapReceiverTypeID(pkg, mw.recvType, mw.crossPkg), noMem, 0, 0, 0, ifc.ID())
+				if !isProvenNonNilIface(v.Arg(0)) {
+					itype := curBlk.AddOp(goir.OpIfaceType, uptrT, noMem, 0, 0, 0, ifc.ID())
+					_, curMem = curBlk.AddMemOp(goir.OpNilCheck, curMem.ID(), 0, 0, 0, nil, itype.ID())
+				}
+				recv, callMem := emitUnboxReceiver(curBlk, ifc, curMem, mw.recvType, mw.crossPkg, tIdx)
 				callArgs := makeSlice(noMem, v.NumArgs())
 				callArgs[0] = recv.ID()
 				for ai := 1; ai < v.NumArgs(); ai++ {
@@ -302,11 +341,18 @@ func rebuildWithBimorphicDiamonds(
 						resTypes[ri] = v.Type().TupleElemID(ri)
 					}
 				}
-				res, nextMem := curBlk.AddCall(curMem.ID(), pkg.InternSymbol(mw.targetSym), resTypes, callArgs...)
+				res, nextMem := curBlk.AddCall(callMem.ID(), pkg.InternSymbol(mw.targetSym), resTypes, callArgs...)
 				if len(resTypes) == 0 {
 					valMap[key] = nextMem
 				} else {
 					tupleMap[key] = append(res, nextMem)
+				}
+				if opts.Debug > 0 && opts.DiagWriter != nil {
+					kind := "monomorphic"
+					if mw.isFactory {
+						kind = "factory"
+					}
+					fmt.Fprintf(opts.DiagWriter, "%s: devirtualized %s call -> %s\n", fn.Sym(), kind, mw.targetSym)
 				}
 				continue
 			}
@@ -398,42 +444,6 @@ func cloneSamePkgValue(
 	nv := blk.AddOp(v.Op(), v.TypeID(), memID, v.AuxInt(), auxSym, auxType, args...)
 	nv.SetFlags(v.Flags())
 	return nv
-}
-
-func computeRPO(fn goir.Func) []int {
-	n := fn.NumBlocks()
-	if n == 0 {
-		return nil
-	}
-	type frame struct {
-		bi  int
-		idx int
-	}
-	seen := make([]bool, n)
-	postorder := make([]int, 0, n)
-	stack := []frame{{bi: 0}}
-	seen[0] = true
-	for len(stack) > 0 {
-		tos := len(stack) - 1
-		b := fn.BlockAt(stack[tos].bi)
-		if stack[tos].idx < b.NumSuccs() {
-			si := stack[tos].idx
-			stack[tos].idx++
-			succ := int(b.Succ(si))
-			if succ >= 0 && succ < n && !seen[succ] {
-				seen[succ] = true
-				stack = append(stack, frame{bi: succ})
-			}
-			continue
-		}
-		postorder = append(postorder, stack[tos].bi)
-		stack = stack[:tos]
-	}
-	rpo := make([]int, len(postorder))
-	for i, bi := range postorder {
-		rpo[len(postorder)-1-i] = bi
-	}
-	return rpo
 }
 
 func makeSlice[T any](_ T, n int) []T {
