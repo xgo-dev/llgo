@@ -81,12 +81,7 @@ func maskConst(val int64, width int64) uint64 {
 	return uint64(val) & ((uint64(1) << uint(width)) - 1)
 }
 
-func (fl *funcLowerer) emitPanicGuard(cond ssa.ValueID, sym string, pos token.Pos) {
-	bPanic := fl.lirFn.AddBlock()
-	bCont := fl.lirFn.AddBlock()
-	fl.lirFn.SetBlock(fl.curBlk, lir.BlockIf, []ssa.ValueID{cond}, []ssa.BlockID{bPanic, bCont})
-
-	pCall := fl.lirFn.AddValue(bPanic, lir.OpCall, fl.tl.voidT, 0, sym)
+func (fl *funcLowerer) finishPanicBlock(bPanic ssa.BlockID, pCall ssa.ValueID, pos token.Pos) {
 	fl.lirFn.Value(pCall).SetPos(pos)
 	fl.markSafepoint(pCall, nil)
 	if fl.hasDefer {
@@ -101,6 +96,15 @@ func (fl *funcLowerer) emitPanicGuard(cond ssa.ValueID, sym string, pos token.Po
 	} else {
 		fl.lirFn.SetBlock(bPanic, lir.BlockUnreachable, nil, nil)
 	}
+}
+
+func (fl *funcLowerer) emitPanicGuard(cond ssa.ValueID, sym string, pos token.Pos) {
+	bPanic := fl.lirFn.AddBlock()
+	bCont := fl.lirFn.AddBlock()
+	fl.lirFn.SetBlock(fl.curBlk, lir.BlockIf, []ssa.ValueID{cond}, []ssa.BlockID{bPanic, bCont})
+
+	pCall := fl.lirFn.AddValue(bPanic, lir.OpCall, fl.tl.voidT, 0, sym)
+	fl.finishPanicBlock(bPanic, pCall, pos)
 	fl.curBlk = bCont
 }
 
@@ -394,8 +398,7 @@ func (fl *funcLowerer) lowerConvert(v goir.Value) error {
 			fl.lirFn.SetBlock(fl.curBlk, lir.BlockIf, []ssa.ValueID{oob}, []ssa.BlockID{bTrap, bOK})
 			zero := fl.lirFn.AddValue(bTrap, lir.OpConstInt, fl.tl.wordT, 0, "")
 			chk := fl.lirFn.AddValue(bTrap, lir.OpCall, fl.tl.voidT, 0, "runtime.checkSliceBounds", zero, need, bLen)
-			fl.markSafepoint(chk, nil)
-			fl.lirFn.SetBlock(bTrap, lir.BlockUnreachable, nil, nil)
+			fl.finishPanicBlock(bTrap, chk, v.Pos())
 			fl.curBlk = bOK
 		}
 		fl.registerBaseOf(bPtr, src)
@@ -413,8 +416,7 @@ func (fl *funcLowerer) lowerConvert(v goir.Value) error {
 			fl.lirFn.SetBlock(fl.curBlk, lir.BlockIf, []ssa.ValueID{oob}, []ssa.BlockID{bTrap, bOK})
 			zero := fl.lirFn.AddValue(bTrap, lir.OpConstInt, fl.tl.wordT, 0, "")
 			chk := fl.lirFn.AddValue(bTrap, lir.OpCall, fl.tl.voidT, 0, "runtime.checkSliceBounds", zero, need, bLen)
-			fl.markSafepoint(chk, nil)
-			fl.lirFn.SetBlock(bTrap, lir.BlockUnreachable, nil, nil)
+			fl.finishPanicBlock(bTrap, chk, v.Pos())
 			fl.curBlk = bOK
 		}
 		if dstT.Size() == 0 {

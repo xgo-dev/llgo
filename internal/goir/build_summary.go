@@ -182,8 +182,8 @@ func (b *pkgBuilder) collectBoxedImpls() []IfaceImpl {
 	if len(b.boxedTargets) == 0 {
 		return nil
 	}
-	seenConcrete := make(map[TypeID]bool, len(b.boxedTargets))
 	var out []IfaceImpl
+	seenConcrete := make(map[TypeID]bool, len(b.boxedTargets))
 	for pair := range b.boxedTargets {
 		if seenConcrete[pair.concrete] {
 			continue
@@ -198,15 +198,19 @@ func (b *pkgBuilder) collectBoxedImpls() []IfaceImpl {
 			continue
 		}
 
-		// Record the concrete type's entire method set for EVERY interface
-		// boxing site (not only empty `any`): in Go any non-empty interface
-		// value can be dynamically asserted via I2I (e.g. `r.(flate.Reader)`)
-		// or widened to `any`, so omitting methods absent from the initial
-		// interface makes closed-world monomorphic devirtualization unsound.
+		// Record the concrete type's entire method set whenever it is boxed into
+		// ANY interface (empty or non-empty) so downstream dynamic assertions such
+		// as `w.(io.StringWriter)` or `r.(flate.Reader)` never miss implementations
+		// during Stage 3 IPA RTA / devirtualization.
 		for i := range mset.Len() {
 			sel := mset.At(i)
 			fn, ok := sel.Obj().(*gotypes.Func)
 			if !ok || fn == nil {
+				continue
+			}
+			// Skip unexported promoted methods owned by a foreign package (which
+			// cannot be wrapped or satisfied outside their declaring package).
+			if len(sel.Index()) > 1 && !fn.Exported() && fn.Pkg() != nil && fn.Pkg() != b.rawPkg {
 				continue
 			}
 			slotKey := canonicalIfaceSlotKey(fn, b.localNamedScope)
@@ -357,6 +361,20 @@ func summarizeFunc(p *Package, f Func, maxInlineCost int32, pkgImportsReflect bo
 				fs.RuntimeInit |= UsesAlloc
 			case OpMakeIface:
 				fs.RuntimeInit |= UsesAlloc
+				if v.NumArgs() >= 1 {
+					srcT := v.Arg(0).Type()
+					if v.AuxType() != 0 && p.validTypeID(v.AuxType()) {
+						srcT = p.Type(v.AuxType())
+					}
+					dstT := v.Type()
+					if dstT.IsTuple() && dstT.NumTupleElems() > 0 {
+						dstT = dstT.TupleElem(0)
+					}
+					if srcT.Kind() == TypeInterface && dstT.Kind() == TypeInterface &&
+						!dstT.IsEmptyInterface() && !srcT.Identical(dstT) {
+						fs.UsesDynamicIfaceAssert = true
+					}
+				}
 			case OpConvert:
 				if isTupleWithTrailingMem(v.Type()) {
 					fs.RuntimeInit |= UsesAlloc

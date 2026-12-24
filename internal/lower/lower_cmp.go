@@ -11,6 +11,27 @@ func isConstNilOrZero(v goir.Value) bool {
 	return v.Valid() && (v.Op() == goir.OpConstNil || v.Op() == goir.OpConstZero)
 }
 
+func typeEqMayPanic(t goir.Type) bool {
+	if !t.Valid() {
+		return false
+	}
+	switch t.Kind() {
+	case goir.TypeInterface:
+		return true
+	case goir.TypeArray, goir.TypeVector:
+		return t.ArrayLen() > 0 && typeEqMayPanic(t.Elem())
+	case goir.TypeStruct:
+		for i := range t.NumFields() {
+			if t.Field(i).Name != "_" && typeEqMayPanic(t.FieldType(i)) {
+				return true
+			}
+		}
+		return false
+	default:
+		return false
+	}
+}
+
 func (fl *funcLowerer) lowerCompare(v goir.Value) error {
 	x := fl.getVal(v.ArgID(0))
 	y := fl.getVal(v.ArgID(1))
@@ -38,7 +59,13 @@ func (fl *funcLowerer) lowerCompare(v goir.Value) error {
 		}
 		eqSym := reflectdata.EqSymbol(fl.pl.pkg.PkgPath(), argT)
 		eq := fl.lirFn.AddValue(fl.curBlk, lir.OpCall, fl.tl.i1T, int64(lir.CCGo), eqSym, xPtr, yPtr)
-		fl.lirFn.Value(eq).AddFlags(lir.FlagNoUnwind)
+		fl.lirFn.Value(eq).SetPos(v.Pos())
+		if typeEqMayPanic(argT) {
+			fl.markSafepoint(eq, nil)
+			fl.wrapDeferInvokeIfNeeded(eq)
+		} else {
+			fl.lirFn.Value(eq).AddFlags(lir.FlagNoUnwind)
+		}
 		if v.Op() == goir.OpCmpNE {
 			one := fl.lirFn.AddValue(fl.curBlk, lir.OpConstInt, fl.tl.i1T, 1, "")
 			eq = fl.lirFn.AddValue(fl.curBlk, lir.OpXor, fl.tl.i1T, 0, "", eq, one)
@@ -293,8 +320,20 @@ func (fl *funcLowerer) lowerInterfaceCompare(v goir.Value, argT goir.Type, x, y 
 	xData := fl.lirFn.AddValue(bCall, lir.OpSelectN, fl.tl.ptrT, int64(fl.tl.ifaceDataFieldIdx), "", x)
 	yData := fl.lirFn.AddValue(bCall, lir.OpSelectN, fl.tl.ptrT, int64(fl.tl.ifaceDataFieldIdx), "", y)
 	slowEq := fl.lirFn.AddValue(bCall, lir.OpCall, fl.tl.i1T, 0, sym, xTab, xData, yTab, yData)
-	fl.lirFn.Value(slowEq).AddFlags(lir.FlagNoUnwind)
-	fl.lirFn.SetBlock(bCall, lir.BlockPlain, nil, []ssa.BlockID{bMerge})
+	fl.lirFn.Value(slowEq).SetPos(v.Pos())
+	if fl.hasDefer {
+		fl.markSafepoint(slowEq, nil)
+		bNorm := fl.lirFn.AddBlock()
+		bLPad := fl.lirFn.AddBlock()
+		fl.lirFn.SetBlock(bCall, lir.BlockInvoke, []ssa.ValueID{slowEq}, []ssa.BlockID{bNorm, bLPad})
+		ex := fl.lirFn.AddValue(bLPad, lir.OpLandingPad, fl.tl.ptrT, 0, "__llgo_eh_personality")
+		ent := fl.lirFn.AddValue(bLPad, lir.OpCall, fl.tl.voidT, 0, "__llgo_eh_enter_lpad", fl.ehSlot, ex)
+		fl.lirFn.Value(ent).AddFlags(lir.FlagNoUnwind)
+		fl.routeUnwindToDeferDrain(bLPad, ex)
+		fl.lirFn.SetBlock(bNorm, lir.BlockPlain, nil, []ssa.BlockID{bMerge})
+	} else {
+		fl.lirFn.SetBlock(bCall, lir.BlockPlain, nil, []ssa.BlockID{bMerge})
+	}
 
 	eq := fl.lirFn.AddValue(bMerge, lir.OpPhi, fl.tl.i1T, 0, "", fastEq, slowEq)
 	fl.curBlk = bMerge

@@ -40,7 +40,9 @@ func (fl *funcLowerer) lowerSliceMake(v goir.Value) error {
 		} else {
 			rttiPtr := fl.lirFn.AddValue(fl.curBlk, lir.OpSymAddr, fl.tl.ptrT, 0, reflectdata.TypeSymbol(fl.pl.pkg.PkgPath(), elemT))
 			ptrVal = fl.lirFn.AddValue(fl.curBlk, lir.OpCall, fl.tl.ptrT, 0, "runtime.makeslice", rttiPtr, lenVal, capVal)
+			fl.lirFn.Value(ptrVal).SetPos(v.Pos())
 			fl.markSafepoint(ptrVal, nil)
+			fl.wrapDeferInvokeIfNeeded(ptrVal)
 		}
 	}
 	z := fl.lirFn.AddValue(fl.curBlk, lir.OpConstZero, fl.tl.sliceHdrT, 0, "")
@@ -140,10 +142,7 @@ func (fl *funcLowerer) lowerSliceAppend(v goir.Value) error {
 		bMerge := fl.lirFn.AddBlock()
 		fl.lirFn.SetBlock(fl.curBlk, lir.BlockIf, []ssa.ValueID{needGrow}, []ssa.BlockID{bGrow, bMerge})
 
-		grownPtr := fl.lirFn.AddValue(bGrow, lir.OpCall, fl.tl.ptrT, 0, growSym, oldPtr, oldLen, oldCap, otherLen, elemSzVal, outCapPtr)
-		fl.markSafepoint(grownPtr, nil)
-		grownCap := fl.lirFn.AddValue(bGrow, lir.OpLoad, fl.tl.wordT, fl.tl.wordSize, "", outCapPtr)
-		fl.lirFn.SetBlock(bGrow, lir.BlockPlain, nil, []ssa.BlockID{bMerge})
+		grownPtr, grownCap := fl.emitGrowSliceCall(bGrow, bMerge, v, growSym, oldPtr, oldLen, oldCap, otherLen, elemSzVal, outCapPtr)
 
 		fl.curBlk = bMerge
 		newPtr := fl.lirFn.AddValue(bMerge, lir.OpPhi, fl.tl.ptrT, 0, "", oldPtr, grownPtr)
@@ -206,10 +205,7 @@ func (fl *funcLowerer) lowerSliceAppend(v goir.Value) error {
 		bMerge := fl.lirFn.AddBlock()
 		fl.lirFn.SetBlock(fl.curBlk, lir.BlockIf, []ssa.ValueID{needGrow}, []ssa.BlockID{bGrow, bMerge})
 
-		grownPtr := fl.lirFn.AddValue(bGrow, lir.OpCall, fl.tl.ptrT, 0, growSym, oldPtr, oldLen, oldCap, addLenVal, elemSzVal, outCapPtr)
-		fl.markSafepoint(grownPtr, nil)
-		grownCap := fl.lirFn.AddValue(bGrow, lir.OpLoad, fl.tl.wordT, fl.tl.wordSize, "", outCapPtr)
-		fl.lirFn.SetBlock(bGrow, lir.BlockPlain, nil, []ssa.BlockID{bMerge})
+		grownPtr, grownCap := fl.emitGrowSliceCall(bGrow, bMerge, v, growSym, oldPtr, oldLen, oldCap, addLenVal, elemSzVal, outCapPtr)
 
 		fl.curBlk = bMerge
 		newPtr = fl.lirFn.AddValue(bMerge, lir.OpPhi, fl.tl.ptrT, 0, "", oldPtr, grownPtr)
@@ -291,6 +287,71 @@ func (fl *funcLowerer) lowerSliceCopy(v goir.Value) error {
 	fl.lirFn.SetBlock(bCopy, lir.BlockPlain, nil, []ssa.BlockID{bDone})
 	fl.curBlk = bDone
 	fl.bindSingleOrTuple(v, minLen)
+	return nil
+}
+
+func (fl *funcLowerer) emitGrowSliceCall(
+	bGrow, bMerge ssa.BlockID,
+	v goir.Value,
+	growSym string,
+	oldPtr, oldLen, oldCap, addLen, elemSzVal, outCapPtr ssa.ValueID,
+) (grownPtr, grownCap ssa.ValueID) {
+	grownPtr = fl.lirFn.AddValue(bGrow, lir.OpCall, fl.tl.ptrT, 0, growSym, oldPtr, oldLen, oldCap, addLen, elemSzVal, outCapPtr)
+	fl.lirFn.Value(grownPtr).SetPos(v.Pos())
+	fl.markSafepoint(grownPtr, nil)
+	loadBlk := bGrow
+	if fl.hasDefer {
+		bNorm := fl.lirFn.AddBlock()
+		bLPad := fl.lirFn.AddBlock()
+		fl.lirFn.SetBlock(bGrow, lir.BlockInvoke, []ssa.ValueID{grownPtr}, []ssa.BlockID{bNorm, bLPad})
+		ex := fl.lirFn.AddValue(bLPad, lir.OpLandingPad, fl.tl.ptrT, 0, "__llgo_eh_personality")
+		ent := fl.lirFn.AddValue(bLPad, lir.OpCall, fl.tl.voidT, 0, "__llgo_eh_enter_lpad", fl.ehSlot, ex)
+		fl.lirFn.Value(ent).AddFlags(lir.FlagNoUnwind)
+		fl.routeUnwindToDeferDrain(bLPad, ex)
+		loadBlk = bNorm
+	}
+	grownCap = fl.lirFn.AddValue(loadBlk, lir.OpLoad, fl.tl.wordT, fl.tl.wordSize, "", outCapPtr)
+	fl.lirFn.SetBlock(loadBlk, lir.BlockPlain, nil, []ssa.BlockID{bMerge})
+	return grownPtr, grownCap
+}
+
+// lowerSliceClear lowers `clear(slice)` (GoIR OpMemZero on a TypeSlice value)
+// by zeroing len(s)*sizeof(elem) bytes when len(s) > 0 && sizeof(elem) > 0,
+// emitting a Yuasa write barrier before memset when elements contain pointers.
+func (fl *funcLowerer) lowerSliceClear(v goir.Value) error {
+	slVal := fl.getVal(v.ArgID(0))
+	elemT := v.Arg(0).Type().Elem()
+	elemSz := elemT.Size()
+	if elemSz <= 0 {
+		return nil
+	}
+	elemAlign := max(elemT.Align(), 1)
+	slPtr := fl.lirFn.AddValue(fl.curBlk, lir.OpSelectN, fl.tl.ptrT, 0, "", slVal)
+	fl.registerBaseOf(slPtr, slVal)
+	slLen := fl.lirFn.AddValue(fl.curBlk, lir.OpSelectN, fl.tl.wordT, 1, "", slVal)
+
+	zeroW := fl.lirFn.AddValue(fl.curBlk, lir.OpConstInt, fl.tl.wordT, 0, "")
+	hasData := fl.lirFn.AddValue(fl.curBlk, lir.OpICmp, fl.tl.i1T, lir.ICmpSGT, "", slLen, zeroW)
+	bClear := fl.lirFn.AddBlock()
+	bDone := fl.lirFn.AddBlock()
+	fl.lirFn.SetBlock(fl.curBlk, lir.BlockIf, []ssa.ValueID{hasData}, []ssa.BlockID{bClear, bDone})
+
+	byteLen := slLen
+	if elemSz != 1 {
+		elemSzVal := fl.lirFn.AddValue(bClear, lir.OpConstInt, fl.tl.wordT, elemSz, "")
+		byteLen = fl.lirFn.AddValue(bClear, lir.OpIMul, fl.tl.wordT, 0, "", slLen, elemSzVal)
+	}
+	needWB := elemT.HasPointers() && fl.pl.opts.GCCaps.NeedsWriteBarrier &&
+		!(fl.pl.pkg.PkgPath() == "runtime" && fl.goFn.IsNoSplit())
+	if needWB {
+		tls := fl.emitTLSLoad(bClear)
+		wbPre := fl.lirFn.AddValue(bClear, lir.OpCall, fl.tl.voidT, 0, "runtime.gcWriteBarrierRange", tls, slPtr, byteLen)
+		fl.lirFn.Value(wbPre).AddFlags(lir.FlagNoUnwind)
+	}
+	zeroB := fl.lirFn.AddValue(bClear, lir.OpConstInt, fl.tl.i8T, 0, "")
+	_ = fl.lirFn.AddValue(bClear, lir.OpMemset, fl.tl.voidT, elemAlign, "", slPtr, zeroB, byteLen)
+	fl.lirFn.SetBlock(bClear, lir.BlockPlain, nil, []ssa.BlockID{bDone})
+	fl.curBlk = bDone
 	return nil
 }
 

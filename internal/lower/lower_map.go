@@ -9,10 +9,10 @@ import (
 	"github.com/xgo-dev/llgo/internal/ssa"
 )
 
-// mapIterStructSize returns a conservative byte size covering Go 1.24+
-// internal/runtime/maps.Iter across LP64 (96B), Wasm32 (96B), and ILP32 (64B).
+// mapIterStructSize returns the exact byte size of Go 1.24+ internal/runtime/maps.Iter
+// across LP64/Wasm32 (96B, wordSize=8) and ILP32 (64B, wordSize=4).
 func (fl *funcLowerer) mapIterStructSize() int64 {
-	return max(12*fl.tl.wordSize, 96)
+	return 8*fl.tl.wordSize + 32
 }
 
 // mapIterBufSize adds an 8-byte tail after maps.Iter holding a 1-byte started
@@ -415,8 +415,12 @@ func (fl *funcLowerer) lowerMapIterInit(v goir.Value) error {
 	rttiPtr := fl.mapTypeDescPtr(fl.mapTypeOf(v))
 	mVal := fl.getVal(v.ArgID(0))
 	var iterPtr ssa.ValueID
+	var ka []ssa.ValueID
 	if v.NumArgs() >= 2 {
 		iterPtr = fl.getVal(v.ArgID(1))
+		if fl.meta.rootInput.GCRoots[mVal] {
+			ka = append(ka, mVal)
+		}
 	} else {
 		iterPtr = fl.preMapSlots[v.ID()].iter
 		zeroB := fl.lirFn.AddValue(fl.curBlk, lir.OpConstInt, fl.tl.i8T, 0, "")
@@ -424,7 +428,7 @@ func (fl *funcLowerer) lowerMapIterInit(v goir.Value) error {
 		_ = fl.lirFn.AddValue(fl.curBlk, lir.OpMemset, fl.tl.voidT, fl.tl.wordSize, "", iterPtr, zeroB, sz)
 		fl.registerBaseOf(iterPtr, mVal)
 	}
-	_ = fl.emitMapCall(v, "runtime.mapiterinit", fl.tl.voidT, true, true, nil, rttiPtr, mVal, iterPtr)
+	_ = fl.emitMapCall(v, "runtime.mapiterinit", fl.tl.voidT, true, true, ka, rttiPtr, mVal, iterPtr)
 	if len(fl.dataResultTypes(v)) > 0 {
 		fl.bindSingleOrTuple(v, iterPtr)
 	}

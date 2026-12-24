@@ -349,8 +349,16 @@ func TestDriverTestRealGOROOTTestingBoundary(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ResolveGo: %v", err)
 	}
+	be, err := llvm.New(llvm.Config{})
+	if err != nil {
+		t.Fatalf("llvm.New: %v", err)
+	}
+	defer be.Close()
+	if be.ClangPath() == "" {
+		t.Skip("host clang not available")
+	}
 	drv, err := NewDriver(DriverConfig{
-		Backend:     &stubUnitBackend{},
+		Backend:     be,
 		CacheDir:    filepath.Join(t.TempDir(), "cache"),
 		GoToolchain: goTC,
 	})
@@ -364,24 +372,17 @@ func TestDriverTestRealGOROOTTestingBoundary(t *testing.T) {
 	writeUnitFile(t, modDir, "add.go", "package realtest\nfunc Add(a, b int) int { return a + b }\n")
 	writeUnitFile(t, modDir, "add_test.go", "package realtest\nimport \"testing\"\nfunc TestAdd(t *testing.T) { if Add(1, 2) != 3 { t.Fatal(\"bad\") } }\n")
 
-	_, err = drv.Test(context.Background(), build.Config{
+	var stdout, stderr bytes.Buffer
+	res, err := drv.Test(context.Background(), build.Config{
 		Dir:       modDir,
 		Target:    spec,
 		Toolchain: &toolchain.Set{Go: goTC},
-		Test:      build.TestOptions{CompileOnly: true},
+		Test:      build.TestOptions{Verbose: true, Stdout: &stdout, Stderr: &stderr},
 	}, ".")
 	if err != nil {
-		// On upstream/dev before runtime/trace overlay lands, compilation must progress
-		// past testmain synthesis, packages.Load, and internal/ visibility checks and
-		// fail strictly inside GOROOT stdlib (e.g. runtime/trace).
-		msg := err.Error()
-		if strings.Contains(msg, "load test") || strings.Contains(msg, "inspect tests") ||
-			strings.Contains(msg, "generate testmain") || strings.Contains(msg, "assemble test graph") ||
-			strings.Contains(msg, "internal package") {
-			t.Fatalf("unexpected test runner failure before stdlib typecheck: %v", err)
-		}
-		if !strings.Contains(msg, "runtime/trace") {
-			t.Fatalf("expected either success or GOROOT runtime/trace error on upstream/dev, got: %v", err)
-		}
+		t.Fatalf("real GOROOT testing run failed: %v\nstdout:\n%s\nstderr:\n%s", err, stdout.String(), stderr.String())
+	}
+	if len(res) != 1 || !res[0].Passed || !strings.Contains(stdout.String(), "--- PASS: TestAdd") {
+		t.Fatalf("unexpected real GOROOT testing result: %+v\nstdout:\n%s\nstderr:\n%s", res, stdout.String(), stderr.String())
 	}
 }

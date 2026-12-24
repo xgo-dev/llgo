@@ -424,6 +424,7 @@ func (e *emitter) emitItables() {
 	var ifaces []goir.Type
 	var concretes []*indexedConcrete
 	concreteByRecv := make(map[string]*indexedConcrete)
+	concreteByTypeKey := make(map[string]*indexedConcrete)
 	ifacesBySlot := make(map[string][]goir.Type)
 
 	addSlotIface := func(slot string, iface goir.Type) {
@@ -456,10 +457,7 @@ func (e *emitter) emitItables() {
 			continue
 		}
 		recvKey := typeMethodSetKey(t)
-		if recvKey == "" {
-			continue
-		}
-		cMethods := e.methodsByTy[recvKey]
+		cMethods := e.concreteMethodsFor(t)
 		if len(cMethods) == 0 {
 			continue
 		}
@@ -475,7 +473,10 @@ func (e *emitter) emitItables() {
 			methods: byKey,
 		}
 		concretes = append(concretes, ic)
-		concreteByRecv[recvKey] = ic
+		if recvKey != "" {
+			concreteByRecv[recvKey] = ic
+		}
+		concreteByTypeKey[ic.key] = ic
 	}
 
 	// 1. Boxed implementations recorded by Stage 2 in pkg.Summary().BoxedImpls.
@@ -558,7 +559,11 @@ func (e *emitter) emitItables() {
 				}
 				recvKey := typeMethodSetKey(srcT)
 				var matched []string
-				if ic, ok := concreteByRecv[recvKey]; ok {
+				if recvKey != "" {
+					if ic, ok := concreteByRecv[recvKey]; ok {
+						matched, _ = e.matchInterfaceMethods(dstT, ic)
+					}
+				} else if ic, ok := concreteByTypeKey[e.typeKey(srcT)]; ok {
 					matched, _ = e.matchInterfaceMethods(dstT, ic)
 				}
 				if matched == nil && recvKey != "" {

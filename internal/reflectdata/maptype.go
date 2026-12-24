@@ -172,7 +172,7 @@ func (e *emitter) emitMapGroupType(
 	b.writeABITypeHeader(
 		groupSize, groupPtrBytes, typeHash32(groupName),
 		0, align, align, goirToABIKind[goir.TypeStruct],
-		"", gcDataSym, groupName, "",
+		"", gcDataSym, groupName,
 	)
 	b.finish(groupSym, lir.VisHidden)
 	return groupSym
@@ -194,7 +194,7 @@ func (e *emitter) emitSyntheticSliceType(elem goir.Type) string {
 	b.writeABITypeHeader(
 		3*ws, ws, typeHash32(desc),
 		0, uint8(ws), uint8(ws), goirToABIKind[goir.TypeSlice],
-		"", gcSym, desc, "",
+		"", gcSym, desc,
 	)
 	b.putPtr(cs, e.typeSym(elem))
 	b.finish(sym, e.symVis())
@@ -266,7 +266,7 @@ func (e *emitter) ensureMethodMtypDescriptor(sigID goir.TypeID) string {
 	b.writeABITypeHeader(
 		size, ptrData, typeHash32(desc),
 		tflag, uint8(size), uint8(size), kind,
-		"", gcSym, desc, "",
+		"", gcSym, desc,
 	)
 	inCount := uint16(len(params))
 	outCount := uint16(len(results))

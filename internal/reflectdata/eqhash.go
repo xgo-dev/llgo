@@ -218,8 +218,7 @@ func (e *emitter) synthesizeHash(t goir.Type) string {
 		return sym
 	}
 	if isRegularMemory(t) {
-		sz := b0.AddValue(lir.OpConstInt, e.wordT, t.Size(), "").ID
-		b0.Set(lir.BlockRet, []lir.ValueID{addCall(b0, e.wordT, "runtime.memhash", true, p, seed, sz)}, nil)
+		b0.Set(lir.BlockRet, []lir.ValueID{e.emitMemHash(b0, t.Size(), p, seed)}, nil)
 		return sym
 	}
 
@@ -286,8 +285,22 @@ func (e *emitter) emitValueHash(blk *lir.Block, t goir.Type, p, h lir.ValueID) l
 	if (t.Kind() == goir.TypeStruct || t.Kind() == goir.TypeArray || t.Kind() == goir.TypeVector) && !isRegularMemory(t) {
 		return addCall(blk, e.wordT, e.hashSym(t), !algMayPanic(t), p, h)
 	}
-	sz := blk.AddValue(lir.OpConstInt, e.wordT, t.Size(), "").ID
-	return addCall(blk, e.wordT, "runtime.memhash", true, p, h, sz)
+	return e.emitMemHash(blk, t.Size(), p, h)
+}
+
+// emitMemHash dispatches 4-byte and 8-byte regular-memory hashing to
+// runtime.memhash32 / runtime.memhash64 (matching Go's ALG_MEM32/ALG_MEM64
+// and SwissMap fast32/fast64 lookup hashing on AES-enabled targets).
+func (e *emitter) emitMemHash(blk *lir.Block, size int64, p, seed lir.ValueID) lir.ValueID {
+	switch size {
+	case 4:
+		return addCall(blk, e.wordT, "runtime.memhash32", true, p, seed)
+	case 8:
+		return addCall(blk, e.wordT, "runtime.memhash64", true, p, seed)
+	default:
+		sz := blk.AddValue(lir.OpConstInt, e.wordT, size, "").ID
+		return addCall(blk, e.wordT, "runtime.memhash", true, p, seed, sz)
+	}
 }
 
 func (e *emitter) scalarPhysType(t goir.Type) lir.TypeID {
