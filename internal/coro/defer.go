@@ -281,12 +281,13 @@ func desugarCoroDefers(work *goir.Package, fn goir.Func, h *coroHelpers) (goir.F
 					valMap[vid] = fb.Param(int(v.AuxInt()))
 				}
 			}
-			stRes, mAlloc := fb.Block(curBlk).AddMemOp(goir.OpHeapAlloc, curMem, 0, 0, dl.stateTID, []goir.TypeID{dl.statePtrTID})
-			if dl.stateNoScan {
-				stRes[0].Arg(0).AddFlags(goir.FlagNoScan)
-			}
+			// Allocate $deferState on the native stack on the non-suspending fast path;
+			// emitInitialColdSuspend lazily promotes a heap copy only if fn actually suspends.
+			stRes, mAlloc := fb.Block(curBlk).AddMemOp(goir.OpAlloc, curMem, 0, 0, dl.stateTID, []goir.TypeID{dl.statePtrTID})
+			stRes[0].Arg(0).AddFlags(goir.FlagDStack)
 			stVal = stRes[0].ID()
-			_, mPush := fb.Block(curBlk).AddMemOp(goir.OpDeferPush, mAlloc.ID(), 0, symUnwind, 0, nil, stVal)
+			_, mZero := fb.Block(curBlk).AddMemOp(goir.OpMemZero, mAlloc.ID(), 0, 0, 0, nil, stVal)
+			_, mPush := fb.Block(curBlk).AddMemOp(goir.OpDeferPush, mZero.ID(), 0, symUnwind, 0, nil, stVal)
 			curMem = mPush.ID()
 		} else if len(reachPreds[origB]) == 1 {
 			p := reachPreds[origB][0]

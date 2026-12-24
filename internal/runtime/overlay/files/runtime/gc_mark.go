@@ -599,7 +599,7 @@ func gcScanAllRoots() {
 
 	// 6. Built-in runtime global pointer tables (iface.go, timers, netpoll, sudog).
 	for i := 0; i < itabCacheSize; i++ {
-		if p := itabCache[i]; p != nil {
+		if p := itabCache[i].tab; p != nil {
 			gcShade(p)
 		}
 	}

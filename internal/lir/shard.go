@@ -12,10 +12,10 @@ import (
 
 // Default thresholds for deterministic hybrid CGU sharding (Proposal 07 section 4).
 const (
-	DefaultTargetShardWeight = 8192  // Combined NumValues + NumBlocks target per shard
-	DefaultSoloFuncWeight    = 12288 // Single-unit weight threshold for dedicated solo shard
+	DefaultTargetShardWeight = 24576 // Combined NumValues + NumBlocks target per shard
+	DefaultSoloFuncWeight    = 24576 // Single-unit weight threshold for dedicated solo shard
 	DefaultMaxShards         = 16    // Maximum hash-bucket shards (excluding data & solo shards)
-	DefaultMinFuncsToShard   = 8     // Small-package bypass when no oversized solo unit exists
+	DefaultMinFuncsToShard   = 32    // Small-package bypass when no oversized solo unit exists
 )
 
 // ShardOptions configures deterministic hybrid Stage 7 CGU sharding.

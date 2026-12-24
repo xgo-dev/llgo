@@ -267,6 +267,8 @@ func gcSweepAll() {
 			}
 			gcFreedSpans++
 		} else if sp.nalloc < sp.nelems {
+			sp.bumpCur = nil
+			sp.bumpEnd = nil
 			if freed > 0 && firstFreed < sp.freeCur {
 				sp.freeCur = firstFreed
 			} else if sp.freeCur >= sp.nelems {
@@ -419,4 +421,47 @@ func rtReadGCExtraStats(osBytes, liveSpans, freedSpans, nextTarget *uint64) {
 	if nextTarget != nil {
 		*nextTarget = gcNextTarget
 	}
+}
+
+// --- Unmanaged gcSpan header pool ---
+
+//go:nosplit
+func gcAllocSpanHdr() *gcSpan {
+	if sp := gcFreeSpanHdrs; sp != nil {
+		gcFreeSpanHdrs = sp.poolNext
+		memclrNoHeapPointers(unsafe.Pointer(sp), unsafe.Sizeof(gcSpan{}))
+		return sp
+	}
+	if gcSpanBootUsed < uintptr(len(gcSpanBoot)) {
+		sp := &gcSpanBoot[gcSpanBootUsed]
+		gcSpanBootUsed++
+		return sp
+	}
+	stride, ok := gcAlignUp(unsafe.Sizeof(gcSpan{}), 16)
+	if !ok || stride == 0 {
+		rtOOM()
+	}
+	raw := osAllocPages(gcSmallSpan16K)
+	if raw == nil {
+		rtOOM()
+	}
+	count := gcSmallSpan16K / stride
+	if count == 0 {
+		rtOOM()
+	}
+	for i := uintptr(1); i < count; i++ {
+		hdr := (*gcSpan)(unsafe.Add(raw, i*stride))
+		hdr.poolNext = gcFreeSpanHdrs
+		gcFreeSpanHdrs = hdr
+	}
+	return (*gcSpan)(raw)
+}
+
+//go:nosplit
+func gcFreeSpanHdr(sp *gcSpan) {
+	if sp == nil {
+		return
+	}
+	sp.poolNext = gcFreeSpanHdrs
+	gcFreeSpanHdrs = sp
 }

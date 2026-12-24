@@ -119,6 +119,22 @@ func (fl *funcLowerer) bindCallResults(v goir.Value, ls loweredSig, callVal ssa.
 	return nil
 }
 
+func isNoUnwindRuntimeCall(sym string) bool {
+	switch sym {
+	case "runtime.tlsPtr", "runtime.keepAlive", "runtime.ehPayloadData",
+		"runtime.coroFreeFrame", "runtime.coroAllocFrame", "runtime.coroSuspend",
+		"runtime.strequal", "runtime.strequalVal", "runtime.memequal",
+		"runtime.strhash", "runtime.memhash", "runtime.indexByte",
+		"runtime.convT", "runtime.makeClosure",
+		"runtime.slicebytetostring", "runtime.stringtoslicebyte",
+		"runtime.stringtoslicerune", "runtime.slicerunetostring",
+		"runtime.concatstrings", "runtime.intstring",
+		"runtime.itabType", "runtime.getClosureCtx", "runtime.setClosureCtx":
+		return true
+	}
+	return false
+}
+
 func (fl *funcLowerer) emitGoCall(v goir.Value, sym string, op lir.Op, calleeVal ssa.ValueID, rawArgs []ssa.ValueID, ls loweredSig, sretSlot ssa.ValueID, keepAlives []ssa.ValueID, safepoint bool) error {
 	args := rawArgs
 	if op == lir.OpCallIndirect {
@@ -132,13 +148,18 @@ func (fl *funcLowerer) emitGoCall(v goir.Value, sym string, op lir.Op, calleeVal
 	if ls.needsCallSig() {
 		fl.lirFn.SetCallSig(callID, ls.sig)
 	}
+	if op == lir.OpCall {
+		if isNoUnwindRuntimeCall(sym) || (fl.pl.facts != nil && fl.pl.facts.Func(sym).Reachable() && fl.pl.facts.Func(sym).IsPureLeaf()) {
+			fl.lirFn.Value(callID).AddFlags(lir.FlagNoUnwind)
+		}
+	}
 	if safepoint {
 		fl.markSafepoint(callID, keepAlives)
 	}
 
 	// When the function has active defers and the call may unwind, emit BlockInvoke
 	// with a dedicated landingpad block routing to the shared defer-drain block.
-	if fl.hasDefer && safepoint {
+	if fl.hasDefer && safepoint && !fl.lirFn.Value(callID).HasFlag(lir.FlagNoUnwind) {
 		bNorm := fl.lirFn.AddBlock()
 		bLPad := fl.lirFn.AddBlock()
 		fl.lirFn.SetBlock(fl.curBlk, lir.BlockInvoke, []ssa.ValueID{callID}, []ssa.BlockID{bNorm, bLPad})
@@ -156,11 +177,77 @@ func (fl *funcLowerer) emitGoCall(v goir.Value, sym string, op lir.Op, calleeVal
 
 func (fl *funcLowerer) lowerCall(v goir.Value) error {
 	sym := v.SymName()
+	if sym == "runtime.tlsPtr" && v.NumArgs() == 0 {
+		tls := fl.emitTLSLoad(fl.curBlk)
+		fl.bindSingleOrTuple(v, tls)
+		return nil
+	}
+	if sym == "runtime.memclrNoHeapPointers" && v.NumArgs() == 2 && fl.goFn.Sym() != "runtime.memclrNoHeapPointers" {
+		ptr := fl.getVal(v.ArgID(0))
+		n := fl.getVal(v.ArgID(1))
+		zeroB := fl.lirFn.AddValue(fl.curBlk, lir.OpConstInt, fl.tl.i8T, 0, "")
+		_ = fl.lirFn.AddValue(fl.curBlk, lir.OpMemset, fl.tl.voidT, 1, "", ptr, zeroB, n)
+		return nil
+	}
+	if sym == "runtime.memmove" && v.NumArgs() == 3 && fl.goFn.Sym() != "runtime.memmove" {
+		dst := fl.getVal(v.ArgID(0))
+		src := fl.getVal(v.ArgID(1))
+		n := fl.getVal(v.ArgID(2))
+		_ = fl.lirFn.AddValue(fl.curBlk, lir.OpMemmove, fl.tl.voidT, 1, "", dst, src, n)
+		return nil
+	}
+	if (sym == "internal/bytealg.IndexByteString" || sym == "internal/bytealg.IndexByte") && v.NumArgs() == 2 {
+		seq := fl.getVal(v.ArgID(0))
+		p := fl.lirFn.AddValue(fl.curBlk, lir.OpSelectN, fl.tl.ptrT, 0, "", seq)
+		n := fl.lirFn.AddValue(fl.curBlk, lir.OpSelectN, fl.tl.wordT, 1, "", seq)
+		c := fl.getVal(v.ArgID(1))
+		res := fl.lirFn.AddValue(fl.curBlk, lir.OpCall, fl.tl.wordT, 0, "runtime.indexByte", p, n, c)
+		fl.lirFn.Value(res).AddFlags(lir.FlagNoUnwind)
+		fl.bindSingleOrTuple(v, res)
+		return nil
+	}
 	if sym == "crypto/internal/constanttime.boolToUint8" && v.NumArgs() == 1 {
 		b := fl.getVal(v.ArgID(0))
 		z := fl.lirFn.AddValue(fl.curBlk, lir.OpZExt, fl.tl.i8T, 0, "", b)
 		fl.bindSingleOrTuple(v, z)
 		return nil
+	}
+	if v.NumArgs() == 1 {
+		switch sym {
+		case "runtime.gcTrailingZeros64":
+			x := fl.getVal(v.ArgID(0))
+			cFalse := fl.lirFn.AddValue(fl.curBlk, lir.OpConstInt, fl.tl.i1T, 0, "")
+			res64 := fl.lirFn.AddValue(fl.curBlk, lir.OpLLVMIntrinsic, fl.tl.i64T, 0, "llvm.cttz.i64", x, cFalse)
+			res16 := fl.lirFn.AddValue(fl.curBlk, lir.OpTrunc, fl.tl.i16T, 0, "", res64)
+			fl.bindSingleOrTuple(v, res16)
+			return nil
+		case "internal/runtime/sys.TrailingZeros64", "math/bits.TrailingZeros64":
+			x := fl.getVal(v.ArgID(0))
+			cFalse := fl.lirFn.AddValue(fl.curBlk, lir.OpConstInt, fl.tl.i1T, 0, "")
+			res := fl.lirFn.AddValue(fl.curBlk, lir.OpLLVMIntrinsic, fl.tl.i64T, 0, "llvm.cttz.i64", x, cFalse)
+			if fl.tl.wordSize == 4 {
+				res = fl.lirFn.AddValue(fl.curBlk, lir.OpTrunc, fl.tl.wordT, 0, "", res)
+			}
+			fl.bindSingleOrTuple(v, res)
+			return nil
+		case "internal/runtime/sys.LeadingZeros64", "math/bits.LeadingZeros64":
+			x := fl.getVal(v.ArgID(0))
+			cFalse := fl.lirFn.AddValue(fl.curBlk, lir.OpConstInt, fl.tl.i1T, 0, "")
+			res := fl.lirFn.AddValue(fl.curBlk, lir.OpLLVMIntrinsic, fl.tl.i64T, 0, "llvm.ctlz.i64", x, cFalse)
+			if fl.tl.wordSize == 4 {
+				res = fl.lirFn.AddValue(fl.curBlk, lir.OpTrunc, fl.tl.wordT, 0, "", res)
+			}
+			fl.bindSingleOrTuple(v, res)
+			return nil
+		case "internal/runtime/sys.OnesCount64", "math/bits.OnesCount64":
+			x := fl.getVal(v.ArgID(0))
+			res := fl.lirFn.AddValue(fl.curBlk, lir.OpLLVMIntrinsic, fl.tl.i64T, 0, "llvm.ctpop.i64", x)
+			if fl.tl.wordSize == 4 {
+				res = fl.lirFn.AddValue(fl.curBlk, lir.OpTrunc, fl.tl.wordT, 0, "", res)
+			}
+			fl.bindSingleOrTuple(v, res)
+			return nil
+		}
 	}
 	if callee := fl.pl.pkg.Func(sym); callee.Valid() && callee.Sig().IsNativeFunc() {
 		return fl.lowerCCall(v, sym, callee.Sig().CallConv())
@@ -232,9 +319,17 @@ func (fl *funcLowerer) lowerMakeClosure(v goir.Value) error {
 		off += ft.Size()
 	}
 	totalSz := alignUp(off, fl.tl.wordSize)
-	szVal := fl.lirFn.AddValue(fl.curBlk, lir.OpConstInt, fl.tl.wordT, totalSz, "")
-	clo := fl.lirFn.AddValue(fl.curBlk, lir.OpCall, fl.tl.ptrT, 0, "runtime.makeClosure", fnAddr, szVal)
-	fl.markSafepoint(clo, nil)
+	var clo ssa.ValueID
+	if slot, ok := fl.preAllocSlot[v.ID()]; ok {
+		// Non-escaping closure: allocate funcval directly on the stack.
+		_ = fl.lirFn.AddValue(fl.curBlk, lir.OpStore, fl.tl.voidT, fl.tl.addrSize, "", slot, fnAddr)
+		clo = slot
+	} else {
+		szVal := fl.lirFn.AddValue(fl.curBlk, lir.OpConstInt, fl.tl.wordT, totalSz, "")
+		clo = fl.lirFn.AddValue(fl.curBlk, lir.OpCall, fl.tl.ptrT, 0, "runtime.makeClosure", fnAddr, szVal)
+		fl.lirFn.Value(clo).AddFlags(lir.FlagNoUnwind)
+		fl.markSafepoint(clo, nil)
+	}
 	for i := range v.NumArgs() {
 		argGo := v.Arg(i)
 		argVal := fl.getVal(v.ArgID(i))
@@ -244,6 +339,9 @@ func (fl *funcLowerer) lowerMakeClosure(v goir.Value) error {
 		}
 		fp := fl.lirFn.AddValue(fl.curBlk, lir.OpFieldPtr, fl.tl.ptrT, fieldOffs[i], "", clo)
 		fl.registerBaseOf(fp, clo)
+		if fl.stackAllocSet[clo] {
+			fl.stackAllocSet[fp] = true
+		}
 		fl.emitHeapStoreWithBarrier(fp, argVal, ft, max(ft.Align(), 1))
 	}
 	resTypes := fl.dataResultTypes(v)

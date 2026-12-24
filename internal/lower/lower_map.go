@@ -28,8 +28,10 @@ func (fl *funcLowerer) allocMapEntrySlots(v goir.Value, allocSlot func(size int6
 	case goir.OpMapLookup:
 		if v.NumArgs() >= 2 {
 			kt := v.Arg(1).Type()
-			slots.key = allocSlot(max(kt.Size(), 1), fmt.Sprintf("mapkey_%d", v.ID()))
-			fl.registerStackRange(slots.key, 0, kt)
+			if kt.Kind() != goir.TypeString {
+				slots.key = allocSlot(max(kt.Size(), 1), fmt.Sprintf("mapkey_%d", v.ID()))
+				fl.registerStackRange(slots.key, 0, kt)
+			}
 		}
 		if resTypes := fl.dataResultTypes(v); len(resTypes) >= 1 && isLargeAggregate(resTypes[0]) {
 			slots.agg = allocSlot(resTypes[0].Size(), fmt.Sprintf("mapelem_%d", v.ID()))
@@ -38,8 +40,10 @@ func (fl *funcLowerer) allocMapEntrySlots(v goir.Value, allocSlot func(size int6
 	case goir.OpMapAssign, goir.OpMapDelete:
 		if v.NumArgs() >= 2 {
 			kt := v.Arg(1).Type()
-			slots.key = allocSlot(max(kt.Size(), 1), fmt.Sprintf("mapkey_%d", v.ID()))
-			fl.registerStackRange(slots.key, 0, kt)
+			if kt.Kind() != goir.TypeString {
+				slots.key = allocSlot(max(kt.Size(), 1), fmt.Sprintf("mapkey_%d", v.ID()))
+				fl.registerStackRange(slots.key, 0, kt)
+			}
 		}
 	case goir.OpMapIterInit:
 		if v.NumArgs() < 2 {
@@ -215,7 +219,14 @@ func (fl *funcLowerer) lowerMapLookup(v goir.Value) error {
 	}
 	rttiPtr := fl.mapTypeDescPtr(fl.mapTypeOf(v))
 	mVal := fl.getVal(v.ArgID(0))
-	keyPtr := fl.spillMapKey(v.ID(), v.Arg(1))
+	keyGo := v.Arg(1)
+	isFastStr := keyGo.Type().Kind() == goir.TypeString
+	var keyArg ssa.ValueID
+	if isFastStr {
+		keyArg = fl.getVal(keyGo.ID())
+	} else {
+		keyArg = fl.spillMapKey(v.ID(), keyGo)
+	}
 	resTypes := fl.dataResultTypes(v)
 	if len(resTypes) == 0 {
 		return nil
@@ -224,7 +235,11 @@ func (fl *funcLowerer) lowerMapLookup(v goir.Value) error {
 	aggSlot := fl.preMapSlots[v.ID()].agg
 
 	if len(resTypes) >= 2 {
-		callID := fl.emitMapCall(v, "runtime.mapaccess2", fl.tl.mapAccess2RetT, true, false, nil, rttiPtr, mVal, keyPtr)
+		sym := "runtime.mapaccess2"
+		if isFastStr {
+			sym = "runtime.mapaccess2_faststr"
+		}
+		callID := fl.emitMapCall(v, sym, fl.tl.mapAccess2RetT, true, false, nil, rttiPtr, mVal, keyArg)
 		elemPtr := fl.lirFn.AddValue(fl.curBlk, lir.OpSelectN, fl.tl.ptrT, 0, "", callID)
 		okVal := fl.lirFn.AddValue(fl.curBlk, lir.OpSelectN, fl.tl.i1T, 1, "", callID)
 		elemVal, err := fl.loadMapSlotValue(fl.curBlk, elemPtr, elemT, aggSlot)
@@ -238,7 +253,11 @@ func (fl *funcLowerer) lowerMapLookup(v goir.Value) error {
 		return nil
 	}
 
-	elemPtr := fl.emitMapCall(v, "runtime.mapaccess1", fl.tl.ptrT, true, false, nil, rttiPtr, mVal, keyPtr)
+	sym := "runtime.mapaccess1"
+	if isFastStr {
+		sym = "runtime.mapaccess1_faststr"
+	}
+	elemPtr := fl.emitMapCall(v, sym, fl.tl.ptrT, true, false, nil, rttiPtr, mVal, keyArg)
 	elemVal, err := fl.loadMapSlotValue(fl.curBlk, elemPtr, elemT, aggSlot)
 	if err != nil {
 		return err
@@ -258,14 +277,22 @@ func (fl *funcLowerer) lowerMapAssign(v goir.Value) error {
 	mVal := fl.getVal(v.ArgID(0))
 	keyGo := v.Arg(1)
 	keyVal := fl.getVal(keyGo.ID())
-	keyPtr := fl.spillMapKey(v.ID(), keyGo)
+	isFastStr := keyGo.Type().Kind() == goir.TypeString
 
 	// Keep pointer-bearing keys rooted across runtime.mapassign in case map growth triggers GC.
 	var ka []ssa.ValueID
 	if fl.meta.rootInput.GCRoots[keyVal] {
 		ka = append(ka, keyVal)
 	}
-	elemPtr := fl.emitMapCall(v, "runtime.mapassign", fl.tl.ptrT, true, false, ka, rttiPtr, mVal, keyPtr)
+	sym := "runtime.mapassign"
+	var keyArg ssa.ValueID
+	if isFastStr {
+		sym = "runtime.mapassign_faststr"
+		keyArg = keyVal
+	} else {
+		keyArg = fl.spillMapKey(v.ID(), keyGo)
+	}
+	elemPtr := fl.emitMapCall(v, sym, fl.tl.ptrT, true, false, ka, rttiPtr, mVal, keyArg)
 
 	valGo := v.Arg(2)
 	valLIR := fl.getVal(valGo.ID())
@@ -282,7 +309,12 @@ func (fl *funcLowerer) lowerMapDelete(v goir.Value) error {
 	}
 	rttiPtr := fl.mapTypeDescPtr(fl.mapTypeOf(v))
 	mVal := fl.getVal(v.ArgID(0))
-	keyPtr := fl.spillMapKey(v.ID(), v.Arg(1))
+	keyGo := v.Arg(1)
+	if keyGo.Type().Kind() == goir.TypeString {
+		_ = fl.emitMapCall(v, "runtime.mapdelete_faststr", fl.tl.voidT, true, false, nil, rttiPtr, mVal, fl.getVal(keyGo.ID()))
+		return nil
+	}
+	keyPtr := fl.spillMapKey(v.ID(), keyGo)
 	_ = fl.emitMapCall(v, "runtime.mapdelete", fl.tl.voidT, true, false, nil, rttiPtr, mVal, keyPtr)
 	return nil
 }

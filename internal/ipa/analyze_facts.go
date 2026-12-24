@@ -212,6 +212,145 @@ func (a *analyzeState) propagateCallFacts() {
 			escape:            escapeSummaryFromLocal(fs.Escape),
 		}
 	}
+	a.propagateEscapeFacts(reachFuncs, funcID)
+}
+
+// propagateEscapeFacts solves cross-package parameter escape, read-only, and
+// return-slot aliasing facts to a monotone fixed point over EscapeCallEdge
+// metadata recorded in Stage 2 summaries (zero IR decoding).
+func (a *analyzeState) propagateEscapeFacts(reachFuncs []funcRecord, funcID map[string]int) {
+	numFuncs := len(reachFuncs)
+	if numFuncs == 0 {
+		return
+	}
+	var edgeFuncs []int
+	noEsc := make([]uint64, numFuncs)
+	ro := make([]uint64, numFuncs)
+	retAlias := make([]uint64, numFuncs)
+	retSlots := make([][]uint64, numFuncs)
+
+	for uid, rec := range reachFuncs {
+		le := rec.fs.Escape
+		if len(le.CallEdges) > 0 {
+			edgeFuncs = append(edgeFuncs, uid)
+			noEsc[uid] = le.BaseNoEscapeMask
+			ro[uid] = le.BaseReadOnlyMask
+			retAlias[uid] = le.BaseRetAliasMask
+			if len(le.BaseRetSlotMasks) > 0 {
+				retSlots[uid] = slices.Clone(le.BaseRetSlotMasks)
+			}
+		} else {
+			noEsc[uid] = le.NoEscapeParamMask
+			ro[uid] = le.ReadOnlyParamMask
+			retAlias[uid] = le.RetAliasParamMask
+			if len(le.RetSlotParamMasks) > 0 {
+				retSlots[uid] = slices.Clone(le.RetSlotParamMasks)
+			}
+		}
+	}
+	if len(edgeFuncs) == 0 {
+		return
+	}
+
+	// Build reverse adjacency from callee -> callers with CallEdges for O(V+E) worklist.
+	revCallers := make([][]int, numFuncs)
+	inQueue := make([]bool, numFuncs)
+	queue := make([]int, 0, len(edgeFuncs))
+	for _, uid := range edgeFuncs {
+		inQueue[uid] = true
+		queue = append(queue, uid)
+		seen := make(map[int]bool, len(reachFuncs[uid].fs.Escape.CallEdges))
+		for _, ce := range reachFuncs[uid].fs.Escape.CallEdges {
+			if cid, ok := funcID[ce.Callee]; ok && !seen[cid] {
+				seen[cid] = true
+				revCallers[cid] = append(revCallers[cid], uid)
+			}
+		}
+	}
+
+	// Monotone fixed point: noEsc and ro strictly shrink (&^=), retAlias and
+	// retSlots strictly grow (|=), guaranteeing convergence in O((V+E)*bits).
+	for head := 0; head < len(queue); head++ {
+		uid := queue[head]
+		inQueue[uid] = false
+		oldNoEsc, oldRO, oldRet := noEsc[uid], ro[uid], retAlias[uid]
+		changed := false
+
+		for _, ce := range reachFuncs[uid].fs.Escape.CallEdges {
+			cid, ok := funcID[ce.Callee]
+			if !ok {
+				for _, pm := range ce.ArgParamMasks {
+					if pm == 0 {
+						continue
+					}
+					noEsc[uid] &^= pm
+					ro[uid] &^= pm
+				}
+				continue
+			}
+			cNoEsc, cRO, cRet := noEsc[cid], ro[cid], retAlias[cid]
+			for j, pm := range ce.ArgParamMasks {
+				if pm == 0 {
+					continue
+				}
+				if j >= 64 || cNoEsc&(1<<j) == 0 {
+					noEsc[uid] &^= pm
+				}
+				if j >= 64 || cRO&(1<<j) == 0 {
+					ro[uid] &^= pm
+				}
+				if j < 64 && cRet&(1<<j) != 0 {
+					if ce.RetEscapes {
+						noEsc[uid] &^= pm
+					}
+					if ce.RetMutated {
+						ro[uid] &^= pm
+					}
+					if ce.RetSlotMask != 0 {
+						retAlias[uid] |= pm
+						m := ce.RetSlotMask
+						for r := 0; m != 0 && r < 64; r++ {
+							if m&(1<<r) != 0 {
+								m &^= 1 << r
+								if len(retSlots[uid]) <= r {
+									grown := make([]uint64, r+1)
+									copy(grown, retSlots[uid])
+									retSlots[uid] = grown
+								}
+								if retSlots[uid][r]|pm != retSlots[uid][r] {
+									retSlots[uid][r] |= pm
+									changed = true
+								}
+							}
+						}
+					}
+				}
+			}
+		}
+		if noEsc[uid] != oldNoEsc || ro[uid] != oldRO || retAlias[uid] != oldRet {
+			changed = true
+		}
+		if changed {
+			for _, caller := range revCallers[uid] {
+				if !inQueue[caller] {
+					inQueue[caller] = true
+					queue = append(queue, caller)
+				}
+			}
+		}
+	}
+
+	for _, uid := range edgeFuncs {
+		sym := reachFuncs[uid].fs.Sym
+		ff := a.pf.funcs[sym]
+		le := reachFuncs[uid].fs.Escape
+		le.NoEscapeParamMask = noEsc[uid]
+		le.ReadOnlyParamMask = ro[uid]
+		le.RetAliasParamMask = retAlias[uid]
+		le.RetSlotParamMasks = retSlots[uid]
+		ff.escape = escapeSummaryFromLocal(le)
+		a.pf.funcs[sym] = ff
+	}
 }
 
 // meetEscape computes the sound, associative, commutative, idempotent lattice
@@ -277,6 +416,10 @@ func (a *analyzeState) buildIfaceSlots() {
 	}
 	for sl, targets := range a.sortedSlotTargets {
 		if len(targets) == 0 {
+			if !a.anyMissingReach {
+				// Closed-world unimplemented slot traps on nil iface without suspending.
+				a.pf.ifaceSlots[sl] = IfaceSlotFacts{noSuspend: true}
+			}
 			continue
 		}
 		var sf IfaceSlotFacts
@@ -287,6 +430,14 @@ func (a *analyzeState) buildIfaceSlots() {
 			sf.hasBi = true
 			sf.biTargets = [2]string{targets[0], targets[1]}
 		}
+		anySusp := false
+		for _, tgt := range targets {
+			if a.pf.Func(tgt).MaySuspend() {
+				anySusp = true
+				break
+			}
+		}
+		sf.noSuspend = !anySusp
 		esc := a.pf.Func(targets[0]).Escape()
 		for i := 1; i < len(targets) && esc.Known(); i++ {
 			esc = meetEscape(esc, a.pf.Func(targets[i]).Escape())

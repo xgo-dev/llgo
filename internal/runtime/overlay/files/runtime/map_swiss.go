@@ -125,6 +125,9 @@ func mapaccess2(t *abiMapType, m *maps.Map, key unsafe.Pointer) (unsafe.Pointer,
 //go:linkname mapassign
 func mapassign(t *abiMapType, m *maps.Map, key unsafe.Pointer) unsafe.Pointer
 
+//go:linkname mapaccess1_faststr
+func mapaccess1_faststr(t *abiMapType, m *maps.Map, ky string) unsafe.Pointer
+
 //go:linkname mapaccess2_faststr
 func mapaccess2_faststr(t *abiMapType, m *maps.Map, ky string) (unsafe.Pointer, bool)
 

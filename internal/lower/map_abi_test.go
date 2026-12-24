@@ -166,10 +166,11 @@ func MapOpsAll(k string, p *Node, bv BigVal) (int, bool, *Node, BigVal) {
 				}
 			}
 
-			// 2. runtime.mapaccess1 (1-result) and runtime.mapaccess2 (2-result) spill key to OpStackAlloc.
+			// 2. runtime.mapaccess1/2 (non-string keys spill to OpStackAlloc) and *_faststr (string keys pass by value).
 			acc1 := findCallsBySym(fn, "runtime.mapaccess1")
-			if len(acc1) != 3 {
-				t.Fatalf("expected 3 runtime.mapaccess1 calls (m[k], pm[k], km[bv]), got %d", len(acc1))
+			acc1Str := findCallsBySym(fn, "runtime.mapaccess1_faststr")
+			if len(acc1) != 1 || len(acc1Str) != 2 {
+				t.Fatalf("expected 1 generic mapaccess1 (km[bv]) + 2 mapaccess1_faststr (m[k], pm[k]), got %d / %d", len(acc1), len(acc1Str))
 			}
 			for _, c := range acc1 {
 				if c.NumArgs() != 3 {
@@ -187,8 +188,9 @@ func MapOpsAll(k string, p *Node, bv BigVal) (int, bool, *Node, BigVal) {
 			}
 
 			acc2 := findCallsBySym(fn, "runtime.mapaccess2")
-			if len(acc2) != 3 {
-				t.Fatalf("expected 3 runtime.mapaccess2 calls (m, bm, zm), got %d", len(acc2))
+			acc2Str := findCallsBySym(fn, "runtime.mapaccess2_faststr")
+			if len(acc2) != 2 || len(acc2Str) != 1 {
+				t.Fatalf("expected 2 generic mapaccess2 (bm, zm) + 1 mapaccess2_faststr (m), got %d / %d", len(acc2), len(acc2Str))
 			}
 			for _, c := range acc2 {
 				if c.NumArgs() != 3 {
@@ -207,10 +209,11 @@ func MapOpsAll(k string, p *Node, bv BigVal) (int, bool, *Node, BigVal) {
 				t.Fatalf("legacy runtime.mapaccess must not be emitted, got %d", got)
 			}
 
-			// 3. runtime.mapassign(rtti, m, keyPtr) -> elemPtr + write barrier on pointer-value map assign.
+			// 3. runtime.mapassign / mapassign_faststr -> elemPtr + write barrier on pointer-value map assign.
 			assigns := findCallsBySym(fn, "runtime.mapassign")
-			if len(assigns) != 5 {
-				t.Fatalf("expected 5 runtime.mapassign calls, got %d", len(assigns))
+			assignsStr := findCallsBySym(fn, "runtime.mapassign_faststr")
+			if len(assigns) != 3 || len(assignsStr) != 2 {
+				t.Fatalf("expected 3 generic mapassign + 2 mapassign_faststr calls, got %d / %d", len(assigns), len(assignsStr))
 			}
 			for _, c := range assigns {
 				if c.NumArgs() != 3 || cgu.Type(c.TypeID).Kind() != lir.PhysPtr {
@@ -228,11 +231,12 @@ func MapOpsAll(k string, p *Node, bv BigVal) (int, bool, *Node, BigVal) {
 				t.Fatalf("expected >= 1 runtime.gcWriteBarrier on pointer-value map assign, got %d", got)
 			}
 
-			// 4. runtime.mapdelete(rtti, m, keyPtr), runtime.mapclear(rtti, m), runtime.maplen(m).
+			// 4. runtime.mapdelete / mapdelete_faststr, runtime.mapclear(rtti, m), runtime.maplen(m).
 			dels := findCallsBySym(fn, "runtime.mapdelete")
-			if len(dels) != 2 || dels[0].NumArgs() != 3 || fn.Value(dels[0].ArgID(2)).Op != lir.OpStackAlloc ||
-				dels[1].NumArgs() != 3 || fn.Value(dels[1].ArgID(2)).Op != lir.OpStackAlloc {
-				t.Fatalf("unexpected runtime.mapdelete calls: %+v", dels)
+			delsStr := findCallsBySym(fn, "runtime.mapdelete_faststr")
+			if len(dels) != 1 || dels[0].NumArgs() != 3 || fn.Value(dels[0].ArgID(2)).Op != lir.OpStackAlloc ||
+				len(delsStr) != 1 || delsStr[0].NumArgs() != 3 {
+				t.Fatalf("unexpected mapdelete / mapdelete_faststr calls: %+v / %+v", dels, delsStr)
 			}
 			clears := findCallsBySym(fn, "runtime.mapclear")
 			if len(clears) != 1 || clears[0].NumArgs() != 2 ||
@@ -269,8 +273,9 @@ func MapOpsAll(k string, p *Node, bv BigVal) (int, bool, *Node, BigVal) {
 
 			// 6. Shadow-frame balance under ProfilePrecise.
 			if err := verifyLIRShadowFrameBalance(fn, map[string]bool{
-				"runtime.makemap":   true,
-				"runtime.mapassign": true,
+				"runtime.makemap":           true,
+				"runtime.mapassign":         true,
+				"runtime.mapassign_faststr": true,
 			}); err != nil {
 				t.Fatalf("shadow frame balance failed: %v", err)
 			}
@@ -339,20 +344,20 @@ func AssignWithDefer(m map[string]string, k, v string) (recovered bool) {
 	if got := countCallSym(fn, "runtime.gcWriteBarrierRange"); got != 2 {
 		t.Fatalf("expected 2 runtime.gcWriteBarrierRange (pre+post) for string map value, got %d", got)
 	}
-	// runtime.mapassign inside deferring function MUST use BlockInvoke so recover() catches nil-map panic.
+	// runtime.mapassign_faststr inside deferring function MUST use BlockInvoke so recover() catches nil-map panic.
 	foundInvoke := false
 	for bi := range fn.NumBlocks() {
 		b := fn.Block(ssa.BlockID(bi))
 		if b.Kind() == lir.BlockInvoke && b.NumControls() == 1 {
-			if c := fn.Value(b.Control(0)); c.AuxSym == "runtime.mapassign" {
+			if c := fn.Value(b.Control(0)); c.AuxSym == "runtime.mapassign_faststr" {
 				foundInvoke = true
 			}
 		}
 	}
 	if !foundInvoke {
-		t.Fatal("expected runtime.mapassign inside deferring function to lower as BlockInvoke")
+		t.Fatal("expected runtime.mapassign_faststr inside deferring function to lower as BlockInvoke")
 	}
-	if err := verifyLIRShadowFrameBalance(fn, map[string]bool{"runtime.mapassign": true}); err != nil {
+	if err := verifyLIRShadowFrameBalance(fn, map[string]bool{"runtime.mapassign_faststr": true}); err != nil {
 		t.Fatalf("AssignWithDefer shadow frame balance failed: %v", err)
 	}
 	if _, err := llvm.EmitIR(cgu, backend.Options{Target: spec}); err != nil {

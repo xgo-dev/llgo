@@ -72,7 +72,7 @@ func ComputeCost(fn goir.Func) int32 {
 				// Zero-cost SSA plumbing.
 			case goir.OpCall, goir.OpIfaceCall, goir.OpCallIndirect, goir.OpForeignCall, goir.OpPyCall:
 				cost += 5
-			case goir.OpGoSpawn, goir.OpChanSelect:
+			case goir.OpGoSpawn, goir.OpChanSelect, goir.OpPanic:
 				cost += 40
 			case goir.OpAlloc, goir.OpHeapAlloc, goir.OpSliceMake, goir.OpMapMake, goir.OpChanMake,
 				goir.OpMakeClosure, goir.OpMakeIface:
@@ -156,7 +156,16 @@ func (t *pkgTypeIndex) canMap(want goir.Type) bool {
 	if _, ok := t.lookup(want); ok {
 		return true
 	}
-	return isUnnamedBasicScalar(want)
+	if isUnnamedBasicScalar(want) {
+		return true
+	}
+	if want.Name() == "" {
+		switch want.Kind() {
+		case goir.TypePointer, goir.TypeSlice, goir.TypeArray:
+			return t.canMap(want.Elem())
+		}
+	}
+	return false
 }
 
 func (t *pkgTypeIndex) mapType(want goir.Type, crossPkg bool, memo map[goir.TypeID]goir.TypeID) (goir.TypeID, error) {
@@ -184,6 +193,43 @@ func (t *pkgTypeIndex) mapType(want goir.Type, crossPkg bool, memo map[goir.Type
 			memo[want.ID()] = id
 		}
 		return id, nil
+	}
+	if want.Name() == "" {
+		switch want.Kind() {
+		case goir.TypePointer:
+			elemID, err := t.mapType(want.Elem(), true, memo)
+			if err != nil {
+				return 0, err
+			}
+			id := t.pkg.AddPointerType(elemID)
+			t.sync()
+			if memo != nil {
+				memo[want.ID()] = id
+			}
+			return id, nil
+		case goir.TypeSlice:
+			elemID, err := t.mapType(want.Elem(), true, memo)
+			if err != nil {
+				return 0, err
+			}
+			id := t.pkg.AddSliceType(elemID)
+			t.sync()
+			if memo != nil {
+				memo[want.ID()] = id
+			}
+			return id, nil
+		case goir.TypeArray:
+			elemID, err := t.mapType(want.Elem(), true, memo)
+			if err != nil {
+				return 0, err
+			}
+			id := t.pkg.AddArrayType(elemID, want.ArrayLen())
+			t.sync()
+			if memo != nil {
+				memo[want.ID()] = id
+			}
+			return id, nil
+		}
 	}
 	return 0, fmt.Errorf("inline: cannot map cross-package type %s into %s", want, t.pkg.PkgPath())
 }

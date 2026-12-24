@@ -50,6 +50,9 @@ type Options struct {
 	// CallConv selects the calling convention for synthesized Eq/Hash routines
 	// (defaults to lir.CCGo when CallConvGo / zero).
 	CallConv directive.CallConv
+	// HideInternalSymbols emits RTTI descriptors and method declarations with
+	// VisHidden in executable/archive builds to eliminate dynamic export/weak-def bloat.
+	HideInternalSymbols bool
 }
 
 // Go internal/abi.Kind (1..26), LLGo SIMD vector kind (27), TFlag, MapType
@@ -152,6 +155,13 @@ func isDataType(t goir.Type) bool {
 	}
 	k := t.Kind()
 	return k != goir.TypeVoid && k != goir.TypeMem && k != goir.TypeTuple
+}
+
+func (e *emitter) symVis() lir.Visibility {
+	if e.opts.HideInternalSymbols {
+		return lir.VisHidden
+	}
+	return lir.VisDefault
 }
 
 type concreteMethod struct {

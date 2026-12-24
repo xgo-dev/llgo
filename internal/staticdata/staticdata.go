@@ -17,9 +17,10 @@ import (
 // Applying `-X` string overrides here (Stage 6.1) instead of Stage 2 keeps L2
 // Canonical goir 100% program-independent and shared across all entries/builds.
 type Options struct {
-	SkipInit        bool
-	PrunedInitStmts []uint32
-	StringOverrides map[string]string // Package-local `-ldflags -X` overrides (sym -> value)
+	SkipInit            bool
+	PrunedInitStmts     []uint32
+	StringOverrides     map[string]string // Package-local `-ldflags -X` overrides (sym -> value)
+	HideInternalSymbols bool              // Emit VisHidden for executable/archive builds to eliminate dynamic export bloat
 }
 
 // Lower converts pkg's globals, embed blobs, and init registration tables into
@@ -38,7 +39,7 @@ func Lower(pkg *goir.Package, cgu *lir.CGU, opts Options) error {
 		return fmt.Errorf("staticdata: pkg.AddrSize %d disagrees with CGU.AddrSize %d", pkg.AddrSize(), cgu.AddrSize)
 	}
 
-	b := newBuilder(pkg, cgu)
+	b := newBuilder(pkg, cgu, opts.HideInternalSymbols)
 	for i := range pkg.NumGlobals() {
 		if err := b.lowerGlobal(pkg.Global(i), opts.StringOverrides); err != nil {
 			return err
@@ -53,11 +54,12 @@ func Lower(pkg *goir.Package, cgu *lir.CGU, opts Options) error {
 }
 
 type builder struct {
-	pkg      *goir.Package
-	cgu      *lir.CGU
-	wordSize int64
-	addrSize int64
-	seenSyms map[string]bool
+	pkg                 *goir.Package
+	cgu                 *lir.CGU
+	wordSize            int64
+	addrSize            int64
+	hideInternalSymbols bool
+	seenSyms            map[string]bool
 
 	hasBasics                                           bool
 	i1T, i8T, i16T, i32T, i64T, f32T, f64T, ptrT, wordT lir.TypeID
@@ -65,19 +67,27 @@ type builder struct {
 	typeCache                                           map[goir.TypeID]lir.TypeID
 }
 
-func newBuilder(pkg *goir.Package, cgu *lir.CGU) *builder {
+func newBuilder(pkg *goir.Package, cgu *lir.CGU, hideInternalSymbols bool) *builder {
 	seen := make(map[string]bool, len(cgu.Globals)+pkg.NumGlobals()+pkg.NumEmbeds()+1)
 	for i := range cgu.Globals {
 		seen[cgu.Globals[i].Sym] = true
 	}
 	return &builder{
-		pkg:       pkg,
-		cgu:       cgu,
-		wordSize:  pkg.WordSize(),
-		addrSize:  cgu.AddrSize,
-		seenSyms:  seen,
-		typeCache: make(map[goir.TypeID]lir.TypeID),
+		pkg:                 pkg,
+		cgu:                 cgu,
+		wordSize:            pkg.WordSize(),
+		addrSize:            cgu.AddrSize,
+		hideInternalSymbols: hideInternalSymbols,
+		seenSyms:            seen,
+		typeCache:           make(map[goir.TypeID]lir.TypeID),
 	}
+}
+
+func (b *builder) symVis() lir.Visibility {
+	if b.hideInternalSymbols {
+		return lir.VisHidden
+	}
+	return lir.VisDefault
 }
 
 func (b *builder) ensureBasics() {
@@ -310,7 +320,7 @@ func (b *builder) lowerGlobal(g goir.Global, overrides map[string]string) error 
 		align = int32(pt.Align())
 	}
 	return b.addGlobal(lir.Global{
-		Sym: g.Sym, TypeID: physTID, Linkage: b.globalLinkage(g.Sym, len(data) > 0, g.Const),
+		Sym: g.Sym, TypeID: physTID, Linkage: b.globalLinkage(g.Sym, len(data) > 0, g.Const), Vis: b.symVis(),
 		TLSModel: tlsModel, Const: g.Const, Align: align, Section: section, Data: data,
 	})
 }
@@ -335,7 +345,7 @@ func (b *builder) emitStringGlobal(sym string, content []byte, isConst bool, ali
 		relocs = []lir.Reloc{{Offset: 0, Sym: dataSym, Kind: lir.RelocAbsPtr}}
 	}
 	return b.addGlobal(lir.Global{
-		Sym: sym, TypeID: b.strHdrT, Linkage: b.globalLinkage(sym, len(content) > 0, isConst),
+		Sym: sym, TypeID: b.strHdrT, Linkage: b.globalLinkage(sym, len(content) > 0, isConst), Vis: b.symVis(),
 		TLSModel: tls, Const: isConst, Align: align, Section: section, Data: hdr, Relocs: relocs,
 	})
 }
@@ -373,7 +383,7 @@ func (b *builder) emitSliceGlobal(g goir.Global, goType goir.Type, tls lir.TLSMo
 		relocs = []lir.Reloc{{Offset: 0, Sym: dataSym, Kind: lir.RelocAbsPtr}}
 	}
 	return b.addGlobal(lir.Global{
-		Sym: g.Sym, TypeID: b.sliceHdrT, Linkage: lir.LinkExternal,
+		Sym: g.Sym, TypeID: b.sliceHdrT, Linkage: lir.LinkExternal, Vis: b.symVis(),
 		TLSModel: tls, Const: g.Const, Align: align, Section: section, Data: hdr, Relocs: relocs,
 	})
 }
@@ -425,6 +435,6 @@ func (b *builder) lowerInitTask(skipInit bool, prunedStmts []uint32) error {
 	}
 	return b.addGlobal(lir.Global{
 		Sym: b.pkg.PkgPath() + "..inittask", TypeID: taskT,
-		Linkage: lir.LinkExternal, Align: int32(b.wordSize), Data: data, Relocs: relocs,
+		Linkage: lir.LinkExternal, Vis: b.symVis(), Align: int32(b.wordSize), Data: data, Relocs: relocs,
 	})
 }

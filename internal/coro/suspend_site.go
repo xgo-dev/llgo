@@ -589,14 +589,7 @@ func isNonDeferSuspendOp(pkg *goir.Package, pkgPath string, fn goir.Func, v goir
 		if facts == nil || facts.IsSharedStdPkg(pkgPath) {
 			return true
 		}
-		sf := facts.IfaceSlotForPkg(pkgPath, v.SymName())
-		if mono, ok := sf.MonomorphicTarget(); ok {
-			return facts.Func(mono).MaySuspend()
-		}
-		if bi, ok := sf.BimorphicTargets(); ok {
-			return facts.Func(bi[0]).MaySuspend() || facts.Func(bi[1]).MaySuspend()
-		}
-		return true
+		return facts.IfaceSlotForPkg(pkgPath, v.SymName()).MaySuspend()
 	case goir.OpCallIndirect:
 		return true
 	case goir.OpChanSend, goir.OpChanRecv, goir.OpChanSelect:

@@ -96,6 +96,7 @@ func (d *Driver) lowerPackageToCGU(
 		abiGoVersion = prep.goTC.Version
 	}
 	lowerOpts := makeLowerOptions(prep.spec, abiGoVersion, gcProf, cfg.DebugInfo, prep.pkgOverrides[pkgPath])
+	lowerOpts.HideInternalSymbols = cfg.Mode == build.ModeExe || cfg.Mode == build.ModeCArchive
 	cgu, err := lower.Run(work, prep.facts, lowerOpts)
 	if err != nil {
 		return nil, midDur, 0, fmt.Errorf("dag: stage 6 lower %s: %w", pkgPath, err)

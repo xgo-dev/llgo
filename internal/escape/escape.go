@@ -258,9 +258,16 @@ func analyzeFunc(pkg *goir.Package, fn goir.Func, facts *ipa.ProgramFacts, opts 
 			case goir.OpSliceAppend:
 				if v.NumArgs() > 0 {
 					mutated[v.ArgID(0)] = true
-				}
-				for ai := range v.NumArgs() {
-					addFlow(v.ArgID(ai), vid)
+					addFlow(v.ArgID(0), vid)
+					elemHasPtrs := true
+					if st := v.Arg(0).Type(); st.Kind() == goir.TypeSlice {
+						elemHasPtrs = st.Elem().HasPointers()
+					}
+					if elemHasPtrs {
+						for ai := 1; ai < v.NumArgs(); ai++ {
+							addFlow(v.ArgID(ai), vid)
+						}
+					}
 				}
 
 			case goir.OpStore:
@@ -462,7 +469,7 @@ func analyzeFunc(pkg *goir.Package, fn goir.Func, facts *ipa.ProgramFacts, opts 
 	propagateBackward(mutated, flowsFrom)
 
 	// Pass 4: Assign final placement, stack caps, and allocation flags.
-	return assignAllocPlacement(pkg, fn, allocSites, escapes, mutated, opts)
+	return assignAllocPlacement(pkg, fn, facts, allocSites, escapes, mutated, opts)
 }
 
 // resolveStoreRoots finds root base value(s) behind an address derivation chain

@@ -113,7 +113,15 @@ func growsliceImpl(oldPtr unsafe.Pointer, oldLen, oldCap, addLen int, elemSize u
 		rtFatalWrite("llgo runtime: growslice cap out of range\n")
 		osExit(2)
 	}
-	newPtr := gcAllocObject(elemSize*uintptr(newCap), noscan)
+	totalBytes := elemSize * uintptr(newCap)
+	if elemSize == 1 && totalBytes <= gcMaxSmallSize {
+		rounded := gcClassSize(gcSizeToClass(totalBytes))
+		if rounded > totalBytes {
+			totalBytes = rounded
+			newCap = int(rounded)
+		}
+	}
+	newPtr := gcAllocObject(totalBytes, noscan)
 	if oldPtr != nil && oldLen > 0 {
 		memmove(newPtr, oldPtr, elemSize*uintptr(oldLen))
 	}
@@ -151,11 +159,14 @@ func concatstrings(aPtr unsafe.Pointer, aLen int, bPtr unsafe.Pointer, bLen int)
 	if bLen > 0 {
 		nb = uintptr(bLen)
 	}
-	if na > (^uintptr(0))-nb-1 {
+	if na > (^uintptr(0))-nb {
 		rtFatalWrite("llgo runtime: concatstrings length overflow\n")
 		osExit(2)
 	}
-	dst := gcAllocObject(na+nb+1, true)
+	if na+nb == 0 {
+		return unsafe.Pointer(&gcZeroBase)
+	}
+	dst := gcAllocObject(na+nb, true)
 	if na > 0 && aPtr != nil {
 		memmove(dst, aPtr, na)
 	}
@@ -188,7 +199,7 @@ func slicebytetostring(bPtr unsafe.Pointer, bLen int) unsafe.Pointer {
 	if n == 0 {
 		return unsafe.Pointer(&gcZeroBase)
 	}
-	dst := gcAllocObject(n+1, true)
+	dst := gcAllocObject(n, true)
 	if bPtr != nil {
 		memmove(dst, bPtr, n)
 	}

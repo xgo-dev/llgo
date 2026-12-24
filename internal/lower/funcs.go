@@ -208,11 +208,16 @@ func (pl *pkgLowerer) lowerFunc(fn goir.Func) (int, *funcLowerMeta, error) {
 		return -1, nil, fmt.Errorf("lower %s sig: %w", fn.Sym(), err)
 	}
 
+	vis := lir.VisDefault
+	if pl.opts.HideInternalSymbols && fn.IsDefined() && !fn.IsExported() && fn.WasmExportName() == "" &&
+		fn.Sym() != "main" && fn.Sym() != "main.main" {
+		vis = lir.VisHidden
+	}
 	spec := lir.FuncSpec{
 		Sym:     fn.Sym(),
 		Sig:     lsig.sig,
 		Linkage: lir.LinkExternal,
-		Vis:     lir.VisDefault,
+		Vis:     vis,
 		Attr:    lir.AttrPreserveFP,
 		Platform: lir.PlatformAttr{
 			TargetFeatures: fn.TargetFeatures(),

@@ -308,20 +308,6 @@ func rtPollWait(ctx uintptr, mode int) int {
 		return pollNoError
 	}
 
-	// Quick non-blocking poll before parking.
-	netpollPoll(0)
-	if err := rtPollCheckErr(pd, mode); err != pollNoError {
-		return err
-	}
-	if mode == 'r' && pd.rready {
-		pd.rready = false
-		return pollNoError
-	}
-	if mode == 'w' && pd.wready {
-		pd.wready = false
-		return pollNoError
-	}
-
 	gp := rtCurrentG()
 	seq := pd.seq
 	rtPollSetWaiter(pd, mode, gp)
@@ -336,6 +322,9 @@ func rtPollWait(ctx uintptr, mode int) int {
 		rtPublishLeafFrame(unsafe.Pointer(frame), rtResumeCodePtr(leafPollWaitResume))
 		return pollNoError
 	}
+
+	// Quick non-blocking poll when invoked outside rtScheduleLoop (e.g. main G).
+	netpollPoll(0)
 
 	// Direct blocking path when invoked outside rtScheduleLoop (e.g. main G).
 	// Drive runnable goroutines cooperatively so concurrent server/worker

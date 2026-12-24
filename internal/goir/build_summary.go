@@ -43,6 +43,7 @@ func ComputeSummary(p *Package) *RawSummary {
 		raw.Funcs = append(raw.Funcs, fs)
 		raw.Reach.ReachUses = mergeReachUses(raw.Reach.ReachUses, fs.ReachUses)
 	}
+	refinePkgLocalEscapes(p, raw.Funcs)
 
 	raw.Hash = raw.Digest()
 	return raw
@@ -105,6 +106,7 @@ func (b *pkgBuilder) buildRawSummary() *RawSummary {
 		raw.Funcs = append(raw.Funcs, fs)
 		reach.ReachUses = mergeReachUses(reach.ReachUses, fs.ReachUses)
 	}
+	refinePkgLocalEscapes(b.pkg, raw.Funcs)
 
 	raw.Hash = raw.Digest()
 	return raw
@@ -319,7 +321,9 @@ func summarizeFunc(p *Package, f Func, maxInlineCost int32, pkgImportsReflect bo
 					}
 				}
 			case OpCallIndirect:
-				fs.HasIndirectCall = true
+				if !isNonSuspendingRuntimeIndirect(pkgPath, sym) {
+					fs.HasIndirectCall = true
+				}
 			case OpIfaceCall:
 				if slot := v.SymName(); slot != "" {
 					ifaceSlots[slot] = struct{}{}
@@ -412,7 +416,7 @@ func summarizeFunc(p *Package, f Func, maxInlineCost int32, pkgImportsReflect bo
 	fs.DirectCalls = sortedKeys(directCalls)
 	fs.IfaceCallSlots = sortedKeys(ifaceSlots)
 	fs.DataRefs = sortedKeys(dataRefs)
-	fs.Escape = analyzeLocalEscape(p, f)
+	fs.Escape = analyzeLocalEscape(p, f, nil)
 	fs.FactoryReturnType = detectFactoryReturnType(p, f)
 	fs.InlineCost = inlineCost
 
@@ -493,4 +497,33 @@ func detectFactoryReturnType(p *Package, f Func) string {
 		return ""
 	}
 	return common
+}
+
+// isNonSuspendingRuntimeIndirect identifies runtime-internal functions whose
+// OpCallIndirect sites only invoke non-suspending compiler/runtime hooks
+// (synthesized map hash/equal helpers, sync.poolCleanup, or OS syscall trampolines).
+// Their OpCallIndirect instructions still mark LocalSafepoint=true via
+// IsLocalSafepointValue, while avoiding false MaySuspend propagation across
+// every allocator, map access, and interface comparison in the program.
+func isNonSuspendingRuntimeIndirect(pkgPath, sym string) bool {
+	if pkgPath == "internal/runtime/maps" {
+		return true
+	}
+	switch sym {
+	case "runtime.gcCollect",
+		"runtime.ifaceEq",
+		"runtime.darwinRawCall9",
+		"runtime.mapaccess1",
+		"runtime.mapaccess2",
+		"runtime.mapassign",
+		"runtime.mapdelete",
+		"runtime.mapclear",
+		"runtime.mapaccess1_faststr",
+		"runtime.mapaccess2_faststr",
+		"runtime.mapassign_faststr",
+		"runtime.mapdelete_faststr",
+		"crypto/x509/internal/macos.syscall":
+		return true
+	}
+	return false
 }

@@ -336,10 +336,17 @@ func assertI2TCheck(wantRaw unsafe.Pointer, isEface uint8, tab unsafe.Pointer) b
 	return false
 }
 
-const itabCacheSize = 256 // power of two
+const itabCacheSize = 1024 // power of two
 
-var itabCache [itabCacheSize]unsafe.Pointer
+type itabCacheEntry struct {
+	inter *rtABIInterfaceType
+	typ   *rtABIType
+	tab   unsafe.Pointer // nil caches confirmed negative assertion
+}
 
+var itabCache [itabCacheSize]itabCacheEntry
+
+//go:nosplit
 func itabCacheSlot(wantInter *rtABIInterfaceType, actual *rtABIType) uintptr {
 	a := uint64(uintptr(unsafe.Pointer(wantInter)) >> 3)
 	b := uint64(uintptr(unsafe.Pointer(actual)) >> 3)
@@ -351,36 +358,37 @@ func itabCacheSlot(wantInter *rtABIInterfaceType, actual *rtABIType) uintptr {
 	return uintptr(h) & (itabCacheSize - 1)
 }
 
-func itabCacheLookup(wantInter *rtABIInterfaceType, actual *rtABIType) unsafe.Pointer {
+//go:nosplit
+func itabCacheLookup(wantInter *rtABIInterfaceType, actual *rtABIType) (unsafe.Pointer, bool) {
 	h := itabCacheSlot(wantInter, actual)
 	for probe := uintptr(0); probe < 8; probe++ {
-		p := itabCache[(h+probe)&(itabCacheSize-1)]
-		if p == nil {
-			return nil
+		e := &itabCache[(h+probe)&(itabCacheSize-1)]
+		if e.inter == nil {
+			return nil, false
 		}
-		it := (*rtABIITab)(p)
-		if it.inter == wantInter && it.typ == actual {
-			return p
+		if e.inter == wantInter && e.typ == actual {
+			return e.tab, true
 		}
 	}
-	return nil
+	return nil, false
 }
 
+//go:nosplit
 func itabCacheStore(wantInter *rtABIInterfaceType, actual *rtABIType, tab unsafe.Pointer) {
 	h := itabCacheSlot(wantInter, actual)
 	for probe := uintptr(0); probe < 8; probe++ {
-		idx := (h + probe) & (itabCacheSize - 1)
-		p := itabCache[idx]
-		if p == nil {
-			itabCache[idx] = tab
-			return
-		}
-		it := (*rtABIITab)(p)
-		if it.inter == wantInter && it.typ == actual {
+		e := &itabCache[(h+probe)&(itabCacheSize-1)]
+		if e.inter == nil || (e.inter == wantInter && e.typ == actual) {
+			e.inter = wantInter
+			e.typ = actual
+			e.tab = tab
 			return
 		}
 	}
-	itabCache[h] = tab
+	e := &itabCache[h]
+	e.inter = wantInter
+	e.typ = actual
+	e.tab = tab
 }
 
 func stripConcreteRecvSigStr(cmStr, imStr string) bool {
@@ -519,11 +527,12 @@ func assertI2ITab(wantInterRaw unsafe.Pointer, isEface uint8, tab unsafe.Pointer
 	if need == 0 {
 		return unsafe.Pointer(actual)
 	}
-	if cached := itabCacheLookup(wantInter, actual); cached != nil {
+	if cached, hit := itabCacheLookup(wantInter, actual); hit {
 		return cached
 	}
 	ut := rtTypeUncommon(actual)
 	if ut == nil || int(ut.mcount) < need {
+		itabCacheStore(wantInter, actual, nil)
 		return nil
 	}
 
@@ -532,6 +541,7 @@ func assertI2ITab(wantInterRaw unsafe.Pointer, isEface uint8, tab unsafe.Pointer
 		for i := 0; i < need; i++ {
 			fn := findConcreteMethod(wantInter, actual, ut, &wantInter.methods[i])
 			if fn == nil {
+				itabCacheStore(wantInter, actual, nil)
 				return nil
 			}
 			stackFns[i] = fn
@@ -539,6 +549,7 @@ func assertI2ITab(wantInterRaw unsafe.Pointer, isEface uint8, tab unsafe.Pointer
 	} else {
 		for i := 0; i < need; i++ {
 			if findConcreteMethod(wantInter, actual, ut, &wantInter.methods[i]) == nil {
+				itabCacheStore(wantInter, actual, nil)
 				return nil
 			}
 		}

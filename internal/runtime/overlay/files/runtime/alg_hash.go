@@ -7,6 +7,34 @@ import "unsafe"
 // Pure-Go equality and structural hashing routines matching GOROOT runtime/alg.go
 // and internal/reflectdata *funcval calling conventions.
 
+// indexByte scans n bytes starting at p for byte c using 8-byte SWAR word
+// probes (zero libc dependency, portable across all little-endian targets).
+//
+//go:nosplit
+func indexByte(p unsafe.Pointer, n int, c byte) int {
+	if n <= 0 || p == nil {
+		return -1
+	}
+	un := uintptr(n)
+	var i uintptr
+	if un >= 8 {
+		mask := uint64(c) * 0x0101010101010101
+		for ; i+8 <= un; i += 8 {
+			x := *(*uint64)(unsafe.Add(p, i)) ^ mask
+			hasZero := (x - 0x0101010101010101) &^ x & 0x8080808080808080
+			if hasZero != 0 {
+				return int(i) + int(gcTrailingZeros64(hasZero)>>3)
+			}
+		}
+	}
+	for ; i < un; i++ {
+		if *(*byte)(unsafe.Add(p, i)) == c {
+			return int(i)
+		}
+	}
+	return -1
+}
+
 //go:nosplit
 func memequal(a, b unsafe.Pointer, sz uintptr) bool {
 	if sz == 0 || a == b {
@@ -15,6 +43,21 @@ func memequal(a, b unsafe.Pointer, sz uintptr) bool {
 	if a == nil || b == nil {
 		return false
 	}
+	if sz <= 16 {
+		if sz >= 8 {
+			return *(*uint64)(a) == *(*uint64)(b) &&
+				*(*uint64)(unsafe.Add(a, sz-8)) == *(*uint64)(unsafe.Add(b, sz-8))
+		}
+		if sz >= 4 {
+			return *(*uint32)(a) == *(*uint32)(b) &&
+				*(*uint32)(unsafe.Add(a, sz-4)) == *(*uint32)(unsafe.Add(b, sz-4))
+		}
+		if sz >= 2 {
+			return *(*uint16)(a) == *(*uint16)(b) &&
+				*(*byte)(unsafe.Add(a, sz-1)) == *(*byte)(unsafe.Add(b, sz-1))
+		}
+		return *(*byte)(a) == *(*byte)(b)
+	}
 	const wordSize = unsafe.Sizeof(uintptr(0))
 	var i uintptr
 	for ; i+wordSize <= sz; i += wordSize {
@@ -22,14 +65,10 @@ func memequal(a, b unsafe.Pointer, sz uintptr) bool {
 			return false
 		}
 	}
-	for ; i < sz; i++ {
-		if *(*byte)(unsafe.Add(a, i)) != *(*byte)(unsafe.Add(b, i)) {
-			return false
-		}
-	}
-	return true
+	return *(*uint64)(unsafe.Add(a, sz-8)) == *(*uint64)(unsafe.Add(b, sz-8))
 }
 
+//go:nosplit
 func strequal(a, b unsafe.Pointer) bool {
 	if a == b {
 		return true
@@ -45,6 +84,7 @@ func strequal(a, b unsafe.Pointer) bool {
 	return sa.len <= 0 || memequal(unsafe.Pointer(sa.ptr), unsafe.Pointer(sb.ptr), uintptr(sa.len))
 }
 
+//go:nosplit
 func strequalVal(xPtr unsafe.Pointer, xLen int, yPtr unsafe.Pointer, yLen int) bool {
 	if xLen != yLen {
 		return false
@@ -311,8 +351,13 @@ func ifaceHashValue(t *rtABIType, data unsafe.Pointer, seed uintptr) uintptr {
 	}
 	s := seed ^ uintptr(t.hash)
 	if rtypeIsDirectIface(t) {
-		v := data
-		return rtTypeHash(t, unsafe.Pointer(&v), s)
+		// Direct-iface values are pointer-sized words; hash the word value directly
+		// without taking the address of a local (avoiding heap escape).
+		u := uint64(uintptr(data))
+		if unsafe.Sizeof(uintptr(0)) == 8 {
+			return uintptr(wyMix(u^0xa0761d6478bd642f, uint64(s)^0xe7037ed1a0b428db))
+		}
+		return uintptr(wyMix(u^0xa0761d6478bd642f, uint64(s)^0xe7037ed1a0b428db))
 	}
 	return rtTypeHash(t, data, s)
 }

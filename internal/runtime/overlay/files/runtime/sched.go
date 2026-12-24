@@ -33,8 +33,12 @@ type tlsState struct {
 //llgointernal:tls
 var gTLSM mState
 
-//llgointernal:tls
+var gMainM mState
 var gTLS tlsState
+
+func init() {
+	gTLS.m = &gMainM
+}
 
 // Uniform 2-symbol coroutine frame header matching internal/runtime/gc.CoroFrameHeader:
 //
@@ -123,7 +127,7 @@ var (
 //go:nosplit
 func tlsPtr() unsafe.Pointer {
 	if gTLS.m == nil {
-		gTLS.m = &gTLSM
+		gTLS.m = &gMainM
 	}
 	return unsafe.Pointer(&gTLS)
 }
@@ -268,7 +272,7 @@ func getClosureCtx() unsafe.Pointer {
 //go:nosplit
 func entersyscall() {
 	if gTLS.m == nil {
-		gTLS.m = &gTLSM
+		gTLS.m = &gMainM
 	}
 	gTLS.m.cState = 1
 }

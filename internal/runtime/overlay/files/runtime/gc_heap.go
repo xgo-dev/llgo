@@ -22,8 +22,8 @@ const (
 	gcSpanSmall uint8 = 0
 	gcSpanLarge uint8 = 1
 
-	gcNativeIdle16KCap = 64 // Up to 1 MiB hot 16 KiB span recycle pool on native OS
-	gcNativeIdle64KCap = 8  // Up to 512 KiB hot 64 KiB span recycle pool on native OS
+	gcNativeIdle16KCap = 1024 // Up to 16 MiB hot 16 KiB span recycle pool on native OS
+	gcNativeIdle64KCap = 128  // Up to 8 MiB hot 64 KiB span recycle pool on native OS
 
 	// Constant lookup tables (zero runtime.init dependency).
 	gcSmallClassTable = "\x00\x01\x02\x03\x04\x04\x05\x05\x06\x06\x06\x06\x07\x07\x07\x07" +
@@ -35,6 +35,11 @@ const (
 		"\x36\x1a\x28\x0f\x22\x14\x1f\x0a\x19\x0e\x13\x09\x0d\x08\x07\x06"
 )
 
+var gcClassSizeTab = [gcNumSizeClasses]uint16{
+	8, 16, 24, 32, 48, 64, 96, 128, 192, 256, 384, 512,
+	768, 1024, 1536, 2048, 3072, 4096, 6144, 8192, 12288, 16384, 24576, 32768,
+}
+
 // gcZeroBase is the stable non-nil sentinel returned for zero-byte allocations.
 var gcZeroBase uintptr
 
@@ -42,6 +47,8 @@ var gcZeroBase uintptr
 // Always passed by pointer (exceeds 64-byte scalar aggregate limit).
 type gcSpan struct {
 	base      unsafe.Pointer
+	bumpCur   unsafe.Pointer
+	bumpEnd   unsafe.Pointer
 	start     uintptr
 	limit     uintptr
 	spanBytes uintptr
@@ -126,55 +133,8 @@ func gcSmallSpanBytes(cls int) uintptr {
 //
 //go:nosplit
 func gcClassSize(cls int) uintptr {
-	switch cls {
-	case 0:
-		return 8
-	case 1:
-		return 16
-	case 2:
-		return 24
-	case 3:
-		return 32
-	case 4:
-		return 48
-	case 5:
-		return 64
-	case 6:
-		return 96
-	case 7:
-		return 128
-	case 8:
-		return 192
-	case 9:
-		return 256
-	case 10:
-		return 384
-	case 11:
-		return 512
-	case 12:
-		return 768
-	case 13:
-		return 1024
-	case 14:
-		return 1536
-	case 15:
-		return 2048
-	case 16:
-		return 3072
-	case 17:
-		return 4096
-	case 18:
-		return 6144
-	case 19:
-		return 8192
-	case 20:
-		return 12288
-	case 21:
-		return 16384
-	case 22:
-		return 24576
-	case 23:
-		return 32768
+	if uint(cls) < gcNumSizeClasses {
+		return uintptr(gcClassSizeTab[cls])
 	}
 	return 0
 }
@@ -209,49 +169,6 @@ func gcTrailingZeros64(x uint64) uint16 {
 		return 64
 	}
 	return uint16(gcDeBruijn64Tab[(((x&-x)*gcDeBruijn64)>>58)&63])
-}
-
-// --- Unmanaged gcSpan header pool ---
-
-//go:nosplit
-func gcAllocSpanHdr() *gcSpan {
-	if sp := gcFreeSpanHdrs; sp != nil {
-		gcFreeSpanHdrs = sp.poolNext
-		memclrNoHeapPointers(unsafe.Pointer(sp), unsafe.Sizeof(gcSpan{}))
-		return sp
-	}
-	if gcSpanBootUsed < uintptr(len(gcSpanBoot)) {
-		sp := &gcSpanBoot[gcSpanBootUsed]
-		gcSpanBootUsed++
-		return sp
-	}
-	stride, ok := gcAlignUp(unsafe.Sizeof(gcSpan{}), 16)
-	if !ok || stride == 0 {
-		rtOOM()
-	}
-	raw := osAllocPages(gcSmallSpan16K)
-	if raw == nil {
-		rtOOM()
-	}
-	count := gcSmallSpan16K / stride
-	if count == 0 {
-		rtOOM()
-	}
-	for i := uintptr(1); i < count; i++ {
-		hdr := (*gcSpan)(unsafe.Add(raw, i*stride))
-		hdr.poolNext = gcFreeSpanHdrs
-		gcFreeSpanHdrs = hdr
-	}
-	return (*gcSpan)(raw)
-}
-
-//go:nosplit
-func gcFreeSpanHdr(sp *gcSpan) {
-	if sp == nil {
-		return
-	}
-	sp.poolNext = gcFreeSpanHdrs
-	gcFreeSpanHdrs = sp
 }
 
 // --- Unmanaged sorted span directory & O(1) page cache ---
@@ -426,7 +343,7 @@ func gcFindObject(ptr unsafe.Pointer) (sp *gcSpan, slot uint16, objBase unsafe.P
 	}
 	addr := uintptr(ptr)
 	sp = gcFindSpan(addr)
-	if sp == nil {
+	if sp == nil || sp.nalloc == 0 {
 		return nil, 0, nil, false
 	}
 	if sp.kind == gcSpanLarge {
@@ -585,6 +502,8 @@ func gcAllocFreshSmallSpan(cls int, ns uint8) *gcSpan {
 	sp.nelems = nelems
 	sp.nalloc = 0
 	sp.freeCur = 0
+	sp.bumpCur = sp.base
+	sp.bumpEnd = unsafe.Add(sp.base, uintptr(nelems)*elemSize)
 	sp.bitmapW = bw
 	sp.kind = gcSpanSmall
 	sp.class = uint8(cls)
@@ -603,8 +522,33 @@ func gcAllocFreshSmallSpan(cls int, ns uint8) *gcSpan {
 }
 
 //go:nosplit
+func gcAllocBumpSlot(sp *gcSpan, cls int, ns uint8) unsafe.Pointer {
+	ptr := sp.bumpCur
+	sp.bumpCur = unsafe.Add(ptr, sp.elemSize)
+	slot := sp.freeCur
+	sp.freeCur = slot + 1
+	w := slot >> 6
+	bit := uint64(1) << uint64(slot&63)
+	sp.allocBits[w] |= bit
+	if gcPhase == gcPhaseMark {
+		sp.markBits[w] |= bit
+	}
+	sp.nalloc++
+	if sp.nalloc >= sp.nelems {
+		gcActiveSpan[cls][ns] = nil
+	}
+	gcLiveBytes += uint64(sp.elemSize)
+	gcTotalAlloc += uint64(sp.elemSize)
+	gcTotalAllocs++
+	return ptr
+}
+
+//go:nosplit
 func gcAllocSmall(cls int, ns uint8) unsafe.Pointer {
 	sp := gcActiveSpan[cls][ns]
+	if sp != nil && uintptr(sp.bumpCur) < uintptr(sp.bumpEnd) {
+		return gcAllocBumpSlot(sp, cls, ns)
+	}
 	if sp == nil || sp.nalloc >= sp.nelems {
 		sp = gcPopPartialSpan(cls, ns)
 		if sp == nil {
@@ -612,11 +556,14 @@ func gcAllocSmall(cls int, ns uint8) unsafe.Pointer {
 		}
 		gcActiveSpan[cls][ns] = sp
 	}
+	if uintptr(sp.bumpCur) < uintptr(sp.bumpEnd) {
+		return gcAllocBumpSlot(sp, cls, ns)
+	}
 	slot, ok := gcSpanFindFreeSlot(sp)
 	if !ok {
 		sp = gcAllocFreshSmallSpan(cls, ns)
 		gcActiveSpan[cls][ns] = sp
-		slot = 0
+		return gcAllocBumpSlot(sp, cls, ns)
 	}
 	w := slot >> 6
 	bit := uint64(1) << uint64(slot&63)
@@ -701,6 +648,22 @@ func gcAllocObjectNoTrigger(size uintptr, noscan bool) unsafe.Pointer {
 	return gcAllocLarge(size, ns)
 }
 
+//go:noinline
+//go:nosplit
+func gcAllocObjectSlow(size uintptr, ns uint8) unsafe.Pointer {
+	if size <= gcMaxSmallSize {
+		cls := gcSizeToClass(size)
+		gcMaybeTrigger(gcClassSize(cls))
+		return gcAllocSmall(cls, ns)
+	}
+	spanBytes, ok := gcAlignPage(size)
+	if !ok {
+		rtOOM()
+	}
+	gcMaybeTrigger(spanBytes)
+	return gcAllocLarge(size, ns)
+}
+
 //go:nosplit
 func gcAllocObject(size uintptr, noscan bool) unsafe.Pointer {
 	if size == 0 {
@@ -710,16 +673,38 @@ func gcAllocObject(size uintptr, noscan bool) unsafe.Pointer {
 	if noscan {
 		ns = 1
 	}
-	if size <= gcMaxSmallSize {
-		cls := gcSizeToClass(size)
-		elemSize := gcClassSize(cls)
-		gcMaybeTrigger(elemSize)
-		return gcAllocSmall(cls, ns)
+	if size <= 256 {
+		cls := int(gcSmallClassTable[((size-1)>>3)&31])
+		sp := gcActiveSpan[cls][ns]
+		if sp != nil && gcNextTarget != 0 && gcLiveBytes+uint64(sp.elemSize) < gcNextTarget {
+			if uintptr(sp.bumpCur) < uintptr(sp.bumpEnd) {
+				return gcAllocBumpSlot(sp, cls, ns)
+			}
+			cur := sp.freeCur
+			if cur < sp.nelems {
+				w := cur >> 6
+				bit := uint64(1) << uint64(cur&63)
+				if (sp.allocBits[w] & bit) == 0 {
+					sp.allocBits[w] |= bit
+					if gcPhase == gcPhaseMark {
+						sp.markBits[w] |= bit
+					}
+					sp.nalloc++
+					if next := cur + 1; next < sp.nelems {
+						sp.freeCur = next
+					} else {
+						sp.freeCur = 0
+					}
+					if sp.nalloc >= sp.nelems {
+						gcActiveSpan[cls][ns] = nil
+					}
+					gcLiveBytes += uint64(sp.elemSize)
+					gcTotalAlloc += uint64(sp.elemSize)
+					gcTotalAllocs++
+					return unsafe.Add(sp.base, uintptr(cur)*sp.elemSize)
+				}
+			}
+		}
 	}
-	spanBytes, ok := gcAlignPage(size)
-	if !ok {
-		rtOOM()
-	}
-	gcMaybeTrigger(spanBytes)
-	return gcAllocLarge(size, ns)
+	return gcAllocObjectSlow(size, ns)
 }

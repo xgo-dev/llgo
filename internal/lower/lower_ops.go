@@ -372,6 +372,32 @@ func (fl *funcLowerer) lowerValue(v goir.Value) error {
 		for i := range args {
 			args[i] = fl.coerceToWord(v.Arg(i), fl.getVal(v.ArgID(i)))
 		}
+		if len(args) == 3 {
+			// Unsigned comparisons catch negative low/high AND low>high OR high>cap in 3 ops.
+			badLo := fl.lirFn.AddValue(fl.curBlk, lir.OpICmp, fl.tl.i1T, lir.ICmpUGT, "", args[0], args[1])
+			badHi := fl.lirFn.AddValue(fl.curBlk, lir.OpICmp, fl.tl.i1T, lir.ICmpUGT, "", args[1], args[2])
+			oob := fl.lirFn.AddValue(fl.curBlk, lir.OpOr, fl.tl.i1T, 0, "", badLo, badHi)
+			bTrap := fl.lirFn.AddBlock()
+			bOK := fl.lirFn.AddBlock()
+			fl.lirFn.SetBlock(fl.curBlk, lir.BlockIf, []ssa.ValueID{oob}, []ssa.BlockID{bTrap, bOK})
+			pCall := fl.lirFn.AddValue(bTrap, lir.OpCall, fl.tl.voidT, 0, "runtime.checkSliceBounds", args...)
+			fl.lirFn.Value(pCall).SetPos(v.Pos())
+			if fl.hasDefer {
+				fl.markSafepoint(pCall, nil)
+				bNorm := fl.lirFn.AddBlock()
+				bLPad := fl.lirFn.AddBlock()
+				fl.lirFn.SetBlock(bTrap, lir.BlockInvoke, []ssa.ValueID{pCall}, []ssa.BlockID{bNorm, bLPad})
+				fl.lirFn.SetBlock(bNorm, lir.BlockUnreachable, nil, nil)
+				ex := fl.lirFn.AddValue(bLPad, lir.OpLandingPad, fl.tl.ptrT, 0, "__llgo_eh_personality")
+				ent := fl.lirFn.AddValue(bLPad, lir.OpCall, fl.tl.voidT, 0, "__llgo_eh_enter_lpad", fl.ehSlot, ex)
+				fl.lirFn.Value(ent).AddFlags(lir.FlagNoUnwind)
+				fl.routeUnwindToDeferDrain(bLPad, ex)
+			} else {
+				fl.lirFn.SetBlock(bTrap, lir.BlockUnreachable, nil, nil)
+			}
+			fl.curBlk = bOK
+			return nil
+		}
 		_ = fl.lirFn.AddValue(fl.curBlk, lir.OpCall, fl.tl.voidT, 0, "runtime.checkSliceBounds", args...)
 		return nil
 
@@ -635,6 +661,7 @@ func (fl *funcLowerer) lowerValue(v goir.Value) error {
 		}
 		szVal := fl.lirFn.AddValue(fl.curBlk, lir.OpConstInt, fl.tl.wordT, sz, "")
 		callID := fl.lirFn.AddValue(fl.curBlk, lir.OpCall, fl.tl.ptrT, 0, "runtime.coroAllocFrame", szVal)
+		fl.lirFn.Value(callID).AddFlags(lir.FlagNoUnwind)
 		fl.markSafepoint(callID, nil)
 		resTypes := fl.dataResultTypes(v)
 		if len(resTypes) > 0 {
@@ -649,6 +676,7 @@ func (fl *funcLowerer) lowerValue(v goir.Value) error {
 		args = append(args, stateVal)
 		args = append(args, fl.resolveArgs(v)...)
 		callID := fl.lirFn.AddValue(fl.curBlk, lir.OpCall, fl.tl.voidT, 0, "runtime.coroSuspend", args...)
+		fl.lirFn.Value(callID).AddFlags(lir.FlagNoUnwind)
 		fl.markSafepoint(callID, nil)
 		return nil
 

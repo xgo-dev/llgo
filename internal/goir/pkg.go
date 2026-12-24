@@ -67,16 +67,46 @@ func (e *EmbedBlob) SetData(b []byte) {
 	e.hasDigest = true
 }
 
+// EscapeCallEdge records one unresolved direct-call parameter-flow edge so
+// Stage 3 IPA can propagate EscapeSummary across package boundaries using
+// metadata alone (zero IR decoding).
+type EscapeCallEdge struct {
+	Callee        string   // Direct call target symbol
+	ArgParamMasks []uint64 // ArgParamMasks[j] bit k: caller param k flows into callee arg j
+	RetEscapes    bool     // Callee return value escapes locally in caller
+	RetMutated    bool     // Callee return value is mutated locally in caller
+	RetSlotMask   uint64   // Bit r: callee return value flows into caller return slot r
+}
+
 // LocalEscape records intra-procedural parameter and closure-environment escape masks
 // extracted in Stage 2 and propagated to a whole-program fixed point by Stage 3 IPA.
 // ReadOnlyParamMask and RetSlotParamMasks preserve llgo2's cross-package precision
 // for non-inlined calls (zero-copy `[]byte(s)` and per-return-slot pointer flow).
 type LocalEscape struct {
-	NoEscapeParamMask    uint64   // Bit k: param k does not locally escape
-	ReadOnlyParamMask    uint64   // Bit k: callee never mutates memory reachable via param k
-	RetAliasParamMask    uint64   // Bit k: param k only aliases into return values (coarse union)
-	RetSlotParamMasks    []uint64 // RetSlotParamMasks[r] bit k: param k may flow into return slot r
-	EnvFieldNoEscapeMask uint64   // Bit f: closure .env field f does not locally escape
+	NoEscapeParamMask    uint64           // Bit k: param k does not locally escape
+	ReadOnlyParamMask    uint64           // Bit k: callee never mutates memory reachable via param k
+	RetAliasParamMask    uint64           // Bit k: param k only aliases into return values (coarse union)
+	RetSlotParamMasks    []uint64         // RetSlotParamMasks[r] bit k: param k may flow into return slot r
+	EnvFieldNoEscapeMask uint64           // Bit f: closure .env field f does not locally escape
+	BaseNoEscapeMask     uint64           `json:",omitempty"` // NoEscapeParamMask before conservative CallEdges fallback
+	BaseReadOnlyMask     uint64           `json:",omitempty"` // ReadOnlyParamMask before conservative CallEdges fallback
+	BaseRetAliasMask     uint64           `json:",omitempty"` // RetAliasParamMask before conservative CallEdges fallback
+	BaseRetSlotMasks     []uint64         `json:",omitempty"` // RetSlotParamMasks before conservative CallEdges fallback
+	CallEdges            []EscapeCallEdge `json:",omitempty"` // Unresolved direct-call edges for Stage 3 IPA propagation
+}
+
+func cloneLocalEscape(le LocalEscape) LocalEscape {
+	le.RetSlotParamMasks = slices.Clone(le.RetSlotParamMasks)
+	le.BaseRetSlotMasks = slices.Clone(le.BaseRetSlotMasks)
+	if len(le.CallEdges) > 0 {
+		edges := make([]EscapeCallEdge, len(le.CallEdges))
+		for i, e := range le.CallEdges {
+			e.ArgParamMasks = slices.Clone(e.ArgParamMasks)
+			edges[i] = e
+		}
+		le.CallEdges = edges
+	}
+	return le
 }
 
 // FuncSummary captures local per-function facts needed by Stage 3 pure-metadata IPA.
@@ -124,7 +154,7 @@ func cloneFuncSummary(fs FuncSummary) FuncSummary {
 	fs.DataRefs = slices.Clone(fs.DataRefs)
 	fs.DirectCalls = slices.Clone(fs.DirectCalls)
 	fs.IfaceCallSlots = slices.Clone(fs.IfaceCallSlots)
-	fs.Escape.RetSlotParamMasks = slices.Clone(fs.Escape.RetSlotParamMasks)
+	fs.Escape = cloneLocalEscape(fs.Escape)
 	return fs
 }
 

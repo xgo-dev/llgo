@@ -136,8 +136,9 @@ func markCrossSuspendAllocs(
 		}
 	}
 
-	// Mark native-stack candidate allocations (OpAlloc, OpHeapAlloc, OpMapMake)
-	// whose derived values cross a suspend site or live in a suspending loop.
+	// Mark native-stack candidate allocations (OpAlloc, OpHeapAlloc, OpMapMake,
+	// OpSliceMake, OpMakeIface, OpMakeClosure) whose derived values cross a
+	// suspend site or live in a suspending loop.
 	if len(visited) < nVals {
 		visited = make([]int32, nVals)
 		*visitGen = 0
@@ -150,7 +151,8 @@ func markCrossSuspendAllocs(
 			continue
 		}
 		op := fn.Value(allocID).Op()
-		if op != goir.OpAlloc && op != goir.OpHeapAlloc && op != goir.OpMapMake {
+		if op != goir.OpAlloc && op != goir.OpHeapAlloc && op != goir.OpMapMake &&
+			op != goir.OpSliceMake && op != goir.OpMakeIface && op != goir.OpMakeClosure {
 			continue
 		}
 
@@ -163,8 +165,14 @@ func markCrossSuspendAllocs(
 			}
 		}
 		if inSuspendLoop {
-			escapes[allocID] = true
-			continue
+			// Preserve conservative heap placement for explicit OpHeapAlloc inside
+			// suspending loops, but allow pure stack OpAlloc temporaries (such as
+			// struct/array composite literals) whose derived values stay strictly
+			// within allocBlk with zero intervening suspend sites.
+			if op != goir.OpAlloc || !isSameBlockTempNoSuspend(fn, allocID, allocBlk, isSuspend, flowsTo) {
+				escapes[allocID] = true
+				continue
+			}
 		}
 
 		*visitGen++
@@ -224,4 +232,83 @@ func isSuspendSite(
 	default:
 		return false
 	}
+}
+
+// isSameBlockTempNoSuspend reports whether stack OpAlloc allocID and every
+// forward-reachable derived value are defined and used strictly within
+// allocBlk with no suspend site occurring between allocID and its last use.
+func isSameBlockTempNoSuspend(
+	fn goir.Func,
+	allocID ssa.ValueID,
+	allocBlk ssa.BlockID,
+	isSuspend []bool,
+	flowsTo [][]ssa.ValueID,
+) bool {
+	derived := map[ssa.ValueID]bool{allocID: true}
+	work := []ssa.ValueID{allocID}
+	for head := 0; head < len(work); head++ {
+		cur := work[head]
+		if fn.ValueBlock(cur) != allocBlk {
+			return false
+		}
+		for _, nxt := range flowsTo[cur] {
+			if !derived[nxt] {
+				if fn.ValueBlock(nxt) != allocBlk {
+					return false
+				}
+				derived[nxt] = true
+				work = append(work, nxt)
+			}
+		}
+	}
+
+	b := fn.Block(allocBlk)
+	allocPos := -1
+	lastPos := -1
+	for vi := range b.NumValues() {
+		vid := b.ValueID(vi)
+		if vid == allocID {
+			allocPos = vi
+			lastPos = vi
+		}
+		if derived[vid] && vi > lastPos {
+			lastPos = vi
+		}
+		v := fn.Value(vid)
+		for ai := range v.NumArgs() {
+			if derived[v.ArgID(ai)] && vi > lastPos {
+				lastPos = vi
+				break
+			}
+		}
+	}
+	if allocPos < 0 {
+		return false
+	}
+	// Ensure no block outside allocBlk uses any derived value (including terminators).
+	for bi := range fn.NumBlocks() {
+		ob := fn.BlockAt(bi)
+		for ci := range ob.NumControls() {
+			if derived[ob.Control(ci)] {
+				return false
+			}
+		}
+		if ssa.BlockID(bi) == allocBlk {
+			continue
+		}
+		for vi := range ob.NumValues() {
+			v := ob.Value(vi)
+			for ai := range v.NumArgs() {
+				if derived[v.ArgID(ai)] {
+					return false
+				}
+			}
+		}
+	}
+	for vi := allocPos + 1; vi <= lastPos; vi++ {
+		if isSuspend[b.ValueID(vi)] {
+			return false
+		}
+	}
+	return true
 }

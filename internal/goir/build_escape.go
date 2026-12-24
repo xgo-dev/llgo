@@ -43,8 +43,9 @@ func paramBitMask(n int) uint64 {
 
 // analyzeLocalEscape computes sound intra-procedural LocalEscape masks over f's
 // SSA graph (NoEscapeParamMask, ReadOnlyParamMask, RetAliasParamMask,
-// RetSlotParamMasks, and EnvFieldNoEscapeMask).
-func analyzeLocalEscape(p *Package, f Func) LocalEscape {
+// RetSlotParamMasks, and EnvFieldNoEscapeMask). When knownCallee is non-nil,
+// intra-package direct calls consult already-computed callee summaries.
+func analyzeLocalEscape(p *Package, f Func, knownCallee map[string]LocalEscape) LocalEscape {
 	sig := f.Sig()
 	nParams := min(sig.NumParams(), 64)
 	allParams := paramBitMask(nParams)
@@ -155,9 +156,44 @@ func analyzeLocalEscape(p *Package, f Func) LocalEscape {
 						po = valParamOrigin(v.ArgID(0))
 						eo = valEnvOrigin(v.ArgID(0))
 					}
-				case OpMakeTuple, OpMakeIface, OpMakeClosure, OpSliceAppend,
+				case OpSliceAppend:
+					if v.NumArgs() > 0 {
+						a0 := v.ArgID(0)
+						po = valParamOrigin(a0)
+						eo = valEnvOrigin(a0)
+						elemHasPtrs := true
+						if st := v.Arg(0).Type(); st.Kind() == TypeSlice {
+							elemHasPtrs = st.Elem().HasPointers()
+						}
+						if elemHasPtrs {
+							for k := 1; k < v.NumArgs(); k++ {
+								a := v.ArgID(k)
+								po |= valParamOrigin(a)
+								eo |= valEnvOrigin(a)
+							}
+						}
+					}
+				case OpCall:
+					if knownCallee != nil {
+						if ce, ok := knownCallee[v.SymName()]; ok {
+							for k := range v.NumArgs() {
+								if k < 64 && ce.RetAliasParamMask&(1<<k) != 0 {
+									a := v.ArgID(k)
+									po |= valParamOrigin(a)
+									eo |= valEnvOrigin(a)
+								}
+							}
+							break
+						}
+					}
+					for k := range v.NumArgs() {
+						a := v.ArgID(k)
+						po |= valParamOrigin(a)
+						eo |= valEnvOrigin(a)
+					}
+				case OpMakeTuple, OpMakeIface, OpMakeClosure,
 					OpAtomic, OpIntrinsic, OpLLVMIntrinsic,
-					OpCall, OpCallIndirect, OpIfaceCall, OpForeignCall, OpPyCall:
+					OpCallIndirect, OpIfaceCall, OpForeignCall, OpPyCall:
 					for k := range v.NumArgs() {
 						a := v.ArgID(k)
 						po |= valParamOrigin(a)
@@ -188,12 +224,41 @@ func analyzeLocalEscape(p *Package, f Func) LocalEscape {
 								root = r
 							}
 						}
+					case OpCall:
+						if v.Type().HasPointers() {
+							if knownCallee != nil {
+								if ce, ok := knownCallee[src.SymName()]; ok {
+									slot := int(v.AuxInt())
+									if slot >= 0 && slot < len(ce.RetSlotParamMasks) {
+										mask := ce.RetSlotParamMasks[slot]
+										for k := range src.NumArgs() {
+											if k < 64 && mask&(1<<k) != 0 {
+												a := src.ArgID(k)
+												po |= valParamOrigin(a)
+												eo |= valEnvOrigin(a)
+											}
+										}
+										break
+									}
+									if len(ce.RetSlotParamMasks) == 0 && ce.RetAliasParamMask == 0 {
+										break
+									}
+								}
+							}
+							po = paramOrigin[src.ID()]
+							eo = envOrigin[src.ID()]
+						}
 					case OpMapLookup, OpMapIterInit, OpMapIterNext, OpSliceAppend, OpSliceMake,
 						OpMakeClosure, OpAtomic, OpIntrinsic, OpLLVMIntrinsic,
-						OpCall, OpCallIndirect, OpIfaceCall, OpForeignCall, OpPyCall:
+						OpCallIndirect, OpIfaceCall, OpForeignCall, OpPyCall:
 						if v.Type().HasPointers() {
 							po = paramOrigin[src.ID()]
 							eo = envOrigin[src.ID()]
+						}
+					default:
+						if src.Type().Kind() == TypeStruct && v.Type().HasPointers() {
+							po = valParamOrigin(src.ID())
+							eo = valEnvOrigin(src.ID())
 						}
 					}
 				case OpPhi:
@@ -291,6 +356,7 @@ func analyzeLocalEscape(p *Package, f Func) LocalEscape {
 	if nResults > 0 {
 		retSlots = make([]uint64, nResults)
 	}
+	hasUnresolvedCall := false
 
 	for bi := range f.NumBlocks() {
 		blk := f.BlockAt(bi)
@@ -327,13 +393,20 @@ func analyzeLocalEscape(p *Package, f Func) LocalEscape {
 					envEscapes |= valEnvOrigin(v.ArgID(1)) | valEnvOrigin(v.ArgID(2))
 				}
 			case OpSliceAppend:
-				for k := range v.NumArgs() {
-					a := v.ArgID(k)
-					if k == 0 {
-						mutated |= paramOrigin[a]
+				if v.NumArgs() > 0 {
+					dst := v.ArgID(0)
+					mutated |= paramOrigin[dst]
+					elemHasPtrs := true
+					if st := v.Arg(0).Type(); st.Kind() == TypeSlice {
+						elemHasPtrs = st.Elem().HasPointers()
 					}
-					escapes |= valParamOrigin(a)
-					envEscapes |= valEnvOrigin(a)
+					if elemHasPtrs && localRoot[dst] == ssa.NoValue {
+						for k := 1; k < v.NumArgs(); k++ {
+							a := v.ArgID(k)
+							escapes |= valParamOrigin(a)
+							envEscapes |= valEnvOrigin(a)
+						}
+					}
 				}
 			case OpConvert:
 				if v.NumArgs() > 0 && v.Arg(0).Type().HasPointers() && v.Type().Kind() == TypeUintptr {
@@ -354,20 +427,44 @@ func analyzeLocalEscape(p *Package, f Func) LocalEscape {
 					escapes |= valParamOrigin(a)
 					envEscapes |= valEnvOrigin(a)
 				}
-			case OpCall, OpCallIndirect, OpIfaceCall, OpForeignCall, OpPyCall, OpGoSpawn, OpDeferPush:
-				noEscapeCallee := false
-				if v.Op() == OpCall {
-					if callee := p.Func(v.SymName()); callee.Valid() && callee.Policy()&PolicyNoEscape != 0 {
-						noEscapeCallee = true
+			case OpCall:
+				if callee := p.Func(v.SymName()); callee.Valid() && callee.Policy()&PolicyNoEscape != 0 {
+					for k := range v.NumArgs() {
+						mutated |= paramOrigin[v.ArgID(k)]
+					}
+					break
+				}
+				if knownCallee != nil {
+					if ce, ok := knownCallee[v.SymName()]; ok {
+						for k := range v.NumArgs() {
+							a := v.ArgID(k)
+							if k >= 64 || ce.ReadOnlyParamMask&(1<<k) == 0 {
+								mutated |= paramOrigin[a]
+							}
+							if k >= 64 || ce.NoEscapeParamMask&(1<<k) == 0 {
+								escapes |= valParamOrigin(a)
+								envEscapes |= valEnvOrigin(a)
+							}
+						}
+						break
 					}
 				}
 				for k := range v.NumArgs() {
 					a := v.ArgID(k)
-					mutated |= valParamOrigin(a)
-					if !noEscapeCallee {
-						escapes |= valParamOrigin(a)
-						envEscapes |= valEnvOrigin(a)
+					pm := valParamOrigin(a)
+					if pm != 0 {
+						hasUnresolvedCall = true
 					}
+					mutated |= paramOrigin[a]
+					escapes |= pm
+					envEscapes |= valEnvOrigin(a)
+				}
+			case OpCallIndirect, OpIfaceCall, OpForeignCall, OpPyCall, OpGoSpawn, OpDeferPush:
+				for k := range v.NumArgs() {
+					a := v.ArgID(k)
+					mutated |= paramOrigin[a]
+					escapes |= valParamOrigin(a)
+					envEscapes |= valEnvOrigin(a)
 				}
 			}
 		}
@@ -393,11 +490,15 @@ func analyzeLocalEscape(p *Package, f Func) LocalEscape {
 		retSlots = retSlots[:end]
 	}
 
-	return LocalEscape{
+	le := LocalEscape{
 		NoEscapeParamMask:    allParams &^ escapes,
 		ReadOnlyParamMask:    allParams &^ mutated,
 		RetAliasParamMask:    retAlias & allParams,
 		RetSlotParamMasks:    retSlots,
 		EnvFieldNoEscapeMask: paramBitMask(envFieldsCount) &^ envEscapes,
 	}
+	if hasUnresolvedCall {
+		populateEscapeCallEdges(p, f, knownCallee, allParams, nResults, &le)
+	}
+	return le
 }

@@ -1,0 +1,285 @@
+package goir
+
+import (
+	"fmt"
+	"go/ast"
+	"go/constant"
+	"go/token"
+	gotypes "go/types"
+)
+
+func (fl *funcLowerer) lowerCompositeLit(x *ast.CompositeLit, heapAlloc bool) int {
+	litGoT := fl.exprConcreteType(x)
+	litTID := fl.b.types.lower(litGoT)
+	intTID := fl.b.types.basic(TypeInt)
+
+	switch u := gotypes.Unalias(litGoT).Underlying().(type) {
+	case *gotypes.Struct:
+		if !heapAlloc && len(x.Elts) == 0 {
+			return fl.emitZeroValue(litTID)
+		}
+		type fieldInit struct {
+			idx int
+			tid TypeID
+			val int
+			pos token.Pos
+		}
+		inits := make([]fieldInit, 0, len(x.Elts))
+		for i, elt := range x.Elts {
+			var fIdx int
+			var valExpr ast.Expr
+			if kv, ok := elt.(*ast.KeyValueExpr); ok {
+				keyID := kv.Key.(*ast.Ident)
+				fIdx = -1
+				for fi := range u.NumFields() {
+					if u.Field(fi).Name() == keyID.Name {
+						fIdx = fi
+						break
+					}
+				}
+				valExpr = kv.Value
+			} else {
+				fIdx = i
+				valExpr = elt
+			}
+			if fIdx < 0 || fIdx >= u.NumFields() {
+				continue
+			}
+			fGoT := fl.substType(u.Field(fIdx).Type())
+			fTID := fl.b.types.lower(fGoT)
+			val := fl.lowerExprAs(valExpr, fGoT)
+			inits = append(inits, fieldInit{idx: fIdx, tid: fTID, val: val, pos: elt.Pos()})
+		}
+		var ptr int
+		if heapAlloc {
+			ptr = fl.emitHeapAlloc(litTID, x.Pos())
+		} else {
+			ptr = fl.emitAllocInCurBlock(litTID, litGoT).ptrVal
+			fl.emitMemTuple(OpMemZero, 0, 0, 0, 0, nil, x.Pos(), ptr)
+		}
+		for _, fi := range inits {
+			fPtr := fl.emit(irVal{
+				op:     OpFieldAddr,
+				typeID: fl.b.types.ptrTo(fi.tid),
+				args:   []int{ptr},
+				auxInt: int64(fi.idx),
+				pos:    fi.pos,
+				slotID: -1,
+			})
+			fl.emitStore(fPtr, fi.val, fi.pos)
+		}
+		if heapAlloc {
+			return ptr
+		}
+		return fl.emitLoad(litTID, ptr, x.Pos())
+
+	case *gotypes.Array:
+		if !heapAlloc && len(x.Elts) == 0 {
+			return fl.emitZeroValue(litTID)
+		}
+		elemGoT := fl.substType(u.Elem())
+		elemTID := fl.b.types.lower(elemGoT)
+		elemPtrTID := fl.b.types.ptrTo(elemTID)
+		type arrInit struct {
+			idx int64
+			val int
+			pos token.Pos
+		}
+		inits := make([]arrInit, 0, len(x.Elts))
+		curIdx := int64(0)
+		for _, elt := range x.Elts {
+			valExpr := elt
+			if kv, ok := elt.(*ast.KeyValueExpr); ok {
+				if tv, ok := fl.b.info.Types[kv.Key]; ok && tv.Value != nil {
+					curIdx, _ = constant.Int64Val(constant.ToInt(tv.Value))
+				}
+				valExpr = kv.Value
+			}
+			val := fl.lowerExprAs(valExpr, elemGoT)
+			inits = append(inits, arrInit{idx: curIdx, val: val, pos: elt.Pos()})
+			curIdx++
+		}
+		var ptr int
+		if heapAlloc {
+			ptr = fl.emitHeapAlloc(litTID, x.Pos())
+		} else {
+			ptr = fl.emitAllocInCurBlock(litTID, litGoT).ptrVal
+			fl.emitMemTuple(OpMemZero, 0, 0, 0, 0, nil, x.Pos(), ptr)
+		}
+		for _, ai := range inits {
+			idxV := fl.emitConstInt(intTID, ai.idx)
+			ePtr := fl.emit(irVal{op: OpIndexAddr, typeID: elemPtrTID, args: []int{ptr, idxV}, pos: ai.pos, slotID: -1})
+			fl.emitStore(ePtr, ai.val, ai.pos)
+		}
+		if heapAlloc {
+			return ptr
+		}
+		return fl.emitLoad(litTID, ptr, x.Pos())
+
+	case *gotypes.Slice:
+		elemGoT := fl.substType(u.Elem())
+		elemTID := fl.b.types.lower(elemGoT)
+		elemPtrTID := fl.b.types.ptrTo(elemTID)
+
+		// Compute slice length accounting for keyed indices.
+		var maxLen int64
+		var curIdx int64
+		indices := make([]int64, len(x.Elts))
+		valExprs := make([]ast.Expr, len(x.Elts))
+		for i, elt := range x.Elts {
+			valExpr := elt
+			if kv, ok := elt.(*ast.KeyValueExpr); ok {
+				if tv, ok := fl.b.info.Types[kv.Key]; ok && tv.Value != nil {
+					curIdx, _ = constant.Int64Val(constant.ToInt(tv.Value))
+				}
+				valExpr = kv.Value
+			}
+			indices[i] = curIdx
+			valExprs[i] = valExpr
+			curIdx++
+			if curIdx > maxLen {
+				maxLen = curIdx
+			}
+		}
+
+		lenV := fl.emitConstInt(intTID, maxLen)
+		res, _ := fl.emitMemTuple(OpSliceMake, 0, 0, litTID, 0, []TypeID{litTID}, x.Pos(), lenV, lenV)
+		slVal := res[0]
+		if len(x.Elts) > 0 {
+			basePtr := fl.emit(irVal{op: OpSlicePtr, typeID: elemPtrTID, args: []int{slVal}, pos: x.Pos(), slotID: -1})
+			for i, valExpr := range valExprs {
+				val := fl.lowerExprAs(valExpr, elemGoT)
+				idxV := fl.emitConstInt(intTID, indices[i])
+				ePtr := fl.emit(irVal{op: OpIndexAddr, typeID: elemPtrTID, args: []int{basePtr, idxV}, pos: valExpr.Pos(), slotID: -1})
+				fl.emitStore(ePtr, val, valExpr.Pos())
+			}
+		}
+		if heapAlloc {
+			ptr := fl.emitHeapAlloc(litTID, x.Pos())
+			fl.emitStore(ptr, slVal, x.Pos())
+			return ptr
+		}
+		return slVal
+
+	case *gotypes.Map:
+		hintV := fl.emitConstInt(intTID, int64(len(x.Elts)))
+		res, _ := fl.emitMemTuple(OpMapMake, 0, 0, litTID, 0, []TypeID{litTID}, x.Pos(), hintV)
+		mVal := res[0]
+		keyGoT := fl.substType(u.Key())
+		valGoT := fl.substType(u.Elem())
+		for _, elt := range x.Elts {
+			kv, ok := elt.(*ast.KeyValueExpr)
+			if !ok {
+				continue
+			}
+			k := fl.lowerExprAs(kv.Key, keyGoT)
+			v := fl.lowerExprAs(kv.Value, valGoT)
+			fl.emitMemTuple(OpMapAssign, 0, 0, 0, 0, nil, elt.Pos(), mVal, k, v)
+		}
+		if heapAlloc {
+			ptr := fl.emitHeapAlloc(litTID, x.Pos())
+			fl.emitStore(ptr, mVal, x.Pos())
+			return ptr
+		}
+		return mVal
+	}
+
+	val := fl.emitZeroValue(litTID)
+	if heapAlloc {
+		ptr := fl.emitHeapAlloc(litTID, x.Pos())
+		fl.emitStore(ptr, val, x.Pos())
+		return ptr
+	}
+	return val
+}
+
+func (fl *funcLowerer) lowerFuncLit(lit *ast.FuncLit) int {
+	fl.nextLitIdx++
+	litSym := fmt.Sprintf("%s$func%d", fl.sym, fl.nextLitIdx)
+	litSig := fl.substType(fl.exprConcreteType(lit)).(*gotypes.Signature)
+	litTID := fl.b.types.lower(litSig)
+
+	// Collect free local variables captured by lit (in deterministic AST order).
+	freeVars := fl.collectFreeVars(lit)
+	litPol := fl.b.basePkgPolicy() | (fl.policy & PolicyLinkOnce)
+	if len(freeVars) == 0 {
+		_ = fl.b.buildFuncBody(litSym, litSig, nil, lit, litPol, fl.subst, nil)
+		return fl.emit(irVal{
+			op:     OpFuncAddr,
+			typeID: litTID,
+			auxSym: fl.b.internSym(litSym),
+			pos:    lit.Pos(),
+			slotID: -1,
+		})
+	}
+
+	captures := make([]closureCapture, len(freeVars))
+	capArgs := make([]int, len(freeVars))
+	for i, fv := range freeVars {
+		vGoT := fl.substType(fv.Type())
+		vTID := fl.b.types.lower(vGoT)
+		ptrTID := fl.b.types.ptrTo(vTID)
+		cellPtr := fl.varAddr(fv, lit.Pos())
+
+		// Promote captured local stack alloca to heap cell in-place (preserving its
+		// lexical/loop block so per-iteration captures get distinct heap cells).
+		if sid, ok := fl.varSlot[fv]; ok {
+			fl.promoteSlotToHeap(sid)
+		}
+
+		captures[i] = closureCapture{v: fv, goType: vGoT, ptrTID: ptrTID}
+		capArgs[i] = cellPtr
+	}
+
+	_ = fl.b.buildFuncBody(litSym, litSig, nil, lit, litPol, fl.subst, captures)
+	res, _ := fl.emitMemTuple(OpMakeClosure, 0, fl.b.internSym(litSym), 0, 0, []TypeID{litTID}, lit.Pos(), capArgs...)
+	return res[0]
+}
+
+func (fl *funcLowerer) collectFreeVars(lit *ast.FuncLit) []*gotypes.Var {
+	litScope := fl.b.info.Scopes[lit.Type]
+	seen := make(map[*gotypes.Var]bool)
+	var out []*gotypes.Var
+
+	isLocalToLit := func(v *gotypes.Var) bool {
+		if litScope == nil {
+			return false
+		}
+		for sc := v.Parent(); sc != nil; sc = sc.Parent() {
+			if sc == litScope {
+				return true
+			}
+		}
+		return false
+	}
+
+	ast.Inspect(lit.Body, func(n ast.Node) bool {
+		id, ok := n.(*ast.Ident)
+		if !ok {
+			return true
+		}
+		v, ok := fl.b.info.Uses[id].(*gotypes.Var)
+		if !ok || v == nil || seen[v] {
+			return true
+		}
+		if isPackageVar(v) || v.Parent() == nil || isLocalToLit(v) {
+			return true
+		}
+		// Only capture variables live in the enclosing function (or already captured by it).
+		if _, known := fl.varPtr[v]; known {
+			seen[v] = true
+			out = append(out, v)
+		}
+		return true
+	})
+	return out
+}
+
+// recordBoxedImpl registers a concrete-to-interface boxing event for Stage 2 RawSummary.BoxedImpls.
+func (b *pkgBuilder) recordBoxedImpl(concreteTID, ifaceTID TypeID, concreteGoT gotypes.Type) {
+	if _, ok := b.boxedConcrete[concreteTID]; !ok {
+		b.boxedConcrete[concreteTID] = concreteGoT
+		b.enqueueBoxedGenericMethods(concreteGoT)
+	}
+	b.boxedTargets[boxedPair{concrete: concreteTID, iface: ifaceTID}] = struct{}{}
+}

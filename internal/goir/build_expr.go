@@ -674,3 +674,59 @@ func (fl *funcLowerer) lowerShortCircuit(x *ast.BinaryExpr) int {
 	resT := fl.exprConcreteType(x)
 	return fl.emitAssignConvert(res, gotypes.Typ[gotypes.Bool], resT, x.Pos())
 }
+
+// tryExtractSmallStructField reads a value-only struct field chain via pure
+// OpSelectN projections when baseExpr is a non-pointer struct <= 64 bytes and
+// no step dereferences a pointer. Keeping reads address-free lets runMem2Reg
+// promote small structs (e.g. reflect.Value, addressableValue) to SSA values.
+func (fl *funcLowerer) tryExtractSmallStructField(baseExpr ast.Expr, indices []int, pos token.Pos) (int, gotypes.Type, bool) {
+	if len(indices) == 0 {
+		return 0, nil, false
+	}
+	baseGoT := fl.exprConcreteType(baseExpr)
+	if _, ok := gotypes.Unalias(baseGoT).Underlying().(*gotypes.Struct); !ok {
+		return 0, nil, false
+	}
+	baseTID := fl.b.types.lower(baseGoT)
+	fl.b.types.drainPending()
+	baseT := fl.b.pkg.Type(baseTID)
+	if baseT.Kind() != TypeStruct || baseT.Size() < 0 || baseT.Size() > 64 {
+		return 0, nil, false
+	}
+	// Pre-validate every step BEFORE lowering baseExpr (never evaluate baseExpr twice
+	// and never emit OpSelectN if the lowered struct field type differs from Go type).
+	curGoT := baseGoT
+	curT := baseT
+	stepTIDs := make([]TypeID, len(indices))
+	for i, idx := range indices {
+		st, ok := gotypes.Unalias(curGoT).Underlying().(*gotypes.Struct)
+		if !ok || idx < 0 || idx >= st.NumFields() || curT.Kind() != TypeStruct || idx >= curT.NumFields() {
+			return 0, nil, false
+		}
+		fGoT := fl.substType(st.Field(idx).Type())
+		wantTID := fl.b.types.lower(fGoT)
+		fl.b.types.drainPending()
+		gotTID := curT.Field(idx).TypeID
+		if !typesIdentical(fl.b.pkg.Type(gotTID), fl.b.pkg.Type(wantTID)) {
+			return 0, nil, false
+		}
+		stepTIDs[i] = gotTID
+		curGoT = fGoT
+		curT = fl.b.pkg.Type(gotTID)
+	}
+	cur := fl.lowerExpr(baseExpr)
+	if !typesIdentical(fl.b.pkg.Type(fl.vals[cur].typeID), baseT) {
+		cur = fl.emitAssignConvert(cur, baseGoT, baseGoT, pos)
+	}
+	for i, idx := range indices {
+		cur = fl.emit(irVal{
+			op:     OpSelectN,
+			typeID: stepTIDs[i],
+			args:   []int{cur},
+			auxInt: int64(idx),
+			pos:    pos,
+			slotID: -1,
+		})
+	}
+	return cur, curGoT, true
+}

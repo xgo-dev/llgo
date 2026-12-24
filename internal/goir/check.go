@@ -315,14 +315,23 @@ func checkFunc(f Func) error {
 					return fmt.Errorf("goir: %s %s OpSelectN must be pure with 1 arg", f.Sym(), vid)
 				}
 				srcT := v.Arg(0).Type()
-				if !srcT.IsTuple() {
-					return fmt.Errorf("goir: %s %s OpSelectN arg has type %s, want tuple", f.Sym(), vid, srcT)
-				}
-				if vd.auxInt < 0 || vd.auxInt >= int64(srcT.NumTupleElems()) {
-					return fmt.Errorf("goir: %s %s OpSelectN index %d out of range [0, %d)", f.Sym(), vid, vd.auxInt, srcT.NumTupleElems())
-				}
-				if !typesIdentical(v.Type(), srcT.TupleElem(int(vd.auxInt))) {
-					return fmt.Errorf("goir: %s %s OpSelectN[%d] type mismatch", f.Sym(), vid, vd.auxInt)
+				switch {
+				case srcT.IsTuple():
+					if vd.auxInt < 0 || vd.auxInt >= int64(srcT.NumTupleElems()) {
+						return fmt.Errorf("goir: %s %s OpSelectN index %d out of range [0, %d)", f.Sym(), vid, vd.auxInt, srcT.NumTupleElems())
+					}
+					if !typesIdentical(v.Type(), srcT.TupleElem(int(vd.auxInt))) {
+						return fmt.Errorf("goir: %s %s OpSelectN[%d] type mismatch", f.Sym(), vid, vd.auxInt)
+					}
+				case srcT.Kind() == TypeStruct:
+					if vd.auxInt < 0 || vd.auxInt >= int64(srcT.NumFields()) {
+						return fmt.Errorf("goir: %s %s OpSelectN field %d out of range [0, %d)", f.Sym(), vid, vd.auxInt, srcT.NumFields())
+					}
+					if !typesIdentical(v.Type(), srcT.pkg.Type(srcT.Field(int(vd.auxInt)).TypeID)) {
+						return fmt.Errorf("goir: %s %s OpSelectN[%d] field type mismatch", f.Sym(), vid, vd.auxInt)
+					}
+				default:
+					return fmt.Errorf("goir: %s %s OpSelectN arg has type %s, want tuple or struct", f.Sym(), vid, srcT)
 				}
 			}
 		}
