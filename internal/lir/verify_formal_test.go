@@ -429,4 +429,90 @@ func TestFormalGroup1LIRInvokeAndLandingPadInvariants(t *testing.T) {
 			t.Fatal("VerifyAggregateLimit failed to reject out-of-range operand ID without panicking")
 		}
 	})
+
+	t.Run("Mutant_ScalarWidthSpoofingRejected", func(t *testing.T) {
+		// Exact counterexample: registering PhysI64 with spoofed size=1, align=1 and
+		// building [9]i64 (true width 72B, spoofed 9B) returned from OpInlineAsm
+		// MUST be rejected by both CGU.Verify() and VerifyAggregateLimit(64).
+		cgu := lir.NewCGU("formal.lir.spoofed_i64", 8)
+		fakeI64 := cgu.AddType(lir.PhysI64, 1, 1)
+		arr9 := cgu.AddArrayType(fakeI64, 9)
+		f := cgu.AddFunc(lir.FuncSpec{
+			Sym: "formal.lir.SpoofedI64Asm",
+			Sig: lir.FuncSig{Results: []lir.TypeID{arr9}},
+		})
+		b0 := f.AddBlock()
+		v := f.AddValue(b0, lir.OpInlineAsm, arr9, 0, "")
+		f.SetBlock(b0, lir.BlockRet, []ssa.ValueID{v}, nil)
+
+		if err := cgu.Verify(); err == nil {
+			t.Fatal("CGU.Verify failed to reject spoofed 1-byte PhysI64")
+		}
+		if err := cgu.VerifyAggregateLimit(64); err == nil {
+			t.Fatal("VerifyAggregateLimit(64) failed to reject [9]i64 built from spoofed 1-byte PhysI64")
+		}
+
+		// Every fixed-width scalar kind rejects mismatched storage size.
+		for _, tc := range []struct {
+			kind    lir.PhysKind
+			badSize int64
+		}{
+			{lir.PhysI1, 2},
+			{lir.PhysI8, 4},
+			{lir.PhysI16, 1},
+			{lir.PhysI32, 2},
+			{lir.PhysI64, 4},
+			{lir.PhysF32, 8},
+			{lir.PhysF64, 4},
+		} {
+			bad := lir.NewCGU("formal.lir.bad_scalar", 8)
+			_ = bad.AddType(tc.kind, tc.badSize, 1)
+			if err := bad.Verify(); err == nil {
+				t.Fatalf("CGU.Verify accepted %s with mismatched size %d", tc.kind, tc.badSize)
+			}
+		}
+
+		// Target-specific alignment remains allowed when storage size is exact
+		// (e.g., ILP32 386 aligns PhysI64 and PhysF64 to 4 bytes while keeping size 8).
+		ok32 := lir.NewCGU("formal.lir.ok_i64_align4", 4)
+		_ = ok32.AddType(lir.PhysI64, 8, 4)
+		_ = ok32.AddType(lir.PhysF64, 8, 4)
+		if err := ok32.Verify(); err != nil {
+			t.Fatalf("CGU.Verify rejected valid ILP32 8-byte/4-align i64/f64: %v", err)
+		}
+	})
+
+	t.Run("Mutant_ZeroLaneVectorRejected", func(t *testing.T) {
+		// Exact counterexample: registering PhysVec via AddType(PhysVec, 0, 4)
+		// leaves arrayLen == 0 and must be rejected; valid AddVecType(i32, 4) passes.
+		bad := lir.NewCGU("formal.lir.zero_lane_vec", 8)
+		_ = bad.AddType(lir.PhysI32, 4, 4)
+		_ = bad.AddType(lir.PhysVec, 0, 4)
+		if err := bad.Verify(); err == nil {
+			t.Fatal("CGU.Verify failed to reject zero-lane PhysVec")
+		}
+		if err := bad.VerifyAggregateLimit(64); err == nil {
+			t.Fatal("VerifyAggregateLimit failed to reject zero-lane PhysVec")
+		}
+
+		badSize := lir.NewCGU("formal.lir.zero_lane_vec_16", 8)
+		_ = badSize.AddType(lir.PhysI32, 4, 4)
+		_ = badSize.AddType(lir.PhysVec, 16, 16)
+		if err := badSize.Verify(); err == nil {
+			t.Fatal("CGU.Verify failed to reject zero-lane 16-byte PhysVec")
+		}
+
+		okVec := lir.NewCGU("formal.lir.valid_vec", 8)
+		i32 := okVec.AddType(lir.PhysI32, 4, 4)
+		v4i32 := okVec.AddVecType(i32, 4)
+		if okVec.Type(v4i32).Size() != 16 || okVec.Type(v4i32).ArrayLen() != 4 {
+			t.Fatalf("AddVecType(i32, 4) produced unexpected size=%d lanes=%d", okVec.Type(v4i32).Size(), okVec.Type(v4i32).ArrayLen())
+		}
+		if err := okVec.Verify(); err != nil {
+			t.Fatalf("CGU.Verify rejected valid <4 x i32> vector: %v", err)
+		}
+		if err := okVec.VerifyAggregateLimit(64); err != nil {
+			t.Fatalf("VerifyAggregateLimit rejected valid <4 x i32> vector: %v", err)
+		}
+	})
 }

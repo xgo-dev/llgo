@@ -182,6 +182,58 @@ const (
 	OpResume     // Re-propagate uncaught foreign/Go exception
 )
 
+// Value flags stored in Value.Flags.
+const (
+	FlagVolatile uint32 = 1 << iota
+	FlagInBounds
+	FlagMustTail
+	FlagNoUnwind
+	FlagGuardedWPD
+	FlagLikely
+	FlagUnlikely
+	FlagInlined
+)
+
+// Integer comparison predicates stored in OpICmp.AuxInt.
+const (
+	ICmpEQ int64 = iota
+	ICmpNE
+	ICmpSLT
+	ICmpSLE
+	ICmpSGT
+	ICmpSGE
+	ICmpULT
+	ICmpULE
+	ICmpUGT
+	ICmpUGE
+)
+
+// Floating-point comparison predicates stored in OpFCmp.AuxInt.
+const (
+	FCmpOEQ int64 = iota
+	FCmpONE
+	FCmpOLT
+	FCmpOLE
+	FCmpOGT
+	FCmpOGE
+)
+
+// Atomic memory orderings stored in OpAtomic*/OpFence.AuxInt.
+const (
+	AtomicUnordered int64 = iota
+	AtomicMonotonic
+	AtomicAcquire
+	AtomicRelease
+	AtomicAcqRel
+	AtomicSeqCst
+)
+
+// Relocation kinds stored in Reloc.Kind.
+const (
+	RelocAbsPtr uint8 = 1
+	RelocRel32  uint8 = 2
+)
+
 // BlockKind classifies physical basic-block terminators (mirroring cmd/compile/internal/ssa.BlockKind).
 type BlockKind uint8
 

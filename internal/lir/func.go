@@ -8,6 +8,14 @@ import (
 	"github.com/xgo-dev/llgo/internal/ssa"
 )
 
+// ValueID and BlockID alias internal/ssa IDs so LIR producers (such as
+// internal/reflectdata and internal/dwarfgen) can reference physical SSA IDs
+// without directly importing internal/ssa.
+type ValueID = ssa.ValueID
+type BlockID = ssa.BlockID
+
+const NoValue = ssa.NoValue
+
 type Value struct {
 	ID      ssa.ValueID
 	BlockID ssa.BlockID
@@ -22,14 +30,72 @@ type Value struct {
 	fn      *Func
 }
 
-func (v *Value) String() string          { return v.ID.String() }
-func (v *Value) Type() PhysType          { return v.fn.cgu.Type(v.TypeID) }
-func (v *Value) NumArgs() int            { return int(v.argLen) }
-func (v *Value) ArgID(i int) ssa.ValueID { return v.fn.args[v.argOff : v.argOff+uint32(v.argLen)][i] }
-func (v *Value) Arg(i int) *Value        { return v.fn.Value(v.ArgID(i)) }
+func (v *Value) live() *Value {
+	if v.fn != nil && v.ID != ssa.NoValue && uint64(v.ID) < uint64(len(v.fn.values)) {
+		return &v.fn.values[v.ID]
+	}
+	return v
+}
+
+func (v *Value) String() string { return v.ID.String() }
+func (v *Value) Type() PhysType { return v.fn.cgu.Type(v.live().TypeID) }
+func (v *Value) Block() *Block  { return v.fn.Block(v.live().BlockID) }
+func (v *Value) NumArgs() int   { return int(v.live().argLen) }
+func (v *Value) ArgID(i int) ssa.ValueID {
+	lv := v.live()
+	return v.fn.args[lv.argOff : lv.argOff+uint32(lv.argLen)][i]
+}
+func (v *Value) Arg(i int) *Value         { return v.fn.Value(v.ArgID(i)) }
+func (v *Value) HasFlag(flag uint32) bool { return v.live().Flags&flag != 0 }
+
+// SetFlags replaces the instruction flag bitmask on v (reallocation-safe).
+func (v *Value) SetFlags(flags uint32) {
+	lv := v.live()
+	lv.Flags = flags
+	if lv != v {
+		v.Flags = flags
+	}
+}
+
+// AddFlags sets additional instruction flag bits on v (reallocation-safe).
+func (v *Value) AddFlags(flags uint32) {
+	lv := v.live()
+	lv.Flags |= flags
+	if lv != v {
+		v.Flags = lv.Flags
+	}
+}
+
+// ClearFlags clears instruction flag bits on v (reallocation-safe).
+func (v *Value) ClearFlags(flags uint32) {
+	lv := v.live()
+	lv.Flags &^= flags
+	if lv != v {
+		v.Flags = lv.Flags
+	}
+}
+
+// SetPos updates the source position attached to v (reallocation-safe).
+func (v *Value) SetPos(pos token.Pos) {
+	lv := v.live()
+	lv.Pos = pos
+	if lv != v {
+		v.Pos = pos
+	}
+}
+
+// SetArgs replaces the operand list of v (reallocation-safe, e.g. for OpPhi wiring).
+func (v *Value) SetArgs(args ...ssa.ValueID) {
+	v.fn.SetValueArgs(v.ID, args...)
+	if lv := v.live(); lv != v {
+		v.argOff = lv.argOff
+		v.argLen = lv.argLen
+	}
+}
 
 type Block struct {
 	id       ssa.BlockID
+	fn       *Func
 	preds    []ssa.BlockID
 	succs    []ssa.BlockID
 	values   []ssa.ValueID
@@ -40,19 +106,37 @@ type Block struct {
 
 var _ ssa.BlockView = (*Block)(nil)
 
+func (b *Block) live() *Block {
+	if b.fn != nil && uint64(b.id) < uint64(len(b.fn.blocks)) {
+		return &b.fn.blocks[b.id]
+	}
+	return b
+}
+
 func (b *Block) String() string            { return b.id.String() }
 func (b *Block) BlockID() ssa.BlockID      { return b.id }
-func (b *Block) Kind() BlockKind           { return b.kind }
-func (b *Block) NumPreds() int             { return len(b.preds) }
-func (b *Block) Pred(i int) ssa.BlockID    { return b.preds[i] }
-func (b *Block) NumSuccs() int             { return len(b.succs) }
-func (b *Block) Succ(i int) ssa.BlockID    { return b.succs[i] }
-func (b *Block) NumValues() int            { return len(b.values) }
-func (b *Block) ValueID(i int) ssa.ValueID { return b.values[i] }
-func (b *Block) NumControls() int          { return len(b.controls) }
-func (b *Block) Control(i int) ssa.ValueID { return b.controls[i] }
-func (b *Block) NumSwitchCases() int       { return len(b.swCases) }
-func (b *Block) SwitchCase(i int) int64    { return b.swCases[i] }
+func (b *Block) Kind() BlockKind           { return b.live().kind }
+func (b *Block) NumPreds() int             { return len(b.live().preds) }
+func (b *Block) Pred(i int) ssa.BlockID    { return b.live().preds[i] }
+func (b *Block) NumSuccs() int             { return len(b.live().succs) }
+func (b *Block) Succ(i int) ssa.BlockID    { return b.live().succs[i] }
+func (b *Block) NumValues() int            { return len(b.live().values) }
+func (b *Block) ValueID(i int) ssa.ValueID { return b.live().values[i] }
+func (b *Block) Value(i int) *Value        { return b.fn.Value(b.ValueID(i)) }
+func (b *Block) NumControls() int          { return len(b.live().controls) }
+func (b *Block) Control(i int) ssa.ValueID { return b.live().controls[i] }
+func (b *Block) NumSwitchCases() int       { return len(b.live().swCases) }
+func (b *Block) SwitchCase(i int) int64    { return b.live().swCases[i] }
+
+// AddValue appends an instruction to b and returns its *Value handle.
+func (b *Block) AddValue(op Op, typeID TypeID, auxInt int64, auxSym string, args ...ssa.ValueID) *Value {
+	return b.fn.Value(b.fn.AddValue(b.id, op, typeID, auxInt, auxSym, args...))
+}
+
+// Set sets b's write-once terminator (see Func.SetBlock).
+func (b *Block) Set(kind BlockKind, controls []ssa.ValueID, succs []ssa.BlockID, swCases ...int64) {
+	b.fn.SetBlock(b.id, kind, controls, succs, swCases...)
+}
 
 type Func struct {
 	Spec   FuncSpec
@@ -78,6 +162,7 @@ func (f *Func) IsPhi(v ssa.ValueID) bool           { return f.values[v].Op == Op
 
 func (f *Func) Entry() *Block               { return &f.blocks[0] }
 func (f *Func) Block(id ssa.BlockID) *Block { return &f.blocks[id] }
+func (f *Func) BlockAt(i int) *Block        { return &f.blocks[ssa.BlockID(i)] }
 func (f *Func) Value(id ssa.ValueID) *Value { return &f.values[id] }
 func (f *Func) DomTree() *ssa.DomTree       { return ssa.BuildDomTree(f) }
 func (f *Func) Liveness(track func(ssa.ValueID) bool) *ssa.Liveness {
@@ -88,8 +173,13 @@ func (f *Func) Verify() error { return checkFunc(f) }
 // AddBlock appends a basic block to f and returns its BlockID.
 func (f *Func) AddBlock() ssa.BlockID {
 	id := ssa.BlockID(len(f.blocks))
-	f.blocks = append(f.blocks, Block{id: id})
+	f.blocks = append(f.blocks, Block{id: id, fn: f})
 	return id
+}
+
+// NewBlock appends a basic block to f and returns its *Block handle.
+func (f *Func) NewBlock() *Block {
+	return f.Block(f.AddBlock())
 }
 
 // AddValue appends an instruction to block blk and returns its ValueID.
@@ -123,6 +213,30 @@ func (f *Func) AddValue(blk ssa.BlockID, op Op, typeID TypeID, auxInt int64, aux
 	})
 	f.blocks[blk].values = append(f.blocks[blk].values, id)
 	return id
+}
+
+// SetValueArgs replaces the operand list of an existing instruction id (used
+// to wire OpPhi operands once CFG edges are established).
+func (f *Func) SetValueArgs(id ssa.ValueID, args ...ssa.ValueID) {
+	if id == ssa.NoValue || uint64(id) >= uint64(len(f.values)) {
+		panic("lir: Func.SetValueArgs ValueID out of range")
+	}
+	if len(args) > math.MaxUint16 {
+		panic("lir: Func.SetValueArgs operand count exceeds uint16 limit (65535)")
+	}
+	if uint64(len(f.args))+uint64(len(args)) > uint64(math.MaxUint32) {
+		panic("lir: Func.SetValueArgs operand arena exceeds uint32 capacity")
+	}
+	v := &f.values[id]
+	if len(args) == 0 {
+		v.argOff = 0
+		v.argLen = 0
+		return
+	}
+	argOff := uint32(len(f.args))
+	f.args = append(f.args, args...)
+	v.argOff = argOff
+	v.argLen = uint16(len(args))
 }
 
 // SetBlock sets block blk's terminator (write-once during monotonic Stage 6

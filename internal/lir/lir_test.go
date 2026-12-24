@@ -288,7 +288,7 @@ func TestAddValueArgLimitAndRelocBounds(t *testing.T) {
 		Sym:    "demo.relocBad",
 		TypeID: i32,
 		Data:   []byte{0, 0, 0, 0},
-		Relocs: []Reloc{{Offset: 4, Sym: "demo.target", Kind: 2}},
+		Relocs: []Reloc{{Offset: 4, Sym: "demo.target", Kind: RelocRel32}},
 	})
 	if err := cgu.Verify(); err == nil {
 		t.Fatal("CGU.Verify() must reject 4-byte Rel32 starting at offset 4 on a 4-byte global")
@@ -356,5 +356,61 @@ func BenchmarkVerifyAggregateLimit4096(b *testing.B) {
 		if err := cgu.VerifyAggregateLimit(64); err != nil {
 			b.Fatal(err)
 		}
+	}
+}
+
+func TestOOPBlockAndValueMutatorsSurviveArenaGrowth(t *testing.T) {
+	cgu := NewCGU("demo.oop", 8)
+	i1 := cgu.AddType(PhysI1, 1, 1)
+	i64 := cgu.AddType(PhysI64, 8, 8)
+	fn := cgu.AddFunc(FuncSpec{
+		Sym: "demo.OOP",
+		Sig: FuncSig{
+			Params:  []ParamSpec{{TypeID: i1}},
+			Results: []TypeID{i64},
+		},
+	})
+
+	b0 := fn.NewBlock()
+	bLeft := fn.NewBlock()
+	bRight := fn.NewBlock()
+	bJoin := fn.NewBlock()
+
+	cond := b0.AddValue(OpParam, i1, 0, "cond")
+	c11 := bLeft.AddValue(OpConstInt, i64, 11, "")
+	c22 := bRight.AddValue(OpConstInt, i64, 22, "")
+	phi := bJoin.AddValue(OpPhi, i64, 0, "")
+
+	// Force both f.values and f.blocks arenas to reallocate while holding earlier handles.
+	for range 128 {
+		_ = bLeft.AddValue(OpConstInt, i64, 1, "")
+	}
+	for range 32 {
+		dead := fn.NewBlock()
+		dead.Set(BlockUnreachable, nil, nil)
+	}
+
+	b0.Set(BlockIf, []ssa.ValueID{cond.ID}, []ssa.BlockID{bLeft.BlockID(), bRight.BlockID()})
+	bLeft.Set(BlockPlain, nil, []ssa.BlockID{bJoin.BlockID()})
+	bRight.Set(BlockPlain, nil, []ssa.BlockID{bJoin.BlockID()})
+	phi.SetArgs(c11.ID, c22.ID)
+	phi.SetFlags(FlagLikely)
+	phi.AddFlags(FlagInlined)
+	phi.ClearFlags(FlagLikely)
+	phi.SetPos(42)
+	bJoin.Set(BlockRet, []ssa.ValueID{phi.ID}, nil)
+
+	if err := cgu.Verify(); err != nil {
+		t.Fatalf("CGU.Verify failed: %v", err)
+	}
+	livePhi := fn.Value(phi.ID)
+	if !livePhi.HasFlag(FlagInlined) || livePhi.HasFlag(FlagLikely) {
+		t.Fatalf("expected FlagInlined set and FlagLikely cleared, got %#x", livePhi.Flags)
+	}
+	if livePhi.Pos != 42 || livePhi.Block().BlockID() != bJoin.BlockID() {
+		t.Fatalf("unexpected livePhi metadata: pos=%d block=%s", livePhi.Pos, livePhi.Block())
+	}
+	if fn.BlockAt(int(bJoin.BlockID())).Value(0).ID != phi.ID {
+		t.Fatalf("BlockAt/Value lookup mismatch")
 	}
 }
