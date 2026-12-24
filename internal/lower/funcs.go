@@ -1,6 +1,7 @@
 package lower
 
 import (
+	"encoding/binary"
 	"fmt"
 	"strconv"
 	"strings"
@@ -28,6 +29,13 @@ func isWasmTarget(spec *target.Spec) bool {
 	return spec.GOARCH == "wasm" || spec.GOARCH == "wasm32" || spec.GOARCH == "wasm64" ||
 		spec.GOOS == "wasip1" || spec.GOOS == "js" ||
 		strings.HasPrefix(strings.ToLower(spec.Triple), "wasm")
+}
+
+func isFreestandingOrWasmTarget(spec *target.Spec) bool {
+	if isWasmTarget(spec) {
+		return true
+	}
+	return spec != nil && (spec.GOOS == "none" || spec.GOOS == "baremetal")
 }
 
 type pkgLowerer struct {
@@ -87,6 +95,67 @@ func (pl *pkgLowerer) internFuncVal(fnSym string) string {
 	return sym
 }
 
+// internStackMapHdrRTTI emits a LinkOnceODR abi.Type descriptor for a
+// stack-allocated Go 1.24+ internal/runtime/maps.Map header whose GCData
+// bitmap marks strictly the single dirPtr word (word 2 on 64-bit, word 3 on
+// 32-bit) so ShadowFrame.Ranges keeps the map backing directory/group live
+// without scanning non-pointer integer header fields.
+func (pl *pkgLowerer) internStackMapHdrRTTI() string {
+	const sym = "rtti.llgo.stackmap_hdr"
+	if pl.seenGlobals[sym] {
+		return sym
+	}
+	ws := pl.tl.wordSize
+	const gcSym = "rtti.llgo.stackmap_hdr.gcdata"
+	var maskByte byte
+	var hdrSize, ptrBytes, abiSize, gcDataOff int64
+	if ws == 8 {
+		hdrSize, ptrBytes, abiSize, gcDataOff = 48, 24, 48, 32
+		maskByte = 0x04 // maps.Map.dirPtr at byte offset 16 (word 2)
+	} else {
+		hdrSize, ptrBytes, abiSize, gcDataOff = 32, 16, 32, 20
+		maskByte = 0x08 // maps.Map.dirPtr at byte offset 12 (word 3)
+	}
+	if !pl.seenGlobals[gcSym] {
+		pl.seenGlobals[gcSym] = true
+		pl.cgu.Globals = append(pl.cgu.Globals, lir.Global{
+			Sym:     gcSym,
+			TypeID:  pl.cgu.AddArrayType(pl.tl.i8T, 1),
+			Linkage: lir.LinkOnceODR,
+			Vis:     lir.VisHidden,
+			Const:   true,
+			Align:   1,
+			Data:    []byte{maskByte},
+		})
+	}
+	data := make([]byte, abiSize)
+	if ws == 8 {
+		binary.LittleEndian.PutUint64(data[0:8], uint64(hdrSize))
+		binary.LittleEndian.PutUint64(data[8:16], uint64(ptrBytes))
+		data[21] = 8
+		data[22] = 8
+		data[23] = 25 // abi.Struct
+	} else {
+		binary.LittleEndian.PutUint32(data[0:4], uint32(hdrSize))
+		binary.LittleEndian.PutUint32(data[4:8], uint32(ptrBytes))
+		data[13] = 4
+		data[14] = 4
+		data[15] = 25 // abi.Struct
+	}
+	pl.seenGlobals[sym] = true
+	pl.cgu.Globals = append(pl.cgu.Globals, lir.Global{
+		Sym:     sym,
+		TypeID:  pl.cgu.AddArrayType(pl.tl.i8T, abiSize),
+		Linkage: lir.LinkOnceODR,
+		Vis:     lir.VisHidden,
+		Const:   true,
+		Align:   int32(ws),
+		Data:    data,
+		Relocs:  []lir.Reloc{{Offset: gcDataOff, Sym: gcSym, Kind: lir.RelocAbsPtr}},
+	})
+	return sym
+}
+
 func (pl *pkgLowerer) addGlobal(g lir.Global) string {
 	base := g.Sym
 	sym := base
@@ -143,11 +212,12 @@ type pendingPhi struct {
 }
 
 type mapOpSlots struct {
-	key     ssa.ValueID
-	agg     ssa.ValueID
-	iter    ssa.ValueID
-	iterKey ssa.ValueID
-	iterVal ssa.ValueID
+	stackMap ssa.ValueID
+	key      ssa.ValueID
+	agg      ssa.ValueID
+	iter     ssa.ValueID
+	iterKey  ssa.ValueID
+	iterVal  ssa.ValueID
 }
 
 type funcLowerer struct {

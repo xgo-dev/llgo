@@ -28,6 +28,7 @@ func lowerIntoImpl(work *goir.Package, facts *ipa.ProgramFacts, opts Options) er
 
 	origCount := work.NumFuncs()
 	liveSet := computeCoroLiveFuncs(work, facts)
+	deadSusp := computeDeadMethodMaySuspend(work, facts, liveSet)
 	var helpers *coroHelpers
 
 	for fi := range origCount {
@@ -44,7 +45,15 @@ func lowerIntoImpl(work *goir.Package, facts *ipa.ProgramFacts, opts Options) er
 			// primitives must never be coroutine-split themselves.
 			continue
 		}
-		if !lookupFuncMaySuspend(work, facts, fn.Sym()) {
+		if deadSusp != nil {
+			if ms, isDead := deadSusp[fn.Sym()]; isDead {
+				if !ms {
+					continue
+				}
+			} else if !lookupFuncMaySuspend(work, facts, fn.Sym()) {
+				continue
+			}
+		} else if !lookupFuncMaySuspend(work, facts, fn.Sym()) {
 			// Proven non-suspending: skip with zero cloning!
 			continue
 		}
@@ -123,8 +132,110 @@ func isCoroExportedMethodSym(sym string) bool {
 	if idx < 0 || idx+2 >= len(sym) {
 		return false
 	}
-	c := sym[idx+2]
+	mname := sym[idx+2:]
+	if strings.ContainsAny(mname, "$./()") {
+		return false
+	}
+	c := mname[0]
 	return c >= 'A' && c <= 'Z'
+}
+
+// computeDeadMethodMaySuspend computes an intra-package MaySuspend fixed point
+// for functions retained solely for reflection method tables (HasFunc && !Reachable).
+// Because IPA stores conservative unknownFuncFacts (MaySuspend=true) for
+// unreachable symbols to keep SliceHash independent of dead code, evaluating
+// these reflect-retained functions locally avoids emitting bogus $resume state
+// machines for pure arithmetic/getter methods (e.g. math/big.Float.Abs/Copy).
+func computeDeadMethodMaySuspend(pkg *goir.Package, facts *ipa.ProgramFacts, liveSet map[string]bool) map[string]bool {
+	if pkg == nil || facts == nil || facts.ProgramCaps().PluginHostOpenWorld {
+		return nil
+	}
+	pkgPath := pkg.PkgPath()
+	if pkgPath == "" || pkgPath == "runtime" || pkg.Policy().SeedAllFuncsInReach() || facts.IsSharedStdPkg(pkgPath) {
+		return nil
+	}
+	deadFuncs := make(map[string]goir.Func)
+	for fi := range pkg.NumFuncs() {
+		fn := pkg.FuncAt(fi)
+		if !fn.Valid() || !fn.IsDefined() {
+			continue
+		}
+		sym := fn.Sym()
+		if liveSet != nil && !liveSet[sym] {
+			continue
+		}
+		if facts.HasFunc(sym) && !facts.Func(sym).Reachable() {
+			deadFuncs[sym] = fn
+		}
+	}
+	if len(deadFuncs) == 0 {
+		return nil
+	}
+	maySusp := make(map[string]bool, len(deadFuncs))
+	callersOf := make(map[string][]string, len(deadFuncs))
+	var queue []string
+	mark := func(sym string) {
+		if !maySusp[sym] {
+			maySusp[sym] = true
+			queue = append(queue, sym)
+		}
+	}
+	for sym, fn := range deadFuncs {
+		maySusp[sym] = false
+		for bi := range fn.NumBlocks() {
+			b := fn.BlockAt(bi)
+			for vi := range b.NumValues() {
+				v := fn.Value(b.ValueID(vi))
+				switch v.Op() {
+				case goir.OpChanSend, goir.OpChanRecv, goir.OpChanSelect:
+					if !v.HasFlag(goir.FlagNonBlock) {
+						mark(sym)
+					}
+				case goir.OpCoroSuspend:
+					mark(sym)
+				case goir.OpPreemptCheck:
+					if !fn.SuppressLoopPreempt() {
+						mark(sym)
+					}
+				case goir.OpIfaceCall:
+					if facts.IsSharedStdPkg(pkgPath) || facts.IfaceSlotForPkg(pkgPath, v.SymName()).MaySuspend() {
+						mark(sym)
+					}
+				case goir.OpCallIndirect:
+					if v.HasFlag(goir.FlagDirectCall) || v.NumArgs() == 0 ||
+						facts.FuncSigMaySuspendForPkg(pkgPath, goir.CanonicalFuncSigKey(v.Arg(0).Type())) {
+						mark(sym)
+					}
+				case goir.OpCall, goir.OpDeferPush:
+					callee := v.SymName()
+					if callee == "" {
+						if v.Op() == goir.OpDeferPush && v.NumArgs() > 0 {
+							if !facts.FuncSigMaySuspendForPkg(pkgPath, goir.CanonicalFuncSigKey(v.Arg(0).Type())) {
+								continue
+							}
+						}
+						mark(sym)
+						continue
+					}
+					if callee == SymRuntimeTLSPtr || callee == SymRuntimeCoroFreeFrame {
+						continue
+					}
+					if _, isDeadLocal := deadFuncs[callee]; isDeadLocal {
+						callersOf[callee] = append(callersOf[callee], sym)
+					} else if lookupFuncMaySuspend(pkg, facts, callee) {
+						mark(sym)
+					}
+				}
+			}
+		}
+	}
+	for head := 0; head < len(queue); head++ {
+		c := queue[head]
+		for _, caller := range callersOf[c] {
+			mark(caller)
+		}
+	}
+	return maySusp
 }
 
 // computeCoroLiveFuncs returns the intra-package live defined-function set when

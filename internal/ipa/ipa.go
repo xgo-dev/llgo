@@ -206,17 +206,18 @@ type factoryCallEdge struct {
 
 // ProgramFacts is the FROZEN, READ-ONLY output of Stage 3 whole-program IPA.
 type ProgramFacts struct {
-	packages        map[string]PkgFacts
-	caps            ProgramCaps
-	funcs           map[string]FuncFacts
-	ifaceSlots      map[string]IfaceSlotFacts
-	factoryMethods  map[FactoryKey]string
-	factoryIdxOnce  sync.Once
-	factoryByCall   map[string][]factorySlotEdge
-	factoryBySlot   map[string][]factoryCallEdge // Pre-sorted by call for deterministic hashing
-	inlineSummaries map[string]goir.FuncSummary  // Frozen summaries for InlineCandidate callees (transitive inline closure)
-	pkgSliceHash    map[string][32]byte
-	hasCCallback    bool
+	packages         map[string]PkgFacts
+	caps             ProgramCaps
+	funcs            map[string]FuncFacts
+	ifaceSlots       map[string]IfaceSlotFacts
+	funcSigNoSuspend map[string]bool // Closed-world canonical Go func signatures proven non-suspending
+	factoryMethods   map[FactoryKey]string
+	factoryIdxOnce   sync.Once
+	factoryByCall    map[string][]factorySlotEdge
+	factoryBySlot    map[string][]factoryCallEdge // Pre-sorted by call for deterministic hashing
+	inlineSummaries  map[string]goir.FuncSummary  // Frozen summaries for InlineCandidate callees (transitive inline closure)
+	pkgSliceHash     map[string][32]byte
+	hasCCallback     bool
 }
 
 // unknownFuncFacts is the conservative fallback returned for any symbol
@@ -286,6 +287,16 @@ func (p *ProgramFacts) IfaceSlotForPkg(pkgPath, slotKey string) IfaceSlotFacts {
 	return p.ifaceSlots[slotKey]
 }
 
+// FuncSigMaySuspendForPkg reports whether a typed Go OpCallIndirect with
+// canonical signature sigKey inside pkgPath may suspend. Shared stdlib packages,
+// open-world hosts, and unknown signatures conservatively return true.
+func (p *ProgramFacts) FuncSigMaySuspendForPkg(pkgPath, sigKey string) bool {
+	if p == nil || sigKey == "" || p.caps.PluginHostOpenWorld || p.IsSharedStdPkg(pkgPath) {
+		return true
+	}
+	return !p.funcSigNoSuspend[sigKey]
+}
+
 // FactoryMethodForPkg returns the factory-devirtualized target permitted when
 // compiling pkgPath (always false for shared stdlib packages).
 func (p *ProgramFacts) FactoryMethodForPkg(pkgPath, callSym, slotKey string) (string, bool) {
@@ -320,6 +331,8 @@ func (p *ProgramFacts) InlineCandidate(sym string) (goir.FuncSummary, bool) {
 	fs.DataRefs = slices.Clone(fs.DataRefs)
 	fs.DirectCalls = slices.Clone(fs.DirectCalls)
 	fs.IfaceCallSlots = slices.Clone(fs.IfaceCallSlots)
+	fs.FuncValSigs = slices.Clone(fs.FuncValSigs)
+	fs.IndirectCallSigs = slices.Clone(fs.IndirectCallSigs)
 	fs.Escape.RetSlotParamMasks = slices.Clone(fs.Escape.RetSlotParamMasks)
 	return fs, true
 }

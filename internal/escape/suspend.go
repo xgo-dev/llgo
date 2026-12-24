@@ -215,15 +215,13 @@ func isSuspendSite(
 		if facts.IsSharedStdPkg(pkg.PkgPath()) || facts.ProgramCaps().PluginHostOpenWorld {
 			return true
 		}
-		sf := facts.IfaceSlotForPkg(pkg.PkgPath(), v.SymName())
-		if mono, ok := sf.MonomorphicTarget(); ok {
-			return facts.Func(mono).MaySuspend()
+		return facts.IfaceSlotForPkg(pkg.PkgPath(), v.SymName()).MaySuspend()
+	case goir.OpCallIndirect:
+		if v.HasFlag(goir.FlagDirectCall) || v.NumArgs() == 0 {
+			return true
 		}
-		if bi, ok := sf.BimorphicTargets(); ok {
-			return facts.Func(bi[0]).MaySuspend() || facts.Func(bi[1]).MaySuspend()
-		}
-		return true
-	case goir.OpCallIndirect, goir.OpChanSend, goir.OpChanRecv, goir.OpChanSelect:
+		return facts.FuncSigMaySuspendForPkg(pkg.PkgPath(), goir.CanonicalFuncSigKey(v.Arg(0).Type()))
+	case goir.OpChanSend, goir.OpChanRecv, goir.OpChanSelect:
 		return true
 	case goir.OpPreemptCheck:
 		return !fn.SuppressLoopPreempt()

@@ -27,7 +27,7 @@ import (
 )
 
 const (
-	driverConfigRevision     = "llgo-driver-v20"
+	driverConfigRevision     = "llgo-driver-v21"
 	diskFrontendCacheVersion = 7
 )
 

@@ -17,7 +17,7 @@ var (
 )
 
 const (
-	planCodecVersion uint32 = 2
+	planCodecVersion uint32 = 3
 	maxCodecItems           = 1 << 20 // 1M items safety bound against corrupt/hostile payloads
 )
 
@@ -110,6 +110,12 @@ func (p *ProgramFacts) MarshalBinary() ([]byte, error) {
 		if err := w.escapeSummary(sf.escape); err != nil {
 			return nil, err
 		}
+	}
+
+	// funcSigNoSuspend (sorted slice of proven non-suspending canonical func sigs).
+	noSuspSigs := slices.Sorted(maps.Keys(p.funcSigNoSuspend))
+	if err := w.strSlice(noSuspSigs); err != nil {
+		return nil, err
 	}
 
 	// factoryMethods (sorted by CallSym, then SlotKey).
@@ -313,6 +319,18 @@ func UnmarshalProgramFacts(data []byte) (*ProgramFacts, error) {
 		p.ifaceSlots[k] = sf
 	}
 
+	// funcSigNoSuspend.
+	noSuspSigs, err := r.strSlice()
+	if err != nil {
+		return nil, err
+	}
+	if len(noSuspSigs) > 0 {
+		p.funcSigNoSuspend = make(map[string]bool, len(noSuspSigs))
+		for _, sk := range noSuspSigs {
+			p.funcSigNoSuspend[sk] = true
+		}
+	}
+
 	// factoryMethods (each entry >= 3 * 4B string lengths = 12B).
 	nFact, err := r.countMinBytes(12)
 	if err != nil {
@@ -454,6 +472,20 @@ func (w *binWriter) funcSummary(fs goir.FuncSummary) error {
 		return err
 	}
 	if err := w.strSlice(fs.IfaceCallSlots); err != nil {
+		return err
+	}
+	if err := w.count(len(fs.FuncValSigs)); err != nil {
+		return err
+	}
+	for _, fvt := range fs.FuncValSigs {
+		if err := w.str(fvt.SigKey); err != nil {
+			return err
+		}
+		if err := w.str(fvt.TargetSym); err != nil {
+			return err
+		}
+	}
+	if err := w.strSlice(fs.IndirectCallSigs); err != nil {
 		return err
 	}
 	w.bool(fs.HasIndirectCall)
@@ -629,6 +661,24 @@ func (r *binReader) funcSummary() (goir.FuncSummary, error) {
 		return fs, err
 	}
 	if fs.IfaceCallSlots, err = r.strSlice(); err != nil {
+		return fs, err
+	}
+	nFVT, err := r.countMinBytes(8)
+	if err != nil {
+		return fs, err
+	}
+	if nFVT > 0 {
+		fs.FuncValSigs = make([]goir.FuncSigTarget, nFVT)
+		for i := range nFVT {
+			if fs.FuncValSigs[i].SigKey, err = r.str(); err != nil {
+				return fs, err
+			}
+			if fs.FuncValSigs[i].TargetSym, err = r.str(); err != nil {
+				return fs, err
+			}
+		}
+	}
+	if fs.IndirectCallSigs, err = r.strSlice(); err != nil {
 		return fs, err
 	}
 	if fs.HasIndirectCall, err = r.bool(); err != nil {

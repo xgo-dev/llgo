@@ -216,7 +216,11 @@ func isLowerExportedMethodSym(sym string) bool {
 	if idx < 0 || idx+2 >= len(sym) {
 		return false
 	}
-	c := sym[idx+2]
+	mname := sym[idx+2:]
+	if strings.ContainsAny(mname, "$./()") {
+		return false
+	}
+	c := mname[0]
 	return c >= 'A' && c <= 'Z'
 }
 

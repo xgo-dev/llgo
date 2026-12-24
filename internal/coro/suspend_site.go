@@ -591,7 +591,10 @@ func isNonDeferSuspendOp(pkg *goir.Package, pkgPath string, fn goir.Func, v goir
 		}
 		return facts.IfaceSlotForPkg(pkgPath, v.SymName()).MaySuspend()
 	case goir.OpCallIndirect:
-		return true
+		if v.HasFlag(goir.FlagDirectCall) || v.NumArgs() == 0 {
+			return true
+		}
+		return facts.FuncSigMaySuspendForPkg(pkgPath, goir.CanonicalFuncSigKey(v.Arg(0).Type()))
 	case goir.OpChanSend, goir.OpChanRecv, goir.OpChanSelect:
 		return true
 	case goir.OpPreemptCheck:

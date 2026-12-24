@@ -119,7 +119,7 @@ func (s *RawSummary) Digest() [32]byte {
 		}
 	}
 
-	h.Write([]byte("llgo-goir-raw-summary-v2\x00"))
+	h.Write([]byte("llgo-goir-raw-summary-v3\x00"))
 	writeStr(s.PkgPath)
 	writeBool(s.HasCCallback)
 
@@ -170,6 +170,21 @@ func (s *RawSummary) Digest() [32]byte {
 		writeStrSet(f.DataRefs)
 		writeStrSet(f.DirectCalls)
 		writeStrSet(f.IfaceCallSlots)
+		if len(f.FuncValSigs) == 0 {
+			writeU64(0)
+		} else {
+			fvts := slices.Clone(f.FuncValSigs)
+			slices.SortFunc(fvts, func(a, b FuncSigTarget) int {
+				return cmp.Or(cmp.Compare(a.SigKey, b.SigKey), cmp.Compare(a.TargetSym, b.TargetSym))
+			})
+			fvts = slices.Compact(fvts)
+			writeU64(uint64(len(fvts)))
+			for _, fvt := range fvts {
+				writeStr(fvt.SigKey)
+				writeStr(fvt.TargetSym)
+			}
+		}
+		writeStrSet(f.IndirectCallSigs)
 		writeBool(f.HasIndirectCall)
 		writeBool(f.LocalSuspend)
 		writeBool(f.LocalSafepoint)
