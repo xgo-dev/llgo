@@ -21,6 +21,7 @@ const (
 	LinkOnceODR
 	LinkWeak
 	LinkAvailableExternally
+	LinkWeakODR
 )
 
 type Visibility uint8
@@ -263,5 +264,26 @@ func (k BlockKind) String() string {
 		return "Unreachable"
 	default:
 		return fmt.Sprintf("BlockKind(%d)", k)
+	}
+}
+
+func (l Linkage) String() string {
+	switch l {
+	case LinkExternal:
+		return "LinkExternal"
+	case LinkInternal:
+		return "LinkInternal"
+	case LinkPrivate:
+		return "LinkPrivate"
+	case LinkOnceODR:
+		return "LinkOnceODR"
+	case LinkWeak:
+		return "LinkWeak"
+	case LinkAvailableExternally:
+		return "LinkAvailableExternally"
+	case LinkWeakODR:
+		return "LinkWeakODR"
+	default:
+		return fmt.Sprintf("Linkage(%d)", l)
 	}
 }

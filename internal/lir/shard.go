@@ -103,8 +103,11 @@ type rawShard struct {
 //     single-owner TLS global) co-locate with their sole referencing code shard;
 //     shared/exported/reloc-referenced globals reside in <id>#data.
 //  5. Cross-shard references to LinkInternal/LinkPrivate definitions promote
-//     cleanly to LinkExternal + VisHidden, with matching Func declarations
-//     materialized in referencing shards.
+//     cleanly to LinkExternal + VisHidden, and cross-shard references to
+//     LinkOnceODR definitions promote to LinkWeakODR (preserving ODR
+//     deduplication and source visibility while preventing LLVM GlobalDCE
+//     from discarding unreferenced-in-shard definitions), with matching
+//     LinkExternal Func declarations materialized in referencing shards.
 //  6. Optional DWARF DebugInfo is filtered per shard: defined subprograms move
 //     exclusively to their owning shard, external declaration subprograms are
 //     retained in each referencing shard that declares them, DebugVar TypeIDs
@@ -320,7 +323,8 @@ func ShardCGU(cgu *CGU, opts ShardOptions) ([]*CGU, error) {
 	}
 
 	// 5. Discover cross-shard references to promote internal/private definitions
-	//    to LinkExternal + VisHidden and collect per-shard required Func decls.
+	//    to LinkExternal + VisHidden and LinkOnceODR definitions to LinkWeakODR,
+	//    and collect per-shard required Func decls.
 	promotedSym := make(map[string]bool)
 	shardNeedDecl := make([]map[string]bool, len(shards))
 	for sIdx := range shards {
@@ -370,9 +374,14 @@ func ShardCGU(cgu *CGU, opts ShardOptions) ([]*CGU, error) {
 			g.TypeID = tr.remap(g.TypeID)
 			g.Data = slices.Clone(g.Data)
 			g.Relocs = slices.Clone(g.Relocs)
-			if promotedSym[g.Sym] && (g.Linkage == LinkInternal || g.Linkage == LinkPrivate) {
-				g.Linkage = LinkExternal
-				g.Vis = VisHidden
+			if promotedSym[g.Sym] {
+				switch g.Linkage {
+				case LinkInternal, LinkPrivate:
+					g.Linkage = LinkExternal
+					g.Vis = VisHidden
+				case LinkOnceODR:
+					g.Linkage = LinkWeakODR
+				}
 			}
 			sc.Globals = append(sc.Globals, g)
 		}
@@ -380,9 +389,14 @@ func ShardCGU(cgu *CGU, opts ShardOptions) ([]*CGU, error) {
 		// Copy defined functions owned by this shard.
 		for _, srcF := range rs.funcs {
 			spec := remapFuncSpec(srcF.Spec, tr)
-			if promotedSym[spec.Sym] && (spec.Linkage == LinkInternal || spec.Linkage == LinkPrivate) {
-				spec.Linkage = LinkExternal
-				spec.Vis = VisHidden
+			if promotedSym[spec.Sym] {
+				switch spec.Linkage {
+				case LinkInternal, LinkPrivate:
+					spec.Linkage = LinkExternal
+					spec.Vis = VisHidden
+				case LinkOnceODR:
+					spec.Linkage = LinkWeakODR
+				}
 			}
 			cloneFuncBody(sc, srcF, spec, tr)
 		}
@@ -405,9 +419,12 @@ func ShardCGU(cgu *CGU, opts ShardOptions) ([]*CGU, error) {
 					continue
 				}
 				spec := remapFuncSpec(srcF.Spec, tr)
-				if spec.Linkage == LinkInternal || spec.Linkage == LinkPrivate {
+				switch spec.Linkage {
+				case LinkInternal, LinkPrivate:
 					spec.Linkage = LinkExternal
 					spec.Vis = VisHidden
+				case LinkOnceODR, LinkWeakODR:
+					spec.Linkage = LinkExternal
 				}
 				sc.AddFunc(spec)
 			}

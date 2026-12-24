@@ -5,8 +5,9 @@
 //     EXACTLY ONE shard (zero dropped definitions, zero duplicates).
 //  2. Cross-shard reference visibility: every symbol referenced across shards
 //     (OpCall, OpSymAddr, OpLandingPad, Global.Relocs) is externally linkable
-//     (never LinkInternal/LinkPrivate), and every cross-shard Func reference has
-//     a matching declaration in the referencing shard.
+//     and non-discardable (never LinkInternal/LinkPrivate/LinkOnceODR), and
+//     every cross-shard Func reference has a matching declaration in the
+//     referencing shard.
 //  3. Coroutine pair co-location: every (F, F$resume) pair resides in the SAME
 //     shard and F$resume keeps LinkInternal (when only referenced by F).
 //  4. Standalone validity & aggregate gate: every shard independently passes
@@ -119,8 +120,11 @@ func verifyShardPartitionIndependently(orig *lir.CGU, shards []*lir.CGU, aggLimi
 	}
 
 	// Cross-shard reference linkability and Func declaration presence.
+	// LinkOnceODR definitions are discardable by LLVM GlobalDCE when unreferenced
+	// within their owning shard (such as #data), so cross-shard targets must also
+	// be promoted off LinkOnceODR (to LinkWeakODR).
 	isLinkable := func(l lir.Linkage) bool {
-		return l != lir.LinkInternal && l != lir.LinkPrivate
+		return l != lir.LinkInternal && l != lir.LinkPrivate && l != lir.LinkOnceODR
 	}
 	for sIdx, sc := range shards {
 		shardFuncs := make(map[string]bool, len(sc.Funcs))

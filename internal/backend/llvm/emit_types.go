@@ -261,6 +261,8 @@ func llvmDefLinkage(l lir.Linkage) (string, error) {
 		return "linkonce_odr", nil
 	case lir.LinkWeak:
 		return "weak", nil
+	case lir.LinkWeakODR:
+		return "weak_odr", nil
 	case lir.LinkAvailableExternally:
 		return "available_externally", nil
 	default:
