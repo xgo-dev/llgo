@@ -2,6 +2,8 @@ package toolchain
 
 import (
 	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"os"
 	"os/exec"
@@ -12,10 +14,159 @@ import (
 	"github.com/xgo-dev/llgo/target"
 )
 
+type cachedToolStat struct {
+	Path      string `json:"path"`
+	Size      int64  `json:"size"`
+	ModTimeNS int64  `json:"mtime_ns"`
+	IsDir     bool   `json:"is_dir"`
+}
+
+type cachedNativeProbe struct {
+	Version     int              `json:"v"`
+	LLVMConfig  string           `json:"llvm_config"`
+	LLVMVersion string           `json:"llvm_version"`
+	Clang       string           `json:"clang"`
+	ClangXX     string           `json:"clangxx"`
+	Linker      string           `json:"linker"`
+	SDKPath     string           `json:"sdk_path"`
+	EspClang    string           `json:"esp_clang"`
+	Stats       []cachedToolStat `json:"stats"`
+}
+
+const nativeProbeCacheVersion = 1
+
+func nativeProbeCachePath(opts NativeOptions) string {
+	if strings.TrimSpace(opts.CacheDir) == "" {
+		return ""
+	}
+	h := sha256.New()
+	writeHashField(h, "tag", "llgo-native-probe-v1")
+	writeHashField(h, "host_os", runtime.GOOS)
+	writeHashField(h, "host_arch", runtime.GOARCH)
+	writeHashField(h, "explicit_llvm_config", opts.LLVMConfig)
+	if opts.Target != nil {
+		writeHashField(h, "goos", opts.Target.GOOS)
+		writeHashField(h, "goarch", opts.Target.GOARCH)
+		writeHashField(h, "triple", opts.Target.Triple)
+		writeHashField(h, "linker", opts.Target.Linker)
+		writeHashField(h, "caps", fmt.Sprintf("%x", uint64(opts.Target.Caps())))
+	}
+	for _, k := range []string{"LLGO_LLVM_CONFIG", "LLVM_CONFIG", "SDKROOT", "SYSROOT", "LLGO_ESP_CLANG", "PATH"} {
+		writeHashField(h, "env_"+k, os.Getenv(k))
+	}
+	if !probeWellKnownPaths {
+		writeHashField(h, "well_known", "0")
+	}
+	sum := h.Sum(nil)
+	return filepath.Join(filepath.Clean(opts.CacheDir), "toolchain", "native-"+hex.EncodeToString(sum[:12])+".json")
+}
+
+func loadCachedNativeProbe(path string, spec *target.Spec) (*NativeToolchain, bool) {
+	if path == "" {
+		return nil, false
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return nil, false
+	}
+	var rec cachedNativeProbe
+	if err := json.Unmarshal(raw, &rec); err != nil || rec.Version != nativeProbeCacheVersion {
+		return nil, false
+	}
+	if rec.LLVMConfig == "" || rec.Clang == "" || rec.Linker == "" || len(rec.Stats) == 0 {
+		return nil, false
+	}
+	for _, st := range rec.Stats {
+		info, err := os.Stat(st.Path)
+		if err != nil {
+			return nil, false
+		}
+		if info.IsDir() != st.IsDir || info.Size() != st.Size || info.ModTime().UnixNano() != st.ModTimeNS {
+			return nil, false
+		}
+	}
+	nt := &NativeToolchain{
+		LLVMConfig:  rec.LLVMConfig,
+		LLVMVersion: rec.LLVMVersion,
+		Clang:       rec.Clang,
+		ClangXX:     rec.ClangXX,
+		Linker:      rec.Linker,
+		SDKPath:     rec.SDKPath,
+		EspClang:    rec.EspClang,
+	}
+	nt.fingerprint = fingerprintNativeToolchain(nt, spec)
+	return nt, true
+}
+
+func saveCachedNativeProbe(path string, nt *NativeToolchain) {
+	if path == "" || nt == nil {
+		return
+	}
+	var stats []cachedToolStat
+	for _, p := range []string{nt.LLVMConfig, nt.Clang, nt.ClangXX, nt.Linker, nt.SDKPath, nt.EspClang} {
+		if p == "" {
+			continue
+		}
+		info, err := os.Stat(p)
+		if err != nil {
+			return
+		}
+		stats = append(stats, cachedToolStat{
+			Path:      p,
+			Size:      info.Size(),
+			ModTimeNS: info.ModTime().UnixNano(),
+			IsDir:     info.IsDir(),
+		})
+	}
+	rec := cachedNativeProbe{
+		Version:     nativeProbeCacheVersion,
+		LLVMConfig:  nt.LLVMConfig,
+		LLVMVersion: nt.LLVMVersion,
+		Clang:       nt.Clang,
+		ClangXX:     nt.ClangXX,
+		Linker:      nt.Linker,
+		SDKPath:     nt.SDKPath,
+		EspClang:    nt.EspClang,
+		Stats:       stats,
+	}
+	raw, err := json.Marshal(rec)
+	if err != nil {
+		return
+	}
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return
+	}
+	tmp, err := os.CreateTemp(dir, ".native-probe-*")
+	if err != nil {
+		return
+	}
+	tmpPath := tmp.Name()
+	if _, err := tmp.Write(raw); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpPath)
+		return
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpPath)
+		return
+	}
+	if err := os.Rename(tmpPath, path); err != nil {
+		_ = os.Remove(tmpPath)
+	}
+}
+
 // ResolveNative discovers and fingerprints ONLY the native/cross LLVM, Clang,
 // Linker, and platform SDK toolchain. It is never called by pure-Go frontend
-// or IDE operations.
+// or IDE operations. When opts.CacheDir is set, discovered tool paths and
+// versions are cached on disk and validated via os.Stat on every tool path
+// so repeated CLI invocations avoid spawning llvm-config/xcrun subprocesses.
 func ResolveNative(opts NativeOptions) (*NativeToolchain, error) {
+	cachePath := nativeProbeCachePath(opts)
+	if nt, ok := loadCachedNativeProbe(cachePath, opts.Target); ok {
+		return nt, nil
+	}
+
 	llvmConfig, err := findLLVMConfig(opts.LLVMConfig)
 	if err != nil {
 		return nil, err
@@ -56,6 +207,7 @@ func ResolveNative(opts NativeOptions) (*NativeToolchain, error) {
 		EspClang:    espClang,
 	}
 	nt.fingerprint = fingerprintNativeToolchain(nt, opts.Target)
+	saveCachedNativeProbe(cachePath, nt)
 	return nt, nil
 }
 

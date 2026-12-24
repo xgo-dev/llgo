@@ -57,9 +57,7 @@ type Driver interface {
 
 // ExecDriver returns a pure-Go Driver that invokes an external `llgo` binary
 // (ideal for pure-Go embedders that want zero CGo/LLVM build dependencies).
-func ExecDriver(llgoBin string) Driver {
-	panic("not implemented")
-}
+// See exec.go for the implementation.
 
 // Config configures a programmatic build or test session.
 type Config struct {
@@ -74,6 +72,8 @@ type Config struct {
 	CoroMode   string // stackless | stackful | pthread
 	GCProfile  string // precise | linear | tiny | nogc | bdwgc | arena
 	BuildTags  []string
+	LDFlags    []string          // Linker flags (e.g. "-X example.com/pkg.Version=1.0")
+	CacheDir   string            // Optional on-disk artifact cache directory
 	Overlay    map[string][]byte // Virtual in-memory source files
 	DebugInfo  bool
 	Race       bool

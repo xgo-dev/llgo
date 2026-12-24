@@ -232,3 +232,88 @@ esac
 		t.Fatal("Set fingerprint must combine both Go and Native toolchains")
 	}
 }
+
+func TestResolveNativeDiskCacheHitAndInvalidation(t *testing.T) {
+	if runtime.GOOS == "windows" || runtime.GOARCH == "wasm" {
+		t.Skip("POSIX shell mock test")
+	}
+	binDir := t.TempDir()
+	cacheDir := t.TempDir()
+	countFile := filepath.Join(t.TempDir(), "invocations")
+
+	writeExec := func(name, content string) string {
+		p := filepath.Join(binDir, name)
+		if err := os.WriteFile(p, []byte(content), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	writeExec("clang", "#!/bin/sh\nexit 0\n")
+	writeExec("clang++", "#!/bin/sh\nexit 0\n")
+	writeExec("ld.lld", "#!/bin/sh\nexit 0\n")
+	llvmCfg := writeExec("llvm-config", `#!/bin/sh
+echo x >> `+countFile+`
+case "$1" in
+  --version) echo "22.1.0" ;;
+  --bindir) echo "`+binDir+`" ;;
+esac
+`)
+
+	linuxSpec, err := target.Resolve("linux", "amd64", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	opts := toolchain.NativeOptions{
+		Target:     linuxSpec,
+		LLVMConfig: llvmCfg,
+		CacheDir:   cacheDir,
+	}
+
+	nt1, err := toolchain.ResolveNative(opts)
+	if err != nil {
+		t.Fatalf("first ResolveNative: %v", err)
+	}
+	raw1, err := os.ReadFile(countFile)
+	if err != nil {
+		t.Fatalf("read count file: %v", err)
+	}
+	if len(raw1) == 0 {
+		t.Fatal("expected cold probe to invoke llvm-config")
+	}
+
+	// Second call with identical binary stats must hit disk cache with zero subprocess invocations.
+	nt2, err := toolchain.ResolveNative(opts)
+	if err != nil {
+		t.Fatalf("second ResolveNative: %v", err)
+	}
+	raw2, err := os.ReadFile(countFile)
+	if err != nil {
+		t.Fatalf("read count file after cached call: %v", err)
+	}
+	if len(raw2) != len(raw1) {
+		t.Fatalf("expected disk cache hit without re-running llvm-config (invocations grew %d -> %d)", len(raw1), len(raw2))
+	}
+	if nt2.Fingerprint() != nt1.Fingerprint() || nt2.LLVMVersion != nt1.LLVMVersion || nt2.Clang != nt1.Clang || nt2.Linker != nt1.Linker {
+		t.Fatalf("cached NativeToolchain mismatch:\ngot:  %+v\nwant: %+v", nt2, nt1)
+	}
+
+	// Modifying llvm-config binary size/content must invalidate the stat-verified cache and re-probe.
+	writeExec("llvm-config", `#!/bin/sh
+echo x >> `+countFile+`
+# upgraded toolchain version
+case "$1" in
+  --version) echo "22.2.0" ;;
+  --bindir) echo "`+binDir+`" ;;
+esac
+`)
+	nt3, err := toolchain.ResolveNative(opts)
+	if err != nil {
+		t.Fatalf("third ResolveNative after binary change: %v", err)
+	}
+	if nt3.LLVMVersion != "22.2.0" {
+		t.Fatalf("expected invalidated probe to read 22.2.0, got %q", nt3.LLVMVersion)
+	}
+	if nt3.Fingerprint() == nt1.Fingerprint() {
+		t.Fatal("expected fingerprint to change after toolchain upgrade")
+	}
+}
