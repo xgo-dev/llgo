@@ -36,27 +36,32 @@ jobs:
 
           PKGS=(
             ./diag ./target ./directive ./toolchain ./types ./packages ./build
-            ./internal ./internal/bitvec ./internal/parser ./internal/ssa ./internal/goir
-            ./internal/ipa ./internal/devirtualize ./internal/inline ./internal/escape
-            ./internal/prove ./internal/opt ./internal/coro ./internal/reflectdata
-            ./internal/staticdata ./internal/liveness ./internal/dwarfgen ./internal/lower
-            ./internal/lir ./internal/backend ./internal/backend/llvm ./internal/dag ./internal/runtime/gc
+            ./internal ./internal/bitvec ./internal/specialize ./internal/parser ./internal/cgo
+            ./internal/ssa ./internal/goir ./internal/ipa ./internal/devirtualize
+            ./internal/inline ./internal/escape ./internal/prove ./internal/opt
+            ./internal/coro ./internal/reflectdata ./internal/staticdata ./internal/liveness
+            ./internal/dwarfgen ./internal/lower ./internal/lir ./internal/backend
+            ./internal/backend/llvm ./internal/plan9asm ./internal/dag ./internal/linker
+            ./internal/runtime/gc
           )
           NON_ROOT_PKGS=(
             ./diag ./target ./directive ./toolchain ./types ./packages ./build
-            ./internal/bitvec ./internal/parser ./internal/ssa ./internal/goir
-            ./internal/ipa ./internal/devirtualize ./internal/inline ./internal/escape
-            ./internal/prove ./internal/opt ./internal/coro ./internal/reflectdata
-            ./internal/staticdata ./internal/liveness ./internal/dwarfgen ./internal/lower
-            ./internal/lir ./internal/backend ./internal/backend/llvm ./internal/dag ./internal/runtime/gc
+            ./internal/bitvec ./internal/specialize ./internal/parser ./internal/cgo
+            ./internal/ssa ./internal/goir ./internal/ipa ./internal/devirtualize
+            ./internal/inline ./internal/escape ./internal/prove ./internal/opt
+            ./internal/coro ./internal/reflectdata ./internal/staticdata ./internal/liveness
+            ./internal/dwarfgen ./internal/lower ./internal/lir ./internal/backend
+            ./internal/backend/llvm ./internal/plan9asm ./internal/dag ./internal/linker
+            ./internal/runtime/gc
           )
 
           UNFMT="$(gofmt -l diag target directive toolchain types packages build internal/arch_test.go \
-            internal/bitvec internal/parser internal/ssa internal/goir internal/ipa \
-            internal/devirtualize internal/inline internal/escape internal/prove internal/opt \
+            internal/bitvec internal/specialize internal/parser internal/cgo internal/ssa internal/goir \
+            internal/ipa internal/devirtualize internal/inline internal/escape internal/prove internal/opt \
             internal/coro internal/reflectdata internal/staticdata internal/liveness \
-            internal/dwarfgen internal/lower internal/lir internal/backend internal/backend/llvm internal/dag \
-            internal/dag/testdata/httpjsoncheck/main.go internal/runtime/gc)"
+            internal/dwarfgen internal/lower internal/lir internal/backend internal/backend/llvm \
+            internal/plan9asm internal/dag internal/dag/testdata/httpjsoncheck/main.go \
+            internal/linker internal/runtime/gc)"
           if [[ -n "$UNFMT" ]]; then
             printf 'Unformatted NewGen Go files:\n%s\n' "$UNFMT" >&2
             exit 1
