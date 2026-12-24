@@ -241,6 +241,61 @@ type WithSlice struct {
 	Items []string
 }
 
+type WithByteSlice struct {
+	Data []byte
+}
+
+type WithUint8Slice struct {
+	Data []uint8
+}
+
+type WithFixedArray struct {
+	Arr [4]int
+}
+
+type WithMap struct {
+	M map[string]int
+}
+
+type WithChan struct {
+	Ch chan int
+}
+
+type WithFunc struct {
+	Fn func()
+}
+
+type CustomUnmarshal struct {
+	Name string
+}
+func (*CustomUnmarshal) UnmarshalJSON(b []byte) error { return nil }
+
+type CustomUnmarshalText struct {
+	Name string
+}
+func (*CustomUnmarshalText) UnmarshalText(b []byte) error { return nil }
+
+type SelfRec struct {
+	Val  int
+	Next []SelfRec
+}
+
+type MutA struct {
+	B []MutB
+}
+type MutB struct {
+	A MutA
+}
+
+type NestedChild struct {
+	Code int ` + "`json:\"code\"`" + `
+}
+
+type WithNested struct {
+	Child NestedChild   ` + "`json:\"child\"`" + `
+	List  []NestedChild ` + "`json:\"list,omitempty\"`" + `
+}
+
 type MyStr string
 type WithNamedPrim struct {
 	Name MyStr
@@ -262,30 +317,50 @@ type Generic[T any] struct {
 		t.Fatal("expected FlatOK to be eligible for JSON specialization")
 	}
 	wantFields := []JSONFieldSpec{
-		{GoName: "Name", JSONName: "name", Kind: JSONPrimString},
-		{GoName: "Count", JSONName: "count", Kind: JSONPrimInt},
-		{GoName: "Flags", JSONName: "flags", Kind: JSONPrimUint},
-		{GoName: "Active", JSONName: "active", Kind: JSONPrimBool},
-		{GoName: "Dash", JSONName: "-", Kind: JSONPrimString},
-		{GoName: "DefaultName", JSONName: "DefaultName", Kind: JSONPrimUint},
+		{GoName: "Name", JSONName: "name", Kind: JSONPrimString, Type: JSONTypeSpec{Kind: JSONPrimString, Prim: primString, GoType: "string"}},
+		{GoName: "Count", JSONName: "count", Kind: JSONPrimInt, Type: JSONTypeSpec{Kind: JSONPrimInt, Prim: primInt64, GoType: "int64"}},
+		{GoName: "Flags", JSONName: "flags", Kind: JSONPrimUint, Type: JSONTypeSpec{Kind: JSONPrimUint, Prim: primUint32, GoType: "uint32"}},
+		{GoName: "Active", JSONName: "active", Kind: JSONPrimBool, Type: JSONTypeSpec{Kind: JSONPrimBool, Prim: primBool, GoType: "bool"}},
+		{GoName: "Dash", JSONName: "-", Kind: JSONPrimString, Type: JSONTypeSpec{Kind: JSONPrimString, Prim: primString, GoType: "string"}},
+		{GoName: "DefaultName", JSONName: "DefaultName", Kind: JSONPrimUint, Type: JSONTypeSpec{Kind: JSONPrimUint, Prim: primUint8, GoType: "uint8"}},
 	}
 	if !slices.Equal(spec.Fields, wantFields) {
 		t.Fatalf("FlatOK fields = %+v, want %+v", spec.Fields, wantFields)
+	}
+
+	accepted := []string{
+		"WithOmitEmpty",
+		"WithFloat",
+		"WithSlice",
+		"WithNested",
+	}
+	for _, name := range accepted {
+		if sp, ok := CanSpecializeJSONStruct(files, name); !ok || sp == nil {
+			t.Errorf("CanSpecializeJSONStruct(%q) = (%+v, %v), want eligible", name, sp, ok)
+		}
 	}
 
 	rejected := []string{
 		"CustomVal",
 		"CustomPtr",
 		"CustomText",
+		"CustomUnmarshal",
+		"CustomUnmarshalText",
 		"WithPtr",
 		"WithAny",
 		"WithEmptyIface",
 		"WithEmbedded",
-		"WithOmitEmpty",
 		"WithOmitZero",
 		"WithStringOpt",
-		"WithFloat",
-		"WithSlice",
+		"WithByteSlice",
+		"WithUint8Slice",
+		"WithFixedArray",
+		"WithMap",
+		"WithChan",
+		"WithFunc",
+		"SelfRec",
+		"MutA",
+		"MutB",
 		"WithNamedPrim",
 		"WithDupJSONKey",
 		"Generic",
@@ -320,7 +395,7 @@ type Empty struct {
 
 func main() {
 	ev := Event{
-		Msg:    "hello \"world\"\n\r\t\b\f\\<tag>&\x00\x1f\u2028\u2029\ufffd你好",
+		Msg:    "hello \"world\"\n\r\t\b\f\\<tag>&\x00\x1f\u2028\u2029\ufffd\u4f60\u597d",
 		Neg:    -1 << 63,
 		MaxU:   ^uint64(0),
 		Zero:   0,
@@ -412,37 +487,85 @@ func main() {
 			wantRewrites: 0,
 		},
 		{
-			name: "OmitEmptyTag",
+			name: "CustomUnmarshalJSON",
 			src: `package main
 import "encoding/json"
-type Optional struct{ Name string ` + "`json:\"name,omitempty\"`" + ` }
+type Custom struct{ Name string }
+func (*Custom) UnmarshalJSON(b []byte) error { return nil }
 func main() {
-	_, _ = json.Marshal(Optional{})
+	var c Custom
+	_, _ = json.Marshal(c)
+	_ = json.Unmarshal([]byte("{}"), &c)
 }
 `,
 			wantRewrites: 0,
 		},
 		{
-			name: "PointerArg",
+			name: "ByteSliceFieldRejected",
+			src: `package main
+import "encoding/json"
+type Blob struct{ Raw []byte }
+func main() {
+	b, _ := json.Marshal(Blob{Raw: []byte("abc")})
+	var out Blob
+	_ = json.Unmarshal(b, &out)
+}
+`,
+			wantRewrites: 0,
+		},
+		{
+			name: "OmitZeroAndStringTagRejected",
+			src: `package main
+import "encoding/json"
+type Opt struct {
+	A int ` + "`json:\"a,omitzero\"`" + `
+}
+type StrOpt struct {
+	A int ` + "`json:\"a,string\"`" + `
+}
+func main() {
+	_, _ = json.Marshal(Opt{})
+	_, _ = json.Marshal(StrOpt{})
+}
+`,
+			wantRewrites: 0,
+		},
+		{
+			name: "FloatWithoutStrconvInGraphFallsBack",
+			src: `package main
+import "encoding/json"
+type Metric struct{ Score float64 }
+func main() {
+	b, _ := json.Marshal(Metric{Score: 1.5})
+	var m Metric
+	_ = json.Unmarshal(b, &m)
+}
+`,
+			wantRewrites: 0,
+		},
+		{
+			name: "NonPointerUnmarshalAndDoublePtrRejected",
 			src: `package main
 import "encoding/json"
 type User struct{ Name string }
 func main() {
-	u := User{Name: "a"}
-	_, _ = json.Marshal(&u)
+	var u User
+	var p *User
+	_ = json.Unmarshal([]byte(` + "`{}`" + `), u)
+	_ = json.Unmarshal([]byte(` + "`{}`" + `), &p)
 }
 `,
 			wantRewrites: 0,
 		},
 		{
-			name: "MixedWithUnmarshalKeepsJSON",
+			name: "MixedWithUnsupportedJSONCallKeepsJSON",
 			src: `package main
 import "encoding/json"
 type User struct{ Name string }
 func main() {
 	u := User{Name: "a"}
 	b, _ := json.Marshal(u)
-	_ = json.Unmarshal(b, &u)
+	_ = json.Valid(b)
 }
 `,
 			wantRewrites: 1,

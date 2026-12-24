@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"go/ast"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"unicode"
@@ -139,9 +140,10 @@ func (c *pkgContext) tryRewriteBinaryCall(
 	}, true
 }
 
-// --- Fixed-Schema encoding/json Specialization ---
+// --- Fixed-Schema encoding/json Schema Analysis ---
 
-// JSONPrimitiveKind classifies a primitive field supported by flat-struct JSON specialization.
+// JSONPrimitiveKind classifies a field or slice element type supported by
+// Stage 1.5 JSON specialization.
 type JSONPrimitiveKind uint8
 
 const (
@@ -149,43 +151,75 @@ const (
 	JSONPrimInt
 	JSONPrimUint
 	JSONPrimBool
+	JSONPrimFloat
+	JSONPrimSlice
+	JSONPrimStruct
 )
 
-// JSONFieldSpec describes one exported primitive field of an eligible flat JSON struct.
-type JSONFieldSpec struct {
-	GoName   string
-	JSONName string
-	Kind     JSONPrimitiveKind
+// JSONTypeSpec describes a supported JSON field or slice element type recursively.
+type JSONTypeSpec struct {
+	Kind       JSONPrimitiveKind
+	Prim       primKind
+	GoType     string
+	Elem       *JSONTypeSpec
+	StructName string
 }
 
-// JSONStructSpec describes a flat struct eligible for zero-reflection json.Marshal specialization.
+// JSONFieldSpec describes one exported field of an eligible JSON struct.
+type JSONFieldSpec struct {
+	GoName    string
+	JSONName  string
+	Kind      JSONPrimitiveKind
+	Type      JSONTypeSpec
+	OmitEmpty bool
+}
+
+// JSONStructSpec describes a struct eligible for zero-reflection JSON
+// Marshal and Unmarshal specialization.
 type JSONStructSpec struct {
 	Name   string
 	Fields []JSONFieldSpec
 }
 
-const (
-	helperJSONAppendStr  = "__llgo_spec_json_append_string"
-	helperJSONAppendInt  = "__llgo_spec_json_append_int"
-	helperJSONAppendUint = "__llgo_spec_json_append_uint"
-	helperJSONAppendBool = "__llgo_spec_json_append_bool"
-)
+var jsonForbiddenMethods = map[string]bool{
+	"MarshalJSON":       true,
+	"UnmarshalJSON":     true,
+	"MarshalText":       true,
+	"UnmarshalText":     true,
+	"AppendText":        true,
+	"MarshalJSONTo":     true,
+	"UnmarshalJSONFrom": true,
+}
 
-// CanSpecializeJSONStruct reports whether structName declared in files is a
-// flat JSON-encodable struct whose exported fields are strictly primitive
-// types (string, int*, uint*, bool) without custom MarshalJSON/MarshalText
-// methods, pointers, interfaces, embedded fields, omitempty/omitzero/string
-// tag options, or shadowed predeclared type names.
+type jsonSchemaEnv struct {
+	pkgDecls      map[string]bool
+	structTypes   map[string]*ast.StructType
+	structDupes   map[string]bool
+	structMethods map[string]map[string]bool
+	specs         map[string]*JSONStructSpec
+	checked       map[string]bool
+}
+
+// CanSpecializeJSONStruct reports whether structName declared in files is
+// eligible for zero-reflection JSON Marshal/Unmarshal specialization.
+// Eligible structs contain exported fields of primitive types (string, bool,
+// int*, uint*, float32, float64), non-byte slices of eligible types, or
+// non-recursive package-local eligible structs, without custom JSON/Text
+// marshaler/unmarshaler methods, embedded fields, pointers, maps, interfaces,
+// unsupported tag options, or shadowed predeclared type names.
 func CanSpecializeJSONStruct(files []*ast.File, structName string) (*JSONStructSpec, bool) {
 	if structName == "" || len(files) == 0 {
 		return nil, false
 	}
 
-	var (
-		targetStruct *ast.StructType
-		foundCount   int
-		pkgDecls     = make(map[string]bool)
-	)
+	env := &jsonSchemaEnv{
+		pkgDecls:      make(map[string]bool),
+		structTypes:   make(map[string]*ast.StructType),
+		structDupes:   make(map[string]bool),
+		structMethods: make(map[string]map[string]bool),
+		specs:         make(map[string]*JSONStructSpec),
+		checked:       make(map[string]bool),
+	}
 
 	for _, f := range files {
 		if f == nil {
@@ -196,15 +230,15 @@ func CanSpecializeJSONStruct(files []*ast.File, structName string) (*JSONStructS
 			case *ast.FuncDecl:
 				if d.Recv == nil {
 					if d.Name != nil && d.Name.Name != "_" && d.Name.Name != "init" {
-						pkgDecls[d.Name.Name] = true
+						env.pkgDecls[d.Name.Name] = true
 					}
 					continue
 				}
-				if receiverBaseTypeName(d.Recv) == structName && d.Name != nil {
-					switch d.Name.Name {
-					case "MarshalJSON", "MarshalText":
-						return nil, false
+				if recvName := receiverBaseTypeName(d.Recv); recvName != "" && d.Name != nil {
+					if env.structMethods[recvName] == nil {
+						env.structMethods[recvName] = make(map[string]bool)
 					}
+					env.structMethods[recvName][d.Name.Name] = true
 				}
 			case *ast.GenDecl:
 				for _, spec := range d.Specs {
@@ -213,22 +247,21 @@ func CanSpecializeJSONStruct(files []*ast.File, structName string) (*JSONStructS
 						if s.Name == nil || s.Name.Name == "_" {
 							continue
 						}
-						pkgDecls[s.Name.Name] = true
-						if s.Name.Name == structName {
-							if s.Assign.IsValid() || (s.TypeParams != nil && len(s.TypeParams.List) > 0) {
-								return nil, false
+						env.pkgDecls[s.Name.Name] = true
+						if st, ok := s.Type.(*ast.StructType); ok && !s.Assign.IsValid() &&
+							(s.TypeParams == nil || len(s.TypeParams.List) == 0) {
+							if _, exists := env.structTypes[s.Name.Name]; exists {
+								env.structDupes[s.Name.Name] = true
+							} else {
+								env.structTypes[s.Name.Name] = st
 							}
-							st, ok := s.Type.(*ast.StructType)
-							if !ok {
-								return nil, false
-							}
-							targetStruct = st
-							foundCount++
+						} else {
+							env.structDupes[s.Name.Name] = true
 						}
 					case *ast.ValueSpec:
 						for _, n := range s.Names {
 							if n != nil && n.Name != "_" {
-								pkgDecls[n.Name] = true
+								env.pkgDecls[n.Name] = true
 							}
 						}
 					}
@@ -237,14 +270,56 @@ func CanSpecializeJSONStruct(files []*ast.File, structName string) (*JSONStructS
 		}
 	}
 
-	if foundCount != 1 || targetStruct == nil {
-		return nil, false
-	}
-
-	return analyzeJSONStructType(structName, targetStruct, pkgDecls)
+	return env.analyzeStruct(structName, make(map[string]bool))
 }
 
-func analyzeJSONStructType(structName string, st *ast.StructType, pkgDecls map[string]bool) (*JSONStructSpec, bool) {
+func (e *jsonSchemaEnv) analyzeStruct(structName string, visiting map[string]bool) (*JSONStructSpec, bool) {
+	if structName == "" || strings.HasPrefix(structName, "__") {
+		return nil, false
+	}
+	if visiting[structName] {
+		// Recursive or mutually recursive struct types are rejected conservatively.
+		return nil, false
+	}
+	if e.checked[structName] {
+		sp := e.specs[structName]
+		return sp, sp != nil
+	}
+	if e.structDupes[structName] {
+		e.checked[structName] = true
+		return nil, false
+	}
+	st, ok := e.structTypes[structName]
+	if !ok || st == nil {
+		e.checked[structName] = true
+		return nil, false
+	}
+	if methods := e.structMethods[structName]; methods != nil {
+		for m := range methods {
+			if jsonForbiddenMethods[m] {
+				e.checked[structName] = true
+				return nil, false
+			}
+		}
+	}
+
+	visiting[structName] = true
+	spec, ok := e.analyzeStructFields(structName, st, visiting)
+	delete(visiting, structName)
+
+	e.checked[structName] = true
+	if !ok {
+		return nil, false
+	}
+	e.specs[structName] = spec
+	return spec, true
+}
+
+func (e *jsonSchemaEnv) analyzeStructFields(
+	structName string,
+	st *ast.StructType,
+	visiting map[string]bool,
+) (*JSONStructSpec, bool) {
 	spec := &JSONStructSpec{Name: structName}
 	if st.Fields == nil {
 		return spec, true
@@ -257,7 +332,6 @@ func analyzeJSONStructType(structName string, st *ast.StructType, pkgDecls map[s
 			return nil, false
 		}
 
-		// Parse optional struct tag once for this field declaration.
 		var (
 			hasJSONTag bool
 			jsonTag    string
@@ -276,6 +350,7 @@ func analyzeJSONStructType(structName string, st *ast.StructType, pkgDecls map[s
 			}
 
 			jsonName := name.Name
+			omitEmpty := false
 			if hasJSONTag {
 				if jsonTag == "-" {
 					continue
@@ -288,14 +363,18 @@ func analyzeJSONStructType(structName string, st *ast.StructType, pkgDecls map[s
 					jsonName = parts[0]
 				}
 				for _, opt := range parts[1:] {
-					if opt != "" {
-						// Reject omitempty, omitzero, string, or any other tag option.
+					switch opt {
+					case "":
+					case "omitempty":
+						omitEmpty = true
+					default:
+						// Conservatively reject string, omitzero, or unknown options.
 						return nil, false
 					}
 				}
 			}
 
-			kind, ok := classifyJSONPrimitiveField(field.Type, pkgDecls)
+			ft, ok := e.classifyFieldType(field.Type, visiting)
 			if !ok {
 				return nil, false
 			}
@@ -304,9 +383,11 @@ func analyzeJSONStructType(structName string, st *ast.StructType, pkgDecls map[s
 			}
 			seenJSONNames[jsonName] = true
 			spec.Fields = append(spec.Fields, JSONFieldSpec{
-				GoName:   name.Name,
-				JSONName: jsonName,
-				Kind:     kind,
+				GoName:    name.Name,
+				JSONName:  jsonName,
+				Kind:      ft.Kind,
+				Type:      ft,
+				OmitEmpty: omitEmpty,
 			})
 		}
 	}
@@ -314,26 +395,65 @@ func analyzeJSONStructType(structName string, st *ast.StructType, pkgDecls map[s
 	return spec, true
 }
 
-func classifyJSONPrimitiveField(expr ast.Expr, pkgDecls map[string]bool) (JSONPrimitiveKind, bool) {
-	id, ok := expr.(*ast.Ident)
-	if !ok || id == nil {
-		return 0, false
+func (e *jsonSchemaEnv) classifyFieldType(expr ast.Expr, visiting map[string]bool) (JSONTypeSpec, bool) {
+	for {
+		p, ok := expr.(*ast.ParenExpr)
+		if !ok {
+			break
+		}
+		expr = p.X
 	}
-	if pkgDecls[id.Name] {
-		return 0, false
-	}
-	pk := lookupPredeclaredPrim(id.Name)
-	switch {
-	case pk == primString:
-		return JSONPrimString, true
-	case pk == primBool:
-		return JSONPrimBool, true
-	case pk.isSignedInt() && pk != primUntypedInt:
-		return JSONPrimInt, true
-	case pk.isUnsignedInt():
-		return JSONPrimUint, true
+	switch t := expr.(type) {
+	case *ast.ArrayType:
+		// Reject fixed-size arrays; accept slices of eligible non-byte elements.
+		if t.Len != nil {
+			return JSONTypeSpec{}, false
+		}
+		elem, ok := e.classifyFieldType(t.Elt, visiting)
+		if !ok {
+			return JSONTypeSpec{}, false
+		}
+		// Conservatively reject []byte / []uint8 because encoding/json base64-encodes them.
+		if elem.Kind == JSONPrimUint && elem.Prim == primUint8 {
+			return JSONTypeSpec{}, false
+		}
+		elemCopy := elem
+		return JSONTypeSpec{
+			Kind:   JSONPrimSlice,
+			GoType: "[]" + elem.GoType,
+			Elem:   &elemCopy,
+		}, true
+	case *ast.Ident:
+		if pk := lookupPredeclaredPrim(t.Name); pk != primUnknown {
+			goType := pk.goTypeName()
+			if e.pkgDecls[t.Name] || e.pkgDecls[goType] {
+				return JSONTypeSpec{}, false
+			}
+			switch {
+			case pk == primString:
+				return JSONTypeSpec{Kind: JSONPrimString, Prim: pk, GoType: goType}, true
+			case pk == primBool:
+				return JSONTypeSpec{Kind: JSONPrimBool, Prim: pk, GoType: goType}, true
+			case pk.isSignedInt() && pk != primUntypedInt:
+				return JSONTypeSpec{Kind: JSONPrimInt, Prim: pk, GoType: goType}, true
+			case pk.isUnsignedInt():
+				return JSONTypeSpec{Kind: JSONPrimUint, Prim: pk, GoType: goType}, true
+			case pk.isFloat():
+				return JSONTypeSpec{Kind: JSONPrimFloat, Prim: pk, GoType: goType}, true
+			default:
+				return JSONTypeSpec{}, false
+			}
+		}
+		if _, ok := e.analyzeStruct(t.Name, visiting); ok {
+			return JSONTypeSpec{
+				Kind:       JSONPrimStruct,
+				GoType:     t.Name,
+				StructName: t.Name,
+			}, true
+		}
+		return JSONTypeSpec{}, false
 	default:
-		return 0, false
+		return JSONTypeSpec{}, false
 	}
 }
 
@@ -354,124 +474,139 @@ func isValidJSONTagName(s string) bool {
 }
 
 func (c *pkgContext) jsonStructSpec(structName string) (*JSONStructSpec, bool) {
-	if c.jsonChecked[structName] {
-		spec := c.jsonSpecs[structName]
-		return spec, spec != nil
+	env := &jsonSchemaEnv{
+		pkgDecls:      c.pkgDecls,
+		structTypes:   c.structTypes,
+		structDupes:   c.structDupes,
+		structMethods: c.structMethods,
+		specs:         c.jsonSpecs,
+		checked:       c.jsonChecked,
 	}
-	c.jsonChecked[structName] = true
-	if c.structDupes[structName] {
-		return nil, false
+	return env.analyzeStruct(structName, make(map[string]bool))
+}
+
+type jsonStructCaps struct {
+	hasStr         bool
+	hasInt         bool
+	hasUint        bool
+	hasBool        bool
+	hasFloat       bool
+	hasSlice       bool
+	hasASCIIAlpha  bool
+	hasNonASCIIKey bool
+	structs        []*JSONStructSpec
+	structCanErr   map[string]bool
+	goTypes        map[string]bool
+}
+
+func (c *pkgContext) collectJSONCaps(root *JSONStructSpec) jsonStructCaps {
+	caps := jsonStructCaps{
+		structCanErr: make(map[string]bool),
+		goTypes:      make(map[string]bool),
 	}
-	st, ok := c.structTypes[structName]
-	if !ok {
-		return nil, false
-	}
-	if methods := c.structMethods[structName]; methods != nil {
-		if methods["MarshalJSON"] || methods["MarshalText"] {
-			return nil, false
+	seen := make(map[string]bool)
+
+	var scanType func(t JSONTypeSpec) bool
+	var scanStruct func(sp *JSONStructSpec) bool
+
+	scanType = func(t JSONTypeSpec) bool {
+		switch t.Kind {
+		case JSONPrimString:
+			caps.hasStr = true
+			caps.goTypes["string"] = true
+			return false
+		case JSONPrimInt:
+			caps.hasInt = true
+			caps.goTypes[t.GoType] = true
+			return false
+		case JSONPrimUint:
+			caps.hasUint = true
+			caps.goTypes[t.GoType] = true
+			return false
+		case JSONPrimBool:
+			caps.hasBool = true
+			caps.goTypes["bool"] = true
+			return false
+		case JSONPrimFloat:
+			caps.hasFloat = true
+			caps.goTypes[t.GoType] = true
+			return true
+		case JSONPrimSlice:
+			caps.hasSlice = true
+			if t.Elem != nil {
+				return scanType(*t.Elem)
+			}
+			return false
+		case JSONPrimStruct:
+			if sub, ok := c.jsonStructSpec(t.StructName); ok {
+				return scanStruct(sub)
+			}
+			return false
+		default:
+			return false
 		}
 	}
-	spec, ok := analyzeJSONStructType(structName, st, c.pkgDecls)
-	if !ok {
-		return nil, false
+
+	scanStruct = func(sp *JSONStructSpec) bool {
+		if sp == nil {
+			return false
+		}
+		if seen[sp.Name] {
+			return caps.structCanErr[sp.Name]
+		}
+		seen[sp.Name] = true
+		canErr := false
+		for _, f := range sp.Fields {
+			if hasASCIIAlpha(f.JSONName) {
+				caps.hasASCIIAlpha = true
+			}
+			if !isASCIIString(f.JSONName) {
+				caps.hasNonASCIIKey = true
+			}
+			if scanType(f.Type) {
+				canErr = true
+			}
+		}
+		caps.structCanErr[sp.Name] = canErr
+		caps.structs = append(caps.structs, sp)
+		return canErr
 	}
-	c.jsonSpecs[structName] = spec
-	return spec, true
+
+	scanStruct(root)
+	slices.SortFunc(caps.structs, func(a, b *JSONStructSpec) int {
+		return strings.Compare(a.Name, b.Name)
+	})
+	return caps
+}
+
+func hasASCIIAlpha(s string) bool {
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') {
+			return true
+		}
+	}
+	return false
+}
+
+func isASCIIString(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] >= 0x80 {
+			return false
+		}
+	}
+	return true
 }
 
 func (c *pkgContext) tryRewriteJSONCall(call *ast.CallExpr, sc *scope, fnName string) (ast.Expr, bool) {
-	if fnName != "Marshal" || len(call.Args) != 1 || call.Ellipsis.IsValid() {
+	switch fnName {
+	case "Marshal":
+		return c.tryRewriteJSONMarshal(call, sc)
+	case "Unmarshal":
+		return c.tryRewriteJSONUnmarshal(call, sc)
+	default:
 		return nil, false
 	}
-	argType := c.inferExprType(call.Args[0], sc)
-	if argType.structName == "" {
-		return nil, false
-	}
-	spec, ok := c.jsonStructSpec(argType.structName)
-	if !ok {
-		return nil, false
-	}
-
-	helperName := "__llgo_spec_json_marshal_" + spec.Name
-	if sc.isShadowed(helperName) || c.pkgBuiltinShadowed("make", "append", "byte", "error", "nil", helperName) {
-		return nil, false
-	}
-
-	needStr, needInt, needUint, needBool := false, false, false, false
-	for _, f := range spec.Fields {
-		switch f.Kind {
-		case JSONPrimString:
-			needStr = true
-		case JSONPrimInt:
-			needInt = true
-		case JSONPrimUint:
-			needUint = true
-		case JSONPrimBool:
-			needBool = true
-		}
-	}
-	if needStr && c.pkgBuiltinShadowed("string", "len", helperJSONAppendStr) {
-		return nil, false
-	}
-	if needInt && c.pkgBuiltinShadowed("int64", "uint64", "len", helperJSONAppendInt) {
-		return nil, false
-	}
-	if needUint && c.pkgBuiltinShadowed("uint64", "len", helperJSONAppendUint) {
-		return nil, false
-	}
-	if needBool && c.pkgBuiltinShadowed("bool", helperJSONAppendBool) {
-		return nil, false
-	}
-
-	if needStr {
-		c.registerJSONAppendStringHelper()
-	}
-	if needInt {
-		c.registerJSONAppendIntHelper()
-	}
-	if needUint {
-		c.registerJSONAppendUintHelper()
-	}
-	if needBool {
-		c.registerJSONAppendBoolHelper()
-	}
-
-	c.helpers.add(helperName, buildJSONMarshalHelper(helperName, spec), unknownExprType())
-	return &ast.CallExpr{
-		Fun:  ast.NewIdent(helperName),
-		Args: call.Args,
-	}, true
-}
-
-func buildJSONMarshalHelper(helperName string, spec *JSONStructSpec) string {
-	var b strings.Builder
-	fmt.Fprintf(&b, "func %s(v %s) ([]byte, error) {\n", helperName, spec.Name)
-	if len(spec.Fields) == 0 {
-		b.WriteString("\treturn []byte(\"{}\"), nil\n}\n")
-		return b.String()
-	}
-	b.WriteString("\tbuf := make([]byte, 0, 64)\n")
-	b.WriteString("\tbuf = append(buf, '{')\n")
-	for i, f := range spec.Fields {
-		prefix := escapeJSONString(f.JSONName) + ":"
-		if i > 0 {
-			prefix = "," + prefix
-		}
-		fmt.Fprintf(&b, "\tbuf = append(buf, %s...)\n", strconv.Quote(prefix))
-		switch f.Kind {
-		case JSONPrimString:
-			fmt.Fprintf(&b, "\tbuf = %s(buf, v.%s)\n", helperJSONAppendStr, f.GoName)
-		case JSONPrimInt:
-			fmt.Fprintf(&b, "\tbuf = %s(buf, int64(v.%s))\n", helperJSONAppendInt, f.GoName)
-		case JSONPrimUint:
-			fmt.Fprintf(&b, "\tbuf = %s(buf, uint64(v.%s))\n", helperJSONAppendUint, f.GoName)
-		case JSONPrimBool:
-			fmt.Fprintf(&b, "\tbuf = %s(buf, v.%s)\n", helperJSONAppendBool, f.GoName)
-		}
-	}
-	b.WriteString("\tbuf = append(buf, '}')\n")
-	b.WriteString("\treturn buf, nil\n}\n")
-	return b.String()
 }
 
 // escapeJSONString encodes s as a double-quoted JSON string matching Go's
@@ -530,116 +665,4 @@ func escapeJSONString(s string) string {
 	}
 	b.WriteByte('"')
 	return b.String()
-}
-
-func (c *pkgContext) registerJSONAppendStringHelper() {
-	c.helpers.add(helperJSONAppendStr, `func __llgo_spec_json_append_string(buf []byte, s string) []byte {
-	const hex = "0123456789abcdef"
-	buf = append(buf, '"')
-	start := 0
-	for i, r := range s {
-		if r < 0x80 {
-			c := byte(r)
-			if c >= 0x20 && c != '"' && c != '\\' && c != '<' && c != '>' && c != '&' {
-				continue
-			}
-			if start < i {
-				buf = append(buf, s[start:i]...)
-			}
-			switch c {
-			case '"':
-				buf = append(buf, '\\', '"')
-			case '\\':
-				buf = append(buf, '\\', '\\')
-			case '\b':
-				buf = append(buf, '\\', 'b')
-			case '\f':
-				buf = append(buf, '\\', 'f')
-			case '\n':
-				buf = append(buf, '\\', 'n')
-			case '\r':
-				buf = append(buf, '\\', 'r')
-			case '\t':
-				buf = append(buf, '\\', 't')
-			default:
-				buf = append(buf, '\\', 'u', '0', '0', hex[c>>4], hex[c&0xf])
-			}
-			start = i + 1
-			continue
-		}
-		if r == '\u2028' || r == '\u2029' {
-			if start < i {
-				buf = append(buf, s[start:i]...)
-			}
-			if r == '\u2028' {
-				buf = append(buf, '\\', 'u', '2', '0', '2', '8')
-			} else {
-				buf = append(buf, '\\', 'u', '2', '0', '2', '9')
-			}
-			start = i + 3
-			continue
-		}
-		if r == '\ufffd' && (i+3 > len(s) || s[i] != 0xef || s[i+1] != 0xbf || s[i+2] != 0xbd) {
-			if start < i {
-				buf = append(buf, s[start:i]...)
-			}
-			buf = append(buf, '\\', 'u', 'f', 'f', 'f', 'd')
-			start = i + 1
-		}
-	}
-	if start < len(s) {
-		buf = append(buf, s[start:]...)
-	}
-	return append(buf, '"')
-}
-`, unknownExprType())
-}
-
-func (c *pkgContext) registerJSONAppendIntHelper() {
-	c.helpers.add(helperJSONAppendInt, `func __llgo_spec_json_append_int(buf []byte, v int64) []byte {
-	if v == 0 {
-		return append(buf, '0')
-	}
-	u := uint64(v)
-	if v < 0 {
-		buf = append(buf, '-')
-		u = ^u + 1
-	}
-	var tmp [20]byte
-	i := len(tmp)
-	for u > 0 {
-		i--
-		tmp[i] = byte('0' + u%10)
-		u /= 10
-	}
-	return append(buf, tmp[i:]...)
-}
-`, unknownExprType())
-}
-
-func (c *pkgContext) registerJSONAppendUintHelper() {
-	c.helpers.add(helperJSONAppendUint, `func __llgo_spec_json_append_uint(buf []byte, u uint64) []byte {
-	if u == 0 {
-		return append(buf, '0')
-	}
-	var tmp [20]byte
-	i := len(tmp)
-	for u > 0 {
-		i--
-		tmp[i] = byte('0' + u%10)
-		u /= 10
-	}
-	return append(buf, tmp[i:]...)
-}
-`, unknownExprType())
-}
-
-func (c *pkgContext) registerJSONAppendBoolHelper() {
-	c.helpers.add(helperJSONAppendBool, `func __llgo_spec_json_append_bool(buf []byte, v bool) []byte {
-	if v {
-		return append(buf, "true"...)
-	}
-	return append(buf, "false"...)
-}
-`, unknownExprType())
 }

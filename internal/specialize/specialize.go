@@ -32,11 +32,12 @@ import (
 )
 
 const (
-	pkgPathFmt    = "fmt"
-	pkgPathBinary = "encoding/binary"
-	pkgPathJSON   = "encoding/json"
-	pkgPathOS     = "os"
-	pkgPathUnsafe = "unsafe"
+	pkgPathFmt     = "fmt"
+	pkgPathBinary  = "encoding/binary"
+	pkgPathJSON    = "encoding/json"
+	pkgPathOS      = "os"
+	pkgPathStrconv = "strconv"
+	pkgPathUnsafe  = "unsafe"
 
 	specHashDomain = "llgo-stage15-specialize-v1\x00"
 )
@@ -329,9 +330,12 @@ type pkgContext struct {
 	opts                Options
 	stats               Stats
 	osAvailable         bool
+	strconvAvailable    bool
 	directStdoutAllowed bool
 	pkgDecls            map[string]bool
 	pkgVars             map[string]exprType
+	pkgFuncs            map[string][]exprType
+	pkgFuncDupes        map[string]bool
 	pkgConsts           map[string]constInfo
 	structTypes         map[string]*ast.StructType
 	structDupes         map[string]bool
@@ -345,23 +349,26 @@ type pkgContext struct {
 
 func newPkgContext(fset *token.FileSet, graph *packages.Graph, files []*ast.File, filePaths []string, opts Options) *pkgContext {
 	return &pkgContext{
-		fset:          fset,
-		graph:         graph,
-		files:         files,
-		filePaths:     filePaths,
-		opts:          opts,
-		osAvailable:   graph == nil || findPkgNodeID(graph, pkgPathOS) != "",
-		pkgDecls:      make(map[string]bool),
-		pkgVars:       make(map[string]exprType),
-		pkgConsts:     make(map[string]constInfo),
-		structTypes:   make(map[string]*ast.StructType),
-		structDupes:   make(map[string]bool),
-		structMethods: make(map[string]map[string]bool),
-		jsonSpecs:     make(map[string]*JSONStructSpec),
-		jsonChecked:   make(map[string]bool),
-		fileImports:   make([]*fileImportInfo, len(files)),
-		blockedPkgs:   make(map[string]bool),
-		helpers:       newHelperSet(),
+		fset:             fset,
+		graph:            graph,
+		files:            files,
+		filePaths:        filePaths,
+		opts:             opts,
+		osAvailable:      graph == nil || findPkgNodeID(graph, pkgPathOS) != "",
+		strconvAvailable: graph == nil || findPkgNodeID(graph, pkgPathStrconv) != "",
+		pkgDecls:         make(map[string]bool),
+		pkgVars:          make(map[string]exprType),
+		pkgFuncs:         make(map[string][]exprType),
+		pkgFuncDupes:     make(map[string]bool),
+		pkgConsts:        make(map[string]constInfo),
+		structTypes:      make(map[string]*ast.StructType),
+		structDupes:      make(map[string]bool),
+		structMethods:    make(map[string]map[string]bool),
+		jsonSpecs:        make(map[string]*JSONStructSpec),
+		jsonChecked:      make(map[string]bool),
+		fileImports:      make([]*fileImportInfo, len(files)),
+		blockedPkgs:      make(map[string]bool),
+		helpers:          newHelperSet(),
 	}
 }
 
@@ -412,6 +419,7 @@ func (c *pkgContext) pkgBuiltinShadowed(names ...string) bool {
 
 func (c *pkgContext) analyzePackage() {
 	// Pass 1: Collect imports, top-level declarations, struct definitions, methods, and linkname blockers.
+	pkgFuncDecls := make(map[string]*ast.FuncType)
 	for i, f := range c.files {
 		fi := collectFileImports(f)
 		c.fileImports[i] = fi
@@ -433,6 +441,15 @@ func (c *pkgContext) analyzePackage() {
 				if d.Recv == nil {
 					if d.Name != nil && d.Name.Name != "_" && d.Name.Name != "init" {
 						c.pkgDecls[d.Name.Name] = true
+						if d.Type != nil && (d.Type.TypeParams == nil || len(d.Type.TypeParams.List) == 0) {
+							if _, exists := pkgFuncDecls[d.Name.Name]; exists {
+								c.pkgFuncDupes[d.Name.Name] = true
+							} else {
+								pkgFuncDecls[d.Name.Name] = d.Type
+							}
+						} else {
+							c.pkgFuncDupes[d.Name.Name] = true
+						}
 					}
 				} else if recvName := receiverBaseTypeName(d.Recv); recvName != "" && d.Name != nil {
 					if c.structMethods[recvName] == nil {
@@ -477,41 +494,8 @@ func (c *pkgContext) analyzePackage() {
 	// Pass 3: Evaluate package-level constants (supporting cross-file references and iota).
 	c.collectPkgConsts()
 
-	// Pass 3: Resolve package-level variable types.
-	rootScope := newRootScope(c)
-	for _, f := range c.files {
-		for _, decl := range f.Decls {
-			gd, ok := decl.(*ast.GenDecl)
-			if !ok || gd.Tok != token.VAR {
-				continue
-			}
-			for _, spec := range gd.Specs {
-				vs, ok := spec.(*ast.ValueSpec)
-				if !ok {
-					continue
-				}
-				if vs.Type != nil {
-					et := c.resolveTypeExpr(vs.Type, rootScope)
-					for _, name := range vs.Names {
-						if name != nil && name.Name != "_" {
-							c.pkgVars[name.Name] = et
-						}
-					}
-					continue
-				}
-				if len(vs.Names) == len(vs.Values) {
-					for i, name := range vs.Names {
-						if name == nil || name.Name == "_" {
-							continue
-						}
-						et := c.inferExprType(vs.Values[i], rootScope)
-						et.prim = et.prim.defaultTyped()
-						c.pkgVars[name.Name] = et
-					}
-				}
-			}
-		}
-	}
+	// Pass 4: Resolve package-level function return types and variable types.
+	c.resolvePkgFuncsAndVars(pkgFuncDecls)
 }
 
 // hasNonFmtOSImport reports whether any entry file or any non-fmt node in the
