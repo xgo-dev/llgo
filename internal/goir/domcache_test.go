@@ -53,6 +53,10 @@ func TestFuncDomTreeAndLoopsLazyCacheAndConcurrency(t *testing.T) {
 	const workers = 16
 	dts := make([]*ssa.DomTree, workers)
 	loopCounts := make([]int, workers)
+	loopHeaders := make([]ssa.BlockID, workers)
+	frontiers := make([][]ssa.BlockID, workers)
+	liveChecks := make([]bool, workers)
+	interfChecks := make([]bool, workers)
 	var wg sync.WaitGroup
 	wg.Add(workers)
 	for w := range workers {
@@ -60,12 +64,18 @@ func TestFuncDomTreeAndLoopsLazyCacheAndConcurrency(t *testing.T) {
 			defer wg.Done()
 			dt := fn.DomTree()
 			dt.ComputeFrontiers(fn)
-			_ = dt.Frontier(bBody.BlockID())
+			df := dt.Frontier(bBody.BlockID())
 			loops := fn.Loops()
 			lv := fn.Liveness(nil)
-			_ = lv.Interference(fn, nil)
+			ig := lv.Interference(fn, nil)
 			dts[idx] = dt
 			loopCounts[idx] = len(loops)
+			if len(loops) > 0 {
+				loopHeaders[idx] = loops[0].Header
+			}
+			frontiers[idx] = df
+			liveChecks[idx] = lv.IsLiveIn(bBody.BlockID(), iPhi.ID()) && lv.IsLiveIn(bBody.BlockID(), n)
+			interfChecks[idx] = ig.Interferes(iPhi.ID(), n)
 		}(w)
 	}
 	wg.Wait()
@@ -74,8 +84,17 @@ func TestFuncDomTreeAndLoopsLazyCacheAndConcurrency(t *testing.T) {
 		if dts[w] == nil || dts[w] != dts[0] {
 			t.Fatalf("worker %d observed distinct *ssa.DomTree pointer (got %p, want %p)", w, dts[w], dts[0])
 		}
-		if loopCounts[w] != 1 {
-			t.Fatalf("worker %d observed %d loops, want 1", w, loopCounts[w])
+		if loopCounts[w] != 1 || loopHeaders[w] != bHead.BlockID() {
+			t.Fatalf("worker %d observed loops=%d header=%d, want 1 header=%d", w, loopCounts[w], loopHeaders[w], bHead.BlockID())
+		}
+		if len(frontiers[w]) != 1 || frontiers[w][0] != bHead.BlockID() {
+			t.Fatalf("worker %d observed Frontier(bBody)=%v, want [%d]", w, frontiers[w], bHead.BlockID())
+		}
+		if !liveChecks[w] {
+			t.Fatalf("worker %d expected iPhi and n live-in at bBody", w)
+		}
+		if !interfChecks[w] {
+			t.Fatalf("worker %d expected iPhi and n to interfere", w)
 		}
 	}
 

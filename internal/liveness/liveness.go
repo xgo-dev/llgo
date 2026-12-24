@@ -374,16 +374,11 @@ func Analyze(f *lir.Func, in RootInput, caps gc.GCModeCaps) (*Plan, error) {
 	return plan, nil
 }
 
-// Bound the dense interference matrix to 2 MiB per function. Above this
-// limit, assigning distinct slots costs O(R) space and preserves exact maps.
-// Block liveness and the output maps have their own storage costs.
-const maxColorRoots = ssa.DefaultMaxColorNodes
-
 func assignSlots(needsSlot []bool, spOrder []ssa.ValueID, spLive map[ssa.ValueID]bitvec.BitVec) ([]int32, int32) {
 	coLive := make([]bitvec.BitVec, len(spOrder))
 	for i, sp := range spOrder {
 		coLive[i] = spLive[sp]
 	}
-	rootSlot, numSlots, _ := ssa.ColorCoLive(len(needsSlot), needsSlot, coLive, maxColorRoots)
+	rootSlot, numSlots, _ := ssa.ColorCoLive(len(needsSlot), needsSlot, coLive, 0)
 	return rootSlot, numSlots
 }

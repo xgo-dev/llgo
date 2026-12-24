@@ -192,7 +192,7 @@ xgo-dev/llgo (dev)
     ├── specialize/               # Reserved Stage 1.5 entry specialization, before scheduling package bodies
     ├── parser/                   # Stage 1: stdlib go/parser + directive + #cgo llgo + //go:embed + asm GLOBL
     ├── cgo/                      # Stage 1: Direct C-ABI rewrite + closure elision + Go 1.28 cgo -binding
-    ├── ssa/                      # Shared read-only CFG/DomTree/Loop/Liveness/SparseSet/Cache library (ssa, dom, check, loop, live)
+    ├── ssa/                      # Shared read-only CFG/DomTree/Loop/Liveness/Coloring/SparseSet/Cache library (ssa, dom, check, loop, live, coloring)
     ├── goir/                     # Stage 2: Layer 1 Go-semantic SSA (op, type, value, block, func, pkg, check, print) + L2 RawSummary
     ├── ipa/                      # Stage 3: Pure-metadata whole-program fixed-point -> Frozen ProgramFacts
     ├── devirtualize/             # Stage 4.1: RTA, factory-return & guarded WPD devirtualization (cmd/compile/internal/devirtualize)

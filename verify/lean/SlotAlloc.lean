@@ -69,8 +69,9 @@ def ValidPlan (sps : List SP) (liveAt : SP → List Root) (p : Plan) : Prop :=
     -- (4) Exact bitmap <-> bindings correspondence.
     (∀ s, sm.bitmap s = true ↔ ∃ r, (s, r) ∈ sm.bindings)
 
-/-- Canonical StackMap construction from `liveAt` and `valueSlot` (models lines 336-350
-    of `internal/liveness/liveness.go`). -/
+/-- Canonical StackMap construction from `liveAt` and `valueSlot` (models the StackMap
+    loop in `Analyze` in `internal/liveness/liveness.go`, paired with `ssa.ColorCoLive`
+    and `ssa.ColorCompatible` in `internal/ssa/coloring.go`). -/
 def buildBindings (valueSlot : Root → Option Slot) (roots : List Root) : List (Slot × Root) :=
   roots.filterMap fun r => (valueSlot r).map fun s => (s, r)
 
