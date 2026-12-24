@@ -29,12 +29,12 @@ type Options struct {
 	Cache       *ssa.Cache
 	ReadBody    inline.BodyReader        // L2-cache-backed cross-package callee body lookup for inline/devirtualize
 	Passes      []Pass                   // Optional pass list override (defaults to DefaultPasses())
-	CheckIR     bool                     // -d=checkir: run work.Verify() after every pass
 	SSAFuncDump string                   // LLGOSSAFUNC=<sym>: dump textual IR after each pass
 	DumpWriter  io.Writer                // Output sink for SSAFuncDump
 	DiagWriter  io.Writer                // Output sink for -m / -d=prove diagnostics
 	DebugOpt    int                      // -m verbosity (inline, escape, devirtualize)
 	DebugProve  int                      // -d=prove verbosity
+	CheckIR     bool                     // -d=checkir: run work.Verify() after every pass
 	EnableFMV   bool                     // Enable CPU-feature Function Multi-Versioning outlining
 	SpecFacts   map[string]ipa.FuncFacts // Optional Stage 4 overlay populated by devirtualize and consumed by escape
 }
