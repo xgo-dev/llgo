@@ -818,6 +818,13 @@ int32_t llgo_bss_direct_connect(const uint8_t *bssid6, int32_t channel) {
      * (the EXC mc=2 on every second attempt). q5 frames are the blob's
      * own service's problem. */
     for (uint32_t q = 0; q < 5u; q++) {
+        /* the ppProcessTxQ gate is lmacIsIdle (instances[q].18 == 0,
+         * ROM 2f8342aa). Resetting the byte re-opens the gate for the
+         * next attempt, but the second frame's processing then faults
+         * in the dispatcher - the blob's connect state structurally
+         * holds one in-flight attempt per boot in this environment
+         * (the ride's reset-between-attempts is the correct model), so
+         * the byte stays untouched. */
         int32_t rc = ppProcessTxQ((int32_t)q);
         ets_printf("[kick] q%u rc=%d txf=%u waitq0=%08x\n", (unsigned)q,
                    (int)rc, (unsigned)s_txframe_cnt,
@@ -891,7 +898,8 @@ int32_t llgo_bss_direct_connect(const uint8_t *bssid6, int32_t channel) {
                 int32_t (*timer_proc)(uint32_t) =
                     (int32_t (*)(uint32_t))(uintptr_t)f89;
                 int32_t rc = timer_proc(0u);
-                ets_printf("[t89] rc=%d\n", (int)rc);
+                ets_printf("[t89] rc=%d f55=%08x\n", (int)rc,
+                           (unsigned)*(volatile uint32_t *)(uintptr_t)(tbl2 + 220u));
             } else {
                 ets_printf("[t89] f89=%08x bad\n", (unsigned)f89);
             }
