@@ -51,6 +51,28 @@ const builtinFuncdataH = `
 #define NO_LOCAL_POINTERS FUNCDATA $FUNCDATA_LocalsPointerMaps, runtime·no_pointers_stackmap(SB)
 `
 
+const builtinAsmAMD64H = `
+#ifdef GOAMD64_v2
+#define hasPOPCNT
+#define hasSSE42
+#endif
+#ifdef GOAMD64_v3
+#define hasAVX
+#define hasAVX2
+#define hasPOPCNT
+#define hasSSE42
+#endif
+#ifdef GOAMD64_v4
+#define hasAVX
+#define hasAVX2
+#define hasAVX512F
+#define hasAVX512BW
+#define hasAVX512VL
+#define hasPOPCNT
+#define hasSSE42
+#endif
+`
+
 // Compile preprocesses, parses, and translates one or more Go Plan 9 assembly
 // (.s) files into portable LLVM IR text (.ll) via github.com/xgo-dev/p9ir.
 func Compile(cfg Config, files []SourceFile) (*CompiledUnit, error) {
@@ -148,6 +170,8 @@ func Compile(cfg Config, files []SourceFile) (*CompiledUnit, error) {
 			continue
 		}
 
+		inlineIntraFileHelpers(parsed, cfg.PkgPath, resolveSym, baseSigs, cfg.Sigs)
+
 		// Build per-file signature map strictly for functions defined in this
 		// assembly file (plus any canonical pkg.sym call targets), avoiding
 		// spurious duplicate declares for unrelated bodyless Go funcs like
@@ -178,6 +202,9 @@ func Compile(cfg Config, files []SourceFile) (*CompiledUnit, error) {
 					if op.Kind == p9ir.OpSym && op.Sym != "" {
 						sym := strings.TrimSuffix(op.Sym, "(SB)")
 						resolved := resolveSym(sym)
+						if aliasedTargets[resolved] {
+							continue
+						}
 						if _, ok := fileSigs[resolved]; !ok {
 							if fs, exists := baseSigs[resolved]; exists {
 								fileSigs[resolved] = fs
@@ -210,7 +237,7 @@ func Compile(cfg Config, files []SourceFile) (*CompiledUnit, error) {
 			VolatileGlobals: cfg.VolatileGlobals,
 		})
 		if err != nil {
-			if cfg.PkgPath == "reflect" && strings.Contains(err.Error(), "argframe") {
+			if cfg.PkgPath == "reflect" && (strings.Contains(err.Error(), "argframe") || fileUsesFPName(parsed, "argframe")) {
 				var sb strings.Builder
 				fmt.Fprintf(&sb, "target triple = %q\n", triple)
 				sb.WriteString("declare void @llvm.trap()\n")
@@ -298,6 +325,8 @@ func makeIncludeReader(headers map[string]string) func(parent, name string) (str
 			return "funcdata.h", []byte(builtinFuncdataH), nil
 		case "go_asm.h":
 			return "go_asm.h", nil, nil
+		case "asm_amd64.h":
+			return "asm_amd64.h", []byte(builtinAsmAMD64H), nil
 		default:
 			return "", nil, fmt.Errorf("header %q not found in Config.Headers", name)
 		}
@@ -436,7 +465,7 @@ func hashCompiledFile(triple, pkgPath, name, irText string) [32]byte {
 		h.Write(buf[:])
 		h.Write([]byte(s))
 	}
-	h.Write([]byte("llgo-plan9asm-p9ir-v1\x00"))
+	h.Write([]byte("llgo-plan9asm-p9ir-v2\x00"))
 	writeStr(triple)
 	writeStr(pkgPath)
 	writeStr(name)

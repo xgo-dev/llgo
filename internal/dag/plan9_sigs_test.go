@@ -7,6 +7,7 @@ import (
 	gotypes "go/types"
 	"testing"
 
+	"github.com/xgo-dev/llgo/directive"
 	"github.com/xgo-dev/llgo/internal/plan9asm"
 	"github.com/xgo-dev/llgo/target"
 )
@@ -14,10 +15,11 @@ import (
 func checkAndExtractPlan9Sigs(t *testing.T, src string, spec *target.Spec) map[string]plan9asm.FuncSig {
 	t.Helper()
 	fset := token.NewFileSet()
-	f, err := goparser.ParseFile(fset, "asm.go", src, 0)
+	f, err := goparser.ParseFile(fset, "asm.go", src, goparser.ParseComments)
 	if err != nil {
 		t.Fatalf("parse: %v", err)
 	}
+	dirs := directive.ParseFile(fset, f, spec.GOOS, spec.GOARCH, directive.ScopeStdPatch)
 	info := &gotypes.Info{
 		Defs: make(map[*ast.Ident]gotypes.Object),
 	}
@@ -26,7 +28,7 @@ func checkAndExtractPlan9Sigs(t *testing.T, src string, spec *target.Spec) map[s
 	if _, err := conf.Check("example.com/asm", fset, []*ast.File{f}, info); err != nil {
 		t.Fatalf("typecheck: %v", err)
 	}
-	return extractPlan9AsmSigs("example.com/asm", []*ast.File{f}, info, spec)
+	return extractPlan9AsmSigs("example.com/asm", []*ast.File{f}, []*directive.FileDirectives{dirs}, info, spec)
 }
 
 func TestExtractPlan9AsmSigs_StructPaddingAndArrays(t *testing.T) {
@@ -130,5 +132,42 @@ func (v Vec) AddVal(d byte) int64
 		if len(s.Results) != 1 || s.Results[0].Offset != 24 {
 			t.Fatalf("AddVal results = %+v, want [I64@24]", s.Results)
 		}
+	}
+}
+
+func TestExtractPlan9AsmSigs_BodyFuncsAndLinkname(t *testing.T) {
+	spec, err := target.Resolve("linux", "386", "")
+	if err != nil {
+		t.Fatalf("target.Resolve: %v", err)
+	}
+	src := `package asm
+
+func init() {}
+func panicUnaligned() { panic("unaligned") }
+func GenericHelper[T any](x T) T { return x }
+
+//go:linkname abigen_runtime_cmpstring runtime.cmpstring
+func abigen_runtime_cmpstring(a, b string) int
+`
+	sigs := checkAndExtractPlan9Sigs(t, src, spec)
+
+	if _, ok := sigs["example.com/asm.panicUnaligned"]; !ok {
+		t.Fatalf("expected body-bearing func panicUnaligned in sigs, got %v", sigs)
+	}
+	if _, ok := sigs["panicUnaligned"]; ok {
+		t.Fatalf("bare unqualified key panicUnaligned must not be emitted when pkgPath is non-empty")
+	}
+	if _, ok := sigs["example.com/asm.init"]; ok {
+		t.Fatalf("init() must not be exported to asm sigs")
+	}
+	if _, ok := sigs["example.com/asm.GenericHelper"]; ok {
+		t.Fatalf("generic func must not be exported to asm sigs")
+	}
+	cmpSig, ok := sigs["runtime.cmpstring"]
+	if !ok {
+		t.Fatalf("missing //go:linkname target runtime.cmpstring in sigs: %v", sigs)
+	}
+	if len(cmpSig.Params) != 4 || len(cmpSig.Results) != 1 || cmpSig.Results[0].Offset != 16 {
+		t.Fatalf("unexpected 386 runtime.cmpstring sig: params=%+v results=%+v", cmpSig.Params, cmpSig.Results)
 	}
 }

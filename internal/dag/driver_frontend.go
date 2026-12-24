@@ -273,7 +273,7 @@ func (d *Driver) prepareFrontendAndIPA(
 				}
 
 				l1Key := computeStage12Key("llgo-l1-v2", srcDigest, depExportHashes)
-				l2Key := computeStage12Key("llgo-l2-v2", srcDigest, depExportHashes)
+				l2Key := computeStage12Key("llgo-l2-v3", srcDigest, depExportHashes)
 
 				if l1, ok1 := d.l1Cache.Get(l1Key); ok1 {
 					if l2, ok2 := d.l2Cache.Get(l2Key); ok2 {
@@ -563,7 +563,7 @@ func (d *Driver) compileStage12Package(
 	var asmGoAsmH string
 	var asmSymAliases map[string]string
 	if len(node.AsmFiles) > 0 {
-		asmSigs = extractPlan9AsmSigs(pkgPath, astFiles, info, spec)
+		asmSigs = extractPlan9AsmSigs(pkgPath, astFiles, fileDirs, info, spec)
 		asmGoAsmH = generatePlan9GoAsmH(tpkg)
 		asmSymAliases = extractPlan9SymAliases(fileDirs)
 	}

@@ -328,7 +328,7 @@ func computePlanConfigSalt(spec *target.Spec, mode build.BuildMode) [32]byte {
 
 func computeCodegenConfigDigest(spec *target.Spec, cfg build.Config, gcName string, coroMode coro.Mode) [32]byte {
 	h := sha256.New()
-	writeLenStr(h, "llgo-codegen-cfg-v2")
+	writeLenStr(h, "llgo-codegen-cfg-v3")
 	writeLenStr(h, driverConfigRevision)
 	writeLenStr(h, spec.Triple)
 	writeLenStr(h, spec.GOOS)
@@ -679,7 +679,7 @@ func storeKeyManifest(dc *DiskCache, manifestKey [32]byte, keys [][32]byte) {
 
 func computePreAsmKey(l2Key [32]byte, sigs map[string]plan9asm.FuncSig, goAsmH string, aliases map[string]string) [32]byte {
 	h := sha256.New()
-	writeLenStr(h, "llgo-pre-asm-v4")
+	writeLenStr(h, "llgo-pre-asm-v5")
 	h.Write(l2Key[:])
 	writeLenStr(h, goAsmH)
 	writeU64(h, uint64(len(aliases)))
