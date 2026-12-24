@@ -215,6 +215,11 @@ func Compile(cfg Config, files []SourceFile) (*CompiledUnit, error) {
 			}
 		}
 
+		var dynTrampolines map[string]string
+		if len(aliasedTargets) > 0 {
+			dynTrampolines = collectDynamicTrampolines(arch, parsed, resolveSym, fileSigs, aliasedTargets)
+		}
+
 		globalSet := make(map[string]struct{}, len(parsed.Globl)+len(parsed.Data))
 		for _, g := range parsed.Globl {
 			globalSet[resolveSym(g.Sym)] = struct{}{}
@@ -249,8 +254,8 @@ func Compile(cfg Config, files []SourceFile) (*CompiledUnit, error) {
 				return nil, diagError(fileName, fmt.Sprintf("translate: %v", err))
 			}
 		}
-		if len(aliasedTargets) > 0 {
-			irText = widenDynamicTrampolines(irText, aliasedTargets, cfg.Target.GOARCH)
+		if len(dynTrampolines) > 0 {
+			irText = widenDynamicTrampolines(irText, dynTrampolines, cfg.Target.GOARCH)
 		}
 		irText = weakenCrossPackageDefs(irText, cfg.PkgPath)
 		irText = ensureExternalCallDecls(irText)
@@ -465,7 +470,7 @@ func hashCompiledFile(triple, pkgPath, name, irText string) [32]byte {
 		h.Write(buf[:])
 		h.Write([]byte(s))
 	}
-	h.Write([]byte("llgo-plan9asm-p9ir-v2\x00"))
+	h.Write([]byte("llgo-plan9asm-p9ir-v3\x00"))
 	writeStr(triple)
 	writeStr(pkgPath)
 	writeStr(name)
@@ -497,47 +502,95 @@ func hashCompiledUnit(id, triple, pkgPath string, files []CompiledFile) [32]byte
 	return out
 }
 
-// widenDynamicTrampolines rewrites 0-arg void Plan 9 tail-jump trampolines
-// targeting //go:cgo_import_dynamic libc symbols (e.g. Darwin syscall's
-// `TEXT "".libc_close_trampoline(SB),NOSPLIT,$0-0; JMP libc_close(SB)`) into
-// register-preserving `musttail` forwarders so LLVM compiles them to a single
-// branch instruction (`b _close` / `jmp _close`) without clobbering C args or
-// return registers.
-func widenDynamicTrampolines(irText string, aliasedTargets map[string]bool, goarch string) string {
-	nRegs := 6
-	if goarch == "arm64" {
-		nRegs = 8
+// collectDynamicTrampolines scans parsed Plan 9 functions for 0-body tail-jump
+// trampolines targeting //go:cgo_import_dynamic libc symbols (e.g. Darwin
+// syscall's `TEXT "".libc_fcntl_trampoline(SB),NOSPLIT,$0-0; JMP libc_fcntl(SB)`).
+// Matching on the parsed Plan 9 AST avoids depending on whether p9ir emits
+// virtual-register allocas before the direct call.
+func collectDynamicTrampolines(
+	arch p9ir.Arch,
+	parsed *p9ir.File,
+	resolveSym func(string) string,
+	fileSigs map[string]p9ir.FuncSig,
+	aliasedTargets map[string]bool,
+) map[string]string {
+	var out map[string]string
+	for _, fn := range parsed.Funcs {
+		resolvedSym := resolveSym(fn.Sym)
+		if fs, ok := fileSigs[resolvedSym]; ok && (len(fs.Args) != 0 || fs.Ret != p9ir.Void) {
+			continue
+		}
+		var target string
+		nonEmpty := 0
+		valid := true
+		for _, ins := range fn.Instrs {
+			op := strings.ToUpper(strings.TrimSpace(string(ins.Op)))
+			if isPlan9DirectiveOrNop(op) {
+				continue
+			}
+			nonEmpty++
+			if nonEmpty > 1 {
+				valid = false
+				break
+			}
+			rawTarget, ok := tailJmpSBTarget(arch, ins)
+			if !ok {
+				valid = false
+				break
+			}
+			resolved := resolveSym(rawTarget)
+			if !aliasedTargets[resolved] {
+				valid = false
+				break
+			}
+			target = resolved
+		}
+		if valid && nonEmpty == 1 && target != "" {
+			if out == nil {
+				out = make(map[string]string)
+			}
+			out[resolveSym(fn.Sym)] = target
+		}
 	}
-	paramDefs := make([]string, nRegs)
-	paramUses := make([]string, nRegs)
-	for i := range nRegs {
+	return out
+}
+
+// widenDynamicTrampolines rewrites 0-arg void Plan 9 tail-jump trampolines
+// targeting //go:cgo_import_dynamic libc symbols into register- and
+// stack-slot-preserving `musttail` forwarders so LLVM compiles them to a single
+// branch instruction (`b _fcntl` / `jmp _fcntl`) at both -O0 and -O2 without
+// clobbering C register args, Apple arm64 variadic stack args (0(SP)), or
+// return registers.
+func widenDynamicTrampolines(irText string, dynTrampolines map[string]string, goarch string) string {
+	nArgs := 6
+	if goarch == "arm64" {
+		// 8 register args (x0..x7) + 1 stack slot (0(SP)) for Apple arm64
+		// variadic libc calls (fcntl/open/openat/ioctl) via darwinRawCall9.
+		nArgs = 9
+	}
+	paramDefs := make([]string, nArgs)
+	paramUses := make([]string, nArgs)
+	for i := range nArgs {
 		paramDefs[i] = fmt.Sprintf("i64 %%a%d", i)
 		paramUses[i] = fmt.Sprintf("i64 %%a%d", i)
 	}
 	sigParams := strings.Join(paramDefs, ", ")
 	callArgs := strings.Join(paramUses, ", ")
 
+	widenedTargets := make(map[string]bool, len(dynTrampolines))
 	lines := strings.Split(irText, "\n")
 	var out []string
 	changed := false
 	for i := 0; i < len(lines); i++ {
 		line := lines[i]
 		if strings.HasPrefix(line, "define void @") && strings.Contains(line, "()") && strings.HasSuffix(strings.TrimSpace(line), "{") {
-			sym, _, ok := parseLLVMFuncSymAfterAt(line)
-			if ok {
-				// Find the closing `}` of this function body and inspect non-label instructions.
-				end := i + 1
-				var insns []string
-				for end < len(lines) && strings.TrimSpace(lines[end]) != "}" {
-					t := strings.TrimSpace(lines[end])
-					if t != "" && !strings.HasPrefix(t, ";") && !strings.HasSuffix(t, ":") {
-						insns = append(insns, t)
+			if sym, _, ok := parseLLVMFuncSymAfterAt(line); ok {
+				if target, isTramp := dynTrampolines[sym]; isTramp {
+					end := i + 1
+					for end < len(lines) && strings.TrimSpace(lines[end]) != "}" {
+						end++
 					}
-					end++
-				}
-				if end < len(lines) && len(insns) == 2 && insns[1] == "ret void" {
-					retTy, target, rawArgs, isCall := parseLLVMDirectCall(insns[0])
-					if isCall && retTy == "void" && rawArgs == "" && aliasedTargets[target] {
+					if end < len(lines) {
 						out = append(out,
 							fmt.Sprintf("define i64 @\"%s\"(%s) {", sym, sigParams),
 							"entry:",
@@ -545,6 +598,7 @@ func widenDynamicTrampolines(irText string, aliasedTargets map[string]bool, goar
 							"  ret i64 %r",
 							"}",
 						)
+						widenedTargets[target] = true
 						i = end
 						changed = true
 						continue
@@ -557,7 +611,19 @@ func widenDynamicTrampolines(irText string, aliasedTargets map[string]bool, goar
 	if !changed {
 		return irText
 	}
-	return strings.Join(out, "\n")
+	// Drop any stale 0-arg `declare void @"<target>"()` emitted by p9ir so
+	// ensureExternalCallDecls generates the matching widened declaration.
+	filtered := out[:0]
+	for _, line := range out {
+		s := strings.TrimSpace(line)
+		if strings.HasPrefix(s, "declare void @") && strings.HasSuffix(s, "()") {
+			if sym, _, ok := parseLLVMFuncSymAfterAt(s); ok && widenedTargets[sym] {
+				continue
+			}
+		}
+		filtered = append(filtered, line)
+	}
+	return strings.Join(filtered, "\n")
 }
 
 // weakenCrossPackageDefs marks Plan 9 assembly `define` functions whose

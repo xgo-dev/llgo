@@ -451,3 +451,49 @@ TEXT "".addPtrWord(SB), NOSPLIT, $0-12
 		t.Fatal("expected error for GOARCH=386 with x86_64 triple")
 	}
 }
+
+func TestDarwinDynamicTrampolineWidening(t *testing.T) {
+	src := `#include "textflag.h"
+TEXT ·libc_fcntl_trampoline(SB),NOSPLIT,$0-0
+	JMP	libc_fcntl(SB)
+`
+	specArm64, err := target.Resolve("darwin", "arm64", "")
+	if err != nil {
+		t.Fatalf("target.Resolve(darwin/arm64): %v", err)
+	}
+	uArm64, err := plan9asm.Compile(plan9asm.Config{
+		PkgPath:    "syscall",
+		Target:     specArm64,
+		SymAliases: map[string]string{"libc_fcntl": "fcntl"},
+	}, []plan9asm.SourceFile{{Name: "zsyscall_darwin_arm64.s", Data: []byte(src)}})
+	if err != nil {
+		t.Fatalf("Compile darwin/arm64 trampoline failed: %v", err)
+	}
+	irArm64 := uArm64.Files[0].IR
+	wantArm64 := `musttail call i64 @"fcntl"(i64 %a0, i64 %a1, i64 %a2, i64 %a3, i64 %a4, i64 %a5, i64 %a6, i64 %a7, i64 %a8)`
+	if !strings.Contains(irArm64, wantArm64) {
+		t.Fatalf("darwin/arm64 trampoline must widen to 9-arg musttail (x0..x7 + 0(SP) variadic slot):\n%s", irArm64)
+	}
+	if strings.Contains(irArm64, "alloca ") {
+		t.Fatalf("darwin/arm64 widened trampoline must not emit register allocas:\n%s", irArm64)
+	}
+
+	be, err := llvm.New(llvm.Config{})
+	if err != nil {
+		t.Fatalf("llvm.New: %v", err)
+	}
+	defer be.Close()
+	if be.ClangPath() != "" {
+		out, err := be.CompileIR(irArm64, backend.Options{
+			Target:     specArm64,
+			OptLevel:   backend.OptO0,
+			EmitObject: true,
+		})
+		if err != nil {
+			t.Fatalf("clang -O0 rejected widened darwin/arm64 trampoline IR:\n%v\nIR:\n%s", err, irArm64)
+		}
+		if len(out.Object) == 0 {
+			t.Fatal("expected non-empty compiled darwin/arm64 trampoline .o")
+		}
+	}
+}

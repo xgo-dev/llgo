@@ -538,16 +538,37 @@ func blockForeverHarnessC(blockCall string) string {
 #include <stdio.h>
 #include <stdlib.h>
 
+typedef struct {
+	void     *child;
+	uintptr_t resume;
+	int32_t   state;
+	uint32_t  flags;
+} coroFrameHeader;
+
+extern void *rt_coroPoolAlloc(uintptr_t sz) __asm__("__SYM__runtime.coroPoolAlloc");
+extern void rt_coroSuspend(int32_t state, void *frame) __asm__("__SYM__runtime.coroSuspend");
 extern void rt_newproc(void *fn, void *arg) __asm__("__SYM__runtime.newproc");
 extern void rt_selectgo(void *cas0, intptr_t ncases) __asm__("__SYM__runtime.selectgo");
 extern int8_t rt_chansend(void *ch, void *val, int8_t block) __asm__("__SYM__runtime.chansend");
 extern void rt_chanrecv(void *ch, void *val, int8_t block) __asm__("__SYM__runtime.chanrecv");
 
-static void bg_worker(void *arg) {
-	(void)arg;
+static int32_t bg_resume(void *tlsRaw, void *frameRaw, void *retOut) {
+	(void)tlsRaw; (void)frameRaw; (void)retOut;
 	printf("PASS bg_ran_exit0\n");
 	fflush(stdout);
 	exit(0);
+	return 0;
+}
+
+static void bg_worker(void *arg) {
+	(void)arg;
+	// Yield once so mainG reaches the blocking call before bg_worker exits.
+	coroFrameHeader *f = (coroFrameHeader *)rt_coroPoolAlloc(sizeof(coroFrameHeader));
+	f->child = NULL;
+	f->resume = (uintptr_t)&bg_resume;
+	f->state = 1;
+	f->flags = 0;
+	rt_coroSuspend(1, f);
 }
 
 int main(void) {

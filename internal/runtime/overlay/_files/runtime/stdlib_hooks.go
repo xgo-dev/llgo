@@ -227,7 +227,49 @@ func pollIsPollServerDescriptor(fd uintptr) bool { return netpollIsPollDescripto
 var (
 	rtArgs []string
 	rtEnvs []string
+	// godebugDefault is reserved for future build-time //go:debug and go.mod
+	// default GODEBUG injection; until wired by the driver it stays empty.
+	godebugDefault          string
+	godebugUpdateFn         func(string, string)
+	godebugNewIncNonDefault func(string) func()
+	godebugEnvVal           string
+	godebugEnvLoaded        bool
 )
+
+func rtLookupEnv(key string) (string, bool) {
+	klen := len(key)
+	for i := 0; i < len(rtEnvs); i++ {
+		s := rtEnvs[i]
+		if len(s) > klen && s[klen] == '=' && s[:klen] == key {
+			return s[klen+1:], true
+		}
+	}
+	return "", false
+}
+
+func godebugEnsureEnv() {
+	if godebugEnvLoaded {
+		return
+	}
+	godebugEnvLoaded = true
+	if v, ok := rtLookupEnv("GODEBUG"); ok {
+		godebugEnvVal = v
+	} else {
+		godebugEnvVal = ""
+	}
+}
+
+// godebugNotify pushes the current (godebugDefault, GODEBUG env) pair to
+// internal/godebug.update. The envChanged parameter matches upstream runtime's
+// signature (used there to distinguish init vs runtime os.Setenv) and is
+// ignored here because update is idempotent over both strings.
+func godebugNotify(envChanged bool) {
+	_ = envChanged
+	godebugEnsureEnv()
+	if godebugUpdateFn != nil {
+		godebugUpdateFn(godebugDefault, godebugEnvVal)
+	}
+}
 
 func rtCStringToGo(p *byte) string {
 	if p == nil {
@@ -285,6 +327,10 @@ func initArgsEnv(argc int32, argv **byte, envp **byte) {
 	} else {
 		rtEnvs = nil
 	}
+	godebugEnvLoaded = false
+	if godebugUpdateFn != nil {
+		godebugNotify(false)
+	}
 }
 
 //go:linkname osRuntimeArgs os.runtime_args
@@ -309,13 +355,37 @@ func osRestoreSIGSYS() {}
 func syscallRuntimeEnvs() []string { return rtEnvs }
 
 //go:linkname syscallRuntimeSetenv syscall.runtimeSetenv
-func syscallRuntimeSetenv(key, value string) { _, _ = key, value }
+func syscallRuntimeSetenv(key, value string) {
+	if key == "GODEBUG" {
+		godebugEnvVal = value
+		godebugEnvLoaded = true
+		godebugNotify(true)
+	}
+}
 
 //go:linkname syscallRuntimeUnsetenv syscall.runtimeUnsetenv
-func syscallRuntimeUnsetenv(key string) { _ = key }
+func syscallRuntimeUnsetenv(key string) {
+	if key == "GODEBUG" {
+		godebugEnvVal = ""
+		godebugEnvLoaded = true
+		godebugNotify(true)
+	}
+}
 
 //go:linkname syscallRuntimeClearenv syscall.runtimeClearenv
-func syscallRuntimeClearenv(env map[string]int) { _ = env }
+func syscallRuntimeClearenv(env map[string]int) {
+	if env == nil {
+		godebugEnvVal = ""
+		godebugEnvLoaded = true
+		godebugNotify(true)
+		return
+	}
+	if _, ok := env["GODEBUG"]; ok || godebugEnvVal != "" {
+		godebugEnvVal = ""
+		godebugEnvLoaded = true
+		godebugNotify(true)
+	}
+}
 
 //go:linkname syscallNow syscall.now
 func syscallNow() (sec int64, nsec int32) {
@@ -348,13 +418,14 @@ func syscallGetpagesize() int { return osPageSize() }
 
 //go:linkname godebugSetUpdate internal/godebug.setUpdate
 func godebugSetUpdate(update func(string, string)) {
-	if update != nil {
-		update("", "")
-	}
+	godebugUpdateFn = update
+	godebugNotify(false)
 }
 
 //go:linkname godebugSetNewIncNonDefault internal/godebug.setNewIncNonDefault
-func godebugSetNewIncNonDefault(fn func(string) func()) { _ = fn }
+func godebugSetNewIncNonDefault(fn func(string) func()) {
+	godebugNewIncNonDefault = fn
+}
 
 //go:linkname godebugRegisterMetric internal/godebug.registerMetric
 func godebugRegisterMetric(name string, read func() uint64) { _, _ = name, read }

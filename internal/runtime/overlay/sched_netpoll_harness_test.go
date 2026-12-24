@@ -479,8 +479,8 @@ static void test_select_random_and_blocking(void) {
 	void *chA = rt_makechan(&i64Type, 0);
 	void *chB = rt_makechan(&i64Type, 0);
 	blockSelCtx sctx = {.chA = chA, .chB = chB};
-	rt_newproc((void *)&send_b_entry, chB);
 	rt_newproc((void *)&block_sel_entry, &sctx);
+	rt_newproc((void *)&send_b_entry, chB);
 	rt_scheduleLoop();
 	if (!sctx.done || !sctx.parked || sctx.chosen != 1 || !(sctx.ok & 1) || sctx.valB != 9876) {
 		die("blocking selectgo did not park and wake on chB with 9876");
@@ -584,8 +584,8 @@ static void test_netpoll_pipes(void) {
 	pollOpenRes po = rt_pollOpen((uintptr_t)fds[0]);
 	if (po.err != 0 || po.ctx == 0) die("rtPollOpen pipe A failed");
 	pollReaderCtx rctx = {.ctx = po.ctx, .fd = fds[0], .pollErr = -1};
-	rt_newproc((void *)&pipe_writer_entry, (void *)(intptr_t)fds[1]);
 	rt_newproc((void *)&poll_reader_entry, &rctx);
+	rt_newproc((void *)&pipe_writer_entry, (void *)(intptr_t)fds[1]);
 	rt_scheduleLoop();
 	if (!rctx.done || !rctx.parked || rctx.pollErr != 0 || rctx.nread != 9 || memcmp(rctx.buf, "KQUEUE-OK", 9) != 0) {
 		die("netpoll EVFILT_READ park/wakeup or pipe read mismatch");
@@ -614,8 +614,8 @@ static void test_netpoll_pipes(void) {
 	pollOpenRes po3 = rt_pollOpen((uintptr_t)fds3[0]);
 	if (po3.err != 0 || po3.ctx == 0) die("rtPollOpen pipe C failed");
 	pollReaderCtx uctx = {.ctx = po3.ctx, .fd = -1, .pollErr = -1};
-	rt_newproc((void *)&pipe_unblocker_entry, (void *)po3.ctx);
 	rt_newproc((void *)&poll_reader_entry, &uctx);
+	rt_newproc((void *)&pipe_unblocker_entry, (void *)po3.ctx);
 	rt_scheduleLoop();
 	if (!uctx.done || !uctx.parked || uctx.pollErr != 1) die("pollUnblock did not return pollErrClosing (1)");
 	rt_pollClose(po3.ctx);
@@ -712,8 +712,8 @@ static void test_cframe_goexit_sema_notify(void) {
 	uint32_t sema = 0;
 	rtNotifyList nl = {0, 0};
 	syncCtx sctx = {.sema = &sema, .nl = &nl};
-	rt_newproc((void *)&sync_sema_waker, &sctx);
 	rt_newproc((void *)&sync_waiter, &sctx);
+	rt_newproc((void *)&sync_sema_waker, &sctx);
 	rt_scheduleLoop();
 	rt_newproc((void *)&sync_notify_waker, &sctx);
 	rt_scheduleLoop();

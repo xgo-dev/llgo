@@ -283,12 +283,25 @@ func rewriteLocalLabelOperands(arch p9ir.Arch, ins *p9ir.Instr, localLabels map[
 	}
 }
 
+// isPlan9DirectiveOrNop reports whether upper-cased Plan 9 opcode op is a
+// non-emitting metadata directive, label, or alignment/NOP pseudo-op.
+// Shared between ensureTerminatorBeforeAppend and collectDynamicTrampolines.
+func isPlan9DirectiveOrNop(op string) bool {
+	switch op {
+	case "", "TEXT", string(p9ir.OpLABEL), "PCALIGN", "NOP", "PCDATA", "FUNCDATA", "NO_LOCAL_POINTERS":
+		return true
+	default:
+		return false
+	}
+}
+
 func ensureTerminatorBeforeAppend(fn *p9ir.Func) {
 	for i := len(fn.Instrs) - 1; i >= 0; i-- {
 		op := strings.ToUpper(string(fn.Instrs[i].Op))
-		switch op {
-		case string(p9ir.OpLABEL), "PCALIGN", "NOP", "PCDATA", "FUNCDATA", "NO_LOCAL_POINTERS":
+		if isPlan9DirectiveOrNop(op) {
 			continue
+		}
+		switch op {
 		case string(p9ir.OpRET), "JMP", "B", "UNDEF", "UD2", "HLT", "BRK", "BREAK", "UDF":
 			return
 		default:

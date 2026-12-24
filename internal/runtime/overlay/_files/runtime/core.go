@@ -143,8 +143,8 @@ func (t rtype) string() string {
 
 // Runtime errors pulled by math/bits and compiler arithmetic checks.
 var (
-	divideError   = errorString("integer divide by zero")
-	overflowError = errorString("integer overflow")
+	divideError   error = errorString("integer divide by zero")
+	overflowError error = errorString("integer overflow")
 )
 
 // zeroVal is the shared zero buffer pulled by internal/runtime/maps and reflect.
@@ -169,12 +169,32 @@ type Cleanup struct {
 }
 
 // Stop cancels a registered cleanup.
-func (c Cleanup) Stop() { _ = c.id }
+func (c Cleanup) Stop() { gcStopCleanup(c.id) }
+
+func makeCleanupClosure[S any](cleanup func(S), arg S) func() {
+	return func() {
+		cleanup(arg)
+	}
+}
 
 // AddCleanup attaches a cleanup function to ptr (Go 1.24+).
 func AddCleanup[T, S any](ptr *T, cleanup func(S), arg S) Cleanup {
-	_, _, _ = ptr, cleanup, arg
-	return Cleanup{}
+	if ptr == nil {
+		gopanic(plainError("runtime.AddCleanup: ptr is nil"))
+	}
+	var argAny any = arg
+	argEF := *(*efaceWord)(unsafe.Pointer(&argAny))
+	if argEF.typ != nil {
+		kind := (*rtABIType)(argEF.typ).kind & abiKindMask
+		if (kind == abiKindPointer || kind == abiKindUnsafePtr) && argEF.data == unsafe.Pointer(ptr) {
+			gopanic(plainError("runtime.AddCleanup: ptr is equal to arg, cleanup will never run"))
+		}
+	}
+	if cleanup == nil {
+		return Cleanup{}
+	}
+	cb := makeCleanupClosure(cleanup, arg)
+	return Cleanup{id: gcAddCleanup(unsafe.Pointer(ptr), cb)}
 }
 
 // --- Randomness backed by unmodified GOROOT internal/chacha8rand ---
@@ -228,12 +248,6 @@ func getAuxv() []uintptr { return nil }
 
 func throw(s string) { gopanic(plainError(s)) }
 func fatal(s string) { gopanic(plainError(s)) }
-
-// reflectcall invokes fn with reflection-marshaled arguments.
-func reflectcall(stackArgsType *_type, fn, stackArgs unsafe.Pointer, stackArgsSize, stackRetOffset, frameSize uint32, regArgs *abi.RegArgs) {
-	_, _, _, _, _, _, _ = stackArgsType, fn, stackArgs, stackArgsSize, stackRetOffset, frameSize, regArgs
-	gopanic(plainError("runtime.reflectcall: unimplemented in Phase 0"))
-}
 
 // --- Memory statistics & stack introspection ---
 
