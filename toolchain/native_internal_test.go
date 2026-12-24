@@ -74,16 +74,21 @@ func TestWellKnownLLVMToolPathsPerOS(t *testing.T) {
 		`C:\Users\runner\scoop\shims\lld-link.exe`,
 		`C:\ProgramData\chocolatey\bin\lld-link.exe`,
 		`D:\msys64\clang64\bin\lld-link.exe`,
-		`C:\msys64\clang64\bin\lld-link.exe`,
+		`D:\msys64\clangarm64\bin\lld-link.exe`,
 	} {
 		if !slices.Contains(winPaths, want) {
 			t.Errorf("windows wellKnownLLVMToolPathsForOS missing %q; got %v", want, winPaths)
 		}
 	}
-	// Empty ProgramFiles falls back to C:\Program Files and avoids duplicates.
+	// Empty env falls back to C:\Program Files and must not probe unauthenticated C:\msys64.
 	winDefault := wellKnownLLVMToolPathsForOS("windows", "clang", func(string) string { return "" })
 	if len(winDefault) == 0 || winDefault[0] != `C:\Program Files\LLVM\bin\clang.exe` {
 		t.Fatalf("windows default first candidate = %v, want C:\\Program Files\\LLVM\\bin\\clang.exe", winDefault)
+	}
+	for _, forbidden := range []string{`C:\msys64\clang64\bin\clang.exe`, `C:\msys64\clangarm64\bin\clang.exe`} {
+		if slices.Contains(winDefault, forbidden) {
+			t.Fatalf("windows wellKnownLLVMToolPathsForOS must not include unauthenticated %q without MSYS2_ROOT", forbidden)
+		}
 	}
 
 	darwinPaths := wellKnownLLVMToolPathsForOS("darwin", "clang", func(string) string { return "" })

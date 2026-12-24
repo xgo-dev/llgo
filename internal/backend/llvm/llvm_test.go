@@ -522,7 +522,8 @@ func TestEndToEndClangCompilesAllFeatureCGUs(t *testing.T) {
 }
 
 func TestEmitIRWorksWithoutClangAndNoLeakedTempFiles(t *testing.T) {
-	// Clear PATH and LLGO_CLANG temporarily so discoverClang finds no clang binary.
+	// Disable well-known Windows probes and clear PATH/LLGO_CLANG so discoverClang finds no clang binary.
+	llvm.SetProbeWellKnownWindowsClangForTest(t, false)
 	t.Setenv("PATH", "")
 	t.Setenv("LLGO_CLANG", "")
 

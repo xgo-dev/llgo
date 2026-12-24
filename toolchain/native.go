@@ -361,6 +361,14 @@ func wellKnownLLVMToolPaths(name string) []string {
 	return wellKnownLLVMToolPathsForOS(runtime.GOOS, name, os.Getenv)
 }
 
+// WellKnownWindowsLLVMPaths returns safe, well-known Windows installation paths
+// for an LLVM tool executable (e.g. "clang", "lld-link") using getenv.
+// Hardcoded root-level MSYS2 paths (C:\msys64) are intentionally excluded unless
+// MSYS2_ROOT is explicitly set to avoid binary-planting on default Windows setups.
+func WellKnownWindowsLLVMPaths(name string, getenv func(string) string) []string {
+	return wellKnownLLVMToolPathsForOS("windows", name, getenv)
+}
+
 func wellKnownLLVMToolPathsForOS(goos, name string, getenv func(string) string) []string {
 	exe := withExeForOS(goos, name)
 	if getenv == nil {
@@ -400,8 +408,6 @@ func wellKnownLLVMToolPathsForOS(goos, name string, getenv func(string) string) 
 			addUnique(joinOSPath(goos, msys, "clang64", "bin", exe))
 			addUnique(joinOSPath(goos, msys, "clangarm64", "bin", exe))
 		}
-		addUnique(joinOSPath(goos, `C:\msys64`, "clang64", "bin", exe))
-		addUnique(joinOSPath(goos, `C:\msys64`, "clangarm64", "bin", exe))
 
 	case "darwin":
 		for _, ver := range []string{"23", "22", "21", "20", "19"} {

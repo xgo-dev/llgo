@@ -88,6 +88,11 @@ func New(cfg Config) (*Backend, error) {
 	return b, nil
 }
 
+// probeWellKnownWindowsClang controls whether discoverClang falls back to
+// well-known Windows LLVM installation directories when clang is absent from
+// PATH. Tests may temporarily disable it via SetProbeWellKnownWindowsClangForTest.
+var probeWellKnownWindowsClang = true
+
 func discoverClang(explicit string) (string, error) {
 	if explicit != "" {
 		resolved, err := exec.LookPath(explicit)
@@ -106,7 +111,7 @@ func discoverClang(explicit string) (string, error) {
 	if resolved, err := exec.LookPath("clang"); err == nil {
 		return resolved, nil
 	}
-	if runtime.GOOS == "windows" && strings.TrimSpace(os.Getenv("PATH")) != "" {
+	if runtime.GOOS == "windows" && probeWellKnownWindowsClang {
 		for _, cand := range wellKnownWindowsClangPaths(os.Getenv) {
 			if st, err := os.Stat(cand); err == nil && !st.IsDir() {
 				return cand, nil
@@ -160,8 +165,6 @@ func wellKnownWindowsClangPaths(getenv func(string) string) []string {
 		add(joinWin(msys, "clang64", "bin", "clang.exe"))
 		add(joinWin(msys, "clangarm64", "bin", "clang.exe"))
 	}
-	add(joinWin(`C:\msys64`, "clang64", "bin", "clang.exe"))
-	add(joinWin(`C:\msys64`, "clangarm64", "bin", "clang.exe"))
 	return out
 }
 

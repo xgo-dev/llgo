@@ -3,6 +3,7 @@ package build
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -305,11 +306,11 @@ func TestResolveBinForOSAndWindowsExe(t *testing.T) {
 	if err != nil || got != winExe {
 		t.Fatalf("resolveBinForOS(windows, no-ext) = (%q, %v), want (%q, nil)", got, err, winExe)
 	}
-	if _, err := resolveBinForOS("linux", filepath.Join(dir, "llgo")); err == nil {
-		t.Fatal("resolveBinForOS(linux) must not fall back to .exe")
+	if _, err := resolveBinForOS("linux", filepath.Join(dir, "llgo")); err == nil || !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("resolveBinForOS(linux) must wrap os.ErrNotExist and not fall back to .exe, got: %v", err)
 	}
-	if _, err := resolveBinForOS("windows", dir); err == nil {
-		t.Fatal("resolveBinForOS must reject directories")
+	if _, err := resolveBinForOS("windows", dir); err == nil || !strings.Contains(err.Error(), "directory") {
+		t.Fatalf("resolveBinForOS must reject directories with a clear error, got: %v", err)
 	}
 }
 

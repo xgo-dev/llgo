@@ -33,16 +33,20 @@ func resolveBinForOS(goos, bin string) (string, error) {
 		bin = "llgo"
 	}
 	if filepath.IsAbs(bin) || strings.ContainsAny(bin, `/\`) {
-		if st, err := os.Stat(bin); err == nil && !st.IsDir() {
-			return bin, nil
+		st, err := os.Stat(bin)
+		if err == nil {
+			if !st.IsDir() {
+				return bin, nil
+			}
+			err = fmt.Errorf("%q is a directory", bin)
 		}
 		if goos == "windows" && !strings.HasSuffix(strings.ToLower(bin), ".exe") {
 			withExe := bin + ".exe"
-			if st, err := os.Stat(withExe); err == nil && !st.IsDir() {
+			if st2, err2 := os.Stat(withExe); err2 == nil && !st2.IsDir() {
 				return withExe, nil
 			}
 		}
-		return "", fmt.Errorf("build: llgo binary %q not found", bin)
+		return "", fmt.Errorf("build: llgo binary %q not usable: %w", bin, err)
 	}
 	resolved, err := exec.LookPath(bin)
 	if err != nil {

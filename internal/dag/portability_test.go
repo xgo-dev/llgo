@@ -10,6 +10,7 @@ import (
 	"github.com/xgo-dev/llgo/build"
 	"github.com/xgo-dev/llgo/packages"
 	"github.com/xgo-dev/llgo/target"
+	"github.com/xgo-dev/llgo/toolchain"
 )
 
 func TestResolveOutputPathWindowsExe(t *testing.T) {
@@ -122,17 +123,24 @@ func TestWellKnownWindowsClangCandidates(t *testing.T) {
 		"ProgramData":       `C:\ProgramData`,
 		"MSYS2_ROOT":        `D:\msys64`,
 	}
-	cands := wellKnownWindowsClangCandidates(func(k string) string { return env[k] })
+	cands := toolchain.WellKnownWindowsLLVMPaths("clang", func(k string) string { return env[k] })
 	for _, want := range []string{
 		`C:\Program Files\LLVM\bin\clang.exe`,
 		`C:\Program Files (x86)\LLVM\bin\clang.exe`,
 		`C:\Users\builder\scoop\apps\llvm\current\bin\clang.exe`,
+		`C:\Users\builder\scoop\shims\clang.exe`,
 		`C:\ProgramData\chocolatey\bin\clang.exe`,
 		`D:\msys64\clang64\bin\clang.exe`,
-		`C:\msys64\clang64\bin\clang.exe`,
+		`D:\msys64\clangarm64\bin\clang.exe`,
 	} {
 		if !slices.Contains(cands, want) {
-			t.Errorf("wellKnownWindowsClangCandidates missing %q; got %v", want, cands)
+			t.Errorf("WellKnownWindowsLLVMPaths missing %q; got %v", want, cands)
+		}
+	}
+	empty := toolchain.WellKnownWindowsLLVMPaths("clang", func(string) string { return "" })
+	for _, forbidden := range []string{`C:\msys64\clang64\bin\clang.exe`, `C:\msys64\clangarm64\bin\clang.exe`} {
+		if slices.Contains(empty, forbidden) {
+			t.Errorf("WellKnownWindowsLLVMPaths must not include unauthenticated %q without MSYS2_ROOT", forbidden)
 		}
 	}
 }

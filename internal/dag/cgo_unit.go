@@ -541,47 +541,12 @@ func resolveClangFromConfig(configured string, native *toolchain.NativeToolchain
 	if p, err := exec.LookPath("clang"); err == nil {
 		return p, nil
 	}
-	if runtime.GOOS == "windows" && strings.TrimSpace(os.Getenv("PATH")) != "" {
-		for _, cand := range wellKnownWindowsClangCandidates(os.Getenv) {
+	if runtime.GOOS == "windows" {
+		for _, cand := range toolchain.WellKnownWindowsLLVMPaths("clang", os.Getenv) {
 			if info, err := os.Stat(cand); err == nil && !info.IsDir() {
 				return cand, nil
 			}
 		}
 	}
 	return "", errors.New("dag: clang executable not found on PATH")
-}
-
-func wellKnownWindowsClangCandidates(getenv func(string) string) []string {
-	var dirs []string
-	add := func(parts ...string) {
-		if len(parts) == 0 || strings.TrimSpace(parts[0]) == "" {
-			return
-		}
-		base := strings.TrimRight(parts[0], `/\`)
-		if base == "" {
-			return
-		}
-		full := base
-		for _, p := range parts[1:] {
-			full += `\` + strings.Trim(p, `/\`)
-		}
-		if !slices.Contains(dirs, full) {
-			dirs = append(dirs, full)
-		}
-	}
-	if getenv != nil {
-		add(getenv("ProgramFiles"), "LLVM", "bin")
-		add(getenv("ProgramFiles(x86)"), "LLVM", "bin")
-		add(getenv("USERPROFILE"), "scoop", "apps", "llvm", "current", "bin")
-		add(getenv("ProgramData"), "chocolatey", "bin")
-		add(getenv("MSYS2_ROOT"), "clang64", "bin")
-		add(getenv("MSYS2_ROOT"), "clangarm64", "bin")
-	}
-	add(`C:\Program Files\LLVM\bin`)
-	add(`C:\msys64\clang64\bin`)
-	out := make([]string, 0, len(dirs))
-	for _, d := range dirs {
-		out = append(out, d+`\clang.exe`)
-	}
-	return out
 }

@@ -11,6 +11,15 @@ import (
 	"github.com/xgo-dev/llgo/target"
 )
 
+// SetProbeWellKnownWindowsClangForTest overrides well-known Windows clang
+// probing for the duration of t so no-clang tests do not rely on PATH hacks.
+func SetProbeWellKnownWindowsClangForTest(t *testing.T, enabled bool) {
+	t.Helper()
+	prev := probeWellKnownWindowsClang
+	probeWellKnownWindowsClang = enabled
+	t.Cleanup(func() { probeWellKnownWindowsClang = prev })
+}
+
 func TestWellKnownWindowsClangPaths(t *testing.T) {
 	env := map[string]string{
 		"ProgramFiles":      `C:\Program Files`,
@@ -27,17 +36,22 @@ func TestWellKnownWindowsClangPaths(t *testing.T) {
 		`C:\Users\ci\scoop\shims\clang.exe`,
 		`C:\ProgramData\chocolatey\bin\clang.exe`,
 		`E:\msys64\clang64\bin\clang.exe`,
-		`C:\msys64\clang64\bin\clang.exe`,
+		`E:\msys64\clangarm64\bin\clang.exe`,
 	} {
 		if !slices.Contains(got, want) {
 			t.Errorf("wellKnownWindowsClangPaths missing %q; got %v", want, got)
 		}
 	}
 
-	// Empty ProgramFiles falls back to C:\Program Files\LLVM\bin\clang.exe with no duplicates.
+	// Empty env must not probe unauthenticated C:\msys64 paths.
 	def := wellKnownWindowsClangPaths(func(string) string { return "" })
 	if len(def) == 0 || def[0] != `C:\Program Files\LLVM\bin\clang.exe` {
 		t.Fatalf("default first Windows clang path = %v", def)
+	}
+	for _, forbidden := range []string{`C:\msys64\clang64\bin\clang.exe`, `C:\msys64\clangarm64\bin\clang.exe`} {
+		if slices.Contains(def, forbidden) {
+			t.Fatalf("wellKnownWindowsClangPaths must not include unauthenticated %q without MSYS2_ROOT", forbidden)
+		}
 	}
 	seen := make(map[string]bool, len(def))
 	for _, p := range def {
