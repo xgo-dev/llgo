@@ -140,7 +140,7 @@ flowchart TD
 
 | Stage | Input → Output | Owner | Dependency Gate (`arch_test`) | Verified Behavior Today | Phase 0 Pending Gate |
 |---|---|---|---|---|---|
-| **1 & 1.5 Front / Entry Prune** | Sources / Overlays → `packages.Graph`, frozen `directive.FileDirectives`, `types.Package` | `packages`, `directive`, `types`, `internal/parser`, `internal/cgo`, `internal/specialize` | Enforced (0 LLVM / 0 CGo on public pkgs; `specialize` ⊥ `goir`) | `target` 213-board JSON/inheritance; `directive` & `types` frozen isolation; `packages.Graph.Prune` | `toolchain.ResolveGo`, `packages.LoadGraph`/`Load`, `types.Check`, entry specialization rewrite |
+| **1 & 1.5 Front / Entry Prune** | Sources / Overlays → `packages.Graph`, frozen `directive.FileDirectives`, `types.Package` | `packages`, `directive`, `types`, `internal/parser`, `internal/cgo`, `internal/specialize` | Enforced (0 LLVM / 0 CGo on public pkgs; `specialize` ⊥ `goir`) | `target` 213-board JSON/inheritance; `directive` & `types` frozen isolation; `packages.Graph.Prune`; `internal/specialize` (`fmt`/`encoding/binary`/`encoding/json` entry rewrite & `Graph.Prune` wiring) | `toolchain.ResolveGo`, `packages.LoadGraph`/`Load`, `types.Check`, DAG Stage 1.5 wiring |
 | **2 Canonical GoIR** | `types.Package` → frozen `goir.Package` + `goir.RawSummary` | `internal/goir` | Enforced (`goir` → `directive`, `types`, `ssa`) | `Derive`/`Freeze`, `Edge`, `KeepSucc`, `checkFunc`/`memCheck`, `HostLayout` ABI, `RawSummary.Digest`, semantic `FuncBodyHash` | Frontend AST/`go/types` → GoIR lowering |
 | **3 Pure-Metadata IPA** | `[]*goir.RawSummary` → frozen `ipa.ProgramFacts` | `internal/ipa` | Enforced (`ipa` → `goir` only) | Fixed-point `ipa.Analyze` (reachability, RTA, factory devirt, $O(V+E)$ call propagation, interface-slot escape meet, init pruning), `PlanCache`/`PlanKey`, `ComputeSliceHash` (transitive inline/factory/devirt + `NeedsAllMethodTables`), `StartupConfig` separation | `internal/dag` end-to-end session plan-cache wiring |
 | **4 Single-Pass Opt** | Frozen `goir.Package` + `ProgramFacts` → frozen `goir.Package` | `internal/opt` (`devirtualize`, `inline`, `escape`, `prove`) | Enforced (`opt` ⊥ `coro`/`lower`/`lir`) | Single-`Derive`/single-`Freeze` `opt.Run`, `-d=checkir`, `BodyReader` + `InlineCandidate`/`FuncBodyHash` cross-pkg expansion | `devirtualize`, `escape`, `prove`, full multi-block `inline` (`-pgo`), strip-mining |
@@ -189,7 +189,7 @@ xgo-dev/llgo (dev)
 │   └── lean/                     # Pinned Lean 4 core-lib proofs (zero Mathlib, axiom-audited in CI; non-Go dir)
 └── internal/
     ├── bitvec/                   # Shared compact bitvectors (mirroring cmd/compile/internal/bitvec)
-    ├── specialize/               # Reserved Stage 1.5 entry specialization, before scheduling package bodies
+    ├── specialize/               # Stage 1.5 entry specialization (fmt, encoding/binary, encoding/json) and graph pruning
     ├── parser/                   # Stage 1: stdlib go/parser + directive + #cgo llgo + //go:embed + asm GLOBL
     ├── cgo/                      # Stage 1: Direct C-ABI rewrite + closure elision + Go 1.28 cgo -binding
     ├── ssa/                      # Shared read-only CFG/DomTree/Loop/Liveness/SparseSet/Cache library (ssa, dom, check, loop, live)
