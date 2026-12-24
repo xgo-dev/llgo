@@ -15,6 +15,8 @@ The exact backend contract (`Options`, `CompileOutput`, `Backend.CompileCGU(cgu 
 - [internal/backend/backend.go](../../internal/backend/backend.go)
 - [target/target.go](../../target/target.go)
 
+`CompileCGU` accepts either a verified whole-package `*lir.CGU` (for small packages) or any independently verified Stage 7 shard `*lir.CGU` produced by `lir.ShardCGU` (honoring `LinkExternal + VisHidden` cross-shard intra-package symbols and co-located `LinkInternal` coroutine pairs).
+
 ---
 
 ## 2. Dual LLVM Backend Adapters (Side-by-Side Evaluation)

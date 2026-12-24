@@ -34,6 +34,7 @@ echo "Lean toolchain verified: ${ACTUAL_VER_LINE}"
 shopt -s nullglob
 REQUIRED_FILES=(
   "CFenceEpoch.lean"
+  "CGUSharding.lean"
   "CacheSoundness.lean"
   "Defer.lean"
   "Escape.lean"
@@ -91,6 +92,14 @@ required = {
         "LLGoNewGen.CFenceEpoch.stale_site_never_fastpath",
         "LLGoNewGen.CFenceEpoch.saturated_always_fenced",
         "LLGoNewGen.CFenceEpoch.naive_wrap_counterexample",
+    ],
+    "CGUSharding.lean": [
+        "LLGoNewGen.CGUSharding.shard_partition_exact",
+        "LLGoNewGen.CGUSharding.cross_shard_ref_linkable",
+        "LLGoNewGen.CGUSharding.coro_pair_colocated_preserves_internal",
+        "LLGoNewGen.CGUSharding.single_func_edit_isolated",
+        "LLGoNewGen.CGUSharding.unpromoted_internal_cross_ref_invalid",
+        "LLGoNewGen.CGUSharding.split_coro_pair_forces_promotion",
     ],
     "Defer.lean": [
         "LLGoNewGen.Defer.path_strictly_increasing",
