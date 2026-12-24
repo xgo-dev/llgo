@@ -73,3 +73,8 @@ func (p *Package) String() string {
 	}
 	return sb.String()
 }
+
+// Print returns the deterministic canonical textual dump of p (alias for String).
+func (p *Package) Print() string {
+	return p.String()
+}
