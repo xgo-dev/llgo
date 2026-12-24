@@ -112,7 +112,7 @@ func VerifyStage4Dialect(pkg *goir.Package) error {
 }
 
 func verifyFuncStage4Dialect(fn goir.Func) error {
-	if !fn.IsDefined() {
+	if !fn.IsDefined() || !fn.HasFeature(goir.FeatHasCoroOp|goir.FeatHasInvalidOp) {
 		return nil
 	}
 	for bi := range fn.NumBlocks() {

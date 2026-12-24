@@ -66,21 +66,8 @@ func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) error {
 }
 
 func analyzeFunc(pkg *goir.Package, fn goir.Func, facts *ipa.ProgramFacts, opts Options) []valueEdit {
-	// Fast check: skip functions with no allocation sites before DomTree/Loops (zero-clone untouched functions).
-	hasAlloc := false
-	for bi := range fn.NumBlocks() {
-		b := fn.BlockAt(bi)
-		for vi := range b.NumValues() {
-			if isAllocSite(b.Value(vi)) {
-				hasAlloc = true
-				break
-			}
-		}
-		if hasAlloc {
-			break
-		}
-	}
-	if !hasAlloc {
+	// O(1) feature fast-skip: functions without any allocation/convert site skip DomTree/Loops zero-clone.
+	if !fn.HasFeature(goir.FeatHasAllocSite) {
 		return nil
 	}
 
