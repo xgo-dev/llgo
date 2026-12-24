@@ -17,8 +17,11 @@ package lower_test
 import (
 	"testing"
 
+	"github.com/xgo-dev/llgo/directive"
+	"github.com/xgo-dev/llgo/internal/goir"
 	"github.com/xgo-dev/llgo/internal/lir"
 	"github.com/xgo-dev/llgo/internal/lower"
+	"github.com/xgo-dev/llgo/internal/runtime/gc"
 	"github.com/xgo-dev/llgo/internal/ssa"
 )
 
@@ -183,6 +186,58 @@ func TestFormalGroup8_LargeAggregateLoweringShape(t *testing.T) {
 		}
 		if err := cgu.VerifyAggregateLimit(lower.MaxScalarAggregateBytes); err == nil {
 			t.Fatal("VerifyAggregateLimit failed to reject overflowing [1<<61]i64 array type")
+		}
+	})
+
+	t.Run("RealLowerRun_32KiBArrayByAddress", func(t *testing.T) {
+		pkg := goir.NewPackage("formal.largeagg.goir", 8, 8)
+		u64T := pkg.AddBasicType(goir.TypeUint64)
+		i64T := pkg.AddBasicType(goir.TypeInt64)
+		bigArrT := pkg.AddArrayType(u64T, 4096) // 32,768 bytes >> 64 B ceiling
+		ptrBigArr := pkg.AddPointerType(bigArrT)
+		ptrU64 := pkg.AddPointerType(u64T)
+
+		sig := pkg.AddFuncType([]goir.TypeID{ptrBigArr, ptrBigArr, i64T}, []goir.TypeID{u64T}, directive.CallConvGo, false)
+		fb := pkg.NewFuncBuilder("formal.largeagg.goir.CopyZeroRead", sig)
+		b0 := fb.NewBlock()
+		m0 := fb.InitMem()
+		dst := fb.Param(0)
+		src := fb.Param(1)
+		idx := fb.Param(2)
+
+		_, m1 := b0.AddMemOp(goir.OpMemCopy, m0, 4096*8, 0, 0, nil, dst, src)
+		_, m2 := b0.AddMemOp(goir.OpMemZero, m1.ID(), 4096*8, 0, 0, nil, src)
+		elemPtr := b0.AddOp(goir.OpIndexAddr, ptrU64, ssa.NoValue, 0, 0, 0, dst, idx)
+		elemVal, _ := b0.AddMemOp(goir.OpLoad, m2.ID(), 0, 0, 0, []goir.TypeID{u64T}, elemPtr.ID())
+		b0.Set(goir.Ret(elemVal[0].ID()))
+		pkg.AddFunc(fb)
+		pkg.Freeze()
+
+		cgu, err := lower.Run(pkg, nil, lower.Options{
+			GCCaps: gc.ProfilePrecise.Caps(),
+		})
+		if err != nil {
+			t.Fatalf("real lower.Run failed on 32 KiB array package: %v", err)
+		}
+		if err := cgu.Verify(); err != nil {
+			t.Fatalf("CGU.Verify failed on real lower.Run output: %v", err)
+		}
+		if err := cgu.VerifyAggregateLimit(lower.MaxScalarAggregateBytes); err != nil {
+			t.Fatalf("CGU.VerifyAggregateLimit(%d) failed on real lower.Run output: %v", lower.MaxScalarAggregateBytes, err)
+		}
+
+		f := cgu.Func("formal.largeagg.goir.CopyZeroRead")
+		if f == nil {
+			t.Fatal("missing lowered formal.largeagg.goir.CopyZeroRead")
+		}
+		if got := countOp(f, lir.OpMemmove); got < 1 {
+			t.Fatalf("expected >= 1 OpMemmove for 32 KiB OpMemCopy, got %d", got)
+		}
+		if got := countOp(f, lir.OpMemset); got < 1 {
+			t.Fatalf("expected >= 1 OpMemset for 32 KiB OpMemZero, got %d", got)
+		}
+		if got := countOp(f, lir.OpGEP); got < 1 {
+			t.Fatalf("expected >= 1 OpGEP for indexed element read, got %d", got)
 		}
 	})
 }

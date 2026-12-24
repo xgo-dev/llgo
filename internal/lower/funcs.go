@@ -1,0 +1,642 @@
+package lower
+
+import (
+	"fmt"
+	"strconv"
+	"strings"
+
+	"github.com/xgo-dev/llgo/directive"
+	"github.com/xgo-dev/llgo/internal/goir"
+	"github.com/xgo-dev/llgo/internal/ipa"
+	"github.com/xgo-dev/llgo/internal/lir"
+	"github.com/xgo-dev/llgo/internal/liveness"
+	"github.com/xgo-dev/llgo/internal/ssa"
+)
+
+type pkgLowerer struct {
+	pkg             *goir.Package
+	cgu             *lir.CGU
+	facts           *ipa.ProgramFacts
+	opts            Options
+	tl              *typeLowerer
+	seenGlobals     map[string]bool
+	seenFuncs       map[string]bool
+	strLitSyms      map[string]string
+	funcValSyms     map[string]string
+	cfenceSiteCount int
+}
+
+func newPkgLowerer(pkg *goir.Package, cgu *lir.CGU, facts *ipa.ProgramFacts, opts Options, tl *typeLowerer) *pkgLowerer {
+	sg := make(map[string]bool, len(cgu.Globals)+16)
+	for i := range cgu.Globals {
+		sg[cgu.Globals[i].Sym] = true
+	}
+	sf := make(map[string]bool, len(cgu.Funcs)+pkg.NumFuncs())
+	for _, f := range cgu.Funcs {
+		sf[f.Spec.Sym] = true
+	}
+	return &pkgLowerer{
+		pkg:         pkg,
+		cgu:         cgu,
+		facts:       facts,
+		opts:        opts,
+		tl:          tl,
+		seenGlobals: sg,
+		seenFuncs:   sf,
+		strLitSyms:  make(map[string]string),
+		funcValSyms: make(map[string]string),
+	}
+}
+
+func (pl *pkgLowerer) internFuncVal(fnSym string) string {
+	if sym, ok := pl.funcValSyms[fnSym]; ok {
+		return sym
+	}
+	sym := fnSym + "$fval"
+	if !pl.seenGlobals[sym] {
+		pl.seenGlobals[sym] = true
+		pl.cgu.Globals = append(pl.cgu.Globals, lir.Global{
+			Sym:     sym,
+			TypeID:  pl.tl.goPtrMemT,
+			Linkage: lir.LinkOnceODR,
+			Vis:     lir.VisHidden,
+			Const:   true,
+			Align:   int32(pl.tl.wordSize),
+			Data:    make([]byte, pl.tl.wordSize),
+			Relocs:  []lir.Reloc{{Offset: 0, Sym: fnSym, Kind: lir.RelocAbsPtr}},
+		})
+	}
+	pl.funcValSyms[fnSym] = sym
+	return sym
+}
+
+func (pl *pkgLowerer) addGlobal(g lir.Global) string {
+	base := g.Sym
+	sym := base
+	for suffix := 1; pl.seenGlobals[sym]; suffix++ {
+		sym = base + "$" + strconv.Itoa(suffix)
+	}
+	g.Sym = sym
+	pl.seenGlobals[sym] = true
+	pl.cgu.Globals = append(pl.cgu.Globals, g)
+	return sym
+}
+
+func (pl *pkgLowerer) internStringLit(s string) string {
+	if sym, ok := pl.strLitSyms[s]; ok {
+		return sym
+	}
+	sym := pl.addGlobal(lir.Global{
+		Sym:     pl.pkg.PkgPath() + ".$str." + strconv.Itoa(len(pl.strLitSyms)),
+		TypeID:  pl.cgu.AddArrayType(pl.tl.i8T, int64(len(s))),
+		Linkage: lir.LinkPrivate,
+		Vis:     lir.VisHidden,
+		Const:   true,
+		Align:   1,
+		Data:    []byte(s),
+	})
+	pl.strLitSyms[s] = sym
+	return sym
+}
+
+// funcLowerMeta carries Go-semantic GC root and TLS metadata from Stage 6.2/6.3
+// into Stage 6.4 (gc_shadow.go) without coupling internal/liveness to goir.
+type funcLowerMeta struct {
+	rootInput liveness.RootInput
+	rootType  map[ssa.ValueID]goir.TypeID
+	tlsCalls  []ssa.ValueID
+}
+
+type deferEntry struct {
+	bit      uint
+	sym      string
+	argTypes []goir.Type
+	argSlots []ssa.ValueID
+}
+
+type pendingPhi struct {
+	goirPhi goir.Value
+	lirPhi  ssa.ValueID
+	toGB    ssa.BlockID
+}
+
+type funcLowerer struct {
+	pl    *pkgLowerer
+	tl    *typeLowerer
+	goFn  goir.Func
+	lirFn *lir.Func
+	lsig  loweredSig
+	meta  *funcLowerMeta
+
+	// Block & value mapping
+	entryBlk      []ssa.BlockID
+	lirPredOrder  [][]int // lirPredOrder[toGB][p] = GoIR pred index in toGB.preds
+	curBlk        ssa.BlockID
+	valMap        map[ssa.ValueID]ssa.ValueID
+	tupleResults  map[ssa.ValueID][]ssa.ValueID
+	sretParams    map[int]ssa.ValueID // Go result index -> sret OpParam ValueID
+	pendingPhis   []pendingPhi
+	stackAllocSet map[ssa.ValueID]bool // Known non-escaping local OpStackAlloc addresses
+
+	// Pre-allocated b0 slots keyed by GoIR ValueID
+	preAllocSlot  map[ssa.ValueID]ssa.ValueID
+	preSRetSlots  map[ssa.ValueID]map[int]ssa.ValueID
+	preBoxSlot    map[ssa.ValueID]ssa.ValueID
+	preWordSlot   map[ssa.ValueID]ssa.ValueID
+	blockTLS      map[ssa.BlockID]ssa.ValueID
+	uintptrBaseOf map[ssa.ValueID]ssa.ValueID // uintptr SSA value -> originating Go pointer LIR value
+
+	// Defer / EH state
+	hasDefer        bool
+	hasBlockingC    bool
+	defers          []deferEntry
+	deferByGoIRVal  map[ssa.ValueID]int
+	deferMask       ssa.ValueID
+	ehSlot          ssa.ValueID
+	exRootSlot      ssa.ValueID
+	unwindDrainBlk  ssa.BlockID
+	unwindDrainExIn []ssa.ValueID
+}
+
+func (pl *pkgLowerer) lowerFunc(fn goir.Func) (int, *funcLowerMeta, error) {
+	if pl.seenFuncs[fn.Sym()] {
+		return -1, nil, nil
+	}
+
+	var esc ipa.EscapeSummary
+	if pl.facts != nil {
+		esc = pl.facts.Func(fn.Sym()).Escape()
+	}
+	lsig, err := pl.tl.lowerFuncSig(fn.Sig(), esc, pl.opts.CallConv)
+	if err != nil {
+		return -1, nil, fmt.Errorf("lower %s sig: %w", fn.Sym(), err)
+	}
+
+	spec := lir.FuncSpec{
+		Sym:     fn.Sym(),
+		Sig:     lsig.sig,
+		Linkage: lir.LinkExternal,
+		Vis:     lir.VisDefault,
+		Attr:    lir.AttrPreserveFP,
+		Platform: lir.PlatformAttr{
+			TargetFeatures: fn.TargetFeatures(),
+		},
+	}
+	if fn.IsNoInline() {
+		spec.Attr |= lir.AttrNoInline
+	}
+	if strings.HasSuffix(fn.Sym(), "$resume") {
+		spec.Linkage = lir.LinkInternal
+		spec.Vis = lir.VisHidden
+		if fn.IsNoInline() {
+			spec.Attr |= lir.AttrCold | lir.AttrOptSize
+		}
+	}
+
+	lirFn := pl.cgu.AddFunc(spec)
+	pl.seenFuncs[fn.Sym()] = true
+	fnIdx := len(pl.cgu.Funcs) - 1
+
+	if fn.IsDecl() {
+		return fnIdx, nil, nil
+	}
+
+	meta := &funcLowerMeta{
+		rootInput: liveness.RootInput{
+			GCRoots:    make(map[ssa.ValueID]bool),
+			BaseOf:     make(map[ssa.ValueID]ssa.ValueID),
+			Safepoints: make(map[ssa.ValueID]bool),
+			KeepAlives: make(map[ssa.ValueID][]ssa.ValueID),
+		},
+		rootType: make(map[ssa.ValueID]goir.TypeID),
+	}
+
+	fl := &funcLowerer{
+		pl:             pl,
+		tl:             pl.tl,
+		goFn:           fn,
+		lirFn:          lirFn,
+		lsig:           lsig,
+		meta:           meta,
+		entryBlk:       make([]ssa.BlockID, fn.NumBlocks()),
+		lirPredOrder:   make([][]int, fn.NumBlocks()),
+		valMap:         make(map[ssa.ValueID]ssa.ValueID, fn.NumValues()),
+		tupleResults:   make(map[ssa.ValueID][]ssa.ValueID),
+		sretParams:     make(map[int]ssa.ValueID),
+		stackAllocSet:  make(map[ssa.ValueID]bool),
+		preAllocSlot:   make(map[ssa.ValueID]ssa.ValueID),
+		preSRetSlots:   make(map[ssa.ValueID]map[int]ssa.ValueID),
+		preBoxSlot:     make(map[ssa.ValueID]ssa.ValueID),
+		preWordSlot:    make(map[ssa.ValueID]ssa.ValueID),
+		blockTLS:       make(map[ssa.BlockID]ssa.ValueID),
+		uintptrBaseOf:  make(map[ssa.ValueID]ssa.ValueID),
+		deferByGoIRVal: make(map[ssa.ValueID]int),
+	}
+
+	if err := fl.run(); err != nil {
+		return -1, nil, fmt.Errorf("lower %s: %w", fn.Sym(), err)
+	}
+	return fnIdx, meta, nil
+}
+
+func (fl *funcLowerer) run() error {
+	// Pre-create entry LIR blocks for every GoIR block so forward branch targets exist.
+	for bi := range fl.goFn.NumBlocks() {
+		fl.entryBlk[bi] = fl.lirFn.AddBlock()
+	}
+	b0 := fl.entryBlk[0]
+
+	// Compute RPO once and reuse it for both entry-slot scanning and lowering.
+	rpo := fl.goFn.DomTree().RPO()
+
+	// 1. Emit all GoIR OpParam values in b0 first, plus sret OpParam values.
+	gb0 := fl.goFn.BlockAt(0)
+	for vi := range gb0.NumValues() {
+		v := gb0.Value(vi)
+		if v.Op() != goir.OpParam {
+			continue
+		}
+		goIdx := int(v.AuxInt())
+		physT := fl.lsig.sig.Params[goIdx].TypeID
+		lid := fl.lirFn.AddValue(b0, lir.OpParam, physT, int64(goIdx), fmt.Sprintf("p%d", goIdx))
+		fl.lirFn.Value(lid).SetPos(v.Pos())
+		fl.valMap[v.ID()] = lid
+		if v.Type().HasPointers() && !isLargeAggregate(v.Type()) && !fl.goFn.Sig().IsNativeFunc() {
+			fl.registerGCRoot(lid, v.TypeID())
+		}
+	}
+	for sretOrd, goResIdx := range fl.lsig.sretResultIdx {
+		physParamIdx := fl.lsig.resultSRetParam[goResIdx]
+		lid := fl.lirFn.AddValue(b0, lir.OpParam, fl.tl.ptrT, int64(physParamIdx), fmt.Sprintf("sret%d", sretOrd))
+		fl.sretParams[goResIdx] = lid
+	}
+
+	// 2. Single linear pass over reachable blocks (RPO): discover defers and
+	// blocking C calls, and emit all entry-block OpStackAlloc slots right after
+	// OpParams (ensuring static allocas stay at the top of b0 without emitting
+	// dead stack slots for unreachable blocks).
+	if err := fl.scanAndAllocEntrySlots(b0, rpo); err != nil {
+		return err
+	}
+
+	// Initialize defer bitmask to 0 in b0 if the function uses defers.
+	if fl.hasDefer {
+		zero64 := fl.lirFn.AddValue(b0, lir.OpConstInt, fl.tl.i64T, 0, "")
+		_ = fl.lirFn.AddValue(b0, lir.OpStore, fl.tl.voidT, fl.tl.i64Align, "", fl.deferMask, zero64)
+	}
+
+	// 3. Lower reachable blocks in reverse postorder (RPO) so every dominating
+	// definition is lowered into fl.valMap before any dominated use. Unreachable
+	// blocks are terminated cleanly with BlockUnreachable.
+	var visited []bool
+	if len(rpo) < fl.goFn.NumBlocks() {
+		visited = make([]bool, fl.goFn.NumBlocks())
+	}
+	for _, bid := range rpo {
+		bi := int(bid)
+		if visited != nil {
+			visited[bi] = true
+		}
+		gb := fl.goFn.BlockAt(bi)
+		fl.curBlk = fl.entryBlk[bi]
+		for vi := range gb.NumValues() {
+			v := gb.Value(vi)
+			if err := fl.lowerValue(v); err != nil {
+				return err
+			}
+		}
+		if err := fl.lowerTerminator(gb); err != nil {
+			return err
+		}
+	}
+	if visited != nil {
+		for bi := range fl.goFn.NumBlocks() {
+			if !visited[bi] {
+				fl.lirFn.SetBlock(fl.entryBlk[bi], lir.BlockUnreachable, nil, nil)
+			}
+		}
+	}
+
+	// 4. Emit shared defer unwind-drain block if any invoke routed unwinds to it.
+	if fl.hasDefer && len(fl.unwindDrainExIn) > 0 {
+		if err := fl.finalizeDeferUnwindDrain(); err != nil {
+			return err
+		}
+	}
+
+	// 5. Wire all OpPhi operands in exact LIR predecessor order.
+	for _, pp := range fl.pendingPhis {
+		order := fl.lirPredOrder[pp.toGB]
+		args := make([]ssa.ValueID, len(order))
+		for p, goirPredIdx := range order {
+			args[p] = fl.getVal(pp.goirPhi.ArgID(goirPredIdx))
+		}
+		fl.lirFn.SetValueArgs(pp.lirPhi, args...)
+	}
+
+	return nil
+}
+
+func (fl *funcLowerer) scanAndAllocEntrySlots(b0 ssa.BlockID, rpo []ssa.BlockID) error {
+	allocSlot := func(size int64, name string) ssa.ValueID {
+		if size <= 0 {
+			size = 1
+		}
+		id := fl.lirFn.AddValue(b0, lir.OpStackAlloc, fl.tl.ptrT, size, name)
+		fl.stackAllocSet[id] = true
+		return id
+	}
+
+	for _, bid := range rpo {
+		gb := fl.goFn.BlockAt(int(bid))
+		for vi := range gb.NumValues() {
+			v := gb.Value(vi)
+			switch v.Op() {
+			case goir.OpDeferPush:
+				fl.hasDefer = true
+				idx := len(fl.defers)
+				argTypes := make([]goir.Type, v.NumArgs())
+				for i := range argTypes {
+					argTypes[i] = v.Arg(i).Type()
+				}
+				fl.defers = append(fl.defers, deferEntry{
+					bit:      uint(idx),
+					sym:      v.SymName(),
+					argTypes: argTypes,
+					argSlots: make([]ssa.ValueID, len(argTypes)),
+				})
+				fl.deferByGoIRVal[v.ID()] = idx
+			case goir.OpAlloc:
+				allocT := fl.allocElemType(v)
+				fl.preAllocSlot[v.ID()] = allocSlot(max(allocT.Size(), 1), fmt.Sprintf("local_%d", v.ID()))
+			case goir.OpLoad, goir.OpConstZero, goir.OpUndef:
+				resTypes := fl.dataResultTypes(v)
+				if len(resTypes) == 1 && isLargeAggregate(resTypes[0]) {
+					fl.preAllocSlot[v.ID()] = allocSlot(resTypes[0].Size(), fmt.Sprintf("agg_%d", v.ID()))
+				}
+			case goir.OpTypeAssert:
+				resTypes := fl.dataResultTypes(v)
+				if len(resTypes) >= 1 && isLargeAggregate(resTypes[0]) {
+					fl.preAllocSlot[v.ID()] = allocSlot(max(resTypes[0].Size(), 1), fmt.Sprintf("assert_%d", v.ID()))
+				}
+			case goir.OpCall, goir.OpCallIndirect, goir.OpIfaceCall, goir.OpForeignCall, goir.OpPyCall,
+				goir.OpMapLookup, goir.OpChanRecv:
+				switch v.Op() {
+				case goir.OpForeignCall:
+					if !v.HasFlag(goir.FlagNonBlock) && !isAllowlistedNonBlockingC(v.SymName()) {
+						fl.hasBlockingC = true
+					}
+				case goir.OpCall:
+					if callee := fl.pl.pkg.Func(v.SymName()); callee.Valid() && callee.Sig().IsNativeFunc() {
+						if !v.HasFlag(goir.FlagNonBlock) && !isAllowlistedNonBlockingC(v.SymName()) {
+							fl.hasBlockingC = true
+						}
+					}
+				}
+				resTypes := fl.dataResultTypes(v)
+				if len(resTypes) == 1 {
+					if isLargeAggregate(resTypes[0]) {
+						fl.preSRetSlots[v.ID()] = map[int]ssa.ValueID{
+							0: allocSlot(max(resTypes[0].Size(), 1), fmt.Sprintf("sret_%d_0", v.ID())),
+						}
+					}
+				} else if len(resTypes) >= 2 {
+					ls, err := fl.tl.lowerCallSig(nil, resTypes, directive.CallConvGo, false)
+					if err != nil {
+						return err
+					}
+					if len(ls.sretResultIdx) > 0 {
+						m := make(map[int]ssa.ValueID, len(ls.sretResultIdx))
+						for _, rIdx := range ls.sretResultIdx {
+							m[rIdx] = allocSlot(max(resTypes[rIdx].Size(), 1), fmt.Sprintf("sret_%d_%d", v.ID(), rIdx))
+						}
+						fl.preSRetSlots[v.ID()] = m
+					}
+				}
+			case goir.OpMakeIface:
+				if v.NumArgs() >= 1 {
+					dt := v.Arg(0).Type()
+					if !isSingleGoPtrKind(dt) {
+						fl.preBoxSlot[v.ID()] = allocSlot(max(dt.Size(), 1), fmt.Sprintf("box_%d", v.ID()))
+					}
+				}
+			case goir.OpSliceAppend:
+				fl.preWordSlot[v.ID()] = allocSlot(fl.tl.wordSize, fmt.Sprintf("outcap_%d", v.ID()))
+			case goir.OpIntrinsic:
+				if v.SymName() == "runtime.decoderune" {
+					fl.preWordSlot[v.ID()] = allocSlot(fl.tl.wordSize, fmt.Sprintf("outnext_%d", v.ID()))
+				}
+			case goir.OpConvert:
+				if v.NumArgs() >= 1 && isIntTypeKind(v.Arg(0).Type().Kind()) {
+					if resTypes := fl.dataResultTypes(v); len(resTypes) > 0 && resTypes[0].Kind() == goir.TypeString {
+						fl.preWordSlot[v.ID()] = allocSlot(fl.tl.wordSize, fmt.Sprintf("outlen_%d", v.ID()))
+					}
+				}
+			}
+		}
+	}
+
+	if fl.hasDefer {
+		fl.deferMask = allocSlot(8, "defer_mask")
+		fl.ehSlot = allocSlot(64, "eh_slot")
+		for i := range fl.defers {
+			for ai, at := range fl.defers[i].argTypes {
+				fl.defers[i].argSlots[ai] = allocSlot(max(at.Size(), 1), fmt.Sprintf("defer_%d_arg%d", i, ai))
+			}
+		}
+	}
+	if fl.hasBlockingC && fl.pl.opts.GCCaps.NeedsShadowRoots {
+		fl.exRootSlot = allocSlot(fl.tl.shadowHeaderSize()+fl.tl.wordSize, "ex_root_slot")
+	}
+	return nil
+}
+
+func (fl *funcLowerer) allocElemType(v goir.Value) goir.Type {
+	if aux := v.AuxType(); aux != 0 {
+		return fl.pl.pkg.Type(aux)
+	}
+	resTypes := fl.dataResultTypes(v)
+	if len(resTypes) > 0 && resTypes[0].Kind() == goir.TypePointer {
+		return resTypes[0].Elem()
+	}
+	return fl.pl.pkg.Type(fl.pl.pkg.MemType())
+}
+
+// dataResultTypes extracts the semantic non-memory result Go types of v.
+func (fl *funcLowerer) dataResultTypes(v goir.Value) []goir.Type {
+	t := v.Type()
+	if t.IsMemory() || t.Kind() == goir.TypeVoid {
+		return nil
+	}
+	if t.IsTuple() {
+		n := t.NumTupleElems()
+		out := make([]goir.Type, 0, n)
+		for i := range n {
+			et := t.TupleElem(i)
+			if !et.IsMemory() {
+				out = append(out, et)
+			}
+		}
+		return out
+	}
+	return []goir.Type{t}
+}
+
+func (fl *funcLowerer) registerGCRoot(lirVal ssa.ValueID, goTID goir.TypeID) {
+	if lirVal == ssa.NoValue || fl.stackAllocSet[lirVal] {
+		return
+	}
+	gt := fl.pl.pkg.Type(goTID)
+	if !gt.Valid() || !gt.HasPointers() || isLargeAggregate(gt) {
+		return
+	}
+	fl.meta.rootInput.GCRoots[lirVal] = true
+	fl.meta.rootType[lirVal] = goTID
+}
+
+func (fl *funcLowerer) registerBaseOf(derived, base ssa.ValueID) {
+	if derived == ssa.NoValue || base == ssa.NoValue || derived == base {
+		return
+	}
+	fl.meta.rootInput.BaseOf[derived] = base
+}
+
+func (fl *funcLowerer) markSafepoint(callID ssa.ValueID, keepAlives []ssa.ValueID) {
+	fl.meta.rootInput.Safepoints[callID] = true
+	if len(keepAlives) > 0 {
+		fl.meta.rootInput.KeepAlives[callID] = append(fl.meta.rootInput.KeepAlives[callID], keepAlives...)
+	}
+}
+
+func (fl *funcLowerer) emitTLSLoad(blk ssa.BlockID) ssa.ValueID {
+	if id, ok := fl.blockTLS[blk]; ok {
+		return id
+	}
+	id := fl.lirFn.AddValue(blk, lir.OpCall, fl.tl.ptrT, 0, "runtime.tlsPtr")
+	fl.lirFn.Value(id).AddFlags(lir.FlagNoUnwind)
+	fl.blockTLS[blk] = id
+	fl.meta.tlsCalls = append(fl.meta.tlsCalls, id)
+	return id
+}
+
+func (fl *funcLowerer) getVal(goID ssa.ValueID) ssa.ValueID {
+	id, ok := fl.valMap[goID]
+	if !ok {
+		panic(fmt.Sprintf("lower %s: unmapped goir value %s", fl.goFn.Sym(), goID))
+	}
+	return id
+}
+
+func (fl *funcLowerer) bindSingleOrTuple(v goir.Value, lirVal ssa.ValueID) {
+	if v.Type().IsTuple() {
+		fl.tupleResults[v.ID()] = []ssa.ValueID{lirVal}
+	} else {
+		fl.valMap[v.ID()] = lirVal
+	}
+}
+
+func (fl *funcLowerer) resolveArgs(v goir.Value) []ssa.ValueID {
+	out := make([]ssa.ValueID, v.NumArgs())
+	for i := range out {
+		out[i] = fl.getVal(v.ArgID(i))
+	}
+	return out
+}
+
+func (fl *funcLowerer) coerceToWord(goVal goir.Value, lirVal ssa.ValueID) ssa.ValueID {
+	k := goVal.Type().Kind()
+	sw := intBitWidth(k, fl.tl.wordSize)
+	dw := fl.tl.wordSize * 8
+	if sw == dw {
+		return lirVal
+	}
+	if sw < dw {
+		if isSignedIntKind(k) {
+			return fl.lirFn.AddValue(fl.curBlk, lir.OpSExt, fl.tl.wordT, 0, "", lirVal)
+		}
+		return fl.lirFn.AddValue(fl.curBlk, lir.OpZExt, fl.tl.wordT, 0, "", lirVal)
+	}
+	return fl.lirFn.AddValue(fl.curBlk, lir.OpTrunc, fl.tl.wordT, 0, "", lirVal)
+}
+
+func (fl *funcLowerer) coerceToI64(goVal goir.Value, lirVal ssa.ValueID, signed bool) ssa.ValueID {
+	sw := intBitWidth(goVal.Type().Kind(), fl.tl.wordSize)
+	if sw == 64 {
+		return lirVal
+	}
+	if signed {
+		return fl.lirFn.AddValue(fl.curBlk, lir.OpSExt, fl.tl.i64T, 0, "", lirVal)
+	}
+	return fl.lirFn.AddValue(fl.curBlk, lir.OpZExt, fl.tl.i64T, 0, "", lirVal)
+}
+
+func (fl *funcLowerer) recordOutgoingEdges(gb goir.Block) []ssa.BlockID {
+	succs := make([]ssa.BlockID, gb.NumSuccs())
+	for i := range gb.NumSuccs() {
+		se := gb.SuccEdge(i)
+		succs[i] = fl.entryBlk[se.Block()]
+		fl.lirPredOrder[se.Block()] = append(fl.lirPredOrder[se.Block()], se.Index())
+	}
+	return succs
+}
+
+func (fl *funcLowerer) lowerTerminator(gb goir.Block) error {
+	switch gb.Kind() {
+	case goir.BlockPlain:
+		succs := fl.recordOutgoingEdges(gb)
+		fl.lirFn.SetBlock(fl.curBlk, lir.BlockPlain, nil, succs)
+
+	case goir.BlockIf:
+		cond := fl.getVal(gb.Control(0))
+		succs := fl.recordOutgoingEdges(gb)
+		fl.lirFn.SetBlock(fl.curBlk, lir.BlockIf, []ssa.ValueID{cond}, succs)
+
+	case goir.BlockSwitch:
+		tag := fl.getVal(gb.Control(0))
+		succs := fl.recordOutgoingEdges(gb)
+		cases := make([]int64, gb.NumSwitchCases())
+		for i := range cases {
+			cases[i] = gb.SwitchCase(i)
+		}
+		fl.lirFn.SetBlock(fl.curBlk, lir.BlockSwitch, []ssa.ValueID{tag}, succs, cases...)
+
+	case goir.BlockRet:
+		var scalarRets []ssa.ValueID
+		for i := range gb.NumControls() {
+			rv := fl.getVal(gb.Control(i))
+			if fl.lsig.resultIsSRet[i] {
+				rt := fl.goFn.Sig().Result(i)
+				sz := fl.lirFn.AddValue(fl.curBlk, lir.OpConstInt, fl.tl.wordT, rt.Size(), "")
+				_ = fl.lirFn.AddValue(fl.curBlk, lir.OpMemmove, fl.tl.voidT, max(rt.Align(), 1), "", fl.sretParams[i], rv, sz)
+			} else {
+				scalarRets = append(scalarRets, rv)
+			}
+		}
+		fl.lirFn.SetBlock(fl.curBlk, lir.BlockRet, scalarRets, nil)
+
+	case goir.BlockExit:
+		payload := fl.getVal(gb.Control(0))
+		callID := fl.lirFn.AddValue(fl.curBlk, lir.OpCall, fl.tl.voidT, 0, "runtime.gopanic", payload)
+		fl.markSafepoint(callID, nil)
+		if fl.hasDefer {
+			bNorm := fl.lirFn.AddBlock()
+			bLPad := fl.lirFn.AddBlock()
+			fl.lirFn.SetBlock(fl.curBlk, lir.BlockInvoke, []ssa.ValueID{callID}, []ssa.BlockID{bNorm, bLPad})
+			fl.lirFn.SetBlock(bNorm, lir.BlockUnreachable, nil, nil)
+
+			ex := fl.lirFn.AddValue(bLPad, lir.OpLandingPad, fl.tl.ptrT, 0, "__llgo_eh_personality")
+			ent := fl.lirFn.AddValue(bLPad, lir.OpCall, fl.tl.voidT, 0, "__llgo_eh_enter_lpad", fl.ehSlot, ex)
+			fl.lirFn.Value(ent).AddFlags(lir.FlagNoUnwind)
+			fl.routeUnwindToDeferDrain(bLPad, ex)
+		} else {
+			fl.lirFn.SetBlock(fl.curBlk, lir.BlockUnreachable, nil, nil)
+		}
+
+	case goir.BlockUnreachable:
+		fl.lirFn.SetBlock(fl.curBlk, lir.BlockUnreachable, nil, nil)
+
+	default:
+		return fmt.Errorf("unsupported goir.BlockKind %s in %s", gb.Kind(), gb)
+	}
+	return nil
+}
