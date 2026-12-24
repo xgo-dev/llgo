@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"maps"
 	"os"
@@ -31,13 +32,18 @@ const (
 )
 
 // DefaultCacheDir returns the canonical default on-disk artifact cache directory
-// shared by cmd/llgo, internal/backend/llvm, toolchain, and internal/dag.
-func DefaultCacheDir() string {
+// under the current user's cache directory. It returns an error when
+// os.UserCacheDir is unavailable rather than falling back to a predictable
+// shared temp directory.
+func DefaultCacheDir() (string, error) {
 	base, err := os.UserCacheDir()
-	if err != nil || base == "" {
-		base = os.TempDir()
+	if err != nil || strings.TrimSpace(base) == "" {
+		if err == nil {
+			err = errors.New("empty user cache directory")
+		}
+		return "", fmt.Errorf("dag: resolve default cache dir (set CacheDir explicitly): %w", err)
 	}
-	return filepath.Join(base, "llgo-newgen-cache")
+	return filepath.Join(base, "llgo-newgen-cache"), nil
 }
 
 func writeLenStr(w io.Writer, s string) {
@@ -496,7 +502,7 @@ func saveDiskL2Index(dc *DiskCache, l2Key [32]byte, e *l2Entry) {
 		GoVersion:     e.goVersion,
 		CgoMeta:       toDiskCgoMeta(e.cgoMeta),
 		HasAsm:        e.hasAsm,
-		AsmSigs:       e.asmSigs,
+		AsmSigs:       e.asmSigsSnapshot(),
 	})
 	if err != nil {
 		return

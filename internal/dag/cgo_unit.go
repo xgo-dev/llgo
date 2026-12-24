@@ -10,12 +10,14 @@ import (
 	"go/token"
 	gotypes "go/types"
 	"io"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/xgo-dev/llgo/build"
@@ -168,25 +170,70 @@ func (p *pkgDirHeaderProbe) Probe(ctx context.Context, req cgo.HeaderProbeReques
 // gorootSourceImporter resolves synthetic stdlib imports (such as "structs"
 // emitted by Stage 1.5 CGo rewriting) strictly from GOROOT sources + runtime
 // overlay via packages.LoadGraph and types.Config.Check, never host .a files.
+// It is cached on *Driver per (target, GOROOT, overlay digest) and stores
+// immutable L1 export data so N concurrent cgo packages share the GOROOT parse
+// and typecheck work without sharing mutable go/types.Package state.
 type gorootSourceImporter struct {
-	mu      sync.Mutex
-	spec    *target.Spec
-	goTC    *toolchain.GoToolchain
-	overlay map[string][]byte
-	loaded  map[string]*gotypes.Package
+	mu        sync.Mutex
+	spec      *target.Spec
+	goTC      *toolchain.GoToolchain
+	overlay   map[string][]byte
+	exports   map[string][]byte
+	deps      map[string][]string
+	loadCount atomic.Int64
 }
 
-func (g *gorootSourceImporter) Import(path string) (*gotypes.Package, error) {
-	if path == "unsafe" {
-		return gotypes.Unsafe, nil
+func (d *Driver) getGorootSourceImporter(
+	spec *target.Spec,
+	goTC *toolchain.GoToolchain,
+	overlay map[string][]byte,
+	overlayDigest [32]byte,
+) *gorootSourceImporter {
+	goroot := ""
+	goMinor := 0
+	if goTC != nil {
+		goroot = filepath.Clean(goTC.GOROOT)
+		goMinor = goTC.Minor
 	}
+	goos, goarch, triple, cpu, features := "", "", "", "", ""
+	if spec != nil {
+		goos = spec.GOOS
+		goarch = spec.GOARCH
+		triple = spec.Triple
+		cpu = spec.CPU
+		features = spec.Features
+	}
+	key := fmt.Sprintf("%s/%s/%s/%s/%s\x00%s\x00%d\x00%x",
+		goos, goarch, triple, cpu, features, goroot, goMinor, overlayDigest)
+
+	d.gorootImpMu.Lock()
+	if imp, ok := d.gorootImps[key]; ok {
+		d.gorootImpMu.Unlock()
+		return imp
+	}
+	imp := &gorootSourceImporter{
+		spec:    spec,
+		goTC:    goTC,
+		overlay: maps.Clone(overlay),
+		exports: make(map[string][]byte),
+		deps:    make(map[string][]string),
+	}
+	if d.gorootImps == nil {
+		d.gorootImps = make(map[string]*gorootSourceImporter)
+	}
+	d.gorootImps[key] = imp
+	d.gorootImpMu.Unlock()
+	return imp
+}
+
+func (g *gorootSourceImporter) ensureExports(path string) (map[string][]byte, []string, error) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	if p, ok := g.loaded[path]; ok {
-		return p, nil
+	if _, ok := g.exports[path]; ok {
+		return maps.Clone(g.exports), g.collectTopoOrderLocked(path), nil
 	}
 	if g.goTC == nil || g.goTC.GOROOT == "" {
-		return nil, fmt.Errorf("dag: cannot resolve synthetic import %q without GOROOT", path)
+		return nil, nil, fmt.Errorf("dag: cannot resolve synthetic import %q without GOROOT", path)
 	}
 	pkgCfg := packages.Config{
 		Target:      g.spec,
@@ -195,13 +242,31 @@ func (g *gorootSourceImporter) Import(path string) (*gotypes.Package, error) {
 	}
 	graph, err := pkgCfg.LoadGraph(path)
 	if err != nil {
-		return nil, fmt.Errorf("dag: load GOROOT package %q: %w", path, err)
+		return nil, nil, fmt.Errorf("dag: load GOROOT package %q: %w", path, err)
 	}
-	exports := make(map[string][]byte, len(graph.Nodes))
-	var targetPkg *gotypes.Package
+	g.loadCount.Add(1)
+	if g.exports == nil {
+		g.exports = make(map[string][]byte, len(graph.Nodes))
+	}
+	if g.deps == nil {
+		g.deps = make(map[string][]string, len(graph.Nodes))
+	}
+	foundTarget := false
 	for _, n := range graph.TopologicalOrder() {
 		if n.PkgPath == "unsafe" {
 			continue
+		}
+		if n.PkgPath == path {
+			foundTarget = true
+		}
+		if _, ok := g.exports[n.PkgPath]; ok {
+			continue
+		}
+		var depPaths []string
+		for _, depID := range n.Imports {
+			if dn := graph.Node(depID); dn != nil && dn.PkgPath != "" && dn.PkgPath != "unsafe" && dn.PkgPath != n.PkgPath {
+				depPaths = appendUniqueStrings(depPaths, dn.PkgPath)
+			}
 		}
 		fset := token.NewFileSet()
 		astFiles := make([]*ast.File, 0, len(n.GoFiles))
@@ -209,11 +274,11 @@ func (g *gorootSourceImporter) Import(path string) (*gotypes.Package, error) {
 		for _, gf := range n.GoFiles {
 			src, rerr := readSourceBytes(gf, n, g.overlay)
 			if rerr != nil {
-				return nil, rerr
+				return nil, nil, rerr
 			}
 			pf, perr := parser.ParseFile(fset, gf, src, g.spec.GOOS, g.spec.GOARCH, n.Scope())
 			if perr != nil {
-				return nil, perr
+				return nil, nil, perr
 			}
 			astFiles = append(astFiles, pf.AST)
 			dirs = append(dirs, pf.Directives)
@@ -222,22 +287,102 @@ func (g *gorootSourceImporter) Import(path string) (*gotypes.Package, error) {
 			Target:    g.spec,
 			GoVersion: n.GoVersion,
 			Scope:     n.Scope(),
-			Importer:  types.ImporterFromExportData(exports, nil),
+			Importer:  types.ImporterFromExportData(g.exports, nil),
 		}
 		tpkg, cerr := tcfg.Check(fset, n.PkgPath, astFiles, dirs, nil)
 		if cerr != nil {
-			return nil, cerr
+			return nil, nil, cerr
 		}
-		exports[n.PkgPath] = tpkg.ExportData()
-		g.loaded[n.PkgPath] = tpkg.GoPackage()
-		if n.PkgPath == path {
-			targetPkg = tpkg.GoPackage()
+		g.exports[n.PkgPath] = tpkg.ExportData()
+		g.deps[n.PkgPath] = depPaths
+	}
+	if !foundTarget {
+		if _, ok := g.exports[path]; !ok {
+			return nil, nil, fmt.Errorf("dag: GOROOT package %q not found", path)
 		}
 	}
-	if targetPkg == nil {
+	return maps.Clone(g.exports), g.collectTopoOrderLocked(path), nil
+}
+
+func (g *gorootSourceImporter) collectTopoOrderLocked(root string) []string {
+	var order []string
+	seen := make(map[string]bool)
+	var visit func(p string)
+	visit = func(p string) {
+		if seen[p] {
+			return
+		}
+		seen[p] = true
+		for _, dep := range g.deps[p] {
+			visit(dep)
+		}
+		order = append(order, p)
+	}
+	visit(root)
+	return order
+}
+
+func (g *gorootSourceImporter) Import(path string) (*gotypes.Package, error) {
+	return g.newSessionImporter().Import(path)
+}
+
+func (g *gorootSourceImporter) newSessionImporter() gotypes.Importer {
+	return &gorootSessionImporter{
+		shared: g,
+		loaded: make(map[string]*gotypes.Package),
+	}
+}
+
+type loadedPkgMapImporter map[string]*gotypes.Package
+
+func (m loadedPkgMapImporter) Import(path string) (*gotypes.Package, error) {
+	if path == "unsafe" {
+		return gotypes.Unsafe, nil
+	}
+	if p, ok := m[path]; ok {
+		return p, nil
+	}
+	return nil, fmt.Errorf("dag: synthetic import %q not loaded", path)
+}
+
+type gorootSessionImporter struct {
+	shared *gorootSourceImporter
+	loaded map[string]*gotypes.Package
+}
+
+func (s *gorootSessionImporter) Import(path string) (*gotypes.Package, error) {
+	if path == "unsafe" {
+		return gotypes.Unsafe, nil
+	}
+	if p, ok := s.loaded[path]; ok {
+		return p, nil
+	}
+	exports, order, err := s.shared.ensureExports(path)
+	if err != nil {
+		return nil, err
+	}
+	missing := make(map[string][]byte, len(exports))
+	for k, v := range exports {
+		if _, ok := s.loaded[k]; !ok {
+			missing[k] = v
+		}
+	}
+	imp := types.ImporterFromExportData(missing, loadedPkgMapImporter(s.loaded))
+	for _, pkgPath := range order {
+		if _, ok := s.loaded[pkgPath]; ok {
+			continue
+		}
+		p, ierr := imp.Import(pkgPath)
+		if ierr != nil {
+			return nil, ierr
+		}
+		s.loaded[pkgPath] = p
+	}
+	p, ok := s.loaded[path]
+	if !ok {
 		return nil, fmt.Errorf("dag: GOROOT package %q not found", path)
 	}
-	return targetPkg, nil
+	return p, nil
 }
 
 func (d *Driver) getOrBuildCgoPreambleObject(

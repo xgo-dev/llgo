@@ -13,9 +13,12 @@ import (
 	"github.com/xgo-dev/llgo/internal/goir"
 )
 
-// Default session limits in bytes. L1 exports and L2 IR share one FIFO;
-// decoded plan entries have a separate FIFO. Oversized entries bypass storage.
+// Default session limits in bytes. WorkBytes bounds concurrent in-flight action
+// weight across all stages; L1 exports and L2 IR share PackageCacheBytes;
+// decoded plan entries have a separate PlanCacheBytes FIFO. Oversized entries
+// bypass storage.
 const (
+	DefaultWorkBytes         = 256 << 20
 	DefaultPackageCacheBytes = 256 << 20
 	DefaultPlanCacheBytes    = 64 << 20
 )
@@ -226,10 +229,14 @@ func (f *ArtifactFlight) Do(key [32]byte, build func() (ArtifactRef, error)) (Ar
 // MemoryBudget separates in-flight work from resident session caches. The
 // scheduler admits actions while the sum of their weights fits WorkBytes.
 // Estimates include function instructions, roots, live sets and backend work.
+//
+// In DriverConfig.Memory, zero values select defaults (DefaultWorkBytes,
+// DefaultPackageCacheBytes, DefaultPlanCacheBytes), while negative values for
+// PackageCacheBytes or PlanCacheBytes disable the corresponding in-memory cache.
 type MemoryBudget struct {
-	WorkBytes         int64 // Positive capacity shared by all stages
-	PackageCacheBytes int64 // Zero disables the cache
-	PlanCacheBytes    int64 // Zero disables the cache
+	WorkBytes         int64 // Positive capacity shared by all stages (<= 0 uses DefaultWorkBytes in NewDriver)
+	PackageCacheBytes int64 // 0 uses DefaultPackageCacheBytes in NewDriver; < 0 disables in-memory L1/L2 cache
+	PlanCacheBytes    int64 // 0 uses DefaultPlanCacheBytes in NewDriver; < 0 disables in-memory plan cache
 }
 
 // Weight reserves the full work budget for an oversized or unestimated action,

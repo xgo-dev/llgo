@@ -1,14 +1,19 @@
 package dag
 
 import (
+	"fmt"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 
 	"github.com/xgo-dev/llgo/build"
 	"github.com/xgo-dev/llgo/internal/backend"
+	"github.com/xgo-dev/llgo/internal/coro"
 	"github.com/xgo-dev/llgo/internal/linker"
+	"github.com/xgo-dev/llgo/internal/lower"
+	"github.com/xgo-dev/llgo/internal/runtime/gc"
 	"github.com/xgo-dev/llgo/packages"
 	"github.com/xgo-dev/llgo/target"
 	"github.com/xgo-dev/llgo/toolchain"
@@ -60,7 +65,11 @@ func (d *Driver) resolveNativeToolchain(cfg build.Config, spec *target.Spec, cac
 	if cfg.Toolchain != nil && cfg.Toolchain.Native != nil {
 		return cfg.Toolchain.Native, nil
 	}
-	key := spec.GOOS + "/" + spec.GOARCH + "/" + spec.Triple
+	cleanCacheDir := ""
+	if cacheDir != "" {
+		cleanCacheDir = filepath.Clean(cacheDir)
+	}
+	key := spec.GOOS + "/" + spec.GOARCH + "/" + spec.Triple + "\x00" + cleanCacheDir
 	d.tcMu.Lock()
 	if nt, ok := d.nativeByID[key]; ok {
 		d.tcMu.Unlock()
@@ -72,19 +81,25 @@ func (d *Driver) resolveNativeToolchain(cfg build.Config, spec *target.Spec, cac
 	}
 	d.tcMu.Unlock()
 
-	nt, err := toolchain.ResolveNative(toolchain.NativeOptions{Target: spec, CacheDir: cacheDir})
+	nt, err := toolchain.ResolveNative(toolchain.NativeOptions{Target: spec, CacheDir: cleanCacheDir})
 	if err != nil {
-		clang, cerr := d.resolveClangPath(nil)
-		if cerr != nil {
-			return nil, err
-		}
-		nt = &toolchain.NativeToolchain{Clang: clang}
-		if spec.IsDarwin() {
-			if out, xerr := exec.Command("xcrun", "--show-sdk-path").Output(); xerr == nil {
-				nt.SDKPath = strings.TrimSpace(string(out))
+		// Allow an uncached clang-only fallback only for host native builds
+		// when llvm-config is absent (e.g. minimal CI environments with clang
+		// on PATH). Never cache degraded fallbacks so subsequent builds retry
+		// full native toolchain resolution.
+		if spec.GOOS == runtime.GOOS && spec.GOARCH == runtime.GOARCH {
+			if clang, cerr := d.resolveClangPath(nil); cerr == nil {
+				fallback := &toolchain.NativeToolchain{Clang: clang}
+				if spec.IsDarwin() {
+					if out, xerr := exec.Command("xcrun", "--show-sdk-path").Output(); xerr == nil {
+						fallback.SDKPath = strings.TrimSpace(string(out))
+					}
+					fallback.Linker = "/usr/bin/ld"
+				}
+				return fallback, nil
 			}
-			nt.Linker = "/usr/bin/ld"
 		}
+		return nil, err
 	}
 
 	d.tcMu.Lock()
@@ -97,26 +112,35 @@ func (d *Driver) resolveClangPath(native *toolchain.NativeToolchain) (string, er
 	return resolveClangFromConfig(d.clangPath, native)
 }
 
-func resolveOutputPath(cfg build.Config, spec *target.Spec, entry *packages.GraphNode) string {
+func resolveOutputPath(cfg build.Config, spec *target.Spec, entry *packages.GraphNode) (string, error) {
+	var p string
 	if cfg.OutputPath != "" {
 		if filepath.IsAbs(cfg.OutputPath) || cfg.Dir == "" {
-			return cfg.OutputPath
+			p = cfg.OutputPath
+		} else {
+			p = filepath.Join(cfg.Dir, cfg.OutputPath)
 		}
-		return filepath.Join(cfg.Dir, cfg.OutputPath)
-	}
-	name := "a.out"
-	if entry != nil {
-		if base := filepath.Base(entry.Dir); base != "" && base != "." && base != string(filepath.Separator) {
-			name = base
+	} else {
+		name := "a.out"
+		if entry != nil {
+			if base := filepath.Base(entry.Dir); base != "" && base != "." && base != string(filepath.Separator) {
+				name = base
+			}
+		}
+		if spec != nil && spec.IsWindows() && !strings.HasSuffix(strings.ToLower(name), ".exe") {
+			name += ".exe"
+		}
+		if cfg.Dir != "" {
+			p = filepath.Join(cfg.Dir, name)
+		} else {
+			p = name
 		}
 	}
-	if spec != nil && spec.IsWindows() && !strings.HasSuffix(strings.ToLower(name), ".exe") {
-		name += ".exe"
+	abs, err := filepath.Abs(p)
+	if err != nil {
+		return "", fmt.Errorf("dag: resolve output path %q: %w", p, err)
 	}
-	if cfg.Dir != "" {
-		return filepath.Join(cfg.Dir, name)
-	}
-	return name
+	return abs, nil
 }
 
 func toBackendOptLevel(l build.OptLevel) backend.OptLevel {
@@ -159,6 +183,87 @@ func toLinkerLTOMode(lto string) linker.LTOMode {
 		return linker.LTOFull
 	default:
 		return linker.LTOOff
+	}
+}
+
+func parseGCProfile(explicit string, spec *target.Spec) (gc.Profile, string, error) {
+	name := strings.ToLower(strings.TrimSpace(explicit))
+	if name == "" && spec != nil {
+		name = strings.ToLower(strings.TrimSpace(spec.GC))
+	}
+	switch name {
+	case "", "precise":
+		return gc.ProfilePrecise, "precise", nil
+	case "linear":
+		return gc.ProfileLinear, "linear", nil
+	case "tiny":
+		return gc.ProfileTiny, "tiny", nil
+	case "nogc":
+		return gc.ProfileNoGC, "nogc", nil
+	case "bdwgc":
+		return gc.ProfileBDWGC, "bdwgc", nil
+	case "arena":
+		return gc.ProfileArena, "arena", nil
+	default:
+		return gc.ProfilePrecise, "", fmt.Errorf("dag: unsupported GC profile %q", name)
+	}
+}
+
+func makeLowerOptions(
+	spec *target.Spec,
+	goVersion string,
+	gcProf gc.Profile,
+	debugInfo bool,
+	overrides map[string]string,
+) lower.Options {
+	return lower.Options{
+		Target:          spec,
+		GoVersion:       goVersion,
+		GCCaps:          gcProf.Caps(),
+		DebugInfo:       debugInfo,
+		StringOverrides: overrides,
+	}
+}
+
+func parseCoroMode(explicit string, spec *target.Spec) (coro.Mode, error) {
+	m := strings.ToLower(strings.TrimSpace(explicit))
+	if m == "" && spec != nil {
+		m = strings.ToLower(strings.TrimSpace(spec.Scheduler))
+	}
+	switch m {
+	case "", "stackless":
+		return coro.ModeStackless, nil
+	case "stackful":
+		return coro.ModeStackful, nil
+	case "pthread":
+		return coro.ModePthread, nil
+	default:
+		return coro.ModeStackless, fmt.Errorf("dag: unsupported coro mode %q", m)
+	}
+}
+
+func parseLTOMode(lto string) (bool, error) {
+	switch strings.ToLower(strings.TrimSpace(lto)) {
+	case "", "off":
+		return false, nil
+	case "thin", "full":
+		return true, nil
+	default:
+		return false, fmt.Errorf("dag: unsupported LTO mode %q (expected off|thin|full)", lto)
+	}
+}
+
+func makeBackendOptions(spec *target.Spec, cfg build.Config, ltoEnabled, emitIR, emitArtifact bool) backend.Options {
+	return backend.Options{
+		Target:      spec,
+		OptLevel:    toBackendOptLevel(cfg.OptLevel),
+		EmitIR:      emitIR,
+		EmitObject:  emitArtifact && !ltoEnabled,
+		EmitBitcode: emitArtifact && ltoEnabled,
+		DebugInfo:   cfg.DebugInfo,
+		Race:        cfg.Race,
+		ASan:        cfg.ASan,
+		LLVMPGO:     cfg.LLVMPGO,
 	}
 }
 

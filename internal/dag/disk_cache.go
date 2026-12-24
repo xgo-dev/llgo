@@ -76,13 +76,35 @@ type DiskCache struct {
 }
 
 // OpenDiskCache opens or initializes an on-disk artifact cache rooted at dir.
+// New cache directories are created with mode 0700. Existing symlinks,
+// non-directories, and (on Unix) directories not owned by the current effective
+// UID or writable by group/other are rejected.
 func OpenDiskCache(dir string, opts DiskCacheOptions) (*DiskCache, error) {
 	if dir == "" {
 		return nil, errors.New("dag: empty disk cache directory")
 	}
 	clean := filepath.Clean(dir)
-	if err := os.MkdirAll(clean, 0o755); err != nil {
-		return nil, fmt.Errorf("dag: create cache dir %q: %w", clean, err)
+	info, err := os.Lstat(clean)
+	if err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			return nil, fmt.Errorf("dag: stat cache dir %q: %w", clean, err)
+		}
+		if mkErr := os.MkdirAll(clean, 0o700); mkErr != nil {
+			return nil, fmt.Errorf("dag: create cache dir %q: %w", clean, mkErr)
+		}
+		info, err = os.Lstat(clean)
+		if err != nil {
+			return nil, fmt.Errorf("dag: stat cache dir %q: %w", clean, err)
+		}
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return nil, fmt.Errorf("dag: cache dir %q must not be a symlink", clean)
+	}
+	if !info.IsDir() {
+		return nil, fmt.Errorf("dag: cache dir %q is not a directory", clean)
+	}
+	if err := verifyCacheDirSecurity(clean, info); err != nil {
+		return nil, err
 	}
 	readmePath := filepath.Join(clean, "README")
 	if _, err := os.Stat(readmePath); errors.Is(err, os.ErrNotExist) {
@@ -276,7 +298,7 @@ func (c *DiskCache) putStream(actionID [32]byte, writeFn func(w io.Writer) error
 		return ArtifactRef{}, errors.New("dag: nil DiskCache")
 	}
 	tmpDir := filepath.Join(c.dir, "tmp")
-	if err := os.MkdirAll(tmpDir, 0o755); err != nil {
+	if err := os.MkdirAll(tmpDir, 0o700); err != nil {
 		return ArtifactRef{}, fmt.Errorf("dag: create cache tmp dir: %w", err)
 	}
 	tmp, err := os.CreateTemp(tmpDir, "put-*")
@@ -322,7 +344,7 @@ func (c *DiskCache) putStream(actionID [32]byte, writeFn func(w io.Writer) error
 	// Step 1: Atomically publish immutable payload `<OutputID>-d`.
 	dPath := c.dataPath(outputID)
 	dShard := filepath.Dir(dPath)
-	if err := os.MkdirAll(dShard, 0o755); err != nil {
+	if err := os.MkdirAll(dShard, 0o700); err != nil {
 		return ArtifactRef{}, fmt.Errorf("dag: create data shard dir: %w", err)
 	}
 	if err := os.Rename(tmpPath, dPath); err != nil {
@@ -387,7 +409,7 @@ func (c *DiskCache) GetOrBuildShared(actionID [32]byte, build func(workDir strin
 	}
 
 	workRoot := filepath.Join(c.dir, "work")
-	if err := os.MkdirAll(workRoot, 0o755); err != nil {
+	if err := os.MkdirAll(workRoot, 0o700); err != nil {
 		return ArtifactRef{}, false, fmt.Errorf("dag: create shared work root: %w", err)
 	}
 	workDir, err := os.MkdirTemp(workRoot, "build-*")

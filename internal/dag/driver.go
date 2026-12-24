@@ -102,7 +102,10 @@ type Driver struct {
 	defaultTgt *target.Spec
 
 	overlayMu   sync.Mutex
-	overlayMaps map[string]map[string][]byte
+	overlayMaps map[string]cachedOverlay
+
+	gorootImpMu sync.Mutex
+	gorootImps  map[string]*gorootSourceImporter
 
 	trimMu      sync.Mutex
 	trimmedDirs map[string]bool
@@ -125,7 +128,7 @@ func NewDriver(cfg DriverConfig) (*Driver, error) {
 
 	mem := cfg.Memory
 	if mem.WorkBytes <= 0 {
-		mem.WorkBytes = DefaultPackageCacheBytes
+		mem.WorkBytes = DefaultWorkBytes
 	}
 	if mem.PackageCacheBytes == 0 {
 		mem.PackageCacheBytes = DefaultPackageCacheBytes
@@ -133,10 +136,23 @@ func NewDriver(cfg DriverConfig) (*Driver, error) {
 	if mem.PlanCacheBytes == 0 {
 		mem.PlanCacheBytes = DefaultPlanCacheBytes
 	}
+	var l1Budget, l2Budget int64
+	if mem.PackageCacheBytes > 0 {
+		l1Budget = max(mem.PackageCacheBytes/2, 1)
+		l2Budget = mem.PackageCacheBytes
+	}
+	var planBudget int64
+	if mem.PlanCacheBytes > 0 {
+		planBudget = mem.PlanCacheBytes
+	}
 
 	cacheDir := strings.TrimSpace(cfg.CacheDir)
 	if cacheDir == "" {
-		cacheDir = DefaultCacheDir()
+		var err error
+		cacheDir, err = DefaultCacheDir()
+		if err != nil {
+			return nil, err
+		}
 	}
 	dc, err := OpenDiskCache(cacheDir, DiskCacheOptions{Verify: cfg.VerifyCache})
 	if err != nil {
@@ -148,14 +164,15 @@ func NewDriver(cfg DriverConfig) (*Driver, error) {
 		memory:      mem,
 		diskCache:   dc,
 		statIndex:   NewStatIndex(DefaultStatTickMargin, nil),
-		l1Cache:     NewByteCache[[32]byte, *l1Entry](mem.PackageCacheBytes / 2),
-		l2Cache:     NewByteCache[[32]byte, *l2Entry](mem.PackageCacheBytes),
-		planCache:   ipa.NewPlanCache(mem.PlanCacheBytes),
+		l1Cache:     NewByteCache[[32]byte, *l1Entry](l1Budget),
+		l2Cache:     NewByteCache[[32]byte, *l2Entry](l2Budget),
+		planCache:   ipa.NewPlanCache(planBudget),
 		clangPath:   strings.TrimSpace(cfg.ClangPath),
 		shardOpts:   cfg.ShardOptions,
 		goTC:        cfg.GoToolchain,
 		nativeByID:  make(map[string]*toolchain.NativeToolchain),
-		overlayMaps: make(map[string]map[string][]byte),
+		overlayMaps: make(map[string]cachedOverlay),
+		gorootImps:  make(map[string]*gorootSourceImporter),
 		trimmedDirs: make(map[string]bool),
 	}
 	if cfg.NativeToolchain != nil {
@@ -166,12 +183,12 @@ func NewDriver(cfg DriverConfig) (*Driver, error) {
 }
 
 func (d *Driver) scheduleTrim(dc *DiskCache) {
-	if d == nil || dc == nil || d.closed.Load() {
+	if d == nil || dc == nil {
 		return
 	}
 	dir := dc.Dir()
 	d.trimMu.Lock()
-	if d.trimmedDirs[dir] {
+	if d.closed.Load() || d.trimmedDirs[dir] {
 		d.trimMu.Unlock()
 		return
 	}
@@ -185,13 +202,27 @@ func (d *Driver) scheduleTrim(dc *DiskCache) {
 				return
 			}
 		}
+		d.trimMu.Lock()
+		if d.closed.Load() {
+			d.trimMu.Unlock()
+			return
+		}
 		d.trimWG.Add(1)
+		d.trimMu.Unlock()
 		go func() {
 			defer d.trimWG.Done()
 			_, _ = dc.Trim()
 		}()
 		return
 	}
+	d.trimMu.Lock()
+	if d.closed.Load() {
+		d.trimMu.Unlock()
+		return
+	}
+	d.trimWG.Add(1)
+	d.trimMu.Unlock()
+	defer d.trimWG.Done()
 	_, _ = dc.Trim()
 }
 
@@ -239,7 +270,10 @@ func (d *Driver) Close() error {
 	if d == nil {
 		return nil
 	}
-	if d.closed.Swap(true) {
+	d.trimMu.Lock()
+	alreadyClosed := d.closed.Swap(true)
+	d.trimMu.Unlock()
+	if alreadyClosed {
 		return nil
 	}
 	d.trimWG.Wait()
@@ -329,7 +363,10 @@ func (d *Driver) BuildWithMetrics(
 
 	// Stage 7 Link: pure-Go runtime unit + synthesized LIR entry main + L4 LinkKey cache.
 	linkStart := time.Now()
-	outPath := resolveOutputPath(cfg, prepared.spec, prepared.entryNode)
+	outPath, err := resolveOutputPath(cfg, prepared.spec, prepared.entryNode)
+	if err != nil {
+		return nil, metrics, err
+	}
 	nativeTC, err := d.resolveNativeToolchain(cfg, prepared.spec, diskCache.Dir())
 	if err != nil {
 		return nil, metrics, err
@@ -376,8 +413,24 @@ func (d *Driver) BuildWithMetrics(
 		}
 	}
 
+	synthRuntimeHasInit := false
+	if !slices.Contains(prepared.reachableOrder, "runtime") {
+		rtRef, hasInit, err := d.getOrBuildRuntimeUnit(
+			diskCache, prepared.spec, prepared.goTC, cfg, gcProf, coroMode, baseCodegenCfg, backendOpts,
+		)
+		if err != nil {
+			return nil, metrics, err
+		}
+		synthRuntimeHasInit = hasInit
+		inputs = append(inputs, linker.Input{Path: rtRef.Path, Kind: artifactKind})
+		inputDigests = append(inputDigests, rtRef.Digest)
+	}
+
 	if cfg.Mode == build.ModeExe {
 		var initSyms []string
+		if synthRuntimeHasInit {
+			initSyms = append(initSyms, "runtime.init")
+		}
 		for _, pkgPath := range prepared.reachableOrder {
 			l2 := prepared.l2ByPkg[pkgPath]
 			if !l2.hasPkgInit {
@@ -396,17 +449,6 @@ func (d *Driver) BuildWithMetrics(
 		}
 		inputs = append(inputs, linker.Input{Path: entryRef.Path, Kind: artifactKind})
 		inputDigests = append(inputDigests, entryRef.Digest)
-	}
-
-	if !slices.Contains(prepared.reachableOrder, "runtime") {
-		rtRef, err := d.getOrBuildRuntimeUnit(
-			diskCache, prepared.spec, prepared.goTC, cfg, gcProf, coroMode, baseCodegenCfg, backendOpts,
-		)
-		if err != nil {
-			return nil, metrics, err
-		}
-		inputs = append(inputs, linker.Input{Path: rtRef.Path, Kind: artifactKind})
-		inputDigests = append(inputDigests, rtRef.Digest)
 	}
 
 	extraLinkFlags := make([]string, 0, len(prepared.ldSpec.Extra)+len(cgoExtraFlags))
@@ -547,12 +589,12 @@ func (d *Driver) InspectPackages(
 		return nil, metrics, err
 	}
 	backendOpts := makeBackendOptions(prepared.spec, cfg, ltoEnabled, true, emitObject)
-	readBody := d.makeBodyReader(ctx, cfg, prepared, diskCache)
 
 	out := make(map[string]*PackageArtifact, len(prepared.reachableOrder))
 	for i, pkgPath := range prepared.reachableOrder {
+		br := d.makeBodyReader(ctx, cfg, prepared, diskCache)
 		cgu, midDur, lowDur, err := d.lowerPackageToCGU(
-			ctx, cfg, prepared, pkgPath, diskCache, coroMode, gcProf, readBody, 10+i, trace,
+			ctx, cfg, prepared, pkgPath, diskCache, coroMode, gcProf, br, 10+i, trace,
 		)
 		if err != nil {
 			return nil, metrics, err

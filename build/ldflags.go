@@ -17,8 +17,9 @@ type LDFlagsSpec struct {
 	Extra           []string
 }
 
-// ParseLDFlags parses Go-compatible `-ldflags` entries (including `-X pkg.Var=val`,
-// `-X pkg.Var val`, `-X=pkg.Var=val`, `-s`, and `-w`).
+// ParseLDFlags parses Go-compatible `-ldflags` entries (including
+// `-X importpath.name=value`, `-X=importpath.name=value`, `-s`, and `-w`) and
+// validates unrecognized extra linker flags.
 func ParseLDFlags(rawFlags []string) (LDFlagsSpec, error) {
 	spec := LDFlagsSpec{
 		StringOverrides: make(map[string]string),
@@ -44,23 +45,22 @@ func ParseLDFlags(rawFlags []string) (LDFlagsSpec, error) {
 			}
 			i++
 			arg := tokens[i]
-			if sym, val, ok := strings.Cut(arg, "="); ok {
-				spec.StringOverrides[sym] = val
-			} else {
-				if i+1 >= len(tokens) {
-					return spec, fmt.Errorf("build: -ldflags -X %q missing value", arg)
-				}
-				i++
-				spec.StringOverrides[arg] = tokens[i]
+			sym, val, ok := strings.Cut(arg, "=")
+			if !ok || sym == "" {
+				return spec, fmt.Errorf("build: invalid -ldflags -X %q (expected importpath.name=value)", arg)
 			}
+			spec.StringOverrides[sym] = val
 		case strings.HasPrefix(tok, "-X="):
 			arg := strings.TrimPrefix(tok, "-X=")
 			sym, val, ok := strings.Cut(arg, "=")
-			if !ok {
-				return spec, fmt.Errorf("build: invalid -ldflags %q (expected -X=pkg.Var=val)", tok)
+			if !ok || sym == "" {
+				return spec, fmt.Errorf("build: invalid -ldflags %q (expected -X=importpath.name=value)", tok)
 			}
 			spec.StringOverrides[sym] = val
 		default:
+			if err := validateExtraLDFlag(tok); err != nil {
+				return spec, err
+			}
 			spec.Extra = append(spec.Extra, tok)
 		}
 	}
@@ -68,6 +68,56 @@ func ParseLDFlags(rawFlags []string) (LDFlagsSpec, error) {
 		spec.StringOverrides = nil
 	}
 	return spec, nil
+}
+
+func validateExtraLDFlag(tok string) error {
+	for i := range len(tok) {
+		c := tok[i]
+		if c < 0x20 || c == 0x7f {
+			return fmt.Errorf("build: disallowed control character in -ldflags token %q", tok)
+		}
+	}
+	if strings.HasPrefix(tok, "@") {
+		return fmt.Errorf("build: response file %q is disallowed in -ldflags", tok)
+	}
+	if isDisallowedLinkerArg(tok) {
+		return fmt.Errorf("build: disallowed linker flag %q in -ldflags", tok)
+	}
+	if strings.HasPrefix(tok, "-Wl,") {
+		for _, part := range strings.Split(tok[4:], ",") {
+			if strings.HasPrefix(part, "@") || isDisallowedLinkerArg(part) {
+				return fmt.Errorf("build: disallowed linker passthrough flag %q in -ldflags", tok)
+			}
+		}
+	}
+	return nil
+}
+
+func isDisallowedLinkerArg(tok string) bool {
+	low := strings.ToLower(tok)
+	switch {
+	case strings.HasPrefix(tok, "-o"):
+		return true
+	case tok == "--output", strings.HasPrefix(tok, "--output="):
+		return true
+	case strings.HasPrefix(low, "/out:"), strings.HasPrefix(low, "-out:"):
+		return true
+	case tok == "--plugin", strings.HasPrefix(tok, "--plugin="),
+		tok == "-plugin", strings.HasPrefix(tok, "-plugin="),
+		tok == "--plugin-opt", strings.HasPrefix(tok, "--plugin-opt="),
+		tok == "-plugin-opt", strings.HasPrefix(tok, "-plugin-opt="):
+		return true
+	case strings.HasPrefix(tok, "-fplugin"):
+		return true
+	case tok == "-wrapper", strings.HasPrefix(tok, "-wrapper="),
+		strings.HasPrefix(tok, "-specs="), strings.HasPrefix(tok, "--specs="),
+		tok == "-Xclang", tok == "-mllvm", strings.HasPrefix(tok, "-mllvm="):
+		return true
+	case tok == "--dynamic-linker", strings.HasPrefix(tok, "--dynamic-linker="),
+		tok == "-dynamic-linker", strings.HasPrefix(tok, "-dynamic-linker="):
+		return true
+	}
+	return false
 }
 
 // SplitFlagString tokenizes a shell-style flag string honoring single quotes,

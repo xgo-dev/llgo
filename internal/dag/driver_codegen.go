@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -20,7 +21,6 @@ import (
 	"github.com/xgo-dev/llgo/internal/plan9asm"
 	"github.com/xgo-dev/llgo/internal/runtime/gc"
 	"github.com/xgo-dev/llgo/packages"
-	"github.com/xgo-dev/llgo/target"
 )
 
 type pkgCodegenPlan struct {
@@ -51,7 +51,7 @@ func (d *Driver) lowerPackageToCGU(
 	diskCache *DiskCache,
 	coroMode coro.Mode,
 	gcProf gc.Profile,
-	readBody func(string) (goir.Func, bool),
+	br *bodyReader,
 	tid int,
 	trace *traceRecorder,
 ) (*lir.CGU, time.Duration, time.Duration, error) {
@@ -61,11 +61,18 @@ func (d *Driver) lowerPackageToCGU(
 		return nil, 0, 0, fmt.Errorf("dag: materialize goir %s: %w", pkgPath, err)
 	}
 	work := gpkg.Derive()
+	var readFn func(string) (goir.Func, bool)
+	if br != nil {
+		readFn = br.read
+	}
 	if err := opt.RunOn(work, prep.facts, opt.Options{
 		Target:   prep.spec,
-		ReadBody: readBody,
+		ReadBody: readFn,
 	}); err != nil {
 		return nil, 0, 0, fmt.Errorf("dag: stage 4 opt %s: %w", pkgPath, err)
+	}
+	if err := br.err(); err != nil {
+		return nil, 0, 0, err
 	}
 	if err := coro.LowerInto(work, prep.facts, coro.Options{
 		Mode:         coroMode,
@@ -97,46 +104,110 @@ func (d *Driver) lowerPackageToCGU(
 	return cgu, midDur, lowDur, nil
 }
 
-// compileReachableCGUs executes Stages 4-7 across all reachable packages on the
-// single shared session Scheduler (Phase A: parallel MidEnd/Lower/Shard + L3/Asm
-// cache lookup; Phase B: flat parallel Stage 7 backend compilation of all shards
-// and Plan 9 assembly units without nested Scheduler oversubscription).
-func (d *Driver) compileReachableCGUs(
-	ctx context.Context,
+type codegenCounters struct {
+	rebuiltCnt  atomic.Int64
+	cacheHitCnt atomic.Int64
+	midEndNS    atomic.Int64
+	lowerNS     atomic.Int64
+	plan9AsmNS  atomic.Int64
+	llvmNS      atomic.Int64
+}
+
+func runBoundedTasks(ctx context.Context, maxParallel int, tasks []func(context.Context) error) error {
+	if len(tasks) == 0 {
+		return nil
+	}
+	if len(tasks) == 1 {
+		return tasks[0](ctx)
+	}
+	workers := min(len(tasks), max(maxParallel, 1))
+	tCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	var (
+		nextIdx  atomic.Int64
+		errMu    sync.Mutex
+		firstErr error
+		wg       sync.WaitGroup
+	)
+	setErr := func(err error) {
+		if err == nil {
+			return
+		}
+		errMu.Lock()
+		if firstErr == nil {
+			firstErr = err
+			cancel()
+		}
+		errMu.Unlock()
+	}
+
+	wg.Add(workers)
+	for range workers {
+		go func() {
+			defer wg.Done()
+			for {
+				if tCtx.Err() != nil {
+					return
+				}
+				idx := int(nextIdx.Add(1) - 1)
+				if idx >= len(tasks) {
+					return
+				}
+				if err := tasks[idx](tCtx); err != nil {
+					setErr(err)
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	if firstErr != nil {
+		return firstErr
+	}
+	return ctx.Err()
+}
+
+func (d *Driver) buildReachableCodegenActions(
 	cfg build.Config,
 	prep *preparedBuild,
 	diskCache *DiskCache,
-	sched *Scheduler,
+	maxWorkers int,
 	gcProf gc.Profile,
 	coroMode coro.Mode,
 	baseCodegenCfg [32]byte,
 	backendOpts backend.Options,
-	metrics *BuildMetrics,
+	counters *codegenCounters,
 	trace *traceRecorder,
-) (map[string][]ArtifactRef, error) {
-	var (
-		rebuiltCnt  atomic.Int64
-		cacheHitCnt atomic.Int64
-		midEndNS    atomic.Int64
-		lowerNS     atomic.Int64
-		plan9AsmNS  atomic.Int64
-		llvmNS      atomic.Int64
-	)
-
+) ([]Action, []pkgCodegenPlan) {
 	plans := make([]pkgCodegenPlan, len(prep.reachableOrder))
-	phaseAActions := make([]Action, len(prep.reachableOrder))
+	actions := make([]Action, 0, len(prep.reachableOrder)*2)
+	irCompiler, _ := d.backend.(backend.IRCompiler)
+	workerCap := max(maxWorkers, 1)
+	codegenSem := make(chan struct{}, workerCap)
+
+	acquireCodegen := func(sCtx context.Context) (func(), error) {
+		select {
+		case codegenSem <- struct{}{}:
+			return func() { <-codegenSem }, nil
+		case <-sCtx.Done():
+			return nil, sCtx.Err()
+		}
+	}
 
 	for i, pkgPath := range prep.reachableOrder {
 		idx := i
 		pPath := pkgPath
 		l2 := prep.l2ByPkg[pPath]
-		tid := 10 + idx
+		midTID := 10 + idx
+		cgTID := 100 + idx
+		estBytes := max(estimateGoIRBytes(l2.pkgSnapshot()), 1<<20)
 
-		phaseAActions[i] = Action{
+		actions = append(actions, Action{
 			ID:       "midend:" + pPath,
 			Stage:    "midend",
 			Priority: PriorityMidEnd,
-			EstBytes: max(estimateGoIRBytes(l2.pkg), 1<<20),
+			EstBytes: estBytes,
 			Run: func(runCtx context.Context) error {
 				if err := runCtx.Err(); err != nil {
 					return err
@@ -152,21 +223,21 @@ func (d *Driver) compileReachableCGUs(
 				pl.manifestKey = ObjectKey(d.backend, l2.l2Key, pl.sliceHash, shardManifestConfig(pl.pkgCfg, d.shardOpts))
 
 				if ref, hit, gerr := diskCache.Get(pl.preObjKey); gerr == nil && hit {
-					cacheHitCnt.Add(1)
+					counters.cacheHitCnt.Add(1)
 					pl.goReady = []ArtifactRef{ref}
 				} else if refs, hit := loadKeyManifestRefs(diskCache, pl.manifestKey, false); hit {
-					cacheHitCnt.Add(int64(len(refs)))
+					counters.cacheHitCnt.Add(int64(len(refs)))
 					pl.goReady = refs
 				} else {
-					readBody := d.makeBodyReader(runCtx, cfg, prep, diskCache)
+					br := d.makeBodyReader(runCtx, cfg, prep, diskCache)
 					cgu, midDur, lowDur, err := d.lowerPackageToCGU(
-						runCtx, cfg, prep, pPath, diskCache, coroMode, gcProf, readBody, tid, trace,
+						runCtx, cfg, prep, pPath, diskCache, coroMode, gcProf, br, midTID, trace,
 					)
 					if err != nil {
 						return err
 					}
-					midEndNS.Add(midDur.Nanoseconds())
-					lowerNS.Add(lowDur.Nanoseconds())
+					counters.midEndNS.Add(midDur.Nanoseconds())
+					counters.lowerNS.Add(lowDur.Nanoseconds())
 
 					shards, err := lir.ShardCGU(cgu, d.shardOpts)
 					if err != nil {
@@ -181,11 +252,12 @@ func (d *Driver) compileReachableCGUs(
 				}
 
 				if l2.hasAsm {
-					pl.asmManifestKey = ObjectKey(d.backend, computePreAsmKey(l2.l2Key, l2.asmSigs), [32]byte{}, baseCodegenCfg)
+					asmSigs := l2.asmSigsSnapshot()
+					pl.asmManifestKey = ObjectKey(d.backend, computePreAsmKey(l2.l2Key, asmSigs), [32]byte{}, baseCodegenCfg)
 					if refs, hit := loadKeyManifestRefs(diskCache, pl.asmManifestKey, true); hit {
 						pl.asmHit = true
 						pl.asmReady = refs
-						cacheHitCnt.Add(int64(len(refs)))
+						counters.cacheHitCnt.Add(int64(len(refs)))
 					} else {
 						if _, ok := d.backend.(backend.IRCompiler); !ok {
 							return fmt.Errorf("dag: backend %q does not implement backend.IRCompiler required for Stage 7 plan9asm", d.backend.ID())
@@ -201,14 +273,14 @@ func (d *Driver) compileReachableCGUs(
 							PkgPath: pPath,
 							Target:  prep.spec,
 							Headers: asmHeaders,
-							Sigs:    l2.asmSigs,
+							Sigs:    asmSigs,
 						}, asmSrcs)
 						if asmErr != nil {
 							return fmt.Errorf("dag: stage 7 plan9asm %s: %w", pPath, asmErr)
 						}
 						asmEnd := time.Now()
-						plan9AsmNS.Add(asmEnd.Sub(asmStart).Nanoseconds())
-						trace.recordSpan("plan9asm:"+pPath, "stage7", tid, asmStart, asmEnd, map[string]any{
+						counters.plan9AsmNS.Add(asmEnd.Sub(asmStart).Nanoseconds())
+						trace.recordSpan("plan9asm:"+pPath, "stage7", midTID, asmStart, asmEnd, map[string]any{
 							"pkg":   pPath,
 							"files": len(asmUnit.Files),
 						})
@@ -222,196 +294,236 @@ func (d *Driver) compileReachableCGUs(
 				}
 				return nil
 			},
-		}
-	}
+		})
 
-	if _, err := sched.Run(ctx, phaseAActions); err != nil {
-		return nil, err
-	}
+		actions = append(actions, Action{
+			ID:       "codegen:" + pPath,
+			Stage:    "codegen",
+			Priority: PriorityCodegen,
+			EstBytes: estBytes,
+			Deps:     []string{"midend:" + pPath},
+			Run: func(sCtx context.Context) error {
+				if err := sCtx.Err(); err != nil {
+					return err
+				}
+				pl := &plans[idx]
+				var tasks []func(context.Context) error
 
-	// Phase B: Flatten all Stage 7 shard and Plan 9 asm compilations onto the SAME Scheduler.
-	var stage7Actions []Action
-	irCompiler, _ := d.backend.(backend.IRCompiler)
-
-	for i := range plans {
-		pl := &plans[i]
-		tid := 100 + i
-
-		if len(pl.goShards) == 1 {
-			cgu := pl.goShards[0]
-			preKey := pl.preObjKey
-			cguKey := pl.goShardKeys[0]
-			pkgPath := pl.pkgPath
-			stage7Actions = append(stage7Actions, Action{
-				ID:       "llvm:" + pkgPath,
-				Stage:    "codegen",
-				Priority: PriorityCodegen,
-				EstBytes: max(int64(lir.ShardWeight(cgu))*4096, 1<<20),
-				Run: func(sCtx context.Context) error {
-					if err := sCtx.Err(); err != nil {
-						return err
-					}
-					ref, err := d.objFlight.Do(preKey, func() (ArtifactRef, error) {
-						if ref, hit, gerr := diskCache.Get(preKey); gerr == nil && hit {
-							cacheHitCnt.Add(1)
-							return ref, nil
-						}
-						if ref, hit, gerr := diskCache.Get(cguKey); gerr == nil && hit {
-							if raw, rerr := os.ReadFile(ref.Path); rerr == nil {
-								_, _ = diskCache.PutBytes(preKey, raw)
-							}
-							cacheHitCnt.Add(1)
-							return ref, nil
-						}
-						llvmStart := time.Now()
-						out, cerr := d.backend.CompileCGU(cgu, backendOpts)
-						if cerr != nil {
-							return ArtifactRef{}, fmt.Errorf("dag: stage 7 llvm %s: %w", pkgPath, cerr)
-						}
-						payload, perr := selectBackendArtifact(out, backendOpts)
-						if perr != nil {
-							return ArtifactRef{}, fmt.Errorf("dag: stage 7 llvm %s: %w", pkgPath, perr)
-						}
-						llvmEnd := time.Now()
-						llvmNS.Add(llvmEnd.Sub(llvmStart).Nanoseconds())
-						trace.recordSpan("llvm:"+pkgPath, "stage7", tid, llvmStart, llvmEnd, map[string]any{
-							"pkg":   pkgPath,
-							"bytes": len(payload),
-						})
-						ref, serr := diskCache.PutBytes(preKey, payload)
-						if serr != nil {
-							return ArtifactRef{}, fmt.Errorf("dag: cache L3 artifact %s: %w", pkgPath, serr)
-						}
-						_, _ = diskCache.PutBytes(cguKey, payload)
-						rebuiltCnt.Add(1)
-						return ref, nil
-					})
-					if err != nil {
-						return err
-					}
-					pl.goShardRefs[0] = ref
-					return nil
-				},
-			})
-		} else if len(pl.goShards) > 1 {
-			for si, sc := range pl.goShards {
-				shardIdx := si
-				shardCGU := sc
-				shardKey := pl.goShardKeys[si]
-				pkgPath := pl.pkgPath
-				stage7Actions = append(stage7Actions, Action{
-					ID:       fmt.Sprintf("llvm-shard:%s:%d:%s", pkgPath, si, sc.ID),
-					Stage:    "codegen",
-					Priority: PriorityCodegen,
-					EstBytes: max(int64(lir.ShardWeight(sc))*4096, 1<<20),
-					Run: func(sCtx context.Context) error {
-						if err := sCtx.Err(); err != nil {
+				if len(pl.goShards) == 1 {
+					cgu := pl.goShards[0]
+					preKey := pl.preObjKey
+					cguKey := pl.goShardKeys[0]
+					tasks = append(tasks, func(tCtx context.Context) error {
+						if err := tCtx.Err(); err != nil {
 							return err
 						}
-						if ref, hit, gerr := diskCache.Get(shardKey); gerr == nil && hit {
-							cacheHitCnt.Add(1)
+						ref, err := d.objFlight.Do(preKey, func() (ArtifactRef, error) {
+							if ref, hit, gerr := diskCache.Get(preKey); gerr == nil && hit {
+								counters.cacheHitCnt.Add(1)
+								return ref, nil
+							}
+							if ref, hit, gerr := diskCache.Get(cguKey); gerr == nil && hit {
+								if raw, rerr := os.ReadFile(ref.Path); rerr == nil {
+									_, _ = diskCache.PutBytes(preKey, raw)
+								}
+								counters.cacheHitCnt.Add(1)
+								return ref, nil
+							}
+							release, aerr := acquireCodegen(tCtx)
+							if aerr != nil {
+								return ArtifactRef{}, aerr
+							}
+							defer release()
+
+							llvmStart := time.Now()
+							out, cerr := d.backend.CompileCGU(cgu, backendOpts)
+							if cerr != nil {
+								return ArtifactRef{}, fmt.Errorf("dag: stage 7 llvm %s: %w", pPath, cerr)
+							}
+							payload, perr := selectBackendArtifact(out, backendOpts)
+							if perr != nil {
+								return ArtifactRef{}, fmt.Errorf("dag: stage 7 llvm %s: %w", pPath, perr)
+							}
+							llvmEnd := time.Now()
+							counters.llvmNS.Add(llvmEnd.Sub(llvmStart).Nanoseconds())
+							trace.recordSpan("llvm:"+pPath, "stage7", cgTID, llvmStart, llvmEnd, map[string]any{
+								"pkg":   pPath,
+								"bytes": len(payload),
+							})
+							ref, serr := diskCache.PutBytes(preKey, payload)
+							if serr != nil {
+								return ArtifactRef{}, fmt.Errorf("dag: cache L3 artifact %s: %w", pPath, serr)
+							}
+							_, _ = diskCache.PutBytes(cguKey, payload)
+							counters.rebuiltCnt.Add(1)
+							return ref, nil
+						})
+						if err != nil {
+							return err
+						}
+						pl.goShardRefs[0] = ref
+						return nil
+					})
+				} else if len(pl.goShards) > 1 {
+					for si, sc := range pl.goShards {
+						shardIdx := si
+						shardCGU := sc
+						shardKey := pl.goShardKeys[si]
+						tasks = append(tasks, func(tCtx context.Context) error {
+							if err := tCtx.Err(); err != nil {
+								return err
+							}
+							if ref, hit, gerr := diskCache.Get(shardKey); gerr == nil && hit {
+								counters.cacheHitCnt.Add(1)
+								pl.goShardRefs[shardIdx] = ref
+								return nil
+							}
+							ref, err := d.objFlight.Do(shardKey, func() (ArtifactRef, error) {
+								if ref, hit, gerr := diskCache.Get(shardKey); gerr == nil && hit {
+									counters.cacheHitCnt.Add(1)
+									return ref, nil
+								}
+								release, aerr := acquireCodegen(tCtx)
+								if aerr != nil {
+									return ArtifactRef{}, aerr
+								}
+								defer release()
+
+								llvmStart := time.Now()
+								out, cerr := d.backend.CompileCGU(shardCGU, backendOpts)
+								if cerr != nil {
+									return ArtifactRef{}, fmt.Errorf("dag: stage 7 llvm shard %s: %w", shardCGU.ID, cerr)
+								}
+								payload, perr := selectBackendArtifact(out, backendOpts)
+								if perr != nil {
+									return ArtifactRef{}, fmt.Errorf("dag: stage 7 llvm shard %s: %w", shardCGU.ID, perr)
+								}
+								llvmEnd := time.Now()
+								counters.llvmNS.Add(llvmEnd.Sub(llvmStart).Nanoseconds())
+								trace.recordSpan("llvm:"+shardCGU.ID, "stage7", cgTID, llvmStart, llvmEnd, map[string]any{
+									"pkg":   pPath,
+									"shard": shardCGU.ID,
+									"bytes": len(payload),
+								})
+								ref, serr := diskCache.PutBytes(shardKey, payload)
+								if serr != nil {
+									return ArtifactRef{}, fmt.Errorf("dag: cache L3 shard %s: %w", shardCGU.ID, serr)
+								}
+								counters.rebuiltCnt.Add(1)
+								return ref, nil
+							})
+							if err != nil {
+								return err
+							}
 							pl.goShardRefs[shardIdx] = ref
 							return nil
-						}
-						ref, err := d.objFlight.Do(shardKey, func() (ArtifactRef, error) {
-							if ref, hit, gerr := diskCache.Get(shardKey); gerr == nil && hit {
-								cacheHitCnt.Add(1)
-								return ref, nil
-							}
-							llvmStart := time.Now()
-							out, cerr := d.backend.CompileCGU(shardCGU, backendOpts)
-							if cerr != nil {
-								return ArtifactRef{}, fmt.Errorf("dag: stage 7 llvm shard %s: %w", shardCGU.ID, cerr)
-							}
-							payload, perr := selectBackendArtifact(out, backendOpts)
-							if perr != nil {
-								return ArtifactRef{}, fmt.Errorf("dag: stage 7 llvm shard %s: %w", shardCGU.ID, perr)
-							}
-							llvmEnd := time.Now()
-							llvmNS.Add(llvmEnd.Sub(llvmStart).Nanoseconds())
-							trace.recordSpan("llvm:"+shardCGU.ID, "stage7", tid, llvmStart, llvmEnd, map[string]any{
-								"pkg":   pkgPath,
-								"shard": shardCGU.ID,
-								"bytes": len(payload),
-							})
-							ref, serr := diskCache.PutBytes(shardKey, payload)
-							if serr != nil {
-								return ArtifactRef{}, fmt.Errorf("dag: cache L3 shard %s: %w", shardCGU.ID, serr)
-							}
-							rebuiltCnt.Add(1)
-							return ref, nil
 						})
-						if err != nil {
-							return err
-						}
-						pl.goShardRefs[shardIdx] = ref
-						return nil
-					},
-				})
-			}
-		}
+					}
+				}
 
-		if !pl.asmHit && len(pl.asmFiles) > 0 {
-			for ai, af := range pl.asmFiles {
-				asmIdx := ai
-				asmFile := af
-				asmKey := pl.asmKeys[ai]
-				pkgPath := pl.pkgPath
-				stage7Actions = append(stage7Actions, Action{
-					ID:       fmt.Sprintf("llvm-asm:%s:%d:%s", pkgPath, ai, af.Name),
-					Stage:    "codegen",
-					Priority: PriorityCodegen,
-					EstBytes: max(int64(len(af.IR))*4, 1<<20),
-					Run: func(sCtx context.Context) error {
-						if err := sCtx.Err(); err != nil {
-							return err
-						}
-						if ref, hit, gerr := diskCache.Get(asmKey); gerr == nil && hit {
-							cacheHitCnt.Add(1)
+				if !pl.asmHit && len(pl.asmFiles) > 0 {
+					for ai, af := range pl.asmFiles {
+						asmIdx := ai
+						asmFile := af
+						asmKey := pl.asmKeys[ai]
+						tasks = append(tasks, func(tCtx context.Context) error {
+							if err := tCtx.Err(); err != nil {
+								return err
+							}
+							if ref, hit, gerr := diskCache.Get(asmKey); gerr == nil && hit {
+								counters.cacheHitCnt.Add(1)
+								pl.asmRefs[asmIdx] = ref
+								return nil
+							}
+							ref, err := d.objFlight.Do(asmKey, func() (ArtifactRef, error) {
+								if ref, hit, gerr := diskCache.Get(asmKey); gerr == nil && hit {
+									counters.cacheHitCnt.Add(1)
+									return ref, nil
+								}
+								release, aerr := acquireCodegen(tCtx)
+								if aerr != nil {
+									return ArtifactRef{}, aerr
+								}
+								defer release()
+
+								llvmStart := time.Now()
+								out, cerr := irCompiler.CompileIR(asmFile.IR, backendOpts)
+								if cerr != nil {
+									return ArtifactRef{}, fmt.Errorf("dag: stage 7 llvm plan9asm %s (%s): %w", pPath, asmFile.Name, cerr)
+								}
+								payload, perr := selectBackendArtifact(out, backendOpts)
+								if perr != nil {
+									return ArtifactRef{}, fmt.Errorf("dag: stage 7 llvm plan9asm %s (%s): %w", pPath, asmFile.Name, perr)
+								}
+								llvmEnd := time.Now()
+								counters.llvmNS.Add(llvmEnd.Sub(llvmStart).Nanoseconds())
+								trace.recordSpan("llvm:plan9asm:"+pPath+":"+asmFile.Name, "stage7", cgTID, llvmStart, llvmEnd, map[string]any{
+									"pkg":   pPath,
+									"file":  asmFile.Name,
+									"bytes": len(payload),
+								})
+								ref, serr := diskCache.PutBytes(asmKey, payload)
+								if serr != nil {
+									return ArtifactRef{}, fmt.Errorf("dag: cache L3 asm artifact %s (%s): %w", pPath, asmFile.Name, serr)
+								}
+								counters.rebuiltCnt.Add(1)
+								return ref, nil
+							})
+							if err != nil {
+								return err
+							}
 							pl.asmRefs[asmIdx] = ref
 							return nil
-						}
-						ref, err := d.objFlight.Do(asmKey, func() (ArtifactRef, error) {
-							if ref, hit, gerr := diskCache.Get(asmKey); gerr == nil && hit {
-								cacheHitCnt.Add(1)
-								return ref, nil
-							}
-							llvmStart := time.Now()
-							out, cerr := irCompiler.CompileIR(asmFile.IR, backendOpts)
-							if cerr != nil {
-								return ArtifactRef{}, fmt.Errorf("dag: stage 7 llvm plan9asm %s (%s): %w", pkgPath, asmFile.Name, cerr)
-							}
-							payload, perr := selectBackendArtifact(out, backendOpts)
-							if perr != nil {
-								return ArtifactRef{}, fmt.Errorf("dag: stage 7 llvm plan9asm %s (%s): %w", pkgPath, asmFile.Name, perr)
-							}
-							llvmEnd := time.Now()
-							llvmNS.Add(llvmEnd.Sub(llvmStart).Nanoseconds())
-							trace.recordSpan("llvm:plan9asm:"+pkgPath+":"+asmFile.Name, "stage7", tid, llvmStart, llvmEnd, map[string]any{
-								"pkg":   pkgPath,
-								"file":  asmFile.Name,
-								"bytes": len(payload),
-							})
-							ref, serr := diskCache.PutBytes(asmKey, payload)
-							if serr != nil {
-								return ArtifactRef{}, fmt.Errorf("dag: cache L3 asm artifact %s (%s): %w", pkgPath, asmFile.Name, serr)
-							}
-							rebuiltCnt.Add(1)
-							return ref, nil
 						})
-						if err != nil {
-							return err
-						}
-						pl.asmRefs[asmIdx] = ref
-						return nil
-					},
-				})
-			}
-		}
+					}
+				}
+
+				if len(tasks) > 0 {
+					if err := runBoundedTasks(sCtx, workerCap, tasks); err != nil {
+						return err
+					}
+				}
+				if len(pl.goShards) > 1 {
+					storeKeyManifest(diskCache, pl.manifestKey, pl.goShardKeys)
+				}
+				if l2.hasAsm && !pl.asmHit {
+					storeKeyManifest(diskCache, pl.asmManifestKey, pl.asmKeys)
+				}
+				pl.goShards = nil
+				pl.asmFiles = nil
+				return nil
+			},
+		})
 	}
 
-	if len(stage7Actions) > 0 {
-		if _, err := sched.Run(ctx, stage7Actions); err != nil {
+	return actions, plans
+}
+
+// compileReachableCGUs executes Stages 4-7 across all reachable packages in a
+// single Scheduler.Run where each package's Stage 7 codegen action depends only
+// on its own `midend:<pkg>` action (no global Phase A -> Phase B barrier).
+// Multi-shard packages run their shards in parallel bounded by the session
+// worker budget without oversubscription.
+func (d *Driver) compileReachableCGUs(
+	ctx context.Context,
+	cfg build.Config,
+	prep *preparedBuild,
+	diskCache *DiskCache,
+	sched *Scheduler,
+	gcProf gc.Profile,
+	coroMode coro.Mode,
+	baseCodegenCfg [32]byte,
+	backendOpts backend.Options,
+	metrics *BuildMetrics,
+	trace *traceRecorder,
+) (map[string][]ArtifactRef, error) {
+	var counters codegenCounters
+	actions, plans := d.buildReachableCodegenActions(
+		cfg, prep, diskCache, sched.maxWorkers, gcProf, coroMode, baseCodegenCfg, backendOpts, &counters, trace,
+	)
+
+	if len(actions) > 0 {
+		if _, err := sched.Run(ctx, actions); err != nil {
 			return nil, err
 		}
 	}
@@ -425,9 +537,6 @@ func (d *Driver) compileReachableCGUs(
 		if len(pl.goReady) > 0 {
 			objs = append(objs, pl.goReady...)
 		} else if len(pl.goShardRefs) > 0 {
-			if len(pl.goShards) > 1 {
-				storeKeyManifest(diskCache, pl.manifestKey, pl.goShardKeys)
-			}
 			objs = append(objs, pl.goShardRefs...)
 		}
 
@@ -435,101 +544,46 @@ func (d *Driver) compileReachableCGUs(
 			if pl.asmHit {
 				objs = append(objs, pl.asmReady...)
 			} else {
-				storeKeyManifest(diskCache, pl.asmManifestKey, pl.asmKeys)
 				objs = append(objs, pl.asmRefs...)
 			}
 		}
 		pkgRefs[pl.pkgPath] = objs
 	}
 
-	metrics.CGUsRebuilt = int(rebuiltCnt.Load())
-	metrics.CGUsCacheHit = int(cacheHitCnt.Load())
-	metrics.StageDurations.MidEnd = time.Duration(midEndNS.Load())
-	metrics.StageDurations.Lower = time.Duration(lowerNS.Load())
-	metrics.StageDurations.Plan9Asm = time.Duration(plan9AsmNS.Load())
-	metrics.StageDurations.LLVM = time.Duration(llvmNS.Load())
+	metrics.CGUsRebuilt = int(counters.rebuiltCnt.Load())
+	metrics.CGUsCacheHit = int(counters.cacheHitCnt.Load())
+	metrics.StageDurations.MidEnd = time.Duration(counters.midEndNS.Load())
+	metrics.StageDurations.Lower = time.Duration(counters.lowerNS.Load())
+	metrics.StageDurations.Plan9Asm = time.Duration(counters.plan9AsmNS.Load())
+	metrics.StageDurations.LLVM = time.Duration(counters.llvmNS.Load())
 	return pkgRefs, nil
 }
 
-func parseGCProfile(explicit string, spec *target.Spec) (gc.Profile, string, error) {
-	name := strings.ToLower(strings.TrimSpace(explicit))
-	if name == "" && spec != nil {
-		name = strings.ToLower(strings.TrimSpace(spec.GC))
-	}
-	switch name {
-	case "", "precise":
-		return gc.ProfilePrecise, "precise", nil
-	case "linear":
-		return gc.ProfileLinear, "linear", nil
-	case "tiny":
-		return gc.ProfileTiny, "tiny", nil
-	case "nogc":
-		return gc.ProfileNoGC, "nogc", nil
-	case "bdwgc":
-		return gc.ProfileBDWGC, "bdwgc", nil
-	case "arena":
-		return gc.ProfileArena, "arena", nil
-	default:
-		return gc.ProfilePrecise, "", fmt.Errorf("dag: unsupported GC profile %q", name)
-	}
+type bodyReader struct {
+	mu       sync.Mutex
+	firstErr error
+	read     func(sym string) (goir.Func, bool)
 }
 
-func makeLowerOptions(
-	spec *target.Spec,
-	goVersion string,
-	gcProf gc.Profile,
-	debugInfo bool,
-	overrides map[string]string,
-) lower.Options {
-	return lower.Options{
-		Target:          spec,
-		GoVersion:       goVersion,
-		GCCaps:          gcProf.Caps(),
-		DebugInfo:       debugInfo,
-		StringOverrides: overrides,
+func (b *bodyReader) err() error {
+	if b == nil {
+		return nil
 	}
+	b.mu.Lock()
+	err := b.firstErr
+	b.mu.Unlock()
+	return err
 }
 
-func parseCoroMode(explicit string, spec *target.Spec) (coro.Mode, error) {
-	m := strings.ToLower(strings.TrimSpace(explicit))
-	if m == "" && spec != nil {
-		m = strings.ToLower(strings.TrimSpace(spec.Scheduler))
+func (b *bodyReader) recordErr(err error) {
+	if b == nil || err == nil {
+		return
 	}
-	switch m {
-	case "", "stackless":
-		return coro.ModeStackless, nil
-	case "stackful":
-		return coro.ModeStackful, nil
-	case "pthread":
-		return coro.ModePthread, nil
-	default:
-		return coro.ModeStackless, fmt.Errorf("dag: unsupported coro mode %q", m)
+	b.mu.Lock()
+	if b.firstErr == nil {
+		b.firstErr = err
 	}
-}
-
-func parseLTOMode(lto string) (bool, error) {
-	switch strings.ToLower(strings.TrimSpace(lto)) {
-	case "", "off":
-		return false, nil
-	case "thin", "full":
-		return true, nil
-	default:
-		return false, fmt.Errorf("dag: unsupported LTO mode %q (expected off|thin|full)", lto)
-	}
-}
-
-func makeBackendOptions(spec *target.Spec, cfg build.Config, ltoEnabled, emitIR, emitArtifact bool) backend.Options {
-	return backend.Options{
-		Target:      spec,
-		OptLevel:    toBackendOptLevel(cfg.OptLevel),
-		EmitIR:      emitIR,
-		EmitObject:  emitArtifact && !ltoEnabled,
-		EmitBitcode: emitArtifact && ltoEnabled,
-		DebugInfo:   cfg.DebugInfo,
-		Race:        cfg.Race,
-		ASan:        cfg.ASan,
-		LLVMPGO:     cfg.LLVMPGO,
-	}
+	b.mu.Unlock()
 }
 
 func (d *Driver) makeBodyReader(
@@ -537,7 +591,7 @@ func (d *Driver) makeBodyReader(
 	cfg build.Config,
 	prep *preparedBuild,
 	diskCache *DiskCache,
-) func(sym string) (goir.Func, bool) {
+) *bodyReader {
 	pkgPaths := make([]string, 0, len(prep.l2ByPkg))
 	for p := range prep.l2ByPkg {
 		pkgPaths = append(pkgPaths, p)
@@ -548,13 +602,21 @@ func (d *Driver) makeBodyReader(
 		}
 		return strings.Compare(a, b)
 	})
-	return func(sym string) (goir.Func, bool) {
+	br := &bodyReader{}
+	br.read = func(sym string) (goir.Func, bool) {
+		if br.err() != nil {
+			return goir.Func{}, false
+		}
 		for _, p := range pkgPaths {
 			if strings.HasPrefix(sym, p+".") ||
 				strings.HasPrefix(sym, "(*"+p+".") ||
 				strings.HasPrefix(sym, "("+p+".") {
 				gpkg, err := d.materializeGoIR(ctx, cfg, prep, p, diskCache)
-				if err != nil || gpkg == nil {
+				if err != nil {
+					br.recordErr(fmt.Errorf("dag: materialize body %s (%s): %w", sym, p, err))
+					return goir.Func{}, false
+				}
+				if gpkg == nil {
 					return goir.Func{}, false
 				}
 				if fn := gpkg.Func(sym); fn.Valid() && fn.IsDefined() {
@@ -565,6 +627,7 @@ func (d *Driver) makeBodyReader(
 		}
 		return goir.Func{}, false
 	}
+	return br
 }
 
 func readAsmSources(node *packages.GraphNode, overlay map[string][]byte) ([]plan9asm.SourceFile, error) {
