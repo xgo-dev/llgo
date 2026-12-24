@@ -443,3 +443,49 @@ func TestArchGuardrailRejectsCounterexamples(t *testing.T) {
 		}
 	})
 }
+
+func isWindowsReservedBase(name string) bool {
+	base := name
+	if dot := strings.IndexByte(base, '.'); dot >= 0 {
+		base = base[:dot]
+	}
+	switch strings.ToUpper(base) {
+	case "CON", "PRN", "AUX", "NUL",
+		"COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
+		"LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9":
+		return true
+	default:
+		return false
+	}
+}
+
+func TestRepoWindowsSafeFilenames(t *testing.T) {
+	root, err := filepath.Abs("..")
+	if err != nil {
+		t.Fatalf("resolve repo root: %v", err)
+	}
+	var bad []string
+	err = filepath.WalkDir(root, func(path string, d os.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		name := d.Name()
+		if d.IsDir() && (name == ".git" || name == ".lake") {
+			return filepath.SkipDir
+		}
+		if path == root {
+			return nil
+		}
+		if isWindowsReservedBase(name) || strings.HasSuffix(name, ".") || strings.HasSuffix(name, " ") || strings.ContainsAny(name, "<>:\"|?*") {
+			rel, _ := filepath.Rel(root, path)
+			bad = append(bad, filepath.ToSlash(rel))
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("walk repo root: %v", err)
+	}
+	if len(bad) > 0 {
+		t.Fatalf("repository contains Windows-incompatible paths (Git checkout fails on Windows NTFS): %v", bad)
+	}
+}
