@@ -27,14 +27,11 @@ func TestHostTLSStateMatchesCanonicalLayout(t *testing.T) {
 	if got := int64(unsafe.Offsetof(s.SuspFrame)); got != want.SuspFrameOffset {
 		t.Fatalf("SuspFrame offset = %d, want %d", got, want.SuspFrameOffset)
 	}
-	if got := int64(unsafe.Offsetof(s.CurG)); got != want.CurGOffset {
-		t.Fatalf("CurG offset = %d, want %d", got, want.CurGOffset)
-	}
 	if got := int64(unsafe.Offsetof(s.CurM)); got != want.CurMOffset {
 		t.Fatalf("CurM offset = %d, want %d", got, want.CurMOffset)
 	}
-	if got := int64(unsafe.Offsetof(s.CState)); got != want.CStateOffset {
-		t.Fatalf("CState offset = %d, want %d", got, want.CStateOffset)
+	if got := int64(unsafe.Offsetof(s.CurG)); got != want.CurGOffset {
+		t.Fatalf("CurG offset = %d, want %d", got, want.CurGOffset)
 	}
 	if got := int64(unsafe.Offsetof(s.ClosureCtx)); got != want.ClosureCtxOffset {
 		t.Fatalf("ClosureCtx offset = %d, want %d", got, want.ClosureCtxOffset)
@@ -46,13 +43,25 @@ func TestHostTLSStateMatchesCanonicalLayout(t *testing.T) {
 		t.Fatalf("HostTLSState align = %d, want %d", got, want.Align)
 	}
 
-	// Verify ILP32 and Wasm32 (64-bit Go word, 32-bit phys addr) contracts.
+	var m sys.HostMState
+	if got := int64(unsafe.Offsetof(m.CState)); got != want.MCStateOffset {
+		t.Fatalf("HostMState.CState offset = %d, want %d", got, want.MCStateOffset)
+	}
+
+	// Verify LP64, ILP32, and Wasm32 (64-bit Go word, 32-bit phys addr) contracts.
+	lp64 := sys.TLSLayoutForTarget(8, 8)
+	if lp64.Size != 40 || lp64.GCFrameOffset != 0 || lp64.SuspFrameOffset != 8 ||
+		lp64.CurMOffset != 16 || lp64.CurGOffset != 24 || lp64.ClosureCtxOffset != 32 || lp64.MCStateOffset != 0 {
+		t.Fatalf("unexpected LP64 TLS layout: %+v", lp64)
+	}
 	ilp32 := sys.TLSLayoutForTarget(4, 4)
-	if ilp32.Size != 24 || ilp32.SuspFrameOffset != 4 || ilp32.CStateOffset != 16 {
+	if ilp32.Size != 20 || ilp32.GCFrameOffset != 0 || ilp32.SuspFrameOffset != 4 ||
+		ilp32.CurMOffset != 8 || ilp32.CurGOffset != 12 || ilp32.ClosureCtxOffset != 16 || ilp32.MCStateOffset != 0 {
 		t.Fatalf("unexpected ILP32 TLS layout: %+v", ilp32)
 	}
 	wasm32 := sys.TLSLayoutForTarget(8, 4)
-	if wasm32.Size != 48 || wasm32.SuspFrameOffset != 8 || wasm32.CStateOffset != 32 {
+	if wasm32.Size != 40 || wasm32.GCFrameOffset != 0 || wasm32.SuspFrameOffset != 8 ||
+		wasm32.CurMOffset != 16 || wasm32.CurGOffset != 24 || wasm32.ClosureCtxOffset != 32 || wasm32.MCStateOffset != 0 {
 		t.Fatalf("unexpected Wasm32 TLS layout: %+v", wasm32)
 	}
 }
@@ -171,6 +180,12 @@ func TestPlatformSpecsAndNativeAsmStubs(t *testing.T) {
 		}
 		if pair[0] == "linux" && !strings.Contains(asm, "llgo_syscall6") {
 			t.Fatalf("Linux AsmStubs(%s/%s) missing llgo_syscall6", pair[0], pair[1])
+		}
+		if pair[1] == "arm64" {
+			// 21 callee-saved 8-byte regs (x19..x30, sp, d8..d15) span [0..168).
+			if !strings.Contains(asm, "[x0, #152]") || strings.Contains(asm, "[x0, #168]") {
+				t.Fatalf("ARM64 AsmStubs(%s/%s) unexpected jmpbuf offsets", pair[0], pair[1])
+			}
 		}
 	}
 

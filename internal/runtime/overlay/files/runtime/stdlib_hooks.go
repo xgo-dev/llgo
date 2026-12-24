@@ -2,7 +2,10 @@
 
 package runtime
 
-import "unsafe"
+import (
+	"internal/abi"
+	"unsafe"
+)
 
 // Pure-Go cross-package //go:linkname hooks pushed into unmodified GOROOT
 // stdlib packages (Go 1.24+). Zero unimplemented linkname placeholders.
@@ -256,6 +259,11 @@ type rtSliceHdr struct {
 	Cap  int
 }
 
+const (
+	reflectOffDynamicTag int32 = 1 << 30
+	reflectOffIndexMask  int32 = reflectOffDynamicTag - 1
+)
+
 var (
 	reflectOffPtrs [4096]unsafe.Pointer
 	reflectOffNext int32 = 1
@@ -271,15 +279,19 @@ func rtReflectAddOff(ptr unsafe.Pointer) int32 {
 	}
 	reflectOffPtrs[id] = ptr
 	reflectOffNext++
-	return id
+	return reflectOffDynamicTag | id
 }
 
 func rtReflectResolveOff(base unsafe.Pointer, off int32) unsafe.Pointer {
 	if off == 0 {
 		return nil
 	}
-	if off > 0 && int(off) < int(reflectOffNext) {
-		return reflectOffPtrs[off]
+	if off > 0 && (off&reflectOffDynamicTag) != 0 {
+		id := off & reflectOffIndexMask
+		if id > 0 && int(id) < int(reflectOffNext) {
+			return reflectOffPtrs[id]
+		}
+		return nil
 	}
 	if base != nil {
 		return unsafe.Add(base, int(off))
@@ -359,10 +371,26 @@ func reflectTypehash(t *_type, p unsafe.Pointer, h uintptr) uintptr {
 	if t == nil {
 		return h
 	}
-	if t.Hash != nil {
-		return t.Hash(p, h)
+	if t.TFlag&abi.TFlagRegularMemory != 0 {
+		return memhash(p, h, t.Size_)
 	}
-	return fnvBytes(p, t.Size_, h)
+	switch t.Kind_ & abi.Kind(abiKindMask) {
+	case abi.Float32:
+		return f32hash(p, h)
+	case abi.Float64:
+		return f64hash(p, h)
+	case abi.Complex64:
+		return c64hash(p, h)
+	case abi.Complex128:
+		return c128hash(p, h)
+	case abi.String:
+		return strhash(p, h)
+	default:
+		if p == nil || t.Size_ == 0 {
+			return h
+		}
+		return fnv1aHash(p, t.Size_, h^uintptr(t.Hash))
+	}
 }
 
 //go:linkname reflectUnsafeslice reflect.unsafeslice

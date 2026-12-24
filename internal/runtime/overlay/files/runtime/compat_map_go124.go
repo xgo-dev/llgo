@@ -21,7 +21,7 @@ type stringStruct struct {
 
 func isDirectIface(t *_type) bool { return t.IsDirectIface() }
 
-func initMapAlg() { alginit() }
+func initMapAlg() {}
 
 func cloneSwissMap(t *abiMapType, m *maps.Map) *maps.Map {
 	dst := makemap(t, int(m.Used()), nil)
@@ -36,21 +36,27 @@ func cloneSwissMap(t *abiMapType, m *maps.Map) *maps.Map {
 
 //go:linkname memhash runtime.memhash
 func memhash(p unsafe.Pointer, h, s uintptr) uintptr {
-	return memhashFallback(p, h, s)
+	return fnv1aHash(p, s, h)
 }
 
 //go:linkname memhash32 runtime.memhash32
 func memhash32(p unsafe.Pointer, h uintptr) uintptr {
-	return memhash32Fallback(p, h)
+	return fnv1aHash(p, 4, h)
 }
 
 //go:linkname memhash64 runtime.memhash64
 func memhash64(p unsafe.Pointer, h uintptr) uintptr {
-	return memhash64Fallback(p, h)
+	return fnv1aHash(p, 8, h)
 }
 
 //go:linkname strhash runtime.strhash
 func strhash(a unsafe.Pointer, h uintptr) uintptr {
+	if a == nil {
+		return fnv1aHash(nil, 0, h)
+	}
 	x := (*stringStruct)(a)
-	return memhashFallback(x.str, h, uintptr(x.len))
+	if x.len <= 0 {
+		return fnv1aHash(nil, 0, h)
+	}
+	return fnv1aHash(x.str, uintptr(x.len), h)
 }

@@ -4,9 +4,8 @@
 //
 // Embedded overlay Go sources use standard //go:build expressions evaluated via
 // go/build/constraint against the target (GOOS, GOARCH, go1.24..go1.N) instead
-// of hardcoded driver file tables, and unmodified pure-Go GOROOT src/runtime
-// files (complex.go, float.go, utf8.go, alg.go, and hash64.go/hash32.go on
-// Go 1.24-1.26) are reused directly.
+// of hardcoded driver file tables, and unmodified self-contained pure-Go GOROOT
+// src/runtime files (complex.go, float.go, utf8.go) are reused directly.
 package overlay
 
 import (
@@ -247,15 +246,8 @@ func isFreestandingTarget(spec *target.Spec) bool {
 }
 
 func gorootReuseFiles(spec *target.Spec, goMinor int) []string {
-	files := []string{"complex.go", "float.go", "utf8.go", "alg.go"}
-	if goMinor < 27 {
-		if is32BitTarget(spec) {
-			files = append(files, "hash32.go")
-		} else {
-			files = append(files, "hash64.go")
-		}
-	}
-	return files
+	_, _ = spec, goMinor
+	return []string{"complex.go", "float.go", "utf8.go"}
 }
 
 func is32BitTarget(spec *target.Spec) bool {

@@ -26,6 +26,8 @@ func wasiProcExit(code uint32)
 //go:wasmimport wasi_snapshot_preview1 sched_yield
 func wasiSchedYield() uint32
 
+const wasiPageSize = 65536
+
 var wasiLinearHeap [1 << 20]byte
 var wasiHeapOff uintptr
 
@@ -48,13 +50,16 @@ func osAllocPages(size uintptr) unsafe.Pointer {
 		return nil
 	}
 	aligned := (size + 15) &^ 15
-	if wasiHeapOff+aligned > uintptr(len(wasiLinearHeap)) {
+	if aligned < size || aligned > uintptr(len(wasiLinearHeap))-wasiHeapOff {
 		return nil
 	}
 	p := unsafe.Pointer(&wasiLinearHeap[wasiHeapOff])
 	wasiHeapOff += aligned
 	return p
 }
+
+//go:nosplit
+func osAllocChunkSize() uintptr { return wasiPageSize }
 
 //go:nosplit
 func osFreePages(p unsafe.Pointer, size uintptr) { _, _ = p, size }

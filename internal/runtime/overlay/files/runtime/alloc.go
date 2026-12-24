@@ -7,11 +7,7 @@ import "unsafe"
 // Pure-Go memory allocator and byte primitives backed directly by osAllocPages
 // / osFreePages (zero libc malloc/calloc/free dependency).
 
-const (
-	allocAlign     = 16
-	allocChunkSize = 1 << 20 // 1 MiB arena chunks
-	allocLargeMin  = 1 << 18 // 256 KiB direct OS page allocation
-)
+const allocAlign = 16
 
 var (
 	heapCur unsafe.Pointer
@@ -32,7 +28,16 @@ func rtAllocZeroed(size uintptr) unsafe.Pointer {
 		size = 1
 	}
 	need := alignAllocSize(size)
-	if need >= allocLargeMin {
+	if need < size {
+		rtFatalWrite("llgo runtime: out of memory\n")
+		osExit(2)
+	}
+	chunkSize := osAllocChunkSize()
+	largeMin := chunkSize >> 2
+	if largeMin < allocAlign {
+		largeMin = allocAlign
+	}
+	if need >= largeMin {
 		p := osAllocPages(need)
 		if p == nil {
 			rtFatalWrite("llgo runtime: out of memory\n")
@@ -40,14 +45,14 @@ func rtAllocZeroed(size uintptr) unsafe.Pointer {
 		}
 		return p
 	}
-	if heapCur == nil || uintptr(heapCur)+need > heapEnd {
-		chunk := osAllocPages(allocChunkSize)
+	if heapCur == nil || heapEnd-uintptr(heapCur) < need {
+		chunk := osAllocPages(chunkSize)
 		if chunk == nil {
 			rtFatalWrite("llgo runtime: out of memory\n")
 			osExit(2)
 		}
 		heapCur = chunk
-		heapEnd = uintptr(chunk) + allocChunkSize
+		heapEnd = uintptr(chunk) + chunkSize
 	}
 	p := heapCur
 	heapCur = unsafe.Add(heapCur, need)
@@ -87,21 +92,28 @@ func memmove(to, from unsafe.Pointer, n uintptr) {
 	if n == 0 || to == from || to == nil || from == nil {
 		return
 	}
+	const wordSize = unsafe.Sizeof(uintptr(0))
 	dst := uintptr(to)
 	src := uintptr(from)
 	if dst < src || dst >= src+n {
 		var i uintptr
-		for ; i+8 <= n; i += 8 {
-			*(*uint64)(unsafe.Add(to, i)) = *(*uint64)(unsafe.Add(from, i))
+		for ; i+wordSize <= n; i += wordSize {
+			*(*uintptr)(unsafe.Add(to, i)) = *(*uintptr)(unsafe.Add(from, i))
 		}
 		for ; i < n; i++ {
 			*(*byte)(unsafe.Add(to, i)) = *(*byte)(unsafe.Add(from, i))
 		}
 		return
 	}
-	// Overlapping backward copy.
-	for i := n; i > 0; i-- {
-		*(*byte)(unsafe.Add(to, i-1)) = *(*byte)(unsafe.Add(from, i-1))
+	// Overlapping backward copy: word-at-a-time with byte tail.
+	rem := n
+	for rem >= wordSize {
+		rem -= wordSize
+		*(*uintptr)(unsafe.Add(to, rem)) = *(*uintptr)(unsafe.Add(from, rem))
+	}
+	for rem > 0 {
+		rem--
+		*(*byte)(unsafe.Add(to, rem)) = *(*byte)(unsafe.Add(from, rem))
 	}
 }
 
@@ -110,9 +122,10 @@ func memclrNoHeapPointers(ptr unsafe.Pointer, n uintptr) {
 	if n == 0 || ptr == nil {
 		return
 	}
+	const wordSize = unsafe.Sizeof(uintptr(0))
 	var i uintptr
-	for ; i+8 <= n; i += 8 {
-		*(*uint64)(unsafe.Add(ptr, i)) = 0
+	for ; i+wordSize <= n; i += wordSize {
+		*(*uintptr)(unsafe.Add(ptr, i)) = 0
 	}
 	for ; i < n; i++ {
 		*(*byte)(unsafe.Add(ptr, i)) = 0

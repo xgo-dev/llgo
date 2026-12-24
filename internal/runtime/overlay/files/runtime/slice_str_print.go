@@ -86,16 +86,29 @@ func makeslice(elemRTTI unsafe.Pointer, length, capacity int) unsafe.Pointer {
 		osExit(2)
 	}
 	elemSz := uintptr(1)
-	if elemRTTI != nil && (*llgoRType)(elemRTTI).size > 0 {
+	if elemRTTI != nil {
 		elemSz = (*llgoRType)(elemRTTI).size
 	}
-	if capacity == 0 {
-		return rtAllocZeroed(elemSz)
+	if elemSz == 0 || capacity == 0 {
+		return rtAllocZeroed(1)
+	}
+	if uintptr(capacity) > (^uintptr(0))/elemSz {
+		rtFatalWrite("llgo runtime: makeslice cap out of range\n")
+		osExit(2)
 	}
 	return rtAllocZeroed(elemSz * uintptr(capacity))
 }
 
 func growslice(oldPtr unsafe.Pointer, oldLen, oldCap, addLen int, elemSize uintptr, outCap *int) unsafe.Pointer {
+	if oldLen < 0 || oldCap < 0 || addLen < 0 {
+		rtFatalWrite("llgo runtime: growslice len or cap out of range\n")
+		osExit(2)
+	}
+	const maxInt = int(^uint(0) >> 1)
+	if addLen > maxInt-oldLen {
+		rtFatalWrite("llgo runtime: growslice len out of range\n")
+		osExit(2)
+	}
 	need := oldLen + addLen
 	if need <= oldCap && oldPtr != nil {
 		if outCap != nil {
@@ -103,19 +116,32 @@ func growslice(oldPtr unsafe.Pointer, oldLen, oldCap, addLen int, elemSize uintp
 		}
 		return oldPtr
 	}
-	newCap := oldCap * 2
+	newCap := oldCap
 	if newCap < 4 {
 		newCap = 4
 	}
 	for newCap < need {
+		if newCap > maxInt/2 {
+			newCap = need
+			break
+		}
 		newCap *= 2
 	}
-	esz := elemSize
-	if esz == 0 {
-		esz = 1
+	if elemSize == 0 {
+		if outCap != nil {
+			*outCap = newCap
+		}
+		if oldPtr != nil {
+			return oldPtr
+		}
+		return rtAllocZeroed(1)
 	}
-	newPtr := rtAllocZeroed(esz * uintptr(newCap))
-	if oldPtr != nil && oldLen > 0 && elemSize > 0 {
+	if uintptr(newCap) > (^uintptr(0))/elemSize {
+		rtFatalWrite("llgo runtime: growslice cap out of range\n")
+		osExit(2)
+	}
+	newPtr := rtAllocZeroed(elemSize * uintptr(newCap))
+	if oldPtr != nil && oldLen > 0 {
 		memmove(newPtr, oldPtr, elemSize*uintptr(oldLen))
 	}
 	if outCap != nil {
@@ -143,6 +169,10 @@ func concatstrings(aPtr unsafe.Pointer, aLen int, bPtr unsafe.Pointer, bLen int)
 	nb := uintptr(0)
 	if bLen > 0 {
 		nb = uintptr(bLen)
+	}
+	if na > (^uintptr(0))-nb-1 {
+		rtFatalWrite("llgo runtime: concatstrings length overflow\n")
+		osExit(2)
 	}
 	dst := rtAllocZeroed(na + nb + 1)
 	if na > 0 && aPtr != nil {
