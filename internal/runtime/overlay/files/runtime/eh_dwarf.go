@@ -36,7 +36,7 @@ const (
 )
 
 // llgoUnwindException starts with the standard 32-byte Itanium
-// _Unwind_Exception header followed by the Go panic payload.
+// _Unwind_Exception header followed by the Go panic / Goexit payload.
 type llgoUnwindException struct {
 	exceptionClass   uint64
 	exceptionCleanup uintptr
@@ -45,6 +45,8 @@ type llgoUnwindException struct {
 	panicVal         efaceWord
 	prevInFlight     *llgoUnwindException // GC anchor chain across nested panic/defer unwinds
 	recovered        uint32
+	isGoexit         uint32
+	goexitCaught     uint32
 	phase1Pass       uint32 // 0 = dry-run counting landingpads, 1 = real unwind stopping at targetDepth
 	curDepth         uint32
 	targetDepth      uint32
@@ -52,13 +54,21 @@ type llgoUnwindException struct {
 	_pad             uint32
 }
 
+// llgoEHSlot fits strictly inside Stage 6's 64-byte stack-allocated eh_slot.
 type llgoEHSlot struct {
-	ex   *llgoUnwindException
-	prev *llgoUnwindException
+	ex           *llgoUnwindException
+	prevPanic    *llgoUnwindException
+	prevSlot     *llgoEHSlot
+	savedGoexit  *llgoUnwindException
+	goexitActive uint32
+	_pad         uint32
 }
 
 //llgointernal:tls
 var gActivePanic *llgoUnwindException
+
+//llgointernal:tls
+var gActiveEHSlot *llgoEHSlot
 
 // gInFlightPanic heads the chain of live exception objects across
 // _Unwind_RaiseException and nested panic/defer unwinds so GC never sweeps
@@ -322,9 +332,59 @@ func ehPrintUncaughtAndExit(ex *llgoUnwindException) {
 func ehEnterLpad(slot, ex unsafe.Pointer) {
 	s := (*llgoEHSlot)(slot)
 	e := (*llgoUnwindException)(ex)
-	s.prev = gActivePanic
+	if gActiveEHSlot != s {
+		// First landingpad entry for this frame: initialize every slot field.
+		s.prevSlot = gActiveEHSlot
+		s.prevPanic = gActivePanic
+		s.ex = e
+		s.savedGoexit = nil
+		s.goexitActive = 0
+		if e != nil && e.isGoexit != 0 {
+			s.goexitActive = 1
+			s.savedGoexit = e
+		}
+		gActiveEHSlot = s
+		gActivePanic = e
+		return
+	}
+	// Re-entry on the same frame's defer drain (nested panic or Goexit inside a defer).
+	oldEx := s.ex
+	if e != nil && e.isGoexit != 0 {
+		if oldEx != nil && oldEx != e && oldEx != s.savedGoexit {
+			ehUnlinkInFlight(oldEx)
+		}
+		if s.savedGoexit != nil && s.savedGoexit != e {
+			ehUnlinkInFlight(s.savedGoexit)
+		}
+		s.goexitActive = 1
+		s.savedGoexit = e
+		s.ex = e
+		gActivePanic = e
+		return
+	}
+	if oldEx != nil && oldEx != e && oldEx != s.savedGoexit {
+		ehUnlinkInFlight(oldEx)
+	}
 	s.ex = e
 	gActivePanic = e
+}
+
+//go:nosplit
+func goexitDeferResume(tls, frame, retOut unsafe.Pointer) int32 {
+	_ = retOut
+	hdr := (*coroFrameHeader)(frame)
+	if hdr.child != nil {
+		chdr := (*coroFrameHeader)(hdr.child)
+		status := rtCallResume(chdr.resume, tls, hdr.child, nil)
+		if status != coroDone {
+			return coroSuspended
+		}
+		child := hdr.child
+		hdr.child = nil
+		rtFreeCoroChain(child)
+	}
+	ehRaiseGoexit()
+	return coroDone
 }
 
 //go:linkname ehEndCatch __llgo_eh_end_catch
@@ -332,12 +392,71 @@ func ehEnterLpad(slot, ex unsafe.Pointer) {
 func ehEndCatch(slot unsafe.Pointer) bool {
 	s := (*llgoEHSlot)(slot)
 	e := s.ex
-	gActivePanic = s.prev
+	prevPanic := s.prevPanic
+	prevSlot := s.prevSlot
+	goexitActive := s.goexitActive
+	savedGoexit := s.savedGoexit
+
+	if gActiveEHSlot == s {
+		gActiveEHSlot = prevSlot
+	}
+	gActivePanic = prevPanic
 	s.ex = nil
-	s.prev = nil
+	s.prevPanic = nil
+	s.prevSlot = nil
+	s.savedGoexit = nil
+	s.goexitActive = 0
+
+	// If a deferred call suspended on a channel/timer/sema during Goexit unwind,
+	// return cleanly from this frame while wrapping tls.suspFrame in
+	// goexitDeferResume so that once the defer completes, Goexit resumes
+	// unwinding all remaining outer frames.
+	if gTLS.suspFrame != nil && (goexitActive != 0 || (e != nil && e.isGoexit != 0)) {
+		if savedGoexit != nil && savedGoexit != e {
+			ehUnlinkInFlight(savedGoexit)
+		}
+		if e != nil {
+			ehUnlinkInFlight(e)
+		}
+		wrap := (*coroFrameHeader)(coroPoolAlloc(unsafe.Sizeof(coroFrameHeader{})))
+		wrap.child = gTLS.suspFrame
+		wrap.resume = rtResumeCodePtr(goexitDeferResume)
+		wrap.state = 1
+		wrap.flags = cframeFlagCFrame
+		gTLS.suspFrame = unsafe.Pointer(wrap)
+		return true
+	}
+
+	if e != nil && e.isGoexit != 0 {
+		if savedGoexit != nil && savedGoexit != e {
+			ehUnlinkInFlight(savedGoexit)
+		}
+		if e.goexitCaught != 0 {
+			ehUnlinkInFlight(e)
+			return true
+		}
+		return false
+	}
+
 	if e != nil && e.recovered != 0 {
+		if goexitActive != 0 {
+			// Inner panic raised during Goexit was recovered: discard the inner
+			// panic and resume Goexit unwinding via `e` (passed to OpResume).
+			if savedGoexit != nil && savedGoexit != e {
+				ehUnlinkInFlight(savedGoexit)
+			}
+			e.isGoexit = 1
+			e.recovered = 0
+			e.goexitCaught = 0
+			e.panicVal = efaceWord{}
+			return false
+		}
 		ehUnlinkInFlight(e)
 		return true
+	}
+
+	if savedGoexit != nil && savedGoexit != e {
+		ehUnlinkInFlight(savedGoexit)
 	}
 	if e != nil && e.atOutermost != 0 {
 		ehUnlinkInFlight(e)
@@ -347,14 +466,86 @@ func ehEndCatch(slot unsafe.Pointer) bool {
 }
 
 //go:nosplit
+func ehSaveAndClear() (prevPanic, prevSlot unsafe.Pointer) {
+	prevPanic = unsafe.Pointer(gActivePanic)
+	prevSlot = unsafe.Pointer(gActiveEHSlot)
+	gActivePanic = nil
+	gActiveEHSlot = nil
+	return prevPanic, prevSlot
+}
+
+//go:nosplit
+func ehRestore(prevPanic, prevSlot unsafe.Pointer) {
+	gActivePanic = (*llgoUnwindException)(prevPanic)
+	gActiveEHSlot = (*llgoEHSlot)(prevSlot)
+}
+
+// ehCatchGoexit is deferred at the goroutine root boundary (rtStepGRunInitial
+// and rtStepGResume). It stops runtime.Goexit() unwinding cleanly at the
+// goroutine boundary and crashes immediately on uncaught panics so they never
+// leak into mainG's recover() handler.
+//
+//go:nosplit
+func ehCatchGoexit() {
+	ex := gActivePanic
+	if ex == nil {
+		return
+	}
+	if ex.isGoexit != 0 {
+		ex.goexitCaught = 1
+		return
+	}
+	if ex.recovered == 0 {
+		ehUnlinkInFlight(ex)
+		ehPrintUncaughtAndExit(ex)
+	}
+}
+
+//go:nosplit
 func ehStopFn(version int32, actions int32, exClass uint64, ex, ctx, param unsafe.Pointer) int32 {
 	_, _, _, _ = version, exClass, ctx, param
 	if actions&uaEndOfStack != 0 {
 		e := (*llgoUnwindException)(ex)
 		ehUnlinkInFlight(e)
+		if e != nil && e.isGoexit != 0 {
+			if !runqEmpty() || rtTimerCount() > 0 || rtPollWaiterCount() > 0 {
+				rtScheduleLoop()
+			}
+			osExit(0)
+		}
 		ehPrintUncaughtAndExit(e)
 	}
 	return urcNoReason
+}
+
+var ehStopScratch func(int32, int32, uint64, unsafe.Pointer, unsafe.Pointer, unsafe.Pointer) int32
+
+//go:nosplit
+func ehStopCodePtr() unsafe.Pointer {
+	ehStopScratch = ehStopFn
+	fv := *(*unsafe.Pointer)(unsafe.Pointer(&ehStopScratch))
+	ehStopScratch = nil
+	if fv == nil {
+		return nil
+	}
+	return *(*unsafe.Pointer)(fv)
+}
+
+//go:nosplit
+func ehRaiseGoexit() bool {
+	ex := (*llgoUnwindException)(rtAllocZeroed(unsafe.Sizeof(llgoUnwindException{})))
+	ex.exceptionClass = llgoExceptionClass
+	ex.isGoexit = 1
+	ex.prevInFlight = gInFlightPanic
+	gInFlightPanic = ex
+
+	_ = unwindForcedUnwind(unsafe.Pointer(ex), ehStopCodePtr(), nil)
+	ehUnlinkInFlight(ex)
+	if !runqEmpty() || rtTimerCount() > 0 || rtPollWaiterCount() > 0 {
+		rtScheduleLoop()
+	}
+	osExit(0)
+	return true
 }
 
 func gopanic(e any) {
@@ -368,17 +559,14 @@ func gopanic(e any) {
 	// double-walk) so recovered panics inspect only the frames between gopanic
 	// and the nearest defer landingpad, while unrecovered defers resume cleanly
 	// via _Unwind_Resume and uncaught panics terminate in ehStopFn at end-of-stack.
-	stopGo := ehStopFn
-	stopFV := *(*unsafe.Pointer)(unsafe.Pointer(&stopGo))
-	stopCode := *(*unsafe.Pointer)(stopFV)
-	_ = unwindForcedUnwind(unsafe.Pointer(ex), stopCode, nil)
+	_ = unwindForcedUnwind(unsafe.Pointer(ex), ehStopCodePtr(), nil)
 	ehUnlinkInFlight(ex)
 	ehPrintUncaughtAndExit(ex)
 }
 
 func gorecover() any {
 	ex := gActivePanic
-	if ex == nil || ex.recovered != 0 {
+	if ex == nil || ex.isGoexit != 0 || ex.recovered != 0 {
 		return nil
 	}
 	ex.recovered = 1

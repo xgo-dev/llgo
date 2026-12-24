@@ -81,26 +81,28 @@ const (
 
 // g represents a stackless goroutine scheduled by the pure-Go runtime.
 type g struct {
-	gcFrame       *shadowFrame
-	rootFrame     unsafe.Pointer
-	m             *mState
-	goid          uint64
-	status        uint32
-	waitReason    uint8
-	parked        bool
-	goexitPending bool
-	isMain        bool
-	isCoro        bool
-	started       bool
-	hasArg        bool
-	isFuncVal     bool
-	fn            unsafe.Pointer
-	arg           unsafe.Pointer
-	schedNext     *g
-	allNext       *g
-	param         unsafe.Pointer
-	pollErr       int32
-	coroArg       *coro
+	gcFrame         *shadowFrame
+	rootFrame       unsafe.Pointer
+	m               *mState
+	goid            uint64
+	status          uint32
+	waitReason      uint8
+	parked          bool
+	goexitPending   bool
+	goexitForceKill bool
+	isMain          bool
+	isCoro          bool
+	started         bool
+	hasArg          bool
+	isFuncVal       bool
+	fn              unsafe.Pointer
+	arg             unsafe.Pointer
+	schedNext       *g
+	allNext         *g
+	param           unsafe.Pointer
+	pollErr         int32
+	coroArg         *coro
+	profLabels      unsafe.Pointer
 }
 
 type schedState struct {
@@ -418,6 +420,9 @@ func gcScanOneG(gp *g) {
 	if gp.coroArg != nil {
 		gcShade(unsafe.Pointer(gp.coroArg))
 	}
+	if gp.profLabels != nil {
+		gcShade(gp.profLabels)
+	}
 }
 
 // gcScanSchedRoots scans all scheduler-owned goroutines (runnable, parked,
@@ -444,6 +449,7 @@ func rtFreeG(gp *g) {
 	gp.arg = nil
 	gp.param = nil
 	gp.coroArg = nil
+	gp.profLabels = nil
 	gp.schedNext = rtSched.freeG
 	rtSched.freeG = gp
 }

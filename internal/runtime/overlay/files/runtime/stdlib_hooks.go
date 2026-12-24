@@ -644,7 +644,10 @@ func abiFuncPCABIInternal(f any) uintptr {
 
 //go:linkname bytealgMakeNoZero internal/bytealg.MakeNoZero
 func bytealgMakeNoZero(n int) []byte {
-	if n <= 0 {
+	if n < 0 || uintptr(n) > rtMaxAlloc {
+		rtRuntimeErrorPanic("makeslice: len out of range")
+	}
+	if n == 0 {
 		return nil
 	}
 	p := gcAllocNoScan(uintptr(n))

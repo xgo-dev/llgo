@@ -576,34 +576,15 @@ func assertI2ITab(wantInterRaw unsafe.Pointer, isEface uint8, tab unsafe.Pointer
 }
 
 func panicAssert(wantRaw unsafe.Pointer, isEface uint8, tab unsafe.Pointer) {
-	var actual *rtABIType
+	var interRaw, actualRaw unsafe.Pointer
 	if tab != nil {
 		if isEface != 0 {
-			actual = (*rtABIType)(tab)
+			actualRaw = tab
 		} else {
-			actual = (*rtABIITab)(tab).typ
+			it := (*rtABIITab)(tab)
+			interRaw = unsafe.Pointer(it.inter)
+			actualRaw = unsafe.Pointer(it.typ)
 		}
 	}
-	rtFatalWrite("panic: interface conversion: interface is ")
-	if actual != nil {
-		if s := rtTypeName(actual); s != "" {
-			rtFatalWrite(s)
-		} else {
-			rtFatalWrite("<type>")
-		}
-	} else {
-		rtFatalWrite("nil")
-	}
-	rtFatalWrite(", not ")
-	if wantRaw != nil {
-		if s := rtTypeName((*rtABIType)(wantRaw)); s != "" {
-			rtFatalWrite(s)
-		} else {
-			rtFatalWrite("<unknown>")
-		}
-	} else {
-		rtFatalWrite("<unknown>")
-	}
-	rtFatalWrite("\n")
-	osExit(2)
+	rtPanicTypeAssertion(interRaw, actualRaw, wantRaw)
 }

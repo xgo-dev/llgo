@@ -14,10 +14,36 @@ func Version() string { return defaultGoVersion }
 func GOROOT() string  { return defaultGOROOT }
 
 func rtRuntimeErrorPanic(msg string) {
-	rtFatalWrite("panic: runtime error: ")
-	rtFatalWrite(msg)
-	rtFatalWrite("\n")
-	osExit(2)
+	gopanic(msg)
+}
+
+func rtPanicTypeAssertion(interRaw, actualRaw, assertedRaw unsafe.Pointer) {
+	_ = interRaw
+	var actual *rtABIType
+	if actualRaw != nil {
+		actual = (*rtABIType)(actualRaw)
+	}
+	msg := "interface conversion: interface is "
+	if actual != nil {
+		if s := rtTypeName(actual); s != "" {
+			msg += s
+		} else {
+			msg += "<type>"
+		}
+	} else {
+		msg += "nil"
+	}
+	msg += ", not "
+	if assertedRaw != nil {
+		if s := rtTypeName((*rtABIType)(assertedRaw)); s != "" {
+			msg += s
+		} else {
+			msg += "<unknown>"
+		}
+	} else {
+		msg += "<unknown>"
+	}
+	gopanic(msg)
 }
 
 func memhash(p unsafe.Pointer, seed, sz uintptr) uintptr {

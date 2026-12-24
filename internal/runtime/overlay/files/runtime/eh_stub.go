@@ -50,3 +50,15 @@ func gorecover() any { return nil }
 
 //go:nosplit
 func ehScanRoots() {}
+
+//go:nosplit
+func ehRaiseGoexit() bool { return false }
+
+//go:nosplit
+func ehCatchGoexit() {}
+
+//go:nosplit
+func ehSaveAndClear() (unsafe.Pointer, unsafe.Pointer) { return nil, nil }
+
+//go:nosplit
+func ehRestore(prevPanic, prevSlot unsafe.Pointer) { _, _ = prevPanic, prevSlot }

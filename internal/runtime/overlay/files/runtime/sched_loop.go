@@ -4,6 +4,36 @@ package runtime
 
 import "unsafe"
 
+// rtStepGRunInitial runs gp's entry function inside a DWARF EH catch boundary
+// so runtime.Goexit() unwinds all defers in gp and terminates only gp cleanly.
+// Marked //go:nosplit so Stage 5 does not coroutine-split the trampoline and
+// Stage 6 does not push an extra GC shadow frame onto gp.gcFrame.
+//
+//go:noinline
+//go:nosplit
+func rtStepGRunInitial(gp *g) {
+	defer ehCatchGoexit()
+	if gp.isFuncVal {
+		rtCallFuncVal0(gp.fn)
+	} else if gp.hasArg {
+		rtCallRawFn1(gp.fn, gp.arg)
+	} else {
+		rtCallRawFn0(gp.fn)
+	}
+}
+
+// rtStepGResume drives gp's coroutine $resume inside a DWARF EH catch boundary
+// so runtime.Goexit() raised after a resume unwinds all defers and terminates
+// only gp cleanly, returning coroDone.
+//
+//go:noinline
+//go:nosplit
+func rtStepGResume(resumePC uintptr, tls, frame unsafe.Pointer) (status int32) {
+	status = coroDone
+	defer ehCatchGoexit()
+	return rtCallResume(resumePC, tls, frame, nil)
+}
+
 // rtStepG runs or resumes a single runnable goroutine for one cooperative step,
 // enforcing Proposal 03's zero-gap GC root handoff (g.rootFrame = tls.suspFrame
 // FIRST, tls.suspFrame = nil SECOND) and Holder-Unlinks-Before-Free contract.
@@ -18,6 +48,7 @@ func rtStepG(gp *g) {
 	prevGC := t.gcFrame
 	prevClosureCtx := t.closureCtx
 	prevActive := rtSched.activeLoop
+	prevEHPanic, prevEHSlot := ehSaveAndClear()
 	var prevSavedGC *shadowFrame
 	if prevG != nil {
 		// Anchor the suspended caller's live shadow stack on prevG.gcFrame so
@@ -36,15 +67,9 @@ func rtStepG(gp *g) {
 
 	if !gp.started {
 		gp.started = true
-		if gp.isFuncVal {
-			rtCallFuncVal0(gp.fn)
-		} else if gp.hasArg {
-			rtCallRawFn1(gp.fn, gp.arg)
-		} else {
-			rtCallRawFn0(gp.fn)
-		}
+		rtStepGRunInitial(gp)
 		susp := t.suspFrame
-		if gp.goexitPending {
+		if gp.goexitForceKill {
 			t.suspFrame = nil
 			rtFreeCoroChain(susp)
 			gp.gcFrame = nil
@@ -66,12 +91,31 @@ func rtStepG(gp *g) {
 		}
 	} else if gp.rootFrame != nil {
 		hdr := (*coroFrameHeader)(gp.rootFrame)
-		status := rtCallResume(hdr.resume, unsafe.Pointer(t), gp.rootFrame, nil)
-		if t.suspFrame != nil {
-			// Defensive cleanup if a leaf forgot to clear tls.suspFrame on $resume exit.
-			t.suspFrame = nil
-		}
-		if gp.goexitPending || status == coroDone {
+		status := rtStepGResume(hdr.resume, unsafe.Pointer(t), gp.rootFrame)
+		susp := t.suspFrame
+		t.suspFrame = nil
+		if gp.goexitForceKill {
+			// Proposal 03 section 3.1: unlink g.rootFrame = nil FIRST, free SECOND.
+			root := gp.rootFrame
+			gp.rootFrame = nil
+			rtFreeCoroChain(root)
+			rtFreeCoroChain(susp)
+			gp.gcFrame = nil
+			rtFinishG(gp)
+		} else if status == coroDone && susp != nil && gp.goexitPending {
+			// A defer invoked during Goexit unwind inside $resume suspended
+			// (wrapped in goexitDeferResume). Anchor susp first, free old root second.
+			oldRoot := gp.rootFrame
+			gp.rootFrame = susp
+			rtFreeCoroChain(oldRoot)
+			gp.gcFrame = t.gcFrame
+			if gp.parked {
+				gp.status = gWaiting
+			} else {
+				gp.status = gRunnable
+				runqPut(gp, false)
+			}
+		} else if status == coroDone {
 			// Proposal 03 section 3.1: unlink g.rootFrame = nil FIRST, free SECOND.
 			root := gp.rootFrame
 			gp.rootFrame = nil
@@ -99,6 +143,7 @@ func rtStepG(gp *g) {
 	t.curG = prevG
 	t.gcFrame = prevGC
 	t.closureCtx = prevClosureCtx
+	ehRestore(prevEHPanic, prevEHSlot)
 }
 
 var rtSchedPollTicks uint32

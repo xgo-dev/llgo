@@ -12,34 +12,33 @@ import "unsafe"
 //go:linkname cfenceSafeToken __llgo_cfence_safe_token
 var cfenceSafeToken uint32 = 1
 
-// --- Bounds checks ---
+// --- Bounds checks & slice allocation ceiling ---
+
+const (
+	rtIs64Bit  = ^uintptr(0) >> 63
+	rtMaxAlloc = (uintptr(1) << (31 + 17*rtIs64Bit)) - (1 - rtIs64Bit)
+)
 
 func checkBounds(idx, length int) {
 	if idx < 0 || idx >= length {
-		rtFatalWrite("llgo runtime panic: index out of range\n")
-		osExit(2)
+		rtRuntimeErrorPanic("index out of range")
 	}
 }
 
 func checkSliceBounds(low, high, capacity int) {
 	if low < 0 || low > high || high > capacity {
-		rtFatalWrite("llgo runtime panic: slice bounds out of range\n")
-		osExit(2)
+		rtRuntimeErrorPanic("slice bounds out of range")
 	}
 }
 
-//go:nosplit
 func checkNil(p unsafe.Pointer) {
 	if p == nil {
-		rtFatalWrite("llgo runtime panic: invalid memory address or nil pointer dereference\n")
-		osExit(2)
+		rtRuntimeErrorPanic("invalid memory address or nil pointer dereference")
 	}
 }
 
-//go:nosplit
 func panicdivide() {
-	rtFatalWrite("runtime error: integer divide by zero\n")
-	osExit(2)
+	rtRuntimeErrorPanic("integer divide by zero")
 }
 
 func panicshift() {
@@ -52,8 +51,7 @@ func ehPayloadData(ex unsafe.Pointer) unsafe.Pointer { return ex }
 
 func makeslice(elemRTTI unsafe.Pointer, length, capacity int) unsafe.Pointer {
 	if length < 0 || capacity < 0 || length > capacity {
-		rtFatalWrite("llgo runtime: makeslice len or cap out of range\n")
-		osExit(2)
+		rtRuntimeErrorPanic("makeslice: len out of range")
 	}
 	elemSz := uintptr(1)
 	noscan := false
@@ -65,22 +63,22 @@ func makeslice(elemRTTI unsafe.Pointer, length, capacity int) unsafe.Pointer {
 	if elemSz == 0 || capacity == 0 {
 		return unsafe.Pointer(&gcZeroBase)
 	}
-	if uintptr(capacity) > (^uintptr(0))/elemSz {
-		rtFatalWrite("llgo runtime: makeslice cap out of range\n")
-		osExit(2)
+	if uintptr(capacity) > (^uintptr(0))/elemSz || elemSz*uintptr(capacity) > rtMaxAlloc {
+		if uintptr(length) > (^uintptr(0))/elemSz || elemSz*uintptr(length) > rtMaxAlloc {
+			rtRuntimeErrorPanic("makeslice: len out of range")
+		}
+		rtRuntimeErrorPanic("makeslice cap out of range")
 	}
 	return gcAllocObject(elemSz*uintptr(capacity), noscan)
 }
 
 func growsliceImpl(oldPtr unsafe.Pointer, oldLen, oldCap, addLen int, elemSize uintptr, outCap *int, noscan bool) unsafe.Pointer {
 	if oldLen < 0 || oldCap < 0 || addLen < 0 {
-		rtFatalWrite("llgo runtime: growslice len or cap out of range\n")
-		osExit(2)
+		rtRuntimeErrorPanic("growslice: len out of range")
 	}
 	const maxInt = int(^uint(0) >> 1)
 	if addLen > maxInt-oldLen {
-		rtFatalWrite("llgo runtime: growslice len out of range\n")
-		osExit(2)
+		rtRuntimeErrorPanic("growslice: len out of range")
 	}
 	need := oldLen + addLen
 	if need <= oldCap && oldPtr != nil {
@@ -109,9 +107,8 @@ func growsliceImpl(oldPtr unsafe.Pointer, oldLen, oldCap, addLen int, elemSize u
 		}
 		return unsafe.Pointer(&gcZeroBase)
 	}
-	if uintptr(newCap) > (^uintptr(0))/elemSize {
-		rtFatalWrite("llgo runtime: growslice cap out of range\n")
-		osExit(2)
+	if uintptr(newCap) > (^uintptr(0))/elemSize || elemSize*uintptr(newCap) > rtMaxAlloc {
+		rtRuntimeErrorPanic("growslice: cap out of range")
 	}
 	totalBytes := elemSize * uintptr(newCap)
 	if elemSize == 1 && totalBytes <= gcMaxSmallSize {
@@ -159,9 +156,8 @@ func concatstrings(aPtr unsafe.Pointer, aLen int, bPtr unsafe.Pointer, bLen int)
 	if bLen > 0 {
 		nb = uintptr(bLen)
 	}
-	if na > (^uintptr(0))-nb {
-		rtFatalWrite("llgo runtime: concatstrings length overflow\n")
-		osExit(2)
+	if na > (^uintptr(0))-nb || na+nb > rtMaxAlloc {
+		rtRuntimeErrorPanic("concatstrings: len out of range")
 	}
 	if na+nb == 0 {
 		return unsafe.Pointer(&gcZeroBase)
@@ -253,8 +249,7 @@ func stringtoslicerune(sPtr unsafe.Pointer, sLen int, outLen *int) unsafe.Pointe
 		return rtAllocZeroed(1)
 	}
 	if uintptr(n) > (^uintptr(0))/4 {
-		rtFatalWrite("llgo runtime: stringtoslicerune length overflow\n")
-		osExit(2)
+		rtRuntimeErrorPanic("stringtoslicerune: len out of range")
 	}
 	dst := gcAllocNoScan(uintptr(n) * 4)
 	idx := 0
@@ -276,8 +271,7 @@ func slicerunetostring(rPtr unsafe.Pointer, rLen int, outLen *int) unsafe.Pointe
 		return rtAllocZeroed(1)
 	}
 	if uintptr(rLen) > ((^uintptr(0))-1)/4 {
-		rtFatalWrite("llgo runtime: slicerunetostring length overflow\n")
-		osExit(2)
+		rtRuntimeErrorPanic("slicerunetostring: len out of range")
 	}
 	total := uintptr(0)
 	for i := 0; i < rLen; i++ {
