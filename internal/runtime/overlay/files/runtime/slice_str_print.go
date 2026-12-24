@@ -45,11 +45,18 @@ func checkSliceBounds(low, high, capacity int) {
 	}
 }
 
+//go:nosplit
 func checkNil(p unsafe.Pointer) {
 	if p == nil {
 		rtFatalWrite("llgo runtime panic: invalid memory address or nil pointer dereference\n")
 		osExit(2)
 	}
+}
+
+//go:nosplit
+func panicdivide() {
+	rtFatalWrite("runtime error: integer divide by zero\n")
+	osExit(2)
 }
 
 func gopanic(e any) {
@@ -205,6 +212,131 @@ func slicebytetostring(bPtr unsafe.Pointer, bLen int) unsafe.Pointer {
 	if n > 0 && bPtr != nil {
 		memmove(dst, bPtr, n)
 	}
+	return dst
+}
+
+func cmpstring(xPtr unsafe.Pointer, xLen int, yPtr unsafe.Pointer, yLen int) int {
+	n := xLen
+	if yLen < n {
+		n = yLen
+	}
+	if n > 0 && xPtr != yPtr && xPtr != nil && yPtr != nil {
+		for i := 0; i < n; i++ {
+			bx := *(*byte)(unsafe.Add(xPtr, i))
+			by := *(*byte)(unsafe.Add(yPtr, i))
+			if bx != by {
+				if bx < by {
+					return -1
+				}
+				return 1
+			}
+		}
+	}
+	if xLen < yLen {
+		return -1
+	}
+	if xLen > yLen {
+		return 1
+	}
+	return 0
+}
+
+func stringtoslicerune(sPtr unsafe.Pointer, sLen int, outLen *int) unsafe.Pointer {
+	if sLen <= 0 || sPtr == nil {
+		if outLen != nil {
+			*outLen = 0
+		}
+		return rtAllocZeroed(1)
+	}
+	n := 0
+	for pos := 0; pos < sLen; {
+		var next int
+		_ = decoderuneAt(sPtr, sLen, pos, &next)
+		pos = next
+		n++
+	}
+	if outLen != nil {
+		*outLen = n
+	}
+	if n == 0 {
+		return rtAllocZeroed(1)
+	}
+	if uintptr(n) > (^uintptr(0))/4 {
+		rtFatalWrite("llgo runtime: stringtoslicerune length overflow\n")
+		osExit(2)
+	}
+	dst := gcAllocNoScan(uintptr(n) * 4)
+	idx := 0
+	for pos := 0; pos < sLen; {
+		var next int
+		r := decoderuneAt(sPtr, sLen, pos, &next)
+		*(*rune)(unsafe.Add(dst, uintptr(idx)*4)) = r
+		pos = next
+		idx++
+	}
+	return dst
+}
+
+func slicerunetostring(rPtr unsafe.Pointer, rLen int, outLen *int) unsafe.Pointer {
+	if rLen <= 0 || rPtr == nil {
+		if outLen != nil {
+			*outLen = 0
+		}
+		return rtAllocZeroed(1)
+	}
+	if uintptr(rLen) > ((^uintptr(0))-1)/4 {
+		rtFatalWrite("llgo runtime: slicerunetostring length overflow\n")
+		osExit(2)
+	}
+	total := uintptr(0)
+	for i := 0; i < rLen; i++ {
+		r := *(*rune)(unsafe.Add(rPtr, uintptr(i)*4))
+		if r < 0 || r > 0x10FFFF || (r >= 0xD800 && r <= 0xDFFF) {
+			r = 0xFFFD
+		}
+		switch {
+		case r < 0x80:
+			total += 1
+		case r < 0x800:
+			total += 2
+		case r < 0x10000:
+			total += 3
+		default:
+			total += 4
+		}
+	}
+	if outLen != nil {
+		*outLen = int(total)
+	}
+	dst := gcAllocNoScan(total + 1)
+	off := uintptr(0)
+	for i := 0; i < rLen; i++ {
+		r := *(*rune)(unsafe.Add(rPtr, uintptr(i)*4))
+		if r < 0 || r > 0x10FFFF || (r >= 0xD800 && r <= 0xDFFF) {
+			r = 0xFFFD
+		}
+		switch {
+		case r < 0x80:
+			*(*byte)(unsafe.Add(dst, off)) = byte(r)
+			off += 1
+		case r < 0x800:
+			*(*byte)(unsafe.Add(dst, off)) = byte(0xC0 | (r >> 6))
+			*(*byte)(unsafe.Add(dst, off+1)) = byte(0x80 | (r & 0x3F))
+			off += 2
+		case r < 0x10000:
+			*(*byte)(unsafe.Add(dst, off)) = byte(0xE0 | (r >> 12))
+			*(*byte)(unsafe.Add(dst, off+1)) = byte(0x80 | ((r >> 6) & 0x3F))
+			*(*byte)(unsafe.Add(dst, off+2)) = byte(0x80 | (r & 0x3F))
+			off += 3
+		default:
+			*(*byte)(unsafe.Add(dst, off)) = byte(0xF0 | (r >> 18))
+			*(*byte)(unsafe.Add(dst, off+1)) = byte(0x80 | ((r >> 12) & 0x3F))
+			*(*byte)(unsafe.Add(dst, off+2)) = byte(0x80 | ((r >> 6) & 0x3F))
+			*(*byte)(unsafe.Add(dst, off+3)) = byte(0x80 | (r & 0x3F))
+			off += 4
+		}
+	}
+	*(*byte)(unsafe.Add(dst, total)) = 0
 	return dst
 }
 

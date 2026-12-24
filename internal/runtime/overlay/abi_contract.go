@@ -45,6 +45,7 @@ func CompilerABISymbols() []ABISymbol {
 		{Name: "checkBounds", Category: "eh_checks"},
 		{Name: "checkNil", Category: "eh_checks"},
 		{Name: "checkSliceBounds", Category: "eh_checks"},
+		{Name: "panicdivide", Category: "eh_checks"},
 
 		// Interfaces, Equality, Hashing & Closures
 		{Name: "convT", Category: "iface_closure"},
@@ -72,8 +73,11 @@ func CompilerABISymbols() []ABISymbol {
 		{Name: "growslice", Category: "slice_str"},
 		{Name: "slicecopy", Category: "slice_str"},
 		{Name: "concatstrings", Category: "slice_str"},
+		{Name: "cmpstring", Category: "slice_str"},
 		{Name: "stringtoslicebyte", Category: "slice_str"},
 		{Name: "slicebytetostring", Category: "slice_str"},
+		{Name: "stringtoslicerune", Category: "slice_str"},
+		{Name: "slicerunetostring", Category: "slice_str"},
 		{Name: "intstring", Category: "slice_str"},
 		{Name: "strequalVal", Category: "slice_str"},
 		{Name: "decoderuneAt", Category: "slice_str"},
