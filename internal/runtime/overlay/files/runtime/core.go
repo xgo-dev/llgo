@@ -1,9 +1,9 @@
 //go:build llgo && !freestanding
 
 // Package runtime implements LLGo NewGen's Go-first runtime overlay for
-// native targets (Go 1.24+), reusing unmodified pure-Go GOROOT files
-// (complex.go, float.go, utf8.go, alg.go, and hash{32,64}.go on Go 1.24-1.26)
-// and unmodified GOROOT internal/runtime/maps and internal/chacha8rand.
+// native targets (Go 1.24+), reusing unmodified self-contained pure-Go GOROOT
+// files (complex.go, float.go, utf8.go) and unmodified GOROOT
+// internal/runtime/maps and internal/chacha8rand.
 package runtime
 
 import (
@@ -223,7 +223,8 @@ func ReadMemStats(m *MemStats) {
 	if m == nil {
 		return
 	}
-	*m = MemStats{EnableGC: true}
+	memclrNoHeapPointers(unsafe.Pointer(m), unsafe.Sizeof(*m))
+	m.EnableGC = true
 }
 
 // Frame is the information returned by Frames for each call frame.

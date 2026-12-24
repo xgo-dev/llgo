@@ -40,17 +40,23 @@ const (
 // target with Go pointer-storage width goWordSize (4 or 8) and physical C
 // address width physAddrSize (4 or 8).
 //
-// Offset 0 (GCFrame) and Offset +goWordSize (SuspFrame) are fixed ABI contracts
-// emitted directly by Stage 5 internal/coro and Stage 6 internal/lower.
+// Canonical hot prefix shared across Stage 5 (internal/coro), Stage 6
+// (internal/lower/cabi.go), and runtime/overlay (files/runtime/sched.go):
+//
+//	GCFrame    @ 0
+//	SuspFrame  @ 1 * goWordSize
+//	CurM       @ 2 * goWordSize  (*mState, with atomic CState at offset 0)
+//	CurG       @ 3 * goWordSize
+//	ClosureCtx @ 4 * goWordSize
 type TLSLayout struct {
 	WordSize         int64
 	AddrSize         int64
 	GCFrameOffset    int64 // *gc.ShadowFrame (precise shadow stack top)
 	SuspFrameOffset  int64 // unsafe.Pointer (temporary 2-symbol coro suspend frame)
+	CurMOffset       int64 // *mState (current OS thread M; m.cState lives at offset 0)
 	CurGOffset       int64 // unsafe.Pointer (current *g)
-	CurMOffset       int64 // unsafe.Pointer (current *m)
-	CStateOffset     int64 // uint32 (atomic CState word)
 	ClosureCtxOffset int64 // unsafe.Pointer (fallback closure env slot)
+	MCStateOffset    int64 // uint32 offset of atomic CState word inside *mState (0)
 	Size             int64
 	Align            int64
 }
@@ -68,13 +74,19 @@ func TLSLayoutForTarget(goWordSize, physAddrSize int64) TLSLayout {
 		AddrSize:         physAddrSize,
 		GCFrameOffset:    0,
 		SuspFrameOffset:  goWordSize,
-		CurGOffset:       2 * goWordSize,
-		CurMOffset:       3 * goWordSize,
-		CStateOffset:     4 * goWordSize,
-		ClosureCtxOffset: 5 * goWordSize,
-		Size:             6 * goWordSize,
+		CurMOffset:       2 * goWordSize,
+		CurGOffset:       3 * goWordSize,
+		ClosureCtxOffset: 4 * goWordSize,
+		MCStateOffset:    0,
+		Size:             5 * goWordSize,
 		Align:            goWordSize,
 	}
+}
+
+// HostMState mirrors runtime.mState on the host architecture, placing the
+// atomic CState word at byte offset 0 matching internal/lower/cabi.go.
+type HostMState struct {
+	CState atomic.Uint32
 }
 
 // HostTLSState mirrors the exact memory layout of runtime.tlsState on the host
@@ -82,9 +94,8 @@ func TLSLayoutForTarget(goWordSize, physAddrSize int64) TLSLayout {
 type HostTLSState struct {
 	GCFrame    unsafe.Pointer
 	SuspFrame  unsafe.Pointer
+	CurM       *HostMState
 	CurG       unsafe.Pointer
-	CurM       unsafe.Pointer
-	CState     atomic.Uint32
 	ClosureCtx unsafe.Pointer
 }
 

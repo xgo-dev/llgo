@@ -45,6 +45,7 @@ func checkSliceBounds(low, high, capacity int) {
 	}
 }
 
+//go:nosplit
 func checkNil(p unsafe.Pointer) {
 	if p == nil {
 		rtFatalWrite("llgo runtime panic: invalid memory address or nil pointer dereference\n")
@@ -52,12 +53,18 @@ func checkNil(p unsafe.Pointer) {
 	}
 }
 
+//go:nosplit
+func panicdivide() {
+	rtFatalWrite("runtime error: integer divide by zero\n")
+	osExit(2)
+}
+
 func gopanic(e any) {
 	ef := *(*efaceWord)(unsafe.Pointer(&e))
 	rtFatalWrite("panic: ")
 	if ef.typ != nil {
 		rt := (*llgoRType)(ef.typ)
-		if rt.name != nil && cstrEqual(rt.name, unsafe.StringData("string\x00")) && ef.data != nil {
+		if ((rt.kind&abiKindMask) == abiKindString || (rt.name != nil && cstrEqual(rt.name, unsafe.StringData("string\x00")))) && ef.data != nil {
 			s := (*llgoString)(ef.data)
 			if s.ptr != nil && s.len > 0 {
 				osWriteFD(2, unsafe.Pointer(s.ptr), int32(s.len))
@@ -86,16 +93,29 @@ func makeslice(elemRTTI unsafe.Pointer, length, capacity int) unsafe.Pointer {
 		osExit(2)
 	}
 	elemSz := uintptr(1)
-	if elemRTTI != nil && (*llgoRType)(elemRTTI).size > 0 {
+	if elemRTTI != nil {
 		elemSz = (*llgoRType)(elemRTTI).size
 	}
-	if capacity == 0 {
-		return rtAllocZeroed(elemSz)
+	if elemSz == 0 || capacity == 0 {
+		return rtAllocZeroed(1)
+	}
+	if uintptr(capacity) > (^uintptr(0))/elemSz {
+		rtFatalWrite("llgo runtime: makeslice cap out of range\n")
+		osExit(2)
 	}
 	return rtAllocZeroed(elemSz * uintptr(capacity))
 }
 
 func growslice(oldPtr unsafe.Pointer, oldLen, oldCap, addLen int, elemSize uintptr, outCap *int) unsafe.Pointer {
+	if oldLen < 0 || oldCap < 0 || addLen < 0 {
+		rtFatalWrite("llgo runtime: growslice len or cap out of range\n")
+		osExit(2)
+	}
+	const maxInt = int(^uint(0) >> 1)
+	if addLen > maxInt-oldLen {
+		rtFatalWrite("llgo runtime: growslice len out of range\n")
+		osExit(2)
+	}
 	need := oldLen + addLen
 	if need <= oldCap && oldPtr != nil {
 		if outCap != nil {
@@ -103,19 +123,32 @@ func growslice(oldPtr unsafe.Pointer, oldLen, oldCap, addLen int, elemSize uintp
 		}
 		return oldPtr
 	}
-	newCap := oldCap * 2
+	newCap := oldCap
 	if newCap < 4 {
 		newCap = 4
 	}
 	for newCap < need {
+		if newCap > maxInt/2 {
+			newCap = need
+			break
+		}
 		newCap *= 2
 	}
-	esz := elemSize
-	if esz == 0 {
-		esz = 1
+	if elemSize == 0 {
+		if outCap != nil {
+			*outCap = newCap
+		}
+		if oldPtr != nil {
+			return oldPtr
+		}
+		return rtAllocZeroed(1)
 	}
-	newPtr := rtAllocZeroed(esz * uintptr(newCap))
-	if oldPtr != nil && oldLen > 0 && elemSize > 0 {
+	if uintptr(newCap) > (^uintptr(0))/elemSize {
+		rtFatalWrite("llgo runtime: growslice cap out of range\n")
+		osExit(2)
+	}
+	newPtr := rtAllocZeroed(elemSize * uintptr(newCap))
+	if oldPtr != nil && oldLen > 0 {
 		memmove(newPtr, oldPtr, elemSize*uintptr(oldLen))
 	}
 	if outCap != nil {
@@ -143,6 +176,10 @@ func concatstrings(aPtr unsafe.Pointer, aLen int, bPtr unsafe.Pointer, bLen int)
 	nb := uintptr(0)
 	if bLen > 0 {
 		nb = uintptr(bLen)
+	}
+	if na > (^uintptr(0))-nb-1 {
+		rtFatalWrite("llgo runtime: concatstrings length overflow\n")
+		osExit(2)
 	}
 	dst := rtAllocZeroed(na + nb + 1)
 	if na > 0 && aPtr != nil {
@@ -175,6 +212,131 @@ func slicebytetostring(bPtr unsafe.Pointer, bLen int) unsafe.Pointer {
 	if n > 0 && bPtr != nil {
 		memmove(dst, bPtr, n)
 	}
+	return dst
+}
+
+func cmpstring(xPtr unsafe.Pointer, xLen int, yPtr unsafe.Pointer, yLen int) int {
+	n := xLen
+	if yLen < n {
+		n = yLen
+	}
+	if n > 0 && xPtr != yPtr && xPtr != nil && yPtr != nil {
+		for i := 0; i < n; i++ {
+			bx := *(*byte)(unsafe.Add(xPtr, i))
+			by := *(*byte)(unsafe.Add(yPtr, i))
+			if bx != by {
+				if bx < by {
+					return -1
+				}
+				return 1
+			}
+		}
+	}
+	if xLen < yLen {
+		return -1
+	}
+	if xLen > yLen {
+		return 1
+	}
+	return 0
+}
+
+func stringtoslicerune(sPtr unsafe.Pointer, sLen int, outLen *int) unsafe.Pointer {
+	if sLen <= 0 || sPtr == nil {
+		if outLen != nil {
+			*outLen = 0
+		}
+		return rtAllocZeroed(1)
+	}
+	n := 0
+	for pos := 0; pos < sLen; {
+		var next int
+		_ = decoderuneAt(sPtr, sLen, pos, &next)
+		pos = next
+		n++
+	}
+	if outLen != nil {
+		*outLen = n
+	}
+	if n == 0 {
+		return rtAllocZeroed(1)
+	}
+	if uintptr(n) > (^uintptr(0))/4 {
+		rtFatalWrite("llgo runtime: stringtoslicerune length overflow\n")
+		osExit(2)
+	}
+	dst := gcAllocNoScan(uintptr(n) * 4)
+	idx := 0
+	for pos := 0; pos < sLen; {
+		var next int
+		r := decoderuneAt(sPtr, sLen, pos, &next)
+		*(*rune)(unsafe.Add(dst, uintptr(idx)*4)) = r
+		pos = next
+		idx++
+	}
+	return dst
+}
+
+func slicerunetostring(rPtr unsafe.Pointer, rLen int, outLen *int) unsafe.Pointer {
+	if rLen <= 0 || rPtr == nil {
+		if outLen != nil {
+			*outLen = 0
+		}
+		return rtAllocZeroed(1)
+	}
+	if uintptr(rLen) > ((^uintptr(0))-1)/4 {
+		rtFatalWrite("llgo runtime: slicerunetostring length overflow\n")
+		osExit(2)
+	}
+	total := uintptr(0)
+	for i := 0; i < rLen; i++ {
+		r := *(*rune)(unsafe.Add(rPtr, uintptr(i)*4))
+		if r < 0 || r > 0x10FFFF || (r >= 0xD800 && r <= 0xDFFF) {
+			r = 0xFFFD
+		}
+		switch {
+		case r < 0x80:
+			total += 1
+		case r < 0x800:
+			total += 2
+		case r < 0x10000:
+			total += 3
+		default:
+			total += 4
+		}
+	}
+	if outLen != nil {
+		*outLen = int(total)
+	}
+	dst := gcAllocNoScan(total + 1)
+	off := uintptr(0)
+	for i := 0; i < rLen; i++ {
+		r := *(*rune)(unsafe.Add(rPtr, uintptr(i)*4))
+		if r < 0 || r > 0x10FFFF || (r >= 0xD800 && r <= 0xDFFF) {
+			r = 0xFFFD
+		}
+		switch {
+		case r < 0x80:
+			*(*byte)(unsafe.Add(dst, off)) = byte(r)
+			off += 1
+		case r < 0x800:
+			*(*byte)(unsafe.Add(dst, off)) = byte(0xC0 | (r >> 6))
+			*(*byte)(unsafe.Add(dst, off+1)) = byte(0x80 | (r & 0x3F))
+			off += 2
+		case r < 0x10000:
+			*(*byte)(unsafe.Add(dst, off)) = byte(0xE0 | (r >> 12))
+			*(*byte)(unsafe.Add(dst, off+1)) = byte(0x80 | ((r >> 6) & 0x3F))
+			*(*byte)(unsafe.Add(dst, off+2)) = byte(0x80 | (r & 0x3F))
+			off += 3
+		default:
+			*(*byte)(unsafe.Add(dst, off)) = byte(0xF0 | (r >> 18))
+			*(*byte)(unsafe.Add(dst, off+1)) = byte(0x80 | ((r >> 12) & 0x3F))
+			*(*byte)(unsafe.Add(dst, off+2)) = byte(0x80 | ((r >> 6) & 0x3F))
+			*(*byte)(unsafe.Add(dst, off+3)) = byte(0x80 | (r & 0x3F))
+			off += 4
+		}
+	}
+	*(*byte)(unsafe.Add(dst, total)) = 0
 	return dst
 }
 

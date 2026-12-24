@@ -184,8 +184,8 @@ func (e *emitter) emitTypeDescriptor(t goir.Type) error {
 
 	var eqSym, hashSym string
 	if isComparable(t) && (t.Kind() == goir.TypeStruct || t.Kind() == goir.TypeArray || t.Kind() == goir.TypeVector || t.Name() != "") {
-		eqSym = e.synthesizeEq(t)
-		hashSym = e.synthesizeHash(t)
+		eqSym = e.emitFuncVal(e.synthesizeEq(t))
+		hashSym = e.emitFuncVal(e.synthesizeHash(t))
 	}
 
 	tflag := tflagExtraStar
@@ -215,7 +215,13 @@ func (e *emitter) emitTypeDescriptor(t goir.Type) error {
 		}
 	}
 
-	data := make([]byte, e.rttiHdrSize)
+	hdrType := e.rttiHdrT
+	dataSize := e.rttiHdrSize
+	if t.Kind() == goir.TypeMap {
+		hdrType = e.mapRttiT
+		dataSize = e.mapRttiSize
+	}
+	data := make([]byte, dataSize)
 	e.putWord(data[0:ws], uint64(t.Size()))
 	e.putWord(data[ws:2*ws], uint64(ptrData))
 	binary.LittleEndian.PutUint32(data[2*ws:2*ws+4], typeHash32(desc))
@@ -232,8 +238,16 @@ func (e *emitter) emitTypeDescriptor(t goir.Type) error {
 			relocs = append(relocs, lir.Reloc{Offset: int64(2+i)*ws + 8, Sym: targetSym, Kind: lir.RelocAbsPtr})
 		}
 	}
+	if t.Kind() == goir.TypeMap {
+		if kt := t.Key(); kt.Valid() && isDataType(kt) {
+			relocs = append(relocs, lir.Reloc{Offset: e.rttiHdrSize, Sym: e.typeSym(kt), Kind: lir.RelocAbsPtr})
+		}
+		if et := t.Elem(); et.Valid() && isDataType(et) {
+			relocs = append(relocs, lir.Reloc{Offset: e.rttiHdrSize + ws, Sym: e.typeSym(et), Kind: lir.RelocAbsPtr})
+		}
+	}
 	e.addGlobalIfNew(lir.Global{
-		Sym: sym, TypeID: e.rttiHdrT, Linkage: lir.LinkOnceODR,
+		Sym: sym, TypeID: hdrType, Linkage: lir.LinkOnceODR,
 		Const: true, Align: int32(ws), Data: data, Relocs: relocs,
 	})
 	return nil

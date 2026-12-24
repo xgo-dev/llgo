@@ -104,31 +104,31 @@ func TestVersionTagSelectionMatrixAndSyntax(t *testing.T) {
 			goos: "darwin", goarch: "arm64", minor: 24,
 			wantFiles:   []string{"target_consts.go", "os_darwin.go", "alloc.go", "sched.go", "iface.go", "slice_str_print.go", "chan_sync_time.go", "core.go", "map_swiss.go", "stdlib_hooks.go", "compat_map_go124.go", "compat_map_keyerr_go124.go", "compat_sync_go124.go", "compat_utf8_pre127.go", "compat_syscall_pre126.go"},
 			forbidFiles: []string{"freestanding.go", "os_linux.go", "os_windows.go", "compat_map_go126.go", "compat_map_go127.go", "compat_sync_go125.go", "compat_utf8_go127.go"},
-			wantReused:  []string{"complex.go", "float.go", "utf8.go", "alg.go", "hash64.go"},
+			wantReused:  []string{"complex.go", "float.go", "utf8.go"},
 		},
 		{
 			goos: "linux", goarch: "386", minor: 25,
 			wantFiles:   []string{"os_linux.go", "os_linux_386.go", "alloc.go", "sched.go", "compat_map_go124.go", "compat_sync_go125.go", "compat_utf8_pre127.go"},
 			forbidFiles: []string{"os_darwin.go", "os_linux_amd64.go", "compat_map_keyerr_go124.go", "compat_sync_go124.go", "compat_syscall_pre126.go"},
-			wantReused:  []string{"complex.go", "float.go", "utf8.go", "alg.go", "hash32.go"},
+			wantReused:  []string{"complex.go", "float.go", "utf8.go"},
 		},
 		{
 			goos: "darwin", goarch: "arm64", minor: 26,
 			wantFiles:   []string{"os_darwin.go", "compat_map_go126.go", "compat_sync_go125.go", "compat_utf8_pre127.go"},
 			forbidFiles: []string{"compat_map_go124.go", "compat_map_go127.go", "compat_syscall_pre126.go"},
-			wantReused:  []string{"complex.go", "float.go", "utf8.go", "alg.go", "hash64.go"},
+			wantReused:  []string{"complex.go", "float.go", "utf8.go"},
 		},
 		{
 			goos: "linux", goarch: "amd64", minor: 27,
 			wantFiles:   []string{"os_linux.go", "os_linux_amd64.go", "compat_map_go127.go", "compat_sync_go125.go", "compat_utf8_go127.go"},
 			forbidFiles: []string{"os_darwin.go", "compat_map_go124.go", "compat_map_go126.go", "compat_utf8_pre127.go"},
-			wantReused:  []string{"complex.go", "float.go", "utf8.go", "alg.go"},
+			wantReused:  []string{"complex.go", "float.go", "utf8.go"},
 		},
 		{
 			goos: "windows", goarch: "amd64", minor: 27,
 			wantFiles:   []string{"os_windows.go", "alloc.go", "sched.go", "core.go", "compat_map_go127.go", "compat_sync_go125.go", "compat_utf8_go127.go"},
 			forbidFiles: []string{"freestanding.go", "os_darwin.go", "os_linux.go", "compat_syscall_pre126.go"},
-			wantReused:  []string{"complex.go", "float.go", "utf8.go", "alg.go"},
+			wantReused:  []string{"complex.go", "float.go", "utf8.go"},
 		},
 		{
 			goos: "wasip1", goarch: "wasm", minor: 27,
@@ -313,13 +313,13 @@ func TestCompilePureGoRuntimeThroughAll7Stages(t *testing.T) {
 	defer be.Close()
 
 	matrix := []struct {
-		goos, goarch string
-		wantIR       []string
-		forbidIR     []string
+		goos, goarch, board string
+		wantIR              []string
+		forbidIR            []string
 	}{
 		{
 			goos: "darwin", goarch: "arm64",
-			wantIR:   []string{`@"runtime.tlsPtr"`, `@"runtime.gcAlloc"`, `@"runtime.makeslice"`, `@"runtime.printfloat"`, `@__llgo_cfence_safe_token`, `@mmap(`, `@write(`, `thread_local`},
+			wantIR:   []string{`@"runtime.tlsPtr"`, `@"runtime.gcAlloc"`, `@"runtime.makeslice"`, `@"runtime.printfloat"`, `@__llgo_cfence_safe_token`, `@mmap(`, `@write(`, `@fcntl(i32, i32, ...)`, `thread_local`},
 			forbidIR: []string{`llgo.rt.`, `@calloc(`, `@fprintf(`},
 		},
 		{
@@ -344,14 +344,37 @@ func TestCompilePureGoRuntimeThroughAll7Stages(t *testing.T) {
 		},
 		{
 			goos: "wasip1", goarch: "wasm",
-			wantIR:   []string{`@"runtime.tlsPtr"`, `@"runtime.gcAlloc"`, `@"wasi_snapshot_preview1.fd_write"`, `@"wasi_snapshot_preview1.proc_exit"`},
+			wantIR:   []string{`@"runtime.tlsPtr"`, `@"runtime.gcAlloc"`, `@"runtime.osAllocChunkSize"`, `@"wasi_snapshot_preview1.fd_write"`, `@"wasi_snapshot_preview1.proc_exit"`},
+			forbidIR: []string{`llgo.rt.`, `@mmap(`, `@calloc(`},
+		},
+		{
+			goos: "js", goarch: "wasm",
+			wantIR:   []string{`@"runtime.tlsPtr"`, `@"runtime.gcAlloc"`, `@"runtime.osAllocChunkSize"`},
+			forbidIR: []string{`llgo.rt.`, `@mmap(`, `@calloc(`},
+		},
+		{
+			goos: "js", goarch: "wasm", board: "emscripten-memory64",
+			wantIR:   []string{`@"runtime.tlsPtr"`, `@"runtime.gcAlloc"`, `@"runtime.osAllocChunkSize"`},
 			forbidIR: []string{`llgo.rt.`, `@mmap(`, `@calloc(`},
 		},
 	}
 
 	for _, tc := range matrix {
-		t.Run(tc.goos+"_"+tc.goarch, func(t *testing.T) {
-			spec := resolveSpec(t, tc.goos, tc.goarch)
+		name := tc.goos + "_" + tc.goarch
+		if tc.board != "" {
+			name += "_" + tc.board
+		}
+		t.Run(name, func(t *testing.T) {
+			var spec *target.Spec
+			if tc.board != "" {
+				var rerr error
+				spec, rerr = target.ResolveWithTargetsDir("", "", tc.board, filepath.Join("..", "..", "..", "targets"))
+				if rerr != nil {
+					t.Fatalf("ResolveWithTargetsDir(%s): %v", tc.board, rerr)
+				}
+			} else {
+				spec = resolveSpec(t, tc.goos, tc.goarch)
+			}
 			ps, err := overlay.Resolve("runtime", overlay.Config{
 				Target:       spec,
 				GoMinor:      27,
@@ -397,10 +420,12 @@ func TestCompilePureGoRuntimeThroughAll7Stages(t *testing.T) {
 			}
 
 			goPkg, err := goir.BuildPackage(goir.BuildConfig{
-				Dirs:   fileDirs,
-				GOOS:   tc.goos,
-				GOARCH: tc.goarch,
-				Scope:  directive.ScopeRuntime,
+				Dirs:         fileDirs,
+				GOOS:         tc.goos,
+				GOARCH:       tc.goarch,
+				Scope:        directive.ScopeRuntime,
+				GoWordSize:   spec.WordSize(),
+				PhysAddrSize: spec.PtrSize(),
 			}, tpkg, fset, astFiles, info)
 			if err != nil {
 				t.Fatalf("goir.BuildPackage(runtime): %v", err)
@@ -512,7 +537,7 @@ func TestAuditLinknamesDetectsMissingPullInSyntheticGOROOT(t *testing.T) {
 	if err := os.MkdirAll(rtDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	for _, f := range []string{"complex.go", "float.go", "alg.go"} {
+	for _, f := range []string{"complex.go", "float.go"} {
 		if err := os.WriteFile(filepath.Join(rtDir, f), []byte("package runtime\n"), 0o644); err != nil {
 			t.Fatal(err)
 		}
@@ -571,11 +596,15 @@ func TestBuildOverlayMap(t *testing.T) {
 		t.Fatalf("expected %s to be marked deleted (nil) in overlay map, exists=%v", cgoPath, exists)
 	}
 
-	for _, keep := range []string{"complex.go", "float.go", "utf8.go", "alg.go"} {
+	for _, keep := range []string{"complex.go", "float.go", "utf8.go"} {
 		keepPath := filepath.Join(goroot, "src", "runtime", keep)
 		if _, exists := ov[keepPath]; exists {
 			t.Fatalf("reused pure-Go GOROOT file %s must not be overwritten or deleted", keepPath)
 		}
+	}
+	algPath := filepath.Join(goroot, "src", "runtime", "alg.go")
+	if body, exists := ov[algPath]; !exists || body != nil {
+		t.Fatalf("expected GOROOT %s to be replaced (nil) in overlay map, exists=%v len=%d", algPath, exists, len(body))
 	}
 
 	fset := token.NewFileSet()

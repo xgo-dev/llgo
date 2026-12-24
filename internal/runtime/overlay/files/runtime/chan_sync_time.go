@@ -30,6 +30,10 @@ func makechan(elemRTTI unsafe.Pointer, size int) unsafe.Pointer {
 	ch.elemSize = esz
 	ch.cap = size
 	if size > 0 {
+		if esz > 0 && uintptr(size) > (^uintptr(0))/esz {
+			rtFatalWrite("llgo runtime: makechan size out of range\n")
+			osExit(2)
+		}
 		ch.buf = rtAllocZeroed(esz * uintptr(size))
 	}
 	return unsafe.Pointer(ch)

@@ -110,6 +110,9 @@ func osAllocPages(size uintptr) unsafe.Pointer {
 }
 
 //go:nosplit
+func osAllocChunkSize() uintptr { return 1 << 20 }
+
+//go:nosplit
 func osFreePages(p unsafe.Pointer, size uintptr) {
 	_ = size
 	if p != nil {

@@ -216,7 +216,7 @@ func AsmStubs(spec *target.Spec) (string, error) {
 	}
 }
 
-// Minimal callee-saved register save/restore (x19..x30, sp, d8..d15 = 176 bytes).
+// Minimal callee-saved register save/restore (x19..x30, sp, d8..d15 = 168 bytes).
 const darwinARM64Stubs = `.text
 .p2align 2
 .globl _llgo_setjmp

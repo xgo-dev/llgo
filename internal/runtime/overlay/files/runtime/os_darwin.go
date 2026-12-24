@@ -59,7 +59,7 @@ func darwinSchedYield() int32
 
 //llgo:nonblocking
 //go:linkname darwinFcntl C.fcntl
-func darwinFcntl(fd, cmd, arg int32) int32
+func darwinFcntl(fd, cmd int32, __llgo_va_list ...any) int32
 
 //llgo:nonblocking
 //go:linkname darwinSysconf C.sysconf
@@ -84,6 +84,9 @@ func osAllocPages(size uintptr) unsafe.Pointer {
 	}
 	return p
 }
+
+//go:nosplit
+func osAllocChunkSize() uintptr { return 1 << 20 }
 
 //go:nosplit
 func osFreePages(p unsafe.Pointer, size uintptr) {

@@ -9,8 +9,8 @@
 //     TypeOff/TextOff offsets.
 //   - abi.Kind, TFlag, and abi.ITab ({Inter, Type, Hash uint32, Fun [N]uintptr})
 //     follow Go 1.24+ layouts across LP64, Wasm32, and ILP32 targets.
-//   - Synthesized by-address Eq/Hash routines call GOROOT runtime/alg.go
-//     helpers (memequal, strequal, interequal, nilinterequal, memhash,
+//   - Synthesized by-address Eq/Hash routines resolve to runtime overlay
+//     implementations (memequal, strequal, interequal, nilinterequal, memhash,
 //     strhash, f32hash, f64hash, c64hash, c128hash, interhash, nilinterhash).
 package reflectdata
 
@@ -386,10 +386,10 @@ type emitter struct {
 	methodsByTy  map[string][]concreteMethod
 	emittedTypes []goir.Type
 
-	hasTypes                                                   bool
-	voidT, i1T, i8T, i16T, i32T, i64T, f32T, f64T, ptrT, wordT lir.TypeID
-	goPtrMemT, rttiHdrT, fieldEntryT, methodEntryT, imethodT   lir.TypeID
-	rttiHdrSize, fieldEntrySz, methodEntrySz, imethodSz        int64
+	hasTypes                                                           bool
+	voidT, i1T, i8T, i16T, i32T, i64T, f32T, f64T, ptrT, wordT         lir.TypeID
+	goPtrMemT, rttiHdrT, mapRttiT, fieldEntryT, methodEntryT, imethodT lir.TypeID
+	rttiHdrSize, mapRttiSize, fieldEntrySz, methodEntrySz, imethodSz   int64
 }
 
 func newEmitter(pkg *goir.Package, cgu *lir.CGU, opts Options) *emitter {
@@ -483,6 +483,16 @@ func (e *emitter) ensureTypes() {
 		e.goPtrMemT, e.goPtrMemT, e.goPtrMemT, e.goPtrMemT, e.goPtrMemT, e.goPtrMemT,
 		e.i32T, e.i32T,
 	)
+	// Map RTTI descriptor extends rttiHdrT with direct Key and Elem RTTI pointers
+	// (96 B on ws=8, 56 B on ws=4):
+	//   [0..rttiHdrSize)                  rttiHdrT
+	//   [rttiHdrSize..rttiHdrSize+ws)     Key  (*llgoRType)
+	//   [rttiHdrSize+ws..rttiHdrSize+2*ws) Elem (*llgoRType)
+	e.mapRttiSize = e.rttiHdrSize + 2*ws
+	e.mapRttiT = e.cgu.AddStructType(
+		e.mapRttiSize, ws, false,
+		e.rttiHdrT, e.goPtrMemT, e.goPtrMemT,
+	)
 	e.fieldEntrySz = 3 * ws
 	e.fieldEntryT = e.cgu.AddStructType(e.fieldEntrySz, ws, false, e.goPtrMemT, e.goPtrMemT, e.wordT)
 	e.methodEntrySz = 3 * ws
@@ -514,6 +524,24 @@ func (e *emitter) emitCString(sym, text string) string {
 		e.addGlobalIfNew(lir.Global{
 			Sym: sym, TypeID: e.cgu.AddArrayType(e.i8T, int64(len(raw))),
 			Linkage: lir.LinkOnceODR, Vis: lir.VisHidden, Const: true, Align: 1, Data: raw,
+		})
+	}
+	return sym
+}
+
+func (e *emitter) emitFuncVal(fnSym string) string {
+	e.ensureTypes()
+	sym := fnSym + "$fval"
+	if !e.seenGlobals[sym] {
+		e.addGlobalIfNew(lir.Global{
+			Sym:     sym,
+			TypeID:  e.goPtrMemT,
+			Linkage: lir.LinkOnceODR,
+			Vis:     lir.VisHidden,
+			Const:   true,
+			Align:   int32(e.wordSize),
+			Data:    make([]byte, e.wordSize),
+			Relocs:  []lir.Reloc{{Offset: 0, Sym: fnSym, Kind: lir.RelocAbsPtr}},
 		})
 	}
 	return sym

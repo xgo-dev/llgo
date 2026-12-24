@@ -21,13 +21,16 @@ func osAllocPages(size uintptr) unsafe.Pointer {
 		return nil
 	}
 	aligned := (size + 15) &^ 15
-	if fsHeapOff+aligned > uintptr(len(fsLinearHeap)) {
+	if aligned < size || aligned > uintptr(len(fsLinearHeap))-fsHeapOff {
 		return nil
 	}
 	p := unsafe.Pointer(&fsLinearHeap[fsHeapOff])
 	fsHeapOff += aligned
 	return p
 }
+
+//go:nosplit
+func osAllocChunkSize() uintptr { return 1 << 16 }
 
 //go:nosplit
 func osFreePages(p unsafe.Pointer, size uintptr) { _, _ = p, size }

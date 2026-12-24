@@ -18,8 +18,6 @@ type Plugin struct {
 // A Symbol is a pointer to a variable or function.
 type Symbol any
 
-const rtldNowGlobal = 0x2 | 0x8
-
 //go:linkname posixDlopen C.dlopen
 func posixDlopen(path *byte, mode int32) unsafe.Pointer
 

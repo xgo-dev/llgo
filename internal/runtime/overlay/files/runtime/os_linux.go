@@ -43,6 +43,9 @@ func osWriteFD(fd uintptr, p unsafe.Pointer, n int32) int32 {
 }
 
 //go:nosplit
+func osAllocChunkSize() uintptr { return 1 << 20 }
+
+//go:nosplit
 func osFreePages(p unsafe.Pointer, size uintptr) {
 	if p != nil && size > 0 {
 		rawSyscall5(sysNrMunmap, uintptr(p), size, 0, 0, 0)
