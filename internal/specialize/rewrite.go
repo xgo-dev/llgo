@@ -144,6 +144,16 @@ func (c *pkgContext) rewriteGenDecl(gd *ast.GenDecl, sc *scope, topLevel bool) {
 						et.prim = et.prim.defaultTyped()
 						sc.defineVar(name.Name, et)
 					}
+				} else if len(vs.Values) == 1 {
+					rets := c.inferMultiReturnTypes(vs.Values[0], sc)
+					for i, name := range vs.Names {
+						et := unknownExprType()
+						if i < len(rets) {
+							et = rets[i]
+							et.prim = et.prim.defaultTyped()
+						}
+						sc.defineVar(name.Name, et)
+					}
 				} else {
 					for _, name := range vs.Names {
 						sc.defineVar(name.Name, unknownExprType())
@@ -242,7 +252,7 @@ func (c *pkgContext) rewriteStmt(stmt ast.Stmt, sc *scope) {
 					}
 				}
 			} else if len(s.Rhs) == 1 {
-				rets := c.inferMultiReturnTypes(s.Rhs[0])
+				rets := c.inferMultiReturnTypes(s.Rhs[0], sc)
 				for i, lhs := range s.Lhs {
 					if id, ok := lhs.(*ast.Ident); ok && id.Name != "_" {
 						if !sc.isDeclaredInCurrentBlock(id.Name) {
@@ -314,11 +324,17 @@ func (c *pkgContext) rewriteStmt(stmt ast.Stmt, sc *scope) {
 		rsc := sc.push()
 		s.X = c.rewriteExpr(s.X, rsc, callCtxExpr, false)
 		if s.Tok == token.DEFINE {
+			keyType := unknownExprType()
+			valType := unknownExprType()
+			if xt := c.inferExprType(s.X, rsc); xt.isSlice && xt.structName != "" {
+				keyType = primExprType(primInt)
+				valType = structExprType(xt.structName)
+			}
 			if id, ok := s.Key.(*ast.Ident); ok && id.Name != "_" {
-				rsc.defineVar(id.Name, unknownExprType())
+				rsc.defineVar(id.Name, keyType)
 			}
 			if id, ok := s.Value.(*ast.Ident); ok && id.Name != "_" {
-				rsc.defineVar(id.Name, unknownExprType())
+				rsc.defineVar(id.Name, valType)
 			}
 		} else {
 			s.Key = c.rewriteExpr(s.Key, rsc, callCtxExpr, false)
@@ -617,16 +633,30 @@ func (h *helperSet) returnTypes(name string) []exprType {
 	return e.retTypes
 }
 
-func (c *pkgContext) inferMultiReturnTypes(expr ast.Expr) []exprType {
+func (c *pkgContext) inferMultiReturnTypes(expr ast.Expr, sc *scope) []exprType {
 	call, ok := expr.(*ast.CallExpr)
 	if !ok || call.Ellipsis.IsValid() {
 		return nil
 	}
-	id, ok := call.Fun.(*ast.Ident)
-	if !ok {
+	if id, ok := call.Fun.(*ast.Ident); ok {
+		if rets := c.helpers.returnTypes(id.Name); len(rets) > 0 {
+			return rets
+		}
+		if sc != nil && !sc.isLocalShadowed(id.Name) && !c.pkgFuncDupes[id.Name] {
+			if rets := c.pkgFuncs[id.Name]; len(rets) > 0 {
+				return rets
+			}
+		}
 		return nil
 	}
-	return c.helpers.returnTypes(id.Name)
+	if sel, ok := call.Fun.(*ast.SelectorExpr); ok && sel.Sel != nil && sc != nil {
+		if pkgIdent, ok := sel.X.(*ast.Ident); ok {
+			if p, ok := sc.resolveImportPath(pkgIdent.Name); ok && p == pkgPathJSON && sel.Sel.Name == "Marshal" {
+				return []exprType{byteSliceExprType(), unknownExprType()}
+			}
+		}
+	}
+	return nil
 }
 
 func (h *helperSet) sortedEntries() []helperEntry {
