@@ -335,3 +335,86 @@ func TestEmitIRAllZeroLargeGlobalSkipsByteExpansion(t *testing.T) {
 		t.Fatalf("expected tiny IR for zeroinitializer global, got %d bytes", len(ir))
 	}
 }
+
+func TestEmitWeakODRLinkage(t *testing.T) {
+	cgu := lir.NewCGU("weakodr.cgu", 8)
+	i64 := cgu.AddType(lir.PhysI64, 8, 8)
+
+	cgu.Globals = append(cgu.Globals,
+		lir.Global{
+			Sym:     "rtti.type.default",
+			TypeID:  i64,
+			Linkage: lir.LinkWeakODR,
+			Vis:     lir.VisDefault,
+			Const:   true,
+			Align:   8,
+		},
+		lir.Global{
+			Sym:     "rtti.type.hidden",
+			TypeID:  i64,
+			Linkage: lir.LinkWeakODR,
+			Vis:     lir.VisHidden,
+			Const:   true,
+			Align:   8,
+		},
+	)
+
+	fnHidden := cgu.AddFunc(lir.FuncSpec{
+		Sym:     "rtti.eq.hidden",
+		Linkage: lir.LinkWeakODR,
+		Vis:     lir.VisHidden,
+		Sig:     lir.FuncSig{Results: []lir.TypeID{i64}},
+	})
+	bh := fnHidden.AddBlock()
+	ch := fnHidden.AddValue(bh, lir.OpConstInt, i64, 1, "")
+	fnHidden.SetBlock(bh, lir.BlockRet, []ssa.ValueID{ch}, nil)
+
+	fnDefault := cgu.AddFunc(lir.FuncSpec{
+		Sym:     "rtti.hash.default",
+		Linkage: lir.LinkWeakODR,
+		Vis:     lir.VisDefault,
+		Sig:     lir.FuncSig{Results: []lir.TypeID{i64}},
+	})
+	bd := fnDefault.AddBlock()
+	cd := fnDefault.AddValue(bd, lir.OpConstInt, i64, 2, "")
+	fnDefault.SetBlock(bd, lir.BlockRet, []ssa.ValueID{cd}, nil)
+
+	cgu.AddFunc(lir.FuncSpec{
+		Sym:     "rtti.eq.decl",
+		Linkage: lir.LinkExternal,
+		Vis:     lir.VisHidden,
+		Sig:     lir.FuncSig{Results: []lir.TypeID{i64}},
+	})
+
+	ir, err := llvm.EmitIR(cgu, backend.Options{
+		Target: hostTargetSpec(),
+	})
+	if err != nil {
+		t.Fatalf("EmitIR(weak_odr) failed: %v", err)
+	}
+	assertContainsAll(t, ir,
+		`@"rtti.type.default" = weak_odr constant i64 zeroinitializer, align 8`,
+		`@"rtti.type.hidden" = weak_odr hidden constant i64 zeroinitializer, align 8`,
+		`define weak_odr hidden i64 @"rtti.eq.hidden"()`,
+		`define weak_odr i64 @"rtti.hash.default"()`,
+		`declare hidden i64 @"rtti.eq.decl"()`,
+	)
+	if strings.Contains(ir, "extern_weak") {
+		t.Fatalf("unexpected extern_weak in weak_odr IR:\n%s", ir)
+	}
+
+	b, err := llvm.New(llvm.Config{})
+	if err != nil {
+		t.Fatalf("llvm.New: %v", err)
+	}
+	defer b.Close()
+	if b.ClangPath() != "" && (b.ClangMajorVersion() == 0 || b.ClangMajorVersion() >= 16) {
+		if _, err := b.CompileCGU(cgu, backend.Options{
+			Target:     hostTargetSpec(),
+			OptLevel:   backend.OptO2,
+			EmitObject: true,
+		}); err != nil {
+			t.Fatalf("clang rejected weak_odr IR: %v\n--- IR ---\n%s", err, ir)
+		}
+	}
+}

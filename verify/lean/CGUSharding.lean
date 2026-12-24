@@ -5,17 +5,24 @@ Target package/rule:
   internal/lir/shard.go & internal/lir/hash.go: Deterministic hybrid CGU sharding
   (`ShardCGU`), atomic `F` / `F$resume` coroutine pair co-location, cross-shard
   `LinkInternal`/`LinkPrivate` visibility promotion (`LinkExternal + VisHidden`),
+  cross-shard `LinkOnceODR` promotion (`LinkWeakODR`, preventing LLVM GlobalDCE
+  from discarding unreferenced-in-shard definitions while preserving ODR semantics),
   per-shard `DebugInfo` filtering/hashing, and per-shard warm-edit isolation.
 
 Model & assumptions:
   A verified package CGU defines a finite list of unique symbols `defs : List Sym`
-  (functions + globals), each with an initial `Linkage` (`internal`, `priv`, `external`,
-  `weak`, `onceODR`), assigned by a deterministic total shard map `owner : Sym → ShardId`.
-  Cross-shard symbol references are given by `refs : List (ShardId × Sym)` (from `OpCall`,
-  `OpSymAddr`, `OpLandingPad`, or `Global.Relocs`).
+  (functions + globals), each with an initial `Linkage` (`external`, `internal`,
+  `priv`, `onceODR`, `weak`, `weakODR`), assigned by a deterministic total shard
+  map `owner : Sym -> ShardId`.
+  Cross-shard symbol references are given by `refs : List (ShardId x Sym)` (from
+  `OpCall`, `OpSymAddr`, `OpLandingPad`, or `Global.Relocs`).
+  - `isExternallyLinkable` rejects `internal`, `priv`, and `onceODR` (since
+    `linkonce_odr` definitions are discardable by LLVM GlobalDCE when unreferenced
+    within their owning shard) and accepts `external`, `weak`, and `weakODR`.
   - `promoteLinkage` upgrades `internal`/`priv` symbols referenced from any shard
-    `s ≠ owner sym` to `external` (hidden visibility), leaving intra-shard-only and
-    already-external symbols untouched.
+    `s != owner sym` to `external` (hidden visibility) and `onceODR` symbols
+    referenced cross-shard to `weakODR` (preserving source visibility), leaving
+    intra-shard-only and already-linkable symbols untouched.
   - A coroutine pair `(f, fres)` is co-located when `owner f = owner fres` and `fres`
     is referenced only from `owner f` (never cross-shard).
   - A shard digest `shardHash` hashes only symbols and filtered `DebugInfo` belonging
@@ -26,8 +33,9 @@ Proved theorems:
      defined symbol appears in its unique owner shard `owner sym` and in NO other shard
      (zero dropped definitions, zero duplicate definitions).
   2. `cross_shard_ref_linkable`: After `promoteLinkage`, EVERY cross-shard reference
-     `(s, sym) ∈ refs` with `s ≠ owner sym` targets an externally linkable symbol
-     (`isExternallyLinkable = true`).
+     `(s, sym) in refs` with `s != owner sym` targets a non-discardable, externally
+     linkable symbol (`isExternallyLinkable = true`, never `internal`, `priv`, or
+     `onceODR`).
   3. `coro_pair_colocated_preserves_internal`: When `F$resume` is co-located with `F`
      (`owner fres = owner f`) and referenced only within `owner f`, `promoteLinkage`
      preserves `Linkage.internal` (zero visibility promotion).
@@ -58,12 +66,14 @@ inductive Linkage where
   | priv
   | onceODR
   | weak
+  | weakODR
   deriving Repr, DecidableEq
 
 def isExternallyLinkable : Linkage → Bool
   | .external => true
-  | .onceODR  => true
+  | .onceODR  => false
   | .weak     => true
+  | .weakODR  => true
   | .internal => false
   | .priv     => false
 
@@ -76,6 +86,7 @@ def promoteLinkage (owner : Sym → ShardId) (refs : List (ShardId × Sym))
     match initLink sym with
     | .internal => .external
     | .priv     => .external
+    | .onceODR  => .weakODR
     | other     => other
   else
     initLink sym
@@ -100,8 +111,9 @@ theorem shard_partition_exact (owner : Sym → ShardId) (defs : List Sym) (sym :
     have heq : owner sym = s := of_decide_eq_true hmem.2
     exact hne heq.symm
 
-/-- Theorem 2: Every cross-shard reference resolves to an externally linkable
-    symbol after `promoteLinkage`. -/
+/-- Theorem 2: Every cross-shard reference resolves to a non-discardable,
+    externally linkable symbol after `promoteLinkage` (internal/priv promote to
+    external and onceODR promotes to weakODR). -/
 theorem cross_shard_ref_linkable (owner : Sym → ShardId) (refs : List (ShardId × Sym))
     (initLink : Sym → Linkage) (s : ShardId) (sym : Sym)
     (href : (s, sym) ∈ refs) (hcross : s ≠ owner sym) :
@@ -177,11 +189,41 @@ theorem split_coro_pair_forces_promotion :
     promoteLinkage owner refs initLink 1 ≠ .internal := by
   decide
 
+/-- Mutant 3 (negative counterexample): Failing to promote `Linkage.onceODR`
+    leaves a cross-shard reference discardable by LLVM GlobalDCE
+    (`isExternallyLinkable = false`). -/
+theorem unpromoted_onceODR_cross_ref_invalid :
+    isExternallyLinkable Linkage.onceODR = false := by
+  decide
+
+/-- Intra-shard-only `Linkage.onceODR` symbols remain `Linkage.onceODR`
+    untouched under `promoteLinkage`. -/
+theorem intra_shard_onceODR_preserved (owner : Sym → ShardId)
+    (refs : List (ShardId × Sym)) (initLink : Sym → Linkage) (sym : Sym)
+    (hinit : initLink sym = .onceODR)
+    (hlocalOnly : ∀ r ∈ refs, r.2 = sym → r.1 = owner sym) :
+    promoteLinkage owner refs initLink sym = .onceODR := by
+  have hnoCross : isCrossShardRef owner refs sym = false := by
+    cases h : isCrossShardRef owner refs sym with
+    | false => rfl
+    | true =>
+        unfold isCrossShardRef at h
+        rw [List.any_eq_true] at h
+        rcases h with ⟨r, hrmem, hrdec⟩
+        have hpair : r.2 = sym ∧ r.1 ≠ owner sym := of_decide_eq_true hrdec
+        have hr1 := hlocalOnly r hrmem hpair.1
+        exact False.elim (hpair.2 hr1)
+  unfold promoteLinkage
+  rw [hnoCross]
+  exact hinit
+
 #print axioms shard_partition_exact
 #print axioms cross_shard_ref_linkable
 #print axioms coro_pair_colocated_preserves_internal
 #print axioms single_func_edit_isolated
 #print axioms unpromoted_internal_cross_ref_invalid
 #print axioms split_coro_pair_forces_promotion
+#print axioms unpromoted_onceODR_cross_ref_invalid
+#print axioms intra_shard_onceODR_preserved
 
 end LLGoNewGen.CGUSharding

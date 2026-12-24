@@ -103,8 +103,11 @@ type rawShard struct {
 //     single-owner TLS global) co-locate with their sole referencing code shard;
 //     shared/exported/reloc-referenced globals reside in <id>#data.
 //  5. Cross-shard references to LinkInternal/LinkPrivate definitions promote
-//     cleanly to LinkExternal + VisHidden, with matching Func declarations
-//     materialized in referencing shards.
+//     cleanly to LinkExternal + VisHidden, and cross-shard references to
+//     LinkOnceODR definitions promote to LinkWeakODR (preserving ODR
+//     deduplication and source visibility while preventing LLVM GlobalDCE
+//     from discarding unreferenced-in-shard definitions), with matching
+//     LinkExternal Func declarations materialized in referencing shards.
 //  6. Optional DWARF DebugInfo is filtered per shard: defined subprograms move
 //     exclusively to their owning shard, external declaration subprograms are
 //     retained in each referencing shard that declares them, DebugVar TypeIDs
@@ -320,7 +323,8 @@ func ShardCGU(cgu *CGU, opts ShardOptions) ([]*CGU, error) {
 	}
 
 	// 5. Discover cross-shard references to promote internal/private definitions
-	//    to LinkExternal + VisHidden and collect per-shard required Func decls.
+	//    to LinkExternal + VisHidden and LinkOnceODR definitions to LinkWeakODR,
+	//    and collect per-shard required Func decls.
 	promotedSym := make(map[string]bool)
 	shardNeedDecl := make([]map[string]bool, len(shards))
 	for sIdx := range shards {
@@ -376,7 +380,7 @@ func ShardCGU(cgu *CGU, opts ShardOptions) ([]*CGU, error) {
 					g.Linkage = LinkExternal
 					g.Vis = VisHidden
 				case LinkOnceODR:
-					g.Linkage = LinkWeak
+					g.Linkage = LinkWeakODR
 				}
 			}
 			sc.Globals = append(sc.Globals, g)
@@ -391,7 +395,7 @@ func ShardCGU(cgu *CGU, opts ShardOptions) ([]*CGU, error) {
 					spec.Linkage = LinkExternal
 					spec.Vis = VisHidden
 				case LinkOnceODR:
-					spec.Linkage = LinkWeak
+					spec.Linkage = LinkWeakODR
 				}
 			}
 			cloneFuncBody(sc, srcF, spec, tr)
@@ -419,7 +423,7 @@ func ShardCGU(cgu *CGU, opts ShardOptions) ([]*CGU, error) {
 				case LinkInternal, LinkPrivate:
 					spec.Linkage = LinkExternal
 					spec.Vis = VisHidden
-				case LinkOnceODR:
+				case LinkOnceODR, LinkWeakODR:
 					spec.Linkage = LinkExternal
 				}
 				sc.AddFunc(spec)
