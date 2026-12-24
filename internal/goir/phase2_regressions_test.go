@@ -230,3 +230,42 @@ func PassThrough(p Pair) Pair {
 		t.Fatalf("PassThrough should promote small whole-value struct slots via mem2reg, got %d OpAlloc:\n%s", got, fn.String())
 	}
 }
+
+// TestBoxedImplsRetainsFullMethodSetForI2ISoundness verifies that boxing a
+// concrete type into a non-empty interface records its full method set in
+// RawSummary.BoxedImpls (not only the initial interface's methods), keeping
+// closed-world devirtualization sound across downstream I2I assertions such as
+// `r.(flate.Reader)` on an `io.Reader` holding `*bytes.Reader`.
+func TestBoxedImplsRetainsFullMethodSetForI2ISoundness(t *testing.T) {
+	const src = `package i2isound
+
+type Reader interface {
+	Read([]byte) (int, error)
+}
+
+type Buf struct{}
+
+func (*Buf) Read(p []byte) (int, error) { return 0, nil }
+func (*Buf) ReadByte() (byte, error)    { return 0, nil }
+
+func BoxAsReader(b *Buf) Reader { return b }
+`
+	pkg := buildFromSource(t, "example.com/i2isound", src, nil, directive.ScopeUser, nil, nil)
+	sum := pkg.Summary()
+	if sum == nil {
+		t.Fatal("missing RawSummary")
+	}
+	var sawRead, sawReadByte bool
+	for _, bi := range sum.BoxedImpls {
+		if bi.ConcreteMethod == "(*example.com/i2isound.Buf).Read" {
+			sawRead = true
+		}
+		if bi.ConcreteMethod == "(*example.com/i2isound.Buf).ReadByte" {
+			sawReadByte = true
+		}
+	}
+	if !sawRead || !sawReadByte {
+		t.Fatalf("expected both Read and ReadByte in BoxedImpls (sawRead=%v, sawReadByte=%v): %+v",
+			sawRead, sawReadByte, sum.BoxedImpls)
+	}
+}

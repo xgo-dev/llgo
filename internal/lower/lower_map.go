@@ -62,9 +62,25 @@ func (k mapFastKeyKind) suffix() string {
 	}
 }
 
+// stackMapHdrSize returns the byte size of a stack-allocated Go 1.24+
+// internal/runtime/maps.Map header (48B on 64-bit padded to 64B, 32B on
+// 32-bit padded to 48B).
+func (fl *funcLowerer) stackMapHdrSize() int64 {
+	if fl.tl.wordSize == 8 {
+		return 64
+	}
+	return 48
+}
+
 func (fl *funcLowerer) allocMapEntrySlots(v goir.Value, allocSlot func(size int64, name string) ssa.ValueID) {
 	var slots mapOpSlots
 	switch v.Op() {
+	case goir.OpMapMake:
+		if v.HasFlag(goir.FlagStackMap) && !isFreestandingOrWasmTarget(fl.pl.opts.Target) {
+			slots.stackMap = allocSlot(fl.stackMapHdrSize(), fmt.Sprintf("stackmap_%d", v.ID()))
+			rttiSym := fl.pl.internStackMapHdrRTTI()
+			fl.registerRawStackRange(slots.stackMap, 0, rttiSym)
+		}
 	case goir.OpMapLookup:
 		if v.NumArgs() >= 2 {
 			kt := v.Arg(1).Type()
@@ -244,9 +260,24 @@ func (fl *funcLowerer) lowerMapMake(v goir.Value) error {
 	} else {
 		hintWord = fl.lirFn.AddValue(fl.curBlk, lir.OpConstInt, fl.tl.wordT, 0, "")
 	}
-	nilPtr := fl.lirFn.AddValue(fl.curBlk, lir.OpConstNull, fl.tl.ptrT, 0, "")
-	callID := fl.emitMapCall(v, "runtime.makemap", fl.tl.ptrT, true, false, nil, rttiPtr, hintWord, nilPtr)
-	if resTypes := fl.dataResultTypes(v); len(resTypes) > 0 {
+	stackSlot := fl.preMapSlots[v.ID()].stackMap
+	mapArg := stackSlot
+	if stackSlot != ssa.NoValue {
+		// Zero the stack maps.Map header on every dynamic execution (including
+		// loop iterations reusing the entry slot) before calling runtime.makemap.
+		zeroB := fl.lirFn.AddValue(fl.curBlk, lir.OpConstInt, fl.tl.i8T, 0, "")
+		sz := fl.lirFn.AddValue(fl.curBlk, lir.OpConstInt, fl.tl.wordT, fl.stackMapHdrSize(), "")
+		_ = fl.lirFn.AddValue(fl.curBlk, lir.OpMemset, fl.tl.voidT, fl.tl.wordSize, "", stackSlot, zeroB, sz)
+	} else {
+		mapArg = fl.lirFn.AddValue(fl.curBlk, lir.OpConstNull, fl.tl.ptrT, 0, "")
+	}
+	callID := fl.emitMapCall(v, "runtime.makemap", fl.tl.ptrT, true, false, nil, rttiPtr, hintWord, mapArg)
+	if stackSlot != ssa.NoValue {
+		// Link callID to stackSlot so filterActiveStackRanges tracks every
+		// subsequent map op on callID across blocks and loops while avoiding
+		// an unnecessary scalar shadow-stack slot for the stack address itself.
+		fl.registerBaseOf(callID, stackSlot)
+	} else if resTypes := fl.dataResultTypes(v); len(resTypes) > 0 {
 		fl.registerGCRoot(callID, resTypes[0].ID())
 	}
 	fl.bindSingleOrTuple(v, callID)

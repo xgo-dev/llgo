@@ -97,7 +97,7 @@ func (fl *funcLowerer) scanAndAllocEntrySlots(b0 ssa.BlockID, rpo []ssa.BlockID)
 						}
 					}
 				}
-			case goir.OpMapLookup, goir.OpMapAssign, goir.OpMapDelete, goir.OpMapIterInit, goir.OpMapIterNext:
+			case goir.OpMapMake, goir.OpMapLookup, goir.OpMapAssign, goir.OpMapDelete, goir.OpMapIterInit, goir.OpMapIterNext:
 				fl.allocMapEntrySlots(v, allocSlot)
 			case goir.OpMakeIface:
 				if v.NumArgs() >= 1 {

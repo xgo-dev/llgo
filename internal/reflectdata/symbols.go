@@ -357,9 +357,13 @@ func parseMethodSym(sym string) (recv, method string, ok bool) {
 	if !strings.HasPrefix(sym, "(") {
 		return "", "", false
 	}
-	closeIdx := strings.Index(sym, ").")
+	closeIdx := strings.LastIndex(sym, ").")
 	if closeIdx <= 1 || closeIdx+2 >= len(sym) {
 		return "", "", false
 	}
-	return sym[1:closeIdx], sym[closeIdx+2:], true
+	method = sym[closeIdx+2:]
+	if strings.ContainsAny(method, "$./()") {
+		return "", "", false
+	}
+	return sym[1:closeIdx], method, true
 }

@@ -76,6 +76,11 @@ func MaySuspendWithStaticParams(fn goir.Func, staticParams map[int]string, facts
 					}
 					continue
 				}
+				if !v.HasFlag(goir.FlagDirectCall) {
+					if sk := goir.CanonicalFuncSigKey(target.Type()); sk != "" && !facts.FuncSigMaySuspendForPkg(fnPkgPath, sk) {
+						continue
+					}
+				}
 				return true
 			}
 		}

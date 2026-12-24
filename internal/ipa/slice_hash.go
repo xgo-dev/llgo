@@ -82,6 +82,7 @@ func (p *ProgramFacts) ComputeSliceHash(pkg *goir.RawSummary, buildConfigSalt [3
 	ownSyms := make([]string, 0, len(pkg.Funcs))
 	calleeSet := make(map[string]struct{})
 	slotSet := make(map[string]struct{})
+	indirectSigSet := make(map[string]struct{})
 	expandedInline := make(map[string]bool)
 
 	var calleeQueue []string
@@ -107,6 +108,12 @@ func (p *ProgramFacts) ComputeSliceHash(pkg *goir.RawSummary, buildConfigSalt [3
 			slotQueue = append(slotQueue, sl)
 		}
 	}
+	addIndirectSig := func(sk string) {
+		if sk == "" || sharedStd {
+			return
+		}
+		indirectSigSet[sk] = struct{}{}
+	}
 
 	for i := range pkg.Funcs {
 		fs := &pkg.Funcs[i]
@@ -116,6 +123,9 @@ func (p *ProgramFacts) ComputeSliceHash(pkg *goir.RawSummary, buildConfigSalt [3
 		}
 		for _, sl := range fs.IfaceCallSlots {
 			addSlot(sl)
+		}
+		for _, sk := range fs.IndirectCallSigs {
+			addIndirectSig(sk)
 		}
 	}
 
@@ -145,6 +155,9 @@ func (p *ProgramFacts) ComputeSliceHash(pkg *goir.RawSummary, buildConfigSalt [3
 					}
 					for _, sl := range inl.IfaceCallSlots {
 						addSlot(sl)
+					}
+					for _, sk := range inl.IndirectCallSigs {
+						addIndirectSig(sk)
 					}
 				}
 			}
@@ -255,6 +268,18 @@ func (p *ProgramFacts) ComputeSliceHash(pkg *goir.RawSummary, buildConfigSalt [3
 					}
 				}
 			}
+		}
+	}
+
+	if len(indirectSigSet) > 0 {
+		sigs := make([]string, 0, len(indirectSigSet))
+		for sk := range indirectSigSet {
+			sigs = append(sigs, sk)
+		}
+		slices.Sort(sigs)
+		for _, sk := range sigs {
+			writeStr(sk)
+			writeBool(p.FuncSigMaySuspendForPkg(pkg.PkgPath, sk))
 		}
 	}
 
@@ -392,7 +417,9 @@ func seedFactsFromSummaries(summaries []*goir.RawSummary, opts PlanOptions, unre
 			pf.caps.include(fs.ReachUses)
 			unresolvedIface := len(fs.IfaceCallSlots) > 0 &&
 				(unresolvedIfaceConservative || opts.PluginHostOpenWorld || isShared)
-			maySusp := fs.LocalSuspend || fs.HasIndirectCall || unresolvedIface
+			unresolvedIndirect := len(fs.IndirectCallSigs) > 0 &&
+				(unresolvedIfaceConservative || opts.PluginHostOpenWorld || isShared)
+			maySusp := fs.LocalSuspend || fs.HasIndirectCall || unresolvedIface || unresolvedIndirect
 			maySP := fs.LocalSafepoint || maySusp
 			pf.funcs[fs.Sym] = FuncFacts{
 				reachable:         true,
@@ -406,6 +433,8 @@ func seedFactsFromSummaries(summaries []*goir.RawSummary, opts PlanOptions, unre
 				cp.DataRefs = slices.Clone(fs.DataRefs)
 				cp.DirectCalls = slices.Clone(fs.DirectCalls)
 				cp.IfaceCallSlots = slices.Clone(fs.IfaceCallSlots)
+				cp.FuncValSigs = slices.Clone(fs.FuncValSigs)
+				cp.IndirectCallSigs = slices.Clone(fs.IndirectCallSigs)
 				cp.Escape.RetSlotParamMasks = slices.Clone(fs.Escape.RetSlotParamMasks)
 				pf.inlineSummaries[fs.Sym] = cp
 			}

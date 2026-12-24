@@ -24,10 +24,17 @@ func (fl *funcLowerer) registerStackRange(slot ssa.ValueID, offset int64, goT go
 	if sym == "" || !fl.pl.seenGlobals[sym] {
 		return
 	}
+	fl.registerRawStackRange(slot, offset, sym)
+}
+
+func (fl *funcLowerer) registerRawStackRange(slot ssa.ValueID, offset int64, rttiSym string) {
+	if slot == ssa.NoValue || rttiSym == "" || !fl.pl.seenGlobals[rttiSym] {
+		return
+	}
 	fl.meta.stackRanges = append(fl.meta.stackRanges, stackRootRange{
 		slot:    slot,
 		offset:  offset,
-		rttiSym: sym,
+		rttiSym: rttiSym,
 	})
 }
 

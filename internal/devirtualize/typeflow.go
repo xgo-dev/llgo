@@ -160,8 +160,9 @@ func sigMatchesDirectCall(callee goir.Func, call goir.Value) bool {
 
 // resolveMethodTarget resolves targetSym's concrete function signature (from
 // pkg or readBody), verifies exact parameter/result compatibility with call,
-// and ensures the receiver type can be mapped into pkg without fabricating
-// unsafe.Pointer. Returns (recvType, crossPkg, true) on success.
+// and ensures the receiver type can be mapped into pkg (either structurally or
+// via unsafe.Pointer for cross-package pointer receivers, which share identical
+// single-pointer PhysPtr ABI). Returns (recvType, crossPkg, true) on success.
 func resolveMethodTarget(
 	pkg *goir.Package,
 	call goir.Value,
@@ -207,7 +208,7 @@ func resolveMethodTarget(
 		}
 	}
 	recvT := sig.Param(0)
-	if crossPkg && !tIdx.canMapType(recvT) {
+	if crossPkg && !tIdx.canMapType(recvT) && recvT.Kind() != goir.TypePointer {
 		return goir.Type{}, false, false
 	}
 	return recvT, crossPkg, true
@@ -344,11 +345,13 @@ func (idx *pkgTypeIndex) findOrAddPointerType(elemTID goir.TypeID) goir.TypeID {
 }
 
 func (idx *pkgTypeIndex) mapReceiverTypeID(recvType goir.Type, crossPkg bool) goir.TypeID {
-	tid, ok := idx.mapTypeForSpec(recvType, crossPkg)
-	if !ok {
-		panic("devirtualize: pre-verified receiver type failed to map into package")
+	if tid, ok := idx.mapTypeForSpec(recvType, crossPkg); ok {
+		return tid
 	}
-	return tid
+	if crossPkg && recvType.Kind() == goir.TypePointer {
+		return idx.findOrAddBasicType(goir.TypeUnsafePtr)
+	}
+	panic("devirtualize: pre-verified receiver type failed to map into package")
 }
 
 func typeDescSym(methodSym string) string {
@@ -376,7 +379,7 @@ func hasNamedTypeDesc(recvType goir.Type, methodSym string) bool {
 	}
 	if base.Name() == "" {
 		switch base.Kind() {
-		case goir.TypeStruct, goir.TypeArray, goir.TypeSlice,
+		case goir.TypePointer, goir.TypeStruct, goir.TypeArray, goir.TypeSlice,
 			goir.TypeMap, goir.TypeChan, goir.TypeFunc, goir.TypeInterface:
 			return false
 		}

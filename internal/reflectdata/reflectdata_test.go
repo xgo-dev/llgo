@@ -684,3 +684,48 @@ func TestReflectdataMapDescriptorsAndFuncVals(t *testing.T) {
 		})
 	}
 }
+
+func TestSyntheticMethodHelpersExcludedFromMethodTables(t *testing.T) {
+	p := goir.NewPackage("example.com/synth", 8, 8)
+	i64 := p.AddBasicType(goir.TypeInt64)
+	uptr := p.AddBasicType(goir.TypeUnsafePtr)
+	st := p.AddStructType("example.com/synth.Box", []goir.FieldDesc{{Name: "V", TypeID: i64}})
+	_ = p.AddPointerType(st)
+
+	realSig := p.AddFuncType([]goir.TypeID{st}, []goir.TypeID{i64}, directive.CallConvGo, false)
+	realFB := p.NewFuncBuilder("(example.com/synth.Box).Get", realSig)
+	realB0 := realFB.NewBlock()
+	realB0.Set(goir.Ret(realB0.AddConstInt(i64, 1).ID()))
+	_ = p.AddFunc(realFB)
+
+	// Synthetic compiler helpers ($resume, $func1, $mval) MUST NOT enter abi.Method
+	// tables or synthesize rtti.thunk.* entries.
+	resSig := p.AddFuncType([]goir.TypeID{uptr, uptr, uptr}, []goir.TypeID{i64}, directive.CallConvGo, false)
+	for _, synthSym := range []string{
+		"(example.com/synth.Box).Get$resume",
+		"(example.com/synth.Box).Get$func1",
+		"(example.com/synth.Box).Get$func1$resume",
+		"(*example.com/synth.Box).Get$mval",
+	} {
+		sfb := p.NewFuncBuilder(synthSym, resSig)
+		sb0 := sfb.NewBlock()
+		sb0.Set(goir.Ret(sb0.AddConstInt(i64, 0).ID()))
+		_ = p.AddFunc(sfb)
+	}
+	p.Freeze()
+
+	cgu := lir.NewCGU("example.com/synth", 8)
+	if err := reflectdata.Lower(p, cgu, reflectdata.Options{}); err != nil {
+		t.Fatalf("reflectdata.Lower: %v", err)
+	}
+	for _, fn := range cgu.Funcs {
+		if strings.Contains(fn.Spec.Sym, "$resume") || strings.Contains(fn.Spec.Sym, "$func1") || strings.Contains(fn.Spec.Sym, "$mval") {
+			t.Fatalf("unexpected synthetic method thunk emitted: %s", fn.Spec.Sym)
+		}
+	}
+	for _, g := range cgu.Globals {
+		if strings.Contains(string(g.Data), "$resume") || strings.Contains(string(g.Data), "$func1") || strings.Contains(string(g.Data), "$mval") {
+			t.Fatalf("unexpected synthetic method name in RTTI global %s", g.Sym)
+		}
+	}
+}

@@ -109,29 +109,41 @@ func cloneLocalEscape(le LocalEscape) LocalEscape {
 	return le
 }
 
+// FuncSigTarget records one reachable function-value or closure target keyed
+// by its canonical Go function signature so Stage 3 IPA can partition
+// OpCallIndirect MaySuspend propagation by signature instead of tainting all
+// indirect callers globally.
+type FuncSigTarget struct {
+	SigKey    string // Canonical Go function signature key (CanonicalFuncSigKey)
+	TargetSym string // Concrete function or closure body symbol
+}
+
 // FuncSummary captures local per-function facts needed by Stage 3 pure-metadata IPA.
 type FuncSummary struct {
 	ReachUses
 	Sym               string
-	DataRefs          []string    // Referenced global, method-table and address-taken symbols
-	DirectCalls       []string    // Direct static call targets
-	IfaceCallSlots    []string    // Canonical interface slot keys invoked dynamically
-	HasIndirectCall   bool        // Invokes an unknown function value/ptr; conservatively forces MaySafepoint & MaySuspend
-	LocalSuspend      bool        // Contains direct suspend site (chan/select/park/yield)
-	LocalSafepoint    bool        // Contains direct GC safepoint (heap alloc, blocking C call, safepoint poll)
-	HasLoop           bool        // Contains a CFG cycle
-	IsRoot            bool        // Entrypoint / init / exported symbol / runtime bridge
-	IsDecl            bool        // Bodyless external/linkname declaration (overridden by cross-package def in IPA)
-	Escape            LocalEscape // Local parameter & closure-env escape masks
-	FactoryReturnType string      // Concrete type returned via interface (e.g. "*sha256.digest")
-	InlineCost        int32       // Estimated instruction cost for Stage 4 inlining
-	InlineCandidate   bool        // Small body eligible for cross-package inlining
-	InlineBodyHash    [32]byte    // Canonical digest of inline candidate body
+	DataRefs          []string        // Referenced global, method-table and address-taken symbols
+	DirectCalls       []string        // Direct static call targets
+	IfaceCallSlots    []string        // Canonical interface slot keys invoked dynamically
+	FuncValSigs       []FuncSigTarget // Address-taken functions and closures keyed by canonical signature
+	IndirectCallSigs  []string        // Canonical Go function signatures invoked via typed OpCallIndirect
+	HasIndirectCall   bool            // Invokes an unknown/untyped function value or raw code ptr; conservatively forces MaySafepoint & MaySuspend
+	LocalSuspend      bool            // Contains direct suspend site (chan/select/park/yield)
+	LocalSafepoint    bool            // Contains direct GC safepoint (heap alloc, blocking C call, safepoint poll)
+	HasLoop           bool            // Contains a CFG cycle
+	IsRoot            bool            // Entrypoint / init / exported symbol / runtime bridge
+	IsDecl            bool            // Bodyless external/linkname declaration (overridden by cross-package def in IPA)
+	Escape            LocalEscape     // Local parameter & closure-env escape masks
+	FactoryReturnType string          // Concrete type returned via interface (e.g. "*sha256.digest")
+	InlineCost        int32           // Estimated instruction cost for Stage 4 inlining
+	InlineCandidate   bool            // Small body eligible for cross-package inlining
+	InlineBodyHash    [32]byte        // Canonical digest of inline candidate body
 }
 
 func (f FuncSummary) IsLocallyPureLeaf() bool {
 	return !f.LocalSuspend && !f.LocalSafepoint && !f.HasLoop &&
-		!f.HasIndirectCall && len(f.DirectCalls) == 0 && len(f.IfaceCallSlots) == 0
+		!f.HasIndirectCall && len(f.DirectCalls) == 0 && len(f.IfaceCallSlots) == 0 &&
+		len(f.IndirectCallSigs) == 0
 }
 
 // IfaceImpl records one concrete type boxed into an interface slot within the package.
@@ -154,6 +166,8 @@ func cloneFuncSummary(fs FuncSummary) FuncSummary {
 	fs.DataRefs = slices.Clone(fs.DataRefs)
 	fs.DirectCalls = slices.Clone(fs.DirectCalls)
 	fs.IfaceCallSlots = slices.Clone(fs.IfaceCallSlots)
+	fs.FuncValSigs = slices.Clone(fs.FuncValSigs)
+	fs.IndirectCallSigs = slices.Clone(fs.IndirectCallSigs)
 	fs.Escape = cloneLocalEscape(fs.Escape)
 	return fs
 }

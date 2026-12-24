@@ -443,7 +443,23 @@ func (d *Driver) BuildWithMetrics(
 				}
 			}
 		}
+		// Always run runtime.init before all other package initializers (matching
+		// Go startup ordering so runtime CPU feature detection, map algorithms,
+		// and static tables are initialized before crypto/bytealg/stdlib inits).
+		emittedRuntimeInit := synthRuntimeHasInit
+		if !emittedRuntimeInit {
+			if l2 := prepared.l2ByPkg["runtime"]; l2 != nil && l2.hasPkgInit {
+				pf, ok := prepared.facts.PkgFacts("runtime")
+				if !ok || pf.ReachableInit {
+					initSyms = append(initSyms, "runtime.init")
+					emittedRuntimeInit = true
+				}
+			}
+		}
 		for _, pkgPath := range prepared.reachableOrder {
+			if pkgPath == "runtime" && emittedRuntimeInit {
+				continue
+			}
 			l2 := prepared.l2ByPkg[pkgPath]
 			if !l2.hasPkgInit {
 				continue

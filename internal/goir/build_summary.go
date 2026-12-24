@@ -2,6 +2,7 @@ package goir
 
 import (
 	"cmp"
+	"fmt"
 	"go/ast"
 	"go/token"
 	gotypes "go/types"
@@ -181,46 +182,32 @@ func (b *pkgBuilder) collectBoxedImpls() []IfaceImpl {
 	if len(b.boxedTargets) == 0 {
 		return nil
 	}
+	seenConcrete := make(map[TypeID]bool, len(b.boxedTargets))
 	var out []IfaceImpl
 	for pair := range b.boxedTargets {
+		if seenConcrete[pair.concrete] {
+			continue
+		}
+		seenConcrete[pair.concrete] = true
 		concreteGoT, ok := b.boxedConcrete[pair.concrete]
 		if !ok || concreteGoT == nil {
 			continue
 		}
-		ifaceT := b.pkg.Type(pair.iface)
 		mset := gotypes.NewMethodSet(concreteGoT)
 		if mset == nil || mset.Len() == 0 {
 			continue
 		}
 
-		// When boxing into a non-empty interface, record every interface method;
-		// when boxing into an empty interface (`any`), record the concrete type's
-		// entire method set so downstream dynamic assertions remain sound.
-		wantAll := ifaceT.IsEmptyInterface()
-		var wantMethods map[string]bool
-		if !wantAll {
-			wantMethods = make(map[string]bool, ifaceT.NumMethods())
-			for i := range ifaceT.NumMethods() {
-				m := ifaceT.Method(i)
-				wantMethods[m.Name+"|"+m.PkgPath] = true
-			}
-		}
-
+		// Record the concrete type's entire method set for EVERY interface
+		// boxing site (not only empty `any`): in Go any non-empty interface
+		// value can be dynamically asserted via I2I (e.g. `r.(flate.Reader)`)
+		// or widened to `any`, so omitting methods absent from the initial
+		// interface makes closed-world monomorphic devirtualization unsound.
 		for i := range mset.Len() {
 			sel := mset.At(i)
 			fn, ok := sel.Obj().(*gotypes.Func)
 			if !ok || fn == nil {
 				continue
-			}
-			if !wantAll {
-				pkgPath := ""
-				if fn.Pkg() != nil {
-					pkgPath = fn.Pkg().Path()
-				}
-				key := fn.Name() + "|" + normalizeIdentPkg(fn.Name(), pkgPath, b.pkg.PkgPath())
-				if !wantMethods[key] {
-					continue
-				}
 			}
 			slotKey := canonicalIfaceSlotKey(fn, b.localNamedScope)
 			concreteSym := b.boxedMethodSym(concreteGoT, sel, fn)
@@ -295,6 +282,8 @@ func summarizeFunc(p *Package, f Func, maxInlineCost int32, pkgImportsReflect bo
 	directCalls := make(map[string]struct{})
 	ifaceSlots := make(map[string]struct{})
 	dataRefs := make(map[string]struct{})
+	funcValSigs := make(map[FuncSigTarget]struct{})
+	indirectCallSigs := make(map[string]struct{})
 
 	var inlineCost int32
 	disallowInline := false
@@ -322,7 +311,15 @@ func summarizeFunc(p *Package, f Func, maxInlineCost int32, pkgImportsReflect bo
 				}
 			case OpCallIndirect:
 				if !isNonSuspendingRuntimeIndirect(pkgPath, sym) {
-					fs.HasIndirectCall = true
+					if !v.HasFlag(FlagDirectCall) && v.NumArgs() > 0 {
+						if sk := CanonicalFuncSigKey(v.Arg(0).Type()); sk != "" {
+							indirectCallSigs[sk] = struct{}{}
+						} else {
+							fs.HasIndirectCall = true
+						}
+					} else {
+						fs.HasIndirectCall = true
+					}
 				}
 			case OpIfaceCall:
 				if slot := v.SymName(); slot != "" {
@@ -338,11 +335,21 @@ func summarizeFunc(p *Package, f Func, maxInlineCost int32, pkgImportsReflect bo
 			case OpFuncAddr:
 				if name := v.SymName(); name != "" {
 					dataRefs[name] = struct{}{}
+					if sk := CanonicalFuncSigKey(v.Type()); sk != "" {
+						funcValSigs[FuncSigTarget{SigKey: sk, TargetSym: name}] = struct{}{}
+					}
 				}
 			case OpMakeClosure:
 				fs.RuntimeInit |= UsesAlloc
 				if name := v.SymName(); name != "" {
 					dataRefs[name] = struct{}{}
+					ft := v.Type()
+					if ft.IsTuple() && ft.NumTupleElems() > 0 {
+						ft = ft.TupleElem(0)
+					}
+					if sk := CanonicalFuncSigKey(ft); sk != "" {
+						funcValSigs[FuncSigTarget{SigKey: sk, TargetSym: name}] = struct{}{}
+					}
 				}
 			case OpHeapAlloc, OpSliceMake, OpSliceAppend, OpStringConcat, OpMapMake:
 				fs.RuntimeInit |= UsesAlloc
@@ -376,6 +383,12 @@ func summarizeFunc(p *Package, f Func, maxInlineCost int32, pkgImportsReflect bo
 				disallowInline = true
 				if name := v.SymName(); name != "" {
 					directCalls[name] = struct{}{}
+				} else if v.NumArgs() > 0 {
+					if sk := CanonicalFuncSigKey(v.Arg(0).Type()); sk != "" {
+						indirectCallSigs[sk] = struct{}{}
+					} else {
+						fs.HasIndirectCall = true
+					}
 				} else {
 					fs.HasIndirectCall = true
 				}
@@ -416,6 +429,8 @@ func summarizeFunc(p *Package, f Func, maxInlineCost int32, pkgImportsReflect bo
 	fs.DirectCalls = sortedKeys(directCalls)
 	fs.IfaceCallSlots = sortedKeys(ifaceSlots)
 	fs.DataRefs = sortedKeys(dataRefs)
+	fs.FuncValSigs = sortedFuncSigTargets(funcValSigs)
+	fs.IndirectCallSigs = sortedKeys(indirectCallSigs)
 	fs.Escape = analyzeLocalEscape(p, f, nil)
 	fs.FactoryReturnType = detectFactoryReturnType(p, f)
 	fs.InlineCost = inlineCost
@@ -440,6 +455,159 @@ func sortedKeys(m map[string]struct{}) []string {
 	}
 	slices.Sort(out)
 	return out
+}
+
+func sortedFuncSigTargets(m map[FuncSigTarget]struct{}) []FuncSigTarget {
+	if len(m) == 0 {
+		return nil
+	}
+	out := make([]FuncSigTarget, 0, len(m))
+	for k := range m {
+		out = append(out, k)
+	}
+	slices.SortFunc(out, func(a, b FuncSigTarget) int {
+		return cmp.Or(cmp.Compare(a.SigKey, b.SigKey), cmp.Compare(a.TargetSym, b.TargetSym))
+	})
+	return out
+}
+
+// CanonicalFuncSigKey returns a package-independent canonical signature key
+// for a Go function type, ignoring any outer named function type so Go
+// conversions (e.g. http.HandlerFunc <-> func(ResponseWriter, *Request)) share
+// one indirect-call partition. Returns "" for invalid or non-Go-function types.
+func CanonicalFuncSigKey(t Type) string {
+	if !t.Valid() || t.Kind() != TypeFunc || t.IsNativeFunc() {
+		return ""
+	}
+	var sb strings.Builder
+	var active []TypeID
+	var writeType func(ct Type)
+	writeFuncBody := func(ft Type) {
+		sb.WriteString("func(")
+		for i := range ft.NumParams() {
+			if i > 0 {
+				sb.WriteByte(',')
+			}
+			if ft.IsVariadic() && i == ft.NumParams()-1 {
+				sb.WriteString("...")
+			}
+			writeType(ft.Param(i))
+		}
+		sb.WriteString(")->(")
+		for i := range ft.NumResults() {
+			if i > 0 {
+				sb.WriteByte(',')
+			}
+			writeType(ft.Result(i))
+		}
+		sb.WriteByte(')')
+	}
+	writeType = func(ct Type) {
+		if !ct.Valid() {
+			sb.WriteString("<invalid>")
+			return
+		}
+		if name := ct.Name(); name != "" {
+			sb.WriteString(name)
+			return
+		}
+		for i := len(active) - 1; i >= 0; i-- {
+			if active[i] == ct.ID() {
+				fmt.Fprintf(&sb, "@%d", len(active)-i)
+				return
+			}
+		}
+		active = append(active, ct.ID())
+		defer func() { active = active[:len(active)-1] }()
+		switch ct.Kind() {
+		case TypePointer:
+			sb.WriteByte('*')
+			writeType(ct.Elem())
+		case TypeSlice:
+			sb.WriteString("[]")
+			writeType(ct.Elem())
+		case TypeArray:
+			fmt.Fprintf(&sb, "[%d]", ct.ArrayLen())
+			writeType(ct.Elem())
+		case TypeMap:
+			sb.WriteString("map[")
+			writeType(ct.Key())
+			sb.WriteByte(']')
+			writeType(ct.Elem())
+		case TypeChan:
+			switch ct.ChanDir() {
+			case 1:
+				sb.WriteString("<-chan ")
+			case 2:
+				sb.WriteString("chan<- ")
+			default:
+				sb.WriteString("chan ")
+			}
+			writeType(ct.Elem())
+		case TypeStruct:
+			sb.WriteString("struct{")
+			pkgPath := ""
+			if ct.pkg != nil {
+				pkgPath = ct.pkg.pkgPath
+			}
+			for i := range ct.NumFields() {
+				if i > 0 {
+					sb.WriteByte(';')
+				}
+				fld := ct.Field(i)
+				if fld.Embedded {
+					sb.WriteByte('!')
+				}
+				if np := normalizeIdentPkg(fld.Name, fld.PkgPath, pkgPath); np != "" {
+					sb.WriteString(np)
+					sb.WriteByte('.')
+				}
+				sb.WriteString(fld.Name)
+				sb.WriteByte(' ')
+				writeType(ct.FieldType(i))
+				if fld.Tag != "" {
+					fmt.Fprintf(&sb, " %q", fld.Tag)
+				}
+			}
+			sb.WriteByte('}')
+		case TypeInterface:
+			if ct.IsEmptyInterface() {
+				sb.WriteString("any")
+				return
+			}
+			sb.WriteString("interface{")
+			pkgPath := ""
+			if ct.pkg != nil {
+				pkgPath = ct.pkg.pkgPath
+			}
+			for i := range ct.NumMethods() {
+				if i > 0 {
+					sb.WriteByte(';')
+				}
+				m := ct.Method(i)
+				if np := normalizeIdentPkg(m.Name, m.PkgPath, pkgPath); np != "" {
+					sb.WriteString(np)
+					sb.WriteByte('.')
+				}
+				sb.WriteString(m.Name)
+				writeFuncBody(ct.MethodSig(i))
+			}
+			sb.WriteByte('}')
+		case TypeFunc:
+			if ct.IsNativeFunc() {
+				fmt.Fprintf(&sb, "cfunc(%d)", ct.CallConv())
+			}
+			writeFuncBody(ct)
+		case TypeVector:
+			fmt.Fprintf(&sb, "vec<%d,", ct.ArrayLen())
+			writeType(ct.Elem())
+			sb.WriteByte('>')
+		default:
+			sb.WriteString(ct.Kind().String())
+		}
+	}
+	writeFuncBody(t)
+	return sb.String()
 }
 
 func opInlineCost(op Op) int32 {
