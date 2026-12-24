@@ -72,6 +72,7 @@ func Enable(logLevel uint32) int32 {
 		wifiEnabled.Store(0)
 		return rc
 	}
+	txqPumpHook = func() int32 { return cTxqPumpPoll() }
 	return 0
 }
 

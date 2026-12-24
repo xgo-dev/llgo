@@ -58,18 +58,15 @@ func cNetifConnected() int32
 //go:linkname cNetifSetTxEnabled C.espradio_netif_set_tx_enabled
 func cNetifSetTxEnabled(enabled int32)
 
-// txqPumpHook is wired by the s31 native file's init (the c3 build
-// leaves it nil): the s31 TXQ pump drains parked frames on every idle
-// poll pass - this is the formal event-pump integration (auth/assoc
-// pulled by the connect flow, assoc/dhcp/data serviced here).
+// txqPumpHook drives the s31 TXQ pump from the event poll pass; the c3
+// build leaves it nil. It is wired by Enable, not by a package init:
+// this package is only blank-imported from the wifi package, and the
+// bare-metal init call list skips such packages (radio.init never
+// appears in the ELF), so a func init here would never run.
 var txqPumpHook func() int32
 
 //go:linkname cTxqPumpPoll C.llgo_txq_pump_poll
 func cTxqPumpPoll() int32
-
-func init() {
-	txqPumpHook = func() int32 { return cTxqPumpPoll() }
-}
 
 //go:linkname cNetifGetMAC C.espradio_netif_get_mac
 func cNetifGetMAC(mac *byte) int32

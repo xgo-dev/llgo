@@ -117,6 +117,13 @@ func TxqKick() int32 { return txqKick() }
 // TxqProbe prints the lmacTxFrame gate fields for the six txq records.
 func TxqProbe() { txqProbe() }
 
+//go:linkname authPathReport C.llgo_authpath_report
+func authPathReport()
+
+// AuthPathReport prints the management-frame submission counters:
+// ieee80211_send_mgmt / auth_construct / getmgtframe / ic_tx_pkt.
+func AuthPathReport() { authPathReport() }
+
 //go:linkname bssDump C.llgo_bss_dump
 func bssDump(tag int32) int32
 

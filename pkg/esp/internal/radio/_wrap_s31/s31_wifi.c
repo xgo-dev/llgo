@@ -668,7 +668,7 @@ int32_t llgo_bss_direct_connect(const uint8_t *bssid6, int32_t channel) {
     uint32_t node = *(volatile uint32_t *)(uintptr_t)(g_ic + 16u);
     uint32_t rec = *(volatile uint32_t *)(uintptr_t)(g_ic + 312u);
     uint32_t found = 0;
-    uint16_t scannum = *(volatile uint16_t *)0x2f02d134u;
+    extern uint16_t scannum;
     ets_printf("[bsscap] head=%08x node=%08x scannum=%u want=%02x:%02x:%02x:%02x:%02x:%02x ch=%d\n",
                (unsigned)rec, (unsigned)node, (unsigned)scannum,
                bssid6[0], bssid6[1], bssid6[2], bssid6[3], bssid6[4], bssid6[5],
@@ -709,9 +709,11 @@ int32_t llgo_bss_direct_connect(const uint8_t *bssid6, int32_t channel) {
                (unsigned)old0, (unsigned)node, (int)channel,
                (int)(int8_t)s_bss_snap[slot][45]);
     /* cnx_connect_to_bss itself is a blob-local symbol, but the exported
-     * cnx_csa_fn_process hands it the pending-bss anchor at 0x2f02cfd8
-     * and clears the anchor after the call - park the snapshot there and
-     * let the exported entry drive the connect.
+     * cnx_csa_fn_process hands it the pending-bss anchor (the word right
+     * after g_cnxMgr in the blob .bss) and clears the anchor after the
+     * call - park the snapshot there and let the exported entry drive the
+     * connect. The slot is addressed off the g_cnxMgr symbol: blob .bss
+     * addresses move with every link when our own statics change size.
      *
      * cnx_csa_fn_process reads the channel from g_ic+496/497 (the cnx
      * state the scan-match path fills before parking the anchor), and
@@ -722,12 +724,16 @@ int32_t llgo_bss_direct_connect(const uint8_t *bssid6, int32_t channel) {
      * on the target channel first - same-channel delivery every time. */
     *(volatile uint8_t *)(uintptr_t)(g_ic + 496u) = (uint8_t)channel;
     *(volatile uint8_t *)(uintptr_t)(g_ic + 497u) = 0u;
-    /* read-only look at the ROM GetAccess instance table (0x2f07f824,
-     * 56-byte stride; *(2f84ffe0) IS this table's base so no writes here
-     * - the v12 self-referential fill is retracted). */
-    for (uint32_t i = 0; i < 6u; i++) {
+    /* read-only look at the GetAccess instance table (56-byte stride;
+     * our_instances_ptr holds this table's base, so dereference it rather
+     * than pinning the address - no writes here, the v12 self-referential
+     * fill is retracted). */
+    extern uint32_t our_instances_ptr;
+    uint32_t instbase = our_instances_ptr;
+    if (instbase < 0x2f000000u || instbase >= 0x2f080000u) instbase = 0;
+    for (uint32_t i = 0; i < 6u && instbase; i++) {
         volatile uint32_t *ent =
-            (volatile uint32_t *)(uintptr_t)(0x2f07f824u + 56u * i);
+            (volatile uint32_t *)(uintptr_t)(instbase + 56u * i);
         ets_printf("[txqreg] q%u w0=%08x w52=%08x\n", (unsigned)i,
                    (unsigned)ent[0],
                    (unsigned)*(volatile uint32_t *)(uintptr_t)((uint8_t *)ent + 52u));
@@ -741,11 +747,13 @@ int32_t llgo_bss_direct_connect(const uint8_t *bssid6, int32_t channel) {
     ets_printf("[dc] pre-csa ch=%d cur=%d\n", (int)channel,
                (int)*(volatile uint8_t *)chm_get_current_channel());
     extern void cnx_csa_fn_process(void);
-    *(volatile uint32_t *)0x2f02cfd8u = (uint32_t)(uintptr_t)s_bss_snap[slot];
+    extern uint8_t g_cnxMgr[];
+    volatile uint32_t *anchor = (volatile uint32_t *)(g_cnxMgr + 0x1490u);
+    *anchor = (uint32_t)(uintptr_t)s_bss_snap[slot];
     llgo_txchain_report();
     llgo_authpath_report();
     cnx_csa_fn_process();
-    uint32_t left = *(volatile uint32_t *)0x2f02cfd8u;
+    uint32_t left = *anchor;
     ets_printf("[bsscap] done anchor=%08x txf=%u txfret=%08x\n",
                (unsigned)left, (unsigned)s_txframe_cnt, (unsigned)s_txframe_ret);
     llgo_txchain_report();
@@ -2452,11 +2460,18 @@ int32_t llgo_wifi_indicate_len(void) {
 int32_t llgo_wifi_timer_func(void) {
     return (int32_t)*(volatile uint32_t *)(uintptr_t)0x2f07feb8u;
 }
+static volatile uint8_t *llgo_pp_sig(void) {
+    uint32_t p = *(volatile uint32_t *)(uintptr_t)0x2f07ff34u;
+    if (p < 0x2f000000u || p >= 0x2f080000u) return 0;
+    return (volatile uint8_t *)(uintptr_t)p;
+}
 int32_t llgo_wifi_ppsig6(void) {
-    return (int32_t)*(volatile uint8_t *)(uintptr_t)(0x2f01bfe8u + 6u);
+    volatile uint8_t *sig = llgo_pp_sig();
+    return sig ? (int32_t)sig[6] : -1;
 }
 int32_t llgo_wifi_ppsig_clear(void) {
-    volatile uint8_t *sig = (volatile uint8_t *)(uintptr_t)0x2f01bfe8u;
+    volatile uint8_t *sig = llgo_pp_sig();
+    if (!sig) return -1;
     for (int i = 0; i < 36; i++) {
         sig[i] = 0;
     }
@@ -2478,7 +2493,8 @@ int32_t llgo_wifi_txstate_dump(void) {
                (unsigned)xq, (unsigned)staged,
                (unsigned)llgo_osal_ring_put_fail);
     {
-        volatile uint8_t *sig = (volatile uint8_t *)(uintptr_t)0x2f01bfe8u;
+        volatile uint8_t *sig = llgo_pp_sig();
+        if (!sig) sig = (volatile uint8_t *)(uintptr_t)0x2f01bfe8u;
         ets_printf("[evp] sig region %02x %02x %02x %02x %02x %02x %02x %02x\n",
                    (unsigned)sig[0], (unsigned)sig[1], (unsigned)sig[2],
                    (unsigned)sig[3], (unsigned)sig[4], (unsigned)sig[5],
@@ -2560,7 +2576,8 @@ int32_t llgo_wifi_txstate_dump(void) {
     /* g_wifi_menuconfig: the esp_wifi_init cfg lands here and sizes the
      * eb pools; zeroed buffer fields = empty pools = TX dead */
     {
-        volatile uint32_t *mc = (volatile uint32_t *)(uintptr_t)0x2f027538u;
+        extern uint8_t g_wifi_menuconfig[];
+        volatile uint32_t *mc = (volatile uint32_t *)(uintptr_t)g_wifi_menuconfig;
         ets_printf("[txst] mc00=%08x %08x %08x %08x\n",
                    (unsigned)mc[0], (unsigned)mc[1], (unsigned)mc[2], (unsigned)mc[3]);
         ets_printf("[txst] mc04=%08x %08x %08x %08x\n",
@@ -2660,7 +2677,55 @@ int32_t llgo_wifi_txdone_install(void) {
  * cleared and re-posted so a received frame actually reaches the CNX
  * state machine. This is what services the assoc frame after the auth
  * response and every DHCP/data frame afterwards. */
+/* Manual FIQ service from the poll path (C3 parity): C3's schedOnce() calls
+ * espradio_call_wifi_isr() from a 2 ms scheduler tick, so the blob's
+ * wDev_ProcessFiq body gets run even without a hardware interrupt. The S31
+ * path relies on the CLIC interrupt -> llgo_osal_clic_dispatch ->
+ * s_rom_slots[1] (wDev_ProcessFiq) chain alone, and the trap counter only
+ * moves at attempt boundaries - no TX-completion interrupt ever reaches it.
+ * Run the blob's FIQ body here under the same is-from-isr contract (nest++)
+ * with the WiFi line masked, to see whether tx-done gets enqueued and the
+ * instance busy flag (inst[q].18) clears. */
+int32_t llgo_wifi_fiq_poll(void) {
+    extern void wDev_ProcessFiq(void);
+    extern void llgo_osal_ints_off(uint32_t mask);
+    extern void llgo_osal_ints_on(uint32_t mask);
+    extern volatile uint32_t llgo_osal_isr_nest;
+    extern uint32_t our_instances_ptr;
+    static volatile int32_t in_fiq;
+    static uint32_t calls;
+    if (in_fiq) return -1;
+    in_fiq = 1;
+    llgo_osal_ints_off(2u); /* CPU int 1 = the WiFi line */
+    llgo_osal_isr_nest++;
+    wDev_ProcessFiq();
+    llgo_osal_isr_nest--;
+    llgo_osal_ints_on(2u);
+    in_fiq = 0;
+    calls++;
+    {
+        /* the three raw status words wDev_ProcessFiq reads at entry; keep a
+         * sticky OR so a transient pending bit is still visible at the print */
+        static uint32_t acc[3];
+        uint32_t r0 = *(volatile uint32_t *)(uintptr_t)0x20104c48u;
+        uint32_t r1 = *(volatile uint32_t *)(uintptr_t)0x20104c34u;
+        uint32_t r2 = *(volatile uint32_t *)(uintptr_t)0x2010d8bcu;
+        acc[0] |= r0; acc[1] |= r1; acc[2] |= r2;
+        if ((calls & 255u) == 1u) {
+            uint32_t ib = our_instances_ptr;
+            uint32_t g = (ib >= 0x2f000000u && ib < 0x2f080000u)
+                             ? *(volatile uint8_t *)(uintptr_t)(ib + 18u) : 0xffu;
+            ets_printf("[fiq] calls=%u inst0_18=%u st=%08x,%08x,%08x acc=%08x,%08x,%08x\n",
+                       (unsigned)calls, (unsigned)g, (unsigned)r0, (unsigned)r1,
+                       (unsigned)r2, (unsigned)acc[0], (unsigned)acc[1], (unsigned)acc[2]);
+        }
+    }
+    return 0;
+}
+
 int32_t llgo_txq_pump_poll(void) {
+    extern int32_t llgo_wifi_fiq_poll(void);
+    llgo_wifi_fiq_poll();
     static volatile uint32_t s_pump_drains;
     /* NOTE: no lmacIsIdle gate - the idle flag never clears in this
      * bare-metal boot and the guard blocked the pump forever (assoc
@@ -2673,10 +2738,22 @@ int32_t llgo_txq_pump_poll(void) {
     }
     extern int32_t ppProcessTxQ(int32_t);
     int32_t kicked = 0;
+    static uint32_t s_last_head[5u];
     for (uint32_t q = 0; q < 5u; q++) {
         uint32_t head = *(volatile uint32_t *)(uintptr_t)(ptx + q * 52u + 36u);
-        if (head < 0x2f000000u || head >= 0x2f080000u || head - ptx < 400u) {
+        /* Empty-list heads are self pointers inside pTxRx, so both sides
+         * of the list need the guard: head < ptx would wrap the unsigned
+         * subtraction to a huge value and slip past the "head - ptx" test. */
+        if (head < 0x2f000000u || head >= 0x2f080000u) {
             continue;
+        }
+        if (head < ptx || head - ptx < 400u) {
+            continue;
+        }
+        if (head != s_last_head[q]) {
+            s_last_head[q] = head;
+            ets_printf("[pumpprobe] q%u head=%08x\n", (unsigned)q,
+                       (unsigned)head);
         }
         volatile uint32_t *e = (volatile uint32_t *)(uintptr_t)(head - 48u);
         uint32_t P = e[13];
@@ -2689,21 +2766,55 @@ int32_t llgo_txq_pump_poll(void) {
         }
         d[0] |= 0x408u;
         d[4] = (d[4] & ~0xc00000u) | 0x800000u;
-        ppProcessTxQ((int32_t)q);
+        int32_t rc = ppProcessTxQ((int32_t)q);
+        static int32_t s_last_rc[5u];
+        if (rc != s_last_rc[q]) {
+            s_last_rc[q] = rc;
+            ets_printf("[pumprc] q%u rc=%d drains=%u\n", (unsigned)q,
+                       (int)rc, (unsigned)s_pump_drains);
+        }
         kicked++;
         if ((s_pump_drains & 31u) == 0u) {
             ets_printf("[pumppull] q%u drains=%u\n", (unsigned)q,
                        (unsigned)s_pump_drains);
         }
     }
-    uint32_t cnt_ptr = *(volatile uint32_t *)(uintptr_t)0x2f07ff34u;
-    if (cnt_ptr >= 0x2f000000u && cnt_ptr < 0x2f080000u) {
-        volatile uint8_t *cnt17 = (volatile uint8_t *)(uintptr_t)(cnt_ptr + 17u);
-        if (*cnt17 != 0u) {
-            *cnt17 = 0u;
-            extern void pp_post(int32_t, int32_t);
-            pp_post(17, 0);
-            kicked += 100;
+    /* No sig17 re-post here: the pump runs from the very first poll
+     * (scan/prescan phase included), and clearing the merge marker then
+     * changes the RX/CNX state machine before DirectConnect can arm the
+     * connect - the v50 build ran cnx_connect_to_bss into a dead end
+     * (anchor left set, no init->auth) and the kick then faulted in
+     * ppGetTxframe. The connect flow keeps the one rxkick that matters
+     * (after kick2 inside DirectConnect). */
+    /* TX completion: the tx-done chain (pTxRx+908) is consumed by the
+     * ROM's ppProcTxDone, which the interrupt -> pp task path never
+     * reaches in this bare-metal boot. Until it runs the frame-exchange
+     * end never clears instances[q].18 (the lmacIsIdle gate), so after
+     * the first frame leaves ppProcessTxQ refuses every later one
+     * (rc=-1). Drive the ROM's own processor whenever the chain is
+     * non-empty and report what it changes. */
+    {
+        static uint32_t s_td_last, s_td_calls, s_td_gate_last;
+        uint32_t tdhead = *(volatile uint32_t *)(uintptr_t)(ptx + 908u);
+        if (tdhead >= 0x2f000000u && tdhead < 0x2f080000u) {
+            if (tdhead != s_td_last) {
+                s_td_last = tdhead;
+                ets_printf("[txd] head=%08x calls=%u\n",
+                           (unsigned)tdhead, (unsigned)s_td_calls);
+            }
+            extern void ppProcTxDone(void);
+            s_td_calls++;
+            ppProcTxDone();
+            extern uint32_t our_instances_ptr;
+            uint32_t instb = our_instances_ptr;
+            uint32_t gate = (instb >= 0x2f000000u && instb < 0x2f080000u)
+                                ? *(volatile uint8_t *)(uintptr_t)(instb + 18u)
+                                : 0xffu;
+            if (gate != s_td_gate_last) {
+                s_td_gate_last = gate;
+                ets_printf("[txd] proc=%u inst0_18=%u\n",
+                           (unsigned)s_td_calls, (unsigned)gate);
+            }
         }
     }
     s_pump_drains += (uint32_t)kicked;
