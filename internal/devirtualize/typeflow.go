@@ -239,64 +239,6 @@ func typeDescSym(methodSym string) string {
 	return "$type." + methodSym
 }
 
-func resolveAuxTypeHandle(fn goir.Func, v goir.Value) (goir.Type, bool) {
-	wantID := v.AuxType()
-	check := func(t goir.Type) (goir.Type, bool) {
-		if !t.Valid() {
-			return goir.Type{}, false
-		}
-		if t.ID() == wantID {
-			return t, true
-		}
-		switch t.Kind() {
-		case goir.TypePointer, goir.TypeSlice, goir.TypeArray, goir.TypeChan, goir.TypeVector:
-			if t.Elem().ID() == wantID {
-				return t.Elem(), true
-			}
-		case goir.TypeMap:
-			if t.Key().ID() == wantID {
-				return t.Key(), true
-			}
-			if t.Elem().ID() == wantID {
-				return t.Elem(), true
-			}
-		case goir.TypeTuple:
-			for i := range t.NumTupleElems() {
-				et := t.TupleElem(i)
-				if et.ID() == wantID {
-					return et, true
-				}
-				if et.Kind() == goir.TypePointer || et.Kind() == goir.TypeSlice {
-					if et.Elem().ID() == wantID {
-						return et.Elem(), true
-					}
-				}
-			}
-		}
-		return goir.Type{}, false
-	}
-	if t, ok := check(v.Type()); ok {
-		return t, true
-	}
-	for ai := range v.NumArgs() {
-		if t, ok := check(v.Arg(ai).Type()); ok {
-			return t, true
-		}
-	}
-	sig := fn.Sig()
-	for pi := range sig.NumParams() {
-		if t, ok := check(sig.Param(pi)); ok {
-			return t, true
-		}
-	}
-	for ri := range sig.NumResults() {
-		if t, ok := check(sig.Result(ri)); ok {
-			return t, true
-		}
-	}
-	return goir.Type{}, false
-}
-
 func canMapFuncTypesIntoPkg(pkg *goir.Package, fn goir.Func) bool {
 	sig := fn.Sig()
 	for pi := range sig.NumParams() {
@@ -322,8 +264,8 @@ func canMapFuncTypesIntoPkg(pkg *goir.Package, fn goir.Func) bool {
 			} else if !canMapType(pkg, v.Type()) {
 				return false
 			}
-			if opUsesAuxType(v.Op()) && v.AuxType() != 0 {
-				t, ok := resolveAuxTypeHandle(fn, v)
+			if v.Op().UsesAuxType() && v.AuxType() != 0 {
+				t, ok := v.AuxTypeHandle()
 				if !ok || !canMapType(pkg, t) {
 					return false
 				}
@@ -443,23 +385,4 @@ func mapTypeForSpec(pkg *goir.Package, want goir.Type, crossPkg bool) (goir.Type
 		return pkg.AddFuncType(params, results, want.CallConv(), want.IsVariadic()), true
 	}
 	return 0, false
-}
-
-func opUsesAuxSym(op goir.Op) bool {
-	switch op {
-	case goir.OpConstString, goir.OpGlobalAddr, goir.OpFuncAddr, goir.OpGoSpawn,
-		goir.OpIfaceCall, goir.OpMakeClosure, goir.OpDeferPush, goir.OpCall,
-		goir.OpForeignCall, goir.OpPyCall, goir.OpIntrinsic, goir.OpLLVMIntrinsic:
-		return true
-	}
-	return false
-}
-
-func opUsesAuxType(op goir.Op) bool {
-	switch op {
-	case goir.OpAlloc, goir.OpHeapAlloc, goir.OpConvert, goir.OpSliceMake,
-		goir.OpMapMake, goir.OpChanMake, goir.OpMakeIface, goir.OpTypeAssert:
-		return true
-	}
-	return false
 }

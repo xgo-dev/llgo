@@ -188,85 +188,8 @@ func (t *pkgTypeIndex) mapType(want goir.Type, crossPkg bool, memo map[goir.Type
 	return 0, fmt.Errorf("inline: cannot map cross-package type %s into %s", want, t.pkg.PkgPath())
 }
 
-func opUsesAuxSym(op goir.Op) bool {
-	switch op {
-	case goir.OpConstString, goir.OpGlobalAddr, goir.OpFuncAddr, goir.OpGoSpawn,
-		goir.OpIfaceCall, goir.OpMakeClosure, goir.OpDeferPush, goir.OpCall,
-		goir.OpForeignCall, goir.OpPyCall, goir.OpIntrinsic, goir.OpLLVMIntrinsic:
-		return true
-	}
-	return false
-}
-
-func opUsesAuxType(op goir.Op) bool {
-	switch op {
-	case goir.OpAlloc, goir.OpHeapAlloc, goir.OpConvert, goir.OpSliceMake,
-		goir.OpMapMake, goir.OpChanMake, goir.OpMakeIface, goir.OpTypeAssert:
-		return true
-	}
-	return false
-}
-
 func isTupleWithTrailingMem(t goir.Type) bool {
 	return t.IsTuple() && t.NumTupleElems() >= 2 && t.TupleElem(t.NumTupleElems()-1).IsMemory()
-}
-
-func resolveAuxTypeHandle(fn goir.Func, v goir.Value) (goir.Type, bool) {
-	wantID := v.AuxType()
-	check := func(t goir.Type) (goir.Type, bool) {
-		if !t.Valid() {
-			return goir.Type{}, false
-		}
-		if t.ID() == wantID {
-			return t, true
-		}
-		switch t.Kind() {
-		case goir.TypePointer, goir.TypeSlice, goir.TypeArray, goir.TypeChan, goir.TypeVector:
-			if t.Elem().ID() == wantID {
-				return t.Elem(), true
-			}
-		case goir.TypeMap:
-			if t.Key().ID() == wantID {
-				return t.Key(), true
-			}
-			if t.Elem().ID() == wantID {
-				return t.Elem(), true
-			}
-		case goir.TypeTuple:
-			for i := range t.NumTupleElems() {
-				et := t.TupleElem(i)
-				if et.ID() == wantID {
-					return et, true
-				}
-				if et.Kind() == goir.TypePointer || et.Kind() == goir.TypeSlice {
-					if et.Elem().ID() == wantID {
-						return et.Elem(), true
-					}
-				}
-			}
-		}
-		return goir.Type{}, false
-	}
-	if t, ok := check(v.Type()); ok {
-		return t, true
-	}
-	for ai := range v.NumArgs() {
-		if t, ok := check(v.Arg(ai).Type()); ok {
-			return t, true
-		}
-	}
-	sig := fn.Sig()
-	for pi := range sig.NumParams() {
-		if t, ok := check(sig.Param(pi)); ok {
-			return t, true
-		}
-	}
-	for ri := range sig.NumResults() {
-		if t, ok := check(sig.Result(ri)); ok {
-			return t, true
-		}
-	}
-	return goir.Type{}, false
 }
 
 // canMapCalleeTypes verifies without mutating pkg that every type referenced
@@ -303,8 +226,8 @@ func canMapCalleeTypes(typeIdx *pkgTypeIndex, callee goir.Func) bool {
 			} else if !checkType(cv.Type()) {
 				return false
 			}
-			if opUsesAuxType(cv.Op()) && cv.AuxType() != 0 {
-				t, ok := resolveAuxTypeHandle(callee, cv)
+			if cv.Op().UsesAuxType() && cv.AuxType() != 0 {
+				t, ok := cv.AuxTypeHandle()
 				if !ok || !checkType(t) {
 					return false
 				}

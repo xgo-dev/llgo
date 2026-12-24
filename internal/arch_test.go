@@ -64,7 +64,7 @@ var newGenLayerRules = map[string]layerRule{
 	"internal/ssa":          {allowedModuleImports: []string{"internal/bitvec"}},
 	"internal/goir":         {allowedModuleImports: []string{"directive", "types", "internal/ssa"}},
 	"internal/ipa":          {allowedModuleImports: []string{"internal/goir"}},
-	"internal/devirtualize": {allowedModuleImports: []string{"internal/goir", "internal/ipa"}},
+	"internal/devirtualize": {allowedModuleImports: []string{"internal/ssa", "internal/goir", "internal/ipa"}},
 	"internal/inline":       {allowedModuleImports: []string{"internal/ssa", "internal/goir", "internal/ipa"}},
 	"internal/escape":       {allowedModuleImports: []string{"internal/ssa", "internal/goir", "internal/ipa"}},
 	"internal/prove":        {allowedModuleImports: []string{"internal/ssa", "internal/goir"}},

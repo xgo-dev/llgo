@@ -173,6 +173,7 @@ type Package struct {
 	types      []typeRecord
 	tupleCache map[string]TypeID
 	symbols    []string
+	symIndex   map[string]SymID
 	globals    []Global
 	funcs      []*funcData
 	funcIndex  map[string]int
@@ -289,6 +290,33 @@ func (p *Package) AddSymbol(sym string) SymID {
 	p.requireMutable()
 	id := SymID(len(p.symbols))
 	p.symbols = append(p.symbols, sym)
+	if p.symIndex != nil {
+		if _, exists := p.symIndex[sym]; !exists {
+			p.symIndex[sym] = id
+		}
+	}
+	return id
+}
+
+// InternSymbol returns the existing SymID for sym if already registered in p,
+// or appends sym and returns its new SymID. Use InternSymbol in Stage 4/5
+// passes to avoid unbounded duplicate symbol table growth across rewrites.
+func (p *Package) InternSymbol(sym string) SymID {
+	p.requireMutable()
+	if p.symIndex == nil {
+		p.symIndex = make(map[string]SymID, len(p.symbols)+8)
+		for i, existing := range p.symbols {
+			if _, ok := p.symIndex[existing]; !ok {
+				p.symIndex[existing] = SymID(i)
+			}
+		}
+	}
+	if id, ok := p.symIndex[sym]; ok {
+		return id
+	}
+	id := SymID(len(p.symbols))
+	p.symbols = append(p.symbols, sym)
+	p.symIndex[sym] = id
 	return id
 }
 
@@ -367,6 +395,7 @@ func (p *Package) Derive() *Package {
 		types:      slices.Clone(p.types),
 		tupleCache: maps.Clone(p.tupleCache),
 		symbols:    slices.Clone(p.symbols),
+		symIndex:   maps.Clone(p.symIndex),
 		globals:    slices.Clone(p.globals),
 		funcs:      slices.Clone(p.funcs),
 		funcIndex:  maps.Clone(p.funcIndex),

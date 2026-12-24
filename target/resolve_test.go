@@ -156,3 +156,31 @@ func TestResolveDiamondInheritanceDeduplicatesParentAndSlashPaths(t *testing.T) 
 		t.Fatalf("slash-separated path lost inherited base tags: %v", spec2.BuildTags)
 	}
 }
+
+func TestEffectiveTripleAndFreeBSDCaps(t *testing.T) {
+	cases := []struct {
+		spec target.Spec
+		want string
+	}{
+		{target.Spec{GOOS: "darwin", GOARCH: "arm64"}, "aarch64-apple-macosx"},
+		{target.Spec{GOOS: "linux", GOARCH: "386"}, "i686-unknown-linux-gnu"},
+		{target.Spec{GOOS: "wasip1", GOARCH: "wasm"}, "wasm32-unknown-wasip1"},
+		{target.Spec{GOOS: "js", GOARCH: "wasm", WasmProfile: "j64", WasmProvider: "emscripten"}, "wasm64-unknown-emscripten"},
+		{target.Spec{GOOS: "js", GOARCH: "wasm"}, "wasm32-unknown-unknown"},
+		{target.Spec{GOOS: "freebsd", GOARCH: "amd64"}, "x86_64-unknown-freebsd"},
+		{target.Spec{Triple: "thumbv7em-none-eabihf"}, "thumbv7em-none-eabihf"},
+	}
+	for _, tc := range cases {
+		if got := tc.spec.EffectiveTriple(); got != tc.want {
+			t.Errorf("EffectiveTriple(%+v) = %q, want %q", tc.spec, got, tc.want)
+		}
+	}
+	fb, err := target.Resolve("freebsd", "amd64", "")
+	if err != nil {
+		t.Fatalf("Resolve(freebsd/amd64): %v", err)
+	}
+	wantCaps := target.CapELF | target.CapDwarfEH | target.CapNativeGoGC | target.CapX86_64
+	if !fb.Caps().Has(wantCaps) {
+		t.Fatalf("freebsd/amd64 caps = %v, want %v", fb.Caps(), wantCaps)
+	}
+}

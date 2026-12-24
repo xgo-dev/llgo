@@ -53,18 +53,35 @@ func ColorCoLive(
 		return colors, numColors, true
 	}
 
-	// Build dense symmetric interference adjacency bitvectors from co-live sets.
+	// Build dense symmetric interference adjacency bitvectors from co-live sets
+	// using word-level OR (32 bits per operation) instead of bit-by-bit loops.
 	n32 := int32(numNodes)
 	adj := make([]bitvec.BitVec, numNodes)
 	for i := range numNodes {
 		adj[i] = bitvec.New(n32)
 	}
+	tailBits := uint(numNodes % 32)
+	var tailMask uint32
+	if tailBits != 0 {
+		tailMask = (uint32(1) << tailBits) - 1
+	} else {
+		tailMask = ^uint32(0)
+	}
 	for _, live := range coLiveSets {
+		words := min(len(adj[0].B), len(live.B))
+		if words == 0 {
+			continue
+		}
 		for a := live.Next(0); a >= 0 && a < n32; a = live.Next(a + 1) {
-			for b := live.Next(a + 1); b >= 0 && b < n32; b = live.Next(b + 1) {
-				adj[a].Set(b)
-				adj[b].Set(a)
+			dst := adj[a].B
+			src := live.B
+			for w := range words {
+				dst[w] |= src[w]
 			}
+			if words == len(dst) {
+				dst[words-1] &= tailMask
+			}
+			adj[a].Unset(a)
 		}
 	}
 

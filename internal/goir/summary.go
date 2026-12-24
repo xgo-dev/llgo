@@ -4,7 +4,6 @@ import (
 	"cmp"
 	"crypto/sha256"
 	"encoding/binary"
-	"encoding/json"
 	"maps"
 	"slices"
 )
@@ -75,64 +74,148 @@ func (s *RawSummary) Digest() [32]byte {
 	if s == nil {
 		return [32]byte{}
 	}
-	raw := cloneRawSummary(s)
-	raw.Hash = [32]byte{}
-	order := func(names []string) []string {
-		if len(names) == 0 {
-			return nil
-		}
-		slices.Sort(names)
-		return slices.Compact(names)
+	h := sha256.New()
+	var buf [8]byte
+	writeU8 := func(v uint8) {
+		buf[0] = v
+		h.Write(buf[:1])
 	}
-	for i := range raw.Funcs {
-		f := &raw.Funcs[i]
-		f.DirectCalls = order(f.DirectCalls)
-		f.IfaceCallSlots = order(f.IfaceCallSlots)
-		f.DataRefs = order(f.DataRefs)
-		// Normalize trailing zero return-slot masks and empty slices to nil.
+	writeBool := func(b bool) {
+		if b {
+			writeU8(1)
+		} else {
+			writeU8(0)
+		}
+	}
+	writeU32 := func(v uint32) {
+		binary.LittleEndian.PutUint32(buf[:4], v)
+		h.Write(buf[:4])
+	}
+	writeU64 := func(v uint64) {
+		binary.LittleEndian.PutUint64(buf[:8], v)
+		h.Write(buf[:8])
+	}
+	writeStr := func(str string) {
+		writeU64(uint64(len(str)))
+		h.Write([]byte(str))
+	}
+	writeReachUses := func(u ReachUses) {
+		writeBool(u.UsesReflect)
+		writeBool(u.UsesDynamicIfaceAssert)
+		writeU8(uint8(u.RuntimeInit))
+	}
+	var scratch []string
+	writeStrSet := func(names []string) {
+		if len(names) == 0 {
+			writeU64(0)
+			return
+		}
+		scratch = append(scratch[:0], names...)
+		slices.Sort(scratch)
+		scratch = slices.Compact(scratch)
+		writeU64(uint64(len(scratch)))
+		for _, name := range scratch {
+			writeStr(name)
+		}
+	}
+
+	h.Write([]byte("llgo-goir-raw-summary-v2\x00"))
+	writeStr(s.PkgPath)
+	writeBool(s.HasCCallback)
+
+	if r := s.Reach; r == nil {
+		writeU8(0)
+	} else {
+		writeU8(1)
+		writeReachUses(r.ReachUses)
+		writeStrSet(r.Imports)
+		writeStrSet(r.AsmRefs)
+		writeBool(r.InitPure)
+		if len(r.SymbolRefs) == 0 {
+			writeU64(0)
+		} else {
+			syms := make([]string, 0, len(r.SymbolRefs))
+			for sym := range r.SymbolRefs {
+				syms = append(syms, sym)
+			}
+			slices.Sort(syms)
+			writeU64(uint64(len(syms)))
+			for _, sym := range syms {
+				writeStr(sym)
+				writeStrSet(r.SymbolRefs[sym])
+			}
+		}
+		writeU64(uint64(len(r.InitStmts)))
+		for i := range r.InitStmts {
+			st := &r.InitStmts[i]
+			writeReachUses(st.ReachUses)
+			writeBool(st.Pure)
+			writeStrSet(st.Defines)
+			writeStrSet(st.Refs)
+		}
+	}
+
+	funcOrder := make([]int, len(s.Funcs))
+	for i := range funcOrder {
+		funcOrder[i] = i
+	}
+	slices.SortStableFunc(funcOrder, func(a, b int) int {
+		return cmp.Compare(s.Funcs[a].Sym, s.Funcs[b].Sym)
+	})
+	writeU64(uint64(len(funcOrder)))
+	for _, idx := range funcOrder {
+		f := &s.Funcs[idx]
+		writeReachUses(f.ReachUses)
+		writeStr(f.Sym)
+		writeStrSet(f.DataRefs)
+		writeStrSet(f.DirectCalls)
+		writeStrSet(f.IfaceCallSlots)
+		writeBool(f.HasIndirectCall)
+		writeBool(f.LocalSuspend)
+		writeBool(f.LocalSafepoint)
+		writeBool(f.HasLoop)
+		writeBool(f.IsRoot)
+		writeU64(f.Escape.NoEscapeParamMask)
+		writeU64(f.Escape.ReadOnlyParamMask)
+		writeU64(f.Escape.RetAliasParamMask)
 		end := len(f.Escape.RetSlotParamMasks)
 		for end > 0 && f.Escape.RetSlotParamMasks[end-1] == 0 {
 			end--
 		}
-		if end == 0 {
-			f.Escape.RetSlotParamMasks = nil
+		writeU64(uint64(end))
+		for i := range end {
+			writeU64(f.Escape.RetSlotParamMasks[i])
+		}
+		writeU64(f.Escape.EnvFieldNoEscapeMask)
+		writeStr(f.FactoryReturnType)
+		writeU32(uint32(f.InlineCost))
+		writeBool(f.InlineCandidate)
+		if f.InlineCandidate {
+			h.Write(f.InlineBodyHash[:])
 		} else {
-			f.Escape.RetSlotParamMasks = f.Escape.RetSlotParamMasks[:end]
-		}
-		if !f.InlineCandidate {
-			f.InlineBodyHash = [32]byte{}
+			var zero [32]byte
+			h.Write(zero[:])
 		}
 	}
-	slices.SortFunc(raw.Funcs, func(a, b FuncSummary) int { return cmp.Compare(a.Sym, b.Sym) })
-	slices.SortFunc(raw.BoxedImpls, func(a, b IfaceImpl) int {
-		return cmp.Or(cmp.Compare(a.SlotKey, b.SlotKey), cmp.Compare(a.ConcreteMethod, b.ConcreteMethod))
-	})
-	raw.BoxedImpls = slices.Compact(raw.BoxedImpls)
-	if len(raw.BoxedImpls) == 0 {
-		raw.BoxedImpls = nil
-	}
-	if r := raw.Reach; r != nil {
-		r.Imports, r.AsmRefs = order(r.Imports), order(r.AsmRefs)
-		if len(r.SymbolRefs) == 0 {
-			r.SymbolRefs = nil
-		}
-		for sym, refs := range r.SymbolRefs {
-			r.SymbolRefs[sym] = order(refs)
-		}
-		if len(r.InitStmts) == 0 {
-			r.InitStmts = nil
-		}
-		for i := range r.InitStmts {
-			r.InitStmts[i].Defines = order(r.InitStmts[i].Defines)
-			r.InitStmts[i].Refs = order(r.InitStmts[i].Refs)
+
+	if len(s.BoxedImpls) == 0 {
+		writeU64(0)
+	} else {
+		impls := slices.Clone(s.BoxedImpls)
+		slices.SortFunc(impls, func(a, b IfaceImpl) int {
+			return cmp.Or(cmp.Compare(a.SlotKey, b.SlotKey), cmp.Compare(a.ConcreteMethod, b.ConcreteMethod))
+		})
+		impls = slices.Compact(impls)
+		writeU64(uint64(len(impls)))
+		for _, bi := range impls {
+			writeStr(bi.SlotKey)
+			writeStr(bi.ConcreteMethod)
 		}
 	}
-	// Fields are scalars, UTF-8 symbol names and slices of such records.
-	encoded, err := json.Marshal(raw)
-	if err != nil {
-		panic(err)
-	}
-	return sha256.Sum256(encoded)
+
+	var out [32]byte
+	h.Sum(out[:0])
+	return out
 }
 
 // FuncBodyHash returns a deterministic semantic SHA-256 digest of f's canonical
@@ -181,6 +264,7 @@ func FuncBodyHash(f Func) [32]byte {
 	// - Unnamed types hash purely by structure (with closed-subtree memoization
 	//   and an ancestor de Bruijn guard for any synthetic unnamed cycle).
 	unnamedMemo := make(map[TypeID][32]byte)
+	namedRefMemo := make(map[string][32]byte)
 	namedQueued := make(map[string]bool)
 	namedDefs := make(map[string][32]byte)
 	var namedQueue []TypeID
@@ -196,6 +280,9 @@ func FuncBodyHash(f Func) [32]byte {
 				namedQueued[r.name] = true
 				namedQueue = append(namedQueue, id)
 			}
+			if d, ok := namedRefMemo[r.name]; ok {
+				return d, 0
+			}
 			nh := sha256.New()
 			nh.Write([]byte("llgo-goir-named-ref-v1\x00"))
 			var nbuf [8]byte
@@ -204,6 +291,7 @@ func FuncBodyHash(f Func) [32]byte {
 			nh.Write([]byte(r.name))
 			var d [32]byte
 			nh.Sum(d[:0])
+			namedRefMemo[r.name] = d
 			return d, 0
 		}
 		for i := len(active) - 1; i >= 0; i-- {

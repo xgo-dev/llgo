@@ -143,6 +143,135 @@ func findTargetsDir() (string, error) {
 	return "", fmt.Errorf("target: could not locate targets/ directory (set LLGO_ROOT or pass explicit JSON path)")
 }
 
+// EffectiveTriple returns the canonical LLVM target triple for s.
+// If s.Triple is explicitly populated, it is returned trimmed; otherwise a
+// canonical triple is synthesized from GOOS, GOARCH, WasmProfile, WasmProvider,
+// and BuildTags.
+func (s *Spec) EffectiveTriple() string {
+	if s == nil {
+		return ""
+	}
+	if t := strings.TrimSpace(s.Triple); t != "" {
+		return t
+	}
+	goos := strings.ToLower(strings.TrimSpace(s.GOOS))
+	goarch := strings.ToLower(strings.TrimSpace(s.GOARCH))
+	wasmProfile := strings.ToLower(strings.TrimSpace(s.WasmProfile))
+	isWasm64 := wasmProfile == "j64" || wasmProfile == "w64" || goarch == "wasm64" ||
+		slices.Contains(s.BuildTags, "llgo.wasm.emscripten.memory64")
+	isEmsc := strings.EqualFold(strings.TrimSpace(s.WasmProvider), "emscripten") ||
+		slices.Contains(s.BuildTags, "llgo.wasm.emscripten") ||
+		slices.Contains(s.BuildTags, "llgo.wasm.emscripten.memory64")
+
+	switch goos {
+	case "wasip1", "wasi":
+		if goarch == "" || goarch == "wasm" || goarch == "wasm32" || goarch == "wasm64" {
+			if isWasm64 {
+				return "wasm64-unknown-wasip1"
+			}
+			return "wasm32-unknown-wasip1"
+		}
+	case "js", "wasm":
+		if goarch == "" || goarch == "wasm" || goarch == "wasm32" || goarch == "wasm64" {
+			arch := "wasm32"
+			if isWasm64 {
+				arch = "wasm64"
+			}
+			if isEmsc {
+				return arch + "-unknown-emscripten"
+			}
+			return arch + "-unknown-unknown"
+		}
+	case "ios":
+		switch goarch {
+		case "arm64", "aarch64":
+			return "arm64-apple-ios15.0.0"
+		case "amd64", "x86_64":
+			return "x86_64-apple-ios15.0.0-simulator"
+		}
+	case "linux":
+		switch goarch {
+		case "amd64", "x86_64":
+			return "x86_64-unknown-linux-gnu"
+		case "arm64", "aarch64":
+			return "aarch64-unknown-linux-gnu"
+		case "386", "x86":
+			return "i686-unknown-linux-gnu"
+		case "arm":
+			return "armv7-unknown-linux-gnueabihf"
+		case "riscv64":
+			return "riscv64-unknown-linux-gnu"
+		case "riscv32":
+			return "riscv32-unknown-linux-gnu"
+		}
+	case "darwin":
+		switch goarch {
+		case "arm64", "aarch64":
+			return "aarch64-apple-macosx"
+		case "amd64", "x86_64":
+			return "x86_64-apple-macosx"
+		}
+	case "windows":
+		switch goarch {
+		case "amd64", "x86_64":
+			return "x86_64-pc-windows-msvc"
+		case "arm64", "aarch64":
+			return "aarch64-pc-windows-msvc"
+		case "386", "x86":
+			return "i686-pc-windows-msvc"
+		}
+	case "freebsd":
+		switch goarch {
+		case "amd64", "x86_64":
+			return "x86_64-unknown-freebsd"
+		case "arm64", "aarch64":
+			return "aarch64-unknown-freebsd"
+		case "386", "x86":
+			return "i386-unknown-freebsd"
+		}
+	case "netbsd", "openbsd":
+		switch goarch {
+		case "amd64", "x86_64":
+			return "x86_64-unknown-" + goos
+		case "arm64", "aarch64":
+			return "aarch64-unknown-" + goos
+		}
+	case "android":
+		switch goarch {
+		case "arm64", "aarch64":
+			return "aarch64-linux-android"
+		case "amd64", "x86_64":
+			return "x86_64-linux-android"
+		case "arm":
+			return "armv7a-linux-androideabi"
+		case "386", "x86":
+			return "i686-linux-android"
+		}
+	case "none", "baremetal":
+		switch goarch {
+		case "arm":
+			return "arm-none-eabi"
+		case "thumb":
+			return "thumbv7em-none-eabihf"
+		case "riscv32":
+			return "riscv32-unknown-none-elf"
+		case "riscv64":
+			return "riscv64-unknown-none-elf"
+		case "avr":
+			return "avr-unknown-unknown"
+		case "xtensa":
+			return "xtensa-esp32-elf"
+		}
+	}
+	if goarch == "wasm" || goarch == "wasm32" || goarch == "wasm64" {
+		if isWasm64 {
+			return "wasm64-unknown-unknown"
+		}
+		return "wasm32-unknown-unknown"
+	}
+	return ""
+}
+
 func defaultTriple(goos, goarch string) string {
 	switch goos {
 	case "darwin":
@@ -203,6 +332,8 @@ func finalizeSpec(spec *Spec) {
 		caps |= CapDarwin | CapMachO | CapDwarfEH | CapNativeGoGC
 	case "linux":
 		caps |= CapLinux | CapELF | CapDwarfEH | CapNativeGoGC
+	case "freebsd":
+		caps |= CapELF | CapDwarfEH | CapNativeGoGC
 	case "windows":
 		caps |= CapWindows | CapCOFF | CapNativeGoGC
 	case "wasip1", "js":

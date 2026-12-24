@@ -28,7 +28,7 @@ func applyInPlaceRewrites(
 			v := fb.Value(vid)
 			key := uint32(vid)
 			if mw, ok := monoSites[key]; ok {
-				symID := pkg.AddSymbol(mw.targetSym)
+				symID := pkg.InternSymbol(mw.targetSym)
 				recvTID := mapReceiverTypeID(pkg, mw.recvType, mw.crossPkg)
 				ifc := v.Arg(0)
 				recv := v.InsertBefore(goir.OpIfaceData, recvTID, 0, 0, 0, ifc.ID())
@@ -44,7 +44,7 @@ func applyInPlaceRewrites(
 				continue
 			}
 			if sw, ok := specTargets[key]; ok {
-				symID := pkg.AddSymbol(sw.specSym)
+				symID := pkg.InternSymbol(sw.specSym)
 				remArgs := makeSlice(noMem, 0)
 				for ai := range v.NumArgs() {
 					if _, bound := sw.staticParams[ai]; bound {
@@ -214,8 +214,8 @@ func rebuildWithBimorphicDiamonds(
 
 				sym1 := bw.targets[0]
 				sym2 := bw.targets[1]
-				typeSym1 := pkg.AddSymbol(typeDescSym(sym1))
-				typeSym2 := pkg.AddSymbol(typeDescSym(sym2))
+				typeSym1 := pkg.InternSymbol(typeDescSym(sym1))
+				typeSym2 := pkg.InternSymbol(typeDescSym(sym2))
 
 				dynType := curBlk.AddOp(goir.OpIfaceType, uptrT, noMem, 0, 0, 0, ifc.ID())
 				want1 := curBlk.AddOp(goir.OpGlobalAddr, uptrT, noMem, 0, typeSym1, 0)
@@ -234,7 +234,7 @@ func rebuildWithBimorphicDiamonds(
 				callArgs1 := makeSlice(noMem, 1+len(methodArgs))
 				callArgs1[0] = recv1.ID()
 				copy(callArgs1[1:], methodArgs)
-				res1, mem1 := bFast1.AddCall(curMem.ID(), pkg.AddSymbol(sym1), resTypes, callArgs1...)
+				res1, mem1 := bFast1.AddCall(curMem.ID(), pkg.InternSymbol(sym1), resTypes, callArgs1...)
 				bFast1.Set(goir.Plain(bMerge.BlockID()))
 
 				// Guard 2: compare dynamic type against sym2
@@ -247,7 +247,7 @@ func rebuildWithBimorphicDiamonds(
 				callArgs2 := makeSlice(noMem, 1+len(methodArgs))
 				callArgs2[0] = recv2.ID()
 				copy(callArgs2[1:], methodArgs)
-				res2, mem2 := bFast2.AddCall(curMem.ID(), pkg.AddSymbol(sym2), resTypes, callArgs2...)
+				res2, mem2 := bFast2.AddCall(curMem.ID(), pkg.InternSymbol(sym2), resTypes, callArgs2...)
 				bFast2.Set(goir.Plain(bMerge.BlockID()))
 
 				// Fallback path: original OpIfaceCall (tagged FlagGuardedWPD when enabled)
@@ -302,7 +302,7 @@ func rebuildWithBimorphicDiamonds(
 						resTypes[ri] = v.Type().TupleElemID(ri)
 					}
 				}
-				res, nextMem := curBlk.AddCall(curMem.ID(), pkg.AddSymbol(mw.targetSym), resTypes, callArgs...)
+				res, nextMem := curBlk.AddCall(curMem.ID(), pkg.InternSymbol(mw.targetSym), resTypes, callArgs...)
 				if len(resTypes) == 0 {
 					valMap[key] = nextMem
 				} else {
@@ -329,7 +329,7 @@ func rebuildWithBimorphicDiamonds(
 						resTypes[ri] = v.Type().TupleElemID(ri)
 					}
 				}
-				res, nextMem := curBlk.AddCall(curMem.ID(), pkg.AddSymbol(sw.specSym), resTypes, remArgs...)
+				res, nextMem := curBlk.AddCall(curMem.ID(), pkg.InternSymbol(sw.specSym), resTypes, remArgs...)
 				if len(resTypes) == 0 {
 					valMap[key] = nextMem
 				} else {
@@ -388,11 +388,11 @@ func cloneSamePkgValue(
 		args[ai] = valMap[uint32(v.ArgID(ai))].ID()
 	}
 	auxSym := goir.SymID(0)
-	if opUsesAuxSym(v.Op()) {
+	if v.Op().UsesAuxSym() {
 		auxSym = v.AuxSym()
 	}
 	auxType := goir.TypeID(0)
-	if opUsesAuxType(v.Op()) {
+	if v.Op().UsesAuxType() {
 		auxType = v.AuxType()
 	}
 	nv := blk.AddOp(v.Op(), v.TypeID(), memID, v.AuxInt(), auxSym, auxType, args...)

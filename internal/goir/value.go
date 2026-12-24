@@ -59,14 +59,27 @@ func (v Value) HasFlag(f ValueFlags) bool { return v.rec().flags&f != 0 }
 func (v Value) AuxInt() int64             { return v.rec().auxInt }
 func (v Value) AuxSym() SymID             { return v.rec().auxSym }
 func (v Value) AuxType() TypeID           { return v.rec().auxType }
-func (v Value) Pos() token.Pos            { return v.rec().pos }
-func (v Value) IsPure() bool              { return v.rec().mem == ssa.NoValue }
-func (v Value) IsMemory() bool            { return v.Valid() && v.Type().IsMemory() }
-func (v Value) IsNoScan() bool            { return v.HasFlag(FlagNoScan) }
-func (v Value) IsInBounds() bool          { return v.HasFlag(FlagInBounds) }
-func (v Value) IsNonNil() bool            { return v.HasFlag(FlagNonNil) }
-func (v Value) UsesDStack() bool          { return v.HasFlag(FlagDStack) }
-func (v Value) SymName() string           { return v.fn.pkg.Symbol(v.rec().auxSym) }
+
+// AuxTypeHandle resolves v.AuxType() against v's owning Package when non-zero
+// and in range.
+func (v Value) AuxTypeHandle() (Type, bool) {
+	if !v.Valid() || v.fn.pkg == nil {
+		return Type{}, false
+	}
+	id := v.rec().auxType
+	if id == 0 || !v.fn.pkg.validTypeID(id) {
+		return Type{}, false
+	}
+	return v.fn.pkg.Type(id), true
+}
+func (v Value) Pos() token.Pos   { return v.rec().pos }
+func (v Value) IsPure() bool     { return v.rec().mem == ssa.NoValue }
+func (v Value) IsMemory() bool   { return v.Valid() && v.Type().IsMemory() }
+func (v Value) IsNoScan() bool   { return v.HasFlag(FlagNoScan) }
+func (v Value) IsInBounds() bool { return v.HasFlag(FlagInBounds) }
+func (v Value) IsNonNil() bool   { return v.HasFlag(FlagNonNil) }
+func (v Value) UsesDStack() bool { return v.HasFlag(FlagDStack) }
+func (v Value) SymName() string  { return v.fn.pkg.Symbol(v.rec().auxSym) }
 
 func (v Value) builder() *FuncBuilder {
 	requireOpenRecord(v.fn)

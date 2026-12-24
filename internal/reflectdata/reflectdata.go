@@ -513,7 +513,7 @@ func (e *emitter) emitCString(sym, text string) string {
 		raw := append([]byte(text), 0)
 		e.addGlobalIfNew(lir.Global{
 			Sym: sym, TypeID: e.cgu.AddArrayType(e.i8T, int64(len(raw))),
-			Linkage: lir.LinkPrivate, Vis: lir.VisHidden, Const: true, Align: 1, Data: raw,
+			Linkage: lir.LinkOnceODR, Vis: lir.VisHidden, Const: true, Align: 1, Data: raw,
 		})
 	}
 	return sym

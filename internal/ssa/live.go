@@ -134,6 +134,29 @@ func BuildLiveness(f FuncView, isTracked func(ValueID) bool) *Liveness {
 		lv.liveIn[bi].Copy(ueVar[bi])
 	}
 
+	// Precompute constant per-predecessor Phi-incoming contributions once before
+	// the backward fixed-point loop to avoid O(P^2) pred-list rescans per iteration.
+	phiOut := make([][]int32, nBlocks)
+	for s := range nBlocks {
+		if len(blockPhis[s]) == 0 {
+			continue
+		}
+		sb := f.BlockView(BlockID(s))
+		for pi := range sb.NumPreds() {
+			p := sb.Pred(pi)
+			if uint64(p) >= uint64(nBlocks) {
+				continue
+			}
+			for _, phiID := range blockPhis[s] {
+				if pi < f.NumValueArgs(phiID) {
+					if argIdx := trackedIdx(f.ValueArg(phiID, pi)); argIdx >= 0 {
+						phiOut[p] = append(phiOut[p], argIdx)
+					}
+				}
+			}
+		}
+	}
+
 	// Compute postorder (reverse RPO) for fast backward fixed-point convergence.
 	dt := domTreeFor(f)
 	rpo := dt.RPO()
@@ -155,23 +178,9 @@ func BuildLiveness(f FuncView, isTracked func(ValueID) bool) *Liveness {
 					continue
 				}
 				tmpOut.Or(tmpOut, lv.liveIn[s])
-				// Add Phi operands specifically matching edges b -> s (handling
-				// degenerate multi-edges where b appears multiple times in s.Preds).
-				if len(blockPhis[s]) > 0 {
-					sb := f.BlockView(s)
-					for pi := range sb.NumPreds() {
-						if sb.Pred(pi) != b {
-							continue
-						}
-						for _, phiID := range blockPhis[s] {
-							if pi < f.NumValueArgs(phiID) {
-								if argIdx := trackedIdx(f.ValueArg(phiID, pi)); argIdx >= 0 {
-									tmpOut.Set(argIdx)
-								}
-							}
-						}
-					}
-				}
+			}
+			for _, argIdx := range phiOut[b] {
+				tmpOut.Set(argIdx)
 			}
 
 			// liveIn[b] = ueVar[b] | (liveOut[b] \ defs[b])

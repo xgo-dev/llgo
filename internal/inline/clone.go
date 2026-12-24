@@ -597,17 +597,17 @@ func cloneInst(
 		args[ai] = valMap[v.ArgID(ai)]
 	}
 	auxSym := goir.SymID(0)
-	if opUsesAuxSym(v.Op()) {
+	if v.Op().UsesAuxSym() {
 		if crossPkg {
-			auxSym = pkg.AddSymbol(v.SymName())
+			auxSym = pkg.InternSymbol(v.SymName())
 		} else {
 			auxSym = v.AuxSym()
 		}
 	}
 	auxType := goir.TypeID(0)
-	if opUsesAuxType(v.Op()) && v.AuxType() != 0 {
+	if v.Op().UsesAuxType() && v.AuxType() != 0 {
 		if crossPkg {
-			t, ok := resolveAuxTypeHandle(srcFn, v)
+			t, ok := v.AuxTypeHandle()
 			if !ok {
 				return ssa.NoValue, nil, fmt.Errorf("inline: cannot resolve auxType %d for %s", v.AuxType(), v.Op())
 			}

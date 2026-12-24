@@ -427,6 +427,15 @@ func TestReflectdataBoxedImplsResolveRealDescriptorsAndDeepTypeKeys(t *testing.T
 		t.Fatalf("expected exactly 1 resolved boxed itab (unresolved missing.Iface skipped), got %d", itabCount)
 	}
 
+	// Verify all globally-named RTTI helper constants ($name/$gcdata/$fields/$methods/$imethods)
+	// use LinkOnceODR+VisHidden (never LinkPrivate) so cross-shard/cross-package linking deduplicates cleanly.
+	for i := range cgu.Globals {
+		g := &cgu.Globals[i]
+		if strings.HasPrefix(g.Sym, "rtti.type.") && g.Linkage != lir.LinkOnceODR {
+			t.Fatalf("global %q has linkage %d, want LinkOnceODR (%d)", g.Sym, g.Linkage, lir.LinkOnceODR)
+		}
+	}
+
 	// Mismatched pkg.AddrSize vs CGU.AddrSize must return an error.
 	pkg4 := goir.NewPackage("example.com/mismatch", 8, 4)
 	pkg4.Freeze()

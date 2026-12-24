@@ -458,7 +458,7 @@ func (e *emitter) emitICmp(fs *funcState, v *lir.Value) error {
 		pred = p
 	} else {
 		var err error
-		pred, err = ICmpPred(v.AuxInt).llvmName()
+		pred, err = icmpLLVMName(ICmpPred(v.AuxInt))
 		if err != nil {
 			return fmt.Errorf("llvm: %s %s: %w", fs.fn.Spec.Sym, v, err)
 		}
@@ -494,7 +494,7 @@ func (e *emitter) emitFCmp(fs *funcState, v *lir.Value) error {
 		pred = p
 	} else {
 		var err error
-		pred, err = FCmpPred(v.AuxInt).llvmName()
+		pred, err = fcmpLLVMName(FCmpPred(v.AuxInt))
 		if err != nil {
 			return fmt.Errorf("llvm: %s %s: %w", fs.fn.Spec.Sym, v, err)
 		}

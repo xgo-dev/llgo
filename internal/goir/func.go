@@ -172,6 +172,52 @@ func (f Func) DomTree() *ssa.DomTree {
 
 // Loops returns the natural loop nesting forest for f. Once f is committed to
 // a Package, the computed forest is lazily cached lock-free and each call
+// HasLoops reports whether f's reachable CFG contains at least one directed
+// cycle without constructing or pinning a DomTree or Loop cache.
+func (f Func) HasLoops() bool {
+	if f.rec == nil || len(f.rec.blocks) == 0 {
+		return false
+	}
+	if lc := f.rec.loopCache.Load(); lc != nil {
+		return len(lc.loops) > 0
+	}
+	n := len(f.rec.blocks)
+	// 0 = unvisited, 1 = on DFS stack, 2 = finished.
+	state := make([]uint8, n)
+	type frame struct {
+		b    ssa.BlockID
+		succ int
+	}
+	stack := make([]frame, 0, min(n, 32))
+	state[0] = 1
+	stack = append(stack, frame{b: 0})
+	for len(stack) > 0 {
+		tos := len(stack) - 1
+		b := stack[tos].b
+		succs := f.rec.blocks[b].succs
+		if idx := stack[tos].succ; idx < len(succs) {
+			stack[tos].succ++
+			next := succs[idx].b
+			if uint64(next) >= uint64(n) {
+				continue
+			}
+			switch state[next] {
+			case 1:
+				return true
+			case 0:
+				state[next] = 1
+				stack = append(stack, frame{b: next})
+			}
+			continue
+		}
+		state[b] = 2
+		stack = stack[:tos]
+	}
+	return false
+}
+
+// Loops returns natural loops in f, lazily computed and cached on committed
+// functions. To preserve read-only immutability on frozen Packages, Loops
 // returns a defensive deep copy of the slice, *ssa.Loop structs, and Parent
 // links so callers cannot mutate or race on shared cache state.
 func (f Func) Loops() []*ssa.Loop {

@@ -248,7 +248,7 @@ func summarizeFunc(p *Package, f Func, maxInlineCost int32, pkgImportsReflect bo
 
 	fs := FuncSummary{
 		Sym:    sym,
-		IsRoot: isInit || isMain || f.IsExported() || p.Policy().SeedAllFuncsInReach(),
+		IsRoot: isMain || f.IsExported() || p.Policy().SeedAllFuncsInReach(),
 	}
 	if pkgImportsReflect {
 		fs.UsesReflect = true
@@ -397,7 +397,7 @@ func summarizeFunc(p *Package, f Func, maxInlineCost int32, pkgImportsReflect bo
 		}
 	}
 
-	fs.HasLoop = len(f.Loops()) > 0
+	fs.HasLoop = f.HasLoops()
 	if fs.HasLoop {
 		inlineCost += 20
 	}

@@ -260,7 +260,9 @@ func computeLiveAfterSite(fn goir.Func, lv *ssa.Liveness, s *siteInfo, isTracked
 	nVals := int32(fn.NumValues())
 	live := bitvec.New(nVals)
 	b := fn.Block(s.block)
-	live.Copy(lv.LiveOut(s.block))
+	lv.ForEachLiveOut(s.block, func(u ssa.ValueID) {
+		live.Set(int32(u))
+	})
 
 	for ci := range b.NumControls() {
 		ctrl := b.Control(ci)

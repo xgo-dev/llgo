@@ -3,7 +3,6 @@ package llvm
 import (
 	"fmt"
 	"runtime"
-	"slices"
 	"strings"
 
 	"github.com/xgo-dev/llgo/target"
@@ -106,90 +105,33 @@ func resolveTarget(spec *target.Spec, addrSize int64) (resolvedTarget, error) {
 }
 
 func resolveTriple(spec *target.Spec, addrSize int64) (string, error) {
-	if spec != nil && strings.TrimSpace(spec.Triple) != "" {
-		return strings.TrimSpace(spec.Triple), nil
+	if spec != nil {
+		if t := spec.EffectiveTriple(); t != "" {
+			// Respect explicit 8-byte addrSize on Wasm specs when Triple was omitted.
+			if strings.TrimSpace(spec.Triple) == "" && addrSize == 8 && strings.HasPrefix(t, "wasm32-") {
+				t = "wasm64-" + strings.TrimPrefix(t, "wasm32-")
+			}
+			return t, nil
+		}
 	}
 
-	var goos, goarch, wasmProfile, wasmProvider string
-	var buildTags []string
+	var goos, goarch string
 	if spec != nil {
 		goos = strings.ToLower(strings.TrimSpace(spec.GOOS))
 		goarch = strings.ToLower(strings.TrimSpace(spec.GOARCH))
-		wasmProfile = strings.ToLower(strings.TrimSpace(spec.WasmProfile))
-		wasmProvider = strings.ToLower(strings.TrimSpace(spec.WasmProvider))
-		buildTags = spec.BuildTags
 	}
-
 	if goos == "" && goarch == "" {
 		hostPtr := int64(^uintptr(0)>>63)*4 + 4
 		if hostPtr == addrSize {
-			goos = runtime.GOOS
-			goarch = runtime.GOARCH
+			hostSpec := &target.Spec{GOOS: runtime.GOOS, GOARCH: runtime.GOARCH}
+			if t := hostSpec.EffectiveTriple(); t != "" {
+				return t, nil
+			}
 		} else if addrSize == 4 {
-			return "i386-unknown-linux-gnu", nil
+			return "i686-unknown-linux-gnu", nil
 		} else {
 			return "x86_64-unknown-linux-gnu", nil
 		}
-	}
-
-	isWasm64 := addrSize == 8 ||
-		wasmProfile == "j64" || wasmProfile == "w64" ||
-		slices.Contains(buildTags, "llgo.wasm.emscripten.memory64")
-
-	switch goos {
-	case "darwin":
-		switch goarch {
-		case "arm64":
-			return "arm64-apple-darwin", nil
-		case "amd64":
-			return "x86_64-apple-darwin", nil
-		}
-	case "linux":
-		switch goarch {
-		case "amd64":
-			return "x86_64-unknown-linux-gnu", nil
-		case "arm64":
-			return "aarch64-unknown-linux-gnu", nil
-		case "386":
-			return "i386-unknown-linux-gnu", nil
-		case "arm":
-			return "armv7-unknown-linux-gnueabihf", nil
-		case "riscv64":
-			return "riscv64-unknown-linux-gnu", nil
-		}
-	case "windows":
-		switch goarch {
-		case "amd64":
-			return "x86_64-pc-windows-msvc", nil
-		case "arm64":
-			return "aarch64-pc-windows-msvc", nil
-		case "386":
-			return "i386-pc-windows-msvc", nil
-		}
-	case "wasip1", "wasi":
-		if isWasm64 {
-			return "wasm64-unknown-wasip1", nil
-		}
-		return "wasm32-unknown-wasip1", nil
-	case "js":
-		isEmsc := wasmProvider == "emscripten" || slices.Contains(buildTags, "llgo.wasm.emscripten")
-		if isWasm64 {
-			if isEmsc {
-				return "wasm64-unknown-emscripten", nil
-			}
-			return "wasm64-unknown-unknown", nil
-		}
-		if isEmsc {
-			return "wasm32-unknown-emscripten", nil
-		}
-		return "wasm32-unknown-unknown", nil
-	}
-
-	if goarch == "wasm" {
-		if isWasm64 {
-			return "wasm64-unknown-unknown", nil
-		}
-		return "wasm32-unknown-unknown", nil
 	}
 
 	return "", fmt.Errorf("llvm: cannot derive LLVM triple from GOOS=%q GOARCH=%q", goos, goarch)
