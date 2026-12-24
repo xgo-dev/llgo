@@ -17,7 +17,7 @@ import (
 )
 
 func TestDiskCacheTwoTierPublishAndVerify(t *testing.T) {
-	dir := t.TempDir()
+	dir := filepath.Join(t.TempDir(), "cache")
 	now := time.Unix(1_700_000_000, 0)
 	dc, err := OpenDiskCache(dir, DiskCacheOptions{
 		Now: func() time.Time { return now },
@@ -110,7 +110,7 @@ func TestDiskCacheTwoTierPublishAndVerify(t *testing.T) {
 }
 
 func TestDiskCacheGetOrBuildSharedInProcess(t *testing.T) {
-	dc, err := OpenDiskCache(t.TempDir(), DiskCacheOptions{})
+	dc, err := OpenDiskCache(filepath.Join(t.TempDir(), "cache"), DiskCacheOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -191,7 +191,7 @@ func TestDiskCacheCrossProcessSharedLock(t *testing.T) {
 	if err != nil {
 		t.Skipf("os.Executable unavailable: %v", err)
 	}
-	cacheDir := t.TempDir()
+	cacheDir := filepath.Join(t.TempDir(), "cache")
 	counterFile := filepath.Join(t.TempDir(), "builds.log")
 
 	const procs = 4
@@ -227,7 +227,7 @@ func TestDiskCacheCrossProcessSharedLock(t *testing.T) {
 }
 
 func TestDiskCacheTrimAndPublishFile(t *testing.T) {
-	dir := t.TempDir()
+	dir := filepath.Join(t.TempDir(), "cache")
 	curTime := time.Unix(1_700_000_000, 0)
 	dc, err := OpenDiskCache(dir, DiskCacheOptions{
 		MtimeInterval: 1 * time.Hour,

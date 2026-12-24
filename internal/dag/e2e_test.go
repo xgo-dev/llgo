@@ -92,7 +92,7 @@ func runNativeBinary(t *testing.T, binPath string) string {
 // main (zero runtime.c, zero main.c), links natively, executes, and checks output.
 func TestE2E_NativeCompileLinkRun_MultiPkg(t *testing.T) {
 	spec, be := requireNativeToolchain(t)
-	drv := newTestDriver(t, be, t.TempDir())
+	drv := newTestDriver(t, be, filepath.Join(t.TempDir(), "cache"))
 
 	modDir := t.TempDir()
 	writeTestFile(t, modDir, "go.mod", "module example.com/e2e\n\ngo 1.24\n")
@@ -235,7 +235,7 @@ func main() {
 // consecutively with `-ldflags -X` values A -> B -> A against one warm cache.
 func TestE2E_LDFlagsX_ConsecutiveWarmBuilds(t *testing.T) {
 	spec, be := requireNativeToolchain(t)
-	drv := newTestDriver(t, be, t.TempDir())
+	drv := newTestDriver(t, be, filepath.Join(t.TempDir(), "cache"))
 
 	modDir := t.TempDir()
 	writeTestFile(t, modDir, "go.mod", "module example.com/xapp\n\ngo 1.24\n")
@@ -296,7 +296,7 @@ func main() {
 // and warm in-place entry edit builds plus Chrome trace stage timings.
 func TestE2E_WarmEntryEdit_PlanCacheHitAndStageTimings(t *testing.T) {
 	spec, be := requireNativeToolchain(t)
-	drv := newTestDriver(t, be, t.TempDir())
+	drv := newTestDriver(t, be, filepath.Join(t.TempDir(), "cache"))
 
 	modDir := t.TempDir()
 	writeTestFile(t, modDir, "go.mod", "module example.com/warmapp\n\ngo 1.24\n")
@@ -524,7 +524,7 @@ func measureObjectTextBytes(t *testing.T, objBytes []byte) (totalObj int, textBy
 // shrink-wrapped shadow GC, small-callee inlining, and 2-symbol stackless coro.
 func TestE2E_PreciseShadowGC_And_Coro2Symbol_Measurements(t *testing.T) {
 	spec, be := requireNativeToolchain(t)
-	drv := newTestDriver(t, be, t.TempDir())
+	drv := newTestDriver(t, be, filepath.Join(t.TempDir(), "cache"))
 
 	modDir := t.TempDir()
 	writeTestFile(t, modDir, "go.mod", "module example.com/measure\n\ngo 1.24\n")

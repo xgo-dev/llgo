@@ -29,7 +29,7 @@ func TestE2E_HybridCGUShardingParallelBuildAndWarmEdit(t *testing.T) {
 	}
 
 	modDir := t.TempDir()
-	cacheDir := t.TempDir()
+	cacheDir := filepath.Join(t.TempDir(), "cache")
 	outBin := filepath.Join(t.TempDir(), "sharded-app")
 
 	writeSrc := func(f00Delta int) {

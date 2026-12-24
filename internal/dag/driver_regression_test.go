@@ -74,7 +74,7 @@ func cguMainCallOrder(cgu *lir.CGU) []string {
 // Build 3 succeeds cleanly without ever observing ctx2's cancellation.
 func TestRegression_WarmL2CacheDoesNotCaptureStaleContext(t *testing.T) {
 	spec, be := requireNativeToolchain(t)
-	cacheDir := t.TempDir()
+	cacheDir := filepath.Join(t.TempDir(), "cache")
 	modDir := t.TempDir()
 
 	writeTestFile(t, modDir, "go.mod", "module example.com/stalectx\n\ngo 1.24\n")
@@ -156,7 +156,7 @@ func TestRegression_WarmL2CacheDoesNotCaptureStaleContext(t *testing.T) {
 // and forces CGo + Stage 2 + L3 recompilation with the updated header constant.
 func TestRegression_SiblingHeaderEditInvalidatesSourceDigest(t *testing.T) {
 	spec, be := requireNativeToolchain(t)
-	drv := newTestDriver(t, be, t.TempDir())
+	drv := newTestDriver(t, be, filepath.Join(t.TempDir(), "cache"))
 	modDir := t.TempDir()
 
 	writeTestFile(t, modDir, "go.mod", "module example.com/hdrtest\n\ngo 1.24\n")
@@ -272,7 +272,7 @@ func TestRegression_LTOEmitsBitcodeOnceWithoutDoubleCompile(t *testing.T) {
 			rec := &recordingLTOBackend{}
 			drv, err := dag.NewDriver(dag.DriverConfig{
 				Backend:  rec,
-				CacheDir: t.TempDir(),
+				CacheDir: filepath.Join(t.TempDir(), "cache"),
 			})
 			if err != nil {
 				t.Fatalf("NewDriver: %v", err)
@@ -312,7 +312,7 @@ func TestRegression_LTOEmitsBitcodeOnceWithoutDoubleCompile(t *testing.T) {
 //   - Driver.Test returns ErrTestNotImplemented cleanly;
 //   - Unsupported -cover and -pgo flags fail explicitly instead of being ignored.
 func TestRegression_DriverFlagsTestAndTrim(t *testing.T) {
-	cacheDir := t.TempDir()
+	cacheDir := filepath.Join(t.TempDir(), "cache")
 	rec := &recordingLTOBackend{}
 	drv, err := dag.NewDriver(dag.DriverConfig{
 		Backend:  rec,
@@ -345,7 +345,7 @@ func TestRegression_DriverFlagsTestAndTrim(t *testing.T) {
 func TestRegression_RelativeDirAndOutputPathHitsL4Cache(t *testing.T) {
 	spec, be := requireNativeToolchain(t)
 	rootDir := t.TempDir()
-	cacheDir := t.TempDir()
+	cacheDir := filepath.Join(t.TempDir(), "cache")
 	subDir := filepath.Join(rootDir, "submod")
 
 	writeTestFile(t, subDir, "go.mod", "module example.com/relout\n\ngo 1.24\n")
@@ -417,7 +417,7 @@ func TestRegression_RelativeDirAndOutputPathHitsL4Cache(t *testing.T) {
 // inits on both cold and warm-runtime-cache builds.
 func TestRegression_SynthesizedRuntimeInitCalledByEntryMain(t *testing.T) {
 	spec, be := requireNativeToolchain(t)
-	cacheDir := t.TempDir()
+	cacheDir := filepath.Join(t.TempDir(), "cache")
 	modDir := t.TempDir()
 
 	writeTestFile(t, modDir, "go.mod", "module example.com/synthrtinit\n\ngo 1.24\n")

@@ -157,7 +157,7 @@ func TestEffectiveOverlayMapPropagatesError(t *testing.T) {
 	}
 	drv, err := NewDriver(DriverConfig{
 		Backend:  &stubUnitBackend{},
-		CacheDir: t.TempDir(),
+		CacheDir: filepath.Join(t.TempDir(), "cache"),
 	})
 	if err != nil {
 		t.Fatalf("NewDriver: %v", err)
@@ -190,7 +190,7 @@ func TestEffectiveOverlayMapPropagatesError(t *testing.T) {
 func TestDriverMemoryBudgetDefaultsAndDisableSentinel(t *testing.T) {
 	drvDefault, err := NewDriver(DriverConfig{
 		Backend:  &stubUnitBackend{},
-		CacheDir: t.TempDir(),
+		CacheDir: filepath.Join(t.TempDir(), "cache"),
 	})
 	if err != nil {
 		t.Fatalf("NewDriver(default): %v", err)
@@ -207,7 +207,7 @@ func TestDriverMemoryBudgetDefaultsAndDisableSentinel(t *testing.T) {
 
 	drvDisabled, err := NewDriver(DriverConfig{
 		Backend:  &stubUnitBackend{},
-		CacheDir: t.TempDir(),
+		CacheDir: filepath.Join(t.TempDir(), "cache"),
 		Memory: MemoryBudget{
 			PackageCacheBytes: -1,
 			PlanCacheBytes:    -1,
@@ -301,7 +301,7 @@ func TestOpenDiskCacheSecurityAndDefaultCacheDir(t *testing.T) {
 func TestResolveNativeToolchainCacheKeyAndNoDegradedCaching(t *testing.T) {
 	drv, err := NewDriver(DriverConfig{
 		Backend:  &stubUnitBackend{},
-		CacheDir: t.TempDir(),
+		CacheDir: filepath.Join(t.TempDir(), "cache"),
 	})
 	if err != nil {
 		t.Fatalf("NewDriver: %v", err)
@@ -369,7 +369,7 @@ func TestMakeBodyReaderPropagatesMaterializeError(t *testing.T) {
 	}
 	drv, err := NewDriver(DriverConfig{
 		Backend:  &stubUnitBackend{},
-		CacheDir: t.TempDir(),
+		CacheDir: filepath.Join(t.TempDir(), "cache"),
 	})
 	if err != nil {
 		t.Fatalf("NewDriver: %v", err)
@@ -429,7 +429,7 @@ func TestDriverSharedGorootSourceImporter(t *testing.T) {
 
 	drv, err := NewDriver(DriverConfig{
 		Backend:  &stubUnitBackend{},
-		CacheDir: t.TempDir(),
+		CacheDir: filepath.Join(t.TempDir(), "cache"),
 	})
 	if err != nil {
 		t.Fatalf("NewDriver: %v", err)
@@ -504,7 +504,7 @@ func TestCompileReachableCGUsSingleDAGNoPhaseBarrier(t *testing.T) {
 
 	drv, err := NewDriver(DriverConfig{
 		Backend:  be,
-		CacheDir: t.TempDir(),
+		CacheDir: filepath.Join(t.TempDir(), "cache"),
 	})
 	if err != nil {
 		t.Fatalf("NewDriver: %v", err)

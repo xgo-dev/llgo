@@ -120,7 +120,7 @@ func main() {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			drv := newTestDriver(t, be, t.TempDir())
+			drv := newTestDriver(t, be, filepath.Join(t.TempDir(), "cache"))
 			modDir := t.TempDir()
 			writeTestFile(t, modDir, "go.mod", "module example.com/spec-"+tc.name+"\n\ngo 1.24\n")
 			writeTestFile(t, modDir, "main.go", tc.mainSrc)
@@ -175,7 +175,7 @@ func main() {
 // through Stage 1.5 internal/cgo and Stages 2-7, links natively, and runs it.
 func TestE2E_Stage15_CGo_DirectABI_NativeRun(t *testing.T) {
 	spec, be := requireNativeToolchain(t)
-	drv := newTestDriver(t, be, t.TempDir())
+	drv := newTestDriver(t, be, filepath.Join(t.TempDir(), "cache"))
 
 	modDir := t.TempDir()
 	writeTestFile(t, modDir, "go.mod", "module example.com/cgodemo\n\ngo 1.24\n")
@@ -247,7 +247,7 @@ func TestE2E_Stage7_Plan9Asm_NativeRun(t *testing.T) {
 	if spec.GOARCH != "arm64" && spec.GOARCH != "amd64" {
 		t.Skipf("plan9asm native test requires arm64 or amd64 host, got %s", spec.GOARCH)
 	}
-	drv := newTestDriver(t, be, t.TempDir())
+	drv := newTestDriver(t, be, filepath.Join(t.TempDir(), "cache"))
 
 	modDir := t.TempDir()
 	writeTestFile(t, modDir, "go.mod", "module example.com/asmdemo\n\ngo 1.24\n")
@@ -362,7 +362,7 @@ func TestE2E_RealRepoDemos_GoParity(t *testing.T) {
 	if err != nil {
 		t.Fatalf("resolve repo root: %v", err)
 	}
-	drv := newTestDriver(t, be, t.TempDir())
+	drv := newTestDriver(t, be, filepath.Join(t.TempDir(), "cache"))
 
 	cases := []struct {
 		name   string
