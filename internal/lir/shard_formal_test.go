@@ -490,3 +490,119 @@ func TestFormalGroup2_DeterministicHybridCGUSharding(t *testing.T) {
 		}
 	})
 }
+
+func TestShardCGU_BlockBackpointerDebugInfoAndPhysVec(t *testing.T) {
+	cgu := lir.NewCGU("example.com/debugvec", 8)
+	i32 := cgu.AddType(lir.PhysI32, 4, 4)
+	i64 := cgu.AddType(lir.PhysI64, 8, 8)
+	vec4 := cgu.AddVecType(i32, 4)
+
+	var subprograms []lir.DebugSubprogram
+	for i := range 8 {
+		sym := fmt.Sprintf("example.com/debugvec.Fn%d", i)
+		f := cgu.AddFunc(lir.FuncSpec{
+			Sym:     sym,
+			Linkage: lir.LinkExternal,
+			Sig:     lir.FuncSig{Params: []lir.ParamSpec{{TypeID: i64}}, Results: []lir.TypeID{i64}},
+		})
+		b := f.AddBlock()
+		p := f.AddValue(b, lir.OpParam, i64, 0, "")
+		v := f.AddValue(b, lir.OpConstZero, vec4, 0, "")
+		_ = v
+		c := f.AddValue(b, lir.OpConstInt, i64, int64(i+1), "")
+		s := f.AddValue(b, lir.OpIAdd, i64, 0, "", p, c)
+		f.SetBlock(b, lir.BlockRet, []ssa.ValueID{s}, nil)
+
+		subprograms = append(subprograms, lir.DebugSubprogram{
+			Sym:         sym,
+			LinkageName: sym,
+			IsDefined:   true,
+			FrameSize:   16,
+			Line:        uint32(10 + i),
+			Vars: []lir.DebugVar{
+				{Name: "p", TypeID: i64, ArgIdx: 1, LocKind: lir.DebugLocValue, ValueID: p},
+				{Name: "vec", TypeID: vec4, LocKind: lir.DebugLocStack, Offset: 0},
+			},
+			InlSites: []lir.DebugInlSite{
+				{CalleeSym: "example.com/debugvec.inlineHelper", CallVal: s, Line: uint32(12 + i)},
+			},
+		})
+	}
+
+	cgu.Debug = &lir.DebugInfo{
+		Producer:     "llgo-newgen",
+		UnitName:     cgu.ID,
+		Triple:       "arm64-apple-macosx14.0.0",
+		GOOS:         "darwin",
+		GOARCH:       "arm64",
+		AddrSize:     8,
+		DWARFVersion: 5,
+		Subprograms:  subprograms,
+	}
+
+	opts := lir.ShardOptions{
+		TargetShardWeight: 1,
+		SoloFuncWeight:    1000,
+		MinFuncsToShard:   2,
+		FixedBuckets:      2,
+	}
+	shards, err := lir.ShardCGU(cgu, opts)
+	if err != nil {
+		t.Fatalf("ShardCGU with DebugInfo+PhysVec failed: %v", err)
+	}
+	if len(shards) < 2 {
+		t.Fatalf("expected >= 2 shards, got %d", len(shards))
+	}
+	if err := verifyShardPartitionIndependently(cgu, shards, 64); err != nil {
+		t.Fatalf("verifyShardPartitionIndependently failed: %v", err)
+	}
+
+	seenDebug := make(map[string]bool)
+	for _, sc := range shards {
+		if sc.Debug == nil {
+			t.Fatalf("shard %q lost DebugInfo", sc.ID)
+		}
+		if sc.Debug.UnitName != sc.ID {
+			t.Fatalf("shard %q Debug.UnitName = %q, want %q", sc.ID, sc.Debug.UnitName, sc.ID)
+		}
+		for _, sp := range sc.Debug.Subprograms {
+			if seenDebug[sp.Sym] {
+				t.Fatalf("duplicate debug subprogram %q across shards", sp.Sym)
+			}
+			seenDebug[sp.Sym] = true
+			if fn := sc.Func(sp.Sym); fn == nil || fn.NumBlocks() == 0 {
+				t.Fatalf("shard %q debug subprogram %q does not match owned defined func", sc.ID, sp.Sym)
+			}
+		}
+		// Exercise Block.Value(i), which dereferences Block.fn (must be wired to cloned *Func).
+		for _, f := range sc.Funcs {
+			for bi := range f.NumBlocks() {
+				blk := f.Block(ssa.BlockID(bi))
+				for vi := range blk.NumValues() {
+					val := blk.Value(vi)
+					if val == nil || val.ID != blk.ValueID(vi) {
+						t.Fatalf("shard %q func %q block %d Value(%d) invalid", sc.ID, f.Spec.Sym, bi, vi)
+					}
+				}
+			}
+		}
+	}
+	if len(seenDebug) != 8 {
+		t.Fatalf("expected 8 debug subprograms partitioned across shards, got %d", len(seenDebug))
+	}
+
+	// Dropping DebugInfo must change shard hashes so -g toggles invalidate object cache keys.
+	cgu.Debug = nil
+	noDbgShards, err := lir.ShardCGU(cgu, opts)
+	if err != nil {
+		t.Fatalf("ShardCGU without DebugInfo failed: %v", err)
+	}
+	if len(noDbgShards) != len(shards) {
+		t.Fatalf("shard count changed without DebugInfo: %d vs %d", len(noDbgShards), len(shards))
+	}
+	for i := range shards {
+		if shards[i].Hash == noDbgShards[i].Hash {
+			t.Fatalf("shard %q hash unchanged when DebugInfo toggled", shards[i].ID)
+		}
+	}
+}

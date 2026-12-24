@@ -2,8 +2,6 @@ package lir
 
 import (
 	"cmp"
-	"crypto/sha256"
-	"encoding/binary"
 	"fmt"
 	"hash/fnv"
 	"slices"
@@ -410,6 +408,11 @@ func ShardCGU(cgu *CGU, opts ShardOptions) ([]*CGU, error) {
 			}
 		}
 
+		// Filter and remap optional DWARF DebugInfo to functions present in this shard.
+		if cgu.Debug != nil {
+			sc.Debug = filterShardDebug(cgu.Debug, sc, tr)
+		}
+
 		if err := sc.Verify(); err != nil {
 			return nil, fmt.Errorf("lir: shard %q failed Verify: %w", sc.ID, err)
 		}
@@ -487,15 +490,7 @@ func (tr *typeRemapper) remap(oldID TypeID) TypeID {
 		newID = tr.dst.AddArrayType(elem, r.arrayLen)
 	case PhysVec:
 		elem := tr.remap(r.elemID)
-		newID = TypeID(len(tr.dst.types))
-		tr.dst.types = append(tr.dst.types, physTypeRecord{
-			id:       newID,
-			kind:     PhysVec,
-			size:     r.size,
-			align:    r.align,
-			elemID:   elem,
-			arrayLen: r.arrayLen,
-		})
+		newID = tr.dst.AddVecType(elem, r.arrayLen)
 	case PhysStruct:
 		fields := make([]TypeID, len(r.fields))
 		for i, fid := range r.fields {
@@ -534,6 +529,7 @@ func cloneFuncBody(dst *CGU, src *Func, spec FuncSpec, tr *typeRemapper) *Func {
 		sb := &src.blocks[i]
 		nf.blocks[i] = Block{
 			id:       sb.id,
+			fn:       nf,
 			preds:    slices.Clone(sb.preds),
 			succs:    slices.Clone(sb.succs),
 			values:   slices.Clone(sb.values),
@@ -555,127 +551,47 @@ func cloneFuncBody(dst *CGU, src *Func, spec FuncSpec, tr *typeRemapper) *Func {
 	return nf
 }
 
-// ComputeHash computes the canonical SHA-256 content digest of c (covering ID,
-// AddrSize, physical types, globals, relocs, and all function signatures/bodies).
-func (c *CGU) ComputeHash() [32]byte {
-	h := sha256.New()
-	var buf [8]byte
-	writeU64 := func(v uint64) {
-		binary.LittleEndian.PutUint64(buf[:], v)
-		h.Write(buf[:])
-	}
-	writeStr := func(s string) {
-		writeU64(uint64(len(s)))
-		h.Write([]byte(s))
-	}
-
-	h.Write([]byte("llgo-lir-cgu-v2\x00"))
-	writeStr(c.ID)
-	writeU64(uint64(c.AddrSize))
-	writeU64(uint64(len(c.types)))
-	for ti := range len(c.types) {
-		r := &c.types[ti]
-		writeU64(uint64(r.kind))
-		writeU64(uint64(r.size))
-		writeU64(uint64(r.align))
-		writeU64(uint64(r.elemID))
-		writeU64(uint64(r.arrayLen))
-		if r.packed {
-			writeU64(1)
-		} else {
-			writeU64(0)
-		}
-		writeU64(uint64(len(r.fields)))
-		for _, fid := range r.fields {
-			writeU64(uint64(fid))
+func filterShardDebug(src *DebugInfo, sc *CGU, tr *typeRemapper) *DebugInfo {
+	hasFunc := make(map[string]bool, len(sc.Funcs))
+	isDefined := make(map[string]bool, len(sc.Funcs))
+	for _, f := range sc.Funcs {
+		hasFunc[f.Spec.Sym] = true
+		if f.NumBlocks() > 0 {
+			isDefined[f.Spec.Sym] = true
 		}
 	}
-	writeU64(uint64(len(c.Globals)))
-	for i := range c.Globals {
-		g := &c.Globals[i]
-		writeStr(g.Sym)
-		writeU64(uint64(g.TypeID))
-		writeU64(uint64(g.Linkage))
-		writeU64(uint64(g.Vis))
-		writeU64(uint64(g.TLSModel))
-		writeU64(uint64(g.Align))
-		if g.Const {
-			writeU64(1)
-		} else {
-			writeU64(0)
-		}
-		writeStr(g.Section)
-		writeU64(uint64(len(g.Data)))
-		h.Write(g.Data)
-		writeU64(uint64(len(g.Relocs)))
-		for _, rel := range g.Relocs {
-			writeU64(uint64(rel.Offset))
-			writeStr(rel.Sym)
-			writeU64(uint64(rel.Addend))
-			writeU64(uint64(rel.Kind))
-		}
+	out := &DebugInfo{
+		Producer:     src.Producer,
+		UnitName:     sc.ID,
+		Triple:       src.Triple,
+		GOOS:         src.GOOS,
+		GOARCH:       src.GOARCH,
+		AddrSize:     src.AddrSize,
+		DWARFVersion: src.DWARFVersion,
+		SplitDWARF:   src.SplitDWARF,
+		UseDWARFEH:   src.UseDWARFEH,
 	}
-	writeU64(uint64(len(c.Funcs)))
-	for _, f := range c.Funcs {
-		writeStr(f.Spec.Sym)
-		writeU64(uint64(f.Spec.Linkage))
-		writeU64(uint64(f.Spec.Vis))
-		writeU64(uint64(f.Spec.Attr))
-		writeU64(uint64(f.Spec.Section.Kind))
-		writeU64(uint64(f.Spec.Section.Priority))
-		writeStr(f.Spec.Section.Name)
-		writeStr(f.Spec.Platform.WasmImportMod)
-		writeStr(f.Spec.Platform.WasmImportName)
-		writeStr(f.Spec.Platform.WasmExportName)
-		writeStr(f.Spec.Platform.TargetFeatures)
-		writeU64(uint64(f.Spec.Sig.CallConv))
-		if f.Spec.Sig.Variadic {
-			writeU64(1)
-		} else {
-			writeU64(0)
-		}
-		writeU64(uint64(len(f.Spec.Sig.Params)))
-		for _, p := range f.Spec.Sig.Params {
-			writeU64(uint64(p.TypeID))
-			writeU64(uint64(p.Attr))
-			writeU64(uint64(p.ByValSize))
-		}
-		writeU64(uint64(len(f.Spec.Sig.Results)))
-		for _, r := range f.Spec.Sig.Results {
-			writeU64(uint64(r))
-		}
-		writeU64(uint64(f.NumBlocks()))
-		for bi := range f.NumBlocks() {
-			b := f.Block(ssa.BlockID(bi))
-			writeU64(uint64(b.Kind()))
-			writeU64(uint64(b.NumValues()))
-			for vi := range b.NumValues() {
-				v := f.Value(b.ValueID(vi))
-				writeU64(uint64(v.Op))
-				writeU64(uint64(v.TypeID))
-				writeU64(uint64(v.AuxInt))
-				writeStr(v.AuxSym)
-				writeU64(uint64(v.Flags))
-				writeU64(uint64(v.NumArgs()))
-				for ai := range v.NumArgs() {
-					writeU64(uint64(v.ArgID(ai)))
-				}
+	for i := range src.Subprograms {
+		sp := &src.Subprograms[i]
+		// Attach a defined subprogram only to the shard that owns its body;
+		// attach declaration-only subprograms if present in this shard.
+		if sp.IsDefined {
+			if !isDefined[sp.Sym] {
+				continue
 			}
-			writeU64(uint64(b.NumControls()))
-			for ci := range b.NumControls() {
-				writeU64(uint64(b.Control(ci)))
-			}
-			writeU64(uint64(b.NumSuccs()))
-			for si := range b.NumSuccs() {
-				writeU64(uint64(b.Succ(si)))
-			}
-			writeU64(uint64(b.NumSwitchCases()))
-			for ci := range b.NumSwitchCases() {
-				writeU64(uint64(b.SwitchCase(ci)))
+		} else if !hasFunc[sp.Sym] {
+			continue
+		}
+		cp := *sp
+		if len(sp.Vars) > 0 {
+			cp.Vars = make([]DebugVar, len(sp.Vars))
+			for vi, dv := range sp.Vars {
+				dv.TypeID = tr.remap(dv.TypeID)
+				cp.Vars[vi] = dv
 			}
 		}
+		cp.InlSites = slices.Clone(sp.InlSites)
+		out.Subprograms = append(out.Subprograms, cp)
 	}
-	var out [32]byte
-	h.Sum(out[:0])
 	return out
 }
