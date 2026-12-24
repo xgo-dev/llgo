@@ -621,24 +621,20 @@ func (d *Driver) compileStage12Package(
 
 // materializeGoIR lazily builds and caches the frozen Stage 2 *goir.Package for
 // pkgPath using the CURRENT build's live ctx, cfg, and prep (never stale closures).
-func (d *Driver) materializeGoIR(
-	ctx context.Context,
-	cfg build.Config,
-	prep *preparedBuild,
-	pkgPath string,
-	diskCache *DiskCache,
-) (*goir.Package, error) {
+func (d *Driver) materializeGoIR(ctx context.Context, cfg build.Config, prep *preparedBuild, pkgPath string, diskCache *DiskCache) (*goir.Package, error) {
 	l2 := prep.l2ByPkg[pkgPath]
 	if l2 == nil {
 		return nil, fmt.Errorf("dag: missing l2Entry for %s", pkgPath)
 	}
 	l2.pkgMu.Lock()
-	defer l2.pkgMu.Unlock()
 	if l2.pkg != nil {
-		return l2.pkg, nil
+		p := l2.pkg
+		l2.pkgMu.Unlock()
+		return p, nil
 	}
 	node := prep.nodeByPkg[pkgPath]
 	if node == nil {
+		l2.pkgMu.Unlock()
 		return nil, fmt.Errorf("dag: missing graph node for %s", pkgPath)
 	}
 	_, builtL2, _, _, err := d.compileStage12Package(
@@ -646,6 +642,7 @@ func (d *Driver) materializeGoIR(
 		node, pkgPath, l2.srcDigest, l2.l2Key, prep.depExportsFor(pkgPath), nil, 0,
 	)
 	if err != nil {
+		l2.pkgMu.Unlock()
 		return nil, err
 	}
 	l2.pkg = builtL2.pkg
@@ -661,23 +658,18 @@ func (d *Driver) materializeGoIR(
 	if len(l2.asmSymAliases) == 0 && len(builtL2.asmSymAliases) > 0 {
 		l2.asmSymAliases = builtL2.asmSymAliases
 	}
-	saveDiskL2Summary(diskCache, l2.l2Key, builtL2.rawSummaryBytes)
-	saveDiskL2ExportIR(diskCache, l2.l2Key, builtL2.pkg)
-	return l2.pkg, nil
+	pkg := l2.pkg
+	rawSum := builtL2.rawSummaryBytes
+	l2Key := l2.l2Key
+	l2.pkgMu.Unlock()
+	saveDiskL2Summary(diskCache, l2Key, rawSum)
+	saveDiskL2ExportIR(diskCache, l2Key, pkg)
+	return pkg, nil
 }
 
-// loadExportGoIR returns a frozen *goir.Package sufficient for cross-package
-// Stage 4 BodyReader lookups (inline candidate bodies + defined function
-// signatures). It prefers in-memory l2.pkg / l2.exportPkg and the compact
-// on-disk L2 exported-bodies snapshot before falling back to full Stage 1-2
-// source materialization.
-func (d *Driver) loadExportGoIR(
-	ctx context.Context,
-	cfg build.Config,
-	prep *preparedBuild,
-	pkgPath string,
-	diskCache *DiskCache,
-) (*goir.Package, error) {
+// loadExportGoIR returns a frozen *goir.Package for cross-package Stage 4
+// BodyReader lookups, preferring in-memory/on-disk L2 exported-bodies snapshots.
+func (d *Driver) loadExportGoIR(ctx context.Context, cfg build.Config, prep *preparedBuild, pkgPath string, diskCache *DiskCache) (*goir.Package, error) {
 	l2 := prep.l2ByPkg[pkgPath]
 	if l2 == nil {
 		return nil, fmt.Errorf("dag: missing l2Entry for %s", pkgPath)
@@ -708,13 +700,7 @@ func (d *Driver) loadExportGoIR(
 	return d.materializeGoIR(ctx, cfg, prep, pkgPath, diskCache)
 }
 
-func (d *Driver) ensureRawSummary(
-	ctx context.Context,
-	cfg build.Config,
-	prep *preparedBuild,
-	pkgPath string,
-	diskCache *DiskCache,
-) ([]byte, error) {
+func (d *Driver) ensureRawSummary(ctx context.Context, cfg build.Config, prep *preparedBuild, pkgPath string, diskCache *DiskCache) ([]byte, error) {
 	l2 := prep.l2ByPkg[pkgPath]
 	if l2 == nil {
 		return nil, fmt.Errorf("dag: missing l2Entry for %s", pkgPath)

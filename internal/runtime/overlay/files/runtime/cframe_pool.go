@@ -4,12 +4,15 @@ package runtime
 
 import "unsafe"
 
-// O(1) size-classed Per-G coroutine frame (cframe) pool with out-of-order slot
-// reuse and empty-chunk recycling (Proposal 03, section 3.4).
+// O(1) size-classed coroutine frame (cframe) pool with out-of-order slot reuse
+// and empty-chunk recycling (Proposal 03, section 3.4).
 //
-// Eligible small coroutine frames (<= 512 bytes) allocate from 4 KiB aligned
-// chunks across 5 power-of-two size classes (32, 64, 128, 256, 512 bytes).
-// Larger frames fall back to rtAllocZeroed on the main heap.
+// In the current single-threaded scheduler this pool is process-global and
+// backs runtime leaf coroutine frames (<= 512 bytes across 5 power-of-two size
+// classes: 32, 64, 128, 256, 512 bytes in 4 KiB aligned chunks), while compiled
+// coroutine frames allocate from the slab pool in alloc.go; per-G/per-P pool
+// sharding attaches when multi-M scheduling is enabled.
+// Larger leaf frames fall back to rtAllocZeroed on the main heap.
 
 const (
 	cframeChunkSize      uintptr = 4096

@@ -57,9 +57,10 @@ func TestNativeSchedChanTimerNetpollExecution(t *testing.T) {
 		t.Skip("host clang not available")
 	}
 
+	rtObj := compileHostFreestandingRuntimeObj(t, be)
+
 	t.Run("SchedulerChannelsSelectTimersKqueue", func(t *testing.T) {
-		objBytes := compileHostFreestandingRuntimeObj(t, be)
-		out := runNativeCHarness(t, be.ClangPath(), objBytes, schedNetpollHarnessC, false)
+		out := runNativeCHarness(t, be.ClangPath(), rtObj, schedNetpollHarnessC, false)
 		t.Logf("native scheduler/chan/select/timer/netpoll output:\n%s", strings.TrimSpace(out))
 		for _, want := range []string{
 			"PASS unbuffered_pingpong",
@@ -72,6 +73,26 @@ func TestNativeSchedChanTimerNetpollExecution(t *testing.T) {
 			if !strings.Contains(out, want) {
 				t.Fatalf("missing expected pass marker %q in output:\n%s", want, out)
 			}
+		}
+	})
+
+	t.Run("BlockForeverMainGAndSemaFIFO", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			call string
+		}{
+			{"empty_select", "rt_selectgo(NULL, 0);"},
+			{"nil_chanrecv", "rt_chanrecv(NULL, NULL, 1);"},
+			{"nil_chansend", "rt_chansend(NULL, NULL, 1);"},
+		} {
+			out := runNativeCHarness(t, be.ClangPath(), rtObj, blockForeverHarnessC(tc.call), false)
+			if !strings.Contains(out, "PASS bg_ran_exit0") {
+				t.Fatalf("%s on mainG did not run background goroutine:\n%s", tc.name, out)
+			}
+		}
+		out := runNativeCHarness(t, be.ClangPath(), rtObj, semaFIFOHarnessC, false)
+		if !strings.Contains(out, "PASS sema_fifo=1,2,3,4") {
+			t.Fatalf("contended FIFO semaphore wakeup mismatch:\n%s", out)
 		}
 	})
 
@@ -95,7 +116,6 @@ func TestNativeSchedChanTimerNetpollExecution(t *testing.T) {
 	})
 
 	t.Run("Stage5StacklessCoroAndIterPullExecution", func(t *testing.T) {
-		rtObj := compileHostFreestandingRuntimeObj(t, be)
 		coroObj := compileHostStage5CoroProbeObj(t, be)
 		out := runNativeCHarnessObjs(t, be.ClangPath(), [][]byte{rtObj, coroObj}, stage5CoroProbeHarnessC, false)
 		t.Logf("native Stage 5 stackless coro & newcoro/coroswitch output:\n%s", strings.TrimSpace(out))
@@ -508,6 +528,122 @@ int main(void) {
 	close(fds[0]);
 	close(fds[1]);
 	printf("PASS stdlib_internal_poll_hooks\n");
+	return 0;
+}
+`
+
+func blockForeverHarnessC(blockCall string) string {
+	return `
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+
+extern void rt_newproc(void *fn, void *arg) __asm__("__SYM__runtime.newproc");
+extern void rt_selectgo(void *cas0, intptr_t ncases) __asm__("__SYM__runtime.selectgo");
+extern int8_t rt_chansend(void *ch, void *val, int8_t block) __asm__("__SYM__runtime.chansend");
+extern void rt_chanrecv(void *ch, void *val, int8_t block) __asm__("__SYM__runtime.chanrecv");
+
+static void bg_worker(void *arg) {
+	(void)arg;
+	printf("PASS bg_ran_exit0\n");
+	fflush(stdout);
+	exit(0);
+}
+
+int main(void) {
+	rt_newproc((void *)&bg_worker, NULL);
+	` + blockCall + `
+	fprintf(stderr, "FAIL: returned from blocking call\n");
+	return 1;
+}
+`
+}
+
+const semaFIFOHarnessC = `
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+
+typedef struct {
+	void     *child;
+	uintptr_t resume;
+	int32_t   state;
+	uint32_t  flags;
+} coroFrameHeader;
+
+typedef struct {
+	void *gcFrame;
+	void *suspFrame;
+	void *m;
+	void *curG;
+	void *closureCtx;
+} tlsState;
+
+typedef int32_t (*resumeFn)(void *tls, void *frame, void *retOut);
+
+typedef struct {
+	coroFrameHeader hdr;
+	int             id;
+} fifoFrame;
+
+extern tlsState *rt_tlsPtr(void) __asm__("__SYM__runtime.tlsPtr");
+extern void *rt_coroPoolAlloc(uintptr_t sz) __asm__("__SYM__runtime.coroPoolAlloc");
+extern void rt_coroPoolFree(void *p) __asm__("__SYM__runtime.coroPoolFree");
+extern void rt_coroSuspend(int32_t state, void *frame) __asm__("__SYM__runtime.coroSuspend");
+extern void rt_newproc(void *fn, void *arg) __asm__("__SYM__runtime.newproc");
+extern void rt_semaAcquire(uint32_t *s, int8_t lifo) __asm__("__SYM__runtime.rtSemaAcquire");
+extern void rt_semaRelease(uint32_t *s, int8_t handoff) __asm__("__SYM__runtime.rtSemaRelease");
+extern void rt_scheduleLoop(void) __asm__("__SYM__runtime.rtScheduleLoop");
+
+static uint32_t sem = 0;
+static int order[4];
+static int orderIdx = 0;
+
+static int32_t fifo_resume(void *tlsRaw, void *frameRaw, void *retOut) {
+	(void)retOut;
+	fifoFrame *f = (fifoFrame *)frameRaw;
+	if (f->hdr.child != NULL) {
+		coroFrameHeader *ch = (coroFrameHeader *)f->hdr.child;
+		resumeFn rfn = (resumeFn)ch->resume;
+		if (rfn(tlsRaw, ch, NULL) != 0) return 1;
+		f->hdr.child = NULL;
+		rt_coroPoolFree(ch);
+	}
+	order[orderIdx++] = f->id;
+	return 0;
+}
+
+static void waiter(void *arg) {
+	int id = (int)(intptr_t)arg;
+	tlsState *tls = rt_tlsPtr();
+	rt_semaAcquire(&sem, 0);
+	if (tls->suspFrame != NULL) {
+		fifoFrame *f = (fifoFrame *)rt_coroPoolAlloc(sizeof(fifoFrame));
+		f->hdr.child = tls->suspFrame;
+		f->hdr.resume = (uintptr_t)&fifo_resume;
+		f->hdr.state = 1;
+		f->id = id;
+		tls->suspFrame = f;
+		rt_coroSuspend(1, f);
+		return;
+	}
+	order[orderIdx++] = id;
+}
+
+static void releaser(void *arg) {
+	(void)arg;
+	for (int i = 0; i < 4; i++) {
+		rt_semaRelease(&sem, 0);
+	}
+}
+
+int main(void) {
+	for (int i = 1; i <= 4; i++) {
+		rt_newproc((void *)&waiter, (void *)(intptr_t)i);
+	}
+	rt_newproc((void *)&releaser, NULL);
+	rt_scheduleLoop();
+	printf("PASS sema_fifo=%d,%d,%d,%d\n", order[0], order[1], order[2], order[3]);
 	return 0;
 }
 `

@@ -3,6 +3,7 @@ package dag
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"os"
@@ -613,5 +614,53 @@ func TestRunBoundedTasksConcurrencyAndCancel(t *testing.T) {
 	}
 	if err := runBoundedTasks(context.Background(), 2, errTasks); !errors.Is(err, wantErr) {
 		t.Fatalf("runBoundedTasks err = %v, want %v", err, wantErr)
+	}
+}
+
+func TestLoadDiskL1RejectsMalformedVerLen(t *testing.T) {
+	dc, err := OpenDiskCache(filepath.Join(t.TempDir(), "cache"), DiskCacheOptions{})
+	if err != nil {
+		t.Fatalf("OpenDiskCache: %v", err)
+	}
+	for _, badLen := range []uint32{0x7fffffff, 0xffffffff, 64} {
+		l1Key := sha256.Sum256([]byte(fmt.Sprintf("bad-l1-%x", badLen)))
+		raw := make([]byte, 4+32+4+4)
+		copy(raw[0:4], diskL1BinMagic[:])
+		binary.LittleEndian.PutUint32(raw[36:40], badLen)
+		if _, err := dc.PutBytes(deriveDiskKey("llgo-disk-l1-v3", l1Key), raw); err != nil {
+			t.Fatalf("PutBytes: %v", err)
+		}
+		if entry, ok := loadDiskL1(dc, l1Key); ok || entry != nil {
+			t.Fatalf("loadDiskL1(verLen=0x%x) = (%v, %v), want (nil, false)", badLen, entry, ok)
+		}
+	}
+}
+
+func TestSaveDiskL2ExportIRSkipsWarmRewrite(t *testing.T) {
+	dc, err := OpenDiskCache(filepath.Join(t.TempDir(), "cache"), DiskCacheOptions{})
+	if err != nil {
+		t.Fatalf("OpenDiskCache: %v", err)
+	}
+	l2Key := sha256.Sum256([]byte("warm-expir"))
+	expKey := deriveDiskKey("llgo-disk-l2exp-v1", l2Key)
+	sentinel := []byte("preexisting-cached-export-ir")
+	if _, err := dc.PutBytes(expKey, sentinel); err != nil {
+		t.Fatalf("PutBytes: %v", err)
+	}
+
+	p := goir.NewPackage("example.com/warm", 8, 8)
+	p.Freeze()
+	saveDiskL2ExportIR(dc, l2Key, p)
+
+	ref, hit, err := dc.Get(expKey)
+	if err != nil || !hit {
+		t.Fatalf("Get(%x) = (%v, %v), want hit", expKey, hit, err)
+	}
+	got, err := os.ReadFile(ref.Path)
+	if err != nil {
+		t.Fatalf("ReadFile: %v", err)
+	}
+	if string(got) != string(sentinel) {
+		t.Fatalf("saveDiskL2ExportIR overwrote cached entry: got %q, want %q", got, sentinel)
 	}
 }

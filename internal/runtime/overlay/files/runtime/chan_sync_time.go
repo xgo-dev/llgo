@@ -293,6 +293,19 @@ func makechan(chanRTTI unsafe.Pointer, size int) unsafe.Pointer {
 	return unsafe.Pointer(ch)
 }
 
+// rtBlockForeverDeadlock keeps driving other runnable goroutines, timers, and
+// netpoll waiters while the non-suspending main goroutine is blocked forever
+// (nil channel op or empty select{}), reporting deadlock only when nothing
+// left in the process can make progress.
+//
+//go:nosplit
+func rtBlockForeverDeadlock() {
+	for rtScheduleStep(true) {
+	}
+	rtFatalWrite("fatal error: all goroutines are asleep - deadlock!\n")
+	osExit(2)
+}
+
 //go:nosplit
 func chansend(chRaw, val unsafe.Pointer, block bool) bool {
 	if chRaw == nil {
@@ -305,8 +318,8 @@ func chansend(chRaw, val unsafe.Pointer, block bool) bool {
 			rtPublishLeafFrame(frame, rtResumeCodePtr(leafChanNilResume))
 			return false
 		}
-		rtFatalWrite("fatal error: all goroutines are asleep - deadlock!\n")
-		osExit(2)
+		rtBlockForeverDeadlock()
+		return false
 	}
 	ch := (*rtChan)(chRaw)
 	if ch.closed {
@@ -402,8 +415,8 @@ func chanrecv(chRaw, val unsafe.Pointer, block bool) (selected, received bool) {
 			rtPublishLeafFrame(frame, rtResumeCodePtr(leafChanNilResume))
 			return false, false
 		}
-		rtFatalWrite("fatal error: all goroutines are asleep - deadlock!\n")
-		osExit(2)
+		rtBlockForeverDeadlock()
+		return false, false
 	}
 	ch := (*rtChan)(chRaw)
 
@@ -520,8 +533,8 @@ func chanrecvGo(chRaw, dst unsafe.Pointer, hasOk bool) bool {
 			rtPublishLeafFrame(frame, rtResumeCodePtr(leafChanNilResume))
 			return false
 		}
-		rtFatalWrite("fatal error: all goroutines are asleep - deadlock!\n")
-		osExit(2)
+		rtBlockForeverDeadlock()
+		return false
 	}
 	ch := (*rtChan)(chRaw)
 

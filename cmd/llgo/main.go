@@ -98,7 +98,13 @@ func (f *cliFlags) parseBuildMode() (build.BuildMode, error) {
 }
 
 func (f *cliFlags) bind(fs *flag.FlagSet) {
-	fs.StringVar(&f.output, "o", "", "output file path")
+	f.bindWithOutput(fs, true)
+}
+
+func (f *cliFlags) bindWithOutput(fs *flag.FlagSet, allowOutput bool) {
+	if allowOutput {
+		fs.StringVar(&f.output, "o", "", "output file path")
+	}
 	fs.BoolVar(&f.optO0, "O0", false, "optimization level O0")
 	fs.BoolVar(&f.optO1, "O1", false, "optimization level O1")
 	fs.BoolVar(&f.optO2, "O2", false, "optimization level O2")
@@ -471,12 +477,33 @@ func runClean(args []string, stderr io.Writer) int {
 			return 1
 		}
 	}
-	if dir == "" || dir == string(filepath.Separator) {
-		fmt.Fprintf(stderr, "llgo clean: refusing to remove invalid cache path %q\n", dir)
+	if dir == "" || !filepath.IsAbs(dir) {
+		fmt.Fprintf(stderr, "llgo clean: refusing to remove relative or empty cache path %q\n", dir)
 		return 1
 	}
-	if err := os.RemoveAll(dir); err != nil {
-		fmt.Fprintf(stderr, "llgo clean: remove cache %q: %v\n", dir, err)
+	clean := filepath.Clean(dir)
+	if clean == filepath.Dir(clean) {
+		fmt.Fprintf(stderr, "llgo clean: refusing to remove root cache path %q\n", dir)
+		return 1
+	}
+	info, err := os.Lstat(clean)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return 0
+		}
+		fmt.Fprintf(stderr, "llgo clean: stat cache %q: %v\n", clean, err)
+		return 1
+	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+		fmt.Fprintf(stderr, "llgo clean: refusing to remove non-directory cache path %q\n", clean)
+		return 1
+	}
+	if !dag.IsDiskCacheDir(clean) {
+		fmt.Fprintf(stderr, "llgo clean: refusing to remove %q: missing LLGo cache marker %q\n", clean, dag.DiskCacheMarkerFile)
+		return 1
+	}
+	if err := os.RemoveAll(clean); err != nil {
+		fmt.Fprintf(stderr, "llgo clean: remove cache %q: %v\n", clean, err)
 		return 1
 	}
 	return 0
@@ -532,7 +559,7 @@ func runExec(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("run", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	var fl cliFlags
-	fl.bind(fs)
+	fl.bindWithOutput(fs, false)
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}

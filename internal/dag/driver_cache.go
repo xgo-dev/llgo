@@ -389,12 +389,13 @@ func loadDiskL1(dc *DiskCache, l1Key [32]byte) (*l1Entry, bool) {
 	}
 	var exportHash [32]byte
 	copy(exportHash[:], raw[4:36])
-	verLen := int(binary.LittleEndian.Uint32(raw[36:40]))
-	if verLen < 0 || 40+verLen > len(raw) {
+	verLen := binary.LittleEndian.Uint32(raw[36:40])
+	if uint64(verLen) > uint64(len(raw)-40) {
 		return nil, false
 	}
-	goVersion := string(raw[40 : 40+verLen])
-	exportData := raw[40+verLen:]
+	end := 40 + int(verLen)
+	goVersion := string(raw[40:end])
+	exportData := raw[end:]
 	return &l1Entry{
 		exportData: exportData,
 		exportHash: exportHash,
@@ -534,7 +535,11 @@ func saveDiskL2Summary(dc *DiskCache, l2Key [32]byte, raw []byte) {
 	if dc == nil || len(raw) == 0 {
 		return
 	}
-	_, _ = dc.PutBytes(deriveDiskKey("llgo-disk-l2sum-v2", l2Key), raw)
+	key := deriveDiskKey("llgo-disk-l2sum-v2", l2Key)
+	if dc.Has(key) {
+		return
+	}
+	_, _ = dc.PutBytes(key, raw)
 }
 
 func loadDiskL2ExportIR(dc *DiskCache, l2Key [32]byte) (*goir.Package, bool) {
@@ -560,6 +565,10 @@ func saveDiskL2ExportIR(dc *DiskCache, l2Key [32]byte, pkg *goir.Package) {
 	if dc == nil || pkg == nil {
 		return
 	}
+	key := deriveDiskKey("llgo-disk-l2exp-v1", l2Key)
+	if dc.Has(key) {
+		return
+	}
 	var inlineSyms map[string]bool
 	if sum := pkg.Summary(); sum != nil {
 		for _, fs := range sum.Funcs {
@@ -575,7 +584,7 @@ func saveDiskL2ExportIR(dc *DiskCache, l2Key [32]byte, pkg *goir.Package) {
 	if err != nil || len(raw) == 0 {
 		return
 	}
-	_, _ = dc.PutBytes(deriveDiskKey("llgo-disk-l2exp-v1", l2Key), raw)
+	_, _ = dc.PutBytes(key, raw)
 }
 
 func loadDiskPlan(dc *DiskCache, planKey [32]byte) (*ipa.ProgramFacts, bool) {

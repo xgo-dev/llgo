@@ -25,6 +25,7 @@ var (
 	gcPercentVal   int64
 	gcPercentSet   bool
 	gcInProgress   uint32
+	gcDeadSpans    *gcSpan
 )
 
 //go:nosplit
@@ -98,11 +99,18 @@ func gcMaybeTrigger(allocBytes uintptr) {
 }
 
 //go:nosplit
+func gcQueueDeadSpan(sp *gcSpan) {
+	sp.dead = 1
+	sp.poolNext = gcDeadSpans
+	gcDeadSpans = sp
+}
+
+//go:nosplit
 func gcReleaseSmallSpan(sp *gcSpan) {
 	sp.nalloc = 0
 	sp.freeCur = 0
 	if !gcIsNativeOS() {
-		// Freestanding/Wasm: always recycle because osFreePages is a no-op.
+		// Freestanding/Wasm: always recycle (stays registered with allocBits == 0).
 		if sp.spanBytes == gcSmallSpan16K {
 			sp.poolNext = gcIdleSmall16K
 			gcIdleSmall16K = sp
@@ -126,14 +134,7 @@ func gcReleaseSmallSpan(sp *gcSpan) {
 		gcIdleSmall64KCount++
 		return
 	}
-	bytes := sp.spanBytes
-	osFreePages(sp.base, bytes)
-	if gcOSHeapBytes >= uint64(bytes) {
-		gcOSHeapBytes -= uint64(bytes)
-	} else {
-		gcOSHeapBytes = 0
-	}
-	gcFreeSpanHdr(sp)
+	gcQueueDeadSpan(sp)
 }
 
 //go:nosplit
@@ -141,6 +142,21 @@ func gcDrainIdleSpanList(head **gcSpan) {
 	for *head != nil {
 		sp := *head
 		*head = sp.poolNext
+		sp.poolNext = nil
+		gcQueueDeadSpan(sp)
+	}
+}
+
+//go:nosplit
+func gcFreeDeadSpans() {
+	deadList := gcDeadSpans
+	if deadList == nil {
+		return
+	}
+	gcDeadSpans = nil
+	gcCompactSpanIdx()
+	for sp := deadList; sp != nil; {
+		next := sp.poolNext
 		sp.poolNext = nil
 		bytes := sp.spanBytes
 		osFreePages(sp.base, bytes)
@@ -150,6 +166,7 @@ func gcDrainIdleSpanList(head **gcSpan) {
 			gcOSHeapBytes = 0
 		}
 		gcFreeSpanHdr(sp)
+		sp = next
 	}
 }
 
@@ -199,7 +216,6 @@ func gcSweepAll() {
 				sp.allocBits[w] = 0
 			}
 			gcUnlinkSpan(&gcSmallSpans, sp)
-			gcUnregisterSpan(sp)
 			gcReleaseSmallSpan(sp)
 			if gcLiveSpans > 0 {
 				gcLiveSpans--
@@ -245,7 +261,6 @@ func gcSweepAll() {
 
 		if sp.nalloc == 0 {
 			gcUnlinkSpan(&gcSmallSpans, sp)
-			gcUnregisterSpan(sp)
 			gcReleaseSmallSpan(sp)
 			if gcLiveSpans > 0 {
 				gcLiveSpans--
@@ -262,7 +277,7 @@ func gcSweepAll() {
 		sp = next
 	}
 
-	// 2. Sweep all large spans: return unmarked large spans directly to OS.
+	// 2. Sweep all large spans: queue unmarked large spans for batch unregistration.
 	for sp := gcLargeSpans; sp != nil; {
 		next := sp.allNext
 		marked := (sp.markBits[0] & 1) != 0
@@ -278,18 +293,11 @@ func gcSweepAll() {
 				gcLiveBytes = 0
 			}
 			gcUnlinkSpan(&gcLargeSpans, sp)
-			gcUnregisterSpan(sp)
-			osFreePages(sp.base, bytes)
-			if gcOSHeapBytes >= uint64(bytes) {
-				gcOSHeapBytes -= uint64(bytes)
-			} else {
-				gcOSHeapBytes = 0
-			}
+			gcQueueDeadSpan(sp)
 			if gcLiveSpans > 0 {
 				gcLiveSpans--
 			}
 			gcFreedSpans++
-			gcFreeSpanHdr(sp)
 		}
 		sp = next
 	}
@@ -297,6 +305,7 @@ func gcSweepAll() {
 	if gcIsNativeOS() && gcLiveBytes == 0 {
 		gcDrainNativeIdleSpans()
 	}
+	gcFreeDeadSpans()
 }
 
 // rtGCBeginMark enters gcPhaseMark, scans all roots, and drains the initial

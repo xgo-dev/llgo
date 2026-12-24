@@ -12,6 +12,7 @@ import (
 	"testing"
 
 	"github.com/xgo-dev/llgo/build"
+	"github.com/xgo-dev/llgo/internal/dag"
 	"github.com/xgo-dev/llgo/target"
 	"github.com/xgo-dev/llgo/toolchain"
 )
@@ -47,9 +48,9 @@ func TestCLIVersionEnvCleanAndFlagValidation(t *testing.T) {
 		t.Fatalf("expected non-empty GOOS from llgo env GOOS")
 	}
 
-	// `llgo clean -cache`
+	// `llgo clean -cache` on a real LLGo cache directory succeeds.
 	cacheDir := filepath.Join(t.TempDir(), "cache-to-clean")
-	if err := os.MkdirAll(cacheDir, 0o755); err != nil {
+	if _, err := dag.OpenDiskCache(cacheDir, dag.DiskCacheOptions{}); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(cacheDir, "dummy"), []byte("x"), 0o644); err != nil {
@@ -62,6 +63,33 @@ func TestCLIVersionEnvCleanAndFlagValidation(t *testing.T) {
 	}
 	if _, err := os.Stat(cacheDir); !os.IsNotExist(err) {
 		t.Fatalf("expected cacheDir %q to be removed, stat err = %v", cacheDir, err)
+	}
+
+	// `llgo clean -cache` must refuse relative, root, and unmarked directories.
+	unmarkedDir := filepath.Join(t.TempDir(), "not-a-cache")
+	if err := os.MkdirAll(unmarkedDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	keepFile := filepath.Join(unmarkedDir, "keep.txt")
+	if err := os.WriteFile(keepFile, []byte("keep"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for _, badDir := range []string{".", "/tmp/..", string(filepath.Separator), "//", unmarkedDir} {
+		out.Reset()
+		errBuf.Reset()
+		if code := runCLI([]string{"clean", "-cache", "-cache-dir=" + badDir}, nil, &out, &errBuf); code == 0 {
+			t.Fatalf("clean -cache -cache-dir=%q unexpectedly succeeded", badDir)
+		}
+	}
+	if _, err := os.Stat(keepFile); err != nil {
+		t.Fatalf("unmarked directory file was unexpectedly touched: %v", err)
+	}
+
+	// `llgo run` must reject `-o` rather than silently overwriting it.
+	out.Reset()
+	errBuf.Reset()
+	if code := runCLI([]string{"run", "-o", filepath.Join(t.TempDir(), "out"), "."}, nil, &out, &errBuf); code != 2 {
+		t.Fatalf("expected llgo run -o rejection with code 2, got %d stderr=%q", code, errBuf.String())
 	}
 
 	// Unsupported flags (-cover, -pgo) must fail explicitly, never be silently ignored.

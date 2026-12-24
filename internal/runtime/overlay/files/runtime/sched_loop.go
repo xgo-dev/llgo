@@ -101,14 +101,35 @@ func rtStepG(gp *g) {
 	t.closureCtx = prevClosureCtx
 }
 
+var rtSchedPollTicks uint32
+
 // rtScheduleStep advances timers, netpoll, and runs at most one runnable G.
+// When runq is non-empty, timers and non-blocking netpoll are checked once
+// every 64 steps so idle network connections do not add a syscall per handoff.
 // When allowBlock is true and runq is empty, it blocks in netpoll/sleep until
 // the next timer deadline or I/O readiness event. Returns false when idle with
 // no runnable goroutines, no active timers, and no netpoll waiters.
 //
 //go:nosplit
 func rtScheduleStep(allowBlock bool) bool {
-	rtTimersPoll(osNanotime())
+	if !runqEmpty() {
+		rtSchedPollTicks++
+		if (rtSchedPollTicks & 63) == 0 {
+			if rtTimerCount() > 0 {
+				rtTimersPoll(osNanotime())
+			}
+			if rtPollWaiterCount() > 0 {
+				netpollPoll(0)
+			}
+		}
+		if gp := runqGet(); gp != nil {
+			rtStepG(gp)
+			return true
+		}
+	}
+	if rtTimerCount() > 0 {
+		rtTimersPoll(osNanotime())
+	}
 	if rtPollWaiterCount() > 0 {
 		netpollPoll(0)
 	}

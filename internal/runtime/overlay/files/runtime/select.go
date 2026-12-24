@@ -31,11 +31,6 @@ type leafSelectFrame struct {
 	st  *selectWaitState
 }
 
-// Static scratch permutation buffer for ncases <= 16 (avoids escaping a local
-// array into gcAllocObject inside //go:nosplit selectgo; safe because Pass 1
-// and Pass 2 never yield or re-enter selectgo before finishing with orderPtr).
-var rtSelectOrder [16]int
-
 //go:nosplit
 func selectCleanup(st *selectWaitState, winner *sudog) {
 	ptrSz := unsafe.Sizeof(uintptr(0))
@@ -103,23 +98,28 @@ func selectgo(cas0 unsafe.Pointer, ncases int) (int, bool) {
 			rtPublishLeafFrame(frame, rtResumeCodePtr(leafChanNilResume))
 			return -1, false
 		}
+		rtBlockForeverDeadlock()
 		return -1, false
 	}
 
 	caseSz := unsafe.Sizeof(rtSelectCase{})
 	defIdx := -1
 
-	// Build uniformly shuffled case permutation via Fisher-Yates without
-	// triggering GC inside //go:nosplit selectgo.
-	var orderPtr unsafe.Pointer
+	// Build uniformly shuffled case permutation via Fisher-Yates using a
+	// stack-local buffer for <= 16 cases (no shared global scratch, zero
+	// heap escape) and gcAllocObjectNoTrigger for larger selects.
+	var inlineOrder [16]int
+	var heapOrder unsafe.Pointer
 	intSz := unsafe.Sizeof(int(0))
-	if ncases <= len(rtSelectOrder) {
-		orderPtr = unsafe.Pointer(&rtSelectOrder[0])
-	} else {
-		orderPtr = gcAllocObjectNoTrigger(uintptr(ncases)*intSz, true)
+	if ncases > len(inlineOrder) {
+		heapOrder = gcAllocObjectNoTrigger(uintptr(ncases)*intSz, true)
 	}
 	for i := 0; i < ncases; i++ {
-		*(*int)(unsafe.Add(orderPtr, uintptr(i)*intSz)) = i
+		if heapOrder == nil {
+			inlineOrder[i] = i
+		} else {
+			*(*int)(unsafe.Add(heapOrder, uintptr(i)*intSz)) = i
+		}
 		c := (*rtSelectCase)(unsafe.Add(cas0, uintptr(i)*caseSz))
 		if c.dir == 0 || c.dir == 3 {
 			defIdx = i
@@ -127,14 +127,23 @@ func selectgo(cas0 unsafe.Pointer, ncases int) (int, bool) {
 	}
 	for i := ncases - 1; i > 0; i-- {
 		j := int(rtFastrandn(uint32(i + 1)))
-		pi := (*int)(unsafe.Add(orderPtr, uintptr(i)*intSz))
-		pj := (*int)(unsafe.Add(orderPtr, uintptr(j)*intSz))
-		*pi, *pj = *pj, *pi
+		if heapOrder == nil {
+			inlineOrder[i], inlineOrder[j] = inlineOrder[j], inlineOrder[i]
+		} else {
+			pi := (*int)(unsafe.Add(heapOrder, uintptr(i)*intSz))
+			pj := (*int)(unsafe.Add(heapOrder, uintptr(j)*intSz))
+			*pi, *pj = *pj, *pi
+		}
 	}
 
 	// Pass 1: non-blocking probe in randomized order.
 	for k := 0; k < ncases; k++ {
-		idx := *(*int)(unsafe.Add(orderPtr, uintptr(k)*intSz))
+		var idx int
+		if heapOrder == nil {
+			idx = inlineOrder[k]
+		} else {
+			idx = *(*int)(unsafe.Add(heapOrder, uintptr(k)*intSz))
+		}
 		c := (*rtSelectCase)(unsafe.Add(cas0, uintptr(idx)*caseSz))
 		switch c.dir {
 		case 1:
@@ -163,7 +172,12 @@ func selectgo(cas0 unsafe.Pointer, ncases int) (int, bool) {
 		st.extra = rtAllocZeroed(uintptr(ncases-len(st.inline)) * ptrSz)
 	}
 	for k := 0; k < ncases; k++ {
-		idx := *(*int)(unsafe.Add(orderPtr, uintptr(k)*intSz))
+		var idx int
+		if heapOrder == nil {
+			idx = inlineOrder[k]
+		} else {
+			idx = *(*int)(unsafe.Add(heapOrder, uintptr(k)*intSz))
+		}
 		c := (*rtSelectCase)(unsafe.Add(cas0, uintptr(idx)*caseSz))
 		if c.ch == nil || (c.dir != 1 && c.dir != 2) {
 			continue

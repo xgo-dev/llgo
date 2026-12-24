@@ -22,6 +22,11 @@ const (
 
 	actionEntryVersion = "v1"
 	cacheFilePerm      = 0o644
+
+	// DiskCacheMarkerFile and DiskCacheMarkerPrefix identify an LLGo on-disk
+	// cache directory so `llgo clean -cache` refuses to delete arbitrary trees.
+	DiskCacheMarkerFile   = "README"
+	DiskCacheMarkerPrefix = "LLGo NewGen content-addressed build cache."
 )
 
 // ErrCacheVerifyMismatch is returned by DiskCache.Put when Verify mode detects
@@ -106,9 +111,9 @@ func OpenDiskCache(dir string, opts DiskCacheOptions) (*DiskCache, error) {
 	if err := verifyCacheDirSecurity(clean, info); err != nil {
 		return nil, err
 	}
-	readmePath := filepath.Join(clean, "README")
+	readmePath := filepath.Join(clean, DiskCacheMarkerFile)
 	if _, err := os.Stat(readmePath); errors.Is(err, os.ErrNotExist) {
-		_ = PublishFile(readmePath, []byte("LLGo NewGen content-addressed build cache.\nSafe to delete with `llgo clean -cache`.\n"), cacheFilePerm)
+		_ = PublishFile(readmePath, []byte(DiskCacheMarkerPrefix+"\nSafe to delete with `llgo clean -cache`.\n"), cacheFilePerm)
 	}
 
 	mtimeInt := opts.MtimeInterval
@@ -140,6 +145,30 @@ func OpenDiskCache(dir string, opts DiskCacheOptions) (*DiskCache, error) {
 
 // Dir returns the cache root directory path.
 func (c *DiskCache) Dir() string { return c.dir }
+
+// IsDiskCacheDir reports whether dir contains an LLGo DiskCache marker file.
+func IsDiskCacheDir(dir string) bool {
+	markerPath := filepath.Join(dir, DiskCacheMarkerFile)
+	info, err := os.Lstat(markerPath)
+	if err != nil || !info.Mode().IsRegular() || info.Size() > 4096 {
+		return false
+	}
+	raw, err := os.ReadFile(markerPath)
+	if err != nil {
+		return false
+	}
+	return strings.HasPrefix(string(raw), DiskCacheMarkerPrefix)
+}
+
+// Has reports whether actionID already has a valid action+payload entry on disk.
+// In Verify mode it returns false so callers still recompute and verify outputs.
+func (c *DiskCache) Has(actionID [32]byte) bool {
+	if c == nil || c.verify {
+		return false
+	}
+	_, hit, err := c.getUnchecked(actionID)
+	return err == nil && hit
+}
 
 func (c *DiskCache) actionPath(id [32]byte) string {
 	return filepath.Join(c.dir, fmt.Sprintf("%02x", id[0]), hex.EncodeToString(id[:])+"-a")

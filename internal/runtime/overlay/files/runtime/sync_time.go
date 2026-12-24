@@ -21,7 +21,12 @@ type leafSemaFrame struct {
 	w   *semaWaiter
 }
 
-var rtSemaTable [syncTableBuckets]*semaWaiter
+type semaBucketList struct {
+	head *semaWaiter
+	tail *semaWaiter
+}
+
+var rtSemaTable [syncTableBuckets]semaBucketList
 
 //go:nosplit
 func semaBucket(addr uintptr) int {
@@ -53,15 +58,16 @@ func rtSemaAcquire(s *uint32, lifo bool) {
 	w := (*semaWaiter)(rtAllocZeroed(unsafe.Sizeof(semaWaiter{})))
 	w.addr = s
 	w.g = rtCurrentG()
-	if lifo || rtSemaTable[b] == nil {
-		w.next = rtSemaTable[b]
-		rtSemaTable[b] = w
+	lst := &rtSemaTable[b]
+	if lst.head == nil {
+		lst.head = w
+		lst.tail = w
+	} else if lifo {
+		w.next = lst.head
+		lst.head = w
 	} else {
-		cur := rtSemaTable[b]
-		for cur.next != nil {
-			cur = cur.next
-		}
-		cur.next = w
+		lst.tail.next = w
+		lst.tail = w
 	}
 
 	if rtCanSuspend() {
@@ -86,13 +92,17 @@ func rtSemaRelease(s *uint32, handoff bool) {
 		return
 	}
 	b := semaBucket(uintptr(unsafe.Pointer(s)))
+	lst := &rtSemaTable[b]
 	var prev *semaWaiter
-	for cur := rtSemaTable[b]; cur != nil; cur = cur.next {
+	for cur := lst.head; cur != nil; cur = cur.next {
 		if cur.addr == s {
 			if prev != nil {
 				prev.next = cur.next
 			} else {
-				rtSemaTable[b] = cur.next
+				lst.head = cur.next
+			}
+			if cur == lst.tail {
+				lst.tail = prev
 			}
 			cur.next = nil
 			cur.woken = true
