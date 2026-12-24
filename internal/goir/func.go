@@ -84,6 +84,7 @@ func (f Func) Block(id ssa.BlockID) Block { return Block{fn: f.rec, id: id} }
 func (f Func) BlockAt(i int) Block        { return Block{fn: f.rec, id: ssa.BlockID(i)} }
 func (f Func) Value(id ssa.ValueID) Value { return Value{fn: f.rec, id: id} }
 func (f Func) IsNoInline() bool           { return f.rec.policy&PolicyNoInline != 0 }
+func (f Func) IsNoSplit() bool            { return f.rec.policy&PolicyNoSplit != 0 }
 func (f Func) HasUintptrEscapes() bool    { return f.rec.policy&PolicyUintptrEscapes != 0 }
 func (f Func) SuppressLoopPreempt() bool  { return f.rec.policy&PolicyNoLoopPreempt != 0 }
 func (f Func) SkipCrossPkgInline() bool   { return f.rec.policy&PolicySkipCrossInl != 0 }

@@ -1,0 +1,59 @@
+//go:build llgo && !darwin && !linux && !windows && !wasip1
+
+package runtime
+
+import "unsafe"
+
+// Freestanding JS/Wasm and bare-metal embedded OS substrate (zero C runtime).
+
+var fsLinearHeap [256 << 10]byte
+var fsHeapOff uintptr
+
+//go:nosplit
+func osWriteFD(fd uintptr, p unsafe.Pointer, n int32) int32 {
+	_, _, _ = fd, p, n
+	return n
+}
+
+//go:nosplit
+func osAllocPages(size uintptr) unsafe.Pointer {
+	if size == 0 {
+		return nil
+	}
+	aligned := (size + 15) &^ 15
+	if fsHeapOff+aligned > uintptr(len(fsLinearHeap)) {
+		return nil
+	}
+	p := unsafe.Pointer(&fsLinearHeap[fsHeapOff])
+	fsHeapOff += aligned
+	return p
+}
+
+//go:nosplit
+func osFreePages(p unsafe.Pointer, size uintptr) { _, _ = p, size }
+
+//go:nosplit
+func osNanotime() int64 { return 0 }
+
+//go:nosplit
+func osWalltimeNs() int64 { return 0 }
+
+func osGetRandom(dst *byte, n uintptr) {
+	var s uint64 = 0x9e3779b97f4a7c15
+	for i := uintptr(0); i < n; i++ {
+		s ^= s >> 12
+		s ^= s << 25
+		s ^= s >> 27
+		*(*byte)(unsafe.Add(unsafe.Pointer(dst), i)) = byte(s * 0x2545f4914f6cdd1d)
+	}
+}
+
+func osSleepNs(ns int64) { _ = ns }
+func osYield()           {}
+
+//go:nosplit
+func osExit(code int32) { _ = code }
+
+func osFcntl(fd, cmd, arg int32) (int32, int32) { _, _, _ = fd, cmd, arg; return -1, 1 }
+func osPageSize() int                           { return 4096 }
+func osNumCPU() int                             { return 1 }

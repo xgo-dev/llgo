@@ -6,5 +6,5 @@ package runtime
 //
 //go:linkname syncSemacquireWaitGroup sync.runtime_SemacquireWaitGroup
 func syncSemacquireWaitGroup(s *uint32) {
-	sysSemaAcquire(s, false)
+	rtSemaAcquire(s, false)
 }

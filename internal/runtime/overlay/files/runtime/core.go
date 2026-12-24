@@ -65,11 +65,22 @@ type rtype struct {
 
 func toRType(t *abi.Type) rtype { return rtype{t} }
 
+func rtTypeString(t unsafe.Pointer) string {
+	if t == nil {
+		return "<nil>"
+	}
+	rt := (*llgoRType)(t)
+	if rt.name != nil {
+		return cstrString(rt.name)
+	}
+	return "<type>"
+}
+
 func (t rtype) string() string {
 	if t.Type == nil {
 		return "<nil>"
 	}
-	return sysTypeString(unsafe.Pointer(t.Type))
+	return rtTypeString(unsafe.Pointer(t.Type))
 }
 
 // Runtime errors pulled by math/bits and compiler arithmetic checks.
@@ -91,47 +102,8 @@ func init() {
 
 func getStaticuint64s() *[256]uint64 { return &staticuint64s }
 
-// --- Core runtime API ---
-
 func Version() string { return defaultGoVersion }
 func GOROOT() string  { return defaultGOROOT }
-
-func GC()             { sysGCCollect() }
-func Gosched()        { sysGosched() }
-func Goexit()         { sysGoexit() }
-func Breakpoint()     {}
-func LockOSThread()   { sysLockOSThread() }
-func UnlockOSThread() { sysUnlockOSThread() }
-
-func NumCPU() int {
-	if n := int(sysNumCPU()); n > 0 {
-		return n
-	}
-	return 1
-}
-
-func GOMAXPROCS(n int) int {
-	return int(sysGOMAXPROCS(int64(n)))
-}
-
-func NumGoroutine() int {
-	if n := int(sysNumGoroutine()); n > 0 {
-		return n
-	}
-	return 1
-}
-
-//go:noinline
-func KeepAlive(x any) {
-	if x != nil {
-		words := (*[2]unsafe.Pointer)(unsafe.Pointer(&x))
-		keepAlive(words[1])
-	}
-}
-
-func SetFinalizer(obj any, finalizer any) {
-	_, _ = obj, finalizer
-}
 
 // Cleanup is a handle to a registered cleanup function (Go 1.24+).
 type Cleanup struct {
@@ -149,13 +121,15 @@ func AddCleanup[T, S any](ptr *T, cleanup func(S), arg S) Cleanup {
 
 // --- Randomness backed by unmodified GOROOT internal/chacha8rand ---
 
-var randState chacha8rand.State
-var randInited bool
+var (
+	randState  chacha8rand.State
+	randInited bool
+)
 
 func rand() uint64 {
 	if !randInited {
 		var seed [32]byte
-		sysGetRandom(&seed[0], 32)
+		osGetRandom(&seed[0], 32)
 		randState.Init(seed)
 		randInited = true
 	}
@@ -177,35 +151,14 @@ func randn(n uint32) uint32 {
 func bootstrapRand() uint64 { return rand() }
 func fastrand64() uint64    { return rand() }
 
-func nanotime() int64 { return sysNanotime() }
+func nanotime() int64 { return osNanotime() }
 
 func write(fd uintptr, p unsafe.Pointer, n int32) int32 {
-	return sysWriteFD(fd, p, n)
+	return osWriteFD(fd, p, n)
 }
 
-func memmove(to, from unsafe.Pointer, n uintptr) { sysMemmove(to, from, n) }
-
-func memclrNoHeapPointers(ptr unsafe.Pointer, n uintptr) { sysMemclr(ptr, n) }
-
-func getAuxv() []uintptr { return nil }
-
-func throw(s string) { gopanic(plainError(s)) }
-func fatal(s string) { gopanic(plainError(s)) }
-
-//go:linkname newcoro llgo.rt.newcoro
-func newcoro(f func(*coro)) *coro
-
-//go:linkname coroswitch llgo.rt.coroswitch
-func coroswitch(c *coro)
-
-type coro struct{}
-
-func entersyscall() { sysEnterSyscall() }
-
-func exitsyscall(tls, m unsafe.Pointer) { sysExitSyscall(tls, m) }
-
 func fcntl(fd, cmd, arg int32) (int32, int32) {
-	return sysFcntl(fd, cmd, arg)
+	return osFcntl(fd, cmd, arg)
 }
 
 func vgetrandom(p []byte, flags uint32) (ret int, supported bool) {
@@ -213,9 +166,15 @@ func vgetrandom(p []byte, flags uint32) (ret int, supported bool) {
 	return 0, false
 }
 
-// reflectcall invokes fn using NewGen's zero-libffi ABI stub.
+func getAuxv() []uintptr { return nil }
+
+func throw(s string) { gopanic(plainError(s)) }
+func fatal(s string) { gopanic(plainError(s)) }
+
+// reflectcall invokes fn with reflection-marshaled arguments.
 func reflectcall(stackArgsType *_type, fn, stackArgs unsafe.Pointer, stackArgsSize, stackRetOffset, frameSize uint32, regArgs *abi.RegArgs) {
-	sysReflectCall(unsafe.Pointer(stackArgsType), fn, stackArgs, stackArgsSize, stackRetOffset, frameSize, unsafe.Pointer(regArgs))
+	_, _, _, _, _, _, _ = stackArgsType, fn, stackArgs, stackArgsSize, stackRetOffset, frameSize, regArgs
+	gopanic(plainError("runtime.reflectcall: unimplemented in Phase 0"))
 }
 
 // --- Memory statistics & stack introspection ---
@@ -340,68 +299,3 @@ func Stack(buf []byte, all bool) int {
 	_, _ = buf, all
 	return 0
 }
-
-// --- Low-level internal/runtime/sys substrate linknames ---
-
-//go:linkname sysGCCollect llgo.rt.gcCollect
-func sysGCCollect()
-
-//go:linkname sysGosched llgo.rt.gosched
-func sysGosched()
-
-//go:linkname sysGoexit llgo.rt.goexit
-func sysGoexit()
-
-//go:linkname sysLockOSThread llgo.rt.lockOSThread
-func sysLockOSThread()
-
-//go:linkname sysUnlockOSThread llgo.rt.unlockOSThread
-func sysUnlockOSThread()
-
-//go:linkname sysNumCPU llgo.rt.numCPU
-func sysNumCPU() int64
-
-//go:linkname sysGOMAXPROCS llgo.rt.gomaxprocs
-func sysGOMAXPROCS(n int64) int64
-
-//go:linkname sysNumGoroutine llgo.rt.numGoroutine
-func sysNumGoroutine() int64
-
-//go:linkname sysGetRandom llgo.rt.getRandom
-func sysGetRandom(dst *byte, n uintptr)
-
-//go:linkname sysNanotime llgo.rt.nanotime
-func sysNanotime() int64
-
-//go:linkname sysWalltimeNs llgo.rt.walltimeNs
-func sysWalltimeNs() int64
-
-//go:linkname sysWriteFD llgo.rt.writeFD
-func sysWriteFD(fd uintptr, p unsafe.Pointer, n int32) int32
-
-//go:linkname sysEnterSyscall llgo.rt.enterSyscall
-func sysEnterSyscall()
-
-//go:linkname sysExitSyscall llgo.rt.exitSyscall
-func sysExitSyscall(tls, m unsafe.Pointer)
-
-//go:linkname sysFcntl llgo.rt.fcntl
-func sysFcntl(fd, cmd, arg int32) (int32, int32)
-
-//go:linkname sysTypeString llgo.rt.typeString
-func sysTypeString(t unsafe.Pointer) string
-
-//go:linkname sysReflectCall llgo.rt.reflectCall
-func sysReflectCall(stackArgsType, fn, stackArgs unsafe.Pointer, stackArgsSize, stackRetOffset, frameSize uint32, regArgs unsafe.Pointer)
-
-//go:linkname sysMemmove llgo.rt.memmove
-func sysMemmove(dst, src unsafe.Pointer, size uintptr)
-
-//go:linkname sysMemclr llgo.rt.memclr
-func sysMemclr(ptr unsafe.Pointer, size uintptr)
-
-//go:linkname sysExit llgo.rt.exit
-func sysExit(code int32)
-
-//go:linkname sysPageSize llgo.rt.pageSize
-func sysPageSize() int

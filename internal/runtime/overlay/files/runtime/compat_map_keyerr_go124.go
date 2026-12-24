@@ -13,7 +13,7 @@ import (
 func mapsKeyError(t *abi.SwissMapType, p unsafe.Pointer) error {
 	_ = p
 	if t != nil && t.Key != nil && t.Key.Equal == nil {
-		return plainError("hash of unhashable type " + sysTypeString(unsafe.Pointer(t.Key)))
+		return plainError("hash of unhashable type " + rtTypeString(unsafe.Pointer(t.Key)))
 	}
 	return nil
 }
