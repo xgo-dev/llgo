@@ -119,7 +119,7 @@ func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) error {
 
 	for fi := range origNumFuncs {
 		fn := pkg.FuncAt(fi)
-		if !fn.IsDefined() {
+		if !fn.IsDefined() || !fn.HasFeature(goir.FeatHasIfaceCall|goir.FeatHasDirectCall) {
 			continue
 		}
 

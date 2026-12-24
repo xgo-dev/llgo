@@ -58,7 +58,7 @@ func AnalyzeFrame(pkg *goir.Package, fn goir.Func, facts *ipa.ProgramFacts, opts
 }
 
 func analyzeFunc(pkg *goir.Package, fn goir.Func, facts *ipa.ProgramFacts, opts Options) (*funcPlan, error) {
-	if !fn.Valid() || !fn.IsDefined() {
+	if !fn.Valid() || !fn.IsDefined() || !fn.HasFeature(goir.FeatHasSuspendOp) {
 		return nil, nil
 	}
 	dt := fn.DomTree()
@@ -443,8 +443,7 @@ func colorAndPackSlots(
 	}
 
 	var ig *ssa.InterferenceGraph
-	useLinearFallback := len(allSpilled) > maxInterf
-	if !useLinearFallback {
+	if len(allSpilled) <= maxInterf {
 		ig = lv.Interference(fn, func(vid ssa.ValueID) bool {
 			return isSpilledMap[vid]
 		})
@@ -473,67 +472,84 @@ func colorAndPackSlots(
 		}
 		return false
 	}
-	interferes := func(a, b ssa.ValueID) bool {
-		if a == b {
-			return false
+
+	types := make([]goir.Type, len(allSpilled))
+	hasPtr := make([]bool, len(allSpilled))
+	singlePtr := make([]bool, len(allSpilled))
+	for i, vid := range allSpilled {
+		t := fn.Value(vid).Type()
+		types[i] = t
+		hp := t.HasPointers()
+		hasPtr[i] = hp
+		singlePtr[i] = hp && isSingleWordGCPtr(t, wordSize)
+	}
+
+	// Partition spilled values into explicit equivalence classes for ssa.ColorCompatible:
+	//   - Class 0: all single-word GC pointers (shareable via unsafe.Pointer cast).
+	//   - Class 1..K: distinct exact Go types (via goir.Type.Identical).
+	classOf := make([]int32, len(allSpilled))
+	var typeClasses []goir.Type
+	for i, t := range types {
+		if singlePtr[i] {
+			classOf[i] = 0
+			continue
 		}
-		if ig != nil && ig.Interferes(a, b) {
-			return true
+		cls := int32(-1)
+		for ci, ct := range typeClasses {
+			if ct.Identical(t) {
+				cls = int32(ci + 1)
+				break
+			}
 		}
-		return coLive(a, b)
+		if cls < 0 {
+			typeClasses = append(typeClasses, t)
+			cls = int32(len(typeClasses))
+		}
+		classOf[i] = cls
+	}
+
+	// Delegate greedy interference-graph coloring + O(N) linear fallback to shared
+	// ssa.ColorCompatible (matching verify/lean/SlotAlloc.lean).
+	colors, nColors, useLinearFallback := ssa.ColorCompatible(
+		len(allSpilled),
+		nil,
+		classOf,
+		maxInterf,
+		func(a, b int) bool {
+			va, vb := allSpilled[a], allSpilled[b]
+			if va == vb {
+				return false
+			}
+			if ig != nil && ig.Interferes(va, vb) {
+				return true
+			}
+			return coLive(va, vb)
+		},
+	)
+
+	slots := make([]rawSlot, nColors)
+	for i, vid := range allSpilled {
+		c := colors[i]
+		sl := &slots[c]
+		if len(sl.values) == 0 {
+			sl.hasPtr = hasPtr[i]
+			sl.singlePtr = singlePtr[i]
+			sl.typ = types[i]
+			sl.size = types[i].Size()
+			sl.align = max(types[i].Align(), 1)
+		} else if !sl.typ.Identical(types[i]) {
+			sl.needsPtrCast = true
+		}
+		sl.values = append(sl.values, vid)
 	}
 
 	var ptrSlots []rawSlot
 	var scalarSlots []rawSlot
-
-	assignInto := func(list *[]rawSlot, vid ssa.ValueID, t goir.Type, hasPtr, singlePtr bool) {
-		if !useLinearFallback {
-			for i := range *list {
-				sl := &(*list)[i]
-				// Type compatibility: exact type identity OR both single-word GC pointers.
-				compat := sl.typ.Identical(t)
-				crossPtr := false
-				if !compat && singlePtr && sl.singlePtr {
-					compat = true
-					crossPtr = true
-				}
-				if !compat {
-					continue
-				}
-				conflict := false
-				for _, existing := range sl.values {
-					if interferes(vid, existing) {
-						conflict = true
-						break
-					}
-				}
-				if !conflict {
-					sl.values = append(sl.values, vid)
-					if crossPtr {
-						sl.needsPtrCast = true
-					}
-					return
-				}
-			}
-		}
-		*list = append(*list, rawSlot{
-			hasPtr:    hasPtr,
-			singlePtr: singlePtr,
-			typ:       t,
-			size:      t.Size(),
-			align:     max(t.Align(), 1),
-			values:    []ssa.ValueID{vid},
-		})
-	}
-
-	for _, vid := range allSpilled {
-		t := fn.Value(vid).Type()
-		hasPtr := t.HasPointers()
-		singlePtr := hasPtr && isSingleWordGCPtr(t, wordSize)
-		if hasPtr {
-			assignInto(&ptrSlots, vid, t, true, singlePtr)
+	for i := range slots {
+		if slots[i].hasPtr {
+			ptrSlots = append(ptrSlots, slots[i])
 		} else {
-			assignInto(&scalarSlots, vid, t, false, false)
+			scalarSlots = append(scalarSlots, slots[i])
 		}
 	}
 

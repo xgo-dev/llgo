@@ -12,6 +12,27 @@ type loopCacheEntry struct {
 	loops []*ssa.Loop
 }
 
+// FuncFeatures is a compact bitmask summarizing op families present in a
+// goir.Func so Stage 4/5/6 passes can skip unaffected functions in O(1)
+// without walking blocks or computing DomTree/Loops.
+type FuncFeatures uint32
+
+const (
+	FeatHasDirectCall FuncFeatures = 1 << iota
+	FeatHasIfaceCall
+	FeatHasIndirectCall
+	FeatHasForeignCall
+	FeatHasAllocSite
+	FeatHasStackAlloc
+	FeatHasCheckOrMem
+	FeatHasDefer
+	FeatHasSuspendOp
+	FeatHasCoroOp
+	FeatHasInvalidOp
+)
+
+const featComputedBit uint32 = 1 << 31
+
 type funcData struct {
 	sym            string
 	sigID          TypeID
@@ -25,6 +46,7 @@ type funcData struct {
 	cfgGen         uint64 // Incremented on ResetCFG to invalidate old FuncView/BlockView handles
 	domCache       atomic.Pointer[ssa.DomTree]
 	loopCache      atomic.Pointer[loopCacheEntry]
+	featCache      atomic.Uint32
 }
 
 // Func is an immutable, read-only value handle to one Go-semantic SSA function
@@ -66,6 +88,66 @@ func (f Func) HasUintptrEscapes() bool    { return f.rec.policy&PolicyUintptrEsc
 func (f Func) SuppressLoopPreempt() bool  { return f.rec.policy&PolicyNoLoopPreempt != 0 }
 func (f Func) SkipCrossPkgInline() bool   { return f.rec.policy&PolicySkipCrossInl != 0 }
 func (f Func) IsExported() bool           { return f.rec.policy&PolicyExported != 0 }
+
+// Features returns the op-family bitmask for f, lazily computed in one linear
+// pass over f's value arena and cached lock-free once f is committed.
+func (f Func) Features() FuncFeatures {
+	if f.rec == nil || len(f.rec.blocks) == 0 {
+		return 0
+	}
+	if f.rec.committed {
+		if raw := f.rec.featCache.Load(); raw&featComputedBit != 0 {
+			return FuncFeatures(raw &^ featComputedBit)
+		}
+		mask := computeFuncFeatures(f.rec)
+		f.rec.featCache.Store(featComputedBit | uint32(mask))
+		return mask
+	}
+	return computeFuncFeatures(f.rec)
+}
+
+// HasFeature reports whether f contains at least one op matching any bit in mask.
+func (f Func) HasFeature(mask FuncFeatures) bool {
+	return f.Features()&mask != 0
+}
+
+func computeFuncFeatures(rec *funcData) FuncFeatures {
+	var mask FuncFeatures
+	for i := 1; i < len(rec.values); i++ {
+		vd := &rec.values[i]
+		switch vd.op {
+		case OpInvalid:
+			mask |= FeatHasInvalidOp
+		case OpCall:
+			mask |= FeatHasDirectCall | FeatHasSuspendOp
+		case OpIfaceCall:
+			mask |= FeatHasIfaceCall | FeatHasSuspendOp
+		case OpCallIndirect:
+			mask |= FeatHasIndirectCall | FeatHasSuspendOp
+		case OpForeignCall, OpPyCall:
+			mask |= FeatHasForeignCall
+		case OpAlloc:
+			mask |= FeatHasAllocSite
+			if vd.flags&FlagDStack == 0 {
+				mask |= FeatHasStackAlloc
+			}
+		case OpHeapAlloc, OpSliceMake, OpMapMake, OpMakeClosure, OpMakeIface, OpConvert:
+			mask |= FeatHasAllocSite
+		case OpNilCheck, OpBoundsCheck, OpSliceBoundsCheck,
+			OpLoad, OpStore, OpIndexAddr, OpStringIndex:
+			mask |= FeatHasCheckOrMem
+		case OpDeferPush:
+			mask |= FeatHasDefer
+		case OpDeferRun:
+			mask |= FeatHasDefer | FeatHasSuspendOp
+		case OpChanSend, OpChanRecv, OpChanSelect, OpPreemptCheck:
+			mask |= FeatHasSuspendOp
+		case OpCoroAllocFrame, OpCoroSuspend:
+			mask |= FeatHasCoroOp
+		}
+	}
+	return mask
+}
 
 // DomTree returns the shared read-only Cooper-Harvey-Kennedy dominator tree
 // for f. Once f is committed to a Package (making its CFG permanently immutable),

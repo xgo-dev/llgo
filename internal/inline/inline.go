@@ -501,24 +501,7 @@ func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) error {
 	order := bottomUpFuncOrder(pkg)
 	for _, fi := range order {
 		caller := pkg.FuncAt(fi)
-		if !caller.IsDefined() {
-			continue
-		}
-
-		hasCall := false
-		for bi := range caller.NumBlocks() {
-			b := caller.BlockAt(bi)
-			for vi := range b.NumValues() {
-				if b.Value(vi).Op() == goir.OpCall {
-					hasCall = true
-					break
-				}
-			}
-			if hasCall {
-				break
-			}
-		}
-		if !hasCall {
+		if !caller.IsDefined() || !caller.HasFeature(goir.FeatHasDirectCall) {
 			continue
 		}
 
