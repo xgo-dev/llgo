@@ -249,10 +249,62 @@ func usage(w io.Writer) {
 	fmt.Fprintln(w, "commands:")
 	fmt.Fprintln(w, "  build    compile and link Go packages into a native executable or library")
 	fmt.Fprintln(w, "  run      compile and execute a Go program")
-	fmt.Fprintln(w, "  ir       emit Stage 7 LLVM textual IR for Go packages")
+	fmt.Fprintln(w, "  ir       emit LLVM textual IR for Go packages")
 	fmt.Fprintln(w, "  env      print LLGo environment configuration")
 	fmt.Fprintln(w, "  clean    remove cached build artifacts")
 	fmt.Fprintln(w, "  version  print llgo version and LLVM toolchain info")
+}
+
+func runHelp(args []string, stdout, stderr io.Writer) int {
+	if len(args) == 0 {
+		usage(stdout)
+		return 0
+	}
+	switch args[0] {
+	case "build":
+		fmt.Fprintln(stdout, "usage: llgo build [flags] [packages]")
+		fmt.Fprintln(stdout, "\nCompile and link Go packages into a native executable or library.\n\nflags:")
+		fs := flag.NewFlagSet("build", flag.ContinueOnError)
+		fs.SetOutput(stdout)
+		var fl cliFlags
+		fl.bind(fs)
+		fs.PrintDefaults()
+		return 0
+	case "run":
+		fmt.Fprintln(stdout, "usage: llgo run [flags] [package] [arguments...]")
+		fmt.Fprintln(stdout, "\nCompile and execute a Go program.\n\nflags:")
+		fs := flag.NewFlagSet("run", flag.ContinueOnError)
+		fs.SetOutput(stdout)
+		var fl cliFlags
+		fl.bind(fs)
+		fs.PrintDefaults()
+		return 0
+	case "ir":
+		fmt.Fprintln(stdout, "usage: llgo ir [flags] [packages]")
+		fmt.Fprintln(stdout, "\nEmit LLVM textual IR for Go packages.\n\nflags:")
+		fs := flag.NewFlagSet("ir", flag.ContinueOnError)
+		fs.SetOutput(stdout)
+		var fl cliFlags
+		fl.bind(fs)
+		fs.PrintDefaults()
+		return 0
+	case "clean":
+		fmt.Fprintln(stdout, "usage: llgo clean [-cache] [-cache-dir dir]")
+		fmt.Fprintln(stdout, "\nRemove cached build artifacts.")
+		return 0
+	case "env":
+		fmt.Fprintln(stdout, "usage: llgo env [var ...]")
+		fmt.Fprintln(stdout, "\nPrint LLGo environment configuration.")
+		return 0
+	case "version":
+		fmt.Fprintln(stdout, "usage: llgo version")
+		fmt.Fprintln(stdout, "\nPrint llgo version and LLVM toolchain info.")
+		return 0
+	default:
+		fmt.Fprintf(stderr, "llgo help: unknown help topic %q\n", args[0])
+		usage(stderr)
+		return 2
+	}
 }
 
 func newDriverForCLI(cacheDir string) (*dag.Driver, error) {
@@ -292,9 +344,12 @@ func runCLI(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	rest := args[1:]
 
 	switch cmd {
-	case "-h", "-help", "--help", "help":
+	case "-h", "-help", "--help":
 		usage(stdout)
 		return 0
+
+	case "help":
+		return runHelp(rest, stdout, stderr)
 
 	case "version":
 		be, err := llvm.New(llvm.Config{})

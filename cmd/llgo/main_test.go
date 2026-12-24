@@ -76,6 +76,21 @@ func TestCLIVersionEnvCleanAndFlagValidation(t *testing.T) {
 		t.Fatalf("expected -pgo rejection, code=%d stderr=%q", code, errBuf.String())
 	}
 
+	// `llgo help` and `llgo help ir` must not leak internal compiler stage names.
+	for _, helpArgs := range [][]string{{"help"}, {"help", "ir"}} {
+		out.Reset()
+		errBuf.Reset()
+		if code := runCLI(helpArgs, nil, &out, &errBuf); code != 0 {
+			t.Fatalf("%v exited %d: %s", helpArgs, code, errBuf.String())
+		}
+		if strings.Contains(out.String(), "Stage ") {
+			t.Fatalf("%v leaked internal stage wording:\n%s", helpArgs, out.String())
+		}
+		if !strings.Contains(out.String(), "LLVM textual IR") {
+			t.Fatalf("%v missing LLVM textual IR description:\n%s", helpArgs, out.String())
+		}
+	}
+
 	// Unknown subcommand.
 	out.Reset()
 	errBuf.Reset()
