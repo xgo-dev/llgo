@@ -1,0 +1,435 @@
+// Package overlay implements the LLGo NewGen minimal 3-package Go stdlib
+// overlay ("runtime", "plugin", "runtime/cgo") for Go 1.24+ with zero GOROOT
+// source patches, zero CGo, and zero LLVM dependencies.
+//
+// Embedded overlay Go sources use standard //go:build expressions evaluated via
+// go/build/constraint against the target (GOOS, GOARCH, go1.24..go1.N) instead
+// of hardcoded driver file tables, and unmodified pure-Go GOROOT src/runtime
+// files (complex.go, float.go, utf8.go, alg.go, and hash64.go/hash32.go on
+// Go 1.24-1.26) are reused directly.
+package overlay
+
+import (
+	"bytes"
+	"crypto/sha256"
+	"embed"
+	"encoding/binary"
+	"fmt"
+	"go/build/constraint"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
+
+	"github.com/xgo-dev/llgo/target"
+)
+
+// MinGoMinor is the minimum supported Go minor version (Go 1.24+, SwissMap floor).
+const MinGoMinor = 24
+
+// OverlaidPackages lists the strictly three standard library packages overlaid
+// by LLGo NewGen. Every other stdlib package compiles unmodified from GOROOT.
+var OverlaidPackages = []string{
+	"plugin",
+	"runtime",
+	"runtime/cgo",
+}
+
+//go:embed files/runtime/*.go files/plugin/*.go files/runtime_cgo/*.go
+var embeddedFS embed.FS
+
+// IsOverlaid reports whether pkgPath is one of the three overlaid stdlib packages.
+func IsOverlaid(pkgPath string) bool {
+	return pkgPath == "runtime" || pkgPath == "plugin" || pkgPath == "runtime/cgo"
+}
+
+// Config configures resolution of overlaid stdlib packages and GOROOT reuse.
+type Config struct {
+	Target       *target.Spec
+	GOROOT       string // Optional GOROOT path for reusing unmodified pure-Go runtime files & BuildOverlayMap
+	GoVersion    string // Optional version string (e.g. "go1.27.4" or "1.24")
+	GoMinor      int    // Optional explicit minor version override (>= 24); 0 auto-detects
+	Freestanding bool   // Force freestanding zero-dependency runtime (auto-true for wasm/embedded)
+}
+
+// SourceFile represents one resolved Go source file in an overlaid package.
+type SourceFile struct {
+	Name       string // Virtual name or absolute GOROOT path when FromGOROOT is true
+	Src        []byte
+	FromGOROOT bool
+}
+
+// PackageSet is the deterministic set of source files and metadata for one
+// resolved overlaid standard library package.
+type PackageSet struct {
+	ImportPath   string
+	Dir          string
+	GoVersion    string
+	GoMinor      int
+	Freestanding bool
+	Sources      []SourceFile
+	ReusedGOROOT []string
+	Hash         [32]byte
+}
+
+// Resolve selects and materializes the Go source files for pkgPath ("runtime",
+// "plugin", or "runtime/cgo") matching cfg.Target and the detected Go minor
+// version (>= 1.24).
+func Resolve(pkgPath string, cfg Config) (*PackageSet, error) {
+	if !IsOverlaid(pkgPath) {
+		return nil, fmt.Errorf("overlay: package %q is not overlaid (only runtime, plugin, runtime/cgo)", pkgPath)
+	}
+	if cfg.Target == nil {
+		return nil, fmt.Errorf("overlay: missing target.Spec")
+	}
+
+	goMinor, goVer, err := resolveGoVersion(cfg)
+	if err != nil {
+		return nil, err
+	}
+	freestanding := cfg.Freestanding || isFreestandingTarget(cfg.Target)
+
+	var embedDir string
+	switch pkgPath {
+	case "runtime":
+		embedDir = "files/runtime"
+	case "plugin":
+		embedDir = "files/plugin"
+	case "runtime/cgo":
+		embedDir = "files/runtime_cgo"
+	}
+
+	entries, err := fs.ReadDir(embeddedFS, embedDir)
+	if err != nil {
+		return nil, fmt.Errorf("overlay: read embedded %s: %w", embedDir, err)
+	}
+	slices.SortFunc(entries, func(a, b fs.DirEntry) int {
+		return strings.Compare(a.Name(), b.Name())
+	})
+
+	eval := makeTagEvaluator(cfg.Target, goMinor, freestanding)
+
+	ps := &PackageSet{
+		ImportPath:   pkgPath,
+		Dir:          "<llgo/overlay/" + pkgPath + ">",
+		GoVersion:    goVer,
+		GoMinor:      goMinor,
+		Freestanding: freestanding,
+	}
+
+	if pkgPath == "runtime" {
+		constsSrc := fmt.Sprintf(`package runtime
+
+const (
+	GOOS             = %q
+	GOARCH           = %q
+	defaultGOROOT    = %q
+	defaultGoVersion = %q
+)
+`, cfg.Target.GOOS, cfg.Target.GOARCH, cfg.GOROOT, goVer)
+		ps.Sources = append(ps.Sources, SourceFile{
+			Name: "target_consts.go",
+			Src:  []byte(constsSrc),
+		})
+	}
+
+	for _, ent := range entries {
+		if ent.IsDir() || !strings.HasSuffix(ent.Name(), ".go") {
+			continue
+		}
+		data, err := embeddedFS.ReadFile(embedDir + "/" + ent.Name())
+		if err != nil {
+			return nil, fmt.Errorf("overlay: read %s/%s: %w", embedDir, ent.Name(), err)
+		}
+		matched, err := matchBuildTags(data, eval)
+		if err != nil {
+			return nil, fmt.Errorf("overlay: parse build tag in %s/%s: %w", embedDir, ent.Name(), err)
+		}
+		if !matched {
+			continue
+		}
+		ps.Sources = append(ps.Sources, SourceFile{
+			Name: ent.Name(),
+			Src:  data,
+		})
+	}
+
+	if pkgPath == "runtime" && !freestanding {
+		reused := gorootReuseFiles(cfg.Target, goMinor)
+		if cfg.GOROOT != "" {
+			for _, rel := range reused {
+				abs := filepath.Join(cfg.GOROOT, "src", "runtime", rel)
+				data, err := os.ReadFile(abs)
+				if err != nil {
+					return nil, fmt.Errorf("overlay: reuse GOROOT src/runtime/%s: %w", rel, err)
+				}
+				ps.Sources = append(ps.Sources, SourceFile{
+					Name:       abs,
+					Src:        data,
+					FromGOROOT: true,
+				})
+				ps.ReusedGOROOT = append(ps.ReusedGOROOT, rel)
+			}
+		} else {
+			ps.ReusedGOROOT = append(ps.ReusedGOROOT, reused...)
+		}
+	}
+
+	ps.Hash = computePackageHash(ps)
+	return ps, nil
+}
+
+// BuildOverlayMap constructs a virtual file overlay map suitable for
+// packages.Config.Overlay covering all three overlaid stdlib packages
+// ("runtime", "plugin", "runtime/cgo") under cfg.GOROOT/src/.
+//
+// Existing non-reused GOROOT .go/.s files in those three directories are marked
+// deleted (nil bytes), unmodified reused pure-Go GOROOT files are preserved,
+// and selected overlay files are materialized with their //go:build gate
+// stripped so downstream loaders need no custom build tags.
+func BuildOverlayMap(cfg Config) (map[string][]byte, error) {
+	if cfg.GOROOT == "" {
+		return nil, fmt.Errorf("overlay: BuildOverlayMap requires Config.GOROOT")
+	}
+	if cfg.Target == nil {
+		return nil, fmt.Errorf("overlay: BuildOverlayMap requires Config.Target")
+	}
+
+	ov := make(map[string][]byte, 256)
+	for _, pkgPath := range OverlaidPackages {
+		ps, err := Resolve(pkgPath, cfg)
+		if err != nil {
+			return nil, err
+		}
+		pkgDir := filepath.Join(cfg.GOROOT, "src", filepath.FromSlash(pkgPath))
+		reusedSet := make(map[string]bool, len(ps.ReusedGOROOT))
+		for _, r := range ps.ReusedGOROOT {
+			reusedSet[r] = true
+		}
+
+		if entries, err := os.ReadDir(pkgDir); err == nil {
+			for _, ent := range entries {
+				if ent.IsDir() {
+					continue
+				}
+				name := ent.Name()
+				if !strings.HasSuffix(name, ".go") && !strings.HasSuffix(name, ".s") && !strings.HasSuffix(name, ".h") {
+					continue
+				}
+				if reusedSet[name] {
+					continue
+				}
+				ov[filepath.Join(pkgDir, name)] = nil
+			}
+		}
+
+		for _, sf := range ps.Sources {
+			if sf.FromGOROOT {
+				continue
+			}
+			vpath := filepath.Join(pkgDir, "llgo_overlay_"+sf.Name)
+			ov[vpath] = stripLeadingBuildTag(sf.Src)
+		}
+	}
+	return ov, nil
+}
+
+func isFreestandingTarget(spec *target.Spec) bool {
+	if spec == nil {
+		return false
+	}
+	if spec.GOOS == "wasip1" || spec.GOOS == "js" || spec.GOARCH == "wasm" {
+		return true
+	}
+	return spec.GOOS == "none" || spec.GOOS == "baremetal"
+}
+
+func gorootReuseFiles(spec *target.Spec, goMinor int) []string {
+	files := []string{"complex.go", "float.go", "utf8.go", "alg.go"}
+	if goMinor < 27 {
+		if is32BitTarget(spec) {
+			files = append(files, "hash32.go")
+		} else {
+			files = append(files, "hash64.go")
+		}
+	}
+	return files
+}
+
+func is32BitTarget(spec *target.Spec) bool {
+	if spec == nil {
+		return false
+	}
+	if ps := spec.PtrSize(); ps == 4 {
+		return true
+	} else if ps == 8 {
+		return false
+	}
+	switch spec.GOARCH {
+	case "386", "arm", "wasm", "mips", "mipsle", "riscv":
+		return true
+	default:
+		return false
+	}
+}
+
+func resolveGoVersion(cfg Config) (minor int, version string, err error) {
+	version = strings.TrimSpace(cfg.GoVersion)
+	if version == "" && cfg.GOROOT != "" {
+		if data, rerr := os.ReadFile(filepath.Join(cfg.GOROOT, "VERSION")); rerr == nil {
+			first, _, _ := strings.Cut(strings.TrimSpace(string(data)), "\n")
+			version = strings.TrimSpace(first)
+		}
+	}
+	if cfg.GoMinor > 0 {
+		minor = cfg.GoMinor
+		if version == "" {
+			version = fmt.Sprintf("go1.%d", minor)
+		}
+	} else if version != "" {
+		minor = parseGoMinor(version)
+	}
+	if minor == 0 {
+		minor = 27
+		if version == "" {
+			version = "go1.27"
+		}
+	}
+	if minor < MinGoMinor {
+		return 0, "", fmt.Errorf("overlay: Go 1.%d is unsupported (minimum is Go 1.%d)", minor, MinGoMinor)
+	}
+	if !strings.HasPrefix(version, "go") {
+		version = "go" + version
+	}
+	return minor, version, nil
+}
+
+func parseGoMinor(ver string) int {
+	s := strings.TrimSpace(ver)
+	s = strings.TrimPrefix(s, "go")
+	if !strings.HasPrefix(s, "1.") {
+		return 0
+	}
+	rest := s[2:]
+	n := 0
+	for n < len(rest) && rest[n] >= '0' && rest[n] <= '9' {
+		n++
+	}
+	if n == 0 {
+		return 0
+	}
+	v, err := strconv.Atoi(rest[:n])
+	if err != nil {
+		return 0
+	}
+	return v
+}
+
+func makeTagEvaluator(spec *target.Spec, goMinor int, freestanding bool) func(string) bool {
+	return func(tag string) bool {
+		switch tag {
+		case "llgo":
+			return true
+		case spec.GOOS, spec.GOARCH:
+			return true
+		case "unix":
+			switch spec.GOOS {
+			case "aix", "android", "darwin", "dragonfly", "freebsd", "hurd", "illumos", "ios", "linux", "netbsd", "openbsd", "solaris":
+				return true
+			}
+			return false
+		case "wasm":
+			return spec.GOARCH == "wasm" || spec.GOOS == "wasip1" || spec.GOOS == "js"
+		case "embedded":
+			return freestanding && spec.GOARCH != "wasm" && spec.GOOS != "wasip1" && spec.GOOS != "js"
+		case "freestanding":
+			return freestanding
+		case "32bit":
+			return is32BitTarget(spec)
+		case "64bit":
+			return !is32BitTarget(spec)
+		}
+		if strings.HasPrefix(tag, "go1.") {
+			if m := parseGoMinor(tag); m > 0 {
+				return goMinor >= m
+			}
+		}
+		return false
+	}
+}
+
+func matchBuildTags(src []byte, eval func(string) bool) (bool, error) {
+	expr, err := extractBuildConstraint(src)
+	if err != nil {
+		return false, err
+	}
+	if expr == nil {
+		return true, nil
+	}
+	return expr.Eval(eval), nil
+}
+
+func extractBuildConstraint(src []byte) (constraint.Expr, error) {
+	lines := bytes.Split(src, []byte{'\n'})
+	for _, raw := range lines {
+		line := strings.TrimSpace(string(raw))
+		if line == "" {
+			continue
+		}
+		if strings.HasPrefix(line, "package ") {
+			return nil, nil
+		}
+		if constraint.IsGoBuild(line) {
+			return constraint.Parse(line)
+		}
+	}
+	return nil, nil
+}
+
+func stripLeadingBuildTag(src []byte) []byte {
+	lines := bytes.Split(src, []byte{'\n'})
+	out := make([][]byte, 0, len(lines))
+	stripped := false
+	for _, line := range lines {
+		trimmed := strings.TrimSpace(string(line))
+		if !stripped && constraint.IsGoBuild(trimmed) {
+			stripped = true
+			continue
+		}
+		out = append(out, line)
+	}
+	return bytes.Join(out, []byte{'\n'})
+}
+
+func computePackageHash(ps *PackageSet) [32]byte {
+	h := sha256.New()
+	var buf [8]byte
+	writeStr := func(s string) {
+		binary.LittleEndian.PutUint64(buf[:], uint64(len(s)))
+		h.Write(buf[:])
+		h.Write([]byte(s))
+	}
+	h.Write([]byte("llgo-runtime-overlay-v1\x00"))
+	writeStr(ps.ImportPath)
+	writeStr(ps.GoVersion)
+	binary.LittleEndian.PutUint64(buf[:], uint64(ps.GoMinor))
+	h.Write(buf[:])
+	if ps.Freestanding {
+		h.Write([]byte{1})
+	} else {
+		h.Write([]byte{0})
+	}
+	binary.LittleEndian.PutUint64(buf[:], uint64(len(ps.Sources)))
+	h.Write(buf[:])
+	for _, sf := range ps.Sources {
+		writeStr(sf.Name)
+		binary.LittleEndian.PutUint64(buf[:], uint64(len(sf.Src)))
+		h.Write(buf[:])
+		h.Write(sf.Src)
+	}
+	var out [32]byte
+	h.Sum(out[:0])
+	return out
+}
