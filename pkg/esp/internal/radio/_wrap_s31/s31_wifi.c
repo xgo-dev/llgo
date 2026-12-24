@@ -642,6 +642,22 @@ static int bss_addr_ok(uint32_t a) {
            (a >= 0x50000000u && a < 0x60000000u);
 }
 
+/* Read-only probe: is this BSSID in the scan ap list the blob's connect
+ * reuses? Same head (g_ic+312) and record layout (+0 next, +4 bssid) as
+ * llgo_bss_direct_connect - the fill-and-leave prescan uses it to tell
+ * "this candidate is not on air" from "the radio is deaf". */
+int32_t llgo_bss_list_has(const uint8_t *bssid6) {
+    extern uint8_t g_ic[];
+    uint32_t rec = *(volatile uint32_t *)(uintptr_t)(g_ic + 312u);
+    for (uint32_t i = 0; i < 32u && rec; i++) {
+        if (!bss_addr_ok(rec)) return 0;
+        volatile uint8_t *r = (volatile uint8_t *)(uintptr_t)rec;
+        if (memcmp((const void *)(r + 4u), bssid6, 6) == 0) return 1;
+        rec = *(volatile uint32_t *)(uintptr_t)rec;
+    }
+    return 0;
+}
+
 extern int32_t llgo_txchain_hook(void);
 extern void llgo_txchain_report(void);
 extern void llgo_authpath_report(void);

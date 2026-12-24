@@ -504,6 +504,15 @@ func DirectConnect(bssid [6]uint8, channel int) int32 {
 	return directConnect(&bssid[0], int32(channel))
 }
 
+//go:linkname bssListHas C.llgo_bss_list_has
+func bssListHas(bssid *uint8) int32
+
+// BssListHas reports whether bssid is in the blob's scan ap list. Unlike
+// ScanFetch it is read-only and leaves the table intact for DirectConnect.
+func BssListHas(bssid [6]uint8) bool {
+	return bssListHas(&bssid[0]) != 0
+}
+
 // TxProbe pushes one raw probe request (our MAC, broadcast dst) through
 // the blob's esp_wifi_80211_tx; the AP's unicast answer shows up in the
 // promiscuous tap if the TX engine is alive.
