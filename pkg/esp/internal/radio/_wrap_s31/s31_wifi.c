@@ -785,7 +785,7 @@ int32_t llgo_bss_direct_connect(const uint8_t *bssid6, int32_t channel) {
              * auth eb: P[0] bit3 (lmacSetTxFrame hard gate) and the P[4]
              * format bits = 2/legacy (else the NAN dead path). No attr
              * bit - with it the frame drains without ever radiating. */
-            d[0] |= 0x8u;
+            d[0] |= 0x408u;
             d[4] = (d[4] & ~0xc00000u) | 0x800000u;
             ets_printf("[patch] P0=%08x P4=%08x\n", (unsigned)d[0],
                        (unsigned)d[4]);
@@ -855,7 +855,7 @@ int32_t llgo_bss_direct_connect(const uint8_t *bssid6, int32_t channel) {
         if (d[0] & 0x10000u) {
             continue;   /* the bounced auth frame - the blob owns it */
         }
-        d[0] |= 0x8u;
+        d[0] |= 0x408u;
         d[4] = (d[4] & ~0xc00000u) | 0x800000u;
         int32_t rc = ppProcessTxQ((int32_t)q);
         ets_printf("[kick2] q%u rc=%d P0=%08x\n", (unsigned)q, (int)rc,
@@ -910,7 +910,7 @@ int32_t llgo_txq_kick(void) {
         uint32_t P = e[13];
         if (P >= 0x2f000000u && P < 0x2f080000u) {
             volatile uint32_t *d = (volatile uint32_t *)(uintptr_t)P;
-            d[0] |= 0x8u;
+            d[0] |= 0x408u;
             d[4] = (d[4] & ~0xc00000u) | 0x800000u | 0x10000u;
         }
         int32_t rc = ppProcessTxQ((int32_t)ac);
@@ -2641,7 +2641,7 @@ int32_t llgo_txq_pump_poll(void) {
         if (d[0] & 0x10000u) {
             continue;
         }
-        d[0] |= 0x8u;
+        d[0] |= 0x408u;
         d[4] = (d[4] & ~0xc00000u) | 0x800000u;
         ppProcessTxQ((int32_t)q);
         kicked++;
