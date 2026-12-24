@@ -588,7 +588,7 @@ func TestCallingConventionsAttributesAndEH(t *testing.T) {
 		`to label %b1 unwind label %b2`,
 		`call i64 (i64) %p1(i64`,
 		`landingpad { ptr, i32 }`,
-		`catch ptr null`,
+		"cleanup\n          catch ptr null",
 		`extractvalue { ptr, i32 }`,
 		`resume { ptr, i32 }`,
 		`declare i32 @__llgo_eh_personality(...)`,

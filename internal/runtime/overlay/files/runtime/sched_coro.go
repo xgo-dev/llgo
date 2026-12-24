@@ -36,8 +36,18 @@ func Goexit() {
 	if gp != nil && rtSched.activeLoop && !gp.isMain {
 		gp.goexitPending = true
 		gp.parked = false
+		if ehRaiseGoexit() {
+			return
+		}
+		gp.goexitForceKill = true
 		frame := coroPoolAlloc(unsafe.Sizeof(coroFrameHeader{}))
 		rtPublishLeafFrame(frame, rtResumeCodePtr(leafYieldResume))
+		return
+	}
+	if gp != nil {
+		gp.goexitPending = true
+	}
+	if ehRaiseGoexit() {
 		return
 	}
 	if !runqEmpty() || rtTimerCount() > 0 || rtPollWaiterCount() > 0 {

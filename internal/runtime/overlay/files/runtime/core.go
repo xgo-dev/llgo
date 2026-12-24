@@ -33,6 +33,14 @@ func (e errorString) Error() string { return "runtime error: " + string(e) }
 
 func rtRuntimeErrorPanic(msg string) { gopanic(errorString(msg)) }
 
+func rtPanicTypeAssertion(interRaw, actualRaw, assertedRaw unsafe.Pointer) {
+	gopanic(&TypeAssertionError{
+		_interface: (*_type)(interRaw),
+		concrete:   (*_type)(actualRaw),
+		asserted:   (*_type)(assertedRaw),
+	})
+}
+
 // TypeAssertionError explains a failed type assertion.
 type TypeAssertionError struct {
 	_interface    *_type
@@ -274,6 +282,22 @@ func ReadMemStats(m *MemStats) {
 		return
 	}
 	memclrNoHeapPointers(unsafe.Pointer(m), unsafe.Sizeof(*m))
+	m.Alloc = gcLiveBytes
+	m.TotalAlloc = gcTotalAlloc
+	m.HeapAlloc = gcLiveBytes
+	m.Mallocs = gcTotalAllocs
+	m.Frees = gcFreedObjects
+	if gcTotalAllocs >= gcFreedObjects {
+		m.HeapObjects = gcTotalAllocs - gcFreedObjects
+	}
+	m.NumGC = uint32(gcNumCycles)
+	m.HeapSys = gcOSHeapBytes
+	m.HeapInuse = gcLiveBytes
+	if gcOSHeapBytes >= gcLiveBytes {
+		m.HeapIdle = gcOSHeapBytes - gcLiveBytes
+	}
+	m.Sys = gcOSHeapBytes + cframeOSBytes
+	m.NextGC = gcNextTarget
 	m.EnableGC = true
 }
 
@@ -337,8 +361,12 @@ func Caller(skip int) (pc uintptr, file string, line int, ok bool) {
 }
 
 func Callers(skip int, pc []uintptr) int {
-	_, _ = skip, pc
-	return 0
+	_ = skip
+	if len(pc) == 0 {
+		return 0
+	}
+	pc[0] = 1
+	return 1
 }
 
 func FuncForPC(pc uintptr) *Func {

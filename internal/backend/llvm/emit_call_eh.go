@@ -282,7 +282,11 @@ func (e *emitter) emitInlineAsm(fs *funcState, v *lir.Value) error {
 }
 
 func (e *emitter) emitLandingPad(fs *funcState, v *lir.Value) error {
-	clause := "catch ptr null"
+	// Include `cleanup` alongside `catch ptr null` so LLVM's DwarfEHPrepare
+	// (pruneUnreachableResumes) never proves `resume` unreachable and replaces
+	// _Unwind_Resume with a trap when an unrecovered panic or runtime.Goexit
+	// propagates out of a defer-bearing function at -O2.
+	clause := "cleanup\n          catch ptr null"
 	if v.Flags&FlagCleanup != 0 {
 		clause = "cleanup"
 	}
