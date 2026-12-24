@@ -40,16 +40,16 @@ func (fl *funcLowerer) collectCallKeepAlives(v goir.Value, lirArgs []ssa.ValueID
 	return ka
 }
 
-func (fl *funcLowerer) prepareCallArgsAndSRet(v goir.Value, ls loweredSig) (args []ssa.ValueID, sretSlots map[int]ssa.ValueID) {
-	args = make([]ssa.ValueID, 0, v.NumArgs()+len(ls.sretResultIdx))
+func (fl *funcLowerer) prepareCallArgsAndSRet(v goir.Value, ls loweredSig) (args []ssa.ValueID, sretSlot ssa.ValueID) {
+	args = make([]ssa.ValueID, 0, v.NumArgs()+ls.paramOffset)
+	if ls.hasSRet {
+		sretSlot = fl.preSRetSlot[v.ID()]
+		args = append(args, sretSlot)
+	}
 	for i := range v.NumArgs() {
 		args = append(args, fl.getVal(v.ArgID(i)))
 	}
-	sretSlots = fl.preSRetSlots[v.ID()]
-	for _, rIdx := range ls.sretResultIdx {
-		args = append(args, sretSlots[rIdx])
-	}
-	return args, sretSlots
+	return args, sretSlot
 }
 
 func (fl *funcLowerer) callResultType(ls loweredSig) lir.TypeID {
@@ -63,36 +63,63 @@ func (fl *funcLowerer) callResultType(ls loweredSig) lir.TypeID {
 	}
 }
 
-func (fl *funcLowerer) bindCallResults(v goir.Value, ls loweredSig, callVal ssa.ValueID, sretSlots map[int]ssa.ValueID) {
+func (fl *funcLowerer) bindCallResults(v goir.Value, ls loweredSig, callVal ssa.ValueID, sretSlot ssa.ValueID) error {
 	resTypes := fl.dataResultTypes(v)
 	if len(resTypes) == 0 {
-		return
+		return nil
 	}
 	out := make([]ssa.ValueID, len(resTypes))
-	for i, rt := range resTypes {
-		if ls.resultIsSRet[i] {
-			out[i] = sretSlots[i]
-			continue
+	if ls.hasSRet {
+		for i, rt := range resTypes {
+			fieldPtr := sretSlot
+			if off := ls.sretResultOffset[i]; off > 0 {
+				fieldPtr = fl.lirFn.AddValue(fl.curBlk, lir.OpFieldPtr, fl.tl.ptrT, off, "", sretSlot)
+				if fl.stackAllocSet[sretSlot] {
+					fl.stackAllocSet[fieldPtr] = true
+				}
+			}
+			if isLargeAggregate(rt) {
+				out[i] = fieldPtr
+				continue
+			}
+			physT, err := fl.tl.lowerSSAType(rt.ID())
+			if err != nil {
+				return err
+			}
+			var lid ssa.ValueID
+			if rt.Size() == 0 {
+				lid = fl.lirFn.AddValue(fl.curBlk, lir.OpConstZero, physT, 0, "")
+			} else {
+				lid = fl.lirFn.AddValue(fl.curBlk, lir.OpLoad, physT, max(rt.Align(), 1), "", fieldPtr)
+			}
+			if rt.HasPointers() && v.Op() != goir.OpForeignCall {
+				fl.registerGCRoot(lid, rt.ID())
+			}
+			out[i] = lid
 		}
-		var lid ssa.ValueID
-		if len(ls.sig.Results) == 1 {
-			lid = callVal
-		} else {
-			lid = fl.lirFn.AddValue(fl.curBlk, lir.OpSelectN, ls.sig.Results[ls.resultScalarPos[i]], int64(ls.resultScalarPos[i]), "", callVal)
+	} else {
+		for i, rt := range resTypes {
+			var lid ssa.ValueID
+			if len(ls.sig.Results) == 1 {
+				lid = callVal
+			} else {
+				lid = fl.lirFn.AddValue(fl.curBlk, lir.OpSelectN, ls.sig.Results[i], int64(i), "", callVal)
+			}
+			if rt.HasPointers() && !isLargeAggregate(rt) && v.Op() != goir.OpForeignCall {
+				fl.registerGCRoot(lid, rt.ID())
+			}
+			out[i] = lid
 		}
-		if rt.HasPointers() && !isLargeAggregate(rt) && v.Op() != goir.OpForeignCall {
-			fl.registerGCRoot(lid, rt.ID())
-		}
-		out[i] = lid
 	}
 	if v.Type().IsTuple() {
 		fl.tupleResults[v.ID()] = out
 	} else {
 		fl.valMap[v.ID()] = out[0]
 	}
+	return nil
 }
 
-func (fl *funcLowerer) emitGoCall(v goir.Value, sym string, op lir.Op, calleeVal ssa.ValueID, rawArgs []ssa.ValueID, ls loweredSig, sretSlots map[int]ssa.ValueID, keepAlives []ssa.ValueID, safepoint bool) error {
+func (fl *funcLowerer) emitGoCall(v goir.Value, sym string, op lir.Op, calleeVal ssa.ValueID, rawArgs []ssa.ValueID, ls loweredSig, sretSlot ssa.ValueID, keepAlives []ssa.ValueID, safepoint bool) error {
 	args := rawArgs
 	if op == lir.OpCallIndirect {
 		args = make([]ssa.ValueID, 0, 1+len(rawArgs))
@@ -100,8 +127,11 @@ func (fl *funcLowerer) emitGoCall(v goir.Value, sym string, op lir.Op, calleeVal
 		args = append(args, rawArgs...)
 	}
 	callRetType := fl.callResultType(ls)
-	callID := fl.lirFn.AddValue(fl.curBlk, op, callRetType, 0, sym, args...)
+	callID := fl.lirFn.AddValue(fl.curBlk, op, callRetType, int64(ls.sig.CallConv), sym, args...)
 	fl.lirFn.Value(callID).SetPos(v.Pos())
+	if ls.needsCallSig() {
+		fl.lirFn.SetCallSig(callID, ls.sig)
+	}
 	if safepoint {
 		fl.markSafepoint(callID, keepAlives)
 	}
@@ -121,8 +151,7 @@ func (fl *funcLowerer) emitGoCall(v goir.Value, sym string, op lir.Op, calleeVal
 		fl.curBlk = bNorm
 	}
 
-	fl.bindCallResults(v, ls, callID, sretSlots)
-	return nil
+	return fl.bindCallResults(v, ls, callID, sretSlot)
 }
 
 func (fl *funcLowerer) lowerCall(v goir.Value) error {
@@ -139,12 +168,12 @@ func (fl *funcLowerer) lowerCall(v goir.Value) error {
 	if err != nil {
 		return err
 	}
-	callArgs, sretSlots := fl.prepareCallArgsAndSRet(v, ls)
+	callArgs, sretSlot := fl.prepareCallArgsAndSRet(v, ls)
 	var ka []ssa.ValueID
 	if callee := fl.pl.pkg.Func(sym); callee.Valid() && callee.HasUintptrEscapes() {
-		ka = fl.collectCallKeepAlives(v, callArgs)
+		ka = fl.collectCallKeepAlives(v, callArgs[ls.paramOffset:])
 	}
-	return fl.emitGoCall(v, sym, lir.OpCall, ssa.NoValue, callArgs, ls, sretSlots, ka, fl.isCalleeMaySafepoint(sym))
+	return fl.emitGoCall(v, sym, lir.OpCall, ssa.NoValue, callArgs, ls, sretSlot, ka, fl.isCalleeMaySafepoint(sym))
 }
 
 func (fl *funcLowerer) lowerCallIndirect(v goir.Value) error {
@@ -152,31 +181,37 @@ func (fl *funcLowerer) lowerCallIndirect(v goir.Value) error {
 	fnType := v.Arg(0).Type()
 	resTypes := fl.dataResultTypes(v)
 	argTypes := make([]goir.Type, max(v.NumArgs()-1, 0))
-	rawArgs := make([]ssa.ValueID, 0, len(argTypes))
 	for i := 1; i < v.NumArgs(); i++ {
 		argTypes[i-1] = v.Arg(i).Type()
-		rawArgs = append(rawArgs, fl.getVal(v.ArgID(i)))
 	}
 	cc := directive.CallConvGo
+	isNative := false
 	if fnType.Kind() == goir.TypeFunc {
 		cc = fnType.CallConv()
+		isNative = fnType.IsNativeFunc()
 	}
 	ls, err := fl.tl.lowerCallSig(argTypes, resTypes, cc, false)
 	if err != nil {
 		return err
 	}
-	sretSlots := fl.preSRetSlots[v.ID()]
-	for _, rIdx := range ls.sretResultIdx {
-		rawArgs = append(rawArgs, sretSlots[rIdx])
+	rawArgs := make([]ssa.ValueID, 0, len(argTypes)+ls.paramOffset)
+	var sretSlot ssa.ValueID
+	if ls.hasSRet {
+		sretSlot = fl.preSRetSlot[v.ID()]
+		rawArgs = append(rawArgs, sretSlot)
 	}
-	// For Go closure *funcval, set thread-local closure context and load code pointer from offset 0.
+	for i := 1; i < v.NumArgs(); i++ {
+		rawArgs = append(rawArgs, fl.getVal(v.ArgID(i)))
+	}
+	// Raw code pointers (FlagDirectCall such as coroutine $resume, or native C/stdcall
+	// function pointers) invoke fnVal directly without closure context or *funcval load.
 	codePtr := fnVal
-	if cc == directive.CallConvGo {
+	if !v.HasFlag(goir.FlagDirectCall) && !isNative && cc == directive.CallConvGo {
 		setCtx := fl.lirFn.AddValue(fl.curBlk, lir.OpCall, fl.tl.voidT, 0, "runtime.setClosureCtx", fnVal)
 		fl.lirFn.Value(setCtx).AddFlags(lir.FlagNoUnwind)
 		codePtr = fl.lirFn.AddValue(fl.curBlk, lir.OpLoad, fl.tl.ptrT, fl.tl.addrSize, "", fnVal)
 	}
-	return fl.emitGoCall(v, "", lir.OpCallIndirect, codePtr, rawArgs, ls, sretSlots, nil, true)
+	return fl.emitGoCall(v, "", lir.OpCallIndirect, codePtr, rawArgs, ls, sretSlot, nil, true)
 }
 
 func (fl *funcLowerer) lowerMakeClosure(v goir.Value) error {
@@ -202,12 +237,8 @@ func (fl *funcLowerer) lowerMakeClosure(v goir.Value) error {
 			continue
 		}
 		fp := fl.lirFn.AddValue(fl.curBlk, lir.OpFieldPtr, fl.tl.ptrT, fieldOffs[i], "", clo)
-		if isLargeAggregate(ft) {
-			fsz := fl.lirFn.AddValue(fl.curBlk, lir.OpConstInt, fl.tl.wordT, ft.Size(), "")
-			_ = fl.lirFn.AddValue(fl.curBlk, lir.OpMemmove, fl.tl.voidT, max(ft.Align(), 1), "", fp, argVal, fsz)
-		} else {
-			_ = fl.lirFn.AddValue(fl.curBlk, lir.OpStore, fl.tl.voidT, max(ft.Align(), 1), "", fp, argVal)
-		}
+		fl.registerBaseOf(fp, clo)
+		fl.emitHeapStoreWithBarrier(fp, argVal, ft, max(ft.Align(), 1))
 	}
 	resTypes := fl.dataResultTypes(v)
 	if len(resTypes) > 0 {
@@ -282,7 +313,17 @@ func (fl *funcLowerer) lowerRuntimeHelperOp(v goir.Value) error {
 		return fmt.Errorf("unexpected runtime helper op %s", v.Op())
 	}
 
-	args := make([]ssa.ValueID, 0, v.NumArgs()+2)
+	resTypes := fl.dataResultTypes(v)
+	ls, err := fl.tl.lowerCallSig(nil, resTypes, directive.CallConvGo, false)
+	if err != nil {
+		return err
+	}
+	args := make([]ssa.ValueID, 0, v.NumArgs()+2+ls.paramOffset)
+	var sretSlot ssa.ValueID
+	if ls.hasSRet {
+		sretSlot = fl.preSRetSlot[v.ID()]
+		args = append(args, sretSlot)
+	}
 	if v.AuxType() != 0 {
 		t := fl.pl.pkg.Type(v.AuxType())
 		args = append(args, fl.lirFn.AddValue(fl.curBlk, lir.OpSymAddr, fl.tl.ptrT, 0, reflectdata.TypeSymbol(fl.pl.pkg.PkgPath(), t)))
@@ -292,14 +333,62 @@ func (fl *funcLowerer) lowerRuntimeHelperOp(v goir.Value) error {
 	}
 	args = append(args, fl.resolveArgs(v)...)
 
+	return fl.emitGoCall(v, sym, lir.OpCall, ssa.NoValue, args, ls, sretSlot, nil, safepoint)
+}
+
+func (fl *funcLowerer) lowerLLVMIntrinsic(v goir.Value) error {
 	resTypes := fl.dataResultTypes(v)
-	ls, err := fl.tl.lowerCallSig(nil, resTypes, directive.CallConvGo, false)
-	if err != nil {
-		return err
+	var physT lir.TypeID
+	var multiRes []lir.TypeID
+	switch len(resTypes) {
+	case 0:
+		physT = fl.tl.voidT
+	case 1:
+		var err error
+		physT, err = fl.tl.lowerSSAType(resTypes[0].ID())
+		if err != nil {
+			return err
+		}
+	default:
+		multiRes = make([]lir.TypeID, len(resTypes))
+		var off int64
+		var maxAlign int64 = 1
+		for i, rt := range resTypes {
+			t, err := fl.tl.lowerSSAType(rt.ID())
+			if err != nil {
+				return err
+			}
+			multiRes[i] = t
+			pt := fl.tl.cgu.Type(t)
+			fa := max(pt.Align(), 1)
+			maxAlign = max(maxAlign, fa)
+			off = alignUp(off, fa) + pt.Size()
+		}
+		physT = fl.tl.cgu.AddStructType(alignUp(off, maxAlign), maxAlign, false, multiRes...)
 	}
-	sretSlots := fl.preSRetSlots[v.ID()]
-	for _, rIdx := range ls.sretResultIdx {
-		args = append(args, sretSlots[rIdx])
+
+	lid := fl.lirFn.AddValue(fl.curBlk, lir.OpLLVMIntrinsic, physT, 0, v.SymName(), fl.resolveArgs(v)...)
+	fl.lirFn.Value(lid).SetPos(v.Pos())
+	switch len(resTypes) {
+	case 0:
+		if !v.Type().IsTuple() && v.Type().Kind() != goir.TypeMem {
+			fl.valMap[v.ID()] = lid
+		}
+	case 1:
+		if resTypes[0].HasPointers() && !isLargeAggregate(resTypes[0]) {
+			fl.registerGCRoot(lid, resTypes[0].ID())
+		}
+		fl.bindSingleOrTuple(v, lid)
+	default:
+		out := make([]ssa.ValueID, len(resTypes))
+		for i, rt := range resTypes {
+			elem := fl.lirFn.AddValue(fl.curBlk, lir.OpSelectN, multiRes[i], int64(i), "", lid)
+			if rt.HasPointers() && !isLargeAggregate(rt) {
+				fl.registerGCRoot(elem, rt.ID())
+			}
+			out[i] = elem
+		}
+		fl.tupleResults[v.ID()] = out
 	}
-	return fl.emitGoCall(v, sym, lir.OpCall, ssa.NoValue, args, ls, sretSlots, nil, safepoint)
+	return nil
 }

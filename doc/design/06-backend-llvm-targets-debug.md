@@ -45,7 +45,7 @@ Both adapters expose a stable `Backend.ID()` and implementation/ABI `Fingerprint
 
 ### 4.1 Fast Platform Direct Linking (`internal/linker`)
 - **macOS (`darwin/{arm64,amd64}`)**: Invokes `/usr/bin/ld` directly with cached macOS SDK path (skipping both `clang` driver overhead and `xcrun` subprocesses) and automatically links extracted `-framework <Name>` entries from `//go:cgo_import_dynamic`, falling back to `clang` only when sanitizers/PGO require clang runtime archives.
-- **Linux (`amd64`, `arm64`, glibc & musl)**: Defaults to `ld.lld` with `--icf=safe`, `-z pack-relative-relocs`, and `--gc-sections`.
+- **Linux (`amd64`, `arm64`, glibc & musl)**: Uses `--gc-sections` by default, enables `--icf=safe` when linking with `ld.lld`, and keeps `-z pack-relative-relocs` opt-in via target or user linker flags.
 - **Windows (`amd64`, `arm64`, `386`)**: Uses `lld-link` with COFF COMDAT deduplication, `/OPT:REF,ICF`, and automatic **`@response.rsp` response files** to avoid Windows's 32 KiB `CreateProcess` command-line length limit on large package graphs.
 - **Static Archive Unwind-Fence Analysis**: Runs pure-Go `ar`/Mach-O/ELF inspection (Proposal `05`) only when external `.a`/`.o` archives appear in link inputs (0 ms/0 B on pure-Go builds).
 

@@ -392,6 +392,7 @@ func rebuildWithDevirtRewrites(
 		wireTerminator(oldBi, curBlk)
 	}
 
+	fn.RemapResultSlots(fb, func(id ssa.ValueID) ssa.ValueID { return valMap[uint32(id)].ID() })
 	pkg.ReplaceFunc(fb)
 	return nil
 }

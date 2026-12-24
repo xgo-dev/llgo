@@ -205,8 +205,8 @@ func TestLowerBasicFunctionsAndFeatures(t *testing.T) {
 	if featFn == nil {
 		t.Fatal("missing lowered Features func")
 	}
-	if got := countCallSym(featFn, "runtime.gcWriteBarrier"); got != 1 {
-		t.Fatalf("expected 1 runtime.gcWriteBarrier for heap pointer store, got %d", got)
+	if got := countCallSym(featFn, "runtime.gcWriteBarrier"); got != 2 {
+		t.Fatalf("expected 2 runtime.gcWriteBarrier (heap pointer store + heap closure capture), got %d", got)
 	}
 	if got := countCallSym(featFn, "runtime.tlsPtr"); got != 1 {
 		t.Fatalf("expected single hoisted runtime.tlsPtr, got %d", got)
@@ -496,8 +496,16 @@ func TestLowerPreciseShadowGC_ColdBranchShrinkWrap(t *testing.T) {
 		if blockHasCallPrefix(coldOnly, bHot, "runtime.gcPush") || blockHasCallPrefix(coldOnly, bHot, "runtime.tlsPtr") || blockHasCallPrefix(coldOnly, bHot, "runtime.gcPop") {
 			t.Fatal("ColdOnly hot branch bHot must have ZERO shadow-stack/TLS ops")
 		}
-		if !blockHasCallPrefix(coldOnly, bCold, "runtime.gcPush1") || !blockHasCallPrefix(coldOnly, bCold, "runtime.gcPop") || !blockHasCallPrefix(coldOnly, bCold, "runtime.tlsPtr") {
-			t.Fatal("ColdOnly cold branch bCold must hold shrink-wrapped tlsPtr + gcPush1 + gcPop")
+		if !blockHasCallPrefix(coldOnly, bCold, "runtime.gcPush1") || !blockHasCallPrefix(coldOnly, bCold, "runtime.tlsPtr") {
+			t.Fatal("ColdOnly cold branch bCold must hold shrink-wrapped tlsPtr + gcPush1")
+		}
+		if coldOnly.Block(bCold).Kind() != lir.BlockInvoke {
+			t.Fatalf("ColdOnly cold branch unwinding call must use BlockInvoke for cleanup unwind, got %v", coldOnly.Block(bCold).Kind())
+		}
+		bCont := coldOnly.Block(bCold).Succ(0)
+		bClean := coldOnly.Block(bCold).Succ(1)
+		if !blockHasCallPrefix(coldOnly, bCont, "runtime.gcPop") || !blockHasCallPrefix(coldOnly, bClean, "runtime.gcPop") {
+			t.Fatal("ColdOnly cold branch invoke must pop shadow frame on both normal continuation and unwind cleanup")
 		}
 
 		// Negative case: BothBranches MUST push in entry b0 (1 push total, 1 tlsPtr total).

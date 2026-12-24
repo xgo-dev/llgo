@@ -353,6 +353,12 @@ func lowerInitialFunc(
 		fb.SetBlock(curBlk, spec)
 	}
 
+	fn.RemapResultSlots(fb, func(id ssa.ValueID) ssa.ValueID {
+		if int(id) < len(valMap) {
+			return valMap[id]
+		}
+		return ssa.NoValue
+	})
 	work.ReplaceFunc(fb)
 	return nil
 }

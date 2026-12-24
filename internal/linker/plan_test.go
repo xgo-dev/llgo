@@ -248,12 +248,15 @@ func TestPlanLinkLinuxCrossAndLDFlags(t *testing.T) {
 	}
 	assertContainsAll(t, clangPlan.Args,
 		"--target=aarch64-unknown-linux-gnu", "-fuse-ld=lld", "-shared", "-Wl,-soname,libfoo.so",
-		"-Wl,--gc-sections", "-Wl,--icf=safe", "-Wl,-z,pack-relative-relocs",
+		"-Wl,--gc-sections", "-Wl,--icf=safe",
 		"-flto=thin", "-Wl,--thinlto-cache-dir=/tmp/thinlto",
 		"-Wl,--export-dynamic", "-Wl,-s", "-Wl,-u,main.Entry",
 		"-Wl,-rpath,$ORIGIN", "-Wl,-rpath,$ORIGIN/../lib",
 		"-Wl,--build-id=none", "-Wl,-z,notext", "-static",
 	)
+	if slices.Contains(clangPlan.Args, "-Wl,-z,pack-relative-relocs") {
+		t.Fatalf("must not unconditionally emit pack-relative-relocs: %v", clangPlan.Args)
+	}
 	if countOccurrences(clangPlan.Args, "-Wl,--gc-sections") != 1 || slices.Contains(clangPlan.Args, "--gc-sections") {
 		t.Fatalf("unexpected --gc-sections handling: %v", clangPlan.Args)
 	}
@@ -278,7 +281,9 @@ func TestPlanLinkLinuxCrossAndLDFlags(t *testing.T) {
 	assertContainsSeq(t, direct.Args, "-m", "aarch64linux")
 	assertContainsSeq(t, direct.Args, "-soname", "libplug.so")
 	assertContainsAll(t, direct.Args, "-shared", "--gc-sections", "--icf=safe", "--export-dynamic", "-S")
-	assertContainsSeq(t, direct.Args, "-z", "pack-relative-relocs")
+	if slices.Contains(direct.Args, "pack-relative-relocs") {
+		t.Fatalf("must not unconditionally emit pack-relative-relocs on direct ld.lld: %v", direct.Args)
+	}
 	assertContainsSeq(t, direct.Args, "-rpath", "/opt/lib")
 
 	// Non-lld linker omits lld-only flags.
@@ -376,7 +381,10 @@ func TestPlanLinkWindowsWasmEmbeddedArchive(t *testing.T) {
 	if err != nil || emb.Tool != "ld.lld" || countOccurrences(emb.Args, "--gc-sections") != 1 {
 		t.Fatalf("PlanLink embedded unexpected: tool=%q args=%v err=%v", emb.Tool, emb.Args, err)
 	}
-	assertContainsAll(t, emb.Args, "-nostdlib", "--gc-sections", "--emit-relocs")
+	assertContainsAll(t, emb.Args, "--gc-sections", "--emit-relocs")
+	if slices.Contains(emb.Args, "-nostdlib") {
+		t.Fatalf("direct ld.lld must not receive clang-only -nostdlib: %v", emb.Args)
+	}
 	assertContainsSeq(t, emb.Args, "-T", "board.ld")
 
 	embClang, err := PlanLink(Config{
@@ -503,4 +511,141 @@ func countOccurrences(args []string, target string) int {
 		}
 	}
 	return n
+}
+
+func TestPlanLinkBatch3CrossPlatformFixes(t *testing.T) {
+	in := []Input{{Path: "main.o"}}
+
+	// 1. Darwin direct /usr/bin/ld unwraps -Wl, prefixes (splitting commas) in ExtraFlags;
+	// clang fallback preserves -Wl, as driver flags.
+	darwinDirect, err := PlanLink(Config{
+		Target:     &target.Spec{GOOS: "darwin", GOARCH: "arm64"},
+		Tools:      &toolchain.NativeToolchain{SDKPath: "/SDKs/MacOSX.sdk"},
+		Output:     "app",
+		Inputs:     in,
+		ExtraFlags: []string{"-Wl,-rpath,/opt/extra", "-Wl,-export_dynamic,-no_pie", "-L/custom"},
+	})
+	if err != nil {
+		t.Fatalf("PlanLink darwin direct: %v", err)
+	}
+	if darwinDirect.Tool != "/usr/bin/ld" {
+		t.Fatalf("Tool = %q, want /usr/bin/ld", darwinDirect.Tool)
+	}
+	assertContainsSeq(t, darwinDirect.Args, "-rpath", "/opt/extra")
+	assertContainsAll(t, darwinDirect.Args, "-export_dynamic", "-no_pie", "-L/custom")
+	for _, a := range darwinDirect.Args {
+		if strings.HasPrefix(a, "-Wl,") {
+			t.Fatalf("direct /usr/bin/ld must strip -Wl, prefix, found %q in %v", a, darwinDirect.Args)
+		}
+	}
+
+	darwinClang, err := PlanLink(Config{
+		Target:     &target.Spec{GOOS: "darwin", GOARCH: "arm64"},
+		Output:     "app",
+		Inputs:     in,
+		ExtraFlags: []string{"-Wl,-rpath,/opt/extra"},
+	})
+	if err != nil {
+		t.Fatalf("PlanLink darwin clang: %v", err)
+	}
+	assertContainsAll(t, darwinClang.Args, "-Wl,-rpath,/opt/extra")
+
+	// 2. Linux with tools.Linker == "" must NOT hardcode -fuse-ld=lld or lld-only flags.
+	linuxDefault, err := PlanLink(Config{
+		Target: &target.Spec{GOOS: "linux", GOARCH: "amd64"},
+		Tools:  &toolchain.NativeToolchain{Clang: "/usr/bin/clang"},
+		Output: "app",
+		Inputs: in,
+	})
+	if err != nil {
+		t.Fatalf("PlanLink linux default: %v", err)
+	}
+	assertContainsAll(t, linuxDefault.Args, "-Wl,--gc-sections")
+	for _, forbidden := range []string{"-fuse-ld=lld", "-Wl,--icf=safe", "-Wl,-z,pack-relative-relocs"} {
+		if slices.Contains(linuxDefault.Args, forbidden) {
+			t.Fatalf("linux plan with empty tools.Linker must not emit %q: %v", forbidden, linuxDefault.Args)
+		}
+	}
+
+	// Explicit opt-in for pack-relative-relocs via Target.LDFlags still works.
+	linuxOptIn, err := PlanLink(Config{
+		Target: &target.Spec{GOOS: "linux", GOARCH: "amd64", LDFlags: []string{"-z", "pack-relative-relocs"}},
+		Tools:  &toolchain.NativeToolchain{Clang: "/usr/bin/clang", Linker: "ld.lld"},
+		Output: "app",
+		Inputs: in,
+	})
+	if err != nil {
+		t.Fatalf("PlanLink linux opt-in: %v", err)
+	}
+	assertContainsAll(t, linuxOptIn.Args, "-fuse-ld=lld", "-Wl,--icf=safe", "-Wl,-z,pack-relative-relocs")
+
+	// 3. Windows includes default Win32 system import libs (kernel32.lib, bcrypt.lib) without duplicating user libs.
+	winDefaults, err := PlanLink(Config{
+		Target: &target.Spec{GOOS: "windows", GOARCH: "amd64"},
+		Output: "app.exe",
+		Inputs: in,
+	})
+	if err != nil {
+		t.Fatalf("PlanLink windows defaults: %v", err)
+	}
+	assertContainsAll(t, winDefaults.Args, "kernel32.lib", "bcrypt.lib")
+
+	winDedup, err := PlanLink(Config{
+		Target: &target.Spec{GOOS: "windows", GOARCH: "amd64"},
+		Output: "app.exe",
+		Inputs: in,
+		Libs:   []string{"KERNEL32", `C:\sdk\bcrypt.lib`},
+	})
+	if err != nil {
+		t.Fatalf("PlanLink windows dedup: %v", err)
+	}
+	if countOccurrences(winDedup.Args, "kernel32.lib") != 0 || countOccurrences(winDedup.Args, "KERNEL32.lib") != 1 {
+		t.Fatalf("duplicate kernel32 import lib in %v", winDedup.Args)
+	}
+	if countOccurrences(winDedup.Args, "bcrypt.lib") != 0 || countOccurrences(winDedup.Args, `C:\sdk\bcrypt.lib`) != 1 {
+		t.Fatalf("duplicate bcrypt import lib in %v", winDedup.Args)
+	}
+
+	// 4. Freestanding and non-MSVC (MinGW/GNU) Windows links must NOT force MSVC kernel32.lib/bcrypt.lib.
+	for _, tc := range []struct {
+		name string
+		cfg  Config
+	}{
+		{
+			"no_default_libs_flag",
+			Config{Target: &target.Spec{GOOS: "windows", GOARCH: "amd64"}, Output: "app.exe", Inputs: in, NoDefaultLibs: true},
+		},
+		{
+			"extra_nodefaultlib",
+			Config{Target: &target.Spec{GOOS: "windows", GOARCH: "amd64"}, Output: "app.exe", Inputs: in, ExtraFlags: []string{"/NODEFAULTLIB"}},
+		},
+		{
+			"freestanding_tag",
+			Config{Target: &target.Spec{GOOS: "windows", GOARCH: "amd64", BuildTags: []string{"freestanding"}}, Output: "app.exe", Inputs: in},
+		},
+		{
+			"libc_none",
+			Config{Target: &target.Spec{GOOS: "windows", GOARCH: "amd64", Libc: "none"}, Output: "app.exe", Inputs: in},
+		},
+		{
+			"mingw_gnu_triple",
+			Config{Target: &target.Spec{GOOS: "windows", GOARCH: "amd64", Triple: "x86_64-w64-windows-gnu"}, Output: "app.exe", Inputs: in},
+		},
+		{
+			"mingw32_triple",
+			Config{Target: &target.Spec{GOOS: "windows", GOARCH: "amd64", Triple: "x86_64-w64-mingw32"}, Output: "app.exe", Inputs: in},
+		},
+	} {
+		t.Run("windows_gate_"+tc.name, func(t *testing.T) {
+			p, err := PlanLink(tc.cfg)
+			if err != nil {
+				t.Fatalf("PlanLink(%s): %v", tc.name, err)
+			}
+			for _, forbidden := range []string{"kernel32.lib", "bcrypt.lib"} {
+				if slices.Contains(p.Args, forbidden) {
+					t.Fatalf("%s must not force MSVC %s: %v", tc.name, forbidden, p.Args)
+				}
+			}
+		})
+	}
 }

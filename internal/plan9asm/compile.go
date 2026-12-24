@@ -63,10 +63,13 @@ func Compile(cfg Config, files []SourceFile) (*CompiledUnit, error) {
 	}
 
 	triple := effectiveTriple(cfg.Target)
-	ptrSize := cfg.Target.PtrSize()
-	if ptrSize != 4 && ptrSize != 8 {
-		ptrSize = 8
+	if cfg.Target.GOARCH == "386" {
+		cpu, _, _ := strings.Cut(strings.ToLower(triple), "-")
+		if cpu == "x86_64" || cpu == "x86_64h" || cpu == "amd64" {
+			return nil, diagError("", fmt.Sprintf("plan9asm: GOARCH=386 conflicts with 64-bit target triple %q", triple))
+		}
 	}
+	wordSize := effectiveWordSize(cfg.Target)
 
 	id := cfg.ID
 	if id == "" {
@@ -88,7 +91,7 @@ func Compile(cfg Config, files []SourceFile) (*CompiledUnit, error) {
 	baseSigs := make(map[string]p9ir.FuncSig, len(cfg.Sigs))
 	for rawKey, fs := range cfg.Sigs {
 		canon, _, _ := CanonicalSym(cfg.PkgPath, rawKey)
-		baseSigs[canon] = toP9IRFuncSig(canon, fs, ptrSize)
+		baseSigs[canon] = toP9IRFuncSig(canon, fs, wordSize)
 	}
 
 	unit := &CompiledUnit{ID: id}
@@ -142,7 +145,7 @@ func Compile(cfg Config, files []SourceFile) (*CompiledUnit, error) {
 				// Also check unqualified short name in cfg.Sigs.
 				if short, ok := shortSymbolName(cfg.PkgPath, resolved); ok {
 					if fs, exists := cfg.Sigs[short]; exists {
-						fileSigs[resolved] = toP9IRFuncSig(resolved, fs, ptrSize)
+						fileSigs[resolved] = toP9IRFuncSig(resolved, fs, wordSize)
 						continue
 					}
 				}
@@ -276,19 +279,19 @@ func alignUp(off, align int64) int64 {
 	return off + (align - rem)
 }
 
-func toP9IRFuncSig(name string, fs FuncSig, ptrSize int64) p9ir.FuncSig {
+func toP9IRFuncSig(name string, fs FuncSig, wordSize int64) p9ir.FuncSig {
 	args := make([]p9ir.LLVMType, len(fs.Params))
 	params := make([]p9ir.FrameSlot, len(fs.Params))
 	var off int64
 	for i, s := range fs.Params {
-		sz := s.Kind.Size(ptrSize)
-		al := min(sz, ptrSize)
+		sz := s.Kind.Size(wordSize)
+		al := min(sz, wordSize)
 		if s.HasOffset || s.Offset > 0 {
 			off = s.Offset
 		} else {
 			off = alignUp(off, al)
 		}
-		lt := s.Kind.llvmType(ptrSize)
+		lt := s.Kind.llvmType(wordSize)
 		args[i] = lt
 		params[i] = p9ir.FrameSlot{
 			Offset: off,
@@ -300,18 +303,18 @@ func toP9IRFuncSig(name string, fs FuncSig, ptrSize int64) p9ir.FuncSig {
 		off += sz
 	}
 
-	off = alignUp(off, ptrSize)
+	off = alignUp(off, wordSize)
 	results := make([]p9ir.FrameSlot, len(fs.Results))
 	resTypes := make([]string, len(fs.Results))
 	for i, s := range fs.Results {
-		sz := s.Kind.Size(ptrSize)
-		al := min(sz, ptrSize)
+		sz := s.Kind.Size(wordSize)
+		al := min(sz, wordSize)
 		if s.HasOffset || s.Offset > 0 {
 			off = s.Offset
 		} else {
 			off = alignUp(off, al)
 		}
-		lt := s.Kind.llvmType(ptrSize)
+		lt := s.Kind.llvmType(wordSize)
 		resTypes[i] = string(lt)
 		results[i] = p9ir.FrameSlot{
 			Offset: off,
@@ -341,6 +344,30 @@ func toP9IRFuncSig(name string, fs FuncSig, ptrSize int64) p9ir.FuncSig {
 			Params:  params,
 			Results: results,
 		},
+	}
+}
+
+// effectiveWordSize returns the Go ABI0 stack word width (4 or 8 bytes).
+// Wasm32 uses 4-byte physical pointers with 8-byte Go ABI0 stack words.
+func effectiveWordSize(spec *target.Spec) int64 {
+	if spec == nil {
+		return 8
+	}
+	if ws := spec.WordSize(); ws == 4 || ws == 8 {
+		return ws
+	}
+	goarch := strings.ToLower(strings.TrimSpace(spec.GOARCH))
+	triple := strings.ToLower(strings.TrimSpace(spec.Triple))
+	switch {
+	case spec.IsWasm() || goarch == "wasm" || goarch == "wasm32" || goarch == "wasm64" || strings.HasPrefix(triple, "wasm"):
+		return 8
+	case goarch == "386" || goarch == "arm" || goarch == "riscv32" || goarch == "mips" || goarch == "mipsle" || goarch == "xtensa" || goarch == "thumb" ||
+		strings.HasPrefix(triple, "i386") || strings.HasPrefix(triple, "i686") ||
+		(strings.HasPrefix(triple, "arm") && !strings.HasPrefix(triple, "arm64")) ||
+		strings.HasPrefix(triple, "thumb") || strings.HasPrefix(triple, "riscv32") || strings.HasPrefix(triple, "xtensa"):
+		return 4
+	default:
+		return 8
 	}
 }
 

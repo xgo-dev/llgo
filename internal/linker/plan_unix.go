@@ -92,7 +92,7 @@ func planDarwin(cfg Config, tools toolchain.NativeToolchain) *Plan {
 		args = append(args, "-framework", fw)
 	}
 	args = appendTargetLDFlags(args, cfg.Target.LDFlags, directLD, false)
-	args = append(args, cfg.ExtraFlags...)
+	args = appendExtraFlags(args, cfg.ExtraFlags, directLD)
 	return newDirectPlan(tool, args, outIdx, "")
 }
 
@@ -102,7 +102,7 @@ func planLinux(cfg Config, tools toolchain.NativeToolchain) *Plan {
 	args := make([]string, 0, 24+len(cfg.Inputs)+len(cfg.Libs))
 
 	var tool string
-	usesLLD := true
+	usesLLD := directLLD
 	if directLLD {
 		tool = normalizeDirectLinker(tools.Linker, platformLinux)
 		if emul := elfEmulation(cfg.Target); emul != "" && !hasEmulationFlag(cfg.Target.LDFlags) && !hasEmulationFlag(cfg.ExtraFlags) {
@@ -119,12 +119,15 @@ func planLinux(cfg Config, tools toolchain.NativeToolchain) *Plan {
 	}
 	if !directLLD {
 		switch {
-		case tools.Linker == "" || tools.Linker == "lld" || tools.Linker == "ld.lld":
+		case tools.Linker == "":
+			// Use the driver's default linker instead of assuming lld is installed.
+		case tools.Linker == "lld" || tools.Linker == "ld.lld":
+			usesLLD = true
 			args = append(args, "-fuse-ld=lld")
 		case isLLDLinker(tools.Linker):
+			usesLLD = true
 			args = append(args, "-fuse-ld="+normalizeDirectLinker(tools.Linker, platformLinux))
 		default:
-			usesLLD = false
 			args = append(args, "-fuse-ld="+tools.Linker)
 		}
 	}
@@ -146,11 +149,6 @@ func planLinux(cfg Config, tools toolchain.NativeToolchain) *Plan {
 	args = append(args, ldFlag("--gc-sections"))
 	if usesLLD {
 		args = append(args, ldFlag("--icf=safe"))
-		if directLLD {
-			args = append(args, "-z", "pack-relative-relocs")
-		} else {
-			args = append(args, "-Wl,-z,pack-relative-relocs")
-		}
 	}
 	if directLLD {
 		if cfg.LTOMode == LTOThin && cfg.LTOCacheDir != "" {
@@ -171,7 +169,7 @@ func planLinux(cfg Config, tools toolchain.NativeToolchain) *Plan {
 	args = appendLinkerKeyValues(args, directLLD, "-rpath", cfg.RPaths)
 	args = appendUnixInputsAndLibs(args, cfg, false)
 	args = appendTargetLDFlags(args, cfg.Target.LDFlags, directLLD, true)
-	args = append(args, cfg.ExtraFlags...)
+	args = appendExtraFlags(args, cfg.ExtraFlags, directLLD)
 	return newDirectPlan(tool, args, outIdx, "")
 }
 
@@ -264,7 +262,7 @@ func appendTargetLDFlags(args, flags []string, direct, hasGCSections bool) []str
 			continue
 		}
 		if direct {
-			args = append(args, f)
+			args = appendDirectLinkerFlag(args, f)
 			continue
 		}
 		switch f {
@@ -290,6 +288,33 @@ func appendTargetLDFlags(args, flags []string, direct, hasGCSections bool) []str
 		}
 	}
 	return args
+}
+
+// appendExtraFlags appends caller ExtraFlags, unwrapping "-Wl,a,b" wrappers
+// when invoking a linker directly instead of through a compiler driver.
+func appendExtraFlags(args, flags []string, direct bool) []string {
+	if !direct {
+		return append(args, flags...)
+	}
+	for _, f := range flags {
+		if f == "" {
+			continue
+		}
+		args = appendDirectLinkerFlag(args, f)
+	}
+	return args
+}
+
+func appendDirectLinkerFlag(args []string, f string) []string {
+	if rest, ok := strings.CutPrefix(f, "-Wl,"); ok {
+		for _, part := range strings.Split(rest, ",") {
+			if part != "" {
+				args = append(args, part)
+			}
+		}
+		return args
+	}
+	return append(args, f)
 }
 
 func isClangDriverFlag(f string) bool {

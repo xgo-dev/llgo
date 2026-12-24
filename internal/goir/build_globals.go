@@ -149,6 +149,7 @@ func (b *pkgBuilder) buildFuncDecl(
 	cc := directive.CallConvGo
 	isPullOnly := false
 	cVariadic := false
+	var wasmImportMod, wasmImportName string
 
 	if obj := b.tpkg.Object(fn); obj != nil {
 		if ls, ok := obj.LinkSpec(); ok {
@@ -160,8 +161,10 @@ func (b *pkgBuilder) buildFuncDecl(
 			case directive.LinkOriginStdcall:
 				cc = directive.CallConvStdcall
 			}
-			if ls.WasmModule != "" {
+			if ls.WasmModule != "" && ls.WasmName != "" {
 				isPullOnly = true
+				wasmImportMod = ls.WasmModule
+				wasmImportName = ls.WasmName
 			}
 		}
 	}
@@ -175,6 +178,9 @@ func (b *pkgBuilder) buildFuncDecl(
 		}
 		fb := b.pkg.NewFuncBuilder(sym, sigID)
 		fb.SetPolicy(pol)
+		if wasmImportMod != "" && wasmImportName != "" {
+			fb.SetWasmImport(wasmImportMod, wasmImportName)
+		}
 		b.pkg.AddFunc(fb)
 		return nil
 	}

@@ -11,9 +11,22 @@ func TestSharedEncodingContracts(t *testing.T) {
 		t.Fatalf("FCmpUNE = %d, want 13", lir.FCmpUNE)
 	}
 	packed := lir.PackAtomicRMW(lir.RMWAdd, lir.OrderSeqCst)
+	if !lir.IsPackedAtomicRMW(packed) {
+		t.Fatalf("IsPackedAtomicRMW(%#x) = false, want true", packed)
+	}
 	op, ord := lir.UnpackAtomicRMW(packed)
 	if op != lir.RMWAdd || ord != lir.OrderSeqCst {
 		t.Fatalf("UnpackAtomicRMW = (%v, %v), want (RMWAdd, OrderSeqCst)", op, ord)
+	}
+	packedUnord := lir.PackAtomicRMW(lir.RMWAdd, lir.OrderUnordered)
+	if !lir.IsPackedAtomicRMW(packedUnord) || packedUnord == lir.AtomicMonotonic {
+		t.Fatalf("PackAtomicRMW(RMWAdd, OrderUnordered) = %#x collided with bare ordering", packedUnord)
+	}
+	if lir.IsPackedAtomicRMW(lir.AtomicUnordered) || lir.IsPackedAtomicRMW(lir.AtomicMonotonic) || lir.IsPackedAtomicRMW(lir.AtomicSeqCst) {
+		t.Fatal("bare atomic orderings must not report IsPackedAtomicRMW == true")
+	}
+	if uOp, uOrd := lir.UnpackAtomicRMW(packedUnord); uOp != lir.RMWAdd || uOrd != lir.OrderUnordered {
+		t.Fatalf("UnpackAtomicRMW(packedUnord) = (%v, %v), want (RMWAdd, OrderUnordered)", uOp, uOrd)
 	}
 	if err := lir.ValidateCmpXchgOrder(lir.OrderAcqRel, lir.OrderAcquire); err != nil {
 		t.Fatalf("valid cmpxchg order rejected: %v", err)

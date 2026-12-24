@@ -513,21 +513,27 @@ func (tr *typeRemapper) remap(oldID TypeID) TypeID {
 	return newID
 }
 
+func remapFuncSig(sig FuncSig, tr *typeRemapper) FuncSig {
+	out := sig
+	if len(sig.Params) > 0 {
+		out.Params = make([]ParamSpec, len(sig.Params))
+		for i, p := range sig.Params {
+			p.TypeID = tr.remap(p.TypeID)
+			out.Params[i] = p
+		}
+	}
+	if len(sig.Results) > 0 {
+		out.Results = make([]TypeID, len(sig.Results))
+		for i, r := range sig.Results {
+			out.Results[i] = tr.remap(r)
+		}
+	}
+	return out
+}
+
 func remapFuncSpec(spec FuncSpec, tr *typeRemapper) FuncSpec {
 	out := spec
-	if len(spec.Sig.Params) > 0 {
-		out.Sig.Params = make([]ParamSpec, len(spec.Sig.Params))
-		for i, p := range spec.Sig.Params {
-			p.TypeID = tr.remap(p.TypeID)
-			out.Sig.Params[i] = p
-		}
-	}
-	if len(spec.Sig.Results) > 0 {
-		out.Sig.Results = make([]TypeID, len(spec.Sig.Results))
-		for i, r := range spec.Sig.Results {
-			out.Sig.Results[i] = tr.remap(r)
-		}
-	}
+	out.Sig = remapFuncSig(spec.Sig, tr)
 	return out
 }
 
@@ -556,6 +562,12 @@ func cloneFuncBody(dst *CGU, src *Func, spec FuncSpec, tr *typeRemapper) *Func {
 		}
 		sv.fn = nf
 		nf.values[i] = sv
+	}
+	if len(src.callSigs) > 0 {
+		nf.callSigs = make(map[ssa.ValueID]FuncSig, len(src.callSigs))
+		for vid, sig := range src.callSigs {
+			nf.callSigs[vid] = remapFuncSig(sig, tr)
+		}
 	}
 	return nf
 }

@@ -2,6 +2,7 @@ package linker
 
 import (
 	"cmp"
+	"path"
 	"slices"
 	"strconv"
 	"strings"
@@ -37,9 +38,20 @@ func planWindows(cfg Config, tools toolchain.NativeToolchain) *Plan {
 	for _, in := range cfg.Inputs {
 		direct = append(direct, in.Path)
 	}
+	seenLibs := make(map[string]struct{}, len(cfg.Libs)+2)
 	for _, lib := range cfg.Libs {
 		if flag := formatWindowsLib(lib); flag != "" {
 			direct = append(direct, flag)
+			seenLibs[strings.ToLower(path.Base(strings.ReplaceAll(flag, `\`, "/")))] = struct{}{}
+		}
+	}
+	// Pure-Go runtime/os_windows.go resolves Win32 APIs from kernel32 and bcrypt
+	// on standard MSVC Windows targets; omit for freestanding or non-MSVC builds.
+	if needsWindowsMSVCDefaultLibs(cfg) {
+		for _, sysLib := range []string{"kernel32.lib", "bcrypt.lib"} {
+			if _, ok := seenLibs[sysLib]; !ok {
+				direct = append(direct, sysLib)
+			}
 		}
 	}
 	direct = append(direct, cfg.Target.LDFlags...)
@@ -90,7 +102,7 @@ func planWasm(cfg Config, tools toolchain.NativeToolchain) *Plan {
 	}
 	args = appendUnixInputsAndLibs(args, cfg, false)
 	args = appendTargetLDFlags(args, cfg.Target.LDFlags, true, true)
-	args = append(args, cfg.ExtraFlags...)
+	args = appendExtraFlags(args, cfg.ExtraFlags, true)
 	return newDirectPlan(tool, args, outIdx, "")
 }
 
@@ -112,7 +124,11 @@ func planEmbedded(cfg Config, tools toolchain.NativeToolchain) *Plan {
 	}
 	args = append(args, "-o")
 	outIdx := len(args)
-	args = append(args, cfg.Output, "-nostdlib", ldFlag("--gc-sections"))
+	args = append(args, cfg.Output)
+	if useClang {
+		args = append(args, "-nostdlib")
+	}
+	args = append(args, ldFlag("--gc-sections"))
 	if script := cmp.Or(cfg.LinkerScript, cfg.Target.LinkerScript); script != "" {
 		args = append(args, "-T", script)
 	}
@@ -125,7 +141,7 @@ func planEmbedded(cfg Config, tools toolchain.NativeToolchain) *Plan {
 	args = appendLinkerKeyValues(args, direct, "-u", cfg.KeepSymbols)
 	args = appendUnixInputsAndLibs(args, cfg, false)
 	args = appendTargetLDFlags(args, cfg.Target.LDFlags, direct, true)
-	args = append(args, cfg.ExtraFlags...)
+	args = appendExtraFlags(args, cfg.ExtraFlags, direct)
 	return newDirectPlan(tool, args, outIdx, "")
 }
 
@@ -233,4 +249,48 @@ func formatWindowsLib(lib string) string {
 		return lib
 	}
 	return lib + ".lib"
+}
+
+// needsWindowsMSVCDefaultLibs reports whether planWindows should append the
+// default MSVC Win32 import libraries (kernel32.lib, bcrypt.lib) needed by the
+// pure-Go Windows runtime. Freestanding links (NoDefaultLibs, /NODEFAULTLIB,
+// -nostdlib/-nodefaultlibs, freestanding/baremetal build tags, or libc=none)
+// and non-MSVC toolchains (MinGW/GNU triples or libc) opt out automatically.
+func needsWindowsMSVCDefaultLibs(cfg Config) bool {
+	if cfg.NoDefaultLibs {
+		return false
+	}
+	if cfg.Target != nil {
+		triple := strings.ToLower(effectiveTriple(cfg.Target))
+		if strings.Contains(triple, "mingw") || strings.Contains(triple, "-gnu") || strings.Contains(triple, "-cygnus") {
+			return false
+		}
+		switch strings.ToLower(cfg.Target.Libc) {
+		case "none", "mingw", "gnu", "mingw32", "mingw64":
+			return false
+		}
+		if slices.Contains(cfg.Target.BuildTags, "freestanding") || slices.Contains(cfg.Target.BuildTags, "baremetal") {
+			return false
+		}
+		for _, f := range cfg.Target.LDFlags {
+			if isWindowsNoDefaultLibFlag(f) {
+				return false
+			}
+		}
+	}
+	for _, f := range cfg.ExtraFlags {
+		if isWindowsNoDefaultLibFlag(f) {
+			return false
+		}
+	}
+	return true
+}
+
+func isWindowsNoDefaultLibFlag(flag string) bool {
+	switch strings.ToLower(strings.TrimSpace(flag)) {
+	case "/nodefaultlib", "-nodefaultlib", "-nostdlib", "-nodefaultlibs":
+		return true
+	default:
+		return false
+	}
 }

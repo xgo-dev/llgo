@@ -30,10 +30,12 @@ func EmitIR(cgu *lir.CGU, opts backend.Options) (string, error) {
 }
 
 type autoFuncDecl struct {
-	retTy    string
-	paramTys []string
-	immArgs  []bool
-	variadic bool
+	retTy      string
+	callConv   lir.CallConv
+	paramTys   []string
+	paramSpecs []lir.ParamSpec
+	immArgs    []bool
+	variadic   bool
 }
 
 type ctorEntry struct {
@@ -142,7 +144,9 @@ func emitModuleIR(cgu *lir.CGU, rt resolvedTarget, opts backend.Options, legacyN
 		slices.Sort(syms)
 		for _, sym := range syms {
 			decl := e.autoFuncs[sym]
-			e.emitAutoFuncDecl(sym, decl)
+			if err := e.emitAutoFuncDecl(sym, decl); err != nil {
+				return "", err
+			}
 		}
 	}
 
@@ -175,13 +179,40 @@ func (e *emitter) prescanModule() error {
 		}
 	}
 	// Pre-populate type strings and detect auto-declared direct calls so variadic
-	// undeclared calls are known before emitting any function body.
+	// undeclared calls are known before emitting any function body. Also estimate
+	// textual IR size and pre-size e.out to minimize strings.Builder reallocations.
 	for i := 0; i < e.cgu.NumTypes(); i++ {
 		if _, err := e.llvmType(lir.TypeID(i)); err != nil {
 			return err
 		}
 	}
+	const maxPreallocBytes int64 = 64 << 20 // Cap builder pre-growth so 32-bit int never overflows.
+	addEst := func(cur, delta int64) int64 {
+		if delta <= 0 || cur >= maxPreallocBytes {
+			return cur
+		}
+		if delta > maxPreallocBytes-cur {
+			return maxPreallocBytes
+		}
+		return cur + delta
+	}
+	estBytes := addEst(1024, int64(len(e.cgu.Globals))*128)
+	for i := range e.cgu.Globals {
+		g := &e.cgu.Globals[i]
+		// All-zero Data emits `zeroinitializer` rather than escaped bytes.
+		if len(g.Data) > 0 && !isAllZero(g.Data) {
+			if dLen := int64(len(g.Data)); dLen > maxPreallocBytes/2 {
+				estBytes = maxPreallocBytes
+			} else {
+				estBytes = addEst(estBytes, dLen*2)
+			}
+		}
+		if len(g.Relocs) > 0 {
+			estBytes = addEst(estBytes, int64(len(g.Relocs))*48)
+		}
+	}
 	for _, fn := range e.cgu.Funcs {
+		estBytes = addEst(estBytes, 128+int64(fn.NumValues())*64+int64(fn.NumBlocks())*24)
 		if fn.NumBlocks() == 0 {
 			continue
 		}
@@ -192,19 +223,7 @@ func (e *emitter) prescanModule() error {
 				v := fn.Value(b.ValueID(vi))
 				if v.Op == lir.OpCall && v.AuxSym != "" {
 					if _, exists := e.definedFuncs[v.AuxSym]; !exists {
-						retTy, err := e.llvmType(v.TypeID)
-						if err != nil {
-							return err
-						}
-						argTys := make([]string, v.NumArgs())
-						for ai := 0; ai < v.NumArgs(); ai++ {
-							at, err := e.llvmType(v.Arg(ai).TypeID)
-							if err != nil {
-								return err
-							}
-							argTys[ai] = at
-						}
-						if err := e.registerAutoCall(v.AuxSym, retTy, argTys); err != nil {
+						if err := e.registerAutoCallVal(fn, v); err != nil {
 							return err
 						}
 					}
@@ -213,27 +232,80 @@ func (e *emitter) prescanModule() error {
 			bid++
 		}
 	}
+	if estBytes > 0 {
+		e.out.Grow(int(estBytes))
+	}
 	return nil
 }
 
-func (e *emitter) registerAutoCall(sym, retTy string, argTys []string) error {
-	existing, ok := e.autoFuncs[sym]
-	if !ok {
-		e.autoFuncs[sym] = &autoFuncDecl{
-			retTy:    retTy,
-			paramTys: slices.Clone(argTys),
+func (e *emitter) registerAutoCallVal(fn *lir.Func, v *lir.Value) error {
+	retTy, err := e.llvmType(v.TypeID)
+	if err != nil {
+		return err
+	}
+	cc := lir.CallConv(v.AuxInt)
+	callSig, hasCallSig := fn.CallSig(v.ID)
+	if hasCallSig && callSig.CallConv != lir.CCGo {
+		cc = callSig.CallConv
+	}
+	if _, err := llvmCallConv(cc); err != nil {
+		return fmt.Errorf("llvm: %s %s: %w", fn.Spec.Sym, v, err)
+	}
+
+	if existing, ok := e.autoFuncs[v.AuxSym]; ok {
+		// Fast path: symbol already registered; validate arg/ret types in place
+		// without allocating an argTys slice.
+		if !existing.variadic {
+			match := len(existing.paramTys) == v.NumArgs()
+			if match {
+				for ai := 0; ai < v.NumArgs(); ai++ {
+					at, err := e.llvmType(v.Arg(ai).TypeID)
+					if err != nil {
+						return err
+					}
+					if existing.paramTys[ai] != at {
+						match = false
+						break
+					}
+				}
+			}
+			if !match {
+				existing.variadic = true
+				existing.paramTys = nil
+				existing.paramSpecs = nil
+			}
+		}
+		if existing.callConv == lir.CCGo && cc != lir.CCGo {
+			existing.callConv = cc
+		}
+		if existing.paramSpecs == nil && hasCallSig && !existing.variadic && len(callSig.Params) == len(existing.paramTys) {
+			existing.paramSpecs = slices.Clone(callSig.Params)
+		}
+		if existing.retTy == "void" && retTy != "void" {
+			existing.retTy = retTy
+		} else if existing.retTy != "void" && retTy != "void" && existing.retTy != retTy {
+			return fmt.Errorf("llvm: conflicting auto-declared return types for %q: %s vs %s", v.AuxSym, existing.retTy, retTy)
 		}
 		return nil
 	}
-	if !slices.Equal(existing.paramTys, argTys) {
-		existing.variadic = true
-		existing.paramTys = nil
+
+	argTys := make([]string, v.NumArgs())
+	for ai := 0; ai < v.NumArgs(); ai++ {
+		at, err := e.llvmType(v.Arg(ai).TypeID)
+		if err != nil {
+			return err
+		}
+		argTys[ai] = at
 	}
-	if existing.retTy == "void" && retTy != "void" {
-		existing.retTy = retTy
-	} else if existing.retTy != "void" && retTy != "void" && existing.retTy != retTy {
-		return fmt.Errorf("llvm: conflicting auto-declared return types for %q: %s vs %s", sym, existing.retTy, retTy)
+	decl := &autoFuncDecl{
+		retTy:    retTy,
+		callConv: cc,
+		paramTys: argTys,
 	}
+	if hasCallSig && len(callSig.Params) == len(argTys) {
+		decl.paramSpecs = slices.Clone(callSig.Params)
+	}
+	e.autoFuncs[v.AuxSym] = decl
 	return nil
 }
 
@@ -282,8 +354,16 @@ func (e *emitter) collectExternalGlobals() []string {
 	return syms
 }
 
-func (e *emitter) emitAutoFuncDecl(sym string, decl *autoFuncDecl) {
+func (e *emitter) emitAutoFuncDecl(sym string, decl *autoFuncDecl) error {
+	cc, err := llvmCallConv(decl.callConv)
+	if err != nil {
+		return fmt.Errorf("llvm: auto-declared func %q: %w", sym, err)
+	}
 	e.out.WriteString("declare ")
+	if cc != "" {
+		e.out.WriteString(cc)
+		e.out.WriteByte(' ')
+	}
 	e.out.WriteString(decl.retTy)
 	e.out.WriteByte(' ')
 	e.out.WriteString(quoteSym(sym))
@@ -293,6 +373,12 @@ func (e *emitter) emitAutoFuncDecl(sym string, decl *autoFuncDecl) {
 			e.out.WriteString(", ")
 		}
 		e.out.WriteString(pt)
+		if i < len(decl.paramSpecs) {
+			if pa := e.formatParamAttrs(decl.paramSpecs[i]); pa != "" {
+				e.out.WriteByte(' ')
+				e.out.WriteString(pa)
+			}
+		}
 		if i < len(decl.immArgs) && decl.immArgs[i] {
 			e.out.WriteString(" immarg")
 		}
@@ -304,6 +390,7 @@ func (e *emitter) emitAutoFuncDecl(sym string, decl *autoFuncDecl) {
 		e.out.WriteString("...")
 	}
 	e.out.WriteString(")\n")
+	return nil
 }
 func validAlign(auxAlign, flagAlign, typeAlign int64) int64 {
 	for _, a := range []int64{flagAlign, auxAlign, typeAlign} {

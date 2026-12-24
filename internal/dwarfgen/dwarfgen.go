@@ -20,6 +20,11 @@ type Options struct {
 }
 
 // Emit annotates cgu with target DWARF metadata prior to Stage 7 backend emission.
+//
+// Caller contract: Emit intentionally does not run cgu.Verify() itself so
+// lower.Run can execute a single whole-CGU verification pass after all Stage 6
+// passes complete. Standalone callers invoking Emit outside lower.Run must call
+// cgu.Verify() afterwards to validate the attached DebugInfo metadata.
 func Emit(cgu *lir.CGU, opts Options) error {
 	if cgu == nil {
 		return fmt.Errorf("dwarfgen: nil lir.CGU")
@@ -61,10 +66,6 @@ func Emit(cgu *lir.CGU, opts Options) error {
 	}
 
 	cgu.Debug = di
-	if err := cgu.Verify(); err != nil {
-		cgu.Debug = nil
-		return fmt.Errorf("dwarfgen: emitted invalid debug metadata: %w", err)
-	}
 	return nil
 }
 

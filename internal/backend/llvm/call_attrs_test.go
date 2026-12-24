@@ -1,0 +1,337 @@
+package llvm_test
+
+import (
+	"strings"
+	"testing"
+
+	"github.com/xgo-dev/llgo/internal/backend"
+	"github.com/xgo-dev/llgo/internal/backend/llvm"
+	"github.com/xgo-dev/llgo/internal/lir"
+	"github.com/xgo-dev/llgo/internal/ssa"
+	"github.com/xgo-dev/llgo/target"
+)
+
+func TestEmitExternalCallAttrsStdcallSRetByValAndIndirect(t *testing.T) {
+	cgu := lir.NewCGU("demo.callattrs", 4)
+	voidT := cgu.AddType(lir.PhysVoid, 0, 1)
+	ptrT := cgu.AddType(lir.PhysPtr, 4, 4)
+	i32T := cgu.AddType(lir.PhysI32, 4, 4)
+
+	// Defined function with SRet([72 x i8]) at index 0 + ByVal([128 x i8]) at index 1 + CCStdcall.
+	definedSig := lir.FuncSig{
+		CallConv: lir.CCStdcall,
+		Params: []lir.ParamSpec{
+			{TypeID: ptrT, Attr: lir.ParamSRet, ByValSize: 72},
+			{TypeID: ptrT, Attr: lir.ParamByVal, ByValSize: 128},
+			{TypeID: i32T},
+		},
+	}
+	fDef := cgu.AddFunc(lir.FuncSpec{Sym: "demo.DefinedSRet", Sig: definedSig})
+	db0 := fDef.AddBlock()
+	_ = fDef.AddValue(db0, lir.OpParam, ptrT, 0, "")
+	_ = fDef.AddValue(db0, lir.OpParam, ptrT, 1, "")
+	_ = fDef.AddValue(db0, lir.OpParam, i32T, 2, "")
+	fDef.SetBlock(db0, lir.BlockRet, nil, nil)
+
+	// Caller invoking:
+	//  1. External UNDECLARED (callee == nil) OpCall with CCStdcall + sret([72 x i8]) + byval([128 x i8]).
+	//  2. External UNDECLARED OpCall with CCStdcall (via AuxInt only).
+	//  3. OpCallIndirect with CCStdcall + sret([72 x i8]) + byval([128 x i8]) via SetCallSig.
+	fCall := cgu.AddFunc(lir.FuncSpec{
+		Sym: "demo.Caller",
+		Sig: lir.FuncSig{
+			Params: []lir.ParamSpec{{TypeID: ptrT}, {TypeID: i32T}},
+		},
+	})
+	cb0 := fCall.AddBlock()
+	fnPtr := fCall.AddValue(cb0, lir.OpParam, ptrT, 0, "")
+	x := fCall.AddValue(cb0, lir.OpParam, i32T, 1, "")
+	sretBuf := fCall.AddValue(cb0, lir.OpStackAlloc, ptrT, 72, "")
+	byvalBuf := fCall.AddValue(cb0, lir.OpStackAlloc, ptrT, 128, "")
+
+	c1 := fCall.AddValue(cb0, lir.OpCall, voidT, int64(lir.CCStdcall), "ext.win_sret_fn", sretBuf, byvalBuf, x)
+	fCall.SetCallSig(c1, definedSig)
+
+	c2 := fCall.AddValue(cb0, lir.OpCall, i32T, int64(lir.CCStdcall), "ext.win_stdcall_i32", x)
+	_ = c2
+
+	c3 := fCall.AddValue(cb0, lir.OpCallIndirect, voidT, int64(lir.CCStdcall), "", fnPtr, sretBuf, byvalBuf, x)
+	fCall.SetCallSig(c3, definedSig)
+
+	fCall.SetBlock(cb0, lir.BlockRet, nil, nil)
+
+	if err := cgu.Verify(); err != nil {
+		t.Fatalf("cgu.Verify: %v", err)
+	}
+
+	win32 := &target.Spec{GOOS: "windows", GOARCH: "386", Triple: "i686-pc-windows-msvc"}
+	ir, err := llvm.EmitIR(cgu, backend.Options{Target: win32})
+	if err != nil {
+		t.Fatalf("EmitIR: %v", err)
+	}
+
+	for _, want := range []string{
+		`define x86_stdcallcc void @"demo.DefinedSRet"(ptr sret([72 x i8]) %p0, ptr byval([128 x i8]) %p1, i32 %p2)`,
+		`declare x86_stdcallcc void @"ext.win_sret_fn"(ptr sret([72 x i8]), ptr byval([128 x i8]), i32)`,
+		`declare x86_stdcallcc i32 @"ext.win_stdcall_i32"(i32)`,
+		`call x86_stdcallcc void @"ext.win_sret_fn"(ptr sret([72 x i8])`,
+		`call x86_stdcallcc i32 @"ext.win_stdcall_i32"(i32`,
+		`call x86_stdcallcc void (ptr, ptr, i32) %p0(ptr sret([72 x i8])`,
+	} {
+		if !strings.Contains(ir, want) {
+			t.Fatalf("emitted IR missing %q:\n%s", want, ir)
+		}
+	}
+	if strings.Contains(ir, "sret(i8)") || strings.Contains(ir, "byval(i8)") {
+		t.Fatalf("must not emit sret(i8)/byval(i8) when ByValSize > 0:\n%s", ir)
+	}
+
+	// Verify LLVM 22 accepts the emitted IR verbatim when clang is installed.
+	be, err := llvm.New(llvm.Config{})
+	if err != nil {
+		t.Fatalf("llvm.New: %v", err)
+	}
+	defer be.Close()
+	if be.ClangPath() != "" {
+		out, err := be.CompileIR(ir, backend.Options{
+			Target:     win32,
+			OptLevel:   backend.OptO0,
+			EmitObject: true,
+		})
+		if err != nil {
+			t.Fatalf("clang rejected i686-pc-windows-msvc IR:\n%v\nIR:\n%s", err, ir)
+		}
+		if len(out.Object) == 0 {
+			t.Fatal("expected non-empty compiled .o")
+		}
+	}
+}
+
+func TestEmitFCmpUNEAtomicRMWAndCleanupLandingPad(t *testing.T) {
+	cgu := lir.NewCGU("demo.batch3ir", 8)
+	voidT := cgu.AddType(lir.PhysVoid, 0, 1)
+	ptrT := cgu.AddType(lir.PhysPtr, 8, 8)
+	i1T := cgu.AddType(lir.PhysI1, 1, 1)
+	i64T := cgu.AddType(lir.PhysI64, 8, 8)
+	f64T := cgu.AddType(lir.PhysF64, 8, 8)
+
+	f := cgu.AddFunc(lir.FuncSpec{
+		Sym: "demo.Batch3Ops",
+		Sig: lir.FuncSig{
+			Params:  []lir.ParamSpec{{TypeID: ptrT}, {TypeID: f64T}, {TypeID: f64T}},
+			Results: []lir.TypeID{i1T},
+		},
+	})
+	b0 := f.AddBlock()
+	bCont := f.AddBlock()
+	bClean := f.AddBlock()
+
+	p := f.AddValue(b0, lir.OpParam, ptrT, 0, "")
+	a := f.AddValue(b0, lir.OpParam, f64T, 1, "")
+	b := f.AddValue(b0, lir.OpParam, f64T, 2, "")
+	c1 := f.AddValue(b0, lir.OpConstInt, i64T, 1, "")
+	_ = f.AddValue(b0, lir.OpAtomicRMW, i64T, lir.PackAtomicRMW(lir.RMWAdd, lir.OrderAcqRel), "", p, c1)
+	ne := f.AddValue(b0, lir.OpFCmp, i1T, lir.FCmpUNE, "", a, b)
+	call := f.AddValue(b0, lir.OpCall, voidT, 0, "ext.may_panic")
+	f.SetBlock(b0, lir.BlockInvoke, []ssa.ValueID{call}, []ssa.BlockID{bCont, bClean})
+
+	f.SetBlock(bCont, lir.BlockRet, []ssa.ValueID{ne}, nil)
+
+	lp := f.AddValue(bClean, lir.OpLandingPad, ptrT, 0, "__llgo_eh_personality")
+	f.Value(lp).AddFlags(lir.FlagCleanup)
+	pop := f.AddValue(bClean, lir.OpCall, voidT, 0, "runtime.gcPop", p, p)
+	f.Value(pop).AddFlags(lir.FlagNoUnwind)
+	_ = f.AddValue(bClean, lir.OpResume, voidT, 0, "", lp)
+	f.SetBlock(bClean, lir.BlockUnreachable, nil, nil)
+
+	if err := cgu.Verify(); err != nil {
+		t.Fatalf("cgu.Verify: %v", err)
+	}
+
+	host := hostTargetSpec()
+	ir, err := llvm.EmitIR(cgu, backend.Options{Target: host})
+	if err != nil {
+		t.Fatalf("EmitIR: %v", err)
+	}
+	for _, want := range []string{
+		"atomicrmw add ptr %p0, i64 1 acq_rel",
+		"fcmp une double %p1, %p2",
+		"landingpad { ptr, i32 }\n          cleanup",
+		"resume { ptr, i32 }",
+	} {
+		if !strings.Contains(ir, want) {
+			t.Fatalf("emitted IR missing %q:\n%s", want, ir)
+		}
+	}
+
+	be, err := llvm.New(llvm.Config{})
+	if err != nil {
+		t.Fatalf("llvm.New: %v", err)
+	}
+	defer be.Close()
+	if be.ClangPath() != "" {
+		out, err := be.CompileIR(ir, backend.Options{
+			Target:     host,
+			OptLevel:   backend.OptO0,
+			EmitObject: true,
+		})
+		if err != nil {
+			t.Fatalf("clang rejected Batch3Ops IR:\n%v\nIR:\n%s", err, ir)
+		}
+		if len(out.Object) == 0 {
+			t.Fatal("expected non-empty compiled .o")
+		}
+	}
+}
+
+func TestAutoDeclaredCalls32BitRelocsAndMiscOps(t *testing.T) {
+	// 1. 32-bit target (linux/386) Rel32 + AbsPtr + Global.Section + Function SectionAttr.
+	cgu32 := lir.NewCGU("reloc32.cgu", 4)
+	i8 := cgu32.AddType(lir.PhysI8, 1, 1)
+	i32 := cgu32.AddType(lir.PhysI32, 4, 4)
+	ptrT := cgu32.AddType(lir.PhysPtr, 4, 4)
+	arr8 := cgu32.AddArrayType(i8, 8)
+	cgu32.Globals = append(cgu32.Globals,
+		lir.Global{
+			Sym:     "g32.target",
+			TypeID:  i32,
+			Linkage: lir.LinkInternal,
+			Align:   4,
+		},
+		lir.Global{
+			Sym:     "g32.table",
+			TypeID:  arr8,
+			Linkage: lir.LinkInternal,
+			Const:   true,
+			Align:   4,
+			Section: ".rodata.llgo",
+			Data:    make([]byte, 8),
+			Relocs: []lir.Reloc{
+				{Offset: 0, Sym: "g32.target", Kind: llvm.RelocRel32},
+				{Offset: 4, Sym: "g32.target", Addend: 2, Kind: llvm.RelocAbsPtr},
+			},
+		},
+	)
+	fn32 := cgu32.AddFunc(lir.FuncSpec{
+		Sym:     "g32.fn",
+		Sig:     lir.FuncSig{Params: []lir.ParamSpec{{TypeID: i32}}, Results: []lir.TypeID{ptrT}},
+		Section: lir.SectionAttr{Kind: 3, Name: ".text.custom"},
+	})
+	b32 := fn32.AddBlock()
+	n32 := fn32.AddValue(b32, lir.OpParam, i32, 0, "")
+	dynAlloc := fn32.AddValue(b32, lir.OpStackAlloc, ptrT, 0, "", n32)
+	fn32.Value(dynAlloc).Flags = llvm.EncodeAlignFlag(16)
+	fn32.SetBlock(b32, lir.BlockRet, []ssa.ValueID{dynAlloc}, nil)
+
+	ir32, err := llvm.EmitIR(cgu32, backend.Options{
+		Target: &target.Spec{GOOS: "linux", GOARCH: "386"},
+	})
+	if err != nil {
+		t.Fatalf("EmitIR(32-bit) failed: %v", err)
+	}
+	assertContainsAll(t, ir32,
+		`i32 sub (i32 ptrtoint (ptr @"g32.target" to i32), i32 ptrtoint (ptr @"g32.table" to i32))`,
+		`ptr getelementptr (i8, ptr @"g32.target", i32 2)`,
+		`section ".rodata.llgo"`,
+		`section ".text.custom"`,
+		`alloca i8, i32 %p0, align 16`,
+	)
+
+	// 2. Undeclared external calls (fixed + variadic mismatch), tail/nounwind call flags,
+	//    overflow + trap HW intrinsics, and OpResume from non-landingpad ptr.
+	cgu := lir.NewCGU("auto.cgu", 8)
+	voidT := cgu.AddType(lir.PhysVoid, 0, 1)
+	i1 := cgu.AddType(lir.PhysI1, 1, 1)
+	i64 := cgu.AddType(lir.PhysI64, 8, 8)
+	ptr64 := cgu.AddType(lir.PhysPtr, 8, 8)
+	ovPair := cgu.AddStructType(16, 8, false, i64, i1)
+
+	fn := cgu.AddFunc(lir.FuncSpec{
+		Sym: "pkg.AutoAndMisc",
+		Sig: lir.FuncSig{
+			Params:  []lir.ParamSpec{{TypeID: i64}, {TypeID: ptr64}},
+			Results: []lir.TypeID{i64},
+		},
+	})
+	b0 := fn.AddBlock()
+	bTrap := fn.AddBlock()
+	bOk := fn.AddBlock()
+
+	x := fn.AddValue(b0, lir.OpParam, i64, 0, "")
+	p := fn.AddValue(b0, lir.OpParam, ptr64, 1, "")
+	ov := fn.AddValue(b0, lir.OpHWIntrinsic, ovPair, int64(llvm.HWSAddOverflow), "", x, x)
+	sum := fn.AddValue(b0, lir.OpSelectN, i64, 0, "", ov)
+	flag := fn.AddValue(b0, lir.OpSelectN, i1, 1, "", ov)
+	fn.SetBlock(b0, lir.BlockIf, []ssa.ValueID{flag}, []ssa.BlockID{bTrap, bOk})
+
+	_ = fn.AddValue(bTrap, lir.OpHWIntrinsic, voidT, int64(llvm.HWTrap), "")
+	_ = fn.AddValue(bTrap, lir.OpResume, voidT, 0, "", p)
+	fn.SetBlock(bTrap, lir.BlockUnreachable, nil, nil)
+
+	_ = fn.AddValue(bOk, lir.OpCall, voidT, 0, "ext.AutoVar", p)
+	_ = fn.AddValue(bOk, lir.OpCall, voidT, 0, "ext.AutoVar", p, sum)
+	res := fn.AddValue(bOk, lir.OpCall, i64, 0, "ext.AutoFixed", sum)
+	fn.Value(res).Flags = llvm.FlagTail | llvm.FlagNoUnwind
+	fn.SetBlock(bOk, lir.BlockRet, []ssa.ValueID{res}, nil)
+
+	ir, err := llvm.EmitIR(cgu, backend.Options{
+		Target: hostTargetSpec(),
+	})
+	if err != nil {
+		t.Fatalf("EmitIR(auto/misc) failed: %v", err)
+	}
+	assertContainsAll(t, ir,
+		`call { i64, i1 } @"llvm.sadd.with.overflow.i64"(i64 %p0, i64 %p0)`,
+		`call void @"llvm.trap"()`,
+		`insertvalue { ptr, i32 } poison, ptr %p1, 0`,
+		`resume { ptr, i32 }`,
+		`call void (...) @"ext.AutoVar"(ptr %p1)`,
+		`call void (...) @"ext.AutoVar"(ptr %p1, i64`,
+		`tail call i64 @"ext.AutoFixed"(i64`,
+		`nounwind`,
+		`declare i64 @"ext.AutoFixed"(i64)`,
+		`declare void @"ext.AutoVar"(...)`,
+	)
+
+	// Compile with real clang when available to verify LLVM 22 accepts all of it!
+	b, err := llvm.New(llvm.Config{})
+	if err != nil {
+		t.Fatalf("llvm.New: %v", err)
+	}
+	defer b.Close()
+	if b.ClangPath() != "" && (b.ClangMajorVersion() == 0 || b.ClangMajorVersion() >= 16) {
+		if _, err := b.CompileCGU(cgu, backend.Options{
+			Target:     hostTargetSpec(),
+			OptLevel:   backend.OptO1,
+			EmitObject: true,
+		}); err != nil {
+			t.Fatalf("clang rejected auto/misc IR: %v\n--- IR ---\n%s", err, ir)
+		}
+	}
+}
+
+func TestEmitIRAllZeroLargeGlobalSkipsByteExpansion(t *testing.T) {
+	cgu := lir.NewCGU("demo.zero", 8)
+	i8T := cgu.AddType(lir.PhysI8, 1, 1)
+	const bssLen = 2 << 20 // 2 MiB all-zero data
+	arrT := cgu.AddArrayType(i8T, bssLen)
+	cgu.Globals = append(cgu.Globals, lir.Global{
+		Sym:     "demo.zero.bss",
+		TypeID:  arrT,
+		Linkage: lir.LinkInternal,
+		Align:   8,
+		Data:    make([]byte, bssLen),
+	})
+	ir, err := llvm.EmitIR(cgu, backend.Options{
+		Target: &target.Spec{GOOS: "linux", GOARCH: "amd64"},
+	})
+	if err != nil {
+		t.Fatalf("EmitIR failed: %v", err)
+	}
+	if !strings.Contains(ir, `@"demo.zero.bss" = internal global [2097152 x i8] zeroinitializer, align 8`) {
+		t.Fatalf("expected compact zeroinitializer emission, got:\n%s", ir)
+	}
+	if len(ir) > 4096 {
+		t.Fatalf("expected tiny IR for zeroinitializer global, got %d bytes", len(ir))
+	}
+}

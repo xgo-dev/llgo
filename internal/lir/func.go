@@ -139,11 +139,12 @@ func (b *Block) Set(kind BlockKind, controls []ssa.ValueID, succs []ssa.BlockID,
 }
 
 type Func struct {
-	Spec   FuncSpec
-	blocks []Block
-	values []Value
-	args   []ssa.ValueID
-	cgu    *CGU
+	Spec     FuncSpec
+	blocks   []Block
+	values   []Value
+	args     []ssa.ValueID
+	callSigs map[ssa.ValueID]FuncSig
+	cgu      *CGU
 }
 
 var _ ssa.FuncView = (*Func)(nil)
@@ -237,6 +238,37 @@ func (f *Func) SetValueArgs(id ssa.ValueID, args ...ssa.ValueID) {
 	f.args = append(f.args, args...)
 	v.argOff = argOff
 	v.argLen = uint16(len(args))
+}
+
+// SetCallSig attaches explicit call-site signature metadata (calling convention
+// and byval/sret parameter attributes) to an OpCall or OpCallIndirect value.
+// Stage 7 backends consult this when the callee is indirect or auto-declared.
+func (f *Func) SetCallSig(id ssa.ValueID, sig FuncSig) {
+	if id == ssa.NoValue || uint64(id) >= uint64(len(f.values)) {
+		panic("lir: Func.SetCallSig ValueID out of range")
+	}
+	op := f.values[id].Op
+	if op != OpCall && op != OpCallIndirect {
+		panic("lir: Func.SetCallSig requires OpCall or OpCallIndirect")
+	}
+	if f.callSigs == nil {
+		f.callSigs = make(map[ssa.ValueID]FuncSig)
+	}
+	f.callSigs[id] = FuncSig{
+		CallConv: sig.CallConv,
+		Variadic: sig.Variadic,
+		Params:   slices.Clone(sig.Params),
+		Results:  slices.Clone(sig.Results),
+	}
+}
+
+// CallSig returns any explicit call-site signature attached to id.
+func (f *Func) CallSig(id ssa.ValueID) (FuncSig, bool) {
+	if f == nil || len(f.callSigs) == 0 {
+		return FuncSig{}, false
+	}
+	sig, ok := f.callSigs[id]
+	return sig, ok
 }
 
 // SetBlock sets block blk's terminator (write-once during monotonic Stage 6

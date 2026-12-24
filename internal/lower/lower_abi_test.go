@@ -81,11 +81,11 @@ func TestLowerLargeAggregateByAddress(t *testing.T) {
 	if makeFn == nil {
 		t.Fatal("missing MakeArr9")
 	}
-	if len(makeFn.Spec.Sig.Params) != 2 || !makeFn.Spec.Sig.Params[0].IsByVal() || makeFn.Spec.Sig.Params[0].ByValSize != 4096*8 {
-		t.Fatalf("MakeArr9 param[0] expected ByVal(32768), got %+v", makeFn.Spec.Sig.Params)
+	if len(makeFn.Spec.Sig.Params) != 2 || !makeFn.Spec.Sig.Params[0].IsSRet() || makeFn.Spec.Sig.Params[0].ByValSize != 9*8 {
+		t.Fatalf("MakeArr9 param[0] expected SRet(72), got %+v", makeFn.Spec.Sig.Params)
 	}
-	if !makeFn.Spec.Sig.Params[1].IsSRet() || len(makeFn.Spec.Sig.Results) != 0 {
-		t.Fatalf("MakeArr9 expected SRet param[1] and 0 direct results, got params=%+v results=%+v",
+	if !makeFn.Spec.Sig.Params[1].IsByVal() || makeFn.Spec.Sig.Params[1].ByValSize != 4096*8 || len(makeFn.Spec.Sig.Results) != 0 {
+		t.Fatalf("MakeArr9 expected ByVal(32768) param[1] and 0 direct results, got params=%+v results=%+v",
 			makeFn.Spec.Sig.Params, makeFn.Spec.Sig.Results)
 	}
 
@@ -98,8 +98,9 @@ func TestLowerLargeAggregateByAddress(t *testing.T) {
 	}
 
 	triFn := cgu.Func("example.com/bigagg.ThreeSlices")
-	if len(triFn.Spec.Sig.Results) > 2 {
-		t.Fatalf("ThreeSlices should spill 3rd 24B slice to ParamSRet to stay <= 64B, got %d direct results", len(triFn.Spec.Sig.Results))
+	if len(triFn.Spec.Sig.Results) != 0 || len(triFn.Spec.Sig.Params) < 1 || !triFn.Spec.Sig.Params[0].IsSRet() || triFn.Spec.Sig.Params[0].ByValSize != 3*24 {
+		t.Fatalf("ThreeSlices should pack all 3 slices into a single 72B ParamSRet at index 0 with void return, got params=%+v results=%+v",
+			triFn.Spec.Sig.Params, triFn.Spec.Sig.Results)
 	}
 }
 
@@ -462,8 +463,8 @@ func TestLowerShadowGCEdgeCases(t *testing.T) {
 		if blockHasCallPrefix(f, bEntry, "runtime.gcPush") || blockHasCallPrefix(f, f.Block(bEntry).Succ(0), "runtime.gcPush") {
 			t.Fatal("MixedColdExit hot entry/branch must have ZERO gcPush")
 		}
-		if got := countCallSym(f, "runtime.gcPop"); got != 2 {
-			t.Fatalf("MixedColdExit expected 2 gcPop (trampoline on bCold1->bJoin + bCold2->bJoin), got %d", got)
+		if got := countCallSym(f, "runtime.gcPop"); got != 3 {
+			t.Fatalf("MixedColdExit expected 3 gcPop (trampoline on bCold1->bJoin + bCold2->bJoin + cleanup landingpad), got %d", got)
 		}
 	})
 

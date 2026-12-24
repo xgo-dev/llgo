@@ -56,7 +56,7 @@ const (
 type ParamSpec struct {
 	TypeID    TypeID
 	Attr      ParamAttr
-	ByValSize int64 // Valid iff IsByVal()
+	ByValSize int64 // Byte size of aggregate when IsByVal() or IsSRet()
 }
 
 func (p ParamSpec) IsSRet() bool      { return p.Attr&ParamSRet != 0 }

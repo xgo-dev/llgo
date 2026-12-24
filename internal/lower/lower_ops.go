@@ -216,30 +216,7 @@ func (fl *funcLowerer) lowerValue(v goir.Value) error {
 		if valT.Size() == 0 {
 			return nil
 		}
-		needWB := fl.pl.opts.GCCaps.NeedsWriteBarrier && valT.HasPointers() && !fl.stackAllocSet[dstPtr] &&
-			!(fl.pl.pkg.PkgPath() == "runtime" && fl.goFn.IsNoSplit())
-		if isLargeAggregate(valT) {
-			sz := fl.lirFn.AddValue(fl.curBlk, lir.OpConstInt, fl.tl.wordT, valT.Size(), "")
-			if needWB {
-				tls := fl.emitTLSLoad(fl.curBlk)
-				wb := fl.lirFn.AddValue(fl.curBlk, lir.OpCall, fl.tl.voidT, 0, "runtime.gcWriteBarrierRange", tls, dstPtr, sz)
-				fl.lirFn.Value(wb).AddFlags(lir.FlagNoUnwind)
-			}
-			_ = fl.lirFn.AddValue(fl.curBlk, lir.OpMemmove, fl.tl.voidT, max(valT.Align(), 1), "", dstPtr, srcVal, sz)
-			return nil
-		}
-		if needWB {
-			tls := fl.emitTLSLoad(fl.curBlk)
-			if isSingleGoPtrKind(valT) {
-				wb := fl.lirFn.AddValue(fl.curBlk, lir.OpCall, fl.tl.voidT, 0, "runtime.gcWriteBarrier", tls, dstPtr, srcVal)
-				fl.lirFn.Value(wb).AddFlags(lir.FlagNoUnwind)
-			} else {
-				sz := fl.lirFn.AddValue(fl.curBlk, lir.OpConstInt, fl.tl.wordT, valT.Size(), "")
-				wb := fl.lirFn.AddValue(fl.curBlk, lir.OpCall, fl.tl.voidT, 0, "runtime.gcWriteBarrierRange", tls, dstPtr, sz)
-				fl.lirFn.Value(wb).AddFlags(lir.FlagNoUnwind)
-			}
-		}
-		_ = fl.lirFn.AddValue(fl.curBlk, lir.OpStore, fl.tl.voidT, max(valT.Align(), 1), "", dstPtr, srcVal)
+		fl.emitHeapStoreWithBarrier(dstPtr, srcVal, valT, max(valT.Align(), 1))
 		return nil
 
 	case goir.OpFieldAddr:
@@ -495,8 +472,9 @@ func (fl *funcLowerer) lowerValue(v goir.Value) error {
 		return fl.lowerDeferPush(v)
 
 	case goir.OpDeferRun:
-		fl.curBlk = fl.emitDeferDrain(fl.curBlk)
-		return nil
+		var err error
+		fl.curBlk, _, err = fl.emitDeferDrain(fl.curBlk, ssa.NoValue)
+		return err
 
 	case goir.OpPanic:
 		args := fl.resolveArgs(v)
@@ -504,7 +482,7 @@ func (fl *funcLowerer) lowerValue(v goir.Value) error {
 		if err != nil {
 			return err
 		}
-		return fl.emitGoCall(v, "runtime.gopanic", lir.OpCall, ssa.NoValue, args, ls, nil, nil, true)
+		return fl.emitGoCall(v, "runtime.gopanic", lir.OpCall, ssa.NoValue, args, ls, ssa.NoValue, nil, true)
 
 	case goir.OpRecover:
 		callID := fl.lirFn.AddValue(fl.curBlk, lir.OpCall, fl.tl.ifaceHdrT, 0, "runtime.gorecover")
@@ -523,7 +501,14 @@ func (fl *funcLowerer) lowerValue(v goir.Value) error {
 		return fl.lowerCallIndirect(v)
 
 	case goir.OpForeignCall:
-		return fl.lowerCCall(v, v.SymName(), directive.CallConvCdecl)
+		sym := v.SymName()
+		cc := directive.CallConvCdecl
+		if strings.HasPrefix(sym, "stdcall.") {
+			cc = directive.CallConvStdcall
+		} else if callee := fl.pl.pkg.Func(stripCPrefix(sym)); callee.Valid() && callee.Sig().IsNativeFunc() {
+			cc = callee.Sig().CallConv()
+		}
+		return fl.lowerCCall(v, sym, cc)
 
 	case goir.OpPyCall:
 		return fl.lowerCCall(v, v.SymName(), directive.CallConvCdecl)
@@ -543,12 +528,7 @@ func (fl *funcLowerer) lowerValue(v goir.Value) error {
 		return fl.lowerIntrinsic(v)
 
 	case goir.OpLLVMIntrinsic:
-		physT, err := fl.tl.lowerSSAType(v.TypeID())
-		if err != nil {
-			return err
-		}
-		fl.valMap[v.ID()] = fl.lirFn.AddValue(fl.curBlk, lir.OpLLVMIntrinsic, physT, 0, v.SymName(), fl.resolveArgs(v)...)
-		return nil
+		return fl.lowerLLVMIntrinsic(v)
 
 	case goir.OpKeepAlive:
 		var kaArgs []ssa.ValueID
@@ -596,6 +576,106 @@ func (fl *funcLowerer) lowerValue(v goir.Value) error {
 	}
 }
 
+// emitHeapStoreWithBarrier stores srcVal of Go type valT into dstPtr with a
+// hybrid Yuasa+Dijkstra write barrier whenever dstPtr may reside on the heap
+// and valT contains pointers:
+//   - Single Go pointer: runtime.gcWriteBarrier(tls, dstPtr, srcVal) before OpStore
+//     shades both the overwritten slot (*dstPtr) and the newly stored pointer (srcVal).
+//   - Pointer-bearing aggregate (small or large): runtime.gcWriteBarrierRange(tls, dstPtr, sz)
+//     before the write (Yuasa deletion shading of old slots) AND after the write
+//     (Dijkstra insertion shading of newly written pointers).
+func (fl *funcLowerer) emitHeapStoreWithBarrier(dstPtr, srcVal ssa.ValueID, valT goir.Type, align int64) {
+	needWB := fl.pl.opts.GCCaps.NeedsWriteBarrier && valT.HasPointers() && !fl.stackAllocSet[dstPtr] &&
+		!(fl.pl.pkg.PkgPath() == "runtime" && fl.goFn.IsNoSplit())
+	if isLargeAggregate(valT) {
+		sz := fl.lirFn.AddValue(fl.curBlk, lir.OpConstInt, fl.tl.wordT, valT.Size(), "")
+		if needWB {
+			tls := fl.emitTLSLoad(fl.curBlk)
+			wbPre := fl.lirFn.AddValue(fl.curBlk, lir.OpCall, fl.tl.voidT, 0, "runtime.gcWriteBarrierRange", tls, dstPtr, sz)
+			fl.lirFn.Value(wbPre).AddFlags(lir.FlagNoUnwind)
+		}
+		_ = fl.lirFn.AddValue(fl.curBlk, lir.OpMemmove, fl.tl.voidT, align, "", dstPtr, srcVal, sz)
+		if needWB {
+			tls := fl.emitTLSLoad(fl.curBlk)
+			wbPost := fl.lirFn.AddValue(fl.curBlk, lir.OpCall, fl.tl.voidT, 0, "runtime.gcWriteBarrierRange", tls, dstPtr, sz)
+			fl.lirFn.Value(wbPost).AddFlags(lir.FlagNoUnwind)
+		}
+		return
+	}
+	if !needWB {
+		_ = fl.lirFn.AddValue(fl.curBlk, lir.OpStore, fl.tl.voidT, align, "", dstPtr, srcVal)
+		return
+	}
+	tls := fl.emitTLSLoad(fl.curBlk)
+	if isSingleGoPtrKind(valT) {
+		wb := fl.lirFn.AddValue(fl.curBlk, lir.OpCall, fl.tl.voidT, 0, "runtime.gcWriteBarrier", tls, dstPtr, srcVal)
+		fl.lirFn.Value(wb).AddFlags(lir.FlagNoUnwind)
+		_ = fl.lirFn.AddValue(fl.curBlk, lir.OpStore, fl.tl.voidT, align, "", dstPtr, srcVal)
+		return
+	}
+	sz := fl.lirFn.AddValue(fl.curBlk, lir.OpConstInt, fl.tl.wordT, valT.Size(), "")
+	wbPre := fl.lirFn.AddValue(fl.curBlk, lir.OpCall, fl.tl.voidT, 0, "runtime.gcWriteBarrierRange", tls, dstPtr, sz)
+	fl.lirFn.Value(wbPre).AddFlags(lir.FlagNoUnwind)
+	_ = fl.lirFn.AddValue(fl.curBlk, lir.OpStore, fl.tl.voidT, align, "", dstPtr, srcVal)
+	wbPost := fl.lirFn.AddValue(fl.curBlk, lir.OpCall, fl.tl.voidT, 0, "runtime.gcWriteBarrierRange", tls, dstPtr, sz)
+	fl.lirFn.Value(wbPost).AddFlags(lir.FlagNoUnwind)
+}
+
+func parseGoIRAtomicRMWOp(sym string) (lir.AtomicRMWOp, bool) {
+	switch sym {
+	case "xchg":
+		return lir.RMWXchg, true
+	case "add":
+		return lir.RMWAdd, true
+	case "sub":
+		return lir.RMWSub, true
+	case "and":
+		return lir.RMWAnd, true
+	case "nand":
+		return lir.RMWNand, true
+	case "or":
+		return lir.RMWOr, true
+	case "xor":
+		return lir.RMWXor, true
+	case "max":
+		return lir.RMWMax, true
+	case "min":
+		return lir.RMWMin, true
+	case "umax":
+		return lir.RMWUMax, true
+	case "umin":
+		return lir.RMWUMin, true
+	case "fadd":
+		return lir.RMWFAdd, true
+	case "fsub":
+		return lir.RMWFSub, true
+	default:
+		return lir.RMWXchg, false
+	}
+}
+
+func packGoIRAtomicRMW(v goir.Value) int64 {
+	raw := v.AuxInt()
+	rmwOp, rmwOrd := lir.UnpackAtomicRMW(raw)
+	// Preserve pre-packed lir.PackAtomicRMW values unconditionally (using the
+	// explicit discriminator bit so OrderUnordered never collides with bare
+	// orderings) and also accept legacy untagged non-zero upper-byte orderings.
+	if lir.IsPackedAtomicRMW(raw) || rmwOrd != lir.OrderUnordered {
+		return lir.PackAtomicRMW(rmwOp, rmwOrd)
+	}
+	ord := lir.OrderSeqCst
+	if raw > 0 && raw <= lir.AtomicSeqCst {
+		ord = lir.AtomicOrdering(raw)
+	}
+	op := lir.RMWXchg
+	if v.AuxSym() != 0 {
+		if parsed, ok := parseGoIRAtomicRMWOp(v.SymName()); ok {
+			op = parsed
+		}
+	}
+	return lir.PackAtomicRMW(op, ord)
+}
+
 func (fl *funcLowerer) lowerAtomic(v goir.Value) error {
 	ord := v.AuxInt()
 	if ord == 0 {
@@ -623,7 +703,11 @@ func (fl *funcLowerer) lowerAtomic(v goir.Value) error {
 		if err != nil {
 			return err
 		}
-		lid := fl.lirFn.AddValue(fl.curBlk, lir.OpAtomicRMW, physT, ord, "", args[0], args[1])
+		packed := packGoIRAtomicRMW(v)
+		lid := fl.lirFn.AddValue(fl.curBlk, lir.OpAtomicRMW, physT, packed, "", args[0], args[1])
+		if resTypes[0].HasPointers() {
+			fl.registerGCRoot(lid, resTypes[0].ID())
+		}
 		fl.bindSingleOrTuple(v, lid)
 	default:
 		resT := fl.tl.i1T

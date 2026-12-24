@@ -103,6 +103,7 @@ func (fl *funcLowerer) lowerSliceAppend(v goir.Value) error {
 	elemAlign := max(elemT.Align(), 1)
 
 	oldPtr := fl.lirFn.AddValue(fl.curBlk, lir.OpSelectN, fl.tl.ptrT, 0, "", slVal)
+	fl.registerBaseOf(oldPtr, slVal)
 	oldLen := fl.lirFn.AddValue(fl.curBlk, lir.OpSelectN, fl.tl.wordT, 1, "", slVal)
 	oldCap := fl.lirFn.AddValue(fl.curBlk, lir.OpSelectN, fl.tl.wordT, 2, "", slVal)
 	outCapPtr := fl.preWordSlot[v.ID()]
@@ -112,14 +113,28 @@ func (fl *funcLowerer) lowerSliceAppend(v goir.Value) error {
 	if isEllipsis {
 		other := fl.getVal(v.ArgID(1))
 		otherPtr := fl.lirFn.AddValue(fl.curBlk, lir.OpSelectN, fl.tl.ptrT, 0, "", other)
+		fl.registerBaseOf(otherPtr, other)
 		otherLen := fl.lirFn.AddValue(fl.curBlk, lir.OpSelectN, fl.tl.wordT, 1, "", other)
 		newPtr := fl.lirFn.AddValue(fl.curBlk, lir.OpCall, fl.tl.ptrT, 0, "runtime.growslice", oldPtr, oldLen, oldCap, otherLen, elemSzVal, outCapPtr)
 		fl.markSafepoint(newPtr, nil)
 		newCap := fl.lirFn.AddValue(fl.curBlk, lir.OpLoad, fl.tl.wordT, fl.tl.wordSize, "", outCapPtr)
 		if elemSz > 0 {
 			dstPtr := fl.lirFn.AddValue(fl.curBlk, lir.OpGEP, fl.tl.ptrT, elemSz, "", newPtr, oldLen)
+			fl.registerBaseOf(dstPtr, newPtr)
 			byteLen := fl.lirFn.AddValue(fl.curBlk, lir.OpIMul, fl.tl.wordT, 0, "", otherLen, elemSzVal)
+			needWB := fl.pl.opts.GCCaps.NeedsWriteBarrier && elemT.HasPointers() &&
+				!(fl.pl.pkg.PkgPath() == "runtime" && fl.goFn.IsNoSplit())
+			if needWB {
+				tls := fl.emitTLSLoad(fl.curBlk)
+				wbPre := fl.lirFn.AddValue(fl.curBlk, lir.OpCall, fl.tl.voidT, 0, "runtime.gcWriteBarrierRange", tls, dstPtr, byteLen)
+				fl.lirFn.Value(wbPre).AddFlags(lir.FlagNoUnwind)
+			}
 			_ = fl.lirFn.AddValue(fl.curBlk, lir.OpMemmove, fl.tl.voidT, elemAlign, "", dstPtr, otherPtr, byteLen)
+			if needWB {
+				tls := fl.emitTLSLoad(fl.curBlk)
+				wbPost := fl.lirFn.AddValue(fl.curBlk, lir.OpCall, fl.tl.voidT, 0, "runtime.gcWriteBarrierRange", tls, dstPtr, byteLen)
+				fl.lirFn.Value(wbPost).AddFlags(lir.FlagNoUnwind)
+			}
 		}
 		newLen := fl.lirFn.AddValue(fl.curBlk, lir.OpIAdd, fl.tl.wordT, 0, "", oldLen, otherLen)
 		z := fl.lirFn.AddValue(fl.curBlk, lir.OpConstZero, fl.tl.sliceHdrT, 0, "")
@@ -148,12 +163,9 @@ func (fl *funcLowerer) lowerSliceAppend(v goir.Value) error {
 			idx = fl.lirFn.AddValue(fl.curBlk, lir.OpIAdd, fl.tl.wordT, 0, "", oldLen, off)
 		}
 		ep := fl.lirFn.AddValue(fl.curBlk, lir.OpGEP, fl.tl.ptrT, elemSz, "", newPtr, idx)
+		fl.registerBaseOf(ep, newPtr)
 		ev := fl.getVal(v.ArgID(i))
-		if isLargeAggregate(elemT) {
-			_ = fl.lirFn.AddValue(fl.curBlk, lir.OpMemmove, fl.tl.voidT, elemAlign, "", ep, ev, elemSzVal)
-		} else {
-			_ = fl.lirFn.AddValue(fl.curBlk, lir.OpStore, fl.tl.voidT, elemAlign, "", ep, ev)
-		}
+		fl.emitHeapStoreWithBarrier(ep, ev, elemT, elemAlign)
 	}
 	newLen := fl.lirFn.AddValue(fl.curBlk, lir.OpIAdd, fl.tl.wordT, 0, "", oldLen, addLenVal)
 	z := fl.lirFn.AddValue(fl.curBlk, lir.OpConstZero, fl.tl.sliceHdrT, 0, "")

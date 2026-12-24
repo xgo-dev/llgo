@@ -11,7 +11,20 @@ import (
 	"github.com/xgo-dev/llgo/internal/lir"
 	"github.com/xgo-dev/llgo/internal/liveness"
 	"github.com/xgo-dev/llgo/internal/ssa"
+	"github.com/xgo-dev/llgo/target"
 )
+
+func isWasmTarget(spec *target.Spec) bool {
+	if spec == nil {
+		return false
+	}
+	if spec.IsWasm() {
+		return true
+	}
+	return spec.GOARCH == "wasm" || spec.GOARCH == "wasm32" || spec.GOARCH == "wasm64" ||
+		spec.GOOS == "wasip1" || spec.GOOS == "js" ||
+		strings.HasPrefix(strings.ToLower(spec.Triple), "wasm")
+}
 
 type pkgLowerer struct {
 	pkg             *goir.Package
@@ -102,9 +115,13 @@ func (pl *pkgLowerer) internStringLit(s string) string {
 // funcLowerMeta carries Go-semantic GC root and TLS metadata from Stage 6.2/6.3
 // into Stage 6.4 (gc_shadow.go) without coupling internal/liveness to goir.
 type funcLowerMeta struct {
-	rootInput liveness.RootInput
-	rootType  map[ssa.ValueID]goir.TypeID
-	tlsCalls  []ssa.ValueID
+	rootInput       liveness.RootInput
+	rootType        map[ssa.ValueID]goir.TypeID
+	tlsCalls        []ssa.ValueID
+	hasDefer        bool
+	ehSlot          ssa.ValueID
+	deferDrainBlk   ssa.BlockID
+	deferDrainExPhi ssa.ValueID
 }
 
 type deferEntry struct {
@@ -134,13 +151,13 @@ type funcLowerer struct {
 	curBlk        ssa.BlockID
 	valMap        map[ssa.ValueID]ssa.ValueID
 	tupleResults  map[ssa.ValueID][]ssa.ValueID
-	sretParams    map[int]ssa.ValueID // Go result index -> sret OpParam ValueID
+	sretParam     ssa.ValueID // Single ParamSRet at physical param index 0 (when lsig.hasSRet)
 	pendingPhis   []pendingPhi
 	stackAllocSet map[ssa.ValueID]bool // Known non-escaping local OpStackAlloc addresses
 
 	// Pre-allocated b0 slots keyed by GoIR ValueID
 	preAllocSlot  map[ssa.ValueID]ssa.ValueID
-	preSRetSlots  map[ssa.ValueID]map[int]ssa.ValueID
+	preSRetSlot   map[ssa.ValueID]ssa.ValueID
 	preBoxSlot    map[ssa.ValueID]ssa.ValueID
 	preWordSlot   map[ssa.ValueID]ssa.ValueID
 	blockTLS      map[ssa.BlockID]ssa.ValueID
@@ -156,6 +173,8 @@ type funcLowerer struct {
 	exRootSlot      ssa.ValueID
 	unwindDrainBlk  ssa.BlockID
 	unwindDrainExIn []ssa.ValueID
+	deferRetSlots   []ssa.ValueID // Entry-block return slots preserved across recover()
+	deferRetFromRet bool          // True once recorded from a reachable BlockRet after OpDeferRun
 }
 
 func (pl *pkgLowerer) lowerFunc(fn goir.Func) (int, *funcLowerMeta, error) {
@@ -192,6 +211,14 @@ func (pl *pkgLowerer) lowerFunc(fn goir.Func) (int, *funcLowerMeta, error) {
 			spec.Attr |= lir.AttrCold | lir.AttrOptSize
 		}
 	}
+	if isWasmTarget(pl.opts.Target) {
+		if fn.IsDefined() && fn.WasmExportName() != "" {
+			spec.Platform.WasmExportName = fn.WasmExportName()
+		} else if fn.IsDecl() && fn.WasmImportMod() != "" && fn.WasmImportName() != "" {
+			spec.Platform.WasmImportMod = fn.WasmImportMod()
+			spec.Platform.WasmImportName = fn.WasmImportName()
+		}
+	}
 
 	lirFn := pl.cgu.AddFunc(spec)
 	pl.seenFuncs[fn.Sym()] = true
@@ -222,10 +249,9 @@ func (pl *pkgLowerer) lowerFunc(fn goir.Func) (int, *funcLowerMeta, error) {
 		lirPredOrder:   make([][]int, fn.NumBlocks()),
 		valMap:         make(map[ssa.ValueID]ssa.ValueID, fn.NumValues()),
 		tupleResults:   make(map[ssa.ValueID][]ssa.ValueID),
-		sretParams:     make(map[int]ssa.ValueID),
 		stackAllocSet:  make(map[ssa.ValueID]bool),
 		preAllocSlot:   make(map[ssa.ValueID]ssa.ValueID),
-		preSRetSlots:   make(map[ssa.ValueID]map[int]ssa.ValueID),
+		preSRetSlot:    make(map[ssa.ValueID]ssa.ValueID),
 		preBoxSlot:     make(map[ssa.ValueID]ssa.ValueID),
 		preWordSlot:    make(map[ssa.ValueID]ssa.ValueID),
 		blockTLS:       make(map[ssa.BlockID]ssa.ValueID),
@@ -249,7 +275,10 @@ func (fl *funcLowerer) run() error {
 	// Compute RPO once and reuse it for both entry-slot scanning and lowering.
 	rpo := fl.goFn.DomTree().RPO()
 
-	// 1. Emit all GoIR OpParam values in b0 first, plus sret OpParam values.
+	// 1. Emit ParamSRet at physical index 0 (if present), followed by GoIR OpParams.
+	if fl.lsig.hasSRet {
+		fl.sretParam = fl.lirFn.AddValue(b0, lir.OpParam, fl.tl.ptrT, 0, "sret")
+	}
 	gb0 := fl.goFn.BlockAt(0)
 	for vi := range gb0.NumValues() {
 		v := gb0.Value(vi)
@@ -257,18 +286,14 @@ func (fl *funcLowerer) run() error {
 			continue
 		}
 		goIdx := int(v.AuxInt())
-		physT := fl.lsig.sig.Params[goIdx].TypeID
-		lid := fl.lirFn.AddValue(b0, lir.OpParam, physT, int64(goIdx), fmt.Sprintf("p%d", goIdx))
+		physIdx := goIdx + fl.lsig.paramOffset
+		physT := fl.lsig.sig.Params[physIdx].TypeID
+		lid := fl.lirFn.AddValue(b0, lir.OpParam, physT, int64(physIdx), fmt.Sprintf("p%d", goIdx))
 		fl.lirFn.Value(lid).SetPos(v.Pos())
 		fl.valMap[v.ID()] = lid
 		if v.Type().HasPointers() && !isLargeAggregate(v.Type()) && !fl.goFn.Sig().IsNativeFunc() {
 			fl.registerGCRoot(lid, v.TypeID())
 		}
-	}
-	for sretOrd, goResIdx := range fl.lsig.sretResultIdx {
-		physParamIdx := fl.lsig.resultSRetParam[goResIdx]
-		lid := fl.lirFn.AddValue(b0, lir.OpParam, fl.tl.ptrT, int64(physParamIdx), fmt.Sprintf("sret%d", sretOrd))
-		fl.sretParams[goResIdx] = lid
 	}
 
 	// 2. Single linear pass over reachable blocks (RPO): discover defers and
@@ -394,23 +419,20 @@ func (fl *funcLowerer) scanAndAllocEntrySlots(b0 ssa.BlockID, rpo []ssa.BlockID)
 					}
 				}
 				resTypes := fl.dataResultTypes(v)
-				if len(resTypes) == 1 {
+				switch len(resTypes) {
+				case 0:
+				case 1:
 					if isLargeAggregate(resTypes[0]) {
-						fl.preSRetSlots[v.ID()] = map[int]ssa.ValueID{
-							0: allocSlot(max(resTypes[0].Size(), 1), fmt.Sprintf("sret_%d_0", v.ID())),
-						}
+						sz := max(alignUp(resTypes[0].Size(), max(resTypes[0].Align(), 1)), 1)
+						fl.preSRetSlot[v.ID()] = allocSlot(sz, fmt.Sprintf("sret_%d", v.ID()))
 					}
-				} else if len(resTypes) >= 2 {
+				default:
 					ls, err := fl.tl.lowerCallSig(nil, resTypes, directive.CallConvGo, false)
 					if err != nil {
 						return err
 					}
-					if len(ls.sretResultIdx) > 0 {
-						m := make(map[int]ssa.ValueID, len(ls.sretResultIdx))
-						for _, rIdx := range ls.sretResultIdx {
-							m[rIdx] = allocSlot(max(resTypes[rIdx].Size(), 1), fmt.Sprintf("sret_%d_%d", v.ID(), rIdx))
-						}
-						fl.preSRetSlots[v.ID()] = m
+					if ls.hasSRet {
+						fl.preSRetSlot[v.ID()] = allocSlot(ls.sretSize, fmt.Sprintf("sret_%d", v.ID()))
 					}
 				}
 			case goir.OpMakeIface:
@@ -427,8 +449,17 @@ func (fl *funcLowerer) scanAndAllocEntrySlots(b0 ssa.BlockID, rpo []ssa.BlockID)
 					fl.preWordSlot[v.ID()] = allocSlot(fl.tl.wordSize, fmt.Sprintf("outnext_%d", v.ID()))
 				}
 			case goir.OpConvert:
-				if v.NumArgs() >= 1 && isIntTypeKind(v.Arg(0).Type().Kind()) {
-					if resTypes := fl.dataResultTypes(v); len(resTypes) > 0 && resTypes[0].Kind() == goir.TypeString {
+				if v.NumArgs() >= 1 {
+					srcT := v.Arg(0).Type()
+					dstT := v.Type()
+					if resTypes := fl.dataResultTypes(v); len(resTypes) > 0 {
+						dstT = resTypes[0]
+					}
+					sk, dk := srcT.Kind(), dstT.Kind()
+					needOutLen := (isIntTypeKind(sk) && dk == goir.TypeString) ||
+						(sk == goir.TypeString && dk == goir.TypeSlice && dstT.Elem().Kind() == goir.TypeInt32) ||
+						(sk == goir.TypeSlice && srcT.Elem().Kind() == goir.TypeInt32 && dk == goir.TypeString)
+					if needOutLen {
 						fl.preWordSlot[v.ID()] = allocSlot(fl.tl.wordSize, fmt.Sprintf("outlen_%d", v.ID()))
 					}
 				}
@@ -601,18 +632,35 @@ func (fl *funcLowerer) lowerTerminator(gb goir.Block) error {
 		fl.lirFn.SetBlock(fl.curBlk, lir.BlockSwitch, []ssa.ValueID{tag}, succs, cases...)
 
 	case goir.BlockRet:
-		var scalarRets []ssa.ValueID
-		for i := range gb.NumControls() {
-			rv := fl.getVal(gb.Control(i))
-			if fl.lsig.resultIsSRet[i] {
-				rt := fl.goFn.Sig().Result(i)
-				sz := fl.lirFn.AddValue(fl.curBlk, lir.OpConstInt, fl.tl.wordT, rt.Size(), "")
-				_ = fl.lirFn.AddValue(fl.curBlk, lir.OpMemmove, fl.tl.voidT, max(rt.Align(), 1), "", fl.sretParams[i], rv, sz)
-			} else {
-				scalarRets = append(scalarRets, rv)
-			}
+		if fl.hasDefer {
+			fl.recordDeferRetSlots(gb)
 		}
-		fl.lirFn.SetBlock(fl.curBlk, lir.BlockRet, scalarRets, nil)
+		if fl.lsig.hasSRet {
+			for i := range gb.NumControls() {
+				rv := fl.getVal(gb.Control(i))
+				rt := fl.goFn.Sig().Result(i)
+				if rt.Size() == 0 {
+					continue
+				}
+				dst := fl.sretParam
+				if off := fl.lsig.sretResultOffset[i]; off > 0 {
+					dst = fl.lirFn.AddValue(fl.curBlk, lir.OpFieldPtr, fl.tl.ptrT, off, "", fl.sretParam)
+				}
+				if isLargeAggregate(rt) {
+					sz := fl.lirFn.AddValue(fl.curBlk, lir.OpConstInt, fl.tl.wordT, rt.Size(), "")
+					_ = fl.lirFn.AddValue(fl.curBlk, lir.OpMemmove, fl.tl.voidT, max(rt.Align(), 1), "", dst, rv, sz)
+				} else {
+					_ = fl.lirFn.AddValue(fl.curBlk, lir.OpStore, fl.tl.voidT, max(rt.Align(), 1), "", dst, rv)
+				}
+			}
+			fl.lirFn.SetBlock(fl.curBlk, lir.BlockRet, nil, nil)
+		} else {
+			scalarRets := make([]ssa.ValueID, gb.NumControls())
+			for i := range gb.NumControls() {
+				scalarRets[i] = fl.getVal(gb.Control(i))
+			}
+			fl.lirFn.SetBlock(fl.curBlk, lir.BlockRet, scalarRets, nil)
+		}
 
 	case goir.BlockExit:
 		payload := fl.getVal(gb.Control(0))
