@@ -59,18 +59,24 @@ func panicdivide() {
 	osExit(2)
 }
 
+//go:nosplit
+func panicshift() {
+	rtFatalWrite("runtime error: negative shift amount\n")
+	osExit(2)
+}
+
 func gopanic(e any) {
 	ef := *(*efaceWord)(unsafe.Pointer(&e))
 	rtFatalWrite("panic: ")
 	if ef.typ != nil {
-		rt := (*llgoRType)(ef.typ)
-		if ((rt.kind&abiKindMask) == abiKindString || (rt.name != nil && cstrEqual(rt.name, unsafe.StringData("string\x00")))) && ef.data != nil {
+		rt := (*rtABIType)(ef.typ)
+		if ((rt.kind&abiKindMask) == abiKindString || rtTypeName(rt) == "string") && ef.data != nil {
 			s := (*llgoString)(ef.data)
 			if s.ptr != nil && s.len > 0 {
 				osWriteFD(2, unsafe.Pointer(s.ptr), int32(s.len))
 			}
-		} else if rt.name != nil {
-			rtFatalWrite(cstrString(rt.name))
+		} else if name := rtTypeName(rt); name != "" {
+			rtFatalWrite(name)
 		} else {
 			rtFatalWrite("<value>")
 		}
@@ -94,7 +100,7 @@ func makeslice(elemRTTI unsafe.Pointer, length, capacity int) unsafe.Pointer {
 	}
 	elemSz := uintptr(1)
 	if elemRTTI != nil {
-		elemSz = (*llgoRType)(elemRTTI).size
+		elemSz = (*rtABIType)(elemRTTI).size
 	}
 	if elemSz == 0 || capacity == 0 {
 		return rtAllocZeroed(1)

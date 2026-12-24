@@ -3,34 +3,60 @@ package reflectdata
 import (
 	"encoding/binary"
 	"fmt"
+	"strings"
 
 	"github.com/xgo-dev/llgo/internal/goir"
 	"github.com/xgo-dev/llgo/internal/lir"
 )
+
+func (e *emitter) isDirectIface(t goir.Type) bool {
+	if !t.Valid() {
+		return false
+	}
+	switch t.Kind() {
+	case goir.TypePointer, goir.TypeUnsafePtr, goir.TypeMap, goir.TypeChan:
+		return true
+	case goir.TypeFunc:
+		return !t.IsNativeFunc()
+	default:
+		return false
+	}
+}
 
 func (e *emitter) abiKind(t goir.Type) uint8 {
 	var k uint8
 	if int(t.Kind()) < len(goirToABIKind) {
 		k = goirToABIKind[t.Kind()]
 	}
-	if e.isDirectIface(t) {
+	if e.goMinor <= 25 && e.isDirectIface(t) {
 		k |= abiKindDirectIface
 	}
 	return k
 }
 
-func (e *emitter) isDirectIface(t goir.Type) bool {
-	switch t.Kind() {
-	case goir.TypePointer, goir.TypeUnsafePtr, goir.TypeMap, goir.TypeChan:
-		return true
-	case goir.TypeFunc:
-		return !t.IsNativeFunc()
+func (e *emitter) abiMapTypeSize() int64 {
+	ws := e.wordSize
+	if e.goMinor >= 27 {
+		return alignUp(e.abiTypeSize+10*ws+4, ws)
+	}
+	return alignUp(e.abiTypeSize+7*ws+4, ws)
+}
+
+func (e *emitter) kindDescriptorSize(k goir.TypeKind) int64 {
+	cs, ws := e.abiTypeSize, e.wordSize
+	switch k {
+	case goir.TypeStruct, goir.TypeInterface:
+		return cs + 4*ws
+	case goir.TypePointer, goir.TypeSlice, goir.TypeFunc:
+		return cs + ws
 	case goir.TypeArray:
-		return t.ArrayLen() == 1 && e.isDirectIface(t.Elem())
-	case goir.TypeStruct:
-		return t.NumFields() == 1 && e.isDirectIface(t.FieldType(0))
+		return cs + 3*ws
+	case goir.TypeChan:
+		return cs + 2*ws
+	case goir.TypeMap:
+		return e.abiMapTypeSize()
 	default:
-		return false
+		return cs
 	}
 }
 
@@ -146,6 +172,159 @@ func isRegularMemory(t goir.Type) bool {
 	}
 }
 
+func algMayPanic(t goir.Type) bool {
+	if !t.Valid() {
+		return false
+	}
+	switch t.Kind() {
+	case goir.TypeInterface:
+		return true
+	case goir.TypeArray, goir.TypeVector:
+		return t.ArrayLen() > 0 && algMayPanic(t.Elem())
+	case goir.TypeStruct:
+		for i := range t.NumFields() {
+			if t.Field(i).Name != "_" && algMayPanic(t.FieldType(i)) {
+				return true
+			}
+		}
+		return false
+	default:
+		return false
+	}
+}
+
+func typeDeclPkgPath(t goir.Type) string {
+	if !t.Valid() {
+		return ""
+	}
+	if name := t.Name(); name != "" {
+		return parseRecvPkgPath(name, "")
+	}
+	if t.Kind() == goir.TypePointer {
+		if elem := t.Elem(); elem.Valid() && elem.Name() != "" {
+			return parseRecvPkgPath(elem.Name(), "")
+		}
+	}
+	switch t.Kind() {
+	case goir.TypeStruct:
+		for i := range t.NumFields() {
+			if p := t.Field(i).PkgPath; p != "" {
+				return p
+			}
+		}
+	case goir.TypeInterface:
+		for i := range t.NumMethods() {
+			if p := t.Method(i).PkgPath; p != "" {
+				return p
+			}
+		}
+	}
+	return ""
+}
+
+type typeDescBuilder struct {
+	e        *emitter
+	buf      []byte
+	relocs   []lir.Reloc
+	ptrSlots map[string]int32
+	nameOffs map[string]int32
+}
+
+func newTypeDescBuilder(e *emitter, fixedSize int64) *typeDescBuilder {
+	return &typeDescBuilder{
+		e:        e,
+		buf:      make([]byte, fixedSize),
+		ptrSlots: make(map[string]int32),
+		nameOffs: make(map[string]int32),
+	}
+}
+
+func (b *typeDescBuilder) putPtr(off int64, sym string) {
+	if sym == "" {
+		return
+	}
+	b.relocs = append(b.relocs, lir.Reloc{Offset: off, Sym: sym, Kind: lir.RelocAbsPtr})
+}
+
+func (b *typeDescBuilder) addIndirOff(sym string) int32 {
+	if sym == "" {
+		return 0
+	}
+	if off, ok := b.ptrSlots[sym]; ok {
+		return off
+	}
+	ws := b.e.wordSize
+	aligned := alignUp(int64(len(b.buf)), ws)
+	if aligned > int64(len(b.buf)) {
+		b.buf = append(b.buf, make([]byte, aligned-int64(len(b.buf)))...)
+	}
+	slotOff := int64(len(b.buf))
+	b.buf = append(b.buf, make([]byte, ws)...)
+	b.relocs = append(b.relocs, lir.Reloc{Offset: slotOff, Sym: sym, Kind: lir.RelocAbsPtr})
+	off := reflectOffIndirTag | int32(slotOff)
+	b.ptrSlots[sym] = off
+	return off
+}
+
+func (b *typeDescBuilder) addNameOff(name, tag string, exported, embedded bool) int32 {
+	raw := encodeABIName(name, tag, exported, embedded)
+	key := string(raw)
+	if off, ok := b.nameOffs[key]; ok {
+		return off
+	}
+	off := int32(len(b.buf))
+	b.buf = append(b.buf, raw...)
+	b.nameOffs[key] = off
+	return off
+}
+
+func (b *typeDescBuilder) writeABITypeHeader(
+	size, ptrData int64,
+	hash uint32,
+	tflag, align, fieldAlign, kind uint8,
+	eqValSym, gcDataSym, strName, ptrToThisSym string,
+) {
+	ws := b.e.wordSize
+	b.e.putWord(b.buf[0:ws], uint64(size))
+	b.e.putWord(b.buf[ws:2*ws], uint64(ptrData))
+	binary.LittleEndian.PutUint32(b.buf[2*ws:2*ws+4], hash)
+	b.buf[2*ws+4] = tflag
+	b.buf[2*ws+5] = align
+	b.buf[2*ws+6] = fieldAlign
+	b.buf[2*ws+7] = kind
+	b.putPtr(2*ws+8, eqValSym)
+	b.putPtr(3*ws+8, gcDataSym)
+	exported := false
+	if dot := strings.LastIndexByte(strName, '.'); dot >= 0 && dot+1 < len(strName) {
+		exported = isExportedName(strName[dot+1:])
+	} else {
+		exported = isExportedName(strName)
+	}
+	strOff := b.addNameOff(strName, "", exported, false)
+	binary.LittleEndian.PutUint32(b.buf[4*ws+8:4*ws+12], uint32(strOff))
+	if ptrToThisSym != "" {
+		ptrOff := b.addIndirOff(ptrToThisSym)
+		binary.LittleEndian.PutUint32(b.buf[4*ws+12:4*ws+16], uint32(ptrOff))
+	}
+}
+
+func (b *typeDescBuilder) finish(sym string, vis lir.Visibility) {
+	ws := b.e.wordSize
+	if aligned := alignUp(int64(len(b.buf)), ws); aligned > int64(len(b.buf)) {
+		b.buf = append(b.buf, make([]byte, aligned-int64(len(b.buf)))...)
+	}
+	b.e.addGlobalIfNew(lir.Global{
+		Sym:     sym,
+		TypeID:  b.e.cgu.AddArrayType(b.e.i8T, int64(len(b.buf))),
+		Linkage: lir.LinkOnceODR,
+		Vis:     vis,
+		Const:   true,
+		Align:   int32(ws),
+		Data:    b.buf,
+		Relocs:  b.relocs,
+	})
+}
+
 func (e *emitter) emitTypeDescriptor(t goir.Type) error {
 	e.ensureTypes()
 	desc := e.typeDesc(t)
@@ -162,12 +341,11 @@ func (e *emitter) emitTypeDescriptor(t goir.Type) error {
 	e.symCanonical[sym] = desc
 	e.emittedTypes = append(e.emittedTypes, t)
 
-	ws := e.wordSize
+	ws, cs := e.wordSize, e.abiTypeSize
 	nameText := t.Name()
 	if nameText == "" {
 		nameText = desc
 	}
-	nameSym := e.emitCString(sym+"$name", nameText)
 	ptrData := e.ptrBytes(t)
 
 	var gcDataSym string
@@ -182,74 +360,163 @@ func (e *emitter) emitTypeDescriptor(t goir.Type) error {
 		})
 	}
 
-	var eqSym, hashSym string
-	if isComparable(t) && (t.Kind() == goir.TypeStruct || t.Kind() == goir.TypeArray || t.Kind() == goir.TypeVector || t.Name() != "") {
-		eqSym = e.emitFuncVal(e.synthesizeEq(t))
-		hashSym = e.emitFuncVal(e.synthesizeHash(t))
+	var eqValSym string
+	if isComparable(t) {
+		eqValSym = e.ensureEqFuncVal(t)
+		_ = e.ensureHashFuncVal(t)
 	}
 
-	tflag := tflagExtraStar
+	var tflag uint8
 	if t.Name() != "" {
 		tflag |= tflagNamed
 	}
 	if isRegularMemory(t) {
 		tflag |= tflagRegularMemory
 	}
-
-	var fieldsSym, methodsSym string
-	var methodCount, fieldCount uint32
-	if t.Kind() == goir.TypeStruct {
-		fieldCount = uint32(t.NumFields())
-		fieldsSym = e.emitStructFields(sym, t)
+	if e.goMinor >= 26 && e.isDirectIface(t) {
+		tflag |= tflagDirectIface
 	}
-	if t.Kind() == goir.TypeInterface {
-		methodCount = uint32(t.NumMethods())
-		methodsSym = e.emitInterfaceMethods(sym, t)
-	} else if !e.opts.PruneMethodTables {
+
+	var methods []concreteMethod
+	if t.Kind() != goir.TypeInterface && !e.opts.PruneMethodTables {
 		if mk := typeMethodSetKey(t); mk != "" {
-			if methods := e.methodsByTy[mk]; len(methods) > 0 {
+			if ms := e.methodsByTy[mk]; len(ms) > 0 {
 				tflag |= tflagUncommon
-				methodCount = uint32(len(methods))
-				methodsSym = e.emitConcreteMethodTable(sym, methods)
+				methods = ms
 			}
 		}
 	}
 
-	hdrType := e.rttiHdrT
-	dataSize := e.rttiHdrSize
-	if t.Kind() == goir.TypeMap {
-		hdrType = e.mapRttiT
-		dataSize = e.mapRttiSize
+	kindEnd := e.kindDescriptorSize(t.Kind())
+	fixedEnd := kindEnd
+	var uncommonOff int64
+	if len(methods) > 0 {
+		uncommonOff = fixedEnd
+		fixedEnd += 16 // sizeof(abi.UncommonType)
 	}
-	data := make([]byte, dataSize)
-	e.putWord(data[0:ws], uint64(t.Size()))
-	e.putWord(data[ws:2*ws], uint64(ptrData))
-	binary.LittleEndian.PutUint32(data[2*ws:2*ws+4], typeHash32(desc))
-	data[2*ws+4] = tflag
-	data[2*ws+5] = uint8(max(t.Align(), 1))
-	data[2*ws+6] = uint8(max(t.Align(), 1))
-	data[2*ws+7] = e.abiKind(t)
-	binary.LittleEndian.PutUint32(data[8*ws+8:8*ws+12], methodCount)
-	binary.LittleEndian.PutUint32(data[8*ws+12:8*ws+16], fieldCount)
+	var funcTypesOff int64
+	if t.Kind() == goir.TypeFunc {
+		funcTypesOff = fixedEnd
+		fixedEnd += int64(t.NumParams()+t.NumResults()) * ws
+	}
+	var methodsOff int64
+	if len(methods) > 0 {
+		methodsOff = fixedEnd
+		fixedEnd += int64(len(methods)) * 16 // sizeof(abi.Method)
+	}
 
-	var relocs []lir.Reloc
-	for i, targetSym := range []string{eqSym, hashSym, gcDataSym, nameSym, fieldsSym, methodsSym} {
-		if targetSym != "" {
-			relocs = append(relocs, lir.Reloc{Offset: int64(2+i)*ws + 8, Sym: targetSym, Kind: lir.RelocAbsPtr})
+	var ptrToThisSym string
+	if pt, ok := e.ptrToType[t.ID()]; ok {
+		ptrToThisSym = e.typeSym(pt)
+	}
+
+	b := newTypeDescBuilder(e, fixedEnd)
+	align := uint8(max(t.Align(), 1))
+	b.writeABITypeHeader(
+		t.Size(), ptrData, typeHash32(desc),
+		tflag, align, align, e.abiKind(t),
+		eqValSym, gcDataSym, nameText, ptrToThisSym,
+	)
+
+	// Kind-specific abi.*Type extension starting at offset cs.
+	switch t.Kind() {
+	case goir.TypePointer:
+		b.putPtr(cs, e.typeSym(t.Elem()))
+
+	case goir.TypeSlice:
+		b.putPtr(cs, e.typeSym(t.Elem()))
+
+	case goir.TypeArray:
+		elem := t.Elem()
+		b.putPtr(cs, e.typeSym(elem))
+		var sliceSym string
+		if st, ok := e.sliceToElem[elem.ID()]; ok {
+			sliceSym = e.typeSym(st)
+		} else if isDataType(elem) {
+			sliceSym = e.emitSyntheticSliceType(elem)
+		}
+		b.putPtr(cs+ws, sliceSym)
+		e.putWord(b.buf[cs+2*ws:cs+3*ws], uint64(t.ArrayLen()))
+
+	case goir.TypeChan:
+		b.putPtr(cs, e.typeSym(t.Elem()))
+		e.putWord(b.buf[cs+ws:cs+2*ws], uint64(t.ChanDir()))
+
+	case goir.TypeFunc:
+		inCount := uint16(t.NumParams())
+		outCount := uint16(t.NumResults())
+		if t.IsVariadic() {
+			outCount |= 1 << 15
+		}
+		binary.LittleEndian.PutUint16(b.buf[cs:cs+2], inCount)
+		binary.LittleEndian.PutUint16(b.buf[cs+2:cs+4], outCount)
+		pos := funcTypesOff
+		for i := range t.NumParams() {
+			b.putPtr(pos, e.typeSym(t.Param(i)))
+			pos += ws
+		}
+		for i := range t.NumResults() {
+			b.putPtr(pos, e.typeSym(t.Result(i)))
+			pos += ws
+		}
+
+	case goir.TypeStruct:
+		if pkgPath := typeDeclPkgPath(t); pkgPath != "" {
+			b.putPtr(cs, e.emitABINameGlobal(sym+"$pkg", pkgPath, "", false, false))
+		}
+		if n := t.NumFields(); n > 0 {
+			fieldsSym := e.emitStructFields(sym, t)
+			b.putPtr(cs+ws, fieldsSym)
+			e.putWord(b.buf[cs+2*ws:cs+3*ws], uint64(n))
+			e.putWord(b.buf[cs+3*ws:cs+4*ws], uint64(n))
+		}
+
+	case goir.TypeInterface:
+		if pkgPath := typeDeclPkgPath(t); pkgPath != "" {
+			b.putPtr(cs, e.emitABINameGlobal(sym+"$pkg", pkgPath, "", false, false))
+		}
+		if n := t.NumMethods(); n > 0 {
+			imSym := e.emitInterfaceMethods(sym, t, b)
+			b.putPtr(cs+ws, imSym)
+			e.putWord(b.buf[cs+2*ws:cs+3*ws], uint64(n))
+			e.putWord(b.buf[cs+3*ws:cs+4*ws], uint64(n))
+		}
+
+	case goir.TypeMap:
+		e.populateMapType(b, sym, t)
+	}
+
+	// Optional abi.UncommonType + [Mcount]abi.Method right after kind extension.
+	if len(methods) > 0 {
+		if pkgPath := typeDeclPkgPath(t); pkgPath != "" {
+			pkgOff := b.addNameOff(pkgPath, "", false, false)
+			binary.LittleEndian.PutUint32(b.buf[uncommonOff:uncommonOff+4], uint32(pkgOff))
+		}
+		var xcount uint16
+		for _, m := range methods {
+			if isExportedName(m.name) {
+				xcount++
+			}
+		}
+		binary.LittleEndian.PutUint16(b.buf[uncommonOff+4:uncommonOff+6], uint16(len(methods)))
+		binary.LittleEndian.PutUint16(b.buf[uncommonOff+6:uncommonOff+8], xcount)
+		binary.LittleEndian.PutUint32(b.buf[uncommonOff+8:uncommonOff+12], uint32(methodsOff-uncommonOff))
+
+		for i, m := range methods {
+			mOff := methodsOff + int64(i)*16
+			nameOff := b.addNameOff(m.name, "", isExportedName(m.name), false)
+			mtypSym := e.ensureMethodMtypDescriptor(m.sig)
+			ifnSym := e.methodIfaceCallSym(t, m)
+			mtypOff := b.addIndirOff(mtypSym)
+			ifnOff := b.addIndirOff(ifnSym)
+			tfnOff := b.addIndirOff(m.sym)
+			binary.LittleEndian.PutUint32(b.buf[mOff:mOff+4], uint32(nameOff))
+			binary.LittleEndian.PutUint32(b.buf[mOff+4:mOff+8], uint32(mtypOff))
+			binary.LittleEndian.PutUint32(b.buf[mOff+8:mOff+12], uint32(ifnOff))
+			binary.LittleEndian.PutUint32(b.buf[mOff+12:mOff+16], uint32(tfnOff))
 		}
 	}
-	if t.Kind() == goir.TypeMap {
-		if kt := t.Key(); kt.Valid() && isDataType(kt) {
-			relocs = append(relocs, lir.Reloc{Offset: e.rttiHdrSize, Sym: e.typeSym(kt), Kind: lir.RelocAbsPtr})
-		}
-		if et := t.Elem(); et.Valid() && isDataType(et) {
-			relocs = append(relocs, lir.Reloc{Offset: e.rttiHdrSize + ws, Sym: e.typeSym(et), Kind: lir.RelocAbsPtr})
-		}
-	}
-	e.addGlobalIfNew(lir.Global{
-		Sym: sym, TypeID: hdrType, Linkage: lir.LinkOnceODR,
-		Const: true, Align: int32(ws), Data: data, Relocs: relocs,
-	})
+	b.finish(sym, lir.VisDefault)
 	return nil
 }
 
@@ -267,8 +534,12 @@ func (e *emitter) emitStructFields(typeSym string, t goir.Type) string {
 	relocs := make([]lir.Reloc, 0, n*2)
 	for i := range n {
 		f, base := t.Field(i), int64(i)*e.fieldEntrySz
+		nameSym := e.emitABINameGlobal(
+			fmt.Sprintf("%s$f%d", typeSym, i),
+			f.Name, f.Tag, isExportedName(f.Name), f.Embedded,
+		)
 		relocs = append(relocs,
-			lir.Reloc{Offset: base, Sym: e.emitCString(fmt.Sprintf("%s$f%d", typeSym, i), f.Name), Kind: lir.RelocAbsPtr},
+			lir.Reloc{Offset: base, Sym: nameSym, Kind: lir.RelocAbsPtr},
 			lir.Reloc{Offset: base + ws, Sym: e.typeSym(t.FieldType(i)), Kind: lir.RelocAbsPtr},
 		)
 		e.putWord(data[base+2*ws:base+3*ws], uint64(f.Offset))
@@ -280,34 +551,7 @@ func (e *emitter) emitStructFields(typeSym string, t goir.Type) string {
 	return fieldsSym
 }
 
-func (e *emitter) emitConcreteMethodTable(typeSym string, methods []concreteMethod) string {
-	n := len(methods)
-	if n == 0 {
-		return ""
-	}
-	mSym := typeSym + "$methods"
-	if e.seenGlobals[mSym] {
-		return mSym
-	}
-	ws := e.wordSize
-	data := make([]byte, int64(n)*e.methodEntrySz)
-	relocs := make([]lir.Reloc, 0, n*3)
-	for i, m := range methods {
-		base := int64(i) * e.methodEntrySz
-		relocs = append(relocs, lir.Reloc{Offset: base, Sym: e.emitCString(fmt.Sprintf("%s$m%d", typeSym, i), m.name), Kind: lir.RelocAbsPtr})
-		if m.sig != 0 && uint64(m.sig) < uint64(e.pkg.NumTypes()) {
-			relocs = append(relocs, lir.Reloc{Offset: base + ws, Sym: e.typeSym(e.pkg.Type(m.sig)), Kind: lir.RelocAbsPtr})
-		}
-		relocs = append(relocs, lir.Reloc{Offset: base + 2*ws, Sym: m.sym, Kind: lir.RelocAbsPtr})
-	}
-	e.addGlobalIfNew(lir.Global{
-		Sym: mSym, TypeID: e.cgu.AddArrayType(e.methodEntryT, int64(n)),
-		Linkage: lir.LinkOnceODR, Vis: lir.VisHidden, Const: true, Align: int32(ws), Data: data, Relocs: relocs,
-	})
-	return mSym
-}
-
-func (e *emitter) emitInterfaceMethods(typeSym string, t goir.Type) string {
+func (e *emitter) emitInterfaceMethods(typeSym string, t goir.Type, b *typeDescBuilder) string {
 	n := t.NumMethods()
 	if n == 0 {
 		return ""
@@ -316,19 +560,18 @@ func (e *emitter) emitInterfaceMethods(typeSym string, t goir.Type) string {
 	if e.seenGlobals[imSym] {
 		return imSym
 	}
-	ws := e.wordSize
 	data := make([]byte, int64(n)*e.imethodSz)
-	relocs := make([]lir.Reloc, 0, n*2)
 	for i := range n {
+		m := t.Method(i)
 		base := int64(i) * e.imethodSz
-		relocs = append(relocs,
-			lir.Reloc{Offset: base, Sym: e.emitCString(fmt.Sprintf("%s$im%d", typeSym, i), t.Method(i).Name), Kind: lir.RelocAbsPtr},
-			lir.Reloc{Offset: base + ws, Sym: e.typeSym(t.MethodSig(i)), Kind: lir.RelocAbsPtr},
-		)
+		nameOff := b.addNameOff(m.Name, "", isExportedName(m.Name), false)
+		typOff := b.addIndirOff(e.typeSym(t.MethodSig(i)))
+		binary.LittleEndian.PutUint32(data[base:base+4], uint32(nameOff))
+		binary.LittleEndian.PutUint32(data[base+4:base+8], uint32(typOff))
 	}
 	e.addGlobalIfNew(lir.Global{
 		Sym: imSym, TypeID: e.cgu.AddArrayType(e.imethodT, int64(n)),
-		Linkage: lir.LinkOnceODR, Vis: lir.VisHidden, Const: true, Align: int32(ws), Data: data, Relocs: relocs,
+		Linkage: lir.LinkOnceODR, Vis: lir.VisHidden, Const: true, Align: 4, Data: data,
 	})
 	return imSym
 }

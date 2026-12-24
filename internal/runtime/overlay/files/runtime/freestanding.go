@@ -46,19 +46,22 @@ func decoderune(s string, k int) (rune, int) {
 // internal/runtime/maps dependency). Reads key/elem sizes, kinds, and equality
 // from the LLGo map RTTI descriptor emitted by internal/reflectdata.
 
-// llgoMapRType matches internal/reflectdata's mapRttiT layout: the common
-// llgoRType header followed by direct Key and Elem RTTI descriptor pointers.
-type llgoMapRType struct {
-	llgoRType
-	key  *llgoRType
-	elem *llgoRType
+func rtABIMapTypeSize() uintptr {
+	cs := unsafe.Sizeof(rtABIType{})
+	ws := unsafe.Sizeof(uintptr(0))
+	if len(defaultGoVersion) >= 6 && defaultGoVersion[0] == 'g' && defaultGoVersion[1] == 'o' &&
+		defaultGoVersion[2] == '1' && defaultGoVersion[3] == '.' && defaultGoVersion[4] == '2' &&
+		defaultGoVersion[5] >= '4' && defaultGoVersion[5] <= '6' {
+		return (cs + 7*ws + 4 + ws - 1) &^ (ws - 1)
+	}
+	return (cs + 10*ws + 4 + ws - 1) &^ (ws - 1)
 }
 
 type fsMap struct {
 	keySize  uintptr
 	elemSize uintptr
 	keyEq    func(unsafe.Pointer, unsafe.Pointer) bool
-	keyType  *llgoRType
+	keyType  *rtABIType
 	keyKind  uint8
 	count    int
 	cap      int
@@ -83,10 +86,10 @@ func fsZeroElem(elemSize uintptr) unsafe.Pointer {
 	return rtAllocZeroed(elemSize)
 }
 
-func fsMapSizes(t unsafe.Pointer) (keySize, elemSize uintptr, keyEq func(unsafe.Pointer, unsafe.Pointer) bool, keyKind uint8, keyType *llgoRType) {
+func fsMapSizes(t unsafe.Pointer) (keySize, elemSize uintptr, keyEq func(unsafe.Pointer, unsafe.Pointer) bool, keyKind uint8, keyType *rtABIType) {
 	wordSz := unsafe.Sizeof(uintptr(0))
 	if t != nil {
-		mt := (*llgoMapRType)(t)
+		mt := (*rtABIMapTypeHead)(t)
 		if (mt.kind&abiKindMask) == abiKindMap && mt.key != nil && mt.elem != nil {
 			return mt.key.size, mt.elem.size, mt.key.equal, mt.key.kind & abiKindMask, mt.key
 		}
@@ -125,7 +128,7 @@ func fsKeyEqual(mp *fsMap, a, b unsafe.Pointer) bool {
 		cb := (*[2]float64)(b)
 		return ca[0] == cb[0] && ca[1] == cb[1]
 	case abiKindInterface:
-		if mp.keyType != nil && mp.keyType.methodCount == 0 {
+		if mp.keyType != nil && len((*rtABIInterfaceType)(unsafe.Pointer(mp.keyType)).methods) == 0 {
 			return nilinterequal(a, b)
 		}
 		return interequal(a, b)

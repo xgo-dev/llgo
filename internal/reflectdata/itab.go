@@ -39,6 +39,344 @@ func methodSigMatches(fnSig, ifaceSig goir.Type) bool {
 	return true
 }
 
+func (e *emitter) lowerMemType(t goir.Type) lir.TypeID {
+	e.ensureTypes()
+	if !t.Valid() {
+		return e.voidT
+	}
+	if phys, ok := e.memTypeCache[t.ID()]; ok {
+		return phys
+	}
+	var phys lir.TypeID
+	switch t.Kind() {
+	case goir.TypeVoid:
+		phys = e.voidT
+	case goir.TypeBool:
+		phys = e.i1T
+	case goir.TypeInt8, goir.TypeUint8:
+		phys = e.i8T
+	case goir.TypeInt16, goir.TypeUint16:
+		phys = e.i16T
+	case goir.TypeInt32, goir.TypeUint32:
+		phys = e.i32T
+	case goir.TypeInt64, goir.TypeUint64:
+		phys = e.i64T
+	case goir.TypeInt, goir.TypeUint, goir.TypeUintptr:
+		phys = e.wordT
+	case goir.TypeFloat32:
+		phys = e.f32T
+	case goir.TypeFloat64:
+		phys = e.f64T
+	case goir.TypeComplex64:
+		phys = e.complex64T
+	case goir.TypeComplex128:
+		phys = e.complex128T
+	case goir.TypeUnsafePtr, goir.TypePointer, goir.TypeMap, goir.TypeChan:
+		phys = e.goPtrMemT
+	case goir.TypeFunc:
+		if t.IsNativeFunc() {
+			phys = e.ptrT
+		} else {
+			phys = e.goPtrMemT
+		}
+	case goir.TypeString:
+		phys = e.strHdrT
+	case goir.TypeSlice:
+		phys = e.sliceHdrT
+	case goir.TypeInterface:
+		phys = e.ifaceHdrT
+	case goir.TypeArray:
+		phys = e.cgu.AddArrayType(e.lowerMemType(t.Elem()), t.ArrayLen())
+	case goir.TypeVector:
+		phys = e.cgu.AddVecType(e.lowerSSAType(t.Elem()), t.ArrayLen())
+	case goir.TypeStruct:
+		phys = e.lowerStructMemType(t)
+	default:
+		phys = e.ptrT
+	}
+	e.memTypeCache[t.ID()] = phys
+	return phys
+}
+
+func (e *emitter) lowerSSAType(t goir.Type) lir.TypeID {
+	e.ensureTypes()
+	if !t.Valid() {
+		return e.voidT
+	}
+	if phys, ok := e.ssaTypeCache[t.ID()]; ok {
+		return phys
+	}
+	var phys lir.TypeID
+	switch t.Kind() {
+	case goir.TypeUnsafePtr, goir.TypePointer, goir.TypeMap, goir.TypeChan, goir.TypeFunc:
+		phys = e.ptrT
+	default:
+		if isLargeAggregate(t) {
+			phys = e.ptrT
+		} else {
+			phys = e.lowerMemType(t)
+		}
+	}
+	e.ssaTypeCache[t.ID()] = phys
+	return phys
+}
+
+func (e *emitter) lowerStructMemType(t goir.Type) lir.TypeID {
+	align := max(t.Align(), 1)
+	if t.NumFields() == 0 {
+		return e.cgu.AddStructType(t.Size(), align, false)
+	}
+	fields := make([]lir.TypeID, t.NumFields())
+	naturalOK := !t.HasHostLayout()
+	var natOff, maxFA int64 = 0, 1
+	for i := range t.NumFields() {
+		f := t.Field(i)
+		ftID := e.lowerMemType(t.FieldType(i))
+		fields[i] = ftID
+		ft := e.cgu.Type(ftID)
+		fa := max(ft.Align(), 1)
+		maxFA = max(maxFA, fa)
+		aligned := alignUp(natOff, fa)
+		if aligned != f.Offset {
+			naturalOK = false
+		}
+		natOff = aligned + ft.Size()
+	}
+	if naturalOK && align >= maxFA && alignUp(natOff, align) <= t.Size() && t.Size()%align == 0 {
+		return e.cgu.AddStructType(t.Size(), align, false, fields...)
+	}
+	packed := make([]lir.TypeID, 0, len(fields)*2)
+	var curOff int64
+	for i := range t.NumFields() {
+		f := t.Field(i)
+		if f.Offset > curOff {
+			packed = append(packed, e.cgu.AddArrayType(e.i8T, f.Offset-curOff))
+			curOff = f.Offset
+		}
+		packed = append(packed, fields[i])
+		curOff += e.cgu.Type(fields[i]).Size()
+	}
+	if t.Size() > curOff {
+		packed = append(packed, e.cgu.AddArrayType(e.i8T, t.Size()-curOff))
+	}
+	return e.cgu.AddStructType(t.Size(), align, true, packed...)
+}
+
+// methodIfaceCallSym returns the function symbol installed into itab.Fun[i]
+// and abi.Method.Ifn for concrete type concreteT implementing method m.
+//
+// Pointer-receiver methods use m.sym directly. Value-receiver methods on boxed
+// concrete types (or promoted to *T) synthesize a thin LinkOnceODR + VisHidden
+// wrapper thunk `rtti.thunk.<methodSym>` that adapts the 1-word *T interface
+// receiver to the by-value (scalar/small OpLoad or >64B ByVal) method ABI.
+func (e *emitter) methodIfaceCallSym(concreteT goir.Type, m concreteMethod) string {
+	if !m.isValRecv {
+		return m.sym
+	}
+	if m.sig == 0 || uint64(m.sig) >= uint64(e.pkg.NumTypes()) {
+		return m.sym
+	}
+	fnSig := e.pkg.Type(m.sig)
+	if !fnSig.Valid() || fnSig.Kind() != goir.TypeFunc || fnSig.NumParams() < 1 {
+		return m.sym
+	}
+	// When concreteT is itself a direct-interface single-pointer value type
+	// (e.g. map/chan/func value receiver boxed directly in iface.data), iface.data
+	// already holds the value itself rather than a *T box. When called through
+	// *T (TypePointer), iface.data is *T and MUST still dereference via thunk.
+	if concreteT.Valid() && concreteT.Kind() != goir.TypePointer && e.isDirectIface(concreteT) {
+		return m.sym
+	}
+	return e.ensureValueRecvThunk(m.sym, fnSig.Param(0), fnSig, true)
+}
+
+// ensureValueRecvThunk synthesizes `rtti.thunk.<methodSym>` taking
+// ([ParamSRet@0,] *T, args...) and forwarding to methodSym with the unboxed
+// value receiver T (OpLoad for scalar/small types, OpConstZero for 0B types,
+// direct pointer forwarding to callee ParamByVal for >64B aggregates).
+func (e *emitter) ensureValueRecvThunk(methodSym string, recvT, sig goir.Type, sigIncludesRecv bool) string {
+	thunkSym := ThunkSymbol(methodSym)
+	if e.seenFuncs[thunkSym] {
+		return thunkSym
+	}
+	e.seenFuncs[thunkSym] = true
+	e.ensureTypes()
+
+	paramStart := 0
+	if sigIncludesRecv {
+		paramStart = 1
+	}
+	nExplicit := max(sig.NumParams()-paramStart, 0)
+	explicitTypes := make([]goir.Type, nExplicit)
+	for i := range nExplicit {
+		explicitTypes[i] = sig.Param(paramStart + i)
+	}
+	resTypes := make([]goir.Type, sig.NumResults())
+	for i := range resTypes {
+		resTypes[i] = sig.Result(i)
+	}
+
+	cc := lowerCallConv(sig.CallConv())
+	if cc == lir.CCGo && e.callConv != lir.CCGo {
+		cc = e.callConv
+	}
+
+	// Results: mirror internal/lower/types.go lowerCallSig SRet rules exactly
+	// (single ParamSRet at index 0 with positive ByValSize and void return
+	// whenever any result is >64B or multi-return tuple exceeds 64B).
+	useSRet := false
+	var physRes []lir.TypeID
+	var retTupleOff int64
+	var retTupleMaxAlign int64 = 1
+	if len(resTypes) > 0 {
+		physRes = make([]lir.TypeID, len(resTypes))
+		for i, rt := range resTypes {
+			if isLargeAggregate(rt) {
+				useSRet = true
+				break
+			}
+			physT := e.lowerSSAType(rt)
+			physRes[i] = physT
+			pt := e.cgu.Type(physT)
+			fa := max(pt.Align(), 1)
+			retTupleMaxAlign = max(retTupleMaxAlign, fa)
+			retTupleOff = alignUp(retTupleOff, fa) + pt.Size()
+		}
+		if !useSRet && len(resTypes) >= 2 && alignUp(retTupleOff, retTupleMaxAlign) > maxScalarAggregateBytes {
+			useSRet = true
+		}
+	}
+
+	thunkParams := make([]lir.ParamSpec, 0, 2+len(explicitTypes))
+	calleeParams := make([]lir.ParamSpec, 0, 2+len(explicitTypes))
+
+	var results []lir.TypeID
+	var multiRetStruct lir.TypeID
+	if useSRet {
+		var off int64
+		var maxAlign int64 = 1
+		for _, rt := range resTypes {
+			fa := max(rt.Align(), 1)
+			maxAlign = max(maxAlign, fa)
+			off = alignUp(off, fa) + rt.Size()
+		}
+		sretSpec := lir.ParamSpec{
+			TypeID:    e.ptrT,
+			Attr:      lir.ParamSRet,
+			ByValSize: max(alignUp(off, maxAlign), 1),
+		}
+		thunkParams = append(thunkParams, sretSpec)
+		calleeParams = append(calleeParams, sretSpec)
+	} else if len(physRes) > 0 {
+		results = physRes
+		if len(results) >= 2 {
+			multiRetStruct = e.cgu.AddStructType(alignUp(retTupleOff, retTupleMaxAlign), retTupleMaxAlign, false, results...)
+		}
+	}
+
+	// Receiver parameter: thunk always receives boxed *T (plain PhysPtr
+	// matching lowerIfaceCall) right after optional ParamSRet@0.
+	calleeHasByVal := false
+	thunkParams = append(thunkParams, lir.ParamSpec{TypeID: e.ptrT})
+	if isLargeAggregate(recvT) {
+		calleeHasByVal = true
+		calleeParams = append(calleeParams, lir.ParamSpec{
+			TypeID:    e.ptrT,
+			Attr:      lir.ParamByVal,
+			ByValSize: recvT.Size(),
+		})
+	} else {
+		calleeParams = append(calleeParams, lir.ParamSpec{TypeID: e.lowerSSAType(recvT)})
+	}
+
+	for _, pt := range explicitTypes {
+		if isLargeAggregate(pt) {
+			calleeHasByVal = true
+			ps := lir.ParamSpec{TypeID: e.ptrT, Attr: lir.ParamByVal, ByValSize: pt.Size()}
+			thunkParams = append(thunkParams, ps)
+			calleeParams = append(calleeParams, ps)
+		} else {
+			ps := lir.ParamSpec{TypeID: e.lowerSSAType(pt)}
+			thunkParams = append(thunkParams, ps)
+			calleeParams = append(calleeParams, ps)
+		}
+	}
+
+	calleeSig := lir.FuncSig{CallConv: cc, Params: calleeParams, Results: results}
+
+	// For cross-package methods not present in e.pkg.Funcs, emit an external
+	// FuncSpec declaration so Stage 7 LLVM backend sees exact ByVal/SRet attrs
+	// on the direct OpCall. Never declare methods that exist in e.pkg.Funcs
+	// (Stage 6 pkgLowerer.lowerFunc will lower them).
+	if !e.seenFuncs[methodSym] && !e.pkg.Func(methodSym).Valid() {
+		e.seenFuncs[methodSym] = true
+		e.cgu.AddFunc(lir.FuncSpec{
+			Sym:     methodSym,
+			Sig:     calleeSig,
+			Linkage: lir.LinkExternal,
+			Vis:     lir.VisDefault,
+		})
+	}
+
+	fn := e.cgu.AddFunc(lir.FuncSpec{
+		Sym:     thunkSym,
+		Sig:     lir.FuncSig{CallConv: cc, Params: thunkParams, Results: results},
+		Linkage: lir.LinkOnceODR,
+		Vis:     lir.VisHidden,
+	})
+	b0 := fn.NewBlock()
+
+	callArgs := make([]lir.ValueID, 0, len(thunkParams))
+	recvParamIdx := 0
+	if useSRet {
+		sretPtr := b0.AddValue(lir.OpParam, e.ptrT, 0, "sret").ID
+		callArgs = append(callArgs, sretPtr)
+		recvParamIdx = 1
+	}
+	recvPtr := b0.AddValue(lir.OpParam, e.ptrT, int64(recvParamIdx), "recv").ID
+
+	switch {
+	case isLargeAggregate(recvT):
+		callArgs = append(callArgs, recvPtr)
+	case recvT.Size() == 0:
+		callArgs = append(callArgs, b0.AddValue(lir.OpConstZero, e.lowerSSAType(recvT), 0, "").ID)
+	default:
+		recvPhys := e.lowerSSAType(recvT)
+		callArgs = append(callArgs, b0.AddValue(lir.OpLoad, recvPhys, max(recvT.Align(), 1), "", recvPtr).ID)
+	}
+
+	for i := recvParamIdx + 1; i < len(thunkParams); i++ {
+		callArgs = append(callArgs, b0.AddValue(lir.OpParam, thunkParams[i].TypeID, int64(i), "").ID)
+	}
+
+	needCallSig := useSRet || calleeHasByVal || cc != lir.CCGo
+	switch len(results) {
+	case 0:
+		cv := b0.AddValue(lir.OpCall, e.voidT, int64(cc), methodSym, callArgs...)
+		if needCallSig {
+			fn.SetCallSig(cv.ID, calleeSig)
+		}
+		b0.Set(lir.BlockRet, nil, nil)
+	case 1:
+		cv := b0.AddValue(lir.OpCall, results[0], int64(cc), methodSym, callArgs...)
+		if needCallSig {
+			fn.SetCallSig(cv.ID, calleeSig)
+		}
+		b0.Set(lir.BlockRet, []lir.ValueID{cv.ID}, nil)
+	default:
+		cv := b0.AddValue(lir.OpCall, multiRetStruct, int64(cc), methodSym, callArgs...)
+		if needCallSig {
+			fn.SetCallSig(cv.ID, calleeSig)
+		}
+		rets := make([]lir.ValueID, len(results))
+		for ri, rt := range results {
+			rets[ri] = b0.AddValue(lir.OpSelectN, rt, int64(ri), "", cv.ID).ID
+		}
+		b0.Set(lir.BlockRet, rets, nil)
+	}
+	return thunkSym
+}
+
 type indexedConcrete struct {
 	typ     goir.Type
 	key     string
@@ -47,12 +385,13 @@ type indexedConcrete struct {
 	methods map[string]concreteMethod // keyed by methodKey(name, pkgPath)
 }
 
-func (e *emitter) matchInterfaceMethods(iface goir.Type, ic *indexedConcrete) []string {
+func (e *emitter) matchInterfaceMethods(iface goir.Type, ic *indexedConcrete) (ifnSyms []string, rawSyms []string) {
 	n := iface.NumMethods()
 	if len(ic.methods) < n {
-		return nil
+		return nil, nil
 	}
-	matched := make([]string, 0, n)
+	ifnSyms = make([]string, 0, n)
+	rawSyms = make([]string, 0, n)
 	for mi := range n {
 		m := iface.Method(mi)
 		mPkg := m.PkgPath
@@ -61,14 +400,15 @@ func (e *emitter) matchInterfaceMethods(iface goir.Type, ic *indexedConcrete) []
 		}
 		cm, ok := ic.methods[methodKey(m.Name, mPkg)]
 		if !ok || cm.sig == 0 || uint64(cm.sig) >= uint64(e.pkg.NumTypes()) {
-			return nil
+			return nil, nil
 		}
 		if !methodSigMatches(e.pkg.Type(cm.sig), iface.MethodSig(mi)) {
-			return nil
+			return nil, nil
 		}
-		matched = append(matched, cm.sym)
+		ifnSyms = append(ifnSyms, e.methodIfaceCallSym(ic.typ, cm))
+		rawSyms = append(rawSyms, cm.sym)
 	}
-	return matched
+	return ifnSyms, rawSyms
 }
 
 func (e *emitter) emitItables() {
@@ -165,8 +505,8 @@ func (e *emitter) emitItables() {
 				continue
 			}
 			for _, iface := range ifacesBySlot[impl.SlotKey] {
-				matched := e.matchInterfaceMethods(iface, ic)
-				if matched == nil || !slices.Contains(matched, impl.ConcreteMethod) {
+				ifnSyms, rawSyms := e.matchInterfaceMethods(iface, ic)
+				if ifnSyms == nil || !slices.Contains(rawSyms, impl.ConcreteMethod) {
 					continue
 				}
 				addReq(itabReq{
@@ -174,7 +514,7 @@ func (e *emitter) emitItables() {
 					ifaceSym:    e.typeSym(iface),
 					concreteSym: ic.typeSym,
 					hash:        ic.hash,
-					methods:     matched,
+					methods:     ifnSyms,
 				})
 			}
 		}
@@ -228,29 +568,37 @@ func (e *emitter) emitItables() {
 				recvKey := typeMethodSetKey(srcT)
 				var matched []string
 				if ic, ok := concreteByRecv[recvKey]; ok {
-					matched = e.matchInterfaceMethods(dstT, ic)
+					matched, _ = e.matchInterfaceMethods(dstT, ic)
 				}
 				if matched == nil && recvKey != "" {
 					cand := make([]string, 0, dstT.NumMethods())
 					okAll := true
 					for mi := range dstT.NumMethods() {
 						m := dstT.Method(mi)
-						sym := boxedMethodsByRecv[recvKey][m.Name]
-						if sym == "" && strings.HasPrefix(recvKey, "*") {
-							sym = boxedMethodsByRecv[recvKey[1:]][m.Name]
-						}
-						if sym == "" {
-							if strings.HasPrefix(recvKey, "*") {
-								sym = "(" + recvKey + ")." + m.Name
-							} else {
-								sym = recvKey + "." + m.Name
+						rawSym := boxedMethodsByRecv[recvKey][m.Name]
+						promotedFromVal := false
+						if rawSym == "" && strings.HasPrefix(recvKey, "*") {
+							if vs := boxedMethodsByRecv[recvKey[1:]][m.Name]; vs != "" {
+								rawSym = vs
+								promotedFromVal = true
 							}
 						}
-						if sym == "" {
+						if rawSym == "" {
+							// Match parseMethodSym and goir.canonicalFuncSym:
+							// both value and pointer receivers use "(recvKey).Method".
+							rawSym = "(" + recvKey + ")." + m.Name
+						}
+						if rawSym == "" {
 							okAll = false
 							break
 						}
-						cand = append(cand, sym)
+						ifnSym := rawSym
+						if promotedFromVal && srcT.Kind() == goir.TypePointer && srcT.Elem().Valid() {
+							ifnSym = e.ensureValueRecvThunk(rawSym, srcT.Elem(), dstT.MethodSig(mi), false)
+						} else if !strings.HasPrefix(recvKey, "*") && !e.isDirectIface(srcT) {
+							ifnSym = e.ensureValueRecvThunk(rawSym, srcT, dstT.MethodSig(mi), false)
+						}
+						cand = append(cand, ifnSym)
 					}
 					if okAll {
 						matched = cand
@@ -274,13 +622,13 @@ func (e *emitter) emitItables() {
 		for _, iface := range ifaces {
 			ifaceKey, ifaceSym := e.typeKey(iface), e.typeSym(iface)
 			for _, ic := range concretes {
-				if matched := e.matchInterfaceMethods(iface, ic); matched != nil {
+				if ifnSyms, _ := e.matchInterfaceMethods(iface, ic); ifnSyms != nil {
 					addReq(itabReq{
 						sym:         "rtti.itab." + ifaceKey + "." + ic.key,
 						ifaceSym:    ifaceSym,
 						concreteSym: ic.typeSym,
 						hash:        ic.hash,
-						methods:     matched,
+						methods:     ifnSyms,
 					})
 				}
 			}

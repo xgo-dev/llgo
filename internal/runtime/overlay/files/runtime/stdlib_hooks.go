@@ -2,10 +2,7 @@
 
 package runtime
 
-import (
-	"internal/abi"
-	"unsafe"
-)
+import "unsafe"
 
 // Pure-Go cross-package //go:linkname hooks pushed into unmodified GOROOT
 // stdlib packages (Go 1.24+). Zero unimplemented linkname placeholders.
@@ -259,44 +256,18 @@ type rtSliceHdr struct {
 	Cap  int
 }
 
-const (
-	reflectOffDynamicTag int32 = 1 << 30
-	reflectOffIndexMask  int32 = reflectOffDynamicTag - 1
-)
-
-var (
-	reflectOffPtrs [4096]unsafe.Pointer
-	reflectOffNext int32 = 1
-)
-
-func rtReflectAddOff(ptr unsafe.Pointer) int32 {
-	if ptr == nil {
-		return 0
+func rtIfaceE2I(t *_type, src any, dst unsafe.Pointer) {
+	ef := *(*efaceWord)(unsafe.Pointer(&src))
+	if ef.typ == nil {
+		panicAssert(unsafe.Pointer(t), 1, nil)
+		return
 	}
-	id := reflectOffNext
-	if int(id) >= len(reflectOffPtrs) {
-		return 0
+	tab := assertI2ITab(unsafe.Pointer(t), 1, ef.typ)
+	if tab == nil {
+		panicAssert(unsafe.Pointer(t), 1, ef.typ)
+		return
 	}
-	reflectOffPtrs[id] = ptr
-	reflectOffNext++
-	return reflectOffDynamicTag | id
-}
-
-func rtReflectResolveOff(base unsafe.Pointer, off int32) unsafe.Pointer {
-	if off == 0 {
-		return nil
-	}
-	if off > 0 && (off&reflectOffDynamicTag) != 0 {
-		id := off & reflectOffIndexMask
-		if id > 0 && int(id) < int(reflectOffNext) {
-			return reflectOffPtrs[id]
-		}
-		return nil
-	}
-	if base != nil {
-		return unsafe.Add(base, int(off))
-	}
-	return nil
+	*(*ifaceWord)(dst) = ifaceWord{tab: tab, data: ef.data}
 }
 
 //go:linkname reflectliteResolveNameOff internal/reflectlite.resolveNameOff
@@ -320,8 +291,7 @@ func reflectliteTypedmemmove(t *_type, dst, src unsafe.Pointer) { mapsTypedmemmo
 
 //go:linkname reflectliteIfaceE2I internal/reflectlite.ifaceE2I
 func reflectliteIfaceE2I(t *_type, src any, dst unsafe.Pointer) {
-	_ = t
-	*(*[2]unsafe.Pointer)(dst) = *(*[2]unsafe.Pointer)(unsafe.Pointer(&src))
+	rtIfaceE2I(t, src, dst)
 }
 
 //go:linkname reflectResolveNameOff reflect.resolveNameOff
@@ -366,99 +336,9 @@ func reflectMemmove(to, from unsafe.Pointer, n uintptr) { memmove(to, from, n) }
 //go:linkname reflectMemclrNoHeapPointers reflect.memclrNoHeapPointers
 func reflectMemclrNoHeapPointers(ptr unsafe.Pointer, n uintptr) { memclrNoHeapPointers(ptr, n) }
 
-func abiNameIsBlank(n abi.Name) bool {
-	if n.Bytes == nil {
-		return false
-	}
-	// abi.Name encodes: flags at byte 0, uvarint length starting at byte 1,
-	// then name bytes. A single-byte name "_" has varint byte 0x01 at offset 1
-	// and '_' at offset 2.
-	return *(*byte)(unsafe.Add(unsafe.Pointer(n.Bytes), 1)) == 1 &&
-		*(*byte)(unsafe.Add(unsafe.Pointer(n.Bytes), 2)) == '_'
-}
-
-func abiKindName(k abi.Kind) string {
-	switch k {
-	case abi.Slice:
-		return "slice"
-	case abi.Map:
-		return "map"
-	case abi.Func:
-		return "func"
-	case abi.Array:
-		return "array"
-	case abi.Struct:
-		return "struct"
-	case abi.Interface:
-		return "interface"
-	default:
-		return "invalid"
-	}
-}
-
-func reflectHashRegular(p unsafe.Pointer, size, h uintptr) uintptr {
-	switch size {
-	case 4:
-		return memhash32(p, h)
-	case 8:
-		return memhash64(p, h)
-	default:
-		return memhash(p, h, size)
-	}
-}
-
 //go:linkname reflectTypehash reflect.typehash
 func reflectTypehash(t *_type, p unsafe.Pointer, h uintptr) uintptr {
-	if t == nil {
-		return h
-	}
-	if t.TFlag&abi.TFlagRegularMemory != 0 {
-		return reflectHashRegular(p, t.Size_, h)
-	}
-	kind := t.Kind_ & abi.Kind(abiKindMask)
-	switch kind {
-	case abi.Bool, abi.Int, abi.Int8, abi.Int16, abi.Int32, abi.Int64,
-		abi.Uint, abi.Uint8, abi.Uint16, abi.Uint32, abi.Uint64, abi.Uintptr,
-		abi.Pointer, abi.Chan, abi.UnsafePointer:
-		return reflectHashRegular(p, t.Size_, h)
-	case abi.Float32:
-		return f32hash(p, h)
-	case abi.Float64:
-		return f64hash(p, h)
-	case abi.Complex64:
-		return c64hash(p, h)
-	case abi.Complex128:
-		return c128hash(p, h)
-	case abi.String:
-		return strhash(p, h)
-	case abi.Interface:
-		i := (*abi.InterfaceType)(unsafe.Pointer(t))
-		if len(i.Methods) == 0 {
-			return nilinterhash(p, h)
-		}
-		return interhash(p, h)
-	case abi.Array:
-		a := (*abi.ArrayType)(unsafe.Pointer(t))
-		if a.Elem == nil {
-			gopanic(errorString("hash of unhashable type array"))
-		}
-		for i := uintptr(0); i < a.Len; i++ {
-			h = reflectTypehash(a.Elem, unsafe.Add(p, i*a.Elem.Size_), h)
-		}
-		return h
-	case abi.Struct:
-		s := (*abi.StructType)(unsafe.Pointer(t))
-		for _, f := range s.Fields {
-			if abiNameIsBlank(f.Name) {
-				continue
-			}
-			h = reflectTypehash(f.Typ, unsafe.Add(p, f.Offset), h)
-		}
-		return h
-	default:
-		gopanic(errorString("hash of unhashable type " + abiKindName(kind)))
-		return 0
-	}
+	return rtTypeHash((*rtABIType)(unsafe.Pointer(t)), p, h)
 }
 
 //go:linkname reflectUnsafeslice reflect.unsafeslice
@@ -507,8 +387,7 @@ func reflectGrowslice(elemT *_type, old rtSliceHdr, num int) rtSliceHdr {
 
 //go:linkname reflectIfaceE2I reflect.ifaceE2I
 func reflectIfaceE2I(t *_type, src any, dst unsafe.Pointer) {
-	_ = t
-	*(*[2]unsafe.Pointer)(dst) = *(*[2]unsafe.Pointer)(unsafe.Pointer(&src))
+	rtIfaceE2I(t, src, dst)
 }
 
 //go:linkname reflectMakechan reflect.makechan

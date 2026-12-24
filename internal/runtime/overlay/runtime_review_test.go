@@ -13,10 +13,11 @@ import (
 	"github.com/xgo-dev/llgo/target"
 )
 
-// TestLLGoMapRTypeLayoutMatchesReflectdata verifies that llgoRType (iface.go)
-// and llgoMapRType (freestanding.go) match internal/reflectdata's exact byte
-// layout (rttiHdrT = 8*ws+16, mapRttiT = 10*ws+16 with Key@8*ws+16 and
-// Elem@9*ws+16) on both 32-bit and 64-bit targets.
+// TestLLGoMapRTypeLayoutMatchesReflectdata verifies that rtABIType and
+// rtABIMapTypeHead (iface.go) match internal/reflectdata's exact Go 1.24+
+// internal/abi.Type (4*ws+16 = 32B/48B) and abi.MapType prefix layout
+// (key@4*ws+16, elem@5*ws+16, group@6*ws+16, hasher@7*ws+16) on both 32-bit
+// and 64-bit targets, and that freestanding.go uses rtABIMapTypeHead.
 func TestLLGoMapRTypeLayoutMatchesReflectdata(t *testing.T) {
 	ps, err := overlay.Resolve("runtime", overlay.Config{
 		Target:       &target.Spec{GOOS: "wasip1", GOARCH: "wasm"},
@@ -37,6 +38,9 @@ func TestLLGoMapRTypeLayoutMatchesReflectdata(t *testing.T) {
 	}
 	if len(ifaceSrc) == 0 || len(fsSrc) == 0 {
 		t.Fatal("missing iface.go or freestanding.go in freestanding overlay")
+	}
+	if !strings.Contains(string(fsSrc), "(*rtABIMapTypeHead)") || !strings.Contains(string(fsSrc), "func rtABIMapTypeSize()") {
+		t.Fatal("freestanding.go must read map metadata through rtABIMapTypeHead and provide rtABIMapTypeSize")
 	}
 
 	extractTypes := func(fset *token.FileSet, name string, src []byte, want map[string]bool) []ast.Decl {
@@ -69,8 +73,10 @@ func TestLLGoMapRTypeLayoutMatchesReflectdata(t *testing.T) {
 			},
 		},
 	}
-	decls = append(decls, extractTypes(fset, "iface.go", ifaceSrc, map[string]bool{"llgoRType": true})...)
-	decls = append(decls, extractTypes(fset, "freestanding.go", fsSrc, map[string]bool{"llgoMapRType": true})...)
+	decls = append(decls, extractTypes(fset, "iface.go", ifaceSrc, map[string]bool{
+		"rtABIType":        true,
+		"rtABIMapTypeHead": true,
+	})...)
 	trimmed := &ast.File{
 		Name:  ast.NewIdent("runtime"),
 		Decls: decls,
@@ -84,28 +90,28 @@ func TestLLGoMapRTypeLayoutMatchesReflectdata(t *testing.T) {
 		}
 		pkg, cerr := conf.Check("runtime", fset, []*ast.File{trimmed}, nil)
 		if cerr != nil {
-			t.Fatalf("check llgoRType/llgoMapRType (ws=%d): %v", ws, cerr)
+			t.Fatalf("check rtABIType/rtABIMapTypeHead (ws=%d): %v", ws, cerr)
 		}
 
-		hdrT := pkg.Scope().Lookup("llgoRType").Type().Underlying().(*gotypes.Struct)
-		wantHdrSz := 8*ws + 16
+		hdrT := pkg.Scope().Lookup("rtABIType").Type().Underlying().(*gotypes.Struct)
+		wantHdrSz := 4*ws + 16
 		if got := sizes.Sizeof(hdrT); got != wantHdrSz {
-			t.Fatalf("ws=%d: sizeof(llgoRType) = %d, want %d", ws, got, wantHdrSz)
+			t.Fatalf("ws=%d: sizeof(rtABIType) = %d, want %d", ws, got, wantHdrSz)
 		}
 
-		mapT := pkg.Scope().Lookup("llgoMapRType").Type().Underlying().(*gotypes.Struct)
-		wantMapSz := 10*ws + 16
+		mapT := pkg.Scope().Lookup("rtABIMapTypeHead").Type().Underlying().(*gotypes.Struct)
+		wantMapSz := wantHdrSz + 4*ws
 		if got := sizes.Sizeof(mapT); got != wantMapSz {
-			t.Fatalf("ws=%d: sizeof(llgoMapRType) = %d, want %d", ws, got, wantMapSz)
+			t.Fatalf("ws=%d: sizeof(rtABIMapTypeHead) = %d, want %d", ws, got, wantMapSz)
 		}
 		fields := make([]*gotypes.Var, mapT.NumFields())
 		for i := range fields {
 			fields[i] = mapT.Field(i)
 		}
 		offs := sizes.Offsetsof(fields)
-		if offs[1] != wantHdrSz || offs[2] != wantHdrSz+ws {
-			t.Fatalf("ws=%d: llgoMapRType key/elem offsets = (%d, %d), want (%d, %d)",
-				ws, offs[1], offs[2], wantHdrSz, wantHdrSz+ws)
+		if offs[1] != wantHdrSz || offs[2] != wantHdrSz+ws || offs[3] != wantHdrSz+2*ws || offs[4] != wantHdrSz+3*ws {
+			t.Fatalf("ws=%d: rtABIMapTypeHead key/elem/group/hasher offsets = (%d, %d, %d, %d), want (%d, %d, %d, %d)",
+				ws, offs[1], offs[2], offs[3], offs[4], wantHdrSz, wantHdrSz+ws, wantHdrSz+2*ws, wantHdrSz+3*ws)
 		}
 	}
 }

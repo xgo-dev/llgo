@@ -5,14 +5,31 @@ import (
 	"github.com/xgo-dev/llgo/internal/lir"
 )
 
-func addNoUnwindCall(blk *lir.Block, resT lir.TypeID, sym string, args ...lir.ValueID) lir.ValueID {
+func addCall(blk *lir.Block, resT lir.TypeID, sym string, noUnwind bool, args ...lir.ValueID) lir.ValueID {
 	v := blk.AddValue(lir.OpCall, resT, 0, sym, args...)
-	v.AddFlags(lir.FlagNoUnwind)
+	if noUnwind {
+		v.AddFlags(lir.FlagNoUnwind)
+	}
 	return v.ID
+}
+
+// ensureEqFuncVal synthesizes rtti.eq.<key> and wraps it in the static 1-word
+// Go *funcval global rtti.eqval.<key> stored in abi.Type.Equal.
+func (e *emitter) ensureEqFuncVal(t goir.Type) string {
+	fnSym := e.synthesizeEq(t)
+	return e.emitFuncValGlobal(e.eqValSym(t), fnSym)
+}
+
+// ensureHashFuncVal synthesizes rtti.hash.<key> and wraps it in the static
+// 1-word Go *funcval global rtti.hashval.<key> stored in abi.MapType.Hasher.
+func (e *emitter) ensureHashFuncVal(t goir.Type) string {
+	fnSym := e.synthesizeHash(t)
+	return e.emitFuncValGlobal(e.hashValSym(t), fnSym)
 }
 
 // synthesizeEq emits a deterministic by-address equality helper `func(a, b ptr) i1`.
 // Operands are passed by PhysPtr so >64B structs/arrays pass VerifyAggregateLimit(64).
+// AttrNoUnwind is omitted whenever comparing t can panic (e.g. interface fields).
 func (e *emitter) synthesizeEq(t goir.Type) string {
 	sym := e.eqSym(t)
 	if e.seenFuncs[sym] {
@@ -24,11 +41,15 @@ func (e *emitter) synthesizeEq(t goir.Type) string {
 		e.ensureChildHelpers(t, true)
 	}
 
+	var fnAttr lir.FuncAttr
+	if !algMayPanic(t) {
+		fnAttr = lir.AttrNoUnwind
+	}
 	roPtr := lir.ParamSpec{TypeID: e.ptrT, Attr: lir.ParamNoCapture | lir.ParamReadOnly}
 	fn := e.cgu.AddFunc(lir.FuncSpec{
 		Sym:     sym,
 		Sig:     lir.FuncSig{CallConv: e.callConv, Params: []lir.ParamSpec{roPtr, roPtr}, Results: []lir.TypeID{e.i1T}},
-		Linkage: lir.LinkOnceODR, Vis: lir.VisHidden, Attr: lir.AttrNoUnwind,
+		Linkage: lir.LinkOnceODR, Vis: lir.VisHidden, Attr: fnAttr,
 	})
 	b0 := fn.NewBlock()
 	pa := b0.AddValue(lir.OpParam, e.ptrT, 0, "a").ID
@@ -40,7 +61,7 @@ func (e *emitter) synthesizeEq(t goir.Type) string {
 	}
 	if isRegularMemory(t) {
 		sz := b0.AddValue(lir.OpConstInt, e.wordT, t.Size(), "").ID
-		b0.Set(lir.BlockRet, []lir.ValueID{addNoUnwindCall(b0, e.i1T, "runtime.memequal", pa, pb, sz)}, nil)
+		b0.Set(lir.BlockRet, []lir.ValueID{addCall(b0, e.i1T, "runtime.memequal", true, pa, pb, sz)}, nil)
 		return sym
 	}
 
@@ -121,7 +142,7 @@ func (e *emitter) emitValueEq(blk *lir.Block, t goir.Type, pa, pb lir.ValueID) l
 	case goir.TypeFloat32, goir.TypeFloat64:
 		ft, align := e.f32T, int64(4)
 		if t.Kind() == goir.TypeFloat64 {
-			ft, align = e.f64T, e.wordSize
+			ft, align = e.f64T, e.i64Align
 		}
 		va := blk.AddValue(lir.OpLoad, ft, align, "", pa).ID
 		vb := blk.AddValue(lir.OpLoad, ft, align, "", pb).ID
@@ -129,7 +150,7 @@ func (e *emitter) emitValueEq(blk *lir.Block, t goir.Type, pa, pb lir.ValueID) l
 	case goir.TypeComplex64, goir.TypeComplex128:
 		ft, align, step := e.f32T, int64(4), int64(4)
 		if t.Kind() == goir.TypeComplex128 {
-			ft, align, step = e.f64T, e.wordSize, 8
+			ft, align, step = e.f64T, e.i64Align, 8
 		}
 		eqR := blk.AddValue(lir.OpFCmp, e.i1T, lir.FCmpOEQ, "",
 			blk.AddValue(lir.OpLoad, ft, align, "", pa).ID,
@@ -139,19 +160,20 @@ func (e *emitter) emitValueEq(blk *lir.Block, t goir.Type, pa, pb lir.ValueID) l
 			blk.AddValue(lir.OpLoad, ft, align, "", blk.AddValue(lir.OpFieldPtr, e.ptrT, step, "", pb).ID).ID).ID
 		return blk.AddValue(lir.OpAnd, e.i1T, 0, "", eqR, eqI).ID
 	case goir.TypeString:
-		return addNoUnwindCall(blk, e.i1T, "runtime.strequal", pa, pb)
+		return addCall(blk, e.i1T, "runtime.strequal", true, pa, pb)
 	case goir.TypeInterface:
 		helper := "runtime.interequal"
 		if t.IsEmptyInterface() {
 			helper = "runtime.nilinterequal"
 		}
-		return addNoUnwindCall(blk, e.i1T, helper, pa, pb)
+		// Interface equality can panic on uncomparable dynamic types.
+		return addCall(blk, e.i1T, helper, false, pa, pb)
 	case goir.TypeStruct, goir.TypeArray, goir.TypeVector:
 		if isRegularMemory(t) {
 			sz := blk.AddValue(lir.OpConstInt, e.wordT, t.Size(), "").ID
-			return addNoUnwindCall(blk, e.i1T, "runtime.memequal", pa, pb, sz)
+			return addCall(blk, e.i1T, "runtime.memequal", true, pa, pb, sz)
 		}
-		return addNoUnwindCall(blk, e.i1T, e.eqSym(t), pa, pb)
+		return addCall(blk, e.i1T, e.eqSym(t), !algMayPanic(t), pa, pb)
 	default:
 		pt := e.scalarPhysType(t)
 		align := max(t.Align(), 1)
@@ -162,6 +184,7 @@ func (e *emitter) emitValueEq(blk *lir.Block, t goir.Type, pa, pb lir.ValueID) l
 }
 
 // synthesizeHash emits a deterministic by-address hash helper `func(p ptr, seed word) word`.
+// AttrNoUnwind is omitted whenever hashing t can panic (e.g. interface fields).
 func (e *emitter) synthesizeHash(t goir.Type) string {
 	sym := e.hashSym(t)
 	if e.seenFuncs[sym] {
@@ -173,6 +196,10 @@ func (e *emitter) synthesizeHash(t goir.Type) string {
 		e.ensureChildHelpers(t, false)
 	}
 
+	var fnAttr lir.FuncAttr
+	if !algMayPanic(t) {
+		fnAttr = lir.AttrNoUnwind
+	}
 	fn := e.cgu.AddFunc(lir.FuncSpec{
 		Sym: sym,
 		Sig: lir.FuncSig{
@@ -180,7 +207,7 @@ func (e *emitter) synthesizeHash(t goir.Type) string {
 			Params:   []lir.ParamSpec{{TypeID: e.ptrT, Attr: lir.ParamNoCapture | lir.ParamReadOnly}, {TypeID: e.wordT}},
 			Results:  []lir.TypeID{e.wordT},
 		},
-		Linkage: lir.LinkOnceODR, Vis: lir.VisHidden, Attr: lir.AttrNoUnwind,
+		Linkage: lir.LinkOnceODR, Vis: lir.VisHidden, Attr: fnAttr,
 	})
 	b0 := fn.NewBlock()
 	p := b0.AddValue(lir.OpParam, e.ptrT, 0, "p").ID
@@ -192,7 +219,7 @@ func (e *emitter) synthesizeHash(t goir.Type) string {
 	}
 	if isRegularMemory(t) {
 		sz := b0.AddValue(lir.OpConstInt, e.wordT, t.Size(), "").ID
-		b0.Set(lir.BlockRet, []lir.ValueID{addNoUnwindCall(b0, e.wordT, "runtime.memhash", p, seed, sz)}, nil)
+		b0.Set(lir.BlockRet, []lir.ValueID{addCall(b0, e.wordT, "runtime.memhash", true, p, seed, sz)}, nil)
 		return sym
 	}
 
@@ -246,20 +273,21 @@ var hashHelperByKind = map[goir.TypeKind]string{
 
 func (e *emitter) emitValueHash(blk *lir.Block, t goir.Type, p, h lir.ValueID) lir.ValueID {
 	if helper, ok := hashHelperByKind[t.Kind()]; ok {
-		return addNoUnwindCall(blk, e.wordT, helper, p, h)
+		return addCall(blk, e.wordT, helper, true, p, h)
 	}
 	if t.Kind() == goir.TypeInterface {
 		helper := "runtime.interhash"
 		if t.IsEmptyInterface() {
 			helper = "runtime.nilinterhash"
 		}
-		return addNoUnwindCall(blk, e.wordT, helper, p, h)
+		// Interface hashing can panic on unhashable dynamic types.
+		return addCall(blk, e.wordT, helper, false, p, h)
 	}
 	if (t.Kind() == goir.TypeStruct || t.Kind() == goir.TypeArray || t.Kind() == goir.TypeVector) && !isRegularMemory(t) {
-		return addNoUnwindCall(blk, e.wordT, e.hashSym(t), p, h)
+		return addCall(blk, e.wordT, e.hashSym(t), !algMayPanic(t), p, h)
 	}
 	sz := blk.AddValue(lir.OpConstInt, e.wordT, t.Size(), "").ID
-	return addNoUnwindCall(blk, e.wordT, "runtime.memhash", p, h, sz)
+	return addCall(blk, e.wordT, "runtime.memhash", true, p, h, sz)
 }
 
 func (e *emitter) scalarPhysType(t goir.Type) lir.TypeID {

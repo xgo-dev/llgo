@@ -69,12 +69,60 @@ func rtTypeString(t unsafe.Pointer) string {
 	if t == nil {
 		return "<nil>"
 	}
-	rt := (*llgoRType)(t)
-	if rt.name != nil {
-		return cstrString(rt.name)
+	if s := rtTypeName((*rtABIType)(t)); s != "" {
+		return s
 	}
 	return "<type>"
 }
+
+func rtABIMapTypeSize() uintptr {
+	return unsafe.Sizeof(abiMapType{})
+}
+
+// Compile-time layout assertions enforcing 100% byte-for-byte parity between
+// iface.go's zero-dependency rtABI* mirrors and GOROOT internal/abi.*.
+const (
+	_ uint = uint(int64(unsafe.Sizeof(rtABIType{})) - int64(unsafe.Sizeof(abi.Type{})))
+	_ uint = uint(int64(unsafe.Sizeof(abi.Type{})) - int64(unsafe.Sizeof(rtABIType{})))
+	_ uint = uint(int64(unsafe.Offsetof(rtABIType{}.equal)) - int64(unsafe.Offsetof(abi.Type{}.Equal)))
+	_ uint = uint(int64(unsafe.Offsetof(abi.Type{}.Equal)) - int64(unsafe.Offsetof(rtABIType{}.equal)))
+	_ uint = uint(int64(unsafe.Offsetof(rtABIType{}.gcData)) - int64(unsafe.Offsetof(abi.Type{}.GCData)))
+	_ uint = uint(int64(unsafe.Offsetof(abi.Type{}.GCData)) - int64(unsafe.Offsetof(rtABIType{}.gcData)))
+	_ uint = uint(int64(unsafe.Offsetof(rtABIType{}.str)) - int64(unsafe.Offsetof(abi.Type{}.Str)))
+	_ uint = uint(int64(unsafe.Offsetof(abi.Type{}.Str)) - int64(unsafe.Offsetof(rtABIType{}.str)))
+	_ uint = uint(int64(unsafe.Offsetof(rtABIType{}.ptrToThis)) - int64(unsafe.Offsetof(abi.Type{}.PtrToThis)))
+	_ uint = uint(int64(unsafe.Offsetof(abi.Type{}.PtrToThis)) - int64(unsafe.Offsetof(rtABIType{}.ptrToThis)))
+	_ uint = uint(int64(unsafe.Sizeof(rtABIUncommonType{})) - int64(unsafe.Sizeof(abi.UncommonType{})))
+	_ uint = uint(int64(unsafe.Sizeof(abi.UncommonType{})) - int64(unsafe.Sizeof(rtABIUncommonType{})))
+	_ uint = uint(int64(unsafe.Sizeof(rtABIMethod{})) - int64(unsafe.Sizeof(abi.Method{})))
+	_ uint = uint(int64(unsafe.Sizeof(abi.Method{})) - int64(unsafe.Sizeof(rtABIMethod{})))
+	_ uint = uint(int64(unsafe.Sizeof(rtABIImethod{})) - int64(unsafe.Sizeof(abi.Imethod{})))
+	_ uint = uint(int64(unsafe.Sizeof(abi.Imethod{})) - int64(unsafe.Sizeof(rtABIImethod{})))
+	_ uint = uint(int64(unsafe.Sizeof(rtABIStructType{})) - int64(unsafe.Sizeof(abi.StructType{})))
+	_ uint = uint(int64(unsafe.Sizeof(abi.StructType{})) - int64(unsafe.Sizeof(rtABIStructType{})))
+	_ uint = uint(int64(unsafe.Sizeof(rtABIInterfaceType{})) - int64(unsafe.Sizeof(abi.InterfaceType{})))
+	_ uint = uint(int64(unsafe.Sizeof(abi.InterfaceType{})) - int64(unsafe.Sizeof(rtABIInterfaceType{})))
+	_ uint = uint(int64(unsafe.Sizeof(rtABIArrayType{})) - int64(unsafe.Sizeof(abi.ArrayType{})))
+	_ uint = uint(int64(unsafe.Sizeof(abi.ArrayType{})) - int64(unsafe.Sizeof(rtABIArrayType{})))
+	_ uint = uint(int64(unsafe.Sizeof(rtABIPtrType{})) - int64(unsafe.Sizeof(abi.PtrType{})))
+	_ uint = uint(int64(unsafe.Sizeof(abi.PtrType{})) - int64(unsafe.Sizeof(rtABIPtrType{})))
+	_ uint = uint(int64(unsafe.Sizeof(rtABISliceType{})) - int64(unsafe.Sizeof(abi.SliceType{})))
+	_ uint = uint(int64(unsafe.Sizeof(abi.SliceType{})) - int64(unsafe.Sizeof(rtABISliceType{})))
+	_ uint = uint(int64(unsafe.Sizeof(rtABIChanType{})) - int64(unsafe.Sizeof(abi.ChanType{})))
+	_ uint = uint(int64(unsafe.Sizeof(abi.ChanType{})) - int64(unsafe.Sizeof(rtABIChanType{})))
+	_ uint = uint(int64(unsafe.Sizeof(rtABIFuncType{})) - int64(unsafe.Sizeof(abi.FuncType{})))
+	_ uint = uint(int64(unsafe.Sizeof(abi.FuncType{})) - int64(unsafe.Sizeof(rtABIFuncType{})))
+	_ uint = uint(int64(unsafe.Sizeof(rtABIITab{})) - int64(unsafe.Sizeof(abi.ITab{})))
+	_ uint = uint(int64(unsafe.Sizeof(abi.ITab{})) - int64(unsafe.Sizeof(rtABIITab{})))
+	_ uint = uint(int64(unsafe.Offsetof(rtABIMapTypeHead{}.key)) - int64(unsafe.Offsetof(abiMapType{}.Key)))
+	_ uint = uint(int64(unsafe.Offsetof(abiMapType{}.Key)) - int64(unsafe.Offsetof(rtABIMapTypeHead{}.key)))
+	_ uint = uint(int64(unsafe.Offsetof(rtABIMapTypeHead{}.elem)) - int64(unsafe.Offsetof(abiMapType{}.Elem)))
+	_ uint = uint(int64(unsafe.Offsetof(abiMapType{}.Elem)) - int64(unsafe.Offsetof(rtABIMapTypeHead{}.elem)))
+	_ uint = uint(int64(unsafe.Offsetof(rtABIMapTypeHead{}.group)) - int64(unsafe.Offsetof(abiMapType{}.Group)))
+	_ uint = uint(int64(unsafe.Offsetof(abiMapType{}.Group)) - int64(unsafe.Offsetof(rtABIMapTypeHead{}.group)))
+	_ uint = uint(int64(unsafe.Offsetof(rtABIMapTypeHead{}.hasher)) - int64(unsafe.Offsetof(abiMapType{}.Hasher)))
+	_ uint = uint(int64(unsafe.Offsetof(abiMapType{}.Hasher)) - int64(unsafe.Offsetof(rtABIMapTypeHead{}.hasher)))
+)
 
 func (t rtype) string() string {
 	if t.Type == nil {

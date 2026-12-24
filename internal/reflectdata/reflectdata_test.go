@@ -29,29 +29,69 @@ func hasReloc(g *lir.Global, offset int64, sym string) bool {
 	return false
 }
 
+func relocTargetAt(g *lir.Global, offset int64) string {
+	for _, r := range g.Relocs {
+		if r.Offset == offset && r.Kind == lir.RelocAbsPtr {
+			return r.Sym
+		}
+	}
+	return ""
+}
+
+func readWord(data []byte, off, ws int64) uint64 {
+	if ws == 8 {
+		return binary.LittleEndian.Uint64(data[off : off+8])
+	}
+	return uint64(binary.LittleEndian.Uint32(data[off : off+4]))
+}
+
+func resolveIndirTarget(g *lir.Global, off int32) string {
+	const indirTag = int32(1 << 29)
+	if off <= 0 || (off&indirTag) == 0 {
+		return ""
+	}
+	return relocTargetAt(g, int64(off&(indirTag-1)))
+}
+
+func decodeABINameAt(data []byte, off int32) (name string, exported bool) {
+	if off <= 0 || int(off) >= len(data) {
+		return "", false
+	}
+	b := data[off:]
+	exported = (b[0] & 1) != 0
+	n, sz := binary.Uvarint(b[1:])
+	if sz <= 0 || 1+sz+int(n) > len(b) {
+		return "", exported
+	}
+	return string(b[1+sz : 1+sz+int(n)]), exported
+}
+
 // TestReflectdataMethodSetsItabABIAndPruning verifies:
 //  1. Pointer-receiver methods (*Node).String belong ONLY to *Node's method set
 //     (NOT value Node's), emitting an itab for (Stringer, *Node) and NOT for Node.
-//  2. Value-receiver methods on a struct with fields link BOTH $fields and $methods
-//     into the RTTI header without dropping either pointer.
-//  3. abi.ITab layout uses exact Fun offset alignUp(2*ws+4, ws): 24 on LP64/Wasm32,
-//     12 on ILP32 (no 4B bloat on 32-bit targets).
-//  4. PruneMethodTables=true omits concrete uncommon method tables while keeping
-//     RTTI headers, field metadata, GC pointer bitmaps, and Eq/Hash.
-//  5. Synthesized Eq/Hash for large structs (>64 B), [4096]uint64, [4]string, and
-//     SIMD vectors pass BOTH CGU.Verify() and CGU.VerifyAggregateLimit(64).
+//  2. Value-receiver methods on a struct with fields link BOTH StructType.Fields
+//     and UncommonType.Methods into the abi.StructType + UncommonType descriptor
+//     and install the synthesized *T -> T wrapper thunk in Method.Ifn and itab.Fun[0].
+//  3. abi.Type (48B on ws=8, 32B on ws=4) and abi.ITab (Fun offset alignUp(2*ws+4, ws):
+//     24 on LP64/Wasm32, 12 on ILP32) follow exact Go 1.24+ layouts.
+//  4. PruneMethodTables=true omits concrete UncommonType method tables while keeping
+//     RTTI headers, field metadata, GC pointer bitmaps, and *funcval Eq/Hash.
+//  5. Synthesized Eq/Hash and value-receiver thunks for large structs (>64 B),
+//     [4096]uint64, and [4]string pass BOTH CGU.Verify() and CGU.VerifyAggregateLimit(64).
 func TestReflectdataMethodSetsItabABIAndPruning(t *testing.T) {
+	const tflagUncommon uint8 = 1 << 0
+
 	for _, tc := range []struct {
 		name       string
 		wordSize   int64
 		addrSize   int64
-		hdrSize    int64
+		abiTypeSz  int64
 		wantFunOff int64
 		wantItabSz int64
 	}{
-		{"LP64", 8, 8, 80, 24, 32},
-		{"Wasm32", 8, 4, 80, 24, 32},
-		{"ILP32", 4, 4, 48, 12, 16},
+		{"LP64", 8, 8, 48, 24, 32},
+		{"Wasm32", 8, 4, 48, 24, 32},
+		{"ILP32", 4, 4, 32, 12, 16},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			pkg := goir.NewPackage("example.com/rtti", tc.wordSize, tc.addrSize)
@@ -75,7 +115,7 @@ func TestReflectdataMethodSetsItabABIAndPruning(t *testing.T) {
 				{Name: "F", TypeID: i64},
 			})
 
-			// 2. Named struct with fields AND a value-receiver method (links BOTH $fields and $methods).
+			// 2. Named struct with fields AND a value-receiver method.
 			valStructID := pkg.AddStructType("example.com/rtti.LabelVal", []goir.FieldDesc{
 				{Name: "Text", TypeID: strT},
 			})
@@ -107,58 +147,88 @@ func TestReflectdataMethodSetsItabABIAndPruning(t *testing.T) {
 				t.Fatalf("cguFull.VerifyAggregateLimit(64): %v", err)
 			}
 
-			ws := tc.wordSize
+			ws, cs := tc.wordSize, tc.abiTypeSz
 			nodeSym := reflectdata.TypeSymbol(pkg.PkgPath(), pkg.Type(nodeID))
 			nodePtrSym := reflectdata.TypeSymbol(pkg.PkgPath(), pkg.Type(nodePtr))
 			valSym := reflectdata.TypeSymbol(pkg.PkgPath(), pkg.Type(valStructID))
 			ifaceSym := reflectdata.TypeSymbol(pkg.PkgPath(), pkg.Type(ifaceID))
+			valThunkSym := reflectdata.ThunkSymbol("(example.com/rtti.LabelVal).String")
 
 			nodeDesc := findGlobal(cguFull, nodeSym)
-			if nodeDesc == nil || int64(len(nodeDesc.Data)) != tc.hdrSize {
-				t.Fatalf("Node descriptor = %+v, want len %d", nodeDesc, tc.hdrSize)
+			if nodeDesc == nil || int64(len(nodeDesc.Data)) < cs+4*ws {
+				t.Fatalf("Node descriptor = %+v, want len >= %d", nodeDesc, cs+4*ws)
 			}
 			// Value Node must NOT inherit (*Node).String pointer-receiver method.
-			if mc := binary.LittleEndian.Uint32(nodeDesc.Data[8*ws+8 : 8*ws+12]); mc != 0 {
-				t.Fatalf("value Node MethodCount = %d, want 0 (pointer-receiver methods belong only to *Node)", mc)
+			if nodeDesc.Data[2*ws+4]&tflagUncommon != 0 {
+				t.Fatal("value Node must NOT set TFlagUncommon for pointer-receiver method")
 			}
-			if findGlobal(cguFull, nodeSym+"$methods") != nil {
-				t.Fatal("value Node must NOT emit $methods for pointer-receiver method")
+			if fc := readWord(nodeDesc.Data, cs+2*ws, ws); fc != 9 {
+				t.Fatalf("Node Fields.Len = %d, want 9", fc)
+			}
+			if !hasReloc(nodeDesc, cs+ws, nodeSym+"$fields") {
+				t.Fatalf("Node missing StructType.Fields.Data reloc at %d: %+v", cs+ws, nodeDesc.Relocs)
 			}
 			if findGlobal(cguFull, nodeSym+"$gcdata") == nil {
 				t.Fatal("Node has pointers and must emit $gcdata bitmap")
 			}
+			if strName, exp := decodeABINameAt(nodeDesc.Data, int32(binary.LittleEndian.Uint32(nodeDesc.Data[4*ws+8:4*ws+12]))); strName != "example.com/rtti.Node" || !exp {
+				t.Fatalf("Node Str = (%q, exported=%v), want (example.com/rtti.Node, true)", strName, exp)
+			}
 
-			// *Node MUST have MethodCount == 1 and link $methods at offset 7*ws+8.
+			// *Node MUST have TFlagUncommon with UncommonType right after abi.PtrType (cs + ws).
 			nodePtrDesc := findGlobal(cguFull, nodePtrSym)
 			if nodePtrDesc == nil {
 				t.Fatalf("missing *Node RTTI descriptor %q", nodePtrSym)
 			}
-			if mc := binary.LittleEndian.Uint32(nodePtrDesc.Data[8*ws+8 : 8*ws+12]); mc != 1 {
-				t.Fatalf("*Node MethodCount = %d, want 1", mc)
+			if !hasReloc(nodePtrDesc, cs, nodeSym) {
+				t.Fatalf("*Node missing PtrType.Elem reloc to %q at %d: %+v", nodeSym, cs, nodePtrDesc.Relocs)
 			}
-			if !hasReloc(nodePtrDesc, 7*ws+8, nodePtrSym+"$methods") {
-				t.Fatalf("*Node descriptor missing Methods reloc to %q: %+v", nodePtrSym+"$methods", nodePtrDesc.Relocs)
+			if nodePtrDesc.Data[2*ws+4]&tflagUncommon == 0 {
+				t.Fatal("*Node must set TFlagUncommon")
+			}
+			ptrUncommonOff := cs + ws
+			if mc := binary.LittleEndian.Uint16(nodePtrDesc.Data[ptrUncommonOff+4 : ptrUncommonOff+6]); mc != 1 {
+				t.Fatalf("*Node UncommonType.Mcount = %d, want 1", mc)
+			}
+			if xc := binary.LittleEndian.Uint16(nodePtrDesc.Data[ptrUncommonOff+6 : ptrUncommonOff+8]); xc != 1 {
+				t.Fatalf("*Node UncommonType.Xcount = %d, want 1", xc)
+			}
+			ptrMoff := int64(binary.LittleEndian.Uint32(nodePtrDesc.Data[ptrUncommonOff+8 : ptrUncommonOff+12]))
+			ptrMethodOff := ptrUncommonOff + ptrMoff
+			if gotIfn := resolveIndirTarget(nodePtrDesc, int32(binary.LittleEndian.Uint32(nodePtrDesc.Data[ptrMethodOff+8:ptrMethodOff+12]))); gotIfn != "(*example.com/rtti.Node).String" {
+				t.Fatalf("*Node Method[0].Ifn = %q, want (*example.com/rtti.Node).String", gotIfn)
 			}
 
-			// LabelVal (struct with fields AND value-receiver method) must link BOTH $fields and $methods.
+			// LabelVal (struct with fields AND value-receiver method) must link BOTH StructType.Fields
+			// and UncommonType right after abi.StructType (cs + 4*ws), with Ifn pointing to thunk!
 			valDesc := findGlobal(cguFull, valSym)
 			if valDesc == nil {
 				t.Fatalf("missing LabelVal descriptor %q", valSym)
 			}
-			if mc := binary.LittleEndian.Uint32(valDesc.Data[8*ws+8 : 8*ws+12]); mc != 1 {
-				t.Fatalf("LabelVal MethodCount = %d, want 1", mc)
+			if valDesc.Data[2*ws+4]&tflagUncommon == 0 {
+				t.Fatal("LabelVal must set TFlagUncommon")
 			}
-			if fc := binary.LittleEndian.Uint32(valDesc.Data[8*ws+12 : 8*ws+16]); fc != 1 {
-				t.Fatalf("LabelVal FieldCount = %d, want 1", fc)
+			if fc := readWord(valDesc.Data, cs+2*ws, ws); fc != 1 {
+				t.Fatalf("LabelVal Fields.Len = %d, want 1", fc)
 			}
-			if !hasReloc(valDesc, 6*ws+8, valSym+"$fields") {
-				t.Fatalf("LabelVal descriptor missing Fields reloc to %q: %+v", valSym+"$fields", valDesc.Relocs)
+			if !hasReloc(valDesc, cs+ws, valSym+"$fields") {
+				t.Fatalf("LabelVal descriptor missing StructType.Fields.Data reloc: %+v", valDesc.Relocs)
 			}
-			if !hasReloc(valDesc, 7*ws+8, valSym+"$methods") {
-				t.Fatalf("LabelVal descriptor missing Methods reloc to %q: %+v", valSym+"$methods", valDesc.Relocs)
+			valUncommonOff := cs + 4*ws
+			if mc := binary.LittleEndian.Uint16(valDesc.Data[valUncommonOff+4 : valUncommonOff+6]); mc != 1 {
+				t.Fatalf("LabelVal UncommonType.Mcount = %d, want 1", mc)
+			}
+			valMoff := int64(binary.LittleEndian.Uint32(valDesc.Data[valUncommonOff+8 : valUncommonOff+12]))
+			valMethodOff := valUncommonOff + valMoff
+			if gotIfn := resolveIndirTarget(valDesc, int32(binary.LittleEndian.Uint32(valDesc.Data[valMethodOff+8:valMethodOff+12]))); gotIfn != valThunkSym {
+				t.Fatalf("LabelVal Method[0].Ifn = %q, want %q", gotIfn, valThunkSym)
+			}
+			if gotTfn := resolveIndirTarget(valDesc, int32(binary.LittleEndian.Uint32(valDesc.Data[valMethodOff+12:valMethodOff+16]))); gotTfn != "(example.com/rtti.LabelVal).String" {
+				t.Fatalf("LabelVal Method[0].Tfn = %q, want (example.com/rtti.LabelVal).String", gotTfn)
 			}
 
-			// Check itabs: (Stringer, *Node) and (Stringer, LabelVal) present with exact Fun offset,
+			// Check itabs: (Stringer, *Node) uses direct pointer-receiver method,
+			// (Stringer, LabelVal) uses synthesized *T -> T wrapper thunk,
 			// while (Stringer, Node) is NOT emitted.
 			var foundPtrItab, foundValItab bool
 			for i := range cguFull.Globals {
@@ -180,28 +250,46 @@ func TestReflectdataMethodSetsItabABIAndPruning(t *testing.T) {
 				}
 				if hasReloc(g, 0, ifaceSym) && hasReloc(g, ws, valSym) {
 					foundValItab = true
-					if !hasReloc(g, tc.wantFunOff, "(example.com/rtti.LabelVal).String") {
-						t.Fatalf("LabelVal itab Fun[0] reloc not at offset %d: %+v", tc.wantFunOff, g.Relocs)
+					if !hasReloc(g, tc.wantFunOff, valThunkSym) {
+						t.Fatalf("LabelVal itab Fun[0] reloc not thunk %q at offset %d: %+v", valThunkSym, tc.wantFunOff, g.Relocs)
 					}
 				}
 			}
 			if !foundPtrItab || !foundValItab {
 				t.Fatalf("expected itabs for *Node (%v) and LabelVal (%v)", foundPtrItab, foundValItab)
 			}
+			if cguFull.Func(valThunkSym) == nil {
+				t.Fatalf("missing synthesized value-receiver thunk %q", valThunkSym)
+			}
 
-			// Verify synthesized Eq/Hash functions exist for Node, [4096]uint64, and [4]string.
+			// Verify synthesized Eq/Hash functions AND *funcval globals exist for Node, [4096]uint64, [4]string.
 			for _, tid := range []goir.TypeID{nodeID, bigArrID, strArrID} {
-				eqSym := reflectdata.EqSymbol(pkg.PkgPath(), pkg.Type(tid))
-				hashSym := reflectdata.HashSymbol(pkg.PkgPath(), pkg.Type(tid))
+				typ := pkg.Type(tid)
+				eqSym := reflectdata.EqSymbol(pkg.PkgPath(), typ)
+				hashSym := reflectdata.HashSymbol(pkg.PkgPath(), typ)
+				eqValSym := reflectdata.EqValSymbol(pkg.PkgPath(), typ)
+				hashValSym := reflectdata.HashValSymbol(pkg.PkgPath(), typ)
 				if cguFull.Func(eqSym) == nil {
 					t.Fatalf("missing synthesized Eq func %q", eqSym)
 				}
 				if cguFull.Func(hashSym) == nil {
 					t.Fatalf("missing synthesized Hash func %q", hashSym)
 				}
+				eqVal := findGlobal(cguFull, eqValSym)
+				if eqVal == nil || !hasReloc(eqVal, 0, eqSym) {
+					t.Fatalf("missing or broken Eq *funcval %q -> %q: %+v", eqValSym, eqSym, eqVal)
+				}
+				hashVal := findGlobal(cguFull, hashValSym)
+				if hashVal == nil || !hasReloc(hashVal, 0, hashSym) {
+					t.Fatalf("missing or broken Hash *funcval %q -> %q: %+v", hashValSym, hashSym, hashVal)
+				}
+				descG := findGlobal(cguFull, reflectdata.TypeSymbol(pkg.PkgPath(), typ))
+				if !hasReloc(descG, 2*ws+8, eqValSym) {
+					t.Fatalf("%s Equal reloc at %d does not point to *funcval %q: %+v", descG.Sym, 2*ws+8, eqValSym, descG.Relocs)
+				}
 			}
 
-			// Run 2: PruneMethodTables = true omits concrete $methods tables.
+			// Run 2: PruneMethodTables = true omits concrete UncommonType tables.
 			cguPruned := lir.NewCGU("example.com/rtti", tc.addrSize)
 			if err := reflectdata.Lower(pkg, cguPruned, reflectdata.Options{PruneMethodTables: true}); err != nil {
 				t.Fatalf("Lower(pruned): %v", err)
@@ -216,11 +304,8 @@ func TestReflectdataMethodSetsItabABIAndPruning(t *testing.T) {
 			if prunedPtr == nil {
 				t.Fatal("pruned build missing *Node RTTI header")
 			}
-			if mc := binary.LittleEndian.Uint32(prunedPtr.Data[8*ws+8 : 8*ws+12]); mc != 0 {
-				t.Fatalf("pruned build *Node MethodCount = %d, want 0", mc)
-			}
-			if findGlobal(cguPruned, nodePtrSym+"$methods") != nil {
-				t.Fatal("pruned build must NOT emit concrete $methods table global")
+			if prunedPtr.Data[2*ws+4]&tflagUncommon != 0 {
+				t.Fatal("pruned build *Node must NOT set TFlagUncommon")
 			}
 		})
 	}
@@ -277,6 +362,10 @@ func TestReflectdataInterfaceAlgHelpersMatchGOROOT(t *testing.T) {
 		{Name: "S", TypeID: nonEmptyIface},
 		{Name: "A", TypeID: emptyIface},
 	})
+	arrID := pkg.AddArrayType(emptyIface, 3)
+	plainID := pkg.AddStructType("example.com/alg.Plain", []goir.FieldDesc{
+		{Name: "Label", TypeID: strT},
+	})
 	pkg.Freeze()
 
 	cgu := lir.NewCGU("example.com/alg", 8)
@@ -287,27 +376,66 @@ func TestReflectdataInterfaceAlgHelpersMatchGOROOT(t *testing.T) {
 		t.Fatalf("cgu.Verify failed: %v", err)
 	}
 
-	collectCalls := func(fn *lir.Func) map[string]bool {
-		out := make(map[string]bool)
+	collectCalls := func(fn *lir.Func) (map[string]bool, map[string]bool) {
+		calls := make(map[string]bool)
+		noUnwind := make(map[string]bool)
 		for bi := range fn.NumBlocks() {
 			b := fn.BlockAt(bi)
 			for vi := range b.NumValues() {
 				v := b.Value(vi)
 				if v.Op == lir.OpCall {
-					out[v.AuxSym] = true
+					calls[v.AuxSym] = true
+					if v.HasFlag(lir.FlagNoUnwind) {
+						noUnwind[v.AuxSym] = true
+					}
 				}
 			}
 		}
-		return out
+		return calls, noUnwind
 	}
 
-	eqCalls := collectCalls(cgu.Func(reflectdata.EqSymbol(pkg.PkgPath(), pkg.Type(sID))))
+	// Struct containing interface fields MUST NOT carry AttrNoUnwind or FlagNoUnwind on interface calls.
+	eqFn := cgu.Func(reflectdata.EqSymbol(pkg.PkgPath(), pkg.Type(sID)))
+	if eqFn == nil {
+		t.Fatal("missing Pair eq func")
+	}
+	if eqFn.Spec.IsNoUnwind() {
+		t.Fatal("struct containing interface fields must NOT mark rtti.eq.* AttrNoUnwind")
+	}
+	eqCalls, eqNoUnwind := collectCalls(eqFn)
 	if !eqCalls["runtime.interequal"] || !eqCalls["runtime.nilinterequal"] {
 		t.Fatalf("expected GOROOT runtime.interequal & runtime.nilinterequal calls, got %v", eqCalls)
 	}
-	hashCalls := collectCalls(cgu.Func(reflectdata.HashSymbol(pkg.PkgPath(), pkg.Type(sID))))
+	if eqNoUnwind["runtime.interequal"] || eqNoUnwind["runtime.nilinterequal"] {
+		t.Fatalf("interface equality calls must NOT carry FlagNoUnwind: %v", eqNoUnwind)
+	}
+
+	hashFn := cgu.Func(reflectdata.HashSymbol(pkg.PkgPath(), pkg.Type(sID)))
+	if hashFn == nil {
+		t.Fatal("missing Pair hash func")
+	}
+	if hashFn.Spec.IsNoUnwind() {
+		t.Fatal("struct containing interface fields must NOT mark rtti.hash.* AttrNoUnwind")
+	}
+	hashCalls, hashNoUnwind := collectCalls(hashFn)
 	if !hashCalls["runtime.interhash"] || !hashCalls["runtime.nilinterhash"] {
 		t.Fatalf("expected GOROOT runtime.interhash & runtime.nilinterhash calls, got %v", hashCalls)
+	}
+	if hashNoUnwind["runtime.interhash"] || hashNoUnwind["runtime.nilinterhash"] {
+		t.Fatalf("interface hash calls must NOT carry FlagNoUnwind: %v", hashNoUnwind)
+	}
+
+	// Array of interfaces must also omit AttrNoUnwind.
+	if arrEq := cgu.Func(reflectdata.EqSymbol(pkg.PkgPath(), pkg.Type(arrID))); arrEq == nil || arrEq.Spec.IsNoUnwind() {
+		t.Fatalf("[3]any eq func = %v (noUnwind=%v), want present without AttrNoUnwind", arrEq, arrEq != nil && arrEq.Spec.IsNoUnwind())
+	}
+	if arrHash := cgu.Func(reflectdata.HashSymbol(pkg.PkgPath(), pkg.Type(arrID))); arrHash == nil || arrHash.Spec.IsNoUnwind() {
+		t.Fatalf("[3]any hash func = %v (noUnwind=%v), want present without AttrNoUnwind", arrHash, arrHash != nil && arrHash.Spec.IsNoUnwind())
+	}
+
+	// Plain string struct without interfaces still retains AttrNoUnwind.
+	if plainEq := cgu.Func(reflectdata.EqSymbol(pkg.PkgPath(), pkg.Type(plainID))); plainEq == nil || !plainEq.Spec.IsNoUnwind() {
+		t.Fatalf("non-interface struct eq func should retain AttrNoUnwind")
 	}
 }
 
@@ -332,6 +460,9 @@ func TestReflectdataNonComparableTypesSkipEqHash(t *testing.T) {
 	}
 	if cgu.Func(reflectdata.HashSymbol(pkg.PkgPath(), pkg.Type(sID))) != nil {
 		t.Fatal("struct containing slice is non-comparable and must NOT synthesize Hash")
+	}
+	if desc := findGlobal(cgu, reflectdata.TypeSymbol(pkg.PkgPath(), pkg.Type(sID))); relocTargetAt(desc, 24) != "" {
+		t.Fatalf("non-comparable HasSlice Equal reloc must be empty, got %q", relocTargetAt(desc, 24))
 	}
 }
 
@@ -427,11 +558,11 @@ func TestReflectdataBoxedImplsResolveRealDescriptorsAndDeepTypeKeys(t *testing.T
 		t.Fatalf("expected exactly 1 resolved boxed itab (unresolved missing.Iface skipped), got %d", itabCount)
 	}
 
-	// Verify all globally-named RTTI helper constants ($name/$gcdata/$fields/$methods/$imethods)
-	// use LinkOnceODR+VisHidden (never LinkPrivate) so cross-shard/cross-package linking deduplicates cleanly.
+	// Verify all globally-named RTTI helper constants ($gcdata/$fields/$imethods/eqval/hashval)
+	// use LinkOnceODR so cross-shard/cross-package linking deduplicates cleanly.
 	for i := range cgu.Globals {
 		g := &cgu.Globals[i]
-		if strings.HasPrefix(g.Sym, "rtti.type.") && g.Linkage != lir.LinkOnceODR {
+		if strings.HasPrefix(g.Sym, "rtti.") && g.Linkage != lir.LinkOnceODR {
 			t.Fatalf("global %q has linkage %d, want LinkOnceODR (%d)", g.Sym, g.Linkage, lir.LinkOnceODR)
 		}
 	}
@@ -447,17 +578,18 @@ func TestReflectdataBoxedImplsResolveRealDescriptorsAndDeepTypeKeys(t *testing.T
 
 func TestReflectdataMapDescriptorsAndFuncVals(t *testing.T) {
 	for _, tc := range []struct {
-		name       string
-		wordSize   int64
-		addrSize   int64
-		hdrSize    int64
-		mapDescSz  int64
-		wantKeyOff int64
-		wantElmOff int64
+		name        string
+		wordSize    int64
+		addrSize    int64
+		abiTypeSz   int64
+		wantKeyOff  int64
+		wantElmOff  int64
+		wantGrpOff  int64
+		wantHashOff int64
 	}{
-		{"LP64", 8, 8, 80, 96, 80, 88},
-		{"Wasm32", 8, 4, 80, 96, 80, 88},
-		{"ILP32", 4, 4, 48, 56, 48, 52},
+		{"LP64", 8, 8, 48, 48, 56, 64, 72},
+		{"Wasm32", 8, 4, 48, 48, 56, 64, 72},
+		{"ILP32", 4, 4, 32, 32, 36, 40, 44},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			pkg := goir.NewPackage("example.com/maprtti", tc.wordSize, tc.addrSize)
@@ -491,13 +623,14 @@ func TestReflectdataMapDescriptorsAndFuncVals(t *testing.T) {
 				mSym := reflectdata.TypeSymbol(pkg.PkgPath(), pkg.Type(mID))
 				kSym := reflectdata.TypeSymbol(pkg.PkgPath(), pkg.Type(kID))
 				eSym := reflectdata.TypeSymbol(pkg.PkgPath(), pkg.Type(eID))
+				hValSym := reflectdata.HashValSymbol(pkg.PkgPath(), pkg.Type(kID))
 
 				mg := findGlobal(cgu, mSym)
 				if mg == nil {
 					t.Fatalf("missing map descriptor %q", mSym)
 				}
-				if int64(len(mg.Data)) != tc.mapDescSz || cgu.Type(mg.TypeID).Size() != tc.mapDescSz {
-					t.Fatalf("%s descriptor size = %d (type %d), want %d", mSym, len(mg.Data), cgu.Type(mg.TypeID).Size(), tc.mapDescSz)
+				if int64(len(mg.Data)) < tc.abiTypeSz+7*ws+4 {
+					t.Fatalf("%s descriptor size = %d, want >= %d", mSym, len(mg.Data), tc.abiTypeSz+7*ws+4)
 				}
 				if kind := mg.Data[2*ws+7] & 0x1f; kind != 21 {
 					t.Fatalf("%s abi kind = %d, want 21 (Map)", mSym, kind)
@@ -508,8 +641,14 @@ func TestReflectdataMapDescriptorsAndFuncVals(t *testing.T) {
 				if !hasReloc(mg, tc.wantElmOff, eSym) {
 					t.Fatalf("%s missing Elem reloc at offset %d to %q: %+v", mSym, tc.wantElmOff, eSym, mg.Relocs)
 				}
-				if findGlobal(cgu, kSym) == nil || findGlobal(cgu, eSym) == nil {
-					t.Fatalf("%s references missing key (%q) or elem (%q) descriptor", mSym, kSym, eSym)
+				if !hasReloc(mg, tc.wantGrpOff, mSym+"$group") {
+					t.Fatalf("%s missing Group reloc at offset %d to %q: %+v", mSym, tc.wantGrpOff, mSym+"$group", mg.Relocs)
+				}
+				if !hasReloc(mg, tc.wantHashOff, hValSym) {
+					t.Fatalf("%s missing Hasher reloc at offset %d to %q: %+v", mSym, tc.wantHashOff, hValSym, mg.Relocs)
+				}
+				if findGlobal(cgu, kSym) == nil || findGlobal(cgu, eSym) == nil || findGlobal(cgu, mSym+"$group") == nil {
+					t.Fatalf("%s references missing key (%q), elem (%q), or group descriptor", mSym, kSym, eSym)
 				}
 			}
 
@@ -517,30 +656,29 @@ func TestReflectdataMapDescriptorsAndFuncVals(t *testing.T) {
 			checkMap(mapArrArr, arrKey, arrElem)
 			checkMap(mapStructInt, structKey, i64)
 
-			// Verify synthesized Equal/HashFn slots link Go *funcval globals wrapping rtti.eq.* / rtti.hash.*.
-			for _, tid := range []goir.TypeID{arrKey, structKey} {
+			// Verify synthesized Equal/Hasher slots link Go *funcval globals wrapping rtti.eq.* / rtti.hash.*.
+			for _, tid := range []goir.TypeID{strT, arrKey, structKey} {
 				ty := pkg.Type(tid)
 				tSym := reflectdata.TypeSymbol(pkg.PkgPath(), ty)
 				eqSym := reflectdata.EqSymbol(pkg.PkgPath(), ty)
 				hashSym := reflectdata.HashSymbol(pkg.PkgPath(), ty)
+				eqValSym := reflectdata.EqValSymbol(pkg.PkgPath(), ty)
+				hashValSym := reflectdata.HashValSymbol(pkg.PkgPath(), ty)
 
 				tg := findGlobal(cgu, tSym)
 				if tg == nil {
 					t.Fatalf("missing descriptor %q", tSym)
 				}
-				if !hasReloc(tg, 2*ws+8, eqSym+"$fval") {
-					t.Fatalf("%s Equal reloc does not target %q: %+v", tSym, eqSym+"$fval", tg.Relocs)
+				if !hasReloc(tg, 2*ws+8, eqValSym) {
+					t.Fatalf("%s Equal reloc does not target %q: %+v", tSym, eqValSym, tg.Relocs)
 				}
-				if !hasReloc(tg, 3*ws+8, hashSym+"$fval") {
-					t.Fatalf("%s HashFn reloc does not target %q: %+v", tSym, hashSym+"$fval", tg.Relocs)
-				}
-				eqFval := findGlobal(cgu, eqSym+"$fval")
+				eqFval := findGlobal(cgu, eqValSym)
 				if eqFval == nil || !hasReloc(eqFval, 0, eqSym) {
-					t.Fatalf("missing or invalid eq funcval %q: %+v", eqSym+"$fval", eqFval)
+					t.Fatalf("missing or invalid eq funcval %q: %+v", eqValSym, eqFval)
 				}
-				hashFval := findGlobal(cgu, hashSym+"$fval")
+				hashFval := findGlobal(cgu, hashValSym)
 				if hashFval == nil || !hasReloc(hashFval, 0, hashSym) {
-					t.Fatalf("missing or invalid hash funcval %q: %+v", hashSym+"$fval", hashFval)
+					t.Fatalf("missing or invalid hash funcval %q: %+v", hashValSym, hashFval)
 				}
 			}
 		})

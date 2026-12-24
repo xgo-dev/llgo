@@ -46,6 +46,7 @@ func CompilerABISymbols() []ABISymbol {
 		{Name: "checkNil", Category: "eh_checks"},
 		{Name: "checkSliceBounds", Category: "eh_checks"},
 		{Name: "panicdivide", Category: "eh_checks"},
+		{Name: "panicshift", Category: "eh_checks"},
 
 		// Interfaces, Equality, Hashing & Closures
 		{Name: "convT", Category: "iface_closure"},
