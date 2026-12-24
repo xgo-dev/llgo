@@ -7,6 +7,7 @@ import (
 	"go/token"
 	gotypes "go/types"
 	"slices"
+	"strings"
 
 	"github.com/xgo-dev/llgo/directive"
 	"github.com/xgo-dev/llgo/internal/ssa"
@@ -131,7 +132,7 @@ func (b *pkgBuilder) buildFuncBody(
 	var wasmExportName string
 	if decl != nil && decl.Name != nil {
 		if fn, ok := b.info.Defs[decl.Name].(*gotypes.Func); ok && fn != nil {
-			if obj := b.tpkg.Object(fn); obj != nil {
+			if obj := b.lookupObject(fn); obj != nil {
 				if ls, ok := obj.LinkSpec(); ok && ls.IsExport {
 					switch ls.Origin {
 					case directive.LinkOriginC:
@@ -149,6 +150,20 @@ func (b *pkgBuilder) buildFuncBody(
 	sigID := b.types.lowerFuncSig(sig, cc, decl != nil && decl.Recv != nil, false)
 	fl := newFuncLowerer(b, sym, sig, sigID, policy, subst, captures)
 	fl.wasmExportName = wasmExportName
+
+	// Go 1.27 compiler intrinsics:
+	// - crypto/internal/constanttime.boolToUint8(b bool) uint8
+	// - internal/abi.EscapeNonString[T any](v T)
+	if sym == "crypto/internal/constanttime.boolToUint8" && len(fl.resTIDs) == 1 {
+		p0 := fl.emitInBlock(0, irVal{op: OpParam, typeID: b.types.basic(TypeBool), auxInt: 0, slotID: -1})
+		u8 := fl.emit(irVal{op: OpConvert, typeID: fl.resTIDs[0], auxType: fl.resTIDs[0], args: []int{p0}, slotID: -1})
+		fl.termRet(u8)
+		return fl.finish()
+	}
+	if sym == "internal/abi.EscapeNonString" || strings.HasPrefix(sym, "internal/abi.EscapeNonString[") {
+		fl.termRet()
+		return fl.finish()
+	}
 
 	var body *ast.BlockStmt
 	if decl != nil {
@@ -244,6 +259,36 @@ func blockContainsDefer(body *ast.BlockStmt) bool {
 }
 
 func (fl *funcLowerer) initParamsAndCaptures(decl *ast.FuncDecl, lit *ast.FuncLit) {
+	// Capture closure environment FIRST at function entry (before any parameter
+	// alloc/heap-alloc or call) so runtime.getClosureCtx reads gTLS.closureCtx
+	// immediately on entry and roots the closure env across all entry safepoints.
+	if len(fl.captures) > 0 {
+		fields := make([]FieldDesc, len(fl.captures))
+		for i, cap := range fl.captures {
+			fields[i] = FieldDesc{
+				Name:   fmt.Sprintf("cap%d", i),
+				TypeID: cap.ptrTID,
+			}
+		}
+		envStructTID := fl.b.pkg.AddStructType("", fields)
+		envPtrTID := fl.b.types.ptrTo(envStructTID)
+		envVal := fl.emit(irVal{
+			op:     OpClosureEnv,
+			typeID: envPtrTID,
+		})
+		for i, cap := range fl.captures {
+			fieldPtr := fl.emit(irVal{
+				op:     OpFieldAddr,
+				typeID: fl.b.types.ptrTo(cap.ptrTID),
+				args:   []int{envVal},
+				auxInt: int64(i),
+			})
+			cellPtr := fl.emitLoad(cap.ptrTID, fieldPtr, token.NoPos)
+			fl.capturePtrs[cap.v] = cellPtr
+			fl.varPtr[cap.v] = cellPtr
+		}
+	}
+
 	sigT := fl.b.pkg.Type(fl.sigID)
 	paramIdx := 0
 
@@ -310,34 +355,6 @@ func (fl *funcLowerer) initParamsAndCaptures(decl *ast.FuncDecl, lit *ast.FuncLi
 			}
 			bindParam(pv, sigT.ParamID(paramIdx), pt)
 			sigPIdx++
-		}
-	}
-
-	// Closure captured variables: load cell pointers from OpClosureEnv.
-	if len(fl.captures) > 0 {
-		fields := make([]FieldDesc, len(fl.captures))
-		for i, cap := range fl.captures {
-			fields[i] = FieldDesc{
-				Name:   fmt.Sprintf("cap%d", i),
-				TypeID: cap.ptrTID,
-			}
-		}
-		envStructTID := fl.b.pkg.AddStructType("", fields)
-		envPtrTID := fl.b.types.ptrTo(envStructTID)
-		envVal := fl.emit(irVal{
-			op:     OpClosureEnv,
-			typeID: envPtrTID,
-		})
-		for i, cap := range fl.captures {
-			fieldPtr := fl.emit(irVal{
-				op:     OpFieldAddr,
-				typeID: fl.b.types.ptrTo(cap.ptrTID),
-				args:   []int{envVal},
-				auxInt: int64(i),
-			})
-			cellPtr := fl.emitLoad(cap.ptrTID, fieldPtr, token.NoPos)
-			fl.capturePtrs[cap.v] = cellPtr
-			fl.varPtr[cap.v] = cellPtr
 		}
 	}
 

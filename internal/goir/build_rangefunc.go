@@ -188,7 +188,7 @@ func (fl *funcLowerer) lowerRangeFuncStmt(s *ast.RangeStmt, iterSig *gotypes.Sig
 	fl.nextLitIdx++
 	yieldSym := fmt.Sprintf("%s$rangefunc%d", fl.sym, fl.nextLitIdx)
 	yieldSigID := fl.b.types.lowerFuncSig(yieldSig, directive.CallConvGo, false, false)
-	sub := newFuncLowerer(fl.b, yieldSym, yieldSig, yieldSigID, fl.b.basePkgPolicy(), fl.subst, nil)
+	sub := newFuncLowerer(fl.b, yieldSym, yieldSig, yieldSigID, fl.b.basePkgPolicy()|(fl.policy&PolicyLinkOnce), fl.subst, nil)
 	ySigT := fl.b.pkg.Type(yieldSigID)
 
 	yParams := make([]int, ySigT.NumParams())

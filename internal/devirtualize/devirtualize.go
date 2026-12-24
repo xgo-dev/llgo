@@ -368,7 +368,7 @@ func analyzeFunc(pkg *goir.Package, fn goir.Func, facts *ipa.ProgramFacts, opts 
 				if biSyms, ok := sf.BimorphicTargets(); ok {
 					recv0, cp0, ok0 := resolveMethodTarget(pkg, v, biSyms[0], opts.ReadBody, tIdx)
 					recv1, cp1, ok1 := resolveMethodTarget(pkg, v, biSyms[1], opts.ReadBody, tIdx)
-					if ok0 && ok1 {
+					if ok0 && ok1 && hasNamedTypeDesc(recv0, biSyms[0]) && hasNamedTypeDesc(recv1, biSyms[1]) {
 						if plan.biSites == nil {
 							plan.biSites = make(map[uint32]biRewrite)
 						}

@@ -360,6 +360,39 @@ func typeDescSym(methodSym string) string {
 	return "$type." + methodSym
 }
 
+// hasNamedTypeDesc reports whether guarded `$type.<recv>` RTTI lookup matches
+// reflectdata.TypeSymbolForReceiver (which only covers named types and pointers
+// to named types, not anonymous composite types like `struct{...}`).
+func hasNamedTypeDesc(recvType goir.Type, methodSym string) bool {
+	if !recvType.Valid() {
+		return false
+	}
+	base := recvType
+	if base.Kind() == goir.TypePointer {
+		base = base.Elem()
+		if !base.Valid() {
+			return false
+		}
+	}
+	if base.Name() == "" {
+		switch base.Kind() {
+		case goir.TypeStruct, goir.TypeArray, goir.TypeSlice,
+			goir.TypeMap, goir.TypeChan, goir.TypeFunc, goir.TypeInterface:
+			return false
+		}
+	}
+	if strings.HasPrefix(methodSym, "(") {
+		if idx := strings.LastIndex(methodSym, ")."); idx > 1 {
+			recv := strings.TrimPrefix(methodSym[1:idx], "*")
+			if recv == "" || strings.ContainsAny(recv, "{} \t") {
+				return false
+			}
+			return true
+		}
+	}
+	return false
+}
+
 func (idx *pkgTypeIndex) canMapFuncTypesIntoPkg(fn goir.Func) bool {
 	memo := make(map[goir.TypeID]bool, 16)
 	check := func(want goir.Type) bool {

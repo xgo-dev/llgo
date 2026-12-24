@@ -10,6 +10,12 @@ import (
 	"github.com/xgo-dev/llgo/types"
 )
 
+// GenericSourceProvider optionally supplies canonical generic source files
+// for an imported package path when instantiating cross-package generic
+// functions or methods. When nil (or when it returns (_, false)), BuildPackage
+// falls back to L1 ExportData generic bodies recorded on tpkg.
+type GenericSourceProvider func(pkgPath string) (*types.GenericPackage, bool)
+
 // BuildConfig configures Stage 2 canonical GoIR construction from a checked
 // *types.Package, parsed *ast.File set, and *gotypes.Info.
 //
@@ -34,6 +40,10 @@ type BuildConfig struct {
 
 	// Optional inline cost ceiling for RawSummary.InlineCandidate (0 uses default 80).
 	MaxInlineCost int32
+
+	// Optional provider for cross-package generic package sources (falling back
+	// to L1 ExportData generic bodies carried on tpkg).
+	GenericSourceProvider GenericSourceProvider
 }
 
 const defaultInlineCostLimit int32 = 80
@@ -72,29 +82,32 @@ func BuildPackage(
 	}
 
 	b := &pkgBuilder{
-		cfg:             cfg,
-		tpkg:            tpkg,
-		rawPkg:          tpkg.GoPackage(),
-		fset:            fset,
-		files:           files,
-		dirs:            dirs,
-		info:            info,
-		pkg:             pkg,
-		symCache:        make(map[string]SymID),
-		funcDecls:       make(map[*gotypes.Func]*ast.FuncDecl),
-		funcPolicy:      make(map[*gotypes.Func]FuncPolicy),
-		varExprs:        make(map[*gotypes.Var]ast.Expr),
-		funcSyms:        make(map[*gotypes.Func]string),
-		globalSyms:      make(map[*gotypes.Var]string),
-		instQueued:      make(map[string]bool),
-		thunkEmitted:    make(map[string]bool),
-		boxedConcrete:   make(map[TypeID]gotypes.Type),
-		boxedTargets:    make(map[boxedPair]struct{}),
-		globalInitRefs:  make(map[string][]string),
-		maxInlineCost:   cfg.MaxInlineCost,
-		genericDecls:    make(map[*gotypes.Func]*ast.FuncDecl),
-		localNamedScope: make(map[*gotypes.TypeName]string),
-		fileByTokFile:   make(map[*token.File]*ast.File, len(files)),
+		cfg:              cfg,
+		tpkg:             tpkg,
+		rawPkg:           tpkg.GoPackage(),
+		fset:             fset,
+		files:            files,
+		dirs:             dirs,
+		info:             info,
+		pkg:              pkg,
+		symCache:         make(map[string]SymID),
+		funcDecls:        make(map[*gotypes.Func]*ast.FuncDecl),
+		funcPolicy:       make(map[*gotypes.Func]FuncPolicy),
+		varExprs:         make(map[*gotypes.Var]ast.Expr),
+		staticInitVars:   make(map[*gotypes.Var]bool),
+		funcSyms:         make(map[*gotypes.Func]string),
+		globalSyms:       make(map[*gotypes.Var]string),
+		instQueued:       make(map[string]bool),
+		thunkEmitted:     make(map[string]bool),
+		boxedConcrete:    make(map[TypeID]gotypes.Type),
+		boxedTargets:     make(map[boxedPair]struct{}),
+		globalInitRefs:   make(map[string][]string),
+		maxInlineCost:    cfg.MaxInlineCost,
+		genericDecls:     make(map[*gotypes.Func]*ast.FuncDecl),
+		extGenericUnits:  make(map[string]*extGenericUnit),
+		extGenericFailed: make(map[string]bool),
+		localNamedScope:  make(map[*gotypes.TypeName]string),
+		fileByTokFile:    make(map[*token.File]*ast.File, len(files)),
 	}
 	for _, f := range files {
 		if f != nil && f.Pos().IsValid() {
@@ -103,6 +116,7 @@ func BuildPackage(
 			}
 		}
 	}
+	b.importedPkgs = collectImportedPackages(b.rawPkg)
 	if b.maxInlineCost <= 0 {
 		b.maxInlineCost = defaultInlineCostLimit
 	}
@@ -146,8 +160,10 @@ type pendingInst struct {
 	sym      string
 	origFunc *gotypes.Func
 	decl     *ast.FuncDecl
+	info     *gotypes.Info // nil => b.info (same-package generic)
 	typeArgs []gotypes.Type
 	sig      *gotypes.Signature
+	linkOnce bool
 }
 
 type pkgBuilder struct {
@@ -171,14 +187,19 @@ type pkgBuilder struct {
 	funcPolicy   map[*gotypes.Func]FuncPolicy
 	genericDecls map[*gotypes.Func]*ast.FuncDecl
 
-	varExprs   map[*gotypes.Var]ast.Expr
-	varOrder   []*gotypes.Var
-	funcSyms   map[*gotypes.Func]string
-	globalSyms map[*gotypes.Var]string
+	varExprs       map[*gotypes.Var]ast.Expr
+	staticInitVars map[*gotypes.Var]bool
+	varOrder       []*gotypes.Var
+	funcSyms       map[*gotypes.Func]string
+	globalSyms     map[*gotypes.Var]string
 
-	// Generic instantiations discovered while lowering.
-	instQueue  []pendingInst
-	instQueued map[string]bool
+	// Generic instantiations discovered while lowering (local and cross-package).
+	instQueue        []pendingInst
+	instQueued       map[string]bool
+	importedPkgs     map[string]*gotypes.Package
+	extGenericUnits  map[string]*extGenericUnit
+	extGenericFailed map[string]bool
+	extGenericErr    error
 
 	// Synthesized method-expression / method-value / defer helper thunks.
 	thunkEmitted map[string]bool
@@ -262,6 +283,14 @@ func (b *pkgBuilder) build() error {
 			return err
 		}
 	}
+	if b.extGenericErr != nil {
+		return b.extGenericErr
+	}
+
+	// 6.5. Synthesize promoted method wrappers for boxed structs with embedded
+	// fields, then drain any remaining forward-declared types queued by lowerFuncSig.
+	b.synthesizeBoxedPromotedMethods()
+	b.types.drainPending()
 
 	// 7. Compute real canonical RawSummary and attach it to Package.
 	summary := b.buildRawSummary()
@@ -442,7 +471,7 @@ func (b *pkgBuilder) globalSym(v *gotypes.Var) string {
 	if s, ok := b.globalSyms[v]; ok {
 		return s
 	}
-	if obj := b.tpkg.Object(v); obj != nil {
+	if obj := b.lookupObject(v); obj != nil {
 		if ls, ok := obj.LinkSpec(); ok && ls.TargetSym != "" {
 			b.globalSyms[v] = ls.TargetSym
 			return ls.TargetSym
@@ -467,7 +496,7 @@ func (b *pkgBuilder) funcSym(fn *gotypes.Func) string {
 	if s, ok := b.funcSyms[fn]; ok {
 		return s
 	}
-	if obj := b.tpkg.Object(fn); obj != nil {
+	if obj := b.lookupObject(fn); obj != nil {
 		if ls, ok := obj.LinkSpec(); ok {
 			switch {
 			case ls.WasmModule != "" && ls.WasmName != "":

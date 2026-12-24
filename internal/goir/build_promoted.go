@@ -1,0 +1,181 @@
+package goir
+
+import (
+	"cmp"
+	"fmt"
+	"go/token"
+	gotypes "go/types"
+	"slices"
+
+	"github.com/xgo-dev/llgo/directive"
+)
+
+// synthesizeBoxedPromotedMethods materializes Go wrapper methods
+// `(<concreteRecv>).<Method>` for any promoted embedded struct/interface
+// methods (len(sel.Index()) > 1) on concrete types boxed into interfaces in
+// this package (e.g. `(internal/reflectlite.rtype).Kind` promoted from
+// embedded `*internal/abi.Type`).
+func (b *pkgBuilder) synthesizeBoxedPromotedMethods() {
+	if len(b.boxedTargets) == 0 {
+		return
+	}
+	// Sort (concrete, iface) pairs deterministically by TypeID.
+	pairs := make([]boxedPair, 0, len(b.boxedTargets))
+	for pair := range b.boxedTargets {
+		pairs = append(pairs, pair)
+	}
+	slices.SortFunc(pairs, func(a, c boxedPair) int {
+		return cmp.Or(cmp.Compare(a.concrete, c.concrete), cmp.Compare(a.iface, c.iface))
+	})
+
+	for _, pair := range pairs {
+		concreteGoT := b.boxedConcrete[pair.concrete]
+		if concreteGoT == nil || containsUninstantiatedTypeParam(concreteGoT, nil) {
+			continue
+		}
+		mset := gotypes.NewMethodSet(concreteGoT)
+		if mset == nil || mset.Len() == 0 {
+			continue
+		}
+		ifaceT := b.pkg.Type(pair.iface)
+		wantAll := ifaceT.IsEmptyInterface()
+		var wantMethods map[string]bool
+		if !wantAll {
+			wantMethods = make(map[string]bool, ifaceT.NumMethods())
+			for i := range ifaceT.NumMethods() {
+				m := ifaceT.Method(i)
+				wantMethods[m.Name+"|"+m.PkgPath] = true
+			}
+		}
+
+		recvName := canonicalTypeName(concreteGoT, b.localNamedScope)
+		for i := range mset.Len() {
+			sel := mset.At(i)
+			if len(sel.Index()) <= 1 {
+				continue
+			}
+			fn, ok := sel.Obj().(*gotypes.Func)
+			if !ok || fn == nil {
+				continue
+			}
+			// Never synthesize an unexported promoted method owned by a foreign package.
+			if !fn.Exported() && fn.Pkg() != nil && fn.Pkg() != b.rawPkg {
+				continue
+			}
+			if !wantAll {
+				pkgPath := ""
+				if fn.Pkg() != nil {
+					pkgPath = fn.Pkg().Path()
+				}
+				key := fn.Name() + "|" + normalizeIdentPkg(fn.Name(), pkgPath, b.pkg.PkgPath())
+				if !wantMethods[key] {
+					continue
+				}
+			}
+			wrapSym := "(" + recvName + ")." + fn.Name()
+			if b.pkg.Func(wrapSym).IsDefined() || b.thunkEmitted[wrapSym] {
+				continue
+			}
+			b.thunkEmitted[wrapSym] = true
+			b.emitPromotedMethodWrapper(wrapSym, concreteGoT, sel)
+		}
+	}
+}
+
+func (b *pkgBuilder) emitPromotedMethodWrapper(wrapSym string, recvGoT gotypes.Type, sel *gotypes.Selection) {
+	fn := sel.Obj().(*gotypes.Func)
+	fnSig, ok := fn.Type().(*gotypes.Signature)
+	if !ok || fnSig == nil {
+		return
+	}
+
+	// Build wrapper signature with recvGoT as parameter 0 followed by fnSig's explicit params.
+	paramVars := make([]*gotypes.Var, 0, 1+fnSig.Params().Len())
+	paramVars = append(paramVars, gotypes.NewParam(token.NoPos, b.rawPkg, "recv", recvGoT))
+	for i := range fnSig.Params().Len() {
+		paramVars = append(paramVars, fnSig.Params().At(i))
+	}
+	wrapSig := gotypes.NewSignatureType(
+		nil, nil, nil,
+		gotypes.NewTuple(paramVars...),
+		fnSig.Results(),
+		fnSig.Variadic(),
+	)
+	sigID := b.types.lowerFuncSig(wrapSig, directive.CallConvGo, false, false)
+	sub := newFuncLowerer(b, wrapSym, wrapSig, sigID, b.basePkgPolicy()|PolicyLinkOnce, nil, nil)
+	sigT := b.pkg.Type(sigID)
+
+	params := make([]int, sigT.NumParams())
+	for i := range sigT.NumParams() {
+		params[i] = sub.emitInBlock(0, irVal{op: OpParam, typeID: sigT.ParamID(i), auxInt: int64(i), slotID: -1})
+	}
+
+	wantRecvT := fnSig.Recv().Type()
+	var recvVal int
+	curGoT := recvGoT
+	var curPtr int
+	if pt, ok := gotypes.Unalias(curGoT).Underlying().(*gotypes.Pointer); ok {
+		curPtr = params[0]
+		sub.emitMemTuple(OpNilCheck, 0, 0, 0, 0, nil, token.NoPos, curPtr)
+		curGoT = pt.Elem()
+	} else {
+		slot := sub.emitAllocInEntry(sigT.ParamID(0), curGoT)
+		sub.emitStore(slot.ptrVal, params[0], token.NoPos)
+		curPtr = slot.ptrVal
+	}
+
+	for _, fieldIdx := range sel.Index()[:len(sel.Index())-1] {
+		st, ok := gotypes.Unalias(curGoT).Underlying().(*gotypes.Struct)
+		if !ok || fieldIdx < 0 || fieldIdx >= st.NumFields() {
+			sub.termRet()
+			_ = sub.finish()
+			return
+		}
+		fGoT := st.Field(fieldIdx).Type()
+		fTID := b.types.lower(fGoT)
+		curPtr = sub.emit(irVal{
+			op:     OpFieldAddr,
+			typeID: b.types.ptrTo(fTID),
+			args:   []int{curPtr},
+			auxInt: int64(fieldIdx),
+			slotID: -1,
+		})
+		if fpt, ok := gotypes.Unalias(fGoT).Underlying().(*gotypes.Pointer); ok {
+			curPtr = sub.emitLoad(fTID, curPtr, token.NoPos)
+			sub.emitMemTuple(OpNilCheck, 0, 0, 0, 0, nil, token.NoPos, curPtr)
+			curGoT = fpt.Elem()
+		} else {
+			curGoT = fGoT
+		}
+	}
+
+	if _, isIface := gotypes.Unalias(curGoT).Underlying().(*gotypes.Interface); isIface {
+		recvVal = sub.emitLoad(b.types.lower(curGoT), curPtr, token.NoPos)
+		slotKey := canonicalIfaceSlotKey(fn, b.localNamedScope)
+		callArgs := append([]int{recvVal}, params[1:]...)
+		res, _ := sub.emitMemTuple(OpIfaceCall, 0, b.internSym(slotKey), 0, 0, sub.resTIDs, token.NoPos, callArgs...)
+		sub.termRet(res...)
+		_ = sub.finish()
+		return
+	}
+
+	if _, wantPtr := gotypes.Unalias(wantRecvT).(*gotypes.Pointer); wantPtr {
+		recvVal = curPtr
+	} else {
+		recvVal = sub.emitLoad(b.types.lower(curGoT), curPtr, token.NoPos)
+	}
+	targetSym := sub.resolveMethodCallSym(fn, wantRecvT)
+	callArgs := append([]int{recvVal}, params[1:]...)
+	res := sub.emitDirectCall(targetSym, sub.resTIDs, callArgs, token.NoPos)
+	sub.termRet(res...)
+	_ = sub.finish()
+}
+
+// promotedMethodWrapperSym returns `(<concreteRecv>).<Method>` when sel is a
+// promoted method on concreteGoT, or b.funcSym(fn) otherwise.
+func (b *pkgBuilder) boxedMethodSym(concreteGoT gotypes.Type, sel *gotypes.Selection, fn *gotypes.Func) string {
+	if len(sel.Index()) > 1 && concreteGoT != nil {
+		return fmt.Sprintf("(%s).%s", canonicalTypeName(concreteGoT, b.localNamedScope), fn.Name())
+	}
+	return b.funcSym(fn)
+}

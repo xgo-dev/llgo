@@ -91,6 +91,7 @@ type FuncSummary struct {
 	LocalSafepoint    bool        // Contains direct GC safepoint (heap alloc, blocking C call, safepoint poll)
 	HasLoop           bool        // Contains a CFG cycle
 	IsRoot            bool        // Entrypoint / init / exported symbol / runtime bridge
+	IsDecl            bool        // Bodyless external/linkname declaration (overridden by cross-package def in IPA)
 	Escape            LocalEscape // Local parameter & closure-env escape masks
 	FactoryReturnType string      // Concrete type returned via interface (e.g. "*sha256.digest")
 	InlineCost        int32       // Estimated instruction cost for Stage 4 inlining

@@ -142,7 +142,7 @@ func (fl *funcLowerer) emitAllocInEntry(elemTID TypeID, goType gotypes.Type) *lo
 		allocMem:   allocMem,
 		elemType:   elemTID,
 		goType:     goType,
-		promotable: isPromotableKind(fl.b.pkg.Type(elemTID).Kind()),
+		promotable: true,
 	}
 	fl.slots = append(fl.slots, s)
 	return s
@@ -156,10 +156,16 @@ func (fl *funcLowerer) allocIRVal(blk int, v irVal) int {
 	return id
 }
 
-func isPromotableKind(k TypeKind) bool {
-	switch k {
-	case TypeStruct, TypeArray, TypeVoid, TypeMem, TypeTuple:
+func isPromotableType(t Type) bool {
+	switch t.Kind() {
+	case TypeVoid, TypeMem, TypeTuple:
 		return false
+	case TypeStruct, TypeArray:
+		// Small aggregates (<= 64B, matching Stage 6 MaxScalarAggregateBytes)
+		// that are never address-taken or field/index-addressed (checked by
+		// runMem2Reg) can safely promote to SSA values instead of leaving
+		// redundant OpAlloc + ShadowFrame.NRanges slots.
+		return t.Size() >= 0 && t.Size() <= 64
 	default:
 		return true
 	}
@@ -203,7 +209,7 @@ func (fl *funcLowerer) emitAllocInCurBlock(elemTID TypeID, goType gotypes.Type) 
 		allocMem:   allocMem,
 		elemType:   elemTID,
 		goType:     goType,
-		promotable: isPromotableKind(fl.b.pkg.Type(elemTID).Kind()),
+		promotable: true,
 	}
 	fl.slots = append(fl.slots, s)
 	return s

@@ -627,15 +627,16 @@ func RunCheck() int {
 		t.Fatalf("serviceName static bytes = %q, want %q", string(pkgRev1.Global(1).DataCopy()), "http-json-check")
 	}
 
-	// Verify editing buildRev = 1 -> 2 CHANGES init's FuncBodyHash while leaving
-	// ALL unrelated private functions' FuncBodyHash 100% IDENTICAL!
+	// Verify buildRev is folded directly into Global.Data (zero runtime init
+	// store in pkg.init), keeping pkg.init and all unrelated private functions'
+	// FuncBodyHash 100% IDENTICAL across static constant edits!
 	init1 := pkgRev1.Func("example.com/httpcheck.init")
 	init2 := pkgRev2.Func("example.com/httpcheck.init")
 	if !init1.IsDefined() || !init2.IsDefined() {
 		t.Fatal("missing synthesized pkg.init")
 	}
-	if goir.FuncBodyHash(init1) == goir.FuncBodyHash(init2) {
-		t.Fatal("editing buildRev = 1 -> 2 MUST change pkg.init FuncBodyHash")
+	if goir.FuncBodyHash(init1) != goir.FuncBodyHash(init2) {
+		t.Fatal("pure-constant buildRev = 1 -> 2 is statically folded into Global.Data and should keep pkg.init FuncBodyHash stable")
 	}
 
 	for _, stableSym := range []string{

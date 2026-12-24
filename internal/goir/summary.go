@@ -175,6 +175,7 @@ func (s *RawSummary) Digest() [32]byte {
 		writeBool(f.LocalSafepoint)
 		writeBool(f.HasLoop)
 		writeBool(f.IsRoot)
+		writeBool(f.IsDecl)
 		writeU64(f.Escape.NoEscapeParamMask)
 		writeU64(f.Escape.ReadOnlyParamMask)
 		writeU64(f.Escape.RetAliasParamMask)

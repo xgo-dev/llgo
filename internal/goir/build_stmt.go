@@ -244,8 +244,7 @@ func (fl *funcLowerer) lowerCompoundAssign(s *ast.AssignStmt) {
 
 	var oldVal int
 	if tgt.isMap {
-		boolTID := fl.b.types.basic(TypeBool)
-		res, _ := fl.emitMemTuple(OpMapLookup, 0, 0, 0, 0, []TypeID{dstTID, boolTID}, s.Pos(), tgt.mapVal, tgt.keyVal)
+		res, _ := fl.emitMemTuple(OpMapLookup, 0, 0, 0, 0, []TypeID{dstTID}, s.Pos(), tgt.mapVal, tgt.keyVal)
 		oldVal = res[0]
 	} else {
 		oldVal = fl.emitLoad(dstTID, tgt.addrVal, s.Pos())
@@ -310,8 +309,7 @@ func (fl *funcLowerer) lowerIncDecStmt(s *ast.IncDecStmt) {
 
 	var oldVal int
 	if tgt.isMap {
-		boolTID := fl.b.types.basic(TypeBool)
-		res, _ := fl.emitMemTuple(OpMapLookup, 0, 0, 0, 0, []TypeID{dstTID, boolTID}, s.Pos(), tgt.mapVal, tgt.keyVal)
+		res, _ := fl.emitMemTuple(OpMapLookup, 0, 0, 0, 0, []TypeID{dstTID}, s.Pos(), tgt.mapVal, tgt.keyVal)
 		oldVal = res[0]
 	} else {
 		oldVal = fl.emitLoad(dstTID, tgt.addrVal, s.Pos())

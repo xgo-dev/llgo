@@ -33,6 +33,11 @@ func lowerIntoImpl(work *goir.Package, facts *ipa.ProgramFacts, opts Options) er
 		if !fn.Valid() || !fn.IsDefined() {
 			continue
 		}
+		if work.PkgPath() == "runtime" && fn.IsNoSplit() {
+			// Low-level //go:nosplit runtime scheduler and leaf-suspend
+			// primitives must never be coroutine-split themselves.
+			continue
+		}
 		if !lookupFuncMaySuspend(work, facts, fn.Sym()) {
 			// Proven non-suspending: skip with zero cloning!
 			continue

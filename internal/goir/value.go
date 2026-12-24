@@ -144,7 +144,8 @@ func IsLocalSafepointValue(v Value) bool {
 	}
 	switch v.Op() {
 	case OpMakeClosure, OpHeapAlloc, OpSliceMake, OpSliceAppend, OpStringConcat,
-		OpMapMake, OpMapAssign, OpMakeIface,
+		OpMapMake, OpMapLookup, OpMapAssign, OpMapDelete, OpMapClear, OpMapIterInit, OpMapIterNext,
+		OpMakeIface, OpTypeAssert,
 		OpChanMake, OpChanSend, OpChanRecv, OpChanSelect, OpChanClose,
 		OpGoSpawn, OpDeferPush, OpDeferRun, OpPanic, OpRecover,
 		OpPreemptCheck, OpCoroAllocFrame, OpCoroSuspend, OpPyCall:

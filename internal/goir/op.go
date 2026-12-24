@@ -359,4 +359,11 @@ const (
 	PolicySkipCrossInl  // runtime
 	PolicyExported      // //export, //go:wasmexport, or C./stdcall. body
 	PolicyNonBlocking
+	PolicyLinkOnce // Deduplicated generic/cross-package instantiation (LinkOnceODR)
 )
+
+// IsLinkOnce reports whether f should be emitted with LinkOnceODR linkage so
+// identical instantiations across multiple packages deduplicate at link time.
+func (f Func) IsLinkOnce() bool {
+	return f.rec != nil && f.rec.policy&PolicyLinkOnce != 0
+}
