@@ -135,6 +135,7 @@ func topoSortRemat(fn goir.Func, rematSet map[ssa.ValueID]bool) []ssa.ValueID {
 // cross-suspend allocas to OpHeapAlloc before splitting while keeping strictly
 // post-suspend and non-cross-suspend locals on the native OS stack.
 func findPromotedAllocs(
+	pkg *goir.Package,
 	fn goir.Func,
 	rpo []ssa.BlockID,
 	loops []*ssa.Loop,
@@ -330,7 +331,7 @@ func findPromotedAllocs(
 							// Passed directly to a suspending call or unknown escape facts.
 							unsafe = true
 						} else {
-							esc := facts.Func(uv.SymName()).Escape()
+							esc := lookupFuncEscape(pkg, facts, uv.SymName())
 							for ai := range uv.NumArgs() {
 								if uv.ArgID(ai) != cur {
 									continue

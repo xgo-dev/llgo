@@ -413,6 +413,15 @@ func TestLowerSingleSuspendConverged2SymbolABI(t *testing.T) {
 			if countOp(fRes, goir.OpCallIndirect) != 1 {
 				t.Fatalf("expected 1 OpCallIndirect driving child.ResumeFn, got %d", countOp(fRes, goir.OpCallIndirect))
 			}
+			for bi := range fRes.NumBlocks() {
+				b := fRes.Block(ssa.BlockID(bi))
+				for vi := range b.NumValues() {
+					v := fRes.Value(b.ValueID(vi))
+					if v.Op() == goir.OpCallIndirect && !v.HasFlag(goir.FlagDirectCall) {
+						t.Fatalf("child $resume OpCallIndirect %s missing FlagDirectCall:\n%s", v.LongString(), fRes.String())
+					}
+				}
+			}
 
 			// Verify Holder-Unlinks-Before-Free ordering in bChildDone:
 			//   Store(frame.Child, nil) STRICTLY precedes Call(runtime.coroFreeFrame, child)

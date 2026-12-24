@@ -50,8 +50,11 @@ func (e *resumeEmitter) emitResumeEntry(n *resumeNode) {
 	}
 
 	// Drive child.ResumeFn(tls, child, retSlotArg) -> int32.
+	// child.Resume stores a raw code pointer (@pkg.F$resume), not a Go *funcval,
+	// so FlagDirectCall instructs Stage 6 to invoke it directly without closure context setup.
 	statusRes, mInv := b.AddMemOp(goir.OpCallIndirect, m, 0, 0, 0, []goir.TypeID{h.i32TID},
 		childResumeFn.ID(), e.pTLS, childVal, retSlotArg)
+	statusRes[0].Arg(0).AddFlags(goir.FlagDirectCall)
 	m = mInv.ID()
 	cDone := e.fb.AddConstInt(blk, h.i32TID, int64(CoroDone))
 	isResusp := b.AddOp(goir.OpCmpNE, h.boolTID, ssa.NoValue, 0, 0, 0, statusRes[0].ID(), cDone).ID()
@@ -402,6 +405,7 @@ type deferPushInfo struct {
 
 type funcSuspendScan struct {
 	deferPushes       []deferPushInfo
+	hasDeferRun       bool
 	uncondRemat       map[ssa.ValueID]bool
 	lastDeferRunPos   []int
 	hasNonDStackAlloc bool
@@ -413,11 +417,15 @@ type funcSuspendScan struct {
 // unconditional-remat classification, per-block last OpDeferRun tracking, and
 // native-stack OpAlloc detection into one RPO pass over reachable instructions.
 func scanFuncSuspendInfo(
-	pkgPath string,
+	pkg *goir.Package,
 	fn goir.Func,
 	rpo []ssa.BlockID,
 	facts *ipa.ProgramFacts,
 ) funcSuspendScan {
+	pkgPath := ""
+	if pkg != nil {
+		pkgPath = pkg.PkgPath()
+	}
 	type siteCand struct {
 		block      ssa.BlockID
 		pos        int
@@ -435,6 +443,7 @@ func scanFuncSuspendInfo(
 	var uncondRemat map[ssa.ValueID]bool
 	var cands []siteCand
 	hasSuspDefer := false
+	hasDeferRun := false
 	hasNonDStackAlloc := false
 
 	for _, bid := range rpo {
@@ -460,8 +469,8 @@ func scanFuncSuspendInfo(
 			case goir.OpDeferPush:
 				sym := v.SymName()
 				maySusp := true
-				if sym != "" && facts != nil {
-					maySusp = facts.Func(sym).MaySuspend()
+				if sym != "" {
+					maySusp = lookupFuncMaySuspend(pkg, facts, sym)
 				}
 				if maySusp {
 					hasSuspDefer = true
@@ -493,10 +502,11 @@ func scanFuncSuspendInfo(
 					pushByHandle[handle] = dp
 				}
 			case goir.OpDeferRun:
+				hasDeferRun = true
 				lastDeferRunPos[bid] = pos
 				cands = append(cands, siteCand{block: bid, pos: pos, vid: vid, isDeferRun: true})
 			default:
-				if isNonDeferSuspendOp(pkgPath, fn, v, facts) {
+				if isNonDeferSuspendOp(pkg, pkgPath, fn, v, facts) {
 					cands = append(cands, siteCand{block: bid, pos: pos, vid: vid})
 				}
 			}
@@ -565,6 +575,7 @@ func scanFuncSuspendInfo(
 
 	return funcSuspendScan{
 		deferPushes:       deferPushes,
+		hasDeferRun:       hasDeferRun,
 		uncondRemat:       uncondRemat,
 		lastDeferRunPos:   lastDeferRunPos,
 		hasNonDStackAlloc: hasNonDStackAlloc,
@@ -573,17 +584,14 @@ func scanFuncSuspendInfo(
 	}
 }
 
-func isNonDeferSuspendOp(pkgPath string, fn goir.Func, v goir.Value, facts *ipa.ProgramFacts) bool {
+func isNonDeferSuspendOp(pkg *goir.Package, pkgPath string, fn goir.Func, v goir.Value, facts *ipa.ProgramFacts) bool {
 	switch v.Op() {
 	case goir.OpCall:
 		sym := v.SymName()
 		if sym == SymRuntimeTLSPtr || sym == SymRuntimeCoroFreeFrame {
 			return false
 		}
-		if facts == nil {
-			return true
-		}
-		return facts.Func(sym).MaySuspend()
+		return lookupFuncMaySuspend(pkg, facts, sym)
 	case goir.OpIfaceCall:
 		if facts == nil || facts.IsSharedStdPkg(pkgPath) {
 			return true

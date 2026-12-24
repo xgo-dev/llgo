@@ -12,6 +12,11 @@ type intRange struct {
 	max int64
 }
 
+type uintRange struct {
+	min uint64
+	max uint64
+}
+
 type relEdge struct {
 	a        ssa.ValueID
 	b        ssa.ValueID
@@ -25,6 +30,12 @@ type boundUndo struct {
 	prev intRange
 }
 
+type uBoundUndo struct {
+	v    ssa.ValueID
+	had  bool
+	prev uintRange
+}
+
 type mapValUndo struct {
 	key  ssa.ValueID
 	had  bool
@@ -34,24 +45,27 @@ type mapValUndo struct {
 type scopeMark struct {
 	nonNilLen int
 	boundLen  int
+	uBoundLen int
 	relLen    int
 	lenMapLen int
 	capMapLen int
 }
 
 type factsTable struct {
-	fn         goir.Func
-	nonNil     map[ssa.ValueID]bool
-	bounds     map[ssa.ValueID]intRange
-	rels       []relEdge
-	outRels    map[ssa.ValueID][]int // ValueID -> indices in rels with e.a == v
-	inRels     map[ssa.ValueID][]int // ValueID -> indices in rels with e.b == v
-	undoNonNil []ssa.ValueID
-	undoBounds []boundUndo
-	undoLenMap []mapValUndo
-	undoCapMap []mapValUndo
-	sliceLenOf map[ssa.ValueID]ssa.ValueID // slice/string value -> OpSliceLen/OpStringLen value
-	sliceCapOf map[ssa.ValueID]ssa.ValueID // slice value -> OpSliceCap value
+	fn          goir.Func
+	nonNil      map[ssa.ValueID]bool
+	bounds      map[ssa.ValueID]intRange
+	ubounds     map[ssa.ValueID]uintRange
+	rels        []relEdge
+	outRels     map[ssa.ValueID][]int // ValueID -> indices in rels with e.a == v
+	inRels      map[ssa.ValueID][]int // ValueID -> indices in rels with e.b == v
+	undoNonNil  []ssa.ValueID
+	undoBounds  []boundUndo
+	undoUBounds []uBoundUndo
+	undoLenMap  []mapValUndo
+	undoCapMap  []mapValUndo
+	sliceLenOf  map[ssa.ValueID]ssa.ValueID // slice/string value -> OpSliceLen/OpStringLen value
+	sliceCapOf  map[ssa.ValueID]ssa.ValueID // slice value -> OpSliceCap value
 }
 
 func newFactsTable(fn goir.Func) *factsTable {
@@ -59,6 +73,7 @@ func newFactsTable(fn goir.Func) *factsTable {
 		fn:         fn,
 		nonNil:     make(map[ssa.ValueID]bool),
 		bounds:     make(map[ssa.ValueID]intRange),
+		ubounds:    make(map[ssa.ValueID]uintRange),
 		outRels:    make(map[ssa.ValueID][]int),
 		inRels:     make(map[ssa.ValueID][]int),
 		sliceLenOf: make(map[ssa.ValueID]ssa.ValueID),
@@ -70,6 +85,7 @@ func (ft *factsTable) push() scopeMark {
 	return scopeMark{
 		nonNilLen: len(ft.undoNonNil),
 		boundLen:  len(ft.undoBounds),
+		uBoundLen: len(ft.undoUBounds),
 		relLen:    len(ft.rels),
 		lenMapLen: len(ft.undoLenMap),
 		capMapLen: len(ft.undoCapMap),
@@ -91,6 +107,16 @@ func (ft *factsTable) pop(m scopeMark) {
 		}
 	}
 	ft.undoBounds = ft.undoBounds[:m.boundLen]
+
+	for i := len(ft.undoUBounds) - 1; i >= m.uBoundLen; i-- {
+		u := ft.undoUBounds[i]
+		if u.had {
+			ft.ubounds[u.v] = u.prev
+		} else {
+			delete(ft.ubounds, u.v)
+		}
+	}
+	ft.undoUBounds = ft.undoUBounds[:m.uBoundLen]
 
 	for i := len(ft.undoLenMap) - 1; i >= m.lenMapLen; i-- {
 		u := ft.undoLenMap[i]
@@ -173,11 +199,49 @@ func typeIntRange(t goir.Type) (intRange, bool) {
 		if t.Size() == 4 {
 			return intRange{0, math.MaxUint32}, true
 		}
-		// Signed int64 representation clamps max to MaxInt64 for signed queries;
-		// unsigned comparisons handle full uint64 range separately.
-		return intRange{0, math.MaxInt64}, true
+		// 64-bit unsigned types exceed signed MaxInt64; do not fabricate a
+		// signed upper bound. Unsigned bounds live in typeUintRange / ubounds.
+		return intRange{}, false
 	}
 	return intRange{}, false
+}
+
+func typeUintRange(t goir.Type) (uintRange, bool) {
+	if !t.Valid() {
+		return uintRange{}, false
+	}
+	switch t.Kind() {
+	case goir.TypeUint8:
+		return uintRange{0, math.MaxUint8}, true
+	case goir.TypeUint16:
+		return uintRange{0, math.MaxUint16}, true
+	case goir.TypeUint32:
+		return uintRange{0, math.MaxUint32}, true
+	case goir.TypeUint64, goir.TypeUint, goir.TypeUintptr:
+		if t.Size() == 4 {
+			return uintRange{0, math.MaxUint32}, true
+		}
+		return uintRange{0, math.MaxUint64}, true
+	}
+	return uintRange{}, false
+}
+
+func unsignedConstVal(t goir.Type, raw int64) uint64 {
+	switch t.Kind() {
+	case goir.TypeUint8:
+		return uint64(uint8(raw))
+	case goir.TypeUint16:
+		return uint64(uint16(raw))
+	case goir.TypeUint32:
+		return uint64(uint32(raw))
+	case goir.TypeUint64, goir.TypeUint, goir.TypeUintptr:
+		if t.Size() == 4 {
+			return uint64(uint32(raw))
+		}
+		return uint64(raw)
+	default:
+		return uint64(raw)
+	}
 }
 
 func isUnsignedKind(k goir.TypeKind) bool {
@@ -220,9 +284,59 @@ func (ft *factsTable) getRange(v ssa.ValueID) (intRange, bool) {
 	}
 	if val.Op() == goir.OpConstInt {
 		c := val.AuxInt()
+		if isUnsignedKind(val.Type().Kind()) {
+			u := unsignedConstVal(val.Type(), c)
+			if u > math.MaxInt64 {
+				return intRange{}, false
+			}
+			return intRange{int64(u), int64(u)}, true
+		}
 		return intRange{c, c}, true
 	}
 	return typeIntRange(val.Type())
+}
+
+func (ft *factsTable) getUintRange(v ssa.ValueID) (uintRange, bool) {
+	val := ft.fn.Value(v)
+	if !val.Valid() {
+		return uintRange{}, false
+	}
+	if val.Op() == goir.OpConstInt {
+		if isUnsignedKind(val.Type().Kind()) {
+			u := unsignedConstVal(val.Type(), val.AuxInt())
+			return uintRange{u, u}, true
+		}
+		if val.AuxInt() >= 0 {
+			u := uint64(val.AuxInt())
+			return uintRange{u, u}, true
+		}
+		return uintRange{}, false
+	}
+	var res uintRange
+	has := false
+	intersect := func(lo, hi uint64) {
+		if !has {
+			res = uintRange{min: lo, max: hi}
+			has = true
+			return
+		}
+		if lo > res.min {
+			res.min = lo
+		}
+		if hi < res.max {
+			res.max = hi
+		}
+	}
+	if ur, ok := typeUintRange(val.Type()); ok {
+		intersect(ur.min, ur.max)
+	}
+	if ur, ok := ft.ubounds[v]; ok {
+		intersect(ur.min, ur.max)
+	}
+	if sr, ok := ft.getRange(v); ok && sr.min >= 0 && sr.min <= sr.max {
+		intersect(uint64(sr.min), uint64(sr.max))
+	}
+	return res, has
 }
 
 func (ft *factsTable) tightenRange(v ssa.ValueID, newMin, newMax int64) {
@@ -249,6 +363,30 @@ func (ft *factsTable) tightenRange(v ssa.ValueID, newMin, newMax int64) {
 	ft.bounds[v] = intRange{min: newMin, max: newMax}
 }
 
+func (ft *factsTable) tightenUintRange(v ssa.ValueID, newMin, newMax uint64) {
+	if v == ssa.NoValue {
+		return
+	}
+	cur, ok := ft.getUintRange(v)
+	if !ok {
+		cur = uintRange{0, math.MaxUint64}
+	}
+	if newMin < cur.min {
+		newMin = cur.min
+	}
+	if newMax > cur.max {
+		newMax = cur.max
+	}
+	if newMin == cur.min && newMax == cur.max {
+		if _, stored := ft.ubounds[v]; stored {
+			return
+		}
+	}
+	prev, had := ft.ubounds[v]
+	ft.undoUBounds = append(ft.undoUBounds, uBoundUndo{v: v, had: had, prev: prev})
+	ft.ubounds[v] = uintRange{min: newMin, max: newMax}
+}
+
 func (ft *factsTable) addRel(a, b ssa.ValueID, strict, unsigned bool) {
 	if a == ssa.NoValue || b == ssa.NoValue {
 		return
@@ -272,6 +410,22 @@ func (ft *factsTable) addRel(a, b ssa.ValueID, strict, unsigned bool) {
 			} else {
 				ft.tightenRange(a, ra.min, rb.max)
 				ft.tightenRange(b, ra.min, rb.max)
+			}
+		}
+	} else {
+		ua, okA := ft.getUintRange(a)
+		ub, okB := ft.getUintRange(b)
+		if okA && okB && ua.min <= ua.max && ub.min <= ub.max {
+			if strict {
+				if ub.max > 0 {
+					ft.tightenUintRange(a, ua.min, ub.max-1)
+				}
+				if ua.min < math.MaxUint64 {
+					ft.tightenUintRange(b, ua.min+1, ub.max)
+				}
+			} else {
+				ft.tightenUintRange(a, ua.min, ub.max)
+				ft.tightenUintRange(b, ua.min, ub.max)
 			}
 		}
 	}
@@ -352,24 +506,14 @@ func (ft *factsTable) isLess(a, b ssa.ValueID, strict, unsigned bool) bool {
 			}
 		}
 	} else {
-		va, vb := ft.fn.Value(a), ft.fn.Value(b)
-		if va.Op() == goir.OpConstInt && vb.Op() == goir.OpConstInt {
-			ua, ub := uint64(va.AuxInt()), uint64(vb.AuxInt())
-			if strict {
-				return ua < ub
+		ua, okA := ft.getUintRange(a)
+		ub, okB := ft.getUintRange(b)
+		if okA && okB && ua.min <= ua.max && ub.min <= ub.max {
+			if strict && ua.max < ub.min {
+				return true
 			}
-			return ua <= ub
-		}
-		if cachedNonNeg(a) && cachedNonNeg(b) {
-			ra, okA := ft.getRange(a)
-			rb, okB := ft.getRange(b)
-			if okA && okB && ra.min >= 0 && rb.min >= 0 {
-				if strict && ra.max < rb.min {
-					return true
-				}
-				if !strict && ra.max <= rb.min {
-					return true
-				}
+			if !strict && ua.max <= ub.min {
+				return true
 			}
 		}
 	}
@@ -385,6 +529,8 @@ func (ft *factsTable) isLess(a, b ssa.ValueID, strict, unsigned bool) bool {
 	queue := []state{{v: a, sawStrict: false}}
 
 	rb, okB := ft.getRange(b)
+	ub, okUB := ft.getUintRange(b)
+	okUB = okUB && ub.min <= ub.max
 	for head := 0; head < len(queue); head++ {
 		cur := queue[head]
 		for _, idx := range ft.outRels[cur.v] {
@@ -408,6 +554,15 @@ func (ft *factsTable) isLess(a, b ssa.ValueID, strict, unsigned bool) bool {
 						return true
 					}
 					if rw.max <= rb.min && (!strict || nextStrict) {
+						return true
+					}
+				}
+			} else if unsigned && okUB {
+				if uw, okW := ft.getUintRange(e.b); okW && uw.min <= uw.max {
+					if uw.max < ub.min {
+						return true
+					}
+					if uw.max <= ub.min && (!strict || nextStrict) {
 						return true
 					}
 				}
@@ -516,8 +671,10 @@ func (ft *factsTable) applyCond(cond ssa.ValueID, truth bool) {
 			if unsigned {
 				if vb.Op() == goir.OpConstInt && vb.AuxInt() == 0 {
 					ft.addRel(b, a, true, true)
+					ft.tightenUintRange(a, 1, math.MaxUint64)
 				} else if va.Op() == goir.OpConstInt && va.AuxInt() == 0 {
 					ft.addRel(a, b, true, true)
+					ft.tightenUintRange(b, 1, math.MaxUint64)
 				}
 			} else {
 				if vb.Op() == goir.OpConstInt && vb.AuxInt() == 0 && ft.isNonNeg(a) {

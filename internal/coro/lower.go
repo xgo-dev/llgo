@@ -33,9 +33,34 @@ func lowerIntoImpl(work *goir.Package, facts *ipa.ProgramFacts, opts Options) er
 		if !fn.Valid() || !fn.IsDefined() {
 			continue
 		}
-		if facts != nil && !facts.Func(fn.Sym()).MaySuspend() {
+		if !lookupFuncMaySuspend(work, facts, fn.Sym()) {
 			// Proven non-suspending: skip with zero cloning!
 			continue
+		}
+
+		// If fn contains defers AND has at least one suspend site, desugar
+		// OpDeferPush/OpDeferRun into coroutine-frame-tracked SSA bitmask/args
+		// + LIFO drain before splitting so pre-suspend, conditional, and
+		// multi-suspending defers execute in strict LIFO order across resumes.
+		if fn.HasFeature(goir.FeatHasDefer) && fn.HasFeature(goir.FeatHasSuspendOp) {
+			if rpo := fn.DomTree().RPO(); len(rpo) > 0 {
+				preScan := scanFuncSuspendInfo(work, fn, rpo, facts)
+				if len(preScan.sites) == 0 {
+					continue
+				}
+				if len(preScan.deferPushes) > 0 && preScan.hasDeferRun {
+					if helpers == nil {
+						helpers = newCoroHelpers(work)
+					}
+					desugared, changed, err := desugarCoroDefers(work, fn, helpers)
+					if err != nil {
+						return fmt.Errorf("coro: desugar defers %s: %w", fn.Sym(), err)
+					}
+					if changed {
+						fn = desugared
+					}
+				}
+			}
 		}
 
 		plan, err := analyzeFunc(work, fn, facts, opts)
@@ -58,6 +83,7 @@ func lowerIntoImpl(work *goir.Package, facts *ipa.ProgramFacts, opts Options) er
 			return fmt.Errorf("coro: build resume %s: %w", fn.Sym(), err)
 		}
 
+		work.SetCoroFrameMeta(fn.Sym(), plan.layout.toGoIRMeta(fn.Sym()))
 		if opts.Layouts != nil {
 			opts.Layouts[fn.Sym()] = plan.layout
 		}

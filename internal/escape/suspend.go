@@ -20,9 +20,16 @@ func markCrossSuspendAllocs(
 	allocSites []ssa.ValueID,
 	flowsTo [][]ssa.ValueID,
 	facts *ipa.ProgramFacts,
+	specFacts map[string]ipa.FuncFacts,
 	escapes []bool,
+	visited []int32,
+	visitGen *int32,
+	bfsQueue []ssa.ValueID,
 ) {
-	if facts == nil || !facts.Func(fn.Sym()).MaySuspend() {
+	if facts == nil {
+		return
+	}
+	if !lookupFuncFacts(pkg, facts, specFacts, fn.Sym()).MaySuspend() {
 		return
 	}
 
@@ -33,7 +40,7 @@ func markCrossSuspendAllocs(
 			v := fn.Value(b.ValueID(vi))
 			if v.Op() == goir.OpDeferPush {
 				sym := v.SymName()
-				if sym == "" || facts.Func(sym).MaySuspend() {
+				if sym == "" || lookupFuncFacts(pkg, facts, specFacts, sym).MaySuspend() {
 					anyDeferMaySuspend = true
 					break
 				}
@@ -54,7 +61,7 @@ func markCrossSuspendAllocs(
 		blkHasSuspend := false
 		for vi := range b.NumValues() {
 			vid := b.ValueID(vi)
-			if isSuspendSite(pkg, fn, fn.Value(vid), facts, anyDeferMaySuspend) {
+			if isSuspendSite(pkg, fn, fn.Value(vid), facts, specFacts, anyDeferMaySuspend) {
 				isSuspend[vid] = true
 				blkHasSuspend = true
 			}
@@ -131,6 +138,13 @@ func markCrossSuspendAllocs(
 
 	// Mark native-stack candidate allocations (OpAlloc, OpHeapAlloc, OpMapMake)
 	// whose derived values cross a suspend site or live in a suspending loop.
+	if len(visited) < nVals {
+		visited = make([]int32, nVals)
+		*visitGen = 0
+	}
+	if bfsQueue == nil {
+		bfsQueue = make([]ssa.ValueID, 0, 16)
+	}
 	for _, allocID := range allocSites {
 		if escapes[allocID] {
 			continue
@@ -153,33 +167,42 @@ func markCrossSuspendAllocs(
 			continue
 		}
 
-		seen := make(map[ssa.ValueID]bool, 8)
-		queue := []ssa.ValueID{allocID}
-		seen[allocID] = true
-		for head := 0; head < len(queue); head++ {
-			cur := queue[head]
+		*visitGen++
+		gen := *visitGen
+		bfsQueue = bfsQueue[:0]
+		visited[allocID] = gen
+		bfsQueue = append(bfsQueue, allocID)
+		for head := 0; head < len(bfsQueue); head++ {
+			cur := bfsQueue[head]
 			if crossSuspend[cur] {
 				escapes[allocID] = true
 				break
 			}
 			for _, nxt := range flowsTo[cur] {
-				if !seen[nxt] {
-					seen[nxt] = true
-					queue = append(queue, nxt)
+				if visited[nxt] != gen {
+					visited[nxt] = gen
+					bfsQueue = append(bfsQueue, nxt)
 				}
 			}
 		}
 	}
 }
 
-func isSuspendSite(pkg *goir.Package, fn goir.Func, v goir.Value, facts *ipa.ProgramFacts, anyDeferMaySuspend bool) bool {
+func isSuspendSite(
+	pkg *goir.Package,
+	fn goir.Func,
+	v goir.Value,
+	facts *ipa.ProgramFacts,
+	specFacts map[string]ipa.FuncFacts,
+	anyDeferMaySuspend bool,
+) bool {
 	switch v.Op() {
 	case goir.OpCall:
 		sym := v.SymName()
 		if sym == "runtime.tlsPtr" || sym == "runtime.coroFreeFrame" {
 			return false
 		}
-		return facts.Func(sym).MaySuspend()
+		return lookupFuncFacts(pkg, facts, specFacts, sym).MaySuspend()
 	case goir.OpIfaceCall:
 		if facts.IsSharedStdPkg(pkg.PkgPath()) || facts.ProgramCaps().PluginHostOpenWorld {
 			return true

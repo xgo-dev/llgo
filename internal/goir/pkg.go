@@ -163,23 +163,25 @@ func (s *RawSummary) Func(sym string) (FuncSummary, bool) {
 // and permanently freezes p (via atomic.Bool) so downstream stages and parallel
 // build targets can safely share unmodified functions, types, globals, and embeds.
 type Package struct {
-	pkgPath    string
-	wordSize   int64 // Target Go pointer/word storage width (4 or 8)
-	addrSize   int64 // Target physical C address width (4 or 8, <= wordSize)
-	frozen     atomic.Bool
-	parent     *Package
-	baseTypes  int
-	baseSyms   int
-	types      []typeRecord
-	tupleCache map[string]TypeID
-	symbols    []string
-	symIndex   map[string]SymID
-	globals    []Global
-	funcs      []*funcData
-	funcIndex  map[string]int
-	initSyms   []SymID
-	embeds     []EmbedBlob
-	summary    *RawSummary
+	pkgPath      string
+	wordSize     int64 // Target Go pointer/word storage width (4 or 8)
+	addrSize     int64 // Target physical C address width (4 or 8, <= wordSize)
+	frozen       atomic.Bool
+	parent       *Package
+	baseTypes    int
+	baseSyms     int
+	types        []typeRecord
+	tupleCache   map[string]TypeID
+	symbols      []string
+	symIndex     map[string]SymID
+	globals      []Global
+	funcs        []*funcData
+	funcIndex    map[string]int
+	initSyms     []SymID
+	embeds       []EmbedBlob
+	summary      *RawSummary
+	coroFrames   map[string]CoroFrameMeta
+	derivedFacts map[string]DerivedFuncFacts
 }
 
 // NewPackage creates a mutable root Package with the target's Go word width
@@ -386,22 +388,24 @@ func (p *Package) Derive() *Package {
 	p.Freeze()
 	ws, as := p.layoutWidths()
 	return &Package{
-		pkgPath:    p.pkgPath,
-		wordSize:   ws,
-		addrSize:   as,
-		parent:     p,
-		baseTypes:  len(p.types),
-		baseSyms:   len(p.symbols),
-		types:      slices.Clone(p.types),
-		tupleCache: maps.Clone(p.tupleCache),
-		symbols:    slices.Clone(p.symbols),
-		symIndex:   maps.Clone(p.symIndex),
-		globals:    slices.Clone(p.globals),
-		funcs:      slices.Clone(p.funcs),
-		funcIndex:  maps.Clone(p.funcIndex),
-		initSyms:   slices.Clone(p.initSyms),
-		embeds:     slices.Clone(p.embeds),
-		summary:    cloneRawSummary(p.summary),
+		pkgPath:      p.pkgPath,
+		wordSize:     ws,
+		addrSize:     as,
+		parent:       p,
+		baseTypes:    len(p.types),
+		baseSyms:     len(p.symbols),
+		types:        slices.Clone(p.types),
+		tupleCache:   maps.Clone(p.tupleCache),
+		symbols:      slices.Clone(p.symbols),
+		symIndex:     maps.Clone(p.symIndex),
+		globals:      slices.Clone(p.globals),
+		funcs:        slices.Clone(p.funcs),
+		funcIndex:    maps.Clone(p.funcIndex),
+		initSyms:     slices.Clone(p.initSyms),
+		embeds:       slices.Clone(p.embeds),
+		summary:      cloneRawSummary(p.summary),
+		coroFrames:   cloneCoroFramesMap(p.coroFrames),
+		derivedFacts: cloneDerivedFactsMap(p.derivedFacts),
 	}
 }
 

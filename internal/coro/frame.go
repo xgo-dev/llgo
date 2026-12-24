@@ -47,8 +47,28 @@ func AnalyzeFrame(pkg *goir.Package, fn goir.Func, facts *ipa.ProgramFacts, opts
 	if !opts.Mode.NeedsSplitting() {
 		return nil, nil
 	}
-	if facts != nil && !facts.Func(fn.Sym()).MaySuspend() {
+	if !lookupFuncMaySuspend(pkg, facts, fn.Sym()) {
 		return nil, nil
+	}
+	if fn.HasFeature(goir.FeatHasDefer) && pkg.IsFrozen() {
+		dt := fn.DomTree()
+		if rpo := dt.RPO(); len(rpo) > 0 {
+			scan := scanFuncSuspendInfo(pkg, fn, rpo, facts)
+			if len(scan.sites) == 0 {
+				return nil, nil
+			}
+			if len(scan.deferPushes) > 0 && scan.hasDeferRun {
+				scratch := pkg.Derive()
+				h := newCoroHelpers(scratch)
+				dfn, changed, err := desugarCoroDefers(scratch, scratch.Func(fn.Sym()), h)
+				if err != nil {
+					return nil, err
+				}
+				if changed {
+					pkg, fn = scratch, dfn
+				}
+			}
+		}
 	}
 	plan, err := analyzeFunc(pkg, fn, facts, opts)
 	if err != nil || plan == nil {
@@ -74,7 +94,7 @@ func analyzeFunc(pkg *goir.Package, fn goir.Func, facts *ipa.ProgramFacts, opts 
 
 	// 1. Single RPO scan discovering defer pushes, suspend sites, unconditional
 	//    remat ops, per-block last OpDeferRun positions, and non-dstack OpAllocs.
-	scan := scanFuncSuspendInfo(pkg.PkgPath(), fn, rpo, facts)
+	scan := scanFuncSuspendInfo(pkg, fn, rpo, facts)
 	if len(scan.sites) == 0 {
 		return nil, nil
 	}
@@ -146,7 +166,7 @@ func analyzeFunc(pkg *goir.Package, fn goir.Func, facts *ipa.ProgramFacts, opts 
 	// 4. Analyze address-taken / self-referential / loop-crossing OpAllocs and
 	//    mark unsafe cross-suspend allocas for promotion before splitting.
 	promotedAllocs, promotedList := findPromotedAllocs(
-		fn, rpo, loops, sites, sitesByBlock, rawLive,
+		pkg, fn, rpo, loops, sites, sitesByBlock, rawLive,
 		lastDeferRunPos, anyPostSuspendDeferRun, scan.hasNonDStackAlloc, facts,
 	)
 

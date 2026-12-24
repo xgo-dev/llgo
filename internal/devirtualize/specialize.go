@@ -17,31 +17,42 @@ func ensureSpecializedClone(
 	callee goir.Func,
 	staticParams map[int]string,
 	crossPkg bool,
-) (string, bool) {
-	specSym := specializedSymName(pkg.PkgPath(), callee.Sym(), staticParams)
-	if existing := pkg.Func(specSym); existing.Valid() {
-		return specSym, true
-	}
-
+	tIdx *pkgTypeIndex,
+) (specSym string, paramRemap map[int]int, created bool, ok bool) {
+	specSym = specializedSymName(pkg.PkgPath(), callee.Sym(), staticParams)
 	origSig := callee.Sig()
-	paramRemap := make(map[int]int, origSig.NumParams())
+	paramRemap = make(map[int]int, origSig.NumParams())
 	var newParamTypes []goir.TypeID
 	for pi := range origSig.NumParams() {
 		if _, bound := staticParams[pi]; bound {
 			continue
 		}
-		tid, ok := mapTypeForSpec(pkg, origSig.Param(pi), crossPkg)
-		if !ok {
-			return "", false
+		tid, mapped := tIdx.mapTypeForSpec(origSig.Param(pi), crossPkg)
+		if !mapped {
+			return "", nil, false, false
 		}
 		paramRemap[pi] = len(newParamTypes)
 		newParamTypes = append(newParamTypes, tid)
 	}
+	if origSig.IsVariadic() {
+		lastIdx := origSig.NumParams() - 1
+		if _, boundLast := staticParams[lastIdx]; boundLast {
+			return "", nil, false, false
+		}
+		if !origSig.IsNativeFunc() &&
+			(len(newParamTypes) == 0 || pkg.Type(newParamTypes[len(newParamTypes)-1]).Kind() != goir.TypeSlice) {
+			return "", nil, false, false
+		}
+	}
+	if existing := pkg.Func(specSym); existing.Valid() {
+		return specSym, paramRemap, false, true
+	}
+
 	var newResultTypes []goir.TypeID
 	for ri := range origSig.NumResults() {
-		tid, ok := mapTypeForSpec(pkg, origSig.Result(ri), crossPkg)
-		if !ok {
-			return "", false
+		tid, mapped := tIdx.mapTypeForSpec(origSig.Result(ri), crossPkg)
+		if !mapped {
+			return "", nil, false, false
 		}
 		newResultTypes = append(newResultTypes, tid)
 	}
@@ -51,11 +62,11 @@ func ensureSpecializedClone(
 	fb.SetPolicy(callee.Policy() &^ goir.PolicyExported)
 	fb.SetTargetFeatures(callee.TargetFeatures())
 
-	rpo := computeRPO(callee)
+	rpo := callee.DomTree().RPO()
 	nOldBlocks := callee.NumBlocks()
 	oldToNew := make([]goir.Block, nOldBlocks)
-	for _, oldBi := range rpo {
-		oldToNew[oldBi] = fb.NewBlock()
+	for _, oldBid := range rpo {
+		oldToNew[int(oldBid)] = fb.NewBlock()
 	}
 
 	noMem := fb.Value(fb.InitMem()).MemoryArg()
@@ -78,7 +89,8 @@ func ensureSpecializedClone(
 		return -1
 	}
 
-	for _, oldBi := range rpo {
+	for _, oldBid := range rpo {
+		oldBi := int(oldBid)
 		ob := callee.BlockAt(oldBi)
 		nb := oldToNew[oldBi]
 
@@ -87,9 +99,9 @@ func ensureSpecializedClone(
 			if v.Op() != goir.OpPhi {
 				break
 			}
-			tid, ok := mapTypeForSpec(pkg, v.Type(), crossPkg)
-			if !ok {
-				return "", false
+			tid, mapped := tIdx.mapTypeForSpec(v.Type(), crossPkg)
+			if !mapped {
+				return "", nil, false, false
 			}
 			preds := wiredPreds[oldBi]
 			phiArgs := makeSlice(noMem, len(preds))
@@ -115,9 +127,9 @@ func ensureSpecializedClone(
 			case goir.OpParam:
 				origIdx := int(v.AuxInt())
 				if cbSym, bound := staticParams[origIdx]; bound {
-					tid, ok := mapTypeForSpec(pkg, v.Type(), crossPkg)
-					if !ok {
-						return "", false
+					tid, mapped := tIdx.mapTypeForSpec(v.Type(), crossPkg)
+					if !mapped {
+						return "", nil, false, false
 					}
 					valMap[vkey] = nb.AddOp(goir.OpFuncAddr, tid, noMem, 0, pkg.InternSymbol(cbSym), 0)
 				} else {
@@ -128,9 +140,9 @@ func ensureSpecializedClone(
 					valMap[vkey] = elems[int(v.AuxInt())]
 					continue
 				}
-				tid, ok := mapTypeForSpec(pkg, v.Type(), crossPkg)
-				if !ok {
-					return "", false
+				tid, mapped := tIdx.mapTypeForSpec(v.Type(), crossPkg)
+				if !mapped {
+					return "", nil, false, false
 				}
 				nv := nb.AddOp(goir.OpSelectN, tid, noMem, v.AuxInt(), 0, 0, valMap[uint32(v.ArgID(0))].ID())
 				nv.SetFlags(v.Flags())
@@ -149,9 +161,9 @@ func ensureSpecializedClone(
 							nRes := v.Type().NumTupleElems() - 1
 							resTypes = make([]goir.TypeID, nRes)
 							for ri := range nRes {
-								rt, ok := mapTypeForSpec(pkg, v.Type().TupleElem(ri), crossPkg)
-								if !ok {
-									return "", false
+								rt, mapped := tIdx.mapTypeForSpec(v.Type().TupleElem(ri), crossPkg)
+								if !mapped {
+									return "", nil, false, false
 								}
 								resTypes[ri] = rt
 							}
@@ -165,9 +177,9 @@ func ensureSpecializedClone(
 						continue
 					}
 				}
-				nv, elems, ok := cloneValueGeneral(pkg, fb, nb, callee, v, valMap, crossPkg)
-				if !ok {
-					return "", false
+				nv, elems, cloned := cloneValueGeneral(pkg, fb, nb, v, valMap, crossPkg, tIdx)
+				if !cloned {
+					return "", nil, false, false
 				}
 				if elems != nil {
 					tupleMap[vkey] = elems
@@ -191,9 +203,9 @@ func ensureSpecializedClone(
 						nRes := v.Type().NumTupleElems() - 1
 						resTypes = make([]goir.TypeID, nRes)
 						for ri := range nRes {
-							rt, ok := mapTypeForSpec(pkg, v.Type().TupleElem(ri), crossPkg)
-							if !ok {
-								return "", false
+							rt, mapped := tIdx.mapTypeForSpec(v.Type().TupleElem(ri), crossPkg)
+							if !mapped {
+								return "", nil, false, false
 							}
 							resTypes[ri] = rt
 						}
@@ -206,9 +218,9 @@ func ensureSpecializedClone(
 					}
 					continue
 				}
-				nv, elems, ok := cloneValueGeneral(pkg, fb, nb, callee, v, valMap, crossPkg)
-				if !ok {
-					return "", false
+				nv, elems, cloned := cloneValueGeneral(pkg, fb, nb, v, valMap, crossPkg, tIdx)
+				if !cloned {
+					return "", nil, false, false
 				}
 				if elems != nil {
 					tupleMap[vkey] = elems
@@ -216,9 +228,9 @@ func ensureSpecializedClone(
 					valMap[vkey] = nv
 				}
 			default:
-				nv, elems, ok := cloneValueGeneral(pkg, fb, nb, callee, v, valMap, crossPkg)
-				if !ok {
-					return "", false
+				nv, elems, cloned := cloneValueGeneral(pkg, fb, nb, v, valMap, crossPkg, tIdx)
+				if !cloned {
+					return "", nil, false, false
 				}
 				if elems != nil {
 					tupleMap[vkey] = elems
@@ -271,7 +283,7 @@ func ensureSpecializedClone(
 	}
 
 	pkg.AddFunc(fb)
-	return specSym, true
+	return specSym, paramRemap, true, true
 }
 
 func specializedSymName(callerPkgPath, calleeSym string, staticParams map[int]string) string {
@@ -294,14 +306,14 @@ func cloneValueGeneral(
 	pkg *goir.Package,
 	fb *goir.FuncBuilder,
 	blk goir.Block,
-	srcFn goir.Func,
 	v goir.Value,
 	valMap map[uint32]goir.Value,
 	crossPkg bool,
+	tIdx *pkgTypeIndex,
 ) (goir.Value, []goir.Value, bool) {
 	switch v.Op() {
 	case goir.OpConstInt:
-		tid, ok := mapTypeForSpec(pkg, v.Type(), crossPkg)
+		tid, ok := tIdx.mapTypeForSpec(v.Type(), crossPkg)
 		if !ok {
 			return goir.Value{}, nil, false
 		}
@@ -309,7 +321,7 @@ func cloneValueGeneral(
 		nv.SetFlags(v.Flags())
 		return nv, nil, true
 	case goir.OpConstNil:
-		tid, ok := mapTypeForSpec(pkg, v.Type(), crossPkg)
+		tid, ok := tIdx.mapTypeForSpec(v.Type(), crossPkg)
 		if !ok {
 			return goir.Value{}, nil, false
 		}
@@ -317,7 +329,7 @@ func cloneValueGeneral(
 		nv.SetFlags(v.Flags())
 		return nv, nil, true
 	case goir.OpConstString:
-		tid, ok := mapTypeForSpec(pkg, v.Type(), crossPkg)
+		tid, ok := tIdx.mapTypeForSpec(v.Type(), crossPkg)
 		if !ok {
 			return goir.Value{}, nil, false
 		}
@@ -325,7 +337,7 @@ func cloneValueGeneral(
 		nv.SetFlags(v.Flags())
 		return nv, nil, true
 	case goir.OpUndef:
-		tid, ok := mapTypeForSpec(pkg, v.Type(), crossPkg)
+		tid, ok := tIdx.mapTypeForSpec(v.Type(), crossPkg)
 		if !ok {
 			return goir.Value{}, nil, false
 		}
@@ -353,7 +365,7 @@ func cloneValueGeneral(
 			if !ok {
 				return goir.Value{}, nil, false
 			}
-			tid, ok := mapTypeForSpec(pkg, t, true)
+			tid, ok := tIdx.mapTypeForSpec(t, true)
 			if !ok {
 				return goir.Value{}, nil, false
 			}
@@ -368,7 +380,7 @@ func cloneValueGeneral(
 		nRes := v.Type().NumTupleElems() - 1
 		resTypes := make([]goir.TypeID, nRes)
 		for ri := range nRes {
-			rt, ok := mapTypeForSpec(pkg, v.Type().TupleElem(ri), crossPkg)
+			rt, ok := tIdx.mapTypeForSpec(v.Type().TupleElem(ri), crossPkg)
 			if !ok {
 				return goir.Value{}, nil, false
 			}
@@ -380,7 +392,7 @@ func cloneValueGeneral(
 		return goir.Value{}, append(res, nextMem), true
 	}
 
-	tid, ok := mapTypeForSpec(pkg, v.Type(), crossPkg)
+	tid, ok := tIdx.mapTypeForSpec(v.Type(), crossPkg)
 	if !ok {
 		return goir.Value{}, nil, false
 	}

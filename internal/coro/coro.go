@@ -245,6 +245,26 @@ func (fl *FrameLayout) PromotedAllocs() []ssa.ValueID { return fl.promotedAllocs
 // UsedLinearSlotFallback reports whether spill coloring fell back to linear assignment.
 func (fl *FrameLayout) UsedLinearSlotFallback() bool { return fl.linearSlotFallback }
 
+func (fl *FrameLayout) toGoIRMeta(origSym string) goir.CoroFrameMeta {
+	return goir.CoroFrameMeta{
+		OrigSym:            origSym,
+		ResumeSym:          fl.resumeSym,
+		FrameTypeID:        fl.frameTypeID,
+		HeaderBytes:        fl.HeaderBytes,
+		Size:               fl.Size,
+		Align:              fl.Align,
+		PtrData:            fl.PtrData,
+		PtrBitmap:          fl.PtrBitmap,
+		UseCFrame:          fl.useCFrame,
+		ResumeCold:         fl.ResumeCold(),
+		ResumeMinSize:      fl.ResumeMinSize(),
+		HasLoopSuspend:     fl.HasLoopSuspend(),
+		PostSuspendHasLoop: fl.postSuspendHasLoop,
+		PostSuspendInsts:   fl.postSuspendInsts,
+		NumSites:           len(fl.Sites),
+	}
+}
+
 // LowerInto executes Stage 5 coroutine lowering directly in-place on a mutable
 // working *goir.Package (for the planned shared Stage 4 -> Stage 5 mutable
 // workspace pipeline). Functions proven non-suspending by facts are skipped
