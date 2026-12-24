@@ -55,6 +55,9 @@ func setPowerSave(ps int32) int32
 //go:linkname getPowerSave C.llgo_wifi_get_ps
 func getPowerSave(ps *int32) int32
 
+//go:linkname setMaxTxPower C.llgo_wifi_set_max_tx_power
+func setMaxTxPower(qdbm int32) int32
+
 //go:linkname connect C.llgo_wifi_connect
 func connect() int32
 

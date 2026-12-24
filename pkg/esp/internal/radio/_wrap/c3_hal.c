@@ -141,6 +141,10 @@ int espradio_c3_wifi_set_ps_none(void) {
     return (int)esp_wifi_set_ps(WIFI_PS_NONE);
 }
 
+int espradio_c3_wifi_set_max_tx_power(int qdbm) {
+    return (int)esp_wifi_set_max_tx_power((int8_t)qdbm);
+}
+
 int espradio_c3_wifi_stop(void) {
     return (int)esp_wifi_stop();
 }

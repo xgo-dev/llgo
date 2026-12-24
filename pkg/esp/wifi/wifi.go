@@ -933,6 +933,16 @@ func GetPowerSave() (PowerSaveMode, error) {
 	return PowerSaveMode(ps), nil
 }
 
+// SetMaxTxPower caps the Wi-Fi transmit power. qdbm is esp_wifi_set_max_tx_power's
+// own unit: quarter-dBm, valid range [8, 84] (2..20 dBm). The driver rounds
+// to the nearest PA step ({[8,19]->8, [20,27]->20, [28,33]->28, [34,43]->34,
+// [44,51]->44, [52,55]->52, [56,59]->56, [60,65]->60, [66,71]->66,
+// [72,79]->72, [80,84]->80}). Works any time after Start. The default is the
+// driver's 20 dBm (80) - lowering it cuts TX current on a always-on AP/STA.
+// Errors: ESP_ERR_INVALID_ARG (0x102) out of range, ESP_ERR_WIFI_NOT_INIT
+// (0x3001) before Setup, ESP_ERR_WIFI_NOT_STARTED (0x3002) before Start.
+func SetMaxTxPower(qdbm int32) error { return errOf(setMaxTxPower(qdbm)) }
+
 // Connect calls esp_wifi_connect: a single attempt. Association or
 // handshake failures arrive as EvStaDisconnected with a reason code; the
 // application retries (see the loop in main.go). While the auto-reconnect

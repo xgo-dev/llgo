@@ -398,6 +398,17 @@ func llgo_wifi_get_ps(ps *int32) int32 {
 	return 0
 }
 
+// cSetMaxTxPower caps the PA output: qdbm is in 0.25 dBm units (valid
+// [8, 84] = 2..20 dBm).
+//
+//go:linkname cSetMaxTxPower C.espradio_c3_wifi_set_max_tx_power
+func cSetMaxTxPower(qdbm int32) int32
+
+//export llgo_wifi_set_max_tx_power
+func llgo_wifi_set_max_tx_power(qdbm int32) int32 {
+	return cSetMaxTxPower(qdbm)
+}
+
 //export llgo_wifi_connect
 func llgo_wifi_connect() int32 {
 	return cWiFiConnectInternal()

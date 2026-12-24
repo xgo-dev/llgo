@@ -61,6 +61,11 @@ func getPowerSave(ps *int32) int32 {
 	_ = ps
 	return errUnsupported
 }
+
+func setMaxTxPower(qdbm int32) int32 {
+	_ = qdbm
+	return errUnsupported
+}
 func connect() int32    { return errUnsupported }
 func disconnect() int32 { return errUnsupported }
 func getIP() uint32     { return 0 }

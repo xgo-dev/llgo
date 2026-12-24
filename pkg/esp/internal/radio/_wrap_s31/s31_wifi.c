@@ -442,6 +442,10 @@ int32_t espradio_c3_wifi_set_ps_none(void) {
     return (int32_t)esp_wifi_set_ps(WIFI_PS_NONE);
 }
 
+int32_t espradio_c3_wifi_set_max_tx_power(int32_t qdbm) {
+    return (int32_t)esp_wifi_set_max_tx_power((int8_t)qdbm);
+}
+
 int32_t espradio_c3_wifi_stop(void) {
     s_sta_connected = 0;
     s_tx_enabled = 0;
