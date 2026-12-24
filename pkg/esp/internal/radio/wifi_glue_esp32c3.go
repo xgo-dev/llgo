@@ -536,6 +536,13 @@ func llgo_wifi_heap_spiram_free() uint32 { return 0 }
 
 //export llgo_wifi_poll
 func llgo_wifi_poll(kind *int32, aux *int32, ip *uint32, mac *uint8, aid *uint16) int32 {
+	// the s31 TXQ pump runs on EVERY poll pass, not only on idle ones:
+	// during the connect window the event ring is rarely empty (a
+	// disconnect event per failed attempt), and an evCount-gated pump
+	// would never run (the assoc frames sat unpulled, dc12)
+	if txqPumpHook != nil {
+		txqPumpHook()
+	}
 	evMu.Lock()
 	defer evMu.Unlock()
 	if evOverflowFlag {
@@ -545,16 +552,9 @@ func llgo_wifi_poll(kind *int32, aux *int32, ip *uint32, mac *uint8, aid *uint16
 		}
 		return 1
 	}
-if evCount == 0 {
-	// the idle poll pass doubles as the s31 TXQ pump tick: parked
-	// frames (assoc after the auth response, DHCP/data afterwards)
-	// get their one pull here - the bare-metal boot has no pp-task
-	// TXQ service of its own
-	if txqPumpHook != nil {
-		txqPumpHook()
+	if evCount == 0 {
+		return 0
 	}
-	return 0
-}
 	ev := evRing[evTail]
 	evTail = (evTail + 1) % eventQueueCap
 	evCount--

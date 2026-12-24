@@ -2617,10 +2617,12 @@ int32_t llgo_wifi_txdone_install(void) {
  * state machine. This is what services the assoc frame after the auth
  * response and every DHCP/data frame afterwards. */
 int32_t llgo_txq_pump_poll(void) {
-    extern int is_lmac_idle(void);
-    if (!is_lmac_idle()) {
-        return -1;
-    }
+    static volatile uint32_t s_pump_drains;
+    /* NOTE: no lmacIsIdle gate - the idle flag never clears in this
+     * bare-metal boot and the guard blocked the pump forever (assoc
+     * frames sat unpulled through their whole window, dc12). The poll
+     * context is the pp task's own service cadence; the fresh-only
+     * frame check is the safety net. */
     uint32_t ptx = *(volatile uint32_t *)(uintptr_t)0x2f07ff58u;
     if (ptx < 0x2f000000u || ptx >= 0x2f080000u) {
         return -2;
@@ -2645,6 +2647,10 @@ int32_t llgo_txq_pump_poll(void) {
         d[4] = (d[4] & ~0xc00000u) | 0x800000u;
         ppProcessTxQ((int32_t)q);
         kicked++;
+        if ((s_pump_drains & 31u) == 0u) {
+            ets_printf("[pumppull] q%u drains=%u\n", (unsigned)q,
+                       (unsigned)s_pump_drains);
+        }
     }
     uint32_t cnt_ptr = *(volatile uint32_t *)(uintptr_t)0x2f07ff34u;
     if (cnt_ptr >= 0x2f000000u && cnt_ptr < 0x2f080000u) {
@@ -2656,5 +2662,6 @@ int32_t llgo_txq_pump_poll(void) {
             kicked += 100;
         }
     }
+    s_pump_drains += (uint32_t)kicked;
     return kicked;
 }
