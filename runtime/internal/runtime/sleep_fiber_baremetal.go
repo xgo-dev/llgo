@@ -190,13 +190,61 @@ func baremetalWakeSleepers() bool {
 	return woken
 }
 
+// baremetalIdleMaxTicks caps one idle park. Sleeper deadlines live in the
+// 32-bit wrap-safe tick domain, and every wake recomputes the next deadline,
+// so a far timer deadline simply sleeps in capped chunks (~13 s at 40 MHz).
+const baremetalIdleMaxTicks = uint64(1) << 29
+
+// baremetalNextIdleTicks returns the ticks from now until the earliest
+// pending sleeper or timer deadline (capped at baremetalIdleMaxTicks), or 0
+// when something is already due.
+func baremetalNextIdleTicks(now uint32) uint32 {
+	best := baremetalIdleMaxTicks
+	for s := baremetalSleepers; s != nil; s = s.next {
+		d := int32(s.deadline - now)
+		if d <= 0 {
+			return 0
+		}
+		if uint64(d) < best {
+			best = uint64(d)
+		}
+	}
+	if baremetalTimers != nil {
+		nowNs := BaremetalNanoTime()
+		rate := baremetalClockRate()
+		for t := baremetalTimers; t != nil; t = t.next {
+			dns := t.when - nowNs
+			if dns <= 0 {
+				return 0
+			}
+			if uint64(dns) > baremetalIdleMaxTicks*1000/rate {
+				continue // further out than the cap; best stays capped
+			}
+			tk := uint64(dns) * rate / 1000
+			if tk == 0 {
+				tk = 1
+			}
+			if tk < best {
+				best = tk
+			}
+		}
+	}
+	if best == 0 {
+		return 0
+	}
+	if best > baremetalIdleMaxTicks {
+		best = baremetalIdleMaxTicks
+	}
+	return uint32(best)
+}
+
 // baremetalSleepWait holds the scheduler until the earliest sleeper comes
 // due or a due timer can be dispatched, reporting whether either happened.
 // It returns false with neither sleepers nor timers so the caller keeps its
 // deadlock diagnosis — a pending timer counts as live work and must not
-// fatal. The wait is a plain spin: RV32 baremetal has no timer interrupt to
-// park the hart on, and WFI would sleep until an interrupt that never
-// arrives.
+// fatal. Where a target backend exists (baremetalIdleSleepEnabled, the
+// esp32c3flash SYSTIMER-target wake path), each pass parks the hart in WFI
+// until the earliest deadline; elsewhere the wait stays a plain spin.
 func baremetalSleepWait() bool {
 	for {
 		if baremetalWakeSleepers() {
@@ -207,6 +255,11 @@ func baremetalSleepWait() bool {
 		}
 		if baremetalSleepers == nil && baremetalTimers == nil {
 			return false
+		}
+		if baremetalIdleSleepEnabled {
+			if d := baremetalNextIdleTicks(riscv32Cycle()); d > 0 {
+				baremetalIdleSleep(d)
+			}
 		}
 	}
 }

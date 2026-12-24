@@ -52,19 +52,28 @@ func startSchedTicker() {
 	}()
 }
 
-// waitSchedKick waits up to schedTickerMs (5 ms) or wakes immediately when the
-// C hardware ISR or a throttled yield sets the kick flag. No Go channel ops
-// are ever touched from ISR context.
+// waitSchedKick waits up to schedTickerMs (2 ms) or wakes when a throttled
+// yield sets the kick flag. No Go channel ops are ever touched from ISR
+// context. The wait sleeps in short chunks instead of spinning with
+// Gosched: sleeping parks this goroutine so the baremetal scheduler can
+// reach its WFI idle wait between pumps, while the chunk bound keeps the
+// kick response under ~0.5 ms.
 func waitSchedKick() {
+	const kickPollUs = 500
 	deadline := timeUsNow() + schedTickerMs*1000
 	for {
 		if cTakeKick() != 0 {
 			return
 		}
-		if timeUsNow() >= deadline {
+		now := timeUsNow()
+		if now >= deadline {
 			return
 		}
-		runtime.Gosched()
+		rem := deadline - now
+		if rem > kickPollUs {
+			rem = kickPollUs
+		}
+		time.Sleep(time.Duration(rem) * time.Microsecond)
 	}
 }
 
