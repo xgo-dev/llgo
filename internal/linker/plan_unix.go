@@ -50,7 +50,7 @@ func planDarwin(cfg Config, tools toolchain.NativeToolchain) *Plan {
 	var tool string
 	if !directLD {
 		tool = cmp.Or(tools.Clang, "clang")
-		if platform != "macos" {
+		if platform != "macos" && isClangDriver(tool) {
 			args = append(args, "--target="+effectiveTriple(cfg.Target))
 		}
 	}
@@ -110,7 +110,7 @@ func planLinux(cfg Config, tools toolchain.NativeToolchain) *Plan {
 		}
 	} else {
 		tool = cmp.Or(tools.Clang, "clang")
-		if triple := effectiveTriple(cfg.Target); triple != "" {
+		if triple := effectiveTriple(cfg.Target); triple != "" && isClangDriver(tool) {
 			args = append(args, "--target="+triple)
 		}
 	}

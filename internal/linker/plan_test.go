@@ -294,6 +294,22 @@ func TestPlanLinkLinuxCrossAndLDFlags(t *testing.T) {
 	if slices.Contains(bfd.Args, "-Wl,-z,pack-relative-relocs") || slices.Contains(bfd.Args, "-Wl,--icf=safe") {
 		t.Fatalf("unexpected lld-only flags for bfd linker: %v", bfd.Args)
 	}
+
+	// Non-clang driver (e.g. /usr/bin/cc -> GCC on Linux) must omit Clang-only --target=.
+	gccPlan, err := PlanLink(Config{
+		Target: &target.Spec{GOOS: "linux", GOARCH: "amd64"},
+		Tools:  &toolchain.NativeToolchain{Clang: "/usr/bin/cc", Linker: "bfd"},
+		Output: "app", Inputs: []Input{{Path: "main.o"}},
+	})
+	if err != nil {
+		t.Fatalf("PlanLink gcc cc: %v", err)
+	}
+	assertContainsAll(t, gccPlan.Args, "-fuse-ld=bfd", "-Wl,--gc-sections")
+	for _, a := range gccPlan.Args {
+		if strings.HasPrefix(a, "--target=") {
+			t.Fatalf("non-clang driver %q must not receive Clang-only %q: %v", gccPlan.Tool, a, gccPlan.Args)
+		}
+	}
 }
 
 func TestPlanLinkWindowsWasmEmbeddedArchive(t *testing.T) {
