@@ -1,0 +1,332 @@
+package dag
+
+import (
+	"fmt"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"slices"
+	"strings"
+
+	"github.com/xgo-dev/llgo/build"
+	"github.com/xgo-dev/llgo/internal/backend"
+	"github.com/xgo-dev/llgo/internal/coro"
+	"github.com/xgo-dev/llgo/internal/linker"
+	"github.com/xgo-dev/llgo/internal/lower"
+	"github.com/xgo-dev/llgo/internal/runtime/gc"
+	"github.com/xgo-dev/llgo/packages"
+	"github.com/xgo-dev/llgo/target"
+	"github.com/xgo-dev/llgo/toolchain"
+)
+
+func (d *Driver) effectiveDiskCache(overrideDir string) (*DiskCache, error) {
+	clean := strings.TrimSpace(overrideDir)
+	if clean == "" || filepath.Clean(clean) == d.diskCache.Dir() {
+		return d.diskCache, nil
+	}
+	return OpenDiskCache(clean, DiskCacheOptions{Verify: d.diskCache.verify})
+}
+
+func (d *Driver) resolveTarget(explicit *target.Spec) (*target.Spec, error) {
+	if explicit != nil {
+		return explicit, nil
+	}
+	d.tcMu.Lock()
+	defer d.tcMu.Unlock()
+	if d.defaultTgt != nil {
+		return d.defaultTgt, nil
+	}
+	spec, err := target.Resolve("", "", "")
+	if err != nil {
+		return nil, err
+	}
+	d.defaultTgt = spec
+	return spec, nil
+}
+
+func (d *Driver) resolveGoToolchain(cfg build.Config) (*toolchain.GoToolchain, error) {
+	if cfg.Toolchain != nil && cfg.Toolchain.Go != nil {
+		return cfg.Toolchain.Go, nil
+	}
+	d.tcMu.Lock()
+	defer d.tcMu.Unlock()
+	if d.goTC != nil {
+		return d.goTC, nil
+	}
+	goTC, err := toolchain.ResolveGo(toolchain.GoOptions{})
+	if err != nil {
+		return nil, err
+	}
+	d.goTC = goTC
+	return goTC, nil
+}
+
+func (d *Driver) resolveNativeToolchain(cfg build.Config, spec *target.Spec, cacheDir string) (*toolchain.NativeToolchain, error) {
+	if cfg.Toolchain != nil && cfg.Toolchain.Native != nil {
+		return cfg.Toolchain.Native, nil
+	}
+	cleanCacheDir := ""
+	if cacheDir != "" {
+		cleanCacheDir = filepath.Clean(cacheDir)
+	}
+	key := spec.GOOS + "/" + spec.GOARCH + "/" + spec.Triple + "\x00" + cleanCacheDir
+	d.tcMu.Lock()
+	if nt, ok := d.nativeByID[key]; ok {
+		d.tcMu.Unlock()
+		return nt, nil
+	}
+	if nt, ok := d.nativeByID["default"]; ok {
+		d.tcMu.Unlock()
+		return nt, nil
+	}
+	d.tcMu.Unlock()
+
+	nt, err := toolchain.ResolveNative(toolchain.NativeOptions{Target: spec, CacheDir: cleanCacheDir})
+	if err != nil {
+		// Allow an uncached clang-only fallback only for host native builds
+		// when llvm-config is absent (e.g. minimal CI environments with clang
+		// on PATH). Never cache degraded fallbacks so subsequent builds retry
+		// full native toolchain resolution.
+		if spec.GOOS == runtime.GOOS && spec.GOARCH == runtime.GOARCH {
+			if clang, cerr := d.resolveClangPath(nil); cerr == nil {
+				fallback := &toolchain.NativeToolchain{Clang: clang}
+				if spec.IsDarwin() {
+					if out, xerr := exec.Command("xcrun", "--show-sdk-path").Output(); xerr == nil {
+						fallback.SDKPath = strings.TrimSpace(string(out))
+					}
+					fallback.Linker = "/usr/bin/ld"
+				}
+				return fallback, nil
+			}
+		}
+		return nil, err
+	}
+
+	d.tcMu.Lock()
+	d.nativeByID[key] = nt
+	d.tcMu.Unlock()
+	return nt, nil
+}
+
+func (d *Driver) resolveClangPath(native *toolchain.NativeToolchain) (string, error) {
+	return resolveClangFromConfig(d.clangPath, native)
+}
+
+func resolveOutputPath(cfg build.Config, spec *target.Spec, entry *packages.GraphNode) (string, error) {
+	var p string
+	if cfg.OutputPath != "" {
+		if filepath.IsAbs(cfg.OutputPath) || cfg.Dir == "" {
+			p = cfg.OutputPath
+		} else {
+			p = filepath.Join(cfg.Dir, cfg.OutputPath)
+		}
+	} else {
+		name := "a.out"
+		if entry != nil {
+			if base := filepath.Base(entry.Dir); base != "" && base != "." && base != string(filepath.Separator) {
+				name = base
+			}
+		}
+		if spec != nil && spec.IsWindows() && !strings.HasSuffix(strings.ToLower(name), ".exe") {
+			name += ".exe"
+		}
+		if cfg.Dir != "" {
+			p = filepath.Join(cfg.Dir, name)
+		} else {
+			p = name
+		}
+	}
+	abs, err := filepath.Abs(p)
+	if err != nil {
+		return "", fmt.Errorf("dag: resolve output path %q: %w", p, err)
+	}
+	return abs, nil
+}
+
+func toBackendOptLevel(l build.OptLevel) backend.OptLevel {
+	switch l {
+	case build.OptO0:
+		return backend.OptO0
+	case build.OptO1:
+		return backend.OptO1
+	case build.OptO2:
+		return backend.OptO2
+	case build.OptO3:
+		return backend.OptO3
+	case build.OptOs:
+		return backend.OptOs
+	case build.OptOz:
+		return backend.OptOz
+	default:
+		return backend.OptO0
+	}
+}
+
+func toLinkerBuildMode(m build.BuildMode) linker.BuildMode {
+	switch m {
+	case build.ModeCArchive:
+		return linker.BuildModeCArchive
+	case build.ModeCShared:
+		return linker.BuildModeCShared
+	case build.ModePlugin:
+		return linker.BuildModePlugin
+	default:
+		return linker.BuildModeExe
+	}
+}
+
+func toLinkerLTOMode(lto string) linker.LTOMode {
+	switch strings.ToLower(strings.TrimSpace(lto)) {
+	case "thin":
+		return linker.LTOThin
+	case "full":
+		return linker.LTOFull
+	default:
+		return linker.LTOOff
+	}
+}
+
+func parseGCProfile(explicit string, spec *target.Spec) (gc.Profile, string, error) {
+	name := strings.ToLower(strings.TrimSpace(explicit))
+	if name == "" && spec != nil {
+		name = strings.ToLower(strings.TrimSpace(spec.GC))
+	}
+	switch name {
+	case "", "precise":
+		return gc.ProfilePrecise, "precise", nil
+	case "linear":
+		return gc.ProfileLinear, "linear", nil
+	case "tiny":
+		return gc.ProfileTiny, "tiny", nil
+	case "nogc":
+		return gc.ProfileNoGC, "nogc", nil
+	case "bdwgc":
+		return gc.ProfileBDWGC, "bdwgc", nil
+	case "arena":
+		return gc.ProfileArena, "arena", nil
+	default:
+		return gc.ProfilePrecise, "", fmt.Errorf("dag: unsupported GC profile %q", name)
+	}
+}
+
+func makeLowerOptions(
+	spec *target.Spec,
+	goVersion string,
+	gcProf gc.Profile,
+	debugInfo bool,
+	overrides map[string]string,
+) lower.Options {
+	return lower.Options{
+		Target:          spec,
+		GoVersion:       goVersion,
+		GCCaps:          gcProf.Caps(),
+		DebugInfo:       debugInfo,
+		StringOverrides: overrides,
+	}
+}
+
+func parseCoroMode(explicit string, spec *target.Spec) (coro.Mode, error) {
+	m := strings.ToLower(strings.TrimSpace(explicit))
+	if m == "" && spec != nil {
+		m = strings.ToLower(strings.TrimSpace(spec.Scheduler))
+	}
+	switch m {
+	case "", "stackless":
+		return coro.ModeStackless, nil
+	case "stackful":
+		return coro.ModeStackful, nil
+	case "pthread":
+		return coro.ModePthread, nil
+	default:
+		return coro.ModeStackless, fmt.Errorf("dag: unsupported coro mode %q", m)
+	}
+}
+
+func parseLTOMode(lto string) (bool, error) {
+	switch strings.ToLower(strings.TrimSpace(lto)) {
+	case "", "off":
+		return false, nil
+	case "thin", "full":
+		return true, nil
+	default:
+		return false, fmt.Errorf("dag: unsupported LTO mode %q (expected off|thin|full)", lto)
+	}
+}
+
+func makeBackendOptions(spec *target.Spec, cfg build.Config, ltoEnabled, emitIR, emitArtifact bool) backend.Options {
+	return backend.Options{
+		Target:      spec,
+		OptLevel:    toBackendOptLevel(cfg.OptLevel),
+		EmitIR:      emitIR,
+		EmitObject:  emitArtifact && !ltoEnabled,
+		EmitBitcode: emitArtifact && ltoEnabled,
+		DebugInfo:   cfg.DebugInfo,
+		Race:        cfg.Race,
+		ASan:        cfg.ASan,
+		LLVMPGO:     cfg.LLVMPGO,
+	}
+}
+
+func appendUniqueStrings(dst []string, items ...string) []string {
+	for _, it := range items {
+		if it != "" && !slices.Contains(dst, it) {
+			dst = append(dst, it)
+		}
+	}
+	return dst
+}
+
+func computeTransitiveDeps(
+	topo []*packages.GraphNode,
+	pkgPathByID map[string]string,
+	nodeByPkg map[string]*packages.GraphNode,
+) map[string][]string {
+	out := make(map[string][]string, len(topo))
+	for _, n := range topo {
+		p := pkgPathByID[n.ID]
+		seen := make(map[string]struct{})
+		var visit func(cur *packages.GraphNode)
+		visit = func(cur *packages.GraphNode) {
+			for _, depID := range cur.Imports {
+				dp, ok := pkgPathByID[depID]
+				if !ok || dp == p {
+					continue
+				}
+				if _, dup := seen[dp]; dup {
+					continue
+				}
+				seen[dp] = struct{}{}
+				if dn := nodeByPkg[dp]; dn != nil {
+					visit(dn)
+				}
+			}
+		}
+		visit(n)
+		list := make([]string, 0, len(seen))
+		for dp := range seen {
+			list = append(list, dp)
+		}
+		slices.Sort(list)
+		out[p] = list
+	}
+	return out
+}
+
+func hasSpecializableImport(graph *packages.Graph, entry *packages.GraphNode) bool {
+	if entry == nil {
+		return false
+	}
+	for _, depID := range entry.Imports {
+		p := depID
+		if graph != nil {
+			if dn := graph.Node(depID); dn != nil && dn.PkgPath != "" {
+				p = dn.PkgPath
+			}
+		}
+		switch p {
+		case "fmt", "encoding/binary", "encoding/json":
+			return true
+		}
+	}
+	return false
+}

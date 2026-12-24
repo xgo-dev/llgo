@@ -50,6 +50,57 @@ func TestBuildExecArgsFormatting(t *testing.T) {
 	}
 }
 
+func TestBuildExecArgsForwardsFullTargetConfig(t *testing.T) {
+	spec := &target.Spec{
+		Name:        "wasi-custom",
+		GOOS:        "wasip1",
+		GOARCH:      "wasm",
+		Triple:      "wasm64-unknown-wasip1",
+		CPU:         "generic",
+		Features:    "+bulk-memory,+simd128",
+		GC:          "linear",
+		Scheduler:   "stackless",
+		WasmProfile: "j64",
+	}
+	args := buildExecArgs("build", Config{
+		OutputPath: "/tmp/app.wasm",
+		Target:     spec,
+		OptLevel:   OptOz,
+	}, []string{"."})
+
+	for _, flag := range []string{
+		"-target=wasi-custom",
+		"-triple=wasm64-unknown-wasip1",
+		"-cpu=generic",
+		"-features=+bulk-memory,+simd128",
+		"-wasm-profile=j64",
+		"-gc=linear",
+		"-coro=stackless",
+	} {
+		if !slices.Contains(args, flag) {
+			t.Fatalf("buildExecArgs missing %q in %q", flag, args)
+		}
+	}
+
+	// Explicit Config.GCProfile / Config.CoroMode override Target defaults without duplicates.
+	overrideArgs := buildExecArgs("build", Config{
+		Target:    spec,
+		GCProfile: "nogc",
+		CoroMode:  "stackful",
+	}, []string{"."})
+	if !slices.Contains(overrideArgs, "-gc=nogc") || slices.Contains(overrideArgs, "-gc=linear") {
+		t.Fatalf("expected explicit GCProfile override without duplicate, got %q", overrideArgs)
+	}
+	if !slices.Contains(overrideArgs, "-coro=stackful") || slices.Contains(overrideArgs, "-coro=stackless") {
+		t.Fatalf("expected explicit CoroMode override without duplicate, got %q", overrideArgs)
+	}
+
+	env := buildExecEnv(Config{Target: spec})
+	if !slices.Contains(env, "GOOS=wasip1") || !slices.Contains(env, "GOARCH=wasm") {
+		t.Fatalf("expected GOOS/GOARCH in env, got %v", env)
+	}
+}
+
 // TestExecDriverHelperProcess acts as a deterministic fake `llgo` binary when
 // invoked by TestExecDriverBuildAndTest with LLGO_BUILD_EXEC_HELPER=1.
 func TestExecDriverHelperProcess(t *testing.T) {

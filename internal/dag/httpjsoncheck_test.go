@@ -86,7 +86,7 @@ func TestLDFlagsXStockGoBaseline(t *testing.T) {
 	}
 
 	dir := t.TempDir()
-	cacheDir := t.TempDir()
+	cacheDir := filepath.Join(t.TempDir(), "cache")
 	if err := os.WriteFile(filepath.Join(dir, "go.mod"), []byte("module example.com/xcheck\n\ngo 1.24\n"), 0o644); err != nil {
 		t.Fatalf("write go.mod: %v", err)
 	}
