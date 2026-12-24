@@ -1,0 +1,194 @@
+package build
+
+import (
+	"context"
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"runtime"
+	"slices"
+	"strings"
+	"testing"
+
+	"github.com/xgo-dev/llgo/target"
+)
+
+func TestBuildExecArgsFormatting(t *testing.T) {
+	args := buildExecArgs("build", Config{
+		OutputPath: "/tmp/app",
+		OptLevel:   OptO2,
+		Mode:       ModeCShared,
+		LTO:        "thin",
+		CoroMode:   "stackless",
+		GCProfile:  "precise",
+		BuildTags:  []string{"alpha", "beta"},
+		LDFlags:    []string{"-X", "example.com/dep.Version=1.2"},
+		CacheDir:   "/tmp/cache",
+		DebugTrace: "/tmp/trace.json",
+		DebugInfo:  true,
+		Jobs:       4,
+	}, []string{"./cmd/demo"})
+
+	want := []string{
+		"build",
+		"-o", "/tmp/app",
+		"-O2",
+		"-buildmode=c-shared",
+		"-lto=thin",
+		"-coro=stackless",
+		"-gc=precise",
+		"-tags=alpha,beta",
+		"-ldflags=-X example.com/dep.Version=1.2",
+		"-cache-dir=/tmp/cache",
+		"-debug-trace=/tmp/trace.json",
+		"-g",
+		"-j=4",
+		"./cmd/demo",
+	}
+	if !slices.Equal(args, want) {
+		t.Fatalf("buildExecArgs mismatch:\ngot:  %q\nwant: %q", args, want)
+	}
+}
+
+// TestExecDriverHelperProcess acts as a deterministic fake `llgo` binary when
+// invoked by TestExecDriverBuildAndTest with LLGO_BUILD_EXEC_HELPER=1.
+func TestExecDriverHelperProcess(t *testing.T) {
+	if os.Getenv("LLGO_BUILD_EXEC_HELPER") != "1" {
+		return
+	}
+	// Strip Go test binary args up to "--".
+	sep := slices.Index(os.Args, "--")
+	if sep < 0 || sep+1 >= len(os.Args) {
+		os.Exit(2)
+	}
+	args := os.Args[sep+1:]
+	if recFile := os.Getenv("LLGO_EXEC_RECORD"); recFile != "" {
+		payload, _ := json.Marshal(struct {
+			Args   []string `json:"args"`
+			GOOS   string   `json:"goos"`
+			GOARCH string   `json:"goarch"`
+		}{
+			Args:   args,
+			GOOS:   os.Getenv("GOOS"),
+			GOARCH: os.Getenv("GOARCH"),
+		})
+		_ = os.WriteFile(recFile, payload, 0o644)
+	}
+	if os.Getenv("LLGO_EXEC_FAIL") == "1" {
+		_, _ = os.Stderr.WriteString("simulated compile failure\n")
+		os.Exit(1)
+	}
+	for i := 0; i < len(args); i++ {
+		if args[i] == "-o" && i+1 < len(args) {
+			_ = os.WriteFile(args[i+1], []byte("fake-elf-payload"), 0o755)
+		}
+		if trace, ok := strings.CutPrefix(args[i], "-debug-trace="); ok {
+			_ = os.WriteFile(trace, []byte(`{"traceEvents":[]}`), 0o644)
+		}
+	}
+	_, _ = os.Stdout.WriteString("PASS\n")
+	os.Exit(0)
+}
+
+func writeExecWrapperScript(t *testing.T, testBin string) string {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX wrapper script test skipped on windows")
+	}
+	wrapper := filepath.Join(t.TempDir(), "fake-llgo")
+	script := "#!/bin/sh\nexec \"" + testBin + "\" -test.run=^TestExecDriverHelperProcess$ -- \"$@\"\n"
+	if err := os.WriteFile(wrapper, []byte(script), 0o755); err != nil {
+		t.Fatalf("write wrapper: %v", err)
+	}
+	return wrapper
+}
+
+func TestExecDriverBuildAndTest(t *testing.T) {
+	if runtime.GOARCH == "wasm" {
+		t.Skip("subprocess execution unavailable under wasm")
+	}
+	testBin, err := os.Executable()
+	if err != nil {
+		t.Fatalf("os.Executable: %v", err)
+	}
+	fakeLLGO := writeExecWrapperScript(t, testBin)
+	workDir := t.TempDir()
+	recFile := filepath.Join(workDir, "record.json")
+	outFile := filepath.Join(workDir, "hello")
+	traceFile := filepath.Join(workDir, "trace.json")
+
+	t.Setenv("LLGO_BUILD_EXEC_HELPER", "1")
+	t.Setenv("LLGO_EXEC_RECORD", recFile)
+
+	spec, err := target.Resolve("linux", "amd64", "")
+	if err != nil {
+		t.Fatalf("target.Resolve: %v", err)
+	}
+
+	sess, err := NewSession(Config{
+		Dir:        workDir,
+		OutputPath: outFile,
+		Target:     spec,
+		Driver:     ExecDriver(fakeLLGO),
+		OptLevel:   OptO2,
+		BuildTags:  []string{"custom"},
+		LDFlags:    []string{"-X", "example.com/app/dep.Version=A"},
+		DebugTrace: traceFile,
+	})
+	if err != nil {
+		t.Fatalf("NewSession: %v", err)
+	}
+	defer sess.Close()
+
+	res, err := sess.Build(context.Background(), ".")
+	if err != nil {
+		t.Fatalf("Session.Build failed: %v", err)
+	}
+	if res.OutputPath != outFile {
+		t.Fatalf("OutputPath = %q, want %q", res.OutputPath, outFile)
+	}
+	if res.Size == nil || res.Size.Total == 0 {
+		t.Fatalf("expected populated SizeReport, got %+v", res.Size)
+	}
+
+	rawRec, err := os.ReadFile(recFile)
+	if err != nil {
+		t.Fatalf("read record: %v", err)
+	}
+	var got struct {
+		Args   []string `json:"args"`
+		GOOS   string   `json:"goos"`
+		GOARCH string   `json:"goarch"`
+	}
+	if err := json.Unmarshal(rawRec, &got); err != nil {
+		t.Fatalf("unmarshal record: %v", err)
+	}
+	if got.GOOS != "linux" || got.GOARCH != "amd64" {
+		t.Fatalf("env target = %s/%s, want linux/amd64", got.GOOS, got.GOARCH)
+	}
+	if !slices.Contains(got.Args, "-O2") || !slices.Contains(got.Args, "-tags=custom") ||
+		!slices.Contains(got.Args, "-ldflags=-X example.com/app/dep.Version=A") {
+		t.Fatalf("missing expected flags in %q", got.Args)
+	}
+
+	// Test subcommand invocation.
+	tRes, err := sess.Test(context.Background(), "./pkg1", "./pkg2")
+	if err != nil {
+		t.Fatalf("Session.Test failed: %v", err)
+	}
+	if len(tRes) != 2 || !tRes[0].Passed || !tRes[1].Passed {
+		t.Fatalf("unexpected TestResults: %+v", tRes)
+	}
+
+	// Failure propagation & context cancellation.
+	t.Setenv("LLGO_EXEC_FAIL", "1")
+	if _, err := sess.Build(context.Background(), "."); err == nil || !strings.Contains(err.Error(), "simulated compile failure") {
+		t.Fatalf("expected propagated compile error, got %v", err)
+	}
+
+	cancelCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := sess.Build(cancelCtx, "."); err == nil {
+		t.Fatal("expected error for canceled context")
+	}
+}

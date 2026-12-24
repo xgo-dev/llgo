@@ -1,0 +1,250 @@
+package build
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+	"strings"
+)
+
+type execDriver struct {
+	llgoBin string
+}
+
+// ExecDriver returns a pure-Go Driver that invokes an external `llgo` binary
+// (`llgo build` / `llgo test`), keeping CGo and LLVM strictly out of the
+// public `build` package's transitive dependency closure.
+func ExecDriver(llgoBin string) Driver {
+	return &execDriver{llgoBin: strings.TrimSpace(llgoBin)}
+}
+
+func (d *execDriver) resolveBin() (string, error) {
+	bin := d.llgoBin
+	if bin == "" {
+		bin = "llgo"
+	}
+	if filepath.IsAbs(bin) || strings.ContainsRune(bin, filepath.Separator) {
+		if _, err := os.Stat(bin); err != nil {
+			return "", fmt.Errorf("build: llgo binary %q: %w", bin, err)
+		}
+		return bin, nil
+	}
+	resolved, err := exec.LookPath(bin)
+	if err != nil {
+		return "", fmt.Errorf("build: locate %q on PATH: %w", bin, err)
+	}
+	return resolved, nil
+}
+
+func optLevelFlag(level OptLevel) string {
+	switch level {
+	case OptO0:
+		return "-O0"
+	case OptO1:
+		return "-O1"
+	case OptO2:
+		return "-O2"
+	case OptO3:
+		return "-O3"
+	case OptOs:
+		return "-Os"
+	case OptOz:
+		return "-Oz"
+	default:
+		return "-O0"
+	}
+}
+
+func buildModeFlag(mode BuildMode) string {
+	switch mode {
+	case ModeCArchive:
+		return "c-archive"
+	case ModeCShared:
+		return "c-shared"
+	case ModePlugin:
+		return "plugin"
+	default:
+		return ""
+	}
+}
+
+func buildExecArgs(subcmd string, cfg Config, patterns []string) []string {
+	args := make([]string, 0, 16+len(patterns))
+	args = append(args, subcmd)
+
+	if subcmd == "build" && cfg.OutputPath != "" {
+		args = append(args, "-o", cfg.OutputPath)
+	}
+	args = append(args, optLevelFlag(cfg.OptLevel))
+
+	if bm := buildModeFlag(cfg.Mode); bm != "" {
+		args = append(args, "-buildmode="+bm)
+	}
+	if cfg.LTO != "" {
+		args = append(args, "-lto="+cfg.LTO)
+	}
+	if cfg.CoroMode != "" {
+		args = append(args, "-coro="+cfg.CoroMode)
+	}
+	if cfg.GCProfile != "" {
+		args = append(args, "-gc="+cfg.GCProfile)
+	}
+	if len(cfg.BuildTags) > 0 {
+		args = append(args, "-tags="+strings.Join(cfg.BuildTags, ","))
+	}
+	if len(cfg.LDFlags) > 0 {
+		args = append(args, "-ldflags="+strings.Join(cfg.LDFlags, " "))
+	}
+	if cfg.CacheDir != "" {
+		args = append(args, "-cache-dir="+cfg.CacheDir)
+	}
+	if cfg.DebugTrace != "" {
+		args = append(args, "-debug-trace="+cfg.DebugTrace)
+	}
+	if cfg.DebugInfo {
+		args = append(args, "-g")
+	}
+	if cfg.Race {
+		args = append(args, "-race")
+	}
+	if cfg.ASan {
+		args = append(args, "-asan")
+	}
+	if cfg.Cover && subcmd == "test" {
+		args = append(args, "-cover")
+	}
+	if cfg.PGOProfile != "" {
+		args = append(args, "-pgo="+cfg.PGOProfile)
+	}
+	if cfg.LLVMPGO != "" {
+		args = append(args, "-llvmpgo="+cfg.LLVMPGO)
+	}
+	if cfg.Jobs > 0 {
+		args = append(args, "-j="+strconv.Itoa(cfg.Jobs))
+	}
+
+	if len(patterns) == 0 {
+		args = append(args, ".")
+	} else {
+		args = append(args, patterns...)
+	}
+	return args
+}
+
+func buildExecEnv(cfg Config) []string {
+	env := os.Environ()
+	if cfg.Target != nil {
+		if cfg.Target.GOOS != "" {
+			env = setEnvVar(env, "GOOS", cfg.Target.GOOS)
+		}
+		if cfg.Target.GOARCH != "" {
+			env = setEnvVar(env, "GOARCH", cfg.Target.GOARCH)
+		}
+	}
+	return env
+}
+
+func setEnvVar(env []string, key, val string) []string {
+	prefix := key + "="
+	for i, kv := range env {
+		if strings.HasPrefix(kv, prefix) {
+			env[i] = prefix + val
+			return env
+		}
+	}
+	return append(env, prefix+val)
+}
+
+func (d *execDriver) Build(ctx context.Context, cfg Config, patterns ...string) (*Result, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if len(cfg.Overlay) > 0 {
+		return nil, errors.New("build: ExecDriver does not support in-memory Config.Overlay (use an in-process dag.Driver)")
+	}
+	bin, err := d.resolveBin()
+	if err != nil {
+		return nil, err
+	}
+
+	args := buildExecArgs("build", cfg, patterns)
+	cmd := exec.CommandContext(ctx, bin, args...)
+	cmd.Dir = cfg.Dir
+	cmd.Env = buildExecEnv(cfg)
+	var combined bytes.Buffer
+	cmd.Stdout = &combined
+	cmd.Stderr = &combined
+	if err := cmd.Run(); err != nil {
+		msg := strings.TrimSpace(combined.String())
+		if msg != "" {
+			return nil, fmt.Errorf("build: %s build failed: %w\n%s", bin, err, msg)
+		}
+		return nil, fmt.Errorf("build: %s build failed: %w", bin, err)
+	}
+
+	outPath := cfg.OutputPath
+	if outPath != "" && !filepath.IsAbs(outPath) && cfg.Dir != "" {
+		outPath = filepath.Join(cfg.Dir, outPath)
+	}
+	res := &Result{OutputPath: outPath}
+	if outPath != "" {
+		if info, serr := os.Stat(outPath); serr == nil && info.Mode().IsRegular() {
+			res.Size = &SizeReport{
+				Path:  outPath,
+				Total: uint64(info.Size()),
+			}
+		}
+	}
+	return res, nil
+}
+
+func (d *execDriver) Test(ctx context.Context, cfg Config, patterns ...string) ([]*TestResult, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if len(cfg.Overlay) > 0 {
+		return nil, errors.New("build: ExecDriver does not support in-memory Config.Overlay (use an in-process dag.Driver)")
+	}
+	bin, err := d.resolveBin()
+	if err != nil {
+		return nil, err
+	}
+
+	if len(patterns) == 0 {
+		patterns = []string{"."}
+	}
+	results := make([]*TestResult, 0, len(patterns))
+	for _, pat := range patterns {
+		args := buildExecArgs("test", cfg, []string{pat})
+		cmd := exec.CommandContext(ctx, bin, args...)
+		cmd.Dir = cfg.Dir
+		cmd.Env = buildExecEnv(cfg)
+		out, runErr := cmd.CombinedOutput()
+		tr := &TestResult{
+			PkgPath: pat,
+			Passed:  runErr == nil,
+			Output:  out,
+		}
+		results = append(results, tr)
+		if runErr != nil {
+			var exitErr *exec.ExitError
+			if !errors.As(runErr, &exitErr) {
+				return results, fmt.Errorf("build: %s test %s failed: %w", bin, pat, runErr)
+			}
+		}
+	}
+	return results, nil
+}
+
+func (d *execDriver) Close() error { return nil }
