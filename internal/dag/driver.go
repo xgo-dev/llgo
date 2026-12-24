@@ -455,7 +455,7 @@ func (d *Driver) BuildWithMetrics(
 		}
 		initArgsEnvSym := ""
 		if !prepared.spec.IsWasm() && slices.Contains(prepared.reachableOrder, "runtime") {
-			if _, hasRtOverlay := prepared.effectiveOverlay[filepath.Join(prepared.goTC.GOROOT, "src", "runtime", "stdlib_hooks.go")]; hasRtOverlay {
+			if _, hasRtOverlay := prepared.effectiveOverlay[filepath.Join(prepared.goTC.GOROOT, "src", "runtime", "llgo_overlay_stdlib_hooks.go")]; hasRtOverlay {
 				initArgsEnvSym = "runtime.initArgsEnv"
 			}
 		}
