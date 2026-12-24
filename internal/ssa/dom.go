@@ -20,6 +20,8 @@ type DomTree struct {
 	rpoIndex     []int32
 	idom         []BlockID
 	children     [][]BlockID
+	tin          []int32
+	tout         []int32
 	frontierOnce sync.Once
 	frontier     atomic.Pointer[frontierTable] // Populated lazily by ComputeFrontiers
 }
@@ -38,6 +40,8 @@ func BuildDomTreeWithCache(f FuncView, cache *Cache) *DomTree {
 		rpoIndex: make([]int32, n),
 		idom:     make([]BlockID, n),
 		children: make([][]BlockID, n),
+		tin:      make([]int32, n),
+		tout:     make([]int32, n),
 	}
 	for i := range n {
 		dt.rpoIndex[i] = -1
@@ -133,6 +137,33 @@ func BuildDomTreeWithCache(f FuncView, cache *Cache) *DomTree {
 	for i := range dt.children {
 		dt.children[i] = slices.Clip(dt.children[i])
 	}
+
+	// Compute Euler tour timestamps (tin/tout) over the dominator tree so
+	// Dominates(a, b) executes in O(1) without walking idom chains.
+	type domFrame struct {
+		b     BlockID
+		child int
+	}
+	domStack := make([]domFrame, 0, 32)
+	var timer int32
+	timer++
+	dt.tin[entry] = timer
+	domStack = append(domStack, domFrame{b: entry})
+	for len(domStack) > 0 {
+		tos := len(domStack) - 1
+		b := domStack[tos].b
+		ch := dt.children[b]
+		if idx := domStack[tos].child; idx < len(ch) {
+			domStack[tos].child++
+			c := ch[idx]
+			timer++
+			dt.tin[c] = timer
+			domStack = append(domStack, domFrame{b: c})
+			continue
+		}
+		dt.tout[b] = timer
+		domStack = domStack[:tos]
+	}
 	return dt
 }
 
@@ -140,34 +171,15 @@ func (d *DomTree) RPO() []BlockID               { return d.rpo }
 func (d *DomTree) IDom(b BlockID) BlockID       { return d.idom[b] }
 func (d *DomTree) Children(b BlockID) []BlockID { return d.children[b] }
 
-// Dominates reports whether reachable block a dominates reachable block b.
+// Dominates reports whether reachable block a dominates reachable block b in O(1).
 func (d *DomTree) Dominates(a, b BlockID) bool {
 	if d == nil || uint64(a) >= uint64(len(d.rpoIndex)) || uint64(b) >= uint64(len(d.rpoIndex)) {
 		return false
 	}
-	ra := d.rpoIndex[a]
-	rb := d.rpoIndex[b]
-	if ra < 0 || rb < 0 {
+	if d.rpoIndex[a] < 0 || d.rpoIndex[b] < 0 {
 		return false
 	}
-	if a == b {
-		return true
-	}
-	if ra > rb {
-		return false
-	}
-	cur := b
-	for cur != a {
-		next := d.idom[cur]
-		if next == NoBlock || next == cur {
-			return false
-		}
-		if d.rpoIndex[next] < ra {
-			return false
-		}
-		cur = next
-	}
-	return true
+	return d.tin[a] <= d.tin[b] && d.tout[b] <= d.tout[a]
 }
 
 // Frontier returns the dominance frontier of block b (populated by ComputeFrontiers).

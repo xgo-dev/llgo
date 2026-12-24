@@ -178,7 +178,7 @@ func (e *emitter) emitTypeDescriptor(t goir.Type) error {
 		gcDataSym = sym + "$gcdata"
 		e.addGlobalIfNew(lir.Global{
 			Sym: gcDataSym, TypeID: e.cgu.AddArrayType(e.i8T, int64(len(bitmap))),
-			Linkage: lir.LinkPrivate, Vis: lir.VisHidden, Const: true, Align: 1, Data: bitmap,
+			Linkage: lir.LinkOnceODR, Vis: lir.VisHidden, Const: true, Align: 1, Data: bitmap,
 		})
 	}
 
@@ -261,7 +261,7 @@ func (e *emitter) emitStructFields(typeSym string, t goir.Type) string {
 	}
 	e.addGlobalIfNew(lir.Global{
 		Sym: fieldsSym, TypeID: e.cgu.AddArrayType(e.fieldEntryT, int64(n)),
-		Linkage: lir.LinkPrivate, Vis: lir.VisHidden, Const: true, Align: int32(ws), Data: data, Relocs: relocs,
+		Linkage: lir.LinkOnceODR, Vis: lir.VisHidden, Const: true, Align: int32(ws), Data: data, Relocs: relocs,
 	})
 	return fieldsSym
 }
@@ -288,7 +288,7 @@ func (e *emitter) emitConcreteMethodTable(typeSym string, methods []concreteMeth
 	}
 	e.addGlobalIfNew(lir.Global{
 		Sym: mSym, TypeID: e.cgu.AddArrayType(e.methodEntryT, int64(n)),
-		Linkage: lir.LinkPrivate, Vis: lir.VisHidden, Const: true, Align: int32(ws), Data: data, Relocs: relocs,
+		Linkage: lir.LinkOnceODR, Vis: lir.VisHidden, Const: true, Align: int32(ws), Data: data, Relocs: relocs,
 	})
 	return mSym
 }
@@ -314,7 +314,7 @@ func (e *emitter) emitInterfaceMethods(typeSym string, t goir.Type) string {
 	}
 	e.addGlobalIfNew(lir.Global{
 		Sym: imSym, TypeID: e.cgu.AddArrayType(e.imethodT, int64(n)),
-		Linkage: lir.LinkPrivate, Vis: lir.VisHidden, Const: true, Align: int32(ws), Data: data, Relocs: relocs,
+		Linkage: lir.LinkOnceODR, Vis: lir.VisHidden, Const: true, Align: int32(ws), Data: data, Relocs: relocs,
 	})
 	return imSym
 }

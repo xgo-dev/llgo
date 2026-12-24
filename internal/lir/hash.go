@@ -104,6 +104,9 @@ func (c *CGU) ComputeHash() [32]byte {
 				writeU64(uint64(v.AuxInt))
 				writeStr(v.AuxSym)
 				writeU64(uint64(v.Flags))
+				if c.Debug != nil {
+					writeU64(uint64(v.Pos))
+				}
 				writeU64(uint64(v.NumArgs()))
 				for ai := range v.NumArgs() {
 					writeU64(uint64(v.ArgID(ai)))

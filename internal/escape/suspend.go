@@ -92,10 +92,7 @@ func markCrossSuspendAllocs(
 		}
 		liveList = liveList[:0]
 
-		outBV := lv.LiveOut(bid)
-		for u := outBV.Next(0); u >= 0; u = outBV.Next(u + 1) {
-			setLive(ssa.ValueID(u))
-		}
+		lv.ForEachLiveOut(bid, setLive)
 		b := fn.Block(bid)
 		for ci := range b.NumControls() {
 			setLive(b.Control(ci))

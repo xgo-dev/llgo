@@ -129,7 +129,7 @@ func (h *coroHelpers) internSym(sym string) goir.SymID {
 	if id, ok := h.symCache[sym]; ok {
 		return id
 	}
-	id := h.pkg.AddSymbol(sym)
+	id := h.pkg.InternSymbol(sym)
 	h.symCache[sym] = id
 	return id
 }

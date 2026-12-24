@@ -220,10 +220,17 @@ func (fl *funcLowerer) runMem2Reg(dt *ssa.DomTree) {
 		}
 	}
 
-	// Place Cytron IDF Phis for each promotable slot.
+	// Place Cytron IDF Phis for each promotable slot in deterministic ascending
+	// slot order so Phi ValueIDs and FuncBodyHash/SliceHash stay stable across builds.
+	promotableIDs := make([]int, 0, len(promotable))
+	for sid := range promotable {
+		promotableIDs = append(promotableIDs, sid)
+	}
+	slices.Sort(promotableIDs)
+
 	nBlocks := len(fl.blocks)
 	slotPhi := make([]map[int]int, nBlocks)
-	for sid := range promotable {
+	for _, sid := range promotableIDs {
 		hasPhi := make([]bool, nBlocks)
 		inWork := make([]bool, nBlocks)
 		work := make([]int, 0, len(defBlocks[sid]))

@@ -16,7 +16,7 @@ func (e *emitter) emitAtomicLoad(fs *funcState, v *lir.Value) error {
 	if err != nil {
 		return err
 	}
-	ord, err := AtomicOrdering(v.AuxInt & 0xFF).llvmName()
+	ord, err := atomicOrderLLVMName(AtomicOrdering(v.AuxInt & 0xFF))
 	if err != nil {
 		return fmt.Errorf("llvm: %s %s: %w", fs.fn.Spec.Sym, v, err)
 	}
@@ -48,7 +48,7 @@ func (e *emitter) emitAtomicStore(fs *funcState, v *lir.Value) error {
 	if err != nil {
 		return err
 	}
-	ord, err := AtomicOrdering(v.AuxInt & 0xFF).llvmName()
+	ord, err := atomicOrderLLVMName(AtomicOrdering(v.AuxInt & 0xFF))
 	if err != nil {
 		return fmt.Errorf("llvm: %s %s: %w", fs.fn.Spec.Sym, v, err)
 	}
@@ -92,12 +92,12 @@ func (e *emitter) emitAtomicRMW(fs *funcState, v *lir.Value) error {
 	if rmwName == "" {
 		var opEnum AtomicRMWOp
 		opEnum, ordEnum = UnpackAtomicRMW(v.AuxInt)
-		rmwName, err = opEnum.llvmName()
+		rmwName, err = atomicRMWLLVMName(opEnum)
 		if err != nil {
 			return fmt.Errorf("llvm: %s %s: %w", fs.fn.Spec.Sym, v, err)
 		}
 	}
-	ordName, err := ordEnum.llvmName()
+	ordName, err := atomicOrderLLVMName(ordEnum)
 	if err != nil {
 		return fmt.Errorf("llvm: %s %s: %w", fs.fn.Spec.Sym, v, err)
 	}
@@ -139,11 +139,11 @@ func (e *emitter) emitAtomicCmpXchg(fs *funcState, v *lir.Value) error {
 	if err := ValidateCmpXchgOrder(succOrd, failOrd); err != nil {
 		return fmt.Errorf("llvm: %s %s: %w", fs.fn.Spec.Sym, v, err)
 	}
-	succName, err := succOrd.llvmName()
+	succName, err := atomicOrderLLVMName(succOrd)
 	if err != nil {
 		return fmt.Errorf("llvm: %s %s: %w", fs.fn.Spec.Sym, v, err)
 	}
-	failName, err := failOrd.llvmName()
+	failName, err := atomicOrderLLVMName(failOrd)
 	if err != nil {
 		return fmt.Errorf("llvm: %s %s: %w", fs.fn.Spec.Sym, v, err)
 	}
@@ -215,7 +215,7 @@ func (e *emitter) emitAtomicCmpXchg(fs *funcState, v *lir.Value) error {
 }
 
 func (e *emitter) emitFence(v *lir.Value) error {
-	ord, err := AtomicOrdering(v.AuxInt & 0xFF).llvmName()
+	ord, err := atomicOrderLLVMName(AtomicOrdering(v.AuxInt & 0xFF))
 	if err != nil {
 		return fmt.Errorf("llvm: OpFence %s: %w", v, err)
 	}
@@ -360,7 +360,7 @@ func (e *emitter) emitHWIntrinsic(fs *funcState, v *lir.Value) error {
 	base := strings.TrimPrefix(v.AuxSym, "llvm.")
 	if base == "" {
 		var err error
-		base, err = HWIntrinsic(v.AuxInt).baseName()
+		base, err = hwIntrinsicBaseName(HWIntrinsic(v.AuxInt))
 		if err != nil {
 			return fmt.Errorf("llvm: %s %s: %w", fs.fn.Spec.Sym, v, err)
 		}

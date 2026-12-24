@@ -345,41 +345,11 @@ func toP9IRFuncSig(name string, fs FuncSig, ptrSize int64) p9ir.FuncSig {
 }
 
 func effectiveTriple(spec *target.Spec) string {
-	if spec.Triple != "" {
-		return spec.Triple
+	if spec == nil {
+		return ""
 	}
-	switch spec.GOOS {
-	case "darwin":
-		switch spec.GOARCH {
-		case "arm64":
-			return "arm64-apple-macosx14.0.0"
-		case "amd64":
-			return "x86_64-apple-macosx14.0.0"
-		}
-	case "linux":
-		switch spec.GOARCH {
-		case "amd64":
-			return "x86_64-unknown-linux-gnu"
-		case "arm64":
-			return "aarch64-unknown-linux-gnu"
-		case "386":
-			return "i686-unknown-linux-gnu"
-		case "arm":
-			return "armv7-unknown-linux-gnueabihf"
-		}
-	case "windows":
-		switch spec.GOARCH {
-		case "amd64":
-			return "x86_64-pc-windows-msvc"
-		case "arm64":
-			return "aarch64-pc-windows-msvc"
-		case "386":
-			return "i686-pc-windows-msvc"
-		}
-	case "wasip1":
-		return "wasm32-unknown-wasi"
-	case "js":
-		return "wasm32-unknown-unknown"
+	if t := spec.EffectiveTriple(); t != "" {
+		return t
 	}
 	return spec.GOARCH + "-unknown-" + spec.GOOS
 }

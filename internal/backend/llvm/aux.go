@@ -5,86 +5,54 @@ package llvm
 
 import (
 	"fmt"
-	"strings"
+
+	"github.com/xgo-dev/llgo/internal/lir"
 )
 
-// Relocation kinds matching internal/lir/cgu.go and internal/lir/check.go.
+// Relocation kinds matching internal/lir/op.go.
 const (
-	RelocAbsPtr uint8 = 1 // Target-width absolute address relocation (AddrSize bytes)
-	RelocRel32  uint8 = 2 // 32-bit self-relative (PC-relative) signed displacement
+	RelocAbsPtr uint8 = lir.RelocAbsPtr
+	RelocRel32  uint8 = lir.RelocRel32
 )
 
-// Instruction flags carried in lir.Value.Flags.
-// Lower bits [0..7] match internal/lir/op.go (FlagVolatile..FlagInlined);
-// backend-specific flags occupy bits [8..14] below the [16..23] alignment field.
+// Instruction flags carried in lir.Value.Flags (re-exported from internal/lir).
 const (
-	FlagVolatile uint32 = 1 << iota // Volatile memory/atomic/bulk-mem access (bit 0)
-	FlagInBounds                    // getelementptr inbounds (bit 1)
-	FlagMustTail                    // musttail call (bit 2)
-	FlagNoUnwind                    // Call/invoke cannot unwind (bit 3)
+	FlagVolatile     uint32 = lir.FlagVolatile
+	FlagInBounds     uint32 = lir.FlagInBounds
+	FlagMustTail     uint32 = lir.FlagMustTail
+	FlagNoUnwind     uint32 = lir.FlagNoUnwind
+	FlagTail         uint32 = lir.FlagTail
+	FlagSideEffect   uint32 = lir.FlagSideEffect
+	FlagAlignStack   uint32 = lir.FlagAlignStack
+	FlagIntelDialect uint32 = lir.FlagIntelDialect
+	FlagWeakCmpXchg  uint32 = lir.FlagWeakCmpXchg
+	FlagCleanup      uint32 = lir.FlagCleanup
+	FlagTypedGEP     uint32 = lir.FlagTypedGEP
 )
 
-// Backend-specific instruction flags occupying bits [8..14] (strictly above
-// lir.Flag* bits [0..7] and strictly below the [16..23] alignment field).
-const (
-	FlagTail         uint32 = 1 << (8 + iota) // tail call hint (bit 8)
-	FlagSideEffect                            // Inline asm has observable side effects (bit 9)
-	FlagAlignStack                            // Inline asm requires aligned stack (bit 10)
-	FlagIntelDialect                          // Inline asm uses Intel syntax dialect (bit 11)
-	FlagWeakCmpXchg                           // Weak atomic cmpxchg (bit 12)
-	FlagCleanup                               // Landingpad cleanup clause only (no catch-all) (bit 13)
-	FlagTypedGEP                              // OpGEP AuxInt encodes aggregate TypeID for multi-index GEP (bit 14)
-)
+// EncodeAlignFlag encodes a power-of-two alignment into lir.Value.Flags.
+func EncodeAlignFlag(align int64) uint32 { return lir.EncodeAlignFlag(align) }
 
-const (
-	alignFlagShift = 16
-	alignFlagMask  = uint32(0xFF) << alignFlagShift
-)
+// DecodeAlignFlag extracts an explicit alignment encoded via EncodeAlignFlag.
+func DecodeAlignFlag(flags uint32) int64 { return lir.DecodeAlignFlag(flags) }
 
-// EncodeAlignFlag encodes a power-of-two alignment (1 .. 1<<62) into
-// lir.Value.Flags bits [16..23]. Passing 0 or an out-of-range/non-power-of-two
-// alignment returns 0 (no explicit alignment override).
-func EncodeAlignFlag(align int64) uint32 {
-	if align <= 0 || align&(align-1) != 0 {
-		return 0
-	}
-	var log2 uint32 = 1
-	for v := align; v > 1; v >>= 1 {
-		log2++
-	}
-	if log2 > 63 {
-		return 0
-	}
-	return (log2 << alignFlagShift) & alignFlagMask
-}
-
-// DecodeAlignFlag extracts an explicit alignment encoded via EncodeAlignFlag,
-// returning 0 when no explicit alignment override is set.
-func DecodeAlignFlag(flags uint32) int64 {
-	enc := (flags & alignFlagMask) >> alignFlagShift
-	if enc == 0 || enc > 63 {
-		return 0
-	}
-	return int64(1) << (enc - 1)
-}
-
-// ICmpPred encodes integer comparison predicates in OpICmp.AuxInt, matching internal/lir/op.go.
-type ICmpPred int64
+// ICmpPred encodes integer comparison predicates in OpICmp.AuxInt.
+type ICmpPred = lir.ICmpPred
 
 const (
-	ICmpEQ  ICmpPred = iota // 0: eq
-	ICmpNE                  // 1: ne
-	ICmpSLT                 // 2: slt
-	ICmpSLE                 // 3: sle
-	ICmpSGT                 // 4: sgt
-	ICmpSGE                 // 5: sge
-	ICmpULT                 // 6: ult
-	ICmpULE                 // 7: ule
-	ICmpUGT                 // 8: ugt
-	ICmpUGE                 // 9: uge
+	ICmpEQ  ICmpPred = lir.ICmpEQ
+	ICmpNE  ICmpPred = lir.ICmpNE
+	ICmpSLT ICmpPred = lir.ICmpSLT
+	ICmpSLE ICmpPred = lir.ICmpSLE
+	ICmpSGT ICmpPred = lir.ICmpSGT
+	ICmpSGE ICmpPred = lir.ICmpSGE
+	ICmpULT ICmpPred = lir.ICmpULT
+	ICmpULE ICmpPred = lir.ICmpULE
+	ICmpUGT ICmpPred = lir.ICmpUGT
+	ICmpUGE ICmpPred = lir.ICmpUGE
 )
 
-func (p ICmpPred) llvmName() (string, error) {
+func icmpLLVMName(p ICmpPred) (string, error) {
 	switch p {
 	case ICmpEQ:
 		return "eq", nil
@@ -120,29 +88,29 @@ func parseICmpSym(sym string) (string, bool) {
 	}
 }
 
-// FCmpPred encodes floating-point comparison predicates in OpFCmp.AuxInt, matching internal/lir/op.go.
-type FCmpPred int64
+// FCmpPred encodes floating-point comparison predicates in OpFCmp.AuxInt.
+type FCmpPred = lir.FCmpPred
 
 const (
-	FCmpOEQ   FCmpPred = iota // 0: oeq
-	FCmpONE                   // 1: one
-	FCmpOLT                   // 2: olt
-	FCmpOLE                   // 3: ole
-	FCmpOGT                   // 4: ogt
-	FCmpOGE                   // 5: oge
-	FCmpORD                   // 6: ord
-	FCmpUNO                   // 7: uno
-	FCmpUEQ                   // 8: ueq
-	FCmpUGT                   // 9: ugt
-	FCmpUGE                   // 10: uge
-	FCmpULT                   // 11: ult
-	FCmpULE                   // 12: ule
-	FCmpUNE                   // 13: une
-	FCmpFalse                 // 14: false
-	FCmpTrue                  // 15: true
+	FCmpOEQ   FCmpPred = lir.FCmpOEQ
+	FCmpONE   FCmpPred = lir.FCmpONE
+	FCmpOLT   FCmpPred = lir.FCmpOLT
+	FCmpOLE   FCmpPred = lir.FCmpOLE
+	FCmpOGT   FCmpPred = lir.FCmpOGT
+	FCmpOGE   FCmpPred = lir.FCmpOGE
+	FCmpORD   FCmpPred = lir.FCmpORD
+	FCmpUNO   FCmpPred = lir.FCmpUNO
+	FCmpUEQ   FCmpPred = lir.FCmpUEQ
+	FCmpUGT   FCmpPred = lir.FCmpUGT
+	FCmpUGE   FCmpPred = lir.FCmpUGE
+	FCmpULT   FCmpPred = lir.FCmpULT
+	FCmpULE   FCmpPred = lir.FCmpULE
+	FCmpUNE   FCmpPred = lir.FCmpUNE
+	FCmpFalse FCmpPred = lir.FCmpFalse
+	FCmpTrue  FCmpPred = lir.FCmpTrue
 )
 
-func (p FCmpPred) llvmName() (string, error) {
+func fcmpLLVMName(p FCmpPred) (string, error) {
 	switch p {
 	case FCmpOEQ:
 		return "oeq", nil
@@ -191,19 +159,19 @@ func parseFCmpSym(sym string) (string, bool) {
 	}
 }
 
-// AtomicOrdering encodes LLVM atomic memory orderings, matching internal/lir/op.go.
-type AtomicOrdering int64
+// AtomicOrdering encodes LLVM atomic memory orderings (re-exported from internal/lir).
+type AtomicOrdering = lir.AtomicOrdering
 
 const (
-	OrderUnordered AtomicOrdering = iota // 0: unordered
-	OrderMonotonic                       // 1: monotonic
-	OrderAcquire                         // 2: acquire
-	OrderRelease                         // 3: release
-	OrderAcqRel                          // 4: acq_rel
-	OrderSeqCst                          // 5: seq_cst
+	OrderUnordered AtomicOrdering = lir.OrderUnordered
+	OrderMonotonic AtomicOrdering = lir.OrderMonotonic
+	OrderAcquire   AtomicOrdering = lir.OrderAcquire
+	OrderRelease   AtomicOrdering = lir.OrderRelease
+	OrderAcqRel    AtomicOrdering = lir.OrderAcqRel
+	OrderSeqCst    AtomicOrdering = lir.OrderSeqCst
 )
 
-func (o AtomicOrdering) llvmName() (string, error) {
+func atomicOrderLLVMName(o AtomicOrdering) (string, error) {
 	switch o {
 	case OrderSeqCst:
 		return "seq_cst", nil
@@ -223,25 +191,25 @@ func (o AtomicOrdering) llvmName() (string, error) {
 }
 
 // AtomicRMWOp encodes atomic read-modify-write operations in OpAtomicRMW.
-type AtomicRMWOp int64
+type AtomicRMWOp = lir.AtomicRMWOp
 
 const (
-	RMWXchg AtomicRMWOp = iota // xchg
-	RMWAdd                     // add
-	RMWSub                     // sub
-	RMWAnd                     // and
-	RMWNand                    // nand
-	RMWOr                      // or
-	RMWXor                     // xor
-	RMWMax                     // max
-	RMWMin                     // min
-	RMWUMax                    // umax
-	RMWUMin                    // umin
-	RMWFAdd                    // fadd
-	RMWFSub                    // fsub
+	RMWXchg AtomicRMWOp = lir.RMWXchg
+	RMWAdd  AtomicRMWOp = lir.RMWAdd
+	RMWSub  AtomicRMWOp = lir.RMWSub
+	RMWAnd  AtomicRMWOp = lir.RMWAnd
+	RMWNand AtomicRMWOp = lir.RMWNand
+	RMWOr   AtomicRMWOp = lir.RMWOr
+	RMWXor  AtomicRMWOp = lir.RMWXor
+	RMWMax  AtomicRMWOp = lir.RMWMax
+	RMWMin  AtomicRMWOp = lir.RMWMin
+	RMWUMax AtomicRMWOp = lir.RMWUMax
+	RMWUMin AtomicRMWOp = lir.RMWUMin
+	RMWFAdd AtomicRMWOp = lir.RMWFAdd
+	RMWFSub AtomicRMWOp = lir.RMWFSub
 )
 
-func (op AtomicRMWOp) llvmName() (string, error) {
+func atomicRMWLLVMName(op AtomicRMWOp) (string, error) {
 	switch op {
 	case RMWXchg:
 		return "xchg", nil
@@ -284,125 +252,69 @@ func parseAtomicRMWSym(sym string) (string, bool) {
 }
 
 // PackAtomicRMW packs an AtomicRMWOp and AtomicOrdering into OpAtomicRMW.AuxInt.
-func PackAtomicRMW(op AtomicRMWOp, ord AtomicOrdering) int64 {
-	return (int64(op) & 0xFF) | ((int64(ord) & 0xFF) << 8)
-}
+func PackAtomicRMW(op AtomicRMWOp, ord AtomicOrdering) int64 { return lir.PackAtomicRMW(op, ord) }
 
 // UnpackAtomicRMW decodes OpAtomicRMW.AuxInt into (op, ordering).
-func UnpackAtomicRMW(auxInt int64) (AtomicRMWOp, AtomicOrdering) {
-	return AtomicRMWOp(auxInt & 0xFF), AtomicOrdering((auxInt >> 8) & 0xFF)
-}
-
-const cmpxchgHasExplicitFail int64 = 1 << 16
+func UnpackAtomicRMW(auxInt int64) (AtomicRMWOp, AtomicOrdering) { return lir.UnpackAtomicRMW(auxInt) }
 
 // PackCmpXchgOrder packs success and failure orderings into OpAtomicCmpXchg.AuxInt.
 func PackCmpXchgOrder(success, failure AtomicOrdering) int64 {
-	return cmpxchgHasExplicitFail | (int64(success) & 0xFF) | ((int64(failure) & 0xFF) << 8)
+	return lir.PackCmpXchgOrder(success, failure)
 }
 
-// UnpackCmpXchgOrder decodes OpAtomicCmpXchg.AuxInt into (success, failure)
-// orderings. When only a single ordering was supplied without PackCmpXchgOrder,
-// a valid LLVM failure ordering (<= success and never release/acq_rel) is
-// derived from success. Callers should validate explicit pairs via
-// ValidateCmpXchgOrder.
+// UnpackCmpXchgOrder decodes OpAtomicCmpXchg.AuxInt into (success, failure).
 func UnpackCmpXchgOrder(auxInt int64) (AtomicOrdering, AtomicOrdering) {
-	succ := AtomicOrdering(auxInt & 0xFF)
-	if auxInt&cmpxchgHasExplicitFail != 0 {
-		fail := AtomicOrdering((auxInt >> 8) & 0xFF)
-		return succ, fail
-	}
-	switch succ {
-	case OrderSeqCst:
-		return succ, OrderSeqCst
-	case OrderAcqRel, OrderAcquire:
-		return succ, OrderAcquire
-	case OrderRelease, OrderMonotonic:
-		return succ, OrderMonotonic
-	case OrderUnordered:
-		return OrderUnordered, OrderUnordered
-	default:
-		return succ, succ
-	}
+	return lir.UnpackCmpXchgOrder(auxInt)
 }
 
-// ValidateCmpXchgOrder verifies LLVM's cmpxchg ordering rules:
-// both orderings must be valid, neither may be unordered, failure may not be
-// release or acq_rel, and failure may not be stronger than success.
+// ValidateCmpXchgOrder verifies LLVM's cmpxchg ordering rules.
 func ValidateCmpXchgOrder(succ, fail AtomicOrdering) error {
-	if _, err := succ.llvmName(); err != nil {
-		return err
-	}
-	if _, err := fail.llvmName(); err != nil {
-		return err
-	}
-	if succ == OrderUnordered || fail == OrderUnordered {
-		return fmt.Errorf("llvm: cmpxchg does not permit unordered ordering (success=%v failure=%v)", succ, fail)
-	}
-	if fail == OrderRelease || fail == OrderAcqRel {
-		return fmt.Errorf("llvm: cmpxchg failure ordering cannot be release or acq_rel (got %v)", fail)
-	}
-	// Compare failure strength against success:
-	//   monotonic <= {monotonic, acquire, release, acq_rel, seq_cst}
-	//   acquire   <= {acquire, acq_rel, seq_cst}
-	//   seq_cst   <= {seq_cst}
-	switch fail {
-	case OrderMonotonic:
-		return nil
-	case OrderAcquire:
-		if succ == OrderAcquire || succ == OrderAcqRel || succ == OrderSeqCst {
-			return nil
-		}
-	case OrderSeqCst:
-		if succ == OrderSeqCst {
-			return nil
-		}
-	}
-	return fmt.Errorf("llvm: cmpxchg failure ordering (%v) cannot be stronger than success ordering (%v)", fail, succ)
+	return lir.ValidateCmpXchgOrder(succ, fail)
 }
 
 // HWIntrinsic encodes portable hardware operations lowered via lir.OpHWIntrinsic.
-type HWIntrinsic int64
+type HWIntrinsic = lir.HWIntrinsic
 
 const (
-	HWNone HWIntrinsic = iota
-	HWCtpop
-	HWCtlz
-	HWCttz
-	HWBswap
-	HWBitreverse
-	HWFshl
-	HWFshr
-	HWSqrt
-	HWFMA
-	HWFAbs
-	HWFloor
-	HWCeil
-	HWTrunc
-	HWRound
-	HWRoundEven
-	HWCopysign
-	HWMinNum
-	HWMaxNum
-	HWMinimum
-	HWMaximum
-	HWSMin
-	HWSMax
-	HWUMin
-	HWUMax
-	HWAbs
-	HWFPToUISat
-	HWFPToSISat
-	HWTrap
-	HWDebugTrap
-	HWSAddOverflow
-	HWUAddOverflow
-	HWSSubOverflow
-	HWUSubOverflow
-	HWSMulOverflow
-	HWUMulOverflow
+	HWNone         HWIntrinsic = lir.HWNone
+	HWCtpop        HWIntrinsic = lir.HWCtpop
+	HWCtlz         HWIntrinsic = lir.HWCtlz
+	HWCttz         HWIntrinsic = lir.HWCttz
+	HWBswap        HWIntrinsic = lir.HWBswap
+	HWBitreverse   HWIntrinsic = lir.HWBitreverse
+	HWFshl         HWIntrinsic = lir.HWFshl
+	HWFshr         HWIntrinsic = lir.HWFshr
+	HWSqrt         HWIntrinsic = lir.HWSqrt
+	HWFMA          HWIntrinsic = lir.HWFMA
+	HWFAbs         HWIntrinsic = lir.HWFAbs
+	HWFloor        HWIntrinsic = lir.HWFloor
+	HWCeil         HWIntrinsic = lir.HWCeil
+	HWTrunc        HWIntrinsic = lir.HWTrunc
+	HWRound        HWIntrinsic = lir.HWRound
+	HWRoundEven    HWIntrinsic = lir.HWRoundEven
+	HWCopysign     HWIntrinsic = lir.HWCopysign
+	HWMinNum       HWIntrinsic = lir.HWMinNum
+	HWMaxNum       HWIntrinsic = lir.HWMaxNum
+	HWMinimum      HWIntrinsic = lir.HWMinimum
+	HWMaximum      HWIntrinsic = lir.HWMaximum
+	HWSMin         HWIntrinsic = lir.HWSMin
+	HWSMax         HWIntrinsic = lir.HWSMax
+	HWUMin         HWIntrinsic = lir.HWUMin
+	HWUMax         HWIntrinsic = lir.HWUMax
+	HWAbs          HWIntrinsic = lir.HWAbs
+	HWFPToUISat    HWIntrinsic = lir.HWFPToUISat
+	HWFPToSISat    HWIntrinsic = lir.HWFPToSISat
+	HWTrap         HWIntrinsic = lir.HWTrap
+	HWDebugTrap    HWIntrinsic = lir.HWDebugTrap
+	HWSAddOverflow HWIntrinsic = lir.HWSAddOverflow
+	HWUAddOverflow HWIntrinsic = lir.HWUAddOverflow
+	HWSSubOverflow HWIntrinsic = lir.HWSSubOverflow
+	HWUSubOverflow HWIntrinsic = lir.HWUSubOverflow
+	HWSMulOverflow HWIntrinsic = lir.HWSMulOverflow
+	HWUMulOverflow HWIntrinsic = lir.HWUMulOverflow
 )
 
-func (h HWIntrinsic) baseName() (string, error) {
+func hwIntrinsicBaseName(h HWIntrinsic) (string, error) {
 	switch h {
 	case HWCtpop:
 		return "ctpop", nil
@@ -480,39 +392,32 @@ func (h HWIntrinsic) baseName() (string, error) {
 }
 
 // SIMDOp encodes fixed-vector operations carried in OpSIMD.AuxInt.
-type SIMDOp int64
+type SIMDOp = lir.SIMDOp
 
 const (
-	SIMDAdd SIMDOp = iota
-	SIMDSub
-	SIMDMul
-	SIMDFAdd
-	SIMDFSub
-	SIMDFMul
-	SIMDFDiv
-	SIMDAnd
-	SIMDOr
-	SIMDXor
-	SIMDShl
-	SIMDLShr
-	SIMDAShr
-	SIMDExtract
-	SIMDInsert
-	SIMDSplat
+	SIMDAdd     SIMDOp = lir.SIMDAdd
+	SIMDSub     SIMDOp = lir.SIMDSub
+	SIMDMul     SIMDOp = lir.SIMDMul
+	SIMDFAdd    SIMDOp = lir.SIMDFAdd
+	SIMDFSub    SIMDOp = lir.SIMDFSub
+	SIMDFMul    SIMDOp = lir.SIMDFMul
+	SIMDFDiv    SIMDOp = lir.SIMDFDiv
+	SIMDAnd     SIMDOp = lir.SIMDAnd
+	SIMDOr      SIMDOp = lir.SIMDOr
+	SIMDXor     SIMDOp = lir.SIMDXor
+	SIMDShl     SIMDOp = lir.SIMDShl
+	SIMDLShr    SIMDOp = lir.SIMDLShr
+	SIMDAShr    SIMDOp = lir.SIMDAShr
+	SIMDExtract SIMDOp = lir.SIMDExtract
+	SIMDInsert  SIMDOp = lir.SIMDInsert
+	SIMDSplat   SIMDOp = lir.SIMDSplat
 )
 
-// EncodeInlineAsm encodes an assembly template and LLVM constraint string into
-// OpInlineAsm.AuxSym using a NUL byte separator.
+// EncodeInlineAsm encodes an assembly template and LLVM constraint string into OpInlineAsm.AuxSym.
 func EncodeInlineAsm(template, constraints string) string {
-	if constraints == "" {
-		return template
-	}
-	return template + "\x00" + constraints
+	return lir.EncodeInlineAsm(template, constraints)
 }
 
 func decodeInlineAsm(auxSym string) (template, constraints string, hasConstraints bool) {
-	if i := strings.IndexByte(auxSym, 0); i >= 0 {
-		return auxSym[:i], auxSym[i+1:], true
-	}
-	return auxSym, "", false
+	return lir.DecodeInlineAsm(auxSym)
 }

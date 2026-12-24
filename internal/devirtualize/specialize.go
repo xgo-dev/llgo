@@ -119,7 +119,7 @@ func ensureSpecializedClone(
 					if !ok {
 						return "", false
 					}
-					valMap[vkey] = nb.AddOp(goir.OpFuncAddr, tid, noMem, 0, pkg.AddSymbol(cbSym), 0)
+					valMap[vkey] = nb.AddOp(goir.OpFuncAddr, tid, noMem, 0, pkg.InternSymbol(cbSym), 0)
 				} else {
 					valMap[vkey] = fb.Value(fb.Param(paramRemap[origIdx]))
 				}
@@ -156,7 +156,7 @@ func ensureSpecializedClone(
 								resTypes[ri] = rt
 							}
 						}
-						res, nextMem := nb.AddCall(curMem.ID(), pkg.AddSymbol(cbSym), resTypes, callArgs...)
+						res, nextMem := nb.AddCall(curMem.ID(), pkg.InternSymbol(cbSym), resTypes, callArgs...)
 						if len(resTypes) == 0 {
 							valMap[vkey] = nextMem
 						} else {
@@ -198,7 +198,7 @@ func ensureSpecializedClone(
 							resTypes[ri] = rt
 						}
 					}
-					res, nextMem := nb.AddCall(curMem.ID(), pkg.AddSymbol(specSym), resTypes, remArgs...)
+					res, nextMem := nb.AddCall(curMem.ID(), pkg.InternSymbol(specSym), resTypes, remArgs...)
 					if len(resTypes) == 0 {
 						valMap[vkey] = nextMem
 					} else {
@@ -339,17 +339,17 @@ func cloneValueGeneral(
 		args[ai] = valMap[uint32(v.ArgID(ai))].ID()
 	}
 	auxSym := goir.SymID(0)
-	if opUsesAuxSym(v.Op()) {
+	if v.Op().UsesAuxSym() {
 		if crossPkg {
-			auxSym = pkg.AddSymbol(v.SymName())
+			auxSym = pkg.InternSymbol(v.SymName())
 		} else {
 			auxSym = v.AuxSym()
 		}
 	}
 	auxType := goir.TypeID(0)
-	if opUsesAuxType(v.Op()) && v.AuxType() != 0 {
+	if v.Op().UsesAuxType() && v.AuxType() != 0 {
 		if crossPkg {
-			t, ok := resolveAuxTypeHandle(srcFn, v)
+			t, ok := v.AuxTypeHandle()
 			if !ok {
 				return goir.Value{}, nil, false
 			}

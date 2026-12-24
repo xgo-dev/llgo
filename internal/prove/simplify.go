@@ -441,25 +441,6 @@ func hasSingleReachablePred(fn goir.Func, dt *ssa.DomTree, blk, expectedPred ssa
 	return count == 1
 }
 
-func opUsesAuxSym(op goir.Op) bool {
-	switch op {
-	case goir.OpConstString, goir.OpGlobalAddr, goir.OpFuncAddr, goir.OpGoSpawn,
-		goir.OpIfaceCall, goir.OpMakeClosure, goir.OpDeferPush, goir.OpCall,
-		goir.OpForeignCall, goir.OpPyCall, goir.OpIntrinsic, goir.OpLLVMIntrinsic:
-		return true
-	}
-	return false
-}
-
-func opUsesAuxType(op goir.Op) bool {
-	switch op {
-	case goir.OpAlloc, goir.OpHeapAlloc, goir.OpConvert, goir.OpSliceMake,
-		goir.OpMapMake, goir.OpChanMake, goir.OpMakeIface, goir.OpTypeAssert:
-		return true
-	}
-	return false
-}
-
 func isTupleWithTrailingMem(t goir.Type) bool {
 	return t.IsTuple() && t.NumTupleElems() >= 2 && t.TupleElem(t.NumTupleElems()-1).IsMemory()
 }
@@ -590,11 +571,11 @@ func rebuildFuncWithoutChecks(
 					memArg = valMap[v.MemoryArg()]
 				}
 				auxSym := goir.SymID(0)
-				if opUsesAuxSym(v.Op()) {
+				if v.Op().UsesAuxSym() {
 					auxSym = v.AuxSym()
 				}
 				auxType := goir.TypeID(0)
-				if opUsesAuxType(v.Op()) {
+				if v.Op().UsesAuxType() {
 					auxType = v.AuxType()
 				}
 				nv := fb.Block(nb).AddOp(v.Op(), v.TypeID(), memArg, v.AuxInt(), auxSym, auxType, args...)

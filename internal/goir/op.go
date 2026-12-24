@@ -290,6 +290,15 @@ func (op Op) usesAuxInt() bool  { return op.auxFlags()&opAuxInt != 0 }
 func (op Op) usesAuxSym() bool  { return op.auxFlags()&opAuxSym != 0 }
 func (op Op) usesAuxType() bool { return op.auxFlags()&opAuxType != 0 }
 
+// UsesAuxInt reports whether op semantically interprets Value.AuxInt.
+func (op Op) UsesAuxInt() bool { return op.usesAuxInt() }
+
+// UsesAuxSym reports whether op semantically interprets Value.AuxSym.
+func (op Op) UsesAuxSym() bool { return op.usesAuxSym() }
+
+// UsesAuxType reports whether op semantically interprets Value.AuxType.
+func (op Op) UsesAuxType() bool { return op.usesAuxType() }
+
 type ValueFlags uint32
 
 const (
@@ -304,6 +313,7 @@ const (
 	FlagNoEnterC                          // Coalesced by Stage 4 CWrapCoalesce
 	FlagNoExitC                           // Coalesced by Stage 4 CWrapCoalesce
 	FlagGuardedWPD                        // Carries 1-2 target guarded WPD hint
+	FlagDirectCall                        // OpCallIndirect target is a raw code pointer (not Go *funcval)
 )
 
 // BlockKind classifies basic-block control exits (mirroring cmd/compile/internal/ssa.BlockKind).

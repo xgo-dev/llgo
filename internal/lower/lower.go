@@ -4,8 +4,6 @@
 package lower
 
 import (
-	"crypto/sha256"
-	"encoding/binary"
 	"fmt"
 
 	"github.com/xgo-dev/llgo/directive"
@@ -145,111 +143,6 @@ func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) (*lir.CGU, er
 		return nil, fmt.Errorf("lower aggregate limit: %w", err)
 	}
 
-	cgu.Hash = computeCGUHash(cgu)
+	cgu.Hash = cgu.ComputeHash()
 	return cgu, nil
-}
-
-func computeCGUHash(cgu *lir.CGU) [32]byte {
-	h := sha256.New()
-	var buf [8]byte
-	writeU64 := func(v uint64) {
-		binary.LittleEndian.PutUint64(buf[:], v)
-		h.Write(buf[:])
-	}
-	writeStr := func(s string) {
-		writeU64(uint64(len(s)))
-		h.Write([]byte(s))
-	}
-
-	h.Write([]byte("llgo-lir-cgu-v2\x00"))
-	writeStr(cgu.ID)
-	writeU64(uint64(cgu.AddrSize))
-	writeU64(uint64(cgu.NumTypes()))
-	for ti := range cgu.NumTypes() {
-		pt := cgu.Type(lir.TypeID(ti))
-		writeU64(uint64(pt.Kind()))
-		writeU64(uint64(pt.Size()))
-		writeU64(uint64(pt.Align()))
-		writeU64(uint64(pt.ArrayLen()))
-		writeU64(uint64(pt.NumFields()))
-		for fi := range pt.NumFields() {
-			writeU64(uint64(pt.FieldID(fi)))
-		}
-	}
-	writeU64(uint64(len(cgu.Globals)))
-	for i := range cgu.Globals {
-		g := &cgu.Globals[i]
-		writeStr(g.Sym)
-		writeU64(uint64(g.TypeID))
-		writeU64(uint64(g.Linkage))
-		writeU64(uint64(g.Vis))
-		writeU64(uint64(g.TLSModel))
-		writeU64(uint64(g.Align))
-		if g.Const {
-			writeU64(1)
-		} else {
-			writeU64(0)
-		}
-		writeStr(g.Section)
-		writeU64(uint64(len(g.Data)))
-		h.Write(g.Data)
-		writeU64(uint64(len(g.Relocs)))
-		for _, r := range g.Relocs {
-			writeU64(uint64(r.Offset))
-			writeStr(r.Sym)
-			writeU64(uint64(r.Addend))
-			writeU64(uint64(r.Kind))
-		}
-	}
-	writeU64(uint64(len(cgu.Funcs)))
-	for _, f := range cgu.Funcs {
-		writeStr(f.Spec.Sym)
-		writeU64(uint64(f.Spec.Linkage))
-		writeU64(uint64(f.Spec.Vis))
-		writeU64(uint64(f.Spec.Attr))
-		writeU64(uint64(f.Spec.Sig.CallConv))
-		writeU64(uint64(len(f.Spec.Sig.Params)))
-		for _, p := range f.Spec.Sig.Params {
-			writeU64(uint64(p.TypeID))
-			writeU64(uint64(p.Attr))
-			writeU64(uint64(p.ByValSize))
-		}
-		writeU64(uint64(len(f.Spec.Sig.Results)))
-		for _, r := range f.Spec.Sig.Results {
-			writeU64(uint64(r))
-		}
-		writeU64(uint64(f.NumBlocks()))
-		for bi := range f.NumBlocks() {
-			b := f.Block(ssa.BlockID(bi))
-			writeU64(uint64(b.Kind()))
-			writeU64(uint64(b.NumValues()))
-			for vi := range b.NumValues() {
-				v := b.Value(vi)
-				writeU64(uint64(v.Op))
-				writeU64(uint64(v.TypeID))
-				writeU64(uint64(v.AuxInt))
-				writeStr(v.AuxSym)
-				writeU64(uint64(v.Flags))
-				writeU64(uint64(v.NumArgs()))
-				for ai := range v.NumArgs() {
-					writeU64(uint64(v.ArgID(ai)))
-				}
-			}
-			writeU64(uint64(b.NumControls()))
-			for ci := range b.NumControls() {
-				writeU64(uint64(b.Control(ci)))
-			}
-			writeU64(uint64(b.NumSuccs()))
-			for si := range b.NumSuccs() {
-				writeU64(uint64(b.Succ(si)))
-			}
-			writeU64(uint64(b.NumSwitchCases()))
-			for ci := range b.NumSwitchCases() {
-				writeU64(uint64(b.SwitchCase(ci)))
-			}
-		}
-	}
-	var out [32]byte
-	h.Sum(out[:0])
-	return out
 }

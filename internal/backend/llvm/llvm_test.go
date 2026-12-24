@@ -185,14 +185,14 @@ func TestTargetTriplesAndDataLayouts(t *testing.T) {
 			name:           "darwin_arm64",
 			addrSize:       8,
 			spec:           &target.Spec{GOOS: "darwin", GOARCH: "arm64"},
-			wantTriple:     `target triple = "arm64-apple-darwin"`,
+			wantTriple:     `target triple = "aarch64-apple-macosx"`,
 			wantDataLayout: `target datalayout = "e-m:o-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-n32:64-S128-Fn32"`,
 		},
 		{
 			name:           "darwin_amd64",
 			addrSize:       8,
 			spec:           &target.Spec{GOOS: "darwin", GOARCH: "amd64"},
-			wantTriple:     `target triple = "x86_64-apple-darwin"`,
+			wantTriple:     `target triple = "x86_64-apple-macosx"`,
 			wantDataLayout: `target datalayout = "e-m:o-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128"`,
 		},
 		{
@@ -213,7 +213,7 @@ func TestTargetTriplesAndDataLayouts(t *testing.T) {
 			name:           "linux_386",
 			addrSize:       4,
 			spec:           &target.Spec{GOOS: "linux", GOARCH: "386"},
-			wantTriple:     `target triple = "i386-unknown-linux-gnu"`,
+			wantTriple:     `target triple = "i686-unknown-linux-gnu"`,
 			wantDataLayout: `target datalayout = "e-m:e-p:32:32-p270:32:32-p271:32:32-p272:64:64-i128:128-f64:32:64-f80:32-n8:16:32-S128"`,
 		},
 		{
