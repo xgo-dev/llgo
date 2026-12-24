@@ -5,8 +5,6 @@
 package types
 
 import (
-	"go/ast"
-	"go/token"
 	gotypes "go/types"
 	"slices"
 
@@ -23,6 +21,19 @@ const (
 	StorageTLS                         // //llgointernal:tls (OS thread-local variable, #2807)
 	StorageGLS                         // //llgointernal:gls (goroutine-local slot on runtime.g, #2532)
 )
+
+func (s StorageClass) String() string {
+	switch s {
+	case StorageDefault:
+		return "default"
+	case StorageTLS:
+		return "tls"
+	case StorageGLS:
+		return "gls"
+	default:
+		return "unknown"
+	}
+}
 
 // LayoutInfo records exact target-specific physical ABI layout.
 type LayoutInfo struct {
@@ -205,19 +216,6 @@ type Config struct {
 	Importer  gotypes.Importer       // Backed by L1 ExportData cache in compiler builds
 }
 
-// Check runs stdlib go/types and LLGo #3337 validation (mirroring go/types.Config.Check).
-// info is populated strictly for the caller (Stage 2 goir) and is NOT retained
-// inside *Package so GC frees *ast.File and *gotypes.Info right after Stage 2.
-func (c *Config) Check(
-	fset *token.FileSet,
-	pkgPath string,
-	files []*ast.File,
-	dirs []*directive.FileDirectives,
-	info *gotypes.Info,
-) (*Package, error) {
-	panic("not implemented")
-}
-
 // Package is the FROZEN, READ-ONLY checked package snapshot produced by Config.Check.
 // Standard go/types.Type and go/types.Object remain the inter-tool exchange currency;
 // Package.Type(t) and Package.Object(obj) return nil-safe, read-only OO query handles
@@ -226,6 +224,7 @@ type Package struct {
 	raw        *gotypes.Package
 	typesMap   map[gotypes.Type]*Type
 	objectsMap map[gotypes.Object]*Object
+	sizer      *targetSizes
 	exportData []byte   // Serialized L1 ExportData (go/types + LLGo extensions)
 	exportHash [32]byte // Deterministic L1 cache key
 	diags      []diag.Diagnostic
@@ -266,6 +265,15 @@ func (p *Package) Diagnostics() []diag.Diagnostic {
 	return slices.Clone(p.diags)
 }
 
+// Sizes returns the frozen target go/types.Sizes used to check p, including all
+// validated //llgo:cdecl and //llgo:stdcall calling-convention widths.
+func (p *Package) Sizes() gotypes.Sizes {
+	if p == nil || p.sizer == nil {
+		return nil
+	}
+	return p.sizer
+}
+
 // Type returns a read-only OO query handle for any non-nil stdlib go/types.Type.
 // Passing nil returns nil (all *Type query methods are also nil-receiver safe).
 func (p *Package) Type(t gotypes.Type) *Type {
@@ -276,6 +284,9 @@ func (p *Package) Type(t gotypes.Type) *Type {
 		if h, ok := p.typesMap[t]; ok {
 			cp := *h
 			return &cp
+		}
+		if p.sizer != nil {
+			return p.sizer.cachedTypeHandle(p, t)
 		}
 	}
 	return &Type{raw: t, pkg: p}
