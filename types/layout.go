@@ -19,8 +19,7 @@ type typeKey struct {
 
 type exportMetadataProvider interface {
 	lookupCallConv(pkgPath, name string) (directive.CallConv, bool)
-	pkgCallConvs(pkgPath string) map[string]directive.CallConv
-	pkgObjMeta(pkgPath string) map[gotypes.Object]objectMeta
+	visitPkgMeta(pkgPath string, onCallConv func(name string, cc directive.CallConv), onObjMeta func(obj gotypes.Object, meta objectMeta))
 }
 
 // targetSizes implements go/types.Sizes using LLGo NewGen's target physical ABI rules

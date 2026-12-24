@@ -12,10 +12,15 @@ import (
 	"github.com/xgo-dev/llgo/directive"
 )
 
+type importOwner struct {
+	waitingOn *inFlightImport // Guarded by exportImporter.mu
+}
+
 type inFlightImport struct {
-	done chan struct{}
-	pkg  *gotypes.Package
-	err  error
+	done  chan struct{}
+	owner *importOwner // Guarded by exportImporter.mu; cleared on completion
+	pkg   *gotypes.Package
+	err   error
 }
 
 type exportImporter struct {
@@ -29,14 +34,20 @@ type exportImporter struct {
 	objMetaByPkg   map[string]map[gotypes.Object]objectMeta
 }
 
-// ImporterFromExportData returns a concurrency-safe go/types.Importer that imports
-// upstream packages directly from canonical L1 ExportData blobs (preserving LLGo
+// ImporterFromExportData returns a go/types.Importer that imports upstream
+// packages directly from canonical L1 ExportData blobs (preserving LLGo
 // calling-convention, HostLayout, linkage, storage-class, and call-attribute
 // metadata across packages) with an optional fallback importer.
 //
-// Byte slices in blobs are treated as immutable read-only snapshots (not cloned
-// up front) so constructing per-package importers across large package graphs
-// stays O(P) rather than O(P^2).
+// Concurrency safety: the importer's internal state is synchronized and
+// singleflights concurrent imports of the same path; when fallback is non-nil,
+// fallback.Import is invoked without holding the internal mutex so distinct
+// missing paths proceed in parallel, which requires fallback itself to be
+// concurrency-safe when the returned importer is used concurrently.
+//
+// Callers must treat the byte slices inside blobs as immutable after passing
+// them to ImporterFromExportData: the map header is shallow-cloned, while the
+// underlying byte slices are retained directly without per-blob byte copying.
 func ImporterFromExportData(blobs map[string][]byte, fallback gotypes.Importer) gotypes.Importer {
 	return &exportImporter{
 		blobs:          maps.Clone(blobs),
@@ -87,31 +98,23 @@ func (imp *exportImporter) lookupCallConv(pkgPath, name string) (directive.CallC
 	return cc, ok
 }
 
-func (imp *exportImporter) pkgCallConvs(pkgPath string) map[string]directive.CallConv {
+func (imp *exportImporter) visitPkgMeta(
+	pkgPath string,
+	onCallConv func(name string, cc directive.CallConv),
+	onObjMeta func(obj gotypes.Object, meta objectMeta),
+) {
 	imp.mu.RLock()
-	m := imp.callConvsByPkg[pkgPath]
-	if len(m) == 0 {
-		imp.mu.RUnlock()
-		return nil
+	defer imp.mu.RUnlock()
+	if onCallConv != nil {
+		for name, cc := range imp.callConvsByPkg[pkgPath] {
+			onCallConv(name, cc)
+		}
 	}
-	cp := maps.Clone(m)
-	imp.mu.RUnlock()
-	return cp
-}
-
-func (imp *exportImporter) pkgObjMeta(pkgPath string) map[gotypes.Object]objectMeta {
-	imp.mu.RLock()
-	m := imp.objMetaByPkg[pkgPath]
-	if len(m) == 0 {
-		imp.mu.RUnlock()
-		return nil
+	if onObjMeta != nil {
+		for obj, meta := range imp.objMetaByPkg[pkgPath] {
+			onObjMeta(obj, meta)
+		}
 	}
-	cp := make(map[gotypes.Object]objectMeta, len(m))
-	for k, v := range m {
-		cp[k] = v.clone()
-	}
-	imp.mu.RUnlock()
-	return cp
 }
 
 // peekExportPkgName reads the declared PkgName from a valid export blob header without
@@ -187,7 +190,7 @@ func (imp *exportImporter) Import(path string) (*gotypes.Package, error) {
 
 	imp.mu.Lock()
 	defer imp.mu.Unlock()
-	return imp.importLocked(path, make(map[string]bool))
+	return imp.importLocked(path, &importOwner{}, make(map[string]bool))
 }
 
 func (imp *exportImporter) callFallbackUnlocked(path string) (*gotypes.Package, error) {
@@ -196,10 +199,26 @@ func (imp *exportImporter) callFallbackUnlocked(path string) (*gotypes.Package, 
 	return imp.fallback.Import(path)
 }
 
-func (imp *exportImporter) waitInFlightUnlocked(call *inFlightImport) (*gotypes.Package, error) {
+func (imp *exportImporter) wouldDeadlockLocked(owner *importOwner, wait *inFlightImport) bool {
+	for cur := wait.owner; cur != nil; {
+		if cur == owner {
+			return true
+		}
+		next := cur.waitingOn
+		if next == nil {
+			return false
+		}
+		cur = next.owner
+	}
+	return false
+}
+
+func (imp *exportImporter) waitInFlightUnlocked(owner *importOwner, call *inFlightImport) (*gotypes.Package, error) {
+	owner.waitingOn = call
 	imp.mu.Unlock()
-	defer imp.mu.Lock()
 	<-call.done
+	imp.mu.Lock()
+	owner.waitingOn = nil
 	return call.pkg, call.err
 }
 
@@ -209,7 +228,7 @@ func (imp *exportImporter) decodeBlobUnlocked(blob []byte) (*decodedExport, erro
 	return decodeExportRaw(blob)
 }
 
-func (imp *exportImporter) importLocked(path string, stack map[string]bool) (retPkg *gotypes.Package, retErr error) {
+func (imp *exportImporter) importLocked(path string, owner *importOwner, stack map[string]bool) (retPkg *gotypes.Package, retErr error) {
 	if path == "unsafe" {
 		return gotypes.Unsafe, nil
 	}
@@ -220,16 +239,20 @@ func (imp *exportImporter) importLocked(path string, stack map[string]bool) (ret
 		return nil, fmt.Errorf("types: cyclic package import %q in export data", path)
 	}
 	if wait := imp.inFlight[path]; wait != nil {
-		return imp.waitInFlightUnlocked(wait)
+		if imp.wouldDeadlockLocked(owner, wait) {
+			return nil, fmt.Errorf("types: cyclic package import %q in export data", path)
+		}
+		return imp.waitInFlightUnlocked(owner, wait)
 	}
 
-	call := &inFlightImport{done: make(chan struct{})}
+	call := &inFlightImport{done: make(chan struct{}), owner: owner}
 	imp.inFlight[path] = call
 	stack[path] = true
 	defer func() {
 		delete(stack, path)
 		call.pkg = retPkg
 		call.err = retErr
+		call.owner = nil
 		delete(imp.inFlight, path)
 		close(call.done)
 	}()
@@ -274,6 +297,7 @@ func (imp *exportImporter) importLocked(path string, stack map[string]bool) (ret
 	re := &typeReconstructor{
 		imp:          imp,
 		curPkg:       pkg,
+		owner:        owner,
 		stack:        stack,
 		ctxt:         gotypes.NewContext(),
 		typeDefs:     dec.typeDefs,
@@ -394,6 +418,7 @@ type pendingConstraint struct {
 type typeReconstructor struct {
 	imp                *exportImporter
 	curPkg             *gotypes.Package
+	owner              *importOwner
 	stack              map[string]bool
 	ctxt               *gotypes.Context
 	typeDefs           [][]byte
@@ -456,7 +481,7 @@ func (re *typeReconstructor) resolveExternalPkg(pPath, pName string) (*gotypes.P
 		return nil, fmt.Errorf("types: cyclic package import %q in export data", pPath)
 	}
 	if _, hasBlob := re.imp.blobs[pPath]; hasBlob || re.imp.fallback != nil {
-		imported, err := re.imp.importLocked(pPath, re.stack)
+		imported, err := re.imp.importLocked(pPath, re.owner, re.stack)
 		if err == nil && imported != nil {
 			re.recordImport(imported)
 			return imported, nil

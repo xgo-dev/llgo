@@ -200,7 +200,7 @@ func (fl *funcLowerer) synthesizeBoundMethodThunk(sym string, sig *gotypes.Signa
 	}
 	res := sub.emitDirectCall(targetSym, sub.resTIDs, callArgs, token.NoPos)
 	sub.termRet(res...)
-	_ = sub.finish()
+	fl.setErr(sub.finish())
 }
 
 func (fl *funcLowerer) synthesizeBoundIfaceMethodThunk(sym string, sig *gotypes.Signature, recvTID TypeID, slotKey string) {
@@ -221,7 +221,7 @@ func (fl *funcLowerer) synthesizeBoundIfaceMethodThunk(sym string, sig *gotypes.
 	}
 	res, _ := sub.emitMemTuple(OpIfaceCall, 0, fl.b.internSym(slotKey), 0, 0, sub.resTIDs, token.NoPos, callArgs...)
 	sub.termRet(res...)
-	_ = sub.finish()
+	fl.setErr(sub.finish())
 }
 
 func (fl *funcLowerer) synthesizeMethodExprThunk(sym string, exprSig *gotypes.Signature, sel *gotypes.Selection) {
@@ -240,7 +240,7 @@ func (fl *funcLowerer) synthesizeMethodExprThunk(sym string, exprSig *gotypes.Si
 		slotKey := canonicalIfaceSlotKey(fn, fl.b.localNamedScope)
 		res, _ := sub.emitMemTuple(OpIfaceCall, 0, fl.b.internSym(slotKey), 0, 0, sub.resTIDs, token.NoPos, params...)
 		sub.termRet(res...)
-		_ = sub.finish()
+		fl.setErr(sub.finish())
 		return
 	}
 
@@ -299,7 +299,7 @@ func (fl *funcLowerer) synthesizeMethodExprThunk(sym string, exprSig *gotypes.Si
 		callArgs := append([]int{recvVal}, params[1:]...)
 		res, _ := sub.emitMemTuple(OpIfaceCall, 0, fl.b.internSym(slotKey), 0, 0, sub.resTIDs, token.NoPos, callArgs...)
 		sub.termRet(res...)
-		_ = sub.finish()
+		fl.setErr(sub.finish())
 		return
 	}
 
@@ -307,7 +307,7 @@ func (fl *funcLowerer) synthesizeMethodExprThunk(sym string, exprSig *gotypes.Si
 	callArgs := append([]int{recvVal}, params[1:]...)
 	res := sub.emitDirectCall(targetSym, sub.resTIDs, callArgs, token.NoPos)
 	sub.termRet(res...)
-	_ = sub.finish()
+	fl.setErr(sub.finish())
 }
 
 func (fl *funcLowerer) resolveMethodCallSym(fn *gotypes.Func, recvGoT gotypes.Type) string {

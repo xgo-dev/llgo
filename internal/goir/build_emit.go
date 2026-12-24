@@ -4,6 +4,7 @@ import (
 	"go/ast"
 	"go/token"
 	gotypes "go/types"
+	"go/version"
 	"slices"
 )
 
@@ -318,7 +319,32 @@ type forPerIterVar struct {
 	captured bool
 }
 
+// perIterLoopVars reports whether Go 1.22+ per-iteration loop variable
+// semantics apply at pos, honoring per-file //go:build go1.xx overrides first
+// and falling back to the package's configured GoVersion (empty defaults to
+// the current compiler's Go 1.24+ language version).
+func (fl *funcLowerer) perIterLoopVars(pos token.Pos) bool {
+	ver := ""
+	if pos.IsValid() && fl.b.info != nil && len(fl.b.info.FileVersions) > 0 {
+		if tf := fl.b.fset.File(pos); tf != nil {
+			if af := fl.b.fileByTokFile[tf]; af != nil {
+				ver = fl.b.info.FileVersions[af]
+			}
+		}
+	}
+	if ver == "" && fl.b.tpkg != nil {
+		ver = fl.b.tpkg.GoVersion()
+	}
+	if ver == "" || !version.IsValid(ver) {
+		return true
+	}
+	return version.Compare(ver, "go1.22") >= 0
+}
+
 func (fl *funcLowerer) collectForPerIterVars(s *ast.ForStmt) []forPerIterVar {
+	if !fl.perIterLoopVars(s.Pos()) {
+		return nil
+	}
 	assign, ok := s.Init.(*ast.AssignStmt)
 	if !ok || assign.Tok != token.DEFINE {
 		return nil

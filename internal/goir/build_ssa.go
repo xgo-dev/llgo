@@ -47,6 +47,9 @@ func (b irBlockView) NumControls() int          { return len(b.fl.blocks[b.id].c
 func (b irBlockView) Control(i int) ssa.ValueID { return ssa.ValueID(b.fl.blocks[b.id].controls[i]) }
 
 func (fl *funcLowerer) finish() error {
+	if fl.err != nil {
+		return fl.err
+	}
 	// 1. Terminate any open blocks and compact to reachable blocks in RPO order.
 	fl.pruneUnreachableAndBuildPreds()
 

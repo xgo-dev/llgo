@@ -45,15 +45,18 @@ type Prefix uint8
 const (
 	PrefixGo           Prefix = iota // //go:*   or standard Go linkname targets
 	PrefixLLGo                       // //llgo:* or llgo.*   (public: allowed in all packages)
-	PrefixLLGoInternal               // //llgointernal:* or llgointernal.* (restricted: runtime & stdlib patch ONLY)
+	PrefixLLGoInternal               // //llgointernal:* or llgointernal.* (restricted: runtime & stdlib ONLY)
 )
 
 // PackageScope identifies the privilege boundary of the package being parsed/checked.
+// ScopeStdPatch covers standard-library packages under GOROOT/src (including unmodified
+// stdlib, stdlib-vendored packages, and stdlib overlays/patches), matching Go's -std
+// trust boundary where GOROOT is trusted toolchain input.
 type PackageScope uint8
 
 const (
 	ScopeUser     PackageScope = iota // Ordinary user or third-party module package
-	ScopeStdPatch                     // Standard-library overlay / patch package
+	ScopeStdPatch                     // GOROOT standard-library package or stdlib overlay/patch
 	ScopeRuntime                      // LLGo runtime implementation package
 )
 
@@ -73,8 +76,8 @@ const (
 	KindLLGoNonBlocking // //llgo:nonblocking
 
 	// #3337 internal //llgointernal:* directives (restricted to ScopeRuntime & ScopeStdPatch ONLY)
-	KindLLGoInternalTLS // //llgointernal:tls (#2807 OS thread-local variable; runtime/stdlib-patch only)
-	KindLLGoInternalGLS // //llgointernal:gls (#2532 goroutine-local variable; runtime/stdlib-patch only)
+	KindLLGoInternalTLS // //llgointernal:tls (#2807 OS thread-local variable; runtime/stdlib only)
+	KindLLGoInternalGLS // //llgointernal:gls (#2532 goroutine-local variable; runtime/stdlib only)
 
 	// Standard Go directives honored by LLGo
 	KindGoLinkname        // //go:linkname local [target] (C./stdcall./py./llvm./llgo.*/llgointernal.*)
@@ -104,7 +107,7 @@ const (
 	LinkOriginPy                             // py.<module>.<sym> (Python CPython C-API binding)
 	LinkOriginLLVM                           // llvm.<name> (dynamic portable & target-specific LLVM intrinsic)
 	LinkOriginLLGo                           // llgo.<op>         (public user builtins)
-	LinkOriginLLGoInternal                   // llgointernal.<op> (runtime & stdlib-patch ONLY)
+	LinkOriginLLGoInternal                   // llgointernal.<op> (runtime & stdlib ONLY)
 )
 
 // BuiltinOp identifies the minimal compiler-recognized builtin instructions.

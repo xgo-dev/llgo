@@ -23,6 +23,7 @@ type Box struct {
 
 var globalIntPtr *int
 var globalBoxPtr *Box
+var globalSlicePtr []*int
 
 func LeakField(b *Box) {
 	globalIntPtr = b.P
@@ -59,6 +60,32 @@ func LocalStructReadOnly(p *int) int {
 	s.P = p
 	return *s.P
 }
+
+func SliceOf(p *int) []*int {
+	var arr [1]*int
+	arr[0] = p
+	return arr[:]
+}
+
+func SliceOfDeferredStore(p *int) []*int {
+	var arr [1]*int
+	s := arr[:]
+	arr[0] = p
+	return s
+}
+
+func SliceLeak(p *int) {
+	var arr [1]*int
+	arr[0] = p
+	globalSlicePtr = arr[:]
+}
+
+func SliceElemAddrReturn(p *int) **int {
+	var arr [1]*int
+	arr[0] = p
+	s := arr[:]
+	return &s[0]
+}
 `
 	pkg := buildFromSource(t, "example.com/escsound", src, nil, directive.ScopeUser, nil, nil)
 	sum := pkg.Summary()
@@ -83,6 +110,18 @@ func LocalStructReadOnly(p *int) int {
 	}
 	if fs, _ := sum.Func("example.com/escsound.LocalStructReadOnly"); fs.Escape.NoEscapeParamMask != 0b1 || fs.Escape.ReadOnlyParamMask != 0b1 || fs.Escape.RetAliasParamMask != 0 {
 		t.Fatalf("LocalStructReadOnly should stay non-escaping & read-only: %+v", fs.Escape)
+	}
+	if fs, _ := sum.Func("example.com/escsound.SliceOf"); fs.Escape.RetAliasParamMask != 0b1 || !slices.Equal(fs.Escape.RetSlotParamMasks, []uint64{0b1}) {
+		t.Fatalf("SliceOf (arr[0] = p; return arr[:]) must mark RetAlias on p: %+v", fs.Escape)
+	}
+	if fs, _ := sum.Func("example.com/escsound.SliceOfDeferredStore"); fs.Escape.RetAliasParamMask != 0b1 || !slices.Equal(fs.Escape.RetSlotParamMasks, []uint64{0b1}) {
+		t.Fatalf("SliceOfDeferredStore (s := arr[:]; arr[0] = p; return s) must mark RetAlias on p: %+v", fs.Escape)
+	}
+	if fs, _ := sum.Func("example.com/escsound.SliceLeak"); fs.Escape.NoEscapeParamMask != 0 {
+		t.Fatalf("SliceLeak (arr[0] = p; g = arr[:]) must mark p escaping: %+v", fs.Escape)
+	}
+	if fs, _ := sum.Func("example.com/escsound.SliceElemAddrReturn"); fs.Escape.RetAliasParamMask != 0b1 {
+		t.Fatalf("SliceElemAddrReturn (&arr[:][0]) must mark RetAlias on p: %+v", fs.Escape)
 	}
 
 	// Direct GoIR verification for OpAtomic, OpIntrinsic, OpLLVMIntrinsic, and OpMakeTuple.

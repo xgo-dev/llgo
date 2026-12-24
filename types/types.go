@@ -13,7 +13,7 @@ import (
 	"github.com/xgo-dev/llgo/target"
 )
 
-// StorageClass classifies global variable storage duration for runtime/stdlib-patch vars.
+// StorageClass classifies global variable storage duration for runtime and stdlib vars.
 type StorageClass uint8
 
 const (
@@ -224,6 +224,7 @@ type Config struct {
 // exposing LLGo layout, calling-convention, storage-class, and linkage semantics.
 type Package struct {
 	raw        *gotypes.Package
+	goVersion  string
 	typesMap   map[gotypes.Type]*Type
 	objectsMap map[gotypes.Object]*Object
 	sizer      *targetSizes
@@ -237,6 +238,15 @@ func (p *Package) GoPackage() *gotypes.Package {
 		return nil
 	}
 	return p.raw
+}
+
+// GoVersion returns the normalized Go language version (e.g. "go1.24" or "")
+// that was configured when type-checking p.
+func (p *Package) GoVersion() string {
+	if p == nil {
+		return ""
+	}
+	return p.goVersion
 }
 
 func (p *Package) Path() string {

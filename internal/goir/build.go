@@ -94,6 +94,14 @@ func BuildPackage(
 		maxInlineCost:   cfg.MaxInlineCost,
 		genericDecls:    make(map[*gotypes.Func]*ast.FuncDecl),
 		localNamedScope: make(map[*gotypes.TypeName]string),
+		fileByTokFile:   make(map[*token.File]*ast.File, len(files)),
+	}
+	for _, f := range files {
+		if f != nil && f.Pos().IsValid() {
+			if tf := fset.File(f.Pos()); tf != nil {
+				b.fileByTokFile[tf] = f
+			}
+		}
 	}
 	if b.maxInlineCost <= 0 {
 		b.maxInlineCost = defaultInlineCostLimit
@@ -177,6 +185,8 @@ type pkgBuilder struct {
 
 	// Local named types declared inside functions (keyed to enclosing function symbol).
 	localNamedScope map[*gotypes.TypeName]string
+	fileByTokFile   map[*token.File]*ast.File
+	selectCaseTID   TypeID
 
 	// Summary tracking collected during AST->GoIR lowering.
 	boxedConcrete  map[TypeID]gotypes.Type

@@ -46,7 +46,7 @@ func bindAndValidateDirectives(
 		}
 		for _, d := range fd.All() {
 			if !d.AllowedIn(scope) {
-				emitScopeError(d.Pos, fmt.Sprintf("directive %q is restricted to runtime and stdlib-patch packages and is forbidden in user packages", d.Raw))
+				emitScopeError(d.Pos, fmt.Sprintf("directive %q is restricted to runtime and standard-library packages and is forbidden in user packages", d.Raw))
 				continue
 			}
 

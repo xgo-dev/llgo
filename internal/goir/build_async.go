@@ -9,19 +9,64 @@ import (
 	"github.com/xgo-dev/llgo/types"
 )
 
+// Select case direction tags and struct field indices matching runtime.rtSelectCase
+// (internal/runtime/overlay/files/runtime/chan_sync_time.go).
+const (
+	selectDirSend    int64 = 1
+	selectDirRecv    int64 = 2
+	selectDirDefault int64 = 3
+
+	selectCaseFieldDir int64 = 0
+	selectCaseFieldTyp int64 = 1 // Reserved zero; runtime.selectgo reads elem layout from hchan.
+	selectCaseFieldCh  int64 = 2
+	selectCaseFieldVal int64 = 3
+)
+
+func (b *pkgBuilder) selectCaseType() TypeID {
+	if b.selectCaseTID != 0 {
+		return b.selectCaseTID
+	}
+	intTID := b.types.basic(TypeInt)
+	uptrTID := b.types.basic(TypeUnsafePtr)
+	b.selectCaseTID = b.pkg.AddStructType("", []FieldDesc{
+		{Name: "dir", TypeID: intTID},
+		{Name: "typ", TypeID: uptrTID},
+		{Name: "ch", TypeID: uptrTID},
+		{Name: "val", TypeID: uptrTID},
+	})
+	return b.selectCaseTID
+}
+
 func (fl *funcLowerer) lowerRangeStmt(s *ast.RangeStmt, label string) {
 	rangeT := fl.exprConcreteType(s.X)
 	intTID := fl.b.types.basic(TypeInt)
 	boolTID := fl.b.types.basic(TypeBool)
 	isDefine := s.Tok == token.DEFINE
+	preAllocKV := isDefine && !fl.perIterLoopVars(s.Pos())
+	var preKeyTarget, preValTarget lhsTarget
+	if preAllocKV {
+		// Go 1.21 and earlier: allocate range `:=` variables once outside the loop.
+		if s.Key != nil {
+			preKeyTarget = fl.prepareLHSTarget(s.Key, true)
+		}
+		if s.Value != nil {
+			preValTarget = fl.prepareLHSTarget(s.Value, true)
+		}
+	}
 
 	assignKV := func(kVal int, kType gotypes.Type, hasVal bool, vVal int, vType gotypes.Type) {
 		if s.Key != nil {
-			kt := fl.prepareLHSTarget(s.Key, isDefine)
+			kt := preKeyTarget
+			if !preAllocKV {
+				kt = fl.prepareLHSTarget(s.Key, isDefine)
+			}
 			fl.storeTarget(kt, kVal, kType, s.Pos())
 		}
 		if hasVal && s.Value != nil {
-			vt := fl.prepareLHSTarget(s.Value, isDefine)
+			vt := preValTarget
+			if !preAllocKV {
+				vt = fl.prepareLHSTarget(s.Value, isDefine)
+			}
 			fl.storeTarget(vt, vVal, vType, s.Pos())
 		}
 	}
@@ -259,9 +304,11 @@ func (fl *funcLowerer) lowerSelectStmt(s *ast.SelectStmt, label string) {
 	type selectCaseInfo struct {
 		clause      *ast.CommClause
 		bodyBlk     int
-		dir         int64 // 1 = send, 2 = recv, 3 = default (matches runtime.rtSelectCase)
+		dir         int64
 		chVal       int
-		valPtr      int // *T slot for send value or recv destination (0 -> nil)
+		sendVal     int // Pre-evaluated send value for selectDirSend
+		valFieldIdx int // Field index inside packed selectBuf (0 when no slot needed)
+		valPtr      int // *T pointer into packed selectBuf (0 -> nil)
 		elemGoT     gotypes.Type
 		elemTID     TypeID
 		recvStmt    *ast.AssignStmt
@@ -270,37 +317,32 @@ func (fl *funcLowerer) lowerSelectStmt(s *ast.SelectStmt, label string) {
 
 	var commCases []selectCaseInfo
 	var defaultClause *ast.CommClause
-	defaultBlk := doneBlk
 
 	// Evaluate all channel expressions and send values in source order before OpChanSelect.
 	for _, st := range s.Body.List {
 		cc := st.(*ast.CommClause)
 		if cc.Comm == nil {
 			defaultClause = cc
-			defaultBlk = fl.newBlock()
 			continue
 		}
 		ci := selectCaseInfo{clause: cc, bodyBlk: fl.newBlock()}
 		switch comm := cc.Comm.(type) {
 		case *ast.SendStmt:
-			ci.dir = 1
+			ci.dir = selectDirSend
 			chT := gotypes.Unalias(fl.exprConcreteType(comm.Chan)).Underlying().(*gotypes.Chan)
 			ci.elemGoT = fl.substType(chT.Elem())
 			ci.elemTID = fl.b.types.lower(ci.elemGoT)
 			ci.chVal = fl.lowerExpr(comm.Chan)
-			sendVal := fl.lowerExprAs(comm.Value, ci.elemGoT)
-			slot := fl.emitAllocInCurBlock(ci.elemTID, ci.elemGoT)
-			fl.emitStore(slot.ptrVal, sendVal, comm.Pos())
-			ci.valPtr = slot.ptrVal
+			ci.sendVal = fl.lowerExprAs(comm.Value, ci.elemGoT)
 		case *ast.ExprStmt:
-			ci.dir = 2
+			ci.dir = selectDirRecv
 			unary := ast.Unparen(comm.X).(*ast.UnaryExpr)
 			chT := gotypes.Unalias(fl.exprConcreteType(unary.X)).Underlying().(*gotypes.Chan)
 			ci.chVal = fl.lowerExpr(unary.X)
 			ci.elemGoT = fl.substType(chT.Elem())
 			ci.elemTID = fl.b.types.lower(ci.elemGoT)
 		case *ast.AssignStmt:
-			ci.dir = 2
+			ci.dir = selectDirRecv
 			ci.recvStmt = comm
 			unary := ast.Unparen(comm.Rhs[0]).(*ast.UnaryExpr)
 			chT := gotypes.Unalias(fl.exprConcreteType(unary.X)).Underlying().(*gotypes.Chan)
@@ -309,8 +351,6 @@ func (fl *funcLowerer) lowerSelectStmt(s *ast.SelectStmt, label string) {
 			ci.elemTID = fl.b.types.lower(ci.elemGoT)
 			if id, isId := ast.Unparen(comm.Lhs[0]).(*ast.Ident); !isId || id.Name != "_" {
 				ci.recvValUsed = true
-				slot := fl.emitAllocInCurBlock(ci.elemTID, ci.elemGoT)
-				ci.valPtr = slot.ptrVal
 			}
 		}
 		commCases = append(commCases, ci)
@@ -329,20 +369,60 @@ func (fl *funcLowerer) lowerSelectStmt(s *ast.SelectStmt, label string) {
 		return
 	}
 
-	// Build [nCases]rtSelectCase matching runtime.selectgo(cas0, ncases) (int, bool).
+	defaultBlk := doneBlk
+	if defaultClause != nil {
+		defaultBlk = fl.newBlock()
+	}
+
+	// Pack [nTotal]rtSelectCase and all send/recv value slots into one struct
+	// allocation so a blocking/escaping select performs a single allocation per
+	// execution rather than 1 + nCases allocations.
 	nTotal := len(commCases)
 	if defaultClause != nil {
 		nTotal++
 	}
-	caseStructTID := fl.b.pkg.AddStructType("", []FieldDesc{
-		{Name: "dir", TypeID: intTID},
-		{Name: "typ", TypeID: uptrTID},
-		{Name: "ch", TypeID: uptrTID},
-		{Name: "val", TypeID: uptrTID},
-	})
+	caseStructTID := fl.b.selectCaseType()
 	casesArrTID := fl.b.pkg.AddArrayType(caseStructTID, int64(nTotal))
-	casesSlot := fl.emitAllocInCurBlock(casesArrTID, nil)
-	fl.emitMemTuple(OpMemZero, 0, 0, 0, 0, nil, s.Pos(), casesSlot.ptrVal)
+	bufFields := make([]FieldDesc, 1, 1+len(commCases))
+	bufFields[0] = FieldDesc{Name: "cases", TypeID: casesArrTID}
+	for i := range commCases {
+		if commCases[i].dir == selectDirSend || commCases[i].recvValUsed {
+			commCases[i].valFieldIdx = len(bufFields)
+			bufFields = append(bufFields, FieldDesc{
+				Name:   fmt.Sprintf("val%d", i),
+				TypeID: commCases[i].elemTID,
+			})
+		}
+	}
+	bufStructTID := fl.b.pkg.AddStructType("", bufFields)
+	bufSlot := fl.emitAllocInCurBlock(bufStructTID, nil)
+	fl.emitMemTuple(OpMemZero, 0, 0, 0, 0, nil, s.Pos(), bufSlot.ptrVal)
+
+	casesArrPtr := fl.emit(irVal{
+		op:     OpFieldAddr,
+		typeID: fl.b.types.ptrTo(casesArrTID),
+		args:   []int{bufSlot.ptrVal},
+		auxInt: 0,
+		pos:    s.Pos(),
+		slotID: -1,
+	})
+	for i := range commCases {
+		if commCases[i].valFieldIdx == 0 {
+			continue
+		}
+		vPtr := fl.emit(irVal{
+			op:     OpFieldAddr,
+			typeID: fl.b.types.ptrTo(commCases[i].elemTID),
+			args:   []int{bufSlot.ptrVal},
+			auxInt: int64(commCases[i].valFieldIdx),
+			pos:    commCases[i].clause.Pos(),
+			slotID: -1,
+		})
+		commCases[i].valPtr = vPtr
+		if commCases[i].dir == selectDirSend {
+			fl.emitStore(vPtr, commCases[i].sendVal, commCases[i].clause.Pos())
+		}
+	}
 
 	casePtrTID := fl.b.types.ptrTo(caseStructTID)
 	intPtrTID := fl.b.types.ptrTo(intTID)
@@ -354,15 +434,15 @@ func (fl *funcLowerer) lowerSelectStmt(s *ast.SelectStmt, label string) {
 		return fl.emit(irVal{op: OpConvert, typeID: uptrTID, auxType: uptrTID, args: []int{v}, pos: pos, slotID: -1})
 	}
 	writeCase := func(idx int, dir int64, chVal, valPtr int, pos token.Pos) {
-		cPtr := fl.emit(irVal{op: OpIndexAddr, typeID: casePtrTID, args: []int{casesSlot.ptrVal, fl.emitConstInt(intTID, int64(idx))}, pos: pos, slotID: -1})
-		dirPtr := fl.emit(irVal{op: OpFieldAddr, typeID: intPtrTID, args: []int{cPtr}, auxInt: 0, pos: pos, slotID: -1})
+		cPtr := fl.emit(irVal{op: OpIndexAddr, typeID: casePtrTID, args: []int{casesArrPtr, fl.emitConstInt(intTID, int64(idx))}, pos: pos, slotID: -1})
+		dirPtr := fl.emit(irVal{op: OpFieldAddr, typeID: intPtrTID, args: []int{cPtr}, auxInt: selectCaseFieldDir, pos: pos, slotID: -1})
 		fl.emitStore(dirPtr, fl.emitConstInt(intTID, dir), pos)
 		if chVal != 0 {
-			chPtr := fl.emit(irVal{op: OpFieldAddr, typeID: uptrPtrTID, args: []int{cPtr}, auxInt: 2, pos: pos, slotID: -1})
+			chPtr := fl.emit(irVal{op: OpFieldAddr, typeID: uptrPtrTID, args: []int{cPtr}, auxInt: selectCaseFieldCh, pos: pos, slotID: -1})
 			fl.emitStore(chPtr, toUptr(chVal, pos), pos)
 		}
 		if valPtr != 0 {
-			vPtr := fl.emit(irVal{op: OpFieldAddr, typeID: uptrPtrTID, args: []int{cPtr}, auxInt: 3, pos: pos, slotID: -1})
+			vPtr := fl.emit(irVal{op: OpFieldAddr, typeID: uptrPtrTID, args: []int{cPtr}, auxInt: selectCaseFieldVal, pos: pos, slotID: -1})
 			fl.emitStore(vPtr, toUptr(valPtr, pos), pos)
 		}
 	}
@@ -370,14 +450,14 @@ func (fl *funcLowerer) lowerSelectStmt(s *ast.SelectStmt, label string) {
 		writeCase(i, ci.dir, ci.chVal, ci.valPtr, ci.clause.Pos())
 	}
 	if defaultClause != nil {
-		writeCase(len(commCases), 3, 0, 0, defaultClause.Pos())
+		writeCase(len(commCases), selectDirDefault, 0, 0, defaultClause.Pos())
 	}
 
 	var selFlags ValueFlags
 	if defaultClause != nil {
 		selFlags |= FlagNonBlock
 	}
-	cas0Ptr := toUptr(casesSlot.ptrVal, s.Pos())
+	cas0Ptr := toUptr(casesArrPtr, s.Pos())
 	selRes, _ := fl.emitMemTuple(OpChanSelect, 0, 0, 0, selFlags, []TypeID{intTID, boolTID}, s.Pos(), cas0Ptr, fl.emitConstInt(intTID, int64(nTotal)))
 	chosen, recvOK := selRes[0], selRes[1]
 
@@ -392,7 +472,7 @@ func (fl *funcLowerer) lowerSelectStmt(s *ast.SelectStmt, label string) {
 	fl.cfStack = append(fl.cfStack, cfTarget{label: label, breakBlk: doneBlk, contBlk: -1})
 	for _, ci := range commCases {
 		fl.curBlk = ci.bodyBlk
-		if ci.dir == 2 && ci.recvStmt != nil {
+		if ci.dir == selectDirRecv && ci.recvStmt != nil {
 			isDef := ci.recvStmt.Tok == token.DEFINE
 			if ci.recvValUsed {
 				recvVal := fl.emitLoad(ci.elemTID, ci.valPtr, ci.clause.Pos())
@@ -549,7 +629,7 @@ func (fl *funcLowerer) synthesizeIfaceAsyncThunk(sig *gotypes.Signature, recvTID
 	resTIDs := fl.sigResultTIDs(sig)
 	sub.emitMemTuple(OpIfaceCall, 0, fl.b.internSym(slotKey), 0, 0, resTIDs, token.NoPos, pVals...)
 	sub.termRet()
-	_ = sub.finish()
+	fl.setErr(sub.finish())
 	return sym
 }
 
@@ -608,7 +688,7 @@ func (fl *funcLowerer) emitBuiltinAsyncThunk(op Op, name string, call *ast.CallE
 	default:
 		sub.termRet()
 	}
-	_ = sub.finish()
+	fl.setErr(sub.finish())
 	fl.emitMemTuple(op, 0, fl.b.internSym(sym), 0, 0, nil, call.Pos(), argVals...)
 }
 

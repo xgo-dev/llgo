@@ -14,6 +14,7 @@ import (
 // false to break) and propagating non-local returns / labeled outer jumps.
 func (fl *funcLowerer) lowerRangeFuncStmt(s *ast.RangeStmt, iterSig *gotypes.Signature, label string) {
 	if iterSig.Params() == nil || iterSig.Params().Len() != 1 {
+		fl.setErr(fmt.Errorf("goir: %s: invalid range-over-func iterator signature %s", fl.sym, iterSig))
 		return
 	}
 	intTID := fl.b.types.basic(TypeInt)
@@ -21,6 +22,7 @@ func (fl *funcLowerer) lowerRangeFuncStmt(s *ast.RangeStmt, iterSig *gotypes.Sig
 	yieldParamGoT := fl.substType(iterSig.Params().At(0).Type())
 	yieldSig, ok := gotypes.Unalias(yieldParamGoT).Underlying().(*gotypes.Signature)
 	if !ok {
+		fl.setErr(fmt.Errorf("goir: %s: range-over-func iterator parameter %s is not a function", fl.sym, yieldParamGoT))
 		return
 	}
 
@@ -66,9 +68,10 @@ func (fl *funcLowerer) lowerRangeFuncStmt(s *ast.RangeStmt, iterSig *gotypes.Sig
 	}
 	collectVarsIn(s.Body)
 
-	// Detect non-local return, outer goto labels, and outer labeled break/continue.
+	// Detect non-local return, unsupported defer, outer goto labels, and outer labeled break/continue.
 	localLabels := make(map[string]bool)
 	hasReturn := false
+	var deferPos token.Pos
 	var outerGotoNames []string
 	seenGoto := make(map[string]bool)
 	ast.Inspect(s.Body, func(cur ast.Node) bool {
@@ -83,6 +86,10 @@ func (fl *funcLowerer) lowerRangeFuncStmt(s *ast.RangeStmt, iterSig *gotypes.Sig
 			localLabels[x.Label.Name] = true
 		case *ast.ReturnStmt:
 			hasReturn = true
+		case *ast.DeferStmt:
+			if !deferPos.IsValid() {
+				deferPos = x.Pos()
+			}
 		case *ast.BranchStmt:
 			if x.Tok == token.GOTO && x.Label != nil && !seenGoto[x.Label.Name] {
 				seenGoto[x.Label.Name] = true
@@ -91,6 +98,10 @@ func (fl *funcLowerer) lowerRangeFuncStmt(s *ast.RangeStmt, iterSig *gotypes.Sig
 		}
 		return true
 	})
+	if deferPos.IsValid() {
+		fl.setErr(fmt.Errorf("goir: %s (%s): defer inside range-over-func body is not supported", fl.sym, fl.b.fset.Position(deferPos)))
+		return
+	}
 
 	type outerExit struct {
 		code     int64
@@ -270,7 +281,10 @@ func (fl *funcLowerer) lowerRangeFuncStmt(s *ast.RangeStmt, iterSig *gotypes.Sig
 		sub.emitStore(subExitPtr, sub.emitConstInt(intTID, oe.code), s.Pos())
 		sub.termRet(sub.emitConstBool(false))
 	}
-	_ = sub.finish()
+	if err := sub.finish(); err != nil {
+		fl.setErr(err)
+		return
+	}
 
 	// Build yield closure/funcval and invoke iterVal(yieldVal).
 	var yieldVal int

@@ -134,16 +134,20 @@ func analyzeLocalEscape(p *Package, f Func) LocalEscape {
 						base := v.ArgID(0)
 						po = paramOrigin[base]
 						eo = envOrigin[base]
-						if (v.Op() == OpIndexAddr || v.Op() == OpPtrAdd || v.Op() == OpConvert) && localRoot[base] != ssa.NoValue {
-							root = localRoot[base]
+						if r := localRoot[base]; r != ssa.NoValue {
+							root = r
 						}
 					}
 				case OpSliceMake:
 					if v.NumArgs() >= 2 {
 						arg0K := v.Arg(0).Type().Kind()
 						if arg0K == TypePointer || arg0K == TypeUnsafePtr {
-							po = valParamOrigin(v.ArgID(0))
-							eo = valEnvOrigin(v.ArgID(0))
+							a0 := v.ArgID(0)
+							po = paramOrigin[a0]
+							eo = envOrigin[a0]
+							if r := localRoot[a0]; r != ssa.NoValue {
+								root = r
+							}
 						}
 					}
 				case OpMapLookup, OpMapIterInit, OpMapIterNext:
@@ -177,8 +181,12 @@ func analyzeLocalEscape(p *Package, f Func) LocalEscape {
 						}
 					case OpTypeAssert, OpConvert, OpMakeIface:
 						if src.NumArgs() > 0 {
-							po = valParamOrigin(src.ArgID(0))
-							eo = valEnvOrigin(src.ArgID(0))
+							a0 := src.ArgID(0)
+							po = valParamOrigin(a0)
+							eo = valEnvOrigin(a0)
+							if r := localRoot[a0]; r != ssa.NoValue {
+								root = r
+							}
 						}
 					case OpMapLookup, OpMapIterInit, OpMapIterNext, OpSliceAppend, OpSliceMake,
 						OpMakeClosure, OpAtomic, OpIntrinsic, OpLLVMIntrinsic,

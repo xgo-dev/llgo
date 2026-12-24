@@ -1,7 +1,9 @@
 package types
 
 import (
+	"go/token"
 	gotypes "go/types"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -579,4 +581,102 @@ func TestExportImporterFallbackUnlockedConcurrency(t *testing.T) {
 			t.Fatalf("concurrent Import(shared) returned distinct *gotypes.Package instances")
 		}
 	}
+}
+
+func TestExportImporterConcurrentCyclicBlobsNoDeadlock(t *testing.T) {
+	spec, err := target.Resolve("linux", "amd64", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Build two valid export blobs that mutually reference each other:
+	// cyca.A references *cycb.B and cycb.B references *cyca.A.
+	stubB := gotypes.NewPackage("example.com/cycb", "cycb")
+	stubBNamed := gotypes.NewNamed(
+		gotypes.NewTypeName(token.NoPos, stubB, "B", nil),
+		gotypes.NewStruct(nil, nil),
+		nil,
+	)
+	stubB.Scope().Insert(stubBNamed.Obj())
+	stubB.MarkComplete()
+
+	pkgA, _, err := checkFilesForTest(t, spec, directive.ScopeUser, stubMapImporter{"example.com/cycb": stubB}, "example.com/cyca", map[string]string{
+		"a.go": `package cyca
+import "example.com/cycb"
+type A struct { Peer *cycb.B }
+`,
+	})
+	if err != nil {
+		t.Fatalf("check cyca failed: %v", err)
+	}
+
+	stubA := gotypes.NewPackage("example.com/cyca", "cyca")
+	stubANamed := gotypes.NewNamed(
+		gotypes.NewTypeName(token.NoPos, stubA, "A", nil),
+		gotypes.NewStruct(nil, nil),
+		nil,
+	)
+	stubA.Scope().Insert(stubANamed.Obj())
+	stubA.MarkComplete()
+
+	pkgB, _, err := checkFilesForTest(t, spec, directive.ScopeUser, stubMapImporter{"example.com/cyca": stubA}, "example.com/cycb", map[string]string{
+		"b.go": `package cycb
+import "example.com/cyca"
+type B struct { Peer *cyca.A }
+`,
+	})
+	if err != nil {
+		t.Fatalf("check cycb failed: %v", err)
+	}
+
+	blobA := pkgA.ExportData()
+	blobB := pkgB.ExportData()
+
+	for iter := range 20 {
+		imp := ImporterFromExportData(map[string][]byte{
+			"example.com/cyca": blobA,
+			"example.com/cycb": blobB,
+		}, nil)
+
+		done := make(chan struct{})
+		errs := make([]error, 2)
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			<-start
+			_, errs[0] = imp.Import("example.com/cyca")
+		}()
+		go func() {
+			defer wg.Done()
+			<-start
+			_, errs[1] = imp.Import("example.com/cycb")
+		}()
+		close(start)
+		go func() {
+			wg.Wait()
+			close(done)
+		}()
+
+		select {
+		case <-done:
+		case <-time.After(3 * time.Second):
+			t.Fatalf("iter %d: concurrent cyclic export import deadlocked", iter)
+		}
+		for i, e := range errs {
+			if e == nil || !strings.Contains(e.Error(), "cyclic package import") {
+				t.Fatalf("iter %d goroutine %d: expected cyclic package import error, got %v", iter, i, e)
+			}
+		}
+	}
+}
+
+type stubMapImporter map[string]*gotypes.Package
+
+func (m stubMapImporter) Import(path string) (*gotypes.Package, error) {
+	if p, ok := m[path]; ok {
+		return p, nil
+	}
+	return nil, gotypes.Error{Msg: "unknown " + path}
 }
