@@ -54,8 +54,8 @@ type ExportVar struct {
 // ExportFunc is one decoded function or method entry from L1 ExportData.
 type ExportFunc struct {
 	Name           string
-	Exported       bool
 	Link           *LinkSpec
+	Exported       bool
 	NonBlocking    bool
 	NoEscape       bool
 	NoCallback     bool

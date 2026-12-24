@@ -407,8 +407,8 @@ type deferPushInfo struct {
 type funcSuspendScan struct {
 	deferPushes       []deferPushInfo
 	hasDeferRun       bool
-	uncondRemat       map[ssa.ValueID]bool
 	hasNonDStackAlloc bool
+	uncondRemat       map[ssa.ValueID]bool
 	sites             []siteInfo
 	sitesByBlock      map[ssa.BlockID][]int
 }
