@@ -79,6 +79,20 @@ func TestFuncDomTreeAndLoopsLazyCacheAndConcurrency(t *testing.T) {
 		}
 	}
 
+	// Mutating a returned Loops() slice or Loop struct must NOT corrupt the cache.
+	loops1 := fn.Loops()
+	if len(loops1) != 1 || loops1[0].Depth != 1 {
+		t.Fatalf("unexpected initial Loops(): %+v", loops1)
+	}
+	loops1[0].Depth = 999
+	loops1[0].Latches = append(loops1[0].Latches, ssa.BlockID(77))
+	loops1[0] = nil
+
+	loops2 := fn.Loops()
+	if len(loops2) != 1 || loops2[0] == nil || loops2[0].Depth != 1 || len(loops2[0].Latches) != 1 {
+		t.Fatalf("mutating returned Loops() corrupted cached Loops(): %+v", loops2)
+	}
+
 	// Cloning into a derived Package and folding away the loop produces a fresh DomTree/Loops
 	// without disturbing the frozen parent's cached DomTree/Loops.
 	derived := pkg.Derive()

@@ -412,3 +412,27 @@ func TestOOPBlockAndValueMutatorsAndImmutabilityGuard(t *testing.T) {
 	assertPanics("stale Value.AddFlags", func() { alloc.AddFlags(FlagNonNil) })
 	assertPanics("stale Block.AddConstInt", func() { bRight.AddConstInt(i64, 1) })
 }
+
+func TestPackageVerifyDoesNotEagerlyPopulateDomCache(t *testing.T) {
+	p := NewPackage("example.com/lazydom", 8, 8)
+	i64 := p.AddBasicType(TypeInt64)
+	sig := p.AddFuncType([]TypeID{i64}, []TypeID{i64}, directive.CallConvGo, false)
+	fb := p.NewFuncBuilder("example.com/lazydom.Id", sig)
+	b0 := fb.NewBlock()
+	b0.Set(Ret(fb.Param(0)))
+	fn := p.AddFunc(fb)
+
+	if err := p.VerifyAndFreeze(); err != nil {
+		t.Fatalf("VerifyAndFreeze failed: %v", err)
+	}
+	if got := fn.rec.domCache.Load(); got != nil {
+		t.Fatalf("Package.VerifyAndFreeze eagerly populated domCache (%p); expected nil until DomTree() is queried", got)
+	}
+	dt1 := fn.DomTree()
+	if dt1 == nil || fn.rec.domCache.Load() != dt1 {
+		t.Fatalf("first DomTree() call did not populate domCache")
+	}
+	if dt2 := fn.DomTree(); dt2 != dt1 {
+		t.Fatalf("second DomTree() call returned %p, want cached %p", dt2, dt1)
+	}
+}

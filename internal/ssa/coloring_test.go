@@ -69,13 +69,12 @@ func TestColorCoLiveExactBoundaryAndLinearFallback(t *testing.T) {
 }
 
 func TestColorCompatibleClassesAndFallback(t *testing.T) {
-	// 4 active nodes in two compatibility classes: {0, 2} (class A) and {1, 3} (class B).
+	// 4 active nodes in two explicit equivalence classes: {0, 2} (class 0) and {1, 3} (class 1).
 	// 0 and 2 do not interfere (share color 0); 1 and 3 interfere (colors 1 and 2).
-	classOf := []int{0, 1, 0, 1}
-	compat := func(a, b int) bool { return classOf[a] == classOf[b] }
+	classOf := []int32{0, 1, 0, 1}
 	interf := func(a, b int) bool { return (a == 1 && b == 3) || (a == 3 && b == 1) }
 
-	colors, nColors, fallback := ssa.ColorCompatible(4, nil, 0, compat, interf)
+	colors, nColors, fallback := ssa.ColorCompatible(4, nil, classOf, 0, interf)
 	if fallback {
 		t.Fatal("expected dense compatible coloring, got fallback")
 	}
@@ -90,8 +89,66 @@ func TestColorCompatibleClassesAndFallback(t *testing.T) {
 	}
 
 	// Custom threshold triggers linear fallback cleanly.
-	fbColors, fbN, fb := ssa.ColorCompatible(4, nil, 3, compat, interf)
+	fbColors, fbN, fb := ssa.ColorCompatible(4, nil, classOf, 3, interf)
 	if !fb || fbN != 4 || fbColors[0] != 0 || fbColors[3] != 3 {
-		t.Fatalf("expected linear fallback above maxDenseNodes=3, got fb=%v n=%d colors=%v", fb, fbN, fbColors)
+		t.Fatalf("expected linear fallback above maxColorNodes=3, got fb=%v n=%d colors=%v", fb, fbN, fbColors)
+	}
+}
+
+func TestColorAndDomTreeGuardsPanicOnMismatch(t *testing.T) {
+	assertPanics := func(name string, fn func()) {
+		t.Helper()
+		defer func() {
+			if recover() == nil {
+				t.Fatalf("%s: expected panic, did not panic", name)
+			}
+		}()
+		fn()
+	}
+
+	assertPanics("ColorCoLive short active", func() {
+		_, _, _ = ssa.ColorCoLive(4, []bool{true, true}, nil, 0)
+	})
+	assertPanics("ColorCompatible short active", func() {
+		_, _, _ = ssa.ColorCompatible(4, []bool{true}, nil, 0, nil)
+	})
+	assertPanics("ColorCompatible short classOf", func() {
+		_, _, _ = ssa.ColorCompatible(4, nil, []int32{0, 1}, 0, nil)
+	})
+
+	// ComputeFrontiers must reject a FuncView whose block count disagrees with DomTree,
+	// and clipped RPO/Children/Frontier slices must have cap == len.
+	fSmall := &syntheticFunc{
+		blocks: []*syntheticBlock{
+			{id: 0, succs: []ssa.BlockID{1, 2}},
+			{id: 1, preds: []ssa.BlockID{0}, succs: []ssa.BlockID{3}},
+			{id: 2, preds: []ssa.BlockID{0}, succs: []ssa.BlockID{3}},
+			{id: 3, preds: []ssa.BlockID{1, 2}},
+		},
+		valBlk: []ssa.BlockID{ssa.NoBlock},
+		args:   [][]ssa.ValueID{nil},
+		isPhi:  []bool{false},
+	}
+	fOther := &syntheticFunc{
+		blocks: []*syntheticBlock{{id: 0}},
+		valBlk: []ssa.BlockID{ssa.NoBlock},
+		args:   [][]ssa.ValueID{nil},
+		isPhi:  []bool{false},
+	}
+	dt := ssa.BuildDomTree(fSmall)
+	assertPanics("ComputeFrontiers mismatched FuncView", func() {
+		dt.ComputeFrontiers(fOther)
+	})
+	dt.ComputeFrontiers(fSmall)
+	if cap(dt.RPO()) != len(dt.RPO()) {
+		t.Fatalf("RPO slice not clipped: len=%d cap=%d", len(dt.RPO()), cap(dt.RPO()))
+	}
+	for b := range ssa.BlockID(4) {
+		if ch := dt.Children(b); cap(ch) != len(ch) {
+			t.Fatalf("Children(%s) not clipped: len=%d cap=%d", b, len(ch), cap(ch))
+		}
+		if fr := dt.Frontier(b); cap(fr) != len(fr) {
+			t.Fatalf("Frontier(%s) not clipped: len=%d cap=%d", b, len(fr), cap(fr))
+		}
 	}
 }

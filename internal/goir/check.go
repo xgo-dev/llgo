@@ -286,7 +286,16 @@ func checkFunc(f Func) error {
 		}
 	}
 
-	dt := f.DomTree()
+	// Reuse an already-cached DomTree if present, but do NOT eagerly populate
+	// domCache during Package.Verify() so functions never queried by downstream
+	// passes do not retain a permanent *ssa.DomTree on their funcData record.
+	var dt *ssa.DomTree
+	if f.rec.committed {
+		dt = f.rec.domCache.Load()
+	}
+	if dt == nil {
+		dt = ssa.BuildDomTree(f)
+	}
 	if err := dt.VerifySSA(f); err != nil {
 		return err
 	}
