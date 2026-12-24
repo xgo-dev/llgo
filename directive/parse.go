@@ -851,6 +851,12 @@ func parseGoDirective(
 			if fn.Name != nil {
 				d.LocalName = fn.Name.Name
 			}
+			add(d)
+		} else if !isAttached && !inBody {
+			// Match Go's cmd/compile (e.g. GOROOT runtime/mfinal.go): a //go:noinline,
+			// //go:nosplit, //go:noescape, or //go:uintptrescapes comment separated
+			// from declarations by a blank line is ignored rather than rejected.
+			return
 		} else {
 			bag.Add(diag.Diagnostic{
 				Code:     "LLGO0102",
@@ -858,8 +864,8 @@ func parseGoDirective(
 				Span:     spanFromPos(fset, pos),
 				Message:  fmt.Sprintf("//go:%s must immediately precede a function declaration", name),
 			})
+			add(d)
 		}
-		add(d)
 
 	case "cgo_import_dynamic":
 		if !scope.AllowsInternal() && !cgoGenerated {
@@ -1339,6 +1345,11 @@ func parseQuotedFields(s string) ([]string, error) {
 			}
 			out = append(out, u)
 			i = j + 1
+			// Match Go's cmd/compile (e.g. GOROOT src/runtime/sys_darwin.go): consume
+			// a stray immediately-adjacent '"' followed by whitespace or EOF.
+			for i < len(s) && s[i] == '"' && (i+1 == len(s) || s[i+1] == ' ' || s[i+1] == '\t') {
+				i++
+			}
 			continue
 		}
 		j := i
