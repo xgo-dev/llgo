@@ -33,12 +33,13 @@ func ComputeSummary(p *Package) *RawSummary {
 	}
 
 	importsReflect := slices.Contains(existingReach.Imports, "reflect")
+	boxedMethods := boxedMethodSet(existingBoxed)
 	for i := range p.NumFuncs() {
 		f := p.FuncAt(i)
 		if f.IsExported() {
 			raw.HasCCallback = true
 		}
-		fs := summarizeFunc(p, f, defaultInlineCostLimit, importsReflect)
+		fs := summarizeFunc(p, f, defaultInlineCostLimit, importsReflect, boxedMethods)
 		raw.Funcs = append(raw.Funcs, fs)
 		raw.Reach.ReachUses = mergeReachUses(raw.Reach.ReachUses, fs.ReachUses)
 	}
@@ -94,12 +95,13 @@ func (b *pkgBuilder) buildRawSummary() *RawSummary {
 		HasCCallback: b.hasCCallback,
 	}
 
+	boxedMethods := boxedMethodSet(raw.BoxedImpls)
 	for i := range b.pkg.NumFuncs() {
 		f := b.pkg.FuncAt(i)
 		if f.IsExported() {
 			raw.HasCCallback = true
 		}
-		fs := summarizeFunc(b.pkg, f, b.maxInlineCost, importsReflect)
+		fs := summarizeFunc(b.pkg, f, b.maxInlineCost, importsReflect, boxedMethods)
 		raw.Funcs = append(raw.Funcs, fs)
 		reach.ReachUses = mergeReachUses(reach.ReachUses, fs.ReachUses)
 	}
@@ -240,11 +242,31 @@ func mergeReachUses(a, b ReachUses) ReachUses {
 	}
 }
 
-func summarizeFunc(p *Package, f Func, maxInlineCost int32, pkgImportsReflect bool) FuncSummary {
+func boxedMethodSet(impls []IfaceImpl) map[string]bool {
+	if len(impls) == 0 {
+		return nil
+	}
+	out := make(map[string]bool, len(impls))
+	for _, bi := range impls {
+		if bi.ConcreteMethod != "" {
+			out[bi.ConcreteMethod] = true
+		}
+	}
+	return out
+}
+
+func summarizeFunc(p *Package, f Func, maxInlineCost int32, pkgImportsReflect bool, boxedMethods map[string]bool) FuncSummary {
 	sym := f.Sym()
 	pkgPath := p.PkgPath()
 	isInit := sym == pkgPath+".init" || strings.HasPrefix(sym, pkgPath+".init#")
 	isMain := pkgPath == "main" && sym == "main.main"
+	// Entry package `main` cannot be imported by any other package, so only its
+	// boxed interface methods (eligible for closed-world devirtualization in
+	// callees) can ever be cross-package inlined. Omitting InlineCandidate for
+	// non-boxed main functions (like main.main$func1 handlers) keeps main's
+	// RawSummary.Digest() and Stage 3 PlanKey stable across body/constant edits.
+	// Intra-package inlining resolves local pkg.Func(sym) directly.
+	unimportableMain := pkgPath == "main" && !boxedMethods[sym] && !f.IsExported()
 
 	fs := FuncSummary{
 		Sym:    sym,
@@ -409,7 +431,7 @@ func summarizeFunc(p *Package, f Func, maxInlineCost int32, pkgImportsReflect bo
 	fs.FactoryReturnType = detectFactoryReturnType(p, f)
 	fs.InlineCost = inlineCost
 
-	if !isInit && !isMain && !disallowInline &&
+	if !isInit && !isMain && !unimportableMain && !disallowInline &&
 		!f.IsNoInline() && !f.HasUintptrEscapes() && !f.SkipCrossPkgInline() &&
 		inlineCost <= maxInlineCost {
 		fs.InlineCandidate = true

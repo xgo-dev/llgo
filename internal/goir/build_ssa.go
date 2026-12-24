@@ -228,8 +228,13 @@ func (fl *funcLowerer) runMem2Reg(dt *ssa.DomTree) {
 	}
 	slices.Sort(promotableIDs)
 
+	type slotPhiEntry struct {
+		sid   int
+		phiID int
+	}
+
 	nBlocks := len(fl.blocks)
-	slotPhi := make([]map[int]int, nBlocks)
+	slotPhi := make([][]slotPhiEntry, nBlocks)
 	for _, sid := range promotableIDs {
 		hasPhi := make([]bool, nBlocks)
 		inWork := make([]bool, nBlocks)
@@ -248,10 +253,7 @@ func (fl *funcLowerer) runMem2Reg(dt *ssa.DomTree) {
 				}
 				hasPhi[y] = true
 				phiID := fl.prependPhi(y, fl.slots[sid].elemType)
-				if slotPhi[y] == nil {
-					slotPhi[y] = make(map[int]int)
-				}
-				slotPhi[y][sid] = phiID
+				slotPhi[y] = append(slotPhi[y], slotPhiEntry{sid: sid, phiID: phiID})
 				if !inWork[y] {
 					inWork[y] = true
 					work = append(work, y)
@@ -292,16 +294,9 @@ func (fl *funcLowerer) runMem2Reg(dt *ssa.DomTree) {
 			curVal[sid] = val
 		}
 
-		// Record Phi definitions at block entry (deterministic slot order).
-		if phis := slotPhi[b]; len(phis) > 0 {
-			sids := make([]int, 0, len(phis))
-			for sid := range phis {
-				sids = append(sids, sid)
-			}
-			slices.Sort(sids)
-			for _, sid := range sids {
-				setCur(sid, phis[sid])
-			}
+		// Record Phi definitions at block entry (deterministic ascending slot order).
+		for _, ent := range slotPhi[b] {
+			setCur(ent.sid, ent.phiID)
 		}
 
 		blk := fl.blocks[b]
@@ -330,7 +325,8 @@ func (fl *funcLowerer) runMem2Reg(dt *ssa.DomTree) {
 			blk.controls[i] = resolve(ctrl)
 		}
 
-		// Populate incoming Phi operands for every outgoing edge (supports multi-edge switches).
+		// Populate incoming Phi operands in deterministic ascending slot order
+		// so lazy emitZeroInEntry calls in readCur produce identical entry blocks.
 		for si, succ := range blk.succs {
 			phis := slotPhi[succ]
 			if len(phis) == 0 {
@@ -346,8 +342,8 @@ func (fl *funcLowerer) runMem2Reg(dt *ssa.DomTree) {
 			if predIdx < 0 {
 				continue
 			}
-			for sid, phiID := range phis {
-				fl.vals[phiID].args[predIdx] = readCur(sid)
+			for _, ent := range phis {
+				fl.vals[ent.phiID].args[predIdx] = readCur(ent.sid)
 			}
 		}
 
