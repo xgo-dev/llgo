@@ -304,14 +304,31 @@ func (tl *typeLowerer) lowerStructMemType(t goir.Type) (lir.TypeID, error) {
 
 // loweredSig describes the physical LIR calling signature derived from a GoIR
 // signature or call site, accounting for large-aggregate ByVal and SRet lowering.
+// Per LLVM IR rules, at most one ParamSRet exists, it is ALWAYS placed at
+// physical parameter index 0 with ByValSize equal to the packed return buffer
+// size, and the LLVM function returns void whenever hasSRet is true.
 type loweredSig struct {
-	sig             lir.FuncSig
-	paramIsByVal    []bool
-	resultIsSRet    []bool
-	resultSRetParam []int // Go result idx -> physical param idx (or -1 if direct)
-	resultScalarPos []int // Go result idx -> index into sig.Results (or -1 if sret)
-	sretResultIdx   []int // sret index -> Go result idx
-	multiRetStruct  lir.TypeID
+	sig              lir.FuncSig
+	paramOffset      int // 1 when hasSRet (ParamSRet at index 0), else 0
+	paramIsByVal     []bool
+	hasSRet          bool
+	sretSize         int64
+	sretAlign        int64
+	sretResultOffset []int64 // Go result idx -> byte offset inside sret buffer
+	multiRetStruct   lir.TypeID
+}
+
+func (ls loweredSig) hasByVal() bool {
+	for _, b := range ls.paramIsByVal {
+		if b {
+			return true
+		}
+	}
+	return false
+}
+
+func (ls loweredSig) needsCallSig() bool {
+	return ls.hasSRet || ls.hasByVal() || ls.sig.CallConv != lir.CCGo
 }
 
 func (tl *typeLowerer) lowerFuncSig(sigType goir.Type, esc ipa.EscapeSummary, defaultCC directive.CallConv) (loweredSig, error) {
@@ -336,12 +353,13 @@ func (tl *typeLowerer) lowerFuncSig(sigType goir.Type, esc ipa.EscapeSummary, de
 	}
 	if esc.Known() {
 		for i := range len(params) {
-			if ls.sig.Params[i].TypeID == tl.ptrT {
+			pi := i + ls.paramOffset
+			if ls.sig.Params[pi].TypeID == tl.ptrT {
 				if !esc.ParamEscapes(i) {
-					ls.sig.Params[i].Attr |= lir.ParamNoCapture
+					ls.sig.Params[pi].Attr |= lir.ParamNoCapture
 				}
 				if esc.ParamReadOnly(i) {
-					ls.sig.Params[i].Attr |= lir.ParamReadOnly
+					ls.sig.Params[pi].Attr |= lir.ParamReadOnly
 				}
 			}
 		}
@@ -354,13 +372,67 @@ func (tl *typeLowerer) lowerCallSig(paramTypes, resTypes []goir.Type, cc directi
 		sig: lir.FuncSig{
 			CallConv: lowerCallConv(cc),
 			Variadic: variadic,
-			Params:   make([]lir.ParamSpec, 0, len(paramTypes)+len(resTypes)),
+			Params:   make([]lir.ParamSpec, 0, len(paramTypes)+1),
 			Results:  make([]lir.TypeID, 0, len(resTypes)),
 		},
-		paramIsByVal:    make([]bool, len(paramTypes)),
-		resultIsSRet:    make([]bool, len(resTypes)),
-		resultSRetParam: make([]int, len(resTypes)),
-		resultScalarPos: make([]int, len(resTypes)),
+		paramIsByVal: make([]bool, len(paramTypes)),
+	}
+
+	// Determine whether results can be returned directly in registers/tuple or
+	// must be packed into a single LLVM-compliant sret buffer at param index 0.
+	// LLVM requires at most one sret parameter at index 0 and a void return type.
+	useSRet := false
+	var physRes []lir.TypeID
+	var retTupleOff int64
+	var retTupleMaxAlign int64 = 1
+	if len(resTypes) > 0 {
+		physRes = make([]lir.TypeID, len(resTypes))
+		for i, rt := range resTypes {
+			if isLargeAggregate(rt) {
+				useSRet = true
+				break
+			}
+			physT, err := tl.lowerSSAType(rt.ID())
+			if err != nil {
+				return loweredSig{}, err
+			}
+			physRes[i] = physT
+			pt := tl.cgu.Type(physT)
+			fa := max(pt.Align(), 1)
+			retTupleMaxAlign = max(retTupleMaxAlign, fa)
+			retTupleOff = alignUp(retTupleOff, fa) + pt.Size()
+		}
+		if !useSRet && len(resTypes) >= 2 && alignUp(retTupleOff, retTupleMaxAlign) > MaxScalarAggregateBytes {
+			useSRet = true
+		}
+	}
+
+	if useSRet {
+		ls.hasSRet = true
+		ls.paramOffset = 1
+		ls.sretResultOffset = make([]int64, len(resTypes))
+		var off int64
+		var maxAlign int64 = 1
+		for i, rt := range resTypes {
+			fa := max(rt.Align(), 1)
+			maxAlign = max(maxAlign, fa)
+			off = alignUp(off, fa)
+			ls.sretResultOffset[i] = off
+			off += rt.Size()
+		}
+		ls.sretAlign = maxAlign
+		ls.sretSize = max(alignUp(off, maxAlign), 1)
+		ls.sig.Params = append(ls.sig.Params, lir.ParamSpec{
+			TypeID:    tl.ptrT,
+			Attr:      lir.ParamSRet,
+			ByValSize: ls.sretSize,
+		})
+	} else if len(physRes) > 0 {
+		ls.sig.Results = physRes
+		if len(physRes) >= 2 {
+			tupleSize := alignUp(retTupleOff, retTupleMaxAlign)
+			ls.multiRetStruct = tl.cgu.AddStructType(tupleSize, retTupleMaxAlign, false, physRes...)
+		}
 	}
 
 	for i, pt := range paramTypes {
@@ -380,51 +452,6 @@ func (tl *typeLowerer) lowerCallSig(paramTypes, resTypes []goir.Type, cc directi
 		ls.sig.Params = append(ls.sig.Params, lir.ParamSpec{TypeID: physT})
 	}
 
-	// Lower results: any large aggregate (> MaxScalarAggregateBytes) OR any result
-	// that would push a multi-return tuple struct past MaxScalarAggregateBytes is
-	// lowered via an appended ParamSRet pointer parameter so VerifyAggregateLimit
-	// always passes.
-	var retTupleOff int64
-	var retTupleMaxAlign int64 = 1
-	for i, rt := range resTypes {
-		ls.resultSRetParam[i] = -1
-		ls.resultScalarPos[i] = -1
-		useSRet := isLargeAggregate(rt)
-		var physT lir.TypeID
-		if !useSRet {
-			var err error
-			physT, err = tl.lowerSSAType(rt.ID())
-			if err != nil {
-				return loweredSig{}, err
-			}
-			pt := tl.cgu.Type(physT)
-			nextAlign := max(retTupleMaxAlign, max(pt.Align(), 1))
-			nextOff := alignUp(retTupleOff, max(pt.Align(), 1)) + pt.Size()
-			if len(ls.sig.Results) >= 1 && alignUp(nextOff, nextAlign) > MaxScalarAggregateBytes {
-				useSRet = true
-			} else {
-				retTupleMaxAlign = nextAlign
-				retTupleOff = nextOff
-			}
-		}
-		if useSRet {
-			ls.resultIsSRet[i] = true
-			ls.resultSRetParam[i] = len(ls.sig.Params)
-			ls.sretResultIdx = append(ls.sretResultIdx, i)
-			ls.sig.Params = append(ls.sig.Params, lir.ParamSpec{
-				TypeID: tl.ptrT,
-				Attr:   lir.ParamSRet,
-			})
-		} else {
-			ls.resultScalarPos[i] = len(ls.sig.Results)
-			ls.sig.Results = append(ls.sig.Results, physT)
-		}
-	}
-
-	if len(ls.sig.Results) >= 2 {
-		tupleSize := alignUp(retTupleOff, retTupleMaxAlign)
-		ls.multiRetStruct = tl.cgu.AddStructType(tupleSize, retTupleMaxAlign, false, ls.sig.Results...)
-	}
 	return ls, nil
 }
 

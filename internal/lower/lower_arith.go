@@ -40,17 +40,11 @@ func (fl *funcLowerer) lowerBinaryArith(v goir.Value) error {
 	case goir.OpDiv:
 		if isFloat {
 			lid = fl.lirFn.AddValue(fl.curBlk, lir.OpFDiv, physT, 0, "", x, y)
-		} else if isSigned {
-			lid = fl.lirFn.AddValue(fl.curBlk, lir.OpSDiv, physT, 0, "", x, y)
 		} else {
-			lid = fl.lirFn.AddValue(fl.curBlk, lir.OpUDiv, physT, 0, "", x, y)
+			lid = fl.lowerIntDivRem(v, physT, x, y, k, isSigned, false)
 		}
 	case goir.OpRem:
-		if isSigned {
-			lid = fl.lirFn.AddValue(fl.curBlk, lir.OpSRem, physT, 0, "", x, y)
-		} else {
-			lid = fl.lirFn.AddValue(fl.curBlk, lir.OpURem, physT, 0, "", x, y)
-		}
+		lid = fl.lowerIntDivRem(v, physT, x, y, k, isSigned, true)
 	case goir.OpAnd:
 		lid = fl.lirFn.AddValue(fl.curBlk, lir.OpAnd, physT, 0, "", x, y)
 	case goir.OpOr:
@@ -58,13 +52,9 @@ func (fl *funcLowerer) lowerBinaryArith(v goir.Value) error {
 	case goir.OpXor:
 		lid = fl.lirFn.AddValue(fl.curBlk, lir.OpXor, physT, 0, "", x, y)
 	case goir.OpShl:
-		lid = fl.lirFn.AddValue(fl.curBlk, lir.OpShl, physT, 0, "", x, y)
+		lid = fl.lowerIntShift(v, physT, x, y, k, false, false)
 	case goir.OpShr:
-		if isSigned {
-			lid = fl.lirFn.AddValue(fl.curBlk, lir.OpAShr, physT, 0, "", x, y)
-		} else {
-			lid = fl.lirFn.AddValue(fl.curBlk, lir.OpLShr, physT, 0, "", x, y)
-		}
+		lid = fl.lowerIntShift(v, physT, x, y, k, true, isSigned)
 	case goir.OpAndNot:
 		allOnes := fl.lirFn.AddValue(fl.curBlk, lir.OpConstInt, physT, -1, "")
 		invY := fl.lirFn.AddValue(fl.curBlk, lir.OpXor, physT, 0, "", y, allOnes)
@@ -72,6 +62,180 @@ func (fl *funcLowerer) lowerBinaryArith(v goir.Value) error {
 	}
 	fl.valMap[v.ID()] = lid
 	return nil
+}
+
+func signExtendConst(val int64, width int64) int64 {
+	if width <= 0 || width >= 64 {
+		return val
+	}
+	shift := uint(64 - width)
+	return (val << shift) >> shift
+}
+
+func maskConst(val int64, width int64) uint64 {
+	if width <= 0 || width >= 64 {
+		return uint64(val)
+	}
+	return uint64(val) & ((uint64(1) << uint(width)) - 1)
+}
+
+// lowerIntDivRem lowers integer OpDiv/OpRem honoring Go spec guards so LLVM
+// never sees UB/poison or hardware SIGFPE:
+//  1. Division/remainder by zero traps via runtime.panicdivide.
+//  2. Signed MinInt / -1 wraps to MinInt (computed via -x) and MinInt % -1 == 0.
+func (fl *funcLowerer) lowerIntDivRem(v goir.Value, physT lir.TypeID, x, y ssa.ValueID, k goir.TypeKind, isSigned, isRem bool) ssa.ValueID {
+	w := intBitWidth(k, fl.tl.wordSize)
+	yGo := v.Arg(1)
+	yIsConst := yGo.Op() == goir.OpConstInt
+	var ySigned int64
+	var yUnsigned uint64
+	if yIsConst {
+		ySigned = signExtendConst(yGo.AuxInt(), w)
+		yUnsigned = maskConst(yGo.AuxInt(), w)
+	}
+
+	// 1. Guard division/remainder by zero unless divisor is a non-zero constant.
+	if !yIsConst || yUnsigned == 0 {
+		zero := fl.lirFn.AddValue(fl.curBlk, lir.OpConstInt, physT, 0, "")
+		isZero := fl.lirFn.AddValue(fl.curBlk, lir.OpICmp, fl.tl.i1T, lir.ICmpEQ, "", y, zero)
+		bZero := fl.lirFn.AddBlock()
+		bNonZero := fl.lirFn.AddBlock()
+		fl.lirFn.SetBlock(fl.curBlk, lir.BlockIf, []ssa.ValueID{isZero}, []ssa.BlockID{bZero, bNonZero})
+
+		pCall := fl.lirFn.AddValue(bZero, lir.OpCall, fl.tl.voidT, 0, "runtime.panicdivide")
+		fl.lirFn.Value(pCall).SetPos(v.Pos())
+		fl.markSafepoint(pCall, nil)
+		if fl.hasDefer {
+			bNorm := fl.lirFn.AddBlock()
+			bLPad := fl.lirFn.AddBlock()
+			fl.lirFn.SetBlock(bZero, lir.BlockInvoke, []ssa.ValueID{pCall}, []ssa.BlockID{bNorm, bLPad})
+			fl.lirFn.SetBlock(bNorm, lir.BlockUnreachable, nil, nil)
+			ex := fl.lirFn.AddValue(bLPad, lir.OpLandingPad, fl.tl.ptrT, 0, "__llgo_eh_personality")
+			ent := fl.lirFn.AddValue(bLPad, lir.OpCall, fl.tl.voidT, 0, "__llgo_eh_enter_lpad", fl.ehSlot, ex)
+			fl.lirFn.Value(ent).AddFlags(lir.FlagNoUnwind)
+			fl.routeUnwindToDeferDrain(bLPad, ex)
+		} else {
+			fl.lirFn.SetBlock(bZero, lir.BlockUnreachable, nil, nil)
+		}
+		fl.curBlk = bNonZero
+	}
+
+	if !isSigned {
+		if isRem {
+			return fl.lirFn.AddValue(fl.curBlk, lir.OpURem, physT, 0, "", x, y)
+		}
+		return fl.lirFn.AddValue(fl.curBlk, lir.OpUDiv, physT, 0, "", x, y)
+	}
+
+	// 2. Signed divisor == -1 fast-path or branchless guard against MinInt / -1 UB.
+	if yIsConst {
+		if ySigned == -1 {
+			zero := fl.lirFn.AddValue(fl.curBlk, lir.OpConstInt, physT, 0, "")
+			if isRem {
+				return zero
+			}
+			return fl.lirFn.AddValue(fl.curBlk, lir.OpISub, physT, 0, "", zero, x)
+		}
+		if isRem {
+			return fl.lirFn.AddValue(fl.curBlk, lir.OpSRem, physT, 0, "", x, y)
+		}
+		return fl.lirFn.AddValue(fl.curBlk, lir.OpSDiv, physT, 0, "", x, y)
+	}
+
+	negOne := fl.lirFn.AddValue(fl.curBlk, lir.OpConstInt, physT, -1, "")
+	one := fl.lirFn.AddValue(fl.curBlk, lir.OpConstInt, physT, 1, "")
+	zero := fl.lirFn.AddValue(fl.curBlk, lir.OpConstInt, physT, 0, "")
+	isNegOne := fl.lirFn.AddValue(fl.curBlk, lir.OpICmp, fl.tl.i1T, lir.ICmpEQ, "", y, negOne)
+	// Replace -1 with 1 before sdiv/srem so LLVM never observes MinInt / -1 UB or SIGFPE.
+	safeY := fl.lirFn.AddValue(fl.curBlk, lir.OpSelect, physT, 0, "", isNegOne, one, y)
+	if isRem {
+		r := fl.lirFn.AddValue(fl.curBlk, lir.OpSRem, physT, 0, "", x, safeY)
+		return fl.lirFn.AddValue(fl.curBlk, lir.OpSelect, physT, 0, "", isNegOne, zero, r)
+	}
+	q := fl.lirFn.AddValue(fl.curBlk, lir.OpSDiv, physT, 0, "", x, safeY)
+	negX := fl.lirFn.AddValue(fl.curBlk, lir.OpISub, physT, 0, "", zero, x)
+	return fl.lirFn.AddValue(fl.curBlk, lir.OpSelect, physT, 0, "", isNegOne, negX, q)
+}
+
+// lowerIntShift lowers integer OpShl/OpShr honoring Go's overshift semantics
+// (shift >= W yields 0 for shl/lshr and sign-bit fill x >> (W-1) for signed
+// ashr) and matching operand bitwidths so LLVM never produces shift poison.
+func (fl *funcLowerer) lowerIntShift(v goir.Value, physT lir.TypeID, x, y ssa.ValueID, k goir.TypeKind, isRight, isSigned bool) ssa.ValueID {
+	w := intBitWidth(k, fl.tl.wordSize)
+	yGo := v.Arg(1)
+	yk := yGo.Type().Kind()
+	yw := intBitWidth(yk, fl.tl.wordSize)
+	ySigned := isSignedIntKind(yk)
+
+	// Constant shift amount: fold overshift or emit poison-free constant shift directly.
+	if yGo.Op() == goir.OpConstInt {
+		amt := yGo.AuxInt()
+		var overshift bool
+		if ySigned {
+			sAmt := signExtendConst(amt, yw)
+			overshift = sAmt < 0 || sAmt >= w
+			amt = sAmt
+		} else {
+			uAmt := maskConst(amt, yw)
+			overshift = uAmt >= uint64(w)
+			amt = int64(uAmt)
+		}
+		if overshift {
+			if isRight && isSigned {
+				maxShift := fl.lirFn.AddValue(fl.curBlk, lir.OpConstInt, physT, w-1, "")
+				return fl.lirFn.AddValue(fl.curBlk, lir.OpAShr, physT, 0, "", x, maxShift)
+			}
+			return fl.lirFn.AddValue(fl.curBlk, lir.OpConstInt, physT, 0, "")
+		}
+		cAmt := fl.lirFn.AddValue(fl.curBlk, lir.OpConstInt, physT, amt, "")
+		if !isRight {
+			return fl.lirFn.AddValue(fl.curBlk, lir.OpShl, physT, 0, "", x, cAmt)
+		}
+		if isSigned {
+			return fl.lirFn.AddValue(fl.curBlk, lir.OpAShr, physT, 0, "", x, cAmt)
+		}
+		return fl.lirFn.AddValue(fl.curBlk, lir.OpLShr, physT, 0, "", x, cAmt)
+	}
+
+	// Dynamic shift amount: compare unsigned y < W at max(W, yW) width BEFORE truncation.
+	yPhys := fl.lirFn.Value(y).TypeID
+	cmpT := physT
+	yCmp := y
+	if yw > w {
+		cmpT = yPhys
+	} else if yw < w {
+		if ySigned {
+			yCmp = fl.lirFn.AddValue(fl.curBlk, lir.OpSExt, physT, 0, "", y)
+		} else {
+			yCmp = fl.lirFn.AddValue(fl.curBlk, lir.OpZExt, physT, 0, "", y)
+		}
+	}
+	wConst := fl.lirFn.AddValue(fl.curBlk, lir.OpConstInt, cmpT, w, "")
+	inRange := fl.lirFn.AddValue(fl.curBlk, lir.OpICmp, fl.tl.i1T, lir.ICmpULT, "", yCmp, wConst)
+
+	// Coerce y to x's physical type physT.
+	yAsX := y
+	switch {
+	case yw < w:
+		yAsX = yCmp
+	case yw > w:
+		yAsX = fl.lirFn.AddValue(fl.curBlk, lir.OpTrunc, physT, 0, "", y)
+	}
+
+	if isRight && isSigned {
+		maxShift := fl.lirFn.AddValue(fl.curBlk, lir.OpConstInt, physT, w-1, "")
+		clamped := fl.lirFn.AddValue(fl.curBlk, lir.OpSelect, physT, 0, "", inRange, yAsX, maxShift)
+		return fl.lirFn.AddValue(fl.curBlk, lir.OpAShr, physT, 0, "", x, clamped)
+	}
+	zero := fl.lirFn.AddValue(fl.curBlk, lir.OpConstInt, physT, 0, "")
+	clamped := fl.lirFn.AddValue(fl.curBlk, lir.OpSelect, physT, 0, "", inRange, yAsX, zero)
+	var shifted ssa.ValueID
+	if !isRight {
+		shifted = fl.lirFn.AddValue(fl.curBlk, lir.OpShl, physT, 0, "", x, clamped)
+	} else {
+		shifted = fl.lirFn.AddValue(fl.curBlk, lir.OpLShr, physT, 0, "", x, clamped)
+	}
+	return fl.lirFn.AddValue(fl.curBlk, lir.OpSelect, physT, 0, "", inRange, shifted, zero)
 }
 
 func (fl *funcLowerer) lowerUnaryArith(v goir.Value) error {
@@ -109,18 +273,56 @@ func (fl *funcLowerer) lowerCompare(v goir.Value) error {
 	argT := v.Arg(0).Type()
 	k := argT.Kind()
 
-	if k == goir.TypeString && (v.Op() == goir.OpCmpEQ || v.Op() == goir.OpCmpNE) {
+	if k == goir.TypeString {
 		xPtr := fl.lirFn.AddValue(fl.curBlk, lir.OpSelectN, fl.tl.ptrT, 0, "", x)
 		xLen := fl.lirFn.AddValue(fl.curBlk, lir.OpSelectN, fl.tl.wordT, 1, "", x)
 		yPtr := fl.lirFn.AddValue(fl.curBlk, lir.OpSelectN, fl.tl.ptrT, 0, "", y)
 		yLen := fl.lirFn.AddValue(fl.curBlk, lir.OpSelectN, fl.tl.wordT, 1, "", y)
-		eq := fl.lirFn.AddValue(fl.curBlk, lir.OpCall, fl.tl.i1T, 0, "runtime.strequalVal", xPtr, xLen, yPtr, yLen)
-		fl.lirFn.Value(eq).AddFlags(lir.FlagNoUnwind)
-		if v.Op() == goir.OpCmpNE {
-			one := fl.lirFn.AddValue(fl.curBlk, lir.OpConstInt, fl.tl.i1T, 1, "")
-			eq = fl.lirFn.AddValue(fl.curBlk, lir.OpXor, fl.tl.i1T, 0, "", eq, one)
+		if v.Op() == goir.OpCmpEQ || v.Op() == goir.OpCmpNE {
+			eq := fl.lirFn.AddValue(fl.curBlk, lir.OpCall, fl.tl.i1T, 0, "runtime.strequalVal", xPtr, xLen, yPtr, yLen)
+			fl.lirFn.Value(eq).AddFlags(lir.FlagNoUnwind)
+			if v.Op() == goir.OpCmpNE {
+				one := fl.lirFn.AddValue(fl.curBlk, lir.OpConstInt, fl.tl.i1T, 1, "")
+				eq = fl.lirFn.AddValue(fl.curBlk, lir.OpXor, fl.tl.i1T, 0, "", eq, one)
+			}
+			fl.valMap[v.ID()] = eq
+			return nil
 		}
-		fl.valMap[v.ID()] = eq
+		cmp := fl.lirFn.AddValue(fl.curBlk, lir.OpCall, fl.tl.wordT, 0, "runtime.cmpstring", xPtr, xLen, yPtr, yLen)
+		fl.lirFn.Value(cmp).AddFlags(lir.FlagNoUnwind)
+		zero := fl.lirFn.AddValue(fl.curBlk, lir.OpConstInt, fl.tl.wordT, 0, "")
+		var pred int64
+		switch v.Op() {
+		case goir.OpCmpLT:
+			pred = lir.ICmpSLT
+		case goir.OpCmpLE:
+			pred = lir.ICmpSLE
+		case goir.OpCmpGT:
+			pred = lir.ICmpSGT
+		default:
+			pred = lir.ICmpSGE
+		}
+		fl.valMap[v.ID()] = fl.lirFn.AddValue(fl.curBlk, lir.OpICmp, fl.tl.i1T, pred, "", cmp, zero)
+		return nil
+	}
+	if (k == goir.TypeComplex64 || k == goir.TypeComplex128) && (v.Op() == goir.OpCmpEQ || v.Op() == goir.OpCmpNE) {
+		elemT := fl.tl.f64T
+		if k == goir.TypeComplex64 {
+			elemT = fl.tl.f32T
+		}
+		xRe := fl.lirFn.AddValue(fl.curBlk, lir.OpSelectN, elemT, 0, "", x)
+		xIm := fl.lirFn.AddValue(fl.curBlk, lir.OpSelectN, elemT, 1, "", x)
+		yRe := fl.lirFn.AddValue(fl.curBlk, lir.OpSelectN, elemT, 0, "", y)
+		yIm := fl.lirFn.AddValue(fl.curBlk, lir.OpSelectN, elemT, 1, "", y)
+		if v.Op() == goir.OpCmpEQ {
+			reEq := fl.lirFn.AddValue(fl.curBlk, lir.OpFCmp, fl.tl.i1T, lir.FCmpOEQ, "", xRe, yRe)
+			imEq := fl.lirFn.AddValue(fl.curBlk, lir.OpFCmp, fl.tl.i1T, lir.FCmpOEQ, "", xIm, yIm)
+			fl.valMap[v.ID()] = fl.lirFn.AddValue(fl.curBlk, lir.OpAnd, fl.tl.i1T, 0, "", reEq, imEq)
+		} else {
+			reNe := fl.lirFn.AddValue(fl.curBlk, lir.OpFCmp, fl.tl.i1T, lir.FCmpUNE, "", xRe, yRe)
+			imNe := fl.lirFn.AddValue(fl.curBlk, lir.OpFCmp, fl.tl.i1T, lir.FCmpUNE, "", xIm, yIm)
+			fl.valMap[v.ID()] = fl.lirFn.AddValue(fl.curBlk, lir.OpOr, fl.tl.i1T, 0, "", reNe, imNe)
+		}
 		return nil
 	}
 	if k == goir.TypeInterface && (v.Op() == goir.OpCmpEQ || v.Op() == goir.OpCmpNE) {
@@ -148,7 +350,7 @@ func (fl *funcLowerer) lowerCompare(v goir.Value) error {
 		case goir.OpCmpEQ:
 			pred = lir.FCmpOEQ
 		case goir.OpCmpNE:
-			pred = lir.FCmpONE
+			pred = lir.FCmpUNE
 		case goir.OpCmpLT:
 			pred = lir.FCmpOLT
 		case goir.OpCmpLE:
@@ -217,12 +419,21 @@ func (fl *funcLowerer) lowerConvert(v goir.Value) error {
 	if sk == goir.TypeString && dk == goir.TypeSlice {
 		sPtr := fl.lirFn.AddValue(fl.curBlk, lir.OpSelectN, fl.tl.ptrT, 0, "", src)
 		sLen := fl.lirFn.AddValue(fl.curBlk, lir.OpSelectN, fl.tl.wordT, 1, "", src)
-		newPtr := fl.lirFn.AddValue(fl.curBlk, lir.OpCall, fl.tl.ptrT, 0, "runtime.stringtoslicebyte", sPtr, sLen)
-		fl.markSafepoint(newPtr, nil)
+		var newPtr, outLen ssa.ValueID
+		if dstT.Elem().Kind() == goir.TypeInt32 {
+			outLenPtr := fl.preWordSlot[v.ID()]
+			newPtr = fl.lirFn.AddValue(fl.curBlk, lir.OpCall, fl.tl.ptrT, 0, "runtime.stringtoslicerune", sPtr, sLen, outLenPtr)
+			fl.markSafepoint(newPtr, nil)
+			outLen = fl.lirFn.AddValue(fl.curBlk, lir.OpLoad, fl.tl.wordT, fl.tl.wordSize, "", outLenPtr)
+		} else {
+			newPtr = fl.lirFn.AddValue(fl.curBlk, lir.OpCall, fl.tl.ptrT, 0, "runtime.stringtoslicebyte", sPtr, sLen)
+			fl.markSafepoint(newPtr, nil)
+			outLen = sLen
+		}
 		z := fl.lirFn.AddValue(fl.curBlk, lir.OpConstZero, fl.tl.sliceHdrT, 0, "")
 		s1 := fl.lirFn.AddValue(fl.curBlk, lir.OpInsertValue, fl.tl.sliceHdrT, 0, "", z, newPtr)
-		s2 := fl.lirFn.AddValue(fl.curBlk, lir.OpInsertValue, fl.tl.sliceHdrT, 1, "", s1, sLen)
-		s3 := fl.lirFn.AddValue(fl.curBlk, lir.OpInsertValue, fl.tl.sliceHdrT, 2, "", s2, sLen)
+		s2 := fl.lirFn.AddValue(fl.curBlk, lir.OpInsertValue, fl.tl.sliceHdrT, 1, "", s1, outLen)
+		s3 := fl.lirFn.AddValue(fl.curBlk, lir.OpInsertValue, fl.tl.sliceHdrT, 2, "", s2, outLen)
 		fl.registerGCRoot(s3, dstT.ID())
 		fl.bindSingleOrTuple(v, s3)
 		return nil
@@ -230,11 +441,20 @@ func (fl *funcLowerer) lowerConvert(v goir.Value) error {
 	if sk == goir.TypeSlice && dk == goir.TypeString {
 		bPtr := fl.lirFn.AddValue(fl.curBlk, lir.OpSelectN, fl.tl.ptrT, 0, "", src)
 		bLen := fl.lirFn.AddValue(fl.curBlk, lir.OpSelectN, fl.tl.wordT, 1, "", src)
-		newPtr := fl.lirFn.AddValue(fl.curBlk, lir.OpCall, fl.tl.ptrT, 0, "runtime.slicebytetostring", bPtr, bLen)
-		fl.markSafepoint(newPtr, nil)
+		var newPtr, outLen ssa.ValueID
+		if srcT.Elem().Kind() == goir.TypeInt32 {
+			outLenPtr := fl.preWordSlot[v.ID()]
+			newPtr = fl.lirFn.AddValue(fl.curBlk, lir.OpCall, fl.tl.ptrT, 0, "runtime.slicerunetostring", bPtr, bLen, outLenPtr)
+			fl.markSafepoint(newPtr, nil)
+			outLen = fl.lirFn.AddValue(fl.curBlk, lir.OpLoad, fl.tl.wordT, fl.tl.wordSize, "", outLenPtr)
+		} else {
+			newPtr = fl.lirFn.AddValue(fl.curBlk, lir.OpCall, fl.tl.ptrT, 0, "runtime.slicebytetostring", bPtr, bLen)
+			fl.markSafepoint(newPtr, nil)
+			outLen = bLen
+		}
 		z := fl.lirFn.AddValue(fl.curBlk, lir.OpConstZero, fl.tl.strHdrT, 0, "")
 		s1 := fl.lirFn.AddValue(fl.curBlk, lir.OpInsertValue, fl.tl.strHdrT, 0, "", z, newPtr)
-		s2 := fl.lirFn.AddValue(fl.curBlk, lir.OpInsertValue, fl.tl.strHdrT, 1, "", s1, bLen)
+		s2 := fl.lirFn.AddValue(fl.curBlk, lir.OpInsertValue, fl.tl.strHdrT, 1, "", s1, outLen)
 		fl.registerGCRoot(s2, dstT.ID())
 		fl.bindSingleOrTuple(v, s2)
 		return nil

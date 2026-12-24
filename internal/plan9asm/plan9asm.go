@@ -52,8 +52,8 @@ const (
 	SlotUintptr
 )
 
-// Size returns the byte width of k on a target with pointer width ptrSize.
-func (k SlotKind) Size(ptrSize int64) int64 {
+// Size returns the byte width of k on a target with Go stack word width wordSize.
+func (k SlotKind) Size(wordSize int64) int64 {
 	switch k {
 	case SlotI8:
 		return 1
@@ -64,11 +64,11 @@ func (k SlotKind) Size(ptrSize int64) int64 {
 	case SlotI64, SlotF64:
 		return 8
 	default:
-		return ptrSize
+		return wordSize
 	}
 }
 
-func (k SlotKind) llvmType(ptrSize int64) p9ir.LLVMType {
+func (k SlotKind) llvmType(wordSize int64) p9ir.LLVMType {
 	switch k {
 	case SlotI8:
 		return p9ir.I8
@@ -85,12 +85,12 @@ func (k SlotKind) llvmType(ptrSize int64) p9ir.LLVMType {
 	case SlotPtr:
 		return p9ir.Ptr
 	case SlotUintptr:
-		if ptrSize == 4 {
+		if wordSize == 4 {
 			return p9ir.I32
 		}
 		return p9ir.I64
 	default:
-		if ptrSize == 4 {
+		if wordSize == 4 {
 			return p9ir.I32
 		}
 		return p9ir.I64
@@ -178,6 +178,8 @@ func ArchSupported(goarch string) bool {
 func p9irArchFor(goarch string) (p9ir.Arch, error) {
 	switch goarch {
 	case "amd64", "386":
+		// p9ir uses ArchAMD64 as the shared x86 parser family; 32-bit x86
+		// lowering is selected via p9ir.Options{Goarch: "386"}.
 		return p9ir.ArchAMD64, nil
 	case "arm":
 		return p9ir.ArchARM, nil

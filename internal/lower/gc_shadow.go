@@ -402,6 +402,24 @@ func applyShadowAndTLS(
 		}
 	}
 
+	// Lazily created cleanup landingpad for unwinding calls inside the active
+	// shadow-frame region (e.g. functions with needShadow && !hasDefer): unlinks
+	// the shadow frame via runtime.gcPop(tls, frame) before OpResume so panics
+	// never leave a dangling pointer to a popped stack frame in g.gcFrame.
+	var cleanupBlk ssa.BlockID
+	getCleanupBlk := func() ssa.BlockID {
+		if cleanupBlk != 0 {
+			return cleanupBlk
+		}
+		cleanupBlk = postFn.AddBlock()
+		lp := postFn.AddValue(cleanupBlk, lir.OpLandingPad, tl.ptrT, 0, "__llgo_eh_personality")
+		postFn.Value(lp).AddFlags(lir.FlagCleanup)
+		emitShadowPop(cleanupBlk)
+		_ = postFn.AddValue(cleanupBlk, lir.OpResume, tl.voidT, 0, "", lp)
+		postFn.SetBlock(cleanupBlk, lir.BlockUnreachable, nil, nil)
+		return cleanupBlk
+	}
+
 	// Reusable scratch buffers for instruction/terminator rewriting (AddValue,
 	// SetValueArgs, and SetBlock all copy their slice inputs immediately).
 	argBuf := make([]ssa.ValueID, 0, 8)
@@ -476,7 +494,14 @@ func applyShadowAndTLS(
 		}
 
 		// Phase 5: Copy remaining instructions, inserting safepoint root spills
-		// right before each active safepoint and gcPop right before OpResume.
+		// right before each active safepoint, gcPop right before OpResume, and
+		// cleanup BlockInvoke wrappers around non-invoke unwinding calls inside
+		// the active shadow-frame region.
+		curBlk := nb
+		invokeCtrlID := ssa.NoValue
+		if ob.Kind() == lir.BlockInvoke && ob.NumControls() > 0 {
+			invokeCtrlID = ob.Control(0)
+		}
 		for ; vi < ob.NumValues(); vi++ {
 			pv := ob.Value(vi)
 			if existingTLSSet[pv.ID] {
@@ -485,10 +510,10 @@ func applyShadowAndTLS(
 			}
 			if needShadow && inRegion[origBID] {
 				if sm, isSP := plan.Maps[pv.ID]; isSP {
-					emitSafepointSpills(nb, sm)
+					emitSafepointSpills(curBlk, sm)
 				}
 				if pv.Op == lir.OpResume {
-					emitShadowPop(nb)
+					emitShadowPop(curBlk)
 				}
 			}
 
@@ -496,10 +521,21 @@ func applyShadowAndTLS(
 			for ai := range pv.NumArgs() {
 				argBuf = append(argBuf, valMap[pv.ArgID(ai)])
 			}
-			nv := postFn.AddValue(nb, pv.Op, pv.TypeID, pv.AuxInt, pv.AuxSym, argBuf...)
+			nv := postFn.AddValue(curBlk, pv.Op, pv.TypeID, pv.AuxInt, pv.AuxSym, argBuf...)
 			postFn.Value(nv).SetFlags(pv.Flags)
 			postFn.Value(nv).SetPos(pv.Pos)
+			if csig, hasSig := preFn.CallSig(pv.ID); hasSig {
+				postFn.SetCallSig(nv, csig)
+			}
 			valMap[pv.ID] = nv
+
+			if needShadow && inRegion[origBID] && pv.ID != invokeCtrlID &&
+				(pv.Op == lir.OpCall || pv.Op == lir.OpCallIndirect) &&
+				!pv.HasFlag(lir.FlagNoUnwind) {
+				bCont := postFn.AddBlock()
+				postFn.SetBlock(curBlk, lir.BlockInvoke, []ssa.ValueID{nv}, []ssa.BlockID{bCont, getCleanupBlk()})
+				curBlk = bCont
+			}
 		}
 
 		// Phase 6: Emit terminator + balanced gcPop on BlockRet or cold-region exit edges.
@@ -513,7 +549,7 @@ func applyShadowAndTLS(
 		}
 
 		if needShadow && inRegion[origBID] && ob.Kind() == lir.BlockRet {
-			emitShadowPop(nb)
+			emitShadowPop(curBlk)
 		}
 
 		succBuf = succBuf[:0]
@@ -532,13 +568,13 @@ func applyShadowAndTLS(
 		}
 
 		if allSuccsOutside && anySuccOutside {
-			emitShadowPop(nb)
+			emitShadowPop(curBlk)
 			for si := range ob.NumSuccs() {
 				origSucc := ob.Succ(si)
 				succBuf = append(succBuf, newBlk[origSucc])
 				recordPred(origBID, origSucc)
 			}
-			postFn.SetBlock(nb, ob.Kind(), ctrlBuf, succBuf, caseBuf...)
+			postFn.SetBlock(curBlk, ob.Kind(), ctrlBuf, succBuf, caseBuf...)
 		} else if anySuccOutside {
 			// Mixed in-region / out-of-region successors: insert pop trampoline on each exiting edge.
 			var trampolines []struct {
@@ -560,7 +596,7 @@ func applyShadowAndTLS(
 					}{bPop: bPop, origSucc: origSucc})
 				}
 			}
-			postFn.SetBlock(nb, ob.Kind(), ctrlBuf, succBuf, caseBuf...)
+			postFn.SetBlock(curBlk, ob.Kind(), ctrlBuf, succBuf, caseBuf...)
 			for _, tr := range trampolines {
 				recordPred(origBID, tr.origSucc)
 				postFn.SetBlock(tr.bPop, lir.BlockPlain, nil, []ssa.BlockID{newBlk[tr.origSucc]})
@@ -571,7 +607,7 @@ func applyShadowAndTLS(
 				succBuf = append(succBuf, newBlk[origSucc])
 				recordPred(origBID, origSucc)
 			}
-			postFn.SetBlock(nb, ob.Kind(), ctrlBuf, succBuf, caseBuf...)
+			postFn.SetBlock(curBlk, ob.Kind(), ctrlBuf, succBuf, caseBuf...)
 		}
 	}
 

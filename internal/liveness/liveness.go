@@ -191,19 +191,94 @@ func Analyze(f *lir.Func, in RootInput, caps gc.GCModeCaps) (*Plan, error) {
 	}
 	numRoots := int32(len(rootIDs))
 
-	trackUse := func(bv bitvec.BitVec, v ssa.ValueID) error {
-		base, err := resolveBase(v)
+	// Precompute flat ValueID -> canonical base root index table (-1 = untracked)
+	// so neither the backward fixed-point loop nor the safepoint pass performs
+	// map lookups or BaseOf chain traversals.
+	valRootIdx := make([]int32, nValues)
+	for i := range valRootIdx {
+		valRootIdx[i] = -1
+	}
+	for r, id := range rootIDs {
+		valRootIdx[id] = int32(r)
+	}
+	for derived := range in.BaseOf {
+		base, err := resolveBase(derived)
 		if err != nil {
-			return err
+			return nil, err
 		}
-		if idx, ok := rootIndex[base]; ok {
-			bv.Set(idx)
+		if r, ok := rootIndex[base]; ok {
+			valRootIdx[derived] = r
 		}
-		return nil
 	}
 
-	// Exact backward SSA liveness over all blocks using bitvec.BitVec.
 	nBlocks := f.NumBlocks()
+	hasKeepAlives := len(in.KeepAlives) > 0
+
+	// Precompute per-predecessor Phi edge uses once outside the fixed-point loop
+	// (O(total Phi operands) instead of O(P^2 * M) predecessor-list rescans),
+	// plus per-block upward-exposed uses and base-root defs for O(B * words)
+	// fixed-point iterations.
+	phiOut := make([]bitvec.BitVec, nBlocks)
+	blockUse := make([]bitvec.BitVec, nBlocks)
+	blockDef := make([]bitvec.BitVec, nBlocks)
+	for bi := range nBlocks {
+		b := f.Block(ssa.BlockID(bi))
+		nPreds := b.NumPreds()
+		for vi := range b.NumValues() {
+			pv := f.Value(b.ValueID(vi))
+			if pv.Op != lir.OpPhi {
+				break
+			}
+			for k := range nPreds {
+				if r := valRootIdx[pv.ArgID(k)]; r >= 0 {
+					pred := b.Pred(k)
+					if len(phiOut[pred].B) == 0 {
+						phiOut[pred] = bitvec.New(numRoots)
+					}
+					phiOut[pred].Set(r)
+				}
+			}
+		}
+
+		useBV := bitvec.New(numRoots)
+		defBV := bitvec.New(numRoots)
+		for ci := range b.NumControls() {
+			if r := valRootIdx[b.Control(ci)]; r >= 0 {
+				useBV.Set(r)
+			}
+		}
+		for pos := b.NumValues() - 1; pos >= 0; pos-- {
+			vid := b.ValueID(pos)
+			v := f.Value(vid)
+			if v.Op == lir.OpPhi {
+				if r := valRootIdx[vid]; r >= 0 && rootIDs[r] == vid {
+					useBV.Unset(r)
+					defBV.Set(r)
+				}
+				continue
+			}
+			if r := valRootIdx[vid]; r >= 0 && rootIDs[r] == vid {
+				useBV.Unset(r)
+				defBV.Set(r)
+			}
+			for ai := range v.NumArgs() {
+				if r := valRootIdx[v.ArgID(ai)]; r >= 0 {
+					useBV.Set(r)
+				}
+			}
+			if hasKeepAlives {
+				for _, ka := range in.KeepAlives[vid] {
+					if r := valRootIdx[ka]; r >= 0 {
+						useBV.Set(r)
+					}
+				}
+			}
+		}
+		blockUse[bi] = useBV
+		blockDef[bi] = defBV
+	}
+
+	// Exact backward SSA liveness over all blocks using precomputed bitvec transfer.
 	liveIn := make([]bitvec.BitVec, nBlocks)
 	liveOut := make([]bitvec.BitVec, nBlocks)
 	for bi := range nBlocks {
@@ -220,58 +295,16 @@ func Analyze(f *lir.Func, in RootInput, caps gc.GCModeCaps) (*Plan, error) {
 		changed = false
 		for bi := nBlocks - 1; bi >= 0; bi-- {
 			b := f.Block(ssa.BlockID(bi))
-			outTmp.Clear()
-
+			if len(phiOut[bi].B) > 0 {
+				outTmp.Copy(phiOut[bi])
+			} else {
+				outTmp.Clear()
+			}
 			for si := range b.NumSuccs() {
-				sID := b.Succ(si)
-				sb := f.Block(sID)
-				outTmp.Or(outTmp, liveIn[sID])
-				// Phi operands are used along incoming predecessor edges.
-				for vi := range sb.NumValues() {
-					pid := sb.ValueID(vi)
-					pv := f.Value(pid)
-					if pv.Op != lir.OpPhi {
-						break
-					}
-					for k := range sb.NumPreds() {
-						if sb.Pred(k) == b.BlockID() {
-							if err := trackUse(outTmp, pv.ArgID(k)); err != nil {
-								return nil, err
-							}
-						}
-					}
-				}
+				outTmp.Or(outTmp, liveIn[b.Succ(si)])
 			}
-
-			curTmp.Copy(outTmp)
-			for ci := range b.NumControls() {
-				if err := trackUse(curTmp, b.Control(ci)); err != nil {
-					return nil, err
-				}
-			}
-			for pos := b.NumValues() - 1; pos >= 0; pos-- {
-				vid := b.ValueID(pos)
-				v := f.Value(vid)
-				if v.Op == lir.OpPhi {
-					if idx, ok := rootIndex[vid]; ok {
-						curTmp.Unset(idx)
-					}
-					continue
-				}
-				if idx, ok := rootIndex[vid]; ok {
-					curTmp.Unset(idx)
-				}
-				for ai := range v.NumArgs() {
-					if err := trackUse(curTmp, v.ArgID(ai)); err != nil {
-						return nil, err
-					}
-				}
-				for _, ka := range in.KeepAlives[vid] {
-					if err := trackUse(curTmp, ka); err != nil {
-						return nil, err
-					}
-				}
-			}
+			curTmp.AndNot(outTmp, blockDef[bi])
+			curTmp.Or(curTmp, blockUse[bi])
 
 			if !bvEqual(outTmp, liveOut[bi]) {
 				liveOut[bi].Copy(outTmp)
@@ -285,7 +318,7 @@ func Analyze(f *lir.Func, in RootInput, caps gc.GCModeCaps) (*Plan, error) {
 	}
 
 	// Collect exact live-across base roots at every safepoint.
-	spLive := make(map[ssa.ValueID]bitvec.BitVec)
+	spLive := make(map[ssa.ValueID]bitvec.BitVec, len(in.Safepoints))
 	spOrder := make([]ssa.ValueID, 0, len(in.Safepoints))
 	needsSlot := make([]bool, numRoots)
 
@@ -293,16 +326,16 @@ func Analyze(f *lir.Func, in RootInput, caps gc.GCModeCaps) (*Plan, error) {
 		b := f.Block(ssa.BlockID(bi))
 		curTmp.Copy(liveOut[bi])
 		for ci := range b.NumControls() {
-			if err := trackUse(curTmp, b.Control(ci)); err != nil {
-				return nil, err
+			if r := valRootIdx[b.Control(ci)]; r >= 0 {
+				curTmp.Set(r)
 			}
 		}
 		for pos := b.NumValues() - 1; pos >= 0; pos-- {
 			vid := b.ValueID(pos)
 			v := f.Value(vid)
 			if v.Op == lir.OpPhi {
-				if idx, ok := rootIndex[vid]; ok {
-					curTmp.Unset(idx)
+				if r := valRootIdx[vid]; r >= 0 && rootIDs[r] == vid {
+					curTmp.Unset(r)
 				}
 				continue
 			}
@@ -311,14 +344,16 @@ func Analyze(f *lir.Func, in RootInput, caps gc.GCModeCaps) (*Plan, error) {
 				atSP := bitvec.New(numRoots)
 				atSP.Copy(curTmp)
 				// Value defined by the safepoint itself is not live before the safepoint.
-				if idx, ok := rootIndex[vid]; ok {
-					atSP.Unset(idx)
+				if r := valRootIdx[vid]; r >= 0 && rootIDs[r] == vid {
+					atSP.Unset(r)
 				}
 				// KeepAlives anchored directly at the safepoint (e.g. //go:uintptrescapes)
 				// must stay rooted across the safepoint.
-				for _, ka := range in.KeepAlives[vid] {
-					if err := trackUse(atSP, ka); err != nil {
-						return nil, err
+				if hasKeepAlives {
+					for _, ka := range in.KeepAlives[vid] {
+						if r := valRootIdx[ka]; r >= 0 {
+							atSP.Set(r)
+						}
 					}
 				}
 				spLive[vid] = atSP
@@ -328,17 +363,19 @@ func Analyze(f *lir.Func, in RootInput, caps gc.GCModeCaps) (*Plan, error) {
 				}
 			}
 
-			if idx, ok := rootIndex[vid]; ok {
-				curTmp.Unset(idx)
+			if r := valRootIdx[vid]; r >= 0 && rootIDs[r] == vid {
+				curTmp.Unset(r)
 			}
 			for ai := range v.NumArgs() {
-				if err := trackUse(curTmp, v.ArgID(ai)); err != nil {
-					return nil, err
+				if r := valRootIdx[v.ArgID(ai)]; r >= 0 {
+					curTmp.Set(r)
 				}
 			}
-			for _, ka := range in.KeepAlives[vid] {
-				if err := trackUse(curTmp, ka); err != nil {
-					return nil, err
+			if hasKeepAlives {
+				for _, ka := range in.KeepAlives[vid] {
+					if r := valRootIdx[ka]; r >= 0 {
+						curTmp.Set(r)
+					}
 				}
 			}
 		}

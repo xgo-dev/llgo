@@ -163,8 +163,14 @@ func TestFormalGroup8_RealLowerRunShadowFrameBalance(t *testing.T) {
 		if blockHasCallPrefix(f, hotBlk, "runtime.gcPush") || blockHasCallPrefix(f, hotBlk, "runtime.gcPop") || blockHasCallPrefix(f, hotBlk, "runtime.tlsPtr") {
 			t.Fatal("hot branch must emit zero gcPush/gcPop/tlsPtr")
 		}
-		if !blockHasCallPrefix(f, coldBlk, "runtime.gcPush1") || !blockHasCallPrefix(f, coldBlk, "runtime.gcPop") {
-			t.Fatal("cold branch must contain balanced shrink-wrapped runtime.gcPush1 and runtime.gcPop")
+		if !blockHasCallPrefix(f, coldBlk, "runtime.gcPush1") {
+			t.Fatal("cold branch must contain shrink-wrapped runtime.gcPush1")
+		}
+		if f.Block(coldBlk).Kind() != lir.BlockInvoke {
+			t.Fatalf("cold branch unwinding call must use BlockInvoke for shadow cleanup, got %v", f.Block(coldBlk).Kind())
+		}
+		if !blockHasCallPrefix(f, f.Block(coldBlk).Succ(0), "runtime.gcPop") || !blockHasCallPrefix(f, f.Block(coldBlk).Succ(1), "runtime.gcPop") {
+			t.Fatal("cold branch invoke must emit balanced runtime.gcPop on both normal continuation and unwind cleanup")
 		}
 	})
 }

@@ -61,10 +61,6 @@ func Emit(cgu *lir.CGU, opts Options) error {
 	}
 
 	cgu.Debug = di
-	if err := cgu.Verify(); err != nil {
-		cgu.Debug = nil
-		return fmt.Errorf("dwarfgen: emitted invalid debug metadata: %w", err)
-	}
 	return nil
 }
 

@@ -2,6 +2,7 @@ package linker
 
 import (
 	"cmp"
+	"path"
 	"slices"
 	"strconv"
 	"strings"
@@ -37,9 +38,17 @@ func planWindows(cfg Config, tools toolchain.NativeToolchain) *Plan {
 	for _, in := range cfg.Inputs {
 		direct = append(direct, in.Path)
 	}
+	seenLibs := make(map[string]struct{}, len(cfg.Libs)+2)
 	for _, lib := range cfg.Libs {
 		if flag := formatWindowsLib(lib); flag != "" {
 			direct = append(direct, flag)
+			seenLibs[strings.ToLower(path.Base(strings.ReplaceAll(flag, `\`, "/")))] = struct{}{}
+		}
+	}
+	// Pure-Go runtime/os_windows.go resolves Win32 APIs from kernel32 and bcrypt.
+	for _, sysLib := range []string{"kernel32.lib", "bcrypt.lib"} {
+		if _, ok := seenLibs[sysLib]; !ok {
+			direct = append(direct, sysLib)
 		}
 	}
 	direct = append(direct, cfg.Target.LDFlags...)
@@ -90,7 +99,7 @@ func planWasm(cfg Config, tools toolchain.NativeToolchain) *Plan {
 	}
 	args = appendUnixInputsAndLibs(args, cfg, false)
 	args = appendTargetLDFlags(args, cfg.Target.LDFlags, true, true)
-	args = append(args, cfg.ExtraFlags...)
+	args = appendExtraFlags(args, cfg.ExtraFlags, true)
 	return newDirectPlan(tool, args, outIdx, "")
 }
 
@@ -112,7 +121,11 @@ func planEmbedded(cfg Config, tools toolchain.NativeToolchain) *Plan {
 	}
 	args = append(args, "-o")
 	outIdx := len(args)
-	args = append(args, cfg.Output, "-nostdlib", ldFlag("--gc-sections"))
+	args = append(args, cfg.Output)
+	if useClang {
+		args = append(args, "-nostdlib")
+	}
+	args = append(args, ldFlag("--gc-sections"))
 	if script := cmp.Or(cfg.LinkerScript, cfg.Target.LinkerScript); script != "" {
 		args = append(args, "-T", script)
 	}
@@ -125,7 +138,7 @@ func planEmbedded(cfg Config, tools toolchain.NativeToolchain) *Plan {
 	args = appendLinkerKeyValues(args, direct, "-u", cfg.KeepSymbols)
 	args = appendUnixInputsAndLibs(args, cfg, false)
 	args = appendTargetLDFlags(args, cfg.Target.LDFlags, direct, true)
-	args = append(args, cfg.ExtraFlags...)
+	args = appendExtraFlags(args, cfg.ExtraFlags, direct)
 	return newDirectPlan(tool, args, outIdx, "")
 }
 

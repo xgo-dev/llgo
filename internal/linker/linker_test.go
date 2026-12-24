@@ -117,6 +117,47 @@ func TestConfigDigestAndInputDigests(t *testing.T) {
 	if _, err := InputDigests([]Input{{Path: filepath.Join(dir, "missing.o")}}); err == nil {
 		t.Fatal("expected error for missing input file")
 	}
+
+	// Editing a .ld linker script in place (same path) MUST change ConfigDigest.
+	ldPath := filepath.Join(dir, "board.ld")
+	origScript := []byte("MEMORY { FLASH (rx) : ORIGIN = 0x08000000, LENGTH = 256K }\n")
+	editedScript := []byte("MEMORY { FLASH (rx) : ORIGIN = 0x08000000, LENGTH = 512K }\n")
+	if err := os.WriteFile(ldPath, origScript, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	embCfg := Config{
+		Target: &target.Spec{
+			GOOS: "none", GOARCH: "arm", Triple: "thumbv7em-none-eabihf",
+			Linker: "ld.lld", LinkerScript: ldPath,
+		},
+		Output: filepath.Join(dir, "fw.elf"),
+		Inputs: []Input{{Path: f1}},
+	}
+	ldPlan1, err := PlanLink(embCfg)
+	if err != nil {
+		t.Fatalf("PlanLink(emb): %v", err)
+	}
+	dOrig := ConfigDigest(ldPlan1)
+
+	if err := os.WriteFile(ldPath, editedScript, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	ldPlan2, err := PlanLink(embCfg)
+	if err != nil {
+		t.Fatalf("PlanLink(emb edited): %v", err)
+	}
+	dEdited := ConfigDigest(ldPlan2)
+	if dOrig == dEdited {
+		t.Fatal("ConfigDigest did not change after editing Target.LinkerScript contents in place")
+	}
+
+	// Restoring original linker script content must restore the original ConfigDigest.
+	if err := os.WriteFile(ldPath, origScript, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if dRestored := ConfigDigest(ldPlan1); dRestored != dOrig {
+		t.Fatal("ConfigDigest did not match original after restoring Target.LinkerScript contents")
+	}
 }
 
 type countingReadSeeker struct {

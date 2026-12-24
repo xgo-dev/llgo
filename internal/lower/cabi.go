@@ -81,21 +81,24 @@ func (fl *funcLowerer) lowerCCall(v goir.Value, rawSym string, cc directive.Call
 		return err
 	}
 
-	callArgs, sretSlots := fl.prepareCallArgsAndSRet(v, ls)
+	callArgs, sretSlot := fl.prepareCallArgsAndSRet(v, ls)
 	callRetType := fl.callResultType(ls)
 
 	// Fast path 1: Allowlisted or explicitly //llgo:nonblocking C call -> direct
 	// zero-overhead call (no inCSince, no TLS, no CFence, no GC safepoint).
 	if v.HasFlag(goir.FlagNonBlock) || isAllowlistedNonBlockingC(cSym) {
-		callID := fl.lirFn.AddValue(fl.curBlk, lir.OpCall, callRetType, 0, cSym, callArgs...)
+		callID := fl.lirFn.AddValue(fl.curBlk, lir.OpCall, callRetType, int64(ls.sig.CallConv), cSym, callArgs...)
 		fl.lirFn.Value(callID).AddFlags(lir.FlagNoUnwind)
 		fl.lirFn.Value(callID).SetPos(v.Pos())
-		fl.bindCallResults(v, ls, callID, sretSlots)
+		if ls.needsCallSig() {
+			fl.lirFn.SetCallSig(callID, ls.sig)
+		}
+		fl.bindCallResults(v, ls, callID, sretSlot)
 		return nil
 	}
 
 	// Blocking / non-allowlisted C call.
-	keepAlives := fl.collectCallKeepAlives(v, callArgs)
+	keepAlives := fl.collectCallKeepAlives(v, callArgs[ls.paramOffset:])
 	needEnter := !v.HasFlag(goir.FlagNoEnterC)
 	needExit := !v.HasFlag(goir.FlagNoExitC)
 	needsCFence := !v.HasFlag(goir.FlagNoCFence) && !isNoCFenceC(cSym) &&
@@ -164,8 +167,11 @@ func (fl *funcLowerer) lowerCCall(v goir.Value, rawSym string, cc directive.Call
 		if needEnter {
 			_ = fl.lirFn.AddValue(fl.curBlk, lir.OpAtomicStore, fl.tl.voidT, lir.AtomicSeqCst, "inCSince", cStatePtr, cInCVal)
 		}
-		callID := fl.lirFn.AddValue(fl.curBlk, lir.OpCall, callRetType, 0, cSym, callArgs...)
+		callID := fl.lirFn.AddValue(fl.curBlk, lir.OpCall, callRetType, int64(ls.sig.CallConv), cSym, callArgs...)
 		fl.lirFn.Value(callID).SetPos(v.Pos())
+		if ls.needsCallSig() {
+			fl.lirFn.SetCallSig(callID, ls.sig)
+		}
 		fl.markSafepoint(callID, keepAlives)
 
 		bNorm := fl.lirFn.AddBlock()
@@ -188,7 +194,7 @@ func (fl *funcLowerer) lowerCCall(v goir.Value, rawSym string, cc directive.Call
 		emitFastUnwind(bUnw)
 
 		fl.curBlk = bJoin
-		fl.bindCallResults(v, ls, callID, sretSlots)
+		fl.bindCallResults(v, ls, callID, sretSlot)
 		return nil
 	}
 
@@ -224,8 +230,11 @@ func (fl *funcLowerer) lowerCCall(v goir.Value, rawSym string, cc directive.Call
 	if needEnter {
 		_ = fl.lirFn.AddValue(bFast, lir.OpAtomicStore, fl.tl.voidT, lir.AtomicSeqCst, "inCSince", cStatePtr, cInCVal)
 	}
-	fastCallID := fl.lirFn.AddValue(bFast, lir.OpCall, callRetType, 0, cSym, callArgs...)
+	fastCallID := fl.lirFn.AddValue(bFast, lir.OpCall, callRetType, int64(ls.sig.CallConv), cSym, callArgs...)
 	fl.lirFn.Value(fastCallID).SetPos(v.Pos())
+	if ls.needsCallSig() {
+		fl.lirFn.SetCallSig(fastCallID, ls.sig)
+	}
 	fl.markSafepoint(fastCallID, keepAlives)
 
 	bFastNorm := fl.lirFn.AddBlock()
@@ -250,8 +259,11 @@ func (fl *funcLowerer) lowerCCall(v goir.Value, rawSym string, cc directive.Call
 	emitFastUnwind(bFastUnw)
 
 	// Cold path: out-of-line $cfence wrapper handles setjmp fence & cState exit internally.
-	coldCallID := fl.lirFn.AddValue(bCold, lir.OpCall, callRetType, 0, cfenceSym, callArgs...)
+	coldCallID := fl.lirFn.AddValue(bCold, lir.OpCall, callRetType, int64(ls.sig.CallConv), cfenceSym, callArgs...)
 	fl.lirFn.Value(coldCallID).SetPos(v.Pos())
+	if ls.needsCallSig() {
+		fl.lirFn.SetCallSig(coldCallID, ls.sig)
+	}
 	fl.markSafepoint(coldCallID, keepAlives)
 
 	bColdNorm := fl.lirFn.AddBlock()
@@ -278,7 +290,7 @@ func (fl *funcLowerer) lowerCCall(v goir.Value, rawSym string, cc directive.Call
 	if callRetType != fl.tl.voidT {
 		finalCallID = fl.lirFn.AddValue(bJoin, lir.OpPhi, callRetType, 0, "", joinVals...)
 	}
-	fl.bindCallResults(v, ls, finalCallID, sretSlots)
+	fl.bindCallResults(v, ls, finalCallID, sretSlot)
 	return nil
 }
 
@@ -335,7 +347,18 @@ func (pl *pkgLowerer) emitCFenceWrapper(
 	if needEnter {
 		_ = fn.AddValue(b0, lir.OpAtomicStore, pl.tl.voidT, lir.AtomicSeqCst, "inCSince", cStatePtr, cInCVal)
 	}
-	callID := fn.AddValue(b0, lir.OpCall, callRetType, 0, cSym, paramVals...)
+	callID := fn.AddValue(b0, lir.OpCall, callRetType, int64(callSig.CallConv), cSym, paramVals...)
+	if callSig.CallConv != lir.CCGo || len(callSig.Params) > 0 {
+		for _, p := range callSig.Params {
+			if p.IsSRet() || p.IsByVal() {
+				fn.SetCallSig(callID, callSig)
+				break
+			}
+		}
+		if callSig.CallConv != lir.CCGo {
+			fn.SetCallSig(callID, callSig)
+		}
+	}
 
 	bNorm := fn.AddBlock()
 	bUnw := fn.AddBlock()

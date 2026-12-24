@@ -127,7 +127,17 @@ func (fl *funcLowerer) lowerTypeAssert(v goir.Value) error {
 			outIface = fl.lirFn.AddValue(fl.curBlk, lir.OpInsertValue, fl.tl.ifaceHdrT, int64(fl.tl.ifaceDataFieldIdx), "", i1, data)
 		} else {
 			outTab := fl.lirFn.AddValue(fl.curBlk, lir.OpCall, fl.tl.ptrT, 0, "runtime.assertI2ITab", rttiPtr, isEface, tab)
-			fl.lirFn.Value(outTab).AddFlags(lir.FlagNoUnwind)
+			fl.markSafepoint(outTab, nil)
+			if fl.hasDefer {
+				bNorm := fl.lirFn.AddBlock()
+				bLPad := fl.lirFn.AddBlock()
+				fl.lirFn.SetBlock(fl.curBlk, lir.BlockInvoke, []ssa.ValueID{outTab}, []ssa.BlockID{bNorm, bLPad})
+				ex := fl.lirFn.AddValue(bLPad, lir.OpLandingPad, fl.tl.ptrT, 0, "__llgo_eh_personality")
+				ent := fl.lirFn.AddValue(bLPad, lir.OpCall, fl.tl.voidT, 0, "__llgo_eh_enter_lpad", fl.ehSlot, ex)
+				fl.lirFn.Value(ent).AddFlags(lir.FlagNoUnwind)
+				fl.routeUnwindToDeferDrain(bLPad, ex)
+				fl.curBlk = bNorm
+			}
 			nullPtr := fl.lirFn.AddValue(fl.curBlk, lir.OpConstNull, fl.tl.ptrT, 0, "")
 			ok = fl.lirFn.AddValue(fl.curBlk, lir.OpICmp, fl.tl.i1T, lir.ICmpNE, "", outTab, nullPtr)
 			z := fl.lirFn.AddValue(fl.curBlk, lir.OpConstZero, fl.tl.ifaceHdrT, 0, "")
@@ -146,7 +156,18 @@ func (fl *funcLowerer) lowerTypeAssert(v goir.Value) error {
 		fl.lirFn.SetBlock(fl.curBlk, lir.BlockIf, []ssa.ValueID{ok}, []ssa.BlockID{bHit, bFail})
 		pCall := fl.lirFn.AddValue(bFail, lir.OpCall, fl.tl.voidT, 0, "runtime.panicAssert", rttiPtr, isEface, tab)
 		fl.markSafepoint(pCall, nil)
-		fl.lirFn.SetBlock(bFail, lir.BlockUnreachable, nil, nil)
+		if fl.hasDefer {
+			bNorm := fl.lirFn.AddBlock()
+			bLPad := fl.lirFn.AddBlock()
+			fl.lirFn.SetBlock(bFail, lir.BlockInvoke, []ssa.ValueID{pCall}, []ssa.BlockID{bNorm, bLPad})
+			fl.lirFn.SetBlock(bNorm, lir.BlockUnreachable, nil, nil)
+			ex := fl.lirFn.AddValue(bLPad, lir.OpLandingPad, fl.tl.ptrT, 0, "__llgo_eh_personality")
+			ent := fl.lirFn.AddValue(bLPad, lir.OpCall, fl.tl.voidT, 0, "__llgo_eh_enter_lpad", fl.ehSlot, ex)
+			fl.lirFn.Value(ent).AddFlags(lir.FlagNoUnwind)
+			fl.routeUnwindToDeferDrain(bLPad, ex)
+		} else {
+			fl.lirFn.SetBlock(bFail, lir.BlockUnreachable, nil, nil)
+		}
 		fl.curBlk = bHit
 		if targetT.HasPointers() {
 			fl.registerGCRoot(outIface, targetT.ID())
@@ -225,7 +246,18 @@ func (fl *funcLowerer) lowerTypeAssert(v goir.Value) error {
 	fl.lirFn.SetBlock(fl.curBlk, lir.BlockIf, []ssa.ValueID{ok}, []ssa.BlockID{bHit, bFail})
 	pCall := fl.lirFn.AddValue(bFail, lir.OpCall, fl.tl.voidT, 0, "runtime.panicAssert", rttiPtr, isEface, tab)
 	fl.markSafepoint(pCall, nil)
-	fl.lirFn.SetBlock(bFail, lir.BlockUnreachable, nil, nil)
+	if fl.hasDefer {
+		bNorm := fl.lirFn.AddBlock()
+		bLPad := fl.lirFn.AddBlock()
+		fl.lirFn.SetBlock(bFail, lir.BlockInvoke, []ssa.ValueID{pCall}, []ssa.BlockID{bNorm, bLPad})
+		fl.lirFn.SetBlock(bNorm, lir.BlockUnreachable, nil, nil)
+		ex := fl.lirFn.AddValue(bLPad, lir.OpLandingPad, fl.tl.ptrT, 0, "__llgo_eh_personality")
+		ent := fl.lirFn.AddValue(bLPad, lir.OpCall, fl.tl.voidT, 0, "__llgo_eh_enter_lpad", fl.ehSlot, ex)
+		fl.lirFn.Value(ent).AddFlags(lir.FlagNoUnwind)
+		fl.routeUnwindToDeferDrain(bLPad, ex)
+	} else {
+		fl.lirFn.SetBlock(bFail, lir.BlockUnreachable, nil, nil)
+	}
 
 	fl.curBlk = bHit
 	val := extractHit(bHit)
@@ -262,21 +294,24 @@ func (fl *funcLowerer) lowerIfaceCall(v goir.Value) error {
 
 	resTypes := fl.dataResultTypes(v)
 	argTypes := make([]goir.Type, 0, v.NumArgs())
-	rawArgs := make([]ssa.ValueID, 0, v.NumArgs())
 	// Receiver data pointer + remaining explicit call arguments.
 	argTypes = append(argTypes, v.Arg(0).Type())
-	rawArgs = append(rawArgs, recv)
 	for i := 1; i < v.NumArgs(); i++ {
 		argTypes = append(argTypes, v.Arg(i).Type())
-		rawArgs = append(rawArgs, fl.getVal(v.ArgID(i)))
 	}
 	ls, err := fl.tl.lowerCallSig(argTypes, resTypes, directive.CallConvGo, false)
 	if err != nil {
 		return err
 	}
-	sretSlots := fl.preSRetSlots[v.ID()]
-	for _, rIdx := range ls.sretResultIdx {
-		rawArgs = append(rawArgs, sretSlots[rIdx])
+	rawArgs := make([]ssa.ValueID, 0, v.NumArgs()+ls.paramOffset)
+	var sretSlot ssa.ValueID
+	if ls.hasSRet {
+		sretSlot = fl.preSRetSlot[v.ID()]
+		rawArgs = append(rawArgs, sretSlot)
 	}
-	return fl.emitGoCall(v, v.SymName(), lir.OpCallIndirect, fnPtr, rawArgs, ls, sretSlots, nil, true)
+	rawArgs = append(rawArgs, recv)
+	for i := 1; i < v.NumArgs(); i++ {
+		rawArgs = append(rawArgs, fl.getVal(v.ArgID(i)))
+	}
+	return fl.emitGoCall(v, v.SymName(), lir.OpCallIndirect, fnPtr, rawArgs, ls, sretSlot, nil, true)
 }

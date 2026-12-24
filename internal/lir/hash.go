@@ -3,6 +3,7 @@ package lir
 import (
 	"crypto/sha256"
 	"encoding/binary"
+	"slices"
 
 	"github.com/xgo-dev/llgo/internal/ssa"
 )
@@ -123,6 +124,30 @@ func (c *CGU) ComputeHash() [32]byte {
 			writeU64(uint64(b.NumSwitchCases()))
 			for ci := range b.NumSwitchCases() {
 				writeU64(uint64(b.SwitchCase(ci)))
+			}
+		}
+		writeU64(uint64(len(f.callSigs)))
+		if len(f.callSigs) > 0 {
+			ids := make([]ssa.ValueID, 0, len(f.callSigs))
+			for id := range f.callSigs {
+				ids = append(ids, id)
+			}
+			slices.Sort(ids)
+			for _, id := range ids {
+				csig := f.callSigs[id]
+				writeU64(uint64(id))
+				writeU64(uint64(csig.CallConv))
+				writeBool(csig.Variadic)
+				writeU64(uint64(len(csig.Params)))
+				for _, p := range csig.Params {
+					writeU64(uint64(p.TypeID))
+					writeU64(uint64(p.Attr))
+					writeU64(uint64(p.ByValSize))
+				}
+				writeU64(uint64(len(csig.Results)))
+				for _, r := range csig.Results {
+					writeU64(uint64(r))
+				}
 			}
 		}
 	}

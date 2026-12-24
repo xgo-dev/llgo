@@ -335,3 +335,119 @@ TEXT ·getB(SB), NOSPLIT, $0-8
 		t.Fatalf("expected structured *plan9asm.Error for unknown include, got %T: %v", err, err)
 	}
 }
+
+func TestWasm32WordSizeAnd386Lowering(t *testing.T) {
+	// 1. Wasm32 has PtrSize=4 and WordSize=8: SlotKind.Size and SlotUintptr must use wordSize (8 / i64).
+	wasmSpec, err := target.Resolve("wasip1", "wasm", "")
+	if err != nil {
+		t.Fatalf("target.Resolve(wasip1/wasm): %v", err)
+	}
+	if wasmSpec.PtrSize() != 4 || wasmSpec.WordSize() != 8 {
+		t.Fatalf("unexpected wasip1/wasm sizes: ptr=%d word=%d", wasmSpec.PtrSize(), wasmSpec.WordSize())
+	}
+	if got := plan9asm.SlotPtr.Size(wasmSpec.WordSize()); got != 8 {
+		t.Fatalf("SlotPtr.Size(8) = %d, want 8", got)
+	}
+	if got := plan9asm.SlotUintptr.Size(wasmSpec.WordSize()); got != 8 {
+		t.Fatalf("SlotUintptr.Size(8) = %d, want 8", got)
+	}
+
+	wasmSrc := `#include "textflag.h"
+TEXT "".wordSlots(SB), NOSPLIT, $0-24
+	Get SP
+	I64Load n+8(FP)
+	I64Store ret+16(FP)
+	RET
+`
+	wasmUnit, err := plan9asm.Compile(plan9asm.Config{
+		PkgPath: "example.com/wasmword",
+		Target:  wasmSpec,
+		Sigs: map[string]plan9asm.FuncSig{
+			"example.com/wasmword.wordSlots": {
+				Params: []plan9asm.Slot{
+					{Name: "p", Kind: plan9asm.SlotPtr},
+					{Name: "n", Kind: plan9asm.SlotUintptr},
+				},
+				Results: []plan9asm.Slot{
+					{Name: "ret", Kind: plan9asm.SlotUintptr},
+				},
+			},
+		},
+	}, []plan9asm.SourceFile{{Name: "word_wasm.s", Data: []byte(wasmSrc)}})
+	if err != nil {
+		t.Fatalf("Compile wasm32 wordSize failed: %v", err)
+	}
+	if !strings.Contains(wasmUnit.Files[0].IR, `define i64 @"example.com/wasmword.wordSlots"(ptr`) ||
+		!strings.Contains(wasmUnit.Files[0].IR, `, i64 `) {
+		t.Fatalf("wasm32 SlotUintptr must lower to i64 with 8-byte Go stack word offsets:\n%s", wasmUnit.Files[0].IR)
+	}
+
+	// 2. GOARCH=386 (even with unresolved Spec where PtrSize()==0, WordSize()==0) MUST use
+	// 4-byte wordSize (i32 for SlotUintptr, 4-byte FP offsets) and genuine 32-bit x86 lowering
+	// (PUSHL/POPL are 32-bit-only instructions rejected on amd64).
+	x86Src := `#include "textflag.h"
+TEXT "".addPtrWord(SB), NOSPLIT, $0-12
+	MOVL a+0(FP), AX
+	PUSHL AX
+	POPL BX
+	ADDL b+4(FP), BX
+	MOVL BX, ret+8(FP)
+	RET
+`
+	spec386 := &target.Spec{GOOS: "linux", GOARCH: "386"}
+	unit386, err := plan9asm.Compile(plan9asm.Config{
+		PkgPath: "example.com/x8632",
+		Target:  spec386,
+		Sigs: map[string]plan9asm.FuncSig{
+			"example.com/x8632.addPtrWord": {
+				Params: []plan9asm.Slot{
+					{Name: "a", Kind: plan9asm.SlotUintptr},
+					{Name: "b", Kind: plan9asm.SlotUintptr},
+				},
+				Results: []plan9asm.Slot{
+					{Name: "ret", Kind: plan9asm.SlotUintptr},
+				},
+			},
+		},
+	}, []plan9asm.SourceFile{{Name: "add_386.s", Data: []byte(x86Src)}})
+	if err != nil {
+		t.Fatalf("Compile 386 failed: %v", err)
+	}
+	ir386 := unit386.Files[0].IR
+	for _, want := range []string{
+		`target triple = "i686-unknown-linux-gnu"`,
+		`define i32 @"example.com/x8632.addPtrWord"(i32`,
+	} {
+		if !strings.Contains(ir386, want) {
+			t.Fatalf("386 IR missing %q:\n%s", want, ir386)
+		}
+	}
+
+	// Verify 386 IR compiles cleanly to a real i686 object file when clang is available.
+	be, err := llvm.New(llvm.Config{})
+	if err != nil {
+		t.Fatalf("llvm.New: %v", err)
+	}
+	defer be.Close()
+	if be.ClangPath() != "" {
+		out, err := be.CompileIR(ir386, backend.Options{
+			Target:     spec386,
+			OptLevel:   backend.OptO0,
+			EmitObject: true,
+		})
+		if err != nil {
+			t.Fatalf("clang rejected 386 IR:\n%v\nIR:\n%s", err, ir386)
+		}
+		if len(out.Object) == 0 {
+			t.Fatal("expected non-empty compiled 386 .o")
+		}
+	}
+
+	// Conflicting GOARCH=386 with 64-bit x86_64 triple must be rejected.
+	if _, err := plan9asm.Compile(plan9asm.Config{
+		PkgPath: "example.com/bad386",
+		Target:  &target.Spec{GOOS: "linux", GOARCH: "386", Triple: "x86_64-unknown-linux-gnu"},
+	}, []plan9asm.SourceFile{{Name: "add_386.s", Data: []byte(x86Src)}}); err == nil {
+		t.Fatal("expected error for GOARCH=386 with x86_64 triple")
+	}
+}

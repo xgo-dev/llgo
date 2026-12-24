@@ -5,6 +5,7 @@ package linker
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/binary"
@@ -134,6 +135,8 @@ type Plan struct {
 	// DirectArgs (0 when unset, e.g. on manually constructed Plan values).
 	outputArgPos    int
 	outputArgPrefix string
+	linkerScript    string
+	workDir         string
 }
 
 // Result summarizes a completed Link invocation.
@@ -208,6 +211,8 @@ func PlanLink(cfg Config) (*Plan, error) {
 	if cfg.Tools != nil {
 		plan.ToolchainFingerprint = cfg.Tools.Fingerprint()
 	}
+	plan.linkerScript = cmp.Or(cfg.LinkerScript, cfg.Target.LinkerScript)
+	plan.workDir = cfg.WorkDir
 	return plan, nil
 }
 
@@ -334,7 +339,64 @@ func ConfigDigest(plan *Plan) [32]byte {
 	for _, arg := range canonical {
 		writeHashString(h, arg)
 	}
+	for _, script := range collectLinkerScripts(plan, canonical) {
+		resolved := script
+		if !filepath.IsAbs(resolved) && plan.workDir != "" {
+			resolved = filepath.Join(plan.workDir, resolved)
+		}
+		if sum, _, err := hashFile(resolved); err == nil {
+			h.Write([]byte("llgo-linker-script-v1\x00"))
+			writeHashString(h, script)
+			h.Write(sum[:])
+		}
+	}
 	return [32]byte(h.Sum(nil))
+}
+
+func collectLinkerScripts(plan *Plan, args []string) []string {
+	var scripts []string
+	seen := make(map[string]struct{})
+	add := func(p string) {
+		p = strings.TrimSpace(p)
+		if p == "" {
+			return
+		}
+		if _, dup := seen[p]; dup {
+			return
+		}
+		seen[p] = struct{}{}
+		scripts = append(scripts, p)
+	}
+	if plan != nil && plan.linkerScript != "" {
+		add(plan.linkerScript)
+	}
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		switch {
+		case (arg == "-T" || arg == "--script") && i+1 < len(args):
+			i++
+			add(args[i])
+		case strings.HasPrefix(arg, "-T") && len(arg) > 2:
+			add(arg[2:])
+		case strings.HasPrefix(arg, "--script="):
+			add(strings.TrimPrefix(arg, "--script="))
+		case strings.HasPrefix(arg, "-Wl,"):
+			parts := strings.Split(strings.TrimPrefix(arg, "-Wl,"), ",")
+			for j := 0; j < len(parts); j++ {
+				p := parts[j]
+				switch {
+				case (p == "-T" || p == "--script") && j+1 < len(parts):
+					j++
+					add(parts[j])
+				case strings.HasPrefix(p, "-T") && len(p) > 2:
+					add(p[2:])
+				case strings.HasPrefix(p, "--script="):
+					add(strings.TrimPrefix(p, "--script="))
+				}
+			}
+		}
+	}
+	return scripts
 }
 
 func canonicalizeArgs(plan *Plan, args []string) []string {
