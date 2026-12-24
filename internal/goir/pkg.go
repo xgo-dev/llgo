@@ -386,6 +386,16 @@ func (p *Package) Derive() *Package {
 		return &Package{}
 	}
 	p.Freeze()
+	return p.DeriveScratch()
+}
+
+// DeriveScratch returns a mutable derivative sharing p's current type, symbol,
+// and function prefix WITHOUT freezing p. Intended for read-only analysis views
+// (such as coro.AnalyzeFrame / coro.FrameAnalyzer) while p is not mutated.
+func (p *Package) DeriveScratch() *Package {
+	if p == nil {
+		return &Package{}
+	}
 	ws, as := p.layoutWidths()
 	return &Package{
 		pkgPath:      p.pkgPath,

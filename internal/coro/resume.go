@@ -234,7 +234,18 @@ func buildResumeFunc(
 	childField := fb.Block(b0).AddOp(goir.OpFieldAddr, h.ptrTo(h.uptrTID), ssa.NoValue, 0, 0, 0, framePtr).ID()
 	stateField := fb.Block(b0).AddOp(goir.OpFieldAddr, h.ptrTo(h.i32TID), ssa.NoValue, 2, 0, 0, framePtr).ID()
 
-	stateRes, mStateLoad := fb.Block(b0).AddMemOp(goir.OpLoad, m0, 0, 0, 0, []goir.TypeID{h.i32TID}, stateField)
+	mCur := m0
+	if plan.deferUnwindSym != "" && plan.deferStateVal != ssa.NoValue {
+		if stSlot, ok := plan.valToSlot[plan.deferStateVal]; ok {
+			stTID := fn.Value(plan.deferStateVal).TypeID()
+			symResUnwind := buildResumeUnwindFunc(work, fn, h, plan.deferUnwindSym, stTID)
+			stVal, mLoadSt := emitLoadSlot(h, fb, b0, mCur, framePtr, stSlot, slotTIDs[stSlot], stTID)
+			_, mPush := fb.Block(b0).AddMemOp(goir.OpDeferPush, mLoadSt, 0, symResUnwind, 0, nil, pTLS, pFrameRaw, stVal)
+			mCur = mPush.ID()
+		}
+	}
+
+	stateRes, mStateLoad := fb.Block(b0).AddMemOp(goir.OpLoad, mCur, 0, 0, 0, []goir.TypeID{h.i32TID}, stateField)
 	mDispatch := mStateLoad.ID()
 
 	swCases := make([]goir.SwitchCase, nSites)
@@ -300,6 +311,70 @@ func buildResumeFunc(
 
 	work.AddFunc(fb)
 	return nil
+}
+
+// buildResumeUnwindFunc synthesizes package-private
+// pkg.F$resumeUnwind(tls, frameRaw unsafe.Pointer, st *F$deferState) registered
+// via OpDeferPush in pkg.F$resume's entry block so Stage 6 emits unwind
+// landingpads around child.ResumeFn and all post-suspend calls/panics:
+//  1. If frame.Child != nil: unlinks frame.Child = nil FIRST, then calls
+//     runtime.coroFreeFrame(child) SECOND (Holder-Unlinks-Before-Free).
+//  2. Clears tls.suspFrame = nil.
+//  3. Calls pkg.F$deferUnwind(st) to drain all remaining active defers LIFO.
+func buildResumeUnwindFunc(
+	work *goir.Package,
+	fn goir.Func,
+	h *coroHelpers,
+	deferUnwindSym string,
+	statePtrTID goir.TypeID,
+) goir.SymID {
+	resUnwindSym := fn.Sym() + ResumeUnwindSymSuffix
+	sigTID := work.AddFuncType([]goir.TypeID{h.uptrTID, h.uptrTID, statePtrTID}, nil, 0, false)
+	symResUnwind := h.internSym(resUnwindSym)
+	symDeferUnwind := h.internSym(deferUnwindSym)
+
+	fb := work.NewFuncBuilder(resUnwindSym, sigTID)
+	fb.SetPolicy((fn.Policy() &^ goir.PolicyExported) | goir.PolicyNoInline)
+
+	b0 := fb.AddBlock()
+	bFree := fb.AddBlock()
+	bDrain := fb.AddBlock()
+
+	m0 := fb.InitMem()
+	pTLS := fb.Param(0)
+	pFrameRaw := fb.Param(1)
+	pState := fb.Param(2)
+
+	hdrPtr := fb.Block(b0).AddOp(goir.OpConvert, h.hdrPtrTID, ssa.NoValue, 0, 0, h.hdrPtrTID, pFrameRaw).ID()
+	childField := fb.Block(b0).AddOp(goir.OpFieldAddr, h.ptrTo(h.uptrTID), ssa.NoValue, 0, 0, 0, hdrPtr).ID()
+	childRes, mLoad := fb.Block(b0).AddMemOp(goir.OpLoad, m0, 0, 0, 0, []goir.TypeID{h.uptrTID}, childField)
+	m0Out := mLoad.ID()
+	childVal := childRes[0].ID()
+	nilUptr := fb.AddConstNil(b0, h.uptrTID)
+	hasChild := fb.Block(b0).AddOp(goir.OpCmpNE, h.boolTID, ssa.NoValue, 0, 0, 0, childVal, nilUptr).ID()
+	fb.SetBlock(b0, goir.If(hasChild, bFree, bDrain))
+
+	// Holder-Unlinks-Before-Free: store frame.Child = nil FIRST, free SECOND.
+	nilChild := fb.AddConstNil(bFree, h.uptrTID)
+	_, mUnlink := fb.Block(bFree).AddMemOp(goir.OpStore, m0Out, 0, 0, 0, nil, childField, nilChild)
+	_, mFree := fb.Block(bFree).AddCall(mUnlink.ID(), h.symCoroFreeFrame, nil, childVal)
+	fb.SetBlock(bFree, goir.Plain(bDrain))
+
+	// bDrain: clear tls.suspFrame = nil and drain remaining active defers.
+	mJoin := fb.AddPhi(bDrain, h.memTID, m0Out, mFree.ID())
+	tlsStruct := fb.Block(bDrain).AddOp(goir.OpConvert, h.tlsPtrTID, ssa.NoValue, 0, 0, h.tlsPtrTID, pTLS).ID()
+	suspSlot := fb.Block(bDrain).AddOp(goir.OpFieldAddr, h.ptrTo(h.uptrTID), ssa.NoValue, 1, 0, 0, tlsStruct).ID()
+	nilSusp := fb.AddConstNil(bDrain, h.uptrTID)
+	_, mClear := fb.Block(bDrain).AddMemOp(goir.OpStore, mJoin, 0, 0, 0, nil, suspSlot, nilSusp)
+	_, _ = fb.Block(bDrain).AddCall(mClear.ID(), symDeferUnwind, nil, pState)
+	fb.SetBlock(bDrain, goir.Ret())
+
+	if work.Func(resUnwindSym).Valid() {
+		work.ReplaceFunc(fb)
+	} else {
+		work.AddFunc(fb)
+	}
+	return symResUnwind
 }
 
 func buildResumeGraph(fn goir.Func, plan *funcPlan) *resumeGraph {

@@ -313,7 +313,7 @@ const (
 	FlagNoEnterC                          // Coalesced by Stage 4 CWrapCoalesce
 	FlagNoExitC                           // Coalesced by Stage 4 CWrapCoalesce
 	FlagGuardedWPD                        // Carries 1-2 target guarded WPD hint
-	FlagDirectCall                        // OpCallIndirect target is a raw code pointer (not Go *funcval)
+	FlagDirectCall                        // OpCallIndirect target is a raw code pointer (not Go *funcval); Stage 6 lowerCallIndirect invokes it directly without closure context setup
 )
 
 // BlockKind classifies basic-block control exits (mirroring cmd/compile/internal/ssa.BlockKind).

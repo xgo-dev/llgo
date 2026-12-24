@@ -34,47 +34,89 @@ type funcPlan struct {
 	slotNeedsPtrCast []bool                // true when slot holds mixed single-word ptr types as unsafe.Pointer
 	promotedAllocs   map[ssa.ValueID]bool  // original OpAlloc ValueIDs promoted to OpHeapAlloc
 	uncondRemat      map[ssa.ValueID]bool  // zero-dependency pure constants/symbol addrs
+	deferUnwindSym   string                // synthesized fn$deferUnwind symbol when defers were desugared
+	deferStateVal    ssa.ValueID           // b0 *fn$deferState pointer spilled across suspend sites
 }
 
-// AnalyzeFrame runs read-only Stage 5 suspend-site, loop, alloca-promotion,
+// FrameAnalyzer caches a single lazily-derived scratch Package for read-only
+// Stage 5 frame analysis across multiple functions in pkg without mutating or
+// freezing pkg. Both frozen and mutable packages analyze the exact same
+// desugared view that Lower/LowerInto lowers.
+type FrameAnalyzer struct {
+	src       *goir.Package
+	scratch   *goir.Package
+	helpers   *coroHelpers
+	desugared map[string]goir.Func
+	facts     *ipa.ProgramFacts
+	opts      Options
+}
+
+// NewFrameAnalyzer creates a reusable Stage 5 frame analyzer bound to pkg.
+// Callers must not mutate pkg while the FrameAnalyzer is in use.
+func NewFrameAnalyzer(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) *FrameAnalyzer {
+	return &FrameAnalyzer{
+		src:   pkg,
+		facts: facts,
+		opts:  opts,
+	}
+}
+
+// Analyze runs read-only Stage 5 suspend-site, loop, alloca-promotion,
 // liveness, rematerialization, interference-coloring, and pointer-first frame
-// layout analysis on fn without mutating its Package. Returns (nil, nil) if fn
-// does not need stackless splitting.
-func AnalyzeFrame(pkg *goir.Package, fn goir.Func, facts *ipa.ProgramFacts, opts Options) (*FrameLayout, error) {
-	if pkg == nil || !fn.Valid() || !fn.IsDefined() {
+// layout analysis on fn using the cached package scratch view when defer
+// desugaring is required. Returns (nil, nil) if fn does not need splitting.
+func (a *FrameAnalyzer) Analyze(fn goir.Func) (*FrameLayout, error) {
+	if a == nil || a.src == nil || !fn.Valid() || !fn.IsDefined() {
 		return nil, nil
 	}
-	if !opts.Mode.NeedsSplitting() {
+	if !a.opts.Mode.NeedsSplitting() {
 		return nil, nil
 	}
-	if !lookupFuncMaySuspend(pkg, facts, fn.Sym()) {
+	if !lookupFuncMaySuspend(a.src, a.facts, fn.Sym()) {
 		return nil, nil
 	}
-	if fn.HasFeature(goir.FeatHasDefer) && pkg.IsFrozen() {
-		dt := fn.DomTree()
-		if rpo := dt.RPO(); len(rpo) > 0 {
-			scan := scanFuncSuspendInfo(pkg, fn, rpo, facts)
+	pkgView, fnView := a.src, fn
+	if fn.HasFeature(goir.FeatHasDefer) && fn.HasFeature(goir.FeatHasSuspendOp) {
+		if cached, ok := a.desugared[fn.Sym()]; ok {
+			pkgView, fnView = a.scratch, cached
+		} else if rpo := fn.DomTree().RPO(); len(rpo) > 0 {
+			scan := scanFuncSuspendInfo(a.src, fn, rpo, a.facts)
 			if len(scan.sites) == 0 {
 				return nil, nil
 			}
-			if len(scan.deferPushes) > 0 && scan.hasDeferRun {
-				scratch := pkg.Derive()
-				h := newCoroHelpers(scratch)
-				dfn, changed, err := desugarCoroDefers(scratch, scratch.Func(fn.Sym()), h)
+			if shouldDesugarCoroDefers(fn, scan) {
+				if a.scratch == nil {
+					a.scratch = a.src.DeriveScratch()
+					a.helpers = newCoroHelpers(a.scratch)
+				}
+				dfn, changed, err := desugarCoroDefers(a.scratch, a.scratch.Func(fn.Sym()), a.helpers)
 				if err != nil {
 					return nil, err
 				}
 				if changed {
-					pkg, fn = scratch, dfn
+					if a.desugared == nil {
+						a.desugared = make(map[string]goir.Func)
+					}
+					a.desugared[fn.Sym()] = dfn
+					pkgView, fnView = a.scratch, dfn
 				}
 			}
 		}
 	}
-	plan, err := analyzeFunc(pkg, fn, facts, opts)
+	plan, err := analyzeFunc(pkgView, fnView, a.facts, a.opts)
 	if err != nil || plan == nil {
 		return nil, err
 	}
 	return plan.layout, nil
+}
+
+// AnalyzeFrame runs read-only Stage 5 suspend-site, loop, alloca-promotion,
+// liveness, rematerialization, interference-coloring, and pointer-first frame
+// layout analysis on fn without mutating or freezing pkg. Returns (nil, nil) if
+// fn does not need stackless splitting. For analyzing multiple functions in the
+// same package, prefer NewFrameAnalyzer to share one derived scratch package.
+func AnalyzeFrame(pkg *goir.Package, fn goir.Func, facts *ipa.ProgramFacts, opts Options) (*FrameLayout, error) {
+	return NewFrameAnalyzer(pkg, facts, opts).Analyze(fn)
 }
 
 func analyzeFunc(pkg *goir.Package, fn goir.Func, facts *ipa.ProgramFacts, opts Options) (*funcPlan, error) {
@@ -102,7 +144,6 @@ func analyzeFunc(pkg *goir.Package, fn goir.Func, facts *ipa.ProgramFacts, opts 
 	sitesByBlock := scan.sitesByBlock
 	deferPushes := scan.deferPushes
 	uncondRemat := scan.uncondRemat
-	lastDeferRunPos := scan.lastDeferRunPos
 
 	// 2. Natural loop analysis (HasLoopSuspend + post-suspend loop/body policy).
 	loops := fn.Loops()
@@ -116,7 +157,6 @@ func analyzeFunc(pkg *goir.Package, fn goir.Func, facts *ipa.ProgramFacts, opts 
 	}
 
 	postSuspendBlocks := computePostSuspendBlocks(fn, sites, reachable)
-	postSuspendHasDeferRun, anyPostSuspendDeferRun := computePostSuspendDeferFlags(sites, postSuspendBlocks, lastDeferRunPos)
 	postSuspendHasLoop := false
 	for _, L := range loops {
 		if postSuspendBlocks[L.Header] {
@@ -139,10 +179,10 @@ func analyzeFunc(pkg *goir.Package, fn goir.Func, facts *ipa.ProgramFacts, opts 
 	for si := range sites {
 		s := &sites[si]
 		live := computeLiveAfterSite(fn, lv, s, isTracked)
-		// Preserve tracked operands of dominating OpDeferPush when an OpDeferRun
-		// is reachable after this suspend site (in case OpDeferPush returned mem
-		// only without an explicit handle threaded into OpDeferRun).
-		if len(deferPushes) > 0 && (postSuspendHasDeferRun || lastDeferRunPos[s.block] > s.splitEndPos) {
+		// Preserve tracked operands of dominating OpDeferPush across every
+		// dominated suspend site so both post-suspend normal returns and
+		// post-suspend panic/unwind drains have live defer state in the frame.
+		if len(deferPushes) > 0 {
 			for _, dp := range deferPushes {
 				if !dt.Dominates(dp.block, s.block) {
 					continue
@@ -167,7 +207,7 @@ func analyzeFunc(pkg *goir.Package, fn goir.Func, facts *ipa.ProgramFacts, opts 
 	//    mark unsafe cross-suspend allocas for promotion before splitting.
 	promotedAllocs, promotedList := findPromotedAllocs(
 		pkg, fn, rpo, loops, sites, sitesByBlock, rawLive,
-		lastDeferRunPos, anyPostSuspendDeferRun, scan.hasNonDStackAlloc, facts,
+		scan.hasNonDStackAlloc, facts,
 	)
 
 	// 5. Apply conditional pure-value rematerialization (OpFieldAddr, slice/string/iface
@@ -263,6 +303,21 @@ func analyzeFunc(pkg *goir.Package, fn goir.Func, facts *ipa.ProgramFacts, opts 
 		}
 	}
 
+	var deferUnwindSym string
+	var deferStateVal ssa.ValueID
+	wantUnwindSym := fn.Sym() + DeferUnwindSymSuffix
+	for _, dp := range deferPushes {
+		if dp.block != 0 {
+			continue
+		}
+		dpv := fn.Value(dp.val)
+		if dpv.SymName() == wantUnwindSym && dpv.NumArgs() == 1 {
+			deferUnwindSym = wantUnwindSym
+			deferStateVal = dpv.ArgID(0)
+			break
+		}
+	}
+
 	return &funcPlan{
 		dt:               dt,
 		reachable:        reachable,
@@ -273,6 +328,8 @@ func analyzeFunc(pkg *goir.Package, fn goir.Func, facts *ipa.ProgramFacts, opts 
 		slotNeedsPtrCast: slotNeedsPtrCast,
 		promotedAllocs:   promotedAllocs,
 		uncondRemat:      uncondRemat,
+		deferUnwindSym:   deferUnwindSym,
+		deferStateVal:    deferStateVal,
 	}, nil
 }
 

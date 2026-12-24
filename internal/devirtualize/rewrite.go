@@ -13,7 +13,7 @@ func anyMonoNeedsRebuild(pkg *goir.Package, fn goir.Func, monoSites map[uint32]m
 			return true
 		}
 		v := fn.Value(ssa.ValueID(key))
-		if v.NumArgs() == 0 || !isProvenNonNilIface(pkg, v.Arg(0)) {
+		if v.NumArgs() == 0 || !isProvenNonNilIface(v.Arg(0)) {
 			return true
 		}
 	}
@@ -323,7 +323,7 @@ func rebuildWithDevirtRewrites(
 			if mw, ok := monoSites[key]; ok {
 				ifc := valMap[uint32(v.ArgID(0))]
 				curMem := valMap[uint32(v.MemoryArg())]
-				if !isProvenNonNilIface(pkg, v.Arg(0)) {
+				if !isProvenNonNilIface(v.Arg(0)) {
 					itype := curBlk.AddOp(goir.OpIfaceType, uptrT, noMem, 0, 0, 0, ifc.ID())
 					_, curMem = curBlk.AddMemOp(goir.OpNilCheck, curMem.ID(), 0, 0, 0, nil, itype.ID())
 				}

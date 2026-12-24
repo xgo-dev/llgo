@@ -667,8 +667,8 @@ func (ft *factsTable) applyCond(cond ssa.ValueID, truth bool) {
 			ft.addRel(a, b, false, unsigned)
 			ft.addRel(b, a, false, unsigned)
 		case goir.OpCmpNE:
-			// If a >= 0 and b == 0, then a != 0 implies 0 < a.
 			if unsigned {
+				// Unsigned values are non-negative, so x != 0 implies 0 < x (1 <= x).
 				if vb.Op() == goir.OpConstInt && vb.AuxInt() == 0 {
 					ft.addRel(b, a, true, true)
 					ft.tightenUintRange(a, 1, math.MaxUint64)
@@ -677,6 +677,7 @@ func (ft *factsTable) applyCond(cond ssa.ValueID, truth bool) {
 					ft.tightenUintRange(b, 1, math.MaxUint64)
 				}
 			} else {
+				// If a >= 0 and b == 0, then a != 0 implies 0 < a.
 				if vb.Op() == goir.OpConstInt && vb.AuxInt() == 0 && ft.isNonNeg(a) {
 					ft.addRel(b, a, true, false)
 					ft.tightenRange(a, 1, math.MaxInt64)

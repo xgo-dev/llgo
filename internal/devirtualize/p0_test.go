@@ -438,3 +438,138 @@ func TestDevirtualizeSpecFactsPropagationToEscapeAndCoro(t *testing.T) {
 			coroPkg.Func(specSym+coro.ResumeSymSuffix).String())
 	}
 }
+
+// TestDevirtualizeSpecDerivedSafepointAllCanonicalOps verifies that
+// analyzeSpecSafepoints shares goir.IsLocalSafepointValue so specialized $spec.*
+// clones containing allocating OpConvert ([]byte(s)), OpChanClose, OpRecover,
+// or safepoint OpIntrinsic (print/println/llgo.syscall) publish MaySafepoint=true
+// and IsPureLeaf=false in both pkg.DerivedFuncFacts and opts.SpecFacts, while
+// pure non-allocating OpConvert remains MaySafepoint=false.
+func TestDevirtualizeSpecDerivedSafepointAllCanonicalOps(t *testing.T) {
+	type tc struct {
+		name          string
+		wantSafepoint bool
+		emitBody      func(p *goir.Package, b goir.Block, m0, cb, strV, chV, xV ssa.ValueID, i64, byteSliceT, anyT, u64T goir.TypeID)
+	}
+	cases := []tc{
+		{
+			name:          "AllocatingConvertStringToBytes",
+			wantSafepoint: true,
+			emitBody: func(_ *goir.Package, b goir.Block, m0, cb, strV, _, xV ssa.ValueID, i64, byteSliceT, _, _ goir.TypeID) {
+				_, m1 := b.AddMemOp(goir.OpCallIndirect, m0, 0, 0, 0, []goir.TypeID{i64}, cb, xV)
+				_, _ = b.AddMemOp(goir.OpConvert, m1.ID(), 0, 0, byteSliceT, []goir.TypeID{byteSliceT}, strV)
+			},
+		},
+		{
+			name:          "ChanClose",
+			wantSafepoint: true,
+			emitBody: func(_ *goir.Package, b goir.Block, m0, cb, _, chV, xV ssa.ValueID, i64, _, _, _ goir.TypeID) {
+				_, m1 := b.AddMemOp(goir.OpCallIndirect, m0, 0, 0, 0, []goir.TypeID{i64}, cb, xV)
+				_, _ = b.AddMemOp(goir.OpChanClose, m1.ID(), 0, 0, 0, nil, chV)
+			},
+		},
+		{
+			name:          "Recover",
+			wantSafepoint: true,
+			emitBody: func(_ *goir.Package, b goir.Block, m0, cb, _, _, xV ssa.ValueID, i64, _, anyT, _ goir.TypeID) {
+				_, m1 := b.AddMemOp(goir.OpCallIndirect, m0, 0, 0, 0, []goir.TypeID{i64}, cb, xV)
+				_, _ = b.AddMemOp(goir.OpRecover, m1.ID(), 0, 0, 0, []goir.TypeID{anyT})
+			},
+		},
+		{
+			name:          "IntrinsicPrint",
+			wantSafepoint: true,
+			emitBody: func(p *goir.Package, b goir.Block, m0, cb, _, _, xV ssa.ValueID, i64, _, _, _ goir.TypeID) {
+				_, m1 := b.AddMemOp(goir.OpCallIndirect, m0, 0, 0, 0, []goir.TypeID{i64}, cb, xV)
+				symPrint := p.InternSymbol("print")
+				_, _ = b.AddMemOp(goir.OpIntrinsic, m1.ID(), 0, symPrint, 0, nil, xV)
+			},
+		},
+		{
+			name:          "PureNonAllocConvert",
+			wantSafepoint: false,
+			emitBody: func(_ *goir.Package, b goir.Block, m0, cb, _, _, xV ssa.ValueID, i64, _, _, u64T goir.TypeID) {
+				res, _ := b.AddMemOp(goir.OpCallIndirect, m0, 0, 0, 0, []goir.TypeID{i64}, cb, xV)
+				_ = b.AddOp(goir.OpConvert, u64T, ssa.NoValue, 0, 0, u64T, res[0].ID())
+			},
+		},
+	}
+
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			pkgPath := "example.com/specsp_" + strings.ToLower(c.name)
+			p := goir.NewPackage(pkgPath, 8, 8)
+			i64 := p.AddBasicType(goir.TypeInt64)
+			u64 := p.AddBasicType(goir.TypeUint64)
+			u8 := p.AddBasicType(goir.TypeUint8)
+			strT := p.AddBasicType(goir.TypeString)
+			byteSliceT := p.AddSliceType(u8)
+			chT := p.AddChanType(i64, 3)
+			anyT := p.AddInterfaceType("", nil)
+			cbT := p.AddFuncType([]goir.TypeID{i64}, []goir.TypeID{i64}, directive.CallConvGo, false)
+
+			// Pure leaf callback: func(int64) int64
+			pfb := p.NewFuncBuilder(pkgPath+".Pure", cbT)
+			pb0 := pfb.NewBlock()
+			pb0.Set(goir.Ret(pfb.Param(0)))
+			_ = p.AddFunc(pfb)
+
+			// Helper: func(x int64, s string, ch chan int64, cb func(int64) int64) int64
+			hSig := p.AddFuncType([]goir.TypeID{i64, strT, chT, cbT}, []goir.TypeID{i64}, directive.CallConvGo, false)
+			hfb := p.NewFuncBuilder(pkgPath+".Helper", hSig)
+			hb0 := hfb.NewBlock()
+			c.emitBody(p, hb0, hfb.InitMem(), hfb.Param(3), hfb.Param(1), hfb.Param(2), hfb.Param(0), i64, byteSliceT, anyT, u64)
+			hb0.Set(goir.Ret(hfb.Param(0)))
+			_ = p.AddFunc(hfb)
+
+			symHelper := p.AddSymbol(pkgPath + ".Helper")
+			symPure := p.AddSymbol(pkgPath + ".Pure")
+
+			cSig := p.AddFuncType([]goir.TypeID{i64, strT, chT}, []goir.TypeID{i64}, directive.CallConvGo, false)
+			cfb := p.NewFuncBuilder(pkgPath+".Caller", cSig)
+			cb0 := cfb.NewBlock()
+			cbRef := cb0.AddOp(goir.OpFuncAddr, cbT, ssa.NoValue, 0, symPure, 0)
+			res, _ := cb0.AddCall(cfb.InitMem(), symHelper, []goir.TypeID{i64}, cfb.Param(0), cfb.Param(1), cfb.Param(2), cbRef.ID())
+			cb0.Set(goir.Ret(res[0].ID()))
+			_ = p.AddFunc(cfb)
+			p.Freeze()
+
+			facts := ipa.Analyze([]*goir.RawSummary{{
+				PkgPath: pkgPath,
+				Funcs: []goir.FuncSummary{
+					{Sym: pkgPath + ".Caller", IsRoot: true, DirectCalls: []string{pkgPath + ".Helper"}, DataRefs: []string{pkgPath + ".Pure"}},
+					{Sym: pkgPath + ".Helper", HasIndirectCall: true},
+					{Sym: pkgPath + ".Pure"},
+				},
+			}}, ipa.PlanOptions{EntryID: pkgPath})
+
+			work := p.Derive()
+			specFacts := make(map[string]ipa.FuncFacts)
+			if err := devirtualize.Run(work, facts, devirtualize.Options{SpecFacts: specFacts}); err != nil {
+				t.Fatalf("devirtualize.Run failed: %v", err)
+			}
+			if err := work.Verify(); err != nil {
+				t.Fatalf("work.Verify failed: %v", err)
+			}
+
+			specSym := pkgPath + ".$spec." + pkgPath + ".Helper$p3=" + pkgPath + ".Pure"
+			df, ok := work.DerivedFuncFacts(specSym)
+			if !ok {
+				t.Fatalf("missing DerivedFuncFacts for %s", specSym)
+			}
+			if df.MaySuspend {
+				t.Fatalf("%s: expected MaySuspend=false, got true", specSym)
+			}
+			if df.MaySafepoint != c.wantSafepoint {
+				t.Fatalf("%s: DerivedFuncFacts.MaySafepoint = %v, want %v", specSym, df.MaySafepoint, c.wantSafepoint)
+			}
+			if c.wantSafepoint && df.IsPureLeaf {
+				t.Fatalf("%s: expected IsPureLeaf=false when MaySafepoint=true", specSym)
+			}
+			ff, ok := specFacts[specSym]
+			if !ok || ff.MaySafepoint() != c.wantSafepoint {
+				t.Fatalf("%s: SpecFacts.MaySafepoint() = %v (ok=%v), want %v", specSym, ff.MaySafepoint(), ok, c.wantSafepoint)
+			}
+		})
+	}
+}

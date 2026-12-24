@@ -135,6 +135,32 @@ func (v Value) String() string {
 	return v.id.String()
 }
 
+// IsLocalSafepointValue reports whether v is a local GC safepoint instruction
+// independent of callee summaries (canonical classifier shared by Stage 2
+// summary building and Stage 4 derived-fact analysis).
+func IsLocalSafepointValue(v Value) bool {
+	if !v.Valid() {
+		return false
+	}
+	switch v.Op() {
+	case OpMakeClosure, OpHeapAlloc, OpSliceMake, OpSliceAppend, OpStringConcat,
+		OpMapMake, OpMapAssign, OpMakeIface,
+		OpChanMake, OpChanSend, OpChanRecv, OpChanSelect, OpChanClose,
+		OpGoSpawn, OpDeferPush, OpDeferRun, OpPanic, OpRecover,
+		OpPreemptCheck, OpCoroAllocFrame, OpCoroSuspend, OpPyCall:
+		return true
+	case OpConvert:
+		return isTupleWithTrailingMem(v.Type())
+	case OpForeignCall:
+		return !v.HasFlag(FlagNonBlock)
+	case OpIntrinsic:
+		name := v.SymName()
+		return name == "print" || name == "println" || name == "llgo.syscall"
+	default:
+		return false
+	}
+}
+
 // LongString formats v in cmd/compile/internal/ssa style:
 // `v3 = Call <(int64,mem)> [pkg.Read] v1 v2`.
 func (v Value) LongString() string {

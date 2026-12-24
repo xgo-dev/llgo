@@ -96,6 +96,11 @@ const (
 	// package-private resume function.
 	ResumeSymSuffix = "$resume"
 
+	// DeferUnwindSymSuffix and ResumeUnwindSymSuffix name the package-private
+	// unwind-drain helpers synthesized when a suspending function has defers.
+	DeferUnwindSymSuffix  = "$deferUnwind"
+	ResumeUnwindSymSuffix = "$resumeUnwind"
+
 	// Canonical runtime symbols referenced by Stage 5 lowered GoIR.
 	SymRuntimeTLSPtr        = "runtime.tlsPtr"
 	SymRuntimeCoroFreeFrame = "runtime.coroFreeFrame"

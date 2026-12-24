@@ -79,17 +79,28 @@ func TestLowerPreSuspendDeferExecutesInResume(t *testing.T) {
 
 	fInit := out.Func("demo.PreSuspendDefer")
 	fRes := out.Func("demo.PreSuspendDefer$resume")
-	if !fRes.Valid() {
-		t.Fatal("missing demo.PreSuspendDefer$resume")
+	fUnwind := out.Func("demo.PreSuspendDefer$deferUnwind")
+	fResUnwind := out.Func("demo.PreSuspendDefer$resumeUnwind")
+	if !fRes.Valid() || !fUnwind.Valid() || !fResUnwind.Valid() {
+		t.Fatalf("missing synthesized coro defer funcs: resume=%v deferUnwind=%v resumeUnwind=%v",
+			fRes.Valid(), fUnwind.Valid(), fResUnwind.Valid())
 	}
-	// Neither F nor F$resume may retain unlowered OpDeferPush/OpDeferRun.
-	if countOp(fInit, goir.OpDeferPush) != 0 || countOp(fInit, goir.OpDeferRun) != 0 {
-		t.Fatalf("PreSuspendDefer should desugar defer ops:\n%s", fInit.String())
+	// Normal-return OpDeferRun is desugared inline in both F and F$resume, while
+	// each retains a single b0 OpDeferPush registering its unwind helper so
+	// Stage 6 emits unwind landingpads for panics.
+	if countOp(fInit, goir.OpDeferRun) != 0 || countOp(fInit, goir.OpDeferPush) != 1 {
+		t.Fatalf("PreSuspendDefer should have 0 OpDeferRun and 1 unwind OpDeferPush:\n%s", fInit.String())
 	}
-	if countOp(fRes, goir.OpDeferPush) != 0 || countOp(fRes, goir.OpDeferRun) != 0 {
-		t.Fatalf("PreSuspendDefer$resume should desugar defer ops:\n%s", fRes.String())
+	if countOp(fRes, goir.OpDeferRun) != 0 || countOp(fRes, goir.OpDeferPush) != 1 {
+		t.Fatalf("PreSuspendDefer$resume should have 0 OpDeferRun and 1 unwind OpDeferPush:\n%s", fRes.String())
 	}
-	// Both fast path (F) and resume path (F$resume) MUST invoke demo.Cleanup!
+	if !strings.Contains(fInit.String(), "[demo.PreSuspendDefer$deferUnwind]") {
+		t.Fatalf("PreSuspendDefer missing $deferUnwind registration:\n%s", fInit.String())
+	}
+	if !strings.Contains(fRes.String(), "[demo.PreSuspendDefer$resumeUnwind]") {
+		t.Fatalf("PreSuspendDefer$resume missing $resumeUnwind registration:\n%s", fRes.String())
+	}
+	// Fast path (F), resume path (F$resume), and unwind helper MUST invoke demo.Cleanup!
 	if countCallsTo(fInit, "demo.Cleanup") != 1 {
 		t.Fatalf("expected 1 Cleanup call in PreSuspendDefer fast path, got %d:\n%s",
 			countCallsTo(fInit, "demo.Cleanup"), fInit.String())
@@ -98,18 +109,23 @@ func TestLowerPreSuspendDeferExecutesInResume(t *testing.T) {
 		t.Fatalf("expected 1 Cleanup call in PreSuspendDefer$resume, got %d:\n%s",
 			countCallsTo(fRes, "demo.Cleanup"), fRes.String())
 	}
+	if countCallsTo(fUnwind, "demo.Cleanup") != 1 {
+		t.Fatalf("expected 1 Cleanup call in PreSuspendDefer$deferUnwind, got %d:\n%s",
+			countCallsTo(fUnwind, "demo.Cleanup"), fUnwind.String())
+	}
 	assertAllResumeIndirectCallsHaveDirectFlag(t, fRes, 1)
 	assertNoTrivialPhis(t, fRes)
 	verifyUnlinkBeforeFree(t, fRes)
+	verifyUnlinkBeforeFree(t, fResUnwind)
 	verifyConditionalRetOutStore(t, fRes)
 
-	// Pointer defer argument `ptr` MUST be tracked in FrameLayout.PtrSlots and PtrBitmap!
+	// Spilled *demo.PreSuspendDefer$deferState MUST be tracked in FrameLayout.PtrSlots and PtrBitmap!
 	fl := layouts["demo.PreSuspendDefer"]
 	if fl == nil || len(fl.PtrSlots()) != 1 {
-		t.Fatalf("expected 1 GC pointer slot for pre-suspend defer ptr arg, got %+v", fl)
+		t.Fatalf("expected 1 GC pointer slot for pre-suspend defer state, got %+v", fl)
 	}
 	if !fl.HasPtrAtWord(int(fl.PtrSlots()[0].Offset / fl.ABI.WordSize)) {
-		t.Fatalf("expected PtrBitmap bit set for defer pointer slot @%d", fl.PtrSlots()[0].Offset)
+		t.Fatalf("expected PtrBitmap bit set for defer state pointer slot @%d", fl.PtrSlots()[0].Offset)
 	}
 }
 
@@ -173,8 +189,8 @@ func TestLowerConditionalDeferBeforeSuspend(t *testing.T) {
 	assertNoTrivialPhis(t, fRes)
 
 	fl := layouts["demo.CondDefer"]
-	if fl == nil || len(fl.PtrSlots()) != 1 || len(fl.Slots) < 2 {
-		t.Fatalf("expected spilled ptr arg + uint64 defer mask in CondDefer layout, got %+v", fl)
+	if fl == nil || len(fl.PtrSlots()) != 1 || len(fl.Slots) != 1 {
+		t.Fatalf("expected single spilled *CondDefer$deferState GC ptr slot in CondDefer layout, got %+v", fl)
 	}
 	// AnalyzeFrame on frozen pkg must match Lower's layout!
 	roFL, err := coro.AnalyzeFrame(pkg, pkg.Func("demo.CondDefer"), facts, coro.Options{Mode: coro.ModeStackless})

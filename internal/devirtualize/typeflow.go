@@ -233,7 +233,7 @@ func isDirectIfaceReceiver(t goir.Type) bool {
 
 // isProvenNonNilIface reports whether ifc is provably a non-nil interface value
 // (constructed by OpMakeIface boxing a concrete non-interface value).
-func isProvenNonNilIface(pkg *goir.Package, ifc goir.Value) bool {
+func isProvenNonNilIface(ifc goir.Value) bool {
 	if !ifc.Valid() {
 		return false
 	}

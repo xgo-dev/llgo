@@ -277,6 +277,9 @@ func summarizeFunc(p *Package, f Func, maxInlineCost int32, pkgImportsReflect bo
 			op := v.Op()
 			inlineCost += opInlineCost(op)
 
+			if IsLocalSafepointValue(v) {
+				fs.LocalSafepoint = true
+			}
 			switch op {
 			case OpCall:
 				if name := v.SymName(); name != "" {
@@ -303,39 +306,30 @@ func summarizeFunc(p *Package, f Func, maxInlineCost int32, pkgImportsReflect bo
 					dataRefs[name] = struct{}{}
 				}
 			case OpMakeClosure:
-				fs.LocalSafepoint = true
 				fs.RuntimeInit |= UsesAlloc
 				if name := v.SymName(); name != "" {
 					dataRefs[name] = struct{}{}
 				}
 			case OpHeapAlloc, OpSliceMake, OpSliceAppend, OpStringConcat, OpMapMake:
-				fs.LocalSafepoint = true
 				fs.RuntimeInit |= UsesAlloc
 			case OpMapAssign:
-				fs.LocalSafepoint = true
 				fs.RuntimeInit |= UsesAlloc
 			case OpMakeIface:
-				fs.LocalSafepoint = true
 				fs.RuntimeInit |= UsesAlloc
 			case OpConvert:
 				if isTupleWithTrailingMem(v.Type()) {
-					fs.LocalSafepoint = true
 					fs.RuntimeInit |= UsesAlloc
 				}
 			case OpChanMake:
-				fs.LocalSafepoint = true
 				fs.RuntimeInit |= UsesAlloc | UsesConcurrency
 			case OpChanSend, OpChanRecv, OpChanSelect:
 				if !v.HasFlag(FlagNonBlock) {
 					fs.LocalSuspend = true
 				}
-				fs.LocalSafepoint = true
 				fs.RuntimeInit |= UsesConcurrency
 			case OpChanClose:
-				fs.LocalSafepoint = true
 				fs.RuntimeInit |= UsesConcurrency
 			case OpGoSpawn:
-				fs.LocalSafepoint = true
 				fs.RuntimeInit |= UsesConcurrency
 				disallowInline = true
 				if name := v.SymName(); name != "" {
@@ -344,7 +338,6 @@ func summarizeFunc(p *Package, f Func, maxInlineCost int32, pkgImportsReflect bo
 					fs.HasIndirectCall = true
 				}
 			case OpDeferPush:
-				fs.LocalSafepoint = true
 				fs.RuntimeInit |= UsesPanic
 				disallowInline = true
 				if name := v.SymName(); name != "" {
@@ -353,15 +346,12 @@ func summarizeFunc(p *Package, f Func, maxInlineCost int32, pkgImportsReflect bo
 					fs.HasIndirectCall = true
 				}
 			case OpDeferRun:
-				fs.LocalSafepoint = true
 				fs.RuntimeInit |= UsesPanic
 				disallowInline = true
 			case OpPanic:
-				fs.LocalSafepoint = true
 				fs.RuntimeInit |= UsesPanic
 				disallowInline = true
 			case OpRecover:
-				fs.LocalSafepoint = true
 				fs.RuntimeInit |= UsesPanic
 				disallowInline = true
 			case OpBoundsCheck, OpSliceBoundsCheck, OpNilCheck:
@@ -374,24 +364,11 @@ func summarizeFunc(p *Package, f Func, maxInlineCost int32, pkgImportsReflect bo
 						fs.UsesDynamicIfaceAssert = true
 					}
 				}
-			case OpPreemptCheck:
-				fs.LocalSafepoint = true
 			case OpCoroSuspend:
 				fs.LocalSuspend = true
-				fs.LocalSafepoint = true
 			case OpForeignCall:
-				if !v.HasFlag(FlagNonBlock) {
-					fs.LocalSafepoint = true
-				}
 				if v.SymName() == "" {
 					fs.HasIndirectCall = true
-				}
-			case OpPyCall:
-				fs.LocalSafepoint = true
-			case OpIntrinsic:
-				name := v.SymName()
-				if name == "print" || name == "println" || name == "llgo.syscall" {
-					fs.LocalSafepoint = true
 				}
 			}
 		}

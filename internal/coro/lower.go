@@ -48,7 +48,7 @@ func lowerIntoImpl(work *goir.Package, facts *ipa.ProgramFacts, opts Options) er
 				if len(preScan.sites) == 0 {
 					continue
 				}
-				if len(preScan.deferPushes) > 0 && preScan.hasDeferRun {
+				if shouldDesugarCoroDefers(fn, preScan) {
 					if helpers == nil {
 						helpers = newCoroHelpers(work)
 					}

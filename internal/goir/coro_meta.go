@@ -4,9 +4,10 @@ import (
 	"slices"
 )
 
-// CoroFrameMeta captures self-contained Stage 5 coroutine frame metadata
-// attached directly onto a lowered Package so Stage 5 GoIR artifacts are
-// cacheable and consumable by Stage 6 without an out-of-band side channel.
+// CoroFrameMeta captures a summary of Stage 5 coroutine frame metadata
+// attached directly onto a lowered Package for self-contained Stage 5 IR
+// inspection and caching. Full frame ABI, slot, and promoted-allocation details
+// currently remain on coro.FrameLayout until Stage 6 consumes CoroFrameMeta.
 type CoroFrameMeta struct {
 	OrigSym            string
 	ResumeSym          string

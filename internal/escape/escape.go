@@ -141,9 +141,13 @@ func analyzeFunc(pkg *goir.Package, fn goir.Func, facts *ipa.ProgramFacts, opts 
 		}
 	}
 
-	// Track per-source store destination roots and per-root stored/loaded pointers
-	// so loading a pointer back out of a non-escaping local container still propagates escape.
-	storeAdj := make([][]ssa.ValueID, nVals)
+	// Track per-source store destination roots (only needed for loop-carried escape)
+	// and per-root stored/loaded pointers so loading a pointer back out of a
+	// non-escaping local container still propagates escape.
+	var storeAdj [][]ssa.ValueID
+	if len(loops) > 0 {
+		storeAdj = make([][]ssa.ValueID, nVals)
+	}
 	storedIntoRoot := make(map[ssa.ValueID][]ssa.ValueID)
 	loadedFromRoot := make(map[ssa.ValueID][]ssa.ValueID)
 
@@ -156,7 +160,9 @@ func analyzeFunc(pkg *goir.Package, fn goir.Func, facts *ipa.ProgramFacts, opts 
 		}
 		for _, r := range roots {
 			addFlow(val, r)
-			storeAdj[val] = append(storeAdj[val], r)
+			if storeAdj != nil {
+				storeAdj[val] = append(storeAdj[val], r)
+			}
 			storedIntoRoot[r] = append(storedIntoRoot[r], val)
 		}
 	}

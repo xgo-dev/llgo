@@ -142,8 +142,6 @@ func findPromotedAllocs(
 	sites []siteInfo,
 	sitesByBlock map[ssa.BlockID][]int,
 	rawLive []bitvec.BitVec,
-	lastDeferRunPos []int,
-	anyPostSuspendDeferRun bool,
 	hasNonDStackAlloc bool,
 	facts *ipa.ProgramFacts,
 ) (map[ssa.ValueID]bool, []ssa.ValueID) {
@@ -322,10 +320,8 @@ func findPromotedAllocs(
 							unsafe = true
 						}
 					case goir.OpDeferPush:
-						// Captured by a defer that may execute after a suspend site.
-						if anyPostSuspendDeferRun || lastDeferRunPos[bid] > pos {
-							unsafe = true
-						}
+						// Captured by a defer that may execute on normal return or panic unwind after a suspend site.
+						unsafe = true
 					case goir.OpCall:
 						if siteSet[uid] || facts == nil {
 							// Passed directly to a suspending call or unknown escape facts.

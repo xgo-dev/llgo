@@ -187,7 +187,7 @@ func computeSpecDerivedFacts(
 	paramRemap map[int]int,
 	facts *ipa.ProgramFacts,
 ) goir.DerivedFuncFacts {
-	maySP, isPureLeaf := analyzeSpecSafepoints(pkg.PkgPath(), specFn, facts)
+	maySP, isPureLeaf := analyzeSpecSafepoints(pkg, specFn, facts)
 	out := goir.DerivedFuncFacts{
 		MaySuspend:   false,
 		MaySafepoint: maySP,
@@ -232,26 +232,34 @@ func computeSpecDerivedFacts(
 	return out
 }
 
-func analyzeSpecSafepoints(pkgPath string, specFn goir.Func, facts *ipa.ProgramFacts) (maySafepoint bool, isPureLeaf bool) {
+func analyzeSpecSafepoints(pkg *goir.Package, specFn goir.Func, facts *ipa.ProgramFacts) (maySafepoint bool, isPureLeaf bool) {
+	pkgPath := pkg.PkgPath()
 	hasCall := false
 	for bi := range specFn.NumBlocks() {
 		b := specFn.BlockAt(bi)
 		for vi := range b.NumValues() {
 			v := b.Value(vi)
-			switch v.Op() {
-			case goir.OpHeapAlloc, goir.OpSliceMake, goir.OpSliceAppend,
-				goir.OpMapMake, goir.OpMapAssign,
-				goir.OpChanMake, goir.OpChanSend, goir.OpChanRecv, goir.OpChanSelect,
-				goir.OpGoSpawn, goir.OpPreemptCheck,
-				goir.OpMakeIface, goir.OpMakeClosure, goir.OpStringConcat,
-				goir.OpPanic, goir.OpDeferRun, goir.OpCallIndirect,
-				goir.OpForeignCall, goir.OpPyCall:
+			if goir.IsLocalSafepointValue(v) {
 				maySafepoint = true
+				hasCall = true
+				continue
+			}
+			switch v.Op() {
+			case goir.OpCallIndirect:
+				maySafepoint = true
+				hasCall = true
+			case goir.OpForeignCall:
 				hasCall = true
 			case goir.OpCall:
 				hasCall = true
 				sym := v.SymName()
 				if sym == specFn.Sym() {
+					continue
+				}
+				if df, ok := pkg.DerivedFuncFacts(sym); ok {
+					if df.MaySafepoint {
+						maySafepoint = true
+					}
 					continue
 				}
 				if facts.Func(sym).MaySafepoint() {
