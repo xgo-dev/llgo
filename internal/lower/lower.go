@@ -128,6 +128,12 @@ func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) (*lir.CGU, er
 		}
 	}
 
+	// Stage 6.4b: Emit static global GC root table and O(1) registration helper
+	// for packages with mutable pointer-bearing globals under precise-shadow GC.
+	if err := emitGlobalGCRoots(pkg, cgu, pl, tl, opts.GCCaps); err != nil {
+		return nil, fmt.Errorf("lower gcroots: %w", err)
+	}
+
 	// Stage 6.5a: Target-aware DWARF debug metadata.
 	if opts.DebugInfo {
 		if err := dwarfgen.Emit(cgu, dwarfgen.Options{Target: opts.Target}); err != nil {

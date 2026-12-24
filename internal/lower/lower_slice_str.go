@@ -109,13 +109,20 @@ func (fl *funcLowerer) lowerSliceAppend(v goir.Value) error {
 	outCapPtr := fl.preWordSlot[v.ID()]
 	elemSzVal := fl.lirFn.AddValue(fl.curBlk, lir.OpConstInt, fl.tl.wordT, elemSz, "")
 
-	isEllipsis := v.NumArgs() == 2 && (v.Arg(1).Type().Identical(slT) || (v.Arg(1).Type().Kind() == goir.TypeString && elemT.Kind() == goir.TypeUint8))
+	growSym := "runtime.growslice"
+	if !elemT.HasPointers() {
+		growSym = "runtime.growsliceNoScan"
+	}
+
+	isEllipsis := v.AuxInt() != 0 || (v.NumArgs() == 2 && (v.Arg(1).Type().Identical(slT) ||
+		(v.Arg(1).Type().Kind() == goir.TypeSlice && v.Arg(1).Type().Elem().Identical(elemT)) ||
+		(v.Arg(1).Type().Kind() == goir.TypeString && elemT.Kind() == goir.TypeUint8)))
 	if isEllipsis {
 		other := fl.getVal(v.ArgID(1))
 		otherPtr := fl.lirFn.AddValue(fl.curBlk, lir.OpSelectN, fl.tl.ptrT, 0, "", other)
 		fl.registerBaseOf(otherPtr, other)
 		otherLen := fl.lirFn.AddValue(fl.curBlk, lir.OpSelectN, fl.tl.wordT, 1, "", other)
-		newPtr := fl.lirFn.AddValue(fl.curBlk, lir.OpCall, fl.tl.ptrT, 0, "runtime.growslice", oldPtr, oldLen, oldCap, otherLen, elemSzVal, outCapPtr)
+		newPtr := fl.lirFn.AddValue(fl.curBlk, lir.OpCall, fl.tl.ptrT, 0, growSym, oldPtr, oldLen, oldCap, otherLen, elemSzVal, outCapPtr)
 		fl.markSafepoint(newPtr, nil)
 		newCap := fl.lirFn.AddValue(fl.curBlk, lir.OpLoad, fl.tl.wordT, fl.tl.wordSize, "", outCapPtr)
 		if elemSz > 0 {
@@ -150,7 +157,7 @@ func (fl *funcLowerer) lowerSliceAppend(v goir.Value) error {
 
 	addCount := int64(max(v.NumArgs()-1, 0))
 	addLenVal := fl.lirFn.AddValue(fl.curBlk, lir.OpConstInt, fl.tl.wordT, addCount, "")
-	newPtr := fl.lirFn.AddValue(fl.curBlk, lir.OpCall, fl.tl.ptrT, 0, "runtime.growslice", oldPtr, oldLen, oldCap, addLenVal, elemSzVal, outCapPtr)
+	newPtr := fl.lirFn.AddValue(fl.curBlk, lir.OpCall, fl.tl.ptrT, 0, growSym, oldPtr, oldLen, oldCap, addLenVal, elemSzVal, outCapPtr)
 	fl.markSafepoint(newPtr, nil)
 	newCap := fl.lirFn.AddValue(fl.curBlk, lir.OpLoad, fl.tl.wordT, fl.tl.wordSize, "", outCapPtr)
 	for i := 1; i < v.NumArgs(); i++ {
@@ -187,12 +194,30 @@ func (fl *funcLowerer) lowerSliceCopy(v goir.Value) error {
 	srcPtr := fl.lirFn.AddValue(fl.curBlk, lir.OpSelectN, fl.tl.ptrT, 0, "", src)
 	srcLen := fl.lirFn.AddValue(fl.curBlk, lir.OpSelectN, fl.tl.wordT, 1, "", src)
 	var elemSz int64 = 1
+	var elemHasPtrs bool
 	if dt := v.Arg(0).Type(); dt.Kind() == goir.TypeSlice {
 		elemSz = max(dt.Elem().Size(), 0)
+		elemHasPtrs = dt.Elem().HasPointers()
 	}
 	elemSzVal := fl.lirFn.AddValue(fl.curBlk, lir.OpConstInt, fl.tl.wordT, elemSz, "")
+	needWB := elemSz > 0 && elemHasPtrs && fl.pl.opts.GCCaps.NeedsWriteBarrier &&
+		!(fl.pl.pkg.PkgPath() == "runtime" && fl.goFn.IsNoSplit())
+	var byteLen ssa.ValueID
+	if needWB {
+		lt := fl.lirFn.AddValue(fl.curBlk, lir.OpICmp, fl.tl.i1T, lir.ICmpSLT, "", dstLen, srcLen)
+		minLen := fl.lirFn.AddValue(fl.curBlk, lir.OpSelect, fl.tl.wordT, 0, "", lt, dstLen, srcLen)
+		byteLen = fl.lirFn.AddValue(fl.curBlk, lir.OpIMul, fl.tl.wordT, 0, "", minLen, elemSzVal)
+		tls := fl.emitTLSLoad(fl.curBlk)
+		wbPre := fl.lirFn.AddValue(fl.curBlk, lir.OpCall, fl.tl.voidT, 0, "runtime.gcWriteBarrierRange", tls, dstPtr, byteLen)
+		fl.lirFn.Value(wbPre).AddFlags(lir.FlagNoUnwind)
+	}
 	callID := fl.lirFn.AddValue(fl.curBlk, lir.OpCall, fl.tl.wordT, 0, "runtime.slicecopy", dstPtr, dstLen, srcPtr, srcLen, elemSzVal)
 	fl.lirFn.Value(callID).AddFlags(lir.FlagNoUnwind)
+	if needWB {
+		tls := fl.emitTLSLoad(fl.curBlk)
+		wbPost := fl.lirFn.AddValue(fl.curBlk, lir.OpCall, fl.tl.voidT, 0, "runtime.gcWriteBarrierRange", tls, dstPtr, byteLen)
+		fl.lirFn.Value(wbPost).AddFlags(lir.FlagNoUnwind)
+	}
 	fl.bindSingleOrTuple(v, callID)
 	return nil
 }
@@ -201,8 +226,10 @@ func (fl *funcLowerer) lowerStringConcat(v goir.Value) error {
 	a := fl.getVal(v.ArgID(0))
 	b := fl.getVal(v.ArgID(1))
 	aPtr := fl.lirFn.AddValue(fl.curBlk, lir.OpSelectN, fl.tl.ptrT, 0, "", a)
+	fl.registerBaseOf(aPtr, a)
 	aLen := fl.lirFn.AddValue(fl.curBlk, lir.OpSelectN, fl.tl.wordT, 1, "", a)
 	bPtr := fl.lirFn.AddValue(fl.curBlk, lir.OpSelectN, fl.tl.ptrT, 0, "", b)
+	fl.registerBaseOf(bPtr, b)
 	bLen := fl.lirFn.AddValue(fl.curBlk, lir.OpSelectN, fl.tl.wordT, 1, "", b)
 	newPtr := fl.lirFn.AddValue(fl.curBlk, lir.OpCall, fl.tl.ptrT, 0, "runtime.concatstrings", aPtr, aLen, bPtr, bLen)
 	fl.markSafepoint(newPtr, nil)

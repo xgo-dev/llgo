@@ -158,6 +158,7 @@ func (fl *funcLowerer) lowerValue(v goir.Value) error {
 			callID = fl.lirFn.AddValue(fl.curBlk, lir.OpCall, fl.tl.ptrT, 0, "runtime.gcAlloc", szVal, rttiPtr)
 		}
 		fl.lirFn.Value(callID).SetPos(v.Pos())
+		fl.lirFn.Value(callID).AddFlags(lir.FlagNoUnwind)
 		fl.markSafepoint(callID, nil)
 		resTypes := fl.dataResultTypes(v)
 		if len(resTypes) > 0 {
@@ -328,11 +329,39 @@ func (fl *funcLowerer) lowerValue(v goir.Value) error {
 		if v.HasFlag(goir.FlagInBounds) || (fl.pl.pkg.PkgPath() == "runtime" && fl.goFn.IsNoSplit()) {
 			return nil
 		}
-		args := make([]ssa.ValueID, v.NumArgs())
-		for i := range args {
-			args[i] = fl.coerceToWord(v.Arg(i), fl.getVal(v.ArgID(i)))
+		idxGo, lenGo := v.Arg(0), v.Arg(1)
+		idxRaw, lenRaw := fl.getVal(v.ArgID(0)), fl.getVal(v.ArgID(1))
+		idxW := fl.coerceToWord(idxGo, idxRaw)
+		lenW := fl.coerceToWord(lenGo, lenRaw)
+		var oob ssa.ValueID
+		if intBitWidth(idxGo.Type().Kind(), fl.tl.wordSize) > fl.tl.wordSize*8 {
+			// 64-bit index on 32-bit target: compare at 64-bit before narrowing so
+			// values >= 2^32 are not masked to in-bounds indices.
+			idx64 := fl.coerceToI64(idxGo, idxRaw, isSignedIntKind(idxGo.Type().Kind()))
+			len64 := fl.coerceToI64(lenGo, lenRaw, false)
+			oob = fl.lirFn.AddValue(fl.curBlk, lir.OpICmp, fl.tl.i1T, lir.ICmpUGE, "", idx64, len64)
+		} else {
+			oob = fl.lirFn.AddValue(fl.curBlk, lir.OpICmp, fl.tl.i1T, lir.ICmpUGE, "", idxW, lenW)
 		}
-		_ = fl.lirFn.AddValue(fl.curBlk, lir.OpCall, fl.tl.voidT, 0, "runtime.checkBounds", args...)
+		bTrap := fl.lirFn.AddBlock()
+		bOK := fl.lirFn.AddBlock()
+		fl.lirFn.SetBlock(fl.curBlk, lir.BlockIf, []ssa.ValueID{oob}, []ssa.BlockID{bTrap, bOK})
+		pCall := fl.lirFn.AddValue(bTrap, lir.OpCall, fl.tl.voidT, 0, "runtime.checkBounds", idxW, lenW)
+		fl.lirFn.Value(pCall).SetPos(v.Pos())
+		if fl.hasDefer {
+			fl.markSafepoint(pCall, nil)
+			bNorm := fl.lirFn.AddBlock()
+			bLPad := fl.lirFn.AddBlock()
+			fl.lirFn.SetBlock(bTrap, lir.BlockInvoke, []ssa.ValueID{pCall}, []ssa.BlockID{bNorm, bLPad})
+			fl.lirFn.SetBlock(bNorm, lir.BlockUnreachable, nil, nil)
+			ex := fl.lirFn.AddValue(bLPad, lir.OpLandingPad, fl.tl.ptrT, 0, "__llgo_eh_personality")
+			ent := fl.lirFn.AddValue(bLPad, lir.OpCall, fl.tl.voidT, 0, "__llgo_eh_enter_lpad", fl.ehSlot, ex)
+			fl.lirFn.Value(ent).AddFlags(lir.FlagNoUnwind)
+			fl.routeUnwindToDeferDrain(bLPad, ex)
+		} else {
+			fl.lirFn.SetBlock(bTrap, lir.BlockUnreachable, nil, nil)
+		}
+		fl.curBlk = bOK
 		return nil
 
 	case goir.OpSliceBoundsCheck:
@@ -351,7 +380,27 @@ func (fl *funcLowerer) lowerValue(v goir.Value) error {
 			return nil
 		}
 		ptr := fl.getVal(v.ArgID(0))
-		_ = fl.lirFn.AddValue(fl.curBlk, lir.OpCall, fl.tl.voidT, 0, "runtime.checkNil", ptr)
+		nilPtr := fl.lirFn.AddValue(fl.curBlk, lir.OpConstNull, fl.tl.ptrT, 0, "")
+		isNil := fl.lirFn.AddValue(fl.curBlk, lir.OpICmp, fl.tl.i1T, lir.ICmpEQ, "", ptr, nilPtr)
+		bTrap := fl.lirFn.AddBlock()
+		bOK := fl.lirFn.AddBlock()
+		fl.lirFn.SetBlock(fl.curBlk, lir.BlockIf, []ssa.ValueID{isNil}, []ssa.BlockID{bTrap, bOK})
+		pCall := fl.lirFn.AddValue(bTrap, lir.OpCall, fl.tl.voidT, 0, "runtime.checkNil", ptr)
+		fl.lirFn.Value(pCall).SetPos(v.Pos())
+		if fl.hasDefer {
+			fl.markSafepoint(pCall, nil)
+			bNorm := fl.lirFn.AddBlock()
+			bLPad := fl.lirFn.AddBlock()
+			fl.lirFn.SetBlock(bTrap, lir.BlockInvoke, []ssa.ValueID{pCall}, []ssa.BlockID{bNorm, bLPad})
+			fl.lirFn.SetBlock(bNorm, lir.BlockUnreachable, nil, nil)
+			ex := fl.lirFn.AddValue(bLPad, lir.OpLandingPad, fl.tl.ptrT, 0, "__llgo_eh_personality")
+			ent := fl.lirFn.AddValue(bLPad, lir.OpCall, fl.tl.voidT, 0, "__llgo_eh_enter_lpad", fl.ehSlot, ex)
+			fl.lirFn.Value(ent).AddFlags(lir.FlagNoUnwind)
+			fl.routeUnwindToDeferDrain(bLPad, ex)
+		} else {
+			fl.lirFn.SetBlock(bTrap, lir.BlockUnreachable, nil, nil)
+		}
+		fl.curBlk = bOK
 		return nil
 
 	case goir.OpSliceMake:
@@ -428,6 +477,38 @@ func (fl *funcLowerer) lowerValue(v goir.Value) error {
 			return err
 		}
 		src := fl.getVal(v.ArgID(0))
+		srcGoT := v.Arg(0).Type()
+		if (srcGoT.Kind() == goir.TypeStruct || srcGoT.Kind() == goir.TypeArray) && isLargeAggregate(srcGoT) {
+			var off int64
+			if srcGoT.Kind() == goir.TypeStruct && idx >= 0 && idx < srcGoT.NumFields() {
+				off = srcGoT.Field(idx).Offset
+			} else if srcGoT.Kind() == goir.TypeArray {
+				off = int64(idx) * srcGoT.Elem().Size()
+			}
+			fp := src
+			if off != 0 {
+				offV := fl.lirFn.AddValue(fl.curBlk, lir.OpConstInt, fl.tl.wordT, off, "")
+				fp = fl.lirFn.AddValue(fl.curBlk, lir.OpGEP, fl.tl.ptrT, 1, "", src, offV)
+				fl.registerBaseOf(fp, src)
+			}
+			var lid ssa.ValueID
+			if isLargeAggregate(v.Type()) {
+				lid = fp
+			} else if v.Type().Size() == 0 {
+				lid = fl.lirFn.AddValue(fl.curBlk, lir.OpConstZero, physT, 0, "")
+			} else {
+				lid = fl.lirFn.AddValue(fl.curBlk, lir.OpLoad, physT, max(v.Type().Align(), 1), "", fp)
+			}
+			if v.Type().HasPointers() && !isLargeAggregate(v.Type()) {
+				fl.registerGCRoot(lid, v.TypeID())
+			}
+			fl.valMap[v.ID()] = lid
+			return nil
+		}
+		if fl.lirFn.Value(src).TypeID == physT && idx == 0 {
+			fl.valMap[v.ID()] = src
+			return nil
+		}
 		lid := fl.lirFn.AddValue(fl.curBlk, lir.OpSelectN, physT, v.AuxInt(), "", src)
 		if v.Type().HasPointers() && !isLargeAggregate(v.Type()) {
 			fl.registerGCRoot(lid, v.TypeID())
@@ -437,7 +518,7 @@ func (fl *funcLowerer) lowerValue(v goir.Value) error {
 
 	case goir.OpMapMake, goir.OpMapLookup, goir.OpMapAssign, goir.OpMapDelete,
 		goir.OpMapLen, goir.OpMapClear, goir.OpMapIterInit, goir.OpMapIterNext:
-		return fl.lowerRuntimeHelperOp(v)
+		return fl.lowerMapOp(v)
 
 	case goir.OpChanMake, goir.OpChanSend, goir.OpChanRecv, goir.OpChanClose,
 		goir.OpChanLen, goir.OpChanCap, goir.OpChanSelect, goir.OpGoSpawn, goir.OpPreemptCheck:
@@ -619,107 +700,4 @@ func (fl *funcLowerer) emitHeapStoreWithBarrier(dstPtr, srcVal ssa.ValueID, valT
 	_ = fl.lirFn.AddValue(fl.curBlk, lir.OpStore, fl.tl.voidT, align, "", dstPtr, srcVal)
 	wbPost := fl.lirFn.AddValue(fl.curBlk, lir.OpCall, fl.tl.voidT, 0, "runtime.gcWriteBarrierRange", tls, dstPtr, sz)
 	fl.lirFn.Value(wbPost).AddFlags(lir.FlagNoUnwind)
-}
-
-func parseGoIRAtomicRMWOp(sym string) (lir.AtomicRMWOp, bool) {
-	switch sym {
-	case "xchg":
-		return lir.RMWXchg, true
-	case "add":
-		return lir.RMWAdd, true
-	case "sub":
-		return lir.RMWSub, true
-	case "and":
-		return lir.RMWAnd, true
-	case "nand":
-		return lir.RMWNand, true
-	case "or":
-		return lir.RMWOr, true
-	case "xor":
-		return lir.RMWXor, true
-	case "max":
-		return lir.RMWMax, true
-	case "min":
-		return lir.RMWMin, true
-	case "umax":
-		return lir.RMWUMax, true
-	case "umin":
-		return lir.RMWUMin, true
-	case "fadd":
-		return lir.RMWFAdd, true
-	case "fsub":
-		return lir.RMWFSub, true
-	default:
-		return lir.RMWXchg, false
-	}
-}
-
-func packGoIRAtomicRMW(v goir.Value) int64 {
-	raw := v.AuxInt()
-	rmwOp, rmwOrd := lir.UnpackAtomicRMW(raw)
-	// Preserve pre-packed lir.PackAtomicRMW values unconditionally (using the
-	// explicit discriminator bit so OrderUnordered never collides with bare
-	// orderings) and also accept legacy untagged non-zero upper-byte orderings.
-	if lir.IsPackedAtomicRMW(raw) || rmwOrd != lir.OrderUnordered {
-		return lir.PackAtomicRMW(rmwOp, rmwOrd)
-	}
-	ord := lir.OrderSeqCst
-	if raw > 0 && raw <= lir.AtomicSeqCst {
-		ord = lir.AtomicOrdering(raw)
-	}
-	op := lir.RMWXchg
-	if v.AuxSym() != 0 {
-		if parsed, ok := parseGoIRAtomicRMWOp(v.SymName()); ok {
-			op = parsed
-		}
-	}
-	return lir.PackAtomicRMW(op, ord)
-}
-
-func (fl *funcLowerer) lowerAtomic(v goir.Value) error {
-	ord := v.AuxInt()
-	if ord == 0 {
-		ord = lir.AtomicSeqCst
-	}
-	resTypes := fl.dataResultTypes(v)
-	args := fl.resolveArgs(v)
-	switch {
-	case len(args) == 0:
-		_ = fl.lirFn.AddValue(fl.curBlk, lir.OpFence, fl.tl.voidT, ord, "")
-	case len(args) == 1 && len(resTypes) == 1:
-		physT, err := fl.tl.lowerSSAType(resTypes[0].ID())
-		if err != nil {
-			return err
-		}
-		lid := fl.lirFn.AddValue(fl.curBlk, lir.OpAtomicLoad, physT, ord, "", args[0])
-		if resTypes[0].HasPointers() {
-			fl.registerGCRoot(lid, resTypes[0].ID())
-		}
-		fl.bindSingleOrTuple(v, lid)
-	case len(args) == 2 && len(resTypes) == 0:
-		_ = fl.lirFn.AddValue(fl.curBlk, lir.OpAtomicStore, fl.tl.voidT, ord, "", args[0], args[1])
-	case len(args) == 2 && len(resTypes) == 1:
-		physT, err := fl.tl.lowerSSAType(resTypes[0].ID())
-		if err != nil {
-			return err
-		}
-		packed := packGoIRAtomicRMW(v)
-		lid := fl.lirFn.AddValue(fl.curBlk, lir.OpAtomicRMW, physT, packed, "", args[0], args[1])
-		if resTypes[0].HasPointers() {
-			fl.registerGCRoot(lid, resTypes[0].ID())
-		}
-		fl.bindSingleOrTuple(v, lid)
-	default:
-		resT := fl.tl.i1T
-		if len(resTypes) == 1 {
-			var err error
-			resT, err = fl.tl.lowerSSAType(resTypes[0].ID())
-			if err != nil {
-				return err
-			}
-		}
-		lid := fl.lirFn.AddValue(fl.curBlk, lir.OpAtomicCmpXchg, resT, ord, "", args...)
-		fl.bindSingleOrTuple(v, lid)
-	}
-	return nil
 }

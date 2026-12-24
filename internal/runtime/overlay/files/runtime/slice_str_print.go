@@ -163,6 +163,10 @@ func growslice(oldPtr unsafe.Pointer, oldLen, oldCap, addLen int, elemSize uintp
 	return newPtr
 }
 
+func growsliceNoScan(oldPtr unsafe.Pointer, oldLen, oldCap, addLen int, elemSize uintptr, outCap *int) unsafe.Pointer {
+	return growslice(oldPtr, oldLen, oldCap, addLen, elemSize, outCap)
+}
+
 func slicecopy(dstPtr unsafe.Pointer, dstLen int, srcPtr unsafe.Pointer, srcLen int, elemSize uintptr) int {
 	n := dstLen
 	if srcLen < n {

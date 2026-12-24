@@ -156,6 +156,12 @@ func (fl *funcLowerer) emitGoCall(v goir.Value, sym string, op lir.Op, calleeVal
 
 func (fl *funcLowerer) lowerCall(v goir.Value) error {
 	sym := v.SymName()
+	if sym == "crypto/internal/constanttime.boolToUint8" && v.NumArgs() == 1 {
+		b := fl.getVal(v.ArgID(0))
+		z := fl.lirFn.AddValue(fl.curBlk, lir.OpZExt, fl.tl.i8T, 0, "", b)
+		fl.bindSingleOrTuple(v, z)
+		return nil
+	}
 	if callee := fl.pl.pkg.Func(sym); callee.Valid() && callee.Sig().IsNativeFunc() {
 		return fl.lowerCCall(v, sym, callee.Sig().CallConv())
 	}
@@ -255,6 +261,7 @@ func (fl *funcLowerer) lowerClosureEnv(v goir.Value) error {
 	} else {
 		clo = fl.lirFn.AddValue(fl.curBlk, lir.OpCall, fl.tl.ptrT, 0, "runtime.getClosureCtx")
 		fl.lirFn.Value(clo).AddFlags(lir.FlagNoUnwind)
+		fl.registerGCRoot(clo, v.TypeID())
 	}
 	env := fl.lirFn.AddValue(fl.curBlk, lir.OpFieldPtr, fl.tl.ptrT, fl.tl.wordSize, "closure.env", clo)
 	fl.registerBaseOf(env, clo)
@@ -263,37 +270,19 @@ func (fl *funcLowerer) lowerClosureEnv(v goir.Value) error {
 }
 
 func (fl *funcLowerer) lowerRuntimeHelperOp(v goir.Value) error {
+	switch v.Op() {
+	case goir.OpChanSend:
+		return fl.lowerChanSend(v)
+	case goir.OpChanRecv:
+		return fl.lowerChanRecv(v)
+	case goir.OpGoSpawn:
+		return fl.lowerGoSpawn(v)
+	}
 	var sym string
 	safepoint := true
 	switch v.Op() {
-	case goir.OpMapMake:
-		sym = "runtime.makemap"
-	case goir.OpMapLookup:
-		sym = "runtime.mapaccess"
-		safepoint = false
-	case goir.OpMapAssign:
-		sym = "runtime.mapassign"
-	case goir.OpMapDelete:
-		sym = "runtime.mapdelete"
-		safepoint = false
-	case goir.OpMapLen:
-		sym = "runtime.maplen"
-		safepoint = false
-	case goir.OpMapClear:
-		sym = "runtime.mapclear"
-		safepoint = false
-	case goir.OpMapIterInit:
-		sym = "runtime.mapiterinit"
-		safepoint = false
-	case goir.OpMapIterNext:
-		sym = "runtime.mapiternext"
-		safepoint = false
 	case goir.OpChanMake:
 		sym = "runtime.makechan"
-	case goir.OpChanSend:
-		sym = "runtime.chansend"
-	case goir.OpChanRecv:
-		sym = "runtime.chanrecv"
 	case goir.OpChanClose:
 		sym = "runtime.closechan"
 		safepoint = false
@@ -305,8 +294,6 @@ func (fl *funcLowerer) lowerRuntimeHelperOp(v goir.Value) error {
 		safepoint = false
 	case goir.OpChanSelect:
 		sym = "runtime.selectgo"
-	case goir.OpGoSpawn:
-		sym = "runtime.newproc"
 	case goir.OpPreemptCheck:
 		sym = "runtime.preemptCheck"
 	default:

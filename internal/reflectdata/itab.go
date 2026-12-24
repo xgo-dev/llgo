@@ -221,65 +221,12 @@ func (e *emitter) ensureValueRecvThunk(methodSym string, recvT, sig goir.Type, s
 		cc = e.callConv
 	}
 
-	// Results: mirror internal/lower/types.go lowerCallSig SRet rules exactly
-	// (single ParamSRet at index 0 with positive ByValSize and void return
-	// whenever any result is >64B or multi-return tuple exceeds 64B).
-	useSRet := false
-	var physRes []lir.TypeID
-	var retTupleOff int64
-	var retTupleMaxAlign int64 = 1
-	if len(resTypes) > 0 {
-		physRes = make([]lir.TypeID, len(resTypes))
-		for i, rt := range resTypes {
-			if isLargeAggregate(rt) {
-				useSRet = true
-				break
-			}
-			physT := e.lowerSSAType(rt)
-			physRes[i] = physT
-			pt := e.cgu.Type(physT)
-			fa := max(pt.Align(), 1)
-			retTupleMaxAlign = max(retTupleMaxAlign, fa)
-			retTupleOff = alignUp(retTupleOff, fa) + pt.Size()
-		}
-		if !useSRet && len(resTypes) >= 2 && alignUp(retTupleOff, retTupleMaxAlign) > maxScalarAggregateBytes {
-			useSRet = true
-		}
-	}
+	thunkParams := make([]lir.ParamSpec, 0, 1+len(explicitTypes)+len(resTypes))
+	calleeParams := make([]lir.ParamSpec, 0, 1+len(explicitTypes)+len(resTypes))
 
-	thunkParams := make([]lir.ParamSpec, 0, 2+len(explicitTypes))
-	calleeParams := make([]lir.ParamSpec, 0, 2+len(explicitTypes))
-
-	var results []lir.TypeID
-	var multiRetStruct lir.TypeID
-	if useSRet {
-		var off int64
-		var maxAlign int64 = 1
-		for _, rt := range resTypes {
-			fa := max(rt.Align(), 1)
-			maxAlign = max(maxAlign, fa)
-			off = alignUp(off, fa) + rt.Size()
-		}
-		sretSpec := lir.ParamSpec{
-			TypeID:    e.ptrT,
-			Attr:      lir.ParamSRet,
-			ByValSize: max(alignUp(off, maxAlign), 1),
-		}
-		thunkParams = append(thunkParams, sretSpec)
-		calleeParams = append(calleeParams, sretSpec)
-	} else if len(physRes) > 0 {
-		results = physRes
-		if len(results) >= 2 {
-			multiRetStruct = e.cgu.AddStructType(alignUp(retTupleOff, retTupleMaxAlign), retTupleMaxAlign, false, results...)
-		}
-	}
-
-	// Receiver parameter: thunk always receives boxed *T (plain PhysPtr
-	// matching lowerIfaceCall) right after optional ParamSRet@0.
-	calleeHasByVal := false
+	// Param 0: thunk always receives boxed *T (plain PhysPtr matching lowerIfaceCall).
 	thunkParams = append(thunkParams, lir.ParamSpec{TypeID: e.ptrT})
 	if isLargeAggregate(recvT) {
-		calleeHasByVal = true
 		calleeParams = append(calleeParams, lir.ParamSpec{
 			TypeID:    e.ptrT,
 			Attr:      lir.ParamByVal,
@@ -291,7 +238,6 @@ func (e *emitter) ensureValueRecvThunk(methodSym string, recvT, sig goir.Type, s
 
 	for _, pt := range explicitTypes {
 		if isLargeAggregate(pt) {
-			calleeHasByVal = true
 			ps := lir.ParamSpec{TypeID: e.ptrT, Attr: lir.ParamByVal, ByValSize: pt.Size()}
 			thunkParams = append(thunkParams, ps)
 			calleeParams = append(calleeParams, ps)
@@ -300,6 +246,48 @@ func (e *emitter) ensureValueRecvThunk(methodSym string, recvT, sig goir.Type, s
 			thunkParams = append(thunkParams, ps)
 			calleeParams = append(calleeParams, ps)
 		}
+	}
+
+	// Results: mirror internal/lower/types.go lowerCallSig single-SRet-at-index-0
+	// rules exactly so VerifyAggregateLimit(64) and LLVM sret rules always pass.
+	var results []lir.TypeID
+	var retTupleOff int64
+	var retTupleMaxAlign int64 = 1
+	hasSRet := false
+	for _, rt := range resTypes {
+		if isLargeAggregate(rt) {
+			hasSRet = true
+			break
+		}
+		physT := e.lowerSSAType(rt)
+		pt := e.cgu.Type(physT)
+		fa := max(pt.Align(), 1)
+		retTupleMaxAlign = max(retTupleMaxAlign, fa)
+		retTupleOff = alignUp(retTupleOff, fa) + pt.Size()
+		results = append(results, physT)
+	}
+	if !hasSRet && len(results) >= 2 && alignUp(retTupleOff, retTupleMaxAlign) > maxScalarAggregateBytes {
+		hasSRet = true
+	}
+
+	var multiRetStruct lir.TypeID
+	paramOffset := 0
+	if hasSRet {
+		var sretOff int64
+		var sretMaxAlign int64 = 1
+		for _, rt := range resTypes {
+			fa := max(rt.Align(), 1)
+			sretMaxAlign = max(sretMaxAlign, fa)
+			sretOff = alignUp(sretOff, fa) + rt.Size()
+		}
+		sretSize := max(alignUp(sretOff, sretMaxAlign), 1)
+		sretSpec := lir.ParamSpec{TypeID: e.ptrT, Attr: lir.ParamSRet, ByValSize: sretSize}
+		thunkParams = append([]lir.ParamSpec{sretSpec}, thunkParams...)
+		calleeParams = append([]lir.ParamSpec{sretSpec}, calleeParams...)
+		results = nil
+		paramOffset = 1
+	} else if len(results) >= 2 {
+		multiRetStruct = e.cgu.AddStructType(alignUp(retTupleOff, retTupleMaxAlign), retTupleMaxAlign, false, results...)
 	}
 
 	calleeSig := lir.FuncSig{CallConv: cc, Params: calleeParams, Results: results}
@@ -327,14 +315,10 @@ func (e *emitter) ensureValueRecvThunk(methodSym string, recvT, sig goir.Type, s
 	b0 := fn.NewBlock()
 
 	callArgs := make([]lir.ValueID, 0, len(thunkParams))
-	recvParamIdx := 0
-	if useSRet {
-		sretPtr := b0.AddValue(lir.OpParam, e.ptrT, 0, "sret").ID
-		callArgs = append(callArgs, sretPtr)
-		recvParamIdx = 1
+	if hasSRet {
+		callArgs = append(callArgs, b0.AddValue(lir.OpParam, e.ptrT, 0, "sret").ID)
 	}
-	recvPtr := b0.AddValue(lir.OpParam, e.ptrT, int64(recvParamIdx), "recv").ID
-
+	recvPtr := b0.AddValue(lir.OpParam, e.ptrT, int64(paramOffset), "recv").ID
 	switch {
 	case isLargeAggregate(recvT):
 		callArgs = append(callArgs, recvPtr)
@@ -345,32 +329,39 @@ func (e *emitter) ensureValueRecvThunk(methodSym string, recvT, sig goir.Type, s
 		callArgs = append(callArgs, b0.AddValue(lir.OpLoad, recvPhys, max(recvT.Align(), 1), "", recvPtr).ID)
 	}
 
-	for i := recvParamIdx + 1; i < len(thunkParams); i++ {
+	for i := paramOffset + 1; i < len(thunkParams); i++ {
 		callArgs = append(callArgs, b0.AddValue(lir.OpParam, thunkParams[i].TypeID, int64(i), "").ID)
 	}
 
-	needCallSig := useSRet || calleeHasByVal || cc != lir.CCGo
+	needCallSig := hasSRet || cc != lir.CCGo
+	for _, p := range calleeParams {
+		if p.Attr != 0 {
+			needCallSig = true
+			break
+		}
+	}
+
 	switch len(results) {
 	case 0:
-		cv := b0.AddValue(lir.OpCall, e.voidT, int64(cc), methodSym, callArgs...)
+		cid := b0.AddValue(lir.OpCall, e.voidT, int64(cc), methodSym, callArgs...).ID
 		if needCallSig {
-			fn.SetCallSig(cv.ID, calleeSig)
+			fn.SetCallSig(cid, calleeSig)
 		}
 		b0.Set(lir.BlockRet, nil, nil)
 	case 1:
-		cv := b0.AddValue(lir.OpCall, results[0], int64(cc), methodSym, callArgs...)
+		rv := b0.AddValue(lir.OpCall, results[0], int64(cc), methodSym, callArgs...).ID
 		if needCallSig {
-			fn.SetCallSig(cv.ID, calleeSig)
+			fn.SetCallSig(rv, calleeSig)
 		}
-		b0.Set(lir.BlockRet, []lir.ValueID{cv.ID}, nil)
+		b0.Set(lir.BlockRet, []lir.ValueID{rv}, nil)
 	default:
-		cv := b0.AddValue(lir.OpCall, multiRetStruct, int64(cc), methodSym, callArgs...)
+		tup := b0.AddValue(lir.OpCall, multiRetStruct, int64(cc), methodSym, callArgs...).ID
 		if needCallSig {
-			fn.SetCallSig(cv.ID, calleeSig)
+			fn.SetCallSig(tup, calleeSig)
 		}
 		rets := make([]lir.ValueID, len(results))
 		for ri, rt := range results {
-			rets[ri] = b0.AddValue(lir.OpSelectN, rt, int64(ri), "", cv.ID).ID
+			rets[ri] = b0.AddValue(lir.OpSelectN, rt, int64(ri), "", tup).ID
 		}
 		b0.Set(lir.BlockRet, rets, nil)
 	}
@@ -597,6 +588,45 @@ func (e *emitter) emitItables() {
 							ifnSym = e.ensureValueRecvThunk(rawSym, srcT.Elem(), dstT.MethodSig(mi), false)
 						} else if !strings.HasPrefix(recvKey, "*") && !e.isDirectIface(srcT) {
 							ifnSym = e.ensureValueRecvThunk(rawSym, srcT, dstT.MethodSig(mi), false)
+						}
+						cand = append(cand, ifnSym)
+					}
+					if okAll {
+						matched = cand
+					}
+				}
+				if matched == nil && recvKey == "" {
+					// Anonymous struct (or pointer to anonymous struct) boxed into a
+					// non-empty interface (e.g. net/http `struct{ io.Reader }`).
+					// Match synthesized promoted wrappers in pkg by exact receiver type.
+					cand := make([]string, 0, dstT.NumMethods())
+					okAll := true
+					for mi := range dstT.NumMethods() {
+						m := dstT.Method(mi)
+						mSig := dstT.MethodSig(mi)
+						var rawSym string
+						for fi2 := range e.pkg.NumFuncs() {
+							f := e.pkg.FuncAt(fi2)
+							if !f.IsDefined() {
+								continue
+							}
+							_, mname, ok := parseMethodSym(f.Sym())
+							if !ok || mname != m.Name {
+								continue
+							}
+							fsig := f.Sig()
+							if fsig.NumParams() > 0 && fsig.Param(0).Identical(srcT) && methodSigMatches(fsig, mSig) {
+								rawSym = f.Sym()
+								break
+							}
+						}
+						if rawSym == "" {
+							okAll = false
+							break
+						}
+						ifnSym := rawSym
+						if srcT.Kind() != goir.TypePointer && !e.isDirectIface(srcT) {
+							ifnSym = e.ensureValueRecvThunk(rawSym, srcT, mSig, false)
 						}
 						cand = append(cand, ifnSym)
 					}

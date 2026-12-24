@@ -114,12 +114,12 @@ func assertLinkOnceDefined(t *testing.T, pkg *goir.Package, cgu *lir.CGU, ir str
 	if lf == nil || lf.NumBlocks() == 0 {
 		t.Fatalf("missing defined LIR func %q in %s", sym, pkg.PkgPath())
 	}
-	if lf.Spec.Linkage != lir.LinkOnceODR {
-		t.Fatalf("LIR func %q linkage = %v, want LinkOnceODR", sym, lf.Spec.Linkage)
+	if lf.Spec.Linkage != lir.LinkWeakODR {
+		t.Fatalf("LIR func %q linkage = %v, want LinkWeakODR", sym, lf.Spec.Linkage)
 	}
-	wantHeader := `define linkonce_odr `
+	wantHeader := `define weak_odr `
 	if !strings.Contains(ir, `"`+sym+`"`) || !strings.Contains(ir, wantHeader) {
-		t.Fatalf("LLVM IR missing linkonce_odr definition for %q", sym)
+		t.Fatalf("LLVM IR missing weak_odr definition for %q", sym)
 	}
 }
 

@@ -445,6 +445,15 @@ func checkFunc(f *Func) error {
 				if v.NumArgs() != 1 {
 					return fmt.Errorf("lir: %s %s %s OpResume requires 1 exception arg, got %d", f.Spec.Sym, bid, vid, v.NumArgs())
 				}
+			case OpSelectN:
+				if v.NumArgs() != 1 {
+					return fmt.Errorf("lir: %s %s %s OpSelectN requires 1 arg, got %d", f.Spec.Sym, bid, vid, v.NumArgs())
+				}
+				srcV := &f.values[v.ArgID(0)]
+				srcPT := c.Type(srcV.TypeID)
+				if srcPT.Kind() != PhysStruct && srcPT.Kind() != PhysArray {
+					return fmt.Errorf("lir: %s %s %s OpSelectN[%d] on non-aggregate %s (%s)", f.Spec.Sym, bid, vid, v.AuxInt, srcV.ID, srcPT)
+				}
 			}
 		}
 
