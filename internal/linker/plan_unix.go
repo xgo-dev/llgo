@@ -1,0 +1,495 @@
+package linker
+
+import (
+	"cmp"
+	"fmt"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
+
+	"github.com/xgo-dev/llgo/target"
+	"github.com/xgo-dev/llgo/toolchain"
+)
+
+func planArchive(cfg Config, tools toolchain.NativeToolchain) (*Plan, error) {
+	for i, in := range cfg.Inputs {
+		if in.Kind == InputSharedLib {
+			return nil, fmt.Errorf("linker: shared library input %d (%q) cannot be archived in c-archive mode", i, in.Path)
+		}
+	}
+	tool := cfg.Archiver
+	switch {
+	case tool != "":
+	case isArchiverTool(tools.Linker):
+		tool = tools.Linker
+	case cfg.LTOMode != LTOOff || slices.ContainsFunc(cfg.Inputs, func(in Input) bool { return in.Kind == InputBitcode }):
+		tool = "llvm-ar"
+	case classifyPlatform(cfg.Target) == platformWindows || classifyPlatform(cfg.Target) == platformWasm || classifyPlatform(cfg.Target) == platformEmbedded:
+		tool = "llvm-ar"
+	default:
+		tool = "ar"
+	}
+
+	args := make([]string, 0, 2+len(cfg.ExtraFlags)+len(cfg.Inputs))
+	args = append(args, cfg.ExtraFlags...)
+	args = append(args, "rcs")
+	outIdx := len(args)
+	args = append(args, cfg.Output)
+	for _, in := range cfg.Inputs {
+		args = append(args, in.Path)
+	}
+	return newDirectPlan(tool, args, outIdx, ""), nil
+}
+
+func planDarwin(cfg Config, tools toolchain.NativeToolchain) *Plan {
+	directLD := tools.SDKPath != "" && !cfg.Race && !cfg.ASan && cfg.PGOProfile == ""
+	platform, minVer := darwinPlatformVersion(cfg.Target)
+	args := make([]string, 0, 24+len(cfg.Inputs)+len(cfg.Libs)+len(cfg.Frameworks)*2)
+
+	var tool string
+	if !directLD {
+		tool = cmp.Or(tools.Clang, "clang")
+		if platform != "macos" {
+			args = append(args, "--target="+effectiveTriple(cfg.Target))
+		}
+	}
+	args = append(args, "-o")
+	outIdx := len(args)
+	args = append(args, cfg.Output)
+	if arch := darwinArch(cfg.Target); arch != "" {
+		args = append(args, "-arch", arch)
+	}
+
+	if directLD {
+		tool = normalizeDirectLinker(cmp.Or(tools.Linker, "/usr/bin/ld"), platformDarwin)
+		args = append(args, "-platform_version", platform, minVer, minVer, "-syslibroot", tools.SDKPath)
+		if isSharedMode(cfg.BuildMode) {
+			args = append(args, "-dylib", "-install_name", "@rpath/"+filepath.Base(cfg.Output))
+		}
+		args = append(args, "-dead_strip")
+		args = appendStripFlags(args, cfg, "-S", "-x", true)
+		if cfg.LTOMode == LTOThin && cfg.LTOCacheDir != "" {
+			args = append(args, "-cache_path_lto", cfg.LTOCacheDir)
+		}
+	} else {
+		if tools.SDKPath != "" {
+			args = append(args, "-isysroot", tools.SDKPath)
+		}
+		if isSharedMode(cfg.BuildMode) {
+			args = append(args, "-dynamiclib", "-Wl,-install_name,@rpath/"+filepath.Base(cfg.Output))
+		}
+		args = append(args, "-Wl,-dead_strip")
+		args = appendStripFlags(args, cfg, "-Wl,-S", "-Wl,-x", true)
+		args = appendClangLTO(args, cfg, "-Wl,-cache_path_lto,")
+		args = appendSanitizersAndPGO(args, cfg)
+	}
+
+	args = appendLinkerKeyValues(args, directLD, "-u", cfg.KeepSymbols)
+	args = appendLinkerKeyValues(args, directLD, "-rpath", cfg.RPaths)
+	args = appendUnixInputsAndLibs(args, cfg, directLD)
+	for _, fw := range dedupeStrings(cfg.Frameworks) {
+		args = append(args, "-framework", fw)
+	}
+	args = appendTargetLDFlags(args, cfg.Target.LDFlags, directLD, false)
+	args = append(args, cfg.ExtraFlags...)
+	return newDirectPlan(tool, args, outIdx, "")
+}
+
+func planLinux(cfg Config, tools toolchain.NativeToolchain) *Plan {
+	directLLD := cfg.Tools != nil && tools.Clang == "" && isLLDLinker(tools.Linker) &&
+		!cfg.Race && !cfg.ASan && cfg.PGOProfile == ""
+	args := make([]string, 0, 24+len(cfg.Inputs)+len(cfg.Libs))
+
+	var tool string
+	usesLLD := true
+	if directLLD {
+		tool = normalizeDirectLinker(tools.Linker, platformLinux)
+		if emul := elfEmulation(cfg.Target); emul != "" && !hasEmulationFlag(cfg.Target.LDFlags) && !hasEmulationFlag(cfg.ExtraFlags) {
+			args = append(args, "-m", emul)
+		}
+	} else {
+		tool = cmp.Or(tools.Clang, "clang")
+		if triple := effectiveTriple(cfg.Target); triple != "" {
+			args = append(args, "--target="+triple)
+		}
+	}
+	if tools.SDKPath != "" {
+		args = append(args, "--sysroot="+tools.SDKPath)
+	}
+	if !directLLD {
+		switch {
+		case tools.Linker == "" || tools.Linker == "lld" || tools.Linker == "ld.lld":
+			args = append(args, "-fuse-ld=lld")
+		case isLLDLinker(tools.Linker):
+			args = append(args, "-fuse-ld="+normalizeDirectLinker(tools.Linker, platformLinux))
+		default:
+			usesLLD = false
+			args = append(args, "-fuse-ld="+tools.Linker)
+		}
+	}
+
+	args = append(args, "-o")
+	outIdx := len(args)
+	args = append(args, cfg.Output)
+	if isSharedMode(cfg.BuildMode) {
+		args = append(args, "-shared")
+		args = appendLinkerKeyValues(args, directLLD, "-soname", []string{filepath.Base(cfg.Output)})
+	}
+
+	ldFlag := func(f string) string {
+		if directLLD {
+			return f
+		}
+		return "-Wl," + f
+	}
+	args = append(args, ldFlag("--gc-sections"))
+	if usesLLD {
+		args = append(args, ldFlag("--icf=safe"))
+		if directLLD {
+			args = append(args, "-z", "pack-relative-relocs")
+		} else {
+			args = append(args, "-Wl,-z,pack-relative-relocs")
+		}
+	}
+	if directLLD {
+		if cfg.LTOMode == LTOThin && cfg.LTOCacheDir != "" {
+			args = append(args, "--thinlto-cache-dir="+cfg.LTOCacheDir)
+		}
+	} else {
+		args = appendClangLTO(args, cfg, "-Wl,--thinlto-cache-dir=")
+		args = appendSanitizersAndPGO(args, cfg)
+	}
+	if cfg.ExportDynamic {
+		args = append(args, ldFlag("--export-dynamic"))
+	}
+	args = appendStripFlags(args, cfg, ldFlag("-S"), ldFlag("-s"), false)
+	if script := cmp.Or(cfg.LinkerScript, cfg.Target.LinkerScript); script != "" {
+		args = appendLinkerKeyValues(args, directLLD, "-T", []string{script})
+	}
+	args = appendLinkerKeyValues(args, directLLD, "-u", cfg.KeepSymbols)
+	args = appendLinkerKeyValues(args, directLLD, "-rpath", cfg.RPaths)
+	args = appendUnixInputsAndLibs(args, cfg, false)
+	args = appendTargetLDFlags(args, cfg.Target.LDFlags, directLLD, true)
+	args = append(args, cfg.ExtraFlags...)
+	return newDirectPlan(tool, args, outIdx, "")
+}
+
+func appendStripFlags(args []string, cfg Config, debugFlag, allFlag string, stripNeedsBoth bool) []string {
+	if cfg.Strip {
+		if stripNeedsBoth {
+			return append(args, debugFlag, allFlag)
+		}
+		return append(args, allFlag)
+	}
+	if cfg.StripDebug {
+		return append(args, debugFlag)
+	}
+	return args
+}
+
+func appendClangLTO(args []string, cfg Config, cacheFlagPrefix string) []string {
+	switch cfg.LTOMode {
+	case LTOThin:
+		args = append(args, "-flto=thin")
+		if cfg.LTOCacheDir != "" {
+			args = append(args, cacheFlagPrefix+cfg.LTOCacheDir)
+		}
+	case LTOFull:
+		args = append(args, "-flto=full")
+	}
+	return args
+}
+
+func appendSanitizersAndPGO(args []string, cfg Config) []string {
+	if cfg.Race {
+		args = append(args, "-fsanitize=thread")
+	}
+	if cfg.ASan {
+		args = append(args, "-fsanitize=address")
+	}
+	if cfg.PGOProfile == "generate" {
+		args = append(args, "-fprofile-instr-generate")
+	} else if cfg.PGOProfile != "" {
+		args = append(args, "-fprofile-instr-use="+cfg.PGOProfile)
+	}
+	return args
+}
+
+func appendLinkerKeyValues(args []string, direct bool, flag string, items []string) []string {
+	for _, item := range dedupeStrings(items) {
+		if direct {
+			args = append(args, flag, item)
+		} else {
+			args = append(args, "-Wl,"+flag+","+item)
+		}
+	}
+	return args
+}
+
+func appendUnixInputsAndLibs(args []string, cfg Config, ensureSystem bool) []string {
+	args = appendPrefixed(args, "-L", cfg.LibDirs)
+	for _, in := range cfg.Inputs {
+		args = append(args, in.Path)
+	}
+	hasSystem := false
+	for _, lib := range cfg.Libs {
+		if flag := formatUnixLib(lib); flag != "" {
+			hasSystem = hasSystem || flag == "-lSystem"
+			args = append(args, flag)
+		}
+	}
+	if ensureSystem && !hasSystem {
+		args = append(args, "-lSystem")
+	}
+	return args
+}
+
+func appendPrefixed(args []string, prefix string, items []string) []string {
+	for _, item := range dedupeStrings(items) {
+		args = append(args, prefix+item)
+	}
+	return args
+}
+
+// appendTargetLDFlags appends Target.LDFlags, deduplicating --gc-sections when
+// already emitted and wrapping bare linker flags with -Wl, when driving clang.
+func appendTargetLDFlags(args, flags []string, direct, hasGCSections bool) []string {
+	for i := 0; i < len(flags); i++ {
+		f := flags[i]
+		if f == "" {
+			continue
+		}
+		if hasGCSections && (f == "--gc-sections" || f == "-Wl,--gc-sections") {
+			continue
+		}
+		if direct {
+			args = append(args, f)
+			continue
+		}
+		switch f {
+		case "-T", "-framework":
+			args = append(args, f)
+			if i+1 < len(flags) {
+				i++
+				args = append(args, flags[i])
+			}
+		case "-z", "-u", "-Map", "-rpath", "-soname", "-m":
+			if i+1 < len(flags) {
+				i++
+				args = append(args, "-Wl,"+f+","+flags[i])
+			} else {
+				args = append(args, "-Wl,"+f)
+			}
+		default:
+			if isClangDriverFlag(f) {
+				args = append(args, f)
+			} else {
+				args = append(args, "-Wl,"+f)
+			}
+		}
+	}
+	return args
+}
+
+func isClangDriverFlag(f string) bool {
+	if !strings.HasPrefix(f, "-") {
+		return true
+	}
+	switch f {
+	case "-nostdlib", "-nodefaultlibs", "-nostartfiles", "-static", "-shared",
+		"-pie", "-no-pie", "-rdynamic", "-pthread", "-dynamiclib", "-isysroot":
+		return true
+	}
+	if strings.HasPrefix(f, "-m") && !strings.HasPrefix(f, "-melf") {
+		return true
+	}
+	for _, prefix := range []string{"-Wl,", "-L", "-l", "-T", "-fuse-ld=", "--target=", "--sysroot=", "-fsanitize=", "-flto"} {
+		if strings.HasPrefix(f, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+func normalizeDirectLinker(name string, plat platformFamily) string {
+	hasDir := strings.ContainsAny(name, `/\`)
+	ext := ""
+	lower := strings.ToLower(name)
+	if strings.HasSuffix(lower, ".exe") {
+		ext = name[len(name)-4:]
+	}
+	base := strings.TrimSuffix(strings.ToLower(filepath.Base(name)), ".exe")
+
+	if base == "ld64" && !hasDir {
+		return "/usr/bin/ld"
+	}
+	if base == "lld" {
+		var flavor string
+		switch plat {
+		case platformDarwin:
+			flavor = "ld64.lld"
+		case platformWindows:
+			flavor = "lld-link"
+		case platformWasm:
+			flavor = "wasm-ld"
+		default:
+			flavor = "ld.lld"
+		}
+		if hasDir {
+			return filepath.Join(filepath.Dir(name), flavor+ext)
+		}
+		return flavor + ext
+	}
+	return name
+}
+
+func darwinArch(spec *target.Spec) string {
+	triple := strings.ToLower(effectiveTriple(spec))
+	switch {
+	case spec.Caps().Has(target.CapAArch64) || strings.EqualFold(spec.GOARCH, "arm64") || strings.EqualFold(spec.GOARCH, "aarch64") ||
+		strings.HasPrefix(triple, "arm64") || strings.HasPrefix(triple, "aarch64"):
+		return "arm64"
+	case spec.Caps().Has(target.CapX86_64) || strings.EqualFold(spec.GOARCH, "amd64") || strings.EqualFold(spec.GOARCH, "x86_64") ||
+		strings.HasPrefix(triple, "x86_64"):
+		return "x86_64"
+	default:
+		return spec.GOARCH
+	}
+}
+
+func darwinPlatformVersion(spec *target.Spec) (platform, minVer string) {
+	goos := strings.ToLower(spec.GOOS)
+	triple := strings.ToLower(effectiveTriple(spec))
+
+	if strings.Contains(triple, "ios") && strings.Contains(triple, "simulator") {
+		platform = "ios-simulator"
+		if _, after, ok := strings.Cut(triple, "ios"); ok {
+			if v := normalizeTripleVersion(parseNumericPrefix(after)); v != "" {
+				return platform, v
+			}
+		}
+		return platform, "15.0.0"
+	}
+	if goos == "ios" || strings.Contains(triple, "apple-ios") || strings.Contains(triple, "-ios") {
+		platform = "ios"
+		if _, after, ok := strings.Cut(triple, "ios"); ok {
+			if v := normalizeTripleVersion(parseNumericPrefix(after)); v != "" {
+				return platform, v
+			}
+		}
+		return platform, "15.0.0"
+	}
+	if _, after, ok := strings.Cut(triple, "macosx"); ok {
+		if v := normalizeTripleVersion(parseNumericPrefix(after)); v != "" {
+			return "macos", v
+		}
+	}
+	if _, after, ok := strings.Cut(triple, "darwin"); ok {
+		if v := parseNumericPrefix(after); v != "" {
+			majorStr, _, _ := strings.Cut(v, ".")
+			if major, err := strconv.Atoi(majorStr); err == nil && major >= 20 {
+				return "macos", fmt.Sprintf("%d.0.0", major-9)
+			}
+		}
+	}
+	return "macos", "11.0.0"
+}
+
+func normalizeTripleVersion(v string) string {
+	if v == "" {
+		return ""
+	}
+	switch parts := strings.Split(v, "."); len(parts) {
+	case 1:
+		return parts[0] + ".0.0"
+	case 2:
+		return parts[0] + "." + parts[1] + ".0"
+	default:
+		return v
+	}
+}
+
+func parseNumericPrefix(s string) string {
+	end := 0
+	for end < len(s) && ((s[end] >= '0' && s[end] <= '9') || s[end] == '.') {
+		end++
+	}
+	return strings.Trim(s[:end], ".")
+}
+
+func elfEmulation(spec *target.Spec) string {
+	arch, triple := strings.ToLower(spec.GOARCH), strings.ToLower(effectiveTriple(spec))
+	switch {
+	case spec.Caps().Has(target.CapX86_64) || arch == "amd64" || arch == "x86_64" || strings.HasPrefix(triple, "x86_64"):
+		return "elf_x86_64"
+	case spec.Caps().Has(target.CapAArch64) || arch == "arm64" || arch == "aarch64" || strings.HasPrefix(triple, "aarch64") || strings.HasPrefix(triple, "arm64"):
+		return "aarch64linux"
+	case spec.Caps().Has(target.CapX86_32) || arch == "386" || arch == "x86" || strings.HasPrefix(triple, "i386") || strings.HasPrefix(triple, "i686"):
+		return "elf_i386"
+	case arch == "riscv64" || strings.HasPrefix(triple, "riscv64"):
+		return "elf64lriscv"
+	case spec.Caps().Has(target.CapRISCV32) || arch == "riscv32" || strings.HasPrefix(triple, "riscv32"):
+		return "elf32lriscv"
+	case arch == "arm" || strings.HasPrefix(triple, "arm"):
+		return "armelf_linux_eabi"
+	default:
+		return ""
+	}
+}
+
+func hasEmulationFlag(flags []string) bool {
+	for _, f := range flags {
+		if f == "-m" || strings.HasPrefix(f, "-melf") || strings.HasPrefix(f, "-maarch64") {
+			return true
+		}
+	}
+	return false
+}
+
+func isSharedMode(m BuildMode) bool { return m == BuildModeCShared || m == BuildModePlugin }
+
+func isLLDLinker(name string) bool {
+	base := strings.TrimSuffix(strings.ToLower(filepath.Base(name)), ".exe")
+	return base == "lld" || base == "ld.lld" || strings.HasPrefix(base, "ld.lld-")
+}
+
+func isClangDriver(name string) bool {
+	base := strings.TrimSuffix(strings.ToLower(filepath.Base(name)), ".exe")
+	return base == "clang" || base == "clang++" ||
+		strings.HasPrefix(base, "clang-") || strings.HasPrefix(base, "esp-clang") || strings.HasSuffix(base, "-clang")
+}
+
+func isArchiverTool(name string) bool {
+	if name == "" {
+		return false
+	}
+	base := strings.TrimSuffix(strings.ToLower(filepath.Base(name)), ".exe")
+	return base == "ar" || base == "llvm-ar" || strings.HasPrefix(base, "llvm-ar-") || strings.HasSuffix(base, "-ar")
+}
+
+func formatUnixLib(lib string) string {
+	if lib == "" || strings.HasPrefix(lib, "-") || strings.ContainsAny(lib, `/\`) {
+		return lib
+	}
+	return "-l" + lib
+}
+
+func dedupeStrings(items []string) []string {
+	if len(items) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(items))
+	out := make([]string, 0, len(items))
+	for _, item := range items {
+		if item == "" {
+			continue
+		}
+		if _, dup := seen[item]; dup {
+			continue
+		}
+		seen[item] = struct{}{}
+		out = append(out, item)
+	}
+	return out
+}
