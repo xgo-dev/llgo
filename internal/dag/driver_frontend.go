@@ -113,13 +113,15 @@ func (p *preparedBuild) depExportsFor(pkgPath string) map[string][]byte {
 }
 
 func (d *Driver) prepareFrontendAndIPA(
-	ctx context.Context,
-	cfg build.Config,
-	patterns []string,
-	diskCache *DiskCache,
-	sched *Scheduler,
-	metrics *BuildMetrics,
-	trace *traceRecorder,
+	ctx context.Context, cfg build.Config, patterns []string,
+	diskCache *DiskCache, sched *Scheduler, metrics *BuildMetrics, trace *traceRecorder,
+) (*preparedBuild, error) {
+	return d.prepareFrontendAndIPAWithGraph(ctx, cfg, patterns, nil, diskCache, sched, metrics, trace)
+}
+
+func (d *Driver) prepareFrontendAndIPAWithGraph(
+	ctx context.Context, cfg build.Config, patterns []string, preloaded *packages.Graph,
+	diskCache *DiskCache, sched *Scheduler, metrics *BuildMetrics, trace *traceRecorder,
 ) (*preparedBuild, error) {
 	spec, err := d.resolveTarget(cfg.Target)
 	if err != nil {
@@ -140,16 +142,19 @@ func (d *Driver) prepareFrontendAndIPA(
 
 	// Stage 0: resolve package graph in-process with overlaid stdlib packages.
 	loadStart := time.Now()
-	pkgCfg := packages.Config{
-		Dir:         cfg.Dir,
-		Target:      spec,
-		GoToolchain: goTC,
-		BuildTags:   cfg.BuildTags,
-		Overlay:     effectiveOverlay,
-	}
-	graph, err := pkgCfg.LoadGraph(patterns...)
-	if err != nil {
-		return nil, fmt.Errorf("dag: load graph: %w", err)
+	graph := preloaded
+	if graph == nil {
+		pkgCfg := packages.Config{
+			Dir:         cfg.Dir,
+			Target:      spec,
+			GoToolchain: goTC,
+			BuildTags:   cfg.BuildTags,
+			Overlay:     effectiveOverlay,
+		}
+		graph, err = pkgCfg.LoadGraph(patterns...)
+		if err != nil {
+			return nil, fmt.Errorf("dag: load graph: %w", err)
+		}
 	}
 	loadEnd := time.Now()
 	metrics.StageDurations.Load = loadEnd.Sub(loadStart)

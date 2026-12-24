@@ -20,13 +20,10 @@ import (
 	"github.com/xgo-dev/llgo/internal/linker"
 	"github.com/xgo-dev/llgo/internal/lir"
 	"github.com/xgo-dev/llgo/internal/lower"
+	"github.com/xgo-dev/llgo/packages"
 	"github.com/xgo-dev/llgo/target"
 	"github.com/xgo-dev/llgo/toolchain"
 )
-
-// ErrTestNotImplemented is returned by Driver.Test until Phase 1 adds full
-// `_test.go` package loading and synthetic `testmain` generation.
-var ErrTestNotImplemented = errors.New("dag: Test runner (_test.go + testmain) is not yet implemented")
 
 // DriverConfig configures an in-process 7-stage NewGen compiler Driver.
 // Concrete backend implementations (e.g. internal/backend/llvm) are injected
@@ -259,12 +256,9 @@ func (d *Driver) Build(ctx context.Context, cfg build.Config, patterns ...string
 	return res, err
 }
 
-// Test implements build.Driver. Full `_test.go` loading and `testmain`
-// synthesis are not yet implemented, so Test fails explicitly instead of
-// running a non-test binary.
+// Test implements build.Driver.
 func (d *Driver) Test(ctx context.Context, cfg build.Config, patterns ...string) ([]*build.TestResult, error) {
-	_, _, _ = ctx, cfg, patterns
-	return nil, ErrTestNotImplemented
+	return d.runTest(ctx, cfg, patterns...)
 }
 
 // Close waits for any in-flight background DiskCache.Trim work and closes the Backend.
@@ -312,6 +306,15 @@ func (d *Driver) BuildWithMetrics(
 	cfg build.Config,
 	patterns ...string,
 ) (*build.Result, *BuildMetrics, error) {
+	return d.buildWithGraph(ctx, cfg, nil, patterns...)
+}
+
+func (d *Driver) buildWithGraph(
+	ctx context.Context,
+	cfg build.Config,
+	preloaded *packages.Graph,
+	patterns ...string,
+) (*build.Result, *BuildMetrics, error) {
 	if d == nil || d.closed.Load() {
 		return nil, nil, errors.New("dag: driver is nil or closed")
 	}
@@ -336,7 +339,7 @@ func (d *Driver) BuildWithMetrics(
 	d.scheduleTrim(diskCache)
 
 	sched := d.newSessionScheduler(cfg.Jobs)
-	prepared, err := d.prepareFrontendAndIPA(ctx, cfg, patterns, diskCache, sched, metrics, trace)
+	prepared, err := d.prepareFrontendAndIPAWithGraph(ctx, cfg, patterns, preloaded, diskCache, sched, metrics, trace)
 	if err != nil {
 		return nil, metrics, err
 	}

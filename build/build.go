@@ -14,6 +14,8 @@ package build
 import (
 	"context"
 	"errors"
+	"io"
+	"time"
 
 	"github.com/xgo-dev/llgo/diag"
 	"github.com/xgo-dev/llgo/target"
@@ -59,6 +61,27 @@ type Driver interface {
 // (ideal for pure-Go embedders that want zero CGo/LLVM build dependencies).
 // See exec.go for the implementation.
 
+// TestOptions configures test compilation and execution for Session.Test / Driver.Test.
+type TestOptions struct {
+	CompileOnly bool      // -c: compile test binary without running
+	Verbose     bool      // -v: forward -test.v and stream test output
+	Run         string    // -run: forward -test.run=<re>
+	Skip        string    // -skip: forward -test.skip=<re>
+	Bench       string    // -bench: forward -test.bench=<re>
+	BenchTime   string    // -benchtime: forward -test.benchtime=<d>
+	BenchMem    bool      // -benchmem: forward -test.benchmem
+	Count       int       // -count: forward -test.count=<n> when HasCount or Count > 0
+	HasCount    bool      // True when -count was explicitly set (including -count=0)
+	Short       bool      // -short: forward -test.short
+	Timeout     string    // -timeout: forward -test.timeout=<d>
+	Parallel    int       // -parallel: forward -test.parallel=<n> when > 0
+	FailFast    bool      // -failfast: forward -test.failfast
+	List        string    // -list: forward -test.list=<re>
+	Args        []string  // -args: trailing arguments forwarded to the test binary
+	Stdout      io.Writer // Optional output writer for streaming logs and Go-style ok/FAIL/? lines
+	Stderr      io.Writer // Optional error writer for streaming stderr
+}
+
 // Config configures a programmatic build or test session.
 type Config struct {
 	Dir        string
@@ -83,6 +106,7 @@ type Config struct {
 	LLVMPGO    string // LLVM IR PGO (-llvmpgo=off|generate|<indexed.profdata>, Stage 7)
 	DebugTrace string // Optional Chrome/Perfetto JSON build trace path
 	Jobs       int
+	Test       TestOptions // Test flags and streaming outputs for Session.Test / Driver.Test
 }
 
 // SizeItem reports section/module/package byte size in a SizeReport.
@@ -115,6 +139,9 @@ type Result struct {
 type TestResult struct {
 	PkgPath     string
 	Passed      bool
+	NoTestFiles bool          // True when the package has no *_test.go files
+	Compiled    string        // Compiled test binary path when kept (-c or -o)
+	Duration    time.Duration // Wall-clock test execution duration
 	Output      []byte
 	Diagnostics []diag.Diagnostic
 }
