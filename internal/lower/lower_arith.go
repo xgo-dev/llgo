@@ -396,8 +396,7 @@ func (fl *funcLowerer) lowerConvert(v goir.Value) error {
 			bTrap := fl.lirFn.AddBlock()
 			bOK := fl.lirFn.AddBlock()
 			fl.lirFn.SetBlock(fl.curBlk, lir.BlockIf, []ssa.ValueID{oob}, []ssa.BlockID{bTrap, bOK})
-			zero := fl.lirFn.AddValue(bTrap, lir.OpConstInt, fl.tl.wordT, 0, "")
-			chk := fl.lirFn.AddValue(bTrap, lir.OpCall, fl.tl.voidT, 0, "runtime.checkSliceBounds", zero, need, bLen)
+			chk := fl.lirFn.AddValue(bTrap, lir.OpCall, fl.tl.voidT, 0, "runtime.panicSliceConvert", bLen, need)
 			fl.finishPanicBlock(bTrap, chk, v.Pos())
 			fl.curBlk = bOK
 		}
@@ -414,8 +413,7 @@ func (fl *funcLowerer) lowerConvert(v goir.Value) error {
 			bTrap := fl.lirFn.AddBlock()
 			bOK := fl.lirFn.AddBlock()
 			fl.lirFn.SetBlock(fl.curBlk, lir.BlockIf, []ssa.ValueID{oob}, []ssa.BlockID{bTrap, bOK})
-			zero := fl.lirFn.AddValue(bTrap, lir.OpConstInt, fl.tl.wordT, 0, "")
-			chk := fl.lirFn.AddValue(bTrap, lir.OpCall, fl.tl.voidT, 0, "runtime.checkSliceBounds", zero, need, bLen)
+			chk := fl.lirFn.AddValue(bTrap, lir.OpCall, fl.tl.voidT, 0, "runtime.panicSliceConvert", bLen, need)
 			fl.finishPanicBlock(bTrap, chk, v.Pos())
 			fl.curBlk = bOK
 		}

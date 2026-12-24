@@ -2,10 +2,12 @@ package goir
 
 import (
 	"cmp"
+	"fmt"
 	"go/ast"
 	"go/token"
 	gotypes "go/types"
 	"slices"
+	"strings"
 
 	"github.com/xgo-dev/llgo/directive"
 	"github.com/xgo-dev/llgo/types"
@@ -213,12 +215,19 @@ func containsUninstantiatedTypeParam(t gotypes.Type, seen map[gotypes.Type]bool)
 			seen = make(map[gotypes.Type]bool)
 		}
 		seen[u] = true
-		if targs := x.TypeArgs(); targs != nil {
+		if targs := x.TypeArgs(); targs != nil && targs.Len() > 0 {
 			for i := range targs.Len() {
 				if containsUninstantiatedTypeParam(targs.At(i), seen) {
 					return true
 				}
 			}
+			return false
+		}
+		if x.TypeParams() != nil && x.TypeParams().Len() > 0 {
+			return true
+		}
+		if obj := x.Obj(); obj != nil && obj.Pkg() != nil && obj.Parent() != obj.Pkg().Scope() {
+			return containsUninstantiatedTypeParam(x.Underlying(), seen)
 		}
 		return false
 	case *gotypes.Signature:
@@ -323,6 +332,55 @@ func (b *pkgBuilder) buildPkgInit() error {
 	return nil
 }
 
+type localSubstKey struct {
+	obj      *gotypes.TypeName
+	substKey string
+}
+
+func (fl *funcLowerer) getSubstKey() string {
+	if fl.substCacheKey != "" || len(fl.subst) == 0 {
+		return fl.substCacheKey
+	}
+	parts := make([]string, 0, len(fl.subst))
+	for tp, rep := range fl.subst {
+		name := ""
+		if tp.Obj() != nil {
+			name = tp.Obj().Name()
+		}
+		parts = append(parts, fmt.Sprintf("%d:%s=%s", tp.Index(), name, canonicalTypeName(rep, fl.b.localNamedScope)))
+	}
+	slices.Sort(parts)
+	fl.substCacheKey = strings.Join(parts, ";")
+	return fl.substCacheKey
+}
+
+func (fl *funcLowerer) substLocalNamed(x *gotypes.Named, seen map[gotypes.Type]gotypes.Type) *gotypes.Named {
+	origObj := x.Obj()
+	if origObj == nil {
+		return x
+	}
+	k := localSubstKey{obj: origObj, substKey: fl.getSubstKey()}
+	if prev, ok := fl.b.localSubstNamed[k]; ok {
+		return prev
+	}
+	newTN := gotypes.NewTypeName(origObj.Pos(), origObj.Pkg(), origObj.Name(), nil)
+	nn := gotypes.NewNamed(newTN, nil, nil)
+	localName := origObj.Name()
+	if scopeName, ok := fl.b.localNamedScope[origObj]; ok {
+		if dot := strings.LastIndexByte(scopeName, '.'); dot >= 0 && dot+1 < len(scopeName) {
+			localName = scopeName[dot+1:]
+		}
+	}
+	fl.b.localNamedScope[newTN] = fl.sym + "." + localName
+	fl.b.localSubstNamed[k] = nn
+	if seen == nil {
+		seen = make(map[gotypes.Type]gotypes.Type)
+	}
+	seen[x] = nn
+	nn.SetUnderlying(fl.substTypeSeen(x.Underlying(), seen))
+	return nn
+}
+
 func (fl *funcLowerer) substType(t gotypes.Type) gotypes.Type {
 	if t == nil || len(fl.subst) == 0 {
 		return t
@@ -383,6 +441,10 @@ func (fl *funcLowerer) substTypeSeen(t gotypes.Type, seen map[gotypes.Type]gotyp
 	case *gotypes.Named:
 		targs := x.TypeArgs()
 		if targs == nil || targs.Len() == 0 {
+			if obj := x.Obj(); obj != nil && obj.Pkg() != nil && obj.Parent() != obj.Pkg().Scope() &&
+				containsUninstantiatedTypeParam(x.Underlying(), nil) {
+				return fl.substLocalNamed(x, seen)
+			}
 			return x
 		}
 		newArgs := make([]gotypes.Type, targs.Len())

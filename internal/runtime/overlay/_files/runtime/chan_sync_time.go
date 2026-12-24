@@ -263,8 +263,7 @@ func leafChanRecvGoResume(tls, frame, retOut unsafe.Pointer) int32 {
 
 func makechan(chanRTTI unsafe.Pointer, size int) unsafe.Pointer {
 	if size < 0 {
-		rtFatalWrite("llgo runtime: makechan size out of range\n")
-		osExit(2)
+		gopanic(plainError("makechan: size out of range"))
 	}
 	esz := uintptr(1)
 	if chanRTTI != nil {
@@ -282,9 +281,8 @@ func makechan(chanRTTI unsafe.Pointer, size int) unsafe.Pointer {
 	ch.elemSize = esz
 	ch.cap = size
 	if size > 0 {
-		if esz > 0 && uintptr(size) > (^uintptr(0))/esz {
-			rtFatalWrite("llgo runtime: makechan size out of range\n")
-			osExit(2)
+		if esz > 0 && (uintptr(size) > (^uintptr(0))/esz || esz*uintptr(size) > rtMaxAlloc) {
+			gopanic(plainError("makechan: size out of range"))
 		}
 		if esz > 0 {
 			ch.buf = rtAllocZeroed(esz * uintptr(size))

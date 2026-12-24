@@ -17,6 +17,8 @@ const (
 	uaEndOfStack   int32 = 16
 
 	urcNoReason       int32 = 0
+	urcNormalStop     int32 = 4
+	urcEndOfStack     int32 = 5
 	urcHandlerFound   int32 = 6
 	urcInstallContext int32 = 7
 	urcContinueUnwind int32 = 8
@@ -113,6 +115,10 @@ func ehScanRoots() {
 //llgo:nonblocking
 //go:linkname unwindForcedUnwind C._Unwind_ForcedUnwind
 func unwindForcedUnwind(ex, stopFn, stopParam unsafe.Pointer) int32
+
+//llgo:nonblocking
+//go:linkname unwindBacktrace C._Unwind_Backtrace
+func unwindBacktrace(traceFn, traceArg unsafe.Pointer) int32
 
 //llgo:nonblocking
 //go:linkname unwindGetLSDA C._Unwind_GetLanguageSpecificData
@@ -549,6 +555,9 @@ func ehRaiseGoexit() bool {
 }
 
 func gopanic(e any) {
+	if e == nil {
+		e = new(PanicNilError)
+	}
 	ex := (*llgoUnwindException)(rtAllocZeroed(unsafe.Sizeof(llgoUnwindException{})))
 	ex.exceptionClass = llgoExceptionClass
 	ex.panicVal = *(*efaceWord)(unsafe.Pointer(&e))
@@ -571,4 +580,79 @@ func gorecover() any {
 	}
 	ex.recovered = 1
 	return *(*any)(unsafe.Pointer(&ex.panicVal))
+}
+
+// --- Stack backtrace via Itanium _Unwind_Backtrace (Darwin + Linux) ---
+
+type ehBacktraceState struct {
+	pcs        *uintptr
+	entries    *uintptr
+	max        int
+	entriesMax int
+	skip       int
+	seen       int
+	count      int
+}
+
+//go:nosplit
+func ehBacktraceCallback(ctx, arg unsafe.Pointer) int32 {
+	st := (*ehBacktraceState)(arg)
+	if st == nil || st.count >= st.max {
+		return urcNormalStop
+	}
+	ip := unwindGetIP(ctx)
+	if ip == 0 {
+		return urcEndOfStack
+	}
+	if st.seen < st.skip {
+		st.seen++
+		return urcNoReason
+	}
+	ptrSz := unsafe.Sizeof(uintptr(0))
+	off := uintptr(st.count) * ptrSz
+	*(*uintptr)(unsafe.Add(unsafe.Pointer(st.pcs), off)) = ip
+	if st.entries != nil && st.count < st.entriesMax {
+		*(*uintptr)(unsafe.Add(unsafe.Pointer(st.entries), off)) = unwindGetRegionStart(ctx)
+	}
+	st.count++
+	if st.count >= st.max {
+		return urcNormalStop
+	}
+	return urcNoReason
+}
+
+var ehBacktraceScratch func(unsafe.Pointer, unsafe.Pointer) int32
+
+//go:nosplit
+func ehBacktraceCodePtr() unsafe.Pointer {
+	ehBacktraceScratch = ehBacktraceCallback
+	fv := *(*unsafe.Pointer)(unsafe.Pointer(&ehBacktraceScratch))
+	ehBacktraceScratch = nil
+	if fv == nil {
+		return nil
+	}
+	return *(*unsafe.Pointer)(fv)
+}
+
+//go:nosplit
+func ehBacktraceSupported() bool { return true }
+
+//go:noinline
+//go:nosplit
+func ehBacktrace(skip int, pcs, entries *uintptr, maxFrames, maxEntries int) int {
+	if maxFrames <= 0 || pcs == nil {
+		return 0
+	}
+	if skip < 0 {
+		skip = 0
+	}
+	st := ehBacktraceState{
+		pcs:        pcs,
+		entries:    entries,
+		max:        maxFrames,
+		entriesMax: maxEntries,
+		skip:       skip,
+	}
+	_ = unwindBacktrace(ehBacktraceCodePtr(), unsafe.Pointer(&st))
+	return st.count
 }

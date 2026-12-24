@@ -158,9 +158,17 @@ func TestReflectdataMethodSetsItabABIAndPruning(t *testing.T) {
 			if nodeDesc == nil || int64(len(nodeDesc.Data)) < cs+4*ws {
 				t.Fatalf("Node descriptor = %+v, want len >= %d", nodeDesc, cs+4*ws)
 			}
-			// Value Node must NOT inherit (*Node).String pointer-receiver method.
-			if nodeDesc.Data[2*ws+4]&tflagUncommon != 0 {
-				t.Fatal("value Node must NOT set TFlagUncommon for pointer-receiver method")
+			// Value Node must NOT inherit (*Node).String pointer-receiver method,
+			// while retaining UncommonType.PkgPath for reflect.Type.PkgPath().
+			if nodeDesc.Data[2*ws+4]&tflagUncommon == 0 {
+				t.Fatal("named Node must set TFlagUncommon for UncommonType.PkgPath")
+			}
+			nodeUncommonOff := cs + 4*ws
+			if mc := binary.LittleEndian.Uint16(nodeDesc.Data[nodeUncommonOff+4 : nodeUncommonOff+6]); mc != 0 {
+				t.Fatalf("value Node UncommonType.Mcount = %d, want 0 (must not inherit pointer-receiver method)", mc)
+			}
+			if pkgName, _ := decodeABINameAt(nodeDesc.Data, int32(binary.LittleEndian.Uint32(nodeDesc.Data[nodeUncommonOff:nodeUncommonOff+4]))); pkgName != "example.com/rtti" {
+				t.Fatalf("Node UncommonType.PkgPath = %q, want example.com/rtti", pkgName)
 			}
 			if fc := readWord(nodeDesc.Data, cs+2*ws, ws); fc != 9 {
 				t.Fatalf("Node Fields.Len = %d, want 9", fc)
@@ -171,8 +179,8 @@ func TestReflectdataMethodSetsItabABIAndPruning(t *testing.T) {
 			if findGlobal(cguFull, nodeSym+"$gcdata") == nil {
 				t.Fatal("Node has pointers and must emit $gcdata bitmap")
 			}
-			if strName, exp := decodeABINameAt(nodeDesc.Data, int32(binary.LittleEndian.Uint32(nodeDesc.Data[4*ws+8:4*ws+12]))); strName != "example.com/rtti.Node" || !exp {
-				t.Fatalf("Node Str = (%q, exported=%v), want (example.com/rtti.Node, true)", strName, exp)
+			if strName, exp := decodeABINameAt(nodeDesc.Data, int32(binary.LittleEndian.Uint32(nodeDesc.Data[4*ws+8:4*ws+12]))); strName != "rtti.Node" || !exp {
+				t.Fatalf("Node Str = (%q, exported=%v), want (rtti.Node, true)", strName, exp)
 			}
 
 			// *Node MUST have TFlagUncommon with UncommonType right after abi.PtrType (cs + ws).

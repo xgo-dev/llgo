@@ -270,6 +270,7 @@ func WithDeferAll(s []int, p *int, x, y int, a any, ab AB, b1, b2 Box) (out int)
 	}()
 	mk := make([]int, x)
 	mk = append(mk, s...)
+	mk = mk[:y]
 	arr := [2]int(s)
 	arrP := (*[2]int)(s)
 	v := mk[y] + *p + arr[0] + arrP[0]
@@ -309,15 +310,16 @@ func WithDeferAll(s []int, p *int, x, y int, a any, ab AB, b1, b2 Box) (out int)
 	}
 
 	mustInvoke := map[string]bool{
-		"runtime.checkBounds":      false,
-		"runtime.checkSliceBounds": false,
-		"runtime.checkNil":         false,
-		"runtime.panicdivide":      false,
-		"runtime.panicshift":       false,
-		"runtime.makeslice":        false,
-		"runtime.growsliceNoScan":  false,
-		"runtime.panicAssert":      false,
-		"runtime.nilinterequalVal": false,
+		"runtime.checkBounds":       false,
+		"runtime.checkSliceBounds":  false,
+		"runtime.panicSliceConvert": false,
+		"runtime.checkNil":          false,
+		"runtime.panicdivide":       false,
+		"runtime.panicshift":        false,
+		"runtime.makeslice":         false,
+		"runtime.growsliceNoScan":   false,
+		"runtime.panicAssert":       false,
+		"runtime.nilinterequalVal":  false,
 	}
 
 	for bi := range fn.NumBlocks() {
@@ -463,6 +465,85 @@ func RangeNoSuspend(m map[int]int) int {
 			if len(nsInits) != 1 || fnNoSusp.Value(nsInits[0].ArgID(2)).Op != lir.OpStackAlloc {
 				t.Fatalf("RangeNoSuspend mapiterinit expected OpStackAlloc iter arg")
 			}
+			if _, err := llvm.EmitIR(cgu, backend.Options{Target: spec}); err != nil {
+				t.Fatalf("llvm.EmitIR: %v", err)
+			}
+		})
+	}
+}
+
+func TestLowerUnsafeSliceAndStringChecks(t *testing.T) {
+	src := `package unsafechk
+
+import "unsafe"
+
+func StrSigned(p *byte, n int) string        { return unsafe.String(p, n) }
+func StrUnsigned(p *byte, n uint) string     { return unsafe.String(p, n) }
+func SliceByte(p *byte, n int32) []byte      { return unsafe.Slice(p, n) }
+func SliceI64(p *int64, n uint32) []int64    { return unsafe.Slice(p, n) }
+func SliceI64Wide(p *int64, n int64) []int64 { return unsafe.Slice(p, n) }
+func SliceZero(p *struct{}, n int) []struct{} { return unsafe.Slice(p, n) }
+`
+	for _, tc := range []struct {
+		goos, goarch string
+	}{
+		{"linux", "amd64"},
+		{"linux", "386"},
+	} {
+		t.Run(tc.goos+"_"+tc.goarch, func(t *testing.T) {
+			spec, err := target.Resolve(tc.goos, tc.goarch, "")
+			if err != nil {
+				t.Fatalf("target.Resolve: %v", err)
+			}
+			pkg := buildMapPkg(t, spec, "example.com/unsafechk", src)
+			cgu, err := lower.Run(pkg, nil, lower.Options{
+				Target: spec,
+				GCCaps: gc.ProfilePrecise.Caps(),
+			})
+			if err != nil {
+				t.Fatalf("lower.Run: %v", err)
+			}
+			if err := cgu.Verify(); err != nil {
+				t.Fatalf("cgu.Verify: %v", err)
+			}
+
+			for _, want := range []struct {
+				fn       string
+				panicLen string
+				panicNil string
+				wantUDiv bool
+			}{
+				{"example.com/unsafechk.StrSigned", "runtime.panicunsafestringlen", "runtime.panicunsafestringnilptr", false},
+				{"example.com/unsafechk.StrUnsigned", "runtime.panicunsafestringlen", "runtime.panicunsafestringnilptr", false},
+				{"example.com/unsafechk.SliceByte", "runtime.panicunsafeslicelen", "runtime.panicunsafeslicenilptr", false},
+				{"example.com/unsafechk.SliceI64", "runtime.panicunsafeslicelen", "runtime.panicunsafeslicenilptr", true},
+				{"example.com/unsafechk.SliceI64Wide", "runtime.panicunsafeslicelen", "runtime.panicunsafeslicenilptr", true},
+				{"example.com/unsafechk.SliceZero", "runtime.panicunsafeslicelen", "runtime.panicunsafeslicenilptr", false},
+			} {
+				fn := cgu.Func(want.fn)
+				if fn == nil {
+					t.Fatalf("missing function %q", want.fn)
+				}
+				if len(findCallsBySym(fn, want.panicLen)) == 0 {
+					t.Fatalf("%s missing call to %s", want.fn, want.panicLen)
+				}
+				if len(findCallsBySym(fn, want.panicNil)) == 0 {
+					t.Fatalf("%s missing call to %s", want.fn, want.panicNil)
+				}
+				hasUDiv := false
+				for bi := range fn.NumBlocks() {
+					b := fn.Block(ssa.BlockID(bi))
+					for vi := range b.NumValues() {
+						if fn.Value(b.ValueID(vi)).Op == lir.OpUDiv {
+							hasUDiv = true
+						}
+					}
+				}
+				if hasUDiv != want.wantUDiv {
+					t.Fatalf("%s hasUDiv = %v, want %v", want.fn, hasUDiv, want.wantUDiv)
+				}
+			}
+
 			if _, err := llvm.EmitIR(cgu, backend.Options{Target: spec}); err != nil {
 				t.Fatalf("llvm.EmitIR: %v", err)
 			}
