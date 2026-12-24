@@ -64,7 +64,7 @@ func gopanic(e any) {
 	rtFatalWrite("panic: ")
 	if ef.typ != nil {
 		rt := (*llgoRType)(ef.typ)
-		if rt.name != nil && cstrEqual(rt.name, unsafe.StringData("string\x00")) && ef.data != nil {
+		if ((rt.kind&abiKindMask) == abiKindString || (rt.name != nil && cstrEqual(rt.name, unsafe.StringData("string\x00")))) && ef.data != nil {
 			s := (*llgoString)(ef.data)
 			if s.ptr != nil && s.len > 0 {
 				osWriteFD(2, unsafe.Pointer(s.ptr), int32(s.len))

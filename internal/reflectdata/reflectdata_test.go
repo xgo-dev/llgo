@@ -444,3 +444,105 @@ func TestReflectdataBoxedImplsResolveRealDescriptorsAndDeepTypeKeys(t *testing.T
 		t.Fatal("expected error when pkg.AddrSize (4) disagrees with CGU.AddrSize (8)")
 	}
 }
+
+func TestReflectdataMapDescriptorsAndFuncVals(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		wordSize   int64
+		addrSize   int64
+		hdrSize    int64
+		mapDescSz  int64
+		wantKeyOff int64
+		wantElmOff int64
+	}{
+		{"LP64", 8, 8, 80, 96, 80, 88},
+		{"Wasm32", 8, 4, 80, 96, 80, 88},
+		{"ILP32", 4, 4, 48, 56, 48, 52},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pkg := goir.NewPackage("example.com/maprtti", tc.wordSize, tc.addrSize)
+			i64 := pkg.AddBasicType(goir.TypeInt64)
+			strT := pkg.AddBasicType(goir.TypeString)
+			arrKey := pkg.AddArrayType(i64, 3)
+			arrElem := pkg.AddArrayType(i64, 4)
+			structKey := pkg.AddStructType("example.com/maprtti.CompositeKey", []goir.FieldDesc{
+				{Name: "S", TypeID: strT},
+				{Name: "N", TypeID: i64},
+			})
+
+			mapStrInt := pkg.AddMapType(strT, i64)
+			mapArrArr := pkg.AddMapType(arrKey, arrElem)
+			mapStructInt := pkg.AddMapType(structKey, i64)
+			pkg.Freeze()
+
+			cgu := lir.NewCGU("example.com/maprtti", tc.addrSize)
+			if err := reflectdata.Lower(pkg, cgu, reflectdata.Options{}); err != nil {
+				t.Fatalf("Lower: %v", err)
+			}
+			if err := cgu.Verify(); err != nil {
+				t.Fatalf("cgu.Verify: %v", err)
+			}
+			if err := cgu.VerifyAggregateLimit(64); err != nil {
+				t.Fatalf("cgu.VerifyAggregateLimit(64): %v", err)
+			}
+
+			ws := tc.wordSize
+			checkMap := func(mID, kID, eID goir.TypeID) {
+				mSym := reflectdata.TypeSymbol(pkg.PkgPath(), pkg.Type(mID))
+				kSym := reflectdata.TypeSymbol(pkg.PkgPath(), pkg.Type(kID))
+				eSym := reflectdata.TypeSymbol(pkg.PkgPath(), pkg.Type(eID))
+
+				mg := findGlobal(cgu, mSym)
+				if mg == nil {
+					t.Fatalf("missing map descriptor %q", mSym)
+				}
+				if int64(len(mg.Data)) != tc.mapDescSz || cgu.Type(mg.TypeID).Size() != tc.mapDescSz {
+					t.Fatalf("%s descriptor size = %d (type %d), want %d", mSym, len(mg.Data), cgu.Type(mg.TypeID).Size(), tc.mapDescSz)
+				}
+				if kind := mg.Data[2*ws+7] & 0x1f; kind != 21 {
+					t.Fatalf("%s abi kind = %d, want 21 (Map)", mSym, kind)
+				}
+				if !hasReloc(mg, tc.wantKeyOff, kSym) {
+					t.Fatalf("%s missing Key reloc at offset %d to %q: %+v", mSym, tc.wantKeyOff, kSym, mg.Relocs)
+				}
+				if !hasReloc(mg, tc.wantElmOff, eSym) {
+					t.Fatalf("%s missing Elem reloc at offset %d to %q: %+v", mSym, tc.wantElmOff, eSym, mg.Relocs)
+				}
+				if findGlobal(cgu, kSym) == nil || findGlobal(cgu, eSym) == nil {
+					t.Fatalf("%s references missing key (%q) or elem (%q) descriptor", mSym, kSym, eSym)
+				}
+			}
+
+			checkMap(mapStrInt, strT, i64)
+			checkMap(mapArrArr, arrKey, arrElem)
+			checkMap(mapStructInt, structKey, i64)
+
+			// Verify synthesized Equal/HashFn slots link Go *funcval globals wrapping rtti.eq.* / rtti.hash.*.
+			for _, tid := range []goir.TypeID{arrKey, structKey} {
+				ty := pkg.Type(tid)
+				tSym := reflectdata.TypeSymbol(pkg.PkgPath(), ty)
+				eqSym := reflectdata.EqSymbol(pkg.PkgPath(), ty)
+				hashSym := reflectdata.HashSymbol(pkg.PkgPath(), ty)
+
+				tg := findGlobal(cgu, tSym)
+				if tg == nil {
+					t.Fatalf("missing descriptor %q", tSym)
+				}
+				if !hasReloc(tg, 2*ws+8, eqSym+"$fval") {
+					t.Fatalf("%s Equal reloc does not target %q: %+v", tSym, eqSym+"$fval", tg.Relocs)
+				}
+				if !hasReloc(tg, 3*ws+8, hashSym+"$fval") {
+					t.Fatalf("%s HashFn reloc does not target %q: %+v", tSym, hashSym+"$fval", tg.Relocs)
+				}
+				eqFval := findGlobal(cgu, eqSym+"$fval")
+				if eqFval == nil || !hasReloc(eqFval, 0, eqSym) {
+					t.Fatalf("missing or invalid eq funcval %q: %+v", eqSym+"$fval", eqFval)
+				}
+				hashFval := findGlobal(cgu, hashSym+"$fval")
+				if hashFval == nil || !hasReloc(hashFval, 0, hashSym) {
+					t.Fatalf("missing or invalid hash funcval %q: %+v", hashSym+"$fval", hashFval)
+				}
+			}
+		})
+	}
+}

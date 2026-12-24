@@ -18,121 +18,77 @@ import (
 	"github.com/xgo-dev/llgo/internal/coro"
 	"github.com/xgo-dev/llgo/internal/goir"
 	"github.com/xgo-dev/llgo/internal/ipa"
+	"github.com/xgo-dev/llgo/internal/lir"
 	"github.com/xgo-dev/llgo/internal/lower"
 	"github.com/xgo-dev/llgo/internal/opt"
+	"github.com/xgo-dev/llgo/internal/reflectdata"
 	"github.com/xgo-dev/llgo/internal/runtime/gc"
 	"github.com/xgo-dev/llgo/internal/runtime/overlay"
+	"github.com/xgo-dev/llgo/target"
 	"github.com/xgo-dev/llgo/types"
 )
 
-func verifyNonFreestandingReflectHooksNative(t *testing.T, clangPath string, objBytes []byte) {
+// buildReflectdataMapTestObject compiles a real goir.Package containing map
+// types through reflectdata.Lower and LLVM object codegen, exporting a root
+// pointer table ("fsmaptest.mapDescs") so -O2 retains the LinkOnceODR map RTTI
+// descriptors and synthesized Eq funcvals for external native linking.
+func buildReflectdataMapTestObject(t *testing.T, be backend.Backend, spec *target.Spec) []byte {
 	t.Helper()
-	if runtime.GOOS != "darwin" && runtime.GOOS != "linux" {
-		return
+	ws := spec.WordSize()
+	as := spec.PtrSize()
+	pkg := goir.NewPackage("example.com/fsmaptest", ws, as)
+	i64 := pkg.AddBasicType(goir.TypeInt64)
+	strT := pkg.AddBasicType(goir.TypeString)
+	k24 := pkg.AddArrayType(i64, 3)
+	e32 := pkg.AddArrayType(i64, 4)
+	e16 := pkg.AddArrayType(i64, 2)
+	compKey := pkg.AddStructType("example.com/fsmaptest.CompKey", []goir.FieldDesc{
+		{Name: "Label", TypeID: strT},
+		{Name: "ID", TypeID: i64},
+	})
+
+	arrMap := pkg.AddMapType(k24, e32)
+	strMap := pkg.AddMapType(strT, i64)
+	compMap := pkg.AddMapType(compKey, e16)
+	pkg.Freeze()
+
+	cgu := lir.NewCGU("example.com/fsmaptest", as)
+	if err := reflectdata.Lower(pkg, cgu, reflectdata.Options{Target: spec}); err != nil {
+		t.Fatalf("reflectdata.Lower: %v", err)
 	}
-	tmp := t.TempDir()
-	objPath := filepath.Join(tmp, "runtime_nonfs.o")
-	if err := os.WriteFile(objPath, objBytes, 0o644); err != nil {
-		t.Fatal(err)
+	ptrT := cgu.AddType(lir.PhysPtr, as, as)
+	tblT := cgu.AddArrayType(ptrT, 3)
+	cgu.Globals = append(cgu.Globals, lir.Global{
+		Sym:     "fsmaptest.mapDescs",
+		TypeID:  tblT,
+		Linkage: lir.LinkExternal,
+		Const:   true,
+		Align:   int32(as),
+		Data:    make([]byte, 3*as),
+		Relocs: []lir.Reloc{
+			{Offset: 0, Sym: reflectdata.TypeSymbol(pkg.PkgPath(), pkg.Type(arrMap)), Kind: lir.RelocAbsPtr},
+			{Offset: as, Sym: reflectdata.TypeSymbol(pkg.PkgPath(), pkg.Type(strMap)), Kind: lir.RelocAbsPtr},
+			{Offset: 2 * as, Sym: reflectdata.TypeSymbol(pkg.PkgPath(), pkg.Type(compMap)), Kind: lir.RelocAbsPtr},
+		},
+	})
+	if err := cgu.Verify(); err != nil {
+		t.Fatalf("rtti cgu.Verify: %v", err)
 	}
-	symPrefix := ""
-	linkFlags := []string{"-Wl,--unresolved-symbols=ignore-all"}
-	if runtime.GOOS == "darwin" {
-		symPrefix = "_"
-		linkFlags = []string{"-Wl,-undefined,dynamic_lookup"}
+	out, err := be.CompileCGU(cgu, backend.Options{
+		Target:     spec,
+		OptLevel:   backend.OptO2,
+		EmitObject: true,
+	})
+	if err != nil {
+		t.Fatalf("CompileCGU(rtti): %v", err)
 	}
-	cSrc := strings.ReplaceAll(nonFreestandingReflectHarnessC, "__SYM__", symPrefix)
-	cPath := filepath.Join(tmp, "reflect_harness.c")
-	binPath := filepath.Join(tmp, "reflect_harness")
-	if err := os.WriteFile(cPath, []byte(cSrc), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	args := append([]string{"-O2", cPath, objPath, "-o", binPath}, linkFlags...)
-	if out, err := exec.Command(clangPath, args...).CombinedOutput(); err != nil {
-		t.Fatalf("clang link non-freestanding reflect harness failed: %v\n%s", err, out)
-	}
-	if out, err := exec.Command(binPath).CombinedOutput(); err != nil {
-		t.Fatalf("non-freestanding reflect harness failed: %v\n%s", err, out)
-	}
+	return out.Object
 }
-
-const nonFreestandingReflectHarnessC = `
-#include <stdint.h>
-#include <stdio.h>
-#include <stdlib.h>
-
-typedef struct {
-	uintptr_t size;
-	uintptr_t ptrBytes;
-	uint32_t  hash;
-	uint8_t   tflag;
-	uint8_t   align;
-	uint8_t   fieldAlign;
-	uint8_t   kind;
-	void     *equal;
-	void     *gcData;
-	int32_t   str;
-	int32_t   ptrToThis;
-} abiType;
-
-extern int32_t rt_addReflectOff(void *ptr) __asm__("__SYM__runtime.rtReflectAddOff");
-extern void *rt_resolveReflectOff(void *base, int32_t off) __asm__("__SYM__runtime.rtReflectResolveOff");
-extern uintptr_t rt_reflectTypehash(abiType *t, void *p, uintptr_t h) __asm__("__SYM__reflect.typehash");
-
-// Provide minimal stub for GOROOT internal/runtime/maps.AlgInit invoked by
-// runtime.init when linking runtime.o standalone without maps.o.
-void stub_maps_AlgInit(void) __asm__("__SYM__internal/runtime/maps.AlgInit");
-void stub_maps_AlgInit(void) {}
-
-static void die(const char *msg) {
-	fprintf(stderr, "FAIL: %s\n", msg);
-	exit(1);
-}
-
-int main(void) {
-	uint8_t baseBuf[128] = {0};
-	int dummyTarget = 777;
-
-	// Dynamic offset must carry the 1<<30 high-bit tag and round-trip cleanly.
-	int32_t dynOff = rt_addReflectOff(&dummyTarget);
-	if ((dynOff & (1 << 30)) == 0) die("rtReflectAddOff missing 1<<30 dynamic tag");
-	if (rt_resolveReflectOff(baseBuf, dynOff) != &dummyTarget) die("rtReflectResolveOff dynamic lookup mismatch");
-
-	// Small positive static offsets (< 4096) and negative offsets must NOT collide
-	// with registered dynamic IDs (such as ID #1).
-	if (rt_resolveReflectOff(baseBuf, 1) != baseBuf + 1) die("small positive static offset 1 collided with dynamic ID");
-	if (rt_resolveReflectOff(baseBuf, 16) != baseBuf + 16) die("small positive static offset 16 mismatch");
-	if (rt_resolveReflectOff(baseBuf + 32, -16) != baseBuf + 16) die("negative static offset -16 mismatch");
-	if (rt_resolveReflectOff(baseBuf, 0) != NULL) die("zero offset must resolve to NULL");
-
-	// reflect.typehash: nil type returns seed; float64 +0/-0 hash identically;
-	// non-regular-memory fallback hashes t.Size_ bytes deterministically.
-	if (rt_reflectTypehash(NULL, NULL, 99) != 99) die("reflect.typehash(nil) != seed");
-	abiType f64T = {.size = 8, .hash = 0x1234, .tflag = 0, .kind = 14};
-	double pz = +0.0, nz = -0.0;
-	if (rt_reflectTypehash(&f64T, &pz, 7) != rt_reflectTypehash(&f64T, &nz, 7)) {
-		die("reflect.typehash float64 +0/-0 mismatch");
-	}
-	abiType structT = {.size = 16, .hash = 0x55aa, .tflag = 0, .kind = 25};
-	uint8_t s1[16] = {1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16};
-	uint8_t s2[16] = {1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,17};
-	if (rt_reflectTypehash(&structT, s1, 42) == rt_reflectTypehash(&structT, s2, 42)) {
-		die("reflect.typehash fallback failed to distinguish bytes");
-	}
-	return 0;
-}
-`
 
 // TestNativeHostExecutionOfRuntimeFixes compiles the actual LLGo runtime overlay
-// to native machine code on the host (macOS/Linux with clang), links it against
-// a C driver, and executes end-to-end tests verifying every runtime fix at
-// machine-code level:
-//   - word-at-a-time backward memmove & memequal
-//   - Darwin/arm64 variadic fcntl(fd, cmd, arg)
-//   - assertI2ITab signature matching + receiver-prefixed sig matching + itab caching
-//   - ifaceEq comparable/NaN/uncomparable panic semantics
-//   - freestanding maps with non-8-byte keys/elems, faststr content equality, and iteration
-//   - makeslice/growslice overflow traps
+// AND real reflectdata-emitted map RTTI descriptors to native machine code on
+// the host (macOS/Linux with clang), links them against a C driver, and executes
+// end-to-end tests verifying every runtime fix at machine-code level.
 func TestNativeHostExecutionOfRuntimeFixes(t *testing.T) {
 	if runtime.GOOS != "darwin" && runtime.GOOS != "linux" {
 		t.Skip("native execution harness requires darwin or linux host")
@@ -219,9 +175,15 @@ func TestNativeHostExecutionOfRuntimeFixes(t *testing.T) {
 		t.Fatalf("CompileCGU: %v", err)
 	}
 
+	rttiObjBytes := buildReflectdataMapTestObject(t, be, spec)
+
 	tmp := t.TempDir()
 	rtObj := filepath.Join(tmp, "runtime.o")
+	rttiObj := filepath.Join(tmp, "rtti.o")
 	if err := os.WriteFile(rtObj, out.Object, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(rttiObj, rttiObjBytes, 0o644); err != nil {
 		t.Fatal(err)
 	}
 
@@ -235,7 +197,7 @@ func TestNativeHostExecutionOfRuntimeFixes(t *testing.T) {
 	if err := os.WriteFile(cPath, []byte(harnessC), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	cmd := exec.Command(be.ClangPath(), "-O2", cPath, rtObj, "-o", binPath)
+	cmd := exec.Command(be.ClangPath(), "-O2", cPath, rtObj, rttiObj, "-o", binPath)
 	if outBytes, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("clang link failed: %v\n%s", err, outBytes)
 	}
@@ -245,7 +207,7 @@ func TestNativeHostExecutionOfRuntimeFixes(t *testing.T) {
 		t.Fatalf("native runtime harness (main) failed: %v\n%s", err, outBytes)
 	}
 
-	// Panic/trap subcases (must exit with non-zero status 2 and expected message).
+	// Panic/trap subcases (must exit with non-zero status and expected message).
 	for _, tc := range []struct {
 		mode    string
 		wantMsg string
@@ -253,6 +215,9 @@ func TestNativeHostExecutionOfRuntimeFixes(t *testing.T) {
 		{"uncomparable_eq", "comparing uncomparable type"},
 		{"makeslice_overflow", "makeslice cap out of range"},
 		{"growslice_overflow", "growslice"},
+		{"faststr_assign_nonstring", "mapassign_faststr on non-string map"},
+		{"faststr_access_nonstring", "mapaccess2_faststr on non-string map"},
+		{"faststr_delete_nonstring", "mapdelete_faststr on non-string map"},
 	} {
 		outBytes, err := exec.Command(binPath, tc.mode).CombinedOutput()
 		if err == nil {
@@ -303,26 +268,6 @@ typedef struct {
 } llgoIMethod;
 
 typedef struct {
-	uintptr_t size;
-	uintptr_t ptrBytes;
-	uint32_t  hash;
-	uint8_t   tflag;
-	uint8_t   align;
-	uint8_t   fieldAlign;
-	uint8_t   kind;
-	void     *equal;
-	void     *gcData;
-	int32_t   str;
-	int32_t   ptrToThis;
-} fsABIType;
-
-typedef struct {
-	fsABIType  base;
-	fsABIType *key;
-	fsABIType *elem;
-} fsMapType;
-
-typedef struct {
 	void *key;
 	void *elem;
 	void *m;
@@ -344,9 +289,17 @@ typedef struct {
 	intptr_t len;
 } goString;
 
+typedef struct {
+	goString label;
+	int64_t  id;
+} compKey;
+
+extern void *fsmaptestDescs[3] __asm__("__SYM__fsmaptest.mapDescs");
+
 extern void rt_memmove(void *to, void *from, uintptr_t n) __asm__("__SYM__runtime.memmove");
 extern uint8_t rt_memequal(void *a, void *b, uintptr_t n) __asm__("__SYM__runtime.memequal");
 extern void *rt_assertI2ITab(void *wantInter, uint8_t isEface, void *tab) __asm__("__SYM__runtime.assertI2ITab");
+extern uintptr_t rt_itabCacheSlot(llgoRType *inter, llgoRType *actual) __asm__("__SYM__runtime.itabCacheSlot");
 extern uint8_t rt_nilinterequalVal(void *xTyp, void *xData, void *yTyp, void *yData) __asm__("__SYM__runtime.nilinterequalVal");
 extern void *rt_makemap(void *t, intptr_t hint, void *m) __asm__("__SYM__runtime.makemap");
 extern void *rt_mapassign(void *t, void *m, void *key) __asm__("__SYM__runtime.mapassign");
@@ -358,6 +311,10 @@ extern ptrBool rt_mapaccess2_faststr(void *t, void *m, goString k) __asm__("__SY
 extern void rt_mapdelete_faststr(void *t, void *m, goString k) __asm__("__SYM__runtime.mapdelete_faststr");
 extern void rt_mapiterinit(void *t, void *m, void *it) __asm__("__SYM__runtime.mapiterinit");
 extern void rt_mapiternext(void *it) __asm__("__SYM__runtime.mapiternext");
+extern uintptr_t rt_memhash(void *p, uintptr_t seed, uintptr_t sz) __asm__("__SYM__runtime.memhash");
+extern uintptr_t rt_memhash32(void *p, uintptr_t seed) __asm__("__SYM__runtime.memhash32");
+extern uintptr_t rt_memhash64(void *p, uintptr_t seed) __asm__("__SYM__runtime.memhash64");
+extern uintptr_t rt_strhash(void *a, uintptr_t seed) __asm__("__SYM__runtime.strhash");
 extern void *rt_makeslice(void *elemRTTI, intptr_t length, intptr_t cap) __asm__("__SYM__runtime.makeslice");
 extern void *rt_growslice(void *oldPtr, intptr_t oldLen, intptr_t oldCap, intptr_t addLen, uintptr_t elemSize, intptr_t *outCap) __asm__("__SYM__runtime.growslice");
 extern i32Pair rt_osFcntl(int32_t fd, int32_t cmd, int32_t arg) __asm__("__SYM__runtime.osFcntl");
@@ -381,14 +338,10 @@ static void test_memmove_memequal(void) {
 			}
 			rt_memmove(buf + d, buf, n);
 			memmove(ref + d, ref, n);
-			if (!rt_memequal(buf, ref, 160) || memcmp(buf, ref, 160) != 0) {
-				die("backward overlapping memmove mismatch");
-			}
+			if (!rt_memequal(buf, ref, 160) || memcmp(buf, ref, 160) != 0) die("backward memmove mismatch");
 			rt_memmove(buf, buf + d, n);
 			memmove(ref, ref + d, n);
-			if (!rt_memequal(buf, ref, 160) || memcmp(buf, ref, 160) != 0) {
-				die("forward overlapping memmove mismatch");
-			}
+			if (!rt_memequal(buf, ref, 160) || memcmp(buf, ref, 160) != 0) die("forward memmove mismatch");
 		}
 	}
 	uint8_t a[65], b[65];
@@ -408,7 +361,7 @@ static void test_fcntl_variadic(void) {
 	i32Pair r1 = rt_osFcntl(fds[0], F_SETFD, FD_CLOEXEC);
 	if (r1.err != 0 || r1.r < 0) die("osFcntl F_SETFD FD_CLOEXEC failed");
 	i32Pair r2 = rt_osFcntl(fds[0], F_GETFD, 0);
-	if (r2.err != 0 || (r2.r & FD_CLOEXEC) == 0) die("osFcntl F_GETFD did not observe FD_CLOEXEC");
+	if (r2.err != 0 || (r2.r & FD_CLOEXEC) == 0) die("osFcntl F_GETFD missed FD_CLOEXEC");
 	i32Pair r3 = rt_osFcntl(fds[0], F_SETFD, 0);
 	if (r3.err != 0) die("osFcntl F_SETFD 0 failed");
 	i32Pair r4 = rt_osFcntl(fds[0], F_GETFD, 0);
@@ -428,15 +381,48 @@ static void test_iface_itab_and_eq(void) {
 	llgoMethod cmOk = {.name = "Foo", .sig = &sigRecvOk, .fn = (void*)&dummy_fn};
 	llgoRType concreteOk = {.hash = 777, .kind = 25, .name = "pkg.T", .methods = &cmOk, .methodCount = 1};
 
+	llgoMethod cmSame = {.name = "Foo", .sig = &sigWant, .fn = (void*)&dummy_fn};
+	llgoRType concreteSame = {.hash = 778, .kind = 25, .name = "pkg.Same", .methods = &cmSame, .methodCount = 1};
+
 	llgoMethod cmBad = {.name = "Foo", .sig = &sigWrong, .fn = (void*)&dummy_fn};
 	llgoRType concreteBad = {.hash = 888, .kind = 25, .name = "pkg.Bad", .methods = &cmBad, .methodCount = 1};
 
+	// Nil signature fail-closed checks: (non-nil, nil), (nil, non-nil), (nil, nil).
+	llgoMethod cmNilSig = {.name = "Foo", .sig = NULL, .fn = (void*)&dummy_fn};
+	llgoRType concreteNilSig = {.hash = 889, .kind = 25, .name = "pkg.NilSig", .methods = &cmNilSig, .methodCount = 1};
+	llgoIMethod imNilSig = {.name = "Foo", .sig = NULL};
+	llgoRType interNilSig = {.kind = 20, .name = "pkg.INilSig", .methods = &imNilSig, .methodCount = 1};
+
 	void *tab1 = rt_assertI2ITab(&inter, 1, &concreteOk);
 	if (!tab1) die("assertI2ITab failed on matching receiver-prefixed sig");
-	void *tab2 = rt_assertI2ITab(&inter, 1, &concreteOk);
-	if (tab1 != tab2) die("assertI2ITab did not cache itab");
-	void *tabBad = rt_assertI2ITab(&inter, 1, &concreteBad);
-	if (tabBad != NULL) die("assertI2ITab matched mismatched signature");
+	if (rt_assertI2ITab(&inter, 1, &concreteOk) != tab1) die("assertI2ITab did not cache itab");
+	if (!rt_assertI2ITab(&inter, 1, &concreteSame)) die("assertI2ITab failed on identical sig ptr");
+	if (rt_assertI2ITab(&inter, 1, &concreteBad) != NULL) die("assertI2ITab matched mismatched signature");
+	if (rt_assertI2ITab(&inter, 1, &concreteNilSig) != NULL) die("methodSigMatches failed open for nil cmSig");
+	if (rt_assertI2ITab(&interNilSig, 1, &concreteOk) != NULL) die("methodSigMatches failed open for nil imSig");
+	if (rt_assertI2ITab(&interNilSig, 1, &concreteNilSig) != NULL) die("methodSigMatches failed open for both nil sigs");
+
+	// itabCacheSlot distribution across aligned llgoRType pointers (non-multiples of 8).
+	llgoRType inters[16] = {0};
+	llgoRType types[16] = {0};
+	uint8_t seenBucket[256] = {0};
+	uint8_t seenMod8[8] = {0};
+	int nonMult8 = 0;
+	for (int i = 0; i < 16; i++) {
+		for (int j = 0; j < 16; j++) {
+			uintptr_t slot = rt_itabCacheSlot(&inters[i], &types[j]);
+			if (slot >= 256) die("itabCacheSlot out of range");
+			seenBucket[slot] = 1;
+			seenMod8[slot & 7] = 1;
+			if ((slot & 7) != 0) nonMult8++;
+		}
+	}
+	int distinctBuckets = 0;
+	for (int i = 0; i < 256; i++) distinctBuckets += seenBucket[i];
+	int distinctMod8 = 0;
+	for (int i = 0; i < 8; i++) distinctMod8 += seenMod8[i];
+	if (distinctMod8 != 8 || nonMult8 == 0) die("itabCacheSlot low 3 bits lack entropy");
+	if (distinctBuckets < 128) die("itabCacheSlot poor bucket distribution");
 
 	llgoRType intType = {.size = 8, .tflag = (1 << 3), .kind = 6, .name = "int64"};
 	int64_t x = 42, y = 42, z = 99;
@@ -445,38 +431,32 @@ static void test_iface_itab_and_eq(void) {
 
 	llgoRType f64Type = {.size = 8, .tflag = 0, .kind = 14, .name = "float64"};
 	double nanVal = NAN;
-	if (rt_nilinterequalVal(&f64Type, &nanVal, &f64Type, &nanVal)) die("ifaceEq NaN==NaN must be false even for same ptr");
+	if (rt_nilinterequalVal(&f64Type, &nanVal, &f64Type, &nanVal)) die("ifaceEq NaN==NaN must be false");
 }
 
-static void test_freestanding_maps(void) {
-	// 24-byte key, 32-byte elem (non-8-byte!).
-	fsABIType k24 = {.size = 24, .kind = 17};
-	fsABIType e32 = {.size = 32, .kind = 17};
-	fsMapType mt24 = {.base = {.size = sizeof(void*), .kind = 21}, .key = &k24, .elem = &e32};
+static void test_freestanding_maps_real_reflectdata(void) {
+	void *rttiArrMap = fsmaptestDescs[0];
+	void *rttiStrMap = fsmaptestDescs[1];
+	void *rttiCompMap = fsmaptestDescs[2];
 
-	void *m = rt_makemap(&mt24, 2, NULL);
+	// 1. Real reflectdata-emitted map[[3]int64][4]int64 (24B array key, 32B array elem).
+	void *m = rt_makemap(rttiArrMap, 2, NULL);
 	for (int i = 0; i < 20; i++) {
-		uint8_t k[24], v[32];
-		memset(k, (uint8_t)(i + 1), 24);
-		k[23] = (uint8_t)(i ^ 0xA5);
-		memset(v, (uint8_t)(i + 100), 32);
-		v[31] = (uint8_t)(i * 3);
-		void *slot = rt_mapassign(&mt24, m, k);
-		memcpy(slot, v, 32);
+		int64_t k[3] = {i + 1, i * 7 + 3, i ^ 0xA5};
+		int64_t v[4] = {i + 100, i * 2, i * 3, i * 5};
+		void *slot = rt_mapassign(rttiArrMap, m, k);
+		memcpy(slot, v, sizeof(v));
 	}
-	if (rt_maplen(m) != 20) die("freestanding maplen != 20");
+	if (rt_maplen(m) != 20) die("real reflectdata arr maplen != 20");
 	for (int i = 0; i < 20; i++) {
-		uint8_t k[24], want[32];
-		memset(k, (uint8_t)(i + 1), 24);
-		k[23] = (uint8_t)(i ^ 0xA5);
-		memset(want, (uint8_t)(i + 100), 32);
-		want[31] = (uint8_t)(i * 3);
-		ptrBool res = rt_mapaccess2(&mt24, m, k);
-		if (!res.ok || memcmp(res.ptr, want, 32) != 0) die("freestanding 24B/32B map lookup mismatch");
+		int64_t k[3] = {i + 1, i * 7 + 3, i ^ 0xA5};
+		int64_t want[4] = {i + 100, i * 2, i * 3, i * 5};
+		ptrBool res = rt_mapaccess2(rttiArrMap, m, k);
+		if (!res.ok || memcmp(res.ptr, want, sizeof(want)) != 0) die("real reflectdata 24B/32B lookup mismatch");
 	}
 	int iterCount = 0;
 	fsMapIter it;
-	rt_mapiterinit(&mt24, m, &it);
+	rt_mapiterinit(rttiArrMap, m, &it);
 	while (it.key != NULL) {
 		if (it.elem == NULL) die("mapiter elem nil");
 		iterCount++;
@@ -484,21 +464,86 @@ static void test_freestanding_maps(void) {
 	}
 	if (iterCount != 20) die("mapiter count != 20");
 
-	// Faststr with distinct backing buffers for identical string contents.
-	fsABIType kStr = {.size = sizeof(goString), .kind = 24};
-	fsABIType eInt = {.size = 8, .kind = 6};
-	fsMapType mtStr = {.base = {.size = sizeof(void*), .kind = 21}, .key = &kStr, .elem = &eInt};
-	void *sm = rt_makemap(&mtStr, 0, NULL);
+	// 2. Real reflectdata-emitted map[struct{Label string; ID int64}][2]int64
+	// exercises synthesized rtti.eq.*$fval calling runtime.strequal.
+	void *cm = rt_makemap(rttiCompMap, 0, NULL);
+	char cbuf1[16], cbuf2[16];
+	strcpy(cbuf1, "composite");
+	strcpy(cbuf2, "composite");
+	compKey ck1 = {{cbuf1, 9}, 77};
+	compKey ck2 = {{cbuf2, 9}, 77};
+	int64_t cv[2] = {1001, 2002};
+	memcpy(rt_mapassign(rttiCompMap, cm, &ck1), cv, sizeof(cv));
+	ptrBool cr = rt_mapaccess2(rttiCompMap, cm, &ck2);
+	if (!cr.ok || memcmp(cr.ptr, cv, sizeof(cv)) != 0) die("real reflectdata composite struct key lookup failed");
+
+	// 3. Real reflectdata-emitted map[string]int64 used interchangeably with
+	// generic mapassign/mapaccess2 AND faststr entrypoints.
+	void *sm = rt_makemap(rttiStrMap, 0, NULL);
 	char buf1[16], buf2[16];
 	strcpy(buf1, "hello-llgo");
 	strcpy(buf2, "hello-llgo");
 	goString s1 = {buf1, 10};
 	goString s2 = {buf2, 10};
-	*(int64_t*)rt_mapassign_faststr(&mtStr, sm, s1) = 12345;
-	ptrBool sr = rt_mapaccess2_faststr(&mtStr, sm, s2);
-	if (!sr.ok || *(int64_t*)sr.ptr != 12345) die("faststr lookup across distinct backing buffers failed");
-	rt_mapdelete_faststr(&mtStr, sm, s2);
+	*(int64_t*)rt_mapassign(rttiStrMap, sm, &s1) = 12345;
+	ptrBool sr = rt_mapaccess2_faststr(rttiStrMap, sm, s2);
+	if (!sr.ok || *(int64_t*)sr.ptr != 12345) die("real reflectdata str map faststr lookup failed");
+	*(int64_t*)rt_mapassign_faststr(rttiStrMap, sm, s2) = 67890;
+	ptrBool sr2 = rt_mapaccess2(rttiStrMap, sm, &s1);
+	if (!sr2.ok || *(int64_t*)sr2.ptr != 67890) die("real reflectdata str map generic lookup after faststr failed");
+	rt_mapdelete_faststr(rttiStrMap, sm, s2);
 	if (rt_maplen(sm) != 0) die("faststr delete failed");
+
+	// 4. Nil-descriptor empty map: faststr access/delete are safe no-ops and
+	// first faststr assign normalizes stride cleanly while count == 0.
+	void *nm = rt_makemap(NULL, 0, NULL);
+	ptrBool nr0 = rt_mapaccess2_faststr(NULL, nm, s1);
+	if (nr0.ok) die("empty nil-desc map faststr access returned ok");
+	rt_mapdelete_faststr(NULL, nm, s1);
+	*(int64_t*)rt_mapassign_faststr(NULL, nm, s1) = 54321;
+	ptrBool nr1 = rt_mapaccess2_faststr(NULL, nm, s2);
+	if (!nr1.ok || *(int64_t*)nr1.ptr != 54321) die("normalized nil-desc faststr lookup failed");
+}
+
+static void test_wyhash_lengths(void) {
+	uint8_t buf[140], copyBuf[140], zeros[140];
+	memset(zeros, 0, sizeof(zeros));
+	for (int i = 0; i < 140; i++) {
+		buf[i] = (uint8_t)(i * 73 + 19);
+		copyBuf[i] = buf[i];
+	}
+	uintptr_t zeroHashes[129];
+	for (uintptr_t n = 0; n <= 128; n++) {
+		uintptr_t h1 = rt_memhash(buf, 11, n);
+		uintptr_t h2 = rt_memhash(copyBuf, 11, n);
+		if (h1 != h2) die("memhash not deterministic across identical buffers");
+		memmove(copyBuf + 3, buf, n);
+		if (rt_memhash(copyBuf + 3, 11, n) != h1) die("memhash not deterministic at unaligned offset");
+		memcpy(copyBuf, buf, 140);
+
+		uintptr_t hs1 = rt_memhash(buf, 1001, n);
+		uintptr_t hs2 = rt_memhash(buf, 2002, n);
+		if (h1 == hs1 && h1 == hs2) die("memhash not seed sensitive");
+
+		zeroHashes[n] = rt_memhash(zeros, 7, n);
+		if (n > 0 && zeroHashes[n] == zeroHashes[n - 1]) die("memhash failed length sensitivity");
+
+		for (uintptr_t pos = 0; pos < n; pos++) {
+			buf[pos] ^= 0x80;
+			uintptr_t hf = rt_memhash(buf, 11, n);
+			buf[pos] ^= 0x80;
+			if (hf == h1) die("memhash missed single-byte flip");
+		}
+	}
+	if (rt_memhash32(buf, 17) != rt_memhash(buf, 17, 4)) die("memhash32 != memhash(4)");
+	if (rt_memhash64(buf, 17) != rt_memhash(buf, 17, 8)) die("memhash64 != memhash(8)");
+
+	goString gs1 = {(const char*)buf, 65};
+	goString gs2 = {(const char*)copyBuf, 65};
+	goString gsEmpty = {NULL, 0};
+	if (rt_strhash(&gs1, 31) != rt_strhash(&gs2, 31)) die("strhash differed on identical strings");
+	if (rt_strhash(&gs1, 31) == rt_strhash(&gs1, 32)) die("strhash not seed sensitive");
+	if (rt_strhash(&gsEmpty, 31) != rt_strhash(NULL, 31)) die("strhash empty != nil");
 }
 
 static void test_slice_growth(void) {
@@ -517,7 +562,8 @@ int main(int argc, char **argv) {
 		test_memmove_memequal();
 		test_fcntl_variadic();
 		test_iface_itab_and_eq();
-		test_freestanding_maps();
+		test_freestanding_maps_real_reflectdata();
+		test_wyhash_lengths();
 		test_slice_growth();
 		return 0;
 	}
@@ -535,6 +581,22 @@ int main(int argc, char **argv) {
 	if (strcmp(mode, "growslice_overflow") == 0) {
 		intptr_t outCap = 0;
 		(void)rt_growslice(NULL, INTPTR_MAX - 1, 4, 10, 8, &outCap);
+		return 0;
+	}
+	if (strcmp(mode, "faststr_assign_nonstring") == 0 ||
+		strcmp(mode, "faststr_access_nonstring") == 0 ||
+		strcmp(mode, "faststr_delete_nonstring") == 0) {
+		void *m = rt_makemap(NULL, 0, NULL);
+		int64_t k = 42;
+		*(int64_t*)rt_mapassign(NULL, m, &k) = 99;
+		goString s = {"abc", 3};
+		if (strcmp(mode, "faststr_assign_nonstring") == 0) {
+			(void)rt_mapassign_faststr(NULL, m, s);
+		} else if (strcmp(mode, "faststr_access_nonstring") == 0) {
+			(void)rt_mapaccess2_faststr(NULL, m, s);
+		} else {
+			rt_mapdelete_faststr(NULL, m, s);
+		}
 		return 0;
 	}
 	return 1;

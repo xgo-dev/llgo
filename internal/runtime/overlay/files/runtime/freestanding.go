@@ -14,26 +14,26 @@ func Version() string { return defaultGoVersion }
 func GOROOT() string  { return defaultGOROOT }
 
 func memhash(p unsafe.Pointer, seed, sz uintptr) uintptr {
-	return fnv1aHash(p, sz, seed)
+	return wyHash(p, sz, seed)
 }
 
 func memhash32(p unsafe.Pointer, seed uintptr) uintptr {
-	return fnv1aHash(p, 4, seed)
+	return wyHash32(p, seed)
 }
 
 func memhash64(p unsafe.Pointer, seed uintptr) uintptr {
-	return fnv1aHash(p, 8, seed)
+	return wyHash64(p, seed)
 }
 
 func strhash(a unsafe.Pointer, seed uintptr) uintptr {
 	if a == nil {
-		return fnv1aHash(nil, 0, seed)
+		return wyHash(nil, 0, seed)
 	}
 	s := (*llgoString)(a)
 	if s.len <= 0 {
-		return fnv1aHash(nil, 0, seed)
+		return wyHash(nil, 0, seed)
 	}
-	return fnv1aHash(unsafe.Pointer(s.ptr), uintptr(s.len), seed)
+	return wyHash(unsafe.Pointer(s.ptr), uintptr(s.len), seed)
 }
 
 func decoderune(s string, k int) (rune, int) {
@@ -43,35 +43,23 @@ func decoderune(s string, k int) (rune, int) {
 }
 
 // Standalone pure-Go map implementation for freestanding targets (no
-// internal/runtime/maps dependency). Reads key/elem sizes and key equality
-// from the abi.MapType-compatible descriptor when available and handles
-// string keys by content via strequal/strequalVal.
+// internal/runtime/maps dependency). Reads key/elem sizes, kinds, and equality
+// from the LLGo map RTTI descriptor emitted by internal/reflectdata.
 
-type fsABIType struct {
-	size       uintptr
-	ptrBytes   uintptr
-	hash       uint32
-	tflag      uint8
-	align      uint8
-	fieldAlign uint8
-	kind       uint8
-	equal      func(unsafe.Pointer, unsafe.Pointer) bool
-	gcData     *byte
-	str        int32
-	ptrToThis  int32
-}
-
-type fsMapType struct {
-	fsABIType
-	key  *fsABIType
-	elem *fsABIType
+// llgoMapRType matches internal/reflectdata's mapRttiT layout: the common
+// llgoRType header followed by direct Key and Elem RTTI descriptor pointers.
+type llgoMapRType struct {
+	llgoRType
+	key  *llgoRType
+	elem *llgoRType
 }
 
 type fsMap struct {
 	keySize  uintptr
 	elemSize uintptr
 	keyEq    func(unsafe.Pointer, unsafe.Pointer) bool
-	keyIsStr bool
+	keyType  *llgoRType
+	keyKind  uint8
 	count    int
 	cap      int
 	keys     unsafe.Pointer
@@ -95,19 +83,15 @@ func fsZeroElem(elemSize uintptr) unsafe.Pointer {
 	return rtAllocZeroed(elemSize)
 }
 
-func fsMapSizes(t unsafe.Pointer) (keySize, elemSize uintptr, keyEq func(unsafe.Pointer, unsafe.Pointer) bool, keyIsStr bool) {
+func fsMapSizes(t unsafe.Pointer) (keySize, elemSize uintptr, keyEq func(unsafe.Pointer, unsafe.Pointer) bool, keyKind uint8, keyType *llgoRType) {
 	wordSz := unsafe.Sizeof(uintptr(0))
 	if t != nil {
-		mt := (*fsMapType)(t)
-		if mt.key != nil && mt.elem != nil {
-			keySize = mt.key.size
-			elemSize = mt.elem.size
-			keyEq = mt.key.equal
-			keyIsStr = (mt.key.kind & abiKindMask) == abiKindString
-			return
+		mt := (*llgoMapRType)(t)
+		if (mt.kind&abiKindMask) == abiKindMap && mt.key != nil && mt.elem != nil {
+			return mt.key.size, mt.elem.size, mt.key.equal, mt.key.kind & abiKindMask, mt.key
 		}
 	}
-	return wordSz, wordSz, nil, false
+	return wordSz, wordSz, nil, 0, nil
 }
 
 func fsAllocArray(elemSize uintptr, count int) unsafe.Pointer {
@@ -125,8 +109,26 @@ func fsKeyEqual(mp *fsMap, a, b unsafe.Pointer) bool {
 	if mp.keyEq != nil {
 		return mp.keyEq(a, b)
 	}
-	if mp.keyIsStr {
+	switch mp.keyKind {
+	case abiKindString:
 		return strequal(a, b)
+	case abiKindFloat32:
+		return *(*float32)(a) == *(*float32)(b)
+	case abiKindFloat64:
+		return *(*float64)(a) == *(*float64)(b)
+	case abiKindComplex64:
+		ca := (*[2]float32)(a)
+		cb := (*[2]float32)(b)
+		return ca[0] == cb[0] && ca[1] == cb[1]
+	case abiKindComplex128:
+		ca := (*[2]float64)(a)
+		cb := (*[2]float64)(b)
+		return ca[0] == cb[0] && ca[1] == cb[1]
+	case abiKindInterface:
+		if mp.keyType != nil && mp.keyType.methodCount == 0 {
+			return nilinterequal(a, b)
+		}
+		return interequal(a, b)
 	}
 	return memequal(a, b, mp.keySize)
 }
@@ -177,7 +179,7 @@ func fsGrowMap(mp *fsMap) int {
 func makemap(t unsafe.Pointer, hint int, m unsafe.Pointer) unsafe.Pointer {
 	_ = m
 	mp := (*fsMap)(rtAllocZeroed(unsafe.Sizeof(fsMap{})))
-	mp.keySize, mp.elemSize, mp.keyEq, mp.keyIsStr = fsMapSizes(t)
+	mp.keySize, mp.elemSize, mp.keyEq, mp.keyKind, mp.keyType = fsMapSizes(t)
 	c := 8
 	if hint > c {
 		c = hint
@@ -191,7 +193,7 @@ func makemap(t unsafe.Pointer, hint int, m unsafe.Pointer) unsafe.Pointer {
 
 func mapaccess(t, mRaw, key unsafe.Pointer) (unsafe.Pointer, bool) {
 	if mRaw == nil {
-		_, elemSz, _, _ := fsMapSizes(t)
+		_, elemSz, _, _, _ := fsMapSizes(t)
 		return fsZeroElem(elemSz), false
 	}
 	mp := (*fsMap)(mRaw)
@@ -219,12 +221,25 @@ func mapaccess2(t, mRaw, key unsafe.Pointer) (unsafe.Pointer, bool) {
 }
 
 func mapassign(t, mRaw, key unsafe.Pointer) unsafe.Pointer {
-	_ = t
 	if mRaw == nil {
 		rtFatalWrite("panic: assignment to entry in nil map\n")
 		osExit(2)
 	}
 	mp := (*fsMap)(mRaw)
+	if mp.count == 0 && t != nil && mp.keyType == nil {
+		ks, es, keq, kk, kt := fsMapSizes(t)
+		if kt != nil {
+			if ks != mp.keySize {
+				mp.keySize = ks
+				mp.keys = fsAllocArray(ks, mp.cap)
+			}
+			if es != mp.elemSize {
+				mp.elemSize = es
+				mp.elems = fsAllocArray(es, mp.cap)
+			}
+			mp.keyEq, mp.keyKind, mp.keyType = keq, kk, kt
+		}
+	}
 	freeIdx := -1
 	for i := 0; i < mp.cap; i++ {
 		if *(*byte)(unsafe.Add(mp.used, i)) != 0 {
@@ -277,12 +292,36 @@ func mapdelete(t, mRaw, key unsafe.Pointer) {
 	}
 }
 
+func fsNormalizeFastStr(mp *fsMap) bool {
+	strSz := unsafe.Sizeof(llgoString{})
+	if mp.keySize == strSz {
+		mp.keyKind = abiKindString
+		return true
+	}
+	if mp.count == 0 {
+		mp.keySize = strSz
+		mp.keyKind = abiKindString
+		mp.keyEq = nil
+		mp.keyType = nil
+		mp.keys = fsAllocArray(strSz, mp.cap)
+		return true
+	}
+	return false
+}
+
 func mapaccess2_faststr(t, mRaw unsafe.Pointer, ky string) (unsafe.Pointer, bool) {
 	if mRaw == nil {
-		_, elemSz, _, _ := fsMapSizes(t)
+		_, elemSz, _, _, _ := fsMapSizes(t)
 		return fsZeroElem(elemSz), false
 	}
 	mp := (*fsMap)(mRaw)
+	if mp.count == 0 {
+		return fsZeroElem(mp.elemSize), false
+	}
+	if mp.keySize != unsafe.Sizeof(llgoString{}) {
+		rtFatalWrite("llgo runtime: mapaccess2_faststr on non-string map\n")
+		osExit(2)
+	}
 	kPtr := unsafe.Pointer(unsafe.StringData(ky))
 	kLen := len(ky)
 	for i := 0; i < mp.cap; i++ {
@@ -302,19 +341,21 @@ func mapaccess1_faststr(t, mRaw unsafe.Pointer, ky string) unsafe.Pointer {
 }
 
 func mapassign_faststr(t, mRaw unsafe.Pointer, ky string) unsafe.Pointer {
-	_ = t
 	if mRaw == nil {
 		rtFatalWrite("panic: assignment to entry in nil map\n")
 		osExit(2)
 	}
 	mp := (*fsMap)(mRaw)
-	strSz := unsafe.Sizeof(llgoString{})
-	if mp.keySize != strSz {
-		mp.keySize = strSz
-		mp.keyIsStr = true
-		if mp.count == 0 {
-			mp.keys = fsAllocArray(strSz, mp.cap)
+	if mp.count == 0 && t != nil && mp.keyType == nil {
+		_, es, _, _, kt := fsMapSizes(t)
+		if kt != nil && es != mp.elemSize {
+			mp.elemSize = es
+			mp.elems = fsAllocArray(es, mp.cap)
 		}
+	}
+	if !fsNormalizeFastStr(mp) {
+		rtFatalWrite("llgo runtime: mapassign_faststr on non-string map\n")
+		osExit(2)
 	}
 	kPtr := unsafe.Pointer(unsafe.StringData(ky))
 	kLen := len(ky)
@@ -347,6 +388,13 @@ func mapdelete_faststr(t, mRaw unsafe.Pointer, ky string) {
 		return
 	}
 	mp := (*fsMap)(mRaw)
+	if mp.count == 0 {
+		return
+	}
+	if mp.keySize != unsafe.Sizeof(llgoString{}) {
+		rtFatalWrite("llgo runtime: mapdelete_faststr on non-string map\n")
+		osExit(2)
+	}
 	kPtr := unsafe.Pointer(unsafe.StringData(ky))
 	kLen := len(ky)
 	for i := 0; i < mp.cap; i++ {

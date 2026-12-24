@@ -171,7 +171,14 @@ const itabCacheSize = 256 // power of two
 var itabCache [itabCacheSize]unsafe.Pointer
 
 func itabCacheSlot(wantInter, actual *llgoRType) uintptr {
-	return (uintptr(unsafe.Pointer(wantInter))*2654435761 ^ uintptr(unsafe.Pointer(actual))*2246822519) & (itabCacheSize - 1)
+	a := uint64(uintptr(unsafe.Pointer(wantInter)) >> 3)
+	b := uint64(uintptr(unsafe.Pointer(actual)) >> 3)
+	h := a*0x9e3779b97f4a7c15 ^ b*0xbf58476d1ce4e5b9
+	h ^= h >> 30
+	h *= 0x94d049bb133111eb
+	h ^= h >> 27
+	h ^= h >> 13
+	return uintptr(h) & (itabCacheSize - 1)
 }
 
 func itabCacheLookup(wantInter, actual *llgoRType) unsafe.Pointer {
@@ -262,7 +269,10 @@ func stripConcreteRecvSig(cmName, imName *byte) bool {
 }
 
 func methodSigMatches(imSig, cmSig *llgoRType) bool {
-	if imSig == nil || cmSig == nil || imSig == cmSig {
+	if imSig == nil || cmSig == nil {
+		return false
+	}
+	if imSig == cmSig {
 		return true
 	}
 	if imSig.name != nil && cmSig.name != nil {
@@ -544,17 +554,7 @@ func nilinterequalVal(xTyp, xData, yTyp, yData unsafe.Pointer) bool {
 	return ifaceEq((*llgoRType)(xTyp), xData, (*llgoRType)(yTyp), yData)
 }
 
-// --- Pure-Go FNV-1a Hashing ---
-
-//go:nosplit
-func fnv1aHash(p unsafe.Pointer, n uintptr, seed uintptr) uintptr {
-	h := uint64(seed) ^ 14695981039346656037
-	for i := uintptr(0); i < n; i++ {
-		h ^= uint64(*(*byte)(unsafe.Add(p, i)))
-		h *= 1099511628211
-	}
-	return uintptr(h)
-}
+// --- Float, Complex, and Interface Hashing ---
 
 var nanHashSeq uint64 = 0x9e3779b97f4a7c15
 
@@ -571,24 +571,24 @@ func f32hash(p unsafe.Pointer, seed uintptr) uintptr {
 	v := *(*float32)(p)
 	if v == 0 {
 		v = 0
-		return fnv1aHash(unsafe.Pointer(&v), 4, seed)
+		return wyHash32(unsafe.Pointer(&v), seed)
 	}
 	if v != v {
 		return nextNaNHash(seed)
 	}
-	return fnv1aHash(p, 4, seed)
+	return wyHash32(p, seed)
 }
 
 func f64hash(p unsafe.Pointer, seed uintptr) uintptr {
 	v := *(*float64)(p)
 	if v == 0 {
 		v = 0
-		return fnv1aHash(unsafe.Pointer(&v), 8, seed)
+		return wyHash64(unsafe.Pointer(&v), seed)
 	}
 	if v != v {
 		return nextNaNHash(seed)
 	}
-	return fnv1aHash(p, 8, seed)
+	return wyHash64(p, seed)
 }
 
 func c64hash(p unsafe.Pointer, seed uintptr) uintptr {
@@ -620,7 +620,7 @@ func ifaceHashValue(t *llgoRType, data unsafe.Pointer, seed uintptr) uintptr {
 		panicUnhashable(t)
 	case abiKindPointer, abiKindChan, abiKindUnsafePtr:
 		v := data
-		return fnv1aHash(unsafe.Pointer(&v), unsafe.Sizeof(v), s)
+		return wyHash(unsafe.Pointer(&v), unsafe.Sizeof(v), s)
 	case abiKindFloat32:
 		return f32hash(data, s)
 	case abiKindFloat64:
@@ -632,16 +632,16 @@ func ifaceHashValue(t *llgoRType, data unsafe.Pointer, seed uintptr) uintptr {
 	case abiKindString:
 		st := (*llgoString)(data)
 		if st == nil || st.len <= 0 {
-			return fnv1aHash(nil, 0, s)
+			return wyHash(nil, 0, s)
 		}
-		return fnv1aHash(unsafe.Pointer(st.ptr), uintptr(st.len), s)
+		return wyHash(unsafe.Pointer(st.ptr), uintptr(st.len), s)
 	}
 	if t.tflag&abiTFlagRegularMemory != 0 {
 		if direct {
 			v := data
-			return fnv1aHash(unsafe.Pointer(&v), unsafe.Sizeof(v), s)
+			return wyHash(unsafe.Pointer(&v), unsafe.Sizeof(v), s)
 		}
-		return fnv1aHash(data, t.size, s)
+		return wyHash(data, t.size, s)
 	}
 	if t.equal == nil {
 		panicUnhashable(t)

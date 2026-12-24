@@ -156,7 +156,7 @@ const (
 	}
 
 	if pkgPath == "runtime" && !freestanding {
-		reused := gorootReuseFiles(cfg.Target, goMinor)
+		reused := gorootReuseFiles()
 		if cfg.GOROOT != "" {
 			for _, rel := range reused {
 				abs := filepath.Join(cfg.GOROOT, "src", "runtime", rel)
@@ -245,8 +245,7 @@ func isFreestandingTarget(spec *target.Spec) bool {
 	return spec.GOOS == "none" || spec.GOOS == "baremetal"
 }
 
-func gorootReuseFiles(spec *target.Spec, goMinor int) []string {
-	_, _ = spec, goMinor
+func gorootReuseFiles() []string {
 	return []string{"complex.go", "float.go", "utf8.go"}
 }
 

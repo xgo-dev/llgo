@@ -366,15 +366,61 @@ func reflectMemmove(to, from unsafe.Pointer, n uintptr) { memmove(to, from, n) }
 //go:linkname reflectMemclrNoHeapPointers reflect.memclrNoHeapPointers
 func reflectMemclrNoHeapPointers(ptr unsafe.Pointer, n uintptr) { memclrNoHeapPointers(ptr, n) }
 
+func abiNameIsBlank(n abi.Name) bool {
+	if n.Bytes == nil {
+		return false
+	}
+	// abi.Name encodes: flags at byte 0, uvarint length starting at byte 1,
+	// then name bytes. A single-byte name "_" has varint byte 0x01 at offset 1
+	// and '_' at offset 2.
+	return *(*byte)(unsafe.Add(unsafe.Pointer(n.Bytes), 1)) == 1 &&
+		*(*byte)(unsafe.Add(unsafe.Pointer(n.Bytes), 2)) == '_'
+}
+
+func abiKindName(k abi.Kind) string {
+	switch k {
+	case abi.Slice:
+		return "slice"
+	case abi.Map:
+		return "map"
+	case abi.Func:
+		return "func"
+	case abi.Array:
+		return "array"
+	case abi.Struct:
+		return "struct"
+	case abi.Interface:
+		return "interface"
+	default:
+		return "invalid"
+	}
+}
+
+func reflectHashRegular(p unsafe.Pointer, size, h uintptr) uintptr {
+	switch size {
+	case 4:
+		return memhash32(p, h)
+	case 8:
+		return memhash64(p, h)
+	default:
+		return memhash(p, h, size)
+	}
+}
+
 //go:linkname reflectTypehash reflect.typehash
 func reflectTypehash(t *_type, p unsafe.Pointer, h uintptr) uintptr {
 	if t == nil {
 		return h
 	}
 	if t.TFlag&abi.TFlagRegularMemory != 0 {
-		return memhash(p, h, t.Size_)
+		return reflectHashRegular(p, t.Size_, h)
 	}
-	switch t.Kind_ & abi.Kind(abiKindMask) {
+	kind := t.Kind_ & abi.Kind(abiKindMask)
+	switch kind {
+	case abi.Bool, abi.Int, abi.Int8, abi.Int16, abi.Int32, abi.Int64,
+		abi.Uint, abi.Uint8, abi.Uint16, abi.Uint32, abi.Uint64, abi.Uintptr,
+		abi.Pointer, abi.Chan, abi.UnsafePointer:
+		return reflectHashRegular(p, t.Size_, h)
 	case abi.Float32:
 		return f32hash(p, h)
 	case abi.Float64:
@@ -385,11 +431,33 @@ func reflectTypehash(t *_type, p unsafe.Pointer, h uintptr) uintptr {
 		return c128hash(p, h)
 	case abi.String:
 		return strhash(p, h)
-	default:
-		if p == nil || t.Size_ == 0 {
-			return h
+	case abi.Interface:
+		i := (*abi.InterfaceType)(unsafe.Pointer(t))
+		if len(i.Methods) == 0 {
+			return nilinterhash(p, h)
 		}
-		return fnv1aHash(p, t.Size_, h^uintptr(t.Hash))
+		return interhash(p, h)
+	case abi.Array:
+		a := (*abi.ArrayType)(unsafe.Pointer(t))
+		if a.Elem == nil {
+			gopanic(errorString("hash of unhashable type array"))
+		}
+		for i := uintptr(0); i < a.Len; i++ {
+			h = reflectTypehash(a.Elem, unsafe.Add(p, i*a.Elem.Size_), h)
+		}
+		return h
+	case abi.Struct:
+		s := (*abi.StructType)(unsafe.Pointer(t))
+		for _, f := range s.Fields {
+			if abiNameIsBlank(f.Name) {
+				continue
+			}
+			h = reflectTypehash(f.Typ, unsafe.Add(p, f.Offset), h)
+		}
+		return h
+	default:
+		gopanic(errorString("hash of unhashable type " + abiKindName(kind)))
+		return 0
 	}
 }
 

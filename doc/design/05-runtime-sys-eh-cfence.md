@@ -10,7 +10,7 @@
 
 ### 1.1 Overlay Boundary
 LLGo NewGen overlays **strictly three standard-library packages** — zero source patches to GOROOT:
-1. **`runtime`**: Go-first core implementing scheduler, channels, maps bridge, timers, netpoll bridge, reflection/RTTI helpers, `GODEBUG`, `crypto/fips140`/`chacha8rand` hooks, stack traces, `pprof`, `metrics`, `trace`, `synctest`, and `gc` integration. Reuses pure-Go GOROOT files (`complex.go`, `float.go`, `utf8.go`, `alg.go`) directly via overlay view.
+1. **`runtime`**: Go-first core implementing scheduler, channels, maps bridge, timers, netpoll bridge, reflection/RTTI helpers, `GODEBUG`, `crypto/fips140`/`chacha8rand` hooks, stack traces, `pprof`, `metrics`, `trace`, `synctest`, and `gc` integration. Reuses pure-Go GOROOT files (`complex.go`, `float.go`, `utf8.go`) directly via overlay view.
 2. **`plugin`**: Thin `dlopen`/`dlsym` dynamic plugin loader (`plugin.Open` / `Lookup`).
 3. **`runtime/cgo`**: Minimal compile-time stub (`Handle`, `Incomplete`, symbol stubs) so `import "C"` compiles cleanly while actual C calls bypass `_cgo_runtime_cgocall` completely (Proposal `01`).
 
